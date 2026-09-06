@@ -48,6 +48,12 @@ pub struct LlmConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// 上下文窗口（tokens），0 = 未设置（不裁剪历史）
+    pub context_window: u64,
+    /// 最大输出 tokens，0 = 未设置（不传给上游）
+    pub max_tokens: u64,
+    /// 模型是否支持图片输入
+    pub vision: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +80,9 @@ pub async fn chat(
     });
     if !tools.is_empty() {
         body["tools"] = serde_json::to_value(tools).map_err(|e| LlmError::Parse(e.to_string()))?;
+    }
+    if cfg.max_tokens > 0 {
+        body["max_tokens"] = serde_json::json!(cfg.max_tokens);
     }
     let resp = client
         .post(&url)

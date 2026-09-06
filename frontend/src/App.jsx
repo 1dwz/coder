@@ -85,6 +85,35 @@ const IcoClock = (p) => <Svg {...p}><circle cx="12" cy="12" r="9" /><path d="M12
 const IcoChevron = ({ size = 13 }) => <Svg size={size}><path d="M6 9l6 6 6-6" /></Svg>
 const IcoUp = (p) => <Svg strokeWidth="2.2" {...p}><path d="M12 19V5M5 12l7-7 7 7" /></Svg>
 
+// ---------------- 模糊匹配 ----------------
+/// query 是 text 的子序列即命中（如 "fs" → "find-skills"）。
+/// 返回 { score, idx }（score 越大越靠前，idx 为命中字符下标供高亮），不命中返回 null。
+function fuzzyMatch(query, text) {
+  if (!query) return { score: 0, idx: [] }
+  const t = text.toLowerCase()
+  let ti = 0, score = 0, prev = -2
+  const idx = []
+  for (const qc of query.toLowerCase()) {
+    const found = t.indexOf(qc, ti)
+    if (found < 0) return null
+    idx.push(found)
+    score += 10
+    if (found === prev + 1) score += 6                       // 连续命中
+    if (found === 0 || /[\s\-_./]/.test(t[found - 1] || '')) score += 4 // 词首命中
+    prev = found
+    ti = found + 1
+  }
+  score -= (t.length - query.length) * 0.05                  // 同分时越短越靠前
+  return { score, idx }
+}
+
+/// 按命中下标加粗渲染，用于补全候选里的模糊匹配高亮
+function Fuzzy({ text, idx }) {
+  if (!idx || !idx.length) return <>{text}</>
+  const set = new Set(idx)
+  return <>{[...text].map((c, i) => (set.has(i) ? <b key={i}>{c}</b> : c))}</>
+}
+
 // ---------------- Markdown 渲染体 ----------------
 function MarkdownBody({ html, caret }) {
   const ref = useRef(null)
@@ -211,9 +240,28 @@ const TOOL_META = {
   read_file: { label: '读取文件', icon: 'file', kind: 'path', key: 'path' },
   write_file: { label: '写入文件', icon: 'pencil', kind: 'path', key: 'path' },
   list_dir: { label: '列出目录', icon: 'folder', kind: 'path', key: 'path' },
+  use_skill: { label: '读取技能', icon: 'file', kind: 'name', key: 'name' },
 }
 
 function parseJson(s) { try { return JSON.parse(s) } catch { return null } }
+
+/// 旧版历史记录的 tool 消息没存 tool_args，从同组 assistant 消息的 tool_calls 里按 call_id 回填，
+/// 让刷新/重开会话后工具行仍能显示执行了什么命令。
+function backfillToolArgs(msgs) {
+  const argsById = {}
+  for (const m of msgs) {
+    if (m.role === 'assistant' && m.tool_calls) {
+      for (const c of parseJson(m.tool_calls) || []) {
+        if (c.id && c.function?.arguments) argsById[c.id] = c.function.arguments
+      }
+    }
+  }
+  return msgs.map((m) =>
+    m.role === 'tool' && !m.tool_args && m.tool_call_id && argsById[m.tool_call_id]
+      ? { ...m, tool_args: argsById[m.tool_call_id] }
+      : m,
+  )
+}
 
 function ToolRow({ msg }) {
   const args = parseJson(msg.tool_args) || {}
@@ -229,6 +277,7 @@ function ToolRow({ msg }) {
   const summary = args[meta.key] || ''
   const body = res ? (res.output ?? res.error) : ''
   const bodyText = typeof body === 'string' ? body : JSON.stringify(body ?? '', null, 2)
+  const duration = msg.elapsed_ms ?? (res && res.duration_ms)
 
   return (
     <div className={`tool ${open ? 'open' : ''}`}>
@@ -238,8 +287,8 @@ function ToolRow({ msg }) {
         {summary && <span className="meta" title={String(summary)}>{String(summary)}</span>}
         <span className="state">
           {msg.running && <><span className="dot-run" /> 运行中</>}
-          {!msg.running && failed && <span className="err-text">✗ 运行失败</span>}
-          {!msg.running && !failed && done && <span className="ok-text">✓ 运行成功</span>}
+          {!msg.running && failed && <span className="err-text">✗ 运行失败{duration != null ? ` · ${fmtDuration(duration)}` : ''}</span>}
+          {!msg.running && !failed && done && <span className="ok-text">✓ 运行成功{duration != null ? ` · ${fmtDuration(duration)}` : ''}</span>}
           {!msg.running && !done && <span className="dim-text">待执行</span>}
         </span>
         <span className="chev"><IcoChevron /></span>
@@ -247,6 +296,7 @@ function ToolRow({ msg }) {
       <div className="tool-body">
         {meta.kind === 'command' && args.command && <CodeBlock lang="bash" code={String(args.command)} />}
         {meta.kind === 'path' && args.path && <div className="kv">路径：<code>{String(args.path)}</code></div>}
+        {meta.kind === 'name' && summary && <div className="kv">技能：<code>{String(summary)}</code></div>}
         {done && (
           <>
             <div className="result-line">
@@ -356,11 +406,19 @@ export default function App() {
     if (!mention) { setMentionItems([]); return }
     let alive = true
     if (mention.type === '/') {
-      const q = mention.query.toLowerCase()
-      setMentionItems(
-        skills.filter((s) => s.name.toLowerCase().includes(q))
-          .map((s) => ({ key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能' })),
-      )
+      // 模糊匹配：技能名子序列命中（如 /fs → find-skills），其次描述命中；按评分排序
+      const items = skills
+        .map((s) => {
+          const m = fuzzyMatch(mention.query, s.name)
+          if (m) return { key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能', score: m.score, hl: m.idx.map((i) => i + 1) }
+          const d = s.description ? fuzzyMatch(mention.query, s.description) : null
+          if (d) return { key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能', score: d.score - 5, hl: [] }
+          return null
+        })
+        .filter(Boolean)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 50)
+      setMentionItems(items)
     } else {
       ensureFiles().then(() => {
         if (!alive) return
@@ -407,7 +465,7 @@ export default function App() {
   async function openSession(s) {
     setCurrent(s)
     allFilesRef.current = null
-    try { setMessages(await getMessages(s.id)) } catch (e) { setError(String(e.message || e)) }
+    try { setMessages(backfillToolArgs(await getMessages(s.id))) } catch (e) { setError(String(e.message || e)) }
   }
 
   async function startSession(cwd) {
@@ -471,7 +529,7 @@ export default function App() {
           } else if (ev.type === 'tool_result') {
             let ti = copy.findIndex((m) => m.role === 'tool' && m.call_id && m.call_id === ev.call_id)
             if (ti < 0) ti = copy.findIndex((m) => m.role === 'tool' && m.tool_name === ev.tool && m.tool_result === undefined)
-            if (ti >= 0) copy[ti] = { ...copy[ti], tool_result: ev.result, running: false }
+            if (ti >= 0) copy[ti] = { ...copy[ti], tool_result: ev.result, running: false, elapsed_ms: ev.elapsed_ms }
           } else if (ev.type === 'error') {
             copy[copy.length - 1] = { ...last, content: `${last.content || ''}\n\n[错误] ${ev.message}` }
           } else if (ev.type === 'done') {
@@ -607,8 +665,8 @@ export default function App() {
                         onMouseDown={(e) => { e.preventDefault(); applyMention(it) }}
                         onMouseEnter={() => setMentionIdx(i)}
                       >
-                        <span className={`mi-kind ${mention.type === '/' ? 'skill' : ''}`}>{it.kind}</span>
-                        <span className="mi-title">{it.title}</span>
+                        <span className="mi-kind">{it.kind}</span>
+                        <span className="mi-title">{it.hl && it.hl.length ? <Fuzzy text={it.title} idx={it.hl} /> : it.title}</span>
                         {it.sub && <span className="mi-sub">{it.sub}</span>}
                       </div>
                     ))}
@@ -650,7 +708,6 @@ export default function App() {
                     : <button className="send" title="发送" disabled={!input.trim()} onClick={handleSend}><IcoUp /></button>}
                 </div>
               </div>
-              <div className="foot-note">内容由 AI 生成，请确认后再执行 · 工作目录即执行隔离边界</div>
             </div>
           </>
         ) : (
@@ -724,6 +781,11 @@ export default function App() {
               </div>
             ))}
             <p className="hint">上下文窗口用于自动裁剪历史（0 = 不限制）；最大输出为 0 时使用上游默认。</p>
+
+            <label>Agent 最大迭代次数（一轮 LLM 调用 + 工具执行计一次，留空/0 = 默认 200）</label>
+            <input type="number" min="0" step="1" value={settings.max_iterations ?? ''}
+              placeholder="默认 200"
+              onChange={(e) => setSettings({ ...settings, max_iterations: Number(e.target.value) || 0 })} />
 
             <label>技能目录（Skills）</label>
             <input value={settings.skills_dir || ''} placeholder="%USERPROFILE%\.agents\skills"

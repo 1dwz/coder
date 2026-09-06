@@ -3,7 +3,10 @@ mod db;
 mod llm;
 mod plugin_manager;
 mod routes;
+mod settings;
+mod skills;
 mod state;
+mod win_dialog;
 
 use std::path::PathBuf;
 use std::sync::Arc;

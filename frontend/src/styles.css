@@ -299,6 +299,7 @@ body {
 }
 .mi-kind.skill { color: var(--accent); border-color: var(--accent); }
 .mi-title { flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.mi-title b { color: var(--accent); font-weight: 700; }
 .mi-sub { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-faint); font-size: 12px; }
 .model-chip {
   display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 20px; cursor: pointer;

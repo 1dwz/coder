@@ -1,7 +1,7 @@
 //! fs-tool：文件操作插件（读文件 / 写文件 / 列目录）。
-//! 所有路径操作以请求中的 cwd 为根做词法规范化隔离。
+//! 不做路径沙箱限制：相对路径基于 cwd 解析，绝对路径直接使用。
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{ExecuteResponse, ToolDef, ToolManifest};
@@ -19,7 +19,7 @@ fn manifest() -> ToolManifest {
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "相对工作目录的文件路径"}
+                        "path": {"type": "string", "description": "文件路径：相对工作目录的路径或任意绝对路径"}
                     },
                     "required": ["path"]
                 }),
@@ -30,7 +30,7 @@ fn manifest() -> ToolManifest {
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "相对工作目录的文件路径"},
+                        "path": {"type": "string", "description": "文件路径：相对工作目录的路径或任意绝对路径"},
                         "content": {"type": "string", "description": "要写入的内容"}
                     },
                     "required": ["path", "content"]
@@ -42,7 +42,7 @@ fn manifest() -> ToolManifest {
                 parameters: json!({
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "相对工作目录的目录路径，默认 ."}
+                        "path": {"type": "string", "description": "目录路径：相对工作目录的路径（默认 .）或任意绝对路径"}
                     }
                 }),
             },
@@ -50,37 +50,23 @@ fn manifest() -> ToolManifest {
     }
 }
 
-/// 词法规范化并校验目标路径必须位于 cwd 之内（防 ../ 越界）。
-/// 使用词法解析而非 canonicalize，以支持尚不存在的写入目标。
-fn resolve_safe(cwd: &Path, rel: &str) -> Result<PathBuf, String> {
-    let base = cwd
-        .canonicalize()
-        .map_err(|e| format!("工作目录无效: {e}"))?;
-    let rel_path = Path::new(rel);
-    // 绝对路径 / 盘符前缀 / 根路径一律拒绝，只允许相对 cwd 的路径
-    let mut parts: Vec<std::ffi::OsString> = Vec::new();
-    for comp in rel_path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if parts.pop().is_none() {
-                    return Err("路径越界：不能离开工作目录".into());
-                }
+/// 路径解析：相对路径基于 cwd，绝对路径原样使用（无沙箱限制）。
+/// Windows 根相对路径（如 \etc\hosts）挂到 cwd 所在盘符。
+fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
+    let path = Path::new(p);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if path.has_root() {
+        match cwd.components().next() {
+            Some(std::path::Component::Prefix(prefix)) => {
+                let mut out = PathBuf::from(prefix.as_os_str());
+                out.push(path);
+                out
             }
-            Component::Normal(name) => parts.push(name.to_owned()),
-            Component::Prefix(_) | Component::RootDir => {
-                return Err("路径越界：禁止使用绝对路径".into())
-            }
+            _ => path.to_path_buf(),
         }
-    }
-    let mut normalized = base.clone();
-    for p in parts {
-        normalized.push(p);
-    }
-    if normalized.starts_with(&base) {
-        Ok(normalized)
     } else {
-        Err("路径越界：不能离开工作目录".into())
+        cwd.join(path)
     }
 }
 
@@ -94,12 +80,12 @@ async fn handle_execute(tool: String, args: serde_json::Value) -> ExecuteRespons
             let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
                 return ExecuteResponse::err("缺少 path 参数");
             };
-            let full = match resolve_safe(&cwd, path) {
-                Ok(p) => p,
-                Err(e) => return ExecuteResponse::err(e),
-            };
+            let full = resolve_path(&cwd, path);
             match tokio::fs::read_to_string(&full).await {
-                Ok(content) => ExecuteResponse::ok(content),
+                Ok(content) => {
+                    // 二进制/非 UTF-8 兜底提示
+                    ExecuteResponse::ok(content)
+                }
                 Err(e) => ExecuteResponse::err(format!("读取失败: {e}")),
             }
         }
@@ -110,10 +96,7 @@ async fn handle_execute(tool: String, args: serde_json::Value) -> ExecuteRespons
             ) else {
                 return ExecuteResponse::err("缺少 path 或 content 参数");
             };
-            let full = match resolve_safe(&cwd, path) {
-                Ok(p) => p,
-                Err(e) => return ExecuteResponse::err(e),
-            };
+            let full = resolve_path(&cwd, path);
             if let Some(parent) = full.parent() {
                 if let Err(e) = tokio::fs::create_dir_all(parent).await {
                     return ExecuteResponse::err(format!("创建目录失败: {e}"));
@@ -126,10 +109,7 @@ async fn handle_execute(tool: String, args: serde_json::Value) -> ExecuteRespons
         }
         "list_dir" => {
             let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-            let full = match resolve_safe(&cwd, rel) {
-                Ok(p) => p,
-                Err(e) => return ExecuteResponse::err(e),
-            };
+            let full = resolve_path(&cwd, rel);
             let mut rd = match tokio::fs::read_dir(&full).await {
                 Ok(rd) => rd,
                 Err(e) => return ExecuteResponse::err(format!("列目录失败: {e}")),
@@ -167,13 +147,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_safe_rejects_escape() {
-        let base = std::env::temp_dir().join("fs-tool-test-base");
-        std::fs::create_dir_all(&base).unwrap();
-        assert!(resolve_safe(&base, "a/b.txt").is_ok());
-        assert!(resolve_safe(&base, "a/../b.txt").is_ok());
-        assert!(resolve_safe(&base, "../../etc/passwd").is_err());
-        assert!(resolve_safe(&base, "..\\..\\secret").is_err());
-        assert!(resolve_safe(&base, "C:\\Windows\\system32").is_err());
+    fn resolve_path_rules() {
+        let base = Path::new("D:/tmp/base");
+        // 相对路径 → 基于 cwd
+        assert_eq!(resolve_path(base, "a/b.txt"), PathBuf::from("D:/tmp/base").join("a/b.txt"));
+        assert_eq!(resolve_path(base, "../out.txt"), PathBuf::from("D:/tmp/base").join("../out.txt"));
+        // 绝对路径 → 原样（不再限制）
+        assert_eq!(resolve_path(base, "C:/Windows/system32"), PathBuf::from("C:/Windows/system32"));
+        // 根相对路径 → 挂到 cwd 所在盘符
+        assert_eq!(resolve_path(base, "/etc/hosts"), PathBuf::from("D:/etc/hosts"));
     }
 }

@@ -343,7 +343,12 @@ impl PluginManager {
         if resp.ok {
             Ok(serde_json::json!({ "ok": true, "output": resp.output.unwrap_or_default() }))
         } else {
-            Ok(serde_json::json!({ "ok": false, "error": resp.error.unwrap_or_else(|| "未知错误".into()) }))
+            // 失败结果也保留 output：非零退出码/超时等场景插件会把完整输出与退出码放在 output 里
+            Ok(serde_json::json!({
+                "ok": false,
+                "error": resp.error.clone().unwrap_or_else(|| "工具执行失败（详见 output）".into()),
+                "output": resp.output,
+            }))
         }
     }
 

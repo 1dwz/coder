@@ -2,7 +2,7 @@
 
 use std::convert::Infallible;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query as AxumQuery, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -10,6 +10,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
 
 use crate::agent::{self, ChatEvent};
 use crate::state::SharedState;
@@ -26,6 +27,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/chat", post(chat))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
+        .route("/api/skills", get(list_skills))
+        .route("/api/files", get(list_files))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/internal/register", post(register))
@@ -86,58 +89,61 @@ struct ChatReq {
     content: String,
 }
 
-/// SSE 对话端点：delta / tool_start / tool_result / error / done
+/// SSE 对话端点：delta / tool_start / tool_result / error / done（随 agent 执行实时下发）
 async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Response {
     if req.content.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "内容为空"}))).into_response();
     }
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<SseEvent, Infallible>>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<ChatEvent>(64);
     tokio::spawn(async move {
-        let outcome = agent::run_chat(state, req.session_id, req.content).await;
-        for ev in outcome.events {
-            let json = serde_json::to_string(&ev).unwrap_or_default();
-            if tx.send(Ok(SseEvent::default().data(json))).await.is_err() {
-                break;
-            }
-        }
-        // 终止事件兜底
+        let final_text = agent::run_chat(state, req.session_id, req.content, tx.clone()).await;
+        // 终止事件兜底（agent 内部不再发 done，统一在这里收尾）
         let _ = tx
-            .send(Ok(SseEvent::default().data(
-                serde_json::to_string(&ChatEvent::Done { text: outcome.final_text.unwrap_or_default() })
-                    .unwrap_or_default(),
-            )))
+            .send(ChatEvent::Done { text: final_text.unwrap_or_default() })
             .await;
     });
-    Sse::new(ReceiverStream::new(rx))
+    let stream = ReceiverStream::new(rx).map(|ev| {
+        let json = serde_json::to_string(&ev).unwrap_or_default();
+        Ok::<_, Infallible>(SseEvent::default().data(json))
+    });
+    Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
 }
 
 #[derive(serde::Serialize)]
 struct SettingsDto {
-    llm_base_url: String,
-    llm_api_key: String,
-    llm_model: String,
     system_prompt: String,
+    skills_dir: String,
+    llm_models: Vec<crate::settings::ModelCfg>,
+    llm_active: String,
+    max_iterations: usize,
 }
 
 async fn get_settings(State(state): State<SharedState>) -> Response {
     let get = |k: &str| state.db.get_setting(k).ok().flatten().unwrap_or_default();
     Json(SettingsDto {
-        llm_base_url: get("llm_base_url"),
-        llm_api_key: get("llm_api_key"),
-        llm_model: get("llm_model"),
         system_prompt: get("system_prompt"),
+        skills_dir: state
+            .db
+            .get_setting("skills_dir")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| crate::skills::resolve_dir(&state.db).to_string_lossy().into_owned()),
+        llm_models: crate::settings::load_models(&state.db),
+        llm_active: get("llm_active"),
+        max_iterations: crate::settings::max_iterations(&state.db),
     })
     .into_response()
 }
 
 #[derive(Deserialize)]
 struct SettingsPut {
-    llm_base_url: Option<String>,
-    llm_api_key: Option<String>,
-    llm_model: Option<String>,
     system_prompt: Option<String>,
+    skills_dir: Option<String>,
+    llm_models: Option<Vec<crate::settings::ModelCfg>>,
+    llm_active: Option<String>,
+    max_iterations: Option<usize>,
 }
 
 async fn put_settings(State(state): State<SharedState>, Json(req): Json<SettingsPut>) -> Response {
@@ -147,24 +153,112 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
         }
         Ok(())
     };
-    let result = put("llm_base_url", &req.llm_base_url)
-        .and_then(|_| put("llm_api_key", &req.llm_api_key))
-        .and_then(|_| put("llm_model", &req.llm_model))
-        .and_then(|_| put("system_prompt", &req.system_prompt));
+    let result = (|| -> anyhow::Result<()> {
+        put("system_prompt", &req.system_prompt)?;
+        put("skills_dir", &req.skills_dir)?;
+        if let Some(n) = req.max_iterations {
+            // 0 视为恢复默认（读取端 0/未设置都回落 DEFAULT_MAX_ITERATIONS）
+            state.db.set_setting("max_iterations", &n.to_string())?;
+        }
+        if let Some(models) = &req.llm_models {
+            let active = req
+                .llm_active
+                .clone()
+                .or_else(|| models.first().map(|m| m.name.clone()))
+                .unwrap_or_default();
+            crate::settings::save_models(&state.db, models, &active)?;
+        } else if let Some(active) = &req.llm_active {
+            // 仅切换当前模型
+            state.db.set_setting("llm_active", active)?;
+        }
+        Ok(())
+    })();
     if let Err(e) = result {
         return server_err(e);
     }
     StatusCode::NO_CONTENT.into_response()
 }
 
+async fn list_skills(State(state): State<SharedState>) -> Response {
+    let dir = crate::skills::resolve_dir(&state.db);
+    Json(serde_json::json!({
+        "dir": dir.to_string_lossy(),
+        "skills": crate::skills::list(&dir),
+    }))
+    .into_response()
+}
+
 async fn list_tools(State(state): State<SharedState>) -> Response {
     Json(state.plugins.status().await).into_response()
+}
+
+#[derive(Deserialize)]
+struct FilesQuery {
+    session_id: String,
+    #[serde(default)]
+    q: String,
+}
+
+const FILE_LIST_LIMIT: usize = 200;
+const FILE_WALK_DEPTH: usize = 8;
+/// 遍历时跳过的目录（依赖/构建产物/版本库等）
+const SKIP_DIRS: &[&str] = &[
+    ".git", ".svn", ".hg", "node_modules", "target", "dist", "build", "out",
+    ".coder", ".codebuddy", "__pycache__", ".venv", "venv", ".idea", ".vscode",
+];
+
+/// @ 引用文件候选：递归列出会话工作目录下的文件（相对路径，/ 分隔，忽略大小写子串匹配 q）。
+async fn list_files(State(state): State<SharedState>, AxumQuery(q): AxumQuery<FilesQuery>) -> Response {
+    let Some(session) = state.db.get_session(&q.session_id).ok().flatten() else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+    };
+    let needle = q.q.to_lowercase();
+    let mut files = Vec::new();
+    collect_files(std::path::Path::new(&session.cwd), "", &needle, 0, &mut files);
+    files.sort();
+    files.truncate(FILE_LIST_LIMIT);
+    Json(files).into_response()
+}
+
+fn collect_files(dir: &std::path::Path, prefix: &str, needle: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > FILE_WALK_DEPTH || out.len() >= FILE_LIST_LIMIT {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut subdirs = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            if !SKIP_DIRS.contains(&name.to_lowercase().as_str()) && !name.starts_with('.') {
+                subdirs.push((path, format!("{prefix}{name}/")));
+            }
+        } else if meta.is_file() {
+            let rel = format!("{prefix}{name}");
+            if needle.is_empty() || rel.to_lowercase().contains(needle) {
+                out.push(rel);
+                if out.len() >= FILE_LIST_LIMIT {
+                    return;
+                }
+            }
+        }
+    }
+    for (sub, sub_prefix) in subdirs {
+        collect_files(&sub, &sub_prefix, needle, depth + 1, out);
+        if out.len() >= FILE_LIST_LIMIT {
+            return;
+        }
+    }
 }
 
 /// 弹出原生文件夹选择对话框，返回 {cwd}；用户取消时 cwd 为 null。
 async fn pick_workspace() -> Response {
     // rfd 同步对话框阻塞线程，放 blocking 池避免卡死异步运行时
     let picked = tokio::task::spawn_blocking(|| {
+        // 后台进程的对话框会被 Windows 压在浏览器后面，启动监视线程把它拉到前台
+        #[cfg(windows)]
+        crate::win_dialog::bring_to_front_when_seen("选择工作区目录");
         rfd::FileDialog::new()
             .set_title("选择工作区目录")
             .pick_folder()
@@ -227,12 +321,21 @@ struct Assets;
 async fn assets(uri: Uri) -> Response {
     let raw = uri.path().trim_start_matches('/');
     let path = if raw.is_empty() { "index.html" } else { raw };
+    // index.html 不缓存（引用带哈希的 assets）；哈希资源可永久缓存
+    let cache = if path == "index.html" || path.ends_with(".html") {
+        "no-cache"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
     match Assets::get(path) {
         Some(content) => {
             let mime = mime_guess::from_path(path).first_or_octet_stream().to_string();
             (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, mime)],
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, cache.to_string()),
+                ],
                 content.data,
             )
                 .into_response()
