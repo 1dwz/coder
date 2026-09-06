@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
   getSessions, getMessages, createSession, deleteSession,
-  getSettings, putSettings, getTools, streamChat,
+  getSettings, putSettings, getTools, streamChat, pickWorkspace, newWorkspace,
 } from './api.js'
 
 // ---------- 极简 markdown：段落 + ``` 代码块 ----------
@@ -74,7 +74,6 @@ export default function App() {
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
-  const [newCwd, setNewCwd] = useState('')
   const [showNew, setShowNew] = useState(false)
   const [settings, setSettings] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
@@ -100,13 +99,30 @@ export default function App() {
     try { setMessages(await getMessages(s.id)) } catch (e) { setError(String(e)) }
   }
 
-  async function handleNewSession() {
-    if (!newCwd.trim()) return
+  async function startSession(cwd) {
+    if (!cwd) return
     try {
-      const s = await createSession(newCwd.trim())
-      setShowNew(false); setNewCwd('')
+      const s = await createSession(cwd)
+      setShowNew(false)
       await refreshSessions()
       setCurrent(s); setMessages([])
+    } catch (e) { setError(String(e.message || e)) }
+  }
+
+  // 弹出原生文件夹选择对话框
+  async function handlePickWorkspace() {
+    try {
+      const r = await pickWorkspace()
+      if (!r.cwd) return // 用户取消
+      await startSession(r.cwd)
+    } catch (e) { setError(String(e.message || e)) }
+  }
+
+  // 使用默认工作区 ~/.coder/workspace/日期
+  async function handleNewWorkspace() {
+    try {
+      const r = await newWorkspace()
+      await startSession(r.cwd)
     } catch (e) { setError(String(e.message || e)) }
   }
 
@@ -241,12 +257,16 @@ export default function App() {
         <div className="modal-mask" onClick={() => setShowNew(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>新建任务</h3>
-            <label>工作目录（执行隔离边界）</label>
-            <input autoFocus value={newCwd} onChange={(e) => setNewCwd(e.target.value)}
-              placeholder="例如 D:\\MyFiles\\workspace\\demo" />
+            <p className="hint" style={{ marginTop: 0 }}>选择任务的工作区（即执行隔离边界），无需手动输入路径。</p>
+            <div className="new-actions">
+              <button className="btn primary full" onClick={handlePickWorkspace}>📂 打开已有工作区…</button>
+              <button className="btn full" onClick={handleNewWorkspace}>
+                ✨ 新建工作区
+                <div className="sub">~/.coder/workspace/{new Date().toISOString().slice(0, 10)}</div>
+              </button>
+            </div>
             <div className="modal-actions">
               <button className="btn" onClick={() => setShowNew(false)}>取消</button>
-              <button className="btn primary" onClick={handleNewSession}>创建</button>
             </div>
           </div>
         </div>

@@ -24,6 +24,8 @@ export const deleteSession = (id) => api(`/api/sessions/${id}`, { method: 'DELET
 export const getSettings = () => api('/api/settings')
 export const putSettings = (s) => api('/api/settings', { method: 'PUT', body: JSON.stringify(s) })
 export const getTools = () => api('/api/tools')
+export const pickWorkspace = () => api('/api/pick-workspace', { method: 'POST', body: '{}' })
+export const newWorkspace = () => api('/api/new-workspace', { method: 'POST', body: '{}' })
 
 /**
  * POST /api/chat 并逐行解析 SSE data: 事件，回调 onEvent(obj)。

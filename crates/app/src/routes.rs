@@ -26,6 +26,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/chat", post(chat))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
+        .route("/api/pick-workspace", post(pick_workspace))
+        .route("/api/new-workspace", post(new_workspace))
         .route("/internal/register", post(register))
         .with_state(state)
 }
@@ -157,6 +159,41 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
 
 async fn list_tools(State(state): State<SharedState>) -> Response {
     Json(state.plugins.status().await).into_response()
+}
+
+/// 弹出原生文件夹选择对话框，返回 {cwd}；用户取消时 cwd 为 null。
+async fn pick_workspace() -> Response {
+    // rfd 同步对话框阻塞线程，放 blocking 池避免卡死异步运行时
+    let picked = tokio::task::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("选择工作区目录")
+            .pick_folder()
+    })
+    .await
+    .ok()
+    .flatten();
+    match picked {
+        Some(p) => Json(serde_json::json!({ "cwd": p.to_string_lossy() })).into_response(),
+        None => Json(serde_json::json!({ "cwd": null })).into_response(),
+    }
+}
+
+/// 新建默认工作区：~/.coder/workspace/日期（已存在则复用），返回 {cwd}。
+async fn new_workspace() -> Response {
+    let home = match std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+    {
+        Ok(h) if !h.trim().is_empty() => std::path::PathBuf::from(h),
+        _ => return server_err(anyhow::anyhow!("无法定位用户主目录")),
+    };
+    let dir = home
+        .join(".coder")
+        .join("workspace")
+        .join(chrono::Local::now().format("%Y-%m-%d").to_string());
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return server_err(anyhow::anyhow!("创建工作区失败: {e}"));
+    }
+    Json(serde_json::json!({ "cwd": dir.to_string_lossy() })).into_response()
 }
 
 #[derive(Deserialize)]

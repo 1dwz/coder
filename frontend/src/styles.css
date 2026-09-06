@@ -129,6 +129,11 @@ body { background: var(--bg); color: var(--text); font: 14px/1.6 "Segoe UI", "Mi
 .modal .hint { color: var(--muted); font-size: 12px; margin-top: 10px; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 
+.new-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 6px; }
+.new-actions .sub { font-size: 11px; color: rgba(255,255,255,.75); font-weight: 400; margin-top: 2px; }
+button.btn.full .sub { color: var(--muted); }
+.modal .new-actions .btn { padding: 12px 14px; text-align: center; }
+
 .plugin-card { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin-bottom: 10px; }
 .plugin-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
 .plugin-head .hint { margin: 0 0 0 auto; }
