@@ -154,7 +154,14 @@ body {
 .assistant-body .table-wrap { overflow-x: auto; margin: 0 0 10px; border: 1px solid var(--border); border-radius: 10px; }
 .assistant-body table { border-collapse: collapse; width: 100%; font-size: 13px; }
 .md-body { white-space: normal; overflow-wrap: break-word; }
-.md-body > table { display: block; width: 100%; overflow-x: auto; margin: 0 0 10px; border: 1px solid var(--border); border-radius: 10px; }
+.md-body .table-wrap { overflow-x: auto; margin: 0 0 10px; border: 1px solid var(--border); border-radius: 10px; }
+.md-body > table, .md-body .table-wrap > table {
+  border-collapse: collapse; width: 100%; font-size: 13px;
+  table-layout: fixed;  /* 列宽按父容器等分，避免短内容列被压成几像素 */
+}
+.md-body .table-wrap th, .md-body .table-wrap td {
+  word-break: break-word;  /* 配合 fixed：长内容换行不溢出 */
+}
 .md-body :not(pre) > code {
   padding: 1px 6px; border-radius: 6px;
   background: rgba(79, 140, 255, .15); border: 1px solid rgba(79, 140, 255, .35);

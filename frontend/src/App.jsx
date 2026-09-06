@@ -109,6 +109,14 @@ function MarkdownBody({ html, caret }) {
       pre.replaceWith(wrap)
       wrap.append(head, pre)
     })
+    // 给 marked 输出的 table 包上可横向滚动的 wrapper（保留 table 的 display:table + width:100% 撑满算法）
+    el.querySelectorAll('table').forEach((table) => {
+      if (table.closest('.table-wrap')) return
+      const wrap = document.createElement('div')
+      wrap.className = 'table-wrap'
+      table.replaceWith(wrap)
+      wrap.append(table)
+    })
     // 流式光标：追加到最后一个块级元素末尾
     if (caret) {
       const blocks = el.querySelectorAll('p, li, h1, h2, h3, h4, td, th, pre')
