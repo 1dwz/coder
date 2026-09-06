@@ -1,0 +1,25 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "coder"
+path = "src/main.rs"
+
+[dependencies]
+common = { path = "../common" }
+axum.workspace = true
+tokio.workspace = true
+tokio-stream = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-embed = "8"
+mime_guess = "2"
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
