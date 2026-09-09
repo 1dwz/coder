@@ -1,5 +1,4 @@
 //! Shell 探测：pwsh > powershell > bash（排除 WSL）> cmd。
-//! 参考 pi bash 扩展的 detectShell。
 
 use std::path::PathBuf;
 

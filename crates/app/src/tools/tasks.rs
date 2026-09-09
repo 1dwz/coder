@@ -1,6 +1,6 @@
-//! 后台任务管理（参考 pi bash 扩展的 TaskManager）：
+//! 后台任务管理：
 //! run_background 启动 → wait_task 自动等待 / get_task_output 读输出 / kill_task 终止。
-//! 任务保存在内存中（插件进程存活期内有效）。
+//! 任务保存在内存中（主进程存活期内有效）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use common::ExecuteResponse;
 
-use crate::exec::{self, ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT, CREATE_NO_WINDOW};
-use crate::guard;
-use crate::shell::ShellInfo;
+use super::exec::{self, ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT, CREATE_NO_WINDOW};
+use super::guard;
+use super::shell::ShellInfo;
 
 const OUT_TEXT_CAP: usize = 1_000_000;
 const OUT_TAIL_KEEP: usize = 512_000;
@@ -192,31 +192,43 @@ impl TaskManager {
             inner.started_at = Some(now_ms());
         }
 
-        if let Some(input) = &input {
+        if let Some(input) = input {
             if let Some(mut si) = child.stdin.take() {
-                use tokio::io::AsyncWriteExt;
-                let _ = si.write_all(input.as_bytes()).await;
-                let _ = si.shutdown().await;
+                // 后台任务启动不能等待 stdin 完整写入；否则不读 stdin 的进程
+                // 会阻塞 run_background，且 watchdog 尚未建立。
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+                        let _ = si.write_all(input.as_bytes()).await;
+                        let _ = si.shutdown().await;
+                    }).await;
+                });
             }
         }
 
-        // 输出采集：stdout / stderr 各自独立 reader，逐块解码写入有界缓冲
+        // 输出采集：stdout / stderr 各自独立 reader，用流式解码器逐块解码（跨块保持多字节字符完整，
+        // 避免 8192 字节块边界切断 UTF-8 产生 U+FFFD）写入有界缓冲
         let is_ps = sh.is_powershell;
         if let Some(mut pipe) = child.stdout.take() {
             let task_r = task.clone();
             tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
                 let mut buf = [0u8; 8192];
+                let mut dec = exec::PipeDecoder::new(is_ps);
                 loop {
                     match pipe.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let text = exec::decode(&buf[..n], is_ps);
+                            let text = dec.push(&buf[..n]);
                             if !text.is_empty() {
                                 task_r.inner.lock().unwrap().stdout.append(&text);
                             }
                         }
                     }
+                }
+                let text = dec.finish();
+                if !text.is_empty() {
+                    task_r.inner.lock().unwrap().stdout.append(&text);
                 }
             });
         }
@@ -225,16 +237,21 @@ impl TaskManager {
             tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
                 let mut buf = [0u8; 8192];
+                let mut dec = exec::PipeDecoder::new(is_ps);
                 loop {
                     match pipe.read(&mut buf).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let text = exec::decode(&buf[..n], is_ps);
+                            let text = dec.push(&buf[..n]);
                             if !text.is_empty() {
                                 task_r.inner.lock().unwrap().stderr.append(&text);
                             }
                         }
                     }
+                }
+                let text = dec.finish();
+                if !text.is_empty() {
+                    task_r.inner.lock().unwrap().stderr.append(&text);
                 }
             });
         }
@@ -301,13 +318,13 @@ fn get_task(tm: &TaskManager, args: &serde_json::Value) -> Result<Arc<Task>, Exe
         return Err(ExecuteResponse::err("缺少 task_id 参数"));
     };
     tm.get(id).ok_or_else(|| {
-        // 区分两种情形：任务仅存于插件内存，插件重启（热替换/崩溃）后历史任务全部丢失；
+        // 区分两种情形：任务仅存于内存，主进程重启后历史任务全部丢失；
         // 否则即 ID 无效。附上当前内存中的任务清单便于核对。
         let known = tm.summary();
         ExecuteResponse::err(format!(
             "任务 {id} 不存在。可能原因：① ID 无效（核对 run_background 返回的 task_id）；\
-             ② 插件已重启，历史任务丢失（任务仅保存在内存中，需重新 run_background）。\n\
-             当前插件内存中的任务: {known}"
+             ② 服务已重启，历史任务丢失（任务仅保存在内存中，需重新 run_background）。\n\
+             当前内存中的任务: {known}"
         ))
     })
 }
@@ -349,6 +366,9 @@ pub async fn run_background(
 
     let task = tm.create(command, timeout);
     if let Err(e) = tm.launch(task.clone(), sh, cwd, env, input).await {
+        let mut inner = task.inner.lock().unwrap();
+        inner.status = "failed".into();
+        inner.ended_at = Some(now_ms());
         return ExecuteResponse::err(e);
     }
     ExecuteResponse::ok(format!(
@@ -380,7 +400,13 @@ pub async fn wait_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
     let deadline = tokio::time::Instant::now() + Duration::from_secs(max_wait);
 
     loop {
-        tokio::time::sleep(interval).await;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            let mut text = fmt_task(&task, 20);
+            text += &format!("\n\n等待超时（{max_wait}s），任务仍在运行；可再次调用 wait_task 继续等待，或用 get_task_output 查看进度。");
+            return ExecuteResponse::ok(text);
+        }
+        tokio::time::sleep(interval.min(remaining)).await;
         interval = interval.mul_f64(2.0).min(Duration::from_secs(60));
         if !task.inner.lock().unwrap().is_active() {
             return ExecuteResponse::ok(fmt_task(&task, 20));

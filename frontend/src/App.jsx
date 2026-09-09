@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { marked } from 'marked'
 import katex from 'katex'
 import 'katex/dist/katex.min.css'
@@ -6,6 +6,7 @@ import DOMPurify from 'dompurify'
 import {
   getSessions, getMessages, createSession, deleteSession,
   getSettings, putSettings, getTools, getSkills, getFiles, streamChat, pickWorkspace, newWorkspace,
+  getRules, getSessionTokens,
 } from './api.js'
 
 // ---------------- Markdown 渲染（marked + DOMPurify，离线打包） ----------------
@@ -75,7 +76,6 @@ const Svg = ({ children, size = 15, ...rest }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
     strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" {...rest}>{children}</svg>
 )
-const IcoBot = (p) => <Svg {...p}><rect x="4" y="8" width="16" height="12" rx="4" /><path d="M12 4v4M9 14h.01M15 14h.01M9.5 17.5h5" /></Svg>
 const IcoTerminal = (p) => <Svg {...p}><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M7 10l2.5 2L7 14M12.5 14H17" /></Svg>
 const IcoFolder = (p) => <Svg {...p}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></Svg>
 const IcoFile = (p) => <Svg {...p}><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></Svg>
@@ -84,6 +84,16 @@ const IcoWrench = (p) => <Svg {...p}><path d="M14.7 6.3a4 4 0 0 0 5 5l-9.4 9.4a2
 const IcoClock = (p) => <Svg {...p}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></Svg>
 const IcoChevron = ({ size = 13 }) => <Svg size={size}><path d="M6 9l6 6 6-6" /></Svg>
 const IcoUp = (p) => <Svg strokeWidth="2.2" {...p}><path d="M12 19V5M5 12l7-7 7 7" /></Svg>
+
+/// Token 数紧凑格式：&lt;1000 → "950"；&lt;10k → "9.5k"；&lt;10m → "150k"；&ge;10m → "8.1m"。
+/// 与 octopus 顶栏展示口径一致，用于「输入总 / 输出总 / 当前上下文」四段。
+const fmtToken = (n) => {
+  const v = Math.max(0, Number(n) || 0)
+  if (v < 1000) return String(v)
+  if (v < 10_000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k'
+  if (v < 10_000_000) return (v / 1000).toFixed(v < 100_000 ? 1 : 0).replace(/\.0$/, '') + 'k'
+  return (v / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'm'
+}
 
 // ---------------- 模糊匹配 ----------------
 /// query 是 text 的子序列即命中（如 "fs" → "find-skills"）。
@@ -115,7 +125,7 @@ function Fuzzy({ text, idx }) {
 }
 
 // ---------------- Markdown 渲染体 ----------------
-function MarkdownBody({ html, caret }) {
+function MarkdownBody({ html }) {
   const ref = useRef(null)
   useEffect(() => {
     const el = ref.current
@@ -146,21 +156,7 @@ function MarkdownBody({ html, caret }) {
       table.replaceWith(wrap)
       wrap.append(table)
     })
-    // 流式光标：追加到最后一个块级元素末尾
-    if (caret) {
-      const blocks = el.querySelectorAll('p, li, h1, h2, h3, h4, td, th, pre')
-      const last = blocks[blocks.length - 1]
-      if (last) {
-        const s = document.createElement('span')
-        s.className = 'caret'
-        last.appendChild(s)
-      } else {
-        const p = document.createElement('p')
-        p.innerHTML = '<span class="caret"></span>'
-        el.appendChild(p)
-      }
-    }
-  }, [html, caret])
+  }, [html])
   async function handleCopy(e) {
     // 页内锚点：就地平滑滚动到对应标题，不改 URL、不开新窗口
     const a = e.target.closest('a')
@@ -202,10 +198,56 @@ function CodeBlock({ lang, code }) {
   )
 }
 
-function Markdown({ text, caret }) {
-  if (!text) return caret ? <p><span className="caret" /></p> : null
+function Markdown({ text }) {
+  if (!text) return null
   const html = DOMPurify.sanitize(marked.parse(String(text)))
-  return <MarkdownBody html={html} caret={caret} />
+  return <MarkdownBody html={html} />
+}
+
+/// 消息装饰：为渲染补充展示派生字段（不改后端数据）：
+/// 1. 同轮（同一 assistant tool_calls）并发的多个 tool 消息，首个标记 group_start + group_size，
+///    渲染时插入「本轮 N 个工具并行执行」分组头，避免被读成先后依赖。
+/// 2. run_background 启动的后台任务与后续 wait_task / get_task_output / kill_task 关联：
+///    按 task_id 精确匹配（从 run_background 的 tool_result 提取），
+///    把后台命令注入 wait 系卡片（msg.bg_cmd），摘要不再显示裸 task_id。
+function decorateMessages(msgs) {
+  const out = [...msgs]
+  // --- 并行分组：同一个 assistant tool_calls 轮连续排布的多个 tool 消息归为一组 ---
+  // 后端按 calls 顺序落库：assistant(带 tool_calls) → tool × N（连续）→ 下一轮 assistant/文本。
+  // 因此连续 tool 且前一个是 assistant(tool_calls) 的第一条，就是该组起点。
+  for (let i = 0; i < out.length; i++) {
+    const m = out[i]
+    if (m.role !== 'tool') continue
+    const prev = out[i - 1]
+    const isFirstAfterAssistant = prev && prev.role === 'assistant'
+    const nxtTool = out[i + 1] && out[i + 1].role === 'tool'
+    if (isFirstAfterAssistant && nxtTool) {
+      let size = 1
+      for (let j = i + 1; j < out.length && out[j].role === 'tool'; j++) size++
+      m.group_start = true
+      m.group_size = size
+    }
+  }
+  // --- 后台任务：run_background → task_id → 命令 映射（task_id 出自其 tool_result 的“任务 ID:”行）---
+  const cmdByTask = {}
+  for (const m of out) {
+    if (m.role !== 'tool' || m.tool_name !== 'run_background') continue
+    const res = parseJson(m.tool_result)
+    const outText = typeof res?.output === 'string' ? res.output : ''
+    const mm = /任务\s*ID[:：]\s*(\S+)/.exec(outText)
+    if (!mm) continue
+    const args = parseJson(m.tool_args) || {}
+    if (typeof args.command === 'string' && args.command.trim()) {
+      cmdByTask[mm[1]] = args.command.trim()
+    }
+  }
+  for (const m of out) {
+    if (m.role !== 'tool' || !(m.tool_name === 'wait_task' || m.tool_name === 'get_task_output' || m.tool_name === 'kill_task')) continue
+    const args = parseJson(m.tool_args) || {}
+    const id = String(args.task_id || '')
+    if (cmdByTask[id]) m.bg_cmd = cmdByTask[id]
+  }
+  return out
 }
 
 // ---------------- 工具调用：紧凑可折叠行 ----------------
@@ -215,7 +257,7 @@ const fmtLocalDate = (d) =>
 /// 工作目录显示名（取最后一段路径）
 const wsBasename = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() || cwd
 
-function SessionRow({ s, current, onOpen, onDelete }) {
+function SessionRow({ s, current, onOpen, onDelete, running }) {
   return (
     <div
       className={`session ${current?.id === s.id ? 'active' : ''}`}
@@ -223,6 +265,7 @@ function SessionRow({ s, current, onOpen, onDelete }) {
       title={s.cwd}
     >
       <span className="s-title">{s.title || '任务'}</span>
+      {running && <span className="s-run" title="该会话正在执行中" />}
       <span className="s-time" title={`创建于 ${(s.created_at || '').slice(0, 19).replace('T', ' ')}`}>
         {(s.updated_at || s.created_at || '').slice(5, 16).replace('T', ' ')}
       </span>
@@ -233,14 +276,15 @@ function SessionRow({ s, current, onOpen, onDelete }) {
 const TOOL_ICONS = { terminal: IcoTerminal, file: IcoFile, pencil: IcoEdit, folder: IcoFolder, tool: IcoWrench, clock: IcoClock }
 const TOOL_META = {
   run_command: { label: '运行命令', icon: 'terminal', kind: 'command', key: 'command' },
-  run_background: { label: '后台运行', icon: 'terminal', kind: 'command', key: 'command' },
-  wait_task: { label: '等待任务完成', icon: 'clock', kind: 'path', key: 'task_id' },
-  get_task_output: { label: '读取任务输出', icon: 'file', kind: 'path', key: 'task_id' },
-  kill_task: { label: '终止任务', icon: 'wrench', kind: 'path', key: 'task_id' },
+  run_background: { label: '后台运行命令', icon: 'terminal', kind: 'command', key: 'command' },
+  wait_task: { label: '等待后台任务完成', icon: 'clock', kind: 'path', key: 'task_id' },
+  get_task_output: { label: '读取后台任务输出', icon: 'file', kind: 'path', key: 'task_id' },
+  kill_task: { label: '终止后台任务', icon: 'wrench', kind: 'path', key: 'task_id' },
   read_file: { label: '读取文件', icon: 'file', kind: 'path', key: 'path' },
   write_file: { label: '写入文件', icon: 'pencil', kind: 'path', key: 'path' },
   list_dir: { label: '列出目录', icon: 'folder', kind: 'path', key: 'path' },
   use_skill: { label: '读取技能', icon: 'file', kind: 'name', key: 'name' },
+  spawn_subagent: { label: '派发子代理', icon: 'tool', kind: 'subagent' },
 }
 
 function parseJson(s) { try { return JSON.parse(s) } catch { return null } }
@@ -263,6 +307,15 @@ function backfillToolArgs(msgs) {
   )
 }
 
+/// wait_task / get_task_output / kill_task 摘要：关联同组 run_background 的真实命令，否则显示裸 task_id。
+/// （无 run_background 的记录如旧版历史会回退到裸 task_id。）
+function describeTaskCard(msg, args, meta) {
+  const id = String(args[meta.key] || '')
+  if (!id) return ''
+  const cmd = msg.bg_cmd
+  return cmd ? `#${id.slice(-4)} ${cmd}` : id
+}
+
 function ToolRow({ msg }) {
   const args = parseJson(msg.tool_args) || {}
   const meta = TOOL_META[msg.tool_name] || { label: msg.tool_name || '工具', icon: 'tool', kind: 'path', key: 'path' }
@@ -271,10 +324,27 @@ function ToolRow({ msg }) {
   const failed = res && res.ok === false
   const done = !!msg.tool_result
   const [open, setOpen] = useState(false)
+  const startRef = useRef(Date.now())   // 运行计时起点（挂载时刻 ≈ tool_start 到达）
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  // 工具运行中：每秒刷新当前时间，驱动「⚙ 运行中 · 12s」计时；tool_result 到达后停表
+  useEffect(() => {
+    if (!msg.running) return
+    const t = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [msg.running])
 
   useEffect(() => { if (failed) setOpen(true) }, [failed])
 
-  const summary = args[meta.key] || ''
+  let summary = ''
+  if (meta.kind === 'subagent') {
+    const tasks = Array.isArray(args.tasks) ? args.tasks : []
+    summary = tasks.length ? `${tasks.length} 个子任务` : (args.task || '')
+  } else if (msg.tool_name === 'wait_task' || msg.tool_name === 'get_task_output' || msg.tool_name === 'kill_task') {
+    summary = describeTaskCard(msg, args, meta)
+  } else {
+    summary = args[meta.key] || ''
+  }
   const body = res ? (res.output ?? res.error) : ''
   const bodyText = typeof body === 'string' ? body : JSON.stringify(body ?? '', null, 2)
   const duration = msg.elapsed_ms ?? (res && res.duration_ms)
@@ -285,27 +355,28 @@ function ToolRow({ msg }) {
         <span className="ico"><Icon /></span>
         <span className="label">{meta.label}</span>
         {summary && <span className="meta" title={String(summary)}>{String(summary)}</span>}
-        <span className="state">
-          {msg.running && <><span className="dot-run" /> 运行中</>}
-          {!msg.running && failed && <span className="err-text">✗ 运行失败{duration != null ? ` · ${fmtDuration(duration)}` : ''}</span>}
-          {!msg.running && !failed && done && <span className="ok-text">✓ 运行成功{duration != null ? ` · ${fmtDuration(duration)}` : ''}</span>}
-          {!msg.running && !done && <span className="dim-text">待执行</span>}
-        </span>
+        {msg.running && <span className="state running"><span className="spinner" />运行中 · {fmtDuration(nowMs - startRef.current)}</span>}
+        {(failed || done) && <span className="state">
+          {failed && <span className="err-text">✗ 运行失败{duration != null ? ` · ${fmtDuration(duration)}` : ''}</span>}
+          {!failed && done && <span className="ok-text">✓ 运行成功{duration != null ? ` · ${fmtDuration(duration)}` : ''}</span>}
+        </span>}
         <span className="chev"><IcoChevron /></span>
       </div>
       <div className="tool-body">
         {meta.kind === 'command' && args.command && <CodeBlock lang="bash" code={String(args.command)} />}
         {meta.kind === 'path' && args.path && <div className="kv">路径：<code>{String(args.path)}</code></div>}
         {meta.kind === 'name' && summary && <div className="kv">技能：<code>{String(summary)}</code></div>}
-        {done && (
-          <>
-            <div className="result-line">
-              <span className={`badge ${failed ? 'badge-err' : 'badge-ok'}`}>{failed ? '✗' : '✓'}</span>
-              <span className={failed ? 'err-text' : 'ok-text'}>{failed ? '运行失败' : '运行成功'}</span>
-            </div>
-            {bodyText && <pre className="result-preview">{bodyText.length > 4000 ? `${bodyText.slice(0, 4000)}\n…（已截断）` : bodyText}</pre>}
-          </>
-        )}
+        {meta.kind === 'subagent' && Array.isArray(args.tasks) && args.tasks.map((t, i) => (
+          <div key={i} className="kv">子任务 {i + 1}：<code>{String(t.name || t.task || '')}</code></div>
+        ))}
+        {done && meta.kind === 'subagent' && Array.isArray(res?.results) && res.results.map((r, i) => (
+          <div key={i} className="subagent-result">
+            <div className="kv">返回 · {String(r.name || '')} · <span className={r.status === 'failed' ? 'err-text' : (r.status === 'done' ? 'ok-text' : 'dim-text')}>{r.status || 'done'}</span></div>
+            {typeof r.result === 'string' && r.result && <pre className="result-preview">{r.result.length > 4000 ? `${r.result.slice(0, 4000)}\n…（已截断）` : r.result}</pre>}
+            {r.status === 'failed' && typeof r.error === 'string' && r.error && <pre className="result-preview">{r.error}</pre>}
+          </div>
+        ))}
+        {done && bodyText && <pre className="result-preview">{bodyText.length > 4000 ? `${bodyText.slice(0, 4000)}\n…（已截断）` : bodyText}</pre>}
       </div>
     </div>
   )
@@ -317,32 +388,41 @@ function fmtDuration(ms) {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${s % 60}s`
 }
 
-function AssistantStatus({ msg }) {
-  if (msg.streaming) return <span className="assistant-status thinking"><span className="spin" /> 正在思考…</span>
+/// 流式中显示原始文本，避免每个 delta 都跑 marked + DOMPurify。
+function AssistantBody({ msg }) {
+  if (msg.streaming) {
+    // pre-wrap 会把文本开头的换行(模型常以 \n 开头/工具后先空行)渲染成整行空白 → 剥掉，避免工具卡与文字间出现大空隙
+    const text = (msg.content || '').replace(/^\n+/, '')
+    return <div className="assistant-body assistant-body-streaming">{text}</div>
+  }
+  return <div className="assistant-body"><Markdown text={msg.content} /></div>
+}
+
+/// 阶段指示（发送后/思考/工具执行等空白期给用户反馈，避免"发送了却没反应"）
+/// 渲染为底部固定状态条，不插入消息流 → 永不批量、不与工具卡片纠缠。
+/// 仅当当前活跃气泡为空（没有文字在流）时才显示，文字流式出现后自动隐藏。
+const PHASE_LABEL = { thinking: '正在思考…', tool: '工具执行中…', subagent: '子代理执行中…' }
+function WorkChip({ phase, visible }) {
+  if (!phase || !visible) return null
   return (
-    <span className="assistant-status">
-      <span className="tick">✓</span> 已完成{msg.elapsed ? ` · ${msg.elapsed}` : ''}
-    </span>
+    <div className="work-chip">
+      <span className="work-dots"><i /><i /><i /></span>
+      <span>{PHASE_LABEL[phase] || '工作中…'}</span>
+    </div>
   )
 }
 
 function MessageView({ msg }) {
   if (msg.role === 'user') {
-    return (
-      <div className="msg-user"><div className="bubble"><Markdown text={msg.content} /></div></div>
-    )
+    return <div className="msg-user"><div className="bubble"><Markdown text={msg.content} /></div></div>
   }
   if (msg.role === 'assistant') {
-    return (
-      <div className="msg-assistant">
-        <div className="assistant-head">
-          <span className="avatar"><IcoBot size={15} /></span>
-          <span className="assistant-name">Coder</span>
-          <AssistantStatus msg={msg} />
-        </div>
-        <div className="assistant-body"><Markdown text={msg.content} caret={msg.streaming} /></div>
-      </div>
-    )
+    const text = (msg.content || '').trim()
+    if (!text) return null
+    return <div className="msg-assistant"><AssistantBody msg={msg} /></div>
+  }
+  if (msg.group_start) {
+    return <><div className="tool-group">↳ 本轮 {msg.group_size} 个工具并行执行</div><ToolRow msg={msg} /></>
   }
   return <ToolRow msg={msg} />
 }
@@ -355,14 +435,23 @@ export default function App() {
   const [current, setCurrent] = useState(null)
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState(false)   // 当前视图会话是否有回合在跑（切到运行中会话时恢复 true）
+  const [runPhase, setRunPhase] = useState(null)   // 回合反馈阶段：thinking / tool / subagent / null
   const [showNew, setShowNew] = useState(false)
   const [showTasks, setShowTasks] = useState(true)     // 侧栏「任务」列表折叠
   const [wsOpen, setWsOpen] = useState({})             // 各工作区分组折叠（默认展开）
   const [settings, setSettings] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
   const [showTools, setShowTools] = useState(false)
+  const [modelSecOpen, setModelSecOpen] = useState(true)    // 设置页：模型分区折叠
+  const [genSecOpen, setGenSecOpen] = useState(true)        // 设置页：通用分区折叠
+  const [expandedModels, setExpandedModels] = useState({})  // 设置页：各模型卡展开状态（默认仅当前模型展开）
+  const [wsRules, setWsRules] = useState([])                // 工具弹窗：当前工作区规则列表
   const [error, setError] = useState('')
+  const [sessionTokens, setSessionTokens] = useState({
+    prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0,
+    cache_read_tokens: 0, cache_write_tokens: 0,
+  })                                       // 顶栏 token 面板：切会话读历史汇总，流式期间累加本轮
   const [mention, setMention] = useState(null)          // { type: '@'|'/', start, query }
   const [mentionItems, setMentionItems] = useState([])
   const [mentionIdx, setMentionIdx] = useState(0)
@@ -370,9 +459,34 @@ export default function App() {
   const bottomRef = useRef(null)
   const abortRef = useRef(null)
   const taRef = useRef(null)
+  const turnRef = useRef({ assistantId: null })        // 当前回合：用于工具调用插在 assistant 气泡之间
+  const busyRef = useRef(false)                        // busy 镜像：定时器回调里读最新值
+  busyRef.current = busy
+  const currentIdRef = useRef(null)                    // 最新 current.id 镜像：流式回调/状态条判定是否仍对应当前会话
+  currentIdRef.current = current?.id ?? null
+  const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
+  const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
+  const lastEventAtRef = useRef(0)                     // 最近一次收到 SSE 事件的时间戳（delta/工具起止/子代理等）
+  const runningToolsRef = useRef(0)                    // 正在执行中的工具数（含并行、含 spawn_subagent）
+
+  // busy 期间兜底驱动 runPhase：超过 3s 无任何事件时，按「是否有工具在跑」给出反馈——
+  // 有工具在跑 → tool（长时间工具执行也有反馈）；否则 → thinking（等待 LLM 首 delta/思考）。
+  // 仅当仍在回合所属会话时设置 runPhase（切走后不更新旧会话的反馈状态）。
+  useEffect(() => {
+    if (!busy) { setRunPhase(null); return }
+    const tick = () => {
+      if (!busyRef.current) return
+      if (turnSessionIdRef.current !== currentIdRef.current) return
+      if (Date.now() - lastEventAtRef.current > 3000) {
+        setRunPhase(runningToolsRef.current > 0 ? 'tool' : 'thinking')
+      }
+    }
+    const timer = setInterval(tick, 1000)
+    return () => clearInterval(timer)
+  }, [busy])
 
   const refreshSessions = () => getSessions().then(setSessions).catch((e) => setError(String(e.message || e)))
-  const refreshTools = () => getTools().then(setTools).catch(() => {})
+  const refreshTools = () => getTools().then((r) => setTools(r.tools || [])).catch(() => {})
   const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})
 
   useEffect(() => {
@@ -465,6 +579,22 @@ export default function App() {
   async function openSession(s) {
     setCurrent(s)
     allFilesRef.current = null
+    // 切会话先清 token 面板，再从后端拉历史汇总（含最近一次 prompt_tokens 作为"当前上下文占用"）
+    setSessionTokens({ prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
+    // 切走后旧回合不再影响新会话视图；若新会话本身有回合在跑，恢复其 busy/反馈
+    setRunPhase(turnSessionIdRef.current === s.id ? runPhase : null)
+    setBusy(turnSessionIdRef.current === s.id)
+    turnRef.current = { assistantId: null }
+    try {
+      const t = await getSessionTokens(s.id)
+      setSessionTokens({
+        prompt_tokens_billed: t.prompt_tokens_billed || 0,
+        completion_tokens: t.completion_tokens || 0,
+        current_prompt_tokens: t.current_prompt_tokens || 0,
+        cache_read_tokens: t.cache_read_tokens || 0,
+        cache_write_tokens: t.cache_write_tokens || 0,
+      })
+    } catch { /* token 端点缺失不影响主流程 */ }
     try { setMessages(backfillToolArgs(await getMessages(s.id))) } catch (e) { setError(String(e.message || e)) }
   }
 
@@ -476,6 +606,7 @@ export default function App() {
       await refreshSessions()
       allFilesRef.current = null
       setCurrent(s); setMessages([])
+      setSessionTokens({ prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
     } catch (e) { setError(String(e.message || e)) }
   }
 
@@ -507,34 +638,150 @@ export default function App() {
     if (!current || !input.trim() || busy) return
     const content = input.trim()
     setInput(''); setBusy(true); setError(''); setMention(null)
-    const startedAt = Date.now()
+    lastEventAtRef.current = Date.now()
+    runningToolsRef.current = 0
+    const turnId = Date.now()
+    const turnNo = ++turnNoRef.current
+    turnSessionIdRef.current = current.id
+    const initialAssistantId = `a-${turnId}-init`
+    turnRef.current = { assistantId: initialAssistantId }
+    setRunPhase('thinking')
     setMessages((m) => [...m,
-      { id: Date.now(), role: 'user', content },
-      { id: Date.now() + 1, role: 'assistant', content: '', streaming: true },
+      { id: turnId, role: 'user', content },
+      { id: initialAssistantId, role: 'assistant', content: '', streaming: true },
     ])
     const ctrl = new AbortController()
     abortRef.current = ctrl
+
+    // 前端打字机队列：网络层可以一次收到一大段 delta，界面按稳定节奏逐字显示。
+    // 在 tool_start / done 边界等待队列排空，避免工具卡片或完成状态跑到文字前面。
+    const TYPEWRITER_INTERVAL = 16
+    const TYPEWRITER_STEP = 3
+    let queuedText = ''
+    let typewriterTimer = null
+    let typewriterStopped = false
+    const drainWaiters = []
+
+    const resolveDrainWaiters = () => {
+      if (queuedText.length > 0 || drainWaiters.length === 0) return
+      const waiters = drainWaiters.splice(0)
+      waiters.forEach((resolve) => resolve())
+    }
+    const typewriterTick = () => {
+      if (typewriterStopped) {
+        queuedText = ''
+        typewriterTimer = null
+        resolveDrainWaiters()
+        return
+      }
+      if (!queuedText) {
+        typewriterTimer = null
+        resolveDrainWaiters()
+        return
+      }
+      // 按 Unicode code point 切分，避免 emoji/扩展字符被 UTF-16 slice 拆坏。
+      const points = Array.from(queuedText)
+      const chunk = points.slice(0, TYPEWRITER_STEP).join('')
+      queuedText = queuedText.slice(chunk.length)
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.id === turnRef.current.assistantId)
+        if (idx < 0) return prev
+        const copy = [...prev]
+        copy[idx] = { ...copy[idx], content: (copy[idx].content || '') + chunk }
+        return copy
+      })
+      typewriterTimer = setTimeout(typewriterTick, TYPEWRITER_INTERVAL)
+    }
+    const enqueueText = (text) => {
+      if (!text || typewriterStopped) return
+      queuedText += text
+      if (typewriterTimer === null) typewriterTimer = setTimeout(typewriterTick, 0)
+    }
+    const drainText = () => {
+      if (!queuedText) return Promise.resolve()
+      return new Promise((resolve) => {
+        drainWaiters.push(resolve)
+        if (typewriterTimer === null) typewriterTimer = setTimeout(typewriterTick, 0)
+      })
+    }
+
     try {
-      await streamChat(current.id, content, (ev) => {
+      await streamChat(current.id, content, async (ev) => {
+        // 回合代际守卫：若期间又发起了新回合（切到别的会话发送），本回合事件不再触碰视图，
+        // 后台继续跑，结束由 finally 兜底刷新侧栏（运行标记/排序以 DB 为准）
+        if (turnNoRef.current !== turnNo) return
+        // delta 只进入队列；tool_start/done 先等队列排空，保持事件与文字顺序。
+        if (ev.type === 'delta') {
+          lastEventAtRef.current = Date.now()
+          enqueueText(ev.text)
+          return
+        }
+        if (ev.type === 'tool_start' || ev.type === 'done') await drainText()
+        // usage 事件：本轮 LLM 调用真实用量（后端已从 provider 响应提取，不手动计算）。
+        // 一轮对话可能触发多次 LLM 调用（工具回合），这里对每个 usage 事件做增量累加。
+        // 注意：sessionTokens 已由 openSession/startSession 用后端历史汇总初始化（含本轮之外），
+        // 所以"累加"而不是"重置"，避免丢失切换会话前的累计值。
+        if (ev.type === 'usage') {
+          lastEventAtRef.current = Date.now()
+          setSessionTokens((t) => ({
+            ...t,
+            prompt_tokens_billed: (t.prompt_tokens_billed || 0) + (ev.prompt_tokens_billed || 0),
+            completion_tokens: (t.completion_tokens || 0) + (ev.completion_tokens || 0),
+            current_prompt_tokens: ev.current_prompt_tokens || (ev.prompt_tokens || 0),
+            cache_read_tokens: (t.cache_read_tokens || 0) + (ev.cache_read_tokens || 0),
+            cache_write_tokens: (t.cache_write_tokens || 0) + (ev.cache_write_tokens || 0),
+          }))
+          return
+        }
+        // 阶段反馈（在消息更新外设置，避免 updater 副作用）
+        if (ev.type === 'tool_start') {
+          runningToolsRef.current += 1
+          lastEventAtRef.current = Date.now()
+          setRunPhase(ev.tool === 'spawn_subagent' ? 'subagent' : 'tool')
+        } else if (ev.type === 'tool_result') {
+          runningToolsRef.current = Math.max(0, runningToolsRef.current - 1)
+          lastEventAtRef.current = Date.now()
+          // 工具结束 → 回到思考；若同轮还有并行工具在跑则保持 tool
+          setRunPhase(runningToolsRef.current > 0 ? 'tool' : 'thinking')
+        } else if (ev.type === 'subagent_start' || ev.type === 'subagent_done') {
+          lastEventAtRef.current = Date.now()
+          if (ev.type === 'subagent_start' || runningToolsRef.current > 0) setRunPhase('subagent')
+        }
         setMessages((prev) => {
           const copy = [...prev]
-          const last = copy[copy.length - 1]
-          if (ev.type === 'delta') {
-            copy[copy.length - 1] = { ...last, content: (last.content || '') + ev.text }
-          } else if (ev.type === 'tool_start') {
-            copy.splice(copy.length - 1, 0, {
+          if (ev.type === 'tool_start') {
+            // 工具调用插在「当前正在流式的 assistant 气泡」前面。
+            // 若当前 assistant 已有内容，先把它「冻结」(streaming=false) 再新建一个空 assistant 放在工具之后，
+            // 让 post-tool 文本自然出现在工具卡片下方（与对话流对齐，避免工具永远置顶）。
+            const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
+            if (idx < 0) return prev
+            const hasContent = (copy[idx].content || '').length > 0
+            copy.splice(idx, 0, {
               id: `t-${ev.call_id || Date.now()}`, role: 'tool', call_id: ev.call_id,
               tool_name: ev.tool, tool_args: JSON.stringify(ev.args), running: true,
             })
+            if (hasContent) {
+              copy[idx] = { ...copy[idx], streaming: false }
+              const nextAssistantId = `a-${turnId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+              turnRef.current = { assistantId: nextAssistantId }
+              copy.splice(idx + 2, 0, { id: nextAssistantId, role: 'assistant', content: '', streaming: true })
+            }
           } else if (ev.type === 'tool_result') {
             let ti = copy.findIndex((m) => m.role === 'tool' && m.call_id && m.call_id === ev.call_id)
             if (ti < 0) ti = copy.findIndex((m) => m.role === 'tool' && m.tool_name === ev.tool && m.tool_result === undefined)
             if (ti >= 0) copy[ti] = { ...copy[ti], tool_result: ev.result, running: false, elapsed_ms: ev.elapsed_ms }
           } else if (ev.type === 'error') {
-            copy[copy.length - 1] = { ...last, content: `${last.content || ''}\n\n[错误] ${ev.message}` }
+            const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
+            if (idx >= 0) copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n[错误] ${ev.message}` }
+          } else if (ev.type === 'subagent_start') {
+            // 子代理进度事件：不影响消息流（spawn_subagent 工具卡片已展示执行中）
           } else if (ev.type === 'done') {
-            const text = ev.text && last.content !== ev.text ? ev.text : last.content
-            copy[copy.length - 1] = { ...last, content: text, elapsed: fmtDuration(Date.now() - startedAt) }
+            // done 事件只是兜底收尾，文本已通过 delta 实时下发：只冻结当前 assistant 气泡
+            const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
+            if (idx >= 0) {
+              const text = ev.text && copy[idx].content !== ev.text ? ev.text : copy[idx].content
+              copy[idx] = { ...copy[idx], content: text, streaming: false }
+            }
           }
           return copy
         })
@@ -542,11 +789,39 @@ export default function App() {
     } catch (e) {
       if (e.name !== 'AbortError') setError(String(e.message || e))
     } finally {
-      setBusy(false)
-      setMessages((prev) => prev.map((m) => ({
-        ...m, streaming: false, running: m.role === 'tool' ? false : m.running,
-      })))
-      refreshSessions()
+      // 代际守卫：仅最新回合的 finally 才复位全局状态（旧回合结束不得影响新回合）
+      const isLastTurn = turnNoRef.current === turnNo
+      const wasCurrentSession = turnSessionIdRef.current === currentIdRef.current
+      typewriterStopped = true
+      if (typewriterTimer !== null) clearTimeout(typewriterTimer)
+      queuedText = ''
+      drainWaiters.splice(0).forEach((resolve) => resolve())
+      runningToolsRef.current = 0
+      if (isLastTurn) turnSessionIdRef.current = null
+      if (isLastTurn && wasCurrentSession) {
+        // 本回合仍是当前会话 → 复位视图并以后端 DB 权威汇总刷新 token 面板
+        setRunPhase(null)
+        setBusy(false)
+        turnRef.current = { assistantId: null }
+        setMessages((prev) => prev.map((m) => ({
+          ...m, streaming: false, running: m.role === 'tool' ? false : m.running,
+        })))
+        refreshSessions()
+        if (current) {
+          getSessionTokens(current.id).then((t) => {
+            setSessionTokens({
+              prompt_tokens_billed: t.prompt_tokens_billed || 0,
+              completion_tokens: t.completion_tokens || 0,
+              current_prompt_tokens: t.current_prompt_tokens || 0,
+              cache_read_tokens: t.cache_read_tokens || 0,
+              cache_write_tokens: t.cache_write_tokens || 0,
+            })
+          }).catch(() => {})
+        }
+      } else if (isLastTurn) {
+        // 回合结束但用户已切到别的会话：只刷新侧栏，不触碰新会话视图
+        refreshSessions()
+      }
     }
   }
 
@@ -557,7 +832,18 @@ export default function App() {
 
   async function openSettings() {
     try { setSettings(await getSettings()) } catch { /* 保留已有值 */ }
+    setExpandedModels({}) // 重置模型卡展开状态（回落到"仅当前模型展开"）
     setShowSettings(true)
+  }
+
+  // 工具/技能弹窗顺带加载当前工作区的项目规则（AGENTS.md + .coder/rules/）
+  function openTools() {
+    setShowTools(true)
+    if (current?.cwd) {
+      getRules(current.cwd).then((r) => setWsRules(r.rules || [])).catch(() => setWsRules([]))
+    } else {
+      setWsRules([])
+    }
   }
 
   async function saveSettings() {
@@ -575,6 +861,8 @@ export default function App() {
     .sort((a, b) => (b.list[0]?.updated_at || b.list[0]?.created_at || '').localeCompare(a.list[0]?.updated_at || a.list[0]?.created_at || ''))
   const activeModel = settings?.llm_models?.find((m) => m.name === settings.llm_active) || settings?.llm_models?.[0]
   const modelLabel = activeModel ? (activeModel.name || activeModel.model || '未命名模型') : '内置 mock'
+  // 上下文窗口：从当前激活模型取；0 表示未配置（不显示 /context_window）
+  const contextWindow = Number(activeModel?.context_window) || 0
 
   function updateModel(i, patch) {
     setSettings((s) => ({ ...s, llm_models: s.llm_models.map((m, j) => (j === i ? { ...m, ...patch } : m)) }))
@@ -594,6 +882,12 @@ export default function App() {
     })
   }
   function setActiveModel(name) { setSettings((s) => ({ ...s, llm_active: name })) }
+
+  // 当前回合活跃气泡是否为空（无文字在流）：状态条仅在此情况下显示
+  // busy 与 runPhase 均对应当前会话（回合已切走则清零）
+  const phaseActive = busy && turnSessionIdRef.current === currentIdRef.current ? runPhase : null
+  const activeEmpty = !!(turnRef.current.assistantId &&
+    !(messages.find((m) => m.id === turnRef.current.assistantId)?.content || '').trim())
 
   return (
     <div className="layout">
@@ -624,7 +918,8 @@ export default function App() {
                     >＋</span>
                   </div>
                   {open && list.map((s) => (
-                    <SessionRow key={s.id} s={s} current={current} onOpen={openSession} onDelete={handleDelete} />
+                    <SessionRow key={s.id} s={s} current={current} onOpen={openSession} onDelete={handleDelete}
+                      running={turnSessionIdRef.current === s.id} />
                   ))}
                 </div>
               )
@@ -633,7 +928,7 @@ export default function App() {
           </div>
         </div>
         <div className="sidebar-footer">
-          <button className="footer-btn" onClick={() => setShowTools(true)}>🔌 插件 <span className="badge">{tools.length} 在线</span></button>
+          <button className="footer-btn" onClick={openTools}>🧰 工具 <span className="badge">{tools.length} 个</span></button>
           <button className="footer-btn" onClick={openSettings}>⚙ 设置</button>
         </div>
       </aside>
@@ -645,15 +940,41 @@ export default function App() {
               <span>工作目录</span>
               <span className="chip">{current.cwd}</span>
               <span className="spacer" />
-              <span className="dim-text">工具 {tools.reduce((n, p) => n + (p.tools?.length || 0), 0)} 个</span>
+              {/* Token 面板：输入总（实收，扣除缓存读写）· 输出总 · 当前上下文占用/context_window。
+                  数据源：切会话时从 GET /api/sessions/:id/tokens 读历史汇总，
+                  流式期间由 SSE usage 事件（后端从 provider 响应提取）逐次累加。 */}
+              {((sessionTokens.prompt_tokens_billed || 0) > 0 ||
+                (sessionTokens.completion_tokens || 0) > 0 ||
+                (sessionTokens.current_prompt_tokens || 0) > 0) && (
+                <span className="tokens-chip" title={[
+                  `输入总（实收，已扣除缓存读写）: ${fmtToken(sessionTokens.prompt_tokens_billed || 0)} tokens`,
+                  `输出总: ${fmtToken(sessionTokens.completion_tokens || 0)} tokens`,
+                  contextWindow > 0
+                    ? `当前上下文占用 / 上下文窗口: ${fmtToken(sessionTokens.current_prompt_tokens || 0)}/${fmtToken(contextWindow)}`
+                    : `当前上下文占用: ${fmtToken(sessionTokens.current_prompt_tokens || 0)} tokens（未配置上下文窗口）`,
+                  (sessionTokens.cache_read_tokens || sessionTokens.cache_write_tokens)
+                    ? `缓存: 命中 ${fmtToken(sessionTokens.cache_read_tokens || 0)} · 新写 ${fmtToken(sessionTokens.cache_write_tokens || 0)}`
+                    : '',
+                ].filter(Boolean).join('\n')}>
+                  <span className="tk"><b>{fmtToken(sessionTokens.prompt_tokens_billed || 0)}</b></span>
+                  <span className="tk"><b>{fmtToken(sessionTokens.completion_tokens || 0)}</b></span>
+                  {contextWindow > 0
+                    ? <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b>/{fmtToken(contextWindow)}</span>
+                    : <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b></span>}
+                </span>
+              )}
             </div>
             <div className="messages">
               <div className="messages-inner">
-                {messages.map((m) => <MessageView key={m.id} msg={m} />)}
+                {decorateMessages(messages).map((m) => (
+                  <MessageView key={m.id} msg={m} />
+                ))}
                 {messages.length === 0 && <div className="empty">开始你的第一个任务 →</div>}
                 <div ref={bottomRef} />
               </div>
             </div>
+            {/* 底部固定阶段状态条：仅当活跃气泡为空时显示（有文字流出自动隐去） */}
+            <WorkChip phase={phaseActive} visible={activeEmpty} />
             <div className="composer-wrap">
               <div className="composer">
                 {mention && mentionItems.length > 0 && (
@@ -744,56 +1065,91 @@ export default function App() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>设置</h3>
 
-            <div className="section-title">
-              模型（{settings.llm_models?.length || 0}）
-              <button className="btn small" onClick={addModel}>＋ 添加模型</button>
+            {/* ---- 模型分区：分区可折叠，模型卡可折叠（收起显示摘要行） ---- */}
+            <div className="settings-sec" onClick={() => setModelSecOpen(!modelSecOpen)}>
+              <span className={`chev ${modelSecOpen ? 'open' : ''}`}><IcoChevron size={12} /></span>
+              <span>模型</span>
+              <span className="badge">{settings.llm_models?.length || 0}</span>
+              <span className="sec-extra" onClick={(e) => e.stopPropagation()}>
+                <button className="btn small" onClick={addModel}>＋ 添加模型</button>
+              </span>
             </div>
-            {(settings.llm_models || []).map((m, i) => (
-              <div key={i} className={`model-card ${settings.llm_active === m.name ? 'active' : ''}`}>
-                <div className="model-row">
-                  <input className="model-name" value={m.name} placeholder="模型显示名"
-                    onChange={(e) => updateModel(i, { name: e.target.value })} />
-                  <label className="chk" title="该模型是否支持图片输入">
-                    <input type="checkbox" checked={!!m.vision}
-                      onChange={(e) => updateModel(i, { vision: e.target.checked })} /> 支持图片
-                  </label>
-                  {settings.llm_active === m.name
-                    ? <span className="active-tag">当前</span>
-                    : <button className="btn small" onClick={() => setActiveModel(m.name)}>设为当前</button>}
-                  <button className="btn small danger" onClick={() => removeModel(i)}>删除</button>
+            {modelSecOpen && (settings.llm_models || []).map((m, i) => {
+              const open = expandedModels[i] ?? settings.llm_active === m.name
+              const enabled = !!m.base_url?.trim()
+              return (
+                <div key={i} className={`model-card ${settings.llm_active === m.name ? 'active' : ''}`}>
+                  <div className="model-head" onClick={() => setExpandedModels((s) => ({ ...s, [i]: !open }))}>
+                    <span className={`chev ${open ? 'open' : ''}`}><IcoChevron size={12} /></span>
+                    <span className="mh-name">{m.name || '未命名模型'}</span>
+                    <span className="mh-model" title={m.model || ''}>{m.model || '未配置模型 ID'}</span>
+                    <span className={`mh-dot ${enabled ? 'ok' : ''}`}
+                      title={enabled ? '已启用' : '未启用（Base URL 为空时不参与调用）'} />
+                    {settings.llm_active === m.name && <span className="active-tag">当前</span>}
+                  </div>
+                  {open && (
+                    <div className="model-body">
+                      <div className="model-row">
+                        <input className="model-name" value={m.name} placeholder="模型显示名"
+                          onChange={(e) => updateModel(i, { name: e.target.value })} />
+                        <label className="chk" title="该模型是否支持图片输入">
+                          <input type="checkbox" checked={!!m.vision}
+                            onChange={(e) => updateModel(i, { vision: e.target.checked })} /> 支持图片
+                        </label>
+                      </div>
+                      <input value={m.base_url} placeholder="Base URL，如 https://api.example.com/v1（留空该模型不启用）"
+                        onChange={(e) => updateModel(i, { base_url: e.target.value })} />
+                      <input type="password" value={m.api_key} placeholder="API Key"
+                        onChange={(e) => updateModel(i, { api_key: e.target.value })} />
+                      <input value={m.model} placeholder="模型 ID，如 gpt-4o / claude-opus-4-6-thinking"
+                        onChange={(e) => updateModel(i, { model: e.target.value })} />
+                      <div className="model-row">
+                        <label className="num">上下文窗口
+                          <input type="number" min="0" step="1000" value={m.context_window || ''} placeholder="如 128000"
+                            onChange={(e) => updateModel(i, { context_window: Number(e.target.value) || 0 })} />
+                        </label>
+                        <label className="num">最大输出
+                          <input type="number" min="0" step="1000" value={m.max_tokens || ''} placeholder="如 8192（0=默认）"
+                            onChange={(e) => updateModel(i, { max_tokens: Number(e.target.value) || 0 })} />
+                        </label>
+                      </div>
+                      <div className="model-row model-foot">
+                        {settings.llm_active === m.name
+                          ? <span className="active-tag">当前使用</span>
+                          : <button className="btn small" onClick={() => setActiveModel(m.name)}>设为当前</button>}
+                        <span className="spacer" />
+                        <button className="btn small danger" onClick={() => removeModel(i)}>删除</button>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <input value={m.base_url} placeholder="Base URL，如 https://api.example.com/v1（留空该模型不启用）"
-                  onChange={(e) => updateModel(i, { base_url: e.target.value })} />
-                <input type="password" value={m.api_key} placeholder="API Key"
-                  onChange={(e) => updateModel(i, { api_key: e.target.value })} />
-                <input value={m.model} placeholder="模型 ID，如 gpt-4o / claude-opus-4-6-thinking"
-                  onChange={(e) => updateModel(i, { model: e.target.value })} />
-                <div className="model-row">
-                  <label className="num">上下文窗口
-                    <input type="number" min="0" step="1000" value={m.context_window || ''} placeholder="如 128000"
-                      onChange={(e) => updateModel(i, { context_window: Number(e.target.value) || 0 })} />
-                  </label>
-                  <label className="num">最大输出
-                    <input type="number" min="0" step="1000" value={m.max_tokens || ''} placeholder="如 8192（0=默认）"
-                      onChange={(e) => updateModel(i, { max_tokens: Number(e.target.value) || 0 })} />
-                  </label>
-                </div>
-              </div>
-            ))}
-            <p className="hint">上下文窗口用于自动裁剪历史（0 = 不限制）；最大输出为 0 时使用上游默认。</p>
+              )
+            })}
+            {modelSecOpen && (
+              <p className="hint">上下文窗口用于自动压缩/裁剪历史（0 = 不限制）；最大输出为 0 时使用上游默认；Base URL 为空的模型不参与调用。</p>
+            )}
 
-            <label>Agent 最大迭代次数（一轮 LLM 调用 + 工具执行计一次，留空/0 = 默认 200）</label>
-            <input type="number" min="0" step="1" value={settings.max_iterations ?? ''}
-              placeholder="默认 200"
-              onChange={(e) => setSettings({ ...settings, max_iterations: Number(e.target.value) || 0 })} />
+            {/* ---- 通用分区 ---- */}
+            <div className="settings-sec" onClick={() => setGenSecOpen(!genSecOpen)}>
+              <span className={`chev ${genSecOpen ? 'open' : ''}`}><IcoChevron size={12} /></span>
+              <span>通用</span>
+            </div>
+            {genSecOpen && (
+              <>
+                <label>Agent 最大迭代次数（一轮 LLM 调用 + 工具执行计一次，留空/0 = 默认 200）</label>
+                <input type="number" min="0" step="1" value={settings.max_iterations ?? ''}
+                  placeholder="默认 200"
+                  onChange={(e) => setSettings({ ...settings, max_iterations: Number(e.target.value) || 0 })} />
 
-            <label>技能目录（Skills）</label>
-            <input value={settings.skills_dir || ''} placeholder="%USERPROFILE%\.agents\skills"
-              onChange={(e) => setSettings({ ...settings, skills_dir: e.target.value })} />
+                <label>技能目录（Skills）</label>
+                <input value={settings.skills_dir || ''} placeholder="%USERPROFILE%\.agents\skills"
+                  onChange={(e) => setSettings({ ...settings, skills_dir: e.target.value })} />
 
-            <label>系统附加指令</label>
-            <textarea rows={3} value={settings.system_prompt}
-              onChange={(e) => setSettings({ ...settings, system_prompt: e.target.value })} />
+                <label>系统附加指令</label>
+                <textarea rows={3} value={settings.system_prompt}
+                  onChange={(e) => setSettings({ ...settings, system_prompt: e.target.value })} />
+              </>
+            )}
 
             <div className="modal-actions">
               <button className="btn" onClick={() => setShowSettings(false)}>取消</button>
@@ -806,29 +1162,41 @@ export default function App() {
       {showTools && (
         <div className="modal-mask" onClick={() => setShowTools(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3>已注册插件（{tools.length}）</h3>
-            {tools.length === 0 && <p className="hint">addon/ 目录下暂无在线插件</p>}
-            {tools.map((p) => (
-              <div key={p.name} className="plugin-card">
-                <div className="plugin-head">
-                  <span className="dot ok" /><b>{p.name}</b>
-                  <span className="hint">v{p.version} · {p.base_url}</span>
+            <h3>内置工具（{tools.length}）</h3>
+            <p className="hint" style={{ marginTop: 0 }}>文件与命令工具内置于主程序，永远在线，无需额外进程。</p>
+            {tools.map((t) => (
+              <div key={t.name} className="tool-card">
+                <div className="tool-head">
+                  <span className="dot ok" /><b><code>{t.name}</code></b>
                 </div>
-                <ul>
-                  {p.tools.map((t) => <li key={t.name}><code>{t.name}</code> — {t.description}</li>)}
-                </ul>
+                <div className="skill-desc">{t.description || '（无描述）'}</div>
               </div>
             ))}
-            <p className="hint">热替换：把新编译的 xxx-tool.exe 复制为 addon/xxx-tool.exe.new，主程序自动完成换装。</p>
 
             <h3 style={{ marginTop: 18 }}>技能（{skills.length}）</h3>
             {skills.length === 0 && <p className="hint">技能目录下暂无技能（每个技能 = 一个含 SKILL.md 的子目录）</p>}
             {skills.map((s) => (
-              <div key={s.name} className="plugin-card">
-                <div className="plugin-head">
+              <div key={s.name} className="tool-card">
+                <div className="tool-head">
                   <span className="dot ok" /><b>{s.name}</b>
                 </div>
                 <div className="skill-desc">{s.description || '（无描述）'}</div>
+              </div>
+            ))}
+
+            <h3 style={{ marginTop: 18 }}>项目规则（当前工作区，{wsRules.length}）</h3>
+            <p className="hint" style={{ marginTop: 4 }}>
+              工作区根目录 <code>AGENTS.md</code> 与 <code>.coder/rules/*.md</code> 自动载入并注入系统提示词（含无人值守与子代理）。
+            </p>
+            {!current && <p className="hint">打开一个任务会话后可查看该工作区的规则。</p>}
+            {current && wsRules.length === 0 && <p className="hint">当前工作区暂无规则文件。</p>}
+            {wsRules.map((r) => (
+              <div key={r.name} className="tool-card">
+                <div className="tool-head">
+                  <span className="dot ok" /><b>{r.name}</b>
+                  <span className="hint">{r.bytes} 字节{r.truncated ? ' · 已截断' : ''}</span>
+                </div>
+                <div className="skill-desc">{r.preview}</div>
               </div>
             ))}
             <div className="modal-actions"><button className="btn" onClick={() => setShowTools(false)}>关闭</button></div>

@@ -1,10 +1,4 @@
-//! coder 插件协议类型定义：主进程与 addon 插件之间的 HTTP 契约。
-//!
-//! 插件约定：
-//! - `GET  /manifest`  返回 [`ToolManifest`]
-//! - `POST /execute`   接收 [`ExecuteRequest`]，返回 [`ExecuteResponse`]
-//! - `GET  /healthz`   心跳，返回 200 即为存活
-//! - 启动后向主进程 `POST {CODER_MAIN_URL}/internal/register` 发送 [`RegisterRequest`]
+//! coder 共享类型：内置工具定义与执行结果。
 
 use serde::{Deserialize, Serialize};
 
@@ -17,31 +11,14 @@ pub struct ToolDef {
     pub parameters: serde_json::Value,
 }
 
-/// 插件清单
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolManifest {
-    pub name: String,
-    pub version: String,
-    pub tools: Vec<ToolDef>,
-}
-
-/// 插件启动后向主进程注册的请求体
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegisterRequest {
-    pub manifest: ToolManifest,
-    /// 插件自身的 HTTP 服务基地址，如 http://127.0.0.1:54321
-    pub base_url: String,
-}
-
-/// 主进程调用插件执行工具的请求体
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecuteRequest {
-    pub tool: String,
-    /// 工具参数，cwd 字段由主进程注入作为执行隔离目录
-    pub args: serde_json::Value,
-}
-
-/// 工具执行结果
+/// 工具执行结果。
+///
+/// 约定：
+/// - `ok` 反映整条 shell 命令（pwsh 进程）的最终退出码：唯一退出码为 0 时才为 true。
+/// - `exit_code` 直接给出进程退出码（命令链取最后一条语句的退出码；
+///   超时/被终止/未启动时为 None）。
+/// - `output` 恒携带完整输出；`error` 仅用于参数错误/启动失败等未执行场景，
+///   非零退出码不填 error（退出码见 `exit_code`，完整输出见 `output`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecuteResponse {
     pub ok: bool,
@@ -49,14 +26,20 @@ pub struct ExecuteResponse {
     pub output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 进程退出码（仅命令执行类工具填充；未执行/超时/后台任务为 None）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// 执行耗时（毫秒，由工具分发层统一注入）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 impl ExecuteResponse {
     pub fn ok(output: impl Into<String>) -> Self {
-        Self { ok: true, output: Some(output.into()), error: None }
+        Self { ok: true, output: Some(output.into()), error: None, exit_code: None, duration_ms: None }
     }
 
     pub fn err(error: impl Into<String>) -> Self {
-        Self { ok: false, output: None, error: Some(error.into()) }
+        Self { ok: false, output: None, error: Some(error.into()), exit_code: None, duration_ms: None }
     }
 }

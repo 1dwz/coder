@@ -1,0 +1,425 @@
+# coder 配置文档
+
+Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配置、上下文压缩、无人值守（Autopilot）、子代理（Sub-Agent）、环境变量与构建说明。
+
+---
+
+## 1. LLM 配置
+
+### 1.1 配置来源
+
+模型配置持久化在 SQLite（`<data_dir>/data.db`）的 `settings` 表中：
+
+| key | 说明 |
+| --- | --- |
+| `llm_models` | JSON 数组，全部模型配置（`ModelCfg`） |
+| `llm_active` | 当前激活的模型名（对应 `llm_models[].name`） |
+| `system_prompt` | 用户附加指令（注入系统提示词「自定义指令」段） |
+| `skills_dir` | 技能目录（默认 `%USERPROFILE%\.agents\skills`） |
+| `max_iterations` | Agent 单轮对话最大迭代次数（默认 200，0/未设置恢复默认） |
+
+> 兼容旧版单模型字段：`llm_models` 缺失时会从 `llm_base_url` / `llm_api_key` / `llm_model` 合成；保存时也会反向同步旧字段。
+
+`ModelCfg` 字段：
+
+```json
+{
+  "name": "deepseek-v3",
+  "base_url": "https://api.deepseek.com/v1",
+  "api_key": "sk-xxxx",
+  "model": "deepseek-chat",
+  "context_window": 65536,
+  "max_tokens": 8192,
+  "vision": false
+}
+```
+
+- `context_window`：上下文窗口（tokens），`0` = 未设置（不做历史裁剪、不触发自动压缩）
+- `max_tokens`：最大输出 tokens，`0` = 未设置（不传给上游）
+- `vision`：是否支持图片输入
+
+### 1.2 HTTP API 配置示例
+
+```bash
+# 保存模型列表并把第一个设为激活模型（llm_active 省略时自动取第一个）
+curl -X PUT http://127.0.0.1:7610/api/settings \
+  -H "Content-Type: application/json" \
+  -d '{
+    "llm_models": [
+      {
+        "name": "deepseek-v3",
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key": "sk-xxxx",
+        "model": "deepseek-chat",
+        "context_window": 65536,
+        "max_tokens": 8192,
+        "vision": false
+      }
+    ]
+  }'
+
+# 仅切换当前激活模型
+curl -X PUT http://127.0.0.1:7610/api/settings \
+  -H "Content-Type: application/json" \
+  -d '{"llm_active": "deepseek-v3"}'
+
+# 查看当前配置
+curl http://127.0.0.1:7610/api/settings
+```
+
+兼容任意 OpenAI 格式的中转/代理：`base_url` 填到 `/v1` 为止（服务自动拼接 `/chat/completions`），支持流式（SSE）与非流式，流式请求自动附带 `stream_options.include_usage` 以获取 token 用量。
+
+### 1.3 mock 模式
+
+未配置任何模型（`llm_models` 为空或激活模型 `base_url` 为空）时，对话进入 **mock 模式**：agent 不调用 LLM，直接返回一条 `[mock 模式] 未配置 LLM…` 的回复（列出会话工作目录与已注册工具），保证服务开箱可跑。
+
+> 注意：无人值守（Autopilot）任务在 mock 模式下会直接判为失败，错误信息为「LLM 未配置，无人值守任务需要先配置模型」——请先完成 1.2 的配置再提交任务。
+
+失败恢复：LLM 调用对可重试错误（网络/超时/429/5xx）自动指数退避重试（2s/4s/8s + 抖动，最多 3 次）；上下文溢出走压缩恢复（见第 2 节）。
+
+---
+
+## 2. 上下文压缩（Compaction）
+
+长对话会把上下文窗口撑满。coder 参照 pi 的 compaction 机制实现自动压缩与溢出自恢复。
+
+### 2.1 参数（`CompactionConfig`，内置默认值）
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `reserve_tokens` | 16384 | 为 LLM 响应预留的 token 数 |
+| `keep_recent_tokens` | 20000 | 压缩时保留的近期消息 token 预算 |
+| `enabled` | true | 是否启用自动压缩 |
+
+> 当前版本使用内置默认值，暂未暴露到 settings API。token 数为启发式估算（字符数/2 + 每条固定开销 4），与真实 tokenizer 存在 ±30% 级别误差。
+
+### 2.2 触发条件与流程
+
+**触发**：每轮 LLM 调用前检查 `context_tokens > context_window - reserve_tokens`（即 `needs_compaction`）。仅当模型 `context_window > 0` 且 `enabled=true` 时可能触发；`context_window=0` 表示不限窗口，永不触发。
+
+**压缩流程**：
+
+1. 首部 system 消息原样保留；
+2. 从尾部按「消息组」回退累积，保留约 `keep_recent_tokens` 的近期完整组——assistant（带 tool_calls）与其后所有 tool 消息视为一组，**绝不在组中间切开**，最近一组无条件保留；
+3. 被裁掉的早期消息序列化为标注文本，交给 LLM 按 `SUMMARY_PROMPT` 的六节结构（原始任务/已完成操作/涉及文件/错误与修复/当前状态/下一步待办）生成结构化摘要；
+4. 新消息序列 = `[system, 摘要消息, 保留的近期组]`；
+5. 极端情况兜底：摘要后仍超预算时，执行一次无 LLM 硬裁剪保证确定上界。
+
+**摘要持久化**：压缩成功后，摘要以 `role="summary"` 的消息入库（`content` 为紧凑 JSON）：
+
+```json
+{"summary": "……", "tokens_before": 52000, "tokens_after": 21000, "dropped_count": 37}
+```
+
+历史重建（新开请求/刷新页面后再对话）时，`role="summary"` 的消息被解析回摘要 user 消息，置于最前、紧跟 system。
+
+**降级**：摘要 LLM 调用失败时，自动降级为 `trim_hard` 硬裁剪（无 LLM，按窗口预算 `context_window × 3/4` 直接丢弃早期消息，同样保持消息组完整），并记录 warn 日志。
+
+### 2.3 溢出自恢复
+
+上游返回 `400` 且报文命中溢出关键词（"context length"、"maximum context" 等）时分类为 `LlmError::Overflow`；流式中断错误同样处理：
+
+1. **强制压缩**（忽略阈值判断）；
+2. 压缩成功 → 摘要入库、用压缩后的消息**重试本轮调用**；压缩失败 → 硬裁剪后重试；
+3. 整轮对话内**仅重试一次**（布尔标记），再次失败则向前端发送 error 事件并终止。
+
+> 说明：流式中断后重试，中断前已实时转发给前端的 delta 会随重试重复出现，属可接受的降级表现。
+
+---
+
+## 3. 无人值守（Autopilot）
+
+「任务进入 → agent 全自动执行 → 结果输出 → 退出码」的单次执行闭环。任务状态机：`pending → running → done / failed`，`pending/running` 可 `→ cancelled`。
+
+### 3.0 前端面板
+
+网页端「⚙ 设置 → 无人值守」分区（可折叠）：展示任务列表（状态徽标：待执行/执行中/已完成/失败/已取消），点击任务行展开查看任务 ID、工作目录、关联会话、重试进度与结果/错误详情；分区展开期间每 5 秒自动刷新，也可手动「↻ 刷新」。模型分区同样支持折叠（模型卡收起时显示名称/模型 ID/启用状态摘要行，默认仅当前模型展开），通用设置（迭代次数/技能目录/系统附加指令）位于「通用」分区。
+
+### 3.1 HTTP API
+
+| 端点 | 方法 | 说明 |
+| --- | --- | --- |
+| `/api/autopilot` | POST | 创建任务并立即后台执行 |
+| `/api/autopilot` | GET | 最近 100 条任务列表（created_at 倒序） |
+| `/api/autopilot/:id` | GET | 单任务详情 |
+| `/api/autopilot/:id/cancel` | POST | 协作式取消（执行循环在尝试间隙轮询到后终止） |
+
+```bash
+# 提交任务（cwd 必须已存在）
+curl -X POST http://127.0.0.1:7610/api/autopilot \
+  -H "Content-Type: application/json" \
+  -d '{"cwd": "D:/proj", "input": "跑一遍 cargo test 并修复失败用例"}'
+# → 返回任务 JSON：{"id":"ap-20250101-120000-0001","status":"pending",...}
+
+# 轮询任务状态
+curl http://127.0.0.1:7610/api/autopilot/ap-20250101-120000-0001
+
+# 任务列表
+curl http://127.0.0.1:7610/api/autopilot
+
+# 取消任务（pending/running 可取消；终态返回 409）
+curl -X POST http://127.0.0.1:7610/api/autopilot/ap-20250101-120000-0001/cancel
+```
+
+**结果落盘**：任务 `done` 时结果写入 `<data_dir>/autopilot/<task_id>.json`：
+
+```json
+{
+  "task_id": "ap-20250101-120000-0001",
+  "session_id": "1a2b3c4d-20250101-120000",
+  "result": "……最终回复全文……",
+  "finished_at": "2025-01-01T12:05:00+08:00"
+}
+```
+
+外部脚本可直接轮询该目录消费结果；每个任务同时会创建专属会话，可在前端回看 agent 全过程。
+
+### 3.2 CLI（headless 模式）
+
+```bash
+# 指定工作目录与任务
+coder --unattended --cwd D:\proj --task "整理 docs 目录并生成索引"
+
+# 省略 --cwd 时默认当前目录；也支持 --task=xxx 形式（--input 为别名）
+cd D:\proj
+coder --unattended --task "修复所有编译警告"
+
+coder --help
+```
+
+CLI 模式跳过 HTTP 服务启动，同步等待任务执行到终态：
+
+- 成功：最终结果 `println!` 到 stdout，**退出码 0**；
+- 失败：错误输出到 stderr，**退出码 1**；参数不完整退出码 2。
+
+适合接入 CI/计划任务：`if ($LASTEXITCODE -eq 0) { ... }`。
+
+### 3.3 重试策略
+
+任务执行失败时自动重试，最多 **3 次**尝试，退避间隔 **5s / 15s / 45s**（等比 3 倍指数增长）；重试时会向 agent 输入追加「上次失败原因」帮助其调整策略。等待期间可被 cancel 接口取消（每 500ms 轮询一次）。进程重启时遗留的 `running` 任务会在启动时标记为 `failed`（`recover_stale`），避免僵尸任务。
+
+---
+
+## 4. 子代理（Sub-Agent）
+
+主 agent 通过内置工具 `spawn_subagent` 把**可并行的独立子任务**派发给独立子代理执行：每个子代理拥有独立子会话（标题为 `[子代理] {name}`）与全部工具集，与主会话共享同一工作目录，执行结果以 JSON 回填主会话，全程无人值守。
+
+### 4.1 设计说明
+
+| 项 | 值 | 说明 |
+| --- | --- | --- |
+| 递归深度 | 限深 1 | 子代理会话不注册 `spawn_subagent` 工具、系统提示词不含子代理段——子代理不能再派生子代理 |
+| 子会话 | 独立 | 每个子任务创建独立会话，标题 `[子代理] {name}`，可在前端回看执行全过程 |
+| 并发上限 | 4 | 同次派发的多个子任务并发执行（`MAX_CONCURRENCY`），同一轮多个 `spawn_subagent` 调用也并发 |
+| 重试策略 | 3 次，退避 3s/9s | 单任务失败自动重试（`MAX_ATTEMPTS`），重试时向子代理追加「上次失败原因」帮助调整策略 |
+| 结果截断 | 20KB | 回填与入库的结果按 UTF-8 字符边界截断（`RESULT_TRUNCATE_BYTES`） |
+| 启动恢复 | `recover_stale` | 进程重启时遗留的 `running` 记录自动标记为 `failed`，避免僵尸记录 |
+
+触发条件：主 agent 的系统提示词仅在「主会话（非子代理）且子代理 runner 已注册」时包含「## 子代理协作」段并注册该工具；mock 模式（未配置 LLM）下不涉及子代理。
+
+### 4.2 主 agent 视角的使用示例
+
+LLM 决策到存在可并行的独立子任务（探索目录、调研代码、批量处理等）时，调用：
+
+```json
+{
+  "tool": "spawn_subagent",
+  "args": {
+    "tasks": [
+      {
+        "name": "代码调研员",
+        "description": "梳理 crates/app/src 各模块职责与依赖",
+        "task": "完整任务描述：目标 / 验收标准 / 工作目录相对路径说明……"
+      },
+      {
+        "name": "文档检查员",
+        "description": "核对 docs 目录与代码现状的一致性",
+        "task": "……"
+      }
+    ]
+  }
+}
+```
+
+工具返回 JSON 总览（作为 tool result 回填主会话，主 agent 据此继续决策与汇总）：
+
+```json
+{
+  "ok": true,
+  "results": [
+    {"run_id": "sa-20250101-120000-0001", "name": "代码调研员", "status": "done", "session_id": "…", "result": "……"},
+    {"run_id": "sa-20250101-120000-0002", "name": "文档检查员", "status": "failed", "session_id": "…", "error": "……"}
+  ]
+}
+```
+
+失败项包含 `error` 字段，主 agent 可自行决定重试、换方案或向用户说明。
+
+### 4.3 查询 API
+
+```bash
+# 最近 100 条子代理运行记录（created_at 倒序）
+curl "http://127.0.0.1:7610/api/subagents"
+
+# 按主会话过滤
+curl "http://127.0.0.1:7610/api/subagents?parent_session_id=<会话id>"
+
+# 单条详情
+curl "http://127.0.0.1:7610/api/subagents/<run_id>"
+```
+
+### 4.4 与无人值守的联动链路
+
+无人值守两条入口均复用 `agent::run_chat`（允许派发子代理），因此全自动闭环成立：
+
+```text
+CLI（coder --unattended --task …）──┐
+                                    ├→ agent::run_chat（主 agent）→ spawn_subagent
+autopilot 任务（POST /api/autopilot）┘         │
+                                               ├→ 子代理独立子会话并发执行（限 4，重试 3 次）
+                                               ├→ 结果回填主会话 → 主 agent 汇总
+                                               └→ CLI 退出码落盘 / autopilot 结果写入 <data_dir>/autopilot/
+```
+
+### 4.5 前端说明
+
+SSE 新增两种事件类型（`ChatEvent`，serde `tag="type"` snake_case）：
+
+```json
+{"type": "subagent_start", "run_id": "…", "name": "代码调研员", "task": "……"}
+{"type": "subagent_done",  "run_id": "…", "name": "代码调研员", "status": "done", "summary": "……"}
+```
+
+旧前端不识别未知 `type` 会自动忽略，不影响其余事件与正常使用；新前端可据此实时展示子代理进度。
+
+### 4.6 subagent_runs 表结构
+
+自建表（不改动 `db.rs`，启动时 `ensure_schema` 幂等建表）：
+
+```sql
+CREATE TABLE IF NOT EXISTS subagent_runs(
+    id TEXT PRIMARY KEY,             -- 运行 id：sa-<时间戳含毫秒>-<序号>
+    parent_session_id TEXT NOT NULL, -- 派发方（主）会话 id
+    name TEXT NOT NULL,              -- 子代理角色名
+    task TEXT NOT NULL,              -- 完整任务描述
+    status TEXT NOT NULL DEFAULT 'pending',  -- pending → running → done / failed
+    result TEXT,                     -- 成功结果（≤20KB）
+    error TEXT,                      -- 失败原因
+    session_id TEXT,                 -- 子会话 id
+    attempts INTEGER NOT NULL DEFAULT 0,     -- 实际尝试次数
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent ON subagent_runs(parent_session_id);
+```
+
+---
+
+## 5. 规则系统（Rules）
+
+工作区规则自动载入并注入系统提示词，**无人值守全程生效**（主 agent、子代理、autopilot、`--unattended` CLI 共用同一条提示词构建路径，每次运行时即时读取，文件改动自动反映到下一轮）。
+
+### 5.1 规则来源（按固定顺序）
+
+| 来源 | 说明 |
+| --- | --- |
+| `<工作区>/AGENTS.md` | 社区通用的 agent 指令约定文件，存在即载入 |
+| `<工作区>/.coder/rules/` | 目录下**全部文件**按文件名排序逐条载入（子目录与 `.` 开头隐藏文件忽略） |
+
+### 5.2 防失控参数（crates/app/src/rules.rs 常量）
+
+| 常量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PER_RULE_MAX_BYTES` | 64 KB | 单条规则截断（UTF-8 边界安全，截断后提示模型用 read_file 读取完整文件） |
+| `MAX_RULE_COUNT` | 50 | 规则条数上限 |
+| `TOTAL_MAX_BYTES` | 256 KB | 全部规则总体积上限 |
+
+读取失败 / 二进制文件（含 NUL）自动跳过并记录 warn 日志，绝不阻塞任务执行。
+
+### 5.3 查询 API
+
+```powershell
+# 直接指定工作目录，或传 session_id 反查
+curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
+# → {"cwd":"...","rules":[{"name":"AGENTS.md","source":"...","bytes":46,"truncated":false,"preview":"..."}]}
+```
+
+前端入口：「🧰 工具」弹窗底部的「项目规则（当前工作区）」分区（打开任务会话后可见）。
+
+---
+
+## 6. 工具系统（Tools）
+
+文件与命令工具为**内置工具**（fs / shell 直接编译进主程序），无外部插件进程，永远在线。
+
+### 6.1 工具清单
+
+| 工具 | 说明 |
+| --- | --- |
+| `read_file` / `write_file` / `list_dir` | 文件读写与目录浏览（相对路径基于会话 cwd，绝对路径直接使用） |
+| `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止、stdin 支持、交互式命令预拦截、输出头尾截断 + 全量落盘 |
+| `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id |
+| `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止 |
+
+内置 `use_skill` 工具（读取技能文档）与 `spawn_subagent` 工具（子代理派发）同样随主进程提供。
+
+### 6.2 查询 API
+
+```powershell
+curl "http://127.0.0.1:7610/api/tools"
+# → {"builtin":true,"tools":[{"name":"read_file","description":"读取文本文件内容"},...]}
+```
+
+前端入口：「🧰 工具」弹窗。后台任务仅存于内存，主进程重启后丢失。
+
+---
+## 7. 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
+| `CODER_DATA_DIR` | `data` | 数据目录（SQLite、autopilot 结果落盘在其 `autopilot/` 子目录） |
+
+示例：
+
+```powershell
+$env:CODER_PORT = "8080"
+$env:CODER_DATA_DIR = "D:\coder-data"
+.\coder.exe
+```
+
+---
+
+## 8. 构建说明
+
+前置要求：Rust（stable，含 MSVC 工具链）、Node.js + npm（仅前端源码变更时需要）。
+
+```powershell
+# 快速构建（仅后端）
+cargo build -p app            # 产物: target/debug/coder.exe
+cargo build --release -p app  # 产物: target/release/coder.exe
+
+# 完整发布构建：前端(vite) + 后端(release) + 组装 dist/coder
+pwsh ./build.ps1
+# 前端源码未改动时跳过前端构建
+pwsh ./build.ps1 -SkipFrontend
+```
+
+- **前端已内嵌**：`frontend/dist` 通过 rust-embed 编译进二进制，正常运行无需额外部署前端文件；只有前端源码变更后才需要重新执行 `build.ps1`（或 `npm run build` + `cargo build`）。
+- `build.ps1` 会组装 `dist/coder`（coder.exe + 保留 data 目录），启动方式：`cd dist\coder; .\coder.exe`，访问 `http://127.0.0.1:7610`。
+- 验证：`cargo check` → `cargo test -p app` → `cargo build -p app`。
+
+---
+
+## 9. 常用故障排查
+
+| 现象 | 排查方向 |
+| --- | --- |
+| 回复带 `[mock 模式]` | 未配置模型，见 1.2；`llm_active` 是否指向存在的模型名 |
+| 无人值守任务 failed：「LLM 未配置…」 | 先完成 LLM 配置再提交任务 |
+| 日志出现「自动压缩失败，降级为硬裁剪」 | 摘要调用失败（网络/额度），已自动降级，无需处理但建议检查模型可用性 |
+| 日志出现「强制压缩后重试」 | 触发溢出自恢复（2.3），上下文超窗口 |
+| 任务一直 running | 进程是否重启过（重启会标记 failed）；查看日志与 `GET /api/autopilot/:id` |
+| 子代理任务 failed：「subagent runner 未注册」 | 启动流程被绕过（正常经 main 启动必然注册）；检查启动日志 |
+| 子代理运行记录查询 404 | run_id 是否正确；进程重启后遗留 running 记录会被标记 failed（非丢失） |
+

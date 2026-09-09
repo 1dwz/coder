@@ -1,0 +1,336 @@
+//! 内置工具集：文件操作（fs）+ 命令执行（shell），直接编译进主程序，
+//! 文件与命令执行逻辑直接编译进主程序。
+//!
+//! - [`BuiltinTools`]：持有 Shell 探测结果与后台任务管理器，注册进 AppState；
+//! - `all_defs()`：全部工具定义（LLM 请求体 tools + 系统提示词工具清单共用）；
+//! - `execute()`：统一分发，入参 args 中的 cwd 由 agent 循环注入（执行隔离）。
+
+pub mod exec;
+pub mod fs;
+pub mod guard;
+pub mod shell;
+pub mod tasks;
+
+use std::sync::Arc;
+
+pub use shell::ShellInfo;
+pub use tasks::TaskManager;
+
+/// 内置工具集：shell 探测（进程启动时确定一次）+ 后台任务管理器（进程存活期内有效）。
+pub struct BuiltinTools {
+    sh: Arc<ShellInfo>,
+    tm: Arc<TaskManager>,
+}
+
+impl BuiltinTools {
+    pub fn new() -> Self {
+        let sh = shell::detect();
+        tracing::info!("使用 shell: {} ({})", sh.name, sh.program.display());
+        Self { sh: Arc::new(sh), tm: Arc::new(TaskManager::new()) }
+    }
+
+    /// 全部内置工具定义（read_file / write_file / edit_file / list_dir + shell 五件套）。
+    pub fn all_defs(&self) -> Vec<common::ToolDef> {
+        fs::defs().into_iter().chain(shell_defs()).collect()
+    }
+
+    /// 工具状态（前端展示）：全部工具均为内置、恒在线。
+    pub fn status(&self) -> Vec<serde_json::Value> {
+        self.all_defs()
+            .into_iter()
+            .map(|t| serde_json::json!({ "name": t.name, "description": t.description }))
+            .collect()
+    }
+
+    /// 统一分发执行。返回 JSON：
+    /// `{"ok": true, "output": ...}`（成功）；
+    /// `{"ok": false, "error": ..., "output": ...}`（参数错误/未执行）；
+    /// `{"ok": false, "output": ..., "exit_code": N}`（非零退出码/超时，完整输出在 output）。
+    /// 所有结果统一附带 `duration_ms`（执行耗时，毫秒）。
+    pub async fn execute(&self, tool: &str, args: serde_json::Value) -> serde_json::Value {
+        let started = std::time::Instant::now();
+        let resp = self.dispatch(tool, args).await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let mut v = if resp.ok {
+            serde_json::json!({ "ok": true, "output": resp.output.unwrap_or_default() })
+        } else if let Some(err) = resp.error {
+            // 未执行类失败（参数错误/启动失败等）：error 说明原因
+            serde_json::json!({ "ok": false, "error": err, "output": resp.output })
+        } else {
+            // 非零退出码 / 超时：output 携带完整输出（含 Exit code / 超时说明），不再填 error 噪音
+            serde_json::json!({ "ok": false, "output": resp.output })
+        };
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("duration_ms".into(), duration_ms.into());
+            if let Some(code) = resp.exit_code {
+                obj.insert("exit_code".into(), code.into());
+            }
+        }
+        v
+    }
+
+    async fn dispatch(&self, tool: &str, args: serde_json::Value) -> common::ExecuteResponse {
+        let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) else {
+            return common::ExecuteResponse::err("缺少 cwd 参数");
+        };
+        let cwd = std::path::PathBuf::from(cwd);
+        match tool {
+            "read_file" => fs::read_file(&cwd, &args).await,
+            "write_file" => fs::write_file(&cwd, &args).await,
+            "edit_file" => fs::edit_file(&cwd, &args).await,
+            "list_dir" => fs::list_dir(&cwd, &args).await,
+            "run_command" => exec::run_command(cwd, &args, &self.sh).await,
+            "run_background" => tasks::run_background(&self.tm, &self.sh, cwd, &args).await,
+            "wait_task" => tasks::wait_task(&self.tm, &args).await,
+            "get_task_output" => tasks::get_task_output(&self.tm, &args).await,
+            "kill_task" => tasks::kill_task(&self.tm, &args).await,
+            other => common::ExecuteResponse::err(format!("未知工具: {other}")),
+        }
+    }
+}
+
+/// shell 系工具定义（run_command / run_background / wait_task / get_task_output / kill_task）。
+fn shell_defs() -> Vec<common::ToolDef> {
+    fn tool(name: &str, desc: &str, params: serde_json::Value) -> common::ToolDef {
+        common::ToolDef { name: name.into(), description: desc.into(), parameters: params }
+    }
+    vec![
+        tool(
+            "run_command",
+            "在工作目录中同步执行一条命令。\n\
+             返回字段：ok 反映整条 shell 命令（pwsh 进程）的最终退出码——命令链（分号分隔）取最后一条语句的退出码，\
+             需要任一子命令失败即报错时请在命令内使用 $ErrorActionPreference='Stop' 或在末尾显式 exit $LASTEXITCODE。\n\
+             exit_code 直接给出退出码（整数；命令超时/被终止时无该字段）；output 恒携带完整输出\
+             （stdout 与 stderr 分段，--- stdout --- / --- stderr --- 标记来源；非零退出码额外附 Exit code 行）；\
+             duration_ms 为执行耗时（毫秒）。\n\
+             安全特性：\n\
+             • 看门狗超时：默认 60s，最大 300s，超时自动终止整个进程树（超时前已产生的输出会保留）\n\
+             • 交互式命令/语句预拦截：vim/less/ssh/Read-Host 等作为命令或语句调用时执行前被拦截并给出替代方案\
+               （不在字符串/注释内容里误伤，见命中规则字段）\n\
+             • 输出截断：超过 2000 行或 50KB 时保留头尾（提示含总行数/字节数/保留行数与触发阈值），\
+               全量输出落盘并给出路径\n\
+             • 危险 kill 拦截：taskkill /IM python|node、Stop-Process -Name 会被拦截，改用端口终止\n\
+             stdin 支持：命令需要输入时用 input 参数，如 {\"command\":\"grep ERROR\",\"input\":\"a\\nERROR b\\nc\"}\n\
+             超过 5 分钟的长任务请改用 run_background + wait_task。",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要执行的命令行"},
+                    "timeout_secs": {"type": "integer", "description": "超时秒数，默认 60，最大 300"},
+                    "input": {"type": "string", "description": "可选：写入命令 stdin 的内容（命令从标准输入读取数据时使用）"},
+                    "env": {"type": "object", "description": "可选：附加环境变量，如 {\"RUST_LOG\":\"debug\"}"}
+                },
+                "required": ["command"]
+            }),
+        ),
+        tool(
+            "run_background",
+            "在后台异步执行命令，立即返回 task_id。\n\
+             默认超时 1 小时，最大 24 小时，超时自动终止整个进程树。\n\
+             启动后用 wait_task(task_id) 自动等待完成（无需手动 sleep），\
+             get_task_output 读取输出，kill_task 提前终止。\n\
+             适合构建、下载、长驻服务等耗时任务。",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "要在后台执行的命令行"},
+                    "timeout_secs": {"type": "integer", "description": "任务超时秒数，默认 3600（1 小时），最大 86400（24 小时）"},
+                    "input": {"type": "string", "description": "可选：写入命令 stdin 的内容"},
+                    "env": {"type": "object", "description": "可选：附加环境变量"}
+                },
+                "required": ["command"]
+            }),
+        ),
+        tool(
+            "wait_task",
+            "等待后台任务完成。\n\
+             轮询采用指数退避：初始间隔为 poll_interval_secs（默认 5s，最小 1s），每轮采样后翻倍直至 60s 封顶，\
+             全程无需手动 sleep。\n\
+             任务结束时返回最终状态、退出码、耗时与最近输出预览；到达 timeout_secs 仍未完成则返回当前进度\
+             （running + 最近输出），可再次调用继续等待。",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "run_background 返回的任务 ID"},
+                    "timeout_secs": {"type": "integer", "description": "本次等待上限秒数，默认取任务剩余超时时间"},
+                    "poll_interval_secs": {"type": "integer", "description": "初始轮询间隔秒数，默认 5，最小 1（之后每轮 ×2，封顶 60）"}
+                },
+                "required": ["task_id"]
+            }),
+        ),
+        tool(
+            "get_task_output",
+            "读取后台任务的 stdout/stderr。\n\
+             read_mode=head 看开头，tail（默认）看最新进度；max_lines 控制行数（默认 200）。",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "任务 ID"},
+                    "read_mode": {"type": "string", "enum": ["head", "tail"], "description": "读取方向，默认 tail"},
+                    "max_lines": {"type": "integer", "description": "最多返回行数，默认 200，最大 2000"}
+                },
+                "required": ["task_id"]
+            }),
+        ),
+        tool(
+            "kill_task",
+            "终止运行中的后台任务（终止整个进程树，含所有子进程），任务状态置为 killed。",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "要终止的任务 ID"}
+                },
+                "required": ["task_id"]
+            }),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 工具名与定义一一对应，分发表覆盖全部定义（漏注册会直接报「未知工具」）。
+    #[test]
+    fn dispatch_covers_all_defs() {
+        let defs = BuiltinTools::new().all_defs();
+        let expected = [
+            "read_file", "write_file", "list_dir", "edit_file",
+            "run_command", "run_background", "wait_task", "get_task_output", "kill_task",
+        ];
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, expected.to_vec());
+    }
+
+    #[tokio::test]
+    async fn missing_cwd_errors() {
+        let t = BuiltinTools::new();
+        let r = t.execute("read_file", serde_json::json!({ "path": "x" })).await;
+        assert_eq!(r["ok"], serde_json::json!(false));
+        assert!(r["error"].as_str().unwrap().contains("cwd"));
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_errors() {
+        let t = BuiltinTools::new();
+        let r = t.execute("nope", serde_json::json!({ "cwd": "." })).await;
+        assert_eq!(r["ok"], serde_json::json!(false));
+        assert!(r["error"].as_str().unwrap().contains("未知工具"));
+    }
+
+    // ---------------------------------------------------------------------------
+    // 以下集成测试走真实工具链路（真实 spawn pwsh），复现 2026-09-10 评估报告场景
+    // ---------------------------------------------------------------------------
+
+    fn tmp_cwd() -> String {
+        let dir = std::env::temp_dir().join("coder-tool-e2e");
+        std::fs::create_dir_all(&dir).expect("创建临时工作目录");
+        dir.to_string_lossy().into_owned()
+    }
+
+    /// P4：非零退出码返回结构必须携带独立 exit_code 字段，成功时 exit_code=0。
+    #[tokio::test]
+    async fn run_command_exit_code_field() {
+        let t = BuiltinTools::new();
+        // 非零退出码：不再依赖 stderr 文本，直接读 exit_code 字段
+        let r = t.execute(
+            "run_command",
+            serde_json::json!({ "cwd": tmp_cwd(), "command": "exit 7" }),
+        ).await;
+        assert_eq!(r["ok"], serde_json::json!(false));
+        assert_eq!(r["exit_code"], serde_json::json!(7));
+        assert!(r["duration_ms"].is_number());
+        // output 仍保留完整输出（含 Exit code 行，向后兼容文本解析）
+        assert!(r["output"].as_str().unwrap_or_default().contains("Exit code: 7"));
+        // 成功路径
+        let ok = t.execute(
+            "run_command",
+            serde_json::json!({ "cwd": tmp_cwd(), "command": "Write-Output 'hi'" }),
+        ).await;
+        assert_eq!(ok["ok"], serde_json::json!(true));
+        assert_eq!(ok["exit_code"], serde_json::json!(0));
+    }
+
+    /// P5 配套：命令链最后一条语句决定退出码（ok 语义文档化），
+    /// 验证「非零子命令 + 后续成功命令」整链退出码为 0（与文档一致的预期行为）。
+    #[tokio::test]
+    async fn run_command_chain_exit_semantics() {
+        let t = BuiltinTools::new();
+        let r = t.execute(
+            "run_command",
+            serde_json::json!({ "cwd": tmp_cwd(), "command": "& cmd /c exit 7; Write-Output 'after'" }),
+        ).await;
+        // 文档语义：ok 反映整条 shell 命令（pwsh 进程）最终退出码；末尾显式 exit 决定进程退出码
+        assert_eq!(r["ok"], serde_json::json!(true), "命令链最终退出码取最后语句");
+        assert_eq!(r["exit_code"], serde_json::json!(0));
+        assert!(r["output"].as_str().unwrap_or_default().contains("after"));
+        // 若末尾是显式非零 exit → ok=false + exit_code=该值
+        let r2 = t.execute(
+            "run_command",
+            serde_json::json!({ "cwd": tmp_cwd(), "command": "Write-Output 'x'; exit 3" }),
+        ).await;
+        assert_eq!(r2["ok"], serde_json::json!(false));
+        assert_eq!(r2["exit_code"], serde_json::json!(3));
+    }
+
+    /// P7：命令超时后，超时前已产生的 stdout 必须保留（不再吞输出）。
+    #[tokio::test]
+    async fn run_command_timeout_keeps_partial_output() {
+        let t = BuiltinTools::new();
+        let r = t.execute(
+            "run_command",
+            serde_json::json!({
+                "cwd": tmp_cwd(),
+                "command": "for($i=1; $i -le 20; $i++){ [Console]::Out.WriteLine(\"$i\"); Start-Sleep -Milliseconds 200 }; [Console]::Out.WriteLine(\"end\")",
+                "timeout_secs": 2,
+            }),
+        ).await;
+        let out = r["output"].as_str().unwrap_or_default();
+        assert!(!r["ok"].as_bool().unwrap_or(true), "超时应 ok=false");
+        assert!(out.contains("命令超时"), "应标记超时: {out}");
+        // 超时（2s）前应已输出约 1..10 行；至少 1、2 两行必须保留
+        assert!(out.starts_with("1\r") || out.starts_with("1\n"), "超时前部分输出必须保留: {out}");
+        assert!(out.contains('2'), "至少前两行应出现: {out}");
+        assert!(!out.contains("end"), "不应执行到最后一行: {out}");
+    }
+
+    /// P9：截断提示携带总行数/总字节数/保留头尾行数/落盘路径。
+    #[tokio::test]
+    async fn run_command_truncation_notice_detailed() {
+        let t = BuiltinTools::new();
+        let r = t.execute(
+            "run_command",
+            serde_json::json!({ "cwd": tmp_cwd(), "command": "for($i=0; $i -lt 5000; $i++){ [Console]::Out.WriteLine(\"line$i\") }" }),
+        ).await;
+        let out = r["output"].as_str().unwrap_or_default();
+        assert!(out.contains("共 5000 行"), "截断提示应含总行数");
+        assert!(out.contains("保留头 1000 行 + 尾 1000 行"), "应说明保留头尾行数");
+        assert!(out.contains("全量输出已保存"), "应给出落盘路径");
+        assert!(out.contains("line0"), "头部应保留");
+        assert!(out.contains("line4999"), "尾部应保留");
+    }
+
+    /// 后台任务生命周期（P8 文档配套验证：wait_task 等待真实后台任务完成）。
+    #[tokio::test]
+    async fn background_task_lifecycle() {
+        let t = BuiltinTools::new();
+        let r = t.execute(
+            "run_background",
+            serde_json::json!({ "cwd": tmp_cwd(), "command": "Write-Output 'bg-done'" }),
+        ).await;
+        let out = r["output"].as_str().unwrap_or_default();
+        // 从返回文本提取任务 ID（格式：任务 ID: t<毫秒>-<序号>，即“任务 ID:”后第一个词）
+        let id = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("任务 ID:"))
+            .and_then(|l| l.trim_start().trim_start_matches("任务 ID:").split_whitespace().next())
+            .expect("返回应含任务 ID")
+            .to_string();
+        let w = t.execute("wait_task", serde_json::json!({ "cwd": tmp_cwd(), "task_id": id, "timeout_secs": 15 })).await;
+        let wout = w["output"].as_str().unwrap_or_default();
+        assert!(wout.contains("completed"), "后台任务应完成: {wout}");
+        assert!(wout.contains("bg-done"), "应包含输出预览: {wout}");
+        assert!(wout.contains("退出码:"), "应给出退出码字段: {wout}");
+    }
+}
+

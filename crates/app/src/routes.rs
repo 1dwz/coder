@@ -1,4 +1,4 @@
-//! HTTP 路由：会话/消息/设置/工具 API、插件注册接口、SSE 对话、内嵌前端静态资源。
+//! HTTP 路由：会话/消息/设置/工具/技能 API、SSE 对话、内嵌前端静态资源。
 
 use std::convert::Infallible;
 
@@ -15,7 +15,8 @@ use tokio_stream::StreamExt;
 use crate::agent::{self, ChatEvent};
 use crate::state::SharedState;
 
-pub fn router(state: SharedState) -> Router {
+/// 主路由（State = SharedState）：由 main.rs 在 merge 完 autopilot::router() 后统一 with_state。
+pub fn router() -> Router<SharedState> {
     Router::new()
         .route("/", get(assets))
         .route("/*path", get(assets))
@@ -24,15 +25,15 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/sessions/:id/messages", get(list_messages))
+        .route("/api/sessions/:id/tokens", get(session_tokens))
         .route("/api/chat", post(chat))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
         .route("/api/skills", get(list_skills))
         .route("/api/files", get(list_files))
+        .route("/api/rules", get(list_rules))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
-        .route("/internal/register", post(register))
-        .with_state(state)
 }
 
 async fn health() -> &'static str {
@@ -79,6 +80,26 @@ async fn delete_session(State(state): State<SharedState>, AxumPath(id): AxumPath
 async fn list_messages(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
     match state.db.list_messages(&id) {
         Ok(m) => Json(m).into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
+/// 会话 token 汇总：prompt 原始总计 / 输出总计 / 输入实收（扣缓存） / 缓存读 / 缓存写。
+/// 前端顶栏展示「输入总 / 输出总 / 当前上下文」。
+async fn session_tokens(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+    match state.db.message_token_totals(&id) {
+        Ok((prompt, completion, billed, cache_read, cache_write)) => {
+            let current_prompt = state.db.last_prompt_tokens(&id).unwrap_or(0);
+            Json(serde_json::json!({
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "prompt_tokens_billed": billed,
+                "cache_read_tokens": cache_read,
+                "cache_write_tokens": cache_write,
+                "current_prompt_tokens": current_prompt,
+            }))
+            .into_response()
+        }
         Err(e) => server_err(e),
     }
 }
@@ -189,7 +210,11 @@ async fn list_skills(State(state): State<SharedState>) -> Response {
 }
 
 async fn list_tools(State(state): State<SharedState>) -> Response {
-    Json(state.plugins.status().await).into_response()
+    Json(serde_json::json!({
+        "builtin": true,
+        "tools": state.tools.status(),
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -218,6 +243,45 @@ async fn list_files(State(state): State<SharedState>, AxumQuery(q): AxumQuery<Fi
     files.sort();
     files.truncate(FILE_LIST_LIMIT);
     Json(files).into_response()
+}
+
+#[derive(Deserialize)]
+struct RulesQuery {
+    /// 直接指定工作目录（优先）
+    #[serde(default)]
+    cwd: String,
+    /// 或通过会话反查工作目录
+    #[serde(default)]
+    session_id: String,
+}
+
+/// 项目规则列表（AGENTS.md + .coder/rules/）：名称、来源、字节数与正文预览，供前端展示。
+async fn list_rules(State(state): State<SharedState>, AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
+    let cwd = if !q.cwd.trim().is_empty() {
+        q.cwd.trim().to_string()
+    } else if !q.session_id.trim().is_empty() {
+        match state.db.get_session(q.session_id.trim()) {
+            Ok(Some(s)) => s.cwd,
+            _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response(),
+        }
+    } else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "需要 cwd 或 session_id 参数"}))).into_response();
+    };
+    let rules = crate::rules::collect(&cwd);
+    let items: Vec<serde_json::Value> = rules
+        .iter()
+        .map(|r| {
+            let preview: String = r.body.chars().take(crate::rules::PREVIEW_CHARS).collect();
+            serde_json::json!({
+                "name": r.name,
+                "source": r.source,
+                "bytes": r.body.len(),
+                "truncated": r.truncated,
+                "preview": preview,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "cwd": cwd, "rules": items })).into_response()
 }
 
 fn collect_files(dir: &std::path::Path, prefix: &str, needle: &str, depth: usize, out: &mut Vec<String>) {
@@ -288,23 +352,6 @@ async fn new_workspace() -> Response {
         return server_err(anyhow::anyhow!("创建工作区失败: {e}"));
     }
     Json(serde_json::json!({ "cwd": dir.to_string_lossy() })).into_response()
-}
-
-#[derive(Deserialize)]
-struct RegisterBody {
-    manifest: common::ToolManifest,
-    base_url: String,
-}
-
-async fn register(State(state): State<SharedState>, Json(body): Json<RegisterBody>) -> Response {
-    if body.manifest.name.is_empty() || !body.base_url.starts_with("http") {
-        return (StatusCode::BAD_REQUEST, "invalid register payload").into_response();
-    }
-    state
-        .plugins
-        .register(common::RegisterRequest { manifest: body.manifest, base_url: body.base_url })
-        .await;
-    StatusCode::NO_CONTENT.into_response()
 }
 
 fn server_err(e: anyhow::Error) -> Response {

@@ -1,0 +1,918 @@
+//! 子代理（Subagent）：主 agent 通过内置工具 `spawn_subagent` 把可并行的独立子任务
+//! 派发给独立子代理执行——每个子代理拥有独立子会话与完整工具集，执行结果回填主会话，
+//! 全程无人值守。
+//!
+//! agent 循环经 [`SubagentRunner`] 解耦：本模块不直接依赖 `agent::run_chat`，
+//! 由集成者把「无 SSE 通道也能跑」的 agent 入口包装成 runner 注册进来（模式与 autopilot 一致）。
+//!
+//! # 主 agent 怎么调（工具视角）
+//!
+//! 主 agent 的 LLM 决策到需要并行/独立子任务时（探索目录、调研代码、批量处理等），
+//! 调用内置工具 `spawn_subagent`，参数形如：
+//!
+//! ```json
+//! {
+//!   "tasks": [
+//!     {
+//!       "name": "代码调研员",
+//!       "description": "梳理 crates/app/src 下各模块职责与依赖关系",
+//!       "task": "完整任务描述：目标 / 验收标准 / 工作目录相对路径说明……"
+//!     }
+//!   ]
+//! }
+//! ```
+//!
+//! 工具返回 JSON 总览：`{"ok": bool, "results": [{run_id, name, status, session_id, result|error}]}`，
+//! 该文本会作为 tool result 回填主会话，主 agent 据此继续决策与汇总。
+//!
+//! # 无人值守联动（全自动闭环）
+//!
+//! autopilot 主任务 → autopilot runner 调用 agent 循环 → 主 agent 派发 `spawn_subagent`
+//! → 子代理在独立子会话中执行（并发上限 4，失败自动重试 3 次，退避 3s/9s）
+//! → 结果回填主会话 → 主 agent 汇总 → autopilot 落盘退出。全链路无需人工介入。
+//!
+//! # 查看记录（由集成者把本模块 router() merge 进主路由）
+//!
+//! ```text
+//! curl "http://127.0.0.1:3000/api/subagents"                    # 最近 100 条
+//! curl "http://127.0.0.1:3000/api/subagents?parent_session_id=<会话id>"  # 按主会话过滤
+//! curl "http://127.0.0.1:3000/api/subagents/<run_id>"           # 单条详情
+//! ```
+//!
+//! # 集成者接入清单
+//!
+//! 1. 启动时调用 [`ensure_schema`] 建表；
+//! 2. 调用 [`recover_stale`] 把进程重启遗留的 running 记录标记为 failed；
+//! 3. 注册 runner：`subagent::set_runner(Arc::new(|state, session_id, task| Box::pin(async move { ... })))`，
+//!    内部可复用 `agent::run_chat`（传入被丢弃的 SSE 通道）；
+//! 4. `routes::router(...).merge(subagent::router().with_state(state))` 挂载 API；
+//! 5. agent.rs 工具分发处接入：`tool_name == subagent::TOOL_NAME` 时调用
+//!    `subagent::parse_args(&args)` → `subagent::execute(...)`，把返回 JSON 序列化为 tool result；
+//!    若需实时进度，可把 `mpsc::Sender<SubagentEvent>` 经 `on_event` 传入并在集成层转成 SSE 事件。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use anyhow::Context;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use chrono::Local;
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::db::Db;
+use crate::llm::ToolSchema;
+use crate::state::SharedState;
+
+// ---------------------------------------------------------------------------
+// Agent runner 解耦
+// ---------------------------------------------------------------------------
+
+/// 子代理执行器签名：入参 (state, 子会话id, task 任务全文)，返回最终文本（None 视为失败）。
+/// 由集成者包装 agent 循环（如 `agent::run_chat` + 丢弃型 SSE 通道）后注册。
+pub type SubagentRunner =
+    Arc<dyn Fn(SharedState, String, String) -> BoxFuture<'static, Option<String>> + Send + Sync>;
+
+static RUNNER: OnceLock<SubagentRunner> = OnceLock::new();
+
+/// 注册子代理执行器（进程生命周期内只生效一次，重复注册仅打日志忽略）。
+pub fn set_runner(r: SubagentRunner) {
+    if RUNNER.set(r).is_err() {
+        tracing::warn!("subagent runner 重复注册，已忽略（进程内仅允许注册一次）");
+    }
+}
+
+/// runner 是否已注册。未注册时派发的任务会直接 failed 并记录明确错误。
+pub fn has_runner() -> bool {
+    RUNNER.get().is_some()
+}
+
+// ---------------------------------------------------------------------------
+// 数据模型
+// ---------------------------------------------------------------------------
+
+/// 运行状态机：pending → running → done / failed。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+impl RunStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RunStatus::Pending => "pending",
+            RunStatus::Running => "running",
+            RunStatus::Done => "done",
+            RunStatus::Failed => "failed",
+        }
+    }
+
+    fn from_db(s: &str) -> Self {
+        match s {
+            "running" => RunStatus::Running,
+            "done" => RunStatus::Done,
+            "failed" => RunStatus::Failed,
+            _ => RunStatus::Pending,
+        }
+    }
+}
+
+/// 一条子代理运行记录（对应 subagent_runs 表一行）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentRun {
+    pub id: String,
+    pub parent_session_id: String,
+    pub name: String,
+    pub task: String,
+    pub status: RunStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub attempts: u32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 单个子任务（工具入参 tasks 数组的一项）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubTask {
+    /// 子代理角色名（如「代码调研员」），也用于子会话标题
+    pub name: String,
+    /// 一句话职责
+    pub description: String,
+    /// 完整任务描述（目标 / 验收标准 / 工作目录相对路径说明）
+    pub task: String,
+}
+
+/// 执行进度事件（集成者可转成 SSE 事件推给前端）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SubagentEvent {
+    /// 子代理开始执行
+    Start { run_id: String, name: String, task: String },
+    /// 子代理到达终态（done / failed）
+    Done { run_id: String, name: String, status: String, summary: String },
+}
+
+/// 事件通道类型：执行器在每个任务 Start/Done 时非阻塞 try_send。
+pub type SubagentEventTx = tokio::sync::mpsc::Sender<SubagentEvent>;
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn now() -> String {
+    Local::now().to_rfc3339()
+}
+
+/// 运行 id：时间戳（含毫秒）+ 进程内单调序号，保证唯一且可读。
+fn new_run_id() -> String {
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("sa-{}-{seq:04}", Local::now().format("%Y%m%d-%H%M%S%3f"))
+}
+
+// ---------------------------------------------------------------------------
+// 持久层（自建 subagent_runs 表，不改动 db.rs）
+// ---------------------------------------------------------------------------
+
+/// PoisonError 持有非 Send 的 MutexGuard，不能直接 `?` 进 anyhow（参考 db.rs 的写法转成纯错误）。
+fn db_lock(db: &Db) -> anyhow::Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
+    db.0.lock().map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
+}
+
+/// 创建 subagent_runs 表（幂等）。集成者应在启动时调用一次；
+/// execute 入口也会防御性调用（CREATE TABLE IF NOT EXISTS 开销可忽略）。
+pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
+    let conn = db_lock(db)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS subagent_runs(
+            id TEXT PRIMARY KEY,
+            parent_session_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            task TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            result TEXT,
+            error TEXT,
+            session_id TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent
+            ON subagent_runs(parent_session_id);",
+    )?;
+    Ok(())
+}
+
+fn db_insert_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
+    db_lock(db)?.execute(
+        "INSERT INTO subagent_runs(id, parent_session_id, name, task, status, result, error, session_id, attempts, created_at, updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        rusqlite::params![
+            r.id,
+            r.parent_session_id,
+            r.name,
+            r.task,
+            r.status.as_str(),
+            r.result,
+            r.error,
+            r.session_id,
+            r.attempts,
+            r.created_at,
+            r.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// 全量回写运行记录的可变字段（status/result/error/session_id/attempts/updated_at）。
+fn db_save_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
+    db_lock(db)?.execute(
+        "UPDATE subagent_runs SET status=?2, result=?3, error=?4, session_id=?5, attempts=?6, updated_at=?7 WHERE id=?1",
+        rusqlite::params![
+            r.id,
+            r.status.as_str(),
+            r.result,
+            r.error,
+            r.session_id,
+            r.attempts,
+            r.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+const RUN_COLS: &str = "id, parent_session_id, name, task, status, result, error, session_id, attempts, created_at, updated_at";
+
+fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRun> {
+    Ok(SubagentRun {
+        id: r.get(0)?,
+        parent_session_id: r.get(1)?,
+        name: r.get(2)?,
+        task: r.get(3)?,
+        status: RunStatus::from_db(&r.get::<_, String>(4)?),
+        result: r.get(5)?,
+        error: r.get(6)?,
+        session_id: r.get(7)?,
+        attempts: r.get::<_, i64>(8)? as u32,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+    })
+}
+
+pub fn db_get_run(db: &Db, id: &str) -> anyhow::Result<Option<SubagentRun>> {
+    let conn = db_lock(db)?;
+    let mut stmt = conn.prepare(&format!("SELECT {RUN_COLS} FROM subagent_runs WHERE id=?1"))?;
+    let mut rows = stmt.query_map([id], row_to_run)?;
+    Ok(rows.next().transpose()?)
+}
+
+/// 运行记录列表，created_at 倒序，限 100 条；可按 parent_session_id 过滤。
+pub fn db_list_runs(db: &Db, parent_session_id: Option<&str>) -> anyhow::Result<Vec<SubagentRun>> {
+    let conn = db_lock(db)?;
+    let (sql, key): (String, Option<String>) = match parent_session_id {
+        Some(p) => (
+            format!(
+                "SELECT {RUN_COLS} FROM subagent_runs WHERE parent_session_id=?1 ORDER BY created_at DESC LIMIT 100"
+            ),
+            Some(p.to_string()),
+        ),
+        None => (
+            format!("SELECT {RUN_COLS} FROM subagent_runs ORDER BY created_at DESC LIMIT 100"),
+            None,
+        ),
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(key.iter()),
+        row_to_run,
+    )?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// 把子会话标题改为「[子代理] {name}」，便于在会话列表中一眼区分。
+fn set_session_title(db: &Db, session_id: &str, title: &str) -> anyhow::Result<()> {
+    db_lock(db)?.execute(
+        "UPDATE sessions SET title=?2, updated_at=?3 WHERE id=?1",
+        rusqlite::params![session_id, title, now()],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 结果截断（UTF-8 边界安全，参考 agent.rs read_file_ref 的手法）
+// ---------------------------------------------------------------------------
+
+/// 结果入库与回填的截断上限：20KB。
+pub const RESULT_TRUNCATE_BYTES: usize = 20 * 1024;
+
+/// 按字节截断文本，回退到 UTF-8 字符边界，不切断多字节字符。
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…（结果过大，已截断前 {max_bytes} 字节）", &s[..end])
+}
+
+// ---------------------------------------------------------------------------
+// 工具定义（内置工具 spawn_subagent，供主 agent 的 LLM 调用）
+// ---------------------------------------------------------------------------
+
+/// 内置工具名：主 agent 用它派发子任务。
+pub const TOOL_NAME: &str = "spawn_subagent";
+
+/// `spawn_subagent` 工具的 JSON Schema 定义（ToolSchema.function）。
+pub fn tool_def() -> ToolSchema {
+    ToolSchema {
+        r#type: "function".into(),
+        function: serde_json::json!({
+            "name": TOOL_NAME,
+            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 4），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "description": "子任务列表，至少 1 项",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {
+                                    "type": "string",
+                                    "description": "子代理角色名，如「代码调研员」，将作为其子会话标题"
+                                },
+                                "description": {
+                                    "type": "string",
+                                    "description": "一句话职责"
+                                },
+                                "task": {
+                                    "type": "string",
+                                    "description": "完整任务描述：必须包含目标、验收标准、以及工作目录相对路径说明（子代理与主会话共享同一工作目录，引用文件请用相对路径）"
+                                }
+                            },
+                            "required": ["name", "description", "task"]
+                        }
+                    }
+                },
+                "required": ["tasks"]
+            }
+        }),
+    }
+}
+
+/// 解析并校验 `spawn_subagent` 工具参数：tasks 数组（空/非法报错）。
+pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
+    let Some(tasks) = args.get("tasks") else {
+        anyhow::bail!("缺少必填参数 tasks（子任务数组）");
+    };
+    let arr = tasks
+        .as_array()
+        .with_context(|| "参数 tasks 必须是数组")?;
+    if arr.is_empty() {
+        anyhow::bail!("参数 tasks 不能为空数组，至少提供 1 个子任务");
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .with_context(|| format!("tasks[{i}] 必须是对象"))?;
+        let get_str = |key: &str| -> anyhow::Result<String> {
+            let v = obj
+                .get(key)
+                .with_context(|| format!("tasks[{i}] 缺少必填字段 {key}"))?;
+            let s = v
+                .as_str()
+                .with_context(|| format!("tasks[{i}].{key} 必须是字符串"))?
+                .trim()
+                .to_string();
+            Ok(s)
+        };
+        let name = get_str("name")?;
+        let description = get_str("description")?;
+        let task = get_str("task")?;
+        if name.is_empty() {
+            anyhow::bail!("tasks[{i}].name 不能为空");
+        }
+        if task.is_empty() {
+            anyhow::bail!("tasks[{i}].task 不能为空");
+        }
+        if description.is_empty() {
+            anyhow::bail!("tasks[{i}].description 不能为空");
+        }
+        out.push(SubTask { name, description, task });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 执行器（并发派发 + 重试退避）
+// ---------------------------------------------------------------------------
+
+/// 子任务并发上限。
+pub const MAX_CONCURRENCY: usize = 4;
+/// 单个子任务最大尝试次数（含首次）。
+pub const MAX_ATTEMPTS: usize = 3;
+/// 退避表：第 attempt 次失败后、下次重试前的等待秒数（下标 attempt-1）。
+const BACKOFF_SECS: [u64; 2] = [3, 9];
+
+/// 单个子任务的执行闭环：建子会话 → 调 runner → 成功 done / 失败重试（退避 3s/9s）→ 终态落库。
+/// 返回该 run 落库后的最终记录。
+async fn run_single(
+    state: SharedState,
+    parent_session_id: &str,
+    cwd: &str,
+    sub: SubTask,
+    on_event: Option<SubagentEventTx>,
+) -> SubagentRun {
+    let ts = now();
+    let mut run = SubagentRun {
+        id: new_run_id(),
+        parent_session_id: parent_session_id.to_string(),
+        name: sub.name.clone(),
+        task: sub.task.clone(),
+        status: RunStatus::Pending,
+        result: None,
+        error: None,
+        session_id: None,
+        attempts: 0,
+        created_at: ts.clone(),
+        updated_at: ts,
+    };
+    if let Err(e) = ensure_schema(&state.db).and_then(|_| db_insert_run(&state.db, &run)) {
+        tracing::error!("子代理 {} 运行记录创建失败: {e:#}", run.name);
+        run.status = RunStatus::Failed;
+        run.error = Some(format!("运行记录创建失败: {e}"));
+        run.updated_at = now();
+        send_event(&on_event, SubagentEvent::Done {
+            run_id: run.id.clone(),
+            name: run.name.clone(),
+            status: run.status.as_str().into(),
+            summary: run.error.clone().unwrap_or_default(),
+        }).await;
+        return run;
+    }
+    tracing::info!("子代理任务已入队: {} (name={}, parent={})", run.id, run.name, parent_session_id);
+
+    // pending → running，attempts 从 1 计
+    run.status = RunStatus::Running;
+    run.attempts = 1;
+    run.updated_at = now();
+    let _ = db_save_run(&state.db, &run);
+    send_event(&on_event, SubagentEvent::Start {
+        run_id: run.id.clone(),
+        name: run.name.clone(),
+        task: run.task.clone(),
+    }).await;
+
+    // runner 未注册 → 直接失败
+    let runner = match RUNNER.get() {
+        Some(r) => Arc::clone(r),
+        None => {
+            let msg = "subagent runner 未注册：请由集成者在启动时调用 subagent::set_runner(...) 注册子代理执行器";
+            return finish_failed(&state, &mut run, msg, &on_event).await;
+        }
+    };
+
+    // 创建独立子会话，标题标明子代理角色
+    match state.db.create_session(cwd) {
+        Ok(s) => {
+            run.session_id = Some(s.id.clone());
+            run.updated_at = now();
+            let _ = db_save_run(&state.db, &run);
+            if let Err(e) = set_session_title(&state.db, &s.id, &format!("[子代理] {}", run.name)) {
+                tracing::warn!("子代理任务 {} 子会话标题设置失败: {e:#}", run.id);
+            }
+        }
+        Err(e) => {
+            let msg = format!("创建子会话失败: {e}");
+            return finish_failed(&state, &mut run, &msg, &on_event).await;
+        }
+    }
+    let session_id = run.session_id.clone().unwrap_or_default();
+
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        // 重试时给子代理的任务追加失败原因，帮助其调整策略
+        let task_text = if attempt == 1 {
+            run.task.clone()
+        } else {
+            format!(
+                "{}\n\n(自动重试 第{attempt}次/共{MAX_ATTEMPTS}次，上次失败原因：{last_err})",
+                run.task
+            )
+        };
+
+        run.attempts = attempt as u32;
+        run.updated_at = now();
+        let _ = db_save_run(&state.db, &run);
+        tracing::info!("子代理任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（子会话 {session_id}）", run.id);
+
+        let started = std::time::Instant::now();
+        let outcome = (runner)(state.clone(), session_id.clone(), task_text).await;
+        match outcome {
+            Some(text) if !text.trim().is_empty() => {
+                run.status = RunStatus::Done;
+                run.result = Some(truncate_utf8(&text, RESULT_TRUNCATE_BYTES));
+                run.error = None;
+                run.updated_at = now();
+                let _ = db_save_run(&state.db, &run);
+                tracing::info!(
+                    "子代理任务 {} 完成（{} 次尝试，耗时 {}ms）",
+                    run.id,
+                    attempt,
+                    started.elapsed().as_millis()
+                );
+                send_event(&on_event, SubagentEvent::Done {
+                    run_id: run.id.clone(),
+                    name: run.name.clone(),
+                    status: run.status.as_str().into(),
+                    summary: run.result.clone().unwrap_or_default(),
+                }).await;
+                return run;
+            }
+            Some(_) => {
+                last_err = "runner 返回了空结果".to_string();
+                tracing::warn!("子代理任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}", run.id);
+            }
+            None => {
+                last_err = "runner 返回 None（子代理执行失败）".to_string();
+                tracing::warn!("子代理任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}", run.id);
+            }
+        }
+
+        // 还有重试机会 → 退避等待
+        if attempt < MAX_ATTEMPTS {
+            let secs = BACKOFF_SECS[(attempt - 1) as usize];
+            tracing::info!("子代理任务 {} 将在 {secs}s 后重试", run.id);
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+        }
+    }
+
+    let msg = format!("全部 {MAX_ATTEMPTS} 次尝试均失败，最后错误: {last_err}");
+    finish_failed(&state, &mut run, &msg, &on_event).await
+}
+
+/// 终态失败：落库 + 事件 + 日志，返回最终记录。
+async fn finish_failed(
+    state: &SharedState,
+    run: &mut SubagentRun,
+    msg: &str,
+    on_event: &Option<SubagentEventTx>,
+) -> SubagentRun {
+    run.status = RunStatus::Failed;
+    run.error = Some(msg.to_string());
+    run.updated_at = now();
+    if let Err(e) = db_save_run(&state.db, run) {
+        tracing::error!("子代理任务 {} 失败状态落库失败: {e:#}", run.id);
+    }
+    tracing::warn!("子代理任务 {} 最终失败: {msg}", run.id);
+    send_event(on_event, SubagentEvent::Done {
+        run_id: run.id.clone(),
+        name: run.name.clone(),
+        status: run.status.as_str().into(),
+        summary: msg.to_string(),
+    }).await;
+    run.clone()
+}
+
+/// 非阻塞发送事件：通道满/关闭则忽略（进度事件是尽力而为，不阻塞主流程）。
+async fn send_event(tx: &Option<SubagentEventTx>, ev: SubagentEvent) {
+    if let Some(tx) = tx {
+        // try_send 不等待容量；满/关闭都静默丢弃，仅留 debug 级日志
+        if let Err(e) = tx.try_send(ev) {
+            tracing::debug!("subagent 事件发送被忽略（通道满或已关闭）: {e}");
+        }
+    }
+}
+
+/// 执行器入口：并发派发多个子任务（JoinSet + Semaphore，上限 [`MAX_CONCURRENCY`]），
+/// 全部到达终态后返回回填 JSON：
+/// `{"ok": bool总览, "results": [{run_id, name, status, session_id, result|error}]}`，
+/// results 顺序与 tasks 输入一致；result 截断至 20KB。
+pub async fn execute(
+    state: SharedState,
+    parent_session_id: &str,
+    cwd: &str,
+    tasks: Vec<SubTask>,
+    on_event: Option<SubagentEventTx>,
+) -> serde_json::Value {
+    if tasks.is_empty() {
+        return serde_json::json!({"ok": true, "results": []});
+    }
+    tracing::info!(
+        "派发 {} 个子代理任务（parent={}, cwd={}，并发上限 {MAX_CONCURRENCY}）",
+        tasks.len(),
+        parent_session_id,
+        cwd
+    );
+
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENCY));
+    let mut join_set: JoinSet<(usize, SubagentRun)> = JoinSet::new();
+    for (idx, sub) in tasks.into_iter().enumerate() {
+        let state = state.clone();
+        let parent = parent_session_id.to_string();
+        let cwd = cwd.to_string();
+        let on_event = on_event.clone();
+        let sem = Arc::clone(&semaphore);
+        join_set.spawn(async move {
+            // 信号量限并发：最多 MAX_CONCURRENCY 个子代理同时执行
+            let _permit = sem.acquire_owned().await;
+            let run = run_single(state, &parent, &cwd, sub, on_event).await;
+            (idx, run)
+        });
+    }
+
+    // 按输入顺序回填
+    let mut done: Vec<Option<SubagentRun>> = vec![None; join_set.len()];
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok((idx, run)) => done[idx] = Some(run),
+            Err(e) => tracing::error!("子代理任务 panic 或被取消: {e}"),
+        }
+    }
+
+    let mut ok_all = true;
+    let mut results = Vec::with_capacity(done.len());
+    for slot in done {
+        let Some(run) = slot else {
+            ok_all = false;
+            results.push(serde_json::json!({
+                "name": "", "status": "failed", "error": "子代理任务异常终止（panic/取消）"
+            }));
+            continue;
+        };
+        if run.status != RunStatus::Done {
+            ok_all = false;
+        }
+        let mut entry = serde_json::json!({
+            "run_id": run.id,
+            "name": run.name,
+            "status": run.status.as_str(),
+            "session_id": run.session_id,
+        });
+        let obj = entry.as_object_mut().expect("entry 一定是 object");
+        match run.status {
+            RunStatus::Done => {
+                obj.insert("result".into(), serde_json::json!(run.result.unwrap_or_default()));
+            }
+            _ => {
+                obj.insert("error".into(), serde_json::json!(run.error.unwrap_or_default()));
+            }
+        }
+        results.push(entry);
+    }
+    serde_json::json!({"ok": ok_all, "results": results})
+}
+
+// ---------------------------------------------------------------------------
+// 启动恢复
+// ---------------------------------------------------------------------------
+
+/// 启动恢复：把上次进程中断遗留的 running 记录标记为 failed，避免僵尸记录。
+pub async fn recover_stale(state: SharedState) {
+    let n = db_lock(&state.db).and_then(|conn| {
+        conn.execute(
+            "UPDATE subagent_runs SET status='failed', error='进程重启中断', updated_at=?1 WHERE status='running'",
+            rusqlite::params![now()],
+        )
+        .map_err(anyhow::Error::from)
+    });
+    match n {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!("subagent 启动恢复：{n} 个 running 记录标记为 failed（进程重启中断）"),
+        Err(e) => tracing::error!("subagent 启动恢复失败: {e:#}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP 查询 API
+// ---------------------------------------------------------------------------
+
+/// axum 0.7 路由（State = SharedState），由集成者 merge 进主路由后 with_state。
+pub fn router() -> Router<SharedState> {
+    Router::new()
+        .route("/api/subagents", get(list_runs_handler))
+        .route("/api/subagents/:id", get(get_run_handler))
+}
+
+#[derive(Deserialize)]
+struct ListRunsQuery {
+    parent_session_id: Option<String>,
+}
+
+async fn list_runs_handler(
+    State(state): State<SharedState>,
+    Query(q): Query<ListRunsQuery>,
+) -> Response {
+    match db_list_runs(&state.db, q.parent_session_id.as_deref()) {
+        Ok(runs) => Json(runs).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_run_handler(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+    match db_get_run(&state.db, &id) {
+        Ok(Some(run)) => Json(run).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": format!("子代理运行记录不存在: {id}")})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_status_serde_roundtrip() {
+        for st in [RunStatus::Pending, RunStatus::Running, RunStatus::Done, RunStatus::Failed] {
+            let json = serde_json::to_string(&st).unwrap();
+            // serde rename_all = "snake_case" → 小写形式
+            assert_eq!(json, format!("\"{}\"", st.as_str()));
+            let back: RunStatus = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, st);
+        }
+        // 未知字符串回落 pending（from_db 行为）
+        assert_eq!(RunStatus::from_db("bogus"), RunStatus::Pending);
+    }
+
+    #[test]
+    fn parse_args_valid_and_invalid() {
+        // 合法：单个任务
+        let args = serde_json::json!({
+            "tasks": [
+                {"name": "调研员", "description": "梳理模块结构", "task": "读 crates/app/src 并总结"}
+            ]
+        });
+        let tasks = parse_args(&args).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].name, "调研员");
+        assert_eq!(tasks[0].description, "梳理模块结构");
+        assert_eq!(tasks[0].task, "读 crates/app/src 并总结");
+
+        // 合法：多个任务（name/task 前后空白应被 trim）
+        let args = serde_json::json!({
+            "tasks": [
+                {"name": " A ", "description": "d1", "task": "t1"},
+                {"name": "B", "description": "d2", "task": " t2 "}
+            ]
+        });
+        let tasks = parse_args(&args).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].name, "A");
+        assert_eq!(tasks[1].task, "t2");
+
+        // 非法：缺少 tasks
+        assert!(parse_args(&serde_json::json!({})).is_err());
+        // 非法：tasks 不是数组
+        assert!(parse_args(&serde_json::json!({"tasks": "x"})).is_err());
+        // 非法：空数组
+        assert!(parse_args(&serde_json::json!({"tasks": []})).is_err());
+        // 非法：元素不是对象
+        assert!(parse_args(&serde_json::json!({"tasks": ["x"]})).is_err());
+        // 非法：缺少字段
+        assert!(parse_args(&serde_json::json!({"tasks": [{"name": "a"}]})).is_err());
+        // 非法：字段类型错误
+        assert!(parse_args(&serde_json::json!({"tasks": [{"name": 1, "description": "d", "task": "t"}]})).is_err());
+        // 非法：name 为空
+        assert!(parse_args(&serde_json::json!({"tasks": [{"name": "  ", "description": "d", "task": "t"}]})).is_err());
+        // 非法：task 为空
+        assert!(parse_args(&serde_json::json!({"tasks": [{"name": "n", "description": "d", "task": ""}]})).is_err());
+    }
+
+    #[test]
+    fn run_crud_flow() {
+        let dir = std::env::temp_dir().join("coder-test-subagent");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        ensure_schema(&db).unwrap();
+        // 幂等：重复建表不报错
+        ensure_schema(&db).unwrap();
+
+        // insert → get
+        let ts = now();
+        let run = SubagentRun {
+            id: "sa-test-0001".into(),
+            parent_session_id: "parent-1".into(),
+            name: "调研员".into(),
+            task: "梳理模块结构".into(),
+            status: RunStatus::Pending,
+            result: None,
+            error: None,
+            session_id: None,
+            attempts: 0,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        db_insert_run(&db, &run).unwrap();
+        let got = db_get_run(&db, &run.id).unwrap().unwrap();
+        assert_eq!(got.id, run.id);
+        assert_eq!(got.parent_session_id, "parent-1");
+        assert_eq!(got.name, "调研员");
+        assert_eq!(got.status, RunStatus::Pending);
+        assert_eq!(got.attempts, 0);
+
+        // 子会话标题修改（依赖 sessions 表）
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        set_session_title(&db, &s.id, "[子代理] 调研员").unwrap();
+        assert_eq!(db.get_session(&s.id).unwrap().unwrap().title, "[子代理] 调研员");
+
+        // save → 状态流转 pending → running → done（含 result / attempts / session_id）
+        let mut r = got;
+        r.status = RunStatus::Running;
+        r.session_id = Some(s.id.clone());
+        r.attempts = 1;
+        r.updated_at = now();
+        db_save_run(&db, &r).unwrap();
+        let mut r = db_get_run(&db, &run.id).unwrap().unwrap();
+        assert_eq!(r.status, RunStatus::Running);
+        assert_eq!(r.session_id.as_deref(), Some(s.id.as_str()));
+        assert_eq!(r.attempts, 1);
+
+        r.status = RunStatus::Done;
+        r.result = Some("全部完成".into());
+        r.updated_at = now();
+        db_save_run(&db, &r).unwrap();
+        let r = db_get_run(&db, &run.id).unwrap().unwrap();
+        assert_eq!(r.status, RunStatus::Done);
+        assert_eq!(r.result.as_deref(), Some("全部完成"));
+
+        // list：无过滤（新记录 created_at 相同或更晚，至少包含 1 条）
+        let list = db_list_runs(&db, None).unwrap();
+        assert!(list.iter().any(|x| x.id == "sa-test-0001"));
+        // list：按 parent_session_id 过滤命中 / 不命中
+        let list = db_list_runs(&db, Some("parent-1")).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "sa-test-0001");
+        assert!(db_list_runs(&db, Some("no-such-parent")).unwrap().is_empty());
+
+        // 不存在的记录返回 None
+        assert!(db_get_run(&db, "no-such-run").unwrap().is_none());
+
+        // 失败态回写
+        let mut r = r;
+        r.status = RunStatus::Failed;
+        r.error = Some("全部 3 次尝试均失败".into());
+        r.updated_at = now();
+        db_save_run(&db, &r).unwrap();
+        let r = db_get_run(&db, &run.id).unwrap().unwrap();
+        assert_eq!(r.status, RunStatus::Failed);
+        assert_eq!(r.error.as_deref(), Some("全部 3 次尝试均失败"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncate_respects_utf8_boundary() {
+        // 未超限：原样返回
+        let s = "你好，世界";
+        assert_eq!(truncate_utf8(s, 1024), s);
+
+        // 超限：截断点不落在多字节字符中间
+        // "汉" 占 3 字节，10 字节上限恰好落在第 4 个"汉"（字节 9..12）的中间
+        let s = "汉".repeat(10); // 30 字节
+        let out = truncate_utf8(&s, 10);
+        // 前缀必须是合法 UTF-8 且正好 3 个"汉"（9 字节 ≤ 10，12 字节 > 10）
+        assert!(out.starts_with("汉汉汉"));
+        assert!(!out.starts_with("汉汉汉汉"));
+        // 截断结果整体仍是合法字符串（String 构造本身已保证，这里显式验证前缀可解析）
+        let prefix = &out[..out.find('\n').unwrap()];
+        assert!(std::str::from_utf8(prefix.as_bytes()).is_ok());
+
+        // ASCII 文本按精确字节截断
+        let s = "a".repeat(30);
+        let out = truncate_utf8(&s, 10);
+        assert!(out.starts_with(&"a".repeat(10)));
+        assert!(out.contains("已截断"));
+    }
+}

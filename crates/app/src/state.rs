@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use crate::db::Db;
-use crate::plugin_manager::PluginManager;
+use crate::tools::BuiltinTools;
 
 pub struct AppState {
     pub db: Db,
-    pub plugins: Arc<PluginManager>,
+    pub tools: Arc<BuiltinTools>,
     pub http: reqwest::Client,
 }
 

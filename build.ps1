@@ -48,7 +48,7 @@ try {
 }
 
 # ---------- 3. 停止正在运行的 coder 进程（exe 被锁无法覆盖） ----------
-$running = Get-Process coder, fs-tool, shell-tool -ErrorAction SilentlyContinue
+$running = Get-Process coder -ErrorAction SilentlyContinue
 if ($running) {
     Write-Host "==> 停止运行中的 coder 进程（exe 被锁定，无法覆盖）" -ForegroundColor Yellow
     $running | Stop-Process -Force
@@ -57,10 +57,15 @@ if ($running) {
 
 # ---------- 4. 组装 dist/coder（保留 data） ----------
 Write-Host "==> [3/3] 组装 $Dist" -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path (Join-Path $Dist 'addon'), (Join-Path $Dist 'data') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Dist 'data') | Out-Null
+
+# 清理旧版本发布目录中的插件产物，避免已废弃的 addon 被误认为仍受支持
+$legacyAddon = Join-Path $Dist 'addon'
+if (Test-Path $legacyAddon) {
+    Remove-Item $legacyAddon -Recurse -Force
+}
 
 Copy-Item (Join-Path $Root 'target\release\coder.exe') $Dist -Force
-Copy-Item (Join-Path $Root 'target\release\fs-tool.exe'), (Join-Path $Root 'target\release\shell-tool.exe') (Join-Path $Dist 'addon') -Force
 
 # dist/coder/data 原样保留，不做任何删除操作
 $dataFiles = Get-ChildItem (Join-Path $Dist 'data') -ErrorAction SilentlyContinue

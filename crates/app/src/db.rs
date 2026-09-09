@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use anyhow::Context;
 use chrono::Local;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 pub struct Db(pub Mutex<Connection>);
@@ -38,19 +38,36 @@ pub struct Message {
     pub tool_args: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_result: Option<String>,
+    /// LLM 返回的真实 token 用量（assistant 消息附带；旧数据为 None，历史汇总时视为 0）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<i64>,
+    /// 缓存命中的输入 tokens（usage 提取；汇总「输入实收」时从 prompt_tokens 扣除）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<i64>,
+    /// 新写入缓存的输入 tokens（同上，实收时扣除）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<i64>,
     pub created_at: String,
 }
 
-/// 会话 id：工作目录哈希 + 时间戳，同一工作目录的会话天然聚在一起。
+/// 会话 id：工作目录哈希 + 时间戳（含毫秒）+ 进程内单调序号，
+/// 同一工作目录的会话天然聚在一起，且同一毫秒并发创建也不冲突（DB 主键唯一）。
 pub fn make_session_id(cwd: &str) -> String {
     use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cwd.hash(&mut h);
     // 截断到 32 位，保证 id 前段恒为 8 位十六进制
     format!(
-        "{:08x}-{}",
+        "{:08x}-{}-{:04x}",
         h.finish() as u32,
-        Local::now().format("%Y%m%d-%H%M%S")
+        Local::now().format("%Y%m%d-%H%M%S%3f"),
+        SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff,
     )
 }
 
@@ -88,6 +105,11 @@ impl Db {
                 tool_name TEXT,
                 tool_args TEXT,
                 tool_result TEXT,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
+                cache_read_tokens INTEGER,
+                cache_write_tokens INTEGER,
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS settings(
@@ -96,6 +118,7 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);",
         )?;
+        migrate_messages(&conn)?;
         Ok(Self(Mutex::new(conn)))
     }
 
@@ -173,12 +196,15 @@ impl Db {
         tool_name: Option<&str>,
         tool_args: Option<&str>,
         tool_result: Option<&str>,
+        prompt_tokens: Option<i64>,
+        completion_tokens: Option<i64>,
+        total_tokens: Option<i64>,
     ) -> anyhow::Result<Message> {
         let ts = now();
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             rusqlite::params![
                 session_id,
                 role,
@@ -188,6 +214,11 @@ impl Db {
                 tool_name,
                 tool_args,
                 tool_result,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                None::<i64>, // cache_read_tokens：insert 时不填，由 set_message_usage 回填
+                None::<i64>, // cache_write_tokens：同上
                 ts
             ],
         )?;
@@ -201,6 +232,11 @@ impl Db {
             tool_name: tool_name.map(String::from),
             tool_args: tool_args.map(String::from),
             tool_result: tool_result.map(String::from),
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
             created_at: ts,
         })
     }
@@ -208,7 +244,8 @@ impl Db {
     pub fn list_messages(&self, session_id: &str) -> anyhow::Result<Vec<Message>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, created_at
+            "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
+                    prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, created_at
              FROM messages WHERE session_id=?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([session_id], |r| {
@@ -222,10 +259,73 @@ impl Db {
                 tool_name: r.get(6)?,
                 tool_args: r.get(7)?,
                 tool_result: r.get(8)?,
-                created_at: r.get(9)?,
+                prompt_tokens: r.get(9)?,
+                completion_tokens: r.get(10)?,
+                total_tokens: r.get(11)?,
+                cache_read_tokens: r.get(12)?,
+                cache_write_tokens: r.get(13)?,
+                created_at: r.get(14)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 会话内全部消息的 token 用量合计（真实 LLM usage 求和，无 usage 的记录计 0）。
+    /// 返回 (prompt_tokens, completion_tokens, prompt_实收, cache_read, cache_write)：
+    /// prompt 实收 = prompt_tokens - cache_read - cache_write（同 octopus 口径），均不小于 0。
+    /// 供前端顶栏「输入总 / 输出总 / 当前上下文」展示。
+    pub fn message_token_totals(&self, session_id: &str) -> anyhow::Result<(i64, i64, i64, i64, i64)> {
+        let conn = self.lock()?;
+        let (prompt, completion, cache_read, cache_write): (i64, i64, i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
+                    COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0)
+             FROM messages WHERE session_id=?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let billed = (prompt - cache_read - cache_write).max(0);
+        Ok((prompt, completion, billed, cache_read, cache_write))
+    }
+
+    /// 会话最近一次 LLM 请求的输入 token 数（当前上下文占用，用于顶栏 current/context_window 展示）。
+    /// 取值：最近一条带 prompt_tokens 的 assistant 消息；无则返回 0。
+    pub fn last_prompt_tokens(&self, session_id: &str) -> anyhow::Result<i64> {
+        let conn = self.lock()?;
+        let v = conn
+            .query_row(
+                "SELECT prompt_tokens FROM messages
+                 WHERE session_id=?1 AND role='assistant' AND prompt_tokens IS NOT NULL
+                 ORDER BY id DESC LIMIT 1",
+                [session_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(v.unwrap_or(0))
+    }
+
+    /// 把本轮 LLM 返回的真实 usage 记到最近一条 assistant 消息上（找不到则忽略）。
+    /// 用于历史汇总：刷新/重开会话后前端仍能看到会话累计 token。
+    pub fn set_message_usage(
+        &self,
+        message_id: i64,
+        prompt_tokens: i64,
+        completion_tokens: i64,
+        total_tokens: i64,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+    ) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "UPDATE messages SET prompt_tokens=?2, completion_tokens=?3, total_tokens=?4, cache_read_tokens=?5, cache_write_tokens=?6 WHERE id=?1",
+            rusqlite::params![
+                message_id,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                cache_read_tokens,
+                cache_write_tokens
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
@@ -244,6 +344,25 @@ impl Db {
     }
 }
 
+/// 轻量迁移：为旧库的 messages 表补齐 token 统计列。
+/// SQLite 对「duplicate column name」报错，忽略即可（新库建表时已含这些列）。
+fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
+    for col in [
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+    ] {
+        if let Err(e) = conn.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {col} INTEGER;")) {
+            if !e.to_string().contains("duplicate column name") {
+                return Err(anyhow::anyhow!("迁移 messages.{col} 失败: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,13 +370,18 @@ mod tests {
     #[test]
     fn session_id_format() {
         let id = make_session_id(r"D:\tmp\demo");
-        // 8 位十六进制哈希 + '-' + 15 位时间戳
-        assert_eq!(id.len(), 8 + 1 + 15);
-        let (hash, ts) = id.split_once('-').unwrap();
-        assert_eq!(hash.len(), 8);
-        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(ts.len(), 15);
-        assert!(ts.chars().next().unwrap().is_ascii_digit());
+        // 8 位十六进制哈希 + '-' + 毫秒时间戳（含 '-'，共 18 字符）+ '-' + 4 位序号，总长 32
+        assert_eq!(id.len(), 32);
+        // 按 '-' 拆分：hash、日期(YYYYMMDD)、时间(HHMMSSmmm)、序号
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].len(), 8);
+        assert!(parts[0].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(parts[1].len(), 8); // %Y%m%d
+        assert_eq!(parts[2].len(), 9); // %H%M%S%3f
+        assert!(parts[2].chars().next().unwrap().is_ascii_digit());
+        assert_eq!(parts[3].len(), 4);
+        assert!(parts[3].chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -269,7 +393,7 @@ mod tests {
         assert_eq!(s.title, "demo");
         assert!(db.get_session(&s.id).unwrap().is_some());
         let m = db
-            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None)
+            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None)
             .unwrap();
         let msgs = db.list_messages(&s.id).unwrap();
         assert_eq!(msgs.len(), 1);
@@ -278,6 +402,60 @@ mod tests {
         assert!(db.get_session(&s.id).unwrap().is_none());
         assert!(db.list_messages(&s.id).unwrap().is_empty());
         assert_eq!(m.role, "user");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_totals_sum_only_usage_rows() {
+        let dir = std::env::temp_dir().join("coder-test-usage");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        // 无 usage 的记录（历史旧数据）不计入
+        db.insert_message(&s.id, "user", Some("u"), None, None, None, None, None, None, None, None)
+            .unwrap();
+        // 有 usage 的记录累加
+        let m = db
+            .insert_message(
+                &s.id, "assistant", Some("a"), None, None, None, None, None,
+                Some(100), Some(20), Some(120),
+            )
+            .unwrap();
+        db.insert_message(
+            &s.id, "assistant", Some("b"), None, None, None, None, None,
+            Some(300), Some(50), Some(350),
+        ).unwrap();
+        assert_eq!(db.message_token_totals(&s.id).unwrap(), (400, 70, 400, 0, 0));
+        // 覆盖写 usage 不影响汇总一致性
+        db.set_message_usage(m.id, 50, 10, 60, 0, 0).unwrap();
+        assert_eq!(db.message_token_totals(&s.id).unwrap(), (350, 60, 350, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 旧库无token列时自动迁移() {
+        let dir = std::env::temp_dir().join("coder-test-migrate");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 模拟旧版 schema（无 token 三列）
+        {
+            let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE messages(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT,
+                    tool_calls TEXT, tool_call_id TEXT, tool_name TEXT,
+                    tool_args TEXT, tool_result TEXT, created_at TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        let m = db
+            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None)
+            .unwrap();
+        db.set_message_usage(m.id, 10, 5, 15, 0, 0).unwrap();
+        assert_eq!(db.message_token_totals(&s.id).unwrap(), (10, 5, 10, 0, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
