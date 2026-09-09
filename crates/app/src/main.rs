@@ -18,6 +18,7 @@ mod db;
 mod llm;
 mod rules;
 mod routes;
+mod runs;
 mod settings;
 mod skills;
 mod state;
@@ -54,6 +55,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = bootstrap().await?;
+
+    // 恢复上次进程中断遗留的 running/pending 任务（自动继续执行，完成契约：重启不丢任务）
+    recover_runs(state.clone()).await;
 
     if let Some(cli) = unattended {
         let cwd = cli.cwd.unwrap_or_else(|| ".".into());
@@ -95,7 +99,12 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     let http = llm::build_client();
     let tools = Arc::new(tools::BuiltinTools::new());
 
-    let state: SharedState = Arc::new(AppState { db, tools, http });
+    let state: SharedState = Arc::new(AppState {
+        db: db.clone(),
+        runs: Arc::new(runs::RunManager::new(db)),
+        tools,
+        http,
+    });
 
     // 无人值守执行器：包装 agent::run_chat（内部开 mpsc 通道丢弃事件）
     autopilot::set_runner(make_autopilot_runner());
@@ -112,20 +121,19 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
 }
 
 /// 把 agent::run_chat 包装成 autopilot::AgentRunner：
-/// - 内部开 mpsc channel，事件无人消费（rx 持活到执行结束，保证 tx.send 不失败）；
+/// - 每次尝试创建独立任务（run）并等待执行完成（事件写入 run_events，可回看）；
 /// - run_chat 返回 None → Err（具体原因见会话记录与日志）；
 /// - 返回文本以 "[mock 模式]" 开头 → 视为未配置 LLM，返回明确错误。
 fn make_autopilot_runner() -> autopilot::AgentRunner {
     Arc::new(|state, session_id, input| {
         Box::pin(async move {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<agent::ChatEvent>(64);
-            let run = agent::run_chat(state, session_id, input, tx);
-            // 持续排空事件通道（不阻塞 agent），同时保证通道不被提前关闭
-            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-            let text = run.await;
-            drain.abort();
+            let run = match state.runs.create(&session_id, &input) {
+                Ok(r) => r,
+                Err(e) => return Err(anyhow::anyhow!("创建任务失败（会话可能已有任务在运行）: {e}")),
+            };
+            let text = agent::run_chat(state, run.id).await;
             match text {
-                None => Err(anyhow::anyhow!("agent 执行失败（详见服务日志与会话记录）")),
+                None => Err(anyhow::anyhow!("agent 执行失败（详见会话记录与任务状态）")),
                 Some(t) if t.starts_with("[mock 模式]") => {
                     Err(anyhow::anyhow!("LLM 未配置，无人值守任务需要先配置模型"))
                 }
@@ -136,19 +144,43 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
 }
 
 /// 把 agent::run_subagent 包装成 subagent::SubagentRunner（签名 (state, 子会话id, task)）：
-/// - 内部开 mpsc 通道并 spawn 排空任务，保证 tx.send 不失败（子代理事件无人消费）；
-/// - 返回 Option<String> 直接透传，None/空串由 subagent.rs 按失败处理并自动重试。
+/// 创建子任务 run 并执行（事件写入 run_events，子代理进度通过主任务转发）；返回 Option<String> 直接透传。
 fn make_subagent_runner() -> subagent::SubagentRunner {
     Arc::new(|state, session_id, task| {
         Box::pin(async move {
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<agent::ChatEvent>(64);
-            let run = agent::run_subagent(state, session_id, task, tx);
-            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-            let text = run.await;
-            drain.abort();
-            text
+            let run = match state.runs.create(&session_id, &task) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("子代理创建任务失败（同会话可能已有任务在运行）: {e:#}");
+                    return None;
+                }
+            };
+            agent::run_subagent(state, run.id).await
         })
     })
+}
+
+/// 启动自动恢复：上次进程中断遗留的 running/pending 任务重新调度执行。
+/// 任务上下文由 DB 消息重建（user 消息幂等插入，工具循环缺口由 heal_orphan_tool_calls 自愈），
+/// 因此“继续执行”从最后一个完整边界恢复，不重复已完成的工具结果。
+async fn recover_runs(state: SharedState) {
+    let pending = match state.db.list_recoverable_runs() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("读取待恢复任务失败: {e:#}");
+            return;
+        }
+    };
+    if pending.is_empty() {
+        return;
+    }
+    tracing::warn!("检测到 {} 个未完成任务（进程重启中断），自动恢复执行", pending.len());
+    for run in pending {
+        let st = state.clone();
+        tokio::spawn(async move {
+            agent::run_chat(st, run.id).await;
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------

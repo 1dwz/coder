@@ -181,10 +181,18 @@ export function subscribeRun(runId, onEvent) {
 | F5 / 切会话 / 关标签页 | 任务继续，事件持续写库；回来即可恢复 | 本次核心目标 |
 | 网络抖动 / 电脑睡眠 | EventSource 自动重连 + Last-Event-ID 续传 | 免费获得 |
 | 切换期间任务已完成 | 重放 or messages API 都能看到完整归档 | DB 双来源一致 |
-| **后端进程重启** | 遗留 running 置 `interrupted`，前端提示"任务因服务器重启中断"；已归档消息保留 | **不做自动续跑**（需要会话级续跑状态机，复杂度高、风险大，列为后续可选增强） |
-| 同会话并发 | 同 session 同时只允许一个活跃 run（create 409），多会话天然并行 | 与现有前端 busy 语义对齐 |
-| 取消 | 协作式：当前工具跑完，下一轮边界停止 | 不做进程强杀 |
+| **后端进程重启** | **自动恢复**：启动时把 pending/running 任务重新调度执行；上下文由 DB 消息重建（user 消息幂等插入、工具缺口由 heal_orphan_tool_calls 自愈），从最后一个完整边界继续；正在执行中的工具结果丢失时 LLM 收到占位说明自行决策 | 已实现（recover_runs） |
+| 同会话并发 | 同 session 同时只允许一个活跃 run（create 409/409 Conflict），多会话天然并行 | 与现有前端 busy 语义对齐 |
+| 取消 | 协作式：当前工具跑完，下一轮循环边界停止；终态发 cancelled 事件 | 不做进程强杀 |
 | 事件量 | 单 run 数百~数千条，本地 SQLite 无压力；不清理（可后续加保留策略） | — |
+
+## 9.5 实施后更新（2026-09-10 验证结论）
+
+- e2e 实测：提交→202 run→SSE 全类型事件（usage/tool_start/tool_result/delta/done/cancelled）带 seq+id；
+  工具执行中杀进程→重启→自动恢复→完成（run 终态 done）；cancel→工具跑完→cancelled 终态。
+- 修复一：RunSink.emit 除广播外**回写 DB payload（注入 seq）**，保证重放段也有 event id，Last-Event-ID 断点续传可用。
+- 协同取舍：工具执行中杀进程，该工具结果丢失（进程内状态无法跨进程恢复）→ LLM 收到占位说明后自行决定重试/继续，属预期行为。
+- 备注：async-openai byot 不识别 SSE `[DONE]` 行（会解析失败），mock/网关应以关闭连接结束流（真实网关已验证可行）。
 
 ## 9. 实施步骤（估时）
 

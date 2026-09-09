@@ -5,8 +5,9 @@ import 'katex/dist/katex.min.css'
 import DOMPurify from 'dompurify'
 import {
   getSessions, getMessages, createSession, deleteSession,
-  getSettings, putSettings, getTools, getSkills, getFiles, streamChat, pickWorkspace, newWorkspace,
-  getRules, getSessionTokens,
+  getSettings, putSettings, getTools, getSkills, getFiles,
+  pickWorkspace, newWorkspace, getRules, getSessionTokens,
+  startChat, getActiveRun, cancelRun, subscribeRun,
 } from './api.js'
 
 // ---------------- Markdown 渲染（marked + DOMPurify，离线打包） ----------------
@@ -257,7 +258,9 @@ const fmtLocalDate = (d) =>
 /// 工作目录显示名（取最后一段路径）
 const wsBasename = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() || cwd
 
-function SessionRow({ s, current, onOpen, onDelete, running }) {
+function SessionRow({ s, current, onOpen, onDelete }) {
+  // 运行标记由后端最新任务摘要提供（active_run）：刷新/切换会话后仍准确
+  const running = s.active_run && (s.active_run.status === 'pending' || s.active_run.status === 'running')
   return (
     <div
       className={`session ${current?.id === s.id ? 'active' : ''}`}
@@ -457,7 +460,8 @@ export default function App() {
   const [mentionIdx, setMentionIdx] = useState(0)
   const allFilesRef = useRef(null)                      // 当前会话文件列表缓存
   const bottomRef = useRef(null)
-  const abortRef = useRef(null)
+  const runSubRef = useRef(null)                        // 当前会话活跃 run 的 EventSource 订阅
+  const activeRunRef = useRef(null)                     // 当前回合 run id（停止按钮 → cancelRun）
   const taRef = useRef(null)
   const turnRef = useRef({ assistantId: null })        // 当前回合：用于工具调用插在 assistant 气泡之间
   const busyRef = useRef(false)                        // busy 镜像：定时器回调里读最新值
@@ -468,6 +472,51 @@ export default function App() {
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
   const lastEventAtRef = useRef(0)                     // 最近一次收到 SSE 事件的时间戳（delta/工具起止/子代理等）
   const runningToolsRef = useRef(0)                    // 正在执行中的工具数（含并行、含 spawn_subagent）
+
+  // ---- 共享打字机队列（提交/恢复共用；tool_start/done 边界等队列排空保持事件顺序） ----
+  const TYPEWRITER_INTERVAL = 16
+  const TYPEWRITER_STEP = 3
+  const twRef = useRef({ queuedText: '', timer: null, stopped: false, waiters: [] })
+  const typewriterTick = () => {
+    const tw = twRef.current
+    if (tw.stopped) { tw.queuedText = ''; tw.timer = null; tw.waiters.splice(0).forEach((r) => r()); return }
+    if (!tw.queuedText) { tw.timer = null; tw.waiters.splice(0).forEach((r) => r()); return }
+    // 按 Unicode code point 切分，避免 emoji/扩展字符被 UTF-16 slice 拆坏
+    const points = Array.from(tw.queuedText)
+    const chunk = points.slice(0, TYPEWRITER_STEP).join('')
+    tw.queuedText = tw.queuedText.slice(chunk.length)
+    setMessages((prev) => {
+      const idx = prev.findIndex((m) => m.id === turnRef.current.assistantId)
+      if (idx < 0) return prev
+      const copy = [...prev]
+      copy[idx] = { ...copy[idx], content: (copy[idx].content || '') + chunk }
+      return copy
+    })
+    tw.timer = setTimeout(typewriterTick, TYPEWRITER_INTERVAL)
+  }
+  const enqueueText = (text) => {
+    const tw = twRef.current
+    if (!text || tw.stopped) return
+    tw.queuedText = (tw.queuedText || '') + text
+    if (tw.timer === null) tw.timer = setTimeout(typewriterTick, 0)
+  }
+  const drainText = () => {
+    const tw = twRef.current
+    if (!tw.queuedText) return Promise.resolve()
+    return new Promise((resolve) => {
+      tw.waiters.push(resolve)
+      if (tw.timer === null) tw.timer = setTimeout(typewriterTick, 0)
+    })
+  }
+  const resetTypewriter = () => { twRef.current = { queuedText: '', timer: null, stopped: false, waiters: [] } }
+  const stopTypewriter = () => {
+    const tw = twRef.current
+    tw.stopped = true
+    if (tw.timer !== null) clearTimeout(tw.timer)
+    tw.timer = null
+    tw.queuedText = ''
+    tw.waiters.splice(0).forEach((r) => r())
+  }
 
   // busy 期间兜底驱动 runPhase：超过 3s 无任何事件时，按「是否有工具在跑」给出反馈——
   // 有工具在跑 → tool（长时间工具执行也有反馈）；否则 → thinking（等待 LLM 首 delta/思考）。
@@ -495,6 +544,14 @@ export default function App() {
     refreshSkills()
     getSettings().then(setSettings).catch(() => {})
     const t = setInterval(refreshTools, 8000) // 插件热替换后自动刷新状态
+    // F5 后恢复上次会话：若其有运行中任务，openSession 会自动恢复订阅（事件重放重建视图）
+    const saved = localStorage.getItem('coder:session')
+    if (saved) {
+      getSessions().then((ss) => {
+        const s = ss.find((x) => x.id === saved)
+        if (s) openSession(s)
+      }).catch(() => {})
+    }
     return () => clearInterval(t)
   }, [])
 
@@ -576,9 +633,43 @@ export default function App() {
     ta.style.height = `${Math.min(ta.scrollHeight, 168)}px`
   }, [input])
 
+  // 关闭当前会话的 run 订阅（切换/删除/新建会话时调用；后台任务不受影响，回来重新订阅即恢复）
+  function closeRunSub() {
+    if (runSubRef.current) {
+      runSubRef.current.close()
+      runSubRef.current = null
+    }
+  }
+
+  // 恢复运行中任务：user 行 + 空 assistant，后续由事件重放（seq 0 起）逐步重建工具卡/文本/usage。
+  // 重放完整覆盖 run 已产生的事件（delta 中间文本、进行中工具卡等都在事件日志里），因此视图可精确还原。
+  function restoreRun(s, run) {
+    closeRunSub()
+    const turnId = Date.now()
+    const turnNo = ++turnNoRef.current
+    turnSessionIdRef.current = s.id
+    const initialAssistantId = `r-${turnId}-init`
+    turnRef.current = { assistantId: initialAssistantId }
+    activeRunRef.current = run.id
+    lastEventAtRef.current = Date.now()
+    runningToolsRef.current = 0
+    resetTypewriter()
+    setRunPhase(run.phase === 'tool' || run.phase === 'subagent' ? run.phase : 'thinking')
+    setBusy(true)
+    setMessages([
+      { id: turnId, role: 'user', content: run.user_content },
+      { id: initialAssistantId, role: 'assistant', content: '', streaming: true },
+    ])
+    runSubRef.current = subscribeRun(run.id,
+      (ev) => handleRunEvent(ev, turnNo, turnId),
+      () => handleRunEnd(turnNo, turnId, s.id))
+  }
+
   async function openSession(s) {
     setCurrent(s)
     allFilesRef.current = null
+    closeRunSub() // 切走旧会话订阅；后台任务不受影响
+    localStorage.setItem('coder:session', s.id) // 记住当前会话：F5 后自动回来并恢复运行中任务
     // 切会话先清 token 面板，再从后端拉历史汇总（含最近一次 prompt_tokens 作为"当前上下文占用"）
     setSessionTokens({ prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
     // 切走后旧回合不再影响新会话视图；若新会话本身有回合在跑，恢复其 busy/反馈
@@ -595,7 +686,14 @@ export default function App() {
         cache_write_tokens: t.cache_write_tokens || 0,
       })
     } catch { /* token 端点缺失不影响主流程 */ }
-    try { setMessages(backfillToolArgs(await getMessages(s.id))) } catch (e) { setError(String(e.message || e)) }
+    try {
+      const ar = await getActiveRun(s.id)
+      if (ar?.run && (ar.run.status === 'pending' || ar.run.status === 'running')) {
+        restoreRun(s, ar.run) // 有运行中任务：事件重放重建（不加载 messages，避免重复渲染）
+      } else {
+        setMessages(backfillToolArgs(await getMessages(s.id)))
+      }
+    } catch (e) { setError(String(e.message || e)) }
   }
 
   async function startSession(cwd) {
@@ -603,9 +701,12 @@ export default function App() {
     try {
       const s = await createSession(cwd)
       setShowNew(false)
+      closeRunSub()
       await refreshSessions()
       allFilesRef.current = null
+      localStorage.setItem('coder:session', s.id)
       setCurrent(s); setMessages([])
+      setBusy(false); setRunPhase(null)
       setSessionTokens({ prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
     } catch (e) { setError(String(e.message || e)) }
   }
@@ -628,10 +729,131 @@ export default function App() {
   async function handleDelete(s, ev) {
     ev.stopPropagation()
     try {
+      if (current?.id === s.id) closeRunSub()
       await deleteSession(s.id)
-      if (current?.id === s.id) { setCurrent(null); setMessages([]) }
+      if (current?.id === s.id) {
+        setCurrent(null); setMessages([]); setBusy(false); setRunPhase(null)
+        localStorage.removeItem('coder:session')
+      }
       refreshSessions()
     } catch (e) { setError(String(e.message || e)) }
+  }
+
+  // 事件分发（提交与恢复共用）：返回 Promise（subscribeRun 内部 promise 链保证串行处理）
+  async function handleRunEvent(ev, turnNo, turnId) {
+    // 回合代际守卫：若期间又发起了新回合（切到别的会话发送），本回合事件不再触碰视图
+    if (turnNoRef.current !== turnNo) return
+    // delta 只进队列；tool_start/done 先等队列排空，保持事件与文字顺序
+    if (ev.type !== 'delta' && (ev.type === 'tool_start' || ev.type === 'done')) await drainText()
+    if (ev.type === 'delta') {
+      lastEventAtRef.current = Date.now()
+      enqueueText(ev.text)
+      return
+    }
+    // usage 事件：本轮 LLM 调用真实用量（后端已从 provider 响应提取，不手动计算）。
+    // 一轮对话可能触发多次 LLM 调用（工具回合），对每个 usage 增量累加；
+    // 恢复重放时同样从 usage 累加（done 后由 handleRunEnd 以 DB 汇总统一刷新，不会重复）。
+    if (ev.type === 'usage') {
+      lastEventAtRef.current = Date.now()
+      setSessionTokens((t) => ({
+        ...t,
+        prompt_tokens_billed: (t.prompt_tokens_billed || 0) + (ev.prompt_tokens_billed || 0),
+        completion_tokens: (t.completion_tokens || 0) + (ev.completion_tokens || 0),
+        current_prompt_tokens: ev.current_prompt_tokens || (ev.prompt_tokens || 0),
+        cache_read_tokens: (t.cache_read_tokens || 0) + (ev.cache_read_tokens || 0),
+        cache_write_tokens: (t.cache_write_tokens || 0) + (ev.cache_write_tokens || 0),
+      }))
+      return
+    }
+    // 阶段反馈（在消息更新外设置，避免 updater 副作用）
+    if (ev.type === 'tool_start') {
+      runningToolsRef.current += 1
+      lastEventAtRef.current = Date.now()
+      setRunPhase(ev.tool === 'spawn_subagent' ? 'subagent' : 'tool')
+    } else if (ev.type === 'tool_result') {
+      runningToolsRef.current = Math.max(0, runningToolsRef.current - 1)
+      lastEventAtRef.current = Date.now()
+      // 工具结束 → 回到思考；若同轮还有并行工具在跑则保持 tool
+      setRunPhase(runningToolsRef.current > 0 ? 'tool' : 'thinking')
+    } else if (ev.type === 'subagent_start' || ev.type === 'subagent_done') {
+      lastEventAtRef.current = Date.now()
+      if (ev.type === 'subagent_start' || runningToolsRef.current > 0) setRunPhase('subagent')
+    }
+    setMessages((prev) => {
+      const copy = [...prev]
+      if (ev.type === 'tool_start') {
+        // 工具调用插在「当前正在流式的 assistant 气泡」前面。
+        // 若当前 assistant 已有内容，先把它「冻结」(streaming=false) 再新建一个空 assistant 放在工具之后，
+        // 让 post-tool 文本自然出现在工具卡片下方（与对话流对齐，避免工具永远置顶）。
+        const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
+        if (idx < 0) return prev
+        const hasContent = (copy[idx].content || '').length > 0
+        copy.splice(idx, 0, {
+          id: `t-${ev.call_id || Date.now()}`, role: 'tool', call_id: ev.call_id,
+          tool_name: ev.tool, tool_args: JSON.stringify(ev.args), running: true,
+        })
+        if (hasContent) {
+          copy[idx] = { ...copy[idx], streaming: false }
+          const nextAssistantId = `a-${turnId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+          turnRef.current = { assistantId: nextAssistantId }
+          copy.splice(idx + 2, 0, { id: nextAssistantId, role: 'assistant', content: '', streaming: true })
+        }
+      } else if (ev.type === 'tool_result') {
+        let ti = copy.findIndex((m) => m.role === 'tool' && m.call_id && m.call_id === ev.call_id)
+        if (ti < 0) ti = copy.findIndex((m) => m.role === 'tool' && m.tool_name === ev.tool && m.tool_result === undefined)
+        if (ti >= 0) copy[ti] = { ...copy[ti], tool_result: ev.result, running: false, elapsed_ms: ev.elapsed_ms }
+      } else if (ev.type === 'error') {
+        const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
+        if (idx >= 0) copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n[错误] ${ev.message}` }
+      } else if (ev.type === 'cancelled') {
+        const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
+        if (idx >= 0) copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n[已取消]` }
+      } else if (ev.type === 'subagent_start') {
+        // 子代理进度事件：不影响消息流（spawn_subagent 工具卡片已展示执行中）
+      } else if (ev.type === 'done') {
+        // done 事件只是兜底收尾，文本已通过 delta 实时下发：只冻结当前 assistant 气泡
+        const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
+        if (idx >= 0) {
+          const text = ev.text && copy[idx].content !== ev.text ? ev.text : copy[idx].content
+          copy[idx] = { ...copy[idx], content: text, streaming: false }
+        }
+      }
+      return copy
+    })
+  }
+
+  // 回合收尾（终态事件后触发）：代际守卫 + 复位视图 + 以 DB 权威汇总刷新 token 面板 + 刷新侧栏
+  function handleRunEnd(turnNo, turnId, sid) {
+    const isLastTurn = turnNoRef.current === turnNo
+    const wasCurrentSession = turnSessionIdRef.current === sid
+    stopTypewriter()
+    runningToolsRef.current = 0
+    if (isLastTurn) turnSessionIdRef.current = null
+    if (isLastTurn && wasCurrentSession) {
+      // 本回合仍是当前会话 → 复位视图并以后端 DB 权威汇总刷新 token 面板
+      setRunPhase(null)
+      setBusy(false)
+      turnRef.current = { assistantId: null }
+      activeRunRef.current = null
+      setMessages((prev) => prev.map((m) => ({
+        ...m, streaming: false, running: m.role === 'tool' ? false : m.running,
+      })))
+      refreshSessions()
+      if (sid) {
+        getSessionTokens(sid).then((t) => {
+          setSessionTokens({
+            prompt_tokens_billed: t.prompt_tokens_billed || 0,
+            completion_tokens: t.completion_tokens || 0,
+            current_prompt_tokens: t.current_prompt_tokens || 0,
+            cache_read_tokens: t.cache_read_tokens || 0,
+            cache_write_tokens: t.cache_write_tokens || 0,
+          })
+        }).catch(() => {})
+      }
+    } else if (isLastTurn) {
+      // 回合结束但用户已切到别的会话：只刷新侧栏，不触碰新会话视图
+      refreshSessions()
+    }
   }
 
   async function handleSend() {
@@ -646,188 +868,36 @@ export default function App() {
     const initialAssistantId = `a-${turnId}-init`
     turnRef.current = { assistantId: initialAssistantId }
     setRunPhase('thinking')
+    resetTypewriter()
     setMessages((m) => [...m,
       { id: turnId, role: 'user', content },
       { id: initialAssistantId, role: 'assistant', content: '', streaming: true },
     ])
-    const ctrl = new AbortController()
-    abortRef.current = ctrl
-
-    // 前端打字机队列：网络层可以一次收到一大段 delta，界面按稳定节奏逐字显示。
-    // 在 tool_start / done 边界等待队列排空，避免工具卡片或完成状态跑到文字前面。
-    const TYPEWRITER_INTERVAL = 16
-    const TYPEWRITER_STEP = 3
-    let queuedText = ''
-    let typewriterTimer = null
-    let typewriterStopped = false
-    const drainWaiters = []
-
-    const resolveDrainWaiters = () => {
-      if (queuedText.length > 0 || drainWaiters.length === 0) return
-      const waiters = drainWaiters.splice(0)
-      waiters.forEach((resolve) => resolve())
-    }
-    const typewriterTick = () => {
-      if (typewriterStopped) {
-        queuedText = ''
-        typewriterTimer = null
-        resolveDrainWaiters()
-        return
-      }
-      if (!queuedText) {
-        typewriterTimer = null
-        resolveDrainWaiters()
-        return
-      }
-      // 按 Unicode code point 切分，避免 emoji/扩展字符被 UTF-16 slice 拆坏。
-      const points = Array.from(queuedText)
-      const chunk = points.slice(0, TYPEWRITER_STEP).join('')
-      queuedText = queuedText.slice(chunk.length)
-      setMessages((prev) => {
-        const idx = prev.findIndex((m) => m.id === turnRef.current.assistantId)
-        if (idx < 0) return prev
-        const copy = [...prev]
-        copy[idx] = { ...copy[idx], content: (copy[idx].content || '') + chunk }
-        return copy
-      })
-      typewriterTimer = setTimeout(typewriterTick, TYPEWRITER_INTERVAL)
-    }
-    const enqueueText = (text) => {
-      if (!text || typewriterStopped) return
-      queuedText += text
-      if (typewriterTimer === null) typewriterTimer = setTimeout(typewriterTick, 0)
-    }
-    const drainText = () => {
-      if (!queuedText) return Promise.resolve()
-      return new Promise((resolve) => {
-        drainWaiters.push(resolve)
-        if (typewriterTimer === null) typewriterTimer = setTimeout(typewriterTick, 0)
-      })
-    }
-
+    // 提交任务：后端立即返回 run（后台执行，与前端连接解耦——刷新/切走均不影响）
+    let run
     try {
-      await streamChat(current.id, content, async (ev) => {
-        // 回合代际守卫：若期间又发起了新回合（切到别的会话发送），本回合事件不再触碰视图，
-        // 后台继续跑，结束由 finally 兜底刷新侧栏（运行标记/排序以 DB 为准）
-        if (turnNoRef.current !== turnNo) return
-        // delta 只进入队列；tool_start/done 先等队列排空，保持事件与文字顺序。
-        if (ev.type === 'delta') {
-          lastEventAtRef.current = Date.now()
-          enqueueText(ev.text)
-          return
-        }
-        if (ev.type === 'tool_start' || ev.type === 'done') await drainText()
-        // usage 事件：本轮 LLM 调用真实用量（后端已从 provider 响应提取，不手动计算）。
-        // 一轮对话可能触发多次 LLM 调用（工具回合），这里对每个 usage 事件做增量累加。
-        // 注意：sessionTokens 已由 openSession/startSession 用后端历史汇总初始化（含本轮之外），
-        // 所以"累加"而不是"重置"，避免丢失切换会话前的累计值。
-        if (ev.type === 'usage') {
-          lastEventAtRef.current = Date.now()
-          setSessionTokens((t) => ({
-            ...t,
-            prompt_tokens_billed: (t.prompt_tokens_billed || 0) + (ev.prompt_tokens_billed || 0),
-            completion_tokens: (t.completion_tokens || 0) + (ev.completion_tokens || 0),
-            current_prompt_tokens: ev.current_prompt_tokens || (ev.prompt_tokens || 0),
-            cache_read_tokens: (t.cache_read_tokens || 0) + (ev.cache_read_tokens || 0),
-            cache_write_tokens: (t.cache_write_tokens || 0) + (ev.cache_write_tokens || 0),
-          }))
-          return
-        }
-        // 阶段反馈（在消息更新外设置，避免 updater 副作用）
-        if (ev.type === 'tool_start') {
-          runningToolsRef.current += 1
-          lastEventAtRef.current = Date.now()
-          setRunPhase(ev.tool === 'spawn_subagent' ? 'subagent' : 'tool')
-        } else if (ev.type === 'tool_result') {
-          runningToolsRef.current = Math.max(0, runningToolsRef.current - 1)
-          lastEventAtRef.current = Date.now()
-          // 工具结束 → 回到思考；若同轮还有并行工具在跑则保持 tool
-          setRunPhase(runningToolsRef.current > 0 ? 'tool' : 'thinking')
-        } else if (ev.type === 'subagent_start' || ev.type === 'subagent_done') {
-          lastEventAtRef.current = Date.now()
-          if (ev.type === 'subagent_start' || runningToolsRef.current > 0) setRunPhase('subagent')
-        }
-        setMessages((prev) => {
-          const copy = [...prev]
-          if (ev.type === 'tool_start') {
-            // 工具调用插在「当前正在流式的 assistant 气泡」前面。
-            // 若当前 assistant 已有内容，先把它「冻结」(streaming=false) 再新建一个空 assistant 放在工具之后，
-            // 让 post-tool 文本自然出现在工具卡片下方（与对话流对齐，避免工具永远置顶）。
-            const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
-            if (idx < 0) return prev
-            const hasContent = (copy[idx].content || '').length > 0
-            copy.splice(idx, 0, {
-              id: `t-${ev.call_id || Date.now()}`, role: 'tool', call_id: ev.call_id,
-              tool_name: ev.tool, tool_args: JSON.stringify(ev.args), running: true,
-            })
-            if (hasContent) {
-              copy[idx] = { ...copy[idx], streaming: false }
-              const nextAssistantId = `a-${turnId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-              turnRef.current = { assistantId: nextAssistantId }
-              copy.splice(idx + 2, 0, { id: nextAssistantId, role: 'assistant', content: '', streaming: true })
-            }
-          } else if (ev.type === 'tool_result') {
-            let ti = copy.findIndex((m) => m.role === 'tool' && m.call_id && m.call_id === ev.call_id)
-            if (ti < 0) ti = copy.findIndex((m) => m.role === 'tool' && m.tool_name === ev.tool && m.tool_result === undefined)
-            if (ti >= 0) copy[ti] = { ...copy[ti], tool_result: ev.result, running: false, elapsed_ms: ev.elapsed_ms }
-          } else if (ev.type === 'error') {
-            const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
-            if (idx >= 0) copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n[错误] ${ev.message}` }
-          } else if (ev.type === 'subagent_start') {
-            // 子代理进度事件：不影响消息流（spawn_subagent 工具卡片已展示执行中）
-          } else if (ev.type === 'done') {
-            // done 事件只是兜底收尾，文本已通过 delta 实时下发：只冻结当前 assistant 气泡
-            const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
-            if (idx >= 0) {
-              const text = ev.text && copy[idx].content !== ev.text ? ev.text : copy[idx].content
-              copy[idx] = { ...copy[idx], content: text, streaming: false }
-            }
-          }
-          return copy
-        })
-      }, ctrl.signal)
+      run = await startChat(current.id, content)
     } catch (e) {
-      if (e.name !== 'AbortError') setError(String(e.message || e))
-    } finally {
-      // 代际守卫：仅最新回合的 finally 才复位全局状态（旧回合结束不得影响新回合）
-      const isLastTurn = turnNoRef.current === turnNo
-      const wasCurrentSession = turnSessionIdRef.current === currentIdRef.current
-      typewriterStopped = true
-      if (typewriterTimer !== null) clearTimeout(typewriterTimer)
-      queuedText = ''
-      drainWaiters.splice(0).forEach((resolve) => resolve())
-      runningToolsRef.current = 0
-      if (isLastTurn) turnSessionIdRef.current = null
-      if (isLastTurn && wasCurrentSession) {
-        // 本回合仍是当前会话 → 复位视图并以后端 DB 权威汇总刷新 token 面板
-        setRunPhase(null)
-        setBusy(false)
-        turnRef.current = { assistantId: null }
-        setMessages((prev) => prev.map((m) => ({
-          ...m, streaming: false, running: m.role === 'tool' ? false : m.running,
-        })))
-        refreshSessions()
-        if (current) {
-          getSessionTokens(current.id).then((t) => {
-            setSessionTokens({
-              prompt_tokens_billed: t.prompt_tokens_billed || 0,
-              completion_tokens: t.completion_tokens || 0,
-              current_prompt_tokens: t.current_prompt_tokens || 0,
-              cache_read_tokens: t.cache_read_tokens || 0,
-              cache_write_tokens: t.cache_write_tokens || 0,
-            })
-          }).catch(() => {})
-        }
-      } else if (isLastTurn) {
-        // 回合结束但用户已切到别的会话：只刷新侧栏，不触碰新会话视图
-        refreshSessions()
-      }
+      setError(String(e.message || e))
+      setRunPhase(null); setBusy(false)
+      turnRef.current = { assistantId: null }
+      setMessages((m) => m.map((x) => ({ ...x, streaming: false })))
+      return
     }
+    activeRunRef.current = run.id
+    const sid = current.id
+    // 订阅事件流：EventSource 自动重连 + Last-Event-ID 断点续传
+    runSubRef.current = subscribeRun(run.id,
+      (ev) => handleRunEvent(ev, turnNo, turnId),
+      () => handleRunEnd(turnNo, turnId, sid))
   }
 
   function handleStop() {
-    abortRef.current?.abort()
-    setBusy(false)
+    // 协作式取消：服务端信号 → agent 在当前工具执行完成后停止；订阅等待 cancelled 事件正常收尾
+    if (activeRunRef.current) {
+      cancelRun(activeRunRef.current).catch(() => {})
+    }
+    setBusy(false) // 乐观复位；最终由 handleRunEnd 确认
   }
 
   async function openSettings() {
@@ -918,8 +988,7 @@ export default function App() {
                     >＋</span>
                   </div>
                   {open && list.map((s) => (
-                    <SessionRow key={s.id} s={s} current={current} onOpen={openSession} onDelete={handleDelete}
-                      running={turnSessionIdRef.current === s.id} />
+                    <SessionRow key={s.id} s={s} current={current} onOpen={openSession} onDelete={handleDelete} />
                   ))}
                 </div>
               )

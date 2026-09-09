@@ -1,6 +1,8 @@
 //! Agent 循环：LLM 决策 → 工具调用（内置工具集）→ 结果回填 → 继续对话。
-//! 全程通过 SSE 通道向前端推送 delta / tool_start / tool_result / done / error 事件，
-//! 以及子代理进度事件 subagent_start / subagent_done（旧前端未知类型忽略即可）。
+//! 事件通过任务事件日志（run_events 表）持久化 + 内存广播投递：delta / tool_start / tool_result /
+//! done / error / cancelled 与子代理进度事件（subagent_start / subagent_done）。
+//! 前端经 /api/runs/:id/events 先重放 DB（since 断点）再实时订阅；**任务生命周期与 SSE 连接解耦**——
+//! 事件先落库再广播，连接断开（刷新/切换会话/断网）不影响任务，进程重启后自动恢复执行。
 //!
 //! 子代理（限深 1）：`run_chat`（allow_subagents=true）在 runner 已注册时暴露内置工具
 //! `spawn_subagent`，同轮多个派发调用并发执行、普通工具保持顺序；`run_subagent`
@@ -12,60 +14,113 @@
 //! - `context`：上下文压缩（needs_compaction / compact / trim_hard / SUMMARY_PROMPT）
 //! - 溢出自恢复：LLM 返回 Overflow 或流中断错误时，强制压缩后重试（仅一次）
 
-use std::sync::Arc;
-
 use crate::context::{self, CompactionConfig};
-use crate::llm::{ChatMessage, LlmConfig, LlmError, StreamEvent, ToolCall, ToolSchema, TokenUsage};
-use crate::state::AppState;
+use crate::llm::{ChatMessage, LlmConfig, LlmError, StreamEvent, ToolSchema, TokenUsage};
+use crate::runs::RunSink;
+use crate::state::{AppState, SharedState};
 
 /// 主会话入口：允许派发子代理（allow_subagents = true）。
-/// 无人值守（autopilot / --unattended CLI）链路最终也走到这里，同样支持派发子代理。
-pub async fn run_chat(
-    state: Arc<AppState>,
-    session_id: String,
-    user_content: String,
-    tx: tokio::sync::mpsc::Sender<ChatEvent>,
-) -> Option<String> {
-    run_chat_inner(state, session_id, user_content, tx, true).await
+/// 由 HTTP 提交（routes::chat）、autopilot runner、进程重启恢复统一调用；
+/// 执行完成后 run 终态落库（done/error/cancelled）并通过事件日志广播终态事件。
+/// 返回最终文本（None 表示失败/取消/客户端中断以外的终止，错误已写入 run.error）。
+pub async fn run_chat(state: SharedState, run_id: String) -> Option<String> {
+    run_dispatch(state, run_id, true).await
 }
 
 /// 子代理入口：由 `subagent::SubagentRunner` 包装调用。
-/// `allow_subagents = false` → 不注册 spawn_subagent 工具、系统提示词不含子代理段，
-/// 子代理不能再派生子代理（限深 1）。
-pub async fn run_subagent(
-    state: Arc<AppState>,
-    session_id: String,
-    task: String,
-    tx: tokio::sync::mpsc::Sender<ChatEvent>,
-) -> Option<String> {
-    run_chat_inner(state, session_id, task, tx, false).await
+/// `allow_subagents = false` → 不注册 spawn_subagent 工具，子代理不能再派生子代理（限深 1）。
+pub async fn run_subagent(state: SharedState, run_id: String) -> Option<String> {
+    run_dispatch(state, run_id, false).await
 }
 
-async fn run_chat_inner(
-    state: Arc<AppState>,
-    session_id: String,
-    user_content: String,
-    tx: tokio::sync::mpsc::Sender<ChatEvent>,
+/// 统一执行入口：加载 run → 注册活跃 entry → 幂等插入 user 消息 → 执行 → 终态落库。
+async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool) -> Option<String> {
+    let Ok(Some(run)) = state.db.get_run(&run_id) else {
+        tracing::warn!(run = %run_id, "任务不存在，跳过执行");
+        return None;
+    };
+    // 防重复执行：另一执行者已注册（如双重恢复调度）→ 静默让位，不重复跑
+    let Some(sink) = state.runs.ensure_active(&run_id, &run.session_id) else {
+        tracing::warn!(run = %run_id, "任务已在执行中，跳过重复调度");
+        return None;
+    };
+    if let Err(e) = state.db.update_run_status(&run_id, "running") {
+        tracing::error!(run = %run_id, "任务状态更新失败: {e:#}");
+    }
+    // 幂等插入 user 消息：pending 阶段进程重启时尚未插入；running 恢复时已插入则跳过
+    if run.user_message_id.is_none() {
+        match state.db.insert_message(
+            &run.session_id, "user", Some(&run.user_content),
+            None, None, None, None, None, None, None, None,
+        ) {
+            Ok(m) => {
+                if let Err(e) = state.db.set_run_user_message(&run_id, m.id) {
+                    tracing::warn!(run = %run_id, "回填 user 消息 id 失败: {e:#}");
+                }
+            }
+            Err(e) => {
+                tracing::error!(run = %run_id, "插入 user 消息失败: {e:#}");
+                sink.emit(&ChatEvent::error(format!("保存消息失败: {e}")));
+                let _ = state.db.finish_run(&run_id, "error", Some("保存消息失败"));
+                state.runs.finish(&run_id);
+                return None;
+            }
+        }
+        let _ = state.db.touch_session(&run.session_id);
+    }
+    let text = run_exec(&state, &run.session_id, &run.user_content, &sink, allow_subagents).await;
+    finalize_run(&state, &run_id, &sink, text).await
+}
+
+/// 任务终态收尾：广播终态事件（done/cancelled）→ DB 终态落库 → 释放活跃 entry。
+async fn finalize_run(
+    state: &SharedState,
+    run_id: &str,
+    sink: &RunSink,
+    text: Option<String>,
+) -> Option<String> {
+    let (status, error): (&str, Option<&str>) = match &text {
+        Some(t) => {
+            sink.emit(&ChatEvent::Done { text: t.clone() });
+            ("done", None)
+        }
+        None => {
+            if sink.cancelled() {
+                sink.emit(&ChatEvent::Cancelled);
+                ("cancelled", None)
+            } else {
+                // 中断原因已由 agent 内部以 Error 事件说明；这里仅落库终态
+                ("error", None)
+            }
+        }
+    };
+    if let Err(e) = state.db.finish_run(run_id, status, error) {
+        tracing::error!(run = %run_id, "任务终态落库失败: {e:#}");
+    }
+    tracing::info!(run = %run_id, status, "任务结束");
+    state.runs.finish(run_id);
+    text
+}
+
+async fn run_exec(
+    state: &SharedState,
+    session_id: &str,
+    user_content: &str,
+    sink: &RunSink,
     allow_subagents: bool,
 ) -> Option<String> {
-    let session = match state.db.get_session(&session_id) {
+    let session = match state.db.get_session(session_id) {
         Ok(Some(s)) => s,
         Ok(None) => {
-            let _ = tx.send(ChatEvent::error(format!("会话不存在: {session_id}"))).await;
+            let _ = sink.emit(&ChatEvent::error(format!("会话不存在: {session_id}")));
             return None;
         }
         Err(e) => {
-            let _ = tx.send(ChatEvent::error(format!("读取会话失败: {e}"))).await;
+            let _ = sink.emit(&ChatEvent::error(format!("读取会话失败: {e}")));
             return None;
         }
     };
     let cwd = session.cwd.clone();
-
-    if let Err(e) = state.db.insert_message(&session_id, "user", Some(&user_content), None, None, None, None, None, None, None, None) {
-        let _ = tx.send(ChatEvent::error(format!("保存消息失败: {e}"))).await;
-        return None;
-    }
-    let _ = state.db.touch_session(&session_id);
 
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(&state).await;
@@ -106,10 +161,10 @@ async fn run_chat_inner(
     }
 
     // 组装会话历史：[system, 历史压缩摘要(role=summary), 其余消息]
-    let history = match state.db.list_messages(&session_id) {
+    let history = match state.db.list_messages(session_id) {
         Ok(msgs) => msgs,
         Err(e) => {
-            let _ = tx.send(ChatEvent::error(format!("读取历史失败: {e}"))).await;
+            let _ = sink.emit(&ChatEvent::error(format!("读取历史失败: {e}")));
             return None;
         }
     };
@@ -160,7 +215,7 @@ async fn run_chat_inner(
 
     // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能 上下文的增强版
     if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
-        if m.content.as_deref() == Some(user_content.as_str()) {
+        if m.content.as_deref() == Some(user_content) {
             m.content = Some(augment_user_content(&state, &cwd, &user_content));
         }
     }
@@ -193,9 +248,14 @@ async fn run_chat_inner(
             }
         }
 
-        let (message, finish_reason, usage) = match stream_round(&state, &cfg, &session_id, &mut messages, &schemas, &tx, &mut recovered_once).await {
+        // 协作式取消：每轮 LLM 调用前检查（当前工具执行完成后、下轮边界优雅停止）
+        if sink.cancelled() {
+            tracing::info!(run = %sink.run_id(), "任务被取消，停止执行");
+            return None;
+        }
+        let (message, finish_reason, usage) = match stream_round(state, &cfg, session_id, &mut messages, &schemas, sink, &mut recovered_once).await {
             Some(m) => m,
-            None => return None, // 客户端断开或错误已上报
+            None => return None, // DB 故障或错误已上报
         };
         let truncated = finish_reason.as_deref() == Some("length");
 
@@ -205,7 +265,7 @@ async fn run_chat_inner(
                 if truncated {
                     if continued_once {
                         let msg = "模型输出因 max_tokens 上限被截断（finish_reason=length），工具调用不完整，已停止。请调大模型 max_tokens 配置后重试";
-                        let _ = tx.send(ChatEvent::error(msg)).await;
+                        let _ = sink.emit(&ChatEvent::error(msg));
                         return None;
                     }
                     continued_once = true;
@@ -244,14 +304,12 @@ async fn run_chat_inner(
                     if let Some(obj) = args.as_object_mut() {
                         obj.insert("cwd".into(), serde_json::Value::String(cwd.clone()));
                     }
-                    if !emit(&tx, ChatEvent::ToolStart {
+                    if !sink.emit(&ChatEvent::ToolStart {
                         call_id: call.id.clone(),
                         tool: call.function.name.clone(),
                         args: args.clone(),
-                    }).await {
-                        // 客户端断开：本轮所有 tool 结果都还没入库，补插占位结果防孤儿（DB 配对完整）
-                        backfill_tool_results(&state, &session_id, calls, &[], 0).await;
-                        return None;
+                    }) {
+                        return None; // DB 故障：以 error 收尾（非连接断开，任务不再被客户端影响）
                     }
                     prepared_args.push(args);
                 }
@@ -277,9 +335,9 @@ async fn run_chat_inner(
                     ));
                     let args = prepared_args[i].clone();
                     let state2 = state.clone();
-                    let session_id2 = session_id.clone();
+                    let session_id2 = session_id.to_string();
                     let cwd2 = cwd.clone();
-                    let tx2 = tx.clone();
+                    let sink2 = sink.clone();
                     join_set.spawn(async move {
                         let started = std::time::Instant::now();
                         let val = match crate::subagent::parse_args(&args) {
@@ -297,8 +355,9 @@ async fn run_chat_inner(
                                             crate::subagent::SubagentEvent::Done { run_id, name, status, summary } =>
                                                 ChatEvent::SubagentDone { run_id, name, status, summary },
                                         };
-                                        if tx2.send(ce).await.is_err() {
-                                            break; // 前端已断开，剩余进度事件随 rx 关闭被丢弃
+                                        // 子代理进度事件同样写日志 + 广播（任务与前端连接解耦）
+                                        if !sink2.emit(&ce) {
+                                            break; // DB 故障：剩余进度事件丢弃
                                         }
                                     }
                                 });
@@ -358,16 +417,13 @@ async fn run_chat_inner(
                         obj.insert("duration_ms".into(), serde_json::json!(elapsed[i]));
                     }
                     let result_text = serde_json::to_string_pretty(&result_val).unwrap_or_default();
-                    if !emit(&tx, ChatEvent::ToolResult {
+                    if !sink.emit(&ChatEvent::ToolResult {
                         call_id: call.id.clone(),
                         tool: tool_name.clone(),
                         result: result_text.clone(),
                         elapsed_ms: elapsed[i],
-                    }).await {
-                        // 客户端断开：当前及后续 tool 结果尚未入库（当前结果真实、后续可能缺失），
-                        // 全部补插，保证 DB 中 assistant.tool_calls 与 tool 结果配对，避免上游 400
-                        backfill_tool_results(&state, &session_id, calls, &results, i).await;
-                        return None;
+                    }) {
+                        return None; // DB 故障：以 error 收尾
                     }
                     // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要
                     if let Err(e) = state.db.insert_message(
@@ -414,9 +470,9 @@ async fn run_chat_inner(
                 });
                 continue;
             }
-            let _ = tx.send(ChatEvent::error(
+            let _ = sink.emit(&ChatEvent::error(
                 "模型输出因 max_tokens 上限被截断（finish_reason=length），回复可能不完整。请调大模型 max_tokens 配置",
-            )).await;
+            ));
         }
         let assistant_msg = state.db.insert_message(&session_id, "assistant", Some(&text), None, None, None, None, None, None, None, None);
         persist_usage(&state, usage.as_ref(), assistant_msg.as_ref().ok());
@@ -424,7 +480,7 @@ async fn run_chat_inner(
     }
 
     let msg = format!("达到最大迭代次数（{max_iterations}），已停止");
-    let _ = tx.send(ChatEvent::error(msg)).await;
+    let _ = sink.emit(&ChatEvent::error(msg));
     None
 }
 
@@ -438,19 +494,19 @@ async fn run_chat_inner(
 /// 返回 `None` 表示客户端已断开或错误已上报（调用方应终止循环）。
 /// 上游未返回 usage 时第三个元素为 None（前端顶栏跳过本轮，不误报 0）。
 async fn stream_round(
-    state: &AppState,
+    state: &SharedState,
     cfg: &LlmConfig,
     session_id: &str,
     messages: &mut Vec<ChatMessage>,
     schemas: &[ToolSchema],
-    tx: &tokio::sync::mpsc::Sender<ChatEvent>,
+    sink: &RunSink,
     recovered_once: &mut bool,
 ) -> Option<(ChatMessage, Option<String>, Option<TokenUsage>)> {
     loop {
         let mut rx = match crate::llm::chat_stream_with_retry(&state.http, cfg, messages, schemas).await {
             Ok(rx) => rx,
             Err(e) => {
-                if !try_recover(state, cfg, session_id, messages, tx, recovered_once, &e).await {
+                if !try_recover(state, cfg, session_id, messages, sink, recovered_once, &e).await {
                     return None;
                 }
                 continue; // 压缩后重试本轮调用
@@ -470,8 +526,8 @@ async fn stream_round(
             match ev {
                 Ok(StreamEvent::Delta { text }) => {
                     crate::llm::fold_stream_into(&mut message, &mut usage, &mut finish_reason, &StreamEvent::Delta { text: text.clone() });
-                    if !emit(tx, ChatEvent::delta(text)).await {
-                        return None; // 客户端已断开
+                    if !sink.emit(&ChatEvent::delta(text)) {
+                        return None; // DB 故障
                     }
                 }
                 Ok(ev) => crate::llm::fold_stream_into(&mut message, &mut usage, &mut finish_reason, &ev),
@@ -484,7 +540,7 @@ async fn stream_round(
 
         if let Some(e) = stream_err {
             // 流中断（非建立阶段）错误：同样走一次「压缩后重试」
-            if !try_recover(state, cfg, session_id, messages, tx, recovered_once, &e).await {
+            if !try_recover(state, cfg, session_id, messages, sink, recovered_once, &e).await {
                 return None;
             }
             continue; // 注意：中断前已转发的 delta 会随重试重复，属可接受的降级
@@ -502,15 +558,15 @@ async fn stream_round(
                 tracing::warn!("模型输出达到 max_tokens 上限被截断（completion_tokens={})", u.completion_tokens);
             }
             // 实时透传真实 usage（前端顶栏累计本轮用量；上游未提供 usage 时保持静默）
-            if !emit(tx, ChatEvent::Usage {
+            if !sink.emit(&ChatEvent::Usage {
                 prompt_tokens: u.prompt_tokens,
                 completion_tokens: u.completion_tokens,
                 prompt_tokens_billed: u.prompt_tokens_billed(),
                 cache_read_tokens: u.cache_read_tokens,
                 cache_write_tokens: u.cache_write_tokens,
                 current_prompt_tokens: u.prompt_tokens,
-            }).await {
-                return None; // 客户端已断开
+            }) {
+                return None; // DB 故障
             }
         }
         return Some((message, finish_reason, usage));
@@ -520,16 +576,16 @@ async fn stream_round(
 /// 溢出/中断恢复：强制压缩（忽略 needs_compaction 阈值判断）后允许重试。
 /// 返回 true 表示已恢复可重试；false 表示恢复次数已用尽，错误已上报应终止。
 async fn try_recover(
-    state: &AppState,
+    state: &SharedState,
     cfg: &LlmConfig,
     session_id: &str,
     messages: &mut Vec<ChatMessage>,
-    tx: &tokio::sync::mpsc::Sender<ChatEvent>,
+    sink: &RunSink,
     recovered_once: &mut bool,
     e: &LlmError,
 ) -> bool {
     if *recovered_once {
-        let _ = tx.send(ChatEvent::error(format!("LLM 调用失败: {e}"))).await;
+        let _ = sink.emit(&ChatEvent::error(format!("LLM 调用失败: {e}")));
         return false;
     }
     *recovered_once = true;
@@ -809,65 +865,6 @@ fn build_placeholders(ids: &[String]) -> Vec<ChatMessage> {
         .collect()
 }
 
-/// 写入侧防断链：客户端断开 / 进程被杀前无法入库的 tool 结果，补插占位结果。
-///
-/// 背景：工具循环中 assistant 消息先于工具结果入库，若 `emit` 失败（前端断开）
-/// 或进程终止，tool 结果永不入库 → DB 留下孤儿 assistant（有 tool_calls 无结果）。
-/// 本函数在 `emit` 失败 return None 前调用，把本轮尚未入库的调用全部补插不入库
-/// （真实结果若已拿到则用真实结果，未执行完成的用占位说明），保证 DB 始终配对完整。
-///
-/// `calls`：本轮全部工具调用（按原始顺序）；`results`：已收集到的执行结果
-/// （`Option`，index 位置缺失 = 未执行/未知）；`from_idx`：从哪个下标开始需要补插
-/// （此前的结果已正常入库）。占位结果同样带 call_id 与 tool_name，上游校验可过。
-async fn backfill_tool_results(
-    state: &AppState,
-    session_id: &str,
-    calls: &[ToolCall],
-    results: &[Option<serde_json::Value>],
-    from_idx: usize,
-) {
-    for (i, call) in calls.iter().enumerate().skip(from_idx) {
-        let (result_text, injected) = match results.get(i) {
-            Some(Some(v)) => (serde_json::to_string_pretty(v).unwrap_or_default(), true),
-            _ => (
-                serde_json::json!({
-                    "ok": false,
-                    "error": "工具执行中断（客户端断开或进程终止），结果未返回",
-                })
-                .to_string(),
-                false,
-            ),
-        };
-        if let Err(e) = state.db.insert_message(
-            session_id,
-            "tool",
-            None,
-            None,
-            Some(&call.id),
-            Some(&call.function.name),
-            Some(&call.function.arguments),
-            Some(&result_text),
-            None,
-            None,
-            None,
-        ) {
-            tracing::warn!(
-                call_id = %call.id,
-                tool = %call.function.name,
-                injected,
-                "补插中断工具结果入库失败: {e}"
-            );
-        } else {
-            tracing::warn!(
-                call_id = %call.id,
-                tool = %call.function.name,
-                injected,
-                "客户端断开，补插 tool 结果（防孤儿）"
-            );
-        }
-    }
-}
-
 const MAX_FILE_REF_BYTES: usize = 100 * 1024;
 
 /// 解析用户输入中的 @文件引用 与开头 /技能调用，为发给 LLM 的消息附加对应上下文。
@@ -1007,6 +1004,8 @@ pub enum ChatEvent {
     SubagentStart { run_id: String, name: String, task: String },
     /// 子代理到达终态 done/failed（spawn_subagent 进度事件）
     SubagentDone { run_id: String, name: String, status: String, summary: String },
+    /// 任务被用户取消（POST /api/runs/:id/cancel 协作式信号触发，运行中工具执行完成后停止）
+    Cancelled,
     Error { message: String },
     Done { text: String },
     /// 单轮 LLM 调用的真实 token 用量（取自 provider 响应 usage 字段），供前端顶栏实时展示
@@ -1045,7 +1044,7 @@ mod tests {
             tool_calls: Some(
                 calls
                     .into_iter()
-                    .map(|(id, name)| ToolCall {
+                    .map(|(id, name)| crate::llm::ToolCall {
                         id: id.into(),
                         r#type: "function".into(),
                         function: crate::llm::ToolCallFunction {

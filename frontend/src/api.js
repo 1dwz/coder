@@ -1,4 +1,4 @@
-// 极简 API 封装 + SSE 流式解析
+// 极简 API 封装 + 任务事件 SSE 订阅
 
 export async function api(path, opts) {
   const res = await fetch(path, {
@@ -32,46 +32,48 @@ export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd ||
 export const getSessionTokens = (id) => api(`/api/sessions/${id}/tokens`)
 
 /**
- * POST /api/chat 并逐行解析 SSE data: 事件，按顺序 await 回调 onEvent(obj)。
- * 返回 Promise<void>，流结束即 resolve。异步回调可用于前端打字机队列的背压。
+ * 任务模型（前后端彻底分离）：
+ * - POST /api/chat 只「提交」——立即返回 run（后端后台执行，与连接无关）
+ * - GET  /api/runs/:id/events 为唯一事件订阅口（SSE，先重放 DB 后实时）
+ * - F5 刷新 / 切换会话 / 断网均不影响后台任务；回来重新订阅即恢复
  */
-export async function streamChat(sessionId, content, onEvent, signal) {
-  const res = await fetch('/api/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, content }),
-    signal,
-  })
-  if (!res.ok) {
-    let msg = `${res.status}`
-    try { msg = (await res.json()).error || msg } catch { /* ignore */ }
-    throw new Error(msg)
-  }
-  const reader = res.body.getReader()
-  const decoder = new TextDecoder()
-  let buf = ''
+export const startChat = (sessionId, content) =>
+  api('/api/chat', { method: 'POST', body: JSON.stringify({ session_id: sessionId, content }) })
+export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
+export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
 
-  // 逐行串行分发：必须 await onEvent，避免 done/tool_start 越过尚未显示完的文字队列。
-  const dispatchLine = async (line) => {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith('data:')) return
+/**
+ * 订阅任务事件流（SSE，EventSource）。
+ * - 服务端先重放 DB（事件日志，含刷新前已产生的事件），再发实时增量；
+ * - EventSource 断线自动重连 + Last-Event-ID 断点续传（网络抖动/睡眠免费恢复）；
+ * - 收到终态事件（done/error/cancelled）后调用方主动 close，避免无谓重连。
+ *
+ * @param {string} runId 任务 id
+ * @param {(ev: object) => void} onEvent 事件回调（type: delta/tool_start/tool_result/subagent_* 、usage/error/done/cancelled）
+ * @param {() => void} [onEnd] 终态收尾（复位 busy/刷新侧栏）
+ * @returns {EventSource} 调用方负责 close 的订阅句柄
+ */
+export function subscribeRun(runId, onEvent, onEnd) {
+  const es = new EventSource(`/api/runs/${runId}/events?since=0`)
+  let ended = false
+  // 事件必须按到达顺序串行处理（打字机队列排空等语义依赖顺序），用 promise 链模拟背压
+  let chain = Promise.resolve()
+  es.onmessage = (ev) => {
     let event
-    try {
-      event = JSON.parse(trimmed.slice(5).trim())
-    } catch {
-      return // 跳过损坏的 SSE JSON 行
+    try { event = JSON.parse(ev.data) } catch { return }
+    chain = chain.then(() => onEvent(event))
+    if (event.type === 'done' || event.type === 'error' || event.type === 'cancelled') {
+      ended = true
+      es.close()
+      if (onEnd) chain = chain.then(() => onEnd())
     }
-    await onEvent(event)
   }
-
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buf += decoder.decode(value, { stream: true })
-    const lines = buf.split('\n')
-    buf = lines.pop() || ''
-    for (const line of lines) await dispatchLine(line)
+  es.onerror = () => {
+    // 服务端已收尾（重放完且任务终态）：EventSource 进入 CLOSED，通知收尾防卡
+    if (es.readyState === EventSource.CLOSED && !ended) {
+      ended = true
+      if (onEnd) onEnd()
+    }
   }
-  buf += decoder.decode()
-  if (buf) await dispatchLine(buf)
+  return es
 }

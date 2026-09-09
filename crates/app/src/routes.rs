@@ -1,9 +1,13 @@
-//! HTTP 路由：会话/消息/设置/工具/技能 API、SSE 对话、内嵌前端静态资源。
+//! HTTP 路由：会话/消息/任务/设置/工具/技能 API、任务事件 SSE、内嵌前端静态资源。
+//!
+//! 任务模型：/api/chat 创建 Run（DB 持久化，pending）后立即返回 202，agent 后台执行；
+//! 事件先写 run_events（唯一事实源）再广播，前端经 GET /api/runs/:id/events 先重放后实时订阅。
+//! 任务生命周期与 SSE 连接解耦：F5 刷新/切换会话/断网不影响任务，进程重启自动恢复执行。
 
 use std::convert::Infallible;
 
 use axum::extract::{Path as AxumPath, Query as AxumQuery, State};
-use axum::http::{header, StatusCode, Uri};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -12,7 +16,7 @@ use serde::Deserialize;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
-use crate::agent::{self, ChatEvent};
+use crate::agent;
 use crate::state::SharedState;
 
 /// 主路由（State = SharedState）：由 main.rs 在 merge 完 autopilot::router() 后统一 with_state。
@@ -26,7 +30,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/sessions/:id/messages", get(list_messages))
         .route("/api/sessions/:id/tokens", get(session_tokens))
+        .route("/api/sessions/:id/active-run", get(session_active_run))
         .route("/api/chat", post(chat))
+        .route("/api/runs/:id/events", get(run_events))
+        .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
         .route("/api/skills", get(list_skills))
@@ -63,14 +70,32 @@ async fn create_session(State(state): State<SharedState>, Json(req): Json<Create
     }
 }
 
+/// 会话列表 + 各会话最新任务摘要（侧栏「运行中」标记）。
 async fn list_sessions(State(state): State<SharedState>) -> Response {
-    match state.db.list_sessions() {
-        Ok(s) => Json(s).into_response(),
+    match state.db.list_sessions_with_runs() {
+        Ok(rows) => {
+            let dtos: Vec<serde_json::Value> = rows
+                .into_iter()
+                .map(|(s, brief)| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "cwd": s.cwd,
+                        "title": s.title,
+                        "created_at": s.created_at,
+                        "updated_at": s.updated_at,
+                        "active_run": brief,
+                    })
+                })
+                .collect();
+            Json(dtos).into_response()
+        }
         Err(e) => server_err(e),
     }
 }
 
 async fn delete_session(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+    // 先请求取消该会话所有活跃任务（协作式信号），再删库（任务若仍在跑，其后续事件成为孤儿记录，可接受）
+    state.runs.cancel_session_runs(&id);
     match state.db.delete_session(&id) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => server_err(e),
@@ -110,26 +135,158 @@ struct ChatReq {
     content: String,
 }
 
-/// SSE 对话端点：delta / tool_start / tool_result / error / done（随 agent 执行实时下发）
+/// 提交任务：创建 run（DB pending）→ 后台执行 → 立即返回 202 {run}。
+/// 事件订阅走 GET /api/runs/:id/events（先重放后实时）；
+/// **任务生命周期与前端连接解耦**——F5 刷新 / 切换会话 / 断网均不影响后台执行。
 async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Response {
     if req.content.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "内容为空"}))).into_response();
     }
-    let (tx, rx) = tokio::sync::mpsc::channel::<ChatEvent>(64);
+    let Some(_session) = state.db.get_session(&req.session_id).ok().flatten() else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+    };
+    let run = match state.runs.create(&req.session_id, &req.content) {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({"error": e.to_string()}))).into_response()
+        }
+    };
+    let st = state.clone();
+    let run_id = run.id.clone();
     tokio::spawn(async move {
-        let final_text = agent::run_chat(state, req.session_id, req.content, tx.clone()).await;
-        // 终止事件兜底（agent 内部不再发 done，统一在这里收尾）
-        let _ = tx
-            .send(ChatEvent::Done { text: final_text.unwrap_or_default() })
-            .await;
+        agent::run_chat(st, run_id).await;
     });
-    let stream = ReceiverStream::new(rx).map(|ev| {
-        let json = serde_json::to_string(&ev).unwrap_or_default();
-        Ok::<_, Infallible>(SseEvent::default().data(json))
+    (StatusCode::ACCEPTED, Json(run)).into_response()
+}
+
+#[derive(Deserialize)]
+struct RunEventsQuery {
+    /// 重放起点（事件 seq，不含）；EventSource 断线重连时自动带 Last-Event-ID 头
+    #[serde(default)]
+    since: Option<i64>,
+}
+
+/// 任务事件流（SSE）：① 重放 DB（id > since，无容量上限）→ ② 切实时广播（seq 去重）。
+/// 广播丢帧（Lagged）回 DB 补齐；无活跃执行者时退化为 DB 轮询；任务终态后正常收尾。
+/// 客户端断开只断订阅，任务不受影响。每条事件的 id = seq（Last-Event-ID 断点续传）。
+async fn run_events(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+    headers: HeaderMap,
+    AxumQuery(q): AxumQuery<RunEventsQuery>,
+) -> Response {
+    let since_from_header = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<i64>().ok());
+    let since = q.since.or(since_from_header).unwrap_or(0);
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(128);
+    tokio::spawn(async move {
+        let mut last = since;
+        let is_terminal = |state: &SharedState| -> bool {
+            state.db.get_run(&run_id).ok().flatten().is_some_and(|r| {
+                matches!(r.status.as_str(), "done" | "error" | "cancelled" | "interrupted")
+            })
+        };
+
+        // ① DB 重放（起点之后全部历史，无容量问题）
+        match state.db.list_run_events(&run_id, since) {
+            Ok(events) => {
+                for e in events {
+                    if tx.send(e.payload).await.is_err() {
+                        return;
+                    }
+                    last = e.id;
+                }
+            }
+            Err(e) => {
+                tracing::error!(run = %run_id, "重放事件失败: {e:#}");
+                let _ = tx
+                    .send(serde_json::json!({"seq": 0, "type": "error", "message": "读取事件失败"}).to_string())
+                    .await;
+                return;
+            }
+        }
+        if is_terminal(&state) {
+            return; // 任务已是终态：重放完即收尾
+        }
+
+        // ② 实时段：广播优先，异动回 DB 补齐
+        loop {
+            if let Some(mut br) = state.runs.subscribe(&run_id) {
+                loop {
+                    match br.recv().await {
+                        Ok((seq, payload)) => {
+                            if seq <= last {
+                                continue; // 竞态窗口内已重放过的
+                            }
+                            if tx.send(payload).await.is_err() {
+                                return;
+                            }
+                            last = seq;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // 广播溢出：回 DB 补齐遗漏（DB 是权威）
+                            if let Ok(events) = state.db.list_run_events(&run_id, last) {
+                                for e in events {
+                                    if tx.send(e.payload).await.is_err() {
+                                        return;
+                                    }
+                                    last = e.id;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break, // 任务 finish：正常收尾
+                    }
+                }
+            }
+            // 无活跃 entry（任务尚未开始 / 已结束）：轮询 DB 兜底
+            if let Ok(events) = state.db.list_run_events(&run_id, last) {
+                for e in events {
+                    if tx.send(e.payload).await.is_err() {
+                        return;
+                    }
+                    last = e.id;
+                }
+            }
+            if is_terminal(&state) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
     });
-    Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+
+    let stream = ReceiverStream::new(rx).map(|payload| {
+        let mut ev = SseEvent::default().data(payload.clone());
+        // event id = seq：EventSource 断线自动带 Last-Event-ID 续传
+        if let Some(seq) = serde_json::from_str::<serde_json::Value>(&payload)
+            .ok()
+            .and_then(|v| v.get("seq").and_then(|s| s.as_i64()))
+        {
+            ev = ev.id(seq.to_string());
+        }
+        Ok::<_, Infallible>(ev)
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+/// 取消任务（协作式：信号 → agent 在当前工具执行完成后、下轮边界停止）。幂等。
+async fn cancel_run(State(state): State<SharedState>, AxumPath(run_id): AxumPath<String>) -> Response {
+    state.runs.request_cancel(&run_id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// 会话最新任务 + 事件游标（前端挂载/切换会话时恢复订阅：活跃 run 从 since=0 重放重建视图）。
+async fn session_active_run(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+    match state.db.latest_run(&id) {
+        Ok(Some(run)) => {
+            let max_seq = state.db.run_event_max_seq(&run.id).unwrap_or(0);
+            Json(serde_json::json!({ "run": run, "max_seq": max_seq })).into_response()
+        }
+        Ok(None) => Json(serde_json::json!({ "run": null, "max_seq": 0 })).into_response(),
+        Err(e) => server_err(e),
+    }
 }
 
 #[derive(serde::Serialize)]

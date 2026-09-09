@@ -2,14 +2,16 @@
 //! 连接包在 std Mutex 中，只做同步小操作，不跨 await 持锁。
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use chrono::Local;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-pub struct Db(pub Mutex<Connection>);
+/// 连接包在 Mutex 中（Arc 包装以便多持有者共享，如 RunManager），只做同步小操作，不跨 await 持锁。
+#[derive(Clone)]
+pub struct Db(pub Arc<Mutex<Connection>>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -52,6 +54,56 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<i64>,
     pub created_at: String,
+}
+
+/// 任务（Run）：一次从用户输入到最终回答的 agent 执行。
+/// 生命周期：pending → running → done | error | cancelled | interrupted（进程重启由恢复逻辑转回 running）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub session_id: String,
+    pub user_content: String,
+    /// user 消息入库后的消息 id（恢复时幂等判断：已入库则不再重复插入）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_message_id: Option<i64>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+/// 侧栏运行标记（联查最新 run 的摘要）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunBrief {
+    pub id: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+}
+
+/// 事件日志条目：payload 为展平 JSON（ChatEvent 序列化 + seq 字段），SSE 可直接透传。
+#[derive(Debug, Clone)]
+pub struct RunEvent {
+    pub id: i64,
+    pub run_id: String,
+    pub payload: String,
+    pub created_at: String,
+}
+
+/// 任务 id：时间戳 + 进程内单调序号（简单唯一即可，会话 id 已含工作目录哈希）。
+pub fn make_run_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "run-{}-{:04x}",
+        Local::now().format("%Y%m%d-%H%M%S%3f"),
+        SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff
+    )
 }
 
 /// 会话 id：工作目录哈希 + 时间戳（含毫秒）+ 进程内单调序号，
@@ -116,10 +168,30 @@ impl Db {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);",
+            CREATE TABLE IF NOT EXISTS runs(
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                user_content TEXT NOT NULL,
+                user_message_id INTEGER,
+                status TEXT NOT NULL,
+                phase TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS run_events(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
+            CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);",
         )?;
         migrate_messages(&conn)?;
-        Ok(Self(Mutex::new(conn)))
+        Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
     pub fn create_session(&self, cwd: &str) -> anyhow::Result<Session> {
@@ -172,6 +244,12 @@ impl Db {
 
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
         let conn = self.lock()?;
+        // 级联删除：run_events → runs → messages → sessions
+        conn.execute(
+            "DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
+            [id],
+        )?;
+        conn.execute("DELETE FROM runs WHERE session_id=?1", [id])?;
         conn.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
         conn.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         Ok(())
@@ -183,6 +261,193 @@ impl Db {
             rusqlite::params![id, now()],
         )?;
         Ok(())
+    }
+
+    // ---------------------------------------------------------------------
+    // Runs（任务）与 RunEvents（事件日志）
+    // ---------------------------------------------------------------------
+
+    /// 插入任务（status=pending，phase=None）。
+    pub fn create_run(&self, session_id: &str, user_content: &str) -> anyhow::Result<Run> {
+        let id = make_run_id();
+        let ts = now();
+        self.lock()?.execute(
+            "INSERT INTO runs(id, session_id, user_content, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+             VALUES(?1,?2,?3,NULL,'pending',NULL,NULL,?4,?4,NULL)",
+            rusqlite::params![id, session_id, user_content, ts],
+        )?;
+        Ok(Run {
+            id,
+            session_id: session_id.into(),
+            user_content: user_content.into(),
+            user_message_id: None,
+            status: "pending".into(),
+            phase: None,
+            error: None,
+            created_at: ts.clone(),
+            updated_at: ts,
+            finished_at: None,
+        })
+    }
+
+    pub fn get_run(&self, id: &str) -> anyhow::Result<Option<Run>> {
+        self.lock()
+            .and_then(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, user_content, user_message_id, status, phase, error, created_at, updated_at, finished_at
+                     FROM runs WHERE id=?1",
+                )?;
+                let mut rows = stmt.query_map([id], row_to_run)?;
+                Ok(rows.next().transpose()?)
+            })
+            .map_err(anyhow::Error::from)
+    }
+
+    /// 会话最新一条任务（无论终态；无则 None）。
+    pub fn latest_run(&self, session_id: &str) -> anyhow::Result<Option<Run>> {
+        self.lock()
+            .and_then(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, user_content, user_message_id, status, phase, error, created_at, updated_at, finished_at
+                     FROM runs WHERE session_id=?1 ORDER BY created_at DESC, id DESC LIMIT 1",
+                )?;
+                let mut rows = stmt.query_map([session_id], row_to_run)?;
+                Ok(rows.next().transpose()?)
+            })
+            .map_err(anyhow::Error::from)
+    }
+
+    /// 会话列表 + 各会话最新任务摘要（侧栏运行标记），按 updated_at 降序。
+    pub fn list_sessions_with_runs(&self) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.cwd, s.title, s.created_at, s.updated_at,
+                    r.id, r.status, r.phase
+             FROM sessions s
+             LEFT JOIN runs r ON r.id = (
+                 SELECT id FROM runs WHERE session_id = s.id
+                 ORDER BY created_at DESC, id DESC LIMIT 1
+             )
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let s = Session {
+                id: r.get(0)?,
+                cwd: r.get(1)?,
+                title: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+            };
+            let brief = match r.get::<_, Option<String>>(5)? {
+                Some(id) => Some(RunBrief { id, status: r.get(6)?, phase: r.get(7)? }),
+                None => None,
+            };
+            Ok((s, brief))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 进程重启后需恢复的任务（pending/running）。
+    pub fn list_recoverable_runs(&self) -> anyhow::Result<Vec<Run>> {
+        self.lock()
+            .and_then(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, session_id, user_content, user_message_id, status, phase, error, created_at, updated_at, finished_at
+                     FROM runs WHERE status IN ('pending','running') ORDER BY created_at",
+                )?;
+                let rows = stmt.query_map([], row_to_run)?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .map_err(anyhow::Error::from)
+    }
+
+    /// 更新任务状态（running/phase 等，不改终态列）。
+    pub fn update_run_status(&self, id: &str, status: &str) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "UPDATE runs SET status=?2, updated_at=?3 WHERE id=?1",
+            rusqlite::params![id, status, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 更新任务阶段（thinking/tool/subagent，侧栏与恢复用）。
+    pub fn update_run_phase(&self, id: &str, phase: &str) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "UPDATE runs SET phase=?2, updated_at=?3 WHERE id=?1",
+            rusqlite::params![id, phase, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 回填 user 消息 id（恢复时幂等：有值则跳过插入）。
+    pub fn set_run_user_message(&self, id: &str, message_id: i64) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "UPDATE runs SET user_message_id=?2 WHERE id=?1",
+            rusqlite::params![id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// 任务终态（含错误信息与完成时间）。幂等可重复调用。
+    pub fn finish_run(&self, id: &str, status: &str, error: Option<&str>) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "UPDATE runs SET status=?2, error=?3, updated_at=?4, finished_at=?4 WHERE id=?1",
+            rusqlite::params![id, status, error, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 追加事件日志，返回单调递增 seq。
+    pub fn append_run_event(&self, run_id: &str, payload: &str) -> anyhow::Result<i64> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1,?2,?3)",
+            rusqlite::params![run_id, payload, now()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// 事件重放：run_id 且 id > after_id，按 id 升序。
+    pub fn list_run_events(&self, run_id: &str, after_id: i64) -> anyhow::Result<Vec<RunEvent>> {
+        self.lock()
+            .and_then(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, run_id, payload, created_at FROM run_events WHERE run_id=?1 AND id>?2 ORDER BY id",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![run_id, after_id], |r| {
+                    Ok(RunEvent {
+                        id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        payload: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                })?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .map_err(anyhow::Error::from)
+    }
+
+    /// 回写事件 payload（调用方在拿到 seq 后注入 seq 字段，保证 DB 中 payload 始终完备，
+    /// 重放/断点续传（Last-Event-ID）直接可用）。
+    pub fn update_run_event_payload(&self, run_id: &str, id: i64, payload: &str) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "UPDATE run_events SET payload=?3 WHERE run_id=?1 AND id=?2",
+            rusqlite::params![run_id, id, payload],
+        )?;
+        Ok(())
+    }
+
+    /// 任务当前事件计数（订阅起点）。
+    pub fn run_event_max_seq(&self, run_id: &str) -> anyhow::Result<i64> {
+        let conn = self.lock()?;
+        let v = conn
+            .query_row(
+                "SELECT COALESCE(MAX(id),0) FROM run_events WHERE run_id=?1",
+                [run_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        Ok(v.unwrap_or(0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -344,10 +609,25 @@ impl Db {
     }
 }
 
+/// runs 行 → Run 结构（列顺序与所有 SELECT 一致）。
+fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
+    Ok(Run {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        user_content: r.get(2)?,
+        user_message_id: r.get(3)?,
+        status: r.get(4)?,
+        phase: r.get(5)?,
+        error: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+        finished_at: r.get(9)?,
+    })
+}
+
 /// 轻量迁移：为旧库的 messages 表补齐 token 统计列。
 /// SQLite 对「duplicate column name」报错，忽略即可（新库建表时已含这些列）。
-fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
-    for col in [
+fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {    for col in [
         "prompt_tokens",
         "completion_tokens",
         "total_tokens",
@@ -457,5 +737,65 @@ mod tests {
         db.set_message_usage(m.id, 10, 5, 15, 0, 0).unwrap();
         assert_eq!(db.message_token_totals(&s.id).unwrap(), (10, 5, 10, 0, 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_crud_and_events() {
+        let dir = std::env::temp_dir().join("coder-test-runs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        // create_run：pending，user_message_id 未回填
+        let run = db.create_run(&s.id, "hello").unwrap();
+        assert_eq!(run.status, "pending");
+        assert!(run.user_message_id.is_none());
+        // user 消息回填幂等标志
+        let m = db
+            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None)
+            .unwrap();
+        db.set_run_user_message(&run.id, m.id).unwrap();
+        assert_eq!(db.get_run(&run.id).unwrap().unwrap().user_message_id, Some(m.id));
+        // 状态推进
+        db.update_run_status(&run.id, "running").unwrap();
+        db.update_run_phase(&run.id, "tool").unwrap();
+        let r = db.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(r.status, "running");
+        assert_eq!(r.phase.as_deref(), Some("tool"));
+        // 事件：追加 3 条，重放 since=0 全量，since=1 只剩 2 条；max_seq=3
+        let s1 = db.append_run_event(&run.id, "{\"type\":\"delta\",\"text\":\"a\"}").unwrap();
+        let s2 = db.append_run_event(&run.id, "{\"type\":\"tool_start\"}").unwrap();
+        let s3 = db.append_run_event(&run.id, "{\"type\":\"done\",\"text\":\"x\"}").unwrap();
+        assert!(s3 > s2 && s2 > s1);
+        assert_eq!(db.run_event_max_seq(&run.id).unwrap(), s3);
+        assert_eq!(db.list_run_events(&run.id, 0).unwrap().len(), 3);
+        assert_eq!(db.list_run_events(&run.id, s1).unwrap().len(), 2);
+        // 终态 + 可恢复性：running 可恢复，终态不可
+        db.finish_run(&run.id, "done", None).unwrap();
+        assert_eq!(db.get_run(&run.id).unwrap().unwrap().status, "done");
+        assert!(db.get_run(&run.id).unwrap().unwrap().finished_at.is_some());
+        assert!(db.list_recoverable_runs().unwrap().is_empty());
+        // 第二个 pending run 可恢复
+        let run2 = db.create_run(&s.id, "task2").unwrap();
+        let rec = db.list_recoverable_runs().unwrap();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].id, run2.id);
+        // list_sessions_with_runs：最新 run 是 run2（pending）
+        let list = db.list_sessions_with_runs().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].1.as_ref().unwrap().id, run2.id);
+        assert_eq!(list[0].1.as_ref().unwrap().status, "pending");
+        // 删除会话级联清理 runs/events
+        db.delete_session(&s.id).unwrap();
+        assert!(db.list_run_events(&run2.id, 0).unwrap().is_empty());
+        assert!(db.get_run(&run2.id).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_id_format() {
+        let id = make_run_id();
+        let id2 = make_run_id();
+        assert_ne!(id, id2);
+        assert!(id.starts_with("run-"));
     }
 }
