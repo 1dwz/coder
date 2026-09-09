@@ -32,14 +32,20 @@ pub struct ExecuteResponse {
     /// 执行耗时（毫秒，由工具分发层统一注入）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// 文件原始编码（仅 read_file 等文件读取类工具填充，如 "UTF-8"、"GBK"、"UTF-16LE"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    /// 检测到的 BOM 标记（仅 read_file 填充；无 BOM 时为 None）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bom: Option<String>,
 }
 
 impl ExecuteResponse {
     pub fn ok(output: impl Into<String>) -> Self {
-        Self { ok: true, output: Some(output.into()), error: None, exit_code: None, duration_ms: None }
+        Self { ok: true, output: Some(output.into()), error: None, exit_code: None, duration_ms: None, encoding: None, bom: None }
     }
 
     pub fn err(error: impl Into<String>) -> Self {
-        Self { ok: false, output: None, error: Some(error.into()), exit_code: None, duration_ms: None }
+        Self { ok: false, output: None, error: Some(error.into()), exit_code: None, duration_ms: None, encoding: None, bom: None }
     }
 }

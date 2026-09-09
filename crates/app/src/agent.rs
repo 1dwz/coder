@@ -920,6 +920,7 @@ fn augment_user_content(state: &AppState, cwd: &str, content: &str) -> String {
 }
 
 /// 读取被引用文件内容（截断至 100KB；二进制/目录/缺失给出说明而非内容）。
+/// 复用编码 hook：GBK/UTF-16 等非 UTF-8 文件与换行符自动归一。
 fn read_file_ref(cwd: &str, rel: &str) -> String {
     let path = std::path::Path::new(cwd).join(rel);
     let Ok(meta) = std::fs::metadata(&path) else {
@@ -933,15 +934,17 @@ fn read_file_ref(cwd: &str, rel: &str) -> String {
             if bytes[..bytes.len().min(8192)].contains(&0) {
                 return format!("（{rel} 是二进制文件，不直接注入内容，需要时请用工具处理）");
             }
-            let mut end = bytes.len().min(MAX_FILE_REF_BYTES);
-            while end > 0 && (bytes[end] & 0xC0) == 0x80 { // 不切断 UTF-8 多字节字符
+            // 编码 hook：统一转 UTF-8 + LF 换行符
+            let decoded = crate::tools::encoding::decode_file_bytes(&bytes);
+            let mut end = decoded.text.len().min(MAX_FILE_REF_BYTES);
+            while end > 0 && !decoded.text.is_char_boundary(end) { // 不切断 UTF-8 多字节字符
                 end -= 1;
             }
-            let text = String::from_utf8_lossy(&bytes[..end]);
+            let text = &decoded.text[..end];
             if bytes.len() > MAX_FILE_REF_BYTES {
                 format!("{text}\n…（文件过大，已截断前 {MAX_FILE_REF_BYTES} 字节，完整文件: {rel}）")
             } else {
-                text.into_owned()
+                text.to_string()
             }
         }
         Err(e) => format!("（读取失败: {e}）"),

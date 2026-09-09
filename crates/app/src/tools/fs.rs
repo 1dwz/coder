@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use common::{ExecuteResponse, ToolDef};
 use serde_json::json;
 
+use super::encoding;
+
 pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "read_file".into(),
-            description: "读取文本文件内容".into(),
+            description: "读取文本文件内容。自动检测并转换编码（UTF-8/UTF-16/UTF-32/GBK/Big5/Shift_JIS 等统一转为 UTF-8），并统一换行符为 LF。输出：内容为解码后的文本；encoding 为检测到的原始编码；bom 为 BOM 标记（如有）。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -89,8 +91,15 @@ pub async fn read_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse 
         return ExecuteResponse::err("缺少 path 参数");
     };
     let full = resolve_path(cwd, path);
-    match tokio::fs::read_to_string(&full).await {
-        Ok(content) => ExecuteResponse::ok(content),
+    match encoding::read_text_file(&full) {
+        Ok((text, enc, bom)) => {
+            let mut resp = ExecuteResponse::ok(text);
+            resp.encoding = Some(enc);
+            if !bom.is_empty() {
+                resp.bom = Some(bom);
+            }
+            resp
+        }
         Err(e) => ExecuteResponse::err(format!("读取失败: {e}")),
     }
 }

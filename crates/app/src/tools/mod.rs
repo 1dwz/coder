@@ -5,6 +5,7 @@
 //! - `all_defs()`：全部工具定义（LLM 请求体 tools + 系统提示词工具清单共用）；
 //! - `execute()`：统一分发，入参 args 中的 cwd 由 agent 循环注入（执行隔离）。
 
+pub mod encoding;
 pub mod exec;
 pub mod fs;
 pub mod guard;
@@ -64,6 +65,12 @@ impl BuiltinTools {
             obj.insert("duration_ms".into(), duration_ms.into());
             if let Some(code) = resp.exit_code {
                 obj.insert("exit_code".into(), code.into());
+            }
+            if let Some(enc) = resp.encoding {
+                obj.insert("encoding".into(), enc.into());
+            }
+            if let Some(bom) = resp.bom {
+                obj.insert("bom".into(), bom.into());
             }
         }
         v

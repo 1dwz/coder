@@ -268,6 +268,8 @@ fn response(exit: Option<i32>, text: String) -> ExecuteResponse {
         error: None,
         exit_code: exit,
         duration_ms: None,
+        encoding: None,
+        bom: None,
     }
 }
 
