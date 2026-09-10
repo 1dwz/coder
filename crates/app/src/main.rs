@@ -15,7 +15,9 @@ mod agent;
 mod autopilot;
 mod context;
 mod db;
+mod folders;
 mod llm;
+mod mcp;
 mod rules;
 mod routes;
 mod runs;
@@ -98,11 +100,20 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // 全局共享带连接超时的 HTTP client（LLM 调用共用）
     let http = llm::build_client();
     let tools = Arc::new(tools::BuiltinTools::new());
+    // MCP 客户端：加载配置并连接 eager server（失败仅标记，不阻塞启动）
+    let mcp = Arc::new(crate::mcp::McpManager::load(&data_dir));
+    mcp.connect_eager().await;
+    tracing::info!(
+        path = %mcp.config_path().display(),
+        servers = mcp.status().await.len(),
+        "MCP 客户端就绪"
+    );
 
     let state: SharedState = Arc::new(AppState {
         db: db.clone(),
         runs: Arc::new(runs::RunManager::new(db)),
         tools,
+        mcp,
         http,
     });
 

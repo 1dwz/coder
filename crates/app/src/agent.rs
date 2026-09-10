@@ -122,10 +122,19 @@ async fn run_exec(
     };
     let cwd = session.cwd.clone();
 
+    // MCP：任务开始时确保 lazy / 此前失败的 server 已连接（本轮才能注入其工具）
+    state.mcp.ensure_all_connected().await;
+
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(&state).await;
     let Some(cfg) = llm_cfg else {
-        let tools: Vec<String> = state.tools.all_defs().into_iter().map(|t| t.name).collect();
+        let tools: Vec<String> = state
+            .tools
+            .all_defs()
+            .into_iter()
+            .map(|t| t.name)
+            .chain(state.mcp.tool_names().await)
+            .collect();
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
             if tools.is_empty() { "(无)".into() } else { tools.join(", ") }
@@ -134,7 +143,9 @@ async fn run_exec(
         return Some(reply);
     };
 
-    let tools = state.tools.all_defs();
+    let mut tools = state.tools.all_defs();
+    // MCP 外部工具（全名 `<server>__<tool>`），与内置工具一起注入本轮 schemas
+    tools.append(&mut state.mcp.tool_defs().await);
     let mut schemas: Vec<ToolSchema> = tools
         .iter()
         .map(|td| ToolSchema {
@@ -350,8 +361,8 @@ async fn run_exec(
                                 let fwd = tokio::spawn(async move {
                                     while let Some(ev) = ev_rx.recv().await {
                                         let ce = match ev {
-                                            crate::subagent::SubagentEvent::Start { run_id, name, task } =>
-                                                ChatEvent::SubagentStart { run_id, name, task },
+                                            crate::subagent::SubagentEvent::Start { run_id, name, task, session_id } =>
+                                                ChatEvent::SubagentStart { run_id, name, task, session_id },
                                             crate::subagent::SubagentEvent::Done { run_id, name, status, summary } =>
                                                 ChatEvent::SubagentDone { run_id, name, status, summary },
                                         };
@@ -389,7 +400,13 @@ async fn run_exec(
                             // 由下方 JoinSet 并发执行，这里不会走到
                             Err(format!("内部错误：子代理工具应走并发路径: {name}"))
                         }
-                        _ => Ok(state.tools.execute(&tool_name, args).await),
+                        _ => {
+                            // MCP 外部工具优先（全名 `<server>__<tool>`），否则内置工具集
+                            match state.mcp.call_by_full_name(&tool_name, &args).await {
+                                Some(v) => Ok(v),
+                                None => Ok(state.tools.execute(&tool_name, args).await),
+                            }
+                        }
                     };
                     elapsed[i] = started.elapsed().as_millis() as u64;
                     results[i] = Some(
@@ -973,7 +990,8 @@ const SUBAGENT_PROMPT_SECTION: &str = r#"你可以通过内置工具 spawn_subag
 /// `allow_subagents` 为 true 且子代理 runner 已注册时，追加「子代理协作」段
 /// （子代理会话不含该段，保证限深 1）。
 async fn build_system_prompt(cwd: &str, state: &AppState, allow_subagents: bool) -> String {
-    let tools = state.tools.all_defs();
+    let mut tools = state.tools.all_defs();
+    tools.append(&mut state.mcp.tool_defs().await);
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skills = crate::skills::list(&skills_dir);
     let custom = state.db.get_setting("system_prompt").ok().flatten();
@@ -1000,8 +1018,13 @@ pub enum ChatEvent {
     Delta { text: String },
     ToolStart { call_id: String, tool: String, args: serde_json::Value },
     ToolResult { call_id: String, tool: String, result: String, elapsed_ms: u64 },
-    /// 子代理开始执行（spawn_subagent 进度事件，旧前端未知类型忽略即可）
-    SubagentStart { run_id: String, name: String, task: String },
+    /// 子代理开始执行（spawn_subagent 进度事件；session_id 供前端订阅子代理工具调用）
+    SubagentStart {
+        run_id: String,
+        name: String,
+        task: String,
+        session_id: String,
+    },
     /// 子代理到达终态 done/failed（spawn_subagent 进度事件）
     SubagentDone { run_id: String, name: String, status: String, summary: String },
     /// 任务被用户取消（POST /api/runs/:id/cancel 协作式信号触发，运行中工具执行完成后停止）

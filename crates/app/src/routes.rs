@@ -36,11 +36,18 @@ pub fn router() -> Router<SharedState> {
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
+        .route("/api/mcp/servers", get(list_mcp_servers))
+        .route("/api/mcp/servers/:name/reconnect", post(mcp_reconnect))
+        .route("/api/mcp/servers/:name/stop", post(mcp_stop))
+        .route("/api/mcp/servers/:name/enabled", post(mcp_set_enabled))
         .route("/api/skills", get(list_skills))
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
+        .route("/api/dirs", get(list_dirs))
+        .route("/api/bookmarks", post(add_bookmark))
+        .route("/api/bookmarks/remove", post(remove_bookmark))
 }
 
 async fn health() -> &'static str {
@@ -367,11 +374,66 @@ async fn list_skills(State(state): State<SharedState>) -> Response {
 }
 
 async fn list_tools(State(state): State<SharedState>) -> Response {
+    let (builtin, mcp) = tokio::join!(
+        async { state.tools.status() },
+        async { state.mcp.tool_defs().await },
+    );
+    let mcp_tools: Vec<serde_json::Value> = mcp
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "description": t.description,
+                "mcp": true,
+            })
+        })
+        .collect();
     Json(serde_json::json!({
         "builtin": true,
-        "tools": state.tools.status(),
+        "tools": builtin,
+        "mcp_tools": mcp_tools,
     }))
     .into_response()
+}
+
+/// MCP server 列表与连接状态（前端 MCP 面板 / 调试用）。
+async fn list_mcp_servers(State(state): State<SharedState>) -> Response {
+    Json(serde_json::json!({
+        "config_path": state.mcp.config_path(),
+        "servers": state.mcp.status().await,
+    }))
+    .into_response()
+}
+
+/// 重连指定 MCP server（断开后立即重新连接，设置页「重连」按钮）。
+async fn mcp_reconnect(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+    state.mcp.reconnect(&name).await;
+    Json(serde_json::json!({ "ok": true, "name": name })).into_response()
+}
+
+/// 断开指定 MCP server（工具从 agent 循环移除，直到重连/重启）。
+async fn mcp_stop(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+    if !state.mcp.disconnect(&name).await {
+        return server_err(anyhow::anyhow!("未找到 MCP server `{name}`"));
+    }
+    Json(serde_json::json!({ "ok": true, "name": name })).into_response()
+}
+
+#[derive(Deserialize)]
+struct McpEnabledReq {
+    enabled: bool,
+}
+
+/// 启用/禁用 MCP server（写回 mcp.json；禁用即断开，启用立即连接）。
+async fn mcp_set_enabled(
+    State(state): State<SharedState>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<McpEnabledReq>,
+) -> Response {
+    match state.mcp.set_enabled(&name, req.enabled).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled })).into_response(),
+        Err(e) => server_err(anyhow::anyhow!(e)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -439,6 +501,125 @@ async fn list_rules(State(state): State<SharedState>, AxumQuery(q): AxumQuery<Ru
         })
         .collect();
     Json(serde_json::json!({ "cwd": cwd, "rules": items })).into_response()
+}
+
+/// 网页内置文件夹选择器：列出 `path` 下的子目录与父目录（跳过错目录与隐藏目录）。
+/// 前端目录树浏览：每次只返回一层，点击子目录进入、点击父目录返回。
+/// 返回体额外附带 `base`（默认基础路径=文档目录）、`drives`（逻辑盘符）与 `bookmarks`（书签），
+/// 供前端做快捷跳转。
+#[derive(Deserialize)]
+struct DirsQuery {
+    /// 要浏览的路径；空/缺省 → 默认基础路径（文档目录），不可用时回落系统盘根
+    #[serde(default)]
+    path: String,
+}
+
+async fn list_dirs(State(state): State<SharedState>, AxumQuery(q): AxumQuery<DirsQuery>) -> Response {
+    use std::path::PathBuf;
+    // 路径规范化：空 → 默认基础路径（文档目录）；盘根 X:\ 保留尾斜杠（见 normalize_dir_input）
+    let raw = crate::folders::normalize_dir_input(&q.path);
+    let path: PathBuf = if raw.is_empty() {
+        crate::folders::default_base_dir()
+    } else {
+        PathBuf::from(&raw)
+    };
+    let base = crate::folders::default_base_dir();
+    let drives = crate::folders::drives();
+    let bookmarks = crate::folders::load_bookmarks(&state.db);
+    if !path.is_dir() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("目录不存在: {}", path.display())}))).into_response();
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&path) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // 跳过隐藏目录（. 开头）与常见超大目录，选择器聚焦工作区
+            if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "dist" | "build" | ".git" | ".pi" | ".coder") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                dirs.push(name);
+            } else {
+                files.push(name);
+            }
+        }
+    }
+    dirs.sort();
+    files.sort();
+    // 父目录：盘根/根目录 → null
+    let parent = if path.parent().is_none() || is_drive_root(&path) {
+        None
+    } else {
+        path.parent().map(|p| p.to_string_lossy().into_owned())
+    };
+    let is_root = parent.is_none();
+    Json(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "is_root": is_root,
+        "parent": parent,
+        "dirs": dirs,
+        "files": files,
+        "base": base.to_string_lossy(),
+        "drives": drives.into_iter().map(|(label, root)| serde_json::json!({"label": label, "path": root})).collect::<Vec<_>>(),
+        "bookmarks": bookmarks,
+    }))
+    .into_response()
+}
+
+/// 是否为盘根（如 `D:\`）——Windows 下 `Path::parent()` 对盘根会返回 `Some("D:")`，
+/// 需显式拦截，否则「↑ 上级」会回到自身、且无法判定已到顶层。
+fn is_drive_root(p: &std::path::Path) -> bool {
+    p.parent().map(|par| par.as_os_str().is_empty()).unwrap_or(true)
+}
+
+#[derive(Deserialize)]
+struct BookmarkReq {
+    /// 目录路径；空 → 报错
+    path: String,
+    /// 书签显示名；空 → 取路径末段
+    #[serde(default)]
+    name: String,
+}
+
+/// 新增/更新书签（同名路径幂等覆盖，按 path 去重）。
+async fn add_bookmark(State(state): State<SharedState>, Json(req): Json<BookmarkReq>) -> Response {
+    let path = crate::folders::normalize_dir_input(&req.path);
+    if path.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "path 不能为空"}))).into_response();
+    }
+    if !std::path::Path::new(&path).is_dir() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("目录不存在: {path}")}))).into_response();
+    }
+    let name = if req.name.trim().is_empty() {
+        std::path::Path::new(&path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone())
+    } else {
+        req.name.trim().to_string()
+    };
+    let mut list = crate::folders::load_bookmarks(&state.db);
+    match list.iter_mut().find(|b| b.path.eq_ignore_ascii_case(&path)) {
+        Some(b) => b.name = name.clone(),
+        None => list.push(crate::folders::Bookmark { name: name.clone(), path: path.clone() }),
+    }
+    if let Err(e) = crate::folders::save_bookmarks(&state.db, &list) {
+        return server_err(e);
+    }
+    Json(serde_json::json!({"bookmarks": list})).into_response()
+}
+
+/// 删除书签（按 path 精确匹配，忽略大小写）。
+async fn remove_bookmark(State(state): State<SharedState>, Json(req): Json<BookmarkReq>) -> Response {
+    let path = crate::folders::normalize_dir_input(&req.path);
+    let mut list = crate::folders::load_bookmarks(&state.db);
+    list.retain(|b| !b.path.eq_ignore_ascii_case(&path));
+    if let Err(e) = crate::folders::save_bookmarks(&state.db, &list) {
+        return server_err(e);
+    }
+    Json(serde_json::json!({"bookmarks": list})).into_response()
 }
 
 fn collect_files(dir: &std::path::Path, prefix: &str, needle: &str, depth: usize, out: &mut Vec<String>) {

@@ -6,7 +6,10 @@ import DOMPurify from 'dompurify'
 import {
   getSessions, getMessages, createSession, deleteSession,
   getSettings, putSettings, getTools, getSkills, getFiles,
-  pickWorkspace, newWorkspace, getRules, getSessionTokens,
+  getRules, getSessionTokens,
+  pickWorkspace, newWorkspace,
+  getMcpServers, mcpAction, mcpSetEnabled,
+  listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, cancelRun, subscribeRun,
 } from './api.js'
 
@@ -448,6 +451,17 @@ export default function App() {
   const [showTools, setShowTools] = useState(false)
   const [modelSecOpen, setModelSecOpen] = useState(true)    // 设置页：模型分区折叠
   const [genSecOpen, setGenSecOpen] = useState(true)        // 设置页：通用分区折叠
+  const [mcpSecOpen, setMcpSecOpen] = useState(true)        // 设置页：MCP 分区折叠
+  const [mcpServers, setMcpServers] = useState([])
+  const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
+  const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
+  // 子代理执行窗口：{[saRunId]: { name, status, session_id, summary, tools:[{id,tool,args,result,elapsed_ms,running}] }}
+  const [subagents, setSubagents] = useState({})
+  const [subagentOpen, setSubagentOpen] = useState(true)  // 子代理窗口折叠
+  const subagentSubsRef = useRef({})                      // saRunId → EventSource（子代理 run 事件）
+  const subagentPollRef = useRef({})                      // saRunId → 轮询定时器
+  // 网页内置文件夹选择器
+  const [dirPicker, setDirPicker] = useState(null)        // { path, dirs, files, parent, is_root, base, drives, bookmarks, loading, error }
   const [expandedModels, setExpandedModels] = useState({})  // 设置页：各模型卡展开状态（默认仅当前模型展开）
   const [wsRules, setWsRules] = useState([])                // 工具弹窗：当前工作区规则列表
   const [error, setError] = useState('')
@@ -463,6 +477,7 @@ export default function App() {
   const runSubRef = useRef(null)                        // 当前会话活跃 run 的 EventSource 订阅
   const activeRunRef = useRef(null)                     // 当前回合 run id（停止按钮 → cancelRun）
   const taRef = useRef(null)
+const pickerRef = useRef(null)                            // 输入框模型切换下拉（点击外部收起）
   const turnRef = useRef({ assistantId: null })        // 当前回合：用于工具调用插在 assistant 气泡之间
   const busyRef = useRef(false)                        // busy 镜像：定时器回调里读最新值
   busyRef.current = busy
@@ -535,15 +550,140 @@ export default function App() {
   }, [busy])
 
   const refreshSessions = () => getSessions().then(setSessions).catch((e) => setError(String(e.message || e)))
-  const refreshTools = () => getTools().then((r) => setTools(r.tools || [])).catch(() => {})
+  const refreshTools = () => getTools().then((r) => {
+    // 内置工具 + MCP 外部工具（全名 `<server>__<tool>`）合并展示
+    setTools([...(r.tools || []), ...(r.mcp_tools || [])])
+  }).catch(() => {})
   const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})
+  const refreshMcp = () => getMcpServers().then((r) => setMcpServers(r.servers || [])).catch(() => {})
+
+  // 输入框模型切换：直接持久化 llm_active，不打开设置页
+  async function switchModel(name) {
+    if (!name || name === settings?.llm_active) { setModelPickerOpen(false); return }
+    const prev = settings.llm_active
+    setSettings((s) => ({ ...s, llm_active: name })) // 乐观更新
+    setModelPickerOpen(false)
+    try {
+      await putSettings({ llm_active: name })
+    } catch (e) {
+      setSettings((s) => ({ ...s, llm_active: prev })) // 失败回滚
+      setError(String(e.message || e))
+    }
+  }
+
+  // MCP 管理操作（设置页 MCP 分区）；完成后刷新状态与工具列表
+  async function mcpOp(name, op) {
+    setMcpBusy(name)
+    try {
+      if (op === 'reconnect') await mcpAction(name, 'reconnect')
+      else if (op === 'stop') await mcpAction(name, 'stop')
+      await refreshMcp(); await refreshTools()
+    } catch (e) { setError(String(e.message || e)) }
+    finally { setMcpBusy('') }
+  }
+  async function toggleMcpEnabled(name, enabled) {
+    setMcpBusy(name)
+    try {
+      await mcpSetEnabled(name, enabled)
+      await refreshMcp(); await refreshTools()
+    } catch (e) { setError(String(e.message || e)) }
+    finally { setMcpBusy('') }
+  }
+
+  // ---------------- 子代理执行窗口：订阅子代理 run 的工具调用事件流 ----------------
+  // 子代理 run 由 runner 在其子会话中创建（时序晚于 subagent_start 事件），
+  // 因此先轮询 active-run 拿到 run id，再 EventSource 订阅其 tool_start/tool_result。
+  function watchSubagent(saRunId, sessionId) {
+    let tries = 0
+    const poll = async () => {
+      if (tries++ > 50) return // ~10s 超时（子代理 run 创建很快，正常 1-2 次即中）
+      try {
+        const r = await getActiveRun(sessionId)
+        if (r?.run?.id) { attachSubagentRun(saRunId, r.run.id); return }
+      } catch { /* 会话瞬态，继续轮询 */ }
+      subagentPollRef.current[saRunId] = setTimeout(poll, 400)
+    }
+    subagentPollRef.current[saRunId] = setTimeout(poll, 400)
+  }
+  function attachSubagentRun(saRunId, runId) {
+    if (subagentSubsRef.current[saRunId]) return
+    const es = subscribeRun(runId, (ev) => {
+      setSubagents((m) => {
+        const cur = m[saRunId]
+        if (!cur) return m
+        if (ev.type === 'tool_start') {
+          const id = ev.call_id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+          return { ...m, [saRunId]: { ...cur, tools: [...cur.tools, { id, tool: ev.tool, args: ev.args, running: true }] } }
+        }
+        if (ev.type === 'tool_result') {
+          return {
+            ...m,
+            [saRunId]: {
+              ...cur,
+              tools: cur.tools.map((t) => (t.id === ev.call_id ? { ...t, result: ev.result, elapsed_ms: ev.elapsed_ms, running: false } : t)),
+            },
+          }
+        }
+        return m
+      })
+    }, () => { delete subagentSubsRef.current[saRunId] })
+    subagentSubsRef.current[saRunId] = es
+  }
+  function detachSubagent(saRunId) {
+    if (subagentPollRef.current[saRunId]) { clearTimeout(subagentPollRef.current[saRunId]); delete subagentPollRef.current[saRunId] }
+    const es = subagentSubsRef.current[saRunId]
+    if (es) { es.close(); delete subagentSubsRef.current[saRunId] }
+  }
+  // 回合结束 / 切会话：清理全部子代理订阅与窗口
+  function resetSubagents() {
+    Object.keys(subagentPollRef.current).forEach((k) => { clearTimeout(subagentPollRef.current[k]); delete subagentPollRef.current[k] })
+    Object.keys(subagentSubsRef.current).forEach((k) => { subagentSubsRef.current[k].close(); delete subagentSubsRef.current[k] })
+    setSubagents({})
+  }
+
+  // ---------------- 网页内置文件夹选择器（替换系统对话框） ----------------
+  /** 路径末尾斜杠归一后忽略大小写比较（Windows 下 D:\a 与 d:\a/ 视为同一处） */
+  function samePath(a, b) {
+    const norm = (p) => String(p || '').replace(/[\\/]+$/, '').toLowerCase()
+    return !!norm(a) && norm(a) === norm(b)
+  }
+  /** 拼接当前目录与子目录名（兼容 Windows 反斜杠与已带尾斜杠的路径） */
+  function joinPath(base, name) {
+    const b = String(base || '').replace(/[\\/]+$/, '')
+    return b ? `${b}\\${name}` : name
+  }
+  async function loadDirs(path) {
+    setDirPicker((d) => ({ ...d, loading: true, error: '' }))
+    try {
+      const r = await listDirs(path)
+      setDirPicker({
+        path: r.path, dirs: r.dirs || [], files: r.files || [], parent: r.parent, is_root: r.is_root,
+        base: r.base || '', drives: r.drives || [], bookmarks: r.bookmarks || [],
+        loading: false, error: '',
+      })
+    } catch (e) {
+      setDirPicker((d) => ({ ...d, loading: false, error: String(e.message || e) }))
+    }
+  }
+  function openDirPicker() {
+    // 空路径交给后端解析为默认基础路径（文档目录）
+    setDirPicker({ path: '', dirs: [], files: [], parent: null, is_root: false, base: '', drives: [], bookmarks: [], loading: true, error: '' })
+    loadDirs('')
+  }
 
   useEffect(() => {
     refreshSessions()
     refreshTools()
     refreshSkills()
+    refreshMcp()
     getSettings().then(setSettings).catch(() => {})
     const t = setInterval(refreshTools, 8000) // 插件热替换后自动刷新状态
+    // 点击输入框模型切换器外部时收起下拉
+    const onDocClick = (e) => {
+      if (pickerRef.current && !pickerRef.current.contains(e.target)) setModelPickerOpen(false)
+    }
+    document.addEventListener('mousedown', onDocClick)
+    return () => { clearInterval(t); document.removeEventListener('mousedown', onDocClick) }
     // F5 后恢复上次会话：若其有运行中任务，openSession 会自动恢复订阅（事件重放重建视图）
     const saved = localStorage.getItem('coder:session')
     if (saved) {
@@ -669,6 +809,7 @@ export default function App() {
     setCurrent(s)
     allFilesRef.current = null
     closeRunSub() // 切走旧会话订阅；后台任务不受影响
+    resetSubagents() // 子代理执行窗口属于旧回合，切换会话即清空
     localStorage.setItem('coder:session', s.id) // 记住当前会话：F5 后自动回来并恢复运行中任务
     // 切会话先清 token 面板，再从后端拉历史汇总（含最近一次 prompt_tokens 作为"当前上下文占用"）
     setSessionTokens({ prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
@@ -722,6 +863,7 @@ export default function App() {
   async function handleNewWorkspace() {
     try {
       const r = await newWorkspace()
+      if (!r.cwd) return
       await startSession(r.cwd)
     } catch (e) { setError(String(e.message || e)) }
   }
@@ -778,6 +920,15 @@ export default function App() {
     } else if (ev.type === 'subagent_start' || ev.type === 'subagent_done') {
       lastEventAtRef.current = Date.now()
       if (ev.type === 'subagent_start' || runningToolsRef.current > 0) setRunPhase('subagent')
+      // 子代理执行窗口：Start 记录并订阅其工具调用；Done 标记终态并释放订阅
+      if (ev.type === 'subagent_start') {
+        setSubagents((m) => ({ ...m, [ev.run_id]: { name: ev.name, status: 'running', session_id: ev.session_id, summary: '', tools: [] } }))
+        setSubagentOpen(true)
+        watchSubagent(ev.run_id, ev.session_id)
+      } else {
+        setSubagents((m) => ({ ...m, [ev.run_id]: { ...(m[ev.run_id] || { name: ev.name, tools: [] }), name: ev.name, status: ev.status, summary: ev.summary } }))
+        detachSubagent(ev.run_id)
+      }
     }
     setMessages((prev) => {
       const copy = [...prev]
@@ -835,6 +986,7 @@ export default function App() {
       setBusy(false)
       turnRef.current = { assistantId: null }
       activeRunRef.current = null
+      resetSubagents() // 回合结束：子代理全部到达终态，清空执行窗口
       setMessages((prev) => prev.map((m) => ({
         ...m, streaming: false, running: m.role === 'tool' ? false : m.running,
       })))
@@ -1025,11 +1177,22 @@ export default function App() {
                     ? `缓存: 命中 ${fmtToken(sessionTokens.cache_read_tokens || 0)} · 新写 ${fmtToken(sessionTokens.cache_write_tokens || 0)}`
                     : '',
                 ].filter(Boolean).join('\n')}>
-                  <span className="tk"><b>{fmtToken(sessionTokens.prompt_tokens_billed || 0)}</b></span>
-                  <span className="tk"><b>{fmtToken(sessionTokens.completion_tokens || 0)}</b></span>
+                  <span className="tk up" title="输入（实收，已扣除缓存读写）"><b>↑ {fmtToken(sessionTokens.prompt_tokens_billed || 0)}</b></span>
+                  <span className="tk down" title="输出"><b>↓ {fmtToken(sessionTokens.completion_tokens || 0)}</b></span>
                   {contextWindow > 0
                     ? <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b>/{fmtToken(contextWindow)}</span>
                     : <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b></span>}
+                </span>
+              )}
+              {/* 子代理执行窗口开关：有子代理活动/记录时显示 */}
+              {Object.keys(subagents).length > 0 && (
+                <span
+                  className={`subagent-chip ${subagentOpen ? 'open' : ''}`}
+                  title="子代理执行窗口（工具调用实时滚动）"
+                  onClick={() => setSubagentOpen((v) => !v)}
+                >
+                  🤖 子代理 {Object.keys(subagents).length}
+                  <IcoChevron size={11} />
                 </span>
               )}
             </div>
@@ -1041,6 +1204,51 @@ export default function App() {
                 {messages.length === 0 && <div className="empty">开始你的第一个任务 →</div>}
                 <div ref={bottomRef} />
               </div>
+              {/* 子代理执行窗口：固定在消息区右侧，内部滚动展示每个子代理的工具调用 */}
+              {subagentOpen && Object.keys(subagents).length > 0 && (
+                <div className="subagent-panel">
+                  <div className="sp-head">
+                    <span className="sp-title">🤖 子代理执行</span>
+                    <button className="sp-close" title="收起" onClick={() => setSubagentOpen(false)}>×</button>
+                  </div>
+                  <div className="sp-body">
+                    {Object.entries(subagents).map(([rid, sa]) => (
+                      <div key={rid} className={`sp-agent ${sa.status}`}>
+                        <div className="spa-head">
+                          <span className={`mcp-dot ${sa.status === 'running' ? 'connecting' : (sa.status === 'done' ? 'connected' : 'failed')}`} />
+                          <b className="spa-name">{sa.name || '子代理'}</b>
+                          <span className={`spa-status ${sa.status}`}>{sa.status}</span>
+                        </div>
+                        <div className="spa-tools">
+                          {sa.tools.length === 0 && sa.status === 'running' && (
+                            <div className="spa-empty">等待工具调用…</div>
+                          )}
+                          {sa.tools.map((t) => (
+                            <div key={t.id} className={`spa-tool ${t.running ? 'running' : ''}`}>
+                              <div className="spat-head">
+                                <span className={`spat-dot ${t.running ? 'spin' : 'ok'}`} />
+                                <code className="spat-name">{t.tool}</code>
+                                <span className="spat-state">{t.running ? '执行中…' : `${t.elapsed_ms ?? '?'}ms`}</span>
+                              </div>
+                              {t.args && (
+                                <div className="spat-args">{typeof t.args === 'string' ? t.args : JSON.stringify(t.args)}</div>
+                              )}
+                              {t.result && (
+                                <div className="spat-result">
+                                  {String(t.result).slice(0, 300)}{String(t.result).length > 300 ? '…' : ''}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                        {sa.status !== 'running' && sa.summary && (
+                          <div className="spa-summary">{String(sa.summary).slice(0, 240)}{String(sa.summary).length > 240 ? '…' : ''}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
             {/* 底部固定阶段状态条：仅当活跃气泡为空时显示（有文字流出自动隐去） */}
             <WorkChip phase={phaseActive} visible={activeEmpty} />
@@ -1090,9 +1298,39 @@ export default function App() {
                     <span className="hint-key" title="调用技能" onClick={() => insertTrigger('/')}>/ 调用技能</span>
                   </span>
                   <span className="spacer" />
-                  <span className="model-chip" onClick={openSettings}>
-                    {modelLabel} <IcoChevron size={11} />
-                  </span>
+                  {/* 输入框模型切换：独立下拉，直接切换并持久化，不打开设置页 */}
+                  <div className="model-picker" ref={pickerRef}>
+                    <button
+                      className={`model-chip ${modelPickerOpen ? 'open' : ''}`}
+                      title="切换模型（点击管理模型打开设置）"
+                      onClick={() => setModelPickerOpen((v) => !v)}
+                    >
+                      {modelLabel} <IcoChevron size={11} />
+                    </button>
+                    {modelPickerOpen && (
+                      <div className="model-pop">
+                        <div className="mp-head">切换模型</div>
+                        {(settings?.llm_models || []).map((m) => (
+                          <div
+                            key={m.name || m.model || m.base_url}
+                            className={`mp-item ${settings.llm_active === m.name ? 'active' : ''}`}
+                            title={m.base_url || ''}
+                            onClick={() => switchModel(m.name)}
+                          >
+                            <span className="mp-name">{m.name || '未命名模型'}</span>
+                            <span className="mp-model">{m.model || m.base_url || '未配置模型 ID'}</span>
+                            {settings.llm_active === m.name && <span className="active-tag">当前</span>}
+                          </div>
+                        ))}
+                        {(settings?.llm_models || []).length === 0 && (
+                          <div className="mp-empty">未配置模型（当前为内置 mock，仅演示流程）</div>
+                        )}
+                        <div className="mp-foot" onClick={() => { setModelPickerOpen(false); openSettings() }}>
+                          ⚙ 管理模型…
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   {busy
                     ? <button className="send stop" title="停止" onClick={handleStop}><span className="stop-sq" /></button>
                     : <button className="send" title="发送" disabled={!input.trim()} onClick={handleSend}><IcoUp /></button>}
@@ -1114,9 +1352,9 @@ export default function App() {
         <div className="modal-mask" onClick={() => setShowNew(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>新建任务</h3>
-            <p className="hint" style={{ marginTop: 0 }}>选择任务的工作区（即执行隔离边界），无需手动输入路径。</p>
+            <p className="hint" style={{ marginTop: 0 }}>选择任务的工作区（即执行隔离边界）。</p>
             <div className="new-actions">
-              <button className="btn primary full" onClick={handlePickWorkspace}>📂 打开已有工作区…</button>
+              <button className="btn primary full" onClick={openDirPicker}>📂 打开已有工作区…</button>
               <button className="btn full" onClick={handleNewWorkspace}>
                 ✨ 新建工作区
                 <div className="sub">~/.coder/workspace/{fmtLocalDate(new Date())}</div>
@@ -1124,6 +1362,90 @@ export default function App() {
             </div>
             <div className="modal-actions">
               <button className="btn" onClick={() => setShowNew(false)}>取消</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 网页内置文件夹选择器：盘符快捷条 + 书签 + 目录树逐层浏览，选中目录后创建会话 */}
+      {dirPicker && (
+        <div className="modal-mask" onClick={() => setDirPicker(null)}>
+          <div className="modal dir-picker" onClick={(e) => e.stopPropagation()}>
+            <h3>选择工作区目录</h3>
+
+            {/* 常用位置：盘符 + 默认基础路径（文档目录） */}
+            <div className="dp-quick">
+              <button className="dp-chip" onClick={() => loadDirs(dirPicker.base)}
+                title={dirPicker.base || ''}>📄 文档</button>
+              {(dirPicker.drives || []).map((d) => (
+                <button key={d.path} className="dp-chip" onClick={() => loadDirs(d.path)} title={d.path}>
+                  💾 {d.label}
+                </button>
+              ))}
+            </div>
+
+            {/* 书签：点击跳转，⭐ 收藏当前目录，× 删除 */}
+            <div className="dp-bm-head">
+              <span>书签</span>
+              <span className="spacer" />
+              {dirPicker.bookmarks.some((b) => samePath(b.path, dirPicker.path))
+                ? <button className="btn small" title="取消收藏当前目录"
+                    onClick={() => removeBookmark(dirPicker.path).then((r) => setDirPicker((d) => ({ ...d, bookmarks: r.bookmarks || [] }))).catch((e) => setDirPicker((d) => ({ ...d, error: String(e.message || e) })))}>
+                    ★ 已收藏
+                  </button>
+                : <button className="btn small" title="收藏当前目录"
+                    onClick={() => addBookmark(dirPicker.path, '').then((r) => setDirPicker((d) => ({ ...d, bookmarks: r.bookmarks || [] }))).catch((e) => setDirPicker((d) => ({ ...d, error: String(e.message || e) })))}>
+                    ☆ 收藏当前目录
+                  </button>}
+            </div>
+            <div className="dp-bookmarks">
+              {dirPicker.bookmarks.length === 0 && <span className="dp-bm-empty">（点击「☆ 收藏当前目录」把常用工作区钉在这里）</span>}
+              {dirPicker.bookmarks.map((b) => (
+                <span key={b.path} className="dp-bm">
+                  <button className="dp-bm-name" title={b.path} onClick={() => loadDirs(b.path)}>⭐ {b.name}</button>
+                  <button className="dp-bm-del" title="删除书签"
+                    onClick={() => removeBookmark(b.path).then((r) => setDirPicker((d) => ({ ...d, bookmarks: r.bookmarks || [] }))).catch((e) => setDirPicker((d) => ({ ...d, error: String(e.message || e) })))}>×</button>
+                </span>
+              ))}
+            </div>
+
+            <div className="dp-pathbar">
+              <button className="btn small" disabled={dirPicker.is_root} onClick={() => dirPicker.parent && loadDirs(dirPicker.parent)}
+                title="上级目录">↑ 上级</button>
+              <input
+                value={dirPicker.path}
+                placeholder="输入路径后回车（如 D:\workspace）"
+                onChange={(e) => setDirPicker((d) => ({ ...d, path: e.target.value }))}
+                onKeyDown={(e) => { if (e.key === 'Enter') loadDirs(dirPicker.path) }}
+              />
+              <button className="btn small" disabled={dirPicker.loading} onClick={() => loadDirs(dirPicker.path)}>跳转</button>
+            </div>
+            {dirPicker.error && <p className="dp-error">{dirPicker.error}</p>}
+            <div className="dp-list">
+              {dirPicker.loading && <div className="dp-empty">加载中…</div>}
+              {!dirPicker.loading && dirPicker.dirs.length === 0 && dirPicker.files.length === 0 && (
+                <div className="dp-empty">（空目录，可直接选择）</div>
+              )}
+              {!dirPicker.loading && dirPicker.dirs.map((d) => (
+                <div key={d} className="dp-row dir" title="进入此目录" onClick={() => loadDirs(joinPath(dirPicker.path, d))}>
+                  <span className="dp-ico">📁</span><span className="dp-name">{d}</span>
+                </div>
+              ))}
+              {!dirPicker.loading && dirPicker.files.slice(0, 8).map((f) => (
+                <div key={f} className="dp-row file" title="文件（不可选为工作区）">
+                  <span className="dp-ico">📄</span><span className="dp-name">{f}</span>
+                </div>
+              ))}
+              {!dirPicker.loading && dirPicker.files.length > 8 && (
+                <div className="dp-empty">… 及另外 {dirPicker.files.length - 8} 个文件</div>
+              )}
+            </div>
+            <div className="modal-actions">
+              <button className="btn" onClick={() => setDirPicker(null)}>取消</button>
+              <button className="btn primary" disabled={dirPicker.loading || !dirPicker.path}
+                onClick={() => { const p = dirPicker.path; setDirPicker(null); setShowNew(false); startSession(p) }}>
+                选择此目录
+              </button>
             </div>
           </div>
         </div>
@@ -1158,28 +1480,40 @@ export default function App() {
                   </div>
                   {open && (
                     <div className="model-body">
-                      <div className="model-row">
-                        <input className="model-name" value={m.name} placeholder="模型显示名"
-                          onChange={(e) => updateModel(i, { name: e.target.value })} />
-                        <label className="chk" title="该模型是否支持图片输入">
-                          <input type="checkbox" checked={!!m.vision}
-                            onChange={(e) => updateModel(i, { vision: e.target.checked })} /> 支持图片
+                      <div className="mf-group">
+                        <div className="mf-title">连接</div>
+                        <label>Base URL
+                          <input value={m.base_url} placeholder="https://api.example.com/v1（留空该模型不启用）"
+                            onChange={(e) => updateModel(i, { base_url: e.target.value })} />
+                        </label>
+                        <label>API Key
+                          <input type="password" value={m.api_key} placeholder="API Key"
+                            onChange={(e) => updateModel(i, { api_key: e.target.value })} />
                         </label>
                       </div>
-                      <input value={m.base_url} placeholder="Base URL，如 https://api.example.com/v1（留空该模型不启用）"
-                        onChange={(e) => updateModel(i, { base_url: e.target.value })} />
-                      <input type="password" value={m.api_key} placeholder="API Key"
-                        onChange={(e) => updateModel(i, { api_key: e.target.value })} />
-                      <input value={m.model} placeholder="模型 ID，如 gpt-4o / claude-opus-4-6-thinking"
-                        onChange={(e) => updateModel(i, { model: e.target.value })} />
-                      <div className="model-row">
-                        <label className="num">上下文窗口
-                          <input type="number" min="0" step="1000" value={m.context_window || ''} placeholder="如 128000"
-                            onChange={(e) => updateModel(i, { context_window: Number(e.target.value) || 0 })} />
+                      <div className="mf-group">
+                        <div className="mf-title">模型参数</div>
+                        <label>显示名称
+                          <input className="model-name" value={m.name} placeholder="如：DeepSeek V4"
+                            onChange={(e) => updateModel(i, { name: e.target.value })} />
                         </label>
-                        <label className="num">最大输出
-                          <input type="number" min="0" step="1000" value={m.max_tokens || ''} placeholder="如 8192（0=默认）"
-                            onChange={(e) => updateModel(i, { max_tokens: Number(e.target.value) || 0 })} />
+                        <label>模型 ID
+                          <input value={m.model} placeholder="如 gpt-4o / claude-opus-4-6-thinking"
+                            onChange={(e) => updateModel(i, { model: e.target.value })} />
+                        </label>
+                        <div className="model-row">
+                          <label className="num">上下文窗口
+                            <input type="number" min="0" step="1000" value={m.context_window || ''} placeholder="如 128000"
+                              onChange={(e) => updateModel(i, { context_window: Number(e.target.value) || 0 })} />
+                          </label>
+                          <label className="num">最大输出
+                            <input type="number" min="0" step="1000" value={m.max_tokens || ''} placeholder="如 8192（0=默认）"
+                              onChange={(e) => updateModel(i, { max_tokens: Number(e.target.value) || 0 })} />
+                          </label>
+                        </div>
+                        <label className="chk" style={{ marginTop: 6 }} title="该模型是否支持图片输入">
+                          <input type="checkbox" checked={!!m.vision}
+                            onChange={(e) => updateModel(i, { vision: e.target.checked })} /> 支持图片输入
                         </label>
                       </div>
                       <div className="model-row model-foot">
@@ -1196,6 +1530,49 @@ export default function App() {
             })}
             {modelSecOpen && (
               <p className="hint">上下文窗口用于自动压缩/裁剪历史（0 = 不限制）；最大输出为 0 时使用上游默认；Base URL 为空的模型不参与调用。</p>
+            )}
+
+            {/* ---- MCP 分区：server 连接状态 + 重连/断开/启用开关 ---- */}
+            <div className="settings-sec" onClick={() => setMcpSecOpen(!mcpSecOpen)}>
+              <span className={`chev ${mcpSecOpen ? 'open' : ''}`}><IcoChevron size={12} /></span>
+              <span>MCP 服务器</span>
+              <span className="badge">{mcpServers.length}</span>
+              <span className="sec-extra" onClick={(e) => e.stopPropagation()}>
+                <button className="btn small" onClick={refreshMcp} title="重新读取连接状态">刷新</button>
+              </span>
+            </div>
+            {mcpSecOpen && (
+              <div className="mcp-list">
+                <p className="hint" style={{ marginTop: 0 }}>外部 MCP server 工具以 <code>&lt;server&gt;__&lt;tool&gt;</code> 注入 agent 循环；禁用将断开连接并移除其工具（配置写回 <code>data/mcp.json</code>）。</p>
+                {mcpServers.length === 0 && <p className="hint">未配置 MCP server（<code>data/mcp.json</code>）</p>}
+                {mcpServers.map((s) => (
+                  <div key={s.name} className={`mcp-card ${s.status === 'connected' ? 'ok' : ''}`}>
+                    <div className="mcp-head">
+                      <span className={`mcp-dot ${s.status}`} title={s.status} />
+                      <b className="mcp-name">{s.name}</b>
+                      <span className="mcp-meta">{s.transport} · {s.lifecycle}</span>
+                      <span className={`mcp-status ${s.status}`}>{s.status}</span>
+                    </div>
+                    {s.error && <div className="mcp-error" title={s.error}>{s.error}</div>}
+                    <div className="mcp-tools">
+                      {s.status === 'connected'
+                        ? (s.tools.length ? <>共 {s.tools.length} 个工具：<code>{s.tools.slice(0, 6).join('</code> <code>')}{s.tools.length > 6 ? ' …' : ''}</code></> : '0 个工具')
+                        : '未连接，无工具'}
+                    </div>
+                    <div className="mcp-actions">
+                      <label className="chk" title="启用/禁用该 server（禁用立即断开并移除工具）">
+                        <input type="checkbox" checked={s.enabled !== false} disabled={!!mcpBusy}
+                          onChange={(e) => toggleMcpEnabled(s.name, e.target.checked)} /> 启用
+                      </label>
+                      <span className="spacer" />
+                      <button className="btn small" disabled={!!mcpBusy || s.status === 'connecting'}
+                        onClick={() => mcpOp(s.name, 'reconnect')}>重连</button>
+                      <button className="btn small" disabled={!!mcpBusy || s.status !== 'connected'}
+                        onClick={() => mcpOp(s.name, 'stop')}>断开</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
 
             {/* ---- 通用分区 ---- */}
@@ -1231,12 +1608,14 @@ export default function App() {
       {showTools && (
         <div className="modal-mask" onClick={() => setShowTools(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3>内置工具（{tools.length}）</h3>
-            <p className="hint" style={{ marginTop: 0 }}>文件与命令工具内置于主程序，永远在线，无需额外进程。</p>
+            <h3>工具（{tools.length}）</h3>
+            <p className="hint" style={{ marginTop: 0 }}>文件与命令工具内置于主程序，永远在线；<code>MCP ××</code> 前缀的为外部 MCP server 工具（配置于 <code>data/mcp.json</code>，按需连接）。</p>
             {tools.map((t) => (
               <div key={t.name} className="tool-card">
                 <div className="tool-head">
-                  <span className="dot ok" /><b><code>{t.name}</code></b>
+                  <span className="dot ok" />
+                  {t.mcp && <span className="hint" style={{ marginRight: 6 }}>MCP</span>}
+                  <b><code>{t.name}</code></b>
                 </div>
                 <div className="skill-desc">{t.description || '（无描述）'}</div>
               </div>

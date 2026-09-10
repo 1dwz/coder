@@ -21,6 +21,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = "0.4"
 thiserror = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# MCP 官方 Rust SDK（客户端）：stdio 子进程 + streamable HTTP 两种 transport
+rmcp = { version = "3.2", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+] }
+http = "1"
 
 [profile.release]
 strip = true

@@ -161,8 +161,13 @@ pub struct SubTask {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SubagentEvent {
-    /// 子代理开始执行
-    Start { run_id: String, name: String, task: String },
+    /// 子代理开始执行（session_id 为该子代理的子会话，前端据此订阅其工具调用事件流）
+    Start {
+        run_id: String,
+        name: String,
+        task: String,
+        session_id: String,
+    },
     /// 子代理到达终态（done / failed）
     Done { run_id: String, name: String, status: String, summary: String },
 }
@@ -473,11 +478,6 @@ async fn run_single(
     run.attempts = 1;
     run.updated_at = now();
     let _ = db_save_run(&state.db, &run);
-    send_event(&on_event, SubagentEvent::Start {
-        run_id: run.id.clone(),
-        name: run.name.clone(),
-        task: run.task.clone(),
-    }).await;
 
     // runner 未注册 → 直接失败
     let runner = match RUNNER.get() {
@@ -504,6 +504,13 @@ async fn run_single(
         }
     }
     let session_id = run.session_id.clone().unwrap_or_default();
+    // 子会话就绪后才广播 Start（带 session_id，前端据此订阅其工具调用事件流）
+    send_event(&on_event, SubagentEvent::Start {
+        run_id: run.id.clone(),
+        name: run.name.clone(),
+        task: run.task.clone(),
+        session_id: session_id.clone(),
+    }).await;
 
     let mut last_err = String::new();
     for attempt in 1..=MAX_ATTEMPTS {

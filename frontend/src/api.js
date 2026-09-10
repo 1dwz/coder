@@ -28,8 +28,21 @@ export const getSkills = () => api('/api/skills')
 export const getFiles = (sessionId, q) => api(`/api/files?session_id=${encodeURIComponent(sessionId)}&q=${encodeURIComponent(q || '')}`)
 export const pickWorkspace = () => api('/api/pick-workspace', { method: 'POST', body: '{}' })
 export const newWorkspace = () => api('/api/new-workspace', { method: 'POST', body: '{}' })
+// 网页内置文件夹选择器：列出 path 下子目录/文件与父目录（每次一层）+ 基础路径/盘符/书签
+// path 省略时后端回落默认基础路径（文档目录）
+export const listDirs = (path) => api(`/api/dirs?path=${encodeURIComponent(path || '')}`)
+// 目录书签：快速跳转常用工作区
+export const addBookmark = (path, name) => api('/api/bookmarks', { method: 'POST', body: JSON.stringify({ path, name: name || '' }) })
+export const removeBookmark = (path) => api('/api/bookmarks/remove', { method: 'POST', body: JSON.stringify({ path }) })
 export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd || '')}`)
 export const getSessionTokens = (id) => api(`/api/sessions/${id}/tokens`)
+
+// MCP server 管理（设置页 MCP 分区）
+export const getMcpServers = () => api('/api/mcp/servers')
+export const mcpAction = (name, action) =>
+  api(`/api/mcp/servers/${encodeURIComponent(name)}/${action}`, { method: 'POST', body: '{}' })
+export const mcpSetEnabled = (name, enabled) =>
+  api(`/api/mcp/servers/${encodeURIComponent(name)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) })
 
 /**
  * 任务模型（前后端彻底分离）：
