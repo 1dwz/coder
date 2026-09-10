@@ -53,7 +53,6 @@ cargo test  --workspace
 | `crates/app/src/tools/` | 内置文件与 shell 工具 |
 | `frontend/src/` | React 前端 |
 | `docs/` | 设计与使用文档 |
-| `.coder/roles/` | 角色定义 |
 
 ## 文档
 
