@@ -332,11 +332,12 @@ fn scan_dir(dir: &Path, label: &str, out: &mut Vec<Role>) -> usize {
 
 /// 扫描角色目录，返回全部角色（按名称排序）。
 ///
-/// 扫描两处（顺序即优先级）：
+/// 扫描三处（顺序即优先级）：
 /// 1. 工作区 `<cwd>/.coder/roles/`（项目级角色，优先）
 /// 2. 全局 `<数据目录>/roles/`（用户级角色，如 %APPDATA%\coder\roles）
+/// 3. 全局别名 `<数据目录>/role/`（单数历史目录，兼容早期习惯；优先级最低）
 ///
-/// 同名角色以先扫到的（工作区）为准，全局中的被忽略。
+/// 同名角色以先扫到的为准，后续目录中的被忽略。
 pub fn collect(cwd: &str) -> Vec<Role> {
     let mut out: Vec<Role> = Vec::new();
     // 1. 工作区角色（优先）
@@ -346,14 +347,22 @@ pub fn collect(cwd: &str) -> Vec<Role> {
     // 2. 全局角色（补充，同名被忽略）
     let global_dir = crate::paths::roles_dir();
     scan_dir(&global_dir, &global_dir.to_string_lossy(), &mut out);
+    let global_count = out.len();
+    // 3. 全局单数别名目录 role/（兼容早期习惯，优先级最低）
+    let alias_dir = crate::paths::roles_dir_alias();
+    if alias_dir != global_dir {
+        scan_dir(&alias_dir, &alias_dir.to_string_lossy(), &mut out);
+    }
+    let alias_count = out.len();
 
     out.sort_by(|a, b| a.name.cmp(&b.name));
     if !out.is_empty() {
         tracing::info!(
-            "已载入 {} 个角色（工作区 {} + 全局 {}）",
+            "已载入 {} 个角色（工作区 {} + 全局 {} + 别名 {}）",
             out.len(),
             ws_count,
-            out.len() - ws_count
+            global_count - ws_count,
+            alias_count - global_count
         );
     }
     out
@@ -399,6 +408,24 @@ pub fn render_catalog(roles: &[Role]) -> String {
 mod tests {
     use super::*;
 
+    /// 测试隔离：`collect` 会扫描**全局**角色目录（`<数据目录>/roles` 与 `<数据目录>/role`）。
+    /// 若机器上真实存在全局角色，会污染断言（数量/名称）。故测试统一把 `CODER_DATA_DIR`
+    /// 指向空临时目录；环境变量全局共享，复用 `paths::ENV_LOCK` 与其他模块串行化。
+    fn with_empty_data_dir<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = crate::paths::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("CODER_DATA_DIR").ok();
+        let empty = std::env::temp_dir().join(format!("coder-roles-empty-data-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&empty);
+        std::env::set_var("CODER_DATA_DIR", &empty);
+        let out = f();
+        match prev {
+            Some(v) => std::env::set_var("CODER_DATA_DIR", v),
+            None => std::env::remove_var("CODER_DATA_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&empty);
+        out
+    }
+
     fn tmp_dir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("coder-roles-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -412,72 +439,82 @@ mod tests {
 
     #[test]
     fn 解析两段指令_通用与专属分离() {
-        let root = tmp_dir("split");
-        write_role(
-            &root,
-            "reviewer.md",
-            "---\nname: 代码审查员\ndescription: 审查改动找 bug\n---\n\n\
-             ## 通用指令\n保持只读。\n\n## 子代理专属指令\n输出格式：文件:行 → 问题。\n",
-        );
-        let roles = collect(&root.to_string_lossy());
-        assert_eq!(roles.len(), 1);
-        let r = &roles[0];
-        assert_eq!(r.name, "代码审查员");
-        assert_eq!(r.description, "审查改动找 bug");
-        assert_eq!(r.common, "保持只读。");
-        assert_eq!(r.subagent, "输出格式：文件:行 → 问题。");
-        // 专属段绝不能混进通用段
-        assert!(!r.common.contains("输出格式"));
-        let full = r.subagent_instructions();
-        assert!(full.contains("保持只读。"));
-        assert!(full.contains("输出格式"));
-        let _ = std::fs::remove_dir_all(&root);
+        with_empty_data_dir(|| {
+            let root = tmp_dir("split");
+            write_role(
+                &root,
+                "reviewer.md",
+                "---\nname: 代码审查员\ndescription: 审查改动找 bug\n---\n\n\
+                 ## 通用指令\n保持只读。\n\n## 子代理专属指令\n输出格式：文件:行 → 问题。\n",
+            );
+            let roles = collect(&root.to_string_lossy());
+            assert_eq!(roles.len(), 1);
+            let r = &roles[0];
+            assert_eq!(r.name, "代码审查员");
+            assert_eq!(r.description, "审查改动找 bug");
+            assert_eq!(r.common, "保持只读。");
+            assert_eq!(r.subagent, "输出格式：文件:行 → 问题。");
+            // 专属段绝不能混进通用段
+            assert!(!r.common.contains("输出格式"));
+            let full = r.subagent_instructions();
+            assert!(full.contains("保持只读。"));
+            assert!(full.contains("输出格式"));
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
     #[test]
     fn 无标题正文整段视为通用指令() {
-        let root = tmp_dir("plain");
-        write_role(&root, "helper.md", "---\nname: helper\ndescription: 帮手\n---\n随叫随到。");
-        let roles = collect(&root.to_string_lossy());
-        assert_eq!(roles[0].common, "随叫随到。");
-        assert_eq!(roles[0].subagent, "");
-        let _ = std::fs::remove_dir_all(&root);
+        with_empty_data_dir(|| {
+            let root = tmp_dir("plain");
+            write_role(&root, "helper.md", "---\nname: helper\ndescription: 帮手\n---\n随叫随到。");
+            let roles = collect(&root.to_string_lossy());
+            assert_eq!(roles[0].common, "随叫随到。");
+            assert_eq!(roles[0].subagent, "");
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
     #[test]
     fn 缺_frontmatter_时回退文件名与首行描述() {
-        let root = tmp_dir("nofm");
-        write_role(&root, "planner.md", "## 通用指令\n先规划再动手。");
-        let roles = collect(&root.to_string_lossy());
-        assert_eq!(roles[0].name, "planner");
-        assert_eq!(roles[0].common, "先规划再动手。");
-        let _ = std::fs::remove_dir_all(&root);
+        with_empty_data_dir(|| {
+            let root = tmp_dir("nofm");
+            write_role(&root, "planner.md", "## 通用指令\n先规划再动手。");
+            let roles = collect(&root.to_string_lossy());
+            assert_eq!(roles[0].name, "planner");
+            assert_eq!(roles[0].common, "先规划再动手。");
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
     #[test]
     fn 空角色被跳过且目录缺失不报错() {
-        let root = tmp_dir("empty");
-        write_role(&root, "a.md", "---\nname: a\ndescription: x\n---\n\n## 子代理专属指令\n\n");
-        assert!(collect(&root.to_string_lossy()).is_empty());
-        let missing = root.join("does-not-exist");
-        assert!(collect(&missing.to_string_lossy()).is_empty());
-        let _ = std::fs::remove_dir_all(&root);
+        with_empty_data_dir(|| {
+            let root = tmp_dir("empty");
+            write_role(&root, "a.md", "---\nname: a\ndescription: x\n---\n\n## 子代理专属指令\n\n");
+            assert!(collect(&root.to_string_lossy()).is_empty());
+            let missing = root.join("does-not-exist");
+            assert!(collect(&missing.to_string_lossy()).is_empty());
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
     #[test]
     fn 清单只含名称与描述不含专属正文() {
-        let root = tmp_dir("catalog");
-        write_role(
-            &root,
-            "r.md",
-            "---\nname: 审查员\ndescription: 找 bug\n---\n## 子代理专属指令\n秘密纪律XYZ。\n",
-        );
-        let roles = collect(&root.to_string_lossy());
-        let cat = render_catalog(&roles);
-        assert!(cat.contains("审查员"));
-        assert!(cat.contains("找 bug"));
-        assert!(!cat.contains("秘密纪律XYZ"), "角色清单泄漏了子代理专属指令正文");
-        let _ = std::fs::remove_dir_all(&root);
+        with_empty_data_dir(|| {
+            let root = tmp_dir("catalog");
+            write_role(
+                &root,
+                "r.md",
+                "---\nname: 审查员\ndescription: 找 bug\n---\n## 子代理专属指令\n秘密纪律XYZ。\n",
+            );
+            let roles = collect(&root.to_string_lossy());
+            let cat = render_catalog(&roles);
+            assert!(cat.contains("审查员"));
+            assert!(cat.contains("找 bug"));
+            assert!(!cat.contains("秘密纪律XYZ"), "角色清单泄漏了子代理专属指令正文");
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
     #[test]
@@ -492,71 +529,79 @@ mod tests {
 
     #[test]
     fn 角色标记可往返解析() {
-        let root = tmp_dir("mark");
-        write_role(
-            &root,
-            "r.md",
-            "---\nname: 审查员\ndescription: 找 bug\n---\n## 通用指令\n保持只读。\n",
-        );
-        let r = &collect(&root.to_string_lossy())[0];
+        with_empty_data_dir(|| {
+            let root = tmp_dir("mark");
+            write_role(
+                &root,
+                "r.md",
+                "---\nname: 审查员\ndescription: 找 bug\n---\n## 通用指令\n保持只读。\n",
+            );
+            let r = &collect(&root.to_string_lossy())[0];
 
-        let text = notice_text(Some(r));
-        assert!(text.starts_with(ROLE_MARK_PREFIX), "标记必须在正文最前");
-        let (name, fp) = parse_mark(&text).expect("应能解析标记");
-        assert_eq!(name, "审查员");
-        assert_eq!(fp, fingerprint(&r.common));
-        assert_eq!((name, fp), notice_mark(Some(r)));
-        // 正文含通用指令，且绝不含子代理专属段标题
-        assert!(text.contains("保持只读。"));
-        assert!(!text.contains(SUBAGENT_HEADING));
+            let text = notice_text(Some(r));
+            assert!(text.starts_with(ROLE_MARK_PREFIX), "标记必须在正文最前");
+            let (name, fp) = parse_mark(&text).expect("应能解析标记");
+            assert_eq!(name, "审查员");
+            assert_eq!(fp, fingerprint(&r.common));
+            assert_eq!((name, fp), notice_mark(Some(r)));
+            // 正文含通用指令，且绝不含子代理专属段标题
+            assert!(text.contains("保持只读。"));
+            assert!(!text.contains(SUBAGENT_HEADING));
 
-        // 默认身份的标记与解析
-        let d = notice_text(None);
-        assert_eq!(parse_mark(&d), Some(("*".to_string(), "-".to_string())));
-        // 非角色消息不误判
-        assert!(parse_mark("普通用户消息").is_none());
-        assert!(parse_mark("⟦role:缺管道符⟧").is_none());
-        let _ = std::fs::remove_dir_all(&root);
+            // 默认身份的标记与解析
+            let d = notice_text(None);
+            assert_eq!(parse_mark(&d), Some(("*".to_string(), "-".to_string())));
+            // 非角色消息不误判
+            assert!(parse_mark("普通用户消息").is_none());
+            assert!(parse_mark("⟦role:缺管道符⟧").is_none());
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
     #[test]
     fn 改角色文件使指纹变化() {
-        let root = tmp_dir("fpchange");
-        let cwd = root.to_string_lossy().into_owned();
-        write_role(&root, "r.md", "---\nname: R\ndescription: d\n---\n旧指令。");
-        let before = notice_mark(find(&cwd, "R").as_ref());
-        // 改写文件后重新解析 → 指纹必须变化（否则改动不会生效）
-        write_role(&root, "r.md", "---\nname: R\ndescription: d\n---\n新指令。");
-        let after = notice_mark(find(&cwd, "R").as_ref());
-        assert_ne!(before, after, "角色文件改动后指纹未变化，改动将无法生效");
-        let _ = std::fs::remove_dir_all(&root);
+        with_empty_data_dir(|| {
+            let root = tmp_dir("fpchange");
+            let cwd = root.to_string_lossy().into_owned();
+            write_role(&root, "r.md", "---\nname: R\ndescription: d\n---\n旧指令。");
+            let before = notice_mark(find(&cwd, "R").as_ref());
+            // 改写文件后重新解析 → 指纹必须变化（否则改动不会生效）
+            write_role(&root, "r.md", "---\nname: R\ndescription: d\n---\n新指令。");
+            let after = notice_mark(find(&cwd, "R").as_ref());
+            assert_ne!(before, after, "角色文件改动后指纹未变化，改动将无法生效");
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
     #[test]
     fn 无通用指令的角色也有明确正文() {
-        let root = tmp_dir("onlysub");
-        write_role(
-            &root,
-            "s.md",
-            "---\nname: S\ndescription: d\n---\n## 子代理专属指令\n仅子代理。\n",
-        );
-        let r = &collect(&root.to_string_lossy())[0];
-        let text = notice_text(Some(r));
-        assert!(parse_mark(&text).is_some());
-        assert!(!text.contains("仅子代理"), "专属指令正文泄漏到主 agent 消息");
-        assert!(text.contains("未定义通用指令"));
-        let _ = std::fs::remove_dir_all(&root);
+        with_empty_data_dir(|| {
+            let root = tmp_dir("onlysub");
+            write_role(
+                &root,
+                "s.md",
+                "---\nname: S\ndescription: d\n---\n## 子代理专属指令\n仅子代理。\n",
+            );
+            let r = &collect(&root.to_string_lossy())[0];
+            let text = notice_text(Some(r));
+            assert!(parse_mark(&text).is_some());
+            assert!(!text.contains("仅子代理"), "专属指令正文泄漏到主 agent 消息");
+            assert!(text.contains("未定义通用指令"));
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
     #[test]
     fn 按名称与文件名均能查到角色() {
-        let root = tmp_dir("find");
-        write_role(&root, "reviewer.md", "---\nname: 代码审查员\ndescription: d\n---\n通用。");
-        let cwd = root.to_string_lossy().into_owned();
-        assert!(find(&cwd, "代码审查员").is_some());
-        assert!(find(&cwd, "reviewer").is_some());
-        assert!(find(&cwd, "  reviewer  ").is_some());
-        assert!(find(&cwd, "不存在").is_none());
-        let _ = std::fs::remove_dir_all(&root);
+        with_empty_data_dir(|| {
+            let root = tmp_dir("find");
+            write_role(&root, "reviewer.md", "---\nname: 代码审查员\ndescription: d\n---\n通用。");
+            let cwd = root.to_string_lossy().into_owned();
+            assert!(find(&cwd, "代码审查员").is_some());
+            assert!(find(&cwd, "reviewer").is_some());
+            assert!(find(&cwd, "  reviewer  ").is_some());
+            assert!(find(&cwd, "不存在").is_none());
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 }

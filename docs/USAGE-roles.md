@@ -176,7 +176,11 @@ curl -X POST http://127.0.0.1:7610/api/chat \
 
 ### 5.3 子代理派发（spawn_subagent）
 
-主 agent 通过内置工具 `spawn_subagent` 派发子任务，可给子任务指定角色：
+主 agent 通过内置工具 `spawn_subagent` 派发子任务。子任务有两个正交字段：
+
+- `agent`：**子代理类型**（决定「哪种子代理」，见 `docs/USAGE-agents.md`）。缺省 `general`（通用子代理）；
+  `research` 为研究分析子代理；也可用 `.coder/agents/` 自定义类型。
+- `role`：**工作区角色**（决定「扮演谁」，见上文各节）。可选，缺省不叠加。
 
 ```json
 {
@@ -184,12 +188,14 @@ curl -X POST http://127.0.0.1:7610/api/chat \
     "name": "审查",
     "description": "审查改动找 bug",
     "task": "检查当前目录改动并输出审查意见",
+    "agent": "research",
     "role": "代码审查员"
   }]
 }
 ```
 
-子代理会以该角色**完整指令**（通用 + 专属）运行在独立会话中。
+子代理会以**类型系统指令 + 角色完整指令**（通用 + 专属）运行在独立会话中。
+`agent` 指定的类型不存在时回落内置 `general` 并记 warn 日志，任务不中断。
 
 ---
 

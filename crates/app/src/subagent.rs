@@ -152,15 +152,17 @@ pub struct SubagentRun {
 /// 单个子任务（工具入参 tasks 数组的一项）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubTask {
-    /// 子代理角色名（如「代码调研员」），也用于子会话标题
+    /// 子代理名称（用于子会话标题与结果标识）
     pub name: String,
     /// 一句话职责
     pub description: String,
     /// 完整任务描述（目标 / 验收标准 / 工作目录相对路径说明）
     pub task: String,
-    /// 可选：工作区已定义角色（`.coder/roles/`）的名字。
-    /// 指定后子代理会带上该角色的完整指令（通用 + **子代理专属**），
-    /// 而主 agent 上下文中只有角色的名称与描述。
+    /// 可选：子代理**类型**（子代理定义 registry 中的类型名，如 `general`/`research`/自定义）。
+    /// 指定后子代理会带上该类型的系统指令运行；留空默认 `general`（通用子代理）。
+    pub agent: Option<String>,
+    /// 可选：工作区已定义**角色**（`.coder/roles/`）的名字，进一步叠加角色扮演。
+    /// 与 `agent`（子代理类型）正交：`agent` 决定「哪种子代理」，`role` 决定「扮演谁」。
     pub role: Option<String>,
 }
 
@@ -354,7 +356,7 @@ pub fn tool_def() -> ToolSchema {
         r#type: "function".into(),
         function: serde_json::json!({
             "name": TOOL_NAME,
-            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 4），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。可为子任务指定工作区已定义的专属角色（role 字段），使其带上该角色的专属指令运行。",
+            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 4），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。可用 `agent` 字段选择子代理类型（见系统提示中的子代理类型清单，如 general/research 或自定义类型），用 `role` 字段叠加工作区角色。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -366,7 +368,7 @@ pub fn tool_def() -> ToolSchema {
                             "properties": {
                                 "name": {
                                     "type": "string",
-                                    "description": "子代理角色名，如「代码调研员」，将作为其子会话标题"
+                                    "description": "子任务名称（简短标识），将作为其子会话标题"
                                 },
                                 "description": {
                                     "type": "string",
@@ -376,9 +378,13 @@ pub fn tool_def() -> ToolSchema {
                                     "type": "string",
                                     "description": "完整任务描述：必须包含目标、验收标准、以及工作目录相对路径说明（子代理与主会话共享同一工作目录，引用文件请用相对路径）"
                                 },
+                                "agent": {
+                                    "type": "string",
+                                    "description": "可选：子代理类型名（见系统提示中的「可用子代理类型」清单，如 general 通用子代理、research 研究分析子代理，或 `.coder/agents/` 中自定义的类型）。留空默认 general。"
+                                },
                                 "role": {
                                     "type": "string",
-                                    "description": "可选：指定一个工作区已定义的子代理角色（见系统提示中的角色清单）。指定后该子代理会带上这个角色的专属指令运行；留空则按任务描述自行执行。"
+                                    "description": "可选：叠加一个工作区已定义的角色（见系统提示中的角色清单）。指定后该子代理会同时带上该角色的专属指令运行；留空则不叠加。"
                                 }
                             },
                             "required": ["name", "description", "task"]
@@ -418,16 +424,20 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
                 .to_string();
             Ok(s)
         };
+        let get_opt = |key: &str| -> Option<String> {
+            obj.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
         let name = get_str("name")?;
         let description = get_str("description")?;
         let task = get_str("task")?;
-        // 可选角色：留空/缺失 = 不指定，子代理按任务描述自行执行
-        let role = obj
-            .get("role")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        // 可选子代理类型：留空/缺失 = 默认 general
+        let agent = get_opt("agent");
+        // 可选角色：留空/缺失 = 不叠加角色
+        let role = get_opt("role");
         if name.is_empty() {
             anyhow::bail!("tasks[{i}].name 不能为空");
         }
@@ -437,7 +447,7 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
         if description.is_empty() {
             anyhow::bail!("tasks[{i}].description 不能为空");
         }
-        out.push(SubTask { name, description, task, role });
+        out.push(SubTask { name, description, task, agent, role });
     }
     Ok(out)
 }
@@ -531,16 +541,47 @@ async fn run_single(
     }).await;
 
     let sub_role = sub.role.clone();
+    // 子代理类型：解析 `.coder/agents/` 与内置定义，把该类型的系统指令置于任务前。
+    // 类型不存在时回落内置 general，并告警（不阻断执行）。
+    let agent_type = sub.agent.clone().unwrap_or_else(|| crate::agents::BUILTIN_GENERAL.to_string());
+    let agent_def = crate::agents::find(cwd, &agent_type).or_else(|| {
+        tracing::warn!(
+            "子代理类型不存在: {}（回落内置 general），已忽略: {}",
+            agent_type,
+            sub.name
+        );
+        crate::agents::find(cwd, crate::agents::BUILTIN_GENERAL)
+    });
+    // 组合子代理系统指令：类型指令 + （可选）工具白名单声明 + 角色专属指令由 runner 注入
+    let agent_prefix = agent_def
+        .as_ref()
+        .map(|a| {
+            let mut s = format!("# 子代理类型：{}\n\n{}", a.name, a.instructions.trim());
+            if !a.tools.is_empty() {
+                s.push_str(&format!(
+                    "\n\n（本类型建议优先使用工具：{}；未列出的工具仍可用，按需选择。）",
+                    a.tools.join(", ")
+                ));
+            }
+            s
+        })
+        .unwrap_or_default();
     let mut last_err = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
         // 重试时给子代理的任务追加失败原因，帮助其调整策略
-        let task_text = if attempt == 1 {
+        let task_body = if attempt == 1 {
             run.task.clone()
         } else {
             format!(
                 "{}\n\n(自动重试 第{attempt}次/共{MAX_ATTEMPTS}次，上次失败原因：{last_err})",
                 run.task
             )
+        };
+        // 最终 task = 子代理类型指令 + 分隔 + 任务正文
+        let task_text = if agent_prefix.is_empty() {
+            task_body
+        } else {
+            format!("{agent_prefix}\n\n---\n\n# 任务\n\n{task_body}")
         };
 
         run.attempts = attempt as u32;

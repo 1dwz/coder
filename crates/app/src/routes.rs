@@ -44,6 +44,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
         .route("/api/roles", get(list_roles))
+        .route("/api/agents", get(list_agents))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/api/dirs", get(list_dirs))
@@ -435,8 +436,50 @@ async fn list_roles(State(state): State<SharedState>, AxumQuery(q): AxumQuery<Ru
     .into_response()
 }
 
-async fn list_tools(State(state): State<SharedState>) -> Response {
-    let (builtin, mcp) = tokio::join!(
+/// 子代理类型清单：内置两类 + `.coder/agents/` 与全局自定义。
+/// 返回每类的 `name` / `description` / `when_to_use` / `tools` / `builtin`，
+/// **不返回指令正文**（正文只在子代理运行时注入）。
+async fn list_agents(State(state): State<SharedState>, AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
+    let cwd = if !q.cwd.trim().is_empty() {
+        q.cwd.trim().to_string()
+    } else if !q.session_id.trim().is_empty() {
+        match state.db.get_session(q.session_id.trim()) {
+            Ok(Some(s)) => s.cwd,
+            _ => {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"})))
+                    .into_response()
+            }
+        }
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "需要 cwd 或 session_id 参数"})),
+        )
+            .into_response();
+    };
+    let agents = crate::agents::collect(&cwd);
+    let items: Vec<serde_json::Value> = agents
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "name": a.name,
+                "description": a.description,
+                "when_to_use": a.when_to_use,
+                "tools": a.tools,
+                "builtin": a.builtin,
+                "source": a.source,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "dir": crate::agents::AGENTS_DIR,
+        "global_dir": crate::paths::agents_dir().to_string_lossy(),
+        "agents": items,
+    }))
+    .into_response()
+}
+
+async fn list_tools(State(state): State<SharedState>) -> Response {    let (builtin, mcp) = tokio::join!(
         async { state.tools.status() },
         async { state.mcp.tool_defs().await },
     );

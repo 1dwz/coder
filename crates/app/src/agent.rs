@@ -1466,12 +1466,10 @@ async fn load_llm_config(state: &AppState) -> Option<LlmConfig> {
     })
 }
 
-/// 「子代理协作」系统提示词段正文：说明 spawn_subagent 的用法与适用场景。
-const ROLE_HINT_SECTION: &str = r#"本工作区可通过 `.coder/roles/<角色名>.md` 定义**角色**：文件用 frontmatter 写 `name` 与 `description`，正文用 `## 通用指令` 与 `## 子代理专属指令` 两节区分——通用指令用于该角色自身（主 agent 被指定该角色时以一条 role 指令消息下发），子代理专属指令**只**在子代理运行该角色时注入。系统提示中若出现「可调用的子代理角色」清单，说明本工作区已定义角色，派发子任务时用 `role` 字段指定即可。"#;
-
+/// 「子代理协作」上下文段正文：说明 spawn_subagent 的用法与适用场景。
 const SUBAGENT_PROMPT_SECTION: &str = r#"你可以通过内置工具 spawn_subagent 把可并行的独立子任务派发给子代理执行。每个子代理拥有独立会话与全部工具，与主会话共享同一工作目录（引用文件请用相对路径）。
 
-调用方式：tasks 数组，每项包含 name（子代理角色名）、description（一句话职责）、task（完整任务描述：目标 / 验收标准 / 工作目录相对路径说明）。多个子任务并发执行（上限 4），单个任务失败自动重试（最多 3 次）。
+调用方式：tasks 数组，每项包含 name（子任务名称）、description（一句话职责）、task（完整任务描述：目标 / 验收标准 / 工作目录相对路径说明）。可选用 `agent` 指定子代理类型（见下方「可用子代理类型」清单，留空默认 general），用 `role` 叠加工作区角色。多个子任务并发执行（上限 4），单个任务失败自动重试（最多 3 次）。
 
 何时拆分子任务：相互不依赖、可并行的独立调研、代码探索、批量处理等；有依赖关系的步骤应留在主会话顺序执行。
 
@@ -1531,7 +1529,6 @@ pub async fn build_system_prompt(
     // - 主 agent（allow_subagents=true）：角色**绝不进 system**，改由 `inject_role_notice` 追加一条
     //   末尾 user 消息（见 `roles::notice_text`）。system 位于 KV cache 前缀最前端，其中任一字节
     //   变化即令整段前缀失效——实测切换角色时命中率掉到 0~3%；作为末尾 user 消息则可保持 98%。
-    let roles = crate::roles::collect(cwd);
     let builder = match active_role {
         Some(r) if !allow_subagents => builder.with_section(
             "当前角色",
@@ -1545,13 +1542,14 @@ pub async fn build_system_prompt(
     };
 
     let builder = if allow_subagents && crate::subagent::has_runner() {
-        // 子代理协作准则 + 可调用的角色清单（仅名称与描述）→ 上下文段
-        let catalog = crate::roles::render_catalog(&roles);
-        let body = if catalog.is_empty() {
-            // 尚未定义角色：告知机制存在，主 agent 可引导用户创建
-            format!("{SUBAGENT_PROMPT_SECTION}\n\n{ROLE_HINT_SECTION}")
-        } else {
+        // 子代理协作准则 + 可用子代理类型清单 + 可调用的角色清单（仅元数据）
+        let catalog = crate::agents::render_catalog(&crate::agents::collect(cwd));
+        let roles = crate::roles::render_catalog(&crate::roles::collect(cwd));
+        let body = if roles.is_empty() {
+            // 尚未定义角色：清单只含内置子代理类型
             format!("{SUBAGENT_PROMPT_SECTION}\n\n{catalog}")
+        } else {
+            format!("{SUBAGENT_PROMPT_SECTION}\n\n{catalog}\n\n{roles}")
         };
         builder.with_context_section("子代理协作", &body)
     } else {

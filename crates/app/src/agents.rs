@@ -1,0 +1,450 @@
+//! 子代理定义（Agent）：内置两类通用子代理 + 工作区/全局自定义。
+//!
+//! # 概念边界（与 `roles.rs` 的区别）
+//!
+//! | 维度 | `roles.rs`（角色） | 本模块（子代理定义） |
+//! |---|---|---|
+//! | 面向 | **主 agent 身份扮演**（用户切换） | **子代理类型**（`spawn_subagent` 选型） |
+//! | 载体 | `.coder/roles/<名>.md` + `<数据目录>/roles/` | **内置** + `.coder/agents/<名>.md` + `<数据目录>/agents/` |
+//! | 元数据 | `name` / `description` | `name` / `description` / `when_to_use` / `tools` |
+//! | 正文 | `## 通用指令` / `## 子代理专属指令` | 子代理系统指令（整段正文） |
+//!
+//! 子代理定义是「派发时选哪种子代理」的注册表：
+//! - **内置**（始终可用，无需文件）：
+//!   - `通用子代理`（`general`）：通用执行者，适合调研/探索/批量处理。
+//!   - `研究分析子代理`（`research`）：深度研究分析，只读、系统性、给证据链。
+//! - **自定义**：`.coder/agents/<名>.md`（工作区优先）与 `<数据目录>/agents/<名>.md`（全局兜底）。
+//!
+//! # 文件格式（元数据 / frontmatter）
+//!
+//! ```markdown
+//! ---
+//! name: 数据库迁移专员
+//! description: 负责 schema 迁移脚本的编写与验证
+//! when_to_use: 需要新增/修改表结构、写迁移脚本时
+//! tools: read_file, write_file, run_command   # 可选，逗号分隔；缺省=全部工具
+//! ---
+//! 你是数据库迁移专员……（整段正文即子代理系统指令）
+//! ```
+//!
+//! - `name`：缺省回退文件名（去 `.md`）。
+//! - `description`：一句话职责，注入主 agent 的可用子代理清单。
+//! - `when_to_use`：何时该选用本类型（可选，清单中一并展示，帮助模型选型）。
+//! - `tools`：可选工具白名单（逗号分隔工具名）；缺省/空 = 不限制。当前仅作为**提示**随
+//!   子代理系统指令注入（工具集仍由主进程提供），属声明式约定。
+//!
+//! # 容错
+//!
+//! 目录/文件缺失、frontmatter 缺失、编码错误一律跳过并 warn，绝不阻塞 agent 循环
+//! （与 `rules.rs` / `roles.rs` 同一策略）。正文截断 [`PER_AGENT_MAX_BYTES`]，
+//! 数量上限 [`MAX_AGENT_COUNT`]。**内置两种永远存在**，即便文件系统全空。
+
+use serde::Serialize;
+use std::path::Path;
+
+/// 工作区子代理定义目录（相对工作区根）
+pub const AGENTS_DIR: &str = ".coder/agents";
+/// 单条子代理正文截断字节（UTF-8 边界安全）
+pub const PER_AGENT_MAX_BYTES: usize = 32 * 1024;
+/// 子代理定义条数上限（含内置，防目录爆炸）
+pub const MAX_AGENT_COUNT: usize = 60;
+/// 清单中描述截断字符数
+pub const DESC_MAX_CHARS: usize = 200;
+
+/// 内置子代理类型标识（`spawn_subagent` 的 `agent` 字段值）。
+pub const BUILTIN_GENERAL: &str = "general";
+/// 内置研究分析子代理标识。
+pub const BUILTIN_RESEARCH: &str = "research";
+
+/// 一个子代理定义。
+#[derive(Debug, Clone, Serialize)]
+pub struct Agent {
+    /// 子代理类型标识（用于 `spawn_subagent` 的 `agent` 字段匹配；内置为 general/research）。
+    /// 自定义文件里取 frontmatter `name`（或其文件名回退）。
+    pub name: String,
+    /// 一句话职责（注入主 agent 的可用子代理清单）
+    pub description: String,
+    /// 何时选用（可选，清单中辅助模型选型）
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub when_to_use: String,
+    /// 可选工具白名单（缺省空 = 不限制）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// 子代理系统指令正文（内置为内建文案；自定义为文件正文）
+    pub instructions: String,
+    /// 是否内置（内置类型不来自文件，始终存在）
+    pub builtin: bool,
+    /// 来源（内置标记 / 文件绝对路径，便于排查）
+    pub source: String,
+}
+
+/// 内置「通用子代理」：通用执行者，适合调研/探索/批量处理。
+const GENERAL_INSTRUCTIONS: &str = "\
+你是「通用子代理」，一个独立执行单元。你拥有独立会话与完整工具集，与主会话共享同一工作目录。
+
+工作方式：
+1. 先复述任务目标与验收标准，列出计划步骤；
+2. 需要真实操作时直接调用工具（读写文件、执行命令），不要用文字描述代替执行；
+3. 能并行的独立操作在同一回合并行发起，减少往返；
+4. 完成后给出结论：做了什么、key 发现（附 文件:行 等可定位证据）、遗留问题；
+5. 只做任务范围内的事，不顺手重构无关代码；遇到范围外改动需求先停下说明。";
+
+/// 内置「研究分析子代理」：只读、系统性、给证据链。
+const RESEARCH_INSTRUCTIONS: &str = "\
+你是「研究分析子代理」，一个专司研究与分析的只读执行单元。你拥有独立会话与完整工具集，
+与主会话共享同一工作目录，但**以只读为主**——除非任务明确要求产出文件，否则不改动任何文件。
+
+研究纪律：
+1. 先界定问题范围与关键未知项，列出要查证的具体问题；
+2. 系统性检索：用搜索/读取工具遍历相关文件与符号，不凭记忆臆断；
+3. 每条结论必须可追溯：给出 文件:行 或命令输出等证据，区分「事实」与「推断」；
+4. 覆盖反例与边界：主动寻找与初步结论矛盾的信息，说明为何不采纳；
+5. 输出结构化报告：结论先行 → 证据链 → 存疑处 → 建议下一步；
+6. 不做笼统评价（如「代码质量不错」），只给可验证的具体项。";
+
+/// 两个内置子代理定义。
+pub fn builtins() -> Vec<Agent> {
+    vec![
+        Agent {
+            name: BUILTIN_GENERAL.into(),
+            description: "通用子代理：独立执行单元，适合代码调研、目录探索、批量处理等可并行独立任务".into(),
+            when_to_use: "任务独立可并行、无需特定领域纪律时（默认选型）".into(),
+            tools: Vec::new(),
+            instructions: GENERAL_INSTRUCTIONS.into(),
+            builtin: true,
+            source: "<builtin>".into(),
+        },
+        Agent {
+            name: BUILTIN_RESEARCH.into(),
+            description: "研究分析子代理：只读系统性调研，给出带证据链（文件:行）的分析报告".into(),
+            when_to_use: "需要深入调研/对比分析/根因定位，且要求结论有据可查时".into(),
+            tools: Vec::new(),
+            instructions: RESEARCH_INSTRUCTIONS.into(),
+            builtin: true,
+            source: "<builtin>".into(),
+        },
+    ]
+}
+
+/// 去掉 frontmatter，返回 `(name, description, when_to_use, tools, body)`。
+fn parse_frontmatter(text: &str) -> (String, String, String, Vec<String>, &str) {
+    let mut name = String::new();
+    let mut desc = String::new();
+    let mut when = String::new();
+    let mut tools: Vec<String> = Vec::new();
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("---") {
+        return (name, desc, when, tools, text);
+    }
+    let after_open = &trimmed[3..];
+    let after_open = after_open.strip_prefix('\r').unwrap_or(after_open);
+    let after_open = after_open.strip_prefix('\n').unwrap_or(after_open);
+    let end = after_open.find("\n---").map(|i| i + 1);
+    let (fm, body) = match end {
+        Some(i) => (&after_open[..i], &after_open[i + 4..]),
+        None => (after_open, ""),
+    };
+    let clean = |v: &str| v.trim().trim_matches('"').trim_matches('\'').to_string();
+    for line in fm.lines() {
+        let t = line.trim();
+        if let Some(v) = t.strip_prefix("name:") {
+            name = clean(v);
+        } else if let Some(v) = t.strip_prefix("description:") {
+            desc = clean(v);
+        } else if let Some(v) = t.strip_prefix("when_to_use:") {
+            when = clean(v);
+        } else if let Some(v) = t.strip_prefix("tools:") {
+            let v = v.trim().trim_matches('[').trim_matches(']');
+            tools = v
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+    (name, desc, when, tools, body)
+}
+
+/// 截断到字节上限（UTF-8 边界安全）并标注。
+fn truncate_bytes(s: &str, limit: usize) -> String {
+    if s.len() <= limit {
+        return s.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n…（子代理指令过长，已截断）", &s[..end])
+}
+
+/// 解析单个子代理定义文件。文件名用于回退类型名。
+fn read_agent(path: &Path, file_name: &str) -> Option<Agent> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!("子代理定义读取失败，已跳过: {} ({e})", path.display());
+            return None;
+        }
+    };
+    let (fm_name, fm_desc, when, tools, body) = parse_frontmatter(&text);
+    let fallback = Path::new(file_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.to_string());
+    let name = if fm_name.trim().is_empty() { fallback } else { fm_name.trim().to_string() };
+    let instructions = truncate_bytes(body.trim(), PER_AGENT_MAX_BYTES);
+    if instructions.is_empty() {
+        tracing::warn!("子代理定义 {} 无指令正文，已跳过: {}", name, path.display());
+        return None;
+    }
+    // 描述缺省：取正文首个非标题行
+    let description = if fm_desc.trim().is_empty() {
+        body.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("---"))
+            .unwrap_or("")
+            .chars()
+            .take(DESC_MAX_CHARS)
+            .collect()
+    } else {
+        fm_desc.trim().chars().take(DESC_MAX_CHARS).collect()
+    };
+    Some(Agent {
+        name,
+        description,
+        when_to_use: when.trim().chars().take(DESC_MAX_CHARS).collect(),
+        tools,
+        instructions,
+        builtin: false,
+        source: path.to_string_lossy().into_owned(),
+    })
+}
+
+/// 扫描单个目录，把解析成功的定义追加到 `out`（与已有同名去重，先扫者优先）。
+fn scan_dir(dir: &Path, label: &str, out: &mut Vec<Agent>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return; // 目录不存在 = 无自定义定义，正常
+    };
+    let mut files: Vec<std::path::PathBuf> = rd
+        .flatten()
+        .filter(|e| {
+            let Ok(meta) = e.metadata() else { return false };
+            if !meta.is_file() {
+                return false;
+            }
+            let n = e.file_name().to_string_lossy().into_owned();
+            !n.starts_with('.') && n.to_ascii_lowercase().ends_with(".md")
+        })
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    for p in files {
+        if out.len() >= MAX_AGENT_COUNT {
+            tracing::warn!("子代理定义数达到上限 {MAX_AGENT_COUNT}，忽略 {label} 中剩余文件");
+            break;
+        }
+        let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        if let Some(agent) = read_agent(&p, &fname) {
+            if out.iter().any(|a| a.name.eq_ignore_ascii_case(&agent.name)) {
+                tracing::warn!("子代理类型名重复，已忽略后者: {} ({})", agent.name, agent.source);
+                continue;
+            }
+            out.push(agent);
+        }
+    }
+}
+
+/// 收集全部子代理定义：内置两类（最前，不可被覆盖）+ 工作区自定义 + 全局自定义。
+///
+/// 顺序即清单展示顺序：内置在前（默认选型），自定义按名称排序追加。
+/// 同名以先出现者为准（内置 > 工作区 > 全局），避免自定义覆盖内置类型语义。
+pub fn collect(cwd: &str) -> Vec<Agent> {
+    let mut out: Vec<Agent> = builtins();
+    // 工作区自定义（优先于全局）
+    let ws_dir = Path::new(cwd).join(AGENTS_DIR);
+    scan_dir(&ws_dir, AGENTS_DIR, &mut out);
+    let ws_count = out.len();
+    // 全局自定义（默认 <数据目录>/agents）
+    let global_dir = crate::paths::agents_dir();
+    scan_dir(&global_dir, &global_dir.to_string_lossy(), &mut out);
+    let global_count = out.len();
+
+    // 内置保持最前且固定顺序；自定义部分按名称排序
+    let builtin_n = builtins().len();
+    out[builtin_n..].sort_by(|a, b| a.name.cmp(&b.name));
+    if out.len() > builtin_n {
+        tracing::info!(
+            "已载入 {} 个子代理定义（内置 {} + 工作区 {} + 全局 {}）",
+            out.len(),
+            builtin_n,
+            ws_count.saturating_sub(builtin_n),
+            global_count.saturating_sub(ws_count)
+        );
+    }
+    out
+}
+
+/// 按类型名查子代理定义（忽略大小写与首尾空白）。
+pub fn find(cwd: &str, name: &str) -> Option<Agent> {
+    let want = name.trim();
+    if want.is_empty() {
+        return None;
+    }
+    collect(cwd)
+        .into_iter()
+        .find(|a| a.name.eq_ignore_ascii_case(want) || a.name == want)
+}
+
+/// 渲染「可用子代理类型」清单（名称 + 描述 + 何时用）——注入主 agent 上下文，
+/// 帮助其决定 `spawn_subagent` 的 `agent` 选型。**只含元数据，不含指令正文**。
+pub fn render_catalog(agents: &[Agent]) -> String {
+    if agents.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "以下是本工作区可用的子代理类型。调用 `spawn_subagent` 时用 `agent` 字段指定类型，\n\
+         该类型会带着自己的系统指令运行（这些指令不在你的上下文中）。留空 `agent` 则默认使用\n\
+         `general`（通用子代理）。选择最贴合任务职责的类型；`research` 适合需要证据链的深度调研。\n\n",
+    );
+    for a in agents {
+        let builtin_tag = if a.builtin { "（内置）" } else { "" };
+        out.push_str(&format!("- {}：{}{}", a.name, a.description, builtin_tag));
+        if !a.when_to_use.is_empty() {
+            out.push_str(&format!("｜何时用：{}", a.when_to_use));
+        }
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 测试隔离：`collect` 会扫描全局子代理目录（`<数据目录>/agents`）。真实机器上若有全局
+    /// 自定义定义会污染断言。故测试统一把 `CODER_DATA_DIR` 指向空临时目录；环境变量全局共享，
+    /// 复用 `paths::ENV_LOCK` 与其他模块串行化。
+    fn with_empty_data_dir<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = crate::paths::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("CODER_DATA_DIR").ok();
+        let empty =
+            std::env::temp_dir().join(format!("coder-agents-empty-data-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&empty);
+        std::env::set_var("CODER_DATA_DIR", &empty);
+        let out = f();
+        match prev {
+            Some(v) => std::env::set_var("CODER_DATA_DIR", v),
+            None => std::env::remove_var("CODER_DATA_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&empty);
+        out
+    }
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("coder-agents-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(AGENTS_DIR)).unwrap();
+        d
+    }
+
+    fn write_agent(root: &Path, file: &str, content: &str) {
+        std::fs::write(root.join(AGENTS_DIR).join(file), content).unwrap();
+    }
+
+    #[test]
+    fn 内置两类始终存在() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("builtin");
+            let agents = collect(&root.to_string_lossy());
+            assert_eq!(agents.len(), 2);
+            assert_eq!(agents[0].name, BUILTIN_GENERAL);
+            assert_eq!(agents[1].name, BUILTIN_RESEARCH);
+            assert!(agents.iter().all(|a| a.builtin));
+            assert!(agents[1].instructions.contains("证据"));
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn 自定义定义解析元数据并追加在内置之后() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("custom");
+            write_agent(
+                &root,
+                "db.md",
+                "---\nname: 数据库迁移专员\ndescription: 写迁移脚本\nwhen_to_use: 改表结构时\ntools: read_file, run_command\n---\n你是数据库迁移专员。",
+            );
+            let agents = collect(&root.to_string_lossy());
+            assert_eq!(agents.len(), 3);
+            let a = &agents[2];
+            assert_eq!(a.name, "数据库迁移专员");
+            assert_eq!(a.description, "写迁移脚本");
+            assert_eq!(a.when_to_use, "改表结构时");
+            assert_eq!(a.tools, vec!["read_file", "run_command"]);
+            assert!(a.instructions.contains("数据库迁移专员"));
+            assert!(!a.builtin);
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn 缺_frontmatter_回退文件名与首行描述() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("nofm");
+            write_agent(&root, "helper.md", "你是助手，随叫随到。");
+            let agents = collect(&root.to_string_lossy());
+            let a = &agents[2];
+            assert_eq!(a.name, "helper");
+            assert!(a.description.contains("随叫随到"));
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn 空定义被跳过且目录缺失不报错() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("empty");
+            write_agent(&root, "a.md", "---\nname: a\ndescription: x\n---\n\n");
+            let agents = collect(&root.to_string_lossy());
+            assert_eq!(agents.len(), 2, "空正文定义应被跳过，只剩内置两类");
+            let missing = root.join("does-not-exist");
+            assert_eq!(collect(&missing.to_string_lossy()).len(), 2);
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn 同名自定义不覆盖内置() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("dup");
+            write_agent(&root, "x.md", "---\nname: general\ndescription: 冒牌\n---\n正文。");
+            let agents = collect(&root.to_string_lossy());
+            // 内置 general 保持不变（先扫者优先），冒牌被忽略
+            assert_eq!(
+                agents.iter().filter(|a| a.name.eq_ignore_ascii_case("general")).count(),
+                1
+            );
+            assert!(agents[0].builtin);
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    #[test]
+    fn 清单只含元数据不含正文() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("catalog");
+            write_agent(
+                &root,
+                "r.md",
+                "---\nname: 分析员\ndescription: 深度分析\nwhen_to_use: 需要根因时\n---\n秘密纪律XYZ。",
+            );
+            let cat = render_catalog(&collect(&root.to_string_lossy()));
+            assert!(cat.contains(BUILTIN_GENERAL));
+            assert!(cat.contains(BUILTIN_RESEARCH));
+            assert!(cat.contains("分析员"));
+            assert!(cat.contains("需要根因时"));
+            assert!(!cat.contains("秘密纪律XYZ"), "子代理清单泄漏了指令正文");
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+}

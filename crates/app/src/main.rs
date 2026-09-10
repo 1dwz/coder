@@ -12,6 +12,7 @@
 //! 工具为内置（文件 + 命令执行直接编译进主程序）。
 
 mod agent;
+mod agents;
 mod autopilot;
 mod context;
 mod db;

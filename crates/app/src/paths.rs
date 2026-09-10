@@ -23,6 +23,7 @@
 //! 数据目录不存在时由调用方（`Db::open`）按需创建；本模块只做路径解析，不落盘。
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// 应用名（配置目录末段）。
 pub const APP_DIR_NAME: &str = "coder";
@@ -93,12 +94,30 @@ pub fn roles_dir() -> PathBuf {
     data_dir().join("roles")
 }
 
+/// 全局角色目录的**单数历史别名**（`<数据目录>/role`）。
+///
+/// 早期文档/用户习惯写作 `role`（单数），此处保留兼容：角色扫描时两个目录都读，
+/// 同名以 `roles` 优先。不存在则被忽略，不影响主流程。
+pub fn roles_dir_alias() -> PathBuf {
+    data_dir().join("role")
+}
+
+/// 全局子代理定义目录（`<数据目录>/agents`）。
+pub fn agents_dir() -> PathBuf {
+    data_dir().join("agents")
+}
+
+/// 环境变量在进程内是全局共享的，测试默认并行会互相踩踏（set/remove 竞态）。
+/// 用互斥锁把改动 `CODER_DATA_DIR` 的测试串行化；`roles`/`agents` 测试模块共用此锁。
+pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn env_override_wins() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 环境变量显式指定时，必须原样返回（不受平台默认影响）
         std::env::set_var("CODER_DATA_DIR", r"D:\tmp\coder-data-test");
         assert_eq!(data_dir(), PathBuf::from(r"D:\tmp\coder-data-test"));
@@ -109,6 +128,7 @@ mod tests {
 
     #[test]
     fn blank_env_falls_back_to_platform_default() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("CODER_DATA_DIR", "   ");
         let d = data_dir();
         assert_eq!(d.file_name().and_then(|s| s.to_str()), Some(APP_DIR_NAME));

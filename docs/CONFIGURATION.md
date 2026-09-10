@@ -204,6 +204,12 @@ CLI 模式跳过 HTTP 服务启动，同步等待任务执行到终态：
 
 主 agent 通过内置工具 `spawn_subagent` 把**可并行的独立子任务**派发给独立子代理执行：每个子代理拥有独立子会话（标题为 `[子代理] {name}`）与全部工具集，与主会话共享同一工作目录，执行结果以 JSON 回填主会话，全程无人值守。
 
+子任务有两个正交字段：`agent`（**子代理类型**，决定「哪种子代理」）与 `role`（**角色**，决定「扮演谁」）。
+类型注册表见 `crates/app/src/agents.rs`：内置 `general`（通用子代理）与 `research`（研究分析子代理，只读+证据链），
+并支持 `.coder/agents/<类型名>.md`（工作区优先）与 `<数据目录>/agents/`（全局）自定义。文件用 frontmatter
+元数据 `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令。类型不存在时回落 `general` 并记 warn。
+清单 API：`GET /api/agents?cwd=|session_id=`。详见 `docs/USAGE-agents.md`。
+
 ### 4.1 设计说明
 
 | 项 | 值 | 说明 |
@@ -389,6 +395,8 @@ curl "http://127.0.0.1:7610/api/tools"
 <数据目录>/mcp.json     MCP server 配置
 <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
 <数据目录>/roles/       全局角色目录（每个角色一个 <角色名>.md）
+<数据目录>/role/        全局角色的单数别名目录（兼容旧习惯，优先级低于 roles/）
+<数据目录>/agents/      全局子代理类型（每个类型一个 <类型名>.md）
 <数据目录>/autopilot/   无人值守结果落盘
 ```
 

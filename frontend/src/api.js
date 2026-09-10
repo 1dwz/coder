@@ -42,6 +42,9 @@ export const removeBookmark = (path) => api('/api/bookmarks/remove', { method: '
 export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd || '')}`)
 export const getRoles = (sessionId) =>
   api(`/api/roles?session_id=${encodeURIComponent(sessionId || '')}`)
+// 子代理类型清单（内置 general/research + .coder/agents/ 自定义）；返回元数据，无指令正文
+export const getAgents = (sessionId) =>
+  api(`/api/agents?session_id=${encodeURIComponent(sessionId || '')}`)
 export const getSessionTokens = (id) => api(`/api/sessions/${id}/tokens`)
 
 // MCP server 管理（设置页 MCP 分区）

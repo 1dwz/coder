@@ -4,7 +4,7 @@ import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import DOMPurify from 'dompurify'
 import {
-  getSessions, getMessages, createSession, deleteSession, getRoles,
+  getSessions, getMessages, createSession, deleteSession, getRoles, getAgents,
   getSettings, putSettings, getTools, getSkills, getFiles,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
@@ -617,6 +617,7 @@ export default function App() {
   const [dirPicker, setDirPicker] = useState(null)        // { path, dirs, files, parent, is_root, base, drives, bookmarks, loading, error }
   const [expandedModels, setExpandedModels] = useState({})  // 设置页：各模型卡展开状态（默认仅当前模型展开）
   const [wsRules, setWsRules] = useState([])                // 工具弹窗：当前工作区规则列表
+  const [wsAgents, setWsAgents] = useState([])              // 工具弹窗：当前工作区可用子代理类型
   const [error, setError] = useState('')
   const [sessionTokens, setSessionTokens] = useState({
     prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0,
@@ -1268,13 +1269,18 @@ export default function App() {
     setShowSettings(true)
   }
 
-  // 工具/技能弹窗顺带加载当前工作区的项目规则（AGENTS.md + .coder/rules/）
+  // 工具/技能弹窗顺带加载当前工作区的项目规则（AGENTS.md + .coder/rules/）与可用子代理类型
   function openTools() {
     setShowTools(true)
     if (current?.cwd) {
       getRules(current.cwd).then((r) => setWsRules(r.rules || [])).catch(() => setWsRules([]))
     } else {
       setWsRules([])
+    }
+    if (current?.id) {
+      getAgents(current.id).then((r) => setWsAgents(r.agents || [])).catch(() => setWsAgents([]))
+    } else {
+      setWsAgents([])
     }
   }
 
@@ -1908,6 +1914,29 @@ export default function App() {
                   <span className="dot ok" /><b>{s.name}</b>
                 </div>
                 <div className="skill-desc">{s.description || '（无描述）'}</div>
+              </div>
+            ))}
+
+            <h3 style={{ marginTop: 18 }}>子代理类型（{wsAgents.length}）</h3>
+            <p className="hint" style={{ marginTop: 4 }}>
+              主 agent 用 <code>spawn_subagent</code> 派发子任务时的可选类型：内置 <code>general</code>
+              （通用）与 <code>research</code>（研究分析），或工作区 <code>.coder/agents/*.md</code> / 全局
+              <code>%APPDATA%\coder\agents\*.md</code> 自定义。文件用 frontmatter 写
+              <code>name</code>/<code>description</code>/<code>when_to_use</code>/<code>tools</code>，正文即子代理系统指令。
+            </p>
+            {!current && <p className="hint">打开一个任务会话后可查看该工作区的子代理类型。</p>}
+            {wsAgents.map((a) => (
+              <div key={a.name} className="tool-card">
+                <div className="tool-head">
+                  <span className="dot ok" />
+                  {a.builtin && <span className="hint" style={{ marginRight: 6 }}>内置</span>}
+                  <b><code>{a.name}</code></b>
+                </div>
+                <div className="skill-desc">{a.description || '（无描述）'}</div>
+                {a.when_to_use && <div className="skill-desc dim-text">何时用：{a.when_to_use}</div>}
+                {Array.isArray(a.tools) && a.tools.length > 0 && (
+                  <div className="skill-desc">工具：<code>{a.tools.join(', ')}</code></div>
+                )}
               </div>
             ))}
 

@@ -17,6 +17,7 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 
 ## 关键路径
 - `crates/app/src/roles.rs`：多角色指令扮演（`.coder/roles/<name>.md` 的通用指令 / 子代理专属指令；注入边界以 allow_subagents 为判据，主 agent 走末尾 user 消息 + `⟦role:名|指纹⟧` 标记，子代理走 system）
+- `crates/app/src/agents.rs`：**子代理类型注册表**（内置 `general` 通用 / `research` 研究分析 + `.coder/agents/<类型名>.md` 与全局 `<数据目录>/agents/`；frontmatter 元数据 `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令；`render_catalog` 注入主 agent）
 - `crates/app/src/tools/`：内置文件与 shell 工具；`edit.rs` 提供增强编辑能力（批量/多文件/模糊匹配/occurrence/原子预览/编码与行尾保留）
 - `crates/app/src/agent.rs`：Agent 循环与工具分发（run_chat/run_subagent + resume；ChatEvent 含 Cancelled/SubagentStart|Done）
 - `crates/app/src/mcp.rs`：MCP 客户端管理器（连接/工具拉取/调用转发/状态/启停，工具全名 `<server>__<tool>`）
@@ -27,6 +28,7 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 - `frontend/src/`：React 前端（api.js 基于 EventSource 订阅 run 事件；输入框模型切换器、子代理执行窗口、设置页 MCP/模型/通用分区、网页文件夹选择器）
 - `.pi/memory/`：Agent 私有项目事实与会话快照（不提交）
 - `.coder/roles/<角色名>.md`：角色定义（frontmatter name/description + `## 通用指令` / `## 子代理专属指令`）
+- `.coder/agents/<类型名>.md`：子代理类型定义（frontmatter `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令）
 
 ## 约定
 - 会话 cwd 是文件和命令工具的执行隔离目录。
@@ -52,6 +54,15 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
   由此自愈——**改角色文件立即生效**（指纹变）、**压缩折叠后自动重注最新定义**（标记不可见即重解析磁盘）。
 - system 提示词**不含任何时间戳**（分钟级时间戳会让命中率跨分钟掉到 0%），已加测试锁定「同输入逐字节相同」。
 - 前端 `RoleNoticeCard`（`parseRoleNotice` 正则提取标记）渲染为「角色指令」卡片，标记不显示为原始文本。
+
+## 子代理类型（2026-09-10）
+- 类型定义于 `crates/app/src/agents.rs`：**内置两类** `general`（通用子代理）/ `research`（研究分析子代理，只读+证据链）；
+  **自定义** `.coder/agents/<类型名>.md`（工作区优先）与 `<数据目录>/agents/`（全局）。
+- 文件用 **frontmatter 元数据**：`name`（缺省回退文件名）/ `description` / `when_to_use` / `tools`（可选白名单）；正文即类型系统指令。
+- `spawn_subagent` 的 `agent` 字段选类型（缺省 general），与 `role`（角色）正交；类型不存在回落 general 并 warn。
+- 系统提示注入「可用子代理类型」清单（仅元数据）；类型指令正文只在子代理运行时置于其任务前。
+- 清单 API `GET /api/agents?cwd=|session_id=`（只返回元数据）。
+- 全局角色目录兼容单数别名 `<数据目录>/role/`（`paths::roles_dir_alias`，优先级低于 `roles/`）。
 
 - 详细项目事实见 `.pi/memory/facts.md`。
 
