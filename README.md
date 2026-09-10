@@ -30,7 +30,32 @@ cargo build --release --workspace
 cd frontend; npm install; npm run build
 ```
 
-启动后访问 http://127.0.0.1:7610 。数据目录为全局 `%APPDATA%\coder`（data.db / mcp.json / skills / roles）。
+启动后访问 http://127.0.0.1:7610 。
+
+## 配置与数据目录
+
+配置与数据分两处：
+
+**1. 全局数据目录**（默认 `%APPDATA%\coder`，即 `C:\Users\<用户名>\AppData\Roaming\coder`）：
+
+```text
+%APPDATA%\coder\data.db      SQLite（会话 / 消息 / 任务 / 设置）
+%APPDATA%\coder\mcp.json     MCP server 配置
+%APPDATA%\coder\skills\      技能目录（每技能一个子目录，含 SKILL.md）
+%APPDATA%\coder\roles\       全局角色（每个角色一个 .md）
+%APPDATA%\coder\autopilot\   无人值守产物
+```
+
+可用环境变量 `CODER_DATA_DIR` 覆盖为任意目录（测试 / 多实例隔离）。类 Unix 平台默认为 `$XDG_DATA_HOME/coder`（未设置则 `~/.local/share/coder`）。
+
+**2. 项目级配置** `<工作区>/.coder/`：
+
+```text
+<工作区>/.coder/roles/<角色名>.md   项目级角色（优先于全局 roles）
+<工作区>/.coder/rules/             项目级规则
+```
+
+项目级角色与全局角色同名时以项目级为准；本项目自身的 `.coder/` 不纳入版本控制（见 `.gitignore`）。
 
 ## 开发命令
 
