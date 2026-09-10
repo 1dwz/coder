@@ -262,9 +262,9 @@ pub async fn recover_stale(state: SharedState) {
 // 结果落盘
 // ---------------------------------------------------------------------------
 
-/// 数据目录：env CODER_DATA_DIR，默认 "data"（与 main.rs 保持一致）。
+/// 数据目录：复用全局 paths::data_dir（env CODER_DATA_DIR 优先，默认 %APPDATA%\coder）。
 fn data_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap_or_else(|_| "data".into()))
+    crate::paths::data_dir()
 }
 
 /// done 时把结果写到 <data>/autopilot/<task_id>.json，便于外部脚本轮询消费。

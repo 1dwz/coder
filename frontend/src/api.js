@@ -18,7 +18,12 @@ export async function api(path, opts) {
 }
 
 export const getSessions = () => api('/api/sessions')
-export const getMessages = (id) => api(`/api/sessions/${id}/messages`)
+export const getMessages = (id, options = {}) => {
+  const params = new URLSearchParams()
+  if (options.includeSuperseded) params.set('include_superseded', 'true')
+  const query = params.toString()
+  return api(`/api/sessions/${id}/messages${query ? `?${query}` : ''}`)
+}
 export const createSession = (cwd) => api('/api/session', { method: 'POST', body: JSON.stringify({ cwd }) })
 export const deleteSession = (id) => api(`/api/sessions/${id}`, { method: 'DELETE' })
 export const getSettings = () => api('/api/settings')
@@ -35,6 +40,8 @@ export const listDirs = (path) => api(`/api/dirs?path=${encodeURIComponent(path 
 export const addBookmark = (path, name) => api('/api/bookmarks', { method: 'POST', body: JSON.stringify({ path, name: name || '' }) })
 export const removeBookmark = (path) => api('/api/bookmarks/remove', { method: 'POST', body: JSON.stringify({ path }) })
 export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd || '')}`)
+export const getRoles = (sessionId) =>
+  api(`/api/roles?session_id=${encodeURIComponent(sessionId || '')}`)
 export const getSessionTokens = (id) => api(`/api/sessions/${id}/tokens`)
 
 // MCP server 管理（设置页 MCP 分区）
@@ -50,8 +57,11 @@ export const mcpSetEnabled = (name, enabled) =>
  * - GET  /api/runs/:id/events 为唯一事件订阅口（SSE，先重放 DB 后实时）
  * - F5 刷新 / 切换会话 / 断网均不影响后台任务；回来重新订阅即恢复
  */
-export const startChat = (sessionId, content) =>
-  api('/api/chat', { method: 'POST', body: JSON.stringify({ session_id: sessionId, content }) })
+export const startChat = (sessionId, content, role) =>
+  api('/api/chat', {
+    method: 'POST',
+    body: JSON.stringify({ session_id: sessionId, content, role: role || null }),
+  })
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
 
@@ -66,8 +76,9 @@ export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: '
  * @param {() => void} [onEnd] 终态收尾（复位 busy/刷新侧栏）
  * @returns {EventSource} 调用方负责 close 的订阅句柄
  */
-export function subscribeRun(runId, onEvent, onEnd) {
-  const es = new EventSource(`/api/runs/${runId}/events?since=0`)
+export function subscribeRun(runId, onEvent, onEnd, options = {}) {
+  const since = Number.isFinite(options.since) ? options.since : 0
+  const es = new EventSource(`/api/runs/${runId}/events?since=${since}`)
   let ended = false
   // 事件必须按到达顺序串行处理（打字机队列排空等语义依赖顺序），用 promise 链模拟背压
   let chain = Promise.resolve()

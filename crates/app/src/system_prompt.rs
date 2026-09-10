@@ -3,39 +3,40 @@
 //! 设计参考 pi（earendil-works/pi）`packages/coding-agent/src/core/system-prompt.ts`
 //! 的分段组装思想，核心要点：
 //!
-//! - **分段组装**：提示词由固定顺序的多个分段（`## 标题` + 正文）线性拼接而成；
-//!   每段标题稳定，便于模型定位，也便于后续段落扩展与测试。
-//! - **空段自动跳过**：某能力不存在（如工具清单、技能清单为空）时，
-//!   对应分段整体省略，不留下空标题（pi 的「能力依赖检查」思想：
-//!   段的内容依赖该能力是否存在，避免注入无法执行的指令）。
-//! - **动态上下文注入**：工作目录（Windows 反斜杠归一为 `/` 展示）、
-//!   当前日期时间（`chrono::Local`）、操作系统/架构信息，
-//!   以及调用方可选注入的额外环境说明。
-//! - **去重**：工具/技能按名称去重（保留首个），准则条目去重，避免重复指令。
-//! - **可扩展**：支持 `with_section` / `push_section` 追加自定义分段
-//!   （对应 pi 的 `appendSystemPrompt` 追加段思想）。
+//! - **两层构建**：
+//!   - [`SystemPromptBuilder::build_system`]：**system 段**——身份、环境、工作准则、
+//!     行为约束，**逐字节稳定**（KV cache 前缀最前端，任何字节变化即整段失效）。
+//!   - [`SystemPromptBuilder::build_context`]：**上下文段**——可用技能、项目规则、
+//!     子代理协作等随工作区变化的内容，作为**首轮 user 消息**注入（首轮之后进入历史、
+//!     不再重复注入）。空则返回空串，调用方不发该消息。
+//! - **工具不进 system 文字**：模型通过请求的 `tools` 字段（function call schema）
+//!   原生获知工具名称/参数/描述，system 内不重复罗列（冗余文字稀释指令且击穿缓存前缀）；
+//!   跨工具的行为引导集中在「工作准则」段（静态）。
+//! - **空段自动跳过**：某能力不存在（如技能清单为空）时对应分段整体省略。
+//! - **动态上下文**：工作目录（反斜杠归一为 `/`）、操作系统/架构
+//!   （**不注入时间**：随请求变化的内容会击穿 KV cache 前缀复用）。
+//! - **可扩展**：`with_section`/`push_section`（系统段）与
+//!   `with_context_section`/`push_context_section`（上下文段）。
 //!
-//! 模块自包含、低耦合：不依赖 `AppState` / `Db`，所有输入以参数传入，
-//! 可脱离数据库独立单元测试。
+//! 模块自包含、低耦合：不依赖 `AppState` / `Db`，所有输入以参数传入，可独立单测。
 //!
 //! # 用法（伪代码）
 //!
 //! ```text
-//! let prompt = SystemPromptBuilder::new("D:\\work\\proj")
-//!     .with_tools(vec![("read_file", "读取文件内容"), ("bash", "执行命令")])
+//! let b = SystemPromptBuilder::new("D:\\work\\proj")
 //!     .with_skills(vec![("git-commit", "规范化提交")])
 //!     .with_environment("项目使用 pnpm 作为包管理器")
-//!     .with_custom_instructions(db.get_setting("system_prompt"))
-//!     .build();
+//!     .with_custom_instructions(db.get_setting("system_prompt"));
+//! let system = b.build_system();     // → 请求的 system 消息
+//! let context = b.build_context();   // → 首轮 user 消息（空则不发）
 //! ```
 //!
-//! 分段顺序（固定，空段跳过）：
-//! `## 身份与目标` → `## 运行环境` → `## 可用工具` → `## 工具使用准则`
-//! → `## 可用技能` → `## 输出与行为约束` → `## 自定义指令` → 追加自定义段。
+//! system 段顺序（固定，空段跳过）：
+//! `## 身份与目标` → `## 运行环境` → `## 工作准则` → `## 输出与行为约束`
+//! → `## 自定义指令` → 追加系统段。
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Local};
 
 /// 单个提示词分段：稳定标题 + 正文。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,29 +62,31 @@ impl Section {
     }
 }
 
-/// 结构化系统提示词构建器。
+/// 系统提示词构建器。
 ///
-/// 通过 `new` 创建，链式调用 `with_*` / `push_section` 注入内容，
-/// 最后 `build` 产出最终提示词字符串。
-/// 同一输入（含注入的时间戳）多次 `build` 输出确定。
+/// 分两层：
+/// - [`build_system`]：**system 段**——身份、环境、工作准则，逐字节稳定（KV cache 前缀）。
+///   不含工具清单、技能、项目规则等动态内容。
+/// - [`build_context`]：**上下文段**（作为**首轮 user 消息**注入）——可用技能、项目规则、
+///   子代理协作等随工作区变化的内容。空段自动跳过；全部为空时返回空串（调用方不发该消息）。
+///
+/// 工具清单不在此注入文字描述：模型通过请求的 `tools` 字段（function call schema）原生获知
+/// 工具名称、参数与描述，system 内无需重复（冗余文字只会稀释指令并击穿缓存前缀）。
+/// 同一输入多次 `build_*` 输出确定（不注入时间戳）。
 #[derive(Debug, Clone)]
 pub struct SystemPromptBuilder {
     /// 当前工作目录（存储时已做反斜杠归一）。
     cwd: String,
-    /// 工具清单 `(名称, 一行描述)`，已按名称去重。
-    tools: Vec<(String, String)>,
-    /// 技能清单 `(名称, 一行描述)`，已按名称去重。
-    skills: Vec<(String, String)>,
     /// 用户自定义附加指令（`None` 或空白表示无）。
     custom_instructions: Option<String>,
     /// 可选的额外环境说明（追加在运行环境段末尾）。
     environment: Option<String>,
     /// 输出与行为约束条目（默认内置，可覆盖/追加）。
     constraints: Vec<String>,
-    /// 追加的自定义分段。
+    /// 追加的自定义分段（系统段尾部）。
     extra_sections: Vec<Section>,
-    /// 可注入的当前时间（测试确定性用；`None` 时取 `Local::now()`）。
-    now: Option<DateTime<Local>>,
+    /// 上下文段（user 消息）：技能清单、规则、子代理协作等。
+    context_sections: Vec<Section>,
 }
 
 impl SystemPromptBuilder {
@@ -92,43 +95,40 @@ impl SystemPromptBuilder {
     pub fn new(cwd: &str) -> Self {
         Self {
             cwd: normalize_path(cwd),
-            tools: Vec::new(),
-            skills: Vec::new(),
             custom_instructions: None,
             environment: None,
             constraints: default_constraints(),
             extra_sections: Vec::new(),
-            now: None,
+            context_sections: Vec::new(),
         }
     }
 
-    /// 注入工具清单（`(名称, 一行描述)`）。
-    ///
-    /// 参考 pi 的「启用与展示解耦」：这里只负责提示词中的一行展示
-    /// （`- name: description`）；完整的结构化工具定义（JSON Schema）
-    /// 应在 LLM 请求体的 tools 字段另行传递。
-    /// 同名工具按首次出现去重。
-    ///
-    /// 接受任何可迭代的 `(S, T)`，其中 `S/T: Into<String>`
-    /// （如 `Vec<(String, String)>`、`Vec<(&str, &str)>`）。
-    pub fn with_tools<I, S, T>(mut self, tools: I) -> Self
-    where
-        I: IntoIterator<Item = (S, T)>,
-        S: Into<String>,
-        T: Into<String>,
-    {
-        self.tools = dedup_pairs(tools.into_iter().map(|(n, d)| (n.into(), d.into())).collect());
-        self
-    }
-
-    /// 注入技能清单（`(名称, 一行描述)`）。同名技能按首次出现去重。
+    /// 注入技能清单（`(名称, 一行描述)`）到**上下文段**（user 消息）。
+    /// 同名技能按首次出现去重。空清单不产生分段。
     pub fn with_skills<I, S, T>(mut self, skills: I) -> Self
     where
         I: IntoIterator<Item = (S, T)>,
         S: Into<String>,
         T: Into<String>,
     {
-        self.skills = dedup_pairs(skills.into_iter().map(|(n, d)| (n.into(), d.into())).collect());
+        let skills = dedup_pairs(skills.into_iter().map(|(n, d)| (n.into(), d.into())).collect());
+        if skills.is_empty() {
+            return self;
+        }
+        let mut lines = vec![
+            "当任务命中下列技能的适用场景时，先调用 use_skill(name=技能名) \
+             加载完整工作流程，再按流程执行："
+                .to_string(),
+        ];
+        for (name, desc) in &skills {
+            let desc = desc.trim();
+            if desc.is_empty() {
+                lines.push(format!("- {name}"));
+            } else {
+                lines.push(format!("- {name}: {desc}"));
+            }
+        }
+        self.push_context_section("可用技能", &lines.join("\n"));
         self
     }
 
@@ -167,14 +167,13 @@ impl SystemPromptBuilder {
         self
     }
 
-    /// 追加一个自定义分段（对应 pi 的 `appendSystemPrompt`）；空正文自动跳过。
-    /// 消费 `self` 的链式写法。
+    /// 追加一个**系统段**自定义分段（对应 pi 的 `appendSystemPrompt`）；空正文自动跳过。
     pub fn with_section(mut self, title: &str, body: &str) -> Self {
         self.push_section(title, body);
         self
     }
 
-    /// 追加一个自定义分段（`&mut self` 版本，便于增量构建）；空正文自动跳过。
+    /// 追加一个**系统段**自定义分段（`&mut self` 版本）；空正文自动跳过。
     pub fn push_section(&mut self, title: &str, body: &str) {
         let section = Section::new(title, body);
         if !section.body.is_empty() {
@@ -182,49 +181,41 @@ impl SystemPromptBuilder {
         }
     }
 
-    /// 注入固定的当前时间（用于测试的确定性输出；生产代码无需调用）。
-    pub fn with_now(mut self, now: DateTime<Local>) -> Self {
-        self.now = Some(now);
+    /// 追加一个**上下文段**（user 消息）自定义分段；空正文自动跳过。
+    pub fn with_context_section(mut self, title: &str, body: &str) -> Self {
+        self.push_context_section(title, body);
         self
     }
 
-    /// 构建最终系统提示词。
+    /// 追加一个**上下文段**自定义分段（`&mut self` 版本）；空正文自动跳过。
+    pub fn push_context_section(&mut self, title: &str, body: &str) {
+        let section = Section::new(title, body);
+        if !section.body.is_empty() {
+            self.context_sections.push(section);
+        }
+    }
+
+    /// 构建 **system 段**：身份与目标 → 运行环境 → 工作准则 → 输出与行为约束
+    /// → 自定义指令 → 追加系统段。
     ///
-    /// 分段按固定顺序拼接；空段（无工具、无技能、无自定义指令、空正文段）
-    /// 自动跳过。同一输入（含 `with_now` 注入的时间）输出确定。
-    pub fn build(&self) -> String {
+    /// **逐字节稳定**：只含与请求无关的静态内容（不含工具清单/技能/规则/时间戳），
+    /// 保证上游 KV cache 前缀复用。
+    pub fn build_system(&self) -> String {
         let mut sections: Vec<String> = Vec::new();
 
-        // 1. 身份与目标（恒定存在）
+        // 1. 身份与目标（恒定）
         sections.push(self.identity_section());
-
-        // 2. 运行环境（cwd / 时间 / 操作系统，恒定存在）
+        // 2. 运行环境（cwd / 操作系统，恒定）
         sections.push(self.environment_section());
-
-        // 3. 可用工具（能力依赖检查：无工具则整段省略）
-        if !self.tools.is_empty() {
-            sections.push(self.tools_section().render());
-        }
-
-        // 4. 工具使用准则（能力依赖检查：无工具则准则无从谈起，省略）
-        if !self.tools.is_empty() {
-            sections.push(self.tool_guidelines_section().render());
-        }
-
-        // 5. 可用技能（能力依赖检查：无技能则整段省略）
-        if !self.skills.is_empty() {
-            sections.push(self.skills_section().render());
-        }
-
-        // 6. 输出与行为约束（恒定存在，内置默认 + 调用方覆盖/追加）
+        // 3. 工作准则（恒定：跨工具行为引导，与具体工具集无关）
+        sections.push(self.work_guidelines_section().render());
+        // 4. 输出与行为约束（恒定，内置 + 调用方覆盖/追加）
         sections.push(self.constraints_section().render());
-
-        // 7. 自定义指令（用户附加，空白已过滤）
+        // 5. 自定义指令（用户附加，空白已过滤）
         if let Some(custom) = &self.custom_instructions {
             sections.push(format!("## 自定义指令\n{}", custom.trim_end()));
         }
-
-        // 8. 追加自定义段（空正文已在 push 时过滤，此处兜底再查一次）
+        // 6. 追加系统段
         for section in &self.extra_sections {
             if !section.body.is_empty() {
                 sections.push(section.render());
@@ -233,13 +224,29 @@ impl SystemPromptBuilder {
 
         let prompt = sections.join("\n\n");
         tracing::debug!(
-            tools = self.tools.len(),
-            skills = self.skills.len(),
             sections = sections.len(),
             chars = prompt.chars().count(),
-            "系统提示词构建完成"
+            "系统段构建完成"
         );
         prompt
+    }
+
+    /// 构建**上下文段**（作为首轮 user 消息注入）：可用技能 / 项目规则 / 子代理协作 等。
+    /// 全部为空时返回空串，调用方应**不发**该 user 消息（保持消息序列稳定）。
+    pub fn build_context(&self) -> String {
+        let mut sections: Vec<String> = Vec::new();
+        for section in &self.context_sections {
+            if !section.body.is_empty() {
+                sections.push(section.render());
+            }
+        }
+        let body = sections.join("\n\n");
+        tracing::debug!(
+            sections = sections.len(),
+            chars = body.chars().count(),
+            "上下文段构建完成"
+        );
+        body
     }
 
     /// 身份与目标段。
@@ -251,12 +258,13 @@ impl SystemPromptBuilder {
             .to_string()
     }
 
-    /// 运行环境段：工作目录（已归一）、当前时间、操作系统信息、可选额外说明。
+    /// 运行环境段：工作目录（已归一）、操作系统信息、可选额外说明。
+    ///
+    /// **刻意不含当前时间**：分钟级时间戳会让系统提示词每分钟变化一次，
+    /// 实测跨分钟缓存命中率从 98% 掉到 0%。需要时间时由工具返回。
     fn environment_section(&self) -> String {
-        let now = self.now.unwrap_or_else(Local::now);
         let mut lines = vec![
             format!("- 工作目录：{}", self.cwd),
-            format!("- 当前时间：{}", now.format("%Y-%m-%d %H:%M")),
             format!(
                 "- 操作系统：{} ({})",
                 std::env::consts::OS,
@@ -273,92 +281,27 @@ impl SystemPromptBuilder {
         .render()
     }
 
-    /// 可用工具段：每个工具一行 `- name: description`，附兜底说明。
-    fn tools_section(&self) -> Section {
-        let mut lines: Vec<String> = self
-            .tools
-            .iter()
-            .map(|(name, desc)| {
-                let desc = desc.trim();
-                if desc.is_empty() {
-                    format!("- {name}")
-                } else {
-                    format!("- {name}: {desc}")
-                }
-            })
-            .collect();
-        // pi 模板中的兜底句：允许存在未列出的自定义工具
-        lines.push("除上述工具外，视项目情况可能还有其他自定义工具可用。".to_string());
-        Section {
-            title: "可用工具".to_string(),
-            body: lines.join("\n"),
-        }
-    }
-
-    /// 工具使用准则段：内置通用准则 + 按已启用工具生成的工具感知准则（去重）。
-    fn tool_guidelines_section(&self) -> Section {
-        let mut items: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut push = |text: &str| {
-            let text = text.trim().to_string();
-            if !text.is_empty() && seen.insert(text.clone()) {
-                items.push(format!("- {text}"));
-            }
-        };
-
-        // 内置通用准则
-        push("只有在确实需要执行操作（读写文件、运行命令、查询状态）时才调用工具；纯问答、解释类请求直接用文字回答。");
-        push("调用工具前先确认参数完整、正确（尤其是路径与命令内容），避免凭猜测拼参数。");
-        push("工具执行失败时，先阅读错误信息判断原因：可修正参数则修正后重试（最多重试 2 次）；仍失败则如实向用户报告失败原因，不要假装成功。");
-        push("不要以完全相同的参数重复调用同一个工具。");
-
-        // 工具感知准则（pi 思想：按实际启用的工具生成，避免为不存在的工具写死指令）
-        let names: HashSet<&str> = self.tools.iter().map(|(n, _)| n.as_str()).collect();
-        if names.iter().any(|n| {
-            matches!(
-                *n,
-                "bash" | "powershell" | "shell" | "cmd" | "run_command" | "execute_command"
-            )
-        }) {
-            push("文件搜索、目录浏览等操作，能用命令行（bash/powershell 类工具）一次完成时优先使用命令行，减少工具调用次数。");
-        }
-        // 2026-09-10 修复「$ 被吞」：run_command 由 pwsh -Command 直接执行整条命令（argv 直传，无中间 shell），
-        // 禁止再嵌套 powershell/pwsh -NoProfile -Command "..." 包装层——外层 pwsh 会把双引号里的 $ 变量先插值成空，
-        // 内层收到的脚本已残缺。命令应直接写 PowerShell 代码；含 $ 的字符串用单引号；字符串内转义引号用反引号 `"（不是 \"）。
-        if names.contains("run_command") {
-            push("run_command 由 pwsh -Command 直接执行整条命令，命令里直接写 PowerShell 代码即可，禁止嵌套 powershell/pwsh -NoProfile -Command \"...\" 包装（嵌套双引号内的 $ 变量会被外层先展开成空）。");
-            push("PowerShell 命令中含 $ 的字符串一律用单引号包裹（如 '$f'、'$env:VAR'），字符串内需要引号时用反引号转义（`\"`），不要用反斜杠（\\\" 在 PowerShell 里不是转义）。");
-        }
-        if names.iter().any(|n| {
-            matches!(*n, "write_file" | "edit_file" | "apply_patch" | "write" | "edit")
-        }) {
-            push("修改文件前如目标内容不确定，先用读取类工具查看现状，再进行写入或编辑。");
-        }
-
-        Section {
-            title: "工具使用准则".to_string(),
-            body: items.join("\n"),
-        }
-    }
-
-    /// 可用技能段：use_skill 使用说明 + 技能列表（仅当技能清单非空时注入）。
-    fn skills_section(&self) -> Section {
-        let mut lines = vec![
-            "当任务命中下列技能的适用场景时，先调用 use_skill(name=技能名) \
-             加载完整工作流程，再按流程执行："
-                .to_string(),
+    /// 工作准则段：**纯静态的跨工具行为引导**，与具体工具集无关
+    /// （工具「是什么」由请求的 tools 字段/function call schema 描述，此处不重复）。
+    ///
+    /// 目的是引导模型的**行为倾向**：该调就调、能并行就并行、失败自己修。
+    fn work_guidelines_section(&self) -> Section {
+        let items: Vec<String> = vec![
+            "需要真实操作（读写文件、运行命令、查询状态）时直接调用工具，不要用文字描述代替实际执行。".to_string(),
+            "一次需要多个工具时，**同一回合内并行发起多个工具调用**，不要逐个串行等待；工具之间无依赖就并发执行。".to_string(),
+            "调用工具前确认参数完整、正确（尤其路径与命令内容），避免凭猜测拼参数。".to_string(),
+            "工具执行失败时先阅读错误信息判断原因：可修正则修正后重试（最多 2 次）；仍失败则如实报告，不要假装成功。".to_string(),
+            "不要以完全相同的参数重复调用同一个工具。".to_string(),
+            "能用一次工具调用（一条命令/一次读取）完成的事，不要拆成多次。".to_string(),
+            "纯问答、解释类请求直接用文字回答，不要为不需要操作的问题调用工具。".to_string(),
         ];
-        for (name, desc) in &self.skills {
-            let desc = desc.trim();
-            if desc.is_empty() {
-                lines.push(format!("- {name}"));
-            } else {
-                lines.push(format!("- {name}: {desc}"));
-            }
-        }
         Section {
-            title: "可用技能".to_string(),
-            body: lines.join("\n"),
+            title: "工作准则".to_string(),
+            body: items
+                .into_iter()
+                .map(|t| format!("- {t}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
         }
     }
 
@@ -421,45 +364,27 @@ fn default_constraints() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
-
-    /// 固定时间戳，保证测试确定性。
-    fn fixed_now() -> DateTime<Local> {
-        Local.with_ymd_and_hms(2025, 6, 1, 12, 0, 0).unwrap()
-    }
-
-    fn sample_tools() -> Vec<(&'static str, &'static str)> {
-        vec![("read_file", "读取文件内容"), ("bash", "执行命令")]
-    }
 
     fn sample_skills() -> Vec<(&'static str, &'static str)> {
         vec![("git-commit", "规范化提交代码")]
     }
 
     #[test]
-    fn 分段顺序稳定且输出确定() {
+    fn 系统段顺序稳定且输出确定() {
         let a = SystemPromptBuilder::new("D:\\work\\proj")
-            .with_tools(sample_tools())
-            .with_skills(sample_skills())
             .with_custom_instructions(Some("项目使用 pnpm"))
-            .with_now(fixed_now())
-            .build();
+            .build_system();
         let b = SystemPromptBuilder::new("D:/work/proj")
-            .with_tools(sample_tools())
-            .with_skills(sample_skills())
             .with_custom_instructions(Some("项目使用 pnpm"))
-            .with_now(fixed_now())
-            .build();
-        // 同一输入（含注入时间）输出完全确定
+            .build_system();
+        // 同一输入（含注入）输出完全确定
         assert_eq!(a, b);
 
-        // 分段按固定顺序出现
+        // 系统段按固定顺序出现
         let order = [
             "## 身份与目标",
             "## 运行环境",
-            "## 可用工具",
-            "## 工具使用准则",
-            "## 可用技能",
+            "## 工作准则",
             "## 输出与行为约束",
             "## 自定义指令",
         ];
@@ -471,122 +396,125 @@ mod tests {
         }
     }
 
+    /// 关键不变量：system 段绝不含工具清单、技能、项目规则（这些属上下文段）。
     #[test]
-    fn 工具为空时省略工具段与准则段() {
-        let prompt = SystemPromptBuilder::new("D:\\work\\proj")
+    fn 系统段不含工具清单与技能与规则() {
+        let sys = SystemPromptBuilder::new("D:\\work\\proj")
             .with_skills(sample_skills())
-            .with_now(fixed_now())
-            .build();
-        assert!(!prompt.contains("## 可用工具"));
-        assert!(!prompt.contains("## 工具使用准则"));
-        // 技能段不受影响
-        assert!(prompt.contains("## 可用技能"));
+            .build_system();
+        assert!(!sys.contains("## 可用工具"), "system 不应含工具清单段");
+        assert!(!sys.contains("## 可用技能"), "system 不应含技能段");
+        assert!(!sys.contains("use_skill"), "system 不应含技能提示");
+        assert!(!sys.contains("除上述工具外"), "system 不应含工具兜底句");
+        assert!(sys.contains("## 工作准则"), "工作准则段必须恒定存在");
     }
 
     #[test]
-    fn 技能为空时省略技能段() {
-        let prompt = SystemPromptBuilder::new("D:\\work\\proj")
-            .with_tools(sample_tools())
-            .with_now(fixed_now())
-            .build();
-        assert!(!prompt.contains("## 可用技能"));
-        assert!(!prompt.contains("use_skill"));
-        // 工具段不受影响
-        assert!(prompt.contains("## 可用工具"));
+    fn 技能进上下文段且系统段不受影响() {
+        let b = SystemPromptBuilder::new("D:\\work\\proj").with_skills(sample_skills());
+        let sys = b.build_system();
+        let ctx = b.build_context();
+        assert!(ctx.contains("## 可用技能"));
+        assert!(ctx.contains("- git-commit: 规范化提交代码"));
+        assert!(!sys.contains("## 可用技能"));
+
+        // 技能为空 → 上下文段为空串（调用方不发该消息）
+        let empty = SystemPromptBuilder::new("D:\\work\\proj").build_context();
+        assert_eq!(empty, "");
+    }
+
+    #[test]
+    fn 上下文段可追加且空正文跳过() {
+        let b = SystemPromptBuilder::new("D:\\work")
+            .with_context_section("项目规则", "总是用中文注释。")
+            .with_context_section("空段", "   ");
+        let ctx = b.build_context();
+        assert!(ctx.contains("## 项目规则"));
+        assert!(ctx.contains("总是用中文注释。"));
+        assert!(!ctx.contains("## 空段"));
     }
 
     #[test]
     fn 工作目录反斜杠归一展示() {
-        let prompt = SystemPromptBuilder::new("D:\\MyFiles\\my proj\\sub dir")
-            .with_now(fixed_now())
-            .build();
+        let prompt = SystemPromptBuilder::new("D:\\MyFiles\\my proj\\sub dir").build_system();
         assert!(prompt.contains("- 工作目录：D:/MyFiles/my proj/sub dir"));
         assert!(!prompt.contains('\\'), "提示词中不应残留反斜杠路径");
     }
 
     #[test]
     fn 自定义指令注入与空白过滤() {
-        // 注入正常指令
         let with_custom = SystemPromptBuilder::new("D:\\work")
             .with_custom_instructions(Some("项目使用 pnpm，禁止使用 npm"))
-            .with_now(fixed_now())
-            .build();
+            .build_system();
         assert!(with_custom.contains("## 自定义指令"));
         assert!(with_custom.contains("项目使用 pnpm，禁止使用 npm"));
 
-        // None：整段省略
         let without = SystemPromptBuilder::new("D:\\work")
             .with_custom_instructions(None)
-            .with_now(fixed_now())
-            .build();
+            .build_system();
         assert!(!without.contains("## 自定义指令"));
 
-        // 纯空白：视为无，整段省略
         let blank = SystemPromptBuilder::new("D:\\work")
             .with_custom_instructions(Some("   \n\t "))
-            .with_now(fixed_now())
-            .build();
+            .build_system();
         assert!(!blank.contains("## 自定义指令"));
     }
 
     #[test]
-    fn 自定义分段追加且空正文跳过() {
+    fn 系统段自定义分段追加且空正文跳过() {
         let prompt = SystemPromptBuilder::new("D:\\work")
             .with_section("项目背景", "这是一个 Rust workspace 项目。")
             .with_section("空段", "   ")
-            .with_now(fixed_now())
-            .build();
+            .build_system();
         assert!(prompt.contains("## 项目背景"));
         assert!(prompt.contains("这是一个 Rust workspace 项目。"));
         assert!(!prompt.contains("## 空段"));
-        // 自定义段追加在末尾（内置分段之后）
         assert!(prompt.find("## 项目背景").unwrap() > prompt.find("## 身份与目标").unwrap());
     }
 
     #[test]
     fn 约束可覆盖与追加() {
-        // 覆盖默认约束
         let overridden = SystemPromptBuilder::new("D:\\work")
             .with_constraints(vec!["只用英文回答"])
-            .with_now(fixed_now())
-            .build();
+            .build_system();
         assert!(overridden.contains("- 只用英文回答"));
         assert!(!overridden.contains("默认使用简体中文回答"));
 
-        // 追加约束：默认约束保留，新条目出现
         let appended = SystemPromptBuilder::new("D:\\work")
             .append_constraints(vec!["禁用 emoji"])
-            .with_now(fixed_now())
-            .build();
+            .build_system();
         assert!(appended.contains("默认使用简体中文回答"));
         assert!(appended.contains("- 禁用 emoji"));
     }
 
     #[test]
-    fn 工具与技能按名称去重() {
-        let prompt = SystemPromptBuilder::new("D:\\work")
-            .with_tools(vec![
-                ("read_file", "读取文件内容"),
-                ("read_file", "重复描述"),
-                ("bash", "执行命令"),
-            ])
-            .with_skills(vec![("dup", "第一次"), ("dup", "第二次")])
-            .with_now(fixed_now())
-            .build();
-        assert_eq!(prompt.matches("- read_file: ").count(), 1);
-        assert!(prompt.contains("- read_file: 读取文件内容"));
-        assert_eq!(prompt.matches("- dup: ").count(), 1);
-        assert!(prompt.contains("- dup: 第一次"));
+    fn 技能按名称去重() {
+        let b = SystemPromptBuilder::new("D:\\work")
+            .with_skills(vec![("dup", "第一次"), ("dup", "第二次")]);
+        let ctx = b.build_context();
+        assert_eq!(ctx.matches("- dup: ").count(), 1);
+        assert!(ctx.contains("- dup: 第一次"));
     }
 
     #[test]
-    fn 环境与时间注入() {
+    fn 环境注入_不含时间戳() {
         let prompt = SystemPromptBuilder::new("D:\\work")
             .with_environment("项目使用 pnpm 作为包管理器")
-            .with_now(fixed_now())
-            .build();
-        assert!(prompt.contains("- 当前时间：2025-06-01 12:00"));
+            .build_system();
         assert!(prompt.contains(format!("- 操作系统：{}", std::env::consts::OS).as_str()));
         assert!(prompt.contains("- 项目使用 pnpm 作为包管理器"));
+        assert!(!prompt.contains("当前时间"), "系统提示词不得包含时间戳");
+        assert!(!prompt.contains("2025-"), "系统提示词不得包含日期");
+    }
+
+    /// 同一输入必须逐字节稳定（KV cache 前缀复用的前提）。
+    #[test]
+    fn 同一输入产出逐字节相同的系统段() {
+        let build = || {
+            SystemPromptBuilder::new("D:\\work")
+                .with_environment("额外说明")
+                .build_system()
+        };
+        assert_eq!(build(), build(), "系统段在同一输入下必须完全一致");
     }
 }

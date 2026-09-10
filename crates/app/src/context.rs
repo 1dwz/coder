@@ -1,10 +1,13 @@
 //! 上下文窗口统计与压缩模块（Compaction）。
 //!
-//! 设计参考 pi（earendil-works/pi）的 compaction 机制：
+//! 设计参考 pi（earendil-works/pi）的 compaction 机制，并吸收 DeepSeek Harness
+//! （deepseek-ai/deepseek-harness）压缩 seam 的关键教训：
 //! - **阈值触发**：`contextTokens > contextWindow - reserveTokens`（默认预留 16384）时触发压缩；
 //! - **切点算法**：从尾部按「消息组」回退累积，保留约 `keepRecentTokens`（默认 20000）的近期完整组；
 //!   assistant(带 tool_calls) + 其后所有 tool 消息视为一组，绝不在组中间切开；
-//! - **结构化摘要**：被裁掉的早期消息序列化为标注文本后交给 LLM，按固定六节结构生成摘要；
+//! - **前缀复用摘要**：摘要请求逐字回放「原 system 提示词 + 原 tools + 被压缩区域原样消息」，
+//!   末尾再追加一条压缩指令 user 消息——与最近一次对话请求构成真前缀，命中上游前缀缓存；
+//! - **缩小校验**：摘要不得大于其替换掉的内容，否则拒绝提交（避免越压越大）；
 //! - **兜底**：摘要后仍超预算的极端情况退化为无 LLM 硬裁剪；summarize 失败返回 Err 由调用方降级。
 //!
 //! 本模块所有 token 数值均为启发式估算值（字符数/2 + 每条固定开销），非 provider 精确 usage。
@@ -132,36 +135,48 @@ pub fn needs_compaction(messages: &[ChatMessage], context_window: u64, cfg: &Com
 }
 
 // ---------------------------------------------------------------------------
-// 摘要提示词（pi 六节结构）
+// 摘要提示词（结构化检查点）
 // ---------------------------------------------------------------------------
 
-/// 摘要提示词常量：要求 LLM 按六节结构输出紧凑摘要。
-pub const SUMMARY_PROMPT: &str = r#"你是编程助手会话的摘要器。请把下面的对话历史压缩成一份供后续 LLM 使用的结构化摘要，用 Markdown 输出，且只包含以下六节（某节无内容时保留标题、写"无"）：
+/// 摘要指令常量：作为**最后一条 user 消息**追加在回放的对话前缀之后。
+pub const SUMMARY_PROMPT: &str = r#"你是编程助手会话的压缩引擎。请把**上方对话**压缩成一份结构化检查点，让另一个模型能在不丢失关键上下文的前提下继续这项工作。
 
-## 原始任务与技术上下文
-（用户最初要做什么、项目环境与语言/框架、关键技术约束）
+Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.
 
-## 已完成的操作与结果
-（按时间顺序列出关键操作及其结果，合并同类项）
+## Primary Request and Intent
+- [the user's original and evolving goals; quote verbatim where the exact wording matters]
 
-## 涉及的文件与关键代码
-（读/写/改过的文件路径、关键函数与类型名、重要结论）
+## Key Technical Concepts
+- [technologies, frameworks, patterns, and conventions in play]
 
-## 遇到的错误与修复
-（出现的错误、原因、修复方式，避免后续重复踩坑）
+## Files and Code
+- [exact path: why it matters, key changes or snippets]
 
-## 当前状态
-（进行到哪一步、还差什么、对话停在哪里）
+## Errors and Fixes
+- [error: how it was resolved, plus any related user feedback]
 
-## 下一步待办
-（接下来应该做什么，按优先级排列）
+## Pending Jobs
+- [explicitly requested work not yet completed]
 
-要求：输出紧凑（一般不超过 800 字），必须原样保留关键命令、文件路径、函数名、参数与重要数值；不要寒暄，不要复述成对话格式。"#;
+## Current Work
+- [precisely what was in progress at this checkpoint]
 
-// ---------------------------------------------------------------------------
+## Next Step
+- [the single next action, directly in line with the most recent request, or "(none)"]
+
+## Critical Context
+- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]
+
+Rules:
+- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.
+- Capture user feedback and explicit instructions faithfully, especially corrections.
+- Do NOT mention this summarization request or that the context was compacted.
+- Output only the checkpoint text: do not call any tool or take any other action.
+- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure."#;
+
+//// ---------------------------------------------------------------------------
 // 消息组切分（组完整性核心）
 // ---------------------------------------------------------------------------
-
 /// 将消息体切分为「消息组」：assistant(带 tool_calls) 与其后所有 tool 消息同组；
 /// 连续 tool 消息归入其前最近的组；user/普通 assistant 消息各自成组。
 fn split_groups(body: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
@@ -216,16 +231,12 @@ fn split_system(messages: &[ChatMessage]) -> (Option<ChatMessage>, &[ChatMessage
     }
 }
 
-// ---------------------------------------------------------------------------
-// 压缩（LLM 摘要 + 裁剪早期消息）
-// ---------------------------------------------------------------------------
-
 /// 异步摘要回调类型。
 ///
 /// 选型说明：`impl AsyncFn` 目前（Rust 2021 stable）不可用为 trait object，
 /// 泛型 `F: AsyncFnOnce` 会让调用方签名与存储变复杂；这里采用最简单可靠的方式——
-/// 装箱的 `FnOnce(String) -> BoxFuture<'static, anyhow::Result<String>>`：
-/// - 入参是拼接好 `SUMMARY_PROMPT` 的完整提示词文本；
+/// 装箱的 `FnOnce(SummarizationInput) -> BoxFuture<'static, anyhow::Result<String>>`：
+/// - 入参是 [`SummarizationInput`]：回放的对话前缀 + 末尾指令；
 /// - 返回 future 必须 `'static`（回调内部持有克隆出的 client/配置即可）；
 /// - 返回 `Err` 时 [`compact`] 直接向上传播，由调用方决定降级（如改用 [`trim_hard`]）。
 ///
@@ -233,27 +244,86 @@ fn split_system(messages: &[ChatMessage]) -> (Option<ChatMessage>, &[ChatMessage
 /// ```ignore
 /// let client = reqwest_client.clone();
 /// let cfg = llm_config.clone();
-/// let summarize: SummarizeFn = Box::new(move |prompt| {
+/// let summarize: SummarizeFn = Box::new(move |input| {
 ///     Box::pin(async move {
-///         let msgs = [ChatMessage {
-///             role: "user".into(),
-///             content: Some(prompt),
-///             tool_calls: None,
-///             tool_call_id: None,
-///         }];
-///         let resp = crate::llm::chat(&client, &cfg, &msgs, &[]).await?;
-///         resp.content.ok_or_else(|| anyhow::anyhow!("摘要响应为空"))
+///         // input.messages 已经包含 [原 system, 被压缩区域原样消息, 末尾压缩指令]
+///         let resp = crate::llm::chat_with_retry(&client, &cfg, &input.messages, &input.tools).await?;
+///         resp.message.content.ok_or_else(|| anyhow::anyhow!("摘要响应为空"))
 ///     })
 /// });
 /// ```
-pub type SummarizeFn = Box<dyn FnOnce(String) -> BoxFuture<'static, anyhow::Result<String>> + Send>;
+pub type SummarizeFn = Box<dyn FnOnce(SummarizationInput) -> BoxFuture<'static, anyhow::Result<String>> + Send>;
+
+/// 摘要调用的输入：逐字回放的对话前缀 + 末尾压缩指令。
+///
+/// 与 DeepSeek Harness 的 `SummarizationInput` 同构：
+/// - `messages` 首项为**原样**的 system 消息（若原对话有），其后是按顺序原样回放的被压缩区域消息，
+///   最后一项是携带 [`SUMMARY_PROMPT`] 的 user 消息；
+/// - `tools` 是原对话本轮使用的工具 schema——即使摘要器不会调用任何工具也必须带上，
+///   因为工具 schema 属于被缓存 token 序列的一部分，丢弃会让后续每个 token 失去对齐。
+///
+/// 这样构造出的请求与最近一次对话请求共享最长前缀，从而复用上游前缀缓存。
+#[derive(Debug, Clone)]
+pub struct SummarizationInput {
+    /// 工具 schema（原样，保持前缀对齐；原对话无工具时为空）
+    pub tools: Vec<crate::llm::ToolSchema>,
+    /// [原 system?, ...被压缩区域原样消息, 末尾压缩指令 user]
+    pub messages: Vec<ChatMessage>,
+}
+
+impl SummarizationInput {
+    /// 从待压缩区域构造摘要输入：回放 `system`（若有）→ 区域原样消息 → 末尾压缩指令。
+    ///
+    /// `region_messages` 必须已经是**消息组边界平衡**的完整序列（见 [`keep_recent_groups`]），
+    /// 否则回放出的 assistant 工具调用可能缺少对应结果，上游会拒绝请求。
+    pub fn new(system: Option<&ChatMessage>, region_messages: &[ChatMessage], tools: &[crate::llm::ToolSchema]) -> Self {
+        let mut messages: Vec<ChatMessage> = Vec::with_capacity(region_messages.len() + 2);
+        if let Some(s) = system {
+            messages.push(s.clone());
+        }
+        messages.extend(region_messages.iter().cloned());
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: Some(SUMMARY_PROMPT.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+        Self { tools: tools.to_vec(), messages }
+    }
+}
+
+/// 检查点前导：让模型把摘要当作既有背景而非新指令。
+const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.";
+
+/// 摘要检查点的定界标签（与 DeepSeek Harness 一致，便于识别历史检查点）。
+const SUMMARY_OPEN_TAG: &str = "<compacted-summary>";
+const SUMMARY_CLOSE_TAG: &str = "</compacted-summary>";
+
+/// 构造检查点消息文本（持久化与历史重建共用，保证两端字节完全一致）。
+///
+/// 格式与 DeepSeek Harness 的检查点一致：固定前导 + `<compacted-summary>` 定界 + 摘要正文。
+/// 前导告诉模型这是既有背景、不要复述、也不要确认收到该检查点，避免模型在后续回复里
+/// 反复提及"根据摘要…"。
+pub fn make_summary_message_text(summary: &str) -> String {
+    format!("{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}\n{summary}\n{SUMMARY_CLOSE_TAG}")
+}
+
+/// 构造**替换用**摘要消息（role="user"）。
+fn make_summary_message(summary: &str) -> ChatMessage {
+    ChatMessage {
+        role: "user".into(),
+        content: Some(make_summary_message_text(summary)),
+        tool_calls: None,
+        tool_call_id: None,
+    }
+}
 
 /// 压缩结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactionResult {
     /// 压缩后的新消息序列 = [原 system, 摘要消息, 保留的近期组]。
     pub messages: Vec<ChatMessage>,
-    /// LLM 生成的摘要文本（不含 "[上下文压缩摘要]" 前缀），可用于持久化压缩条目。
+    /// LLM 生成的摘要文本（不含检查点前导与定界标签），可用于持久化压缩条目。
     pub summary: String,
     /// 压缩前的估算总 token 数。
     pub tokens_before: u64,
@@ -261,93 +331,44 @@ pub struct CompactionResult {
     pub tokens_after: u64,
     /// 被裁掉（由摘要替代或硬裁剪丢弃）的原始消息条数。
     pub dropped_count: usize,
-}
-
-/// 序列化待摘要消息时，单条工具结果最多保留的字符数（pi 同款：read/bash 输出是膨胀主因）。
-const TOOL_RESULT_SER_LIMIT: usize = 2000;
-
-/// 截断字符串至最多 `max_chars` 个字符（按字符边界，避免切坏 UTF-8）。
-fn truncate_chars(s: &str, max_chars: usize) -> &str {
-    match s.char_indices().nth(max_chars) {
-        Some((i, _)) => &s[..i],
-        None => s,
-    }
-}
-
-/// 将消息序列化为「标注文本」（而非对话格式），防止摘要模型把它当成对话续写。
-/// 工具结果内容截断至 [`TOOL_RESULT_SER_LIMIT`] 字符并标注截断量。
-fn serialize_messages(messages: &[ChatMessage]) -> String {
-    let mut out = String::new();
-    for m in messages {
-        match m.role.as_str() {
-            "user" => {
-                out.push_str("[User]\n");
-                out.push_str(m.content.as_deref().unwrap_or(""));
-            }
-            "assistant" => {
-                out.push_str("[Assistant]\n");
-                if let Some(text) = m.content.as_deref() {
-                    if !text.is_empty() {
-                        out.push_str(text);
-                        out.push('\n');
-                    }
-                }
-                if let Some(calls) = &m.tool_calls {
-                    out.push_str("[Assistant tool calls]\n");
-                    for c in calls {
-                        out.push_str(&format!("- {} 参数: {}\n", c.function.name, c.function.arguments));
-                    }
-                }
-            }
-            "tool" => {
-                out.push_str(&format!(
-                    "[Tool result (call_id={})]\n",
-                    m.tool_call_id.as_deref().unwrap_or("")
-                ));
-                let content = m.content.as_deref().unwrap_or("");
-                out.push_str(truncate_chars(content, TOOL_RESULT_SER_LIMIT));
-                if content.chars().count() > TOOL_RESULT_SER_LIMIT {
-                    out.push_str("\n…(已截断)");
-                }
-            }
-            other => {
-                out.push_str(&format!("[{other}]\n"));
-                out.push_str(m.content.as_deref().unwrap_or(""));
-            }
-        }
-        out.push_str("\n\n");
-    }
-    out
-}
-
-/// 构造摘要消息（role="user"，带固定前缀）。
-fn make_summary_message(summary: &str) -> ChatMessage {
-    ChatMessage {
-        role: "user".into(),
-        content: Some(format!(
-            "[上下文压缩摘要] 以下是对早期对话的结构化摘要，请基于它并结合后续消息继续任务：\n\n{summary}"
-        )),
-        tool_calls: None,
-        tool_call_id: None,
-    }
+    /// 摘要检查点消息在 [`Self::messages`] 中的下标（`None` = 本次未产生摘要）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_index: Option<usize>,
+    /// **原始序列中**被摘要替换掉的消息区间（闭区间下标，相对于传入 `messages`）。
+    ///
+    /// 调用方据此把对应 DB 行标记为 superseded（替换语义），使重启后重建历史时
+    /// 这些行不再进入上下文。`None` 表示本次压缩没有发生摘要替换（无可压缩内容）。
+    /// 注意这是**位置区间**（下标），不是消息 id：保留组位于区间尾部之外。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_range: Option<(usize, usize)>,
 }
 
 /// 自动压缩：裁掉早期消息、交给 LLM 生成结构化摘要、重建消息序列。
 ///
-/// 流程（对齐 pi 五步）：
-/// 1. 拆出首部 system（原样保留）；
+/// 流程：
+/// 1. 拆出首部 system（原样保留，且**永不进入压缩范围**）；
 /// 2. 从尾部按「消息组」回退累积，保留约 `cfg.keep_recent_tokens` 的近期完整组
 ///    （assistant+tool 组绝不从中间切开，最近一组无条件保留）；
-/// 3. 被裁掉的早期消息序列化为标注文本，连同 [`SUMMARY_PROMPT`] 交给 `summarize` 回调；
-/// 4. 新序列 = [原 system, 摘要消息(role="user", 前缀 "[上下文压缩摘要]"), 保留的近期组]；
-/// 5. 极端情况兜底：摘要后仍超过 `keep_recent_tokens + reserve_tokens`（如摘要异常膨胀、
+/// 3. 被裁掉的早期消息**原样回放**，连同原 system 与 tools 构成 [`SummarizationInput`]，
+///    末尾追加 [`SUMMARY_PROMPT`] 指令——与最近一次对话请求共享最长前缀（复用上游前缀缓存）；
+/// 4. **缩小校验**：摘要消息的估算 token 必须严格小于被替换区域的 token，否则视为压缩无效并报错；
+/// 5. 新序列 = [原 system, 摘要消息(role="user"), 保留的近期组]；
+/// 6. 极端情况兜底：摘要后仍超过 `keep_recent_tokens + reserve_tokens`（如摘要异常膨胀、
 ///    单个近期组巨大）时，对保留部分再执行一次无 LLM 硬裁剪，保证压缩有确定上界。
 ///
 /// `summarize` 失败时返回 `Err`，由调用方决定降级（如改用 [`trim_hard`]）。
-/// 没有任何可裁内容时原样返回（`summary` 为空串、`dropped_count` 为 0）。
-pub async fn compact(messages: &[ChatMessage], cfg: &CompactionConfig, summarize: SummarizeFn) -> anyhow::Result<CompactionResult> {
+/// 没有任何可裁内容时原样返回（`summary` 为空串、`dropped_count` 为 0、`superseded_range` 为 None）。
+///
+/// `tools` 传入本轮对话使用的工具 schema（原样回放以保持前缀对齐；无工具时传空切片）。
+pub async fn compact(
+    messages: &[ChatMessage],
+    cfg: &CompactionConfig,
+    tools: &[crate::llm::ToolSchema],
+    summarize: SummarizeFn,
+) -> anyhow::Result<CompactionResult> {
     let tokens_before = est_total_tokens(messages);
     let (system, body) = split_system(messages);
+    let system_offset = messages.len() - body.len(); // system 占用的条数（0 或 1）
 
     let (dropped_groups, kept_groups) = keep_recent_groups(body, cfg.keep_recent_tokens);
 
@@ -359,19 +380,31 @@ pub async fn compact(messages: &[ChatMessage], cfg: &CompactionConfig, summarize
             tokens_before,
             tokens_after: tokens_before,
             dropped_count: 0,
+            summary_index: None,
+            superseded_range: None,
         });
     }
 
-    // 序列化被裁掉的早期消息并生成摘要
     let dropped: Vec<ChatMessage> = dropped_groups.iter().flatten().cloned().collect();
     let mut dropped_count = dropped.len();
-    let serialized = serialize_messages(&dropped);
-    let prompt = format!("{SUMMARY_PROMPT}\n\n--- 对话历史开始 ---\n{serialized}--- 对话历史结束 ---");
-    let summary = summarize(prompt).await?;
+
+    // 前缀复用：回放 [原 system, 区域原样消息, 末尾指令]，而非拍平成标注文本
+    let input = SummarizationInput::new(system.as_ref(), &dropped, tools);
+    let summary = summarize(input).await?;
 
     let sys_tokens = system.as_ref().map(est_tokens).unwrap_or(0);
     let summary_message = make_summary_message(&summary);
     let summary_tokens = est_tokens(&summary_message);
+    let dropped_tokens: u64 = dropped.iter().map(est_tokens).sum();
+
+    // 缩小校验：摘要必须真的缩减内容。若摘要不比被替换区域小（模型跑偏、膨胀输出、
+    // 极小区域压出大摘要），拒绝提交——由调用方降级为硬裁剪，绝不把上下文越压越大。
+    if summary_tokens >= dropped_tokens {
+        anyhow::bail!(
+            "摘要未缩小内容（摘要 {summary_tokens} token >= 被替换 {dropped_tokens} token），拒绝提交"
+        );
+    }
+
     let mut kept: Vec<ChatMessage> = kept_groups.into_iter().flatten().collect();
 
     // 极端情况兜底：退化为硬裁剪（保持组完整），预算上限 = keep_recent_tokens
@@ -388,14 +421,21 @@ pub async fn compact(messages: &[ChatMessage], cfg: &CompactionConfig, summarize
     if let Some(s) = system {
         new_messages.push(s);
     }
+    let summary_index = new_messages.len();
     new_messages.push(summary_message);
     new_messages.extend(kept);
 
     let tokens_after = est_total_tokens(&new_messages);
+    // 被摘要替换的原始消息在**完整序列**中的下标闭区间。
+    // 由于 `keep_recent_groups` 从尾部保留、硬裁剪兜底再丢的仍是保留区前缀，
+    // 被丢弃的 body 段恒为 body 的连续前缀，因此区间 = [system_offset, system_offset + dropped_count - 1]。
+    let superseded_range = (system_offset, system_offset + dropped_count - 1);
     tracing::info!(
         dropped_count,
         tokens_before,
         tokens_after,
+        summary_tokens,
+        dropped_tokens,
         "上下文压缩完成"
     );
 
@@ -405,6 +445,8 @@ pub async fn compact(messages: &[ChatMessage], cfg: &CompactionConfig, summarize
         tokens_before,
         tokens_after,
         dropped_count,
+        summary_index: Some(summary_index),
+        superseded_range: Some(superseded_range),
     })
 }
 
@@ -420,22 +462,36 @@ pub async fn compact(messages: &[ChatMessage], cfg: &CompactionConfig, summarize
 /// 与旧版差异：超预算的组直接丢弃（旧版会把最后一个超预算组也塞进来），
 /// 结果是纯函数（返回新 Vec，不修改入参）；`context_window == 0` 或消息少于 3 条时原样返回。
 pub fn trim_hard(messages: &[ChatMessage], context_window: u64) -> Vec<ChatMessage> {
+    trim_hard_report(messages, context_window).0
+}
+
+/// 硬裁剪并报告被丢弃的条数（`kept` 为 body 后缀 → 被丢弃的恒为 body 连续前缀）。
+///
+/// 降级路径（摘要失败 / 无可压缩内容）需要把被丢弃的行按【替换语义】落库标记
+/// `superseded_by`，否则重启后全量历史 + 裁剪结果双重膨胀。返回
+/// `(裁剪后消息, 被丢弃条数)`；`system` 永不丢弃，裁剪无发生时第二项为 0。
+pub fn trim_hard_report(
+    messages: &[ChatMessage],
+    context_window: u64,
+) -> (Vec<ChatMessage>, usize) {
     if context_window == 0 || messages.len() < 3 {
-        return messages.to_vec();
+        return (messages.to_vec(), 0);
     }
     let budget = context_window * 3 / 4;
     let (system, body) = split_system(messages);
     let sys_tokens = system.as_ref().map(est_tokens).unwrap_or(0);
     let (_, kept) = keep_recent_groups(body, budget.saturating_sub(sys_tokens));
 
-    let mut out: Vec<ChatMessage> = Vec::with_capacity(kept.iter().map(|g| g.len()).sum::<usize>() + 1);
+    let kept_len: usize = kept.iter().map(|g| g.len()).sum();
+    let dropped = body.len().saturating_sub(kept_len);
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(kept_len + 1);
     if let Some(s) = system {
         out.push(s);
     }
     for g in kept {
         out.extend(g);
     }
-    out
+    (out, dropped)
 }
 
 // ---------------------------------------------------------------------------
@@ -559,7 +615,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_compact_preserves_tool_groups() {
-        // 体量设计（est_tokens）：user1=202, asst1+tool1≈216, user2=3, asst2+tool2≈30, user3=3
+        // 体量设计（est_tokens）：user1≈206, asst1≈14, tool1≈202, 尾部合计≈40
         let messages = vec![
             msg("system", "你是编程助手"),
             msg("user", format!("请分析这段代码:{}", "x".repeat(400))),
@@ -570,22 +626,26 @@ mod tests {
             tool_msg("c2", "done"),
             msg("user", "最后确认结果"),
         ];
-        // keep_recent_tokens=100：尾部保留 user2、[asst2+tool2]、user3（36 ≤ 100），
+        // keep_recent_tokens=100：尾部保留 user2、[asst2+tool2]、user3（≈40 ≤ 100），
         // [asst1+tool1] 超预算 → 与 user1 一起被摘要
         let cfg = CompactionConfig {
             keep_recent_tokens: 100,
             ..Default::default()
         };
         let summarize: SummarizeFn =
-            Box::new(|_prompt: String| Box::pin(async { Ok("好的摘要".to_string()) }));
+            Box::new(|_input: SummarizationInput| Box::pin(async { Ok("好的摘要".to_string()) }));
 
-        let result = compact(&messages, &cfg, summarize).await.unwrap();
+        let result = compact(&messages, &cfg, &[], summarize).await.unwrap();
 
         // 新序列 = [system, 摘要, user2, asst2, tool2, user3]
         assert_eq!(result.messages.len(), 6);
         assert_eq!(result.messages[0].role, "system");
         assert_eq!(result.messages[1].role, "user");
-        assert!(result.messages[1].content.as_deref().unwrap_or("").starts_with("[上下文压缩摘要]"));
+        assert!(result.messages[1]
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("<compacted-summary>"));
         assert!(result.messages[1].content.as_deref().unwrap_or("").contains("好的摘要"));
         // 组完整性：保留序列中 tool 结果紧跟其 assistant
         assert_eq!(result.messages[3].role, "assistant");
@@ -594,40 +654,148 @@ mod tests {
         assert_group_integrity(&result.messages);
         // 被裁掉的是 user1 + asst1 + tool1 整组
         assert_eq!(result.dropped_count, 3);
+        // 被替换范围 = 原始序列下标 [1, 3]（含首部 system 的偏移）
+        assert_eq!(result.superseded_range, Some((1, 3)));
         assert!(result.tokens_after < result.tokens_before);
         assert_eq!(result.summary, "好的摘要");
     }
 
     #[tokio::test]
+    async fn test_summarization_input_replays_prefix_with_tools() {
+        // 前缀复用关键不变量：[原 system, ...区域原样消息, 末尾指令]，且 tools 原样携带。
+        let system = msg("system", "SYS-PROMPT");
+        let region = vec![msg("user", "REGION-USER"), assistant_with_call("c1", "read", "{}"), tool_msg("c1", "REGION-TOOL")];
+        let tools = vec![crate::llm::ToolSchema {
+            r#type: "function".into(),
+            function: serde_json::json!({"name": "read"}),
+        }];
+        let input = SummarizationInput::new(Some(&system), &region, &tools);
+        assert_eq!(input.messages.len(), 5);
+        assert_eq!(input.messages[0].content.as_deref(), Some("SYS-PROMPT"));
+        assert_eq!(input.messages[1].content.as_deref(), Some("REGION-USER"));
+        assert_eq!(input.messages[2].tool_calls.as_ref().unwrap()[0].id, "c1");
+        assert_eq!(input.messages[3].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(input.messages[4].role, "user");
+        assert_eq!(input.messages[4].content.as_deref(), Some(SUMMARY_PROMPT));
+        assert_eq!(input.tools.len(), 1);
+        // 无 system 时不插入占位
+        let input2 = SummarizationInput::new(None, &[msg("user", "u")], &[]);
+        assert_eq!(input2.messages.len(), 2);
+        assert_eq!(input2.messages[0].content.as_deref(), Some("u"));
+    }
+
+    /// **前缀复用不变量**（本模块最核心的一条）：
+    /// 压缩请求必须是最近一次对话请求的**真前缀扩展**——即
+    /// `input.messages[0..k] == original[0..k]`（k = system + 被压缩区域），
+    /// 只在末尾多一条压缩指令。只有这样，上游前缀缓存（KV cache）的已缓存 token 才全部命中；
+    /// 一旦把区域拍平成标注文本、或丢掉 system/tools，第一个 token 就分叉，整段缓存作废。
+    #[tokio::test]
+    async fn test_compact_request_is_true_prefix_extension() {
+        let messages = vec![
+            msg("system", "SYSTEM-PROMPT"),
+            msg("user", "u1".repeat(300)),
+            assistant_with_call("c1", "read", r#"{"path":"a.rs"}"#),
+            tool_msg("c1", "r".repeat(300)),
+            msg("user", "keep-tail"),
+        ];
+        let tools = vec![crate::llm::ToolSchema {
+            r#type: "function".into(),
+            function: serde_json::json!({"name": "read", "description": "d", "parameters": {}}),
+        }];
+        let cfg = CompactionConfig {
+            keep_recent_tokens: 20, // 只保留最后一条 user，前面全部进入压缩区域
+            ..Default::default()
+        };
+
+        // 用 channel 把 summarize 收到的输入捞出来做断言
+        let (tx, rx) = tokio::sync::oneshot::channel::<SummarizationInput>();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let summarize: SummarizeFn = Box::new(move |input: SummarizationInput| {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(input);
+            }
+            Box::pin(async { Ok("简短摘要".to_string()) })
+        });
+        compact(&messages, &cfg, &tools, summarize).await.unwrap();
+        let input = rx.await.expect("summarize 应收到输入");
+
+        // 1) 工具 schema 原样携带（丢 tools 会让后续每个 token 失去对齐）
+        assert_eq!(input.tools.len(), 1);
+        assert_eq!(input.tools[0].function["name"], "read");
+        // 2) 结构 = [system] + 被压缩区域原样 + [指令]
+        assert_eq!(input.messages.len(), 5, "应回放 system + u1 + asst + tool + 末尾指令");
+        assert_eq!(input.messages[0].content.as_deref(), Some("SYSTEM-PROMPT"));
+        assert_eq!(input.messages[1].content.as_deref(), Some("u1".repeat(300).as_str()));
+        assert_eq!(input.messages[2].tool_calls.as_ref().unwrap()[0].id, "c1");
+        assert_eq!(input.messages[3].tool_call_id.as_deref(), Some("c1"));
+        // 3) **真前缀**：逐字节等于原请求的同位置消息
+        for (i, m) in input.messages.iter().take(4).enumerate() {
+            assert_eq!(m.role, messages[i].role, "第 {i} 条 role 必须与原文一致");
+            assert_eq!(
+                m.content, messages[i].content,
+                "第 {i} 条 content 必须逐字一致（任何改写都会让前缀缓存失效）"
+            );
+            assert_eq!(
+                m.tool_call_id, messages[i].tool_call_id,
+                "第 {i} 条 tool_call_id 必须一致"
+            );
+        }
+        // 4) 指令只在末尾追加，不插到前面（插到开头就等于新建 system → 缓存零命中）
+        let last = input.messages.last().unwrap();
+        assert_eq!(last.role, "user");
+        assert_eq!(last.content.as_deref(), Some(SUMMARY_PROMPT));
+        assert!(!messages.iter().any(|m| m.content.as_deref() == Some(SUMMARY_PROMPT)));
+    }
+
+    #[tokio::test]
+    async fn test_compact_rejects_non_shrinking_summary() {
+        // 缩小校验：摘要不小于被替换区域时拒绝提交（fail-closed，由调用方降级）
+        let messages = vec![
+            msg("system", "s"),
+            msg("user", "u"),
+            msg("user", "v"),
+        ];
+        let cfg = CompactionConfig {
+            keep_recent_tokens: 1,
+            ..Default::default()
+        };
+        let summarize: SummarizeFn = Box::new(|_i: SummarizationInput| {
+            Box::pin(async { Ok("x".repeat(10_000)) })
+        });
+        let r = compact(&messages, &cfg, &[], summarize).await;
+        assert!(r.is_err(), "摘要未缩小时应报错而非提交");
+    }
+
+    #[tokio::test]
     async fn test_compact_fallback_hard_trim() {
-        // 单个近期组巨大：keep_recent_tokens=100 时最近一组 [asst+tool] 无条件保留，
-        // 加上异常膨胀的摘要后 preliminary 远超 keep_recent_tokens + reserve → 触发硬裁剪兜底，
-        // 兜底预算内只剩摘要 + 最近一组，其他早期组被硬丢（组完整性依然保证）。
+        // 单个近期组巨大：keep_recent_tokens=100 时最近一组 [user2] 无条件保留，
+        // 摘要虽已缩小（过校验），但摘要 + 巨大尾部超过 keep_recent_tokens + reserve →
+        // 触发硬裁剪兜底，兜底预算内只剩摘要 + 最近一组（组完整性依然保证）。
         let messages = vec![
             msg("system", "sys"),
-            msg("user", "u".repeat(500)),
+            msg("user", "u".repeat(5000)),
             assistant_with_call("k1", "read_file", "{}"),
-            tool_msg("k1", "r".repeat(500)),
-            msg("user", "v".repeat(500)),
+            tool_msg("k1", "r".repeat(5000)),
+            msg("user", "v".repeat(5000)),
         ];
         let cfg = CompactionConfig {
             reserve_tokens: 0, // 使兜底阈值取 keep_recent_tokens 本身，便于触发
             keep_recent_tokens: 100,
             enabled: true,
         };
-        let summarize: SummarizeFn = Box::new(|_p: String| {
-            Box::pin(async { Ok("很长的摘要".repeat(200)) }) // 人为膨胀摘要
-        });
-        let result = compact(&messages, &cfg, summarize).await.unwrap();
+        let summarize: SummarizeFn =
+            Box::new(|_p: SummarizationInput| Box::pin(async { Ok("短摘要".to_string()) }));
+        let result = compact(&messages, &cfg, &[], summarize).await.unwrap();
         assert_group_integrity(&result.messages);
         // 最近一组（user 消息）必须幸存
         assert_eq!(result.messages.last().unwrap().role, "user");
-        // 结果 = [system, 膨胀摘要, 最近一组]，中间的 user 与 [asst+tool] 组被硬裁丢弃
+        // 结果 = [system, 摘要, 最近一组]，中间的 user 与 [asst+tool] 组被硬裁丢弃
         assert_eq!(result.messages.len(), 3);
         assert!(!result.messages.iter().any(|m| m.role == "tool"));
         assert!(!result.messages.iter().any(|m| m.tool_calls.is_some()));
         // 被裁掉的 = 早期 user(1) + 兜底硬裁的 asst/tool(2) = 3 条
         assert_eq!(result.dropped_count, 3);
+        assert_eq!(result.superseded_range, Some((1, 3)));
     }
 
     #[tokio::test]
@@ -642,8 +810,8 @@ mod tests {
             ..Default::default()
         };
         let summarize: SummarizeFn =
-            Box::new(|_p: String| Box::pin(async { Err(anyhow::anyhow!("LLM 不可用")) }));
-        let r = compact(&messages, &cfg, summarize).await;
+            Box::new(|_p: SummarizationInput| Box::pin(async { Err(anyhow::anyhow!("LLM 不可用")) }));
+        let r = compact(&messages, &cfg, &[], summarize).await;
         assert!(r.is_err(), "summarize 失败时应向上返回 Err");
     }
 
@@ -652,10 +820,11 @@ mod tests {
         let messages = vec![msg("system", "s"), msg("user", "hello")];
         let cfg = CompactionConfig::default(); // keep_recent_tokens=20000 足够大
         let summarize: SummarizeFn =
-            Box::new(|_p: String| Box::pin(async { Ok("不应被调用".to_string()) }));
-        let result = compact(&messages, &cfg, summarize).await.unwrap();
+            Box::new(|_p: SummarizationInput| Box::pin(async { Ok("不应被调用".to_string()) }));
+        let result = compact(&messages, &cfg, &[], summarize).await.unwrap();
         assert!(result.summary.is_empty());
         assert_eq!(result.dropped_count, 0);
+        assert_eq!(result.superseded_range, None);
         assert_eq!(result.messages.len(), 2);
         assert_eq!(result.tokens_before, result.tokens_after);
     }
@@ -694,20 +863,4 @@ mod tests {
         assert_eq!(t2.last().unwrap().content.as_deref().map(|c| c.len()), Some(4000));
     }
 
-    #[test]
-    fn test_serialize_messages_truncates_tool_results() {
-        let messages = vec![
-            msg("user", "任务"),
-            assistant_with_call("c9", "bash", "dir"),
-            tool_msg("c9", "z".repeat(5000)),
-        ];
-        let text = serialize_messages(&messages);
-        assert!(text.contains("[User]"));
-        assert!(text.contains("[Assistant tool calls]"));
-        assert!(text.contains("bash 参数: dir"));
-        assert!(text.contains("[Tool result (call_id=c9)]"));
-        assert!(text.contains("…(已截断)"));
-        // 工具结果正文被截断到 2000 字符左右，不会全量进入摘要提示词
-        assert!(text.chars().count() < 5000);
-    }
 }

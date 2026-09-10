@@ -64,6 +64,26 @@ pub fn read_text_file(path: &Path) -> std::io::Result<(String, String, String)> 
     Ok((d.text, d.encoding, d.bom))
 }
 
+/// Encode edited text back to the detected source encoding and BOM.
+pub fn encode_text(text: &str, encoding: &str, bom: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = match encoding.to_ascii_uppercase().as_str() {
+        "UTF-16LE" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        "UTF-16BE" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        "UTF-32LE" => text.chars().flat_map(|c| (c as u32).to_le_bytes()).collect(),
+        "UTF-32BE" => text.chars().flat_map(|c| (c as u32).to_be_bytes()).collect(),
+        _ => text.as_bytes().to_vec(),
+    };
+    let prefix: &[u8] = match bom {
+        "UTF-8 BOM" => &[0xEF, 0xBB, 0xBF],
+        "UTF-16LE BOM" => &[0xFF, 0xFE],
+        "UTF-16BE BOM" => &[0xFE, 0xFF],
+        "UTF-32LE BOM" => &[0xFF, 0xFE, 0x00, 0x00],
+        "UTF-32BE BOM" => &[0x00, 0x00, 0xFE, 0xFF],
+        _ => &[],
+    };
+    if prefix.is_empty() { out } else { let mut result = prefix.to_vec(); result.append(&mut out); result }
+}
+
 /// 统一换行符：CRLF 与单独 CR 一律转为 LF。
 fn normalize_newlines(s: &str) -> String {
     if s.contains('\r') {

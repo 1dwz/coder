@@ -381,6 +381,30 @@ impl McpManager {
         self.connect_many(&[name.to_string()]).await;
     }
 
+    /// 重连单个 server 并返回**可展示的结构化结果**（供 `mcp_reconnect` 工具返回）。
+    /// 成功：`{ok: true, name, status: "connected", tools: [...], tools_count}`；
+    /// 失败：`{ok: false, name, error}`（status 仍为 idle/failed）。
+    pub async fn reconnect_status(&self, name: &str) -> serde_json::Value {
+        self.reconnect(name).await;
+        let guard = self.servers.read().await;
+        let Some(s) = guard.iter().find(|s| s.name == name) else {
+            return serde_json::json!({ "ok": false, "name": name, "error": format!("未找到 MCP server `{name}`") });
+        };
+        match &s.status {
+            McpStatus::Connected { tools, .. } => {
+                let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+                serde_json::json!({
+                    "ok": true, "name": name, "status": "connected",
+                    "tools": names, "tools_count": names.len(),
+                })
+            }
+            McpStatus::Failed { error } => {
+                serde_json::json!({ "ok": false, "name": name, "status": "failed", "error": error })
+            }
+            _ => serde_json::json!({ "ok": false, "name": name, "status": "idle", "error": "连接未建立（lazy 未触发或已断开）" }),
+        }
+    }
+
     /// 启用/禁用 server：更新内存配置 → 写回 mcp.json → 禁用则断开、启用则立即连接。
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
         {
@@ -713,5 +737,19 @@ mod tests {
         assert!(!gh.enabled);
         assert_eq!(gh.url.as_deref(), Some("https://api.githubcopilot.com/mcp/"));
         assert_eq!(gh.headers.get("Authorization").map(String::as_str), Some("Bearer x"));
+    }
+
+    #[tokio::test]
+    async fn reconnect_status_unknown_server_returns_error() {
+        // 未知 server：不触网，直接返回 ok:false + error，供 mcp_reconnect 工具如实回报
+        let dir = std::env::temp_dir().join(format!("coder-mcp-reconn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mcp.json"), r#"{ "mcpServers": {} }"#).unwrap();
+        let mgr = McpManager::load(&dir);
+        let r = mgr.reconnect_status("不存在").await;
+        assert_eq!(r.get("ok").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(r.get("name").and_then(|v| v.as_str()), Some("不存在"));
+        assert!(r.get("error").and_then(|v| v.as_str()).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

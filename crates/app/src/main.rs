@@ -18,6 +18,8 @@ mod db;
 mod folders;
 mod llm;
 mod mcp;
+mod paths;
+mod roles;
 mod rules;
 mod routes;
 mod runs;
@@ -29,7 +31,6 @@ mod system_prompt;
 mod tools;
 mod win_dialog;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use state::{AppState, SharedState};
@@ -94,7 +95,7 @@ fn server_port() -> u16 {
 /// → 注册 autopilot runner → 建 autopilot 表 → 恢复遗留 running 任务。
 /// server 与 --unattended 两种模式共用。
 async fn bootstrap() -> anyhow::Result<SharedState> {
-    let data_dir = PathBuf::from(std::env::var("CODER_DATA_DIR").unwrap_or_else(|_| "data".into()));
+    let data_dir = paths::data_dir();
 
     let db = db::Db::open(&data_dir)?;
     // 全局共享带连接超时的 HTTP client（LLM 调用共用）
@@ -157,9 +158,10 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
 /// 把 agent::run_subagent 包装成 subagent::SubagentRunner（签名 (state, 子会话id, task)）：
 /// 创建子任务 run 并执行（事件写入 run_events，子代理进度通过主任务转发）；返回 Option<String> 直接透传。
 fn make_subagent_runner() -> subagent::SubagentRunner {
-    Arc::new(|state, session_id, task| {
+    Arc::new(|state, session_id, task, role| {
         Box::pin(async move {
-            let run = match state.runs.create(&session_id, &task) {
+            // 角色落 runs 表：子代理系统提示词据此注入「通用 + 子代理专属」指令
+            let run = match state.runs.create_with_role(&session_id, &task, role.as_deref()) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!("子代理创建任务失败（同会话可能已有任务在运行）: {e:#}");
@@ -280,7 +282,7 @@ fn print_help() {
          \n\
          环境变量:\n\
            CODER_PORT          HTTP 端口（默认 7610）\n\
-           CODER_DATA_DIR      数据目录（默认 data）\n\
+           CODER_DATA_DIR      数据目录（默认 %APPDATA%\\coder）\n\
          \n\
          配置详见 docs/CONFIGURATION.md"
     );

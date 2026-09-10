@@ -42,12 +42,22 @@ impl RunManager {
     /// 注意：此处**不**注册内存 entry——由执行入口 run_chat/run_subagent 的
     /// `ensure_active` 注册，保证「已注册 = 正在执行」判定唯一且简单。
     pub fn create(&self, session_id: &str, user_content: &str) -> anyhow::Result<Run> {
+        self.create_with_role(session_id, user_content, None)
+    }
+
+    /// 带角色创建任务：`role` 落 runs 表，恢复/续跑与子代理重试都沿用同一角色。
+    pub fn create_with_role(
+        &self,
+        session_id: &str,
+        user_content: &str,
+        role: Option<&str>,
+    ) -> anyhow::Result<Run> {
         if let Ok(Some(r)) = self.db.latest_run(session_id) {
             if r.status == "pending" || r.status == "running" {
                 return Err(anyhow::anyhow!("该会话已有任务在运行中（{}），请等待完成或取消后再发送", r.id));
             }
         }
-        self.db.create_run(session_id, user_content)
+        self.db.create_run(session_id, user_content, role)
     }
 
     /// 执行入口注册活跃 entry（幂等）：entry 已存在（另一执行者在跑，如重复恢复）→ None。
@@ -170,6 +180,17 @@ impl RunSink {
 
     pub fn cancelled(&self) -> bool {
         *self.cancel.borrow()
+    }
+
+    /// 等待取消信号。使用独立 receiver，避免与同步状态检查争用 watch receiver。
+    pub async fn cancelled_changed(&self) -> bool {
+        let mut cancel = self.cancel.clone();
+        if *cancel.borrow() {
+            return true;
+        }
+        let _ = cancel.changed().await;
+        let cancelled = *cancel.borrow();
+        cancelled
     }
 
     pub fn run_id(&self) -> &str {

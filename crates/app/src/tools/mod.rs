@@ -6,6 +6,7 @@
 //! - `execute()`：统一分发，入参 args 中的 cwd 由 agent 循环注入（执行隔离）。
 
 pub mod encoding;
+pub mod edit;
 pub mod exec;
 pub mod fs;
 pub mod guard;
@@ -32,7 +33,7 @@ impl BuiltinTools {
 
     /// 全部内置工具定义（read_file / write_file / edit_file / list_dir + shell 五件套）。
     pub fn all_defs(&self) -> Vec<common::ToolDef> {
-        fs::defs().into_iter().chain(shell_defs()).collect()
+        fs::defs().into_iter().filter(|t| t.name != "edit_file").chain(std::iter::once(edit::def())).chain(shell_defs()).collect()
     }
 
     /// 工具状态（前端展示）：全部工具均为内置、恒在线。
@@ -84,7 +85,7 @@ impl BuiltinTools {
         match tool {
             "read_file" => fs::read_file(&cwd, &args).await,
             "write_file" => fs::write_file(&cwd, &args).await,
-            "edit_file" => fs::edit_file(&cwd, &args).await,
+            "edit_file" => edit::run(&cwd, &args).await,
             "list_dir" => fs::list_dir(&cwd, &args).await,
             "run_command" => exec::run_command(cwd, &args, &self.sh).await,
             "run_background" => tasks::run_background(&self.tm, &self.sh, cwd, &args).await,
@@ -118,7 +119,8 @@ fn shell_defs() -> Vec<common::ToolDef> {
                全量输出落盘并给出路径\n\
              • 危险 kill 拦截：taskkill /IM python|node、Stop-Process -Name 会被拦截，改用端口终止\n\
              stdin 支持：命令需要输入时用 input 参数，如 {\"command\":\"grep ERROR\",\"input\":\"a\\nERROR b\\nc\"}\n\
-             超过 5 分钟的长任务请改用 run_background + wait_task。",
+             超过 5 分钟的长任务请改用 run_background + wait_task。\\n\\\
+             PowerShell 语法：命令由 pwsh -Command 直接执行（argv 直传，无中间 shell），禁止嵌套 powershell/pwsh -NoProfile -Command \\\"...\\\" 包装——外层会把双引号内的 $ 变量先插值成空；含 $ 的字符串用单引号（如 '$f'、'$env:VAR'），字符串内需引号时用反引号转义（`\\\"），不要用反斜杠。",
             serde_json::json!({
                 "type": "object",
                 "properties": {

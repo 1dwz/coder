@@ -1,4 +1,4 @@
-//! Skills：自动加载 `~/.agents/skills`（可经 settings 的 skills_dir 覆盖）。
+//! Skills：自动加载全局技能目录 `<数据目录>/skills`（可经 settings 的 skills_dir 覆盖）。
 //! 每个技能 = 一个子目录，内含 SKILL.md（YAML frontmatter: name/description + 正文）。
 //! 技能清单注入 system prompt；LLM 通过内置 `use_skill` 工具按需加载正文。
 
@@ -19,18 +19,14 @@ pub struct Skill {
     pub path: String,
 }
 
-/// 技能目录：settings.skills_dir 优先，默认 %USERPROFILE%\.agents\skills
+/// 技能目录：settings.skills_dir 优先，默认全局 <数据目录>/skills（%APPDATA%\coder\skills）。
 pub fn resolve_dir(db: &Db) -> PathBuf {
     if let Ok(Some(custom)) = db.get_setting("skills_dir") {
-        let p = PathBuf::from(custom.trim());
         if !custom.trim().is_empty() {
-            return p;
+            return PathBuf::from(custom.trim());
         }
     }
-    std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map(|h| PathBuf::from(h).join(".agents").join("skills"))
-        .unwrap_or_else(|_| PathBuf::from(".agents").join("skills"))
+    crate::paths::skills_dir()
 }
 
 /// 从 SKILL.md 提取 frontmatter 的 name/description（简版解析：前缀匹配）。

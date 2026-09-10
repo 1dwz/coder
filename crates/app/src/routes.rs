@@ -43,6 +43,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/skills", get(list_skills))
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
+        .route("/api/roles", get(list_roles))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/api/dirs", get(list_dirs))
@@ -109,8 +110,21 @@ async fn delete_session(State(state): State<SharedState>, AxumPath(id): AxumPath
     }
 }
 
-async fn list_messages(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
-    match state.db.list_messages(&id) {
+#[derive(Debug, Deserialize)]
+struct MessagesQuery {
+    /// UI 默认展示完整历史；传 0 可仅取未被压缩取代的上下文历史。
+    #[serde(default = "default_true")]
+    include_superseded: bool,
+}
+
+fn default_true() -> bool { true }
+
+async fn list_messages(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    AxumQuery(query): AxumQuery<MessagesQuery>,
+) -> Response {
+    match state.db.list_messages_filtered(&id, query.include_superseded) {
         Ok(m) => Json(m).into_response(),
         Err(e) => server_err(e),
     }
@@ -140,6 +154,9 @@ async fn session_tokens(State(state): State<SharedState>, AxumPath(id): AxumPath
 struct ChatReq {
     session_id: String,
     content: String,
+    /// 可选：本次任务扮演的角色（`.coder/roles/` 中的角色名）。
+    #[serde(default)]
+    role: Option<String>,
 }
 
 /// 提交任务：创建 run（DB pending）→ 后台执行 → 立即返回 202 {run}。
@@ -152,7 +169,10 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
     let Some(_session) = state.db.get_session(&req.session_id).ok().flatten() else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
     };
-    let run = match state.runs.create(&req.session_id, &req.content) {
+    let run = match state
+        .runs
+        .create_with_role(&req.session_id, &req.content, req.role.as_deref())
+    {
         Ok(r) => r,
         Err(e) => {
             return (StatusCode::CONFLICT, Json(serde_json::json!({"error": e.to_string()}))).into_response()
@@ -369,6 +389,48 @@ async fn list_skills(State(state): State<SharedState>) -> Response {
     Json(serde_json::json!({
         "dir": dir.to_string_lossy(),
         "skills": crate::skills::list(&dir),
+    }))
+    .into_response()
+}
+
+/// 角色清单：指定工作区已定义的角色（`.coder/roles/`）。
+///
+/// 返回每类的 `name` / `description` 以及**是否含子代理专属指令**（`has_subagent_only`），
+/// 但**不返回任何指令正文**——通用指令由服务端在运行该角色时注入，专属指令只在子代理侧注入。
+async fn list_roles(State(state): State<SharedState>, AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
+    let cwd = if !q.cwd.trim().is_empty() {
+        q.cwd.trim().to_string()
+    } else if !q.session_id.trim().is_empty() {
+        match state.db.get_session(q.session_id.trim()) {
+            Ok(Some(s)) => s.cwd,
+            _ => {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"})))
+                    .into_response()
+            }
+        }
+    } else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "需要 cwd 或 session_id 参数"})),
+        )
+            .into_response();
+    };
+    let roles = crate::roles::collect(&cwd);
+    let items: Vec<serde_json::Value> = roles
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "name": r.name,
+                "description": r.description,
+                "has_subagent_only": !r.subagent.trim().is_empty(),
+                "has_common": !r.common.trim().is_empty(),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "dir": crate::roles::ROLES_DIR,
+        "global_dir": crate::paths::roles_dir().to_string_lossy(),
+        "roles": items,
     }))
     .into_response()
 }

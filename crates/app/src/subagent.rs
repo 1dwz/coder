@@ -76,8 +76,11 @@ use crate::state::SharedState;
 
 /// 子代理执行器签名：入参 (state, 子会话id, task 任务全文)，返回最终文本（None 视为失败）。
 /// 由集成者包装 agent 循环（如 `agent::run_chat` + 丢弃型 SSE 通道）后注册。
-pub type SubagentRunner =
-    Arc<dyn Fn(SharedState, String, String) -> BoxFuture<'static, Option<String>> + Send + Sync>;
+pub type SubagentRunner = Arc<
+    dyn Fn(SharedState, String, String, Option<String>) -> BoxFuture<'static, Option<String>>
+        + Send
+        + Sync,
+>;
 
 static RUNNER: OnceLock<SubagentRunner> = OnceLock::new();
 
@@ -155,6 +158,10 @@ pub struct SubTask {
     pub description: String,
     /// 完整任务描述（目标 / 验收标准 / 工作目录相对路径说明）
     pub task: String,
+    /// 可选：工作区已定义角色（`.coder/roles/`）的名字。
+    /// 指定后子代理会带上该角色的完整指令（通用 + **子代理专属**），
+    /// 而主 agent 上下文中只有角色的名称与描述。
+    pub role: Option<String>,
 }
 
 /// 执行进度事件（集成者可转成 SSE 事件推给前端）。
@@ -347,7 +354,7 @@ pub fn tool_def() -> ToolSchema {
         r#type: "function".into(),
         function: serde_json::json!({
             "name": TOOL_NAME,
-            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 4），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。",
+            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 4），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。可为子任务指定工作区已定义的专属角色（role 字段），使其带上该角色的专属指令运行。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -368,6 +375,10 @@ pub fn tool_def() -> ToolSchema {
                                 "task": {
                                     "type": "string",
                                     "description": "完整任务描述：必须包含目标、验收标准、以及工作目录相对路径说明（子代理与主会话共享同一工作目录，引用文件请用相对路径）"
+                                },
+                                "role": {
+                                    "type": "string",
+                                    "description": "可选：指定一个工作区已定义的子代理角色（见系统提示中的角色清单）。指定后该子代理会带上这个角色的专属指令运行；留空则按任务描述自行执行。"
                                 }
                             },
                             "required": ["name", "description", "task"]
@@ -410,6 +421,13 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
         let name = get_str("name")?;
         let description = get_str("description")?;
         let task = get_str("task")?;
+        // 可选角色：留空/缺失 = 不指定，子代理按任务描述自行执行
+        let role = obj
+            .get("role")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         if name.is_empty() {
             anyhow::bail!("tasks[{i}].name 不能为空");
         }
@@ -419,7 +437,7 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
         if description.is_empty() {
             anyhow::bail!("tasks[{i}].description 不能为空");
         }
-        out.push(SubTask { name, description, task });
+        out.push(SubTask { name, description, task, role });
     }
     Ok(out)
 }
@@ -512,6 +530,7 @@ async fn run_single(
         session_id: session_id.clone(),
     }).await;
 
+    let sub_role = sub.role.clone();
     let mut last_err = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
         // 重试时给子代理的任务追加失败原因，帮助其调整策略
@@ -530,7 +549,13 @@ async fn run_single(
         tracing::info!("子代理任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（子会话 {session_id}）", run.id);
 
         let started = std::time::Instant::now();
-        let outcome = (runner)(state.clone(), session_id.clone(), task_text).await;
+        let outcome = (runner)(
+            state.clone(),
+            session_id.clone(),
+            task_text,
+            sub_role.clone(),
+        )
+        .await;
         match outcome {
             Some(text) if !text.trim().is_empty() => {
                 run.status = RunStatus::Done;

@@ -862,7 +862,14 @@ fn spawn_stream_reader(
         use futures_util::StreamExt;
         let mut stream = stream;
         loop {
-            match stream.next().await {
+            // 当上层丢弃 StreamReceiver（停止按钮/任务取消）时，关闭 tx 使本任务
+            // 立即退出；退出 async-openai stream 会释放 reqwest response，真正中止 HTTP 请求。
+            let next = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                item = stream.next() => item,
+            };
+            match next {
                 Some(Ok(chunk)) => {
                     for ev in chunk_to_events(chunk) {
                         if tx.send(Ok(ev)).await.is_err() {

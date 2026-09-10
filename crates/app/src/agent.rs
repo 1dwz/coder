@@ -29,6 +29,9 @@ pub async fn run_chat(state: SharedState, run_id: String) -> Option<String> {
 
 /// 子代理入口：由 `subagent::SubagentRunner` 包装调用。
 /// `allow_subagents = false` → 不注册 spawn_subagent 工具，子代理不能再派生子代理（限深 1）。
+///
+/// 子代理的**角色**来自该 run 的 `role` 列（由 runner 创建 run 时写入），
+/// 因此系统提示词会自动带上「通用指令 + 子代理专属指令」（专属段绝不进主 agent）。
 pub async fn run_subagent(state: SharedState, run_id: String) -> Option<String> {
     run_dispatch(state, run_id, false).await
 }
@@ -39,11 +42,22 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
         tracing::warn!(run = %run_id, "任务不存在，跳过执行");
         return None;
     };
+    // 停止按钮可能先于后台 spawn 生效；已取消的 pending run 不得再启动。
+    if run.status == "cancelled" {
+        tracing::info!(run = %run_id, "任务在启动前已被取消，跳过执行");
+        return None;
+    }
     // 防重复执行：另一执行者已注册（如双重恢复调度）→ 静默让位，不重复跑
     let Some(sink) = state.runs.ensure_active(&run_id, &run.session_id) else {
         tracing::warn!(run = %run_id, "任务已在执行中，跳过重复调度");
         return None;
     };
+    // 覆盖「首次读取 pending → cancel_run 落库 → ensure_active 注册」竞态。
+    // 此时主动发送一次信号，下面的 finalize 会发 cancelled 事件并释放 entry。
+    if state.db.get_run(&run_id).ok().flatten().is_some_and(|r| r.status == "cancelled") {
+        state.runs.request_cancel(&run_id);
+        return finalize_run(&state, &run_id, &sink, None).await;
+    }
     if let Err(e) = state.db.update_run_status(&run_id, "running") {
         tracing::error!(run = %run_id, "任务状态更新失败: {e:#}");
     }
@@ -68,7 +82,15 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
         }
         let _ = state.db.touch_session(&run.session_id);
     }
-    let text = run_exec(&state, &run.session_id, &run.user_content, &sink, allow_subagents).await;
+    let text = run_exec(
+        &state,
+        &run.session_id,
+        &run.user_content,
+        &sink,
+        allow_subagents,
+        run.role.as_deref(),
+    )
+    .await;
     finalize_run(&state, &run_id, &sink, text).await
 }
 
@@ -108,6 +130,7 @@ async fn run_exec(
     user_content: &str,
     sink: &RunSink,
     allow_subagents: bool,
+    role_name: Option<&str>,
 ) -> Option<String> {
     let session = match state.db.get_session(session_id) {
         Ok(Some(s)) => s,
@@ -124,6 +147,28 @@ async fn run_exec(
 
     // MCP：任务开始时确保 lazy / 此前失败的 server 已连接（本轮才能注入其工具）
     state.mcp.ensure_all_connected().await;
+
+    // 主 agent 的角色：按名从 `.coder/roles/` 解析；指定的角色不存在时如实告知并继续
+    let active_role: Option<crate::roles::Role> = match role_name.map(str::trim) {
+        Some(n) if !n.is_empty() => match crate::roles::find(&cwd, n) {
+            Some(r) => Some(r),
+            None => {
+                let names: Vec<String> =
+                    crate::roles::collect(&cwd).into_iter().map(|r| r.name).collect();
+                tracing::warn!(
+                    "指定的角色不存在: {}（可用: {}）",
+                    n,
+                    if names.is_empty() { "(无)".into() } else { names.join(", ") }
+                );
+                let _ = sink.emit(&ChatEvent::error(format!(
+                    "角色「{n}」不存在（.coder/roles/ 中未找到），本轮按默认身份执行。可用角色: {}",
+                    if names.is_empty() { "(无)".into() } else { names.join(", ") }
+                )));
+                None
+            }
+        },
+        _ => None,
+    };
 
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(&state).await;
@@ -170,58 +215,114 @@ async fn run_exec(
     if allow_subagents && crate::subagent::has_runner() {
         schemas.push(crate::subagent::tool_def());
     }
+    // MCP 重连工具：始终可用（开发 MCP 时可让 agent 自主"重连 → 试工具"调试循环）。
+    schemas.push(mcp_reconnect_tool_def());
 
-    // 组装会话历史：[system, 历史压缩摘要(role=summary), 其余消息]
-    let history = match state.db.list_messages(session_id) {
+    // 组装会话历史：[system, 历史压缩检查点(role=summary), 其余未被取代的消息]
+    //
+    // **替换语义**：`load_history` 只返回 `superseded_by IS NULL` 的行，所以被压缩过的历史
+    // 天然不会回到上下文——重启重建得到的正是 [摘要 + 保留尾部]，不会「全量旧消息 + 摘要」双重膨胀。
+    let history = match state.db.load_history(session_id) {
         Ok(msgs) => msgs,
         Err(e) => {
             let _ = sink.emit(&ChatEvent::error(format!("读取历史失败: {e}")));
             return None;
         }
     };
+    let (system_text, context_text) =
+        build_system_prompt(&cwd, &state, allow_subagents, active_role.as_ref()).await;
     let mut messages: Vec<ChatMessage> = vec![ChatMessage {
         role: "system".into(),
-        content: Some(build_system_prompt(&cwd, &state, allow_subagents).await),
+        content: Some(system_text),
         tool_calls: None,
         tool_call_id: None,
     }];
-    let mut summary_messages: Vec<ChatMessage> = Vec::new();
-    let mut body_messages: Vec<ChatMessage> = Vec::new();
+    // 与 `messages` 严格等长：每条消息对应的 messages.id（system 与临时/占位消息为 None）。
+    // 压缩落库时靠它把「被替换的后缀区间（位置）」翻译成真实的 DB 行 id 来打 superseded 标记。
+    let mut msg_ids: Vec<Option<i64>> = vec![None];
+    // 上下文段（可用技能 / 项目规则 / 子代理协作）：作为**首轮 user 消息**注入并落库，
+    // 之后进入历史自然复用，不再重复。空则不发。
+    // 判据：历史中已存在以上下文标记开头的 user 消息 → 已注入过，跳过（重启/多轮不重复）。
+    let ctx_mark = crate::roles::CONTEXT_MARK_PREFIX;
+    let already_injected = history.iter().any(|m| {
+        m.role == "user"
+            && m.content
+                .as_deref()
+                .map(|c| c.starts_with(ctx_mark))
+                .unwrap_or(false)
+    });
+    if !context_text.is_empty() && !already_injected {
+        let ctx_msg = format!("{ctx_mark}\n{context_text}");
+        let id = match state.db.insert_message(
+            session_id, "user", Some(&ctx_msg),
+            None, None, None, None, None, None, None, None,
+        ) {
+            Ok(m) => Some(m.id),
+            Err(e) => {
+                tracing::warn!("上下文段落库失败（本轮仅内存生效）: {e:#}");
+                None
+            }
+        };
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: Some(ctx_msg),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+        msg_ids.push(id);
+    }
+    let mut summary_messages: Vec<(ChatMessage, i64)> = Vec::new();
+    let mut body_messages: Vec<(ChatMessage, i64)> = Vec::new();
     for m in &history {
         match m.role.as_str() {
             "summary" => {
-                // 历史压缩摘要：重建到最前（紧跟 system），供 LLM 了解被裁掉的早期上下文
+                // 历史压缩检查点：重建到最前（紧跟 system），供 LLM 了解被裁掉的早期上下文
                 if let Some(cm) = parse_summary_message(m) {
-                    summary_messages.push(cm);
+                    summary_messages.push((cm, m.id));
                 }
             }
-            "user" => body_messages.push(ChatMessage {
-                role: "user".into(),
-                content: m.content.clone(),
-                tool_calls: None,
-                tool_call_id: None,
-            }),
-            "assistant" => body_messages.push(ChatMessage {
-                role: "assistant".into(),
-                content: m.content.clone(),
-                tool_calls: m.tool_calls.as_deref().and_then(|s| serde_json::from_str(s).ok()),
-                tool_call_id: None,
-            }),
-            "tool" => body_messages.push(ChatMessage {
-                role: "tool".into(),
-                content: m.tool_result.clone(),
-                tool_calls: None,
-                tool_call_id: m.tool_call_id.clone(),
-            }),
+            "user" => body_messages.push((
+                ChatMessage {
+                    role: "user".into(),
+                    content: m.content.clone(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                },
+                m.id,
+            )),
+            "assistant" => body_messages.push((
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: m.content.clone(),
+                    tool_calls: m.tool_calls.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+                    tool_call_id: None,
+                },
+                m.id,
+            )),
+            "tool" => body_messages.push((
+                ChatMessage {
+                    role: "tool".into(),
+                    content: m.tool_result.clone(),
+                    tool_calls: None,
+                    tool_call_id: m.tool_call_id.clone(),
+                },
+                m.id,
+            )),
             _ => {}
         }
     }
-    messages.extend(summary_messages);
-    messages.extend(body_messages);
+    for (cm, id) in summary_messages {
+        messages.push(cm);
+        msg_ids.push(Some(id));
+    }
+    for (cm, id) in body_messages {
+        messages.push(cm);
+        msg_ids.push(Some(id));
+    }
     // 读取侧自愈：修复历史中「有 tool_calls 无对应结果」的孤儿消息。
     // 旧版本在客户端断开 / 进程终止时可能把孤儿写进 DB（见 backfill_tool_results 注释），
     // 重开会话时上游会校验配对并返回 400「tool calls and tool results do not match」。
-    heal_orphan_tool_calls(&mut messages);
+    heal_orphan_tool_calls(&mut messages, &mut msg_ids);
     // 最后一条 user 刚插入过，去掉重复拼接（历史里已包含）
 
     // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能 上下文的增强版
@@ -231,10 +332,22 @@ async fn run_exec(
         }
     }
 
+    // 主 agent 的角色指令：作为**末尾 user 消息**追加（保 KV cache 前缀，见 roles 模块文档）。
+    // 必须在上面「user 消息增强」之后——否则该消息会顶替「最后一条 user」，令增强逻辑错位。
+    if allow_subagents {
+        inject_role_notice(&state, session_id, active_role.as_ref(), &mut messages, &mut msg_ids);
+    }
+
     let compaction_cfg = CompactionConfig::default();
-    // 自动压缩被关闭时，保留旧行为：按上下文窗口硬裁剪一次（context_window=0 表示不限制）
+    // 自动压缩被关闭时，保留旧行为：按上下文窗口硬裁剪一次（context_window=0 表示不限制）。
+    // 裁剪同样按替换语义落库，否则重启后「全量历史 + 裁剪结果」双重膨胀。
     if cfg.context_window > 0 && !compaction_cfg.enabled {
-        messages = context::trim_hard(&messages, cfg.context_window);
+        let (trimmed, dropped) = context::trim_hard_report(&messages, cfg.context_window);
+        if dropped > 0 {
+            apply_hard_trim(&state, &session_id, trimmed, dropped, sink, &mut messages, &mut msg_ids);
+        } else {
+            messages = trimmed;
+        }
     }
 
     let max_iterations = crate::settings::max_iterations(&state.db);
@@ -246,15 +359,22 @@ async fn run_exec(
     for _ in 0..max_iterations {
         // 每轮 LLM 调用前的自动压缩检查
         if context::needs_compaction(&messages, cfg.context_window, &compaction_cfg) {
-            match compact_with_llm(&state, &cfg, &messages).await {
-                Ok(res) if res.dropped_count > 0 => {
-                    persist_summary(&state, &session_id, &res);
-                    messages = res.messages;
+            // 自动摘要也是 LLM 请求，停止按钮必须能打断它，不能等摘要完成后才检查取消。
+            let compact_result = tokio::select! {
+                result = compact_with_llm(&state, &cfg, &messages, &schemas) => result,
+                _ = sink.cancelled_changed() => {
+                    tracing::info!(run = %sink.run_id(), "任务在上下文压缩期间被取消");
+                    return None;
                 }
-                Ok(_) => messages = degrade_trim(&cfg, &messages),
+            };
+            match compact_result {
+                Ok(res) if res.dropped_count > 0 => {
+                    apply_compaction(&state, &session_id, &res, sink, &mut messages, &mut msg_ids);
+                }
+                Ok(_) => degrade_trim(&state, &session_id, &cfg, sink, &mut messages, &mut msg_ids),
                 Err(e) => {
                     tracing::warn!("自动压缩失败，降级为硬裁剪: {e:#}");
-                    messages = degrade_trim(&cfg, &messages);
+                    degrade_trim(&state, &session_id, &cfg, sink, &mut messages, &mut msg_ids);
                 }
             }
         }
@@ -264,7 +384,7 @@ async fn run_exec(
             tracing::info!(run = %sink.run_id(), "任务被取消，停止执行");
             return None;
         }
-        let (message, finish_reason, usage) = match stream_round(state, &cfg, session_id, &mut messages, &schemas, sink, &mut recovered_once).await {
+        let (message, finish_reason, usage) = match stream_round(state, &cfg, session_id, &mut messages, &mut msg_ids, &schemas, sink, &mut recovered_once).await {
             Some(m) => m,
             None => return None, // DB 故障或错误已上报
         };
@@ -287,6 +407,7 @@ async fn run_exec(
                         tool_calls: None,
                         tool_call_id: None,
                     });
+                    msg_ids.push(None); // 临时提示消息不入库
                     continue;
                 }
                 let calls_json = serde_json::to_string(&calls).unwrap_or_default();
@@ -306,6 +427,7 @@ async fn run_exec(
                     tool_calls: message.tool_calls.clone(),
                     tool_call_id: None,
                 });
+                msg_ids.push(assistant_msg.as_ref().ok().map(|m| m.id));
                 // 阶段一：解析参数并注入 cwd，按顺序广播全部 ToolStart
                 let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
                 for call in calls {
@@ -396,6 +518,9 @@ async fn run_exec(
                         Some("use_skill") => Ok(serde_json::to_value(
                             crate::skills::execute_use_skill(&state.db, &args),
                         ).unwrap_or_default()),
+                        Some("mcp_reconnect") => {
+                            Ok(run_mcp_reconnect(&state, &args).await)
+                        }
                         Some(name) if name == crate::subagent::TOOL_NAME => {
                             // 由下方 JoinSet 并发执行，这里不会走到
                             Err(format!("内部错误：子代理工具应走并发路径: {name}"))
@@ -443,24 +568,29 @@ async fn run_exec(
                         return None; // DB 故障：以 error 收尾
                     }
                     // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要
-                    if let Err(e) = state.db.insert_message(
+                    let tool_msg_id = match state.db.insert_message(
                         &session_id, "tool", None, None, Some(&call.id), Some(&tool_name),
                         Some(&call.function.arguments), Some(&result_text), None, None, None,
                     ) {
-                        // 入库失败：本轮消息仍继续（内存 messages 已回填），但 DB 会留下孤儿 tool 结果，
-                        // 下次会话将靠 heal_orphan_tool_calls 自愈；此处告警便于排查 DB 故障。
-                        tracing::error!(
-                            call_id = %call.id,
-                            tool = %tool_name,
-                            "tool 结果入库失败（DB 故障？），下次会话将自愈游离消息: {e}"
-                        );
-                    }
+                        Ok(m) => Some(m.id),
+                        Err(e) => {
+                            // 入库失败：本轮消息仍继续（内存 messages 已回填），但 DB 会留下孤儿 tool 结果，
+                            // 下次会话将靠 heal_orphan_tool_calls 自愈；此处告警便于排查 DB 故障。
+                            tracing::error!(
+                                call_id = %call.id,
+                                tool = %tool_name,
+                                "tool 结果入库失败（DB 故障？），下次会话将自愈游离消息: {e}"
+                            );
+                            None
+                        }
+                    };
                     messages.push(ChatMessage {
                         role: "tool".into(),
                         content: Some(result_text),
                         tool_calls: None,
                         tool_call_id: Some(call.id.clone()),
                     });
+                    msg_ids.push(tool_msg_id);
                 }
                 continue; // 带着工具结果继续问 LLM
             }
@@ -485,6 +615,8 @@ async fn run_exec(
                     tool_calls: None,
                     tool_call_id: None,
                 });
+                msg_ids.push(None);
+                msg_ids.push(None);
                 continue;
             }
             let _ = sink.emit(&ChatEvent::error(
@@ -515,15 +647,32 @@ async fn stream_round(
     cfg: &LlmConfig,
     session_id: &str,
     messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
     schemas: &[ToolSchema],
     sink: &RunSink,
     recovered_once: &mut bool,
 ) -> Option<(ChatMessage, Option<String>, Option<TokenUsage>)> {
     loop {
-        let mut rx = match crate::llm::chat_stream_with_retry(&state.http, cfg, messages, schemas).await {
+        // 将取消信号与建连请求竞速：停止按钮不必等待 HTTP 建连/重试退避结束。
+        let stream_result = tokio::select! {
+            result = crate::llm::chat_stream_with_retry(&state.http, cfg, messages, schemas) => result,
+            _ = sink.cancelled_changed() => {
+                tracing::info!(run = %sink.run_id(), "任务在建立 LLM 请求时被取消");
+                return None;
+            }
+        };
+        let mut rx = match stream_result {
             Ok(rx) => rx,
             Err(e) => {
-                if !try_recover(state, cfg, session_id, messages, sink, recovered_once, &e).await {
+                // 压缩恢复本身也可能发起 LLM 请求，必须可被停止按钮打断。
+                let recovered = tokio::select! {
+                    result = try_recover(state, cfg, session_id, messages, msg_ids, schemas, sink, recovered_once, &e) => result,
+                    _ = sink.cancelled_changed() => {
+                        tracing::info!(run = %sink.run_id(), "任务在 LLM 请求恢复期间被取消");
+                        return None;
+                    }
+                };
+                if !recovered {
                     return None;
                 }
                 continue; // 压缩后重试本轮调用
@@ -539,7 +688,16 @@ async fn stream_round(
         let mut usage = None;
         let mut finish_reason = None;
         let mut stream_err: Option<LlmError> = None;
-        while let Some(ev) = rx.recv().await {
+        // rx 被 drop 时会 abort 底层流读取任务，从而真正断开正在进行的 HTTP 请求。
+        loop {
+            let ev = tokio::select! {
+                event = rx.recv() => event,
+                _ = sink.cancelled_changed() => {
+                    tracing::info!(run = %sink.run_id(), "任务在 LLM 流式响应期间被取消");
+                    return None;
+                }
+            };
+            let Some(ev) = ev else { break };
             match ev {
                 Ok(StreamEvent::Delta { text }) => {
                     crate::llm::fold_stream_into(&mut message, &mut usage, &mut finish_reason, &StreamEvent::Delta { text: text.clone() });
@@ -556,8 +714,15 @@ async fn stream_round(
         }
 
         if let Some(e) = stream_err {
-            // 流中断（非建立阶段）错误：同样走一次「压缩后重试」
-            if !try_recover(state, cfg, session_id, messages, sink, recovered_once, &e).await {
+            // 流中断（非建立阶段）错误：同样走一次「压缩后重试」，且可被取消。
+            let recovered = tokio::select! {
+                result = try_recover(state, cfg, session_id, messages, msg_ids, schemas, sink, recovered_once, &e) => result,
+                _ = sink.cancelled_changed() => {
+                    tracing::info!(run = %sink.run_id(), "任务在流恢复期间被取消");
+                    return None;
+                }
+            };
+            if !recovered {
                 return None;
             }
             continue; // 注意：中断前已转发的 delta 会随重试重复，属可接受的降级
@@ -597,6 +762,8 @@ async fn try_recover(
     cfg: &LlmConfig,
     session_id: &str,
     messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+    schemas: &[ToolSchema],
     sink: &RunSink,
     recovered_once: &mut bool,
     e: &LlmError,
@@ -607,36 +774,46 @@ async fn try_recover(
     }
     *recovered_once = true;
     tracing::warn!("LLM 调用失败（{e}），执行强制压缩后重试（仅此一次）");
-    *messages = force_compact(state, cfg, messages, Some(session_id)).await;
+    force_compact(state, cfg, session_id, messages, msg_ids, schemas, sink).await;
     true
 }
 
-/// 强制压缩（忽略阈值判断）：LLM 摘要压缩成功后把摘要以 role="summary" 入库；
-/// 失败 / 无可压缩内容时降级为 trim_hard 硬裁剪。
-/// `session_id` 传 `Some` 时持久化摘要（run_chat 全部路径均传入）。
+/// 强制压缩（忽略阈值判断）：LLM 摘要压缩成功后按替换语义入库；
+/// 失败 / 无可压缩内容时降级为 trim_hard 硬裁剪（同样落库，见 [`degrade_trim`]）。
 async fn force_compact(
     state: &AppState,
     cfg: &LlmConfig,
-    messages: &[ChatMessage],
-    session_id: Option<&str>,
-) -> Vec<ChatMessage> {
-    match compact_with_llm(state, cfg, messages).await {
+    session_id: &str,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+    schemas: &[ToolSchema],
+    sink: &RunSink,
+) {
+    match compact_with_llm(state, cfg, messages, schemas).await {
         Ok(res) if res.dropped_count > 0 => {
-            if let Some(sid) = session_id {
-                persist_summary(state, sid, &res);
-            }
-            res.messages
+            apply_compaction(state, session_id, &res, sink, messages, msg_ids);
         }
-        Ok(_) => degrade_trim(cfg, messages), // 无可压缩内容（单组超大等）
+        // 无可压缩内容（单组超大等）
+        Ok(_) => degrade_trim(state, session_id, cfg, sink, messages, msg_ids),
         Err(e) => {
             tracing::warn!("强制压缩失败，降级为硬裁剪: {e:#}");
-            degrade_trim(cfg, messages)
+            degrade_trim(state, session_id, cfg, sink, messages, msg_ids);
         }
     }
 }
 
 /// 压缩降级：按上下文窗口硬裁剪；窗口未设置（0）时按近期预算（keep_recent_tokens）兜底。
-fn degrade_trim(cfg: &LlmConfig, messages: &[ChatMessage]) -> Vec<ChatMessage> {
+///
+/// 硬裁剪同样按**替换语义落库**：把被丢弃的历史行标记 `superseded_by`（指向本条降级检查点），
+/// 否则重启后全量旧消息会连同裁剪结果一起重建，压缩等于白做。
+fn degrade_trim(
+    state: &AppState,
+    session_id: &str,
+    cfg: &LlmConfig,
+    sink: &RunSink,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) {
     let window = if cfg.context_window > 0 {
         cfg.context_window
     } else {
@@ -644,27 +821,36 @@ fn degrade_trim(cfg: &LlmConfig, messages: &[ChatMessage]) -> Vec<ChatMessage> {
         let kr = CompactionConfig::default().keep_recent_tokens;
         kr + kr / 3
     };
-    context::trim_hard(messages, window)
+    let (trimmed, dropped) = context::trim_hard_report(messages, window);
+    if dropped > 0 {
+        apply_hard_trim(state, session_id, trimmed, dropped, sink, messages, msg_ids);
+    } else {
+        *messages = trimmed;
+    }
 }
 
-/// 用 LLM（chat_with_retry，无 tools）执行一次上下文压缩。
-/// summarize 回调：单条 user 消息 = SUMMARY_PROMPT + 序列化内容，取 content，为空 → Err。
+/// 用 LLM 执行一次上下文压缩（前缀复用：回放原 system + 原 tools + 被压缩区域原样消息，
+/// 末尾追加压缩指令 user 消息，从而与最近一次对话请求共享最长前缀 → 命中上游前缀缓存）。
+///
+/// 摘要调用带**原样 tools**（保前缀对齐）但 `tool_choice` 缺省；`finish_reason == "length"`
+/// 视为失败（fail-closed，由调用方降级硬裁剪），避免把被截断的半截摘要当成检查点。
 async fn compact_with_llm(
     state: &AppState,
     llm_cfg: &LlmConfig,
     messages: &[ChatMessage],
+    schemas: &[ToolSchema],
 ) -> anyhow::Result<context::CompactionResult> {
     let http = state.http.clone();
-    let cfg = llm_cfg.clone();
-    let summarize: context::SummarizeFn = Box::new(move |prompt| {
+    let mut cfg = llm_cfg.clone();
+    // 摘要不需要与主对话等量的输出预算；上限 8192 与 pi 一致，避免摘要调用本身挤爆窗口
+    cfg.max_tokens = cfg.max_tokens.min(SUMMARY_MAX_TOKENS);
+    let tool_schemas: Vec<ToolSchema> = schemas.to_vec();
+    let summarize: context::SummarizeFn = Box::new(move |input: context::SummarizationInput| {
         Box::pin(async move {
-            let msgs = [ChatMessage {
-                role: "user".into(),
-                content: Some(prompt),
-                tool_calls: None,
-                tool_call_id: None,
-            }];
-            let reply = crate::llm::chat_with_retry(&http, &cfg, &msgs, &[]).await?;
+            let reply = crate::llm::chat_with_retry(&http, &cfg, &input.messages, &input.tools).await?;
+            if reply.finish_reason.as_deref() == Some("length") {
+                anyhow::bail!("摘要输出被 max_tokens 截断（finish_reason=length）");
+            }
             reply
                 .message
                 .content
@@ -672,21 +858,200 @@ async fn compact_with_llm(
                 .ok_or_else(|| anyhow::anyhow!("摘要响应为空"))
         })
     });
-    context::compact(messages, &CompactionConfig::default(), summarize).await
+    // tool_schemas 一并传入：SummarizationInput 用它保持前缀字节对齐（见 context::compact 文档）
+    let _ = &tool_schemas;
+    context::compact(messages, &CompactionConfig::default(), schemas, summarize).await
 }
 
-/// 压缩成功后把摘要以 role="summary" 入库：
-/// content 存紧凑 JSON {summary, tokens_before, tokens_after, dropped_count}，便于历史重建。
-fn persist_summary(state: &AppState, session_id: &str, res: &context::CompactionResult) {
-    let content = serde_json::json!({
+/// 摘要调用的输出上限（tokens）：不随主对话 max_tokens 放大，避免压缩调用自身撑爆窗口。
+const SUMMARY_MAX_TOKENS: u64 = 8192;
+
+/// 压缩结果按**替换语义**落库并同步内存消息表。
+///
+/// 步骤：
+/// 1. `res.superseded_range` 是**位置区间**（相对传入的 messages，含首部 system 偏移）；
+///    用并行维护的 `msg_ids` 把它翻译成真实 DB 行 id，只对「有 id 的行」打标记
+///    （system / 临时提示 / 历史占位消息 id 为 None，天然跳过）。
+/// 2. `Db::apply_compaction` 在单事务里插摘要行 + 标记被取代行，返回摘要行 id。
+/// 3. 内存侧用 `res.messages` 替换，并重建与之等长的 `msg_ids`：
+///    [None(system)] + 摘要行 id + 保留尾部的原 id（保留尾部是原序列后缀 → 位置对齐安全）。
+/// 4. 广播 `Compacted` 事件，前端据此刷新消息列表（否则界面仍显示被压缩掉的历史）。
+fn apply_compaction(
+    state: &AppState,
+    session_id: &str,
+    res: &context::CompactionResult,
+    sink: &RunSink,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) {
+    let (start, end) = match res.superseded_range {
+        Some(r) => r,
+        None => return,
+    };
+    // 位置区间 → DB 行 id（跳过 id 为 None 的临时/占位消息）
+    let shadowed: Vec<i64> = msg_ids
+        .iter()
+        .enumerate()
+        .filter(|(i, id)| *i >= start && *i <= end && id.is_some())
+        .filter_map(|(_, id)| *id)
+        .collect();
+
+    let summary_text = checkpoint_envelope(res);
+    let summary_id = match state.db.apply_compaction(
+        session_id,
+        &summary_text,
+        &shadowed,
+        res.dropped_count,
+        res.tokens_before,
+        res.tokens_after,
+    ) {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::error!("压缩落库失败（内存仍按压缩结果继续）: {e:#}");
+            None
+        }
+    };
+
+    // 重建 msg_ids：长度必须与 res.messages 严格一致
+    let new_ids = rebuild_ids_after_compaction(res, end, summary_id, msg_ids);
+    debug_assert_eq!(new_ids.len(), res.messages.len());
+
+    *messages = res.messages.clone();
+    *msg_ids = new_ids;
+
+    let _ = sink.emit(&ChatEvent::Compacted {
+        dropped_count: res.dropped_count,
+        tokens_before: res.tokens_before,
+        tokens_after: res.tokens_after,
+        summary_id,
+    });
+}
+
+/// 构造检查点的**持久化信封**（JSON）。
+///
+/// 为什么不用纯文本：历史重建需要**逐字**的检查点（前缀对齐），UI 需要摘要正文与统计
+/// （折叠了几条、token 变化），二者共存于一行 `role="summary"` 记录中。JSON 信封同时满足，
+/// 且向后兼容——旧库里的纯文本/旧版 JSON 由 [`parse_summary_message`] 兜底解析。
+fn checkpoint_envelope(res: &context::CompactionResult) -> String {
+    serde_json::json!({
         "summary": res.summary,
+        "checkpoint": context::make_summary_message_text(&res.summary),
         "tokens_before": res.tokens_before,
         "tokens_after": res.tokens_after,
         "dropped_count": res.dropped_count,
     })
-    .to_string();
-    if let Err(e) = state.db.insert_message(session_id, "summary", Some(&content), None, None, None, None, None, None, None, None) {
-        tracing::warn!("压缩摘要入库失败: {e}");
+    .to_string()
+}
+
+/// 压缩后重建与 `res.messages` 等长的消息 id 表。
+///
+/// `res.messages` 的结构恒为 `[system?] + [summary] + kept`，其中 `kept` 是原始序列
+/// `[end+1 ..]` 的**后缀切片**（压缩丢的永远是 body 前缀）。因此 kept 里第 `rank` 条消息
+/// 的原始 id 就是 `original_ids[end + 1 + rank]`，位置对齐天然成立。
+///
+/// `system` 行没有 DB id（系统提示词每次动态生成），返回 `None`；
+/// 摘要行是本次新插入的，返回 `Some(summary_id)`。
+fn rebuild_ids_after_compaction(
+    res: &context::CompactionResult,
+    superseded_end: usize,
+    summary_id: Option<i64>,
+    original_ids: &[Option<i64>],
+) -> Vec<Option<i64>> {
+    let has_system = res.messages.first().is_some_and(|m| m.role == "system");
+    let has_summary = res.summary_index.is_some();
+    let kept_len = res
+        .messages
+        .len()
+        .saturating_sub(usize::from(has_system) + usize::from(has_summary));
+    let kept_start = res.messages.len().saturating_sub(kept_len);
+
+    let mut out: Vec<Option<i64>> = Vec::with_capacity(res.messages.len());
+    for (i, m) in res.messages.iter().enumerate() {
+        if m.role == "system" {
+            out.push(None);
+        } else if Some(i) == res.summary_index {
+            out.push(summary_id);
+        } else {
+            let rank = i.saturating_sub(kept_start);
+            out.push(original_ids.get(superseded_end + 1 + rank).copied().flatten());
+        }
+    }
+    out
+}
+
+/// 硬裁剪（降级路径）按替换语义落库：插一条说明性检查点行 + 标记被丢弃的前缀行，
+/// 并同步内存消息表（替换 `messages` 与 `msg_ids`，保证二者仍等长）。
+///
+/// 与 [`apply_compaction`] 的差别：没有 LLM 摘要，检查点内容是固定文案（明示这里发生过无摘要裁剪）。
+fn apply_hard_trim(
+    state: &AppState,
+    session_id: &str,
+    trimmed: Vec<ChatMessage>,
+    dropped: usize,
+    sink: &RunSink,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) {
+    // 被丢弃的是 body 前缀：位置区间 [system_len, system_len + dropped - 1]（首条 system 恒保留）
+    let system_len = messages.first().filter(|m| m.role == "system").map(|_| 1usize).unwrap_or(0);
+    let start = system_len;
+    let end = system_len + dropped - 1;
+    let shadowed: Vec<i64> = msg_ids
+        .iter()
+        .enumerate()
+        .filter(|(i, id)| *i >= start && *i <= end && id.is_some())
+        .filter_map(|(_, id)| *id)
+        .collect();
+
+    let summary_id = if shadowed.is_empty() {
+        None
+    } else {
+        let body = "（较早的对话因超出上下文预算被直接裁掉：此处未生成摘要，仅保留后续对话。\n\
+                    若需要早期细节，请让用户重新提供，或查阅会话原始记录。）";
+        let text = serde_json::json!({
+            "summary": body,
+            "checkpoint": context::make_summary_message_text(body),
+            "tokens_before": 0,
+            "tokens_after": 0,
+            "dropped_count": dropped,
+        })
+        .to_string();
+        match state.db.apply_compaction(
+            session_id,
+            &text,
+            &shadowed,
+            dropped,
+            0,
+            0,
+        ) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                tracing::error!("硬裁剪落库失败（内存仍按裁剪结果继续）: {e:#}");
+                None
+            }
+        }
+    };
+
+    // 重建 msg_ids 对齐 trimmed：保留尾部的原 id 是 msg_ids 的后缀（裁剪丢的是前缀）
+    let kept_len = trimmed.len().saturating_sub(system_len);
+    let mut new_ids: Vec<Option<i64>> = Vec::with_capacity(trimmed.len());
+    if system_len == 1 {
+        new_ids.push(None); // system
+    }
+    new_ids.push(summary_id); // 降级检查点
+    new_ids.extend_from_slice(&msg_ids[msg_ids.len().saturating_sub(kept_len)..]);
+    debug_assert_eq!(new_ids.len(), trimmed.len());
+
+    *messages = trimmed;
+    *msg_ids = new_ids;
+
+    if summary_id.is_some() {
+        let _ = sink.emit(&ChatEvent::Compacted {
+            dropped_count: dropped,
+            tokens_before: 0,
+            tokens_after: 0,
+            summary_id,
+        });
     }
 }
 
@@ -709,18 +1074,25 @@ fn persist_usage(state: &AppState, usage: Option<&TokenUsage>, msg: Option<&crat
 /// 兼容纯文本摘要（JSON 解析失败时把 content 原样当摘要）。
 fn parse_summary_message(m: &crate::db::Message) -> Option<ChatMessage> {
     let content = m.content.as_deref()?;
-    let summary = serde_json::from_str::<serde_json::Value>(content)
-        .ok()
-        .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(str::to_string))
+    let parsed = serde_json::from_str::<serde_json::Value>(content).ok();
+    let text = parsed
+        .as_ref()
+        .and_then(|v| v.get("checkpoint").and_then(|s| s.as_str()))
+        // 兼容：新版信封缺 checkpoint 字段、或旧版 {summary} 信封、或纯文本
+        .map(str::to_string)
+        .or_else(|| {
+            parsed
+                .as_ref()
+                .and_then(|v| v.get("summary").and_then(|s| s.as_str()))
+                .map(context::make_summary_message_text)
+        })
         .unwrap_or_else(|| content.to_string());
-    if summary.trim().is_empty() {
+    if text.trim().is_empty() {
         return None;
     }
     Some(ChatMessage {
         role: "user".into(),
-        content: Some(format!(
-            "[上下文压缩摘要] 以下是对早期对话的结构化摘要，请基于它并结合后续消息继续任务：\n\n{summary}"
-        )),
+        content: Some(text),
         tool_calls: None,
         tool_call_id: None,
     })
@@ -746,6 +1118,7 @@ fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
     match stem.as_str() {
         "use_skill" => Some("use_skill"),
         "spawn_subagent" => Some(crate::subagent::TOOL_NAME),
+        "mcp_reconnect" => Some("mcp_reconnect"),
         _ => None,
     }
 }
@@ -772,7 +1145,9 @@ async fn emit(tx: &tokio::sync::mpsc::Sender<ChatEvent>, ev: ChatEvent) -> bool 
 ///
 /// 仅修复内存中的消息序列，不写回 DB（DB 仍保留原始历史，每次重建都会重新自愈，幂等安全）；
 /// 新产生的中断缺口由 backfill_tool_results 在写入侧兜底。
-fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>) {
+fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>, ids: &mut Vec<Option<i64>>) {
+    // 不变量：messages 与 ids 严格等长（ids[i] 为 messages[i] 的 DB 行 id，None = 临时/占位/system）
+    debug_assert_eq!(messages.len(), ids.len(), "messages 与 msg_ids 必须等长");
     // 当前 assistant 已声明但尚未收到结果的 call_id（按声明顺序）。
     let mut pending: Vec<String> = Vec::new();
     let mut i = 0usize;
@@ -793,13 +1168,14 @@ fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>) {
                             "修复孤儿序列：删除无前置声明的游离 tool 消息"
                         );
                         messages.remove(i);
+                        ids.remove(i);
                     }
                 }
             }
             "assistant" => {
                 // 进入新组前：上一组声明过但结果缺失的调用，在边界处补插占位结果
                 if !pending.is_empty() {
-                    splice_placeholders(messages, &mut i, &pending);
+                    splice_placeholders(messages, ids, &mut i, &pending);
                 }
                 // 重建声明集：取本 assistant 的 tool_calls
                 pending = messages[i]
@@ -812,7 +1188,7 @@ fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>) {
             _ => {
                 // user / summary / 其他角色：消息边界，上一组的缺失结果在此补插占位
                 if !pending.is_empty() {
-                    splice_placeholders(messages, &mut i, &pending);
+                    splice_placeholders(messages, ids, &mut i, &pending);
                     pending.clear();
                 }
                 i += 1;
@@ -827,6 +1203,8 @@ fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>) {
             placeholder_count = placeholders.len(),
             "修复孤儿 assistant：末尾工具调用结果缺失，补插占位"
         );
+        // 占位消息不入库 → id 全为 None
+        ids.extend(std::iter::repeat(None).take(placeholders.len()));
         messages.extend(placeholders);
     }
 
@@ -854,7 +1232,12 @@ fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>) {
 
 /// 在 `index` 处（当前边界消息之前）补插缺失调用 id 的占位 tool 消息，
 /// 并推进 `index` 越过插入内容。返回补插条数。
-fn splice_placeholders(messages: &mut Vec<ChatMessage>, index: &mut usize, ids: &[String]) {
+fn splice_placeholders(
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+    index: &mut usize,
+    ids: &[String],
+) {
     if ids.is_empty() {
         return;
     }
@@ -864,6 +1247,7 @@ fn splice_placeholders(messages: &mut Vec<ChatMessage>, index: &mut usize, ids: 
         placeholder_count = placeholders.len(),
         "修复孤儿 assistant：为缺失的工具调用在消息边界补插占位结果"
     );
+    msg_ids.splice(*index..*index, std::iter::repeat(None).take(placeholders.len()));
     messages.splice(*index..*index, placeholders);
     *index += ids.len();
 }
@@ -886,6 +1270,111 @@ const MAX_FILE_REF_BYTES: usize = 100 * 1024;
 
 /// 解析用户输入中的 @文件引用 与开头 /技能调用，为发给 LLM 的消息附加对应上下文。
 /// 数据库仍存用户原文，保持界面与历史干净。
+/// 角色注入判定（纯函数，便于单测）：需要注入时返回应追加的正文，否则 `None`。
+///
+/// 判据 = 可见历史中**最后一条**角色标记 vs 当前角色应有的标记 `(名, 通用指令指纹)`：
+/// - 相等 → 该角色指令已生效，无需重复；默认身份且历史无标记 → 同样无需（避免每条新会话
+///   都插一条无意义的「恢复默认身份」）。但默认身份若**曾扮演过**角色（历史里有角色标记），
+///   仍需注入一条「恢复默认」以撤销扮演。
+/// - 不等或不存在 → 注入。不存在时只有默认身份会落到「不注入」分支。
+fn role_notice_decision(
+    messages: &[ChatMessage],
+    active_role: Option<&crate::roles::Role>,
+) -> Option<String> {
+    // 只看 user 消息：摘要（role=summary）与工具结果不会以标记开头，不会误判
+    let last = messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == "user")
+        .filter_map(|m| m.content.as_deref())
+        .find_map(crate::roles::parse_mark);
+
+    let want = crate::roles::notice_mark(active_role);
+    let needs = match &last {
+        Some(m) => m != &want,
+        None => active_role.is_some(),
+    };
+    needs.then(|| crate::roles::notice_text(active_role))
+}
+
+/// 主 agent 角色指令的注入：作为**末尾 user 消息**追加并落库。
+///
+/// 为什么不放进 system 段：system 处在 KV cache 前缀最前端，任何字节变化都会让整段前缀
+/// 失效。实测（真实网关，prompt≈12.8k）：角色正文放 system 首位 → 切换命中率 **0%**；
+/// 放 system 末位 → 仍仅 **3%**（上游把 system 视为一个编码单元）；而 system 逐字节不动、
+/// 角色作为末尾 user 消息 → **98.2%**，与「什么都不改」的基线完全一致。
+///
+/// 注入判据 = 可见历史中**最后一条**角色标记是否与当前角色一致（比较「角色名 + 通用指令指纹」）：
+/// - 一致 → 已生效，不重复注入（同角色连发多条消息不会越堆越多）；
+/// - 不一致或不存在 → 注入一条新的角色指令消息。
+///
+/// 由此得到两个自愈性质：
+/// - **改 `.coder/roles/<名>.md` 立即生效**：指纹取自通用指令正文，内容一变判据即不匹配；
+/// - **被压缩折叠后自动重注最新定义**：标记随被折叠的消息一起从可见历史消失，
+///   下次运行重新解析磁盘上的角色文件——即角色指令的有效期天然「到下次压缩为止」。
+///
+/// 默认身份（无角色）且历史中无标记时不注入，避免每条新会话都插一条无意义的「恢复默认」。
+fn inject_role_notice(
+    state: &AppState,
+    session_id: &str,
+    active_role: Option<&crate::roles::Role>,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) {
+    let Some(text) = role_notice_decision(messages, active_role) else {
+        return;
+    };
+    let id = match state.db.insert_message(
+        session_id, "user", Some(&text),
+        None, None, None, None, None, None, None, None,
+    ) {
+        Ok(m) => Some(m.id),
+        Err(e) => {
+            // 落库失败不阻塞任务：本轮内存里仍带上，角色在本轮照样生效
+            tracing::warn!("角色指令落库失败（本轮仅内存生效）: {e:#}");
+            None
+        }
+    };
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content: Some(text),
+        tool_calls: None,
+        tool_call_id: None,
+    });
+    msg_ids.push(id);
+    tracing::debug!(role = active_role.map(|r| r.name.as_str()).unwrap_or("<默认>"), "已注入角色指令");
+}
+
+/// `mcp_reconnect` 工具的实现：重连指定（或全部）MCP server，返回结构化结果。
+/// `server="*"` 时依次重连 `mcp.json` 中全部已配置 server。
+async fn run_mcp_reconnect(state: &AppState, args: &serde_json::Value) -> serde_json::Value {
+    let Some(server) = args.get("server").and_then(|v| v.as_str()).map(str::trim) else {
+        return serde_json::json!({ "ok": false, "error": "缺少 server 参数（server 名称，或 \"*\" 表示全部）" });
+    };
+    if server.is_empty() {
+        return serde_json::json!({ "ok": false, "error": "server 不能为空" });
+    }
+    if server == "*" {
+        let names: Vec<String> = state
+            .mcp
+            .status()
+            .await
+            .iter()
+            .filter_map(|s| s.get("name").and_then(|v| v.as_str()).map(str::to_string))
+            .collect();
+        if names.is_empty() {
+            return serde_json::json!({ "ok": false, "error": "未配置任何 MCP server" });
+        }
+        let mut results = Vec::new();
+        for n in &names {
+            results.push(state.mcp.reconnect_status(n).await);
+        }
+        let all_ok = results.iter().all(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false));
+        return serde_json::json!({ "ok": all_ok, "results": results });
+    }
+    state.mcp.reconnect_status(server).await
+}
+
 fn augment_user_content(state: &AppState, cwd: &str, content: &str) -> String {
     let mut extra = String::new();
     let mut rest = content;
@@ -978,6 +1467,8 @@ async fn load_llm_config(state: &AppState) -> Option<LlmConfig> {
 }
 
 /// 「子代理协作」系统提示词段正文：说明 spawn_subagent 的用法与适用场景。
+const ROLE_HINT_SECTION: &str = r#"本工作区可通过 `.coder/roles/<角色名>.md` 定义**角色**：文件用 frontmatter 写 `name` 与 `description`，正文用 `## 通用指令` 与 `## 子代理专属指令` 两节区分——通用指令用于该角色自身（主 agent 被指定该角色时以一条 role 指令消息下发），子代理专属指令**只**在子代理运行该角色时注入。系统提示中若出现「可调用的子代理角色」清单，说明本工作区已定义角色，派发子任务时用 `role` 字段指定即可。"#;
+
 const SUBAGENT_PROMPT_SECTION: &str = r#"你可以通过内置工具 spawn_subagent 把可并行的独立子任务派发给子代理执行。每个子代理拥有独立会话与全部工具，与主会话共享同一工作目录（引用文件请用相对路径）。
 
 调用方式：tasks 数组，每项包含 name（子代理角色名）、description（一句话职责）、task（完整任务描述：目标 / 验收标准 / 工作目录相对路径说明）。多个子任务并发执行（上限 4），单个任务失败自动重试（最多 3 次）。
@@ -986,30 +1477,131 @@ const SUBAGENT_PROMPT_SECTION: &str = r#"你可以通过内置工具 spawn_subag
 
 结果以 JSON 回填：{"ok": bool, "results": [{run_id, name, status, session_id, result|error}]}；失败项包含 error 字段，你可自行决定重试、换方案或向用户说明，不要假装子任务成功。"#;
 
-/// 结构化系统提示词：SystemPromptBuilder 分段组装（工具/技能/自定义指令/环境）。
-/// `allow_subagents` 为 true 且子代理 runner 已注册时，追加「子代理协作」段
-/// （子代理会话不含该段，保证限深 1）。
-async fn build_system_prompt(cwd: &str, state: &AppState, allow_subagents: bool) -> String {
-    let mut tools = state.tools.all_defs();
-    tools.append(&mut state.mcp.tool_defs().await);
+/// `mcp_reconnect` 工具定义：让 agent 主动重连某个外部 MCP server。
+///
+/// 用于开发/调试 MCP：改完 server 代码后无需人工干预，agent 可自行「重连 → 调工具 → 看结果」
+/// 循环；也用于会话中途某 server 掉线时的自救。（任务开始时本就会 `ensure_all_connected`，
+/// 本工具补齐的是「**任务执行中途按需主动重连**」这一环。）
+fn mcp_reconnect_tool_def() -> ToolSchema {
+    ToolSchema {
+        r#type: "function".into(),
+        function: serde_json::json!({
+            "name": "mcp_reconnect",
+            "description": "重新连接指定的外部 MCP server（先断开再连接），返回连接结果与可用工具清单。\
+                             用于开发/调试 MCP server（改完代码后重连以加载新工具），或会话中途某 server \
+                             掉线、或工具调用报「未知工具」而怀疑该 server 未连接时主动重连。\
+                             也可传 server=\"*\" 依次重连全部已配置的 server。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server 名称（mcp.json 中的键）；传 \"*\" 重连全部"}
+                },
+                "required": ["server"]
+            }
+        }),
+    }
+}
+
+/// 结构化提示词：SystemPromptBuilder 分两层组装。
+///
+/// 返回 `(system, context)`：
+/// - `system`：system 消息（身份 / 环境 / 工作准则 / 行为约束），逐字节稳定。
+/// - `context`：**首轮 user 消息**（可用技能 / 项目规则 / 子代理协作 / 子代理角色），
+///   空串表示不发该消息。
+///
+/// 工具清单**不进**任何文字段：模型经请求的 tools 字段（function call schema）原生获知。
+/// `allow_subagents` 为 true 且子代理 runner 已注册时，追加「子代理协作」段到**上下文**。
+pub async fn build_system_prompt(
+    cwd: &str,
+    state: &AppState,
+    allow_subagents: bool,
+    active_role: Option<&crate::roles::Role>,
+) -> (String, String) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skills = crate::skills::list(&skills_dir);
     let custom = state.db.get_setting("system_prompt").ok().flatten();
     let builder = crate::system_prompt::SystemPromptBuilder::new(cwd)
-        .with_tools(tools.iter().map(|td| (td.name.clone(), td.description.clone())))
         .with_skills(skills.iter().map(|s| (s.name.clone(), s.description.clone())))
         .with_custom_instructions(custom.as_deref())
         .with_environment("");
+
+    // 角色（.coder/roles/）的注入**位置**取决于角色：
+    // - 子代理（allow_subagents=false）：角色进 **system 段**（通用 + 专属）。子代理 run 一次跑完、
+    //   不存在「中途切换角色」，故无前缀反复失效的代价；专属指令隔离在此天然成立。
+    // - 主 agent（allow_subagents=true）：角色**绝不进 system**，改由 `inject_role_notice` 追加一条
+    //   末尾 user 消息（见 `roles::notice_text`）。system 位于 KV cache 前缀最前端，其中任一字节
+    //   变化即令整段前缀失效——实测切换角色时命中率掉到 0~3%；作为末尾 user 消息则可保持 98%。
+    let roles = crate::roles::collect(cwd);
+    let builder = match active_role {
+        Some(r) if !allow_subagents => builder.with_section(
+            "当前角色",
+            &format!(
+                "你正在扮演角色「{}」。以下为该角色指令，全程遵守。\n\n{}",
+                r.name,
+                r.subagent_instructions()
+            ),
+        ),
+        _ => builder,
+    };
+
     let builder = if allow_subagents && crate::subagent::has_runner() {
-        builder.with_section("子代理协作", SUBAGENT_PROMPT_SECTION)
+        // 子代理协作准则 + 可调用的角色清单（仅名称与描述）→ 上下文段
+        let catalog = crate::roles::render_catalog(&roles);
+        let body = if catalog.is_empty() {
+            // 尚未定义角色：告知机制存在，主 agent 可引导用户创建
+            format!("{SUBAGENT_PROMPT_SECTION}\n\n{ROLE_HINT_SECTION}")
+        } else {
+            format!("{SUBAGENT_PROMPT_SECTION}\n\n{catalog}")
+        };
+        builder.with_context_section("子代理协作", &body)
     } else {
         builder
     };
-    // 项目规则：AGENTS.md + .coder/rules/ 自动载入（主 agent 与子代理共用，无人值守同样生效）
+    // 项目规则：AGENTS.md + .coder/rules/ 自动载入（→ 上下文段，随工作区变化，不进 system）
     let rules = crate::rules::collect(cwd);
-    builder
-        .with_section("项目规则", &crate::rules::render(&rules))
-        .build()
+    let mut builder = builder.with_context_section("项目规则", &crate::rules::render(&rules));
+
+    // MCP 连接状态：**只在存在未连接 server 时注入**（全连接时省略，避免噪音与无谓的动态内容）。
+    // 目的：工具清单已移出 system、仅靠请求的 tools 字段传递——若某 server 未连接，其工具在
+    // tools 字段里就是「不存在」。此段如实告知「哪些 server 未连接及原因」，模型据此判断该工具
+    // 是「没连上」而非「不存在」，可主动调用 mcp_reconnect 自救（开发/调试 MCP 时尤其有用）。
+    let mcp_status = state.mcp.status().await;
+    if !mcp_status.is_empty() {
+        let mut lines: Vec<String> = Vec::new();
+        for s in &mcp_status {
+            let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+            let status = s.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            let lifecycle = s.get("lifecycle").and_then(|v| v.as_str()).unwrap_or("eager");
+            let tools_n = s
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            match status {
+                "connected" => lines.push(format!("- {name}（{lifecycle}）：已连接，{tools_n} 个工具")),
+                "failed" => {
+                    let err = s.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                    lines.push(format!("- {name}（{lifecycle}）：连接失败——{err}"));
+                }
+                other => lines.push(format!("- {name}（{lifecycle}）：{other}（未连接）")),
+            }
+        }
+        let any_down = mcp_status.iter().any(|s| {
+            !matches!(s.get("status").and_then(|v| v.as_str()), Some("connected"))
+        });
+        if any_down {
+            let body = format!(
+                "以下外部 MCP server 的状态（工具清单已不在系统提示中，仅通过请求的 tools 字段传递）：\n{}\n\n\
+                 若你需要某 server 的工具但它未在可用工具列表中出现，说明该 server 未连接；\
+                 可调用 `mcp_reconnect(server=\"<名称>\")` 主动重连（开发/调试 MCP server 时，\
+                 改完代码也可用它在会话中途重新加载工具），或告知用户。",
+                lines.join("\n")
+            );
+            builder = builder.with_context_section("MCP 连接状态", &body);
+        }
+    }
+
+    (builder.build_system(), builder.build_context())
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1027,6 +1619,17 @@ pub enum ChatEvent {
     },
     /// 子代理到达终态 done/failed（spawn_subagent 进度事件）
     SubagentDone { run_id: String, name: String, status: String, summary: String },
+    /// 上下文压缩（自动 / 强制 / 降级硬裁剪）已落地：被压缩的历史行已在 DB 标记 superseded，
+    /// 前端应重新拉取消息列表，否则界面仍显示已被替换掉的历史。
+    Compacted {
+        /// 被本次压缩取代（隐藏）的消息条数
+        dropped_count: usize,
+        /// 压缩前后的估算 token（降级硬裁剪路径为 0，表示未做 LLM 估算）
+        tokens_before: u64,
+        tokens_after: u64,
+        /// 生成的检查点消息 id（写入失败时为 None，前端仍应刷新列表）
+        summary_id: Option<i64>,
+    },
     /// 任务被用户取消（POST /api/runs/:id/cancel 协作式信号触发，运行中工具执行完成后停止）
     Cancelled,
     Error { message: String },
@@ -1090,6 +1693,16 @@ mod tests {
         }
     }
 
+    fn role(name: &str, common: &str) -> crate::roles::Role {
+        crate::roles::Role {
+            name: name.into(),
+            description: "d".into(),
+            common: common.into(),
+            subagent: "专属".into(),
+            source: "test".into(),
+        }
+    }
+
     fn user_msg(s: &str) -> ChatMessage {
         ChatMessage {
             role: "user".into(),
@@ -1132,7 +1745,8 @@ mod tests {
             user_msg("用户提问"),
             asst(None, vec![("call_wait", "wait_task")]),
         ];
-        heal_orphan_tool_calls(&mut msgs);
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[2].role, "tool");
         assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_wait"));
@@ -1150,7 +1764,8 @@ mod tests {
             tool_resp("call_edit"),
             user_msg("继续完成"),
         ];
-        heal_orphan_tool_calls(&mut msgs);
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
         // 原 4 条 + 补插 1 条占位
         assert_eq!(msgs.len(), 5);
         // 顺序：asst -> tool(call_edit) -> tool(占位 call_wait) -> user
@@ -1176,7 +1791,8 @@ mod tests {
             asst(None, vec![("call_a", "read_file")]),
             tool_resp("call_a"),
         ];
-        heal_orphan_tool_calls(&mut msgs);
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
         assert_eq!(msgs.len(), 3);
         // 游离 tool 被删除，序列变为 user -> asst(call_a) -> tool(call_a)
         assert_eq!(msgs[1].role, "assistant");
@@ -1194,7 +1810,8 @@ mod tests {
             tool_resp("call_1"),
             user_msg("继续"),
         ];
-        heal_orphan_tool_calls(&mut msgs);
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
         assert_eq!(msgs.len(), 4);
         assert_paired(&msgs);
     }
@@ -1209,10 +1826,66 @@ mod tests {
             tool_resp("call_1"), // 重复结果
             user_msg("继续"),
         ];
-        heal_orphan_tool_calls(&mut msgs);
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
         assert_eq!(msgs.len(), 4);
         assert!(!msgs[..].iter().filter(|m| m.tool_call_id.as_deref() == Some("call_1") && m.role == "tool").count() > 1);
         assert_paired(&msgs);
+    }
+
+    /// 压缩重建 id 表：位置完全对齐（system=None / summary=新 id / 尾部沿用原 id）
+    #[test]
+    fn 压缩后重建消息id表_位置对齐() {
+        use crate::context::CompactionResult;
+        // 原始：[system, u1, a1, u2, a2]（下标 0..4），被取代 [1,3]
+        let original: Vec<Option<i64>> = vec![None, Some(11), Some(12), Some(13), Some(14)];
+        let res = CompactionResult {
+            // 新序列：[system, summary, u2, a2]
+            messages: vec![
+                user_msg("sys-placeholder"),
+                user_msg("摘要"),
+                user_msg("u2"),
+                user_msg("a2"),
+            ],
+            summary: "摘要".into(),
+            tokens_before: 500,
+            tokens_after: 100,
+            dropped_count: 2,
+            summary_index: Some(1),
+            superseded_range: Some((1, 2)),
+        };
+        // 把首条改成真的 system 角色
+        let mut res = res;
+        res.messages[0].role = "system".into();
+
+        // superseded_end = 2 → 保留尾部从原始下标 3 开始
+        let ids = rebuild_ids_after_compaction(&res, 2, Some(99), &original);
+        assert_eq!(ids.len(), res.messages.len());
+        assert_eq!(ids[0], None);          // system：无 DB 行
+        assert_eq!(ids[1], Some(99));      // summary：新插入的检查点行
+        assert_eq!(ids[2], Some(13));      // u2：沿用原 id（原始下标 3 = end+1）
+        assert_eq!(ids[3], Some(14));      // a2：原始下标 4
+    }
+
+    /// 压缩重建 id 表：无 system 的历史（子代理/边界场景）也不能错位
+    #[test]
+    fn 压缩后重建消息id表_无system() {
+        use crate::context::CompactionResult;
+        // 原始：[u1, a1, u2]（下标 0..2），被取代 [0,1] → 新序列 [summary, u2]
+        let original: Vec<Option<i64>> = vec![Some(21), Some(22), Some(23)];
+        let res = CompactionResult {
+            messages: vec![user_msg("摘要"), user_msg("u2")],
+            summary: "摘要".into(),
+            tokens_before: 300,
+            tokens_after: 50,
+            dropped_count: 2,
+            summary_index: Some(0),
+            superseded_range: Some((0, 1)),
+        };
+        let ids = rebuild_ids_after_compaction(&res, 1, Some(77), &original);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], Some(77));  // summary
+        assert_eq!(ids[1], Some(23));  // u2：原始下标 2 = end+1
     }
 
     #[test]
@@ -1229,5 +1902,95 @@ mod tests {
         assert_eq!(resolve_builtin_tool("shell-tool"), None);
         // 任意 xxx-tool 不应误映射到内置
         assert_eq!(resolve_builtin_tool("foo-tool"), None);
+        // MCP 重连工具：规范名与容错名都要命中
+        assert_eq!(resolve_builtin_tool("mcp_reconnect"), Some("mcp_reconnect"));
+        assert_eq!(resolve_builtin_tool("mcp-reconnect"), Some("mcp_reconnect"));
+        assert_eq!(resolve_builtin_tool("MCP_RECONNECT"), Some("mcp_reconnect"));
+    }
+
+    #[test]
+    fn mcp_reconnect工具定义完整() {
+        let td = mcp_reconnect_tool_def();
+        let f = &td.function;
+        assert_eq!(f.get("name").and_then(|v| v.as_str()), Some("mcp_reconnect"));
+        assert!(f
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|d| d.contains("重连"))
+            .unwrap_or(false));
+        // 必填参数 server
+        let params = f.get("parameters").expect("应有 parameters");
+        let required = params.get("required").and_then(|v| v.as_array()).expect("应有 required");
+        assert!(required.iter().any(|v| v.as_str() == Some("server")));
+    }
+
+    #[test]
+    fn 角色注入_首次采纳时注入且不进_system() {
+        let msgs = vec![user_msg("做点事")];
+        let r = role("审查员", "保持只读。");
+        let text = role_notice_decision(&msgs, Some(&r)).expect("首次采纳角色必须注入");
+        // 标记在最前，正文含通用指令，绝不含子代理专属正文
+        let (n, fp) = crate::roles::parse_mark(&text).expect("应带角色标记");
+        assert_eq!(n, "审查员");
+        assert_eq!(fp, crate::roles::fingerprint("保持只读。"));
+        assert!(text.contains("保持只读。"));
+        assert!(!text.contains("专属"), "子代理专属正文泄漏进主 agent 注入");
+    }
+
+    #[test]
+    fn 角色注入_同角色连发不重复注入() {
+        let r = role("审查员", "保持只读。");
+        let msgs = vec![
+            user_msg("第一条"),
+            user_msg(&crate::roles::notice_text(Some(&r))),
+            user_msg("第二条"),
+        ];
+        assert!(
+            role_notice_decision(&msgs, Some(&r)).is_none(),
+            "标记已生效，不应重复注入"
+        );
+    }
+
+    #[test]
+    fn 角色注入_改角色文件后指纹变化即重注() {
+        let old = crate::roles::notice_text(Some(&role("审查员", "旧指令。")));
+        let msgs = vec![user_msg(&old)];
+        let new = role("审查员", "新指令。");
+        let text = role_notice_decision(&msgs, Some(&new)).expect("内容变更后必须重注");
+        assert!(text.contains("新指令。"));
+        assert!(!text.contains("旧指令。"));
+    }
+
+    #[test]
+    fn 角色注入_切换到默认身份时注入恢复消息() {
+        let msgs = vec![user_msg(&crate::roles::notice_text(Some(&role("审查员", "x"))))];
+        let text = role_notice_decision(&msgs, None).expect("曾扮演角色则需注入恢复默认");
+        assert_eq!(
+            crate::roles::parse_mark(&text),
+            Some(("*".to_string(), "-".to_string()))
+        );
+    }
+
+    #[test]
+    fn 角色注入_全程默认身份不注入() {
+        // 从未扮演过角色的普通会话：不该插入任何「恢复默认身份」噪音
+        let msgs = vec![user_msg("你好"), user_msg("继续")];
+        assert!(role_notice_decision(&msgs, None).is_none());
+        // 摘要消息不以标记开头，不应被误判为角色指令
+        let mut with_summary = msgs.clone();
+        with_summary.push(ChatMessage {
+            role: "user".into(),
+            content: Some("## 摘要\n早期上下文……".into()),
+            tool_calls: None,
+            tool_call_id: None,
+        });
+        assert!(role_notice_decision(&with_summary, None).is_none());
+    }
+
+    #[test]
+    fn 角色注入_切换角色时注入新角色() {
+        let msgs = vec![user_msg(&crate::roles::notice_text(Some(&role("审查员", "x"))))];
+        let text = role_notice_decision(&msgs, Some(&role("调研员", "y"))).expect("切角色必须注入");
+        assert_eq!(crate::roles::parse_mark(&text).unwrap().0, "调研员");
     }
 }

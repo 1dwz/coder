@@ -1,4 +1,4 @@
-# build.ps1 — 编译并组装 dist/coder 发布目录（保留 data 文件夹）
+# build.ps1 — 编译并组装 dist/coder 发布目录（数据目录为全局 %APPDATA%\coder）
 # 用法：
 #   pwsh ./build.ps1                 # 完整构建（前端 + 后端 + 组装）
 #   pwsh ./build.ps1 -SkipFrontend   # 跳过前端构建（前端源码未改动时用）
@@ -55,9 +55,8 @@ if ($running) {
     Start-Sleep -Milliseconds 500
 }
 
-# ---------- 4. 组装 dist/coder（保留 data） ----------
+# ---------- 4. 组装 dist/coder ----------
 Write-Host "==> [3/3] 组装 $Dist" -ForegroundColor Cyan
-New-Item -ItemType Directory -Force -Path (Join-Path $Dist 'data') | Out-Null
 
 # 清理旧版本发布目录中的插件产物，避免已废弃的 addon 被误认为仍受支持
 $legacyAddon = Join-Path $Dist 'addon'
@@ -67,11 +66,8 @@ if (Test-Path $legacyAddon) {
 
 Copy-Item (Join-Path $Root 'target\release\coder.exe') $Dist -Force
 
-# dist/coder/data 原样保留，不做任何删除操作
-$dataFiles = Get-ChildItem (Join-Path $Dist 'data') -ErrorAction SilentlyContinue
-if ($dataFiles) {
-    Write-Host "    data 保留: $($dataFiles.Count) 个文件未动" -ForegroundColor Green
-}
+# 数据目录已迁移到全局：%APPDATA%\coder（data.db / mcp.json / skills / roles）
+Write-Host "    数据目录: %APPDATA%\coder （全局，随用户漫游）" -ForegroundColor Green
 
 # ---------- 完成 ----------
 Write-Host ""

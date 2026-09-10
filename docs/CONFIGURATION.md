@@ -15,7 +15,7 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | `llm_models` | JSON 数组，全部模型配置（`ModelCfg`） |
 | `llm_active` | 当前激活的模型名（对应 `llm_models[].name`） |
 | `system_prompt` | 用户附加指令（注入系统提示词「自定义指令」段） |
-| `skills_dir` | 技能目录（默认 `%USERPROFILE%\.agents\skills`） |
+| `skills_dir` | 技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`） |
 | `max_iterations` | Agent 单轮对话最大迭代次数（默认 200，0/未设置恢复默认） |
 
 > 兼容旧版单模型字段：`llm_models` 缺失时会从 `llm_base_url` / `llm_api_key` / `llm_model` 合成；保存时也会反向同步旧字段。
@@ -378,7 +378,24 @@ curl "http://127.0.0.1:7610/api/tools"
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
-| `CODER_DATA_DIR` | `data` | 数据目录（SQLite、autopilot 结果落盘在其 `autopilot/` 子目录） |
+| `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`skills/`、`roles/`、autopilot 结果均在此） |
+
+### 7.1 数据目录布局
+
+所有可变配置与数据统一位于**全局配置目录**（默认 `C:\Users\<用户>\AppData\Roaming\coder`）：
+
+```text
+<数据目录>/data.db      SQLite（会话 / 消息 / 任务 / 设置）
+<数据目录>/mcp.json     MCP server 配置
+<数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
+<数据目录>/roles/       全局角色目录（每个角色一个 <角色名>.md）
+<数据目录>/autopilot/   无人值守结果落盘
+```
+
+解析优先级：`CODER_DATA_DIR` 环境变量 → Windows `%APPDATA%\coder` / 类 Unix `/coder`（未设置则 `~/.local/share/coder`）。
+
+> 角色（Roles）另支持**工作区级** `<工作区>/.coder/roles/`：同名角色以工作区优先，全局角色作为跨项目兜底
+> （见 `docs/USAGE-roles.md`）。技能（Skills）无工作区级目录，仅全局 + 可经 `skills_dir` 覆盖。
 
 示例：
 
@@ -406,7 +423,7 @@ pwsh ./build.ps1 -SkipFrontend
 ```
 
 - **前端已内嵌**：`frontend/dist` 通过 rust-embed 编译进二进制，正常运行无需额外部署前端文件；只有前端源码变更后才需要重新执行 `build.ps1`（或 `npm run build` + `cargo build`）。
-- `build.ps1` 会组装 `dist/coder`（coder.exe + 保留 data 目录），启动方式：`cd dist\coder; .\coder.exe`，访问 `http://127.0.0.1:7610`。
+- `build.ps1` 会组装 `dist/coder`（仅 coder.exe，前端已内嵌），启动方式：`cd dist\coder; .\coder.exe`，访问 `http://127.0.0.1:7610`。数据目录为全局 `%APPDATA%\coder`，与发布目录无关。
 - 验证：`cargo check` → `cargo test -p app` → `cargo build -p app`。
 
 ---

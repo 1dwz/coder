@@ -16,7 +16,8 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 - 完整发布：`pwsh ./build.ps1`
 
 ## 关键路径
-- `crates/app/src/tools/`：内置文件与 shell 工具
+- `crates/app/src/roles.rs`：多角色指令扮演（`.coder/roles/<name>.md` 的通用指令 / 子代理专属指令；注入边界以 allow_subagents 为判据，主 agent 走末尾 user 消息 + `⟦role:名|指纹⟧` 标记，子代理走 system）
+- `crates/app/src/tools/`：内置文件与 shell 工具；`edit.rs` 提供增强编辑能力（批量/多文件/模糊匹配/occurrence/原子预览/编码与行尾保留）
 - `crates/app/src/agent.rs`：Agent 循环与工具分发（run_chat/run_subagent + resume；ChatEvent 含 Cancelled/SubagentStart|Done）
 - `crates/app/src/mcp.rs`：MCP 客户端管理器（连接/工具拉取/调用转发/状态/启停，工具全名 `<server>__<tool>`）
 - `crates/app/src/subagent.rs`：子代理执行器（SubagentRunner + subagent_runs 表；SubagentEvent::Start 带 session_id，前端订阅子 run 渲染工具调用窗口）
@@ -25,6 +26,7 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 - `crates/app/src/db.rs`：runs/run_events 表 + 消息/会话/设置
 - `frontend/src/`：React 前端（api.js 基于 EventSource 订阅 run 事件；输入框模型切换器、子代理执行窗口、设置页 MCP/模型/通用分区、网页文件夹选择器）
 - `.pi/memory/`：Agent 私有项目事实与会话快照（不提交）
+- `.coder/roles/<角色名>.md`：角色定义（frontmatter name/description + `## 通用指令` / `## 子代理专属指令`）
 
 ## 约定
 - 会话 cwd 是文件和命令工具的执行隔离目录。
@@ -32,6 +34,25 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 - `/api/tools` 返回内置工具 + MCP 外部工具清单（mcp_tools 字段）。
 - **子代理执行窗口**：主 run 事件 `subagent_start`（带子会话 session_id）→ 前端轮询该子会话 active-run 拿子 run id → EventSource 订阅其 tool_start/tool_result 渲染到右侧滚动面板；回合结束/切会话清理。
 - **网页文件夹选择器**：`GET /api/dirs?path=`（空 path → 文档目录；响应含 base/drives/bookmarks；跳隐藏与 node_modules/target 等大目录），替换系统目录对话框；书签增删走 `POST /api/bookmarks`、`POST /api/bookmarks/remove`（存 settings 表 ws_bookmarks，逻辑在 `crates/app/src/folders.rs`）。
+## 上下文压缩（2026-09-10）
+- **摘要请求前缀复用**：摘要调用回放 `[原 system, 被压缩区域原样消息, 工具 schema]` + 末尾 user 压缩指令，与最近一次已路由请求构成真前缀 → 命中上游 KV cache（实测 cache_read_tokens=4992）。
+- **压缩＝替换语义**：`messages.superseded_by` 标记被遮蔽行（`surface_seq` 保原位），`load_history` 只取未取代行 → 重启重建天然得到 `[检查点 + 保留尾部]`，不再双重膨胀。
+- 摘要缩小校验失败（摘要 ≥ 被替换区域）→ 拒绝提交并降级 `trim_hard`；`trim_hard` 同样落库。
+- `ChatEvent::Compacted` → 前端刷新消息并重渲染 `SummaryCard`。
+
+## 多角色指令扮演（2026-09-10）
+- 角色定义于 `.coder/roles/<角色名>.md`：frontmatter `name`/`description`，正文用 `## 通用指令` 与 `## 子代理专属指令`。
+- **注入边界**：主 agent 只拿「通用指令」（专属指令正文绝不进主上下文，仅以角色清单的名称+描述体现）；**子代理**拿「通用 + 专属」完整指令。
+- 主 agent 在输入框角色切换器选角色（随 `/api/chat` 的 `role` 落 `runs.role`）；子代理经 `spawn_subagent` 的 `role` 字段指定。
+- 清单 API `GET /api/roles?cwd=|session_id=`（只返回元数据，无正文）。
+- **缓存感知（关键）**：主 agent 的 system 提示词**逐字节稳定**，角色正文**绝不进 system**，改为注入一条末尾 user 消息
+  （标记 `⟦role:<名>|<FNV-1a 指纹>⟧`，`roles::notice_text`/`parse_mark`）。真实网关实测：角色放 system 首位切换命中 **0%**、
+  末位 **3%**，作末尾 user 消息 **98.9%**。**子代理仍走 system**（一次跑完，无中途切换代价）。
+- 注入判据 `agent::role_notice_decision`：可见历史最后一条角色标记 == 当前 `(名, 指纹)` 则不重注；否则注入。
+  由此自愈——**改角色文件立即生效**（指纹变）、**压缩折叠后自动重注最新定义**（标记不可见即重解析磁盘）。
+- system 提示词**不含任何时间戳**（分钟级时间戳会让命中率跨分钟掉到 0%），已加测试锁定「同输入逐字节相同」。
+- 前端 `RoleNoticeCard`（`parseRoleNotice` 正则提取标记）渲染为「角色指令」卡片，标记不显示为原始文本。
+
 - 详细项目事实见 `.pi/memory/facts.md`。
 
 项目使用的外部库 https://github.com/64bit/async-openai

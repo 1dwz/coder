@@ -53,6 +53,41 @@ pub struct Message {
     /// 新写入缓存的输入 tokens（同上，实收时扣除）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<i64>,
+    /// 取代本行的压缩摘要消息 id（NULL = 本行仍可见）。
+    ///
+    /// 压缩采用**替换语义**：被摘要过的历史行不删除，而是标记 `superseded_by=<summary_id>`，
+    /// 使重建模型上下文时（[`Db::load_history`]）自然跳过它们；UI 与审计走 `list_messages` 仍可见全量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<i64>,
+    /// 被取代（压缩）的时间；与 `superseded_by` 同时写入
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compacted_at: Option<String>,
+    /// 表层顺序（surface order）：决定消息在会话流中的呈现位置，NULL 表示按 `id` 排。
+    ///
+    /// 压缩摘要行必须**落在它所取代的那段历史的位置上**，否则 UI 会把检查点卡片渲染到
+    /// 对话末尾（id 是自增的，摘要总是最后插入）。取值 = 被取代区间中最小表层序号 - 0.5，
+    /// 因此严格小于该区间内任何一条、且大于区间之前的任何一条；层层压缩时序号严格递减，
+    /// 天然保持「新检查点取代旧检查点」的相对位置。排序一律 `ORDER BY COALESCE(surface_seq, id)`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface_seq: Option<f64>,
+    pub created_at: String,
+}
+
+/// 一次压缩的记录（审计与统计用；不参与模型上下文重建）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionRecord {
+    pub id: i64,
+    pub session_id: String,
+    /// 生成的摘要消息 id（messages 表中 role="summary" 的行）
+    pub summary_message_id: Option<i64>,
+    /// 被取代区间（messages.id 闭区间）
+    pub start_id: Option<i64>,
+    pub end_id: Option<i64>,
+    /// 被取代的消息条数
+    pub dropped_count: i64,
+    /// 压缩前后的估算 token
+    pub tokens_before: Option<i64>,
+    pub tokens_after: Option<i64>,
     pub created_at: String,
 }
 
@@ -63,6 +98,10 @@ pub struct Run {
     pub id: String,
     pub session_id: String,
     pub user_content: String,
+    /// 本次任务扮演的角色名（`.coder/roles/` 中的角色；None = 默认身份）。
+    /// 落入 runs 表，因此**恢复/续跑与子代理重试都能保持同一角色**。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// user 消息入库后的消息 id（恢复时幂等判断：已入库则不再重复插入）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_message_id: Option<i64>,
@@ -162,6 +201,20 @@ impl Db {
                 total_tokens INTEGER,
                 cache_read_tokens INTEGER,
                 cache_write_tokens INTEGER,
+                superseded_by INTEGER,
+                compacted_at TEXT,
+                surface_seq REAL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS compactions(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                summary_message_id INTEGER,
+                start_id INTEGER,
+                end_id INTEGER,
+                dropped_count INTEGER NOT NULL DEFAULT 0,
+                tokens_before INTEGER,
+                tokens_after INTEGER,
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS settings(
@@ -172,6 +225,7 @@ impl Db {
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
                 user_content TEXT NOT NULL,
+                role TEXT,
                 user_message_id INTEGER,
                 status TEXT NOT NULL,
                 phase TEXT,
@@ -187,10 +241,12 @@ impl Db {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
+            CREATE INDEX IF NOT EXISTS idx_compactions_session ON compactions(session_id, id);
             CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);",
         )?;
         migrate_messages(&conn)?;
+        migrate_runs(&conn)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -251,6 +307,7 @@ impl Db {
         )?;
         conn.execute("DELETE FROM runs WHERE session_id=?1", [id])?;
         conn.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
+        conn.execute("DELETE FROM compactions WHERE session_id=?1", [id])?;
         conn.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         Ok(())
     }
@@ -268,18 +325,25 @@ impl Db {
     // ---------------------------------------------------------------------
 
     /// 插入任务（status=pending，phase=None）。
-    pub fn create_run(&self, session_id: &str, user_content: &str) -> anyhow::Result<Run> {
+    pub fn create_run(
+        &self,
+        session_id: &str,
+        user_content: &str,
+        role: Option<&str>,
+    ) -> anyhow::Result<Run> {
         let id = make_run_id();
         let ts = now();
+        let role = role.map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
         self.lock()?.execute(
-            "INSERT INTO runs(id, session_id, user_content, user_message_id, status, phase, error, created_at, updated_at, finished_at)
-             VALUES(?1,?2,?3,NULL,'pending',NULL,NULL,?4,?4,NULL)",
-            rusqlite::params![id, session_id, user_content, ts],
+            "INSERT INTO runs(id, session_id, user_content, role, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+             VALUES(?1,?2,?3,?4,NULL,'pending',NULL,NULL,?5,?5,NULL)",
+            rusqlite::params![id, session_id, user_content, role, ts],
         )?;
         Ok(Run {
             id,
             session_id: session_id.into(),
             user_content: user_content.into(),
+            role,
             user_message_id: None,
             status: "pending".into(),
             phase: None,
@@ -294,7 +358,7 @@ impl Db {
         self.lock()
             .and_then(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT id, session_id, user_content, user_message_id, status, phase, error, created_at, updated_at, finished_at
+                    "SELECT id, session_id, user_content, role, user_message_id, status, phase, error, created_at, updated_at, finished_at
                      FROM runs WHERE id=?1",
                 )?;
                 let mut rows = stmt.query_map([id], row_to_run)?;
@@ -308,7 +372,7 @@ impl Db {
         self.lock()
             .and_then(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT id, session_id, user_content, user_message_id, status, phase, error, created_at, updated_at, finished_at
+                    "SELECT id, session_id, user_content, role, user_message_id, status, phase, error, created_at, updated_at, finished_at
                      FROM runs WHERE session_id=?1 ORDER BY created_at DESC, id DESC LIMIT 1",
                 )?;
                 let mut rows = stmt.query_map([session_id], row_to_run)?;
@@ -352,7 +416,7 @@ impl Db {
         self.lock()
             .and_then(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT id, session_id, user_content, user_message_id, status, phase, error, created_at, updated_at, finished_at
+                    "SELECT id, session_id, user_content, role, user_message_id, status, phase, error, created_at, updated_at, finished_at
                      FROM runs WHERE status IN ('pending','running') ORDER BY created_at",
                 )?;
                 let rows = stmt.query_map([], row_to_run)?;
@@ -502,6 +566,9 @@ impl Db {
             total_tokens,
             cache_read_tokens: None,
             cache_write_tokens: None,
+            superseded_by: None,
+            compacted_at: None,
+            surface_seq: None,
             created_at: ts,
         })
     }
@@ -510,26 +577,138 @@ impl Db {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
-                    prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, created_at
-             FROM messages WHERE session_id=?1 ORDER BY id ASC",
+                    prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
+                    superseded_by, compacted_at, surface_seq, created_at
+             FROM messages WHERE session_id=?1 ORDER BY COALESCE(surface_seq, id) ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([session_id], row_to_message)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 会话消息（可按需包含/排除被压缩取代的行）。
+    ///
+    /// `include_superseded=false`（默认，UI 展示）只返回可见行；
+    /// `true` 用于审计/调试，返回全量历史。
+    pub fn list_messages_filtered(&self, session_id: &str, include_superseded: bool) -> anyhow::Result<Vec<Message>> {
+        if include_superseded {
+            return self.list_messages(session_id);
+        }
+        self.load_history(session_id)
+    }
+
+    /// 会话内**可见**消息（未被压缩取代）——模型上下文重建专用。
+    ///
+    /// 压缩采用替换语义：被摘要过的历史行不删除，而是标记 `superseded_by` 指向摘要行。
+    /// 本方法只返回 `superseded_by IS NULL` 的行，因此重启重建得到的自然就是
+    /// [摘要行 + 未被取代的尾部]，不会出现「全量历史 + 摘要」双重膨胀。
+    pub fn load_history(&self, session_id: &str) -> anyhow::Result<Vec<Message>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
+                    prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
+                    superseded_by, compacted_at, surface_seq, created_at
+             FROM messages WHERE session_id=?1 AND superseded_by IS NULL
+             ORDER BY COALESCE(surface_seq, id) ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([session_id], row_to_message)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 压缩落库（单事务）：插入摘要行，并把被取代的历史行标记为 `superseded_by`。
+    ///
+    /// - `summary_content` 已是 JSON 信封（`{summary, checkpoint, tokens_before, tokens_after, dropped_count}`），
+    ///   其中 `checkpoint` 是**逐字**的检查点文本（历史重建时原样回放）、`summary` 是正文（UI 展示）；
+    /// - `shadowed_ids` 是被本次摘要取代的 messages.id 列表（可为空，此时仅插摘要行）；
+    /// - 同时写入 `compactions` 审计记录。
+    ///
+    /// 返回摘要行的 id（调用方把它写入内存消息 id 表，保持与 `messages` 等长）。
+    pub fn apply_compaction(
+        &self,
+        session_id: &str,
+        summary_content: &str,
+        shadowed_ids: &[i64],
+        dropped_count: usize,
+        tokens_before: u64,
+        tokens_after: u64,
+    ) -> anyhow::Result<i64> {
+        let ts = now();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        // 摘要行的表层位置 = 被取代区间中最小的表层序号 - 0.5，使其恰好落在该区间的位置上
+        // （而不是追加到会话末尾）。无被取代行时退化为自动 id 排序。
+        let mut surface_seq: Option<f64> = None;
+        if !shadowed_ids.is_empty() {
+            let placeholders = std::iter::repeat("?").take(shadowed_ids.len()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT MIN(COALESCE(surface_seq, CAST(id AS REAL))) FROM messages WHERE session_id=?1 AND id IN ({placeholders})"
+            );
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&session_id];
+            for id in shadowed_ids {
+                params.push(id);
+            }
+            surface_seq = tx.query_row(&sql, params.as_slice(), |r| r.get::<_, Option<f64>>(0))?;
+            if let Some(v) = surface_seq {
+                surface_seq = Some(v - 0.5);
+            }
+        }
+        tx.execute(
+            "INSERT INTO messages(session_id, role, content, prompt_tokens, completion_tokens, total_tokens,
+                                  cache_read_tokens, cache_write_tokens, superseded_by, compacted_at, surface_seq, created_at)
+             VALUES(?1, 'summary', ?2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, ?3, ?4)",
+            rusqlite::params![session_id, summary_content, surface_seq, ts],
+        )?;
+        let summary_id = tx.last_insert_rowid();
+
+        if !shadowed_ids.is_empty() {
+            let placeholders = std::iter::repeat("?").take(shadowed_ids.len()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "UPDATE messages SET superseded_by=?1, compacted_at=?2 WHERE session_id=?3 AND id IN ({placeholders})"
+            );
+            let mut params: Vec<&dyn rusqlite::ToSql> = vec![&summary_id, &ts, &session_id];
+            for id in shadowed_ids {
+                params.push(id);
+            }
+            tx.execute(&sql, params.as_slice())?;
+        }
+
+        let start_id = shadowed_ids.first().copied();
+        let end_id = shadowed_ids.last().copied();
+        tx.execute(
+            "INSERT INTO compactions(session_id, summary_message_id, start_id, end_id, dropped_count, tokens_before, tokens_after, created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            rusqlite::params![
+                session_id,
+                summary_id,
+                start_id,
+                end_id,
+                dropped_count as i64,
+                tokens_before as i64,
+                tokens_after as i64,
+                ts
+            ],
+        )?;
+        tx.commit()?;
+        Ok(summary_id)
+    }
+
+    /// 会话的压缩历史（按时间正序）。
+    pub fn list_compactions(&self, session_id: &str) -> anyhow::Result<Vec<CompactionRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, summary_message_id, start_id, end_id, dropped_count, tokens_before, tokens_after, created_at
+             FROM compactions WHERE session_id=?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([session_id], |r| {
-            Ok(Message {
+            Ok(CompactionRecord {
                 id: r.get(0)?,
                 session_id: r.get(1)?,
-                role: r.get(2)?,
-                content: r.get(3)?,
-                tool_calls: r.get(4)?,
-                tool_call_id: r.get(5)?,
-                tool_name: r.get(6)?,
-                tool_args: r.get(7)?,
-                tool_result: r.get(8)?,
-                prompt_tokens: r.get(9)?,
-                completion_tokens: r.get(10)?,
-                total_tokens: r.get(11)?,
-                cache_read_tokens: r.get(12)?,
-                cache_write_tokens: r.get(13)?,
-                created_at: r.get(14)?,
+                summary_message_id: r.get(2)?,
+                start_id: r.get(3)?,
+                end_id: r.get(4)?,
+                dropped_count: r.get(5)?,
+                tokens_before: r.get(6)?,
+                tokens_after: r.get(7)?,
+                created_at: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -609,35 +788,99 @@ impl Db {
     }
 }
 
+/// messages 行 → Message 结构（列顺序与所有 SELECT 一致）。
+fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        role: r.get(2)?,
+        content: r.get(3)?,
+        tool_calls: r.get(4)?,
+        tool_call_id: r.get(5)?,
+        tool_name: r.get(6)?,
+        tool_args: r.get(7)?,
+        tool_result: r.get(8)?,
+        prompt_tokens: r.get(9)?,
+        completion_tokens: r.get(10)?,
+        total_tokens: r.get(11)?,
+        cache_read_tokens: r.get(12)?,
+        cache_write_tokens: r.get(13)?,
+        superseded_by: r.get(14)?,
+        compacted_at: r.get(15)?,
+        surface_seq: r.get(16)?,
+        created_at: r.get(17)?,
+    })
+}
+
 /// runs 行 → Run 结构（列顺序与所有 SELECT 一致）。
 fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
         id: r.get(0)?,
         session_id: r.get(1)?,
         user_content: r.get(2)?,
-        user_message_id: r.get(3)?,
-        status: r.get(4)?,
-        phase: r.get(5)?,
-        error: r.get(6)?,
-        created_at: r.get(7)?,
-        updated_at: r.get(8)?,
-        finished_at: r.get(9)?,
+        role: r.get(3)?,
+        user_message_id: r.get(4)?,
+        status: r.get(5)?,
+        phase: r.get(6)?,
+        error: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+        finished_at: r.get(10)?,
     })
 }
 
 /// 轻量迁移：为旧库的 messages 表补齐 token 统计列。
 /// SQLite 对「duplicate column name」报错，忽略即可（新库建表时已含这些列）。
-fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {    for col in [
+/// 轻量迁移：为旧库的 messages 表补齐 token 统计列与压缩替换语义列，
+/// 并补建 `compactions` 审计表（新库在建表批中已创建）。
+/// SQLite 无「ADD COLUMN IF NOT EXISTS」，用「duplicate column name」错误识别已存在的列。
+fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
+    for col in [
         "prompt_tokens",
         "completion_tokens",
         "total_tokens",
         "cache_read_tokens",
         "cache_write_tokens",
+        "superseded_by",
     ] {
         if let Err(e) = conn.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {col} INTEGER;")) {
             if !e.to_string().contains("duplicate column name") {
                 return Err(anyhow::anyhow!("迁移 messages.{col} 失败: {e}"));
             }
+        }
+    }
+    if let Err(e) = conn.execute_batch("ALTER TABLE messages ADD COLUMN compacted_at TEXT;") {
+        if !e.to_string().contains("duplicate column name") {
+            return Err(anyhow::anyhow!("迁移 messages.compacted_at 失败: {e}"));
+        }
+    }
+    // 表层顺序列（REAL）：NULL = 按 id 排；摘要行写入被取代区间位置上的序号
+    if let Err(e) = conn.execute_batch("ALTER TABLE messages ADD COLUMN surface_seq REAL;") {
+        if !e.to_string().contains("duplicate column name") {
+            return Err(anyhow::anyhow!("迁移 messages.surface_seq 失败: {e}"));
+        }
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS compactions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            summary_message_id INTEGER,
+            start_id INTEGER,
+            end_id INTEGER,
+            dropped_count INTEGER NOT NULL DEFAULT 0,
+            tokens_before INTEGER,
+            tokens_after INTEGER,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_compactions_session ON compactions(session_id, id);",
+    )?;
+    Ok(())
+}
+/// 轻量迁移：为旧库的 runs 表补齐 `role` 列（角色扮演所属）。
+fn migrate_runs(conn: &Connection) -> anyhow::Result<()> {
+    if let Err(e) = conn.execute_batch("ALTER TABLE runs ADD COLUMN role TEXT;") {
+        if !e.to_string().contains("duplicate column name") {
+            return Err(anyhow::anyhow!("迁移 runs.role 失败: {e}"));
         }
     }
     Ok(())
@@ -646,6 +889,143 @@ fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {    for col in [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 替换语义核心：压缩后 `load_history` 只返回 [摘要 + 未取代尾部]，
+    /// 而 `list_messages`（审计/全量）仍能看到被取代的历史行。
+    #[test]
+    fn compaction_replacement_semantics() {
+        let dir = std::env::temp_dir().join("coder-test-compact-db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        let mut ids = Vec::new();
+        for (role, text) in [("user", "u1"), ("assistant", "a1"), ("user", "u2"), ("assistant", "a2")] {
+            ids.push(
+                db.insert_message(&s.id, role, Some(text), None, None, None, None, None, None, None, None)
+                    .unwrap()
+                    .id,
+            );
+        }
+        // 压缩前 2 条，摘要覆盖它们
+        let summary_id = db
+            .apply_compaction(&s.id, "<compacted-summary>\n摘要\n</compacted-summary>", &ids[..2], 2, 500, 100)
+            .unwrap();
+
+        // 可见历史 = [摘要, u2, a2]（旧的两条被隐藏）
+        let visible = db.load_history(&s.id).unwrap();
+        assert_eq!(visible.len(), 3);
+        assert_eq!(visible[0].id, summary_id);
+        assert_eq!(visible[0].role, "summary");
+        assert_eq!(visible[1].content.as_deref(), Some("u2"));
+        assert_eq!(visible[2].content.as_deref(), Some("a2"));
+        assert!(visible.iter().all(|m| m.superseded_by.is_none()));
+
+        // 全量（审计）仍是 5 条：4 条原始 + 1 条摘要
+        let all = db.list_messages(&s.id).unwrap();
+        assert_eq!(all.len(), 5);
+        let shadowed: Vec<_> = all.iter().filter(|m| m.superseded_by == Some(summary_id)).collect();
+        assert_eq!(shadowed.len(), 2);
+        assert!(shadowed.iter().all(|m| m.compacted_at.is_some()));
+        // list_messages_filtered(false) 与 load_history 等值
+        assert_eq!(db.list_messages_filtered(&s.id, false).unwrap().len(), 3);
+
+        // 审计记录
+        let recs = db.list_compactions(&s.id).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].dropped_count, 2);
+        assert_eq!(recs[0].start_id, Some(ids[0]));
+        assert_eq!(recs[0].end_id, Some(ids[1]));
+        assert_eq!(recs[0].summary_message_id, Some(summary_id));
+
+        // 删会话级联清掉 compactions
+        db.delete_session(&s.id).unwrap();
+        assert!(db.list_compactions(&s.id).unwrap().is_empty());
+        assert!(db.list_messages(&s.id).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 二次压缩：对已有摘要的会话再压一次，旧的摘要可再次被取代（层层替换，不会累积）。
+    #[test]
+    fn compaction_second_pass_supersedes_prior_summary() {
+        let dir = std::env::temp_dir().join("coder-test-compact-2");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        let base = db
+            .insert_message(&s.id, "user", Some("old"), None, None, None, None, None, None, None, None)
+            .unwrap()
+            .id;
+        let s1 = db.apply_compaction(&s.id, "cp1", &[base], 1, 100, 10).unwrap();
+        // 第二次压缩把「摘要1 + base 之后的新消息」一起取代
+        let newer = db
+            .insert_message(&s.id, "assistant", Some("new"), None, None, None, None, None, None, None, None)
+            .unwrap()
+            .id;
+        let s2 = db.apply_compaction(&s.id, "cp2", &[s1, newer], 2, 90, 8).unwrap();
+        let visible = db.load_history(&s.id).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, s2);
+        // 历史共 4 行（base, s1, newer, s2），只有 s2 可见 → 其余 3 行均被取代
+        let all = db.list_messages(&s.id).unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(all.iter().filter(|m| m.superseded_by.is_some()).count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 表层顺序：检查点行必须落在它取代的那段历史**原位**，而不是追加到会话末尾
+    /// （id 自增会让摘要永远排在最后，UI 就会把压缩卡片渲染到最底部）。
+    #[test]
+    fn compaction_summary_keeps_surface_position() {
+        let dir = std::env::temp_dir().join("coder-test-surface-seq");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        let mut ids = Vec::new();
+        for text in ["m1", "m2", "m3", "m4", "m5"] {
+            ids.push(
+                db.insert_message(&s.id, "user", Some(text), None, None, None, None, None, None, None, None)
+                    .unwrap()
+                    .id,
+            );
+        }
+        // 取代前 2 条 → 检查点应出现在 m3 之前
+        let summary_id = db.apply_compaction(&s.id, "cp", &ids[..2], 2, 100, 10).unwrap();
+        let visible = db.load_history(&s.id).unwrap();
+        let order: Vec<&str> = visible.iter().map(|m| m.content.as_deref().unwrap_or("")).collect();
+        assert_eq!(order, vec!["cp", "m3", "m4", "m5"], "检查点应原位替换 m1/m2");
+        assert_eq!(visible[0].id, summary_id);
+        assert!(visible[0].surface_seq.unwrap() < visible[1].surface_seq.unwrap_or(visible[1].id as f64));
+
+        // 二次压缩：取代 [检查点, m3]，新检查点仍应排在 m4 之前且早于旧检查点
+        let s2 = db.apply_compaction(&s.id, "cp2", &[summary_id, ids[2]], 2, 90, 8).unwrap();
+        let visible2 = db.load_history(&s.id).unwrap();
+        let order2: Vec<&str> = visible2.iter().map(|m| m.content.as_deref().unwrap_or("")).collect();
+        assert_eq!(order2, vec!["cp2", "m4", "m5"]);
+        assert_eq!(visible2[0].id, s2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 迁移幂等：对同一库重复 open 不报错，且新增列可读写。
+    #[test]
+    fn migration_idempotent_and_columns_present() {
+        let dir = std::env::temp_dir().join("coder-test-migrate-idem");
+        let _ = std::fs::remove_dir_all(&dir);
+        let s_id;
+        {
+            let db = Db::open(&dir).unwrap();
+            let s = db.create_session(r"D:\tmp\demo").unwrap();
+            s_id = s.id.clone();
+            db.insert_message(&s.id, "user", Some("x"), None, None, None, None, None, None, None, None)
+                .unwrap();
+        }
+        // 第二次 open 触发 migrate_messages（全部列已存在 → 走 duplicate column 分支）
+        let db = Db::open(&dir).unwrap();
+        let msgs = db.list_messages(&s_id).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].superseded_by.is_none());
+        assert_eq!(db.list_compactions(&s_id).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn session_id_format() {
@@ -746,7 +1126,7 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         // create_run：pending，user_message_id 未回填
-        let run = db.create_run(&s.id, "hello").unwrap();
+        let run = db.create_run(&s.id, "hello", None).unwrap();
         assert_eq!(run.status, "pending");
         assert!(run.user_message_id.is_none());
         // user 消息回填幂等标志
@@ -775,7 +1155,7 @@ mod tests {
         assert!(db.get_run(&run.id).unwrap().unwrap().finished_at.is_some());
         assert!(db.list_recoverable_runs().unwrap().is_empty());
         // 第二个 pending run 可恢复
-        let run2 = db.create_run(&s.id, "task2").unwrap();
+        let run2 = db.create_run(&s.id, "task2", None).unwrap();
         let rec = db.list_recoverable_runs().unwrap();
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0].id, run2.id);

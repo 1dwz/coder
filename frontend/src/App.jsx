@@ -4,7 +4,7 @@ import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import DOMPurify from 'dompurify'
 import {
-  getSessions, getMessages, createSession, deleteSession,
+  getSessions, getMessages, createSession, deleteSession, getRoles,
   getSettings, putSettings, getTools, getSkills, getFiles,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
@@ -395,13 +395,15 @@ function fmtDuration(ms) {
 }
 
 /// 流式中显示原始文本，避免每个 delta 都跑 marked + DOMPurify。
+/// 注意：流式与最终（Markdown）两态必须**同样剥掉开头换行**，否则 streaming→done 切换瞬间
+/// 内容会因空行差一跳（视觉闪烁）。
 function AssistantBody({ msg }) {
+  // pre-wrap 会把文本开头的换行(模型常以 \n 开头/工具后先空行)渲染成整行空白 → 剥掉，避免工具卡与文字间出现大空隙
+  const text = (msg.content || '').replace(/^\n+/, '')
   if (msg.streaming) {
-    // pre-wrap 会把文本开头的换行(模型常以 \n 开头/工具后先空行)渲染成整行空白 → 剥掉，避免工具卡与文字间出现大空隙
-    const text = (msg.content || '').replace(/^\n+/, '')
     return <div className="assistant-body assistant-body-streaming">{text}</div>
   }
-  return <div className="assistant-body"><Markdown text={msg.content} /></div>
+  return <div className="assistant-body"><Markdown text={text} /></div>
 }
 
 /// 阶段指示（发送后/思考/工具执行等空白期给用户反馈，避免"发送了却没反应"）
@@ -418,8 +420,156 @@ function WorkChip({ phase, visible }) {
   )
 }
 
+/// MCP server 卡片（设置页）：连接状态 + 工具清单（可展开）+ 重连/断开/启用。
+/// 状态语义：connected 正常 / failed 连接失败（红色，展示原因）/ idle 未连接（灰，lazy 未触发）/
+/// connecting 连接中（脉冲）。未连接时高亮「重连」以引导操作。
+function McpCard({ s, busy, onReconnect, onStop, onToggle }) {
+  const [toolsOpen, setToolsOpen] = useState(false)
+  const connected = s.status === 'connected'
+  const tools = Array.isArray(s.tools) ? s.tools : []
+  const statusText = { connected: '已连接', connecting: '连接中', failed: '失败', idle: '未连接' }[s.status] || s.status
+  return (
+    <div className={`mcp-card ${connected ? 'ok' : ''} ${s.status === 'failed' ? 'bad' : ''}`}>
+      <div className="mcp-head">
+        <span className={`mcp-dot ${s.status}`} title={s.status} />
+        <b className="mcp-name" title={s.name}>{s.name}</b>
+        <span className="mcp-meta" title={`传输：${s.transport}；生命周期：${s.lifecycle}`}>{s.transport} · {s.lifecycle}</span>
+        <span className={`mcp-status ${s.status}`}>{statusText}</span>
+        {s.enabled === false && <span className="mcp-off">已禁用</span>}
+      </div>
+      {s.error && <div className="mcp-error" title={s.error}>{s.error}</div>}
+      <div className="mcp-tools">
+        {connected
+          ? (tools.length
+            ? <>
+                <span className="mcp-tools-sum" onClick={() => setToolsOpen(!toolsOpen)}>
+                  共 {tools.length} 个工具 {tools.length > 6 && <span className={`chev ${toolsOpen ? 'open' : ''}`}><IcoChevron size={11} /></span>}
+                </span>
+                <span className="mcp-tools-names">
+                  <code>{toolsOpen ? tools.join('</code> <code>') : tools.slice(0, 6).join('</code> <code>')}{!toolsOpen && tools.length > 6 ? ' …' : ''}</code>
+                </span>
+              </>
+            : '0 个工具')
+          : (s.enabled === false ? '已禁用' : '未连接，无工具')}
+      </div>
+      <div className="mcp-actions">
+        <label className="chk" title="启用/禁用该 server（禁用立即断开并移除工具）">
+          <input type="checkbox" checked={s.enabled !== false} disabled={busy}
+            onChange={(e) => onToggle(e.target.checked)} /> 启用
+        </label>
+        <span className="spacer" />
+        <button className="btn small" disabled={busy || s.status === 'connecting'}
+          onClick={onReconnect}>重连</button>
+        <button className="btn small" disabled={busy || !connected}
+          onClick={onStop}>断开</button>
+      </div>
+    </div>
+  )
+}
+
+/// 压缩检查点卡片：展示 role="summary" 的上下文压缩结果（默认折叠，点击展开摘要正文）。
+/// content 可能是检查点纯文本（<compacted-summary>…</compacted-summary>）或旧版 JSON。
+function SummaryCard({ msg }) {
+  const meta = parseJson(msg.content)
+  // 新版持久化是 JSON 信封 {summary, checkpoint, tokens_before, tokens_after, dropped_count}
+  const env = meta && typeof meta === 'object' && !Array.isArray(meta) ? meta : null
+  const summary = (env && typeof env.summary === 'string') ? env.summary : (msg.content || '')
+  const dropped = env ? env.dropped_count : null
+  const before = env ? env.tokens_before : null
+  const after = env ? env.tokens_after : null
+  const [open, setOpen] = useState(false)
+  // 被取代的历史行（替换语义下不再进入上下文），前端默认隐藏；此卡片是它们的替身。
+  return (
+    <div className={`summary-card ${open ? 'open' : ''}`}>
+      <div className="summary-head" onClick={() => setOpen(!open)}>
+        <span className="ico"><IcoChevron /></span>
+        <span className="label">上下文压缩检查点</span>
+        {dropped > 0 && <span className="meta">{dropped} 条早期消息已折叠</span>}
+        {before > 0 && after > 0 && <span className="meta dim-text">≈{before} → {after} tokens</span>}
+        <span className="chev"><IcoChevron /></span>
+      </div>
+      <div className="summary-body">
+        <Markdown text={summary} />
+      </div>
+    </div>
+  )
+}
+
+/// 角色标记解析：正文以 ⟦role:<名>|<指纹>⟧ 开头（默认身份名 = `*`）时返回 {name, body}。
+const ROLE_MARK_RE = /^⟦role:([^|⟧]*)\|([^⟧]*)⟧\n?/
+
+function parseRoleNotice(content) {
+  const m = ROLE_MARK_RE.exec(content || '')
+  if (!m) return null
+  return { name: m[1] === '*' ? '' : m[1], body: (content || '').slice(m[0].length) }
+}
+
+/// 角色指令消息卡片：主 agent 采纳/切换角色时由服务端追加（末尾 user 消息）。
+/// 默认身份 + 空正文 = 「恢复默认身份」的收尾标记，不渲染。
+function RoleNoticeCard({ msg, parsed }) {
+  const [open, setOpen] = useState(false)
+  if (!parsed.name) return null
+  return (
+    <div className={`role-notice ${open ? 'open' : ''}`}>
+      <div className="role-notice-head" onClick={() => setOpen(!open)}>
+        <span className="ico"><IcoChevron /></span>
+        <span className="label">角色指令</span>
+        <span className="name">{parsed.name}</span>
+        <span className="chev"><IcoChevron /></span>
+      </div>
+      <div className="role-notice-body">
+        <Markdown text={parsed.body} />
+      </div>
+    </div>
+  )
+}
+
+/// 上下文段标记：正文以 ⟦ctx⟧ 开头（首轮注入的 user 消息：技能 / 项目规则 / MCP 状态 等）。
+/// 单独解析以便渲染为可折叠卡片，避免大段工作区规则以裸气泡淹没对话。
+const CTX_MARK = '⟦ctx⟧'
+
+function parseContextNotice(content) {
+  const c = content || ''
+  if (!c.startsWith(CTX_MARK)) return null
+  return { body: c.slice(CTX_MARK.length).replace(/^\n+/, '') }
+}
+
+/// 工作区上下文卡片：内容随工作区变化（技能/项目规则/MCP 连接状态），默认折叠。
+function ContextCard({ parsed }) {
+  const [open, setOpen] = useState(false)
+  // 概要用**已知的顶层分段名**（正文内的 AGENTS.md 标题不算），只在存在时展示
+  const KNOWN = ['可用技能', '子代理协作', '项目规则', 'MCP 连接状态']
+  const sections = KNOWN.filter((t) => parsed.body.includes(`## ${t}`))
+  const bytes = new Blob([parsed.body]).size
+  return (
+    <div className={`ctx-notice ${open ? 'open' : ''}`}>
+      <div className="ctx-notice-head" onClick={() => setOpen(!open)}>
+        <span className="ico"><IcoChevron /></span>
+        <span className="label">工作区上下文</span>
+        {sections.length > 0 && <span className="meta">{sections.join(' · ')}</span>}
+        <span className="meta dim-text">{bytes > 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`}</span>
+        <span className="chev"><IcoChevron /></span>
+      </div>
+      <div className="ctx-notice-body">
+        <Markdown text={parsed.body} />
+      </div>
+    </div>
+  )
+}
+
 function MessageView({ msg }) {
+  if (msg.role === 'summary') {
+    return <SummaryCard msg={msg} />
+  }
   if (msg.role === 'user') {
+    const cn = parseContextNotice(msg.content)
+    if (cn) return <ContextCard parsed={cn} />
+    const rn = parseRoleNotice(msg.content)
+    if (rn) {
+      const card = <RoleNoticeCard msg={msg} parsed={rn} />
+      // 恢复默认身份的标记（无角色名）无需渲染；但若正文非空（如普通消息以标记开头）仍按普通消息走
+      return rn.name ? card : null
+    }
     return <div className="msg-user"><div className="bubble"><Markdown text={msg.content} /></div></div>
   }
   if (msg.role === 'assistant') {
@@ -455,6 +605,9 @@ export default function App() {
   const [mcpServers, setMcpServers] = useState([])
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
+  const [roles, setRoles] = useState([])                        // 当前工作区可用角色（.coder/roles/）
+  const [role, setRole] = useState('')                          // 本次任务扮演的角色（空 = 默认身份）
+  const [rolePickerOpen, setRolePickerOpen] = useState(false)   // 输入框角色切换下拉
   // 子代理执行窗口：{[saRunId]: { name, status, session_id, summary, tools:[{id,tool,args,result,elapsed_ms,running}] }}
   const [subagents, setSubagents] = useState({})
   const [subagentOpen, setSubagentOpen] = useState(true)  // 子代理窗口折叠
@@ -475,9 +628,12 @@ export default function App() {
   const allFilesRef = useRef(null)                      // 当前会话文件列表缓存
   const bottomRef = useRef(null)
   const runSubRef = useRef(null)                        // 当前会话活跃 run 的 EventSource 订阅
+  const replayingRunRef = useRef(false)                // 恢复任务的历史事件直接落地，不播放打字机
   const activeRunRef = useRef(null)                     // 当前回合 run id（停止按钮 → cancelRun）
+  const cancelRequestedRef = useRef(false)              // POST /api/chat 尚未返回时记录停止意图
   const taRef = useRef(null)
-const pickerRef = useRef(null)                            // 输入框模型切换下拉（点击外部收起）
+  const pickerRef = useRef(null)                            // 输入框模型切换下拉（点击外部收起）
+  const rolePickerRef = useRef(null)                        // 输入框角色切换下拉（点击外部收起）
   const turnRef = useRef({ assistantId: null })        // 当前回合：用于工具调用插在 assistant 气泡之间
   const busyRef = useRef(false)                        // busy 镜像：定时器回调里读最新值
   busyRef.current = busy
@@ -672,27 +828,24 @@ const pickerRef = useRef(null)                            // 输入框模型切�
   }
 
   useEffect(() => {
-    refreshSessions()
+    // 首屏并行加载基础数据；会话列表完成后恢复上次打开的会话。
+    getSessions().then((ss) => {
+      setSessions(ss)
+      const saved = localStorage.getItem('coder:session')
+      const session = ss.find((x) => x.id === saved)
+      if (session) openSession(session)
+    }).catch((e) => setError(String(e.message || e)))
     refreshTools()
     refreshSkills()
     refreshMcp()
     getSettings().then(setSettings).catch(() => {})
     const t = setInterval(refreshTools, 8000) // 插件热替换后自动刷新状态
-    // 点击输入框模型切换器外部时收起下拉
     const onDocClick = (e) => {
       if (pickerRef.current && !pickerRef.current.contains(e.target)) setModelPickerOpen(false)
+      if (rolePickerRef.current && !rolePickerRef.current.contains(e.target)) setRolePickerOpen(false)
     }
     document.addEventListener('mousedown', onDocClick)
     return () => { clearInterval(t); document.removeEventListener('mousedown', onDocClick) }
-    // F5 后恢复上次会话：若其有运行中任务，openSession 会自动恢复订阅（事件重放重建视图）
-    const saved = localStorage.getItem('coder:session')
-    if (saved) {
-      getSessions().then((ss) => {
-        const s = ss.find((x) => x.id === saved)
-        if (s) openSession(s)
-      }).catch(() => {})
-    }
-    return () => clearInterval(t)
   }, [])
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages])
@@ -783,7 +936,7 @@ const pickerRef = useRef(null)                            // 输入框模型切�
 
   // 恢复运行中任务：user 行 + 空 assistant，后续由事件重放（seq 0 起）逐步重建工具卡/文本/usage。
   // 重放完整覆盖 run 已产生的事件（delta 中间文本、进行中工具卡等都在事件日志里），因此视图可精确还原。
-  function restoreRun(s, run) {
+  function restoreRun(s, run, history = []) {
     closeRunSub()
     const turnId = Date.now()
     const turnNo = ++turnNoRef.current
@@ -794,10 +947,15 @@ const pickerRef = useRef(null)                            // 输入框模型切�
     lastEventAtRef.current = Date.now()
     runningToolsRef.current = 0
     resetTypewriter()
+    replayingRunRef.current = true
     setRunPhase(run.phase === 'tool' || run.phase === 'subagent' ? run.phase : 'thinking')
     setBusy(true)
+    // 先一次性显示已落库历史，再把当前运行回合的输出接在末尾。
+    // 不重复插入 user：任务提交时用户消息通常已经落库。
+    const hasRunUser = history.some((m) => m.role === 'user' && m.content === run.user_content)
     setMessages([
-      { id: turnId, role: 'user', content: run.user_content },
+      ...history,
+      ...(hasRunUser ? [] : [{ id: turnId, role: 'user', content: run.user_content }]),
       { id: initialAssistantId, role: 'assistant', content: '', streaming: true },
     ])
     runSubRef.current = subscribeRun(run.id,
@@ -811,6 +969,15 @@ const pickerRef = useRef(null)                            // 输入框模型切�
     closeRunSub() // 切走旧会话订阅；后台任务不受影响
     resetSubagents() // 子代理执行窗口属于旧回合，切换会话即清空
     localStorage.setItem('coder:session', s.id) // 记住当前会话：F5 后自动回来并恢复运行中任务
+    // 角色清单随工作区变化：拉取当前会话所属工作区的可用角色
+    getRoles(s.id)
+      .then((r) => {
+        const list = r?.roles || []
+        setRoles(list)
+        // 已选角色在新工作区不存在 → 回落默认身份，避免误用同名/失效角色
+        setRole((cur) => (cur && !list.some((x) => x.name === cur) ? '' : cur))
+      })
+      .catch(() => setRoles([]))
     // 切会话先清 token 面板，再从后端拉历史汇总（含最近一次 prompt_tokens 作为"当前上下文占用"）
     setSessionTokens({ prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
     // 切走后旧回合不再影响新会话视图；若新会话本身有回合在跑，恢复其 busy/反馈
@@ -818,21 +985,25 @@ const pickerRef = useRef(null)                            // 输入框模型切�
     setBusy(turnSessionIdRef.current === s.id)
     turnRef.current = { assistantId: null }
     try {
-      const t = await getSessionTokens(s.id)
+      // 三个独立请求并行，且历史默认包含被压缩取代的消息，保证 UI 不丢旧记录。
+      const [tokens, ar, rawMessages] = await Promise.all([
+        getSessionTokens(s.id),
+        getActiveRun(s.id),
+        getMessages(s.id, { includeSuperseded: true }),
+      ])
       setSessionTokens({
-        prompt_tokens_billed: t.prompt_tokens_billed || 0,
-        completion_tokens: t.completion_tokens || 0,
-        current_prompt_tokens: t.current_prompt_tokens || 0,
-        cache_read_tokens: t.cache_read_tokens || 0,
-        cache_write_tokens: t.cache_write_tokens || 0,
+        prompt_tokens_billed: tokens.prompt_tokens_billed || 0,
+        completion_tokens: tokens.completion_tokens || 0,
+        current_prompt_tokens: tokens.current_prompt_tokens || 0,
+        cache_read_tokens: tokens.cache_read_tokens || 0,
+        cache_write_tokens: tokens.cache_write_tokens || 0,
       })
-    } catch { /* token 端点缺失不影响主流程 */ }
-    try {
-      const ar = await getActiveRun(s.id)
+      const history = backfillToolArgs(rawMessages)
       if (ar?.run && (ar.run.status === 'pending' || ar.run.status === 'running')) {
-        restoreRun(s, ar.run) // 有运行中任务：事件重放重建（不加载 messages，避免重复渲染）
+        restoreRun(s, ar.run, history)
       } else {
-        setMessages(backfillToolArgs(await getMessages(s.id)))
+        replayingRunRef.current = false
+        setMessages(history)
       }
     } catch (e) { setError(String(e.message || e)) }
   }
@@ -889,7 +1060,18 @@ const pickerRef = useRef(null)                            // 输入框模型切�
     if (ev.type !== 'delta' && (ev.type === 'tool_start' || ev.type === 'done')) await drainText()
     if (ev.type === 'delta') {
       lastEventAtRef.current = Date.now()
-      enqueueText(ev.text)
+      if (replayingRunRef.current) {
+        // SSE 首次连接会重放已落库事件；恢复时直接更新，不让旧内容逐字播放。
+        setMessages((prev) => {
+          const idx = prev.findIndex((m) => m.id === turnRef.current.assistantId)
+          if (idx < 0) return prev
+          const copy = [...prev]
+          copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}${ev.text || ''}` }
+          return copy
+        })
+      } else {
+        enqueueText(ev.text)
+      }
       return
     }
     // usage 事件：本轮 LLM 调用真实用量（后端已从 provider 响应提取，不手动计算）。
@@ -905,6 +1087,24 @@ const pickerRef = useRef(null)                            // 输入框模型切�
         cache_read_tokens: (t.cache_read_tokens || 0) + (ev.cache_read_tokens || 0),
         cache_write_tokens: (t.cache_write_tokens || 0) + (ev.cache_write_tokens || 0),
       }))
+      return
+    }
+    // 压缩落地：被压缩的历史行已在 DB 标记 superseded，界面必须重新拉取，
+    // 否则仍显示已被折叠掉的旧消息。合并策略：保留在飞的 streaming/running 气泡
+    // （它们尚未入库，refetch 拿不到），新列表打头。
+    if (ev.type === 'compacted') {
+      lastEventAtRef.current = Date.now()
+      const sid = turnSessionIdRef.current
+      if (sid) {
+        getMessages(sid).then((fresh) => {
+          if (turnNoRef.current !== turnNo) return
+          setMessages((prev) => {
+            const inflight = prev.filter((m) => m.streaming || m.running)
+            const body = backfillToolArgs(fresh)
+            return inflight.length ? [...body, ...inflight] : body
+          })
+        }).catch(() => { /* 拉取失败：保持当前视图，下轮事件会再次触发 */ })
+      }
       return
     }
     // 阶段反馈（在消息更新外设置，避免 updater 副作用）
@@ -975,6 +1175,7 @@ const pickerRef = useRef(null)                            // 输入框模型切�
 
   // 回合收尾（终态事件后触发）：代际守卫 + 复位视图 + 以 DB 权威汇总刷新 token 面板 + 刷新侧栏
   function handleRunEnd(turnNo, turnId, sid) {
+    replayingRunRef.current = false
     const isLastTurn = turnNoRef.current === turnNo
     const wasCurrentSession = turnSessionIdRef.current === sid
     stopTypewriter()
@@ -986,6 +1187,7 @@ const pickerRef = useRef(null)                            // 输入框模型切�
       setBusy(false)
       turnRef.current = { assistantId: null }
       activeRunRef.current = null
+      cancelRequestedRef.current = false
       resetSubagents() // 回合结束：子代理全部到达终态，清空执行窗口
       setMessages((prev) => prev.map((m) => ({
         ...m, streaming: false, running: m.role === 'tool' ? false : m.running,
@@ -1010,6 +1212,8 @@ const pickerRef = useRef(null)                            // 输入框模型切�
 
   async function handleSend() {
     if (!current || !input.trim() || busy) return
+    cancelRequestedRef.current = false
+    replayingRunRef.current = false
     const content = input.trim()
     setInput(''); setBusy(true); setError(''); setMention(null)
     lastEventAtRef.current = Date.now()
@@ -1028,7 +1232,7 @@ const pickerRef = useRef(null)                            // 输入框模型切�
     // 提交任务：后端立即返回 run（后台执行，与前端连接解耦——刷新/切走均不影响）
     let run
     try {
-      run = await startChat(current.id, content)
+      run = await startChat(current.id, content, role)
     } catch (e) {
       setError(String(e.message || e))
       setRunPhase(null); setBusy(false)
@@ -1038,6 +1242,10 @@ const pickerRef = useRef(null)                            // 输入框模型切�
     }
     activeRunRef.current = run.id
     const sid = current.id
+    // 停止按钮可能在 POST /api/chat 返回前被点击；run id 到手后补发取消，避免竞态漏取消。
+    if (cancelRequestedRef.current) {
+      cancelRun(run.id).catch(() => {})
+    }
     // 订阅事件流：EventSource 自动重连 + Last-Event-ID 断点续传
     runSubRef.current = subscribeRun(run.id,
       (ev) => handleRunEvent(ev, turnNo, turnId),
@@ -1045,9 +1253,11 @@ const pickerRef = useRef(null)                            // 输入框模型切�
   }
 
   function handleStop() {
-    // 协作式取消：服务端信号 → agent 在当前工具执行完成后停止；订阅等待 cancelled 事件正常收尾
-    if (activeRunRef.current) {
-      cancelRun(activeRunRef.current).catch(() => {})
+    // 先记录意图，再发送协作式取消；覆盖 POST /api/chat 尚未返回的竞态窗口。
+    cancelRequestedRef.current = true
+    const runId = activeRunRef.current
+    if (runId) {
+      cancelRun(runId).catch(() => {})
     }
     setBusy(false) // 乐观复位；最终由 handleRunEnd 确认
   }
@@ -1298,36 +1508,126 @@ const pickerRef = useRef(null)                            // 输入框模型切�
                     <span className="hint-key" title="调用技能" onClick={() => insertTrigger('/')}>/ 调用技能</span>
                   </span>
                   <span className="spacer" />
-                  {/* 输入框模型切换：独立下拉，直接切换并持久化，不打开设置页 */}
-                  <div className="model-picker" ref={pickerRef}>
+                  {/* 角色切换：选中的角色决定本次任务主 agent 采纳哪套指令；
+                      角色文件里的「子代理专属指令」只在派发子代理时注入，主上下文不可见。
+                      工作区无 .coder/roles/ 时也常显，下拉给出建角色指引，避免开关「凭空消失」。 */}
+                  <div className="picker" ref={rolePickerRef}>
                     <button
-                      className={`model-chip ${modelPickerOpen ? 'open' : ''}`}
-                      title="切换模型（点击管理模型打开设置）"
+                      type="button"
+                      className={`picker-btn role ${rolePickerOpen ? 'open' : ''} ${role ? 'set' : ''}`}
+                      title="以某个角色身份执行本次任务（.coder/roles/）"
+                      onClick={() => setRolePickerOpen((v) => !v)}
+                    >
+                      <span className="pk-ico">🎭</span>
+                      <span className="pk-text">{role || '默认身份'}</span>
+                      <IcoChevron size={11} />
+                    </button>
+                    {rolePickerOpen && (
+                      <div className="picker-pop role-pop">
+                        <div className="pk-head">
+                          <span className="pk-head-title">以角色身份执行</span>
+                          <span className="pk-count">{roles.length}</span>
+                        </div>
+                        <div className="pk-list">
+                          <button
+                            type="button"
+                            className={`pk-item ${!role ? 'active' : ''}`}
+                            onClick={() => { setRole(''); setRolePickerOpen(false) }}
+                          >
+                            <span className="pk-item-main">
+                              <span className="pk-item-name">默认身份</span>
+                              <span className="pk-item-desc">不注入任何角色指令</span>
+                            </span>
+                            {!role && <span className="active-tag">当前</span>}
+                          </button>
+                          {roles.map((r) => (
+                            <button
+                              type="button"
+                              key={r.name}
+                              className={`pk-item ${role === r.name ? 'active' : ''}`}
+                              title={r.description || ''}
+                              onClick={() => { setRole(r.name); setRolePickerOpen(false) }}
+                            >
+                              <span className="pk-item-main">
+                                <span className="pk-item-name">
+                                  {r.name}
+                                  {r.has_subagent_only && (
+                                    <span className="role-badge" title="该角色含只在子代理中执行的专属指令">专属</span>
+                                  )}
+                                </span>
+                                <span className="pk-item-desc">{r.description || '（无描述）'}</span>
+                              </span>
+                              {role === r.name && <span className="active-tag">当前</span>}
+                            </button>
+                          ))}
+                          {roles.length === 0 && (
+                            <div className="pk-tip">
+                              <div className="pk-tip-title">当前工作区还没有角色</div>
+                              <div className="pk-tip-body">
+                                在工作区根目录的 <code>.coder/roles/</code> 或全局目录
+                                <code>%APPDATA%\coder\roles\</code> 下新建
+                                <code>&lt;角色名&gt;.md</code>，写入 frontmatter
+                                （<code>name</code> / <code>description</code>）与正文指令即可。
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                        <div className="pk-foot" title="工作区 .coder/roles/ 优先，其次全局 %APPDATA%\coder\roles\">
+                          📁 角色定义于 .coder/roles/（工作区优先）与 %APPDATA%\coder\roles/
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  {/* 模型切换：独立下拉，直接切换并持久化，不打开设置页 */}
+                  <div className="picker" ref={pickerRef}>
+                    <button
+                      type="button"
+                      className={`picker-btn model ${modelPickerOpen ? 'open' : ''}`}
+                      title={activeModel?.base_url || '切换模型'}
                       onClick={() => setModelPickerOpen((v) => !v)}
                     >
-                      {modelLabel} <IcoChevron size={11} />
+                      <span className="pk-ico">✦</span>
+                      <span className="pk-text">{modelLabel}</span>
+                      <IcoChevron size={11} />
                     </button>
                     {modelPickerOpen && (
-                      <div className="model-pop">
-                        <div className="mp-head">切换模型</div>
-                        {(settings?.llm_models || []).map((m) => (
-                          <div
-                            key={m.name || m.model || m.base_url}
-                            className={`mp-item ${settings.llm_active === m.name ? 'active' : ''}`}
-                            title={m.base_url || ''}
-                            onClick={() => switchModel(m.name)}
-                          >
-                            <span className="mp-name">{m.name || '未命名模型'}</span>
-                            <span className="mp-model">{m.model || m.base_url || '未配置模型 ID'}</span>
-                            {settings.llm_active === m.name && <span className="active-tag">当前</span>}
-                          </div>
-                        ))}
-                        {(settings?.llm_models || []).length === 0 && (
-                          <div className="mp-empty">未配置模型（当前为内置 mock，仅演示流程）</div>
-                        )}
-                        <div className="mp-foot" onClick={() => { setModelPickerOpen(false); openSettings() }}>
-                          ⚙ 管理模型…
+                      <div className="picker-pop model-pop">
+                        <div className="pk-head">
+                          <span className="pk-head-title">切换模型</span>
+                          <span className="pk-count">{(settings?.llm_models || []).length}</span>
                         </div>
+                        <div className="pk-list">
+                          {(settings?.llm_models || []).map((m) => {
+                            const enabled = !!m.base_url?.trim()
+                            return (
+                              <button
+                                type="button"
+                                key={m.name || m.model || m.base_url}
+                                className={`pk-item ${settings.llm_active === m.name ? 'active' : ''}`}
+                                title={m.base_url || ''}
+                                onClick={() => switchModel(m.name)}
+                              >
+                                <span className={`pk-dot ${enabled ? 'ok' : ''}`}
+                                  title={enabled ? '已启用' : '未启用（Base URL 为空）'} />
+                                <span className="pk-item-main">
+                                  <span className="pk-item-name">{m.name || '未命名模型'}</span>
+                                  <span className="pk-item-desc">{m.model || m.base_url || '未配置模型 ID'}</span>
+                                </span>
+                                {settings.llm_active === m.name && <span className="active-tag">当前</span>}
+                              </button>
+                            )
+                          })}
+                          {(settings?.llm_models || []).length === 0 && (
+                            <div className="pk-empty">未配置模型（当前为内置 mock，仅演示流程）</div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          className="pk-foot"
+                          onClick={() => { setModelPickerOpen(false); openSettings() }}
+                        >
+                          ⚙ 管理模型…
+                        </button>
                       </div>
                     )}
                   </div>
@@ -1543,34 +1843,13 @@ const pickerRef = useRef(null)                            // 输入框模型切�
             </div>
             {mcpSecOpen && (
               <div className="mcp-list">
-                <p className="hint" style={{ marginTop: 0 }}>外部 MCP server 工具以 <code>&lt;server&gt;__&lt;tool&gt;</code> 注入 agent 循环；禁用将断开连接并移除其工具（配置写回 <code>data/mcp.json</code>）。</p>
-                {mcpServers.length === 0 && <p className="hint">未配置 MCP server（<code>data/mcp.json</code>）</p>}
+                <p className="hint" style={{ marginTop: 0 }}>外部 MCP server 工具以 <code>&lt;server&gt;__&lt;tool&gt;</code> 注入 agent 循环；禁用将断开连接并移除其工具（配置写回 <code>%APPDATA%\coder\mcp.json</code>）。</p>
+                {mcpServers.length === 0 && <p className="hint">未配置 MCP server（<code>%APPDATA%\coder\mcp.json</code>）</p>}
                 {mcpServers.map((s) => (
-                  <div key={s.name} className={`mcp-card ${s.status === 'connected' ? 'ok' : ''}`}>
-                    <div className="mcp-head">
-                      <span className={`mcp-dot ${s.status}`} title={s.status} />
-                      <b className="mcp-name">{s.name}</b>
-                      <span className="mcp-meta">{s.transport} · {s.lifecycle}</span>
-                      <span className={`mcp-status ${s.status}`}>{s.status}</span>
-                    </div>
-                    {s.error && <div className="mcp-error" title={s.error}>{s.error}</div>}
-                    <div className="mcp-tools">
-                      {s.status === 'connected'
-                        ? (s.tools.length ? <>共 {s.tools.length} 个工具：<code>{s.tools.slice(0, 6).join('</code> <code>')}{s.tools.length > 6 ? ' …' : ''}</code></> : '0 个工具')
-                        : '未连接，无工具'}
-                    </div>
-                    <div className="mcp-actions">
-                      <label className="chk" title="启用/禁用该 server（禁用立即断开并移除工具）">
-                        <input type="checkbox" checked={s.enabled !== false} disabled={!!mcpBusy}
-                          onChange={(e) => toggleMcpEnabled(s.name, e.target.checked)} /> 启用
-                      </label>
-                      <span className="spacer" />
-                      <button className="btn small" disabled={!!mcpBusy || s.status === 'connecting'}
-                        onClick={() => mcpOp(s.name, 'reconnect')}>重连</button>
-                      <button className="btn small" disabled={!!mcpBusy || s.status !== 'connected'}
-                        onClick={() => mcpOp(s.name, 'stop')}>断开</button>
-                    </div>
-                  </div>
+                  <McpCard key={s.name} s={s} busy={!!mcpBusy}
+                    onReconnect={() => mcpOp(s.name, 'reconnect')}
+                    onStop={() => mcpOp(s.name, 'stop')}
+                    onToggle={(en) => toggleMcpEnabled(s.name, en)} />
                 ))}
               </div>
             )}
@@ -1588,7 +1867,7 @@ const pickerRef = useRef(null)                            // 输入框模型切�
                   onChange={(e) => setSettings({ ...settings, max_iterations: Number(e.target.value) || 0 })} />
 
                 <label>技能目录（Skills）</label>
-                <input value={settings.skills_dir || ''} placeholder="%USERPROFILE%\.agents\skills"
+                <input value={settings.skills_dir || ''} placeholder="%APPDATA%\coder\skills"
                   onChange={(e) => setSettings({ ...settings, skills_dir: e.target.value })} />
 
                 <label>系统附加指令</label>
@@ -1609,7 +1888,7 @@ const pickerRef = useRef(null)                            // 输入框模型切�
         <div className="modal-mask" onClick={() => setShowTools(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>工具（{tools.length}）</h3>
-            <p className="hint" style={{ marginTop: 0 }}>文件与命令工具内置于主程序，永远在线；<code>MCP ××</code> 前缀的为外部 MCP server 工具（配置于 <code>data/mcp.json</code>，按需连接）。</p>
+            <p className="hint" style={{ marginTop: 0 }}>文件与命令工具内置于主程序，永远在线；<code>MCP ××</code> 前缀的为外部 MCP server 工具（配置于 <code>%APPDATA%\coder\mcp.json</code>，按需连接）。</p>
             {tools.map((t) => (
               <div key={t.name} className="tool-card">
                 <div className="tool-head">
