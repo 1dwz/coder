@@ -58,6 +58,15 @@ export const mcpAction = (name, action) =>
 export const mcpSetEnabled = (name, enabled) =>
   api(`/api/mcp/servers/${encodeURIComponent(name)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) })
 
+// HTTP 工具插件管理（设置页 插件 分区）
+// 插件三端点 REST 契约：GET /manifest、POST /tools/<tool>/invoke；配置于 %APPDATA%\coder\plugins.json
+export const getPlugins = () => api('/api/plugins/servers')
+export const pluginAction = (name, action) =>
+  api(`/api/plugins/servers/${encodeURIComponent(name)}/${action}`, { method: 'POST', body: '{}' })
+// 注意：插件的 enabled 只改运行时状态，不写回 plugins.json（配置文件为唯一事实源）
+export const pluginSetEnabled = (name, enabled) =>
+  api(`/api/plugins/servers/${encodeURIComponent(name)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) })
+
 /**
  * 任务模型（前后端彻底分离）：
  * - POST /api/chat 只「提交」——立即返回 run（后端后台执行，与连接无关）

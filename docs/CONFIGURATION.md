@@ -1,6 +1,6 @@
 # coder 配置文档
 
-Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配置、上下文压缩、无人值守（Autopilot）、子代理（Sub-Agent）、环境变量与构建说明。
+Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配置、上下文压缩、无人值守（Autopilot）、子代理（Sub-Agent）、工具系统、MCP 与 HTTP 插件、规则、环境变量与构建说明。
 
 ---
 
@@ -181,7 +181,7 @@ system 段的固定文案统一收敛到**一个内置 XML**，编译期 `includ
 
 ### 3.0 前端面板
 
-网页端「⚙ 设置 → 无人值守」分区（可折叠）：展示任务列表（状态徽标：待执行/执行中/已完成/失败/已取消），点击任务行展开查看任务 ID、工作目录、关联会话、重试进度与结果/错误详情；分区展开期间每 5 秒自动刷新，也可手动「↻ 刷新」。模型分区同样支持折叠（模型卡收起时显示名称/模型 ID/启用状态摘要行，默认仅当前模型展开），通用设置（迭代次数/技能目录）位于「通用」分区。
+网页端「⚙ 设置 → 无人值守」分区（可折叠）：展示任务列表（状态徽标：待执行/执行中/已完成/失败/已取消），点击任务行展开查看任务 ID、工作目录、关联会话、重试进度与结果/错误详情；分区展开期间每 5 秒自动刷新，也可手动「↻ 刷新」。模型分区同样支持折叠（模型卡**默认全部折叠**，收起时显示名称/模型 ID/启用状态摘要行，点击展开编辑），通用设置（迭代次数/技能目录）位于「通用」分区。
 
 ### 3.1 HTTP API
 
@@ -421,18 +421,75 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 
 ```powershell
 curl "http://127.0.0.1:7610/api/tools"
-# → {"builtin":true,"tools":[{"name":"read_file","description":"读取文本文件内容"},...]}
+# → {"builtin":true,"tools":[{"name":"read_file",...}],"mcp_tools":[...],"plugin_tools":[...]}
 ```
 
-前端入口：「🧰 工具」弹窗。后台任务仅存于内存，主进程重启后丢失。
+`mcp_tools` 为已连接 MCP server 的工具（`<server>__<tool>`），`plugin_tools` 为已连接 HTTP 插件的工具
+（`<plugin>__<tool>`）。前端入口：「🧰 工具」弹窗（工具按来源分为内置 / MCP / 插件三组，默认折叠）。
+后台任务仅存于内存，主进程重启后丢失。
 
 ---
-## 7. 环境变量
+
+## 7. MCP 与工具插件（外部工具）
+
+coder 支持两类外部工具来源，**互相独立**：
+
+| | MCP | HTTP 插件 |
+| --- | --- | --- |
+| 协议 | JSON-RPC 双工（stdio / streamable HTTP） | 纯 REST 三端点 |
+| 实现 | `crates/app/src/mcp.rs` | `crates/app/src/plugins.rs` |
+| 配置 | `<数据目录>/mcp.json` | `<数据目录>/plugins.json` |
+| 工具全名 | `<server>__<tool>` | `<plugin>__<tool>` |
+| 语言限制 | 需 MCP SDK | **任何语言**（只要能起 HTTP 服务） |
+
+### 7.1 MCP server 配置
+
+格式兼容 pi / Claude Desktop 的 `mcp.json`：
+
+```json
+{
+  "mcpServers": {
+    "ahk":    { "command": "node", "args": ["server.js"], "env": { "K": "V" }, "lifecycle": "lazy" },
+    "github": { "url": "https://api.githubcopilot.com/mcp/", "headers": { "Authorization": "Bearer x" } }
+  }
+}
+```
+
+可选字段：`enabled`（默认 true）；`lifecycle`：`eager`（默认，启动连接）/ `lazy`（首次任务前连接）；
+`requestTimeoutMs`（连接与工具调用超时）。任一 server 连接失败只标记 `failed`，不阻塞启动。
+
+### 7.2 HTTP 插件配置
+
+```json
+{
+  "plugins": [
+    { "name": "github", "url": "http://127.0.0.1:1234", "vars": { "token": "ghp_xxx" } }
+  ]
+}
+```
+
+插件需实现三端点 REST 契约（`GET /manifest` + `POST /tools/<tool>/invoke`），
+coder 每次请求主动经请求头发送 `X-Coder-Session-Id` / `X-Coder-Cwd` / `X-Coder-Var-<key>`。
+**完整契约见 [`docs/PLUGIN-API.md`](./PLUGIN-API.md)**。
+
+### 7.3 管理 API
+
+| 端点 | 方法 | 说明 |
+| --- | --- | --- |
+| `/api/mcp/servers` | GET | MCP server 列表与状态 |
+| `/api/mcp/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | MCP 重连 / 断开 / 启停（启停写回 mcp.json） |
+| `/api/plugins/servers` | GET | 插件列表与状态（只回 vars 键名，不回值） |
+| `/api/plugins/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | 插件重连 / 断开 / 启停（启停仅改运行时，不写回配置文件） |
+
+前端入口：「⚙ 设置 → MCP 服务器 / 插件」分区。
+
+---
+## 8. 环境变量
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
-| `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`skills/`、`system.md`、autopilot 结果均在此） |
+| `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/`、`system.md`、autopilot 结果均在此） |
 
 ### 7.1 数据目录布局
 
@@ -441,6 +498,7 @@ curl "http://127.0.0.1:7610/api/tools"
 ```text
 <数据目录>/data.db      SQLite（会话 / 消息 / 任务 / 设置）
 <数据目录>/mcp.json     MCP server 配置
+<数据目录>/plugins.json HTTP 工具插件配置
 <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
 <数据目录>/system.md    全局默认身份文件（无 frontmatter，整段正文即身份说明）
 <数据目录>/system_append.md  全局系统指令追加段（整段正文作为「## 自定义指令」段紧跟角色段之后）
@@ -465,7 +523,7 @@ $env:CODER_DATA_DIR = "D:\coder-data"
 
 ---
 
-## 8. 构建说明
+## 9. 构建说明
 
 前置要求：Rust（stable，含 MSVC 工具链）、Node.js + npm（仅前端源码变更时需要）。
 
@@ -486,7 +544,7 @@ pwsh ./build.ps1 -SkipFrontend
 
 ---
 
-## 9. 常用故障排查
+## 10. 常用故障排查
 
 | 现象 | 排查方向 |
 | --- | --- |

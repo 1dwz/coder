@@ -9,6 +9,7 @@ import {
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
+  getPlugins, pluginAction, pluginSetEnabled,
   listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, cancelRun, subscribeRun, savePaste,
 } from './api.js'
@@ -647,6 +648,63 @@ function McpCard({ s, busy, onReconnect, onStop, onToggle }) {
   )
 }
 
+/// HTTP 工具插件卡片（设置页 插件 分区）：连接状态 + 指令/工具清单（可展开）+ 重连/断开/启用。
+/// 状态语义与 MCP 一致：connected / failed（红，展示原因）/ idle（灰，未连接）/ connecting（脉冲）。
+function PluginCard({ s, busy, onReconnect, onStop, onToggle }) {
+  const [open, setOpen] = useState(false)
+  const connected = s.status === 'connected'
+  const tools = Array.isArray(s.tools) ? s.tools : []
+  const varsKeys = Array.isArray(s.vars_keys) ? s.vars_keys : []
+  const statusText = { connected: '已连接', connecting: '连接中', failed: '失败', idle: '未连接' }[s.status] || s.status
+  return (
+    <div className={`mcp-card ${connected ? 'ok' : ''} ${s.status === 'failed' ? 'bad' : ''}`}>
+      <div className="mcp-head">
+        <span className={`mcp-dot ${s.status}`} title={s.status} />
+        <b className="mcp-name" title={s.name}>{s.name}</b>
+        <span className="mcp-meta" title={s.url}>{s.url}</span>
+        <span className={`mcp-status ${s.status}`}>{statusText}</span>
+        {s.enabled === false && <span className="mcp-off">已禁用</span>}
+      </div>
+      {s.error && <div className="mcp-error" title={s.error}>{s.error}</div>}
+      <div className="mcp-tools">
+        {connected
+          ? (tools.length
+            ? <span className="mcp-tools-sum" onClick={() => setOpen(!open)}>
+                共 {tools.length} 个工具 <span className={`chev ${open ? 'open' : ''}`}><IcoChevron size={11} /></span>
+              </span>
+            : '0 个工具')
+          : (s.enabled === false ? '已禁用' : '未连接，无工具')}
+        {varsKeys.length > 0 && (
+          <span className="mcp-tools-names" title="已配置变量（值不展示）：随每次请求以 X-Coder-Var-<key> 发送">
+            变量：<code>{varsKeys.join(', ')}</code>
+          </span>
+        )}
+        {connected && s.has_instructions && (
+          <span className="mcp-tools-names dim-text" title="该插件提供了系统指令片段，注入 system prompt 的「工具插件」段">
+            含系统指令
+          </span>
+        )}
+      </div>
+      {connected && open && tools.length > 0 && (
+        <div className="mcp-tools-names" style={{ marginTop: 6 }}>
+          <code>{tools.join('</code> <code>')}</code>
+        </div>
+      )}
+      <div className="mcp-actions">
+        <label className="chk" title="启用/禁用该插件（禁用立即断开并移除工具；仅改运行时状态，不写回 plugins.json）">
+          <input type="checkbox" checked={s.enabled !== false} disabled={busy}
+            onChange={(e) => onToggle(e.target.checked)} /> 启用
+        </label>
+        <span className="spacer" />
+        <button className="btn small" disabled={busy || s.status === 'connecting'}
+          onClick={onReconnect}>重连</button>
+        <button className="btn small" disabled={busy || !connected}
+          onClick={onStop}>断开</button>
+      </div>
+    </div>
+  )
+}
+
 /// 压缩检查点卡片：展示 role="summary" 的上下文压缩结果（默认折叠，点击展开摘要正文）。
 /// content 可能是检查点纯文本（<compacted-summary>…</compacted-summary>）或旧版 JSON。
 function SummaryCard({ msg }) {
@@ -844,6 +902,118 @@ function MessageView({ msg }) {
   return <ToolRow msg={msg} />
 }
 
+// ---------------- 工具查看弹窗 ----------------
+/// 可折叠分区（默认折叠）：标题 + 计数 + 展开箭头。
+function CollapsibleSection({ title, count, defaultOpen = false, children }) {
+  const [open, setOpen] = useState(defaultOpen)
+  return (
+    <div className={`tool-section ${open ? 'open' : ''}`}>
+      <div className="tool-section-head" onClick={() => setOpen(!open)}>
+        <span className={`chev ${open ? 'open' : ''}`}><IcoChevronRight size={12} /></span>
+        <span className="tool-section-title">{title}</span>
+        <span className="badge">{count}</span>
+      </div>
+      {open && <div className="tool-section-body">{children}</div>}
+    </div>
+  )
+}
+
+/// 工具查看弹窗正文：工具按来源（内置 / MCP / 插件）分三组折叠，技能 / 子代理 / 规则各一组。
+/// 默认全部折叠，点击分区标题展开查看。
+function ToolsModalBody({ tools, skills, wsAgents, wsRules, current }) {
+  // 按来源拆分：MCP 工具带 mcp 标记，插件工具带 plugin 标记，其余为内置
+  const builtinTools = tools.filter((t) => !t.mcp && !t.plugin)
+  const mcpTools = tools.filter((t) => t.mcp)
+  const pluginTools = tools.filter((t) => t.plugin)
+  const toolCard = (t, extra) => (
+    <div key={t.name} className="tool-card">
+      <div className="tool-head">
+        <span className="dot ok" />
+        {extra}
+        <b><code>{t.name}</code></b>
+      </div>
+      <div className="skill-desc">{t.description || '（无描述）'}</div>
+    </div>
+  )
+  return (
+    <>
+      <h3>工具（{tools.length}）</h3>
+      <p className="hint" style={{ marginTop: 0 }}>
+        按来源分组：内置工具编译进主程序永远在线；<code>MCP ××</code> 为外部 MCP server 工具；
+        <code>插件 ××</code> 为外部 HTTP 插件工具。点击分组标题展开。
+      </p>
+
+      <CollapsibleSection title="内置工具" count={builtinTools.length}>
+        {builtinTools.length === 0 && <p className="hint">（无）</p>}
+        {builtinTools.map((t) => toolCard(t))}
+      </CollapsibleSection>
+
+      <CollapsibleSection title="MCP 工具" count={mcpTools.length}>
+        <p className="hint" style={{ marginTop: 0 }}>来自外部 MCP server（配置于 <code>%APPDATA%\coder\mcp.json</code>，名称前缀 <code>&lt;server&gt;__</code>）。</p>
+        {mcpTools.length === 0 && <p className="hint">（无已连接 MCP 工具）</p>}
+        {mcpTools.map((t) => toolCard(t, <span className="hint" style={{ marginRight: 6 }}>MCP</span>))}
+      </CollapsibleSection>
+
+      <CollapsibleSection title="插件工具" count={pluginTools.length}>
+        <p className="hint" style={{ marginTop: 0 }}>来自外部 HTTP 插件（配置于 <code>%APPDATA%\coder\plugins.json</code>，名称前缀 <code>&lt;plugin&gt;__</code>）。</p>
+        {pluginTools.length === 0 && <p className="hint">（无已连接插件工具）</p>}
+        {pluginTools.map((t) => toolCard(t, <span className="hint" style={{ marginRight: 6 }}>插件</span>))}
+      </CollapsibleSection>
+
+      <CollapsibleSection title="技能" count={skills.length}>
+        {skills.length === 0 && <p className="hint">技能目录下暂无技能（每个技能 = 一个含 SKILL.md 的子目录）</p>}
+        {skills.map((s) => (
+          <div key={s.name} className="tool-card">
+            <div className="tool-head"><span className="dot ok" /><b>{s.name}</b></div>
+            <div className="skill-desc">{s.description || '（无描述）'}</div>
+          </div>
+        ))}
+      </CollapsibleSection>
+
+      <CollapsibleSection title="子代理类型" count={wsAgents.length}>
+        <p className="hint" style={{ marginTop: 0 }}>
+          主 agent 用 <code>spawn_subagent</code> 派发子任务时的可选类型：内置 <code>general</code>
+          （通用）与 <code>research</code>（研究分析），或工作区 <code>.coder/agents/*.md</code> / 全局
+          <code>%APPDATA%\coder\agents\*.md</code> 自定义。文件用 frontmatter 写
+          <code>name</code>/<code>description</code>/<code>when_to_use</code>/<code>tools</code>，正文即子代理系统指令。
+        </p>
+        {!current && <p className="hint">打开一个任务会话后可查看该工作区的子代理类型。</p>}
+        {wsAgents.map((a) => (
+          <div key={a.name} className="tool-card">
+            <div className="tool-head">
+              <span className="dot ok" />
+              {a.builtin && <span className="hint" style={{ marginRight: 6 }}>内置</span>}
+              <b><code>{a.name}</code></b>
+            </div>
+            <div className="skill-desc">{a.description || '（无描述）'}</div>
+            {a.when_to_use && <div className="skill-desc dim-text">何时用：{a.when_to_use}</div>}
+            {Array.isArray(a.tools) && a.tools.length > 0 && (
+              <div className="skill-desc">工具：<code>{a.tools.join(', ')}</code></div>
+            )}
+          </div>
+        ))}
+      </CollapsibleSection>
+
+      <CollapsibleSection title="项目规则（当前工作区）" count={wsRules.length}>
+        <p className="hint" style={{ marginTop: 0 }}>
+          工作区根目录 <code>AGENTS.md</code> 与 <code>.coder/rules/*.md</code> 自动载入并注入系统提示词（含无人值守与子代理）。
+        </p>
+        {!current && <p className="hint">打开一个任务会话后可查看该工作区的规则。</p>}
+        {current && wsRules.length === 0 && <p className="hint">当前工作区暂无规则文件。</p>}
+        {wsRules.map((r) => (
+          <div key={r.name} className="tool-card">
+            <div className="tool-head">
+              <span className="dot ok" /><b>{r.name}</b>
+              <span className="hint">{r.bytes} 字节{r.truncated ? ' · 已截断' : ''}</span>
+            </div>
+            <div className="skill-desc">{r.preview}</div>
+          </div>
+        ))}
+      </CollapsibleSection>
+    </>
+  )
+}
+
 // ---------------- 主界面 ----------------
 export default function App() {
   const [sessions, setSessions] = useState([])
@@ -873,6 +1043,8 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState('model')      // 设置页：当前分区（model / mcp / general）
   const [mcpServers, setMcpServers] = useState([])
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
+  const [pluginServers, setPluginServers] = useState([])
+  const [pluginBusy, setPluginBusy] = useState('')          // 正在操作的插件名
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
   // 网页内置文件夹选择器
   const [dirPicker, setDirPicker] = useState(null)        // { path, dirs, files, parent, is_root, base, drives, bookmarks, loading, error }
@@ -969,11 +1141,12 @@ export default function App() {
 
   const refreshSessions = () => getSessions().then(setSessions).catch((e) => setError(String(e.message || e)))
   const refreshTools = () => getTools().then((r) => {
-    // 内置工具 + MCP 外部工具（全名 `<server>__<tool>`）合并展示
-    setTools([...(r.tools || []), ...(r.mcp_tools || [])])
+    // 内置工具 + MCP 外部工具（`<server>__<tool>`）+ 插件工具（`<plugin>__<tool>`）合并展示
+    setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
   }).catch(() => {})
   const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})
   const refreshMcp = () => getMcpServers().then((r) => setMcpServers(r.servers || [])).catch(() => {})
+  const refreshPlugins = () => getPlugins().then((r) => setPluginServers(r.servers || [])).catch(() => {})
 
   // 输入框模型切换：直接持久化 llm_active，不打开设置页
   async function switchModel(name) {
@@ -1006,6 +1179,25 @@ export default function App() {
       await refreshMcp(); await refreshTools()
     } catch (e) { setError(String(e.message || e)) }
     finally { setMcpBusy('') }
+  }
+
+  // 插件管理操作（设置页 插件 分区）；完成后刷新状态与工具列表
+  async function pluginOp(name, op) {
+    setPluginBusy(name)
+    try {
+      if (op === 'reconnect') await pluginAction(name, 'reconnect')
+      else if (op === 'stop') await pluginAction(name, 'stop')
+      await refreshPlugins(); await refreshTools()
+    } catch (e) { setError(String(e.message || e)) }
+    finally { setPluginBusy('') }
+  }
+  async function togglePluginEnabled(name, enabled) {
+    setPluginBusy(name)
+    try {
+      await pluginSetEnabled(name, enabled)
+      await refreshPlugins(); await refreshTools()
+    } catch (e) { setError(String(e.message || e)) }
+    finally { setPluginBusy('') }
   }
 
   // 回合结束 / 切会话：清理全部子代理订阅与窗口
@@ -1086,6 +1278,7 @@ export default function App() {
     refreshTools()
     refreshSkills()
     refreshMcp()
+    refreshPlugins()
     getSettings().then(setSettings).catch(() => {})
     const t = setInterval(refreshTools, 8000) // 插件热替换后自动刷新状态
     const onDocClick = (e) => {
@@ -1623,7 +1816,7 @@ export default function App() {
 
   async function openSettings() {
     try { setSettings(await getSettings()) } catch { /* 保留已有值 */ }
-    setExpandedModels({}) // 重置模型卡展开状态（回落到"仅当前模型展开"）
+    setExpandedModels({}) // 重置模型卡展开状态（回落到默认折叠）
     setShowSettings(true)
   }
 
@@ -2158,7 +2351,7 @@ export default function App() {
               <span className="settings-logo">⚙</span>
               <div className="settings-top-text">
                 <h3>设置</h3>
-                <span className="settings-sub">模型 · MCP 服务器 · 通用</span>
+                <span className="settings-sub">模型 · MCP 服务器 · 插件 · 通用</span>
               </div>
               <button className="settings-x" title="关闭" onClick={() => setShowSettings(false)}>✕</button>
             </div>
@@ -2178,6 +2371,12 @@ export default function App() {
                   <span className="sni-label">MCP 服务器</span>
                   <span className="badge">{mcpServers.length}</span>
                 </button>
+                <button className={`settings-nav-item ${settingsTab === 'plugin' ? 'active' : ''}`}
+                  onClick={() => setSettingsTab('plugin')}>
+                  <span className="sni-ico">🧩</span>
+                  <span className="sni-label">插件</span>
+                  <span className="badge">{pluginServers.length}</span>
+                </button>
                 <button className={`settings-nav-item ${settingsTab === 'general' ? 'active' : ''}`}
                   onClick={() => setSettingsTab('general')}>
                   <span className="sni-ico">⚙</span>
@@ -2194,7 +2393,8 @@ export default function App() {
               <button className="btn small" onClick={addModel}>＋ 添加模型</button>
             </div>
             {(settings.llm_models || []).map((m, i) => {
-              const open = expandedModels[i] ?? settings.llm_active === m.name
+              // 默认全部折叠（即使当前模型也不展开）：展开状态由用户点击决定，避免设置页一进来就是一屏表单
+              const open = expandedModels[i] ?? false
               const enabled = !!m.base_url?.trim()
               return (
                 <div key={i} className={`model-card ${settings.llm_active === m.name ? 'active' : ''}`}>
@@ -2278,6 +2478,29 @@ export default function App() {
             </div>
             </>}
 
+            {/* ---- 插件分区：HTTP 工具插件连接状态 + 重连/断开/启用开关 ---- */}
+            {settingsTab === 'plugin' && <>
+            <div className="settings-panel-head">
+              <span>工具插件</span>
+              <span className="spacer" />
+              <button className="btn small" onClick={refreshPlugins} title="重新读取连接状态">刷新</button>
+            </div>
+            <div className="mcp-list">
+              <p className="hint" style={{ marginTop: 0 }}>
+                外部 HTTP 插件工具以 <code>&lt;plugin&gt;__&lt;tool&gt;</code> 注入 agent 循环；插件需实现三端点 REST 契约
+                （<code>GET /manifest</code> + <code>POST /tools/&lt;tool&gt;/invoke</code>），配置于 <code>%APPDATA%\coder\plugins.json</code>。
+                启用/禁用仅改运行时状态，不写回配置文件。
+              </p>
+              {pluginServers.length === 0 && <p className="hint">未配置插件（<code>%APPDATA%\coder\plugins.json</code>）</p>}
+              {pluginServers.map((s) => (
+                <PluginCard key={s.name} s={s} busy={!!pluginBusy}
+                  onReconnect={() => pluginOp(s.name, 'reconnect')}
+                  onStop={() => pluginOp(s.name, 'stop')}
+                  onToggle={(en) => togglePluginEnabled(s.name, en)} />
+              ))}
+            </div>
+            </>}
+
             {/* ---- 通用分区 ---- */}
             {settingsTab === 'general' && (
               <div className="settings-form">
@@ -2306,68 +2529,13 @@ export default function App() {
       {showTools && (
         <div className="modal-mask" onClick={() => setShowTools(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3>工具（{tools.length}）</h3>
-            <p className="hint" style={{ marginTop: 0 }}>文件与命令工具内置于主程序，永远在线；<code>MCP ××</code> 前缀的为外部 MCP server 工具（配置于 <code>%APPDATA%\coder\mcp.json</code>，按需连接）。</p>
-            {tools.map((t) => (
-              <div key={t.name} className="tool-card">
-                <div className="tool-head">
-                  <span className="dot ok" />
-                  {t.mcp && <span className="hint" style={{ marginRight: 6 }}>MCP</span>}
-                  <b><code>{t.name}</code></b>
-                </div>
-                <div className="skill-desc">{t.description || '（无描述）'}</div>
-              </div>
-            ))}
-
-            <h3 style={{ marginTop: 18 }}>技能（{skills.length}）</h3>
-            {skills.length === 0 && <p className="hint">技能目录下暂无技能（每个技能 = 一个含 SKILL.md 的子目录）</p>}
-            {skills.map((s) => (
-              <div key={s.name} className="tool-card">
-                <div className="tool-head">
-                  <span className="dot ok" /><b>{s.name}</b>
-                </div>
-                <div className="skill-desc">{s.description || '（无描述）'}</div>
-              </div>
-            ))}
-
-            <h3 style={{ marginTop: 18 }}>子代理类型（{wsAgents.length}）</h3>
-            <p className="hint" style={{ marginTop: 4 }}>
-              主 agent 用 <code>spawn_subagent</code> 派发子任务时的可选类型：内置 <code>general</code>
-              （通用）与 <code>research</code>（研究分析），或工作区 <code>.coder/agents/*.md</code> / 全局
-              <code>%APPDATA%\coder\agents\*.md</code> 自定义。文件用 frontmatter 写
-              <code>name</code>/<code>description</code>/<code>when_to_use</code>/<code>tools</code>，正文即子代理系统指令。
-            </p>
-            {!current && <p className="hint">打开一个任务会话后可查看该工作区的子代理类型。</p>}
-            {wsAgents.map((a) => (
-              <div key={a.name} className="tool-card">
-                <div className="tool-head">
-                  <span className="dot ok" />
-                  {a.builtin && <span className="hint" style={{ marginRight: 6 }}>内置</span>}
-                  <b><code>{a.name}</code></b>
-                </div>
-                <div className="skill-desc">{a.description || '（无描述）'}</div>
-                {a.when_to_use && <div className="skill-desc dim-text">何时用：{a.when_to_use}</div>}
-                {Array.isArray(a.tools) && a.tools.length > 0 && (
-                  <div className="skill-desc">工具：<code>{a.tools.join(', ')}</code></div>
-                )}
-              </div>
-            ))}
-
-            <h3 style={{ marginTop: 18 }}>项目规则（当前工作区，{wsRules.length}）</h3>
-            <p className="hint" style={{ marginTop: 4 }}>
-              工作区根目录 <code>AGENTS.md</code> 与 <code>.coder/rules/*.md</code> 自动载入并注入系统提示词（含无人值守与子代理）。
-            </p>
-            {!current && <p className="hint">打开一个任务会话后可查看该工作区的规则。</p>}
-            {current && wsRules.length === 0 && <p className="hint">当前工作区暂无规则文件。</p>}
-            {wsRules.map((r) => (
-              <div key={r.name} className="tool-card">
-                <div className="tool-head">
-                  <span className="dot ok" /><b>{r.name}</b>
-                  <span className="hint">{r.bytes} 字节{r.truncated ? ' · 已截断' : ''}</span>
-                </div>
-                <div className="skill-desc">{r.preview}</div>
-              </div>
-            ))}
+            <ToolsModalBody
+              tools={tools}
+              skills={skills}
+              wsAgents={wsAgents}
+              wsRules={wsRules}
+              current={current}
+            />
             <div className="modal-actions"><button className="btn" onClick={() => setShowTools(false)}>关闭</button></div>
           </div>
         </div>

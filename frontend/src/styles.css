@@ -905,3 +905,17 @@ button.pk-foot:hover { color: var(--accent); }
 .dp-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dp-empty { color: var(--text-faint); font-size: 12px; padding: 12px; text-align: center; }
 .dp-error { color: var(--err); font-size: 12px; margin: 0 0 8px; }
+
+/* ---------- 工具查看弹窗：按来源分组的折叠分区 ---------- */
+.tool-section { margin-bottom: 10px; border: 1px solid var(--border-soft); border-radius: 11px; overflow: hidden; }
+.tool-section-head {
+  display: flex; align-items: center; gap: 8px; padding: 9px 12px; cursor: pointer; user-select: none;
+  color: var(--text-dim); font-size: 13px; background: var(--panel-2); transition: .15s;
+}
+.tool-section-head:hover { color: var(--text); background: var(--panel-3); }
+.tool-section-head .chev { display: inline-flex; color: var(--text-faint); flex: none; transition: transform .18s; }
+.tool-section-head .chev.open { transform: rotate(90deg); }
+.tool-section-title { font-weight: 600; color: var(--text); }
+.tool-section-head .badge { margin-left: auto; }
+.tool-section-body { padding: 10px 10px 2px; }
+.tool-section.open > .tool-section-body > .tool-card:last-child { margin-bottom: 8px; }

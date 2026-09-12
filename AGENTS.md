@@ -9,7 +9,7 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 - **coder 主动发送的上下文（Header，每次请求都带，模型不构造）**：`X-Coder-Session-Id`、`X-Coder-Cwd`、`X-Coder-Var-<key>`（配置 vars）。`plugins.rs::apply_context_headers` 统一装配连接（manifest）与调用两条路径。
 - **指令分层**：`manifest.instructions`（插件级一份，描述「怎么做」）→ 注入 system prompt 的**「工具插件」上下文段**（`Priority::Low`，超预算整段丢弃，单插件限 2000 字符）；每个工具的 `description`（描述「做什么」）→ 随 `tools` 字段的 function schema 下发。两者分离。
 - **容错**：任一插件连接失败只标 `Failed`（记录原因），不阻塞启动、不影响其它插件；`ensure_all_connected` 每任务重试；连接任务 panic/取消由 `fail_stuck_connecting` 兜底收敛（不残留 `connecting`）。
-- **管理 API**：`/api/plugins/servers`（状态+工具，**只回 vars 键名不回值**）、`/api/plugins/servers/:name/reconnect|stop|enabled`；`/api/tools` 的 `plugin_tools` 字段。
+- **管理 API**：`/api/plugins/servers`（状态+工具，**只回 vars 键名不回值**）、`/api/plugins/servers/:name/reconnect|stop|enabled`；`/api/tools` 的 `plugin_tools` 字段。设置页「插件」分区（`PluginCard`，与 MCP 分区同构）；「🧰 工具」弹窗按来源分为内置 / MCP / 插件三组（`CollapsibleSection`，默认折叠可展开）。契约文档见 `docs/PLUGIN-API.md`。
 - **E2E 实测**：mock Python 插件 + mock LLM 网关，真实 HTTP 跑通 `manifest → 注入 → 模型调用 mock__whoami → 结果回填 → 最终答复`；mock 插件侧日志确认收到 session_id/cwd/token 三个 Header，模型 args 为空（未构造这两个参数）。单测 `plugins::tests::端到端_连接manifest与调用并主动发送上下文头` 覆盖同一路径。
 
 ## MCP 集成（2026-09-10 新增）

@@ -1,0 +1,216 @@
+# 工具插件 API 契约（HTTP 插件）
+
+coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插件服务器**，把插件暴露的工具
+注入 agent 循环（工具全名 `<plugin>__<tool>`），模型调用时 coder 转发到对应插件。
+**任何语言只要能提供 HTTP 服务即可实现插件**——无需 JSON-RPC / SSE 协议栈（区别于 MCP）。
+
+- 实现：`crates/app/src/plugins.rs`
+- 配置：`<数据目录>/plugins.json`（默认 `%APPDATA%\coder\plugins.json`）
+- 与 MCP 的关系：**独立子系统**。MCP 走 JSON-RPC 双工；插件走**纯 REST 三端点**。
+
+---
+
+## 1. 配置
+
+```json
+{
+  "plugins": [
+    {
+      "name": "github",
+      "url": "http://127.0.0.1:1234",
+      "vars": { "token": "ghp_xxxxxxxx" },
+      "enabled": true
+    },
+    { "name": "notes", "url": "http://127.0.0.1:5678" }
+  ]
+}
+```
+
+| 字段 | 必需 | 说明 |
+| --- | --- | --- |
+| `name` | 是 | 插件名，同时是工具名前缀（`<name>__<tool>`）。不得为空，不得含 `__`；同名只取首个 |
+| `url` | 是 | 插件根地址（如 `http://127.0.0.1:1234`，带不带尾斜杠均可） |
+| `vars` | 否 | 变量键值对（如认证 token）。每个 `key` → 请求头 `X-Coder-Var-<key>`。**不回显、不写日志** |
+| `enabled` | 否 | 默认 `true`；`false` 的插件不连接也不暴露工具 |
+
+> 配置以**文件为唯一事实源**。设置页的「启用/禁用」只改运行时状态，**不写回** `plugins.json`；
+> 需要持久化启停请直接编辑文件的 `enabled` 字段。
+
+---
+
+## 2. 协议（插件必须实现）
+
+### 2.1 `GET <url>/manifest` — 拉取插件身份与工具清单
+
+响应 `200` + JSON：
+
+```json
+{
+  "name": "github",
+  "version": "1.0.0",
+  "instructions": "调用仓库相关工具前，先确认仓库存在。",
+  "tools": [
+    {
+      "name": "list_repos",
+      "description": "列出当前用户的仓库",
+      "parameters": {
+        "type": "object",
+        "properties": { "limit": { "type": "integer", "description": "最多返回条数" } },
+        "required": []
+      }
+    }
+  ]
+}
+```
+
+| 字段 | 必需 | 说明 |
+| --- | --- | --- |
+| `name` / `version` | 否 | 仅展示用；**工具名前缀以配置的 `name` 为准**，不受此处影响 |
+| `instructions` | 否 | **插件级系统指令片段**（描述「怎么做」），注入 system prompt 的「工具插件」段。与每工具 `description`（描述「做什么」）分开 |
+| `tools` | 否 | 工具数组；`name` 为空则忽略，同名只取首个 |
+| `tools[].name` | 是 | 工具名（不含插件前缀；最终全名为 `<plugin>__<name>`） |
+| `tools[].description` | 否 | 工具描述，随 function schema 下发给模型；为空时回退「插件工具（来自插件 `xxx`）」 |
+| `tools[].parameters` | 否 | JSON Schema 参数定义（OpenAI function-calling 格式）；缺省为 `{"type":"object","properties":{}}` |
+
+连接失败（`GET /manifest` 非 2xx、超时 >30s、JSON 解析失败）→ 该插件标记 `failed`，
+**不阻塞 coder 启动，也不影响其它插件与内置工具**；每次任务开始会重试连接。
+
+### 2.2 `POST <url>/tools/<tool>/invoke` — 调用工具
+
+- **请求体**：模型给出的工具参数对象（即上一步 `parameters` 对应的实参）。
+- **响应**：
+  - `200` + 响应体为**纯文本**（或 `{"content": "..."}`）→ 作为工具结果回给模型；
+  - 非 2xx → 响应体作为**错误消息**回给模型（`ok: false`）。
+
+示例：
+
+```bash
+curl -X POST http://127.0.0.1:1234/tools/list_repos/invoke \
+  -H "Content-Type: application/json" \
+  -H "X-Coder-Session-Id: 1a2b3c4d-20250101-120000" \
+  -H "X-Coder-Cwd: D:/proj" \
+  -H "X-Coder-Var-token: ghp_xxxxxxxx" \
+  -d '{"limit": 10}'
+# → 200  {"content": "..."}  或  500  "查询失败：……"
+```
+
+> 返回值目前仅支持文本；结果超过 10 万字符会截断并声明。
+
+### 2.3 `GET <url>/health`（可选）
+
+coder **不调用**此端点；仅供插件自检 / 运维探活使用。
+
+---
+
+## 3. coder 主动发送的上下文（Header）
+
+**由 coder 主动注入，模型不构造这两个参数**（因此插件收到的 body 只含业务参数）。
+`GET /manifest` 与 `POST .../invoke` 均携带（连接阶段的 manifest 请求会话未知，仅带 vars）。
+
+| 请求头 | 含义 |
+| --- | --- |
+| `X-Coder-Session-Id` | 当前会话 id |
+| `X-Coder-Cwd` | 会话工作目录（原样，Windows 为反斜杠路径） |
+| `X-Coder-Var-<key>` | 配置 `vars` 中每个 `key` 的变量值（如 `token` → `X-Coder-Var-token`） |
+
+---
+
+## 4. 工具命名与注入
+
+- 工具全名 = `<插件名>__<工具名>`（双下划线），与 MCP 的 `<server>__<tool>` 同规则。
+- 已连接插件的工具与内置工具、MCP 工具**并列**注入本轮请求的 `tools` 字段。
+- 未知前缀（如 `foo__bar` 而非任何已配置插件）→ 回落内置工具分发（不吞掉内置工具回落）。
+- 已配置但未连接的插件 → 调用返回结构化错误（告知「未连接或已断开」）。
+
+---
+
+## 5. 指令注入（分层）
+
+| 来源 | 描述 | 去向 |
+| --- | --- | --- |
+| `manifest.instructions`（插件级一份） | **怎么做**（行为规范） | system prompt 的「工具插件」上下文段（`Priority::Low`，超预算整段丢弃；单插件限 2000 字符） |
+| `tools[].description`（每工具） | **做什么**（能力说明） | 随 `tools` 字段的 function schema 下发 |
+
+---
+
+## 6. 管理 API
+
+| 端点 | 方法 | 说明 |
+| --- | --- | --- |
+| `/api/plugins/servers` | GET | 插件列表与连接状态（**只回 vars 键名，不回值**）+ 工具清单 + 是否含系统指令 |
+| `/api/plugins/servers/:name/reconnect` | POST | 断开后立即重连 |
+| `/api/plugins/servers/:name/stop` | POST | 断开（工具从 agent 循环移除，直到重连/重启） |
+| `/api/plugins/servers/:name/enabled` | POST | 运行时启用/禁用（body `{"enabled": true|false}`；不写回配置文件） |
+| `/api/tools` | GET | 含 `plugin_tools` 字段（已连接插件的工具清单） |
+
+状态取值：`connected`（已连接）/ `connecting`（连接中）/ `failed`（失败，带 `error`）/ `idle`（未连接）。
+
+---
+
+## 7. 最小参考实现（Python，标准库，零依赖）
+
+```python
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+MANIFEST = {
+    "name": "demo",
+    "instructions": "调用 echo 时原样回显输入。",
+    "tools": [{
+        "name": "echo",
+        "description": "回显输入",
+        "parameters": {"type": "object",
+                       "properties": {"text": {"type": "string"}},
+                       "required": ["text"]},
+    }],
+}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _send(self, code, body):
+        data = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code); self.send_header("Content-Length", str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        if self.path.rstrip("/") == "/manifest":
+            self._send(200, MANIFEST)
+        else:
+            self._send(404, {"error": "not found"})
+    def do_POST(self):
+        parts = [p for p in self.path.split("/") if p]   # /tools/<tool>/invoke
+        if len(parts) == 3 and parts[0] == "tools" and parts[2] == "invoke":
+            n = int(self.headers.get("Content-Length", 0))
+            args = json.loads(self.rfile.read(n) or b"{}")
+            # coder 主动发送的上下文（可选使用）
+            session = self.headers.get("X-Coder-Session-Id", "")
+            cwd = self.headers.get("X-Coder-Cwd", "")
+            token = self.headers.get("X-Coder-Var-token", "")
+            if parts[1] == "echo":
+                self._send(200, {"content": f"echo: {args.get('text','')} (cwd={cwd})"})
+            else:
+                self._send(404, {"error": "unknown tool"})
+        else:
+            self._send(404, {"error": "not found"})
+
+HTTPServer(("127.0.0.1", 1234), H).serve_forever()
+```
+
+配置写入 `%APPDATA%\coder\plugins.json`：
+
+```json
+{ "plugins": [ { "name": "demo", "url": "http://127.0.0.1:1234" } ] }
+```
+
+重启 coder（或设置页「插件 → 重连」）后，工具 `demo__echo` 即可被 agent 调用。
+
+---
+
+## 8. 故障排查
+
+| 现象 | 排查方向 |
+| --- | --- |
+| 设置页插件卡片显示「失败」 | 插件未在线 / `url` 错误 / `/manifest` 未实现或返回非 2xx / JSON 非法；卡片会展示具体 `error` |
+| 工具未出现在列表中 | 插件 `status` 是否为 `connected`；`enabled` 是否为 `true`；`manifest.tools` 是否为空 |
+| 调用返回「未连接或已断开」 | 任务开始时重连失败；检查插件进程与端口，或用「重连」按钮 |
+| 调用返回「插件返回 500: …」 | 插件 `invoke` 端点的错误响应体（原样回给模型） |
+| 插件收到的 body 为空 | 工具无参数属正常；coder **不会**把 `session_id` / `cwd` 放进 body——它们在请求头 |
