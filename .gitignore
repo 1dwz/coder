@@ -14,3 +14,6 @@ tmp/
 .tmp-data.err
 .tmp-data.log
 frontend/build-output.txt
+.tmp-iso/
+.workbuddy/
+s10ev.txt

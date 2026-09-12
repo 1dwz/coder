@@ -93,11 +93,13 @@ fn body(text: &str) -> String {
     let mut body = text;
     if text.trim_start().starts_with("---") {
         if let Some(end) = text.find("\n---") {
-            if let Some(rest) = text[end + 4..].strip_prefix('\n') {
-                body = rest;
-            } else {
-                body = &text[end + 4..];
-            }
+            // 跳过闭合分隔线；CRLF 文件里紧跟的是 `\r\n`，`\r` 必须一并跳过，
+            // 否则正文会以残留回车开头（identity/agents 均显式处理 `\r`）。
+            let rest = &text[end + 4..];
+            body = rest
+                .strip_prefix("\r\n")
+                .or_else(|| rest.strip_prefix('\n'))
+                .unwrap_or(rest);
         }
     }
     let body = body.trim_start_matches('\n');
@@ -174,6 +176,47 @@ mod tests {
         let b = body(text);
         assert!(b.starts_with("# 正文"));
         assert!(!b.contains("description:"));
+    }
+
+    /// 回归护栏：CRLF 行尾的 SKILL.md，frontmatter 闭合后的 `\r` 必须一并跳过，
+    /// 正文不得以残留回车开头（旧实现返回 `\r# 正文…`）。
+    #[test]
+    fn body_crlf_frontmatter_正文不以回车开头() {
+        let text = "---\r\nname: demo\r\ndescription: 测试\r\n---\r\n# 正文\r\n内容";
+        let b = body(text);
+        assert!(
+            b.starts_with("# 正文"),
+            "CRLF 文件正文应以 # 正文 开头，实际开头: {:?}",
+            &b[..b.len().min(20)]
+        );
+        assert!(
+            !b.starts_with('\r'),
+            "正文不得以残留回车开头: {:?}",
+            &b[..b.len().min(20)]
+        );
+    }
+
+    /// 无 frontmatter 的文件：正文含 `---`（Markdown 分隔线）不得被误当 frontmatter 剥离。
+    #[test]
+    fn body_无frontmatter时保留正文分隔线() {
+        let text = "# 标题
+
+---
+
+正文段落。";
+        let b = body(text);
+        assert_eq!(b, text, "无 frontmatter 应原样返回");
+    }
+
+    /// 有 frontmatter 但缺闭合分隔线（畸形）：不剥离（宁可保留元数据也不丢正文）。
+    #[test]
+    fn body_畸形frontmatter不剥离() {
+        let text = "---
+name: x
+# 正文没有闭合行";
+        let b = body(text);
+        assert!(b.contains("name: x"), "畸形 frontmatter 不应剥离（保留整段）: {b:?}");
+        assert!(b.contains("正文没有闭合行"));
     }
 
     #[test]

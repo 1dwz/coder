@@ -71,7 +71,16 @@ pub fn encode_text(text: &str, encoding: &str, bom: &str) -> Vec<u8> {
         "UTF-16BE" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
         "UTF-32LE" => text.chars().flat_map(|c| (c as u32).to_le_bytes()).collect(),
         "UTF-32BE" => text.chars().flat_map(|c| (c as u32).to_be_bytes()).collect(),
-        _ => text.as_bytes().to_vec(),
+        "UTF-8" => text.as_bytes().to_vec(),
+        label => {
+            // GBK/Big5/Shift_JIS/windows-1252 等：按源编码写回（chardetng 的 name() 即
+            // WHATWG 标签，encoding_rs::for_label 可直接使用）。旧实现落到 `_ =>` 写
+            // UTF-8——编辑 GBK 文件会静默转成 UTF-8（编码并未保留）。
+            match encoding_rs::Encoding::for_label(label.as_bytes()) {
+                Some(enc) => enc.encode(text).0.into_owned(),
+                None => text.as_bytes().to_vec(),
+            }
+        }
     };
     let prefix: &[u8] = match bom {
         "UTF-8 BOM" => &[0xEF, 0xBB, 0xBF],
@@ -164,6 +173,25 @@ mod tests {
     fn newlines_normalized() {
         let d = decode_file_bytes("a\r\nb\rc\n".as_bytes());
         assert_eq!(d.text, "a\nb\nc\n");
+    }
+
+    /// 回归护栏：GBK 文本按源编码写回必须还原 GBK 字节（旧实现落到 UTF-8——
+    /// 编辑 GBK 文件会静默转码：read_file 报 GBK、写回却变 UTF-8，编码并未保留）。
+    #[test]
+    fn gbk_roundtrip_preserves_bytes() {
+        let original_gbk = [0xD6, 0xD0, 0xCE, 0xC4, 0x47, 0x42, 0x4B, 0x0A]; // "中文GBK\n"
+        let d = decode_file_bytes(&original_gbk);
+        assert_eq!(d.text, "中文GBK\n");
+        let back = encode_text(&d.text, &d.encoding, &d.bom);
+        assert_eq!(back, original_gbk, "GBK 往返应逐字节还原");
+        // windows-1252 同理
+        let latin = b"caf\xe9\n"; // café in windows-1252
+        let d2 = decode_file_bytes(latin);
+        let back2 = encode_text(&d2.text, &d2.encoding, &d2.bom);
+        assert_eq!(back2, latin.to_vec(), "windows-1252 往返应逐字节还原");
+        // UTF-8 行为不变
+        let u = encode_text("hi", "UTF-8", "");
+        assert_eq!(u, b"hi");
     }
 
     #[test]

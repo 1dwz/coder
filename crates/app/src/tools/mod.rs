@@ -3,7 +3,8 @@
 //!
 //! - [`BuiltinTools`]：持有 Shell 探测结果与后台任务管理器，注册进 AppState；
 //! - `all_defs()`：全部工具定义（LLM 请求体 tools + 系统提示词工具清单共用）；
-//! - `execute()`：统一分发，入参 args 中的 cwd 由 agent 循环注入（执行隔离）。
+//! - `execute()`：统一分发，**执行上下文**（cwd / vision）经 [`ToolContext`] 带外传入，
+//!   不进入工具参数 args——外部 MCP 工具因此天然不会收到私有键（见 [`ToolContext`] 文档）。
 
 pub mod encoding;
 pub mod edit;
@@ -13,10 +14,41 @@ pub mod guard;
 pub mod shell;
 pub mod tasks;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use shell::ShellInfo;
 pub use tasks::TaskManager;
+
+/// 内置工具的**执行上下文**（带外通道）：进程级、与单次调用参数无关的信息，
+/// 由 agent 循环构造并沿调用链显式传递，**绝不混入工具参数 args**。
+///
+/// 为什么单独抽出（2026-09-12 重构）：
+/// - 旧实现把 `cwd` / `_vision` 直接塞进工具参数 JSON，与模型传入的真实参数共处一个命名空间。
+///   外部 MCP 工具转发时会把它们原样带给 server，而 server 的 zod `.strict()` schema 拒绝
+///   未知键（实测 `unrecognized_keys: ["_vision"]`）——只能靠事后「剥离」打补丁，任一环节漏改即复发。
+/// - 语义错位：`vision` 是**每次 run 固定的模型能力**、`cwd` 是**会话级执行隔离目录**，二者都不是
+///   「模型应该提供的调用参数」。把它们降格为参数，才不得不注入 + 剥离两处对立补丁。
+/// - 本结构把这类信息收敛为**显式参数**：内置工具经签名接收，外部工具**从不接触**，
+///   从结构上杜绝「私有键污染工具参数」，无需任何黑名单剥离。
+#[derive(Debug, Clone)]
+pub struct ToolContext {
+    /// 会话工作目录（执行隔离基准），解析相对路径用。
+    pub cwd: PathBuf,
+    /// 当前模型是否支持图片输入（多模态）：read_file 读图时据此决定「返回图片数据」还是「报错」。
+    pub vision: bool,
+}
+
+impl ToolContext {
+    pub fn new(cwd: impl Into<PathBuf>, vision: bool) -> Self {
+        Self { cwd: cwd.into(), vision }
+    }
+
+    /// 工作目录的 `&Path` 视图（多数工具函数签名用 `&Path`）。
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+}
 
 /// 内置工具集：shell 探测（进程启动时确定一次）+ 后台任务管理器（进程存活期内有效）。
 pub struct BuiltinTools {
@@ -31,9 +63,14 @@ impl BuiltinTools {
         Self { sh: Arc::new(sh), tm: Arc::new(TaskManager::new()) }
     }
 
-    /// 全部内置工具定义（read_file / write_file / edit_file / list_dir + shell 五件套）。
+    /// 全部内置工具定义（read_file / write_file / list_dir + edit_file + shell 五件套）。
+    /// 注意：`edit_file` 由 [`edit::def`] 提供（增强编辑引擎），`fs::defs()` 不含它。
     pub fn all_defs(&self) -> Vec<common::ToolDef> {
-        fs::defs().into_iter().filter(|t| t.name != "edit_file").chain(std::iter::once(edit::def())).chain(shell_defs()).collect()
+        fs::defs()
+            .into_iter()
+            .chain(std::iter::once(edit::def()))
+            .chain(shell_defs())
+            .collect()
     }
 
     /// 工具状态（前端展示）：全部工具均为内置、恒在线。
@@ -49,9 +86,12 @@ impl BuiltinTools {
     /// `{"ok": false, "error": ..., "output": ...}`（参数错误/未执行）；
     /// `{"ok": false, "output": ..., "exit_code": N}`（非零退出码/超时，完整输出在 output）。
     /// 所有结果统一附带 `duration_ms`（执行耗时，毫秒）。
-    pub async fn execute(&self, tool: &str, args: serde_json::Value) -> serde_json::Value {
+    ///
+    /// `ctx` 是**带外执行上下文**（cwd / vision），由调用方（agent 循环）持有并显式传入；
+    /// args 里**不含** cwd/vision（见 [`ToolContext`] 文档）。
+    pub async fn execute(&self, tool: &str, args: serde_json::Value, ctx: &ToolContext) -> serde_json::Value {
         let started = std::time::Instant::now();
-        let resp = self.dispatch(tool, args).await;
+        let resp = self.dispatch(tool, args, ctx).await;
         let duration_ms = started.elapsed().as_millis() as u64;
         let mut v = if resp.ok {
             serde_json::json!({ "ok": true, "output": resp.output.unwrap_or_default() })
@@ -73,17 +113,21 @@ impl BuiltinTools {
             if let Some(bom) = resp.bom {
                 obj.insert("bom".into(), bom.into());
             }
+            // 图片（read_file 读图片且模型支持图片输入时）：以 `images` 数组透传给 agent 循环，
+            // 由循环作为多模态输入投喂模型；无图时不写入，保持旧 payload 不变。
+            if !resp.images.is_empty() {
+                obj.insert("images".into(), serde_json::to_value(&resp.images).unwrap_or_default());
+            }
         }
         v
     }
 
-    async fn dispatch(&self, tool: &str, args: serde_json::Value) -> common::ExecuteResponse {
-        let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) else {
-            return common::ExecuteResponse::err("缺少 cwd 参数");
-        };
-        let cwd = std::path::PathBuf::from(cwd);
+    async fn dispatch(&self, tool: &str, args: serde_json::Value, ctx: &ToolContext) -> common::ExecuteResponse {
+        // cwd 走带外上下文（不再从 args 提取）：内置工具的执行隔离目录由 agent 循环注入 ctx，
+        // 与模型提供的调用参数彻底解耦（旧实现 `args.get("cwd")` 是私有键污染工具参数的根源）。
+        let cwd = ctx.cwd().to_path_buf();
         match tool {
-            "read_file" => fs::read_file(&cwd, &args).await,
+            "read_file" => fs::read_file(ctx, &args).await,
             "write_file" => fs::write_file(&cwd, &args).await,
             "edit_file" => edit::run(&cwd, &args).await,
             "list_dir" => fs::list_dir(&cwd, &args).await,
@@ -212,19 +256,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_cwd_errors() {
-        let t = BuiltinTools::new();
-        let r = t.execute("read_file", serde_json::json!({ "path": "x" })).await;
-        assert_eq!(r["ok"], serde_json::json!(false));
-        assert!(r["error"].as_str().unwrap().contains("cwd"));
-    }
-
-    #[tokio::test]
     async fn unknown_tool_errors() {
         let t = BuiltinTools::new();
-        let r = t.execute("nope", serde_json::json!({ "cwd": "." })).await;
+        let ctx = ToolContext::new(".", false);
+        let r = t.execute("nope", serde_json::json!({}), &ctx).await;
         assert_eq!(r["ok"], serde_json::json!(false));
         assert!(r["error"].as_str().unwrap().contains("未知工具"));
+    }
+
+    /// cwd 是带外上下文（`ToolContext`），**不再**从工具参数读取：
+    /// 即使 args 里塞了 `cwd` 也一律忽略，执行隔离目录只认 ctx。
+    #[tokio::test]
+    async fn cwd_来自上下文而非参数() {
+        let t = BuiltinTools::new();
+        let dir = std::env::temp_dir().join(format!("coder-tool-ctx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ctx.txt"), "from-context").unwrap();
+        // ctx 指向真实目录；args 故意伪造一个不存在的 cwd → 必须读 ctx 的目录
+        let ctx = ToolContext::new(&dir, false);
+        let r = t
+            .execute("read_file", serde_json::json!({ "path": "ctx.txt", "cwd": "Z:/nope" }), &ctx)
+            .await;
+        assert_eq!(r["ok"], serde_json::json!(true), "cwd 应来自 ctx: {r}");
+        assert_eq!(r["output"], serde_json::json!("from-context"));
+        // 且 args 里的 cwd 不会被读取：ctx 指向空目录时找不到文件
+        let empty = std::env::temp_dir().join(format!("coder-tool-ctx-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        let ctx2 = ToolContext::new(&empty, false);
+        let r2 = t.execute("read_file", serde_json::json!({ "path": "ctx.txt", "cwd": dir.to_string_lossy() }), &ctx2).await;
+        assert_eq!(r2["ok"], serde_json::json!(false), "不应回退读取 args 里的 cwd: {r2}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     // ---------------------------------------------------------------------------
@@ -237,14 +299,21 @@ mod tests {
         dir.to_string_lossy().into_owned()
     }
 
+    /// 便捷构造：测试用 ToolContext（cwd = 临时目录，vision=false）。
+    fn tmp_ctx() -> ToolContext {
+        ToolContext::new(tmp_cwd(), false)
+    }
+
     /// P4：非零退出码返回结构必须携带独立 exit_code 字段，成功时 exit_code=0。
     #[tokio::test]
     async fn run_command_exit_code_field() {
         let t = BuiltinTools::new();
+        let ctx = tmp_ctx();
         // 非零退出码：不再依赖 stderr 文本，直接读 exit_code 字段
         let r = t.execute(
             "run_command",
-            serde_json::json!({ "cwd": tmp_cwd(), "command": "exit 7" }),
+            serde_json::json!({ "command": "exit 7" }),
+            &ctx,
         ).await;
         assert_eq!(r["ok"], serde_json::json!(false));
         assert_eq!(r["exit_code"], serde_json::json!(7));
@@ -254,7 +323,8 @@ mod tests {
         // 成功路径
         let ok = t.execute(
             "run_command",
-            serde_json::json!({ "cwd": tmp_cwd(), "command": "Write-Output 'hi'" }),
+            serde_json::json!({ "command": "Write-Output 'hi'" }),
+            &ctx,
         ).await;
         assert_eq!(ok["ok"], serde_json::json!(true));
         assert_eq!(ok["exit_code"], serde_json::json!(0));
@@ -265,9 +335,11 @@ mod tests {
     #[tokio::test]
     async fn run_command_chain_exit_semantics() {
         let t = BuiltinTools::new();
+        let ctx = tmp_ctx();
         let r = t.execute(
             "run_command",
-            serde_json::json!({ "cwd": tmp_cwd(), "command": "& cmd /c exit 7; Write-Output 'after'" }),
+            serde_json::json!({ "command": "& cmd /c exit 7; Write-Output 'after'" }),
+            &ctx,
         ).await;
         // 文档语义：ok 反映整条 shell 命令（pwsh 进程）最终退出码；末尾显式 exit 决定进程退出码
         assert_eq!(r["ok"], serde_json::json!(true), "命令链最终退出码取最后语句");
@@ -276,7 +348,8 @@ mod tests {
         // 若末尾是显式非零 exit → ok=false + exit_code=该值
         let r2 = t.execute(
             "run_command",
-            serde_json::json!({ "cwd": tmp_cwd(), "command": "Write-Output 'x'; exit 3" }),
+            serde_json::json!({ "command": "Write-Output 'x'; exit 3" }),
+            &ctx,
         ).await;
         assert_eq!(r2["ok"], serde_json::json!(false));
         assert_eq!(r2["exit_code"], serde_json::json!(3));
@@ -286,13 +359,14 @@ mod tests {
     #[tokio::test]
     async fn run_command_timeout_keeps_partial_output() {
         let t = BuiltinTools::new();
+        let ctx = tmp_ctx();
         let r = t.execute(
             "run_command",
             serde_json::json!({
-                "cwd": tmp_cwd(),
                 "command": "for($i=1; $i -le 20; $i++){ [Console]::Out.WriteLine(\"$i\"); Start-Sleep -Milliseconds 200 }; [Console]::Out.WriteLine(\"end\")",
                 "timeout_secs": 2,
             }),
+            &ctx,
         ).await;
         let out = r["output"].as_str().unwrap_or_default();
         assert!(!r["ok"].as_bool().unwrap_or(true), "超时应 ok=false");
@@ -307,9 +381,11 @@ mod tests {
     #[tokio::test]
     async fn run_command_truncation_notice_detailed() {
         let t = BuiltinTools::new();
+        let ctx = tmp_ctx();
         let r = t.execute(
             "run_command",
-            serde_json::json!({ "cwd": tmp_cwd(), "command": "for($i=0; $i -lt 5000; $i++){ [Console]::Out.WriteLine(\"line$i\") }" }),
+            serde_json::json!({ "command": "for($i=0; $i -lt 5000; $i++){ [Console]::Out.WriteLine(\"line$i\") }" }),
+            &ctx,
         ).await;
         let out = r["output"].as_str().unwrap_or_default();
         assert!(out.contains("共 5000 行"), "截断提示应含总行数");
@@ -323,9 +399,11 @@ mod tests {
     #[tokio::test]
     async fn background_task_lifecycle() {
         let t = BuiltinTools::new();
+        let ctx = tmp_ctx();
         let r = t.execute(
             "run_background",
-            serde_json::json!({ "cwd": tmp_cwd(), "command": "Write-Output 'bg-done'" }),
+            serde_json::json!({ "command": "Write-Output 'bg-done'" }),
+            &ctx,
         ).await;
         let out = r["output"].as_str().unwrap_or_default();
         // 从返回文本提取任务 ID（格式：任务 ID: t<毫秒>-<序号>，即“任务 ID:”后第一个词）
@@ -335,7 +413,7 @@ mod tests {
             .and_then(|l| l.trim_start().trim_start_matches("任务 ID:").split_whitespace().next())
             .expect("返回应含任务 ID")
             .to_string();
-        let w = t.execute("wait_task", serde_json::json!({ "cwd": tmp_cwd(), "task_id": id, "timeout_secs": 15 })).await;
+        let w = t.execute("wait_task", serde_json::json!({ "task_id": id, "timeout_secs": 15 }), &ctx).await;
         let wout = w["output"].as_str().unwrap_or_default();
         assert!(wout.contains("completed"), "后台任务应完成: {wout}");
         assert!(wout.contains("bg-done"), "应包含输出预览: {wout}");

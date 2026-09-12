@@ -2,8 +2,7 @@
 //!
 //! 启动流程：打开 SQLite → 注册 autopilot runner → 建 autopilot 表
 //! → 恢复遗留任务 → 注册 subagent runner（包装 agent::run_subagent，限深 1）
-//! → 建 subagent_runs 表 → 恢复遗留子代理记录 → 按模式分流：
-//! - 默认：启动 HTTP 服务（主路由 + autopilot API + subagent API + 内嵌前端）
+//! → 建 subagent_runs 表 → 恢复遗留子代理记录 → 按模式分流：//! - 默认：启动 HTTP 服务（主路由 + autopilot API + subagent API + 内嵌前端）
 //! - `--unattended`：无人值守单任务执行（headless），完成后按退出码退出进程
 //!
 //! 无人值守联动：autopilot runner 与 headless CLI 均调用 agent::run_chat（允许派发子代理），
@@ -17,10 +16,11 @@ mod autopilot;
 mod context;
 mod db;
 mod folders;
+mod identity;
 mod llm;
 mod mcp;
 mod paths;
-mod roles;
+mod pins;
 mod rules;
 mod routes;
 mod runs;
@@ -28,7 +28,9 @@ mod settings;
 mod skills;
 mod state;
 mod subagent;
+mod system_instruction;
 mod system_prompt;
+mod title;
 mod tools;
 mod win_dialog;
 
@@ -159,10 +161,9 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
 /// 把 agent::run_subagent 包装成 subagent::SubagentRunner（签名 (state, 子会话id, task)）：
 /// 创建子任务 run 并执行（事件写入 run_events，子代理进度通过主任务转发）；返回 Option<String> 直接透传。
 fn make_subagent_runner() -> subagent::SubagentRunner {
-    Arc::new(|state, session_id, task, role| {
+    Arc::new(|state, session_id, task, _mode| {
         Box::pin(async move {
-            // 角色落 runs 表：子代理系统提示词据此注入「通用 + 子代理专属」指令
-            let run = match state.runs.create_with_role(&session_id, &task, role.as_deref()) {
+            let run = match state.runs.create_with_mode(&session_id, &task, None, None) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!("子代理创建任务失败（同会话可能已有任务在运行）: {e:#}");

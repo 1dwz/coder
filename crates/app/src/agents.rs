@@ -1,13 +1,6 @@
 //! 子代理定义（Agent）：内置两类通用子代理 + 工作区/全局自定义。
 //!
-//! # 概念边界（与 `roles.rs` 的区别）
-//!
-//! | 维度 | `roles.rs`（角色） | 本模块（子代理定义） |
-//! |---|---|---|
-//! | 面向 | **主 agent 身份扮演**（用户切换） | **子代理类型**（`spawn_subagent` 选型） |
-//! | 载体 | `.coder/roles/<名>.md` + `<数据目录>/roles/` | **内置** + `.coder/agents/<名>.md` + `<数据目录>/agents/` |
-//! | 元数据 | `name` / `description` | `name` / `description` / `when_to_use` / `tools` |
-//! | 正文 | `## 通用指令` / `## 子代理专属指令` | 子代理系统指令（整段正文） |
+//! # 载体
 //!
 //! 子代理定义是「派发时选哪种子代理」的注册表：
 //! - **内置**（始终可用，无需文件）：
@@ -36,7 +29,7 @@
 //! # 容错
 //!
 //! 目录/文件缺失、frontmatter 缺失、编码错误一律跳过并 warn，绝不阻塞 agent 循环
-//! （与 `rules.rs` / `roles.rs` 同一策略）。正文截断 [`PER_AGENT_MAX_BYTES`]，
+//! （与 `rules.rs` 同一策略）。正文截断 [`PER_AGENT_MAX_BYTES`]，
 //! 数量上限 [`MAX_AGENT_COUNT`]。**内置两种永远存在**，即便文件系统全空。
 
 use serde::Serialize;
@@ -444,6 +437,33 @@ mod tests {
             assert!(cat.contains("分析员"));
             assert!(cat.contains("需要根因时"));
             assert!(!cat.contains("秘密纪律XYZ"), "子代理清单泄漏了指令正文");
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    /// frontmatter 边缘：tools 带引号/方括号、大小写混合、多余空格时正确解析；
+    /// 空行分隔的多个段落正文保留。
+    #[test]
+    fn 工具白名单带引号括号解析() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("toolsfm");
+            write_agent(
+                &root,
+                "t.md",
+                "---
+name: t
+description: d
+tools: [\"read_file\", \"run_command\", \"use_skill\"]
+---
+正文一。
+
+正文二。
+",
+            );
+            let a = &collect(&root.to_string_lossy())[2];
+            assert_eq!(a.tools, vec!["read_file", "run_command", "use_skill"]);
+            assert!(a.instructions.contains("正文一。"));
+            assert!(a.instructions.contains("正文二。"));
             let _ = std::fs::remove_dir_all(&root);
         });
     }

@@ -201,7 +201,7 @@ fn spill(content: &str) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
-fn compose(sh: &ShellInfo, so: &[u8], se: &[u8], exit: Option<i32>, timed_out: bool, timeout: u64, had_input: bool) -> String {
+fn compose(sh: &ShellInfo, so: &[u8], se: &[u8], exit: Option<i32>, timed_out: bool, timeout: u64, had_input: bool, captured_overflow: bool) -> String {
     let out = decode(so, sh.is_powershell);
     let err = decode(se, sh.is_powershell);
     let hint = if matches!(exit, Some(c) if c != 0) {
@@ -247,6 +247,16 @@ fn compose(sh: &ShellInfo, so: &[u8], se: &[u8], exit: Option<i32>, timed_out: b
         None => raw,
     };
 
+    // 采集层截断：原始输出超过了 MAX_CAPTURE_BYTES 上限，缓冲区被提前停止收集。
+    // 必须显式告知——否则「共 N 行/N 字节」只反映已采集部分，模型会低报真实数据量。
+    if captured_overflow {
+        text += &format!(
+            "\n\n⚠ 原始输出超过 {}MB 采集上限，超出部分未被捕获（下方统计仅含已采集内容）。\
+             如需完整输出请将结果写入文件后用 read_file 分块读取。",
+            MAX_CAPTURE_BYTES / (1024 * 1024)
+        );
+    }
+
     if timed_out {
         text += &format!("\n\n[命令超时（{timeout}s），已终止整个进程树；进程未正常退出（无退出码）]");
     } else if let Some(c) = exit {
@@ -270,6 +280,7 @@ fn response(exit: Option<i32>, text: String) -> ExecuteResponse {
         duration_ms: None,
         encoding: None,
         bom: None,
+        images: Vec::new(),
     }
 }
 
@@ -402,7 +413,9 @@ pub async fn run_command(cwd: PathBuf, args: &serde_json::Value, sh: &ShellInfo)
     let exit = if timed_out { None } else { wait_res.ok().and_then(|s| s.code()) };
     let so_bytes = so.lock().await.clone();
     let se_bytes = se.lock().await.clone();
-    let text = compose(sh, &so_bytes, &se_bytes, exit, timed_out, timeout, input.is_some());
+    // 采集层是否有截断（原始输出超过 MAX_CAPTURE_BYTES）；此前该标记只写不读，导致超量输出被静默丢弃
+    let captured_overflow = so_ov.load(Ordering::Relaxed) || se_ov.load(Ordering::Relaxed);
+    let text = compose(sh, &so_bytes, &se_bytes, exit, timed_out, timeout, input.is_some(), captured_overflow);
     let mut resp = response(exit, text);
     resp.duration_ms = Some(started.elapsed().as_millis() as u64);
     resp
@@ -431,6 +444,31 @@ mod tests {
         out.push_str(&dec.finish());
         assert_eq!(out, s);
         assert!(!out.contains('\u{FFFD}'), "不得产生 U+FFFD: {out:?}");
+    }
+
+    /// 采集层截断必须显式告知：captured_overflow=true 时输出含「采集上限」提示，
+    /// 否则超量输出被静默丢弃、统计低报真实数据量。
+    #[test]
+    fn compose_采集截断提示() {
+        let sh = ShellInfo {
+            name: "pwsh".into(),
+            program: std::path::PathBuf::from("pwsh"),
+            flag: "-Command",
+            is_powershell: true,
+        };
+        // 正常：无提示
+        let normal = compose(&sh, b"hello\n", b"", Some(0), false, 60, false, false);
+        assert!(!normal.contains("采集上限"), "未溢出不应出现采集上限提示: {normal}");
+
+        // 溢出：必须有明确提示，且不影响既有内容
+        let over = compose(&sh, b"hello\n", b"", Some(0), false, 60, false, true);
+        assert!(over.contains("采集上限"), "溢出必须提示: {over}");
+        assert!(over.contains("8MB"), "应写明上限大小: {over}");
+        assert!(over.starts_with("hello"), "原有输出应保留: {over}");
+
+        // 溢出 + 超时：两条提示共存
+        let both = compose(&sh, b"partial\n", b"", None, true, 5, false, true);
+        assert!(both.contains("采集上限") && both.contains("命令超时"), "两种提示应共存: {both}");
     }
 
     #[test]

@@ -267,7 +267,11 @@ fn data_dir() -> std::path::PathBuf {
     crate::paths::data_dir()
 }
 
-/// done 时把结果写到 <data>/autopilot/<task_id>.json，便于外部脚本轮询消费。
+/// 终态时把结果写到 <data>/autopilot/<task_id>.json，便于外部脚本轮询消费。
+///
+/// **必须在所有终态调用**（done / failed / cancelled）：早先只在 done 时写，
+/// 外部脚本按文档轮询该文件消费结果时，遇到失败/取消任务会**永久阻塞**。
+/// payload 含 `status` 与 `error`，轮询方可据此区分成功与失败。
 fn write_result_file(task: &Task) -> anyhow::Result<std::path::PathBuf> {
     let dir = data_dir().join("autopilot");
     std::fs::create_dir_all(&dir)
@@ -276,12 +280,30 @@ fn write_result_file(task: &Task) -> anyhow::Result<std::path::PathBuf> {
     let payload = serde_json::json!({
         "task_id": task.id,
         "session_id": task.session_id,
+        "status": task.status.as_str(),
         "result": task.result,
+        "error": task.error,
+        "attempts": task.attempts,
         "finished_at": task.updated_at,
     });
     std::fs::write(&path, serde_json::to_string_pretty(&payload)?)
         .with_context(|| format!("写 autopilot 结果文件失败: {}", path.display()))?;
     Ok(path)
+}
+
+/// 终态落盘辅助：更新状态字段 → 保存 DB → 写结果文件（失败仅告警，不影响终态）。
+/// 所有终态路径统一走这里，保证「DB 状态」与「结果文件」一致齐备。
+fn finalize_task(state: &SharedState, mut task: Task, status: TaskStatus, error: Option<String>) -> Task {
+    task.status = status;
+    task.error = error;
+    task.updated_at = now();
+    if let Err(e) = db_save_task(&state.db, &task) {
+        tracing::error!("任务 {} 终态保存失败: {e:#}", task.id);
+    }
+    if let Err(e) = write_result_file(&task) {
+        tracing::warn!("任务 {} 结果落盘失败: {e:#}", task.id);
+    }
+    task
 }
 
 // ---------------------------------------------------------------------------
@@ -330,12 +352,12 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
             let _ = db_save_task(&state.db, &task);
         }
         Err(e) => {
-            task.status = TaskStatus::Failed;
-            task.error = Some(format!("创建会话失败: {e}"));
-            task.updated_at = now();
-            let _ = db_save_task(&state.db, &task);
-            tracing::error!("任务 {} 创建会话失败: {e:#}", task.id);
-            return task;
+            return finalize_task(
+                &state,
+                task,
+                TaskStatus::Failed,
+                Some(format!("创建会话失败: {e}")),
+            );
         }
     }
     let session_id = task.session_id.clone().unwrap_or_default();
@@ -344,12 +366,7 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
         Some(r) => Arc::clone(r),
         None => {
             let msg = "autopilot runner 未注册：请由集成者在启动时调用 autopilot::set_runner(...) 注册 agent 执行器";
-            task.status = TaskStatus::Failed;
-            task.error = Some(msg.to_string());
-            task.updated_at = now();
-            let _ = db_save_task(&state.db, &task);
-            tracing::error!("任务 {} 失败: {msg}", task.id);
-            return task;
+            return finalize_task(&state, task, TaskStatus::Failed, Some(msg.to_string()));
         }
     };
 
@@ -357,11 +374,8 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
     for attempt in 1..=MAX_ATTEMPTS {
         // 协作式取消：每次尝试前检查
         if is_cancelled(&state.db, &task.id) {
-            task.status = TaskStatus::Cancelled;
-            task.updated_at = now();
-            let _ = db_save_task(&state.db, &task);
             tracing::info!("任务 {} 已取消（第 {attempt} 次尝试前）", task.id);
-            return task;
+            return finalize_task(&state, task, TaskStatus::Cancelled, None);
         }
 
         // 重试时给 agent 输入追加一行失败原因，帮助其调整策略
@@ -383,22 +397,16 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
         let outcome = (runner)(state.clone(), session_id.clone(), input).await;
         match outcome {
             Ok(text) if !text.trim().is_empty() => {
-                task.status = TaskStatus::Done;
+                // 尝试执行期间被取消（cancel_task 已把 DB 标 cancelled）：不得以 Done
+                // 覆盖终态，否则用户取消被静默吞掉、任务照常完成并写 done 结果文件。
+                if is_cancelled(&state.db, &task.id) {
+                    tracing::info!("任务 {} 在尝试执行期间被取消，按 cancelled 收尾", task.id);
+                    return finalize_task(&state, task, TaskStatus::Cancelled, Some("任务在执行期间被取消".to_string()));
+                }
+                // done：结果一并落盘（finalize_task 负责 DB + 结果文件）
                 task.result = Some(text);
-                task.updated_at = now();
-                if let Err(e) = db_save_task(&state.db, &task) {
-                    tracing::error!("任务 {} 结果保存失败: {e:#}", task.id);
-                }
-                match write_result_file(&task) {
-                    Ok(p) => tracing::info!(
-                        "任务 {} 完成（{attempt} 次尝试，耗时 {}ms），结果已落盘: {}",
-                        task.id,
-                        started.elapsed().as_millis(),
-                        p.display()
-                    ),
-                    Err(e) => tracing::warn!("任务 {} 结果落盘失败: {e:#}", task.id),
-                }
-                return task;
+                tracing::info!("任务 {} 完成（{attempt} 次尝试，耗时 {}ms）", task.id, started.elapsed().as_millis());
+                return finalize_task(&state, task, TaskStatus::Done, None);
             }
             Ok(_) => {
                 last_err = "runner 返回了空结果".to_string();
@@ -415,21 +423,15 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
             let secs = BACKOFF_SECS[(attempt - 1) as usize];
             tracing::info!("任务 {} 将在 {secs}s 后重试", task.id);
             if backoff_with_cancel(&state.db, &task.id, secs).await {
-                task.status = TaskStatus::Cancelled;
-                task.updated_at = now();
-                let _ = db_save_task(&state.db, &task);
                 tracing::info!("任务 {} 已取消（重试等待期间）", task.id);
-                return task;
+                return finalize_task(&state, task, TaskStatus::Cancelled, None);
             }
         }
     }
 
-    task.status = TaskStatus::Failed;
-    task.error = Some(last_err);
-    task.updated_at = now();
-    let _ = db_save_task(&state.db, &task);
-    tracing::info!("任务 {} 最终失败（共 {MAX_ATTEMPTS} 次尝试），最后错误: {}", task.id, task.error.as_deref().unwrap_or(""));
-    task
+    let msg = format!("全部 {MAX_ATTEMPTS} 次尝试均失败，最后错误: {last_err}");
+    tracing::info!("任务 {} {}", task.id, msg);
+    finalize_task(&state, task, TaskStatus::Failed, Some(last_err))
 }
 
 /// 后台执行入口：HTTP 提交任务后由 tokio::spawn 调用。
@@ -752,5 +754,125 @@ mod tests {
         assert!(db_get_task(&db, "no-such-task").unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 终态（含 failed/cancelled）都必须产出结果文件——外部脚本靠轮询该文件消费结果，
+    /// 旧实现只在 done 时写，失败/取消会让轮询方永久阻塞。
+    /// payload 含 status / error / attempts，轮询方可区分成功与失败。
+    #[test]
+    fn 失败与取消任务也写结果文件() {
+        // 用 CODER_DATA_DIR 把数据目录指向临时目录（write_result_file 走 paths::data_dir）。
+        // env 是进程级全局：与其他改动 CODER_DATA_DIR 的测试（identity/agents，
+        // 均持 paths::ENV_LOCK）并行时会互相踩踏（set/remove 竞态导致读到别人的目录），
+        // 必须持 ENV_LOCK 串行化。旧注释声称串行但未加锁——全量并行跑时偶发 FAIL。
+        let _guard = crate::paths::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("CODER_DATA_DIR").ok();
+        let data = std::env::temp_dir().join(format!("coder-autopilot-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::env::set_var("CODER_DATA_DIR", &data);
+        let ts = now();
+        let mk = |id: &str, status: TaskStatus, result: Option<&str>, error: Option<&str>| Task {
+            id: id.into(),
+            cwd: r"D:\tmp\demo".into(),
+            input: "x".into(),
+            status,
+            result: result.map(String::from),
+            error: error.map(String::from),
+            session_id: None,
+            attempts: 2,
+            created_at: ts.clone(),
+            updated_at: ts.clone(),
+        };
+
+        // failed：必须写文件且 error 存在
+        let failed = mk("t-failed", TaskStatus::Failed, None, Some("全部 3 次尝试均失败"));
+        let p = write_result_file(&failed).expect("failed 也应写结果文件");
+        let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(f["status"], "failed", "结果文件应含 status=failed: {f}");
+        assert_eq!(f["error"], "全部 3 次尝试均失败", "应含 error: {f}");
+        assert_eq!(f["attempts"], 2);
+
+        // cancelled：同样写文件
+        let cancelled = mk("t-cancel", TaskStatus::Cancelled, None, None);
+        let p2 = write_result_file(&cancelled).expect("cancelled 也应写结果文件");
+        let f2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
+        assert_eq!(f2["status"], "cancelled");
+
+        // done：result 落盘 + status 并存
+        let done = mk("t-done", TaskStatus::Done, Some("完成啦"), None);
+        let p3 = write_result_file(&done).expect("done 写结果文件");
+        let f3: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p3).unwrap()).unwrap();
+        assert_eq!(f3["status"], "done");
+        assert_eq!(f3["result"], "完成啦");
+
+        match prev {
+            Some(v) => std::env::set_var("CODER_DATA_DIR", v),
+            None => std::env::remove_var("CODER_DATA_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 回归护栏（§94）：尝试执行期间取消到达（DB 已标 cancelled、runner 仍返回成功
+    /// 文本）时，终态必须是 Cancelled——不得被 Done 覆盖（旧实现静默吞掉用户取消，
+    /// 任务照常完成并写 done 结果文件）。
+    #[tokio::test]
+    async fn 取消竞态_执行中取消不被done覆盖() {
+        let _guard = crate::paths::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("CODER_DATA_DIR").ok();
+        let data = std::env::temp_dir().join(format!("coder-auto-cancelrace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::env::set_var("CODER_DATA_DIR", &data);
+
+        let db = Db::open(&data).unwrap();
+        ensure_schema(&db).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&data)),
+            http: crate::llm::build_client(),
+        });
+        let ts = now();
+        let task = Task {
+            id: "ap-cancelrace".into(),
+            cwd: r"D:\tmp\demo".into(),
+            input: "x".into(),
+            status: TaskStatus::Pending,
+            result: None,
+            error: None,
+            session_id: None,
+            attempts: 0,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        db_insert_task(&db, &task).unwrap();
+
+        let runner_db = db.clone();
+        set_runner(std::sync::Arc::new(move |_state, _session_id, _input| {
+            let db = runner_db.clone();
+            Box::pin(async move {
+                // 模拟 cancel_task 在尝试执行期间把 DB 标 cancelled，然后 runner 返回成功
+                if let Some(mut t) = db_get_task(&db, "ap-cancelrace").unwrap() {
+                    t.status = TaskStatus::Cancelled;
+                    t.updated_at = now();
+                    let _ = db_save_task(&db, &t);
+                }
+                Ok::<_, anyhow::Error>("runner 返回的成功文本".into())
+            })
+        }));
+
+        let finished = run_with_retry(state, task).await;
+        assert_eq!(
+            finished.status,
+            TaskStatus::Cancelled,
+            "执行中取消不得被 Done 覆盖: {:?}",
+            finished.status
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("CODER_DATA_DIR", v),
+            None => std::env::remove_var("CODER_DATA_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

@@ -7,6 +7,7 @@ use common::{ExecuteResponse, ToolDef};
 use serde_json::json;
 
 use super::encoding;
+use super::ToolContext;
 
 pub fn defs() -> Vec<ToolDef> {
     vec![
@@ -44,25 +45,6 @@ pub fn defs() -> Vec<ToolDef> {
                 }
             }),
         },
-        ToolDef {
-            name: "edit_file".into(),
-            description: "字符串精确替换方式修改文件内容（old_string → new_string），适合对已读文件做定点修改。\n\
-             • old_string 必须与文件现有内容逐字节一致（含缩进/引号/换行），先 read_file 查看原文再复制粘贴；\n\
-             • 默认仅替换第 1 处匹配；当 old_string 在文件中出现多次时，将拒绝执行并提示歧义（此时请在 old_string 中补足上下文使其唯一，或设 replace_all=true 全部替换）；\n\
-             • new_string 可为空字符串表示删除匹配段；\n\
-             • 匹配不到的 old_string 会报错（不写入任何内容）；\n\
-             • 修改前请先 read_file 确认目标内容，避免凭空猜测。".into(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "文件路径：相对工作目录的路径或任意绝对路径"},
-                    "old_string": {"type": "string", "description": "要查找并替换的原文（必须与文件内容逐字节一致）"},
-                    "new_string": {"type": "string", "description": "替换后的新文本（可为空字符串表示删除匹配段）"},
-                    "replace_all": {"type": "boolean", "description": "是否替换全部匹配。默认 false：仅替换第一处；old_string 出现多次且 replace_all=false 时拒绝执行以避歧义。true 时替换所有出现。"}
-                },
-                "required": ["path", "old_string", "new_string"]
-            }),
-        },
     ]
 }
 
@@ -86,13 +68,94 @@ pub fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
     }
 }
 
-pub async fn read_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
+/// 图片扩展名 → MIME（read_file 识别图片文件的扩展名兜底）。
+fn image_mime_by_ext(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        _ => return None,
+    })
+}
+
+/// 按魔数（文件头）判定图片 MIME——比扩展名更可靠（扩展名可缺失/错误）。
+/// 返回 None 表示不是已识别的图片格式。
+fn image_mime_by_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 2 && bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
+}
+
+/// read_file 的图片读取路径：魔数优先、扩展名兜底判定为图片后：
+/// - 模型支持图片（vision=true）→ 返回说明文本 + 图片数据（base64，供上层作为图片投喂模型）；
+/// - 模型不支持图片（vision=false）→ 返回明确错误，提示当前模型不支持图片输入。
+pub fn read_image_file(full: &Path, vision: bool) -> ExecuteResponse {
+    let bytes = match std::fs::read(full) {
+        Ok(b) => b,
+        Err(e) => return ExecuteResponse::err(format!("读取失败: {e}")),
+    };
+    let mime = image_mime_by_magic(&bytes)
+        .or_else(|| image_mime_by_ext(full))
+        .unwrap_or("application/octet-stream");
+    if !vision {
+        return ExecuteResponse::err(format!(
+            "当前模型不支持图片输入，无法读取图片文件: {}（{}，{} 字节）。\
+             请改用支持图片输入的模型，或提供文本形式的描述。",
+            full.display(),
+            mime,
+            bytes.len()
+        ));
+    }
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let mut resp = ExecuteResponse::ok(format!(
+        "已读取图片文件: {}（{}，{} 字节）。图片已作为多模态输入附在随后的消息中。",
+        full.display(),
+        mime,
+        bytes.len()
+    ));
+    resp.images = vec![common::ImagePart { mime: mime.to_string(), data }];
+    resp
+}
+
+pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteResponse {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return ExecuteResponse::err("缺少 path 参数");
     };
-    let full = resolve_path(cwd, path);
+    let full = resolve_path(ctx.cwd(), path);
+    // 图片文件：走多模态读取路径（魔数优先、扩展名兜底）；vision 由 ToolContext 带外传入
+    // （不再从 args 读 `_vision`——那是旧实现把进程级能力伪装成调用参数的遗留，见 ToolContext 文档）。
+    if let Ok(peek) = std::fs::read(&full) {
+        if image_mime_by_magic(&peek).is_some() || image_mime_by_ext(&full).is_some() {
+            return read_image_file(&full, ctx.vision);
+        }
+    }
     match encoding::read_text_file(&full) {
         Ok((text, enc, bom)) => {
+            // 二进制文件（含 NUL）拒绝按文本读取——与 edit.rs / rules.rs / identity.rs 同一口径，
+            // 否则模型拿到的是一堆乱码文本，误以为解码成功（文件实际是二进制）。
+            if text.contains('\0') {
+                return ExecuteResponse::err(format!(
+                    "看起来是二进制文件（内容含 NUL 字节），无法按文本读取: {}",
+                    full.display()
+                ));
+            }
             let mut resp = ExecuteResponse::ok(text);
             resp.encoding = Some(enc);
             if !bom.is_empty() {
@@ -121,62 +184,6 @@ pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse
         Ok(_) => ExecuteResponse::ok(format!("已写入 {}（{} 字节）", full.display(), content.len())),
         Err(e) => ExecuteResponse::err(format!("写入失败: {e}")),
     }
-}
-
-pub async fn edit_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
-    let (Some(path), Some(old_string), Some(new_string)) = (
-        args.get("path").and_then(|v| v.as_str()),
-        args.get("old_string").and_then(|v| v.as_str()),
-        args.get("new_string").and_then(|v| v.as_str()),
-    ) else {
-        return ExecuteResponse::err("缺少 path / old_string / new_string 参数");
-    };
-    let replace_all = args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
-    if old_string.is_empty() {
-        return ExecuteResponse::err("old_string 不能为空字符串（请提供要查找的原文）");
-    }
-
-    let full = resolve_path(cwd, path);
-    let content = match tokio::fs::read_to_string(&full).await {
-        Ok(c) => c,
-        Err(e) => return ExecuteResponse::err(format!("读取文件失败: {e}")),
-    };
-
-    let occurrences = content.matches(old_string).count();
-    if occurrences == 0 {
-        return ExecuteResponse::err(format!(
-            "未找到匹配的 old_string（共出现 0 次）。请先 read_file 查看文件实际内容，复制粘贴原文后重试。"
-        ));
-    }
-    if occurrences > 1 && !replace_all {
-        return ExecuteResponse::err(format!(
-            "old_string 在文件中出现 {occurrences} 次，存在歧义：默认只替换第 1 处可能导致改错位置。\
-             请在 old_string 中补足前后文使其唯一，或设 replace_all=true 替换全部 {occurrences} 处。"
-        ));
-    }
-
-    let (new_content, replaced) = if replace_all {
-        (content.replace(old_string, new_string), occurrences)
-    } else {
-        match content.find(old_string) {
-            Some(pos) => {
-                let mut nc = content.clone();
-                nc.replace_range(pos..pos + old_string.len(), new_string);
-                (nc, 1)
-            }
-            None => unreachable!("occurrences > 0 但 find 失败"),
-        }
-    };
-
-    if let Err(e) = tokio::fs::write(&full, &new_content).await {
-        return ExecuteResponse::err(format!("写入文件失败: {e}"));
-    }
-    ExecuteResponse::ok(format!(
-        "已替换 {replaced} 处：{}（原 {} 字节 → 新 {} 字节）",
-        full.display(),
-        content.len(),
-        new_content.len()
-    ))
 }
 
 pub async fn list_dir(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
@@ -236,7 +243,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let w = write_file(&dir, &json!({"path": "sub/a.txt", "content": "hello"})).await;
         assert!(w.ok);
-        let r = read_file(&dir, &json!({"path": "sub/a.txt"})).await;
+        let ctx = ToolContext::new(&dir, false);
+        let r = read_file(&ctx, &json!({"path": "sub/a.txt"})).await;
         assert!(r.ok);
         assert_eq!(r.output.as_deref(), Some("hello"));
         let l = list_dir(&dir, &json!({})).await;
@@ -265,7 +273,8 @@ mod tests {
         assert!(!content.contains('\u{FFFD}'), "测试数据本身不应含替换字符");
         let w = write_file(&dir, &json!({"path": "cjk.md", "content": content})).await;
         assert!(w.ok, "写入失败: {:?}", w.error);
-        let r = read_file(&dir, &json!({"path": "cjk.md"})).await;
+        let ctx = ToolContext::new(&dir, false);
+        let r = read_file(&ctx, &json!({"path": "cjk.md"})).await;
         assert!(r.ok);
         let text = r.output.unwrap();
         assert_eq!(text.chars().filter(|&c| c == '\u{FFFD}').count(), 0, "回读出现 U+FFFD: {text:?}");
@@ -273,109 +282,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---------------------------------------------------------------------------
-    // edit_file：字符串精确替换（唯一匹配 / 多匹配歧义 / replace_all / 未找到 / 删除）
-    // ---------------------------------------------------------------------------
+    /// 最小合法 PNG 字节（1x1 透明/白像素），用于图片识别回归。
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG 魔数
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR 长度 + 类型
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 宽 1 高 1
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, // 位深/色型/CRC
+        0x89, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, // IEND 等占位（仅需魔数命中）
+        0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
 
-    fn tmp_edit_dir(tag: &str) -> PathBuf {
-        // 每个测试用独立子目录：cargo test 并行执行时，若共享同一目录，
-        // 某个测试收尾 remove_dir_all 会删掉其他测试正在读写的内容（os error 3）。
-        let dir = std::env::temp_dir().join(format!("coder-tools-edit-{}-{tag}", std::process::id()));
+    /// 回归：图片魔数识别（魔数优先），以及扩展名兜底判定。
+    #[test]
+    fn image_mime_detection() {
+        assert_eq!(image_mime_by_magic(PNG_1X1), Some("image/png"));
+        assert_eq!(image_mime_by_magic(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(image_mime_by_magic(b"GIF89a...."), Some("image/gif"));
+        assert_eq!(image_mime_by_magic(b"RIFF\0\0\0\0WEBP"), Some("image/webp"));
+        assert_eq!(image_mime_by_magic(b"BM\0\0"), Some("image/bmp"));
+        assert_eq!(image_mime_by_magic(b"hello world"), None);
+        // 扩展名兜底（大小写无关）
+        assert_eq!(image_mime_by_ext(Path::new("a/b.PNG")), Some("image/png"));
+        assert_eq!(image_mime_by_ext(Path::new("x.jpeg")), Some("image/jpeg"));
+        assert_eq!(image_mime_by_ext(Path::new("x.txt")), None);
+    }
+
+    /// 回归护栏：vision=false 时读取图片必须报错且明确「当前模型不支持图片输入」，
+    /// 不得按文本返回乱码（此前会走文本解码 → 乱码）。
+    #[tokio::test]
+    async fn read_image_no_vision_rejected() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-img-nv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[tokio::test]
-    async fn edit_file_unique_replacement() {
-        let dir = tmp_edit_dir("unique");
-        let p = "a.txt";
-        write_file(&dir, &json!({"path": p, "content": "let x = 1;\nlet y = 2;\n"})).await;
-        // 唯一匹配：直接替换
-        let r = edit_file(&dir, &json!({"path": p, "old_string": "let x = 1;", "new_string": "let x = 10;"})).await;
-        assert!(r.ok, "唯一匹配应成功: {:?}", r.error);
-        assert!(r.output.as_deref().unwrap().contains("已替换 1 处"), "输出应含替换次数: {:?}", r.output);
-        let text = read_file(&dir, &json!({"path": p})).await.output.unwrap();
-        assert_eq!(text, "let x = 10;\nlet y = 2;\n");
+        std::fs::write(dir.join("pic.png"), PNG_1X1).unwrap();
+        let ctx = ToolContext::new(&dir, false);
+        let r = read_file(&ctx, &json!({"path": "pic.png"})).await;
+        assert!(!r.ok, "vision=false 读图必须报错: {:?}", r);
+        assert!(
+            r.error.as_deref().unwrap_or("").contains("不支持图片"),
+            "错误信息应提示当前模型不支持图片输入: {:?}",
+            r.error
+        );
+        assert!(r.images.is_empty(), "报错时不应携带图片数据");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 回归护栏：vision=true 时读取图片返回 ok + base64 图片数据（mime 正确）。
     #[tokio::test]
-    async fn edit_file_multi_occurrence_ambiguous_refuses() {
-        let dir = tmp_edit_dir("ambiguous");
-        let p = "a.txt";
-        write_file(&dir, &json!({"path": p, "content": "foo bar\nfoo baz\n"})).await;
-        // 多匹配 + replace_all 默认 false → 拒绝执行，文件不得被改动
-        let r = edit_file(&dir, &json!({"path": p, "old_string": "foo", "new_string": "qux"})).await;
-        assert!(!r.ok);
-        assert!(r.error.as_deref().unwrap().contains("2 次"), "应指出出现次数: {:?}", r.error);
-        assert!(r.error.as_deref().unwrap().contains("歧义"), "应提示歧义: {:?}", r.error);
-        let text = read_file(&dir, &json!({"path": p})).await.output.unwrap();
-        assert_eq!(text, "foo bar\nfoo baz\n", "歧义拒绝时不得改动文件");
+    async fn read_image_with_vision_returns_data() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-img-v-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pic.png"), PNG_1X1).unwrap();
+        let ctx = ToolContext::new(&dir, true);
+        let r = read_file(&ctx, &json!({"path": "pic.png"})).await;
+        assert!(r.ok, "vision=true 读图应成功: {:?}", r.error);
+        assert_eq!(r.images.len(), 1, "应携带 1 个图片 part");
+        assert_eq!(r.images[0].mime, "image/png");
+        // base64 解码后应与原始字节一致
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD.decode(&r.images[0].data).unwrap();
+        assert_eq!(decoded, PNG_1X1, "base64 解码应还原原始图片字节");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 回归护栏：二进制文件（含 NUL 字节）不得按文本返回乱码——与 edit.rs / rules.rs /
+    /// identity.rs 同一口径（二进制识别），否则模型会把乱码当解码结果。
     #[tokio::test]
-    async fn edit_file_replace_all() {
-        let dir = tmp_edit_dir("replace_all");
-        let p = "a.txt";
-        write_file(&dir, &json!({"path": p, "content": "foo bar\nfoo baz\nfoo qux\n"})).await;
-        let r = edit_file(&dir, &json!({"path": p, "old_string": "foo", "new_string": "qux", "replace_all": true})).await;
-        assert!(r.ok, "replace_all 应成功: {:?}", r.error);
-        assert!(r.output.as_deref().unwrap().contains("已替换 3 处"));
-        let text = read_file(&dir, &json!({"path": p})).await.output.unwrap();
-        assert_eq!(text, "qux bar\nqux baz\nqux qux\n");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn edit_file_old_string_missing_errors() {
-        let dir = tmp_edit_dir("missing");
-        let p = "a.txt";
-        write_file(&dir, &json!({"path": p, "content": "hello world\n"})).await;
-        let r = edit_file(&dir, &json!({"path": p, "old_string": "nope", "new_string": "x"})).await;
-        assert!(!r.ok);
-        assert!(r.error.as_deref().unwrap().contains("未找到匹配"), "应提示未找到: {:?}", r.error);
-        let text = read_file(&dir, &json!({"path": p})).await.output.unwrap();
-        assert_eq!(text, "hello world\n", "未找到时不得改动文件");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn edit_file_empty_new_string_deletes() {
-        let dir = tmp_edit_dir("delete");
-        let p = "a.txt";
-        write_file(&dir, &json!({"path": p, "content": "keep\ndelete-me\nend\n"})).await;
-        // new_string 为空 → 删除匹配段
-        let r = edit_file(&dir, &json!({"path": p, "old_string": "delete-me\n", "new_string": ""})).await;
-        assert!(r.ok, "删除应成功: {:?}", r.error);
-        let text = read_file(&dir, &json!({"path": p})).await.output.unwrap();
-        assert_eq!(text, "keep\nend\n");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn edit_file_empty_old_string_rejected() {
-        let dir = tmp_edit_dir("empty_old");
-        let p = "a.txt";
-        write_file(&dir, &json!({"path": p, "content": "abc\n"})).await;
-        let r = edit_file(&dir, &json!({"path": p, "old_string": "", "new_string": "x"})).await;
-        assert!(!r.ok);
-        assert!(r.error.as_deref().unwrap().contains("old_string 不能为空"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 缺参 / 文件不存在等参数类错误路径
-    #[tokio::test]
-    async fn edit_file_missing_params_and_missing_file() {
-        let dir = tmp_edit_dir("params");
-        // 缺参数
-        let r = edit_file(&dir, &json!({"path": "a.txt"})).await;
-        assert!(!r.ok);
-        assert!(r.error.as_deref().unwrap().contains("缺少"));
-        // 文件不存在
-        let r2 = edit_file(&dir, &json!({"path": "ghost.txt", "old_string": "x", "new_string": "y"})).await;
-        assert!(!r2.ok);
-        assert!(r2.error.as_deref().unwrap().contains("读取文件失败"));
+    async fn read_binary_file_rejected() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bin.dat"), [0u8, 1, 2, 3, 0, 0xEF, 0xBB, 0xBF]).unwrap();
+        let ctx = ToolContext::new(&dir, false);
+        let r = read_file(&ctx, &json!({"path": "bin.dat"})).await;
+        assert!(!r.ok, "二进制文件必须报错，不得返回 ok: {:?}", r);
+        assert!(
+            r.error.as_deref().unwrap_or("").contains("二进制"),
+            "错误信息应说明是二进制文件: {:?}",
+            r.error
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

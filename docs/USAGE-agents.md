@@ -3,10 +3,6 @@
 Coder 的「子代理类型」机制：主 agent 派发子任务时，通过 `spawn_subagent` 的 `agent` 字段指定
 **用哪一种子代理**执行。内置两类，并支持 `.coder/agents/*.md` 自定义。
 
-> 与「角色（Roles）」的区别：`agent` 决定**哪种子代理**（执行单元的类型与系统指令），
-> `role` 决定**扮演谁**（身份扮演，注入角色指令）。二者正交，可组合。
-> 角色见 `docs/USAGE-roles.md`。
-
 ---
 
 ## 1. 一分钟上手
@@ -98,13 +94,12 @@ tools: read_file, write_file, run_command
 
 - 主 agent 的系统提示注入「可用子代理类型」清单（**仅元数据**：名称 + 描述 + 何时用），
   帮助其决定 `agent` 选型；**指令正文不进主 agent 上下文**。
-- 子代理运行时：其**类型系统指令**（+ 可选 `role` 的角色指令）置于任务前，在独立子会话中执行。
+- 子代理运行时：其**类型系统指令**置于任务前，在独立子会话中执行。
 
 | 内容 | 主 agent | 子代理 |
 | --- | --- | --- |
 | 类型清单（名称+描述+何时用） | ✅ 注入 | ❌ |
 | 类型指令正文 | ❌ | ✅ 注入 |
-| 角色指令（若同时指定 `role`） | 仅清单 | 通用 + 专属 |
 
 ---
 
@@ -140,8 +135,8 @@ curl "http://127.0.0.1:7610/api/agents?cwd=D:/proj"
 | 模块 | 职责 |
 | --- | --- |
 | `crates/app/src/agents.rs` | 子代理类型解析（内置两类 + frontmatter/正文/上限容错）、`render_catalog` |
-| `crates/app/src/subagent.rs` | `SubTask.agent`（类型）+ `SubTask.role`（角色）；派发时拼装类型系统指令到任务前 |
+| `crates/app/src/subagent.rs` | `SubTask.agent`（类型）；派发时拼装类型系统指令到任务前 |
 | `crates/app/src/agent.rs` | `build_system_prompt` 注入「可用子代理类型」清单 |
 | `crates/app/src/routes.rs` | `GET /api/agents`（元数据） |
-| `crates/app/src/paths.rs` | `agents_dir()`（全局目录）、`roles_dir_alias()`（`role/` 兼容） |
+| `crates/app/src/paths.rs` | `agents_dir()`（全局目录） |
 | `frontend/src/App.jsx` | 工具弹窗「子代理类型」分区 |

@@ -1,0 +1,180 @@
+//! 会话标题自动生成。
+//!
+//! 新建会话时标题默认是工作目录名（basename）。本模块在**首轮用户消息**之后，
+//! 用一次轻量的非流式 LLM 调用把该消息概括为一个简短标题，并写回 `sessions.title`。
+//!
+//! 设计要点：
+//! - **只生成一次**：仅当会话仍是「默认标题」（= 工作目录 basename）时才生成，
+//!   用户/子代理已改过的标题不会被覆盖。
+//! - **非阻塞**：由 `run_dispatch` 在后台 spawn，失败仅 warn，绝不影响主任务执行。
+//! - **不落消息/不进上下文**：标题调用独立构造 messages，不写入 messages 表，
+//!   也不携带工具，避免污染会话历史与上下文缓存。
+//! - **前缀稳定**：system 固定不变（无时间戳），便于上游 KV cache 复用。
+//! - **行数安全**：截断到单行、去除引号/标点包裹、限制字符数。
+
+use crate::llm::{ChatMessage, LlmConfig};
+use crate::state::SharedState;
+
+/// 生成标题调用的输出上限（tokens）：标题很短，给足余量但避免异常长输出。
+const TITLE_MAX_TOKENS: u64 = 64;
+/// 标题最大字符数（按 Unicode 字符计，中文/emoji 安全）。
+const TITLE_MAX_CHARS: usize = 24;
+/// 送入标题模型的用户消息预览上限（字符数），防止超长输入浪费 token。
+const INPUT_PREVIEW_CHARS: usize = 2000;
+
+/// system 提示词：固定不变（无时间戳），要求只输出标题本身。
+const TITLE_SYSTEM: &str = "你是一个会话标题生成器。请阅读用户的第一条任务描述，用不超过 20 个字概括它的主题，作为会话标题。\n要求：\n- 只输出标题本身，不要引号、不要句号、不要 Markdown、不要任何解释或前缀。\n- 使用与用户消息一致的语言（用户用中文就用中文）。\n- 抓住核心意图（做什么、对什么对象），而不是复述整句话。";
+
+/// 判断某个标题是否等于工作目录 basename（即建会话时的默认标题）。
+/// 用于「只在未被改动时生成标题」的判据。
+pub fn is_default_title(title: &str, cwd: &str) -> bool {
+    let base = cwd
+        .rsplit(['\\', '/'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(cwd);
+    title == base
+}
+
+/// 清理模型返回的标题文本：
+/// - 取第一行（模型偶尔会多输出一行解释）；
+/// - 去掉包裹的引号（中/英文）、末尾句号；
+/// - 折叠空白；按字符数截断。
+pub fn clean_title(raw: &str) -> String {
+    let first_line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut t = first_line.trim();
+    // 去掉成对包裹的引号：`"..."`、`'...'`、`“...”`、`「...」`、`《...》`（可重复，处理多重包裹）
+    loop {
+        let mut stripped = false;
+        for (open, close) in [
+            ('"', '"'),
+            ('\'', '\''),
+            ('“', '”'),
+            ('「', '」'),
+            ('『', '』'),
+            ('《', '》'),
+            ('<', '>'),
+        ] {
+            if t.starts_with(open) && t.ends_with(close) && t.chars().count() >= 2 {
+                t = t[open.len_utf8()..t.len() - close.len_utf8()].trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    // 去掉常见 Markdown 标题前缀与末尾标点
+    t = t.trim_start_matches(['#', '*', '-', ' ']).trim();
+    t = t.trim_end_matches(['。', '.', '！', '!', '？', '?', ':', '：', '、', ' ']);
+    // 折叠内部空白为单空格
+    let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    // 按字符截断
+    let trimmed: String = collapsed.chars().take(TITLE_MAX_CHARS).collect();
+    trimmed.trim().to_string()
+}
+
+/// 为一个会话生成并写入标题（供 `run_dispatch` 后台调用）。
+///
+/// 前置条件（调用方已保证或此处再次校验）：会话仍是默认标题。
+/// 返回写入后的标题（未生成时返回 None）。
+pub async fn generate_for_session(
+    state: &SharedState,
+    session_id: &str,
+    user_content: &str,
+) -> Option<String> {
+    let session = state.db.get_session(session_id).ok().flatten()?;
+    if !is_default_title(&session.title, &session.cwd) {
+        return None; // 已被手动/子代理改过，不覆盖
+    }
+    let cfg = crate::settings::active_model(&state.db)?;
+    if cfg.base_url.trim().is_empty() {
+        return None; // 未配置模型（mock 模式）：跳过
+    }
+    let llm_cfg = LlmConfig {
+        base_url: cfg.base_url,
+        api_key: cfg.api_key,
+        model: cfg.model,
+        context_window: cfg.context_window,
+        max_tokens: cfg.max_tokens.min(TITLE_MAX_TOKENS),
+        vision: cfg.vision,
+    };
+
+    let preview: String = user_content.chars().take(INPUT_PREVIEW_CHARS).collect();
+    let messages = vec![
+        ChatMessage {
+            role: "system".into(),
+            content: Some(TITLE_SYSTEM.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        },
+        ChatMessage {
+            role: "user".into(),
+            content: Some(preview),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        },
+    ];
+
+    let reply = match crate::llm::chat_with_retry(&state.http, &llm_cfg, &messages, &[]).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "会话标题生成失败: {e}");
+            return None;
+        }
+    };
+    let raw = reply.message.content.unwrap_or_default();
+    let title = clean_title(&raw);
+    if title.is_empty() {
+        return None;
+    }
+    match state.db.rename_session(session_id, &title) {
+        Ok(()) => {
+            tracing::info!(session = %session_id, title = %title, "会话标题已生成");
+            Some(title)
+        }
+        Err(e) => {
+            tracing::warn!(session = %session_id, "会话标题写入失败: {e:#}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 默认标题判定() {
+        assert!(is_default_title("demo", "D:/ws/demo"));
+        assert!(is_default_title("demo", "D:\\ws\\demo\\"));
+        assert!(!is_default_title("写个 README", "D:/ws/demo"));
+    }
+
+    #[test]
+    fn 清理_去引号与标点与多行() {
+        assert_eq!(clean_title("\"修复登录 bug\""), "修复登录 bug");
+        assert_eq!(clean_title("「实现置顶功能」"), "实现置顶功能");
+        assert_eq!(clean_title("生成会话标题。"), "生成会话标题");
+        assert_eq!(clean_title("  标题一  \n多余的第二行"), "标题一");
+        assert_eq!(clean_title("# 加个功能"), "加个功能");
+        assert_eq!(clean_title("Bug fix: 修复滚动"), "Bug fix: 修复滚动");
+    }
+
+    #[test]
+    fn 清理_按字符截断不切坏多字节() {
+        let long = "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十";
+        let t = clean_title(long);
+        assert_eq!(t.chars().count(), TITLE_MAX_CHARS);
+        assert!(long.starts_with(&t));
+    }
+
+    #[test]
+    fn 清理_空输入() {
+        assert_eq!(clean_title(""), "");
+        assert_eq!(clean_title("   \n  "), "");
+        assert_eq!(clean_title("\"\"\"\""), "");
+    }
+}

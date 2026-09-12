@@ -26,6 +26,9 @@ export const getMessages = (id, options = {}) => {
 }
 export const createSession = (cwd) => api('/api/session', { method: 'POST', body: JSON.stringify({ cwd }) })
 export const deleteSession = (id) => api(`/api/sessions/${id}`, { method: 'DELETE' })
+// 置顶/取消置顶某会话（侧栏「置顶」分组）；返回 { pinned, pins }
+export const togglePin = (sessionId) =>
+  api('/api/pins/toggle', { method: 'POST', body: JSON.stringify({ session_id: sessionId }) })
 export const getSettings = () => api('/api/settings')
 export const putSettings = (s) => api('/api/settings', { method: 'PUT', body: JSON.stringify(s) })
 export const getTools = () => api('/api/tools')
@@ -40,12 +43,13 @@ export const listDirs = (path) => api(`/api/dirs?path=${encodeURIComponent(path 
 export const addBookmark = (path, name) => api('/api/bookmarks', { method: 'POST', body: JSON.stringify({ path, name: name || '' }) })
 export const removeBookmark = (path) => api('/api/bookmarks/remove', { method: 'POST', body: JSON.stringify({ path }) })
 export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd || '')}`)
-export const getRoles = (sessionId) =>
-  api(`/api/roles?session_id=${encodeURIComponent(sessionId || '')}`)
 // 子代理类型清单（内置 general/research + .coder/agents/ 自定义）；返回元数据，无指令正文
 export const getAgents = (sessionId) =>
   api(`/api/agents?session_id=${encodeURIComponent(sessionId || '')}`)
 export const getSessionTokens = (id) => api(`/api/sessions/${id}/tokens`)
+// 大剪贴板文本落盘：把超长粘贴内容写入 <cwd>/.coder/tmp/paste<ts>.txt，返回 {path, abs_path, bytes}
+export const savePaste = (sessionId, content) =>
+  api('/api/paste', { method: 'POST', body: JSON.stringify({ session_id: sessionId, content }) })
 
 // MCP server 管理（设置页 MCP 分区）
 export const getMcpServers = () => api('/api/mcp/servers')
@@ -60,10 +64,10 @@ export const mcpSetEnabled = (name, enabled) =>
  * - GET  /api/runs/:id/events 为唯一事件订阅口（SSE，先重放 DB 后实时）
  * - F5 刷新 / 切换会话 / 断网均不影响后台任务；回来重新订阅即恢复
  */
-export const startChat = (sessionId, content, role) =>
+export const startChat = (sessionId, content, images) =>
   api('/api/chat', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId, content, role: role || null }),
+    body: JSON.stringify({ session_id: sessionId, content, images: images || [] }),
   })
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })

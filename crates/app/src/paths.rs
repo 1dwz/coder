@@ -9,7 +9,9 @@
 //! <数据目录>/data.db      SQLite（会话/消息/任务/设置）
 //! <数据目录>/mcp.json     MCP server 配置
 //! <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
-//! <数据目录>/roles/       角色目录（全局角色，每个角色一个 .md）
+//! <数据目录>/agents/      子代理类型目录（每个类型一个 .md）
+//! <数据目录>/system.md        全局默认身份文件
+//! <数据目录>/system_append.md 全局追加指令文件
 //! <数据目录>/autopilot/   无人值守产物
 //! ```
 //!
@@ -89,17 +91,15 @@ pub fn skills_dir() -> PathBuf {
     data_dir().join("skills")
 }
 
-/// 全局角色目录（`<数据目录>/roles`）。
-pub fn roles_dir() -> PathBuf {
-    data_dir().join("roles")
+/// 全局默认身份文件（`<数据目录>/system.md`），作为项目级 `.coder/system.md` 的兜底。
+pub fn system_identity_path() -> PathBuf {
+    data_dir().join("system.md")
 }
 
-/// 全局角色目录的**单数历史别名**（`<数据目录>/role`）。
-///
-/// 早期文档/用户习惯写作 `role`（单数），此处保留兼容：角色扫描时两个目录都读，
-/// 同名以 `roles` 优先。不存在则被忽略，不影响主流程。
-pub fn roles_dir_alias() -> PathBuf {
-    data_dir().join("role")
+/// 全局追加指令文件（`<数据目录>/system_append.md`），作为项目级
+/// `.coder/system_append.md` 的兜底（紧跟角色段之后注入「自定义指令」段）。
+pub fn system_append_path() -> PathBuf {
+    data_dir().join("system_append.md")
 }
 
 /// 全局子代理定义目录（`<数据目录>/agents`）。
@@ -108,7 +108,7 @@ pub fn agents_dir() -> PathBuf {
 }
 
 /// 环境变量在进程内是全局共享的，测试默认并行会互相踩踏（set/remove 竞态）。
-/// 用互斥锁把改动 `CODER_DATA_DIR` 的测试串行化；`roles`/`agents` 测试模块共用此锁。
+/// 用互斥锁把改动 `CODER_DATA_DIR` 的测试串行化；`identity`/`agents` 测试模块共用此锁。
 pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
@@ -122,7 +122,6 @@ mod tests {
         std::env::set_var("CODER_DATA_DIR", r"D:\tmp\coder-data-test");
         assert_eq!(data_dir(), PathBuf::from(r"D:\tmp\coder-data-test"));
         assert_eq!(skills_dir(), PathBuf::from(r"D:\tmp\coder-data-test").join("skills"));
-        assert_eq!(roles_dir(), PathBuf::from(r"D:\tmp\coder-data-test").join("roles"));
         std::env::remove_var("CODER_DATA_DIR");
     }
 

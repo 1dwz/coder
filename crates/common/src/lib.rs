@@ -38,14 +38,27 @@ pub struct ExecuteResponse {
     /// 检测到的 BOM 标记（仅 read_file 填充；无 BOM 时为 None）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bom: Option<String>,
+    /// 随工具结果携带的图片（仅 read_file 读取图片类文件、且当前模型支持图片输入时填充）。
+    /// 每项 `{ mime, data }`（data 为 base64，不含 data URL 前缀）。
+    /// 为空/None 时**不序列化**，保证原有无图路径逐字节不变。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImagePart>,
+}
+
+/// 随工具结果携带的图片（base64 + MIME，不含 data URL 前缀）。
+/// 与 `crates/app` 的 `llm::ImagePart` 结构一致，独立定义以避免 common 依赖 app。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImagePart {
+    pub mime: String,
+    pub data: String,
 }
 
 impl ExecuteResponse {
     pub fn ok(output: impl Into<String>) -> Self {
-        Self { ok: true, output: Some(output.into()), error: None, exit_code: None, duration_ms: None, encoding: None, bom: None }
+        Self { ok: true, output: Some(output.into()), error: None, exit_code: None, duration_ms: None, encoding: None, bom: None, images: Vec::new() }
     }
 
     pub fn err(error: impl Into<String>) -> Self {
-        Self { ok: false, output: None, error: Some(error.into()), exit_code: None, duration_ms: None, encoding: None, bom: None }
+        Self { ok: false, output: None, error: Some(error.into()), exit_code: None, duration_ms: None, encoding: None, bom: None, images: Vec::new() }
     }
 }

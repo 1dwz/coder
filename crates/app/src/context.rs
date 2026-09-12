@@ -37,8 +37,13 @@ pub fn est_tokens(m: &ChatMessage) -> u64 {
             chars += (c.function.name.chars().count() + c.function.arguments.chars().count()) as u64;
         }
     }
-    chars / 2
+    (chars / 2) + PER_IMAGE_TOKENS * m.images.len() as u64
 }
+
+/// 单张图片的固定 token 估算（vision 模型按图计费，与分辨率/字节数近似无关：
+/// gpt-4o 每图约 85–1105、Claude 约 1600–3200）。取保守中间值偏低——图片若按 0 计，
+/// 图片多的会话会系统性低估上下文，压缩触发过晚、窗口溢出。
+const PER_IMAGE_TOKENS: u64 = 800;
 
 /// 估算一组消息的总 token 数（逐条 [`est_tokens`] 求和）。
 pub fn est_total_tokens(messages: &[ChatMessage]) -> u64 {
@@ -98,15 +103,11 @@ pub struct ContextStats {
     pub needs_compaction: bool,
 }
 
-/// 实时统计上下文占用（使用默认压缩配置判断 `needs_compaction`）。
+/// 实时统计上下文占用；`needs_compaction` 按 `cfg`（默认 [`CompactionConfig`]）计算。
 ///
 /// `context_window == 0` 表示不限窗口：`used_ratio` 为 0.0、永不触发压缩。
-/// 需要自定义 reserve_tokens 时请改用 [`stats_with_config`]。
-pub fn stats(messages: &[ChatMessage], context_window: u64) -> ContextStats {
-    stats_with_config(messages, context_window, &CompactionConfig::default())
-}
-
-/// [`stats`] 的带配置版本：`needs_compaction` 按 `cfg` 计算。
+/// 单遍估算：直接比较已算出的 `total_tokens` 与预算，不再调用 [`needs_compaction`]
+/// 重复扫描整段消息（后者会再跑一次 [`est_total_tokens`]）。
 pub fn stats_with_config(messages: &[ChatMessage], context_window: u64, cfg: &CompactionConfig) -> ContextStats {
     let total_tokens = est_total_tokens(messages);
     let used_ratio = if context_window == 0 {
@@ -114,12 +115,13 @@ pub fn stats_with_config(messages: &[ChatMessage], context_window: u64, cfg: &Co
     } else {
         total_tokens as f64 / context_window as f64
     };
-    ContextStats {
-        total_tokens,
-        context_window,
-        used_ratio,
-        needs_compaction: needs_compaction(messages, context_window, cfg),
-    }
+    // 与 needs_compaction 同判据：窗口为 0 或压缩关闭时永不触发
+    let needs = if context_window == 0 || !cfg.enabled {
+        false
+    } else {
+        total_tokens > context_window.saturating_sub(cfg.reserve_tokens)
+    };
+    ContextStats { total_tokens, context_window, used_ratio, needs_compaction: needs }
 }
 
 /// 压缩触发判断（对齐 pi：`contextTokens > contextWindow - reserveTokens`）。
@@ -287,6 +289,7 @@ impl SummarizationInput {
             content: Some(SUMMARY_PROMPT.to_string()),
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         });
         Self { tools: tools.to_vec(), messages }
     }
@@ -315,6 +318,7 @@ fn make_summary_message(summary: &str) -> ChatMessage {
         content: Some(make_summary_message_text(summary)),
         tool_calls: None,
         tool_call_id: None,
+        images: Vec::new(),
     }
 }
 
@@ -509,6 +513,7 @@ mod tests {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: None,
+            images: Vec::new(),
         }
     }
 
@@ -518,6 +523,7 @@ mod tests {
             content: Some(content.into()),
             tool_calls: None,
             tool_call_id: Some(id.into()),
+            images: Vec::new(),
         }
     }
 
@@ -534,7 +540,33 @@ mod tests {
                 },
             }]),
             tool_call_id: None,
+            images: Vec::new(),
         }
+    }
+
+    /// 回归护栏：图片消息必须计入 token 估算——vision 会话里图片若按 0 计，
+    /// 上下文被系统性低估，压缩触发过晚导致窗口溢出（旧实现忽略 images 字段）。
+    #[test]
+    fn est_tokens_图片计入估算() {
+        let plain = msg("user", "看图");
+        let mut with_img = plain.clone();
+        with_img.images = vec![
+            crate::llm::ImagePart { mime: "image/png".into(), data: "iVBORw0KGgoAAAANSUhEUg==".into() },
+            crate::llm::ImagePart { mime: "image/png".into(), data: "iVBORw0KGgoAAAANSUhEUg==".into() },
+        ];
+        let without = est_tokens(&plain);
+        let with = est_tokens(&with_img);
+        assert!(
+            with > without,
+            "图片消息估算应大于无图消息: with={with} without={without}"
+        );
+        assert!(
+            with >= without + 2 * PER_IMAGE_TOKENS,
+            "每张图片至少按 PER_IMAGE_TOKENS 计: with={with} without={without}"
+        );
+        // 组估算同样包含图片成本
+        let total = est_total_tokens(&[with_img.clone(), msg("assistant", "已看到")]);
+        assert!(total >= with, "组估算应包含图片成本: total={total} with={with}");
     }
 
     /// 组完整性校验：任何 tool 消息的发起 assistant 必须在其前方保留；
@@ -589,6 +621,36 @@ mod tests {
             ..cfg.clone()
         };
         assert!(!needs_compaction(&m2, 1000, &off));
+    }
+
+    #[test]
+    fn test_stats_needs_compaction_与_needs_compaction_一致() {
+        // 单遍实现（stats_with_config）必须与独立判据 needs_compaction 逐例一致
+        let cases = [
+            ("x".repeat(1596), 1000u64, true),
+            ("x".repeat(1600), 1000, true),
+            ("x".repeat(1600), 0, true),
+            ("x".repeat(10), 1000, true),
+        ];
+        for (body, window, enabled) in cases {
+            let cfg = CompactionConfig {
+                reserve_tokens: 200,
+                keep_recent_tokens: 10_000,
+                enabled,
+            };
+            let m = vec![msg("user", body)];
+            let s = stats_with_config(&m, window, &cfg);
+            assert_eq!(
+                s.needs_compaction,
+                needs_compaction(&m, window, &cfg),
+                "window={window} enabled={enabled} 两处判据应一致"
+            );
+            assert_eq!(s.total_tokens, est_total_tokens(&m));
+        }
+        // enabled=false：关闭自动压缩则永不触发
+        let off = CompactionConfig { reserve_tokens: 200, keep_recent_tokens: 10_000, enabled: false };
+        let big = vec![msg("user", "x".repeat(100_000))];
+        assert!(!stats_with_config(&big, 1000, &off).needs_compaction);
     }
 
     #[test]
@@ -827,6 +889,83 @@ mod tests {
         assert_eq!(result.superseded_range, None);
         assert_eq!(result.messages.len(), 2);
         assert_eq!(result.tokens_before, result.tokens_after);
+    }
+
+    /// `keep_recent_groups` 边界：空 body / 预算恰好 / 预算 0 / 单组超大 / 组完整。
+    #[test]
+    fn keep_recent_groups_边界() {
+        // 空 body → 两边都空
+        let (d, k) = keep_recent_groups(&[], 1000);
+        assert!(d.is_empty() && k.is_empty(), "空 body 应返回空");
+
+        // 多条消息（不同大小），预算恰好等于前两组之和 → 前两组保留、其余丢弃
+        let body = vec![
+            msg("user", "a".repeat(100)), // ~52 tokens
+            msg("user", "b".repeat(100)), // ~52 tokens
+            msg("user", "c".repeat(50)),  // ~27 tokens（最近一组无条件保留）
+            msg("user", "d".repeat(50)),  // ~27 tokens
+        ];
+        // budget=104：从尾部回退，c(27)+d(27)=54 ≤ 104 保留；再加 b(52)=106 > 104 停
+        let (dropped, kept) = keep_recent_groups(&body, 104);
+        let kept_ids: Vec<usize> = kept.iter().flatten().map(|m| m.content.as_deref().unwrap().len()).collect();
+        assert_eq!(kept_ids, vec![50, 50], "预算从尾部回退，最近两组保留: {kept_ids:?}");
+        let dropped_ids: Vec<usize> = dropped.iter().flatten().map(|m| m.content.as_deref().unwrap().len()).collect();
+        assert_eq!(dropped_ids, vec![100, 100], "最早两组被丢弃: {dropped_ids:?}");
+        // 不变量：dropped + kept 顺序拼接 = 原 body
+        let mut concat = dropped_ids.clone();
+        concat.extend(kept_ids.iter().copied());
+        let orig: Vec<usize> = body.iter().map(|m| m.content.as_deref().unwrap().len()).collect();
+        assert_eq!(concat, orig, "dropped+kept 必须还原原序列（dropped 是连续前缀）");
+
+        // 预算 0：仅最近一组无条件保留
+        let (dropped0, kept0) = keep_recent_groups(&body, 0);
+        assert_eq!(kept0.len(), 1, "预算 0 只保留最近一组");
+        assert_eq!(kept0[0][0].content.as_deref().map(str::len), Some(50));
+
+        // 单组超大：最近一组自身超预算仍保留（对话连续性），其余全丢
+        let giant = vec![
+            msg("user", "x".repeat(1000)),
+            msg("user", "y".repeat(100_000)), // ~50k tokens >> 1000 预算
+        ];
+        let (dropped_g, kept_g) = keep_recent_groups(&giant, 1000);
+        assert_eq!(kept_g.len(), 1, "超大最近组也应保留");
+        assert_eq!(kept_g[0].len(), 1);
+        assert_eq!(kept_g[0][0].content.as_deref().map(|c| c.len()), Some(100_000));
+        assert_eq!(dropped_g.len(), 1, "其余组被丢弃");
+    }
+
+    /// 工具调用组完整性与 dropped 前缀不变量：任何预算下 tool 都与调用它的 assistant 同生共死。
+    #[test]
+    fn keep_recent_groups_工具组不被切开() {
+        let body = vec![
+            msg("user", "u".repeat(200)), // ~102 tokens
+            assistant_with_call("c1", "read", "{}"),
+            tool_msg("c1", "r".repeat(1000)), // ~504 tokens → [asst+tool] ≈ 508
+            msg("user", "v".repeat(500)),      // ~252 tokens
+        ];
+        for budget in [0u64, 100, 300, 600, 2000] {
+            let (dropped, kept) = keep_recent_groups(&body, budget);
+            let all: Vec<&ChatMessage> = dropped.iter().flatten().chain(kept.iter().flatten()).collect();
+            assert_eq!(all.len(), body.len(), "budget={budget} 不丢消息");
+            // 组完整性：c1 的 assistant 与 tool 必须在同一边（同 dropped 或同 kept）
+            let has_asst = |side: &[Vec<ChatMessage>]| {
+                side.iter().flatten().any(|m| m.role == "assistant" && m.tool_calls.is_some())
+            };
+            let has_tool = |side: &[Vec<ChatMessage>]| side.iter().flatten().any(|m| m.role == "tool");
+            for (side_name, side) in [("dropped", &dropped), ("kept", &kept)] {
+                assert_eq!(
+                    has_asst(side),
+                    has_tool(side),
+                    "budget={budget} {side_name} 中 assistant(tool_calls) 与 tool 必须同侧"
+                );
+            }
+            // dropped 必须是 body 连续前缀：dropped 全部出现在 body 开头
+            let dropped_count: usize = dropped.iter().map(|g| g.len()).sum();
+            for (i, m) in dropped.iter().flatten().enumerate() {
+                assert_eq!(m.role, body[i].role, "budget={budget} dropped 应为前缀（位置 {i}）");
+            }
+            let _ = dropped_count;
+        }
     }
 
     #[test]

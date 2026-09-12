@@ -58,6 +58,9 @@ if ($running) {
 # ---------- 4. 组装 dist/coder ----------
 Write-Host "==> [3/3] 组装 $Dist" -ForegroundColor Cyan
 
+# 发布目录不存在时先创建（首次构建/目录被清理后的自愈）
+New-Item -ItemType Directory -Force -Path $Dist | Out-Null
+
 # 清理旧版本发布目录中的插件产物，避免已废弃的 addon 被误认为仍受支持
 $legacyAddon = Join-Path $Dist 'addon'
 if (Test-Path $legacyAddon) {

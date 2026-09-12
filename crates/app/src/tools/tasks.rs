@@ -54,11 +54,18 @@ impl OutBuf {
         }
     }
 
-    /// 按 head/tail 取最多 max 行，返回 (文本, 是否截断)
-    pub fn lines_view(&self, mode: &str, max: usize) -> (String, bool) {
+    /// 按 head/tail 取最多 max 行，返回 (文本, 是否截断, 是否丢失了请求方向的内容)。
+    ///
+    /// 第三个返回值用于区分「行数超 max 的常规截断」与「缓冲区已因超上限被裁剪，
+    /// 请求方向的头部内容**已不可恢复**」：`trimmed=true` 时头部已被 `drain` 丢弃，
+    /// 此时 `head` 只能返回现存的起始部分（其实是中段），必须显式告知调用方，
+    /// 否则会把中段内容冒充「开头」误导模型。
+    pub fn lines_view(&self, mode: &str, max: usize) -> (String, bool, bool) {
         let lines: Vec<&str> = self.text.lines().collect();
         let total = lines.len();
         let truncated = total > max || self.trimmed;
+        // 头部已被裁剪不可恢复：仅当请求 head 且发生过 trim 时为真
+        let head_lost = mode == "head" && self.trimmed;
         let slice: Vec<&str> = if mode == "head" {
             lines.into_iter().take(max).collect()
         } else if total > max {
@@ -66,7 +73,7 @@ impl OutBuf {
         } else {
             lines
         };
-        (slice.join("\n"), truncated)
+        (slice.join("\n"), truncated, head_lost)
     }
 }
 
@@ -208,52 +215,11 @@ impl TaskManager {
 
         // 输出采集：stdout / stderr 各自独立 reader，用流式解码器逐块解码（跨块保持多字节字符完整，
         // 避免 8192 字节块边界切断 UTF-8 产生 U+FFFD）写入有界缓冲
-        let is_ps = sh.is_powershell;
-        if let Some(mut pipe) = child.stdout.take() {
-            let task_r = task.clone();
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut buf = [0u8; 8192];
-                let mut dec = exec::PipeDecoder::new(is_ps);
-                loop {
-                    match pipe.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let text = dec.push(&buf[..n]);
-                            if !text.is_empty() {
-                                task_r.inner.lock().unwrap().stdout.append(&text);
-                            }
-                        }
-                    }
-                }
-                let text = dec.finish();
-                if !text.is_empty() {
-                    task_r.inner.lock().unwrap().stdout.append(&text);
-                }
-            });
+        if let Some(pipe) = child.stdout.take() {
+            spawn_pipe_collector(pipe, task.clone(), sh.is_powershell, PipeKind::Stdout);
         }
-        if let Some(mut pipe) = child.stderr.take() {
-            let task_r = task.clone();
-            tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut buf = [0u8; 8192];
-                let mut dec = exec::PipeDecoder::new(is_ps);
-                loop {
-                    match pipe.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let text = dec.push(&buf[..n]);
-                            if !text.is_empty() {
-                                task_r.inner.lock().unwrap().stderr.append(&text);
-                            }
-                        }
-                    }
-                }
-                let text = dec.finish();
-                if !text.is_empty() {
-                    task_r.inner.lock().unwrap().stderr.append(&text);
-                }
-            });
+        if let Some(pipe) = child.stderr.take() {
+            spawn_pipe_collector(pipe, task.clone(), sh.is_powershell, PipeKind::Stderr);
         }
 
         // 结束回收
@@ -288,6 +254,52 @@ impl TaskManager {
     }
 }
 
+/// 输出管道归属：stdout / stderr，决定解码后写入哪个缓冲。
+#[derive(Clone, Copy)]
+enum PipeKind {
+    Stdout,
+    Stderr,
+}
+
+/// 为一个输出管道启动采集任务：流式解码（跨块保持多字节字符完整，避免 8192 字节
+/// 块边界切断 UTF-8 产生 U+FFFD）后追加进任务的有界缓冲。
+///
+/// stdout / stderr 共用同一实现，避免两份几乎相同的 reader 循环各自漂移。
+fn spawn_pipe_collector<R>(mut pipe: R, task: Arc<Task>, is_powershell: bool, kind: PipeKind)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 8192];
+        let mut dec = exec::PipeDecoder::new(is_powershell);
+        loop {
+            match pipe.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = dec.push(&buf[..n]);
+                    if !text.is_empty() {
+                        append_to(task.as_ref(), kind, &text);
+                    }
+                }
+            }
+        }
+        let text = dec.finish();
+        if !text.is_empty() {
+            append_to(task.as_ref(), kind, &text);
+        }
+    });
+}
+
+/// 把解码文本追加到任务对应的输出缓冲。
+fn append_to(task: &Task, kind: PipeKind, text: &str) {
+    let mut inner = task.inner.lock().unwrap();
+    match kind {
+        PipeKind::Stdout => inner.stdout.append(text),
+        PipeKind::Stderr => inner.stderr.append(text),
+    }
+}
+
 fn fmt_task(t: &Task, preview_lines: usize) -> String {
     let inner = t.inner.lock().unwrap();
     let dur = inner
@@ -302,11 +314,11 @@ fn fmt_task(t: &Task, preview_lines: usize) -> String {
         inner.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "N/A".into()),
         dur
     );
-    let (out, _) = inner.stdout.lines_view("tail", preview_lines);
+    let (out, _, _) = inner.stdout.lines_view("tail", preview_lines);
     if !out.trim().is_empty() {
         s += &format!("\n最近输出（尾 {preview_lines} 行）:\n{out}");
     }
-    let (err, _) = inner.stderr.lines_view("tail", preview_lines);
+    let (err, _, _) = inner.stderr.lines_view("tail", preview_lines);
     if !err.trim().is_empty() {
         s += &format!("\n最近错误:\n{err}");
     }
@@ -436,16 +448,23 @@ pub async fn get_task_output(tm: &TaskManager, args: &serde_json::Value) -> Exec
 
     let inner = task.inner.lock().unwrap();
     let mut text = format!("任务 {}（状态: {}）\n", task.id, inner.status);
-    let (out, out_trunc) = inner.stdout.lines_view(mode, max);
+    let (out, out_trunc, out_head_lost) = inner.stdout.lines_view(mode, max);
     if !out.trim().is_empty() {
         text += &format!("\n--- stdout（{mode}，最多 {max} 行）---\n{out}");
     }
-    let (err, err_trunc) = inner.stderr.lines_view(mode, max);
+    let (err, err_trunc, err_head_lost) = inner.stderr.lines_view(mode, max);
     if !err.trim().is_empty() {
         text += &format!("\n\n--- stderr（{mode}，最多 {max} 行）---\n{err}");
     }
     if out.trim().is_empty() && err.trim().is_empty() {
         text += "\n（暂无输出）";
+    }
+    let head_lost = out_head_lost || err_head_lost;
+    if head_lost {
+        // 缓冲区因超上限已裁剪，请求方向的头部内容不可恢复——返回的是现存起始段（实为中段），
+        // 必须显式说明，否则模型会把中段当作「开头」。
+        text += "\n\n[注意：输出超过缓冲上限，**开头部分已被丢弃且不可恢复**；\
+                 以上 head 内容实为现存数据的起始段（中段）。如需更早内容，请让任务重跑并分段输出或写入文件。]";
     }
     if out_trunc || err_trunc {
         text += &format!(
@@ -472,4 +491,57 @@ pub async fn kill_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
     inner.status = "killed".into();
     inner.ended_at = Some(now_ms());
     ExecuteResponse::ok(format!("任务 {} 已终止（整个进程树已杀）。", task.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `lines_view` 的第三返回值：只有在「缓冲区已被裁剪」且请求 `head` 时才置位，
+    /// 提示调用方「开头已不可恢复、返回的其实是中段」。
+    #[test]
+    fn lines_view_head_lost_语义() {
+        // 未超上限：head/tail 都正常，head_lost=false
+        let mut b = OutBuf::default();
+        b.append("l1\nl2\nl3\n");
+        let (t, trunc, lost) = b.lines_view("head", 2);
+        assert_eq!(t, "l1\nl2");
+        assert!(trunc, "3 行 > max 2 应标记截断");
+        assert!(!lost, "未 trim 时 head 未丢失");
+        let (t2, _, lost2) = b.lines_view("tail", 2);
+        assert_eq!(t2, "l2\nl3");
+        assert!(!lost2);
+
+        // 超过 OUT_TEXT_CAP：触发 trim（丢弃头部），此时 head 必须报告丢失
+        let mut big = OutBuf::default();
+        // 每条 1000 字节、共 1500 条 ≈ 1.5MB > OUT_TEXT_CAP(1MB)
+        let chunk = format!("{}\n", "x".repeat(999));
+        for _ in 0..1500 {
+            big.append(&chunk);
+        }
+        assert!(big.trimmed, "应触发缓冲裁剪");
+        assert!(big.total_bytes > OUT_TEXT_CAP as u64, "累计字节应记录真实总量");
+
+        let (_, trunc_h, lost_h) = big.lines_view("head", 10);
+        assert!(trunc_h);
+        assert!(lost_h, "裁剪后请求 head 必须报告「开头已丢失」");
+
+        // tail 不受影响（尾部正是我们所保留的）
+        let (tail_text, trunc_t, lost_t) = big.lines_view("tail", 5);
+        assert!(trunc_t);
+        assert!(!lost_t, "tail 不应报告 head 丢失");
+        assert_eq!(tail_text.lines().count(), 5, "tail 应返回 5 行");
+    }
+
+    /// 未裁剪时 head_lost=false，即便 max 小于总行数（常规截断 ≠ 内容丢失）。
+    #[test]
+    fn lines_view_常规截断不算丢失() {
+        let mut b = OutBuf::default();
+        for i in 0..500 {
+            b.append(&format!("line{i}\n"));
+        }
+        let (_, trunc, lost) = b.lines_view("head", 10);
+        assert!(trunc, "500 行 > 10 应标记截断");
+        assert!(!lost, "未触发缓冲裁剪时，head 内容仍在（只是被 max 截断），不算丢失");
+    }
 }

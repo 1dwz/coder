@@ -258,16 +258,37 @@ pub fn check_blocked_kill(command: &str) -> Option<String> {
 }
 
 /// 执行后 stderr 的交互失败模式识别，返回追加的提示。
+///
+/// 只在命令**失败且 stderr 出现明确的「需要终端」信号**时给提示。模式必须足够具体：
+/// 早期版本用 `"password"` / `"stdin"` / `"interactive"` 这类宽泛词，导致任何提及 password
+/// 的普通报错（配置缺失、测试断言输出、密钥相关工具的正常错误）都被误判为交互问题，
+/// 给模型错误的方向。现改为只匹配「终端不可用/等待输入」的确定性措辞。
 pub fn detect_interactive_error(stderr: &str, had_input: bool) -> Option<String> {
     if stderr.trim().is_empty() {
         return None;
     }
     let lower = stderr.to_lowercase();
-    const PATS: &[&str] = &[
-        "read-host", "not a tty", "stdin is not", "no terminal", "cannot read",
-        "failed to read", "interactive", "password", "请输入", "stdin",
+    // 明确的「无 TTY / 无法读取输入」信号（可命中）
+    const STRONG: &[&str] = &[
+        "not a tty",
+        "stdin is not a tty",
+        "no tty",
+        "no terminal",
+        "not a terminal",
+        "inappropriate ioctl",
+        "the input device is not a tty",
+        "cannot read from stdin",
+        "could not read from stdin",
+        "failed to read from stdin",
+        "请输入", // 中文 CLI 常见的「请输入…」等待输入提示
     ];
-    PATS.iter().find(|p| lower.contains(**p))?;
+    // 泛指词：必须与「输入/终端」上下文同现才判定，避免 password/interactive 单独误伤
+    let contextual = (lower.contains("password") && (lower.contains("prompt") || lower.contains("enter")))
+        || (lower.contains("interactive") && (lower.contains("terminal") || lower.contains("tty")));
+    let read_host = lower.contains("read-host"); // PowerShell 交互 cmdlet 的实际报错
+    if !read_host && !contextual && !STRONG.iter().any(|p| lower.contains(p)) {
+        return None;
+    }
     let mut msg = "💡 该命令似乎需要交互式输入，但标准输入不可用。".to_string();
     if !had_input {
         msg += "\n可用 input 参数传入 stdin 内容。";
@@ -352,5 +373,37 @@ mod tests {
         assert_eq!(check_interactive("echo hello"), None);
         assert_eq!(check_interactive("Get-ChildItem | Sort-Object Name"), None);
         assert_eq!(check_interactive(""), None);
+    }
+
+    /// stderr 交互识别：真阳性命中，宽泛词不再误伤。
+    #[test]
+    fn 交互失败识别_真阳性与假阳性() {
+        // 真阳性：明确的「无 TTY / 等待输入」信号
+        assert!(detect_interactive_error("the input device is not a tty", false).is_some());
+        assert!(detect_interactive_error("fatal: could not read from stdin", false).is_some());
+        assert!(detect_interactive_error("Read-Host : 无法读取输入", false).is_some());
+        assert!(detect_interactive_error("Enter password: ", false).is_some());
+        assert!(detect_interactive_error("error: no terminal available", false).is_some());
+        // had_input=true 时不再提示「可用 input 传 stdin」
+        let with = detect_interactive_error("not a tty", true).unwrap();
+        assert!(!with.contains("input 参数"), "已传过 input 不应再建议: {with}");
+
+        // 假阳性（旧实现会误判）：普通报错里出现 password / stdin / interactive 但无终端语义
+        assert_eq!(
+            detect_interactive_error("ERROR: password field is required in config.toml", false),
+            None,
+            "提及 password 的配置错误不应被判为交互问题"
+        );
+        assert_eq!(
+            detect_interactive_error("assertion failed: password length >= 8", false),
+            None
+        );
+        assert_eq!(detect_interactive_error("warning: stdin buffer flushed", false), None);
+        assert_eq!(detect_interactive_error("interactive mode is disabled by flag", false), None);
+        assert_eq!(detect_interactive_error("tests: 3 failed", false), None);
+
+        // 空 stderr 不提示
+        assert_eq!(detect_interactive_error("", false), None);
+        assert_eq!(detect_interactive_error("   \n", false), None);
     }
 }

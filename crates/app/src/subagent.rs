@@ -145,6 +145,10 @@ pub struct SubagentRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     pub attempts: u32,
+    /// 前几次尝试的失败原因（第 n 次失败追加一条；成功/终态后保留）。
+    /// 用于事后判断「瞬时失败后恢复」还是「反复失败勉强成功」——仅凭 attempts>1 无法区分。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retry_history: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -161,9 +165,6 @@ pub struct SubTask {
     /// 可选：子代理**类型**（子代理定义 registry 中的类型名，如 `general`/`research`/自定义）。
     /// 指定后子代理会带上该类型的系统指令运行；留空默认 `general`（通用子代理）。
     pub agent: Option<String>,
-    /// 可选：工作区已定义**角色**（`.coder/roles/`）的名字，进一步叠加角色扮演。
-    /// 与 `agent`（子代理类型）正交：`agent` 决定「哪种子代理」，`role` 决定「扮演谁」。
-    pub role: Option<String>,
 }
 
 /// 执行进度事件（集成者可转成 SSE 事件推给前端）。
@@ -280,6 +281,8 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRun> {
         error: r.get(6)?,
         session_id: r.get(7)?,
         attempts: r.get::<_, i64>(8)? as u32,
+        // retry_history 仅为进程内诊断信息，不落库（避免改 schema）；重启后为空
+        retry_history: Vec::new(),
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
     })
@@ -356,7 +359,7 @@ pub fn tool_def() -> ToolSchema {
         r#type: "function".into(),
         function: serde_json::json!({
             "name": TOOL_NAME,
-            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 4），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。可用 `agent` 字段选择子代理类型（见系统提示中的子代理类型清单，如 general/research 或自定义类型），用 `role` 字段叠加工作区角色。",
+            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 4），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。可用 `agent` 字段选择子代理类型（见系统提示中的子代理类型清单，如 general/research 或自定义类型）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -381,10 +384,6 @@ pub fn tool_def() -> ToolSchema {
                                 "agent": {
                                     "type": "string",
                                     "description": "可选：子代理类型名（见系统提示中的「可用子代理类型」清单，如 general 通用子代理、research 研究分析子代理，或 `.coder/agents/` 中自定义的类型）。留空默认 general。"
-                                },
-                                "role": {
-                                    "type": "string",
-                                    "description": "可选：叠加一个工作区已定义的角色（见系统提示中的角色清单）。指定后该子代理会同时带上该角色的专属指令运行；留空则不叠加。"
                                 }
                             },
                             "required": ["name", "description", "task"]
@@ -436,8 +435,6 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
         let task = get_str("task")?;
         // 可选子代理类型：留空/缺失 = 默认 general
         let agent = get_opt("agent");
-        // 可选角色：留空/缺失 = 不叠加角色
-        let role = get_opt("role");
         if name.is_empty() {
             anyhow::bail!("tasks[{i}].name 不能为空");
         }
@@ -447,7 +444,7 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
         if description.is_empty() {
             anyhow::bail!("tasks[{i}].description 不能为空");
         }
-        out.push(SubTask { name, description, task, agent, role });
+        out.push(SubTask { name, description, task, agent });
     }
     Ok(out)
 }
@@ -463,14 +460,41 @@ pub const MAX_ATTEMPTS: usize = 3;
 /// 退避表：第 attempt 次失败后、下次重试前的等待秒数（下标 attempt-1）。
 const BACKOFF_SECS: [u64; 2] = [3, 9];
 
+/// 重试退避的等待实现。默认 [`tokio::time::sleep`]；测试可临时替换为立即返回，
+/// 以便在不实际等待 3s/9s 的前提下验证并发闸门语义（见模块内测试）。
+pub type BackoffFn = fn(Duration) -> BoxFuture<'static, ()>;
+
+fn default_backoff(d: Duration) -> BoxFuture<'static, ()> {
+    Box::pin(tokio::time::sleep(d))
+}
+
+static BACKOFF: OnceLock<BackoffFn> = OnceLock::new();
+
+/// 覆盖退避实现（进程内仅一次；测试专用）。
+#[cfg(test)]
+fn set_backoff(f: BackoffFn) {
+    let _ = BACKOFF.set(f);
+}
+
+fn backoff(d: Duration) -> BoxFuture<'static, ()> {
+    match BACKOFF.get() {
+        Some(f) => f(d),
+        None => default_backoff(d),
+    }
+}
+
 /// 单个子任务的执行闭环：建子会话 → 调 runner → 成功 done / 失败重试（退避 3s/9s）→ 终态落库。
 /// 返回该 run 落库后的最终记录。
+///
+/// `sem` 为并发闸门：**只在真正调用 runner 期间持槽**，重试退避（3s/9s）期间释放，
+/// 否则一个失败重试的子代理会空占并发槽十几秒，饿死排队中的其他子任务。
 async fn run_single(
     state: SharedState,
     parent_session_id: &str,
     cwd: &str,
     sub: SubTask,
     on_event: Option<SubagentEventTx>,
+    sem: Arc<Semaphore>,
 ) -> SubagentRun {
     let ts = now();
     let mut run = SubagentRun {
@@ -483,6 +507,7 @@ async fn run_single(
         error: None,
         session_id: None,
         attempts: 0,
+        retry_history: Vec::new(),
         created_at: ts.clone(),
         updated_at: ts,
     };
@@ -540,7 +565,7 @@ async fn run_single(
         session_id: session_id.clone(),
     }).await;
 
-    let sub_role = sub.role.clone();
+    let sub_mode: Option<String> = None;
     // 子代理类型：解析 `.coder/agents/` 与内置定义，把该类型的系统指令置于任务前。
     // 类型不存在时回落内置 general，并告警（不阻断执行）。
     let agent_type = sub.agent.clone().unwrap_or_else(|| crate::agents::BUILTIN_GENERAL.to_string());
@@ -552,7 +577,7 @@ async fn run_single(
         );
         crate::agents::find(cwd, crate::agents::BUILTIN_GENERAL)
     });
-    // 组合子代理系统指令：类型指令 + （可选）工具白名单声明 + 角色专属指令由 runner 注入
+    // 组合子代理系统指令：类型指令 + （可选）工具白名单声明 + 模式专属指令由 runner 注入
     let agent_prefix = agent_def
         .as_ref()
         .map(|a| {
@@ -590,13 +615,18 @@ async fn run_single(
         tracing::info!("子代理任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（子会话 {session_id}）", run.id);
 
         let started = std::time::Instant::now();
-        let outcome = (runner)(
-            state.clone(),
-            session_id.clone(),
-            task_text,
-            sub_role.clone(),
-        )
-        .await;
+        // 只在调用 runner 期间持有并发槽；permit 在本作用域结束时释放，
+        // 之后的退避 sleep 不再占用（见函数文档）。
+        let outcome = {
+            let _permit = sem.acquire().await;
+            (runner)(
+                state.clone(),
+                session_id.clone(),
+                task_text,
+                sub_mode.clone(),
+            )
+            .await
+        };
         match outcome {
             Some(text) if !text.trim().is_empty() => {
                 run.status = RunStatus::Done;
@@ -627,12 +657,15 @@ async fn run_single(
                 tracing::warn!("子代理任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}", run.id);
             }
         }
+        // 记录本次失败原因（仅当还有重试机会时才真的是「重试历史」；
+        // 末次失败会由 finish_failed 写入 error，这里也留档使历史完整）
+        run.retry_history.push(format!("第{attempt}次失败: {last_err}"));
 
-        // 还有重试机会 → 退避等待
+        // 还有重试机会 → 退避等待（不持有并发槽）
         if attempt < MAX_ATTEMPTS {
-            let secs = BACKOFF_SECS[(attempt - 1) as usize];
+            let secs = BACKOFF_SECS[attempt - 1];
             tracing::info!("子代理任务 {} 将在 {secs}s 后重试", run.id);
-            tokio::time::sleep(Duration::from_secs(secs)).await;
+            backoff(Duration::from_secs(secs)).await;
         }
     }
 
@@ -703,9 +736,8 @@ pub async fn execute(
         let on_event = on_event.clone();
         let sem = Arc::clone(&semaphore);
         join_set.spawn(async move {
-            // 信号量限并发：最多 MAX_CONCURRENCY 个子代理同时执行
-            let _permit = sem.acquire_owned().await;
-            let run = run_single(state, &parent, &cwd, sub, on_event).await;
+            // 并发闸门由 run_single 内部在「调用 runner」期间持有，退避 sleep 不占槽
+            let run = run_single(state, &parent, &cwd, sub, on_event, sem).await;
             (idx, run)
         });
     }
@@ -737,8 +769,14 @@ pub async fn execute(
             "name": run.name,
             "status": run.status.as_str(),
             "session_id": run.session_id,
+            "attempts": run.attempts,
         });
         let obj = entry.as_object_mut().expect("entry 一定是 object");
+        // 发生过重试（attempts>1）时附上失败历史：主 agent 据此判断该子任务是否可靠
+        // （「瞬时失败后恢复」vs「反复失败勉强成功」），决定是否重派或换方案。
+        if run.attempts > 1 && !run.retry_history.is_empty() {
+            obj.insert("retry_history".into(), serde_json::json!(run.retry_history));
+        }
         match run.status {
             RunStatus::Done => {
                 obj.insert("result".into(), serde_json::json!(run.result.unwrap_or_default()));
@@ -904,6 +942,7 @@ mod tests {
             error: None,
             session_id: None,
             attempts: 0,
+            retry_history: Vec::new(),
             created_at: ts.clone(),
             updated_at: ts,
         };
@@ -962,6 +1001,94 @@ mod tests {
         assert_eq!(r.status, RunStatus::Failed);
         assert_eq!(r.error.as_deref(), Some("全部 3 次尝试均失败"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发闸门语义：重试退避期间**不占用**并发槽。
+    ///
+    /// 判据（必须能区分新旧实现）：
+    /// - 子代理 A 首次失败 → 进入退避。退避实现会在「已进入退避」时置一个标志，
+    ///   然后**等待**一个「B 已完成」的信号再返回（即 A 的退避横跨 B 的整个执行）。
+    /// - 并发闸门 = 1。若 A 在退避期间仍持槽（旧实现），B 永远拿不到槽 → B 不会完成 →
+    ///   互等死锁 → 用例超时失败。
+    /// - 修复后 A 在退避前已释放槽，B 立即执行并完成 → 信号解除 → A 重试成功。
+    #[tokio::test]
+    async fn 重试退避不占用并发槽() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // A 的退避：标记「进入退避」→ 阻塞等待 B 完成 → 返回
+        static IN_BACKOFF: AtomicBool = AtomicBool::new(false);
+        static B_DONE: AtomicBool = AtomicBool::new(false);
+        set_backoff(|_d| {
+            Box::pin(async {
+                IN_BACKOFF.store(true, Ordering::SeqCst);
+                // 自旋等待 B 完成（上限 5s，避免真死锁时永久挂起）
+                for _ in 0..5000 {
+                    if B_DONE.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+        });
+        static FIRST_FAILED: AtomicBool = AtomicBool::new(false);
+        set_runner(Arc::new(|_state, _sid, _task, _mode| {
+            Box::pin(async move {
+                if !FIRST_FAILED.swap(true, Ordering::SeqCst) {
+                    None // A 首次失败 → 进入退避
+                } else {
+                    B_DONE.store(true, Ordering::SeqCst); // B 已完成
+                    Some("ok".to_string())
+                }
+            })
+        }));
+
+        let dir = std::env::temp_dir().join("coder-test-subagent-sem");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        ensure_schema(&db).unwrap();
+        let state = Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: Arc::new(crate::runs::RunManager::new(db)),
+            tools: Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: Arc::new(crate::mcp::McpManager::load(&dir)),
+            http: reqwest::Client::new(),
+        });
+        let parent = state.db.create_session(std::env::temp_dir().to_string_lossy().as_ref()).unwrap();
+
+        let sem = Arc::new(Semaphore::new(1));
+        let mk = |name: &str| {
+            parse_args(&serde_json::json!({"tasks":[{"name":name,"description":"d","task":"t"}]}))
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let t1 = {
+            let (state, sem, parent, sub) = (state.clone(), sem.clone(), parent.id.clone(), mk("A"));
+            tokio::spawn(async move { run_single(state, &parent, "D:/tmp", sub, None, sem).await })
+        };
+        let t2 = {
+            let (state, sem, parent, sub) = (state.clone(), sem.clone(), parent.id.clone(), mk("B"));
+            tokio::spawn(async move { run_single(state, &parent, "D:/tmp", sub, None, sem).await })
+        };
+        let (r1, r2) = tokio::time::timeout(Duration::from_secs(20), async {
+            (t1.await.unwrap(), t2.await.unwrap())
+        })
+        .await
+        .expect("A 应在退避期间释放并发槽，使 B 得以完成（否则互等超时）");
+        assert!(IN_BACKOFF.load(Ordering::SeqCst), "A 应确实进入过退避");
+        assert_eq!(r1.status, RunStatus::Done, "A 重试后应成功");
+        assert_eq!(r2.status, RunStatus::Done, "B 应成功");
+        // A 首次失败一次后成功 → attempts=2 且保留失败历史（旧实现成功时 error=None，历史全丢）
+        assert_eq!(r1.attempts, 2, "A 应记录了 2 次尝试");
+        assert_eq!(r1.retry_history.len(), 1, "A 应保留 1 条失败历史: {:?}", r1.retry_history);
+        assert!(
+            r1.retry_history[0].contains("第1次失败"),
+            "历史应标注第几次失败: {:?}",
+            r1.retry_history
+        );
+        // B 一次成功 → 无重试历史
+        assert_eq!(r2.attempts, 1, "B 应只尝试 1 次");
+        assert!(r2.retry_history.is_empty(), "B 不应有失败历史");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

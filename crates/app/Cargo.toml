@@ -18,10 +18,10 @@ reqwest.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = "8"
 mime_guess = "2"
+base64 = "0.22"
 rfd = "0.15"
 encoding_rs = "0.8"
 chardetng = "0.1"
-async-openai = { version = "0.42.0", features = ["chat-completion", "byot"] }
 rmcp.workspace = true
 http.workspace = true
 [target.'cfg(windows)'.dependencies]

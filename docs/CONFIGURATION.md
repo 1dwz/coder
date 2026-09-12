@@ -14,7 +14,6 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | --- | --- |
 | `llm_models` | JSON 数组，全部模型配置（`ModelCfg`） |
 | `llm_active` | 当前激活的模型名（对应 `llm_models[].name`） |
-| `system_prompt` | 用户附加指令（注入系统提示词「自定义指令」段） |
 | `skills_dir` | 技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`） |
 | `max_iterations` | Agent 单轮对话最大迭代次数（默认 200，0/未设置恢复默认） |
 
@@ -77,6 +76,50 @@ curl http://127.0.0.1:7610/api/settings
 
 失败恢复：LLM 调用对可重试错误（网络/超时/429/5xx）自动指数退避重试（2s/4s/8s + 抖动，最多 3 次）；上下文溢出走压缩恢复（见第 2 节）。
 
+### 1.4 系统提示词结构
+
+系统提示词由 `crates/app/src/system_prompt.rs` 的 `SystemPromptBuilder` 分**两层**组装：
+
+- **system 段**（`build_system`）：**逐字节稳定**、位于 KV cache 前缀最前端，任何字节变化都会击穿前缀复用。
+  只含与请求无关的静态内容——**不含**工具清单、技能、项目规则、时间戳（工具由请求的 `tools` 字段原生传递）。
+- **上下文段**（`build_context`）：随工作区变化（可用技能 / 项目规则 / 子代理协作 / 记忆协议 / MCP 连接状态），
+  作为**首轮 user 消息**注入一次，之后进入历史自然复用；全部为空时返回空串（不发该消息）。
+
+system 段只含三段固定内容，顺序固定：
+
+| 段 | 内容 | 来源 |
+| --- | --- | --- |
+| `## 身份与目标` | 你是谁、目标 | XML `<role>`（或被 `.coder/system.md` 覆盖） |
+| `## 运行环境` | 工作目录 / 操作系统 | 内置（动态但每会话稳定） |
+| `## 工具使用` | 工具调用与行为引导 | XML `<tools>` |
+
+完整 system 段顺序：`## 身份与目标` → `## 运行环境` → `## 工具使用`
+→ 追加系统段（`.coder/system_append.md` 的「## 自定义指令」等；空段自动跳过）。
+
+可编程覆盖（供以 coder 作内嵌助手的场景）：`with_identity`（身份正文）、
+`with_tools`（工具指导，传空列表整段省略）、
+`with_section`（追加系统段）、`with_context_section`（追加上下文段）。覆盖只改动对应段，不破坏分段顺序与逐字节稳定性。
+
+#### 1.4.1 内置系统指令（system-instruction.xml）
+
+system 段的固定文案统一收敛到**一个内置 XML**，编译期 `include_str!` 进 exe，是系统指令的**唯一来源**：
+
+- 文件：`crates/app/resources/system-instruction.xml`（改文案只改此文件，无需动 Rust 代码）。
+- 只含**两个部分**：
+  - `<role>`：**角色**（身份与目标，整段正文，保留换行）。
+  - `<tools>`：**内置工具指导**（工具使用与行为补充条款，逐行解析）。
+- 解析：`crates/app/src/system_instruction.rs`（手写极简解析器，不引第三方 XML 框架）。
+  契约：根 `<system-instruction version="1">`；顶层 `role` / `tools` 各最多一次。
+  未知元素/属性/版本不符/重复元素 → 解析失败（`builtin()` panic、单测拦截）。
+- **无运行时外部覆盖**：不再读取项目级/全局 `system-instruction.xml`。
+
+**身份与追加段**（保留/新增的少量外部入口）：
+
+- `.coder/system.md`：默认身份文件（项目级优先 → 全局 `<数据目录>/system.md` 兜底），
+  整段正文覆盖 XML `<role>`，注入 system「## 身份与目标」段。
+- `.coder/system_append.md`：系统指令追加段（项目级优先 → 全局 `<数据目录>/system_append.md` 兜底），
+  整段正文作为「## 自定义指令」段**紧跟角色段（身份与目标）之后**注入。见 `identity.rs::load_append`。
+
 ---
 
 ## 2. 上下文压缩（Compaction）
@@ -133,7 +176,7 @@ curl http://127.0.0.1:7610/api/settings
 
 ### 3.0 前端面板
 
-网页端「⚙ 设置 → 无人值守」分区（可折叠）：展示任务列表（状态徽标：待执行/执行中/已完成/失败/已取消），点击任务行展开查看任务 ID、工作目录、关联会话、重试进度与结果/错误详情；分区展开期间每 5 秒自动刷新，也可手动「↻ 刷新」。模型分区同样支持折叠（模型卡收起时显示名称/模型 ID/启用状态摘要行，默认仅当前模型展开），通用设置（迭代次数/技能目录/系统附加指令）位于「通用」分区。
+网页端「⚙ 设置 → 无人值守」分区（可折叠）：展示任务列表（状态徽标：待执行/执行中/已完成/失败/已取消），点击任务行展开查看任务 ID、工作目录、关联会话、重试进度与结果/错误详情；分区展开期间每 5 秒自动刷新，也可手动「↻ 刷新」。模型分区同样支持折叠（模型卡收起时显示名称/模型 ID/启用状态摘要行，默认仅当前模型展开），通用设置（迭代次数/技能目录）位于「通用」分区。
 
 ### 3.1 HTTP API
 
@@ -204,7 +247,7 @@ CLI 模式跳过 HTTP 服务启动，同步等待任务执行到终态：
 
 主 agent 通过内置工具 `spawn_subagent` 把**可并行的独立子任务**派发给独立子代理执行：每个子代理拥有独立子会话（标题为 `[子代理] {name}`）与全部工具集，与主会话共享同一工作目录，执行结果以 JSON 回填主会话，全程无人值守。
 
-子任务有两个正交字段：`agent`（**子代理类型**，决定「哪种子代理」）与 `role`（**角色**，决定「扮演谁」）。
+子任务有字段 `agent`（**子代理类型**，决定「哪种子代理」）。
 类型注册表见 `crates/app/src/agents.rs`：内置 `general`（通用子代理）与 `research`（研究分析子代理，只读+证据链），
 并支持 `.coder/agents/<类型名>.md`（工作区优先）与 `<数据目录>/agents/`（全局）自定义。文件用 frontmatter
 元数据 `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令。类型不存在时回落 `general` 并记 warn。
@@ -306,7 +349,7 @@ SSE 新增两种事件类型（`ChatEvent`，serde `tag="type"` snake_case）：
 CREATE TABLE IF NOT EXISTS subagent_runs(
     id TEXT PRIMARY KEY,             -- 运行 id：sa-<时间戳含毫秒>-<序号>
     parent_session_id TEXT NOT NULL, -- 派发方（主）会话 id
-    name TEXT NOT NULL,              -- 子代理角色名
+    name TEXT NOT NULL,              -- 子代理名称
     task TEXT NOT NULL,              -- 完整任务描述
     status TEXT NOT NULL DEFAULT 'pending',  -- pending → running → done / failed
     result TEXT,                     -- 成功结果（≤20KB）
@@ -384,7 +427,7 @@ curl "http://127.0.0.1:7610/api/tools"
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
-| `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`skills/`、`roles/`、autopilot 结果均在此） |
+| `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`skills/`、`system.md`、autopilot 结果均在此） |
 
 ### 7.1 数据目录布局
 
@@ -394,16 +437,18 @@ curl "http://127.0.0.1:7610/api/tools"
 <数据目录>/data.db      SQLite（会话 / 消息 / 任务 / 设置）
 <数据目录>/mcp.json     MCP server 配置
 <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
-<数据目录>/roles/       全局角色目录（每个角色一个 <角色名>.md）
-<数据目录>/role/        全局角色的单数别名目录（兼容旧习惯，优先级低于 roles/）
+<数据目录>/system.md    全局默认身份文件（无 frontmatter，整段正文即身份说明）
+<数据目录>/system_append.md  全局系统指令追加段（整段正文作为「## 自定义指令」段紧跟角色段之后）
 <数据目录>/agents/      全局子代理类型（每个类型一个 <类型名>.md）
 <数据目录>/autopilot/   无人值守结果落盘
 ```
 
 解析优先级：`CODER_DATA_DIR` 环境变量 → Windows `%APPDATA%\coder` / 类 Unix `/coder`（未设置则 `~/.local/share/coder`）。
 
-> 角色（Roles）另支持**工作区级** `<工作区>/.coder/roles/`：同名角色以工作区优先，全局角色作为跨项目兜底
-> （见 `docs/USAGE-roles.md`）。技能（Skills）无工作区级目录，仅全局 + 可经 `skills_dir` 覆盖。
+> 默认身份由 `<工作区>/.coder/system.md`（优先）或 `<数据目录>/system.md`（兜底）定义，都无则内置身份。
+> 系统指令追加段由 `<工作区>/.coder/system_append.md`（优先）或 `<数据目录>/system_append.md`（兜底）定义。
+> 系统指令固定文案内置于 `crates/app/resources/system-instruction.xml`（无运行时外部覆盖，见 §1.4.1）。
+> 技能（Skills）无工作区级目录，仅全局 + 可经 `skills_dir` 覆盖。
 
 示例：
 

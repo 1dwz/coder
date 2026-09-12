@@ -223,6 +223,9 @@ impl McpManager {
             }
         }
         let mut set = tokio::task::JoinSet::new();
+        // 记录每个并发任务负责的 server 名：任务 panic/取消（join_next 返回 Err）时
+        // 无法从 JoinError 取回名字，用 spawn 顺序下标反查，避免该 server 永久卡在 Connecting。
+        let mut pending: Vec<String> = Vec::with_capacity(names.len());
         for name in names {
             let name = name.clone();
             let cfg = {
@@ -233,11 +236,16 @@ impl McpManager {
                     .map(|s| s.config.clone())
             };
             let Some(cfg) = cfg else { continue };
+            pending.push(name.clone());
             set.spawn(async move { (name.clone(), connect_server(&name, &cfg).await) });
         }
+        // spawn 顺序 == pending 顺序，但 join_next 完成顺序任意；用 JoinSet 的
+        // 任务返回值定位成功/失败，用「未被任何返回值认领的名字」定位 panic 的任务。
+        let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
         while let Some(res) = set.join_next().await {
             match res {
                 Ok((name, Ok((running, tools)))) => {
+                    claimed.insert(name.clone());
                     let mut guard = self.servers.write().await;
                     if let Some(s) = guard.iter_mut().find(|s| s.name == name) {
                         tracing::info!(server = %name, tools = tools.len(), "MCP server 已连接");
@@ -248,13 +256,48 @@ impl McpManager {
                     }
                 }
                 Ok((name, Err(error))) => {
+                    claimed.insert(name.clone());
                     tracing::error!(server = %name, "MCP server 连接失败: {error}");
                     let mut guard = self.servers.write().await;
                     if let Some(s) = guard.iter_mut().find(|s| s.name == name) {
                         s.status = McpStatus::Failed { error };
                     }
                 }
-                Err(e) => tracing::error!("MCP 连接任务 panic: {e}"),
+                Err(e) => {
+                    // 任务 panic/取消：从 pending 中挑一个尚未被认领的名字，标记为 Failed，
+                    // 否则该 server 会永远停留在 Connecting（前端误导 + 无终态可重试）。
+                    let orphan = pending.iter().find(|n| !claimed.contains(*n)).cloned();
+                    match orphan {
+                        Some(name) => {
+                            claimed.insert(name.clone());
+                            tracing::error!(server = %name, "MCP 连接任务 panic 或被取消: {e}");
+                            let mut guard = self.servers.write().await;
+                            if let Some(s) = guard.iter_mut().find(|s| s.name == name) {
+                                s.status = McpStatus::Failed {
+                                    error: format!("连接任务异常终止: {e}"),
+                                };
+                            }
+                        }
+                        None => tracing::error!("MCP 连接任务 panic，但无法定位对应 server: {e}"),
+                    }
+                }
+            }
+        }
+        // 收尾兜底：任何仍处于 Connecting 的目标 server（如任务 panic / spawn 后从未被 join 到）
+        // 置为 Failed，保证状态机收敛到终态，杜绝「永久 connecting」。
+        self.fail_stuck_connecting(names).await;
+    }
+
+    /// 收尾兜底：把 `names` 中仍停留在 `Connecting` 的 server 标记为 `Failed`。
+    ///
+    /// 独立成方法以便直接单测：无论并发连接任务以何种方式终结（Err 返回 / panic / 被取消），
+    /// 只要状态机没收敛，这里都会兜住——这是「永不残留 connecting」不变量的最后保证。
+    async fn fail_stuck_connecting(&self, names: &[String]) {
+        let mut guard = self.servers.write().await;
+        for s in guard.iter_mut() {
+            if names.contains(&s.name) && matches!(s.status, McpStatus::Connecting) {
+                tracing::error!(server = %s.name, "MCP 连接未返回结果，标记为失败");
+                s.status = McpStatus::Failed { error: "连接未返回结果（任务异常终止）".to_string() };
             }
         }
     }
@@ -265,7 +308,7 @@ impl McpManager {
         guard
             .iter()
             .flat_map(|s| match &s.status {
-                McpStatus::Connected { tools, .. } => tools.iter().cloned().collect::<Vec<_>>(),
+                McpStatus::Connected { tools, .. } => tools.to_vec(),
                 _ => Vec::new(),
             })
             .collect()
@@ -277,19 +320,37 @@ impl McpManager {
     }
 
     /// 按工具全名（`<server>__<tool>`）调用外部 MCP 工具。
-    /// 返回 None 表示该名字不属于任何已连接 MCP server（调用方应回落内置工具）。
+    ///
+    /// 返回 `None` 表示**这个全名不归任何已配置的 MCP server 管**，调用方应回落内置工具分发。
+    /// 关键区分：
+    /// - server 名不在配置里 → `None`（否则会吞掉内置回落，让模型收到误导性的「服务器未连接」，
+    ///   而真实原因往往是「工具名幻觉/不存在」）；
+    /// - server 已配置但当前未连接 → `Some({ok:false, error:"未连接"})`，如实告知可重连；
+    /// - server 已连接 → 转发调用，超时/失败都返回结构化结果。
     pub async fn call_by_full_name(&self, full_name: &str, args: &serde_json::Value) -> Option<serde_json::Value> {
         let (server_name, tool) = split_full_name(full_name)?;
-        let running = {
+        // 先确认该 server 确实在配置中；不在则视为「不是 MCP 工具」→ None（回落内置）
+        let (configured, running) = {
             let guard = self.servers.read().await;
-            guard
-                .iter()
-                .find(|s| s.name == server_name)
-                .and_then(|s| match &s.status {
-                    McpStatus::Connected { running, .. } => Some(running.clone()),
-                    _ => None,
-                })
+            match guard.iter().find(|s| s.name == server_name) {
+                None => (false, None),
+                Some(s) => (
+                    true,
+                    match &s.status {
+                        McpStatus::Connected { running, .. } => Some(running.clone()),
+                        _ => None,
+                    },
+                ),
+            }
         };
+        if !configured {
+            tracing::debug!(
+                tool = %full_name,
+                server = %server_name,
+                "工具全名不属于任何已配置 MCP server，回落内置工具分发"
+            );
+            return None;
+        }
         let Some(running) = running else {
             return Some(serde_json::json!({
                 "ok": false,
@@ -305,9 +366,11 @@ impl McpManager {
                 .map(|s| s.config.call_timeout())
                 .unwrap_or(DEFAULT_CALL_TIMEOUT)
         };
-        // args 中的 cwd 是 coder 自己的执行隔离注入，不转发给外部 server
-        let mut map = args.as_object().cloned().unwrap_or_default();
-        map.remove("cwd");
+        // args 原样来自模型（agent 循环**不再**注入任何 coder 私有键——见 tools::ToolContext：
+        // cwd/vision 走带外上下文，只给内置工具，从不进 args）。`strip_private_args` 是**纵深防御**：
+        // 万一将来有人又在别处往 args 里塞私有键，也不会被转发给外部 server
+        // （server 的 zod `.strict()` schema 会拒绝未知键，历史事故即 `unrecognized_keys: ["_vision"]`）。
+        let map = strip_private_args(args);
         let params = CallToolRequestParams::new(tool.to_string()).with_arguments(map);
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(cfg_timeout, running.call_tool(params)).await;
@@ -637,6 +700,18 @@ fn result_to_json(server: &str, tool: &str, r: CallToolResult) -> serde_json::Va
     v
 }
 
+/// 剥离 coder 注入的私有参数（不属于 MCP 工具真实入参），返回可直接转发的参数 map。
+///
+/// **纵深防御**：正常路径下 args 已不含任何私有键——agent 循环只构造 `tools::ToolContext`
+/// （cwd/vision 走带外通道给内置工具），从不写入 args（见 `crates/app/src/tools/mod.rs`）。
+/// 此函数作为最后一道保险：任何 coder 私有键都不应转发给外部 server（否则被其 `.strict()` schema 拒收）。
+fn strip_private_args(args: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    let mut map = args.as_object().cloned().unwrap_or_default();
+    map.remove("cwd");
+    map.remove("_vision");
+    map
+}
+
 /// Windows shim（*.cmd / *.bat）需经 cmd /c 包装才能正常 spawn。
 fn is_cmd_shim(command: &str) -> bool {
     let lower = command.to_lowercase();
@@ -662,6 +737,24 @@ mod tests {
             split_full_name("ahk__ahk_check_syntax"),
             Some(("ahk".into(), "ahk_check_syntax".into()))
         );
+    }
+
+    #[test]
+    fn 剥离私有参数_cwd与_vision不转发给外部server() {
+        // 模拟 agent 注入后的工具参数：
+        let args = serde_json::json!({
+            "prompt": "分析页面",
+            "cwd": "D:/work",
+            "_vision": true,
+        });
+        let map = strip_private_args(&args);
+        // 真实入参保留，私有键全部剥离（否则会被 server 的 .strict() schema 拒收）
+        assert!(map.contains_key("prompt"));
+        assert!(!map.contains_key("cwd"), "cwd 不应转发给外部 server");
+        assert!(!map.contains_key("_vision"), "_vision 不应转发给外部 server");
+        assert_eq!(map.len(), 1);
+        // 非对象（理论不会发生）→ 空 map，不 panic
+        assert!(strip_private_args(&serde_json::json!("x")).is_empty());
     }
 
     #[test]
@@ -750,6 +843,124 @@ mod tests {
         assert_eq!(r.get("ok").and_then(|v| v.as_bool()), Some(false));
         assert_eq!(r.get("name").and_then(|v| v.as_str()), Some("不存在"));
         assert!(r.get("error").and_then(|v| v.as_str()).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 未配置的 server 名 → `None`（回落内置分发）；已配置但未连接 → 结构化错误。
+    ///
+    /// 守护「未知工具名不得吞掉内置回落」：旧实现对任何含 `__` 的名字都返回
+    /// `Some({error:"MCP server X 未连接"})`，使 agent 循环不再尝试内置工具，
+    /// 模型收到误导性错误（真实原因多半是名字幻觉/不存在）。
+    #[tokio::test]
+    async fn 未配置server返回None_已配置未连接返回错误() {
+        let dir = std::env::temp_dir().join(format!("coder-mcp-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // only 一个「已配置但永不连接成功」的 server
+        std::fs::write(
+            dir.join("mcp.json"),
+            r#"{ "mcpServers": { "known": { "command": "definitely-not-real-binary-xyz" } } }"#,
+        )
+        .unwrap();
+        let mgr = McpManager::load(&dir);
+        mgr.ensure_all_connected().await; // known → failed（未连接）
+
+        // ① 未配置的 server 前缀 → None（让调用方回落内置工具）
+        assert!(
+            mgr.call_by_full_name("ghost__do_thing", &serde_json::json!({})).await.is_none(),
+            "未配置 server 的全名必须返回 None，否则会吞掉内置回落"
+        );
+        // 即便名字是常见幻觉形态（内置工具名 + __ 前缀）也应回落
+        assert!(mgr.call_by_full_name("fs__read_file", &serde_json::json!({})).await.is_none());
+        assert!(mgr.call_by_full_name("read__file", &serde_json::json!({})).await.is_none());
+
+        // ② 已配置但未连接的 server → Some(结构化错误)，如实告知可重连
+        let r = mgr.call_by_full_name("known__some_tool", &serde_json::json!({})).await;
+        let r = r.expect("已配置但未连接应返回结构化错误（而非 None）");
+        assert_eq!(r["ok"], serde_json::json!(false));
+        assert!(r["error"].as_str().unwrap().contains("未连接"), "错误应说明未连接: {r}");
+        assert_eq!(r["mcp"]["server"], serde_json::json!("known"));
+        assert_eq!(r["mcp"]["tool"], serde_json::json!("some_tool"));
+
+        // ③ 无分隔符的名字 → None（不是 MCP 全名）
+        assert!(mgr.call_by_full_name("plainname", &serde_json::json!({})).await.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 状态机收敛：连接失败/异常后**不得**停留在 `connecting`。
+    ///
+    /// 覆盖两条路径：
+    /// - 不存在的 command → `build_transport` 立即 Err → 该 server 置 `failed`；
+    /// - `connect_many` 返回后，任何目标 server 都必须是终态（connected / failed），
+    ///   绝不能残留 `connecting`（旧实现在任务 panic/丢失时会永久卡住）。
+    #[tokio::test]
+    async fn connect_many_不残留_connecting() {
+        let dir = std::env::temp_dir().join(format!("coder-mcp-converge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 三个 server：两个必然失败的 stdio（可执行文件不存在）+ 一个 URL 为空的 http
+        std::fs::write(
+            dir.join("mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "ghost1": { "command": "definitely-not-a-real-binary-xyz" },
+                    "ghost2": { "command": "also-not-real-binary-abc", "lifecycle": "lazy" },
+                    "badhttp": { "url": "   " }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mgr = McpManager::load(&dir);
+        // 连接全部（lazy 由 ensure_all_connected 触发）
+        mgr.ensure_all_connected().await;
+
+        let status = mgr.status().await;
+        assert_eq!(status.len(), 3);
+        for s in &status {
+            let name = s["name"].as_str().unwrap();
+            let st = s["status"].as_str().unwrap();
+            assert_ne!(st, "connecting", "server `{name}` 不应残留 connecting（状态机必须收敛）");
+            assert_eq!(st, "failed", "server `{name}` 应落到 failed，实际 {st}");
+            assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()), "failed 应带原因");
+        }
+        // 失败后仍可再次尝试（ensure_all_connected 会重试），且依旧收敛到终态
+        mgr.ensure_all_connected().await;
+        for s in mgr.status().await {
+            assert_ne!(s["status"].as_str().unwrap(), "connecting");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 兜底收敛：把人为置于 `Connecting` 的 server（模拟连接任务 panic/丢失后的残留）
+    /// 强制收敛到 `failed`。这是「永不残留 connecting」不变量的直接守护。
+    #[tokio::test]
+    async fn 残留_connecting_被兜底收敛为_failed() {
+        let dir = std::env::temp_dir().join(format!("coder-mcp-stuck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("mcp.json"),
+            r#"{ "mcpServers": { "stuck": { "command": "node" }, "other": { "command": "node" } } }"#,
+        )
+        .unwrap();
+        let mgr = McpManager::load(&dir);
+        // 人为制造「卡在 Connecting」的残留（等价于连接任务 panic 后无人收敛的状态）
+        {
+            let mut guard = mgr.servers.write().await;
+            for s in guard.iter_mut() {
+                if s.name == "stuck" {
+                    s.status = McpStatus::Connecting;
+                }
+            }
+        }
+        mgr.fail_stuck_connecting(&["stuck".to_string()]).await;
+        let status = mgr.status().await;
+        let stuck = status.iter().find(|s| s["name"] == "stuck").unwrap();
+        assert_eq!(stuck["status"], serde_json::json!("failed"), "残留 connecting 必须被收敛");
+        assert!(stuck["error"].as_str().is_some_and(|e| !e.is_empty()));
+        // 未在 names 中的 server 不受影响（保持 idle，不被误改）
+        let other = status.iter().find(|s| s["name"] == "other").unwrap();
+        assert_eq!(other["status"], serde_json::json!("idle"), "非目标 server 不应被改动");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

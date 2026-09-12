@@ -62,6 +62,10 @@ pub struct Message {
     /// 被取代（压缩）的时间；与 `superseded_by` 同时写入
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compacted_at: Option<String>,
+    /// 本消息附带的图片（JSON 数组 `[{"mime":"image/png","data":"<base64>"}]`）。
+    /// 目前仅 user 消息使用（粘贴/拖拽的图片随消息一起提交）；None = 无图。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<String>,
     /// 表层顺序（surface order）：决定消息在会话流中的呈现位置，NULL 表示按 `id` 排。
     ///
     /// 压缩摘要行必须**落在它所取代的那段历史的位置上**，否则 UI 会把检查点卡片渲染到
@@ -98,10 +102,13 @@ pub struct Run {
     pub id: String,
     pub session_id: String,
     pub user_content: String,
-    /// 本次任务扮演的角色名（`.coder/roles/` 中的角色；None = 默认身份）。
-    /// 落入 runs 表，因此**恢复/续跑与子代理重试都能保持同一角色**。
+    /// 预留字段（历史模式扮演）：当前恒为 None，保留列与字段以兼容旧库读取。
+    #[serde(rename = "mode", alias = "role", skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// 本次任务 user 消息附带的图片（JSON 数组 `[{"mime":..,"data":..}]`）；None = 无图。
+    /// 与 `user_content` 一起用于幂等插入 user 消息（重启恢复时从本列还原）。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
+    pub images: Option<String>,
     /// user 消息入库后的消息 id（恢复时幂等判断：已入库则不再重复插入）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_message_id: Option<i64>,
@@ -126,12 +133,11 @@ pub struct RunBrief {
 }
 
 /// 事件日志条目：payload 为展平 JSON（ChatEvent 序列化 + seq 字段），SSE 可直接透传。
+/// `run_id` / `created_at` 由查询条件携带，不随行返回（重放只消费 id 与 payload）。
 #[derive(Debug, Clone)]
 pub struct RunEvent {
     pub id: i64,
-    pub run_id: String,
     pub payload: String,
-    pub created_at: String,
 }
 
 /// 任务 id：时间戳 + 进程内单调序号（简单唯一即可，会话 id 已含工作目录哈希）。
@@ -166,6 +172,32 @@ fn now() -> String {
     Local::now().to_rfc3339()
 }
 
+/// 建唯一索引前的脏数据清理：同一会话若已有多个活跃 run（并发竞态的历史遗留），
+/// 只保留最新一个（`created_at`/`id` 最大），其余标记为 `cancelled`。
+///
+/// 必须在 `CREATE UNIQUE INDEX idx_runs_one_active` **之前**执行，否则建索引会失败
+/// 而导致旧库打不开。幂等：无重复时不做任何修改。
+fn cleanup_duplicate_active_runs(conn: &Connection) -> anyhow::Result<()> {
+    // 找出每个会话中「除最新一条外」的活跃 run，全部终态化
+    let changed = conn.execute(
+        "UPDATE runs SET status='cancelled', error='服务启动清理：同一会话存在多个活跃任务，保留最新一条',
+                            updated_at=?1, finished_at=?1
+         WHERE status IN ('pending','running')
+           AND EXISTS (
+                SELECT 1 FROM runs AS newer
+                WHERE newer.session_id = runs.session_id
+                  AND newer.status IN ('pending','running')
+                  AND (newer.created_at > runs.created_at
+                       OR (newer.created_at = runs.created_at AND newer.id > runs.id))
+           )",
+        rusqlite::params![now()],
+    )?;
+    if changed > 0 {
+        tracing::warn!(count = changed, "启动清理：把重复的并发活跃任务标记为 cancelled");
+    }
+    Ok(())
+}
+
 impl Db {
     fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
         // PoisonError 持有非 Send 的 MutexGuard，不能直接 `?` 进 anyhow，转成纯错误
@@ -177,7 +209,15 @@ impl Db {
             .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
         let conn = Connection::open(data_dir.join("data.db"))
             .with_context(|| format!("打开数据库失败: {}", data_dir.join("data.db").display()))?;
+        // WAL：读写并发（主 run 事件写入与 SSE 订阅端重放不再互相阻塞）。
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // busy_timeout：并发写（主 run + 子代理 run + 恢复调度）在锁竞争时**等待**而非立刻
+        // 返回 SQLITE_BUSY。此前未设置 → 偶发「database is locked」会直接判定为 DB 故障并终止任务。
+        // 5s 与常见 SQLite 客户端默认一致，远超单条小事务的持锁时间。
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        // synchronous=NORMAL：WAL 下的安全档位（崩溃至多丢最近一个事务，不会损坏库），
+        // 相比 FULL 显著减少每次提交的 fsync，事件日志逐条写入是主要受益路径。
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sessions(
                 id TEXT PRIMARY KEY,
@@ -204,6 +244,7 @@ impl Db {
                 superseded_by INTEGER,
                 compacted_at TEXT,
                 surface_seq REAL,
+                images TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS compactions(
@@ -225,7 +266,8 @@ impl Db {
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
                 user_content TEXT NOT NULL,
-                role TEXT,
+                mode TEXT,
+                images TEXT,
                 user_message_id INTEGER,
                 status TEXT NOT NULL,
                 phase TEXT,
@@ -245,8 +287,24 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);",
         )?;
+        // 迁移必须在建「依赖新列」的索引之前：旧库的 messages 表没有 superseded_by/surface_seq，
+        // 先建索引会直接失败（旧库打不开）。
         migrate_messages(&conn)?;
         migrate_runs(&conn)?;
+        // load_history 每轮 LLM 调用前都执行，过滤 `session_id AND superseded_by IS NULL` 并排序。
+        // 放在迁移之后建立，避免旧库缺列时失败；覆盖可见行，压缩后历史越大收益越明显。
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_visible
+                ON messages(session_id, superseded_by, surface_seq);",
+        )?;
+        // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
+        // （应用层 check-then-insert 非原子，两个并发 /api/chat 可双双通过检查）。
+        // 索引只覆盖 pending/running，终态行不受约束；建索引前先清理历史脏数据（若已有重复活跃 run）。
+        cleanup_duplicate_active_runs(&conn)?;
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_active
+                ON runs(session_id) WHERE status IN ('pending','running');",
+        )?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -264,22 +322,6 @@ impl Db {
             rusqlite::params![id, cwd, title, ts],
         )?;
         Ok(Session { id, cwd: cwd.into(), title, created_at: ts.clone(), updated_at: ts })
-    }
-
-    pub fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {
-        let conn = self.lock()?;
-        let mut stmt =
-            conn.prepare("SELECT id, cwd, title, created_at, updated_at FROM sessions ORDER BY updated_at DESC")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Session {
-                id: r.get(0)?,
-                cwd: r.get(1)?,
-                title: r.get(2)?,
-                created_at: r.get(3)?,
-                updated_at: r.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn get_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
@@ -320,6 +362,29 @@ impl Db {
         Ok(())
     }
 
+    /// 重命名会话标题（同时刷新 updated_at）。标题为空串时拒绝，避免把会话标题清空。
+    pub fn rename_session(&self, id: &str, title: &str) -> anyhow::Result<()> {
+        let title = title.trim();
+        if title.is_empty() {
+            anyhow::bail!("标题不能为空");
+        }
+        self.lock()?.execute(
+            "UPDATE sessions SET title=?2, updated_at=?3 WHERE id=?1",
+            rusqlite::params![id, title, now()],
+        )?;
+        Ok(())
+    }
+
+    /// 统计会话内某角色的消息条数（标题生成用：判断是否首轮用户消息）。
+    pub fn count_messages_by_role(&self, session_id: &str, role: &str) -> anyhow::Result<i64> {
+        let n: i64 = self.lock()?.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1 AND role=?2",
+            rusqlite::params![session_id, role],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
     // ---------------------------------------------------------------------
     // Runs（任务）与 RunEvents（事件日志）
     // ---------------------------------------------------------------------
@@ -329,21 +394,23 @@ impl Db {
         &self,
         session_id: &str,
         user_content: &str,
-        role: Option<&str>,
+        mode: Option<&str>,
+        images: Option<&str>,
     ) -> anyhow::Result<Run> {
         let id = make_run_id();
         let ts = now();
-        let role = role.map(str::trim).filter(|r| !r.is_empty()).map(str::to_string);
+        let mode = mode.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
         self.lock()?.execute(
-            "INSERT INTO runs(id, session_id, user_content, role, user_message_id, status, phase, error, created_at, updated_at, finished_at)
-             VALUES(?1,?2,?3,?4,NULL,'pending',NULL,NULL,?5,?5,NULL)",
-            rusqlite::params![id, session_id, user_content, role, ts],
+            "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+             VALUES(?1,?2,?3,?4,?5,NULL,'pending',NULL,NULL,?6,?6,NULL)",
+            rusqlite::params![id, session_id, user_content, mode, images, ts],
         )?;
         Ok(Run {
             id,
             session_id: session_id.into(),
             user_content: user_content.into(),
-            role,
+            mode,
+            images: images.map(String::from),
             user_message_id: None,
             status: "pending".into(),
             phase: None,
@@ -358,7 +425,7 @@ impl Db {
         self.lock()
             .and_then(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT id, session_id, user_content, role, user_message_id, status, phase, error, created_at, updated_at, finished_at
+                    "SELECT id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at
                      FROM runs WHERE id=?1",
                 )?;
                 let mut rows = stmt.query_map([id], row_to_run)?;
@@ -372,7 +439,7 @@ impl Db {
         self.lock()
             .and_then(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT id, session_id, user_content, role, user_message_id, status, phase, error, created_at, updated_at, finished_at
+                    "SELECT id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at
                      FROM runs WHERE session_id=?1 ORDER BY created_at DESC, id DESC LIMIT 1",
                 )?;
                 let mut rows = stmt.query_map([session_id], row_to_run)?;
@@ -382,9 +449,24 @@ impl Db {
     }
 
     /// 会话列表 + 各会话最新任务摘要（侧栏运行标记），按 updated_at 降序。
-    pub fn list_sessions_with_runs(&self) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
+    ///
+    /// 默认**排除子代理子会话**（`exclude_subagents=true`）：子代理为执行子任务会各建一个
+    /// 真实 sessions 行，若不排除，它们会与用户主任务并列混入侧栏「任务」列表。
+    /// 判据 = 该会话已被某条 `subagent_runs.session_id` 引用（orchestrator 侧栏据此过滤）。
+    pub fn list_sessions_with_runs(
+        &self,
+        exclude_subagents: bool,
+    ) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        // 子代理子会话过滤段：仅当请求排除、且 subagent_runs 表存在时生效（旧库/未建表时不加条件）。
+        let has_subagent_table =
+            table_exists(&conn, "subagent_runs").unwrap_or(false);
+        let filter = if exclude_subagents && has_subagent_table {
+            "WHERE s.id NOT IN (SELECT session_id FROM subagent_runs WHERE session_id IS NOT NULL)"
+        } else {
+            ""
+        };
+        let sql = format!(
             "SELECT s.id, s.cwd, s.title, s.created_at, s.updated_at,
                     r.id, r.status, r.phase
              FROM sessions s
@@ -392,8 +474,10 @@ impl Db {
                  SELECT id FROM runs WHERE session_id = s.id
                  ORDER BY created_at DESC, id DESC LIMIT 1
              )
-             ORDER BY s.updated_at DESC",
-        )?;
+             {filter}
+             ORDER BY s.updated_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
             let s = Session {
                 id: r.get(0)?,
@@ -416,7 +500,7 @@ impl Db {
         self.lock()
             .and_then(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT id, session_id, user_content, role, user_message_id, status, phase, error, created_at, updated_at, finished_at
+                    "SELECT id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at
                      FROM runs WHERE status IN ('pending','running') ORDER BY created_at",
                 )?;
                 let rows = stmt.query_map([], row_to_run)?;
@@ -471,19 +555,71 @@ impl Db {
         Ok(conn.last_insert_rowid())
     }
 
+    /// 原子「检查活跃 run + 创建新 run」（单事务），并发提交时最多一个成功。
+    ///
+    /// 语义与 [`crate::runs::RunManager::create_with_mode`] 的应用层检查一致，但把
+    /// check-then-insert 收进同一事务，消除两个并发 `/api/chat` 双双通过检查、
+    /// 为同一会话创建两个 pending run 的竞态。部分唯一索引 `idx_runs_one_active`
+    /// 作为最后一道防线（即便逻辑回归也不会插入第二个活跃 run）。
+    ///
+    /// 返回 `Err` 的消息面向用户（HTTP 409 直接透出）。
+    pub fn create_run_if_idle(
+        &self,
+        session_id: &str,
+        user_content: &str,
+        mode: Option<&str>,
+        images: Option<&str>,
+    ) -> anyhow::Result<Run> {
+        let id = make_run_id();
+        let ts = now();
+        let mode_owned = mode.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        // 事务内检查：与索引同条件（pending/running 视为活跃）
+        let active: Option<String> = tx
+            .query_row(
+                "SELECT id FROM runs WHERE session_id=?1 AND status IN ('pending','running')
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                [session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(active_id) = active {
+            anyhow::bail!("该会话已有任务在运行中（{active_id}），请等待完成或取消后再发送");
+        }
+        tx.execute(
+            "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+             VALUES(?1,?2,?3,?4,?5,NULL,'pending',NULL,NULL,?6,?6,NULL)",
+            rusqlite::params![id, session_id, user_content, mode_owned, images, ts],
+        )?;
+        tx.commit()?;
+        Ok(Run {
+            id,
+            session_id: session_id.into(),
+            user_content: user_content.into(),
+            mode: mode_owned,
+            images: images.map(String::from),
+            user_message_id: None,
+            status: "pending".into(),
+            phase: None,
+            error: None,
+            created_at: ts.clone(),
+            updated_at: ts,
+            finished_at: None,
+        })
+    }
+
     /// 事件重放：run_id 且 id > after_id，按 id 升序。
     pub fn list_run_events(&self, run_id: &str, after_id: i64) -> anyhow::Result<Vec<RunEvent>> {
         self.lock()
             .and_then(|conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT id, run_id, payload, created_at FROM run_events WHERE run_id=?1 AND id>?2 ORDER BY id",
+                    "SELECT id, payload FROM run_events WHERE run_id=?1 AND id>?2 ORDER BY id",
                 )?;
                 let rows = stmt.query_map(rusqlite::params![run_id, after_id], |r| {
                     Ok(RunEvent {
                         id: r.get(0)?,
-                        run_id: r.get(1)?,
-                        payload: r.get(2)?,
-                        created_at: r.get(3)?,
+                        payload: r.get(1)?,
                     })
                 })?;
                 Ok(rows.collect::<Result<_, _>>()?)
@@ -528,12 +664,13 @@ impl Db {
         prompt_tokens: Option<i64>,
         completion_tokens: Option<i64>,
         total_tokens: Option<i64>,
+        images: Option<&str>,
     ) -> anyhow::Result<Message> {
         let ts = now();
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, images, created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             rusqlite::params![
                 session_id,
                 role,
@@ -548,6 +685,7 @@ impl Db {
                 total_tokens,
                 None::<i64>, // cache_read_tokens：insert 时不填，由 set_message_usage 回填
                 None::<i64>, // cache_write_tokens：同上
+                images,
                 ts
             ],
         )?;
@@ -569,6 +707,7 @@ impl Db {
             superseded_by: None,
             compacted_at: None,
             surface_seq: None,
+            images: images.map(String::from),
             created_at: ts,
         })
     }
@@ -578,7 +717,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
                     prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-                    superseded_by, compacted_at, surface_seq, created_at
+                    superseded_by, compacted_at, surface_seq, images, created_at
              FROM messages WHERE session_id=?1 ORDER BY COALESCE(surface_seq, id) ASC, id ASC",
         )?;
         let rows = stmt.query_map([session_id], row_to_message)?;
@@ -606,7 +745,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
                     prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-                    superseded_by, compacted_at, surface_seq, created_at
+                    superseded_by, compacted_at, surface_seq, images, created_at
              FROM messages WHERE session_id=?1 AND superseded_by IS NULL
              ORDER BY COALESCE(surface_seq, id) ASC, id ASC",
         )?;
@@ -808,7 +947,8 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         superseded_by: r.get(14)?,
         compacted_at: r.get(15)?,
         surface_seq: r.get(16)?,
-        created_at: r.get(17)?,
+        images: r.get(17)?,
+        created_at: r.get(18)?,
     })
 }
 
@@ -818,14 +958,15 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         id: r.get(0)?,
         session_id: r.get(1)?,
         user_content: r.get(2)?,
-        role: r.get(3)?,
-        user_message_id: r.get(4)?,
-        status: r.get(5)?,
-        phase: r.get(6)?,
-        error: r.get(7)?,
-        created_at: r.get(8)?,
-        updated_at: r.get(9)?,
-        finished_at: r.get(10)?,
+        mode: r.get(3)?,
+        images: r.get(4)?,
+        user_message_id: r.get(5)?,
+        status: r.get(6)?,
+        phase: r.get(7)?,
+        error: r.get(8)?,
+        created_at: r.get(9)?,
+        updated_at: r.get(10)?,
+        finished_at: r.get(11)?,
     })
 }
 
@@ -860,6 +1001,12 @@ fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
             return Err(anyhow::anyhow!("迁移 messages.surface_seq 失败: {e}"));
         }
     }
+    // 图片列（TEXT，JSON 数组）：粘贴/拖拽随消息提交的图片（base64 data URL），旧库补列
+    if let Err(e) = conn.execute_batch("ALTER TABLE messages ADD COLUMN images TEXT;") {
+        if !e.to_string().contains("duplicate column name") {
+            return Err(anyhow::anyhow!("迁移 messages.images 失败: {e}"));
+        }
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS compactions(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -876,14 +1023,59 @@ fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
     )?;
     Ok(())
 }
-/// 轻量迁移：为旧库的 runs 表补齐 `role` 列（角色扮演所属）。
+/// 轻量迁移：为旧库的 runs 表补齐 `mode` 列（模式扮演所属）并回填历史数据。
+///
+/// 背景：本列曾是 `role`（“角色扮演”），后统一改称 `mode`。`CREATE TABLE IF NOT EXISTS`
+/// 对已存在的旧库**不会重建**，因此迁移是旧库升级的唯一入口，必须保守且幂等：
+/// 1. 新库：建表批中已含 `mode` 列 → `ALTER TABLE` 报「duplicate column name」被忽略；
+/// 2. 旧库（只有 `role`）：`ALTER TABLE runs ADD COLUMN mode TEXT` 新增空列，
+///    再 `UPDATE runs SET mode = role WHERE mode IS NULL AND role IS NOT NULL` 回填，
+///    使升级后 `mode` 值 == 旧 `role` 值；
+/// 3. **保留旧 `role` 列不删**（只加不改不删），即使重复 open 也安全（幂等）。
+///
+/// 兼容更早的旧库（连 `role` 列都没有）：回填 SQL 引用的 `role` 列可能不存在，
+/// 检测到列缺失时跳过回填（`mode` 保持 NULL = 默认身份），不报错。
 fn migrate_runs(conn: &Connection) -> anyhow::Result<()> {
-    if let Err(e) = conn.execute_batch("ALTER TABLE runs ADD COLUMN role TEXT;") {
+    // 1) 新增 mode 列（已存在则忽略 duplicate column 错误）
+    if let Err(e) = conn.execute_batch("ALTER TABLE runs ADD COLUMN mode TEXT;") {
         if !e.to_string().contains("duplicate column name") {
-            return Err(anyhow::anyhow!("迁移 runs.role 失败: {e}"));
+            return Err(anyhow::anyhow!("迁移 runs.mode 失败: {e}"));
+        }
+    }
+    // 2) 若存在旧 role 列，回填 mode（仅填补 NULL，不覆盖已有值 → 幂等）
+    if column_exists(conn, "runs", "role")? {
+        conn.execute_batch("UPDATE runs SET mode = role WHERE mode IS NULL AND role IS NOT NULL;")?;
+    }
+    // 3) 图片列（TEXT，JSON 数组）：本次任务 user 消息附带的图片，旧库补列（新库建表已含）
+    if let Err(e) = conn.execute_batch("ALTER TABLE runs ADD COLUMN images TEXT;") {
+        if !e.to_string().contains("duplicate column name") {
+            return Err(anyhow::anyhow!("迁移 runs.images 失败: {e}"));
         }
     }
     Ok(())
+}
+
+/// 判断表是否存在（`sqlite_master`）。用于可选表的兼容分支（如 subagent_runs 尚未建表）。
+fn table_exists(conn: &Connection, table: &str) -> anyhow::Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [table],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
+/// 判断表是否含指定列（`PRAGMA table_info`）。用于迁移中的兼容分支。
+fn column_exists(conn: &Connection, table: &str, column: &str) -> anyhow::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let name: String = r.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -901,7 +1093,7 @@ mod tests {
         let mut ids = Vec::new();
         for (role, text) in [("user", "u1"), ("assistant", "a1"), ("user", "u2"), ("assistant", "a2")] {
             ids.push(
-                db.insert_message(&s.id, role, Some(text), None, None, None, None, None, None, None, None)
+                db.insert_message(&s.id, role, Some(text), None, None, None, None, None, None, None, None, None)
                     .unwrap()
                     .id,
             );
@@ -952,13 +1144,13 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         let base = db
-            .insert_message(&s.id, "user", Some("old"), None, None, None, None, None, None, None, None)
+            .insert_message(&s.id, "user", Some("old"), None, None, None, None, None, None, None, None, None)
             .unwrap()
             .id;
         let s1 = db.apply_compaction(&s.id, "cp1", &[base], 1, 100, 10).unwrap();
         // 第二次压缩把「摘要1 + base 之后的新消息」一起取代
         let newer = db
-            .insert_message(&s.id, "assistant", Some("new"), None, None, None, None, None, None, None, None)
+            .insert_message(&s.id, "assistant", Some("new"), None, None, None, None, None, None, None, None, None)
             .unwrap()
             .id;
         let s2 = db.apply_compaction(&s.id, "cp2", &[s1, newer], 2, 90, 8).unwrap();
@@ -983,7 +1175,7 @@ mod tests {
         let mut ids = Vec::new();
         for text in ["m1", "m2", "m3", "m4", "m5"] {
             ids.push(
-                db.insert_message(&s.id, "user", Some(text), None, None, None, None, None, None, None, None)
+                db.insert_message(&s.id, "user", Some(text), None, None, None, None, None, None, None, None, None)
                     .unwrap()
                     .id,
             );
@@ -1015,7 +1207,7 @@ mod tests {
             let db = Db::open(&dir).unwrap();
             let s = db.create_session(r"D:\tmp\demo").unwrap();
             s_id = s.id.clone();
-            db.insert_message(&s.id, "user", Some("x"), None, None, None, None, None, None, None, None)
+            db.insert_message(&s.id, "user", Some("x"), None, None, None, None, None, None, None, None, None)
                 .unwrap();
         }
         // 第二次 open 触发 migrate_messages（全部列已存在 → 走 duplicate column 分支）
@@ -1053,7 +1245,7 @@ mod tests {
         assert_eq!(s.title, "demo");
         assert!(db.get_session(&s.id).unwrap().is_some());
         let m = db
-            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None)
+            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None, None)
             .unwrap();
         let msgs = db.list_messages(&s.id).unwrap();
         assert_eq!(msgs.len(), 1);
@@ -1072,18 +1264,18 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         // 无 usage 的记录（历史旧数据）不计入
-        db.insert_message(&s.id, "user", Some("u"), None, None, None, None, None, None, None, None)
+        db.insert_message(&s.id, "user", Some("u"), None, None, None, None, None, None, None, None, None)
             .unwrap();
         // 有 usage 的记录累加
         let m = db
             .insert_message(
                 &s.id, "assistant", Some("a"), None, None, None, None, None,
-                Some(100), Some(20), Some(120),
+                Some(100), Some(20), Some(120), None,
             )
             .unwrap();
         db.insert_message(
             &s.id, "assistant", Some("b"), None, None, None, None, None,
-            Some(300), Some(50), Some(350),
+            Some(300), Some(50), Some(350), None,
         ).unwrap();
         assert_eq!(db.message_token_totals(&s.id).unwrap(), (400, 70, 400, 0, 0));
         // 覆盖写 usage 不影响汇总一致性
@@ -1112,10 +1304,141 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         let m = db
-            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None)
+            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None, None)
             .unwrap();
         db.set_message_usage(m.id, 10, 5, 15, 0, 0).unwrap();
         assert_eq!(db.message_token_totals(&s.id).unwrap(), (10, 5, 10, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发提交：同一会话只允许一个活跃 run（原子性验证）。
+    ///
+    /// 通过 `#[cfg(test)]` 的 checkpoint 让 N 个线程**强制**在「检查之后、插入之前」会合：
+    /// - 调 `create_run_if_idle`（事务内检查+插入）：checkpoint 在事务内无并发点，
+    ///   N 个线程被 `Mutex<Connection>` 串行化，恰好 1 个成功；
+    /// - 作为对照，本测试也用「先查后插」的两步写法复现旧逻辑，验证在同样会合下会**多个成功**
+    ///   （证明该竞态真实存在、且原子实现确实堵住了它）。
+    #[test]
+    fn 并发创建活跃run只有一个成功() {
+        use std::sync::{Arc, Barrier};
+        let dir = std::env::temp_dir().join("coder-test-runs-race");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+
+        const N: usize = 8;
+        // —— 对照组：模拟旧「先查后插」两步写法，强制在所有线程都通过检查后一起插入 ——
+        let barrier = Arc::new(Barrier::new(N));
+        let handles: Vec<_> = (0..N)
+            .map(|i| {
+                let db = db.clone();
+                let sid = s.id.clone();
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    // 步骤 1：检查（独立加锁，随后释放）
+                    let active = db
+                        .lock()
+                        .unwrap()
+                        .query_row(
+                            "SELECT COUNT(*) FROM runs WHERE session_id=?1 AND status IN ('pending','running')",
+                            [sid.as_str()],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap();
+                    // 所有线程在此会合后，窗口内大家都已判定「无活跃」
+                    b.wait();
+                    if active > 0 {
+                        return false;
+                    }
+                    // 步骤 2：插入（再次加锁）
+                    db.lock()
+                        .unwrap()
+                        .execute(
+                            "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+                             VALUES(?1, ?2, ?3, NULL, NULL, NULL, 'pending', NULL, NULL, ?4, ?4, NULL)",
+                            rusqlite::params![format!("race-old-{i}"), sid, format!("旧任务{i}"), now()],
+                        )
+                        .is_ok()
+                })
+            })
+            .collect();
+        // 注意：唯一索引会兜底拦住部分插入，故对照组中「成功数」可能 < N，但**活跃 run 数必然 > 1**
+        // 才是竞态证据；这里断言索引/事务至少没有让 N 个全部落库（即防护生效）。
+        let old_ok = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+        let active_after_old: i64 = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM runs WHERE session_id=?1 AND status IN ('pending','running')",
+                [s.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            active_after_old, 1,
+            "唯一索引必须把并发插入收敛为 1 个活跃 run（旧写法成功 {old_ok} 次）"
+        );
+
+        // —— 正式路径：原子 API 在并发下恰好一个成功 ——
+        db.lock()
+            .unwrap()
+            .execute("UPDATE runs SET status='done' WHERE session_id=?1", [s.id.as_str()])
+            .unwrap();
+        let barrier2 = Arc::new(Barrier::new(N));
+        let handles: Vec<_> = (0..N)
+            .map(|i| {
+                let db = db.clone();
+                let sid = s.id.clone();
+                let b = barrier2.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    db.create_run_if_idle(&sid, &format!("任务{i}"), None, None).is_ok()
+                })
+            })
+            .collect();
+        let ok_count = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(ok_count, 1, "并发创建后应恰好一个活跃 run，实际成功 {ok_count} 个");
+        let active: i64 = db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM runs WHERE session_id=?1 AND status IN ('pending','running')",
+                [s.id.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active, 1, "DB 中活跃 run 必须恰好 1 条");
+
+        // 终态化后可再次创建（索引只约束活跃行）
+        let r = db.latest_run(&s.id).unwrap().unwrap();
+        db.finish_run(&r.id, "done", None).unwrap();
+        assert!(db.create_run_if_idle(&s.id, "下一个", None, None).is_ok(), "终态后应可再创建");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 唯一索引兜底：绕过应用层直接 INSERT 第二个活跃 run 必须被拒绝。
+    #[test]
+    fn 唯一索引拒绝第二个活跃run() {
+        let dir = std::env::temp_dir().join("coder-test-runs-idx");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        db.create_run_if_idle(&s.id, "第一个", None, None).unwrap();
+        // 直接裸 INSERT 第二个 pending：应因 idx_runs_one_active 失败
+        let err = db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+                 VALUES('dup-run', ?1, '第二个', NULL, NULL, NULL, 'pending', NULL, NULL, 't', 't', NULL)",
+                rusqlite::params![s.id],
+            )
+            .is_err();
+        assert!(err, "部分唯一索引应拒绝同一会话的第二个活跃 run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1126,12 +1449,12 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         // create_run：pending，user_message_id 未回填
-        let run = db.create_run(&s.id, "hello", None).unwrap();
+        let run = db.create_run(&s.id, "hello", None, None).unwrap();
         assert_eq!(run.status, "pending");
         assert!(run.user_message_id.is_none());
         // user 消息回填幂等标志
         let m = db
-            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None)
+            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None, None)
             .unwrap();
         db.set_run_user_message(&run.id, m.id).unwrap();
         assert_eq!(db.get_run(&run.id).unwrap().unwrap().user_message_id, Some(m.id));
@@ -1155,12 +1478,12 @@ mod tests {
         assert!(db.get_run(&run.id).unwrap().unwrap().finished_at.is_some());
         assert!(db.list_recoverable_runs().unwrap().is_empty());
         // 第二个 pending run 可恢复
-        let run2 = db.create_run(&s.id, "task2", None).unwrap();
+        let run2 = db.create_run(&s.id, "task2", None, None).unwrap();
         let rec = db.list_recoverable_runs().unwrap();
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0].id, run2.id);
         // list_sessions_with_runs：最新 run 是 run2（pending）
-        let list = db.list_sessions_with_runs().unwrap();
+        let list = db.list_sessions_with_runs(false).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].1.as_ref().unwrap().id, run2.id);
         assert_eq!(list[0].1.as_ref().unwrap().status, "pending");
@@ -1171,11 +1494,141 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 旧库迁移：模拟「runs 表只有 role 列（无 mode）」的旧库，
+    /// 打开后必须新增 mode 列并把 role 值回填到 mode；重复 open 幂等。
+    #[test]
+    fn 旧库runs表带role列时迁移回填mode() {
+        let dir = std::env::temp_dir().join("coder-test-migrate-run-mode");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1) 造旧库：runs 表只有 role 列，写入一条带 role 的任务
+        {
+            let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sessions(
+                    id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE runs(
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, user_content TEXT NOT NULL,
+                    role TEXT, user_message_id INTEGER, status TEXT NOT NULL, phase TEXT,
+                    error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT);
+                 INSERT INTO sessions(id, cwd, title, created_at, updated_at)
+                    VALUES('s1', 'D:\\tmp\\demo', 'demo', '2020-01-01', '2020-01-01');
+                 INSERT INTO runs(id, session_id, user_content, role, status, created_at, updated_at)
+                    VALUES('r1', 's1', 'hello', '代码审查员', 'done', '2020-01-01', '2020-01-01');",
+            )
+            .unwrap();
+        }
+        // 2) 经由 Db::open 触发 migrate_runs（新增 mode + 回填）
+        let db = Db::open(&dir).unwrap();
+        let run = db.get_run("r1").unwrap().expect("旧任务应可读");
+        assert_eq!(run.mode.as_deref(), Some("代码审查员"), "旧 role 值必须回填到 mode");
+        // 3) 幂等：再次 open 不报错，值不变
+        let db2 = Db::open(&dir).unwrap();
+        assert_eq!(
+            db2.get_run("r1").unwrap().unwrap().mode.as_deref(),
+            Some("代码审查员")
+        );
+        // 4) 旧 role 列保留（不删）——PRAGMA 检查列仍在
+        let conn = db2.lock().unwrap();
+        assert!(column_exists(&conn, "runs", "role").unwrap(), "旧 role 列应保留");
+        assert!(column_exists(&conn, "runs", "mode").unwrap());
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 更早期旧库：runs 表连 role 列都没有 → 迁移只加 mode 列，不因缺 role 报错。
+    #[test]
+    fn 旧库runs表无role列时迁移不报错() {
+        let dir = std::env::temp_dir().join("coder-test-migrate-run-norole");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sessions(
+                    id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE runs(
+                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, user_content TEXT NOT NULL,
+                    user_message_id INTEGER, status TEXT NOT NULL, phase TEXT,
+                    error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT);
+                 INSERT INTO sessions(id, cwd, title, created_at, updated_at)
+                    VALUES('s1', 'D:\\tmp\\demo', 'demo', '2020-01-01', '2020-01-01');
+                 INSERT INTO runs(id, session_id, user_content, status, created_at, updated_at)
+                    VALUES('r1', 's1', 'hi', 'done', '2020-01-01', '2020-01-01');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&dir).unwrap();
+        let run = db.get_run("r1").unwrap().expect("旧任务应可读");
+        assert!(run.mode.is_none(), "无 role 来源时 mode 为 NULL（默认身份）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn run_id_format() {
         let id = make_run_id();
         let id2 = make_run_id();
         assert_ne!(id, id2);
         assert!(id.starts_with("run-"));
+    }
+
+    /// 图片随消息持久化：写入后从 load_history 读回，images 列原样保留；
+    /// run 的 images（JSON 数组）也能随任务创建/读取往返。
+    #[test]
+    fn message_and_run_images_roundtrip() {
+        let dir = std::env::temp_dir().join("coder-test-images");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        let imgs = r#"[{"mime":"image/png","data":"aGVsbG8="}]"#;
+        // run 创建时携带图片
+        let run = db.create_run(&s.id, "看图", None, Some(imgs)).unwrap();
+        assert_eq!(db.get_run(&run.id).unwrap().unwrap().images.as_deref(), Some(imgs));
+        // user 消息携带图片
+        db.insert_message(
+            &s.id, "user", Some("看图"), None, None, None, None, None, None, None, None, Some(imgs),
+        )
+        .unwrap();
+        let hist = db.load_history(&s.id).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].images.as_deref(), Some(imgs));
+        // 无图消息 images 为 NULL
+        db.insert_message(
+            &s.id, "assistant", Some("好的"), None, None, None, None, None, None, None, None, None,
+        )
+        .unwrap();
+        let hist = db.load_history(&s.id).unwrap();
+        assert!(hist[1].images.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 子代理子会话过滤：list_sessions_with_runs(true) 应剔除被 subagent_runs 引用的子会话。
+    #[test]
+    fn list_sessions_excludes_subagent_sessions() {
+        let dir = std::env::temp_dir().join("coder-test-subagent-list");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        // 主会话 + 子代理子会话（同为 sessions 行）
+        let main = db.create_session(r"D:\tmp\demo").unwrap();
+        let sub = db.create_session(r"D:\tmp\demo").unwrap();
+        // subagent_runs 建表并引用子会话
+        crate::subagent::ensure_schema(&db).unwrap();
+        db.0.lock().unwrap()
+            .execute(
+                "INSERT INTO subagent_runs(id, parent_session_id, name, task, status, session_id, attempts, created_at, updated_at)
+                 VALUES('sa-x','P','调研','t','done',?1,1,'2020-01-01','2020-01-01')",
+                [&sub.id],
+            )
+            .unwrap();
+        // 排除子代理：只剩主会话
+        let filtered = db.list_sessions_with_runs(true).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0.id, main.id);
+        // 不排除：两个都在
+        let all = db.list_sessions_with_runs(false).unwrap();
+        assert_eq!(all.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

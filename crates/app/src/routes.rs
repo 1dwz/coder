@@ -28,6 +28,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/session", post(create_session))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", delete(delete_session))
+        .route("/api/pins/toggle", post(toggle_pin))
         .route("/api/sessions/:id/messages", get(list_messages))
         .route("/api/sessions/:id/tokens", get(session_tokens))
         .route("/api/sessions/:id/active-run", get(session_active_run))
@@ -43,13 +44,13 @@ pub fn router() -> Router<SharedState> {
         .route("/api/skills", get(list_skills))
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
-        .route("/api/roles", get(list_roles))
         .route("/api/agents", get(list_agents))
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/api/dirs", get(list_dirs))
         .route("/api/bookmarks", post(add_bookmark))
         .route("/api/bookmarks/remove", post(remove_bookmark))
+        .route("/api/paste", post(save_paste))
 }
 
 async fn health() -> &'static str {
@@ -80,18 +81,29 @@ async fn create_session(State(state): State<SharedState>, Json(req): Json<Create
 }
 
 /// 会话列表 + 各会话最新任务摘要（侧栏「运行中」标记）。
-async fn list_sessions(State(state): State<SharedState>) -> Response {
-    match state.db.list_sessions_with_runs() {
+///
+/// 默认**排除子代理子会话**（`include_subagents=false`）——子代理为执行子任务各自 create_session，
+/// 若不排除会混入用户任务列表。需要查看时传 `?include_subagents=true`。
+async fn list_sessions(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<ListSessionsQuery>,
+) -> Response {
+    // 置顶集合：会话 DTO 里带上 `pinned`，前端据此排出「置顶」分组（无需额外往返）。
+    let pins = crate::pins::load(&state.db);
+    let pinned_set: std::collections::HashSet<&str> = pins.iter().map(String::as_str).collect();
+    match state.db.list_sessions_with_runs(!q.include_subagents) {
         Ok(rows) => {
             let dtos: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|(s, brief)| {
+                    let pinned = pinned_set.contains(s.id.as_str());
                     serde_json::json!({
                         "id": s.id,
                         "cwd": s.cwd,
                         "title": s.title,
                         "created_at": s.created_at,
                         "updated_at": s.updated_at,
+                        "pinned": pinned,
                         "active_run": brief,
                     })
                 })
@@ -102,23 +114,70 @@ async fn list_sessions(State(state): State<SharedState>) -> Response {
     }
 }
 
+/// 切换会话置顶状态（侧栏「置顶」分组）。返回 `{pinned, pins}`。
+#[derive(Deserialize)]
+struct PinToggleReq {
+    session_id: String,
+}
+
+async fn toggle_pin(State(state): State<SharedState>, Json(req): Json<PinToggleReq>) -> Response {
+    let id = req.session_id.trim();
+    if id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "session_id 不能为空"}))).into_response();
+    }
+    if state.db.get_session(id).ok().flatten().is_none() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+    }
+    match crate::pins::toggle(&state.db, id) {
+        Ok((pinned, pins)) => Json(serde_json::json!({ "pinned": pinned, "pins": pins })).into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
 async fn delete_session(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
     // 先请求取消该会话所有活跃任务（协作式信号），再删库（任务若仍在跑，其后续事件成为孤儿记录，可接受）
     state.runs.cancel_session_runs(&id);
     match state.db.delete_session(&id) {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            // 同步剔除置顶残留（会话已不存在，避免下次列表读到悬空 id）
+            let _ = crate::pins::remove(&state.db, &id);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => server_err(e),
     }
 }
 
 #[derive(Debug, Deserialize)]
+struct ListSessionsQuery {
+    /// 是否把子代理子会话也计入列表（默认 false = 只看用户任务）。
+    #[serde(default)]
+    include_subagents: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct MessagesQuery {
-    /// UI 默认展示完整历史；传 0 可仅取未被压缩取代的上下文历史。
-    #[serde(default = "default_true")]
+    /// UI 默认展示完整历史；传 0/false 可仅取未被压缩取代的上下文历史。
+    /// 兼容 `0`/`1`/`true`/`false`（此前只认 true/false，文档承诺的 0/1 会 400）。
+    #[serde(default = "default_true", deserialize_with = "de_bool_or_int")]
     include_superseded: bool,
 }
 
 fn default_true() -> bool { true }
+
+/// 宽松布尔：`true`/`1`/`yes` → true，`false`/`0`/`no` → false（否则反序列化错误）。
+fn de_bool_or_int<'de, D>(d: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(d)?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(serde::de::Error::custom(format!(
+            "expected true/false or 0/1, got {other:?}"
+        ))),
+    }
+}
 
 async fn list_messages(
     State(state): State<SharedState>,
@@ -155,24 +214,31 @@ async fn session_tokens(State(state): State<SharedState>, AxumPath(id): AxumPath
 struct ChatReq {
     session_id: String,
     content: String,
-    /// 可选：本次任务扮演的角色（`.coder/roles/` 中的角色名）。
+    /// 可选：随消息提交的图片（粘贴/拖拽的 PNG 等）。
+    /// 每项 `{ mime, data }`，data 为 base64（不含 data URL 前缀）。
     #[serde(default)]
-    role: Option<String>,
+    images: Vec<crate::llm::ImagePart>,
 }
 
 /// 提交任务：创建 run（DB pending）→ 后台执行 → 立即返回 202 {run}。
 /// 事件订阅走 GET /api/runs/:id/events（先重放后实时）；
 /// **任务生命周期与前端连接解耦**——F5 刷新 / 切换会话 / 断网均不影响后台执行。
 async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Response {
-    if req.content.trim().is_empty() {
+    if req.content.trim().is_empty() && req.images.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "内容为空"}))).into_response();
     }
     let Some(_session) = state.db.get_session(&req.session_id).ok().flatten() else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
     };
+    // 图片序列化为 JSON 数组落 runs.images（与 user 消息一起幂等插入，重启恢复不丢）
+    let images_json = if req.images.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&req.images).ok()
+    };
     let run = match state
         .runs
-        .create_with_role(&req.session_id, &req.content, req.role.as_deref())
+        .create_with_mode(&req.session_id, &req.content, None, images_json.as_deref())
     {
         Ok(r) => r,
         Err(e) => {
@@ -209,7 +275,7 @@ async fn run_events(
         .and_then(|s| s.parse::<i64>().ok());
     let since = q.since.or(since_from_header).unwrap_or(0);
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(128);
+    let (tx, rx) = tokio::sync::mpsc::channel::<(Option<i64>, String)>(128);
     tokio::spawn(async move {
         let mut last = since;
         let is_terminal = |state: &SharedState| -> bool {
@@ -222,7 +288,8 @@ async fn run_events(
         match state.db.list_run_events(&run_id, since) {
             Ok(events) => {
                 for e in events {
-                    if tx.send(e.payload).await.is_err() {
+                    // 结构化 seq 直接来自 run_events.id，避免下游为取 id 再解析整条 payload
+                    if tx.send((Some(e.id), e.payload)).await.is_err() {
                         return;
                     }
                     last = e.id;
@@ -230,8 +297,9 @@ async fn run_events(
             }
             Err(e) => {
                 tracing::error!(run = %run_id, "重放事件失败: {e:#}");
+                // 该兜底错误事件没有真实 seq（id 传 None → 不写 SSE id 字段，保持原行为）
                 let _ = tx
-                    .send(serde_json::json!({"seq": 0, "type": "error", "message": "读取事件失败"}).to_string())
+                    .send((None, serde_json::json!({"seq": 0, "type": "error", "message": "读取事件失败"}).to_string()))
                     .await;
                 return;
             }
@@ -249,7 +317,7 @@ async fn run_events(
                             if seq <= last {
                                 continue; // 竞态窗口内已重放过的
                             }
-                            if tx.send(payload).await.is_err() {
+                            if tx.send((Some(seq), payload)).await.is_err() {
                                 return;
                             }
                             last = seq;
@@ -258,7 +326,7 @@ async fn run_events(
                             // 广播溢出：回 DB 补齐遗漏（DB 是权威）
                             if let Ok(events) = state.db.list_run_events(&run_id, last) {
                                 for e in events {
-                                    if tx.send(e.payload).await.is_err() {
+                                    if tx.send((Some(e.id), e.payload)).await.is_err() {
                                         return;
                                     }
                                     last = e.id;
@@ -272,7 +340,7 @@ async fn run_events(
             // 无活跃 entry（任务尚未开始 / 已结束）：轮询 DB 兜底
             if let Ok(events) = state.db.list_run_events(&run_id, last) {
                 for e in events {
-                    if tx.send(e.payload).await.is_err() {
+                    if tx.send((Some(e.id), e.payload)).await.is_err() {
                         return;
                     }
                     last = e.id;
@@ -285,13 +353,12 @@ async fn run_events(
         }
     });
 
-    let stream = ReceiverStream::new(rx).map(|payload| {
-        let mut ev = SseEvent::default().data(payload.clone());
-        // event id = seq：EventSource 断线自动带 Last-Event-ID 续传
-        if let Some(seq) = serde_json::from_str::<serde_json::Value>(&payload)
-            .ok()
-            .and_then(|v| v.get("seq").and_then(|s| s.as_i64()))
-        {
+    let stream = ReceiverStream::new(rx).map(|(seq, payload)| {
+        // event id = seq：EventSource 断线自动带 Last-Event-ID 续传。
+        // seq 直接取自上一步的结构化字段（run_events.id / 广播项），不再解析 payload。
+        // 无 seq 的兜底事件（如重放失败的 error）不写 id，保持与旧行为一致。
+        let mut ev = SseEvent::default().data(&payload);
+        if let Some(seq) = seq {
             ev = ev.id(seq.to_string());
         }
         Ok::<_, Infallible>(ev)
@@ -319,7 +386,6 @@ async fn session_active_run(State(state): State<SharedState>, AxumPath(id): Axum
 
 #[derive(serde::Serialize)]
 struct SettingsDto {
-    system_prompt: String,
     skills_dir: String,
     llm_models: Vec<crate::settings::ModelCfg>,
     llm_active: String,
@@ -329,7 +395,6 @@ struct SettingsDto {
 async fn get_settings(State(state): State<SharedState>) -> Response {
     let get = |k: &str| state.db.get_setting(k).ok().flatten().unwrap_or_default();
     Json(SettingsDto {
-        system_prompt: get("system_prompt"),
         skills_dir: state
             .db
             .get_setting("skills_dir")
@@ -345,7 +410,6 @@ async fn get_settings(State(state): State<SharedState>) -> Response {
 
 #[derive(Deserialize)]
 struct SettingsPut {
-    system_prompt: Option<String>,
     skills_dir: Option<String>,
     llm_models: Option<Vec<crate::settings::ModelCfg>>,
     llm_active: Option<String>,
@@ -360,7 +424,6 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
         Ok(())
     };
     let result = (|| -> anyhow::Result<()> {
-        put("system_prompt", &req.system_prompt)?;
         put("skills_dir", &req.skills_dir)?;
         if let Some(n) = req.max_iterations {
             // 0 视为恢复默认（读取端 0/未设置都回落 DEFAULT_MAX_ITERATIONS）
@@ -390,48 +453,6 @@ async fn list_skills(State(state): State<SharedState>) -> Response {
     Json(serde_json::json!({
         "dir": dir.to_string_lossy(),
         "skills": crate::skills::list(&dir),
-    }))
-    .into_response()
-}
-
-/// 角色清单：指定工作区已定义的角色（`.coder/roles/`）。
-///
-/// 返回每类的 `name` / `description` 以及**是否含子代理专属指令**（`has_subagent_only`），
-/// 但**不返回任何指令正文**——通用指令由服务端在运行该角色时注入，专属指令只在子代理侧注入。
-async fn list_roles(State(state): State<SharedState>, AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
-    let cwd = if !q.cwd.trim().is_empty() {
-        q.cwd.trim().to_string()
-    } else if !q.session_id.trim().is_empty() {
-        match state.db.get_session(q.session_id.trim()) {
-            Ok(Some(s)) => s.cwd,
-            _ => {
-                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"})))
-                    .into_response()
-            }
-        }
-    } else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "需要 cwd 或 session_id 参数"})),
-        )
-            .into_response();
-    };
-    let roles = crate::roles::collect(&cwd);
-    let items: Vec<serde_json::Value> = roles
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "name": r.name,
-                "description": r.description,
-                "has_subagent_only": !r.subagent.trim().is_empty(),
-                "has_common": !r.common.trim().is_empty(),
-            })
-        })
-        .collect();
-    Json(serde_json::json!({
-        "dir": crate::roles::ROLES_DIR,
-        "global_dir": crate::paths::roles_dir().to_string_lossy(),
-        "roles": items,
     }))
     .into_response()
 }
@@ -680,6 +701,47 @@ fn is_drive_root(p: &std::path::Path) -> bool {
 }
 
 #[derive(Deserialize)]
+struct PasteReq {
+    session_id: String,
+    /// 待落盘的剪贴板文本（大文本粘贴优化：前端超阈值时写入临时文件）
+    content: String,
+}
+
+/// 大剪贴板文本落盘：把超长粘贴内容写入 `<cwd>/.coder/tmp/paste<时间戳>.txt`，
+/// 返回相对工作目录的路径与字节数。前端据此在输入框上方显示「文本附件」而非塞满输入框。
+/// 文件名含纳秒时间戳，避免同一次会话内多次粘贴互相覆盖。
+async fn save_paste(State(state): State<SharedState>, Json(req): Json<PasteReq>) -> Response {
+    let Some(session) = state.db.get_session(&req.session_id).ok().flatten() else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+    };
+    if req.content.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "content 不能为空"}))).into_response();
+    }
+    let tmp_dir = std::path::Path::new(&session.cwd).join(".coder").join("tmp");
+    if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
+        return server_err(anyhow::anyhow!("创建 .coder/tmp 失败: {e}"));
+    }
+    // 纳秒时间戳：同秒多次粘贴也不冲突
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = format!("paste{ts}.txt");
+    let full = tmp_dir.join(&file_name);
+    if let Err(e) = std::fs::write(&full, req.content.as_bytes()) {
+        return server_err(anyhow::anyhow!("写入临时文件失败: {e}"));
+    }
+    // 返回相对工作目录的路径（agent @引用 与前端展示都用相对路径）
+    let rel = format!(".coder/tmp/{file_name}");
+    Json(serde_json::json!({
+        "path": rel,
+        "abs_path": full.to_string_lossy(),
+        "bytes": req.content.len(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
 struct BookmarkReq {
     /// 目录路径；空 → 报错
     path: String,
@@ -840,5 +902,32 @@ async fn assets(uri: Uri) -> Response {
                 .into_response(),
             None => (StatusCode::NOT_FOUND, "前端资源未构建：请先执行 frontend 构建").into_response(),
         },
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::FromRequestParts;
+    use axum::extract::Query;
+    use axum::http::Request;
+
+    /// 回归护栏：include_superseded 接受 0/1/true/false（文档承诺 0/1，旧实现只认
+    /// true/false 会 400）；缺省为 true。
+    #[tokio::test]
+    async fn include_superseded_接受0和1() {
+        let cases: [(&str, bool); 5] = [
+            ("include_superseded=0", false),
+            ("include_superseded=1", true),
+            ("include_superseded=false", false),
+            ("include_superseded=true", true),
+            ("", true), // 缺省
+        ];
+        for (qs, want) in cases {
+            let req = Request::builder().uri(format!("/?{qs}")).body(()).unwrap();
+            let (mut parts, _) = req.into_parts();
+            let q = <Query<MessagesQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &()).await
+                .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
+            assert_eq!(q.include_superseded, want, "qs={qs:?}");
+        }
     }
 }
