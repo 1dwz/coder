@@ -74,6 +74,13 @@ pub struct Message {
     /// 天然保持「新检查点取代旧检查点」的相对位置。排序一律 `ORDER BY COALESCE(surface_seq, id)`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface_seq: Option<f64>,
+    /// 消息种类标记（NULL = 普通对话消息）。
+    ///
+    /// 目前只有 `"context"`：首轮注入的上下文段 user 消息（技能/规则/记忆/子代理/MCP 状态）。
+    /// 该标记使「本轮是否已注入上下文段」成为**结构化判据**（查 `kind='context'`），
+    /// 而不是对正文前缀做内容嗅探——用户粘贴同样前缀的文本不会造成误判。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub created_at: String,
 }
 
@@ -245,6 +252,7 @@ impl Db {
                 compacted_at TEXT,
                 surface_seq REAL,
                 images TEXT,
+                kind TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS compactions(
@@ -708,8 +716,39 @@ impl Db {
             compacted_at: None,
             surface_seq: None,
             images: images.map(String::from),
+            kind: None,
             created_at: ts,
         })
+    }
+
+    /// 幂等地插入一条「上下文段」消息（`kind='context'`）。
+    ///
+    /// 用于首轮把技能/规则/记忆/子代理/MCP 状态段落库；该标记使「是否已注入」成为
+    /// 结构化判据（[`Db::has_context_message`]），不依赖正文前缀嗅探。
+    pub fn insert_context_message(&self, session_id: &str, content: &str) -> anyhow::Result<Message> {
+        let mut m = self.insert_message(
+            session_id, "user", Some(content), None, None, None, None, None, None, None, None, None,
+        )?;
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE messages SET kind='context' WHERE id=?1",
+            rusqlite::params![m.id],
+        )?;
+        m.kind = Some("context".into());
+        Ok(m)
+    }
+
+    /// 会话内是否已存在上下文段消息（`kind='context'`）。
+    ///
+    /// 首轮注入判据：已存在 → 不再重复注入（重启/多轮/续跑均幂等）。
+    pub fn has_context_message(&self, session_id: &str) -> anyhow::Result<bool> {
+        let conn = self.lock()?;
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1 AND kind='context'",
+            [session_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     pub fn list_messages(&self, session_id: &str) -> anyhow::Result<Vec<Message>> {
@@ -717,7 +756,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
                     prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-                    superseded_by, compacted_at, surface_seq, images, created_at
+                    superseded_by, compacted_at, surface_seq, images, kind, created_at
              FROM messages WHERE session_id=?1 ORDER BY COALESCE(surface_seq, id) ASC, id ASC",
         )?;
         let rows = stmt.query_map([session_id], row_to_message)?;
@@ -745,7 +784,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
                     prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-                    superseded_by, compacted_at, surface_seq, images, created_at
+                    superseded_by, compacted_at, surface_seq, images, kind, created_at
              FROM messages WHERE session_id=?1 AND superseded_by IS NULL
              ORDER BY COALESCE(surface_seq, id) ASC, id ASC",
         )?;
@@ -948,7 +987,8 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         compacted_at: r.get(15)?,
         surface_seq: r.get(16)?,
         images: r.get(17)?,
-        created_at: r.get(18)?,
+        kind: r.get(18)?,
+        created_at: r.get(19)?,
     })
 }
 
@@ -1005,6 +1045,12 @@ fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
     if let Err(e) = conn.execute_batch("ALTER TABLE messages ADD COLUMN images TEXT;") {
         if !e.to_string().contains("duplicate column name") {
             return Err(anyhow::anyhow!("迁移 messages.images 失败: {e}"));
+        }
+    }
+    // 消息种类列（TEXT）：'context' = 首轮注入的上下文段；旧库补列（NULL = 普通消息）
+    if let Err(e) = conn.execute_batch("ALTER TABLE messages ADD COLUMN kind TEXT;") {
+        if !e.to_string().contains("duplicate column name") {
+            return Err(anyhow::anyhow!("迁移 messages.kind 失败: {e}"));
         }
     }
     conn.execute_batch(

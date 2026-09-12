@@ -82,35 +82,40 @@ curl http://127.0.0.1:7610/api/settings
 
 - **system 段**（`build_system`）：**逐字节稳定**、位于 KV cache 前缀最前端，任何字节变化都会击穿前缀复用。
   只含与请求无关的静态内容——**不含**工具清单、技能、项目规则、时间戳（工具由请求的 `tools` 字段原生传递）。
-- **上下文段**（`build_context`）：随工作区变化（可用技能 / 项目规则 / 子代理协作 / 记忆协议 / MCP 连接状态），
-  作为**首轮 user 消息**注入一次，之后进入历史自然复用；全部为空时返回空串（不发该消息）。
+- **上下文段**（`build_context`）：随工作区变化（可用技能 / 项目规则 / 子代理协作 / 工作区记忆 / MCP 连接状态），
+  作为**首轮 user 消息**注入一次（落库 `kind='context'`，注入判据即该结构化标记，不做正文前缀嗅探），
+  之后进入历史自然复用；全部为空时返回空串（不发该消息）。上下文段按优先级（High/Normal/Low）登记，
+  总字符超预算（`CONTEXT_BUDGET_CHARS`）时按 Low → Normal 顺序整段丢弃，并在末尾显式声明被省略的段名。
 
-system 段只含三段固定内容，顺序固定：
+system 段固定顺序：
 
 | 段 | 内容 | 来源 |
 | --- | --- | --- |
 | `## 身份与目标` | 你是谁、目标 | XML `<role>`（或被 `.coder/system.md` 覆盖） |
+| `## 自定义指令` | 项目/全局追加指令（可选） | `.coder/system_append.md` |
 | `## 运行环境` | 工作目录 / 操作系统 | 内置（动态但每会话稳定） |
-| `## 工具使用` | 工具调用与行为引导 | XML `<tools>` |
-
-完整 system 段顺序：`## 身份与目标` → `## 运行环境` → `## 工具使用`
-→ 追加系统段（`.coder/system_append.md` 的「## 自定义指令」等；空段自动跳过）。
+| `## 执行纪律` 等 | 行为规范分段 | XML `<section>`，顺序由 `SECTION_ORDER` 决定 |
 
 可编程覆盖（供以 coder 作内嵌助手的场景）：`with_identity`（身份正文）、
-`with_tools`（工具指导，传空列表整段省略）、
-`with_section`（追加系统段）、`with_context_section`（追加上下文段）。覆盖只改动对应段，不破坏分段顺序与逐字节稳定性。
+`with_section`（追加系统段）、`with_context_section`（追加上下文段）、
+`push_context_section_priority`（指定优先级的上下文段）。覆盖只改动对应段，不破坏分段顺序与逐字节稳定性。
 
 #### 1.4.1 内置系统指令（system-instruction.xml）
 
 system 段的固定文案统一收敛到**一个内置 XML**，编译期 `include_str!` 进 exe，是系统指令的**唯一来源**：
 
 - 文件：`crates/app/resources/system-instruction.xml`（改文案只改此文件，无需动 Rust 代码）。
-- 只含**两个部分**：
-  - `<role>`：**角色**（身份与目标，整段正文，保留换行）。
-  - `<tools>`：**内置工具指导**（工具使用与行为补充条款，逐行解析）。
+- 结构（**文案在 XML，顺序在 Rust**）：
+  - `<role>`：**身份与目标**（整段正文，保留换行）。**必需且非空**。
+  - `<section id="…" title="…">`：**行为规范分段**（逐行条款）。`id` 是闭集，渲染顺序由
+    `system_instruction::SECTION_ORDER` 唯一决定，XML 书写顺序不影响输出。
+    当前分段：`discipline`（执行纪律）/ `progress`（状态与进度）/ `safety`（安全边界）/ `output`（输出规范）。
 - 解析：`crates/app/src/system_instruction.rs`（手写极简解析器，不引第三方 XML 框架）。
-  契约：根 `<system-instruction version="1">`；顶层 `role` / `tools` 各最多一次。
-  未知元素/属性/版本不符/重复元素 → 解析失败（`builtin()` panic、单测拦截）。
+  契约：根 `<system-instruction version="2">`；`role` 必需非空；`section` 的 id/title 必填且 id 在闭集内、
+  同 id 至多一次；未知元素/属性/版本不符/重复元素/DOCTYPE/CDATA/处理指令 → 解析失败
+  （`builtin()` panic、单测拦截）；属性严格 `name="value"` 形态；条款有数量与长度上限。
+- **编写约束由单测机械校验**：一条一要点（禁分号）、每条含强制标记（必须/一律/仅限/只/先/直接/优先/最多/不）、
+  无不可判定措辞（黑名单见 `system_prompt.rs` 测试模块）、无反斜杠无日期、条款去重、数量与长度上限。
 - **无运行时外部覆盖**：不再读取项目级/全局 `system-instruction.xml`。
 
 **身份与追加段**（保留/新增的少量外部入口）：

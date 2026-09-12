@@ -11,6 +11,11 @@ use crate::db::Db;
 
 const DEFAULT_BODY_LIMIT: usize = 30 * 1024;
 
+/// 技能清单进上下文段的条数上限（防技能目录膨胀挤占预算；超出会在段内声明省略数）。
+pub const MAX_SKILLS_IN_PROMPT: usize = 40;
+/// 技能清单中单条描述的字符上限（超出截断补省略号）。
+pub const MAX_SKILL_DESC_CHARS: usize = 200;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Skill {
     pub name: String,

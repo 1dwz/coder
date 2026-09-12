@@ -19,6 +19,7 @@ use crate::context::{self, CompactionConfig};
 use crate::llm::{ChatMessage, ImagePart, LlmConfig, LlmError, StreamEvent, ToolSchema, TokenUsage};
 use crate::runs::RunSink;
 use crate::state::{AppState, SharedState};
+use crate::system_prompt::Priority;
 
 /// 主会话入口：允许派发子代理（allow_subagents = true）。
 /// 由 HTTP 提交（routes::chat）、autopilot runner、进程重启恢复统一调用；
@@ -233,21 +234,14 @@ async fn run_exec(
     let mut msg_ids: Vec<Option<i64>> = vec![None];
     // 上下文段（可用技能 / 项目规则 / 子代理协作）：作为**首轮 user 消息**注入并落库，
     // 之后进入历史自然复用，不再重复。空则不发。
-    // 判据：历史中已存在以上下文标记开头的 user 消息 → 已注入过，跳过（重启/多轮不重复）。
-    let ctx_mark = CONTEXT_MARK_PREFIX;
-    let already_injected = history.iter().any(|m| {
-        m.role == "user"
-            && m.content
-                .as_deref()
-                .map(|c| c.starts_with(ctx_mark))
-                .unwrap_or(false)
-    });
+    //
+    // 判据：历史中已存在 `kind='context'` 的消息 → 已注入过，跳过（重启/多轮不重复）。
+    // 用**结构化标记**而非正文前缀嗅探：用户粘贴 `⟦ctx⟧` 开头的文本不会被误判为已注入。
+    let already_injected = history.iter().any(|m| m.kind.as_deref() == Some(CONTEXT_KIND))
+        || state.db.has_context_message(session_id).unwrap_or(false);
     if !context_text.is_empty() && !already_injected {
-        let ctx_msg = format!("{ctx_mark}\n{context_text}");
-        let id = match state.db.insert_message(
-            session_id, "user", Some(&ctx_msg),
-            None, None, None, None, None, None, None, None, None,
-        ) {
+        let ctx_msg = format!("{CONTEXT_MARK_PREFIX}\n{context_text}");
+        let id = match state.db.insert_context_message(session_id, &ctx_msg) {
             Ok(m) => Some(m.id),
             Err(e) => {
                 tracing::warn!("上下文段落库失败（本轮仅内存生效）: {e:#}");
@@ -1482,9 +1476,35 @@ fn build_placeholders(ids: &[String]) -> Vec<ChatMessage> {
 
 const MAX_FILE_REF_BYTES: usize = 100 * 1024;
 
-/// 上下文段（首轮注入的 user 消息：技能 / 项目规则 / 子代理协作）的标记前缀。
-/// 仅作「是否已注入」的判据，不引入 DB schema 变更。
+/// 上下文段（首轮注入的 user 消息：技能 / 项目规则 / 子代理协作）的展示标记前缀。
+/// 仅用于界面/历史可读性；「是否已注入」的判据是 `messages.kind='context'`（见 [`CONTEXT_KIND`]），
+/// 不做正文前缀嗅探。
 const CONTEXT_MARK_PREFIX: &str = "⟦ctx⟧";
+
+/// `messages.kind` 的上下文段取值：首轮注入的上下文段 user 消息。
+const CONTEXT_KIND: &str = "context";
+
+/// `@文件` 引用注入的**总字节预算**（单文件上限见 [`MAX_FILE_REF_BYTES`]）。
+///
+/// 单条消息可引用多个文件，只有单文件上限时总量仍可撑爆该条 user 消息；
+/// 超预算的文件按引用顺序整体跳过，并在消息末尾显式说明被跳过的文件。
+const MAX_FILE_REF_TOTAL_BYTES: usize = 256 * 1024;
+
+/// MCP 连接状态段中单条 error 文本的字符上限（去换行后截断，防整段日志进上下文）。
+const MAX_MCP_ERROR_CHARS: usize = 200;
+
+/// MCP 连接状态段最多列出的 server 数（超出在段内声明省略数）。
+const MAX_MCP_STATUS_ROWS: usize = 20;
+
+/// 按字符数截断（超长补省略号）；用于把外部错误串压进上下文段。
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
 
 /// `mcp_reconnect` 工具的实现：重连指定（或全部）MCP server，返回结构化结果。
 /// `server="*"` 时依次重连 `mcp.json` 中全部已配置 server。
@@ -1543,7 +1563,9 @@ fn augment_user_content(state: &AppState, cwd: &str, content: &str) -> String {
         }
     }
 
-    // @文件：空格分隔 token，@开头视为工作目录相对路径
+    // @文件：空格分隔 token，@开头视为工作目录相对路径。
+    // **总字节预算**：单文件上限之外再设总量上限，超预算的引用整体跳过并显式说明
+    // （单文件上限只管单条，多个 @引用 叠加仍可撑爆该条 user 消息）。
     let mut refs: Vec<String> = Vec::new();
     for tok in rest.split_whitespace() {
         if let Some(p) = tok.strip_prefix('@') {
@@ -1553,8 +1575,24 @@ fn augment_user_content(state: &AppState, cwd: &str, content: &str) -> String {
             }
         }
     }
+    let mut ref_bytes = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
     for p in &refs {
-        extra.push_str(&format!("\n\n[引用文件 {p}]\n{}", read_file_ref(cwd, p)));
+        let body = read_file_ref(cwd, p);
+        let cost = body.len();
+        if ref_bytes + cost > MAX_FILE_REF_TOTAL_BYTES {
+            skipped.push(p.clone());
+            continue;
+        }
+        ref_bytes += cost;
+        extra.push_str(&format!("\n\n[引用文件 {p}]\n{body}"));
+    }
+    if !skipped.is_empty() {
+        extra.push_str(&format!(
+            "\n\n[提示] 以下 @引用 因超出单条消息引用总预算（{} 字节）未注入，需要时请用 read_file 按需读取：{}",
+            MAX_FILE_REF_TOTAL_BYTES,
+            skipped.join("、")
+        ));
     }
 
     let mut out = rest.trim().to_string();
@@ -1652,7 +1690,7 @@ fn mcp_reconnect_tool_def() -> ToolSchema {
 /// 结构化提示词：SystemPromptBuilder 分两层组装。
 ///
 /// 返回 `(system, context)`：
-/// - `system`：system 消息（身份 / 环境 / 工具使用），逐字节稳定。
+/// - `system`：system 消息（身份 / 环境 / 行为规范分段），逐字节稳定。
 ///   固定文案来自**内置 `system-instruction.xml`**（唯一来源，见 `system_instruction`）。
 ///   身份段可被 `.coder/system.md`（优先）或 `<数据目录>/system.md`（兜底）覆盖
 ///   （见 `identity::load`）；追加指令来自 `.coder/system_append.md`（兜底全局）。
@@ -1682,16 +1720,20 @@ pub async fn build_system_prompt(
     }
 
     let builder = if allow_subagents && crate::subagent::has_runner() {
-        // 子代理协作准则 + 可用子代理类型清单（仅元数据）
+        // 子代理协作准则 + 可用子代理类型清单（仅元数据）；核心协作机制 → High（不因预算丢弃）
         let catalog = crate::agents::render_catalog(&crate::agents::collect(cwd));
         let body = format!("{SUBAGENT_PROMPT_SECTION}\n\n{catalog}");
-        builder.with_context_section("子代理协作", &body)
+        let mut b = builder;
+        b.push_context_section_priority("子代理协作", &body, Priority::High);
+        b
     } else {
         builder
     };
-    // 项目规则：AGENTS.md + .coder/rules/ 自动载入（→ 上下文段，随工作区变化，不进 system）
+    // 项目规则：AGENTS.md + .coder/rules/ 自动载入（→ 上下文段，随工作区变化，不进 system）。
+    // 规则是工作区硬约束 → High（不因预算丢弃）。
     let rules = crate::rules::collect(cwd);
-    let mut builder = builder.with_context_section("项目规则", &crate::rules::render(&rules));
+    let mut builder = builder;
+    builder.push_context_section_priority("项目规则", &crate::rules::render(&rules), Priority::High);
 
     // 工作区记忆索引（L7）：`.coder/memory/*.md|*.txt` 文件名 + 最后修改时间。
     // 只列清单不注入正文——内容可能很大（facts.md 达 ~100KB），模型按需 read_file。
@@ -1708,7 +1750,8 @@ pub async fn build_system_prompt(
     let mcp_status = state.mcp.status().await;
     if !mcp_status.is_empty() {
         let mut lines: Vec<String> = Vec::new();
-        for s in &mcp_status {
+        let shown = mcp_status.len().min(MAX_MCP_STATUS_ROWS);
+        for s in mcp_status.iter().take(shown) {
             let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("?");
             let status = s.get("status").and_then(|v| v.as_str()).unwrap_or("?");
             let lifecycle = s.get("lifecycle").and_then(|v| v.as_str()).unwrap_or("eager");
@@ -1721,23 +1764,26 @@ pub async fn build_system_prompt(
                 "connected" => lines.push(format!("- {name}（{lifecycle}）：已连接，{tools_n} 个工具")),
                 "failed" => {
                     let err = s.get("error").and_then(|v| v.as_str()).unwrap_or("");
+                    // 错误串可能带换行/超长堆栈：压成一行并截断，避免污染上下文段
+                    let err = truncate_chars(&err.split_whitespace().collect::<Vec<_>>().join(" "), MAX_MCP_ERROR_CHARS);
                     lines.push(format!("- {name}（{lifecycle}）：连接失败——{err}"));
                 }
                 other => lines.push(format!("- {name}（{lifecycle}）：{other}（未连接）")),
             }
+        }
+        if mcp_status.len() > shown {
+            lines.push(format!("- （共 {} 个 server，此处仅列前 {shown} 个）", mcp_status.len()));
         }
         let any_down = mcp_status.iter().any(|s| {
             !matches!(s.get("status").and_then(|v| v.as_str()), Some("connected"))
         });
         if any_down {
             let body = format!(
-                "以下外部 MCP server 的状态（工具清单已不在系统提示中，仅通过请求的 tools 字段传递）：\n{}\n\n\
-                 若你需要某 server 的工具但它未在可用工具列表中出现，说明该 server 未连接；\
-                 可调用 `mcp_reconnect(server=\"<名称>\")` 主动重连（开发/调试 MCP server 时，\
-                 改完代码也可用它在会话中途重新加载工具），或告知用户。",
+                "以下外部 MCP server 未连接（工具清单仅通过请求的 tools 字段传递）：\n{}\n\n\
+                 若你需要某 server 的工具但它未出现在可用工具列表中，可用 `mcp_reconnect` 主动重连。",
                 lines.join("\n")
             );
-            builder = builder.with_context_section("MCP 连接状态", &body);
+            builder.push_context_section_priority("MCP 连接状态", &body, Priority::Low);
         }
     }
 
@@ -2197,6 +2243,40 @@ mod tests {
             id_pos < app_pos && app_pos < env_pos,
             "自定义指令段应紧跟角色段之后、环境段之前"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 上下文段注入判据为**结构化标记** `kind='context'`，不是正文前缀嗅探。
+    ///
+    /// 旧实现用 `content.starts_with("⟦ctx⟧")` 判断是否已注入：用户粘贴同样前缀的文本
+    /// 会被误判成「已注入」→ 整个上下文段（技能/规则/子代理）被静默跳过。
+    #[tokio::test]
+    async fn 上下文注入判据用kind而非正文前缀() {
+        let dir = std::env::temp_dir().join(format!("coder-agent-ctxkind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            http: crate::llm::build_client(),
+        });
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let sid = session.id.clone();
+
+        // 用户粘贴了与标记同前缀的普通消息（kind=NULL）→ 不得被当作「已注入」
+        db.insert_message(&sid, "user", Some(&format!("{CONTEXT_MARK_PREFIX}这是我粘贴的文本")), None, None, None, None, None, None, None, None, None).unwrap();
+        assert!(!db.has_context_message(&sid).unwrap(), "普通消息不应被计为已注入上下文");
+
+        // 真正注入上下文段后标记为 context
+        db.insert_context_message(&sid, &format!("{CONTEXT_MARK_PREFIX}\nctx body")).unwrap();
+        assert!(db.has_context_message(&sid).unwrap(), "注入后应按 kind 判为已注入");
+        let hist = db.load_history(&sid).unwrap();
+        let ctx_msg = hist.iter().find(|m| m.kind.as_deref() == Some(CONTEXT_KIND)).expect("历史应带回 kind");
+        assert!(ctx_msg.content.as_deref().unwrap_or("").contains("ctx body"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

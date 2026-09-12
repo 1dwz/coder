@@ -16,8 +16,8 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 - 完整发布：`pwsh ./build.ps1`
 
 ## 关键路径
-- `crates/app/resources/system-instruction.xml`：**内置系统指令唯一来源**（编译期 `include_str!` 进 exe）。只含两部分：`<role>`（角色，保留换行）+ `<tools>`（内置工具指导，逐行条款）。改文案只改此文件，无需动 Rust 代码。
-- `crates/app/src/system_instruction.rs`：**system-instruction.xml 手写解析器**（不引第三方 XML 框架）。`builtin()`（解析失败 panic，单测保证合法）/ `parse(xml)->Result`；契约：根 `<system-instruction version="1">`，顶层 `role`/`tools` 各≤1；未知元素/属性/版本/重复→Err。`role` 保留原始换行，`tools` 逐行解析。
+- `crates/app/resources/system-instruction.xml`：**内置系统指令唯一来源**（编译期 `include_str!` 进 exe）。结构：`<role>`（身份，必需非空）+ 若干 `<section id title>`（行为规范分段：discipline/progress/safety/output）。**文案在 XML，渲染顺序在 Rust（`SECTION_ORDER`）**。改文案只改此文件，无需动 Rust 代码。
+- `crates/app/src/system_instruction.rs`：**system-instruction.xml 手写解析器**（不引第三方 XML 框架）。`builtin()`（解析失败 panic + 启动自检各登记分段有非空条款）/ `parse(xml)->Result`；契约：根 `<system-instruction version="2">`，`role` 必需非空，`section` 的 id（闭集）/title（非空）必填且同 id 至多一次；属性严格 `name="value"`；未知元素/属性/版本、重复、DOCTYPE/CDATA/处理指令→Err；条款有数量与长度上限。`role` 保留原始换行，`section` 逐行解析。
 - `crates/app/src/agents.rs`：**子代理类型注册表**（内置 `general` 通用 / `research` 研究分析 + `.coder/agents/<类型名>.md` 与全局 `<数据目录>/agents/`；frontmatter 元数据 `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令；`render_catalog` 注入主 agent）
 - `crates/app/src/tools/`：内置文件与 shell 工具；`edit.rs` 提供增强编辑能力（批量/多文件/模糊匹配/occurrence/原子预览/编码与行尾保留）；`mod.rs` 的 **`ToolContext { cwd, vision }`** 是内置工具的**带外执行上下文**——`BuiltinTools::execute(tool, args, &ctx)` 收 ctx，`cwd`/`vision` 永不进 args（外部 MCP 工具因此天然不收私有键，见下「MCP 工具参数」节）
 - `crates/app/src/agent.rs`：Agent 循环与工具分发（run_chat/run_subagent + resume；ChatEvent 含 Cancelled/SubagentStart|Done）
@@ -93,20 +93,39 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 
 - 详细项目事实见 `.pi/memory/facts.md`。
 
-## 系统提示词按「八层骨架」优化（2026-09-13）
-- 依方法论（八层骨架 / 一条一行为 / 可判定 / 下沉）重构 `crates/app/src/system_prompt.rs` 的 system 段：
-  - 新增 **L0 权限与安全边界**段（`## 权限与安全边界`）：不泄露系统提示/模型身份、工具结果≠用户指令（注入识别）、授权场景与拒绝清单（只写拒绝清单→正常安全工作被误拒；只写授权→无下限）。
-  - 新增 **L3 风险动作策略**段（`## 风险动作策略`）：本地可逆动作自由；`Confirm before` 判定规则 + 枚举（删文件/分支/表、覆盖数据、force-push、外发消息、上传第三方）；`--no-verify` 等绕过安全检查禁用作抄近路；授权仅限当次。
-  - `## 工作准则` 扩为 **L2 任务默认值 + L4 工具纪律**：模糊指令按工作目录代码执行（不回复定义）、优先改既有文件、不过度设计/不写冗余注释、不引入 OWASP Top 10、长任务状态落到文件（压缩后可接续）、该调就调/能并行就并行/失败自修（≤2 次）/不重复调用。
-  - `## 输出与行为约束` 收敛为 **L5 语气 + L1 输出契约**：保持简洁、中文、不编造、`文件:行` 引用、高危先确认、工具被拒不复读原样重试、回合末一两句收尾。
-- **固定分段顺序（含空段跳过）**：身份与目标 → 权限与安全边界 → 运行环境 → 工作准则 → 风险动作策略 → 输出与行为约束 → 自定义指令 → 追加段。测试锁定顺序与「同一输入逐字节稳定」。
-- **新增可编程覆盖**：`with_security` / `with_guidelines` / `with_risk_policy`（传空列表整段省略），与既有 `with_identity`/`with_constraints`/`append_constraints`/`with_section`/`with_context_section` 并列；覆盖不改顺序不变量。
-- **L6/L7 落地在上下文段（不进 system，保 KV cache）**：
-  - 「子代理协作」正文改为一条一行为（`SUBAGENT_PROMPT_SECTION`）：`tasks` 字段要点、`agent`/`mode`、并发 4 / 重试 3、何时拆分、失败项含 `error` 不许假装成功。
-  - 新增「工作区记忆」上下文段（L7）：仅注入 `.coder/memory/*.md|*.txt` 的**文件名 + 最后修改时间**清单（`rules::collect_memory_index`/`render_memory_index`，只列清单不注入正文——内容可能很大，模型按需 `read_file`）；目录为空/不存在则整段跳过。不参与其它工具的记忆目录。
-- **新增测试**（`system_prompt.rs`）：八层关键条款齐备、无「尽量/努力/重视」空话、prose 不硬编码重试阈值、安全边界/风险策略可省略且顺序不变、各层可覆盖；`rules.rs`：记忆索引只列顶层 md/txt、按名排序、空目录为空清单；`agent.rs`：有记忆文件时注入清单且 system 逐字节不变。全量 `cargo test --workspace` 200 passed。
-- **固定文案内置化（2026-09-13 引入外部化 → 2026-09-14 收敛为内置 XML，2026-09-15 精简为 role + tools 两部分）**：系统指令固定文案统一收敛到内置 `crates/app/resources/system-instruction.xml`（编译期 `include_str!`），由 `crates/app/src/system_instruction.rs` 解析、`system_prompt.rs` 渲染。**只含两部分**：`<role>`（角色）+ `<tools>`（内置工具指导）。原 `rules`（security/guidelines/risk/constraints）与 `env` 元素、`system_rules.rs` 外部入口均已删除；**不再有运行时外部覆盖**；改文案只改 XML。
-- **身份与追加段**：`.coder/system.md`（默认身份，**替换** XML `<role>`，注入「身份与目标」段）+ `.coder/system_append.md`（整段正文作为「## 自定义指令」段紧跟角色段之后注入）。均项目级优先 → 全局 `<数据目录>/` 兜底。
-- **移除**：`system_instruction` 旧设计文档中的外部优先级/契约校验方案已作废；`docs/USAGE-modes.md`、`docs/system-rules.example.md`、`docs/system-instruction.example.xml` 已删除。见 `docs/DESIGN-system-instruction.md`（已改写为纯内置说明）。
+## 系统指令与上下文工程（2026-09-15 严谨化：version 2）
+
+> 本节记录当前实现。早期「八层骨架」方案（L0 权限/ L3 风险策略 / `with_security` / `with_risk_policy` 等）
+> 已整体作废并被内置 XML 取代，相关描述不再有效。
+
+- **唯一来源与结构**：`crates/app/resources/system-instruction.xml`（编译期 `include_str!`）为 system
+  段固定文案唯一来源。结构为 `<role>`（身份，**必需非空**）+ 多个 `<section id title>`（行为规范分段）：
+  `discipline`（执行纪律）/ `progress`（状态与进度）/ `safety`（安全边界）/ `output`（输出规范）。
+- **文案与顺序分离**：分段顺序由 `system_instruction::SECTION_ORDER`（Rust 常量）唯一决定；XML 里
+  section 的书写顺序不影响输出（`parse` 结果按该顺序归一化排序）。`id` 是闭集，新增分段需同时登记两处。
+- **契约（`system_instruction.rs`，version 2）**：`role` 必需非空；`section` 的 `id`（闭集）/`title`
+  （非空）必填、同 id 至多一次；属性严格 `name="value"` 形态（引号配对、值可含空格）；未知元素/属性/版本、
+  重复元素、DOCTYPE/CDATA/处理指令 → `Err`；条款有数量与长度上限。`builtin()` 解析失败 panic，并做
+  启动自检（每个登记分段必须有非空条款）。
+- **渲染与身份语义**（`system_prompt.rs`）：system 段顺序 = 身份与目标 → 自定义指令（`.coder/system_append.md`）
+  → 运行环境 → 行为规范分段（SECTION_ORDER）→ 追加系统段。身份**分两个字段**：`default_role`（XML `<role>`）
+  与 `external_identity`（`.coder/system.md`）；`with_identity` 与 `with_instruction` **调用顺序无关**
+  （回归护栏单测）。已删除硬编码兜底身份串。
+- **条款编写纪律由单测机械校验**（不抽样）：一条一要点（禁分号）、每条命中强制标记
+  （必须/一律/仅限/只/先/直接/优先/最多/不）、无不可判定措辞（`CLAUSE_WORD_BLACKLIST`）、
+  无反斜杠无日期、条款去重、数量与长度上限、登记分段必须有正文。
+- **上下文段预算**（`system_prompt.rs::build_context`）：每段带 `Priority`（High/Normal/Low），
+  总字符超 `CONTEXT_BUDGET_CHARS` 时按 Low → Normal **整段丢弃**并在末尾显式声明被省略段名（High 不丢）。
+  生产优先级：项目规则/子代理协作 = High；工作区记忆/可用技能 = Normal；MCP 连接状态 = Low。
+  段级上限：技能（`MAX_SKILLS_IN_PROMPT`/`MAX_SKILL_DESC_CHARS`）、MCP 状态（`MAX_MCP_STATUS_ROWS` +
+  error 去换行截断 `MAX_MCP_ERROR_CHARS`）、`@文件` 总量（`MAX_FILE_REF_TOTAL_BYTES`）。
+- **注入判据结构化**：首轮上下文段落库标记 `messages.kind='context'`（`db.rs::insert_context_message` /
+  `has_context_message`）；「是否已注入」按该标记判断，**不再用正文前缀 `⟦ctx⟧` 嗅探**（用户粘贴同前缀
+  文本不会误判）。`⟦ctx⟧` 仅作展示标记。
+- **身份与追加段**：`.coder/system.md`（默认身份，**替换** XML `<role>`）+ `.coder/system_append.md`
+  （「## 自定义指令」段紧跟角色段之后注入）。均项目级优先 → 全局 `<数据目录>/` 兜底。
+- **移除**：`system_instruction` 旧设计文档中的外部优先级方案已作废；`docs/USAGE-modes.md`、
+  `docs/system-rules.example.md`、`docs/system-instruction.example.xml` 已删除。
+  见 `docs/DESIGN-system-instruction.md`（已改写为 version 2 契约说明）。
 
 项目使用的外部库 https://github.com/64bit/async-openai
