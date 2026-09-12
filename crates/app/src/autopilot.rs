@@ -830,6 +830,7 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&data)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&data, crate::llm::build_client())),
             http: crate::llm::build_client(),
         });
         let ts = now();

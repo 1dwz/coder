@@ -3,6 +3,15 @@
 ## 概览
 Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 工具已直接编译进 `crates/app`，不再运行外部插件进程；应用 memory 功能已删除。
 
+## 工具插件系统（2026-09-15 新增，纯 HTTP）
+- **插件客户端**（`crates/app/src/plugins.rs`）：coder 作为 HTTP client 连接外部**插件服务器**（任意语言，只要符合三端点 REST 契约），工具以全名 `<plugin>__<tool>` 注入 agent 循环，与内置工具、MCP 工具**并列消费**同一套工具调用流程。配置 `data/plugins.json`：`{ "plugins": [ { "name", "url", "vars?", "enabled?" } ] }`（`vars` 通用键值，如认证 token，**不进日志**）。
+- **协议（插件必须实现）**：`GET <url>/manifest`（返回身份 + `instructions` + `tools`）/ `POST <url>/tools/<tool>/invoke`（body 即参数）。`200` + 文本（或 `{"content":"..."}`）为结果；非 2xx 文本作错误消息。
+- **coder 主动发送的上下文（Header，每次请求都带，模型不构造）**：`X-Coder-Session-Id`、`X-Coder-Cwd`、`X-Coder-Var-<key>`（配置 vars）。`plugins.rs::apply_context_headers` 统一装配连接（manifest）与调用两条路径。
+- **指令分层**：`manifest.instructions`（插件级一份，描述「怎么做」）→ 注入 system prompt 的**「工具插件」上下文段**（`Priority::Low`，超预算整段丢弃，单插件限 2000 字符）；每个工具的 `description`（描述「做什么」）→ 随 `tools` 字段的 function schema 下发。两者分离。
+- **容错**：任一插件连接失败只标 `Failed`（记录原因），不阻塞启动、不影响其它插件；`ensure_all_connected` 每任务重试；连接任务 panic/取消由 `fail_stuck_connecting` 兜底收敛（不残留 `connecting`）。
+- **管理 API**：`/api/plugins/servers`（状态+工具，**只回 vars 键名不回值**）、`/api/plugins/servers/:name/reconnect|stop|enabled`；`/api/tools` 的 `plugin_tools` 字段。
+- **E2E 实测**：mock Python 插件 + mock LLM 网关，真实 HTTP 跑通 `manifest → 注入 → 模型调用 mock__whoami → 结果回填 → 最终答复`；mock 插件侧日志确认收到 session_id/cwd/token 三个 Header，模型 args 为空（未构造这两个参数）。单测 `plugins::tests::端到端_连接manifest与调用并主动发送上下文头` 覆盖同一路径。
+
 ## MCP 集成（2026-09-10 新增）
 - **MCP 客户端**（`crates/app/src/mcp.rs`）：coder 作为 MCP client 连接外部 server（stdio 子进程 / streamable HTTP），工具以全名 `<server>__<tool>` 注入 agent 循环。配置 `data/mcp.json`（格式兼容 pi/Claude Desktop 的 mcp.json：command/args/env 或 url/headers、enabled、lifecycle eager|lazy、requestTimeoutMs）。
 - 生命周期：eager 启动连接 / lazy 首次任务连接；任一失败标记 Failed 不阻塞启动，`ensure_all_connected` 每任务重试。**握手双策略**：Auto 失败 → 重建 transport 二级回退纯 Initialize（github server 必需）。
@@ -23,6 +32,7 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 - `crates/app/src/agent.rs`：Agent 循环与工具分发（run_chat/run_subagent + resume；ChatEvent 含 Cancelled/SubagentStart|Done）
 - `crates/app/src/llm.rs`：**自研 OpenAI chat/completions 客户端**（reqwest + 手写 SSE，无第三方 SDK）。`StreamEvent` 含 `Delta`（正文）/`Reasoning`（思考，`delta.reasoning_content`）/`ToolCallDelta`/`FinishReason`/`Usage`/`Done`；`chat_with_retry`/`chat_stream_with_retry`/`fold_stream_into` 为对外契约。思考块经 agent 发 `block_type:"reasoning"`（懒创建，正文首字/流结束收尾），前端 `ReasoningBlock` 渲染为「思考中 Ns」（流式中只计时不逐字）→「已思考 Ns」（可展开）。
 - `crates/app/src/mcp.rs`：MCP 客户端管理器（连接/工具拉取/调用转发/状态/启停，工具全名 `<server>__<tool>`）
+- `crates/app/src/plugins.rs`：**HTTP 工具插件管理器**（三端点 REST 契约；`<plugin>__<tool>`；Header 主动发 session/cwd/vars；`manifest.instructions` → system prompt「工具插件」段）
 - `crates/app/src/title.rs`：**会话标题自动生成**（首轮用户消息后用一次非流式 LLM 调用概括为 ≤24 字标题，写回 `sessions.title`；仅当标题仍是工作目录 basename 时才生成，不覆盖已改；独立构造 messages/无 tools/不落消息，不污染上下文；失败仅 warn）
 - `crates/app/src/subagent.rs`：子代理执行器（SubagentRunner + subagent_runs 表；SubagentEvent::Start 带 session_id，前端订阅子 run 渲染工具调用窗口）
 - `crates/app/src/runs.rs`：任务持久化核心（RunManager 活跃注册表 + RunSink 事件出口：先写 run_events 落库拿 seq → 注入 seq 回写 → 广播）
@@ -37,7 +47,7 @@ Rust/Axum 后端 + React/Vite 前端的本地 AI 编程工具。文件与 shell 
 ## 约定
 - 会话 cwd 是文件和命令工具的执行隔离目录。
 - **任务模型**：任务是一等公民（runs 表 + run_events 事件日志）；`POST /api/chat` 创建 run 立即返回 202（同 session 活跃 run 返回 409），后台任务执行；前端用 EventSource 订阅 `/api/runs/:id/events`（DB 重放 + 内存广播，event id=seq，Last-Event-ID 断点续传）；取消走 `POST /api/runs/:id/cancel`（协作式，工具跑完边界停止）。F5/切会话/断网不影响任务；**服务器重启自动续跑**（recover_runs 重建上下文）。
-- `/api/tools` 返回内置工具 + MCP 外部工具清单（mcp_tools 字段）。
+- `/api/tools` 返回内置工具 + MCP 外部工具清单（mcp_tools 字段）+ 插件工具清单（plugin_tools 字段）。
 - **子代理执行窗口**：主 run 事件 `subagent_start`（带子会话 session_id）→ 前端轮询该子会话 active-run 拿子 run id → EventSource 订阅其 tool_start/tool_result 渲染到右侧滚动面板；回合结束/切会话清理。
 - **网页文件夹选择器**：`GET /api/dirs?path=`（空 path → 文档目录；响应含 base/drives/bookmarks；跳隐藏与 node_modules/target 等大目录），替换系统目录对话框；书签增删走 `POST /api/bookmarks`、`POST /api/bookmarks/remove`（存 settings 表 ws_bookmarks，逻辑在 `crates/app/src/folders.rs`）。
 ## 上下文压缩（2026-09-10）

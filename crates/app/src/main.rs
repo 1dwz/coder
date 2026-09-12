@@ -21,6 +21,7 @@ mod llm;
 mod mcp;
 mod paths;
 mod pins;
+mod plugins;
 mod rules;
 mod routes;
 mod runs;
@@ -113,11 +114,21 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
         "MCP 客户端就绪"
     );
 
+    // HTTP 插件客户端：加载 plugins.json 并连接 eager 插件（失败仅标记，不阻塞启动）
+    let plugins = Arc::new(crate::plugins::PluginManager::load(&data_dir, http.clone()));
+    plugins.connect_eager().await;
+    tracing::info!(
+        path = %plugins.config_path().display(),
+        plugins = plugins.status().await.len(),
+        "插件客户端就绪"
+    );
+
     let state: SharedState = Arc::new(AppState {
         db: db.clone(),
         runs: Arc::new(runs::RunManager::new(db)),
         tools,
         mcp,
+        plugins,
         http,
     });
 

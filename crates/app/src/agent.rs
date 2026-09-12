@@ -160,6 +160,8 @@ async fn run_exec(
 
     // MCP：任务开始时确保 lazy / 此前失败的 server 已连接（本轮才能注入其工具）
     state.mcp.ensure_all_connected().await;
+    // 插件：任务开始时重试未连接的插件（连接失败不阻塞本轮，只是该插件工具缺席）
+    state.plugins.ensure_all_connected().await;
 
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(&state).await;
@@ -170,6 +172,7 @@ async fn run_exec(
             .into_iter()
             .map(|t| t.name)
             .chain(state.mcp.tool_names().await)
+            .chain(state.plugins.tool_names().await)
             .collect();
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
@@ -182,6 +185,8 @@ async fn run_exec(
     let mut tools = state.tools.all_defs();
     // MCP 外部工具（全名 `<server>__<tool>`），与内置工具一起注入本轮 schemas
     tools.append(&mut state.mcp.tool_defs().await);
+    // HTTP 插件工具（全名 `<plugin>__<tool>`），同样并入本轮 schemas
+    tools.append(&mut state.plugins.tool_defs().await);
     let mut schemas: Vec<ToolSchema> = tools
         .iter()
         .map(|td| ToolSchema {
@@ -562,8 +567,19 @@ async fn run_exec(
                             match state.mcp.call_by_full_name(&tool_name, &args).await {
                                 Some(v) => Ok(v),
                                 None => {
-                                    let resolved = normalize_fs_tool_name(&tool_name);
-                                    Ok(state.tools.execute(&resolved, args, &tool_ctx).await)
+                                    // 插件工具（全名 `<plugin>__<tool>`）：session_id / cwd
+                                    // 由 dispatcher 经请求头主动发送，模型不构造这两个参数。
+                                    match state
+                                        .plugins
+                                        .call_by_full_name(&tool_name, &args, session_id, &cwd)
+                                        .await
+                                    {
+                                        Some(v) => Ok(v),
+                                        None => {
+                                            let resolved = normalize_fs_tool_name(&tool_name);
+                                            Ok(state.tools.execute(&resolved, args, &tool_ctx).await)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1496,6 +1512,9 @@ const MAX_MCP_ERROR_CHARS: usize = 200;
 /// MCP 连接状态段最多列出的 server 数（超出在段内声明省略数）。
 const MAX_MCP_STATUS_ROWS: usize = 20;
 
+/// 「工具插件」段中单个插件指令片段的字符上限（去换行后截断，防单插件撑爆该段）。
+const MAX_PLUGIN_INSTRUCTION_CHARS: usize = 2000;
+
 /// 按字符数截断（超长补省略号）；用于把外部错误串压进上下文段。
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -1785,6 +1804,32 @@ pub async fn build_system_prompt(
             );
             builder.push_context_section_priority("MCP 连接状态", &body, Priority::Low);
         }
+    }
+
+    // 插件指令片段：**注入 system prompt 的「工具插件」段**（描述「该怎么做」）。
+    // 与工具的 description（描述「做什么」，随 tools 字段下发）分开：
+    // 插件级一份 instructions 是行为规范，工具级 description 是能力说明。
+    // 与 MCP 连接状态同样按 Low 处理（超预算整段丢弃，不挤占其它段）。
+    let plugin_instructions = state.plugins.instruction_snippets().await;
+    if !plugin_instructions.is_empty() {
+        let mut lines: Vec<String> = Vec::new();
+        for (name, text) in &plugin_instructions {
+            let text = truncate_chars(
+                &text.split_whitespace().collect::<Vec<_>>().join(" "),
+                MAX_PLUGIN_INSTRUCTION_CHARS,
+            );
+            lines.push(format!("- {name}：{text}"));
+        }
+        lines.push(
+            "上述指令来自工具插件（其工具名前缀为 `<插件名>__<工具名>`），描述如何使用这些工具；\
+             具体某个工具做什么见该工具的 description。"
+                .to_string(),
+        );
+        builder.push_context_section_priority(
+            "工具插件",
+            &lines.join("\n"),
+            Priority::Low,
+        );
     }
 
     (builder.build_system(), builder.build_context())
@@ -2185,6 +2230,7 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&dir, crate::llm::build_client())),
             http: crate::llm::build_client(),
         });
         let cwd = dir.to_string_lossy().to_string();
@@ -2221,6 +2267,7 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&dir, crate::llm::build_client())),
             http: crate::llm::build_client(),
         });
         let cwd = dir.to_string_lossy().to_string();
@@ -2262,6 +2309,7 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&dir, crate::llm::build_client())),
             http: crate::llm::build_client(),
         });
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
@@ -2296,6 +2344,7 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&dir, crate::llm::build_client())),
             http: crate::llm::build_client(),
         });
         let session = db.create_session(&dir.to_string_lossy()).unwrap();

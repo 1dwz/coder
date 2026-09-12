@@ -1,0 +1,959 @@
+//! 工具插件系统（HTTP 插件，仅客户端方向）：coder 通过 HTTP 连接外部**插件服务器**，
+//! 把插件暴露的工具注入 agent 循环（工具全名 `<plugin>__<tool>`），调用转发到对应插件。
+//!
+//! 与 MCP 的关系：**独立子系统**。MCP 走 JSON-RPC 双工（rmcp），插件走**纯 REST 三端点**——
+//! 任何语言只要能写 HTTP 即可实现插件，无需 JSON-RPC/SSE 协议栈。
+//!
+//! 配置：`<CODER_DATA_DIR>/plugins.json`（默认 `data/plugins.json`）：
+//! ```json
+//! { "plugins": [ { "name": "github", "url": "http://127.0.0.1:1234",
+//!                  "vars": { "token": "ghp_xxx" } } ] }
+//! ```
+//! 每个插件字段：`name`（工具名前缀，必填）、`url`（插件根地址，必填）、
+//! `vars`（可选；通用键值 → 请求头 `X-Coder-Var-<key>`，如 `token` → `X-Coder-Var-token`）、
+//! `enabled`（默认 true）。
+//!
+//! 协议（插件必须实现）：
+//! - `GET  <url>/manifest` → 插件身份 + 系统指令片段 + 工具清单：
+//!   `{ "name": "...", "version": "...", "instructions": "...",
+//!      "tools": [ { "name": "...", "description": "...", "parameters": {JSON Schema} } ] }`
+//! - `POST <url>/tools/<tool>/invoke` → body 即工具参数对象；`200` + 响应体（纯文本，或
+//!   `{"content":"..."}`）为工具结果；非 2xx 时响应体作为错误消息回给模型。
+//!
+//! **coder 主动发送的上下文**（每次请求都带，模型不构造这两个参数）：
+//! - `X-Coder-Session-Id`：当前会话 id
+//! - `X-Coder-Cwd`：会话工作目录（原样，Windows 下为反斜杠路径）
+//! - `X-Coder-Var-<key>`：配置中的变量（如认证 token）
+//!
+//! 容错：任一插件连接失败只把该插件标记为 Failed（记录原因），不阻塞 coder 启动，
+//! 也不影响其它插件与内置工具；每次任务开始（`ensure_all_connected`）会对未连接的插件重试。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+/// 工具全名分隔符：`<plugin>__<tool>`（与 MCP 同名规则，模型一眼可辨来源）。
+pub const TOOL_SEPARATOR: &str = "__";
+
+/// 连接超时（秒）：`GET /manifest` 卡死时兜底退出，避免拖垮启动/任务。
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// 工具调用超时（秒）：对齐内置 run_command 的默认上限。
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// 工具结果字符上限：插件返回超大响应时不撑爆上下文（超出截断并声明）。
+const MAX_RESULT_CHARS: usize = 100_000;
+
+/// 会话上下文请求头名（每次请求都发；由 coder 主动注入，模型不构造）。
+const HEADER_SESSION_ID: &str = "X-Coder-Session-Id";
+const HEADER_CWD: &str = "X-Coder-Cwd";
+/// 变量请求头前缀：配置 `vars` 里的 `key` → `X-Coder-Var-<key>`。
+const HEADER_VAR_PREFIX: &str = "X-Coder-Var-";
+
+// ---------------------------------------------------------------------------
+// 配置
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginConfigFile {
+    #[serde(default)]
+    plugins: Vec<PluginConfig>,
+}
+
+/// 单个插件配置：只保留 `name` / `url` / `vars`（+ 启停开关）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginConfig {
+    /// 插件名（工具名前缀，`<name>__<tool>`；不得为空、不得含分隔符）
+    pub name: String,
+    /// 插件根地址（如 `http://127.0.0.1:1234`，不带头斜杠亦可）
+    pub url: String,
+    /// 变量（如认证 token）：`key` → 请求头 `X-Coder-Var-<key>`。**不进日志**。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub vars: HashMap<String, String>,
+    /// 是否启用（默认 true；false 的插件不连接也不暴露工具）
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+// ---------------------------------------------------------------------------
+// manifest（插件返回的工具清单）
+// ---------------------------------------------------------------------------
+
+/// `GET /manifest` 的响应体。
+#[derive(Debug, Clone, Deserialize)]
+pub struct Manifest {
+    /// 插件自述名称（仅展示用，不影响工具名——工具名前缀以配置的 `name` 为准）
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    /// **插件级系统指令片段**（描述「该怎么做」，注入 system prompt 的「工具插件」段）。
+    /// 与每个工具的 `description`（描述「做什么」）分开。
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub tools: Vec<ManifestTool>,
+}
+
+/// manifest 中的单个工具定义。
+#[derive(Debug, Clone, Deserialize)]
+pub struct ManifestTool {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// JSON Schema 参数定义（OpenAI function-calling 格式）
+    #[serde(default = "default_parameters")]
+    pub parameters: serde_json::Value,
+}
+
+fn default_parameters() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {} })
+}
+
+// ---------------------------------------------------------------------------
+// 运行时状态
+// ---------------------------------------------------------------------------
+
+/// 插件管理器：进程生命周期内持有全部插件的运行时状态。
+/// 线程安全：状态读写走 RwLock；工具调用在锁外进行（克隆 Arc<Client> 与必要元数据）。
+pub struct PluginManager {
+    data_dir: PathBuf,
+    plugins: RwLock<Vec<Plugin>>,
+    /// 共享 HTTP 客户端（连接与调用复用，避免每次调用重建连接池）
+    http: reqwest::Client,
+}
+
+pub struct Plugin {
+    pub config: PluginConfig,
+    pub status: PluginStatus,
+}
+
+pub enum PluginStatus {
+    /// 尚未尝试连接（disabled / 初始化态）
+    Idle,
+    /// 正在连接（并发启动时短暂出现）
+    Connecting,
+    /// 已连接：持有 manifest 与工具定义
+    Connected { manifest: Manifest, tools: Vec<common::ToolDef> },
+    /// 连接失败（记录原因；后续任务会重试）
+    Failed { error: String },
+}
+
+impl Plugin {
+    fn is_connected(&self) -> bool {
+        matches!(self.status, PluginStatus::Connected { .. })
+    }
+}
+
+impl PluginManager {
+    /// 加载 `data_dir/plugins.json`。配置缺失 → 空管理器；配置损坏 → 记录错误，空管理器
+    /// （不阻塞服务启动）。`http` 为共享客户端（见 `llm::build_client`）。
+    pub fn load(data_dir: &Path, http: reqwest::Client) -> Self {
+        let path = data_dir.join("plugins.json");
+        let mut plugins: Vec<Plugin> = Vec::new();
+        if path.is_file() {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => match serde_json::from_str::<PluginConfigFile>(&text) {
+                    Ok(cfg) => {
+                        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for config in cfg.plugins {
+                            // 名称校验：空 / 含分隔符 → 跳过（否则工具名无法正确切分）
+                            let name = config.name.trim().to_string();
+                            if name.is_empty() || name.contains(TOOL_SEPARATOR) {
+                                tracing::error!(
+                                    name = %config.name,
+                                    "插件名称非法（空或含 `{TOOL_SEPARATOR}`），已跳过"
+                                );
+                                continue;
+                            }
+                            if !seen.insert(name.clone()) {
+                                tracing::error!(name = %name, "插件名称重复，已跳过后者");
+                                continue;
+                            }
+                            // 日志只打 name/url，**绝不打印 vars**（可能含认证 token）
+                            tracing::info!(
+                                plugin = %name,
+                                url = %config.url,
+                                vars = config.vars.len(),
+                                enabled = config.enabled,
+                                "加载插件配置"
+                            );
+                            plugins.push(Plugin {
+                                config: PluginConfig { name, ..config },
+                                status: PluginStatus::Idle,
+                            });
+                        }
+                    }
+                    Err(e) => tracing::error!(path = %path.display(), "解析 plugins.json 失败: {e}"),
+                },
+                Err(e) => tracing::error!(path = %path.display(), "读取 plugins.json 失败: {e}"),
+            }
+        } else {
+            tracing::info!(path = %path.display(), "未找到 plugins.json，插件工具集为空");
+        }
+        Self {
+            data_dir: data_dir.to_path_buf(),
+            plugins: RwLock::new(plugins),
+            http,
+        }
+    }
+
+    /// 启动时连接全部 enabled 插件（并发），失败仅标记。
+    pub async fn connect_eager(&self) {
+        let names: Vec<String> = self
+            .plugins
+            .read()
+            .await
+            .iter()
+            .filter(|p| p.config.enabled)
+            .map(|p| p.config.name.clone())
+            .collect();
+        self.connect_many(&names).await;
+    }
+
+    /// 尝试连接全部未连接的 enabled 插件（任务开始时调用；连接失败重试）。
+    pub async fn ensure_all_connected(&self) {
+        let names: Vec<String> = self
+            .plugins
+            .read()
+            .await
+            .iter()
+            .filter(|p| p.config.enabled && !p.is_connected())
+            .map(|p| p.config.name.clone())
+            .collect();
+        self.connect_many(&names).await;
+    }
+
+    /// 并发连接指定插件（每个失败独立记录，互不影响）。
+    async fn connect_many(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.plugins.write().await;
+            for p in guard.iter_mut() {
+                if names.contains(&p.config.name) && !p.is_connected() {
+                    p.status = PluginStatus::Connecting;
+                }
+            }
+        }
+        let mut set = tokio::task::JoinSet::new();
+        let mut pending: Vec<String> = Vec::with_capacity(names.len());
+        for name in names {
+            let name = name.clone();
+            let cfg = {
+                let guard = self.plugins.read().await;
+                guard
+                    .iter()
+                    .find(|p| p.config.name == name)
+                    .map(|p| p.config.clone())
+            };
+            let Some(cfg) = cfg else { continue };
+            pending.push(name.clone());
+            let http = self.http.clone();
+            set.spawn(async move {
+                let r = connect_plugin(&http, &cfg).await;
+                (name.clone(), r)
+            });
+        }
+        let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok((name, Ok((manifest, tools)))) => {
+                    claimed.insert(name.clone());
+                    let mut guard = self.plugins.write().await;
+                    if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
+                        tracing::info!(plugin = %name, tools = tools.len(), "插件已连接");
+                        p.status = PluginStatus::Connected { manifest, tools };
+                    }
+                }
+                Ok((name, Err(error))) => {
+                    claimed.insert(name.clone());
+                    tracing::error!(plugin = %name, "插件连接失败: {error}");
+                    let mut guard = self.plugins.write().await;
+                    if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
+                        p.status = PluginStatus::Failed { error };
+                    }
+                }
+                Err(e) => {
+                    // 任务 panic/取消：从 pending 中挑一个尚未被认领的名字标记 Failed，
+                    // 否则该插件永久停留在 Connecting（状态机必须收敛到终态）。
+                    let orphan = pending.iter().find(|n| !claimed.contains(*n)).cloned();
+                    match orphan {
+                        Some(name) => {
+                            claimed.insert(name.clone());
+                            tracing::error!(plugin = %name, "插件连接任务 panic 或被取消: {e}");
+                            let mut guard = self.plugins.write().await;
+                            if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
+                                p.status = PluginStatus::Failed {
+                                    error: format!("连接任务异常终止: {e}"),
+                                };
+                            }
+                        }
+                        None => tracing::error!("插件连接任务 panic，但无法定位对应插件: {e}"),
+                    }
+                }
+            }
+        }
+        self.fail_stuck_connecting(names).await;
+    }
+
+    /// 收尾兜底：把 `names` 中仍停留在 `Connecting` 的插件标记为 `Failed`。
+    async fn fail_stuck_connecting(&self, names: &[String]) {
+        let mut guard = self.plugins.write().await;
+        for p in guard.iter_mut() {
+            if names.contains(&p.config.name) && matches!(p.status, PluginStatus::Connecting) {
+                tracing::error!(plugin = %p.config.name, "插件连接未返回结果，标记为失败");
+                p.status = PluginStatus::Failed {
+                    error: "连接未返回结果（任务异常终止）".to_string(),
+                };
+            }
+        }
+    }
+
+    /// 全部已连接插件的工具定义（注入 agent 循环 schemas）。
+    pub async fn tool_defs(&self) -> Vec<common::ToolDef> {
+        let guard = self.plugins.read().await;
+        guard
+            .iter()
+            .flat_map(|p| match &p.status {
+                PluginStatus::Connected { tools, .. } => tools.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// 已连接插件的工具名列表（mock 模式展示用）。
+    pub async fn tool_names(&self) -> Vec<String> {
+        self.tool_defs().await.into_iter().map(|t| t.name).collect()
+    }
+
+    /// 全部已连接插件的 **manifest 指令片段**（`(插件名, 指令)`；指令为空者跳过）。
+    /// 供 system prompt 的「工具插件」段使用。
+    pub async fn instruction_snippets(&self) -> Vec<(String, String)> {
+        let guard = self.plugins.read().await;
+        guard
+            .iter()
+            .filter_map(|p| match &p.status {
+                PluginStatus::Connected { manifest, .. } => {
+                    let text = manifest.instructions.trim();
+                    if text.is_empty() {
+                        None
+                    } else {
+                        Some((p.config.name.clone(), text.to_string()))
+                    }
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 按工具全名（`<plugin>__<tool>`）调用插件工具。
+    ///
+    /// 返回 `None` 表示**这个全名不归任何已配置的插件管**，调用方应回落内置工具分发。
+    /// - 插件名不在配置里 → `None`（不吞掉内置回落）；
+    /// - 插件已配置但当前未连接 → `Some({ok:false, error:"未连接"})`；
+    /// - 插件已连接 → 转发调用（带会话上下文头），超时/失败返回结构化结果。
+    ///
+    /// `session_id` / `cwd` 由 coder 主动经请求头发送，**不进 args**（模型不构造这两个参数）。
+    pub async fn call_by_full_name(
+        &self,
+        full_name: &str,
+        args: &serde_json::Value,
+        session_id: &str,
+        cwd: &str,
+    ) -> Option<serde_json::Value> {
+        let (plugin_name, tool) = split_full_name(full_name)?;
+        let (configured, config) = {
+            let guard = self.plugins.read().await;
+            match guard.iter().find(|p| p.config.name == plugin_name) {
+                None => (false, None),
+                Some(p) => (true, Some(p.config.clone())),
+            }
+        };
+        if !configured {
+            tracing::debug!(
+                tool = %full_name,
+                plugin = %plugin_name,
+                "工具全名不属于任何已配置插件，回落内置工具分发"
+            );
+            return None;
+        }
+        let config = config.expect("configured 为真时必有 config");
+        {
+            let guard = self.plugins.read().await;
+            let connected = guard
+                .iter()
+                .find(|p| p.config.name == plugin_name)
+                .is_some_and(|p| p.is_connected());
+            if !connected {
+                return Some(serde_json::json!({
+                    "ok": false,
+                    "error": format!("插件 `{plugin_name}` 未连接或已断开"),
+                    "plugin": { "name": plugin_name, "tool": tool },
+                }));
+            }
+        }
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            DEFAULT_CALL_TIMEOUT,
+            invoke_tool(&self.http, &config, &tool, args, session_id, cwd),
+        )
+        .await;
+        match result {
+            Ok(Ok(output)) => Some(serde_json::json!({
+                "ok": true,
+                "output": output,
+                "plugin": { "name": plugin_name, "tool": tool },
+                "duration_ms": started.elapsed().as_millis() as u64,
+            })),
+            Ok(Err(e)) => Some(serde_json::json!({
+                "ok": false,
+                "error": format!("插件工具调用失败: {e}"),
+                "plugin": { "name": plugin_name, "tool": tool },
+            })),
+            Err(_) => Some(serde_json::json!({
+                "ok": false,
+                "error": format!("插件工具调用超时（>{}s）", DEFAULT_CALL_TIMEOUT.as_secs()),
+                "plugin": { "name": plugin_name, "tool": tool },
+            })),
+        }
+    }
+
+    /// 插件状态（/api/plugins/servers 与前端展示）。**不返回 vars**（防 token 泄漏）。
+    pub async fn status(&self) -> Vec<serde_json::Value> {
+        let guard = self.plugins.read().await;
+        guard
+            .iter()
+            .map(|p| {
+                let (status, error, tools, instructions) = match &p.status {
+                    PluginStatus::Idle => ("idle", None, Vec::new(), false),
+                    PluginStatus::Connecting => ("connecting", None, Vec::new(), false),
+                    PluginStatus::Connected { manifest, tools } => (
+                        "connected",
+                        None,
+                        tools.iter().map(|t| t.name.clone()).collect(),
+                        !manifest.instructions.trim().is_empty(),
+                    ),
+                    PluginStatus::Failed { error } => ("failed", Some(error.clone()), Vec::new(), false),
+                };
+                serde_json::json!({
+                    "name": p.config.name,
+                    "url": p.config.url,
+                    "vars_keys": p.config.vars.keys().collect::<Vec<_>>(),
+                    "enabled": p.config.enabled,
+                    "status": status,
+                    "error": error,
+                    "tools": tools,
+                    "has_instructions": instructions,
+                })
+            })
+            .collect()
+    }
+
+    /// 断开指定插件（Connected → Idle）。
+    pub async fn disconnect(&self, name: &str) -> bool {
+        let mut guard = self.plugins.write().await;
+        if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
+            p.status = PluginStatus::Idle;
+            tracing::info!(plugin = %name, "插件已断开");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 断开并立即重连指定插件。
+    pub async fn reconnect(&self, name: &str) {
+        self.disconnect(name).await;
+        self.connect_many(&[name.to_string()]).await;
+    }
+
+    /// 运行时启用/禁用插件（**不写回 plugins.json**——插件配置以文件为唯一事实源）。
+    /// 禁用即断开（Idle）；启用立即连接（连接失败仅标记 Failed，不报错）。
+    pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
+        {
+            let mut guard = self.plugins.write().await;
+            let Some(p) = guard.iter_mut().find(|p| p.config.name == name) else {
+                return Err(format!("未找到插件 `{name}`"));
+            };
+            p.config.enabled = enabled;
+            if !enabled {
+                p.status = PluginStatus::Idle;
+            }
+        }
+        if enabled {
+            tracing::info!(plugin = %name, "插件已启用，立即连接");
+            self.connect_many(&[name.to_string()]).await;
+        } else {
+            tracing::info!(plugin = %name, "插件已禁用");
+        }
+        Ok(())
+    }
+
+    /// 配置文件路径（供日志/调试）。
+    pub fn config_path(&self) -> PathBuf {
+        self.data_dir.join("plugins.json")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP 交互
+// ---------------------------------------------------------------------------
+
+/// 构造请求 URL：`<url>` + `<path>`（自动处理双方斜杠，避免 `//manifest`）。
+fn endpoint(base: &str, path: &str) -> String {
+    format!(
+        "{}/{}",
+        base.trim().trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
+}
+
+/// 为请求附加 coder 主动发送的上下文头：会话 id、工作目录、配置变量。
+///
+/// 一次装配，`GET /manifest` 与 `POST /tools/<tool>/invoke` 共用，保证「每次请求都带」。
+fn apply_context_headers(
+    mut req: reqwest::RequestBuilder,
+    cfg: &PluginConfig,
+    session_id: &str,
+    cwd: &str,
+) -> reqwest::RequestBuilder {
+    if !session_id.is_empty() {
+        req = req.header(HEADER_SESSION_ID, session_id);
+    }
+    if !cwd.is_empty() {
+        req = req.header(HEADER_CWD, cwd);
+    }
+    for (k, v) in &cfg.vars {
+        // 变量名可能含不合法字符：跳过并告警（不打印值）
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        match reqwest::header::HeaderName::from_bytes(format!("{HEADER_VAR_PREFIX}{key}").as_bytes()) {
+            Ok(_) => req = req.header(format!("{HEADER_VAR_PREFIX}{key}"), v),
+            Err(_) => tracing::warn!(key = %key, "忽略非法变量名（无法作为请求头）"),
+        }
+    }
+    req
+}
+
+/// 建立到单个插件的连接：`GET /manifest` 拉取工具清单，转换为 `<plugin>__<tool>` 定义。
+///
+/// 连接时 session/cwd 未知（启动阶段），只带变量头；调用时才带会话上下文头。
+async fn connect_plugin(
+    http: &reqwest::Client,
+    cfg: &PluginConfig,
+) -> Result<(Manifest, Vec<common::ToolDef>), String> {
+    if cfg.url.trim().is_empty() {
+        return Err("url 为空".into());
+    }
+    let url = endpoint(&cfg.url, "manifest");
+    let req = apply_context_headers(http.get(&url), cfg, "", "");
+    let resp = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, req.send())
+        .await
+        .map_err(|_| format!("连接超时（>{}s）", DEFAULT_CONNECT_TIMEOUT.as_secs()))?
+        .map_err(|e| format!("请求 {url} 失败: {e}"))?;
+    let status = resp.status();
+    let body = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, resp.text())
+        .await
+        .map_err(|_| "读取 manifest 超时".to_string())?
+        .map_err(|e| format!("读取 manifest 失败: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "GET /manifest 返回 {status}: {}",
+            truncate_chars(body.trim(), 300)
+        ));
+    }
+    let manifest: Manifest = serde_json::from_str(&body)
+        .map_err(|e| format!("解析 manifest 失败: {e}（响应前 300 字符: {}）", truncate_chars(&body, 300)))?;
+    if manifest.tools.is_empty() {
+        tracing::warn!(plugin = %cfg.name, "插件 manifest 工具清单为空");
+    }
+    let mut defs: Vec<common::ToolDef> = Vec::with_capacity(manifest.tools.len());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for t in &manifest.tools {
+        let tool_name = t.name.trim();
+        if tool_name.is_empty() {
+            tracing::warn!(plugin = %cfg.name, "忽略 manifest 中 name 为空的工具");
+            continue;
+        }
+        if !seen.insert(tool_name.to_string()) {
+            tracing::warn!(plugin = %cfg.name, tool = %tool_name, "忽略重复工具名");
+            continue;
+        }
+        let desc = if t.description.trim().is_empty() {
+            format!("插件工具（来自插件 `{}`）", cfg.name)
+        } else {
+            format!("[插件 {}] {}", cfg.name, t.description.trim())
+        };
+        defs.push(common::ToolDef {
+            name: format!("{}{}{}", cfg.name, TOOL_SEPARATOR, tool_name),
+            description: desc,
+            parameters: t.parameters.clone(),
+        });
+    }
+    Ok((manifest, defs))
+}
+
+/// 调用插件的单个工具：`POST <url>/tools/<tool>/invoke`，body 即 args，带会话上下文头。
+/// `200` + 响应体（纯文本或 `{"content":"..."}`）→ 工具结果；非 2xx → 错误消息。
+async fn invoke_tool(
+    http: &reqwest::Client,
+    cfg: &PluginConfig,
+    tool: &str,
+    args: &serde_json::Value,
+    session_id: &str,
+    cwd: &str,
+) -> Result<String, String> {
+    let url = endpoint(&cfg.url, &format!("tools/{tool}/invoke"));
+    let body = match args {
+        serde_json::Value::Object(_) => args.clone(),
+        // 非对象参数（模型给错类型）：包一层，避免插件端解析失败无提示
+        other => serde_json::json!({ "value": other }),
+    };
+    let req = apply_context_headers(http.post(&url).json(&body), cfg, session_id, cwd);
+    let resp = tokio::time::timeout(DEFAULT_CALL_TIMEOUT, req.send())
+        .await
+        .map_err(|_| format!("请求 {url} 超时"))?
+        .map_err(|e| format!("请求 {url} 失败: {e}"))?;
+    let status = resp.status();
+    let text = tokio::time::timeout(DEFAULT_CALL_TIMEOUT, resp.text())
+        .await
+        .map_err(|_| "读取响应超时".to_string())?
+        .map_err(|e| format!("读取响应失败: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "插件返回 {status}: {}",
+            truncate_chars(text.trim(), MAX_RESULT_CHARS)
+        ));
+    }
+    Ok(extract_result_text(&text))
+}
+
+/// 把插件 `200` 响应体转成工具结果文本：
+/// - 响应体是 `{"content":"..."}` → 取 `content`（兼容结构化包装）；
+/// - 其余（纯文本 / 其它 JSON）→ 原样返回；空体 → 空串。
+fn extract_result_text(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(c) = v.get("content").and_then(|c| c.as_str()) {
+            return truncate_chars(c, MAX_RESULT_CHARS);
+        }
+    }
+    truncate_chars(trimmed, MAX_RESULT_CHARS)
+}
+
+/// 拆分工具全名 `<plugin>__<tool>`（按首个分隔符切分）。
+fn split_full_name(full: &str) -> Option<(String, String)> {
+    let idx = full.find(TOOL_SEPARATOR)?;
+    let plugin = full[..idx].to_string();
+    let tool = full[idx + TOOL_SEPARATOR.len()..].to_string();
+    if plugin.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some((plugin, tool))
+}
+
+/// 按字符数截断（超长补省略号）。
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// 全局插件管理器单例句柄的便捷类型（与 `AppState::plugins` 一致）。
+pub type SharedPlugins = Arc<PluginManager>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 运行一个极简 mock 插件服务器（真实 HTTP，不 mock 网络栈），返回其根地址。
+    /// 端点：`GET /manifest`（返回传入的 manifest 正文）、`POST /tools/<tool>/invoke`
+    /// （回显收到的会话上下文头与请求体，便于断言 coder 是否真发了这些值）。
+    async fn spawn_mock_plugin(manifest: String) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::extract::Path as AxumPath;
+        use axum::http::HeaderMap;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{get, post};
+        use axum::Router;
+
+        async fn invoke_handler(
+            AxumPath(tool): AxumPath<String>,
+            headers: HeaderMap,
+            axum::Json(args): axum::Json<serde_json::Value>,
+        ) -> Response {
+            let get = |k: &str| {
+                headers
+                    .get(k)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let (session, cwd, token) = (
+                get("x-coder-session-id"),
+                get("x-coder-cwd"),
+                get("x-coder-var-token"),
+            );
+            axum::Json(serde_json::json!({
+                "content": format!("tool={tool} session={session} cwd={cwd} token={token} args={args}")
+            }))
+            .into_response()
+        }
+
+        let manifest = std::sync::Arc::new(manifest);
+        let app = Router::new()
+            .route(
+                "/manifest",
+                get(move || {
+                    let m = manifest.clone();
+                    async move {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            (*m).clone(),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route("/tools/:tool/invoke", post(invoke_handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("coder-plugin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn 拆全名_按首个分隔符() {
+        assert_eq!(
+            split_full_name("github__list_repos"),
+            Some(("github".into(), "list_repos".into()))
+        );
+        assert_eq!(
+            split_full_name("gh__get_me_v2"),
+            Some(("gh".into(), "get_me_v2".into()))
+        );
+        assert_eq!(split_full_name("noseparator"), None);
+        assert_eq!(split_full_name("__tool"), None);
+        assert_eq!(split_full_name("plugin__"), None);
+    }
+
+    #[test]
+    fn 端点拼接_不产生双斜杠() {
+        assert_eq!(endpoint("http://127.0.0.1:1234", "manifest"), "http://127.0.0.1:1234/manifest");
+        assert_eq!(endpoint("http://127.0.0.1:1234/", "/manifest"), "http://127.0.0.1:1234/manifest");
+        assert_eq!(endpoint("http://h/p", "tools/x/invoke"), "http://h/p/tools/x/invoke");
+    }
+
+    #[test]
+    fn 结果文本_支持content包装与纯文本() {
+        assert_eq!(extract_result_text("hello"), "hello");
+        assert_eq!(extract_result_text(""), "");
+        assert_eq!(extract_result_text("  {\"content\":\"ok\"}  "), "ok");
+        // 其它 JSON 原样返回（不做假设）
+        assert_eq!(extract_result_text("{\"a\":1}"), "{\"a\":1}");
+    }
+
+    #[test]
+    fn 配置解析_vars与enabled默认() {
+        let text = r#"{
+            "plugins": [
+                { "name": "github", "url": "http://127.0.0.1:1234", "vars": { "token": "ghp_x" } },
+                { "name": "notes", "url": "http://127.0.0.1:5678", "enabled": false }
+            ]
+        }"#;
+        let cfg: PluginConfigFile = serde_json::from_str(text).expect("解析 plugins.json");
+        assert_eq!(cfg.plugins.len(), 2);
+        assert_eq!(cfg.plugins[0].vars.get("token").map(String::as_str), Some("ghp_x"));
+        assert!(cfg.plugins[0].enabled, "enabled 缺省为 true");
+        assert!(!cfg.plugins[1].enabled);
+        // 序列化不泄漏 vars 之外的字段，且空 vars 不写出
+        let out = serde_json::to_string(&cfg.plugins[1]).unwrap();
+        assert!(!out.contains("vars"));
+    }
+
+    #[tokio::test]
+    async fn 非法插件名被跳过_重复名只留首个() {
+        let dir = tmp_dir("namecheck");
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [
+                { "name": "", "url": "http://127.0.0.1:1" },
+                { "name": "a__b", "url": "http://127.0.0.1:1" },
+                { "name": "dup", "url": "http://127.0.0.1:1" },
+                { "name": "dup", "url": "http://127.0.0.1:2" }
+            ] }"#,
+        )
+        .unwrap();
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        let status = mgr.status().await;
+        assert_eq!(status.len(), 1, "仅保留首个合法且不重复的插件: {status:?}");
+        assert_eq!(status[0]["name"], serde_json::json!("dup"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 未配置插件名 → None（回落内置）；已配置但未连接 → 结构化错误；无分隔符 → None。
+    #[tokio::test]
+    async fn 未配置返回None_未连接返回错误() {
+        let dir = tmp_dir("fallback");
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [ { "name": "down", "url": "http://127.0.0.1:1" } ] }"#,
+        )
+        .unwrap();
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        assert!(mgr
+            .call_by_full_name("ghost__do", &serde_json::json!({}), "s", "D:/w")
+            .await
+            .is_none());
+        assert!(mgr
+            .call_by_full_name("read_file", &serde_json::json!({}), "s", "D:/w")
+            .await
+            .is_none());
+        let r = mgr
+            .call_by_full_name("down__x", &serde_json::json!({}), "s", "D:/w")
+            .await
+            .expect("已配置但未连接应返回结构化错误");
+        assert_eq!(r["ok"], serde_json::json!(false));
+        assert!(r["error"].as_str().unwrap().contains("未连接"));
+        assert_eq!(r["plugin"]["name"], serde_json::json!("down"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 连接失败不残留 connecting（状态机收敛），且不影响其它插件。
+    #[tokio::test]
+    async fn 连接失败收敛为failed() {
+        let dir = tmp_dir("converge");
+        // 端口 1 必然连不上
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [ { "name": "bad", "url": "http://127.0.0.1:1" } ] }"#,
+        )
+        .unwrap();
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        mgr.connect_eager().await;
+        let st = mgr.status().await;
+        assert_eq!(st[0]["status"], serde_json::json!("failed"));
+        assert!(st[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端：真实 HTTP mock 插件 → 连接拉取工具 → 按全名调用 →
+    /// 验证 coder **主动发送**了 `X-Coder-Session-Id` / `X-Coder-Cwd` / `X-Coder-Var-token`
+    /// （模型不构造这三个参数）。
+    #[tokio::test]
+    async fn 端到端_连接manifest与调用并主动发送上下文头() {
+        let manifest = r#"{
+            "name": "mock",
+            "version": "1.0.0",
+            "instructions": "调用 mock 工具前先确认参数完整。",
+            "tools": [
+                { "name": "echo", "description": "回显", "parameters": { "type": "object", "properties": { "x": {"type":"string"} } } }
+            ]
+        }"#;
+        let (base, handle) = spawn_mock_plugin(manifest.to_string()).await;
+        let dir = tmp_dir("e2e");
+        std::fs::write(
+            dir.join("plugins.json"),
+            format!(
+                r#"{{ "plugins": [ {{ "name": "mock", "url": "{base}", "vars": {{ "token": "secret-tok" }} }} ] }}"#
+            ),
+        )
+        .unwrap();
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        mgr.connect_eager().await;
+
+        let st = mgr.status().await;
+        assert_eq!(st[0]["status"], serde_json::json!("connected"), "应连接成功: {st:?}");
+        assert_eq!(st[0]["tools"], serde_json::json!(["mock__echo"]));
+        // 状态不泄漏 vars 值（只有键名）
+        let dumped = serde_json::to_string(&st).unwrap();
+        assert!(!dumped.contains("secret-tok"), "状态不得泄漏变量值: {dumped}");
+        assert_eq!(st[0]["vars_keys"], serde_json::json!(["token"]));
+
+        // 指令片段可用于 system prompt
+        let snippets = mgr.instruction_snippets().await;
+        assert_eq!(snippets.len(), 1);
+        assert_eq!(snippets[0].0, "mock");
+        assert!(snippets[0].1.contains("先确认参数完整"));
+
+        // 调用：args 只含业务参数；session/cwd/token 走请求头
+        let r = mgr
+            .call_by_full_name(
+                "mock__echo",
+                &serde_json::json!({ "x": "hi" }),
+                "sess-123",
+                "D:/MyFiles/workspace/rust/coder",
+            )
+            .await
+            .expect("已连接插件应返回结果");
+        assert_eq!(r["ok"], serde_json::json!(true), "{r}");
+        let out = r["output"].as_str().unwrap();
+        assert!(out.contains("session=sess-123"), "coder 必须主动发会话 id: {out}");
+        assert!(
+            out.contains("cwd=D:/MyFiles/workspace/rust/coder"),
+            "coder 必须主动发工作目录: {out}"
+        );
+        assert!(out.contains("token=secret-tok"), "变量必须以 X-Coder-Var-token 发送: {out}");
+        assert!(out.contains("args={\"x\":\"hi\"}"), "body 应原样是业务参数: {out}");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 非 2xx 响应 → 工具结果 ok=false，且带插件返回的错误正文。
+    #[tokio::test]
+    async fn 非2xx返回错误结果() {
+        use axum::routing::post;
+        use axum::Router;
+        async fn bad() -> axum::response::Response {
+            use axum::response::IntoResponse;
+            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+        }
+        let app = Router::new().route("/tools/:tool/invoke", post(bad));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut cfg = PluginConfig {
+            name: "err".into(),
+            url: format!("http://{addr}"),
+            vars: HashMap::new(),
+            enabled: true,
+        };
+        cfg.enabled = true;
+        let e = invoke_tool(&reqwest::Client::new(), &cfg, "t", &serde_json::json!({}), "s", "c")
+            .await
+            .expect_err("非 2xx 应返回 Err");
+        assert!(e.contains("500"), "错误应含状态码: {e}");
+        assert!(e.contains("boom"), "错误应含响应正文: {e}");
+        handle.abort();
+    }
+}

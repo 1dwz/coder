@@ -41,6 +41,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/mcp/servers/:name/reconnect", post(mcp_reconnect))
         .route("/api/mcp/servers/:name/stop", post(mcp_stop))
         .route("/api/mcp/servers/:name/enabled", post(mcp_set_enabled))
+        .route("/api/plugins/servers", get(list_plugins))
+        .route("/api/plugins/servers/:name/reconnect", post(plugin_reconnect))
+        .route("/api/plugins/servers/:name/stop", post(plugin_stop))
+        .route("/api/plugins/servers/:name/enabled", post(plugin_set_enabled))
         .route("/api/skills", get(list_skills))
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
@@ -500,9 +504,10 @@ async fn list_agents(State(state): State<SharedState>, AxumQuery(q): AxumQuery<R
     .into_response()
 }
 
-async fn list_tools(State(state): State<SharedState>) -> Response {    let (builtin, mcp) = tokio::join!(
+async fn list_tools(State(state): State<SharedState>) -> Response {    let (builtin, mcp, plugin_tools) = tokio::join!(
         async { state.tools.status() },
         async { state.mcp.tool_defs().await },
+        async { state.plugins.tool_defs().await },
     );
     let mcp_tools: Vec<serde_json::Value> = mcp
         .into_iter()
@@ -514,10 +519,21 @@ async fn list_tools(State(state): State<SharedState>) -> Response {    let (buil
             })
         })
         .collect();
+    let plugin_tools: Vec<serde_json::Value> = plugin_tools
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "description": t.description,
+                "plugin": true,
+            })
+        })
+        .collect();
     Json(serde_json::json!({
         "builtin": true,
         "tools": builtin,
         "mcp_tools": mcp_tools,
+        "plugin_tools": plugin_tools,
     }))
     .into_response()
 }
@@ -557,6 +573,50 @@ async fn mcp_set_enabled(
     Json(req): Json<McpEnabledReq>,
 ) -> Response {
     match state.mcp.set_enabled(&name, req.enabled).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled })).into_response(),
+        Err(e) => server_err(anyhow::anyhow!(e)),
+    }
+}
+
+/// 插件列表与连接状态（前端插件面板 / 调试用）。**不返回 vars 值**（只给键名，防 token 泄漏）。
+async fn list_plugins(State(state): State<SharedState>) -> Response {
+    Json(serde_json::json!({
+        "config_path": state.plugins.config_path(),
+        "servers": state.plugins.status().await,
+    }))
+    .into_response()
+}
+
+/// 重连指定插件（断开后立即重新连接）。
+async fn plugin_reconnect(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+    state.plugins.reconnect(&name).await;
+    Json(serde_json::json!({ "ok": true, "name": name })).into_response()
+}
+
+/// 断开指定插件（工具从 agent 循环移除，直到重连/重启）。
+async fn plugin_stop(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+    if !state.plugins.disconnect(&name).await {
+        return server_err(anyhow::anyhow!("未找到插件 `{name}`"));
+    }
+    Json(serde_json::json!({ "ok": true, "name": name })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PluginEnabledReq {
+    enabled: bool,
+}
+
+/// 启用/禁用插件（禁用即断开，启用立即连接）。
+///
+/// 注意：插件配置存于 `plugins.json`，本接口只改**运行时**启停状态，不写回文件
+/// （与 MCP 的 `set_enabled` 写回 mcp.json 不同——插件配置以文件为唯一事实源，
+/// 需要持久化启停请直接编辑 plugins.json 的 `enabled` 字段）。
+async fn plugin_set_enabled(
+    State(state): State<SharedState>,
+    AxumPath(name): AxumPath<String>,
+    Json(req): Json<PluginEnabledReq>,
+) -> Response {
+    match state.plugins.set_enabled(&name, req.enabled).await {
         Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled })).into_response(),
         Err(e) => server_err(anyhow::anyhow!(e)),
     }

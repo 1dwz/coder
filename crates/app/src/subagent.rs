@@ -1051,6 +1051,7 @@ mod tests {
             runs: Arc::new(crate::runs::RunManager::new(db)),
             tools: Arc::new(crate::tools::BuiltinTools::new()),
             mcp: Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: Arc::new(crate::plugins::PluginManager::load(&dir, reqwest::Client::new())),
             http: reqwest::Client::new(),
         });
         let parent = state.db.create_session(std::env::temp_dir().to_string_lossy().as_ref()).unwrap();
