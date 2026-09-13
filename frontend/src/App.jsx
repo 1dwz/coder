@@ -9,7 +9,7 @@ import {
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
-  getPlugins, pluginAction, pluginSetEnabled,
+  getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
   listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, cancelRun, subscribeRun, savePaste,
 } from './api.js'
@@ -659,7 +659,7 @@ function McpCard({ s, busy, onReconnect, onStop, onToggle }) {
 
 /// HTTP 工具插件卡片（设置页 插件 分区）：连接状态 + 指令/工具清单（可展开）+ 重连/断开/启用。
 /// 状态语义与 MCP 一致：connected / failed（红，展示原因）/ idle（灰，未连接）/ connecting（脉冲）。
-function PluginCard({ s, busy, onReconnect, onStop, onToggle }) {
+function PluginCard({ s, busy, onReconnect, onStop, onToggle, onEdit, onDelete }) {
   const [open, setOpen] = useState(false)
   const connected = s.status === 'connected'
   const tools = Array.isArray(s.tools) ? s.tools : []
@@ -700,15 +700,94 @@ function PluginCard({ s, busy, onReconnect, onStop, onToggle }) {
         </div>
       )}
       <div className="mcp-actions">
-        <label className="chk" title="启用/禁用该插件（禁用立即断开并移除工具；仅改运行时状态，不写回 plugins.json）">
+        <label className="chk" title="启用/禁用该插件（禁用立即断开并移除工具；enabled 会写回 plugins.json）">
           <input type="checkbox" checked={s.enabled !== false} disabled={busy}
             onChange={(e) => onToggle(e.target.checked)} /> 启用
         </label>
         <span className="spacer" />
+        <button className="btn small" disabled={busy} onClick={onEdit}>编辑</button>
         <button className="btn small" disabled={busy || s.status === 'connecting'}
           onClick={onReconnect}>重连</button>
         <button className="btn small" disabled={busy || !connected}
           onClick={onStop}>断开</button>
+        <button className="btn small danger" disabled={busy} onClick={onDelete}>删除</button>
+      </div>
+    </div>
+  )
+}
+
+/// 插件编辑表单（新增/编辑共用）：名称 + url + 启用 + vars 键值行。
+/// **值不回显**：编辑时后端只回 vars 键名，键值行以空值展示（占位提示），
+/// 留空即不修改该键（提交时剔除空值行）；要清除某键则点行尾「×」。
+function PluginEditor({ init, busy, onSave, onCancel }) {
+  const isEdit = !!init?.originalName
+  const [name, setName] = useState(init?.name || '')
+  const [url, setUrl] = useState(init?.url || '')
+  const [enabled, setEnabled] = useState(init?.enabled !== false)
+  const [vars, setVars] = useState(() => {
+    const keys = Array.isArray(init?.varsKeys) ? init.varsKeys : []
+    return keys.length ? keys.map((k) => ({ k, v: '' })) : []
+  })
+  const updVar = (i, patch) => setVars((vs) => vs.map((x, j) => (j === i ? { ...x, ...patch } : x)))
+  function submit() {
+    // 空键名行忽略；同键名后写覆盖（对象去重）
+    const varsMap = {}
+    for (const { k, v } of vars) {
+      const key = (k || '').trim()
+      if (!key) continue
+      if (v === '') continue   // 值留空 → 不修改该键
+      varsMap[key] = v
+    }
+    onSave({
+      name: name.trim(),
+      url: url.trim(),
+      enabled,
+      vars: varsMap,
+      originalName: init?.originalName || null,
+    })
+  }
+  return (
+    <div className="model-card active" style={{ marginBottom: 10 }}>
+      <div className="model-head" style={{ cursor: 'default' }}>
+        <span className="mh-name">{isEdit ? `编辑插件：${init.name}` : '新增插件'}</span>
+        <span className="mh-model">写入 %APPDATA%\coder\plugins.json</span>
+      </div>
+      <div className="model-body">
+        <div className="mf-group">
+          <div className="mf-title">基本</div>
+          <label>插件名（工具名前缀 &lt;name&gt;__&lt;tool&gt;，不可含 __）
+            <input value={name} placeholder="如 github"
+              onChange={(e) => setName(e.target.value)} />
+          </label>
+          <label>插件地址（Base URL，无尾斜杠）
+            <input value={url} placeholder="http://127.0.0.1:1234"
+              onChange={(e) => setUrl(e.target.value)} />
+          </label>
+          <label className="chk" style={{ marginTop: 6 }} title="禁用的插件不连接也不暴露工具">
+            <input type="checkbox" checked={enabled}
+              onChange={(e) => setEnabled(e.target.checked)} /> 启用
+          </label>
+        </div>
+        <div className="mf-group">
+          <div className="mf-title">变量（以 X-Coder-Var-&lt;key&gt; 随每次请求发送；值不回显，留空表示不修改）</div>
+          {vars.map((row, i) => (
+            <div key={i} className="model-row" style={{ gap: 6, marginBottom: 6 }}>
+              <input className="model-name" value={row.k} placeholder="key，如 token"
+                onChange={(e) => updVar(i, { k: e.target.value })} />
+              <input type="password" value={row.v}
+                placeholder={isEdit && row.k ? '（已配置，留空不修改）' : 'value'}
+                onChange={(e) => updVar(i, { v: e.target.value })} />
+              <button className="btn small danger" title="移除该变量"
+                onClick={() => setVars((vs) => vs.filter((_, j) => j !== i))}>×</button>
+            </div>
+          ))}
+          <button className="btn small" onClick={() => setVars((vs) => [...vs, { k: '', v: '' }])}>＋ 添加变量</button>
+        </div>
+        <div className="model-row model-foot">
+          <span className="spacer" />
+          <button className="btn small" disabled={busy} onClick={onCancel}>取消</button>
+          <button className="btn small primary" disabled={busy || !name.trim() || !url.trim()} onClick={submit}>保存</button>
+        </div>
       </div>
     </div>
   )
@@ -1033,6 +1112,13 @@ export default function App() {
   const [input, setInput] = useState('')
   const [images, setImages] = useState([])   // 待发送图片：[{ mime, data, url }]（粘贴/拖拽）
   const [pastes, setPastes] = useState([])   // 待发送大文本附件：[{ path, bytes, preview }]（超长粘贴落盘）
+  // 会话级草稿（输入框隔离）：per-session 保存未发送的 input/images/pastes，
+  // 切换会话时先存回旧会话、再恢复新会话的草稿，互不串扰。
+  // 用 ref 存（切会话是同步读写，无需触发重渲染）；每条草稿形如 { input, images, pastes }。
+  const draftsRef = useRef({})
+  // 会话级模型选择：session_id → 模型名（来自 GET /api/sessions 的 model 字段）。
+  // 未指定（无该键）= 跟随全局 llm_active；切换会话即切换当前生效模型。
+  const [sessionModels, setSessionModels] = useState({})
   const [dragOver, setDragOver] = useState(false)   // 拖拽进入输入区高亮
   const [busy, setBusy] = useState(false)   // 当前视图会话是否有回合在跑（切到运行中会话时恢复 true）
   const [runPhase, setRunPhase] = useState(null)   // 回合反馈阶段：thinking / tool / subagent / null
@@ -1054,6 +1140,7 @@ export default function App() {
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
   const [pluginServers, setPluginServers] = useState([])
   const [pluginBusy, setPluginBusy] = useState('')          // 正在操作的插件名
+  const [pluginEditor, setPluginEditor] = useState(null)    // 插件编辑表单：null=关闭；{originalName?, name, url, enabled, vars:[{k,v}]}
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
   // 网页内置文件夹选择器
   const [dirPicker, setDirPicker] = useState(null)        // { path, dirs, files, parent, is_root, base, drives, bookmarks, loading, error }
@@ -1087,6 +1174,7 @@ export default function App() {
   const lastEventAtRef = useRef(0)                     // 最近一次收到 SSE 事件的时间戳（delta/工具起止/子代理等）
   const runningToolsRef = useRef(0)                    // 正在执行中的工具数（含并行、含 spawn_subagent）
   const pinPendingRef = useRef(false)                  // 置顶请求在途：期间跳过 sessions 轮询覆盖（保乐观更新不闪回）
+  const modelPendingRef = useRef(false)                // 模型切换请求在途：同上，避免轮询覆盖乐观值
   const anyRunningRef = useRef(false)                  // 是否有任一会话在跑：驱动轮询节奏（快/慢）
 
   // ---- 共享打字机队列（提交/恢复共用；tool_start/done 边界等队列排空保持事件顺序） ----
@@ -1154,8 +1242,33 @@ export default function App() {
   // 但列表不会自己更新 —— 必须由「发送时立即刷 + 后台轮询」两条路径驱动，否则标记滞后。
   // 置顶乐观更新期间（pinPendingRef）跳过覆盖，避免轮询把刚翻转的 pinned 拉回旧值造成闪烁。
   const refreshSessions = () => getSessions()
-    .then((ss) => { if (!pinPendingRef.current) setSessions(ss) })
+    .then((ss) => {
+      if (!pinPendingRef.current) setSessions(ss)
+      // 同步会话级模型映射（session_id → model；无 model 字段的会话不写键 = 跟随全局）。
+      // 模型切换请求在途时让位（保乐观更新不闪回），完成后由请求回调 + 下一次轮询对齐。
+      if (!modelPendingRef.current) {
+        const map = {}
+        for (const s of ss) if (s.model) map[s.id] = s.model
+        setSessionModels(map)
+      }
+    })
     .catch((e) => setError(String(e.message || e)))
+
+  // ---- 会话级草稿（输入框隔离）----
+  /// 把「当前会话」的输入区草稿（文本/图片/大文本附件）存回 draftsRef。
+  /// 切会话之前调用；无当前会话则空操作。
+  function saveDraft(sessionId) {
+    if (!sessionId) return
+    draftsRef.current[sessionId] = { input, images, pastes }
+  }
+  /// 从 draftsRef 恢复指定会话的草稿到当前输入区（无草稿则清空）。
+  function restoreDraft(sessionId) {
+    const d = sessionId ? draftsRef.current[sessionId] : null
+    setInput(d?.input || '')
+    setImages(d?.images || [])
+    setPastes(d?.pastes || [])
+    setMention(null)
+  }
   const refreshTools = () => getTools().then((r) => {
     // 内置工具 + MCP 外部工具（`<server>__<tool>`）+ 插件工具（`<plugin>__<tool>`）合并展示
     setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
@@ -1164,9 +1277,43 @@ export default function App() {
   const refreshMcp = () => getMcpServers().then((r) => setMcpServers(r.servers || [])).catch(() => {})
   const refreshPlugins = () => getPlugins().then((r) => setPluginServers(r.servers || [])).catch(() => {})
 
-  // 输入框模型切换：直接持久化 llm_active，不打开设置页
+  // 模型切换（评分会话级隔离）：有当前会话 → 只改该会话的模型（POST /api/sessions/:id/model）；
+  // 无会话 → 回退全局 llm_active（用户未进入任何会话时的默认）。
+  // 落点：sessionModels[sessionId] = name（当前会话生效）；其它会话不受影响。
   async function switchModel(name) {
-    if (!name || name === settings?.llm_active) { setModelPickerOpen(false); return }
+    if (!name) { setModelPickerOpen(false); return }
+    const sid = current?.id
+    if (sid) {
+      const prev = sessionModels[sid]
+      if (name === effectiveModelName) { setModelPickerOpen(false); return }
+      modelPendingRef.current = true
+      setSessionModels((m) => ({ ...m, [sid]: name })) // 乐观更新
+      setModelPickerOpen(false)
+      try {
+        const r = await setSessionModel(sid, name)
+        // 后端返回最终值（None = 已清除回退全局）
+        setSessionModels((m) => {
+          const next = { ...m }
+          if (r && r.model) next[sid] = r.model
+          else delete next[sid]
+          return next
+        })
+        modelPendingRef.current = false
+        refreshSessions()
+      } catch (e) {
+        modelPendingRef.current = false
+        setSessionModels((m) => {
+          const next = { ...m }
+          if (prev) next[sid] = prev
+          else delete next[sid]
+          return next
+        })
+        setError(String(e.message || e))
+      }
+      return
+    }
+    // 无会话：改全局默认模型（持久化 llm_active）
+    if (name === settings?.llm_active) { setModelPickerOpen(false); return }
     const prev = settings.llm_active
     setSettings((s) => ({ ...s, llm_active: name })) // 乐观更新
     setModelPickerOpen(false)
@@ -1212,6 +1359,30 @@ export default function App() {
     try {
       await pluginSetEnabled(name, enabled)
       await refreshPlugins(); await refreshTools()
+    } catch (e) { setError(String(e.message || e)) }
+    finally { setPluginBusy('') }
+  }
+  // 新增/编辑插件（写回 plugins.json）：editor 为 null 时不显示表单。
+  // 保存成功用后端返回的 servers 刷新列表，并重拉工具列表。
+  async function savePlugin(cfg) {
+    setPluginBusy(cfg.originalName || cfg.name)
+    try {
+      const r = await pluginUpsert(cfg)
+      setPluginServers(r.servers || [])
+      setPluginEditor(null)
+      await refreshTools()
+    } catch (e) { setError(String(e.message || e)) }
+    finally { setPluginBusy('') }
+  }
+  // 删除插件（写回 plugins.json + 内存移除）：确认后调用，刷新列表与工具。
+  async function deletePlugin(s) {
+    if (!window.confirm(`确定删除插件「${s.name}」？（会从 plugins.json 移除）`)) return
+    setPluginBusy(s.name)
+    try {
+      const r = await pluginDelete(s.name)
+      setPluginServers(r.servers || [])
+      if (pluginEditor?.originalName === s.name) setPluginEditor(null)
+      await refreshTools()
     } catch (e) { setError(String(e.message || e)) }
     finally { setPluginBusy('') }
   }
@@ -1522,6 +1693,9 @@ export default function App() {
   async function openSession(s) {
     // 会话代际：并发切换时后到响应必须丢弃，否则旧会话内容会覆盖新会话视图
     const myEpoch = ++sessionEpochRef.current
+    // 保存当前会话草稿、恢复目标会话草稿（输入框按会话隔离）
+    saveDraft(current?.id)
+    restoreDraft(s.id)
     setCurrent(s)
     allFilesRef.current = null
     closeRunSub() // 切走旧会话订阅；后台任务不受影响
@@ -1562,6 +1736,8 @@ export default function App() {
 
   async function startSession(cwd) {
     if (!cwd) return
+    // 新建会话：先存回旧会话草稿；新会话从空白输入区开始。
+    saveDraft(current?.id)
     // 新建会话：递增会话代际使在途的旧会话响应/事件全部过期；并完整复位回合状态，
     // 否则旧回合的 blocks/子代理窗口/busy/打字机队列会泄漏到新会话视图（"新会话附加在老会话上"）
     sessionEpochRef.current += 1
@@ -1583,6 +1759,8 @@ export default function App() {
       resetTypewriter()
       resetBlocks()
       setCurrent(s); setMessages([])
+      // 新会话：输入区清空（草稿隔离——不继承上一个会话的未发送内容）
+      restoreDraft(s.id)
       setBusy(false); setRunPhase(null)
       setSessionTokens({ prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
     } catch (e) { setError(String(e.message || e)) }
@@ -1613,11 +1791,14 @@ export default function App() {
         closeRunSub()
       }
       await deleteSession(s.id)
+      // 清理该会话的本地草稿（会话已删，草稿不再有归属）
+      delete draftsRef.current[s.id]
       if (isCurrent) {
         turnNoRef.current += 1 // 回合代际递增：旧回合收尾不得再触碰视图
         turnSessionIdRef.current = null
         resetTypewriter(); resetBlocks()
         setCurrent(null); setMessages([]); setBusy(false); setRunPhase(null)
+        restoreDraft(null)     // 输入区清空（当前已无会话）
         localStorage.removeItem('coder:session')
       }
       refreshSessions()
@@ -1814,6 +1995,8 @@ export default function App() {
     const contentWithRefs = pasteRefs ? `${content}\n${pasteRefs}` : content
     const pendingImages = images
     setInput(''); setImages([]); setPastes([]); setBusy(true); setError(''); setMention(null)
+    // 同步清空当前会话草稿（发送后输入区状态即草稿状态，避免切走再回来又冒出已发送内容）
+    if (current.id) delete draftsRef.current[current.id]
     lastEventAtRef.current = Date.now()
     runningToolsRef.current = 0
     resetBlocks()   // 新回合：清掉上一回合遗留的 UI blocks，避免旧输出被重复渲染并挤占当前视图
@@ -1925,7 +2108,11 @@ export default function App() {
   const wsList = Object.entries(groups)
     .map(([cwd, list]) => ({ cwd, list: [...list].sort(byUpdatedDesc) }))
     .sort((a, b) => (b.list[0]?.updated_at || '').localeCompare(a.list[0]?.updated_at || ''))
-  const activeModel = settings?.llm_models?.find((m) => m.name === settings.llm_active) || settings?.llm_models?.[0]
+  // 当前会话生效的模型名：会话级指定优先（sessionModels[sid]），否则全局 llm_active。
+  const effectiveModelName = (current?.id && sessionModels[current.id]) || settings?.llm_active || ''
+  const activeModel = settings?.llm_models?.find((m) => m.name === effectiveModelName) || settings?.llm_models?.[0]
+  // 会话是否使用了独立于全局的模型（用于标签上给出提示）
+  const sessionModelOverride = !!(current?.id && sessionModels[current.id] && sessionModels[current.id] !== settings?.llm_active)
   const modelLabel = activeModel ? (activeModel.name || activeModel.model || '未命名模型') : '内置 mock'
   // 上下文窗口：从当前激活模型取；0 表示未配置（不显示 /context_window）
   const contextWindow = Number(activeModel?.context_window) || 0
@@ -2233,7 +2420,7 @@ export default function App() {
                       onClick={() => setModelPickerOpen((v) => !v)}
                     >
                       <span className="pk-ico">✦</span>
-                      <span className="pk-text">{modelLabel}</span>
+                      <span className="pk-text">{modelLabel}{sessionModelOverride ? ' *' : ''}</span>
                       <IcoChevron size={11} />
                     </button>
                     {modelPickerOpen && (
@@ -2242,6 +2429,9 @@ export default function App() {
                           <span className="pk-head-title">切换模型</span>
                           <span className="pk-count">{(settings?.llm_models || []).length}</span>
                         </div>
+                        <div className="pk-sub" title="模型选择按会话隔离：此处只影响当前会话">
+                          {current ? `仅作用于当前会话（${sessionModelOverride ? '已独立指定' : '跟随全局'}）` : '未进入会话：设置为全局默认'}
+                        </div>
                         <div className="pk-list">
                           {(settings?.llm_models || []).map((m) => {
                             const enabled = !!m.base_url?.trim()
@@ -2249,7 +2439,7 @@ export default function App() {
                               <button
                                 type="button"
                                 key={m.name || m.model || m.base_url}
-                                className={`pk-item ${settings.llm_active === m.name ? 'active' : ''}`}
+                                className={`pk-item ${effectiveModelName === m.name ? 'active' : ''}`}
                                 title={m.base_url || ''}
                                 onClick={() => switchModel(m.name)}
                               >
@@ -2259,7 +2449,7 @@ export default function App() {
                                   <span className="pk-item-name">{m.name || '未命名模型'}</span>
                                   <span className="pk-item-desc">{m.model || m.base_url || '未配置模型 ID'}</span>
                                 </span>
-                                {settings.llm_active === m.name && <span className="active-tag">当前</span>}
+                                {effectiveModelName === m.name && <span className="active-tag">当前</span>}
                               </button>
                             )
                           })}
@@ -2537,20 +2727,29 @@ export default function App() {
             <div className="settings-panel-head">
               <span>工具插件</span>
               <span className="spacer" />
+              <button className="btn small"
+                onClick={() => setPluginEditor({ name: '', url: '', enabled: true, varsKeys: [] })}>＋ 添加插件</button>
               <button className="btn small" onClick={refreshPlugins} title="重新读取连接状态">刷新</button>
             </div>
             <div className="mcp-list">
               <p className="hint" style={{ marginTop: 0 }}>
                 外部 HTTP 插件工具以 <code>&lt;plugin&gt;__&lt;tool&gt;</code> 注入 agent 循环；插件需实现三端点 REST 契约
-                （<code>GET /manifest</code> + <code>POST /tools/&lt;tool&gt;/invoke</code>），配置于 <code>%APPDATA%\coder\plugins.json</code>。
-                启用/禁用仅改运行时状态，不写回配置文件。
+                （<code>GET /manifest</code> + <code>POST /tools/&lt;tool&gt;/invoke</code>），配置写回 <code>%APPDATA%\coder\plugins.json</code>。
               </p>
-              {pluginServers.length === 0 && <p className="hint">未配置插件（<code>%APPDATA%\coder\plugins.json</code>）</p>}
+              {pluginEditor && (
+                <PluginEditor init={pluginEditor} busy={!!pluginBusy}
+                  onSave={savePlugin} onCancel={() => setPluginEditor(null)} />
+              )}
+              {pluginServers.length === 0 && !pluginEditor && (
+                <p className="hint">未配置插件（点「＋ 添加插件」新建，或编辑 <code>%APPDATA%\coder\plugins.json</code>）</p>
+              )}
               {pluginServers.map((s) => (
                 <PluginCard key={s.name} s={s} busy={!!pluginBusy}
                   onReconnect={() => pluginOp(s.name, 'reconnect')}
                   onStop={() => pluginOp(s.name, 'stop')}
-                  onToggle={(en) => togglePluginEnabled(s.name, en)} />
+                  onToggle={(en) => togglePluginEnabled(s.name, en)}
+                  onEdit={() => setPluginEditor({ originalName: s.name, name: s.name, url: s.url, enabled: s.enabled !== false, varsKeys: s.vars_keys || [] })}
+                  onDelete={() => deletePlugin(s)} />
               ))}
             </div>
             </>}

@@ -87,7 +87,9 @@ pub async fn generate_for_session(
     if !is_default_title(&session.title, &session.cwd) {
         return None; // 已被手动/子代理改过，不覆盖
     }
-    let cfg = crate::settings::active_model(&state.db)?;
+    // 标题生成跟随**该会话**的模型（会话级指定优先，回退全局），
+    // 与主对话保持一致——否则用会话模型 A 的会话会得到由模型 B 生成的标题。
+    let cfg = crate::settings::active_model_for_session(&state.db, Some(session_id))?;
     if cfg.base_url.trim().is_empty() {
         return None; // 未配置模型（mock 模式）：跳过
     }
@@ -98,6 +100,9 @@ pub async fn generate_for_session(
         context_window: cfg.context_window,
         max_tokens: cfg.max_tokens.min(TITLE_MAX_TOKENS),
         vision: cfg.vision,
+        // 标题调用与主对话**不是同一个上游前缀**（独立 system + 独立 messages），
+        // 若沿用会话 id 会让中转把它当作同会话请求而牵动主对话的渠道粘性；留空即不发该头。
+        session_id: String::new(),
     };
 
     let preview: String = user_content.chars().take(INPUT_PREVIEW_CHARS).collect();

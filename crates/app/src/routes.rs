@@ -28,6 +28,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/session", post(create_session))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", delete(delete_session))
+        .route("/api/sessions/:id/model", post(set_session_model))
         .route("/api/pins/toggle", post(toggle_pin))
         .route("/api/sessions/:id/messages", get(list_messages))
         .route("/api/sessions/:id/tokens", get(session_tokens))
@@ -41,7 +42,8 @@ pub fn router() -> Router<SharedState> {
         .route("/api/mcp/servers/:name/reconnect", post(mcp_reconnect))
         .route("/api/mcp/servers/:name/stop", post(mcp_stop))
         .route("/api/mcp/servers/:name/enabled", post(mcp_set_enabled))
-        .route("/api/plugins/servers", get(list_plugins))
+        .route("/api/plugins/servers", get(list_plugins).post(plugin_upsert))
+        .route("/api/plugins/servers/:name", delete(plugin_remove))
         .route("/api/plugins/servers/:name/reconnect", post(plugin_reconnect))
         .route("/api/plugins/servers/:name/stop", post(plugin_stop))
         .route("/api/plugins/servers/:name/enabled", post(plugin_set_enabled))
@@ -95,12 +97,15 @@ async fn list_sessions(
     // 置顶集合：会话 DTO 里带上 `pinned`，前端据此排出「置顶」分组（无需额外往返）。
     let pins = crate::pins::load(&state.db);
     let pinned_set: std::collections::HashSet<&str> = pins.iter().map(String::as_str).collect();
+    // 会话级模型选择集合：DTO 里带上 `model`（未指定为 undefined）→ 前端按会话显示/恢复。
+    let session_models = crate::session_models::load(&state.db);
     match state.db.list_sessions_with_runs(!q.include_subagents) {
         Ok(rows) => {
             let dtos: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|(s, brief)| {
                     let pinned = pinned_set.contains(s.id.as_str());
+                    let model = session_models.get(&s.id);
                     serde_json::json!({
                         "id": s.id,
                         "cwd": s.cwd,
@@ -108,12 +113,48 @@ async fn list_sessions(
                         "created_at": s.created_at,
                         "updated_at": s.updated_at,
                         "pinned": pinned,
+                        "model": model,
                         "active_run": brief,
                     })
                 })
                 .collect();
             Json(dtos).into_response()
         }
+        Err(e) => server_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionModelReq {
+    /// 模型名（须存在于 llm_models 的 name）；空串 = 清除该会话的显式指定（回退全局）。
+    model: String,
+}
+
+/// 设置某会话使用的模型（会话级隔离，互不影响）。返回 `{ ok, model }`。
+///
+/// 校验：会话必须存在；非空的 model 必须在 llm_models 中（按 name），否则 400
+/// （避免会话被指定到一个不存在的模型而无声退回 mock）。空串表示「跟随全局」。
+async fn set_session_model(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SessionModelReq>,
+) -> Response {
+    if state.db.get_session(&id).ok().flatten().is_none() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+    }
+    let model = req.model.trim();
+    if !model.is_empty() {
+        let exists = crate::settings::load_models(&state.db).iter().any(|m| m.name == model);
+        if !exists {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": format!("模型不存在: {model}")})),
+            )
+                .into_response();
+        }
+    }
+    match crate::session_models::set(&state.db, &id, model) {
+        Ok(applied) => Json(serde_json::json!({ "ok": true, "model": applied })).into_response(),
         Err(e) => server_err(e),
     }
 }
@@ -145,6 +186,8 @@ async fn delete_session(State(state): State<SharedState>, AxumPath(id): AxumPath
         Ok(_) => {
             // 同步剔除置顶残留（会话已不存在，避免下次列表读到悬空 id）
             let _ = crate::pins::remove(&state.db, &id);
+            // 同步剔除会话级模型选择残留
+            let _ = crate::session_models::remove(&state.db, &id);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => server_err(e),
@@ -606,11 +649,65 @@ struct PluginEnabledReq {
     enabled: bool,
 }
 
-/// 启用/禁用插件（禁用即断开，启用立即连接）。
+/// 新增/编辑插件配置（写回 `plugins.json`）。
 ///
-/// 注意：插件配置存于 `plugins.json`，本接口只改**运行时**启停状态，不写回文件
-/// （与 MCP 的 `set_enabled` 写回 mcp.json 不同——插件配置以文件为唯一事实源，
-/// 需要持久化启停请直接编辑 plugins.json 的 `enabled` 字段）。
+/// body：`{ name, url, vars?, enabled?, original_name? }`。
+/// `original_name` 存在则为编辑既有插件（允许改名）；否则为新增。
+/// 校验失败返回 400，写回失败返回 500。成功后返回最新插件状态列表。
+async fn plugin_upsert(State(state): State<SharedState>, Json(req): Json<PluginUpsertReq>) -> Response {
+    let config = crate::plugins::PluginConfig {
+        name: req.name,
+        url: req.url,
+        vars: req.vars,
+        enabled: req.enabled,
+    };
+    match state.plugins.upsert(config, req.original_name.as_deref()).await {
+        Ok(()) => Json(serde_json::json!({
+            "ok": true,
+            "servers": state.plugins.status().await,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PluginUpsertReq {
+    name: String,
+    url: String,
+    /// 变量键值（如上认证 token）；缺省不写 set。
+    #[serde(default)]
+    vars: std::collections::HashMap<String, String>,
+    /// 是否启用（缺省 true）
+    #[serde(default = "plugin_default_enabled")]
+    enabled: bool,
+    /// 编辑既有插件时传旧名（允许改名）；新增时不传。
+    #[serde(default)]
+    original_name: Option<String>,
+}
+
+fn plugin_default_enabled() -> bool {
+    true
+}
+
+/// 删除插件（内存 + 写回 `plugins.json`）；未找到返回 404。
+async fn plugin_remove(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+    match state.plugins.remove(&name).await {
+        Ok(true) => Json(serde_json::json!({
+            "ok": true,
+            "servers": state.plugins.status().await,
+        }))
+        .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": format!("未找到插件 `{name}`")})),
+        )
+            .into_response(),
+        Err(e) => server_err(anyhow::anyhow!(e)),
+    }
+}
+
+/// 启用/禁用插件（禁用即断开，启用立即连接）。**写回 `plugins.json`**（持久化 enabled）。
 async fn plugin_set_enabled(
     State(state): State<SharedState>,
     AxumPath(name): AxumPath<String>,

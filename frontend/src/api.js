@@ -26,6 +26,9 @@ export const getMessages = (id, options = {}) => {
 }
 export const createSession = (cwd) => api('/api/session', { method: 'POST', body: JSON.stringify({ cwd }) })
 export const deleteSession = (id) => api(`/api/sessions/${id}`, { method: 'DELETE' })
+// 设置某会话使用的模型（会话级隔离；空 model = 清除该会话指定，回退全局）。返回 { ok, model }
+export const setSessionModel = (sessionId, model) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/model`, { method: 'POST', body: JSON.stringify({ model }) })
 // 置顶/取消置顶某会话（侧栏「置顶」分组）；返回 { pinned, pins }
 export const togglePin = (sessionId) =>
   api('/api/pins/toggle', { method: 'POST', body: JSON.stringify({ session_id: sessionId }) })
@@ -63,9 +66,16 @@ export const mcpSetEnabled = (name, enabled) =>
 export const getPlugins = () => api('/api/plugins/servers')
 export const pluginAction = (name, action) =>
   api(`/api/plugins/servers/${encodeURIComponent(name)}/${action}`, { method: 'POST', body: '{}' })
-// 注意：插件的 enabled 只改运行时状态，不写回 plugins.json（配置文件为唯一事实源）
+// 注意：插件的 enabled 会写回 plugins.json（持久化）
 export const pluginSetEnabled = (name, enabled) =>
   api(`/api/plugins/servers/${encodeURIComponent(name)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) })
+// 新增/编辑插件（写回 plugins.json）：originalName 存在则为编辑（允许改名），否则新增。
+// 返回 { ok, servers }
+export const pluginUpsert = (cfg) =>
+  api('/api/plugins/servers', { method: 'POST', body: JSON.stringify(cfg) })
+// 删除插件（内存 + 写回 plugins.json）；返回 { ok, servers }
+export const pluginDelete = (name) =>
+  api(`/api/plugins/servers/${encodeURIComponent(name)}`, { method: 'DELETE' })
 
 /**
  * 任务模型（前后端彻底分离）：

@@ -477,7 +477,7 @@ impl PluginManager {
         self.connect_many(&[name.to_string()]).await;
     }
 
-    /// 运行时启用/禁用插件（**不写回 plugins.json**——插件配置以文件为唯一事实源）。
+    /// 启用/禁用插件：更新内存配置 → 写回 plugins.json → 禁用则断开、启用则立即连接。
     /// 禁用即断开（Idle）；启用立即连接（连接失败仅标记 Failed，不报错）。
     pub async fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
         {
@@ -490,12 +490,107 @@ impl PluginManager {
                 p.status = PluginStatus::Idle;
             }
         }
+        self.persist_config()
+            .await
+            .map_err(|e| format!("写回 plugins.json 失败: {e}"))?;
         if enabled {
             tracing::info!(plugin = %name, "插件已启用，立即连接");
             self.connect_many(&[name.to_string()]).await;
         } else {
             tracing::info!(plugin = %name, "插件已禁用");
         }
+        Ok(())
+    }
+
+    /// 新增或编辑插件配置并写回 `plugins.json`。
+    ///
+    /// `original_name` 为 `Some(旧名)` 表示**编辑**该插件（允许改名，改名后按新名连接）；
+    /// `None` 表示**新增**（名字已存在则报错，避免静默覆盖）。
+    /// 校验：`name` 非空且不含分隔符 `__`；`url` 非空（trim 后）。
+    /// 写入后：新增/改名 → 断开旧名（若有）并以新配置连接；仅改 url/vars → 重连以拉取新 manifest。
+    pub async fn upsert(
+        &self,
+        config: PluginConfig,
+        original_name: Option<&str>,
+    ) -> Result<(), String> {
+        let name = config.name.trim().to_string();
+        if name.is_empty() {
+            return Err("插件名不能为空".to_string());
+        }
+        if name.contains(TOOL_SEPARATOR) {
+            return Err(format!("插件名不能包含 `{TOOL_SEPARATOR}`"));
+        }
+        if config.url.trim().is_empty() {
+            return Err("插件 url 不能为空".to_string());
+        }
+        let mut new_config = config;
+        new_config.name = name.clone();
+
+        let old_name = {
+            let mut guard = self.plugins.write().await;
+            match original_name {
+                Some(orig) => {
+                    // 编辑：先做名字占用校验（先于可变借用），再定位条目
+                    if orig != name && guard.iter().any(|p| p.config.name == name) {
+                        return Err(format!("插件名 `{name}` 已存在"));
+                    }
+                    let Some(p) = guard.iter_mut().find(|p| p.config.name == orig) else {
+                        return Err(format!("未找到插件 `{orig}`"));
+                    };
+                    p.config = new_config.clone();
+                    p.status = PluginStatus::Idle; // 配置已变，置 Idle 待重连
+                    orig.to_string()
+                }
+                None => {
+                    if guard.iter().any(|p| p.config.name == name) {
+                        return Err(format!("插件名 `{name}` 已存在"));
+                    }
+                    guard.push(Plugin {
+                        config: new_config.clone(),
+                        status: PluginStatus::Idle,
+                    });
+                    name.clone()
+                }
+            }
+        };
+        self.persist_config()
+            .await
+            .map_err(|e| format!("写回 plugins.json 失败: {e}"))?;
+        tracing::info!(plugin = %name, original = %old_name, "插件配置已保存");
+        // 启用态才连接（禁用态保持 Idle）
+        if new_config.enabled {
+            self.connect_many(&[name.clone()]).await;
+        }
+        Ok(())
+    }
+
+    /// 删除插件（内存 + 写回 `plugins.json`）。返回是否找到该插件。
+    pub async fn remove(&self, name: &str) -> Result<bool, String> {
+        let removed = {
+            let mut guard = self.plugins.write().await;
+            let before = guard.len();
+            guard.retain(|p| p.config.name != name);
+            before != guard.len()
+        };
+        if !removed {
+            return Ok(false);
+        }
+        self.persist_config()
+            .await
+            .map_err(|e| format!("写回 plugins.json 失败: {e}"))?;
+        tracing::info!(plugin = %name, "插件已删除");
+        Ok(true)
+    }
+
+    /// 把当前内存配置写回 `plugins.json`（保持声明顺序）。
+    async fn persist_config(&self) -> anyhow::Result<()> {
+        let guard = self.plugins.read().await;
+        let cfg = PluginConfigFile {
+            plugins: guard.iter().map(|p| p.config.clone()).collect(),
+        };
+        let json = serde_json::to_string_pretty(&cfg)?;
+        let path = self.data_dir.join("plugins.json");
+        std::fs::write(&path, json)?;
         Ok(())
     }
 
@@ -955,5 +1050,128 @@ mod tests {
         assert!(e.contains("500"), "错误应含状态码: {e}");
         assert!(e.contains("boom"), "错误应含响应正文: {e}");
         handle.abort();
+    }
+
+    fn cfg(name: &str, url: &str) -> PluginConfig {
+        PluginConfig {
+            name: name.into(),
+            url: url.into(),
+            vars: HashMap::new(),
+            enabled: true,
+        }
+    }
+
+    /// 新增插件（无 original_name）→ 写回 plugins.json；重读新管理器能看到该条目。
+    #[tokio::test]
+    async fn 新增插件并写回文件() {
+        let dir = tmp_dir("upsert-add");
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        assert!(mgr.status().await.is_empty());
+        mgr.upsert(cfg("demo", "http://127.0.0.1:9"), None).await.unwrap();
+        let st = mgr.status().await;
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0]["name"], serde_json::json!("demo"));
+        // 写回文件 → 重读新管理器能恢复配置
+        let text = std::fs::read_to_string(dir.join("plugins.json")).unwrap();
+        assert!(text.contains("demo"));
+        let mgr2 = PluginManager::load(&dir, reqwest::Client::new());
+        assert_eq!(mgr2.status().await.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重名新增 → 报错且不写文件（不静默覆盖）。
+    #[tokio::test]
+    async fn 重名新增被拒绝() {
+        let dir = tmp_dir("upsert-dup");
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        mgr.upsert(cfg("a", "http://127.0.0.1:9"), None).await.unwrap();
+        let e = mgr.upsert(cfg("a", "http://127.0.0.1:10"), None).await.unwrap_err();
+        assert!(e.contains("已存在"), "应报名重复: {e}");
+        assert_eq!(mgr.status().await.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编辑：改 url 与 vars 生效并写回，启用态下会尝试连接（此处指向不可达端口 → failed，不 panic）。
+    #[tokio::test]
+    async fn 编辑插件改url与vars并写回() {
+        let dir = tmp_dir("upsert-edit");
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        mgr.upsert(cfg("gh", "http://127.0.0.1:1"), None).await.unwrap();
+        let mut edited = cfg("gh", "http://127.0.0.1:2");
+        edited.vars.insert("token".into(), "tok-1".into());
+        edited.enabled = false; // 禁用避免触网，专注验证配置落盘
+        mgr.upsert(edited, Some("gh")).await.unwrap();
+        let st = mgr.status().await;
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0]["url"], serde_json::json!("http://127.0.0.1:2"));
+        assert_eq!(st[0]["vars_keys"], serde_json::json!(["token"]));
+        assert_eq!(st[0]["enabled"], serde_json::json!(false));
+        // 文件已更新（含新 url，且未泄漏变量值）
+        let text = std::fs::read_to_string(dir.join("plugins.json")).unwrap();
+        assert!(text.contains("127.0.0.1:2"));
+        assert!(text.contains("tok-1"), "vars 值应写入文件（仅状态 API 不回显）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 编辑时改名：旧名消失、新名生效。
+    #[tokio::test]
+    async fn 编辑插件改名() {
+        let dir = tmp_dir("upsert-rename");
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        let mut c = cfg("old", "http://127.0.0.1:9");
+        c.enabled = false;
+        mgr.upsert(c, None).await.unwrap();
+        let mut renamed = cfg("new", "http://127.0.0.1:9");
+        renamed.enabled = false;
+        mgr.upsert(renamed, Some("old")).await.unwrap();
+        let st = mgr.status().await;
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0]["name"], serde_json::json!("new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 非法配置被拒：空名 / 含分隔符 / 空 url。
+    #[tokio::test]
+    async fn 非法配置被拒绝() {
+        let dir = tmp_dir("upsert-invalid");
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        assert!(mgr.upsert(cfg("  ", "http://h"), None).await.is_err());
+        assert!(mgr.upsert(cfg("a__b", "http://h"), None).await.is_err());
+        assert!(mgr.upsert(cfg("ok", "   "), None).await.is_err());
+        assert!(mgr.status().await.is_empty(), "非法配置不得入库");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 删除插件 → 内存移除 + 写回文件；重复删返回 false。
+    #[tokio::test]
+    async fn 删除插件并写回文件() {
+        let dir = tmp_dir("remove");
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        let mut c = cfg("gone", "http://127.0.0.1:9");
+        c.enabled = false;
+        mgr.upsert(c, None).await.unwrap();
+        assert!(mgr.remove("gone").await.unwrap());
+        assert!(mgr.status().await.is_empty());
+        assert!(!mgr.remove("gone").await.unwrap(), "重复删除应返回 false");
+        let text = std::fs::read_to_string(dir.join("plugins.json")).unwrap();
+        assert!(!text.contains("gone"), "删除后文件不应再含该插件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// enabled 持久化：set_enabled 后重读新管理器，开关状态保留。
+    #[tokio::test]
+    async fn 启停写回文件() {
+        let dir = tmp_dir("enabled-persist");
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [ { "name": "p", "url": "http://127.0.0.1:1" } ] }"#,
+        )
+        .unwrap();
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        mgr.set_enabled("p", false).await.unwrap();
+        let mgr2 = PluginManager::load(&dir, reqwest::Client::new());
+        let st = mgr2.status().await;
+        assert_eq!(st[0]["enabled"], serde_json::json!(false), "禁用应持久化");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

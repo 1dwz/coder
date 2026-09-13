@@ -74,8 +74,11 @@ pub struct ToolSchema {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
+    /// 网关根地址（不含 `/chat/completions`）
     pub base_url: String,
+    /// 上游 API Key（`Authorization: Bearer <key>`）
     pub api_key: String,
+    /// 模型名（请求体 `model` 字段）
     pub model: String,
     /// 上下文窗口（tokens），0 = 未设置（不裁剪历史）
     pub context_window: u64,
@@ -83,6 +86,10 @@ pub struct LlmConfig {
     pub max_tokens: u64,
     /// 模型是否支持图片输入
     pub vision: bool,
+    /// 会话 id（随请求头发 `X-Session-Id`，空串表示不发）。上游中转按它做
+    /// **会话粘性**：同一会话固定路由到同一渠道，前缀缓存才不会因换渠道而全部落空。
+    #[serde(default)]
+    pub session_id: String,
 }
 
 /// 一次 LLM 调用的 token 用量。
@@ -247,6 +254,30 @@ fn endpoint(cfg: &LlmConfig) -> String {
     format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'))
 }
 
+/// 会话粘性请求头名。
+///
+/// 上游中转（如 octopus）用它把同一会话固定到同一渠道/账号；不发时中转只能按
+/// 请求内容指纹推导会话，而内容前缀一变（裁剪历史、换模型、改 system）就换会话，
+/// 于是换渠道 → 上游前缀缓存整段落空。
+///
+/// 取值即 `db::make_session_id` 的输出（32 字符，只含 `[0-9a-f-]`），天然是合法
+/// HTTP header 值。
+const HEADER_SESSION_ID: &str = "X-Session-Id";
+
+/// 请求发出前统一装配请求头。
+/// 空 `session_id` 表示「无会话上下文」（如标题生成），此时不发该头，
+/// 保证单次调用的请求头与旧行为逐字节一致。
+fn apply_headers(
+    mut req: reqwest::RequestBuilder,
+    cfg: &LlmConfig,
+) -> reqwest::RequestBuilder {
+    req = req.bearer_auth(&cfg.api_key);
+    if !cfg.session_id.is_empty() {
+        req = req.header(HEADER_SESSION_ID, &cfg.session_id);
+    }
+    req
+}
+
 // ---------------------------------------------------------------------------
 // 请求构造（本层消息 → OpenAI 请求 JSON）
 // ---------------------------------------------------------------------------
@@ -344,9 +375,7 @@ async fn post_once(
     cfg: &LlmConfig,
     body: &serde_json::Value,
 ) -> Result<reqwest::Response, LlmError> {
-    let resp = client
-        .post(endpoint(cfg))
-        .bearer_auth(&cfg.api_key)
+    let resp = apply_headers(client.post(endpoint(cfg)), cfg)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
         .json(body)
@@ -806,9 +835,7 @@ pub async fn chat_stream(
     tools: &[ToolSchema],
 ) -> Result<StreamReceiver, LlmError> {
     let body = build_request(cfg, messages, tools, true);
-    let resp = client
-        .post(endpoint(cfg))
-        .bearer_auth(&cfg.api_key)
+    let resp = apply_headers(client.post(endpoint(cfg)), cfg)
         .header("Content-Type", "application/json")
         .header("Accept", "text/event-stream")
         .json(&body)
@@ -1413,6 +1440,7 @@ mod tests {
             context_window: 300_000,
             max_tokens: 128_000,
             vision: false,
+            session_id: String::new(),
         };
         assert_eq!(endpoint(&cfg), "http://127.0.0.1:3099/v1/chat/completions");
         let messages = vec![ChatMessage {
@@ -1553,6 +1581,7 @@ mod tests {
             context_window: 300_000,
             max_tokens: 0,
             vision: false,
+            session_id: String::new(),
         };
         let client = build_client();
         let messages = vec![ChatMessage {
@@ -1588,6 +1617,7 @@ mod tests {
             context_window: 300_000,
             max_tokens: 0,
             vision: false,
+            session_id: String::new(),
         };
         let client = build_client();
         let messages = vec![ChatMessage {
@@ -1625,6 +1655,7 @@ mod tests {
             context_window: 300_000,
             max_tokens: 0,
             vision: false,
+            session_id: String::new(),
         };
         let client = build_client();
         let messages = vec![ChatMessage {
@@ -1669,5 +1700,121 @@ mod tests {
             }
         }
         eprintln!("折叠结果: content={:?} finish={:?} usage={:?}", message.content, finish_reason, usage);
+    }
+
+    /// 会话粘性请求头：真实 HTTP mock 网关，断言 coder **确实**发了 `X-Session-Id`。
+    ///
+    /// 上游中转（octopus 等）按该头做会话 → 渠道粘性；不发时只能按内容指纹推导会话，
+    /// 内容前缀一变（裁剪历史 / 换模型 / 改 system）就换会话 → 换渠道 → 上游前缀缓存整段落空。
+    /// 因此这条不是「加了个头」的装饰性断言：它守护的是「缓存不因内容漂移而失效」。
+    #[tokio::test]
+    async fn 会话id请求头随流式与非流式请求发出() {
+        use axum::extract::State as AxumState;
+        use axum::http::HeaderMap;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Seen {
+            /// 每次请求收到的 `x-session-id`（缺失记空串），按到达顺序累积
+            sessions: Arc<Mutex<Vec<String>>>,
+            /// 是否收到 Authorization（bearer_auth 未被覆盖的旁证）
+            authed: Arc<Mutex<Vec<bool>>>,
+        }
+
+        async fn handler(
+            AxumState(seen): AxumState<Seen>,
+            headers: HeaderMap,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> Response {
+            seen.sessions.lock().unwrap().push(
+                headers
+                    .get("x-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            seen.authed
+                .lock()
+                .unwrap()
+                .push(headers.contains_key("authorization"));
+            if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
+                // 极简 SSE：一条正文增量 + finish_reason 首包收尾
+                let sse = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    sse,
+                )
+                    .into_response()
+            } else {
+                axum::Json(serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                }))
+                .into_response()
+            }
+        }
+
+        let seen = Seen {
+            sessions: Arc::new(Mutex::new(Vec::new())),
+            authed: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(handler))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_client();
+        let messages = vec![ChatMessage {
+            role: "user".into(),
+            content: Some("hi".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        }];
+        let base = |session: &str| LlmConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "root".into(),
+            model: "m".into(),
+            context_window: 0,
+            max_tokens: 0,
+            vision: false,
+            session_id: session.into(),
+        };
+
+        // ① 流式：带 session → 必须发出
+        let cfg = base("sess-stream-1");
+        let mut rx = chat_stream(&client, &cfg, &messages, &[]).await.expect("建立流式请求");
+        while let Some(ev) = rx.recv().await {
+            if ev.is_err() {
+                panic!("mock SSE 不应产生错误事件: {ev:?}");
+            }
+        }
+        // ② 非流式：带 session → 必须发出
+        chat_full(&client, &cfg, &messages, &[]).await.expect("非流式请求");
+        // ③ 空 session（标题调用）→ 不得发出（保持与旧请求逐字节一致）
+        let cfg_empty = base("");
+        chat_full(&client, &cfg_empty, &messages, &[]).await.expect("空 session 非流式请求");
+
+        server.abort();
+        let got = seen.sessions.lock().unwrap().clone();
+        assert_eq!(got.len(), 3, "mock 应收到 3 次请求: {got:?}");
+        assert_eq!(got[0], "sess-stream-1", "流式请求必须带 X-Session-Id");
+        assert_eq!(got[1], "sess-stream-1", "非流式请求必须带 X-Session-Id");
+        assert_eq!(got[2], "", "空 session 不得发 X-Session-Id");
+        assert!(
+            seen.authed.lock().unwrap().iter().all(|b| *b),
+            "三条请求都必须保留 Authorization（bearer_auth 不能被覆盖掉）"
+        );
     }
 }

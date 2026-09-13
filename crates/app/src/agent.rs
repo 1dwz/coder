@@ -164,7 +164,7 @@ async fn run_exec(
     state.plugins.ensure_all_connected().await;
 
     // 未配置 LLM → mock 回复，保证开箱可跑
-    let llm_cfg = load_llm_config(&state).await;
+    let llm_cfg = load_llm_config(&state, session_id).await;
     let Some(mut cfg) = llm_cfg else {
         let tools: Vec<String> = state
             .tools
@@ -1660,8 +1660,12 @@ fn read_file_ref(cwd: &str, rel: &str) -> String {
     }
 }
 
-async fn load_llm_config(state: &AppState) -> Option<LlmConfig> {
-    let cfg = crate::settings::active_model(&state.db)?;
+/// 读取某会话的 LLM 配置：**会话级模型优先**（`session_models`），未指定回退全局 `llm_active`。
+///
+/// 模型选择因此成为会话级属性：两个会话可同时使用不同模型；
+/// 会话未显式指定（或指定的模型已失效）时行为与旧版全局选择逐一一致。
+async fn load_llm_config(state: &AppState, session_id: &str) -> Option<LlmConfig> {
+    let cfg = crate::settings::active_model_for_session(&state.db, Some(session_id))?;
     Some(LlmConfig {
         base_url: cfg.base_url,
         api_key: cfg.api_key,

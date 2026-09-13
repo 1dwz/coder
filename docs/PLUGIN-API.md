@@ -33,8 +33,10 @@ coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插�
 | `vars` | 否 | 变量键值对（如认证 token）。每个 `key` → 请求头 `X-Coder-Var-<key>`。**不回显、不写日志** |
 | `enabled` | 否 | 默认 `true`；`false` 的插件不连接也不暴露工具 |
 
-> 配置以**文件为唯一事实源**。设置页的「启用/禁用」只改运行时状态，**不写回** `plugins.json`；
-> 需要持久化启停请直接编辑文件的 `enabled` 字段。
+> 配置以**文件为唯一事实源**，同时**设置页可增删改**（后端写回本文件）：
+> - 设置页「插件 → ＋ 添加插件」新建、卡片「编辑」「删除」；「启用/禁用」开关也会写回 `enabled`。
+> - `vars` 值**不回显**：状态 API 只给键名；编辑时键值行留空 = 不修改该键（清空某键则点行尾「×」）。
+> - 也可直接手工编辑本文件。
 
 ---
 
@@ -138,12 +140,17 @@ coder **不调用**此端点；仅供插件自检 / 运维探活使用。
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
 | `/api/plugins/servers` | GET | 插件列表与连接状态（**只回 vars 键名，不回值**）+ 工具清单 + 是否含系统指令 |
+| `/api/plugins/servers` | POST | 新增/编辑插件并**写回 `plugins.json`**。body `{name, url, vars?, enabled?, original_name?}`；`original_name` 存在则为编辑（允许改名），否则新增。校验失败 400 |
+| `/api/plugins/servers/:name` | DELETE | 删除插件（内存 + 写回 `plugins.json`）；未找到 404 |
 | `/api/plugins/servers/:name/reconnect` | POST | 断开后立即重连 |
 | `/api/plugins/servers/:name/stop` | POST | 断开（工具从 agent 循环移除，直到重连/重启） |
-| `/api/plugins/servers/:name/enabled` | POST | 运行时启用/禁用（body `{"enabled": true|false}`；不写回配置文件） |
+| `/api/plugins/servers/:name/enabled` | POST | 启用/禁用（body `{"enabled": true|false}`；**写回配置文件**） |
 | `/api/tools` | GET | 含 `plugin_tools` 字段（已连接插件的工具清单） |
 
 状态取值：`connected`（已连接）/ `connecting`（连接中）/ `failed`（失败，带 `error`）/ `idle`（未连接）。
+
+新增/编辑与删除均返回 `{ ok, servers: [...] }`（最新插件状态列表），前端据此免二次拉取。
+新增/编辑失败（空名 / 含 `__` / 空 url / 重名）返回 400 + `{error}`。
 
 ---
 

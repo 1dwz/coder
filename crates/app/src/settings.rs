@@ -57,19 +57,34 @@ pub fn load_models(db: &Db) -> Vec<ModelCfg> {
 
 /// 当前选中的模型；未设置时取第一个。base_url 为空视作未配置（mock 模式）。
 pub fn active_model(db: &Db) -> Option<ModelCfg> {
+    active_model_for_session(db, None)
+}
+
+/// 解析某会话应使用的模型：**会话级指定优先**（`session_models`），
+/// 未指定则回退全局 `llm_active`，再回退第一个模型。
+/// 会话显式指定的模型名不存在（已被删/改名）时同样回退全局，避免会话「卡死」在失效模型上。
+/// `session_id` 为 None 或未指定时等价于纯全局选择。
+pub fn active_model_for_session(db: &Db, session_id: Option<&str>) -> Option<ModelCfg> {
     let models = load_models(db);
     if models.is_empty() {
         return None;
     }
-    let active = get(db, "llm_active");
-    let pick = models
-        .iter()
-        .find(|m| m.name == active)
-        .or_else(|| models.first())?;
+    let session_pick = session_id
+        .and_then(|sid| crate::session_models::get(db, sid))
+        .and_then(|name| models.iter().find(|m| m.name == name).cloned());
+    let fallback = || {
+        let active = get(db, "llm_active");
+        models
+            .iter()
+            .find(|m| m.name == active)
+            .or_else(|| models.first())
+            .cloned()
+    };
+    let pick = session_pick.or_else(fallback)?;
     if pick.base_url.trim().is_empty() {
         return None;
     }
-    Some(pick.clone())
+    Some(pick)
 }
 
 /// Agent 最大迭代次数默认值（设置项 max_iterations，0/未设置 = 默认）
@@ -95,4 +110,57 @@ pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result
         db.set_setting("llm_model", &m.model)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(name: &str, base: &str) -> ModelCfg {
+        ModelCfg {
+            name: name.into(),
+            base_url: base.into(),
+            api_key: String::new(),
+            model: format!("{name}-id"),
+            context_window: 0,
+            max_tokens: 0,
+            vision: false,
+        }
+    }
+
+    fn tmp_db(name: &str) -> (Db, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        (Db::open(&dir).unwrap(), dir)
+    }
+
+    /// 会话级模型解析优先级：会话指定优先于全局；未指定回退全局；
+    /// 会话指定的模型**已失效**（被删/改名）时回退全局而非返回 None。
+    #[test]
+    fn 会话级模型解析_优先级与失效回落() {
+        let (db, dir) = tmp_db("coder-test-active-model-session");
+        let models = vec![model("A", "http://a"), model("B", "http://b")];
+        save_models(&db, &models, "A").unwrap();
+        // 未指定会话 → 全局 A
+        assert_eq!(active_model_for_session(&db, Some("s1")).unwrap().name, "A");
+        assert_eq!(active_model(&db).unwrap().name, "A");
+        // 会话 s1 指定 B → 会话级优先
+        crate::session_models::set(&db, "s1", "B").unwrap();
+        assert_eq!(active_model_for_session(&db, Some("s1")).unwrap().name, "B");
+        // 另一会话 s2 不受影响（隔离）
+        assert_eq!(active_model_for_session(&db, Some("s2")).unwrap().name, "A");
+        // 全局仍为 A
+        assert_eq!(active_model(&db).unwrap().name, "A");
+        // 会话指定了不存在的模型名 → 回退全局（不返回 None）
+        crate::session_models::set(&db, "s1", "不存在的模型").unwrap();
+        assert_eq!(active_model_for_session(&db, Some("s1")).unwrap().name, "A");
+        // 会话指定到一个 base_url 为空的模型 → 视作未配置（None），与全局同口径
+        let models = vec![model("A", "http://a"), model("C", "")];
+        save_models(&db, &models, "A").unwrap();
+        crate::session_models::set(&db, "s1", "C").unwrap();
+        assert!(active_model_for_session(&db, Some("s1")).is_none(), "base_url 为空的会话模型应视作未配置");
+        // None 会话 = 纯全局
+        assert_eq!(active_model_for_session(&db, None).unwrap().name, "A");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

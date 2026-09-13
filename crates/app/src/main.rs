@@ -25,6 +25,7 @@ mod plugins;
 mod rules;
 mod routes;
 mod runs;
+mod session_models;
 mod settings;
 mod skills;
 mod state;
