@@ -117,7 +117,9 @@ mod tests {
     /// 测试隔离：`load` 会读取**全局**身份文件（`<数据目录>/system.md`），并复用
     /// `paths::ENV_LOCK` 与其他改动 `CODER_DATA_DIR` 的测试串行化。
     fn with_data_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
-        let _guard = crate::paths::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::paths::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var("CODER_DATA_DIR").ok();
         std::env::set_var("CODER_DATA_DIR", dir);
         let out = f();
@@ -195,7 +197,9 @@ mod tests {
         let ws = tmp_dir("gbk-ws");
         let data = tmp_dir("gbk-data");
         // "中文GBK测试" 的 GBK 字节
-        let gbk = [0xD6, 0xD0, 0xCE, 0xC4, 0x47, 0x42, 0x4B, 0xB2, 0xE2, 0xCA, 0xD4];
+        let gbk = [
+            0xD6, 0xD0, 0xCE, 0xC4, 0x47, 0x42, 0x4B, 0xB2, 0xE2, 0xCA, 0xD4,
+        ];
         let p = ws.join(PROJECT_IDENTITY_FILE);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, gbk).unwrap();

@@ -55,10 +55,28 @@ pub struct ImagePart {
 
 impl ExecuteResponse {
     pub fn ok(output: impl Into<String>) -> Self {
-        Self { ok: true, output: Some(output.into()), error: None, exit_code: None, duration_ms: None, encoding: None, bom: None, images: Vec::new() }
+        Self {
+            ok: true,
+            output: Some(output.into()),
+            error: None,
+            exit_code: None,
+            duration_ms: None,
+            encoding: None,
+            bom: None,
+            images: Vec::new(),
+        }
     }
 
     pub fn err(error: impl Into<String>) -> Self {
-        Self { ok: false, output: None, error: Some(error.into()), exit_code: None, duration_ms: None, encoding: None, bom: None, images: Vec::new() }
+        Self {
+            ok: false,
+            output: None,
+            error: Some(error.into()),
+            exit_code: None,
+            duration_ms: None,
+            encoding: None,
+            bom: None,
+            images: Vec::new(),
+        }
     }
 }

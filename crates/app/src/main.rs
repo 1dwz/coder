@@ -22,8 +22,8 @@ mod mcp;
 mod paths;
 mod pins;
 mod plugins;
-mod rules;
 mod routes;
+mod rules;
 mod runs;
 mod session_models;
 mod settings;
@@ -44,8 +44,7 @@ use state::{AppState, SharedState};
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -156,7 +155,11 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
         Box::pin(async move {
             let run = match state.runs.create(&session_id, &input) {
                 Ok(r) => r,
-                Err(e) => return Err(anyhow::anyhow!("创建任务失败（会话可能已有任务在运行）: {e}")),
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "创建任务失败（会话可能已有任务在运行）: {e}"
+                    ))
+                }
             };
             let text = agent::run_chat(state, run.id).await;
             match text {
@@ -201,7 +204,10 @@ async fn recover_runs(state: SharedState) {
     if pending.is_empty() {
         return;
     }
-    tracing::warn!("检测到 {} 个未完成任务（进程重启中断），自动恢复执行", pending.len());
+    tracing::warn!(
+        "检测到 {} 个未完成任务（进程重启中断），自动恢复执行",
+        pending.len()
+    );
     for run in pending {
         let st = state.clone();
         tokio::spawn(async move {

@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ClientInfo, ContentBlock, ProtocolVersion};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, ClientInfo, ContentBlock, ProtocolVersion,
+};
 use rmcp::service::RunningService;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
@@ -97,12 +99,20 @@ impl McpServerConfig {
 
     fn connect_timeout(&self) -> Duration {
         let t = self.timeout();
-        if t > Duration::from_millis(500) { t } else { DEFAULT_CONNECT_TIMEOUT }
+        if t > Duration::from_millis(500) {
+            t
+        } else {
+            DEFAULT_CONNECT_TIMEOUT
+        }
     }
 
     fn call_timeout(&self) -> Duration {
         let t = self.timeout();
-        if t > Duration::from_millis(500) { t } else { DEFAULT_CALL_TIMEOUT }
+        if t > Duration::from_millis(500) {
+            t
+        } else {
+            DEFAULT_CALL_TIMEOUT
+        }
     }
 }
 
@@ -297,7 +307,9 @@ impl McpManager {
         for s in guard.iter_mut() {
             if names.contains(&s.name) && matches!(s.status, McpStatus::Connecting) {
                 tracing::error!(server = %s.name, "MCP 连接未返回结果，标记为失败");
-                s.status = McpStatus::Failed { error: "连接未返回结果（任务异常终止）".to_string() };
+                s.status = McpStatus::Failed {
+                    error: "连接未返回结果（任务异常终止）".to_string(),
+                };
             }
         }
     }
@@ -327,7 +339,11 @@ impl McpManager {
     ///   而真实原因往往是「工具名幻觉/不存在」）；
     /// - server 已配置但当前未连接 → `Some({ok:false, error:"未连接"})`，如实告知可重连；
     /// - server 已连接 → 转发调用，超时/失败都返回结构化结果。
-    pub async fn call_by_full_name(&self, full_name: &str, args: &serde_json::Value) -> Option<serde_json::Value> {
+    pub async fn call_by_full_name(
+        &self,
+        full_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<serde_json::Value> {
         let (server_name, tool) = split_full_name(full_name)?;
         // 先确认该 server 确实在配置中；不在则视为「不是 MCP 工具」→ None（回落内置）
         let (configured, running) = {
@@ -407,9 +423,11 @@ impl McpManager {
                 let (status, error, tools) = match &s.status {
                     McpStatus::Idle => ("idle", None, Vec::new()),
                     McpStatus::Connecting => ("connecting", None, Vec::new()),
-                    McpStatus::Connected { tools, .. } => {
-                        ("connected", None, tools.iter().map(|t| t.name.clone()).collect())
-                    }
+                    McpStatus::Connected { tools, .. } => (
+                        "connected",
+                        None,
+                        tools.iter().map(|t| t.name.clone()).collect(),
+                    ),
                     McpStatus::Failed { error } => ("failed", Some(error.clone()), Vec::new()),
                 };
                 serde_json::json!({
@@ -464,7 +482,9 @@ impl McpManager {
             McpStatus::Failed { error } => {
                 serde_json::json!({ "ok": false, "name": name, "status": "failed", "error": error })
             }
-            _ => serde_json::json!({ "ok": false, "name": name, "status": "idle", "error": "连接未建立（lazy 未触发或已断开）" }),
+            _ => {
+                serde_json::json!({ "ok": false, "name": name, "status": "idle", "error": "连接未建立（lazy 未触发或已断开）" })
+            }
         }
     }
 
@@ -480,7 +500,9 @@ impl McpManager {
                 s.status = McpStatus::Idle;
             }
         }
-        self.persist_config().await.map_err(|e| format!("写回 mcp.json 失败: {e}"))?;
+        self.persist_config()
+            .await
+            .map_err(|e| format!("写回 mcp.json 失败: {e}"))?;
         if enabled {
             tracing::info!(server = %name, "MCP server 已启用，立即连接");
             self.connect_many(&[name.to_string()]).await;
@@ -561,8 +583,8 @@ fn build_transport(cfg: &McpServerConfig) -> Result<Transport, String> {
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }
-        let transport = TokioChildProcess::new(cmd)
-            .map_err(|e| format!("启动子进程 {command} 失败: {e}"))?;
+        let transport =
+            TokioChildProcess::new(cmd).map_err(|e| format!("启动子进程 {command} 失败: {e}"))?;
         Ok(Transport::Child(transport))
     } else {
         Err("配置缺少 command 或 url".into())
@@ -578,10 +600,14 @@ async fn serve_with_timeout(
     let connect = async {
         match transport {
             Transport::Child(t) => {
-                ClientInfo::default().serve_with_lifecycle(t, lifecycle).await
+                ClientInfo::default()
+                    .serve_with_lifecycle(t, lifecycle)
+                    .await
             }
             Transport::Http(t) => {
-                ClientInfo::default().serve_with_lifecycle(t, lifecycle).await
+                ClientInfo::default()
+                    .serve_with_lifecycle(t, lifecycle)
+                    .await
             }
         }
     };
@@ -596,7 +622,13 @@ async fn serve_with_timeout(
 async fn connect_server(
     name: &str,
     cfg: &McpServerConfig,
-) -> Result<(RunningService<rmcp::RoleClient, ClientInfo>, Vec<common::ToolDef>), String> {
+) -> Result<
+    (
+        RunningService<rmcp::RoleClient, ClientInfo>,
+        Vec<common::ToolDef>,
+    ),
+    String,
+> {
     // 1. 握手。双重策略（兼容全部 server）
     //    - 首选 Auto：现代 server 走 server/discover；legacy server（discover 返回 JSON-RPC 错误）自动回落 initialize；
     //    - 个别老 server 在 discover 阶段直接断连（rmcp Auto 不回落这类 transport 错误）→ 二级回退纯 Initialize（标准握手，兼容一切）。
@@ -608,7 +640,9 @@ async fn connect_server(
         Ok(r) => r,
         Err(auto_err) => {
             tracing::debug!(server = %name, "Auto 握手失败，回退 Initialize: {auto_err}");
-            match serve_with_timeout(cfg, build_transport(cfg)?, ClientLifecycleMode::Initialize).await {
+            match serve_with_timeout(cfg, build_transport(cfg)?, ClientLifecycleMode::Initialize)
+                .await
+            {
                 Ok(r) => r,
                 Err(init_err) => {
                     return Err(format!(
@@ -751,7 +785,10 @@ mod tests {
         // 真实入参保留，私有键全部剥离（否则会被 server 的 .strict() schema 拒收）
         assert!(map.contains_key("prompt"));
         assert!(!map.contains_key("cwd"), "cwd 不应转发给外部 server");
-        assert!(!map.contains_key("_vision"), "_vision 不应转发给外部 server");
+        assert!(
+            !map.contains_key("_vision"),
+            "_vision 不应转发给外部 server"
+        );
         assert_eq!(map.len(), 1);
         // 非对象（理论不会发生）→ 空 map，不 panic
         assert!(strip_private_args(&serde_json::json!("x")).is_empty());
@@ -828,8 +865,14 @@ mod tests {
         assert!(ahk.enabled);
         let gh = &cfg.mcp_servers["github"];
         assert!(!gh.enabled);
-        assert_eq!(gh.url.as_deref(), Some("https://api.githubcopilot.com/mcp/"));
-        assert_eq!(gh.headers.get("Authorization").map(String::as_str), Some("Bearer x"));
+        assert_eq!(
+            gh.url.as_deref(),
+            Some("https://api.githubcopilot.com/mcp/")
+        );
+        assert_eq!(
+            gh.headers.get("Authorization").map(String::as_str),
+            Some("Bearer x")
+        );
     }
 
     #[tokio::test]
@@ -867,23 +910,39 @@ mod tests {
 
         // ① 未配置的 server 前缀 → None（让调用方回落内置工具）
         assert!(
-            mgr.call_by_full_name("ghost__do_thing", &serde_json::json!({})).await.is_none(),
+            mgr.call_by_full_name("ghost__do_thing", &serde_json::json!({}))
+                .await
+                .is_none(),
             "未配置 server 的全名必须返回 None，否则会吞掉内置回落"
         );
         // 即便名字是常见幻觉形态（内置工具名 + __ 前缀）也应回落
-        assert!(mgr.call_by_full_name("fs__read_file", &serde_json::json!({})).await.is_none());
-        assert!(mgr.call_by_full_name("read__file", &serde_json::json!({})).await.is_none());
+        assert!(mgr
+            .call_by_full_name("fs__read_file", &serde_json::json!({}))
+            .await
+            .is_none());
+        assert!(mgr
+            .call_by_full_name("read__file", &serde_json::json!({}))
+            .await
+            .is_none());
 
         // ② 已配置但未连接的 server → Some(结构化错误)，如实告知可重连
-        let r = mgr.call_by_full_name("known__some_tool", &serde_json::json!({})).await;
+        let r = mgr
+            .call_by_full_name("known__some_tool", &serde_json::json!({}))
+            .await;
         let r = r.expect("已配置但未连接应返回结构化错误（而非 None）");
         assert_eq!(r["ok"], serde_json::json!(false));
-        assert!(r["error"].as_str().unwrap().contains("未连接"), "错误应说明未连接: {r}");
+        assert!(
+            r["error"].as_str().unwrap().contains("未连接"),
+            "错误应说明未连接: {r}"
+        );
         assert_eq!(r["mcp"]["server"], serde_json::json!("known"));
         assert_eq!(r["mcp"]["tool"], serde_json::json!("some_tool"));
 
         // ③ 无分隔符的名字 → None（不是 MCP 全名）
-        assert!(mgr.call_by_full_name("plainname", &serde_json::json!({})).await.is_none());
+        assert!(mgr
+            .call_by_full_name("plainname", &serde_json::json!({}))
+            .await
+            .is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -919,9 +978,15 @@ mod tests {
         for s in &status {
             let name = s["name"].as_str().unwrap();
             let st = s["status"].as_str().unwrap();
-            assert_ne!(st, "connecting", "server `{name}` 不应残留 connecting（状态机必须收敛）");
+            assert_ne!(
+                st, "connecting",
+                "server `{name}` 不应残留 connecting（状态机必须收敛）"
+            );
             assert_eq!(st, "failed", "server `{name}` 应落到 failed，实际 {st}");
-            assert!(s["error"].as_str().is_some_and(|e| !e.is_empty()), "failed 应带原因");
+            assert!(
+                s["error"].as_str().is_some_and(|e| !e.is_empty()),
+                "failed 应带原因"
+            );
         }
         // 失败后仍可再次尝试（ensure_all_connected 会重试），且依旧收敛到终态
         mgr.ensure_all_connected().await;
@@ -956,11 +1021,19 @@ mod tests {
         mgr.fail_stuck_connecting(&["stuck".to_string()]).await;
         let status = mgr.status().await;
         let stuck = status.iter().find(|s| s["name"] == "stuck").unwrap();
-        assert_eq!(stuck["status"], serde_json::json!("failed"), "残留 connecting 必须被收敛");
+        assert_eq!(
+            stuck["status"],
+            serde_json::json!("failed"),
+            "残留 connecting 必须被收敛"
+        );
         assert!(stuck["error"].as_str().is_some_and(|e| !e.is_empty()));
         // 未在 names 中的 server 不受影响（保持 idle，不被误改）
         let other = status.iter().find(|s| s["name"] == "other").unwrap();
-        assert_eq!(other["status"], serde_json::json!("idle"), "非目标 server 不应被改动");
+        assert_eq!(
+            other["status"],
+            serde_json::json!("idle"),
+            "非目标 server 不应被改动"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

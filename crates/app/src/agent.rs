@@ -16,7 +16,9 @@
 //! - 溢出自恢复：LLM 返回 Overflow 或流中断错误时，强制压缩后重试（仅一次）
 
 use crate::context::{self, CompactionConfig};
-use crate::llm::{ChatMessage, ImagePart, LlmConfig, LlmError, StreamEvent, ToolSchema, TokenUsage};
+use crate::llm::{
+    ChatMessage, ImagePart, LlmConfig, LlmError, StreamEvent, TokenUsage, ToolSchema,
+};
 use crate::runs::RunSink;
 use crate::state::{AppState, SharedState};
 use crate::system_prompt::Priority;
@@ -53,7 +55,13 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
     };
     // 覆盖「首次读取 pending → cancel_run 落库 → ensure_active 注册」竞态。
     // 此时主动发送一次信号，下面的 finalize 会发 cancelled 事件并释放 entry。
-    if state.db.get_run(&run_id).ok().flatten().is_some_and(|r| r.status == "cancelled") {
+    if state
+        .db
+        .get_run(&run_id)
+        .ok()
+        .flatten()
+        .is_some_and(|r| r.status == "cancelled")
+    {
         state.runs.request_cancel(&run_id);
         return finalize_run(&state, &run_id, &sink, None).await;
     }
@@ -63,8 +71,18 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
     // 幂等插入 user 消息：pending 阶段进程重启时尚未插入；running 恢复时已插入则跳过
     if run.user_message_id.is_none() {
         match state.db.insert_message(
-            &run.session_id, "user", Some(&run.user_content),
-            None, None, None, None, None, None, None, None, run.images.as_deref(),
+            &run.session_id,
+            "user",
+            Some(&run.user_content),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            run.images.as_deref(),
         ) {
             Ok(m) => {
                 if let Err(e) = state.db.set_run_user_message(&run_id, m.id) {
@@ -82,15 +100,26 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
         let _ = state.db.touch_session(&run.session_id);
         // 首轮用户消息落地后，后台生成会话标题（仅主 agent；子代理子会话标题另有专属写法）。
         // 仅当会话仍是默认标题时才生成（见 title 模块），且失败不影响主任务。
-        if allow_subagents && state.db.count_messages_by_role(&run.session_id, "user").unwrap_or(0) <= 1 {
+        if allow_subagents
+            && state
+                .db
+                .count_messages_by_role(&run.session_id, "user")
+                .unwrap_or(0)
+                <= 1
+        {
             let st = state.clone();
             let sid = run.session_id.clone();
             let content = run.user_content.clone();
             tokio::spawn(async move {
-                if crate::title::generate_for_session(&st, &sid, &content).await.is_some() {
+                if crate::title::generate_for_session(&st, &sid, &content)
+                    .await
+                    .is_some()
+                {
                     // 通知已订阅该 run 的前端刷新会话列表，即时显示新标题。
                     if let Some(sink) = st.runs.sink_for_session(&sid) {
-                        sink.emit(&ChatEvent::SessionTitle { session_id: sid.clone() });
+                        sink.emit(&ChatEvent::SessionTitle {
+                            session_id: sid.clone(),
+                        });
                     }
                 }
             });
@@ -176,9 +205,26 @@ async fn run_exec(
             .collect();
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
-            if tools.is_empty() { "(无)".into() } else { tools.join(", ") }
+            if tools.is_empty() {
+                "(无)".into()
+            } else {
+                tools.join(", ")
+            }
         );
-        let _ = state.db.insert_message(session_id, "assistant", Some(&reply), None, None, None, None, None, None, None, None, None);
+        let _ = state.db.insert_message(
+            session_id,
+            "assistant",
+            Some(&reply),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         return Some(reply);
     };
     // 会话粘性：把会话 id 随每次 LLM 请求发给上游（`X-Session-Id`），让中转把本会话
@@ -229,8 +275,7 @@ async fn run_exec(
             return None;
         }
     };
-    let (system_text, context_text) =
-        build_system_prompt(&cwd, &state, allow_subagents).await;
+    let (system_text, context_text) = build_system_prompt(&cwd, &state, allow_subagents).await;
     let mut messages: Vec<ChatMessage> = vec![ChatMessage {
         role: "system".into(),
         content: Some(system_text),
@@ -246,7 +291,9 @@ async fn run_exec(
     //
     // 判据：历史中已存在 `kind='context'` 的消息 → 已注入过，跳过（重启/多轮不重复）。
     // 用**结构化标记**而非正文前缀嗅探：用户粘贴 `⟦ctx⟧` 开头的文本不会被误判为已注入。
-    let already_injected = history.iter().any(|m| m.kind.as_deref() == Some(CONTEXT_KIND))
+    let already_injected = history
+        .iter()
+        .any(|m| m.kind.as_deref() == Some(CONTEXT_KIND))
         || state.db.has_context_message(session_id).unwrap_or(false);
     if !context_text.is_empty() && !already_injected {
         let ctx_msg = format!("{CONTEXT_MARK_PREFIX}\n{context_text}");
@@ -291,7 +338,10 @@ async fn run_exec(
                 ChatMessage {
                     role: "assistant".into(),
                     content: m.content.clone(),
-                    tool_calls: m.tool_calls.as_deref().and_then(|s| serde_json::from_str(s).ok()),
+                    tool_calls: m
+                        .tool_calls
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok()),
                     tool_call_id: None,
                     images: Vec::new(),
                 },
@@ -337,7 +387,15 @@ async fn run_exec(
     if cfg.context_window > 0 && !compaction_cfg.enabled {
         let (trimmed, dropped) = context::trim_hard_report(&messages, cfg.context_window);
         if dropped > 0 {
-            apply_hard_trim(&state, &session_id, trimmed, dropped, sink, &mut messages, &mut msg_ids);
+            apply_hard_trim(
+                &state,
+                &session_id,
+                trimmed,
+                dropped,
+                sink,
+                &mut messages,
+                &mut msg_ids,
+            );
         } else {
             messages = trimmed;
         }
@@ -380,7 +438,18 @@ async fn run_exec(
             tracing::info!(run = %sink.run_id(), "任务被取消，停止执行");
             return None;
         }
-        let (message, finish_reason, usage) = match stream_round(state, &cfg, session_id, &mut messages, &mut msg_ids, &schemas, sink, &mut recovered_once).await {
+        let (message, finish_reason, usage) = match stream_round(
+            state,
+            &cfg,
+            session_id,
+            &mut messages,
+            &mut msg_ids,
+            &schemas,
+            sink,
+            &mut recovered_once,
+        )
+        .await
+        {
             Some(m) => m,
             None => return None, // DB 故障或错误已上报
         };
@@ -396,7 +465,9 @@ async fn run_exec(
                         return None;
                     }
                     continued_once = true;
-                    tracing::warn!("工具调用输出被截断（finish_reason=length），丢弃不完整调用并提示模型重发");
+                    tracing::warn!(
+                        "工具调用输出被截断（finish_reason=length），丢弃不完整调用并提示模型重发"
+                    );
                     messages.push(ChatMessage {
                         role: "user".into(),
                         content: Some(TRUNCATION_HINT.into()),
@@ -409,13 +480,25 @@ async fn run_exec(
                 }
                 let calls_json = serde_json::to_string(&calls).unwrap_or_default();
                 let assistant_msg = state.db.insert_message(
-                    &session_id, "assistant", message.content.as_deref(), Some(&calls_json),
-                    None, None, None, None, None, None, None, None,
+                    &session_id,
+                    "assistant",
+                    message.content.as_deref(),
+                    Some(&calls_json),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
                 );
                 if let Err(e) = &assistant_msg {
                     // 入库失败：内存 messages 仍回填，但后续 tool 结果入库后 DB 里只有 tool 无 assistant
                     // （游离 tool），下次会话将由 heal_orphan_tool_calls 自愈删除；此处告警便于排查。
-                    tracing::error!("assistant(tool_calls) 入库失败（DB 故障？），下次会话将自愈游离 tool: {e}");
+                    tracing::error!(
+                        "assistant(tool_calls) 入库失败（DB 故障？），下次会话将自愈游离 tool: {e}"
+                    );
                 }
                 persist_usage(&state, usage.as_ref(), assistant_msg.as_ref().ok());
                 messages.push(ChatMessage {
@@ -435,8 +518,8 @@ async fn run_exec(
                 let tool_ctx = crate::tools::ToolContext::new(cwd.clone(), cfg.vision);
                 let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
                 for call in calls {
-                    let args: serde_json::Value =
-                        serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::json!({}));
+                    let args: serde_json::Value = serde_json::from_str(&call.function.arguments)
+                        .unwrap_or(serde_json::json!({}));
                     if !sink.emit(&ChatEvent::ToolStart {
                         call_id: call.id.clone(),
                         tool: call.function.name.clone(),
@@ -458,8 +541,10 @@ async fn run_exec(
 
                 // 是否按子代理派发：仅主会话（allow_subagents）注册了该工具；
                 // 子代理会话（allow=false）即便 LLM 幻觉调用也走普通工具路径报错，保证限深 1。
-                let is_subagent =
-                    |name: &str| allow_subagents && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME);
+                let is_subagent = |name: &str| {
+                    allow_subagents
+                        && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME)
+                };
 
                 // 阶段二：spawn_subagent 调用全部并发执行（JoinSet），普通工具保持顺序执行。
                 // results/elapsed 按原始下标回填，最终按 calls 顺序统一入库，保证 DB 顺序确定。
@@ -558,10 +643,9 @@ async fn run_exec(
                     let result = match resolve_builtin_tool(&tool_name) {
                         Some("use_skill") => Ok(serde_json::to_value(
                             crate::skills::execute_use_skill(&state.db, &args),
-                        ).unwrap_or_default()),
-                        Some("mcp_reconnect") => {
-                            Ok(run_mcp_reconnect(&state, &args).await)
-                        }
+                        )
+                        .unwrap_or_default()),
+                        Some("mcp_reconnect") => Ok(run_mcp_reconnect(&state, &args).await),
                         Some(name) if name == crate::subagent::TOOL_NAME => {
                             // 由下方 JoinSet 并发执行，这里不会走到
                             Err(format!("内部错误：子代理工具应走并发路径: {name}"))
@@ -583,7 +667,10 @@ async fn run_exec(
                                         Some(v) => Ok(v),
                                         None => {
                                             let resolved = normalize_fs_tool_name(&tool_name);
-                                            Ok(state.tools.execute(&resolved, args, &tool_ctx).await)
+                                            Ok(state
+                                                .tools
+                                                .execute(&resolved, args, &tool_ctx)
+                                                .await)
                                         }
                                     }
                                 }
@@ -591,9 +678,9 @@ async fn run_exec(
                         }
                     };
                     elapsed[i] = started.elapsed().as_millis() as u64;
-                    results[i] = Some(
-                        result.unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()})),
-                    );
+                    results[i] = Some(result.unwrap_or_else(
+                        |e| serde_json::json!({"ok": false, "error": e.to_string()}),
+                    ));
                 }
                 // 回收并发子代理结果（Err = panic/取消，保留兜底错误结果）
                 while let Some(res) = join_set.join_next().await {
@@ -609,8 +696,9 @@ async fn run_exec(
                 // 阶段三：按 calls 原始顺序统一 emit ToolResult + 入库 + 回填消息
                 for (i, call) in calls.iter().enumerate() {
                     let tool_name = call.function.name.clone();
-                    let mut result_val = results[i].clone()
-                        .unwrap_or_else(|| serde_json::json!({"ok": false, "error": "工具执行结果缺失"}));
+                    let mut result_val = results[i].clone().unwrap_or_else(
+                        || serde_json::json!({"ok": false, "error": "工具执行结果缺失"}),
+                    );
                     // 耗时注入结果 JSON（入库持久化），事件另带 elapsed_ms（实时显示）
                     if let Some(obj) = result_val.as_object_mut() {
                         obj.insert("duration_ms".into(), serde_json::json!(elapsed[i]));
@@ -646,8 +734,18 @@ async fn run_exec(
                     }
                     // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要
                     let tool_msg_id = match state.db.insert_message(
-                        &session_id, "tool", None, None, Some(&call.id), Some(&tool_name),
-                        Some(&call.function.arguments), Some(&result_text), None, None, None, None,
+                        &session_id,
+                        "tool",
+                        None,
+                        None,
+                        Some(&call.id),
+                        Some(&tool_name),
+                        Some(&call.function.arguments),
+                        Some(&result_text),
+                        None,
+                        None,
+                        None,
+                        None,
                     ) {
                         Ok(m) => Some(m.id),
                         Err(e) => {
@@ -672,14 +770,21 @@ async fn run_exec(
                     // 工具结果携带图片（read_file 读图）：附一条 user 消息作多模态输入，
                     // 模型方能真正「看到」图片（tool 角色消息不能带图）。
                     if !tool_images.is_empty() {
-                        let note = format!(
-                            "[工具 {tool_name} 返回图片，以下为图片内容]",
-                        );
+                        let note = format!("[工具 {tool_name} 返回图片，以下为图片内容]",);
                         let img_msg_id = state
                             .db
                             .insert_message(
-                                &session_id, "user", Some(&note),
-                                None, None, None, None, None, None, None, None,
+                                &session_id,
+                                "user",
+                                Some(&note),
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
                                 Some(&serde_json::to_string(&tool_images).unwrap_or_default()),
                             )
                             .ok()
@@ -728,7 +833,20 @@ async fn run_exec(
                 "模型输出因 max_tokens 上限被截断（finish_reason=length），回复可能不完整。请调大模型 max_tokens 配置",
             ));
         }
-        let assistant_msg = state.db.insert_message(session_id, "assistant", Some(&text), None, None, None, None, None, None, None, None, None);
+        let assistant_msg = state.db.insert_message(
+            session_id,
+            "assistant",
+            Some(&text),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
         persist_usage(&state, usage.as_ref(), assistant_msg.as_ref().ok());
         return Some(text);
     }
@@ -743,7 +861,11 @@ async fn run_exec(
 /// 只说「达到最大迭代次数」对用户毫无帮助：200 轮通常意味着模型陷入**重复失败的循环**
 /// （同类工具反复报错、或反复试探同一路径）。这里给出轮数/失败数统计与可操作建议，
 /// 让用户知道下一步该做什么（调大上限 / 缩小任务 / 检查工具为何失败）。
-fn iteration_limit_message(max_iterations: usize, tool_rounds: usize, tool_failures: usize) -> String {
+fn iteration_limit_message(
+    max_iterations: usize,
+    tool_rounds: usize,
+    tool_failures: usize,
+) -> String {
     let mut msg = format!(
         "达到最大迭代次数（{max_iterations}），任务已停止。\n\
          本轮共执行 {tool_rounds} 轮工具调用，其中 {tool_failures} 次工具返回失败。"
@@ -804,7 +926,9 @@ async fn stream_round(
                         return None;
                     }
                 };
-                if !recovered { return None; }
+                if !recovered {
+                    return None;
+                }
                 continue;
             }
         };
@@ -840,16 +964,24 @@ async fn stream_round(
         let mut open_text_block = || {
             if !text_open
                 && !sink.emit(&ChatEvent::BlockStart {
-                    block_id: text_block_id.clone(), block_type: "text".into(), parent_id: None,
-                    status: "streaming".into(), data: serde_json::json!({"content": ""}),
+                    block_id: text_block_id.clone(),
+                    block_type: "text".into(),
+                    parent_id: None,
+                    status: "streaming".into(),
+                    data: serde_json::json!({"content": ""}),
                 })
-            { return false; }
+            {
+                return false;
+            }
             text_open = true;
             true
         };
         let mut message = ChatMessage {
-            role: "assistant".into(), content: None, tool_calls: None,
-            tool_call_id: None, images: Vec::new(),
+            role: "assistant".into(),
+            content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
         };
         let mut usage = None;
         let mut finish_reason = None;
@@ -868,28 +1000,52 @@ async fn stream_round(
                 Ok(StreamEvent::Reasoning { text }) => {
                     if !reasoning_open {
                         if !sink.emit(&ChatEvent::BlockStart {
-                            block_id: reasoning_block_id.clone(), block_type: "reasoning".into(),
-                            parent_id: None, status: "streaming".into(),
+                            block_id: reasoning_block_id.clone(),
+                            block_type: "reasoning".into(),
+                            parent_id: None,
+                            status: "streaming".into(),
                             data: serde_json::json!({"content": ""}),
-                        }) { return None; }
+                        }) {
+                            return None;
+                        }
                         reasoning_open = true;
                     }
                     reasoning_text.push_str(&text);
                     if !sink.emit(&ChatEvent::BlockDelta {
-                        block_id: reasoning_block_id.clone(), data: serde_json::json!({"text": text}),
-                    }) { return None; }
+                        block_id: reasoning_block_id.clone(),
+                        data: serde_json::json!({"text": text}),
+                    }) {
+                        return None;
+                    }
                 }
                 Ok(StreamEvent::Delta { text }) => {
-                    close_reasoning!();  // 正文开始 → 思考块收尾
-                    if !open_text_block() { return None; }
-                    crate::llm::fold_stream_into(&mut message, &mut usage, &mut finish_reason, &StreamEvent::Delta { text: text.clone() });
-                    if !sink.emit(&ChatEvent::delta(text.clone())) { return None; }
+                    close_reasoning!(); // 正文开始 → 思考块收尾
+                    if !open_text_block() {
+                        return None;
+                    }
+                    crate::llm::fold_stream_into(
+                        &mut message,
+                        &mut usage,
+                        &mut finish_reason,
+                        &StreamEvent::Delta { text: text.clone() },
+                    );
+                    if !sink.emit(&ChatEvent::delta(text.clone())) {
+                        return None;
+                    }
                     if !sink.emit(&ChatEvent::BlockDelta {
-                        block_id: text_block_id.clone(), data: serde_json::json!({"text": text}),
-                    }) { return None; }
+                        block_id: text_block_id.clone(),
+                        data: serde_json::json!({"text": text}),
+                    }) {
+                        return None;
+                    }
                 }
-                Ok(ev) => crate::llm::fold_stream_into(&mut message, &mut usage, &mut finish_reason, &ev),
-                Err(e) => { stream_err = Some(e); break; }
+                Ok(ev) => {
+                    crate::llm::fold_stream_into(&mut message, &mut usage, &mut finish_reason, &ev)
+                }
+                Err(e) => {
+                    stream_err = Some(e);
+                    break;
+                }
             }
         }
         if let Some(e) = stream_err {
@@ -900,32 +1056,49 @@ async fn stream_round(
                     return None;
                 }
             };
-            if !recovered { return None; }
+            if !recovered {
+                return None;
+            }
             continue;
         }
         close_reasoning!();
         if text_open {
             if !sink.emit(&ChatEvent::BlockDone {
-                block_id: text_block_id, block_type: "text".into(), status: "done".into(),
-                data: serde_json::json!({"content": message.content.clone().unwrap_or_default()}), error: None,
-            }) { return None; }
+                block_id: text_block_id,
+                block_type: "text".into(),
+                status: "done".into(),
+                data: serde_json::json!({"content": message.content.clone().unwrap_or_default()}),
+                error: None,
+            }) {
+                return None;
+            }
         }
         if let Some(u) = usage {
             tracing::info!(
-                prompt_tokens = u.prompt_tokens, completion_tokens = u.completion_tokens,
-                total_tokens = u.total_tokens, reasoning_tokens = u.reasoning_tokens.unwrap_or(0),
+                prompt_tokens = u.prompt_tokens,
+                completion_tokens = u.completion_tokens,
+                total_tokens = u.total_tokens,
+                reasoning_tokens = u.reasoning_tokens.unwrap_or(0),
                 finish_reason = finish_reason.as_deref().unwrap_or("none"),
                 "LLM 流式调用完成"
             );
             if finish_reason.as_deref() == Some("length") {
-                tracing::warn!("模型输出达到 max_tokens 上限被截断（completion_tokens={})", u.completion_tokens);
+                tracing::warn!(
+                    "模型输出达到 max_tokens 上限被截断（completion_tokens={})",
+                    u.completion_tokens
+                );
             }
             if !sink.emit(&ChatEvent::Usage {
-                prompt_tokens: u.prompt_tokens, completion_tokens: u.completion_tokens,
-                prompt_tokens_billed: u.prompt_tokens_billed(), cache_read_tokens: u.cache_read_tokens,
-                cache_write_tokens: u.cache_write_tokens, current_prompt_tokens: u.prompt_tokens,
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+                prompt_tokens_billed: u.prompt_tokens_billed(),
+                cache_read_tokens: u.cache_read_tokens,
+                cache_write_tokens: u.cache_write_tokens,
+                current_prompt_tokens: u.prompt_tokens,
                 reasoning_tokens: u.reasoning_tokens,
-            }) { return None; }
+            }) {
+                return None;
+            }
         }
         return Some((message, finish_reason, usage));
     }
@@ -1022,7 +1195,8 @@ async fn compact_with_llm(
     let tool_schemas: Vec<ToolSchema> = schemas.to_vec();
     let summarize: context::SummarizeFn = Box::new(move |input: context::SummarizationInput| {
         Box::pin(async move {
-            let reply = crate::llm::chat_with_retry(&http, &cfg, &input.messages, &input.tools).await?;
+            let reply =
+                crate::llm::chat_with_retry(&http, &cfg, &input.messages, &input.tools).await?;
             if reply.finish_reason.as_deref() == Some("length") {
                 anyhow::bail!("摘要输出被 max_tokens 截断（finish_reason=length）");
             }
@@ -1148,7 +1322,12 @@ fn rebuild_ids_after_compaction(
             out.push(summary_id);
         } else {
             let rank = i.saturating_sub(kept_start);
-            out.push(original_ids.get(superseded_end + 1 + rank).copied().flatten());
+            out.push(
+                original_ids
+                    .get(superseded_end + 1 + rank)
+                    .copied()
+                    .flatten(),
+            );
         }
     }
     out
@@ -1168,7 +1347,11 @@ fn apply_hard_trim(
     msg_ids: &mut Vec<Option<i64>>,
 ) {
     // 被丢弃的是 body 前缀：位置区间 [system_len, system_len + dropped - 1]（首条 system 恒保留）
-    let system_len = messages.first().filter(|m| m.role == "system").map(|_| 1usize).unwrap_or(0);
+    let system_len = messages
+        .first()
+        .filter(|m| m.role == "system")
+        .map(|_| 1usize)
+        .unwrap_or(0);
     let start = system_len;
     let end = system_len + dropped - 1;
     let shadowed: Vec<i64> = msg_ids
@@ -1191,14 +1374,10 @@ fn apply_hard_trim(
             "dropped_count": dropped,
         })
         .to_string();
-        match state.db.apply_compaction(
-            session_id,
-            &text,
-            &shadowed,
-            dropped,
-            0,
-            0,
-        ) {
+        match state
+            .db
+            .apply_compaction(session_id, &text, &shadowed, dropped, 0, 0)
+        {
             Ok(id) => Some(id),
             Err(e) => {
                 tracing::error!("硬裁剪落库失败（内存仍按裁剪结果继续）: {e:#}");
@@ -1224,7 +1403,9 @@ fn apply_hard_trim(
     }
 
     // 重建 msg_ids 对齐 trimmed：保留尾部的原 id 是 msg_ids 的后缀（裁剪丢的是前缀）
-    let kept_len = trimmed.len().saturating_sub(system_len + usize::from(summary_id.is_some()));
+    let kept_len = trimmed
+        .len()
+        .saturating_sub(system_len + usize::from(summary_id.is_some()));
     let mut new_ids: Vec<Option<i64>> = Vec::with_capacity(trimmed.len());
     if system_len == 1 {
         new_ids.push(None); // system
@@ -1258,7 +1439,10 @@ fn persist_usage(state: &AppState, usage: Option<&TokenUsage>, msg: Option<&crat
     let total = u.total_tokens as i64;
     let cache_read = u.cache_read_tokens as i64;
     let cache_write = u.cache_write_tokens as i64;
-    if let Err(e) = state.db.set_message_usage(m.id, p, c, total, cache_read, cache_write) {
+    if let Err(e) = state
+        .db
+        .set_message_usage(m.id, p, c, total, cache_read, cache_write)
+    {
         tracing::warn!("记录消息 token 用量失败: {e}");
     }
 }
@@ -1334,8 +1518,15 @@ fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
 /// 未识别的名字原样透传，由 `BuiltinTools::execute` 报「未知工具」（保持原有可见性）。
 fn normalize_fs_tool_name(name: &str) -> String {
     const KNOWN: &[&str] = &[
-        "read_file", "write_file", "edit_file", "list_dir",
-        "run_command", "run_background", "wait_task", "get_task_output", "kill_task",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "run_command",
+        "run_background",
+        "wait_task",
+        "get_task_output",
+        "kill_task",
     ];
     let raw = name.trim();
     let n = raw.to_lowercase();
@@ -1450,7 +1641,10 @@ fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>, ids: &mut Vec<Option<
                     }
                 }
                 "tool" => {
-                    let ok = m.tool_call_id.as_deref().is_some_and(|id| declared.contains(id));
+                    let ok = m
+                        .tool_call_id
+                        .as_deref()
+                        .is_some_and(|id| declared.contains(id));
                     assert!(ok, "自愈后仍有游离 tool 消息: {:?}", m.tool_call_id);
                 }
                 _ => {}
@@ -1476,7 +1670,10 @@ fn splice_placeholders(
         placeholder_count = placeholders.len(),
         "修复孤儿 assistant：为缺失的工具调用在消息边界补插占位结果"
     );
-    msg_ids.splice(*index..*index, std::iter::repeat(None).take(placeholders.len()));
+    msg_ids.splice(
+        *index..*index,
+        std::iter::repeat(None).take(placeholders.len()),
+    );
     messages.splice(*index..*index, placeholders);
     *index += ids.len();
 }
@@ -1555,7 +1752,9 @@ async fn run_mcp_reconnect(state: &AppState, args: &serde_json::Value) -> serde_
         for n in &names {
             results.push(state.mcp.reconnect_status(n).await);
         }
-        let all_ok = results.iter().all(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false));
+        let all_ok = results
+            .iter()
+            .all(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false));
         return serde_json::json!({ "ok": all_ok, "results": results });
     }
     state.mcp.reconnect_status(server).await
@@ -1646,12 +1845,15 @@ fn read_file_ref(cwd: &str, rel: &str) -> String {
             // 编码 hook：统一转 UTF-8 + LF 换行符
             let decoded = crate::tools::encoding::decode_file_bytes(&bytes);
             let mut end = decoded.text.len().min(MAX_FILE_REF_BYTES);
-            while end > 0 && !decoded.text.is_char_boundary(end) { // 不切断 UTF-8 多字节字符
+            while end > 0 && !decoded.text.is_char_boundary(end) {
+                // 不切断 UTF-8 多字节字符
                 end -= 1;
             }
             let text = &decoded.text[..end];
             if bytes.len() > MAX_FILE_REF_BYTES {
-                format!("{text}\n…（文件过大，已截断前 {MAX_FILE_REF_BYTES} 字节，完整文件: {rel}）")
+                format!(
+                    "{text}\n…（文件过大，已截断前 {MAX_FILE_REF_BYTES} 字节，完整文件: {rel}）"
+                )
             } else {
                 text.to_string()
             }
@@ -1744,7 +1946,11 @@ pub async fn build_system_prompt(
     // 紧跟在「## 身份与目标」段**之后**注入（「## 自定义指令」段）。
     let append = crate::identity::load_append(cwd);
     let mut builder = crate::system_prompt::SystemPromptBuilder::new(cwd)
-        .with_skills(skills.iter().map(|s| (s.name.clone(), s.description.clone())))
+        .with_skills(
+            skills
+                .iter()
+                .map(|s| (s.name.clone(), s.description.clone())),
+        )
         .with_identity(identity.as_deref());
     if let Some(text) = &append {
         builder = builder.with_post_role_append("自定义指令", text);
@@ -1764,14 +1970,21 @@ pub async fn build_system_prompt(
     // 规则是工作区硬约束 → High（不因预算丢弃）。
     let rules = crate::rules::collect(cwd);
     let mut builder = builder;
-    builder.push_context_section_priority("项目规则", &crate::rules::render(&rules), Priority::High);
+    builder.push_context_section_priority(
+        "项目规则",
+        &crate::rules::render(&rules),
+        Priority::High,
+    );
 
     // 工作区记忆索引（L7）：`.coder/memory/*.md|*.txt` 文件名 + 最后修改时间。
     // 只列清单不注入正文——内容可能很大（facts.md 达 ~100KB），模型按需 read_file。
     // 目录不存在或为空 → 空串 → 自动跳过该段。
     let memory_items = crate::rules::collect_memory_index(cwd);
     if !memory_items.is_empty() {
-        builder = builder.with_context_section("工作区记忆", &crate::rules::render_memory_index(&memory_items));
+        builder = builder.with_context_section(
+            "工作区记忆",
+            &crate::rules::render_memory_index(&memory_items),
+        );
     }
 
     // MCP 连接状态：**只在存在未连接 server 时注入**（全连接时省略，避免噪音与无谓的动态内容）。
@@ -1785,29 +1998,40 @@ pub async fn build_system_prompt(
         for s in mcp_status.iter().take(shown) {
             let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("?");
             let status = s.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-            let lifecycle = s.get("lifecycle").and_then(|v| v.as_str()).unwrap_or("eager");
+            let lifecycle = s
+                .get("lifecycle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("eager");
             let tools_n = s
                 .get("tools")
                 .and_then(|v| v.as_array())
                 .map(|a| a.len())
                 .unwrap_or(0);
             match status {
-                "connected" => lines.push(format!("- {name}（{lifecycle}）：已连接，{tools_n} 个工具")),
+                "connected" => {
+                    lines.push(format!("- {name}（{lifecycle}）：已连接，{tools_n} 个工具"))
+                }
                 "failed" => {
                     let err = s.get("error").and_then(|v| v.as_str()).unwrap_or("");
                     // 错误串可能带换行/超长堆栈：压成一行并截断，避免污染上下文段
-                    let err = truncate_chars(&err.split_whitespace().collect::<Vec<_>>().join(" "), MAX_MCP_ERROR_CHARS);
+                    let err = truncate_chars(
+                        &err.split_whitespace().collect::<Vec<_>>().join(" "),
+                        MAX_MCP_ERROR_CHARS,
+                    );
                     lines.push(format!("- {name}（{lifecycle}）：连接失败——{err}"));
                 }
                 other => lines.push(format!("- {name}（{lifecycle}）：{other}（未连接）")),
             }
         }
         if mcp_status.len() > shown {
-            lines.push(format!("- （共 {} 个 server，此处仅列前 {shown} 个）", mcp_status.len()));
+            lines.push(format!(
+                "- （共 {} 个 server，此处仅列前 {shown} 个）",
+                mcp_status.len()
+            ));
         }
-        let any_down = mcp_status.iter().any(|s| {
-            !matches!(s.get("status").and_then(|v| v.as_str()), Some("connected"))
-        });
+        let any_down = mcp_status
+            .iter()
+            .any(|s| !matches!(s.get("status").and_then(|v| v.as_str()), Some("connected")));
         if any_down {
             let body = format!(
                 "以下外部 MCP server 未连接（工具清单仅通过请求的 tools 字段传递）：\n{}\n\n\
@@ -1837,11 +2061,7 @@ pub async fn build_system_prompt(
              具体某个工具做什么见该工具的 description。"
                 .to_string(),
         );
-        builder.push_context_section_priority(
-            "工具插件",
-            &lines.join("\n"),
-            Priority::Low,
-        );
+        builder.push_context_section_priority("工具插件", &lines.join("\n"), Priority::Low);
     }
 
     (builder.build_system(), builder.build_context())
@@ -1858,7 +2078,10 @@ pub enum ChatEvent {
         status: String,
         data: serde_json::Value,
     },
-    BlockDelta { block_id: String, data: serde_json::Value },
+    BlockDelta {
+        block_id: String,
+        data: serde_json::Value,
+    },
     BlockDone {
         block_id: String,
         block_type: String,
@@ -1866,9 +2089,20 @@ pub enum ChatEvent {
         data: serde_json::Value,
         error: Option<String>,
     },
-    Delta { text: String },
-    ToolStart { call_id: String, tool: String, args: serde_json::Value },
-    ToolResult { call_id: String, tool: String, result: String, elapsed_ms: u64 },
+    Delta {
+        text: String,
+    },
+    ToolStart {
+        call_id: String,
+        tool: String,
+        args: serde_json::Value,
+    },
+    ToolResult {
+        call_id: String,
+        tool: String,
+        result: String,
+        elapsed_ms: u64,
+    },
     /// 子代理开始执行（spawn_subagent 进度事件；session_id 供前端订阅子代理工具调用）
     SubagentStart {
         run_id: String,
@@ -1877,7 +2111,12 @@ pub enum ChatEvent {
         session_id: String,
     },
     /// 子代理到达终态 done/failed（spawn_subagent 进度事件）
-    SubagentDone { run_id: String, name: String, status: String, summary: String },
+    SubagentDone {
+        run_id: String,
+        name: String,
+        status: String,
+        summary: String,
+    },
     /// 上下文压缩（自动 / 强制 / 降级硬裁剪）已落地：被压缩的历史行已在 DB 标记 superseded，
     /// 前端应重新拉取消息列表，否则界面仍显示已被替换掉的历史。
     Compacted {
@@ -1893,9 +2132,15 @@ pub enum ChatEvent {
     Cancelled,
     /// 会话标题已自动生成（首轮用户消息后由 title 模块写入 `sessions.title`）。
     /// 前端据此刷新会话列表，即时显示新标题；不进入 LLM 上下文。
-    SessionTitle { session_id: String },
-    Error { message: String },
-    Done { text: String },
+    SessionTitle {
+        session_id: String,
+    },
+    Error {
+        message: String,
+    },
+    Done {
+        text: String,
+    },
     /// 单轮 LLM 调用的真实 token 用量（取自 provider 响应 usage 字段），供前端顶栏实时展示
     /// - prompt_tokens / completion_tokens：上游原始输入/输出 token
     /// - prompt_tokens_billed：输入实收 = prompt_tokens - cache_read - cache_write（与 octopus 口径一致）
@@ -1920,7 +2165,9 @@ impl ChatEvent {
         Self::Delta { text: text.into() }
     }
     pub fn error(message: impl Into<String>) -> Self {
-        Self::Error { message: message.into() }
+        Self::Error {
+            message: message.into(),
+        }
     }
 }
 
@@ -2018,7 +2265,10 @@ mod tests {
         // 之后直接跟 user 消息（中断后用户继续发言）
         let mut msgs = vec![
             user_msg("改 bug"),
-            asst(None, vec![("call_edit", "edit_file"), ("call_wait", "wait_task")]),
+            asst(
+                None,
+                vec![("call_edit", "edit_file"), ("call_wait", "wait_task")],
+            ),
             tool_resp("call_edit"),
             user_msg("继续完成"),
         ];
@@ -2033,10 +2283,7 @@ mod tests {
         assert_eq!(msgs[3].role, "tool");
         assert_eq!(msgs[4].role, "user");
         // assistant 的 tool_calls 必须保留（不能剥离，否则已有结果变游离）
-        assert_eq!(
-            msgs[1].tool_calls.as_ref().unwrap().len(),
-            2,
-        );
+        assert_eq!(msgs[1].tool_calls.as_ref().unwrap().len(), 2,);
         assert_paired(&msgs);
     }
 
@@ -2056,7 +2303,9 @@ mod tests {
         assert_eq!(msgs[1].role, "assistant");
         assert_eq!(msgs[1].tool_calls.as_ref().unwrap()[0].id, "call_a");
         assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_a"));
-        assert!(!msgs.iter().any(|m| m.tool_call_id.as_deref() == Some("call_orphan")));
+        assert!(!msgs
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("call_orphan")));
         assert_paired(&msgs);
     }
 
@@ -2087,7 +2336,13 @@ mod tests {
         let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
         heal_orphan_tool_calls(&mut msgs, &mut ids);
         assert_eq!(msgs.len(), 4);
-        assert!(!msgs[..].iter().filter(|m| m.tool_call_id.as_deref() == Some("call_1") && m.role == "tool").count() > 1);
+        assert!(
+            !msgs[..]
+                .iter()
+                .filter(|m| m.tool_call_id.as_deref() == Some("call_1") && m.role == "tool")
+                .count()
+                > 1
+        );
         assert_paired(&msgs);
     }
 
@@ -2119,10 +2374,10 @@ mod tests {
         // superseded_end = 2 → 保留尾部从原始下标 3 开始
         let ids = rebuild_ids_after_compaction(&res, 2, Some(99), &original);
         assert_eq!(ids.len(), res.messages.len());
-        assert_eq!(ids[0], None);          // system：无 DB 行
-        assert_eq!(ids[1], Some(99));      // summary：新插入的检查点行
-        assert_eq!(ids[2], Some(13));      // u2：沿用原 id（原始下标 3 = end+1）
-        assert_eq!(ids[3], Some(14));      // a2：原始下标 4
+        assert_eq!(ids[0], None); // system：无 DB 行
+        assert_eq!(ids[1], Some(99)); // summary：新插入的检查点行
+        assert_eq!(ids[2], Some(13)); // u2：沿用原 id（原始下标 3 = end+1）
+        assert_eq!(ids[3], Some(14)); // a2：原始下标 4
     }
 
     /// 压缩重建 id 表：无 system 的历史（子代理/边界场景）也不能错位
@@ -2142,15 +2397,18 @@ mod tests {
         };
         let ids = rebuild_ids_after_compaction(&res, 1, Some(77), &original);
         assert_eq!(ids.len(), 2);
-        assert_eq!(ids[0], Some(77));  // summary
-        assert_eq!(ids[1], Some(23));  // u2：原始下标 2 = end+1
+        assert_eq!(ids[0], Some(77)); // summary
+        assert_eq!(ids[1], Some(23)); // u2：原始下标 2 = end+1
     }
 
     #[test]
     fn 内置工具名容错匹配() {
         // 规范名直接命中
         assert_eq!(resolve_builtin_tool("use_skill"), Some("use_skill"));
-        assert_eq!(resolve_builtin_tool("spawn_subagent"), Some("spawn_subagent"));
+        assert_eq!(
+            resolve_builtin_tool("spawn_subagent"),
+            Some("spawn_subagent")
+        );
         // 连字符 / 大小写容错
         assert_eq!(resolve_builtin_tool("use-skill"), Some("use_skill"));
         // 内置工具集（fs/shell）不在容错表内，走工具集分发
@@ -2178,7 +2436,10 @@ mod tests {
         assert_eq!(normalize_fs_tool_name("write file"), "write_file");
         // `_tool` 后缀剥离
         assert_eq!(normalize_fs_tool_name("edit_file_tool"), "edit_file");
-        assert_eq!(normalize_fs_tool_name("get-task-output-tool"), "get_task_output");
+        assert_eq!(
+            normalize_fs_tool_name("get-task-output-tool"),
+            "get_task_output"
+        );
         // 驼峰
         assert_eq!(normalize_fs_tool_name("readFile"), "read_file");
         assert_eq!(normalize_fs_tool_name("listDir"), "list_dir");
@@ -2195,29 +2456,50 @@ mod tests {
         assert!(loop_msg.contains("200"), "应含上限: {loop_msg}");
         assert!(loop_msg.contains("150"), "应含工具轮数: {loop_msg}");
         assert!(loop_msg.contains("120"), "应含失败次数: {loop_msg}");
-        assert!(loop_msg.contains("反复调用失败的工具"), "高失败占比应提示循环: {loop_msg}");
+        assert!(
+            loop_msg.contains("反复调用失败的工具"),
+            "高失败占比应提示循环: {loop_msg}"
+        );
 
         // 低失败占比 → 判定为任务过大，建议继续/调大上限/拆小
         let big_msg = iteration_limit_message(200, 200, 3);
-        assert!(big_msg.contains("任务可能确实较大"), "低失败占比应提示任务大: {big_msg}");
-        assert!(big_msg.contains("继续"), "应给出「继续」的操作建议: {big_msg}");
-        assert!(big_msg.contains("max_iterations"), "应指出可调大设置: {big_msg}");
+        assert!(
+            big_msg.contains("任务可能确实较大"),
+            "低失败占比应提示任务大: {big_msg}"
+        );
+        assert!(
+            big_msg.contains("继续"),
+            "应给出「继续」的操作建议: {big_msg}"
+        );
+        assert!(
+            big_msg.contains("max_iterations"),
+            "应指出可调大设置: {big_msg}"
+        );
 
         // 边界：无工具调用（纯对话被截断）不应误判为循环
         let none_msg = iteration_limit_message(200, 0, 0);
-        assert!(!none_msg.contains("反复调用失败的工具"), "无工具轮不应判为循环: {none_msg}");
+        assert!(
+            !none_msg.contains("反复调用失败的工具"),
+            "无工具轮不应判为循环: {none_msg}"
+        );
         assert!(none_msg.contains("任务可能确实较大"));
 
         // 边界：恰好一半失败 → 判为循环（>= 半数）
         let half = iteration_limit_message(200, 10, 5);
-        assert!(half.contains("反复调用失败的工具"), "半数失败应判为循环: {half}");
+        assert!(
+            half.contains("反复调用失败的工具"),
+            "半数失败应判为循环: {half}"
+        );
     }
 
     #[test]
     fn mcp_reconnect工具定义完整() {
         let td = mcp_reconnect_tool_def();
         let f = &td.function;
-        assert_eq!(f.get("name").and_then(|v| v.as_str()), Some("mcp_reconnect"));
+        assert_eq!(
+            f.get("name").and_then(|v| v.as_str()),
+            Some("mcp_reconnect")
+        );
         assert!(f
             .get("description")
             .and_then(|v| v.as_str())
@@ -2225,7 +2507,10 @@ mod tests {
             .unwrap_or(false));
         // 必填参数 server
         let params = f.get("parameters").expect("应有 parameters");
-        let required = params.get("required").and_then(|v| v.as_array()).expect("应有 required");
+        let required = params
+            .get("required")
+            .and_then(|v| v.as_array())
+            .expect("应有 required");
         assert!(required.iter().any(|v| v.as_str() == Some("server")));
     }
 
@@ -2242,7 +2527,10 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&dir, crate::llm::build_client())),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
             http: crate::llm::build_client(),
         });
         let cwd = dir.to_string_lossy().to_string();
@@ -2279,14 +2567,20 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&dir, crate::llm::build_client())),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
             http: crate::llm::build_client(),
         });
         let cwd = dir.to_string_lossy().to_string();
 
         // 无 append 文件 → 无「自定义指令」段
         let (base, _) = build_system_prompt(&cwd, &state, true).await;
-        assert!(!base.contains("## 自定义指令"), "无 append 不应有该段: {base}");
+        assert!(
+            !base.contains("## 自定义指令"),
+            "无 append 不应有该段: {base}"
+        );
 
         // 建 append 文件 → 注入
         std::fs::create_dir_all(dir.join(".coder")).unwrap();
@@ -2321,22 +2615,53 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&dir, crate::llm::build_client())),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
             http: crate::llm::build_client(),
         });
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let sid = session.id.clone();
 
         // 用户粘贴了与标记同前缀的普通消息（kind=NULL）→ 不得被当作「已注入」
-        db.insert_message(&sid, "user", Some(&format!("{CONTEXT_MARK_PREFIX}这是我粘贴的文本")), None, None, None, None, None, None, None, None, None).unwrap();
-        assert!(!db.has_context_message(&sid).unwrap(), "普通消息不应被计为已注入上下文");
+        db.insert_message(
+            &sid,
+            "user",
+            Some(&format!("{CONTEXT_MARK_PREFIX}这是我粘贴的文本")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !db.has_context_message(&sid).unwrap(),
+            "普通消息不应被计为已注入上下文"
+        );
 
         // 真正注入上下文段后标记为 context
-        db.insert_context_message(&sid, &format!("{CONTEXT_MARK_PREFIX}\nctx body")).unwrap();
-        assert!(db.has_context_message(&sid).unwrap(), "注入后应按 kind 判为已注入");
+        db.insert_context_message(&sid, &format!("{CONTEXT_MARK_PREFIX}\nctx body"))
+            .unwrap();
+        assert!(
+            db.has_context_message(&sid).unwrap(),
+            "注入后应按 kind 判为已注入"
+        );
         let hist = db.load_history(&sid).unwrap();
-        let ctx_msg = hist.iter().find(|m| m.kind.as_deref() == Some(CONTEXT_KIND)).expect("历史应带回 kind");
-        assert!(ctx_msg.content.as_deref().unwrap_or("").contains("ctx body"));
+        let ctx_msg = hist
+            .iter()
+            .find(|m| m.kind.as_deref() == Some(CONTEXT_KIND))
+            .expect("历史应带回 kind");
+        assert!(ctx_msg
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("ctx body"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2356,15 +2681,66 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&dir, crate::llm::build_client())),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
             http: crate::llm::build_client(),
         });
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let sid = session.id.clone();
         // 3 条真实消息（DB 行），模拟可被裁剪的历史
-        let id1 = db.insert_message(&sid, "user", Some("第一轮问题"), None, None, None, None, None, None, None, None, None).unwrap().id;
-        let id2 = db.insert_message(&sid, "assistant", Some("第一轮回答"), None, None, None, None, None, None, None, None, None).unwrap().id;
-        let id3 = db.insert_message(&sid, "user", Some("第二轮问题"), None, None, None, None, None, None, None, None, None).unwrap().id;
+        let id1 = db
+            .insert_message(
+                &sid,
+                "user",
+                Some("第一轮问题"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .id;
+        let id2 = db
+            .insert_message(
+                &sid,
+                "assistant",
+                Some("第一轮回答"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .id;
+        let id3 = db
+            .insert_message(
+                &sid,
+                "user",
+                Some("第二轮问题"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .id;
 
         let sys = |content: &str| ChatMessage {
             role: "system".into(),
@@ -2380,20 +2756,36 @@ mod tests {
             tool_call_id: None,
             images: Vec::new(),
         };
-        let mut messages = vec![sys("S"), usr("第一轮问题"), asst(Some("第一轮回答"), vec![]), usr("第二轮问题")];
+        let mut messages = vec![
+            sys("S"),
+            usr("第一轮问题"),
+            asst(Some("第一轮回答"), vec![]),
+            usr("第二轮问题"),
+        ];
         let mut msg_ids = vec![None, Some(id1), Some(id2), Some(id3)];
         // trimmed = system + 保留尾部（第二轮问题）；dropped = 前 2 条 body
         let trimmed = vec![sys("S"), usr("第二轮问题")];
 
-        let sink = state.runs.ensure_active("run-test-hardtrim", &sid).expect("注册 run");
+        let sink = state
+            .runs
+            .ensure_active("run-test-hardtrim", &sid)
+            .expect("注册 run");
         apply_hard_trim(&state, &sid, trimmed, 2, &sink, &mut messages, &mut msg_ids);
 
         // 对齐不变量：messages 与 msg_ids 等长（旧实现此处 debug_assert panic）
-        assert_eq!(messages.len(), msg_ids.len(), "messages 与 msg_ids 必须等长");
+        assert_eq!(
+            messages.len(),
+            msg_ids.len(),
+            "messages 与 msg_ids 必须等长"
+        );
         // 检查点消息在 system 之后（index 1），内容带定界标签
         assert_eq!(messages[1].role, "user");
         assert!(
-            messages[1].content.as_deref().unwrap_or("").contains("<compacted-summary>"),
+            messages[1]
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("<compacted-summary>"),
             "index 1 应为检查点消息: {:?}",
             messages[1].content
         );
@@ -2401,10 +2793,14 @@ mod tests {
         assert_eq!(msg_ids[2], Some(id3), "尾部 id 不应错位: {msg_ids:?}");
         // DB：被裁行已标记 superseded，可见行 = 检查点 + 保留尾部
         let visible = db.load_history(&sid).unwrap();
-        assert_eq!(visible.len(), 2, "可见行应为检查点 + 保留尾部: {}", visible.len());
+        assert_eq!(
+            visible.len(),
+            2,
+            "可见行应为检查点 + 保留尾部: {}",
+            visible.len()
+        );
         assert_eq!(visible[0].role, "summary");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

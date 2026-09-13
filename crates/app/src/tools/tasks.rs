@@ -116,7 +116,10 @@ pub struct TaskManager {
 
 impl TaskManager {
     pub fn new() -> Self {
-        Self { tasks: Arc::default(), seq: Arc::default() }
+        Self {
+            tasks: Arc::default(),
+            seq: Arc::default(),
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Task>> {
@@ -162,7 +165,10 @@ impl TaskManager {
                 stderr: OutBuf::default(),
             }),
         });
-        self.tasks.lock().unwrap().insert(task.id.clone(), task.clone());
+        self.tasks
+            .lock()
+            .unwrap()
+            .insert(task.id.clone(), task.clone());
         task
     }
 
@@ -180,7 +186,11 @@ impl TaskManager {
             .current_dir(&cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
         if let Some(env) = &env {
             for (k, v) in env {
                 if let Some(v) = v.as_str() {
@@ -208,7 +218,8 @@ impl TaskManager {
                     let _ = tokio::time::timeout(Duration::from_secs(30), async {
                         let _ = si.write_all(input.as_bytes()).await;
                         let _ = si.shutdown().await;
-                    }).await;
+                    })
+                    .await;
                 });
             }
         }
@@ -233,7 +244,12 @@ impl TaskManager {
             }
             inner.exit_code = code;
             inner.ended_at = Some(now_ms());
-            inner.status = if code == Some(0) { "completed" } else { "failed" }.into();
+            inner.status = if code == Some(0) {
+                "completed"
+            } else {
+                "failed"
+            }
+            .into();
         });
 
         // 看门狗：超时终止整个进程树
@@ -311,7 +327,10 @@ fn fmt_task(t: &Task, preview_lines: usize) -> String {
         t.id,
         t.command,
         inner.status,
-        inner.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "N/A".into()),
+        inner
+            .exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "N/A".into()),
         dur
     );
     let (out, _, _) = inner.stdout.lines_view("tail", preview_lines);
@@ -402,7 +421,11 @@ pub async fn wait_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
 
     let elapsed = ((now_ms() - task.created_at) / 1000).max(0) as u64;
     let remaining = task.timeout.saturating_sub(elapsed).max(1);
-    let max_wait = exec::clamp_timeout(args.get("timeout_secs").and_then(|v| v.as_u64()), remaining, ASYNC_HARD_LIMIT);
+    let max_wait = exec::clamp_timeout(
+        args.get("timeout_secs").and_then(|v| v.as_u64()),
+        remaining,
+        ASYNC_HARD_LIMIT,
+    );
     let mut interval = Duration::from_secs(
         args.get("poll_interval_secs")
             .and_then(|v| v.as_u64())
@@ -439,7 +462,10 @@ pub async fn get_task_output(tm: &TaskManager, args: &serde_json::Value) -> Exec
         Ok(t) => t,
         Err(e) => return e,
     };
-    let mode = args.get("read_mode").and_then(|v| v.as_str()).unwrap_or("tail");
+    let mode = args
+        .get("read_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tail");
     let max = args
         .get("max_lines")
         .and_then(|v| v.as_u64())
@@ -483,7 +509,10 @@ pub async fn kill_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
     };
     let mut inner = task.inner.lock().unwrap();
     if !inner.is_active() {
-        return ExecuteResponse::ok(format!("任务 {} 已是 {} 状态，无需终止。", task.id, inner.status));
+        return ExecuteResponse::ok(format!(
+            "任务 {} 已是 {} 状态，无需终止。",
+            task.id, inner.status
+        ));
     }
     if let Some(pid) = inner.pid {
         exec::kill_tree(pid);
@@ -520,7 +549,10 @@ mod tests {
             big.append(&chunk);
         }
         assert!(big.trimmed, "应触发缓冲裁剪");
-        assert!(big.total_bytes > OUT_TEXT_CAP as u64, "累计字节应记录真实总量");
+        assert!(
+            big.total_bytes > OUT_TEXT_CAP as u64,
+            "累计字节应记录真实总量"
+        );
 
         let (_, trunc_h, lost_h) = big.lines_view("head", 10);
         assert!(trunc_h);
@@ -542,6 +574,9 @@ mod tests {
         }
         let (_, trunc, lost) = b.lines_view("head", 10);
         assert!(trunc, "500 行 > 10 应标记截断");
-        assert!(!lost, "未触发缓冲裁剪时，head 内容仍在（只是被 max 截断），不算丢失");
+        assert!(
+            !lost,
+            "未触发缓冲裁剪时，head 内容仍在（只是被 max 截断），不算丢失"
+        );
     }
 }

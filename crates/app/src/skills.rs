@@ -79,7 +79,9 @@ pub fn list(dir: &std::path::Path) -> Vec<Skill> {
         };
         let (fm_name, fm_desc) = parse_frontmatter(&text);
         let name = if fm_name.is_empty() {
-            path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+            path.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
         } else {
             fm_name
         };
@@ -113,7 +115,10 @@ fn body(text: &str) -> String {
         while end > 0 && !body.is_char_boundary(end) {
             end -= 1;
         }
-        format!("{}\n…（技能正文过长，已截断；完整文件: 可用 read_file 读取）", &body[..end])
+        format!(
+            "{}\n…（技能正文过长，已截断；完整文件: 可用 read_file 读取）",
+            &body[..end]
+        )
     } else {
         body.to_string()
     }
@@ -153,7 +158,11 @@ pub fn execute_use_skill(db: &Db, args: &serde_json::Value) -> ExecuteResponse {
         let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
         return ExecuteResponse::err(format!(
             "技能 {name} 不存在。可用技能: {}",
-            if names.is_empty() { "(无)".into() } else { names.join(", ") }
+            if names.is_empty() {
+                "(无)".into()
+            } else {
+                names.join(", ")
+            }
         ));
     };
     match std::fs::read_to_string(&skill.path) {
@@ -220,7 +229,10 @@ mod tests {
 name: x
 # 正文没有闭合行";
         let b = body(text);
-        assert!(b.contains("name: x"), "畸形 frontmatter 不应剥离（保留整段）: {b:?}");
+        assert!(
+            b.contains("name: x"),
+            "畸形 frontmatter 不应剥离（保留整段）: {b:?}"
+        );
         assert!(b.contains("正文没有闭合行"));
     }
 

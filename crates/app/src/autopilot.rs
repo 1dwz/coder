@@ -37,12 +37,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use anyhow::Context;
 use chrono::Local;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -56,8 +56,11 @@ use crate::state::SharedState;
 
 /// agent 执行器签名：入参 (state, session_id, input)，返回最终文本或错误。
 /// 由集成者包装 agent 循环（如 `agent::run_chat` + 丢弃型 SSE 通道）后注册。
-pub type AgentRunner =
-    Arc<dyn Fn(SharedState, String, String) -> BoxFuture<'static, Result<String, anyhow::Error>> + Send + Sync>;
+pub type AgentRunner = Arc<
+    dyn Fn(SharedState, String, String) -> BoxFuture<'static, Result<String, anyhow::Error>>
+        + Send
+        + Sync,
+>;
 
 static RUNNER: OnceLock<AgentRunner> = OnceLock::new();
 
@@ -111,7 +114,10 @@ impl TaskStatus {
     }
 
     fn is_terminal(&self) -> bool {
-        matches!(self, TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled)
+        matches!(
+            self,
+            TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled
+        )
     }
 }
 
@@ -147,7 +153,8 @@ fn new_task_id() -> String {
 
 /// PoisonError 持有非 Send 的 MutexGuard，不能直接 `?` 进 anyhow（参考 db.rs 的写法转成纯错误）。
 fn db_lock(db: &Db) -> anyhow::Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
-    db.0.lock().map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
+    db.0.lock()
+        .map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
 }
 
 /// 创建 autopilot_tasks 表（幂等）。集成者应在启动时调用一次；
@@ -228,7 +235,9 @@ const TASK_COLS: &str =
 
 pub fn db_get_task(db: &Db, id: &str) -> anyhow::Result<Option<Task>> {
     let conn = db_lock(db)?;
-    let mut stmt = conn.prepare(&format!("SELECT {TASK_COLS} FROM autopilot_tasks WHERE id=?1"))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TASK_COLS} FROM autopilot_tasks WHERE id=?1"
+    ))?;
     let mut rows = stmt.query_map([id], row_to_task)?;
     Ok(rows.next().transpose()?)
 }
@@ -236,8 +245,9 @@ pub fn db_get_task(db: &Db, id: &str) -> anyhow::Result<Option<Task>> {
 /// 任务列表，created_at 倒序，限 100 条。
 pub fn db_list_tasks(db: &Db) -> anyhow::Result<Vec<Task>> {
     let conn = db_lock(db)?;
-    let mut stmt =
-        conn.prepare(&format!("SELECT {TASK_COLS} FROM autopilot_tasks ORDER BY created_at DESC LIMIT 100"))?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {TASK_COLS} FROM autopilot_tasks ORDER BY created_at DESC LIMIT 100"
+    ))?;
     let rows = stmt.query_map([], row_to_task)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -253,7 +263,9 @@ pub async fn recover_stale(state: SharedState) {
     });
     match n {
         Ok(0) => {}
-        Ok(n) => tracing::warn!("autopilot 启动恢复：{n} 个 running 任务标记为 failed（进程重启中断）"),
+        Ok(n) => {
+            tracing::warn!("autopilot 启动恢复：{n} 个 running 任务标记为 failed（进程重启中断）")
+        }
         Err(e) => tracing::error!("autopilot 启动恢复失败: {e:#}"),
     }
 }
@@ -293,7 +305,12 @@ fn write_result_file(task: &Task) -> anyhow::Result<std::path::PathBuf> {
 
 /// 终态落盘辅助：更新状态字段 → 保存 DB → 写结果文件（失败仅告警，不影响终态）。
 /// 所有终态路径统一走这里，保证「DB 状态」与「结果文件」一致齐备。
-fn finalize_task(state: &SharedState, mut task: Task, status: TaskStatus, error: Option<String>) -> Task {
+fn finalize_task(
+    state: &SharedState,
+    mut task: Task,
+    status: TaskStatus,
+    error: Option<String>,
+) -> Task {
     task.status = status;
     task.error = error;
     task.updated_at = now();
@@ -391,7 +408,10 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
         task.attempts = attempt;
         task.updated_at = now();
         let _ = db_save_task(&state.db, &task);
-        tracing::info!("任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（会话 {session_id}）", task.id);
+        tracing::info!(
+            "任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（会话 {session_id}）",
+            task.id
+        );
 
         let started = std::time::Instant::now();
         let outcome = (runner)(state.clone(), session_id.clone(), input).await;
@@ -401,20 +421,35 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
                 // 覆盖终态，否则用户取消被静默吞掉、任务照常完成并写 done 结果文件。
                 if is_cancelled(&state.db, &task.id) {
                     tracing::info!("任务 {} 在尝试执行期间被取消，按 cancelled 收尾", task.id);
-                    return finalize_task(&state, task, TaskStatus::Cancelled, Some("任务在执行期间被取消".to_string()));
+                    return finalize_task(
+                        &state,
+                        task,
+                        TaskStatus::Cancelled,
+                        Some("任务在执行期间被取消".to_string()),
+                    );
                 }
                 // done：结果一并落盘（finalize_task 负责 DB + 结果文件）
                 task.result = Some(text);
-                tracing::info!("任务 {} 完成（{attempt} 次尝试，耗时 {}ms）", task.id, started.elapsed().as_millis());
+                tracing::info!(
+                    "任务 {} 完成（{attempt} 次尝试，耗时 {}ms）",
+                    task.id,
+                    started.elapsed().as_millis()
+                );
                 return finalize_task(&state, task, TaskStatus::Done, None);
             }
             Ok(_) => {
                 last_err = "runner 返回了空结果".to_string();
-                tracing::warn!("任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}", task.id);
+                tracing::warn!(
+                    "任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}",
+                    task.id
+                );
             }
             Err(e) => {
                 last_err = format!("{e:#}");
-                tracing::warn!("任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}", task.id);
+                tracing::warn!(
+                    "任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}",
+                    task.id
+                );
             }
         }
 
@@ -449,7 +484,10 @@ pub async fn execute_task(state: SharedState, task_id: String) {
     };
     // 防重复执行：仅 pending 任务可进入执行闭环
     if task.status != TaskStatus::Pending {
-        tracing::warn!("autopilot 任务 {task_id} 状态为 {}，跳过执行", task.status.as_str());
+        tracing::warn!(
+            "autopilot 任务 {task_id} 状态为 {}，跳过执行",
+            task.status.as_str()
+        );
         return;
     }
     run_with_retry(state, task).await;
@@ -512,7 +550,10 @@ async fn create_task(State(state): State<SharedState>, Json(req): Json<CreateTas
             .into_response();
     }
     if !has_runner() {
-        tracing::warn!("已接受 autopilot 任务 {}，但 runner 尚未注册，执行时将直接失败", task.id);
+        tracing::warn!(
+            "已接受 autopilot 任务 {}，但 runner 尚未注册，执行时将直接失败",
+            task.id
+        );
     }
     // 立即后台执行，接口同步返回任务 JSON 供轮询
     let state2 = state.clone();
@@ -533,7 +574,10 @@ async fn list_tasks_handler(State(state): State<SharedState>) -> Response {
     }
 }
 
-async fn get_task_handler(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn get_task_handler(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
     match db_get_task(&state.db, &id) {
         Ok(Some(t)) => Json(t).into_response(),
         Ok(None) => (
@@ -642,7 +686,11 @@ pub async fn run_headless(state: SharedState, cwd: String, input: String) -> i32
             1
         }
         _ => {
-            eprintln!("错误: 任务执行失败（{} 次尝试）: {}", finished.attempts, finished.error.as_deref().unwrap_or("未知错误"));
+            eprintln!(
+                "错误: 任务执行失败（{} 次尝试）: {}",
+                finished.attempts,
+                finished.error.as_deref().unwrap_or("未知错误")
+            );
             1
         }
     }
@@ -765,9 +813,12 @@ mod tests {
         // env 是进程级全局：与其他改动 CODER_DATA_DIR 的测试（identity/agents，
         // 均持 paths::ENV_LOCK）并行时会互相踩踏（set/remove 竞态导致读到别人的目录），
         // 必须持 ENV_LOCK 串行化。旧注释声称串行但未加锁——全量并行跑时偶发 FAIL。
-        let _guard = crate::paths::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::paths::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var("CODER_DATA_DIR").ok();
-        let data = std::env::temp_dir().join(format!("coder-autopilot-files-{}", std::process::id()));
+        let data =
+            std::env::temp_dir().join(format!("coder-autopilot-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::env::set_var("CODER_DATA_DIR", &data);
         let ts = now();
@@ -785,9 +836,15 @@ mod tests {
         };
 
         // failed：必须写文件且 error 存在
-        let failed = mk("t-failed", TaskStatus::Failed, None, Some("全部 3 次尝试均失败"));
+        let failed = mk(
+            "t-failed",
+            TaskStatus::Failed,
+            None,
+            Some("全部 3 次尝试均失败"),
+        );
         let p = write_result_file(&failed).expect("failed 也应写结果文件");
-        let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let f: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(f["status"], "failed", "结果文件应含 status=failed: {f}");
         assert_eq!(f["error"], "全部 3 次尝试均失败", "应含 error: {f}");
         assert_eq!(f["attempts"], 2);
@@ -795,13 +852,15 @@ mod tests {
         // cancelled：同样写文件
         let cancelled = mk("t-cancel", TaskStatus::Cancelled, None, None);
         let p2 = write_result_file(&cancelled).expect("cancelled 也应写结果文件");
-        let f2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
+        let f2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p2).unwrap()).unwrap();
         assert_eq!(f2["status"], "cancelled");
 
         // done：result 落盘 + status 并存
         let done = mk("t-done", TaskStatus::Done, Some("完成啦"), None);
         let p3 = write_result_file(&done).expect("done 写结果文件");
-        let f3: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p3).unwrap()).unwrap();
+        let f3: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&p3).unwrap()).unwrap();
         assert_eq!(f3["status"], "done");
         assert_eq!(f3["result"], "完成啦");
 
@@ -817,9 +876,12 @@ mod tests {
     /// 任务照常完成并写 done 结果文件）。
     #[tokio::test]
     async fn 取消竞态_执行中取消不被done覆盖() {
-        let _guard = crate::paths::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::paths::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var("CODER_DATA_DIR").ok();
-        let data = std::env::temp_dir().join(format!("coder-auto-cancelrace-{}", std::process::id()));
+        let data =
+            std::env::temp_dir().join(format!("coder-auto-cancelrace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::env::set_var("CODER_DATA_DIR", &data);
 
@@ -830,7 +892,10 @@ mod tests {
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
             mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&data)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(&data, crate::llm::build_client())),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &data,
+                crate::llm::build_client(),
+            )),
             http: crate::llm::build_client(),
         });
         let ts = now();

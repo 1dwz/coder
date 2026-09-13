@@ -34,7 +34,8 @@ pub fn est_tokens(m: &ChatMessage) -> u64 {
     }
     if let Some(calls) = &m.tool_calls {
         for c in calls {
-            chars += (c.function.name.chars().count() + c.function.arguments.chars().count()) as u64;
+            chars +=
+                (c.function.name.chars().count() + c.function.arguments.chars().count()) as u64;
         }
     }
     (chars / 2) + PER_IMAGE_TOKENS * m.images.len() as u64
@@ -108,7 +109,11 @@ pub struct ContextStats {
 /// `context_window == 0` 表示不限窗口：`used_ratio` 为 0.0、永不触发压缩。
 /// 单遍估算：直接比较已算出的 `total_tokens` 与预算，不再调用 [`needs_compaction`]
 /// 重复扫描整段消息（后者会再跑一次 [`est_total_tokens`]）。
-pub fn stats_with_config(messages: &[ChatMessage], context_window: u64, cfg: &CompactionConfig) -> ContextStats {
+pub fn stats_with_config(
+    messages: &[ChatMessage],
+    context_window: u64,
+    cfg: &CompactionConfig,
+) -> ContextStats {
     let total_tokens = est_total_tokens(messages);
     let used_ratio = if context_window == 0 {
         0.0
@@ -121,14 +126,23 @@ pub fn stats_with_config(messages: &[ChatMessage], context_window: u64, cfg: &Co
     } else {
         total_tokens > context_window.saturating_sub(cfg.reserve_tokens)
     };
-    ContextStats { total_tokens, context_window, used_ratio, needs_compaction: needs }
+    ContextStats {
+        total_tokens,
+        context_window,
+        used_ratio,
+        needs_compaction: needs,
+    }
 }
 
 /// 压缩触发判断（对齐 pi：`contextTokens > contextWindow - reserveTokens`）。
 ///
 /// 仅当 `context_window > 0` 且 `cfg.enabled` 时才可能触发；
 /// 窗口不大于 reserve_tokens 时预算为 0，任何非空内容都会触发。
-pub fn needs_compaction(messages: &[ChatMessage], context_window: u64, cfg: &CompactionConfig) -> bool {
+pub fn needs_compaction(
+    messages: &[ChatMessage],
+    context_window: u64,
+    cfg: &CompactionConfig,
+) -> bool {
     if context_window == 0 || !cfg.enabled {
         return false;
     }
@@ -202,7 +216,10 @@ fn split_groups(body: &[ChatMessage]) -> Vec<Vec<ChatMessage>> {
 /// 返回 `(dropped_groups, kept_groups)`：前者是被裁掉、待摘要的早期组（保持原顺序），
 /// 后者是保留的近期组（保持原顺序）。**最近一组无条件保留**——即使它自身就超过预算，
 /// 以保证对话连续性（这也是硬裁剪的上界来源）。
-fn keep_recent_groups(body: &[ChatMessage], keep_budget: u64) -> (Vec<Vec<ChatMessage>>, Vec<Vec<ChatMessage>>) {
+fn keep_recent_groups(
+    body: &[ChatMessage],
+    keep_budget: u64,
+) -> (Vec<Vec<ChatMessage>>, Vec<Vec<ChatMessage>>) {
     let mut groups = split_groups(body);
     let mut kept: Vec<Vec<ChatMessage>> = Vec::new();
     let mut used = 0u64;
@@ -254,7 +271,8 @@ fn split_system(messages: &[ChatMessage]) -> (Option<ChatMessage>, &[ChatMessage
 ///     })
 /// });
 /// ```
-pub type SummarizeFn = Box<dyn FnOnce(SummarizationInput) -> BoxFuture<'static, anyhow::Result<String>> + Send>;
+pub type SummarizeFn =
+    Box<dyn FnOnce(SummarizationInput) -> BoxFuture<'static, anyhow::Result<String>> + Send>;
 
 /// 摘要调用的输入：逐字回放的对话前缀 + 末尾压缩指令。
 ///
@@ -278,7 +296,11 @@ impl SummarizationInput {
     ///
     /// `region_messages` 必须已经是**消息组边界平衡**的完整序列（见 [`keep_recent_groups`]），
     /// 否则回放出的 assistant 工具调用可能缺少对应结果，上游会拒绝请求。
-    pub fn new(system: Option<&ChatMessage>, region_messages: &[ChatMessage], tools: &[crate::llm::ToolSchema]) -> Self {
+    pub fn new(
+        system: Option<&ChatMessage>,
+        region_messages: &[ChatMessage],
+        tools: &[crate::llm::ToolSchema],
+    ) -> Self {
         let mut messages: Vec<ChatMessage> = Vec::with_capacity(region_messages.len() + 2);
         if let Some(s) = system {
             messages.push(s.clone());
@@ -291,7 +313,10 @@ impl SummarizationInput {
             tool_call_id: None,
             images: Vec::new(),
         });
-        Self { tools: tools.to_vec(), messages }
+        Self {
+            tools: tools.to_vec(),
+            messages,
+        }
     }
 }
 
@@ -551,8 +576,14 @@ mod tests {
         let plain = msg("user", "看图");
         let mut with_img = plain.clone();
         with_img.images = vec![
-            crate::llm::ImagePart { mime: "image/png".into(), data: "iVBORw0KGgoAAAANSUhEUg==".into() },
-            crate::llm::ImagePart { mime: "image/png".into(), data: "iVBORw0KGgoAAAANSUhEUg==".into() },
+            crate::llm::ImagePart {
+                mime: "image/png".into(),
+                data: "iVBORw0KGgoAAAANSUhEUg==".into(),
+            },
+            crate::llm::ImagePart {
+                mime: "image/png".into(),
+                data: "iVBORw0KGgoAAAANSUhEUg==".into(),
+            },
         ];
         let without = est_tokens(&plain);
         let with = est_tokens(&with_img);
@@ -566,7 +597,10 @@ mod tests {
         );
         // 组估算同样包含图片成本
         let total = est_total_tokens(&[with_img.clone(), msg("assistant", "已看到")]);
-        assert!(total >= with, "组估算应包含图片成本: total={total} with={with}");
+        assert!(
+            total >= with,
+            "组估算应包含图片成本: total={total} with={with}"
+        );
     }
 
     /// 组完整性校验：任何 tool 消息的发起 assistant 必须在其前方保留；
@@ -578,8 +612,7 @@ mod tests {
                 assert!(
                     messages[..i].iter().any(|p| {
                         p.role == "assistant"
-                            && p
-                                .tool_calls
+                            && p.tool_calls
                                 .as_ref()
                                 .is_some_and(|cs| cs.iter().any(|c| c.id == id))
                     }),
@@ -589,9 +622,8 @@ mod tests {
             if let Some(calls) = &m.tool_calls {
                 for c in calls {
                     assert!(
-                        messages[i..]
-                            .iter()
-                            .any(|t| t.role == "tool" && t.tool_call_id.as_deref() == Some(c.id.as_str())),
+                        messages[i..].iter().any(|t| t.role == "tool"
+                            && t.tool_call_id.as_deref() == Some(c.id.as_str())),
                         "assistant 调用 {} 的 tool 结果缺失",
                         c.id
                     );
@@ -648,7 +680,11 @@ mod tests {
             assert_eq!(s.total_tokens, est_total_tokens(&m));
         }
         // enabled=false：关闭自动压缩则永不触发
-        let off = CompactionConfig { reserve_tokens: 200, keep_recent_tokens: 10_000, enabled: false };
+        let off = CompactionConfig {
+            reserve_tokens: 200,
+            keep_recent_tokens: 10_000,
+            enabled: false,
+        };
         let big = vec![msg("user", "x".repeat(100_000))];
         assert!(!stats_with_config(&big, 1000, &off).needs_compaction);
     }
@@ -694,8 +730,9 @@ mod tests {
             keep_recent_tokens: 100,
             ..Default::default()
         };
-        let summarize: SummarizeFn =
-            Box::new(|_input: SummarizationInput| Box::pin(async { Ok("好的摘要".to_string()) }));
+        let summarize: SummarizeFn = Box::new(|_input: SummarizationInput| {
+            Box::pin(async { Ok("好的摘要".to_string()) })
+        });
 
         let result = compact(&messages, &cfg, &[], summarize).await.unwrap();
 
@@ -708,7 +745,11 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("<compacted-summary>"));
-        assert!(result.messages[1].content.as_deref().unwrap_or("").contains("好的摘要"));
+        assert!(result.messages[1]
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("好的摘要"));
         // 组完整性：保留序列中 tool 结果紧跟其 assistant
         assert_eq!(result.messages[3].role, "assistant");
         assert_eq!(result.messages[4].role, "tool");
@@ -726,7 +767,11 @@ mod tests {
     async fn test_summarization_input_replays_prefix_with_tools() {
         // 前缀复用关键不变量：[原 system, ...区域原样消息, 末尾指令]，且 tools 原样携带。
         let system = msg("system", "SYS-PROMPT");
-        let region = vec![msg("user", "REGION-USER"), assistant_with_call("c1", "read", "{}"), tool_msg("c1", "REGION-TOOL")];
+        let region = vec![
+            msg("user", "REGION-USER"),
+            assistant_with_call("c1", "read", "{}"),
+            tool_msg("c1", "REGION-TOOL"),
+        ];
         let tools = vec![crate::llm::ToolSchema {
             r#type: "function".into(),
             function: serde_json::json!({"name": "read"}),
@@ -785,9 +830,16 @@ mod tests {
         assert_eq!(input.tools.len(), 1);
         assert_eq!(input.tools[0].function["name"], "read");
         // 2) 结构 = [system] + 被压缩区域原样 + [指令]
-        assert_eq!(input.messages.len(), 5, "应回放 system + u1 + asst + tool + 末尾指令");
+        assert_eq!(
+            input.messages.len(),
+            5,
+            "应回放 system + u1 + asst + tool + 末尾指令"
+        );
         assert_eq!(input.messages[0].content.as_deref(), Some("SYSTEM-PROMPT"));
-        assert_eq!(input.messages[1].content.as_deref(), Some("u1".repeat(300).as_str()));
+        assert_eq!(
+            input.messages[1].content.as_deref(),
+            Some("u1".repeat(300).as_str())
+        );
         assert_eq!(input.messages[2].tool_calls.as_ref().unwrap()[0].id, "c1");
         assert_eq!(input.messages[3].tool_call_id.as_deref(), Some("c1"));
         // 3) **真前缀**：逐字节等于原请求的同位置消息
@@ -806,24 +858,21 @@ mod tests {
         let last = input.messages.last().unwrap();
         assert_eq!(last.role, "user");
         assert_eq!(last.content.as_deref(), Some(SUMMARY_PROMPT));
-        assert!(!messages.iter().any(|m| m.content.as_deref() == Some(SUMMARY_PROMPT)));
+        assert!(!messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some(SUMMARY_PROMPT)));
     }
 
     #[tokio::test]
     async fn test_compact_rejects_non_shrinking_summary() {
         // 缩小校验：摘要不小于被替换区域时拒绝提交（fail-closed，由调用方降级）
-        let messages = vec![
-            msg("system", "s"),
-            msg("user", "u"),
-            msg("user", "v"),
-        ];
+        let messages = vec![msg("system", "s"), msg("user", "u"), msg("user", "v")];
         let cfg = CompactionConfig {
             keep_recent_tokens: 1,
             ..Default::default()
         };
-        let summarize: SummarizeFn = Box::new(|_i: SummarizationInput| {
-            Box::pin(async { Ok("x".repeat(10_000)) })
-        });
+        let summarize: SummarizeFn =
+            Box::new(|_i: SummarizationInput| Box::pin(async { Ok("x".repeat(10_000)) }));
         let r = compact(&messages, &cfg, &[], summarize).await;
         assert!(r.is_err(), "摘要未缩小时应报错而非提交");
     }
@@ -871,8 +920,9 @@ mod tests {
             keep_recent_tokens: 50,
             ..Default::default()
         };
-        let summarize: SummarizeFn =
-            Box::new(|_p: SummarizationInput| Box::pin(async { Err(anyhow::anyhow!("LLM 不可用")) }));
+        let summarize: SummarizeFn = Box::new(|_p: SummarizationInput| {
+            Box::pin(async { Err(anyhow::anyhow!("LLM 不可用")) })
+        });
         let r = compact(&messages, &cfg, &[], summarize).await;
         assert!(r.is_err(), "summarize 失败时应向上返回 Err");
     }
@@ -881,8 +931,9 @@ mod tests {
     async fn test_compact_nothing_to_drop() {
         let messages = vec![msg("system", "s"), msg("user", "hello")];
         let cfg = CompactionConfig::default(); // keep_recent_tokens=20000 足够大
-        let summarize: SummarizeFn =
-            Box::new(|_p: SummarizationInput| Box::pin(async { Ok("不应被调用".to_string()) }));
+        let summarize: SummarizeFn = Box::new(|_p: SummarizationInput| {
+            Box::pin(async { Ok("不应被调用".to_string()) })
+        });
         let result = compact(&messages, &cfg, &[], summarize).await.unwrap();
         assert!(result.summary.is_empty());
         assert_eq!(result.dropped_count, 0);
@@ -907,15 +958,37 @@ mod tests {
         ];
         // budget=104：从尾部回退，c(27)+d(27)=54 ≤ 104 保留；再加 b(52)=106 > 104 停
         let (dropped, kept) = keep_recent_groups(&body, 104);
-        let kept_ids: Vec<usize> = kept.iter().flatten().map(|m| m.content.as_deref().unwrap().len()).collect();
-        assert_eq!(kept_ids, vec![50, 50], "预算从尾部回退，最近两组保留: {kept_ids:?}");
-        let dropped_ids: Vec<usize> = dropped.iter().flatten().map(|m| m.content.as_deref().unwrap().len()).collect();
-        assert_eq!(dropped_ids, vec![100, 100], "最早两组被丢弃: {dropped_ids:?}");
+        let kept_ids: Vec<usize> = kept
+            .iter()
+            .flatten()
+            .map(|m| m.content.as_deref().unwrap().len())
+            .collect();
+        assert_eq!(
+            kept_ids,
+            vec![50, 50],
+            "预算从尾部回退，最近两组保留: {kept_ids:?}"
+        );
+        let dropped_ids: Vec<usize> = dropped
+            .iter()
+            .flatten()
+            .map(|m| m.content.as_deref().unwrap().len())
+            .collect();
+        assert_eq!(
+            dropped_ids,
+            vec![100, 100],
+            "最早两组被丢弃: {dropped_ids:?}"
+        );
         // 不变量：dropped + kept 顺序拼接 = 原 body
         let mut concat = dropped_ids.clone();
         concat.extend(kept_ids.iter().copied());
-        let orig: Vec<usize> = body.iter().map(|m| m.content.as_deref().unwrap().len()).collect();
-        assert_eq!(concat, orig, "dropped+kept 必须还原原序列（dropped 是连续前缀）");
+        let orig: Vec<usize> = body
+            .iter()
+            .map(|m| m.content.as_deref().unwrap().len())
+            .collect();
+        assert_eq!(
+            concat, orig,
+            "dropped+kept 必须还原原序列（dropped 是连续前缀）"
+        );
 
         // 预算 0：仅最近一组无条件保留
         let (dropped0, kept0) = keep_recent_groups(&body, 0);
@@ -930,7 +1003,10 @@ mod tests {
         let (dropped_g, kept_g) = keep_recent_groups(&giant, 1000);
         assert_eq!(kept_g.len(), 1, "超大最近组也应保留");
         assert_eq!(kept_g[0].len(), 1);
-        assert_eq!(kept_g[0][0].content.as_deref().map(|c| c.len()), Some(100_000));
+        assert_eq!(
+            kept_g[0][0].content.as_deref().map(|c| c.len()),
+            Some(100_000)
+        );
         assert_eq!(dropped_g.len(), 1, "其余组被丢弃");
     }
 
@@ -941,17 +1017,24 @@ mod tests {
             msg("user", "u".repeat(200)), // ~102 tokens
             assistant_with_call("c1", "read", "{}"),
             tool_msg("c1", "r".repeat(1000)), // ~504 tokens → [asst+tool] ≈ 508
-            msg("user", "v".repeat(500)),      // ~252 tokens
+            msg("user", "v".repeat(500)),     // ~252 tokens
         ];
         for budget in [0u64, 100, 300, 600, 2000] {
             let (dropped, kept) = keep_recent_groups(&body, budget);
-            let all: Vec<&ChatMessage> = dropped.iter().flatten().chain(kept.iter().flatten()).collect();
+            let all: Vec<&ChatMessage> = dropped
+                .iter()
+                .flatten()
+                .chain(kept.iter().flatten())
+                .collect();
             assert_eq!(all.len(), body.len(), "budget={budget} 不丢消息");
             // 组完整性：c1 的 assistant 与 tool 必须在同一边（同 dropped 或同 kept）
             let has_asst = |side: &[Vec<ChatMessage>]| {
-                side.iter().flatten().any(|m| m.role == "assistant" && m.tool_calls.is_some())
+                side.iter()
+                    .flatten()
+                    .any(|m| m.role == "assistant" && m.tool_calls.is_some())
             };
-            let has_tool = |side: &[Vec<ChatMessage>]| side.iter().flatten().any(|m| m.role == "tool");
+            let has_tool =
+                |side: &[Vec<ChatMessage>]| side.iter().flatten().any(|m| m.role == "tool");
             for (side_name, side) in [("dropped", &dropped), ("kept", &kept)] {
                 assert_eq!(
                     has_asst(side),
@@ -962,7 +1045,10 @@ mod tests {
             // dropped 必须是 body 连续前缀：dropped 全部出现在 body 开头
             let dropped_count: usize = dropped.iter().map(|g| g.len()).sum();
             for (i, m) in dropped.iter().flatten().enumerate() {
-                assert_eq!(m.role, body[i].role, "budget={budget} dropped 应为前缀（位置 {i}）");
+                assert_eq!(
+                    m.role, body[i].role,
+                    "budget={budget} dropped 应为前缀（位置 {i}）"
+                );
             }
             let _ = dropped_count;
         }
@@ -985,7 +1071,9 @@ mod tests {
         assert_eq!(trimmed.last().unwrap().role, "user");
         assert_group_integrity(&trimmed);
         // 组完整性：assistant(t1) 与 tool(t1) 同生共死
-        let has_asst = trimmed.iter().any(|m| m.role == "assistant" && m.tool_calls.is_some());
+        let has_asst = trimmed
+            .iter()
+            .any(|m| m.role == "assistant" && m.tool_calls.is_some());
         let has_tool = trimmed.iter().any(|m| m.role == "tool");
         assert_eq!(has_asst, has_tool);
         assert!(est_total_tokens(&trimmed) < est_total_tokens(&messages));
@@ -999,7 +1087,9 @@ mod tests {
         ];
         let t2 = trim_hard(&big_last, 1000);
         assert_eq!(t2.len(), 2);
-        assert_eq!(t2.last().unwrap().content.as_deref().map(|c| c.len()), Some(4000));
+        assert_eq!(
+            t2.last().unwrap().content.as_deref().map(|c| c.len()),
+            Some(4000)
+        );
     }
-
 }

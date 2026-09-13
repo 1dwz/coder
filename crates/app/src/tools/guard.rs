@@ -6,25 +6,67 @@
 
 /// 天然需要交互式终端的命令：命中「命令/语句首 token」
 const INTERACTIVE_FIRST: &[&str] = &[
-    "vi", "vim", "nvim", "nano", "emacs", "less", "more", "most", "ed", "joe", "micro",
-    "ftp", "sftp", "telnet", "rlogin", "mysql", "psql", "sqlite3", "mongosh", "redis-cli",
-    "passwd", "login", "htop", "top", "btop", "glances", "nmon", "iotop", "iftop",
-    "mutt", "alpine", "newsboat", "lynx", "w3m", "cmus",
+    "vi",
+    "vim",
+    "nvim",
+    "nano",
+    "emacs",
+    "less",
+    "more",
+    "most",
+    "ed",
+    "joe",
+    "micro",
+    "ftp",
+    "sftp",
+    "telnet",
+    "rlogin",
+    "mysql",
+    "psql",
+    "sqlite3",
+    "mongosh",
+    "redis-cli",
+    "passwd",
+    "login",
+    "htop",
+    "top",
+    "btop",
+    "glances",
+    "nmon",
+    "iotop",
+    "iftop",
+    "mutt",
+    "alpine",
+    "newsboat",
+    "lynx",
+    "w3m",
+    "cmus",
 ];
 /// 默认需要交互式认证/终端、且易在脚本/巡检里误用的远程类命令（与工具文档一致：ssh 被拦截）
 const REMOTE_TTY_FIRST: &[&str] = &["ssh", "scp"];
 /// 不带脚本参数会进入 REPL 的解释器
-const REPL_FIRST: &[&str] = &["python", "python3", "ipython", "node", "deno", "bun", "irb", "pry", "ghci"];
+const REPL_FIRST: &[&str] = &[
+    "python", "python3", "ipython", "node", "deno", "bun", "irb", "pry", "ghci",
+];
 /// PowerShell 交互式 cmdlet：名称 → 用途说明
 const PS_INTERACTIVE: &[(&str, &str)] = &[
     ("read-host", "Read-Host（等待用户交互输入）"),
     ("out-gridview", "Out-GridView（弹出 GUI 表格窗口）"),
-    ("out-consolegridview", "Out-ConsoleGridView（弹出 GUI 表格窗口）"),
+    (
+        "out-consolegridview",
+        "Out-ConsoleGridView（弹出 GUI 表格窗口）",
+    ),
     ("show-command", "Show-Command（弹出 GUI 命令窗口）"),
-    ("connect-msolservice", "Connect-MsolService（交互式登录连接）"),
+    (
+        "connect-msolservice",
+        "Connect-MsolService（交互式登录连接）",
+    ),
     ("connect-azuread", "Connect-AzureAD（交互式登录连接）"),
     ("connect-graph", "Connect-Graph（交互式登录连接）"),
-    ("connect-exchangeonline", "Connect-ExchangeOnline（交互式登录连接）"),
+    (
+        "connect-exchangeonline",
+        "Connect-ExchangeOnline（交互式登录连接）",
+    ),
 ];
 
 /// 扫描命令串，返回「语句/命令起始 token」的字节偏移。
@@ -176,7 +218,9 @@ pub fn check_interactive(command: &str) -> Option<String> {
         }
 
         // 裸解释器：该语句没有脚本参数 → 进入交互式 REPL
-        if REPL_FIRST.contains(&tok.as_str()) && (is_bare_statement(t, end) || idx == 0 && t.split_whitespace().count() == 1) {
+        if REPL_FIRST.contains(&tok.as_str())
+            && (is_bare_statement(t, end) || idx == 0 && t.split_whitespace().count() == 1)
+        {
             return Some(blocked(
                 &format!("`{tok}` 不带脚本参数会进入交互式 REPL"),
                 &format!("interactive-repl:{tok}"),
@@ -197,7 +241,10 @@ pub fn check_interactive(command: &str) -> Option<String> {
                 t,
             ));
         }
-        if let Some((_, label)) = PS_INTERACTIVE.iter().find(|(name, _)| *name == tok.as_str()) {
+        if let Some((_, label)) = PS_INTERACTIVE
+            .iter()
+            .find(|(name, _)| *name == tok.as_str())
+        {
             return Some(blocked(
                 &format!("包含 PowerShell 交互式 cmdlet：{label}"),
                 &format!("ps-cmdlet:{tok}"),
@@ -283,7 +330,8 @@ pub fn detect_interactive_error(stderr: &str, had_input: bool) -> Option<String>
         "请输入", // 中文 CLI 常见的「请输入…」等待输入提示
     ];
     // 泛指词：必须与「输入/终端」上下文同现才判定，避免 password/interactive 单独误伤
-    let contextual = (lower.contains("password") && (lower.contains("prompt") || lower.contains("enter")))
+    let contextual = (lower.contains("password")
+        && (lower.contains("prompt") || lower.contains("enter")))
         || (lower.contains("interactive") && (lower.contains("terminal") || lower.contains("tty")));
     let read_host = lower.contains("read-host"); // PowerShell 交互 cmdlet 的实际报错
     if !read_host && !contextual && !STRONG.iter().any(|p| lower.contains(p)) {
@@ -303,22 +351,38 @@ mod tests {
     /// 取拦截消息里的命中规则字段（未拦截返回 ""）。
     fn blocked_rule(cmd: &str) -> String {
         check_interactive(cmd)
-            .map(|msg| msg.lines().find(|l| l.starts_with("命中规则: ")).unwrap_or("").trim_start_matches("命中规则: ").to_string())
+            .map(|msg| {
+                msg.lines()
+                    .find(|l| l.starts_with("命中规则: "))
+                    .unwrap_or("")
+                    .trim_start_matches("命中规则: ")
+                    .to_string()
+            })
             .unwrap_or_default()
     }
 
     #[test]
     fn 独立_ReadHost_及其赋值形态被拦截() {
         assert_eq!(blocked_rule("Read-Host '名字：'"), "ps-cmdlet:read-host");
-        assert_eq!(blocked_rule("$x = Read-Host -Prompt 'ok?'"), "ps-cmdlet:read-host");
-        assert_eq!(blocked_rule("Get-ChildItem; Read-Host '确认'"), "ps-cmdlet:read-host");
+        assert_eq!(
+            blocked_rule("$x = Read-Host -Prompt 'ok?'"),
+            "ps-cmdlet:read-host"
+        );
+        assert_eq!(
+            blocked_rule("Get-ChildItem; Read-Host '确认'"),
+            "ps-cmdlet:read-host"
+        );
     }
 
     #[test]
     fn 字符串内容里的_ReadHost_不误杀() {
         // P2 回归：python -c 的字符串参数里出现 Read-Host，不应被拦截
         let cmd = "python -c \"\nimport io\ns=s.replace('Read-Host 保持一致','Read-Host 保持一致')\nprint(s)\n\"";
-        assert_eq!(check_interactive(cmd), None, "python 字符串中的 Read-Host 不应触发拦截");
+        assert_eq!(
+            check_interactive(cmd),
+            None,
+            "python 字符串中的 Read-Host 不应触发拦截"
+        );
         // 单引号包裹的 -c 参数同样不误杀
         let cmd2 = "python -c 's = s.replace(\"Read-Host\", \"x\")'";
         assert_eq!(check_interactive(cmd2), None);
@@ -330,13 +394,25 @@ mod tests {
     fn ssh_scp_按文档拦截() {
         // P3：ssh 作为命令/语句首 token 一律拦截（与工具文档一致）
         assert_eq!(blocked_rule("ssh user@host"), "interactive-tty:ssh");
-        assert_eq!(blocked_rule("ssh nonexistent-host -o ConnectTimeout=1 true"), "interactive-tty:ssh");
+        assert_eq!(
+            blocked_rule("ssh nonexistent-host -o ConnectTimeout=1 true"),
+            "interactive-tty:ssh"
+        );
         assert_eq!(blocked_rule("cd /tmp; ssh host"), "interactive-tty:ssh");
-        assert_eq!(blocked_rule("scp a.txt user@host:/tmp/"), "interactive-tty:scp");
+        assert_eq!(
+            blocked_rule("scp a.txt user@host:/tmp/"),
+            "interactive-tty:scp"
+        );
         // ssh 出现在字符串内容里（如脚本说明）不拦截
-        assert_eq!(check_interactive("python -c \"print('ssh user@host')\""), None);
+        assert_eq!(
+            check_interactive("python -c \"print('ssh user@host')\""),
+            None
+        );
         // ssh 作为参数而非命令不拦截
-        assert_eq!(check_interactive("Get-Command ssh | Select-Object Source"), None);
+        assert_eq!(
+            check_interactive("Get-Command ssh | Select-Object Source"),
+            None
+        );
     }
 
     #[test]
@@ -344,7 +420,10 @@ mod tests {
         assert_eq!(blocked_rule("vim file.txt"), "interactive-tty:vim");
         assert_eq!(blocked_rule("less a.log"), "interactive-tty:less");
         // 管道后的分页器也要拦截
-        assert_eq!(blocked_rule("Get-Content big.txt | more"), "interactive-tty:more");
+        assert_eq!(
+            blocked_rule("Get-Content big.txt | more"),
+            "interactive-tty:more"
+        );
         // 作为参数出现不拦截
         assert_eq!(check_interactive("Get-Content notes.md"), None);
     }
@@ -357,13 +436,19 @@ mod tests {
         assert_eq!(check_interactive("python script.py"), None);
         assert_eq!(check_interactive("python -c \"print(1)\""), None);
         // 语句中的裸解释器同样拦截
-        assert_eq!(blocked_rule("git status; python"), "interactive-repl:python");
+        assert_eq!(
+            blocked_rule("git status; python"),
+            "interactive-repl:python"
+        );
     }
 
     #[test]
     fn gpg_openssl_口令交互规则() {
         assert!(check_interactive("openssl enc -aes-256-cbc -in a -out b").is_some());
-        assert_eq!(check_interactive("openssl enc -aes-256-cbc -in a -out b -pass pass:123"), None);
+        assert_eq!(
+            check_interactive("openssl enc -aes-256-cbc -in a -out b -pass pass:123"),
+            None
+        );
         assert_eq!(check_interactive("gpg --batch --decrypt file.gpg"), None);
     }
 
@@ -386,7 +471,10 @@ mod tests {
         assert!(detect_interactive_error("error: no terminal available", false).is_some());
         // had_input=true 时不再提示「可用 input 传 stdin」
         let with = detect_interactive_error("not a tty", true).unwrap();
-        assert!(!with.contains("input 参数"), "已传过 input 不应再建议: {with}");
+        assert!(
+            !with.contains("input 参数"),
+            "已传过 input 不应再建议: {with}"
+        );
 
         // 假阳性（旧实现会误判）：普通报错里出现 password / stdin / interactive 但无终端语义
         assert_eq!(
@@ -398,8 +486,14 @@ mod tests {
             detect_interactive_error("assertion failed: password length >= 8", false),
             None
         );
-        assert_eq!(detect_interactive_error("warning: stdin buffer flushed", false), None);
-        assert_eq!(detect_interactive_error("interactive mode is disabled by flag", false), None);
+        assert_eq!(
+            detect_interactive_error("warning: stdin buffer flushed", false),
+            None
+        );
+        assert_eq!(
+            detect_interactive_error("interactive mode is disabled by flag", false),
+            None
+        );
         assert_eq!(detect_interactive_error("tests: 3 failed", false), None);
 
         // 空 stderr 不提示

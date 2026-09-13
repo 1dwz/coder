@@ -128,7 +128,10 @@ mod win {
             let root = format!("{letter}:\\");
             let wroot: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
             let ty = unsafe { GetDriveTypeW(wroot.as_ptr()) };
-            if !matches!(ty, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_REMOTE | DRIVE_RAMDISK) {
+            if !matches!(
+                ty,
+                DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_REMOTE | DRIVE_RAMDISK
+            ) {
                 continue;
             }
             // 卷标（网络盘/异常时可能失败，回落简单标签）

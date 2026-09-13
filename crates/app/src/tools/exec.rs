@@ -41,7 +41,9 @@ pub enum PipeDecoder {
 impl PipeDecoder {
     pub fn new(is_powershell: bool) -> Self {
         if is_powershell {
-            Self::Ps { pending: Vec::new() }
+            Self::Ps {
+                pending: Vec::new(),
+            }
         } else {
             Self::Gbk(encoding_rs::GBK.new_decoder())
         }
@@ -57,7 +59,8 @@ impl PipeDecoder {
                     Err(e) => {
                         let valid = e.valid_up_to();
                         if valid > 0 {
-                            let s = String::from_utf8(pending[..valid].to_vec()).expect("valid prefix");
+                            let s =
+                                String::from_utf8(pending[..valid].to_vec()).expect("valid prefix");
                             pending.drain(..valid);
                             s
                         } else if let Some(err_len) = e.error_len() {
@@ -114,7 +117,9 @@ pub fn kill_tree(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).output();
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .output();
     }
 }
 
@@ -183,9 +188,20 @@ fn truncate_head_tail(content: &str) -> Option<Truncated> {
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
         }
-        text = format!("{}\n... [输出超出 {}KB，已按字节截断]", &text[..end], MAX_BYTES / 1024);
+        text = format!(
+            "{}\n... [输出超出 {}KB，已按字节截断]",
+            &text[..end],
+            MAX_BYTES / 1024
+        );
     }
-    Some(Truncated { text, total_lines, total_bytes, head_kept, tail_kept, by_lines })
+    Some(Truncated {
+        text,
+        total_lines,
+        total_bytes,
+        head_kept,
+        tail_kept,
+        by_lines,
+    })
 }
 
 /// 全量输出落盘（临时目录），返回文件路径。
@@ -201,7 +217,16 @@ fn spill(content: &str) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
-fn compose(sh: &ShellInfo, so: &[u8], se: &[u8], exit: Option<i32>, timed_out: bool, timeout: u64, had_input: bool, captured_overflow: bool) -> String {
+fn compose(
+    sh: &ShellInfo,
+    so: &[u8],
+    se: &[u8],
+    exit: Option<i32>,
+    timed_out: bool,
+    timeout: u64,
+    had_input: bool,
+    captured_overflow: bool,
+) -> String {
     let out = decode(so, sh.is_powershell);
     let err = decode(se, sh.is_powershell);
     let hint = if matches!(exit, Some(c) if c != 0) {
@@ -258,7 +283,8 @@ fn compose(sh: &ShellInfo, so: &[u8], se: &[u8], exit: Option<i32>, timed_out: b
     }
 
     if timed_out {
-        text += &format!("\n\n[命令超时（{timeout}s），已终止整个进程树；进程未正常退出（无退出码）]");
+        text +=
+            &format!("\n\n[命令超时（{timeout}s），已终止整个进程树；进程未正常退出（无退出码）]");
     } else if let Some(c) = exit {
         if c != 0 {
             text += &format!("\n\nExit code: {c}");
@@ -315,15 +341,27 @@ async fn pump_into<R: tokio::io::AsyncRead + Unpin>(
 /// 输出采集与进程等待并发：stdout/stderr 各自 pump 到共享缓冲；进程正常退出后
 /// 等待读取任务排空；超时时先杀进程树，再排空管道——因此夸大的部分输出会保留，
 /// 返回结构携带 `exit_code`（超时/被杀为 None）与 `duration_ms`。
-pub async fn run_command(cwd: PathBuf, args: &serde_json::Value, sh: &ShellInfo) -> ExecuteResponse {
+pub async fn run_command(
+    cwd: PathBuf,
+    args: &serde_json::Value,
+    sh: &ShellInfo,
+) -> ExecuteResponse {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return ExecuteResponse::err("缺少 command 参数");
     };
     if command.trim().is_empty() {
         return ExecuteResponse::err("命令为空");
     }
-    let timeout = clamp_timeout(args.get("timeout_secs").and_then(|v| v.as_u64()), SYNC_DEFAULT_TIMEOUT, SYNC_HARD_LIMIT);
-    let input = args.get("input").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from);
+    let timeout = clamp_timeout(
+        args.get("timeout_secs").and_then(|v| v.as_u64()),
+        SYNC_DEFAULT_TIMEOUT,
+        SYNC_HARD_LIMIT,
+    );
+    let input = args
+        .get("input")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let env = args.get("env").and_then(|v| v.as_object()).cloned();
 
     if let Some(msg) = guard::check_interactive(command) {
@@ -342,7 +380,11 @@ pub async fn run_command(cwd: PathBuf, args: &serde_json::Value, sh: &ShellInfo)
         .current_dir(&cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     if let Some(env) = &env {
         for (k, v) in env {
             if let Some(v) = v.as_str() {
@@ -370,8 +412,18 @@ pub async fn run_command(cwd: PathBuf, args: &serde_json::Value, sh: &ShellInfo)
     let se_ov = Arc::new(AtomicBool::new(false));
 
     let mut readers = tokio::task::JoinSet::new();
-    readers.spawn(pump_into(stdout, MAX_CAPTURE_BYTES, so.clone(), so_ov.clone()));
-    readers.spawn(pump_into(stderr, MAX_CAPTURE_BYTES, se.clone(), se_ov.clone()));
+    readers.spawn(pump_into(
+        stdout,
+        MAX_CAPTURE_BYTES,
+        so.clone(),
+        so_ov.clone(),
+    ));
+    readers.spawn(pump_into(
+        stderr,
+        MAX_CAPTURE_BYTES,
+        se.clone(),
+        se_ov.clone(),
+    ));
     // stdin 写入独立任务：与读取并发避免管道互堵；子进程退出/被杀后写失败即自然结束
     let write_task = if let (Some(mut si), Some(bytes)) = (stdin.take(), input_bytes) {
         Some(tokio::spawn(async move {
@@ -395,7 +447,10 @@ pub async fn run_command(cwd: PathBuf, args: &serde_json::Value, sh: &ShellInfo)
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                 (
-                    Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "命令超时")),
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "命令超时",
+                    )),
                     true,
                 )
             }
@@ -403,19 +458,35 @@ pub async fn run_command(cwd: PathBuf, args: &serde_json::Value, sh: &ShellInfo)
     };
     // 排空读取任务（子进程已退出/被杀后很快 EOF）；2s 兜底防孙进程占管道导致悬挂
     let drain = async { while readers.join_next().await.is_some() {} };
-    if tokio::time::timeout(Duration::from_secs(2), drain).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs(2), drain)
+        .await
+        .is_err()
+    {
         readers.abort_all();
     }
     if let Some(wt) = write_task {
         let _ = tokio::time::timeout(Duration::from_secs(2), wt).await;
     }
 
-    let exit = if timed_out { None } else { wait_res.ok().and_then(|s| s.code()) };
+    let exit = if timed_out {
+        None
+    } else {
+        wait_res.ok().and_then(|s| s.code())
+    };
     let so_bytes = so.lock().await.clone();
     let se_bytes = se.lock().await.clone();
     // 采集层是否有截断（原始输出超过 MAX_CAPTURE_BYTES）；此前该标记只写不读，导致超量输出被静默丢弃
     let captured_overflow = so_ov.load(Ordering::Relaxed) || se_ov.load(Ordering::Relaxed);
-    let text = compose(sh, &so_bytes, &se_bytes, exit, timed_out, timeout, input.is_some(), captured_overflow);
+    let text = compose(
+        sh,
+        &so_bytes,
+        &se_bytes,
+        exit,
+        timed_out,
+        timeout,
+        input.is_some(),
+        captured_overflow,
+    );
     let mut resp = response(exit, text);
     resp.duration_ms = Some(started.elapsed().as_millis() as u64);
     resp
@@ -458,7 +529,10 @@ mod tests {
         };
         // 正常：无提示
         let normal = compose(&sh, b"hello\n", b"", Some(0), false, 60, false, false);
-        assert!(!normal.contains("采集上限"), "未溢出不应出现采集上限提示: {normal}");
+        assert!(
+            !normal.contains("采集上限"),
+            "未溢出不应出现采集上限提示: {normal}"
+        );
 
         // 溢出：必须有明确提示，且不影响既有内容
         let over = compose(&sh, b"hello\n", b"", Some(0), false, 60, false, true);
@@ -468,7 +542,10 @@ mod tests {
 
         // 溢出 + 超时：两条提示共存
         let both = compose(&sh, b"partial\n", b"", None, true, 5, false, true);
-        assert!(both.contains("采集上限") && both.contains("命令超时"), "两种提示应共存: {both}");
+        assert!(
+            both.contains("采集上限") && both.contains("命令超时"),
+            "两种提示应共存: {both}"
+        );
     }
 
     #[test]
@@ -482,7 +559,10 @@ mod tests {
         let out2 = dec.push(&good[good.len() / 2..]);
         let out3 = dec.finish();
         let all = format!("{out}{out2}{out3}");
-        assert!(!all.contains('\u{FFFD}'), "非法字节不应转成 U+FFFD: {all:?}");
+        assert!(
+            !all.contains('\u{FFFD}'),
+            "非法字节不应转成 U+FFFD: {all:?}"
+        );
     }
 
     #[test]

@@ -35,7 +35,10 @@ struct RunEntry {
 
 impl RunManager {
     pub fn new(db: Db) -> Self {
-        Self { db, active: Arc::new(Mutex::new(HashMap::new())) }
+        Self {
+            db,
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// 创建任务并入库（pending）。同 session 已有活跃 run → Err。
@@ -58,7 +61,8 @@ impl RunManager {
         mode: Option<&str>,
         images: Option<&str>,
     ) -> anyhow::Result<Run> {
-        self.db.create_run_if_idle(session_id, user_content, mode, images)
+        self.db
+            .create_run_if_idle(session_id, user_content, mode, images)
     }
 
     /// 执行入口注册活跃 entry（幂等）：entry 已存在（另一执行者在跑，如重复恢复）→ None。
@@ -72,7 +76,11 @@ impl RunManager {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         map.insert(
             run_id.to_string(),
-            RunEntry { session_id: session_id.to_string(), bcast: bcast.clone(), cancel: cancel_tx },
+            RunEntry {
+                session_id: session_id.to_string(),
+                bcast: bcast.clone(),
+                cancel: cancel_tx,
+            },
         );
         Some(RunSink {
             run_id: run_id.to_string(),
@@ -108,7 +116,9 @@ impl RunManager {
     pub fn request_cancel(&self, run_id: &str) -> bool {
         let signalled = {
             let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(run_id).map(|e| e.cancel.send(true).is_ok()).unwrap_or(false)
+            map.get(run_id)
+                .map(|e| e.cancel.send(true).is_ok())
+                .unwrap_or(false)
         };
         tracing::debug!(run = %run_id, signalled, "request_cancel 信号已投递");
         if signalled {
@@ -126,14 +136,20 @@ impl RunManager {
     /// 任务结束：移除活跃 entry（drop 广播发送端 → 订阅者收到 Closed，SSE 正常收尾）。
     /// DB 终态由调用方（agent 的 finalize）负责。
     pub fn finish(&self, run_id: &str) {
-        self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(run_id);
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(run_id);
     }
 
     /// 删除会话级联：请求取消该会话所有活跃任务。DB 行删除由 db::delete_session 负责。
     pub fn cancel_session_runs(&self, session_id: &str) {
         let ids: Vec<String> = {
             let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            map.iter().filter(|(_, e)| e.session_id == session_id).map(|(k, _)| k.clone()).collect()
+            map.iter()
+                .filter(|(_, e)| e.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect()
         };
         for id in ids {
             self.request_cancel(&id);
@@ -145,7 +161,10 @@ impl RunManager {
     pub fn cancel_and_finish_session_runs(&self, session_id: &str) {
         let ids: Vec<String> = {
             let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            map.iter().filter(|(_, e)| e.session_id == session_id).map(|(k, _)| k.clone()).collect()
+            map.iter()
+                .filter(|(_, e)| e.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect()
         };
         for id in ids {
             self.request_cancel(&id);
@@ -264,7 +283,9 @@ mod tests {
         let run = db.create_run(&s.id, "hi", None, None).unwrap();
 
         let rm = RunManager::new(db.clone());
-        let sink = rm.ensure_active(&run.id, &s.id).expect("应能注册活跃 entry");
+        let sink = rm
+            .ensure_active(&run.id, &s.id)
+            .expect("应能注册活跃 entry");
 
         assert_eq!(sink.last_error(), None, "初始无错误");
 
@@ -274,7 +295,10 @@ mod tests {
 
         // 错误事件被记录
         sink.emit(&ChatEvent::error("达到最大迭代次数（200）"));
-        assert_eq!(sink.last_error().as_deref(), Some("达到最大迭代次数（200）"));
+        assert_eq!(
+            sink.last_error().as_deref(),
+            Some("达到最大迭代次数（200）")
+        );
 
         // 后续错误覆盖为最新一条（终态落库取最近原因）
         sink.emit(&ChatEvent::error("第二次错误"));
@@ -282,7 +306,10 @@ mod tests {
 
         // 事件确实落库（Error 事件在 run_events 中可重放）
         let events = db.list_run_events(&run.id, 0).unwrap();
-        assert!(events.iter().any(|e| e.payload.contains("第二次错误")), "错误事件应写日志");
+        assert!(
+            events.iter().any(|e| e.payload.contains("第二次错误")),
+            "错误事件应写日志"
+        );
 
         rm.finish(&run.id);
         let _ = std::fs::remove_dir_all(&dir);
@@ -299,7 +326,9 @@ mod tests {
         let run = db.create_run(&s.id, "hi", None, None).unwrap();
 
         let rm = RunManager::new(db.clone());
-        let sink = rm.ensure_active(&run.id, &s.id).expect("应能注册活跃 entry");
+        let sink = rm
+            .ensure_active(&run.id, &s.id)
+            .expect("应能注册活跃 entry");
         assert!(!sink.cancelled(), "初始未取消");
 
         // 挂起一个 cancelled_changed() 等待，模拟「工具执行期间用户点停止」
@@ -312,12 +341,18 @@ mod tests {
         assert!(signalled, "活跃 entry 存在时 request_cancel 应返回 true");
 
         assert!(sink.cancelled(), "取消后同步检测必须为 true");
-        assert!(waiter.await.unwrap(), "挂起的 cancelled_changed() 应被唤醒且返回 true");
+        assert!(
+            waiter.await.unwrap(),
+            "挂起的 cancelled_changed() 应被唤醒且返回 true"
+        );
 
         // 已终态/无 entry 的幂等路径：finish 后 request_cancel 不再发信号（回退 DB 落库）
         rm.finish(&run.id);
         let again = rm.request_cancel(&run.id);
-        assert!(!again, "entry 移除后 request_cancel 应回退（不再有活跃信号）");
+        assert!(
+            !again,
+            "entry 移除后 request_cancel 应回退（不再有活跃信号）"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

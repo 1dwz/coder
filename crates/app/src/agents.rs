@@ -100,7 +100,8 @@ pub fn builtins() -> Vec<Agent> {
     vec![
         Agent {
             name: BUILTIN_GENERAL.into(),
-            description: "通用子代理：独立执行单元，适合代码调研、目录探索、批量处理等可并行独立任务".into(),
+            description:
+                "通用子代理：独立执行单元，适合代码调研、目录探索、批量处理等可并行独立任务".into(),
             when_to_use: "任务独立可并行、无需特定领域纪律时（默认选型）".into(),
             tools: Vec::new(),
             instructions: GENERAL_INSTRUCTIONS.into(),
@@ -184,7 +185,11 @@ fn read_agent(path: &Path, file_name: &str) -> Option<Agent> {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| file_name.to_string());
-    let name = if fm_name.trim().is_empty() { fallback } else { fm_name.trim().to_string() };
+    let name = if fm_name.trim().is_empty() {
+        fallback
+    } else {
+        fm_name.trim().to_string()
+    };
     let instructions = truncate_bytes(body.trim(), PER_AGENT_MAX_BYTES);
     if instructions.is_empty() {
         tracing::warn!("子代理定义 {} 无指令正文，已跳过: {}", name, path.display());
@@ -236,10 +241,16 @@ fn scan_dir(dir: &Path, label: &str, out: &mut Vec<Agent>) {
             tracing::warn!("子代理定义数达到上限 {MAX_AGENT_COUNT}，忽略 {label} 中剩余文件");
             break;
         }
-        let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
         if let Some(agent) = read_agent(&p, &fname) {
             if out.iter().any(|a| a.name.eq_ignore_ascii_case(&agent.name)) {
-                tracing::warn!("子代理类型名重复，已忽略后者: {} ({})", agent.name, agent.source);
+                tracing::warn!(
+                    "子代理类型名重复，已忽略后者: {} ({})",
+                    agent.name,
+                    agent.source
+                );
                 continue;
             }
             out.push(agent);
@@ -318,7 +329,9 @@ mod tests {
     /// 自定义定义会污染断言。故测试统一把 `CODER_DATA_DIR` 指向空临时目录；环境变量全局共享，
     /// 复用 `paths::ENV_LOCK` 与其他模块串行化。
     fn with_empty_data_dir<T>(f: impl FnOnce() -> T) -> T {
-        let _guard = crate::paths::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::paths::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var("CODER_DATA_DIR").ok();
         let empty =
             std::env::temp_dir().join(format!("coder-agents-empty-data-{}", std::process::id()));
@@ -410,11 +423,18 @@ mod tests {
     fn 同名自定义不覆盖内置() {
         with_empty_data_dir(|| {
             let root = tmp_dir("dup");
-            write_agent(&root, "x.md", "---\nname: general\ndescription: 冒牌\n---\n正文。");
+            write_agent(
+                &root,
+                "x.md",
+                "---\nname: general\ndescription: 冒牌\n---\n正文。",
+            );
             let agents = collect(&root.to_string_lossy());
             // 内置 general 保持不变（先扫者优先），冒牌被忽略
             assert_eq!(
-                agents.iter().filter(|a| a.name.eq_ignore_ascii_case("general")).count(),
+                agents
+                    .iter()
+                    .filter(|a| a.name.eq_ignore_ascii_case("general"))
+                    .count(),
                 1
             );
             assert!(agents[0].builtin);

@@ -130,7 +130,10 @@ pub fn read_image_file(full: &Path, vision: bool) -> ExecuteResponse {
         mime,
         bytes.len()
     ));
-    resp.images = vec![common::ImagePart { mime: mime.to_string(), data }];
+    resp.images = vec![common::ImagePart {
+        mime: mime.to_string(),
+        data,
+    }];
     resp
 }
 
@@ -181,7 +184,11 @@ pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse
         }
     }
     match tokio::fs::write(&full, content).await {
-        Ok(_) => ExecuteResponse::ok(format!("已写入 {}（{} 字节）", full.display(), content.len())),
+        Ok(_) => ExecuteResponse::ok(format!(
+            "已写入 {}（{} 字节）",
+            full.display(),
+            content.len()
+        )),
         Err(e) => ExecuteResponse::err(format!("写入失败: {e}")),
     }
 }
@@ -218,7 +225,11 @@ pub async fn list_dir(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
         .map(|o| serde_json::to_string(o).unwrap_or_default())
         .collect::<Vec<_>>()
         .join("\n");
-    ExecuteResponse::ok(if text.is_empty() { "(空目录)".into() } else { text })
+    ExecuteResponse::ok(if text.is_empty() {
+        "(空目录)".into()
+    } else {
+        text
+    })
 }
 
 #[cfg(test)]
@@ -229,12 +240,24 @@ mod tests {
     fn resolve_path_rules() {
         let base = Path::new("D:/tmp/base");
         // 相对路径 → 基于 cwd
-        assert_eq!(resolve_path(base, "a/b.txt"), PathBuf::from("D:/tmp/base").join("a/b.txt"));
-        assert_eq!(resolve_path(base, "../out.txt"), PathBuf::from("D:/tmp/base").join("../out.txt"));
+        assert_eq!(
+            resolve_path(base, "a/b.txt"),
+            PathBuf::from("D:/tmp/base").join("a/b.txt")
+        );
+        assert_eq!(
+            resolve_path(base, "../out.txt"),
+            PathBuf::from("D:/tmp/base").join("../out.txt")
+        );
         // 绝对路径 → 原样（不再限制）
-        assert_eq!(resolve_path(base, "C:/Windows/system32"), PathBuf::from("C:/Windows/system32"));
+        assert_eq!(
+            resolve_path(base, "C:/Windows/system32"),
+            PathBuf::from("C:/Windows/system32")
+        );
         // 根相对路径 → 挂到 cwd 所在盘符
-        assert_eq!(resolve_path(base, "/etc/hosts"), PathBuf::from("D:/etc/hosts"));
+        assert_eq!(
+            resolve_path(base, "/etc/hosts"),
+            PathBuf::from("D:/etc/hosts")
+        );
     }
 
     #[tokio::test]
@@ -251,7 +274,8 @@ mod tests {
         assert!(l.ok);
         let text = l.output.unwrap();
         // list_dir 输出为每行一个 JSON 对象（name/type/size），不再是 tab 分隔文本
-        let line: serde_json::Value = serde_json::from_str(text.lines().find(|l| l.contains("sub")).unwrap()).unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(text.lines().find(|l| l.contains("sub")).unwrap()).unwrap();
         assert_eq!(line["name"], json!("sub"));
         assert_eq!(line["type"], json!("dir"));
         assert_eq!(line["size"], json!(0));
@@ -277,7 +301,11 @@ mod tests {
         let r = read_file(&ctx, &json!({"path": "cjk.md"})).await;
         assert!(r.ok);
         let text = r.output.unwrap();
-        assert_eq!(text.chars().filter(|&c| c == '\u{FFFD}').count(), 0, "回读出现 U+FFFD: {text:?}");
+        assert_eq!(
+            text.chars().filter(|&c| c == '\u{FFFD}').count(),
+            0,
+            "回读出现 U+FFFD: {text:?}"
+        );
         assert_eq!(text, content, "写入/读出字节不一致");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -288,7 +316,8 @@ mod tests {
         0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR 长度 + 类型
         0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 宽 1 高 1
         0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, // 位深/色型/CRC
-        0x89, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, // IEND 等占位（仅需魔数命中）
+        0x89, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+        0x4E, // IEND 等占位（仅需魔数命中）
         0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
 
@@ -296,7 +325,10 @@ mod tests {
     #[test]
     fn image_mime_detection() {
         assert_eq!(image_mime_by_magic(PNG_1X1), Some("image/png"));
-        assert_eq!(image_mime_by_magic(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(
+            image_mime_by_magic(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("image/jpeg")
+        );
         assert_eq!(image_mime_by_magic(b"GIF89a...."), Some("image/gif"));
         assert_eq!(image_mime_by_magic(b"RIFF\0\0\0\0WEBP"), Some("image/webp"));
         assert_eq!(image_mime_by_magic(b"BM\0\0"), Some("image/bmp"));
@@ -311,7 +343,8 @@ mod tests {
     /// 不得按文本返回乱码（此前会走文本解码 → 乱码）。
     #[tokio::test]
     async fn read_image_no_vision_rejected() {
-        let dir = std::env::temp_dir().join(format!("coder-tools-fs-img-nv-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("coder-tools-fs-img-nv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("pic.png"), PNG_1X1).unwrap();
         let ctx = ToolContext::new(&dir, false);
@@ -339,7 +372,9 @@ mod tests {
         assert_eq!(r.images[0].mime, "image/png");
         // base64 解码后应与原始字节一致
         use base64::Engine as _;
-        let decoded = base64::engine::general_purpose::STANDARD.decode(&r.images[0].data).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&r.images[0].data)
+            .unwrap();
         assert_eq!(decoded, PNG_1X1, "base64 解码应还原原始图片字节");
         let _ = std::fs::remove_dir_all(&dir);
     }

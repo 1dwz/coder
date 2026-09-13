@@ -182,7 +182,12 @@ pub enum SubagentEvent {
         session_id: String,
     },
     /// 子代理到达终态（done / failed）
-    Done { run_id: String, name: String, status: String, summary: String },
+    Done {
+        run_id: String,
+        name: String,
+        status: String,
+        summary: String,
+    },
 }
 
 /// 事件通道类型：执行器在每个任务 Start/Done 时非阻塞 try_send。
@@ -206,7 +211,8 @@ fn new_run_id() -> String {
 
 /// PoisonError 持有非 Send 的 MutexGuard，不能直接 `?` 进 anyhow（参考 db.rs 的写法转成纯错误）。
 fn db_lock(db: &Db) -> anyhow::Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
-    db.0.lock().map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
+    db.0.lock()
+        .map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
 }
 
 /// 创建 subagent_runs 表（幂等）。集成者应在启动时调用一次；
@@ -314,10 +320,7 @@ pub fn db_list_runs(db: &Db, parent_session_id: Option<&str>) -> anyhow::Result<
         ),
     };
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(
-        rusqlite::params_from_iter(key.iter()),
-        row_to_run,
-    )?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(key.iter()), row_to_run)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -404,9 +407,7 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
     let Some(tasks) = args.get("tasks") else {
         anyhow::bail!("缺少必填参数 tasks（子任务数组）");
     };
-    let arr = tasks
-        .as_array()
-        .with_context(|| "参数 tasks 必须是数组")?;
+    let arr = tasks.as_array().with_context(|| "参数 tasks 必须是数组")?;
     if arr.is_empty() {
         anyhow::bail!("参数 tasks 不能为空数组，至少提供 1 个子任务");
     }
@@ -447,7 +448,12 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
         if description.is_empty() {
             anyhow::bail!("tasks[{i}].description 不能为空");
         }
-        out.push(SubTask { name, description, task, agent });
+        out.push(SubTask {
+            name,
+            description,
+            task,
+            agent,
+        });
     }
     Ok(out)
 }
@@ -520,15 +526,24 @@ async fn run_single(
         run.status = RunStatus::Failed;
         run.error = Some(format!("运行记录创建失败: {e}"));
         run.updated_at = now();
-        send_event(&on_event, SubagentEvent::Done {
-            run_id: run.id.clone(),
-            name: run.name.clone(),
-            status: run.status.as_str().into(),
-            summary: run.error.clone().unwrap_or_default(),
-        }).await;
+        send_event(
+            &on_event,
+            SubagentEvent::Done {
+                run_id: run.id.clone(),
+                name: run.name.clone(),
+                status: run.status.as_str().into(),
+                summary: run.error.clone().unwrap_or_default(),
+            },
+        )
+        .await;
         return run;
     }
-    tracing::info!("子代理任务已入队: {} (name={}, parent={})", run.id, run.name, parent_session_id);
+    tracing::info!(
+        "子代理任务已入队: {} (name={}, parent={})",
+        run.id,
+        run.name,
+        parent_session_id
+    );
 
     // pending → running，attempts 从 1 计
     run.status = RunStatus::Running;
@@ -551,7 +566,8 @@ async fn run_single(
             run.session_id = Some(s.id.clone());
             run.updated_at = now();
             let _ = db_save_run(&state.db, &run);
-            if let Err(e) = set_session_title(&state.db, &s.id, &format!("[子代理] {}", run.name)) {
+            if let Err(e) = set_session_title(&state.db, &s.id, &format!("[子代理] {}", run.name))
+            {
                 tracing::warn!("子代理任务 {} 子会话标题设置失败: {e:#}", run.id);
             }
         }
@@ -565,17 +581,24 @@ async fn run_single(
         return finish_cancelled(&state, &mut run, &on_event).await;
     }
     // 子会话就绪后才广播 Start（带 session_id，前端据此订阅其工具调用事件流）
-    send_event(&on_event, SubagentEvent::Start {
-        run_id: run.id.clone(),
-        name: run.name.clone(),
-        task: run.task.clone(),
-        session_id: session_id.clone(),
-    }).await;
+    send_event(
+        &on_event,
+        SubagentEvent::Start {
+            run_id: run.id.clone(),
+            name: run.name.clone(),
+            task: run.task.clone(),
+            session_id: session_id.clone(),
+        },
+    )
+    .await;
 
     let sub_mode: Option<String> = None;
     // 子代理类型：解析 `.coder/agents/` 与内置定义，把该类型的系统指令置于任务前。
     // 类型不存在时回落内置 general，并告警（不阻断执行）。
-    let agent_type = sub.agent.clone().unwrap_or_else(|| crate::agents::BUILTIN_GENERAL.to_string());
+    let agent_type = sub
+        .agent
+        .clone()
+        .unwrap_or_else(|| crate::agents::BUILTIN_GENERAL.to_string());
     let agent_def = crate::agents::find(cwd, &agent_type).or_else(|| {
         tracing::warn!(
             "子代理类型不存在: {}（回落内置 general），已忽略: {}",
@@ -619,7 +642,10 @@ async fn run_single(
         run.attempts = attempt as u32;
         run.updated_at = now();
         let _ = db_save_run(&state.db, &run);
-        tracing::info!("子代理任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（子会话 {session_id}）", run.id);
+        tracing::info!(
+            "子代理任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（子会话 {session_id}）",
+            run.id
+        );
 
         let started = std::time::Instant::now();
         // 只在调用 runner 期间持有并发槽；permit 在本作用域结束时释放，
@@ -659,26 +685,37 @@ async fn run_single(
                     attempt,
                     started.elapsed().as_millis()
                 );
-                send_event(&on_event, SubagentEvent::Done {
-                    run_id: run.id.clone(),
-                    name: run.name.clone(),
-                    status: run.status.as_str().into(),
-                    summary: run.result.clone().unwrap_or_default(),
-                }).await;
+                send_event(
+                    &on_event,
+                    SubagentEvent::Done {
+                        run_id: run.id.clone(),
+                        name: run.name.clone(),
+                        status: run.status.as_str().into(),
+                        summary: run.result.clone().unwrap_or_default(),
+                    },
+                )
+                .await;
                 return run;
             }
             Some(_) => {
                 last_err = "runner 返回了空结果".to_string();
-                tracing::warn!("子代理任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}", run.id);
+                tracing::warn!(
+                    "子代理任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}",
+                    run.id
+                );
             }
             None => {
                 last_err = "runner 返回 None（子代理执行失败）".to_string();
-                tracing::warn!("子代理任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}", run.id);
+                tracing::warn!(
+                    "子代理任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}",
+                    run.id
+                );
             }
         }
         // 记录本次失败原因（仅当还有重试机会时才真的是「重试历史」；
         // 末次失败会由 finish_failed 写入 error，这里也留档使历史完整）
-        run.retry_history.push(format!("第{attempt}次失败: {last_err}"));
+        run.retry_history
+            .push(format!("第{attempt}次失败: {last_err}"));
 
         // 还有重试机会 → 退避等待（不持有并发槽）
         if attempt < MAX_ATTEMPTS {
@@ -701,12 +738,16 @@ async fn finish_cancelled(
     run.error = Some("主任务已取消".to_string());
     run.updated_at = now();
     let _ = db_save_run(&state.db, run);
-    send_event(on_event, SubagentEvent::Done {
-        run_id: run.id.clone(),
-        name: run.name.clone(),
-        status: run.status.as_str().into(),
-        summary: run.error.clone().unwrap_or_default(),
-    }).await;
+    send_event(
+        on_event,
+        SubagentEvent::Done {
+            run_id: run.id.clone(),
+            name: run.name.clone(),
+            status: run.status.as_str().into(),
+            summary: run.error.clone().unwrap_or_default(),
+        },
+    )
+    .await;
     run.clone()
 }
 
@@ -724,12 +765,16 @@ async fn finish_failed(
         tracing::error!("子代理任务 {} 失败状态落库失败: {e:#}", run.id);
     }
     tracing::warn!("子代理任务 {} 最终失败: {msg}", run.id);
-    send_event(on_event, SubagentEvent::Done {
-        run_id: run.id.clone(),
-        name: run.name.clone(),
-        status: run.status.as_str().into(),
-        summary: msg.to_string(),
-    }).await;
+    send_event(
+        on_event,
+        SubagentEvent::Done {
+            run_id: run.id.clone(),
+            name: run.name.clone(),
+            status: run.status.as_str().into(),
+            summary: msg.to_string(),
+        },
+    )
+    .await;
     run.clone()
 }
 
@@ -818,10 +863,16 @@ pub async fn execute(
         }
         match run.status {
             RunStatus::Done => {
-                obj.insert("result".into(), serde_json::json!(run.result.unwrap_or_default()));
+                obj.insert(
+                    "result".into(),
+                    serde_json::json!(run.result.unwrap_or_default()),
+                );
             }
             _ => {
-                obj.insert("error".into(), serde_json::json!(run.error.unwrap_or_default()));
+                obj.insert(
+                    "error".into(),
+                    serde_json::json!(run.error.unwrap_or_default()),
+                );
             }
         }
         results.push(entry);
@@ -844,7 +895,9 @@ pub async fn recover_stale(state: SharedState) {
     });
     match n {
         Ok(0) => {}
-        Ok(n) => tracing::warn!("subagent 启动恢复：{n} 个 running 记录标记为 failed（进程重启中断）"),
+        Ok(n) => {
+            tracing::warn!("subagent 启动恢复：{n} 个 running 记录标记为 failed（进程重启中断）")
+        }
         Err(e) => tracing::error!("subagent 启动恢复失败: {e:#}"),
     }
 }
@@ -879,7 +932,10 @@ async fn list_runs_handler(
     }
 }
 
-async fn get_run_handler(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn get_run_handler(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
     match db_get_run(&state.db, &id) {
         Ok(Some(run)) => Json(run).into_response(),
         Ok(None) => (
@@ -905,7 +961,12 @@ mod tests {
 
     #[test]
     fn run_status_serde_roundtrip() {
-        for st in [RunStatus::Pending, RunStatus::Running, RunStatus::Done, RunStatus::Failed] {
+        for st in [
+            RunStatus::Pending,
+            RunStatus::Running,
+            RunStatus::Done,
+            RunStatus::Failed,
+        ] {
             let json = serde_json::to_string(&st).unwrap();
             // serde rename_all = "snake_case" → 小写形式
             assert_eq!(json, format!("\"{}\"", st.as_str()));
@@ -953,11 +1014,20 @@ mod tests {
         // 非法：缺少字段
         assert!(parse_args(&serde_json::json!({"tasks": [{"name": "a"}]})).is_err());
         // 非法：字段类型错误
-        assert!(parse_args(&serde_json::json!({"tasks": [{"name": 1, "description": "d", "task": "t"}]})).is_err());
+        assert!(parse_args(
+            &serde_json::json!({"tasks": [{"name": 1, "description": "d", "task": "t"}]})
+        )
+        .is_err());
         // 非法：name 为空
-        assert!(parse_args(&serde_json::json!({"tasks": [{"name": "  ", "description": "d", "task": "t"}]})).is_err());
+        assert!(parse_args(
+            &serde_json::json!({"tasks": [{"name": "  ", "description": "d", "task": "t"}]})
+        )
+        .is_err());
         // 非法：task 为空
-        assert!(parse_args(&serde_json::json!({"tasks": [{"name": "n", "description": "d", "task": ""}]})).is_err());
+        assert!(parse_args(
+            &serde_json::json!({"tasks": [{"name": "n", "description": "d", "task": ""}]})
+        )
+        .is_err());
     }
 
     #[test]
@@ -996,7 +1066,10 @@ mod tests {
         // 子会话标题修改（依赖 sessions 表）
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         set_session_title(&db, &s.id, "[子代理] 调研员").unwrap();
-        assert_eq!(db.get_session(&s.id).unwrap().unwrap().title, "[子代理] 调研员");
+        assert_eq!(
+            db.get_session(&s.id).unwrap().unwrap().title,
+            "[子代理] 调研员"
+        );
 
         // save → 状态流转 pending → running → done（含 result / attempts / session_id）
         let mut r = got;
@@ -1025,7 +1098,9 @@ mod tests {
         let list = db_list_runs(&db, Some("parent-1")).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "sa-test-0001");
-        assert!(db_list_runs(&db, Some("no-such-parent")).unwrap().is_empty());
+        assert!(db_list_runs(&db, Some("no-such-parent"))
+            .unwrap()
+            .is_empty());
 
         // 不存在的记录返回 None
         assert!(db_get_run(&db, "no-such-run").unwrap().is_none());
@@ -1090,10 +1165,16 @@ mod tests {
             runs: Arc::new(crate::runs::RunManager::new(db)),
             tools: Arc::new(crate::tools::BuiltinTools::new()),
             mcp: Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: Arc::new(crate::plugins::PluginManager::load(&dir, reqwest::Client::new())),
+            plugins: Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                reqwest::Client::new(),
+            )),
             http: reqwest::Client::new(),
         });
-        let parent = state.db.create_session(std::env::temp_dir().to_string_lossy().as_ref()).unwrap();
+        let parent = state
+            .db
+            .create_session(std::env::temp_dir().to_string_lossy().as_ref())
+            .unwrap();
 
         let sem = Arc::new(Semaphore::new(1));
         let mk = |name: &str| {
@@ -1103,12 +1184,18 @@ mod tests {
                 .unwrap()
         };
         let t1 = {
-            let (state, sem, parent, sub) = (state.clone(), sem.clone(), parent.id.clone(), mk("A"));
-            tokio::spawn(async move { run_single(state, &parent, "D:/tmp", sub, None, None, sem).await })
+            let (state, sem, parent, sub) =
+                (state.clone(), sem.clone(), parent.id.clone(), mk("A"));
+            tokio::spawn(
+                async move { run_single(state, &parent, "D:/tmp", sub, None, None, sem).await },
+            )
         };
         let t2 = {
-            let (state, sem, parent, sub) = (state.clone(), sem.clone(), parent.id.clone(), mk("B"));
-            tokio::spawn(async move { run_single(state, &parent, "D:/tmp", sub, None, None, sem).await })
+            let (state, sem, parent, sub) =
+                (state.clone(), sem.clone(), parent.id.clone(), mk("B"));
+            tokio::spawn(
+                async move { run_single(state, &parent, "D:/tmp", sub, None, None, sem).await },
+            )
         };
         let (r1, r2) = tokio::time::timeout(Duration::from_secs(20), async {
             (t1.await.unwrap(), t2.await.unwrap())
@@ -1120,7 +1207,12 @@ mod tests {
         assert_eq!(r2.status, RunStatus::Done, "B 应成功");
         // A 首次失败一次后成功 → attempts=2 且保留失败历史（旧实现成功时 error=None，历史全丢）
         assert_eq!(r1.attempts, 2, "A 应记录了 2 次尝试");
-        assert_eq!(r1.retry_history.len(), 1, "A 应保留 1 条失败历史: {:?}", r1.retry_history);
+        assert_eq!(
+            r1.retry_history.len(),
+            1,
+            "A 应保留 1 条失败历史: {:?}",
+            r1.retry_history
+        );
         assert!(
             r1.retry_history[0].contains("第1次失败"),
             "历史应标注第几次失败: {:?}",

@@ -43,11 +43,9 @@ pub const BUILTIN_XML: &str = include_str!("../resources/system-instruction.xml"
 /// 契约版本（根元素 `version` 属性必须等于此值）。
 pub const CONTRACT_VERSION: &str = "2";
 
-/// 分段渲染顺序的**唯一定义**：`(id, 说明)`。
+/// 兼容旧版 XML section 的登记表。
 ///
-/// - 顺序：数组顺序即 system 段内分段顺序（XML 里 section 的书写顺序不影响输出）。
-/// - 闭集：XML 只能出现这些 `id`；未知 `id` → [`parse`] 报错。
-/// - `title` 不在此表（文案在 XML）；此表只保证「有哪些段、按什么顺序」。
+/// 内置提示词当前只使用 `<role>`；保留该表和 section 解析接口，避免破坏外部测试与扩展。
 pub const SECTION_ORDER: &[(&str, &str)] = &[
     ("discipline", "执行纪律"),
     ("progress", "状态与进度"),
@@ -94,7 +92,9 @@ impl SystemInstruction {
 
     /// 全部条款的扁平迭代器（供编写纪律校验）。
     pub fn all_items(&self) -> impl Iterator<Item = &str> {
-        self.sections.iter().flat_map(|s| s.items.iter().map(|i| i.as_str()))
+        self.sections
+            .iter()
+            .flat_map(|s| s.items.iter().map(|i| i.as_str()))
     }
 }
 
@@ -103,14 +103,8 @@ impl SystemInstruction {
 /// 解析成功后做一次**启动期自检**：登记在 [`SECTION_ORDER`] 的分段必须都存在且非空
 /// （防止代码登记了新分段而 XML 忘了写正文——那种情况会静默少一段规范）。
 pub fn builtin() -> SystemInstruction {
-    let si =
-        parse(BUILTIN_XML).unwrap_or_else(|e| panic!("内置 system-instruction.xml 解析失败（工程 bug）: {e}"));
-    for (id, _) in SECTION_ORDER {
-        let ok = si.section(id).map(|s| !s.items.is_empty()).unwrap_or(false);
-        if !ok {
-            panic!("内置 system-instruction.xml 缺少分段 {id} 或该段无条款（工程 bug）");
-        }
-    }
+    let si = parse(BUILTIN_XML)
+        .unwrap_or_else(|e| panic!("内置 system-instruction.xml 解析失败（工程 bug）: {e}"));
     tracing::debug!(
         sections = si.sections.len(),
         clauses = si.all_items().count(),
@@ -227,8 +221,7 @@ pub fn parse(xml: &str) -> Result<SystemInstruction, String> {
                     stack.push(name);
                 } else {
                     // section：先严格校验属性形态（畸形 → "非法属性"/"缺引号"），再取 id/title
-                    let vals = parse_attrs(&attrs)
-                        .map_err(|e| format!("元素 <section> {e}"))?;
+                    let vals = parse_attrs(&attrs).map_err(|e| format!("元素 <section> {e}"))?;
                     for (k, _) in &vals {
                         if k != "id" && k != "title" {
                             return Err(format!("元素 <section> 出现未知属性: {k}"));
@@ -290,7 +283,10 @@ fn normalize(out: &mut SystemInstruction) -> Result<(), String> {
     }
     for sec in &out.sections {
         if sec.items.len() > MAX_ITEMS_PER_SECTION {
-            return Err(format!("分段 {} 条款数超过上限 {MAX_ITEMS_PER_SECTION}", sec.id));
+            return Err(format!(
+                "分段 {} 条款数超过上限 {MAX_ITEMS_PER_SECTION}",
+                sec.id
+            ));
         }
         for it in &sec.items {
             if it.chars().count() > MAX_ITEM_CHARS {
@@ -304,7 +300,10 @@ fn normalize(out: &mut SystemInstruction) -> Result<(), String> {
     }
     // 按 SECTION_ORDER 归一化排序（XML 书写顺序不影响输出）
     out.sections.sort_by_key(|s| {
-        SECTION_ORDER.iter().position(|(k, _)| *k == s.id).unwrap_or(usize::MAX)
+        SECTION_ORDER
+            .iter()
+            .position(|(k, _)| *k == s.id)
+            .unwrap_or(usize::MAX)
     });
     Ok(())
 }
@@ -312,7 +311,11 @@ fn normalize(out: &mut SystemInstruction) -> Result<(), String> {
 /// 收口 `<role>` 文本。
 fn flush_role(buf: &mut String, out: &mut SystemInstruction) -> Result<(), String> {
     let text = buf.trim();
-    out.role = if text.is_empty() { None } else { Some(text.to_string()) };
+    out.role = if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    };
     buf.clear();
     Ok(())
 }
@@ -400,12 +403,16 @@ fn attr_value(attrs: &str, key: &str) -> Option<String> {
 fn check_root_attrs(attrs: &str) -> Result<(), String> {
     let attrs = attrs.trim().trim_end_matches('/').trim();
     if attrs.is_empty() {
-        return Err(format!("根元素缺少 version 属性（必须为 \"{CONTRACT_VERSION}\"）"));
+        return Err(format!(
+            "根元素缺少 version 属性（必须为 \"{CONTRACT_VERSION}\"）"
+        ));
     }
     check_attrs_only("system-instruction", attrs, &["version"])?;
     match attr_value(attrs, "version").as_deref() {
         Some(v) if v == CONTRACT_VERSION => Ok(()),
-        Some(v) => Err(format!("不支持的 version: {v}（只支持 \"{CONTRACT_VERSION}\"）")),
+        Some(v) => Err(format!(
+            "不支持的 version: {v}（只支持 \"{CONTRACT_VERSION}\"）"
+        )),
         None => Err("根元素缺少 version 属性".into()),
     }
 }
@@ -467,18 +474,14 @@ mod tests {
     fn 内置xml通过契约校验() {
         let si = parse(BUILTIN_XML).expect("内置 system-instruction.xml 必须通过契约校验");
         assert!(si.role.as_deref().unwrap_or("").contains("你是 Coder"));
-        let ids: Vec<&str> = si.sections.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["discipline", "progress", "safety", "output"], "分段应为 SECTION_ORDER 顺序");
-        let safety = si.section("safety").unwrap();
-        assert!(safety.title == "安全边界");
-        assert!(safety.items.iter().any(|s| s.contains("必须先取得用户同意")), "缺确认条款");
+        assert!(si.sections.is_empty(), "内置提示词只保留 role");
     }
 
     #[test]
     fn builtin_解析成功() {
         let si = builtin();
         assert!(si.role.is_some());
-        assert!(!si.sections.is_empty());
+        assert!(si.sections.is_empty());
     }
 
     #[test]
@@ -491,7 +494,10 @@ mod tests {
 </system-instruction>"#;
         let si = parse(xml).unwrap();
         assert_eq!(si.role.as_deref(), Some("你是测试助手。"));
-        assert_eq!(si.section("output").unwrap().items, vec!["先确认路径。", "失败重试。"]);
+        assert_eq!(
+            si.section("output").unwrap().items,
+            vec!["先确认路径。", "失败重试。"]
+        );
     }
 
     #[test]
@@ -502,7 +508,11 @@ mod tests {
         let b = r#"<system-instruction version="2"><role>x</role>
 <section id="discipline" title="D">- d</section>
 <section id="output" title="O">- o</section></system-instruction>"#;
-        assert_eq!(parse(a).unwrap(), parse(b).unwrap(), "输出顺序应只由 SECTION_ORDER 决定");
+        assert_eq!(
+            parse(a).unwrap(),
+            parse(b).unwrap(),
+            "输出顺序应只由 SECTION_ORDER 决定"
+        );
     }
 
     #[test]
@@ -538,7 +548,10 @@ mod tests {
   </section>
 </system-instruction>"#;
         let si = parse(xml).unwrap();
-        assert_eq!(si.section("output").unwrap().items, vec!["这是无符号的一行", "带符号的一条"]);
+        assert_eq!(
+            si.section("output").unwrap().items,
+            vec!["这是无符号的一行", "带符号的一条"]
+        );
     }
 
     #[test]
@@ -548,7 +561,10 @@ mod tests {
 -* 混合前缀
 + 加号</section></system-instruction>"#;
         let si = parse(xml).unwrap();
-        assert_eq!(si.section("output").unwrap().items, vec!["双横线", "混合前缀", "加号"]);
+        assert_eq!(
+            si.section("output").unwrap().items,
+            vec!["双横线", "混合前缀", "加号"]
+        );
     }
 
     #[test]
@@ -567,7 +583,7 @@ mod tests {
 
     #[test]
     fn 分段非法属性形态报错() {
-        // 缺 '=' 
+        // 缺 '='
         let xml = r#"<system-instruction version="2"><role>r</role><section id title="O">- o</section></system-instruction>"#;
         assert!(parse(xml).unwrap_err().contains("非法属性"));
         // 值缺引号
@@ -642,13 +658,15 @@ mod tests {
 
     #[test]
     fn 注释未闭合报错() {
-        let xml = r#"<system-instruction version="2"><!-- 未闭合 <role>r</role></system-instruction>"#;
+        let xml =
+            r#"<system-instruction version="2"><!-- 未闭合 <role>r</role></system-instruction>"#;
         assert!(parse(xml).unwrap_err().contains("注释未闭合"));
     }
 
     #[test]
     fn 危险构造报错() {
-        let xml = r#"<system-instruction version="2"><role>r</role><!DOCTYPE x></system-instruction>"#;
+        let xml =
+            r#"<system-instruction version="2"><role>r</role><!DOCTYPE x></system-instruction>"#;
         assert!(parse(xml).unwrap_err().contains("不支持的结构"));
     }
 

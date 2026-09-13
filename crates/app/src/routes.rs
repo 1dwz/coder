@@ -42,11 +42,20 @@ pub fn router() -> Router<SharedState> {
         .route("/api/mcp/servers/:name/reconnect", post(mcp_reconnect))
         .route("/api/mcp/servers/:name/stop", post(mcp_stop))
         .route("/api/mcp/servers/:name/enabled", post(mcp_set_enabled))
-        .route("/api/plugins/servers", get(list_plugins).post(plugin_upsert))
+        .route(
+            "/api/plugins/servers",
+            get(list_plugins).post(plugin_upsert),
+        )
         .route("/api/plugins/servers/:name", delete(plugin_remove))
-        .route("/api/plugins/servers/:name/reconnect", post(plugin_reconnect))
+        .route(
+            "/api/plugins/servers/:name/reconnect",
+            post(plugin_reconnect),
+        )
         .route("/api/plugins/servers/:name/stop", post(plugin_stop))
-        .route("/api/plugins/servers/:name/enabled", post(plugin_set_enabled))
+        .route(
+            "/api/plugins/servers/:name/enabled",
+            post(plugin_set_enabled),
+        )
         .route("/api/skills", get(list_skills))
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
@@ -68,10 +77,17 @@ struct CreateSessionReq {
     cwd: String,
 }
 
-async fn create_session(State(state): State<SharedState>, Json(req): Json<CreateSessionReq>) -> Response {
+async fn create_session(
+    State(state): State<SharedState>,
+    Json(req): Json<CreateSessionReq>,
+) -> Response {
     let cwd = req.cwd.trim().to_string();
     if cwd.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "cwd 不能为空"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "cwd 不能为空"})),
+        )
+            .into_response();
     }
     if !std::path::Path::new(&cwd).is_dir() {
         return (
@@ -140,11 +156,17 @@ async fn set_session_model(
     Json(req): Json<SessionModelReq>,
 ) -> Response {
     if state.db.get_session(&id).ok().flatten().is_none() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "会话不存在"})),
+        )
+            .into_response();
     }
     let model = req.model.trim();
     if !model.is_empty() {
-        let exists = crate::settings::load_models(&state.db).iter().any(|m| m.name == model);
+        let exists = crate::settings::load_models(&state.db)
+            .iter()
+            .any(|m| m.name == model);
         if !exists {
             return (
                 StatusCode::BAD_REQUEST,
@@ -168,18 +190,31 @@ struct PinToggleReq {
 async fn toggle_pin(State(state): State<SharedState>, Json(req): Json<PinToggleReq>) -> Response {
     let id = req.session_id.trim();
     if id.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "session_id 不能为空"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "session_id 不能为空"})),
+        )
+            .into_response();
     }
     if state.db.get_session(id).ok().flatten().is_none() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "会话不存在"})),
+        )
+            .into_response();
     }
     match crate::pins::toggle(&state.db, id) {
-        Ok((pinned, pins)) => Json(serde_json::json!({ "pinned": pinned, "pins": pins })).into_response(),
+        Ok((pinned, pins)) => {
+            Json(serde_json::json!({ "pinned": pinned, "pins": pins })).into_response()
+        }
         Err(e) => server_err(e),
     }
 }
 
-async fn delete_session(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn delete_session(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
     // 先请求取消该会话所有活跃任务（协作式信号），再删库（任务若仍在跑，其后续事件成为孤儿记录，可接受）
     state.runs.cancel_session_runs(&id);
     match state.db.delete_session(&id) {
@@ -209,7 +244,9 @@ struct MessagesQuery {
     include_superseded: bool,
 }
 
-fn default_true() -> bool { true }
+fn default_true() -> bool {
+    true
+}
 
 /// 宽松布尔：`true`/`1`/`yes` → true，`false`/`0`/`no` → false（否则反序列化错误）。
 fn de_bool_or_int<'de, D>(d: D) -> Result<bool, D::Error>
@@ -231,7 +268,10 @@ async fn list_messages(
     AxumPath(id): AxumPath<String>,
     AxumQuery(query): AxumQuery<MessagesQuery>,
 ) -> Response {
-    match state.db.list_messages_filtered(&id, query.include_superseded) {
+    match state
+        .db
+        .list_messages_filtered(&id, query.include_superseded)
+    {
         Ok(m) => Json(m).into_response(),
         Err(e) => server_err(e),
     }
@@ -239,7 +279,10 @@ async fn list_messages(
 
 /// 会话 token 汇总：prompt 原始总计 / 输出总计 / 输入实收（扣缓存） / 缓存读 / 缓存写。
 /// 前端顶栏展示「输入总 / 输出总 / 当前上下文」。
-async fn session_tokens(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn session_tokens(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
     match state.db.message_token_totals(&id) {
         Ok((prompt, completion, billed, cache_read, cache_write)) => {
             let current_prompt = state.db.last_prompt_tokens(&id).unwrap_or(0);
@@ -272,10 +315,18 @@ struct ChatReq {
 /// **任务生命周期与前端连接解耦**——F5 刷新 / 切换会话 / 断网均不影响后台执行。
 async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Response {
     if req.content.trim().is_empty() && req.images.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "内容为空"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "内容为空"})),
+        )
+            .into_response();
     }
     let Some(_session) = state.db.get_session(&req.session_id).ok().flatten() else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "会话不存在"})),
+        )
+            .into_response();
     };
     // 图片序列化为 JSON 数组落 runs.images（与 user 消息一起幂等插入，重启恢复不丢）
     let images_json = if req.images.is_empty() {
@@ -283,13 +334,19 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
     } else {
         serde_json::to_string(&req.images).ok()
     };
-    let run = match state
-        .runs
-        .create_with_mode(&req.session_id, &req.content, None, images_json.as_deref())
-    {
+    let run = match state.runs.create_with_mode(
+        &req.session_id,
+        &req.content,
+        None,
+        images_json.as_deref(),
+    ) {
         Ok(r) => r,
         Err(e) => {
-            return (StatusCode::CONFLICT, Json(serde_json::json!({"error": e.to_string()}))).into_response()
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
         }
     };
     let st = state.clone();
@@ -327,7 +384,10 @@ async fn run_events(
         let mut last = since;
         let is_terminal = |state: &SharedState| -> bool {
             state.db.get_run(&run_id).ok().flatten().is_some_and(|r| {
-                matches!(r.status.as_str(), "done" | "error" | "cancelled" | "interrupted")
+                matches!(
+                    r.status.as_str(),
+                    "done" | "error" | "cancelled" | "interrupted"
+                )
             })
         };
 
@@ -346,7 +406,11 @@ async fn run_events(
                 tracing::error!(run = %run_id, "重放事件失败: {e:#}");
                 // 该兜底错误事件没有真实 seq（id 传 None → 不写 SSE id 字段，保持原行为）
                 let _ = tx
-                    .send((None, serde_json::json!({"seq": 0, "type": "error", "message": "读取事件失败"}).to_string()))
+                    .send((
+                        None,
+                        serde_json::json!({"seq": 0, "type": "error", "message": "读取事件失败"})
+                            .to_string(),
+                    ))
                     .await;
                 return;
             }
@@ -410,17 +474,25 @@ async fn run_events(
         }
         Ok::<_, Infallible>(ev)
     });
-    Sse::new(stream).keep_alive(KeepAlive::default()).into_response()
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 /// 取消任务（协作式：信号 → agent 在当前工具执行完成后、下轮边界停止）。幂等。
-async fn cancel_run(State(state): State<SharedState>, AxumPath(run_id): AxumPath<String>) -> Response {
+async fn cancel_run(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
     state.runs.request_cancel(&run_id);
     StatusCode::NO_CONTENT.into_response()
 }
 
 /// 会话最新任务 + 事件游标（前端挂载/切换会话时恢复订阅：活跃 run 从 since=0 重放重建视图）。
-async fn session_active_run(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+async fn session_active_run(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
     match state.db.latest_run(&id) {
         Ok(Some(run)) => {
             let max_seq = state.db.run_event_max_seq(&run.id).unwrap_or(0);
@@ -447,7 +519,11 @@ async fn get_settings(State(state): State<SharedState>) -> Response {
             .get_setting("skills_dir")
             .ok()
             .flatten()
-            .unwrap_or_else(|| crate::skills::resolve_dir(&state.db).to_string_lossy().into_owned()),
+            .unwrap_or_else(|| {
+                crate::skills::resolve_dir(&state.db)
+                    .to_string_lossy()
+                    .into_owned()
+            }),
         llm_models: crate::settings::load_models(&state.db),
         llm_active: get("llm_active"),
         max_iterations: crate::settings::max_iterations(&state.db),
@@ -507,14 +583,20 @@ async fn list_skills(State(state): State<SharedState>) -> Response {
 /// 子代理类型清单：内置两类 + `.coder/agents/` 与全局自定义。
 /// 返回每类的 `name` / `description` / `when_to_use` / `tools` / `builtin`，
 /// **不返回指令正文**（正文只在子代理运行时注入）。
-async fn list_agents(State(state): State<SharedState>, AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
+async fn list_agents(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<RulesQuery>,
+) -> Response {
     let cwd = if !q.cwd.trim().is_empty() {
         q.cwd.trim().to_string()
     } else if !q.session_id.trim().is_empty() {
         match state.db.get_session(q.session_id.trim()) {
             Ok(Some(s)) => s.cwd,
             _ => {
-                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"})))
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "会话不存在"})),
+                )
                     .into_response()
             }
         }
@@ -547,7 +629,8 @@ async fn list_agents(State(state): State<SharedState>, AxumQuery(q): AxumQuery<R
     .into_response()
 }
 
-async fn list_tools(State(state): State<SharedState>) -> Response {    let (builtin, mcp, plugin_tools) = tokio::join!(
+async fn list_tools(State(state): State<SharedState>) -> Response {
+    let (builtin, mcp, plugin_tools) = tokio::join!(
         async { state.tools.status() },
         async { state.mcp.tool_defs().await },
         async { state.plugins.tool_defs().await },
@@ -591,7 +674,10 @@ async fn list_mcp_servers(State(state): State<SharedState>) -> Response {
 }
 
 /// 重连指定 MCP server（断开后立即重新连接，设置页「重连」按钮）。
-async fn mcp_reconnect(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+async fn mcp_reconnect(
+    State(state): State<SharedState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
     state.mcp.reconnect(&name).await;
     Json(serde_json::json!({ "ok": true, "name": name })).into_response()
 }
@@ -616,7 +702,8 @@ async fn mcp_set_enabled(
     Json(req): Json<McpEnabledReq>,
 ) -> Response {
     match state.mcp.set_enabled(&name, req.enabled).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled })).into_response(),
+        Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled }))
+            .into_response(),
         Err(e) => server_err(anyhow::anyhow!(e)),
     }
 }
@@ -631,13 +718,19 @@ async fn list_plugins(State(state): State<SharedState>) -> Response {
 }
 
 /// 重连指定插件（断开后立即重新连接）。
-async fn plugin_reconnect(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+async fn plugin_reconnect(
+    State(state): State<SharedState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
     state.plugins.reconnect(&name).await;
     Json(serde_json::json!({ "ok": true, "name": name })).into_response()
 }
 
 /// 断开指定插件（工具从 agent 循环移除，直到重连/重启）。
-async fn plugin_stop(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+async fn plugin_stop(
+    State(state): State<SharedState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
     if !state.plugins.disconnect(&name).await {
         return server_err(anyhow::anyhow!("未找到插件 `{name}`"));
     }
@@ -654,20 +747,31 @@ struct PluginEnabledReq {
 /// body：`{ name, url, vars?, enabled?, original_name? }`。
 /// `original_name` 存在则为编辑既有插件（允许改名）；否则为新增。
 /// 校验失败返回 400，写回失败返回 500。成功后返回最新插件状态列表。
-async fn plugin_upsert(State(state): State<SharedState>, Json(req): Json<PluginUpsertReq>) -> Response {
+async fn plugin_upsert(
+    State(state): State<SharedState>,
+    Json(req): Json<PluginUpsertReq>,
+) -> Response {
     let config = crate::plugins::PluginConfig {
         name: req.name,
         url: req.url,
         vars: req.vars,
         enabled: req.enabled,
     };
-    match state.plugins.upsert(config, req.original_name.as_deref()).await {
+    match state
+        .plugins
+        .upsert(config, req.original_name.as_deref())
+        .await
+    {
         Ok(()) => Json(serde_json::json!({
             "ok": true,
             "servers": state.plugins.status().await,
         }))
         .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e})),
+        )
+            .into_response(),
     }
 }
 
@@ -691,7 +795,10 @@ fn plugin_default_enabled() -> bool {
 }
 
 /// 删除插件（内存 + 写回 `plugins.json`）；未找到返回 404。
-async fn plugin_remove(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+async fn plugin_remove(
+    State(state): State<SharedState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
     match state.plugins.remove(&name).await {
         Ok(true) => Json(serde_json::json!({
             "ok": true,
@@ -714,7 +821,8 @@ async fn plugin_set_enabled(
     Json(req): Json<PluginEnabledReq>,
 ) -> Response {
     match state.plugins.set_enabled(&name, req.enabled).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled })).into_response(),
+        Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled }))
+            .into_response(),
         Err(e) => server_err(anyhow::anyhow!(e)),
     }
 }
@@ -730,18 +838,44 @@ const FILE_LIST_LIMIT: usize = 200;
 const FILE_WALK_DEPTH: usize = 8;
 /// 遍历时跳过的目录（依赖/构建产物/版本库等）
 const SKIP_DIRS: &[&str] = &[
-    ".git", ".svn", ".hg", "node_modules", "target", "dist", "build", "out",
-    ".coder", ".codebuddy", "__pycache__", ".venv", "venv", ".idea", ".vscode",
+    ".git",
+    ".svn",
+    ".hg",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".coder",
+    ".codebuddy",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".idea",
+    ".vscode",
 ];
 
 /// @ 引用文件候选：递归列出会话工作目录下的文件（相对路径，/ 分隔，忽略大小写子串匹配 q）。
-async fn list_files(State(state): State<SharedState>, AxumQuery(q): AxumQuery<FilesQuery>) -> Response {
+async fn list_files(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<FilesQuery>,
+) -> Response {
     let Some(session) = state.db.get_session(&q.session_id).ok().flatten() else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "会话不存在"})),
+        )
+            .into_response();
     };
     let needle = q.q.to_lowercase();
     let mut files = Vec::new();
-    collect_files(std::path::Path::new(&session.cwd), "", &needle, 0, &mut files);
+    collect_files(
+        std::path::Path::new(&session.cwd),
+        "",
+        &needle,
+        0,
+        &mut files,
+    );
     files.sort();
     files.truncate(FILE_LIST_LIMIT);
     Json(files).into_response()
@@ -758,16 +892,29 @@ struct RulesQuery {
 }
 
 /// 项目规则列表（AGENTS.md + .coder/rules/）：名称、来源、字节数与正文预览，供前端展示。
-async fn list_rules(State(state): State<SharedState>, AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
+async fn list_rules(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<RulesQuery>,
+) -> Response {
     let cwd = if !q.cwd.trim().is_empty() {
         q.cwd.trim().to_string()
     } else if !q.session_id.trim().is_empty() {
         match state.db.get_session(q.session_id.trim()) {
             Ok(Some(s)) => s.cwd,
-            _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response(),
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "会话不存在"})),
+                )
+                    .into_response()
+            }
         }
     } else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "需要 cwd 或 session_id 参数"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "需要 cwd 或 session_id 参数"})),
+        )
+            .into_response();
     };
     let rules = crate::rules::collect(&cwd);
     let items: Vec<serde_json::Value> = rules
@@ -797,7 +944,10 @@ struct DirsQuery {
     path: String,
 }
 
-async fn list_dirs(State(state): State<SharedState>, AxumQuery(q): AxumQuery<DirsQuery>) -> Response {
+async fn list_dirs(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<DirsQuery>,
+) -> Response {
     use std::path::PathBuf;
     // 路径规范化：空 → 默认基础路径（文档目录）；盘根 X:\ 保留尾斜杠（见 normalize_dir_input）
     let raw = crate::folders::normalize_dir_input(&q.path);
@@ -810,7 +960,11 @@ async fn list_dirs(State(state): State<SharedState>, AxumQuery(q): AxumQuery<Dir
     let drives = crate::folders::drives();
     let bookmarks = crate::folders::load_bookmarks(&state.db);
     if !path.is_dir() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("目录不存在: {}", path.display())}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": format!("目录不存在: {}", path.display())})),
+        )
+            .into_response();
     }
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -818,7 +972,12 @@ async fn list_dirs(State(state): State<SharedState>, AxumQuery(q): AxumQuery<Dir
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             // 跳过隐藏目录（. 开头）与常见超大目录，选择器聚焦工作区
-            if name.starts_with('.') || matches!(name.as_str(), "node_modules" | "target" | "dist" | "build" | ".git" | ".pi" | ".coder") {
+            if name.starts_with('.')
+                || matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | "dist" | "build" | ".git" | ".pi" | ".coder"
+                )
+            {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
@@ -854,7 +1013,9 @@ async fn list_dirs(State(state): State<SharedState>, AxumQuery(q): AxumQuery<Dir
 /// 是否为盘根（如 `D:\`）——Windows 下 `Path::parent()` 对盘根会返回 `Some("D:")`，
 /// 需显式拦截，否则「↑ 上级」会回到自身、且无法判定已到顶层。
 fn is_drive_root(p: &std::path::Path) -> bool {
-    p.parent().map(|par| par.as_os_str().is_empty()).unwrap_or(true)
+    p.parent()
+        .map(|par| par.as_os_str().is_empty())
+        .unwrap_or(true)
 }
 
 #[derive(Deserialize)]
@@ -869,12 +1030,22 @@ struct PasteReq {
 /// 文件名含纳秒时间戳，避免同一次会话内多次粘贴互相覆盖。
 async fn save_paste(State(state): State<SharedState>, Json(req): Json<PasteReq>) -> Response {
     let Some(session) = state.db.get_session(&req.session_id).ok().flatten() else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "会话不存在"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "会话不存在"})),
+        )
+            .into_response();
     };
     if req.content.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "content 不能为空"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "content 不能为空"})),
+        )
+            .into_response();
     }
-    let tmp_dir = std::path::Path::new(&session.cwd).join(".coder").join("tmp");
+    let tmp_dir = std::path::Path::new(&session.cwd)
+        .join(".coder")
+        .join("tmp");
     if let Err(e) = std::fs::create_dir_all(&tmp_dir) {
         return server_err(anyhow::anyhow!("创建 .coder/tmp 失败: {e}"));
     }
@@ -911,10 +1082,18 @@ struct BookmarkReq {
 async fn add_bookmark(State(state): State<SharedState>, Json(req): Json<BookmarkReq>) -> Response {
     let path = crate::folders::normalize_dir_input(&req.path);
     if path.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "path 不能为空"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "path 不能为空"})),
+        )
+            .into_response();
     }
     if !std::path::Path::new(&path).is_dir() {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": format!("目录不存在: {path}")}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": format!("目录不存在: {path}")})),
+        )
+            .into_response();
     }
     let name = if req.name.trim().is_empty() {
         std::path::Path::new(&path)
@@ -927,7 +1106,10 @@ async fn add_bookmark(State(state): State<SharedState>, Json(req): Json<Bookmark
     let mut list = crate::folders::load_bookmarks(&state.db);
     match list.iter_mut().find(|b| b.path.eq_ignore_ascii_case(&path)) {
         Some(b) => b.name = name.clone(),
-        None => list.push(crate::folders::Bookmark { name: name.clone(), path: path.clone() }),
+        None => list.push(crate::folders::Bookmark {
+            name: name.clone(),
+            path: path.clone(),
+        }),
     }
     if let Err(e) = crate::folders::save_bookmarks(&state.db, &list) {
         return server_err(e);
@@ -936,7 +1118,10 @@ async fn add_bookmark(State(state): State<SharedState>, Json(req): Json<Bookmark
 }
 
 /// 删除书签（按 path 精确匹配，忽略大小写）。
-async fn remove_bookmark(State(state): State<SharedState>, Json(req): Json<BookmarkReq>) -> Response {
+async fn remove_bookmark(
+    State(state): State<SharedState>,
+    Json(req): Json<BookmarkReq>,
+) -> Response {
     let path = crate::folders::normalize_dir_input(&req.path);
     let mut list = crate::folders::load_bookmarks(&state.db);
     list.retain(|b| !b.path.eq_ignore_ascii_case(&path));
@@ -946,11 +1131,19 @@ async fn remove_bookmark(State(state): State<SharedState>, Json(req): Json<Bookm
     Json(serde_json::json!({"bookmarks": list})).into_response()
 }
 
-fn collect_files(dir: &std::path::Path, prefix: &str, needle: &str, depth: usize, out: &mut Vec<String>) {
+fn collect_files(
+    dir: &std::path::Path,
+    prefix: &str,
+    needle: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
     if depth > FILE_WALK_DEPTH || out.len() >= FILE_LIST_LIMIT {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut subdirs = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
@@ -1000,9 +1193,7 @@ async fn pick_workspace() -> Response {
 
 /// 新建默认工作区：~/.coder/workspace/日期（已存在则复用），返回 {cwd}。
 async fn new_workspace() -> Response {
-    let home = match std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-    {
+    let home = match std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         Ok(h) if !h.trim().is_empty() => std::path::PathBuf::from(h),
         _ => return server_err(anyhow::anyhow!("无法定位用户主目录")),
     };
@@ -1018,7 +1209,11 @@ async fn new_workspace() -> Response {
 
 fn server_err(e: anyhow::Error) -> Response {
     tracing::error!("服务端错误: {e:#}");
-    (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response()
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": e.to_string()})),
+    )
+        .into_response()
 }
 
 // ---------- 内嵌前端静态资源 ----------
@@ -1038,7 +1233,9 @@ async fn assets(uri: Uri) -> Response {
     };
     match Assets::get(path) {
         Some(content) => {
-            let mime = mime_guess::from_path(path).first_or_octet_stream().to_string();
+            let mime = mime_guess::from_path(path)
+                .first_or_octet_stream()
+                .to_string();
             (
                 StatusCode::OK,
                 [
@@ -1057,7 +1254,11 @@ async fn assets(uri: Uri) -> Response {
                 content.data,
             )
                 .into_response(),
-            None => (StatusCode::NOT_FOUND, "前端资源未构建：请先执行 frontend 构建").into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                "前端资源未构建：请先执行 frontend 构建",
+            )
+                .into_response(),
         },
     }
 }
@@ -1082,8 +1283,10 @@ mod tests {
         for (qs, want) in cases {
             let req = Request::builder().uri(format!("/?{qs}")).body(()).unwrap();
             let (mut parts, _) = req.into_parts();
-            let q = <Query<MessagesQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &()).await
-                .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
+            let q =
+                <Query<MessagesQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &())
+                    .await
+                    .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
             assert_eq!(q.include_superseded, want, "qs={qs:?}");
         }
     }

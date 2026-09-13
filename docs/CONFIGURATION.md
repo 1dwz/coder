@@ -82,10 +82,9 @@ curl http://127.0.0.1:7610/api/settings
 
 - **system 段**（`build_system`）：**逐字节稳定**、位于 KV cache 前缀最前端，任何字节变化都会击穿前缀复用。
   只含与请求无关的静态内容——**不含**工具清单、技能、项目规则、时间戳（工具由请求的 `tools` 字段原生传递）。
-- **上下文段**（`build_context`）：随工作区变化（可用技能 / 项目规则 / 子代理协作 / 工作区记忆 / MCP 连接状态），
+- **上下文段**（`build_context`）：随工作区变化（可用技能 / 项目规则 / 子代理协作 / 工作区记忆 / MCP 连接状态 / 插件指令），
   作为**首轮 user 消息**注入一次（落库 `kind='context'`，注入判据即该结构化标记，不做正文前缀嗅探），
-  之后进入历史自然复用；全部为空时返回空串（不发该消息）。上下文段按优先级（High/Normal/Low）登记，
-  总字符超预算（`CONTEXT_BUDGET_CHARS`）时按 Low → Normal 顺序整段丢弃，并在末尾显式声明被省略的段名。
+  之后进入历史自然复用；全部为空时返回空串（不发该消息）。上下文段保留登记顺序，不做首轮 prompt 的总字符裁剪。
 
 system 段固定顺序：
 
@@ -94,7 +93,7 @@ system 段固定顺序：
 | `## 身份与目标` | 你是谁、目标 | XML `<role>`（或被 `.coder/system.md` 覆盖） |
 | `## 自定义指令` | 项目/全局追加指令（可选） | `.coder/system_append.md` |
 | `## 运行环境` | 工作目录 / 操作系统 | 内置（动态但每会话稳定） |
-| `## 执行纪律` 等 | 行为规范分段 | XML `<section>`，顺序由 `SECTION_ORDER` 决定 |
+| 额外 system 段 | 显式调用方追加内容 | `with_section` |
 
 可编程覆盖（供以 coder 作内嵌助手的场景）：`with_identity`（身份正文）、
 `with_section`（追加系统段）、`with_context_section`（追加上下文段）、
@@ -105,17 +104,9 @@ system 段固定顺序：
 system 段的固定文案统一收敛到**一个内置 XML**，编译期 `include_str!` 进 exe，是系统指令的**唯一来源**：
 
 - 文件：`crates/app/resources/system-instruction.xml`（改文案只改此文件，无需动 Rust 代码）。
-- 结构（**文案在 XML，顺序在 Rust**）：
-  - `<role>`：**身份与目标**（整段正文，保留换行）。**必需且非空**。
-  - `<section id="…" title="…">`：**行为规范分段**（逐行条款）。`id` 是闭集，渲染顺序由
-    `system_instruction::SECTION_ORDER` 唯一决定，XML 书写顺序不影响输出。
-    当前分段：`discipline`（执行纪律）/ `progress`（状态与进度）/ `safety`（安全边界）/ `output`（输出规范）。
-- 解析：`crates/app/src/system_instruction.rs`（手写极简解析器，不引第三方 XML 框架）。
-  契约：根 `<system-instruction version="2">`；`role` 必需非空；`section` 的 id/title 必填且 id 在闭集内、
-  同 id 至多一次；未知元素/属性/版本不符/重复元素/DOCTYPE/CDATA/处理指令 → 解析失败
-  （`builtin()` panic、单测拦截）；属性严格 `name="value"` 形态；条款有数量与长度上限。
-- **编写约束由单测机械校验**：一条一要点（禁分号）、每条含强制标记（必须/一律/仅限/只/先/直接/优先/最多/不）、
-  无不可判定措辞（黑名单见 `system_prompt.rs` 测试模块）、无反斜杠无日期、条款去重、数量与长度上限。
+- 结构：只保留 `<role>`，正文控制在 10 行内；固定角色、目标和最少执行导向。
+- 解析：`crates/app/src/system_instruction.rs` 继续提供手写 XML 解析器和旧 section 接口，保证兼容；内置 XML 不再启用 section。
+- role 不再承载执行纪律、安全清单、输出协议、重试流程或提交流程，这些交给模型能力、工具 schema 和动态项目上下文。
 - **无运行时外部覆盖**：不再读取项目级/全局 `system-instruction.xml`。
 
 **身份与追加段**（保留/新增的少量外部入口）：
@@ -124,6 +115,8 @@ system 段的固定文案统一收敛到**一个内置 XML**，编译期 `includ
   整段正文覆盖 XML `<role>`，注入 system「## 身份与目标」段。
 - `.coder/system_append.md`：系统指令追加段（项目级优先 → 全局 `<数据目录>/system_append.md` 兜底），
   整段正文作为「## 自定义指令」段**紧跟角色段（身份与目标）之后**注入。见 `identity.rs::load_append`。
+
+`CONTEXT_BUDGET_CHARS = 0` 表示首轮动态上下文不做总字符裁剪；会话整体 context window 的压缩仍独立运行。
 
 ---
 

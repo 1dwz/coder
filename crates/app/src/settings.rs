@@ -45,7 +45,11 @@ pub fn load_models(db: &Db) -> Vec<ModelCfg> {
     }
     let model = get(db, "llm_model");
     vec![ModelCfg {
-        name: if model.is_empty() { "默认模型".into() } else { model.clone() },
+        name: if model.is_empty() {
+            "默认模型".into()
+        } else {
+            model.clone()
+        },
         base_url: base,
         api_key: get(db, "llm_api_key"),
         model,
@@ -104,7 +108,11 @@ pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result
     db.set_setting("llm_models", &serde_json::to_string(models)?)?;
     db.set_setting("llm_active", active)?;
     // 同步旧字段为当前激活模型，保证旧逻辑/展示兼容
-    if let Some(m) = models.iter().find(|m| m.name == active).or_else(|| models.first()) {
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.name == active)
+        .or_else(|| models.first())
+    {
         db.set_setting("llm_base_url", &m.base_url)?;
         db.set_setting("llm_api_key", &m.api_key)?;
         db.set_setting("llm_model", &m.model)?;
@@ -158,7 +166,10 @@ mod tests {
         let models = vec![model("A", "http://a"), model("C", "")];
         save_models(&db, &models, "A").unwrap();
         crate::session_models::set(&db, "s1", "C").unwrap();
-        assert!(active_model_for_session(&db, Some("s1")).is_none(), "base_url 为空的会话模型应视作未配置");
+        assert!(
+            active_model_for_session(&db, Some("s1")).is_none(),
+            "base_url 为空的会话模型应视作未配置"
+        );
         // None 会话 = 纯全局
         assert_eq!(active_model_for_session(&db, None).unwrap().name, "A");
         let _ = std::fs::remove_dir_all(&dir);

@@ -26,7 +26,10 @@ pub fn decode_file_bytes(bytes: &[u8]) -> Decoded {
     let mut bom = "";
     let (encoding, text) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         bom = "UTF-8 BOM";
-        ("UTF-8".to_string(), String::from_utf8_lossy(&bytes[3..]).into_owned())
+        (
+            "UTF-8".to_string(),
+            String::from_utf8_lossy(&bytes[3..]).into_owned(),
+        )
     } else if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
         bom = "UTF-32LE BOM";
         ("UTF-32LE".to_string(), decode_utf32(&bytes[4..], true))
@@ -54,7 +57,11 @@ pub fn decode_file_bytes(bytes: &[u8]) -> Decoded {
             }
         }
     };
-    Decoded { text: normalize_newlines(&text), encoding, bom: bom.to_string() }
+    Decoded {
+        text: normalize_newlines(&text),
+        encoding,
+        bom: bom.to_string(),
+    }
 }
 
 /// 从文件读取并解码（供 read_file 使用）。
@@ -69,8 +76,14 @@ pub fn encode_text(text: &str, encoding: &str, bom: &str) -> Vec<u8> {
     let mut out: Vec<u8> = match encoding.to_ascii_uppercase().as_str() {
         "UTF-16LE" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
         "UTF-16BE" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
-        "UTF-32LE" => text.chars().flat_map(|c| (c as u32).to_le_bytes()).collect(),
-        "UTF-32BE" => text.chars().flat_map(|c| (c as u32).to_be_bytes()).collect(),
+        "UTF-32LE" => text
+            .chars()
+            .flat_map(|c| (c as u32).to_le_bytes())
+            .collect(),
+        "UTF-32BE" => text
+            .chars()
+            .flat_map(|c| (c as u32).to_be_bytes())
+            .collect(),
         "UTF-8" => text.as_bytes().to_vec(),
         label => {
             // GBK/Big5/Shift_JIS/windows-1252 等：按源编码写回（chardetng 的 name() 即
@@ -90,7 +103,13 @@ pub fn encode_text(text: &str, encoding: &str, bom: &str) -> Vec<u8> {
         "UTF-32BE BOM" => &[0x00, 0x00, 0xFE, 0xFF],
         _ => &[],
     };
-    if prefix.is_empty() { out } else { let mut result = prefix.to_vec(); result.append(&mut out); result }
+    if prefix.is_empty() {
+        out
+    } else {
+        let mut result = prefix.to_vec();
+        result.append(&mut out);
+        result
+    }
 }
 
 /// 统一换行符：CRLF 与单独 CR 一律转为 LF。
@@ -103,9 +122,16 @@ fn normalize_newlines(s: &str) -> String {
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| {
-        if little_endian { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }
-    }).collect();
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
     String::from_utf16_lossy(&units)
 }
 
@@ -163,10 +189,16 @@ mod tests {
     #[test]
     fn gbk_decoded() {
         // "中文GBK测试" 的 GBK 字节
-        let gbk = [0xD6, 0xD0, 0xCE, 0xC4, 0x47, 0x42, 0x4B, 0xB2, 0xE2, 0xCA, 0xD4];
+        let gbk = [
+            0xD6, 0xD0, 0xCE, 0xC4, 0x47, 0x42, 0x4B, 0xB2, 0xE2, 0xCA, 0xD4,
+        ];
         let d = decode_file_bytes(&gbk);
         assert_eq!(d.text, "中文GBK测试");
-        assert!(d.encoding.eq_ignore_ascii_case("GBK"), "期望 GBK，实际 {}", d.encoding);
+        assert!(
+            d.encoding.eq_ignore_ascii_case("GBK"),
+            "期望 GBK，实际 {}",
+            d.encoding
+        );
     }
 
     #[test]

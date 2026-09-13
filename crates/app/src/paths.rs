@@ -83,7 +83,13 @@ fn user_home() -> Result<PathBuf, ()> {
         .or_else(|_| std::env::var("HOME"))
         .map(PathBuf::from)
         .map_err(|_| ())
-        .and_then(|p| if p.as_os_str().is_empty() { Err(()) } else { Ok(p) })
+        .and_then(|p| {
+            if p.as_os_str().is_empty() {
+                Err(())
+            } else {
+                Ok(p)
+            }
+        })
 }
 
 /// 全局技能目录（`<数据目录>/skills`）。
@@ -121,7 +127,10 @@ mod tests {
         // 环境变量显式指定时，必须原样返回（不受平台默认影响）
         std::env::set_var("CODER_DATA_DIR", r"D:\tmp\coder-data-test");
         assert_eq!(data_dir(), PathBuf::from(r"D:\tmp\coder-data-test"));
-        assert_eq!(skills_dir(), PathBuf::from(r"D:\tmp\coder-data-test").join("skills"));
+        assert_eq!(
+            skills_dir(),
+            PathBuf::from(r"D:\tmp\coder-data-test").join("skills")
+        );
         std::env::remove_var("CODER_DATA_DIR");
     }
 

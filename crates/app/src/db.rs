@@ -110,7 +110,11 @@ pub struct Run {
     pub session_id: String,
     pub user_content: String,
     /// 预留字段（历史模式扮演）：当前恒为 None，保留列与字段以兼容旧库读取。
-    #[serde(rename = "mode", alias = "role", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "mode",
+        alias = "role",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub mode: Option<String>,
     /// 本次任务 user 消息附带的图片（JSON 数组 `[{"mime":..,"data":..}]`）；None = 无图。
     /// 与 `user_content` 一起用于幂等插入 user 消息（重启恢复时从本列还原）。
@@ -200,7 +204,10 @@ fn cleanup_duplicate_active_runs(conn: &Connection) -> anyhow::Result<()> {
         rusqlite::params![now()],
     )?;
     if changed > 0 {
-        tracing::warn!(count = changed, "启动清理：把重复的并发活跃任务标记为 cancelled");
+        tracing::warn!(
+            count = changed,
+            "启动清理：把重复的并发活跃任务标记为 cancelled"
+        );
     }
     Ok(())
 }
@@ -208,7 +215,9 @@ fn cleanup_duplicate_active_runs(conn: &Connection) -> anyhow::Result<()> {
 impl Db {
     fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
         // PoisonError 持有非 Send 的 MutexGuard，不能直接 `?` 进 anyhow，转成纯错误
-        self.0.lock().map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
+        self.0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
     }
 
     pub fn open(data_dir: &Path) -> anyhow::Result<Self> {
@@ -329,13 +338,19 @@ impl Db {
             "INSERT INTO sessions(id, cwd, title, created_at, updated_at) VALUES(?1,?2,?3,?4,?4)",
             rusqlite::params![id, cwd, title, ts],
         )?;
-        Ok(Session { id, cwd: cwd.into(), title, created_at: ts.clone(), updated_at: ts })
+        Ok(Session {
+            id,
+            cwd: cwd.into(),
+            title,
+            created_at: ts.clone(),
+            updated_at: ts,
+        })
     }
 
     pub fn get_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
         let conn = self.lock()?;
-        let mut stmt =
-            conn.prepare("SELECT id, cwd, title, created_at, updated_at FROM sessions WHERE id=?1")?;
+        let mut stmt = conn
+            .prepare("SELECT id, cwd, title, created_at, updated_at FROM sessions WHERE id=?1")?;
         let mut rows = stmt.query_map([id], |r| {
             Ok(Session {
                 id: r.get(0)?,
@@ -407,7 +422,10 @@ impl Db {
     ) -> anyhow::Result<Run> {
         let id = make_run_id();
         let ts = now();
-        let mode = mode.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+        let mode = mode
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
         self.lock()?.execute(
             "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
              VALUES(?1,?2,?3,?4,?5,NULL,'pending',NULL,NULL,?6,?6,NULL)",
@@ -467,8 +485,7 @@ impl Db {
     ) -> anyhow::Result<Vec<(Session, Option<RunBrief>)>> {
         let conn = self.lock()?;
         // 子代理子会话过滤段：仅当请求排除、且 subagent_runs 表存在时生效（旧库/未建表时不加条件）。
-        let has_subagent_table =
-            table_exists(&conn, "subagent_runs").unwrap_or(false);
+        let has_subagent_table = table_exists(&conn, "subagent_runs").unwrap_or(false);
         let filter = if exclude_subagents && has_subagent_table {
             "WHERE s.id NOT IN (SELECT session_id FROM subagent_runs WHERE session_id IS NOT NULL)"
         } else {
@@ -495,7 +512,11 @@ impl Db {
                 updated_at: r.get(4)?,
             };
             let brief = match r.get::<_, Option<String>>(5)? {
-                Some(id) => Some(RunBrief { id, status: r.get(6)?, phase: r.get(7)? }),
+                Some(id) => Some(RunBrief {
+                    id,
+                    status: r.get(6)?,
+                    phase: r.get(7)?,
+                }),
                 None => None,
             };
             Ok((s, brief))
@@ -580,7 +601,10 @@ impl Db {
     ) -> anyhow::Result<Run> {
         let id = make_run_id();
         let ts = now();
-        let mode_owned = mode.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+        let mode_owned = mode
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         // 事务内检查：与索引同条件（pending/running 视为活跃）
@@ -637,7 +661,12 @@ impl Db {
 
     /// 回写事件 payload（调用方在拿到 seq 后注入 seq 字段，保证 DB 中 payload 始终完备，
     /// 重放/断点续传（Last-Event-ID）直接可用）。
-    pub fn update_run_event_payload(&self, run_id: &str, id: i64, payload: &str) -> anyhow::Result<()> {
+    pub fn update_run_event_payload(
+        &self,
+        run_id: &str,
+        id: i64,
+        payload: &str,
+    ) -> anyhow::Result<()> {
         self.lock()?.execute(
             "UPDATE run_events SET payload=?3 WHERE run_id=?1 AND id=?2",
             rusqlite::params![run_id, id, payload],
@@ -725,9 +754,24 @@ impl Db {
     ///
     /// 用于首轮把技能/规则/记忆/子代理/MCP 状态段落库；该标记使「是否已注入」成为
     /// 结构化判据（[`Db::has_context_message`]），不依赖正文前缀嗅探。
-    pub fn insert_context_message(&self, session_id: &str, content: &str) -> anyhow::Result<Message> {
+    pub fn insert_context_message(
+        &self,
+        session_id: &str,
+        content: &str,
+    ) -> anyhow::Result<Message> {
         let mut m = self.insert_message(
-            session_id, "user", Some(content), None, None, None, None, None, None, None, None, None,
+            session_id,
+            "user",
+            Some(content),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )?;
         let conn = self.lock()?;
         conn.execute(
@@ -767,7 +811,11 @@ impl Db {
     ///
     /// `include_superseded=false`（默认，UI 展示）只返回可见行；
     /// `true` 用于审计/调试，返回全量历史。
-    pub fn list_messages_filtered(&self, session_id: &str, include_superseded: bool) -> anyhow::Result<Vec<Message>> {
+    pub fn list_messages_filtered(
+        &self,
+        session_id: &str,
+        include_superseded: bool,
+    ) -> anyhow::Result<Vec<Message>> {
         if include_superseded {
             return self.list_messages(session_id);
         }
@@ -816,7 +864,10 @@ impl Db {
         // （而不是追加到会话末尾）。无被取代行时退化为自动 id 排序。
         let mut surface_seq: Option<f64> = None;
         if !shadowed_ids.is_empty() {
-            let placeholders = std::iter::repeat("?").take(shadowed_ids.len()).collect::<Vec<_>>().join(",");
+            let placeholders = std::iter::repeat("?")
+                .take(shadowed_ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
             let sql = format!(
                 "SELECT MIN(COALESCE(surface_seq, CAST(id AS REAL))) FROM messages WHERE session_id=?1 AND id IN ({placeholders})"
             );
@@ -838,7 +889,10 @@ impl Db {
         let summary_id = tx.last_insert_rowid();
 
         if !shadowed_ids.is_empty() {
-            let placeholders = std::iter::repeat("?").take(shadowed_ids.len()).collect::<Vec<_>>().join(",");
+            let placeholders = std::iter::repeat("?")
+                .take(shadowed_ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
             let sql = format!(
                 "UPDATE messages SET superseded_by=?1, compacted_at=?2 WHERE session_id=?3 AND id IN ({placeholders})"
             );
@@ -896,7 +950,10 @@ impl Db {
     /// 返回 (prompt_tokens, completion_tokens, prompt_实收, cache_read, cache_write)：
     /// prompt 实收 = prompt_tokens - cache_read - cache_write（同 octopus 口径），均不小于 0。
     /// 供前端顶栏「输入总 / 输出总 / 当前上下文」展示。
-    pub fn message_token_totals(&self, session_id: &str) -> anyhow::Result<(i64, i64, i64, i64, i64)> {
+    pub fn message_token_totals(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<(i64, i64, i64, i64, i64)> {
         let conn = self.lock()?;
         let (prompt, completion, cache_read, cache_write): (i64, i64, i64, i64) = conn.query_row(
             "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
@@ -1024,7 +1081,9 @@ fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
         "cache_write_tokens",
         "superseded_by",
     ] {
-        if let Err(e) = conn.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {col} INTEGER;")) {
+        if let Err(e) =
+            conn.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {col} INTEGER;"))
+        {
             if !e.to_string().contains("duplicate column name") {
                 return Err(anyhow::anyhow!("迁移 messages.{col} 失败: {e}"));
             }
@@ -1137,16 +1196,41 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         let mut ids = Vec::new();
-        for (role, text) in [("user", "u1"), ("assistant", "a1"), ("user", "u2"), ("assistant", "a2")] {
+        for (role, text) in [
+            ("user", "u1"),
+            ("assistant", "a1"),
+            ("user", "u2"),
+            ("assistant", "a2"),
+        ] {
             ids.push(
-                db.insert_message(&s.id, role, Some(text), None, None, None, None, None, None, None, None, None)
-                    .unwrap()
-                    .id,
+                db.insert_message(
+                    &s.id,
+                    role,
+                    Some(text),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .id,
             );
         }
         // 压缩前 2 条，摘要覆盖它们
         let summary_id = db
-            .apply_compaction(&s.id, "<compacted-summary>\n摘要\n</compacted-summary>", &ids[..2], 2, 500, 100)
+            .apply_compaction(
+                &s.id,
+                "<compacted-summary>\n摘要\n</compacted-summary>",
+                &ids[..2],
+                2,
+                500,
+                100,
+            )
             .unwrap();
 
         // 可见历史 = [摘要, u2, a2]（旧的两条被隐藏）
@@ -1161,7 +1245,10 @@ mod tests {
         // 全量（审计）仍是 5 条：4 条原始 + 1 条摘要
         let all = db.list_messages(&s.id).unwrap();
         assert_eq!(all.len(), 5);
-        let shadowed: Vec<_> = all.iter().filter(|m| m.superseded_by == Some(summary_id)).collect();
+        let shadowed: Vec<_> = all
+            .iter()
+            .filter(|m| m.superseded_by == Some(summary_id))
+            .collect();
         assert_eq!(shadowed.len(), 2);
         assert!(shadowed.iter().all(|m| m.compacted_at.is_some()));
         // list_messages_filtered(false) 与 load_history 等值
@@ -1190,16 +1277,46 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         let base = db
-            .insert_message(&s.id, "user", Some("old"), None, None, None, None, None, None, None, None, None)
+            .insert_message(
+                &s.id,
+                "user",
+                Some("old"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap()
             .id;
-        let s1 = db.apply_compaction(&s.id, "cp1", &[base], 1, 100, 10).unwrap();
+        let s1 = db
+            .apply_compaction(&s.id, "cp1", &[base], 1, 100, 10)
+            .unwrap();
         // 第二次压缩把「摘要1 + base 之后的新消息」一起取代
         let newer = db
-            .insert_message(&s.id, "assistant", Some("new"), None, None, None, None, None, None, None, None, None)
+            .insert_message(
+                &s.id,
+                "assistant",
+                Some("new"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap()
             .id;
-        let s2 = db.apply_compaction(&s.id, "cp2", &[s1, newer], 2, 90, 8).unwrap();
+        let s2 = db
+            .apply_compaction(&s.id, "cp2", &[s1, newer], 2, 90, 8)
+            .unwrap();
         let visible = db.load_history(&s.id).unwrap();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].id, s2);
@@ -1221,23 +1338,53 @@ mod tests {
         let mut ids = Vec::new();
         for text in ["m1", "m2", "m3", "m4", "m5"] {
             ids.push(
-                db.insert_message(&s.id, "user", Some(text), None, None, None, None, None, None, None, None, None)
-                    .unwrap()
-                    .id,
+                db.insert_message(
+                    &s.id,
+                    "user",
+                    Some(text),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .id,
             );
         }
         // 取代前 2 条 → 检查点应出现在 m3 之前
-        let summary_id = db.apply_compaction(&s.id, "cp", &ids[..2], 2, 100, 10).unwrap();
+        let summary_id = db
+            .apply_compaction(&s.id, "cp", &ids[..2], 2, 100, 10)
+            .unwrap();
         let visible = db.load_history(&s.id).unwrap();
-        let order: Vec<&str> = visible.iter().map(|m| m.content.as_deref().unwrap_or("")).collect();
-        assert_eq!(order, vec!["cp", "m3", "m4", "m5"], "检查点应原位替换 m1/m2");
+        let order: Vec<&str> = visible
+            .iter()
+            .map(|m| m.content.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            order,
+            vec!["cp", "m3", "m4", "m5"],
+            "检查点应原位替换 m1/m2"
+        );
         assert_eq!(visible[0].id, summary_id);
-        assert!(visible[0].surface_seq.unwrap() < visible[1].surface_seq.unwrap_or(visible[1].id as f64));
+        assert!(
+            visible[0].surface_seq.unwrap()
+                < visible[1].surface_seq.unwrap_or(visible[1].id as f64)
+        );
 
         // 二次压缩：取代 [检查点, m3]，新检查点仍应排在 m4 之前且早于旧检查点
-        let s2 = db.apply_compaction(&s.id, "cp2", &[summary_id, ids[2]], 2, 90, 8).unwrap();
+        let s2 = db
+            .apply_compaction(&s.id, "cp2", &[summary_id, ids[2]], 2, 90, 8)
+            .unwrap();
         let visible2 = db.load_history(&s.id).unwrap();
-        let order2: Vec<&str> = visible2.iter().map(|m| m.content.as_deref().unwrap_or("")).collect();
+        let order2: Vec<&str> = visible2
+            .iter()
+            .map(|m| m.content.as_deref().unwrap_or(""))
+            .collect();
         assert_eq!(order2, vec!["cp2", "m4", "m5"]);
         assert_eq!(visible2[0].id, s2);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1253,8 +1400,21 @@ mod tests {
             let db = Db::open(&dir).unwrap();
             let s = db.create_session(r"D:\tmp\demo").unwrap();
             s_id = s.id.clone();
-            db.insert_message(&s.id, "user", Some("x"), None, None, None, None, None, None, None, None, None)
-                .unwrap();
+            db.insert_message(
+                &s.id,
+                "user",
+                Some("x"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
         }
         // 第二次 open 触发 migrate_messages（全部列已存在 → 走 duplicate column 分支）
         let db = Db::open(&dir).unwrap();
@@ -1291,7 +1451,20 @@ mod tests {
         assert_eq!(s.title, "demo");
         assert!(db.get_session(&s.id).unwrap().is_some());
         let m = db
-            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None, None)
+            .insert_message(
+                &s.id,
+                "user",
+                Some("hello"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         let msgs = db.list_messages(&s.id).unwrap();
         assert_eq!(msgs.len(), 1);
@@ -1310,23 +1483,63 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         // 无 usage 的记录（历史旧数据）不计入
-        db.insert_message(&s.id, "user", Some("u"), None, None, None, None, None, None, None, None, None)
-            .unwrap();
+        db.insert_message(
+            &s.id,
+            "user",
+            Some("u"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         // 有 usage 的记录累加
         let m = db
             .insert_message(
-                &s.id, "assistant", Some("a"), None, None, None, None, None,
-                Some(100), Some(20), Some(120), None,
+                &s.id,
+                "assistant",
+                Some("a"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(100),
+                Some(20),
+                Some(120),
+                None,
             )
             .unwrap();
         db.insert_message(
-            &s.id, "assistant", Some("b"), None, None, None, None, None,
-            Some(300), Some(50), Some(350), None,
-        ).unwrap();
-        assert_eq!(db.message_token_totals(&s.id).unwrap(), (400, 70, 400, 0, 0));
+            &s.id,
+            "assistant",
+            Some("b"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(300),
+            Some(50),
+            Some(350),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            db.message_token_totals(&s.id).unwrap(),
+            (400, 70, 400, 0, 0)
+        );
         // 覆盖写 usage 不影响汇总一致性
         db.set_message_usage(m.id, 50, 10, 60, 0, 0).unwrap();
-        assert_eq!(db.message_token_totals(&s.id).unwrap(), (350, 60, 350, 0, 0));
+        assert_eq!(
+            db.message_token_totals(&s.id).unwrap(),
+            (350, 60, 350, 0, 0)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1350,7 +1563,20 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         let m = db
-            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None, None)
+            .insert_message(
+                &s.id,
+                "user",
+                Some("hello"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         db.set_message_usage(m.id, 10, 5, 15, 0, 0).unwrap();
         assert_eq!(db.message_token_totals(&s.id).unwrap(), (10, 5, 10, 0, 0));
@@ -1410,7 +1636,11 @@ mod tests {
             .collect();
         // 注意：唯一索引会兜底拦住部分插入，故对照组中「成功数」可能 < N，但**活跃 run 数必然 > 1**
         // 才是竞态证据；这里断言索引/事务至少没有让 N 个全部落库（即防护生效）。
-        let old_ok = handles.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count();
+        let old_ok = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
         let active_after_old: i64 = db
             .lock()
             .unwrap()
@@ -1428,7 +1658,10 @@ mod tests {
         // —— 正式路径：原子 API 在并发下恰好一个成功 ——
         db.lock()
             .unwrap()
-            .execute("UPDATE runs SET status='done' WHERE session_id=?1", [s.id.as_str()])
+            .execute(
+                "UPDATE runs SET status='done' WHERE session_id=?1",
+                [s.id.as_str()],
+            )
             .unwrap();
         let barrier2 = Arc::new(Barrier::new(N));
         let handles: Vec<_> = (0..N)
@@ -1438,7 +1671,8 @@ mod tests {
                 let b = barrier2.clone();
                 std::thread::spawn(move || {
                     b.wait();
-                    db.create_run_if_idle(&sid, &format!("任务{i}"), None, None).is_ok()
+                    db.create_run_if_idle(&sid, &format!("任务{i}"), None, None)
+                        .is_ok()
                 })
             })
             .collect();
@@ -1447,7 +1681,10 @@ mod tests {
             .map(|h| h.join().unwrap())
             .filter(|ok| *ok)
             .count();
-        assert_eq!(ok_count, 1, "并发创建后应恰好一个活跃 run，实际成功 {ok_count} 个");
+        assert_eq!(
+            ok_count, 1,
+            "并发创建后应恰好一个活跃 run，实际成功 {ok_count} 个"
+        );
         let active: i64 = db
             .lock()
             .unwrap()
@@ -1462,7 +1699,10 @@ mod tests {
         // 终态化后可再次创建（索引只约束活跃行）
         let r = db.latest_run(&s.id).unwrap().unwrap();
         db.finish_run(&r.id, "done", None).unwrap();
-        assert!(db.create_run_if_idle(&s.id, "下一个", None, None).is_ok(), "终态后应可再创建");
+        assert!(
+            db.create_run_if_idle(&s.id, "下一个", None, None).is_ok(),
+            "终态后应可再创建"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1500,10 +1740,26 @@ mod tests {
         assert!(run.user_message_id.is_none());
         // user 消息回填幂等标志
         let m = db
-            .insert_message(&s.id, "user", Some("hello"), None, None, None, None, None, None, None, None, None)
+            .insert_message(
+                &s.id,
+                "user",
+                Some("hello"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         db.set_run_user_message(&run.id, m.id).unwrap();
-        assert_eq!(db.get_run(&run.id).unwrap().unwrap().user_message_id, Some(m.id));
+        assert_eq!(
+            db.get_run(&run.id).unwrap().unwrap().user_message_id,
+            Some(m.id)
+        );
         // 状态推进
         db.update_run_status(&run.id, "running").unwrap();
         db.update_run_phase(&run.id, "tool").unwrap();
@@ -1511,9 +1767,15 @@ mod tests {
         assert_eq!(r.status, "running");
         assert_eq!(r.phase.as_deref(), Some("tool"));
         // 事件：追加 3 条，重放 since=0 全量，since=1 只剩 2 条；max_seq=3
-        let s1 = db.append_run_event(&run.id, "{\"type\":\"delta\",\"text\":\"a\"}").unwrap();
-        let s2 = db.append_run_event(&run.id, "{\"type\":\"tool_start\"}").unwrap();
-        let s3 = db.append_run_event(&run.id, "{\"type\":\"done\",\"text\":\"x\"}").unwrap();
+        let s1 = db
+            .append_run_event(&run.id, "{\"type\":\"delta\",\"text\":\"a\"}")
+            .unwrap();
+        let s2 = db
+            .append_run_event(&run.id, "{\"type\":\"tool_start\"}")
+            .unwrap();
+        let s3 = db
+            .append_run_event(&run.id, "{\"type\":\"done\",\"text\":\"x\"}")
+            .unwrap();
         assert!(s3 > s2 && s2 > s1);
         assert_eq!(db.run_event_max_seq(&run.id).unwrap(), s3);
         assert_eq!(db.list_run_events(&run.id, 0).unwrap().len(), 3);
@@ -1568,7 +1830,11 @@ mod tests {
         // 2) 经由 Db::open 触发 migrate_runs（新增 mode + 回填）
         let db = Db::open(&dir).unwrap();
         let run = db.get_run("r1").unwrap().expect("旧任务应可读");
-        assert_eq!(run.mode.as_deref(), Some("代码审查员"), "旧 role 值必须回填到 mode");
+        assert_eq!(
+            run.mode.as_deref(),
+            Some("代码审查员"),
+            "旧 role 值必须回填到 mode"
+        );
         // 3) 幂等：再次 open 不报错，值不变
         let db2 = Db::open(&dir).unwrap();
         assert_eq!(
@@ -1577,7 +1843,10 @@ mod tests {
         );
         // 4) 旧 role 列保留（不删）——PRAGMA 检查列仍在
         let conn = db2.lock().unwrap();
-        assert!(column_exists(&conn, "runs", "role").unwrap(), "旧 role 列应保留");
+        assert!(
+            column_exists(&conn, "runs", "role").unwrap(),
+            "旧 role 列应保留"
+        );
         assert!(column_exists(&conn, "runs", "mode").unwrap());
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1608,7 +1877,10 @@ mod tests {
         }
         let db = Db::open(&dir).unwrap();
         let run = db.get_run("r1").unwrap().expect("旧任务应可读");
-        assert!(run.mode.is_none(), "无 role 来源时 mode 为 NULL（默认身份）");
+        assert!(
+            run.mode.is_none(),
+            "无 role 来源时 mode 为 NULL（默认身份）"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1631,10 +1903,24 @@ mod tests {
         let imgs = r#"[{"mime":"image/png","data":"aGVsbG8="}]"#;
         // run 创建时携带图片
         let run = db.create_run(&s.id, "看图", None, Some(imgs)).unwrap();
-        assert_eq!(db.get_run(&run.id).unwrap().unwrap().images.as_deref(), Some(imgs));
+        assert_eq!(
+            db.get_run(&run.id).unwrap().unwrap().images.as_deref(),
+            Some(imgs)
+        );
         // user 消息携带图片
         db.insert_message(
-            &s.id, "user", Some("看图"), None, None, None, None, None, None, None, None, Some(imgs),
+            &s.id,
+            "user",
+            Some("看图"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(imgs),
         )
         .unwrap();
         let hist = db.load_history(&s.id).unwrap();
@@ -1642,7 +1928,18 @@ mod tests {
         assert_eq!(hist[0].images.as_deref(), Some(imgs));
         // 无图消息 images 为 NULL
         db.insert_message(
-            &s.id, "assistant", Some("好的"), None, None, None, None, None, None, None, None, None,
+            &s.id,
+            "assistant",
+            Some("好的"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
         .unwrap();
         let hist = db.load_history(&s.id).unwrap();

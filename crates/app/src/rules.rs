@@ -72,7 +72,9 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
             tracing::warn!("规则总体积达到上限 {TOTAL_MAX_BYTES} 字节，忽略后续规则");
             break;
         }
-        let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
         if let Some(rule) = read_rule(&p, &name) {
             total += rule.body.len();
             out.push(rule);
@@ -86,7 +88,9 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
 
 /// 读取单条规则文件；缺失返回 None，读取/转码失败 warn 后返回 None。
 fn read_rule(path: &Path, name: &str) -> Option<Rule> {
-    let Ok(meta) = std::fs::metadata(path) else { return None };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return None;
+    };
     if !meta.is_file() {
         return None;
     }
@@ -114,7 +118,12 @@ fn read_rule(path: &Path, name: &str) -> Option<Rule> {
             };
             let source = path.to_string_lossy().into_owned();
             tracing::debug!(rule = name, bytes = body.len(), truncated, "载入规则");
-            Some(Rule { name: name.into(), source, body, truncated })
+            Some(Rule {
+                name: name.into(),
+                source,
+                body,
+                truncated,
+            })
         }
         Err(e) => {
             tracing::warn!("读取规则文件 {name} 失败: {e}");
@@ -183,7 +192,10 @@ pub fn collect_memory_index(cwd: &str) -> Vec<MemoryItem> {
             }
             // 本地时间 "yyyy-MM-dd HH:mm"
             let modified = format_modified(meta.modified().ok());
-            Some(MemoryItem { name: truncate_name(&name), modified })
+            Some(MemoryItem {
+                name: truncate_name(&name),
+                modified,
+            })
         })
         .collect();
     items.sort_by(|a, b| a.name.cmp(&b.name));
@@ -210,7 +222,9 @@ pub fn render_memory_index(items: &[MemoryItem]) -> String {
 fn format_modified(t: Option<std::time::SystemTime>) -> String {
     use chrono::{Local, TimeZone};
     let Some(t) = t else { return "—".into() };
-    let Ok(since_epoch) = t.duration_since(std::time::UNIX_EPOCH) else { return "—".into() };
+    let Ok(since_epoch) = t.duration_since(std::time::UNIX_EPOCH) else {
+        return "—".into();
+    };
     let secs = since_epoch.as_secs() as i64;
     // 合理边界：0 .. now + 10 年（防异常 mtime 溢出/荒谬值）
     let now = std::time::SystemTime::now()
@@ -246,12 +260,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
         std::fs::write(dir.join("AGENTS.md"), "总是用中文注释。").unwrap();
-        std::fs::write(dir.join(".coder").join("rules").join("b-style.md"), "缩进用 4 空格。").unwrap();
-        std::fs::write(dir.join(".coder").join("rules").join("a-git.md"), "提交信息用祈使句。").unwrap();
+        std::fs::write(
+            dir.join(".coder").join("rules").join("b-style.md"),
+            "缩进用 4 空格。",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".coder").join("rules").join("a-git.md"),
+            "提交信息用祈使句。",
+        )
+        .unwrap();
         // 子目录与隐藏文件应被忽略
         std::fs::create_dir_all(dir.join(".coder").join("rules").join("sub")).unwrap();
-        std::fs::write(dir.join(".coder").join("rules").join("sub").join("x.md"), "ignore").unwrap();
-        std::fs::write(dir.join(".coder").join("rules").join(".hidden.md"), "ignore").unwrap();
+        std::fs::write(
+            dir.join(".coder").join("rules").join("sub").join("x.md"),
+            "ignore",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".coder").join("rules").join(".hidden.md"),
+            "ignore",
+        )
+        .unwrap();
         dir.to_string_lossy().into_owned()
     }
 
@@ -284,7 +314,11 @@ mod tests {
         let dir = std::env::temp_dir().join("coder-rules-bin");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
-        std::fs::write(dir.join(".coder").join("rules").join("bin.md"), [0u8, 1, 2, 3]).unwrap();
+        std::fs::write(
+            dir.join(".coder").join("rules").join("bin.md"),
+            [0u8, 1, 2, 3],
+        )
+        .unwrap();
         assert!(collect(&dir.to_string_lossy()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -305,7 +339,11 @@ mod tests {
         let rules = collect(&dir.to_string_lossy());
         assert_eq!(rules.len(), 1, "GBK 规则应被载入");
         assert_eq!(rules[0].body, "总是用中文注释");
-        assert!(!rules[0].body.contains('\u{FFFD}'), "不得含 U+FFFD 乱码: {:?}", rules[0].body);
+        assert!(
+            !rules[0].body.contains('\u{FFFD}'),
+            "不得含 U+FFFD 乱码: {:?}",
+            rules[0].body
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -357,7 +395,9 @@ mod tests {
         assert_eq!(items[1].name, "b-lessons.md");
         assert_eq!(items[2].name, "note.txt");
         // 修改时间格式 yyyy-MM-dd HH:mm
-        assert!(items.iter().all(|i| i.modified.len() == 16 && i.modified.contains('-')));
+        assert!(items
+            .iter()
+            .all(|i| i.modified.len() == 16 && i.modified.contains('-')));
 
         let rendered = render_memory_index(&items);
         assert!(rendered.contains("a-facts.md"));

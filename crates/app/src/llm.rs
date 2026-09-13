@@ -111,8 +111,10 @@ pub struct TokenUsage {
 impl TokenUsage {
     /// 输入实收 tokens = prompt_tokens - 缓存读 - 缓存写（缓存字段缺失/超限时安全归零）。
     pub fn prompt_tokens_billed(&self) -> u64 {
-        self.prompt_tokens
-            .saturating_sub(self.cache_read_tokens.saturating_add(self.cache_write_tokens))
+        self.prompt_tokens.saturating_sub(
+            self.cache_read_tokens
+                .saturating_add(self.cache_write_tokens),
+        )
     }
 }
 
@@ -198,7 +200,10 @@ fn classify_http_error(status: u16, body: &str, retry_after: Option<u64>) -> Llm
     let detail = format!("{status}: {}", truncate(body, 500));
     match status {
         401 | 403 => LlmError::Auth(detail),
-        429 => LlmError::RateLimit { retry_after, detail },
+        429 => LlmError::RateLimit {
+            retry_after,
+            detail,
+        },
         500..=599 => LlmError::Server(detail),
         400 if is_context_overflow(&detail) => LlmError::Overflow(detail),
         _ => LlmError::Upstream(detail),
@@ -267,10 +272,7 @@ const HEADER_SESSION_ID: &str = "X-Session-Id";
 /// 请求发出前统一装配请求头。
 /// 空 `session_id` 表示「无会话上下文」（如标题生成），此时不发该头，
 /// 保证单次调用的请求头与旧行为逐字节一致。
-fn apply_headers(
-    mut req: reqwest::RequestBuilder,
-    cfg: &LlmConfig,
-) -> reqwest::RequestBuilder {
+fn apply_headers(mut req: reqwest::RequestBuilder, cfg: &LlmConfig) -> reqwest::RequestBuilder {
     req = req.bearer_auth(&cfg.api_key);
     if !cfg.session_id.is_empty() {
         req = req.header(HEADER_SESSION_ID, &cfg.session_id);
@@ -288,7 +290,10 @@ fn message_to_json(m: &ChatMessage) -> Option<serde_json::Value> {
     obj.insert("role".into(), m.role.clone().into());
     match m.role.as_str() {
         "system" => {
-            obj.insert("content".into(), m.content.clone().unwrap_or_default().into());
+            obj.insert(
+                "content".into(),
+                m.content.clone().unwrap_or_default().into(),
+            );
         }
         "user" => {
             // 带图 → content 数组（text 块 + image_url 块）；无图 → 纯文本。
@@ -332,11 +337,16 @@ fn message_to_json(m: &ChatMessage) -> Option<serde_json::Value> {
         }
         "tool" => {
             let Some(call_id) = m.tool_call_id.clone() else {
-                tracing::warn!("tool 消息缺少 tool_call_id，已跳过（上游会拒绝无 id 的 tool 结果）");
+                tracing::warn!(
+                    "tool 消息缺少 tool_call_id，已跳过（上游会拒绝无 id 的 tool 结果）"
+                );
                 return None;
             };
             obj.insert("role".into(), "tool".into());
-            obj.insert("content".into(), m.content.clone().unwrap_or_default().into());
+            obj.insert(
+                "content".into(),
+                m.content.clone().unwrap_or_default().into(),
+            );
             obj.insert("tool_call_id".into(), call_id.into());
         }
         other => {
@@ -496,12 +506,18 @@ impl From<UsageRaw> for TokenUsage {
         // 缓存读：顶层 cache_read_tokens，或 prompt_tokens_details.cached_tokens
         let cache_read = u
             .cache_read_tokens
-            .or(u.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens))
+            .or(u
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens))
             .unwrap_or(0);
         // 缓存写：顶层 cache_creation_tokens，或 prompt_tokens_details.cache_write_tokens
         let cache_write = u
             .cache_creation_tokens
-            .or(u.prompt_tokens_details.as_ref().and_then(|d| d.cache_write_tokens))
+            .or(u
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cache_write_tokens))
             .unwrap_or(0);
         let prompt = u.prompt_tokens.or(u.input_tokens).unwrap_or(0);
         let completion = u.completion_tokens.or(u.output_tokens).unwrap_or(0);
@@ -513,16 +529,18 @@ impl From<UsageRaw> for TokenUsage {
             cache_read_tokens: cache_read,
             cache_write_tokens: cache_write,
             // 思考 token：顶层字段优先，否则取 completion_tokens_details.reasoning_tokens
-            reasoning_tokens: u
-                .reasoning_tokens
-                .or(u.completion_tokens_details.as_ref().and_then(|d| d.reasoning_tokens)),
+            reasoning_tokens: u.reasoning_tokens.or(u
+                .completion_tokens_details
+                .as_ref()
+                .and_then(|d| d.reasoning_tokens)),
         }
     }
 }
 
 /// 非流式响应体 → ChatReply。
 fn parse_reply(body: &str) -> Result<ChatReply, LlmError> {
-    let resp: RespBody = serde_json::from_str(body).map_err(|e| LlmError::Parse(format!("{e}: {body:.500}")))?;
+    let resp: RespBody =
+        serde_json::from_str(body).map_err(|e| LlmError::Parse(format!("{e}: {body:.500}")))?;
     let choice = resp.choices.into_iter().next();
     let message = match choice.as_ref().and_then(|c| c.message.as_ref()) {
         Some(m) => ChatMessage {
@@ -543,7 +561,9 @@ fn parse_reply(body: &str) -> Result<ChatReply, LlmError> {
     Ok(ChatReply {
         message,
         usage: resp.usage.map(Into::into),
-        finish_reason: choice.and_then(|c| c.finish_reason).filter(|s| !s.is_empty()),
+        finish_reason: choice
+            .and_then(|c| c.finish_reason)
+            .filter(|s| !s.is_empty()),
     })
 }
 
@@ -590,7 +610,10 @@ pub async fn chat_full(
     )
     .await
     .map_err(|_| LlmError::Timeout(format!("非流式请求超过 {REQUEST_TIMEOUT_SECS}s 未完成")))??;
-    let text = resp.text().await.map_err(|e| classify_transport_error(&e))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| classify_transport_error(&e))?;
     let reply = parse_reply(&text)?;
     tracing::info!(
         model = %cfg.model,
@@ -612,7 +635,10 @@ pub async fn chat_with_retry(
     messages: &[ChatMessage],
     tools: &[ToolSchema],
 ) -> Result<ChatReply, LlmError> {
-    retry_with_backoff("LLM 调用", cfg, || chat_full(client, cfg, messages, tools)).await
+    retry_with_backoff("LLM 调用", cfg, || {
+        chat_full(client, cfg, messages, tools)
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -649,7 +675,11 @@ fn retry_delay(attempt: u32, retry_after: Option<u64>) -> Duration {
 
 /// 通用重试循环：可重试错误按退避重试，最多 `MAX_RETRIES` 次。
 /// 供非流式与流式（连接建立阶段）复用。
-async fn retry_with_backoff<T, F, Fut>(label: &str, cfg: &LlmConfig, mut call: F) -> Result<T, LlmError>
+async fn retry_with_backoff<T, F, Fut>(
+    label: &str,
+    cfg: &LlmConfig,
+    mut call: F,
+) -> Result<T, LlmError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, LlmError>>,
@@ -859,7 +889,10 @@ pub async fn chat_stream_with_retry(
     messages: &[ChatMessage],
     tools: &[ToolSchema],
 ) -> Result<StreamReceiver, LlmError> {
-    let rx = retry_with_backoff("LLM 流式请求", cfg, || chat_stream(client, cfg, messages, tools)).await?;
+    let rx = retry_with_backoff("LLM 流式请求", cfg, || {
+        chat_stream(client, cfg, messages, tools)
+    })
+    .await?;
     tracing::info!(
         model = %cfg.model,
         messages = messages.len(),
@@ -1007,7 +1040,10 @@ async fn emit_sse_event(
 fn extract_stream_error(data: &str) -> Option<LlmError> {
     let v: serde_json::Value = serde_json::from_str(data).ok()?;
     let err = v.get("error")?;
-    let msg = err.get("message").and_then(|m| m.as_str()).unwrap_or("upstream stream error");
+    let msg = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .unwrap_or("upstream stream error");
     let typ = err.get("type").and_then(|t| t.as_str()).unwrap_or("");
     Some(match typ {
         "invalid_request_error" => LlmError::Upstream(format!("内嵌请求错误: {msg}")),
@@ -1030,16 +1066,27 @@ pub fn fold_stream_into(
 ) {
     match event {
         StreamEvent::Delta { text } => {
-            message.content.get_or_insert_with(String::new).push_str(text);
+            message
+                .content
+                .get_or_insert_with(String::new)
+                .push_str(text);
         }
         StreamEvent::Reasoning { .. } => {}
-        StreamEvent::ToolCallDelta { index, id, name, arguments_delta } => {
+        StreamEvent::ToolCallDelta {
+            index,
+            id,
+            name,
+            arguments_delta,
+        } => {
             let calls = message.tool_calls.get_or_insert_with(Vec::new);
             while calls.len() <= *index {
                 calls.push(ToolCall {
                     id: String::new(),
                     r#type: "function".into(),
-                    function: ToolCallFunction { name: String::new(), arguments: String::new() },
+                    function: ToolCallFunction {
+                        name: String::new(),
+                        arguments: String::new(),
+                    },
                 });
             }
             let call = &mut calls[*index];
@@ -1106,8 +1153,12 @@ mod tests {
     #[test]
     fn 折叠还原完整消息与用量() {
         let events = vec![
-            StreamEvent::Delta { text: "让我".into() },
-            StreamEvent::Reasoning { text: "思考中".into() },
+            StreamEvent::Delta {
+                text: "让我".into(),
+            },
+            StreamEvent::Reasoning {
+                text: "思考中".into(),
+            },
             StreamEvent::ToolCallDelta {
                 index: 0,
                 id: Some("call_1".into()),
@@ -1120,7 +1171,9 @@ mod tests {
                 name: None,
                 arguments_delta: r#"a.rs"}"#.into(),
             },
-            StreamEvent::FinishReason { reason: "tool_calls".into() },
+            StreamEvent::FinishReason {
+                reason: "tool_calls".into(),
+            },
             StreamEvent::Usage(TokenUsage {
                 prompt_tokens: 100,
                 completion_tokens: 20,
@@ -1159,7 +1212,9 @@ mod tests {
                 name: Some("".into()),
                 arguments_delta: r#""path": ""}"#.into(),
             },
-            StreamEvent::FinishReason { reason: "tool_calls".into() },
+            StreamEvent::FinishReason {
+                reason: "tool_calls".into(),
+            },
             StreamEvent::Done,
         ];
         let (msg, _usage, finish_reason) = fold_events(events);
@@ -1177,10 +1232,22 @@ mod tests {
             "usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":3}}}"#;
         let chunk: StreamChunk = serde_json::from_str(raw).unwrap();
         let events = chunk_to_events(chunk);
-        assert!(events.contains(&StreamEvent::Delta { text: "正文".into() }));
-        assert!(events.contains(&StreamEvent::Reasoning { text: "思考".into() }));
-        assert!(events.iter().any(|e| matches!(e, StreamEvent::ToolCallDelta { name: Some(n), .. } if n == "bash")));
-        let usage = events.iter().find_map(|e| match e { StreamEvent::Usage(u) => Some(*u), _ => None }).unwrap();
+        assert!(events.contains(&StreamEvent::Delta {
+            text: "正文".into()
+        }));
+        assert!(events.contains(&StreamEvent::Reasoning {
+            text: "思考".into()
+        }));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ToolCallDelta { name: Some(n), .. } if n == "bash")));
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(usage.cache_read_tokens, 3);
     }
 
@@ -1199,7 +1266,12 @@ mod tests {
 
     #[test]
     fn usage缺total时自动补全() {
-        let u: TokenUsage = UsageRaw { prompt_tokens: Some(7), completion_tokens: Some(3), ..Default::default() }.into();
+        let u: TokenUsage = UsageRaw {
+            prompt_tokens: Some(7),
+            completion_tokens: Some(3),
+            ..Default::default()
+        }
+        .into();
         assert_eq!(u.total_tokens, 10);
         assert_eq!(u.prompt_tokens_billed(), 7);
     }
@@ -1209,7 +1281,11 @@ mod tests {
         let u: TokenUsage = UsageRaw {
             prompt_tokens: Some(100),
             completion_tokens: Some(5),
-            prompt_tokens_details: Some(PromptDetails { cached_tokens: Some(80), cache_write_tokens: None, reasoning_tokens: None }),
+            prompt_tokens_details: Some(PromptDetails {
+                cached_tokens: Some(80),
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+            }),
             ..Default::default()
         }
         .into();
@@ -1244,7 +1320,11 @@ mod tests {
             ..Default::default()
         }
         .into();
-        assert_eq!(nested.reasoning_tokens, Some(18), "completion_tokens_details.reasoning_tokens 丢失");
+        assert_eq!(
+            nested.reasoning_tokens,
+            Some(18),
+            "completion_tokens_details.reasoning_tokens 丢失"
+        );
 
         // 顶层优先于嵌套
         let both: TokenUsage = UsageRaw {
@@ -1260,19 +1340,32 @@ mod tests {
         assert_eq!(both.reasoning_tokens, Some(30));
 
         // 缺失 → None，且序列化不携带该字段（无 reasoning 路径与旧 payload 逐字节一致）
-        let none: TokenUsage = UsageRaw { ..Default::default() }.into();
+        let none: TokenUsage = UsageRaw {
+            ..Default::default()
+        }
+        .into();
         assert_eq!(none.reasoning_tokens, None);
         let json = serde_json::to_string(&none).unwrap();
-        assert!(!json.contains("reasoning_tokens"), "无 reasoning 时不应序列化该字段: {json}");
+        assert!(
+            !json.contains("reasoning_tokens"),
+            "无 reasoning 时不应序列化该字段: {json}"
+        );
         let present = serde_json::to_string(&top).unwrap();
-        assert!(present.contains("reasoning_tokens"), "有 reasoning 时应序列化该字段: {present}");
+        assert!(
+            present.contains("reasoning_tokens"),
+            "有 reasoning 时应序列化该字段: {present}"
+        );
     }
 
     #[test]
     fn 错误可重试性分类() {
         assert!(LlmError::Network("x".into()).is_retryable());
         assert!(LlmError::Timeout("x".into()).is_retryable());
-        assert!(LlmError::RateLimit { retry_after: None, detail: "x".into() }.is_retryable());
+        assert!(LlmError::RateLimit {
+            retry_after: None,
+            detail: "x".into()
+        }
+        .is_retryable());
         assert!(LlmError::Server("x".into()).is_retryable());
         assert!(!LlmError::Overflow("x".into()).is_retryable());
         assert!(!LlmError::Auth("x".into()).is_retryable());
@@ -1287,7 +1380,11 @@ mod tests {
         assert_eq!(parse_retry_after(" 120 ", 0), Some(120));
         // HTTP-date：未来时间 → 距 now 的秒数
         let now = 1_700_000_000u64;
-        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now), Some(0), "过去的日期应取 0");
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now),
+            Some(0),
+            "过去的日期应取 0"
+        );
         // 非法 → None
         assert_eq!(parse_retry_after("abc", 0), None);
         assert_eq!(parse_retry_after("", 0), None);
@@ -1295,7 +1392,10 @@ mod tests {
         // 未来日期：计算差值（近似断言 >0）
         let future = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2026 07:28:00 GMT").unwrap();
         let future_secs = future.timestamp() as u64;
-        assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT", now), Some(future_secs.saturating_sub(now)));
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT", now),
+            Some(future_secs.saturating_sub(now))
+        );
     }
 
     /// 重试等待 = max(指数退避, Retry-After)：上游明确要求等待时必须遵守，
@@ -1304,7 +1404,10 @@ mod tests {
     fn retry_delay_遵守RetryAfter() {
         // 无 Retry-After → 纯退避（≈ base*2^attempt）
         let d0 = retry_delay(0, None);
-        assert!(d0 >= Duration::from_secs(1) && d0 <= Duration::from_secs(3), "第 0 次退避 ≈2s±20%: {d0:?}");
+        assert!(
+            d0 >= Duration::from_secs(1) && d0 <= Duration::from_secs(3),
+            "第 0 次退避 ≈2s±20%: {d0:?}"
+        );
 
         // Retry-After 大于退避 → 用 Retry-After
         let d = retry_delay(0, Some(60));
@@ -1315,24 +1418,48 @@ mod tests {
         // 结果必须落在退避带内且远大于 5s（即 Retry-After 未生效）。
         let d4 = retry_delay(4, Some(5));
         let ms4 = d4.as_millis();
-        assert!(ms4 >= 25_000 && ms4 <= 39_000, "第 4 次退避应在 [25.6s,38.4s] 带内: {d4:?}");
-        assert!(d4 > Duration::from_secs(5), "5s Retry-After 不应生效（退避更大）");
+        assert!(
+            ms4 >= 25_000 && ms4 <= 39_000,
+            "第 4 次退避应在 [25.6s,38.4s] 带内: {d4:?}"
+        );
+        assert!(
+            d4 > Duration::from_secs(5),
+            "5s Retry-After 不应生效（退避更大）"
+        );
     }
 
     #[test]
     fn http错误分类() {
         assert!(matches!(
             classify_http_error(429, "", Some(60)),
-            LlmError::RateLimit { retry_after: Some(60), .. }
+            LlmError::RateLimit {
+                retry_after: Some(60),
+                ..
+            }
         ));
-        assert!(matches!(classify_http_error(429, "", None), LlmError::RateLimit { retry_after: None, .. }));
-        assert!(matches!(classify_http_error(401, "", None), LlmError::Auth(_)));
-        assert!(matches!(classify_http_error(503, "", None), LlmError::Server(_)));
+        assert!(matches!(
+            classify_http_error(429, "", None),
+            LlmError::RateLimit {
+                retry_after: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            classify_http_error(401, "", None),
+            LlmError::Auth(_)
+        ));
+        assert!(matches!(
+            classify_http_error(503, "", None),
+            LlmError::Server(_)
+        ));
         assert!(matches!(
             classify_http_error(400, "This model's maximum context length is 8192", None),
             LlmError::Overflow(_)
         ));
-        assert!(matches!(classify_http_error(400, "invalid parameter", None), LlmError::Upstream(_)));
+        assert!(matches!(
+            classify_http_error(400, "invalid parameter", None),
+            LlmError::Upstream(_)
+        ));
     }
 
     #[test]
@@ -1384,7 +1511,10 @@ mod tests {
             tool_calls: Some(vec![ToolCall {
                 id: "call_1".into(),
                 r#type: "function".into(),
-                function: ToolCallFunction { name: "read_file".into(), arguments: r#"{"path":"a.rs"}"#.into() },
+                function: ToolCallFunction {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"a.rs"}"#.into(),
+                },
             }]),
             tool_call_id: None,
             images: Vec::new(),
@@ -1422,13 +1552,19 @@ mod tests {
             content: Some("看这个".into()),
             tool_calls: None,
             tool_call_id: None,
-            images: vec![ImagePart { mime: "image/png".into(), data: "aGVsbG8=".into() }],
+            images: vec![ImagePart {
+                mime: "image/png".into(),
+                data: "aGVsbG8=".into(),
+            }],
         })
         .unwrap();
         let parts = v["content"].as_array().unwrap();
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0]["text"], "看这个");
-        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,aGVsbG8=");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/png;base64,aGVsbG8="
+        );
     }
 
     #[test]
@@ -1538,8 +1674,12 @@ mod tests {
         let reference = |buf: &[u8], start: usize| -> Option<usize> {
             let mut i = start;
             while i + 1 < buf.len() {
-                if buf[i] == b'\n' && buf[i + 1] == b'\n' { return Some(i + 2); }
-                if i + 3 < buf.len() && &buf[i..i + 4] == b"\r\n\r\n" { return Some(i + 4); }
+                if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+                    return Some(i + 2);
+                }
+                if i + 3 < buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+                    return Some(i + 4);
+                }
                 i += 1;
             }
             None
@@ -1564,7 +1704,10 @@ mod tests {
                 ref_events.push(rest[..pos].to_vec());
                 rest = &rest[pos..];
             }
-            assert_eq!(events, ref_events, "split={split} 增量扫描结果应与全量重扫一致");
+            assert_eq!(
+                events, ref_events,
+                "split={split} 增量扫描结果应与全量重扫一致"
+            );
         }
     }
 
@@ -1602,7 +1745,10 @@ mod tests {
             }
         }
         eprintln!("Reasoning 事件数={n_reason}，正文 Delta 事件数={n_content}");
-        assert!(n_reason > 0, "deepseek-v4-pro 应产生 reasoning_content（Reasoning 事件）");
+        assert!(
+            n_reason > 0,
+            "deepseek-v4-pro 应产生 reasoning_content（Reasoning 事件）"
+        );
     }
 
     /// 端到端验证（需本地网关 127.0.0.1:3099 在线）：非流式 + 流式正文两条路径。
@@ -1629,17 +1775,41 @@ mod tests {
         }];
         // 非流式
         let reply = chat_full(&client, &cfg, &messages, &[]).await.unwrap();
-        eprintln!("非流式 content={:?} usage={:?}", reply.message.content, reply.usage);
-        assert!(reply.message.content.as_deref().map(|c| !c.is_empty()).unwrap_or(false));
+        eprintln!(
+            "非流式 content={:?} usage={:?}",
+            reply.message.content, reply.usage
+        );
+        assert!(reply
+            .message
+            .content
+            .as_deref()
+            .map(|c| !c.is_empty())
+            .unwrap_or(false));
         // 流式正文
         let mut rx = chat_stream(&client, &cfg, &messages, &[]).await.unwrap();
-        let mut msg = ChatMessage { role: "assistant".into(), content: None, tool_calls: None, tool_call_id: None, images: Vec::new() };
+        let mut msg = ChatMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        };
         let (mut u, mut fr) = (None, None);
         while let Some(ev) = rx.recv().await {
-            match ev { Ok(ev) => fold_stream_into(&mut msg, &mut u, &mut fr, &ev), Err(e) => panic!("{e}") }
+            match ev {
+                Ok(ev) => fold_stream_into(&mut msg, &mut u, &mut fr, &ev),
+                Err(e) => panic!("{e}"),
+            }
         }
-        eprintln!("流式 content={:?} finish={:?} usage={:?}", msg.content, fr, u);
-        assert!(msg.content.as_deref().map(|c| !c.is_empty()).unwrap_or(false));
+        eprintln!(
+            "流式 content={:?} finish={:?} usage={:?}",
+            msg.content, fr, u
+        );
+        assert!(msg
+            .content
+            .as_deref()
+            .map(|c| !c.is_empty())
+            .unwrap_or(false));
     }
 
     /// 端到端验证（需本地网关 127.0.0.1:3099 在线）：
@@ -1699,7 +1869,10 @@ mod tests {
                 assert!(!c.function.name.is_empty(), "工具名丢失: {c:?}");
             }
         }
-        eprintln!("折叠结果: content={:?} finish={:?} usage={:?}", message.content, finish_reason, usage);
+        eprintln!(
+            "折叠结果: content={:?} finish={:?} usage={:?}",
+            message.content, finish_reason, usage
+        );
     }
 
     /// 会话粘性请求头：真实 HTTP mock 网关，断言 coder **确实**发了 `X-Session-Id`。
@@ -1740,7 +1913,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(headers.contains_key("authorization"));
-            if body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if body
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 // 极简 SSE：一条正文增量 + finish_reason 首包收尾
                 let sse = concat!(
                     "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
@@ -1794,17 +1971,23 @@ mod tests {
 
         // ① 流式：带 session → 必须发出
         let cfg = base("sess-stream-1");
-        let mut rx = chat_stream(&client, &cfg, &messages, &[]).await.expect("建立流式请求");
+        let mut rx = chat_stream(&client, &cfg, &messages, &[])
+            .await
+            .expect("建立流式请求");
         while let Some(ev) = rx.recv().await {
             if ev.is_err() {
                 panic!("mock SSE 不应产生错误事件: {ev:?}");
             }
         }
         // ② 非流式：带 session → 必须发出
-        chat_full(&client, &cfg, &messages, &[]).await.expect("非流式请求");
+        chat_full(&client, &cfg, &messages, &[])
+            .await
+            .expect("非流式请求");
         // ③ 空 session（标题调用）→ 不得发出（保持与旧请求逐字节一致）
         let cfg_empty = base("");
-        chat_full(&client, &cfg_empty, &messages, &[]).await.expect("空 session 非流式请求");
+        chat_full(&client, &cfg_empty, &messages, &[])
+            .await
+            .expect("空 session 非流式请求");
 
         server.abort();
         let got = seen.sessions.lock().unwrap().clone();

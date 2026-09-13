@@ -142,7 +142,10 @@ pub enum PluginStatus {
     /// 正在连接（并发启动时短暂出现）
     Connecting,
     /// 已连接：持有 manifest 与工具定义
-    Connected { manifest: Manifest, tools: Vec<common::ToolDef> },
+    Connected {
+        manifest: Manifest,
+        tools: Vec<common::ToolDef>,
+    },
     /// 连接失败（记录原因；后续任务会重试）
     Failed { error: String },
 }
@@ -163,7 +166,8 @@ impl PluginManager {
             match std::fs::read_to_string(&path) {
                 Ok(text) => match serde_json::from_str::<PluginConfigFile>(&text) {
                     Ok(cfg) => {
-                        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        let mut seen: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
                         for config in cfg.plugins {
                             // 名称校验：空 / 含分隔符 → 跳过（否则工具名无法正确切分）
                             let name = config.name.trim().to_string();
@@ -192,7 +196,9 @@ impl PluginManager {
                             });
                         }
                     }
-                    Err(e) => tracing::error!(path = %path.display(), "解析 plugins.json 失败: {e}"),
+                    Err(e) => {
+                        tracing::error!(path = %path.display(), "解析 plugins.json 失败: {e}")
+                    }
                 },
                 Err(e) => tracing::error!(path = %path.display(), "读取 plugins.json 失败: {e}"),
             }
@@ -443,7 +449,9 @@ impl PluginManager {
                         tools.iter().map(|t| t.name.clone()).collect(),
                         !manifest.instructions.trim().is_empty(),
                     ),
-                    PluginStatus::Failed { error } => ("failed", Some(error.clone()), Vec::new(), false),
+                    PluginStatus::Failed { error } => {
+                        ("failed", Some(error.clone()), Vec::new(), false)
+                    }
                 };
                 serde_json::json!({
                     "name": p.config.name,
@@ -634,7 +642,9 @@ fn apply_context_headers(
         if key.is_empty() {
             continue;
         }
-        match reqwest::header::HeaderName::from_bytes(format!("{HEADER_VAR_PREFIX}{key}").as_bytes()) {
+        match reqwest::header::HeaderName::from_bytes(
+            format!("{HEADER_VAR_PREFIX}{key}").as_bytes(),
+        ) {
             Ok(_) => req = req.header(format!("{HEADER_VAR_PREFIX}{key}"), v),
             Err(_) => tracing::warn!(key = %key, "忽略非法变量名（无法作为请求头）"),
         }
@@ -669,8 +679,12 @@ async fn connect_plugin(
             truncate_chars(body.trim(), 300)
         ));
     }
-    let manifest: Manifest = serde_json::from_str(&body)
-        .map_err(|e| format!("解析 manifest 失败: {e}（响应前 300 字符: {}）", truncate_chars(&body, 300)))?;
+    let manifest: Manifest = serde_json::from_str(&body).map_err(|e| {
+        format!(
+            "解析 manifest 失败: {e}（响应前 300 字符: {}）",
+            truncate_chars(&body, 300)
+        )
+    })?;
     if manifest.tools.is_empty() {
         tracing::warn!(plugin = %cfg.name, "插件 manifest 工具清单为空");
     }
@@ -860,9 +874,18 @@ mod tests {
 
     #[test]
     fn 端点拼接_不产生双斜杠() {
-        assert_eq!(endpoint("http://127.0.0.1:1234", "manifest"), "http://127.0.0.1:1234/manifest");
-        assert_eq!(endpoint("http://127.0.0.1:1234/", "/manifest"), "http://127.0.0.1:1234/manifest");
-        assert_eq!(endpoint("http://h/p", "tools/x/invoke"), "http://h/p/tools/x/invoke");
+        assert_eq!(
+            endpoint("http://127.0.0.1:1234", "manifest"),
+            "http://127.0.0.1:1234/manifest"
+        );
+        assert_eq!(
+            endpoint("http://127.0.0.1:1234/", "/manifest"),
+            "http://127.0.0.1:1234/manifest"
+        );
+        assert_eq!(
+            endpoint("http://h/p", "tools/x/invoke"),
+            "http://h/p/tools/x/invoke"
+        );
     }
 
     #[test]
@@ -884,7 +907,10 @@ mod tests {
         }"#;
         let cfg: PluginConfigFile = serde_json::from_str(text).expect("解析 plugins.json");
         assert_eq!(cfg.plugins.len(), 2);
-        assert_eq!(cfg.plugins[0].vars.get("token").map(String::as_str), Some("ghp_x"));
+        assert_eq!(
+            cfg.plugins[0].vars.get("token").map(String::as_str),
+            Some("ghp_x")
+        );
         assert!(cfg.plugins[0].enabled, "enabled 缺省为 true");
         assert!(!cfg.plugins[1].enabled);
         // 序列化不泄漏 vars 之外的字段，且空 vars 不写出
@@ -984,11 +1010,18 @@ mod tests {
         mgr.connect_eager().await;
 
         let st = mgr.status().await;
-        assert_eq!(st[0]["status"], serde_json::json!("connected"), "应连接成功: {st:?}");
+        assert_eq!(
+            st[0]["status"],
+            serde_json::json!("connected"),
+            "应连接成功: {st:?}"
+        );
         assert_eq!(st[0]["tools"], serde_json::json!(["mock__echo"]));
         // 状态不泄漏 vars 值（只有键名）
         let dumped = serde_json::to_string(&st).unwrap();
-        assert!(!dumped.contains("secret-tok"), "状态不得泄漏变量值: {dumped}");
+        assert!(
+            !dumped.contains("secret-tok"),
+            "状态不得泄漏变量值: {dumped}"
+        );
         assert_eq!(st[0]["vars_keys"], serde_json::json!(["token"]));
 
         // 指令片段可用于 system prompt
@@ -1009,13 +1042,22 @@ mod tests {
             .expect("已连接插件应返回结果");
         assert_eq!(r["ok"], serde_json::json!(true), "{r}");
         let out = r["output"].as_str().unwrap();
-        assert!(out.contains("session=sess-123"), "coder 必须主动发会话 id: {out}");
+        assert!(
+            out.contains("session=sess-123"),
+            "coder 必须主动发会话 id: {out}"
+        );
         assert!(
             out.contains("cwd=D:/MyFiles/workspace/rust/coder"),
             "coder 必须主动发工作目录: {out}"
         );
-        assert!(out.contains("token=secret-tok"), "变量必须以 X-Coder-Var-token 发送: {out}");
-        assert!(out.contains("args={\"x\":\"hi\"}"), "body 应原样是业务参数: {out}");
+        assert!(
+            out.contains("token=secret-tok"),
+            "变量必须以 X-Coder-Var-token 发送: {out}"
+        );
+        assert!(
+            out.contains("args={\"x\":\"hi\"}"),
+            "body 应原样是业务参数: {out}"
+        );
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1044,9 +1086,16 @@ mod tests {
             enabled: true,
         };
         cfg.enabled = true;
-        let e = invoke_tool(&reqwest::Client::new(), &cfg, "t", &serde_json::json!({}), "s", "c")
-            .await
-            .expect_err("非 2xx 应返回 Err");
+        let e = invoke_tool(
+            &reqwest::Client::new(),
+            &cfg,
+            "t",
+            &serde_json::json!({}),
+            "s",
+            "c",
+        )
+        .await
+        .expect_err("非 2xx 应返回 Err");
         assert!(e.contains("500"), "错误应含状态码: {e}");
         assert!(e.contains("boom"), "错误应含响应正文: {e}");
         handle.abort();
@@ -1067,7 +1116,9 @@ mod tests {
         let dir = tmp_dir("upsert-add");
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
         assert!(mgr.status().await.is_empty());
-        mgr.upsert(cfg("demo", "http://127.0.0.1:9"), None).await.unwrap();
+        mgr.upsert(cfg("demo", "http://127.0.0.1:9"), None)
+            .await
+            .unwrap();
         let st = mgr.status().await;
         assert_eq!(st.len(), 1);
         assert_eq!(st[0]["name"], serde_json::json!("demo"));
@@ -1084,8 +1135,13 @@ mod tests {
     async fn 重名新增被拒绝() {
         let dir = tmp_dir("upsert-dup");
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
-        mgr.upsert(cfg("a", "http://127.0.0.1:9"), None).await.unwrap();
-        let e = mgr.upsert(cfg("a", "http://127.0.0.1:10"), None).await.unwrap_err();
+        mgr.upsert(cfg("a", "http://127.0.0.1:9"), None)
+            .await
+            .unwrap();
+        let e = mgr
+            .upsert(cfg("a", "http://127.0.0.1:10"), None)
+            .await
+            .unwrap_err();
         assert!(e.contains("已存在"), "应报名重复: {e}");
         assert_eq!(mgr.status().await.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1096,7 +1152,9 @@ mod tests {
     async fn 编辑插件改url与vars并写回() {
         let dir = tmp_dir("upsert-edit");
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
-        mgr.upsert(cfg("gh", "http://127.0.0.1:1"), None).await.unwrap();
+        mgr.upsert(cfg("gh", "http://127.0.0.1:1"), None)
+            .await
+            .unwrap();
         let mut edited = cfg("gh", "http://127.0.0.1:2");
         edited.vars.insert("token".into(), "tok-1".into());
         edited.enabled = false; // 禁用避免触网，专注验证配置落盘
@@ -1109,7 +1167,10 @@ mod tests {
         // 文件已更新（含新 url，且未泄漏变量值）
         let text = std::fs::read_to_string(dir.join("plugins.json")).unwrap();
         assert!(text.contains("127.0.0.1:2"));
-        assert!(text.contains("tok-1"), "vars 值应写入文件（仅状态 API 不回显）");
+        assert!(
+            text.contains("tok-1"),
+            "vars 值应写入文件（仅状态 API 不回显）"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
