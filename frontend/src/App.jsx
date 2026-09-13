@@ -664,6 +664,7 @@ function PluginCard({ s, busy, onReconnect, onStop, onToggle, onEdit, onDelete }
   const connected = s.status === 'connected'
   const tools = Array.isArray(s.tools) ? s.tools : []
   const varsKeys = Array.isArray(s.vars_keys) ? s.vars_keys : []
+  const vars = Array.isArray(s.vars) ? s.vars : []
   const statusText = { connected: '已连接', connecting: '连接中', failed: '失败', idle: '未连接' }[s.status] || s.status
   return (
     <div className={`mcp-card ${connected ? 'ok' : ''} ${s.status === 'failed' ? 'bad' : ''}`}>
@@ -684,8 +685,8 @@ function PluginCard({ s, busy, onReconnect, onStop, onToggle, onEdit, onDelete }
             : '0 个工具')
           : (s.enabled === false ? '已禁用' : '未连接，无工具')}
         {varsKeys.length > 0 && (
-          <span className="mcp-tools-names" title="已配置变量（值不展示）：随每次请求以 X-Coder-Var-<key> 发送">
-            变量：<code>{varsKeys.join(', ')}</code>
+          <span className="mcp-tools-names plugin-vars-summary" title="变量值不会回显；编辑插件可查看插件声明的变量名称">
+            {vars.length > 0 ? <>变量：<code>{vars.map((v) => v.label || v.name).join(' · ')}</code></> : varsKeys.length > 0 ? <>变量：<code>{varsKeys.join(', ')}</code></> : '未声明变量'}
           </span>
         )}
         {connected && s.has_instructions && (
@@ -721,78 +722,149 @@ function PluginCard({ s, busy, onReconnect, onStop, onToggle, onEdit, onDelete }
 /// 留空即不修改该键（提交时剔除空值行）；要清除某键则点行尾「×」。
 function PluginEditor({ init, busy, onSave, onCancel }) {
   const isEdit = !!init?.originalName
+  const declared = Array.isArray(init?.vars) ? init.vars : []
+  const legacyKeys = Array.isArray(init?.varsKeys) ? init.varsKeys : []
+  const hasSchema = declared.length > 0
   const [name, setName] = useState(init?.name || '')
   const [url, setUrl] = useState(init?.url || '')
   const [enabled, setEnabled] = useState(init?.enabled !== false)
+  const [showSecrets, setShowSecrets] = useState({})
   const [vars, setVars] = useState(() => {
-    const keys = Array.isArray(init?.varsKeys) ? init.varsKeys : []
-    return keys.length ? keys.map((k) => ({ k, v: '' })) : []
+    const rows = declared.map((v) => ({
+      k: v.name || '',
+      v: v.value || v.default || '',
+      label: v.label || v.name || '',
+      secret: !!v.secret,
+      required: !!v.required,
+      declared: true,
+    }))
+    if (rows.length) return rows
+    return legacyKeys.map((k) => ({ k, v: '', label: k, secret: true, required: false, declared: false }))
   })
+  const [customVars, setCustomVars] = useState([])
+  const [removedVars, setRemovedVars] = useState([])
+  const [showAdvanced, setShowAdvanced] = useState(!hasSchema && legacyKeys.length === 0)
+
   const updVar = (i, patch) => setVars((vs) => vs.map((x, j) => (j === i ? { ...x, ...patch } : x)))
+  const configuredNames = new Set(vars.map((v) => (v.k || '').trim()).filter(Boolean))
   function submit() {
-    // 空键名行忽略；同键名后写覆盖（对象去重）
     const varsMap = {}
-    for (const { k, v } of vars) {
-      const key = (k || '').trim()
+    for (const row of [...vars, ...customVars]) {
+      const key = (row.k || '').trim()
       if (!key) continue
-      if (v === '') continue   // 值留空 → 不修改该键
-      varsMap[key] = v
+      if (row.required && !String(row.v || '').trim()) {
+        window.alert(`变量「${row.label || key}」为必填项`)
+        return
+      }
+      if (row.v !== '') varsMap[key] = row.v
     }
     onSave({
       name: name.trim(),
       url: url.trim(),
       enabled,
       vars: varsMap,
-      originalName: init?.originalName || null,
+      // 后端契约字段为 snake_case（original_name / remove_vars）：
+      // 曾发 camelCase originalName 被 serde 忽略 → 编辑保存误判为新增同名插件 → 400。
+      original_name: init?.originalName || null,
+      remove_vars: removedVars,
     })
   }
   return (
-    <div className="model-card active" style={{ marginBottom: 10 }}>
-      <div className="model-head" style={{ cursor: 'default' }}>
-        <span className="mh-name">{isEdit ? `编辑插件：${init.name}` : '新增插件'}</span>
-        <span className="mh-model">写入 %APPDATA%\coder\plugins.json</span>
+    <div className="plugin-editor">
+      <div className="plugin-editor-head">
+        <div>
+          <div className="plugin-editor-title">{isEdit ? `编辑插件：${init.name}` : '添加工具插件'}</div>
+          <div className="plugin-editor-sub">填写连接信息；变量名称由插件 manifest 自动提供，避免猜错键名。</div>
+        </div>
+        <span className="plugin-editor-badge">只读工具</span>
       </div>
-      <div className="model-body">
-        <div className="mf-group">
-          <div className="mf-title">基本</div>
-          <label>插件名（工具名前缀 &lt;name&gt;__&lt;tool&gt;，不可含 __）
-            <input value={name} placeholder="如 github"
-              onChange={(e) => setName(e.target.value)} />
+      <div className="plugin-editor-body">
+        <div className="plugin-basic-grid">
+          <label><span>插件名 <b>*</b></span>
+            <input value={name} placeholder="如 github" onChange={(e) => setName(e.target.value)} />
+            <small>工具名前缀：{name.trim() || 'plugin'}__tool</small>
           </label>
-          <label>插件地址（Base URL，无尾斜杠）
-            <input value={url} placeholder="http://127.0.0.1:1234"
-              onChange={(e) => setUrl(e.target.value)} />
-          </label>
-          <label className="chk" style={{ marginTop: 6 }} title="禁用的插件不连接也不暴露工具">
-            <input type="checkbox" checked={enabled}
-              onChange={(e) => setEnabled(e.target.checked)} /> 启用
+          <label><span>插件地址 <b>*</b></span>
+            <input value={url} placeholder="http://127.0.0.1:1234" onChange={(e) => setUrl(e.target.value)} />
+            <small>coder 会访问此地址的 /manifest</small>
           </label>
         </div>
-        <div className="mf-group">
-          <div className="mf-title">变量（以 X-Coder-Var-&lt;key&gt; 随每次请求发送；值不回显，留空表示不修改）</div>
-          {vars.map((row, i) => (
-            <div key={i} className="model-row" style={{ gap: 6, marginBottom: 6 }}>
-              <input className="model-name" value={row.k} placeholder="key，如 token"
-                onChange={(e) => updVar(i, { k: e.target.value })} />
-              <input type="password" value={row.v}
-                placeholder={isEdit && row.k ? '（已配置，留空不修改）' : 'value'}
-                onChange={(e) => updVar(i, { v: e.target.value })} />
-              <button className="btn small danger" title="移除该变量"
-                onClick={() => setVars((vs) => vs.filter((_, j) => j !== i))}>×</button>
+        <label className="plugin-enabled-row">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+          <span><b>启用插件</b><small>保存后立即连接并加载工具</small></span>
+        </label>
+
+        <div className="plugin-vars-section">
+          <div className="plugin-vars-head">
+            <div>
+              <div className="plugin-section-title">插件变量</div>
+              <div className="plugin-section-help">值由 coder 注入每次工具调用的 JSON body，不再依赖自定义请求头。</div>
             </div>
-          ))}
-          <button className="btn small" onClick={() => setVars((vs) => [...vs, { k: '', v: '' }])}>＋ 添加变量</button>
+            {hasSchema && <span className="plugin-schema-badge">manifest 已声明 {declared.length} 项</span>}
+          </div>
+          {hasSchema ? (
+            <div className="plugin-vars-list">
+              {vars.map((row, i) => {
+                const visible = !!showSecrets[row.k]
+                return (
+                  <div key={row.k || i} className={`plugin-var-row ${row.required ? 'required' : ''}`}>
+                    <div className="plugin-var-label">
+                      <code>{row.k}</code>
+                      <span>{row.label || row.k}</span>
+                      {row.required && <em>必填</em>}
+                    </div>
+                    <div className="plugin-var-input-wrap">
+                      <input
+                        type={row.secret && !visible ? 'password' : 'text'}
+                        value={row.v}
+                        placeholder={row.default ? `默认：${row.default}` : (row.secret ? '输入后加密显示' : '输入值')}
+                        onChange={(e) => updVar(i, { v: e.target.value })}
+                      />
+                      {row.secret && <button type="button" className="var-eye" title={visible ? '隐藏值' : '显示值'}
+                        onClick={() => setShowSecrets((x) => ({ ...x, [row.k]: !visible }))}>{visible ? '隐藏' : '显示'}</button>}
+                      {row.v && <button type="button" className="var-clear" title="清除值" onClick={() => { setRemovedVars((xs) => xs.includes(row.k) ? xs : [...xs, row.k]); updVar(i, { v: '' }) }}>×</button>}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="plugin-legacy-vars">
+              <div className="plugin-legacy-tip">该插件尚未声明变量。你仍可以添加自定义变量；连接后如果插件提供 manifest 声明，会自动显示更清晰的表单。</div>
+              {vars.map((row, i) => (
+                <div key={i} className="plugin-var-row">
+                  <div className="plugin-var-key"><input value={row.k} placeholder="变量名，如 token" onChange={(e) => updVar(i, { k: e.target.value })} /></div>
+                  <div className="plugin-var-input-wrap"><input type="password" value={row.v} placeholder="变量值" onChange={(e) => updVar(i, { v: e.target.value })} />{row.v && <button type="button" className="var-clear" onClick={() => { setRemovedVars((xs) => xs.includes(row.k) ? xs : [...xs, row.k]); updVar(i, { v: '' }) }}>×</button>}</div>
+                  <button type="button" className="btn small danger" title="移除变量" onClick={() => { setRemovedVars((xs) => row.k && !xs.includes(row.k) ? [...xs, row.k] : xs); setVars((vs) => vs.filter((_, j) => j !== i)) }}>删除</button>
+                </div>
+              ))}
+              <button type="button" className="btn small" onClick={() => setVars((vs) => [...vs, { k: '', v: '', secret: true, required: false }])}>＋ 添加变量</button>
+            </div>
+          )}
+          {hasSchema && <button type="button" className="plugin-advanced-toggle" onClick={() => setShowAdvanced((v) => !v)}>{showAdvanced ? '收起' : '展开'}高级变量选项</button>}
+          {hasSchema && showAdvanced && (
+            <div className="plugin-advanced-vars">
+              {customVars.map((row, i) => (
+                <div key={i} className="plugin-var-row">
+                  <div className="plugin-var-key"><input value={row.k} placeholder="自定义变量名" onChange={(e) => setCustomVars((xs) => xs.map((x, j) => j === i ? { ...x, k: e.target.value } : x))} /></div>
+                  <div className="plugin-var-input-wrap"><input type="password" value={row.v} placeholder="变量值" onChange={(e) => setCustomVars((xs) => xs.map((x, j) => j === i ? { ...x, v: e.target.value } : x))} /></div>
+                  <button type="button" className="btn small danger" onClick={() => setCustomVars((xs) => xs.filter((_, j) => j !== i))}>删除</button>
+                </div>
+              ))}
+              <button type="button" className="btn small" onClick={() => setCustomVars((xs) => [...xs, { k: '', v: '' }])}>＋ 添加自定义变量</button>
+            </div>
+          )}
         </div>
-        <div className="model-row model-foot">
+        <div className="plugin-editor-foot">
+          <span className="plugin-save-hint">变量值只写入本机 plugins.json，不会出现在状态 API 或日志。</span>
           <span className="spacer" />
           <button className="btn small" disabled={busy} onClick={onCancel}>取消</button>
-          <button className="btn small primary" disabled={busy || !name.trim() || !url.trim()} onClick={submit}>保存</button>
+          <button className="btn small primary" disabled={busy || !name.trim() || !url.trim()} onClick={submit}>保存并连接</button>
         </div>
       </div>
     </div>
   )
 }
-
 /// 压缩检查点卡片：展示 role="summary" 的上下文压缩结果（默认折叠，点击展开摘要正文）。
 /// content 可能是检查点纯文本（<compacted-summary>…</compacted-summary>）或旧版 JSON。
 function SummaryCard({ msg }) {
@@ -1365,7 +1437,7 @@ export default function App() {
   // 新增/编辑插件（写回 plugins.json）：editor 为 null 时不显示表单。
   // 保存成功用后端返回的 servers 刷新列表，并重拉工具列表。
   async function savePlugin(cfg) {
-    setPluginBusy(cfg.originalName || cfg.name)
+    setPluginBusy(cfg.original_name || cfg.name)
     try {
       const r = await pluginUpsert(cfg)
       setPluginServers(r.servers || [])
@@ -2728,7 +2800,7 @@ export default function App() {
               <span>工具插件</span>
               <span className="spacer" />
               <button className="btn small"
-                onClick={() => setPluginEditor({ name: '', url: '', enabled: true, varsKeys: [] })}>＋ 添加插件</button>
+                onClick={() => setPluginEditor({ name: '', url: '', enabled: true, varsKeys: [], vars: [] })}>＋ 添加插件</button>
               <button className="btn small" onClick={refreshPlugins} title="重新读取连接状态">刷新</button>
             </div>
             <div className="mcp-list">
@@ -2748,7 +2820,7 @@ export default function App() {
                   onReconnect={() => pluginOp(s.name, 'reconnect')}
                   onStop={() => pluginOp(s.name, 'stop')}
                   onToggle={(en) => togglePluginEnabled(s.name, en)}
-                  onEdit={() => setPluginEditor({ originalName: s.name, name: s.name, url: s.url, enabled: s.enabled !== false, varsKeys: s.vars_keys || [] })}
+                  onEdit={() => setPluginEditor({ originalName: s.name, name: s.name, url: s.url, enabled: s.enabled !== false, varsKeys: s.vars_keys || [], vars: s.vars || [] })}
                   onDelete={() => deletePlugin(s)} />
               ))}
             </div>

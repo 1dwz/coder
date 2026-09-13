@@ -937,3 +937,45 @@ button.pk-foot:hover { color: var(--accent); }
 .tool-section-head .badge { margin-left: auto; }
 .tool-section-body { padding: 10px 10px 2px; }
 .tool-section.open > .tool-section-body > .tool-card:last-child { margin-bottom: 8px; }
+
+
+/* 插件编辑器：声明驱动变量表单。变量名与说明分栏展示，避免 key 被输入框宽度吞掉。 */
+.plugin-editor { border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: 14px; background: linear-gradient(145deg, color-mix(in srgb, var(--panel-2) 92%, var(--accent)), var(--panel-2)); margin-bottom: 12px; overflow: hidden; }
+.plugin-editor-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 15px 16px 13px; border-bottom: 1px solid var(--border-soft); }
+.plugin-editor-title { font-size: 15px; font-weight: 700; color: var(--text); }
+.plugin-editor-sub, .plugin-section-help, .plugin-save-hint, .plugin-var-label span, .plugin-basic-grid small, .plugin-enabled-row small { display: block; color: var(--text-faint); font-size: 11px; line-height: 1.45; margin-top: 4px; }
+.plugin-editor-badge, .plugin-schema-badge { border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 999px; padding: 3px 8px; font-size: 10px; white-space: nowrap; }
+.plugin-editor-body { padding: 15px 16px 13px; }
+.plugin-basic-grid { display: grid; grid-template-columns: 1fr 1.4fr; gap: 12px; }
+.plugin-basic-grid label { display: block; color: var(--text-dim); font-size: 12px; font-weight: 600; }
+.plugin-basic-grid label > span { display: block; }
+.plugin-basic-grid b, .plugin-var-row.required em { color: var(--danger, #ff6b6b); font-style: normal; }
+.plugin-basic-grid input, .plugin-var-key input, .plugin-var-input-wrap input { width: 100%; box-sizing: border-box; background: var(--panel); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 13px; outline: none; }
+.plugin-basic-grid input { margin-top: 6px; }
+.plugin-basic-grid input:focus, .plugin-var-input-wrap input:focus, .plugin-var-key input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent); }
+.plugin-enabled-row { display: flex; align-items: flex-start; gap: 9px; margin: 15px 0 2px; color: var(--text); font-size: 12px; cursor: pointer; }
+.plugin-enabled-row input { margin-top: 2px; accent-color: var(--accent); }
+.plugin-vars-section { margin-top: 17px; border-top: 1px solid var(--border-soft); padding-top: 14px; }
+.plugin-vars-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.plugin-section-title { font-size: 13px; font-weight: 700; color: var(--text); }
+.plugin-vars-list, .plugin-legacy-vars, .plugin-advanced-vars { display: flex; flex-direction: column; gap: 8px; }
+.plugin-var-row { display: grid; grid-template-columns: minmax(145px, .8fr) minmax(180px, 1.6fr) auto; align-items: center; gap: 9px; padding: 9px 10px; border: 1px solid var(--border-soft); border-radius: 9px; background: color-mix(in srgb, var(--panel) 64%, transparent); }
+.plugin-vars-list .plugin-var-row { grid-template-columns: minmax(145px, .8fr) minmax(180px, 1.8fr); }
+.plugin-var-label { min-width: 0; }
+.plugin-var-label code { color: var(--accent); font-size: 12px; font-weight: 700; }
+.plugin-var-label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-var-label em { display: inline-block; margin-left: 6px; font-size: 10px; }
+.plugin-var-input-wrap { position: relative; min-width: 0; display: flex; align-items: center; }
+.plugin-var-input-wrap input { padding-right: 54px; }
+.plugin-vars-list .plugin-var-input-wrap input { padding-right: 96px; }
+.var-eye, .var-clear { position: absolute; border: 0; background: none; color: var(--text-faint); cursor: pointer; font-size: 11px; }
+.var-eye { right: 27px; }
+.var-clear { right: 7px; font-size: 18px; line-height: 1; }
+.var-eye:hover, .var-clear:hover { color: var(--text); }
+.plugin-var-key { min-width: 0; }
+.plugin-advanced-toggle { margin-top: 10px; border: 0; background: none; color: var(--text-faint); cursor: pointer; font-size: 11px; padding: 0; }
+.plugin-advanced-toggle:hover { color: var(--accent); }
+.plugin-advanced-vars { margin-top: 8px; padding-top: 9px; border-top: 1px dashed var(--border-soft); }
+.plugin-legacy-tip { padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--text-dim); font-size: 11px; line-height: 1.5; }
+.plugin-editor-foot { display: flex; align-items: center; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
+@media (max-width: 680px) { .plugin-basic-grid { grid-template-columns: 1fr; } .plugin-var-row, .plugin-vars-list .plugin-var-row { grid-template-columns: 1fr; } .plugin-vars-head, .plugin-editor-foot { align-items: flex-start; flex-wrap: wrap; } .plugin-save-hint { width: 100%; } }

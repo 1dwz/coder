@@ -759,7 +759,7 @@ async fn plugin_upsert(
     };
     match state
         .plugins
-        .upsert(config, req.original_name.as_deref())
+        .upsert_with_remove_vars(config, req.original_name.as_deref(), &req.remove_vars)
         .await
     {
         Ok(()) => Json(serde_json::json!({
@@ -786,8 +786,14 @@ struct PluginUpsertReq {
     #[serde(default = "plugin_default_enabled")]
     enabled: bool,
     /// 编辑既有插件时传旧名（允许改名）；新增时不传。
-    #[serde(default)]
+    /// `alias = "originalName"` 兼容旧前端发的 camelCase（serde 默认忽略未知字段，
+    /// 只认 snake_case 时编辑保存会被误判为新增同名插件 → 400「插件名已存在」）。
+    #[serde(default, alias = "originalName")]
     original_name: Option<String>,
+    /// 编辑时从已有配置中明确删除的变量键（值留空不会删除）。
+    /// `alias = "removeVars"` 对称兼容 camelCase 调用方。
+    #[serde(default, alias = "removeVars")]
+    remove_vars: Vec<String>,
 }
 
 fn plugin_default_enabled() -> bool {
@@ -1289,5 +1295,40 @@ mod tests {
                     .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
             assert_eq!(q.include_superseded, want, "qs={qs:?}");
         }
+    }
+
+    /// 回归护栏：插件保存契约必须同时接受后端 snake_case 与旧前端 camelCase 的
+    /// original_name / remove_vars。曾因只认 snake_case、serde 静默丢弃 originalName，
+    /// 导致编辑保存被误判为新增同名插件而 400「插件名已存在」。
+    #[test]
+    fn plugin_upsert_req_接受snake与camel两种字段名() {
+        let snake: PluginUpsertReq = serde_json::from_value(serde_json::json!({
+            "name": "github",
+            "url": "http://127.0.0.1:1",
+            "original_name": "gh",
+            "remove_vars": ["token"],
+        }))
+        .expect("snake_case 应可解析");
+        assert_eq!(snake.original_name.as_deref(), Some("gh"));
+        assert_eq!(snake.remove_vars, vec!["token"]);
+
+        let camel: PluginUpsertReq = serde_json::from_value(serde_json::json!({
+            "name": "github",
+            "url": "http://127.0.0.1:1",
+            "originalName": "gh",
+            "removeVars": ["token"],
+        }))
+        .expect("camelCase 应可解析（alias 兼容旧前端）");
+        assert_eq!(camel.original_name.as_deref(), Some("gh"));
+        assert_eq!(camel.remove_vars, vec!["token"]);
+
+        // 新增（两者均缺省）→ original_name 为 None，不会被误判为编辑
+        let fresh: PluginUpsertReq = serde_json::from_value(serde_json::json!({
+            "name": "github",
+            "url": "http://127.0.0.1:1",
+        }))
+        .expect("缺省字段应可解析");
+        assert_eq!(fresh.original_name, None);
+        assert!(fresh.remove_vars.is_empty());
     }
 }

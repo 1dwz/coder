@@ -69,7 +69,7 @@ export const pluginAction = (name, action) =>
 // 注意：插件的 enabled 会写回 plugins.json（持久化）
 export const pluginSetEnabled = (name, enabled) =>
   api(`/api/plugins/servers/${encodeURIComponent(name)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled }) })
-// 新增/编辑插件（写回 plugins.json）：originalName 存在则为编辑（允许改名），否则新增。
+// 新增/编辑插件（写回 plugins.json）：original_name 存在则为编辑（允许改名），否则新增。
 // 返回 { ok, servers }
 export const pluginUpsert = (cfg) =>
   api('/api/plugins/servers', { method: 'POST', body: JSON.stringify(cfg) })

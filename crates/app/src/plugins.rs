@@ -10,20 +10,27 @@
 //!                  "vars": { "token": "ghp_xxx" } } ] }
 //! ```
 //! 每个插件字段：`name`（工具名前缀，必填）、`url`（插件根地址，必填）、
-//! `vars`（可选；通用键值 → 请求头 `X-Coder-Var-<key>`，如 `token` → `X-Coder-Var-token`）、
+//! `vars`（可选；变量键值，如认证 token。**随每次请求经 body 信封 `_coder.vars` 主动注入**）、
 //! `enabled`（默认 true）。
 //!
 //! 协议（插件必须实现）：
-//! - `GET  <url>/manifest` → 插件身份 + 系统指令片段 + 工具清单：
+//! - `GET  <url>/manifest` → 插件身份 + 系统指令片段 + 工具清单 + **变量声明**（`vars` 数组，每项
+//!   `{ name, label?, secret?, required?, default? }`——声明插件支持的变量，供设置页渲染表单）：
+//!   `{ "name": "..." , "version": "..." , "instructions": "..." ,
+//!      "vars": [ { "name": "token" , "label": "GitHub Token" , "secret": true } ],
+//!      "tools": [ { "name": "..." , "description": "..." , "parameters": {JSON Schema} } ] }`
 //!   `{ "name": "...", "version": "...", "instructions": "...",
 //!      "tools": [ { "name": "...", "description": "...", "parameters": {JSON Schema} } ] }`
-//! - `POST <url>/tools/<tool>/invoke` → body 即工具参数对象；`200` + 响应体（纯文本，或
-//!   `{"content":"..."}`）为工具结果；非 2xx 时响应体作为错误消息回给模型。
+//! - `POST <url>/tools/<tool>/invoke` → body 即工具参数对象（**含 coder 主动注入的
+//!   `_coder` 信封**，见下）；`200` + 响应体（纯文本，或 `{"content":"..."}`）为工具结果；
+//!   非 2xx 时响应体作为错误消息回给模型。
 //!
-//! **coder 主动发送的上下文**（每次请求都带，模型不构造这两个参数）：
-//! - `X-Coder-Session-Id`：当前会话 id
-//! - `X-Coder-Cwd`：会话工作目录（原样，Windows 下为反斜杠路径）
-//! - `X-Coder-Var-<key>`：配置中的变量（如认证 token）
+//! **coder 主动发送的上下文**（每次请求都带；模型不构造这些字段，由 coder 在发送前注入）：
+//! - body 信封：`{ "_coder": { "session_id": "...", "cwd": "...", "vars": {...} },
+//!     ...业务参数 }`——`vars` 为配置中的全部变量（如 `token`）。**同时向后兼容地
+//!     继续发送请求头** `X-Coder-Session-Id` / `X-Coder-Cwd`（旧插件仍可读取会话上下文，
+//!     变量请求头已移除）。注意 `_coder` 与 `vars` 二者均**不进 args**：`vars` 会被合并进
+//!     业务参数顶层（模型可见并可直接使用，如 `token` 参数），`_coder` 仅作为机器可读信封。
 //!
 //! 容错：任一插件连接失败只把该插件标记为 Failed（记录原因），不阻塞 coder 启动，
 //! 也不影响其它插件与内置工具；每次任务开始（`ensure_all_connected`）会对未连接的插件重试。
@@ -49,8 +56,6 @@ const MAX_RESULT_CHARS: usize = 100_000;
 /// 会话上下文请求头名（每次请求都发；由 coder 主动注入，模型不构造）。
 const HEADER_SESSION_ID: &str = "X-Coder-Session-Id";
 const HEADER_CWD: &str = "X-Coder-Cwd";
-/// 变量请求头前缀：配置 `vars` 里的 `key` → `X-Coder-Var-<key>`。
-const HEADER_VAR_PREFIX: &str = "X-Coder-Var-";
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -71,7 +76,7 @@ pub struct PluginConfig {
     pub name: String,
     /// 插件根地址（如 `http://127.0.0.1:1234`，不带头斜杠亦可）
     pub url: String,
-    /// 变量（如认证 token）：`key` → 请求头 `X-Coder-Var-<key>`。**不进日志**。
+    /// 变量（如认证 token）：随每次请求经 body 信封 `_coder.vars` 注入，**不进日志**。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub vars: HashMap<String, String>,
     /// 是否启用（默认 true；false 的插件不连接也不暴露工具）
@@ -103,6 +108,9 @@ pub struct Manifest {
     /// 与每个工具的 `description`（描述「做什么」）分开。
     #[serde(default)]
     pub instructions: String,
+    /// **插件声明的变量列表**（供设置页渲染变量表单；缺省 = 旧插件，回退自由键值行）。
+    #[serde(default)]
+    pub vars: Vec<ManifestVar>,
     #[serde(default)]
     pub tools: Vec<ManifestTool>,
 }
@@ -116,6 +124,28 @@ pub struct ManifestTool {
     /// JSON Schema 参数定义（OpenAI function-calling 格式）
     #[serde(default = "default_parameters")]
     pub parameters: serde_json::Value,
+}
+
+/// manifest 声明的**变量定义**（供设置页渲染「插件变量」表单）。
+///
+/// 对应配置 `vars` 中的键；`secret` 提示 UI 用掩码输入（值仍以明文持久化于 plugins.json）。
+/// 兼容旧插件：该字段缺失时设置页回退为自由键值行。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ManifestVar {
+    /// 变量名（= 配置 `vars` 的键，也是 body 信封 `_coder.vars` 与业务参数顶层的键）
+    pub name: String,
+    /// 展示名（缺省回退为 `name` 本身）
+    #[serde(default)]
+    pub label: String,
+    /// 是否敏感（如 token）：UI 用密码框；缺省 false
+    #[serde(default)]
+    pub secret: bool,
+    /// 是否必填：保存时缺失则提醒；缺省 false
+    #[serde(default)]
+    pub required: bool,
+    /// 默认值（首次表单预填）；缺省空串
+    #[serde(default)]
+    pub default: String,
 }
 
 fn default_parameters() -> serde_json::Value {
@@ -373,7 +403,7 @@ impl PluginManager {
     /// - 插件已配置但当前未连接 → `Some({ok:false, error:"未连接"})`；
     /// - 插件已连接 → 转发调用（带会话上下文头），超时/失败返回结构化结果。
     ///
-    /// `session_id` / `cwd` 由 coder 主动经请求头发送，**不进 args**（模型不构造这两个参数）。
+    /// `session_id` / `cwd` 由 coder 主动经请求头与 `_coder` body 信封发送，**不进 args**（模型不构造这两个参数）。
     pub async fn call_by_full_name(
         &self,
         full_name: &str,
@@ -444,23 +474,25 @@ impl PluginManager {
         guard
             .iter()
             .map(|p| {
-                let (status, error, tools, instructions) = match &p.status {
-                    PluginStatus::Idle => ("idle", None, Vec::new(), false),
-                    PluginStatus::Connecting => ("connecting", None, Vec::new(), false),
+                let (status, error, tools, instructions, vars) = match &p.status {
+                    PluginStatus::Idle => ("idle", None, Vec::new(), false, Vec::new()),
+                    PluginStatus::Connecting => ("connecting", None, Vec::new(), false, Vec::new()),
                     PluginStatus::Connected { manifest, tools } => (
                         "connected",
                         None,
                         tools.iter().map(|t| t.name.clone()).collect(),
                         !manifest.instructions.trim().is_empty(),
+                        manifest.vars.clone(),
                     ),
                     PluginStatus::Failed { error } => {
-                        ("failed", Some(error.clone()), Vec::new(), false)
+                        ("failed", Some(error.clone()), Vec::new(), false, Vec::new())
                     }
                 };
                 serde_json::json!({
                     "name": p.config.name,
                     "url": p.config.url,
                     "vars_keys": p.config.vars.keys().collect::<Vec<_>>(),
+                    "vars": vars,
                     "enabled": p.config.enabled,
                     "status": status,
                     "error": error,
@@ -520,10 +552,11 @@ impl PluginManager {
     /// `None` 表示**新增**（名字已存在则报错，避免静默覆盖）。
     /// 校验：`name` 非空且不含分隔符 `__`；`url` 非空（trim 后）。
     /// 写入后：新增/改名 → 断开旧名（若有）并以新配置连接；仅改 url/vars → 重连以拉取新 manifest。
-    pub async fn upsert(
+    pub async fn upsert_with_remove_vars(
         &self,
         config: PluginConfig,
         original_name: Option<&str>,
+        remove_vars: &[String],
     ) -> Result<(), String> {
         let name = config.name.trim().to_string();
         if name.is_empty() {
@@ -537,6 +570,9 @@ impl PluginManager {
         }
         let mut new_config = config;
         new_config.name = name.clone();
+        for key in remove_vars {
+            new_config.vars.remove(key);
+        }
 
         let old_name = {
             let mut guard = self.plugins.write().await;
@@ -549,6 +585,13 @@ impl PluginManager {
                     let Some(p) = guard.iter_mut().find(|p| p.config.name == orig) else {
                         return Err(format!("未找到插件 `{orig}`"));
                     };
+                    // UI 不回显 secret 值：编辑时只用提交的非空值覆盖，保留未填写的已有变量。
+                    let mut merged = p.config.vars.clone();
+                    merged.extend(new_config.vars.clone());
+                    for key in remove_vars {
+                        merged.remove(key);
+                    }
+                    new_config.vars = merged;
                     p.config = new_config.clone();
                     p.status = PluginStatus::Idle; // 配置已变，置 Idle 待重连
                     orig.to_string()
@@ -626,12 +669,12 @@ fn endpoint(base: &str, path: &str) -> String {
     )
 }
 
-/// 为请求附加 coder 主动发送的上下文头：会话 id、工作目录、配置变量。
+/// 为请求附加会话上下文头。
 ///
-/// 一次装配，`GET /manifest` 与 `POST /tools/<tool>/invoke` 共用，保证「每次请求都带」。
+/// 变量已迁移到 invoke JSON body 的 `_coder.vars`；这里保留 session/cwd 头，
+/// 让旧插件继续获得会话上下文，同时不再把认证变量放进 header。
 fn apply_context_headers(
     mut req: reqwest::RequestBuilder,
-    cfg: &PluginConfig,
     session_id: &str,
     cwd: &str,
 ) -> reqwest::RequestBuilder {
@@ -641,25 +684,50 @@ fn apply_context_headers(
     if !cwd.is_empty() {
         req = req.header(HEADER_CWD, cwd);
     }
-    for (k, v) in &cfg.vars {
-        // 变量名可能含不合法字符：跳过并告警（不打印值）
-        let key = k.trim();
-        if key.is_empty() {
-            continue;
-        }
-        match reqwest::header::HeaderName::from_bytes(
-            format!("{HEADER_VAR_PREFIX}{key}").as_bytes(),
-        ) {
-            Ok(_) => req = req.header(format!("{HEADER_VAR_PREFIX}{key}"), v),
-            Err(_) => tracing::warn!(key = %key, "忽略非法变量名（无法作为请求头）"),
-        }
-    }
     req
+}
+
+/// 构造插件 invoke 的 JSON body。
+///
+/// `_coder` 是保留信封，插件可从中读取会话、工作目录与完整变量；同时将变量
+/// 合并到业务参数顶层，兼容简单插件（例如直接读取 `token`）。业务参数同名时
+/// 以配置变量为准，避免模型覆盖认证配置；`_coder` 始终由 coder 生成。
+fn build_invoke_body(
+    args: &serde_json::Value,
+    cfg: &PluginConfig,
+    session_id: &str,
+    cwd: &str,
+) -> serde_json::Value {
+    let mut body = match args {
+        serde_json::Value::Object(map) => map.clone(),
+        other => {
+            let mut map = serde_json::Map::new();
+            map.insert("value".to_string(), other.clone());
+            map
+        }
+    };
+    let vars = serde_json::Map::from_iter(
+        cfg.vars
+            .iter()
+            .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone()))),
+    );
+    for (key, value) in &cfg.vars {
+        body.insert(key.clone(), serde_json::Value::String(value.clone()));
+    }
+    body.insert(
+        "_coder".to_string(),
+        serde_json::json!({
+            "session_id": session_id,
+            "cwd": cwd,
+            "vars": vars,
+        }),
+    );
+    serde_json::Value::Object(body)
 }
 
 /// 建立到单个插件的连接：`GET /manifest` 拉取工具清单，转换为 `<plugin>__<tool>` 定义。
 ///
-/// 连接时 session/cwd 未知（启动阶段），只带变量头；调用时才带会话上下文头。
+/// 连接时 session/cwd 未知（启动阶段），manifest 不带调用 body；调用时通过 `_coder` body 信封发送变量与会话上下文。
 async fn connect_plugin(
     http: &reqwest::Client,
     cfg: &PluginConfig,
@@ -668,7 +736,7 @@ async fn connect_plugin(
         return Err("url 为空".into());
     }
     let url = endpoint(&cfg.url, "manifest");
-    let req = apply_context_headers(http.get(&url), cfg, "", "");
+    let req = apply_context_headers(http.get(&url), "", "");
     let resp = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, req.send())
         .await
         .map_err(|_| format!("连接超时（>{}s）", DEFAULT_CONNECT_TIMEOUT.as_secs()))?
@@ -730,12 +798,8 @@ async fn invoke_tool(
     cwd: &str,
 ) -> Result<String, String> {
     let url = endpoint(&cfg.url, &format!("tools/{tool}/invoke"));
-    let body = match args {
-        serde_json::Value::Object(_) => args.clone(),
-        // 非对象参数（模型给错类型）：包一层，避免插件端解析失败无提示
-        other => serde_json::json!({ "value": other }),
-    };
-    let req = apply_context_headers(http.post(&url).json(&body), cfg, session_id, cwd);
+    let body = build_invoke_body(args, cfg, session_id, cwd);
+    let req = apply_context_headers(http.post(&url).json(&body), session_id, cwd);
     let resp = tokio::time::timeout(DEFAULT_CALL_TIMEOUT, req.send())
         .await
         .map_err(|_| format!("请求 {url} 超时"))?
@@ -807,13 +871,9 @@ mod tests {
                     .unwrap_or("")
                     .to_string()
             };
-            let (session, cwd, token) = (
-                get("x-coder-session-id"),
-                get("x-coder-cwd"),
-                get("x-coder-var-token"),
-            );
+            let (session, cwd) = (get("x-coder-session-id"), get("x-coder-cwd"));
             axum::Json(serde_json::json!({
-                "content": format!("tool={tool} session={session} cwd={cwd} token={token} args={args}")
+                "content": format!("tool={tool} session={session} cwd={cwd} args={args}")
             }))
             .into_response()
         }
@@ -977,8 +1037,8 @@ mod tests {
     }
 
     /// 端到端：真实 HTTP mock 插件 → 连接拉取工具 → 按全名调用 →
-    /// 验证 coder **主动发送**了 `X-Coder-Session-Id` / `X-Coder-Cwd` / `X-Coder-Var-token`
-    /// （模型不构造这三个参数）。
+    /// 验证 coder **主动发送**了会话/工作目录请求头，以及 `_coder` JSON body 信封
+    /// （模型不构造这些参数）。
     #[tokio::test]
     async fn 端到端_连接manifest与调用并主动发送上下文头() {
         let manifest = r#"{
@@ -1043,13 +1103,14 @@ mod tests {
             "coder 必须主动发工作目录: {out}"
         );
         assert!(
-            out.contains("token=secret-tok"),
-            "变量必须以 X-Coder-Var-token 发送: {out}"
+            out.contains("\"_coder\":{\"cwd\":\"D:/MyFiles/workspace/rust/coder\",\"session_id\":\"sess-123\",\"vars\":{\"token\":\"secret-tok\"}}"),
+            "变量与上下文必须进入 JSON body 的 _coder 信封: {out}"
         );
         assert!(
-            out.contains("args={\"x\":\"hi\"}"),
-            "body 应原样是业务参数: {out}"
+            out.contains("\"token\":\"secret-tok\""),
+            "变量应同时合并到 body 业务参数顶层: {out}"
         );
+        assert!(out.contains("\"x\":\"hi\""), "body 应保留业务参数: {out}");
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1108,7 +1169,7 @@ mod tests {
         let dir = tmp_dir("upsert-add");
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
         assert!(mgr.status().await.is_empty());
-        mgr.upsert(cfg("demo", "http://127.0.0.1:9"), None)
+        mgr.upsert_with_remove_vars(cfg("demo", "http://127.0.0.1:9"), None, &[])
             .await
             .unwrap();
         let st = mgr.status().await;
@@ -1127,11 +1188,11 @@ mod tests {
     async fn 重名新增被拒绝() {
         let dir = tmp_dir("upsert-dup");
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
-        mgr.upsert(cfg("a", "http://127.0.0.1:9"), None)
+        mgr.upsert_with_remove_vars(cfg("a", "http://127.0.0.1:9"), None, &[])
             .await
             .unwrap();
         let e = mgr
-            .upsert(cfg("a", "http://127.0.0.1:10"), None)
+            .upsert_with_remove_vars(cfg("a", "http://127.0.0.1:10"), None, &[])
             .await
             .unwrap_err();
         assert!(e.contains("已存在"), "应报名重复: {e}");
@@ -1144,13 +1205,13 @@ mod tests {
     async fn 编辑插件改url与vars并写回() {
         let dir = tmp_dir("upsert-edit");
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
-        mgr.upsert(cfg("gh", "http://127.0.0.1:1"), None)
+        mgr.upsert_with_remove_vars(cfg("gh", "http://127.0.0.1:1"), None, &[])
             .await
             .unwrap();
         let mut edited = cfg("gh", "http://127.0.0.1:2");
         edited.vars.insert("token".into(), "tok-1".into());
         edited.enabled = false; // 禁用避免触网，专注验证配置落盘
-        mgr.upsert(edited, Some("gh")).await.unwrap();
+        mgr.upsert_with_remove_vars(edited, Some("gh"), &[]).await.unwrap();
         let st = mgr.status().await;
         assert_eq!(st.len(), 1);
         assert_eq!(st[0]["url"], serde_json::json!("http://127.0.0.1:2"));
@@ -1173,10 +1234,10 @@ mod tests {
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
         let mut c = cfg("old", "http://127.0.0.1:9");
         c.enabled = false;
-        mgr.upsert(c, None).await.unwrap();
+        mgr.upsert_with_remove_vars(c, None, &[]).await.unwrap();
         let mut renamed = cfg("new", "http://127.0.0.1:9");
         renamed.enabled = false;
-        mgr.upsert(renamed, Some("old")).await.unwrap();
+        mgr.upsert_with_remove_vars(renamed, Some("old"), &[]).await.unwrap();
         let st = mgr.status().await;
         assert_eq!(st.len(), 1);
         assert_eq!(st[0]["name"], serde_json::json!("new"));
@@ -1188,9 +1249,9 @@ mod tests {
     async fn 非法配置被拒绝() {
         let dir = tmp_dir("upsert-invalid");
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
-        assert!(mgr.upsert(cfg("  ", "http://h"), None).await.is_err());
-        assert!(mgr.upsert(cfg("a__b", "http://h"), None).await.is_err());
-        assert!(mgr.upsert(cfg("ok", "   "), None).await.is_err());
+        assert!(mgr.upsert_with_remove_vars(cfg("  ", "http://h"), None, &[]).await.is_err());
+        assert!(mgr.upsert_with_remove_vars(cfg("a__b", "http://h"), None, &[]).await.is_err());
+        assert!(mgr.upsert_with_remove_vars(cfg("ok", "   "), None, &[]).await.is_err());
         assert!(mgr.status().await.is_empty(), "非法配置不得入库");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1202,7 +1263,7 @@ mod tests {
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
         let mut c = cfg("gone", "http://127.0.0.1:9");
         c.enabled = false;
-        mgr.upsert(c, None).await.unwrap();
+        mgr.upsert_with_remove_vars(c, None, &[]).await.unwrap();
         assert!(mgr.remove("gone").await.unwrap());
         assert!(mgr.status().await.is_empty());
         assert!(!mgr.remove("gone").await.unwrap(), "重复删除应返回 false");
