@@ -108,6 +108,7 @@ pub enum RunStatus {
     Running,
     Done,
     Failed,
+    Cancelled,
 }
 
 impl RunStatus {
@@ -117,6 +118,7 @@ impl RunStatus {
             RunStatus::Running => "running",
             RunStatus::Done => "done",
             RunStatus::Failed => "failed",
+            RunStatus::Cancelled => "cancelled",
         }
     }
 
@@ -125,6 +127,7 @@ impl RunStatus {
             "running" => RunStatus::Running,
             "done" => RunStatus::Done,
             "failed" => RunStatus::Failed,
+            "cancelled" => RunStatus::Cancelled,
             _ => RunStatus::Pending,
         }
     }
@@ -494,6 +497,7 @@ async fn run_single(
     cwd: &str,
     sub: SubTask,
     on_event: Option<SubagentEventTx>,
+    parent_sink: Option<crate::runs::RunSink>,
     sem: Arc<Semaphore>,
 ) -> SubagentRun {
     let ts = now();
@@ -557,6 +561,9 @@ async fn run_single(
         }
     }
     let session_id = run.session_id.clone().unwrap_or_default();
+    if parent_sink.as_ref().is_some_and(|sink| sink.cancelled()) {
+        return finish_cancelled(&state, &mut run, &on_event).await;
+    }
     // 子会话就绪后才广播 Start（带 session_id，前端据此订阅其工具调用事件流）
     send_event(&on_event, SubagentEvent::Start {
         run_id: run.id.clone(),
@@ -619,13 +626,25 @@ async fn run_single(
         // 之后的退避 sleep 不再占用（见函数文档）。
         let outcome = {
             let _permit = sem.acquire().await;
-            (runner)(
+            let child = (runner)(
                 state.clone(),
                 session_id.clone(),
                 task_text,
                 sub_mode.clone(),
-            )
-            .await
+            );
+            if let Some(parent_sink) = &parent_sink {
+                tokio::select! {
+                    result = child => result,
+                    _ = parent_sink.cancelled_changed() => {
+                        // 先唤醒子 agent 的取消协作点，再立即收拢其活跃 run；
+                        // 当前 future 随后会被丢弃，因此不能依赖子 agent 自己执行 finalize。
+                        state.runs.cancel_and_finish_session_runs(&session_id);
+                        return finish_cancelled(&state, &mut run, &on_event).await;
+                    }
+                }
+            } else {
+                child.await
+            }
         };
         match outcome {
             Some(text) if !text.trim().is_empty() => {
@@ -673,6 +692,24 @@ async fn run_single(
     finish_failed(&state, &mut run, &msg, &on_event).await
 }
 
+async fn finish_cancelled(
+    state: &SharedState,
+    run: &mut SubagentRun,
+    on_event: &Option<SubagentEventTx>,
+) -> SubagentRun {
+    run.status = RunStatus::Cancelled;
+    run.error = Some("主任务已取消".to_string());
+    run.updated_at = now();
+    let _ = db_save_run(&state.db, run);
+    send_event(on_event, SubagentEvent::Done {
+        run_id: run.id.clone(),
+        name: run.name.clone(),
+        status: run.status.as_str().into(),
+        summary: run.error.clone().unwrap_or_default(),
+    }).await;
+    run.clone()
+}
+
 /// 终态失败：落库 + 事件 + 日志，返回最终记录。
 async fn finish_failed(
     state: &SharedState,
@@ -716,6 +753,7 @@ pub async fn execute(
     cwd: &str,
     tasks: Vec<SubTask>,
     on_event: Option<SubagentEventTx>,
+    parent_sink: Option<crate::runs::RunSink>,
 ) -> serde_json::Value {
     if tasks.is_empty() {
         return serde_json::json!({"ok": true, "results": []});
@@ -734,10 +772,11 @@ pub async fn execute(
         let parent = parent_session_id.to_string();
         let cwd = cwd.to_string();
         let on_event = on_event.clone();
+        let parent_sink = parent_sink.clone();
         let sem = Arc::clone(&semaphore);
         join_set.spawn(async move {
             // 并发闸门由 run_single 内部在「调用 runner」期间持有，退避 sleep 不占槽
-            let run = run_single(state, &parent, &cwd, sub, on_event, sem).await;
+            let run = run_single(state, &parent, &cwd, sub, on_event, parent_sink, sem).await;
             (idx, run)
         });
     }
@@ -1065,11 +1104,11 @@ mod tests {
         };
         let t1 = {
             let (state, sem, parent, sub) = (state.clone(), sem.clone(), parent.id.clone(), mk("A"));
-            tokio::spawn(async move { run_single(state, &parent, "D:/tmp", sub, None, sem).await })
+            tokio::spawn(async move { run_single(state, &parent, "D:/tmp", sub, None, None, sem).await })
         };
         let t2 = {
             let (state, sem, parent, sub) = (state.clone(), sem.clone(), parent.id.clone(), mk("B"));
-            tokio::spawn(async move { run_single(state, &parent, "D:/tmp", sub, None, sem).await })
+            tokio::spawn(async move { run_single(state, &parent, "D:/tmp", sub, None, None, sem).await })
         };
         let (r1, r2) = tokio::time::timeout(Duration::from_secs(20), async {
             (t1.await.unwrap(), t2.await.unwrap())

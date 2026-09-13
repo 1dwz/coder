@@ -139,6 +139,20 @@ impl RunManager {
             self.request_cancel(&id);
         }
     }
+
+    /// 取消并立即收拢指定会话的活跃任务。用于父任务停止后丢弃子 agent future 的场景，
+    /// 避免子任务的活跃 entry 残留并继续被前端当作运行中任务。
+    pub fn cancel_and_finish_session_runs(&self, session_id: &str) {
+        let ids: Vec<String> = {
+            let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter().filter(|(_, e)| e.session_id == session_id).map(|(k, _)| k.clone()).collect()
+        };
+        for id in ids {
+            self.request_cancel(&id);
+            self.finish(&id);
+            let _ = self.db.finish_run(&id, "cancelled", Some("主任务已取消"));
+        }
+    }
 }
 
 /// agent 的事件出口（Clone：子代理并发执行各持一份）。

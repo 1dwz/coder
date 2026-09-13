@@ -165,7 +165,7 @@ async fn run_exec(
 
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(&state).await;
-    let Some(cfg) = llm_cfg else {
+    let Some(mut cfg) = llm_cfg else {
         let tools: Vec<String> = state
             .tools
             .all_defs()
@@ -181,6 +181,10 @@ async fn run_exec(
         let _ = state.db.insert_message(session_id, "assistant", Some(&reply), None, None, None, None, None, None, None, None, None);
         return Some(reply);
     };
+    // 会话粘性：把会话 id 随每次 LLM 请求发给上游（`X-Session-Id`），让中转把本会话
+    // 固定路由到同一渠道——否则渠道漂移会让上游前缀缓存整段落空。会话 id 在 run 期间
+    // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
+    cfg.session_id = session_id.to_string();
 
     let mut tools = state.tools.all_defs();
     // MCP 外部工具（全名 `<server>__<tool>`），与内置工具一起注入本轮 schemas
@@ -485,7 +489,9 @@ async fn run_exec(
                                 // 事件转发：execute 产生的进度事件转成 SSE ChatEvent 推给前端
                                 let (ev_tx, mut ev_rx) =
                                     tokio::sync::mpsc::channel::<crate::subagent::SubagentEvent>(64);
+                                let sink_for_forward = sink2.clone();
                                 let fwd = tokio::spawn(async move {
+                                    let sink2 = sink_for_forward;
                                     while let Some(ev) = ev_rx.recv().await {
                                         let ce = match ev {
                                             crate::subagent::SubagentEvent::Start { run_id, name, task, session_id } => {
@@ -515,7 +521,7 @@ async fn run_exec(
                                     }
                                 });
                                 let v = crate::subagent::execute(
-                                    state2, &session_id2, &cwd2, tasks, Some(ev_tx),
+                                    state2, &session_id2, &cwd2, tasks, Some(ev_tx), Some(sink2.clone()),
                                 ).await;
                                 // execute 返回时全部事件发送端已关闭，等转发任务排空收尾
                                 let _ = fwd.await;
@@ -1663,6 +1669,8 @@ async fn load_llm_config(state: &AppState) -> Option<LlmConfig> {
         context_window: cfg.context_window,
         max_tokens: cfg.max_tokens,
         vision: cfg.vision,
+        // 会话 id 由调用方（run_exec）按当前会话填充；此处是「与具体请求无关」的模型配置。
+        session_id: String::new(),
     })
 }
 
