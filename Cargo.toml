@@ -30,6 +30,11 @@ rmcp = { version = "3.2", default-features = false, features = [
 ] }
 http = "1"
 
+[workspace.lints.rust]
+# 测试函数名用中文描述行为（如 `自愈_孤儿_尾部缺失_补插占位`），与项目注释语言一致；
+# 中英混排（`自愈_孤儿` + `DONE`）无法满足 rustc 的 snake_case 判定，属预期。
+non_snake_case = "allow"
+
 [profile.release]
 strip = true
 lto = "thin"

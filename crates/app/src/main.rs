@@ -32,6 +32,7 @@ mod state;
 mod subagent;
 mod system_instruction;
 mod system_prompt;
+mod text;
 mod title;
 mod tools;
 mod win_dialog;

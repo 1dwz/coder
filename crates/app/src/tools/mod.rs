@@ -186,7 +186,7 @@ fn shell_defs() -> Vec<common::ToolDef> {
                全量输出落盘并给出路径\n\
              • 危险 kill 拦截：taskkill /IM python|node、Stop-Process -Name 会被拦截，改用端口终止\n\
              stdin 支持：命令需要输入时用 input 参数，如 {\"command\":\"grep ERROR\",\"input\":\"a\\nERROR b\\nc\"}\n\
-             超过 5 分钟的长任务请改用 run_background + wait_task。\\n\\\
+             超过 5 分钟的长任务请改用 run_background + wait_task。\n\
              PowerShell 语法：命令由 pwsh -Command 直接执行（argv 直传，无中间 shell），禁止嵌套 powershell/pwsh -NoProfile -Command \\\"...\\\" 包装——外层会把双引号内的 $ 变量先插值成空；含 $ 的字符串用单引号（如 '$f'、'$env:VAR'），字符串内需引号时用反引号转义（`\\\"），不要用反斜杠。",
             serde_json::json!({
                 "type": "object",

@@ -12,16 +12,18 @@
 //! - `system_prompt`：SystemPromptBuilder 结构化系统提示词（固定文案来自内置 system-instruction.xml）
 //! - `system_instruction`：内置系统指令 XML 的解析（source of truth）
 //! - `llm`：chat_stream_with_retry 流式调用（mpsc 事件流）+ chat_with_retry 摘要调用
-//! - `context`：上下文压缩（needs_compaction / compact / trim_hard / SUMMARY_PROMPT）
+//! - `context`：上下文压缩（needs_compaction / compact / trim_hard_report / SUMMARY_PROMPT）
 //! - 溢出自恢复：LLM 返回 Overflow 或流中断错误时，强制压缩后重试（仅一次）
 
 use crate::context::{self, CompactionConfig};
+use crate::db::NewMessage;
 use crate::llm::{
     ChatMessage, ImagePart, LlmConfig, LlmError, StreamEvent, TokenUsage, ToolSchema,
 };
 use crate::runs::RunSink;
 use crate::state::{AppState, SharedState};
 use crate::system_prompt::Priority;
+use crate::text::truncate_chars;
 
 /// 主会话入口：允许派发子代理（allow_subagents = true）。
 /// 由 HTTP 提交（routes::chat）、autopilot runner、进程重启恢复统一调用；
@@ -72,17 +74,7 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
     if run.user_message_id.is_none() {
         match state.db.insert_message(
             &run.session_id,
-            "user",
-            Some(&run.user_content),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            run.images.as_deref(),
+            NewMessage::user(&run.user_content).with_images(run.images.as_deref()),
         ) {
             Ok(m) => {
                 if let Err(e) = state.db.set_run_user_message(&run_id, m.id) {
@@ -193,7 +185,7 @@ async fn run_exec(
     state.plugins.ensure_all_connected().await;
 
     // 未配置 LLM → mock 回复，保证开箱可跑
-    let llm_cfg = load_llm_config(&state, session_id).await;
+    let llm_cfg = load_llm_config(state, session_id).await;
     let Some(mut cfg) = llm_cfg else {
         let tools: Vec<String> = state
             .tools
@@ -211,20 +203,9 @@ async fn run_exec(
                 tools.join(", ")
             }
         );
-        let _ = state.db.insert_message(
-            session_id,
-            "assistant",
-            Some(&reply),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let _ = state
+            .db
+            .insert_message(session_id, NewMessage::assistant(&reply));
         return Some(reply);
     };
     // 会话粘性：把会话 id 随每次 LLM 请求发给上游（`X-Session-Id`），让中转把本会话
@@ -275,7 +256,7 @@ async fn run_exec(
             return None;
         }
     };
-    let (system_text, context_text) = build_system_prompt(&cwd, &state, allow_subagents).await;
+    let (system_text, context_text) = build_system_prompt(&cwd, state, allow_subagents).await;
     let mut messages: Vec<ChatMessage> = vec![ChatMessage {
         role: "system".into(),
         content: Some(system_text),
@@ -377,7 +358,7 @@ async fn run_exec(
     // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能 上下文的增强版
     if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
         if m.content.as_deref() == Some(user_content) {
-            m.content = Some(augment_user_content(&state, &cwd, &user_content));
+            m.content = Some(augment_user_content(state, &cwd, user_content));
         }
     }
 
@@ -388,8 +369,8 @@ async fn run_exec(
         let (trimmed, dropped) = context::trim_hard_report(&messages, cfg.context_window);
         if dropped > 0 {
             apply_hard_trim(
-                &state,
-                &session_id,
+                state,
+                session_id,
                 trimmed,
                 dropped,
                 sink,
@@ -415,7 +396,7 @@ async fn run_exec(
         if context::needs_compaction(&messages, cfg.context_window, &compaction_cfg) {
             // 自动摘要也是 LLM 请求，停止按钮必须能打断它，不能等摘要完成后才检查取消。
             let compact_result = tokio::select! {
-                result = compact_with_llm(&state, &cfg, &messages, &schemas) => result,
+                result = compact_with_llm(state, &cfg, &messages, &schemas) => result,
                 _ = sink.cancelled_changed() => {
                     tracing::info!(run = %sink.run_id(), "任务在上下文压缩期间被取消");
                     return None;
@@ -423,12 +404,12 @@ async fn run_exec(
             };
             match compact_result {
                 Ok(res) if res.dropped_count > 0 => {
-                    apply_compaction(&state, &session_id, &res, sink, &mut messages, &mut msg_ids);
+                    apply_compaction(state, session_id, &res, sink, &mut messages, &mut msg_ids);
                 }
-                Ok(_) => degrade_trim(&state, &session_id, &cfg, sink, &mut messages, &mut msg_ids),
+                Ok(_) => degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids),
                 Err(e) => {
                     tracing::warn!("自动压缩失败，降级为硬裁剪: {e:#}");
-                    degrade_trim(&state, &session_id, &cfg, sink, &mut messages, &mut msg_ids);
+                    degrade_trim(state, session_id, &cfg, sink, &mut messages, &mut msg_ids);
                 }
             }
         }
@@ -480,18 +461,8 @@ async fn run_exec(
                 }
                 let calls_json = serde_json::to_string(&calls).unwrap_or_default();
                 let assistant_msg = state.db.insert_message(
-                    &session_id,
-                    "assistant",
-                    message.content.as_deref(),
-                    Some(&calls_json),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    session_id,
+                    NewMessage::assistant_calls(message.content.as_deref(), &calls_json),
                 );
                 if let Err(e) = &assistant_msg {
                     // 入库失败：内存 messages 仍回填，但后续 tool 结果入库后 DB 里只有 tool 无 assistant
@@ -500,7 +471,7 @@ async fn run_exec(
                         "assistant(tool_calls) 入库失败（DB 故障？），下次会话将自愈游离 tool: {e}"
                     );
                 }
-                persist_usage(&state, usage.as_ref(), assistant_msg.as_ref().ok());
+                persist_usage(state, usage.as_ref(), assistant_msg.as_ref().ok());
                 messages.push(ChatMessage {
                     role: "assistant".into(),
                     content: message.content.clone(),
@@ -625,9 +596,9 @@ async fn run_exec(
                     if sink.cancelled() {
                         tracing::info!(run = %sink.run_id(), "任务被取消，跳过剩余工具调用（第 {i}/{} 条）", calls.len());
                         // 剩余工具留空结果占位，保持 calls ↔ results 配对，由下方统一回填
-                        for j in i..calls.len() {
-                            if results[j].is_none() {
-                                results[j] = Some(serde_json::json!({
+                        for slot in results.iter_mut().skip(i) {
+                            if slot.is_none() {
+                                *slot = Some(serde_json::json!({
                                     "ok": false,
                                     "error": "任务已取消，该工具未执行",
                                 }));
@@ -645,7 +616,7 @@ async fn run_exec(
                             crate::skills::execute_use_skill(&state.db, &args),
                         )
                         .unwrap_or_default()),
-                        Some("mcp_reconnect") => Ok(run_mcp_reconnect(&state, &args).await),
+                        Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
                         Some(name) if name == crate::subagent::TOOL_NAME => {
                             // 由下方 JoinSet 并发执行，这里不会走到
                             Err(format!("内部错误：子代理工具应走并发路径: {name}"))
@@ -734,18 +705,13 @@ async fn run_exec(
                     }
                     // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要
                     let tool_msg_id = match state.db.insert_message(
-                        &session_id,
-                        "tool",
-                        None,
-                        None,
-                        Some(&call.id),
-                        Some(&tool_name),
-                        Some(&call.function.arguments),
-                        Some(&result_text),
-                        None,
-                        None,
-                        None,
-                        None,
+                        session_id,
+                        NewMessage::tool_result(
+                            &call.id,
+                            &tool_name,
+                            &call.function.arguments,
+                            &result_text,
+                        ),
                     ) {
                         Ok(m) => Some(m.id),
                         Err(e) => {
@@ -774,18 +740,15 @@ async fn run_exec(
                         let img_msg_id = state
                             .db
                             .insert_message(
-                                &session_id,
-                                "user",
-                                Some(&note),
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                Some(&serde_json::to_string(&tool_images).unwrap_or_default()),
+                                session_id,
+                                NewMessage {
+                                    role: "user",
+                                    content: Some(&note),
+                                    images: Some(
+                                        &serde_json::to_string(&tool_images).unwrap_or_default(),
+                                    ),
+                                    ..NewMessage::default()
+                                },
                             )
                             .ok()
                             .map(|m| m.id);
@@ -835,19 +798,13 @@ async fn run_exec(
         }
         let assistant_msg = state.db.insert_message(
             session_id,
-            "assistant",
-            Some(&text),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            NewMessage {
+                role: "assistant",
+                content: Some(&text),
+                ..NewMessage::default()
+            },
         );
-        persist_usage(&state, usage.as_ref(), assistant_msg.as_ref().ok());
+        persist_usage(state, usage.as_ref(), assistant_msg.as_ref().ok());
         return Some(text);
     }
 
@@ -898,6 +855,12 @@ fn iteration_limit_message(
 /// 均走一次「强制压缩后重试」（`recovered_once` 标记保证整轮对话内仅一次）。
 /// 返回 `None` 表示客户端已断开或错误已上报（调用方应终止循环）。
 /// 上游未返回 usage 时第三个元素为 None（前端顶栏跳过本轮，不误报 0）。
+// 8 个参数是「一轮 LLM 调用所需的最小上下文」；抽成结构体只会把同一批借用
+// （messages/msg_ids 需 &mut 共存）包一层，调用点反而更冗长，故保留扁平签名。
+//
+// `unused_assignments`：`close_reasoning!` 宏内的 `reasoning_open = false` 只在
+// 宏最后一次展开后不再被读（宏展开内部的流程分析局限），该赋值是幂等所必需的。
+#[allow(clippy::too_many_arguments, unused_assignments)]
 async fn stream_round(
     state: &SharedState,
     cfg: &LlmConfig,
@@ -942,6 +905,9 @@ async fn stream_round(
         let mut reasoning_text = String::new();
         let reasoning_started = std::time::Instant::now();
         // 思考块收尾：已开启则发 BlockDone（幂等：仅首次生效）。
+        //
+        // `reasoning_open = false` 是幂等的关键（正文开始处与流结束处各调一次，
+        // 第二次必须变成 no-op）；最后一次赋值后不再有读操作。
         macro_rules! close_reasoning {
             () => {
                 if reasoning_open {
@@ -1062,16 +1028,16 @@ async fn stream_round(
             continue;
         }
         close_reasoning!();
-        if text_open {
-            if !sink.emit(&ChatEvent::BlockDone {
+        if text_open
+            && !sink.emit(&ChatEvent::BlockDone {
                 block_id: text_block_id,
                 block_type: "text".into(),
                 status: "done".into(),
                 data: serde_json::json!({"content": message.content.clone().unwrap_or_default()}),
                 error: None,
-            }) {
-                return None;
-            }
+            })
+        {
+            return None;
         }
         if let Some(u) = usage {
             tracing::info!(
@@ -1105,6 +1071,8 @@ async fn stream_round(
 }
 /// 溢出/中断恢复：强制压缩（忽略 needs_compaction 阈值判断）后允许重试。
 /// 返回 true 表示已恢复可重试；false 表示恢复次数已用尽，错误已上报应终止。
+// 与 stream_round 同一批上下文 + 触发恢复的错误；理由同上。
+#[allow(clippy::too_many_arguments)]
 async fn try_recover(
     state: &SharedState,
     cfg: &LlmConfig,
@@ -1127,7 +1095,7 @@ async fn try_recover(
 }
 
 /// 强制压缩（忽略阈值判断）：LLM 摘要压缩成功后按替换语义入库；
-/// 失败 / 无可压缩内容时降级为 trim_hard 硬裁剪（同样落库，见 [`degrade_trim`]）。
+/// 失败 / 无可压缩内容时降级为硬裁剪（`trim_hard_report`，同样落库，见 [`degrade_trim`]）。
 async fn force_compact(
     state: &AppState,
     cfg: &LlmConfig,
@@ -1165,7 +1133,7 @@ fn degrade_trim(
     let window = if cfg.context_window > 0 {
         cfg.context_window
     } else {
-        // trim_hard 预算 = window * 3/4，反推 window 使预算 ≈ keep_recent_tokens
+        // 硬裁剪预算 = window * 3/4，反推 window 使预算 ≈ keep_recent_tokens
         let kr = CompactionConfig::default().keep_recent_tokens;
         kr + kr / 3
     };
@@ -1192,9 +1160,10 @@ async fn compact_with_llm(
     let mut cfg = llm_cfg.clone();
     // 摘要不需要与主对话等量的输出预算；上限 8192 与 pi 一致，避免摘要调用本身挤爆窗口
     cfg.max_tokens = cfg.max_tokens.min(SUMMARY_MAX_TOKENS);
-    let tool_schemas: Vec<ToolSchema> = schemas.to_vec();
     let summarize: context::SummarizeFn = Box::new(move |input: context::SummarizationInput| {
         Box::pin(async move {
+            // 回放前缀与原对话请求共用同一份 tools（`input.tools`，由 context::compact
+            // 从传入的 `schemas` 复制），这是命中上游前缀缓存的前提——见 context::compact 文档。
             let reply =
                 crate::llm::chat_with_retry(&http, &cfg, &input.messages, &input.tools).await?;
             if reply.finish_reason.as_deref() == Some("length") {
@@ -1207,8 +1176,6 @@ async fn compact_with_llm(
                 .ok_or_else(|| anyhow::anyhow!("摘要响应为空"))
         })
     });
-    // tool_schemas 一并传入：SummarizationInput 用它保持前缀字节对齐（见 context::compact 文档）
-    let _ = &tool_schemas;
     context::compact(messages, &CompactionConfig::default(), schemas, summarize).await
 }
 
@@ -1238,12 +1205,7 @@ fn apply_compaction(
         None => return,
     };
     // 位置区间 → DB 行 id（跳过 id 为 None 的临时/占位消息）
-    let shadowed: Vec<i64> = msg_ids
-        .iter()
-        .enumerate()
-        .filter(|(i, id)| *i >= start && *i <= end && id.is_some())
-        .filter_map(|(_, id)| *id)
-        .collect();
+    let shadowed = shadowed_ids(msg_ids, start, end);
 
     let summary_text = checkpoint_envelope(res);
     let summary_id = match state.db.apply_compaction(
@@ -1290,6 +1252,19 @@ fn checkpoint_envelope(res: &context::CompactionResult) -> String {
         "dropped_count": res.dropped_count,
     })
     .to_string()
+}
+
+/// 位置区间 → DB 行 id 列表（跳过 id 为 `None` 的 system / 临时提示 / 占位消息）。
+///
+/// 压缩与硬裁剪两条落库路径共用：两者都是「把某个位置区间的历史标记 superseded」，
+/// 只是区间来源不同（LLM 摘要给 `superseded_range`、硬裁剪按 `dropped` 前缀推算）。
+fn shadowed_ids(msg_ids: &[Option<i64>], start: usize, end: usize) -> Vec<i64> {
+    msg_ids
+        .iter()
+        .enumerate()
+        .filter(|(i, id)| *i >= start && *i <= end && id.is_some())
+        .filter_map(|(_, id)| *id)
+        .collect()
 }
 
 /// 压缩后重建与 `res.messages` 等长的消息 id 表。
@@ -1354,12 +1329,7 @@ fn apply_hard_trim(
         .unwrap_or(0);
     let start = system_len;
     let end = system_len + dropped - 1;
-    let shadowed: Vec<i64> = msg_ids
-        .iter()
-        .enumerate()
-        .filter(|(i, id)| *i >= start && *i <= end && id.is_some())
-        .filter_map(|(_, id)| *id)
-        .collect();
+    let shadowed = shadowed_ids(msg_ids, start, end);
 
     let body = "（较早的对话因超出上下文预算被直接裁掉：此处未生成摘要，仅保留后续对话。\n\
                 若需要早期细节，请让用户重新提供，或查阅会话原始记录。）";
@@ -1624,7 +1594,7 @@ fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>, ids: &mut Vec<Option<
             "修复孤儿 assistant：末尾工具调用结果缺失，补插占位"
         );
         // 占位消息不入库 → id 全为 None
-        ids.extend(std::iter::repeat(None).take(placeholders.len()));
+        ids.extend(std::iter::repeat_n(None, placeholders.len()));
         messages.extend(placeholders);
     }
 
@@ -1672,7 +1642,7 @@ fn splice_placeholders(
     );
     msg_ids.splice(
         *index..*index,
-        std::iter::repeat(None).take(placeholders.len()),
+        std::iter::repeat_n(None, placeholders.len()),
     );
     messages.splice(*index..*index, placeholders);
     *index += ids.len();
@@ -1717,16 +1687,6 @@ const MAX_MCP_STATUS_ROWS: usize = 20;
 
 /// 「工具插件」段中单个插件指令片段的字符上限（去换行后截断，防单插件撑爆该段）。
 const MAX_PLUGIN_INSTRUCTION_CHARS: usize = 2000;
-
-/// 按字符数截断（超长补省略号）；用于把外部错误串压进上下文段。
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
 
 /// `mcp_reconnect` 工具的实现：重连指定（或全部）MCP server，返回结构化结果。
 /// `server="*"` 时依次重连 `mcp.json` 中全部已配置 server。
@@ -1883,17 +1843,31 @@ async fn load_llm_config(state: &AppState, session_id: &str) -> Option<LlmConfig
 /// 「子代理协作」上下文段正文（**L6 宿主与会话胶水**）。
 ///
 /// 编写纪律（同 system 段）：一条一行为、可判定；用 `spawn_subagent` 的真实字段而非泛泛而谈。
-/// 只描述本宿主**真实存在**的机制——并发上限 4、单任务重试 3 次、限深 1，都是代码事实。
-const SUBAGENT_PROMPT_SECTION: &str = r#"你可以用内置工具 spawn_subagent 把**可并行**的独立子任务派发给子代理执行。每个子代理拥有独立会话与全部工具，与主会话共享同一工作目录（引用文件请用相对路径）。
+/// 只描述本宿主**真实存在**的机制——并发上限 5、单任务重试 3 次、限深 1，都是代码事实。
+///
+/// 基调：**鼓励积极派发**。主 agent 若把可并行的探索/调研全部串行自己做，会拖长主上下文、
+/// 浪费可并行的算力。故正文以「默认优先考虑派发」开篇，并给出可判定的触发场景清单。
+const SUBAGENT_PROMPT_SECTION: &str = r#"**默认优先考虑派发**：只要出现 2 个及以上相互独立、可并行的子任务，就应当用内置工具 spawn_subagent 派发给子代理执行，而不是自己在主会话里逐个串行完成。每个子代理拥有独立会话与全部工具，与主会话共享同一工作目录（引用文件请用相对路径），其探索过程不会占用主会话上下文。
+
+优先派发的场景（命中任一即应派发）：
+- 需要读取/检索多个文件或目录，且彼此无依赖（如同时摸清多个模块、多个文档）。
+- 需要并行的多路调研或对比（如同时看两条实现路径、两个候选方案的证据）。
+- 可拆成多个独立单元的批量处理（如逐文件检查、逐项核对）。
+- 预计输出很长、会明显占用主上下文，但你只关心其结论的探索工作。
+
+不要派发的场景：步骤之间有严格先后依赖；任务小到一次工具调用即可完成；需要与你后续决策紧密交织的单点操作；把你自己该做的整个目标原样转派给一个子代理（纯转发无增益）。
 
 用法要点：
 - `tasks` 数组，每项含 `name`（子任务名称）、`description`（一句话职责）、`task`（完整任务描述：目标 / 验收标准 / 工作目录相对路径说明）。
 - 可选 `agent` 指定子代理类型（取下方「可用子代理类型」清单，留空默认 general）。
-- 多个子任务并发执行（上限 4），单个任务失败自动重试（最多 3 次）。
+- 一次可派发多个子任务，并发执行（上限 5），单个任务失败自动重试（最多 3 次）。
 
-何时拆分：相互不依赖、可并行的独立调研 / 代码探索 / 批量处理；有依赖关系的步骤留在主会话顺序执行。
+派发纪律：
+- 子代理对本会话一无所知：把它需要的全部背景（文件路径、错误信息、约束、输出语言与风格要求）写进 `task`，不可省略。
+- 子代理的结论是**自述而非事实**：涉及外部副作用（写远端、发布、上传）时，要求其给出可验证句柄（URL / ID / 绝对路径），并由你自行核实后再向用户确认成功。
+- 你先完成不依赖子代理结果的部分，再汇总；不要空等或反复轮询。
 
-结果以 JSON 回填：{"ok": bool, "results": [{run_id, name, status, session_id, result|error}]}。失败项含 `error` 字段——你可自行重试、换方案或向用户说明，**不要假装子任务成功**。"#;
+结果以 JSON 回填：{"ok": bool, "results": [{run_id, name, status, session_id, result|error}]}。失败项含 `error` 字段——你可自行重试、换方案或向用户说明，**不要假装子任务成功**。派发后按回填结果汇总，不要自己重复子代理已经做过的工作。"#;
 
 /// `mcp_reconnect` 工具定义：让 agent 主动重连某个外部 MCP server。
 ///
@@ -2610,7 +2584,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
+        let _state = std::sync::Arc::new(crate::state::AppState {
             db: db.clone(),
             runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
             tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
@@ -2627,17 +2601,11 @@ mod tests {
         // 用户粘贴了与标记同前缀的普通消息（kind=NULL）→ 不得被当作「已注入」
         db.insert_message(
             &sid,
-            "user",
-            Some(&format!("{CONTEXT_MARK_PREFIX}这是我粘贴的文本")),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            NewMessage {
+                role: "user",
+                content: Some(&format!("{CONTEXT_MARK_PREFIX}这是我粘贴的文本")),
+                ..NewMessage::default()
+            },
         )
         .unwrap();
         assert!(
@@ -2693,51 +2661,33 @@ mod tests {
         let id1 = db
             .insert_message(
                 &sid,
-                "user",
-                Some("第一轮问题"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewMessage {
+                    role: "user",
+                    content: Some("第一轮问题"),
+                    ..NewMessage::default()
+                },
             )
             .unwrap()
             .id;
         let id2 = db
             .insert_message(
                 &sid,
-                "assistant",
-                Some("第一轮回答"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewMessage {
+                    role: "assistant",
+                    content: Some("第一轮回答"),
+                    ..NewMessage::default()
+                },
             )
             .unwrap()
             .id;
         let id3 = db
             .insert_message(
                 &sid,
-                "user",
-                Some("第二轮问题"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewMessage {
+                    role: "user",
+                    content: Some("第二轮问题"),
+                    ..NewMessage::default()
+                },
             )
             .unwrap()
             .id;

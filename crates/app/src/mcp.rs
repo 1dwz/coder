@@ -92,27 +92,22 @@ fn default_enabled() -> bool {
 }
 
 impl McpServerConfig {
-    /// 连接与工具调用超时
-    fn timeout(&self) -> Duration {
-        Duration::from_millis(self.request_timeout_ms.unwrap_or(0).max(1_000))
+    /// 连接与工具调用超时。未配置时返回 `None`（由调用方分别取连接/调用默认值）。
+    ///
+    /// 旧实现把缺省值兜成 `max(1_000ms)`，于是下游 `if t > 500ms` 恒为真，
+    /// [`DEFAULT_CONNECT_TIMEOUT`] / [`DEFAULT_CALL_TIMEOUT`] 永远不生效，
+    /// 未配置的 server 实际只有 1s 超时预算——连接稍慢即被判定失败。
+    fn timeout(&self) -> Option<Duration> {
+        self.request_timeout_ms
+            .map(|ms| Duration::from_millis(ms.max(1)))
     }
 
     fn connect_timeout(&self) -> Duration {
-        let t = self.timeout();
-        if t > Duration::from_millis(500) {
-            t
-        } else {
-            DEFAULT_CONNECT_TIMEOUT
-        }
+        self.timeout().unwrap_or(DEFAULT_CONNECT_TIMEOUT)
     }
 
     fn call_timeout(&self) -> Duration {
-        let t = self.timeout();
-        if t > Duration::from_millis(500) {
-            t
-        } else {
-            DEFAULT_CALL_TIMEOUT
-        }
+        self.timeout().unwrap_or(DEFAULT_CALL_TIMEOUT)
     }
 }
 
@@ -225,10 +220,8 @@ impl McpManager {
         {
             let mut guard = self.servers.write().await;
             for s in guard.iter_mut() {
-                if names.contains(&s.name) {
-                    if !s.is_connected() {
-                        s.status = McpStatus::Connecting;
-                    }
+                if names.contains(&s.name) && !s.is_connected() {
+                    s.status = McpStatus::Connecting;
                 }
             }
         }
@@ -523,7 +516,8 @@ impl McpManager {
         };
         let json = serde_json::to_string_pretty(&cfg)?;
         let path = self.data_dir.join("mcp.json");
-        std::fs::write(&path, json)?;
+        // 原子写：半截 JSON 会让下次 load 静默回退为空配置（全部 server 消失）
+        crate::text::write_atomic(&path, &json)?;
         Ok(())
     }
 
@@ -755,7 +749,7 @@ fn is_cmd_shim(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::model::{CallToolResult, ContentBlock, TextContent};
+    use rmcp::model::CallToolResult;
 
     #[test]
     fn split_full_name_parses_separator() {

@@ -74,9 +74,12 @@ pub fn list(dir: &std::path::Path) -> Vec<Skill> {
             continue;
         }
         let md = path.join("SKILL.md");
-        let Ok(text) = std::fs::read_to_string(&md) else {
+        // 同 rules/identity/agents 的解码口径：GBK 编码的 SKILL.md 若走
+        // read_to_string 会被整体静默丢弃（技能凭空消失）。
+        let Ok(bytes) = std::fs::read(&md) else {
             continue;
         };
+        let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
         let (fm_name, fm_desc) = parse_frontmatter(&text);
         let name = if fm_name.is_empty() {
             path.file_name()

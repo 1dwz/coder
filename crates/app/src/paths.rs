@@ -24,6 +24,17 @@
 //!
 //! 数据目录不存在时由调用方（`Db::open`）按需创建；本模块只做路径解析，不落盘。
 
+/// 从路径取末段目录名（`basename`）：跳过空段，故 `D:/proj/` 与 `D:/` 也能得到 `proj` / `D:`。
+///
+/// 这是**唯一**实现：`db::create_session` 生成默认会话标题、`title::is_default_title`
+/// 判断标题是否仍为默认值，两者必须用同一口径——否则带尾斜杠的 cwd（盘根、`--cwd`
+/// 直传、子代理派发）会让默认标题与判定值永不相等，自动标题静默失效。
+pub fn cwd_basename(cwd: &str) -> &str {
+    cwd.rsplit(['\\', '/'])
+        .find(|s| !s.is_empty())
+        .unwrap_or(cwd)
+}
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -59,7 +70,7 @@ fn platform_default_dir() -> PathBuf {
         if let Ok(home) = user_home() {
             return home.join(format!(".{APP_DIR_NAME}"));
         }
-        return PathBuf::from(APP_DIR_NAME);
+        PathBuf::from(APP_DIR_NAME)
     }
     // 类 Unix：$XDG_DATA_HOME/coder，未设置则 ~/.local/share/coder
     #[cfg(not(windows))]
@@ -115,11 +126,24 @@ pub fn agents_dir() -> PathBuf {
 
 /// 环境变量在进程内是全局共享的，测试默认并行会互相踩踏（set/remove 竞态）。
 /// 用互斥锁把改动 `CODER_DATA_DIR` 的测试串行化；`identity`/`agents` 测试模块共用此锁。
+///
+/// 跨模块共享的测试夹具：非测试构建下无引用，故显式允许 dead_code。
+#[allow(dead_code)]
 pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cwd_basename_跳过空段() {
+        assert_eq!(cwd_basename("D:/proj/"), "proj");
+        assert_eq!(cwd_basename("D:/proj"), "proj");
+        assert_eq!(cwd_basename(r"C:\a\b"), "b");
+        assert_eq!(cwd_basename("/"), "/");
+        assert_eq!(cwd_basename("D:/"), "D:");
+        assert_eq!(cwd_basename(""), "");
+    }
 
     #[test]
     fn env_override_wins() {

@@ -89,8 +89,8 @@ impl PipeDecoder {
                 if pending.is_empty() {
                     return String::new();
                 }
-                let s = String::from_utf8(std::mem::take(pending)).unwrap_or_default();
-                s
+
+                String::from_utf8(std::mem::take(pending)).unwrap_or_default()
             }
             Self::Gbk(dec) => {
                 let mut s = String::new();
@@ -217,6 +217,8 @@ fn spill(content: &str) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
+// stdout/stderr/退出码/截断标记等并列输出维度；抽结构体不减少信息量。
+#[allow(clippy::too_many_arguments)]
 fn compose(
     sh: &ShellInfo,
     so: &[u8],

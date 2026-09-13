@@ -2,7 +2,7 @@
 //!
 //! # 为什么需要
 //!
-//! `system_instruction.xml` 的 `<role>` 段是**内置**默认身份（"你是 Coder……"）。
+//! `system_instruction.xml` 的 `<role>` 段是**内置**默认身份。
 //! 用户/项目方常需要替换或补充这段身份（例如把 coder 作为某个团队产品的内嵌助手），
 //! 内置文案无法覆盖。
 //!
@@ -30,6 +30,7 @@
 //! - **截断防爆**：正文按 [`PER_IDENTITY_MAX_BYTES`] 截断（UTF-8 边界安全）。
 //! - 读取失败（权限/IO）一律视为「无」，只 warn，绝不阻塞 agent 循环。
 
+use crate::text::truncate_bytes_with_note;
 use std::path::Path;
 
 /// 项目级身份文件（相对工作区根）。
@@ -94,19 +95,11 @@ fn read_identity(path: &Path) -> Option<String> {
         return None;
     }
     tracing::info!(path = %path.display(), "已载入默认身份文件");
-    Some(truncate_bytes(text.to_string(), PER_IDENTITY_MAX_BYTES))
-}
-
-/// 截断到字节上限（UTF-8 边界安全）并标注。
-fn truncate_bytes(s: String, limit: usize) -> String {
-    if s.len() <= limit {
-        return s;
-    }
-    let mut end = limit;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n…（身份文件过长，已截断）", &s[..end])
+    Some(truncate_bytes_with_note(
+        text,
+        PER_IDENTITY_MAX_BYTES,
+        "…（身份文件过长，已截断）",
+    ))
 }
 
 #[cfg(test)]

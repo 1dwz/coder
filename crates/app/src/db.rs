@@ -13,6 +13,93 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone)]
 pub struct Db(pub Arc<Mutex<Connection>>);
 
+/// 上下文段消息的种类标记（`messages.kind`），判据见 [`Db::has_context_message`]。
+pub const CONTEXT_MESSAGE_KIND: &str = "context";
+
+/// 待插入消息的内容描述（[`Db::insert_message`] 的第二个参数）。
+///
+/// 只填实际有值的字段——一条消息通常只用到 2~4 个，其余留 `None`：
+/// - user 消息：`NewMessage::user(text)`（可链式 `with_images`）
+/// - assistant 文本：`NewMessage::assistant(text)`
+/// - assistant 工具调用：`NewMessage::assistant_calls(content, tool_calls_json)`
+/// - tool 结果：`NewMessage::tool_result(call_id, tool_name, tool_args, result)`
+///
+/// 取代原先 12 个位置参数：那样 25 个调用点里 20 个要写满 9 个 `None`，
+/// 增列还要同步改所有调用点，且漏写一个就静默错列。
+#[derive(Debug, Clone, Default)]
+pub struct NewMessage<'a> {
+    pub role: &'a str,
+    pub content: Option<&'a str>,
+    /// assistant 消息附带的 `tool_calls` 原始 JSON
+    pub tool_calls: Option<&'a str>,
+    pub tool_call_id: Option<&'a str>,
+    pub tool_name: Option<&'a str>,
+    /// 工具调用的原始参数 JSON（tool 消息落库，供前端回放命令摘要）
+    pub tool_args: Option<&'a str>,
+    pub tool_result: Option<&'a str>,
+    /// 仅测试直接注入：真实 usage 由 [`Db::set_message_usage`] 回填
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    /// 消息附带的图片（JSON 数组字符串）
+    pub images: Option<&'a str>,
+    /// 消息种类标记（仅上下文段使用，见 [`CONTEXT_MESSAGE_KIND`]）
+    pub kind: Option<&'a str>,
+}
+
+impl<'a> NewMessage<'a> {
+    /// 普通 user 消息。
+    pub fn user(content: &'a str) -> Self {
+        Self {
+            role: "user",
+            content: Some(content),
+            ..Self::default()
+        }
+    }
+
+    /// 普通 assistant 文本消息。
+    pub fn assistant(content: &'a str) -> Self {
+        Self {
+            role: "assistant",
+            content: Some(content),
+            ..Self::default()
+        }
+    }
+
+    /// 带工具调用的 assistant 消息（`content` 可为 None：模型可能只调工具不吐正文）。
+    pub fn assistant_calls(content: Option<&'a str>, tool_calls: &'a str) -> Self {
+        Self {
+            role: "assistant",
+            content,
+            tool_calls: Some(tool_calls),
+            ..Self::default()
+        }
+    }
+
+    /// tool 结果消息（`content` 恒为 None，结果落在 `tool_result` 列）。
+    pub fn tool_result(
+        call_id: &'a str,
+        tool_name: &'a str,
+        tool_args: &'a str,
+        result: &'a str,
+    ) -> Self {
+        Self {
+            role: "tool",
+            tool_call_id: Some(call_id),
+            tool_name: Some(tool_name),
+            tool_args: Some(tool_args),
+            tool_result: Some(result),
+            ..Self::default()
+        }
+    }
+
+    /// 附加图片（JSON 数组字符串）。
+    pub fn with_images(mut self, images: Option<&'a str>) -> Self {
+        self.images = images;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -85,6 +172,10 @@ pub struct Message {
 }
 
 /// 一次压缩的记录（审计与统计用；不参与模型上下文重建）。
+///
+/// 当前仅测试读取：压缩记录已落 `compactions` 表，但尚无前端/CLI 消费者。
+/// 保留结构以便后续接入审计视图（届时去掉 `#[cfg(test)]`）。
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactionRecord {
     pub id: i64,
@@ -225,6 +316,10 @@ impl Db {
             .with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
         let conn = Connection::open(data_dir.join("data.db"))
             .with_context(|| format!("打开数据库失败: {}", data_dir.join("data.db").display()))?;
+        // auto_vacuum=INCREMENTAL：让删除会话/清理事件后回收的空闲页可被 incremental_vacuum
+        // 交还文件系统，避免库文件只涨不缩。仅在库尚无任何表时可改（改完需 VACUUM 才生效），
+        // 故置于建表之前：新库当场生效，旧库为 no-op（由下方 maybe_vacuum 兜底回收既有空洞）。
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         // WAL：读写并发（主 run 事件写入与 SSE 订阅端重放不再互相阻塞）。
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // busy_timeout：并发写（主 run + 子代理 run + 恢复调度）在锁竞争时**等待**而非立刻
@@ -322,17 +417,16 @@ impl Db {
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_active
                 ON runs(session_id) WHERE status IN ('pending','running');",
         )?;
+        // 启动维护：清理终态 run 的流式事件 + 回收空闲页。只做增量、幂等的小操作，
+        // 不阻塞正常的读写路径；旧库既有空洞的一次性回收由 reclaim_free_pages 内部判定。
+        prune_stale_run_events(&conn)?;
+        reclaim_free_pages(&conn)?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
     pub fn create_session(&self, cwd: &str) -> anyhow::Result<Session> {
         let id = make_session_id(cwd);
-        let title: String = cwd
-            .rsplit(['\\', '/'])
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(cwd)
-            .to_string();
+        let title: String = crate::paths::cwd_basename(cwd).to_string();
         let ts = now();
         self.lock()?.execute(
             "INSERT INTO sessions(id, cwd, title, created_at, updated_at) VALUES(?1,?2,?3,?4,?4)",
@@ -413,6 +507,11 @@ impl Db {
     // ---------------------------------------------------------------------
 
     /// 插入任务（status=pending，phase=None）。
+    /// 直接创建一条 pending 任务（同一会话可有多条），**仅测试使用**。
+    ///
+    /// 生产路径一律走 [`Db::create_run_if_idle`]：单事务内检查活跃任务，
+    /// 保证「同一会话至多一个活跃 run」。测试需要连续造多条历史任务时才用它。
+    #[cfg(test)]
     pub fn create_run(
         &self,
         session_id: &str,
@@ -448,30 +547,23 @@ impl Db {
     }
 
     pub fn get_run(&self, id: &str) -> anyhow::Result<Option<Run>> {
-        self.lock()
-            .and_then(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at
-                     FROM runs WHERE id=?1",
-                )?;
-                let mut rows = stmt.query_map([id], row_to_run)?;
-                Ok(rows.next().transpose()?)
-            })
-            .map_err(anyhow::Error::from)
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE id=?1"))?;
+            let mut rows = stmt.query_map([id], row_to_run)?;
+            Ok(rows.next().transpose()?)
+        })
     }
 
     /// 会话最新一条任务（无论终态；无则 None）。
     pub fn latest_run(&self, session_id: &str) -> anyhow::Result<Option<Run>> {
-        self.lock()
-            .and_then(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at
-                     FROM runs WHERE session_id=?1 ORDER BY created_at DESC, id DESC LIMIT 1",
-                )?;
-                let mut rows = stmt.query_map([session_id], row_to_run)?;
-                Ok(rows.next().transpose()?)
-            })
-            .map_err(anyhow::Error::from)
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM runs WHERE session_id=?1
+                         ORDER BY created_at DESC, id DESC LIMIT 1"
+            ))?;
+            let mut rows = stmt.query_map([session_id], row_to_run)?;
+            Ok(rows.next().transpose()?)
+        })
     }
 
     /// 会话列表 + 各会话最新任务摘要（侧栏运行标记），按 updated_at 降序。
@@ -526,16 +618,14 @@ impl Db {
 
     /// 进程重启后需恢复的任务（pending/running）。
     pub fn list_recoverable_runs(&self) -> anyhow::Result<Vec<Run>> {
-        self.lock()
-            .and_then(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at
-                     FROM runs WHERE status IN ('pending','running') ORDER BY created_at",
-                )?;
-                let rows = stmt.query_map([], row_to_run)?;
-                Ok(rows.collect::<Result<_, _>>()?)
-            })
-            .map_err(anyhow::Error::from)
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM runs
+                         WHERE status IN ('pending','running') ORDER BY created_at"
+            ))?;
+            let rows = stmt.query_map([], row_to_run)?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
     }
 
     /// 更新任务状态（running/phase 等，不改终态列）。
@@ -643,20 +733,18 @@ impl Db {
 
     /// 事件重放：run_id 且 id > after_id，按 id 升序。
     pub fn list_run_events(&self, run_id: &str, after_id: i64) -> anyhow::Result<Vec<RunEvent>> {
-        self.lock()
-            .and_then(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, payload FROM run_events WHERE run_id=?1 AND id>?2 ORDER BY id",
-                )?;
-                let rows = stmt.query_map(rusqlite::params![run_id, after_id], |r| {
-                    Ok(RunEvent {
-                        id: r.get(0)?,
-                        payload: r.get(1)?,
-                    })
-                })?;
-                Ok(rows.collect::<Result<_, _>>()?)
-            })
-            .map_err(anyhow::Error::from)
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, payload FROM run_events WHERE run_id=?1 AND id>?2 ORDER BY id",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![run_id, after_id], |r| {
+                Ok(RunEvent {
+                    id: r.get(0)?,
+                    payload: r.get(1)?,
+                })
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
     }
 
     /// 回写事件 payload（调用方在拿到 seq 后注入 seq 字段，保证 DB 中 payload 始终完备，
@@ -687,70 +775,60 @@ impl Db {
         Ok(v.unwrap_or(0))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_message(
-        &self,
-        session_id: &str,
-        role: &str,
-        content: Option<&str>,
-        tool_calls: Option<&str>,
-        tool_call_id: Option<&str>,
-        tool_name: Option<&str>,
-        tool_args: Option<&str>,
-        tool_result: Option<&str>,
-        prompt_tokens: Option<i64>,
-        completion_tokens: Option<i64>,
-        total_tokens: Option<i64>,
-        images: Option<&str>,
-    ) -> anyhow::Result<Message> {
+    /// 插入一条消息，返回落库后的完整行。
+    ///
+    /// 用 [`NewMessage`] 描述内容，避免 12 个位置参数的长 `None` 序列；
+    /// `kind` 与内容在同一条 INSERT 中写入，不留「内容已入库、标记未落」的中间态。
+    pub fn insert_message(&self, session_id: &str, msg: NewMessage<'_>) -> anyhow::Result<Message> {
         let ts = now();
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, images, created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, images, kind, created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             rusqlite::params![
                 session_id,
-                role,
-                content,
-                tool_calls,
-                tool_call_id,
-                tool_name,
-                tool_args,
-                tool_result,
-                prompt_tokens,
-                completion_tokens,
-                total_tokens,
+                msg.role,
+                msg.content,
+                msg.tool_calls,
+                msg.tool_call_id,
+                msg.tool_name,
+                msg.tool_args,
+                msg.tool_result,
+                msg.prompt_tokens,
+                msg.completion_tokens,
+                msg.total_tokens,
                 None::<i64>, // cache_read_tokens：insert 时不填，由 set_message_usage 回填
                 None::<i64>, // cache_write_tokens：同上
-                images,
+                msg.images,
+                msg.kind,
                 ts
             ],
         )?;
         Ok(Message {
             id: conn.last_insert_rowid(),
             session_id: session_id.into(),
-            role: role.into(),
-            content: content.map(String::from),
-            tool_calls: tool_calls.map(String::from),
-            tool_call_id: tool_call_id.map(String::from),
-            tool_name: tool_name.map(String::from),
-            tool_args: tool_args.map(String::from),
-            tool_result: tool_result.map(String::from),
-            prompt_tokens,
-            completion_tokens,
-            total_tokens,
+            role: msg.role.into(),
+            content: msg.content.map(String::from),
+            tool_calls: msg.tool_calls.map(String::from),
+            tool_call_id: msg.tool_call_id.map(String::from),
+            tool_name: msg.tool_name.map(String::from),
+            tool_args: msg.tool_args.map(String::from),
+            tool_result: msg.tool_result.map(String::from),
+            prompt_tokens: msg.prompt_tokens,
+            completion_tokens: msg.completion_tokens,
+            total_tokens: msg.total_tokens,
             cache_read_tokens: None,
             cache_write_tokens: None,
             superseded_by: None,
             compacted_at: None,
             surface_seq: None,
-            images: images.map(String::from),
-            kind: None,
+            images: msg.images.map(String::from),
+            kind: msg.kind.map(String::from),
             created_at: ts,
         })
     }
 
-    /// 幂等地插入一条「上下文段」消息（`kind='context'`）。
+    /// 插入一条「上下文段」消息（`kind='context'`）。
     ///
     /// 用于首轮把技能/规则/记忆/子代理/MCP 状态段落库；该标记使「是否已注入」成为
     /// 结构化判据（[`Db::has_context_message`]），不依赖正文前缀嗅探。
@@ -759,27 +837,13 @@ impl Db {
         session_id: &str,
         content: &str,
     ) -> anyhow::Result<Message> {
-        let mut m = self.insert_message(
+        self.insert_message(
             session_id,
-            "user",
-            Some(content),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )?;
-        let conn = self.lock()?;
-        conn.execute(
-            "UPDATE messages SET kind='context' WHERE id=?1",
-            rusqlite::params![m.id],
-        )?;
-        m.kind = Some("context".into());
-        Ok(m)
+            NewMessage {
+                kind: Some(CONTEXT_MESSAGE_KIND),
+                ..NewMessage::user(content)
+            },
+        )
     }
 
     /// 会话内是否已存在上下文段消息（`kind='context'`）。
@@ -864,8 +928,7 @@ impl Db {
         // （而不是追加到会话末尾）。无被取代行时退化为自动 id 排序。
         let mut surface_seq: Option<f64> = None;
         if !shadowed_ids.is_empty() {
-            let placeholders = std::iter::repeat("?")
-                .take(shadowed_ids.len())
+            let placeholders = std::iter::repeat_n("?", shadowed_ids.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
@@ -889,8 +952,7 @@ impl Db {
         let summary_id = tx.last_insert_rowid();
 
         if !shadowed_ids.is_empty() {
-            let placeholders = std::iter::repeat("?")
-                .take(shadowed_ids.len())
+            let placeholders = std::iter::repeat_n("?", shadowed_ids.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
@@ -924,6 +986,10 @@ impl Db {
     }
 
     /// 会话的压缩历史（按时间正序）。
+    /// 列出某会话的压缩记录（审计用）。
+    ///
+    /// 当前仅测试读取，见 [`CompactionRecord`]。
+    #[cfg(test)]
     pub fn list_compactions(&self, session_id: &str) -> anyhow::Result<Vec<CompactionRecord>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -1049,7 +1115,14 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
     })
 }
 
-/// runs 行 → Run 结构（列顺序与所有 SELECT 一致）。
+/// `runs` 表全部业务列（顺序即 [`row_to_run`] 的列序，必须与之一致）。
+///
+/// 三处查询（按 id / 会话最新 / 待恢复）共用同一份列清单：此前各自硬编码一遍，
+/// 增列时漏改一处就会让 `row_to_run` 读到错位的列。
+const RUN_COLUMNS: &str = "id, session_id, user_content, mode, images, user_message_id, \
+                           status, phase, error, created_at, updated_at, finished_at";
+
+/// runs 行 → Run 结构（列顺序与 [`RUN_COLUMNS`] 一致）。
 fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
         id: r.get(0)?,
@@ -1067,11 +1140,96 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     })
 }
 
-/// 轻量迁移：为旧库的 messages 表补齐 token 统计列。
-/// SQLite 对「duplicate column name」报错，忽略即可（新库建表时已含这些列）。
-/// 轻量迁移：为旧库的 messages 表补齐 token 统计列与压缩替换语义列，
-/// 并补建 `compactions` 审计表（新库在建表批中已创建）。
+/// 终态 run 的流式事件类型（`delta` = assistant 正文逐字、`block_delta` = 思考/工具块增量）。
+///
+/// 这类事件只为**执行期间**的实时渲染服务，且是事件日志的绝对主体（实测占 98% 字节），
+/// 终态 run 保留它们纯属死重。结构性事件（tool_start/tool_result/block_start/block_done/
+/// usage/done/error 等）体量小、语义完整，终态会话重新打开仍据此重建视图，故一律保留。
+const STREAMING_EVENT_TYPES: [&str; 2] = ["delta", "block_delta"];
+
+/// `PRAGMA auto_vacuum` 的取值：0=NONE、1=FULL、2=INCREMENTAL。
+/// 判断旧库时须与 INCREMENTAL(2) 比较——早期误用 1（FULL）会让新库走错分支。
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+/// 清理终态 run 的增长型流式事件（见 [`STREAMING_EVENT_TYPES`]）。
+///
+/// 只删终态（done/error/cancelled/interrupted）run 的事件：活跃 run 的流式事件可能仍被
+/// 重放的 SSE 订阅端消费，删掉会丢帧。`json_extract` 用 SQLite 内置 JSON1，无需额外依赖。
+/// 幂等：重复调用时无非终态之外的匹配行即不做修改。
+fn prune_stale_run_events(conn: &Connection) -> anyhow::Result<()> {
+    let removed = conn.execute(
+        "DELETE FROM run_events
+          WHERE run_id IN (
+                SELECT id FROM runs
+                 WHERE status IN ('done','error','cancelled','interrupted')
+          )
+            AND json_extract(payload, '$.type') IN (?1, ?2)",
+        rusqlite::params![STREAMING_EVENT_TYPES[0], STREAMING_EVENT_TYPES[1]],
+    )?;
+    if removed > 0 {
+        tracing::info!(count = removed, "启动维护：清理终态任务的流式事件");
+    }
+    Ok(())
+}
+
+/// 回收空闲页，把库文件占用的空间交还（或在增量模式下部分交还）文件系统。
+///
+/// 分两条路径：
+/// 1. `auto_vacuum=INCREMENTAL`（新库默认）→ `PRAGMA incremental_vacuum`，只挪动被删除页，
+///    不像完整 VACUUM 那样重写整库，可安全地在每次启动执行；
+/// 2. 旧库（此前 `auto_vacuum=NONE`，无用此方）→ 从未回收过，可能留下与有效数据等量级的
+///    空洞。此时做一次性 `VACUUM`（重写整库并顺带把 auto_vacuum 切到 INCREMENTAL 生效），
+///    仅当空闲页占比超过阈值才触发，避免每次启动都付重写代价。
+fn reclaim_free_pages(conn: &Connection) -> anyhow::Result<()> {
+    let page_count = pragma_i64(conn, "page_count");
+    let freelist_count = pragma_i64(conn, "freelist_count");
+    let page_size = pragma_i64(conn, "page_size").max(1);
+    if page_count <= 0 {
+        return Ok(());
+    }
+    let auto_vacuum = pragma_i64(conn, "auto_vacuum");
+    // 模式 2：旧库（非 INCREMENTAL）+ 空洞显著 → 一次性 VACUUM（同时把 auto_vacuum 切到 INCREMENTAL）。
+    if auto_vacuum != AUTO_VACUUM_INCREMENTAL && freelist_count > 0 {
+        let ratio = freelist_count as f64 / page_count as f64;
+        // 阈值 25%：低于此的旧库不值得重写整库；首次清理或删过大会话时触发。
+        if ratio >= 0.25 {
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            let started = std::time::Instant::now();
+            conn.execute_batch("VACUUM")?;
+            tracing::info!(
+                freed_pages = freelist_count,
+                freed_bytes = freelist_count * page_size,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "启动维护：VACUUM 回收空闲页（旧库）"
+            );
+            return Ok(());
+        }
+    }
+    // 模式 1：增量回收（对 INCREMENTAL 模式库有效；NONE 模式为 no-op）。
+    let before = freelist_count;
+    conn.execute_batch("PRAGMA incremental_vacuum")?;
+    let after = pragma_i64(conn, "freelist_count");
+    if before > after {
+        tracing::info!(
+            freed_pages = before - after,
+            freed_bytes = (before - after) * page_size,
+            "启动维护：增量回收空闲页"
+        );
+    }
+    Ok(())
+}
+
+/// 读取一个返回单个整数的 PRAGMA（`PRAGMA x` 的列名即 `x`）。缺失/非整数时返回 0。
+fn pragma_i64(conn: &Connection, name: &str) -> i64 {
+    conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+}
+
+/// 轻量迁移：为旧库的 messages 表补齐 token 统计列、压缩替换语义列、
+/// 图片列与消息种类列，并补建 `compactions` 审计表（新库在建表批中已创建）。
+///
 /// SQLite 无「ADD COLUMN IF NOT EXISTS」，用「duplicate column name」错误识别已存在的列。
+/// 列顺序必须与 [`row_to_message`] 的取值下标一致：本函数把新列追加在末尾。
 fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
     for col in [
         "prompt_tokens",
@@ -1205,17 +1363,11 @@ mod tests {
             ids.push(
                 db.insert_message(
                     &s.id,
-                    role,
-                    Some(text),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    NewMessage {
+                        role,
+                        content: Some(text),
+                        ..NewMessage::default()
+                    },
                 )
                 .unwrap()
                 .id,
@@ -1279,17 +1431,11 @@ mod tests {
         let base = db
             .insert_message(
                 &s.id,
-                "user",
-                Some("old"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewMessage {
+                    role: "user",
+                    content: Some("old"),
+                    ..NewMessage::default()
+                },
             )
             .unwrap()
             .id;
@@ -1300,17 +1446,11 @@ mod tests {
         let newer = db
             .insert_message(
                 &s.id,
-                "assistant",
-                Some("new"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewMessage {
+                    role: "assistant",
+                    content: Some("new"),
+                    ..NewMessage::default()
+                },
             )
             .unwrap()
             .id;
@@ -1340,17 +1480,11 @@ mod tests {
             ids.push(
                 db.insert_message(
                     &s.id,
-                    "user",
-                    Some(text),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    NewMessage {
+                        role: "user",
+                        content: Some(text),
+                        ..NewMessage::default()
+                    },
                 )
                 .unwrap()
                 .id,
@@ -1402,17 +1536,11 @@ mod tests {
             s_id = s.id.clone();
             db.insert_message(
                 &s.id,
-                "user",
-                Some("x"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewMessage {
+                    role: "user",
+                    content: Some("x"),
+                    ..NewMessage::default()
+                },
             )
             .unwrap();
         }
@@ -1422,6 +1550,66 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert!(msgs[0].superseded_by.is_none());
         assert_eq!(db.list_compactions(&s_id).unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `insert_context_message` 的 `kind` 标记必须与内容**同时**落库。
+    ///
+    /// 旧实现分两步（先 INSERT、再 UPDATE 打 kind），第二步失败会留下
+    /// 「内容已在、标记丢失」的行，下次启动重复注入上下文段。
+    #[test]
+    fn 上下文段一次性写入kind标记() {
+        let dir = std::env::temp_dir().join("coder-test-context-kind");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\ctx").unwrap();
+
+        let m = db.insert_context_message(&s.id, "技能清单...").unwrap();
+        assert_eq!(m.kind.as_deref(), Some(CONTEXT_MESSAGE_KIND));
+        assert!(db.has_context_message(&s.id).unwrap());
+
+        // 普通消息不得被计为上下文段
+        db.insert_message(&s.id, NewMessage::user("普通问题"))
+            .unwrap();
+        let all = db.list_messages(&s.id).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all.iter().filter(|m| m.kind.is_some()).count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 一行「构造 + 落库」的形态齐全：图片、tool_calls、tool 结果各自落到正确列。
+    #[test]
+    fn 消息构造函数写入对应列() {
+        let dir = std::env::temp_dir().join("coder-test-newmessage");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\nm").unwrap();
+
+        let calls = r#"[{"id":"c1","type":"function"}]"#;
+        let a = db
+            .insert_message(&s.id, NewMessage::assistant_calls(Some("想一下"), calls))
+            .unwrap();
+        assert_eq!(a.role, "assistant");
+        assert_eq!(a.content.as_deref(), Some("想一下"));
+        assert_eq!(a.tool_calls.as_deref(), Some(calls));
+
+        let tr = db
+            .insert_message(
+                &s.id,
+                NewMessage::tool_result("c1", "read_file", r#"{"path":"a"}"#, "文件内容"),
+            )
+            .unwrap();
+        assert_eq!(tr.role, "tool");
+        assert_eq!(tr.tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(tr.tool_name.as_deref(), Some("read_file"));
+        assert_eq!(tr.tool_result.as_deref(), Some("文件内容"));
+        assert!(tr.content.is_none(), "tool 消息正文应为 NULL");
+
+        let imgs = r#"[{"mime":"image/png","data":"AA=="}]"#;
+        let u = db
+            .insert_message(&s.id, NewMessage::user("看图").with_images(Some(imgs)))
+            .unwrap();
+        assert_eq!(u.images.as_deref(), Some(imgs));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1453,17 +1641,11 @@ mod tests {
         let m = db
             .insert_message(
                 &s.id,
-                "user",
-                Some("hello"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewMessage {
+                    role: "user",
+                    content: Some("hello"),
+                    ..NewMessage::default()
+                },
             )
             .unwrap();
         let msgs = db.list_messages(&s.id).unwrap();
@@ -1485,49 +1667,37 @@ mod tests {
         // 无 usage 的记录（历史旧数据）不计入
         db.insert_message(
             &s.id,
-            "user",
-            Some("u"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            NewMessage {
+                role: "user",
+                content: Some("u"),
+                ..NewMessage::default()
+            },
         )
         .unwrap();
         // 有 usage 的记录累加
         let m = db
             .insert_message(
                 &s.id,
-                "assistant",
-                Some("a"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(100),
-                Some(20),
-                Some(120),
-                None,
+                NewMessage {
+                    role: "assistant",
+                    content: Some("a"),
+                    prompt_tokens: Some(100),
+                    completion_tokens: Some(20),
+                    total_tokens: Some(120),
+                    ..NewMessage::default()
+                },
             )
             .unwrap();
         db.insert_message(
             &s.id,
-            "assistant",
-            Some("b"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(300),
-            Some(50),
-            Some(350),
-            None,
+            NewMessage {
+                role: "assistant",
+                content: Some("b"),
+                prompt_tokens: Some(300),
+                completion_tokens: Some(50),
+                total_tokens: Some(350),
+                ..NewMessage::default()
+            },
         )
         .unwrap();
         assert_eq!(
@@ -1565,17 +1735,11 @@ mod tests {
         let m = db
             .insert_message(
                 &s.id,
-                "user",
-                Some("hello"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewMessage {
+                    role: "user",
+                    content: Some("hello"),
+                    ..NewMessage::default()
+                },
             )
             .unwrap();
         db.set_message_usage(m.id, 10, 5, 15, 0, 0).unwrap();
@@ -1742,17 +1906,11 @@ mod tests {
         let m = db
             .insert_message(
                 &s.id,
-                "user",
-                Some("hello"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                NewMessage {
+                    role: "user",
+                    content: Some("hello"),
+                    ..NewMessage::default()
+                },
             )
             .unwrap();
         db.set_run_user_message(&run.id, m.id).unwrap();
@@ -1910,17 +2068,12 @@ mod tests {
         // user 消息携带图片
         db.insert_message(
             &s.id,
-            "user",
-            Some("看图"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(imgs),
+            NewMessage {
+                role: "user",
+                content: Some("看图"),
+                images: Some(imgs),
+                ..NewMessage::default()
+            },
         )
         .unwrap();
         let hist = db.load_history(&s.id).unwrap();
@@ -1929,21 +2082,104 @@ mod tests {
         // 无图消息 images 为 NULL
         db.insert_message(
             &s.id,
-            "assistant",
-            Some("好的"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            NewMessage {
+                role: "assistant",
+                content: Some("好的"),
+                ..NewMessage::default()
+            },
         )
         .unwrap();
         let hist = db.load_history(&s.id).unwrap();
         assert!(hist[1].images.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 启动维护只清理**终态** run 的流式事件（delta/block_delta），
+    /// 保留结构性事件与活跃 run 的全部事件。
+    #[test]
+    fn prune_removes_only_stale_streaming_events() {
+        let dir = std::env::temp_dir().join("coder-test-prune-events");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+
+        // 终态 run：流式事件应被清理，结构性事件保留
+        let done = db.create_run(&s.id, "t", None, None).unwrap();
+        db.append_run_event(&done.id, r#"{"type":"delta","text":"a"}"#)
+            .unwrap();
+        db.append_run_event(&done.id, r#"{"type":"block_delta","data":{"text":"b"}}"#)
+            .unwrap();
+        db.append_run_event(&done.id, r#"{"type":"tool_start","tool":"read_file"}"#)
+            .unwrap();
+        db.append_run_event(&done.id, r#"{"type":"done","text":"x"}"#)
+            .unwrap();
+        db.finish_run(&done.id, "done", None).unwrap();
+
+        // 活跃 run：即使含流式事件也必须原样保留（重放订阅端可能仍在消费）
+        let active = db.create_run(&s.id, "t2", None, None).unwrap();
+        db.append_run_event(&active.id, r#"{"type":"delta","text":"c"}"#)
+            .unwrap();
+
+        prune_stale_run_events(&db.lock().unwrap()).unwrap();
+
+        let done_events: Vec<String> = db
+            .list_run_events(&done.id, 0)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.payload)
+            .collect();
+        assert_eq!(done_events.len(), 2, "终态 run 只剩结构性事件");
+        assert!(done_events.iter().any(|p| p.contains("tool_start")));
+        assert!(done_events.iter().any(|p| p.contains("\"done\"")));
+        assert!(!done_events.iter().any(|p| p.contains("delta")));
+
+        let active_events = db.list_run_events(&active.id, 0).unwrap();
+        assert_eq!(active_events.len(), 1, "活跃 run 的事件不得被清理");
+
+        // 幂等：重复清理不再改动
+        prune_stale_run_events(&db.lock().unwrap()).unwrap();
+        assert_eq!(db.list_run_events(&done.id, 0).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 打开新库后 `auto_vacuum` 应为 INCREMENTAL（空闲页可被增量回收）。
+    #[test]
+    fn new_db_enables_incremental_auto_vacuum() {
+        let dir = std::env::temp_dir().join("coder-test-autovacuum");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        assert_eq!(pragma_i64(&db.lock().unwrap(), "auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 删除会话后回收空闲页：库文件页数应回落，不再只涨不缩。
+    #[test]
+    fn reclaim_shrinks_file_after_session_delete() {
+        let dir = std::env::temp_dir().join("coder-test-reclaim");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        // 塞入足以占据若干页的正文
+        for i in 0..200 {
+            db.insert_message(
+                &s.id,
+                NewMessage {
+                    role: "assistant",
+                    content: Some(&"x".repeat(2000)),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+            let _ = i;
+        }
+        let pages_before = pragma_i64(&db.lock().unwrap(), "page_count");
+        db.delete_session(&s.id).unwrap();
+        reclaim_free_pages(&db.lock().unwrap()).unwrap();
+        let pages_after = pragma_i64(&db.lock().unwrap(), "page_count");
+        assert!(
+            pages_after < pages_before,
+            "回收后页数应下降：{pages_after} !< {pages_before}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

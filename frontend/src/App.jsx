@@ -4,7 +4,7 @@ import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import DOMPurify from 'dompurify'
 import {
-  getSessions, getMessages, createSession, deleteSession, togglePin, getAgents,
+  getSessions, getMessages, createSession, deleteSession, togglePin, getAgents, setSessionModel,
   getSettings, putSettings, getTools, getSkills, getFiles,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,

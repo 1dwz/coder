@@ -60,6 +60,7 @@ pub fn load_models(db: &Db) -> Vec<ModelCfg> {
 }
 
 /// 当前选中的模型；未设置时取第一个。base_url 为空视作未配置（mock 模式）。
+#[cfg(test)]
 pub fn active_model(db: &Db) -> Option<ModelCfg> {
     active_model_for_session(db, None)
 }

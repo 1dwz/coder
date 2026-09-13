@@ -32,6 +32,7 @@
 //! （与 `rules.rs` 同一策略）。正文截断 [`PER_AGENT_MAX_BYTES`]，
 //! 数量上限 [`MAX_AGENT_COUNT`]。**内置两种永远存在**，即便文件系统全空。
 
+use crate::text::truncate_bytes_with_note;
 use serde::Serialize;
 use std::path::Path;
 
@@ -79,8 +80,13 @@ const GENERAL_INSTRUCTIONS: &str = "\
 1. 先复述任务目标与验收标准，列出计划步骤；
 2. 需要真实操作时直接调用工具（读写文件、执行命令），不要用文字描述代替执行；
 3. 能并行的独立操作在同一回合并行发起，减少往返；
-4. 完成后给出结论：做了什么、key 发现（附 文件:行 等可定位证据）、遗留问题；
-5. 只做任务范围内的事，不顺手重构无关代码；遇到范围外改动需求先停下说明。";
+4. 只做任务范围内的事，不顺手重构无关代码，遇到范围外改动需求先停下说明；
+5. 你已知的信息仅来自任务描述，对主会话的对话历史一无所知，缺什么背景就按任务描述推断或明确说明。
+
+完成汇报（返回值即交回给主代理的摘要，过长会挤占其上下文）：
+- 结论先行，用要点而非段落，不复述你的完整过程；
+- 给出做了什么、关键发现（附 文件:行 等可定位证据）、创建或修改的文件、遇到的问题；
+- 涉及外部副作用时，给出可验证句柄（URL / ID / 绝对路径），不要只声称成功。";
 
 /// 内置「研究分析子代理」：只读、系统性、给证据链。
 const RESEARCH_INSTRUCTIONS: &str = "\
@@ -92,8 +98,12 @@ const RESEARCH_INSTRUCTIONS: &str = "\
 2. 系统性检索：用搜索/读取工具遍历相关文件与符号，不凭记忆臆断；
 3. 每条结论必须可追溯：给出 文件:行 或命令输出等证据，区分「事实」与「推断」；
 4. 覆盖反例与边界：主动寻找与初步结论矛盾的信息，说明为何不采纳；
-5. 输出结构化报告：结论先行 → 证据链 → 存疑处 → 建议下一步；
-6. 不做笼统评价（如「代码质量不错」），只给可验证的具体项。";
+5. 不做笼统评价（如「代码质量不错」），只给可验证的具体项。
+
+完成汇报（返回值即交回给主代理的摘要，过长会挤占其上下文）：
+- 结论先行 → 证据链 → 存疑处 → 建议下一步；
+- 用要点而非段落，不复述你的检索过程，不粘贴大段原文；
+- 无法证实的部分明确标注为「未能获取」，不要编造。";
 
 /// 两个内置子代理定义。
 pub fn builtins() -> Vec<Agent> {
@@ -159,27 +169,18 @@ fn parse_frontmatter(text: &str) -> (String, String, String, Vec<String>, &str) 
     (name, desc, when, tools, body)
 }
 
-/// 截断到字节上限（UTF-8 边界安全）并标注。
-fn truncate_bytes(s: &str, limit: usize) -> String {
-    if s.len() <= limit {
-        return s.to_string();
-    }
-    let mut end = limit;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n…（子代理指令过长，已截断）", &s[..end])
-}
-
 /// 解析单个子代理定义文件。文件名用于回退类型名。
 fn read_agent(path: &Path, file_name: &str) -> Option<Agent> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    // 与 rules.rs / identity.rs 同一解码口径：GBK 等非 UTF-8 定义文件（中文 Windows
+    // 常见）必须正确转码，否则会被整体丢弃且用户无从得知。
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
         Err(e) => {
             tracing::warn!("子代理定义读取失败，已跳过: {} ({e})", path.display());
             return None;
         }
     };
+    let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
     let (fm_name, fm_desc, when, tools, body) = parse_frontmatter(&text);
     let fallback = Path::new(file_name)
         .file_stem()
@@ -190,7 +191,11 @@ fn read_agent(path: &Path, file_name: &str) -> Option<Agent> {
     } else {
         fm_name.trim().to_string()
     };
-    let instructions = truncate_bytes(body.trim(), PER_AGENT_MAX_BYTES);
+    let instructions = truncate_bytes_with_note(
+        body.trim(),
+        PER_AGENT_MAX_BYTES,
+        "…（子代理指令过长，已截断）",
+    );
     if instructions.is_empty() {
         tracing::warn!("子代理定义 {} 无指令正文，已跳过: {}", name, path.display());
         return None;

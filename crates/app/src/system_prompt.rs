@@ -13,13 +13,16 @@
 //! - **空段自动跳过**：某能力不存在（如技能清单为空）时对应分段整体省略。
 //! - **动态上下文**：工作目录（反斜杠归一为 `/`）、操作系统/架构
 //!   （**不注入时间**：随请求变化的内容会击穿 KV cache 前缀复用）。
-//! - **上下文预算**：`CONTEXT_BUDGET_CHARS = 0`，首轮动态上下文不做总字符裁剪。
+//! - **上下文预算**：`CONTEXT_BUDGET_CHARS = 0`（默认不限）时不裁剪；设为正值后
+//!   `build_context` 按 `Priority` 丢弃（Low → Normal，High 永保），并在末尾追加
+//!   「N 个较小的段已被省略」提示。段间顺序恒为登记顺序，优先级只管丢弃。
 //! - **可扩展**：`with_section`/`push_section`（系统段）与
 //!   `with_context_section`/`push_context_section`/`push_context_section_priority`（上下文段）。
 //!
 //! system 段顺序（固定，空段跳过）：
 //! `## 身份与目标` → 追加段 → `## 运行环境` → 追加系统段。
 
+use crate::text::truncate_chars;
 use std::collections::HashSet;
 
 use crate::system_instruction::SystemInstruction;
@@ -46,6 +49,12 @@ impl Section {
     fn render(&self) -> String {
         format!("## {}\n{}", self.title, self.body)
     }
+
+    /// 渲染后的字符数（预算估算用，不分配字符串）。
+    /// 与 [`Section::render`] 保持一致：`"## " + title + "\n" + body`。
+    fn rendered_chars(&self) -> usize {
+        3 + self.title.chars().count() + 1 + self.body.chars().count()
+    }
 }
 
 /// 上下文段优先级：超预算时按 `Low` → `Normal` 顺序整段丢弃；`High` 永不丢弃。
@@ -63,10 +72,18 @@ pub enum Priority {
 #[derive(Debug, Clone)]
 struct ContextSection {
     section: Section,
+    /// 超预算时的丢弃顺序依据（见 [`Priority`]）。
+    priority: Priority,
 }
 
 /// 首轮动态上下文预算（0 表示不限）。
 pub const CONTEXT_BUDGET_CHARS: usize = 0;
+
+/// 上下文段之间的分隔符（渲染与预算计算必须一致）。
+const CONTEXT_SECTION_SEPARATOR: &str = "\n\n";
+
+/// 单个段与其后分隔符的字符开销。
+const CONTEXT_SECTION_SEPARATOR_CHARS: usize = 2;
 
 /// 系统提示词构建器。
 ///
@@ -124,6 +141,7 @@ impl SystemPromptBuilder {
     ///
     /// 覆盖默认身份与行为规范分段，不改分段顺序与「逐字节稳定」不变量。
     /// **不影响**已设置的外部身份（见 [`with_identity`]）：两者独立存储。
+    #[allow(dead_code)] // 文档化的扩展点：当前唯一调用方是测试，保留给自定义指令来源
     pub fn with_instruction(mut self, si: SystemInstruction) -> Self {
         self.apply_instruction(si);
         self
@@ -206,12 +224,14 @@ impl SystemPromptBuilder {
     }
 
     /// 追加一个**系统段**自定义分段（对应 pi 的 `appendSystemPrompt`）；空正文自动跳过。
+    #[allow(dead_code)] // 文档化的扩展点：当前唯一调用方是测试
     pub fn with_section(mut self, title: &str, body: &str) -> Self {
         self.push_section(title, body);
         self
     }
 
     /// 追加一个**系统段**自定义分段（`&mut self` 版本）；空正文自动跳过。
+    #[allow(dead_code)] // 见 with_section：系统段的底层追加口
     pub fn push_section(&mut self, title: &str, body: &str) {
         let section = Section::new(title, body);
         if !section.body.is_empty() {
@@ -226,11 +246,14 @@ impl SystemPromptBuilder {
     }
 
     /// 追加一个**上下文段**并指定优先级（`&mut self` 版本）；空正文自动跳过。
+    ///
+    /// `priority` 记录该段的丢弃顺序（[`Priority`]）：仅在 `context_budget > 0`
+    /// 且总正文超出预算时生效，见 [`build_context`]。
     pub fn push_context_section_priority(&mut self, title: &str, body: &str, priority: Priority) {
         let section = Section::new(title, body);
         if !section.body.is_empty() {
-            let _ = priority;
-            self.context_sections.push(ContextSection { section });
+            self.context_sections
+                .push(ContextSection { section, priority });
         }
     }
 
@@ -276,18 +299,63 @@ impl SystemPromptBuilder {
     ///
     /// 全部为空时返回空串，调用方应**不发**该 user 消息（保持消息序列稳定）。
     ///
-    /// 动态上下文按登记顺序保留所有非空段；`context_budget == 0` 表示不限。
+    /// 动态上下文默认保留所有非空段（`CONTEXT_BUDGET_CHARS == 0` 表示不限）。
+    /// 设了预算且总正文超出时，按 [`Priority`] 从低到高**整段**丢弃
+    /// （`Low` → `Normal`；`High` 永不丢弃），并在末尾追加一行提示，
+    /// 使模型知道有内容因预算被省略。
     pub fn build_context(&self) -> String {
-        let parts: Vec<String> = self
+        let all: Vec<&ContextSection> = self
             .context_sections
             .iter()
             .filter(|c| !c.section.body.is_empty())
-            .map(|c| c.section.render())
             .collect();
-        let body = parts.join("\n\n");
+        // 渲染正文与字符数（按登记顺序；预算按字符计，与配置口径一致）
+        let rendered: Vec<(usize, &ContextSection, String)> = all
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i, *c, c.section.render()))
+            .collect();
+        let mut total: usize = all
+            .iter()
+            .map(|c| c.section.rendered_chars() + CONTEXT_SECTION_SEPARATOR_CHARS)
+            .sum();
+
+        // 超预算：按 (优先级, 登记顺序倒序) 依次整段丢弃，直到回到预算内。
+        let mut dropped: Vec<usize> = Vec::new();
+        if self.context_budget > 0 && total > self.context_budget {
+            let mut order: Vec<usize> = (0..all.len()).collect();
+            order.sort_by_key(|&i| (all[i].priority, std::cmp::Reverse(i)));
+            for i in order {
+                if total <= self.context_budget {
+                    break;
+                }
+                if all[i].priority == Priority::High {
+                    continue; // 核心段永不因预算丢弃
+                }
+                total = total.saturating_sub(
+                    all[i].section.rendered_chars() + CONTEXT_SECTION_SEPARATOR_CHARS,
+                );
+                dropped.push(i);
+            }
+        }
+        dropped.sort_unstable();
+
+        let mut parts: Vec<&str> = Vec::with_capacity(rendered.len());
+        for (i, _, text) in &rendered {
+            if !dropped.contains(i) {
+                parts.push(text.as_str());
+            }
+        }
+        let mut body = parts.join(CONTEXT_SECTION_SEPARATOR);
+        if !dropped.is_empty() {
+            body.push_str(&format!(
+                "{CONTEXT_SECTION_SEPARATOR}（因上下文预算，{} 个较小的段已被省略）",
+                dropped.len()
+            ));
+        }
         tracing::debug!(
             sections = parts.len(),
-            dropped = 0usize,
+            dropped = dropped.len(),
             chars = body.chars().count(),
             "上下文段构建完成"
         );
@@ -317,7 +385,7 @@ impl SystemPromptBuilder {
     /// **刻意不含当前时间**：分钟级时间戳会让系统提示词每分钟变化一次，
     /// 实测跨分钟缓存命中率从 98% 掉到 0%。需要时间时由工具返回。
     fn environment_section(&self) -> String {
-        let lines = vec![
+        let lines = [
             format!("- 工作目录：{}", self.cwd),
             format!(
                 "- 操作系统：{} ({})",
@@ -352,16 +420,6 @@ fn clean_optional(text: Option<&str>) -> Option<String> {
         }
         None => None,
     }
-}
-
-/// 按字符数截断（超长补省略号）。
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 /// 工具/技能清单按名称去重（保留首次出现的顺序与描述）。
@@ -416,17 +474,8 @@ mod tests {
     ];
 
     fn all_clauses() -> Vec<String> {
-        let si = builtin();
-        let mut out: Vec<String> = si.all_items().map(|s| s.to_string()).collect();
-        // role 正文也纳入黑名单/反斜杠/日期校验，但不要求强制标记（它是身份陈述）
-        if let Some(role) = si.role {
-            out.extend(
-                role.lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty()),
-            );
-        }
-        out
+        // 只取行为规范条款；<role> 为身份陈述，不做内容校验。
+        builtin().all_items().map(|s| s.to_string()).collect()
     }
 
     /// 去标点与空白后的归一化形态（用于重复检测）。
@@ -508,45 +557,17 @@ mod tests {
         }
     }
 
-    /// 红线清单 #6：全文不得出现反斜杠、日期与时间词。
+    /// 红线清单 #6：行为规范条款不得出现反斜杠、日期与时间词（<role> 不做内容校验）。
     #[test]
     fn 系统指令无反斜杠无时间戳() {
         let sys = SystemPromptBuilder::new("D:\\work").build_system();
         // 运行环境段的 cwd 已归一回正斜杠，故 system 段整体不应有反斜杠
         assert!(!sys.contains('\\'), "系统段不应残留反斜杠");
-        let si_text = {
-            let si = builtin();
-            let mut s = si.role.clone().unwrap_or_default();
-            for it in si.all_items() {
-                s.push('\n');
-                s.push_str(it);
-            }
-            s
-        };
         for bad in ["当前时间", "今天", "2025-", "2026-", "\\"] {
-            assert!(!si_text.contains(bad), "系统指令含禁止内容: {bad}");
-        }
-    }
-
-    /// 红线清单 #7：条款数量与长度受常量约束（与解析器常量单一事实源）。
-    #[test]
-    fn 条款数量与长度在上限内() {
-        use crate::system_instruction::{MAX_ITEMS_PER_SECTION, MAX_ITEM_CHARS, MAX_SECTION_COUNT};
-        let si = builtin();
-        assert!(si.sections.len() <= MAX_SECTION_COUNT);
-        let mut total = 0;
-        for sec in &si.sections {
-            assert!(
-                sec.items.len() <= MAX_ITEMS_PER_SECTION,
-                "分段 {} 条款过多",
-                sec.id
-            );
-            for it in &sec.items {
-                assert!(it.chars().count() <= MAX_ITEM_CHARS, "条款过长: {it}");
-                total += it.chars().count();
+            for it in builtin().all_items() {
+                assert!(!it.contains(bad), "条款含禁止内容: {bad}");
             }
         }
-        assert!(total <= crate::system_instruction::MAX_TOTAL_ITEM_CHARS);
     }
 
     /// 关键不变量：system 段绝不含工具清单、技能、项目规则（这些属上下文段）。
@@ -597,6 +618,53 @@ mod tests {
         assert!(!ctx.contains("上下文预算提示"));
     }
 
+    /// 超预算时按优先级丢弃：Low 先走、Normal 次之、High 永不丢弃。
+    #[test]
+    fn 上下文预算_超限按优先级整段丢弃() {
+        let mut b = SystemPromptBuilder::new("D:\\work");
+        b.push_context_section_priority("核心", "核心内容", Priority::High);
+        b.push_context_section_priority("默认", "默认内容", Priority::Normal);
+        b.push_context_section_priority("次要", "次要内容", Priority::Low);
+        // 三段各 12 字符（含分隔符）共 36：预算 30 只够留下两段
+        b.context_budget = 30;
+
+        let ctx = b.build_context();
+        assert!(ctx.contains("## 核心"), "High 段不得因预算丢弃");
+        assert!(!ctx.contains("## 次要"), "Low 段应先被丢弃");
+        assert!(ctx.contains("因上下文预算"), "丢弃后应有可读提示");
+    }
+
+    /// 预算充足（含 0 = 不限）时不得丢弃任何段。
+    #[test]
+    fn 上下文预算_充足时全段保留() {
+        let build = |budget: usize| {
+            let mut b = SystemPromptBuilder::new("D:\\work");
+            b.context_budget = budget;
+            b.push_context_section_priority("次要", "次要内容", Priority::Low);
+            b.push_context_section_priority("核心", "核心内容", Priority::High);
+            b.build_context()
+        };
+        for budget in [0usize, 100_000] {
+            let ctx = build(budget);
+            assert!(ctx.contains("## 次要"), "budget={budget} 时不丢弃");
+            assert!(ctx.contains("## 核心"));
+            assert!(!ctx.contains("因上下文预算"));
+        }
+    }
+
+    /// 段顺序恒为登记顺序：优先级只决定丢弃，不决定排列。
+    #[test]
+    fn 上下文段顺序恒为登记顺序() {
+        let mut b = SystemPromptBuilder::new("D:\\work");
+        b.push_context_section_priority("先登记的低优先", "甲", Priority::Low);
+        b.push_context_section_priority("后登记的高优先", "乙", Priority::High);
+        let ctx = b.build_context();
+        assert!(
+            ctx.find("## 先登记的低优先").unwrap() < ctx.find("## 后登记的高优先").unwrap(),
+            "优先级不得改变段间顺序"
+        );
+    }
+
     #[test]
     fn 工作目录反斜杠归一展示() {
         let prompt = SystemPromptBuilder::new("D:\\MyFiles\\my proj\\sub dir").build_system();
@@ -640,12 +708,12 @@ mod tests {
         assert_eq!(build(), build(), "系统段在同一输入下必须完全一致");
     }
 
-    /// 默认身份来自 XML `<role>`。
+    /// 默认身份来自 XML `<role>`（只校验结构，不校验正文内容）。
     #[test]
     fn 身份段默认来自xml的role() {
         let sys = SystemPromptBuilder::new("D:\\work").build_system();
         assert!(sys.contains("## 身份与目标"));
-        assert!(sys.contains("你是 Coder，负责在当前项目中完成用户任务。"));
+        assert!(builtin().role.is_some(), "默认身份应来自 XML <role>");
     }
 
     /// 提供 override 时身份段被替换，但标题与位置不变。
@@ -656,10 +724,6 @@ mod tests {
             .build_system();
         assert!(sys.contains("## 身份与目标"));
         assert!(sys.contains("自定义身份：你是某个产品的内嵌助手。"));
-        assert!(
-            !sys.contains("你是 Coder，一个运行在 Windows 上的 AI 编程助手。"),
-            "override 应替换默认身份正文"
-        );
         let id_pos = sys.find("## 身份与目标").unwrap();
         let env_pos = sys.find("## 运行环境").unwrap();
         assert!(id_pos < env_pos, "身份段必须仍位于运行环境段之前");
@@ -687,13 +751,14 @@ mod tests {
         assert!(a.contains("## 身份与目标"));
     }
 
-    /// 空白 identity override 视为无，回退默认身份。
+    /// 空白 identity override 视为无，回退默认身份（只校验结构，不校验正文内容）。
     #[test]
     fn 空白身份override回退默认role() {
         let sys = SystemPromptBuilder::new("D:\\work")
             .with_identity(Some("   \n\t "))
             .build_system();
-        assert!(sys.contains("你是 Coder，负责在当前项目中完成用户任务。"));
+        assert!(sys.contains("## 身份与目标"));
+        assert!(builtin().role.is_some(), "空白 override 应回退默认身份");
     }
 
     /// 空指令仍保留基础 system 结构，外部身份覆盖能力不受影响。

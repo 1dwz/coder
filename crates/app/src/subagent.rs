@@ -28,7 +28,7 @@
 //! # 无人值守联动（全自动闭环）
 //!
 //! autopilot 主任务 → autopilot runner 调用 agent 循环 → 主 agent 派发 `spawn_subagent`
-//! → 子代理在独立子会话中执行（并发上限 4，失败自动重试 3 次，退避 3s/9s）
+//! → 子代理在独立子会话中执行（并发上限 5，失败自动重试 3 次，退避 3s/9s）
 //! → 结果回填主会话 → 主 agent 汇总 → autopilot 落盘退出。全链路无需人工介入。
 //!
 //! # 查看记录（由集成者把本模块 router() merge 进主路由）
@@ -50,6 +50,7 @@
 //!    `subagent::parse_args(&args)` → `subagent::execute(...)`，把返回 JSON 序列化为 tool result；
 //!    若需实时进度，可把 `mpsc::Sender<SubagentEvent>` 经 `on_event` 传入并在集成层转成 SSE 事件。
 
+use crate::text::truncate_bytes_with_note;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -340,18 +341,6 @@ fn set_session_title(db: &Db, session_id: &str, title: &str) -> anyhow::Result<(
 /// 结果入库与回填的截断上限：20KB。
 pub const RESULT_TRUNCATE_BYTES: usize = 20 * 1024;
 
-/// 按字节截断文本，回退到 UTF-8 字符边界，不切断多字节字符。
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n…（结果过大，已截断前 {max_bytes} 字节）", &s[..end])
-}
-
 // ---------------------------------------------------------------------------
 // 工具定义（内置工具 spawn_subagent，供主 agent 的 LLM 调用）
 // ---------------------------------------------------------------------------
@@ -365,7 +354,7 @@ pub fn tool_def() -> ToolSchema {
         r#type: "function".into(),
         function: serde_json::json!({
             "name": TOOL_NAME,
-            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 4），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。可用 `agent` 字段选择子代理类型（见系统提示中的子代理类型清单，如 general/research 或自定义类型）。",
+            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 5），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。可用 `agent` 字段选择子代理类型（见系统提示中的子代理类型清单，如 general/research 或自定义类型）。子代理对你的对话历史一无所知，它需要的全部背景都要写进 task；其返回结论是自述而非已核实的事实，涉及外部副作用（写远端/发布/上传）时须要求可验证句柄并由你自行核实。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -463,7 +452,7 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
 // ---------------------------------------------------------------------------
 
 /// 子任务并发上限。
-pub const MAX_CONCURRENCY: usize = 4;
+pub const MAX_CONCURRENCY: usize = 5;
 /// 单个子任务最大尝试次数（含首次）。
 pub const MAX_ATTEMPTS: usize = 3;
 /// 退避表：第 attempt 次失败后、下次重试前的等待秒数（下标 attempt-1）。
@@ -675,7 +664,11 @@ async fn run_single(
         match outcome {
             Some(text) if !text.trim().is_empty() => {
                 run.status = RunStatus::Done;
-                run.result = Some(truncate_utf8(&text, RESULT_TRUNCATE_BYTES));
+                run.result = Some(truncate_bytes_with_note(
+                    &text,
+                    RESULT_TRUNCATE_BYTES,
+                    &format!("…（结果过大，已截断前 {RESULT_TRUNCATE_BYTES} 字节）"),
+                ));
                 run.error = None;
                 run.updated_at = now();
                 let _ = db_save_run(&state.db, &run);
@@ -855,7 +848,12 @@ pub async fn execute(
             "session_id": run.session_id,
             "attempts": run.attempts,
         });
-        let obj = entry.as_object_mut().expect("entry 一定是 object");
+        let Some(obj) = entry.as_object_mut() else {
+            // 结构不符预期时仍然把结果交出去，而不是 panic 掉派发线程。
+            tracing::warn!("子任务结果不是 object，跳过结果改写: {}", run.id);
+            results.push(entry);
+            continue;
+        };
         // 发生过重试（attempts>1）时附上失败历史：主 agent 据此判断该子任务是否可靠
         // （「瞬时失败后恢复」vs「反复失败勉强成功」），决定是否重派或换方案。
         if run.attempts > 1 && !run.retry_history.is_empty() {
@@ -1224,27 +1222,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 结果截断的**落库形态**：拼接后的完整文案（截断点 + 提示语）语义保持。
+    /// 截断本身的 UTF-8 边界契约由 `text::tests` 覆盖，这里只验调用侧的组装。
     #[test]
-    fn truncate_respects_utf8_boundary() {
-        // 未超限：原样返回
-        let s = "你好，世界";
-        assert_eq!(truncate_utf8(s, 1024), s);
-
-        // 超限：截断点不落在多字节字符中间
-        // "汉" 占 3 字节，10 字节上限恰好落在第 4 个"汉"（字节 9..12）的中间
+    fn 结果截断文案含提示语且保留合法前缀() {
         let s = "汉".repeat(10); // 30 字节
-        let out = truncate_utf8(&s, 10);
-        // 前缀必须是合法 UTF-8 且正好 3 个"汉"（9 字节 ≤ 10，12 字节 > 10）
-        assert!(out.starts_with("汉汉汉"));
-        assert!(!out.starts_with("汉汉汉汉"));
-        // 截断结果整体仍是合法字符串（String 构造本身已保证，这里显式验证前缀可解析）
-        let prefix = &out[..out.find('\n').unwrap()];
-        assert!(std::str::from_utf8(prefix.as_bytes()).is_ok());
-
-        // ASCII 文本按精确字节截断
-        let s = "a".repeat(30);
-        let out = truncate_utf8(&s, 10);
-        assert!(out.starts_with(&"a".repeat(10)));
+        let out = crate::text::truncate_bytes_with_note(&s, 10, "…（结果过大，已截断）");
+        assert!(!out.starts_with("汉汉汉汉"), "不得切进第 4 个字");
         assert!(out.contains("已截断"));
+
+        // 未超限时前缀原样，提示语仍由调用方负责拼接
+        let small = "你好，世界";
+        assert_eq!(crate::text::truncate_bytes(small, 1024), small);
     }
 }

@@ -813,6 +813,8 @@ mod tests {
         // env 是进程级全局：与其他改动 CODER_DATA_DIR 的测试（identity/agents，
         // 均持 paths::ENV_LOCK）并行时会互相踩踏（set/remove 竞态导致读到别人的目录），
         // 必须持 ENV_LOCK 串行化。旧注释声称串行但未加锁——全量并行跑时偶发 FAIL。
+        // 测试专用：故意跨 await 持锁，串行化整个用例（含异步执行段）。
+        // 生产代码不持此锁，故不影响 runtime。
         let _guard = crate::paths::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -874,8 +876,12 @@ mod tests {
     /// 回归护栏（§94）：尝试执行期间取消到达（DB 已标 cancelled、runner 仍返回成功
     /// 文本）时，终态必须是 Cancelled——不得被 Done 覆盖（旧实现静默吞掉用户取消，
     /// 任务照常完成并写 done 结果文件）。
+    // 见上方说明：测试串行化需要跨 await 持 std Mutex。
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn 取消竞态_执行中取消不被done覆盖() {
+        // 测试专用：故意跨 await 持锁，串行化整个用例（含异步执行段）。
+        // 生产代码不持此锁，故不影响 runtime。
         let _guard = crate::paths::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

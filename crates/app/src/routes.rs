@@ -232,7 +232,7 @@ async fn delete_session(
 #[derive(Debug, Deserialize)]
 struct ListSessionsQuery {
     /// 是否把子代理子会话也计入列表（默认 false = 只看用户任务）。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_or_int")]
     include_subagents: bool,
 }
 

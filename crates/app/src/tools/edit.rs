@@ -504,7 +504,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello world\n");
 
         // 清理（先解除只读才能删除）
+        // Windows 测试清理：解除本测试自己设置的只读属性才能删目录。
+        // 本项目仅面向 Windows（`set_readonly(false)` 在 Unix 上等价于 world-writable，
+        // 但该分支在 Unix 上不会执行到——只读文件语义不同，测试前提不成立）。
         let mut perms = std::fs::metadata(&f).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         let _ = std::fs::set_permissions(&f, perms);
         let _ = std::fs::remove_dir_all(&d);

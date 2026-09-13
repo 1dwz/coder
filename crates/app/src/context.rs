@@ -92,6 +92,10 @@ impl Default for CompactionConfig {
 }
 
 /// 上下文窗口实时统计快照。
+///
+/// 仅测试使用：生产路径直接调 [`needs_compaction`]，无需先算一遍全量估算
+/// （`stats_with_config` 会为此额外扫描整个消息序列）。
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextStats {
     /// 当前消息序列的估算总 token 数。
@@ -109,6 +113,7 @@ pub struct ContextStats {
 /// `context_window == 0` 表示不限窗口：`used_ratio` 为 0.0、永不触发压缩。
 /// 单遍估算：直接比较已算出的 `total_tokens` 与预算，不再调用 [`needs_compaction`]
 /// 重复扫描整段消息（后者会再跑一次 [`est_total_tokens`]）。
+#[cfg(test)]
 pub fn stats_with_config(
     messages: &[ChatMessage],
     context_window: u64,
@@ -124,7 +129,7 @@ pub fn stats_with_config(
     let needs = if context_window == 0 || !cfg.enabled {
         false
     } else {
-        total_tokens > context_window.saturating_sub(cfg.reserve_tokens)
+        total_tokens > trigger_budget(context_window, cfg)
     };
     ContextStats {
         total_tokens,
@@ -136,8 +141,13 @@ pub fn stats_with_config(
 
 /// 压缩触发判断（对齐 pi：`contextTokens > contextWindow - reserveTokens`）。
 ///
-/// 仅当 `context_window > 0` 且 `cfg.enabled` 时才可能触发；
-/// 窗口不大于 reserve_tokens 时预算为 0，任何非空内容都会触发。
+/// 仅当 `context_window > 0` 且 `cfg.enabled` 时才可能触发。
+///
+/// **小窗口地板**（参考 NousResearch/hermes-agent 的 `_MIN_CTX_TRIGGER_RATIO`）：当预留
+/// 超过窗口的 15%（`reserve_tokens > window * 0.15`，如小模型 8K 窗口配 16K 预留）时，
+/// 若直接按 `window - reserve` 计算，预算会被压到 0 甚至负值——**任何内容都触发压缩**，
+/// 于是每轮都在压、压完还超、无限空转。此时把预算下限抬到窗口的 85%，
+/// 保证「绝不会在远未填满时触发」，同时仍给小窗口留出确定可用的输入预算。
 pub fn needs_compaction(
     messages: &[ChatMessage],
     context_window: u64,
@@ -146,8 +156,22 @@ pub fn needs_compaction(
     if context_window == 0 || !cfg.enabled {
         return false;
     }
-    let budget = context_window.saturating_sub(cfg.reserve_tokens);
+    let budget = trigger_budget(context_window, cfg);
     est_total_tokens(messages) > budget
+}
+
+/// 压缩的触发预算（`needs_compaction` 与统计共用同一口径，避免两处判据漂移）。
+///
+/// 常规为 `window - reserve_tokens`；当预留过大（`reserve_tokens > window * 15%`）时，
+/// 预算会塌缩到 0：此时取 `window * 85%` 作为地板，防止小窗口每轮空转触发。
+fn trigger_budget(context_window: u64, cfg: &CompactionConfig) -> u64 {
+    let naive = context_window.saturating_sub(cfg.reserve_tokens);
+    let floor = context_window * 85 / 100;
+    if naive < floor {
+        floor
+    } else {
+        naive
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +214,7 @@ Rules:
 - Output only the checkpoint text: do not call any tool or take any other action.
 - If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure."#;
 
-//// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 // 消息组切分（组完整性核心）
 // ---------------------------------------------------------------------------
 /// 将消息体切分为「消息组」：assistant(带 tool_calls) 与其后所有 tool 消息同组；
@@ -257,7 +281,7 @@ fn split_system(messages: &[ChatMessage]) -> (Option<ChatMessage>, &[ChatMessage
 /// 装箱的 `FnOnce(SummarizationInput) -> BoxFuture<'static, anyhow::Result<String>>`：
 /// - 入参是 [`SummarizationInput`]：回放的对话前缀 + 末尾指令；
 /// - 返回 future 必须 `'static`（回调内部持有克隆出的 client/配置即可）；
-/// - 返回 `Err` 时 [`compact`] 直接向上传播，由调用方决定降级（如改用 [`trim_hard`]）。
+/// - 返回 `Err` 时 [`compact`] 直接向上传播，由调用方决定降级（如改用 [`trim_hard_report`]）。
 ///
 /// 用 LLM 实例化示例：
 /// ```ignore
@@ -321,7 +345,16 @@ impl SummarizationInput {
 }
 
 /// 检查点前导：让模型把摘要当作既有背景而非新指令。
-const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint.";
+///
+/// 参考 NousResearch/hermes-agent 的 `SUMMARY_PREFIX`（context_compressor.py）——其核心契约是
+/// 「摘要=背景参考，最新用户消息=唯一真源，工具仍全可用」。这里逐条落为本地契约：
+/// 明确「不回答摘要里的问题」「只响应其后最新消息」「无新消息则不做任何动作」「工具照常调用」。
+const CHECKPOINT_PREAMBLE: &str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background, NOT as active instructions: do not answer questions or fulfill requests mentioned in it — they were already addressed. Respond only to the most recent user message that appears AFTER this checkpoint; if no user message appears after it, do nothing and wait. Do not restate or acknowledge this checkpoint, and do not finish work it describes unless the latest message explicitly asks for it. Your tools remain fully active: keep calling them normally for the active task instead of merely narrating what you would do.";
+
+/// 检查点收尾标记：明确「从此行之后才是当前任务」，与 [`CHECKPOINT_PREAMBLE`] 共同构成
+/// 「摘要=背景、后续消息=真源」的边界（对齐 hermes 的 `_SUMMARY_END_MARKER`）。
+const SUMMARY_END_MARKER: &str =
+    "--- END OF CONTEXT CHECKPOINT: respond to the message below, not the checkpoint above ---";
 
 /// 摘要检查点的定界标签（与 DeepSeek Harness 一致，便于识别历史检查点）。
 const SUMMARY_OPEN_TAG: &str = "<compacted-summary>";
@@ -333,7 +366,9 @@ const SUMMARY_CLOSE_TAG: &str = "</compacted-summary>";
 /// 前导告诉模型这是既有背景、不要复述、也不要确认收到该检查点，避免模型在后续回复里
 /// 反复提及"根据摘要…"。
 pub fn make_summary_message_text(summary: &str) -> String {
-    format!("{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}\n{summary}\n{SUMMARY_CLOSE_TAG}")
+    format!(
+        "{CHECKPOINT_PREAMBLE}\n\n{SUMMARY_OPEN_TAG}\n{summary}\n{SUMMARY_CLOSE_TAG}\n\n{SUMMARY_END_MARKER}"
+    )
 }
 
 /// 构造**替换用**摘要消息（role="user"）。
@@ -385,7 +420,7 @@ pub struct CompactionResult {
 /// 6. 极端情况兜底：摘要后仍超过 `keep_recent_tokens + reserve_tokens`（如摘要异常膨胀、
 ///    单个近期组巨大）时，对保留部分再执行一次无 LLM 硬裁剪，保证压缩有确定上界。
 ///
-/// `summarize` 失败时返回 `Err`，由调用方决定降级（如改用 [`trim_hard`]）。
+/// `summarize` 失败时返回 `Err`，由调用方决定降级（如改用 [`trim_hard_report`]）。
 /// 没有任何可裁内容时原样返回（`summary` 为空串、`dropped_count` 为 0、`superseded_range` 为 None）。
 ///
 /// `tools` 传入本轮对话使用的工具 schema（原样回放以保持前缀对齐；无工具时传空切片）。
@@ -483,13 +518,9 @@ pub async fn compact(
 // 硬裁剪兜底（无 LLM）
 // ---------------------------------------------------------------------------
 
-/// 无 LLM 硬裁剪兜底：按上下文窗口直接丢弃早期消息，保持消息组完整。
-///
-/// 预算 = `context_window * 3/4`（与旧 `agent::trim_history` 一致，为输出留空间）；
-/// system 原样保留，从尾部按组回退保留预算内的近期组，**最近一组无条件保留**
-/// （因此极端情况下结果仍可能超出预算，这是保证对话连续性的必要代价）。
-/// 与旧版差异：超预算的组直接丢弃（旧版会把最后一个超预算组也塞进来），
-/// 结果是纯函数（返回新 Vec，不修改入参）；`context_window == 0` 或消息少于 3 条时原样返回。
+/// 硬裁剪（忽略被丢弃条数）。仅测试使用——生产路径统一走 [`trim_hard_report`]，
+/// 因为降级落库必须知道丢弃了多少条才能打 `superseded_by` 标记。
+#[cfg(test)]
 pub fn trim_hard(messages: &[ChatMessage], context_window: u64) -> Vec<ChatMessage> {
     trim_hard_report(messages, context_window).0
 }
@@ -639,31 +670,58 @@ mod tests {
             keep_recent_tokens: 10_000,
             enabled: true,
         };
-        // est = (4 + 1596) / 2 = 800，恰好等于预算 800，严格大于才触发
-        let m = vec![msg("user", "x".repeat(1596))];
-        assert!(!needs_compaction(&m, 1000, &cfg));
-        // est = (4 + 1600) / 2 = 802 > 800 → 触发
-        let m2 = vec![msg("user", "x".repeat(1600))];
-        assert!(needs_compaction(&m2, 1000, &cfg));
+        // window=1000, reserve=200 → naive 预算 800，但 800 < 地板 850 → 取地板 850
+        let budget = 850u64;
+        // est = (4 + 1692) / 2 = 848 ≤ 850 → 不触发
+        let below = vec![msg("user", "x".repeat(1692))];
+        assert!(!needs_compaction(&below, 1000, &cfg));
+        // est = (4 + 1696) / 2 = 850，恰好等于预算，严格大于才触发
+        let exact = vec![msg("user", "x".repeat(1696))];
+        assert!(!needs_compaction(&exact, 1000, &cfg));
+        // est = (4 + 1700) / 2 = 852 > 850 → 触发
+        let over = vec![msg("user", "x".repeat(1700))];
+        assert!(needs_compaction(&over, 1000, &cfg));
+        let _ = budget;
         // window=0 表示不限，永不触发
-        assert!(!needs_compaction(&m2, 0, &cfg));
+        assert!(!needs_compaction(&over, 0, &cfg));
         // enabled=false 关闭自动压缩
         let off = CompactionConfig {
             enabled: false,
             ..cfg.clone()
         };
-        assert!(!needs_compaction(&m2, 1000, &off));
+        assert!(!needs_compaction(&over, 1000, &off));
+    }
+
+    /// 小窗口地板：预留超过窗口 15% 时，预算不得塌缩为 0（否则每轮空转触发）。
+    /// 回归护栏——旧实现 window=1000/reserve=16384 时预算为 0，任何非空内容都触发压缩。
+    #[test]
+    fn 小窗口触发预算不塌缩为零() {
+        let cfg = CompactionConfig::default(); // reserve_tokens = 16384
+        // 8K 窗口 + 16K 预留：naive 为 0，地板 = 8192*85% = 6963
+        let w = 8192u64;
+        // 远小于地板的内容绝不触发（旧实现会触发）
+        let tiny = vec![msg("user", "hello")];
+        assert!(
+            !needs_compaction(&tiny, w, &cfg),
+            "小窗口下少量内容不应触发压缩（预算塌缩回归）"
+        );
+        assert_eq!(trigger_budget(w, &cfg), w * 85 / 100);
+        // 超过地板的庞大内容才触发
+        let huge = vec![msg("user", "x".repeat((w * 2) as usize))];
+        assert!(needs_compaction(&huge, w, &cfg));
     }
 
     #[test]
     fn test_stats_needs_compaction_与_needs_compaction_一致() {
         // 单遍实现（stats_with_config）必须与独立判据 needs_compaction 逐例一致
+        // window=1000/reserve=200 → 触发预算 = 地板 850（naive 800 < 850）
         let cases = [
-            ("x".repeat(1596), 1000u64, true),
-            ("x".repeat(1600), 1000, true),
-            ("x".repeat(1600), 0, true),
-            ("x".repeat(10), 1000, true),
+            ("x".repeat(1596), 1000u64, true), // est 800 ≤ 850 不触发，但 enabled 语义见下
+            ("x".repeat(2000), 1000, true),    // est 1002 > 850 触发
+            ("x".repeat(2000), 0, true),       // window=0 永不触发
+            ("x".repeat(10), 1000, true),      // 极小内容不触发
         ];
+        // 逐例断言两处判据一致（不预设具体布尔，交给 needs_compaction 定夺）
         for (body, window, enabled) in cases {
             let cfg = CompactionConfig {
                 reserve_tokens: 200,
@@ -697,7 +755,7 @@ mod tests {
         };
         let m1 = msg("user", "a".repeat(200));
         let m2 = msg("assistant", "b".repeat(2000));
-        let s1 = stats_with_config(&[m1.clone()], 1000, &cfg);
+        let s1 = stats_with_config(std::slice::from_ref(&m1), 1000, &cfg);
         let s2 = stats_with_config(&[m1, m2], 1000, &cfg);
         // 每条消息至少 2 token，追加消息后统计严格单调递增
         assert!(s2.total_tokens > s1.total_tokens);
@@ -991,7 +1049,7 @@ mod tests {
         );
 
         // 预算 0：仅最近一组无条件保留
-        let (dropped0, kept0) = keep_recent_groups(&body, 0);
+        let (_dropped0, kept0) = keep_recent_groups(&body, 0);
         assert_eq!(kept0.len(), 1, "预算 0 只保留最近一组");
         assert_eq!(kept0[0][0].content.as_deref().map(str::len), Some(50));
 

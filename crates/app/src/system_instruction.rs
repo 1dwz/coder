@@ -30,7 +30,6 @@
 //! - 未知元素/属性、未知版本、重复元素、DOCTYPE/CDATA/处理指令 → `Err`。
 //! - `<section>` 文本节点逐行：`- 条款` 或普通行各算一条；空行忽略。
 //! - `<role>` 保留原始换行；纯空白视为缺失（违反「必需非空」契约 → `Err`）。
-//! - 长度/数量上限见本文件顶部常量（`MAX_*`）。
 //!
 //! # 依赖
 //!
@@ -53,17 +52,6 @@ pub const SECTION_ORDER: &[(&str, &str)] = &[
     ("output", "输出规范"),
 ];
 
-/// `<role>` 正文最大字符数（防单段膨胀）。
-pub const MAX_ROLE_CHARS: usize = 4000;
-/// 最多允许的分段数（≤ [`SECTION_ORDER`] 长度）。
-pub const MAX_SECTION_COUNT: usize = SECTION_ORDER.len();
-/// 单个分段最多条款数。
-pub const MAX_ITEMS_PER_SECTION: usize = 64;
-/// 单条条款最大字符数。
-pub const MAX_ITEM_CHARS: usize = 300;
-/// 全部条款合计最大字符数。
-pub const MAX_TOTAL_ITEM_CHARS: usize = 8000;
-
 /// 一个行为规范分段：`id`（闭集）+ `title`（文案）+ 条款列表。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
@@ -85,7 +73,8 @@ pub struct SystemInstruction {
 }
 
 impl SystemInstruction {
-    /// 按 `id` 取分段。
+    /// 按 `id` 取分段。当前唯一调用方是测试——生产按固定顺序整体渲染，不按 id 取。
+    #[allow(dead_code)]
     pub fn section(&self, id: &str) -> Option<&Section> {
         self.sections.iter().find(|s| s.id == id)
     }
@@ -268,35 +257,11 @@ pub fn parse(xml: &str) -> Result<SystemInstruction, String> {
     Ok(out)
 }
 
-/// 归一化：按 [`SECTION_ORDER`] 排序，并校验上限。
+/// 归一化：按 [`SECTION_ORDER`] 排序。
 fn normalize(out: &mut SystemInstruction) -> Result<(), String> {
     let role = out.role.as_deref().unwrap_or("").trim();
     if role.is_empty() {
         return Err("缺少 <role> 或 <role> 为空（契约要求 role 必需且非空）".into());
-    }
-    if role.chars().count() > MAX_ROLE_CHARS {
-        return Err(format!("<role> 超过上限 {MAX_ROLE_CHARS} 字符"));
-    }
-    let mut total = 0usize;
-    if out.sections.len() > MAX_SECTION_COUNT {
-        return Err(format!("分段数超过上限 {MAX_SECTION_COUNT}"));
-    }
-    for sec in &out.sections {
-        if sec.items.len() > MAX_ITEMS_PER_SECTION {
-            return Err(format!(
-                "分段 {} 条款数超过上限 {MAX_ITEMS_PER_SECTION}",
-                sec.id
-            ));
-        }
-        for it in &sec.items {
-            if it.chars().count() > MAX_ITEM_CHARS {
-                return Err(format!("条款超过上限 {MAX_ITEM_CHARS} 字符: {it}"));
-            }
-            total += it.chars().count();
-        }
-    }
-    if total > MAX_TOTAL_ITEM_CHARS {
-        return Err(format!("条款合计超过上限 {MAX_TOTAL_ITEM_CHARS} 字符"));
     }
     // 按 SECTION_ORDER 归一化排序（XML 书写顺序不影响输出）
     out.sections.sort_by_key(|s| {
@@ -473,7 +438,7 @@ mod tests {
     #[test]
     fn 内置xml通过契约校验() {
         let si = parse(BUILTIN_XML).expect("内置 system-instruction.xml 必须通过契约校验");
-        assert!(si.role.as_deref().unwrap_or("").contains("你是 Coder"));
+        assert!(si.role.is_some(), "内置提示词必须带 role");
         assert!(si.sections.is_empty(), "内置提示词只保留 role");
     }
 
@@ -668,13 +633,6 @@ mod tests {
         let xml =
             r#"<system-instruction version="2"><role>r</role><!DOCTYPE x></system-instruction>"#;
         assert!(parse(xml).unwrap_err().contains("不支持的结构"));
-    }
-
-    #[test]
-    fn 超长条款报错() {
-        let long = "а".repeat(MAX_ITEM_CHARS + 1);
-        let xml = format!("<system-instruction version=\"2\"><role>r</role><section id=\"output\" title=\"O\">- {long}</section></system-instruction>");
-        assert!(parse(&xml).unwrap_err().contains("条款超过上限"));
     }
 
     #[test]

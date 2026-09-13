@@ -359,7 +359,7 @@ mod tests {
         assert_eq!(rules.len(), 1);
         assert!(rules[0].truncated);
         assert!(rules[0].body.len() <= PER_RULE_MAX_BYTES);
-        assert!(rules[0].body.chars().last().unwrap() == '则'); // 未切出乱码
+        assert!(rules[0].body.ends_with('\u{5219}')); // 未切出乱码
         assert!(render(&rules).contains("已截断"));
         let _ = std::fs::remove_dir_all(&dir);
     }

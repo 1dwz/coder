@@ -28,10 +28,7 @@ const TITLE_SYSTEM: &str = "你是一个会话标题生成器。请阅读用户�
 /// 判断某个标题是否等于工作目录 basename（即建会话时的默认标题）。
 /// 用于「只在未被改动时生成标题」的判据。
 pub fn is_default_title(title: &str, cwd: &str) -> bool {
-    let base = cwd
-        .rsplit(['\\', '/'])
-        .find(|s| !s.is_empty())
-        .unwrap_or(cwd);
+    let base = crate::paths::cwd_basename(cwd);
     title == base
 }
 
@@ -181,5 +178,33 @@ mod tests {
         assert_eq!(clean_title(""), "");
         assert_eq!(clean_title("   \n  "), "");
         assert_eq!(clean_title("\"\"\"\""), "");
+    }
+
+    /// 默认标题必须与 `is_default_title` 用同一 basename 口径，否则带尾斜杠的 cwd
+    /// （盘根 `D:/`、`--cwd` 直传、子代理派发）会让判定恒为 false，自动标题静默失效。
+    #[test]
+    fn 默认标题判定_带尾斜杠的cwd也算默认() {
+        for cwd in [
+            r"D:\MyFiles\workspace\rust\coder",
+            "D:/MyFiles/workspace/rust/coder/",
+            "D:/",
+            "/home/user/proj/",
+        ] {
+            let base = crate::paths::cwd_basename(cwd);
+            assert!(!base.is_empty());
+            assert!(
+                is_default_title(base, cwd),
+                "cwd={cwd} base={base} 应被判为默认标题"
+            );
+        }
+    }
+
+    /// 会话创建时写入的标题，必须能被 `is_default_title` 认出来。
+    #[test]
+    fn 默认标题判定_与创建会话同口径() {
+        for cwd in ["D:/proj/", "D:\\proj", "/tmp/x/"] {
+            let created = crate::paths::cwd_basename(cwd).to_string();
+            assert!(is_default_title(&created, cwd), "cwd={cwd}");
+        }
     }
 }

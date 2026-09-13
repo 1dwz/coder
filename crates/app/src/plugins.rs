@@ -28,9 +28,9 @@
 //! 容错：任一插件连接失败只把该插件标记为 Failed（记录原因），不阻塞 coder 启动，
 //! 也不影响其它插件与内置工具；每次任务开始（`ensure_all_connected`）会对未连接的插件重试。
 
+use crate::text::truncate_chars;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -88,7 +88,11 @@ fn default_enabled() -> bool {
 // ---------------------------------------------------------------------------
 
 /// `GET /manifest` 的响应体。
+///
+/// `name` / `version` 当前无消费者（工具名前缀以配置的 `name` 为准，不取插件自述名）；
+/// 保留是因为它们是 manifest 契约的一部分，且注入 system prompt 的指令段可能需要版本信息。
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct Manifest {
     /// 插件自述名称（仅展示用，不影响工具名——工具名前缀以配置的 `name` 为准）
     #[serde(default)]
@@ -567,7 +571,7 @@ impl PluginManager {
         tracing::info!(plugin = %name, original = %old_name, "插件配置已保存");
         // 启用态才连接（禁用态保持 Idle）
         if new_config.enabled {
-            self.connect_many(&[name.clone()]).await;
+            self.connect_many(std::slice::from_ref(&name)).await;
         }
         Ok(())
     }
@@ -598,7 +602,8 @@ impl PluginManager {
         };
         let json = serde_json::to_string_pretty(&cfg)?;
         let path = self.data_dir.join("plugins.json");
-        std::fs::write(&path, json)?;
+        // 原子写：半截 JSON 会让下次 load 静默回退为空配置（全部插件消失）
+        crate::text::write_atomic(&path, &json)?;
         Ok(())
     }
 
@@ -775,19 +780,6 @@ fn split_full_name(full: &str) -> Option<(String, String)> {
     }
     Some((plugin, tool))
 }
-
-/// 按字符数截断（超长补省略号）。
-fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-/// 全局插件管理器单例句柄的便捷类型（与 `AppState::plugins` 一致）。
-pub type SharedPlugins = Arc<PluginManager>;
 
 #[cfg(test)]
 mod tests {

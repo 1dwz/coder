@@ -39,3 +39,6 @@ tracing-subscriber.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 futures-util.workspace = true
+
+[lints]
+workspace = true

@@ -247,11 +247,18 @@ const CONNECT_TIMEOUT_SECS: u64 = 10;
 const REQUEST_TIMEOUT_SECS: u64 = 300;
 
 /// 构建统一复用的 HTTP 客户端：连接超时 10s，不设整体超时（按请求类型另行控制）。
+///
+/// `build()` 只在 TLS 后端初始化失败或环境代理配置非法时返回 Err——这是启动期的
+/// 配置错误，不是运行期错误。用 `expect` 会让 panic 现场远离真正的配置来源，
+/// 故这里打印诊断后以非零码退出，让错误直接指向环境变量/代理设置。
 pub fn build_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .build()
-        .expect("构建 HTTP 客户端失败")
+        .unwrap_or_else(|e| {
+            tracing::error!("构建 HTTP 客户端失败（请检查代理/TLS 环境变量）: {e}");
+            std::process::exit(1);
+        })
 }
 
 /// chat/completions 端点 URL（base_url 去尾斜杠 + 固定路径）。
@@ -604,21 +611,24 @@ pub async fn chat_full(
 ) -> Result<ChatReply, LlmError> {
     let started = Instant::now();
     let body = build_request(cfg, messages, tools, false);
-    let resp = tokio::time::timeout(
-        Duration::from_secs(REQUEST_TIMEOUT_SECS),
-        post_once(client, cfg, &body),
-    )
+    // 超时必须包住**整笔**请求（含 body 读取）：reqwest 0.13 客户端默认无 total timeout
+    // （只有连接超时），若只包 `post_once`（内部到 `.send()` 返回为止），上游在返回
+    // 响应头之后挂起不吐 body 时会无限等待——请求永远不返回、也不触发重试。
+    let text = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), async {
+        let resp = post_once(client, cfg, &body).await?;
+        resp.text().await.map_err(|e| classify_transport_error(&e))
+    })
     .await
-    .map_err(|_| LlmError::Timeout(format!("非流式请求超过 {REQUEST_TIMEOUT_SECS}s 未完成")))??;
-    let text = resp
-        .text()
-        .await
-        .map_err(|e| classify_transport_error(&e))?;
+    .map_err(|_| {
+        LlmError::Timeout(format!(
+            "非流式请求（含响应读取）超过 {REQUEST_TIMEOUT_SECS}s 未完成"
+        ))
+    })??;
     let reply = parse_reply(&text)?;
     tracing::info!(
         model = %cfg.model,
         messages = messages.len(),
-        est_tokens = estimate_tokens(messages),
+        est_tokens = crate::context::est_total_tokens(messages),
         elapsed_ms = started.elapsed().as_millis() as u64,
         finish_reason = reply.finish_reason.as_deref().unwrap_or("none"),
         prompt_tokens = reply.usage.map(|u| u.prompt_tokens).unwrap_or(0),
@@ -720,25 +730,6 @@ where
             }
         }
     }
-}
-
-/// 粗略估算一轮消息的 token 数（字符数/2 + 每条固定开销），仅用于日志。
-fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
-    messages
-        .iter()
-        .map(|m| {
-            let mut chars = 4u64;
-            if let Some(c) = &m.content {
-                chars += c.chars().count() as u64;
-            }
-            if let Some(calls) = &m.tool_calls {
-                for c in calls {
-                    chars += (c.function.name.len() + c.function.arguments.len()) as u64;
-                }
-            }
-            chars / 2
-        })
-        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -896,7 +887,7 @@ pub async fn chat_stream_with_retry(
     tracing::info!(
         model = %cfg.model,
         messages = messages.len(),
-        est_tokens = estimate_tokens(messages),
+        est_tokens = crate::context::est_total_tokens(messages),
         "LLM 流式调用已建立（usage/finish_reason 见事件流）"
     );
     Ok(rx)
@@ -1419,7 +1410,7 @@ mod tests {
         let d4 = retry_delay(4, Some(5));
         let ms4 = d4.as_millis();
         assert!(
-            ms4 >= 25_000 && ms4 <= 39_000,
+            (25_000..=39_000).contains(&ms4),
             "第 4 次退避应在 [25.6s,38.4s] 带内: {d4:?}"
         );
         assert!(

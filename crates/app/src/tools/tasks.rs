@@ -344,6 +344,9 @@ fn fmt_task(t: &Task, preview_lines: usize) -> String {
     s
 }
 
+// `ExecuteResponse` 作 Err 变体偏大（~152B），但它是工具层的统一返回类型，
+// 换成 Box 会让所有工具调用点都多一次解引用；该函数在参数校验路径上，不在热路径。
+#[allow(clippy::result_large_err)]
 fn get_task(tm: &TaskManager, args: &serde_json::Value) -> Result<Arc<Task>, ExecuteResponse> {
     let Some(id) = args.get("task_id").and_then(|v| v.as_str()) else {
         return Err(ExecuteResponse::err("缺少 task_id 参数"));

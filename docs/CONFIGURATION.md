@@ -104,9 +104,10 @@ system 段固定顺序：
 system 段的固定文案统一收敛到**一个内置 XML**，编译期 `include_str!` 进 exe，是系统指令的**唯一来源**：
 
 - 文件：`crates/app/resources/system-instruction.xml`（改文案只改此文件，无需动 Rust 代码）。
-- 结构：只保留 `<role>`，正文控制在 10 行内；固定角色、目标和最少执行导向。
+- 结构：只保留 `<role>`，以 `#` 分节承载身份、任务目标、执行纪律与输出导向；无长度上限。
+- role 正文**不做内容校验**（仅要求非空），编写红线只约束行为规范条款。
+- role 内不得书写形如 `<system-reminder>` 的字面标签——解析器会当作子元素并报「嵌套过深」。
 - 解析：`crates/app/src/system_instruction.rs` 继续提供手写 XML 解析器和旧 section 接口，保证兼容；内置 XML 不再启用 section。
-- role 不再承载执行纪律、安全清单、输出协议、重试流程或提交流程，这些交给模型能力、工具 schema 和动态项目上下文。
 - **无运行时外部覆盖**：不再读取项目级/全局 `system-instruction.xml`。
 
 **身份与追加段**（保留/新增的少量外部入口）：
@@ -257,7 +258,7 @@ CLI 模式跳过 HTTP 服务启动，同步等待任务执行到终态：
 | --- | --- | --- |
 | 递归深度 | 限深 1 | 子代理会话不注册 `spawn_subagent` 工具、系统提示词不含子代理段——子代理不能再派生子代理 |
 | 子会话 | 独立 | 每个子任务创建独立会话，标题 `[子代理] {name}`，可在前端回看执行全过程 |
-| 并发上限 | 4 | 同次派发的多个子任务并发执行（`MAX_CONCURRENCY`），同一轮多个 `spawn_subagent` 调用也并发 |
+| 并发上限 | 5 | 同次派发的多个子任务并发执行（`MAX_CONCURRENCY`），同一轮多个 `spawn_subagent` 调用也并发 |
 | 重试策略 | 3 次，退避 3s/9s | 单任务失败自动重试（`MAX_ATTEMPTS`），重试时向子代理追加「上次失败原因」帮助调整策略 |
 | 结果截断 | 20KB | 回填与入库的结果按 UTF-8 字符边界截断（`RESULT_TRUNCATE_BYTES`） |
 | 启动恢复 | `recover_stale` | 进程重启时遗留的 `running` 记录自动标记为 `failed`，避免僵尸记录 |
@@ -323,7 +324,7 @@ curl "http://127.0.0.1:7610/api/subagents/<run_id>"
 CLI（coder --unattended --task …）──┐
                                     ├→ agent::run_chat（主 agent）→ spawn_subagent
 autopilot 任务（POST /api/autopilot）┘         │
-                                               ├→ 子代理独立子会话并发执行（限 4，重试 3 次）
+                                               ├→ 子代理独立子会话并发执行（限 5，重试 3 次）
                                                ├→ 结果回填主会话 → 主 agent 汇总
                                                └→ CLI 退出码落盘 / autopilot 结果写入 <data_dir>/autopilot/
 ```
