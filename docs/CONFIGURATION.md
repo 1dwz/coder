@@ -491,7 +491,7 @@ coder 每次请求主动经请求头发送 `X-Coder-Session-Id` / `X-Coder-Cwd` 
 | `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
 | `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/`、`system.md`、autopilot 结果均在此） |
 
-### 7.1 数据目录布局
+### 8.1 数据目录布局
 
 所有可变配置与数据统一位于**全局配置目录**（默认 `C:\Users\<用户>\AppData\Roaming\coder`）：
 
@@ -506,7 +506,7 @@ coder 每次请求主动经请求头发送 `X-Coder-Session-Id` / `X-Coder-Cwd` 
 <数据目录>/autopilot/   无人值守结果落盘
 ```
 
-解析优先级：`CODER_DATA_DIR` 环境变量 → Windows `%APPDATA%\coder` / 类 Unix `/coder`（未设置则 `~/.local/share/coder`）。
+解析优先级：`CODER_DATA_DIR` 环境变量（非空即用，最高优先）→ 平台默认：Windows `%APPDATA%\coder`（Roaming，`APPDATA` 缺失时回落 `~/.coder`）/ 类 Unix `$XDG_DATA_HOME/coder`（未设置则 `~/.local/share/coder`）。
 
 > 默认身份由 `<工作区>/.coder/system.md`（优先）或 `<数据目录>/system.md`（兜底）定义，都无则内置身份。
 > 系统指令追加段由 `<工作区>/.coder/system_append.md`（优先）或 `<数据目录>/system_append.md`（兜底）定义。
