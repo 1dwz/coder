@@ -143,16 +143,30 @@ body {
 .session.pinned .s-del { opacity: 0; }
 .session.pinned:hover .s-del { opacity: 1; }
 .s-del:hover { background: var(--panel-3); color: var(--err); }
-/* 会话运行中标记：绿色脉冲点（跟随当前回合所属会话） */
+/* 会话运行中标记：脉冲点（跟随每个会话自身的 active_run；相位用配色区分） */
 .s-run {
   flex: none; width: 7px; height: 7px; border-radius: 50%;
   background: var(--ok); box-shadow: 0 0 0 0 rgba(53, 196, 138, .55);
   animation: runPulse 1.6s ease-out infinite;
 }
+/* 相位配色：思考=绿(ok) / 工具执行=蓝(accent) / 子代理=紫(accent-2)；动画用对应色晕 */
+.s-run.thinking { background: var(--ok); animation-name: runPulse; }
+.s-run.tool { background: var(--accent); animation-name: runPulseBlue; }
+.s-run.subagent { background: var(--accent-2); animation-name: runPulseViolet; }
 @keyframes runPulse {
   0% { box-shadow: 0 0 0 0 rgba(53, 196, 138, .55); }
   70% { box-shadow: 0 0 0 6px rgba(53, 196, 138, 0); }
   100% { box-shadow: 0 0 0 0 rgba(53, 196, 138, 0); }
+}
+@keyframes runPulseBlue {
+  0% { box-shadow: 0 0 0 0 rgba(79, 140, 255, .55); }
+  70% { box-shadow: 0 0 0 6px rgba(79, 140, 255, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(79, 140, 255, 0); }
+}
+@keyframes runPulseViolet {
+  0% { box-shadow: 0 0 0 0 rgba(124, 92, 255, .55); }
+  70% { box-shadow: 0 0 0 6px rgba(124, 92, 255, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(124, 92, 255, 0); }
 }
 .sidebar-footer {
   display: flex; flex-direction: column; gap: 4px; padding-top: 10px;

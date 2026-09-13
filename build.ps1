@@ -47,13 +47,23 @@ try {
     Pop-Location
 }
 
-# ---------- 3. 停止正在运行的 coder 进程（exe 被锁无法覆盖） ----------
-$running = Get-Process coder -ErrorAction SilentlyContinue
-if ($running) {
-    Write-Host "==> 停止运行中的 coder 进程（exe 被锁定，无法覆盖）" -ForegroundColor Yellow
-    $running | Stop-Process -Force
-    Start-Sleep -Milliseconds 500
+# ---------- 3. 停止会锁定构建产物的 coder 进程（exe 被锁无法覆盖） ----------
+# 只终止「运行我们即将覆盖的 exe」的进程（按端口反查 PID，限定本发布目录），
+# 绝不 blanket-kill 所有 coder —— 否则会误杀用户从别处（如 %APPDATA%\coder）启动的实例。
+$targetExe = (Join-Path $Dist 'coder.exe')
+$port = if ($env:CODER_PORT) { [int]$env:CODER_PORT } else { 7610 }
+$listening = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+$killed = $false
+foreach ($conn in $listening) {
+    $ownerPid = $conn.OwningProcess
+    $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+    if ($proc -and $proc.Path -and ($proc.Path -ieq $targetExe)) {
+        Write-Host "==> 停止运行中的 coder（$($proc.Path)，占用端口 $port）" -ForegroundColor Yellow
+        Stop-Process -Id $ownerPid -Force
+        $killed = $true
+    }
 }
+if ($killed) { Start-Sleep -Milliseconds 500 }
 
 # ---------- 4. 组装 dist/coder ----------
 Write-Host "==> [3/3] 组装 $Dist" -ForegroundColor Cyan

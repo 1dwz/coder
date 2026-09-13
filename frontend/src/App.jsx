@@ -392,16 +392,25 @@ const fmtLocalDate = (d) =>
 /// 工作目录显示名（取最后一段路径）
 const wsBasename = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() || cwd
 
+/// 运行阶段文案（复用 run.phase：thinking/tool/subagent）——用于侧栏标记 tooltip 与相位样式。
+const RUN_PHASE_LABEL = { thinking: '思考中', tool: '工具执行中', subagent: '子代理执行中' }
+
 function SessionRow({ s, current, onOpen, onDelete, onTogglePin }) {
-  // 运行标记由后端最新任务摘要提供（active_run）：刷新/切换会话后仍准确
-  const running = s.active_run && (s.active_run.status === 'pending' || s.active_run.status === 'running')
+  // 运行标记由后端最新任务摘要提供（active_run）：刷新/切换会话后仍准确。
+  // 相位（phase）也来自后端，用于 tooltip 与标记配色（thinking/tool/subagent）。
+  const ar = s.active_run
+  const running = ar && (ar.status === 'pending' || ar.status === 'running')
+  const phase = running ? (ar.phase || 'thinking') : null
+  const runTitle = running
+    ? `该会话正在执行中${RUN_PHASE_LABEL[phase] ? ` · ${RUN_PHASE_LABEL[phase]}` : ''}`
+    : undefined
   return (
     <div
-      className={`session ${current?.id === s.id ? 'active' : ''} ${s.pinned ? 'pinned' : ''}`}
+      className={`session ${current?.id === s.id ? 'active' : ''} ${s.pinned ? 'pinned' : ''} ${running ? 'running' : ''}`}
       onClick={() => onOpen(s)}
       title={s.title ? `${s.title}\n${s.cwd}` : s.cwd}
     >
-      {running && <span className="s-run" title="该会话正在执行中" />}
+      {running && <span className={`s-run ${phase || ''}`} title={runTitle} />}
       <span className="s-title">{s.title || '任务'}</span>
       <span className="s-actions">
         <span
@@ -1077,6 +1086,8 @@ export default function App() {
   const sessionEpochRef = useRef(0)                    // 会话代际：切换/新建/删除会话时递增；异步回调捕获发起时代际，过期即丢弃（会话隔离守卫）
   const lastEventAtRef = useRef(0)                     // 最近一次收到 SSE 事件的时间戳（delta/工具起止/子代理等）
   const runningToolsRef = useRef(0)                    // 正在执行中的工具数（含并行、含 spawn_subagent）
+  const pinPendingRef = useRef(false)                  // 置顶请求在途：期间跳过 sessions 轮询覆盖（保乐观更新不闪回）
+  const anyRunningRef = useRef(false)                  // 是否有任一会话在跑：驱动轮询节奏（快/慢）
 
   // ---- 共享打字机队列（提交/恢复共用；tool_start/done 边界等队列排空保持事件顺序） ----
   const TYPEWRITER_INTERVAL = 16
@@ -1139,7 +1150,12 @@ export default function App() {
     return () => clearInterval(timer)
   }, [busy])
 
-  const refreshSessions = () => getSessions().then(setSessions).catch((e) => setError(String(e.message || e)))
+  // 侧栏会话列表刷新：运行标记（s-run）与「运行中」分组由后端 active_run 提供权威事实，
+  // 但列表不会自己更新 —— 必须由「发送时立即刷 + 后台轮询」两条路径驱动，否则标记滞后。
+  // 置顶乐观更新期间（pinPendingRef）跳过覆盖，避免轮询把刚翻转的 pinned 拉回旧值造成闪烁。
+  const refreshSessions = () => getSessions()
+    .then((ss) => { if (!pinPendingRef.current) setSessions(ss) })
+    .catch((e) => setError(String(e.message || e)))
   const refreshTools = () => getTools().then((r) => {
     // 内置工具 + MCP 外部工具（`<server>__<tool>`）+ 插件工具（`<plugin>__<tool>`）合并展示
     setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
@@ -1287,6 +1303,37 @@ export default function App() {
     document.addEventListener('mousedown', onDocClick)
     return () => { clearInterval(t); document.removeEventListener('mousedown', onDocClick) }
   }, [])
+
+  // 会话列表（侧栏「运行中」标记）轮询：会话列表不会自身推送，必须轮询才能「及时」。
+  // 自适应节奏：有任一会话在跑 → 2s（尽快反映 phase 变化与结束）；全空闲 → 6s（补捉其它
+  // 窗口/进程发起的任务）。自调度 setTimeout（非 setInterval）：每轮重新读取 anyRunningRef
+  // 决定下一次间隔，无需因 sessions 变化重建定时器，也不会因列表引用变化而抖动。
+  // 页面隐藏（document.hidden）时跳过本轮，回到可见立即补刷一次。
+  useEffect(() => {
+    let stopped = false
+    let timer = null
+    const loop = () => {
+      if (stopped) return
+      if (!(typeof document !== 'undefined' && document.hidden)) refreshSessions()
+      const delay = anyRunningRef.current ? 2000 : 6000
+      timer = setTimeout(loop, delay)
+    }
+    timer = setTimeout(loop, 2000)   // 首轮稍等，避免与首屏 getSessions 抢；之后长期节流
+    const onVisible = () => { if (!document.hidden) refreshSessions() }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [])
+
+  // 从 sessions 派生「是否有任一会话在跑」写入 ref：轮询循环每轮读取它决定间隔（快 2s / 慢 6s）。
+  useEffect(() => {
+    anyRunningRef.current = sessions.some(
+      (s) => s.active_run && (s.active_run.status === 'pending' || s.active_run.status === 'running'),
+    )
+  }, [sessions])
 
   // 滚动到底：session 切换/历史整体替换时用**瞬时**滚动并在布局稳定前多次校正，
   // 因为历史里的 Markdown 会在挂载后（MarkdownBody 的 useEffect 包 pre/table、KaTeX、图片加载）
@@ -1582,12 +1629,16 @@ export default function App() {
   async function handleTogglePin(s, ev) {
     ev.stopPropagation()
     const next = !s.pinned
+    pinPendingRef.current = true   // 在途期间让轮询让位，避免覆盖乐观值造成闪回
     setSessions((prev) => prev.map((x) => (x.id === s.id ? { ...x, pinned: next } : x)))
     try {
       await togglePin(s.id)
     } catch (e) {
       setSessions((prev) => prev.map((x) => (x.id === s.id ? { ...x, pinned: !next } : x)))
       setError(String(e.message || e))
+    } finally {
+      pinPendingRef.current = false
+      refreshSessions()   // 写完后对齐服务端权威置顶集合
     }
   }
 
@@ -1802,6 +1853,9 @@ export default function App() {
     runSubRef.current = subscribeRun(run.id,
       (ev) => handleRunEvent(ev, turnNo, turnId, myEpoch),
       () => handleRunEnd(turnNo, turnId, sid, myEpoch))
+    // 任务已创建（后端 run 落库为 pending）→ 立即刷新侧栏，「运行中」标记同步出现，
+    // 不必等到首个 SSE 事件或回合结束（这是标记「不即时」的直接成因之一）。
+    refreshSessions()
   }
 
   function handleStop() {
