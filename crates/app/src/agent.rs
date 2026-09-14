@@ -16,7 +16,7 @@
 //! - 溢出自恢复：LLM 返回 Overflow 或流中断错误时，强制压缩后重试（仅一次）
 
 use crate::context::{self, CompactionConfig};
-use crate::db::NewMessage;
+use crate::db::{NewMessage, INPUT_MESSAGE_KIND};
 use crate::llm::{
     ChatMessage, ImagePart, LlmConfig, LlmError, StreamEvent, TokenUsage, ToolSchema,
 };
@@ -117,6 +117,29 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
             });
         }
     }
+    // 恢复上次运行中未消费完的补入输入：进程重启（含自迭代构建触发的看门狗重启）后，
+    // 内存队列丢失，但库里 `run_inputs` 仍在。取出「未消费」与「已标记但未插进消息」两类
+    // 放回内存队列，让它们在本轮执行中被正常注入——否则用户的纠偏输入静默消失。
+    match state.db.take_pending_run_inputs(&run_id) {
+        Ok(rows) if !rows.is_empty() => {
+            tracing::info!(
+                run = %run_id,
+                count = rows.len(),
+                "恢复重启前未消费的补入输入"
+            );
+            sink.restore_inputs(
+                rows.into_iter()
+                    .map(|r| crate::runs::PendingInput {
+                        id: r.id,
+                        content: r.content,
+                        images: r.images,
+                    })
+                    .collect(),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(run = %run_id, "读取补入输入失败: {e:#}"),
+    }
     let text = run_exec(
         &state,
         &run.session_id,
@@ -125,7 +148,74 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
         allow_subagents,
     )
     .await;
-    finalize_run(&state, &run_id, &sink, text).await
+    let out = finalize_run(&state, &run_id, &sink, text).await;
+    // 任务终态后：若该会话队列还有待执行任务，自动提交下一个（FIFO）。
+    // 放在 finalize 之后，确保「上一个 run 已不再是活跃 run」（idx_runs_one_active 才能放行新 run）。
+    promote_queued_run(&state, &run.session_id, allow_subagents);
+    out
+}
+
+/// 完成当前任务后自动开始会话队列中的下一个任务（FIFO）；无排队任务则什么都不做。
+///
+/// **同步函数**：内部只做 DB 读写与 `tokio::spawn`，无 await 点。
+/// 保持同步是刻意的——`run_dispatch` 与队列推进互相调用，任何一方是 async 都会让编译器
+/// 在计算 future 的 auto trait 边界时陷入类型循环（E0391），或推断不出 Send。
+///
+/// 「取出即出队」（[`crate::db::Db::dequeue_run`] 单事务删除）保证并发/重启下同一条不会被提交两次。
+/// 若新任务创建失败（如并发提交抢先占用活跃位），该条已被取出，直接丢弃并告警——
+/// 用户仍能在界面上看到该输入已消失，比静默重试更可预期。
+pub fn promote_queued_now(state: &SharedState, session_id: &str) {
+    promote_queued_run(state, session_id, true)
+}
+
+fn promote_queued_run(state: &SharedState, session_id: &str, allow_subagents: bool) {
+    // 已有活跃 run（例如用户手动提交抢先）→ 留给那次运行结束后再出队
+    if state.runs.active_run_for_session(session_id).is_some() {
+        return;
+    }
+    let next = match state.db.dequeue_run(session_id) {
+        Ok(Some(q)) => q,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::error!(session = %session_id, "读取任务队列失败: {e:#}");
+            return;
+        }
+    };
+    let new_run = match state.runs.create_with_mode(
+        session_id,
+        &next.content,
+        None,
+        next.images.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(
+                session = %session_id,
+                "队列任务提交失败（可能存在并发活跃任务），该条已出队丢弃: {e}"
+            );
+            return;
+        }
+    };
+    let remaining = state
+        .db
+        .list_queued_runs(session_id)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    tracing::info!(
+        session = %session_id,
+        run = %new_run.id,
+        remaining,
+        "已开始执行队列中的下一个任务"
+    );
+    let st = state.clone();
+    let rid = new_run.id.clone();
+    tokio::spawn(async move {
+        if allow_subagents {
+            run_chat(st, rid).await;
+        } else {
+            run_subagent(st, rid).await;
+        }
+    });
 }
 
 /// 任务终态收尾：广播终态事件（done/cancelled）→ DB 终态落库 → 释放活跃 entry。
@@ -334,9 +424,18 @@ async fn run_exec(
         messages.push(cm);
         msg_ids.push(Some(id));
     }
+    // 先从持久化的子任务记录重建完整 spawn_subagent 结果：子任务已完成、但父进程
+    // 尚未来得及写 tool result 时，不能把它们误当成普通孤儿而再次派发。
+    recover_subagent_results(
+        state,
+        session_id,
+        sink.run_id(),
+        &mut messages,
+        &mut msg_ids,
+    );
     // 读取侧自愈：修复历史中「有 tool_calls 无对应结果」的孤儿消息。
     // 旧版本在客户端断开 / 进程终止时可能把孤儿写进 DB（见 backfill_tool_results 注释），
-    // 重开会话时上游会校验配对并返回 400「tool calls and tool results do not match」。
+    // 重开会话时上游会校验并返回 400「tool calls and tool results do not match」。
     heal_orphan_tool_calls(&mut messages, &mut msg_ids);
     // 最后一条 user 刚插入过，去掉重复拼接（历史里已包含）
 
@@ -403,6 +502,12 @@ async fn run_exec(
         if sink.cancelled() {
             tracing::info!(run = %sink.run_id(), "任务被取消，停止执行");
             return None;
+        }
+        // 运行中补入的用户消息：在**轮边界**注入（上一轮 assistant 已完成、工具结果已全部
+        // 入库并 push 进 messages/msg_ids，此刻追加 user 消息不会破坏配对与位置对齐）。
+        // 绝不插在工具轮中间——那会插进 assistant(tool_calls) 与 tool 结果之间，破坏配对。
+        if !inject_pending_inputs(state, session_id, &cwd, sink, &mut messages, &mut msg_ids) {
+            return None; // DB 故障：以 error 收尾
         }
         let (message, finish_reason, usage) = match stream_round(
             state,
@@ -521,6 +626,7 @@ async fn run_exec(
                     let session_id2 = session_id.to_string();
                     let cwd2 = cwd.clone();
                     let sink2 = sink.clone();
+                    let parent_tool_call_id = call.id.clone();
                     join_set.spawn(async move {
                         let started = std::time::Instant::now();
                         let val = match crate::subagent::parse_args(&args) {
@@ -562,7 +668,14 @@ async fn run_exec(
                                     }
                                 });
                                 let v = crate::subagent::execute(
-                                    state2, &session_id2, &cwd2, tasks, Some(ev_tx), Some(sink2.clone()),
+                                    state2,
+                                    &session_id2,
+                                    &cwd2,
+                                    tasks,
+                                    Some(sink2.run_id().to_string()),
+                                    Some(parent_tool_call_id.clone()),
+                                    Some(ev_tx),
+                                    Some(sink2.clone()),
                                 ).await;
                                 // execute 返回时全部事件发送端已关闭，等转发任务排空收尾
                                 let _ = fwd.await;
@@ -1388,6 +1501,71 @@ fn apply_hard_trim(
     }
 }
 
+/// 把运行中补入的用户消息落到当前上下文（轮边界调用）。
+///
+/// 行为与首轮 user 消息完全一致：`insert_message` 落库 + push 进 `messages`/`msg_ids`，
+/// 因此重启后由 `load_history` 自然重建，不存在「内存有、库里没有」的分叉。
+/// 内容同样过 `augment_user_content`（@文件 / /技能 增强），DB 仍存原文。
+///
+/// 返回 `false` 表示 DB 故障（已 emit error），调用方应终止任务——与其它入库失败路径一致。
+///
+/// 消息带 `kind='input'` 标记：前端据此区分「任务中途补入」的气泡，模型侧不受影响。
+fn inject_pending_inputs(
+    state: &AppState,
+    session_id: &str,
+    cwd: &str,
+    sink: &RunSink,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) -> bool {
+    let pending = sink.take_inputs();
+    for input in pending {
+        let msg = state.db.insert_message(
+            session_id,
+            NewMessage {
+                kind: Some(INPUT_MESSAGE_KIND),
+                ..NewMessage::user(&input.content).with_images(input.images.as_deref())
+            },
+        );
+        let msg_id = match msg {
+            Ok(m) => m.id,
+            Err(e) => {
+                tracing::error!(run = %sink.run_id(), "补入输入落库失败: {e:#}");
+                let _ = sink.emit(&ChatEvent::error(format!("保存插入消息失败: {e}")));
+                return false;
+            }
+        };
+        // 回填 input ↔ message 关联：崩溃窗口内未回填的条目由 run_dispatch 的恢复逻辑重放
+        if input.id != 0 {
+            if let Err(e) = state.db.mark_run_input_consumed(input.id, msg_id) {
+                tracing::warn!(run = %sink.run_id(), "回填补入输入关联失败: {e:#}");
+            }
+        }
+        // 发给模型的是增强版（@文件 / /技能），DB 存原文——与首轮 user 消息的处理一致
+        let enhanced = augment_user_content(state, cwd, &input.content);
+        messages.push(ChatMessage {
+            role: "user".into(),
+            content: Some(enhanced),
+            tool_calls: None,
+            tool_call_id: None,
+            images: parse_message_images(input.images.as_deref()),
+        });
+        msg_ids.push(Some(msg_id));
+        tracing::info!(run = %sink.run_id(), input_id = input.id, "已并入补入的用户消息");
+        if !sink.emit(&ChatEvent::InputInserted {
+            message_id: msg_id,
+            input_id: input.id,
+            content: input.content.clone(),
+            images: input.images.clone(),
+        }) {
+            return false;
+        }
+        let _ = state.db.touch_session(session_id);
+    }
+    debug_assert_eq!(messages.len(), msg_ids.len(), "messages 与 msg_ids 必须等长");
+    true
+}
+
 /// 把本轮 LLM 返回的真实 usage 记到 assistant 消息上（会话累计 token 的历史来源）。
 /// usage 缺失（上游未返回）或消息入库失败时静默跳过，不影响主流程。
 fn persist_usage(state: &AppState, usage: Option<&TokenUsage>, msg: Option<&crate::db::Message>) {
@@ -1447,6 +1625,57 @@ fn parse_summary_message(m: &crate::db::Message) -> Option<ChatMessage> {
 // ---------------------------------------------------------------------------
 // 事件与辅助
 // ---------------------------------------------------------------------------
+
+fn recover_subagent_results(
+    state: &AppState,
+    _session_id: &str,
+    parent_run_id: &str,
+    messages: &mut Vec<ChatMessage>,
+    ids: &mut Vec<Option<i64>>,
+) {
+    let Some(assistant) = messages.iter().enumerate().find_map(|(i, m)| {
+        (m.role == "assistant"
+            && m.tool_calls.as_ref().is_some_and(|calls| {
+                calls.iter().any(|c| {
+                    resolve_builtin_tool(&c.function.name) == Some(crate::subagent::TOOL_NAME)
+                })
+            }))
+        .then_some(i)
+    }) else {
+        return;
+    };
+    let Some(calls) = messages[assistant].tool_calls.clone() else {
+        return;
+    };
+    for call in calls {
+        if resolve_builtin_tool(&call.function.name) != Some(crate::subagent::TOOL_NAME) {
+            continue;
+        }
+        let Ok(Some(result)) =
+            crate::subagent::recover_tool_result(&state.db, parent_run_id, &call.id)
+        else {
+            continue;
+        };
+        if messages
+            .iter()
+            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call.id.as_str()))
+        {
+            continue;
+        }
+        let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+        messages.insert(
+            assistant + 1,
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(text),
+                tool_calls: None,
+                tool_call_id: Some(call.id),
+                images: Vec::new(),
+            },
+        );
+        ids.insert(assistant + 1, None);
+    }
+}
 
 /// 输出截断（finish_reason=length）时回填给模型的续写提示。
 const TRUNCATION_HINT: &str = "（系统提示：你上一条输出因达到 max_tokens 输出上限被截断，未能完成。请从截断处继续完成任务；如需调用工具请精简参数内容，避免再次截断。）";
@@ -1959,12 +2188,37 @@ pub async fn build_system_prompt(
     // 工作区记忆索引（L7）：`.coder/memory/*.md|*.txt` 文件名 + 最后修改时间。
     // 只列清单不注入正文——内容可能很大（facts.md 达 ~100KB），模型按需 read_file。
     // 目录不存在或为空 → 空串 → 自动跳过该段。
+    //
+    // 目录里还有非 md/txt 条目时，追加一行如实列出（记忆段 Low）：模型光看记忆清单
+    // 会误判目录构成，为确认「某文件在不在」而多发一次 list_dir——不超预算时给它确定答案。
+    // 整段带 `render_memory_other_files` 的**标题行**，故不超 [`CONTEXT_BUDGET_CHARS`] 时
+    // 逐字节与旧版一致；超预算丢弃时也不会留下没有清单的孤儿补充行（前缀稳定性不变）。
     let memory_items = crate::rules::collect_memory_index(cwd);
-    if !memory_items.is_empty() {
-        builder = builder.with_context_section(
-            "工作区记忆",
-            &crate::rules::render_memory_index(&memory_items),
-        );
+    let memory_extra =
+        crate::rules::render_memory_other_files(&crate::rules::collect_memory_files(cwd));
+    let memory_body = match (memory_items.is_empty(), memory_extra.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => crate::rules::render_memory_index(&memory_items),
+        (true, false) => {
+            format!("（`.coder/memory/` 下没有 `*.md` / `*.txt` 记忆文件）\n{memory_extra}")
+        }
+        (false, false) => format!(
+            "{}{memory_extra}",
+            crate::rules::render_memory_index(&memory_items)
+        ),
+    };
+    if !memory_body.is_empty() {
+        builder.push_context_section_priority("工作区记忆", &memory_body, Priority::Low);
+    }
+
+    // 工作区根目录一层清单（Normal）：只给一层条目名（目录带尾随 `/`），
+    // 省掉模型「先 list_dir 摸清结构」的第一步。段体积随条目数线性增长
+    // （本项目根目录约 14 个条目），故按 Normal 处理——超预算时丢弃，
+    // 不挤占项目规则等核心段；目录不存在/IO 失败 → 空串 → 自动跳过该段。
+    let root_files = crate::rules::collect_root_files(cwd);
+    if !root_files.is_empty() {
+        builder = builder
+            .with_context_section("工作区文件", &crate::rules::render_root_files(&root_files));
     }
 
     // MCP 连接状态：**只在存在未连接 server 时注入**（全连接时省略，避免噪音与无谓的动态内容）。
@@ -2117,6 +2371,18 @@ pub enum ChatEvent {
     },
     Error {
         message: String,
+    },
+    /// 运行中由用户补入的消息已并入当前任务上下文（`POST /api/runs/:id/input`）。
+    ///
+    /// 前端据此把乐观插入的气泡对齐到真实消息 id（并确认「已生效」），避免重放时重复渲染。
+    InputInserted {
+        /// 落库后的 user 消息 id（供前端去重/对齐）
+        message_id: i64,
+        /// `run_inputs.id`
+        input_id: i64,
+        content: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        images: Option<String>,
     },
     Done {
         text: String,
@@ -2554,8 +2820,9 @@ mod tests {
         assert!(required.iter().any(|v| v.as_str() == Some("server")));
     }
 
-    /// 工作区记忆索引：`.coder/memory/*.md|*.txt` 存在时注入上下文段（仅清单，无正文）；
-    /// system 段逐字节稳定且不含它。其它目录不参与（不碰其它工具的记忆）。
+    /// 工作区记忆索引 + 目录清单：`.coder/memory/*.md|*.txt` 存在时注入上下文段（仅清单，无正文）；
+    /// 非 md/txt 条目（工具产物/子目录）如实列入记忆段；工作区根目录一层条目单独成「工作区文件」段，
+    /// 目录带尾随 `/` 标记。三段都只进上下文，system 段逐字节不变。
     #[tokio::test]
     async fn 工作区记忆_有md与txt时注入且不进system() {
         let dir = std::env::temp_dir().join(format!("coder-agent-mem-{}", std::process::id()));
@@ -2577,11 +2844,17 @@ mod tests {
         let cwd = dir.to_string_lossy().to_string();
 
         // 无 .coder/memory → 不注入；system 段永不含该段
+        // （`Db::open` 会在 cwd 下建 data.db，故根目录清单此时已列出 3 个 DB 文件——
+        //   失败断言只打印上下文摘要，不打印完整 ctx，免得刷屏。）
         let (sys0, ctx0) = build_system_prompt(&cwd, &state, true).await;
         assert!(!ctx0.contains("## 工作区记忆"), "无记忆目录不应注入 {ctx0}");
         assert!(!sys0.contains("## 工作区记忆"), "system 段永不含工作区记忆");
+        assert!(
+            ctx0.find("## 工作区文件").unwrap() < ctx0.find("## 工作区记忆").unwrap_or(usize::MAX),
+            "新增段应追加在既有上下文段之后"
+        );
 
-        // 建 .coder/memory + md/txt → 注入清单（仅文件名+时间），system 不变
+        // 建 .coder/memory + md/txt + 非记忆条目 → 记忆段注入清单（仅文件名+时间）
         std::fs::create_dir_all(dir.join(".coder/memory")).unwrap();
         std::fs::write(dir.join(".coder/memory/facts.md"), "x").unwrap();
         std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
@@ -2590,8 +2863,30 @@ mod tests {
         assert!(ctx1.contains("## 工作区记忆"), "有记忆文件应注入: {ctx1}");
         assert!(ctx1.contains("facts.md"), "清单应含 facts.md");
         assert!(ctx1.contains("note.txt"), "清单应含 note.txt");
-        assert!(!ctx1.contains("ignore.json"), "非 md/txt 不应进清单");
+        assert!(
+            ctx1.contains("ignore.json"),
+            "非 md/txt 条目应如实列入（否则模型要再查一次）: {ctx1}"
+        );
         assert_eq!(sys0, sys1, "工作区记忆只进上下文，system 段必须逐字节不变");
+
+        // 根目录放一个普通文件 → 新增「工作区文件」段（一层条目：文件 + 目录）
+        std::fs::write(dir.join("README.md"), "# 临时工作区").unwrap();
+        let (sys2, ctx2) = build_system_prompt(&cwd, &state, true).await;
+        assert!(ctx2.contains("## 工作区文件"), "有根条目应注入: {ctx2}");
+        assert!(ctx2.contains("- README.md"), "清单应含 README.md: {ctx2}");
+        assert!(
+            ctx2.contains("- .coder/"),
+            "目录应带尾随 / 列出: {ctx2}"
+        );
+        assert_eq!(
+            sys1, sys2,
+            "工作区文件段只进上下文，system 段必须逐字节不变"
+        );
+        // 段间顺序：记忆清单在前、根目录文件在后（新段追加在既有段之后）
+        assert!(
+            ctx2.find("## 工作区记忆").unwrap() < ctx2.find("## 工作区文件").unwrap(),
+            "新段应追加在上下文段末尾，不改动既有段顺序: {ctx2}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2821,6 +3116,140 @@ mod tests {
         );
         assert_eq!(visible[0].role, "summary");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 运行中补入的消息：注入后 messages / msg_ids **仍严格等长**（项目核心不变量），
+    /// 内容过 `augment_user_content` 增强、`kind='input'` 落库、内存输入队列被排空。
+    ///
+    /// 这是「立即插入」功能的正确性核心：注入点在轮边界，位置与 id 表必须保持对齐，
+    /// 否则后续压缩会把错误的 DB 行标记为 superseded（release 下静默错位）。
+    #[tokio::test]
+    async fn 补入消息注入后消息与id表仍等长() {
+        let dir = std::env::temp_dir().join(format!("coder-agent-inject-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let sid = session.id.clone();
+        let run = db.create_run(&sid, "原始任务", None, None).unwrap();
+        let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+        // 模拟「执行到一半」的上下文：system + 一条 assistant(tool_calls) + 其 tool 结果
+        let mut messages = vec![
+            ChatMessage { role: "system".into(), content: Some("S".into()), tool_calls: None, tool_call_id: None, images: Vec::new() },
+            asst(None, vec![("call_1", "run_command")]),
+            tool_resp("call_1"),
+        ];
+        // 与 messages 等长：system / assistant / tool 各有真实 DB 行 id
+        let a_id = db.insert_message(&sid, crate::db::NewMessage::assistant_calls(None, "[]")).unwrap().id;
+        let t_id = db.insert_message(&sid, crate::db::NewMessage::tool_result("call_1", "run_command", "{}", "ok")).unwrap().id;
+        let mut msg_ids: Vec<Option<i64>> = vec![None, Some(a_id), Some(t_id)];
+
+        // 任务执行中途用户插入一条（含 @文件 引用，验证增强路径）
+        std::fs::write(dir.join("note.txt"), "文件内容XYZ").unwrap();
+        state
+            .runs
+            .request_input(&run.id, "请改成正则 @note.txt", None)
+            .unwrap()
+            .expect("活跃 run 应接受输入");
+
+        let ok = inject_pending_inputs(
+            &state,
+            &sid,
+            &dir.to_string_lossy(),
+            &sink,
+            &mut messages,
+            &mut msg_ids,
+        );
+        assert!(ok, "注入应成功");
+        // 核心不变量
+        assert_eq!(messages.len(), msg_ids.len(), "messages 与 msg_ids 必须等长");
+        assert_eq!(messages.len(), 4, "应追加一条 user 消息");
+        assert_eq!(messages[3].role, "user");
+        // 增强生效：@文件 内容被注入发给模型的那份
+        let sent = messages[3].content.as_deref().unwrap();
+        assert!(sent.contains("文件内容XYZ"), "发给模型的内容应含 @引用文件正文: {sent}");
+        assert!(sent.contains("请改成正则"), "应保留用户原文: {sent}");
+        // 落库的是原文 + kind='input'；id 表指向该行
+        let hist = db.load_history(&sid).unwrap();
+        let inserted = hist.iter().find(|m| m.kind.as_deref() == Some(INPUT_MESSAGE_KIND)).expect("应落库 kind=input");
+        assert_eq!(inserted.content.as_deref(), Some("请改成正则 @note.txt"), "DB 应存原文");
+        assert_eq!(msg_ids[3], Some(inserted.id), "id 表应指向该行");
+        // 工具调用配对未被破坏（补入消息插在 tool 结果**之后**，不在中间）
+        assert_paired(&messages);
+        // 输入队列已排空（不重复注入）
+        assert!(sink.take_inputs().is_empty(), "排空后队列应为空");
+        // input ↔ message 关联已回填
+        let inputs = db.list_run_inputs(&run.id).unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].message_id, Some(inserted.id));
+
+        state.runs.finish(&run.id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 补入消息必须插在**工具调用轮结束之后**：若插进 assistant(tool_calls) 与 tool 结果之间，
+    /// 上游会以 400「tool calls and tool results do not match」拒收。
+    /// 这里直接验证「工具轮中途注入」的场景：注入发生在循环顶（工具结果之后），配对完好。
+    #[tokio::test]
+    async fn 补入消息不插在工具调用与结果之间() {
+        let dir = std::env::temp_dir().join(format!("coder-agent-inject-pair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let sid = session.id.clone();
+        let run = db.create_run(&sid, "任务", None, None).unwrap();
+        let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+        // 多工具一轮：assistant 声明 2 个调用，结果按序回填
+        let mut messages = vec![
+            ChatMessage { role: "system".into(), content: Some("S".into()), tool_calls: None, tool_call_id: None, images: Vec::new() },
+            asst(None, vec![("c1", "read_file"), ("c2", "list_dir")]),
+            tool_resp("c1"),
+            tool_resp("c2"),
+        ];
+        let mut msg_ids: Vec<Option<i64>> = vec![None, Some(1), Some(2), Some(3)];
+
+        state.runs.request_input(&run.id, "插一句纠偏", None).unwrap();
+        assert!(inject_pending_inputs(
+            &state, &sid, &dir.to_string_lossy(), &sink, &mut messages, &mut msg_ids
+        ));
+        // 注入位置 = 末尾（两个 tool 结果之后），配对完整
+        assert_eq!(messages.last().unwrap().role, "user");
+        assert_eq!(messages.len(), msg_ids.len());
+        assert_paired(&messages);
+        // 每个 tool 消息之前都有声明它的 assistant
+        let tool_positions: Vec<usize> = messages.iter().enumerate()
+            .filter(|(_, m)| m.role == "tool").map(|(i, _)| i).collect();
+        assert_eq!(tool_positions, vec![2, 3], "工具结果位置不应被插入消息挤动");
+
+        state.runs.finish(&run.id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

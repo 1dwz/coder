@@ -16,6 +16,12 @@ pub struct Db(pub Arc<Mutex<Connection>>);
 /// 上下文段消息的种类标记（`messages.kind`），判据见 [`Db::has_context_message`]。
 pub const CONTEXT_MESSAGE_KIND: &str = "context";
 
+/// 运行中补入消息的种类标记（`messages.kind`）：任务执行期间由用户插入的「纠偏/补充」user 消息。
+///
+/// 与上下文段一样是**结构化判据**，前端据此把该类消息渲染成「已插入当前任务」的样式；
+/// 与普通 user 消息的唯一区别就是这个标记，模型侧完全按普通 user 消息处理。
+pub const INPUT_MESSAGE_KIND: &str = "input";
+
 /// 待插入消息的内容描述（[`Db::insert_message`] 的第二个参数）。
 ///
 /// 只填实际有值的字段——一条消息通常只用到 2~4 个，其余留 `None`：
@@ -242,6 +248,35 @@ pub struct RunEvent {
     pub payload: String,
 }
 
+/// 运行中补入的一条用户消息（`POST /api/runs/:id/input` 落库的待消费输入）。
+///
+/// 落库是必需的：agent 只在「轮边界」消费输入，从提交到消费之间存在时间差，
+/// 若只存内存，进程重启（含自迭代构建导致的看门狗重启）会静默丢用户输入。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunInput {
+    pub id: i64,
+    pub run_id: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<String>,
+    /// 是否已被 agent 消费（消费后写入 `message_id` 指向落库的 user 消息）
+    pub consumed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    pub created_at: String,
+}
+
+/// 会话任务队列中的一条待执行输入（当前任务完成后自动作为新任务提交）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueuedRun {
+    pub id: i64,
+    pub session_id: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<String>,
+    pub created_at: String,
+}
+
 /// 任务 id：时间戳 + 进程内单调序号（简单唯一即可，会话 id 已含工作目录哈希）。
 pub fn make_run_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -394,10 +429,28 @@ impl Db {
                 payload TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS run_inputs(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                images TEXT,
+                consumed INTEGER NOT NULL DEFAULT 0,
+                message_id INTEGER,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS run_queue(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                images TEXT,
+                created_at TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
             CREATE INDEX IF NOT EXISTS idx_compactions_session ON compactions(session_id, id);
             CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at);
-            CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);",
+            CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);
+            CREATE INDEX IF NOT EXISTS idx_run_inputs_run ON run_inputs(run_id, consumed, id);
+            CREATE INDEX IF NOT EXISTS idx_run_queue_session ON run_queue(session_id, id);",
         )?;
         // 迁移必须在建「依赖新列」的索引之前：旧库的 messages 表没有 superseded_by/surface_seq，
         // 先建索引会直接失败（旧库打不开）。
@@ -458,8 +511,9 @@ impl Db {
     }
 
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
+        // 级联删除：run_inputs → run_queue → run_events → runs → messages → sessions
+        self.clear_session_inputs_and_queue(id)?;
         let conn = self.lock()?;
-        // 级联删除：run_events → runs → messages → sessions
         conn.execute(
             "DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
             [id],
@@ -786,6 +840,199 @@ impl Db {
             .optional()?;
         Ok(v.unwrap_or(0))
     }
+
+    // ---------------------------------------------------------------------
+    // 运行中插入的输入（run_inputs）与会话任务队列（run_queue）
+    // ---------------------------------------------------------------------
+
+    /// 追加一条待注入输入（运行中的任务）。返回落库后的记录。
+    ///
+    /// 只入队不直接插消息：agent 在轮边界从队列取出并作为 user 消息插入，
+    /// 保证注入点总落在「一次 assistant 请求完成之后」，不会插进工具调用与结果之间。
+    pub fn push_run_input(
+        &self,
+        run_id: &str,
+        content: &str,
+        images: Option<&str>,
+    ) -> anyhow::Result<RunInput> {
+        let ts = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO run_inputs(run_id, content, images, consumed, message_id, created_at)
+             VALUES(?1,?2,?3,0,NULL,?4)",
+            rusqlite::params![run_id, content, images, ts],
+        )?;
+        Ok(RunInput {
+            id: conn.last_insert_rowid(),
+            run_id: run_id.into(),
+            content: content.into(),
+            images: images.map(String::from),
+            consumed: false,
+            message_id: None,
+            created_at: ts,
+        })
+    }
+
+    /// 取出并**标记消费**某 run 的全部待注入输入（单事务，按入队顺序）。
+    ///
+    /// 调用方随后负责把它们插入消息并调 [`Db::mark_run_input_consumed`] 回填 message_id。
+    /// 未回填的条目（`message_id IS NULL`）会在下次启动时被重新取出，避免崩溃窗口丢输入。
+    pub fn take_pending_run_inputs(&self, run_id: &str) -> anyhow::Result<Vec<RunInput>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let rows: Vec<RunInput> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, run_id, content, images, consumed, message_id, created_at
+                 FROM run_inputs WHERE run_id=?1 AND (consumed=0 OR message_id IS NULL) ORDER BY id",
+            )?;
+            let it = stmt.query_map([run_id], row_to_run_input)?;
+            it.collect::<Result<_, _>>()?
+        };
+        for r in &rows {
+            tx.execute("UPDATE run_inputs SET consumed=1 WHERE id=?1", [r.id])?;
+        }
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// 回填「插入的 user 消息 id」，把输入与真实消息关联起来。
+    pub fn mark_run_input_consumed(&self, input_id: i64, message_id: i64) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "UPDATE run_inputs SET consumed=1, message_id=?2 WHERE id=?1",
+            rusqlite::params![input_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// 某 run 的全部输入（按入队顺序；恢复与测试用）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn list_run_inputs(&self, run_id: &str) -> anyhow::Result<Vec<RunInput>> {
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, run_id, content, images, consumed, message_id, created_at
+                 FROM run_inputs WHERE run_id=?1 ORDER BY id",
+            )?;
+            let it = stmt.query_map([run_id], row_to_run_input)?;
+            Ok(it.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// 入队一条「完成当前任务后自动执行」的输入。
+    pub fn enqueue_run(
+        &self,
+        session_id: &str,
+        content: &str,
+        images: Option<&str>,
+    ) -> anyhow::Result<QueuedRun> {
+        let ts = now();
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO run_queue(session_id, content, images, created_at) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![session_id, content, images, ts],
+        )?;
+        Ok(QueuedRun {
+            id: conn.last_insert_rowid(),
+            session_id: session_id.into(),
+            content: content.into(),
+            images: images.map(String::from),
+            created_at: ts,
+        })
+    }
+
+    /// 取出队首（FIFO）并**原子删除**——「取出即出队」，避免并发/重启下同一条被提交两次。
+    pub fn dequeue_run(&self, session_id: &str) -> anyhow::Result<Option<QueuedRun>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let row: Option<QueuedRun> = tx
+            .query_row(
+                "SELECT id, session_id, content, images, created_at FROM run_queue
+                 WHERE session_id=?1 ORDER BY id LIMIT 1",
+                [session_id],
+                |r| {
+                    Ok(QueuedRun {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        content: r.get(2)?,
+                        images: r.get(3)?,
+                        created_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(q) = &row {
+            tx.execute("DELETE FROM run_queue WHERE id=?1", [q.id])?;
+        }
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// 某个排队的输入（撤销用）；不存在 → None。
+    pub fn get_queued_run(&self, id: i64) -> anyhow::Result<Option<QueuedRun>> {
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, content, images, created_at FROM run_queue WHERE id=?1",
+            )?;
+            let mut rows = stmt.query_map([id], |r| {
+                Ok(QueuedRun {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    content: r.get(2)?,
+                    images: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?;
+            Ok(rows.next().transpose()?)
+        })
+    }
+
+    /// 移除一条排队输入（用户撤销）。返回是否确有该条目。
+    pub fn remove_queued_run(&self, id: i64) -> anyhow::Result<bool> {
+        let n = self
+            .lock()?
+            .execute("DELETE FROM run_queue WHERE id=?1", [id])?;
+        Ok(n > 0)
+    }
+
+    /// 会话的待执行队列（按入队顺序）。
+    pub fn list_queued_runs(&self, session_id: &str) -> anyhow::Result<Vec<QueuedRun>> {
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, content, images, created_at FROM run_queue
+                 WHERE session_id=?1 ORDER BY id",
+            )?;
+            let it = stmt.query_map([session_id], |r| {
+                Ok(QueuedRun {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    content: r.get(2)?,
+                    images: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?;
+            Ok(it.collect::<Result<_, _>>()?)
+        })
+    }
+
+    /// 全部会话的待执行队列计数（`session_id` → 条数），供会话列表一次性带出。
+    pub fn queued_counts(&self) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare("SELECT session_id, COUNT(*) FROM run_queue GROUP BY session_id")?;
+        let it = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok(it.collect::<Result<_, _>>()?)
+    }
+
+    /// 删除会话级联：清空该会话的输入与队列（`delete_session` 的组成部分）。
+    pub fn clear_session_inputs_and_queue(&self, session_id: &str) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM run_inputs WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
+            [session_id],
+        )?;
+        conn.execute("DELETE FROM run_queue WHERE session_id=?1", [session_id])?;
+        Ok(())
+    }
+
 
     /// 插入一条消息，返回落库后的完整行。
     ///
@@ -1135,9 +1382,21 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
 const RUN_COLUMNS: &str = "id, session_id, user_content, mode, images, user_message_id, \
                            status, phase, error, created_at, updated_at, finished_at";
 
+/// run_inputs 行 → RunInput 结构（列序与所有 SELECT 一致）。
+fn row_to_run_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunInput> {
+    Ok(RunInput {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        content: r.get(2)?,
+        images: r.get(3)?,
+        consumed: r.get::<_, i64>(4)? != 0,
+        message_id: r.get(5)?,
+        created_at: r.get(6)?,
+    })
+}
+
 /// runs 行 → Run 结构（列顺序与 [`RUN_COLUMNS`] 一致）。
-fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
-    Ok(Run {
+fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {    Ok(Run {
         id: r.get(0)?,
         session_id: r.get(1)?,
         user_content: r.get(2)?,

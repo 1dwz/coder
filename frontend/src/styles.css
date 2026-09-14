@@ -603,6 +603,43 @@ button.pk-foot:hover { color: var(--accent); }
 .send:disabled { opacity: .4; cursor: not-allowed; }
 .send.stop { background: var(--err); }
 .stop-sq { width: 10px; height: 10px; border-radius: 2px; background: #fff; }
+/* 运行中「插入到当前任务」按钮：与停止按钮并列，用中性色区分（不是破坏性操作） */
+.send.insert {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+}
+.send.insert:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
+.insert-ico { font-size: 15px; line-height: 1; }
+/* 「排队执行」按钮：空闲时可用，把任务排到当前任务之后依次执行 */
+.send.queue {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+}
+.send.queue:not(:disabled):hover { border-color: var(--accent); color: var(--accent); }
+.queue-ico { font-size: 15px; line-height: 1; }
+/* 运行中插入的消息气泡：虚线边框 + 角标，区别于普通提问 */
+.msg-user.inserted .bubble {
+  border: 1px dashed var(--accent); background: transparent;
+}
+.inserted-tag {
+  color: var(--accent); font-size: 11px; margin-bottom: 4px; opacity: .9;
+}
+/* 待执行队列条：显示在输入框上方 */
+.queue-bar {
+  max-width: 900px; margin: 0 auto 6px; padding: 6px 10px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--panel-2); display: flex; gap: 8px; align-items: flex-start;
+}
+.qb-label { color: var(--text-faint); font-size: 11.5px; white-space: nowrap; padding-top: 2px; }
+.qb-list { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.qb-item { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.qb-idx {
+  flex: none; width: 16px; height: 16px; border-radius: 50%; background: var(--border);
+  color: var(--text-faint); font-size: 10px; display: grid; place-items: center;
+}
+.qb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qb-del {
+  flex: none; border: none; background: none; color: var(--text-faint); cursor: pointer;
+  font-size: 12px; line-height: 1; padding: 2px 4px;
+}
+.qb-del:hover { color: var(--err); }
 .foot-note { max-width: 900px; margin: 8px auto 0; text-align: center; color: var(--text-faint); font-size: 11.5px; }
 
 /* ---------- 通用 ---------- */

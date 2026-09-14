@@ -36,6 +36,9 @@ pub fn router() -> Router<SharedState> {
         .route("/api/chat", post(chat))
         .route("/api/runs/:id/events", get(run_events))
         .route("/api/runs/:id/cancel", post(cancel_run))
+        .route("/api/runs/:id/input", post(input_to_run))
+        .route("/api/sessions/:id/queue", get(list_queue).post(queue_run))
+        .route("/api/sessions/:id/queue/:qid", delete(remove_queue))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
         .route("/api/mcp/servers", get(list_mcp_servers))
@@ -115,6 +118,7 @@ async fn list_sessions(
     let pinned_set: std::collections::HashSet<&str> = pins.iter().map(String::as_str).collect();
     // 会话级模型选择集合：DTO 里带上 `model`（未指定为 undefined）→ 前端按会话显示/恢复。
     let session_models = crate::session_models::load(&state.db);
+    let queued_counts = state.db.queued_counts().unwrap_or_default();
     match state.db.list_sessions_with_runs(!q.include_subagents) {
         Ok(rows) => {
             let dtos: Vec<serde_json::Value> = rows
@@ -122,6 +126,7 @@ async fn list_sessions(
                 .map(|(s, brief)| {
                     let pinned = pinned_set.contains(s.id.as_str());
                     let model = session_models.get(&s.id);
+                    let queued = queued_counts.get(&s.id).copied().unwrap_or(0);
                     serde_json::json!({
                         "id": s.id,
                         "cwd": s.cwd,
@@ -131,6 +136,7 @@ async fn list_sessions(
                         "pinned": pinned,
                         "model": model,
                         "active_run": brief,
+                        "queued": queued,
                     })
                 })
                 .collect();
@@ -320,33 +326,39 @@ const MAX_CHAT_CONTENT_BYTES: usize = 1024 * 1024;
 /// 并进入后续每轮上下文；不设限时几张超大图即可让每轮请求爆掉窗口。
 const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
-/// 提交任务：创建 run（DB pending）→ 后台执行 → 立即返回 202 {run}。
-/// 事件订阅走 GET /api/runs/:id/events（先重放后实时）；
-/// **任务生命周期与前端连接解耦**——F5 刷新 / 切换会话 / 断网均不影响后台执行。
-async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Response {
-    if req.content.trim().is_empty() && req.images.is_empty() {
-        return (
+/// 校验一条用户输入（正文与图片）：返回错误响应或已序列化的 images JSON。
+///
+/// `/api/chat`、`/api/runs/:id/input`、`/api/sessions/:id/queue` 共用同一套上限，
+/// 避免新入口成为绕过限制的旁路（三处各自复制上限必然漂移）。
+/// 错误用 `Box<Response>` 规避 clippy 的 large-err-variant 告警（axum Response 较大）。
+#[allow(clippy::result_large_err)]
+fn validate_input(
+    content: &str,
+    images: &[crate::llm::ImagePart],
+) -> Result<Option<String>, Response> {
+    if content.trim().is_empty() && images.is_empty() {
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "内容为空"})),
         )
-            .into_response();
+            .into_response());
     }
-    if req.content.len() > MAX_CHAT_CONTENT_BYTES {
-        return (
+    if content.len() > MAX_CHAT_CONTENT_BYTES {
+        return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(serde_json::json!({
                 "error": format!(
                     "消息内容过大（{} 字节，上限 {} 字节）；长文本请改用大文本粘贴或 @引用文件",
-                    req.content.len(),
+                    content.len(),
                     MAX_CHAT_CONTENT_BYTES
                 )
             })),
         )
-            .into_response();
+            .into_response());
     }
-    let images_bytes: usize = req.images.iter().map(|i| i.data.len()).sum();
+    let images_bytes: usize = images.iter().map(|i| i.data.len()).sum();
     if images_bytes > MAX_CHAT_IMAGE_BYTES {
-        return (
+        return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(serde_json::json!({
                 "error": format!(
@@ -354,20 +366,29 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
                 )
             })),
         )
-            .into_response();
+            .into_response());
     }
+    Ok(if images.is_empty() {
+        None
+    } else {
+        serde_json::to_string(images).ok()
+    })
+}
+
+/// 提交任务：创建 run（DB pending）→ 后台执行 → 立即返回 202 {run}。
+/// 事件订阅走 GET /api/runs/:id/events（先重放后实时）；
+/// **任务生命周期与前端连接解耦**——F5 刷新 / 切换会话 / 断网均不影响后台执行。
+async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Response {
+    let images_json = match validate_input(&req.content, &req.images) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let Some(_session) = state.db.get_session(&req.session_id).ok().flatten() else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "会话不存在"})),
         )
             .into_response();
-    };
-    // 图片序列化为 JSON 数组落 runs.images（与 user 消息一起幂等插入，重启恢复不丢）
-    let images_json = if req.images.is_empty() {
-        None
-    } else {
-        serde_json::to_string(&req.images).ok()
     };
     let run = match state.runs.create_with_mode(
         &req.session_id,
@@ -390,6 +411,117 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
         agent::run_chat(st, run_id).await;
     });
     (StatusCode::ACCEPTED, Json(run)).into_response()
+}
+
+#[derive(Deserialize)]
+struct InputReq {
+    /// 补入消息正文
+    content: String,
+    /// 可选图片（同 `/api/chat`）
+    #[serde(default)]
+    images: Vec<crate::llm::ImagePart>,
+}
+
+/// 运行中补入用户消息（**任务纠偏信息补充**）：把消息并入当前任务上下文。
+///
+/// 语义：不在流式生成中途硬中断，而是在**当前一轮 LLM 请求完成后的边界**注入——
+/// 与既有协作式取消同一节奏，代价是延迟一个 LLM 轮次，收益是注入点永远安全
+/// （不会插进 assistant(tool_calls) 与其结果之间，破坏配对）。
+///
+/// 返回 202 `{ input }`；run 不存在或已终态 → 409（调用方应改用 `POST /api/chat`）。
+async fn input_to_run(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(req): Json<InputReq>,
+) -> Response {
+    let images_json = match validate_input(&req.content, &req.images) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match state
+        .runs
+        .request_input(&run_id, &req.content, images_json.as_deref())
+    {
+        Ok(Some(input)) => (StatusCode::ACCEPTED, Json(input)).into_response(),
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "任务当前不在运行，无法插入消息；请改用普通消息提交"
+            })),
+        )
+            .into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct QueueReq {
+    content: String,
+    #[serde(default)]
+    images: Vec<crate::llm::ImagePart>,
+}
+
+/// 排队提交任务：当前任务完成后自动执行（FIFO）。
+///
+/// 与 `POST /api/chat` 的区别：`/api/chat` 在会话忙时返回 409，本接口则**入队等待**，
+/// 用于「依次提交多个任务」（完成 A 后自动开始 B），无需前端轮询重试。
+async fn queue_run(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<QueueReq>,
+) -> Response {
+    let images_json = match validate_input(&req.content, &req.images) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if state.db.get_session(&id).ok().flatten().is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "会话不存在"})),
+        )
+            .into_response();
+    }
+    match state
+        .db
+        .enqueue_run(&id, &req.content, images_json.as_deref())
+    {
+        Ok(q) => {
+            // 会话空闲（无活跃任务）时立刻出队执行，避免「排在队列里却没人推动」
+            agent::promote_queued_now(&state, &id);
+            (StatusCode::ACCEPTED, Json(q)).into_response()
+        }
+        Err(e) => server_err(e),
+    }
+}
+
+/// 会话待执行队列（顺序即执行顺序）。
+async fn list_queue(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.db.list_queued_runs(&id) {
+        Ok(items) => Json(serde_json::json!({ "queue": items })).into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
+/// 撤销一条排队任务（用户取消尚未开始的任务）。
+async fn remove_queue(
+    State(state): State<SharedState>,
+    AxumPath((id, qid)): AxumPath<(String, i64)>,
+) -> Response {
+    match state.db.get_queued_run(qid) {
+        Ok(Some(q)) if q.session_id == id => match state.db.remove_queued_run(qid) {
+            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => server_err(e),
+        },
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "排队任务不存在"})),
+        )
+            .into_response(),
+        Err(e) => server_err(e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1727,5 +1859,103 @@ mod tests {
         .expect("缺省字段应可解析");
         assert_eq!(fresh.original_name, None);
         assert!(fresh.remove_vars.is_empty());
+    }
+
+    /// 回归护栏：运行中插入消息的**三个入口共用同一套上限**（避免新入口成为绕过限制的旁路）。
+    /// 同时验证：任务不在运行时返回 409（应改用普通提交），运行中返回 202。
+    #[tokio::test]
+    async fn 插入与排队入口共用输入上限并有运行态校验() {
+        use axum::body::to_bytes;
+        let dir = std::env::temp_dir().join(format!("coder-input-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+        let run = db.create_run(&sid, "任务", None, None).unwrap();
+
+        // ① 任务未注册为活跃 → 409（不能留下无主输入）
+        let resp = input_to_run(
+            State(state.clone()),
+            AxumPath(run.id.clone()),
+            Json(InputReq { content: "纠偏".into(), images: Vec::new() }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(
+            db.list_run_inputs(&run.id).unwrap().is_empty(),
+            "被拒绝的插入不得入库"
+        );
+
+        // ② 超限正文 → 413（与 /api/chat 同一上限）
+        let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+        let resp2 = input_to_run(
+            State(state.clone()),
+            AxumPath(run.id.clone()),
+            Json(InputReq {
+                content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
+                images: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(db.list_run_inputs(&run.id).unwrap().is_empty(), "超限不得入库");
+
+        // ③ 上限内 → 202 且落库
+        let resp3 = input_to_run(
+            State(state.clone()),
+            AxumPath(run.id.clone()),
+            Json(InputReq { content: "改成读取配置".into(), images: Vec::new() }),
+        )
+        .await;
+        assert_eq!(resp3.status(), StatusCode::ACCEPTED);
+        assert_eq!(db.list_run_inputs(&run.id).unwrap().len(), 1);
+        assert_eq!(sink.take_inputs().len(), 1);
+
+        // ④ 排队入口：会话空闲时入队后**立即出队执行**（无活跃 run → 立刻创建新 run）
+        state.runs.finish(&run.id);
+        db.finish_run(&run.id, "done", None).unwrap();
+        let resp4 = queue_run(
+            State(state.clone()),
+            AxumPath(sid.clone()),
+            Json(QueueReq { content: "任务B".into(), images: Vec::new() }),
+        )
+        .await;
+        assert_eq!(resp4.status(), StatusCode::ACCEPTED);
+        // 空闲会话入队即执行：队列被清空，且存在一条新的 pending/running run
+        assert!(
+            db.list_queued_runs(&sid).unwrap().is_empty(),
+            "空闲会话入队后应立即出队执行"
+        );
+
+        // ⑤ 撤销排队任务
+        let q = db.enqueue_run(&sid, "任务C", None).unwrap();
+        let resp5 = remove_queue(
+            State(state.clone()),
+            AxumPath((sid.clone(), q.id)),
+        )
+        .await;
+        assert_eq!(resp5.status(), StatusCode::NO_CONTENT);
+        assert!(db.list_queued_runs(&sid).unwrap().is_empty());
+
+        // ⑥ 队列查询端点
+        let resp6 = list_queue(State(state.clone()), AxumPath(sid.clone())).await;
+        assert_eq!(resp6.status(), StatusCode::OK);
+        let body = to_bytes(resp6.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["queue"].as_array().unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

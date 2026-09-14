@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 
 use crate::agent::ChatEvent;
-use crate::db::{Db, Run};
+use crate::db::{Db, Run, RunInput};
 
 /// 活跃任务的广播容量（条）。事件量小（无 delta 逐字，按 LLM chunk），512 足够承接秒级流量；
 /// 即使溢出，订阅端有 DB 重放兜底，不会丢事件。
@@ -22,15 +22,30 @@ const BROADCAST_CAPACITY: usize = 512;
 /// 广播载荷：事件 seq + 展平 JSON（ChatEvent + seq 字段），SSE 可直接透传。
 pub type BcastItem = (i64, String);
 
-pub struct RunManager {
-    db: Db,
-    active: Arc<Mutex<HashMap<String, RunEntry>>>,
+/// 运行中补入的输入（内存副本；持久化副本在 `run_inputs` 表）。
+///
+/// 内存副本让 agent 能在**不查库**的前提下于轮边界快速排空输入；库里那份保证重启不丢。
+#[derive(Debug, Clone)]
+pub struct PendingInput {
+    /// `run_inputs.id`（持久化行 id；内存态插入失败时为 0）
+    pub id: i64,
+    pub content: String,
+    pub images: Option<String>,
 }
 
+/// 活跃任务的内存状态：出向广播 + 取消信号 + 入向输入队列。
 struct RunEntry {
     session_id: String,
     bcast: broadcast::Sender<BcastItem>,
     cancel: watch::Sender<bool>,
+    /// 入向：运行中补入的待消费输入。`Arc<Mutex<..>>` 使 `sink_for_session` 派生的旁路 sink
+    /// 与主 sink 共享同一队列（否则旁路 sink 收到的输入永远进不了主循环）。
+    inbox: Arc<Mutex<Vec<PendingInput>>>,
+}
+
+pub struct RunManager {
+    db: Db,
+    active: Arc<Mutex<HashMap<String, RunEntry>>>,
 }
 
 impl RunManager {
@@ -74,12 +89,14 @@ impl RunManager {
         }
         let (bcast, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let inbox = Arc::new(Mutex::new(Vec::new()));
         map.insert(
             run_id.to_string(),
             RunEntry {
                 session_id: session_id.to_string(),
                 bcast: bcast.clone(),
                 cancel: cancel_tx,
+                inbox: inbox.clone(),
             },
         );
         Some(RunSink {
@@ -88,6 +105,7 @@ impl RunManager {
             cancel: cancel_rx,
             db: self.db.clone(),
             last_error: Arc::new(Mutex::new(None)),
+            inbox,
         })
     }
 
@@ -112,7 +130,48 @@ impl RunManager {
             cancel: entry.cancel.subscribe(),
             db: self.db.clone(),
             last_error: Arc::new(Mutex::new(None)),
+            inbox: entry.inbox.clone(),
         })
+    }
+
+    /// 取某会话当前活跃 run 的 id（无活跃 run → None）。
+    /// 用于「运行中插入输入」时定位目标任务。
+    pub fn active_run_for_session(&self, session_id: &str) -> Option<String> {
+        let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        map.iter()
+            .find(|(_, e)| e.session_id == session_id)
+            .map(|(id, _)| id.clone())
+    }
+
+    /// 运行中补入一条输入：**先落库**（重启不丢）再进内存队列。
+    ///
+    /// 返回 `Ok(None)` 表示该 run 当前没有活跃 entry（未启动或已结束）——调用方据此
+    /// 决定拒绝（任务已结束，应改用普通提交）或走别的路径；此时不入库，避免留下永远
+    /// 无法被消费的孤儿输入。
+    pub fn request_input(
+        &self,
+        run_id: &str,
+        content: &str,
+        images: Option<&str>,
+    ) -> anyhow::Result<Option<RunInput>> {
+        // 先确认活跃，再落库：反过来会留下无主输入（任务已结束时没人消费）
+        let inbox = {
+            let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(run_id) {
+                Some(e) => e.inbox.clone(),
+                None => return Ok(None),
+            }
+        };
+        let input = self.db.push_run_input(run_id, content, images)?;
+        inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(PendingInput {
+                id: input.id,
+                content: content.to_string(),
+                images: images.map(String::from),
+            });
+        Ok(Some(input))
     }
 
     /// 协作式取消。活跃 entry 存在 → 发信号；否则（pending 未启动/已终态）直接落终态 cancelled（幂等，仅覆盖非终态）。
@@ -188,6 +247,8 @@ pub struct RunSink {
     /// finalize 把它落进 `runs.error`，使失败原因在重启/会话列表里仍可查——
     /// 否则原因只存在于 run_events 流中，run 记录本身看不出为何失败。
     last_error: Arc<Mutex<Option<String>>>,
+    /// 入向输入队列（与 `RunEntry.inbox` 共享同一份）
+    inbox: Arc<Mutex<Vec<PendingInput>>>,
 }
 
 impl RunSink {
@@ -262,6 +323,31 @@ impl RunSink {
 
     pub fn run_id(&self) -> &str {
         &self.run_id
+    }
+
+    /// 排空内存待注入输入（轮边界调用）。返回按入队顺序的条目。
+    ///
+    /// 排空是「真删除」：调用方负责把它们插入消息并落库，因此不会重复消费；
+    /// 若调用方在插入前崩溃，库中那些条目仍是 `consumed=0`（内存队列只是副本），
+    /// 重启后由内存队列重建兜底（见 `run_dispatch`）。
+    pub fn take_inputs(&self) -> Vec<PendingInput> {
+        std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// 把重启前未消费的输入放回内存队列（`run_dispatch` 在启动时调用）。
+    ///
+    /// 去重按 `run_inputs.id`：同一 id 已在队列里（例如本进程内 `request_input` 后重启恢复
+    /// 走了同一批）不会重复插入。id 为 0 的内存态条目按内容去重。
+    pub fn restore_inputs(&self, items: Vec<PendingInput>) {
+        let mut q = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        for it in items {
+            let dup = q.iter().any(|x| {
+                (it.id != 0 && x.id == it.id) || (it.id == 0 && x.content == it.content)
+            });
+            if !dup {
+                q.push(it);
+            }
+        }
     }
 
     /// 最近一条 Error 事件文案（无则 None）。供 finalize 落进 `runs.error`。
@@ -393,6 +479,127 @@ mod tests {
             !again,
             "entry 移除后 request_cancel 应回退（不再有活跃信号）"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 运行中补入输入：`request_input` 先落库再进内存队列，`take_inputs` 排空后不重复。
+    /// 无活跃 entry（任务未启动/已结束）时必须返回 Ok(None) 且**不入库**——
+    /// 否则会留下永远无人消费的孤儿输入。
+    #[test]
+    fn 补入输入落库与内存队列一致() {
+        let dir = std::env::temp_dir().join(format!("coder-runs-input-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        let run = db.create_run(&s.id, "hi", None, None).unwrap();
+
+        let rm = RunManager::new(db.clone());
+        let sink = rm
+            .ensure_active(&run.id, &s.id)
+            .expect("应能注册活跃 entry");
+
+        // 入队两条 → 内存与库各有两条（库是权威，重启可恢复）
+        let a = rm.request_input(&run.id, "第一条纠偏", None).unwrap().unwrap();
+        let b = rm
+            .request_input(&run.id, "第二条补充", Some(r#"[{"mime":"image/png","data":"AA=="}]"#))
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.run_id, run.id);
+        assert!(a.images.is_none());
+        assert!(b.images.is_some(), "图片应一并落库");
+
+        let rows = db.list_run_inputs(&run.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| !r.consumed));
+
+        // 排空：内存取到 2 条（FIFO），再取为空（不重复消费）
+        let taken = sink.take_inputs();
+        assert_eq!(taken.len(), 2);
+        assert_eq!(taken[0].content, "第一条纠偏");
+        assert_eq!(taken[1].content, "第二条补充");
+        assert!(sink.take_inputs().is_empty(), "排空后不得再取到");
+
+        // 无活跃 entry → 拒绝且不入库
+        rm.finish(&run.id);
+        assert!(
+            rm.request_input(&run.id, "任务已结束", None).unwrap().is_none(),
+            "无活跃 entry 必须返回 None"
+        );
+        assert_eq!(
+            db.list_run_inputs(&run.id).unwrap().len(),
+            2,
+            "拒绝路径不得写库"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 重启恢复语义：已标记消费但未回填 message_id 的输入，`take_pending_run_inputs` 会再次取出
+    /// （崩溃窗口不丢输入）；已回填的则不再取出（不重复注入）。
+    #[test]
+    fn 未回填的补入输入在重启后重取() {
+        let dir = std::env::temp_dir().join(format!("coder-runs-input-recover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        let run = db.create_run(&s.id, "hi", None, None).unwrap();
+
+        let rm = RunManager::new(db.clone());
+        let sink = rm.ensure_active(&run.id, &s.id).expect("注册 entry");
+        rm.request_input(&run.id, "崩溃前插入", None).unwrap().unwrap();
+        let _ = sink.take_inputs();
+        rm.finish(&run.id);
+
+        // 模拟「取了但没插消息」：标记消费但 message_id 仍为 NULL → 重取
+        let recovered = db.take_pending_run_inputs(&run.id).unwrap();
+        assert_eq!(recovered.len(), 1, "未回填的输入必须在重启后重取");
+        assert_eq!(recovered[0].content, "崩溃前插入");
+
+        // 回填 message_id 后再取 → 空（不重复注入）
+        let m = db
+            .insert_message(&s.id, crate::db::NewMessage::user("崩溃前插入"))
+            .unwrap();
+        db.mark_run_input_consumed(recovered[0].id, m.id).unwrap();
+        assert!(
+            db.take_pending_run_inputs(&run.id).unwrap().is_empty(),
+            "已回填的输入不得重取"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 队列 FIFO 与「取出即出队」：单事务删除保证同一条不会被提交两次。
+    #[test]
+    fn 任务队列先进先出且取出即删除() {
+        let dir = std::env::temp_dir().join(format!("coder-runs-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+
+        db.enqueue_run(&s.id, "任务A", None).unwrap();
+        db.enqueue_run(&s.id, "任务B", None).unwrap();
+        db.enqueue_run(&s.id, "任务C", None).unwrap();
+        assert_eq!(db.list_queued_runs(&s.id).unwrap().len(), 3);
+        assert_eq!(db.queued_counts().unwrap().get(&s.id).copied(), Some(3));
+
+        assert_eq!(db.dequeue_run(&s.id).unwrap().unwrap().content, "任务A");
+        assert_eq!(db.dequeue_run(&s.id).unwrap().unwrap().content, "任务B");
+        assert_eq!(db.list_queued_runs(&s.id).unwrap().len(), 1, "取出的已被删除");
+
+        // 撤销一条
+        let c = db.dequeue_run(&s.id).unwrap().unwrap();
+        assert_eq!(c.content, "任务C");
+        db.enqueue_run(&s.id, "任务D", None).unwrap();
+        let d = db.list_queued_runs(&s.id).unwrap();
+        assert!(db.remove_queued_run(d[0].id).unwrap());
+        assert!(db.list_queued_runs(&s.id).unwrap().is_empty());
+        assert!(db.dequeue_run(&s.id).unwrap().is_none());
+
+        // 删会话级联清空队列
+        db.enqueue_run(&s.id, "任务E", None).unwrap();
+        db.delete_session(&s.id).unwrap();
+        assert_eq!(db.list_queued_runs(&s.id).unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

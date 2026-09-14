@@ -139,6 +139,12 @@ impl RunStatus {
 pub struct SubagentRun {
     pub id: String,
     pub parent_session_id: String,
+    /// 主任务 run，用于跨进程恢复时精确归属子任务批次。
+    pub parent_run_id: Option<String>,
+    /// 发起本批子任务的父 tool call id。
+    pub parent_tool_call_id: Option<String>,
+    /// tasks 数组中的稳定位置。
+    pub task_index: Option<usize>,
     pub name: String,
     pub task: String,
     pub status: RunStatus,
@@ -224,6 +230,9 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
         "CREATE TABLE IF NOT EXISTS subagent_runs(
             id TEXT PRIMARY KEY,
             parent_session_id TEXT NOT NULL,
+            parent_run_id TEXT,
+            parent_tool_call_id TEXT,
+            task_index INTEGER,
             name TEXT NOT NULL,
             task TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
@@ -237,16 +246,37 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent
             ON subagent_runs(parent_session_id);",
     )?;
+    for column in [
+        "parent_run_id TEXT",
+        "parent_tool_call_id TEXT",
+        "task_index INTEGER",
+    ] {
+        if let Err(e) =
+            conn.execute_batch(&format!("ALTER TABLE subagent_runs ADD COLUMN {column};"))
+        {
+            if !e.to_string().contains("duplicate column name") {
+                return Err(e.into());
+            }
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_subagent_runs_parent_task
+         ON subagent_runs(parent_run_id, parent_tool_call_id, task_index)
+         WHERE parent_run_id IS NOT NULL AND parent_tool_call_id IS NOT NULL AND task_index IS NOT NULL;"
+    )?;
     Ok(())
 }
 
 fn db_insert_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
     db_lock(db)?.execute(
-        "INSERT INTO subagent_runs(id, parent_session_id, name, task, status, result, error, session_id, attempts, created_at, updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        "INSERT INTO subagent_runs(id, parent_session_id, parent_run_id, parent_tool_call_id, task_index, name, task, status, result, error, session_id, attempts, created_at, updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
         rusqlite::params![
             r.id,
             r.parent_session_id,
+            r.parent_run_id,
+            r.parent_tool_call_id,
+            r.task_index.map(|v| v as i64),
             r.name,
             r.task,
             r.status.as_str(),
@@ -278,23 +308,26 @@ fn db_save_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
     Ok(())
 }
 
-const RUN_COLS: &str = "id, parent_session_id, name, task, status, result, error, session_id, attempts, created_at, updated_at";
+const RUN_COLS: &str = "id, parent_session_id, parent_run_id, parent_tool_call_id, task_index, name, task, status, result, error, session_id, attempts, created_at, updated_at";
 
 fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRun> {
     Ok(SubagentRun {
         id: r.get(0)?,
         parent_session_id: r.get(1)?,
-        name: r.get(2)?,
-        task: r.get(3)?,
-        status: RunStatus::from_db(&r.get::<_, String>(4)?),
-        result: r.get(5)?,
-        error: r.get(6)?,
-        session_id: r.get(7)?,
-        attempts: r.get::<_, i64>(8)? as u32,
+        parent_run_id: r.get::<_, Option<String>>(2)?,
+        parent_tool_call_id: r.get::<_, Option<String>>(3)?,
+        task_index: r.get::<_, Option<i64>>(4)?.map(|v| v as usize),
+        name: r.get(5)?,
+        task: r.get(6)?,
+        status: RunStatus::from_db(&r.get::<_, String>(7)?),
+        result: r.get::<_, Option<String>>(8)?,
+        error: r.get::<_, Option<String>>(9)?,
+        session_id: r.get::<_, Option<String>>(10)?,
+        attempts: r.get::<_, i64>(11)? as u32,
         // retry_history 仅为进程内诊断信息，不落库（避免改 schema）；重启后为空
         retry_history: Vec::new(),
-        created_at: r.get(9)?,
-        updated_at: r.get(10)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
     })
 }
 
@@ -306,6 +339,56 @@ pub fn db_get_run(db: &Db, id: &str) -> anyhow::Result<Option<SubagentRun>> {
 }
 
 /// 运行记录列表，created_at 倒序，限 100 条；可按 parent_session_id 过滤。
+/// 在父任务恢复时重建已经完成的 spawn_subagent 工具结果。
+/// 只有整批子任务都到达终态时才返回，避免把半成品误当成完整结果。
+pub fn recover_tool_result(
+    db: &Db,
+    parent_run_id: &str,
+    parent_tool_call_id: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let runs = {
+        let conn = db_lock(db)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RUN_COLS} FROM subagent_runs
+             WHERE parent_run_id=?1 AND parent_tool_call_id=?2
+             ORDER BY task_index, created_at, id"
+        ))?;
+        let rows = stmt.query_map(
+            rusqlite::params![parent_run_id, parent_tool_call_id],
+            row_to_run,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if runs.is_empty()
+        || runs
+            .iter()
+            .any(|r| matches!(r.status, RunStatus::Pending | RunStatus::Running))
+    {
+        return Ok(None);
+    }
+    let mut ok = true;
+    let results: Vec<serde_json::Value> = runs
+        .into_iter()
+        .map(|r| {
+            let mut item = serde_json::json!({
+                "run_id": r.id, "name": r.name, "status": r.status.as_str(),
+                "session_id": r.session_id, "attempts": r.attempts,
+            });
+            if r.status == RunStatus::Done {
+                item["result"] = serde_json::json!(r.result.unwrap_or_default());
+            } else {
+                ok = false;
+                item["error"] =
+                    serde_json::json!(r.error.unwrap_or_else(|| "子任务未成功完成".into()));
+            }
+            item
+        })
+        .collect();
+    Ok(Some(
+        serde_json::json!({"ok": ok, "results": results, "recovered": true}),
+    ))
+}
+
 pub fn db_list_runs(db: &Db, parent_session_id: Option<&str>) -> anyhow::Result<Vec<SubagentRun>> {
     let conn = db_lock(db)?;
     let (sql, key): (String, Option<String>) = match parent_session_id {
@@ -499,6 +582,9 @@ fn backoff(d: Duration) -> BoxFuture<'static, ()> {
 ///
 /// `sem` 为并发闸门：**只在真正调用 runner 期间持槽**，重试退避（3s/9s）期间释放，
 /// 否则一个失败重试的子代理会空占并发槽十几秒，饿死排队中的其他子任务。
+// 参数是「一个子任务执行闭环所需的全部上下文」（含批次归属与并发闸门）；
+// 抽成结构体只会把同一批借用再包一层，调用点更冗长，故保留扁平签名。
+#[allow(clippy::too_many_arguments)]
 async fn run_single(
     state: SharedState,
     parent_session_id: &str,
@@ -507,11 +593,17 @@ async fn run_single(
     on_event: Option<SubagentEventTx>,
     parent_sink: Option<crate::runs::RunSink>,
     sem: Arc<Semaphore>,
+    parent_run_id: Option<String>,
+    parent_tool_call_id: Option<String>,
+    task_index: usize,
 ) -> SubagentRun {
     let ts = now();
     let mut run = SubagentRun {
         id: new_run_id(),
         parent_session_id: parent_session_id.to_string(),
+        parent_run_id,
+        parent_tool_call_id,
+        task_index: Some(task_index),
         name: sub.name.clone(),
         task: sub.task.clone(),
         status: RunStatus::Pending,
@@ -798,11 +890,15 @@ async fn send_event(tx: &Option<SubagentEventTx>, ev: SubagentEvent) {
 /// 全部到达终态后返回回填 JSON：
 /// `{"ok": bool总览, "results": [{run_id, name, status, session_id, result|error}]}`，
 /// results 顺序与 tasks 输入一致；result 截断至 20KB。
+/// 见 [`run_single`]：批次归属与事件通道同样是「一次派发的最小上下文」。
+#[allow(clippy::too_many_arguments)]
 pub async fn execute(
     state: SharedState,
     parent_session_id: &str,
     cwd: &str,
     tasks: Vec<SubTask>,
+    parent_run_id: Option<String>,
+    parent_tool_call_id: Option<String>,
     on_event: Option<SubagentEventTx>,
     parent_sink: Option<crate::runs::RunSink>,
 ) -> serde_json::Value {
@@ -825,9 +921,23 @@ pub async fn execute(
         let on_event = on_event.clone();
         let parent_sink = parent_sink.clone();
         let sem = Arc::clone(&semaphore);
+        let parent_run_id = parent_run_id.clone();
+        let parent_tool_call_id = parent_tool_call_id.clone();
         join_set.spawn(async move {
             // 并发闸门由 run_single 内部在「调用 runner」期间持有，退避 sleep 不占槽
-            let run = run_single(state, &parent, &cwd, sub, on_event, parent_sink, sem).await;
+            let run = run_single(
+                state,
+                &parent,
+                &cwd,
+                sub,
+                on_event,
+                parent_sink,
+                sem,
+                parent_run_id,
+                parent_tool_call_id,
+                idx,
+            )
+            .await;
             (idx, run)
         });
     }
@@ -1080,6 +1190,9 @@ mod tests {
         let run = SubagentRun {
             id: "sa-test-0001".into(),
             parent_session_id: "parent-1".into(),
+            parent_run_id: None,
+            parent_tool_call_id: None,
+            task_index: None,
             name: "调研员".into(),
             task: "梳理模块结构".into(),
             status: RunStatus::Pending,
@@ -1223,16 +1336,22 @@ mod tests {
         let t1 = {
             let (state, sem, parent, sub) =
                 (state.clone(), sem.clone(), parent.id.clone(), mk("A"));
-            tokio::spawn(
-                async move { run_single(state, &parent, "D:/tmp", sub, None, None, sem).await },
-            )
+            tokio::spawn(async move {
+                run_single(
+                    state, &parent, "D:/tmp", sub, None, None, sem, None, None, 0,
+                )
+                .await
+            })
         };
         let t2 = {
             let (state, sem, parent, sub) =
                 (state.clone(), sem.clone(), parent.id.clone(), mk("B"));
-            tokio::spawn(
-                async move { run_single(state, &parent, "D:/tmp", sub, None, None, sem).await },
-            )
+            tokio::spawn(async move {
+                run_single(
+                    state, &parent, "D:/tmp", sub, None, None, sem, None, None, 1,
+                )
+                .await
+            })
         };
         let (r1, r2) = tokio::time::timeout(Duration::from_secs(20), async {
             (t1.await.unwrap(), t2.await.unwrap())

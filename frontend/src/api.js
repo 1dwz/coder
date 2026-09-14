@@ -92,6 +92,36 @@ export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/activ
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
 
 /**
+ * 运行中插入消息（任务纠偏/信息补充）。
+ * - 不在流式生成中途硬中断，而在**当前一轮 LLM 请求完成后的边界**注入；
+ * - 任务已终态时后端返回 409（调用方应改用普通提交）。
+ * 返回 202 { id, run_id, content, images, consumed, message_id, created_at }
+ */
+export const insertRunInput = (runId, content, images) =>
+  api(`/api/runs/${encodeURIComponent(runId)}/input`, {
+    method: 'POST',
+    body: JSON.stringify({ content, images: images || [] }),
+  })
+
+/**
+ * 排队提交任务：当前任务完成后自动执行（FIFO）。
+ * 与 startChat 的区别：会话忙时 startChat 返回 409，本接口入队等待。
+ * 返回 202 { id, session_id, content, images, created_at }
+ */
+export const queueChat = (sessionId, content, images) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/queue`, {
+    method: 'POST',
+    body: JSON.stringify({ content, images: images || [] }),
+  })
+
+/** 会话待执行队列（顺序即执行顺序）。返回 { queue: [...] } */
+export const getQueue = (sessionId) => api(`/api/sessions/${encodeURIComponent(sessionId)}/queue`)
+
+/** 撤销一条排队任务（尚未开始）。返回 204 */
+export const removeQueuedChat = (sessionId, queueId) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/queue/${queueId}`, { method: 'DELETE' })
+
+/**
  * 订阅任务事件流（SSE，EventSource）。
  * - 服务端先重放 DB（事件日志，含刷新前已产生的事件），再发实时增量；
  * - EventSource 断线自动重连 + Last-Event-ID 断点续传（网络抖动/睡眠免费恢复）；

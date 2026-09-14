@@ -12,6 +12,7 @@ import {
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
   listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, cancelRun, subscribeRun, savePaste,
+  insertRunInput, queueChat, getQueue, removeQueuedChat,
 } from './api.js'
 
 // ---------------- Markdown 渲染（marked + DOMPurify，离线打包） ----------------
@@ -1037,8 +1038,12 @@ function MessageView({ msg }) {
     if (cn) return <ContextCard parsed={cn} />
     const imgs = parseMessageImages(msg.images)
     const hasText = !!(msg.content || '').trim()
+    // 运行中补入的消息（kind='input' 或本地乐观标记 inserted）：加标识，与普通提问区分，
+    // 让用户一眼看出「这条是在任务执行中途插进去的纠偏信息」。
+    const inserted = msg.kind === 'input' || msg.inserted
     return (
-      <div className="msg-user">
+      <div className={`msg-user ${inserted ? 'inserted' : ''}`}>
+        {inserted && <div className="inserted-tag">↩ 任务执行中插入</div>}
         {imgs.length > 0 && (
           <div className="bubble-images">
             {imgs.map((im, i) => (
@@ -1194,6 +1199,7 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false)   // 拖拽进入输入区高亮
   const [busy, setBusy] = useState(false)   // 当前视图会话是否有回合在跑（切到运行中会话时恢复 true）
   const [runPhase, setRunPhase] = useState(null)   // 回合反馈阶段：thinking / tool / subagent / null
+  const [queue, setQueue] = useState([])    // 当前会话的待执行任务队列（完成后自动依次执行）
   // Typed UI Block：实时运行期间的统一渲染投影；历史 messages 仍作为 LLM/兼容事实源。
   const [blocks, setBlocks] = useState([])
   const blockSeqRef = useRef(0)
@@ -1808,6 +1814,8 @@ export default function App() {
     // 切走后旧回合不再影响新会话视图；新会话自身无在途回合 → 复位 busy/反馈
     setRunPhase(null)
     setBusy(false)
+    setQueue([])   // 切会话先清空队列面板，随后按目标会话拉取
+    refreshQueue()
     try {
       // 三个独立请求并行，且历史默认包含被压缩取代的消息，保证 UI 不丢旧记录。
       const [tokens, ar, rawMessages] = await Promise.all([
@@ -1971,6 +1979,31 @@ export default function App() {
       refreshSessions()
       return
     }
+    // 运行中插入的消息已并入上下文：把乐观气泡对齐到真实 message id（避免重放时重复渲染）。
+    // 若本端没有同名乐观气泡（例如另一台设备插入的），直接追加一条。
+    if (ev.type === 'input_inserted') {
+      lastEventAtRef.current = Date.now()
+      setMessages((prev) => {
+        const optimistic = prev.findIndex(
+          (m) => m.role === 'user' && m.inserted && m.content === ev.content,
+        )
+        if (optimistic >= 0) {
+          const copy = [...prev]
+          copy[optimistic] = { ...copy[optimistic], id: ev.message_id, kind: 'input', inserted: false, mid_turn: true }
+          return copy
+        }
+        if (prev.some((m) => m.id === ev.message_id && m.kind === 'input')) return prev
+        const idx = prev.findIndex((m) => m.role === 'assistant' && m.streaming)
+        const item = { id: ev.message_id, role: 'user', content: ev.content, kind: 'input',
+          mid_turn: true, images: ev.images || undefined }
+        if (idx < 0) return [...prev, item]
+        const copy = [...prev]
+        copy.splice(idx, 0, item)
+        return copy
+      })
+      return
+    }
+    // 队列中的下一个任务已自动开始：由 handleRunEnd 的队列刷新覆盖（无需专用事件）
     // 压缩落地：被压缩的历史行已在 DB 标记 superseded，界面必须重新拉取，
     // 否则仍显示已被折叠掉的旧消息。合并策略：保留在飞的 streaming/running 气泡
     // （它们尚未入库，refetch 拿不到），新列表打头。
@@ -2069,9 +2102,11 @@ export default function App() {
       // 否则布局在最后一次渲染后变化时，平滑动画可能被打断并停在上一段位置。
       jumpToBottomRef.current = true
       setMessages((prev) => prev.map((m) => ({
-        ...m, streaming: false, running: m.role === 'tool' ? false : m.running,
+        ...m, streaming: false, running: m.role === 'tool' ? false : m.running, mid_turn: false,
       })))
       refreshSessions()
+      // 回合结束 → 队列可能已被后端自动推进（下一个任务开始 / 剩余数变化），刷新队列面板
+      refreshQueue()
       if (sid) {
         getSessionTokens(sid).then((t) => {
           setSessionTokens({
@@ -2089,17 +2124,27 @@ export default function App() {
     }
   }
 
-  async function handleSend() {
-    if (!current || (!input.trim() && images.length === 0 && pastes.length === 0) || busy) return
-    cancelRequestedRef.current = false
-    replayingRunRef.current = false
-    // 文本附件（大粘贴落盘）以 `@路径` 追加到消息末尾：agent 的 @引用 机制会把文件内容
-    // 注入发给 LLM 的消息（DB 仍存原文 + 引用行，界面/历史干净）。
+  /// 组装待发送内容：正文 + 文本附件的 `@路径` 引用（发送/插入/排队三处共用）。
+  /// 抽成公共 helper 而非各写一遍——三处的 @引用 拼接规则必须逐字一致
+  /// （否则插入的消息与普通消息的 agent 侧 @文件 展开行为不一致）。
+  function composeContent() {
     const pasteRefs = pastes.map((p) => `@${p.path}`).join(' ')
     const baseContent = input.trim()
     const content = baseContent || (pasteRefs ? '请阅读以下附件' : '')
-    const contentWithRefs = pasteRefs ? `${content}\n${pasteRefs}` : content
-    const pendingImages = images
+    return {
+      contentWithRefs: pasteRefs ? `${content}\n${pasteRefs}` : content,
+      images: images.map(({ mime, data }) => ({ mime, data })),
+    }
+  }
+
+  /// 输入区是否有内容（含图片与文本附件）——决定「发送/插入/排队」是否可用。
+  const hasInput = !!input.trim() || images.length > 0 || pastes.length > 0
+
+  async function handleSend() {
+    if (!current || !hasInput || busy) return
+    cancelRequestedRef.current = false
+    replayingRunRef.current = false
+    const { contentWithRefs, images: pendingImages } = composeContent()
     setInput(''); setImages([]); setPastes([]); setBusy(true); setError(''); setMention(null)
     // 同步清空当前会话草稿（发送后输入区状态即草稿状态，避免切走再回来又冒出已发送内容）
     if (current.id) delete draftsRef.current[current.id]
@@ -2123,7 +2168,25 @@ export default function App() {
     try {
       run = await startChat(current.id, contentWithRefs, pendingImages.map(({ mime, data }) => ({ mime, data })))
     } catch (e) {
-      setError(String(e.message || e))
+      // 会话正忙（409）：不丢用户输入——自动改为**排队**（当前任务完成后自动执行）。
+      // 这正是「依次提交多个任务」的主路径：用户在任务跑着时按 Enter，任务自然接在后面。
+      const msg = String(e.message || e)
+      if (msg.includes('已有任务在运行')) {
+        try {
+          await queueChat(current.id, contentWithRefs, pendingImages.map(({ mime, data }) => ({ mime, data })))
+          setRunPhase(null); setBusy(true)   // 本会话仍在跑（当前任务），只是新增了一条排队任务
+          turnRef.current = { assistantId: null }
+          // 乐观气泡撤下（排队的任务尚未开始，开始时会由 SSE/恢复流程重建）；
+          // 反馈由下方队列面板给出（条目立刻出现），不再另设提示条。
+          setMessages((m) => m.filter((x) => x.id !== turnId && x.id !== initialAssistantId))
+          refreshQueue()
+          return
+        } catch (e2) {
+          setError(String(e2.message || e2))
+        }
+      } else {
+        setError(msg)
+      }
       setRunPhase(null); setBusy(false)
       turnRef.current = { assistantId: null }
       setMessages((m) => m.map((x) => ({ ...x, streaming: false })))
@@ -2155,6 +2218,76 @@ export default function App() {
       cancelRun(runId).catch(() => {})
     }
     setBusy(false) // 乐观复位；最终由 handleRunEnd 确认
+  }
+
+  /// 运行中插入消息（任务纠偏/补充）：把输入并入当前任务，不打断正在生成的一轮。
+  /// 服务端在「一轮 LLM 请求完成后的边界」注入，因此本轮输出仍会完整呈现，
+  /// 新消息从下一轮起出现在上下文里。
+  async function handleInsert() {
+    if (!current || !hasInput || !busy) return
+    const runId = activeRunRef.current
+    if (!runId) return
+    const { contentWithRefs, images: pendingImages } = composeContent()
+    const localId = `i-${Date.now()}`
+    // 乐观插入：立刻在对话流里显示这条消息（marked inserted），SSE 的 input_inserted
+    // 事件到达后替换为真实 message id，避免重放时重复渲染两条。
+    // `mid_turn` 标记它属于本轮之后：实时渲染时排在 blocks 之后，不被当成「本轮输入」。
+    setMessages((m) => [...m, {
+      id: localId, role: 'user', content: contentWithRefs, inserted: true, mid_turn: true,
+      images: pendingImages.length ? JSON.stringify(pendingImages) : undefined,
+    }])
+    setInput(''); setImages([]); setPastes([]); setMention(null); setError('')
+    if (current.id) delete draftsRef.current[current.id]
+    jumpToBottomRef.current = true
+    try {
+      const input = await insertRunInput(runId, contentWithRefs, pendingImages)
+      setMessages((m) => m.map((x) => (x.id === localId ? {
+        ...x, id: input.message_id || localId, kind: 'input',
+      } : x)))
+    } catch (e) {
+      // 失败（如任务刚结束 → 409）：撤回乐观气泡并提示改用普通发送
+      setMessages((m) => m.filter((x) => x.id !== localId))
+      setInput(contentWithRefs)
+      setError(`${String(e.message || e)}（任务可能已结束，请用发送按钮提交）`)
+    }
+  }
+
+  /// 排队提交任务：当前任务完成后自动执行（FIFO）。用于「依次提交多个任务」。
+  async function handleQueue() {
+    if (!current || !hasInput) return
+    const { contentWithRefs, images: pendingImages } = composeContent()
+    setInput(''); setImages([]); setPastes([]); setMention(null); setError('')
+    if (current.id) delete draftsRef.current[current.id]
+    try {
+      await queueChat(current.id, contentWithRefs, pendingImages)
+      refreshQueue()
+    } catch (e) {
+      setInput(contentWithRefs)
+      setError(String(e.message || e))
+    }
+  }
+
+  /// 撤销一条排队中的任务。
+  async function handleUnqueue(queueId) {
+    if (!current) return
+    try {
+      await removeQueuedChat(current.id, queueId)
+      refreshQueue()
+    } catch (e) {
+      setError(String(e.message || e))
+    }
+  }
+
+  /// 拉取当前会话的排队任务列表。
+  async function refreshQueue() {
+    const sid = currentIdRef.current
+    if (!sid) { setQueue([]); return }
+    const myEpoch = sessionEpochRef.current
+    try {
+      const r = await getQueue(sid)
+      if (sessionEpochRef.current !== myEpoch) return
+      setQueue(r.queue || [])
+    } catch { /* 忽略：队列面板非关键路径 */ }
   }
 
   async function openSettings() {
@@ -2404,9 +2537,12 @@ export default function App() {
                   // 只保留到「本轮用户输入」为止的历史，其后由 blocks（本轮实时渲染）接续。
                   // 关键：必须跳过服务端注入的 ⟦ctx⟧ / ⟦mode:…⟧ 等 user 角色的通知消息，
                   // 否则「最后一条 user」会落在通知上，导致真正的用户输入被截断在视图之外（任务结束后才出现）。
+                  // 同样跳过「本轮中途插入」的消息（mid_turn）：它属于**本轮之后**的上下文，
+                  // 若被当成 lastUser，插入的气泡会出现在本轮输出之前，看起来像是它的结果。
                   let lastUser = -1
                   for (let i = messages.length - 1; i >= 0; i--) {
-                    if (messages[i].role === 'user' && !isInjectedUserMessage(messages[i])) { lastUser = i; break }
+                    const m = messages[i]
+                    if (m.role === 'user' && !isInjectedUserMessage(m) && !m.mid_turn) { lastUser = i; break }
                   }
                   let end = lastUser >= 0 ? lastUser + 1 : messages.length
                   // 顺带带上紧随本轮用户输入之后、首条 assistant/tool 之前注入的通知消息（保持卡片可见）
@@ -2419,6 +2555,8 @@ export default function App() {
                   return <>
                     {decorateMessages(history).map((m) => <MessageView key={m.id} msg={m} />)}
                     {blocks.map((block) => <BlockRenderer key={block.id} block={block} blocks={blocks} />)}
+                    {/* 本轮中途插入的消息：排在实时 blocks **之后**（时序上确实晚于本轮输出） */}
+                    {messages.filter((m) => m.mid_turn).map((m) => <MessageView key={m.id} msg={m} />)}
                   </>
                 })() : decorateMessages(messages).map((m) => (
                   <MessageView key={m.id} msg={m} />
@@ -2430,6 +2568,21 @@ export default function App() {
             </div>
             {/* 底部固定阶段状态条：仅当活跃气泡为空时显示（有文字流出自动隐去） */}
             <WorkChip phase={phaseActive} visible={activeEmpty} />
+            {/* 待执行队列：当前任务完成后自动依次执行（FIFO）。可撤销尚未开始的任务。 */}
+            {queue.length > 0 && (
+              <div className="queue-bar">
+                <span className="qb-label">待执行 {queue.length}</span>
+                <div className="qb-list">
+                  {queue.map((q, i) => (
+                    <div className="qb-item" key={q.id}>
+                      <span className="qb-idx">{i + 1}</span>
+                      <span className="qb-text" title={q.content}>{q.content}</span>
+                      <button className="qb-del" title="撤销该任务" onClick={() => handleUnqueue(q.id)}>✕</button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="composer-wrap">
               <div
                 className={`composer ${dragOver ? 'drag-over' : ''}`}
@@ -2485,7 +2638,9 @@ export default function App() {
                   ref={taRef}
                   value={input}
                   rows={2}
-                  placeholder={busy ? 'Agent 执行中…' : '输入任务，例如：给我写个 README（@ 引用文件 · / 调用技能 · 可粘贴/拖拽图片 · 大段文本自动存为附件 · Enter 发送）'}
+                  placeholder={busy
+                    ? 'Agent 执行中… 输入内容后点「插入」或按 Enter 可并入当前任务（纠偏/补充信息）'
+                    : '输入任务，例如：给我写个 README（@ 引用文件 · / 调用技能 · 可粘贴/拖拽图片 · 大段文本自动存为附件 · Enter 发送）'}
                   onChange={(e) => {
                     setInput(e.target.value)
                     setMention(detectMention(e.target.value, e.target.selectionStart))
@@ -2498,7 +2653,12 @@ export default function App() {
                       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); applyMention(mentionItems[mentionIdx]); return }
                       if (e.key === 'Escape') { setMention(null); return }
                     }
-                    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend() }
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault()
+                      // 运行中：Enter = 插入（纠偏/补充）；空闲：Enter = 发送
+                      if (busy) handleInsert()
+                      else handleSend()
+                    }
                   }}
                   onBlur={() => setTimeout(() => setMention(null), 150)}
                   onPaste={(e) => {
@@ -2582,9 +2742,23 @@ export default function App() {
                       </div>
                     )}
                   </div>
-                  {busy
-                    ? <button className="send stop" title="停止" onClick={handleStop}><span className="stop-sq" /></button>
-                    : <button className="send" title="发送" disabled={!input.trim() && images.length === 0 && pastes.length === 0} onClick={handleSend}><IcoUp /></button>}
+                  {busy ? (
+                    <>
+                      <button className="send insert" title="插入到当前任务（下一轮生效）"
+                        disabled={!hasInput} onClick={handleInsert}>
+                        <span className="insert-ico">↩</span>
+                      </button>
+                      <button className="send stop" title="停止" onClick={handleStop}><span className="stop-sq" /></button>
+                    </>
+                  ) : (
+                    <>
+                      <button className="send queue" title="排队执行：当前任务完成后自动开始"
+                        disabled={!hasInput} onClick={handleQueue}>
+                        <span className="queue-ico">≡</span>
+                      </button>
+                      <button className="send" title="发送" disabled={!hasInput} onClick={handleSend}><IcoUp /></button>
+                    </>
+                  )}
                 </div>
               </div>
             </div>

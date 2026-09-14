@@ -4,6 +4,11 @@
 //! 1. 工作区根目录 `AGENTS.md`（社区通用的 agent 指令约定文件）
 //! 2. 工作区 `.coder/rules/` 目录下的全部文件（按文件名排序，子目录忽略）
 //!
+//! 同模块还负责两类「只列清单、不读正文」的上下文段内容（供系统提示词注入，
+//! 减少模型为摸清目录结构而反复调用 `list_dir`）：
+//! - [`collect_memory_index`] / [`collect_memory_files`]：`.coder/memory/` 下的记忆文件
+//! - [`collect_root_files`]：工作区根目录的一层条目（文件与目录）
+//!
 //! 规则在每次 agent 运行时即时读取（主 agent、子代理、无人值守任务共用同一条
 //! `build_system_prompt` 路径），无需任何人工操作；文件有改动自动反映到下一轮对话。
 //!
@@ -250,6 +255,142 @@ fn truncate_name(name: &str) -> String {
     chars.into_iter().collect()
 }
 
+// ---------------------------------------------------------------------------
+// 目录清单段（只列清单、不读正文）
+// ---------------------------------------------------------------------------
+
+/// 工作区根目录清单的条数上限（防超大目录撑爆上下文段）。
+pub const MAX_ROOT_ITEMS: usize = 200;
+/// 记忆目录清单的条数上限（比 [`MAX_MEMORY_ITEMS`] 宽松：这里连非记忆文件也要列出）。
+pub const MAX_MEMORY_FILES: usize = 200;
+/// 清单中单条名称的字符上限（超长截断补省略号）。
+pub const MAX_INDEX_NAME_CHARS: usize = 80;
+
+/// 工作区根目录的**顶层条目**清单（一层：文件与目录都列）。
+///
+/// 目录以尾随 `/` 标记，与文件名区分（模型据此判断该 `read_file` 还是该 `list_dir` 下一层）。
+/// 只给名称不给大小/时间：这两项对「先判断该读哪个文件」几乎没有增量信息，
+/// 却会让段体积随条目数线性膨胀。
+/// 目录不存在（cwd 已失效）或读取失败 → 空清单；条数超 [`MAX_ROOT_ITEMS`] 截断并 warn。
+/// 排序：带点前缀的配置项（`.coder` 等）优先展示，其余按名称升序，
+/// 同权内目录排在文件之前（确定性输出，不随文件系统枚举顺序抖动）。
+pub fn collect_root_files(cwd: &str) -> Vec<String> {
+    let dir = Path::new(cwd);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new(); // 目录不存在/不可读 = 无清单，正常情况
+    };
+    let mut entries: Vec<(bool, String)> = rd
+        .flatten()
+        .filter_map(|e| {
+            // 用 file_type() 而非 metadata()：前者不跟随符号链接，
+            // 避免 Windows 上目录联接被展开成目标类型。
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let name = e.file_name().to_string_lossy().into_owned();
+            let name = if is_dir { format!("{name}/") } else { name };
+            Some((is_dir, name))
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        (rank_name(&a.1), !a.0, a.1.as_str()).cmp(&(rank_name(&b.1), !b.0, b.1.as_str()))
+    });
+    if entries.len() > MAX_ROOT_ITEMS {
+        tracing::warn!(
+            "工作区根目录条目数超过 {MAX_ROOT_ITEMS}，仅列出前 {MAX_ROOT_ITEMS} 个: {}",
+            dir.display()
+        );
+        entries.truncate(MAX_ROOT_ITEMS);
+    }
+    entries
+        .into_iter()
+        .map(|(_, n)| truncate_index_name(&n))
+        .collect()
+}
+
+/// 排序权重：带点前缀（`.gitignore`、`.coder` 等配置项，以及 UTF-8 无法解码的文件名
+/// 经 `to_string_lossy` 得到的 `\u{FFFD}` 开头项）排在最前，其余按名称升序。
+fn rank_name(name: &str) -> u8 {
+    if name.starts_with('.') || name.starts_with('\u{FFFD}') {
+        0
+    } else {
+        1
+    }
+}
+
+/// 记忆目录的**全部顶层条目**名称（含非 md/txt 文件），按名称升序、条数截断。
+///
+/// 与 [`collect_memory_index`] 的分工：后者给模型「该读哪些记忆」并附修改时间，
+/// 本函数如实列出目录里还有哪些**其它**文件（如 `state.json` 等工具产物），
+/// 免得模型为确认「某个文件在不在」而反复调用 `list_dir`。
+/// 目录不存在或为空 → 空清单。
+pub fn collect_memory_files(cwd: &str) -> Vec<String> {
+    let dir = Path::new(cwd).join(MEMORY_DIR);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new(); // 目录不存在 = 无记忆目录，正常情况
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort_by(|a, b| (rank_name(a), a.as_str()).cmp(&(rank_name(b), b.as_str())));
+    if names.len() > MAX_MEMORY_FILES {
+        tracing::warn!("记忆目录条目数超过 {MAX_MEMORY_FILES}，仅列出前 {MAX_MEMORY_FILES} 条");
+        names.truncate(MAX_MEMORY_FILES);
+    }
+    names.into_iter().map(|n| truncate_index_name(&n)).collect()
+}
+
+/// 渲染「工作区文件」段正文；无条目返回空串。
+pub fn render_root_files(names: &[String]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(
+        "工作区根目录下的一层条目（目录以尾随 `/` 标记；需要更深层或文件大小时用 list_dir / read_file）：\n",
+    );
+    for n in names {
+        s.push_str(&format!("- {n}\n"));
+    }
+    s
+}
+
+/// 记忆段正文：`## 工作区记忆` 的补充条目。
+///
+/// 只在存在「非 md/txt 条目」时产出内容——此时模型光看记忆清单会误判目录构成，
+/// 需要知道还有什么（也给「目录里有没有某个文件」一个确定答案，省掉一次 `list_dir` 调用）。
+/// 因此只列 md/txt 之外的条目：已被清单列出的记忆文件不重复出现，避免同一段里说两遍。
+pub fn render_memory_other_files(all: &[String]) -> String {
+    let others: Vec<&str> = all
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !is_memory_file(n))
+        .collect();
+    if others.is_empty() {
+        return String::new();
+    }
+    let mut s =
+        String::from("该目录下还有以下非 `*.md` / `*.txt` 条目（目录或工具产物，非记忆正文）：\n");
+    for n in others {
+        s.push_str(&format!("- {n}\n"));
+    }
+    s
+}
+
+/// 是否属于「记忆清单」收录范围（`.md` / `.txt`，且非隐藏文件）；与 [`collect_memory_index`] 同口径。
+fn is_memory_file(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    (lower.ends_with(".md") || lower.ends_with(".txt")) && !name.starts_with('.')
+}
+
+/// 清单名称截断（UTF-8 边界安全）；字符上限见 [`MAX_INDEX_NAME_CHARS`]。
+fn truncate_index_name(name: &str) -> String {
+    let mut chars: Vec<char> = name.chars().collect();
+    if chars.len() > MAX_INDEX_NAME_CHARS {
+        chars.truncate(MAX_INDEX_NAME_CHARS - 1);
+        chars.push('…');
+    }
+    chars.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +556,68 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(collect_memory_index(&dir.to_string_lossy()).is_empty());
         assert_eq!(render_memory_index(&[]), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 工作区根目录清单：一层条目（文件与目录都列、目录带尾随 `/`）、
+    /// 带点前缀的配置项排在最前、其余按名升序（同权内目录在文件前）、
+    /// 不存在的目录返回空清单（正常情况，不是错误）。
+    #[test]
+    fn root_files_sorted_and_dirs_marked() {
+        let dir = std::env::temp_dir().join("coder-root-idx");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("crates")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "x").unwrap();
+        std::fs::write(dir.join("build.ps1"), "x").unwrap();
+        std::fs::write(dir.join(".gitignore"), "x").unwrap();
+
+        let names = collect_root_files(&dir.to_string_lossy());
+        // 带点前缀项最前（目录 .git 先于文件 .gitignore），其余按名升序、目录在文件前
+        assert_eq!(
+            names,
+            vec![".git/", ".gitignore", "crates/", "Cargo.toml", "build.ps1"]
+        );
+        assert!(names.contains(&"crates/".to_string()), "目录应带尾随 / 列出");
+
+        let rendered = render_root_files(&names);
+        assert!(rendered.starts_with("工作区根目录下的一层条目"));
+        assert!(rendered.contains("- Cargo.toml"));
+        assert!(rendered.contains("- crates/"));
+        assert_eq!(render_root_files(&[]), "");
+
+        // 目录不存在 → 空清单（IO 错误不得 panic）
+        assert!(collect_root_files(&dir.join("no-such-dir").to_string_lossy()).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 记忆目录条目清单：连非 md/txt 条目与子目录一并列出；记忆段补充行只列「非记忆条目」，
+    /// 不与 `## 工作区记忆` 清单重复。
+    #[test]
+    fn memory_files_lists_non_memory_entries_only_once() {
+        let dir = std::env::temp_dir().join("coder-mem-files");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".coder").join("memory")).unwrap();
+        std::fs::write(dir.join(".coder").join("memory").join("facts.md"), "x").unwrap();
+        std::fs::write(dir.join(".coder").join("memory").join("note.txt"), "y").unwrap();
+        std::fs::write(dir.join(".coder").join("memory").join("state.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.join(".coder").join("memory").join("archive")).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let all = collect_memory_files(&cwd);
+        assert_eq!(all, vec!["archive", "facts.md", "note.txt", "state.json"]);
+
+        let extra = render_memory_other_files(&all);
+        assert!(extra.contains("- state.json"), "非 md/txt 应列出: {extra}");
+        assert!(extra.contains("- archive"), "子目录应列出: {extra}");
+        assert!(!extra.contains("facts.md"), "记忆文件不应重复: {extra}");
+        assert!(!extra.contains("note.txt"), "记忆文件不应重复: {extra}");
+        // 全为记忆文件时无补充内容（不产生噪音）
+        assert_eq!(render_memory_other_files(&["facts.md".into()]), "");
+
+        // 目录不存在 → 空
+        assert!(collect_memory_files(&dir.join("no-such-dir").to_string_lossy()).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
