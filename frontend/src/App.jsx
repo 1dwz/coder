@@ -16,6 +16,7 @@ import {
   insertRunInput, queueChat, getQueue, removeQueuedChat,
 } from './api.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
+import { parseChangeSets, summarize, diffLines, compactDiff } from './toolDiff.js'
 
 // ---------------- Markdown 渲染（marked + DOMPurify，离线打包） ----------------
 // 标题生成 GitHub 风格 slug id，供正文内 [x](#标题) 锚点跳转
@@ -478,6 +479,7 @@ const TOOL_META = {
   kill_task: { label: '终止后台任务', icon: 'wrench', kind: 'path', key: 'task_id' },
   read_file: { label: '读取文件', icon: 'file', kind: 'path', key: 'path' },
   write_file: { label: '写入文件', icon: 'pencil', kind: 'path', key: 'path' },
+  edit_file: { label: '编辑文件', icon: 'pencil', kind: 'path', key: 'path' },
   list_dir: { label: '列出目录', icon: 'folder', kind: 'path', key: 'path' },
   use_skill: { label: '读取技能', icon: 'file', kind: 'name', key: 'name' },
   spawn_subagent: { label: '派发子代理', icon: 'tool', kind: 'subagent' },
@@ -550,6 +552,81 @@ function SubagentTasks({ msg, args, res }) {
   </div>
 }
 
+/// 单条 diff 行：前缀符号 + 文本（删除红、新增绿、上下文灰、gap 折叠行）。
+function DiffLine({ line }) {
+  if (line.type === 'gap') {
+    return <div className="diff-gap">… 省略 {line.count} 行 …</div>
+  }
+  const prefix = line.type === 'del' ? '−' : line.type === 'add' ? '+' : ' '
+  return (
+    <div className={`diff-line ${line.type}`}>
+      <span className="diff-sign">{prefix}</span>
+      <span className="diff-text">{line.text || ' '}</span>
+    </div>
+  )
+}
+
+/// 展示「改了什么」：write_file 显示写入内容；edit_file 显示逐处 old→new 的行级 diff。
+/// 数据来自工具参数（见 toolDiff.js），不依赖后端结果文案，因此折叠外的内容也完整可见。
+function FileChangePreview({ toolName, args, res }) {
+  const sets = parseChangeSets(toolName, args)
+  if (!sets.length) return null
+  // 写入失败时 diff 仍展示（用户需要看到「本打算改什么」），但加失败提示避免误解为已生效。
+  const failed = res && res.ok === false
+  return (
+    <div className="file-changes">
+      {failed && <div className="fc-warning">✗ 该次改动未成功，以下为原本要写入的内容（文件未被修改）</div>}
+      {sets.map((s, si) => {
+        const sum = summarize([s])
+        return (
+          <div key={si} className="fc-file">
+            <div className="fc-head">
+              <span className="fc-path" title={s.path}>{s.path}</span>
+              {s.kind === 'write'
+                ? <span className="fc-stat"><span className="add">+{sum.added}</span></span>
+                : <span className="fc-stat">
+                    {sum.added > 0 && <span className="add">+{sum.added}</span>}
+                    {sum.removed > 0 && <span className="del">−{sum.removed}</span>}
+                  </span>}
+              {s.changes.length > 1 && <span className="fc-count">{s.changes.length} 处编辑</span>}
+            </div>
+            {s.kind === 'write' ? (
+              <pre className="fc-content">{s.content || '（空内容）'}</pre>
+            ) : (
+              s.changes.map((ch, ci) => (
+                <EditDiff key={ci} change={ch} index={ci} total={s.changes.length} />
+              ))
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/// 单处编辑的 diff 块：默认折叠（只留变化点上下各 2 行），可点击展开全部。
+/// 展开状态按「这一处编辑」独立持有，互不影响。
+function EditDiff({ change, index, total }) {
+  const [expandAll, setExpandAll] = useState(false)
+  const diff = diffLines(change.old, change.new)
+  const shown = expandAll ? diff : compactDiff(diff, 2)
+  const kept = shown.filter((x) => x.type !== 'gap').length
+  const hidden = diff.length - kept
+  return (
+    <div className="fc-edit">
+      {total > 1 && <div className="fc-edit-idx">编辑 #{index + 1}</div>}
+      <div className="diff-block">
+        {shown.map((l, li) => <DiffLine key={li} line={l} />)}
+      </div>
+      {hidden > 0 && (
+        <div className="fc-expand" onClick={() => setExpandAll(true)}>
+          展开全部（还有 {hidden} 行）
+        </div>
+      )}
+    </div>
+  )
+}
+
 function ToolRow({ msg }) {
   const args = parseJson(msg.tool_args) || {}
   const meta = TOOL_META[msg.tool_name] || { label: msg.tool_name || '工具', icon: 'tool', kind: 'path', key: 'path' }
@@ -579,6 +656,9 @@ function ToolRow({ msg }) {
   } else {
     summary = args[meta.key] || ''
   }
+  // 写文件类工具：折叠行即给出「改了多少」（+A −R），无需展开即可判断影响面。
+  const changeSets = parseChangeSets(msg.tool_name, args)
+  const changeStat = changeSets.length ? summarize(changeSets) : null
   const body = res ? (res.output ?? res.error) : ''
   const bodyText = typeof body === 'string' ? body : JSON.stringify(body ?? '', null, 2)
   const duration = msg.elapsed_ms ?? (res && res.duration_ms)
@@ -593,6 +673,12 @@ function ToolRow({ msg }) {
         <span className="ico"><Icon /></span>
         <span className="label">{meta.label}</span>
         {summary && <span className="meta" title={String(summary)}>{String(summary)}</span>}
+        {changeStat && (changeStat.added > 0 || changeStat.removed > 0) && (
+          <span className="row-diffstat" title="本次改动的行数增减（展开查看具体内容）">
+            {changeStat.added > 0 && <span className="add">+{changeStat.added}</span>}
+            {changeStat.removed > 0 && <span className="del">−{changeStat.removed}</span>}
+          </span>
+        )}
         {msg.running && <span className="state running"><span className="spinner" />运行中 · {fmtDuration(nowMs - startRef.current)}</span>}
         {(failed || done) && <span className="state">
           {failed && <span className="err-text">✗ 运行失败{duration != null ? ` · ${fmtDuration(duration)}` : ''}</span>}
@@ -602,7 +688,8 @@ function ToolRow({ msg }) {
       </div>
       <div className="tool-body">
         {meta.kind === 'command' && args.command && <CodeBlock lang="bash" code={String(args.command)} />}
-        {meta.kind === 'path' && args.path && <div className="kv">路径：<code>{String(args.path)}</code></div>}
+        {meta.kind === 'path' && args.path && changeSets.length === 0 && <div className="kv">路径：<code>{String(args.path)}</code></div>}
+        {changeSets.length > 0 && <FileChangePreview toolName={msg.tool_name} args={args} res={res} />}
         {meta.kind === 'name' && summary && <div className="kv">技能：<code>{String(summary)}</code></div>}
         {meta.kind === 'subagent' && Array.isArray(args.tasks) && args.tasks.map((t, i) => (
           <div key={i} className="kv">子任务 {i + 1}：<code>{String(t.name || t.task || '')}</code></div>

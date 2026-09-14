@@ -468,6 +468,69 @@ body {
   max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word;
 }
 
+/* ---------- 写文件类工具（write_file / edit_file）：展示「改了什么」 ---------- */
+/* 折叠行内的行数增减摘要：无需展开即可判断影响面 */
+.tool-row .row-diffstat {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  font: 11.5px/1.6 Consolas, "Cascadia Mono", monospace;
+}
+.tool-row .row-diffstat .add { color: var(--ok); }
+.tool-row .row-diffstat .del { color: var(--err); }
+
+.file-changes { display: flex; flex-direction: column; gap: 12px; }
+.fc-file { display: flex; flex-direction: column; gap: 6px; }
+.fc-file + .fc-file { border-top: 1px dashed var(--border-soft); padding-top: 10px; }
+.fc-warning {
+  padding: 7px 10px; border-radius: 8px; font-size: 12px;
+  border: 1px solid rgba(255, 107, 107, .35); background: rgba(255, 107, 107, .12); color: var(--err);
+}
+.fc-head { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.fc-path {
+  font: 12px/1.6 Consolas, "Cascadia Mono", monospace; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.fc-stat {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  font: 11.5px/1.6 Consolas, "Cascadia Mono", monospace;
+}
+.fc-stat .add { color: var(--ok); }
+.fc-stat .del { color: var(--err); }
+.fc-count {
+  flex: none; font-size: 10.5px; padding: 1px 7px; border-radius: 20px;
+  background: var(--panel-3); color: var(--text-faint);
+}
+/* write_file：写入内容以等宽块展示（长内容可滚动，不撑破卡片） */
+.fc-content {
+  padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border-soft);
+  background: var(--panel-2); font: 12px/1.65 Consolas, "Cascadia Mono", monospace; color: var(--text-dim);
+  max-height: 340px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+}
+.fc-edit + .fc-edit { margin-top: 8px; }
+.fc-edit-idx { font-size: 11px; color: var(--text-faint); margin-bottom: 4px; }
+/* 行级 diff：删除红底、新增绿底、上下文灰；空行用不换行空格占位保持行高 */
+.diff-block {
+  border: 1px solid var(--border-soft); border-radius: 9px; overflow: auto;
+  background: #101216; max-height: 340px;
+  font: 12px/1.65 Consolas, "Cascadia Mono", monospace;
+}
+.diff-line { display: flex; align-items: flex-start; padding: 0 10px 0 6px; white-space: pre-wrap; word-break: break-word; }
+.diff-line .diff-sign { flex: none; width: 14px; text-align: center; color: var(--text-faint); user-select: none; }
+.diff-line .diff-text { flex: 1; min-width: 0; color: var(--text-dim); }
+.diff-line.del { background: rgba(255, 107, 107, .13); }
+.diff-line.del .diff-sign, .diff-line.del .diff-text { color: #ff9d9d; }
+.diff-line.add { background: rgba(53, 196, 138, .13); }
+.diff-line.add .diff-sign, .diff-line.add .diff-text { color: #7ee0b3; }
+.diff-gap {
+  padding: 2px 10px; color: var(--text-faint); font-size: 11px;
+  background: var(--panel-2); border-top: 1px solid var(--border-soft); border-bottom: 1px solid var(--border-soft);
+}
+.fc-expand {
+  margin-top: 4px; padding: 5px 10px; border-radius: 8px; cursor: pointer;
+  border: 1px dashed var(--border); background: transparent; color: var(--text-faint);
+  font-size: 11.5px; text-align: center; transition: .15s;
+}
+.fc-expand:hover { color: var(--accent); border-color: var(--accent); }
+
 /* ---------- 输入区 ---------- */
 .composer-wrap { padding: 10px 26px 20px; background: linear-gradient(180deg, transparent, var(--bg) 38%); }
 .composer {
