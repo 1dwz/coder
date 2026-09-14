@@ -1,6 +1,10 @@
 //! 后台任务管理：
 //! run_background 启动 → wait_task 自动等待 / get_task_output 读输出 / kill_task 终止。
 //! 任务保存在内存中（主进程存活期内有效）。
+//!
+//! 7x24 运行约束：注册表必须**有界**。任务进入终态后其记录与输出缓冲仅剩「回看」价值，
+//! 超过保留窗口即从注册表驱逐（见 `retain_recent`），否则 `tasks` 随任务总数单调增长、
+//! 进程不重启则必然 OOM。看门狗亦须可取消，避免任务早已结束时仍空睡满整个超时窗口。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,6 +30,15 @@ fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 const OUT_TEXT_CAP: usize = 1_000_000;
 const OUT_TAIL_KEEP: usize = 512_000;
+
+/// 终态任务的**保留窗口**：任务结束后仍可回看输出的时长。超过即从注册表驱逐。
+/// 取 1 小时——远大于单轮任务中「启动后台任务→回头读输出」的间隔，
+/// 又不至于让记录长期驻留（7x24 下这是内存有界的唯一保证）。
+const TERMINAL_KEEP_MS: i64 = 60 * 60 * 1000;
+/// 注册表**硬上限**：即便保留窗口内，终态任务数也不超过此值（超出按结束时间淘汰最旧）。
+/// 兜底防止「一小时高密度调用 run_background」把内存顶穿：按单任务缓冲上限约 2MB 计，
+/// 400 条封顶 ⇒ 最坏约 800MB，实际多数任务输出很小。
+const MAX_TASKS: usize = 400;
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -115,6 +128,10 @@ pub struct Task {
     pub timeout: u64,
     pub created_at: i64,
     pub inner: Mutex<TaskInner>,
+    /// 任务结束（正常退出 / 被杀 / 超时）时置 `true`。看门狗 `select!` 等待它，
+    /// 任务结束即退出，不必空睡满整个 `timeout`；`watch` 的**值会被记住**，
+    /// 因此「先结束、后启动看门狗」也不会错过通知（`Notify` 则只唤醒已在等待的一方）。
+    pub done: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -135,6 +152,16 @@ impl TaskManager {
         lock_ok(&self.tasks).get(id).cloned()
     }
 
+    /// 注册表规模自省：`(总数, 运行中数)`。健康端点据此暴露内存有界性指标。
+    pub fn stats(&self) -> (usize, usize) {
+        let tasks = lock_ok(&self.tasks);
+        let active = tasks
+            .values()
+            .filter(|t| lock_ok(&t.inner).is_active())
+            .count();
+        (tasks.len(), active)
+    }
+
     /// 当前内存中全部任务的 ID + 状态清单（供错误提示核对；按 ID 即时间序，最多列 20 条）
     pub fn summary(&self) -> String {
         let tasks = lock_ok(&self.tasks);
@@ -153,7 +180,49 @@ impl TaskManager {
         items.join(", ")
     }
 
+    /// 驱逐已无用处的任务记录，使注册表保持有界。**只驱逐终态任务**，运行中的绝不触碰。
+    ///
+    /// 两条独立规则（任一命中即删）：
+    /// 1. 保留窗口：`ended_at` 早于 `now - TERMINAL_KEEP_MS` 的终态任务；
+    /// 2. 总量兜底：终态任务总数超过 `MAX_TASKS` 时，按 `ended_at` 升序淘汰最旧的，
+    ///    直到回到上限内。
+    ///
+    /// 在 `create` 开头调用（而非后台定时器）：注册表只在创建时增长，
+    /// 「增长前先修剪」天然把驻留量钉在上限附近，无需额外常驻任务。
+    fn retain_recent(&self) {
+        let cutoff = now_ms() - TERMINAL_KEEP_MS;
+        let mut tasks = lock_ok(&self.tasks);
+
+        // 规则 1：超期终态任务
+        tasks.retain(|_, t| {
+            let inner = lock_ok(&t.inner);
+            inner.is_active() || inner.ended_at.is_none_or(|ended| ended >= cutoff)
+        });
+
+        // 规则 2：终态任务总量封顶（按结束时间淘汰最旧）
+        if tasks.len() > MAX_TASKS {
+            let mut terminal: Vec<(String, i64)> = tasks
+                .iter()
+                .filter_map(|(id, t)| {
+                    let inner = lock_ok(&t.inner);
+                    if inner.is_active() {
+                        return None;
+                    }
+                    Some((id.clone(), inner.ended_at.unwrap_or(i64::MIN)))
+                })
+                .collect();
+            let overflow = tasks.len() - MAX_TASKS;
+            if !terminal.is_empty() && overflow > 0 {
+                terminal.sort_by_key(|(_, ended)| *ended);
+                for (id, _) in terminal.into_iter().take(overflow) {
+                    tasks.remove(&id);
+                }
+            }
+        }
+    }
+
     fn create(&self, command: &str, timeout: u64) -> Arc<Task> {
+        self.retain_recent();
         let id = format!(
             "t{}-{:04}",
             now_ms(),
@@ -173,6 +242,7 @@ impl TaskManager {
                 stdout: OutBuf::default(),
                 stderr: OutBuf::default(),
             }),
+            done: tokio::sync::watch::channel(false).0,
         });
         lock_ok(&self.tasks).insert(task.id.clone(), task.clone());
         task
@@ -256,12 +326,26 @@ impl TaskManager {
                 "failed"
             }
             .into();
+            drop(inner);
+            let _ = task_w.done.send(true); // 通知看门狗立即退出，不必空睡满 timeout
         });
 
-        // 看门狗：超时终止整个进程树
+        // 看门狗：超时终止整个进程树。任务正常结束/被 kill 时被 `done` 提前唤醒，
+        // 因此不会在任务早已结束后仍占用一个长定时器。
+        //
+        // 注意顺序：先查一次状态再 `notified()`。`Notify` 只唤醒「已在等待」的一方，
+        // 若任务在 spawn 看门狗与首次 await 之间就结束了，通知会被错过；先查状态即覆盖该窗口。
         let task_t = task.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(task_t.timeout)).await;
+            let mut done_rx = task_t.done.subscribe();
+            // 已结束（值已置 true）则无需看门狗
+            if *done_rx.borrow() {
+                return;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(task_t.timeout)) => {}
+                _ = done_rx.changed() => return,
+            }
             let mut inner = lock_ok(&task_t.inner);
             if inner.status == "running" {
                 if let Some(pid) = inner.pid {
@@ -409,6 +493,8 @@ pub async fn run_background(
         let mut inner = lock_ok(&task.inner);
         inner.status = "failed".into();
         inner.ended_at = Some(now_ms());
+        drop(inner);
+        let _ = task.done.send(true); // 启动失败也要放掉看门狗
         return ExecuteResponse::err(e);
     }
     ExecuteResponse::ok(format!(
@@ -528,6 +614,8 @@ pub async fn kill_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
     }
     inner.status = "killed".into();
     inner.ended_at = Some(now_ms());
+    drop(inner);
+    let _ = task.done.send(true); // 让看门狗退出，不再等到超时才醒
     ExecuteResponse::ok(format!("任务 {} 已终止（整个进程树已杀）。", task.id))
 }
 
@@ -610,8 +698,7 @@ mod tests {
 
     /// 中毒的 Task 状态锁不影响任务查询：wait/get 仍返回结果而非 panic。
     #[tokio::test]
-    async fn 中毒后后台任务查询不panic() {
-        let tm = TaskManager::new();
+    async fn 中毒后后台任务查询不panic() {        let tm = TaskManager::new();
         let task = tm.create("echo hi", 60);
         // 毒化任务状态锁
         let t2 = task.clone();
@@ -628,5 +715,69 @@ mod tests {
         )
         .await;
         assert!(r.output.is_some(), "中毒后仍应正常返回任务信息");
+    }
+
+    /// 7x24 有界性：终态任务超过保留窗口后被驱逐，运行中的任务绝不驱逐。
+    #[test]
+    fn retain_recent_驱逐超期终态任务保留运行中() {
+        let tm = TaskManager::new();
+        // 一个「很久以前就结束」的任务
+        let old = tm.create("echo old", 60);
+        {
+            let mut inner = lock_ok(&old.inner);
+            inner.status = "completed".into();
+            inner.ended_at = Some(now_ms() - TERMINAL_KEEP_MS - 60_000);
+        }
+        // 一个刚结束的任务
+        let fresh = tm.create("echo fresh", 60);
+        {
+            let mut inner = lock_ok(&fresh.inner);
+            inner.status = "completed".into();
+            inner.ended_at = Some(now_ms());
+        }
+        // 一个仍在运行的任务
+        let live = tm.create("sleep 9999", 60);
+
+        tm.retain_recent();
+
+        assert!(
+            tm.get(&old.id).is_none(),
+            "超期终态任务应被驱逐（此前只增不减 → 7x24 必然 OOM）"
+        );
+        assert!(tm.get(&fresh.id).is_some(), "窗口内终态任务应保留");
+        assert!(tm.get(&live.id).is_some(), "运行中任务绝不能被驱逐");
+    }
+
+    /// 7x24 有界性：即便全在保留窗口内，终态任务总量也不超过硬上限（按结束时间淘汰最旧）。
+    #[test]
+    fn retain_recent_总数封顶淘汰最旧() {
+        let tm = TaskManager::new();
+        // 造出 MAX_TASKS + 50 个「刚结束」的任务，结束时间递增以判定最旧者
+        let base = now_ms();
+        let mut ids = Vec::new();
+        for i in 0..(MAX_TASKS + 50) {
+            let t = tm.create(&format!("cmd{i}"), 60);
+            {
+                let mut inner = lock_ok(&t.inner);
+                inner.status = "completed".into();
+                inner.ended_at = Some(base + i as i64);
+            }
+            ids.push(t.id.clone());
+        }
+        tm.retain_recent();
+
+        let total = lock_ok(&tm.tasks).len();
+        assert!(
+            total <= MAX_TASKS,
+            "终态任务总数应被压回上限内，实际 {total}"
+        );
+        assert!(
+            tm.get(&ids[0]).is_none(),
+            "结束时间最早的应被优先淘汰"
+        );
+        assert!(
+            tm.get(ids.last().unwrap()).is_some(),
+            "最新的应保留"
+        );
     }
 }

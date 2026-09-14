@@ -87,6 +87,12 @@ impl BuiltinTools {
             .collect()
     }
 
+    /// 后台任务注册表规模 `(总数, 运行中数)`。健康端点据此暴露内存有界性
+    /// （注册表有上限，见 [`tasks::TaskManager::retain_recent`]）。
+    pub fn task_stats(&self) -> (usize, usize) {
+        self.tm.stats()
+    }
+
     /// 统一分发执行。返回 JSON：
     /// `{"ok": true, "output": ...}`（成功）；
     /// `{"ok": false, "error": ..., "output": ...}`（参数错误/未执行）；

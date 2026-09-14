@@ -71,8 +71,16 @@ pub fn router() -> Router<SharedState> {
         .route("/api/paste", post(save_paste))
 }
 
-async fn health() -> &'static str {
-    "ok"
+async fn health(State(state): State<SharedState>) -> Response {
+    let snap = crate::health::snapshot(&state).await;
+    // 半死（DB 探针失败）返回 503，使外部 watchdog 能据此判定「进程活着但不可用」，
+    // 而不是像裸 "ok" 那样无法区分健康与僵死。
+    let code = if snap["status"] == "ok" {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(snap)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1356,6 +1364,43 @@ struct PasteReq {
 /// 写进工作区 `.coder/tmp/`，且文件不会被自动清理（只有命令输出的 `%TEMP%` 有回收），
 /// 反复请求即可撑爆磁盘。前端超阈值才走本接口，5MB 已远超实际粘贴需求。
 const MAX_PASTE_BYTES: usize = 5 * 1024 * 1024;
+
+/// 清理某工作区 `.coder/tmp/` 下**过期的粘贴落盘文件**（`paste*.txt`，mtime 早于 `cutoff`）。
+///
+/// `save_paste` 会为每次大文本粘贴落一个文件，且**落盘后无删除路径**：只有命令输出的
+/// `%TEMP%` 有回收。对 7x24 不重启的进程而言，反复粘贴会让工作区磁盘单调增长。
+/// 本函数由启动维护与周期性维护调用，按时间窗口回收。
+///
+/// 只删 `paste*.txt`：`.coder/tmp/` 下可能有其它用途的文件（如用户/工具放入的），
+/// 不应越权清理。目录不存在或单个文件删除失败都只跳过。
+pub(crate) fn cleanup_paste_dir(cwd: &str, older_than: std::time::Duration) -> usize {
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(older_than) else {
+        return 0;
+    };
+    purge_paste_in(&std::path::Path::new(cwd).join(".coder").join("tmp"), cutoff)
+}
+
+/// 删除 `dir` 中名为 `paste*.txt` 且 mtime 早于 `cutoff` 的普通文件，返回删除数量。
+/// 抽成纯函数便于测试（用可控 `cutoff` 覆盖「过期/未过期」两侧边界）。
+fn purge_paste_in(dir: &std::path::Path, cutoff: std::time::SystemTime) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0; // 目录不存在 = 无落盘，正常情况
+    };
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("paste") || !name.ends_with(".txt") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        if mtime < cutoff && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 /// 大剪贴板文本落盘：把超长粘贴内容写入 `<cwd>/.coder/tmp/paste<时间戳>.txt`，
 /// 返回相对工作目录的路径与字节数。前端据此在输入框上方显示「文本附件」而非塞满输入框。

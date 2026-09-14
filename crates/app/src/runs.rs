@@ -56,6 +56,15 @@ impl RunManager {
         }
     }
 
+    /// 当前活跃 entry 数（内存自省/健康端点用）。正常应 ≈ 正在执行的任务数，
+    /// 长期运行下若持续上涨即为 entry 未释放的信号。
+    pub fn active_count(&self) -> usize {
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
     /// 创建任务并入库（pending）。同 session 已有活跃 run → Err。
     /// 注意：此处**不**注册内存 entry——由执行入口 run_chat/run_subagent 的
     /// `ensure_active` 注册，保证「已注册 = 正在执行」判定唯一且简单。

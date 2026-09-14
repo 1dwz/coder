@@ -16,6 +16,7 @@ mod autopilot;
 mod context;
 mod db;
 mod folders;
+mod health;
 mod identity;
 mod llm;
 mod mcp;
@@ -177,6 +178,9 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
 
     let db = db::Db::open(&data_dir)?;
 
+    // 记录进程起始时刻：健康端点的 uptime 从服务启动算起，而非首次探测算起。
+    health::mark_start();
+
     // 启动维护：清理 >24h 的命令输出落盘文件（%TEMP%\coder-shell-tool\out-*.txt）。
     // 这些文件只为单轮任务回看完整输出服务，不清理会随运行时长无界增长（实测 7 天 23MB）。
     let removed = tools::exec::cleanup_spill_dir(std::time::Duration::from_secs(24 * 3600));
@@ -225,8 +229,53 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     subagent::ensure_schema(&state.db)?;
     subagent::recover_stale(state.clone()).await;
 
+    // 周期性维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
+    // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
+    spawn_maintenance(state.clone());
+
     tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
     Ok(state)
+}
+
+/// 维护周期（秒）：每小时回收一次落盘文件。远大于单轮任务时长，
+/// 不会误删仍可能被 read_file 读取的新文件；又足够频繁以约束增长。
+const MAINTENANCE_INTERVAL_SECS: u64 = 3600;
+/// 落盘文件保留窗口：超过即回收。与启动维护一致（24h）。
+const MAINTENANCE_KEEP_SECS: u64 = 24 * 3600;
+
+/// 启动**常驻维护任务**：周期回收命令输出落盘文件（`%TEMP%`）与各会话工作区的
+/// 粘贴落盘文件（`.coder/tmp`）。
+///
+/// 为何必须有：这两类文件原本只在 `bootstrap` 清理一次，对「进程长期不重启」的
+/// 7x24 场景等于没有回收——反复执行长命令/粘贴大文本会让磁盘单调增长。
+///
+/// 任务自身不 panic：单次回收失败（目录被占用、权限等）只跳过并记录，循环继续。
+fn spawn_maintenance(state: SharedState) {
+    tokio::spawn(async move {
+        let keep = std::time::Duration::from_secs(MAINTENANCE_KEEP_SECS);
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
+            MAINTENANCE_INTERVAL_SECS,
+        ));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let spill = tools::exec::cleanup_spill_dir(keep);
+            // 工作区 `.coder/tmp/` 的粘贴文件（按会话逐个回收）
+            let mut paste = 0usize;
+            if let Ok(sessions) = state.db.list_sessions_with_runs(false) {
+                for (s, _) in sessions {
+                    paste += routes::cleanup_paste_dir(&s.cwd, keep);
+                }
+            }
+            if spill > 0 || paste > 0 {
+                tracing::info!(
+                    spill_removed = spill,
+                    paste_removed = paste,
+                    "周期维护：回收过期落盘文件"
+                );
+            }
+        }
+    });
 }
 
 /// 把 agent::run_chat 包装成 autopilot::AgentRunner：

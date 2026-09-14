@@ -1259,6 +1259,76 @@ impl Db {
         )?;
         Ok(())
     }
+
+    /// 数据库文件绝对路径（取自 `PRAGMA database_list` 的 `file` 列）。
+    /// 健康自省端点据此报告库文件大小；取不到时返回 None（不 panic）。
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        let conn = self.lock().ok()?;
+        conn.query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2))
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
+    /// 数据库**磁盘占用**（主库文件 + `-wal` + `-shm`，字节）。
+    ///
+    /// 三个文件都要算：WAL 模式下的新写入先落 `-wal`，只看主库文件会严重低报真实占用，
+    /// 也无法反映「WAL 无限增长」这类长期运行问题。
+    pub fn disk_usage(&self) -> DbDiskUsage {
+        let Some(main) = self.path() else {
+            return DbDiskUsage::default();
+        };
+        let size_of = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let mut wal = main.as_os_str().to_owned();
+        wal.push("-wal");
+        let mut shm = main.as_os_str().to_owned();
+        shm.push("-shm");
+        DbDiskUsage {
+            main_bytes: size_of(&main),
+            wal_bytes: size_of(std::path::Path::new(&wal)),
+            shm_bytes: size_of(std::path::Path::new(&shm)),
+        }
+    }
+
+    /// 当前活跃（pending/running）任务数。健康自省用。
+    pub fn active_run_count(&self) -> i64 {
+        self.lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM runs WHERE status IN ('pending','running')",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0)
+    }
+
+    /// 轻量健康探针：执行一次最小读查询，验证连接可用。
+    ///
+    /// `/api/health` 用它区分「进程活着但 DB 已不可用」与真正健康——
+    /// 未做探针时接口恒返回 `ok`，无法反映「半死」状态。
+    pub fn health_probe(&self) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| anyhow::anyhow!("数据库探针失败: {e}"))?;
+        Ok(())
+    }
+}
+
+/// 数据库磁盘占用明细（字节）。见 [`Db::disk_usage`]。
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct DbDiskUsage {
+    pub main_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+}
+
+impl DbDiskUsage {
+    pub fn total_bytes(&self) -> u64 {
+        self.main_bytes + self.wal_bytes + self.shm_bytes
+    }
 }
 
 /// messages 行 → Message 结构（列顺序与所有 SELECT 一致）。
