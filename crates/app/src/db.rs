@@ -1315,6 +1315,16 @@ impl Db {
             .map_err(|e| anyhow::anyhow!("数据库探针失败: {e}"))?;
         Ok(())
     }
+
+    /// 运行期维护：回收空闲页 + 截断 WAL。周期任务调用。
+    ///
+    /// 与启动期回收共用同一实现（[`reclaim_free_pages_on`]）：内部阈值把关，
+    /// 空闲页占比未达 [`VACUUM_FREELIST_RATIO`] 时不做重写整库的高代价操作。
+    /// 空闲页为 0 时是极廉价的 early-return（两次 PRAGMA 读），因此可以放心高频调用。
+    pub fn maintain_storage(&self) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        reclaim_free_pages_on(&conn)
+    }
 }
 
 /// 数据库磁盘占用明细（字节）。见 [`Db::disk_usage`]。
@@ -1422,6 +1432,10 @@ fn prune_stale_run_events(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 空闲页占比达到此比例才值得做一次性 `VACUUM`（重写整库，代价高）。
+/// 低于阈值时留着空闲页给后续插入复用更划算。
+const VACUUM_FREELIST_RATIO: f64 = 0.25;
+
 /// 回收空闲页，把库文件占用的空间交还文件系统。
 ///
 /// 关键陷阱：`PRAGMA auto_vacuum=INCREMENTAL` **写在已存在的库上不会立即生效**——
@@ -1432,7 +1446,11 @@ fn prune_stale_run_events(conn: &Connection) -> anyhow::Result<()> {
 /// 因此本函数不依赖 pragma 读数，而是**实测**：先试 `incremental_vacuum`，
 /// 若空闲页仍占显著比例，则做一次性 `VACUUM`（重写整库，真正回收并把 auto_vacuum
 /// 切到 INCREMENTAL 使其后续再生效）。
-fn reclaim_free_pages(conn: &Connection) -> anyhow::Result<()> {
+///
+/// 启动期（`Db::open`）与运行期（[`Db::maintain_storage`]）共用本实现：
+/// 启动时无并发压力、可放心重写整库；运行期由内部阈值把关，只在空闲页确实
+/// 显著时才付出 VACUUM 的代价，空闲页为 0 时是两次 PRAGMA 读的廉价 early-return。
+pub fn reclaim_free_pages_on(conn: &Connection) -> anyhow::Result<()> {
     let page_count = pragma_i64(conn, "page_count");
     let page_size = pragma_i64(conn, "page_size").max(1);
     if page_count <= 0 {
@@ -1449,14 +1467,16 @@ fn reclaim_free_pages(conn: &Connection) -> anyhow::Result<()> {
         tracing::info!(
             freed_pages = before,
             freed_bytes = before * page_size,
-            "启动维护：增量回收空闲页"
+            "维护：增量回收空闲页"
         );
+        // 增量回收已把空闲页交还 → 顺手截断 WAL（WAL 自身不会自动缩小文件）
+        checkpoint_truncate(conn);
         return Ok(());
     }
     // 增量回收无效（库并非真的处于增量模式）→ 空闲页占比显著时做一次性 VACUUM。
-    // 阈值 25%：低于此不值得每次启动重写整库；删过大会话/清理历史后触发。
+    // 阈值 25%：低于此不值得重写整库（留空闲页给后续插入复用）；删过大会话/清理历史后触发。
     let ratio = after_incremental as f64 / page_count as f64;
-    if ratio >= 0.25 {
+    if ratio >= VACUUM_FREELIST_RATIO {
         conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
         let started = std::time::Instant::now();
         conn.execute_batch("VACUUM")?;
@@ -1464,10 +1484,30 @@ fn reclaim_free_pages(conn: &Connection) -> anyhow::Result<()> {
             freed_pages = after_incremental,
             freed_bytes = after_incremental * page_size,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "启动维护：VACUUM 回收空闲页并切换为增量回收模式"
+            "维护：VACUUM 回收空闲页并切换为增量回收模式"
         );
+        checkpoint_truncate(conn);
     }
     Ok(())
+}
+
+/// 收缩 WAL：把 `-wal` 中的改动合并回主库并截断该文件。
+///
+/// 若不显式截断，WAL 会长期停在「最后一次自动 checkpoint 时的大小」——实测删掉大量
+/// 记录后 `-wal` 仍挂着 34 MB。自动 checkpoint 只负责「合并」不负责「缩小文件」，
+/// 因此需要在这里补一次 `TRUNCATE`。
+///
+/// 失败只记 debug 日志：WAL 收缩是优化而非正确性要求，且被其他连接占用时
+/// `wal_checkpoint` 会短暂阻塞，不应因此影响维护任务。
+fn checkpoint_truncate(conn: &Connection) {
+    if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)") {
+        tracing::debug!("WAL 截断未完成（可能被占用）: {e}");
+    }
+}
+
+/// `Db::open` 的启动期回收封装（保留原名，语义等价于 [`reclaim_free_pages_on`]）。
+fn reclaim_free_pages(conn: &Connection) -> anyhow::Result<()> {
+    reclaim_free_pages_on(conn)
 }
 
 /// 读取一个返回单个整数的 PRAGMA（`PRAGMA x` 的列名即 `x`）。缺失/非整数时返回 0。
@@ -2632,6 +2672,66 @@ mod tests {
         assert_eq!(
             freelist, 0,
             "未转换的库也必须被真正回收（incremental_vacuum 失效→回退 VACUUM）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 周期维护路径：`maintain_storage` 必须在空闲页显著时真正回收，
+    /// 且在**空闲页为 0 时**是廉价的 no-op（可放心高频调用）。
+    ///
+    /// 覆盖「服务器长期不重启时数据库不会只涨不缩」这一要求：此前回收只在
+    /// `Db::open` 发生，运行期删除数据留下的空闲页永不交还。
+    #[test]
+    fn maintain_storage_运行期回收空闲页() {
+        let dir = std::env::temp_dir().join("coder-test-maintain-storage");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        for _ in 0..200 {
+            db.insert_message(
+                &s.id,
+                NewMessage {
+                    role: "assistant",
+                    content: Some(&"y".repeat(2000)),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        }
+        let bytes_before = std::fs::metadata(dir.join("data.db")).map(|m| m.len()).unwrap_or(0);
+        let pages_before = pragma_i64(&db.lock().unwrap(), "page_count");
+
+        // 运行期删数据（不走 open，因此不会触发启动期回收）
+        db.delete_session(&s.id).unwrap();
+        assert!(
+            pragma_i64(&db.lock().unwrap(), "freelist_count") > 0,
+            "前置条件：删除后应产生空闲页"
+        );
+
+        // 周期维护应收紧文件
+        db.maintain_storage().unwrap();
+        let pages_after = pragma_i64(&db.lock().unwrap(), "page_count");
+        assert!(
+            pages_after < pages_before,
+            "运行期维护应收紧页数：{pages_after} !< {pages_before}"
+        );
+        let _ = db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        let bytes_after = std::fs::metadata(dir.join("data.db")).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            bytes_after < bytes_before,
+            "运行期维护应缩小库文件：{bytes_after} !< {bytes_before}"
+        );
+
+        // 幂等且廉价：空闲页已为 0 时再次调用不得报错、不改变页数
+        let pages_settled = pragma_i64(&db.lock().unwrap(), "page_count");
+        db.maintain_storage().unwrap();
+        assert_eq!(
+            pragma_i64(&db.lock().unwrap(), "page_count"),
+            pages_settled,
+            "无空闲页时应为 no-op"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

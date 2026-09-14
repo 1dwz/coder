@@ -274,6 +274,17 @@ fn spawn_maintenance(state: SharedState) {
                     "周期维护：回收过期落盘文件"
                 );
             }
+            // 数据库空间维护：回收空闲页 + 截断 WAL。
+            // VACUUM 会重写整库并长时间持写锁，故放到阻塞线程池，避免堵住异步 runtime
+            // （否则期间所有任务的事件写入都会被这一轮维护卡住）。内部按空闲页占比把关，
+            // 多数轮次是廉价的 early-return。
+            let db = state.db.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = db.maintain_storage() {
+                    tracing::warn!("周期维护：数据库空间回收失败: {e:#}");
+                }
+            })
+            .await;
         }
     });
 }
