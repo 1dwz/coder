@@ -87,7 +87,7 @@ impl RunManager {
             bcast,
             cancel: cancel_rx,
             db: self.db.clone(),
-            last_error: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            last_error: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -99,16 +99,19 @@ impl RunManager {
 
     /// 取某会话当前活跃 run 的事件出口（**不注册/不新建**，仅复用已存在 entry 的广播通道）。
     /// 用于在主任务执行期间旁路发送附加事件（如会话标题生成完成）；无活跃 run → None。
+    ///
+    /// 注意：返回的 sink 携带该 run **真实的取消接收端**（`cancel.subscribe()`），
+    /// 因此其 `cancelled()`/`cancelled_changed()` 能如实反映主任务的取消状态。
+    /// （早期实现新建一个恒为 false 的死 `watch` 通道，会让任何基于该 sink 的取消检测永不触发。）
     pub fn sink_for_session(&self, session_id: &str) -> Option<RunSink> {
         let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
         let (run_id, entry) = map.iter().find(|(_, e)| e.session_id == session_id)?;
-        let (_, cancel_rx) = watch::channel(false);
         Some(RunSink {
             run_id: run_id.clone(),
             bcast: entry.bcast.clone(),
-            cancel: cancel_rx,
+            cancel: entry.cancel.subscribe(),
             db: self.db.clone(),
-            last_error: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            last_error: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -184,7 +187,7 @@ pub struct RunSink {
     /// 最近一条 Error 事件的文案（共享）：agent 以 None 结束（错误/超限）时，
     /// finalize 把它落进 `runs.error`，使失败原因在重启/会话列表里仍可查——
     /// 否则原因只存在于 run_events 流中，run 记录本身看不出为何失败。
-    last_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    last_error: Arc<Mutex<Option<String>>>,
 }
 
 impl RunSink {
@@ -309,6 +312,43 @@ mod tests {
         assert!(
             events.iter().any(|e| e.payload.contains("第二次错误")),
             "错误事件应写日志"
+        );
+
+        rm.finish(&run.id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sink_for_session` 返回的 sink 必须携带**真实**取消接收端：主任务被取消后其
+    /// `cancelled()` 应为 true，且挂起的 `cancelled_changed()` 被唤醒。
+    /// （回归护栏：旧实现新建恒为 false 的死通道，接口看起来能用却永不响应取消。）
+    #[tokio::test]
+    async fn sink_for_session_反映真实取消信号() {
+        let dir = std::env::temp_dir().join(format!("coder-runs-sfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        let run = db.create_run(&s.id, "hi", None, None).unwrap();
+
+        let rm = RunManager::new(db.clone());
+        let _primary = rm.ensure_active(&run.id, &s.id).expect("注册活跃 entry");
+        let sink = rm.sink_for_session(&s.id).expect("应取到 session 的 sink");
+        assert_eq!(sink.run_id(), run.id, "应指向该会话的活跃 run");
+        assert!(!sink.cancelled(), "未取消前应为 false");
+
+        // 挂起等待 + 触发真实取消
+        let waiter = {
+            let s2 = sink.clone();
+            tokio::spawn(async move { s2.cancelled_changed().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(rm.request_cancel(&run.id), "活跃 entry 应可发信号");
+        assert!(
+            sink.cancelled(),
+            "主任务取消后，旁路 sink 的 cancelled() 必须为 true（旧实现恒 false）"
+        );
+        assert!(
+            waiter.await.unwrap(),
+            "旁路 sink 的挂起 cancelled_changed() 应被唤醒（旧实现会永久挂起）"
         );
 
         rm.finish(&run.id);

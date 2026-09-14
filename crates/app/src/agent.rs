@@ -213,37 +213,22 @@ async fn run_exec(
     // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
     cfg.session_id = session_id.to_string();
 
-    let mut tools = state.tools.all_defs();
-    // MCP 外部工具（全名 `<server>__<tool>`），与内置工具一起注入本轮 schemas
-    tools.append(&mut state.mcp.tool_defs().await);
-    // HTTP 插件工具（全名 `<plugin>__<tool>`），同样并入本轮 schemas
-    tools.append(&mut state.plugins.tool_defs().await);
-    let mut schemas: Vec<ToolSchema> = tools
-        .iter()
-        .map(|td| ToolSchema {
-            r#type: "function".into(),
-            function: serde_json::json!({
-                "name": td.name,
-                "description": td.description,
-                "parameters": td.parameters,
-            }),
-        })
-        .collect();
-    // 技能清单非空时注册内置 use_skill 工具
+    let mut defs = state.tools.all_defs();
+    defs.extend(state.mcp.tool_defs().await);
+    defs.extend(state.plugins.tool_defs().await);
     let skills_dir = crate::skills::resolve_dir(&state.db);
-    let skills = crate::skills::list(&skills_dir);
-    if !skills.is_empty() {
-        schemas.push(ToolSchema {
-            r#type: "function".into(),
-            function: crate::skills::tool_def(),
-        });
-    }
-    // 子代理工具：仅在允许派发且 runner 已注册时启用（未注册时派发必然失败，干脆不暴露给 LLM）
-    if allow_subagents && crate::subagent::has_runner() {
-        schemas.push(crate::subagent::tool_def());
-    }
-    // MCP 重连工具：始终可用（开发 MCP 时可让 agent 自主"重连 → 试工具"调试循环）。
-    schemas.push(mcp_reconnect_tool_def());
+    let skill_names: Vec<String> = crate::skills::list(&skills_dir)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    // 工具集合稳定时复用同一份 schema；MCP/插件连接或 manifest 变化时自动生成新快照。
+    // Arc 在本 run 内保持不变，避免管理 API 中途变更工具导致同一请求序列不一致。
+    let schemas = state.tool_schema_cache.get_or_build(
+        defs,
+        &skill_names,
+        allow_subagents,
+        crate::subagent::has_runner(),
+    );
 
     // 组装会话历史：[system, 历史压缩检查点(role=summary), 其余未被取代的消息]
     //
@@ -625,24 +610,29 @@ async fn run_exec(
                             // MCP 外部工具优先（全名 `<server>__<tool>`）；都不匹配时归一化
                             // 内置 fs/shell 工具名（模型常幻觉出 read-file / Read_File 等变体，
                             // 直接透传会得到无信息的「未知工具」）。
-                            match state.mcp.call_by_full_name(&tool_name, &args).await {
-                                Some(v) => Ok(v),
-                                None => {
-                                    // 插件工具（全名 `<plugin>__<tool>`）：session_id / cwd
-                                    // 由 dispatcher 经请求头主动发送，模型不构造这两个参数。
-                                    match state
-                                        .plugins
-                                        .call_by_full_name(&tool_name, &args, session_id, &cwd)
-                                        .await
-                                    {
-                                        Some(v) => Ok(v),
-                                        None => {
-                                            let resolved = normalize_fs_tool_name(&tool_name);
-                                            Ok(state
-                                                .tools
-                                                .execute(&resolved, args, &tool_ctx)
-                                                .await)
-                                        }
+                            // 插件 manifest 的完整工具名优先于 MCP 的前缀解析。
+                            // 两者都使用 `name__tool`，插件工具名允许工具自身包含 `__`；
+                            // 先按已声明的完整名路由可避免 `github__search_repos` 被误送给
+                            // 同名 MCP server 并得到 unknown tool。
+                            if state.plugins.owns_tool(&tool_name).await {
+                                match state
+                                    .plugins
+                                    .call_by_full_name(&tool_name, &args, session_id, &cwd)
+                                    .await
+                                {
+                                    Some(v) => Ok(v),
+                                    None => Ok(serde_json::json!({
+                                        "ok": false,
+                                        "error": "插件工具已声明但当前调用路由失败",
+                                        "plugin_tool": tool_name,
+                                    })),
+                                }
+                            } else {
+                                match state.mcp.call_by_full_name(&tool_name, &args).await {
+                                    Some(v) => Ok(v),
+                                    None => {
+                                        let resolved = normalize_fs_tool_name(&tool_name);
+                                        Ok(state.tools.execute(&resolved, args, &tool_ctx).await)
                                     }
                                 }
                             }
@@ -1720,17 +1710,34 @@ async fn run_mcp_reconnect(state: &AppState, args: &serde_json::Value) -> serde_
     state.mcp.reconnect_status(server).await
 }
 
+/// 判定 `/` 之后的首个 token 是否「像技能名」。
+///
+/// 技能名来自技能目录名 / SKILL.md frontmatter，**不含路径分隔符**，也不是 `.`/`..`。
+/// 因此含 `/`、`\` 或以 `~` 开头的 token 一律判为路径而非技能调用——否则 Unix 绝对路径
+/// （`/etc/hosts`、`/tmp/x`）会被误当技能名，向提示词注入一条「该技能不存在」的误导提示。
+fn is_skill_token(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['/', '\\'])
+        && !name.starts_with('~')
+        && name != "."
+        && name != ".."
+}
+
 /// 解析用户输入中的 @文件引用 与开头 /技能调用，为发给 LLM 的消息附加对应上下文。
 /// 数据库仍存用户原文，保持界面与历史干净。
 fn augment_user_content(state: &AppState, cwd: &str, content: &str) -> String {
     let mut extra = String::new();
     let mut rest = content;
 
-    // /技能：仅当消息以 / 开头时，第一个词为技能名
+    // /技能：仅当消息以 / 开头时，第一个词为技能名。
+    //
+    // 触发前必须先排除「以 / 开头的**路径**」：Unix 绝对路径（`/etc/hosts 看一下`、
+    // `/usr/local/bin 权限`）同样以 `/` 打头，若不加判别会被当成技能名 `etc/hosts`，
+    // 于是往提示词里塞一条「该技能不存在」的误导性提示（技能名不可能含路径分隔符）。
     if let Some(after) = content.strip_prefix('/') {
         let (name, tail) = after.split_once([' ', '\n']).unwrap_or((after, ""));
         let name = name.trim();
-        if !name.is_empty() {
+        if is_skill_token(name) {
             match crate::skills::load_body(&state.db, name) {
                 Some(body) => {
                     extra.push_str(&format!(
@@ -1874,7 +1881,7 @@ const SUBAGENT_PROMPT_SECTION: &str = r#"**默认优先考虑派发**：只要�
 /// 用于开发/调试 MCP：改完 server 代码后无需人工干预，agent 可自行「重连 → 调工具 → 看结果」
 /// 循环；也用于会话中途某 server 掉线时的自救。（任务开始时本就会 `ensure_all_connected`，
 /// 本工具补齐的是「**任务执行中途按需主动重连**」这一环。）
-fn mcp_reconnect_tool_def() -> ToolSchema {
+pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
     ToolSchema {
         r#type: "function".into(),
         function: serde_json::json!({
@@ -2466,6 +2473,66 @@ mod tests {
         );
     }
 
+    /// 回归护栏：`/` 开头的 **Unix 绝对路径**不得被当成技能调用。
+    ///
+    /// 旧实现只要消息以 `/` 打头就把首个 token 当技能名：`/etc/hosts 看一下` 会被解析为
+    /// 技能名 `etc/hosts`（技能目录名不可能含路径分隔符），凭空注入一条
+    /// 「用户输入了 /etc/hosts，但该技能不存在」的误导提示——污染上下文且与用户意图无关。
+    #[test]
+    fn 斜杠前缀路径不当作技能调用() {
+        // 路径形态：都不应被判为技能 token
+        assert!(!is_skill_token("etc/hosts"));
+        assert!(!is_skill_token("usr/local/bin"));
+        assert!(!is_skill_token("/"));
+        assert!(!is_skill_token(""));
+        assert!(!is_skill_token(".."));
+        assert!(!is_skill_token("~"));
+        assert!(!is_skill_token("~/.config"));
+        assert!(!is_skill_token(r"Users\me\proj"));
+        // 正常技能名（含连字符/下划线/中文）仍应通过
+        assert!(is_skill_token("my-skill"));
+        assert!(is_skill_token("code_review"));
+        assert!(is_skill_token("代码审查"));
+    }
+
+    /// 端到端（不依赖磁盘技能）：`/路径` 消息不得注入「技能不存在」提示，
+    /// 而 `/不存在的技能名` 的这一提示必须保留（提示本身是有用的）。
+    #[tokio::test]
+    async fn 斜杠路径消息不注入误导提示_技能名缺失仍提示() {
+        let dir = std::env::temp_dir().join(format!("coder-agent-slash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+
+        // ① 绝对路径：原文完整保留，且不带任何「技能」提示
+        let out = augment_user_content(&state, &dir.to_string_lossy(), "/etc/hosts 看一下内容");
+        assert_eq!(out, "/etc/hosts 看一下内容", "路径消息应原样保留: {out}");
+        assert!(!out.contains("技能"), "路径消息不应注入技能提示: {out}");
+
+        // ② 形似技能名但不存在：保留「不存在」提示（帮助用户发现拼写错误）
+        let out2 = augment_user_content(&state, &dir.to_string_lossy(), "/no-such-skill 干活");
+        assert!(
+            out2.contains("该技能不存在"),
+            "不存在的技能名应给出提示: {out2}"
+        );
+        assert!(out2.contains("no-such-skill"), "提示应含用户输入名: {out2}");
+        assert!(!out2.contains("No such"), "不应混入英文文案");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mcp_reconnect工具定义完整() {
         let td = mcp_reconnect_tool_def();
@@ -2506,6 +2573,7 @@ mod tests {
                 crate::llm::build_client(),
             )),
             http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
         let cwd = dir.to_string_lossy().to_string();
 
@@ -2546,6 +2614,7 @@ mod tests {
                 crate::llm::build_client(),
             )),
             http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
         let cwd = dir.to_string_lossy().to_string();
 
@@ -2594,6 +2663,7 @@ mod tests {
                 crate::llm::build_client(),
             )),
             http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let sid = session.id.clone();
@@ -2654,6 +2724,7 @@ mod tests {
                 crate::llm::build_client(),
             )),
             http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let sid = session.id.clone();

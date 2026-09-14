@@ -27,10 +27,10 @@
 //!
 //! **coder 主动发送的上下文**（每次请求都带；模型不构造这些字段，由 coder 在发送前注入）：
 //! - body 信封：`{ "_coder": { "session_id": "...", "cwd": "...", "vars": {...} },
-//!     ...业务参数 }`——`vars` 为配置中的全部变量（如 `token`）。**同时向后兼容地
-//!     继续发送请求头** `X-Coder-Session-Id` / `X-Coder-Cwd`（旧插件仍可读取会话上下文，
-//!     变量请求头已移除）。注意 `_coder` 与 `vars` 二者均**不进 args**：`vars` 会被合并进
-//!     业务参数顶层（模型可见并可直接使用，如 `token` 参数），`_coder` 仅作为机器可读信封。
+//!   ...业务参数 }`——`vars` 为配置中的全部变量（如 `token`）。**同时向后兼容地
+//!   继续发送请求头** `X-Coder-Session-Id` / `X-Coder-Cwd`（旧插件仍可读取会话上下文，
+//!   变量请求头已移除）。注意 `_coder` 与 `vars` 二者均**不进 args**：`vars` 会被合并进
+//!   业务参数顶层（模型可见并可直接使用，如 `token` 参数），`_coder` 仅作为机器可读信封。
 //!
 //! 容错：任一插件连接失败只把该插件标记为 Failed（记录原因），不阻塞 coder 启动，
 //! 也不影响其它插件与内置工具；每次任务开始（`ensure_all_connected`）会对未连接的插件重试。
@@ -197,43 +197,50 @@ impl PluginManager {
         let path = data_dir.join("plugins.json");
         let mut plugins: Vec<Plugin> = Vec::new();
         if path.is_file() {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => match serde_json::from_str::<PluginConfigFile>(&text) {
-                    Ok(cfg) => {
-                        let mut seen: std::collections::HashSet<String> =
-                            std::collections::HashSet::new();
-                        for config in cfg.plugins {
-                            // 名称校验：空 / 含分隔符 → 跳过（否则工具名无法正确切分）
-                            let name = config.name.trim().to_string();
-                            if name.is_empty() || name.contains(TOOL_SEPARATOR) {
-                                tracing::error!(
-                                    name = %config.name,
-                                    "插件名称非法（空或含 `{TOOL_SEPARATOR}`），已跳过"
+            // 与 mcp.json / rules / identity / agents / skills 同一解码口径：plugins.json 可能
+            // 被记事本以 UTF-16LE（“Unicode”）或 UTF-8+BOM 保存——`read_to_string` 对前者直接
+            // Err、对后者把 BOM 留给 serde_json 解析失败，**整个插件配置被静默丢弃**（全部插件
+            // 凭空消失，只留一行 error）。统一走 decode_file_bytes。
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
+                    match serde_json::from_str::<PluginConfigFile>(&text) {
+                        Ok(cfg) => {
+                            let mut seen: std::collections::HashSet<String> =
+                                std::collections::HashSet::new();
+                            for config in cfg.plugins {
+                                // 名称校验：空 / 含分隔符 → 跳过（否则工具名无法正确切分）
+                                let name = config.name.trim().to_string();
+                                if name.is_empty() || name.contains(TOOL_SEPARATOR) {
+                                    tracing::error!(
+                                        name = %config.name,
+                                        "插件名称非法（空或含 `{TOOL_SEPARATOR}`），已跳过"
+                                    );
+                                    continue;
+                                }
+                                if !seen.insert(name.clone()) {
+                                    tracing::error!(name = %name, "插件名称重复，已跳过后者");
+                                    continue;
+                                }
+                                // 日志只打 name/url，**绝不打印 vars**（可能含认证 token）
+                                tracing::info!(
+                                    plugin = %name,
+                                    url = %config.url,
+                                    vars = config.vars.len(),
+                                    enabled = config.enabled,
+                                    "加载插件配置"
                                 );
-                                continue;
+                                plugins.push(Plugin {
+                                    config: PluginConfig { name, ..config },
+                                    status: PluginStatus::Idle,
+                                });
                             }
-                            if !seen.insert(name.clone()) {
-                                tracing::error!(name = %name, "插件名称重复，已跳过后者");
-                                continue;
-                            }
-                            // 日志只打 name/url，**绝不打印 vars**（可能含认证 token）
-                            tracing::info!(
-                                plugin = %name,
-                                url = %config.url,
-                                vars = config.vars.len(),
-                                enabled = config.enabled,
-                                "加载插件配置"
-                            );
-                            plugins.push(Plugin {
-                                config: PluginConfig { name, ..config },
-                                status: PluginStatus::Idle,
-                            });
+                        }
+                        Err(e) => {
+                            tracing::error!(path = %path.display(), "解析 plugins.json 失败: {e}")
                         }
                     }
-                    Err(e) => {
-                        tracing::error!(path = %path.display(), "解析 plugins.json 失败: {e}")
-                    }
-                },
+                }
                 Err(e) => tracing::error!(path = %path.display(), "读取 plugins.json 失败: {e}"),
             }
         } else {
@@ -394,6 +401,14 @@ impl PluginManager {
                 _ => None,
             })
             .collect()
+    }
+
+    /// 判断已连接插件是否声明了指定的完整工具名。
+    pub async fn owns_tool(&self, full_name: &str) -> bool {
+        let guard = self.plugins.read().await;
+        guard.iter().any(|p| {
+            matches!(&p.status, PluginStatus::Connected { tools, .. } if tools.iter().any(|t| t.name == full_name))
+        })
     }
 
     /// 按工具全名（`<plugin>__<tool>`）调用插件工具。
@@ -970,6 +985,44 @@ mod tests {
         assert!(!out.contains("vars"));
     }
 
+    /// BOM / UTF-16 编码的 `plugins.json` 必须能正常加载（回归护栏，同 mcp.json）。
+    ///
+    /// 旧实现用 `std::fs::read_to_string`：UTF-16LE（记事本「Unicode」）直接 Err、
+    /// UTF-8+BOM 被 serde_json 拒绝——两条路径都让**整个插件配置被静默丢弃**。
+    #[test]
+    fn bom与utf16编码的插件配置可加载() {
+        let body = r#"{ "plugins": [ { "name": "demo", "url": "http://127.0.0.1:1" } ] }"#;
+        let http = reqwest::Client::new();
+
+        // ① UTF-8 BOM
+        let dir = tmp_dir("bom8");
+        let mut bom8 = vec![0xEF, 0xBB, 0xBF];
+        bom8.extend_from_slice(body.as_bytes());
+        std::fs::write(dir.join("plugins.json"), &bom8).unwrap();
+        let mgr = PluginManager::load(&dir, http.clone());
+        assert_eq!(
+            mgr.plugins.blocking_read().len(),
+            1,
+            "UTF-8 BOM 的 plugins.json 应被加载（旧实现→0 个插件）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // ② UTF-16LE（含 BOM）
+        let dir16 = tmp_dir("bom16");
+        let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+        for u in body.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(dir16.join("plugins.json"), &utf16).unwrap();
+        let mgr16 = PluginManager::load(&dir16, http);
+        assert_eq!(
+            mgr16.plugins.blocking_read().len(),
+            1,
+            "UTF-16LE 的 plugins.json 应被加载"
+        );
+        let _ = std::fs::remove_dir_all(&dir16);
+    }
+
     #[tokio::test]
     async fn 非法插件名被跳过_重复名只留首个() {
         let dir = tmp_dir("namecheck");
@@ -1211,7 +1264,9 @@ mod tests {
         let mut edited = cfg("gh", "http://127.0.0.1:2");
         edited.vars.insert("token".into(), "tok-1".into());
         edited.enabled = false; // 禁用避免触网，专注验证配置落盘
-        mgr.upsert_with_remove_vars(edited, Some("gh"), &[]).await.unwrap();
+        mgr.upsert_with_remove_vars(edited, Some("gh"), &[])
+            .await
+            .unwrap();
         let st = mgr.status().await;
         assert_eq!(st.len(), 1);
         assert_eq!(st[0]["url"], serde_json::json!("http://127.0.0.1:2"));
@@ -1237,7 +1292,9 @@ mod tests {
         mgr.upsert_with_remove_vars(c, None, &[]).await.unwrap();
         let mut renamed = cfg("new", "http://127.0.0.1:9");
         renamed.enabled = false;
-        mgr.upsert_with_remove_vars(renamed, Some("old"), &[]).await.unwrap();
+        mgr.upsert_with_remove_vars(renamed, Some("old"), &[])
+            .await
+            .unwrap();
         let st = mgr.status().await;
         assert_eq!(st.len(), 1);
         assert_eq!(st[0]["name"], serde_json::json!("new"));
@@ -1249,9 +1306,18 @@ mod tests {
     async fn 非法配置被拒绝() {
         let dir = tmp_dir("upsert-invalid");
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
-        assert!(mgr.upsert_with_remove_vars(cfg("  ", "http://h"), None, &[]).await.is_err());
-        assert!(mgr.upsert_with_remove_vars(cfg("a__b", "http://h"), None, &[]).await.is_err());
-        assert!(mgr.upsert_with_remove_vars(cfg("ok", "   "), None, &[]).await.is_err());
+        assert!(mgr
+            .upsert_with_remove_vars(cfg("  ", "http://h"), None, &[])
+            .await
+            .is_err());
+        assert!(mgr
+            .upsert_with_remove_vars(cfg("a__b", "http://h"), None, &[])
+            .await
+            .is_err());
+        assert!(mgr
+            .upsert_with_remove_vars(cfg("ok", "   "), None, &[])
+            .await
+            .is_err());
         assert!(mgr.status().await.is_empty(), "非法配置不得入库");
         let _ = std::fs::remove_dir_all(&dir);
     }

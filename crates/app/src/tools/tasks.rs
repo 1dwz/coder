@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use common::ExecuteResponse;
@@ -14,6 +14,15 @@ use common::ExecuteResponse;
 use super::exec::{self, ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT, CREATE_NO_WINDOW};
 use super::guard;
 use super::shell::ShellInfo;
+
+/// 取锁并**容忍中毒**：即便此前有线程持锁 panic，也继续使用内部数据而非再次 panic。
+///
+/// 任务注册表与任务状态都是纯内存、无「被 panic 破坏到不可用」不变式的数据（最坏是某个
+/// 字段停在旧值），恢复使用远优于让一次 panic 永久毒化锁、导致此后所有 wait/kill/list
+/// 全部 panic（整个后台任务功能报废、只能重启进程）。
+fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const OUT_TEXT_CAP: usize = 1_000_000;
 const OUT_TAIL_KEEP: usize = 512_000;
@@ -123,18 +132,18 @@ impl TaskManager {
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Task>> {
-        self.tasks.lock().unwrap().get(id).cloned()
+        lock_ok(&self.tasks).get(id).cloned()
     }
 
     /// 当前内存中全部任务的 ID + 状态清单（供错误提示核对；按 ID 即时间序，最多列 20 条）
     pub fn summary(&self) -> String {
-        let tasks = self.tasks.lock().unwrap();
+        let tasks = lock_ok(&self.tasks);
         if tasks.is_empty() {
             return "（无）".into();
         }
         let mut items: Vec<String> = tasks
             .values()
-            .map(|t| format!("{}（{}）", t.id, t.inner.lock().unwrap().status))
+            .map(|t| format!("{}（{}）", t.id, lock_ok(&t.inner).status))
             .collect();
         items.sort();
         if items.len() > 20 {
@@ -165,10 +174,7 @@ impl TaskManager {
                 stderr: OutBuf::default(),
             }),
         });
-        self.tasks
-            .lock()
-            .unwrap()
-            .insert(task.id.clone(), task.clone());
+        lock_ok(&self.tasks).insert(task.id.clone(), task.clone());
         task
     }
 
@@ -204,7 +210,7 @@ impl TaskManager {
 
         let mut child = cmd.spawn().map_err(|e| format!("启动后台任务失败: {e}"))?;
         {
-            let mut inner = task.inner.lock().unwrap();
+            let mut inner = lock_ok(&task.inner);
             inner.pid = child.id();
             inner.started_at = Some(now_ms());
         }
@@ -238,7 +244,7 @@ impl TaskManager {
         tokio::spawn(async move {
             let status = child.wait().await;
             let code = status.ok().and_then(|s| s.code());
-            let mut inner = task_w.inner.lock().unwrap();
+            let mut inner = lock_ok(&task_w.inner);
             if inner.status != "running" {
                 return; // watchdog 已标记 timed_out / kill_task 已标记 killed
             }
@@ -256,7 +262,7 @@ impl TaskManager {
         let task_t = task.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(task_t.timeout)).await;
-            let mut inner = task_t.inner.lock().unwrap();
+            let mut inner = lock_ok(&task_t.inner);
             if inner.status == "running" {
                 if let Some(pid) = inner.pid {
                     exec::kill_tree(pid);
@@ -309,7 +315,7 @@ where
 
 /// 把解码文本追加到任务对应的输出缓冲。
 fn append_to(task: &Task, kind: PipeKind, text: &str) {
-    let mut inner = task.inner.lock().unwrap();
+    let mut inner = lock_ok(&task.inner);
     match kind {
         PipeKind::Stdout => inner.stdout.append(text),
         PipeKind::Stderr => inner.stderr.append(text),
@@ -317,7 +323,7 @@ fn append_to(task: &Task, kind: PipeKind, text: &str) {
 }
 
 fn fmt_task(t: &Task, preview_lines: usize) -> String {
-    let inner = t.inner.lock().unwrap();
+    let inner = lock_ok(&t.inner);
     let dur = inner
         .duration()
         .map(fmt_dur)
@@ -400,7 +406,7 @@ pub async fn run_background(
 
     let task = tm.create(command, timeout);
     if let Err(e) = tm.launch(task.clone(), sh, cwd, env, input).await {
-        let mut inner = task.inner.lock().unwrap();
+        let mut inner = lock_ok(&task.inner);
         inner.status = "failed".into();
         inner.ended_at = Some(now_ms());
         return ExecuteResponse::err(e);
@@ -418,7 +424,7 @@ pub async fn wait_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
         Ok(t) => t,
         Err(e) => return e,
     };
-    if !task.inner.lock().unwrap().is_active() {
+    if !lock_ok(&task.inner).is_active() {
         return ExecuteResponse::ok(fmt_task(&task, 20));
     }
 
@@ -446,7 +452,7 @@ pub async fn wait_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
         }
         tokio::time::sleep(interval.min(remaining)).await;
         interval = interval.mul_f64(2.0).min(Duration::from_secs(60));
-        if !task.inner.lock().unwrap().is_active() {
+        if !lock_ok(&task.inner).is_active() {
             return ExecuteResponse::ok(fmt_task(&task, 20));
         }
         if tokio::time::Instant::now() >= deadline {
@@ -475,7 +481,7 @@ pub async fn get_task_output(tm: &TaskManager, args: &serde_json::Value) -> Exec
         .unwrap_or(200)
         .clamp(1, 2000) as usize;
 
-    let inner = task.inner.lock().unwrap();
+    let inner = lock_ok(&task.inner);
     let mut text = format!("任务 {}（状态: {}）\n", task.id, inner.status);
     let (out, out_trunc, out_head_lost) = inner.stdout.lines_view(mode, max);
     if !out.trim().is_empty() {
@@ -510,7 +516,7 @@ pub async fn kill_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
         Ok(t) => t,
         Err(e) => return e,
     };
-    let mut inner = task.inner.lock().unwrap();
+    let mut inner = lock_ok(&task.inner);
     if !inner.is_active() {
         return ExecuteResponse::ok(format!(
             "任务 {} 已是 {} 状态，无需终止。",
@@ -581,5 +587,46 @@ mod tests {
             !lost,
             "未触发缓冲裁剪时，head 内容仍在（只是被 max 截断），不算丢失"
         );
+    }
+
+    /// 中毒容忍：持锁现场 panic 后，锁被毒化，但 `lock_ok` 仍能取回数据，
+    /// 后续 wait/get/kill 不会因 Mutex 中毒而级联 panic（旧实现 `lock().unwrap()` 会）。
+    #[test]
+    fn lock_ok_容忍中毒() {
+        let m = Arc::new(Mutex::new(7i32));
+        let m2 = m.clone();
+        // 在另一线程持锁时 panic → 毒化该 Mutex
+        let _ = std::thread::spawn(move || {
+            let _g = m2.lock().unwrap();
+            panic!("模拟持锁期间 panic");
+        })
+        .join();
+        assert!(m.lock().is_err(), "前置条件：锁应已被毒化");
+        // 中毒后仍可读取/写入内部数据，不 panic
+        assert_eq!(*lock_ok(&m), 7);
+        *lock_ok(&m) += 1;
+        assert_eq!(*lock_ok(&m), 8);
+    }
+
+    /// 中毒的 Task 状态锁不影响任务查询：wait/get 仍返回结果而非 panic。
+    #[tokio::test]
+    async fn 中毒后后台任务查询不panic() {
+        let tm = TaskManager::new();
+        let task = tm.create("echo hi", 60);
+        // 毒化任务状态锁
+        let t2 = task.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = t2.inner.lock().unwrap();
+            panic!("模拟持锁期间 panic");
+        })
+        .join();
+        assert!(task.inner.lock().is_err(), "前置条件：状态锁应已毒化");
+        // wait_task 对非活跃任务的快速返回路径不应 panic
+        let r = wait_task(
+            &tm,
+            &serde_json::json!({"task_id": task.id, "timeout_secs": 1}),
+        )
+        .await;
+        assert!(r.output.is_some(), "中毒后仍应正常返回任务信息");
     }
 }

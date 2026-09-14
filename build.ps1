@@ -1,6 +1,10 @@
-# build.ps1 — 编译并组装 dist/coder 发布目录（数据目录为全局 %APPDATA%\coder）
+# build.ps1 — 编译并部署到 dist\coder\coder.exe.new，然后等待 5 秒让外部看门狗重启服务器
+#
+# 机制：产物写到一个**不被运行进程占用**的 coder.exe.new，由外部看门狗（或手动触发）
+# 将其替换为 coder.exe 并重启。因此构建只需「编译 + 复制到 .new」，无需停进程/停看门狗。
+#
 # 用法：
-#   pwsh ./build.ps1                 # 完整构建（前端 + 后端 + 组装）
+#   pwsh ./build.ps1                 # 完整构建（前端 + 后端 + 部署 .new）
 #   pwsh ./build.ps1 -SkipFrontend   # 跳过前端构建（前端源码未改动时用）
 param(
     [switch]$SkipFrontend
@@ -47,45 +51,22 @@ try {
     Pop-Location
 }
 
-# ---------- 3. 停止会锁定构建产物的 coder 进程（exe 被锁无法覆盖） ----------
-# 只终止「运行我们即将覆盖的 exe」的进程（按端口反查 PID，限定本发布目录），
-# 绝不 blanket-kill 所有 coder —— 否则会误杀用户从别处（如 %APPDATA%\coder）启动的实例。
-$targetExe = (Join-Path $Dist 'coder.exe')
-$port = if ($env:CODER_PORT) { [int]$env:CODER_PORT } else { 7610 }
-$listening = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
-$killed = $false
-foreach ($conn in $listening) {
-    $ownerPid = $conn.OwningProcess
-    $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
-    if ($proc -and $proc.Path -and ($proc.Path -ieq $targetExe)) {
-        Write-Host "==> 停止运行中的 coder（$($proc.Path)，占用端口 $port）" -ForegroundColor Yellow
-        Stop-Process -Id $ownerPid -Force
-        $killed = $true
-    }
-}
-if ($killed) { Start-Sleep -Milliseconds 500 }
+# ---------- 3. 部署到 dist\coder\coder.exe.new ----------
+Write-Host "==> [3/3] 部署到 $Dist\coder.exe.new" -ForegroundColor Cyan
 
-# ---------- 4. 组装 dist/coder ----------
-Write-Host "==> [3/3] 组装 $Dist" -ForegroundColor Cyan
-
-# 发布目录不存在时先创建（首次构建/目录被清理后的自愈）
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-
-# 清理旧版本发布目录中的插件产物，避免已废弃的 addon 被误认为仍受支持
-$legacyAddon = Join-Path $Dist 'addon'
-if (Test-Path $legacyAddon) {
-    Remove-Item $legacyAddon -Recurse -Force
-}
-
-Copy-Item (Join-Path $Root 'target\release\coder.exe') $Dist -Force
+Copy-Item (Join-Path $Root 'target\release\coder.exe') (Join-Path $Dist 'coder.exe.new') -Force
 
 # 数据目录已迁移到全局：%APPDATA%\coder（data.db / mcp.json / skills / roles）
 Write-Host "    数据目录: %APPDATA%\coder （全局，随用户漫游）" -ForegroundColor Green
 
-# ---------- 完成 ----------
+# ---------- 4. 等待看门狗替换并重启 ----------
+Write-Host "==> 等待 5 秒，让外部看门狗替换 coder.exe 并重启服务器..." -ForegroundColor Cyan
+Start-Sleep -Seconds 5
+
 Write-Host ""
 Write-Host "构建完成 ✔" -ForegroundColor Green
-Write-Host "  启动: cd $Dist; .\coder.exe"
+Write-Host "  产物: $Dist\coder.exe.new （由看门狗接管替换 coder.exe 并重启）"
 Write-Host "  访问: http://127.0.0.1:7610"
 Get-ChildItem $Dist -Recurse -File | ForEach-Object {
     Write-Host ("  {0,-40} {1,8:N1} MB" -f $_.FullName.Substring($Dist.Length + 1), ($_.Length / 1MB))

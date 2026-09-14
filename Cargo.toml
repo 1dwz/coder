@@ -21,6 +21,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = "0.4"
 thiserror = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# 枚举本机网卡（局域网地址探测；Windows 用 GetAdaptersAddresses，返回适配器友好名）
+get_if_addrs = "0.5"
 # MCP 官方 Rust SDK（客户端）：stdio 子进程 + streamable HTTP 两种 transport
 rmcp = { version = "3.2", default-features = false, features = [
     "client",

@@ -34,6 +34,7 @@ mod system_instruction;
 mod system_prompt;
 mod text;
 mod title;
+mod tool_catalog;
 mod tools;
 mod win_dialog;
 
@@ -75,9 +76,26 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let port = server_port();
-    let addr = format!("127.0.0.1:{port}");
+    // 局域网监听：设置 lan_enabled=1 时绑定 0.0.0.0（同网段设备可访问，含 localhost）；
+    // 默认仅 127.0.0.1。重启生效，绑定前从 DB 读取（bootstrap 已打开）。
+    let lan_enabled = state
+        .db
+        .get_setting("lan_enabled")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    let host = if lan_enabled { "0.0.0.0" } else { "127.0.0.1" };
+    let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("coder 主进程启动: {addr}");
+    if lan_enabled {
+        tracing::info!(
+            "已开启局域网访问：本机地址 http://127.0.0.1:{port}，局域网设备用 http://<本机IP>:{port}"
+        );
+        // 启动自愈：确保防火墙入站规则与配置一致（用户先前手动加过/删过也能对齐）
+        apply_lan_firewall(port, true);
+    }
 
     // 路由合并：主路由 / autopilot / subagent 均为 Router<SharedState>，合并后统一 with_state
     let app = routes::router()
@@ -89,11 +107,66 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// 服务监听端口（CODER_PORT，默认 7610）。
-fn server_port() -> u16 {
+pub(crate) fn server_port() -> u16 {
     std::env::var("CODER_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(7610)
+}
+
+/// 同步 Windows 防火墙入站规则：开启局域网时放行 TCP 端口，关闭时移除。
+/// 规则名固定 `coder-lan-<port>`；需要管理员权限，失败仅记录日志。
+/// 幂等：enable 时先删除同名旧规则（忽略结果）再添加，重复调用不报错也不堆叠。
+pub(crate) fn apply_lan_firewall(port: u16, enable: bool) {
+    let rule = format!("coder-lan-{port}");
+    let run = |args: &[String]| std::process::Command::new("netsh").args(args).output();
+    if enable {
+        // 幂等：先清同名旧规则（可能不存在，忽略失败）
+        let _ = run(&[
+            "advfirewall".into(),
+            "firewall".into(),
+            "delete".into(),
+            "rule".into(),
+            format!("name={rule}"),
+        ]);
+        let out = run(&[
+            "advfirewall".into(),
+            "firewall".into(),
+            "add".into(),
+            "rule".into(),
+            format!("name={rule}"),
+            "dir=in".into(),
+            "action=allow".into(),
+            "protocol=TCP".into(),
+            format!("localport={port}"),
+        ]);
+        match out {
+            Ok(o) if o.status.success() => {
+                tracing::info!(port, "防火墙入站规则已放行 {port}/TCP")
+            }
+            Ok(o) => {
+                let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                tracing::warn!(port, msg = %msg, "添加入站规则失败（需以管理员运行 coder）");
+            }
+            Err(e) => tracing::warn!(port, err = %e, "无法执行 netsh，跳过防火墙规则"),
+        }
+    } else {
+        let out = run(&[
+            "advfirewall".into(),
+            "firewall".into(),
+            "delete".into(),
+            "rule".into(),
+            format!("name={rule}"),
+        ]);
+        match out {
+            Ok(o) if o.status.success() => tracing::info!(port, "防火墙入站规则已移除"),
+            Ok(o) => {
+                let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                tracing::debug!(port, msg = %msg, "移除入站规则（可能不存在）");
+            }
+            Err(e) => tracing::warn!(port, err = %e, "无法执行 netsh，跳过防火墙规则"),
+        }
+    }
 }
 
 /// 公共启动序列：打开数据库 → 构建共享 HTTP client → 构建内置工具集
@@ -103,11 +176,19 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     let data_dir = paths::data_dir();
 
     let db = db::Db::open(&data_dir)?;
+
+    // 启动维护：清理 >24h 的命令输出落盘文件（%TEMP%\coder-shell-tool\out-*.txt）。
+    // 这些文件只为单轮任务回看完整输出服务，不清理会随运行时长无界增长（实测 7 天 23MB）。
+    let removed = tools::exec::cleanup_spill_dir(std::time::Duration::from_secs(24 * 3600));
+    if removed > 0 {
+        tracing::info!(count = removed, "启动维护：清理历史命令输出落盘文件");
+    }
+
     // 全局共享带连接超时的 HTTP client（LLM 调用共用）
     let http = llm::build_client();
     let tools = Arc::new(tools::BuiltinTools::new());
     // MCP 客户端：加载配置并连接 eager server（失败仅标记，不阻塞启动）
-    let mcp = Arc::new(crate::mcp::McpManager::load(&data_dir));
+    let mcp = Arc::new(mcp::McpManager::load(&data_dir));
     mcp.connect_eager().await;
     tracing::info!(
         path = %mcp.config_path().display(),
@@ -116,7 +197,7 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     );
 
     // HTTP 插件客户端：加载 plugins.json 并连接 eager 插件（失败仅标记，不阻塞启动）
-    let plugins = Arc::new(crate::plugins::PluginManager::load(&data_dir, http.clone()));
+    let plugins = Arc::new(plugins::PluginManager::load(&data_dir, http.clone()));
     plugins.connect_eager().await;
     tracing::info!(
         path = %plugins.config_path().display(),
@@ -131,6 +212,7 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
         mcp,
         plugins,
         http,
+        tool_schema_cache: tool_catalog::ToolSchemaCache::new(),
     });
 
     // 无人值守执行器：包装 agent::run_chat（内部开 mpsc 通道丢弃事件）

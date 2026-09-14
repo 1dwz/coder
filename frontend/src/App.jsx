@@ -1203,7 +1203,10 @@ export default function App() {
   const [pinnedOpen, setPinnedOpen] = useState(true)   // 侧栏「置顶」分组折叠
   const [searchOpen, setSearchOpen] = useState(false)  // 侧栏搜索框展开
   const [searchQ, setSearchQ] = useState('')           // 侧栏搜索关键字（过滤会话标题/工作区名）
-  const [sidebarHidden, setSidebarHidden] = useState(false) // 侧栏整体收起（宽屏下腾出空间）
+  const [sidebarHidden, setSidebarHidden] = useState(
+    // 移动端初始收起侧栏（抽屉式）；桌面默认展开
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 700px)').matches,
+  ) // 侧栏收起：宽屏为折叠按钮，移动端为抽屉开关
   const [settings, setSettings] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
   const [showTools, setShowTools] = useState(false)
@@ -1283,6 +1286,25 @@ export default function App() {
       tw.waiters.push(resolve)
       if (tw.timer === null) tw.timer = setTimeout(typewriterTick, 0)
     })
+  }
+  // 终态事件已经证明不会再有后续 delta；直接提交剩余队列，避免长回复按打字机速度
+  // 排空后才执行 onEnd（旧逻辑 3 字符/16ms，几千字回复会让状态条和停止按钮卡住数秒）。
+  const flushTypewriter = () => {
+    const tw = twRef.current
+    if (tw.timer !== null) clearTimeout(tw.timer)
+    tw.timer = null
+    const rest = tw.queuedText
+    tw.queuedText = ''
+    if (rest) {
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.id === turnRef.current.assistantId)
+        if (idx < 0) return prev
+        const copy = [...prev]
+        copy[idx] = { ...copy[idx], content: (copy[idx].content || '') + rest }
+        return copy
+      })
+    }
+    tw.waiters.splice(0).forEach((resolve) => resolve())
   }
   const resetTypewriter = () => { twRef.current = { queuedText: '', timer: null, stopped: false, waiters: [] } }
   const stopTypewriter = () => {
@@ -1586,9 +1608,16 @@ export default function App() {
   const jumpToBottomRef = useRef(false)   // 下一次 messages 变化是否为「整体替换」（切换会话/首屏恢复）→ 瞬时到底
   const scrollToBottom = (instant) => {
     const el = bottomRef.current
-    if (!el) return
+    const container = el?.closest('.messages')
+    if (!el || !container) return
     cancelAnimationFrame(scrollRafRef.current)
-    const run = () => el.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'end' })
+    // 直接控制消息滚动容器。scrollIntoView 会沿祖先链滚动，在终态重渲染/输入框
+    // 高度变化时可能把视口再次推回上一段；尤其 smooth 动画被新布局打断时会出现
+    // 「任务结束后向上回滚一段」的现象。
+    const run = () => container.scrollTo({
+      top: container.scrollHeight,
+      behavior: instant ? 'auto' : 'smooth',
+    })
     run()
     if (instant) {
       // 布局可能仍在增长：连打两帧 + ResizeObserver 观察内容高度，稳定前持续校正到底部
@@ -2024,7 +2053,9 @@ export default function App() {
     replayingRunRef.current = false
     const isLastTurn = turnNoRef.current === turnNo
     const wasCurrentSession = turnSessionIdRef.current === sid
-    stopTypewriter()
+    // done/error/cancelled 是事件流终点：先立即提交打字机剩余文本，再复位执行状态。
+    // 不要调用 stopTypewriter 丢弃队列，也不要让它按逐字速度继续拖延收尾。
+    flushTypewriter()
     runningToolsRef.current = 0
     if (isLastTurn) turnSessionIdRef.current = null
     if (isLastTurn && wasCurrentSession) {
@@ -2034,6 +2065,9 @@ export default function App() {
       turnRef.current = { assistantId: null }
       activeRunRef.current = null
       cancelRequestedRef.current = false
+      // 终态收尾会触发一次整体消息更新；必须瞬时回到底部，不能启动 smooth 动画。
+      // 否则布局在最后一次渲染后变化时，平滑动画可能被打断并停在上一段位置。
+      jumpToBottomRef.current = true
       setMessages((prev) => prev.map((m) => ({
         ...m, streaming: false, running: m.role === 'tool' ? false : m.running,
       })))
@@ -2216,8 +2250,17 @@ export default function App() {
 
   return (
     <div className="layout">
-      {!sidebarHidden && (
-      <aside className="sidebar">
+      {/* 移动端抽屉遮罩：侧栏展开时点击关闭 */}
+      {!sidebarHidden && <div className="sidebar-mask" onClick={() => setSidebarHidden(true)} />}
+      <aside
+        className={`sidebar ${sidebarHidden ? '' : 'open'}`}
+        onClickCapture={(e) => {
+          // 移动端抽屉：点击会话/动作/底部按钮即收起（输入框与滚动条区域除外）
+          if (window.matchMedia('(max-width: 700px)').matches && !e.defaultPrevented) {
+            setSidebarHidden(true)
+          }
+        }}
+      >
         {/* 品牌行：折叠按钮（宽屏收起侧栏） */}
         <div className="brand">
           <span className="logo">C</span>
@@ -2316,7 +2359,7 @@ export default function App() {
           </button>
         </div>
       </aside>
-      )}
+
 
       <main className="main">
         {sidebarHidden && (
@@ -2838,6 +2881,24 @@ export default function App() {
                 <label>技能目录（Skills）</label>
                 <input value={settings.skills_dir || ''} placeholder="%APPDATA%\coder\skills"
                   onChange={(e) => setSettings({ ...settings, skills_dir: e.target.value })} />
+
+                {/* 局域网访问：绑定 0.0.0.0 供同网段手机/平板访问，重启生效 */}
+                <div className="lan-card">
+                  <label className="chk lan-toggle">
+                    <input type="checkbox" checked={!!settings.lan_enabled}
+                      onChange={(e) => setSettings({ ...settings, lan_enabled: e.target.checked })} />
+                    <span>
+                      <b>启用局域网访问</b>
+                      <small>监听 0.0.0.0，同局域网内的手机 / 平板等设备可通过本机 IP 访问</small>
+                    </span>
+                  </label>
+                  {Array.isArray(settings.lan_urls) && settings.lan_urls.length > 0 ? (
+                    <p className="hint lan-url">设备访问地址：{settings.lan_urls.map((u) => <code key={u}>{u}</code>)}</p>
+                  ) : (
+                    <p className="hint lan-url">开启并重启后，这里会列出设备可访问的地址（如 <code>http://192.168.1.5:7610</code>）</p>
+                  )}
+                  <p className="hint lan-warn">保存后需<strong>重启 coder</strong> 生效。开启时会自动放行防火墙入站（需管理员权限运行 coder，否则请在系统防火墙手动放行该端口）；手机需与电脑在同一局域网。</p>
+                </div>
               </div>
             )}
               </div>

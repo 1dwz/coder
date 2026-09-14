@@ -354,7 +354,7 @@ pub fn tool_def() -> ToolSchema {
         r#type: "function".into(),
         function: serde_json::json!({
             "name": TOOL_NAME,
-            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 5），单任务失败自动重试（最多 3 次），全部结束后一次性返回各任务结果总览。可用 `agent` 字段选择子代理类型（见系统提示中的子代理类型清单，如 general/research 或自定义类型）。子代理对你的对话历史一无所知，它需要的全部背景都要写进 task；其返回结论是自述而非已核实的事实，涉及外部副作用（写远端/发布/上传）时须要求可验证句柄并由你自行核实。",
+            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 5），单任务失败自动重试（最多 3 次），一次调用最多 25 个子任务，全部结束后一次性返回各任务结果总览。可用 `agent` 字段选择子代理类型（见系统提示中的子代理类型清单，如 general/research 或自定义类型）。子代理对你的对话历史一无所知，它需要的全部背景都要写进 task；其返回结论是自述而非已核实的事实，涉及外部副作用（写远端/发布/上传）时须要求可验证句柄并由你自行核实。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -399,6 +399,13 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
     let arr = tasks.as_array().with_context(|| "参数 tasks 必须是数组")?;
     if arr.is_empty() {
         anyhow::bail!("参数 tasks 不能为空数组，至少提供 1 个子任务");
+    }
+    if arr.len() > MAX_TASKS {
+        anyhow::bail!(
+            "参数 tasks 一次最多 {MAX_TASKS} 个子任务（收到 {}）；请拆分批次派发，\
+             避免一次性创建过多子会话与子代理运行，耗尽资源",
+            arr.len()
+        );
     }
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
@@ -453,6 +460,12 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
 
 /// 子任务并发上限。
 pub const MAX_CONCURRENCY: usize = 5;
+/// 一次 `spawn_subagent` 调用允许派发的子任务数上限。
+///
+/// `execute` 会为**每个**子任务立即创建子会话、运行记录与 future（并发闸门只限制同时执行数，
+/// 不限制入队数）。若模型一次传入成百上千个子任务，会瞬间创建等量会话/DB 行/任务，
+/// 耗尽句柄与内存。上限取 25（远大于常规范畴，又防止失控），超出时明确报错并提示分批。
+pub const MAX_TASKS: usize = 25;
 /// 单个子任务最大尝试次数（含首次）。
 pub const MAX_ATTEMPTS: usize = 3;
 /// 退避表：第 attempt 次失败后、下次重试前的等待秒数（下标 attempt-1）。
@@ -885,16 +898,27 @@ pub async fn execute(
 /// 启动恢复：把上次进程中断遗留的 running 记录标记为 failed，避免僵尸记录。
 pub async fn recover_stale(state: SharedState) {
     let n = db_lock(&state.db).and_then(|conn| {
-        conn.execute(
+        let n = conn.execute(
             "UPDATE subagent_runs SET status='failed', error='进程重启中断', updated_at=?1 WHERE status='running'",
             rusqlite::params![now()],
-        )
-        .map_err(anyhow::Error::from)
+        )?;
+        // 同步终态化子代理子会话里遗留的活跃 run：它们与主任务 run 同表，但不会被
+        // recover_runs 恢复（list_recoverable_runs 已排除子代理子会话）。若不在此收尾，
+        // 会永久停留在 running，成为「僵尸任务」（占着 idx_runs_one_active 的活跃位）。
+        let orphan_runs = conn.execute(
+            "UPDATE runs SET status='interrupted', error='进程重启中断（子代理任务）', updated_at=?1, finished_at=?1
+             WHERE status IN ('pending','running')
+               AND session_id IN (SELECT session_id FROM subagent_runs WHERE session_id IS NOT NULL)",
+            rusqlite::params![now()],
+        )?;
+        Ok::<_, anyhow::Error>((n, orphan_runs))
     });
     match n {
-        Ok(0) => {}
-        Ok(n) => {
-            tracing::warn!("subagent 启动恢复：{n} 个 running 记录标记为 failed（进程重启中断）")
+        Ok((0, 0)) => {}
+        Ok((s, r)) => {
+            tracing::warn!(
+                "subagent 启动恢复：{s} 个 running 记录标记为 failed；{r} 个遗留子代理任务标记为 interrupted"
+            )
         }
         Err(e) => tracing::error!("subagent 启动恢复失败: {e:#}"),
     }
@@ -1026,6 +1050,20 @@ mod tests {
             &serde_json::json!({"tasks": [{"name": "n", "description": "d", "task": ""}]})
         )
         .is_err());
+
+        // 子任务数量上限：恰好 MAX_TASKS 通过，超过则报错（防止一次性建过多子会话/运行）
+        let mk = |n: usize| {
+            let arr: Vec<_> = (0..n)
+                .map(|i| serde_json::json!({"name": format!("n{i}"), "description": "d", "task": "t"}))
+                .collect();
+            serde_json::json!({ "tasks": arr })
+        };
+        assert_eq!(parse_args(&mk(MAX_TASKS)).unwrap().len(), MAX_TASKS);
+        let err = parse_args(&mk(MAX_TASKS + 1)).unwrap_err().to_string();
+        assert!(
+            err.contains("最多") && err.contains(&MAX_TASKS.to_string()),
+            "超限错误应说明上限: {err}"
+        );
     }
 
     #[test]
@@ -1168,6 +1206,7 @@ mod tests {
                 reqwest::Client::new(),
             )),
             http: reqwest::Client::new(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
         let parent = state
             .db

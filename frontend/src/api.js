@@ -111,18 +111,39 @@ export function subscribeRun(runId, onEvent, onEnd, options = {}) {
   es.onmessage = (ev) => {
     let event
     try { event = JSON.parse(ev.data) } catch { return }
-    chain = chain.then(() => onEvent(event))
-    if (event.type === 'done' || event.type === 'error' || event.type === 'cancelled') {
+    const terminal = event.type === 'done' || event.type === 'error' || event.type === 'cancelled'
+    // 即使渲染回调因单条异常事件抛错，终态也必须复位 busy；否则输入框会永久显示
+    // 「Agent 执行中」并保留停止按钮。把 onEnd 接到同一条 promise 链的 catch 之后，
+    // 同时确保它最多执行一次。
+    chain = chain
+      .then(() => onEvent(event))
+      .catch((error) => {
+        console.error('[coder] run event handling failed', error)
+      })
+    if (terminal) {
       ended = true
       es.close()
-      if (onEnd) chain = chain.then(() => onEnd())
+      if (onEnd) {
+        chain = chain.then(() => {
+          if (onEnd) {
+            const finish = onEnd
+            onEnd = null
+            finish()
+          }
+        })
+      }
     }
   }
   es.onerror = () => {
-    // 服务端已收尾（重放完且任务终态）：EventSource 进入 CLOSED，通知收尾防卡
+    // 服务端已收尾（重放完且任务终态）：EventSource 进入 CLOSED，通知收尾防卡。
+    // 终态事件路径已排队 onEnd；这里仅处理没有收到终态事件的异常收尾。
     if (es.readyState === EventSource.CLOSED && !ended) {
       ended = true
-      if (onEnd) onEnd()
+      if (onEnd) {
+        const finish = onEnd
+        onEnd = null
+        finish()
+      }
     }
   }
   return es

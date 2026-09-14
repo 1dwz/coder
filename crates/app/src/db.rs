@@ -617,11 +617,23 @@ impl Db {
     }
 
     /// 进程重启后需恢复的任务（pending/running）。
+    ///
+    /// **排除子代理子会话**：子代理子任务的 run 与主任务 run 同表，但重启后不能按主任务
+    /// 恢复——否则会以 `run_chat`（allow_subagents=true）重跑，突破「子代理不能再派生子代理」
+    /// 的限深 1 约束，且其产出无处回填（父任务的 tool 结果已由 heal_orphan_tool_calls 补插）。
+    /// 判据与 [`Db::list_sessions_with_runs`] 一致：会话被 `subagent_runs.session_id` 引用。
+    /// 这些 run 的终态化由 [`crate::subagent::recover_stale`] 负责。
     pub fn list_recoverable_runs(&self) -> anyhow::Result<Vec<Run>> {
         self.lock().and_then(|conn| {
+            let has_subagent_table = table_exists(&conn, "subagent_runs").unwrap_or(false);
+            let filter = if has_subagent_table {
+                "AND session_id NOT IN (SELECT session_id FROM subagent_runs WHERE session_id IS NOT NULL)"
+            } else {
+                ""
+            };
             let mut stmt = conn.prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM runs
-                         WHERE status IN ('pending','running') ORDER BY created_at"
+                         WHERE status IN ('pending','running') {filter} ORDER BY created_at"
             ))?;
             let rows = stmt.query_map([], row_to_run)?;
             Ok(rows.collect::<Result<_, _>>()?)
@@ -965,8 +977,9 @@ impl Db {
             tx.execute(&sql, params.as_slice())?;
         }
 
-        let start_id = shadowed_ids.first().copied();
-        let end_id = shadowed_ids.last().copied();
+        // 审计区间取 min/max，与调用方传入顺序无关（曾被假定已排序，乱序时会写出 start>end 的荒谬记录）
+        let start_id = shadowed_ids.iter().min().copied();
+        let end_id = shadowed_ids.iter().max().copied();
         tx.execute(
             "INSERT INTO compactions(session_id, summary_message_id, start_id, end_id, dropped_count, tokens_before, tokens_after, created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -1418,6 +1431,41 @@ mod tests {
         db.delete_session(&s.id).unwrap();
         assert!(db.list_compactions(&s.id).unwrap().is_empty());
         assert!(db.list_messages(&s.id).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 审计记录的区间端点必须取被取代 id 的 min/max，**与调用方传入顺序无关**
+    /// （旧实现取 first/last：乱序时会写出 start_id > end_id 的荒谬记录）。
+    #[test]
+    fn compaction_audit_range_is_order_independent() {
+        let dir = std::env::temp_dir().join("coder-test-compact-range");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        let mut ids = Vec::new();
+        for t in ["a", "b", "c"] {
+            ids.push(
+                db.insert_message(
+                    &s.id,
+                    NewMessage {
+                        role: "user",
+                        content: Some(t),
+                        ..NewMessage::default()
+                    },
+                )
+                .unwrap()
+                .id,
+            );
+        }
+        // 故意乱序传入（中间、最小、最大）
+        let shuffled = [ids[1], ids[0], ids[2]];
+        db.apply_compaction(&s.id, "cp", &shuffled, 3, 100, 10)
+            .unwrap();
+        let recs = db.list_compactions(&s.id).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].start_id, Some(ids[0]), "start 应取最小 id");
+        assert_eq!(recs[0].end_id, Some(ids[2]), "end 应取最大 id");
+        assert!(recs[0].start_id.unwrap() <= recs[0].end_id.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2148,7 +2196,10 @@ mod tests {
         let dir = std::env::temp_dir().join("coder-test-autovacuum");
         let _ = std::fs::remove_dir_all(&dir);
         let db = Db::open(&dir).unwrap();
-        assert_eq!(pragma_i64(&db.lock().unwrap(), "auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+        assert_eq!(
+            pragma_i64(&db.lock().unwrap(), "auto_vacuum"),
+            AUTO_VACUUM_INCREMENTAL
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2208,6 +2259,40 @@ mod tests {
         // 不排除：两个都在
         let all = db.list_sessions_with_runs(false).unwrap();
         assert_eq!(all.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 恢复护栏：子代理子会话的活跃 run **不得**被 list_recoverable_runs 返回。
+    ///
+    /// 否则进程重启后它会被 run_chat（allow_subagents=true）重跑，突破「子代理不能再派生
+    /// 子代理」的限深 1 约束，且产出无处回填。主会话的活跃 run 仍须正常返回。
+    #[test]
+    fn 恢复列表排除子代理子会话() {
+        let dir = std::env::temp_dir().join("coder-test-recover-exclude-sub");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let main = db.create_session(r"D:\tmp\demo").unwrap();
+        let sub = db.create_session(r"D:\tmp\demo").unwrap();
+        crate::subagent::ensure_schema(&db).unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO subagent_runs(id, parent_session_id, name, task, status, session_id, attempts, created_at, updated_at)
+                 VALUES('sa-y','P','调研','t','running',?1,1,'2020-01-01','2020-01-01')",
+                [&sub.id],
+            )
+            .unwrap();
+        // 两个会话各一条活跃 run
+        let main_run = db.create_run(&main.id, "主任务", None, None).unwrap();
+        let sub_run = db.create_run(&sub.id, "子任务", None, None).unwrap();
+
+        let rec = db.list_recoverable_runs().unwrap();
+        assert_eq!(rec.len(), 1, "只应恢复主会话任务: {rec:?}");
+        assert_eq!(rec[0].id, main_run.id);
+        assert!(
+            !rec.iter().any(|r| r.id == sub_run.id),
+            "子代理子会话的 run 不得进入恢复列表"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

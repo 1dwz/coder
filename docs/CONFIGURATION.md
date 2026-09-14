@@ -464,7 +464,7 @@ coder 支持两类外部工具来源，**互相独立**：
 
 插件需实现三端点 REST 契约（`GET /manifest` + `POST /tools/<tool>/invoke`），
 coder 每次请求主动经请求头发送 `X-Coder-Session-Id` / `X-Coder-Cwd` / `X-Coder-Var-<key>`。
-**完整契约见 [`docs/PLUGIN-API.md`](./PLUGIN-API.md)**。
+**完整契约见 [`docs/PLUGIN-API.md`](./PLUGIN-API.md)**。动态工具快照、MCP/插件生命周期与缓存边界见 [`docs/DESIGN-dynamic-mcp-plugin-lifecycle.md`](./DESIGN-dynamic-mcp-plugin-lifecycle.md)。
 
 ### 7.3 管理 API
 
@@ -473,7 +473,7 @@ coder 每次请求主动经请求头发送 `X-Coder-Session-Id` / `X-Coder-Cwd` 
 | `/api/mcp/servers` | GET | MCP server 列表与状态 |
 | `/api/mcp/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | MCP 重连 / 断开 / 启停（启停写回 mcp.json） |
 | `/api/plugins/servers` | GET | 插件列表与状态（只回 vars 键名，不回值） |
-| `/api/plugins/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | 插件重连 / 断开 / 启停（启停仅改运行时，不写回配置文件） |
+| `/api/plugins/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | 插件重连 / 断开 / 启停（启停写回 plugins.json） |
 
 前端入口：「⚙ 设置 → MCP 服务器 / 插件」分区。
 

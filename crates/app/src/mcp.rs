@@ -154,26 +154,35 @@ impl McpManager {
         let path = data_dir.join("mcp.json");
         let mut servers = Vec::new();
         if path.is_file() {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => match serde_json::from_str::<McpConfigFile>(&text) {
-                    Ok(cfg) => {
-                        for (name, config) in cfg.mcp_servers {
-                            // 保留全部 server（含 disabled，供设置页启用开关找回），连接阶段过滤 enabled
-                            tracing::info!(
-                                server = %name,
-                                lifecycle = config.lifecycle.as_deref().unwrap_or("eager"),
-                                enabled = config.enabled,
-                                "加载 MCP server 配置"
-                            );
-                            servers.push(McpServer {
-                                name,
-                                config,
-                                status: McpStatus::Idle,
-                            });
+            // 与 rules / identity / agents / skills 同一解码口径：mcp.json 可能被
+            // Windows 记事本以 UTF-16LE（“Unicode”）或 UTF-8+BOM 保存——`read_to_string`
+            // 对前者直接 Err、对后者把 BOM 留给 serde_json 导致解析失败，**整个 MCP 配置被
+            // 静默丢弃**（所有 server 凭空消失，只有一行日志）。统一走 decode_file_bytes。
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
+                    match serde_json::from_str::<McpConfigFile>(&text) {
+                        Ok(cfg) => {
+                            for (name, config) in cfg.mcp_servers {
+                                // 保留全部 server（含 disabled，供设置页启用开关找回），连接阶段过滤 enabled
+                                tracing::info!(
+                                    server = %name,
+                                    lifecycle = config.lifecycle.as_deref().unwrap_or("eager"),
+                                    enabled = config.enabled,
+                                    "加载 MCP server 配置"
+                                );
+                                servers.push(McpServer {
+                                    name,
+                                    config,
+                                    status: McpStatus::Idle,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            tracing::error!(path = %path.display(), "解析 mcp.json 失败: {e}")
                         }
                     }
-                    Err(e) => tracing::error!(path = %path.display(), "解析 mcp.json 失败: {e}"),
-                },
+                }
                 Err(e) => tracing::error!(path = %path.display(), "读取 mcp.json 失败: {e}"),
             }
         } else {
@@ -867,6 +876,48 @@ mod tests {
             gh.headers.get("Authorization").map(String::as_str),
             Some("Bearer x")
         );
+    }
+
+    /// BOM / UTF-16 编码的 `mcp.json` 必须能正常加载（回归护栏）。
+    ///
+    /// 旧实现用 `std::fs::read_to_string`：UTF-16LE（Windows 记事本「Unicode」）直接 Err、
+    /// UTF-8+BOM 则把 BOM 留给 serde_json 导致解析失败——两条路径都会让**整个 MCP 配置
+    /// 被静默丢弃**（所有 server 凭空消失，只留一行 error 日志，用户无从察觉）。
+    #[test]
+    fn bom与utf16编码的mcp配置可加载() {
+        let body = r#"{ "mcpServers": { "srv": { "command": "node", "args": ["a.js"] } } }"#;
+
+        // ① UTF-8 BOM
+        let dir = std::env::temp_dir().join(format!("coder-mcp-bom8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bom8 = vec![0xEF, 0xBB, 0xBF];
+        bom8.extend_from_slice(body.as_bytes());
+        std::fs::write(dir.join("mcp.json"), &bom8).unwrap();
+        let mgr = McpManager::load(&dir);
+        let n = mgr.servers.blocking_read().len();
+        assert_eq!(
+            n, 1,
+            "UTF-8 BOM 的 mcp.json 应被加载（旧实现解析失败→0 个 server）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // ② UTF-16LE（含 BOM）——read_to_string 会直接 Err
+        let dir16 = std::env::temp_dir().join(format!("coder-mcp-bom16-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir16);
+        std::fs::create_dir_all(&dir16).unwrap();
+        let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+        for u in body.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(dir16.join("mcp.json"), &utf16).unwrap();
+        let mgr16 = McpManager::load(&dir16);
+        assert_eq!(
+            mgr16.servers.blocking_read().len(),
+            1,
+            "UTF-16LE 的 mcp.json 应被加载"
+        );
+        let _ = std::fs::remove_dir_all(&dir16);
     }
 
     #[tokio::test]

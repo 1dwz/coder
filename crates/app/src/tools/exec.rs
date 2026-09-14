@@ -204,17 +204,61 @@ fn truncate_head_tail(content: &str) -> Option<Truncated> {
     })
 }
 
+/// 全量输出落盘目录（`%TEMP%\coder-shell-tool`）。
+pub fn spill_dir() -> PathBuf {
+    std::env::temp_dir().join("coder-shell-tool")
+}
+
 /// 全量输出落盘（临时目录），返回文件路径。
 fn spill(content: &str) -> Option<String> {
-    let dir = std::env::temp_dir().join("coder-shell-tool");
+    let dir = spill_dir();
     std::fs::create_dir_all(&dir).ok()?;
+    // 毫秒时间戳 + 进程内单调序号：同一毫秒内并发截断（如并发子代理）不会互相覆盖。
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_millis();
-    let path = dir.join(format!("out-{ms}.txt"));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("out-{ms}-{seq:04}.txt"));
     std::fs::write(&path, content).ok()?;
     Some(path.to_string_lossy().into_owned())
+}
+
+/// 清理落盘目录中**修改时间早于** `older_than` 前、且名为 `out-*.txt` 的历史文件，
+/// 返回删除数量。目录不存在或个别文件删除失败都只跳过（不阻塞启动）。
+///
+/// 落盘文件只为「回看某条命令的完整输出」服务，单轮任务生命周期内即用完；
+/// 不清理会让临时目录随运行时长无界增长（实测 7 天累积 23MB）。保留窗口取 24h，
+/// 远大于单轮任务时长，不会误删仍可能被 read_file 读取的新文件。
+pub fn cleanup_spill_dir(older_than: Duration) -> usize {
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(older_than) else {
+        return 0;
+    };
+    purge_spill_in(&spill_dir(), cutoff)
+}
+
+/// 删除 `dir` 中名为 `out-*.txt` 且 mtime 早于 `cutoff` 的普通文件，返回删除数量。
+/// 抽成纯函数便于测试（用可控的 `cutoff` 覆盖「过期/未过期」两侧边界）。
+fn purge_spill_in(dir: &std::path::Path, cutoff: std::time::SystemTime) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0; // 目录不存在 = 无落盘，正常情况
+    };
+    let mut removed = 0;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("out-") || !name.ends_with(".txt") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        // 取不到 mtime（文件系统不支持）时保守跳过，不猜删除。
+        let Ok(mtime) = meta.modified() else { continue };
+        if mtime < cutoff && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 // stdout/stderr/退出码/截断标记等并列输出维度；抽结构体不减少信息量。
@@ -565,6 +609,41 @@ mod tests {
             !all.contains('\u{FFFD}'),
             "非法字节不应转成 U+FFFD: {all:?}"
         );
+    }
+
+    /// 清理落盘目录：只删 `out-*.txt` 且 mtime 早于阈值的文件；新文件与非 out- 文件保留。
+    /// 用可控 cutoff 覆盖边界（不依赖写 mtime 的系统调用）。
+    #[test]
+    fn cleanup_spill_只删过期out文件() {
+        use std::time::{Duration, SystemTime};
+        let dir = std::env::temp_dir().join("coder-shell-tool-cleanup-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("out-1.txt"), "a").unwrap();
+        std::fs::write(dir.join("out-2.txt"), "b").unwrap();
+        std::fs::write(dir.join("keep.log"), "c").unwrap(); // 非 out-*.txt
+        std::fs::write(dir.join("out-3.bin"), "d").unwrap(); // 非 .txt
+
+        let now = SystemTime::now();
+        // cutoff 在过去 → 所有文件都「未过期」，一个都不删
+        assert_eq!(purge_spill_in(&dir, now - Duration::from_secs(3600)), 0);
+        // cutoff 在很远的将来 → 两个 out-*.txt 都「过期」被删，其余保留
+        assert_eq!(
+            purge_spill_in(&dir, now + Duration::from_secs(3600)),
+            2,
+            "应删除 2 个 out-*.txt"
+        );
+        assert!(!dir.join("out-1.txt").exists());
+        assert!(!dir.join("out-2.txt").exists());
+        assert!(dir.join("keep.log").exists(), "非 out 文件应保留");
+        assert!(dir.join("out-3.bin").exists(), "非 .txt 应保留");
+
+        // 目录不存在 → 0，不 panic
+        assert_eq!(
+            purge_spill_in(&dir.join("no-such-dir"), now + Duration::from_secs(3600)),
+            0
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

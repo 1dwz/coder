@@ -24,6 +24,7 @@ encoding_rs = "0.8"
 chardetng = "0.1"
 rmcp.workspace = true
 http.workspace = true
+get_if_addrs.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

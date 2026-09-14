@@ -233,7 +233,15 @@ ThreadingHTTPServer(("127.0.0.1", 1234), H).serve_forever()
 
 ---
 
-## 8. 故障排查
+## 8. 动态工具集合与缓存边界
+
+插件新增、删除、停用、重连或 manifest 中的工具描述/参数 schema 变化后，下一次 agent run 会使用新的 tools 快照；已经开始的 run 继续使用开始时的旧快照，以保证同一 run 内的工具定义稳定。工具集合没有变化时，coder 会复用最终工具 schema，避免重复构造。
+
+这不会把上游 LLM 的 KV/prefix cache 变成强制命中。工具 schema 仍属于请求的 `tools` 字段，工具集合变化可能使上游从变化位置重新建立前缀；system 和更早的公共前缀仍可能命中。偶尔动态增删工具通常只造成变更请求附近的命中损失。
+
+完整设计见 [`DESIGN-dynamic-mcp-plugin-lifecycle.md`](./DESIGN-dynamic-mcp-plugin-lifecycle.md)。
+
+## 9. 故障排查
 
 | 现象 | 排查方向 |
 | --- | --- |

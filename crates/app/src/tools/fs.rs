@@ -13,7 +13,7 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "read_file".into(),
-            description: "读取文本文件内容。自动检测并转换编码（UTF-8/UTF-16/UTF-32/GBK/Big5/Shift_JIS 等统一转为 UTF-8），并统一换行符为 LF。输出：内容为解码后的文本；encoding 为检测到的原始编码；bom 为 BOM 标记（如有）。".into(),
+            description: "读取文本文件内容。自动检测并转换编码（UTF-8/UTF-16/UTF-32/GBK/Big5/Shift_JIS 等统一转为 UTF-8），并统一换行符为 LF。输出：内容为解码后的文本；encoding 为检测到的原始编码；bom 为 BOM 标记（如有）。超大文件只返回前 256KB 并附截断说明，需要其它片段请用 run_command 定向读取。".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -36,7 +36,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_dir".into(),
-            description: "列出目录内容。输出：每行一个 JSON 对象，为 {\"name\":文件名,\"type\":\"dir\"|\"file\",\"size\":字节数}——目录 size 为 0，空文件 size 也为 0 但 type=file 可区分；\n\
+            description: "列出目录内容。输出：每行一个 JSON 对象，为 {\"name\":文件名,\"type\":\"dir\"|\"file\"|\"link\"|\"?\",\"size\":字节数}——目录 size 为 0，空文件 size 也为 0 但 type=file 可区分；符号链接/目录联接 type=link 并附 target（目标类型，悬空为 \"?\"）与目标 size；\n\
              空目录返回 (空目录)；路径省略时默认列出当前工作目录".into(),
             parameters: json!({
                 "type": "object",
@@ -46,6 +46,31 @@ pub fn defs() -> Vec<ToolDef> {
             }),
         },
     ]
+}
+
+/// `read_file` 单次返回的**正文上限**（字节，UTF-8 边界安全截断）。
+///
+/// 原本无上限：一次 `read_file` 可把数百 MB 的文件整段塞进工具结果 → 落库（DB 暴涨）
+/// 并进入后续每轮 LLM 请求（上下文被一条结果挤爆）。项目对其它注入路径都有同类上限
+/// （`@引用` 单文件 100KB / 规则单条 64KB / 技能正文 30KB），只读工具本身不该是例外。
+/// 超限时截断并明确告知——需要更多内容时用 `run_command`（grep/sed 定向取片段）
+/// 或 `edit_file` 做定点修改，而不是整文件读取。
+const MAX_READ_BYTES: usize = 256 * 1024;
+
+/// 按 UTF-8 字符边界截断，并给出「已截断」说明（含原始大小与后续取用建议）。
+fn truncate_read_text(text: String, full_len: usize) -> String {
+    if full_len <= MAX_READ_BYTES {
+        return text;
+    }
+    let mut end = MAX_READ_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n\n…（文件过大，已截断：仅返回前 {MAX_READ_BYTES} 字节，共 {full_len} 字节。\
+         需要其它片段请用 run_command（如 grep/sed）定向读取，或用 edit_file 定点修改。）",
+        &text[..end]
+    )
 }
 
 /// 路径解析：相对路径基于 cwd，绝对路径原样使用（无沙箱限制）。
@@ -159,7 +184,8 @@ pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteRe
                     full.display()
                 ));
             }
-            let mut resp = ExecuteResponse::ok(text);
+            let full_len = text.len();
+            let mut resp = ExecuteResponse::ok(truncate_read_text(text, full_len));
             resp.encoding = Some(enc);
             if !bom.is_empty() {
                 resp.bom = Some(bom);
@@ -183,7 +209,7 @@ pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse
             return ExecuteResponse::err(format!("创建目录失败: {e}"));
         }
     }
-    match tokio::fs::write(&full, content).await {
+    match crate::text::write_atomic_async(&full, content.as_bytes()).await {
         Ok(_) => ExecuteResponse::ok(format!(
             "已写入 {}（{} 字节）",
             full.display(),
@@ -191,6 +217,36 @@ pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse
         )),
         Err(e) => ExecuteResponse::err(format!("写入失败: {e}")),
     }
+}
+
+/// 把一个目录项渲染成 `{name,type,size}` 的 JSON 对象（每行一个）。
+///
+/// 用 `symlink_metadata`（不跟随链接）先识别符号链接/目录联接（junction）：Windows 上两者
+/// 的 `file_type().is_symlink()` 均为 true。若不识别，链接会被 `metadata`（跟随）解析成目标类型，
+/// 目录联接被报成 `file`、悬空链接被报成 `file` 0 字节——与实际不符。链接统一标 `type:"link"`，
+/// 并在能解析目标时额外给出 `target`（目标类型）与 `size`；悬空链接 `target:"?"`。
+async fn entry_line(entry: &tokio::fs::DirEntry) -> serde_json::Value {
+    let name = entry.file_name().to_string_lossy().to_string();
+    // `symlink_metadata` 不跟随链接；`follow_metadata` 跟随（用于解析链接目标）。
+    let path = entry.path();
+    let is_link = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m.file_type().is_symlink(),
+        Err(_) => false,
+    };
+    if is_link {
+        let (target, size) = match std::fs::metadata(&path) {
+            Ok(m) if m.is_dir() => ("dir", 0),
+            Ok(m) => ("file", m.len()),
+            Err(_) => ("?", 0), // 悬空链接：目标不存在
+        };
+        return json!({ "name": name, "type": "link", "target": target, "size": size });
+    }
+    let (kind, size) = match entry.metadata().await {
+        Ok(m) if m.is_dir() => ("dir".to_string(), 0),
+        Ok(m) => ("file".to_string(), m.len()),
+        Err(_) => ("?".to_string(), 0),
+    };
+    json!({ "name": name, "type": kind, "size": size })
 }
 
 pub async fn list_dir(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
@@ -202,18 +258,7 @@ pub async fn list_dir(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
     };
     let mut lines = Vec::new();
     while let Ok(Some(entry)) = rd.next_entry().await {
-        let meta = entry.metadata().await;
-        let (kind, size) = match meta {
-            Ok(m) if m.is_dir() => ("dir".to_string(), 0),
-            Ok(m) => ("file".to_string(), m.len()),
-            Err(_) => ("?".to_string(), 0),
-        };
-        // 每行一个 JSON 对象：name/type/size 结构化输出，特殊字符（tab/换行）不再破坏列对齐
-        lines.push(serde_json::json!({
-            "name": entry.file_name().to_string_lossy(),
-            "type": kind,
-            "size": size,
-        }));
+        lines.push(entry_line(&entry).await);
     }
     lines.sort_by(|a, b| {
         let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -258,6 +303,49 @@ mod tests {
             resolve_path(base, "/etc/hosts"),
             PathBuf::from("D:/etc/hosts")
         );
+    }
+
+    /// 回归：目录联接（junction）/符号链接必须标为 `type:"link"` 并给出目标类型，
+    /// 不得被 `metadata`（跟随）解析成 file/dir 而误报（Windows 上 junction 曾被报成 file 0 字节）。
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn list_dir_识别链接与联接() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/t.txt"), "abc").unwrap();
+        // 建链接需要权限（开发者模式/管理员）；失败则跳过本测试，避免环境相关假失败。
+        let j = dir.join("jdir");
+        if std::os::windows::fs::symlink_dir(dir.join("real"), &j).is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let f = dir.join("flink.txt");
+        std::os::windows::fs::symlink_file(dir.join("real/t.txt"), &f).unwrap();
+        let broken = dir.join("broken.txt");
+        std::os::windows::fs::symlink_file(dir.join("nope.txt"), &broken).unwrap();
+
+        let r = list_dir(&dir, &json!({})).await;
+        assert!(r.ok);
+        let text = r.output.unwrap();
+        let find = |n: &str| -> serde_json::Value {
+            serde_json::from_str(
+                text.lines()
+                    .find(|l| l.contains(&format!("\"{n}\"")))
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(find("jdir")["type"], json!("link"), "目录联接应标为 link");
+        assert_eq!(find("jdir")["target"], json!("dir"), "联接目标应为目录");
+        assert_eq!(find("flink.txt")["type"], json!("link"));
+        assert_eq!(find("flink.txt")["target"], json!("file"));
+        assert_eq!(find("flink.txt")["size"], json!(3), "应给出目标文件大小");
+        assert_eq!(find("broken.txt")["type"], json!("link"));
+        assert_eq!(find("broken.txt")["target"], json!("?"), "悬空链接目标为 ?");
+        // 普通目录/文件不受影响
+        assert_eq!(find("real")["type"], json!("dir"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -376,6 +464,47 @@ mod tests {
             .decode(&r.images[0].data)
             .unwrap();
         assert_eq!(decoded, PNG_1X1, "base64 解码应还原原始图片字节");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：超大文件读取必须截断并明确说明——无上限时一次 read_file 会把整个
+    /// 大文件塞进工具结果（落库 + 进入每轮 LLM 请求），挤爆 DB 与上下文。
+    /// 同时守护：截断发生在 **UTF-8 字符边界**（不得切出 U+FFFD）。
+    #[tokio::test]
+    async fn read_large_file_truncated() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 中文每字 3 字节；构造远超上限的内容，且总字节数大概率不是 3 的整数倍
+        let content = "测".repeat(MAX_READ_BYTES / 3 + 5000);
+        std::fs::write(dir.join("big.md"), &content).unwrap();
+        let total = std::fs::metadata(dir.join("big.md")).unwrap().len() as usize;
+        assert!(total > MAX_READ_BYTES);
+
+        let ctx = ToolContext::new(&dir, false);
+        let r = read_file(&ctx, &json!({"path": "big.md"})).await;
+        assert!(r.ok, "大文件应返回 ok（带截断说明）: {:?}", r.error);
+        let text = r.output.unwrap();
+        assert!(
+            text.contains("已截断") && text.contains(&total.to_string()),
+            "应说明已截断并给出原始大小: {}",
+            &text[text.len().saturating_sub(200)..]
+        );
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "截断不得切出替换字符（必须在 UTF-8 边界处）"
+        );
+        // 正文部分不超过上限（说明文字另计）
+        let body = text.split("\n\n…（文件过大").next().unwrap();
+        assert!(body.len() <= MAX_READ_BYTES, "正文不应超过上限");
+        assert!(content.starts_with(body), "截断应是原文前缀");
+
+        // 未超限的文件必须完整返回（确认非误伤）
+        std::fs::write(dir.join("small.md"), "小文件").unwrap();
+        let r2 = read_file(&ctx, &json!({"path": "small.md"})).await;
+        assert_eq!(r2.output.as_deref(), Some("小文件"));
+        assert!(!r2.output.unwrap().contains("已截断"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

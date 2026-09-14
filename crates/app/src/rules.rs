@@ -172,7 +172,7 @@ pub struct MemoryItem {
 /// 只列清单不注入正文：内容可能很大（facts.md 达 ~100KB），模型按需用 `read_file`
 /// 读取相关条目即可——与 `.qoder/memory/MEMORY.md` 的「索引 + 单条事实文件」同构。
 pub fn collect_memory_index(cwd: &str) -> Vec<MemoryItem> {
-    let dir = std::path::Path::new(cwd).join(MEMORY_DIR);
+    let dir = Path::new(cwd).join(MEMORY_DIR);
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Vec::new(); // 目录不存在 = 无记忆，正常情况
     };

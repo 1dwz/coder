@@ -32,6 +32,34 @@ pub fn is_default_title(title: &str, cwd: &str) -> bool {
     title == base
 }
 
+/// 去掉开头的一个 Markdown 前缀标记：`#`/`##`/… + 空格、或列表符号 `- `/`* `/`+ `。
+///
+/// 仅当**标记之后紧跟空格**时才剥离——`-c`、`--help`、`-1` 这类是标题正文的一部分，
+/// 不是 Markdown 标记，必须原样保留（旧实现用字符类 `trim_start_matches` 会把开头的
+/// `#`/`*`/`-` 一路吃光，截坏合法标题）。
+fn strip_md_prefix(t: &str) -> &str {
+    if t.starts_with('#') {
+        // `#`..`######` + 空格 → 剥离；整行只有 `#` → 空标题；`#foo` → 原样保留。
+        let rest = t.trim_start_matches('#');
+        return match rest.strip_prefix(' ') {
+            Some(after) => after,
+            None if rest.is_empty() => "",
+            None => t,
+        };
+    }
+    for marker in ['-', '*', '+'] {
+        if let Some(rest) = t.strip_prefix(marker) {
+            if let Some(after) = rest.strip_prefix(' ') {
+                return after;
+            }
+            if rest.is_empty() {
+                return ""; // 整行只有一个列表符号：空标题
+            }
+        }
+    }
+    t
+}
+
 /// 清理模型返回的标题文本：
 /// - 取第一行（模型偶尔会多输出一行解释）；
 /// - 去掉包裹的引号（中/英文）、末尾句号；
@@ -61,8 +89,10 @@ pub fn clean_title(raw: &str) -> String {
             break;
         }
     }
-    // 去掉常见 Markdown 标题前缀与末尾标点
-    t = t.trim_start_matches(['#', '*', '-', ' ']).trim();
+    // 去掉 **一个** Markdown 标题/列表前缀（`# `、`## `、`- `、`* `、`+ `），而不是把开头
+    // 的 `#`/`*`/`-` 字符一路扫掉：后者会吃掉有意义的标题首字符，如 `-c 参数说明` → `c 参数说明`、
+    // `--help 用法` → `help 用法`、`-1 到 1` → `1 到 1`（模型输出的合法标题被截坏）。
+    t = strip_md_prefix(t).trim();
     t = t.trim_end_matches(['。', '.', '！', '!', '？', '?', ':', '：', '、', ' ']);
     // 折叠内部空白为单空格
     let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -171,6 +201,30 @@ mod tests {
         let t = clean_title(long);
         assert_eq!(t.chars().count(), TITLE_MAX_CHARS);
         assert!(long.starts_with(&t));
+    }
+
+    /// 回归护栏：只剥离**一个** Markdown 前缀，且必须「标记 + 空格」才算标记。
+    /// 旧实现用 `trim_start_matches(['#','*','-',' '])` 会把开头的 `-`/`#`/`*` 一路吃光，
+    /// 截坏合法标题（`-c 参数说明` → `c 参数说明`、`--help 用法` → `help 用法`）。
+    #[test]
+    fn 清理_只剥一个markdown前缀() {
+        // 正常前缀：剥离
+        assert_eq!(clean_title("# 加个功能"), "加个功能");
+        assert_eq!(clean_title("## 二级标题"), "二级标题");
+        assert_eq!(clean_title("- 列表项"), "列表项");
+        assert_eq!(clean_title("* 星号项"), "星号项");
+        assert_eq!(clean_title("+ 加号项"), "加号项");
+        // 非标记：`-c`、`--help`、`-1` 是正文，必须保留（旧实现会吃掉前导 `-`）
+        assert_eq!(clean_title("-c 参数说明"), "-c 参数说明");
+        assert_eq!(clean_title("--help 用法"), "--help 用法");
+        assert_eq!(clean_title("-1 到 1 的区间"), "-1 到 1 的区间");
+        assert_eq!(clean_title("#tag 含义"), "#tag 含义", "无空格不算 MD 前缀");
+        // 双重前缀只剥一层（保留剩余内容原样，不再继续吃）
+        assert_eq!(clean_title("- - 双层"), "- 双层");
+        // 裸标记 → 空标题（后续截断/trim 得空串）
+        assert_eq!(clean_title("#"), "");
+        assert_eq!(clean_title("-"), "");
+        assert_eq!(clean_title("*"), "");
     }
 
     #[test]

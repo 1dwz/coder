@@ -40,6 +40,8 @@ body {
   width: 258px; min-width: 258px; display: flex; flex-direction: column;
   background: var(--panel); border-right: 1px solid var(--border); padding: 14px 10px 10px;
 }
+/* 桌面端收起侧栏 = 隐藏（移动端抽屉不适用此规则，@media 内显式 display:flex 覆盖） */
+.sidebar:not(.open) { display: none; }
 .brand {
   display: flex; align-items: center; gap: 9px; font-size: 15px; font-weight: 650;
   letter-spacing: .3px; padding: 2px 6px 2px 4px;
@@ -56,8 +58,9 @@ body {
 }
 .brand-collapse:hover { background: var(--panel-2); color: var(--text); border-color: var(--border); }
 /* 收起状态：主区左上角浮动按钮（展开侧栏） */
+/* 位置下移：避开聊天顶栏（.chat-head，高约 50px）左侧的「工作目录」标签，避免遮挡文字 */
 .sidebar-show {
-  position: absolute; top: 10px; left: 10px; z-index: 6;
+  position: absolute; top: 58px; left: 10px; z-index: 6;
   width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; cursor: pointer;
   background: var(--panel-2); border: 1px solid var(--border); color: var(--text-dim);
   transition: .15s;
@@ -857,6 +860,23 @@ button.pk-foot:hover { color: var(--accent); }
   border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; font: inherit; outline: none;
 }
 .settings-form input:focus, .settings-form textarea:focus { border-color: var(--accent); }
+/* 局域网访问开关卡片（通用分区） */
+.lan-card {
+  margin-top: 16px; padding: 13px 14px; border: 1px solid var(--border);
+  border-radius: 12px; background: var(--panel-2);
+}
+.lan-toggle { display: flex !important; align-items: flex-start !important; gap: 10px; margin: 0 !important; cursor: pointer; }
+.lan-toggle input { width: auto; margin-top: 3px; accent-color: var(--accent); }
+.lan-toggle b { display: block; color: var(--text); font-size: 13px; font-weight: 600; }
+.lan-toggle small { display: block; color: var(--text-faint); font-size: 12px; line-height: 1.5; margin-top: 2px; }
+.lan-url { margin-top: 10px !important; color: var(--text-dim); }
+.lan-url code {
+  display: inline-block; margin: 2px 4px 0 0; padding: 1px 7px; border-radius: 6px; word-break: break-all;
+  background: rgba(79, 140, 255, .15); border: 1px solid rgba(79, 140, 255, .35);
+  font: 12px/1.7 Consolas, "Cascadia Mono", monospace; color: #b9caff;
+}
+.lan-warn { margin-top: 8px !important; color: var(--text-faint); line-height: 1.6; }
+.lan-warn strong { color: var(--err); }
 .settings-foot {
   display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px;
   border-top: 1px solid var(--border); background: var(--panel-2); flex: none;
@@ -979,3 +999,130 @@ button.pk-foot:hover { color: var(--accent); }
 .plugin-legacy-tip { padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--text-dim); font-size: 11px; line-height: 1.5; }
 .plugin-editor-foot { display: flex; align-items: center; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
 @media (max-width: 680px) { .plugin-basic-grid { grid-template-columns: 1fr; } .plugin-var-row, .plugin-vars-list .plugin-var-row { grid-template-columns: 1fr; } .plugin-vars-head, .plugin-editor-foot { align-items: flex-start; flex-wrap: wrap; } .plugin-save-hint { width: 100%; } }
+
+/* ============================================================
+   移动端优化（≤700px）：抽屉式侧栏 + 单栏设置 + 触摸友好
+   ============================================================ */
+@media (max-width: 700px) {
+  /* --- 抽屉式侧栏：默认隐藏，滑入覆盖层 --- */
+  .layout { position: relative; }
+  .sidebar {
+    position: fixed; top: 0; left: 0; bottom: 0; z-index: 60;
+    width: min(82vw, 300px); min-width: 0;
+    display: flex;   /* 覆盖 .sidebar:not(.open){display:none}：抽屉无 .open 也要占位做滑出动画 */
+    transform: translateX(-100%); transition: transform .22s ease;
+    box-shadow: var(--shadow);
+  }
+  .sidebar.open { transform: translateX(0); }
+  /* 抽屉遮罩：侧栏展开时铺满其余区域，点击关闭 */
+  .sidebar-mask {
+    position: fixed; inset: 0; z-index: 55; background: rgba(0, 0, 0, .5);
+    display: block;
+  }
+  /* 品牌行放回展开态：移动端抽屉需要可见的名称与收起按钮 */
+  .brand { justify-content: flex-start; padding: 2px 6px 2px 4px; }
+  .brand-name { display: inline; }
+  .brand-collapse { display: grid; }
+  /* 移动端抽屉内恢复完整文案（旧 560px 断点把文字全藏了） */
+  .side-action { justify-content: flex-start; padding: 10px 10px; }
+  .side-action .sa-label { display: inline; }
+  .side-search { display: flex; }
+  .footer-btn { justify-content: flex-start; padding: 9px 10px; }
+  .footer-btn .fb-label, .footer-btn .badge { display: inline; }
+  .ws-row { justify-content: flex-start; padding: 7px 10px; }
+  .ws-row .chev, .ws-plus { display: inline-flex; }
+  .session { justify-content: flex-start; padding: 9px 10px; }
+  .s-actions { display: inline-flex; opacity: 0; }
+  .session:hover .s-actions { opacity: 1; }
+  .session.active .s-actions { opacity: 1; }
+  .ws-name, .s-title { display: block; }
+  .side-head-title, .side-head .badge { display: inline; }
+
+  /* --- 悬浮打开侧栏按钮（替代被旧规则隐藏的 sidebar-show）--- */
+  /* 位置下移：避开聊天顶栏（.chat-head）左侧的工作目录 chip，避免遮挡 */
+  .sidebar-show {
+    display: grid; top: 52px; left: 8px; width: 34px; height: 34px;
+    z-index: 10; border-radius: 10px; box-shadow: var(--shadow);
+  }
+
+  /* --- iOS 刘海屏安全区避让（输入区/弹窗底部） --- */
+  .composer-wrap { padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
+  .modal.settings { padding-bottom: env(safe-area-inset-bottom); }
+  .settings-foot { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+  .sidebar { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+
+  /* --- 主区内容：压缩留白，充分利用屏宽 --- */
+  .chat-head { padding: 10px 12px; gap: 7px; font-size: 12px; }
+  .chat-head > span:first-child { display: none; }   /* “工作目录”标签省空间 */
+  .chip { max-width: 100%; flex: 1; min-width: 0; }
+  .tokens-chip { gap: 6px; padding: 3px 8px; font-size: 10.5px; }
+  .tokens-chip .tk { gap: 2px; }
+  .messages { padding: 12px 0 8px; }
+  .messages-inner { padding-inline: 10px; gap: 3px; }
+  .msg-user .bubble { max-width: 92%; padding: 9px 12px; font-size: 14px; }
+  .bubble-images { max-width: 92%; }
+  .assistant-body { font-size: 14px; }
+  .composer-wrap { padding: 8px 10px 14px; }
+  .composer { padding: 10px 10px 8px; border-radius: 14px; }
+  .composer textarea { font-size: 15px; min-height: 44px; }  /* 移动端字号 ≥15px 防 iOS 聚焦缩放 */
+  .composer-bar { gap: 8px; }
+  .bar-hint { display: none; }
+  .picker-btn { max-width: 150px; padding: 5px 9px; }
+  .picker-pop { min-width: 240px; max-width: 84vw; }
+
+  /* --- 工具/消息卡：行高与字号微调，触摸目标放大 --- */
+  .tool-row { padding: 9px 11px; }
+  .tool-row .meta { max-width: 34%; }
+  .ctx-notice-body, .summary-body { padding-left: 14px; }
+  .reasoning-body { max-height: 40vh; }
+  .result-preview { max-height: 150px; }
+  .code-block pre { padding: 10px; font-size: 12px; }
+  .error-bar { padding: 10px 14px; font-size: 12.5px; }
+
+  /* --- 弹窗：接近全屏，触控舒适 --- */
+  .modal { width: 96vw; max-width: 96vw; max-height: 90vh; padding: 16px; border-radius: 14px; }
+  .modal.settings { width: 100vw; max-width: 100vw; height: 100vh; max-height: 100vh; border-radius: 0; }
+  .settings-top { padding: 14px 14px; }
+  .settings-body { flex-direction: column; }
+  /* 设置页导航：顶部横向滚动标签条（替代窄图标列） */
+  .settings-nav {
+    width: 100%; min-width: 0; flex-direction: row; overflow-x: auto;
+    padding: 8px 10px; gap: 6px; border-right: none; border-bottom: 1px solid var(--border);
+    -webkit-overflow-scrolling: touch;
+  }
+  .settings-nav-item { flex: none; justify-content: flex-start; padding: 8px 12px; }
+  .settings-nav-item .sni-label { display: inline; }
+  .settings-nav-item .badge { display: inline; }
+  .settings-panel { padding: 14px 14px 24px; }
+  .settings-foot { padding: 12px 14px; }
+  .mcp-card { padding: 10px 11px; }
+  .mcp-actions { flex-wrap: wrap; }
+  .mcp-name { max-width: 100%; }
+  .mcp-meta { flex-basis: 100%; order: 3; margin-top: 2px; }
+
+  /* --- 目录选择器：盘符条可横向滚动 --- */
+  .dp-quick { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .dp-chip { flex: none; }
+  .dp-bookmarks { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .dp-bm { flex: none; }
+  .dp-pathbar { flex-wrap: wrap; }
+  .dp-pathbar .btn { flex: none; }
+
+  /* --- 插件编辑器：单栏堆叠 --- */
+  .plugin-basic-grid { grid-template-columns: 1fr; }
+  .plugin-var-row, .plugin-vars-list .plugin-var-row { grid-template-columns: 1fr; }
+  .plugin-vars-head, .plugin-editor-foot { align-items: flex-start; flex-wrap: wrap; }
+  .plugin-save-hint { width: 100%; }
+
+  /* --- 空状态 --- */
+  .empty.big h2 { font-size: 18px; }
+  .empty.big p { font-size: 13px; padding: 0 12px; }
+}
+
+/* 桌面窄屏（701–1000px）：侧栏保持传统，主区加宽 */
+@media (min-width: 701px) and (max-width: 1000px) {
+  .sidebar { width: 220px; min-width: 220px; }
+  .chat-head { padding-inline: 16px; }
+  .composer-wrap { padding-inline: 16px; }
+  .messages-inner { padding-inline: 16px; }
+}

@@ -204,8 +204,14 @@ pub fn check_interactive(command: &str) -> Option<String> {
         return None;
     }
     let lower = t.to_lowercase();
-    // 显式非交互口令形态：--passphrase / -pass pass:xxx / -pass file: / -pass env: / -pass stdin / --batch / --no-tty
+    // 显式非交互口令形态：--passphrase / -pass pass:xxx / -pass file: / -pass env: / -pass stdin
+    // / -passin（openssl 的现代写法）/ --batch / --no-tty
+    //
+    // `-pass ` 带尾空格只覆盖「`-pass` 作为独立参数」；openssl 推荐的 `-passin pass:xxx`
+    // 形如 `-passin`，其 `-pass` 后紧跟 `i` 而非空格，故必须显式识别，否则这条**完全非交互**
+    // 的调用会被误判为「需要交互输入口令」而拦截。
     let passphrase_ok = lower.contains("--passphrase")
+        || lower.contains("-passin")
         || lower.contains("-pass ")
         || lower.contains("--batch")
         || lower.contains("--no-tty");
@@ -263,17 +269,48 @@ pub fn check_interactive(command: &str) -> Option<String> {
     None
 }
 
+/// 把命令串归一化成便于子串匹配的形式：小写、去掉引号（`"`/`'`/反引号）、
+/// 把连续空白折叠为**单个空格**。
+///
+/// 目的：让「加不加引号」「用几个空格」这类等价写法落到同一个探针串上。此前
+/// `-name python` 只匹配无引号模板，`Stop-Process -Name 'python'`（单引号）、
+/// `Get-Process -Name "node" | Stop-Process`（`-Name` 与进程名之间夹引号）、
+/// `Stop-Process  -Name   python`（多空格）、`taskkill /IM 'python.exe'` 都能整体绕过拦截
+/// ——同一危险操作的等价写法，拦截必须一致。
+///
+/// 去引号对这批模板是安全的：受保护名是纯字母词（python/node），不会与相邻词意外粘连成
+/// 新词；归一化只可能让**更多**等价写法落入既有模板，不会引入跨词误判。
+fn kill_probe(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for ch in s.chars() {
+        if ch == '"' || ch == '\'' || ch == '`' {
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.extend(ch.to_lowercase());
+    }
+    out
+}
+
 /// 按进程名杀 python/node 是危险的（同名进程全部误杀），拦截并引导端口终止。
 pub fn check_blocked_kill(command: &str) -> Option<String> {
     let t = command.trim();
-    let lower = t.to_lowercase();
+    // 归一化探针：小写 + 去引号 + 折叠空白，使等价写法共享同一匹配模板。
+    let lower = kill_probe(t);
     let protected: &[(&str, &str)] = &[("python", "python.exe"), ("node", "node.exe")];
 
     let mut target: Option<String> = None;
     if lower.contains("taskkill") {
         for (stem, full) in protected {
             if lower.contains(&format!("/im {stem}"))
-                || lower.contains(&format!("/im \"{stem}"))
                 || lower.contains(&format!("imagename eq {stem}"))
                 || lower.contains(&format!("/im {full}"))
             {
@@ -283,9 +320,32 @@ pub fn check_blocked_kill(command: &str) -> Option<String> {
     }
     if target.is_none() && (lower.contains("stop-process") || lower.contains("spps")) {
         for (stem, full) in protected {
-            if lower.contains(&format!("-name {stem}"))
-                || lower.contains(&format!("-name \"{stem}"))
-                || lower.contains(&format!("-name {stem}*"))
+            if lower.contains(&format!("-name {stem}")) || lower.contains(&format!("-name {stem}*"))
+            {
+                target = Some(full.to_string());
+            }
+        }
+    }
+    // 管道形式：`Get-Process <名> | Stop-Process`（最常见的惯用写法，且不带 -Name）。
+    // 只在管道两侧同现「取进程 + 终止」且取的是受保护名时拦截，避免误伤无关管道。
+    if target.is_none() && (lower.contains("stop-process") || lower.contains("spps")) {
+        for (stem, full) in protected {
+            // 形如 get-process python / get-process -name python / gps python（引号已归一化）
+            let fetches = lower.contains(&format!("get-process {stem}"))
+                || lower.contains(&format!("get-process -name {stem}"))
+                || lower.contains(&format!("gps {stem}"));
+            if fetches {
+                target = Some(full.to_string());
+            }
+        }
+    }
+    // wmic 按进程名删除：`wmic process where name='python.exe' delete`（归一化后即 name=python.exe）
+    if target.is_none() && lower.contains("wmic") && lower.contains("delete") {
+        for (stem, full) in protected {
+            if lower.contains(&format!("name={full}"))
+                || lower.contains(&format!("name='{full}'"))
+                || lower.contains(&format!("name=\"{full}\""))
+                || lower.contains(&format!("name='{stem}.exe'"))
             {
                 target = Some(full.to_string());
             }
@@ -452,6 +512,33 @@ mod tests {
         assert_eq!(check_interactive("gpg --batch --decrypt file.gpg"), None);
     }
 
+    /// 回归护栏：openssl 推荐的**非交互**口令写法 `-passin pass:xxx`
+    /// （以及 `-passin env:/file:/stdin:`）必须放行。
+    ///
+    /// 旧实现只识别 `"-pass "`（`pass` 后跟空格）：`-passin` 的 `pass` 后紧跟 `i`，
+    /// 匹配不上 → 这条**完全不需要交互**的解密调用被误拦，用户只能改脚本绕开该工具。
+    #[test]
+    fn openssl_passin_非交互口令放行() {
+        assert_eq!(
+            check_interactive("openssl enc -d -aes-256-cbc -in a.enc -out a -passin pass:secret"),
+            None,
+            "-passin pass:xxx 是非交互写法，不应拦截"
+        );
+        assert_eq!(
+            check_interactive("openssl enc -d -in a.enc -out a -passin env:MY_PASS"),
+            None
+        );
+        assert_eq!(
+            check_interactive("openssl enc -in a -out b -passin file:key.txt"),
+            None
+        );
+        // 未给任何非交互口令标记时仍拦截（保持原防护强度）
+        assert!(check_interactive("openssl enc -in a -out b").is_some());
+        assert!(check_interactive("gpg -d secret.gpg").is_some());
+        // 语句首不是 openssl/gpg 时不套用该规则
+        assert_eq!(check_interactive("cat notes.txt -passin pass:x"), None);
+    }
+
     #[test]
     fn 注释与普通命令放行() {
         assert_eq!(check_interactive("# 文档示例：ssh 用法见下"), None);
@@ -499,5 +586,89 @@ mod tests {
         // 空 stderr 不提示
         assert_eq!(detect_interactive_error("", false), None);
         assert_eq!(detect_interactive_error("   \n", false), None);
+    }
+
+    /// 按进程名终止的后台任务防护：除 taskkill/Stop-Process -Name 外，惯用的**管道形式**
+    /// `Get-Process <名> | Stop-Process` 与 wmic 删除也必须拦截（此前后者全部绕过）。
+    #[test]
+    fn 阻断的按名杀进程_含管道与wmic形式() {
+        // 管道形式（最常见、且不带 -Name，此前绕过）
+        assert!(check_blocked_kill("Get-Process python | Stop-Process").is_some());
+        assert!(check_blocked_kill("Get-Process -Name python | Stop-Process -Force").is_some());
+        assert!(check_blocked_kill("gps node | Stop-Process").is_some());
+        assert!(check_blocked_kill("get-process \"python\" | spps").is_some());
+        // wmic 删除
+        assert!(
+            check_blocked_kill("wmic process where \"name='python.exe'\" delete").is_some(),
+            "wmic 按名删除应拦截"
+        );
+        // 既有形式仍拦截
+        assert!(check_blocked_kill("taskkill /F /IM python.exe").is_some());
+        assert!(check_blocked_kill("Stop-Process -Name node").is_some());
+
+        // 假阳性护栏：与受保护进程无关的管道/查询不拦截
+        assert_eq!(
+            check_blocked_kill("Get-Process chrome | Stop-Process"),
+            None,
+            "非受保护进程不应拦截"
+        );
+        assert_eq!(
+            check_blocked_kill("Get-Process python"),
+            None,
+            "只查询不终止"
+        );
+        assert_eq!(
+            check_blocked_kill("Get-Process | Where-Object CPU -gt 50"),
+            None
+        );
+        assert_eq!(
+            check_blocked_kill("taskkill /F /PID 1234"),
+            None,
+            "按 PID 精准终止应放行"
+        );
+        assert_eq!(
+            check_blocked_kill("wmic process where \"name='chrome.exe'\" delete"),
+            None
+        );
+    }
+
+    /// 等价写法必须同样拦截：引号（单/双/反引号）+ 多余空白不得成为绕过口子。
+    /// 此前这些形式全部漏网——同一危险操作的写法差异不该改变判定结果。
+    #[test]
+    fn 阻断的按名杀进程_引号与空白等价写法不绕过() {
+        // 单引号
+        assert!(check_blocked_kill("Stop-Process -Name 'python'").is_some());
+        assert!(check_blocked_kill("taskkill /IM 'python.exe'").is_some());
+        assert!(check_blocked_kill("Get-Process 'node' | Stop-Process").is_some());
+        // -Name 与进程名之间夹引号
+        assert!(check_blocked_kill("Get-Process -Name \"node\" | Stop-Process").is_some());
+        assert!(check_blocked_kill("Get-Process -Name \"python\" | Stop-Process -Force").is_some());
+        // 多余空白 + 大小写混合 + 反引号
+        assert!(check_blocked_kill("Stop-Process   -Name    python").is_some());
+        assert!(check_blocked_kill("STOP-PROCESS -NAME NODE").is_some());
+        assert!(check_blocked_kill("gps `python` | Stop-Process").is_some());
+        // wmic 双引号 / 无引号变体
+        assert!(
+            check_blocked_kill("wmic process where name=\"python.exe\" delete").is_some(),
+            "wmic 双引号变体应拦截"
+        );
+        assert!(check_blocked_kill("Stop-Process -Name python*").is_some());
+
+        // 归一化不得制造跨词误判：非受保护名/仅查询仍放行
+        assert_eq!(check_blocked_kill("Stop-Process -Name 'chrome'"), None);
+        assert_eq!(
+            check_blocked_kill("Get-Process -Name 'chrome' | Stop-Process"),
+            None
+        );
+        assert_eq!(
+            check_blocked_kill("Get-Process python | Select-Object Id"),
+            None
+        );
+        assert_eq!(check_blocked_kill("taskkill /F /PID 4321"), None);
+        assert_eq!(
+            check_blocked_kill("wmic process where name='nodejs.exe' delete"),
+            None,
+            "仅前缀相近的其它进程名不应误伤"
+        );
     }
 }

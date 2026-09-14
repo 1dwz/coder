@@ -464,6 +464,17 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
         }
     }
 
+    // 全部尝试失败。但若尝试执行期间已收到取消（DB 已标 cancelled），终态必须是 Cancelled——
+    // 与 done 分支同一护栏：取消不得被 failed 覆盖（否则用户取消被静默吞掉、任务被记成失败）。
+    if is_cancelled(&state.db, &task.id) {
+        tracing::info!("任务 {} 在尝试执行期间被取消，按 cancelled 收尾", task.id);
+        return finalize_task(
+            &state,
+            task,
+            TaskStatus::Cancelled,
+            Some("任务在执行期间被取消".to_string()),
+        );
+    }
     let msg = format!("全部 {MAX_ATTEMPTS} 次尝试均失败，最后错误: {last_err}");
     tracing::info!("任务 {} {}", task.id, msg);
     finalize_task(&state, task, TaskStatus::Failed, Some(last_err))
@@ -511,6 +522,23 @@ struct CreateTaskReq {
     input: String,
 }
 
+/// 内部错误统一响应：**不回显内部错误原文**（如 DB 绝对路径 / 锁状态 / SQL 片段），
+/// 只给固定文案；详情连同 err_id 落日志，便于关联定位。与 `routes::server_err` 同一策略
+/// ——autopilot router 被 merge 进同一个监听 0.0.0.0 的主服务，同网段设备都能看到响应体。
+fn internal_error(scope: &str, e: &anyhow::Error) -> Response {
+    let err_id = format!(
+        "err-{}-{}",
+        Local::now().format("%Y%m%d%H%M%S%3f"),
+        TASK_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    tracing::error!(err_id = %err_id, scope = %scope, "autopilot 内部错误: {e:#}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({"error": "服务端内部错误", "id": err_id})),
+    )
+        .into_response()
+}
+
 async fn create_task(State(state): State<SharedState>, Json(req): Json<CreateTaskReq>) -> Response {
     let cwd = req.cwd.trim().to_string();
     let input = req.input.trim().to_string();
@@ -542,12 +570,7 @@ async fn create_task(State(state): State<SharedState>, Json(req): Json<CreateTas
         updated_at: ts,
     };
     if let Err(e) = ensure_schema(&state.db).and_then(|_| db_insert_task(&state.db, &task)) {
-        tracing::error!("autopilot 任务创建失败: {e:#}");
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response();
+        return internal_error("create_task", &e);
     }
     if !has_runner() {
         tracing::warn!(
@@ -566,11 +589,7 @@ async fn create_task(State(state): State<SharedState>, Json(req): Json<CreateTas
 async fn list_tasks_handler(State(state): State<SharedState>) -> Response {
     match db_list_tasks(&state.db) {
         Ok(tasks) => Json(tasks).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => internal_error("list_tasks", &e),
     }
 }
 
@@ -585,11 +604,7 @@ async fn get_task_handler(
             Json(serde_json::json!({"error": format!("任务不存在: {id}")})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => internal_error("get_task", &e),
     }
 }
 
@@ -605,13 +620,7 @@ async fn cancel_task(State(state): State<SharedState>, AxumPath(id): AxumPath<St
             )
                 .into_response()
         }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
+        Err(e) => return internal_error("cancel_task_read", &e),
     };
     if task.status.is_terminal() {
         return (
@@ -625,11 +634,7 @@ async fn cancel_task(State(state): State<SharedState>, AxumPath(id): AxumPath<St
     task.status = TaskStatus::Cancelled;
     task.updated_at = now();
     if let Err(e) = db_save_task(&state.db, &task) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response();
+        return internal_error("cancel_task_save", &e);
     }
     tracing::info!("autopilot 任务 {id} 已标记为 cancelled（等待执行循环响应）");
     Json(task).into_response()
@@ -873,6 +878,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// 内部错误响应不得回显内部错误原文（DB 路径 / 锁状态 / SQL 片段）。
+    ///
+    /// 与 `routes::server_err` 同一策略：autopilot 路由被 merge 进监听 0.0.0.0 的主服务，
+    /// 同网段设备都能看到响应体；泄露内部细节既是信息泄露，也让错误文案随实现漂移。
+    #[tokio::test]
+    async fn 内部错误响应不回显原文() {
+        use axum::body::to_bytes;
+        let e = anyhow::anyhow!("数据库连接锁已中毒");
+        let resp = internal_error("test_scope", &e);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], "服务端内部错误");
+        let dumped = v.to_string();
+        assert!(!dumped.contains("中毒"), "不得回显内部错误原文: {dumped}");
+        // 带可关联的 id（便于在日志里定位同一次错误）
+        assert!(
+            v["id"].as_str().is_some_and(|s| s.starts_with("err-")),
+            "应带 err_id: {dumped}"
+        );
+    }
+
     /// 回归护栏（§94）：尝试执行期间取消到达（DB 已标 cancelled、runner 仍返回成功
     /// 文本）时，终态必须是 Cancelled——不得被 Done 覆盖（旧实现静默吞掉用户取消，
     /// 任务照常完成并写 done 结果文件）。
@@ -903,6 +930,7 @@ mod tests {
                 crate::llm::build_client(),
             )),
             http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
         let ts = now();
         let task = Task {
@@ -920,25 +948,58 @@ mod tests {
         db_insert_task(&db, &task).unwrap();
 
         let runner_db = db.clone();
-        set_runner(std::sync::Arc::new(move |_state, _session_id, _input| {
+        set_runner(std::sync::Arc::new(move |_state, _session_id, input| {
             let db = runner_db.clone();
             Box::pin(async move {
-                // 模拟 cancel_task 在尝试执行期间把 DB 标 cancelled，然后 runner 返回成功
-                if let Some(mut t) = db_get_task(&db, "ap-cancelrace").unwrap() {
-                    t.status = TaskStatus::Cancelled;
-                    t.updated_at = now();
-                    let _ = db_save_task(&db, &t);
+                // 模拟 cancel_task 在尝试执行期间把 DB 标 cancelled，然后 runner 返回。
+                // 按 input 区分：FAIL-ME 走失败路径（验证 failed 不得覆盖 cancelled），
+                // 其余走成功路径（验证 done 不得覆盖 cancelled）。复用同一 runner，
+                // 因为 RUNNER 是 OnceLock、进程内只生效一次，不能注册两次。
+                let cancel_one = |id: &str| {
+                    if let Some(mut t) = db_get_task(&db, id).unwrap() {
+                        t.status = TaskStatus::Cancelled;
+                        t.updated_at = now();
+                        let _ = db_save_task(&db, &t);
+                    }
+                };
+                if input.contains("FAIL-ME") {
+                    cancel_one("ap-cancelrace-fail");
+                    return Err::<String, anyhow::Error>(anyhow::anyhow!("模拟执行失败"));
                 }
+                cancel_one("ap-cancelrace");
                 Ok::<_, anyhow::Error>("runner 返回的成功文本".into())
             })
         }));
 
-        let finished = run_with_retry(state, task).await;
+        let finished = run_with_retry(state.clone(), task).await;
         assert_eq!(
             finished.status,
             TaskStatus::Cancelled,
             "执行中取消不得被 Done 覆盖: {:?}",
             finished.status
+        );
+
+        // 失败路径同样不得覆盖取消（旧实现：失败路径以 failed 覆盖 cancelled）
+        let ts2 = now();
+        let task2 = Task {
+            id: "ap-cancelrace-fail".into(),
+            cwd: r"D:\tmp\demo".into(),
+            input: "FAIL-ME".into(),
+            status: TaskStatus::Pending,
+            result: None,
+            error: None,
+            session_id: None,
+            attempts: 0,
+            created_at: ts2.clone(),
+            updated_at: ts2,
+        };
+        db_insert_task(&db, &task2).unwrap();
+        let finished2 = run_with_retry(state, task2).await;
+        assert_eq!(
+            finished2.status,
+            TaskStatus::Cancelled,
+            "执行中取消不得被 failed 覆盖: {:?}",
+            finished2.status
         );
 
         match prev {

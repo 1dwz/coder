@@ -10,10 +10,48 @@
 /// **静默回退为空配置**（表现为 MCP server / 插件凭空消失）。同一文件系统内
 /// `rename` 是原子的——要么旧文件完整，要么新文件完整。
 pub fn write_atomic(path: &std::path::Path, contents: &str) -> anyhow::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = temp_sibling(path);
     std::fs::write(&tmp, contents)?;
-    std::fs::rename(&tmp, path)?;
+    // rename 失败时清理临时文件（与 write_atomic_async 同语义），避免残留 .tmp 垃圾
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
+}
+
+/// 异步版原子写（用于 async 上下文，如工具执行路径）。
+///
+/// 与 [`write_atomic`] 同语义：写同目录唯一临时文件 → `tokio::fs::rename` 覆盖。
+pub async fn write_atomic_async(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_sibling(path);
+    tokio::fs::write(&tmp, contents).await?;
+    // rename 失败时清理临时文件，避免残留
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 生成目标文件的同目录临时文件名：`<名>.<pid>.<seq>.tmp`。
+///
+/// **不用 `with_extension("tmp")`**——那是「替换扩展名」：`a.json` 与 `a.toml` 会同争
+/// `a.tmp`（并发写互相覆盖）、`data.db` 会变成语义可疑的 `data.tmp`。追加式命名保证
+/// 与目标同名但不同扩展名的文件互不干扰，且 `pid`+进程内序号保证并发唯一。
+fn temp_sibling(path: &std::path::Path) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp_name = format!(
+        "{name}.{}.{:04x}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff
+    );
+    path.with_file_name(tmp_name)
 }
 
 /// 按**字符数**截断；超长时保留 `max - 1` 个字符并补省略号 `…`。
@@ -115,6 +153,70 @@ mod atomic_tests {
             .collect();
         assert_eq!(entries, vec!["cfg.json".to_string()], "不应残留临时文件");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// rename 失败时必须清理临时文件（sync / async 两条路径一致）。
+    /// 制造失败：目标路径是一个已存在的目录 → 用文件 rename 覆盖目录会失败。
+    #[test]
+    fn 原子写_rename失败不留临时文件() {
+        let dir = std::env::temp_dir().join("coder-test-write-atomic-fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 目标：名为 out.txt 的**目录**（文件 rename 到目录路径会失败）
+        let target = dir.join("out.txt");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let r = write_atomic(&target, "data");
+        assert!(r.is_err(), "覆盖目录应失败");
+        // 目录本身仍在
+        assert!(target.is_dir());
+        // 目录内没有任何 .tmp 残留（失败路径已清理）
+        let mut leftovers = 0;
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.ends_with(".tmp") {
+                leftovers += 1;
+            }
+        }
+        assert_eq!(leftovers, 0, "失败后不得残留 .tmp");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 临时文件名必须追加式（不替换扩展名）：同名不同扩展名不得争用同一 tmp。
+    #[test]
+    fn 临时名不替换扩展名() {
+        let a = temp_sibling(std::path::Path::new(r"D:\x\cfg.json"));
+        let b = temp_sibling(std::path::Path::new(r"D:\x\cfg.toml"));
+        assert_ne!(a, b, "不同扩展名的同名文件不得共用同一临时文件");
+        let sa = a.to_string_lossy();
+        assert!(sa.contains("cfg.json"), "临时名应保留原名: {sa}");
+        assert!(sa.ends_with(".tmp"), "临时名应以 .tmp 结尾: {sa}");
+        // 两次调用唯一（并发安全）
+        assert_ne!(
+            temp_sibling(std::path::Path::new(r"D:\x\f")),
+            temp_sibling(std::path::Path::new(r"D:\x\f"))
+        );
+    }
+
+    /// 异步原子写：覆盖后内容完整，且不残留临时文件。
+    #[tokio::test]
+    async fn 异步原子写覆盖且不留临时文件() {
+        let dir = std::env::temp_dir().join("coder-test-write-atomic-async");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.rs");
+
+        write_atomic_async(&f, b"fn main() {}").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "fn main() {}");
+        write_atomic_async(&f, b"fn main() { 2 }").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "fn main() { 2 }");
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["a.rs".to_string()], "不应残留临时文件");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

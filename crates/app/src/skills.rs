@@ -147,7 +147,15 @@ pub fn load_body(db: &Db, name: &str) -> Option<String> {
     let dir = resolve_dir(db);
     let skills = list(&dir);
     let skill = skills.iter().find(|s| s.name == name)?;
-    std::fs::read_to_string(&skill.path).ok().map(|t| body(&t))
+    read_body_file(&skill.path).map(|t| body(&t))
+}
+
+/// 读取技能正文文件：走 `decode_file_bytes`（同一口径），使 GBK/BOM 的 SKILL.md
+/// 也能正确读出——`list` 已用该解码器，若此处用 `read_to_string` 会在 GBK 文件上失败，
+/// 造成「列表里有、加载正文却报错/缺失」的不一致（旧实现即如此）。
+fn read_body_file(path: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(crate::tools::encoding::decode_file_bytes(&bytes).text)
 }
 
 /// use_skill 执行：按名称查找并返回技能正文。
@@ -168,15 +176,15 @@ pub fn execute_use_skill(db: &Db, args: &serde_json::Value) -> ExecuteResponse {
             }
         ));
     };
-    match std::fs::read_to_string(&skill.path) {
-        Ok(text) => {
+    match read_body_file(&skill.path) {
+        Some(text) => {
             let b = body(&text);
             ExecuteResponse::ok(format!(
                 "# 技能: {}\n{}\n\n（技能目录: {}）",
                 skill.name, b, skill.path
             ))
         }
-        Err(e) => ExecuteResponse::err(format!("读取技能失败: {e}")),
+        None => ExecuteResponse::err(format!("读取技能失败: {}", skill.path)),
     }
 }
 
@@ -254,5 +262,41 @@ name: x
         assert_eq!(skills[0].name, "my-skill");
         assert_eq!(skills[0].description, "hello skill");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GBK 编码的 SKILL.md：既要能被 `list` 列出，也要能通过 `execute_use_skill` 读出正文。
+    /// 回归护栏——旧实现 list 用解码器、正文却用 read_to_string，GBK 文件会「列表里有、
+    /// 加载正文报错/缺失」。
+    #[test]
+    fn gbk技能_列表与正文读取一致() {
+        let dir = std::env::temp_dir().join(format!("coder-skills-gbk-{}", std::process::id()));
+        let sub = dir.join("gbk-skill");
+        std::fs::create_dir_all(&sub).unwrap();
+        let content =
+            "---\nname: gbk-skill\ndescription: 中文技能\n---\n# 正文\n这是 GBK 编码的中文内容。";
+        let (gbk, _, _) = encoding_rs::GBK.encode(content);
+        std::fs::write(sub.join("SKILL.md"), &gbk).unwrap();
+
+        let skills = list(&dir);
+        assert_eq!(skills.len(), 1, "GBK 技能应被列出");
+        assert_eq!(skills[0].name, "gbk-skill");
+
+        // 通过一个临时 DB 走 execute_use_skill 路径（skills_dir 指向本临时目录）
+        let data = std::env::temp_dir().join(format!("coder-skills-gbk-db-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let db = Db::open(&data).unwrap();
+        db.set_setting("skills_dir", dir.to_string_lossy().as_ref())
+            .unwrap();
+        let r = execute_use_skill(&db, &serde_json::json!({ "name": "gbk-skill" }));
+        assert!(r.ok, "GBK 技能正文应能读出: {:?}", r.error);
+        let out = r.output.unwrap();
+        assert!(
+            out.contains("这是 GBK 编码的中文内容"),
+            "正文应正确解码: {out}"
+        );
+        assert!(!out.contains('\u{FFFD}'), "不应出现替换字符: {out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

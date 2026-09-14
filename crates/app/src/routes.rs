@@ -310,6 +310,16 @@ struct ChatReq {
     images: Vec<crate::llm::ImagePart>,
 }
 
+/// 单条用户消息的**正文上限**（字节）。
+///
+/// 原本无上限：`content` 直接连同 base64 图片写进 SQLite，且每次 LLM 请求都带上，
+/// 一次超大请求即可显著撑大 DB 与每轮上下文（局域网开启时同网段设备都可发）。
+/// 1 MiB 远超正常输入；更大的内容应改用 `/api/paste`（有独立的 5 MiB 上限）或 @引用文件。
+const MAX_CHAT_CONTENT_BYTES: usize = 1024 * 1024;
+/// 单条消息随附图片的**base64 总字节上限**。单张图片按 data URL 发给模型，且会落库、
+/// 并进入后续每轮上下文；不设限时几张超大图即可让每轮请求爆掉窗口。
+const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
 /// 提交任务：创建 run（DB pending）→ 后台执行 → 立即返回 202 {run}。
 /// 事件订阅走 GET /api/runs/:id/events（先重放后实时）；
 /// **任务生命周期与前端连接解耦**——F5 刷新 / 切换会话 / 断网均不影响后台执行。
@@ -318,6 +328,31 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "内容为空"})),
+        )
+            .into_response();
+    }
+    if req.content.len() > MAX_CHAT_CONTENT_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!(
+                    "消息内容过大（{} 字节，上限 {} 字节）；长文本请改用大文本粘贴或 @引用文件",
+                    req.content.len(),
+                    MAX_CHAT_CONTENT_BYTES
+                )
+            })),
+        )
+            .into_response();
+    }
+    let images_bytes: usize = req.images.iter().map(|i| i.data.len()).sum();
+    if images_bytes > MAX_CHAT_IMAGE_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!(
+                    "图片总大小过大（{images_bytes} 字节，上限 {MAX_CHAT_IMAGE_BYTES} 字节）"
+                )
+            })),
         )
             .into_response();
     }
@@ -378,6 +413,30 @@ async fn run_events(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<i64>().ok());
     let since = q.since.or(since_from_header).unwrap_or(0);
+
+    // 不存在的 run_id：立即收尾（发一条 error 事件），不要进入下方轮询——
+    // is_terminal 对不存在的 run 恒为 false（is_some_and(None)），否则 loop 会每 300ms
+    // 轮询一次 DB 永不退出，单次请求即长期占用一个后台 task（可被反复请求放大）。
+    match state.db.get_run(&run_id) {
+        Ok(None) => {
+            let payload =
+                serde_json::json!({"seq": 0, "type": "error", "message": "任务不存在"}).to_string();
+            let stream = tokio_stream::once(Ok::<_, Infallible>(SseEvent::default().data(payload)));
+            return Sse::new(stream)
+                .keep_alive(KeepAlive::default())
+                .into_response();
+        }
+        Ok(Some(_)) => {}
+        Err(e) => {
+            tracing::error!(run = %run_id, "查询任务失败: {e:#}");
+            let payload = serde_json::json!({"seq": 0, "type": "error", "message": "查询任务失败"})
+                .to_string();
+            let stream = tokio_stream::once(Ok::<_, Infallible>(SseEvent::default().data(payload)));
+            return Sse::new(stream)
+                .keep_alive(KeepAlive::default())
+                .into_response();
+        }
+    }
 
     let (tx, rx) = tokio::sync::mpsc::channel::<(Option<i64>, String)>(128);
     tokio::spawn(async move {
@@ -509,10 +568,18 @@ struct SettingsDto {
     llm_models: Vec<crate::settings::ModelCfg>,
     llm_active: String,
     max_iterations: usize,
+    /// 是否监听局域网（0.0.0.0）供同网段设备访问；重启后生效。
+    #[serde(default)]
+    lan_enabled: bool,
+    /// 开启局域网时本机供设备访问的地址列表（如 `["http://192.168.1.5:7610"]`）。
+    #[serde(default)]
+    lan_urls: Vec<String>,
 }
 
 async fn get_settings(State(state): State<SharedState>) -> Response {
     let get = |k: &str| state.db.get_setting(k).ok().flatten().unwrap_or_default();
+    let lan_enabled = get("lan_enabled") == "1";
+    let lan_urls = if lan_enabled { lan_urls() } else { Vec::new() };
     Json(SettingsDto {
         skills_dir: state
             .db
@@ -527,8 +594,101 @@ async fn get_settings(State(state): State<SharedState>) -> Response {
         llm_models: crate::settings::load_models(&state.db),
         llm_active: get("llm_active"),
         max_iterations: crate::settings::max_iterations(&state.db),
+        lan_enabled,
+        lan_urls,
     })
     .into_response()
+}
+
+/// 探测本机局域网 IPv4 地址列表（供移动设备访问）。
+///
+/// 主路径：解析 `netstat -rn` 的默认路由（目的 0.0.0.0）对应的**本机接口 IP**。
+/// 这是「真正能出局域网」的网卡——物理网卡有默认路由，而 VMware/Hyper-V 等
+/// 虚拟网卡没有默认路由，天然被排除。Clash TUN 也有默认路由但地址落在
+/// 198.18.0.0/15 fake-ip 保留段，显式排除。
+///
+/// 兜底：netstat 解析失败时枚举全部 IPv4，按名称/网段特征剔除虚拟网卡。
+/// 返回形如 `http://192.168.1.5:7610`。无候选时返回空 Vec。
+fn lan_urls() -> Vec<String> {
+    let port = server_port();
+    let mut ips = default_route_ips();
+    if ips.is_empty() {
+        ips = fallback_physical_ips();
+    }
+    let mut out: Vec<String> = ips
+        .into_iter()
+        .filter(|ip| !is_clash_fake_ip(*ip) && !ip.is_loopback() && !ip.is_unspecified())
+        .map(|ip| format!("http://{ip}:{port}"))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 是否为 Clash/Meta TUN 的 fake-ip 保留段（198.18.0.0/15）：这类地址只在代理
+/// 虚拟网卡上出现，局域网设备无法访问。
+fn is_clash_fake_ip(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 198 && o[1] & 0xFE == 18
+}
+
+fn server_port() -> u16 {
+    crate::server_port()
+}
+
+/// 解析 `netstat -rn` 中默认路由（`0.0.0.0  0.0.0.0  <网关>  <接口IP>`）的接口 IP。
+/// Windows 下物理网卡必有默认路由；虚拟网卡（VMware/Hyper-V）没有。
+fn default_route_ips() -> Vec<std::net::Ipv4Addr> {
+    let out = match std::process::Command::new("netstat").arg("-rn").output() {
+        Ok(o) => o.stdout,
+        Err(_) => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out);
+    let mut ips = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // 默认路由行：目的=0.0.0.0 掩码=0.0.0.0 网关=任意 接口IP=本机地址
+        if fields.len() >= 5 && fields[0] == "0.0.0.0" && fields[1] == "0.0.0.0" {
+            if let Ok(ip) = fields[3].parse::<std::net::Ipv4Addr>() {
+                ips.push(ip);
+            }
+        }
+    }
+    ips
+}
+
+/// 兜底：枚举本机全部 IPv4（get_if_addrs），剔除虚拟/代理网卡特征。
+fn fallback_physical_ips() -> Vec<std::net::Ipv4Addr> {
+    let Ok(ifs) = get_if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    ifs.into_iter()
+        .filter_map(|iface| match iface.ip() {
+            std::net::IpAddr::V4(v4) => Some((iface.name.to_lowercase(), v4)),
+            _ => None,
+        })
+        .filter(|(name, ip)| {
+            !ip.is_loopback()
+                && !ip.is_link_local()
+                && !ip.is_unspecified()
+                && !is_clash_fake_ip(*ip)
+                && ![
+                    "vmnet",
+                    "virtual",
+                    "hyper-v",
+                    "vethernet",
+                    "bluetooth",
+                    "tailscale",
+                    "zerotier",
+                    "docker",
+                    "wsl",
+                    "loopback",
+                ]
+                .iter()
+                .any(|k| name.contains(k))
+        })
+        .map(|(_, ip)| ip)
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -537,6 +697,9 @@ struct SettingsPut {
     llm_models: Option<Vec<crate::settings::ModelCfg>>,
     llm_active: Option<String>,
     max_iterations: Option<usize>,
+    /// 局域网监听开关（重启生效）
+    #[serde(default)]
+    lan_enabled: Option<bool>,
 }
 
 async fn put_settings(State(state): State<SharedState>, Json(req): Json<SettingsPut>) -> Response {
@@ -551,6 +714,16 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
         if let Some(n) = req.max_iterations {
             // 0 视为恢复默认（读取端 0/未设置都回落 DEFAULT_MAX_ITERATIONS）
             state.db.set_setting("max_iterations", &n.to_string())?;
+        }
+        if let Some(lan) = req.lan_enabled {
+            // 局域网监听开关：写 settings（重启后 main 按此决定绑定 0.0.0.0）。
+            // 同时同步 Windows 防火墙入站规则（开启即放行端口、关闭即移除），
+            // 否则即使已绑 0.0.0.0，局域网设备也会被防火墙拦截。
+            state
+                .db
+                .set_setting("lan_enabled", if lan { "1" } else { "0" })?;
+            let port = crate::server_port();
+            std::thread::spawn(move || crate::apply_lan_firewall(port, lan));
         }
         if let Some(models) = &req.llm_models {
             let active = req
@@ -996,11 +1169,15 @@ async fn list_dirs(
     }
     dirs.sort();
     files.sort();
-    // 父目录：盘根/根目录 → null
-    let parent = if path.parent().is_none() || is_drive_root(&path) {
+    // 父目录：盘根/根目录 → null。
+    // 相对路径输入（如 `path=target`）没有可表达的父路径——返回 null 而非空串，
+    // 避免前端拿到 "" 后导航到无意义地址；同时 is_root 保持 true 以免前端尝试上溯。
+    let parent: Option<String> = if path.parent().is_none() || is_drive_root(&path) {
         None
     } else {
-        path.parent().map(|p| p.to_string_lossy().into_owned())
+        path.parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|p| !p.is_empty())
     };
     let is_root = parent.is_none();
     Json(serde_json::json!({
@@ -1016,9 +1193,19 @@ async fn list_dirs(
     .into_response()
 }
 
-/// 是否为盘根（如 `D:\`）——Windows 下 `Path::parent()` 对盘根会返回 `Some("D:")`，
-/// 需显式拦截，否则「↑ 上级」会回到自身、且无法判定已到顶层。
+/// 是否为盘根（如 `D:\`）——`list_dirs` 据此把 `parent` 置 `null`（前端禁用「↑ 上级」）。
+///
+/// 判据：父路径的 `os_str` 为**空**。Windows 上 `Path::new("D:\\").parent()` 得
+/// `Some("")`——这正是盘根（回到自身，必须拦下）；`None`（Unix `/`）同理视为根。
+///
+/// **相对路径**（如 `foo`）的父同样是空串，但它在盘符枚举语境下**不是**根——只是当前
+/// 目录下的一个名字。故此处额外要求路径本身是绝对路径/带根，否则一律返回 false，
+/// 避免 `/api/dirs?path=target` 这类相对输入把「↑ 上级」错误禁用（回归见
+/// `相对路径不视为盘根` 测试）。
 fn is_drive_root(p: &std::path::Path) -> bool {
+    if !(p.is_absolute() || p.has_root()) {
+        return false;
+    }
     p.parent()
         .map(|par| par.as_os_str().is_empty())
         .unwrap_or(true)
@@ -1030,6 +1217,13 @@ struct PasteReq {
     /// 待落盘的剪贴板文本（大文本粘贴优化：前端超阈值时写入临时文件）
     content: String,
 }
+
+/// 大剪贴板文本落盘的**大小上限**：超过则拒绝。
+///
+/// 原本无上限：任何客户端（局域网开启时同网段任何设备）都能用一次请求把超大 body
+/// 写进工作区 `.coder/tmp/`，且文件不会被自动清理（只有命令输出的 `%TEMP%` 有回收），
+/// 反复请求即可撑爆磁盘。前端超阈值才走本接口，5MB 已远超实际粘贴需求。
+const MAX_PASTE_BYTES: usize = 5 * 1024 * 1024;
 
 /// 大剪贴板文本落盘：把超长粘贴内容写入 `<cwd>/.coder/tmp/paste<时间戳>.txt`，
 /// 返回相对工作目录的路径与字节数。前端据此在输入框上方显示「文本附件」而非塞满输入框。
@@ -1046,6 +1240,15 @@ async fn save_paste(State(state): State<SharedState>, Json(req): Json<PasteReq>)
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": "content 不能为空"})),
+        )
+            .into_response();
+    }
+    if req.content.len() > MAX_PASTE_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!("粘贴内容过大（{} 字节，上限 {} 字节）", req.content.len(), MAX_PASTE_BYTES)
+            })),
         )
             .into_response();
     }
@@ -1213,11 +1416,23 @@ async fn new_workspace() -> Response {
     Json(serde_json::json!({ "cwd": dir.to_string_lossy() })).into_response()
 }
 
+/// 内部错误的统一出口：**详情只进日志，不回客户端**。
+///
+/// 原始 `e.to_string()` 可能带 DB 路径、锁状态（"数据库连接锁已中毒"）、SQL 片段等
+/// 内部信息；在局域网开启（bind 0.0.0.0）时同网段设备可见，属信息泄露。
+/// 客户端只需知道「服务端内部错误」，用 err_id 关联日志即可定位。
 fn server_err(e: anyhow::Error) -> Response {
-    tracing::error!("服务端错误: {e:#}");
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let err_id = format!(
+        "err-{:x}-{:04x}",
+        chrono::Local::now().timestamp_millis(),
+        SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff
+    );
+    tracing::error!(err_id = %err_id, "服务端错误: {e:#}");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"error": e.to_string()})),
+        Json(serde_json::json!({ "error": "服务端内部错误", "id": err_id })),
     )
         .into_response()
 }
@@ -1295,6 +1510,188 @@ mod tests {
                     .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
             assert_eq!(q.include_superseded, want, "qs={qs:?}");
         }
+    }
+
+    /// 回归护栏：局域网地址枚举必须排除虚拟/代理网卡（Clash fake-ip 保留段
+    /// 198.18.0.0/15、VMware/Hyper-V vEthernet 等），只保留真实物理网卡 IPv4。
+    #[test]
+    fn lan_urls_排除虚拟网卡地址() {
+        let urls = lan_urls();
+        // 物理网卡存在性无法在 CI 保证，但若本机有多网卡，绝不能出现虚拟段
+        for u in &urls {
+            let ip = u.trim_start_matches("http://").split(':').next().unwrap();
+            assert!(!ip.starts_with("198.18."), "Clash fake-ip 不得入选: {u}");
+            assert!(!ip.starts_with("198.19."), "Clash fake-ip 不得入选: {u}");
+        }
+    }
+
+    /// 回归护栏：盘根判定。`D:\` 必须判为根（父为空串会回到自身）；其子目录 `D:\x`
+    /// 不是根；`/` 是根；相对路径既不是根、也不得返回空串父路径（否则前端会导航到 ""）。
+    #[test]
+    fn 盘根判定与相对路径() {
+        use std::path::Path;
+        // 盘根（Windows）
+        assert!(is_drive_root(Path::new("D:\\")), "D:\\ 应判为盘根");
+        // 盘根的子目录不是根
+        assert!(!is_drive_root(Path::new("D:\\x")), "D:\\x 不是盘根");
+        assert!(!is_drive_root(Path::new("D:\\x\\y")), "D:\\x\\y 不是盘根");
+        // 相对路径：不是根（否则「↑ 上级」会被错误禁用）
+        assert!(
+            !is_drive_root(Path::new("target")),
+            "相对路径不是盘根——此前会误判为根导致上级按钮失效"
+        );
+        // 相对路径的父路径必须是 None（不得是空串，避免前端导航到 ""）
+        let p = Path::new("target");
+        let parent: Option<String> = if p.parent().is_none() || is_drive_root(p) {
+            None
+        } else {
+            p.parent()
+                .map(|q| q.to_string_lossy().into_owned())
+                .filter(|q| !q.is_empty())
+        };
+        assert_eq!(parent, None, "相对路径不应给出空串父路径");
+    }
+
+    /// 回归护栏：`/api/chat` 必须有正文与图片上限——正文/图片直接落库并进入每轮 LLM 请求，
+    /// 无上限时一次请求即可撑大 DB 与上下文（局域网下同网段设备皆可发）；上限内正常受理。
+    #[tokio::test]
+    async fn 消息正文与图片有上限() {
+        use axum::body::to_bytes;
+        let dir = std::env::temp_dir().join(format!("coder-chat-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+        // ① 正文超限 → 413，且不创建 run
+        let resp = chat(
+            State(state.clone()),
+            Json(ChatReq {
+                session_id: sid.clone(),
+                content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
+                images: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("过大"),
+            "应说明过大: {v}"
+        );
+
+        // ② 图片总量超限 → 413
+        let resp2 = chat(
+            State(state.clone()),
+            Json(ChatReq {
+                session_id: sid.clone(),
+                content: "看图".into(),
+                images: vec![crate::llm::ImagePart {
+                    mime: "image/png".into(),
+                    data: "A".repeat(MAX_CHAT_IMAGE_BYTES + 1),
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let b2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert!(
+            v2["error"].as_str().unwrap().contains("图片"),
+            "应说明图片过大: {v2}"
+        );
+
+        // ③ 上限内 → 202 受理
+        let resp3 = chat(
+            State(state),
+            Json(ChatReq {
+                session_id: sid,
+                content: "正常消息".into(),
+                images: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(resp3.status(), StatusCode::ACCEPTED, "上限内应受理");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：`/api/paste` 必须有大小上限——无上限时任何客户端都能反复把超大 body
+    /// 写进工作区（`.coder/tmp/` 无自动清理），撑爆磁盘；上限内正常落盘。
+    #[tokio::test]
+    async fn 粘贴落盘有大小上限() {
+        use axum::body::to_bytes;
+        let dir = std::env::temp_dir().join(format!("coder-paste-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+
+        // 超上限 → 413，且不落盘
+        let huge = "x".repeat(MAX_PASTE_BYTES + 1);
+        let resp = save_paste(
+            State(state.clone()),
+            Json(PasteReq {
+                session_id: session.id.clone(),
+                content: huge,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("过大"),
+            "应说明过大: {v}"
+        );
+        let tmp = dir.join(".coder").join("tmp");
+        assert!(
+            !tmp.exists() || std::fs::read_dir(&tmp).unwrap().next().is_none(),
+            "超限请求不得落盘"
+        );
+
+        // 上限内 → 200 且写盘
+        let resp2 = save_paste(
+            State(state),
+            Json(PasteReq {
+                session_id: session.id.clone(),
+                content: "正常粘贴内容".into(),
+            }),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let body2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+        let rel = v2["path"].as_str().unwrap();
+        assert!(rel.starts_with(".coder/tmp/paste"), "应返回相对路径: {rel}");
+        assert!(dir.join(rel).is_file(), "上限内应落盘");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 回归护栏：插件保存契约必须同时接受后端 snake_case 与旧前端 camelCase 的

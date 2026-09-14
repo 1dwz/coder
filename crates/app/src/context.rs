@@ -166,7 +166,9 @@ pub fn needs_compaction(
 /// 预算会塌缩到 0：此时取 `window * 85%` 作为地板，防止小窗口每轮空转触发。
 fn trigger_budget(context_window: u64, cfg: &CompactionConfig) -> u64 {
     let naive = context_window.saturating_sub(cfg.reserve_tokens);
-    let floor = context_window * 85 / 100;
+    // 用 `窗口 / 100 * 85 + 余数补偿` 的口径避免 `窗口 * 85` 在极端大窗口下溢出 u64；
+    // 先除后乘会丢精度，故按 (w/100)*85 + (w%100)*85/100 精确计算，与 w*85/100 等价。
+    let floor = (context_window / 100) * 85 + (context_window % 100) * 85 / 100;
     if naive < floor {
         floor
     } else {
@@ -537,7 +539,8 @@ pub fn trim_hard_report(
     if context_window == 0 || messages.len() < 3 {
         return (messages.to_vec(), 0);
     }
-    let budget = context_window * 3 / 4;
+    // 用 (w/4)*3 + (w%4)*3/4 避免 `w * 3` 在极端大窗口下溢出 u64（与 w*3/4 等价）。
+    let budget = (context_window / 4) * 3 + (context_window % 4) * 3 / 4;
     let (system, body) = split_system(messages);
     let sys_tokens = system.as_ref().map(est_tokens).unwrap_or(0);
     let (_, kept) = keep_recent_groups(body, budget.saturating_sub(sys_tokens));
@@ -692,12 +695,42 @@ mod tests {
         assert!(!needs_compaction(&over, 1000, &off));
     }
 
+    /// 触发预算的溢出安全性：极端大窗口下不得 panic/回绕，且地板口径与 `w*85/100` 等价。
+    #[test]
+    fn 触发预算溢出安全且等价() {
+        // 预留极大 → naive 塌缩，预算取地板：地板须与朴素式 w*85/100 完全一致
+        let huge_reserve = CompactionConfig {
+            reserve_tokens: u64::MAX,
+            ..Default::default()
+        };
+        for w in [1000u64, 8192, 100_000, 2_000_000, 1_000_000_007] {
+            assert_eq!(trigger_budget(w, &huge_reserve), w * 85 / 100, "w={w}");
+        }
+        // 常规窗口：地板小于 naive 时预算取 naive（需 w*15% ≥ reserve，即 naive ≥ 地板）
+        let cfg = CompactionConfig::default();
+        for w in [200_000u64, 2_000_000, 1_000_000_007] {
+            assert_eq!(
+                trigger_budget(w, &cfg),
+                w.saturating_sub(cfg.reserve_tokens),
+                "w={w} 应取 naive"
+            );
+        }
+        // 极端大窗口：不得 panic（debug 下溢出会 panic）；结果等于朴素地板口径且 ≤ 窗口
+        let b = trigger_budget(u64::MAX, &huge_reserve);
+        assert_eq!(b, u64::MAX / 100 * 85 + (u64::MAX % 100) * 85 / 100);
+        // 硬裁剪预算同样不溢出
+        let (_m, _d) = trim_hard_report(
+            &[msg("system", "s"), msg("user", "a"), msg("user", "b")],
+            u64::MAX,
+        );
+    }
+
     /// 小窗口地板：预留超过窗口 15% 时，预算不得塌缩为 0（否则每轮空转触发）。
     /// 回归护栏——旧实现 window=1000/reserve=16384 时预算为 0，任何非空内容都触发压缩。
     #[test]
     fn 小窗口触发预算不塌缩为零() {
         let cfg = CompactionConfig::default(); // reserve_tokens = 16384
-        // 8K 窗口 + 16K 预留：naive 为 0，地板 = 8192*85% = 6963
+                                               // 8K 窗口 + 16K 预留：naive 为 0，地板 = 8192*85% = 6963
         let w = 8192u64;
         // 远小于地板的内容绝不触发（旧实现会触发）
         let tiny = vec![msg("user", "hello")];
