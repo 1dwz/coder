@@ -2,7 +2,10 @@
 node_modules
 data/
 .pi/memory/
-.coder/
+# .coder/：忽略运行期产物，但纳入规则与记忆（团队共享的工作区约定）
+.coder/*
+!.coder/rules/
+!.coder/memory/
 *.db
 *.err
 *.log

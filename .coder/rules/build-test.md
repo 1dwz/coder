@@ -1,0 +1,93 @@
+# 构建与自迭代
+
+本工作区的每一次构建都是一次「自我迭代」：coder 服务器正在运行的任务就是执行这次构建的 agent 本身。构建把新产物写入 `dist\coder\coder.exe.new`，**替换与重启全部交给外部看门狗**；看门狗把它替换为 `coder.exe` 并重启服务器，服务器启动时自动恢复被中断的任务并继续执行同一目标。因此可以真正做到「改自己 → 编译自己 → 重启自己 → 接着干」。
+
+## 强制使用 build.ps1 构建
+
+构建一律经 `build.ps1`。不要把产物直接写到 `dist\coder\coder.exe`——该文件被运行中的服务器占用，直接覆盖会因文件被锁而失败。
+
+- 完整构建：`pwsh ./build.ps1`
+- 前端源码未改动时跳过前端：`pwsh ./build.ps1 -SkipFrontend`
+
+build.ps1 的关键行为（参见脚本本身）：
+
+1. 环境检查 `cargo` / `node` / `npm`。
+2. 构建前端（`frontend`，可 `-SkipFrontend` 跳过）。
+3. `cargo build --release --workspace`。
+4. 把 `target\release\coder.exe` 复制为 `dist\coder\coder.exe.new`（该文件不被运行进程占用，因此无需停进程、无需停看门狗）。
+5. 等待 5 秒，由外部看门狗把 `coder.exe.new` 替换为 `coder.exe` 并重启服务器。
+
+build.ps1 **不**终止任何进程、**不**覆盖 `dist\coder\coder.exe`；替换与重启职责完全在看门狗。
+
+## 自迭代闭环
+
+```
+agent 在 coder 内执行任务
+   → 改源码
+   → pwsh ./build.ps1           （编译 + 复制为 dist\coder\coder.exe.new）
+   → 外部看门狗监控到 coder.exe.new → 替换为 coder.exe 并重启服务器
+   → 启动时 recover_runs（main.rs）把上次未完成的 pending/running 任务重新调度
+   → 被中断的任务从最后一个完整边界继续
+   → 若还需要改，重复以上步骤
+```
+
+支撑机制（均为已实现代码，不是设想）：
+
+- **外部看门狗**：监控 `dist\coder\coder.exe.new` 的出现，将其替换为 `dist\coder\coder.exe` 并重启服务器。替换与重启是看门狗的**唯一职责**，不要绕过它自行停进程或覆盖 `coder.exe`。看门狗在本仓库之外运行，本仓库不负责实现它。
+- **任务自动恢复** `recover_runs`（`crates/app/src/main.rs`，在 `bootstrap()` 之后、启动 HTTP 服务之前调用）：读取 `runs` 表中状态为 `pending` / `running` 的记录（`db.rs::list_recoverable_runs`），对每个任务重新 `tokio::spawn(agent::run_chat(st, run.id))`，把任务重新调度执行。
+- **上下文重建**：恢复时任务上下文由 DB 消息重建（user 消息幂等插入，工具循环缺口由 `heal_orphan_tool_calls` 自愈），因此从最后一个完整边界继续，不重复已完成的工具结果。
+- **事件日志即唯一事实源**：`run_events` 表完整记录流式事件，恢复后视图可从事件日志重放重建（见 `docs/DESIGN-task-persistence.md`）。
+
+## 执行自迭代任务时的约定
+
+- **改完必须构建**：任何影响运行中服务器行为的源码改动，交付前都要跑通 `build.ps1`，否则新旧代码不一致。
+- **重启由看门狗触发，会中断当前进程**：`build.ps1` 写入 `coder.exe.new` 后，看门狗替换并重启服务器——如果被重启的正是你自己，那么当前轮对话随之中断。这是预期行为，不是错误。
+- **不要自行停进程或覆盖 coder.exe**：替换与重启一律交给看门狗，手动操作会与看门狗争抢文件、导致重启竞态。
+- **恢复从边界继续**：重启后 `recover_runs` 会把你正在进行的任务接着跑。恢复时若某个**正在执行中的工具**结果丢失（进程内状态无法跨进程恢复），你会收到一段占位说明，据此自行决定重试或调整。
+- **一个任务目标贯穿多轮重启**：把「改 → 构建 → 重启 → 继续」视为同一个任务的多个阶段，不要因为进程重启就把任务当成失败重来。
+- **失败退出码**：`build.ps1` 通过 `$ErrorActionPreference = 'Stop'` 保证任一步失败即中止；失败时先修错误再重跑，不要带着编译错误进入下一轮重启。
+
+## 前端壳构建（Pake）
+
+前端壳与服务端分离构建。服务端仍使用 `pwsh ./build.ps1`，前端壳使用 Pake 打包访问 `http://127.0.0.1:7610`，不得把 Pake 产物复制为 `dist\coder\coder.exe`，避免覆盖或冲突。
+
+### 固定资源与产物
+
+- Pake 图标：`assets\app-icon.ico`。
+- Pake 输出目录：`dist\pake`。
+- `dist\pake` **只保留**安装器 `Coder.msi`；独立 `Coder.exe` 不需要，必须删除，避免与服务端 `dist\coder\coder.exe` 混淆。
+- 服务端程序仍是：`dist\coder\coder.exe`。
+
+### 前端壳编译命令
+
+在项目根目录执行以下命令。命令会加载 MSVC 环境，使用本机 MSVC Rust 工具链，并启用系统托盘与关闭隐藏功能：
+
+```powershell
+$envLines = cmd /c 'call "C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set'
+foreach ($line in $envLines) {
+    $p = $line.IndexOf('=')
+    if ($p -gt 0) {
+        [Environment]::SetEnvironmentVariable($line.Substring(0, $p), $line.Substring($p + 1), 'Process')
+    }
+}
+$env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
+$env:PAKE_USE_CN_MIRROR = '1'
+
+pwsh C:\Users\Administrator\AppData\Roaming\coder\skills\pake-webapp\scripts\build-pake.ps1 `
+  -Url "http://127.0.0.1:7610" `
+  -Name "Coder" `
+  -OutDir "D:/MyFiles/workspace/rust/coder/dist/pake" `
+  -Icon "D:/MyFiles/workspace/rust/coder/assets/app-icon.ico" `
+  -ExtraArgs "--show-system-tray --hide-on-close --keep-binary --min-width 800 --min-height 600"
+
+Remove-Item "D:/MyFiles/workspace/rust/coder/dist/pake/Coder.exe" -Force -ErrorAction SilentlyContinue
+```
+
+### 前端壳构建验收
+
+1. `http://127.0.0.1:7610` 可访问。
+2. 构建命令退出码为 `0`，Pake 输出 `打包成功`。
+3. `dist\pake\Coder.msi` 存在且为最新产物。
+4. `dist\pake\Coder.exe` 不存在。
+5. 服务端 `dist\coder\coder.exe` 未被删除或覆盖。
+6. 安装后验证系统托盘显示正常；关闭窗口时应用隐藏到托盘，而不是退出。
