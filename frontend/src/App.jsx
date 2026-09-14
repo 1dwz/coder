@@ -1364,7 +1364,7 @@ export default function App() {
     setMention(null)
   }
   const refreshTools = () => getTools().then((r) => {
-    // 内置工具 + MCP 外部工具（`<server>__<tool>`）+ 插件工具（`<plugin>__<tool>`）合并展示
+    // 内置工具 + MCP 外部工具（`mcp__<server>__<tool>`）+ 插件工具（`ex__<plugin>__<tool>`）合并展示
     setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
   }).catch(() => {})
   const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})

@@ -105,4 +105,19 @@ mod tests {
         let b = cache.get_or_build(vec![def("a"), def("b")], &[], false, false);
         assert!(!Arc::ptr_eq(&a, &b));
     }
+
+    /// 回归护栏：MCP server 与插件同名（都叫 `github`）且暴露同名工具时，全名必须不同。
+    ///
+    /// 修复前二者都用 `<name>__<tool>`，会产出完全相同的 `github__search_code`，
+    /// 使下发给模型的 `tools` 出现重复 name，上游以 400
+    /// `the tool name is invalid or duplicated` 拒收（实测 deepseek 渠道）。
+    /// 现在 MCP 用 `mcp__` 前缀、插件用 `ex__` 前缀，命名空间隔离。
+    #[test]
+    fn 同名mcp与插件工具全名不冲突() {
+        let mcp = crate::mcp::full_tool_name("github", "search_code");
+        let plugin = crate::plugins::full_tool_name("github", "search_code");
+        assert_ne!(mcp, plugin, "同名 MCP/插件工具全名不得相同");
+        assert_eq!(mcp, "mcp__github__search_code");
+        assert_eq!(plugin, "ex__github__search_code");
+    }
 }

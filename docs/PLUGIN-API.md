@@ -1,7 +1,7 @@
 # 工具插件 API 契约（HTTP 插件）
 
 coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插件服务器**，把插件暴露的工具
-注入 agent 循环（工具全名 `<plugin>__<tool>`），模型调用时 coder 转发到对应插件。
+注入 agent 循环（工具全名 `ex__<plugin>__<tool>`），模型调用时 coder 转发到对应插件。
 **任何语言只要能提供 HTTP 服务即可实现插件**——无需 JSON-RPC / SSE 协议栈（区别于 MCP）。
 
 - 实现：`crates/app/src/plugins.rs`
@@ -28,7 +28,7 @@ coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插�
 
 | 字段 | 必需 | 说明 |
 | --- | --- | --- |
-| `name` | 是 | 插件名，同时是工具名前缀（`<name>__<tool>`）。不得为空，不得含 `__`；同名只取首个 |
+| `name` | 是 | 插件名，同时是工具名中间段（全名 `ex__<name>__<tool>`）。不得为空，不得含 `__`；同名只取首个 |
 | `url` | 是 | 插件根地址（如 `http://127.0.0.1:1234`，带不带尾斜杠均可） |
 | `vars` | 否 | 变量键值对（如认证 token）。coder 调用时注入 JSON body 的 `_coder.vars`，并合并到业务参数顶层；兼容旧插件仍发送旧请求头。**不回显、不写日志** |
 | `enabled` | 否 | 默认 `true`；`false` 的插件不连接也不暴露工具 |
@@ -74,7 +74,7 @@ coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插�
 | `instructions` | 否 | **插件级系统指令片段**（描述「怎么做」），注入 system prompt 的「工具插件」段。与每工具 `description`（描述「做什么」）分开 |
 | `vars` | 否 | 插件支持的变量声明数组；每项 `{name, label?, secret?, required?, default?}`，供 coder 设置页渲染可见的变量名与输入框；缺省时 UI 回退自由键值输入 |
 | `tools` | 否 | 工具数组；`name` 为空则忽略，同名只取首个 |
-| `tools[].name` | 是 | 工具名（不含插件前缀；最终全名为 `<plugin>__<name>`） |
+| `tools[].name` | 是 | 工具名（不含命名空间前缀；最终全名为 `ex__<plugin>__<name>`） |
 | `tools[].description` | 否 | 工具描述，随 function schema 下发给模型；为空时回退「插件工具（来自插件 `xxx`）」 |
 | `tools[].parameters` | 否 | JSON Schema 参数定义（OpenAI function-calling 格式）；缺省为 `{"type":"object","properties":{}}` |
 
@@ -139,9 +139,11 @@ coder **不调用**此端点；仅供插件自检 / 运维探活使用。
 
 ## 4. 工具命名与注入
 
-- 工具全名 = `<插件名>__<工具名>`（双下划线），与 MCP 的 `<server>__<tool>` 同规则。
+- 工具全名 = `ex__<插件名>__<工具名>`（`ex` = external）；MCP 工具全名为 `mcp__<server>__<tool>`。
+  两者**命名空间隔离**：即便插件名与 MCP server 名相同（如都叫 `github`），工具名也不会撞车
+  （同名会触发上游 400 `the tool name is invalid or duplicated`）。
 - 已连接插件的工具与内置工具、MCP 工具**并列**注入本轮请求的 `tools` 字段。
-- 未知前缀（如 `foo__bar` 而非任何已配置插件）→ 回落内置工具分发（不吞掉内置工具回落）。
+- 非 `ex__` 前缀的名字（内置工具名、MCP 全名 `mcp__…`、幻觉名 `foo__bar`）不归插件管 → 回落内置工具分发。
 - 已配置但未连接的插件 → 调用返回结构化错误（告知「未连接或已断开」）。
 
 ---
@@ -229,7 +231,7 @@ ThreadingHTTPServer(("127.0.0.1", 1234), H).serve_forever()
 { "plugins": [ { "name": "demo", "url": "http://127.0.0.1:1234" } ] }
 ```
 
-重启 coder（或设置页「插件 → 重连」）后，工具 `demo__echo` 即可被 agent 调用。
+重启 coder（或设置页「插件 → 重连」）后，工具 `ex__demo__echo` 即可被 agent 调用。
 
 ---
 

@@ -1,6 +1,6 @@
 //! MCP 客户端集成（仅客户端方向）：coder 作为 MCP client 连接外部 MCP server
 //! （stdio 子进程 / streamable HTTP），把服务器暴露的工具注入 agent 循环
-//! （工具全名 `<server>__<tool>`），工具调用转发到对应服务器。
+//! （工具全名 `mcp__<server>__<tool>`），工具调用转发到对应服务器。
 //!
 //! 配置：`<CODER_DATA_DIR>/mcp.json`（默认 `data/mcp.json`），格式与 pi / Claude Desktop 的
 //! mcp.json 兼容：
@@ -34,8 +34,15 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-/// 工具全名分隔符：`<server>__<tool>`（双下划线，模型一眼可辨来源）。
+/// 工具全名分隔符（server 与 tool 之间）。
 pub const TOOL_SEPARATOR: &str = "__";
+
+/// MCP 工具全名命名空间前缀：`mcp__<server>__<tool>`。
+///
+/// 与插件（[`crate::plugins`]）的 `ex__` 前缀互不重叠——否则同名 MCP server 与插件
+/// （例如都叫 `github`）会产出完全相同的工具名，上游以 400
+/// `the tool name is invalid or duplicated` 拒收（实测 deepseek 渠道）。
+pub const TOOL_PREFIX: &str = "mcp__";
 
 /// 连接超时（秒）：serve 握手/发现卡死时兜底退出，避免拖垮启动/任务。
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -333,7 +340,7 @@ impl McpManager {
         self.tool_defs().await.into_iter().map(|t| t.name).collect()
     }
 
-    /// 按工具全名（`<server>__<tool>`）调用外部 MCP 工具。
+    /// 按工具全名（`mcp__<server>__<tool>`）调用外部 MCP 工具。
     ///
     /// 返回 `None` 表示**这个全名不归任何已配置的 MCP server 管**，调用方应回落内置工具分发。
     /// 关键区分：
@@ -666,7 +673,7 @@ async fn connect_server(
         .into_iter()
         .map(|t| {
             let tool_name = t.name.to_string();
-            let full = format!("{name}{TOOL_SEPARATOR}{tool_name}");
+            let full = full_tool_name(name, &tool_name);
             let desc = t.description.clone().unwrap_or_default().to_string();
             let desc_owned = if desc.is_empty() {
                 format!("MCP 工具（来自 server `{name}`）")
@@ -683,11 +690,21 @@ async fn connect_server(
     Ok((running, defs))
 }
 
-/// 拆分工具全名 `<server>__<tool>`。server 名不含分隔符时按首个分隔符切分。
+/// 构造 MCP 工具全名 `mcp__<server>__<tool>`。
+pub(crate) fn full_tool_name(server: &str, tool: &str) -> String {
+    format!("{TOOL_PREFIX}{server}{TOOL_SEPARATOR}{tool}")
+}
+
+/// 拆分工具全名 `mcp__<server>__<tool>`。
+///
+/// 先剥离命名空间前缀 `mcp__`：不带该前缀的名字（插件 `ex__…` / 内置工具名 / 幻觉名）
+/// 一律返回 None，交由调用方回落内置分发；再按首个分隔符切分 server 与 tool
+/// （tool 自身可含 `__`）。
 fn split_full_name(full: &str) -> Option<(String, String)> {
-    let idx = full.find(TOOL_SEPARATOR)?;
-    let server = full[..idx].to_string();
-    let tool = full[idx + TOOL_SEPARATOR.len()..].to_string();
+    let rest = full.strip_prefix(TOOL_PREFIX)?;
+    let idx = rest.find(TOOL_SEPARATOR)?;
+    let server = rest[..idx].to_string();
+    let tool = rest[idx + TOOL_SEPARATOR.len()..].to_string();
     if server.is_empty() || tool.is_empty() {
         return None;
     }
@@ -761,19 +778,35 @@ mod tests {
     use rmcp::model::CallToolResult;
 
     #[test]
-    fn split_full_name_parses_separator() {
+    fn full_tool_name_带mcp命名空间前缀() {
+        // MCP 全名以 `mcp__` 开头，与插件的 `ex__` 命名空间互不重叠（撞名回归护栏）
         assert_eq!(
-            split_full_name("github__get_me"),
+            full_tool_name("github", "search_code"),
+            "mcp__github__search_code"
+        );
+        assert!(
+            !full_tool_name("github", "search_code").starts_with("ex__"),
+            "MCP 全名不得与插件 ex__ 命名空间重叠"
+        );
+    }
+
+    #[test]
+    fn split_full_name_parses_namespace_prefix() {
+        assert_eq!(
+            split_full_name("mcp__github__get_me"),
             Some(("github".into(), "get_me".into()))
         );
-        assert_eq!(split_full_name("no_separator"), None);
-        assert_eq!(split_full_name("__empty_server"), None);
-        assert_eq!(split_full_name("server__"), None);
-        // 工具名自身可含下划线：只按首个分隔符切
+        // 工具名自身可含下划线：剥离前缀后只按首个分隔符切
         assert_eq!(
-            split_full_name("ahk__ahk_check_syntax"),
+            split_full_name("mcp__ahk__ahk_check_syntax"),
             Some(("ahk".into(), "ahk_check_syntax".into()))
         );
+        // 无 mcp__ 前缀（插件 ex__ / 内置名 / 幻觉名）→ None，回落内置分发
+        assert_eq!(split_full_name("github__get_me"), None);
+        assert_eq!(split_full_name("ex__github__get_me"), None);
+        assert_eq!(split_full_name("no_separator"), None);
+        assert_eq!(split_full_name("mcp__server__"), None);
+        assert_eq!(split_full_name("mcp____tool"), None);
     }
 
     #[test]
@@ -955,24 +988,24 @@ mod tests {
 
         // ① 未配置的 server 前缀 → None（让调用方回落内置工具）
         assert!(
-            mgr.call_by_full_name("ghost__do_thing", &serde_json::json!({}))
+            mgr.call_by_full_name("mcp__ghost__do_thing", &serde_json::json!({}))
                 .await
                 .is_none(),
             "未配置 server 的全名必须返回 None，否则会吞掉内置回落"
         );
-        // 即便名字是常见幻觉形态（内置工具名 + __ 前缀）也应回落
+        // 无 mcp__ 前缀之名（插件 ex__ / 内置幻觉形态）一律不归 MCP 管 → None
         assert!(mgr
             .call_by_full_name("fs__read_file", &serde_json::json!({}))
             .await
             .is_none());
         assert!(mgr
-            .call_by_full_name("read__file", &serde_json::json!({}))
+            .call_by_full_name("ex__known__some_tool", &serde_json::json!({}))
             .await
             .is_none());
 
         // ② 已配置但未连接的 server → Some(结构化错误)，如实告知可重连
         let r = mgr
-            .call_by_full_name("known__some_tool", &serde_json::json!({}))
+            .call_by_full_name("mcp__known__some_tool", &serde_json::json!({}))
             .await;
         let r = r.expect("已配置但未连接应返回结构化错误（而非 None）");
         assert_eq!(r["ok"], serde_json::json!(false));

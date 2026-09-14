@@ -1,5 +1,5 @@
 //! 工具插件系统（HTTP 插件，仅客户端方向）：coder 通过 HTTP 连接外部**插件服务器**，
-//! 把插件暴露的工具注入 agent 循环（工具全名 `<plugin>__<tool>`），调用转发到对应插件。
+//! 把插件暴露的工具注入 agent 循环（工具全名 `ex__<plugin>__<tool>`），调用转发到对应插件。
 //!
 //! 与 MCP 的关系：**独立子系统**。MCP 走 JSON-RPC 双工（rmcp），插件走**纯 REST 三端点**——
 //! 任何语言只要能写 HTTP 即可实现插件，无需 JSON-RPC/SSE 协议栈。
@@ -43,8 +43,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
-/// 工具全名分隔符：`<plugin>__<tool>`（与 MCP 同名规则，模型一眼可辨来源）。
+/// 工具全名分隔符（plugin 与 tool 之间）。
 pub const TOOL_SEPARATOR: &str = "__";
+
+/// 插件工具全名命名空间前缀：`ex__<plugin>__<tool>`（`ex` = external）。
+///
+/// 与 MCP（[`crate::mcp`]）的 `mcp__` 前缀互不重叠——否则同名插件与 MCP server
+/// （例如都叫 `github`）会产出完全相同的工具名，上游以 400
+/// `the tool name is invalid or duplicated` 拒收。
+pub const TOOL_PREFIX: &str = "ex__";
 
 /// 连接超时（秒）：`GET /manifest` 卡死时兜底退出，避免拖垮启动/任务。
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -72,7 +79,7 @@ struct PluginConfigFile {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginConfig {
-    /// 插件名（工具名前缀，`<name>__<tool>`；不得为空、不得含分隔符）
+    /// 插件名（工具名中间段，全名 `ex__<name>__<tool>`；不得为空、不得含分隔符）
     pub name: String,
     /// 插件根地址（如 `http://127.0.0.1:1234`，不带头斜杠亦可）
     pub url: String,
@@ -411,7 +418,7 @@ impl PluginManager {
         })
     }
 
-    /// 按工具全名（`<plugin>__<tool>`）调用插件工具。
+    /// 按工具全名（`ex__<plugin>__<tool>`）调用插件工具。
     ///
     /// 返回 `None` 表示**这个全名不归任何已配置的插件管**，调用方应回落内置工具分发。
     /// - 插件名不在配置里 → `None`（不吞掉内置回落）；
@@ -740,7 +747,7 @@ fn build_invoke_body(
     serde_json::Value::Object(body)
 }
 
-/// 建立到单个插件的连接：`GET /manifest` 拉取工具清单，转换为 `<plugin>__<tool>` 定义。
+/// 建立到单个插件的连接：`GET /manifest` 拉取工具清单，转换为 `ex__<plugin>__<tool>` 定义。
 ///
 /// 连接时 session/cwd 未知（启动阶段），manifest 不带调用 body；调用时通过 `_coder` body 信封发送变量与会话上下文。
 async fn connect_plugin(
@@ -794,7 +801,7 @@ async fn connect_plugin(
             format!("[插件 {}] {}", cfg.name, t.description.trim())
         };
         defs.push(common::ToolDef {
-            name: format!("{}{}{}", cfg.name, TOOL_SEPARATOR, tool_name),
+            name: full_tool_name(&cfg.name, tool_name),
             description: desc,
             parameters: t.parameters.clone(),
         });
@@ -849,11 +856,20 @@ fn extract_result_text(body: &str) -> String {
     truncate_chars(trimmed, MAX_RESULT_CHARS)
 }
 
-/// 拆分工具全名 `<plugin>__<tool>`（按首个分隔符切分）。
+/// 构造插件工具全名 `ex__<plugin>__<tool>`。
+pub(crate) fn full_tool_name(plugin: &str, tool: &str) -> String {
+    format!("{TOOL_PREFIX}{plugin}{TOOL_SEPARATOR}{tool}")
+}
+
+/// 拆分工具全名 `ex__<plugin>__<tool>`。
+///
+/// 先剥离命名空间前缀 `ex__`：不带该前缀的名字（MCP `mcp__…` / 内置工具名）返回 None；
+/// 再按首个分隔符切分 plugin 与 tool。
 fn split_full_name(full: &str) -> Option<(String, String)> {
-    let idx = full.find(TOOL_SEPARATOR)?;
-    let plugin = full[..idx].to_string();
-    let tool = full[idx + TOOL_SEPARATOR.len()..].to_string();
+    let rest = full.strip_prefix(TOOL_PREFIX)?;
+    let idx = rest.find(TOOL_SEPARATOR)?;
+    let plugin = rest[..idx].to_string();
+    let tool = rest[idx + TOOL_SEPARATOR.len()..].to_string();
     if plugin.is_empty() || tool.is_empty() {
         return None;
     }
@@ -925,18 +941,34 @@ mod tests {
     }
 
     #[test]
-    fn 拆全名_按首个分隔符() {
+    fn 全名构造_带ex命名空间前缀() {
+        // 插件全名以 `ex__` 开头，与 MCP 的 `mcp__` 命名空间互不重叠（撞名回归护栏）
         assert_eq!(
-            split_full_name("github__list_repos"),
+            full_tool_name("github", "search_code"),
+            "ex__github__search_code"
+        );
+        assert!(
+            !full_tool_name("github", "search_code").starts_with("mcp__"),
+            "插件全名不得与 MCP mcp__ 命名空间重叠"
+        );
+    }
+
+    #[test]
+    fn 拆全名_剥离ex前缀后按首个分隔符() {
+        assert_eq!(
+            split_full_name("ex__github__list_repos"),
             Some(("github".into(), "list_repos".into()))
         );
         assert_eq!(
-            split_full_name("gh__get_me_v2"),
+            split_full_name("ex__gh__get_me_v2"),
             Some(("gh".into(), "get_me_v2".into()))
         );
+        // 无 ex__ 前缀（MCP mcp__ / 内置名）→ None，回落内置分发
+        assert_eq!(split_full_name("github__list_repos"), None);
+        assert_eq!(split_full_name("mcp__github__list_repos"), None);
         assert_eq!(split_full_name("noseparator"), None);
-        assert_eq!(split_full_name("__tool"), None);
-        assert_eq!(split_full_name("plugin__"), None);
+        assert_eq!(split_full_name("ex__plugin__"), None);
+        assert_eq!(split_full_name("ex____tool"), None);
     }
 
     #[test]
@@ -1054,7 +1086,7 @@ mod tests {
         .unwrap();
         let mgr = PluginManager::load(&dir, reqwest::Client::new());
         assert!(mgr
-            .call_by_full_name("ghost__do", &serde_json::json!({}), "s", "D:/w")
+            .call_by_full_name("ex__ghost__do", &serde_json::json!({}), "s", "D:/w")
             .await
             .is_none());
         assert!(mgr
@@ -1062,7 +1094,7 @@ mod tests {
             .await
             .is_none());
         let r = mgr
-            .call_by_full_name("down__x", &serde_json::json!({}), "s", "D:/w")
+            .call_by_full_name("ex__down__x", &serde_json::json!({}), "s", "D:/w")
             .await
             .expect("已配置但未连接应返回结构化错误");
         assert_eq!(r["ok"], serde_json::json!(false));
@@ -1120,7 +1152,7 @@ mod tests {
             serde_json::json!("connected"),
             "应连接成功: {st:?}"
         );
-        assert_eq!(st[0]["tools"], serde_json::json!(["mock__echo"]));
+        assert_eq!(st[0]["tools"], serde_json::json!(["ex__mock__echo"]));
         // 状态不泄漏 vars 值（只有键名）
         let dumped = serde_json::to_string(&st).unwrap();
         assert!(
@@ -1138,7 +1170,7 @@ mod tests {
         // 调用：args 只含业务参数；session/cwd/token 走请求头
         let r = mgr
             .call_by_full_name(
-                "mock__echo",
+                "ex__mock__echo",
                 &serde_json::json!({ "x": "hi" }),
                 "sess-123",
                 "D:/MyFiles/workspace/rust/coder",

@@ -418,8 +418,8 @@ curl "http://127.0.0.1:7610/api/tools"
 # → {"builtin":true,"tools":[{"name":"read_file",...}],"mcp_tools":[...],"plugin_tools":[...]}
 ```
 
-`mcp_tools` 为已连接 MCP server 的工具（`<server>__<tool>`），`plugin_tools` 为已连接 HTTP 插件的工具
-（`<plugin>__<tool>`）。前端入口：「🧰 工具」弹窗（工具按来源分为内置 / MCP / 插件三组，默认折叠）。
+`mcp_tools` 为已连接 MCP server 的工具（`mcp__<server>__<tool>`），`plugin_tools` 为已连接 HTTP 插件的工具
+（`ex__<plugin>__<tool>`）。前端入口：「🧰 工具」弹窗（工具按来源分为内置 / MCP / 插件三组，默认折叠）。
 后台任务仅存于内存，主进程重启后丢失。
 
 ---
@@ -433,7 +433,7 @@ coder 支持两类外部工具来源，**互相独立**：
 | 协议 | JSON-RPC 双工（stdio / streamable HTTP） | 纯 REST 三端点 |
 | 实现 | `crates/app/src/mcp.rs` | `crates/app/src/plugins.rs` |
 | 配置 | `<数据目录>/mcp.json` | `<数据目录>/plugins.json` |
-| 工具全名 | `<server>__<tool>` | `<plugin>__<tool>` |
+| 工具全名 | `mcp__<server>__<tool>` | `ex__<plugin>__<tool>` |
 | 语言限制 | 需 MCP SDK | **任何语言**（只要能起 HTTP 服务） |
 
 ### 7.1 MCP server 配置

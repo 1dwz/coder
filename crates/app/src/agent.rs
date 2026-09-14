@@ -607,13 +607,12 @@ async fn run_exec(
                             Err(format!("内部错误：子代理工具应走并发路径: {name}"))
                         }
                         _ => {
-                            // MCP 外部工具优先（全名 `<server>__<tool>`）；都不匹配时归一化
-                            // 内置 fs/shell 工具名（模型常幻觉出 read-file / Read_File 等变体，
-                            // 直接透传会得到无信息的「未知工具」）。
-                            // 插件 manifest 的完整工具名优先于 MCP 的前缀解析。
-                            // 两者都使用 `name__tool`，插件工具名允许工具自身包含 `__`；
-                            // 先按已声明的完整名路由可避免 `github__search_repos` 被误送给
-                            // 同名 MCP server 并得到 unknown tool。
+                            // 外部工具按命名空间前缀归属：插件全名 `ex__<plugin>__<tool>`、
+                            // MCP 全名 `mcp__<server>__<tool>`，二者互不重叠（否则同名插件与
+                            // MCP server 会撞出重复工具名，上游以 400 拒收）。
+                            // 先按插件已声明的完整名匹配（ex__），未命中再看 MCP（mcp__）；
+                            // 都不匹配时归一化内置 fs/shell 工具名（模型常幻觉出 read-file /
+                            // Read_File 等变体，直接透传会得到无信息的「未知工具」）。
                             if state.plugins.owns_tool(&tool_name).await {
                                 match state
                                     .plugins
@@ -2038,7 +2037,7 @@ pub async fn build_system_prompt(
             lines.push(format!("- {name}：{text}"));
         }
         lines.push(
-            "上述指令来自工具插件（其工具名前缀为 `<插件名>__<工具名>`），描述如何使用这些工具；\
+            "上述指令来自工具插件（其工具名前缀为 `ex__<插件名>__<工具名>`），描述如何使用这些工具；\
              具体某个工具做什么见该工具的 description。"
                 .to_string(),
         );
