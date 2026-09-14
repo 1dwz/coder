@@ -166,6 +166,7 @@ mod tests {
     async fn 快照暴露完整性读数且通过时不降级() {
         let _guard = INTEGRITY_TEST_LOCK.lock().await;
         let (state, dir) = tmp_state("coder-health-integrity-ok");
+        crate::db::clear_integrity_status_for_test(); // 清除覆盖，回落真实缓存（新库已通过校验）
         assert!(state.db.quick_check().unwrap(), "新库应通过完整性校验");
         let snap = snapshot(&state).await;
         assert_eq!(snap["status"], "ok");
@@ -195,8 +196,8 @@ mod tests {
         assert_eq!(snap["db"]["integrity_ok"], false);
         assert_eq!(snap["db"]["ok"], true, "探针仍正常，降级只因完整性失败");
 
-        // 复原为未知态，避免污染同进程其它测试的读数
-        crate::db::set_integrity_status_for_test(None);
+        // 复原：清除覆盖，避免污染同进程其它测试的读数
+        crate::db::clear_integrity_status_for_test();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -205,10 +206,11 @@ mod tests {
     async fn 完整性未知时不降级() {
         let _guard = INTEGRITY_TEST_LOCK.lock().await;
         let (state, dir) = tmp_state("coder-health-integrity-unknown");
-        crate::db::set_integrity_status_for_test(None);
+        crate::db::set_integrity_status_for_test(None); // 强制未知读数
         let snap = snapshot(&state).await;
         assert_eq!(snap["status"], "ok", "未知读数不应误判为降级");
         assert!(snap["db"]["integrity_ok"].is_null(), "未知应序列化为 null");
+        crate::db::clear_integrity_status_for_test(); // 清除覆盖，避免污染同进程其它测试
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

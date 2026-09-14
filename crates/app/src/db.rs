@@ -23,16 +23,32 @@ pub struct Db(pub Arc<Mutex<Connection>>);
 /// 用整数而非 `bool`：需要一个「未知」态与「通过」区分开，前者不应让健康判定变红。
 static INTEGRITY_STATUS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 测试专用：直接设置完整性缓存读数（`None` = 未知），用于驱动健康快照的降级分支。
+/// 测试专用：完整性读数覆盖值。取值：`-1` = 不覆盖（走真实缓存）、`0` = 强制失败、
+/// `1` = 强制通过、`2` = 强制未知（null）。
+///
+/// 生产路径下恒为 `-1`。测试用它驱动健康快照的三个分支（未知/通过/失败），
+/// 且**不受并发 `Db::open`（其 `quick_check` 会写 [`INTEGRITY_STATUS`]）干扰**：
+/// 覆盖值优先于真实缓存，故多个测试并行跑时读数仍然确定。
+#[cfg(test)]
+static INTEGRITY_OVERRIDE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+
+/// 测试专用：设置完整性读数覆盖值（`None` = 强制未知；见 [`set_integrity_status_for_test`] 的姊妹函数）。
 #[cfg(test)]
 pub fn set_integrity_status_for_test(status: Option<bool>) {
     use std::sync::atomic::Ordering;
     let v = match status {
-        Some(true) => INTEGRITY_OK,
-        Some(false) => INTEGRITY_FAILED,
-        None => INTEGRITY_UNKNOWN,
+        Some(true) => 1,
+        Some(false) => 0,
+        None => 2,
     };
-    INTEGRITY_STATUS.store(v, Ordering::Relaxed);
+    INTEGRITY_OVERRIDE.store(v, Ordering::Relaxed);
+}
+
+/// 测试专用：清除完整性读数覆盖值（回落真实缓存）。
+#[cfg(test)]
+pub fn clear_integrity_status_for_test() {
+    use std::sync::atomic::Ordering;
+    INTEGRITY_OVERRIDE.store(-1, Ordering::Relaxed);
 }
 
 /// `INTEGRITY_STATUS` 的取值。
@@ -1236,6 +1252,37 @@ impl Db {
         Ok((prompt, completion, billed, cache_read, cache_write))
     }
 
+    /// 某主会话下**全部子代理子会话**的 token 用量合计（口径与 [`Db::message_token_totals`] 一致）。
+    ///
+    /// 子代理各建一个独立子会话（`subagent_runs.session_id`），其 token 消耗落在那些会话的
+    /// `messages` 里，主会话的 `message_token_totals` 自然看不到。顶栏「输入/输出」应为
+    /// **含子任务的总消耗**，故需按 `parent_session_id` 关联子会话再求和。
+    ///
+    /// 返回 (prompt_tokens, completion_tokens, prompt_实收, cache_read, cache_write)；
+    /// 无子代理时全部为 0。旧库若无 `subagent_runs` 表则返回全 0（不报错）。
+    pub fn subagent_token_totals(
+        &self,
+        parent_session_id: &str,
+    ) -> anyhow::Result<(i64, i64, i64, i64, i64)> {
+        let conn = self.lock()?;
+        if !table_exists(&conn, "subagent_runs")? {
+            return Ok((0, 0, 0, 0, 0));
+        }
+        let (prompt, completion, cache_read, cache_write): (i64, i64, i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(m.prompt_tokens), 0), COALESCE(SUM(m.completion_tokens), 0),
+                    COALESCE(SUM(m.cache_read_tokens), 0), COALESCE(SUM(m.cache_write_tokens), 0)
+             FROM messages m
+             WHERE m.session_id IN (
+                 SELECT session_id FROM subagent_runs
+                 WHERE parent_session_id=?1 AND session_id IS NOT NULL
+             )",
+            [parent_session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let billed = (prompt - cache_read - cache_write).max(0);
+        Ok((prompt, completion, billed, cache_read, cache_write))
+    }
+
     /// 会话最近一次 LLM 请求的输入 token 数（当前上下文占用，用于顶栏 current/context_window 展示）。
     /// 取值：最近一条带 prompt_tokens 的 assistant 消息；无则返回 0。
     pub fn last_prompt_tokens(&self, session_id: &str) -> anyhow::Result<i64> {
@@ -1382,8 +1429,19 @@ impl Db {
     /// 最近一次完整性校验结论：`None` = 尚未校验，`Some(true/false)` = 通过/失败。
     ///
     /// 只读缓存读数，不做实际校验——健康端点据此报告，避免每请求扫全库。
+    /// 测试下若设置了覆盖值（见 `set_integrity_status_for_test`），优先返回覆盖值，
+    /// 使多个测试并行运行（各自的 `Db::open` 都会写全局读数）时结果仍然确定。
     pub fn integrity_status(&self) -> Option<bool> {
         use std::sync::atomic::Ordering;
+        #[cfg(test)]
+        {
+            match INTEGRITY_OVERRIDE.load(Ordering::Relaxed) {
+                1 => return Some(true),
+                0 => return Some(false),
+                2 => return None,
+                _ => {}
+            }
+        }
         match INTEGRITY_STATUS.load(Ordering::Relaxed) {
             INTEGRITY_OK => Some(true),
             INTEGRITY_FAILED => Some(false),
@@ -2578,6 +2636,8 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         db.insert_message(&s.id, NewMessage::user("hello")).unwrap();
+        // 清除可能的测试覆盖值：本用例断言**真实缓存**读数
+        clear_integrity_status_for_test();
         // 显式再跑一次：库内容非空时仍应通过
         assert!(db.quick_check().unwrap(), "新建库应通过 quick_check");
         assert_eq!(
@@ -2639,6 +2699,8 @@ mod tests {
         }
         // 重新打开：`SELECT 1` 探针仍会通过（连接可用），但 quick_check 必须失败
         let db = Db::open(&dir).unwrap();
+        // 清除可能的测试覆盖值：本用例断言**真实缓存**读数
+        clear_integrity_status_for_test();
         assert!(
             db.health_probe().is_ok(),
             "前置对照：损坏的库上 SELECT 1 探针仍会通过（这正是需要 quick_check 的原因）"

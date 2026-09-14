@@ -327,26 +327,65 @@ async fn list_messages(
     }
 }
 
-/// 会话 token 汇总：prompt 原始总计 / 输出总计 / 输入实收（扣缓存） / 缓存读 / 缓存写。
-/// 前端顶栏展示「输入总 / 输出总 / 当前上下文」。
+/// 会话 token 汇总：主会话合计 + 子代理子会话合计 + 合并总计 + 缓存命中率。
+///
+/// 顶栏「输入/输出」应为**含子任务的总消耗**：子代理各自在独立子会话里执行，其 usage
+/// 不在主会话 messages 中，必须按 `subagent_runs.parent_session_id` 关联求和。
+///
+/// 缓存命中率 = 缓存读 / 全部输入（缓存读 + 实收 + 缓存写），以**千分比整数**返回，
+/// 避免浮点误差；分母为 0 时返回 0（无输入 → 无命中率可言）。
 async fn session_tokens(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    match state.db.message_token_totals(&id) {
-        Ok((prompt, completion, billed, cache_read, cache_write)) => {
+    let main = state.db.message_token_totals(&id);
+    let sub = state.db.subagent_token_totals(&id);
+    match (main, sub) {
+        (Ok(main), Ok(sub)) => {
+            let (p0, c0, b0, r0, w0) = main;
+            let (p1, c1, b1, r1, w1) = sub;
             let current_prompt = state.db.last_prompt_tokens(&id).unwrap_or(0);
+            // 合并总计（主会话 + 子代理子会话）
+            let prompt = p0 + p1;
+            let completion = c0 + c1;
+            let billed = b0 + b1;
+            let cache_read = r0 + r1;
+            let cache_write = w0 + w1;
+            let input_total = cache_read + billed + cache_write;
+            let hit_permille = if input_total > 0 {
+                cache_read * 1000 / input_total
+            } else {
+                0
+            };
             Json(serde_json::json!({
+                // 合并总计（含子代理）：顶栏展示用
                 "prompt_tokens": prompt,
                 "completion_tokens": completion,
                 "prompt_tokens_billed": billed,
                 "cache_read_tokens": cache_read,
                 "cache_write_tokens": cache_write,
                 "current_prompt_tokens": current_prompt,
+                // 缓存命中率（千分比整数，如 875 = 87.5%）
+                "cache_hit_permille": hit_permille,
+                // 主会话 / 子代理分开返回：便于前端区分「主任务」与「子任务」消耗
+                "main": {
+                    "prompt_tokens": p0,
+                    "completion_tokens": c0,
+                    "prompt_tokens_billed": b0,
+                    "cache_read_tokens": r0,
+                    "cache_write_tokens": w0,
+                },
+                "subagent": {
+                    "prompt_tokens": p1,
+                    "completion_tokens": c1,
+                    "prompt_tokens_billed": b1,
+                    "cache_read_tokens": r1,
+                    "cache_write_tokens": w1,
+                },
             }))
             .into_response()
         }
-        Err(e) => server_err(e),
+        (Err(e), _) | (_, Err(e)) => server_err(e),
     }
 }
 

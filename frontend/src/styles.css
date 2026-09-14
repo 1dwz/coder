@@ -860,6 +860,8 @@ button.pk-foot:hover { color: var(--accent); }
 /* ---------- Token 面板：输入/输出上下箭头区分 ---------- */
 .tokens-chip .tk.up b { color: var(--accent); }
 .tokens-chip .tk.down b { color: #b48cff; }
+.tokens-chip .tk.cache b { color: #4fd6a3; }
+.tokens-chip .tk.sub { color: #d6a44f; font-weight: 600; }
 
 /* ---------- 子代理任务卡：直接嵌入消息流，按任务展示执行过程 ---------- */
 .subagent-task-list { display: flex; flex-direction: column; gap: 10px; margin: 3px 0 14px; }

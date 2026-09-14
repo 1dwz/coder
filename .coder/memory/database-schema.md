@@ -95,6 +95,26 @@
   `CODER_DATA_DIR` 指向副本后运行 `coder.exe`，再用 sqlite3 检查
   `PRAGMA integrity_check` / `page_count` / `freelist_count` 与各表行数。
 
+## Token 用量与子代理消耗的汇总口径（2026-09-14）
+
+- `GET /api/sessions/:id/tokens` 返回**含子代理的总消耗**（顶栏展示口径），并额外给出 `main` 与 `subagent` 两个分段：
+  - 顶层 `prompt_tokens` / `completion_tokens` / `prompt_tokens_billed` / `cache_read_tokens` / `cache_write_tokens` = 主会话 + 子代理子会话的合计。
+  - `main` = `message_token_totals(session_id)`；`subagent` = `subagent_token_totals(session_id)`（按 `subagent_runs.parent_session_id` 关联子会话的 `messages` 求和）。
+  - `cache_hit_permille` = `cache_read * 1000 / (cache_read + billed + cache_write)`（整数千分比，分母为 0 时返回 0）。
+- 子代理各自在**独立子会话**（标题前缀 `[子代理]`）执行，其 usage **不随主会话 SSE 下发**（`subagent.rs` 不发 usage 事件）。因此流式期间顶栏只能累加主会话 usage，子代理消耗仅在**加载会话 / 回合结束**时由 `GET /tokens` 刷新。
+- 前端 `sessionTokens` 状态顶层字段恒为**主会话**口径（供 SSE `usage` 累加），子代理消耗另存 `subagent` 字段，展示时相加，避免重复计数。
+- `Db::subagent_token_totals` 在 `subagent_runs` 表不存在（旧库）时返回全 0，不报错。
+
+## 测试隔离：进程级全局读数的污染（踩过的坑）
+
+`INTEGRITY_STATUS` / `INTEGRITY_OVERRIDE` 是**进程级静态**，而 `Db::open` 每次都跑 `quick_check` 并写它。
+并行测试下，任何模块的 `Db::open` 都会覆盖该读数，导致 `health::tests` 里断言「未知/通过/失败」的用例随机失败。
+
+解法（已落地）：测试用**独立覆盖值** `INTEGRITY_OVERRIDE`（`-1`=不覆盖、`0`=强制失败、`1`=强制通过、`2`=强制未知），
+`integrity_status()` 优先返回覆盖值，故与并发 `Db::open` 的真实缓存写互不干扰：
+- `set_integrity_status_for_test(Some(b))` = 强制通过/失败；`set_integrity_status_for_test(None)` = **强制未知**（非「清除」）。
+- `clear_integrity_status_for_test()` = 清除覆盖，回落真实缓存（断言真实读数的用例在开头调用它）。
+
 ## sqlite3 CLI 用法（本机）
 
 guard 会拦截裸 `sqlite3`（判定为交互式）。可行写法：把 SQL 写成文件后用

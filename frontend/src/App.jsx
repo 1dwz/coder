@@ -115,6 +115,18 @@ const fmtToken = (n) => {
   return (v / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'm'
 }
 
+/// 缓存命中率（百分比文本）。入参为「全部输入」的构成三件套：
+/// 命中(cache_read) / 实收(billed) / 新写(cache_write)。命中率 = 命中 / 三者之和。
+/// 分母为 0（无任何输入）时返回 '—'，不谎报 0%。
+const cacheHitRate = (read, billed, write) => {
+  const r = Math.max(0, Number(read) || 0)
+  const total = r + Math.max(0, Number(billed) || 0) + Math.max(0, Number(write) || 0)
+  if (total <= 0) return '—'
+  const pct = (r / total) * 100
+  // 整数优先（87%）；不足 1 位小数时保留 1 位（87.5%）
+  return `${pct >= 10 || pct === 0 ? Math.round(pct) : pct.toFixed(1)}%`
+}
+
 // ---------------- 图片：粘贴 / 拖拽 → base64 ----------------
 /// 允许的图片 MIME（粘贴/拖拽过滤，非图片直接忽略）。
 const IMAGE_MIME_RE = /^image\/(png|jpe?g|gif|webp|bmp)$/i
@@ -1364,6 +1376,9 @@ export default function App() {
   const [sessionTokens, setSessionTokens] = useState({
     prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0,
     cache_read_tokens: 0, cache_write_tokens: 0,
+    // 子代理子会话消耗（来自 GET /tokens 的 subagent 段；流式期间不更新，
+    // 因为它不在主会话 SSE 里 —— 运行结束时会刷新为 DB 权威值）
+    subagent: { prompt_tokens_billed: 0, completion_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
   })                                       // 顶栏 token 面板：切会话读历史汇总，流式期间累加本轮
   const [mention, setMention] = useState(null)          // { type: '@'|'/', start, query }
   const [mentionItems, setMentionItems] = useState([])
@@ -1906,6 +1921,26 @@ export default function App() {
     }
   }
 
+  /// 空 token 面板（切会话/新建/删除时的复位值）。含 subagent 子段，保证结构一致。
+  const emptyTokens = () => ({
+    prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0,
+    cache_read_tokens: 0, cache_write_tokens: 0,
+    subagent: { prompt_tokens_billed: 0, completion_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
+  })
+
+  /// 把 GET /api/sessions/:id/tokens 的响应映射为面板状态。
+  /// 顶层三段 = 主会话（流式期间在其上累加），subagent 段单独存放（仅 DB 权威值）。
+  const tokensFromApi = (t) => ({
+    prompt_tokens_billed: t?.prompt_tokens_billed || 0,
+    completion_tokens: t?.completion_tokens || 0,
+    current_prompt_tokens: t?.current_prompt_tokens || 0,
+    cache_read_tokens: t?.cache_read_tokens || 0,
+    cache_write_tokens: t?.cache_write_tokens || 0,
+    subagent: t?.subagent || {
+      prompt_tokens_billed: 0, completion_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+    },
+  })
+
   // 恢复运行中任务：user 行 + 空 assistant，后续由事件重放（seq 0 起）逐步重建工具卡/文本/usage。
   // 重放完整覆盖 run 已产生的事件（delta 中间文本、进行中工具卡等都在事件日志里），因此视图可精确还原。
   function restoreRun(s, run, history = []) {
@@ -1951,7 +1986,7 @@ export default function App() {
     turnRef.current = { assistantId: null }
     localStorage.setItem('coder:session', s.id) // 记住当前会话：F5 后自动回来并恢复运行中任务
     // 切会话先清 token 面板，再从后端拉历史汇总（含最近一次 prompt_tokens 作为"当前上下文占用"）
-    setSessionTokens({ prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
+    setSessionTokens(emptyTokens())
     // 切走后旧回合不再影响新会话视图；新会话自身无在途回合 → 复位 busy/反馈
     setRunPhase(null)
     setBusy(false)
@@ -1966,13 +2001,7 @@ export default function App() {
       ])
       // 会话代际守卫：await 期间用户已切到别的会话/新建会话 → 本响应已过期，整体丢弃（不覆盖新视图）
       if (sessionEpochRef.current !== myEpoch) return
-      setSessionTokens({
-        prompt_tokens_billed: tokens.prompt_tokens_billed || 0,
-        completion_tokens: tokens.completion_tokens || 0,
-        current_prompt_tokens: tokens.current_prompt_tokens || 0,
-        cache_read_tokens: tokens.cache_read_tokens || 0,
-        cache_write_tokens: tokens.cache_write_tokens || 0,
-      })
+      setSessionTokens(tokensFromApi(tokens))
       const history = backfillToolArgs(rawMessages)
       if (ar?.run && (ar.run.status === 'pending' || ar.run.status === 'running')) {
         restoreRun(s, ar.run, history)
@@ -2012,7 +2041,7 @@ export default function App() {
       // 新会话：输入区清空（草稿隔离——不继承上一个会话的未发送内容）
       restoreDraft(s.id)
       setBusy(false); setRunPhase(null)
-      setSessionTokens({ prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
+      setSessionTokens(emptyTokens())
     } catch (e) { setError(String(e.message || e)) }
   }
 
@@ -2282,14 +2311,9 @@ export default function App() {
       // 回合结束 → 队列可能已被后端自动推进（下一个任务开始 / 剩余数变化），刷新队列面板
       refreshQueue()
       if (sid) {
+        // 回合结束 → 重新拉取权威汇总（含子代理子会话消耗，流式期间不可见）
         getSessionTokens(sid).then((t) => {
-          setSessionTokens({
-            prompt_tokens_billed: t.prompt_tokens_billed || 0,
-            completion_tokens: t.completion_tokens || 0,
-            current_prompt_tokens: t.current_prompt_tokens || 0,
-            cache_read_tokens: t.cache_read_tokens || 0,
-            cache_write_tokens: t.cache_write_tokens || 0,
-          })
+          setSessionTokens(tokensFromApi(t))
         }).catch(() => {})
       }
     } else if (isLastTurn) {
@@ -2720,29 +2744,42 @@ export default function App() {
               <span>工作目录</span>
               <span className="chip">{current.cwd}</span>
               <span className="spacer" />
-              {/* Token 面板：输入总（实收，扣除缓存读写）· 输出总 · 当前上下文占用/context_window。
-                  数据源：切会话时从 GET /api/sessions/:id/tokens 读历史汇总，
-                  流式期间由 SSE usage 事件（后端从 provider 响应提取）逐次累加。 */}
-              {((sessionTokens.prompt_tokens_billed || 0) > 0 ||
-                (sessionTokens.completion_tokens || 0) > 0 ||
-                (sessionTokens.current_prompt_tokens || 0) > 0) && (
-                <span className="tokens-chip" title={[
-                  `输入总（实收，已扣除缓存读写）: ${fmtToken(sessionTokens.prompt_tokens_billed || 0)} tokens`,
-                  `输出总: ${fmtToken(sessionTokens.completion_tokens || 0)} tokens`,
-                  contextWindow > 0
-                    ? `当前上下文占用 / 上下文窗口: ${fmtToken(sessionTokens.current_prompt_tokens || 0)}/${fmtToken(contextWindow)}`
-                    : `当前上下文占用: ${fmtToken(sessionTokens.current_prompt_tokens || 0)} tokens（未配置上下文窗口）`,
-                  (sessionTokens.cache_read_tokens || sessionTokens.cache_write_tokens)
-                    ? `缓存: 命中 ${fmtToken(sessionTokens.cache_read_tokens || 0)} · 新写 ${fmtToken(sessionTokens.cache_write_tokens || 0)}`
-                    : '',
-                ].filter(Boolean).join('\n')}>
-                  <span className="tk up" title="输入（实收，已扣除缓存读写）"><b>↑ {fmtToken(sessionTokens.prompt_tokens_billed || 0)}</b></span>
-                  <span className="tk down" title="输出"><b>↓ {fmtToken(sessionTokens.completion_tokens || 0)}</b></span>
-                  {contextWindow > 0
-                    ? <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b>/{fmtToken(contextWindow)}</span>
-                    : <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b></span>}
-                </span>
-              )}
+              {/* Token 面板：输入总（实收，扣除缓存读写）· 输出总 · 缓存命中率 · 当前上下文占用/context_window。
+                  数据源：切会话时从 GET /api/sessions/:id/tokens 读历史汇总（含子代理子会话消耗），
+                  流式期间由 SSE usage 事件（后端从 provider 响应提取）逐次累加（仅主会话）。
+                  子代理消耗来自 DB，仅在加载/回合结束时刷新（其用量不经主会话 SSE 下发）。 */}
+              {(() => {
+                const sa = sessionTokens.subagent || {}
+                const billed = (sessionTokens.prompt_tokens_billed || 0) + (sa.prompt_tokens_billed || 0)
+                const completion = (sessionTokens.completion_tokens || 0) + (sa.completion_tokens || 0)
+                const cacheRead = (sessionTokens.cache_read_tokens || 0) + (sa.cache_read_tokens || 0)
+                const cacheWrite = (sessionTokens.cache_write_tokens || 0) + (sa.cache_write_tokens || 0)
+                const hasSub = (sa.prompt_tokens_billed || 0) + (sa.completion_tokens || 0) > 0
+                if (billed === 0 && completion === 0 && (sessionTokens.current_prompt_tokens || 0) === 0) return null
+                const hit = cacheHitRate(cacheRead, billed, cacheWrite)
+                return (
+                  <span className="tokens-chip" title={[
+                    `输入总（实收，已扣除缓存读写）: ${fmtToken(billed)} tokens${hasSub ? '（含子代理）' : ''}`,
+                    `输出总: ${fmtToken(completion)} tokens${hasSub ? '（含子代理）' : ''}`,
+                    `缓存命中率: ${hit}`,
+                    `缓存: 命中 ${fmtToken(cacheRead)} · 新写 ${fmtToken(cacheWrite)}`,
+                    contextWindow > 0
+                      ? `当前上下文占用 / 上下文窗口: ${fmtToken(sessionTokens.current_prompt_tokens || 0)}/${fmtToken(contextWindow)}`
+                      : `当前上下文占用: ${fmtToken(sessionTokens.current_prompt_tokens || 0)} tokens（未配置上下文窗口）`,
+                    hasSub
+                      ? `子代理消耗: 输入 ${fmtToken(sa.prompt_tokens_billed || 0)} · 输出 ${fmtToken(sa.completion_tokens || 0)}`
+                      : '',
+                  ].filter(Boolean).join('\n')}>
+                    <span className="tk up" title="输入（实收，已扣除缓存读写，含子代理）"><b>↑ {fmtToken(billed)}</b></span>
+                    <span className="tk down" title="输出（含子代理）"><b>↓ {fmtToken(completion)}</b></span>
+                    <span className="tk cache" title="缓存命中率 = 缓存命中 / 全部输入"><b>⚡ {hit}</b></span>
+                    {contextWindow > 0
+                      ? <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b>/{fmtToken(contextWindow)}</span>
+                      : <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b></span>}
+                    {hasSub && <span className="tk sub" title="含子代理消耗">♙</span>}
+                  </span>
+                )
+              })()}
 
             </div>
             <div className="messages">
