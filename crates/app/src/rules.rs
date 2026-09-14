@@ -281,13 +281,13 @@ pub fn collect_root_files(cwd: &str) -> Vec<String> {
     };
     let mut entries: Vec<(bool, String)> = rd
         .flatten()
-        .filter_map(|e| {
+        .map(|e| {
             // 用 file_type() 而非 metadata()：前者不跟随符号链接，
             // 避免 Windows 上目录联接被展开成目标类型。
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let name = e.file_name().to_string_lossy().into_owned();
             let name = if is_dir { format!("{name}/") } else { name };
-            Some((is_dir, name))
+            (is_dir, name)
         })
         .collect();
     entries.sort_by(|a, b| {

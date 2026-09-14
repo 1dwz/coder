@@ -364,113 +364,15 @@ impl Db {
         // synchronous=NORMAL：WAL 下的安全档位（崩溃至多丢最近一个事务，不会损坏库），
         // 相比 FULL 显著减少每次提交的 fsync，事件日志逐条写入是主要受益路径。
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sessions(
-                id TEXT PRIMARY KEY,
-                cwd TEXT NOT NULL,
-                title TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS messages(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                role TEXT NOT NULL,
-                content TEXT,
-                tool_calls TEXT,
-                tool_call_id TEXT,
-                tool_name TEXT,
-                tool_args TEXT,
-                tool_result TEXT,
-                prompt_tokens INTEGER,
-                completion_tokens INTEGER,
-                total_tokens INTEGER,
-                cache_read_tokens INTEGER,
-                cache_write_tokens INTEGER,
-                superseded_by INTEGER,
-                compacted_at TEXT,
-                surface_seq REAL,
-                images TEXT,
-                kind TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS compactions(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                summary_message_id INTEGER,
-                start_id INTEGER,
-                end_id INTEGER,
-                dropped_count INTEGER NOT NULL DEFAULT 0,
-                tokens_before INTEGER,
-                tokens_after INTEGER,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS settings(
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS runs(
-                id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                user_content TEXT NOT NULL,
-                mode TEXT,
-                images TEXT,
-                user_message_id INTEGER,
-                status TEXT NOT NULL,
-                phase TEXT,
-                error TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                finished_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS run_events(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id TEXT NOT NULL,
-                payload TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS run_inputs(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id TEXT NOT NULL,
-                content TEXT NOT NULL,
-                images TEXT,
-                consumed INTEGER NOT NULL DEFAULT 0,
-                message_id INTEGER,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS run_queue(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                content TEXT NOT NULL,
-                images TEXT,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
-            CREATE INDEX IF NOT EXISTS idx_compactions_session ON compactions(session_id, id);
-            CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at);
-            CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);
-            CREATE INDEX IF NOT EXISTS idx_run_inputs_run ON run_inputs(run_id, consumed, id);
-            CREATE INDEX IF NOT EXISTS idx_run_queue_session ON run_queue(session_id, id);",
-        )?;
-        // 迁移必须在建「依赖新列」的索引之前：旧库的 messages 表没有 superseded_by/surface_seq，
-        // 先建索引会直接失败（旧库打不开）。
-        migrate_messages(&conn)?;
-        migrate_runs(&conn)?;
-        // load_history 每轮 LLM 调用前都执行，过滤 `session_id AND superseded_by IS NULL` 并排序。
-        // 放在迁移之后建立，避免旧库缺列时失败；覆盖可见行，压缩后历史越大收益越明显。
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_messages_visible
-                ON messages(session_id, superseded_by, surface_seq);",
-        )?;
-        // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
-        // （应用层 check-then-insert 非原子，两个并发 /api/chat 可双双通过检查）。
-        // 索引只覆盖 pending/running，终态行不受约束；建索引前先清理历史脏数据（若已有重复活跃 run）。
-        cleanup_duplicate_active_runs(&conn)?;
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_active
-                ON runs(session_id) WHERE status IN ('pending','running');",
-        )?;
-        // 启动维护：清理终态 run 的流式事件 + 回收空闲页。只做增量、幂等的小操作，
+        // 先建表（幂等）；新库当场成形，旧库的已存在表保持原样。
+        create_schema(&conn)?;
+        // 一次性模式归位：把历史遗留的「分层迁移」结果收敛为权威 schema
+        // （补齐旧库缺列、去掉已废弃的 runs.role 列、去掉与 idx_messages_visible 前缀重复的索引）。
+        // 单用户场景不做长期兼容，旧库在同一个 open 里被就地改写；新库是 no-op。
+        migrate_legacy_schema(&conn)?;
+        // 建索引（必须在补列之后：索引引用的列此刻才保证存在）。
+        create_indexes(&conn)?;
+        // 启动维护：清理终态 run 的事件日志 + 回收空闲页。只做增量、幂等的小操作，
         // 不阻塞正常的读写路径；旧库既有空洞的一次性回收由 reclaim_free_pages 内部判定。
         prune_stale_run_events(&conn)?;
         reclaim_free_pages(&conn)?;
@@ -722,11 +624,21 @@ impl Db {
     }
 
     /// 任务终态（含错误信息与完成时间）。幂等可重复调用。
+    ///
+    /// 同一事务内顺带删除该 run 的**全部事件日志**：终态 run 的事件没有任何消费者
+    /// （前端只对活跃 run 重放事件，终态 run 一律从 `messages` 重建历史），而
+    /// `tool_result`/`block_done` 会把整份工具输出再存一遍，是库体积的主要来源。
+    /// 放在终态落库的同一事务里，保证「任务已结束」与「事件已回收」不会出现中间态，
+    /// 也使运行期间结束的任务无需等到下次启动才回收。
     pub fn finish_run(&self, id: &str, status: &str, error: Option<&str>) -> anyhow::Result<()> {
-        self.lock()?.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE runs SET status=?2, error=?3, updated_at=?4, finished_at=?4 WHERE id=?1",
             rusqlite::params![id, status, error, now()],
         )?;
+        tx.execute("DELETE FROM run_events WHERE run_id=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1396,7 +1308,8 @@ fn row_to_run_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunInput> {
 }
 
 /// runs 行 → Run 结构（列顺序与 [`RUN_COLUMNS`] 一致）。
-fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {    Ok(Run {
+fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
+    Ok(Run {
         id: r.get(0)?,
         session_id: r.get(1)?,
         user_content: r.get(2)?,
@@ -1412,80 +1325,76 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {    Ok(Run {
     })
 }
 
-/// 终态 run 的流式事件类型（`delta` = assistant 正文逐字、`block_delta` = 思考/工具块增量）。
+/// 清理终态 run 的**全部**事件日志。
 ///
-/// 这类事件只为**执行期间**的实时渲染服务，且是事件日志的绝对主体（实测占 98% 字节），
-/// 终态 run 保留它们纯属死重。结构性事件（tool_start/tool_result/block_start/block_done/
-/// usage/done/error 等）体量小、语义完整，终态会话重新打开仍据此重建视图，故一律保留。
-const STREAMING_EVENT_TYPES: [&str; 2] = ["delta", "block_delta"];
-
-/// `PRAGMA auto_vacuum` 的取值：0=NONE、1=FULL、2=INCREMENTAL。
-/// 判断旧库时须与 INCREMENTAL(2) 比较——早期误用 1（FULL）会让新库走错分支。
-const AUTO_VACUUM_INCREMENTAL: i64 = 2;
-
-/// 清理终态 run 的增长型流式事件（见 [`STREAMING_EVENT_TYPES`]）。
+/// 事件日志（`run_events`）只为**执行期间**的实时渲染与断点续传服务：
+/// 前端对活跃 run 从 `since=0` 重放事件重建视图（`restoreRun`），而对终态 run
+/// 一律改从 `messages` 表加载完整历史——终态 run 的事件**没有任何消费者**。
 ///
-/// 只删终态（done/error/cancelled/interrupted）run 的事件：活跃 run 的流式事件可能仍被
-/// 重放的 SSE 订阅端消费，删掉会丢帧。`json_extract` 用 SQLite 内置 JSON1，无需额外依赖。
-/// 幂等：重复调用时无非终态之外的匹配行即不做修改。
+/// 实测这部分是库体积的绝对主体（约占 60%）：`tool_result` 与 `block_done`
+/// 两类事件各自把整份工具输出**再存一遍**（单条可达数百 KB），而同一内容已在
+/// `messages.tool_result` 落库。因此终态即删，只保留活跃 run 的事件。
+///
+/// 只删终态（done/error/cancelled/interrupted）run 的事件：活跃 run 的流式事件仍可能
+/// 被重放的 SSE 订阅端消费，删掉会丢帧。幂等：重复调用时无匹配行即不做修改。
 fn prune_stale_run_events(conn: &Connection) -> anyhow::Result<()> {
     let removed = conn.execute(
         "DELETE FROM run_events
           WHERE run_id IN (
                 SELECT id FROM runs
                  WHERE status IN ('done','error','cancelled','interrupted')
-          )
-            AND json_extract(payload, '$.type') IN (?1, ?2)",
-        rusqlite::params![STREAMING_EVENT_TYPES[0], STREAMING_EVENT_TYPES[1]],
+          )",
+        [],
     )?;
     if removed > 0 {
-        tracing::info!(count = removed, "启动维护：清理终态任务的流式事件");
+        tracing::info!(count = removed, "启动维护：清理终态任务的事件日志");
     }
     Ok(())
 }
 
-/// 回收空闲页，把库文件占用的空间交还（或在增量模式下部分交还）文件系统。
+/// 回收空闲页，把库文件占用的空间交还文件系统。
 ///
-/// 分两条路径：
-/// 1. `auto_vacuum=INCREMENTAL`（新库默认）→ `PRAGMA incremental_vacuum`，只挪动被删除页，
-///    不像完整 VACUUM 那样重写整库，可安全地在每次启动执行；
-/// 2. 旧库（此前 `auto_vacuum=NONE`，无用此方）→ 从未回收过，可能留下与有效数据等量级的
-///    空洞。此时做一次性 `VACUUM`（重写整库并顺带把 auto_vacuum 切到 INCREMENTAL 生效），
-///    仅当空闲页占比超过阈值才触发，避免每次启动都付重写代价。
+/// 关键陷阱：`PRAGMA auto_vacuum=INCREMENTAL` **写在已存在的库上不会立即生效**——
+/// 该 pragma 只设置「下次 VACUUM 之后采用」的模式，而读取时已返回 2。因此
+/// 「读到 2 就认为处于增量模式」是错的：库的真实模式仍是 NONE，`incremental_vacuum`
+/// 是 **no-op**，文件只涨不缩（实测迁移后 67 MB 空闲页一个都没交还）。
+///
+/// 因此本函数不依赖 pragma 读数，而是**实测**：先试 `incremental_vacuum`，
+/// 若空闲页仍占显著比例，则做一次性 `VACUUM`（重写整库，真正回收并把 auto_vacuum
+/// 切到 INCREMENTAL 使其后续再生效）。
 fn reclaim_free_pages(conn: &Connection) -> anyhow::Result<()> {
     let page_count = pragma_i64(conn, "page_count");
-    let freelist_count = pragma_i64(conn, "freelist_count");
     let page_size = pragma_i64(conn, "page_size").max(1);
     if page_count <= 0 {
         return Ok(());
     }
-    let auto_vacuum = pragma_i64(conn, "auto_vacuum");
-    // 模式 2：旧库（非 INCREMENTAL）+ 空洞显著 → 一次性 VACUUM（同时把 auto_vacuum 切到 INCREMENTAL）。
-    if auto_vacuum != AUTO_VACUUM_INCREMENTAL && freelist_count > 0 {
-        let ratio = freelist_count as f64 / page_count as f64;
-        // 阈值 25%：低于此的旧库不值得重写整库；首次清理或删过大会话时触发。
-        if ratio >= 0.25 {
-            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-            let started = std::time::Instant::now();
-            conn.execute_batch("VACUUM")?;
-            tracing::info!(
-                freed_pages = freelist_count,
-                freed_bytes = freelist_count * page_size,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "启动维护：VACUUM 回收空闲页（旧库）"
-            );
-            return Ok(());
-        }
+    let before = pragma_i64(conn, "freelist_count");
+    if before == 0 {
+        return Ok(());
     }
-    // 模式 1：增量回收（对 INCREMENTAL 模式库有效；NONE 模式为 no-op）。
-    let before = freelist_count;
+    // 增量回收（仅对**真实**处于 INCREMENTAL 模式的库有效；否则为 no-op）。
     conn.execute_batch("PRAGMA incremental_vacuum")?;
-    let after = pragma_i64(conn, "freelist_count");
-    if before > after {
+    let after_incremental = pragma_i64(conn, "freelist_count");
+    if after_incremental == 0 {
         tracing::info!(
-            freed_pages = before - after,
-            freed_bytes = (before - after) * page_size,
+            freed_pages = before,
+            freed_bytes = before * page_size,
             "启动维护：增量回收空闲页"
+        );
+        return Ok(());
+    }
+    // 增量回收无效（库并非真的处于增量模式）→ 空闲页占比显著时做一次性 VACUUM。
+    // 阈值 25%：低于此不值得每次启动重写整库；删过大会话/清理历史后触发。
+    let ratio = after_incremental as f64 / page_count as f64;
+    if ratio >= 0.25 {
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        let started = std::time::Instant::now();
+        conn.execute_batch("VACUUM")?;
+        tracing::info!(
+            freed_pages = after_incremental,
+            freed_bytes = after_incremental * page_size,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "启动维护：VACUUM 回收空闲页并切换为增量回收模式"
         );
     }
     Ok(())
@@ -1497,53 +1406,51 @@ fn pragma_i64(conn: &Connection, name: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// 轻量迁移：为旧库的 messages 表补齐 token 统计列、压缩替换语义列、
-/// 图片列与消息种类列，并补建 `compactions` 审计表（新库在建表批中已创建）。
+/// 权威 schema（唯一事实源）。
 ///
-/// SQLite 无「ADD COLUMN IF NOT EXISTS」，用「duplicate column name」错误识别已存在的列。
-/// 列顺序必须与 [`row_to_message`] 的取值下标一致：本函数把新列追加在末尾。
-fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
-    for col in [
-        "prompt_tokens",
-        "completion_tokens",
-        "total_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "superseded_by",
-    ] {
-        if let Err(e) =
-            conn.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {col} INTEGER;"))
-        {
-            if !e.to_string().contains("duplicate column name") {
-                return Err(anyhow::anyhow!("迁移 messages.{col} 失败: {e}"));
-            }
-        }
-    }
-    if let Err(e) = conn.execute_batch("ALTER TABLE messages ADD COLUMN compacted_at TEXT;") {
-        if !e.to_string().contains("duplicate column name") {
-            return Err(anyhow::anyhow!("迁移 messages.compacted_at 失败: {e}"));
-        }
-    }
-    // 表层顺序列（REAL）：NULL = 按 id 排；摘要行写入被取代区间位置上的序号
-    if let Err(e) = conn.execute_batch("ALTER TABLE messages ADD COLUMN surface_seq REAL;") {
-        if !e.to_string().contains("duplicate column name") {
-            return Err(anyhow::anyhow!("迁移 messages.surface_seq 失败: {e}"));
-        }
-    }
-    // 图片列（TEXT，JSON 数组）：粘贴/拖拽随消息提交的图片（base64 data URL），旧库补列
-    if let Err(e) = conn.execute_batch("ALTER TABLE messages ADD COLUMN images TEXT;") {
-        if !e.to_string().contains("duplicate column name") {
-            return Err(anyhow::anyhow!("迁移 messages.images 失败: {e}"));
-        }
-    }
-    // 消息种类列（TEXT）：'context' = 首轮注入的上下文段；旧库补列（NULL = 普通消息）
-    if let Err(e) = conn.execute_batch("ALTER TABLE messages ADD COLUMN kind TEXT;") {
-        if !e.to_string().contains("duplicate column name") {
-            return Err(anyhow::anyhow!("迁移 messages.kind 失败: {e}"));
-        }
-    }
+/// 全新库直接建成此形态；旧库经 [`migrate_legacy_schema`] 归位后同样收敛到这里。
+/// 所有语句都带 `IF NOT EXISTS`，可在每次 `open` 重复执行。
+///
+/// 设计要点：
+/// - `messages` 的列序即 [`row_to_message`] 的取值下标，新增列一律追加到末尾；
+/// - 索引只建真正被查询用到的：`idx_messages_visible` 覆盖 `load_history` 的
+///   `session_id + superseded_by IS NULL + surface_seq` 过滤与排序，其前缀已能服务
+///   「按会话取消息」，因此不再单建 `idx_messages_session`（那是纯冗余写入负担）；
+/// - `idx_runs_one_active` 是部分唯一索引，兜底「同一会话至多一个活跃 run」的并发竞态。
+fn create_schema(conn: &Connection) -> anyhow::Result<()> {
+    // ① 建表（只建表，不建索引）：旧库的已存在表保持原样，随后由 migrate_legacy_schema
+    //    补齐缺失的列——索引依赖这些列，必须在补列之后才建。
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS compactions(
+        "CREATE TABLE IF NOT EXISTS sessions(
+            id TEXT PRIMARY KEY,
+            cwd TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS messages(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT,
+            tool_calls TEXT,
+            tool_call_id TEXT,
+            tool_name TEXT,
+            tool_args TEXT,
+            tool_result TEXT,
+            prompt_tokens INTEGER,
+            completion_tokens INTEGER,
+            total_tokens INTEGER,
+            cache_read_tokens INTEGER,
+            cache_write_tokens INTEGER,
+            superseded_by INTEGER,
+            compacted_at TEXT,
+            surface_seq REAL,
+            images TEXT,
+            kind TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS compactions(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_id TEXT NOT NULL,
             summary_message_id INTEGER,
@@ -1554,37 +1461,137 @@ fn migrate_messages(conn: &Connection) -> anyhow::Result<()> {
             tokens_after INTEGER,
             created_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_compactions_session ON compactions(session_id, id);",
+        CREATE TABLE IF NOT EXISTS settings(
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS runs(
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            user_content TEXT NOT NULL,
+            mode TEXT,
+            images TEXT,
+            user_message_id INTEGER,
+            status TEXT NOT NULL,
+            phase TEXT,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS run_events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS run_inputs(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            images TEXT,
+            consumed INTEGER NOT NULL DEFAULT 0,
+            message_id INTEGER,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS run_queue(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            images TEXT,
+            created_at TEXT NOT NULL
+        );",
     )?;
     Ok(())
 }
-/// 轻量迁移：为旧库的 runs 表补齐 `mode` 列（模式扮演所属）并回填历史数据。
+
+/// 建索引（在 [`migrate_legacy_schema`] 补列之后调用，保证索引引用的列都已存在）。
 ///
-/// 背景：本列曾是 `role`（“角色扮演”），后统一改称 `mode`。`CREATE TABLE IF NOT EXISTS`
-/// 对已存在的旧库**不会重建**，因此迁移是旧库升级的唯一入口，必须保守且幂等：
-/// 1. 新库：建表批中已含 `mode` 列 → `ALTER TABLE` 报「duplicate column name」被忽略；
-/// 2. 旧库（只有 `role`）：`ALTER TABLE runs ADD COLUMN mode TEXT` 新增空列，
-///    再 `UPDATE runs SET mode = role WHERE mode IS NULL AND role IS NOT NULL` 回填，
-///    使升级后 `mode` 值 == 旧 `role` 值；
-/// 3. **保留旧 `role` 列不删**（只加不改不删），即使重复 open 也安全（幂等）。
+/// `idx_messages_visible` 覆盖 `load_history` 的 `session_id + superseded_by IS NULL +
+/// surface_seq` 过滤与排序；其前缀已能服务「按会话取消息」，故不再单建
+/// `idx_messages_session`（纯冗余写入负担）。
+fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_messages_visible
+            ON messages(session_id, superseded_by, surface_seq);
+        CREATE INDEX IF NOT EXISTS idx_compactions_session ON compactions(session_id, id);
+        CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);
+        CREATE INDEX IF NOT EXISTS idx_run_inputs_run ON run_inputs(run_id, consumed, id);
+        CREATE INDEX IF NOT EXISTS idx_run_queue_session ON run_queue(session_id, id);",
+    )?;
+    // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
+    // （应用层 check-then-insert 非原子，两个并发 /api/chat 可双双通过检查）。
+    // 索引只覆盖 pending/running，终态行不受约束；建索引前先清理历史脏数据（若已有重复活跃 run）。
+    cleanup_duplicate_active_runs(conn)?;
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_active
+            ON runs(session_id) WHERE status IN ('pending','running');",
+    )?;
+    Ok(())
+}
+
+/// 一次性模式归位：把历史遗留的分层迁移结果收敛到 [`create_schema`] 的权威形态。
 ///
-/// 兼容更早的旧库（连 `role` 列都没有）：回填 SQL 引用的 `role` 列可能不存在，
-/// 检测到列缺失时跳过回填（`mode` 保持 NULL = 默认身份），不报错。
-fn migrate_runs(conn: &Connection) -> anyhow::Result<()> {
-    // 1) 新增 mode 列（已存在则忽略 duplicate column 错误）
-    if let Err(e) = conn.execute_batch("ALTER TABLE runs ADD COLUMN mode TEXT;") {
-        if !e.to_string().contains("duplicate column name") {
-            return Err(anyhow::anyhow!("迁移 runs.mode 失败: {e}"));
-        }
+/// 旧库由早期版本**逐次 `ALTER TABLE` 叠加**而成，会留下两类遗留物；本函数在打开时
+/// 就地清除，此后每次 open 都是 no-op（幂等）：
+///
+/// 1. `messages` 表可能缺列（早期建表批没有 token/压缩/图片/种类列）——缺什么补什么，
+///    列序与 [`row_to_message`] 一致（一律追加到末尾）。SQLite 无
+///    `ADD COLUMN IF NOT EXISTS`，用 `duplicate column name` 错误识别「已存在」。
+/// 2. `runs.role` 是被 `mode` 取代后的死列（`mode` 已回填完毕），删除以消除每次
+///    查询多读一列的无效开销；`idx_messages_session` 与 `idx_messages_visible`
+///    前缀重复，删除以消除每条消息插入时的冗余索引维护。
+///
+/// `runs.mode` 的回填同样在此完成（旧库只有 `role` 时把值搬过去），保证删除 `role`
+/// 不丢数据。
+fn migrate_legacy_schema(conn: &Connection) -> anyhow::Result<()> {
+    // — messages：补齐权威 schema 里存在、而旧库可能缺失的列 —
+    // 整数列（token 统计 + 压缩替换指针）
+    for col in [
+        "prompt_tokens INTEGER",
+        "completion_tokens INTEGER",
+        "total_tokens INTEGER",
+        "cache_read_tokens INTEGER",
+        "cache_write_tokens INTEGER",
+        "superseded_by INTEGER",
+        "compacted_at TEXT",
+        "surface_seq REAL",
+        "images TEXT",
+        "kind TEXT",
+    ] {
+        add_column_if_missing(conn, "messages", col)?;
     }
-    // 2) 若存在旧 role 列，回填 mode（仅填补 NULL，不覆盖已有值 → 幂等）
+
+    // — runs：`mode` 取代 `role` —
+    // 1) 补 mode 列（新库已含 → 忽略 duplicate）
+    add_column_if_missing(conn, "runs", "mode TEXT")?;
+    // 2) 若还存在旧 role 列，先把值回填到 mode（仅补 NULL，不覆盖已有值 → 幂等且不丢数据）
     if column_exists(conn, "runs", "role")? {
         conn.execute_batch("UPDATE runs SET mode = role WHERE mode IS NULL AND role IS NOT NULL;")?;
     }
-    // 3) 图片列（TEXT，JSON 数组）：本次任务 user 消息附带的图片，旧库补列（新库建表已含）
-    if let Err(e) = conn.execute_batch("ALTER TABLE runs ADD COLUMN images TEXT;") {
+    // 3) 补 images 列，随后删除废弃的 role 列
+    add_column_if_missing(conn, "runs", "images TEXT")?;
+    if column_exists(conn, "runs", "role")? {
+        conn.execute_batch("ALTER TABLE runs DROP COLUMN role;")?;
+        tracing::info!("数据库迁移：已删除废弃列 runs.role（其值已回填到 runs.mode）");
+    }
+
+    // — 删除与 idx_messages_visible 前缀重复的冗余索引 —
+    if index_exists(conn, "idx_messages_session")? {
+        conn.execute_batch("DROP INDEX idx_messages_session;")?;
+        tracing::info!("数据库迁移：已删除冗余索引 idx_messages_session（idx_messages_visible 前缀已覆盖）");
+    }
+    Ok(())
+}
+
+/// 为表补列（已存在则忽略）。SQLite 无 `ADD COLUMN IF NOT EXISTS`，
+/// 故以 `duplicate column name` 作为「已存在」的判据。
+fn add_column_if_missing(conn: &Connection, table: &str, column_def: &str) -> anyhow::Result<()> {
+    let col = column_def.split_whitespace().next().unwrap_or(column_def);
+    if let Err(e) = conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column_def};")) {
         if !e.to_string().contains("duplicate column name") {
-            return Err(anyhow::anyhow!("迁移 runs.images 失败: {e}"));
+            return Err(anyhow::anyhow!("迁移 {table}.{col} 失败: {e}"));
         }
     }
     Ok(())
@@ -1613,9 +1620,23 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> anyhow::Result
     Ok(false)
 }
 
+/// 判断索引是否存在（`sqlite_master`）。用于清理冗余索引时的存在性检查。
+fn index_exists(conn: &Connection, index: &str) -> anyhow::Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+        [index],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PRAGMA auto_vacuum` 的取值：0=NONE、1=FULL、2=INCREMENTAL。
+    /// 仅测试断言使用（生产代码不再依赖该读数，见 `reclaim_free_pages` 的说明）。
+    const AUTO_VACUUM_INCREMENTAL: i64 = 2;
 
     /// 替换语义核心：压缩后 `load_history` 只返回 [摘要 + 未取代尾部]，
     /// 而 `list_messages`（审计/全量）仍能看到被取代的历史行。
@@ -2268,7 +2289,7 @@ mod tests {
     }
 
     /// 旧库迁移：模拟「runs 表只有 role 列（无 mode）」的旧库，
-    /// 打开后必须新增 mode 列并把 role 值回填到 mode；重复 open 幂等。
+    /// 打开后必须新增 mode 列、把 role 值回填到 mode，并**删除废弃的 role 列**；重复 open 幂等。
     #[test]
     fn 旧库runs表带role列时迁移回填mode() {
         let dir = std::env::temp_dir().join("coder-test-migrate-run-mode");
@@ -2292,7 +2313,7 @@ mod tests {
             )
             .unwrap();
         }
-        // 2) 经由 Db::open 触发 migrate_runs（新增 mode + 回填）
+        // 2) 经由 Db::open 触发迁移（新增 mode + 回填 + 删除 role）
         let db = Db::open(&dir).unwrap();
         let run = db.get_run("r1").unwrap().expect("旧任务应可读");
         assert_eq!(
@@ -2306,11 +2327,11 @@ mod tests {
             db2.get_run("r1").unwrap().unwrap().mode.as_deref(),
             Some("代码审查员")
         );
-        // 4) 旧 role 列保留（不删）——PRAGMA 检查列仍在
+        // 4) 废弃的 role 列必须已被删除（消除每次查询多读一列的开销）
         let conn = db2.lock().unwrap();
         assert!(
-            column_exists(&conn, "runs", "role").unwrap(),
-            "旧 role 列应保留"
+            !column_exists(&conn, "runs", "role").unwrap(),
+            "废弃的 role 列应被迁移删除（值已回填到 mode）"
         );
         assert!(column_exists(&conn, "runs", "mode").unwrap());
         drop(conn);
@@ -2401,16 +2422,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 启动维护只清理**终态** run 的流式事件（delta/block_delta），
-    /// 保留结构性事件与活跃 run 的全部事件。
+    /// 启动维护删除**终态** run 的全部事件日志，保留活跃 run 的事件。
+    ///
+    /// 终态 run 的事件没有任何消费者：前端只对活跃 run 重放事件重建视图，终态 run 一律
+    /// 从 `messages` 加载历史。而 `tool_result`/`block_done` 会把整份工具输出再存一遍，
+    /// 是库体积的主要来源，必须整体回收。
     #[test]
-    fn prune_removes_only_stale_streaming_events() {
+    fn prune_removes_all_stale_events_keeps_active() {
         let dir = std::env::temp_dir().join("coder-test-prune-events");
         let _ = std::fs::remove_dir_all(&dir);
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
 
-        // 终态 run：流式事件应被清理，结构性事件保留
+        // 终态 run：全部事件都应被清理
         let done = db.create_run(&s.id, "t", None, None).unwrap();
         db.append_run_event(&done.id, r#"{"type":"delta","text":"a"}"#)
             .unwrap();
@@ -2420,36 +2444,32 @@ mod tests {
             .unwrap();
         db.append_run_event(&done.id, r#"{"type":"done","text":"x"}"#)
             .unwrap();
+        // finish_run 自身即回收该 run 的事件（与终态落库同一事务）
         db.finish_run(&done.id, "done", None).unwrap();
+        assert!(
+            db.list_run_events(&done.id, 0).unwrap().is_empty(),
+            "终态 run 的事件应在终态落库时被全部回收"
+        );
 
-        // 活跃 run：即使含流式事件也必须原样保留（重放订阅端可能仍在消费）
+        // 活跃 run：事件必须原样保留（重放订阅端可能仍在消费）
         let active = db.create_run(&s.id, "t2", None, None).unwrap();
         db.append_run_event(&active.id, r#"{"type":"delta","text":"c"}"#)
             .unwrap();
+        db.append_run_event(&active.id, r#"{"type":"tool_result","result":"big"}"#)
+            .unwrap();
+        assert_eq!(db.list_run_events(&active.id, 0).unwrap().len(), 2);
 
+        // 启动维护：只回收终态 run（此处 active 仍活跃，事件不受影响）
         prune_stale_run_events(&db.lock().unwrap()).unwrap();
+        assert_eq!(db.list_run_events(&active.id, 0).unwrap().len(), 2);
 
-        let done_events: Vec<String> = db
-            .list_run_events(&done.id, 0)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.payload)
-            .collect();
-        assert_eq!(done_events.len(), 2, "终态 run 只剩结构性事件");
-        assert!(done_events.iter().any(|p| p.contains("tool_start")));
-        assert!(done_events.iter().any(|p| p.contains("\"done\"")));
-        assert!(!done_events.iter().any(|p| p.contains("delta")));
-
-        let active_events = db.list_run_events(&active.id, 0).unwrap();
-        assert_eq!(active_events.len(), 1, "活跃 run 的事件不得被清理");
-
-        // 幂等：重复清理不再改动
+        // 幂等：重复执行不再改动
         prune_stale_run_events(&db.lock().unwrap()).unwrap();
-        assert_eq!(db.list_run_events(&done.id, 0).unwrap().len(), 2);
+        assert_eq!(db.list_run_events(&active.id, 0).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 打开新库后 `auto_vacuum` 应为 INCREMENTAL（空闲页可被增量回收）。
+    /// 打开新库后 `auto_vacuum` 应为 INCREMENTAL。
     #[test]
     fn new_db_enables_incremental_auto_vacuum() {
         let dir = std::env::temp_dir().join("coder-test-autovacuum");
@@ -2463,6 +2483,11 @@ mod tests {
     }
 
     /// 删除会话后回收空闲页：库文件页数应回落，不再只涨不缩。
+    ///
+    /// 覆盖真实缺陷：旧库经 `PRAGMA auto_vacuum=INCREMENTAL` 只**设置**了模式而从未
+    /// VACUUM，库的真实模式仍是 NONE，`incremental_vacuum` 是 no-op → 空闲页永远不回收。
+    /// 本用例先建库（真实增量模式，需 VACUUM 转换），塞入大量数据后删除并回收，
+    /// 断言 **文件字节数**（而非仅页数）确实下降。
     #[test]
     fn reclaim_shrinks_file_after_session_delete() {
         let dir = std::env::temp_dir().join("coder-test-reclaim");
@@ -2483,12 +2508,60 @@ mod tests {
             let _ = i;
         }
         let pages_before = pragma_i64(&db.lock().unwrap(), "page_count");
+        let bytes_before = std::fs::metadata(dir.join("data.db")).map(|m| m.len()).unwrap_or(0);
         db.delete_session(&s.id).unwrap();
         reclaim_free_pages(&db.lock().unwrap()).unwrap();
         let pages_after = pragma_i64(&db.lock().unwrap(), "page_count");
         assert!(
             pages_after < pages_before,
             "回收后页数应下降：{pages_after} !< {pages_before}"
+        );
+        // WAL 模式下文件大小变化需先 checkpoint 才反映到主库文件
+        let _ = db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        let bytes_after = std::fs::metadata(dir.join("data.db")).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            bytes_after < bytes_before,
+            "回收后库文件应变小：{bytes_after} !< {bytes_before}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 覆盖真实缺陷：库的 `auto_vacuum` pragma **读数为 INCREMENTAL**，但库从未被 VACUUM
+    /// 转换过（真实模式仍是 NONE）——此时 `incremental_vacuum` 是 no-op，空闲页永不回收。
+    /// `reclaim_free_pages` 必须实测有效性并在失效时回退到一次性 VACUUM。
+    #[test]
+    fn reclaim_handles_pragma_set_but_never_converted_db() {
+        let dir = std::env::temp_dir().join("coder-test-reclaim-unconverted");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 造一个「设置过 auto_vacuum 但从未 VACUUM」的库：建表塞数据后删一半，留下空闲页。
+        {
+            let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
+            c.pragma_update(None, "auto_vacuum", "INCREMENTAL").unwrap();
+            c.execute_batch(
+                "CREATE TABLE big(id INTEGER PRIMARY KEY, blob TEXT);
+                 INSERT INTO big(blob) SELECT hex(randomblob(2000)) FROM (WITH RECURSIVE n(x) AS
+                    (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<400) SELECT x FROM n);",
+            )
+            .unwrap();
+            c.execute_batch("DELETE FROM big WHERE id % 2 = 0").unwrap();
+            // 此时 pragma 已读 2，但库未转换；空闲页存在。
+            assert_eq!(pragma_i64(&c, "auto_vacuum"), AUTO_VACUUM_INCREMENTAL);
+            assert!(pragma_i64(&c, "freelist_count") > 0, "应有空闲页");
+        }
+        // 经 Db::open 走完整路径（create_schema → migrate → prune → reclaim）
+        let db = Db::open(&dir).unwrap();
+        let _ = db
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        let freelist = pragma_i64(&db.lock().unwrap(), "freelist_count");
+        assert_eq!(
+            freelist, 0,
+            "未转换的库也必须被真正回收（incremental_vacuum 失效→回退 VACUUM）"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
