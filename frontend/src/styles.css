@@ -121,6 +121,22 @@ body {
 }
 .ws-row:hover .ws-plus { opacity: 1; }
 .ws-plus:hover { background: var(--panel-3); color: var(--accent); }
+/* 工作区重命名：铅笔按钮（常显低透明度，便于发现）+ 内联输入框（编辑态占满名称区） */
+.ws-rename {
+  flex: none; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center;
+  opacity: .32; color: var(--text-faint); transition: .15s;
+}
+.ws-row:hover .ws-rename { opacity: 1; }
+.ws-rename:hover { background: var(--panel-3); color: var(--accent); }
+.ws-name-input {
+  flex: 1; min-width: 0; margin: -3px 0; padding: 3px 8px; border-radius: 7px;
+  background: var(--panel); border: 1px solid var(--accent); color: var(--text);
+  font: inherit; font-size: 13px; outline: none;
+}
+.ws-name-input::placeholder { color: var(--text-faint); }
+/* 编辑态：整行不响应「展开/折叠」点击（避免输入时误折叠），铅笔与图钉暂隐 */
+.ws-row.editing { background: var(--panel-2); }
+.ws-row.editing .ws-rename { display: none; }
 .session {
   display: flex; align-items: center; gap: 8px;
   padding: 7px 10px; border-radius: 9px; cursor: pointer; color: var(--text-dim); font-size: 13px;
@@ -139,13 +155,16 @@ body {
   width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center;
   color: var(--text-faint); transition: .13s;
 }
-.s-pin:hover { background: var(--panel-3); color: var(--accent); }
-.s-pin.on { color: var(--accent); }
-/* 已置顶会话：图钉常显（便于识别），删除按钮仍仅 hover 可见 */
-.session.pinned .s-actions { opacity: 1; }
-.session.pinned .s-del { opacity: 0; }
-.session.pinned:hover .s-del { opacity: 1; }
 .s-del:hover { background: var(--panel-3); color: var(--err); }
+/* 工作区行图钉：hover 才出现（已固定则常显高亮）；置顶组内的图钉常显 */
+.ws-pin {
+  flex: none; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center;
+  opacity: 0; color: var(--text-faint); transition: .15s;
+}
+.ws-row:hover .ws-pin { opacity: 1; }
+.ws-pin:hover { background: var(--panel-3); color: var(--accent); }
+.ws-pin.on { opacity: 1; color: var(--accent); }
+.ws-empty { color: var(--text-faint); font-size: 12px; padding: 4px 10px 4px 30px; }
 /* 会话运行中标记：脉冲点（跟随每个会话自身的 active_run；相位用配色区分） */
 .s-run {
   flex: none; width: 7px; height: 7px; border-radius: 50%;
@@ -686,7 +705,7 @@ button.pk-foot:hover { color: var(--accent); }
   .footer-btn .fb-label, .footer-btn .badge { display: none; }
   .ws-name, .s-title, .side-head-title, .side-head .badge { display: none; }
   .ws-row { justify-content: center; padding-inline: 4px; }
-  .ws-row .chev, .ws-plus { display: none; }
+  .ws-row .chev, .ws-plus, .ws-pin, .ws-rename { display: none; }
   .session { justify-content: center; padding-inline: 4px; }
   .s-actions { display: none; }
   .chat-head > span:first-child, .chat-head .dim-text { display: none; }
@@ -1067,7 +1086,7 @@ button.pk-foot:hover { color: var(--accent); }
   .footer-btn { justify-content: flex-start; padding: 9px 10px; }
   .footer-btn .fb-label, .footer-btn .badge { display: inline; }
   .ws-row { justify-content: flex-start; padding: 7px 10px; }
-  .ws-row .chev, .ws-plus { display: inline-flex; }
+  .ws-row .chev, .ws-plus, .ws-pin, .ws-rename { display: inline-flex; }
   .session { justify-content: flex-start; padding: 9px 10px; }
   .s-actions { display: inline-flex; opacity: 0; }
   .session:hover .s-actions { opacity: 1; }

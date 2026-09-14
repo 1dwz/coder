@@ -13,6 +13,33 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone)]
 pub struct Db(pub Arc<Mutex<Connection>>);
 
+/// 最近一次完整性校验（`PRAGMA quick_check`）的结论编码。
+///
+/// 校验代价远高于 `SELECT 1` 探针，不能放进 `/api/health` 的每请求路径，因此缓存在此
+/// 进程级静态里：`Db::open` 跑一次、周期维护（`maintain_storage`）再刷新。健康端点只读
+/// 这个读数，不触发实际校验。
+///
+/// `0` = 尚未校验（进程刚起、或校验未及运行），`1` = 通过，`2` = 失败。
+/// 用整数而非 `bool`：需要一个「未知」态与「通过」区分开，前者不应让健康判定变红。
+static INTEGRITY_STATUS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 测试专用：直接设置完整性缓存读数（`None` = 未知），用于驱动健康快照的降级分支。
+#[cfg(test)]
+pub fn set_integrity_status_for_test(status: Option<bool>) {
+    use std::sync::atomic::Ordering;
+    let v = match status {
+        Some(true) => INTEGRITY_OK,
+        Some(false) => INTEGRITY_FAILED,
+        None => INTEGRITY_UNKNOWN,
+    };
+    INTEGRITY_STATUS.store(v, Ordering::Relaxed);
+}
+
+/// `INTEGRITY_STATUS` 的取值。
+const INTEGRITY_UNKNOWN: u64 = 0;
+const INTEGRITY_OK: u64 = 1;
+const INTEGRITY_FAILED: u64 = 2;
+
 /// 上下文段消息的种类标记（`messages.kind`），判据见 [`Db::has_context_message`]。
 pub const CONTEXT_MESSAGE_KIND: &str = "context";
 
@@ -376,7 +403,12 @@ impl Db {
         // 不阻塞正常的读写路径；旧库既有空洞的一次性回收由 reclaim_free_pages 内部判定。
         prune_stale_run_events(&conn)?;
         reclaim_free_pages(&conn)?;
-        Ok(Self(Arc::new(Mutex::new(conn))))
+        // 完整性校验（页级结构 + 索引一致性）：`SELECT 1` 探针发现不了断电/部分写造成的页级
+        // 损坏，而自迭代构建 + 看门狗重启正是这类中断的高发场景。此处跑一次并把结论缓存，
+        // 供健康端点 O(1) 读取（不进每请求路径，代价见 `Db::quick_check`）。
+        let db = Self(Arc::new(Mutex::new(conn)));
+        db.quick_check()?;
+        Ok(db)
     }
 
     pub fn create_session(&self, cwd: &str) -> anyhow::Result<Session> {
@@ -1309,6 +1341,9 @@ impl Db {
     ///
     /// `/api/health` 用它区分「进程活着但 DB 已不可用」与真正健康——
     /// 未做探针时接口恒返回 `ok`，无法反映「半死」状态。
+    ///
+    /// 注意：`SELECT 1` 只验证「连接可用」，**发现不了页级损坏**（断电/部分写导致）。
+    /// 页级损坏由 [`Db::quick_check`]（低频、结果缓存）覆盖。
     pub fn health_probe(&self) -> anyhow::Result<()> {
         let conn = self.lock()?;
         conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
@@ -1316,14 +1351,69 @@ impl Db {
         Ok(())
     }
 
-    /// 运行期维护：回收空闲页 + 截断 WAL。周期任务调用。
+    /// 完整性校验（`PRAGMA quick_check`）：检查页级结构与索引一致性。
+    ///
+    /// 与 [`Db::health_probe`] 互补——`SELECT 1` 只能发现「连接不可用」，无法发现断电/部分写
+    /// 造成的页级损坏。`quick_check` 代价远高于探针（要扫全库索引与页），故**不进**每请求路径：
+    /// `Db::open` 跑一次、周期维护（[`Db::maintain_storage`]）刷新，结论缓存到
+    /// [`INTEGRITY_STATUS`] 供健康端点以 O(1) 读取。
+    ///
+    /// 返回 `Ok(true)` = 通过，`Ok(false)` = 检出损坏（结论已缓存）。执行本身失败（如库被
+    /// 独占）视为 `false`，因为「校验跑不起来」同样是不可信信号。
+    pub fn quick_check(&self) -> anyhow::Result<bool> {
+        use std::sync::atomic::Ordering;
+        let ok = match self.lock() {
+            Ok(conn) => conn
+                .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+                .map(|v| v == "ok")
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        INTEGRITY_STATUS.store(
+            if ok { INTEGRITY_OK } else { INTEGRITY_FAILED },
+            Ordering::Relaxed,
+        );
+        if !ok {
+            tracing::error!("数据库完整性校验未通过（PRAGMA quick_check != ok）");
+        }
+        Ok(ok)
+    }
+
+    /// 最近一次完整性校验结论：`None` = 尚未校验，`Some(true/false)` = 通过/失败。
+    ///
+    /// 只读缓存读数，不做实际校验——健康端点据此报告，避免每请求扫全库。
+    pub fn integrity_status(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        match INTEGRITY_STATUS.load(Ordering::Relaxed) {
+            INTEGRITY_OK => Some(true),
+            INTEGRITY_FAILED => Some(false),
+            // INTEGRITY_UNKNOWN（尚未校验）：返回 None，让调用方把「未知」与「失败」区分开
+            _ => {
+                debug_assert_eq!(
+                    INTEGRITY_STATUS.load(Ordering::Relaxed),
+                    INTEGRITY_UNKNOWN,
+                    "完整性状态只有 未知/通过/失败 三态"
+                );
+                None
+            }
+        }
+    }
+
+    /// 运行期维护：回收空闲页 + 截断 WAL + 刷新完整性校验。周期任务调用。
     ///
     /// 与启动期回收共用同一实现（[`reclaim_free_pages_on`]）：内部阈值把关，
     /// 空闲页占比未达 [`VACUUM_FREELIST_RATIO`] 时不做重写整库的高代价操作。
     /// 空闲页为 0 时是极廉价的 early-return（两次 PRAGMA 读），因此可以放心高频调用。
+    ///
+    /// 顺带刷新 [`Db::quick_check`] 的缓存结论：完整性校验按小时级做一次即可，
+    /// 与空间回收同一节拍，健康端点因此始终持有不太陈旧的读数。
     pub fn maintain_storage(&self) -> anyhow::Result<()> {
-        let conn = self.lock()?;
-        reclaim_free_pages_on(&conn)
+        {
+            let conn = self.lock()?;
+            reclaim_free_pages_on(&conn)?;
+        }
+        self.quick_check()?;
+        Ok(())
     }
 }
 
@@ -2477,6 +2567,87 @@ mod tests {
             run.mode.is_none(),
             "无 role 来源时 mode 为 NULL（默认身份）"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 完整性校验：新库应通过 `quick_check`，且结论被缓存供健康端点读取。
+    #[test]
+    fn quick_check_通过并缓存结论() {
+        let dir = std::env::temp_dir().join("coder-test-quick-check");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+        db.insert_message(&s.id, NewMessage::user("hello")).unwrap();
+        // 显式再跑一次：库内容非空时仍应通过
+        assert!(db.quick_check().unwrap(), "新建库应通过 quick_check");
+        assert_eq!(
+            db.integrity_status(),
+            Some(true),
+            "校验结论应被缓存供健康端点读取"
+        );
+        // 周期维护也应刷新结论（不改变结果）
+        db.maintain_storage().unwrap();
+        assert_eq!(db.integrity_status(), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 页级损坏必须被检出：把库文件**截短**到不足整页（模拟断电/部分写留下的残缺页），
+    /// `quick_check` 应返回 false，且与「连接可用」的 `SELECT 1` 探针形成互补。
+    #[test]
+    fn quick_check_检出页级损坏() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = std::env::temp_dir().join("coder-test-quick-check-corrupt");
+        let _ = std::fs::remove_dir_all(&dir);
+        let page_size;
+        {
+            let db = Db::open(&dir).unwrap();
+            let s = db.create_session(r"D:\tmp\demo").unwrap();
+            // 塞入足够多的数据，保证库跨多个页
+            for i in 0..300 {
+                db.insert_message(
+                    &s.id,
+                    NewMessage {
+                        role: "assistant",
+                        content: Some(&format!("{i}-{}", "z".repeat(500))),
+                        ..NewMessage::default()
+                    },
+                )
+                .unwrap();
+            }
+            assert!(db.quick_check().unwrap());
+            // 把 WAL 合并回主库，确保数据落在 data.db 而非 -wal
+            let _ = db
+                .lock()
+                .unwrap()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+            page_size = pragma_i64(&db.lock().unwrap(), "page_size");
+        }
+        // 把文件截短到「页数 × 页大小 - 半个页」：页表声明的页数多于文件实际容纳的整页，
+        // 这是 quick_check 必然检出的结构性不一致（比随机改写字节可靠得多）。
+        {
+            let path = dir.join("data.db");
+            let len = std::fs::metadata(&path).unwrap().len();
+            let truncated = len.saturating_sub(page_size as u64 / 2);
+            assert!(truncated > 0, "截断后应仍有内容");
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_len(truncated).unwrap();
+            f.sync_all().unwrap();
+            // 顺带把最后的整页头部写坏，进一步确保结构不可解析
+            f.seek(SeekFrom::Start(truncated.saturating_sub(16))).unwrap();
+            f.write_all(&[0xFF; 16]).unwrap();
+            f.sync_all().unwrap();
+        }
+        // 重新打开：`SELECT 1` 探针仍会通过（连接可用），但 quick_check 必须失败
+        let db = Db::open(&dir).unwrap();
+        assert!(
+            db.health_probe().is_ok(),
+            "前置对照：损坏的库上 SELECT 1 探针仍会通过（这正是需要 quick_check 的原因）"
+        );
+        assert!(
+            !db.quick_check().unwrap(),
+            "页级损坏必须被 quick_check 检出"
+        );
+        assert_eq!(db.integrity_status(), Some(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

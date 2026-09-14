@@ -29,9 +29,16 @@ export const deleteSession = (id) => api(`/api/sessions/${id}`, { method: 'DELET
 // 设置某会话使用的模型（会话级隔离；空 model = 清除该会话指定，回退全局）。返回 { ok, model }
 export const setSessionModel = (sessionId, model) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/model`, { method: 'POST', body: JSON.stringify({ model }) })
-// 置顶/取消置顶某会话（侧栏「置顶」分组）；返回 { pinned, pins }
-export const togglePin = (sessionId) =>
-  api('/api/pins/toggle', { method: 'POST', body: JSON.stringify({ session_id: sessionId }) })
+// 置顶/取消置顶某工作区（按 cwd；侧栏「置顶」分组）；返回 { pinned, pins }
+export const togglePin = (cwd) =>
+  api('/api/pins/toggle', { method: 'POST', body: JSON.stringify({ cwd }) })
+// 置顶工作区列表（侧栏「置顶」分组）：置顶工作区即使无会话也常驻 list；返回 { pins: [cwd] }
+export const getPins = () => api('/api/pins')
+// 工作区别名（侧栏显示名，按 cwd）；返回 { names: [{cwd, name}] }
+export const getWorkspaceNames = () => api('/api/workspaces/names')
+// 重命名工作区（只改显示名，不动真实路径）；name 为空 = 清除别名回落目录名。返回 { names }
+export const renameWorkspace = (cwd, name) =>
+  api('/api/workspaces/rename', { method: 'POST', body: JSON.stringify({ cwd, name: name || '' }) })
 export const getSettings = () => api('/api/settings')
 export const putSettings = (s) => api('/api/settings', { method: 'PUT', body: JSON.stringify(s) })
 export const getTools = () => api('/api/tools')

@@ -29,7 +29,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/sessions/:id/model", post(set_session_model))
+        .route("/api/pins", get(list_pins))
         .route("/api/pins/toggle", post(toggle_pin))
+        .route("/api/workspaces/names", get(list_workspace_names))
+        .route("/api/workspaces/rename", post(rename_workspace))
         .route("/api/sessions/:id/messages", get(list_messages))
         .route("/api/sessions/:id/tokens", get(session_tokens))
         .route("/api/sessions/:id/active-run", get(session_active_run))
@@ -121,10 +124,8 @@ async fn list_sessions(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<ListSessionsQuery>,
 ) -> Response {
-    // 置顶集合：会话 DTO 里带上 `pinned`，前端据此排出「置顶」分组（无需额外往返）。
-    let pins = crate::pins::load(&state.db);
-    let pinned_set: std::collections::HashSet<&str> = pins.iter().map(String::as_str).collect();
     // 会话级模型选择集合：DTO 里带上 `model`（未指定为 undefined）→ 前端按会话显示/恢复。
+    // 置顶是**工作区级**的（见 GET /api/pins），不再随会话 DTO 下发。
     let session_models = crate::session_models::load(&state.db);
     let queued_counts = state.db.queued_counts().unwrap_or_default();
     match state.db.list_sessions_with_runs(!q.include_subagents) {
@@ -132,7 +133,6 @@ async fn list_sessions(
             let dtos: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|(s, brief)| {
-                    let pinned = pinned_set.contains(s.id.as_str());
                     let model = session_models.get(&s.id);
                     let queued = queued_counts.get(&s.id).copied().unwrap_or(0);
                     serde_json::json!({
@@ -141,7 +141,6 @@ async fn list_sessions(
                         "title": s.title,
                         "created_at": s.created_at,
                         "updated_at": s.updated_at,
-                        "pinned": pinned,
                         "model": model,
                         "active_run": brief,
                         "queued": queued,
@@ -195,32 +194,70 @@ async fn set_session_model(
     }
 }
 
-/// 切换会话置顶状态（侧栏「置顶」分组）。返回 `{pinned, pins}`。
+/// 置顶工作区列表（侧栏「置顶」分组）。返回 `{pins: [cwd...]}`。
+///
+/// 置顶是**工作区级**的：置顶的工作区即使没有任何会话也应在侧栏常驻，
+/// 因此不随会话列表下发，而是单独读取这份 cwd 列表。
+async fn list_pins(State(state): State<SharedState>) -> Response {
+    Json(serde_json::json!({ "pins": crate::pins::load(&state.db) })).into_response()
+}
+
+/// 切换工作区置顶状态（侧栏「置顶」分组）。返回 `{pinned, pins}`。
 #[derive(Deserialize)]
 struct PinToggleReq {
-    session_id: String,
+    cwd: String,
 }
 
 async fn toggle_pin(State(state): State<SharedState>, Json(req): Json<PinToggleReq>) -> Response {
-    let id = req.session_id.trim();
-    if id.is_empty() {
+    let cwd = req.cwd.trim();
+    if cwd.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "session_id 不能为空"})),
+            Json(serde_json::json!({"error": "cwd 不能为空"})),
         )
             .into_response();
     }
-    if state.db.get_session(id).ok().flatten().is_none() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "会话不存在"})),
-        )
-            .into_response();
-    }
-    match crate::pins::toggle(&state.db, id) {
+    match crate::pins::toggle(&state.db, cwd) {
         Ok((pinned, pins)) => {
             Json(serde_json::json!({ "pinned": pinned, "pins": pins })).into_response()
         }
+        Err(e) => server_err(e),
+    }
+}
+
+/// 工作区别名（侧栏显示名）列表。返回 `{names: [{cwd, name}]}`。
+///
+/// 与置顶同样是**工作区级**属性：单独读取，不随会话列表下发（工作区可能没有会话）。
+/// 前端按路径归一比较把别名应用到「置顶」与「工作区」两处分组标题。
+async fn list_workspace_names(State(state): State<SharedState>) -> Response {
+    Json(serde_json::json!({ "names": crate::workspaces::load(&state.db) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct WorkspaceRenameReq {
+    cwd: String,
+    /// 新显示名；去空白后为空 = 清除别名（回落目录名）。
+    #[serde(default)]
+    name: String,
+}
+
+/// 重命名工作区（设置侧栏显示名）。返回 `{names: [...]}`。
+///
+/// 只改显示名，不动真实路径——工作目录仍是执行隔离边界。
+async fn rename_workspace(
+    State(state): State<SharedState>,
+    Json(req): Json<WorkspaceRenameReq>,
+) -> Response {
+    let cwd = req.cwd.trim();
+    if cwd.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "cwd 不能为空" })),
+        )
+            .into_response();
+    }
+    match crate::workspaces::set_name(&state.db, cwd, &req.name) {
+        Ok(names) => Json(serde_json::json!({ "names": names })).into_response(),
         Err(e) => server_err(e),
     }
 }
@@ -233,8 +270,7 @@ async fn delete_session(
     state.runs.cancel_session_runs(&id);
     match state.db.delete_session(&id) {
         Ok(_) => {
-            // 同步剔除置顶残留（会话已不存在，避免下次列表读到悬空 id）
-            let _ = crate::pins::remove(&state.db, &id);
+            // 置顶按工作区（cwd）保存，不随会话删除而变——无需清理。
             // 同步剔除会话级模型选择残留
             let _ = crate::session_models::remove(&state.db, &id);
             StatusCode::NO_CONTENT.into_response()

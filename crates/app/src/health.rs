@@ -66,17 +66,25 @@ fn rss_bytes() -> u64 {
 
 /// 健康自省快照（JSON）。`/api/health` 直接返回。
 ///
-/// `status` 为总判定：`ok` = HTTP 与 DB 均正常；`degraded` = HTTP 活着但 DB 探针失败
-/// （此时对外服务大多会 500，外部 watchdog 应据此重启或告警）。
+/// `status` 为总判定：`ok` = HTTP、DB 探针与完整性校验均正常；`degraded` = HTTP 活着但
+/// DB 探针失败**或完整性校验未通过**（前者对外服务大多会 500，后者数据已不可信，
+/// 外部 watchdog 都应据此重启或告警）。
+///
+/// 完整性读数是**缓存值**（见 [`crate::db::Db::integrity_status`]）：刚启动、或校验尚未
+/// 运行过时为 `null`，此时不参与判定——「未知」不等于「坏」，不应误判为降级。
 pub async fn snapshot(state: &SharedState) -> serde_json::Value {    let db_ok = state.db.health_probe().is_ok();
     let disk = state.db.disk_usage();
+    let integrity = state.db.integrity_status();
     let (tasks_total, tasks_active) = state.tools.task_stats();
+    let degraded = !db_ok || integrity == Some(false);
     json!({
-        "status": if db_ok { "ok" } else { "degraded" },
+        "status": if degraded { "degraded" } else { "ok" },
         "uptime_secs": uptime_secs(),
         "rss_bytes": rss_bytes(),
         "db": {
             "ok": db_ok,
+            // null = 尚未校验；true/false = 通过/失败
+            "integrity_ok": integrity,
             "main_bytes": disk.main_bytes,
             "wal_bytes": disk.wal_bytes,
             "shm_bytes": disk.shm_bytes,
@@ -126,5 +134,81 @@ mod tests {
     fn ensure_started_幂等不panic() {
         ensure_started();
         ensure_started();
+    }
+
+    /// 完整性读数缓存是**进程级全局**（生产中一进程一库）。三个相关测试都会改动它，
+    /// 并行运行时会互相干扰，故用一把锁串行化。用 tokio 的异步锁：测试体跨 `await`，
+    /// 标准库锁的 guard 跨 await 会被 clippy 判定为隐患。
+    static INTEGRITY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// 构建一个最小 SharedState（共享临时库），供快照测试使用。
+    fn tmp_state(name: &str) -> (SharedState, std::path::PathBuf) {        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        (state, dir)
+    }
+
+    /// 健康快照必须暴露完整性读数，且「校验通过」不得降级。
+    #[tokio::test]
+    async fn 快照暴露完整性读数且通过时不降级() {
+        let _guard = INTEGRITY_TEST_LOCK.lock().await;
+        let (state, dir) = tmp_state("coder-health-integrity-ok");
+        assert!(state.db.quick_check().unwrap(), "新库应通过完整性校验");
+        let snap = snapshot(&state).await;
+        assert_eq!(snap["status"], "ok");
+        assert_eq!(snap["db"]["ok"], true);
+        assert_eq!(
+            snap["db"]["integrity_ok"], true,
+            "通过的校验必须暴露为 true"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 完整性校验失败必须使健康判定降级——外部 watchdog 据此重启/告警。
+    /// 直接置缓存为失败态（`quick_check` 的检测能力已由 db 模块的单测覆盖）。
+    #[tokio::test]
+    async fn 完整性失败时快照降级() {
+        let _guard = INTEGRITY_TEST_LOCK.lock().await;
+        let (state, dir) = tmp_state("coder-health-integrity-bad");
+        // 先确保探针本身正常（避免把「连接失败」误当成本用例要验的「完整性失败」）
+        assert!(state.db.health_probe().is_ok());
+
+        crate::db::set_integrity_status_for_test(Some(false));
+        let snap = snapshot(&state).await;
+        assert_eq!(
+            snap["status"], "degraded",
+            "完整性失败必须降级（路由据此返回 503）"
+        );
+        assert_eq!(snap["db"]["integrity_ok"], false);
+        assert_eq!(snap["db"]["ok"], true, "探针仍正常，降级只因完整性失败");
+
+        // 复原为未知态，避免污染同进程其它测试的读数
+        crate::db::set_integrity_status_for_test(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 「未知」不等于「坏」：完整性读数缺失（null）时不得降级。
+    #[tokio::test]
+    async fn 完整性未知时不降级() {
+        let _guard = INTEGRITY_TEST_LOCK.lock().await;
+        let (state, dir) = tmp_state("coder-health-integrity-unknown");
+        crate::db::set_integrity_status_for_test(None);
+        let snap = snapshot(&state).await;
+        assert_eq!(snap["status"], "ok", "未知读数不应误判为降级");
+        assert!(snap["db"]["integrity_ok"].is_null(), "未知应序列化为 null");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,8 @@ import katex from 'katex'
 import 'katex/dist/katex.min.css'
 import DOMPurify from 'dompurify'
 import {
-  getSessions, getMessages, createSession, deleteSession, togglePin, getAgents, setSessionModel,
+  getSessions, getMessages, createSession, deleteSession, togglePin, getPins, getAgents, setSessionModel,
+  getWorkspaceNames, renameWorkspace,
   getSettings, putSettings, getTools, getSkills, getFiles,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
@@ -14,6 +15,7 @@ import {
   startChat, getActiveRun, cancelRun, subscribeRun, savePaste,
   insertRunInput, queueChat, getQueue, removeQueuedChat,
 } from './api.js'
+import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 
 // ---------------- Markdown 渲染（marked + DOMPurify，离线打包） ----------------
 // 标题生成 GitHub 风格 slug id，供正文内 [x](#标题) 锚点跳转
@@ -390,13 +392,59 @@ function decorateMessages(msgs) {
 /// 本地时区日期（toISOString 是 UTC，UTC+8 早上 8 点前会显示前一天）
 const fmtLocalDate = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-/// 工作目录显示名（取最后一段路径）
-const wsBasename = (cwd) => cwd.split(/[\\/]/).filter(Boolean).pop() || cwd
+/// 工作目录显示名：目录名消歧与别名优先的实现见 `wsName.js`（纯函数、有单测）。
+/// 这里仅保留侧栏表格行组件所需的少量视图逻辑。
 
 /// 运行阶段文案（复用 run.phase：thinking/tool/subagent）——用于侧栏标记 tooltip 与相位样式。
 const RUN_PHASE_LABEL = { thinking: '思考中', tool: '工具执行中', subagent: '子代理执行中' }
 
-function SessionRow({ s, current, onOpen, onDelete, onTogglePin }) {
+/// 侧栏工作区标题行（「置顶」与「工作区」两处共用）。
+/// 展示别名（无别名回落目录名），支持内联重命名：点铅笔进入编辑，Enter/失焦提交、Esc 取消。
+/// 重命名只改显示名，`cwd` 仍是真实工作目录（鼠标悬停 title 给出完整路径）。
+function WsRow({ cwd, name, pinned, open, editing, editingName, onToggle, onStart, onPin, onBeginRename, onEditingName, onCommitRename }) {
+  return (
+    <div
+      className={`ws-row ${pinned ? 'pinned' : ''} ${editing ? 'editing' : ''}`}
+      onClick={() => !editing && onToggle()}
+      onDoubleClick={(e) => onBeginRename(e)}
+      title={editing ? undefined : `${cwd}\n双击或点铅笔图标重命名工作区`}
+    >
+      <span className={`chev ${open ? 'open' : ''}`}><IcoChevronRight size={12} /></span>
+      <span className="ws-icon"><IcoFolder size={14} /></span>
+      {editing ? (
+        <input
+          className="ws-name-input"
+          autoFocus
+          value={editingName}
+          placeholder="工作区名称（留空恢复默认）"
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => onEditingName(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation()
+            if (e.key === 'Enter') onCommitRename()
+            else if (e.key === 'Escape') onCommitRename({ cancel: true })
+          }}
+          onBlur={() => onCommitRename()}
+        />
+      ) : (
+        <span className="ws-name">{name}</span>
+      )}
+      <span className="ws-plus" title="在此工作区开启新会话"
+        onClick={(e) => { e.stopPropagation(); onStart() }}>
+        <IcoPlus size={13} />
+      </span>
+      <span className="ws-rename" title="重命名工作区" onClick={onBeginRename}>
+        <IcoEdit size={12} />
+      </span>
+      <span className={`ws-pin ${pinned ? 'on' : ''}`}
+        title={pinned ? '取消固定工作区' : '固定工作区（无会话也保留）'} onClick={onPin}>
+        <IcoPin filled={pinned} size={13} />
+      </span>
+    </div>
+  )
+}
+
+function SessionRow({ s, current, onOpen, onDelete }) {
   // 运行标记由后端最新任务摘要提供（active_run）：刷新/切换会话后仍准确。
   // 相位（phase）也来自后端，用于 tooltip 与标记配色（thinking/tool/subagent）。
   const ar = s.active_run
@@ -407,20 +455,13 @@ function SessionRow({ s, current, onOpen, onDelete, onTogglePin }) {
     : undefined
   return (
     <div
-      className={`session ${current?.id === s.id ? 'active' : ''} ${s.pinned ? 'pinned' : ''} ${running ? 'running' : ''}`}
+      className={`session ${current?.id === s.id ? 'active' : ''} ${running ? 'running' : ''}`}
       onClick={() => onOpen(s)}
       title={s.title ? `${s.title}\n${s.cwd}` : s.cwd}
     >
       {running && <span className={`s-run ${phase || ''}`} title={runTitle} />}
       <span className="s-title">{s.title || '任务'}</span>
       <span className="s-actions">
-        <span
-          className={`s-pin ${s.pinned ? 'on' : ''}`}
-          title={s.pinned ? '取消置顶' : '置顶'}
-          onClick={(e) => onTogglePin(s, e)}
-        >
-          <IcoPin filled={!!s.pinned} size={13} />
-        </span>
         <span className="s-del" title="删除会话" onClick={(e) => onDelete(s, e)}>
           <IcoTrash size={13} />
         </span>
@@ -1182,6 +1223,10 @@ function ToolsModalBody({ tools, skills, wsAgents, wsRules, current }) {
 // ---------------- 主界面 ----------------
 export default function App() {
   const [sessions, setSessions] = useState([])
+  const [pins, setPins] = useState([])   // 置顶工作区 cwd 列表（工作区级；无会话也常驻侧栏）
+  const [wsNames, setWsNames] = useState([])  // 工作区别名列表 [{cwd,name}]（工作区级显示名，按 cwd）
+  const [editingWs, setEditingWs] = useState(null)  // 正在重命名的工作区 cwd（内联输入框）
+  const [editingName, setEditingName] = useState('') // 重命名输入框内容
   const [tools, setTools] = useState([])
   const [skills, setSkills] = useState([])
   const [current, setCurrent] = useState(null)
@@ -1354,6 +1399,17 @@ export default function App() {
     })
     .catch((e) => setError(String(e.message || e)))
 
+  // 置顶工作区列表：与 sessions 分开拉（置顶工作区可能没有会话，sessions 里根本看不到）。
+  // 置顶请求在途时让位（保乐观更新不闪回）。
+  const refreshPins = () => getPins()
+    .then((r) => { if (!pinPendingRef.current) setPins(r.pins || []) })
+    .catch(() => {})
+
+  // 工作区别名列表（侧栏显示名）：与 pins 同样单独拉取，工作区无会话时也要显示其别名。
+  const refreshWsNames = () => getWorkspaceNames()
+    .then((r) => setWsNames(r.names || []))
+    .catch(() => {})
+
   // ---- 会话级草稿（输入框隔离）----
   /// 把「当前会话」的输入区草稿（文本/图片/大文本附件）存回 draftsRef。
   /// 切会话之前调用；无当前会话则空操作。
@@ -1525,11 +1581,7 @@ export default function App() {
   }
 
   // ---------------- 网页内置文件夹选择器（替换系统对话框） ----------------
-  /** 路径末尾斜杠归一后忽略大小写比较（Windows 下 D:\a 与 d:\a/ 视为同一处） */
-  function samePath(a, b) {
-    const norm = (p) => String(p || '').replace(/[\\/]+$/, '').toLowerCase()
-    return !!norm(a) && norm(a) === norm(b)
-  }
+  // 路径归一比较 samePath 与工作区显示名逻辑统一在 `wsName.js`（同一份实现，避免规则漂移）。
   /** 拼接当前目录与子目录名（兼容 Windows 反斜杠与已带尾斜杠的路径） */
   function joinPath(base, name) {
     const b = String(base || '').replace(/[\\/]+$/, '')
@@ -1562,6 +1614,8 @@ export default function App() {
       const session = ss.find((x) => x.id === saved)
       if (session) openSession(session)
     }).catch((e) => setError(String(e.message || e)))
+    refreshPins()
+    refreshWsNames()
     refreshTools()
     refreshSkills()
     refreshMcp()
@@ -1585,12 +1639,12 @@ export default function App() {
     let timer = null
     const loop = () => {
       if (stopped) return
-      if (!(typeof document !== 'undefined' && document.hidden)) refreshSessions()
+      if (!(typeof document !== 'undefined' && document.hidden)) { refreshSessions(); refreshPins(); refreshWsNames() }
       const delay = anyRunningRef.current ? 2000 : 6000
       timer = setTimeout(loop, delay)
     }
     timer = setTimeout(loop, 2000)   // 首轮稍等，避免与首屏 getSessions 抢；之后长期节流
-    const onVisible = () => { if (!document.hidden) refreshSessions() }
+    const onVisible = () => { if (!document.hidden) { refreshSessions(); refreshPins(); refreshWsNames() } }
     document.addEventListener('visibilitychange', onVisible)
     return () => {
       stopped = true
@@ -1914,21 +1968,54 @@ export default function App() {
     } catch (e) { setError(String(e.message || e)) }
   }
 
-  /// 切换会话置顶：乐观更新本地 pinned 标记，请求失败则回滚并提示。
-  /// 置顶是会话级（不随工作区），后端持久化到 settings（ws_pins）。
-  async function handleTogglePin(s, ev) {
-    ev.stopPropagation()
-    const next = !s.pinned
+  /// 切换工作区置顶：乐观更新本地 pins 列表，请求失败则回滚并提示。
+  /// 置顶是**工作区级**（按 cwd）：置顶的工作区即使没有任何会话也常驻侧栏。
+  async function handleTogglePin(cwd, ev) {
+    ev?.stopPropagation()
+    const next = !pins.some((p) => samePath(p, cwd))
     pinPendingRef.current = true   // 在途期间让轮询让位，避免覆盖乐观值造成闪回
-    setSessions((prev) => prev.map((x) => (x.id === s.id ? { ...x, pinned: next } : x)))
+    setPins((prev) => (next ? [...prev, cwd] : prev.filter((p) => !samePath(p, cwd))))
     try {
-      await togglePin(s.id)
+      const r = await togglePin(cwd)
+      if (Array.isArray(r?.pins)) setPins(r.pins)
     } catch (e) {
-      setSessions((prev) => prev.map((x) => (x.id === s.id ? { ...x, pinned: !next } : x)))
+      setPins((prev) => (next ? prev.filter((p) => !samePath(p, cwd)) : [...prev, cwd]))
       setError(String(e.message || e))
     } finally {
       pinPendingRef.current = false
-      refreshSessions()   // 写完后对齐服务端权威置顶集合
+      refreshPins()   // 写完后对齐服务端权威置顶集合
+    }
+  }
+
+  /// 工作区显示名：别名优先，无别名时用「目录名消歧」结果（同名目录自动补父目录）。
+  /// 消歧集合与 map 由 render 作用域的 `wsLabelOf` 提供（见其定义处）。
+  function wsDisplayName(cwd) {
+    const hit = wsNames.find((a) => samePath(a.cwd, cwd))
+    return hit?.name || wsLabelOf(cwd) || wsBasename(cwd)
+  }
+
+  /// 打开某工作区的重命名输入框（预填当前别名/目录名）。
+  function beginRenameWs(cwd, ev) {
+    ev?.stopPropagation()
+    setEditingWs(cwd)
+    setEditingName(wsNames.find((a) => samePath(a.cwd, cwd))?.name || wsBasename(cwd))
+  }
+
+  /// 提交重命名：空名字 = 清除别名（回落目录名）。乐观更新本地列表，失败回滚。
+  /// `opts.cancel` 表示用户按 Esc 放弃修改（直接收起输入框，不提交）。
+  async function commitRenameWs(cwd, opts) {
+    setEditingWs(null)
+    if (opts?.cancel) return
+    const name = editingName.trim()
+    const prev = wsNames
+    const kept = prev.filter((a) => !samePath(a.cwd, cwd))
+    setWsNames(name ? [...kept, { cwd, name }] : kept)
+    try {
+      const r = await renameWorkspace(cwd, name)
+      if (Array.isArray(r?.names)) setWsNames(r.names)
+    } catch (e) {
+      setWsNames(prev)
+      setError(String(e.message || e))
     }
   }
 
@@ -2223,6 +2310,10 @@ export default function App() {
   /// 运行中插入消息（任务纠偏/补充）：把输入并入当前任务，不打断正在生成的一轮。
   /// 服务端在「一轮 LLM 请求完成后的边界」注入，因此本轮输出仍会完整呈现，
   /// 新消息从下一轮起出现在上下文里。
+  ///
+  /// `insertAnchor` 记录**插入那一刻已产生的 block 数**：实时渲染时这条消息被钉在
+  /// 第 anchor 个 block 之后（见渲染分支），此后本轮新产生的 block 接在它**下面** ——
+  /// 于是它像一条普通历史消息一样落位在对话流中，而不是随 blocks 增长一直漂在底部。
   async function handleInsert() {
     if (!current || !hasInput || !busy) return
     const runId = activeRunRef.current
@@ -2231,9 +2322,11 @@ export default function App() {
     const localId = `i-${Date.now()}`
     // 乐观插入：立刻在对话流里显示这条消息（marked inserted），SSE 的 input_inserted
     // 事件到达后替换为真实 message id，避免重放时重复渲染两条。
-    // `mid_turn` 标记它属于本轮之后：实时渲染时排在 blocks 之后，不被当成「本轮输入」。
+    // `mid_turn` 标记它属于本轮之后：真实历史里排在 blocks 之后，不被当成「本轮输入」。
+    const anchor = blocks.length
     setMessages((m) => [...m, {
       id: localId, role: 'user', content: contentWithRefs, inserted: true, mid_turn: true,
+      insertAnchor: anchor,
       images: pendingImages.length ? JSON.stringify(pendingImages) : undefined,
     }])
     setInput(''); setImages([]); setPastes([]); setMention(null); setError('')
@@ -2333,20 +2426,36 @@ export default function App() {
         (s) =>
           String(s.title || '').toLowerCase().includes(q) ||
           String(s.cwd || '').toLowerCase().includes(q) ||
-          wsBasename(s.cwd).toLowerCase().includes(q),
+          wsBasename(s.cwd).toLowerCase().includes(q) ||
+          wsDisplayName(s.cwd).toLowerCase().includes(q),
       )
     : userSessions
-  // 置顶会话（保持本次列表的时间倒序；仅有置顶项时该分组才渲染）。
-  const pinnedSessions = visibleSessions.filter((s) => s.pinned)
-  // 工作区分组（未置顶的会话按 cwd 归类；置顶会话归入「置顶」组，避免重复）。
+  // 置顶工作区（按 cwd）：置顶项即使**无任何会话**也常驻侧栏（这是「固定工作区」的核心）。
+  // 每个置顶项带上其（已过滤/搜索命中的）会话列表，无会话时 rendering 一行空占位。
+  const pinnedWorkspaces = pins.map((cwd) => ({
+    cwd,
+    list: visibleSessions.filter((s) => samePath(s.cwd, cwd)).sort(byUpdatedDesc),
+  }))
+  // 工作区分组（未置顶的会话按 cwd 归类；置顶工作区的会话归入「置顶」组，避免重复）。
   const groups = {}
   for (const s of visibleSessions) {
-    if (s.pinned) continue
+    if (pins.some((p) => samePath(p, s.cwd))) continue
     ;(groups[s.cwd] = groups[s.cwd] || []).push(s)
   }
   const wsList = Object.entries(groups)
     .map(([cwd, list]) => ({ cwd, list: [...list].sort(byUpdatedDesc) }))
     .sort((a, b) => (b.list[0]?.updated_at || '').localeCompare(a.list[0]?.updated_at || ''))
+  // 工作区显示名消歧：对「全部出现的工作区 cwd」（置顶 ∪ 会话分组）计算——同名目录自动补父目录，
+  // 使 `...\rust\coder` 与 `...\go\coder` 显示为 `rust / coder` / `go / coder` 而非都叫 `coder`。
+  // 已起别名的工作区从消歧集合中排除（别名优先，不占「目录名唯一性」判定，也不会被补前缀）。
+  const wsNameMap = disambiguateNames(
+    [...pinnedWorkspaces.map((w) => w.cwd), ...wsList.map((w) => w.cwd)]
+      .filter((c) => !wsNames.some((a) => samePath(a.cwd, c))),
+  )
+  const wsLabelOf = (cwd) => {
+    for (const [k, v] of wsNameMap) if (samePath(k, cwd)) return v
+    return null
+  }
   // 当前会话生效的模型名：会话级指定优先（sessionModels[sid]），否则全局 llm_active。
   const effectiveModelName = (current?.id && sessionModels[current.id]) || settings?.llm_active || ''
   const activeModel = settings?.llm_models?.find((m) => m.name === effectiveModelName) || settings?.llm_models?.[0]
@@ -2432,22 +2541,40 @@ export default function App() {
         </div>
 
         <div className="session-list">
-          {/* 置顶：仅在有置顶会话时出现 */}
-          {pinnedSessions.length > 0 && (
+          {/* 置顶：仅在有置顶工作区时出现；工作区级置顶，无会话也保留 */}
+          {pinnedWorkspaces.length > 0 && (
             <div className="side-section">
               <div className="side-head" onClick={() => setPinnedOpen(!pinnedOpen)}>
                 <span className={`chev ${pinnedOpen ? 'open' : ''}`}><IcoChevronRight size={12} /></span>
                 <span className="side-head-title">置顶</span>
-                <span className="badge">{pinnedSessions.length}</span>
+                <span className="badge">{pinnedWorkspaces.length}</span>
               </div>
-              {pinnedOpen && pinnedSessions.map((s) => (
-                <SessionRow key={s.id} s={s} current={current} onOpen={openSession}
-                  onDelete={handleDelete} onTogglePin={handleTogglePin} />
-              ))}
+              {pinnedOpen && pinnedWorkspaces.map(({ cwd, list }) => {
+                const open = wsOpen[cwd] !== false
+                return (
+                  <div key={cwd} className="ws-block">
+                    <WsRow
+                      cwd={cwd} name={wsDisplayName(cwd)} pinned open={open}
+                      editing={samePath(editingWs, cwd)} editingName={editingName}
+                      onToggle={() => setWsOpen((m) => ({ ...m, [cwd]: !open }))}
+                      onStart={() => startSession(cwd)}
+                      onPin={(e) => handleTogglePin(cwd, e)}
+                      onBeginRename={(e) => beginRenameWs(cwd, e)}
+                      onEditingName={setEditingName}
+                      onCommitRename={(opts) => commitRenameWs(cwd, opts)}
+                    />
+                    {open && list.map((s) => (
+                      <SessionRow key={s.id} s={s} current={current} onOpen={openSession}
+                        onDelete={handleDelete} />
+                    ))}
+                    {open && list.length === 0 && <div className="ws-empty">暂无会话</div>}
+                  </div>
+                )
+              })}
             </div>
           )}
 
-          {/* 工作区：按 cwd 分组，展开显示各会话，右侧 + 直接开新会话 */}
+          {/* 工作区：按 cwd 分组，展开显示各会话，右侧 + 直接开新会话、图钉固定工作区 */}
           <div className="side-section">
             <div className="side-head" onClick={() => setShowTasks(!showTasks)}>
               <span className={`chev ${showTasks ? 'open' : ''}`}><IcoChevronRight size={12} /></span>
@@ -2458,24 +2585,24 @@ export default function App() {
               const open = wsOpen[cwd] !== false
               return (
                 <div key={cwd} className="ws-block">
-                  <div className="ws-row" onClick={() => setWsOpen((m) => ({ ...m, [cwd]: !open }))} title={cwd}>
-                    <span className={`chev ${open ? 'open' : ''}`}><IcoChevronRight size={12} /></span>
-                    <span className="ws-icon"><IcoFolder size={14} /></span>
-                    <span className="ws-name">{wsBasename(cwd)}</span>
-                    <span
-                      className="ws-plus"
-                      title="在此工作区开启新会话"
-                      onClick={(e) => { e.stopPropagation(); startSession(cwd) }}
-                    ><IcoPlus size={13} /></span>
-                  </div>
+                  <WsRow
+                    cwd={cwd} name={wsDisplayName(cwd)} open={open}
+                    editing={samePath(editingWs, cwd)} editingName={editingName}
+                    onToggle={() => setWsOpen((m) => ({ ...m, [cwd]: !open }))}
+                    onStart={() => startSession(cwd)}
+                    onPin={(e) => handleTogglePin(cwd, e)}
+                    onBeginRename={(e) => beginRenameWs(cwd, e)}
+                    onEditingName={setEditingName}
+                    onCommitRename={(opts) => commitRenameWs(cwd, opts)}
+                  />
                   {open && list.map((s) => (
                     <SessionRow key={s.id} s={s} current={current} onOpen={openSession}
-                      onDelete={handleDelete} onTogglePin={handleTogglePin} />
+                      onDelete={handleDelete} />
                   ))}
                 </div>
               )
             })}
-            {userSessions.length === 0 && <div className="empty">暂无会话</div>}
+            {userSessions.length === 0 && pinnedWorkspaces.length === 0 && <div className="empty">暂无会话</div>}
             {userSessions.length > 0 && visibleSessions.length === 0 && <div className="empty">无匹配会话</div>}
           </div>
         </div>
@@ -2552,11 +2679,28 @@ export default function App() {
                     break
                   }
                   const history = messages.slice(0, end)
+                  // 本轮中途插入的消息：按 insertAnchor（插入时刻已产生的 block 数）钉在对应
+                  // block 之后渲染 —— 这样它像普通历史消息一样落位在对话流里，本轮其后新产生的
+                  // block 接在它下面，不再一直挂在底部。anchor 缺失（旧记录/恢复重放）回退到末尾。
+                  const mids = messages.filter((m) => m.mid_turn)
+                  // 锚点有效区间 [0, blocks.length]：超界（恢复重放后 block 变少）或无锚点的
+                  // 消息归入 tail 兜底渲染，避免因 clamp 导致重复或丢失。
+                  const anchorValid = (m) => typeof m.insertAnchor === 'number'
+                    && m.insertAnchor >= 0 && m.insertAnchor <= blocks.length
+                  const midsAfter = (n) => mids.filter((m) => anchorValid(m) && m.insertAnchor === n)
+                  const midsTail = mids.filter((m) => !anchorValid(m))
+                  const renderMid = (m) => <MessageView key={m.id} msg={m} />
                   return <>
                     {decorateMessages(history).map((m) => <MessageView key={m.id} msg={m} />)}
-                    {blocks.map((block) => <BlockRenderer key={block.id} block={block} blocks={blocks} />)}
-                    {/* 本轮中途插入的消息：排在实时 blocks **之后**（时序上确实晚于本轮输出） */}
-                    {messages.filter((m) => m.mid_turn).map((m) => <MessageView key={m.id} msg={m} />)}
+                    {midsAfter(0).map(renderMid)}
+                    {blocks.map((block, i) => (
+                      <React.Fragment key={block.id}>
+                        <BlockRenderer block={block} blocks={blocks} />
+                        {midsAfter(i + 1).map(renderMid)}
+                      </React.Fragment>
+                    ))}
+                    {/* 无法定位锚点的插入消息：兜底排在实时 blocks 之后 */}
+                    {midsTail.map(renderMid)}
                   </>
                 })() : decorateMessages(messages).map((m) => (
                   <MessageView key={m.id} msg={m} />
@@ -2639,7 +2783,7 @@ export default function App() {
                   value={input}
                   rows={2}
                   placeholder={busy
-                    ? 'Agent 执行中… 输入内容后点「插入」或按 Enter 可并入当前任务（纠偏/补充信息）'
+                    ? 'Agent 执行中… Enter 排队（完成后自动开始）· Ctrl+Enter 插入到当前任务（纠偏/补充）'
                     : '输入任务，例如：给我写个 README（@ 引用文件 · / 调用技能 · 可粘贴/拖拽图片 · 大段文本自动存为附件 · Enter 发送）'}
                   onChange={(e) => {
                     setInput(e.target.value)
@@ -2655,9 +2799,15 @@ export default function App() {
                     }
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault()
-                      // 运行中：Enter = 插入（纠偏/补充）；空闲：Enter = 发送
-                      if (busy) handleInsert()
-                      else handleSend()
+                      // 运行中：Enter = 排队（当前任务完成后自动开始下一个）；
+                      //         Ctrl+Enter = 插入（把内容并入当前任务，纠偏/补充）。
+                      // 空闲：Enter = 发送。
+                      if (busy) {
+                        if (e.ctrlKey || e.metaKey) handleInsert()
+                        else handleQueue()
+                      } else {
+                        handleSend()
+                      }
                     }
                   }}
                   onBlur={() => setTimeout(() => setMention(null), 150)}
@@ -2744,9 +2894,13 @@ export default function App() {
                   </div>
                   {busy ? (
                     <>
-                      <button className="send insert" title="插入到当前任务（下一轮生效）"
+                      <button className="send insert" title="插入到当前任务（Ctrl+Enter，下一轮生效）"
                         disabled={!hasInput} onClick={handleInsert}>
                         <span className="insert-ico">↩</span>
+                      </button>
+                      <button className="send queue" title="排队执行（Enter）：当前任务完成后自动开始"
+                        disabled={!hasInput} onClick={handleQueue}>
+                        <span className="queue-ico">≡</span>
                       </button>
                       <button className="send stop" title="停止" onClick={handleStop}><span className="stop-sq" /></button>
                     </>
