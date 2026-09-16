@@ -197,7 +197,9 @@ fn is_context_overflow(body: &str) -> bool {
 /// 400 且命中溢出关键词 → Overflow；401/403 → Auth；429 → RateLimit；5xx → Server；其余 Upstream。
 /// `retry_after` 为 429 响应的 `Retry-After` 头解析值（秒），透传给限流错误。
 fn classify_http_error(status: u16, body: &str, retry_after: Option<u64>) -> LlmError {
-    let detail = format!("{status}: {}", truncate(body, 500));
+    // 片段会经错误文本落库进持久化上下文：先脱敏，避免网关在错误页回显的
+    // Authorization / API key 随错误消息进入 DB 与后续每轮 LLM 请求。
+    let detail = format!("{status}: {}", truncate(&redact_secrets(body), 500));
     match status {
         401 | 403 => LlmError::Auth(detail),
         429 => LlmError::RateLimit {
@@ -243,8 +245,18 @@ fn classify_transport_error(e: &reqwest::Error) -> LlmError {
 
 /// 连接超时（秒）
 const CONNECT_TIMEOUT_SECS: u64 = 10;
-/// 非流式请求整体超时（秒）；流式不设整体超时
+/// 非流式请求整体超时（秒）
 const REQUEST_TIMEOUT_SECS: u64 = 300;
+/// 流式响应空闲超时（秒）：两次 chunk 之间的最大间隔。取 180s：推理模型在
+/// 长思考阶段可能数十秒无 chunk，180s 足够宽容；同时保证上游挂起时 agent 循环
+/// 不会永久卡在 rx.recv()（此前流式路径无任何总时长/空闲上限）。
+const SSE_IDLE_TIMEOUT_SECS: u64 = 180;
+/// SSE 事件通道容量。消费端（agent 循环）逐事件转发落库，秒级消费；64 足以吸收
+/// 消费端单次 DB 写的抖动，满了即背压暂停 TCP 读，不需要更大缓冲。
+const SSE_CHANNEL_CAPACITY: usize = 64;
+/// 单个未完成 SSE 事件的字节上限（16 MiB）：超限判定上游异常并断流，
+/// 防止不换行的畸形事件让缓冲区单调增长（内存有界）。
+const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// 构建统一复用的 HTTP 客户端：连接超时 10s，不设整体超时（按请求类型另行控制）。
 ///
@@ -895,8 +907,12 @@ pub async fn chat_stream_with_retry(
 
 /// 后台任务：按 SSE 规范读响应体，把每个事件解析为 0..n 个 StreamEvent。
 /// 消费方丢弃 receiver（取消）时关闭 tx，本任务退出并释放 HTTP 连接。
+///
+/// 空闲超时：上游保持 TCP 但不发数据（或只发 keep-alive 注释行）超过 [`SSE_IDLE_TIMEOUT_SECS`]
+/// 时投递超时错误并停流，释放连接。非流式路径有 [`REQUEST_TIMEOUT_SECS`] 兑底，
+/// 流式路径原本没有任何总时长/空闲上限——上游挂起会让 agent 循环永久卡在 rx.recv()。
 fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
-    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let (tx, rx) = tokio::sync::mpsc::channel(SSE_CHANNEL_CAPACITY);
     tokio::spawn(async move {
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::<u8>::new();
@@ -909,6 +925,16 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
             let next = tokio::select! {
                 biased;
                 _ = tx.closed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(SSE_IDLE_TIMEOUT_SECS)) => {
+                    // 空闲超时：投递错误并退出，释放连接。消费端把 Upstream 错误走
+                    // 既有的「强制压缩后重试（仅一次）」恢复路径，不会无限重试。
+                    let _ = tx
+                        .send(Err(LlmError::Upstream(format!(
+                            "流式响应空闲超过 {SSE_IDLE_TIMEOUT_SECS}s，判定上游挂起并断开"
+                        ))))
+                        .await;
+                    return;
+                }
                 item = stream.next() => item,
             };
             match next {
@@ -921,6 +947,18 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
                         if !emit_sse_event(&tx, &raw, &mut unparsed).await {
                             return;
                         }
+                    }
+                    // 单个 SSE 事件过大：上游异常（不换行的超长行）会让 buf 单调增长。
+                    // 超限即断流上报，防止内存被一条畸形事件顶穿。上限 16 MiB：正常
+                    // chunk（几 KB）与巨型单步工具参数（几百 KB）都远够用。
+                    if buf.len() > MAX_SSE_EVENT_BYTES {
+                        let _ = tx
+                            .send(Err(LlmError::Upstream(format!(
+                            "单个 SSE 事件超过 {} MiB，判定上游异常并断开",
+                            MAX_SSE_EVENT_BYTES / (1024 * 1024)
+                        ))))
+                            .await;
+                        return;
                     }
                     // 未消费的尾部：下次从这个位置继续扫描（边界最多跨越 3 字节分隔符）
                     scanned = buf.len().saturating_sub(3);
@@ -1012,8 +1050,10 @@ async fn emit_sse_event(
         Err(e) => {
             *unparsed += 1;
             // 只对首次失败上报错误，避免刷屏；同时给出片段帮助定位上游返回了什么。
+            // 片段会经错误文本落库进持久化上下文：先脱敏（网关错误页可能回显请求头/密钥）。
             if *unparsed == 1 {
-                let snippet = truncate(data.trim(), 200);
+                let redacted = redact_secrets(data.trim());
+                let snippet = truncate(&redacted, 200);
                 let msg = format!(
                     "上游流式响应包含无法解析的数据（第 1 次）：{e}；片段: {snippet}\
                      \n常见原因：网关/代理在 200 下返回了非 SSE 正文（HTML 错误页/纯文本），或响应被截断。"
@@ -1109,11 +1149,94 @@ pub fn fold_stream_into(
 // ---------------------------------------------------------------------------
 
 /// 按字符数截断（不切断 UTF-8 多字节字符）。
+/// 委托 [`crate::text::truncate_bytes`]：这是该功能在 `text.rs` 的唯一权威实现，
+/// 本地副本是第四份重复（历史遗留，已收敛）。
 fn truncate(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => &s[..i],
-        None => s,
+    crate::text::truncate_bytes(s, n)
+}
+
+/// 脱敏错误正文片段中的敏感凭据。
+///
+/// 上游/网关的错误页可能回显请求头或密钥（`Authorization: Bearer …`、`sk-…`、`ghp_…`、
+/// `token=…` 等）。错误文本会落库并注入后续每轮 LLM 请求，因此上报前必须清洗。
+/// 只替换值部分，保留结构片段便于排障（看得出「有个 token 被回显了」）。
+fn redact_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    // Authorization 头：只处理一次，避免「已替换结果再次命中更短 pattern」导致无限循环。
+    // 按从长到短排列，长 scheme（bearer/basic/token）优先，最后才是裸 `authorization:`；
+    // 每条 pattern 只处理**首个**出现（真实错误页最多回显一个头）。
+    for pat in [
+        "authorization: bearer ",
+        "authorization: basic ",
+        "authorization: token ",
+        "authorization:",
+    ] {
+        let Some(pos) = out.to_ascii_lowercase().find(pat) else {
+            continue;
+        };
+        let start = pos + pat.len();
+        // 值终结于行尾/空白/引号
+        let end = out[start..]
+            .find(['\n', '\r', ' ', '"'])
+            .map(|i| start + i)
+            .unwrap_or(out.len());
+        if end > start {
+            out.replace_range(start..end, "[REDACTED]");
+            break; // 已脱敏，不再尝试更短的 pattern（否则会再次命中同一位置）
+        }
     }
+    // 常见 API key 前缀：sk- / ghp_ / gho_ / xoxb- 等，后面跟的连续密钥字符。
+    // 每次替换后 `search_from` 推到替换点**之后**（不会重复处理同一位置）。
+    for prefix in ["sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-"] {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let Some(rel) = out[search_from..].find(prefix) else {
+                break;
+            };
+            let at = search_from + rel;
+            let val_start = at + prefix.len();
+            let val_end = out[val_start..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .map(|i| val_start + i)
+                .unwrap_or(out.len());
+            // 仅在后面确实跟着密钥字符时才替换；否则把搜索起点推到**前缀之后**，
+            // 避免原地反复命中同一处（死循环）。
+            if val_end > val_start {
+                out.replace_range(val_start..val_end, "[REDACTED]");
+                search_from = val_start + "[REDACTED]".len();
+            } else {
+                search_from = val_start;
+            }
+        }
+    }
+    // 键值对形态（token=xxx / "api_key": "xxx"）
+    for key in ["token", "api_key", "apikey", "secret"] {
+        for sep in ["=", ": ", "\": "] {
+            let pat = format!("{key}{sep}");
+            let pat_lower = pat.to_ascii_lowercase();
+            let mut search_from = 0usize;
+            while search_from < out.len() {
+                let lower = out.to_ascii_lowercase();
+                let Some(rel) = lower[search_from..].find(&pat_lower) else {
+                    break;
+                };
+                let at = search_from + rel + pat.len();
+                let val_start = if out[at..].starts_with('"') { at + 1 } else { at };
+                let val_end = out[val_start..]
+                    .find(['"', '\n', '&', ' '])
+                    .map(|i| val_start + i)
+                    .unwrap_or(out.len());
+                // 同前：无值则前进到**匹配末尾**，不得原地打转。
+                if val_end > val_start {
+                    out.replace_range(val_start..val_end, "[REDACTED]");
+                    search_from = val_start + "[REDACTED]".len();
+                } else {
+                    search_from = at;
+                }
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,6 +1246,25 @@ fn truncate(s: &str, n: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 脱敏：错误正文片段中的 Authorization / API key / token 键值对必须被替换，
+    /// 非敏感内容保持原样。片段会落库并注入后续每轮 LLM 请求，不得带密钥入库。
+    #[test]
+    fn 错误片段脱敏凭据() {
+        let out = redact_secrets("Unauthorized. Authorization: Bearer sk-abc123DEF456\nPlease retry");
+        assert!(!out.contains("sk-abc123DEF456"), "Bearer 值必须被脱敏: {out}");
+        assert!(out.contains("[REDACTED]"), "应替换为占位符: {out}");
+        assert!(out.contains("Please retry"), "非敏感正文保持原样: {out}");
+
+        let out2 = redact_secrets("bad key sk-live-9z8y7x and normal words");
+        assert!(!out2.contains("9z8y7x"), "sk- 前缀密钥必须被脱敏: {out2}");
+
+        let out3 = redact_secrets(r#"{"token": "ghp_16charsXXXXXXXX", "ok":1}"#);
+        assert!(!out3.contains("ghp_16charsXXXXXXXX"), "token 键值对必须被脱敏: {out3}");
+        // 未命中敏感模式的普通文本原样保留
+        let plain = "普通错误正文，无凭据";
+        assert_eq!(redact_secrets(plain), plain);
+    }
 
     /// 折叠一组流事件，返回累积消息（测试辅助）。
     fn fold_events(events: Vec<StreamEvent>) -> (ChatMessage, Option<TokenUsage>, Option<String>) {
