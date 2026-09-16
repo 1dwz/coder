@@ -561,7 +561,8 @@ const DATA_DESTRUCTIVE_VERBS: &[&str] = &[
 ///
 /// 两类形态都算：
 /// 1. **环境变量 / 绝对路径形态**：`%appdata%\coder`、`$env:appdata\coder`、
-///    `\appdata\roaming\coder`、`/appdata/roaming/coder`、`~/appdata/roaming/coder`。
+///    `\appdata\roaming\coder`、`/appdata/roaming/coder`、`~/.local/share/coder`、
+///    `$env:userprofile`、`$home` 等主目录锚点（见常量注释）。
 ///    这些自带「用户配置目录」锚点，任何项目都不会误命中。
 /// 2. **运行期真实数据目录**（`paths::data_dir()`，见 [`runtime_data_probes`]）。
 ///
@@ -577,6 +578,13 @@ const DATA_PATH_PROBES: &[&str] = &[
     "/appdata/roaming/coder",
     "appdata/roaming/coder",
     "appdata\\roaming\\coder",
+    // 用户主目录锚点：`del $env:USERPROFILE\...\coder\data.db`、`~/.local/share/coder`、
+    // `$HOME/...` 等变体不再依赖 env 展开即可命中（数据目录通常位于主目录之下）。
+    "$env:userprofile",
+    "$home",
+    "~/.local/share/coder",
+    "/.local/share/coder",
+    ".local/share/coder",
 ];
 
 /// 运行期数据目录探针：把**本进程实际使用的**数据目录（`paths::data_dir()`）转成
@@ -1448,6 +1456,33 @@ mod tests {
                 "受保护数据不得因维护目录例外被放行: {c}"
             );
         }
+    }
+
+    /// 主目录锚点变体：`$env:USERPROFILE` / `$HOME` / `~` 形态的数据目录删除必须拦。
+    ///
+    /// 旧探针只覆盖 `%appdata%\coder` 等固定形态，`
+    /// `del $env:USERPROFILE\AppData\Roaming\coder\data.db` 会绕过；
+    /// 补充主目录锚点后必须命中。
+    #[test]
+    fn 破坏性命令_主目录锚点变体不绕过() {
+        for c in [
+            r"del $env:USERPROFILE\AppData\Roaming\coder\data.db",
+            r"del $env:userprofile\AppData\Roaming\coder\data.db",
+            r"rm -f $HOME/.local/share/coder/data.db",
+            r"rm -rf ~/.local/share/coder",
+            r"Remove-Item -Recurse -Force $env:USERPROFILE\AppData\Roaming\coder",
+        ] {
+            assert!(
+                check_destructive_ops(c).is_some(),
+                "主目录锚点形态的数据删除不得绕过: {c}"
+            );
+        }
+        // 无关项目路径不误拦（保护栏）
+        assert_eq!(
+            check_destructive_ops("rm -f packages/userprofile/data.db"),
+            None,
+            "无删除动词+数据目录锚点共现的普通路径不得拦"
+        );
     }
 
     /// 假阳性护栏：**脚本块里的字符串表达式**不是命令，其中的删除类词不得触发拦截。

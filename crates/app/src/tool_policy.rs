@@ -322,7 +322,9 @@ impl ToolPolicy {
         }
         let mut v: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names()
             .into_iter()
-            .chain(["use_skill", "spawn_subagent", "mcp_reconnect"].map(String::from))
+            // 条件性内置工具名从 `tool_catalog` 的**单一来源**取，不在此处重抄字面量：
+            // 两份清单会导致新增工具时白名单漏禁（详见该函数文档）。
+            .chain(crate::tool_catalog::conditional_builtin_tool_names())
             .filter(|n| !self.allow_builtin(n))
             .collect();
         v.sort();
@@ -365,7 +367,9 @@ pub struct ToolPolicyManager {
     /// 当前策略。读多写少，用 `Arc` 快照让每个 run 拿到自洽的一份。
     policy: RwLock<Arc<ToolPolicy>>,
     /// 最近一次解析失败的原因（供 `/api/tools/policy` 与健康端点如实暴露）。
-    /// 解析失败时**保留上一份有效策略**，绝不回落到「全开」——否则一次手误就静默放开全部工具。
+    /// 注意：解析失败时内存策略会**回落全开**（`read_policy` 返回 `unrestricted`），
+    /// 但失败原因必须经本字段如实暴露——健康端点与策略端点据此让用户能看到
+    /// 「配置有问题」而不是误以为限制仍在生效。
     error: RwLock<Option<String>>,
     fingerprint: Mutex<FileFingerprint>,
 }
@@ -727,8 +731,8 @@ mod tests {
         assert!(!p2.allow_builtin("run_command"), "未勾选者应禁用");
         assert_eq!(
             p2.disabled_builtin().len(),
-            10,
-            "12 个内置工具中应恰有 2 个放行: {:?}",
+            14,
+            "16 个内置工具中应恰有 2 个放行: {:?}",
             p2.disabled_builtin()
         );
 
@@ -952,10 +956,10 @@ mod tests {
         );
     }
 
-    /// `disabled_builtin` 必须覆盖 12 个内置工具（9 个工具集 + 3 个追加项）。
+    /// `disabled_builtin` 必须覆盖 16 个内置工具（9 个工具集 + 4 个计划/条件工具 + 3 个 Goal 工具）。
     /// 漏掉追加项会导致「白名单模式下 use_skill / spawn_subagent 仍可用」。
     #[test]
-    fn 被禁内置清单覆盖全部十二个() {
+    fn 被禁内置清单覆盖全部内置工具() {
         let p = ToolPolicy::from_json(&serde_json::json!({
             "enabled": true, "mode": "whitelist", "builtin": {},
         }))
@@ -974,10 +978,14 @@ mod tests {
             "use_skill",
             "spawn_subagent",
             "mcp_reconnect",
+            "update_plan",
+            "CreateGoal",
+            "GetGoal",
+            "UpdateGoal",
         ] {
             assert!(disabled.contains(&n.to_string()), "应禁用 {n}: {disabled:?}");
         }
-        assert_eq!(disabled.len(), 12, "内置工具共 12 个: {disabled:?}");
+        assert_eq!(disabled.len(), 16, "内置工具共 16 个: {disabled:?}");
     }
 
     /// 本轮收敛用的小型 executor：避免为几个纯异步方法引入 tokio 运行时依赖。

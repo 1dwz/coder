@@ -76,7 +76,7 @@ impl ToolSchemaCache {
     }
 }
 
-/// 把「条件性内置工具」（`use_skill` / `spawn_subagent` / `mcp_reconnect`）追加进 `defs`。
+/// 把计划工具与条件性内置工具追加进 `defs`。
 ///
 /// **从 `get_or_build` 内部提到公开函数**，是为了让项目级工具开关能在**统一位置**
 /// 过滤整个工具集合：这三个工具也是内置工具，用户理应能用 `.coder/tools.json` 关掉它们
@@ -87,6 +87,30 @@ impl ToolSchemaCache {
 /// - `use_skill`：技能清单非空时才追加（无技能可加载则无意义）。
 /// - `spawn_subagent`：主代理且子代理 runner 已注册时追加（子代理不能再派生，限深 1）。
 /// - `mcp_reconnect`：恒追加（用于开发/调试 MCP 时自救）。
+/// - `update_plan`：恒追加，负责短期任务计划；Goal 工具负责长期目标，两者保持独立。
+///
+/// 全部**条件性内置工具名**（单一来源）。
+///
+/// 为何必须是单一来源：`tool_policy::disabled_builtin` 需要知道「全部内置工具名」才能
+/// 在白名单模式下把未放行的项列全。历史形态是在两处各写一份字面量清单——新增一个内置
+/// 工具时漏改其中一处，白名单就会漏禁（用户以为已经禁掉，实际仍可调用）。
+/// `append_conditional_defs` 与 `disabled_builtin` 都从这里取名单。
+/// 注意：这里只列**不受运行时条件影响的名字**（use_skill 等始终存在），不含
+/// `spawn_subagent`（仅在主会话 + runner 已注册时下发）——白名单剔除必须保守取全集，
+/// 宁可多禁（用户可显式放行）也不得漏禁。
+pub fn conditional_builtin_tool_names() -> Vec<String> {
+    let mut names = vec![
+        "use_skill".to_string(),
+        crate::subagent::TOOL_NAME.to_string(),
+        "mcp_reconnect".to_string(),
+        crate::plan::TOOL_NAME.to_string(),
+    ];
+    names.extend(crate::goal::defs().into_iter().map(|d| d.name));
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub fn append_conditional_defs(
     defs: &mut Vec<common::ToolDef>,
     skills: &[String],
@@ -105,6 +129,14 @@ pub fn append_conditional_defs(
     if !has(defs, "mcp_reconnect") {
         defs.push(crate::agent::mcp_reconnect_tool_def_def());
     }
+    if !has(defs, crate::plan::TOOL_NAME) {
+        defs.push(crate::plan::tool_def_def());
+    }
+    for goal_def in crate::goal::defs() {
+        if !has(defs, &goal_def.name) {
+            defs.push(goal_def);
+        }
+    }
 }
 
 impl Default for ToolSchemaCache {
@@ -122,6 +154,51 @@ mod tests {
             name: name.into(),
             description: "d".into(),
             parameters: serde_json::json!({"type":"object"}),
+        }
+    }
+
+    /// 护栏：条件性内置工具名必须有**单一来源**且无重复。
+    ///
+    /// `tool_policy::disabled_builtin`（白名单剔除）与 `append_conditional_defs`
+    /// （下发装配）都从这里取名单；若两处再各自硬编码，新增内置工具时会漏禁。
+    #[test]
+    fn 条件性内置工具名单一来源且无重复() {
+        let names = conditional_builtin_tool_names();
+        // 固定包含项：这些工具不受运行时条件影响，始终算内置
+        for expected in ["use_skill", "spawn_subagent", "mcp_reconnect", "update_plan"] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "条件性内置工具名单缺少 {expected}: {names:?}"
+            );
+        }
+        // goal 三件套同样计入
+        for g in crate::goal::defs() {
+            assert!(
+                names.contains(&g.name),
+                "名单应含 goal 工具 {}: {names:?}",
+                g.name
+            );
+        }
+        // 无重复（去重后长度不变）
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "名单不应含重复项: {names:?}");
+    }
+
+    /// 护栏：`append_conditional_defs` 追加的每个工具名都必须在
+    /// `conditional_builtin_tool_names()` 中——否则白名单会漏禁它（用户以为禁了，实际可用）。
+    #[test]
+    fn 追加的条件性工具均被白名单名单覆盖() {
+        let mut defs = Vec::new();
+        append_conditional_defs(&mut defs, &["some-skill".to_string()], true, true);
+        let known = conditional_builtin_tool_names();
+        for d in &defs {
+            assert!(
+                known.contains(&d.name),
+                "追加工具 {} 不在白名单名单中，新增工具时须同步：{known:?}",
+                d.name
+            );
         }
     }
 
@@ -251,7 +328,7 @@ mod tests {
         let mut defs = vec![def("read_file"), def("write_file")];
         append_conditional_defs(&mut defs, &["s1".to_string()], true, true);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-        for n in ["use_skill", "spawn_subagent", "mcp_reconnect"] {
+        for n in ["use_skill", "spawn_subagent", "mcp_reconnect", "update_plan", "CreateGoal", "GetGoal", "UpdateGoal"] {
             assert!(names.contains(&n), "追加项应进入 defs: {names:?}");
         }
 
@@ -273,7 +350,7 @@ mod tests {
             "白名单下只应保留被放行的读写工具"
         );
 
-        // 条件不满足时不得追加（与旧行为一致：无技能不加 use_skill、非子代理加号不加 spawn）
+        // 条件不满足时仍保留恒驻的计划与 Goal 工具（仅 use_skill / spawn_subagent 受条件控制）
         let mut bare = vec![def("read_file")];
         append_conditional_defs(&mut bare, &[], false, false);
         let bare_names: Vec<&str> = bare.iter().map(|d| d.name.as_str()).collect();
@@ -294,7 +371,7 @@ mod tests {
     fn 追加项不与已有defs重复() {
         let mut defs = vec![def("use_skill"), def("spawn_subagent"), def("mcp_reconnect")];
         append_conditional_defs(&mut defs, &["s1".to_string()], true, true);
-        assert_eq!(defs.len(), 3, "已有同名项时不应再追加: {:?}", {
+        assert_eq!(defs.len(), 7, "已有同名项时应追加 update_plan 与三个 Goal 工具: {:?}", {
             defs.iter().map(|d| &d.name).collect::<Vec<_>>()
         });
     }

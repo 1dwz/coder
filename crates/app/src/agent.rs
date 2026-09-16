@@ -361,6 +361,42 @@ async fn finalize_run(
     text
 }
 
+/// 供 mock 回复列出的可用工具名单：与真实下发**同源**地汇总全部工具
+/// （内置 + MCP + 插件 + 条件性内置），再按项目级开关过滤，去重排序。
+///
+/// 为何必须同源：mock 回复是用户配置工具开关后的第一处可见反馈。若它与真实下发
+/// 各写一份装配逻辑（历史形态），改一处忘另一处就会让「列出的工具」与「实际可调用
+/// 的工具」不一致——用户据此判断开关是否生效，不一致即误导。
+///
+/// 注释：`allow_subagents` 与子代理 runner 状态参与条件性工具（use_skill /
+/// spawn_subagent / mcp_reconnect）的取舍，与真实下发保持同一判据。
+async fn collect_available_tool_names(state: &AppState, allow_subagents: bool) -> Vec<String> {
+    let skills_dir = crate::skills::resolve_dir(&state.db);
+    let skill_names: Vec<String> = crate::skills::list(&skills_dir)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    let mut defs = state.tools.all_defs();
+    defs.extend(state.mcp.tool_defs().await);
+    defs.extend(state.plugins.tool_defs().await);
+    crate::tool_catalog::append_conditional_defs(
+        &mut defs,
+        &skill_names,
+        allow_subagents,
+        crate::subagent::has_runner(),
+    );
+    let policy = state.tool_policy.policy();
+    let mut names: Vec<String> = policy
+        .filter_defs(defs)
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
+    names.sort();
+    names.dedup();
+    names
+}
+
 async fn run_exec(
     state: &SharedState,
     session_id: &str,
@@ -389,40 +425,11 @@ async fn run_exec(
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(state, session_id).await;
     let Some(mut cfg) = llm_cfg else {
-        // 工具清单同样过项目级开关：mock 回复是用户配置工具开关后的第一处可见反馈，
-        // 若这里列出被禁工具，用户会以为开关没生效（而真实请求里它们并不存在）。
+        // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户配置工具开关后的第一处
+        // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
+        // （而真实请求里两者并不一致）。
+        let tools = collect_available_tool_names(state, allow_subagents).await;
         let policy = state.tool_policy.policy();
-        let mut names: Vec<String> = state
-            .tools
-            .all_defs()
-            .into_iter()
-            .map(|t| t.name)
-            .chain(state.mcp.tool_names().await)
-            .chain(state.plugins.tool_names().await)
-            .filter(|n| policy.allow_tool(n))
-            .collect();
-        // 条件性内置工具与真实下发保持一致（技能存在时才列 use_skill 等）
-        let skills_dir = crate::skills::resolve_dir(&state.db);
-        let skill_names: Vec<String> = crate::skills::list(&skills_dir)
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
-        let mut cond: Vec<common::ToolDef> = Vec::new();
-        crate::tool_catalog::append_conditional_defs(
-            &mut cond,
-            &skill_names,
-            allow_subagents,
-            crate::subagent::has_runner(),
-        );
-        names.extend(
-            cond.into_iter()
-                .map(|d| d.name)
-                .filter(|n| policy.allow_tool(n)),
-        );
-        // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
-        names.sort();
-        names.dedup();
-        let tools = names;
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}{}",
             if tools.is_empty() {
@@ -738,7 +745,20 @@ async fn run_exec(
                     msg_ids.push(None); // 临时提示消息不入库
                     continue;
                 }
-                let calls_json = serde_json::to_string(&calls).unwrap_or_default();
+                // 序列化 assistant 的 tool_calls：失败绝不能静默写空串——
+                // 空串落库后历史重建时 `from_str("")` 必失败，assistant 丢掉它声明的
+                // tool_calls 而 tool 结果行还在，变成只能靠 heal_orphan_tool_calls 删除的孤儿。
+                // 这里是内部数据序列化，失败即代表不变量被破坏，直接报错终止本轮。
+                let calls_json = match serde_json::to_string(&calls) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        tracing::error!(run = %sink.run_id(), "tool_calls 序列化失败（不变量被破坏）: {e}");
+                        let _ = sink.emit(&ChatEvent::error(format!(
+                            "工具调用序列化失败，已中止本轮以避免写入损坏历史: {e}"
+                        )));
+                        return None;
+                    }
+                };
                 let assistant_msg = state.db.insert_message(
                     session_id,
                     NewMessage::assistant_calls(message.content.as_deref(), &calls_json),
@@ -992,6 +1012,8 @@ async fn run_exec(
                                 )
                                 .unwrap_or_default()),
                                 Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
+                                Some(name) if name == crate::plan::TOOL_NAME => Ok(crate::plan::execute(&args)),
+                                Some(name) if crate::goal::tool_name(name).is_some() => Ok(crate::goal::execute(&state.db, session_id, crate::goal::tool_name(name).unwrap_or(name), &args)),
                                 Some(name) if name == crate::subagent::TOOL_NAME => {
                                     // 由下方 JoinSet 并发执行，这里不会走到
                                     Err(format!("内部错误：子代理工具应走并发路径: {name}"))
@@ -1781,14 +1803,19 @@ fn apply_hard_trim(
     let summary_id = if shadowed.is_empty() {
         None
     } else {
-        let text = serde_json::json!({
-            "summary": body,
-            "checkpoint": context::make_summary_message_text(body),
-            "tokens_before": 0,
-            "tokens_after": 0,
-            "dropped_count": dropped,
-        })
-        .to_string();
+        // 复用 `checkpoint_envelope` 的信封构造：字段集只在一处定义，
+        // 将来给检查点加字段不会让硬裁剪路径产出旧格式（导致 parse_summary_message
+        // 需要兼容更多历史版本）。硬裁剪无 tokens 估算，两个 token 字段填 0。
+        let envelope = context::CompactionResult {
+            messages: Vec::new(),
+            summary: body.to_string(),
+            tokens_before: 0,
+            tokens_after: 0,
+            dropped_count: dropped,
+            summary_index: None,
+            superseded_range: None,
+        };
+        let text = checkpoint_envelope(&envelope);
         match state
             .db
             .apply_compaction(session_id, &text, &shadowed, dropped, 0, 0)
@@ -2129,6 +2156,10 @@ fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "use_skill" => Some("use_skill"),
         "spawn_subagent" => Some(crate::subagent::TOOL_NAME),
         "mcp_reconnect" => Some("mcp_reconnect"),
+        "update_plan" => Some(crate::plan::TOOL_NAME),
+        "creategoal" => Some(crate::goal::CREATE_TOOL),
+        "getgoal" => Some(crate::goal::GET_TOOL),
+        "updategoal" => Some(crate::goal::UPDATE_TOOL),
         _ => None,
     }
 }
