@@ -16,6 +16,18 @@ use tokio::sync::Mutex;
 use super::guard;
 use super::shell::ShellInfo;
 
+/// 解码前用于「是否为合法 UTF-8」探查的字节数上限。
+///
+/// 上限存在的理由：`decode` 对非 PowerShell shell 要做「先试 UTF-8、失败再回退 GBK」的判定。
+/// 朴素写法把整个缓冲（可达 `MAX_CAPTURE_BYTES` = 8MB）先解码一次仅为了问一句「是不是 UTF-8」，
+/// 成功后再整体复制成 `String`——同一份数据被搬运三遍，且这一步在命令执行的关键路径上。
+/// 只探查前缀即可判定：UTF-8 的多字节序列最长 4 字节，前 4KB 足以让「含中文/日文等
+/// 非 ASCII 内容」的输入暴露非法序列；纯 ASCII 前缀则无论多长都是合法 UTF-8。
+/// 边界情况：若前 4KB 恰好在多字节字符中间被截断，`from_utf8` 会报 `error_len() == None`
+/// （即「尾部不完整」而非「序列非法」）——这种情况按合法处理，交由调用方的
+/// `from_utf8_lossy` 兜底，不会误判成 GBK。
+const DECODE_SNIFF_BYTES: usize = 4096;
+
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const SYNC_DEFAULT_TIMEOUT: u64 = 60;
 pub const SYNC_HARD_LIMIT: u64 = 300;
@@ -33,9 +45,17 @@ const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 /// - PowerShell 系（强制 UTF-8）：UTF-8 前缀解码——只消费到最后一个完整字符，
 ///   残缺尾部留到下一块；流结束的残留若仍不合法则丢弃（绝不散布 U+FFFD）。
 /// - 其他 shell（可能 GBK 控制台）：带状态的 GBK 解码器，天然处理跨块多字节。
+///
+/// 两个分支共用同一条约束：**未完成的尾字节必须留在本地缓冲**，绝不能依赖解码器
+/// 内部状态跨调用存活。GBK 分支曾经在每次 `push` 里新建 `String` 再调
+/// `decode_to_string(chunk, &mut s, false)`：该 API 把「不完整尾字节」留在**解码器内部**
+/// 而非写进 `s`，下一轮传来的又是新缓冲，配对永远无法完成，`finish` 也吐不出来——
+/// 实测任何输入（含生产用的 8192 字节块）都产出空串，且 `had_errors=false` 不报错，
+/// 表现为「后台任务跑完了但输出全空」（见 `gbk_分支不丢输出` 回归测试）。
+/// 故 GBK 分支改为在本地 `pending` 里拼接、并只在能确定完整序列时才消费（与 Ps 分支同构）。
 pub enum PipeDecoder {
     Ps { pending: Vec<u8> },
-    Gbk(encoding_rs::Decoder),
+    Gbk { pending: Vec<u8> },
 }
 
 impl PipeDecoder {
@@ -45,7 +65,9 @@ impl PipeDecoder {
                 pending: Vec::new(),
             }
         } else {
-            Self::Gbk(encoding_rs::GBK.new_decoder())
+            Self::Gbk {
+                pending: Vec::new(),
+            }
         }
     }
 
@@ -74,10 +96,9 @@ impl PipeDecoder {
                     }
                 }
             }
-            Self::Gbk(dec) => {
-                let mut s = String::new();
-                let _ = dec.decode_to_string(chunk, &mut s, false);
-                s
+            Self::Gbk { pending } => {
+                pending.extend_from_slice(chunk);
+                decode_gbk_complete(pending)
             }
         }
     }
@@ -92,13 +113,51 @@ impl PipeDecoder {
 
                 String::from_utf8(std::mem::take(pending)).unwrap_or_default()
             }
-            Self::Gbk(dec) => {
-                let mut s = String::new();
-                let _ = dec.decode_to_string(&[], &mut s, true);
-                s
+            Self::Gbk { pending } => {
+                if pending.is_empty() {
+                    return String::new();
+                }
+                // 流已结束，不可能再等来配对字节：整体（含不完整尾字节）按 GBK 宽容解码，
+                // 坏字节降级为 U+FFFD 而不是静默丢弃，保证「有输出就有内容」。
+                let (cow, _, _) = encoding_rs::GBK.decode(pending);
+                let out = cow.into_owned();
+                pending.clear();
+                out
             }
         }
     }
+}
+
+/// 从 `pending` 起点消费**所有确定的完整 GBK 序列**，保留尾部可能不完整的字节。
+///
+/// GBK 是变长编码：ASCII 单字节（0x00–0x7F），其余为双字节（首字节 0x81–0xFE，
+/// 次字节 0x40–0xFE 且不含 0x7F）。仅当双字节的首字节之后确实还有字节时才判定为完整，
+/// 否则把它留在 `pending` 等下一块——这就是「跨块边界保持多字节字符完整」的实现。
+/// 消费到的字节从 `pending` 头部 `drain`。
+fn decode_gbk_complete(pending: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < pending.len() {
+        let b = pending[i];
+        if b < 0x80 {
+            // ASCII：单字节，直接产出
+            out.push(b as char);
+            i += 1;
+        } else if i + 1 < pending.len() {
+            // 双字节序列已完整：交给 encoding_rs 做权威解码（含 GBK 扩展区/罕见码位）
+            let pair = [pending[i], pending[i + 1]];
+            let (cow, _, _) = encoding_rs::GBK.decode(&pair);
+            out.push_str(&cow);
+            i += 2;
+        } else {
+            // 只剩首字节：可能不完整，留给下一块
+            break;
+        }
+    }
+    if i > 0 {
+        pending.drain(..i);
+    }
+    out
 }
 
 pub fn clamp_timeout(v: Option<u64>, default: u64, max: u64) -> u64 {
@@ -124,16 +183,19 @@ pub fn kill_tree(pid: u32) {
 }
 
 /// 输出解码：PowerShell 已强制 UTF-8；其他 shell 先试 UTF-8，失败回退 GBK（中文 Windows 控制台）。
-pub fn decode(bytes: &[u8], is_powershell: bool) -> String {
+///
+/// 非 PowerShell 分支的判定只看前 [`DECODE_SNIFF_BYTES`] 字节（理由见该常量文档）：
+/// 输入合法时直接引用同一份缓冲零拷贝返回 `Cow::Borrowed`，不再整体复制一次 `String`。
+pub fn decode<'a>(bytes: &'a [u8], is_powershell: bool) -> std::borrow::Cow<'a, str> {
     if is_powershell {
-        return String::from_utf8_lossy(bytes).into_owned();
+        return String::from_utf8_lossy(bytes);
     }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => {
-            let (cow, _, _) = encoding_rs::GBK.decode(bytes);
-            cow.into_owned()
-        }
+    let head_len = bytes.len().min(DECODE_SNIFF_BYTES);
+    match std::str::from_utf8(&bytes[..head_len]) {
+        Ok(_) => String::from_utf8_lossy(bytes),
+        // 尾部不完整（error_len()==None）不是「非法序列」，按合法 UTF-8 处理。
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(bytes),
+        Err(_) => encoding_rs::GBK.decode(bytes).0,
     }
 }
 
@@ -280,14 +342,13 @@ fn compose(
     } else {
         None
     };
-
     // stdout 与 stderr 分段返回，来源可辨（合并会丢失来源且顺序不保证）
     let raw = if out.trim().is_empty() && err.trim().is_empty() {
         "(无输出)".to_string()
     } else if out.trim().is_empty() {
         format!("--- stderr ---\n{err}")
     } else if err.trim().is_empty() {
-        out
+        out.into_owned()
     } else {
         format!("--- stdout ---\n{out}\n--- stderr ---\n{err}")
     };
@@ -414,6 +475,10 @@ pub async fn run_command(
         return ExecuteResponse::err(msg);
     }
     if let Some(msg) = guard::check_blocked_kill(command) {
+        return ExecuteResponse::err(msg);
+    }
+    // 不可逆破坏性命令（关机/格式化/删数据目录）：拦在启动子进程之前。
+    if let Some(msg) = guard::check_destructive_ops(command) {
         return ExecuteResponse::err(msg);
     }
     if !cwd.is_dir() {
@@ -659,5 +724,205 @@ mod tests {
         assert_eq!(t.tail_kept, 1000);
         assert!(t.text.starts_with("line 0"));
         assert!(t.text.contains("line 2499"));
+    }
+
+    /// 未超限（行数与字节数都在界内）必须返回 None——截断判定不得误伤正常输出。
+    #[test]
+    fn truncate_未超限不截断() {
+        assert!(truncate_head_tail("").is_none());
+        assert!(truncate_head_tail("单行短文本").is_none());
+        // 恰好等于行数上限：> 才截断，等号放行
+        let exact = "x\n".repeat(TRUNC_LINES);
+        assert_eq!(exact.lines().count(), TRUNC_LINES);
+        assert!(
+            truncate_head_tail(&exact).is_none(),
+            "恰好 {TRUNC_LINES} 行不应触发截断"
+        );
+    }
+
+    /// decode 的 GBK 回退分支：非 PowerShell shell 下，非 UTF-8 字节必须按 GBK 解码，
+    /// 不得硬解成乱码。（此前该分支在测试里从未被走到——`compose` 测试只传 is_powershell=true 且输入为纯 ASCII。）
+    #[test]
+    fn decode_非powershell_回退GBK() {
+        // "中文GBK测试" 的 GBK 字节（在 UTF-8 下是非法序列，必然触发回退）
+        let gbk = [
+            0xD6, 0xD0, 0xCE, 0xC4, 0x47, 0x42, 0x4B, 0xB2, 0xE2, 0xCA, 0xD4,
+        ];
+        assert_eq!(decode(&gbk, false), "中文GBK测试");
+        // 合法 UTF-8 走直通，零拷贝借用原缓冲
+        let utf8 = "中文OK".as_bytes();
+        let d = decode(utf8, false);
+        assert!(
+            matches!(d, std::borrow::Cow::Borrowed(_)),
+            "合法输入应零拷贝"
+        );
+        assert_eq!(d, "中文OK");
+        // PowerShell 分支：强制按 UTF-8 宽容解码（非法字节降级为 U+FFFD，不猜测 GBK）
+        let ps = decode(&gbk, true);
+        assert!(!ps.contains("中文"), "PowerShell 分支不应做 GBK 猜测: {ps}");
+    }
+
+    /// decode 探查边界的回归：前 [`DECODE_SNIFF_BYTES`] 字节恰好切在多字节字符中间时，
+    /// 必须判为合法 UTF-8（尾部不完整 ≠ 序列非法），不得误回退 GBK 而把整段解成乱码。
+    #[test]
+    fn decode_前缀截断在多字节字符中间不误判() {
+        // 构造前缀长度恰好落在某个 3 字节汉字中间的输入
+        let filler = "a".repeat(DECODE_SNIFF_BYTES - 1);
+        let s = format!("{filler}中文字符");
+        let bytes = s.as_bytes();
+        assert!(
+            std::str::from_utf8(bytes).is_ok(),
+            "前置条件：整体应为合法 UTF-8"
+        );
+        // 前 4096 字节结尾落在「中」的第 2 个字节上
+        assert!(std::str::from_utf8(&bytes[..DECODE_SNIFF_BYTES]).is_err());
+        assert_eq!(decode(bytes, false), s, "不得因前缀截断误判为 GBK");
+    }
+
+    /// clamp_timeout 的三条分支：None 取默认、下界抬到 1、上界压到 max。
+    /// 该函数决定 run_command / run_background / wait_task 的超时语义，此前无任何单测。
+    #[test]
+    fn clamp_timeout_三分支() {
+        assert_eq!(clamp_timeout(None, 60, 300), 60, "None 应取默认值");
+        assert_eq!(clamp_timeout(Some(120), 60, 300), 120, "区间内原样保留");
+        assert_eq!(clamp_timeout(Some(0), 60, 300), 1, "低于下界抬到 1");
+        assert_eq!(clamp_timeout(Some(99999), 60, 300), 300, "高于上界压到 max");
+    }
+
+    /// resolved_command 的两条分支：PowerShell 加 UTF-8 前缀，其他 shell 原样。
+    /// 前缀缺失会让 pwsh 按 ANSI 代码页输出，非 ASCII 内容直接乱码。
+    #[test]
+    fn resolved_command_仅powershell加UTF8前缀() {
+        let ps = ShellInfo {
+            name: "pwsh".into(),
+            program: PathBuf::from("pwsh"),
+            flag: "-Command",
+            is_powershell: true,
+        };
+        let got = resolved_command(&ps, "Write-Output '中'");
+        assert!(got.contains("OutputEncoding"), "应设置输出编码: {got}");
+        assert!(
+            got.ends_with("Write-Output '中'"),
+            "原命令应原样保留在末尾: {got}"
+        );
+
+        let sh = ShellInfo {
+            name: "cmd".into(),
+            program: PathBuf::from("cmd"),
+            flag: "/C",
+            is_powershell: false,
+        };
+        assert_eq!(resolved_command(&sh, "echo hi"), "echo hi");
+    }
+
+    /// pump_into 的采集上限：超过 cap 的部分不得进入缓冲，且必须置 overflow 标记。
+    /// compose 的「采集上限」提示完全依赖这个标记——标记没置位，超量输出就被静默丢弃。
+    #[tokio::test]
+    async fn pump_into_超上限停止采集并置标记() {
+        use std::sync::atomic::AtomicBool;
+        let payload = [b'x'; 100];
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let overflow = Arc::new(AtomicBool::new(false));
+        // cap = 40：只应收集前 40 字节，其余读出来但丢弃
+        pump_into(&payload[..], 40, shared.clone(), overflow.clone()).await;
+        assert_eq!(shared.lock().await.len(), 40, "缓冲应停在上限");
+        assert!(
+            overflow.load(Ordering::Relaxed),
+            "超限必须置 overflow 标记，否则模型无法得知输出被截断"
+        );
+
+        // 未超限：不置标记，全部收集
+        let shared2 = Arc::new(Mutex::new(Vec::new()));
+        let ov2 = Arc::new(AtomicBool::new(false));
+        pump_into(&payload[..], 100, shared2.clone(), ov2.clone()).await;
+        assert_eq!(shared2.lock().await.len(), 100, "刚好等于上限应全部收集");
+        assert!(!ov2.load(Ordering::Relaxed), "未超限不应置标记");
+
+        // cap = 0：一个字节都不收，但必须置标记（否则等于静默丢弃）
+        let shared3 = Arc::new(Mutex::new(Vec::new()));
+        let ov3 = Arc::new(AtomicBool::new(false));
+        pump_into(&payload[..], 0, shared3.clone(), ov3.clone()).await;
+        assert!(shared3.lock().await.is_empty());
+        assert!(ov3.load(Ordering::Relaxed), "cap=0 仍须告知有数据被丢弃");
+    }
+
+    /// PipeDecoder 的 GBK 分支（非 PowerShell shell）：**回归 `后台任务输出全空`**。
+    ///
+    /// 旧实现用 `decode_to_string(chunk, &mut s, false)` 逐块解码：该 API 把不完整尾字节
+    /// 留在**解码器内部**而非写进新 `String`，下一轮又是新缓冲，配对永不成字，`finish` 也
+    /// 吐不出来——实测任何输入（含生产用的 8192 字节块）都产出空串且 `had_errors=false`。
+    /// 表现为「shell 非 PowerShell 时，run_background 采集到的输出恒为空且无任何提示」。
+    /// 本测试逐一覆盖 1/2/3/5/7/8192 字节块长，确保跨任意块边界都逐字符还原。
+    #[test]
+    fn pipe_decoder_gbk分支不丢输出() {
+        let src = "GBK 中文内容：测试跨块边界完整性。ABC123";
+        let (gbk, _, had_errors) = encoding_rs::GBK.encode(src);
+        assert!(!had_errors, "测试数据应可 GBK 编码");
+        let bytes = gbk.to_vec();
+
+        for step in [1usize, 2, 3, 5, 7, 8192] {
+            let mut dec = PipeDecoder::new(false);
+            let mut out = String::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                let n = step.min(bytes.len() - i);
+                out.push_str(&dec.push(&bytes[i..i + n]));
+                i += n;
+            }
+            out.push_str(&dec.finish());
+            assert_eq!(out, src, "块长 {step} 应逐字符还原（旧实现恒返回空串）");
+            assert!(!out.contains('\u{FFFD}'), "块长 {step} 不得掺入替换字符");
+        }
+    }
+
+    /// GBK 分支的块边界：双字节字符被一切为二时，首字节必须留待下一块，不得提前消费或丢弃。
+    #[test]
+    fn pipe_decoder_gbk分支跨块保留半字符() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("中文字");
+        let bytes = gbk.to_vec();
+        assert_eq!(bytes.len(), 6, "3 个 GBK 汉字应为 6 字节");
+        let mut dec = PipeDecoder::new(false);
+        // 首块 1 字节 = 「中」的首字节，不构成完整序列 → 不产出、留在 pending
+        assert_eq!(dec.push(&bytes[..1]), "", "单独的 GBK 首字节不应产出文本");
+        // 补上第二字节 → 凑成「中」
+        assert_eq!(dec.push(&bytes[1..2]), "中");
+        // 一次喂剩余的 4 字节（两个完整汉字）
+        assert_eq!(dec.push(&bytes[2..]), "文字");
+        assert_eq!(dec.finish(), "", "已全部消费，finish 应无残留");
+    }
+
+    /// GBK 分支的 finish：流结束时若仍有孤立首字节（真实损坏），按 GBK 宽容解码，
+    /// 不 panic、不静默丢弃（丢弃等于「有输出却读不到」）。
+    #[test]
+    fn pipe_decoder_gbk分支finish处理孤立字节() {
+        let mut dec = PipeDecoder::new(false);
+        // 0xD6 是「中」的首字节，单独出现即不完整
+        let out = dec.push(&[0xD6]);
+        assert_eq!(out, "", "不完整序列不应承诺产出");
+        let tail = dec.finish();
+        assert!(
+            !tail.is_empty(),
+            "finish 必须吐出残留（宽容解码），不得静默丢弃"
+        );
+        assert_eq!(dec.finish(), "", "finish 后状态应清空且幂等");
+    }
+
+    /// PipeDecoder::finish 的 Ps 分支在残留不完整时不得 panic（丢弃而非崩溃），
+    /// 且已完成部分必须已返回。此前只覆盖了「pending 为空」的早退路径。
+    #[test]
+    fn pipe_decoder_finish_残留不完整不panic() {
+        let mut dec = PipeDecoder::new(true);
+        // 「中」的首字节单独喂入 → 属于不完整序列，push 返回空、留在 pending
+        let partial = &"中".as_bytes()[..1];
+        assert_eq!(dec.push(partial), "", "不完整字符不应产出文本");
+        // finish 丢弃残留（不 panic、不散布 U+FFFD）
+        let tail = dec.finish();
+        assert!(tail.is_empty() || !tail.contains('\u{FFFD}'), "{tail:?}");
+
+        // 正常完整输入：finish 之后状态清空，再 finish 返回空
+        let mut dec2 = PipeDecoder::new(true);
+        assert_eq!(dec2.push("完整文本".as_bytes()), "完整文本");
+        assert_eq!(dec2.finish(), "");
+        assert_eq!(dec2.finish(), "", "finish 应幂等");
     }
 }

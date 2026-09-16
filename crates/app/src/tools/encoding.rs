@@ -72,6 +72,8 @@ pub fn read_text_file(path: &Path) -> std::io::Result<(String, String, String)> 
 }
 
 /// Encode edited text back to the detected source encoding and BOM.
+///
+/// 未知编码标签（非 WHATWG 标准名）时降级为 UTF-8：宁可转码也不能丢字节。
 pub fn encode_text(text: &str, encoding: &str, bom: &str) -> Vec<u8> {
     let mut out: Vec<u8> = match encoding.to_ascii_uppercase().as_str() {
         "UTF-16LE" => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
@@ -237,5 +239,138 @@ mod tests {
         let d = decode_file_bytes(b"");
         assert_eq!(d.text, "");
         assert_eq!(d.encoding, "UTF-8");
+    }
+
+    /// UTF-16BE（带 BOM）：与 LE 同族但字节序相反，必须按 BE 解码而不是误当 LE 出乱码。
+    #[test]
+    fn utf16be_bom() {
+        let mut b = vec![0xFE, 0xFF]; // BE BOM
+        for u in "中文abc".encode_utf16() {
+            b.extend_from_slice(&u.to_be_bytes());
+        }
+        let d = decode_file_bytes(&b);
+        assert_eq!(d.text, "中文abc");
+        assert_eq!(d.encoding, "UTF-16BE");
+        assert_eq!(d.bom, "UTF-16BE BOM");
+        // 往返应逐字节还原（含 BOM）
+        assert_eq!(encode_text(&d.text, &d.encoding, &d.bom), b);
+    }
+
+    /// UTF-32LE / UTF-32BE：四字节码位，两者字节序相反，且 BOM 与 UTF-16 有前缀重叠，
+    /// 必须靠更长的 BOM 先判别（`FF FE 00 00` 是 UTF-32LE、`FF FE` 是 UTF-16LE）。
+    #[test]
+    fn utf32_both_endians() {
+        // UTF-32LE
+        let mut le = vec![0xFF, 0xFE, 0x00, 0x00];
+        for c in "中文A".chars() {
+            le.extend_from_slice(&(c as u32).to_le_bytes());
+        }
+        let d = decode_file_bytes(&le);
+        assert_eq!(d.text, "中文A");
+        assert_eq!(d.encoding, "UTF-32LE");
+        assert_eq!(d.bom, "UTF-32LE BOM");
+        assert_eq!(
+            encode_text(&d.text, &d.encoding, &d.bom),
+            le,
+            "LE 往返应逐字节还原"
+        );
+
+        // UTF-32BE
+        let mut be = vec![0x00, 0x00, 0xFE, 0xFF];
+        for c in "中文A".chars() {
+            be.extend_from_slice(&(c as u32).to_be_bytes());
+        }
+        let d2 = decode_file_bytes(&be);
+        assert_eq!(d2.text, "中文A");
+        assert_eq!(d2.encoding, "UTF-32BE");
+        assert_eq!(d2.bom, "UTF-32BE BOM");
+        assert_eq!(
+            encode_text(&d2.text, &d2.encoding, &d2.bom),
+            be,
+            "BE 往返应逐字节还原"
+        );
+
+        // 关键回归：`FF FE 00 00` 必须被识别为 UTF-32LE，不得错误降级到 UTF-16LE
+        assert_eq!(
+            decode_file_bytes(&[0xFF, 0xFE, 0x00, 0x00]).encoding,
+            "UTF-32LE"
+        );
+    }
+
+    /// UTF-32 的非法码位（> U+10FFFF 或代理区）不得 panic；无法表示的位降级为 U+FFFD。
+    #[test]
+    fn utf32_非法码位降级不panic() {
+        let mut b = vec![0xFF, 0xFE, 0x00, 0x00];
+        b.extend_from_slice(&0x11_0000u32.to_le_bytes()); // 超出 Unicode 范围
+        b.extend_from_slice(&0x00_0041u32.to_le_bytes()); // 'A'
+        let d = decode_file_bytes(&b);
+        assert!(d.text.contains('A'), "合法码位应正常解码: {:?}", d.text);
+        assert!(
+            d.text.contains('\u{FFFD}'),
+            "越界码位应降级为 U+FFFD 而非 panic: {:?}",
+            d.text
+        );
+    }
+
+    /// 非 UTF-8 且非 BOM 开头的文本：走 chardetng 启发式；无论判定为何种编码，
+    /// 往返都必须逐字节还原（否则编辑文件会静默改编码）。
+    #[test]
+    fn 启发式检测的往返保真() {
+        // 大段 GBK 中文（足够长，让启发式有把握）——比短串更能代表真实文本文件
+        let src = "这是一段足够长的简体中文文本，用于让编码检测器做出稳定判断。它包含标点、数字 12345 与英文 mixed content，并重复若干次以增加样本量。"
+            .repeat(4);
+        let (gbk, _, had_errors) = encoding_rs::GBK.encode(&src);
+        assert!(!had_errors);
+        let d = decode_file_bytes(&gbk);
+        assert_eq!(
+            d.text, src,
+            "解码内容应与原始文本一致（编码={}）",
+            d.encoding
+        );
+        let back = encode_text(&d.text, &d.encoding, &d.bom);
+        assert_eq!(
+            back,
+            gbk.to_vec(),
+            "往返必须逐字节还原（编码={}）",
+            d.encoding
+        );
+    }
+
+    /// UTF-8 BOM 文件在编码/解码往返后 BOM 必须保留（不得被静默去掉）。
+    #[test]
+    fn bom_往返保留() {
+        for (bytes, enc, bom) in [
+            (vec![0xEF, 0xBB, 0xBF], "UTF-8", "UTF-8 BOM"),
+            (vec![0xFF, 0xFE], "UTF-16LE", "UTF-16LE BOM"),
+            (vec![0xFE, 0xFF], "UTF-16BE", "UTF-16BE BOM"),
+            (vec![0xFF, 0xFE, 0x00, 0x00], "UTF-32LE", "UTF-32LE BOM"),
+            (vec![0x00, 0x00, 0xFE, 0xFF], "UTF-32BE", "UTF-32BE BOM"),
+        ] {
+            let mut full = bytes.clone();
+            if enc == "UTF-8" {
+                full.extend_from_slice("x".as_bytes());
+            } else if enc.starts_with("UTF-32") {
+                full.extend_from_slice(
+                    &(if enc.ends_with("LE") {
+                        ('x' as u32).to_le_bytes()
+                    } else {
+                        ('x' as u32).to_be_bytes()
+                    }),
+                );
+            } else if enc.ends_with("LE") {
+                full.extend_from_slice(&('x' as u16).to_le_bytes());
+            } else {
+                full.extend_from_slice(&('x' as u16).to_be_bytes());
+            }
+            let d = decode_file_bytes(&full);
+            assert_eq!(d.bom, bom, "应识别 {bom}");
+            assert_eq!(d.encoding, enc, "应识别 {enc}");
+            assert_eq!(d.text, "x", "BOM 应被剥离，正文为 x");
+            assert_eq!(
+                encode_text(&d.text, &d.encoding, &d.bom),
+                full,
+                "{enc} 往返应逐字节还原（含 BOM）"
+            );
+        }
     }
 }

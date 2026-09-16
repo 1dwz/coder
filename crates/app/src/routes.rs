@@ -38,13 +38,20 @@ pub fn router() -> Router<SharedState> {
         .route("/api/sessions/:id/active-run", get(session_active_run))
         .route("/api/chat", post(chat))
         .route("/api/runs/:id/events", get(run_events))
+        .route("/api/runs/:id/status", get(run_status))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .route("/api/runs/:id/input", post(input_to_run))
         .route("/api/sessions/:id/queue", get(list_queue).post(queue_run))
         .route("/api/sessions/:id/queue/:qid", delete(remove_queue))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
+        .route(
+            "/api/tools/policy",
+            get(get_tool_policy).put(put_tool_policy),
+        )
+        .route("/api/tools/reload", post(tool_policy_reload))
         .route("/api/mcp/servers", get(list_mcp_servers))
+        .route("/api/mcp/reload", post(mcp_reload))
         .route("/api/mcp/servers/:name/reconnect", post(mcp_reconnect))
         .route("/api/mcp/servers/:name/stop", post(mcp_stop))
         .route("/api/mcp/servers/:name/enabled", post(mcp_set_enabled))
@@ -52,6 +59,7 @@ pub fn router() -> Router<SharedState> {
             "/api/plugins/servers",
             get(list_plugins).post(plugin_upsert),
         )
+        .route("/api/plugins/reload", post(plugin_reload))
         .route("/api/plugins/servers/:name", delete(plugin_remove))
         .route(
             "/api/plugins/servers/:name/reconnect",
@@ -488,11 +496,9 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
                 .into_response()
         }
     };
-    let st = state.clone();
-    let run_id = run.id.clone();
-    tokio::spawn(async move {
-        agent::run_chat(st, run_id).await;
-    });
+    // 经由 `agent::spawn_run` 而非裸 spawn：任务 future panic 时能补一次终态收尾，
+    // 避免 run 永久停在 running / 活跃 entry 泄漏，把会话永久锁死（见 spawn_run 文档）。
+    agent::spawn_run(state.clone(), run.id.clone(), true);
     (StatusCode::ACCEPTED, Json(run)).into_response()
 }
 
@@ -505,13 +511,19 @@ struct InputReq {
     images: Vec<crate::llm::ImagePart>,
 }
 
-/// 运行中补入用户消息（**任务纠偏信息补充**）：把消息并入当前任务上下文。
+/// 运行中补入用户消息（**模拟用户输入**）：记录待插入的输入，在当前回合的**安全边界**并入上下文。
 ///
 /// 语义：不在流式生成中途硬中断，而是在**当前一轮 LLM 请求完成后的边界**注入——
 /// 与既有协作式取消同一节奏，代价是延迟一个 LLM 轮次，收益是注入点永远安全
 /// （不会插进 assistant(tool_calls) 与其结果之间，破坏配对）。
 ///
+/// 落位：插入消息按「插入当下已渲染到的位置」定位（`messages.surface_seq`），
+/// 而不是因为 id 自增漂到回合输出之后——与用户界面所见一致。
+///
 /// 返回 202 `{ input }`；run 不存在或已终态 → 409（调用方应改用 `POST /api/chat`）。
+///
+/// 多条待生效插入按提交顺序排队，并在轮边界按 FIFO 顺序注入；调用方应在网络
+/// 重试时自行避免重复提交。
 async fn input_to_run(
     State(state): State<SharedState>,
     AxumPath(run_id): AxumPath<String>,
@@ -521,10 +533,29 @@ async fn input_to_run(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match state
-        .runs
-        .request_input(&run_id, &req.content, images_json.as_deref())
-    {
+    // 会话 id 必须来自 run 本身（run 的归属会话，而非调用方声称的会话）；
+    // 锚点由运行层按 session 定位（None → 本会话最后一条真实用户消息）。
+    let Some(session_id) = state
+        .db
+        .get_run(&run_id)
+        .ok()
+        .flatten()
+        .map(|r| r.session_id)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "任务不存在" })),
+        )
+            .into_response();
+    };
+    let run = state.runs.request_input(
+        &run_id,
+        &session_id,
+        &req.content,
+        images_json.as_deref(),
+        None,
+    );
+    match run {
         Ok(Some(input)) => (StatusCode::ACCEPTED, Json(input)).into_response(),
         Ok(None) => (
             StatusCode::CONFLICT,
@@ -573,15 +604,19 @@ async fn queue_run(
             agent::promote_queued_now(&state, &id);
             (StatusCode::ACCEPTED, Json(q)).into_response()
         }
+        // 队列满：是**调用方**的问题（且可自行等一会儿重试），必须给出 429 + 可读原因，
+        // 而不是落到 server_err 的 500「服务端内部错误」——那会误导用户以为服务坏了。
+        Err(e) if e.is::<crate::db::QueueFull>() => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
         Err(e) => server_err(e),
     }
 }
 
 /// 会话待执行队列（顺序即执行顺序）。
-async fn list_queue(
-    State(state): State<SharedState>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
+async fn list_queue(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
     match state.db.list_queued_runs(&id) {
         Ok(items) => Json(serde_json::json!({ "queue": items })).into_response(),
         Err(e) => server_err(e),
@@ -612,6 +647,54 @@ struct RunEventsQuery {
     /// 重放起点（事件 seq，不含）；EventSource 断线重连时自动带 Last-Event-ID 头
     #[serde(default)]
     since: Option<i64>,
+}
+
+/// 任务轻量状态（**不建流**）：`{ id, status, phase, seq, terminal, outcome }`。
+///
+/// 为什么需要独立端点：SSE（`/events`）在浏览器把标签页切到后台时会**在客户端侧被静默
+/// 节流甚至掐断**，而 EventSource 的自动重连同样受节流约束——回到前台时用户看到的就是
+/// 「界面停在旧状态，按 F5 才恢复」。本端点是一条普通短请求，由前台的**心跳/前台恢复**
+/// 探测主动调用，用来在「事件流已经不可信」时取得权威的 status 与事件游标 `seq`。
+///
+/// `seq` 与 `/api/runs/:id/events?since=<seq>` 的 `since` 同源（即 `run_events.id`），
+/// 因此前端可以据此无缝重订阅，既不丢事件也不重复建流。
+///
+/// 不存在的 run 返回 200 + `terminal=true`：这是「终态」的如实表达（无从推进也无从恢复），
+/// 前端据此直接收尾；返回 404 会让调用方多写一份错误分支。
+async fn run_status(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    let status = state.db.get_run(&run_id).ok().flatten();
+    match status {
+        Some(run) => {
+            let seq = state.db.run_event_max_seq(&run_id).unwrap_or(0);
+            // 终态判据与 SSE 侧 is_terminal 一致，避免两处漂移
+            let terminal = matches!(
+                run.status.as_str(),
+                "done" | "error" | "cancelled" | "interrupted"
+            );
+            Json(serde_json::json!({
+                "id": run.id,
+                "status": run.status,
+                "phase": run.phase,
+                "seq": seq,
+                "terminal": terminal,
+                // 终态原因（如中断原因）：前端收尾时可如实展示，无需再拉别的接口
+                "error": run.error,
+            }))
+            .into_response()
+        }
+        None => Json(serde_json::json!({
+            "id": run_id,
+            "status": "error",
+            "phase": null,
+            "seq": 0,
+            "terminal": true,
+            "error": "任务不存在",
+        }))
+        .into_response(),
+    }
 }
 
 /// 任务事件流（SSE）：① 重放 DB（id > since，无容量上限）→ ② 切实时广播（seq 去重）。
@@ -690,7 +773,17 @@ async fn run_events(
             }
         }
         if is_terminal(&state) {
-            return; // 任务已是终态：重放完即收尾
+            // 终态 run 的事件已在 `finish_run` 中被清成**只剩一条 outcome 摘要**：
+            // - 重放拿到了它 → 前端按既有终态契约（terminal=true）正常收尾，无需补发；
+            // - `last == since`（即客户端起点已越过那条摘要，或库里没有）→ 必须显式补发，
+            //   否则 SSE 以空 EOF 结束，浏览器 EventSource 会自动重连且前端永远收不到 onEnd。
+            if last == since {
+                let payload = terminal_event_payload(&state, &run_id, last);
+                if tx.send((None, payload)).await.is_err() {
+                    return;
+                }
+            }
+            return;
         }
 
         // ② 实时段：广播优先，异动回 DB 补齐
@@ -732,6 +825,10 @@ async fn run_events(
                 }
             }
             if is_terminal(&state) {
+                // 与初始重放相同：任务可能在本轮轮询期间完成并清理事件，
+                // 必须发送显式终态而不是空 EOF。
+                let payload = terminal_event_payload(&state, &run_id, last);
+                let _ = tx.send((None, payload)).await;
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -751,6 +848,71 @@ async fn run_events(
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// 为「终态但重型事件已被回收」的 run 合成一条终态事件（SSE 收尾用）。
+///
+/// 为什么需要合成：`db::finish_run` 在终态事务里**清掉该 run 的重型流式事件**
+/// （它们与 `messages.tool_result` 重复存整份工具输出，占库体积主体），只留一条
+/// `outcome` 摘要。任何在终态之后才连上来的客户端（刷新页面、切换会话、断线重连）
+/// 要么拿到那条 `outcome`，要么（`since` 已越过它时）什么都拿不到——后者必须靠本函数兜底，
+/// 否则 SSE 以空 EOF 结束，浏览器 EventSource 会反复重连而前端永远收不到 onEnd。
+///
+/// 关键：**如实反映终态原因**，不要把不同的终态压成同一条模糊文案。
+/// - `done` / `cancelled`：前端已有各自的收尾语义，`message` 留空（保持既有行为）。
+/// - `interrupted`：任务被中断（如进程重启后清理僵尸 run），必须与 `done` 区分——
+///   否则用户看到的就是「对话突然停了，什么提示都没有」。这里透传 `runs.error`
+///   里的真实原因；缺失时给出兜底说明。
+/// - 其它（含 `error`）：同样透传 `runs.error`，而不是硬编码「任务已结束」——
+///   后者会丢掉失败原因，使前端与用户都无从判断到底为什么失败。
+fn terminal_event_payload(state: &SharedState, run_id: &str, seq: i64) -> String {
+    let run = state.db.get_run(run_id).ok().flatten();
+    let status = run.as_ref().map(|r| r.status.as_str()).unwrap_or("error");
+    let error = run.as_ref().and_then(|r| r.error.clone());
+    terminal_payload_json(status, error.as_deref(), seq).to_string()
+}
+
+/// 终态事件的 JSON 构造（纯函数，供 SSE 合成与测试共用）。
+///
+/// `seq` 为 0 或负数时**不写** `seq` 字段：调用方以 `(None, payload)` 发送时
+/// 本就不写 SSE 的 `id:`，避免 payload 里出现与 SSE id 不一致的 seq。
+pub(crate) fn terminal_payload_json(
+    status: &str,
+    error: Option<&str>,
+    seq: i64,
+) -> serde_json::Value {
+    let event_type = match status {
+        "done" => "done",
+        "cancelled" => "cancelled",
+        // 中断在事件协议层用 `error` 承载（前端只认 done/cancelled/terminal），
+        // 但正文必须说明「中断」而非笼统的「任务已结束」。
+        _ => "error",
+    };
+    let message = match (status, error) {
+        // done / cancelled 无需文案
+        ("done", _) | ("cancelled", _) => String::new(),
+        ("interrupted", Some(e)) if !e.trim().is_empty() => format!("任务已中断：{e}"),
+        ("interrupted", _) => {
+            "任务已中断（可能因进程重启或长时间无进展被回收）；可重新发送该消息继续".into()
+        }
+        (_, Some(e)) if !e.trim().is_empty() => e.to_string(),
+        _ => "任务已结束".into(),
+    };
+    let mut v = serde_json::json!({
+        "type": event_type,
+        // 稳定的「摘要」标记：`type` 承载前端终态语义（done/error/cancelled）会变，
+        // 而清理逻辑需要一条与 status 无关、恒定可识别的字段来区分「摘要」与「重型流式事件」。
+        // 不用 `type` 做判据：它每终态不同，写在 SQL 里要枚举四种值，易漂移。
+        "outcome": true,
+        "terminal": true,
+        // 补充结构化 status：前端据此把「中断」与「失败」区分展示，无需解析文案
+        "status": status,
+        "message": message,
+    });
+    if seq > 0 {
+        v["seq"] = serde_json::Value::from(seq);
+    }
+    v
 }
 
 /// 取消任务（协作式：信号 → agent 在当前工具执行完成后、下轮边界停止）。幂等。
@@ -783,7 +945,7 @@ struct SettingsDto {
     llm_models: Vec<crate::settings::ModelCfg>,
     llm_active: String,
     max_iterations: usize,
-    /// 是否监听局域网（0.0.0.0）供同网段设备访问；重启后生效。
+    /// 是否监听局域网（0.0.0.0）供同网段设备访问；保存后**立即生效**（无需重启，见 `spawn_lan_supervisor`）。
     #[serde(default)]
     lan_enabled: bool,
     /// 开启局域网时本机供设备访问的地址列表（如 `["http://192.168.1.5:7610"]`）。
@@ -808,7 +970,10 @@ async fn get_settings(State(state): State<SharedState>) -> Response {
             }),
         llm_models: crate::settings::load_models(&state.db),
         llm_active: get("llm_active"),
-        max_iterations: crate::settings::max_iterations(&state.db),
+        // 回传**原始**存储值（未设置时回落默认 200，显式 0 就回传 0）。
+        // 不能用 `max_iterations()`——它把 0 投影成 usize::MAX 供循环使用，
+        // 回传后设置页会显示一个天文数字，用户无从判断自己填的是「不限制」。
+        max_iterations: crate::settings::max_iterations_raw(&state.db),
         lan_enabled,
         lan_urls,
     })
@@ -906,13 +1071,27 @@ fn fallback_physical_ips() -> Vec<std::net::Ipv4Addr> {
         .collect()
 }
 
+/// 三态反序列化：字段**缺失** → `None`；字段为 `null` → `Some(None)`；字段为值 → `Some(Some(v))`。
+///
+/// 为什么需要：设置接口是「部分更新」，必须区分「没带这个字段（别动）」与
+/// 「显式清空这个字段（恢复默认）」。`Option<usize>` 把两者合并成 None，导致
+/// 设置页清空输入框后无法真正回到「未设置」——旧值一直留在库里。
+fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Some(Option::<T>::deserialize(de)?))
+}
+
 #[derive(Deserialize)]
 struct SettingsPut {
     skills_dir: Option<String>,
     llm_models: Option<Vec<crate::settings::ModelCfg>>,
     llm_active: Option<String>,
-    max_iterations: Option<usize>,
-    /// 局域网监听开关（重启生效）
+    #[serde(default, deserialize_with = "double_option")]
+    max_iterations: Option<Option<usize>>,
+    /// 局域网监听开关（保存后立即生效，无需重启）
     #[serde(default)]
     lan_enabled: Option<bool>,
 }
@@ -927,11 +1106,19 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
     let result = (|| -> anyhow::Result<()> {
         put("skills_dir", &req.skills_dir)?;
         if let Some(n) = req.max_iterations {
-            // 0 视为恢复默认（读取端 0/未设置都回落 DEFAULT_MAX_ITERATIONS）
-            state.db.set_setting("max_iterations", &n.to_string())?;
+            match n {
+                // 显式数字：原样落库（读取端三态解释：0 = 不限制 / N = 上限 N）。
+                // **不得**把 0 改写成默认值——那会让「无限」静默退化为 200 轮上限。
+                Some(n) => state.db.set_setting("max_iterations", &n.to_string())?,
+                // 显式 null = 清空该设置 → 回到「未设置」，读取端回落默认 200。
+                None => {
+                    state.db.delete_setting("max_iterations")?;
+                }
+            }
         }
         if let Some(lan) = req.lan_enabled {
-            // 局域网监听开关：写 settings（重启后 main 按此决定绑定 0.0.0.0）。
+            // 局域网监听开关：写 settings；常驻的 `spawn_lan_supervisor` 会在 ≤2s 内读到并
+            // 就地切换监听地址（无需重启）。防火墙规则同在此处同步。
             // 同时同步 Windows 防火墙入站规则（开启即放行端口、关闭即移除），
             // 否则即使已绑 0.0.0.0，局域网设备也会被防火墙拦截。
             state
@@ -1017,45 +1204,298 @@ async fn list_agents(
     .into_response()
 }
 
+/// 全部工具清单（`GET /api/tools`）：内置 + MCP + 插件。
+///
+/// **每个工具附带项目级开关状态**：`blocked`（是否被 `.coder/tools.json` 禁用）与
+/// `reason`（可读原因）。没有这两个字段，用户会看到「工具在设置里关掉了，但列表里
+/// 仍有它」——无法判断开关是否真的生效。
 async fn list_tools(State(state): State<SharedState>) -> Response {
+    let policy = state.tool_policy.policy();
     let (builtin, mcp, plugin_tools) = tokio::join!(
-        async { state.tools.status() },
-        async { state.mcp.tool_defs().await },
-        async { state.plugins.tool_defs().await },
+        async {
+            // `status()` 返回的是 `{name, description}` 列表；这里逐个补开关状态。
+            state
+                .tools
+                .status()
+                .into_iter()
+                .map(|mut v| {
+                    let name = v
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    mark_policy_fields(&mut v, &policy, &name);
+                    v
+                })
+                .collect::<Vec<_>>()
+        },
+        async {
+            state
+                .mcp
+                .tool_defs()
+                .await
+                .into_iter()
+                .map(|t| {
+                    let mut v = serde_json::json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "mcp": true,
+                    });
+                    mark_policy_fields(&mut v, &policy, &t.name);
+                    v
+                })
+                .collect::<Vec<_>>()
+        },
+        async {
+            state
+                .plugins
+                .tool_defs()
+                .await
+                .into_iter()
+                .map(|t| {
+                    let mut v = serde_json::json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "plugin": true,
+                    });
+                    mark_policy_fields(&mut v, &policy, &t.name);
+                    v
+                })
+                .collect::<Vec<_>>()
+        },
     );
-    let mcp_tools: Vec<serde_json::Value> = mcp
+    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect）不在 `status()` 里，
+    // 但它们是真实可被禁用的工具（白名单模式下未勾选即禁用），必须一并列出——
+    // 否则设置页会出现「开关里关了、列表里找不到」的空白。
+    let mut builtin = builtin;
+    for d in [
+        crate::skills::tool_def_def(),
+        crate::subagent::tool_def_def(),
+        crate::agent::mcp_reconnect_tool_def_def(),
+    ] {
+        if builtin
+            .iter()
+            .any(|v| v.get("name").and_then(|n| n.as_str()) == Some(d.name.as_str()))
+        {
+            continue;
+        }
+        let mut v = serde_json::json!({ "name": d.name, "description": d.description });
+        mark_policy_fields(&mut v, &policy, &d.name);
+        builtin.push(v);
+    }
+    Json(serde_json::json!({
+        "builtin": true,
+        "tools": builtin,
+        "mcp_tools": mcp,
+        "plugin_tools": plugin_tools,
+        "policy_enabled": policy.is_enabled(),
+    }))
+    .into_response()
+}
+
+/// 给单个工具的 JSON 对象补 `blocked` / `reason` 字段（未禁用时不写 `reason`，
+/// 保持既有 payload 形状逐字节稳定）。
+fn mark_policy_fields(v: &mut serde_json::Value, policy: &crate::tool_policy::ToolPolicy, name: &str) {
+    let reason = policy.deny_reason(name);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("blocked".into(), serde_json::Value::Bool(reason.is_some()));
+        if let Some(r) = reason {
+            obj.insert("reason".into(), serde_json::Value::String(r));
+        }
+    }
+}
+
+/// 项目级工具开关的当前配置（`GET /api/tools/policy`）。
+///
+/// 返回**完整策略**（含每个内置工具的勾选状态）供前端直接渲染，而不是只给差量文件内容
+/// ——前端若自己推算「未列出 = 什么默认值」，黑白两种模式的默认值相反，极易算错。
+async fn get_tool_policy(State(state): State<SharedState>) -> Response {
+    let policy = state.tool_policy.policy();
+    let builtin_names: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names()
         .into_iter()
-        .map(|t| {
+        .chain(["use_skill", "spawn_subagent", "mcp_reconnect"].map(String::from))
+        .collect();
+    let builtin: Vec<serde_json::Value> = builtin_names
+        .iter()
+        .map(|n| {
             serde_json::json!({
-                "name": t.name,
-                "description": t.description,
-                "mcp": true,
+                "name": n,
+                "checked": policy.builtin_checked(n),
+                "allowed": policy.allow_builtin(n),
             })
         })
         .collect();
-    let plugin_tools: Vec<serde_json::Value> = plugin_tools
+    let mcp_servers: Vec<serde_json::Value> = state
+        .mcp
+        .status()
+        .await
+        .iter()
+        .map(|s| {
+            let name = s.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+            serde_json::json!({
+                "name": name,
+                "checked": policy.mcp_server_checked(name),
+                "allowed": policy.allow_mcp_tool("", name),
+                "status": s.get("status").cloned().unwrap_or(serde_json::Value::Null),
+            })
+        })
+        .collect();
+    let mcp_tools: Vec<serde_json::Value> = state
+        .mcp
+        .tool_defs()
+        .await
         .into_iter()
         .map(|t| {
             serde_json::json!({
                 "name": t.name,
                 "description": t.description,
-                "plugin": true,
+                "allowed": policy.allow_tool(&t.name),
+            })
+        })
+        .collect();
+    let plugin_tools: Vec<serde_json::Value> = state
+        .plugins
+        .tool_defs()
+        .await
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "description": t.description,
+                "allowed": policy.allow_tool(&t.name),
             })
         })
         .collect();
     Json(serde_json::json!({
-        "builtin": true,
-        "tools": builtin,
+        "path": state.tool_policy.path().to_string_lossy(),
+        "exists": state.tool_policy.exists(),
+        "enabled": policy.is_enabled(),
+        "mode": match policy.mode() {
+            crate::tool_policy::Mode::Blacklist => "blacklist",
+            crate::tool_policy::Mode::Whitelist => "whitelist",
+        },
+        "error": state.tool_policy.last_error(),
+        "builtin": builtin,
+        "mcp_servers": mcp_servers,
         "mcp_tools": mcp_tools,
         "plugin_tools": plugin_tools,
+        "disabled_builtin": policy.disabled_builtin(),
+    }))
+    .into_response()
+}
+
+/// 写入项目级工具开关（`PUT /api/tools/policy`）。
+///
+/// 请求体是**部分更新**：只传要改的字段，其余保持。字段语义与配置文件一一对应。
+/// 写盘走 `text::write_atomic`（UTF-8 无 BOM，原子替换）。
+async fn put_tool_policy(
+    State(state): State<SharedState>,
+    Json(req): Json<ToolPolicyPut>,
+) -> Response {
+    let mut policy = (*state.tool_policy.policy()).clone();
+    if let Some(enabled) = req.enabled {
+        policy.set_enabled(enabled);
+    }
+    // 切模式要**先**切再套用勾选值：`set_builtin` 的语义在两种模式下一致（都是「勾选」），
+    // 但 `disabled_builtin()` 的解释随模式变化，因此顺序不影响结果，仍按「先模式后项」写，
+    // 便于阅读时确认这一点。
+    if let Some(m) = req.mode.as_deref() {
+        match m {
+            "blacklist" => policy.set_mode(crate::tool_policy::Mode::Blacklist),
+            "whitelist" => policy.set_mode(crate::tool_policy::Mode::Whitelist),
+            other => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("mode 只能是 blacklist 或 whitelist，收到 {other:?}")
+                    })),
+                )
+                    .into_response()
+            }
+        }
+    }
+    if let Some(map) = &req.builtin {
+        for (k, v) in map {
+            policy.set_builtin(k, *v);
+        }
+    }
+    if let Some(map) = &req.mcp_servers {
+        for (k, v) in map {
+            policy.set_mcp_server(k, *v);
+        }
+    }
+    if let Some(map) = &req.mcp_tools {
+        for (k, v) in map {
+            policy.set_mcp_tool(k, *v);
+        }
+    }
+    if let Some(map) = &req.plugin_tools {
+        for (k, v) in map {
+            policy.set_plugin_tool(k, *v);
+        }
+    }
+    match state.tool_policy.set_policy(policy).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// 部分更新请求体。全部字段可选；缺省表示「不改该项」。
+#[derive(Deserialize)]
+struct ToolPolicyPut {
+    enabled: Option<bool>,
+    mode: Option<String>,
+    /// 内置工具名 → 是否勾选
+    builtin: Option<std::collections::HashMap<String, bool>>,
+    #[serde(default, alias = "mcpServers")]
+    mcp_servers: Option<std::collections::HashMap<String, bool>>,
+    #[serde(default, alias = "mcpTools")]
+    mcp_tools: Option<std::collections::HashMap<String, bool>>,
+    #[serde(default, alias = "pluginTools")]
+    plugin_tools: Option<std::collections::HashMap<String, bool>>,
+}
+
+/// 手动重载工具开关配置（`POST /api/tools/reload`）——手改文件后不必等 5 秒轮询。
+async fn tool_policy_reload(State(state): State<SharedState>) -> Response {
+    let changed = state.tool_policy.reload().await;
+    let policy = state.tool_policy.policy();
+    Json(serde_json::json!({
+        "ok": true,
+        "changed": changed,
+        "enabled": policy.is_enabled(),
+        "error": state.tool_policy.last_error(),
+        "disabled_builtin": policy.disabled_builtin(),
     }))
     .into_response()
 }
 
 /// MCP server 列表与连接状态（前端 MCP 面板 / 调试用）。
+/// 同时返回全局与项目级配置路径，以及两张文件的监测状态。
 async fn list_mcp_servers(State(state): State<SharedState>) -> Response {
+    let (global, project) = state.mcp.config_paths();
     Json(serde_json::json!({
-        "config_path": state.mcp.config_path(),
+        "config_path": global,
+        "project_config_path": project,
+        "servers": state.mcp.status().await,
+    }))
+    .into_response()
+}
+
+/// 手动重载 MCP 配置（重读全局与项目两文件并对账，不等指纹变化）。
+///
+/// 适用于前端「刷新配置」按钮，或自动监测尚未轮到的紧急场景。
+/// 返回本次变更摘要（新增/变更/移除的 server 名）与最新 server 列表。
+async fn mcp_reload(State(state): State<SharedState>) -> Response {
+    let outcome = state.mcp.reload().await;
+    Json(serde_json::json!({
+        "ok": true,
+        "added": outcome.added,
+        "changed": outcome.changed,
+        "removed": outcome.removed,
         "servers": state.mcp.status().await,
     }))
     .into_response()
@@ -1100,6 +1540,22 @@ async fn mcp_set_enabled(
 async fn list_plugins(State(state): State<SharedState>) -> Response {
     Json(serde_json::json!({
         "config_path": state.plugins.config_path(),
+        "servers": state.plugins.status().await,
+    }))
+    .into_response()
+}
+
+/// 重载 `plugins.json`（无条件重读并对账；无需重启进程）。
+///
+/// 用途：AI 写完/改完 `plugins.json` 后立即生效，不必等 5 秒的周期轮询，
+/// 与 `POST /api/mcp/reload` 同口径。返回新增/变更/删除的插件名，便于自检。
+async fn plugin_reload(State(state): State<SharedState>) -> Response {
+    let outcome = state.plugins.reload().await;
+    Json(serde_json::json!({
+        "ok": true,
+        "added": outcome.added,
+        "changed": outcome.changed,
+        "removed": outcome.removed,
         "servers": state.plugins.status().await,
     }))
     .into_response()
@@ -1452,7 +1908,10 @@ pub(crate) fn cleanup_paste_dir(cwd: &str, older_than: std::time::Duration) -> u
     let Some(cutoff) = std::time::SystemTime::now().checked_sub(older_than) else {
         return 0;
     };
-    purge_paste_in(&std::path::Path::new(cwd).join(".coder").join("tmp"), cutoff)
+    purge_paste_in(
+        &std::path::Path::new(cwd).join(".coder").join("tmp"),
+        cutoff,
+    )
 }
 
 /// 删除 `dir` 中名为 `paste*.txt` 且 mtime 早于 `cutoff` 的普通文件，返回删除数量。
@@ -1652,20 +2111,38 @@ async fn pick_workspace() -> Response {
     }
 }
 
-/// 新建默认工作区：~/.coder/workspace/日期（已存在则复用），返回 {cwd}。
+/// 新建默认工作区：~/.coder/workspace/日期/时间，每次点击得到独立目录，返回 {cwd}。
+///
+/// 两级结构：日期目录按天聚合，时间目录（HH-MM-SS；Windows 目录名不允许冒号）
+/// 保证同一天多次新建互不复用；同一秒内重复点击由 [`next_available_dir`] 追加序号消歧。
 async fn new_workspace() -> Response {
     let home = match std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         Ok(h) if !h.trim().is_empty() => std::path::PathBuf::from(h),
         _ => return server_err(anyhow::anyhow!("无法定位用户主目录")),
     };
-    let dir = home
+    let now = chrono::Local::now();
+    let day_dir = home
         .join(".coder")
         .join("workspace")
-        .join(chrono::Local::now().format("%Y-%m-%d").to_string());
+        .join(now.format("%Y-%m-%d").to_string());
+    let dir = next_available_dir(&day_dir, &now.format("%H-%M-%S").to_string());
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return server_err(anyhow::anyhow!("创建工作区失败: {e}"));
     }
     Json(serde_json::json!({ "cwd": dir.to_string_lossy() })).into_response()
+}
+
+/// 在 `base` 下为 `stem` 找一个不存在的目录名：`stem` 可用则用之，否则依次尝试
+/// `stem-2`、`stem-3`…（上限 100，防不可能的撞名循环空转）。
+fn next_available_dir(base: &std::path::Path, stem: &str) -> std::path::PathBuf {
+    let mut dir = base.join(stem);
+    for n in 2..=100 {
+        if !dir.exists() {
+            return dir;
+        }
+        dir = base.join(format!("{stem}-{n}"));
+    }
+    dir
 }
 
 /// 内部错误的统一出口：**详情只进日志，不回客户端**。
@@ -1742,6 +2219,187 @@ mod tests {
     use axum::extract::Query;
     use axum::http::Request;
 
+    /// 回归护栏：同一天内重复「新建工作区」不得复用同一目录（旧实现按日期合并，
+    /// 导致同日多个会话挤进同一个工作区）；同一秒的第二次点击必须追加序号得到独立目录。
+    #[test]
+    fn 新建工作区同秒撞名时追加序号() {
+        let base = std::env::temp_dir().join(format!("coder-ws-avail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let first = next_available_dir(&base, "10-00-00");
+        std::fs::create_dir_all(&first).unwrap();
+        assert!(first.ends_with("10-00-00"), "{}", first.display());
+        let second = next_available_dir(&base, "10-00-00");
+        assert!(second.ends_with("10-00-00-2"), "{}", second.display());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 回归护栏：终态合成事件必须**如实区分** done / cancelled / interrupted / error。
+    ///
+    /// 旧实现在两处重复硬编码 `_ => "error"` + `message: "任务已结束"`：
+    /// ① `interrupted` 被退化成普通 error，且真实 `runs.error` 被丢弃；
+    /// ② 前端拿不到任何区分依据，只会渲染成 [错误] 或干脆什么都不显 ——
+    /// 这正是「任务莫名中断、界面上没有任何提示」的直接成因。
+    #[tokio::test]
+    async fn 终态事件如实反映中断与失败原因() {
+        let dir = std::env::temp_dir().join(format!("coder-term-ev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+        let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+
+        // done：terminal，无文案（保持旧行为）
+        let r1 = db.create_run(&sid, "t", None, None).unwrap();
+        db.finish_run(&r1.id, "done", None).unwrap();
+        let v = parse(&terminal_event_payload(&state, &r1.id, 7));
+        assert_eq!(v["type"], "done");
+        assert_eq!(v["terminal"], true);
+        assert_eq!(v["status"], "done");
+        assert_eq!(v["message"], "");
+        assert_eq!(v["seq"], 7);
+
+        // interrupted：type 仍为 error（事件协议不变）但 status/message 必须体现「中断」
+        let r2 = db.create_run(&sid, "t2", None, None).unwrap();
+        db.finish_run(&r2.id, "interrupted", Some("仅保留于子会话之外的中断"))
+            .unwrap();
+        let v2 = parse(&terminal_event_payload(&state, &r2.id, 0));
+        assert_eq!(v2["type"], "error");
+        assert_eq!(v2["status"], "interrupted", "前端靠 status 区分中断");
+        assert!(
+            v2["message"].as_str().unwrap().contains("中断"),
+            "文案必须说明是中断: {v2}"
+        );
+        assert!(
+            v2["message"]
+                .as_str()
+                .unwrap()
+                .contains("仅保留于子会话之外的中断"),
+            "必须透传真实原因，不得硬编码「任务已结束」: {v2}"
+        );
+        assert_ne!(v2["message"], "任务已结束", "不得用模糊文案覆盖真实原因");
+
+        // interrupted 且原因为空：仍有可读兜底（而不是空文案）
+        let r3 = db.create_run(&sid, "t3", None, None).unwrap();
+        db.finish_run(&r3.id, "interrupted", None).unwrap();
+        let v3 = parse(&terminal_event_payload(&state, &r3.id, 0));
+        assert_eq!(v3["status"], "interrupted");
+        assert!(
+            !v3["message"].as_str().unwrap().is_empty(),
+            "无原因时也要有可读说明"
+        );
+
+        // error：透传真实失败原因（旧实现丢弃它，只留「任务已结束」）
+        let r4 = db.create_run(&sid, "t4", None, None).unwrap();
+        db.finish_run(&r4.id, "error", Some("LLM 调用失话: 401"))
+            .unwrap();
+        let v4 = parse(&terminal_event_payload(&state, &r4.id, 0));
+        assert_eq!(v4["type"], "error");
+        assert_eq!(v4["status"], "error");
+        assert!(
+            v4["message"].as_str().unwrap().contains("401"),
+            "必须带上真实失败原因: {v4}"
+        );
+
+        // cancelled：terminal，无文案
+        let r5 = db.create_run(&sid, "t5", None, None).unwrap();
+        db.finish_run(&r5.id, "cancelled", None).unwrap();
+        let v5 = parse(&terminal_event_payload(&state, &r5.id, 0));
+        assert_eq!(v5["type"], "cancelled");
+        assert_eq!(v5["message"], "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：终态 run 的 `outcome` 摘要必须能作为**合法终态事件**被重放。
+    ///
+    /// 这是 `db::finish_run` 不再整表删事件的前提：前端 `subscribeRun` 只认
+    /// `type==='done' | 'cancelled' | terminal===true`。若摘要写成 `type="outcome"`
+    /// 而不带 `terminal:true`，重放到它的客户端就会卡住不收尾（事件流不结束）。
+    #[tokio::test]
+    async fn 终态摘要可作为合法终态事件重放() {
+        use axum::body::to_bytes;
+        let dir = std::env::temp_dir().join(format!("coder-term-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+        let run = db.create_run(&sid, "任务", None, None).unwrap();
+        // 模拟执行中产生的重型事件 + 终态
+        db.append_run_event(&run.id, r#"{"type":"delta","text":"hi"}"#)
+            .unwrap();
+        db.finish_run(&run.id, "interrupted", Some("进程重启回收"))
+            .unwrap();
+
+        // 从 since=0 订阅：必须收到那条摘要，且它本身就是一个终态事件
+        let resp = run_events(
+            State(state.clone()),
+            AxumPath(run.id.clone()),
+            HeaderMap::new(),
+            AxumQuery(RunEventsQuery { since: None }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("\"terminal\":true"), "应重放终态事件: {text}");
+        assert!(
+            text.contains("\"status\":\"interrupted\""),
+            "应如实带中断状态: {text}"
+        );
+        assert!(text.contains("中断"), "中断文案应透传: {text}");
+        // 重型事件不得泄漏回来（它已被终态清理）
+        assert!(
+            !text.contains("\"text\":\"hi\""),
+            "重型流式事件应在终态被清理，不得重放: {text}"
+        );
+
+        // since 已越过摘要（客户端已消费过）→ 仍必须补发终态，不得以空 EOF 结束
+        let seq = db.run_event_max_seq(&run.id).unwrap();
+        let resp2 = run_events(
+            State(state),
+            AxumPath(run.id.clone()),
+            HeaderMap::new(),
+            AxumQuery(RunEventsQuery { since: Some(seq) }),
+        )
+        .await;
+        let raw2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+        let text2 = String::from_utf8_lossy(&raw2);
+        assert!(
+            text2.contains("\"terminal\":true"),
+            "起点越过摘要时必须补发终态，否则前端永远收不到 onEnd: {text2}"
+        );
+        assert!(text2.contains("\"status\":\"interrupted\""));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归护栏：include_superseded 接受 0/1/true/false（文档承诺 0/1，旧实现只认
     /// true/false 会 400）；缺省为 true。
     #[tokio::test]
@@ -1762,6 +2420,95 @@ mod tests {
                     .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
             assert_eq!(q.include_superseded, want, "qs={qs:?}");
         }
+    }
+
+    /// 回归护栏：`/api/runs/:id/status` 必须如实返回 status / seq / terminal。
+    ///
+    /// 这个端点是「浏览器把标签页切到后台 → SSE 被掐断 → 回到前台界面卡住必须 F5」的
+    /// 修复基础：前台只在事件流不可信时调用它来取得权威状态与事件游标。三件事必须成立：
+    /// ① `seq` 与 `/events?since=` 同源（`run_events.id`），否则重订阅会丢事件或重复；
+    /// ② 活跃 run 的 `terminal` 为 false（前端据此重建流而不是收尾）；
+    /// ③ 终态 run 的 `terminal` 为 true 且带 `error`（前端据此收尾并展示原因）。
+    #[tokio::test]
+    async fn 运行状态端点返回权威游标与终态标志() {
+        use axum::body::to_bytes;
+        let dir = std::env::temp_dir().join(format!("coder-run-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let run = db
+            .create_run_if_idle(&session.id, "hello", None, None)
+            .unwrap();
+
+        // ① 活跃 run：terminal=false，seq 与 run_events 的 max(id) 一致（未产生事件时为 0）
+        let resp = run_status(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(run.id.clone()),
+        )
+        .await;
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(v["status"], "pending");
+        assert_eq!(v["terminal"], false, "活跃 run 不得报终态");
+        assert_eq!(v["seq"], 0);
+
+        // 产生一条事件后再查：seq 必须跟随 run_events.id
+        let seq = db
+            .append_run_event(&run.id, r#"{"type":"delta","text":"a"}"#)
+            .unwrap();
+        let resp = run_status(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(run.id.clone()),
+        )
+        .await;
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(v["seq"], seq, "seq 必须与 /events?since= 同源");
+
+        // ② 终态 run：terminal=true 且带真实原因
+        db.finish_run(&run.id, "interrupted", Some("进程重启"))
+            .unwrap();
+        let resp = run_status(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(run.id.clone()),
+        )
+        .await;
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(v["status"], "interrupted");
+        assert_eq!(v["terminal"], true);
+        assert_eq!(
+            v["error"], "进程重启",
+            "终态原因必须如实透传，前端据此提示用户"
+        );
+
+        // ③ 不存在的 run：视为终态（无从推进也无从恢复），不得让调用方陷入等待
+        let resp = run_status(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("no-such-run".to_string()),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(v["terminal"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 回归护栏：局域网地址枚举必须排除虚拟/代理网卡（Clash fake-ip 保留段
@@ -1822,6 +2569,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -1899,6 +2647,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -1999,6 +2748,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2009,7 +2759,10 @@ mod tests {
         let resp = input_to_run(
             State(state.clone()),
             AxumPath(run.id.clone()),
-            Json(InputReq { content: "纠偏".into(), images: Vec::new() }),
+            Json(InputReq {
+                content: "纠偏".into(),
+                images: Vec::new(),
+            }),
         )
         .await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
@@ -2030,13 +2783,19 @@ mod tests {
         )
         .await;
         assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(db.list_run_inputs(&run.id).unwrap().is_empty(), "超限不得入库");
+        assert!(
+            db.list_run_inputs(&run.id).unwrap().is_empty(),
+            "超限不得入库"
+        );
 
         // ③ 上限内 → 202 且落库
         let resp3 = input_to_run(
             State(state.clone()),
             AxumPath(run.id.clone()),
-            Json(InputReq { content: "改成读取配置".into(), images: Vec::new() }),
+            Json(InputReq {
+                content: "改成读取配置".into(),
+                images: Vec::new(),
+            }),
         )
         .await;
         assert_eq!(resp3.status(), StatusCode::ACCEPTED);
@@ -2049,7 +2808,10 @@ mod tests {
         let resp4 = queue_run(
             State(state.clone()),
             AxumPath(sid.clone()),
-            Json(QueueReq { content: "任务B".into(), images: Vec::new() }),
+            Json(QueueReq {
+                content: "任务B".into(),
+                images: Vec::new(),
+            }),
         )
         .await;
         assert_eq!(resp4.status(), StatusCode::ACCEPTED);
@@ -2061,11 +2823,7 @@ mod tests {
 
         // ⑤ 撤销排队任务
         let q = db.enqueue_run(&sid, "任务C", None).unwrap();
-        let resp5 = remove_queue(
-            State(state.clone()),
-            AxumPath((sid.clone(), q.id)),
-        )
-        .await;
+        let resp5 = remove_queue(State(state.clone()), AxumPath((sid.clone(), q.id))).await;
         assert_eq!(resp5.status(), StatusCode::NO_CONTENT);
         assert!(db.list_queued_runs(&sid).unwrap().is_empty());
 
@@ -2077,5 +2835,123 @@ mod tests {
         assert_eq!(v["queue"].as_array().unwrap().len(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：`.coder/tmp` 的 paste 回收**不能只依赖现存会话的 cwd**。
+    ///
+    /// 缺陷（2026-09-15 实测）：周期维护的 cwd 来源是 `list_sessions_with_runs`，
+    /// 一旦产生该 paste 文件的会话被删除（或换过工作目录），其 cwd 不再被枚举，
+    /// 该目录下的过期 paste 文件**永不被扫**→ 磁盘单调增长，违反 7x24 有界要求。
+    ///
+    /// 本测试钉住事实：删除会话后 cwd 列表为空，故「按会话枚举」这一路径天然覆盖不到。
+    #[test]
+    fn paste回收不能只依赖现存会话的cwd() {
+        let dir = std::env::temp_dir().join(format!("coder-paste-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".coder").join("tmp")).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+
+        let db = crate::db::Db::open(&dir).unwrap();
+        let session = db.create_session(&cwd).unwrap();
+        db.create_run_if_idle(&session.id, "任务", None, None)
+            .unwrap();
+
+        // 该会话名下产生过一个 paste 落盘文件。
+        let paste = dir.join(".coder").join("tmp").join("paste-regression.txt");
+        std::fs::write(&paste, "pasted body").unwrap();
+        assert!(paste.exists());
+
+        let enumerated: Vec<String> = db
+            .list_sessions_with_runs(false)
+            .unwrap()
+            .into_iter()
+            .map(|(s, _)| s.cwd)
+            .collect();
+        assert!(
+            enumerated.contains(&cwd),
+            "会话存在时其 cwd 应被枚举（这是当前回收路径的唯一来源）"
+        );
+
+        db.delete_session(&session.id).unwrap();
+        let after: Vec<String> = db
+            .list_sessions_with_runs(false)
+            .unwrap()
+            .into_iter()
+            .map(|(s, _)| s.cwd)
+            .collect();
+        assert!(
+            !after.contains(&cwd),
+            "会话删除后 cwd 不再被枚举 —— 故按会话枚举无法覆盖其残留 paste，需另设兜底扫描"
+        );
+
+        // 清理函数本身是对的：只要 cwd 被送到它面前，过期文件就会被删。
+        let removed = cleanup_paste_dir(&cwd, std::time::Duration::from_secs(0));
+        assert_eq!(removed, 1, "cwd 可达时过期 paste 应被回收");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：维护任务的 cwd 收集必须**多源**（现存会话 + 置顶 + 当前工作区），
+    /// 单靠现存会话会漏掉「会话已删但工作区仍置顶」的残留 paste。
+    #[test]
+    fn 维护收集的cwd需多源以覆盖孤儿工作区() {
+        let root = std::env::temp_dir().join(format!("coder-paste-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 会话仍存在的工作区
+        let live = root.join("live");
+        std::fs::create_dir_all(live.join(".coder").join("tmp")).unwrap();
+        let live_cwd = live.to_string_lossy().to_string();
+
+        // 会话已删除、但工作区仍被置顶的「孤儿」工作区
+        let orphan = root.join("orphan");
+        std::fs::create_dir_all(orphan.join(".coder").join("tmp")).unwrap();
+        let orphan_cwd = orphan.to_string_lossy().to_string();
+        std::fs::write(
+            orphan.join(".coder").join("tmp").join("paste-x.txt"),
+            "body",
+        )
+        .unwrap();
+
+        let db = crate::db::Db::open(&root).unwrap();
+        let session = db.create_session(&live_cwd).unwrap();
+        db.create_run_if_idle(&session.id, "任务", None, None)
+            .unwrap();
+        crate::pins::save(&db, std::slice::from_ref(&orphan_cwd)).unwrap();
+
+        // 多源收集（与 main.rs::spawn_maintenance 同口径）
+        let mut cwds: Vec<String> = db
+            .list_sessions_with_runs(false)
+            .unwrap()
+            .into_iter()
+            .map(|(s, _)| s.cwd)
+            .collect();
+        cwds.extend(crate::pins::load(&db));
+        cwds.sort();
+        cwds.dedup();
+
+        assert!(cwds.contains(&live_cwd), "现存会话的 cwd 应在收集结果中");
+        assert!(
+            cwds.contains(&orphan_cwd),
+            "置顶的孤儿工作区也必须在收集结果中，否则其过期 paste 永不被回收"
+        );
+
+        // 用收集结果逐个清理：两个工作区的过期 paste 都应被回收。
+        std::fs::write(live.join(".coder").join("tmp").join("paste-y.txt"), "body").unwrap();
+        let mut removed = 0usize;
+        for cwd in &cwds {
+            removed += cleanup_paste_dir(cwd, std::time::Duration::from_secs(0));
+        }
+        assert_eq!(
+            removed, 2,
+            "多源收集后，live 与 orphan 两个工作区的过期 paste 都应被回收"
+        );
+        assert!(!orphan
+            .join(".coder")
+            .join("tmp")
+            .join("paste-x.txt")
+            .exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

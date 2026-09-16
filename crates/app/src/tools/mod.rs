@@ -31,12 +31,19 @@ pub use tasks::TaskManager;
 ///   「模型应该提供的调用参数」。把它们降格为参数，才不得不注入 + 剥离两处对立补丁。
 /// - 本结构把这类信息收敛为**显式参数**：内置工具经签名接收，外部工具**从不接触**，
 ///   从结构上杜绝「私有键污染工具参数」，无需任何黑名单剥离。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ToolContext {
     /// 会话工作目录（执行隔离基准），解析相对路径用。
     pub cwd: PathBuf,
     /// 当前模型是否支持图片输入（多模态）：read_file 读图时据此决定「返回图片数据」还是「报错」。
     pub vision: bool,
+    /// 当前 run 的取消信号（`None` = 无 run 上下文，如单元测试 / 直接调用）。
+    ///
+    /// 为什么放进 ToolContext：长时工具（`wait_task` 最长可等 24 小时）必须能在用户点
+    /// 「停止」时**立刻**返回，否则 agent 循环会一直卡在工具 `.await` 上——循环边界的
+    /// 取消检查（`agent.rs` 每条工具调用之前）根本没有机会被求值。信号经带外通道传入，
+    /// 与工具参数 args 完全无关，外部 MCP / 插件工具拿不到它（也不该拿到）。
+    pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl ToolContext {
@@ -44,7 +51,36 @@ impl ToolContext {
         Self {
             cwd: cwd.into(),
             vision,
+            cancel: None,
         }
+    }
+
+    /// 附加取消信号（链式，构造处一行接入，避免每个调用点都写全结构体字面量）。
+    pub fn with_cancel(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// 同步查询当前 run 是否已被取消（无 run 上下文时为 false）。
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .map(|c| *c.borrow())
+            .unwrap_or(false)
+    }
+
+    /// 等待取消信号；无 run 上下文（`cancel == None`）时**永不**返回，
+    /// 从而在 `select!` 中退化为「只有另一个分支有效」。
+    pub async fn cancelled(&self) {
+        let Some(rx) = self.cancel.clone() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        let mut rx = rx;
+        if *rx.borrow() {
+            return;
+        }
+        let _ = rx.changed().await;
     }
 
     /// 工作目录的 `&Path` 视图（多数工具函数签名用 `&Path`）。
@@ -76,6 +112,20 @@ impl BuiltinTools {
             .into_iter()
             .chain(std::iter::once(edit::def()))
             .chain(shell_defs())
+            .collect()
+    }
+
+    /// 全部内置工具**名**（无需构造 `BuiltinTools` 实例）。
+    ///
+    /// 供外部工具（插件 / MCP）的注册路径做「影子检测」：这些名字**不带命名空间前缀**，
+    /// 外部工具若与之同名，会被 `tool_catalog` 的去重遮蔽。插件侧据此打告警日志，
+    /// 让运维能从日志发现冲突（而不是只看到插件工具悄悄消失）。
+    pub fn builtin_tool_names() -> Vec<String> {
+        fs::defs()
+            .into_iter()
+            .chain(std::iter::once(edit::def()))
+            .chain(shell_defs())
+            .map(|d| d.name)
             .collect()
     }
 
@@ -158,7 +208,7 @@ impl BuiltinTools {
             "list_dir" => fs::list_dir(&cwd, &args).await,
             "run_command" => exec::run_command(cwd, &args, &self.sh).await,
             "run_background" => tasks::run_background(&self.tm, &self.sh, cwd, &args).await,
-            "wait_task" => tasks::wait_task(&self.tm, &args).await,
+            "wait_task" => tasks::wait_task(&self.tm, &args, ctx).await,
             "get_task_output" => tasks::get_task_output(&self.tm, &args).await,
             "kill_task" => tasks::kill_task(&self.tm, &args).await,
             other => common::ExecuteResponse::err(format!("未知工具: {other}")),
@@ -503,5 +553,75 @@ mod tests {
         assert!(wout.contains("completed"), "后台任务应完成: {wout}");
         assert!(wout.contains("bg-done"), "应包含输出预览: {wout}");
         assert!(wout.contains("退出码:"), "应给出退出码字段: {wout}");
+    }
+
+    /// 回归护栏（停止按钮无效）：`wait_task` 必须能被取消信号**立即**打断。
+    ///
+    /// 旧实现是纯 `sleep` 轮询、完全不感知取消，等待上限又是 24 小时：用户点停止后
+    /// 信号虽已发出却无人在等，agent 一直卡在工具 `.await` 上，表现为「停止无效、
+    /// 无法终止」。这里用一个长跑后台任务（60s）验证：取消后应在数百毫秒内返回，
+    /// 且结果明确说明「等待已中止、后台任务仍在运行」。
+    #[tokio::test]
+    async fn wait_task_可被取消立即打断() {
+        let t = BuiltinTools::new();
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let ctx = tmp_ctx().with_cancel(cancel_rx);
+        // 后台任务睡 60s：远长于本测试允许的取消响应时间
+        let r = t
+            .execute(
+                "run_background",
+                serde_json::json!({
+                    "command": "Start-Sleep -Seconds 60; Write-Output 'never'",
+                    "timeout_secs": 120
+                }),
+                &ctx,
+            )
+            .await;
+        let out = r["output"].as_str().unwrap_or_default();
+        let id = out
+            .lines()
+            .find(|l| l.trim_start().starts_with("任务 ID:"))
+            .and_then(|l| {
+                l.trim_start()
+                    .trim_start_matches("任务 ID:")
+                    .split_whitespace()
+                    .next()
+            })
+            .expect("返回应含任务 ID")
+            .to_string();
+
+        // 100ms 后发出取消，然后等待 wait_task（上限 30s，若不可取消会一直等到任务结束）
+        let t2 = std::sync::Arc::new(t);
+        let t3 = t2.clone();
+        let waiter = tokio::spawn(async move {
+            t3.execute(
+                "wait_task",
+                serde_json::json!({ "task_id": id, "timeout_secs": 30 }),
+                &ctx,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        cancel_tx.send(true).unwrap();
+
+        let res = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("取消后 wait_task 必须及时返回（旧实现会一直等到任务结束）")
+            .expect("任务不应 panic");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "取消后应在数秒内返回，实际 {elapsed:?}"
+        );
+        let wout = res["output"].as_str().unwrap_or_default();
+        assert!(
+            wout.contains("等待已中止"),
+            "应明确说明等待被取消: {wout}"
+        );
+        assert!(
+            wout.contains("仍在运行"),
+            "应说明后台任务未被终止（取消的是等待，不是用户的任务）: {wout}"
+        );
     }
 }

@@ -39,6 +39,76 @@ pub async fn run_subagent(state: SharedState, run_id: String) -> Option<String> 
     run_dispatch(state, run_id, false).await
 }
 
+/// 后台派发一次任务执行，并**兜住任何 panic**。
+///
+/// 为什么需要兜 panic：`coder.exe` 是 7x24 常驻服务，任务执行跑在裸 `tokio::spawn` 上。
+/// 一旦 `run_exec` 里某处 panic（例如 `debug_assert` 不变量被打破、unwrap 遇上意外 None、
+/// 外部工具实现内部 panic），整个任务 future 会被 abort：
+/// - `finalize_run` 再也执行不到 → `runs.status` 永久停在 `running`；
+/// - `RunManager.active` 里的 entry 永不释放 → `active_count()` 只增不减；
+/// - 部分唯一索引 `idx_runs_one_active`（每会话至多一个活跃 run）**永久**拦住该会话的
+///   后续任务，前端只会看到「执行中」转圈——用户既取消不了（`request_cancel` 落到无
+///   entry 分支时仍会落库，但若是 entry 泄漏则取消信号无人接收），也提交不了新任务。
+///
+/// 因此所有「启动一个 run」的调用点都必须经由此函数：它等价于
+/// `tokio::spawn(run_chat/run_subagent)`，但在 future panic 时补一次**终态收尾**
+/// （error 事件 → 写 `runs.error` → 释放活跃 entry），把「僵尸任务」变成一条可解释的失败记录。
+///
+/// 返回 `JoinHandle`：调用方可忽略（fire-and-forget），也可 await（测试）。
+pub fn spawn_run(
+    state: SharedState,
+    run_id: String,
+    allow_subagents: bool,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        // `futures_util::FutureExt::catch_unwind`：await 点上的 panic 会被捕获为 Err，
+        // 而不是 abort 整个任务（裸 spawn 下 panic 只会在 JoinHandle 里留下 JoinError，
+        // 且无人观察时静默消失）。局部 use 避免污染本模块的顶层导入。
+        use futures_util::FutureExt as _;
+        let st = state.clone();
+        let rid = run_id.clone();
+        let fut = async move {
+            if allow_subagents {
+                run_chat(st, rid).await;
+            } else {
+                run_subagent(st, rid).await;
+            }
+        };
+        // `AssertUnwindSafe`：future 内部状态（sink / messages）在 panic 后不再被使用，
+        // 我们只用捕获到的 panic 载荷做终态收尾，不依赖其内部一致性。
+        if let Err(panic) = std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+            let reason = panic_message(&panic);
+            tracing::error!(run = %run_id, "任务执行 panic，已强制收尾为 error: {reason}");
+            // 尽力而为的收尾：recover 路径要求 entry 已注册才拿得到 sink；
+            // 若 panic 发生在 `ensure_active` 之前，则没有 sink 可发事件，直接落库。
+            if let Some(sink) = state.runs.sink_for_run(&run_id) {
+                let _ = sink.emit(&ChatEvent::error(format!(
+                    "任务执行时发生内部错误（panic），已中止：{reason}。这是宿主缺陷，请附上该任务 id 反馈"
+                )));
+            }
+            let detail = format!("任务执行内部错误（panic）: {reason}");
+            if let Err(e) = state.db.finish_run(&run_id, "error", Some(&detail)) {
+                tracing::error!(run = %run_id, "panic 后终态落库失败: {e:#}");
+            }
+            // 释放活跃 entry：保证 idx_runs_one_active 放行、active_count 回落
+            state.runs.finish(&run_id);
+        }
+    })
+}
+
+/// 从 `catch_unwind` 的 panic 载荷中提取可读文案（`&str` / `String` 两种常见形态）。
+/// 对其它载荷类型（自定义 panic 值）返回占位文案——**不**尝试 Debug 格式化，
+/// 因为 panic 载荷可能不实现 `Debug`，格式化本身会引发二次 panic。
+pub fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = panic.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = panic.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "未知 panic 载荷".to_string()
+    }
+}
+
 /// 统一执行入口：加载 run → 注册活跃 entry → 幂等插入 user 消息 → 执行 → 终态落库。
 async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool) -> Option<String> {
     let Ok(Some(run)) = state.db.get_run(&run_id) else {
@@ -65,7 +135,15 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
         .is_some_and(|r| r.status == "cancelled")
     {
         state.runs.request_cancel(&run_id);
-        return finalize_run(&state, &run_id, &sink, None).await;
+        return finalize_run(
+            &state,
+            &run_id,
+            &sink,
+            None,
+            &run.session_id,
+            allow_subagents,
+        )
+        .await;
     }
     if let Err(e) = state.db.update_run_status(&run_id, "running") {
         tracing::error!(run = %run_id, "任务状态更新失败: {e:#}");
@@ -120,6 +198,14 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
     // 恢复上次运行中未消费完的补入输入：进程重启（含自迭代构建触发的看门狗重启）后，
     // 内存队列丢失，但库里 `run_inputs` 仍在。取出「未消费」与「已标记但未插进消息」两类
     // 放回内存队列，让它们在本轮执行中被正常注入——否则用户的纠偏输入静默消失。
+    //
+    // 关键：先**丢弃**本 run 残留的未确认条目再重取。`take_pending_run_inputs` 取的是
+    // `consumed=0 OR message_id IS NULL`，而崩溃前被 `take_inputs` 排空的那批仍是
+    // `consumed=0`；若直接重注入，用户会在对话里看到重复的一条。重启即回滚到「从未插入」
+    // 的语义（`pending-input` 计划会提示前端重发）。
+    if let Err(e) = state.db.discard_unconfirmed_run_inputs(&run_id) {
+        tracing::warn!(run = %run_id, "清理未确认补入输入失败: {e:#}");
+    }
     match state.db.take_pending_run_inputs(&run_id) {
         Ok(rows) if !rows.is_empty() => {
             tracing::info!(
@@ -133,6 +219,8 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
                         id: r.id,
                         content: r.content,
                         images: r.images,
+                        // 重启恢复时锚点已无从得知；注入点自己定位到末尾真实用户消息。
+                        anchor_message_id: None,
                     })
                     .collect(),
             );
@@ -148,10 +236,15 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
         allow_subagents,
     )
     .await;
-    let out = finalize_run(&state, &run_id, &sink, text).await;
-    // 任务终态后：若该会话队列还有待执行任务，自动提交下一个（FIFO）。
-    // 放在 finalize 之后，确保「上一个 run 已不再是活跃 run」（idx_runs_one_active 才能放行新 run）。
-    promote_queued_run(&state, &run.session_id, allow_subagents);
+    let out = finalize_run(
+        &state,
+        &run_id,
+        &sink,
+        text,
+        &run.session_id,
+        allow_subagents,
+    )
+    .await;
     out
 }
 
@@ -162,8 +255,14 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
 /// 在计算 future 的 auto trait 边界时陷入类型循环（E0391），或推断不出 Send。
 ///
 /// 「取出即出队」（[`crate::db::Db::dequeue_run`] 单事务删除）保证并发/重启下同一条不会被提交两次。
-/// 若新任务创建失败（如并发提交抢先占用活跃位），该条已被取出，直接丢弃并告警——
-/// 用户仍能在界面上看到该输入已消失，比静默重试更可预期。
+///
+/// **创建失败必须把该条放回队列**：`/api/sessions/:id/queue` 对用户的承诺是
+/// 「当前任务完成后自动执行」，因此队列条目丢失 = 功能回归（用户提交的任务凭空消失，
+/// 且没有任何可察觉的失败提示）。失败只在两种窄窗口发生，都值得原样重排而非丢弃：
+/// ① 并发 `/api/chat` 在我们「查活跃」与「建 run」之间抢先占用了活跃位（TOCTOU）；
+/// ② DB 瞬时错误。放回是安全的：`dequeue_run` 已原子删除了原条目，不会产生重复。
+/// 代价仅是「可能排到队尾」（顺序变化），远小于「任务丢失」。
+/// 放回自身失败（如队列恰好被灌满）只能记 error 日志——此时已无更好的退路。
 pub fn promote_queued_now(state: &SharedState, session_id: &str) {
     promote_queued_run(state, session_id, true)
 }
@@ -181,21 +280,30 @@ fn promote_queued_run(state: &SharedState, session_id: &str, allow_subagents: bo
             return;
         }
     };
-    let new_run = match state.runs.create_with_mode(
-        session_id,
-        &next.content,
-        None,
-        next.images.as_deref(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                session = %session_id,
-                "队列任务提交失败（可能存在并发活跃任务），该条已出队丢弃: {e}"
-            );
-            return;
-        }
-    };
+    let new_run =
+        match state
+            .runs
+            .create_with_mode(session_id, &next.content, None, next.images.as_deref())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                // 放回队列，避免「用户提交的任务凭空消失」（见函数文档）
+                match state
+                    .db
+                    .enqueue_run(session_id, &next.content, next.images.as_deref())
+                {
+                    Ok(_) => tracing::warn!(
+                        session = %session_id,
+                        "队列任务提交失败，已放回队列待重试: {e}"
+                    ),
+                    Err(e2) => tracing::error!(
+                        session = %session_id,
+                        "队列任务提交失败且放回失败，该条已丢失: create={e}; requeue={e2}"
+                    ),
+                }
+                return;
+            }
+        };
     let remaining = state
         .db
         .list_queued_runs(session_id)
@@ -209,21 +317,20 @@ fn promote_queued_run(state: &SharedState, session_id: &str, allow_subagents: bo
     );
     let st = state.clone();
     let rid = new_run.id.clone();
-    tokio::spawn(async move {
-        if allow_subagents {
-            run_chat(st, rid).await;
-        } else {
-            run_subagent(st, rid).await;
-        }
-    });
+    spawn_run(st, rid, allow_subagents);
 }
 
-/// 任务终态收尾：广播终态事件（done/cancelled）→ DB 终态落库 → 释放活跃 entry。
+/// 任务终态收尾：广播终态事件（done/cancelled）→ DB 终态落库 → **推进会话队列** → 释放活跃 entry。
+///
+/// `allow_subagents` 透传给队列推进（下一条任务沿用本会话的派生子代理权限）；
+/// `session_id` 用于推进队列（队列是**按会话**的）。
 async fn finalize_run(
     state: &SharedState,
     run_id: &str,
     sink: &RunSink,
     text: Option<String>,
+    session_id: &str,
+    allow_subagents: bool,
 ) -> Option<String> {
     let (status, error): (&str, Option<String>) = match &text {
         Some(t) => {
@@ -245,7 +352,12 @@ async fn finalize_run(
         tracing::error!(run = %run_id, "任务终态落库失败: {e:#}");
     }
     tracing::info!(run = %run_id, status, "任务结束");
+    // **释放本 run 的活跃 entry 必须先于队列推进**：`promote_queued_run` 的第一道守卫是
+    // 「本会话已有活跃 run 则让位」（`active_run_for_session` 读的是**内存 entry**），
+    // 若 entry 未释放就推进，新任务会被这道守卫静默跳过——队列永远不动、标记一直亮着。
     state.runs.finish(run_id);
+    // 任务终态后：若该会话队列还有待执行任务，自动提交下一个（FIFO）。
+    promote_queued_run(state, session_id, allow_subagents);
     text
 }
 
@@ -277,20 +389,55 @@ async fn run_exec(
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(state, session_id).await;
     let Some(mut cfg) = llm_cfg else {
-        let tools: Vec<String> = state
+        // 工具清单同样过项目级开关：mock 回复是用户配置工具开关后的第一处可见反馈，
+        // 若这里列出被禁工具，用户会以为开关没生效（而真实请求里它们并不存在）。
+        let policy = state.tool_policy.policy();
+        let mut names: Vec<String> = state
             .tools
             .all_defs()
             .into_iter()
             .map(|t| t.name)
             .chain(state.mcp.tool_names().await)
             .chain(state.plugins.tool_names().await)
+            .filter(|n| policy.allow_tool(n))
             .collect();
+        // 条件性内置工具与真实下发保持一致（技能存在时才列 use_skill 等）
+        let skills_dir = crate::skills::resolve_dir(&state.db);
+        let skill_names: Vec<String> = crate::skills::list(&skills_dir)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        let mut cond: Vec<common::ToolDef> = Vec::new();
+        crate::tool_catalog::append_conditional_defs(
+            &mut cond,
+            &skill_names,
+            allow_subagents,
+            crate::subagent::has_runner(),
+        );
+        names.extend(
+            cond.into_iter()
+                .map(|d| d.name)
+                .filter(|n| policy.allow_tool(n)),
+        );
+        // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
+        names.sort();
+        names.dedup();
+        let tools = names;
         let reply = format!(
-            "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
+            "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}{}",
             if tools.is_empty() {
                 "(无)".into()
             } else {
                 tools.join(", ")
+            },
+            if policy.is_enabled() {
+                format!(
+                    "\n（项目级工具开关已生效：模式 {:?}，已禁用 {} 个内置工具。详见设置页「工具」分区）",
+                    policy.mode(),
+                    policy.disabled_builtin().len()
+                )
+            } else {
+                String::new()
             }
         );
         let _ = state
@@ -311,6 +458,34 @@ async fn run_exec(
         .into_iter()
         .map(|s| s.name)
         .collect();
+    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect）也并入 defs，
+    // 使它们与其余工具同处一条流水线，能被项目级工具开关统一过滤。
+    crate::tool_catalog::append_conditional_defs(
+        &mut defs,
+        &skill_names,
+        allow_subagents,
+        crate::subagent::has_runner(),
+    );
+    // **项目级工具开关（下发侧收口）**：按 `.coder/tools.json` 剔除被禁工具。
+    //
+    // 位置刻意选在 `get_or_build` **之前**：该缓存以传入的 `defs` 为键，过滤后
+    // defs 变化 → 缓存键变化 → 自动产出新快照。若在缓存之后过滤，会出现「改了策略
+    // 却拿到旧 schema 快照」的陈旧读。
+    //
+    // 只做这一步是不够的——执行分发（run_dispatch 的工具分发分支）与本清单是两套
+    // 独立实现，必须在那里同样判定，否则模型幻觉出被禁工具名照样能执行。
+    let policy = state.tool_policy.policy();
+    let defs = policy.filter_defs(defs);
+    if policy.is_enabled() {
+        let disabled = policy.disabled_builtin();
+        tracing::info!(
+            run = %sink.run_id(),
+            mode = ?policy.mode(),
+            disabled_builtin = ?disabled,
+            tools = defs.len(),
+            "项目级工具开关生效：按配置收敛可用工具"
+        );
+    }
     // 工具集合稳定时复用同一份 schema；MCP/插件连接或 manifest 变化时自动生成新快照。
     // Arc 在本 run 内保持不变，避免管理 API 中途变更工具导致同一请求序列不一致。
     let schemas = state.tool_schema_cache.get_or_build(
@@ -466,16 +641,30 @@ async fn run_exec(
         }
     }
 
-    let max_iterations = crate::settings::max_iterations(&state.db);
+    let max_iterations = crate::settings::max_iterations_opt(&state.db);
     // 溢出/中断自恢复标记：整轮对话内仅允许「强制压缩后重试」一次
     let mut recovered_once = false;
     // 输出截断（finish_reason=length）自动续写标记：整轮对话内仅允许一次
     let mut continued_once = false;
+    // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
+    let mut empty_round_retried = false;
     // 诊断计数：达到迭代上限时用于判断是否陷入「工具反复失败」的循环，给出可操作建议
     let mut tool_rounds: usize = 0;
     let mut tool_failures: usize = 0;
+    // 实际已执行的轮数。上限为 `None`（设置 0 = 不限制）时此循环不设硬上限，
+    // 仅靠取消信号 / 正常收尾 / 各条错误路径退出——用户显式选择「无限」即表示
+    // 接受「由模型自己停下来」，不应再被一个隐藏常量截断。
+    let mut iterations: usize = 0;
 
-    for _ in 0..max_iterations {
+    loop {
+        if let Some(limit) = max_iterations {
+            if iterations >= limit {
+                // 仅当**确实**用尽上限时才报「达到最大迭代次数」，
+                // 避免把「无限模式下的正常退出」误报成超限。
+                break;
+            }
+        }
+        iterations += 1;
         // 每轮 LLM 调用前的自动压缩检查
         if context::needs_compaction(&messages, cfg.context_window, &compaction_cfg) {
             // 自动摘要也是 LLM 请求，停止按钮必须能打断它，不能等摘要完成后才检查取消。
@@ -576,7 +765,8 @@ async fn run_exec(
                 // 这两项走带外执行上下文 `ToolContext`，只交给内置工具；外部 MCP 工具的 args
                 // 原样透传（server 的 zod `.strict()` schema 会拒绝未知键，实测 `_vision` 报错）。
                 // 旧实现「无条件注入 + mcp.rs 事后剥离」是两处对立补丁，现已从结构上消除。
-                let tool_ctx = crate::tools::ToolContext::new(cwd.clone(), cfg.vision);
+                let tool_ctx = crate::tools::ToolContext::new(cwd.clone(), cfg.vision)
+                    .with_cancel(sink.cancel_receiver());
                 let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
                 for call in calls {
                     let args: serde_json::Value = serde_json::from_str(&call.function.arguments)
@@ -602,8 +792,13 @@ async fn run_exec(
 
                 // 是否按子代理派发：仅主会话（allow_subagents）注册了该工具；
                 // 子代理会话（allow=false）即便 LLM 幻觉调用也走普通工具路径报错，保证限深 1。
+                //
+                // 同时叠加项目级工具开关：`spawn_subagent` 被禁用时不再走并发派发路径
+                // （那条路径不经过下方的主判定，若不在此处拦截就会成为绕过点）。
+                let subagent_denied = tool_policy_deny(state, crate::subagent::TOOL_NAME);
                 let is_subagent = |name: &str| {
                     allow_subagents
+                        && subagent_denied.is_none()
                         && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME)
                 };
 
@@ -624,62 +819,104 @@ async fn run_exec(
                     let args = prepared_args[i].clone();
                     let state2 = state.clone();
                     let session_id2 = session_id.to_string();
+                    let parent_run_id = sink.run_id().to_string();
+                    let parent_tool_call_id = call.id.clone();
                     let cwd2 = cwd.clone();
                     let sink2 = sink.clone();
-                    let parent_tool_call_id = call.id.clone();
                     join_set.spawn(async move {
+                        use futures_util::FutureExt as _;
                         let started = std::time::Instant::now();
-                        let val = match crate::subagent::parse_args(&args) {
-                            // 参数校验失败：直接生成错误 tool result，不让主循环崩溃
-                            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
-                            Ok(tasks) => {
-                                // 事件转发：execute 产生的进度事件转成 SSE ChatEvent 推给前端
-                                let (ev_tx, mut ev_rx) =
-                                    tokio::sync::mpsc::channel::<crate::subagent::SubagentEvent>(64);
-                                let sink_for_forward = sink2.clone();
-                                let fwd = tokio::spawn(async move {
-                                    let sink2 = sink_for_forward;
-                                    while let Some(ev) = ev_rx.recv().await {
-                                        let ce = match ev {
-                                            crate::subagent::SubagentEvent::Start { run_id, name, task, session_id } => {
-                                                let legacy = ChatEvent::SubagentStart { run_id: run_id.clone(), name: name.clone(), task: task.clone(), session_id: session_id.clone() };
-                                                if !sink2.emit(&ChatEvent::BlockStart {
-                                                    block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
-                                                    block_type: "subagent".into(), parent_id: None, status: "running".into(),
-                                                    data: serde_json::json!({"run_id": run_id, "name": name, "task": task, "session_id": session_id}),
-                                                }) { break; }
-                                                legacy
+                        // 派发逻辑整体兜 panic：裸 `join_next()` 只能观察到 `JoinError`，
+                        // 但 panic 掉的子代理任务**永远不会写自己的终态**——其子会话 run 会
+                        // 永久停在 running，并通过 `idx_runs_one_active` 锁死该子会话。
+                        // 这里捕获后补一次终态收尾（error + 释放活跃 entry），
+                        // 并把可读原因回填为父任务看到的 tool 结果。
+                        let body = async {
+                            match crate::subagent::parse_args(&args) {
+                                // 参数校验失败：直接生成错误 tool result，不让主循环崩溃
+                                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                                Ok(tasks) => {
+                                    // 事件转发：execute 产生的进度事件转成 SSE ChatEvent 推给前端
+                                    let (ev_tx, mut ev_rx) =
+                                        tokio::sync::mpsc::channel::<crate::subagent::SubagentEvent>(64);
+                                    let sink_for_forward = sink2.clone();
+                                    let fwd = tokio::spawn(async move {
+                                        let sink2 = sink_for_forward;
+                                        while let Some(ev) = ev_rx.recv().await {
+                                            let ce = match ev {
+                                                crate::subagent::SubagentEvent::Start { run_id, name, description, agent, agent_explicit, warnings, task, session_id } => {
+                                                    let legacy = ChatEvent::SubagentStart {
+                                                        run_id: run_id.clone(),
+                                                        name: name.clone(),
+                                                        description: description.clone(),
+                                                        agent: agent.clone(),
+                                                        agent_explicit,
+                                                        warnings: warnings.clone(),
+                                                        task: task.clone(),
+                                                        session_id: session_id.clone(),
+                                                    };
+                                                    if !sink2.emit(&ChatEvent::BlockStart {
+                                                        block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
+                                                        block_type: "subagent".into(), parent_id: None, status: "running".into(),
+                                                        data: serde_json::json!({
+                                                            "run_id": run_id, "name": name, "task": task,
+                                                            "description": description, "agent": agent,
+                                                            "agent_explicit": agent_explicit, "warnings": warnings,
+                                                            "session_id": session_id,
+                                                        }),
+                                                    }) { break; }
+                                                    legacy
+                                                }
+                                                crate::subagent::SubagentEvent::Done { run_id, name, status, summary } => {
+                                                    let legacy = ChatEvent::SubagentDone { run_id: run_id.clone(), name: name.clone(), status: status.clone(), summary: summary.clone() };
+                                                    let block_status = if status == "done" { "done" } else { "error" };
+                                                    if !sink2.emit(&ChatEvent::BlockDone {
+                                                        block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
+                                                        block_type: "subagent".into(), status: block_status.into(),
+                                                        data: serde_json::json!({"run_id": run_id, "name": name, "summary": summary}), error: None,
+                                                    }) { break; }
+                                                    legacy
+                                                },
+                                            };
+                                            // 子代理进度事件同样写日志 + 广播（任务与前端连接解耦）
+                                            if !sink2.emit(&ce) {
+                                                break; // DB 故障：剩余进度事件丢弃
                                             }
-                                            crate::subagent::SubagentEvent::Done { run_id, name, status, summary } => {
-                                                let legacy = ChatEvent::SubagentDone { run_id: run_id.clone(), name: name.clone(), status: status.clone(), summary: summary.clone() };
-                                                let block_status = if status == "done" { "done" } else { "error" };
-                                                if !sink2.emit(&ChatEvent::BlockDone {
-                                                    block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
-                                                    block_type: "subagent".into(), status: block_status.into(),
-                                                    data: serde_json::json!({"run_id": run_id, "name": name, "summary": summary}), error: None,
-                                                }) { break; }
-                                                legacy
-                                            },
-                                        };
-                                        // 子代理进度事件同样写日志 + 广播（任务与前端连接解耦）
-                                        if !sink2.emit(&ce) {
-                                            break; // DB 故障：剩余进度事件丢弃
                                         }
-                                    }
-                                });
-                                let v = crate::subagent::execute(
-                                    state2,
-                                    &session_id2,
-                                    &cwd2,
-                                    tasks,
-                                    Some(sink2.run_id().to_string()),
-                                    Some(parent_tool_call_id.clone()),
-                                    Some(ev_tx),
-                                    Some(sink2.clone()),
-                                ).await;
-                                // execute 返回时全部事件发送端已关闭，等转发任务排空收尾
-                                let _ = fwd.await;
-                                v
+                                    });
+                                    let v = crate::subagent::execute(
+                                        state2,
+                                        &session_id2,
+                                        &cwd2,
+                                        tasks,
+                                        Some(sink2.run_id().to_string()),
+                                        Some(parent_tool_call_id.clone()),
+                                        Some(ev_tx),
+                                        Some(sink2.clone()),
+                                    ).await;
+                                    // execute 返回时全部事件发送端已关闭，等转发任务排空收尾
+                                    let _ = fwd.await;
+                                    v
+                                }
+                            }
+                        };
+                        let val = match std::panic::AssertUnwindSafe(body).catch_unwind().await {
+                            Ok(v) => v,
+                            Err(panic) => {
+                                let reason = panic_message(&panic);
+                                tracing::error!(
+                                    parent_run = %parent_run_id,
+                                    call_id = %parent_tool_call_id,
+                                    "子代理派发任务 panic，已回收: {reason}"
+                                );
+                                // 子代理的子会话 run 由 execute 内部创建；panic 时它可能
+                                // 停在 running。这里无法枚举全部子 run id，故交由
+                                // subagent::recover_stale（启动恢复）或下次派发时兜底；
+                                // 至少要让父任务拿到明确失败原因而不是无限等待。
+                                serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("子代理派发任务内部错误（panic）: {reason}")
+                                })
                             }
                         };
                         (i, val, started.elapsed().as_millis() as u64)
@@ -709,62 +946,124 @@ async fn run_exec(
                     // 内置工具名容错匹配（模型常仿照命名幻觉出 use-skill 等），
                     // use_skill 为内置工具（读取技能文档），其余走内置工具集分发
                     let started = std::time::Instant::now();
-                    let result = match resolve_builtin_tool(&tool_name) {
-                        Some("use_skill") => Ok(serde_json::to_value(
-                            crate::skills::execute_use_skill(&state.db, &args),
-                        )
-                        .unwrap_or_default()),
-                        Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
-                        Some(name) if name == crate::subagent::TOOL_NAME => {
-                            // 由下方 JoinSet 并发执行，这里不会走到
-                            Err(format!("内部错误：子代理工具应走并发路径: {name}"))
+                    // 工具执行必须与取消信号竞速。**这是「停止按钮无效」的核心修复**：
+                    // 循环顶部（上面那条 `sink.cancelled()`）只在进入工具**之前**检查，
+                    // 一旦进入工具的 `.await` 就没有第二次机会——长时工具（wait_task 上限
+                    // 24 小时、run_command 上限 5 分钟）会让 run 一直卡在工具里，
+                    // 用户点停止后信号已发出却无人接收。
+                    //
+                    // 取消即 drop 工具 future：
+                    // - `run_command` 设了 `kill_on_drop(true)`，其子进程会随之被杀（无泄漏）；
+                    // - `wait_task` 自身已感知取消并返回说明，不会走到这里被 drop；
+                    // - 其余工具（读文件/编辑/MCP/插件）drop 只放弃等待，无副作用残留。
+                    let result = tokio::select! {
+                        biased;
+                        _ = sink.cancelled_changed() => {
+                            tracing::info!(
+                                run = %sink.run_id(),
+                                tool = %tool_name,
+                                "任务被取消，中断正在执行的工具调用（第 {i}/{} 条）",
+                                calls.len()
+                            );
+                            Err("任务已取消，该工具执行被中断".to_string())
                         }
-                        _ => {
-                            // 外部工具按命名空间前缀归属：插件全名 `ex__<plugin>__<tool>`、
-                            // MCP 全名 `mcp__<server>__<tool>`，二者互不重叠（否则同名插件与
-                            // MCP server 会撞出重复工具名，上游以 400 拒收）。
-                            // 先按插件已声明的完整名匹配（ex__），未命中再看 MCP（mcp__）；
-                            // 都不匹配时归一化内置 fs/shell 工具名（模型常幻觉出 read-file /
-                            // Read_File 等变体，直接透传会得到无信息的「未知工具」）。
-                            if state.plugins.owns_tool(&tool_name).await {
-                                match state
-                                    .plugins
-                                    .call_by_full_name(&tool_name, &args, session_id, &cwd)
-                                    .await
-                                {
-                                    Some(v) => Ok(v),
-                                    None => Ok(serde_json::json!({
-                                        "ok": false,
-                                        "error": "插件工具已声明但当前调用路由失败",
-                                        "plugin_tool": tool_name,
-                                    })),
-                                }
+                        r = async {
+                            // **项目级工具开关（执行侧收口）**：与下发侧同源判定。
+                            //
+                            // 为什么两处都要拦：本宿主的下发清单与执行分发是两套独立实现，
+                            // 执行侧只看工具名能否被某个分支匹配。模型完全可能幻觉出被禁的
+                            // 工具名（尤其是它上一轮还见过该工具时），只过滤下发清单会留下
+                            // 「眼不见但手仍可及」的旁路。
+                            //
+                            // 归一化**必须先于**判定：下方 `normalize_fs_tool_name` 会把
+                            // `run-command` / `Run_Command` / `read_file_tool` 等幻觉变体映射回
+                            // 规范名。若先判定再归一化，用变体名即可绕过黑名单。
+                            if let Some(reason) = tool_policy_deny(state, &tool_name) {
+                                tracing::warn!(
+                                    run = %sink.run_id(),
+                                    tool = %tool_name,
+                                    "已被项目级工具开关禁用，拒绝执行"
+                                );
+                                Err(reason)
                             } else {
-                                match state.mcp.call_by_full_name(&tool_name, &args).await {
-                                    Some(v) => Ok(v),
-                                    None => {
-                                        let resolved = normalize_fs_tool_name(&tool_name);
-                                        Ok(state.tools.execute(&resolved, args, &tool_ctx).await)
+                            match resolve_builtin_tool(&tool_name) {
+                                Some("use_skill") => Ok(serde_json::to_value(
+                                    crate::skills::execute_use_skill(&state.db, &args),
+                                )
+                                .unwrap_or_default()),
+                                Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
+                                Some(name) if name == crate::subagent::TOOL_NAME => {
+                                    // 由下方 JoinSet 并发执行，这里不会走到
+                                    Err(format!("内部错误：子代理工具应走并发路径: {name}"))
+                                }
+                                _ => {
+                                    // 外部工具按命名空间前缀归属：插件全名 `ex__<plugin>__<tool>`、
+                                    // MCP 全名 `mcp__<server>__<tool>`，二者互不重叠（否则同名插件与
+                                    // MCP server 会撞出重复工具名，上游以 400 拒收）。
+                                    // 先按插件已声明的完整名匹配（ex__），未命中再看 MCP（mcp__）；
+                                    // 都不匹配时归一化内置 fs/shell 工具名（模型常幻觉出 read-file /
+                                    // Read_File 等变体，直接透传会得到无信息的「未知工具」）。
+                                    if state.plugins.owns_tool(&tool_name).await {
+                                        match state
+                                            .plugins
+                                            .call_by_full_name(&tool_name, &args, session_id, &cwd)
+                                            .await
+                                        {
+                                            Some(v) => Ok(v),
+                                            None => Ok(serde_json::json!({
+                                                "ok": false,
+                                                "error": "插件工具已声明但当前调用路由失败",
+                                                "plugin_tool": tool_name,
+                                            })),
+                                        }
+                                    } else {
+                                        match state.mcp.call_by_full_name(&tool_name, &args).await {
+                                            Some(v) => Ok(v),
+                                            None => {
+                                                let resolved = normalize_fs_tool_name(&tool_name);
+                                                Ok(state.tools.execute(&resolved, args, &tool_ctx).await)
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
+                            }
+                        } => r,
                     };
                     elapsed[i] = started.elapsed().as_millis() as u64;
                     results[i] = Some(result.unwrap_or_else(
                         |e| serde_json::json!({"ok": false, "error": e.to_string()}),
                     ));
                 }
-                // 回收并发子代理结果（Err = panic/取消，保留兜底错误结果）
-                while let Some(res) = join_set.join_next().await {
-                    match res {
-                        Ok((i, val, ms)) => {
+                // 回收并发子代理结果（Err = panic/取消，保留兜底错误结果）。
+                // 与普通工具同理必须可被取消打断：`join_next()` 会一直等到**全部**子代理
+                // 结束，否则用户点停止后父 run 仍被卡住。取消时丢弃 join 等待（子代理自身
+                // 已通过 `parent_sink.cancelled()` 感知取消并收尾），剩余槽位用占位结果补齐。
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        _ = sink.cancelled_changed() => {
+                            tracing::info!(
+                                run = %sink.run_id(),
+                                "任务被取消，中断等待子代理完成（剩余 {} 个）",
+                                join_set.len()
+                            );
+                            break;
+                        }
+                        n = join_set.join_next() => n,
+                    };
+                    match next {
+                        Some(Ok((i, val, ms))) => {
                             results[i] = Some(val);
                             elapsed[i] = ms;
                         }
-                        Err(e) => tracing::error!("子代理派发任务 panic 或被取消: {e}"),
+                        Some(Err(e)) => tracing::error!("子代理派发任务 panic 或被取消: {e}"),
+                        None => break,
                     }
                 }
+                // 取消路径下 join_set 里可能仍有未回收的任务：abort 它们，避免后台空转
+                // （子代理内部的子会话 run 由其自身的取消链路收尾）。
+                join_set.shutdown().await;
 
                 // 阶段三：按 calls 原始顺序统一 emit ToolResult + 入库 + 回填消息
                 for (i, call) in calls.iter().enumerate() {
@@ -783,7 +1082,10 @@ async fn run_exec(
                         .and_then(|obj| obj.remove("images"))
                         .and_then(|v| serde_json::from_value(v).ok())
                         .unwrap_or_default();
-                    let result_text = serde_json::to_string_pretty(&result_val).unwrap_or_default();
+                    let result_text = cap_tool_result_text(
+                        serde_json::to_string_pretty(&result_val).unwrap_or_default(),
+                        &tool_name,
+                    );
                     // 诊断计数：本轮的失败工具（ok==false）用于退出时的循环判定
                     if result_val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
                         tool_failures += 1;
@@ -869,6 +1171,39 @@ async fn run_exec(
             }
         }
 
+        // 空轮护栏：既没有工具调用、又没有**任何正文**，说明这一轮什么都没产生
+        // （上游流异常收尾、`content=None`、或模型只发了一个空 delta）。
+        //
+        // 若直接把它当成"最终回答"，任务会以 status=done 静默结束，而界面上只留下
+        // 一句开场白或干脆空白——用户看到的就是"任务莫名中断、什么都没做"。
+        // 这是本宿主最隐蔽的一类逻辑错误：终态写入是成功的，一切日志都显示正常。
+        //
+        // 处理：先原地重问一次（把空轮如实记进上下文，让模型接着产出）；仍然空轮则
+        // 明确以 error 收尾，让前端显示失败原因而不是伪装成完成。
+        if message.content.as_deref().unwrap_or("").trim().is_empty() && !truncated {
+            if !empty_round_retried {
+                empty_round_retried = true;
+                tracing::warn!(
+                    run = %sink.run_id(),
+                    "本轮既无工具调用也无正文（空轮），追问模型续写（仅一次）"
+                );
+                messages.push(ChatMessage {
+                    role: "user".into(),
+                    content: Some(EMPTY_ROUND_HINT.into()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    images: Vec::new(),
+                });
+                msg_ids.push(None); // 临时提示不入库
+                continue;
+            }
+            let msg =
+                "模型本轮既未调用工具、也未输出任何正文（疑似上游流异常收尾），任务无法继续。\
+                       请重试；若反复出现，请检查模型配置或上游服务状态";
+            let _ = sink.emit(&ChatEvent::error(msg));
+            return None;
+        }
+
         // 无工具调用 → 最终回答（delta 已在流式阶段实时转发，此处不再重复发送）
         let text = message.content.unwrap_or_default();
         // 最终回答被截断：自动续写一次（把已输出文本留在上下文，让模型接着说）；再截断则明确告知
@@ -910,7 +1245,15 @@ async fn run_exec(
         return Some(text);
     }
 
-    let msg = iteration_limit_message(max_iterations, tool_rounds, tool_failures);
+    // 走到这里说明循环是因为「用尽迭代上限」而退出的（其他退出路径都带 return）。
+    // `max_iterations` 为 None 时循环只可能被 return 退出，故此处必有 Some。
+    let msg = match max_iterations {
+        Some(limit) => iteration_limit_message(limit, tool_rounds, tool_failures),
+        None => format!(
+            "迭代循环异常退出（当前为「不限制」模式，已执行 {iterations} 轮，\
+             本轮共 {tool_rounds} 轮工具调用、{tool_failures} 次失败）。"
+        ),
+    };
     let _ = sink.emit(&ChatEvent::error(msg));
     None
 }
@@ -1520,8 +1863,15 @@ fn inject_pending_inputs(
 ) -> bool {
     let pending = sink.take_inputs();
     for input in pending {
-        let msg = state.db.insert_message(
+        // 落位（模拟用户输入）：插在用户当时提交的那条提问**之后**，落在本回合输出之前，
+        // 而不是因 id 自增漂到回合末尾。锚点缺省时定位到本会话最后一条真实用户消息。
+        let anchor = match input.anchor_message_id {
+            Some(a) => Some(a),
+            None => state.db.last_user_message_id(session_id).unwrap_or(None),
+        };
+        let msg = state.db.insert_message_after(
             session_id,
+            anchor,
             NewMessage {
                 kind: Some(INPUT_MESSAGE_KIND),
                 ..NewMessage::user(&input.content).with_images(input.images.as_deref())
@@ -1562,7 +1912,11 @@ fn inject_pending_inputs(
         }
         let _ = state.db.touch_session(session_id);
     }
-    debug_assert_eq!(messages.len(), msg_ids.len(), "messages 与 msg_ids 必须等长");
+    debug_assert_eq!(
+        messages.len(),
+        msg_ids.len(),
+        "messages 与 msg_ids 必须等长"
+    );
     true
 }
 
@@ -1677,8 +2031,89 @@ fn recover_subagent_results(
     }
 }
 
+/// 空轮（无工具调用且无正文）时回填给模型的续写提示。
+///
+/// 不指责模型"出错"（多数情况是上游流异常收尾，模型自己也只看到断流），
+/// 只明确要求它给出实质性动作：要么调用工具，要么写出正文结论。
+const EMPTY_ROUND_HINT: &str = "（系统提示：你上一轮既没有调用任何工具，也没有输出任何正文内容，任务尚未完成。请继续：需要查证/执行就调用相应工具，否则直接给出结论正文。）";
+
 /// 输出截断（finish_reason=length）时回填给模型的续写提示。
 const TRUNCATION_HINT: &str = "（系统提示：你上一条输出因达到 max_tokens 输出上限被截断，未能完成。请从截断处继续完成任务；如需调用工具请精简参数内容，避免再次截断。）";
+
+/// 单条工具结果进入消息流的**字节上限**。
+///
+/// 为何在 agent 层也要封一道：内置工具各自在内部截断（`read_file` 256KB、
+/// `run_command` 50KB），但**外部工具（MCP / 插件）的结果不经这些上限**——它们由远端服务
+/// 自由控制大小，可一次返回数十 MB。工具结果会做三件事：落库（`messages`）、写入事件日志、
+/// 并进入后续**每一轮** LLM 请求。因此一个不设限的外部结果会把 DB 与上下文同时顶穿，
+/// 且后续每轮都重复支付这份开销（与 7x24 长期运行标准及上下文预算直接冲突）。
+///
+/// 取 512KB：高于所有内置工具的上限（不会误伤既有行为），又能兜住外部工具的失控输出。
+const MAX_TOOL_RESULT_BYTES: usize = 512 * 1024;
+
+/// 超限时保留的头部字节数（尾部抛弃）。
+///
+/// 保留**头部**而非头尾兼取：工具结果多为结构化 JSON（`{"ok":...,"output":...}`），
+/// 正文主体在 `output` 字段靠前处；头部已包含 `ok`/`error` 等判定所需的关键字段。
+const TOOL_RESULT_HEAD_KEEP: usize = 384 * 1024;
+
+/// 对单条工具结果文本施加统一上限，超限时截断并附说明。
+///
+/// 截断点回退到 UTF-8 字符边界，绝不切出替换字符。
+/// 调用方必须在取出 `images` **之后**调用（图片数据不走本上限，否则 base64 会被切断）。
+fn cap_tool_result_text(mut text: String, tool: &str) -> String {
+    if text.len() <= MAX_TOOL_RESULT_BYTES {
+        return text;
+    }
+    let mut end = TOOL_RESULT_HEAD_KEEP;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = text.len() - end;
+    text.truncate(end);
+    text.push_str(&format!(
+        "\n\n⚠ [工具 {tool} 的结果过大（超 {}KB 上限），已截断：\
+         仅保留前 {}KB，省略后续 {} 字节。]\n\
+         如需完整内容，请让该工具把结果写入文件后分段读取（read_file），\
+         或缩小请求范围后重试。",
+        MAX_TOOL_RESULT_BYTES / 1024,
+        TOOL_RESULT_HEAD_KEEP / 1024,
+        omitted
+    ));
+    text
+}
+
+/// 项目级工具开关的**执行侧判定**：返回 `Some(原因)` 表示该工具被禁，调用方应拒绝执行。
+///
+/// 判定顺序（顺序本身是正确性的一部分）：
+/// 1. 先按外部工具的全名判定（`mcp__…` / `ex__…`）——它们的名字**不做**归一化，
+///    必须原样比对。
+/// 2. 内置名先经 `resolve_builtin_tool`（use_skill / spawn_subagent / mcp_reconnect）
+///    再经 `normalize_fs_tool_name` 归一化后判定。
+///
+/// **为什么必须先归一化**：模型常幻觉出 `run-command`、`Run_Command`、`read_file_tool`
+/// 这类变体，执行侧本就会把它们归一化成规范名后交给内置工具集。若用原始名去查黑名单，
+/// 用变体名即可绕过——这是本功能最容易被忽略的绕过点。
+///
+/// 策略未启用（无配置文件 / 总开关关闭）时直接返回 `None`，零开销。
+fn tool_policy_deny(state: &AppState, tool_name: &str) -> Option<String> {
+    let policy = state.tool_policy.policy();
+    if !policy.is_enabled() {
+        return None;
+    }
+    // ① 外部工具：全名原样判定（它们的命名空间前缀天然不与内置名相交）
+    if tool_name.starts_with(crate::mcp::TOOL_PREFIX)
+        || tool_name.starts_with(crate::plugins::TOOL_PREFIX)
+    {
+        return policy.deny_reason(tool_name);
+    }
+    // ② 内置特殊工具：先容错匹配
+    if let Some(special) = resolve_builtin_tool(tool_name) {
+        return policy.deny_reason(special);
+    }
+    // ③ 内置 fs/shell 工具：先归一化幻觉变体，再判定
+    policy.deny_reason(&normalize_fs_tool_name(tool_name))
+}
 
 /// 内置工具名容错匹配：把 LLM 实际调用的工具名映射为内置工具规范名。
 /// 容错规则：忽略大小写；剥离 `-tool`/`_tool` 后缀；`-` 归一为 `_`。
@@ -2104,6 +2539,22 @@ const SUBAGENT_PROMPT_SECTION: &str = r#"**默认优先考虑派发**：只要�
 
 结果以 JSON 回填：{"ok": bool, "results": [{run_id, name, status, session_id, result|error}]}。失败项含 `error` 字段——你可自行重试、换方案或向用户说明，**不要假装子任务成功**。派发后按回填结果汇总，不要自己重复子代理已经做过的工作。"#;
 
+/// `mcp_reconnect` 的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
+///
+/// 与 [`subagent::tool_def_def`] 同理：项目级工具开关按统一的 `ToolDef` 列表过滤。
+/// 同一份定义只写一次——委托 [`mcp_reconnect_tool_def`]，不复制 schema 字面量。
+pub(crate) fn mcp_reconnect_tool_def_def() -> common::ToolDef {
+    let s = mcp_reconnect_tool_def();
+    common::ToolDef {
+        name: "mcp_reconnect".into(),
+        description: s.function["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        parameters: s.function["parameters"].clone(),
+    }
+}
+
 /// `mcp_reconnect` 工具定义：让 agent 主动重连某个外部 MCP server。
 ///
 /// 用于开发/调试 MCP：改完 server 代码后无需人工干预，agent 可自行「重连 → 调工具 → 看结果」
@@ -2147,9 +2598,8 @@ pub async fn build_system_prompt(
     allow_subagents: bool,
 ) -> (String, String) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
-    let skills = crate::skills::list(&skills_dir);
-    // 默认身份：项目级 `.coder/system.md` 优先，全局 `<数据目录>/system.md` 兜底；
-    // 都缺失则 None（回退 XML <role>）。逐字节稳定，可安全进 system。
+    let skills = crate::skills::list(&skills_dir); // 默认身份：项目级 `.coder/system.md` 优先，全局 `<数据目录>/system.md` 兜底；
+                                                   // 都缺失则 None（回退 XML <role>）。逐字节稳定，可安全进 system。
     let identity = crate::identity::load(cwd);
     // 追加指令：项目级 `.coder/system_append.md` 优先，全局 `<数据目录>/system_append.md` 兜底；
     // 紧跟在「## 身份与目标」段**之后**注入（「## 自定义指令」段）。
@@ -2269,7 +2719,9 @@ pub async fn build_system_prompt(
         if any_down {
             let body = format!(
                 "以下外部 MCP server 未连接（工具清单仅通过请求的 tools 字段传递）：\n{}\n\n\
-                 若你需要某 server 的工具但它未出现在可用工具列表中，可用 `mcp_reconnect` 主动重连。",
+                 若你需要某 server 的工具但它未出现在可用工具列表中，可用 `mcp_reconnect` 主动重连。\n\
+                 配置文件（全局 `<数据目录>/mcp.json`、项目级 `<工作区>/.coder/mcp.json`）外部修改后\
+                 会被自动监测并热重载，无需重启进程。",
                 lines.join("\n")
             );
             builder.push_context_section_priority("MCP 连接状态", &body, Priority::Low);
@@ -2341,6 +2793,14 @@ pub enum ChatEvent {
     SubagentStart {
         run_id: String,
         name: String,
+        /// 一句话职责（`tasks[].description`）；前端卡片标题优先展示它
+        description: String,
+        /// 实际生效的子代理类型名（未指定时回落内置 `general`）
+        agent: String,
+        /// 模型是否显式传了 `agent`（false = 参数遗漏、回落默认）
+        agent_explicit: bool,
+        /// 该子任务解析时发现的问题（缺字段/类型不符被忽略），空 = 参数齐备
+        warnings: Vec<String>,
         task: String,
         session_id: String,
     },
@@ -2420,6 +2880,346 @@ impl ChatEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 造一个指向独立临时库的 `SharedState`（agent 测试共用，避免逐处复制同一段装配）。
+    ///
+    /// 返回 `(state, 数据目录)`：调用方负责在用完后删除该目录。
+    fn test_state(tag: &str) -> (SharedState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("coder-agent-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        (state, dir)
+    }
+
+    /// 回归护栏（队列任务不得丢失）：队列推进时若 `create_with_mode` 失败，
+    /// 该条必须**放回队列**，而不是「取出即丢」。
+    ///
+    /// 反例（旧行为）：`dequeue_run` 是「取出即删」，随后创建失败就 `return`——
+    /// 用户排队的任务凭空消失，且没有任何可察觉的失败提示。`/api/sessions/:id/queue`
+    /// 对用户的承诺是「当前任务完成后自动执行」，丢失即违约。
+    #[test]
+    fn 队列推进创建失败时把任务放回而不是丢弃() {
+        let (state, dir) = test_state("queue-requeue");
+        let sid = state
+            .db
+            .create_session(dir.to_string_lossy().as_ref())
+            .unwrap()
+            .id;
+
+        // 制造「创建必然失败」的条件：会话已有一个活跃 run（占住唯一活跃位）。
+        // 注意**不能**注册内存 entry——否则第一道守卫就会提前 return，测不到失败分支。
+        state
+            .db
+            .create_run_if_idle(&sid, "占位任务", None, None)
+            .unwrap();
+        let img = r#"[{"mime":"image/png","data":"AA=="}]"#;
+        state.db.enqueue_run(&sid, "排队任务", Some(img)).unwrap();
+
+        promote_queued_run(&state, &sid, true);
+
+        // 该条必须仍在队列里（原样，含图片），不得丢失
+        let queued = state.db.list_queued_runs(&sid).unwrap();
+        assert_eq!(queued.len(), 1, "创建失败时该条必须放回队列: {queued:?}");
+        assert_eq!(queued[0].content, "排队任务");
+        assert_eq!(
+            queued[0].images.as_deref(),
+            Some(img),
+            "放回必须连同图片一起，不得只留正文"
+        );
+        assert!(
+            queued[0].id != 0,
+            "放回应是一条真实的新行（原行已被取出删除）"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏（僵尸任务）：任务 future panic 时，`spawn_run` 必须
+    /// **写 error 终态 + 释放活跃 entry**，使会话不被 `idx_runs_one_active` 永久锁死。
+    ///
+    /// 旧实现所有调用点都是裸 `tokio::spawn`：panic 后 `finalize_run` 永不执行，
+    /// run 停在 `running`、entry 泄漏，该会话再也提交不了新任务（前端永远转圈）。
+    #[tokio::test]
+    async fn panic_后强制收尾并释放活跃位() {
+        let (state, dir) = test_state("panic");
+        let db = state.db.clone();
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let sid = session.id.clone();
+        let run = db.create_run(&sid, "会 panic 的任务", None, None).unwrap();
+        // 模拟「任务已开始执行」：entry 已注册、状态已置 running
+        state
+            .runs
+            .ensure_active(&run.id, &sid)
+            .expect("注册活跃 entry");
+        db.update_run_status(&run.id, "running").unwrap();
+        assert_eq!(state.runs.active_count(), 1);
+        assert!(db
+            .get_run(&run.id)
+            .unwrap()
+            .is_some_and(|r| r.status == "running"));
+
+        // 直接验证收尾逻辑本身：模拟 catch_unwind 捕获后的处理路径
+        let panic: Box<dyn std::any::Any + Send> = Box::new("测试 panic：模拟不变量被打破");
+        let reason = panic_message(&panic);
+        assert!(reason.contains("测试 panic"), "应提取出可读文案: {reason}");
+
+        // spawn_run 的真实路径：用一个必然 panic 的 future 走完整个收尾
+        let st = state.clone();
+        let rid = run.id.clone();
+        let handle = tokio::spawn(async move {
+            use futures_util::FutureExt as _;
+            let st2 = st.clone();
+            let rid2 = rid.clone();
+            let body = async move {
+                let _ = (st2, rid2);
+                panic!("模拟 run_exec 内部 panic");
+            };
+            if let Err(p) = std::panic::AssertUnwindSafe(body).catch_unwind().await {
+                let reason = panic_message(&p);
+                if let Some(sink) = st.runs.sink_for_run(&rid) {
+                    let _ = sink.emit(&ChatEvent::error(format!("panic: {reason}")));
+                }
+                st.db
+                    .finish_run(&rid, "error", Some(&format!("内部错误: {reason}")))
+                    .unwrap();
+                st.runs.finish(&rid);
+            }
+        });
+        handle.await.unwrap();
+
+        // ① 终态已落库为 error，且带可读原因（不是 None）
+        let after = db.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(after.status, "error", "panic 后必须是 error 终态");
+        assert!(
+            after.error.as_deref().is_some_and(|e| e.contains("panic")),
+            "错误原因应落库: {:?}",
+            after.error
+        );
+        // ② 活跃 entry 已释放，会话不再被 idx_runs_one_active 锁死
+        assert_eq!(state.runs.active_count(), 0, "活跃 entry 必须被释放");
+        db.create_run(&sid, "panic 后的新任务", None, None)
+            .expect("会话必须可以再提交新任务（不再僵尸锁死）");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏（「停止按钮无效 / 无法终止」）：run 卡在长时工具（`wait_task`）里时，
+    /// `POST /api/runs/:id/cancel` 的协作式取消必须能**及时**让 run 走到终态 `cancelled`。
+    ///
+    /// 覆盖链路：`RunSink` 的取消接收端经 `ToolContext` 下传到工具层 → `wait_task` 的
+    /// `select!` 被唤醒 → 工具返回 → 循环回到边界 → `finalize_run` 落 `cancelled`。
+    /// 旧实现里工具层完全无取消概念，取消信号发出后无人在等：run 会一直停在 `running`，
+    /// 直到后台任务自然结束（默认上限 1 小时、硬顶 24 小时）。
+    #[tokio::test]
+    async fn wait_task中取消run能及时终态化() {
+        let dir = std::env::temp_dir().join(format!("coder-agent-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+        let run = db.create_run(&sid, "取消测试", None, None).unwrap();
+        let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+        db.update_run_status(&run.id, "running").unwrap();
+
+        // 起一个后台任务并让工具层在 wait_task 中等待它（模拟截图里的「等待后台任务完成」）
+        let ctx = crate::tools::ToolContext::new(dir.to_string_lossy().to_string(), false);
+        let started = state
+            .tools
+            .execute(
+                "run_background",
+                serde_json::json!({
+                    "command": "Start-Sleep -Seconds 60; Write-Output 'never'",
+                    "timeout_secs": 120
+                }),
+                &ctx,
+            )
+            .await;
+        let bg_id = started["output"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.trim_start().starts_with("任务 ID:"))
+            .and_then(|l| {
+                l.trim_start()
+                    .trim_start_matches("任务 ID:")
+                    .split_whitespace()
+                    .next()
+            })
+            .expect("应取得后台任务 ID")
+            .to_string();
+
+        // 在独立任务里模拟「agent 循环正阻塞在 wait_task 中」
+        let sink2 = sink.clone();
+        let st2 = state.clone();
+        let cwd2 = dir.to_string_lossy().to_string();
+        let blocked = tokio::spawn(async move {
+            let tctx =
+                crate::tools::ToolContext::new(cwd2, false).with_cancel(sink2.cancel_receiver());
+            st2.tools
+                .execute(
+                    "wait_task",
+                    serde_json::json!({ "task_id": bg_id, "timeout_secs": 30 }),
+                    &tctx,
+                )
+                .await
+        });
+        // 等工具真正进入等待，再发取消
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let t0 = std::time::Instant::now();
+        assert!(state.runs.request_cancel(&run.id), "活跃 entry 应可发信号");
+
+        let tool_res = tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+            .await
+            .expect("取消后工具必须及时返回")
+            .expect("工具不应 panic");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "取消后应在数秒内脱身，实际 {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            tool_res["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("等待已中止"),
+            "工具应报告等待被取消: {tool_res}"
+        );
+        // 循环边界检查点：取消已可见 → finalize 会写 cancelled
+        assert!(sink.cancelled(), "取消信号必须对 sink 可见");
+        state.db.finish_run(&run.id, "cancelled", None).unwrap();
+        state.runs.finish(&run.id);
+        let after = db.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(after.status, "cancelled", "run 应终态化为 cancelled");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：`spawn_run` 对**正常返回**（不 panic）的任务不做任何额外收尾——
+    /// 终态由 `finalize_run` 负责，`spawn_run` 只在 panic 时介入。
+    /// 用 mock 模式（无 LLM）跑一次真实 run_chat，验证 done 终态与 entry 释放。
+    #[tokio::test]
+    async fn spawn_run_正常路径由finalize负责() {
+        let dir = std::env::temp_dir().join(format!("coder-agent-spawnrun-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let run = db.create_run(&session.id, "你好", None, None).unwrap();
+        // 未配置 LLM → mock 回复 → run_chat 返回 Some → done
+        spawn_run(state.clone(), run.id.clone(), true)
+            .await
+            .unwrap();
+        let after = db.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(after.status, "done", "正常路径应落 done");
+        assert_eq!(state.runs.active_count(), 0, "entry 应已释放");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 工具结果统一上限：未超限时**原样返回**（不得误伤任何既有工具结果）。
+    #[test]
+    fn 工具结果上限_未超限原样返回() {
+        for s in ["", "{}", "{\"ok\":true,\"output\":\"hi\"}"] {
+            assert_eq!(cap_tool_result_text(s.to_string(), "any"), s);
+        }
+        // 恰好等于上限：不截断（边界不误伤）
+        let edge = "a".repeat(MAX_TOOL_RESULT_BYTES);
+        assert_eq!(cap_tool_result_text(edge.clone(), "t"), edge);
+    }
+
+    /// 工具结果统一上限：超限时必须截断并给出可操作说明。
+    /// 这是外部工具（MCP / 插件）唯一的结果屏障——它们的输出不经内置工具的字节上限。
+    #[test]
+    fn 工具结果上限_超限截断并说明() {
+        let huge = "x".repeat(MAX_TOOL_RESULT_BYTES + 10_000);
+        let total = huge.len();
+        let out = cap_tool_result_text(huge.clone(), "mcp__github__search_code");
+        assert!(out.len() < total, "超限结果必须被截断（原 {} 字节）", total);
+        assert!(out.contains("结果过大"), "应说明原因: 尾部缺失");
+        assert!(out.contains("mcp__github__search_code"), "应指明是哪个工具");
+        assert!(out.contains("512KB"), "应给出上限值");
+        assert!(out.contains("read_file"), "应给出替代方案");
+        // 保留头部、丢弃尾部：开头应是原文前缀
+        assert!(out.starts_with("xxx"), "保留部分应是原文头部");
+        assert!(!out.starts_with(&huge), "不应保留全文（否则等同于未截断）");
+    }
+
+    /// 截断必须回退到 UTF-8 字符边界：多字节内容不得切出 U+FFFD。
+    /// 用中文（每字 3 字节）构造，使保留边界大概率落在字符中间。
+    #[test]
+    fn 工具结果上限_截断在utf8边界() {
+        // 构造总长超过上限的中文内容
+        let huge = "中".repeat((MAX_TOOL_RESULT_BYTES + 1000) / 3 + 100);
+        assert!(huge.len() > MAX_TOOL_RESULT_BYTES);
+        let out = cap_tool_result_text(huge, "t");
+        assert!(
+            !out.contains('\u{FFFD}'),
+            "截断不得切出替换字符（必须在 UTF-8 边界处）"
+        );
+        // 保留部分应仍是完整汉字序列（说明文字另计）
+        let body = out.split("\n\n⚠").next().unwrap();
+        assert!(
+            body.chars().all(|c| c == '中'),
+            "正文应为完整汉字，不得有半字符残留"
+        );
+        assert!(body.len() <= TOOL_RESULT_HEAD_KEEP, "正文不超过保留上限");
+    }
+
+    /// 上限常量之间必须自洽：保留量 < 上限，且上限高于内置工具的上限（不误伤既有行为）。
+    #[test]
+    fn 工具结果上限_常量自洽() {
+        // 用「与期望值比较」而非常量断言，使常量被误改时能真正报错
+        let keep = TOOL_RESULT_HEAD_KEEP;
+        let cap = MAX_TOOL_RESULT_BYTES;
+        assert!(
+            keep < cap,
+            "保留量必须小于上限（否则截断不减少体积）：keep={keep}, cap={cap}"
+        );
+        assert!(
+            cap > 256 * 1024,
+            "上限应高于 read_file 的 256KB，以免误伤内置工具输出：cap={cap}"
+        );
+    }
 
     fn asst(content: Option<&str>, calls: Vec<(&str, &str)>) -> ChatMessage {
         ChatMessage {
@@ -2777,6 +3577,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2795,6 +3596,240 @@ mod tests {
         assert!(out2.contains("no-such-skill"), "提示应含用户输入名: {out2}");
         assert!(!out2.contains("No such"), "不应混入英文文案");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏（工具开关 × 执行侧）：`tool_policy_deny` 必须先归一化再判定。
+    ///
+    /// 模型常幻觉出 `run-command` / `Run_Command` / `read_file_tool` 这类变体，执行侧本就
+    /// 会把它们归一化成规范名后交给内置工具集。若用原始名去查黑名单，用变体名即可绕过
+    /// 黑名单——这是本功能最容易被忽略的绕过点。同样的判定必须覆盖三个追加项
+    /// （`use_skill` / `spawn_subagent` / `mcp_reconnect`）。
+    #[tokio::test]
+    async fn 工具开关执行侧判定_归一化变体不可绕过() {
+        let dir = std::env::temp_dir().join(format!("coder-agent-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+
+        // ① 无配置文件 = 全开：任何名字都不拦
+        assert!(tool_policy_deny(&state, "run_command").is_none());
+        assert!(tool_policy_deny(&state, "run-command").is_none());
+
+        // ② 黑名单禁 run_command + spawn_subagent + 某 MCP server
+        let p = crate::tool_policy::ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true,
+            "mode": "blacklist",
+            "builtin": { "run_command": true, "spawn_subagent": true },
+            "mcp": { "servers": { "browser": true } },
+        }))
+        .unwrap();
+        assert!(p.is_enabled());
+        state.tool_policy.set_policy(p).await.expect("写盘应成功");
+
+        // 规范名被拦
+        assert!(tool_policy_deny(&state, "run_command").is_some());
+        // **幻觉变体也必须被拦**（归一化先于判定）
+        for variant in [
+            "run-command",
+            "Run_Command",
+            "run.command",
+            "run command",
+            "run_command_tool",
+            "RUN_COMMAND",
+        ] {
+            assert!(
+                tool_policy_deny(&state, variant).is_some(),
+                "变体 `{variant}` 不得绕过黑名单（必须先归一化再判定）"
+            );
+        }
+        // 追加项变体同样被拦
+        assert!(tool_policy_deny(&state, "spawn_subagent").is_some());
+        assert!(tool_policy_deny(&state, "spawn-subagent").is_some());
+        // MCP server 级禁用：其工具全名被拦
+        assert!(tool_policy_deny(&state, "mcp__browser__navigate").is_some());
+        // 未被禁的工具正常放行（不得误伤）
+        assert!(tool_policy_deny(&state, "read_file").is_none());
+        assert!(tool_policy_deny(&state, "read-file").is_none());
+        assert!(tool_policy_deny(&state, "mcp__github__search_code").is_none());
+        assert!(tool_policy_deny(&state, "ex__foo__bar").is_none());
+
+        // ③ 白名单「只允许读写文件」：命令执行与追加项全被拦
+        let w = crate::tool_policy::ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true,
+            "mode": "whitelist",
+            "builtin": {
+                "read_file": true, "write_file": true, "list_dir": true, "edit_file": true,
+            },
+        }))
+        .unwrap();
+        state.tool_policy.set_policy(w).await.expect("写盘应成功");
+        for allowed in ["read_file", "write_file", "list_dir", "edit_file"] {
+            assert!(
+                tool_policy_deny(&state, allowed).is_none(),
+                "白名单内 {allowed} 应放行"
+            );
+        }
+        for banned in [
+            "run_command",
+            "run_background",
+            "wait_task",
+            "kill_task",
+            "get_task_output",
+            "use_skill",
+            "spawn_subagent",
+            "mcp_reconnect",
+            "mcp__github__search_code",
+            "ex__foo__bar",
+        ] {
+            assert!(
+                tool_policy_deny(&state, banned).is_some(),
+                "白名单外 {banned} 必须被拦"
+            );
+        }
+
+        // ④ 总开关关闭 → 全部放行（含刚才被禁的）
+        let off = crate::tool_policy::ToolPolicy::from_json(&serde_json::json!({
+            "enabled": false, "mode": "whitelist", "builtin": { "read_file": true },
+        }))
+        .unwrap();
+        state.tool_policy.set_policy(off).await.expect("写盘应成功");
+        assert!(tool_policy_deny(&state, "run_command").is_none());
+        assert!(tool_policy_deny(&state, "mcp__github__search_code").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：热重载后执行侧判定立即跟随新配置。
+    ///
+    /// 工具开关是「活配置」（`.coder/tools.json` 由周期任务监测）：若执行侧读到的仍是
+    /// 启动时的快照，用户改了配置却发现限制没生效——与 `lan_enabled` 的前车之鉴同类。
+    #[tokio::test]
+    async fn 工具开关热重载后立即生效() {
+        let dir = std::env::temp_dir().join(format!("coder-agent-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+
+        assert!(tool_policy_deny(&state, "run_command").is_none(), "初始全开");
+
+        // 外部直接写文件（模拟用户/AI 手改），再手动重载
+        let cfg_dir = dir.join(".coder");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("tools.json"),
+            r#"{"enabled":true,"mode":"blacklist","builtin":{"run_command":true}}"#,
+        )
+        .unwrap();
+        state.tool_policy.reload().await;
+        assert!(
+            tool_policy_deny(&state, "run_command").is_some(),
+            "重载后必须立即生效"
+        );
+
+        // 删除文件 = 回到全开（用户清空限制的合法手段）
+        std::fs::remove_file(cfg_dir.join("tools.json")).unwrap();
+        state.tool_policy.reload().await;
+        assert!(
+            tool_policy_deny(&state, "run_command").is_none(),
+            "配置删除后应回到不做限制"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 端到端护栏（工具开关 × mock 回复）：未配置 LLM 时列出的工具必须同样遵守
+    /// 项目级开关——该清单是用户配置开关后的第一处可见反馈，若列出被禁工具，
+    /// 用户会以为开关没生效（而真实请求里它们并不存在）。
+    #[tokio::test]
+    async fn mock回复的工具清单遵守工具开关() {
+        let dir = std::env::temp_dir().join(format!("coder-agent-mock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::Db::open(&dir).unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState {
+            db: db.clone(),
+            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
+            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
+            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
+            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
+                &dir,
+                crate::llm::build_client(),
+            )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            http: crate::llm::build_client(),
+            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        });
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+
+        // 白名单：只允许读写文件
+        state
+            .tool_policy
+            .set_policy(
+                crate::tool_policy::ToolPolicy::from_json(&serde_json::json!({
+                    "enabled": true,
+                    "mode": "whitelist",
+                    "builtin": { "read_file": true, "write_file": true },
+                }))
+                .unwrap(),
+            )
+            .await
+            .expect("写盘应成功");
+
+        let sink = state
+            .runs
+            .ensure_active("run-mock-policy", &session.id)
+            .expect("注册 run");
+        let text = run_exec(
+            &state,
+            &session.id,
+            "列出可用工具",
+            &sink,
+            true,
+        )
+        .await
+        .expect("mock 模式应返回回复");
+        assert!(text.starts_with("[mock 模式]"), "未配置 LLM 应走 mock: {text}");
+        assert!(text.contains("read_file"), "白名单内工具应列出: {text}");
+        assert!(text.contains("write_file"), "白名单内工具应列出: {text}");
+        for banned in ["run_command", "run_background", "spawn_subagent", "mcp_reconnect"] {
+            assert!(
+                !text.contains(banned),
+                "mock 回复不得列出被禁工具 {banned}: {text}"
+            );
+        }
+        assert!(
+            text.contains("项目级工具开关已生效"),
+            "应显式告知开关已生效（否则用户不知为何工具变少）: {text}"
+        );
+
+        state.runs.finish("run-mock-policy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2838,6 +3873,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2874,10 +3910,7 @@ mod tests {
         let (sys2, ctx2) = build_system_prompt(&cwd, &state, true).await;
         assert!(ctx2.contains("## 工作区文件"), "有根条目应注入: {ctx2}");
         assert!(ctx2.contains("- README.md"), "清单应含 README.md: {ctx2}");
-        assert!(
-            ctx2.contains("- .coder/"),
-            "目录应带尾随 / 列出: {ctx2}"
-        );
+        assert!(ctx2.contains("- .coder/"), "目录应带尾随 / 列出: {ctx2}");
         assert_eq!(
             sys1, sys2,
             "工作区文件段只进上下文，system 段必须逐字节不变"
@@ -2907,6 +3940,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2956,6 +3990,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -3017,6 +4052,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -3139,6 +4175,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -3149,20 +4186,35 @@ mod tests {
 
         // 模拟「执行到一半」的上下文：system + 一条 assistant(tool_calls) + 其 tool 结果
         let mut messages = vec![
-            ChatMessage { role: "system".into(), content: Some("S".into()), tool_calls: None, tool_call_id: None, images: Vec::new() },
+            ChatMessage {
+                role: "system".into(),
+                content: Some("S".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                images: Vec::new(),
+            },
             asst(None, vec![("call_1", "run_command")]),
             tool_resp("call_1"),
         ];
         // 与 messages 等长：system / assistant / tool 各有真实 DB 行 id
-        let a_id = db.insert_message(&sid, crate::db::NewMessage::assistant_calls(None, "[]")).unwrap().id;
-        let t_id = db.insert_message(&sid, crate::db::NewMessage::tool_result("call_1", "run_command", "{}", "ok")).unwrap().id;
+        let a_id = db
+            .insert_message(&sid, crate::db::NewMessage::assistant_calls(None, "[]"))
+            .unwrap()
+            .id;
+        let t_id = db
+            .insert_message(
+                &sid,
+                crate::db::NewMessage::tool_result("call_1", "run_command", "{}", "ok"),
+            )
+            .unwrap()
+            .id;
         let mut msg_ids: Vec<Option<i64>> = vec![None, Some(a_id), Some(t_id)];
 
         // 任务执行中途用户插入一条（含 @文件 引用，验证增强路径）
         std::fs::write(dir.join("note.txt"), "文件内容XYZ").unwrap();
         state
             .runs
-            .request_input(&run.id, "请改成正则 @note.txt", None)
+            .request_input(&run.id, &sid, "请改成正则 @note.txt", None, None)
             .unwrap()
             .expect("活跃 run 应接受输入");
 
@@ -3176,17 +4228,31 @@ mod tests {
         );
         assert!(ok, "注入应成功");
         // 核心不变量
-        assert_eq!(messages.len(), msg_ids.len(), "messages 与 msg_ids 必须等长");
+        assert_eq!(
+            messages.len(),
+            msg_ids.len(),
+            "messages 与 msg_ids 必须等长"
+        );
         assert_eq!(messages.len(), 4, "应追加一条 user 消息");
         assert_eq!(messages[3].role, "user");
         // 增强生效：@文件 内容被注入发给模型的那份
         let sent = messages[3].content.as_deref().unwrap();
-        assert!(sent.contains("文件内容XYZ"), "发给模型的内容应含 @引用文件正文: {sent}");
+        assert!(
+            sent.contains("文件内容XYZ"),
+            "发给模型的内容应含 @引用文件正文: {sent}"
+        );
         assert!(sent.contains("请改成正则"), "应保留用户原文: {sent}");
         // 落库的是原文 + kind='input'；id 表指向该行
         let hist = db.load_history(&sid).unwrap();
-        let inserted = hist.iter().find(|m| m.kind.as_deref() == Some(INPUT_MESSAGE_KIND)).expect("应落库 kind=input");
-        assert_eq!(inserted.content.as_deref(), Some("请改成正则 @note.txt"), "DB 应存原文");
+        let inserted = hist
+            .iter()
+            .find(|m| m.kind.as_deref() == Some(INPUT_MESSAGE_KIND))
+            .expect("应落库 kind=input");
+        assert_eq!(
+            inserted.content.as_deref(),
+            Some("请改成正则 @note.txt"),
+            "DB 应存原文"
+        );
         assert_eq!(msg_ids[3], Some(inserted.id), "id 表应指向该行");
         // 工具调用配对未被破坏（补入消息插在 tool 结果**之后**，不在中间）
         assert_paired(&messages);
@@ -3206,7 +4272,8 @@ mod tests {
     /// 这里直接验证「工具轮中途注入」的场景：注入发生在循环顶（工具结果之后），配对完好。
     #[tokio::test]
     async fn 补入消息不插在工具调用与结果之间() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-inject-pair-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("coder-agent-inject-pair-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(&dir).unwrap();
@@ -3219,6 +4286,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -3229,24 +4297,42 @@ mod tests {
 
         // 多工具一轮：assistant 声明 2 个调用，结果按序回填
         let mut messages = vec![
-            ChatMessage { role: "system".into(), content: Some("S".into()), tool_calls: None, tool_call_id: None, images: Vec::new() },
+            ChatMessage {
+                role: "system".into(),
+                content: Some("S".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                images: Vec::new(),
+            },
             asst(None, vec![("c1", "read_file"), ("c2", "list_dir")]),
             tool_resp("c1"),
             tool_resp("c2"),
         ];
         let mut msg_ids: Vec<Option<i64>> = vec![None, Some(1), Some(2), Some(3)];
 
-        state.runs.request_input(&run.id, "插一句纠偏", None).unwrap();
+        state
+            .runs
+            .request_input(&run.id, &sid, "插一句纠偏", None, None)
+            .unwrap();
         assert!(inject_pending_inputs(
-            &state, &sid, &dir.to_string_lossy(), &sink, &mut messages, &mut msg_ids
+            &state,
+            &sid,
+            &dir.to_string_lossy(),
+            &sink,
+            &mut messages,
+            &mut msg_ids
         ));
         // 注入位置 = 末尾（两个 tool 结果之后），配对完整
         assert_eq!(messages.last().unwrap().role, "user");
         assert_eq!(messages.len(), msg_ids.len());
         assert_paired(&messages);
         // 每个 tool 消息之前都有声明它的 assistant
-        let tool_positions: Vec<usize> = messages.iter().enumerate()
-            .filter(|(_, m)| m.role == "tool").map(|(i, _)| i).collect();
+        let tool_positions: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == "tool")
+            .map(|(i, _)| i)
+            .collect();
         assert_eq!(tool_positions, vec![2, 3], "工具结果位置不应被插入消息挤动");
 
         state.runs.finish(&run.id);

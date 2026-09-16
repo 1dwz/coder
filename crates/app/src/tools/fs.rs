@@ -24,7 +24,11 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "write_file".into(),
-            description: "写入文本文件（自动创建父目录，覆盖已有内容）".into(),
+            description: format!(
+                "写入文本文件（自动创建父目录，覆盖已有内容）。内容上限 {}MB——超限会被拒绝，\
+                 需要更大输出时请分段落盘（先 write_file 再 edit_file 追加）或交给 run_command 生成。",
+                MAX_WRITE_BYTES / (1024 * 1024)
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -196,6 +200,15 @@ pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteRe
     }
 }
 
+/// `write_file` 单次写入的**内容上限**（字节）。
+///
+/// 为何必须有：写入内容会经工具结果回填并落库（`messages`），再进入后续每轮 LLM 请求。
+/// 这是唯一无上限的写入入口——一次写入几十 MB 会同时把 DB 与上下文顶穿（与只读侧的
+/// `MAX_READ_BYTES` / 命令输出的 50KB 同属一类防护）。真正需要写入大文件时，
+/// 用小段 `write_file` + `edit_file` 续写，或交给 `run_command` 脚本生成。
+/// 取 2MB：足够容纳绝大多数源码文件与中等配置，却远低于会危害 DB/上下文的量级。
+const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
+
 pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
     let (Some(path), Some(content)) = (
         args.get("path").and_then(|v| v.as_str()),
@@ -203,6 +216,18 @@ pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse
     ) else {
         return ExecuteResponse::err("缺少 path 或 content 参数");
     };
+    // 上限校验在写盘前：拒绝时磁盘零改动，模型能直接看到原因并改用分段写入。
+    if content.len() > MAX_WRITE_BYTES {
+        return ExecuteResponse::err(format!(
+            "内容过长（{} 字节，上限 {} 字节即 {}MB），已拒绝写入: {}\n\
+             请改用分段写入：先 write_file 写入首段，再用 edit_file 追加后续内容；\
+             或交给 run_command 用脚本生成大文件。",
+            content.len(),
+            MAX_WRITE_BYTES,
+            MAX_WRITE_BYTES / (1024 * 1024),
+            path
+        ));
+    }
     let full = resolve_path(cwd, path);
     if let Some(parent) = full.parent() {
         if let Err(e) = tokio::fs::create_dir_all(parent).await {
@@ -522,6 +547,127 @@ mod tests {
             r.error.as_deref().unwrap_or("").contains("二进制"),
             "错误信息应说明是二进制文件: {:?}",
             r.error
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：`write_file` 内容超上限必须**拒绝且不落盘**——
+    /// 这是唯一无上限的写入入口，内容会经工具结果落库并进入后续每轮请求。
+    /// 旧实现无上限：一次写入几十 MB 会同时顶穿 DB 与上下文。
+    #[tokio::test]
+    async fn write_file_超上限被拒绝且不落盘() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-wcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 超限：构造 MAX_WRITE_BYTES + 1 的内容
+        let huge = "x".repeat(MAX_WRITE_BYTES + 1);
+        let r = write_file(&dir, &json!({"path": "huge.txt", "content": huge})).await;
+        assert!(!r.ok, "超上限写入必须失败");
+        let e = r.error.unwrap();
+        assert!(e.contains("内容过长"), "应说明原因: {e}");
+        assert!(e.contains("分段"), "应给出分段写入的替代方案: {e}");
+        assert!(
+            !dir.join("huge.txt").exists(),
+            "被拒绝时不得在磁盘上留下任何文件"
+        );
+
+        // 恰好等于上限：应允许（边界不误伤）
+        let edge = "y".repeat(MAX_WRITE_BYTES);
+        let ok = write_file(&dir, &json!({"path": "edge.txt", "content": edge})).await;
+        assert!(ok.ok, "恰好等于上限应允许写入: {:?}", ok.error);
+        assert_eq!(
+            std::fs::metadata(dir.join("edge.txt")).unwrap().len() as usize,
+            MAX_WRITE_BYTES
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `resolve_path` 的兜底分支：`has_root()` 为真但 cwd 首分量不是盘符前缀时，
+    /// 应原样返回该路径而不是拼接到 cwd（否则 Unix 风格根路径会被错误拼成 `<cwd>/<path>`）。
+    #[test]
+    fn resolve_path_无盘符前缀时原样返回() {
+        // 相对形式的 cwd（不含 Windows 盘符前缀）→ 走 `_ =>` 兜底
+        let base = Path::new("relative/base");
+        let got = resolve_path(base, "/etc/hosts");
+        assert_eq!(
+            got,
+            PathBuf::from("/etc/hosts"),
+            "cwd 无盘符前缀时，根相路径应原样返回"
+        );
+        // 对比：有盘符的 cwd 会挂到该盘符（已有 resolve_path_rules 覆盖）
+        assert_eq!(
+            resolve_path(Path::new("D:/tmp/base"), "/etc/hosts"),
+            PathBuf::from("D:/etc/hosts")
+        );
+    }
+
+    /// `write_file` 缺少 path/content 参数时必须报错，不得 panic。
+    #[tokio::test]
+    async fn write_file_缺参数报错() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-wmiss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!write_file(&dir, &json!({"path": "a.txt"})).await.ok);
+        assert!(!write_file(&dir, &json!({"content": "x"})).await.ok);
+        assert!(!write_file(&dir, &json!({})).await.ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `list_dir` 对不存在的目录必须给出可读错误，不得 panic。
+    #[tokio::test]
+    async fn list_dir_不存在目录给出错误() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-ls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = list_dir(&dir, &json!({"path": "no-such-subdir"})).await;
+        assert!(!r.ok, "不存在的目录应报错");
+        assert!(r.error.as_deref().unwrap_or("").contains("列目录失败"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `read_file` 缺少 path 参数、以及读取不存在的文件，都必须返回可读错误。
+    #[tokio::test]
+    async fn read_file_缺参数与不存在() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-rmiss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolContext::new(&dir, false);
+
+        let noarg = read_file(&ctx, &json!({})).await;
+        assert!(!noarg.ok);
+        assert!(noarg.error.as_deref().unwrap_or("").contains("缺少 path"));
+
+        let missing = read_file(&ctx, &json!({"path": "nope.txt"})).await;
+        assert!(!missing.ok);
+        assert!(missing.error.as_deref().unwrap_or("").contains("读取失败"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `list_dir` 输出按名称升序排列（顺序稳定，便于模型定位与 diff）。
+    #[tokio::test]
+    async fn list_dir_按名称排序() {
+        let dir = std::env::temp_dir().join(format!("coder-tools-fs-sort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["zeta.txt", "alpha.txt", "mid.txt"] {
+            std::fs::write(dir.join(n), "x").unwrap();
+        }
+        let r = list_dir(&dir, &json!({})).await;
+        assert!(r.ok);
+        let names: Vec<String> = r
+            .output
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["alpha.txt", "mid.txt", "zeta.txt"],
+            "应按名称升序"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
