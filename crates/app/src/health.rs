@@ -38,12 +38,14 @@ fn uptime_secs() -> u64 {
     now.saturating_sub(start)
 }
 
-/// 当前进程常驻内存（RSS，字节）。取不到时返回 0（不影响健康判定）。
+/// 当前进程常驻内存（RSS，字节）；**取不到时返回 None**（序列化为 `null`）。
 ///
-/// Windows 下用 `GetProcessMemoryInfo`（`windows-sys` 已在依赖里）；其他平台返回 0。
+/// Windows 下用 `GetProcessMemoryInfo`；其他平台或调用失败返回 None。
+/// 不用 0 表示「取不到」：0 会被读成「内存占用为 0（很健康）」，
+/// 与「不可测」混淆会掩盖真实内存问题（与 `integrity_ok` 的「未知≠坏」同一口径）。
 /// 这是判断「长期运行内存是否无界增长」最直接的单个指标。
 #[cfg(windows)]
-fn rss_bytes() -> u64 {
+fn rss_bytes() -> Option<u64> {
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -52,16 +54,16 @@ fn rss_bytes() -> u64 {
         let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         if GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0 {
-            counters.WorkingSetSize as u64
+            Some(counters.WorkingSetSize as u64)
         } else {
-            0
+            None
         }
     }
 }
 
 #[cfg(not(windows))]
-fn rss_bytes() -> u64 {
-    0
+fn rss_bytes() -> Option<u64> {
+    None
 }
 
 /// 健康自省快照（JSON）。`/api/health` 直接返回。
@@ -138,6 +140,7 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         },
         "autopilot": {
             // 终态任务行数：超过保留上限（100）说明周期回收未生效，磁盘会无界增长。
+            // 查询失败序列化为 null（「读不到」≠「0 条」，不得把故障伪装成健康值）。
             "terminal_tasks": crate::autopilot::terminal_task_count(&state.db),
         },
         "mcp": {

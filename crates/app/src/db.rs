@@ -65,6 +65,12 @@ pub const CONTEXT_MESSAGE_KIND: &str = "context";
 /// 与普通 user 消息的唯一区别就是这个标记，模型侧完全按普通 user 消息处理。
 pub const INPUT_MESSAGE_KIND: &str = "input";
 
+/// 会话列表单次返回的**硬上限**（条）。侧栏只需要近期会话；无上限时
+/// `list_sessions_with_runs` 会把整个 sessions 表拉进内存并序列化给前端，
+/// 随运行时间线性增长（7x24 要求内存有界）。取 500：远超实际使用量，
+/// 又不至于因为历史会话累积而让单次请求内存不受控。
+const MAX_SESSION_LIST_ROWS: usize = 500;
+
 /// 待插入消息的内容描述（[`Db::insert_message`] 的第二个参数）。
 ///
 /// 只填实际有值的字段——一条消息通常只用到 2~4 个，其余留 `None`：
@@ -440,7 +446,10 @@ impl Db {
         // 不阻塞正常的读写路径；旧库既有空洞的一次性回收由 reclaim_free_pages 内部判定。
         prune_stale_run_events(&conn)?;
         // 一次性回收历史遗留的孤儿子代理记录（父会话已删除的那些）。此后由周期维护持续收紧。
-        let _ = prune_orphan_subagent_runs(&conn)?;
+        // 失败只告警不阻断建库：孤儿行由下轮维护继续回收，不应让服务起不来。
+        if let Err(e) = prune_orphan_subagent_runs(&conn) {
+            tracing::warn!("启动期孤儿子代理记录回收失败（下轮维护重试）: {e:#}");
+        }
         reclaim_free_pages(&conn)?;
         // 完整性校验（页级结构 + 索引一致性）：`SELECT 1` 探针发现不了断电/部分写造成的页级
         // 损坏，而自迭代构建 + 看门狗重启正是这类中断的高发场景。此处跑一次并把结论缓存，
@@ -630,6 +639,19 @@ impl Db {
     /// 默认**排除子代理子会话**（`exclude_subagents=true`）：子代理为执行子任务会各建一个
     /// 真实 sessions 行，若不排除，它们会与用户主任务并列混入侧栏「任务」列表。
     /// 判据 = 该会话已被某条 `subagent_runs.session_id` 引用（orchestrator 侧栏据此过滤）。
+    /// 全部会话涉及的工作目录（**去重**，只取 cwd 列）。
+    ///
+    /// 专用查询而非复用 `list_sessions_with_runs`：维护任务只需要 cwd 集合，
+    /// 前者会为每个会话调一次 LEFT JOIN 子查询并拼出完整 `Session` 对象（含标题/时间），
+    /// 会话多时这是一处随数据规模增长的分配开销。SQL 层 `DISTINCT` 也让去重成本落在 DB。
+    pub fn distinct_session_cwds(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT DISTINCT cwd FROM sessions WHERE cwd IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 会话列表（含每个会话最新一条 run 的摘要），按 `updated_at` 倒序。
     pub fn list_sessions_with_runs(
         &self,
         exclude_subagents: bool,
@@ -651,7 +673,8 @@ impl Db {
                  ORDER BY created_at DESC, id DESC LIMIT 1
              )
              {filter}
-             ORDER BY s.updated_at DESC"
+             ORDER BY s.updated_at DESC
+             LIMIT {MAX_SESSION_LIST_ROWS}"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| {
@@ -1770,7 +1793,11 @@ impl Db {
             prune_stale_run_events(&conn)?;
             // 回收「父会话已不存在」的子代理记录及其子会话（`subagent_runs` 与子会话此前
             // 都无删除路径，长期运行下无界增长）。
-            let _ = prune_orphan_subagent_runs(&conn)?;
+            // 失败只告警不中断本轮维护：后续的 WAL 截断等清理动作不应被它连带跳过
+            // （旧写法 `let _ = ...?` 实际是「遇错即中止整轮维护」，语义与直觉相反）。
+            if let Err(e) = prune_orphan_subagent_runs(&conn) {
+                tracing::warn!("孤儿子代理记录回收失败（下轮维护重试）: {e:#}");
+            }
         }
         self.quick_check()?;
         Ok(())

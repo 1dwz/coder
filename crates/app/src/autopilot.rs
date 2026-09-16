@@ -265,6 +265,10 @@ const TERMINAL_TASKS_KEEP: i64 = 100;
 ///
 /// 与 [`retain_terminal`] 只差「从哪里拿 `Db`」——抽成独立函数便于单测（不需要
 /// 构造完整 [`SharedState`] / 不起 HTTP 服务）。
+///
+/// 除按 DB 行回收外，另做一次**目录 mtime 兜底扫描**：若 `write_result_file` 成功而
+/// 对应 DB 行因任何原因不存在（写入后进程被杀、库回滚等），仅按行驱动的回收永远
+/// 扫不到该文件——目录大小会无界增长。兜底窗口与落盘文件同口径（24h）。
 pub fn retain_terminal_db(db: &Db) -> usize {
     let ids = match db_lock(db).and_then(|conn| prune_terminal_tasks(&conn)) {
         Ok(v) => v,
@@ -273,20 +277,59 @@ pub fn retain_terminal_db(db: &Db) -> usize {
             return 0;
         }
     };
-    if ids.is_empty() {
-        return 0;
-    }
-    // 先删文件再删行：若中途失败，下次维护仍能凭行重新定位文件（反之文件成孤儿无引用）。
     let dir = data_dir().join("autopilot");
+    // 先删文件再删行：若中途失败，下次维护仍能凭行重新定位文件（反之文件成孤儿无引用）。
     for id in &ids {
         let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
     }
-    tracing::info!(
-        rows = ids.len(),
-        files = ids.len(),
-        "周期维护：回收过期 autopilot 任务"
-    );
+    let orphans = prune_orphan_result_files(&dir, ORPHAN_RESULT_KEEP_SECS);
+    if !ids.is_empty() || orphans > 0 {
+        tracing::info!(
+            rows = ids.len(),
+            files = ids.len(),
+            orphans,
+            "周期维护：回收过期 autopilot 任务"
+        );
+    }
     ids.len()
+}
+
+/// 结果文件孤儿的保留窗口（秒）：与落盘文件同口径（24h）。
+///
+/// 为何不更短：外部脚本可能在一段时间后才来取结果；删得太快会让一次正常轮询落空。
+const ORPHAN_RESULT_KEEP_SECS: u64 = 24 * 3600;
+
+/// 按 mtime 回收 `dir` 下超期的 `.json` 结果文件（**与 DB 行无关**的兜底）。
+///
+/// 只删 `.json`：目录下其余内容不属于本模块，不碰。权限/IO 错误逐个跳过，不影响其余文件。
+/// 返回删除数量。
+fn prune_orphan_result_files(dir: &std::path::Path, keep_secs: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let age = now
+            .duration_since(modified)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if age > keep_secs && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// 周期维护：回收**终态**任务行与其结果文件，保留最近 [`TERMINAL_TASKS_KEEP`] 条。
@@ -328,7 +371,12 @@ fn prune_terminal_tasks(conn: &rusqlite::Connection) -> anyhow::Result<Vec<Strin
 /// 为何要暴露：7x24 标准要求「磁盘/数据有界」且失败可观测。`autopilot_tasks` 若因
 /// 保留逻辑失效而单调增长，仅看磁盘难以及时发现；行数是直接的早期信号。
 /// 失败时返回 0（健康检查不应因观测读数出错而整体失败）。
-pub fn terminal_task_count(db: &Db) -> i64 {
+/// 健康端点用的终态任务读数：DB 可用时返回 `Some(count)`；查询失败返回 `None`。
+///
+/// 旧实现把「读不到」伪装成 `0`：健康端点据此判「回收未生效」的唯一信号被静默抹平，
+/// 「查询失败」与「真的 0 条」不可区分，违反 7x24「故障可观测」。改用 `Option` 让
+/// health 序列化为 `null`（与 `integrity_ok` 的「未知≠坏」同一口径）。
+pub fn terminal_task_count(db: &Db) -> Option<i64> {
     db_lock(db)
         .and_then(|conn| {
             Ok(conn.query_row(
@@ -337,7 +385,7 @@ pub fn terminal_task_count(db: &Db) -> i64 {
                 |r| r.get::<_, i64>(0),
             )?)
         })
-        .unwrap_or(0)
+        .ok()
 }
 
 /// 启动恢复：把上次进程中断遗留的 running 任务标记为 failed，避免僵尸任务。
@@ -1241,5 +1289,43 @@ mod tests {
             None => std::env::remove_var("CODER_DATA_DIR"),
         }
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 孤儿结果文件回收：无对应 DB 行的 `.json` 超期后必须被清掉，
+    /// 未超期的非 `.json` 内容不得被碰。
+    ///
+    /// 为何需要：仅按 DB 行驱动的回收扫不到「文件写入成功但行已不存在」的孤儿，
+    /// 长期运行时目录会无界增长（违反 7x24 磁盘有界）。
+    #[test]
+    fn 孤儿结果文件按mtime回收() {
+        let dir = std::env::temp_dir().join(format!(
+            "coder-autopilot-orphan-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 一个超期的孤儿 .json（无对应 DB 行）
+        let orphan = dir.join("orphan-no-db-row.json");
+        std::fs::write(&orphan, "{}").unwrap();
+        // 一个超期的非 .json 文件（不属于本模块，不得碰）
+        let other = dir.join("keep.txt");
+        std::fs::write(&other, "x").unwrap();
+
+        // keep=0 秒：仅当文件存在时间**严格大于** 0 秒时才回收；
+        // 刚写入的文件 age=0，应保留（这是正确行为：不得删刚写的内容）。
+        let kept = prune_orphan_result_files(&dir, 0);
+        assert_eq!(kept, 0, "刚写入的文件不应被回收（age 尚未超过窗口）");
+        assert!(orphan.exists(), "未超期的孤儿 .json 应保留");
+
+        // 把 mtime 往前拨：Windows 下用 `File::set_modified` 不便于跨版本，
+        // 故以「等待 + 极小窗口」验证：睡 1.1s 后窗口取 0 秒，age=1 > 0 必超期。
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let removed = prune_orphan_result_files(&dir, 0);
+        assert!(removed >= 1, "超期孤儿 .json 必须被回收: {removed}");
+        assert!(!orphan.exists(), "超期无 DB 行的孤儿 .json 必须被删");
+        assert!(other.exists(), "非 .json 内容不属于本模块，不得删除");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
