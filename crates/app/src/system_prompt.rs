@@ -262,24 +262,32 @@ impl SystemPromptBuilder {
         self.push_context_section_priority(title, body, Priority::Normal);
     }
 
-    /// 构建 **system 段**：身份与目标 → 追加段 → 运行环境 → 行为规范分段 → 追加系统段。
+    /// 构建 **system 段**：身份与目标 → 核心指令 → 追加段 → 运行环境 → 工程事实 → 追加系统段。
     ///
     /// **逐字节稳定**：只含与请求无关的静态内容（不含工具清单/技能/规则/时间戳），
     /// 保证上游 KV cache 前缀复用。
+    ///
+    /// 「核心指令」来自 [`crate::core_directives`]、「工程事实」来自 [`crate::hard_facts`]，
+    /// 均为 Rust 常量，**与 XML `<role>` 完全解耦**：`<role>` 是可被外部文件整段覆盖的软内容，
+    /// 而这些必须任何情况下都送达，故固化在代码而非 XML。
     pub fn build_system(&self) -> String {
         let mut sections: Vec<String> = Vec::new();
 
         // 1. 身份与目标（外部身份覆盖 > XML <role> 默认）
         sections.push(self.identity_section());
-        // 2. 紧跟角色之后的追加段（.coder/system_append.md）
+        // 2. 核心指令（代码固化的行为内核，不依赖 <role>）
+        sections.push(self.core_directives_section());
+        // 3. 紧跟角色之后的追加段（.coder/system_append.md）
         if let Some(sec) = &self.post_role_append {
             if !sec.body.is_empty() {
                 sections.push(sec.render());
             }
         }
-        // 3. 运行环境（cwd / 操作系统，恒定）
+        // 4. 运行环境（cwd / 操作系统，恒定）
         sections.push(self.environment_section());
-        // 4. 追加系统段
+        // 5. 工程事实（代码固化的硬事实，不受 <role> 影响）
+        sections.push(self.hard_facts_section());
+        // 6. 追加系统段
         for section in &self.extra_sections {
             if !section.body.is_empty() {
                 sections.push(section.render());
@@ -399,6 +407,32 @@ impl SystemPromptBuilder {
         }
         .render()
     }
+
+    /// 工程事实段：**代码固化**的不可丢失事实（各级配置路径、生效方式、上限、排查要点）。
+    ///
+    /// 核心指令段：**代码固化**的行为内核（维护规则/记忆、时效性、工具调用与交付纪律）。
+    ///
+    /// 与身份段的本质区别：身份来自 XML `<role>`（可被外部文件整段替换的软内容），
+    /// 而本段来自 [`crate::core_directives`] 常量，**不读任何文件**，因此不受 `<role>`
+    /// 的替换或缺失影响。详见 `core_directives` 模块文档。
+    fn core_directives_section(&self) -> String {
+        Section {
+            title: crate::core_directives::TITLE.to_string(),
+            body: crate::core_directives::BODY.to_string(),
+        }
+        .render()
+    }
+
+    /// 与 [`SystemPromptBuilder::identity_section`] 的本质区别：身份来自 XML `<role>`（可被外部
+    /// 文件整段覆盖的软内容），而本段来自 [`crate::hard_facts`] 常量，**不读任何文件**，
+    /// 因此不受 `<role>` 的替换或缺失影响。详见 `hard_facts` 模块文档。
+    fn hard_facts_section(&self) -> String {
+        Section {
+            title: crate::hard_facts::TITLE.to_string(),
+            body: crate::hard_facts::BODY.to_string(),
+        }
+        .render()
+    }
 }
 
 /// 路径展示归一：将 Windows 反斜杠 `\` 替换为 `/`，并去除首尾空白
@@ -436,55 +470,6 @@ mod tests {
     use super::*;
     use crate::system_instruction::builtin;
 
-    /// 不可判定/空话措辞黑名单（对全部条款机械校验，不是抽样式检查）。
-    ///
-    /// 收录理由：这些词无法在具体场景判定「做到没有」，模型只能自行解释，
-    /// 等价于没有约束。新增措辞必须先在此登记或改写条款。
-    pub const CLAUSE_WORD_BLACKLIST: &[&str] = &[
-        "尽量",
-        "努力",
-        "重视",
-        "应该考虑",
-        "尽可能",
-        "大概",
-        "可能",
-        "适当",
-        "等等",
-        "合理",
-        "高效",
-        "良好",
-        "充分",
-        "简洁",
-        "最小",
-        "贴合",
-        "复杂",
-        "难以",
-        "明确",
-        "优秀",
-        "尽快",
-        "差不多",
-        "possibly",
-        "try to",
-        "as much as",
-    ];
-
-    /// 每条条款必须命中的强制标记（一条一要点 ⇒ 必须有可判定的强制语）。
-    const CLAUSE_FORCE_MARKERS: &[&str] = &[
-        "必须", "一律", "仅限", "只", "先", "直接", "优先", "最多", "不",
-    ];
-
-    fn all_clauses() -> Vec<String> {
-        // 只取行为规范条款；<role> 为身份陈述，不做内容校验。
-        builtin().all_items().map(|s| s.to_string()).collect()
-    }
-
-    /// 去标点与空白后的归一化形态（用于重复检测）。
-    fn normalize(s: &str) -> String {
-        s.chars()
-            .filter(|c| !c.is_whitespace() && !"，。、：；,.:;「」（）()/".contains(*c))
-            .collect()
-    }
-
     fn sample_skills() -> Vec<(&'static str, &'static str)> {
         vec![("git-commit", "规范化提交代码")]
     }
@@ -500,73 +485,99 @@ mod tests {
         assert!(id_pos < env_pos);
     }
 
-    /// 红线清单 #1「可判定」：任何一条都不允许出现不可判定措辞（全量，不抽样）。
+    /// 核心指令段必须在 system 段里，且**不依赖 `<role>`**：
+    /// 身份被外部文件整段替换后，行为内核（维护规则/记忆、工具纪律）仍必须送达。
     #[test]
-    fn 条款无不可判定措辞() {
-        for c in all_clauses() {
-            for bad in CLAUSE_WORD_BLACKLIST {
-                assert!(!c.contains(bad), "条款含不可判定措辞「{bad}」: {c}");
-            }
-        }
-    }
+    fn 核心指令不依赖role() {
+        let with_role = SystemPromptBuilder::new("D:\\work").build_system();
+        assert!(
+            with_role.contains("## 核心指令"),
+            "system 段必须含核心指令段"
+        );
 
-    /// 红线清单 #2「一条一要点」：不得用分号把两个要点塞进一条。
-    #[test]
-    fn 条款不用分号连接多要点() {
-        for c in all_clauses() {
-            assert!(!c.contains('；'), "条款用分号塞了多个要点: {c}");
-            assert!(!c.contains(";"), "条款用分号塞了多个要点: {c}");
-        }
-    }
-
-    /// 红线清单 #3：一条一行一句（不得含换行）。
-    #[test]
-    fn 条款均为单行() {
-        let si = builtin();
-        for c in si.all_items() {
-            assert!(!c.contains('\n'), "条款含换行: {c}");
-            assert!(!c.contains('\r'), "条款含回车: {c}");
-        }
-    }
-
-    /// 红线清单 #4：每条条款必须命中强制标记（可判定）。
-    #[test]
-    fn 条款均含强制标记() {
-        for c in builtin().all_items() {
+        let overridden = SystemPromptBuilder::new("D:\\work")
+            .with_identity(Some("一个完全不同的身份，与工作方式无关。"))
+            .build_system();
+        assert!(
+            overridden.contains("## 核心指令"),
+            "身份被覆盖后核心指令不得丢失"
+        );
+        for needle in [
+            "主动维护规则与记忆",
+            "以代码与实测为准",
+            "工具调用纪律",
+            "spawn_subagent",
+            // 写脚本 / 跑脚本同轮发出：必须真的出现在拼装后的 system 段里
+            "写入临时脚本",
+            "按你给出的顺序依次执行",
+        ] {
             assert!(
-                CLAUSE_FORCE_MARKERS.iter().any(|m| c.contains(m)),
-                "条款缺强制标记（必须/一律/仅限/只/先/直接/优先/最多/不）: {c}"
+                overridden.contains(needle),
+                "身份被覆盖后核心指令缺少: {needle}"
             );
         }
     }
 
-    /// 红线清单 #5：任意两条去标点归一化后不得重复。
+    /// 核心指令段位于「运行环境」之前（紧贴身份段，明确其优先级高于外部身份）。
     #[test]
-    fn 条款无重复() {
-        let clauses: Vec<String> = builtin().all_items().map(|s| s.to_string()).collect();
-        for i in 0..clauses.len() {
-            for j in (i + 1)..clauses.len() {
-                assert_ne!(
-                    normalize(&clauses[i]),
-                    normalize(&clauses[j]),
-                    "条款重复: {} / {}",
-                    clauses[i],
-                    clauses[j]
-                );
-            }
+    fn 核心指令段位置() {
+        let sys = SystemPromptBuilder::new("D:\\work").build_system();
+        let id_pos = sys.find("## 身份与目标").unwrap();
+        let core_pos = sys.find("## 核心指令").unwrap();
+        let env_pos = sys.find("## 运行环境").unwrap();
+        assert!(id_pos < core_pos, "核心指令应在身份段之后");
+        assert!(core_pos < env_pos, "核心指令应在运行环境之前");
+    }
+
+    /// 硬事实段必须出现在 system 段里，且**不依赖 `<role>`**：
+    /// 即便身份被外部文件整段替换，工程事实仍在。
+    #[test]
+    fn 工程事实不依赖role() {
+        let with_role = SystemPromptBuilder::new("D:\\work").build_system();
+        assert!(
+            with_role.contains("## 工程事实"),
+            "system 段必须含工程事实段"
+        );
+
+        // 外部身份整段替换后，硬事实依然在（这是本设计的核心目的）
+        let overridden = SystemPromptBuilder::new("D:\\work")
+            .with_identity(Some("一个完全不同的身份，与工程无关。"))
+            .build_system();
+        assert!(
+            overridden.contains("## 工程事实"),
+            "身份被覆盖后工程事实不得丢失"
+        );
+        assert!(overridden.contains(".coder/mcp.json"), "硬事实正文必须仍在");
+
+        // 硬事实的关键条目逐一点检（缺任一条都算「关键信息丢失」）
+        for needle in [
+            "CODER_PROJECT_DIR",
+            "CODER_DATA_DIR",
+            ".coder/rules/",
+            ".coder/memory/",
+            "plugins.json",
+            "mcp__服务名__工具名",
+        ] {
+            assert!(with_role.contains(needle), "system 段缺少硬事实: {needle}");
         }
     }
 
-    /// 红线清单 #6：行为规范条款不得出现反斜杠、日期与时间词（<role> 不做内容校验）。
+    /// 工程事实段的位置：在「运行环境」之后（顺序稳定，KV cache 前提）。
+    #[test]
+    fn 工程事实段位于运行环境之后() {
+        let sys = SystemPromptBuilder::new("D:\\work").build_system();
+        let env_pos = sys.find("## 运行环境").unwrap();
+        let facts_pos = sys.find("## 工程事实").unwrap();
+        assert!(env_pos < facts_pos, "工程事实段应在运行环境之后");
+    }
+
+    /// system 段不得残留反斜杠（运行环境段的 cwd 已归一回正斜杠），也不得含时间戳。
     #[test]
     fn 系统指令无反斜杠无时间戳() {
         let sys = SystemPromptBuilder::new("D:\\work").build_system();
-        // 运行环境段的 cwd 已归一回正斜杠，故 system 段整体不应有反斜杠
         assert!(!sys.contains('\\'), "系统段不应残留反斜杠");
-        for bad in ["当前时间", "今天", "2025-", "2026-", "\\"] {
-            for it in builtin().all_items() {
-                assert!(!it.contains(bad), "条款含禁止内容: {bad}");
-            }
+        for bad in ["当前时间", "今天", "2025-", "2026-"] {
+            assert!(!sys.contains(bad), "系统段不得含时间词: {bad}");
         }
     }
 
@@ -578,7 +589,12 @@ mod tests {
             .build_system();
         assert!(!sys.contains("## 可用工具"), "system 不应含工具清单段");
         assert!(!sys.contains("## 可用技能"), "system 不应含技能段");
-        assert!(!sys.contains("use_skill"), "system 不应含技能提示");
+        // 技能**清单**（名称+描述）不得进 system：清单是上下文档。
+        // 但 system 可以**点名** use_skill——那是行为约定（「先拉取再执行」），不是清单本身。
+        for (name, desc) in sample_skills() {
+            assert!(!sys.contains(name), "system 不应含技能名 {name}");
+            assert!(!sys.contains(desc), "system 不应含技能描述 {desc}");
+        }
         assert!(sys.contains("## 身份与目标"));
         assert!(sys.contains("## 运行环境"));
     }

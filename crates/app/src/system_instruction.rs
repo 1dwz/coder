@@ -1,20 +1,27 @@
-//! 系统指令（system-instruction.xml）：把 system 段的固定文案从 Rust 代码分离到 XML。
+//! 系统指令（system-instruction.xml）：把 system 段的**软内容**从 Rust 代码分离到 XML。
 //!
-//! # 定位（工程内部资源）
+//! # 定位
 //!
-//! 本模块只服务**内置** XML —— 编译时经 `include_str!` 内嵌进 exe，
-//! 是 system 段固定文案的**唯一事实源**。不读取任何外部文件、不做运行时容错：
-//! 内容在编译期就固定，解析失败即 bug，由单元测试在编译期暴露（[`parse`] 返回 `Err`）。
+//! 本模块只服务**内置** XML —— 编译时经 `include_str!` 内嵌进 exe。
+//! 它承载的是「这个智能体是谁」这类**可替换的软内容**（身份与人格），
+//! 而非不可丢失的工程事实：后者固化在 [`crate::hard_facts`]，与本模块无关。
 //!
-//! # 结构（version 2）
+//! **内容不做校验**：`<role>` 是身份陈述，外部文件可整段覆盖它，
+//! 因此对它施加措辞黑名单、字数上限或结构要求都没有意义
+//! （用户替换后照样绕过）。只校验**结构**：根元素正确、`<role>` 存在且非空。
 //!
-//! XML 承载两块内容：
-//! - `<role>`：**角色**（身份与目标，整段正文，保留换行）。必需且非空。
-//! - `<section id="…" title="…">`：**行为规范分段**，正文逐行解析为条款。
+//! # 结构（最简单的形态：只有 role）
 //!
-//! **顺序与文案分离**：[`SECTION_ORDER`] 是分段渲染顺序的唯一定义（Rust），
-//! `title` 与条款文案在 XML。因此文件里 section 的书写顺序**不影响**输出，
-//! 输出顺序始终由 [`SECTION_ORDER`] 决定；`parse` 结果也按该顺序归一化排序。
+//! ```xml
+//! <?xml version="1.0" encoding="UTF-8"?>
+//! <system-instruction version="2">
+//!   <role>…身份与人格正文，保留换行…</role>
+//! </system-instruction>
+//! ```
+//!
+//! `<role>` 是**唯一**的顶层元素，必需且非空（纯空白视为缺失 → `Err`）。
+//! 历史上曾支持 `<section id="…">` 行为规范分段，已移除：硬事实改由代码常量承载
+//! （见 [`crate::hard_facts`]），XML 只保留可替换的身份正文，避免两处表达同一事实。
 //!
 //! # 为什么不再有外部覆盖
 //!
@@ -25,16 +32,14 @@
 //! # 契约（[`parse`] 严格校验）
 //!
 //! - 根元素 `<system-instruction version="2">`。
-//! - 顶层只允许 `<role>`（必需，非空）与 `<section>`（可选，多个）。
-//! - `<section>` 必须带 `id`（[`SECTION_ORDER`] 闭集）与非空 `title`；同一 `id` 至多一次。
+//! - 顶层只允许 `<role>`（必需，非空，至多一次）。
 //! - 未知元素/属性、未知版本、重复元素、DOCTYPE/CDATA/处理指令 → `Err`。
-//! - `<section>` 文本节点逐行：`- 条款` 或普通行各算一条；空行忽略。
 //! - `<role>` 保留原始换行；纯空白视为缺失（违反「必需非空」契约 → `Err`）。
 //!
 //! # 依赖
 //!
 //! 手写极简解析（不引第三方 XML 框架）：文件由工程维护、结构受契约约束，
-//! 只需覆盖「单层嵌套 + 文本节点 + 注释 + 属性」这一子集，避免为一个小文件引入重依赖。
+//! 只需覆盖「单层元素 + 文本节点 + 注释」这一子集，避免为一个小文件引入重依赖。
 
 /// 内置系统指令（编译进 exe，唯一来源）。
 pub const BUILTIN_XML: &str = include_str!("../resources/system-instruction.xml");
@@ -42,92 +47,38 @@ pub const BUILTIN_XML: &str = include_str!("../resources/system-instruction.xml"
 /// 契约版本（根元素 `version` 属性必须等于此值）。
 pub const CONTRACT_VERSION: &str = "2";
 
-/// 兼容旧版 XML section 的登记表。
-///
-/// 内置提示词当前只使用 `<role>`；保留该表和 section 解析接口，避免破坏外部测试与扩展。
-pub const SECTION_ORDER: &[(&str, &str)] = &[
-    ("discipline", "执行纪律"),
-    ("progress", "状态与进度"),
-    ("safety", "安全边界"),
-    ("output", "输出规范"),
-];
-
-/// 一个行为规范分段：`id`（闭集）+ `title`（文案）+ 条款列表。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Section {
-    /// 分段标识（取自 [`SECTION_ORDER`] 闭集）。
-    pub id: String,
-    /// 分段标题（渲染为 `## {title}`）。
-    pub title: String,
-    /// 条款（逐行解析，已剥离列表符号）。
-    pub items: Vec<String>,
-}
-
-/// 解析结果：角色 + 行为规范分段。
+/// 解析结果：角色正文。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SystemInstruction {
     /// 身份与目标段正文（`<role>`，保留原始换行；空白视为缺失）。
     pub role: Option<String>,
-    /// 行为规范分段（已按 [`SECTION_ORDER`] 归一化排序）。
-    pub sections: Vec<Section>,
-}
-
-impl SystemInstruction {
-    /// 按 `id` 取分段。当前唯一调用方是测试——生产按固定顺序整体渲染，不按 id 取。
-    #[allow(dead_code)]
-    pub fn section(&self, id: &str) -> Option<&Section> {
-        self.sections.iter().find(|s| s.id == id)
-    }
-
-    /// 全部条款的扁平迭代器（供编写纪律校验）。
-    pub fn all_items(&self) -> impl Iterator<Item = &str> {
-        self.sections
-            .iter()
-            .flat_map(|s| s.items.iter().map(|i| i.as_str()))
-    }
 }
 
 /// 加载并解析**内置**系统指令。解析失败即工程 bug，直接 panic（暴露在测试/启动）。
-///
-/// 解析成功后做一次**启动期自检**：登记在 [`SECTION_ORDER`] 的分段必须都存在且非空
-/// （防止代码登记了新分段而 XML 忘了写正文——那种情况会静默少一段规范）。
 pub fn builtin() -> SystemInstruction {
     let si = parse(BUILTIN_XML)
         .unwrap_or_else(|e| panic!("内置 system-instruction.xml 解析失败（工程 bug）: {e}"));
-    tracing::debug!(
-        sections = si.sections.len(),
-        clauses = si.all_items().count(),
-        "内置系统指令解析完成"
-    );
+    tracing::debug!(has_role = si.role.is_some(), "内置系统指令解析完成");
     si
 }
 
-/// 契约允许的顶层元素（角色 / 行为规范分段）。
-const TOP_ELEMENTS: &[&str] = &["role", "section"];
-
-/// 判断分段 `id` 是否在闭集内。
-fn known_section(id: &str) -> bool {
-    SECTION_ORDER.iter().any(|(k, _)| *k == id)
-}
+/// 契约允许的顶层元素（只有角色）。
+const TOP_ELEMENTS: &[&str] = &["role"];
 
 /// 极简 XML 解析 + 契约校验（纯函数，便于单测）。
 ///
-/// 支持子集：声明行、注释 `<!-- -->`、单层元素、文本节点、元素属性。
+/// 支持子集：声明行、注释 `<!-- -->`、单层元素、文本节点。
 /// 返回 `Err(原因)` 表示违反契约（调用方应视为工程错误）。
 pub fn parse(xml: &str) -> Result<SystemInstruction, String> {
     let mut out = SystemInstruction::default();
-    // 已见分段 id —— 重复即违反契约
-    let mut seen_ids: Vec<String> = Vec::new();
     // 是否已出现 `<role>`（重复即违反契约）
     let mut role_seen = false;
-    // 待收口的分段 (id, title)：`<section>` 文本在其结束标签处收口
-    let mut pending_section: Option<(String, String)> = None;
 
     // 去除 XML 声明与注释（注释可跨行；声明仅首行），并拒绝危险构造
     let body = strip_comments_and_decl(xml)?;
-    // 元素栈：root → 顶层元素。仅这两层（无嵌套子元素）。
+    // 元素栈：root → role。仅这两层（无嵌套子元素）。
     let mut stack: Vec<String> = Vec::new();
-    // 文本缓冲：栈内每个元素共享一个缓冲，只在「离开文本承载元素」时收口。
+    // 文本缓冲：只在「离开文本承载元素」时收口。
     let mut buf = String::new();
 
     let mut rest: &str = body.as_str();
@@ -167,14 +118,7 @@ pub fn parse(xml: &str) -> Result<SystemInstruction, String> {
                         return Err("根元素不允许直接文本内容".into());
                     }
                 }
-                "role" => flush_role(&mut buf, &mut out)?,
-                "section" => {
-                    let Some((id, title)) = pending_section.take() else {
-                        return Err("分段收口缺少 id（内部状态错误）".into());
-                    };
-                    let items = parse_items(&buf);
-                    out.sections.push(Section { id, title, items });
-                }
+                "role" => flush_role(&mut buf, &mut out),
                 other => return Err(format!("未处理的结束标签 </{other}>")),
             }
             buf.clear();
@@ -200,48 +144,13 @@ pub fn parse(xml: &str) -> Result<SystemInstruction, String> {
                 if !TOP_ELEMENTS.contains(&name.as_str()) {
                     return Err(format!("未知顶层元素 <{name}>（允许: {TOP_ELEMENTS:?}）"));
                 }
-                if name == "role" {
-                    if role_seen {
-                        return Err("顶层元素 <role> 重复出现".into());
-                    }
-                    role_seen = true;
-                    check_no_attrs(&name, &attrs)?;
-                    buf.clear();
-                    stack.push(name);
-                } else {
-                    // section：先严格校验属性形态（畸形 → "非法属性"/"缺引号"），再取 id/title
-                    let vals = parse_attrs(&attrs).map_err(|e| format!("元素 <section> {e}"))?;
-                    for (k, _) in &vals {
-                        if k != "id" && k != "title" {
-                            return Err(format!("元素 <section> 出现未知属性: {k}"));
-                        }
-                    }
-                    let id = vals
-                        .iter()
-                        .find(|(k, _)| k == "id")
-                        .map(|(_, v)| v.clone())
-                        .ok_or_else(|| "分段 <section> 缺少 id 属性".to_string())?;
-                    if !known_section(&id) {
-                        let allowed: Vec<&str> = SECTION_ORDER.iter().map(|(k, _)| *k).collect();
-                        return Err(format!("未知分段 id: {id}（允许: {allowed:?}）"));
-                    }
-                    if seen_ids.contains(&id) {
-                        return Err(format!("分段 id 重复出现: {id}"));
-                    }
-                    let title = vals
-                        .iter()
-                        .find(|(k, _)| k == "title")
-                        .map(|(_, v)| v.clone())
-                        .ok_or_else(|| format!("分段 <section id=\"{id}\"> 缺少 title 属性"))?;
-                    if title.trim().is_empty() {
-                        return Err(format!("分段 <section id=\"{id}\"> 的 title 为空"));
-                    }
-                    seen_ids.push(id.clone());
-                    // 分段文本在离开 <section> 时收口
-                    pending_section = Some((id, title.trim().to_string()));
-                    buf.clear();
-                    stack.push(name);
+                if role_seen {
+                    return Err("顶层元素 <role> 重复出现".into());
                 }
+                role_seen = true;
+                check_no_attrs(&name, &attrs)?;
+                buf.clear();
+                stack.push(name);
             }
             _ => return Err(format!("嵌套过深（不支持子层级）: <{name}>")),
         }
@@ -253,28 +162,14 @@ pub fn parse(xml: &str) -> Result<SystemInstruction, String> {
     if !rest.trim().is_empty() {
         return Err("根元素之后存在多余内容".into());
     }
-    normalize(&mut out)?;
+    if out.role.as_deref().unwrap_or("").trim().is_empty() {
+        return Err("缺少 <role> 或 <role> 为空（契约要求 role 必需且非空）".into());
+    }
     Ok(out)
 }
 
-/// 归一化：按 [`SECTION_ORDER`] 排序。
-fn normalize(out: &mut SystemInstruction) -> Result<(), String> {
-    let role = out.role.as_deref().unwrap_or("").trim();
-    if role.is_empty() {
-        return Err("缺少 <role> 或 <role> 为空（契约要求 role 必需且非空）".into());
-    }
-    // 按 SECTION_ORDER 归一化排序（XML 书写顺序不影响输出）
-    out.sections.sort_by_key(|s| {
-        SECTION_ORDER
-            .iter()
-            .position(|(k, _)| *k == s.id)
-            .unwrap_or(usize::MAX)
-    });
-    Ok(())
-}
-
 /// 收口 `<role>` 文本。
-fn flush_role(buf: &mut String, out: &mut SystemInstruction) -> Result<(), String> {
+fn flush_role(buf: &mut String, out: &mut SystemInstruction) {
     let text = buf.trim();
     out.role = if text.is_empty() {
         None
@@ -282,7 +177,6 @@ fn flush_role(buf: &mut String, out: &mut SystemInstruction) -> Result<(), Strin
         Some(text.to_string())
     };
     buf.clear();
-    Ok(())
 }
 
 /// 去除 XML 声明与注释；注释未闭合报错；拒绝 DOCTYPE / CDATA / 处理指令。
@@ -402,35 +296,6 @@ fn check_no_attrs(name: &str, attrs: &str) -> Result<(), String> {
     }
 }
 
-/// 把文本节点解析为条款列表：逐行，循环剥离 `-`/`*`/`+` 前缀，丢弃空行。
-fn parse_items(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            let mut t = l;
-            // 循环剥离：`-- 条款` / `-* 条款` 等重复前缀只保留正文
-            loop {
-                let stripped = t.trim_start();
-                let mut changed = false;
-                for b in ['-', '*', '+'] {
-                    if let Some(rest) = stripped.strip_prefix(b) {
-                        t = rest;
-                        changed = true;
-                        break;
-                    }
-                }
-                if !changed {
-                    t = stripped;
-                    break;
-                }
-            }
-            t.trim().to_string()
-        })
-        .filter(|l| !l.is_empty())
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,60 +304,33 @@ mod tests {
     fn 内置xml通过契约校验() {
         let si = parse(BUILTIN_XML).expect("内置 system-instruction.xml 必须通过契约校验");
         assert!(si.role.is_some(), "内置提示词必须带 role");
-        assert!(si.sections.is_empty(), "内置提示词只保留 role");
     }
 
     #[test]
     fn builtin_解析成功() {
         let si = builtin();
         assert!(si.role.is_some());
-        assert!(si.sections.is_empty());
     }
 
     #[test]
-    fn 完整文档解析两层() {
-        let xml = r#"<?xml version="1.0"?>
-<system-instruction version="2">
-  <role>你是测试助手。</role>
-  <section id="output" title="输出规范">- 先确认路径。
-- 失败重试。</section>
-</system-instruction>"#;
+    fn 最小文档解析() {
+        let xml = r#"<?xml version="1.0"?><system-instruction version="2"><role>你是测试助手。</role></system-instruction>"#;
         let si = parse(xml).unwrap();
         assert_eq!(si.role.as_deref(), Some("你是测试助手。"));
-        assert_eq!(
-            si.section("output").unwrap().items,
-            vec!["先确认路径。", "失败重试。"]
-        );
     }
 
+    /// role 保留原始换行（身份正文是多行 Markdown，不能被压平）。
     #[test]
-    fn 分段书写顺序不影响输出() {
-        let a = r#"<system-instruction version="2"><role>x</role>
-<section id="output" title="O">- o</section>
-<section id="discipline" title="D">- d</section></system-instruction>"#;
-        let b = r#"<system-instruction version="2"><role>x</role>
-<section id="discipline" title="D">- d</section>
-<section id="output" title="O">- o</section></system-instruction>"#;
-        assert_eq!(
-            parse(a).unwrap(),
-            parse(b).unwrap(),
-            "输出顺序应只由 SECTION_ORDER 决定"
-        );
-    }
-
-    #[test]
-    fn 空分段为空_vec() {
-        let xml = r#"<system-instruction version="2">
-  <role>r</role>
-  <section id="output" title="输出规范"></section>
-</system-instruction>"#;
+    fn role保留换行() {
+        let xml =
+            "<system-instruction version=\"2\"><role>第一行\n第二行</role></system-instruction>";
         let si = parse(xml).unwrap();
-        assert!(si.section("output").unwrap().items.is_empty());
+        assert!(si.role.unwrap().contains('\n'));
     }
 
     #[test]
     fn 缺失role报错() {
-        let xml = r#"<system-instruction version="2"><section id="output" title="O">- o</section></system-instruction>"#;
+        let xml = r#"<system-instruction version="2"></system-instruction>"#;
         assert!(parse(xml).unwrap_err().contains("role"));
     }
 
@@ -503,32 +341,28 @@ mod tests {
     }
 
     #[test]
-    fn 注释与无符号行兼容() {
-        let xml = r#"<system-instruction version="2">
-  <!-- 这是注释 -->
-  <role>r</role>
-  <section id="output" title="O">
-这是无符号的一行
-- 带符号的一条
-  </section>
-</system-instruction>"#;
-        let si = parse(xml).unwrap();
-        assert_eq!(
-            si.section("output").unwrap().items,
-            vec!["这是无符号的一行", "带符号的一条"]
-        );
+    fn role重复报错() {
+        let xml =
+            r#"<system-instruction version="2"><role>a</role><role>b</role></system-instruction>"#;
+        assert!(parse(xml).unwrap_err().contains("重复"));
     }
 
     #[test]
-    fn 列表前缀循环剥离() {
-        let xml = r#"<system-instruction version="2"><role>r</role>
-<section id="output" title="O">-- 双横线
--* 混合前缀
-+ 加号</section></system-instruction>"#;
-        let si = parse(xml).unwrap();
-        assert_eq!(
-            si.section("output").unwrap().items,
-            vec!["双横线", "混合前缀", "加号"]
+    fn 注释兼容() {
+        let xml = r#"<system-instruction version="2">
+  <!-- 这是注释 -->
+  <role>r</role>
+</system-instruction>"#;
+        assert_eq!(parse(xml).unwrap().role.as_deref(), Some("r"));
+    }
+
+    /// 历史上支持过的 <section> 已移除：现在必须被拒绝，防止有人把它加回来。
+    #[test]
+    fn section已废弃且报错() {
+        let xml = r#"<system-instruction version="2"><role>r</role><section id="output" title="O">- o</section></system-instruction>"#;
+        assert!(
+            parse(xml).unwrap_err().contains("未知顶层元素"),
+            "<section> 已废弃，必须报错"
         );
     }
 
@@ -536,8 +370,6 @@ mod tests {
     fn 未知元素报错() {
         let xml = r#"<system-instruction version="2"><role>r</role><bogus>x</bogus></system-instruction>"#;
         assert!(parse(xml).unwrap_err().contains("未知顶层元素"));
-        let xml2 = r#"<system-instruction version="2"><role>r</role><tools><x>y</x></tools></system-instruction>"#;
-        assert!(parse(xml2).unwrap_err().contains("未知顶层元素"));
     }
 
     #[test]
@@ -547,40 +379,11 @@ mod tests {
     }
 
     #[test]
-    fn 分段非法属性形态报错() {
-        // 缺 '='
-        let xml = r#"<system-instruction version="2"><role>r</role><section id title="O">- o</section></system-instruction>"#;
-        assert!(parse(xml).unwrap_err().contains("非法属性"));
-        // 值缺引号
-        let xml2 = r#"<system-instruction version="2"><role>r</role><section id=output title="O">- o</section></system-instruction>"#;
-        assert!(parse(xml2).unwrap_err().contains("缺引号"));
-    }
-
-    #[test]
     fn 未知版本报错() {
         let xml = r#"<system-instruction version="1"><role>r</role></system-instruction>"#;
         assert!(parse(xml).unwrap_err().contains("不支持的 version"));
         let xml2 = r#"<system-instruction><role>r</role></system-instruction>"#;
         assert!(parse(xml2).unwrap_err().contains("version"));
-    }
-
-    #[test]
-    fn 未知与重复分段id报错() {
-        let xml = r#"<system-instruction version="2"><role>r</role><section id="bogus" title="B">- b</section></system-instruction>"#;
-        assert!(parse(xml).unwrap_err().contains("未知分段 id"));
-        let xml2 = r#"<system-instruction version="2"><role>r</role>
-<section id="output" title="O">- a</section><section id="output" title="O2">- b</section></system-instruction>"#;
-        assert!(parse(xml2).unwrap_err().contains("重复出现"));
-    }
-
-    #[test]
-    fn 分段缺id或title报错() {
-        let xml = r#"<system-instruction version="2"><role>r</role><section title="O">- o</section></system-instruction>"#;
-        assert!(parse(xml).unwrap_err().contains("缺少 id"));
-        let xml2 = r#"<system-instruction version="2"><role>r</role><section id="output">- o</section></system-instruction>"#;
-        assert!(parse(xml2).unwrap_err().contains("缺少 title"));
-        let xml3 = r#"<system-instruction version="2"><role>r</role><section id="output" title="">- o</section></system-instruction>"#;
-        assert!(parse(xml3).unwrap_err().contains("title 为空"));
     }
 
     #[test]
@@ -605,7 +408,8 @@ mod tests {
 
     #[test]
     fn 嵌套过深报错() {
-        let xml = r#"<system-instruction version="2"><role>r</role><section id="output" title="O"><inner>x</inner></section></system-instruction>"#;
+        let xml =
+            r#"<system-instruction version="2"><role><inner>x</inner></role></system-instruction>"#;
         assert!(parse(xml).unwrap_err().contains("嵌套过深"));
     }
 
