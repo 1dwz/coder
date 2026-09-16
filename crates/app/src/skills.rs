@@ -43,12 +43,11 @@ fn parse_frontmatter(text: &str) -> (String, String) {
     let mut name = String::new();
     let mut desc = String::new();
     let mut in_fm = false;
-    let mut fm_done = false;
     for line in text.lines() {
         let t = line.trim();
         if t == "---" {
             if in_fm {
-                fm_done = true;
+                // frontmatter 结束（break 本身即表达「已结束」，无需额外状态变量）
                 break;
             }
             in_fm = true;
@@ -62,7 +61,6 @@ fn parse_frontmatter(text: &str) -> (String, String) {
             }
         }
     }
-    let _ = fm_done;
     (name, desc)
 }
 

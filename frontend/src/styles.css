@@ -252,6 +252,13 @@ body {
 /* 上下 padding 收紧：工具卡↔AI 输出之间空隙由 .tool margin + gap 兜底，消息块自身不留大边距 */
 .msg-assistant { padding: 2px 0; }
 
+/* ---------- Goal 状态通知 ---------- */
+.goal-notice {
+  margin: 8px 0; padding: 9px 12px; border: 1px solid rgba(124, 92, 255, .35);
+  border-left: 3px solid #8f7cff; border-radius: 9px; background: rgba(124, 92, 255, .09);
+  color: var(--text-dim); font-size: 12.5px;
+}
+
 /* ---------- 思考块（reasoning）：模型返回 reasoning_content 时展示 ---------- */
 /* 流式中只显示「思考中 Ns」计时（不逐字抖动）；完成后定格「已思考 Ns」，可点击展开全文 */
 .reasoning-block { margin: 6px 0; }
@@ -467,6 +474,29 @@ body {
   background: var(--panel-2); font: 12px/1.6 Consolas, "Cascadia Mono", monospace; color: var(--text-dim);
   max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-word;
 }
+
+/* ---------- Goal / Plan：结构化任务计划 ---------- */
+.plan-tool { border-left-color: rgba(124, 92, 255, .7); }
+.plan-card {
+  margin: 0 0 8px; padding: 11px 13px; border: 1px solid rgba(124, 92, 255, .28);
+  border-top: none; border-radius: 0 0 11px 11px; background: rgba(124, 92, 255, .07);
+}
+.plan-card-head { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
+.plan-icon { color: #a99aff; font-size: 17px; line-height: 1; }
+.plan-progress { margin-left: auto; color: var(--text-faint); font-size: 11.5px; }
+.plan-goal { display: flex; gap: 8px; margin-top: 9px; color: var(--text-dim); font-size: 12px; }
+.plan-goal span { color: #a99aff; flex: none; }
+.plan-goal b { color: var(--text); font-weight: 500; word-break: break-word; }
+.plan-active { margin-top: 8px; color: var(--accent); font-size: 12px; }
+.plan-items { display: flex; flex-direction: column; gap: 5px; margin: 10px 0 0; padding: 0; list-style: none; }
+.plan-item { display: flex; align-items: flex-start; gap: 8px; color: var(--text-dim); font-size: 12.5px; line-height: 1.5; }
+.plan-status { width: 15px; flex: none; text-align: center; color: var(--text-faint); }
+.plan-item.completed { color: var(--text-faint); text-decoration: line-through; }
+.plan-item.completed .plan-status { color: var(--ok); }
+.plan-item.in_progress { color: var(--text); }
+.plan-item.in_progress .plan-status { color: var(--accent); }
+.plan-empty { margin-top: 9px; color: var(--text-faint); font-size: 12px; }
+.plan-error { margin-top: 8px; color: var(--err); font-size: 12px; }
 
 /* ---------- 写文件类工具（write_file / edit_file）：展示「改了什么」 ---------- */
 /* 折叠行内的行数增减摘要：无需展开即可判断影响面 */

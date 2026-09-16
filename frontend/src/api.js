@@ -68,6 +68,8 @@ export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd ||
 export const getAgents = (sessionId) =>
   api(`/api/agents?session_id=${encodeURIComponent(sessionId || '')}`)
 export const getSessionTokens = (id) => api(`/api/sessions/${id}/tokens`)
+export const goalCommand = (sessionId, command) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`, { method: 'POST', body: JSON.stringify({ command }) })
 // 大剪贴板文本落盘：把超长粘贴内容写入 <cwd>/.coder/tmp/paste<ts>.txt，返回 {path, abs_path, bytes}
 export const savePaste = (sessionId, content) =>
   api('/api/paste', { method: 'POST', body: JSON.stringify({ session_id: sessionId, content }) })

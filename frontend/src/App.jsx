@@ -7,7 +7,7 @@ import {
   getSessions, getMessages, createSession, deleteSession, togglePin, getPins, getAgents, setSessionModel,
   getWorkspaceNames, renameWorkspace,
   getSettings, putSettings, getTools, getSkills, getFiles,
-  getRules, getSessionTokens,
+  getRules, getSessionTokens, goalCommand,
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
@@ -527,6 +527,7 @@ const TOOL_META = {
   list_dir: { label: '列出目录', icon: 'folder', kind: 'path', key: 'path' },
   use_skill: { label: '读取技能', icon: 'file', kind: 'name', key: 'name' },
   spawn_subagent: { label: '派发子代理', icon: 'tool', kind: 'subagent' },
+  update_plan: { label: '更新任务计划', icon: 'tool', kind: 'plan' },
 }
 
 function parseJson(s) { try { return JSON.parse(s) } catch { return null } }
@@ -696,6 +697,37 @@ function FileChangePreview({ toolName, args, res }) {
 
 /// 单处编辑的 diff 块：默认折叠（只留变化点上下各 2 行），可点击展开全部。
 /// 展开状态按「这一处编辑」独立持有，互不影响。
+function PlanCard({ args, result, running }) {
+  const plan = result && result.ok !== false ? result : args
+  const items = Array.isArray(plan?.items) ? plan.items : []
+  const completed = items.filter((item) => item.status === 'completed').length
+  const active = items.find((item) => item.status === 'in_progress')
+  const goal = String(plan?.goal || args?.goal || '').trim()
+  return (
+    <div className="plan-card">
+      <div className="plan-card-head">
+        <span className="plan-icon">☷</span>
+        <strong>{running ? '正在制定任务计划' : '任务计划'}</strong>
+        {items.length > 0 && <span className="plan-progress">{completed}/{items.length} 已完成</span>}
+      </div>
+      {goal && <div className="plan-goal"><span>目标</span><b>{goal}</b></div>}
+      {active && <div className="plan-active">当前：{active.step}</div>}
+      {items.length > 0 && (
+        <ol className="plan-items">
+          {items.map((item, index) => (
+            <li key={`${index}-${item.step}`} className={`plan-item ${item.status || 'pending'}`}>
+              <span className="plan-status">{item.status === 'completed' ? '✓' : item.status === 'in_progress' ? '●' : '○'}</span>
+              <span>{item.step}</span>
+            </li>
+          ))}
+        </ol>
+      )}
+      {!items.length && running && <div className="plan-empty">正在生成步骤…</div>}
+      {result?.ok === false && <div className="plan-error">{result.error || '计划更新失败'}</div>}
+    </div>
+  )
+}
+
 function EditDiff({ change, index, total }) {
   const [expandAll, setExpandAll] = useState(false)
   const diff = diffLines(change.old, change.new)
@@ -759,6 +791,20 @@ const ToolRow = React.memo(function ToolRow({ msg }) {
 
   if (meta.kind === 'subagent' && Array.isArray(args.tasks)) {
     return <SubagentTasks msg={msg} args={args} res={res} />
+  }
+  if (meta.kind === 'plan') {
+    return (
+      <div className="tool plan-tool">
+        <div className="tool-row">
+          <span className="ico"><Icon /></span>
+          <span className="label">{meta.label}</span>
+          {!done && msg.running && <span className="state running"><span className="spinner" />更新中</span>}
+          {done && !failed && <span className="state"><span className="ok-text">✓ 已更新</span></span>}
+          {failed && <span className="state"><span className="err-text">✗ 更新失败</span></span>}
+        </div>
+        <PlanCard args={args} result={res} running={!done && !!msg.running} />
+      </div>
+    )
   }
 
   return (
@@ -1264,6 +1310,7 @@ function BlockRenderer({ block, blocks }) {
 const MessageView = React.memo(function MessageView({ msg }) {
   // 压缩检查点：role='summary' 是上下文压缩的替身卡（被取代的历史行默认不进入上下文）。
   if (msg.role === 'summary') return <SummaryCard msg={msg} />
+  if (msg.role === 'system') return <div className="goal-notice">🎯 {msg.content}</div>
   if (msg.role === 'user') {
     const imgs = parseMessageImages(msg.images)
     const hasText = !!(msg.content || '').trim()
@@ -2126,8 +2173,12 @@ export default function App() {
     if (!mention) { setMentionItems([]); return }
     let alive = true
     if (mention.type === '/') {
-      // 模糊匹配：技能名子序列命中（如 /fs → find-skills），其次描述命中；按评分排序
-      const items = skills
+      // Goal 是宿主命令，不是技能；与技能一起进入 / 补全，但执行路径独立。
+      const goalItems = [
+        { key: 'goal', title: '/goal ', sub: '设置或管理持久目标：/goal <目标>、status、resume、pause、clear', kind: 'Goal', score: 1000, hl: [] },
+        { key: 'goal-resume', title: '/goal-resume ', sub: '恢复暂停或阻塞的 Goal', kind: 'Goal', score: 999, hl: [] },
+      ].filter((x) => !mention.query || x.title.toLowerCase().includes(`/${mention.query.toLowerCase()}`))
+      const items = goalItems.concat(skills
         .map((s) => {
           const m = fuzzyMatch(mention.query, s.name)
           if (m) return { key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能', score: m.score, hl: m.idx.map((i) => i + 1) }
@@ -2137,7 +2188,7 @@ export default function App() {
         })
         .filter(Boolean)
         .sort((a, b) => b.score - a.score)
-        .slice(0, 50)
+        .slice(0, 50))
       setMentionItems(items)
     } else {
       ensureFiles().then(() => {
@@ -2748,6 +2799,7 @@ export default function App() {
       if (ev.type === 'subagent_start' || runningToolsRef.current > 0) setRunPhase('subagent')
     }
     setMessages((prev) => {
+      const copy = [...prev]
       if (ev.type === 'tool_start') {
         // 工具调用插在「当前正在流式的 assistant 气泡」前面。
         // 若当前 assistant 已有内容，先把它「冻结」(streaming=false) 再新建一个空 assistant 放在工具之后，
@@ -2872,6 +2924,22 @@ export default function App() {
 
   async function handleSend() {
     if (!current || !hasInput || busy) return
+    const command = input.trim()
+    if (command === '/goal' || command.startsWith('/goal ') || command === '/goal-resume') {
+      const goalText = command === '/goal-resume' ? 'resume' : command.slice('/goal'.length).trim()
+      setInput(''); setMention(null); setError('')
+      try {
+        const result = await goalCommand(current.id, goalText)
+        if (result.goal) setMessages((m) => [...m, { id: `goal-${Date.now()}`, role: 'system', content: `Goal: ${result.goal.objective} · ${result.goal.status} · ${result.goal.turns_used}/${result.goal.max_turns}` }])
+        refreshSessions()
+        if (result.run) {
+          setBusy(true); setRunPhase('thinking'); activeRunRef.current = result.run.id
+          const turnNo = ++turnNoRef.current
+          subscribeActiveRun(result.run.id, turnNo, Date.now(), current.id, sessionEpochRef.current)
+        }
+      } catch (e) { handleErr(e) }
+      return
+    }
     cancelRequestedRef.current = false
     replayingRunRef.current = false
     const { contentWithRefs, images: pendingImages } = composeContent()
