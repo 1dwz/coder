@@ -1304,7 +1304,7 @@ mod tests {
                 &dir,
                 reqwest::Client::new(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: reqwest::Client::new(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });

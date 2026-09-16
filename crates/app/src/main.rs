@@ -292,14 +292,10 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
         "插件客户端就绪"
     );
 
-    // 项目级工具开关：`<工作区根>/.coder/tools.json`。文件不存在 = 不做任何限制。
-    let project_dir = paths::project_dir();
-    let tool_policy = Arc::new(tool_policy::ToolPolicyManager::load(&project_dir));
-    tracing::info!(
-        path = %tool_policy.path().display(),
-        enabled = tool_policy.policy().is_enabled(),
-        "工具开关就绪"
-    );
+    // 工具开关：按会话工作目录（`<cwd>/.coder/tools.json`）解析，与 rules/memory/mcp 同口径。
+    // 注册表本身不预读盘——首次访问某工作区时才加载，避免启动时枚举未知目录。
+    let tool_policy = Arc::new(tool_policy::ToolPolicyRegistry::new());
+    tracing::info!("工具开关就绪（按工作区解析 <cwd>/.coder/tools.json）");
 
     let state: SharedState = Arc::new(AppState {
         db: db.clone(),
@@ -607,25 +603,14 @@ fn spawn_tool_policy_watch(state: SharedState) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            match state.tool_policy.reload_if_changed().await {
-                Some(true) => {
-                    let p = state.tool_policy.policy();
-                    tracing::info!(
-                        enabled = p.is_enabled(),
-                        mode = ?p.mode(),
-                        disabled = ?p.disabled_builtin(),
-                        "工具开关配置变化，已热重载"
-                    );
-                }
-                Some(false) => tracing::debug!("工具开关配置文件指纹变化但内容无差异"),
-                None => {
-                    // 指纹未变：仅在存在解析错误时告警（避免每 5 秒刷屏）。
-                    // 解析失败必须可观测——「配置写坏了」在界面上表现为「限制莫名失效」，
-                    // 没有日志就完全无从归因。
-                    if let Some(e) = state.tool_policy.last_error() {
-                        tracing::warn!(err = %e, "工具开关配置解析失败，当前按「不做限制」处理");
-                    }
-                }
+            // 只遍历**已缓存**的工作区（即本进程实际有会话在用的目录）。不能为热重载
+            // 去枚举数据库里的全部 cwd——那会让一个 5 秒周期任务随时可能退化成全表扫描。
+            let changed = state.tool_policy.reload_changed().await;
+            for path in changed {
+                tracing::info!(
+                    path = %path.display(),
+                    "工具开关配置变化，已热重载"
+                );
             }
         }
     });

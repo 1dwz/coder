@@ -1214,7 +1214,7 @@ mod tests {
                 &data,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&data)),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(data.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });

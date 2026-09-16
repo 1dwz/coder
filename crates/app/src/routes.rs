@@ -17,7 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::agent;
-use crate::state::SharedState;
+use crate::state::{AppState, SharedState};
 
 /// 主路由（State = SharedState）：由 main.rs 在 merge 完 autopilot::router() 后统一 with_state。
 pub fn router() -> Router<SharedState> {
@@ -1275,8 +1275,13 @@ async fn list_agents(
 /// **每个工具附带项目级开关状态**：`blocked`（是否被 `.coder/tools.json` 禁用）与
 /// `reason`（可读原因）。没有这两个字段，用户会看到「工具在设置里关掉了，但列表里
 /// 仍有它」——无法判断开关是否真的生效。
-async fn list_tools(State(state): State<SharedState>) -> Response {
-    let policy = state.tool_policy.policy();
+async fn list_tools(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<ToolPolicyQuery>,
+) -> Response {
+    let cwd = resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id))
+        .unwrap_or_else(|_| crate::paths::project_dir().to_string_lossy().to_string());
+    let policy = state.tool_policy.policy_for(&cwd);
     let (builtin, mcp, plugin_tools) = tokio::join!(
         async {
             // `status()` 返回的是 `{name, description}` 列表；这里逐个补开关状态。
@@ -1376,8 +1381,58 @@ fn mark_policy_fields(v: &mut serde_json::Value, policy: &crate::tool_policy::To
 ///
 /// 返回**完整策略**（含每个内置工具的勾选状态）供前端直接渲染，而不是只给差量文件内容
 /// ——前端若自己推算「未列出 = 什么默认值」，黑白两种模式的默认值相反，极易算错。
-async fn get_tool_policy(State(state): State<SharedState>) -> Response {
-    let policy = state.tool_policy.policy();
+/// 工具开关端点的 cwd 解析：与 `/api/rules`、`/api/agents` 同口径。
+///
+/// 优先用显式 `cwd`；否则由 `session_id` 查会话工作目录。两者都拿不到时返回
+/// 进程工作目录（`paths::project_dir()`）——这是「未指定工作区」时唯一合理的兜底，
+/// 但**不再**像重构前那样把它当作全局生效的配置路径。
+fn resolve_policy_cwd(
+    state: &AppState,
+    cwd: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<String, String> {
+    if let Some(c) = cwd {
+        if !c.trim().is_empty() {
+            return Ok(c.trim().to_string());
+        }
+    }
+    if let Some(sid) = session_id {
+        let sid = sid.trim();
+        if !sid.is_empty() {
+            return match state.db.get_session(sid) {
+                Ok(Some(s)) => Ok(s.cwd),
+                Ok(None) => Err("会话不存在".to_string()),
+                Err(e) => Err(format!("读取会话失败: {e}")),
+            };
+        }
+    }
+    Ok(crate::paths::project_dir().to_string_lossy().to_string())
+}
+
+/// 工具开关端点的查询参数（`cwd` 优先，其次 `session_id`）。
+#[derive(Deserialize)]
+struct ToolPolicyQuery {
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    session_id: String,
+}
+
+async fn get_tool_policy(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<ToolPolicyQuery>,
+) -> Response {
+    let cwd = match resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id)) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+    let policy = state.tool_policy.policy_for(&cwd);
     let builtin_names: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names()
         .into_iter()
         .chain(["use_skill", "spawn_subagent", "mcp_reconnect", "update_plan", "CreateGoal", "GetGoal", "UpdateGoal"].map(String::from))
@@ -1434,14 +1489,19 @@ async fn get_tool_policy(State(state): State<SharedState>) -> Response {
         })
         .collect();
     Json(serde_json::json!({
-        "path": state.tool_policy.path().to_string_lossy(),
-        "exists": state.tool_policy.exists(),
+        "cwd": cwd,
+        "path": state.tool_policy.path_for(&cwd).to_string_lossy(),
+        "exists": state.tool_policy.exists_for(&cwd),
         "enabled": policy.is_enabled(),
+        "scope": match policy.scope() {
+            crate::tool_policy::Scope::Project => "project",
+            crate::tool_policy::Scope::Global => "global",
+        },
         "mode": match policy.mode() {
             crate::tool_policy::Mode::Blacklist => "blacklist",
             crate::tool_policy::Mode::Whitelist => "whitelist",
         },
-        "error": state.tool_policy.last_error(),
+        "error": state.tool_policy.last_error_for(&cwd),
         "builtin": builtin,
         "mcp_servers": mcp_servers,
         "mcp_tools": mcp_tools,
@@ -1457,9 +1517,35 @@ async fn get_tool_policy(State(state): State<SharedState>) -> Response {
 /// 写盘走 `text::write_atomic`（UTF-8 无 BOM，原子替换）。
 async fn put_tool_policy(
     State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<ToolPolicyQuery>,
     Json(req): Json<ToolPolicyPut>,
 ) -> Response {
-    let mut policy = (*state.tool_policy.policy()).clone();
+    let cwd = match resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id)) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+    let mut policy = (*state.tool_policy.policy_for(&cwd)).clone();
+    if let Some(scope) = req.scope.as_deref() {
+        match scope {
+            "project" => policy.set_scope(crate::tool_policy::Scope::Project),
+            "global" => policy.set_scope(crate::tool_policy::Scope::Global),
+            other => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("scope 只能是 project 或 global，收到 {other:?}")
+                    })),
+                )
+                    .into_response()
+            }
+        }
+    }
     if let Some(enabled) = req.enabled {
         policy.set_enabled(enabled);
     }
@@ -1501,7 +1587,7 @@ async fn put_tool_policy(
             policy.set_plugin_tool(k, *v);
         }
     }
-    match state.tool_policy.set_policy(policy).await {
+    match state.tool_policy.set_policy_for(&cwd, policy).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -1516,6 +1602,8 @@ async fn put_tool_policy(
 struct ToolPolicyPut {
     enabled: Option<bool>,
     mode: Option<String>,
+    /// 作用域：`project`（默认，只作用于该工作区）/ `global`（作用于所有工作区）
+    scope: Option<String>,
     /// 内置工具名 → 是否勾选
     builtin: Option<std::collections::HashMap<String, bool>>,
     #[serde(default, alias = "mcpServers")]
@@ -1527,14 +1615,28 @@ struct ToolPolicyPut {
 }
 
 /// 手动重载工具开关配置（`POST /api/tools/reload`）——手改文件后不必等 5 秒轮询。
-async fn tool_policy_reload(State(state): State<SharedState>) -> Response {
-    let changed = state.tool_policy.reload().await;
-    let policy = state.tool_policy.policy();
+async fn tool_policy_reload(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<ToolPolicyQuery>,
+) -> Response {
+    let cwd = match resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id)) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+    let changed = state.tool_policy.reload_for(&cwd).await;
+    let policy = state.tool_policy.policy_for(&cwd);
     Json(serde_json::json!({
         "ok": true,
+        "cwd": cwd,
         "changed": changed,
         "enabled": policy.is_enabled(),
-        "error": state.tool_policy.last_error(),
+        "error": state.tool_policy.last_error_for(&cwd),
         "disabled_builtin": policy.disabled_builtin(),
     }))
     .into_response()
@@ -2322,7 +2424,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2412,7 +2514,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2512,7 +2614,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2636,7 +2738,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2714,7 +2816,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2815,7 +2917,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });

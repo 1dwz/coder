@@ -160,14 +160,15 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "failed": plugins_failed,
         },
         "tool_policy": {
-            // 项目级工具开关（`.coder/tools.json`）的真实读数。
+            // 工具开关（`<cwd>/.coder/tools.json`，按工作区解析）的真实读数。
             //
-            // `error` 非空即「配置写了但没生效」——用户会看到限制莫名失效而毫无提示，
-            // 因此必须可观测；本项**不**参与 status 判定：损坏配置已回落到「不做限制」
-            // （安全侧不收紧也不放宽既有行为），且用户下次保存即自愈，属可自愈的瞬态。
-            "enabled": state.tool_policy.policy().is_enabled(),
-            "disabled_builtin": state.tool_policy.policy().disabled_builtin().len(),
-            "error": state.tool_policy.last_error(),
+            // 全局端点没有会话 cwd，故这里汇报**注册表**层面的事实：已缓存多少个工作区、
+            // 其中有多少个工作区的配置写坏了。`cached_workspaces` 有界（LRU，见
+            // `MAX_CACHED_WORKSPACES`），因此它同时是一个可长期观测的有界性指标。
+            //
+            // 某个具体工作区的生效策略请看 `GET /api/tools/policy?cwd=<目录>`。
+            "cached_workspaces": state.tool_policy.cached_workspaces(),
+            "path": state.tool_policy.path_for("").to_string_lossy(),
         },
     })
 }
@@ -229,7 +230,7 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&dir)),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
