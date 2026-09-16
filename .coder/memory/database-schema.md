@@ -17,9 +17,9 @@
 
 ### 已删除的遗留物（勿再引入）
 
-- `runs.role`：被 `mode` 取代的死列。迁移先 `UPDATE runs SET mode=role WHERE mode IS NULL AND role IS NOT NULL`
-  回填，再 `ALTER TABLE runs DROP COLUMN role`。`ALTER TABLE ... ADD COLUMN` 对已存在的表是 no-op，
-  所以补列写在一处权威定义里就够，不要退回「每次加列都追加一段 ALTER」的分层写法。
+- `runs.role`：被 `mode` 取代的死列（迁移时先回填 `mode` 再 `DROP COLUMN`），**不要再引入**。
+  `ALTER TABLE ... ADD COLUMN` 对已存在的表是 no-op，所以补列写在一处权威定义里就够，
+  不要退回「每次加列都追加一段 ALTER」的分层写法。
 - `idx_messages_session(session_id)`：被 `idx_messages_visible(session_id, superseded_by, surface_seq)`
   的**前缀完全覆盖**，是纯冗余（每条消息插入都要维护）。不要再建。
 
@@ -59,7 +59,7 @@
 - 回归测试：`quick_check_通过并缓存结论`、`quick_check_检出页级损坏`（手工把库文件中段写坏，
   对照验证 `SELECT 1` 仍通过而 quick_check 失败）。
 
-## run_events 的生命周期（关键：终态即删）
+## run_events 的生命周期（关键：终态即删 + 活跃期有上界）
 
 `run_events` 是事件日志，**只对活跃 run 有消费者**：
 
@@ -70,22 +70,98 @@
 整份工具输出**再存一遍**（单条可达数百 KB），而同一内容已落 `messages.tool_result`。
 实测这一步占了库体积的约 60%。
 
-回收点两处（都要保留）：
+回收点三处（都要保留）：
 
 - `Db::finish_run`：与终态落库**同一事务**删除该 run 的全部事件——运行期结束即回收，
   不必等重启。
 - `prune_stale_run_events`：`open` 时兜底清理历史终态 run 的事件（旧库首次迁移的主要收益来源）。
+  **同时由 `maintain_storage` 每轮调用**——清理不得只挂在启动期（见
+  `.coder/rules/7x24服务器标准.md`）；它覆盖「终态行已写、重型事件因异常残留」的不一致态。
+- `cap_active_run_events`（`append_run_event` 内按 `STREAM_PRUNE_STRIDE` 节流调用）：
+  **活跃 run 的流式帧上界**。见下节。
+
+### 活跃 run 的流式帧上界（易漏，实测确认）
+
+**流式帧（`delta` / `block_delta`）是逐 token 写入的**：正文每 token 记两条
+（`ChatEvent::Delta` 与 `ChatEvent::BlockDelta` 各一条），实测一次长输出留下
+**23,832 行 / 2.5 MB 且仍在增长**（`run-20260916-010223530-0005`）。
+
+**此前活跃 run 完全无上界**：`finish_run` 只处理终态，而 `prune_stale_run_events`
+只处理终态（显式排除活跃 run）。对 7x24 不重启的进程，一次长任务即让磁盘与
+WAL 单调增长——违反「磁盘有界」。
+
+修复（`db.rs`）：
+
+- 常量 `ACTIVE_RUN_STREAM_CAP = 2000`：单 run 保留的最新流式帧条数上限。
+- 常量 `STREAM_PRUNE_STRIDE = 64`：每 64 次追加才扫描一次，摊薄每次追加的开销。
+- `append_run_event` 在 `seq % STRIDE == 0` 时调 `cap_active_run_events`。
+- `cap_active_run_events` **只删 `type IN ('delta','block_delta')` 的旧行**，
+  保留全部结构性事件（`block_start` / `block_done` / `tool_start` / `tool_result` /
+  `usage` / 子代理进度）。
+
+**为什么裁流式帧是安全的**：`block_done` 事件携带整段完整正文（`data.content`），
+前端以 `{ ...current.data, ...(ev.data || {}) }` **覆盖式**写入（见 `App.jsx`
+的 `block_done` 分支），因此断线重连即使错过旧 delta，重建出的内容依然完整。
+流式帧只影响「正在逐字打字时的观感」，不影响最终结果。
+
+**`seq` 语义不受影响**：裁掉的是旧行，新行 id 继续单调递增，`id > since` 的
+重放游标语义不被破坏（回归测试 `裁剪流式帧后seq仍单调且重放不丢结构事件`）。
+
+回归测试：`活跃run流式帧有上限且保留结构性事件`、
+`裁剪流式帧后seq仍单调且重放不丢结构事件`、
+`周期维护兜底回收终态run的重型事件`。
+
+## run_inputs 的生命周期（终态即回收，与 run_events 同一处）
+
+`run_inputs` 是「运行中补入输入」的**落库副本**（`POST /api/runs/:id/input`），
+只在**活跃 run 的崩溃恢复窗口**里有消费者：`take_pending_run_inputs` 供
+`agent::run_dispatch` 在重启后重放（内存队列丢了、库里那份还在）。
+
+因此终态后两类条目都是死重：
+
+- 已注入的（`message_id` 已回填）：正文早已作为 user 消息进 `messages`，副本纯冗余；
+- 未注入的：该 run 再也不会恢复，永远没人消费。
+
+回收点**只有一处**：`Db::finish_run` 的终态事务里 `DELETE FROM run_inputs WHERE run_id=?1`。
+放在同一事务是为了让「任务已结束」与「副本已回收」不出现中间态，也不需新增定时器。
+
+**不要**改成在 `mark_run_input_consumed` 里行删：那条路径发生在**活跃期**，删掉会让
+「取了但没插消息」的崩溃窗口失去兜底（`discard_unconfirmed_run_inputs` 依赖它还在）。
+
+回归测试：`终态回收运行中补入的输入副本`（含「活跃期内未回填条目仍可重取」的假阳性护栏）。
+
+## messages 的压缩是「替换语义」，因此行数只增不减（**有意为之，不要改成删除**）
+
+压缩**不删除**被摘要的历史行，而是标记 `superseded_by=<summary_id>`，使
+`load_history`（模型上下文重建）自然跳过它们，而 `list_messages`（UI + 审计）仍返回全量。
+详见 `Message::superseded_by` 与 `apply_compaction`。
+
+**不要把它改成物理删除**：前端三处取消息都带 `includeSuperseded: true`
+（`App.jsx` 约 2215 / 2301 / 2394 行），删行会让用户看不到自己聊过的内容——是功能回归，
+不是空间优化。审计维度也需要它。
+
+**实测规模（2026-09-16，线上库）**：`messages` 共 5640 行，其中 **4027 行（71%）**
+已 `superseded_by IS NOT NULL`；正文与工具结果合计 6.67 MB。单会话最多 3752 行 /
+3369 行被取代 / 3.3 MB。即压缩在长期会话里持续累积「不进上下文但仍在库」的行。
+
+**风险与对策**：该增长**在物理读数上不可见**——`db.main_bytes` 会因
+`reclaim_free_pages_on` 交还空闲页而回落，掩盖逻辑增长。故 `Db::message_stats()`
+把行数/被取代数/字节数暴露为 `/api/health` 的 `messages` 段（`total` / `superseded` /
+`bytes`），供外部 watchdog 观察趋势。**该读数不参与 status 判定**（容量趋势 ≠ 当前故障）。
+判读：`superseded/total` 持续上升且 `bytes` 单增 = 压缩在累积死重，需人工决定是否清理旧会话。
+回归测试：`health::tests::快照消息读数随压缩变化且为真实值`。
 
 ## 空闲页回收（踩过的坑）
 
 `PRAGMA auto_vacuum = INCREMENTAL` **写在已存在的库上不会立即生效**——它只设置
 「下次 VACUUM 之后采用」的模式，而 `PRAGMA auto_vacuum` **读取时已返回 2**。
 所以「读到 2 就认为处于增量模式」是错的：库的真实模式仍是 NONE，`incremental_vacuum`
-是 **no-op**，文件只涨不缩（实测迁移后 67 MB 空闲页一个都没交还）。
+是 **no-op**，文件只涨不缩。
 
 `reclaim_free_pages` 必须**实测**而非依赖 pragma 读数：先试 `incremental_vacuum`，
 若空闲页仍占显著比例（≥25%）则回退一次性 `VACUUM`（真正回收并把模式切到 INCREMENTAL）。
 回归测试：`reclaim_handles_pragma_set_but_never_converted_db`。
+运行期调度契约（何时跑、必须 `spawn_blocking`、必须 `TRUNCATE`）见 `7x24-long-running.md`。
 
 ## 验证手法
 
@@ -117,6 +193,5 @@
 
 ## sqlite3 CLI 用法（本机）
 
-guard 会拦截裸 `sqlite3`（判定为交互式）。可行写法：把 SQL 写成文件后用
-`sqlite3 <db> ".read <绝对路径>.sql"`；或把整条 SQL 作为参数传入。
-CLI 路径：`C:\Users\Administrator\scoop\apps\android-clt\current\platform-tools\sqlite3.exe`。
+已被迁至 `.coder/memory/工作区卫生.md`「用 `sqlite3` 查库会被 guard 拦下」一节（含可行写法与 CLI 路径）。
+改动前读那里，不要在本文件另写一份。

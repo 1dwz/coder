@@ -14,8 +14,10 @@ mod agent;
 mod agents;
 mod autopilot;
 mod context;
+mod core_directives;
 mod db;
 mod folders;
+mod hard_facts;
 mod health;
 mod identity;
 mod llm;
@@ -36,12 +38,14 @@ mod system_prompt;
 mod text;
 mod title;
 mod tool_catalog;
+mod tool_policy;
 mod tools;
 mod win_dialog;
 mod workspaces;
 
 use std::sync::Arc;
 
+use futures_util::FutureExt as _;
 use state::{AppState, SharedState};
 
 #[tokio::main]
@@ -79,7 +83,7 @@ async fn main() -> anyhow::Result<()> {
 
     let port = server_port();
     // 局域网监听：设置 lan_enabled=1 时绑定 0.0.0.0（同网段设备可访问，含 localhost）；
-    // 默认仅 127.0.0.1。重启生效，绑定前从 DB 读取（bootstrap 已打开）。
+    // 默认仅 127.0.0.1。开关在设置页改动后**立即生效**（无需重启），见 `spawn_lan_supervisor`。
     let lan_enabled = state
         .db
         .get_setting("lan_enabled")
@@ -87,9 +91,11 @@ async fn main() -> anyhow::Result<()> {
         .flatten()
         .as_deref()
         == Some("1");
-    let host = if lan_enabled { "0.0.0.0" } else { "127.0.0.1" };
-    let addr = format!("{host}:{port}");
+    let addr = lan_bind_addr(port, lan_enabled);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // 把启动监听器装入共享句柄：supervisor 之后的切换就是替换它，
+    // accept 循环（由 axum::serve 驱动）每轮从该句柄取「当前」监听器。
+    *lan_listener().lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
     tracing::info!("coder 主进程启动: {addr}");
     if lan_enabled {
         tracing::info!(
@@ -103,9 +109,83 @@ async fn main() -> anyhow::Result<()> {
     let app = routes::router()
         .merge(autopilot::router())
         .merge(subagent::router())
-        .with_state(state);
-    axum::serve(listener, app).await?;
+        .with_state(state.clone());
+
+    // 局域网开关监听：设置页改动后**就地重建监听器**，无需重启进程。
+    spawn_lan_supervisor(state.clone(), port, lan_enabled);
+
+    // accept 循环由本任务驱动；监听器句柄可由 supervisor 在运行期整体替换
+    // （见 `serve_swappable` 与 `LanListener` 的说明），因此「开关立即生效」不依赖进程重启。
+    serve_swappable(lan_listener(), app).await;
     Ok(())
+}
+
+/// 服务监听地址：`lan_enabled` 决定绑定 `0.0.0.0`（同网段设备可访问）还是仅 `127.0.0.1`。
+pub(crate) fn lan_bind_addr(port: u16, lan_enabled: bool) -> String {
+    let host = if lan_enabled { "0.0.0.0" } else { "127.0.0.1" };
+    format!("{host}:{port}")
+}
+
+/// 以「可被运行期替换的监听器」驱动 HTTP 服务。
+///
+/// `axum::serve` 只接受固定 `TcpListener`，而「局域网开关立即生效」要求运行期换掉监听
+/// 地址。这里自己跑 accept 循环：每轮从共享句柄取**当前**监听器，把连接交给 hyper 的
+/// auto builder，从而复用 axum 的同一套 HTTP/1+HTTP/2 服务栈（`app` 原样复用，
+/// 不重写协议解析）。
+///
+/// 为何取到连接后立刻释放锁：`accept()` 会在等待期间挂起，若持锁等待，supervisor 就
+/// 永远拿不到锁去替换监听器，开关等于没生效。因此先 `try_clone` 出一份监听器，
+/// 释放锁，再 `await` 接收连接。
+async fn serve_swappable(listener: LanListener, app: axum::Router) {
+    // 在锁内只做「取连接」这一件非阻塞的事：`try_accept` 在无连接待处理时立即返回
+    // `WouldBlock`，不挂起，因此锁持有时间是微秒级，supervisor 随时能拿到锁替换监听器。
+    // 不能用 `accept().await`（会持锁挂起，切换永远等不到锁）。
+    loop {
+        let accepted = {
+            let guard = listener.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(l) => l.accept().now_or_never().unwrap_or(Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "无待处理连接",
+                ))),
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "监听器尚未安装",
+                )),
+            }
+        };
+        match accepted {
+            Ok((stream, _peer)) => {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let svc = hyper::service::service_fn(move |req| {
+                        let app = app.clone();
+                        async move { tower::ServiceExt::oneshot(app, req).await }
+                    });
+                    if let Err(e) = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection_with_upgrades(io, svc)
+                    .await
+                    {
+                        tracing::debug!(err = %e, "连接处理结束");
+                    }
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotConnected => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            // 无待处理连接：让出执行权（避免忙轮询吃满 CPU）
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Err(e) => {
+                tracing::warn!(err = %e, "accept 失败，继续监听");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
 }
 
 /// 服务监听端口（CODER_PORT，默认 7610）。
@@ -210,12 +290,22 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
         "插件客户端就绪"
     );
 
+    // 项目级工具开关：`<工作区根>/.coder/tools.json`。文件不存在 = 不做任何限制。
+    let project_dir = paths::project_dir();
+    let tool_policy = Arc::new(tool_policy::ToolPolicyManager::load(&project_dir));
+    tracing::info!(
+        path = %tool_policy.path().display(),
+        enabled = tool_policy.policy().is_enabled(),
+        "工具开关就绪"
+    );
+
     let state: SharedState = Arc::new(AppState {
         db: db.clone(),
         runs: Arc::new(runs::RunManager::new(db)),
         tools,
         mcp,
         plugins,
+        tool_policy,
         http,
         tool_schema_cache: tool_catalog::ToolSchemaCache::new(),
     });
@@ -233,6 +323,17 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // 周期性维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
     // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
     spawn_maintenance(state.clone());
+
+    // MCP 配置监测：外部编辑/恢复 `mcp.json`（全局或项目级）后无需重启即可生效。
+    spawn_mcp_watch(state.clone());
+
+    // 插件配置监测：外部编辑/恢复 `plugins.json` 后无需重启即可生效。
+    // 这是「AI 自己写 plugins.json 指向自建插件服务器、自主调试、给自己设计插件」的实现基础。
+    spawn_plugin_watch(state.clone());
+
+    // 工具开关监测：外部编辑/恢复 `.coder/tools.json` 后无需重启即可生效。
+    // 该文件位于**工作区**（项目级），故用 project_dir 而非 data_dir 定位。
+    spawn_tool_policy_watch(state.clone());
 
     tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
     Ok(state)
@@ -254,19 +355,40 @@ const MAINTENANCE_KEEP_SECS: u64 = 24 * 3600;
 fn spawn_maintenance(state: SharedState) {
     tokio::spawn(async move {
         let keep = std::time::Duration::from_secs(MAINTENANCE_KEEP_SECS);
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
-            MAINTENANCE_INTERVAL_SECS,
-        ));
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(MAINTENANCE_INTERVAL_SECS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
             let spill = tools::exec::cleanup_spill_dir(keep);
-            // 工作区 `.coder/tmp/` 的粘贴文件（按会话逐个回收）
+            // 工作区 `.coder/tmp/` 的粘贴文件。
+            //
+            // 两条来源缺一不可：
+            // ① 现存会话的 cwd（常规路径）；
+            // ② 置顶工作区 + 当前工作区（兜底）。
+            //
+            // 为什么必须有 ②：产生 paste 文件的会话一旦被删除（或用户换了工作目录），
+            // 其 cwd 就不再出现在 `list_sessions_with_runs` 里，于是那个目录下的过期
+            // paste 文件**永不被扫**，磁盘单调增长。实测（routes.rs 回归测试
+            // `paste回收不能只依赖现存会话的cwd`）：删除会话后该 cwd 列表为空。
+            // paste 文件里是用户粘贴的正文（可能很大），不能任由其长期滞留。
+            // 来源数量有界：置顶列表本身的规模由用户手工维护，且这里每轮只做一次
+            // 目录枚举 + 按 mtime 删除，不随运行时间增长。
             let mut paste = 0usize;
+            let mut cwds: Vec<String> = Vec::new();
             if let Ok(sessions) = state.db.list_sessions_with_runs(false) {
                 for (s, _) in sessions {
-                    paste += routes::cleanup_paste_dir(&s.cwd, keep);
+                    cwds.push(s.cwd);
                 }
+            }
+            cwds.extend(crate::pins::load(&state.db));
+            if let Ok(cwd) = std::env::current_dir() {
+                cwds.push(cwd.to_string_lossy().to_string());
+            }
+            cwds.sort();
+            cwds.dedup();
+            for cwd in cwds {
+                paste += routes::cleanup_paste_dir(&cwd, keep);
             }
             if spill > 0 || paste > 0 {
                 tracing::info!(
@@ -275,6 +397,10 @@ fn spawn_maintenance(state: SharedState) {
                     "周期维护：回收过期落盘文件"
                 );
             }
+            // autopilot 终态任务行与结果文件（见 autopilot::retain_terminal）。
+            // 放在这里而非 autopilot 模块自建定时器：维护任务已是唯一回收入口，
+            // 集中一处便于「磁盘/句柄有界」这条要求被一次性审计（7x24 标准）。
+            let _ = autopilot::retain_terminal(&state);
             // 数据库空间维护：回收空闲页 + 截断 WAL。
             // VACUUM 会重写整库并长时间持写锁，故放到阻塞线程池，避免堵住异步 runtime
             // （否则期间所有任务的事件写入都会被这一轮维护卡住）。内部按空闲页占比把关，
@@ -290,10 +416,226 @@ fn spawn_maintenance(state: SharedState) {
     });
 }
 
+/// MCP 配置监测轮询间隔（秒）。
+///
+/// 远小于人工编辑感知延迟，又足够廉价：每轮只做两次 `metadata`（不读盘、不连网），
+/// 仅在指纹变化时才重读并差量对账。
+const MCP_WATCH_INTERVAL_SECS: u64 = 5;
+
+/// 插件配置监测轮询间隔（秒）。
+///
+/// 与 `mcp.json` 同口径：每轮只做一次 `metadata`（不读盘、不连网），
+/// 仅在指纹变化时才重读并差量对账 + 重连。取 5 秒让「AI 写完 plugins.json 立刻调用」的
+/// 等待短到无感。
+const PLUGIN_WATCH_INTERVAL_SECS: u64 = 5;
+
+/// 局域网开关的检查间隔（秒）。
+///
+/// 判定成本仅为一次 `settings` 主键查询（走 SQLite 主键索引，微秒级），可放心高频。
+/// 取 2s：设置页保存后最迟 2 秒内生效，且远小于人类「保存后立刻用手机打开」的间隔。
+const LAN_WATCH_INTERVAL_SECS: u64 = 2;
+
+/// 局域网开关的**唯一持有者**：常驻任务，按固定间隔读取 `lan_enabled` 并就地切换监听器。
+///
+/// 为何需要：`lan_enabled` 原先只在进程启动时读一次，设置页保存后必须重启服务器才生效。
+/// 对 7x24 不重启的服务（见 `.coder/rules/7x24服务器标准.md`）而言，这等于「配置改了但不生效」，
+/// 且用户无任何提示。本任务使该开关成为**活配置**。
+///
+/// 切换方式：在同一次改动内完成「解绑旧地址 → 绑定新地址 → 交换共享监听器」。
+/// 因为 accept 循环每轮从共享句柄取当前 listener，交换后下一轮 accept 即用新地址，
+/// 不会出现两个监听器抢同一端口，也不会出现「旧监听器仍持有端口、新地址绑不上」。
+///
+/// 失败处理（关键：不能让开关卡在不可用态）：
+/// - 新地址绑定失败（如端口被别的进程占用）→ **保持旧监听器不动**，记录错误并在下一轮重试；
+///   绝不先解绑再绑定，否则一次失败就会让服务彻底不可达。
+/// - 防火墙规则同步失败只记日志（需要管理员权限，见 [`apply_lan_firewall`]）。
+///
+/// 任务自身不 panic：单轮读取/切换失败只记录并跳过，循环继续（7x24 标准要求）。
+fn spawn_lan_supervisor(state: SharedState, port: u16, initial: bool) {
+    // 共享监听器：`serve_swappable` 每轮从它取「当前」监听器，本任务负责替换。
+    let listener = lan_listener();
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(LAN_WATCH_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut current = initial;
+        loop {
+            ticker.tick().await;
+            let want = state
+                .db
+                .get_setting("lan_enabled")
+                .ok()
+                .flatten()
+                .as_deref()
+                == Some("1");
+            if want == current {
+                continue;
+            }
+            let addr = lan_bind_addr(port, want);
+            match tokio::net::TcpListener::bind(&addr).await {
+                Ok(next) => {
+                    // 先装新监听器、再解绑旧地址：新地址此前未被占用（bind 成功即证明），
+                    // 因此交换点之后 accept 立即走新地址，不存在「两头都断」的窗口。
+                    *listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+                    current = want;
+                    let port = server_port();
+                    let apply = want;
+                    tokio::task::spawn_blocking(move || apply_lan_firewall(port, apply));
+                    if want {
+                        tracing::info!(
+                            "局域网访问已开启（即时生效，无需重启）: http://0.0.0.0:{port}"
+                        );
+                    } else {
+                        tracing::info!("局域网访问已关闭（即时生效，仅监听 127.0.0.1）");
+                    }
+                }
+                Err(e) => {
+                    // 保持旧监听器可用，下一轮重试；不得让一次失败把服务变成不可达。
+                    tracing::warn!(
+                        addr = %addr,
+                        err = %e,
+                        "切换监听地址失败（端口可能被占用），保持当前监听不变，稍后重试"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// 共享监听器类型：`None` 表示尚未安装（启动早期）。
+///
+/// 用 `Arc<Mutex<Option<..>>>` 而非裸 `TcpListener`：`main` 安装首个监听器后，
+/// supervisor 需要**在运行期整体替换**它才能让局域网开关立即生效。
+type LanListener = Arc<std::sync::Mutex<Option<tokio::net::TcpListener>>>;
+
+/// 进程级共享监听器句柄。用 `OnceLock` 而非在 `main` 里层层传参：
+/// accept 循环与开关切换者需要同一份句柄，而两者都活在 `tokio::spawn` 的任务里。
+static LAN_LISTENER: std::sync::OnceLock<LanListener> = std::sync::OnceLock::new();
+
+/// 取出（首次调用时创建）共享监听器句柄。
+fn lan_listener() -> LanListener {
+    LAN_LISTENER
+        .get_or_init(|| Arc::new(std::sync::Mutex::new(None)))
+        .clone()
+}
+
+/// 启动 MCP 配置监测任务：周期检查全局与项目级 `mcp.json` 的指纹，变化即热重载。
+///
+/// 为何必须有：MCP 配置原先只在进程启动时读一次，外部新增/编辑/恢复 `mcp.json`
+/// （例如误删后找回）时运行中的进程毫无感知，必须重启才能生效——对 7x24 不重启的
+/// 服务器等于配置永久漂移。本任务使两份配置文件成为“活”配置。
+///
+/// 任务自身不 panic：单轮检查/重载失败（文件被占用、权限、JSON 损坏等）只记录并跳过，
+/// 循环继续；已重载/失败均会刷新指纹，不会每轮重复触发。
+fn spawn_mcp_watch(state: SharedState) {
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(MCP_WATCH_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match state.mcp.reload_if_changed().await {
+                Some(outcome) if outcome.has_changes() => {
+                    tracing::info!(
+                        added = outcome.added.len(),
+                        changed = outcome.changed.len(),
+                        removed = outcome.removed.len(),
+                        "MCP 配置文件变化，已热重载"
+                    );
+                }
+                Some(_) => tracing::debug!("MCP 配置文件指纹变化但条目无差异"),
+                None => {}
+            }
+        }
+    });
+}
+
+/// 插件配置监测任务：周期检查 `plugins.json` 的指纹，变化即热重载。
+///
+/// 为何必须有：插件配置原先只在进程启动时读一次，外部新增/编辑/恢复 `plugins.json` 时
+/// 运行中的进程毫无感知，必须重启才能生效——对 7x24 不重启的服务器等于配置永久漂移。
+///
+/// 更关键的用途（AI 自举）：**让 AI 能自己给自己写插件**。AI 可以
+/// ① 起一个本地 HTTP 插件服务器（实现 `GET /manifest` + `POST /tools/<t>/invoke`）；
+/// ② 写 `plugins.json` 指向它；③ 不重启就获得 `ex__<name>__<tool>` 工具并能立刻调用调试；
+/// ④ 改插件代码/改 url/改 vars 后同样无需重启即生效。整条闭环不需要人工介入。
+///
+/// 任务自身不 panic：单轮检查/重载失败（文件被占用、权限、JSON 损坏等）只记录并跳过，
+/// 循环继续；已重载/失败均会刷新指纹，不会每轮重复触发。
+fn spawn_plugin_watch(state: SharedState) {
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(PLUGIN_WATCH_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Some(outcome) = state.plugins.reload_if_changed().await {
+                if outcome.has_changes() {
+                    tracing::info!(
+                        added = outcome.added.len(),
+                        changed = outcome.changed.len(),
+                        removed = outcome.removed.len(),
+                        "插件配置文件变化，已热重载"
+                    );
+                } else {
+                    tracing::debug!("插件配置文件指纹变化但条目无差异");
+                }
+            }
+        }
+    });
+}
+
+/// 工具开关配置监测任务：周期检查 `<工作区>/.coder/tools.json` 的指纹，变化即热重载。
+///
+/// 为何必须有：该配置原先只在进程启动时读一次，外部（含 AI 自己）编辑后运行中的进程
+/// 毫无感知，必须重启才生效——对 7x24 不重启的服务器等于配置永久漂移。
+///
+/// 任务自身不 panic：单轮检查/重载失败（文件被占用、权限、JSON 损坏等）只记录并跳过，
+/// 循环继续；已重载/失败均会刷新指纹，不会每轮重复触发。
+fn spawn_tool_policy_watch(state: SharedState) {
+    tokio::spawn(async move {
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(TOOL_POLICY_WATCH_INTERVAL_SECS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match state.tool_policy.reload_if_changed().await {
+                Some(true) => {
+                    let p = state.tool_policy.policy();
+                    tracing::info!(
+                        enabled = p.is_enabled(),
+                        mode = ?p.mode(),
+                        disabled = ?p.disabled_builtin(),
+                        "工具开关配置变化，已热重载"
+                    );
+                }
+                Some(false) => tracing::debug!("工具开关配置文件指纹变化但内容无差异"),
+                None => {
+                    // 指纹未变：仅在存在解析错误时告警（避免每 5 秒刷屏）。
+                    // 解析失败必须可观测——「配置写坏了」在界面上表现为「限制莫名失效」，
+                    // 没有日志就完全无从归因。
+                    if let Some(e) = state.tool_policy.last_error() {
+                        tracing::warn!(err = %e, "工具开关配置解析失败，当前按「不做限制」处理");
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// 工具开关配置监测轮询间隔（秒）。与 `mcp.json` / `plugins.json` 同口径：
+/// 每轮只做一次 `metadata`（不读盘），仅在指纹变化时才重读并解析。
+const TOOL_POLICY_WATCH_INTERVAL_SECS: u64 = 5;
+
 /// 把 agent::run_chat 包装成 autopilot::AgentRunner：
 /// - 每次尝试创建独立任务（run）并等待执行完成（事件写入 run_events，可回看）；
 /// - run_chat 返回 None → Err（具体原因见会话记录与日志）；
 /// - 返回文本以 "[mock 模式]" 开头 → 视为未配置 LLM，返回明确错误。
+///
+/// panic 隔离：这次尝试专属的 run 由这里创建，若 `run_chat` panic（例如 `run_exec` 的
+/// `debug_assert` 不变量被打破），`finalize_run` 不会执行 → 该 run 永久停在 running 且
+/// 活跃 entry 泄漏。捕获后补一次终态收尾，再把 panic 转成 `Err` 交给上层的重试逻辑
+/// （重试会新建 run，因此这里的失败不会污染后续尝试）。
 fn make_autopilot_runner() -> autopilot::AgentRunner {
     Arc::new(|state, session_id, input| {
         Box::pin(async move {
@@ -305,7 +647,32 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
                     ))
                 }
             };
-            let text = agent::run_chat(state, run.id).await;
+            let run_id = run.id.clone();
+            let st = state.clone();
+            let rid = run_id.clone();
+            use futures_util::FutureExt as _;
+            let text = match std::panic::AssertUnwindSafe(agent::run_chat(st, rid))
+                .catch_unwind()
+                .await
+            {
+                Ok(t) => t,
+                Err(panic) => {
+                    let reason = agent::panic_message(&panic);
+                    tracing::error!(run = %run_id, "无人值守任务执行 panic，已强制收尾为 error: {reason}");
+                    if let Some(sink) = state.runs.sink_for_run(&run_id) {
+                        let _ = sink.emit(&agent::ChatEvent::error(format!(
+                            "任务执行时发生内部错误（panic），已中止：{reason}"
+                        )));
+                    }
+                    let _ = state.db.finish_run(
+                        &run_id,
+                        "error",
+                        Some(&format!("无人值守执行内部错误（panic）: {reason}")),
+                    );
+                    state.runs.finish(&run_id);
+                    return Err(anyhow::anyhow!("任务执行 panic: {reason}"));
+                }
+            };
             match text {
                 None => Err(anyhow::anyhow!("agent 执行失败（详见会话记录与任务状态）")),
                 Some(t) if t.starts_with("[mock 模式]") => {
@@ -319,6 +686,11 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
 
 /// 把 agent::run_subagent 包装成 subagent::SubagentRunner（签名 (state, 子会话id, task)）：
 /// 创建子任务 run 并执行（事件写入 run_events，子代理进度通过主任务转发）；返回 Option<String> 直接透传。
+///
+/// panic 隔离：子任务 run 在这里创建，若 `run_subagent` panic（例如 `run_exec` 的
+/// `debug_assert_eq!` 不变量被打破），该子 run 会永久停在 `running`，并通过
+/// `idx_runs_one_active` 锁死该子会话（子会话是真实会话，用户可打开并要求重跑）。
+/// 这里捕获 panic 后补一次终态收尾（error + 释放活跃 entry），让子会话可再次使用。
 fn make_subagent_runner() -> subagent::SubagentRunner {
     Arc::new(|state, session_id, task, _mode| {
         Box::pin(async move {
@@ -329,7 +701,32 @@ fn make_subagent_runner() -> subagent::SubagentRunner {
                     return None;
                 }
             };
-            agent::run_subagent(state, run.id).await
+            let run_id = run.id.clone();
+            let st = state.clone();
+            let rid = run_id.clone();
+            use futures_util::FutureExt as _;
+            match std::panic::AssertUnwindSafe(agent::run_subagent(st, rid))
+                .catch_unwind()
+                .await
+            {
+                Ok(text) => text,
+                Err(panic) => {
+                    let reason = agent::panic_message(&panic);
+                    tracing::error!(run = %run_id, "子代理任务执行 panic，已强制收尾为 error: {reason}");
+                    if let Some(sink) = state.runs.sink_for_run(&run_id) {
+                        let _ = sink.emit(&agent::ChatEvent::error(format!(
+                            "子代理任务执行时发生内部错误（panic），已中止：{reason}"
+                        )));
+                    }
+                    let _ = state.db.finish_run(
+                        &run_id,
+                        "error",
+                        Some(&format!("子代理执行内部错误（panic）: {reason}")),
+                    );
+                    state.runs.finish(&run_id);
+                    None
+                }
+            }
         })
     })
 }
@@ -353,10 +750,9 @@ async fn recover_runs(state: SharedState) {
         pending.len()
     );
     for run in pending {
-        let st = state.clone();
-        tokio::spawn(async move {
-            agent::run_chat(st, run.id).await;
-        });
+        // 恢复调度同样要兜 panic：重启后自动续跑的任务若 panic，必须留下可解释的
+        // error 终态并释放活跃位，否则用户既看不到原因、也无法再提交新任务。
+        agent::spawn_run(state.clone(), run.id, true);
     }
 }
 

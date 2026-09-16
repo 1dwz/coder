@@ -31,6 +31,9 @@ pub struct PendingInput {
     pub id: i64,
     pub content: String,
     pub images: Option<String>,
+    /// 插入锚点：插入当下「本轮用户消息」的 messages.id。
+    /// agent 据此把插入消息落在回合输出**之前**（不再因为 id 自增漂到下方）。
+    pub anchor_message_id: Option<i64>,
 }
 
 /// 活跃任务的内存状态：出向广播 + 取消信号 + 入向输入队列。
@@ -59,10 +62,7 @@ impl RunManager {
     /// 当前活跃 entry 数（内存自省/健康端点用）。正常应 ≈ 正在执行的任务数，
     /// 长期运行下若持续上涨即为 entry 未释放的信号。
     pub fn active_count(&self) -> usize {
-        self.active
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// 创建任务并入库（pending）。同 session 已有活跃 run → Err。
@@ -143,6 +143,25 @@ impl RunManager {
         })
     }
 
+    /// 取指定 run 的事件出口（**不注册/不新建**，仅复用已存在 entry 的广播通道）。
+    /// 与 [`Self::sink_for_session`] 的区别：按 run_id 精确取，无活跃 entry → None。
+    ///
+    /// 用于任务已被 `ensure_active` 注册后的**异常收尾**（如 [`crate::agent::spawn_run`]
+    /// 捕获到 panic 后仍要往该 run 的事件流里写一条 Error），此时不应新建 entry——
+    /// 否则收尾本身会给一个即将消失的 run 重新注册活跃位。
+    pub fn sink_for_run(&self, run_id: &str) -> Option<RunSink> {
+        let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(run_id)?;
+        Some(RunSink {
+            run_id: run_id.to_string(),
+            bcast: entry.bcast.clone(),
+            cancel: entry.cancel.subscribe(),
+            db: self.db.clone(),
+            last_error: Arc::new(Mutex::new(None)),
+            inbox: entry.inbox.clone(),
+        })
+    }
+
     /// 取某会话当前活跃 run 的 id（无活跃 run → None）。
     /// 用于「运行中插入输入」时定位目标任务。
     pub fn active_run_for_session(&self, session_id: &str) -> Option<String> {
@@ -157,11 +176,20 @@ impl RunManager {
     /// 返回 `Ok(None)` 表示该 run 当前没有活跃 entry（未启动或已结束）——调用方据此
     /// 决定拒绝（任务已结束，应改用普通提交）或走别的路径；此时不入库，避免留下永远
     /// 无法被消费的孤儿输入。
+    ///
+    /// `anchor_message_id` 为插入锚点（插入当下「本轮用户消息」的 messages.id）；
+    /// 为 None 时退回「本会话最后一条真实用户消息」（重试/刷新后重建时使用）。锚点
+    /// 仅影响**呈现位置**，不影响注入时机。
+    ///
+    /// 多条待生效输入按提交顺序排队，并在轮边界按 FIFO 顺序注入。
+    /// 调用方若需要幂等重试，应使用请求层的请求标识避免重复提交。
     pub fn request_input(
         &self,
         run_id: &str,
+        session_id: &str,
         content: &str,
         images: Option<&str>,
+        anchor_message_id: Option<i64>,
     ) -> anyhow::Result<Option<RunInput>> {
         // 先确认活跃，再落库：反过来会留下无主输入（任务已结束时没人消费）
         let inbox = {
@@ -171,15 +199,20 @@ impl RunManager {
                 None => return Ok(None),
             }
         };
+        // 锚点：调用方未给就定位到本会话最后一条真实用户消息（排除已插入的 input 行，
+        // 使连续插入始终挂靠同一条原始提问，而不是叠在上一条插入下面）
+        let anchor = match anchor_message_id {
+            Some(a) => Some(a),
+            None => self.db.last_user_message_id(session_id)?,
+        };
+        let mut q = inbox.lock().unwrap_or_else(|e| e.into_inner());
         let input = self.db.push_run_input(run_id, content, images)?;
-        inbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(PendingInput {
-                id: input.id,
-                content: content.to_string(),
-                images: images.map(String::from),
-            });
+        q.push(PendingInput {
+            id: input.id,
+            content: content.to_string(),
+            images: images.map(String::from),
+            anchor_message_id: anchor,
+        });
         Ok(Some(input))
     }
 
@@ -319,6 +352,14 @@ impl RunSink {
         *self.cancel.borrow()
     }
 
+    /// 取取消信号的**独立接收端**（供工具层在 `select!` 中等待）。
+    ///
+    /// 使用 `watch::Receiver::clone` 而非共享 `&self.cancel`：多次 `clone` 各自独立跟踪
+    /// 版本号，不会互相「已读」把对方的唤醒吃掉——工具层与循环边界可同时等待同一信号。
+    pub fn cancel_receiver(&self) -> watch::Receiver<bool> {
+        self.cancel.clone()
+    }
+
     /// 等待取消信号。使用独立 receiver，避免与同步状态检查争用 watch receiver。
     pub async fn cancelled_changed(&self) -> bool {
         let mut cancel = self.cancel.clone();
@@ -350,9 +391,9 @@ impl RunSink {
     pub fn restore_inputs(&self, items: Vec<PendingInput>) {
         let mut q = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
         for it in items {
-            let dup = q.iter().any(|x| {
-                (it.id != 0 && x.id == it.id) || (it.id == 0 && x.content == it.content)
-            });
+            let dup = q
+                .iter()
+                .any(|x| (it.id != 0 && x.id == it.id) || (it.id == 0 && x.content == it.content));
             if !dup {
                 q.push(it);
             }
@@ -509,9 +550,18 @@ mod tests {
             .expect("应能注册活跃 entry");
 
         // 入队两条 → 内存与库各有两条（库是权威，重启可恢复）
-        let a = rm.request_input(&run.id, "第一条纠偏", None).unwrap().unwrap();
+        let a = rm
+            .request_input(&run.id, &s.id, "第一条纠偏", None, None)
+            .unwrap()
+            .unwrap();
         let b = rm
-            .request_input(&run.id, "第二条补充", Some(r#"[{"mime":"image/png","data":"AA=="}]"#))
+            .request_input(
+                &run.id,
+                &s.id,
+                "第二条补充",
+                Some(r#"[{"mime":"image/png","data":"AA=="}]"#),
+                None,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(a.run_id, run.id);
@@ -532,7 +582,9 @@ mod tests {
         // 无活跃 entry → 拒绝且不入库
         rm.finish(&run.id);
         assert!(
-            rm.request_input(&run.id, "任务已结束", None).unwrap().is_none(),
+            rm.request_input(&run.id, &s.id, "任务已结束", None, None)
+                .unwrap()
+                .is_none(),
             "无活跃 entry 必须返回 None"
         );
         assert_eq!(
@@ -548,7 +600,8 @@ mod tests {
     /// （崩溃窗口不丢输入）；已回填的则不再取出（不重复注入）。
     #[test]
     fn 未回填的补入输入在重启后重取() {
-        let dir = std::env::temp_dir().join(format!("coder-runs-input-recover-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("coder-runs-input-recover-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
@@ -556,7 +609,9 @@ mod tests {
 
         let rm = RunManager::new(db.clone());
         let sink = rm.ensure_active(&run.id, &s.id).expect("注册 entry");
-        rm.request_input(&run.id, "崩溃前插入", None).unwrap().unwrap();
+        rm.request_input(&run.id, &s.id, "崩溃前插入", None, None)
+            .unwrap()
+            .unwrap();
         let _ = sink.take_inputs();
         rm.finish(&run.id);
 
@@ -594,7 +649,11 @@ mod tests {
 
         assert_eq!(db.dequeue_run(&s.id).unwrap().unwrap().content, "任务A");
         assert_eq!(db.dequeue_run(&s.id).unwrap().unwrap().content, "任务B");
-        assert_eq!(db.list_queued_runs(&s.id).unwrap().len(), 1, "取出的已被删除");
+        assert_eq!(
+            db.list_queued_runs(&s.id).unwrap().len(),
+            1,
+            "取出的已被删除"
+        );
 
         // 撤销一条
         let c = db.dequeue_run(&s.id).unwrap().unwrap();
@@ -609,6 +668,46 @@ mod tests {
         db.enqueue_run(&s.id, "任务E", None).unwrap();
         db.delete_session(&s.id).unwrap();
         assert_eq!(db.list_queued_runs(&s.id).unwrap().len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 任务交接**不得出现可观测空窗**：一个 run 终态后、队列下一条被提升前，
+    /// 「无活跃 run 且队列为空」这个状态会让侧栏标记熄灭（用户看到「任务完成后标记还亮着/
+    /// 闪一下」的反面：交接瞬间灭掉）。
+    ///
+    /// 这里在 **DB 层**钉住让「提前推进队列」成立的前提（见 `agent::finalize_run` 的注释）：
+    /// `finish_run` 把旧 run 置为终态后，**同一个会话立刻就能插入新 run**（不受
+    /// `idx_runs_one_active` 唯一活跃约束阻挡）。若这个前提被破坏（例如把 finish_run
+    /// 改成延后、或约束改成「每会话仅一条 run」），提前推进就会失败、空窗回来。
+    #[test]
+    fn 终态后可立即创建同会话新run_交接无空窗() {
+        let dir = std::env::temp_dir().join(format!("coder-runs-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+
+        // 旧 run：创建 → 置 running（模拟执行中）
+        let a = db.create_run_if_idle(&s.id, "旧任务", None, None).unwrap();
+        db.update_run_status(&a.id, "running").unwrap();
+        // 同会话再创建应被唯一活跃约束拒绝（前提校验：约束确实生效）
+        assert!(
+            db.create_run_if_idle(&s.id, "越位任务", None, None)
+                .is_err(),
+            "前提：活跃 run 未终态时不得插入同会话新 run"
+        );
+
+        // 队列里排好下一条
+        db.enqueue_run(&s.id, "下一条", None).unwrap();
+
+        // 关键路径：finish_run（等价 finalize 中对 DB 的那一步）
+        db.finish_run(&a.id, "done", None).unwrap();
+
+        // 此刻必须能立刻创建新 run —— 否则「先推进队列、后释放内存 entry」就会失败
+        let b = db
+            .create_run_if_idle(&s.id, "下一条", None, None)
+            .expect("旧 run 终态后应能立即创建同会话新 run（交接不空窗的前提）");
+        assert_ne!(a.id, b.id, "应是新的一条 run");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

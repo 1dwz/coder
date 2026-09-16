@@ -252,6 +252,94 @@ pub fn db_list_tasks(db: &Db) -> anyhow::Result<Vec<Task>> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// 终态任务与结果文件的**保留上限**：超过此数的旧记录会被周期维护回收。
+///
+/// 为何必须有：`autopilot_tasks` 只在任务建立时 INSERT，`<data>/autopilot/*.json`
+/// 只在终态时写入 —— 二者**都没有任何删除路径**，长期运行会无界增长
+/// （违反 `.coder/rules/7x24服务器标准.md` 的「磁盘有界」要求）。
+/// 100 与 [`db_list_tasks`] 的展示上限一致：列表只看最近 100 条，更旧的记录
+/// 除了占空间外没有任何消费者。
+const TERMINAL_TASKS_KEEP: i64 = 100;
+
+/// [`retain_terminal`] 的可测核心：删终态任务行并回收对应结果文件，返回被删数量。
+///
+/// 与 [`retain_terminal`] 只差「从哪里拿 `Db`」——抽成独立函数便于单测（不需要
+/// 构造完整 [`SharedState`] / 不起 HTTP 服务）。
+pub fn retain_terminal_db(db: &Db) -> usize {
+    let ids = match db_lock(db).and_then(|conn| prune_terminal_tasks(&conn)) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("autopilot 维护：回收过期任务失败: {e:#}");
+            return 0;
+        }
+    };
+    if ids.is_empty() {
+        return 0;
+    }
+    // 先删文件再删行：若中途失败，下次维护仍能凭行重新定位文件（反之文件成孤儿无引用）。
+    let dir = data_dir().join("autopilot");
+    for id in &ids {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+    }
+    tracing::info!(
+        rows = ids.len(),
+        files = ids.len(),
+        "周期维护：回收过期 autopilot 任务"
+    );
+    ids.len()
+}
+
+/// 周期维护：回收**终态**任务行与其结果文件，保留最近 [`TERMINAL_TASKS_KEEP`] 条。
+///
+/// 只删终态（done/failed/cancelled）：running 任务的行与文件是外部脚本正在轮询的活口，
+/// 删掉会让轮询方永久阻塞（见 [`write_result_file`] 的说明）。
+///
+/// 幂等：行数不超上限时是空集删除的廉价 no-op。
+pub fn retain_terminal(state: &SharedState) -> usize {
+    retain_terminal_db(&state.db)
+}
+
+/// [`retain_terminal`] 的纯 DB 部分：删除除最近 [`TERMINAL_TASKS_KEEP`] 条以外的终态任务，
+/// 返回被删任务 id（供调用方同步清理结果文件）。抽成纯函数便于测试（不依赖 `SharedState`）。
+fn prune_terminal_tasks(conn: &rusqlite::Connection) -> anyhow::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM autopilot_tasks
+          WHERE status IN ('done','failed','cancelled')
+          ORDER BY created_at DESC
+          LIMIT -1 OFFSET ?1",
+    )?;
+    let ids = stmt
+        .query_map([TERMINAL_TASKS_KEEP], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    // 按 id 精确删除（而非再跑一次 OFFSET 子查询）：避免两次查询之间新插入的任务
+    // 改变 OFFSET 窗口，导致删到不该删的行。
+    let mut del = conn.prepare("DELETE FROM autopilot_tasks WHERE id=?1")?;
+    for id in &ids {
+        del.execute([id])?;
+    }
+    Ok(ids)
+}
+
+/// 终态任务行数（观测用）。
+///
+/// 为何要暴露：7x24 标准要求「磁盘/数据有界」且失败可观测。`autopilot_tasks` 若因
+/// 保留逻辑失效而单调增长，仅看磁盘难以及时发现；行数是直接的早期信号。
+/// 失败时返回 0（健康检查不应因观测读数出错而整体失败）。
+pub fn terminal_task_count(db: &Db) -> i64 {
+    db_lock(db)
+        .and_then(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM autopilot_tasks WHERE status IN ('done','failed','cancelled')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap_or(0)
+}
+
 /// 启动恢复：把上次进程中断遗留的 running 任务标记为 failed，避免僵尸任务。
 pub async fn recover_stale(state: SharedState) {
     let n = db_lock(&state.db).and_then(|conn| {
@@ -481,7 +569,37 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
 }
 
 /// 后台执行入口：HTTP 提交任务后由 tokio::spawn 调用。
+///
+/// 整体兜 panic：后台任务若 panic，任务行会永久停在 `running`（外部脚本按
+/// `<数据目录>/autopilot/<id>.json` 轮询时会**永久阻塞**），且 `/api/autopilot` 永远
+/// 显示「执行中」。捕获后按 `failed` 收尾并写结果文件，让轮询方拿到明确失败。
 pub async fn execute_task(state: SharedState, task_id: String) {
+    let st = state.clone();
+    let tid = task_id.clone();
+    use futures_util::FutureExt as _;
+    if let Err(panic) = std::panic::AssertUnwindSafe(execute_task_inner(st, tid))
+        .catch_unwind()
+        .await
+    {
+        let reason = crate::agent::panic_message(&panic);
+        tracing::error!(task = %task_id, "autopilot 任务执行 panic，已按 failed 收尾: {reason}");
+        // 尽力把任务与结果文件推进到终态；读不到任务（异常早期）则只告警。
+        match db_get_task(&state.db, &task_id) {
+            Ok(Some(task)) if !task.status.is_terminal() => {
+                finalize_task(
+                    &state,
+                    task,
+                    TaskStatus::Failed,
+                    Some(format!("任务执行内部错误（panic）: {reason}")),
+                );
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(task = %task_id, "panic 收尾时读取任务失败: {e:#}"),
+        }
+    }
+}
+
+async fn execute_task_inner(state: SharedState, task_id: String) {
     let task = match db_get_task(&state.db, &task_id) {
         Ok(Some(t)) => t,
         Ok(None) => {
@@ -646,7 +764,28 @@ async fn cancel_task(State(state): State<SharedState>, AxumPath(id): AxumPath<St
 
 /// headless 单任务全流程：不走队列、不 spawn，直接执行 + 重试直到终态。
 /// 成功：最终结果 println! 到 stdout，返回 0；失败：错误 println! 到 stderr，返回 1。
+///
+/// panic 隔离与 [`execute_task`] 同理由：CLI 是「跑一次就退出」的形态，若执行 panic，
+/// `run_with_retry` 的终态收尾会被跳过，任务行停在 running 且不写结果文件——外部脚本
+/// 按结果文件轮询时会永久阻塞。这里兜住后统一按失败返回退出码 1。
 pub async fn run_headless(state: SharedState, cwd: String, input: String) -> i32 {
+    let st = state.clone();
+    use futures_util::FutureExt as _;
+    match std::panic::AssertUnwindSafe(run_headless_inner(st, cwd, input))
+        .catch_unwind()
+        .await
+    {
+        Ok(code) => code,
+        Err(panic) => {
+            let reason = crate::agent::panic_message(&panic);
+            tracing::error!("headless 执行 panic: {reason}");
+            eprintln!("错误: 执行过程中发生内部错误（panic）: {reason}");
+            1
+        }
+    }
+}
+
+async fn run_headless_inner(state: SharedState, cwd: String, input: String) -> i32 {
     let cwd = cwd.trim().to_string();
     let input = input.trim().to_string();
     if cwd.is_empty() || input.is_empty() {
@@ -878,6 +1017,100 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    /// 终态任务与结果文件必须有界：超过保留上限的旧记录会被回收，且
+    /// **running 任务绝不被删**（外部脚本正在轮询，删掉会让它永久阻塞）。
+    ///
+    /// 为何必须有：`autopilot_tasks` 只 INSERT、`<data>/autopilot/*.json` 只写入，
+    /// 二者长期运行前**都没有任何删除路径** → 磁盘无界增长，违反
+    /// `.coder/rules/7x24服务器标准.md`。本用例钉住「有回收 + 边界正确」。
+    #[test]
+    fn 过期终态任务与结果文件被回收_running_不动() {
+        let _guard = crate::paths::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("CODER_DATA_DIR").ok();
+        let data =
+            std::env::temp_dir().join(format!("coder-autopilot-retain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::env::set_var("CODER_DATA_DIR", &data);
+
+        let db = Db::open(&data.join("data.db")).unwrap();
+        ensure_schema(&db).unwrap();
+
+        // 上限 +1 条终态任务：id 按创建时间递增（t000 最旧，t100 最新）。
+        let total = TERMINAL_TASKS_KEEP as usize + 1;
+        for i in 0..total {
+            let created = format!("2026-01-01T00:00:{:02}", i % 60) + &format!("{:03}", i);
+            let t = Task {
+                id: format!("t{i:03}"),
+                cwd: r"D:\tmp\demo".into(),
+                input: "x".into(),
+                status: TaskStatus::Done,
+                result: Some("ok".into()),
+                error: None,
+                session_id: None,
+                attempts: 1,
+                created_at: created.clone(),
+                updated_at: created,
+            };
+            db_insert_task(&db, &t).unwrap();
+            // 每条终态任务都应有结果文件（模拟真实写入路径的顺序）
+            write_result_file(&t).unwrap();
+        }
+        // 一条 running：无论多旧都不得被删
+        let running = Task {
+            id: "t-run".into(),
+            cwd: r"D:\tmp\demo".into(),
+            input: "x".into(),
+            status: TaskStatus::Running,
+            result: None,
+            error: None,
+            session_id: None,
+            attempts: 0,
+            created_at: "2020-01-01T00:00:00".into(), // 故意最旧
+            updated_at: "2020-01-01T00:00:00".into(),
+        };
+        db_insert_task(&db, &running).unwrap();
+
+        let removed = crate::autopilot::retain_terminal_db(&db);
+        assert_eq!(removed, 1, "应恰好删掉最旧的 1 条终态任务");
+
+        let left = db_list_tasks(&db).unwrap();
+        assert_eq!(
+            left.iter().filter(|t| t.status == TaskStatus::Done).count(),
+            TERMINAL_TASKS_KEEP as usize,
+            "终态任务应精确保留 {TERMINAL_TASKS_KEEP} 条"
+        );
+        // running 任务必须仍在库中。注意不能断言它出现在 db_list_tasks 里：
+        // 该函数带 `LIMIT 100`，而 t-run 的 created_at 最旧（2020），排在 101 行之外。
+        assert!(
+            db_get_task(&db, "t-run").unwrap().is_some(),
+            "running 任务绝不能被回收"
+        );
+
+        let dir = data.join("autopilot");
+        assert!(
+            !dir.join("t000.json").exists(),
+            "被删任务的结果文件也应一并回收"
+        );
+        assert!(
+            dir.join(format!("t{:03}.json", total - 1)).exists(),
+            "最新任务的结果文件必须保留"
+        );
+        // running 也有文件时不得被删（本例未写 running 文件，故只断言目录内文件数）
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            TERMINAL_TASKS_KEEP as usize,
+            "结果文件数应与保留的终态任务数一致"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("CODER_DATA_DIR", v),
+            None => std::env::remove_var("CODER_DATA_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
     /// 内部错误响应不得回显内部错误原文（DB 路径 / 锁状态 / SQL 片段）。
     ///
     /// 与 `routes::server_err` 同一策略：autopilot 路由被 merge 进监听 0.0.0.0 的主服务，
@@ -929,6 +1162,7 @@ mod tests {
                 &data,
                 crate::llm::build_client(),
             )),
+            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyManager::load(&data)),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });

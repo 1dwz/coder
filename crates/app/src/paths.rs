@@ -7,12 +7,21 @@
 //!
 //! ```text
 //! <数据目录>/data.db      SQLite（会话/消息/任务/设置）
-//! <数据目录>/mcp.json     MCP server 配置
+//! <数据目录>/mcp.json     MCP server 全局配置
 //! <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
 //! <数据目录>/agents/      子代理类型目录（每个类型一个 .md）
 //! <数据目录>/system.md        全局默认身份文件
 //! <数据目录>/system_append.md 全局追加指令文件
 //! <数据目录>/autopilot/   无人值守产物
+//! ```
+//!
+//! 项目级配置（相对于项目根目录，即 `CODER_PROJECT_DIR` 或进程工作目录）
+//! 位于 `<项目根>/.coder/` 下，优先级高于同名全局配置：
+//!
+//! ```text
+//! <项目根>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局）
+//! <项目根>/.coder/system.md         项目级身份
+//! <项目根>/.coder/rules/            项目级规则
 //! ```
 //!
 //! # 覆盖优先级
@@ -108,6 +117,27 @@ pub fn skills_dir() -> PathBuf {
     data_dir().join("skills")
 }
 
+/// 项目根目录（用于解析项目级 `.coder/` 配置）。
+///
+/// 优先级：环境变量 `CODER_PROJECT_DIR`（显式指定，最高优先）→ 进程当前工作目录。
+/// 两者都不可用时回落到 `.`（相对路径，由调用方拼接相对路径仍安全）。
+///
+/// 只做路径解析、不落盘，也不做存在性校验：项目级配置缺失即视为「无覆盖」。
+pub fn project_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("CODER_PROJECT_DIR") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// 项目级配置目录名（相对项目根）：`.coder`。
+///
+/// 项目级配置（MCP / 身份 / 规则等）统一置于 `<项目根>/.coder/` 下。
+pub const PROJECT_CONFIG_DIR: &str = ".coder";
+
 /// 全局默认身份文件（`<数据目录>/system.md`），作为项目级 `.coder/system.md` 的兜底。
 pub fn system_identity_path() -> PathBuf {
     data_dir().join("system.md")
@@ -165,5 +195,22 @@ mod tests {
         let d = data_dir();
         assert_eq!(d.file_name().and_then(|s| s.to_str()), Some(APP_DIR_NAME));
         std::env::remove_var("CODER_DATA_DIR");
+    }
+
+    /// 项目根解析：显式 `CODER_PROJECT_DIR` 优先且原样返回；项目级配置目录名固定 `.coder`。
+    #[test]
+    fn project_dir_env_override() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("CODER_PROJECT_DIR").ok();
+        std::env::set_var("CODER_PROJECT_DIR", r"D:\proj\demo");
+        assert_eq!(project_dir(), PathBuf::from(r"D:\proj\demo"));
+        assert_eq!(PROJECT_CONFIG_DIR, ".coder");
+        // 空白视为未设置：回落到进程工作目录（只断言非空，不锁定具体路径）
+        std::env::set_var("CODER_PROJECT_DIR", "  ");
+        assert!(!project_dir().as_os_str().is_empty());
+        match prev {
+            Some(v) => std::env::set_var("CODER_PROJECT_DIR", v),
+            None => std::env::remove_var("CODER_PROJECT_DIR"),
+        }
     }
 }

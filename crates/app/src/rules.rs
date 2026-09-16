@@ -579,7 +579,10 @@ mod tests {
             names,
             vec![".git/", ".gitignore", "crates/", "Cargo.toml", "build.ps1"]
         );
-        assert!(names.contains(&"crates/".to_string()), "目录应带尾随 / 列出");
+        assert!(
+            names.contains(&"crates/".to_string()),
+            "目录应带尾随 / 列出"
+        );
 
         let rendered = render_root_files(&names);
         assert!(rendered.starts_with("工作区根目录下的一层条目"));

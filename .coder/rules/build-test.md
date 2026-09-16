@@ -1,6 +1,19 @@
 # 构建与自迭代
 
-本工作区的每一次构建都是一次「自我迭代」：coder 服务器正在运行的任务就是执行这次构建的 agent 本身。构建把新产物写入 `dist\coder\coder.exe.new`，**替换与重启全部交给外部看门狗**；看门狗把它替换为 `coder.exe` 并重启服务器，服务器启动时自动恢复被中断的任务并继续执行同一目标。因此可以真正做到「改自己 → 编译自己 → 重启自己 → 接着干」。
+本工作区的每一次构建都是一次「自我迭代」：coder 服务器正在运行的任务就是执行这次构建的 agent 本身。构建把新产物写入 `dist\coder\coder.exe.new`，**替换与重启由外部看门狗 `RoboTask.exe` 自动完成**（本仓库内没有任何看门狗脚本，看门狗是仓库外的第三方工具）；重启后服务器自动恢复被中断的任务并继续执行同一目标。因此可以真正做到「改自己 → 编译自己 → 重启自己 → 接着干」。
+
+## 谁负责替换与重启：仓库外的 RoboTask.exe 看门狗自动完成
+
+> 曾长期误记为「有外部看门狗自动完成替换与重启」，后来又被「已实测推翻、没有看门狗」的结论回滚；
+> 2026-09-15 再次实测确认：**看门狗确实存在**，它是 `C:\Program Files\RoboTask\RoboTask.exe`。
+
+- 实测判据（**必须查父进程**）：`coder.exe` 的 `ParentProcessId` 指向 `RoboTask.exe`。
+  搜 `Get-ScheduledTask` / `Get-Service` **都为空**——「搜不到计划任务或服务」不等于「没有看门狗」。
+- `build.ps1` 只做「编译 + 复制为 `dist\coder\coder.exe.new` + 等 5 秒」，**不**替换 `coder.exe`、**不**重启进程；
+  替换与重启由 RoboTask 在 `.new` 出现后自动完成（实测构建完成约 2 秒后生效）。- **不要**手工替换/重启 `coder.exe`：会与 RoboTask 争抢文件造成重启竞态。构建完等几秒即可。
+- 确认「替换真的生效」的证据（替换 `.new` 前先确认服务确实在跑）：
+  `target\release\coder.exe` 与 `dist\coder\coder.exe` 的 `Get-FileHash` 相等，
+  且 `Get-Process coder` 的 `StartTime` ≈ `dist\coder\coder.exe` 的 `LastWriteTime`。
 
 ## 强制使用 build.ps1 构建
 
@@ -14,10 +27,10 @@ build.ps1 的关键行为（参见脚本本身）：
 1. 环境检查 `cargo` / `node` / `npm`。
 2. 构建前端（`frontend`，可 `-SkipFrontend` 跳过）。
 3. `cargo build --release --workspace`。
-4. 把 `target\release\coder.exe` 复制为 `dist\coder\coder.exe.new`（该文件不被运行进程占用，因此无需停进程、无需停看门狗）。
-5. 等待 5 秒，由外部看门狗把 `coder.exe.new` 替换为 `coder.exe` 并重启服务器。
+4. 把 `target\release\coder.exe` 复制为 `dist\coder\coder.exe.new`（该文件不被运行进程占用，因此无需先停进程）。
+5. 等待 5 秒后返回。**替换 `coder.exe` 与重启服务器由 RoboTask 看门狗完成**，不是本脚本职责，也不需要 agent 手工介入。
 
-build.ps1 **不**终止任何进程、**不**覆盖 `dist\coder\coder.exe`；替换与重启职责完全在看门狗。
+build.ps1 **不**终止任何进程、**不**覆盖 `dist\coder\coder.exe`。
 
 ## 自迭代闭环
 
@@ -25,7 +38,7 @@ build.ps1 **不**终止任何进程、**不**覆盖 `dist\coder\coder.exe`；替
 agent 在 coder 内执行任务
    → 改源码
    → pwsh ./build.ps1           （编译 + 复制为 dist\coder\coder.exe.new）
-   → 外部看门狗监控到 coder.exe.new → 替换为 coder.exe 并重启服务器
+   → RoboTask 看门狗自动把 coder.exe.new 替换为 coder.exe 并重启服务器
    → 启动时 recover_runs（main.rs）把上次未完成的 pending/running 任务重新调度
    → 被中断的任务从最后一个完整边界继续
    → 若还需要改，重复以上步骤
@@ -33,7 +46,6 @@ agent 在 coder 内执行任务
 
 支撑机制（均为已实现代码，不是设想）：
 
-- **外部看门狗**：监控 `dist\coder\coder.exe.new` 的出现，将其替换为 `dist\coder\coder.exe` 并重启服务器。替换与重启是看门狗的**唯一职责**，不要绕过它自行停进程或覆盖 `coder.exe`。看门狗在本仓库之外运行，本仓库不负责实现它。
 - **任务自动恢复** `recover_runs`（`crates/app/src/main.rs`，在 `bootstrap()` 之后、启动 HTTP 服务之前调用）：读取 `runs` 表中状态为 `pending` / `running` 的记录（`db.rs::list_recoverable_runs`），对每个任务重新 `tokio::spawn(agent::run_chat(st, run.id))`，把任务重新调度执行。
 - **上下文重建**：恢复时任务上下文由 DB 消息重建（user 消息幂等插入，工具循环缺口由 `heal_orphan_tool_calls` 自愈），因此从最后一个完整边界继续，不重复已完成的工具结果。
 - **事件日志即唯一事实源**：`run_events` 表完整记录流式事件，恢复后视图可从事件日志重放重建（见 `docs/DESIGN-task-persistence.md`）。
@@ -41,9 +53,8 @@ agent 在 coder 内执行任务
 ## 执行自迭代任务时的约定
 
 - **改完必须构建**：任何影响运行中服务器行为的源码改动，交付前都要跑通 `build.ps1`，否则新旧代码不一致。
-- **重启由看门狗触发，会中断当前进程**：`build.ps1` 写入 `coder.exe.new` 后，看门狗替换并重启服务器——如果被重启的正是你自己，那么当前轮对话随之中断。这是预期行为，不是错误。
-- **不要自行停进程或覆盖 coder.exe**：替换与重启一律交给看门狗，手动操作会与看门狗争抢文件、导致重启竞态。
-- **恢复从边界继续**：重启后 `recover_runs` 会把你正在进行的任务接着跑。恢复时若某个**正在执行中的工具**结果丢失（进程内状态无法跨进程恢复），你会收到一段占位说明，据此自行决定重试或调整。
+- **重启由 RoboTask 看门狗自动触发，会中断当前进程**：`.new` 被替换并重启服务器后，如果被重启的正是你自己，那么当前轮对话随之中断。这是预期行为，不是错误。
+- **不要与其它动作争抢 coder.exe**：替换与重启由 RoboTask 独占执行，agent 不得手工替换/重启，避免并发争抢文件导致重启竞态。- **恢复从边界继续**：重启后 `recover_runs` 会把你正在进行的任务接着跑。恢复时若某个**正在执行中的工具**结果丢失（进程内状态无法跨进程恢复），你会收到一段占位说明，据此自行决定重试或调整。
 - **一个任务目标贯穿多轮重启**：把「改 → 构建 → 重启 → 继续」视为同一个任务的多个阶段，不要因为进程重启就把任务当成失败重来。
 - **失败退出码**：`build.ps1` 通过 `$ErrorActionPreference = 'Stop'` 保证任一步失败即中止；失败时先修错误再重跑，不要带着编译错误进入下一轮重启。
 

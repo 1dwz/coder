@@ -55,9 +55,29 @@ tool 结果之间，破坏配对，上游以 400「tool calls and tool results d
 
 ## 易踩的坑
 
+- 队列深度有上限 `Db::MAX_QUEUE_PER_SESSION = 100`（**按会话**，非全局）。`enqueue_run` 超限返回
+  类型化错误 `db::QueueFull`（`Display` 给出中文原因），`queue_run` 路由映射为 **429** +
+  `{"error": "该会话的待执行队列已满（上限 100 条）…"}`。**不要**按错误字符串匹配来分支——
+  用 `e.is::<crate::db::QueueFull>()`（字符串匹配会因改文案而悄悄退回 500）。
+  计数与 INSERT 在同一持锁区间内完成，并发入队不会双双越界。
+- 会话**空闲**时入队即出队（`promote_queued_now`），所以连续入队看不到队列堆积；
+  要观察「稳定在上限」必须让会话保持忙。
 - `promote_queued_run` 必须是**同步**函数：它与 `run_dispatch` 互相调用，任何一方是 async 都会让
   编译器在 auto trait 边界处陷入类型循环（E0391）或推断不出 Send（tokio::spawn 要 Send）。
 - `validate_input` 是 `/api/chat`、`/runs/:id/input`、`/sessions/:id/queue` 三入口共用的上限校验，
   新增输入入口必须走它，否则会绕过 1 MiB 正文 / 8 MiB 图片上限。
-- 改动 `.coder/rules/` 或 doc 注释时勿把空格清理与注释行合并——曾因此把 `#[tokio::test]` 挤进
-  文档注释行尾，导致测试静默不再运行（clippy 报 "function is never used" 是唯一线索）。
+
+## 侧栏「运行中」标记（`frontend/src/sessionRunning.js`）
+
+判定口径**集中在纯模块** `frontend/src/sessionRunning.js`（`isSessionRunning` / `sessionRunningPhase` /
+`hasAnyRunningSession`），`App.jsx` 的 `SessionRow` 与轮询节奏 `anyRunningRef` 共用它——
+**不要在两处各写一遍**，口径漂移会表现为「标记亮着但用慢节奏轮询」。
+
+**判据必须包含 `queued`，不能只看 `active_run`**：
+`isSessionRunning(s) = active_run.status ∈ {pending, running} || s.queued > 0`。
+
+为什么（这是用户报的真实症状「任务完成后标记还亮着/闪一下」的根因）：后端在任务交接时先
+`finalize_run`（旧 run 落 done、释放 entry）**再** `promote_queued_run`（dequeue 使 `queued` 减一、
+随后创建新 run）。这两个动作之间，会话摘要会短暂满足「无活跃 run」；若只看 `active_run`，
+标记会在交接瞬间熄灭/闪烁。`queued > 0` 是同一事实的**先行可见信号**，用它兜住窗口。
+**别把 `queued` 从判据里删掉**（有单测钉住，见 `sessionRunning.test.mjs`，随 `npm test` 运行）。

@@ -130,6 +130,38 @@ pub fn builtins() -> Vec<Agent> {
     ]
 }
 
+/// 在 `after_open`（已剥掉开头 `---` 与其后换行的正文）中找 frontmatter 结束分隔行。
+///
+/// 返回 `(frontmatter_end, body_start)`，两个下标**保证落在字符边界上**（全部由
+/// `str::find` 的返回值推导，不做任何手写算术偏移）。
+///
+/// 判定规则：某行 trim 后恰为 `---` 才算结束分隔行。因此正文里行内出现的 `---`
+/// （如 `name: a---中`）不再被误判，也不会切出非字符边界的下标。
+fn find_frontmatter_end(after_open: &str) -> Option<(usize, usize)> {
+    let mut line_start = 0usize;
+    while line_start <= after_open.len() {
+        let rest = &after_open[line_start..];
+        let line_end = match rest.find('\n') {
+            Some(i) => line_start + i,
+            None => after_open.len(),
+        };
+        if after_open[line_start..line_end].trim() == "---" {
+            // 跳过该行及其换行：`line_end` 指向 `\n`（或字符串末尾）。
+            let body_start = if line_end < after_open.len() {
+                line_end + 1 // '\n' 是 ASCII，+1 必为字符边界
+            } else {
+                line_end
+            };
+            return Some((line_start, body_start));
+        }
+        if line_end >= after_open.len() {
+            return None;
+        }
+        line_start = line_end + 1;
+    }
+    None
+}
+
 /// 去掉 frontmatter，返回 `(name, description, when_to_use, tools, body)`。
 fn parse_frontmatter(text: &str) -> (String, String, String, Vec<String>, &str) {
     let mut name = String::new();
@@ -140,12 +172,17 @@ fn parse_frontmatter(text: &str) -> (String, String, String, Vec<String>, &str) 
     if !trimmed.starts_with("---") {
         return (name, desc, when, tools, text);
     }
+    // `"---"` 与 `"\r"` / `"\n"` 均为 ASCII，`starts_with` / `strip_prefix` 走的是
+    // 前缀匹配，切出的位置必落在字符边界上，故这三行的切片安全。
     let after_open = &trimmed[3..];
     let after_open = after_open.strip_prefix('\r').unwrap_or(after_open);
     let after_open = after_open.strip_prefix('\n').unwrap_or(after_open);
-    let end = after_open.find("\n---").map(|i| i + 1);
-    let (fm, body) = match end {
-        Some(i) => (&after_open[..i], &after_open[i + 4..]),
+    // 结束分隔符必须整行匹配：`\n---` 之后只允许行尾（`\n` / `\r\n` / 字符串末尾）。
+    // 不可用 `find("\n---")` + 固定偏移 4 —— 那会把 `\n---中` 这类**行内**出现的
+    // `---` 当成结束符，偏移落在多字节字符内部，`&after_open[i + 4..]` 直接 panic
+    // （`start of range should be a character boundary`，实测线上曾因此整个任务被强杀）。
+    let (fm, body) = match find_frontmatter_end(after_open) {
+        Some((fm_end, body_start)) => (&after_open[..fm_end], &after_open[body_start..]),
         None => (after_open, ""),
     };
     let clean = |v: &str| v.trim().trim_matches('"').trim_matches('\'').to_string();
@@ -306,10 +343,11 @@ pub fn find(cwd: &str, name: &str) -> Option<Agent> {
 
 /// 渲染「可用子代理类型」清单（名称 + 描述 + 何时用）——注入主 agent 上下文，
 /// 帮助其决定 `spawn_subagent` 的 `agent` 选型。**只含元数据，不含指令正文**。
+///
+/// 无论 `agents` 是否为空都返回非空文本：内置两类永远存在，空清单只会发生在调用方
+/// 传入空切片时；此时连「用 `agent` 字段指定类型、留空即 general」这一基本用法都无从得知，
+/// 返回空串等于静默丢失选型说明。
 pub fn render_catalog(agents: &[Agent]) -> String {
-    if agents.is_empty() {
-        return String::new();
-    }
     let mut out = String::from(
         "以下是本工作区可用的子代理类型。调用 `spawn_subagent` 时用 `agent` 字段指定类型，\n\
          该类型会带着自己的系统指令运行（这些指令不在你的上下文中）。留空 `agent` 则默认使用\n\
@@ -491,5 +529,53 @@ tools: [\"read_file\", \"run_command\", \"use_skill\"]
             assert!(a.instructions.contains("正文二。"));
             let _ = std::fs::remove_dir_all(&root);
         });
+    }
+
+    /// 回归护栏（线上曾整个任务被强杀）：正文行内出现 `---` 且紧跟多字节字符时，
+    /// 旧实现用 `find("\n---")` + 固定偏移 4 切片，偏移落在字符内部直接 panic。
+    /// 新实现只在**整行**等于 `---` 时结束 frontmatter，且下标全由 `find` 推导。
+    #[test]
+    fn 行内三横线不触发字符边界panic() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("inlinefm");
+            // 关键：进入 frontmatter 后，第一行末尾紧邻一个 3 字节汉字，
+            // 使旧实现的 `i + 4` 落在该汉字内部。
+            write_agent(&root, "x.md", "---\nname: x---\n中\n---\n正文。");
+            // 不 panic 即通过；同时定义仍被产出。
+            let agents = collect(&root.to_string_lossy());
+            assert_eq!(agents.len(), 3, "非法 frontmatter 也应按兜底路径产出定义");
+            assert!(!agents[2].instructions.is_empty());
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    /// 回归护栏：frontmatter 结束行必须**整行**为 `---`，行内 `---` 不得被当作结束符。
+    /// 旧实现会把 `\n---中` 当结束符，导致 frontmatter 被腰斩、正文错位。
+    #[test]
+    fn frontmatter结束符必须整行匹配() {
+        // 必须以 `---` 开头才会进入 frontmatter 解析分支。
+        let text = "---\nname: 名称\n描述含行内 ---中 不应结束\n---\n真正的正文";
+        let (name, _desc, _when, _tools, body) = parse_frontmatter(text);
+        assert_eq!(body, "真正的正文", "只有整行为 --- 时才结束 frontmatter");
+        assert_eq!(name, "名称");
+        // 未以 --- 开头时按「无 frontmatter」处理，正文即原文（不得 panic）。
+        let (n2, _d, _w, _t, b2) = parse_frontmatter("name: 名称\n\n---中\n---\n真正的正文");
+        assert_eq!(n2, "");
+        assert_eq!(b2, "name: 名称\n\n---中\n---\n真正的正文");
+    }
+
+    /// 回归护栏：任意 UTF-8 正文都不得 panic，且 body 必须是完整字符。
+    #[test]
+    fn frontmatter解析对多字节正文健壮() {
+        for tail in ["中", "🙂", "é", "文", "a"] {
+            let text = format!("---\nname: n\n---\n{tail}");
+            let (name, _d, _w, _t, body) = parse_frontmatter(&text);
+            assert_eq!(name, "n");
+            assert_eq!(body, tail);
+        }
+        let _ = find_frontmatter_end("");
+        let _ = find_frontmatter_end("---");
+        let _ = find_frontmatter_end("---\n");
+        let _ = find_frontmatter_end("中中中");
     }
 }

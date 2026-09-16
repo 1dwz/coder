@@ -25,26 +25,129 @@
 - 问题：`%TEMP%/coder-shell-tool/out-*.txt`（命令输出落盘）与 `<会话cwd>/.coder/tmp/paste*.txt`（大文本粘贴）原先都只在 `bootstrap` 清理一次——对不重启的进程等于没有清理。
 - 解法：`main.rs::spawn_maintenance` 周期任务（每小时 `MAINTENANCE_INTERVAL_SECS`，保留 24h `MAINTENANCE_KEEP_SECS`）统一回收。
 - 新增临时落盘必须接入该任务。清理函数做成「传入 cutoff 的纯函数」（`purge_spill_in` / `purge_paste_in`），便于用可控 cutoff 覆盖过期/未过期两侧边界。
+- **被回收的 cwd 必须多源收集，不能只取现存会话**（易漏，2026-09-15 实测修正）：
+  维护任务原先只遍历 `db.list_sessions_with_runs(false)` 拿 cwd。若产生 paste 文件的会话**被删除**
+  （`DELETE /api/sessions/:id` 会级联删掉 sessions/runs 行），或用户换了工作目录，
+  该 cwd 就再也不出现在这个列表里 → 其 `.coder/tmp` 下的过期 paste 文件**永不被扫**，磁盘单调增长。
+  实测（回归测试 `routes::tests::paste回收不能只依赖现存会话的cwd`）：删除会话后该 cwd 列表为空。
+  - 正确口径（`main.rs::spawn_maintenance`）：现存会话 cwd **∪** `pins::load`（置顶工作区）**∪** `std::env::current_dir()`，
+    再 `sort + dedup` 后逐个 `cleanup_paste_dir`。
+  - 三条来源都有界：置顶列表由用户手工维护，当前工作区恒为 1 个；每轮只做一次目录枚举 + 按 mtime 删除，不随运行时间增长。
+  - `runs` 表**不存 cwd**，会话删除后无 DB 残留可查，故不能靠「查库补 cwd」，必须靠上述兜底来源。
+- 回归测试钉住两条：`paste回收不能只依赖现存会话的cwd`（证明删除会话后 cwd 不再被枚举）、
+  `维护收集的cwd需多源以覆盖孤儿工作区`（证明多源收集后 live 与 orphan 都能被回收）。
 
 ### 数据库空间在运行期的回收
 
-- 问题：`reclaim_free_pages` 原先只在 `Db::open`（启动）调用。SQLite 删除行只把页标为空闲（`freelist_count`），**文件不会自己变小**；WAL 的自动 checkpoint 也只合并、不缩小 `-wal` 文件。因此长期不重启的进程，删数据后磁盘占用不下降（实测：删掉 783 条消息后主库仍是 41 MB，其中 11.2 MB 是空闲页；`-wal` 还挂着 34 MB）。
-- 解法：抽出公开入口 `db.rs::reclaim_free_pages_on`，启动期与运行期共用；新增 `Db::maintain_storage`，由 `spawn_maintenance` 每轮在 `spawn_blocking` 中调用。
-- 必须放在阻塞线程池：`VACUUM` 重写整库并长时间持写锁，直接在 async 任务里执行会卡住所有事件写入。
-- 必须显式 `PRAGMA wal_checkpoint(TRUNCATE)`：否则 WAL 停在最后一次自动 checkpoint 的大小。
-- 阈值 `VACUUM_FREELIST_RATIO = 0.25`：空闲页占比低于 25% 时不做 VACUUM（留空间给后续插入复用更划算）；空闲页为 0 时是两次 PRAGMA 读的廉价 early-return，可放心高频调用。
-- 实测效果：一次重启后主库 41.1 → 29.9 MB、WAL 34.4 → 1.3 MB，合计 75.5 → 31.2 MB（−59%），`freelist_count = 0`、`integrity_check = ok`。
+> 机制细节（`auto_vacuum` pragma 陷阱、`incremental_vacuum` 为何是 no-op、回归测试名）
+> 归 `.coder/memory/database-schema.md`「空闲页回收（踩过的坑）」；WAL 丢失风险归
+> `数据库丢失取证.md`。本节只记**运行期调度契约**。
+
+- 问题：`reclaim_free_pages` 原先只在 `Db::open`（启动）调用。SQLite 删除行只把页标为空闲
+  （`freelist_count`），**文件不会自己变小**；WAL 的自动 checkpoint 也只合并、不缩小 `-wal`。
+  因此长期不重启的进程，删数据后磁盘占用不下降。
+- 解法：抽出公开入口 `db.rs::reclaim_free_pages_on`，启动期与运行期共用；新增
+  `Db::maintain_storage`，由 `spawn_maintenance` 每轮在 `spawn_blocking` 中调用。
+- 必须放在**阻塞线程池**：`VACUUM` 重写整库并长时间持写锁，直接在 async 任务里执行会卡住所有事件写入。
+- 必须显式 `PRAGMA wal_checkpoint(TRUNCATE)`，且**每个返回分支都要做**（含 `freelist_count == 0`
+  的 early-return）——WAL 是否膨胀与空闲页数量无关。
+- 阈值 `VACUUM_FREELIST_RATIO = 0.25`：空闲页占比低于 25% 时不做 VACUUM（留空间给后续插入复用更划算）；
+  空闲页为 0 时是两次 PRAGMA 读的廉价 early-return，可放心高频调用。
 
 ### 健康自省
 
 - 位置：`crates/app/src/health.rs::snapshot`，路由 `GET /api/health`。
-- 指标：`status`、`uptime_secs`、`rss_bytes`、`db{ok,main_bytes,wal_bytes,shm_bytes,total_bytes,active_runs}`、`runs.active_entries`、`tasks{total,running}`。
+- 指标：`status`、`uptime_secs`、`rss_bytes`、`db{ok,main_bytes,wal_bytes,shm_bytes,total_bytes,active_runs}`、`runs.active_entries`、`tasks{total,running}`、`autopilot{terminal_tasks}`。
 - 进程起始时刻用 `health::mark_start()` 在 `bootstrap` 记录（幂等），使 uptime 从服务启动算起而非首次探测算起。
-- **DB 探针失败必须返回 503**（`status: "degraded"`），不得返回 200：否则外部 watchdog 无法区分「健康」与「活着但不可用」。
+- **DB 探针失败必须返回 503**（`status: "degraded"`），不得返回 200：否则外部 watchdog 无法区分
+  「健康」与「活着但不可用」。降级条件共三类：DB 探针失败、完整性校验 `Some(false)`、
+  有插件连接失败（见 `health.rs` 的 `degraded` 判据）。
 - Windows 下 RSS 经 `GetProcessMemoryInfo`（`windows-sys` 的 `Win32_System_ProcessStatus` + `Win32_System_Threading` 两个 feature）；非 Windows 返回 0。
+
+### autopilot 终态任务与结果文件的有界性
+
+- 问题：`autopilot_tasks` 只在建任务时 INSERT、`<数据目录>/autopilot/<task_id>.json` 只在终态写入，**二者原先都没有任何删除路径**（实测：全仓库无 `DELETE FROM autopilot_tasks`、无对应 `remove_file`）→ 长期运行磁盘与表行数无界增长。
+- 解法：`autopilot.rs::retain_terminal_db`（`retain_terminal` 是其薄包装）由 `spawn_maintenance` 每轮调用，保留最近 `TERMINAL_TASKS_KEEP = 100` 条**终态**任务（done/failed/cancelled），其余连同行 + 结果文件一起回收。
+- 上限取 100：与 `db_list_tasks` 的展示 `LIMIT 100` 一致——更旧的记录除占空间外无消费者。
+- **只删终态**：running 的行与文件是外部脚本正在轮询的活口，删掉会让轮询方永久阻塞（见 `write_result_file` 文档）。
+- **先删文件再删行**：若中途失败，下次维护仍能凭行重新定位文件；反之文件成孤儿无引用。
+- **按 id 精确删除**，不要「再跑一次 OFFSET 子查询」：两次查询之间若插入新任务，OFFSET 窗口会移动而删到不该删的行。
+- 清理函数抽成 `&rusqlite::Connection` 的纯函数（`prune_terminal_tasks`），便于不构造 `SharedState` 就做单测。
+- 观测：`/api/health` 新增 `autopilot.terminal_tasks`（终态行数）。超过 100 即说明回收未生效。
+
+### 活跃 run 事件日志的有界性
+
+- 位置：`crates/app/src/db.rs`（`ACTIVE_RUN_STREAM_CAP` / `STREAM_PRUNE_STRIDE` /
+  `cap_active_run_events`，由 `append_run_event` 节流调用）。
+- 问题：`run_events` 的流式帧（`delta` / `block_delta`）逐 token 写入且**只增不减**——
+  `finish_run` 只管终态，`prune_stale_run_events` 显式排除活跃 run。实测单个活跃 run
+  积累 **23,832 行 / 2.5 MB** 并持续增长。
+- 解法：只裁流式帧的旧行，保留全部结构性事件；上界 `2000`，节流步长 `64`。
+- **为何裁了不丢内容**：`block_done` 携带整段完整正文，前端**覆盖式**写入
+  （`{...current.data, ...ev.data}`），因此断开重连错过旧 delta 仍能重建完整视图。
+- 「增长前先修剪」而非后台定时器：与 `TaskManager::retain_recent` 同一范式
+  （注册表只在追加时增长，追加时修剪即可把驻留量钉在上限附近）。
+- 回归测试：`活跃run流式帧有上限且保留结构性事件`、`裁剪流式帧后seq仍单调且重放不丢结构事件`。
+
+### 运行中补入输入（`run_inputs`）的有界性
+
+- 位置：`crates/app/src/db.rs::finish_run`（终态事务内 `DELETE FROM run_inputs WHERE run_id=?1`）。
+- 问题：`run_inputs` 是「运行中补入输入」的落库副本，只在**活跃 run 的崩溃恢复窗口**里有
+  消费者（`take_pending_run_inputs` 供 `run_dispatch` 重放）。但 `mark_run_input_consumed`
+  只置 `consumed=1`、**从不行删**，于是每个长命会话「插入过几次输入」就永久累积几行。
+- 终态后的两类条目都是死重：已注入的正文早已作为 user 消息进 `messages`（副本纯冗余）；
+  未注入的该 run 再也不会恢复，永远没人消费。
+- 解法与重型事件日志同一处、同一事务：`finish_run` 里删掉该 run 的 `run_inputs` 行。
+  与事件清理共享「终态即回收」的时机，不需新增定时器。
+- **回收的是副本，不是消息**：`messages` 里那条 `kind='input'` 的 user 消息不受影响
+  （回归测试断言 `load_history` 仍能看到正文）。
+- 回归测试：`终态回收运行中补入的输入副本`（含「活跃窗口内未回填条目仍可重取」的假阳性护栏）。
+
+### `subagent_runs` 与子代理子会话的有界性（2026-09-16 已处理）
+
+- 位置：`crates/app/src/db.rs`（`delete_session` 的级联 + `prune_orphan_subagent_runs`，
+  由 `Db::open` 与 `maintain_storage` 调用）。
+- 问题：每次 `spawn_subagent` 写一条 `subagent_runs` 并建一个**真实子会话**（含
+  messages / runs / run_events）；两者**此前都无删除路径**（全仓库无 `DELETE FROM subagent_runs`），
+  长期运行下无界增长。实测 31 行里 **26 行的父会话已被删除**（纯死重）。
+- **不能盲删行的原因**：`list_sessions_with_runs` 用
+  `s.id NOT IN (SELECT session_id FROM subagent_runs ...)` 把子会话从主侧栏剔除。
+  只删记录 → 子会话失去标记 → **作为普通会话冒到主侧栏**（功能回归）。
+- **解法（两处，缺一不可）**：
+  1. `delete_session` 级联：先删「本会话派生 / 本身是」的子会话自身
+     （`session_id=?1 OR parent_session_id=?1` 两处引用都要收），**再**删 `subagent_runs` 行。
+     顺序不可颠倒（见上）。抽成 `delete_session_rows` 复用。
+  2. `prune_orphan_subagent_runs`：只回收**父会话已不存在**的终态记录，并**连子会话一起删**。
+     上限 `SUBAGENT_ORPHAN_SWEEP_MAX = 200`/轮。
+- **为何只收「父会话已不存在」的**：`Db::subagent_token_totals(parent_session_id)` 按父会话
+  聚合子会话 token 消耗（顶栏「含子任务的累计消耗」）。父会话还在时删记录会让历史统计变小
+  ——那是功能回归。父会话没了，该聚合再无可达入口，记录纯死重，删除零副作用。
+- **只删终态**（done/failed/cancelled）：running 行是活口。
+- 回归测试：`删除会话级联清理子代理引用且不留孤儿子会话`、
+  `周期维护回收孤儿子代理记录并连子会话一起删`。
+
+#### `pending` 行是同一条边界上的坑（2026-09-16 已处理）
+
+- **`recover_stale` 必须同时收 `pending` 与 `running`**（判据：
+  `WHERE status IN ('pending','running')`），只收 `running` 会漏。
+- 为什么 `pending` 会残留：`subagent::run_single` 先 `db_insert_run`（status=pending）、
+  再 `db_save_run`（status=running、attempts=1）。这两步之间的窗口**正是**进程被强杀
+  （看门狗自迭代重启、断电）的高发点——本项目的运行方式本身就是「杀旧进程换新二进制」，
+  所以该窗口是常态而非理论边界。
+- 为什么残留就永久泄漏：`subagent_runs` 只能由 `run_single` 推进，重启后没人会再拿它执行；
+  而它**不是终态**，因此 `prune_orphan_subagent_runs` 的「只回收终态」判据不会命中
+  （放宽会把仍在排队的活口误删）。父会话还在时更不会被回收，于是随运行时长单调累积。
+- 回归测试：`启动恢复收掉pending与running记录`（三态各一条：pending/running 必须变
+  failed 且带「中断」原因，done 必须原样不动；且幂等）。
+- 测试装配抽成 `subagent::tests::test_state(tag)`，避免每个用例复制同一段 `AppState` 构造。
 
 ## 已核实为安全、不要误改的点
 
+- **`put_settings` 无需额外大小限制**：`axum` 0.7 的 `Json` 提取器自带 `DefaultBodyLimit` = 2 MiB，
+  超限请求在进入 handler 前就被拒。实测：3 MiB 的 `PUT /api/settings` → **HTTP 413**；
+  正常大小的写入 → 204。故「`skills_dir`/`api_key` 无长度上限」**不是**真实缺口，别去加。
+  注意此保护来自 axum 默认值，**没有在任何地方显式设置**——若将来有人 `DefaultBodyLimit::disable()`，
+  这条结论即失效。
 - `RunManager.active` 有 `finish` 清理，所有终态路径都调用。
 - `ToolSchemaCache` 是单槽整体替换，非 map，条数恒 ≤1。
 - `McpManager.servers` / `PluginManager.plugins` 由配置文件驱动，不随请求增长。
@@ -54,5 +157,6 @@
 
 ## 陷阱记录
 
-- `PRAGMA auto_vacuum=INCREMENTAL` 写在**已存在**的库上不会转换模式，读回仍是 2，但真实模式是 NONE，`incremental_vacuum` 是 no-op。必须实测有效性（见 `db.rs::reclaim_free_pages`）。
-- 编辑含大量 `\"` 的 Rust 源码时，工具写入的转义可能变成本文的 `\\\"` 字面量，导致语法错误。改完立即 grep `\\\\"` 排查。
+- `PRAGMA auto_vacuum=INCREMENTAL` 写在**已存在**的库上不会转换模式，读回仍是 2，
+  但真实模式是 NONE，`incremental_vacuum` 是 no-op。必须实测有效性
+  （详述见 `database-schema.md`「空闲页回收」）。

@@ -25,6 +25,11 @@ chardetng = "0.1"
 rmcp.workspace = true
 http.workspace = true
 get_if_addrs.workspace = true
+# axum::serve 只接受固定 TcpListener，无法满足「局域网开关运行期切换监听地址」。
+# 因此自行驱动 accept 循环，用 hyper 的 auto builder 复用同一套 HTTP/1+HTTP/2 服务栈。
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

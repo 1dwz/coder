@@ -1,6 +1,10 @@
 //! Skills：自动加载全局技能目录 `<数据目录>/skills`（可经 settings 的 skills_dir 覆盖）。
 //! 每个技能 = 一个子目录，内含 SKILL.md（YAML frontmatter: name/description + 正文）。
 //! 技能清单注入 system prompt；LLM 通过内置 `use_skill` 工具按需加载正文。
+//!
+//! 技能**只来自磁盘**：不内置任何技能。coder 自身的用法说明改由 system 段的固定章节承载
+//! （见 `resources/system-instruction.xml`），不占用技能机制——技能是「用户可增删的工作流程」，
+//! 而程序自身用法属于程序，两者职责不同，混在一起会让技能清单变成不该由用户管理的东西。
 
 use std::path::PathBuf;
 
@@ -124,6 +128,18 @@ fn body(text: &str) -> String {
         )
     } else {
         body.to_string()
+    }
+}
+
+/// 内置 `use_skill` 工具的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
+///
+/// 与 [`tool_def`] 同源：只在 `tool_def` 之上做一次结构转换，不复制字面量。
+pub fn tool_def_def() -> common::ToolDef {
+    let v = tool_def();
+    common::ToolDef {
+        name: "use_skill".into(),
+        description: v["description"].as_str().unwrap_or_default().to_string(),
+        parameters: v["parameters"].clone(),
     }
 }
 

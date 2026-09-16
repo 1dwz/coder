@@ -92,16 +92,45 @@ pub fn active_model_for_session(db: &Db, session_id: Option<&str>) -> Option<Mod
     Some(pick)
 }
 
-/// Agent 最大迭代次数默认值（设置项 max_iterations，0/未设置 = 默认）
+/// Agent 最大迭代次数默认值（设置项 max_iterations，未设置/非法 = 默认 200）
 pub const DEFAULT_MAX_ITERATIONS: usize = 200;
 
-pub fn max_iterations(db: &Db) -> usize {
-    get(db, "max_iterations")
-        .trim()
-        .parse::<usize>()
-        .ok()
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_MAX_ITERATIONS)
+/// 解析「最大迭代次数」设置。
+///
+/// 语义（三态，与设置页文案一致）：
+/// - **未设置**（settings 无该键）→ `DEFAULT_MAX_ITERATIONS`（200）
+/// - **0** → `None`，表示**不限制**（由用户按「无限迭代」显式选择）
+/// - **N > 0** → `Some(N)`
+///
+/// 注意「未设置」与「显式填 0」是**两种不同语义**：前者回落默认 200，
+/// 后者是用户主动要求的无限循环。旧实现把两者都当默认值，导致「填 0 想无限」
+/// 被静默降级为 200 轮上限（用户只能看到任务莫名终止）。
+///
+/// 非法值（负号、超大数溢出、非数字）一律回落默认值，绝不 panic。
+pub fn max_iterations_opt(db: &Db) -> Option<usize> {
+    let raw = get(db, "max_iterations");
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Some(DEFAULT_MAX_ITERATIONS); // 未设置 → 默认上限
+    }
+    match raw.parse::<usize>() {
+        Ok(0) => None,                       // 显式 0 → 不限制
+        Ok(n) => Some(n),                    // 显式 N → 上限 N
+        Err(_) => Some(DEFAULT_MAX_ITERATIONS), // 非法 → 回落默认，不 panic
+    }
+}
+
+/// 供设置页回显的**原始**取值：未设置 / 非法 → `DEFAULT_MAX_ITERATIONS`，
+/// 显式 0 → 0（前端据此显示「不限制」），显式 N → N。
+///
+/// 与 `max_iterations_opt` 的区别仅在于「0 的呈现」：循环侧需要 `None`（无上限），
+/// 设置页需要 `0`（用户填的就是 0）。两者共用同一份解析，避免口径分叉。
+pub fn max_iterations_raw(db: &Db) -> usize {
+    let raw = get(db, "max_iterations");
+    match raw.trim().parse::<usize>() {
+        Ok(n) => n,
+        Err(_) => DEFAULT_MAX_ITERATIONS,
+    }
 }
 
 /// 保存：写 llm_models / llm_active，并同步旧字段（llm_base_url 等）保持兼容。
@@ -173,6 +202,35 @@ mod tests {
         );
         // None 会话 = 纯全局
         assert_eq!(active_model_for_session(&db, None).unwrap().name, "A");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 三态语义：未设置 → 默认 200；显式 0 → 不限制（None）；N → Some(N)。
+    /// 这是「填 0 想无限」曾经的失效点：旧实现把 0 与未设置都当默认值。
+    #[test]
+    fn 最大迭代次数三态语义() {
+        let (db, dir) = tmp_db("coder-test-max-iter");
+        // 未设置 → 默认上限（有限）
+        assert_eq!(max_iterations_opt(&db), Some(DEFAULT_MAX_ITERATIONS));
+        assert_eq!(max_iterations_raw(&db), DEFAULT_MAX_ITERATIONS);
+        // 显式 0 → 不限制
+        db.set_setting("max_iterations", "0").unwrap();
+        assert_eq!(max_iterations_opt(&db), None, "0 必须表示不限制");
+        assert_eq!(max_iterations_raw(&db), 0, "设置页必须回显原始 0");
+        // 显式 N → 上限 N（真实生效，不再是默认 200）
+        db.set_setting("max_iterations", "5000").unwrap();
+        assert_eq!(max_iterations_opt(&db), Some(5000));
+        assert_eq!(max_iterations_raw(&db), 5000);
+        // 非法值 → 回落默认，不 panic
+        for bad in ["", "  ", "-1", "abc", "1e999", "999999999999999999999999"] {
+            db.set_setting("max_iterations", bad).unwrap();
+            assert_eq!(
+                max_iterations_opt(&db),
+                Some(DEFAULT_MAX_ITERATIONS),
+                "非法值 {bad:?} 应回落默认"
+            );
+            assert_eq!(max_iterations_raw(&db), DEFAULT_MAX_ITERATIONS);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

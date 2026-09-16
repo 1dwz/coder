@@ -1,7 +1,7 @@
 //! 会话级模型选择（每个任务会话可独立指定使用的模型）。
 //!
 //! 存储复用 settings 表：键 `session_models` 存 JSON 对象 `{ "<session_id>": "<模型名>" }`，
-//! 与置顶（`ws_pins`）、书签（`ws_bookmarks`）同一套路，无需新增表/迁移。
+//! 与置顶（`workspace_pins`）、工作区别名（`workspace_aliases`）同一套路，无需新增表/迁移。
 //!
 //! 语义：模型选择是**会话级**的——两个会话可以同时用不同模型；会话未显式指定时
 //! 回退全局 `llm_active`（见 [`crate::settings::active_model_for_session`]）。

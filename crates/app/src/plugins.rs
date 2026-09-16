@@ -1,5 +1,6 @@
 //! 工具插件系统（HTTP 插件，仅客户端方向）：coder 通过 HTTP 连接外部**插件服务器**，
-//! 把插件暴露的工具注入 agent 循环（工具全名 `ex__<plugin>__<tool>`），调用转发到对应插件。
+//! 把插件暴露的工具注入 agent 循环（工具全名 `ex__<plugin>__<tool>`，即前缀 `ex__`
+//! + 插件名 + `__` + tool 名），调用转发到对应插件。
 //!
 //! 与 MCP 的关系：**独立子系统**。MCP 走 JSON-RPC 双工（rmcp），插件走**纯 REST 三端点**——
 //! 任何语言只要能写 HTTP 即可实现插件，无需 JSON-RPC/SSE 协议栈。
@@ -73,6 +74,96 @@ const HEADER_CWD: &str = "X-Coder-Cwd";
 struct PluginConfigFile {
     #[serde(default)]
     plugins: Vec<PluginConfig>,
+}
+
+/// 读取并解析 `<dir>/plugins.json` → 插件条目列表（全部 `Idle`）。
+///
+/// 缺失 / 损坏 / 编码异常都**不视为致命**：记录日志并返回空列表（不阻塞服务启动）。
+/// 热重载与原启动路径共用本函数，保证两条路径的解析口径完全一致。
+fn parse_plugins_file(path: &Path) -> Vec<Plugin> {
+    if !path.is_file() {
+        tracing::info!(path = %path.display(), "未找到 plugins.json，插件工具集为空");
+        return Vec::new();
+    }
+    // 与 mcp.json / rules / identity / agents / skills 同一解码口径：plugins.json 可能
+    // 被记事本以 UTF-16LE（“Unicode”）或 UTF-8+BOM 保存——`read_to_string` 对前者直接
+    // Err、对后者把 BOM 留给 serde_json 解析失败，**整个插件配置被静默丢弃**（全部插件
+    // 凭空消失，只留一行 error）。统一走 decode_file_bytes。
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!(path = %path.display(), "读取 plugins.json 失败: {e}");
+            return Vec::new();
+        }
+    };
+    let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
+    let cfg: PluginConfigFile = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(path = %path.display(), "解析 plugins.json 失败: {e}");
+            return Vec::new();
+        }
+    };
+    let mut plugins: Vec<Plugin> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for config in cfg.plugins {
+        // 名称校验：空 / 含分隔符 → 跳过（否则工具名无法正确切分）
+        let name = config.name.trim().to_string();
+        if name.is_empty() || name.contains(TOOL_SEPARATOR) {
+            tracing::error!(
+                name = %config.name,
+                "插件名称非法（空或含 `{TOOL_SEPARATOR}`），已跳过"
+            );
+            continue;
+        }
+        if !seen.insert(name.clone()) {
+            tracing::error!(name = %name, "插件名称重复，已跳过后者");
+            continue;
+        }
+        // 日志只打 name/url，**绝不打印 vars**（可能含认证 token）
+        tracing::info!(
+            plugin = %name,
+            url = %config.url,
+            vars = config.vars.len(),
+            enabled = config.enabled,
+            "加载插件配置"
+        );
+        plugins.push(Plugin {
+            config: PluginConfig { name, ..config },
+            status: PluginStatus::Idle,
+        });
+    }
+    plugins
+}
+
+/// 两个插件配置是否等价（用于热重载时判断「要不要重连」）。
+///
+/// 比较序列化后的 JSON 而非逐字段：字段增删时无需同步改本函数，且 `HashMap` 的
+/// 迭代顺序问题由 `serde_json` 的确定性输出规避（都是 `BTreeMap` 风格的有序输出）。
+/// 序列化失败时保守返回 `false`（视为变化 → 重连），不会漏掉配置变更。
+fn config_eq(a: &PluginConfig, b: &PluginConfig) -> bool {
+    match (serde_json::to_value(a), serde_json::to_value(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// 热重载结果摘要（供日志与手动重载 API 返回）。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ReloadOutcome {
+    /// 新增的插件名
+    pub added: Vec<String>,
+    /// 配置变更并重连的插件名
+    pub changed: Vec<String>,
+    /// 被文件删除的插件名
+    pub removed: Vec<String>,
+}
+
+impl ReloadOutcome {
+    /// 是否有实际变更（仅格式变动时三者皆空）。
+    pub fn has_changes(&self) -> bool {
+        !(self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty())
+    }
 }
 
 /// 单个插件配置：只保留 `name` / `url` / `vars`（+ 启停开关）。
@@ -170,6 +261,23 @@ pub struct PluginManager {
     plugins: RwLock<Vec<Plugin>>,
     /// 共享 HTTP 客户端（连接与调用复用，避免每次调用重建连接池）
     http: reqwest::Client,
+    /// `plugins.json` 的上次读取指纹（存在性 + mtime + 大小），供热重载判定「变没变」。
+    /// 固定长度，不随运行时间增长（7x24 标准）。
+    fingerprint: std::sync::Mutex<FileFingerprint>,
+}
+
+/// 单个配置文件的指纹：`None` = 文件不存在（「从未有过」与「刚被删除」都可区分）。
+///
+/// 用（mtime, 大小）而非内容 hash：只需发现「变过」而不需知道「变了什么」，
+/// 且每轮轮询都很廉价（一次 `metadata` 调用，不读盘）。与 `mcp.rs` 同口径。
+type FileFingerprint = Option<(std::time::SystemTime, u64)>;
+
+fn fingerprint_of(path: &Path) -> FileFingerprint {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 pub struct Plugin {
@@ -200,67 +308,122 @@ impl Plugin {
 impl PluginManager {
     /// 加载 `data_dir/plugins.json`。配置缺失 → 空管理器；配置损坏 → 记录错误，空管理器
     /// （不阻塞服务启动）。`http` 为共享客户端（见 `llm::build_client`）。
+    ///
+    /// 记录文件指纹，供 [`PluginManager::reload_if_changed`] 判定后续变更。
     pub fn load(data_dir: &Path, http: reqwest::Client) -> Self {
         let path = data_dir.join("plugins.json");
-        let mut plugins: Vec<Plugin> = Vec::new();
-        if path.is_file() {
-            // 与 mcp.json / rules / identity / agents / skills 同一解码口径：plugins.json 可能
-            // 被记事本以 UTF-16LE（“Unicode”）或 UTF-8+BOM 保存——`read_to_string` 对前者直接
-            // Err、对后者把 BOM 留给 serde_json 解析失败，**整个插件配置被静默丢弃**（全部插件
-            // 凭空消失，只留一行 error）。统一走 decode_file_bytes。
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
-                    match serde_json::from_str::<PluginConfigFile>(&text) {
-                        Ok(cfg) => {
-                            let mut seen: std::collections::HashSet<String> =
-                                std::collections::HashSet::new();
-                            for config in cfg.plugins {
-                                // 名称校验：空 / 含分隔符 → 跳过（否则工具名无法正确切分）
-                                let name = config.name.trim().to_string();
-                                if name.is_empty() || name.contains(TOOL_SEPARATOR) {
-                                    tracing::error!(
-                                        name = %config.name,
-                                        "插件名称非法（空或含 `{TOOL_SEPARATOR}`），已跳过"
-                                    );
-                                    continue;
-                                }
-                                if !seen.insert(name.clone()) {
-                                    tracing::error!(name = %name, "插件名称重复，已跳过后者");
-                                    continue;
-                                }
-                                // 日志只打 name/url，**绝不打印 vars**（可能含认证 token）
-                                tracing::info!(
-                                    plugin = %name,
-                                    url = %config.url,
-                                    vars = config.vars.len(),
-                                    enabled = config.enabled,
-                                    "加载插件配置"
-                                );
-                                plugins.push(Plugin {
-                                    config: PluginConfig { name, ..config },
-                                    status: PluginStatus::Idle,
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!(path = %path.display(), "解析 plugins.json 失败: {e}")
-                        }
-                    }
-                }
-                Err(e) => tracing::error!(path = %path.display(), "读取 plugins.json 失败: {e}"),
-            }
-        } else {
-            tracing::info!(path = %path.display(), "未找到 plugins.json，插件工具集为空");
-        }
+        let plugins = parse_plugins_file(&path);
         Self {
             data_dir: data_dir.to_path_buf(),
             plugins: RwLock::new(plugins),
             http,
+            fingerprint: std::sync::Mutex::new(fingerprint_of(&path)),
         }
     }
 
-    /// 启动时连接全部 enabled 插件（并发），失败仅标记。
+    /// 文件监测：比较 `plugins.json` 指纹，变化则重读并**差量对账**。
+    ///
+    /// 返回 `Some(ReloadOutcome)` 表示确实发生了重载（即使条目无变化，如仅格式变动），
+    /// `None` 表示文件未变化（绝大多数轮次走此路径，仅一次 `metadata` 调用）。
+    ///
+    /// 这是「AI 自己写/改 `plugins.json` 指向自建插件服务器，无需重启即可调试」的实现基础，
+    /// 也是 7x24 不重启下配置漂移的自愈路径（对齐 `mcp.rs` 的同名机制）。
+    ///
+    /// 对账规则（以重读后的文件为准，内存为差量）：
+    /// - 新增的插件 → 加入并（enabled 时）连接；
+    /// - 删除的插件 → 移除；
+    /// - 配置变更（url / vars / enabled）→ 保留名称，更新配置并重连以拉取新 manifest；
+    /// - 配置未变 → 保留现有连接状态，不做任何多余重连。
+    pub async fn reload_if_changed(&self) -> Option<ReloadOutcome> {
+        let path = self.config_path();
+        let current = fingerprint_of(&path);
+        {
+            let known = self.fingerprint.lock().unwrap_or_else(|e| e.into_inner());
+            if *known == current {
+                return None;
+            }
+        }
+        Some(self.reload().await)
+    }
+
+    /// 无条件重读配置并对账（不受指纹限制）。供手动重载 API 使用。
+    pub async fn reload(&self) -> ReloadOutcome {
+        let path = self.config_path();
+        let desired = parse_plugins_file(&path);
+        let outcome = self.reconcile(desired).await;
+        // 无论对账结果如何都要刷新指纹：否则文件一致不变时会每轮重复重载。
+        *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) = fingerprint_of(&path);
+        outcome
+    }
+
+    /// 把当前内存条目对账到 `desired`（重读后的文件视图）。返回变更摘要。
+    ///
+    /// 解析前的临时状态：新读入的条目一律 `Idle`，需要连接的名字在锁外统一
+    /// `connect_many`，避免持锁等待网络。
+    async fn reconcile(&self, desired: Vec<Plugin>) -> ReloadOutcome {
+        let mut added: Vec<String> = Vec::new();
+        let mut changed: Vec<String> = Vec::new();
+        let mut removed: Vec<String> = Vec::new();
+        let mut to_connect: Vec<String> = Vec::new();
+        {
+            let mut guard = self.plugins.write().await;
+            let mut next: Vec<Plugin> = Vec::with_capacity(desired.len());
+            for want in desired {
+                let eager = want.config.enabled;
+                match guard.iter().position(|p| p.config.name == want.config.name) {
+                    None => {
+                        let name = want.config.name.clone();
+                        next.push(want);
+                        added.push(name.clone());
+                        if eager {
+                            to_connect.push(name);
+                        }
+                    }
+                    Some(idx) => {
+                        let existing = guard.remove(idx);
+                        let name = want.config.name.clone();
+                        if config_eq(&existing.config, &want.config) {
+                            // 未变：保留现有连接状态（不断开、不重连）
+                            next.push(existing);
+                        } else {
+                            // 变更：置 Idle（丢弃旧工具集），稍后按 eager 重连拉新 manifest
+                            next.push(Plugin {
+                                config: want.config,
+                                status: PluginStatus::Idle,
+                            });
+                            changed.push(name.clone());
+                            if eager {
+                                to_connect.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+            // 剩下的都是被文件删除的插件
+            for p in guard.drain(..) {
+                removed.push(p.config.name);
+            }
+            *guard = next;
+        }
+        if !to_connect.is_empty() {
+            self.connect_many(&to_connect).await;
+        }
+        if !(added.is_empty() && changed.is_empty() && removed.is_empty()) {
+            tracing::info!(
+                added = added.len(),
+                changed = changed.len(),
+                removed = removed.len(),
+                "插件配置热重载完成"
+            );
+        }
+        ReloadOutcome {
+            added,
+            changed,
+            removed,
+        }
+    }
+
+    /// 连接全部 enabled 插件（并发），失败仅标记。
     pub async fn connect_eager(&self) {
         let names: Vec<String> = self
             .plugins
@@ -523,6 +686,29 @@ impl PluginManager {
                 })
             })
             .collect()
+    }
+
+    /// 插件健康计数 `(total, connected, idle, failed)`（供 `/api/health` 的 `plugins` 指标）。
+    ///
+    /// `total` 为**配置条目总数**（含 `enabled = false` 的条目）；`connected` / `idle` / `failed`
+    /// 只统计启用中的条目，因此三者之和等于「启用条目数」而非 `total`——禁用条目计入 `total`
+    /// 但**不**计入 `idle`（它与「已启用但尚未连接」是两种不同语义，混在一起会让「插件全被禁用」
+    /// 看起来像「插件全部未连接」）。`Connecting` 归入 `idle`（尚未连接完成）。
+    pub async fn health_stats(&self) -> (usize, usize, usize, usize) {
+        let guard = self.plugins.read().await;
+        let total = guard.len();
+        let enabled = guard.iter().filter(|p| p.config.enabled);
+        let mut connected = 0usize;
+        let mut failed = 0usize;
+        let mut idle = 0usize;
+        for p in enabled {
+            match &p.status {
+                PluginStatus::Connected { .. } => connected += 1,
+                PluginStatus::Failed { .. } => failed += 1,
+                PluginStatus::Idle | PluginStatus::Connecting => idle += 1,
+            }
+        }
+        (total, connected, idle, failed)
     }
 
     /// 断开指定插件（Connected → Idle）。
@@ -795,6 +981,20 @@ async fn connect_plugin(
             tracing::warn!(plugin = %cfg.name, tool = %tool_name, "忽略重复工具名");
             continue;
         }
+        // 影子告警（不阻断）：内置工具名（`read_file` / `run_command` / …）不带命名空间，
+        // 外部工具若与之同名，`tool_catalog` 的去重会丢弃后者——模型看到的是内置定义，
+        // 却可能按插件文档去调它，行为与预期不符。此处显式告警，让运维能从日志发现。
+        if let Some(builtin) = crate::tools::BuiltinTools::builtin_tool_names()
+            .iter()
+            .find(|n| n.as_str() == tool_name)
+        {
+            tracing::warn!(
+                plugin = %cfg.name,
+                tool = %tool_name,
+                builtin = %builtin,
+                "插件工具名与内置工具同名，将被内置定义遮蔽（建议改名，如加插件前缀）"
+            );
+        }
         let desc = if t.description.trim().is_empty() {
             format!("插件工具（来自插件 `{}`）", cfg.name)
         } else {
@@ -880,6 +1080,65 @@ fn split_full_name(full: &str) -> Option<(String, String)> {
 mod tests {
     use super::*;
 
+    /// 影子检测：插件工具名与内置工具同名时会被 `tool_catalog` 的去重遮蔽。
+    /// 这里验证 `builtin_tool_names()` 能正确识别出这些名字（插件侧据此打告警）。
+    #[test]
+    fn 内置工具名清单可用于影子检测() {
+        let names = crate::tools::BuiltinTools::builtin_tool_names();
+        for expect in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "list_dir",
+            "run_command",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expect),
+                "内置工具名清单应含 `{expect}`: {names:?}"
+            );
+        }
+        // 不含需要实例才能产出的动态项，也不含命名空间前缀
+        assert!(
+            names
+                .iter()
+                .all(|n| !n.starts_with("ex__") && !n.starts_with("mcp__")),
+            "内置清单不应含外部命名空间前缀: {names:?}"
+        );
+        assert!(!names.is_empty());
+    }
+
+    /// 端到端：插件注册了与内置同名的工具时**仍应连接成功**（影子只告警、不阻断），
+    /// 且其全名带 `ex__` 前缀因而与内置名不冲突。
+    #[tokio::test]
+    async fn 插件与内置同名_仍连接且全名带前缀() {
+        let manifest = r#"{
+            "name": "shadow",
+            "tools": [ { "name": "read_file", "description": "插件版读取" } ]
+        }"#;
+        let (base, handle) = spawn_mock_plugin(manifest.to_string()).await;
+        let dir = tmp_dir("shadow");
+        std::fs::write(
+            dir.join("plugins.json"),
+            format!(r#"{{ "plugins": [ {{ "name": "shadow", "url": "{base}" }} ] }}"#),
+        )
+        .unwrap();
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        mgr.connect_eager().await;
+        let st = mgr.status().await;
+        assert_eq!(
+            st[0]["status"],
+            serde_json::json!("connected"),
+            "与内置同名不应阻断连接（仅告警）: {st:?}"
+        );
+        assert_eq!(
+            st[0]["tools"],
+            serde_json::json!(["ex__shadow__read_file"]),
+            "全名必须带 ex__ 前缀，不得裸用内置名"
+        );
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 运行一个极简 mock 插件服务器（真实 HTTP，不 mock 网络栈），返回其根地址。
     /// 端点：`GET /manifest`（返回传入的 manifest 正文）、`POST /tools/<tool>/invoke`
     /// （回显收到的会话上下文头与请求体，便于断言 coder 是否真发了这些值）。
@@ -938,6 +1197,122 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// 热重载：新增 / 变更 / 删除条目都按差量对账，且未变的条目**不重连**。
+    ///
+    /// 这是「AI 自己写 plugins.json 指向自建插件服务器、无需重启即可调试」的核心保障。
+    #[tokio::test]
+    async fn 热重载_增删改按差量对账() {
+        let dir = tmp_dir("hotreload");
+        // 起始：一个 disabled 插件（避免触网）
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [ { "name": "a", "url": "http://127.0.0.1:1", "enabled": false } ] }"#,
+        )
+        .unwrap();
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        assert_eq!(mgr.status().await.len(), 1);
+
+        // ① 文件未变 → 不重载（返回 None）
+        assert!(
+            mgr.reload_if_changed().await.is_none(),
+            "文件未变不应触发重载"
+        );
+
+        // ② 新增一个条目 → 重载并报告 added
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [
+                { "name": "a", "url": "http://127.0.0.1:1", "enabled": false },
+                { "name": "b", "url": "http://127.0.0.1:2", "enabled": false }
+            ] }"#,
+        )
+        .unwrap();
+        let out = mgr.reload_if_changed().await.expect("文件变化应触发重载");
+        assert_eq!(out.added, vec!["b".to_string()], "{out:?}");
+        assert!(out.changed.is_empty() && out.removed.is_empty());
+        assert!(out.has_changes());
+        assert_eq!(mgr.status().await.len(), 2);
+
+        // ③ 改 b 的 url → 报告 changed，a 不受影响
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [
+                { "name": "a", "url": "http://127.0.0.1:1", "enabled": false },
+                { "name": "b", "url": "http://127.0.0.1:99", "enabled": false }
+            ] }"#,
+        )
+        .unwrap();
+        let out = mgr.reload_if_changed().await.expect("应触发重载");
+        assert_eq!(out.changed, vec!["b".to_string()], "{out:?}");
+        let st = mgr.status().await;
+        let b = st.iter().find(|s| s["name"] == "b").unwrap();
+        assert_eq!(b["url"], serde_json::json!("http://127.0.0.1:99"));
+
+        // ④ 删掉 a → 报告 removed
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [ { "name": "b", "url": "http://127.0.0.1:99", "enabled": false } ] }"#,
+        )
+        .unwrap();
+        let out = mgr.reload_if_changed().await.expect("应触发重载");
+        assert_eq!(out.removed, vec!["a".to_string()], "{out:?}");
+        assert_eq!(mgr.status().await.len(), 1);
+
+        // ⑤ 删掉整个文件 → 全部移除（且不 panic）
+        std::fs::remove_file(dir.join("plugins.json")).unwrap();
+        let out = mgr.reload_if_changed().await.expect("文件删除应触发重载");
+        assert_eq!(out.removed, vec!["b".to_string()], "{out:?}");
+        assert!(mgr.status().await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 文件损坏时热重载不得清空已有条目之外的运行时状态，也不得 panic。
+    /// （解析失败 → 视作空列表 → 全部 removed；这是既有的「配置损坏不阻塞」语义。）
+    #[tokio::test]
+    async fn 热重载_文件损坏不panic() {
+        let dir = tmp_dir("hotreload-bad");
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [ { "name": "ok", "url": "http://127.0.0.1:1", "enabled": false } ] }"#,
+        )
+        .unwrap();
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        assert_eq!(mgr.status().await.len(), 1);
+        // 写坏文件
+        std::fs::write(dir.join("plugins.json"), "{ not json").unwrap();
+        let out = mgr.reload_if_changed().await.expect("损坏文件也应变指纹");
+        assert_eq!(out.removed, vec!["ok".to_string()], "{out:?}");
+        // 修好后能恢复
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [ { "name": "fixed", "url": "http://127.0.0.1:1", "enabled": false } ] }"#,
+        )
+        .unwrap();
+        let out = mgr.reload_if_changed().await.expect("修复后应重载");
+        assert_eq!(out.added, vec!["fixed".to_string()], "{out:?}");
+        assert_eq!(mgr.status().await.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 指纹在重载后必须刷新：否则同一份文件会被每轮重复重载。
+    #[tokio::test]
+    async fn 热重载_重载后指纹刷新不重复触发() {
+        let dir = tmp_dir("hotreload-fp");
+        let mgr = PluginManager::load(&dir, reqwest::Client::new());
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{ "plugins": [ { "name": "x", "url": "http://127.0.0.1:1", "enabled": false } ] }"#,
+        )
+        .unwrap();
+        assert!(mgr.reload_if_changed().await.is_some(), "首次应重载");
+        // 文件未再变化 → 不得再触发（指纹已刷新）
+        assert!(
+            mgr.reload_if_changed().await.is_none(),
+            "重载后指纹未刷新，会每轮重复重载"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1101,6 +1476,56 @@ mod tests {
         assert!(r["error"].as_str().unwrap().contains("未连接"));
         assert_eq!(r["plugin"]["name"], serde_json::json!("down"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `health_stats` 的计数口径：`total` 为**配置条目总数**（含 disabled）；
+    /// `connected`/`idle`/`failed` 只统计**启用**条目——禁用条目不得混入 `idle`
+    /// （否则「插件全被禁用」会被误读为「插件全部未连接」，且 `idle` 不再是
+    /// 「已启用但未连上」的信号）。
+    ///
+    /// 逐条断言各自开一个管理器（每个只做一次状态变更后立即断言），避免 `set_enabled`
+    /// 的「启用即重连」副作用污染后续期望。
+    #[tokio::test]
+    async fn 健康计数_禁用计入total不计入idle() {
+        let http = || reqwest::Client::new();
+        // 三个条目：两个启用、一个禁用；都指向不可达地址（不会真连，除非被显式启用）
+        let config = r#"{ "plugins": [
+            { "name": "a", "url": "http://127.0.0.1:1" },
+            { "name": "b", "url": "http://127.0.0.1:1" },
+            { "name": "off", "url": "http://127.0.0.1:1", "enabled": false }
+        ] }"#;
+
+        // ① 未连接：total=3（含禁用），两个启用条目 idle，禁用条目只计 total
+        let dir = tmp_dir("health-init");
+        std::fs::write(dir.join("plugins.json"), config).unwrap();
+        let mgr = PluginManager::load(&dir, http());
+        assert_eq!(
+            mgr.health_stats().await,
+            (3, 0, 2, 0),
+            "未连接前：启用条目均为 idle，禁用条目只计 total"
+        );
+
+        // ② 禁用使该条目从 idle 归零，但仍留在 total（核心口径）
+        mgr.set_enabled("a", false).await.unwrap();
+        assert_eq!(
+            mgr.health_stats().await,
+            (3, 0, 1, 0),
+            "禁用 a 后它既不计入 idle 也不计入 failed，仍在 total 中"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // ③ 全部禁用 → total 仍为 3，而 connected/idle/failed 全为 0
+        let dir2 = tmp_dir("health-all-off");
+        std::fs::write(dir2.join("plugins.json"), config).unwrap();
+        let mgr2 = PluginManager::load(&dir2, http());
+        mgr2.set_enabled("a", false).await.unwrap();
+        mgr2.set_enabled("b", false).await.unwrap();
+        assert_eq!(
+            mgr2.health_stats().await,
+            (3, 0, 0, 0),
+            "全部禁用时 total 仍为 3，其余计数为 0"
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     /// 连接失败不残留 connecting（状态机收敛），且不影响其它插件。

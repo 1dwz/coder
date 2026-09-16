@@ -432,11 +432,15 @@ coder 支持两类外部工具来源，**互相独立**：
 | --- | --- | --- |
 | 协议 | JSON-RPC 双工（stdio / streamable HTTP） | 纯 REST 三端点 |
 | 实现 | `crates/app/src/mcp.rs` | `crates/app/src/plugins.rs` |
-| 配置 | `<数据目录>/mcp.json` | `<数据目录>/plugins.json` |
+| 配置 | `<数据目录>/mcp.json` + `<工作区>/.coder/mcp.json` | `<数据目录>/plugins.json` |
 | 工具全名 | `mcp__<server>__<tool>` | `ex__<plugin>__<tool>` |
 | 语言限制 | 需 MCP SDK | **任何语言**（只要能起 HTTP 服务） |
 
 ### 7.1 MCP server 配置
+
+MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<工作区>/.coder/mcp.json`。
+项目级同名 server **覆盖**全局同名条目（与身份 / 规则一致的「项目优先、全局兜底」口径）；
+工作区根由环境变量 `CODER_PROJECT_DIR` 指定，未设置时取进程当前工作目录。
 
 格式兼容 pi / Claude Desktop 的 `mcp.json`：
 
@@ -451,6 +455,11 @@ coder 支持两类外部工具来源，**互相独立**：
 
 可选字段：`enabled`（默认 true）；`lifecycle`：`eager`（默认，启动连接）/ `lazy`（首次任务前连接）；
 `requestTimeoutMs`（连接与工具调用超时）。任一 server 连接失败只标记 `failed`，不阻塞启动。
+
+**热重载（文件监测）**：进程每 5 秒检查两份配置文件的指纹（存在性 + mtime + 大小），
+任一变化即重读并**差量对账**（新增 / 变更 / 移除 / 不变四类分别处理，未变条目保留现有连接、不重连）。
+因此外部新增、编辑或**恢复**（误删后找回）`mcp.json` 后无需重启进程即可生效；
+删掉某个 server 即断其连接并从工具列表移除。手动触发用 `POST /api/mcp/reload`。
 
 ### 7.2 HTTP 插件配置
 
@@ -470,8 +479,9 @@ coder 每次请求主动经请求头发送 `X-Coder-Session-Id` / `X-Coder-Cwd` 
 
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
-| `/api/mcp/servers` | GET | MCP server 列表与状态 |
-| `/api/mcp/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | MCP 重连 / 断开 / 启停（启停写回 mcp.json） |
+| `/api/mcp/servers` | GET | MCP server 列表与状态（含全局/项目两份配置路径） |
+| `/api/mcp/reload` | POST | 手动重载 MCP 配置（重读两文件并对账，返回变更摘要） |
+| `/api/mcp/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | MCP 重连 / 断开 / 启停（启停写回**该条目来源文件**，项目条目写项目配置） |
 | `/api/plugins/servers` | GET | 插件列表与状态（只回 vars 键名，不回值） |
 | `/api/plugins/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | 插件重连 / 断开 / 启停（启停写回 plugins.json） |
 
@@ -484,6 +494,7 @@ coder 每次请求主动经请求头发送 `X-Coder-Session-Id` / `X-Coder-Cwd` 
 | --- | --- | --- |
 | `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
 | `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/`、`system.md`、autopilot 结果均在此） |
+| `CODER_PROJECT_DIR` | 进程当前工作目录 | 工作区根目录（解析项目级 `.coder/` 配置：MCP、身份、追加指令、规则等） |
 
 ### 8.1 数据目录布局
 
@@ -491,13 +502,24 @@ coder 每次请求主动经请求头发送 `X-Coder-Session-Id` / `X-Coder-Cwd` 
 
 ```text
 <数据目录>/data.db      SQLite（会话 / 消息 / 任务 / 设置）
-<数据目录>/mcp.json     MCP server 配置
+<数据目录>/mcp.json     MCP server 全局配置
 <数据目录>/plugins.json HTTP 工具插件配置
 <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
 <数据目录>/system.md    全局默认身份文件（无 frontmatter，整段正文即身份说明）
 <数据目录>/system_append.md  全局系统指令追加段（整段正文作为「## 自定义指令」段紧跟角色段之后）
 <数据目录>/agents/      全局子代理类型（每个类型一个 <类型名>.md）
 <数据目录>/autopilot/   无人值守结果落盘
+```
+
+项目级配置（优先级高于同名全局配置）位于工作区根（`CODER_PROJECT_DIR` 或进程工作目录）下的 `.coder/`：
+
+```text
+<工作区>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局，自动监测热重载）
+<工作区>/.coder/system.md         项目级身份（覆盖 <role>）
+<工作区>/.coder/system_append.md  项目级系统指令追加段
+<工作区>/.coder/rules/            项目级规则
+<工作区>/.coder/agents/           项目级子代理类型
+<工作区>/.coder/memory/           工作区记忆
 ```
 
 解析优先级：`CODER_DATA_DIR` 环境变量（非空即用，最高优先）→ 平台默认：Windows `%APPDATA%\coder`（Roaming，`APPDATA` 缺失时回落 `~/.coder`）/ 类 Unix `$XDG_DATA_HOME/coder`（未设置则 `~/.local/share/coder`）。

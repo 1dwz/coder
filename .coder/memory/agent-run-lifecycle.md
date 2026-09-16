@@ -1,0 +1,155 @@
+# agent 任务生命周期：反直觉事实与排查入口
+
+适用范围：排查「任务莫名中断 / 卡住不动 / 显示成功但没做事 / 停止按钮无效」这类问题。
+以下均为实测结论；与代码冲突时以代码为准。
+
+## 终态与事件日志（最容易踩）
+
+- `db::finish_run`（`crates/app/src/db.rs`）在**同一个事务**里 `UPDATE runs`、删掉该 run 的
+  **重型流式事件**（`delta`/`block_delta`/`tool_result`/`block_done`/`tool_start`/`block_start`），
+  **并写入一条紧凑的 `outcome` 摘要**。
+- 因此终态 run 的 `run_events` 恒为 **1 行**（那条摘要），不是 0 行。摘要约 84~100 字节，
+  而被它取代的重型事件单条可达 129 KB（会把整份工具输出再存一遍，而同内容已在
+  `messages.tool_result`）。故「只留摘要」既保住空间收益，又恢复取证能力。
+- 摘要形状（与 `routes::terminal_payload_json` **同构**，两处共用同一映射，勿各写一份）：
+  `{"type":"done|error|cancelled", "outcome":true, "terminal":true, "status":<真实状态>, "message":<原因或空>}`。
+  - `outcome:true` 是**稳定的清理标记**：SQL 清理用 `json_extract(payload,'$.outcome')` 判定摘要，
+    而**不用 `type`**（`type` 随终态取 done/error/cancelled，写在 SQL 里要枚举、易漂移）。
+  - `terminal:true` 使这条摘要在 SSE 重放时**本身就是合法终态事件**。漏了它，重放该事件的
+    客户端会因 `type` 不在 `done/cancelled` 而卡住不收尾。
+- **排查入口**：想知道「某任务怎么结束的」，直接查它 `run_events` 的那一行摘要，无需从 `messages` 反推：
+  `SELECT payload FROM run_events WHERE run_id='<id>'`。
+
+## SSE 终态收尾（两条路径，缺一不可）
+
+终态 run 的事件已被清成只剩摘要，因此订阅端有两种收尾情形，`routes::run_events` 都必须处理：
+
+1. **重放到摘要**（`last != since`）：摘要带 `terminal:true`，客户端直接按既有契约收尾，不再补发。
+2. **起点已越过摘要**（`last == since`，如 `Last-Event-ID` 已到末尾）：DB 里没有可重放事件，
+   必须由 `routes::terminal_event_payload` **合成**一条终态事件，否则 SSE 以空 EOF 结束，
+   浏览器 EventSource 会反复重连且前端**永远收不到 onEnd**。
+
+合成文案：`done`/`cancelled` 留空；`interrupted` 带「中断」并透传 `runs.error`（缺失时给可读兜底）；
+其它透传真实 `runs.error`。**不得硬编码「任务已结束」**——那会丢掉失败原因。
+
+## 终态取值与前端契约
+
+- 状态集合：`pending` → `running` → `done` | `error` | `cancelled` | `interrupted`。
+- 前端 `subscribeRun` 判定「终态」的条件是 `type === 'done' || type === 'cancelled' || terminal === true`。
+  **单看 `type === 'error'` 不终止**。
+- 服务端合成终态事件时，`interrupted` 在协议层仍映射为 `type: "error"`，靠额外的 `status` 字段与
+  `message` 文案区分；前端据此渲染「已中断：…」。
+- `status='interrupted'` 的**唯一写入者**是 `subagent.rs::recover_stale`，且只作用于**子代理子会话**。
+  主会话的 run 不会自然变成 interrupted。
+- **同一套终态判据在 `GET /api/runs/:id/status` 里复现过一次**（→ `terminal:true`）。
+  改状态集合时两处都要改；漂移会让「回前台重对齐」把仍在跑的任务误判为已结束
+  （详见 `.coder/memory/前端前台后台同步.md`）。
+
+## 取消（停止按钮）语义：协作式，且工具执行期间必须可打断
+
+**结论**：取消是**协作式**的——`RunManager::request_cancel` 只把 `watch` 标志置 true，
+**不** abort future。因此「能不能停」完全取决于代码在哪些 await 点主动读这个标志。
+**工具执行期间的 `.await` 曾是盲区**（`wait_task` 是纯 `sleep` 轮询、上限 `ASYNC_HARD_LIMIT` 即 24 小时），
+信号发出后无人在等 → run 一直停在 `running`，用户看到的就是「停止无效、无法终止」。
+
+**取消检查点必须齐备（三处，缺一不可）**：
+
+1. `agent.rs` 普通工具执行：`tokio::select! { biased; _ = sink.cancelled_changed() => …, r = <工具体> => r }`
+   —— 取消即 drop 工具 future。`run_command` 有 `kill_on_drop(true)`，子进程随 drop 被杀。
+2. `agent.rs` 子代理 `join_next` 回收循环：同样 `select!`，取消时 `join_set.shutdown().await`。
+3. `tools/tasks.rs::wait_task`：`sleep` 换成 `select! { sleep / ctx.cancelled() }`，返回「等待已中止」文案。
+
+**取消信号如何进工具层**：`RunSink::cancel_receiver()` → `ToolContext::with_cancel(rx)` →
+`ToolContext::cancelled()`（`cancel == None` 时 `std::future::pending()`，即退化为只有另一分支有效）。
+`ToolContext` 是**带外通道**，不进 args，外部 MCP / 插件工具拿不到它——它们只能靠上面第 1 条的
+`select!` 被 drop 掉。
+
+**语义边界（有意为之，勿改）**：
+
+- 取消的是**本次 run 的等待**，**不是用户的后台任务**。`wait_task` 被取消后后台任务继续运行，
+  返回文案明示「任务本身仍在运行，可用 get_task_output / kill_task」。
+- 终态由 `finalize_run` 写 `cancelled`。
+
+**前端配套**（`frontend/src/App.jsx::handleStop`）：`activeRunRef` 为空时先 `getActiveRun(sid)`
+兜底解析 run id 再发取消；取消请求失败时**不**乐观复位 `busy`，并如实报错。
+旧实现是 `if (runId) cancelRun(...)` + 无条件 `setBusy(false)`，runId 为空时静默什么都不做，
+正是「点了没反应」的成因之一。
+
+**回归护栏**：`tools::tests::wait_task_可被取消立即打断`、
+`agent::tests::wait_task中取消run能及时终态化`。
+
+## 「静默 done」缺陷（勿回退）
+
+- 旧行为：`run_exec` 把所有「无工具调用」的一轮当最终回答（`return Some(text)`），`finalize_run` 写 `done`。
+  模型只发出一句开场白（`tool_calls` 为空）时，任务以 `status=done` 结束，**日志一切正常、界面显示完成**，
+  而实际什么都没做。
+- 现在：一轮既无工具调用又无正文 ⇒ 先追问一次（`EMPTY_ROUND_HINT`），仍空轮则 `emit error` + 返回 `None`
+  ⇒ 记为 `error`。
+- `run_exec` 内的三个标记变量语义各不相同，不要混用：
+  - `recovered_once`：溢出/中断后「强制压缩重试」限一次
+  - `continued_once`：输出被 `finish_reason=length` 截断后「自动续写」限一次
+  - `empty_round_retried`：空轮追问限一次
+
+## 队列推进与终态的顺序（强制，勿回退）
+
+`agent.rs::finalize_run` 里三件事的顺序是**强制**的：
+
+1. `db.finish_run(run_id, status, err)` —— 落 DB 终态
+2. `state.runs.finish(run_id)` —— **释放内存活跃 entry**
+3. `promote_queued_run(state, session_id, allow_subagents)` —— 推进队列
+
+**`runs.finish` 必须早于 `promote_queued_run`**：后者的第一道守卫是「本会话已有活跃 run 就让位」，
+而它读的是**内存 entry**（`active_run_for_session`）。若把推进提前，新任务会被这道守卫**静默跳过**：
+队列永远不动、旧 run 的 entry 一直占着活跃位、侧栏标记永久亮着。
+
+**正确做法**：保持上述顺序；「交接不空窗」交给**前端**的 `queued` 判据（见
+`.coder/memory/run-input-and-queue.md` 与 `前端前台后台同步.md`），不要在服务端调换顺序。
+DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空窗` 钉住「finish_run 之后同会话可立刻插入新 run」。
+
+**推进失败必须放回队列（2026-09-16 修正）**：`promote_queued_run` 用 `db.dequeue_run` 取队首
+（「取出即删」，防并发/重启重复提交）。但若随后的 `create_with_mode` 失败，**必须把它重新
+`enqueue_run` 回去**，绝不能直接 `return` 丢弃——`/api/sessions/:id/queue` 对用户的承诺就是
+「当前任务完成后自动执行」，条目丢失即功能回归（任务凭空消失且无可察觉提示）。
+失败只在两种窄窗口发生：① 并发 `/api/chat` 在「查活跃」与「建 run」之间抢占了活跃位（TOCTOU）；
+② DB 瞬时错误。放回是安全的（原行已被原子删除，不会重复），代价仅是顺序可能变化。
+放回自身失败（队列恰被灌满）只能记 error 日志，此时已无更好退路。
+回归测试：`agent::tests::队列推进创建失败时把任务放回而不是丢弃`（已实测在旧行为下失败）。
+
+## panic 隔离：所有 run 派发必须走 `agent::spawn_run`
+
+**规则**：任何「启动一个 run」的调用点都必须用 `agent::spawn_run(state, run_id, allow_subagents)`，
+不得裸 `tokio::spawn(async move { agent::run_chat(...) })`。
+
+**为什么**：裸 `tokio::spawn` 下任务 future 一旦 panic，`finalize_run` 永不执行 →
+① `runs.status` 永久停在 `running`；② `RunManager.active` entry 泄漏（`active_count()` 只增不减）；
+③ `idx_runs_one_active` **永久**拦住该会话的后续任务（前端永远转圈、取消也无人接收）。
+即「单点 panic 放大为会话永久不可用」。
+
+**已覆盖的调用点**（改动时一并保持）：`routes.rs::chat`、`main.rs::recover_runs`、
+`agent.rs::promote_queued_run`、`main.rs::make_subagent_runner`、`agent.rs` 子代理 `join_set.spawn`、
+`autopilot.rs::execute_task` / `run_headless`（后者必须收尾——外部脚本按
+`<数据目录>/autopilot/<id>.json` 轮询，不收尾会**永久阻塞**）。
+
+**为什么不能只靠 `JoinHandle`**：无人观察时 `JoinError` 静默消失，必须 await 才能拿到 panic。
+
+## 排查「任务卡在 running 不动」
+
+按序查，不要靠猜：
+
+1. `GET /api/health` → 看 `runs.active_entries` 与 `db.active_runs` 是否异常偏高。
+2. 查 `runs` 表里 `status='running'` 的行及其 `updated_at`：长时间不推进即为僵尸。
+3. 僵尸成因：**panic 未隔离**（见上节）；或进程被杀（看门狗重启、崩溃）→ 由启动恢复接住。
+4. 僵尸 run 会**永久阻塞该会话**：`idx_runs_one_active` 限制每会话至多一个活跃 run，
+   新任务会被 `create_run_if_idle` 拒绝。
+5. 重启可解：`main.rs::recover_runs` 会重新调度 `pending`/`running` 的 run
+   （`db::list_recoverable_runs` 已排除子代理子会话）。
+   注意：`active_entries` 偏高**不一定**是僵尸——被看门狗重启打断的 run 会被重新拉起并继续跑，
+   此时 entry 是**合理**的。先看 `updated_at` 是否在推进、`/api/sessions` 里对应会话是否真在执行。
+
+## 上游流异常的表现
+
+- 上游分片异常可能导致：正文与 `tool_calls` 都在，但 `finish_reason` 缺失；或 `arguments`
+  分片未拼完、`name` 为空串。
+- `llm.rs::fold_stream_into` 对空串有保护（空 `id`/`name` 不覆盖已有值）；
+  `ToolCallDelta.index` 超过当前长度时会补齐占位项。改动前先读该函数注释。
+- 每轮 `content=None` 且无工具调用 = 空轮，由上述护栏接住。
