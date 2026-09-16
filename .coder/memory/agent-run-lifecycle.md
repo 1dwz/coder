@@ -153,3 +153,33 @@ DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空�
 - `llm.rs::fold_stream_into` 对空串有保护（空 `id`/`name` 不覆盖已有值）；
   `ToolCallDelta.index` 超过当前长度时会补齐占位项。改动前先读该函数注释。
 - 每轮 `content=None` 且无工具调用 = 空轮，由上述护栏接住。
+
+## 流式请求的空闲上限（`SSE_IDLE_TIMEOUT_SECS`，2026-09-16 新增）
+
+- 流式路径与工具执行都要 **有终止上限**。
+- `llm.rs` 的 `REQUEST_TIMEOUT_SECS`（300s）**只作用于非流式** `chat_full`；
+  流式此前无任何总时长/空闲上限。现由 `spawn_stream_reader` 的
+  `SSE_IDLE_TIMEOUT_SECS`（180s，两次 chunk 间最大间隔）兼底：超时投递 `LlmError::Upstream`
+  并停流、释放连接；agent 侧走既有的「强制压缩后重试（仅一次）」恢复路径。
+- 另一条兼底：`MAX_SSE_EVENT_BYTES`（16 MiB）限制单个未完成 SSE 事件的大小，
+  防不换行的畸形事件让 `buf` 单调增长（长跑内存有界）。
+- **不要**为了「看起来宽松」把空闲超时调得极大（等于取消该保护）；也不要调得
+  比推理模型正常思考暂停还小，否则会误断正常长思考。180s 是这两者的折中。
+
+## `redact_secrets`：错误片段入库前必须脱敏（2026-09-16 新增）
+
+- 上游/网关错误页可能回显 `Authorization` / `sk-…` / `token=…`。
+  `classify_http_error` 与 `emit_sse_event` 的错误文本会**落库并注入后续每轮请求**，
+  因此上报前必须过 `llm.rs::redact_secrets`。
+- **实现要害（踩过死循环）**：循环内 `replace_range` 后必须把搜索起点推到
+  **替换点之后**，否则「替换结果再次命中同一 pattern」会原地打转。
+  调试期间曾因 `authorization:` 比 `authorization: bearer ` 短而无限循环；
+  现每条 Authorization pattern 只处理首个命中即 `break`，其余两类循环均显式推进 `search_from`。
+- 新增测试：`llm::tests::错误片段脱敏凭据`。若它「跑超 60 秒」即意味着又引入死循环。
+
+## mock 回复的工具清单必须与真实下发同源
+
+- mock 分支（未配置 LLM 时）列出的工具清单是用户验证「工具开关是否生效」的**第一处可见反馈**。
+- 与真实下发各写一份装配逻辑会漂移（改一处忘另一处）。
+  现两者共用 `agent.rs::collect_available_tool_names`（内置 + MCP + 插件 + 条件性内置 → 策略过滤 → 去重排序）。
+- 回归护栏：`agent::tests::mock回复的工具清单遵守工具开关`。
