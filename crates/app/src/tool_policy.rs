@@ -71,12 +71,52 @@ impl Mode {
     }
 }
 
+/// 策略作用域：决定这份 `.coder/tools.json` 影响哪些工作区。
+///
+/// 这是「项目级」语义的显式表达。**缺省为 [`Scope::Project`]**，与引入本字段之前
+/// 的逐字节行为一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// 项目级：只作用于**写有该文件的那个工作区根**（即会话 cwd 下能找到
+    /// `<cwd>/.coder/tools.json` 时才生效）。这是默认值，也是绝大多数场景。
+    #[default]
+    Project,
+    /// 全局级：无论会话在哪个工作区，该策略一律生效。
+    ///
+    /// 用途是「整机统一约束」——例如公司要求所有工作区都禁用命令执行。写在工作区 A
+    /// 的 `tools.json` 里并置 `"scope": "global"`，则工作区 B/C 的会话也受约束。
+    ///
+    /// **多个全局策略同时存在时的合并规则**：取**最严格**的一份（同一工具只要有一份
+    /// 策略禁用即禁用；白名单模式下取交集）。不采用「就近覆盖」，因为安全类配置
+    /// 的静默放宽比误禁更难排查。
+    Global,
+}
+
+impl Scope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Scope::Project => "project",
+            Scope::Global => "global",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "project" => Some(Scope::Project),
+            "global" => Some(Scope::Global),
+            _ => None,
+        }
+    }
+}
+
 /// 一份工具开关策略（纯数据，无 IO，便于单测与快照）。
 #[derive(Debug, Clone, Default)]
 pub struct ToolPolicy {
     /// 总开关：`false` 时整份配置不生效（等同「全开」）。
     enabled: bool,
     mode: Mode,
+    /// 作用域（项目级 / 全局级）。
+    scope: Scope,
     /// 内置工具名 → 是否勾选。缺省（不在表中）= 勾选。
     builtin: HashMap<String, bool>,
     /// MCP server 名 → 是否勾选。缺省 = 勾选。
@@ -109,6 +149,7 @@ impl ToolPolicy {
         Self {
             enabled: false,
             mode: Mode::Blacklist,
+            scope: Scope::Project,
             builtin: HashMap::new(),
             mcp_servers: HashMap::new(),
             mcp_tools: HashMap::new(),
@@ -122,6 +163,10 @@ impl ToolPolicy {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.scope
     }
 
     /// 内置工具是否放行。
@@ -182,8 +227,12 @@ impl ToolPolicy {
         if self.allow_tool(full_name) {
             None
         } else {
+            let where_ = match self.scope {
+                Scope::Project => "项目级",
+                Scope::Global => "全局级",
+            };
             Some(format!(
-                "工具 `{full_name}` 已被项目级工具配置禁用（.coder/tools.json，模式 {}）",
+                "工具 `{full_name}` 已被{where_}工具配置禁用（.coder/tools.json，模式 {}）",
                 self.mode.as_str()
             ))
         }
@@ -222,6 +271,9 @@ impl ToolPolicy {
         serde_json::json!({
             "enabled": self.enabled,
             "mode": self.mode.as_str(),
+            // 总是落盘（含默认值 project）：`to_json` 必须与 `from_json` 严格往返，
+            // 省略会破坏「写回 → 重载」的等价性判定（`reload` 用它比较新旧策略）。
+            "scope": self.scope.as_str(),
             "builtin": keep_checked(&self.builtin),
             "mcp": {
                 "servers": keep_checked(&self.mcp_servers),
@@ -244,6 +296,12 @@ impl ToolPolicy {
             .and_then(|m| m.as_str())
             .and_then(Mode::parse)
             .unwrap_or(Mode::Blacklist);
+        // 缺省 `project`：旧文件（无 scope 键）继续按项目级解释，行为不变。
+        let scope = obj
+            .get("scope")
+            .and_then(|m| m.as_str())
+            .and_then(Scope::parse)
+            .unwrap_or(Scope::Project);
         Ok(Self {
             // 缺省 true：文件存在即表示用户想启用本配置
             enabled: obj
@@ -251,6 +309,7 @@ impl ToolPolicy {
                 .and_then(|e| e.as_bool())
                 .unwrap_or(true),
             mode,
+            scope,
             builtin: read_bool_map(obj.get("builtin")),
             mcp_servers: read_bool_map(obj.get("mcp").and_then(|m| m.get("servers"))),
             mcp_tools: read_bool_map(obj.get("mcp").and_then(|m| m.get("tools"))),
@@ -294,6 +353,10 @@ impl ToolPolicy {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+    }
+
+    pub fn set_scope(&mut self, scope: Scope) {
+        self.scope = scope;
     }
 
     /// 切换模式。
@@ -362,6 +425,9 @@ fn fingerprint_of(path: &Path) -> FileFingerprint {
 }
 
 /// 工具开关的持有者：配置路径 + 当前策略 + 文件指纹。
+///
+/// 一个实例对应**一个工作区根**的 `.coder/tools.json`。进程内按会话 `cwd` 复用
+/// （见 [`ToolPolicyRegistry`]），因此本类型不做任何跨工作区缓存——那是 registry 的职责。
 pub struct ToolPolicyManager {
     path: PathBuf,
     /// 当前策略。读多写少，用 `Arc` 快照让每个 run 拿到自洽的一份。
@@ -388,6 +454,11 @@ impl ToolPolicyManager {
         }
     }
 
+    /// 本工作区配置文件路径。
+    ///
+    /// 生产路径改用 [`ToolPolicyRegistry::path_for`]（按 cwd 解析）后，本方法只剩测试在用
+    /// （`写盘读回一致且无bom` 等需要断言实际落盘位置）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -405,7 +476,8 @@ impl ToolPolicyManager {
         self.error.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 文件是否存在（UI 用来区分「未配置」与「已配置但全开」）。
+    /// 本工作区文件是否存在（测试用；生产走 [`ToolPolicyRegistry::exists_for`]）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn exists(&self) -> bool {
         self.path.exists()
     }
@@ -451,7 +523,293 @@ impl ToolPolicyManager {
     }
 }
 
-/// 读文件 → 解析。返回 `(策略, 错误)`：解析失败时策略回落到 `unrestricted()`，
+/// 合并两份策略，取**最严格**的结果。
+///
+/// 规则（按用途排序）：
+/// - 任一份未启用 → 返回另一份（未启用 = 无限制，不该稀释已生效的约束）。
+/// - 模式不同 → 取 `Whitelist`（白名单天然比黑名单严格：它禁掉了所有未列出项）。
+/// - 同为黑名单 → 勾选项取**并集**（两份都禁 → 合并后禁）。
+/// - 同为白名单 → 放行项取**交集**（只有两份都放行才算放行）。
+/// - 作用域取 `Global`（合并结果至少具备全局约束力，避免降级后静默放宽）。
+///
+/// 不采用「就近覆盖」：安全类配置的静默放宽比误禁更难排查，取最严格是唯一不会
+/// 出现「合并后比任一份都宽松」的方向。
+fn merge_strictest(a: &ToolPolicy, b: &ToolPolicy) -> ToolPolicy {
+    if !a.is_enabled() {
+        return b.clone();
+    }
+    if !b.is_enabled() {
+        return a.clone();
+    }
+    let mode = match (a.mode, b.mode) {
+        (Mode::Whitelist, _) | (_, Mode::Whitelist) => Mode::Whitelist,
+        _ => Mode::Blacklist,
+    };
+    let merge_map = |x: &HashMap<String, bool>, y: &HashMap<String, bool>| {
+        let mut out = HashMap::new();
+        for k in x.keys().chain(y.keys()) {
+            let checked = match mode {
+                // 黑名单：勾选 = 禁用，任一份勾选即禁 → 并集
+                Mode::Blacklist => x.get(k).copied().unwrap_or(false) || y.get(k).copied().unwrap_or(false),
+                // 白名单：勾选 = 放行，两份都放行才放行 → 交集
+                Mode::Whitelist => {
+                    let in_both = x.contains_key(k) && y.contains_key(k);
+                    let both_true = x.get(k).copied().unwrap_or(false) && y.get(k).copied().unwrap_or(false);
+                    in_both && both_true
+                }
+            };
+            if checked {
+                out.insert(k.clone(), true);
+            }
+        }
+        out
+    };
+    ToolPolicy {
+        enabled: true,
+        mode,
+        scope: Scope::Global,
+        builtin: merge_map(&a.builtin, &b.builtin),
+        mcp_servers: merge_map(&a.mcp_servers, &b.mcp_servers),
+        mcp_tools: merge_map(&a.mcp_tools, &b.mcp_tools),
+        plugin_tools: merge_map(&a.plugin_tools, &b.plugin_tools),
+    }
+}
+
+/// 单个工作区的策略缓存条目。
+struct CacheEntry {
+    manager: Arc<ToolPolicyManager>,
+    /// 最近一次被取用的序号，用于 LRU 淘汰。
+    last_used: u64,
+}
+
+/// 按工作区根（会话 `cwd`）解析工具开关的注册表。
+///
+/// # 为什么要有这一层
+///
+/// `.coder/` 下的其它配置（`rules/`、`memory/`、`agents/`、`mcp.json`）都以**当前会话的
+/// `cwd`** 为工作区根解析。工具开关最初只在进程启动时按 `paths::project_dir()` 加载
+/// 一次，于是「换个目录开会话」时它仍指向启动目录——表现为**实际是全局级**：
+/// 在 A 目录写的 `.coder/tools.json` 会作用于 B 目录的会话，而 B 自己的配置被完全忽略。
+/// 本注册表即为修正该语义：**每次判定都以会话 cwd 为工作区根**。
+///
+/// # 有界性（7x24 硬要求）
+///
+/// 缓存按 LRU 淘汰，上限 [`MAX_CACHED_WORKSPACES`]。会话可以在任意多个目录创建，
+/// 不设上限会让每个去过的目录常驻一份 manager（含文件指纹与策略快照）。
+/// 淘汰只丢弃缓存，丢失后会按需重新读盘——配置本身在磁盘上，无状态可丢。
+///
+/// # 全局级策略
+///
+/// [`Scope::Global`] 的策略作用于所有工作区。注册表保留**最近一次见到的全局策略**，
+/// 与项目级按「取最严格」合并（见 [`ToolPolicyRegistry::resolve`]）。全局策略同样来自
+/// 某个 `.coder/tools.json`，因此只在扫描到它时生效；未扫描到的目录不受影响——
+/// 这与「进程启动目录」的旧行为不同，旧行为在语义上是不可控的隐式全局。
+pub struct ToolPolicyRegistry {
+    /// 会话 cwd（规范化后）→ 该工作区的策略。
+    cache: RwLock<HashMap<PathBuf, CacheEntry>>,
+    /// LRU 计数器，单调递增。
+    tick: std::sync::atomic::AtomicU64,
+    /// 显式指定的工作区根（`CODER_PROJECT_DIR`），优先于会话 cwd。
+    ///
+    /// 保留它是因为该环境变量在别处（mcp/agents）已被用作「强制指定工作区」的开关；
+    /// 工具开关若忽略它，会出现「MCP 配置跟着环境变量走、工具开关却不跟」的不一致。
+    override_root: Option<PathBuf>,
+}
+
+/// 缓存的工作区数量上限。会话可遍布任意目录，必须有界。
+///
+/// 取 32：远超正常同时使用的项目数，而每份缓存仅持有路径 + 一个策略快照（数百字节），
+/// 即使全满也可忽略。淘汰按 LRU，最坏情况是热点工作区被反复重读一个 JSON 小文件。
+const MAX_CACHED_WORKSPACES: usize = 32;
+
+impl ToolPolicyRegistry {
+    /// 从环境/默认工作区根创建空注册表（不预读盘，首次访问才加载）。
+    pub fn new() -> Self {
+        let override_root = std::env::var("CODER_PROJECT_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self {
+            cache: RwLock::new(HashMap::new()),
+            tick: std::sync::atomic::AtomicU64::new(0),
+            override_root,
+        }
+    }
+
+    /// 测试用：显式指定「强制工作区根」。
+    #[cfg(test)]
+    pub fn with_override(root: Option<PathBuf>) -> Self {
+        Self {
+            cache: RwLock::new(HashMap::new()),
+            tick: std::sync::atomic::AtomicU64::new(0),
+            override_root: root,
+        }
+    }
+
+    /// 把会话 `cwd` 归一到缓存键。
+    ///
+    /// 必须归一，否则 `D:/proj`、`D:/proj/`、`D:\proj` 会被当成三个工作区，
+    /// 各自加载一份配置——除了浪费，还会让「改了配置但某个会话没生效」这种
+    /// 因写法不同而分叉的故障变得极难复现。
+    fn normalize(cwd: &str) -> PathBuf {
+        let raw = PathBuf::from(cwd);
+        // `canonicalize` 会解析符号链接并失败于不存在的路径；cwd 可能已被删除，
+        // 因此失败时退回「去掉结尾分隔符 + 统一分隔符」的轻量归一。
+        match std::fs::canonicalize(&raw) {
+            Ok(p) => p,
+            Err(_) => {
+                let s = cwd.trim_end_matches(['/', '\\']);
+                PathBuf::from(if s.is_empty() { cwd } else { s })
+            }
+        }
+    }
+
+    /// 解析会话 `cwd` 对应的有效策略（项目级 + 全局级合并）。
+    ///
+    /// 每个 agent 轮次都会调用，因此必须廉价：命中缓存时只做一次读锁 + `Arc` 克隆。
+    pub fn policy_for(&self, cwd: &str) -> Arc<ToolPolicy> {
+        let key = match &self.override_root {
+            Some(r) => r.clone(),
+            None => Self::normalize(cwd),
+        };
+        let own = self.manager_for_key(key).policy();
+        match self.strictest_global() {
+            Some(global) => Arc::new(merge_strictest(&own, &global)),
+            None => own,
+        }
+    }
+
+    /// 已缓存工作区中作用域为 [`Scope::Global`] 的**最严格**策略。
+    ///
+    /// 只在缓存里找，不主动扫描磁盘：全局策略必须「有人访问过那个工作区」才会被加载。
+    /// 这是刻意的——「不经访问就全机生效」正是重构前的隐式全局行为，那条路已被移除。
+    fn strictest_global(&self) -> Option<Arc<ToolPolicy>> {
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let mut acc: Option<Arc<ToolPolicy>> = None;
+        for entry in cache.values() {
+            let p = entry.manager.policy();
+            if p.scope() != Scope::Global || !p.is_enabled() {
+                continue;
+            }
+            acc = Some(match acc {
+                None => p,
+                Some(prev) => Arc::new(merge_strictest(&prev, &p)),
+            });
+        }
+        acc
+    }
+
+    /// 取（或建立）某个工作区根的 manager，并推进 LRU。
+    fn manager_for_key(&self, key: PathBuf) -> Arc<ToolPolicyManager> {
+        let tick = self
+            .tick
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get_mut(&key) {
+                entry.last_used = tick;
+                return entry.manager.clone();
+            }
+            // 未命中：新建。先淘汰再做插入，保证峰值不超过上限。
+            if cache.len() >= MAX_CACHED_WORKSPACES {
+                if let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest);
+                }
+            }
+            let manager = Arc::new(ToolPolicyManager::load(&key));
+            cache.insert(
+                key,
+                CacheEntry {
+                    manager: manager.clone(),
+                    last_used: tick,
+                },
+            );
+            manager
+        }
+    }
+
+    /// 当前缓存的工作区数量（健康端点 / 测试用）。
+    pub fn cached_workspaces(&self) -> usize {
+        self.cache.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// 某会话 cwd 对应的配置文件路径（UI 展示用）。
+    pub fn path_for(&self, cwd: &str) -> PathBuf {
+        let key = match &self.override_root {
+            Some(r) => r.clone(),
+            None => Self::normalize(cwd),
+        };
+        key.join(CONFIG_DIR).join(CONFIG_FILE)
+    }
+
+    /// 某会话 cwd 下配置文件是否存在。
+    pub fn exists_for(&self, cwd: &str) -> bool {
+        self.path_for(cwd).exists()
+    }
+
+    /// 某会话 cwd 下最近一次解析失败原因。
+    pub fn last_error_for(&self, cwd: &str) -> Option<String> {
+        let key = match &self.override_root {
+            Some(r) => r.clone(),
+            None => Self::normalize(cwd),
+        };
+        self.manager_for_key(key).last_error()
+    }
+
+    /// 强制重载某会话 cwd 的配置（写入后 / 手动刷新）。
+    pub async fn reload_for(&self, cwd: &str) -> bool {
+        let key = match &self.override_root {
+            Some(r) => r.clone(),
+            None => Self::normalize(cwd),
+        };
+        let manager = self.manager_for_key(key);
+        manager.reload().await
+    }
+
+    /// 写入某会话 cwd 的策略（先落盘后换内存）。
+    pub async fn set_policy_for(&self, cwd: &str, policy: ToolPolicy) -> Result<(), String> {
+        let key = match &self.override_root {
+            Some(r) => r.clone(),
+            None => Self::normalize(cwd),
+        };
+        let manager = self.manager_for_key(key);
+        manager.set_policy(policy).await
+    }
+
+    /// 逐项检查指纹并按需重载**已缓存**的工作区。返回发生变化的路径列表。
+    ///
+    /// 由 `main.rs::spawn_tool_policy_watch` 周期调用。只遍历已缓存项——不能为了
+    /// 「扫描所有会话目录」去枚举数据库里的全部 cwd，那与维护任务的廉价原则相悖。
+    pub async fn reload_changed(&self) -> Vec<PathBuf> {
+        let managers: Vec<(PathBuf, Arc<ToolPolicyManager>)> = {
+            let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            cache
+                .iter()
+                .map(|(k, e)| (k.clone(), e.manager.clone()))
+                .collect()
+        };
+        let mut changed = Vec::new();
+        for (key, manager) in managers {
+            if let Some(did) = manager.reload_if_changed().await {
+                if did {
+                    changed.push(key);
+                }
+            }
+        }
+        changed
+    }
+}
+
+impl Default for ToolPolicyRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 /// 但错误被如实带出（调用方负责暴露与告警）。
 fn read_policy(path: &Path) -> (ToolPolicy, Option<String>) {
     let bytes = match std::fs::read(path) {
@@ -988,8 +1346,232 @@ mod tests {
         assert_eq!(disabled.len(), 16, "内置工具共 16 个: {disabled:?}");
     }
 
+    /// 本轮重构的**核心验收**：工具开关必须按会话 cwd 解析，而不是全进程共用一份。
+    ///
+    /// 重构前 `state.tool_policy` 是进程启动时按 `paths::project_dir()` 加载的**单例**，
+    /// 于是换个目录开会话时它仍指向启动目录——表现为「写在工作区 A 的 tools.json
+    /// 作用于工作区 B，B 自己的配置被完全忽略」。本用例固定住该语义。
+    #[test]
+    fn 工具开关按会话cwd解析而非全局共享() {
+        let ws_a = tmp_dir("scope-a");
+        let ws_b = tmp_dir("scope-b");
+        // A 禁 run_command；B 什么都不禁
+        std::fs::create_dir_all(ws_a.join(CONFIG_DIR)).unwrap();
+        std::fs::write(
+            ws_a.join(CONFIG_DIR).join(CONFIG_FILE),
+            r#"{"enabled":true,"mode":"blacklist","builtin":{"run_command":true}}"#,
+        )
+        .unwrap();
+
+        let reg = ToolPolicyRegistry::with_override(None);
+        let a = ws_a.to_string_lossy().to_string();
+        let b = ws_b.to_string_lossy().to_string();
+
+        // A：配置生效，run_command 被禁
+        assert!(
+            !reg.policy_for(&a).allow_builtin("run_command"),
+            "A 的配置必须对 A 生效"
+        );
+        assert!(
+            reg.policy_for(&a).is_enabled(),
+            "A 有配置，应处于启用态"
+        );
+        // B：无配置 → 全开。**不得**受 A 影响（这正是旧实现的问题）
+        assert!(
+            reg.policy_for(&b).allow_builtin("run_command"),
+            "B 没有配置，run_command 必须放行——若被 A 的配置禁止即「全局级」回归"
+        );
+        assert!(!reg.policy_for(&b).is_enabled());
+
+        // 交叉验证：B 的配置独立生效，也不影响 A
+        std::fs::create_dir_all(ws_b.join(CONFIG_DIR)).unwrap();
+        std::fs::write(
+            ws_b.join(CONFIG_DIR).join(CONFIG_FILE),
+            r#"{"enabled":true,"mode":"blacklist","builtin":{"write_file":true}}"#,
+        )
+        .unwrap();
+        futures_lite_block_on(reg.reload_for(&b));
+        assert!(
+            !reg.policy_for(&b).allow_builtin("write_file"),
+            "B 自己的配置应对 B 生效"
+        );
+        assert!(
+            reg.policy_for(&b).allow_builtin("run_command"),
+            "B 只禁了 write_file，run_command 仍应放行"
+        );
+        assert!(
+            !reg.policy_for(&a).allow_builtin("run_command"),
+            "A 的配置不应被 B 的加载挤掉"
+        );
+        assert!(
+            reg.policy_for(&a).allow_builtin("write_file"),
+            "A 没有禁 write_file，不应被 B 影响"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws_a);
+        let _ = std::fs::remove_dir_all(&ws_b);
+    }
+
+    /// 缓存必须**有界**：会话可遍布任意多个目录，无上限会让每个去过的目录常驻一份。
+    /// 超限时按 LRU 淘汰，且淘汰后仍能按需重新读盘（配置在磁盘上，无状态可丢）。
+    #[test]
+    fn 工作区缓存有界且淘汰后可重建() {
+        let reg = ToolPolicyRegistry::with_override(None);
+        let root = std::env::temp_dir().join(format!("coder-tp-lru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 造出超过上限的工作区
+        let total = MAX_CACHED_WORKSPACES + 8;
+        for i in 0..total {
+            let d = root.join(format!("ws{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            reg.policy_for(&d.to_string_lossy());
+        }
+        assert_eq!(
+            reg.cached_workspaces(),
+            MAX_CACHED_WORKSPACES,
+            "缓存必须被压在上限内"
+        );
+
+        // 被淘汰的工作区再次访问时能重新加载（不是「丢失即永久失效」）
+        let first = root.join("ws0").to_string_lossy().to_string();
+        assert!(
+            reg.policy_for(&first).allow_builtin("run_command"),
+            "淘汰后重建应回到「无配置 = 全开」"
+        );
+        assert!(reg.cached_workspaces() <= MAX_CACHED_WORKSPACES);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// cwd 写法差异（尾斜杠 / 分隔符）必须归一到同一个缓存键。
+    /// 否则 `D:/proj` 与 `D:/proj/` 会各加载一份配置，出现「同一目录改了配置却只有
+    /// 某个会话生效」这种极难复现的故障。
+    #[test]
+    fn cwd写法差异归一到同一工作区() {
+        let ws = tmp_dir("normalize");
+        std::fs::create_dir_all(ws.join(CONFIG_DIR)).unwrap();
+        std::fs::write(
+            ws.join(CONFIG_DIR).join(CONFIG_FILE),
+            r#"{"enabled":true,"mode":"blacklist","builtin":{"run_command":true}}"#,
+        )
+        .unwrap();
+
+        let reg = ToolPolicyRegistry::with_override(None);
+        let plain = ws.to_string_lossy().to_string();
+        let trailing = format!("{plain}/");
+        let backslash = plain.replace('/', "\\");
+
+        for variant in [&plain, &trailing, &backslash] {
+            assert!(
+                !reg.policy_for(variant).allow_builtin("run_command"),
+                "写法 {variant:?} 必须命中同一份配置"
+            );
+        }
+        assert_eq!(
+            reg.cached_workspaces(),
+            1,
+            "三种写法应只占一个缓存槽，实际 {}",
+            reg.cached_workspaces()
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// 全局级策略作用于所有工作区，且与项目级**取最严格**（不静默放宽）。
+    #[test]
+    fn 全局级策略跨工作区生效且取最严格() {
+        let ws_global = tmp_dir("scope-global");
+        let ws_other = tmp_dir("scope-other");
+        std::fs::create_dir_all(ws_global.join(CONFIG_DIR)).unwrap();
+        std::fs::write(
+            ws_global.join(CONFIG_DIR).join(CONFIG_FILE),
+            r#"{"enabled":true,"mode":"blacklist","scope":"global","builtin":{"run_command":true}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws_other.join(CONFIG_DIR)).unwrap();
+        std::fs::write(
+            ws_other.join(CONFIG_DIR).join(CONFIG_FILE),
+            r#"{"enabled":true,"mode":"blacklist","scope":"project","builtin":{"write_file":true}}"#,
+        )
+        .unwrap();
+
+        let reg = ToolPolicyRegistry::with_override(None);
+        let g = ws_global.to_string_lossy().to_string();
+        let o = ws_other.to_string_lossy().to_string();
+        // 先访问 global 所在工作区，让 registry 看到它
+        assert!(!reg.policy_for(&g).allow_builtin("run_command"));
+
+        let other = reg.policy_for(&o);
+        assert!(
+            !other.allow_builtin("run_command"),
+            "全局级策略必须作用于其它工作区"
+        );
+        assert!(
+            !other.allow_builtin("write_file"),
+            "该工作区自己的项目级配置仍须生效（两者取并集）"
+        );
+        assert!(
+            other.is_enabled(),
+            "合并结果应处于启用态"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws_global);
+        let _ = std::fs::remove_dir_all(&ws_other);
+    }
+
+    /// `scope` 字段的解析与落盘：缺省为 `project`（旧文件行为不变），显式 `global` 可往返。
+    #[test]
+    fn scope字段缺省项目级且可往返() {
+        // 旧文件（无 scope 键）→ project
+        let old = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "builtin": { "run_command": true },
+        }))
+        .unwrap();
+        assert_eq!(old.scope(), Scope::Project, "缺省必须是项目级");
+        assert_eq!(old.to_json()["scope"], "project");
+
+        // 显式 global 往返一致
+        let g = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "scope": "global", "builtin": { "run_command": true },
+        }))
+        .unwrap();
+        assert_eq!(g.scope(), Scope::Global);
+        let back = ToolPolicy::from_json(&g.to_json()).unwrap();
+        assert_eq!(back.scope(), Scope::Global);
+        assert_eq!(back.to_json(), g.to_json());
+
+        // 非法值回落到 project（不报错，与其它字段的容错口径一致）
+        let bad = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "scope": "planet",
+        }))
+        .unwrap();
+        assert_eq!(bad.scope(), Scope::Project);
+    }
+
+    /// `deny_reason` 必须反映真实作用域——它直接展示给用户。
+    /// 若全局级策略的拒绝理由写成「项目级」，用户会去错误的工作区找配置文件。
+    #[test]
+    fn 拒绝理由反映作用域() {
+        let p = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "scope": "global", "builtin": { "run_command": true },
+        }))
+        .unwrap();
+        let reason = p.deny_reason("run_command").unwrap();
+        assert!(
+            reason.contains("全局级"),
+            "全局级策略的理由应写明全局级: {reason}"
+        );
+
+        let p2 = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "builtin": { "run_command": true },
+        }))
+        .unwrap();
+        let r2 = p2.deny_reason("run_command").unwrap();
+        assert!(r2.contains("项目级"), "项目级策略的理由应写明项目级: {r2}");
+    }
+
     /// 本轮收敛用的小型 executor：避免为几个纯异步方法引入 tokio 运行时依赖。
-    /// 这些方法的实现不含真正的挂起点（只有文件 IO 与锁），阻塞调用是安全的。
     fn futures_lite_block_on<F: std::future::Future>(f: F) -> F::Output {
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
