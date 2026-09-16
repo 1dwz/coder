@@ -320,6 +320,27 @@ pub struct QueuedRun {
     pub created_at: String,
 }
 
+/// 会话队列已满（见 [`Db::MAX_QUEUE_PER_SESSION`]）。
+///
+/// 用**独立类型**而非字符串匹配：HTTP 层靠 `err.is::<QueueFull>()` 把它映射成 429，
+/// 避免「改文案就悄悄退回 500」这种脆弱耦合。
+#[derive(Debug, Clone, Copy)]
+pub struct QueueFull {
+    pub limit: i64,
+}
+
+impl std::fmt::Display for QueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "该会话的待执行队列已满（上限 {} 条），请等前面的任务执行完再提交",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for QueueFull {}
+
 /// 任务 id：时间戳 + 进程内单调序号（简单唯一即可，会话 id 已含工作目录哈希）。
 pub fn make_run_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -415,9 +436,11 @@ impl Db {
         migrate_legacy_schema(&conn)?;
         // 建索引（必须在补列之后：索引引用的列此刻才保证存在）。
         create_indexes(&conn)?;
-        // 启动维护：清理终态 run 的事件日志 + 回收空闲页。只做增量、幂等的小操作，
+        // 启动维护：清理终态 run 的重型事件日志（保留 outcome 摘要）+ 回收空闲页。只做增量、幂等的小操作，
         // 不阻塞正常的读写路径；旧库既有空洞的一次性回收由 reclaim_free_pages 内部判定。
         prune_stale_run_events(&conn)?;
+        // 一次性回收历史遗留的孤儿子代理记录（父会话已删除的那些）。此后由周期维护持续收紧。
+        let _ = prune_orphan_subagent_runs(&conn)?;
         reclaim_free_pages(&conn)?;
         // 完整性校验（页级结构 + 索引一致性）：`SELECT 1` 探针发现不了断电/部分写造成的页级
         // 损坏，而自迭代构建 + 看门狗重启正是这类中断的高发场景。此处跑一次并把结论缓存，
@@ -460,18 +483,50 @@ impl Db {
         Ok(rows.next().transpose()?)
     }
 
+    /// 删除会话（含级联清理）。
+    ///
+    /// 级联顺序：run_inputs → run_queue → run_events → runs → messages → compactions →
+    /// **subagent_runs 引用** → sessions。
+    ///
+    /// `subagent_runs` 的两处引用都必须清掉，否则是**功能回归 + 无界增长**：
+    /// - 作为 `session_id`：删掉该行才能让「已被删除的子会话」不再被引用（见
+    ///   [`Db::list_sessions_with_runs`] 的子会话过滤）。但**删行之前必须先把对应的
+    ///   子会话删掉**——否则子会话失去「我是子代理」的标记，会作为普通会话冒到主侧栏。
+    /// - 作为 `parent_session_id`：父会话没了，这些记录永远查不到（`/api/subagents`
+    ///   按父会话过滤、`subagent_token_totals` 按父会话聚合），是纯死重。
     pub fn delete_session(&self, id: &str) -> anyhow::Result<()> {
-        // 级联删除：run_inputs → run_queue → run_events → runs → messages → sessions
-        self.clear_session_inputs_and_queue(id)?;
-        let conn = self.lock()?;
-        conn.execute(
-            "DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
-            [id],
-        )?;
-        conn.execute("DELETE FROM runs WHERE session_id=?1", [id])?;
-        conn.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
-        conn.execute("DELETE FROM compactions WHERE session_id=?1", [id])?;
-        conn.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        // ① 先删「本会话派生 / 本身是」的子代理子会话自身（连同其消息/事件），
+        //    再删 subagent_runs 行——顺序不可颠倒，否则子会话会短暂失去标记而冒到侧栏。
+        //
+        // 两处引用都要收：
+        //   - `session_id=?1`：本会话**就是**某条记录的子会话；
+        //   - `parent_session_id=?1`：本会话**派生了**这些子会话（父没了，子会话也不可查）。
+        let sub_session_ids: Vec<String> = if table_exists(&tx, "subagent_runs")? {
+            let mut stmt = tx.prepare(
+                "SELECT session_id FROM subagent_runs
+                  WHERE session_id=?1 OR parent_session_id=?1",
+            )?;
+            let it = stmt.query_map([id], |r| r.get::<_, Option<String>>(0))?;
+            it.filter_map(|v| v.ok().flatten())
+                .filter(|sid| sid != id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for sid in &sub_session_ids {
+            delete_session_rows(&tx, sid)?;
+        }
+        if table_exists(&tx, "subagent_runs")? {
+            // ② 本会话自身的 subagent_runs 引用（作为子会话 / 作为父会话）
+            tx.execute(
+                "DELETE FROM subagent_runs WHERE session_id=?1 OR parent_session_id=?1",
+                [id],
+            )?;
+        }
+        delete_session_rows(&tx, id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -673,11 +728,23 @@ impl Db {
 
     /// 任务终态（含错误信息与完成时间）。幂等可重复调用。
     ///
-    /// 同一事务内顺带删除该 run 的**全部事件日志**：终态 run 的事件没有任何消费者
-    /// （前端只对活跃 run 重放事件，终态 run 一律从 `messages` 重建历史），而
-    /// `tool_result`/`block_done` 会把整份工具输出再存一遍，是库体积的主要来源。
-    /// 放在终态落库的同一事务里，保证「任务已结束」与「事件已回收」不会出现中间态，
-    /// 也使运行期间结束的任务无需等到下次启动才回收。
+    /// 同一事务内顺带做三件收尾（都是「终态后不再有消费者」的数据）：
+    /// 1. 删掉该 run 的**重型事件日志**，保留一条紧凑的 `outcome` 摘要（见下）；
+    /// 2. 删掉该 run 的 `run_inputs` 行（见 [`Db::finish_run`] 内的说明）；
+    ///
+    /// 为何事件日志要删：终态 run 的流式事件没有任何消费者（前端只对活跃 run 重放事件，
+    /// 终态 run 一律从 `messages` 重建历史），而 `tool_result`/`block_done` 会把整份工具
+    /// 输出再存一遍，是库体积的主要来源。但「任务怎么结束的」必须留证，故保留摘要
+    /// （见 [`outcome_payload`]）。放在终态落库的同一事务里，保证「任务已结束」与
+    /// 「事件已回收」不会出现中间态，也使运行期间结束的任务无需等到下次启动才回收。
+    ///
+    /// 为何 `run_inputs` 也要删：它是**运行中补入输入**的落库副本，只在「活跃 run 的崩溃
+    /// 恢复窗口」里有消费者（[`Db::take_pending_run_inputs`] 供 `run_dispatch` 重放）。
+    /// 一旦终态，两类条目都成了死重——已注入的条目其正文早已作为 user 消息进 `messages`，
+    /// 副本纯冗余；未注入的条目则该 run 再也不会恢复，永远不会有人消费。
+    ///
+    /// 两者此前都留在表里（`mark_run_input_consumed` 只置 `consumed=1`、从不行删），
+    /// 于是每个长命会话的「插入过几次输入」就永久累积几行——违反 7x24 标准的数据有界。
     pub fn finish_run(&self, id: &str, status: &str, error: Option<&str>) -> anyhow::Result<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -685,19 +752,55 @@ impl Db {
             "UPDATE runs SET status=?2, error=?3, updated_at=?4, finished_at=?4 WHERE id=?1",
             rusqlite::params![id, status, error, now()],
         )?;
-        tx.execute("DELETE FROM run_events WHERE run_id=?1", [id])?;
+        // 回收运行中补入输入的落库副本（终态后无消费者，见函数文档）
+        tx.execute("DELETE FROM run_inputs WHERE run_id=?1", [id])?;
+        // 终态清理：删掉**重型流式事件**（delta / block_delta / tool_result / block_done …），
+        // 但**保留一条紧凑的 outcome 事件**。
+        //
+        // 为何不能像旧实现那样整表删（`DELETE FROM run_events WHERE run_id=?1`）：
+        // run_events 是「任务怎么结束的」唯一持久化凭证——`runs` 表只留最终 status，
+        // 而事件日志原本带着过程量（阶段、迭代轮数、最后一条错误、耗时）。全删之后，
+        // 排查「任务为何中断/为何没做完」只能靠 inference，本轮修 bug 时就因此卡了很久。
+        //
+        // 为何仍要删：重型事件把整份工具输出**再存一遍**（同内容已在 `messages.tool_result`），
+        // 实测占库体积主体。故只留一条几十字节的摘要，空间收益不变、取证能力恢复。
+        tx.execute(
+            "DELETE FROM run_events WHERE run_id=?1 AND json_extract(payload,'$.outcome') IS NOT 1",
+            [id],
+        )?;
+        // 写入 outcome 摘要（幂等：先清旧 outcome 再插，避免重复终态调用堆叠多条）
+        tx.execute(
+            "DELETE FROM run_events WHERE run_id=?1 AND json_extract(payload,'$.outcome') = 1",
+            [id],
+        )?;
+        tx.execute(
+            "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1,?2,?3)",
+            rusqlite::params![id, outcome_payload(status, error), now()],
+        )?;
         tx.commit()?;
         Ok(())
     }
 
     /// 追加事件日志，返回单调递增 seq。
+    ///
+    /// **顺带收紧该 run 的事件条数**：活跃 run 的流式帧是「只插入、从不删除」的，
+    /// 一次长输出（逐 token 的 `delta` + `block_delta`，每 token 两条）实测可积累
+    /// 两万余行 / 2.5 MB。终态 run 由 `finish_run` 收敛为一条摘要，但**运行中的** run
+    /// 此前没有任何上界——违反 7x24 标准的「磁盘有界」。故每次追加后调用
+    /// [`cap_active_run_events`] 把该 run 的流式帧裁到窗口内。
     pub fn append_run_event(&self, run_id: &str, payload: &str) -> anyhow::Result<i64> {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1,?2,?3)",
             rusqlite::params![run_id, payload, now()],
         )?;
-        Ok(conn.last_insert_rowid())
+        let seq = conn.last_insert_rowid();
+        // 用 seq 作廉价节流：每 STREAM_PRUNE_STRIDE 条才真正扫描一次，
+        // 把「每次追加一次 DELETE 子查询」的常数开销摊薄（见其文档）。
+        if seq % STREAM_PRUNE_STRIDE == 0 {
+            cap_active_run_events(&conn, run_id)?;
+        }
+        Ok(seq)
     }
 
     /// 原子「检查活跃 run + 创建新 run」（单事务），并发提交时最多一个成功。
@@ -878,6 +981,16 @@ impl Db {
     }
 
     /// 入队一条「完成当前任务后自动执行」的输入。
+    /// 单个会话的**待执行队列上限**。
+    ///
+    /// 为何必须有：`enqueue_run` 只 INSERT、由 agent FIFO 消费，两侧**都没有上限**。
+    /// 队列是 LAN 可达的无鉴权端点（`POST /api/sessions/:id/queue`），客户端一次性灌入
+    /// 海量条目即可让 `run_queue` 表与磁盘无界增长（违反 7x24 标准的「磁盘有界」）。
+    /// 上限取 100：远超正常交互式排队的深度（人手敲不了这么多），又能挡住滥用。
+    pub const MAX_QUEUE_PER_SESSION: i64 = 100;
+
+    /// 入队（FIFO）。超过 [`Db::MAX_QUEUE_PER_SESSION`] 时返回 [`QueueFull`] 错误，
+    /// 让调用方（HTTP 层）能映射成 429 + 可读原因，而不是 500 或静默丢弃。
     pub fn enqueue_run(
         &self,
         session_id: &str,
@@ -886,6 +999,18 @@ impl Db {
     ) -> anyhow::Result<QueuedRun> {
         let ts = now();
         let conn = self.lock()?;
+        // 计数与插入在同一持锁区间内完成：并发入队不会双双越过上限。
+        let pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM run_queue WHERE session_id=?1",
+            [session_id],
+            |r| r.get(0),
+        )?;
+        if pending >= Self::MAX_QUEUE_PER_SESSION {
+            return Err(QueueFull {
+                limit: Self::MAX_QUEUE_PER_SESSION,
+            }
+            .into());
+        }
         conn.execute(
             "INSERT INTO run_queue(session_id, content, images, created_at) VALUES(?1,?2,?3,?4)",
             rusqlite::params![session_id, content, images, ts],
@@ -982,17 +1107,131 @@ impl Db {
         Ok(it.collect::<Result<_, _>>()?)
     }
 
-    /// 删除会话级联：清空该会话的输入与队列（`delete_session` 的组成部分）。
-    pub fn clear_session_inputs_and_queue(&self, session_id: &str) -> anyhow::Result<()> {
+    /// 在**指定 id 之后**插入一条消息（表层顺序 = 锚点顺序 + 0.5），使「模拟用户输入」
+    /// 的插入消息落在当时已经渲染到的位置上，而非因为 id 自增而漂到当前回合输出的下方。
+    ///
+    /// 与压缩检查点同一套 `surface_seq` 机制（见 [`Message::surface_seq`]）：排序一律
+    /// `ORDER BY COALESCE(surface_seq, id)`，因此取锚点与后继的中间值即可原位落座，
+    /// 不依赖 id 顺序。层层插入会得到 2.5 / 3.25 这类严格递增值，天然保持先后次序。
+    ///
+    /// 锚点为 `None`（调用方不知道位置）时退化为普通追加（`surface_seq` 为 NULL，按 id 排）。
+    pub fn insert_message_after(
+        &self,
+        session_id: &str,
+        after_message_id: Option<i64>,
+        msg: NewMessage<'_>,
+    ) -> anyhow::Result<Message> {
+        let inserted = self.insert_message(session_id, msg)?;
+        let Some(anchor) = after_message_id else {
+            return Ok(inserted);
+        };
+        self.place_message_after(session_id, inserted.id, anchor)?;
+        self.get_message(inserted.id)
+    }
+
+    /// 把已存在的消息放到 `anchor_id` 之后（表层顺序取锚点与后继的中值）。
+    ///
+    /// 锚点不存在 / 不属于该会话时不做任何改动（保持普通追加语义）。
+    fn place_message_after(
+        &self,
+        session_id: &str,
+        message_id: i64,
+        anchor_id: i64,
+    ) -> anyhow::Result<()> {
         let conn = self.lock()?;
+        // 锚点必须属于本会话，否则两端取值会跨会话串味（surface_seq 是全局单调的）。
+        let anchor_seq: Option<Option<f64>> = conn
+            .query_row(
+                "SELECT surface_seq FROM messages WHERE id=?1 AND session_id=?2",
+                rusqlite::params![anchor_id, session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(anchor_seq) = anchor_seq else {
+            return Ok(());
+        };
+        let a = anchor_seq.unwrap_or(anchor_id as f64);
+        // 后继 = 表层顺序严格大于锚点的最近一条；取中值即可保证严格落在两者之间。
+        let next: Option<f64> = conn
+            .query_row(
+                "SELECT COALESCE(surface_seq, CAST(id AS REAL)) AS s FROM messages
+                 WHERE session_id=?1 AND COALESCE(surface_seq, CAST(id AS REAL)) > ?2
+                 ORDER BY s LIMIT 1",
+                rusqlite::params![session_id, a],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let b = next.unwrap_or(a + 1.0);
+        let mid = (a + b) / 2.0;
+        // 中值退化为端点（浮点精度耗尽）时只能追加到末尾，避免退化成相等而破坏严格次序。
+        let placed = if mid > a && mid < b { mid } else { a + 1.0 };
         conn.execute(
-            "DELETE FROM run_inputs WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
-            [session_id],
+            "UPDATE messages SET surface_seq=?2 WHERE id=?1 AND session_id=?3",
+            rusqlite::params![message_id, placed, session_id],
         )?;
-        conn.execute("DELETE FROM run_queue WHERE session_id=?1", [session_id])?;
         Ok(())
     }
 
+    /// 按 id 取单条消息（插入后回读，使返回的行带上 `surface_seq`）。
+    ///
+    /// 找不到该 id 时返回 `Err`（此前返回 `Result<Option<..>>`，调用方须自行解包）。插入后
+    /// 回读必然命中，因此「查不到」对调用方等同异常，用 `anyhow` 报出比 `Ok(None)` 更省调用点。
+    pub fn get_message(&self, id: i64) -> anyhow::Result<Message> {
+        self.lock().and_then(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
+                        prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
+                        superseded_by, compacted_at, surface_seq, images, kind, created_at
+                 FROM messages WHERE id=?1",
+            )?;
+            let mut rows = stmt.query_map([id], row_to_message)?;
+            rows.next()
+                .transpose()?
+                .ok_or_else(|| anyhow::anyhow!("未找到 id={id} 的消息"))
+        })
+    }
+
+    /// 会话内最后一条**真实用户消息**的 id（不含插队注入的输入消息）。
+    ///
+    /// 供 `POST /api/runs/:id/input` 在插入当下定位「本轮用户输入」，使插入消息
+    /// 落位在本回合输出之前（与用户界面所见一致）。排除 `kind='input'`：连续插入时
+    /// 锚点必须始终是那条原始提问，否则第二条会漂到第一条下方。
+    pub fn last_user_message_id(&self, session_id: &str) -> anyhow::Result<Option<i64>> {
+        let conn = self.lock()?;
+        let v = conn
+            .query_row(
+                "SELECT MAX(COALESCE(surface_seq, CAST(id AS REAL))) FROM messages
+                 WHERE session_id=?1 AND role='user' AND (kind IS NULL OR kind <> ?2)",
+                rusqlite::params![session_id, INPUT_MESSAGE_KIND],
+                |r| r.get::<_, Option<f64>>(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(seq) = v else { return Ok(None) };
+        let id: i64 = conn.query_row(
+            "SELECT id FROM messages WHERE session_id=?1 AND role='user'
+               AND (kind IS NULL OR kind <> ?2)
+               AND ABS(COALESCE(surface_seq, CAST(id AS REAL)) - ?3) < 0.0001
+             ORDER BY id DESC LIMIT 1",
+            rusqlite::params![session_id, INPUT_MESSAGE_KIND, seq],
+            |r| r.get(0),
+        )?;
+        Ok(Some(id))
+    }
+
+    /// 删除某 run 所有**未确认**（尚未回填 `message_id`）的待插入输入。
+    ///
+    /// 供重启恢复使用：崩溃前被 `take_inputs` 排空、却还没来得及插消息的那批条目，
+    /// 仍是 `consumed=0`，会被 [`Db::take_pending_run_inputs`] 重新取出并再插一次，
+    /// 用户在对话里看到重复的一条。进程重启即回滚到「从未插入」语义，由前端
+    /// `pending-input` 计划提示重发，比静默重复清晡。
+    pub fn discard_unconfirmed_run_inputs(&self, run_id: &str) -> anyhow::Result<usize> {
+        let n = self.lock()?.execute(
+            "DELETE FROM run_inputs WHERE run_id=?1 AND message_id IS NULL",
+            [run_id],
+        )?;
+        Ok(n)
+    }
 
     /// 插入一条消息，返回落库后的完整行。
     ///
@@ -1339,6 +1578,17 @@ impl Db {
         Ok(())
     }
 
+    /// 删除一条设置，使其回到「未设置」状态（读取端据此走各自的默认值分支）。
+    ///
+    /// 与 `set_setting(k, "")` 的区别：空串会被 `max_iterations_opt` 之类当作未设置，
+    /// 但对「有默认值且空串与缺失语义不同」的键，留一条空记录会让 `get_setting`
+    /// 返回 `Some("")` 而非 `None`，使「是否配置过」的判定失真。故提供显式删除。
+    pub fn delete_setting(&self, key: &str) -> anyhow::Result<()> {
+        self.lock()?
+            .execute("DELETE FROM settings WHERE key=?1", rusqlite::params![key])?;
+        Ok(())
+    }
+
     /// 数据库文件绝对路径（取自 `PRAGMA database_list` 的 `file` 列）。
     /// 健康自省端点据此报告库文件大小；取不到时返回 None（不 panic）。
     pub fn path(&self) -> Option<std::path::PathBuf> {
@@ -1382,6 +1632,41 @@ impl Db {
                 .ok()
             })
             .unwrap_or(0)
+    }
+
+    /// `messages` 表的**行数与体积读数**，供健康自省暴露「会话历史的逻辑增长」。
+    ///
+    /// 为什么需要它：`db.main_bytes` 只反映**物理**占用，而回收（`finish_run` 删事件、
+    /// `reclaim_free_pages_on` 交还空闲页）会让物理体积**回落**——于是「历史只增不减」
+    /// 这个真实的长期风险在物理读数上完全不可见。实测线上库 5640 行消息中有 4027 行
+    /// （71%）已被压缩取代（`superseded_by IS NOT NULL`）：它们不再进入模型上下文，
+    /// 但按设计**不删除**（UI 与审计仍可见全量，见 [`Message::superseded_by`]），
+    /// 因此会随压缩次数只增不减。
+    ///
+    /// 本读数把这件事变成可观测信号（对齐 7x24 标准的「资源占用必须可观测」），
+    /// 判读方法：`superseded` 占比持续上升且 `bytes` 单增，即为「压缩在累积死重」。
+    /// `bytes` 只统计正文与工具结果两列（历史的主体），不含图片 base64。
+    pub fn message_stats(&self) -> MessageStats {
+        self.lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(CASE WHEN superseded_by IS NOT NULL THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(LENGTH(COALESCE(content,'')) + LENGTH(COALESCE(tool_result,''))), 0)
+                     FROM messages",
+                    [],
+                    |r| {
+                        Ok(MessageStats {
+                            total: r.get(0)?,
+                            superseded: r.get(1)?,
+                            bytes: r.get(2)?,
+                        })
+                    },
+                )
+                .ok()
+            })
+            .unwrap_or_default()
     }
 
     /// 轻量健康探针：执行一次最小读查询，验证连接可用。
@@ -1459,20 +1744,99 @@ impl Db {
 
     /// 运行期维护：回收空闲页 + 截断 WAL + 刷新完整性校验。周期任务调用。
     ///
-    /// 与启动期回收共用同一实现（[`reclaim_free_pages_on`]）：内部阈值把关，
-    /// 空闲页占比未达 [`VACUUM_FREELIST_RATIO`] 时不做重写整库的高代价操作。
-    /// 空闲页为 0 时是极廉价的 early-return（两次 PRAGMA 读），因此可以放心高频调用。
+    /// WAL 截断由 [`reclaim_free_pages_on`] 在**每个**返回分支内完成（含 `freelist_count == 0`
+    /// 的 early-return），因此本函数只需调用它一次。旧实现把 checkpoint 摆在本函数里、
+    /// 且 `reclaim_free_pages_on` 在 `freelist_count == 0` 时 early-return —— 但调用顺序是
+    /// 「先 checkpoint 再 reclaim」，语义上仍会截断；真正的问题在于**启动期**
+    /// （`Db::open` → `reclaim_free_pages`）与任何只走 reclaim 的路径都漏掉了截断，且
+    /// 「无删除的稳态库」恰好恒有空闲页 0，于是 `-wal` 只涨不落（实测线上 4.14MB vs 主库 647KB，
+    /// 见 [`checkpoint_truncate`]）。把截断收进 reclaim 的每个分支后，两条路径都不会漏。
+    ///
+    /// 空闲页回收仍由内部阈值把关：空闲页占比未达 [`VACUUM_FREELIST_RATIO`] 时不重写整库。
     ///
     /// 顺带刷新 [`Db::quick_check`] 的缓存结论：完整性校验按小时级做一次即可，
     /// 与空间回收同一节拍，健康端点因此始终持有不太陈旧的读数。
+    ///
+    /// 顺带再跑一次 [`prune_stale_run_events`]：常规终态路径（`finish_run`）已在同事务内
+    /// 回收，但**清理不得只挂在启动期**（7x24 标准明令禁止）。若某条 run 因异常（进程被杀、
+    /// 写库失败）留下终态行与重型事件不一致的残留，只有周期任务能兜住它。
     pub fn maintain_storage(&self) -> anyhow::Result<()> {
         {
             let conn = self.lock()?;
+            // 单次调用即可：`reclaim_free_pages_on` 在所有分支（含无空闲页的 early-return）
+            // 都会截断 WAL。见其文档说明与 `checkpoint_truncate` 的数据安全语义。
             reclaim_free_pages_on(&conn)?;
+            // 兜底回收：终态 run 的重型事件在常规路径已由 finish_run 清掉，这里覆盖异常残留。
+            prune_stale_run_events(&conn)?;
+            // 回收「父会话已不存在」的子代理记录及其子会话（`subagent_runs` 与子会话此前
+            // 都无删除路径，长期运行下无界增长）。
+            let _ = prune_orphan_subagent_runs(&conn)?;
         }
         self.quick_check()?;
         Ok(())
     }
+
+    /// 数据库文件的**取证读数**：主库与 `-wal` 的存在性、大小与创建时间。
+    ///
+    /// WAL 模式下已提交数据可能绝大部分只在 `-wal` 里（实测线上 4.14MB vs 主库 647KB），
+    /// 而 `-wal` 丢失会让**已提交数据静默蒸发且 `quick_check` 仍返回 ok**。故按
+    /// 「`-wal` 是否显著大于主库」判风险（见 `health.rs` 的 `wal_dominant`）。
+    ///
+    /// `main_created_ms` 用于识别「库是不是刚被新建出来的」：**必须配合本次开机时刻
+    /// （`LastBootUpTime`）解读**——开机后首次启动 coder 时若 `data.db` 不存在，
+    /// `Db::open` 会创建一个空库，其创建时间就等于那一刻（实测 9/15 09:35:16 即当日启动时刻，
+    /// **不是**事故发生时刻）。若 `data.db` / `-wal` / `-shm` 三者创建时间**完全相同**，
+    /// 说明整个三元组是一起新建的（当时它们都不存在）；普通重启只会更新 mtime、
+    /// 保留 `-wal` 原有的创建时间。判读方法细节见 `.coder/memory/数据库丢失取证.md`。
+    pub fn file_stats(&self) -> DbFileStats {
+        let Some(main) = self.path() else {
+            return DbFileStats::default();
+        };
+        let mut wal_path = main.as_os_str().to_owned();
+        wal_path.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_path);
+        DbFileStats {
+            main_bytes: std::fs::metadata(&main).map(|m| m.len()).unwrap_or(0),
+            main_created_ms: created_epoch_ms(&main),
+            wal_exists: wal_path.is_file(),
+            wal_bytes: std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+        }
+    }
+}
+
+/// 数据库文件取证读数。见 [`Db::file_stats`]。
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct DbFileStats {
+    /// 主库文件字节数
+    pub main_bytes: u64,
+    /// 主库文件创建时间（Unix 毫秒）；取不到时为 0
+    pub main_created_ms: i64,
+    /// `-wal` 是否存在
+    pub wal_exists: bool,
+    /// `-wal` 字节数（不存在时为 0）
+    pub wal_bytes: u64,
+}
+
+/// 文件创建时间（Unix 毫秒）。文件系统不支持创建时间时返回 0。
+fn created_epoch_ms(p: &std::path::Path) -> i64 {
+    std::fs::metadata(p)
+        .and_then(|m| m.created())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// `messages` 表的行数与体积读数（健康自省用）。见 [`Db::message_stats`]。
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct MessageStats {
+    /// 消息总行数（含已被压缩取代的行）
+    pub total: i64,
+    /// 其中已被压缩取代（`superseded_by IS NOT NULL`）的行数。
+    /// 这些行不再进入模型上下文，但按设计保留供 UI/审计查看，故随压缩次数只增不减。
+    pub superseded: i64,
+    /// 正文与工具结果的字符数合计（历史的逻辑体积，不含图片 base64）
+    pub bytes: i64,
 }
 
 /// 数据库磁盘占用明细（字节）。见 [`Db::disk_usage`]。
@@ -1553,29 +1917,97 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     })
 }
 
-/// 清理终态 run 的**全部**事件日志。
+/// 构造终态 `outcome` 事件（紧凑 JSON，几十字节）。
+///
+/// 这是 `finish_run` 唯一保留的事件：`run_events` 里的重型流式事件在终态时被清掉
+/// （它们与 `messages.tool_result` 重复存整份工具输出），但「任务怎么结束的」必须留证。
+///
+/// **字段与 `routes::terminal_payload_json` 保持同构**（两者分别负责「落库」与
+/// 「SSE 兜底合成」）：同样带 `type`/`terminal`/`status`/`message`，
+/// 这样前端重放到这条事件时能直接按既有终态契约收尾，不需区分它来自库里还是合成。
+/// 两处字段若漂移，会出现「重放能收尾、合成不能（或反之）」的不一致。
+///
+/// 时间戳由 `finish_run` 的 INSERT 单独写 `created_at`，不在此重复。
+fn outcome_payload(status: &str, error: Option<&str>) -> String {
+    // 与 routes 侧共用同一套 status→type/message 映射（避免两处各写一份而漂移）
+    crate::routes::terminal_payload_json(status, error, 0).to_string()
+}
+
+/// 清理终态 run 的**重型**事件日志（保留 `outcome` 摘要）。
 ///
 /// 事件日志（`run_events`）只为**执行期间**的实时渲染与断点续传服务：
 /// 前端对活跃 run 从 `since=0` 重放事件重建视图（`restoreRun`），而对终态 run
-/// 一律改从 `messages` 表加载完整历史——终态 run 的事件**没有任何消费者**。
+/// 一律改从 `messages` 表加载完整历史——终态 run 的流式事件**没有任何消费者**。
 ///
 /// 实测这部分是库体积的绝对主体（约占 60%）：`tool_result` 与 `block_done`
 /// 两类事件各自把整份工具输出**再存一遍**（单条可达数百 KB），而同一内容已在
-/// `messages.tool_result` 落库。因此终态即删，只保留活跃 run 的事件。
+/// `messages.tool_result` 落库。因此终态即删重型事件。
 ///
-/// 只删终态（done/error/cancelled/interrupted）run 的事件：活跃 run 的流式事件仍可能
+/// **但 `outcome` 摘要必须保留**：它是「任务怎么结束、为何没做完」的唯一持久化凭证。
+/// 旧实现连它一并删（`DELETE FROM run_events WHERE run_id=?1`），导致事后只能靠推断。
+///
+/// 只处理终态（done/error/cancelled/interrupted）run 的事件：活跃 run 的流式事件仍可能
 /// 被重放的 SSE 订阅端消费，删掉会丢帧。幂等：重复调用时无匹配行即不做修改。
 fn prune_stale_run_events(conn: &Connection) -> anyhow::Result<()> {
     let removed = conn.execute(
         "DELETE FROM run_events
-          WHERE run_id IN (
+          WHERE json_extract(payload,'$.outcome') IS NOT 1
+            AND run_id IN (
                 SELECT id FROM runs
                  WHERE status IN ('done','error','cancelled','interrupted')
           )",
         [],
     )?;
     if removed > 0 {
-        tracing::info!(count = removed, "启动维护：清理终态任务的事件日志");
+        tracing::info!(count = removed, "启动维护：清理终态任务的重型事件日志");
+    }
+    Ok(())
+}
+
+/// 活跃 run 允许保留的**流式帧**（`delta` / `block_delta`）条数上限。
+///
+/// 为什么需要：流式帧是逐 token 累积的（正文每 token 记 `delta` + `block_delta` 两条），
+/// 实测一次 1.2 万 token 的输出留下 **22,422 行 / 2.5 MB**，且**只增不减**——终态 run
+/// 由 `finish_run` 收敛为一条摘要，但运行中的 run 此前没有任何上界（违反 7x24 标准
+/// 的「磁盘有界」）。
+///
+/// 取值 2000 的依据：重连的 SSE 客户端需要能重放「刚刚发生的」流式增量，但它**并不
+/// 依赖**这些帧才能得到正确结果——`block_done` 事件携带整段完整正文（前端以
+/// `{...current.data, ...ev.data}` 覆盖式写入，见 `App.jsx` 的 `block_done` 分支），
+/// 因此即便旧帧被裁掉，重建出的内容依然完整。2000 条 ≈ 数十 KB，足够覆盖一次断线的
+/// 重放窗口，同时把单 run 驻留量钉在几 MB 以内。
+const ACTIVE_RUN_STREAM_CAP: i64 = 2000;
+
+/// 流式帧裁剪的节流步长（每 N 次追加才扫描一次）。
+///
+/// 裁剪用「保留最新 N 条」的子查询实现，逐条追加时都跑一次会带来恒定的额外开销。
+/// 每 64 条跑一次即可把条数控制在 `CAP + STRIDE` 附近，代价可忽略。
+const STREAM_PRUNE_STRIDE: i64 = 64;
+
+/// 收紧单个活跃 run 的流式帧条数，使其不超过 [`ACTIVE_RUN_STREAM_CAP`]。
+///
+/// **只裁流式帧（`delta` / `block_delta`）**，绝不碰结构性事件：
+/// `block_start` / `block_done` / `tool_start` / `tool_result` / `usage` / 子代理进度
+/// 等携带完整内容与状态，是重放重建视图的骨架（`block_done` 的 `data.content`
+/// 是整段正文，前端覆盖式写入）。裁掉它们会让重连的客户端丢内容或丢块。
+///
+/// 幂等：条数未超上限时 DELETE 不匹配任何行。`seq` 单调递增不受影响——被裁掉的是
+/// 旧行，新行的 id 继续增长，因此 `since` 游标语义（`id > since`）不会被破坏。
+fn cap_active_run_events(conn: &Connection, run_id: &str) -> anyhow::Result<()> {
+    let removed = conn.execute(
+        "DELETE FROM run_events
+          WHERE run_id=?1
+            AND json_extract(payload,'$.type') IN ('delta','block_delta')
+            AND id NOT IN (
+                SELECT id FROM run_events
+                 WHERE run_id=?1
+                   AND json_extract(payload,'$.type') IN ('delta','block_delta')
+                 ORDER BY id DESC LIMIT ?2
+            )",
+        rusqlite::params![run_id, ACTIVE_RUN_STREAM_CAP],
+    )?;
+    if removed > 0 {
+        tracing::debug!(run = %run_id, count = removed, "事件日志：裁剪过量的流式帧");
     }
     Ok(())
 }
@@ -1606,6 +2038,10 @@ pub fn reclaim_free_pages_on(conn: &Connection) -> anyhow::Result<()> {
     }
     let before = pragma_i64(conn, "freelist_count");
     if before == 0 {
+        // 无空闲页可回收——但**仍必须截断 WAL**：WAL 是否膨胀与空闲页无关，
+        // 已提交数据可能全都还挂在 `-wal` 里（见 `checkpoint_truncate` 的说明）。
+        // 若在这里直接 return，线上「主库无空闲页 + WAL 4MB」的库将永远得不到收缩。
+        checkpoint_truncate(conn);
         return Ok(());
     }
     // 增量回收（仅对**真实**处于 INCREMENTAL 模式的库有效；否则为 no-op）。
@@ -1645,8 +2081,15 @@ pub fn reclaim_free_pages_on(conn: &Connection) -> anyhow::Result<()> {
 /// 记录后 `-wal` 仍挂着 34 MB。自动 checkpoint 只负责「合并」不负责「缩小文件」，
 /// 因此需要在这里补一次 `TRUNCATE`。
 ///
-/// 失败只记 debug 日志：WAL 收缩是优化而非正确性要求，且被其他连接占用时
-/// `wal_checkpoint` 会短暂阻塞，不应因此影响维护任务。
+/// **这同时是一条数据安全措施，不只是空间优化**：WAL 模式下已提交事务先落在 `-wal`，
+/// 只有 checkpoint 才写进主库。实测线上库 `-wal` 4.14MB、主库仅 647KB —— 即绝大部分
+/// 历史只存在于 `-wal`。此时若 `-wal` 丢失（被清理工具删除、外因重置、误删），
+/// **已提交数据会静默蒸发，而 `PRAGMA quick_check` 仍返回 `ok`**（库结构完好，只是数据没了）。
+/// 因此「已提交数据必须在主库里也有一份」是正确性要求，`TRUNCATE` 把暴露窗口压到
+/// 一个维护周期内。判据见 [`Db::file_stats`]：`wal_bytes` 显著大于 `main_bytes` 即为危险态。
+///
+/// 失败只记 debug 日志：被其他连接占用时 `wal_checkpoint` 会短暂阻塞，不应因此中断维护；
+/// 下一轮维护会重试。
 fn checkpoint_truncate(conn: &Connection) {
     if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)") {
         tracing::debug!("WAL 截断未完成（可能被占用）: {e}");
@@ -1838,7 +2281,9 @@ fn migrate_legacy_schema(conn: &Connection) -> anyhow::Result<()> {
     // — 删除与 idx_messages_visible 前缀重复的冗余索引 —
     if index_exists(conn, "idx_messages_session")? {
         conn.execute_batch("DROP INDEX idx_messages_session;")?;
-        tracing::info!("数据库迁移：已删除冗余索引 idx_messages_session（idx_messages_visible 前缀已覆盖）");
+        tracing::info!(
+            "数据库迁移：已删除冗余索引 idx_messages_session（idx_messages_visible 前缀已覆盖）"
+        );
     }
     Ok(())
 }
@@ -1854,6 +2299,87 @@ fn add_column_if_missing(conn: &Connection, table: &str, column_def: &str) -> an
     }
     Ok(())
 }
+
+/// 删除一个会话自身的全部行（不含 `subagent_runs` 的引用处理，由调用方负责）。
+///
+/// 抽成独立函数以便复用：`delete_session` 既要删目标会话，也要删它派生的子代理子会话
+/// （这些子会话在 `subagent_runs` 里被引用，必须先于引用行删除）。
+fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result<()> {
+    conn.execute(
+        "DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
+        [id],
+    )?;
+    conn.execute("DELETE FROM run_inputs WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)", [id])?;
+    conn.execute("DELETE FROM run_queue WHERE session_id=?1", [id])?;
+    conn.execute("DELETE FROM runs WHERE session_id=?1", [id])?;
+    conn.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
+    conn.execute("DELETE FROM compactions WHERE session_id=?1", [id])?;
+    conn.execute("DELETE FROM sessions WHERE id=?1", [id])?;
+    Ok(())
+}
+
+/// 回收 `subagent_runs` 中**父会话已不存在**的终态记录，以及它们对应的子会话。
+///
+/// 为什么需要：每次 `spawn_subagent` 都会写一条 `subagent_runs` 并为该子任务建一个
+/// **真实子会话**（含 messages / runs / run_events）。此前这两者都没有任何删除路径
+/// （全仓库无 `DELETE FROM subagent_runs`），长期运行下无界增长。
+///
+/// 为什么只回收「父会话已不存在」的那部分：`Db::subagent_token_totals(parent_session_id)`
+/// 按父会话聚合子会话的 token 消耗，用于顶栏「含子任务的累计消耗」。父会话还在时删掉
+/// 记录会让它的历史 token 统计凭空变小——那是功能回归。父会话一旦不存在，这个聚合
+/// 再也不会被查询（没有任何入口能带上那个 id），记录成为纯死重，删除零副作用。
+///
+/// 为什么必须**连子会话一起删**：子会话是真实 `sessions` 行，仅靠
+/// `subagent_runs.session_id` 的引用才被 [`Db::list_sessions_with_runs`] 从侧栏剔除。
+/// 只删记录会让这些子会话作为普通会话**冒到主侧栏**（功能回归）。
+///
+/// 只删终态（done/failed/cancelled）：running 行是活口。
+///
+/// 上限 `SUBAGENT_ORPHAN_SWEEP_MAX`：单轮最多处理这么多条，避免一次维护长时间持写锁。
+/// 剩余的下一轮继续回收。
+fn prune_orphan_subagent_runs(conn: &Connection) -> anyhow::Result<usize> {
+    if !table_exists(conn, "subagent_runs")? {
+        return Ok(0);
+    }
+    // 待回收：父会话不存在 + 终态。先按 id 精确取出（含子会话 id），再逐个清理，
+    // 避免「先查后删」两次查询之间窗口移动而删到不该删的行。
+    let orphans: Vec<(String, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id FROM subagent_runs
+              WHERE status IN ('done','failed','cancelled')
+                AND parent_session_id NOT IN (SELECT id FROM sessions)
+              ORDER BY created_at LIMIT ?1",
+        )?;
+        let it = stmt.query_map(
+            [SUBAGENT_ORPHAN_SWEEP_MAX as i64],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+        )?;
+        it.collect::<Result<_, _>>()?
+    };
+    let mut removed = 0usize;
+    for (id, sub_session_id) in &orphans {
+        // 先删子会话自身（连同其消息/运行/事件），再删记录——顺序与 delete_session 一致。
+        // 子会话可能已被用户手工删除，此时 delete_session_rows 是幂等的空操作。
+        if let Some(sid) = sub_session_id {
+            delete_session_rows(conn, sid)?;
+        }
+        conn.execute("DELETE FROM subagent_runs WHERE id=?1", [id])?;
+        removed += 1;
+    }
+    if removed > 0 {
+        tracing::info!(
+            count = removed,
+            "维护：回收父会话已不存在的子代理记录及其子会话"
+        );
+    }
+    Ok(removed)
+}
+
+/// 单轮孤儿子代理记录回收上限（条）。见 [`prune_orphan_subagent_runs`]。
+///
+/// 取值 200：正常一次派发最多 5 条子任务，孤儿主要来自历史会话被删；一次维护把积压
+/// 清掉大半即可，剩余下一轮继续——避免长期不重启的进程在一轮维护里长时间持写锁。
+const SUBAGENT_ORPHAN_SWEEP_MAX: usize = 200;
 
 /// 判断表是否存在（`sqlite_master`）。用于可选表的兼容分支（如 subagent_runs 尚未建表）。
 fn table_exists(conn: &Connection, table: &str) -> anyhow::Result<bool> {
@@ -1892,9 +2418,113 @@ fn index_exists(conn: &Connection, index: &str) -> anyhow::Result<bool> {
 mod tests {
     use super::*;
 
+    /// 队列深度必须有上限：灌满后必须**明确拒绝**（`QueueFull`），且上限内的入队
+    /// 不受影响（假阳性护栏）。
+    ///
+    /// 为何必须有：`enqueue_run` 原先无任何上限，而它是 LAN 可达的无鉴权端点；
+    /// 一次性灌入海量条目会让 `run_queue` 表与磁盘无界增长（违反 7x24 标准的「磁盘有界」）。
+    #[test]
+    fn 队列深度有上限_满则拒绝_未满正常() {
+        let dir = std::env::temp_dir().join("coder-test-queue-cap-db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\queue-cap").unwrap();
+
+        // 上限内：每条都应成功（假阳性护栏 —— 别把正常排队也拒了）
+        for i in 0..Db::MAX_QUEUE_PER_SESSION {
+            db.enqueue_run(&s.id, &format!("任务{i}"), None)
+                .unwrap_or_else(|e| panic!("上限内的第 {i} 条不应被拒: {e}"));
+        }
+        assert_eq!(
+            db.list_queued_runs(&s.id).unwrap().len() as i64,
+            Db::MAX_QUEUE_PER_SESSION
+        );
+
+        // 超上限：必须返回 QueueFull（而非静默丢弃或 500）
+        let err = db
+            .enqueue_run(&s.id, "溢出", None)
+            .expect_err("超出上限必须被拒绝");
+        assert!(
+            err.is::<QueueFull>(),
+            "错误类型应为 QueueFull，实际: {err:?}"
+        );
+        assert_eq!(
+            db.list_queued_runs(&s.id).unwrap().len() as i64,
+            Db::MAX_QUEUE_PER_SESSION,
+            "被拒的条目不得入队"
+        );
+
+        // 另一个会话有自己的独立额度（上限是**按会话**而非全局）
+        let s2 = db.create_session(r"D:\tmp\queue-cap2").unwrap();
+        db.enqueue_run(&s2.id, "别的会话", None)
+            .expect("另一会话不应受本会话上限影响");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `PRAGMA auto_vacuum` 的取值：0=NONE、1=FULL、2=INCREMENTAL。
     /// 仅测试断言使用（生产代码不再依赖该读数，见 `reclaim_free_pages` 的说明）。
     const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
+    /// 回归：**主库没有空闲页时也必须截断 WAL**。
+    ///
+    /// 反例（曾存在的 bug）：`reclaim_free_pages_on` 在 `freelist_count == 0` 时直接
+    /// `return Ok(())`，整轮维护什么都不做。而 WAL 是否膨胀与空闲页数量**无关**——
+    /// 线上正是「主库空闲页为 0 但 `-wal` 4.14MB」，于是 WAL 永不收缩，已提交数据
+    /// 持续只存在于 `-wal` 中，一旦 `-wal` 丢失就静默蒸发（`quick_check` 仍报 ok）。
+    ///
+    /// 本测试专门构造「无空闲页 + WAL 很大」：若 early-return 分支漏掉截断，断言会失败。
+    #[test]
+    fn 维护_无空闲页时仍截断wal() {
+        let dir = std::env::temp_dir().join("coder-test-wal-no-freelist-db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+
+        // 只插入、不删除 → freelist_count 保持 0
+        let s = db.create_session(r"D:\tmp\wal-nofree").unwrap();
+        for _ in 0..200 {
+            db.insert_message(
+                &s.id,
+                NewMessage {
+                    role: "user",
+                    content: Some(&"x".repeat(2000)),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap();
+        }
+        let wal_path = {
+            let mut p = db.path().expect("主库路径").into_os_string();
+            p.push("-wal");
+            std::path::PathBuf::from(p)
+        };
+        let wal_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(wal_before > 0, "前置条件：WAL 应已增长，实测 {wal_before}");
+
+        db.maintain_storage().unwrap();
+
+        let wal_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            wal_after < wal_before,
+            "无空闲页时 WAL 未被截断：before={wal_before} after={wal_after}\
+             （freelist==0 的 early-return 分支漏了 checkpoint_truncate？）"
+        );
+        assert!(wal_after < 64 * 1024, "维护后 WAL 仍偏大: {wal_after}");
+    }
+
+    /// `file_stats` 的取证读数必须可用：主库大小 >0、创建时间 >0。
+    #[test]
+    fn 取证读数_主库大小与创建时间可用() {
+        let dir = std::env::temp_dir().join("coder-test-file-stats-db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let stats = db.file_stats();
+        assert!(stats.main_bytes > 0, "主库应存在且非空");
+        assert!(
+            stats.main_created_ms > 0,
+            "应能读到主库创建时间（Windows 支持创建时间）"
+        );
+    }
 
     /// 替换语义核心：压缩后 `load_history` 只返回 [摘要 + 未取代尾部]，
     /// 而 `list_messages`（审计/全量）仍能看到被取代的历史行。
@@ -2693,7 +3323,8 @@ mod tests {
             f.set_len(truncated).unwrap();
             f.sync_all().unwrap();
             // 顺带把最后的整页头部写坏，进一步确保结构不可解析
-            f.seek(SeekFrom::Start(truncated.saturating_sub(16))).unwrap();
+            f.seek(SeekFrom::Start(truncated.saturating_sub(16)))
+                .unwrap();
             f.write_all(&[0xFF; 16]).unwrap();
             f.sync_all().unwrap();
         }
@@ -2765,11 +3396,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 启动维护删除**终态** run 的全部事件日志，保留活跃 run 的事件。
+    /// 启动维护删除**终态** run 的**重型**事件日志（保留 outcome 摘要），并保留活跃 run 的全部事件。
     ///
-    /// 终态 run 的事件没有任何消费者：前端只对活跃 run 重放事件重建视图，终态 run 一律
+    /// 终态 run 的流式事件没有消费者：前端只对活跃 run 重放事件重建视图，终态 run 一律
     /// 从 `messages` 加载历史。而 `tool_result`/`block_done` 会把整份工具输出再存一遍，
     /// 是库体积的主要来源，必须整体回收。
+    ///
+    /// **但 outcome 摘要必须保留**：它是「任务怎么结束、为何没做完」的唯一持久化凭证。
+    /// 旧实现把事件整表删掉，导致排查只能靠推断。
     #[test]
     fn prune_removes_all_stale_events_keeps_active() {
         let dir = std::env::temp_dir().join("coder-test-prune-events");
@@ -2777,7 +3411,7 @@ mod tests {
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
 
-        // 终态 run：全部事件都应被清理
+        // 终态 run：重型事件应被清理，但 outcome 摘要必须保留
         let done = db.create_run(&s.id, "t", None, None).unwrap();
         db.append_run_event(&done.id, r#"{"type":"delta","text":"a"}"#)
             .unwrap();
@@ -2787,12 +3421,14 @@ mod tests {
             .unwrap();
         db.append_run_event(&done.id, r#"{"type":"done","text":"x"}"#)
             .unwrap();
-        // finish_run 自身即回收该 run 的事件（与终态落库同一事务）
+        // finish_run 自身即回收该 run 的重型事件（与终态落库同一事务），并写入 outcome 摘要
         db.finish_run(&done.id, "done", None).unwrap();
-        assert!(
-            db.list_run_events(&done.id, 0).unwrap().is_empty(),
-            "终态 run 的事件应在终态落库时被全部回收"
-        );
+        let kept = db.list_run_events(&done.id, 0).unwrap();
+        assert_eq!(kept.len(), 1, "终态 run 应只剩一条 outcome 摘要: {kept:?}");
+        let v: serde_json::Value = serde_json::from_str(&kept[0].payload).unwrap();
+        assert_eq!(v["outcome"], true, "保留的必须是摘要: {v}");
+        assert_eq!(v["status"], "done");
+        assert_eq!(v["terminal"], true, "摘要必须能被前端当作终态事件收尾");
 
         // 活跃 run：事件必须原样保留（重放订阅端可能仍在消费）
         let active = db.create_run(&s.id, "t2", None, None).unwrap();
@@ -2805,10 +3441,447 @@ mod tests {
         // 启动维护：只回收终态 run（此处 active 仍活跃，事件不受影响）
         prune_stale_run_events(&db.lock().unwrap()).unwrap();
         assert_eq!(db.list_run_events(&active.id, 0).unwrap().len(), 2);
+        assert_eq!(
+            db.list_run_events(&done.id, 0).unwrap().len(),
+            1,
+            "启动维护不得把 outcome 摘要也清掉"
+        );
 
         // 幂等：重复执行不再改动
         prune_stale_run_events(&db.lock().unwrap()).unwrap();
         assert_eq!(db.list_run_events(&active.id, 0).unwrap().len(), 2);
+        assert_eq!(db.list_run_events(&done.id, 0).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 活跃 run 的**流式帧**必须有上界：超过 [`ACTIVE_RUN_STREAM_CAP`] 后被裁剪，
+    /// 但**结构性事件一条都不能少**（它们是重放重建视图的骨架）。
+    ///
+    /// 为何必须有：流式帧逐 token 写入且此前只增不减，实测单 run 22,422 行 / 2.5 MB。
+    /// 终态 run 由 `finish_run` 收敛为一条摘要，但运行中的 run 没有任何上界，
+    /// 违反 7x24 标准的「磁盘有界」。
+    #[test]
+    fn 活跃run流式帧有上限且保留结构性事件() {
+        let dir = std::env::temp_dir().join("coder-test-active-run-cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\cap").unwrap();
+        let run = db.create_run(&s.id, "t", None, None).unwrap();
+
+        // 结构性骨架：每个块一条 start + 一条 done（done 带完整正文）
+        db.append_run_event(&run.id, r#"{"type":"block_start","block_id":"b1"}"#)
+            .unwrap();
+        // 灌入远超上限的流式帧（delta + block_delta 各若干）
+        let total = ACTIVE_RUN_STREAM_CAP * 2 + STREAM_PRUNE_STRIDE * 2;
+        for i in 0..total {
+            db.append_run_event(
+                &run.id,
+                &format!(r#"{{"type":"delta","text":"{i}"}}"#),
+            )
+            .unwrap();
+            db.append_run_event(
+                &run.id,
+                &format!(r#"{{"type":"block_delta","block_id":"b1","data":{{"text":"{i}"}}}}"#),
+            )
+            .unwrap();
+        }
+        db.append_run_event(
+            &run.id,
+            r#"{"type":"block_done","block_id":"b1","data":{"content":"完整正文"}}"#,
+        )
+        .unwrap();
+
+        // 结构性事件必须全部健在（裁剪只针对 delta / block_delta）
+        let all = db.list_run_events(&run.id, 0).unwrap();
+        let count_of = |ty: &str| {
+            all.iter()
+                .filter(|e| {
+                    serde_json::from_str::<serde_json::Value>(&e.payload)
+                        .ok()
+                        .and_then(|v| v["type"].as_str().map(str::to_string))
+                        .as_deref()
+                        == Some(ty)
+                })
+                .count() as i64
+        };
+        assert_eq!(count_of("block_start"), 1, "block_start 不得被裁");
+        assert_eq!(count_of("block_done"), 1, "block_done 不得被裁");
+
+        // 流式帧被裁到窗口内：条数不超过 CAP + STRIDE，且**最新的一批仍在**
+        // （断线重连要靠它们重放最近增量）。
+        let stream_rows = count_of("delta") + count_of("block_delta");
+        assert!(
+            stream_rows > 0,
+            "必须保留最新窗口的流式帧供重放，实际 0 条"
+        );
+        assert!(
+            stream_rows <= ACTIVE_RUN_STREAM_CAP + STREAM_PRUNE_STRIDE,
+            "流式帧必须有上界，实测 {stream_rows}"
+        );
+        // 最新的那条流式帧必须保留（id 最大的流式行 == 灌入的最后一批）
+        let last_stream_id = all
+            .iter()
+            .filter(|e| {
+                let v: serde_json::Value = serde_json::from_str(&e.payload).unwrap();
+                matches!(v["type"].as_str(), Some("delta") | Some("block_delta"))
+            })
+            .map(|e| e.id)
+            .max()
+            .expect("应有保留的流式帧");
+        assert!(
+            all.iter().any(|e| e.id == last_stream_id),
+            "最新流式帧必须在保留窗口内"
+        );
+
+        // 上界的实质断言：总行数远小于灌入量（8256 帧），且与 CAP 同量级
+        assert!(
+            (all.len() as i64) <= ACTIVE_RUN_STREAM_CAP + STREAM_PRUNE_STRIDE + 8,
+            "活跃 run 的事件条数必须有上界，实测 {}",
+            all.len()
+        );
+
+        // 幂等：再追加少量事件不报错，且结构事件只增不减
+        let before = db.list_run_events(&run.id, 0).unwrap().len();
+        db.append_run_event(&run.id, r#"{"type":"usage","total_tokens":1}"#)
+            .unwrap();
+        db.append_run_event(&run.id, r#"{"type":"block_update","block_id":"b1"}"#)
+            .unwrap();
+        let after = db.list_run_events(&run.id, 0).unwrap();
+        assert_eq!(after.len(), before + 2, "结构事件只增不减");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 被裁帧后的 `seq` 仍单调、且 `since` 游标语义（`id > since`）不被破坏：
+    /// 裁剪只删旧行，新行 id 继续增长，因此重放不会漏掉「起点之后」的事件。
+    #[test]
+    fn 裁剪流式帧后seq仍单调且重放不丢结构事件() {
+        let dir = std::env::temp_dir().join("coder-test-cap-seq");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\cap-seq").unwrap();
+        let run = db.create_run(&s.id, "t", None, None).unwrap();
+
+        db.append_run_event(&run.id, r#"{"type":"tool_start","call_id":"c1"}"#)
+            .unwrap();
+        let mut last = 0i64;
+        for i in 0..ACTIVE_RUN_STREAM_CAP * 2 {
+            let seq = db
+                .append_run_event(&run.id, &format!(r#"{{"type":"delta","text":"{i}"}}"#))
+                .unwrap();
+            assert!(seq > last, "seq 必须严格单调递增");
+            last = seq;
+        }
+        // 结构事件仍在，且它的 seq 严格小于最新 seq（可用 since 重放取到）
+        let keep = db.list_run_events(&run.id, 0).unwrap();
+        let tool_start = keep
+            .iter()
+            .find(|e| e.payload.contains("tool_start"))
+            .expect("tool_start 不得被裁");
+        assert!(
+            tool_start.id < last,
+            "结构事件应早于最新帧，且能被 since=0 重放取到"
+        );
+        // 从 tool_start 之后重放：能取到（可能已被裁的）后续帧而不报错
+        let tail = db.list_run_events(&run.id, tool_start.id).unwrap();
+        assert!(!tail.is_empty());
+        assert!(
+            !tail.iter().any(|e| e.payload.contains("tool_start")),
+            "起点不含自身"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `maintain_storage` 必须兜底回收终态 run 的重型事件——**清理不得只挂在启动期**
+    /// （7x24 标准明令禁止）。构造「终态行 + 重型事件残留」的不一致态，验证周期维护能收掉。
+    #[test]
+    fn 周期维护兜底回收终态run的重型事件() {
+        let dir = std::env::temp_dir().join("coder-test-maintain-prune");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\mt-prune").unwrap();
+        let run = db.create_run(&s.id, "t", None, None).unwrap();
+        db.append_run_event(&run.id, r#"{"type":"delta","text":"a"}"#)
+            .unwrap();
+
+        // 直接把状态改成终态（绕过 finish_run 的同事务回收），模拟异常残留
+        db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE runs SET status='interrupted', error='模拟异常残留' WHERE id=?1",
+                [run.id.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            db.list_run_events(&run.id, 0).unwrap().len(),
+            1,
+            "前置条件：残留着一条重型事件"
+        );
+
+        db.maintain_storage().unwrap();
+        assert_eq!(
+            db.list_run_events(&run.id, 0).unwrap().len(),
+            0,
+            "周期维护应兜底清掉终态 run 的重型事件"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 删除会话必须**级联清掉 `subagent_runs` 的引用**，且顺序正确：
+    /// 先删子会话自身，再删引用行——否则子会话失去「我是子代理」标记会冒到主侧栏。
+    #[test]
+    fn 删除会话级联清理子代理引用且不留孤儿子会话() {
+        let dir = std::env::temp_dir().join("coder-test-del-subagent-refs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        crate::subagent::ensure_schema(&db).unwrap();
+        let parent = db.create_session(r"D:\tmp\p").unwrap();
+        let sub = db.create_session(r"D:\tmp\p").unwrap();
+        // 子会话被 subagent_runs 引用（这是它不进侧栏的唯一依据）
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO subagent_runs(id, parent_session_id, name, task, status, session_id, attempts, created_at, updated_at)
+                 VALUES('sa-del','P','调研','t','done',?1,1,'2020-01-01','2020-01-01')",
+                [&sub.id],
+            )
+            .unwrap();
+
+        // 删除**子会话**：它的 subagent_runs 引用必须一并清掉（否则行永久残留）
+        db.delete_session(&sub.id).unwrap();
+        let refs: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM subagent_runs WHERE session_id=?1",
+                [&sub.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(refs, 0, "删除子会话后其 subagent_runs 引用必须被清掉");
+        // 父会话本身不受影响（删除的是子，不是父）
+        assert!(
+            db.get_session(&parent.id).unwrap().is_some(),
+            "删除子会话不得连带删除父会话"
+        );
+
+        // 另一种情形：删除**父会话**时，其作为父的 subagent_runs 也必须清掉，
+        // 且它派生的子会话必须被一并删除（不能留下失去标记的孤儿子会话冒到侧栏）
+        let p2 = db.create_session(r"D:\tmp\p2").unwrap();
+        let s2 = db.create_session(r"D:\tmp\p2").unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO subagent_runs(id, parent_session_id, name, task, status, session_id, attempts, created_at, updated_at)
+                 VALUES('sa-del2',?1,'调研','t','done',?2,1,'2020-01-01','2020-01-01')",
+                rusqlite::params![p2.id, s2.id],
+            )
+            .unwrap();
+        db.delete_session(&p2.id).unwrap();
+        let survivors: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id=?1",
+                [&s2.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(survivors, 0, "父会话删除时其子会话必须一并删除，不留孤儿");
+        let left: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM subagent_runs WHERE parent_session_id=?1",
+                [&p2.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "父会话删除后其子代理记录必须被清掉");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 孤儿子代理记录（父会话已不存在）必须由周期维护回收，**其子会话一并删除**。
+    ///
+    /// 为何必须有：`subagent_runs` 与子会话此前都无删除路径，长期运行下无界增长。
+    /// 为何连子会话一起删：子会话仅靠 `subagent_runs.session_id` 引用才被侧栏剔除，
+    /// 只删记录会让它冒到主侧栏（功能回归）。
+    #[test]
+    fn 周期维护回收孤儿子代理记录并连子会话一起删() {
+        let dir = std::env::temp_dir().join("coder-test-orphan-subagent");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        crate::subagent::ensure_schema(&db).unwrap();
+
+        // 活着的父会话 + 一个子会话（**不得**被回收：父在 → token 汇总仍需要它）
+        let live_parent = db.create_session(r"D:\tmp\live").unwrap();
+        let live_sub = db.create_session(r"D:\tmp\live").unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO subagent_runs(id, parent_session_id, name, task, status, session_id, attempts, created_at, updated_at)
+                 VALUES('sa-live',?1,'调研','t','done',?2,1,'2020-01-01','2020-01-01')",
+                rusqlite::params![live_parent.id, live_sub.id],
+            )
+            .unwrap();
+
+        // 孤儿：父会话不存在（记录直接写一个不存在的父 id + 一个真实子会话）
+        let orphan_sub = db.create_session(r"D:\tmp\orphan").unwrap();
+        db.0.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO subagent_runs(id, parent_session_id, name, task, status, session_id, attempts, created_at, updated_at)
+                 VALUES('sa-orphan','no-such-parent','调研','t','done',?1,1,'2020-01-01','2020-01-01')",
+                [&orphan_sub.id],
+            )
+            .unwrap();
+
+        db.maintain_storage().unwrap();
+
+        let left: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM subagent_runs WHERE id='sa-orphan'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "孤儿子代理记录必须被回收");
+        let sub_left: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id=?1",
+                [&orphan_sub.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sub_left, 0, "孤儿子代理的子会话必须一并删除（否则冒到主侧栏）");
+
+        // 活着的父会话的记录**不得**被误删（token 汇总依赖它）
+        let live_left: i64 = db
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM subagent_runs WHERE id='sa-live'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(live_left, 1, "父会话仍在的记录不得被回收");
+        assert!(
+            db.get_session(&live_sub.id).unwrap().is_some(),
+            "活着的子会话不得被删除"
+        );
+
+        // 幂等：再跑一轮不报错、状态不变
+        db.maintain_storage().unwrap();
+        assert_eq!(
+            db.0.lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM subagent_runs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 终态摘要必须**带上真实失败/中断原因**（这是「排查为何没做完」的唯一持久化凭证）。
+    /// 同时验证 finish_run 的幂等：重复终态化不会堆叠出多条摘要。
+    #[test]
+    fn 终态摘要保留原因且不重复堆叠() {
+        let dir = std::env::temp_dir().join("coder-test-outcome");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\demo").unwrap();
+
+        // 失败：原因必须落进摘要
+        let r = db.create_run(&s.id, "t", None, None).unwrap();
+        db.append_run_event(&r.id, r#"{"type":"delta","text":"a"}"#)
+            .unwrap();
+        db.finish_run(&r.id, "error", Some("LLM 调用失败: 401"))
+            .unwrap();
+        let ev = db.list_run_events(&r.id, 0).unwrap();
+        assert_eq!(ev.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&ev[0].payload).unwrap();
+        assert_eq!(v["status"], "error");
+        assert!(
+            v["message"].as_str().unwrap().contains("401"),
+            "摘要必须带上真实失败原因: {v}"
+        );
+
+        // 中断：必须与普通错误可区分
+        let r2 = db.create_run(&s.id, "t2", None, None).unwrap();
+        db.finish_run(&r2.id, "interrupted", Some("进程重启回收"))
+            .unwrap();
+        let ev2 = db.list_run_events(&r2.id, 0).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&ev2[0].payload).unwrap();
+        assert_eq!(v2["status"], "interrupted");
+        assert!(v2["message"].as_str().unwrap().contains("中断"));
+
+        // 幂等：重复终态化不得堆叠多条摘要
+        db.finish_run(&r.id, "done", None).unwrap();
+        db.finish_run(&r.id, "done", None).unwrap();
+        let ev3 = db.list_run_events(&r.id, 0).unwrap();
+        assert_eq!(ev3.len(), 1, "重复终态化应只保留一条摘要: {ev3:?}");
+        let v3: serde_json::Value = serde_json::from_str(&ev3[0].payload).unwrap();
+        assert_eq!(v3["status"], "done", "摘要应反映最新终态");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 终态必须回收该 run 的 `run_inputs`（运行中补入输入的落库副本）。
+    ///
+    /// 反例（曾存在的 bug）：`mark_run_input_consumed` 只置 `consumed=1`，**从不行删**，
+    /// 于是每个长命会话「插入过几次输入」就永久累积几行。这些行的唯一消费者是活跃 run 的
+    /// 崩溃恢复窗口（`take_pending_run_inputs`）；终态后：已注入的正文已在 `messages`，
+    /// 未注入的永远不会被消费。两者都必须回收（否则违反 7x24 标准的数据有界）。
+    #[test]
+    fn 终态回收运行中补入的输入副本() {
+        let dir = std::env::temp_dir().join("coder-test-finish-run-inputs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\fin-inputs").unwrap();
+        let run = db.create_run(&s.id, "t", None, None).unwrap();
+
+        // 一条已注入（回填 message_id）+ 一条未注入（仅消费标记）
+        let a = db.push_run_input(&run.id, "已注入", None).unwrap();
+        let b = db.push_run_input(&run.id, "未注入", None).unwrap();
+        let m = db
+            .insert_message(&s.id, NewMessage::user("已注入"))
+            .unwrap();
+        db.mark_run_input_consumed(a.id, m.id).unwrap();
+        assert_eq!(db.list_run_inputs(&run.id).unwrap().len(), 2);
+
+        // 期间：未回填的那条仍可被重启恢复取到（活跃窗口语义不变）
+        let pending = db.take_pending_run_inputs(&run.id).unwrap();
+        assert_eq!(pending.len(), 1, "未回填条目应仍可重取");
+        assert_eq!(pending[0].content, "未注入");
+
+        db.finish_run(&run.id, "done", None).unwrap();
+        assert!(
+            db.list_run_inputs(&run.id).unwrap().is_empty(),
+            "终态后 run_inputs 必须被清空（无消费者）"
+        );
+        // 已注入的正文仍在 messages 里（回收的是副本，不是消息本身）
+        assert!(
+            db.load_history(&s.id).unwrap().iter().any(|x| x
+                .content
+                .as_deref()
+                == Some("已注入")),
+            "回收副本不得影响已落库的 user 消息"
+        );
+        // 幂等：重复终态化不报错
+        db.finish_run(&run.id, "done", None).unwrap();
+        assert!(b.id > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2851,7 +3924,9 @@ mod tests {
             let _ = i;
         }
         let pages_before = pragma_i64(&db.lock().unwrap(), "page_count");
-        let bytes_before = std::fs::metadata(dir.join("data.db")).map(|m| m.len()).unwrap_or(0);
+        let bytes_before = std::fs::metadata(dir.join("data.db"))
+            .map(|m| m.len())
+            .unwrap_or(0);
         db.delete_session(&s.id).unwrap();
         reclaim_free_pages(&db.lock().unwrap()).unwrap();
         let pages_after = pragma_i64(&db.lock().unwrap(), "page_count");
@@ -2864,7 +3939,9 @@ mod tests {
             .lock()
             .unwrap()
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-        let bytes_after = std::fs::metadata(dir.join("data.db")).map(|m| m.len()).unwrap_or(0);
+        let bytes_after = std::fs::metadata(dir.join("data.db"))
+            .map(|m| m.len())
+            .unwrap_or(0);
         assert!(
             bytes_after < bytes_before,
             "回收后库文件应变小：{bytes_after} !< {bytes_before}"
@@ -2931,7 +4008,9 @@ mod tests {
             )
             .unwrap();
         }
-        let bytes_before = std::fs::metadata(dir.join("data.db")).map(|m| m.len()).unwrap_or(0);
+        let bytes_before = std::fs::metadata(dir.join("data.db"))
+            .map(|m| m.len())
+            .unwrap_or(0);
         let pages_before = pragma_i64(&db.lock().unwrap(), "page_count");
 
         // 运行期删数据（不走 open，因此不会触发启动期回收）
@@ -2952,7 +4031,9 @@ mod tests {
             .lock()
             .unwrap()
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-        let bytes_after = std::fs::metadata(dir.join("data.db")).map(|m| m.len()).unwrap_or(0);
+        let bytes_after = std::fs::metadata(dir.join("data.db"))
+            .map(|m| m.len())
+            .unwrap_or(0);
         assert!(
             bytes_after < bytes_before,
             "运行期维护应缩小库文件：{bytes_after} !< {bytes_before}"
