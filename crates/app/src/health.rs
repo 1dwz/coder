@@ -162,13 +162,17 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         "tool_policy": {
             // 工具开关（`<cwd>/.coder/tools.json`，按工作区解析）的真实读数。
             //
-            // 全局端点没有会话 cwd，故这里汇报**注册表**层面的事实：已缓存多少个工作区、
-            // 其中有多少个工作区的配置写坏了。`cached_workspaces` 有界（LRU，见
-            // `MAX_CACHED_WORKSPACES`），因此它同时是一个可长期观测的有界性指标。
+            // 全局端点没有会话 cwd，故这里汇报**注册表层面**的事实，而不是某个具体
+            // 工作区的策略——后者只会是「进程工作目录」的读数，与任何真实会话无关，
+            // 属于「看起来正常但无意义」的值。
+            //
+            // - `cached_workspaces`：已缓存工作区数（LRU 有界，见 MAX_CACHED_WORKSPACES）。
+            // - `global_sources`：已登记的 `scope: "global"` 策略来源数。
+            //   该值**不随普通工作区的 LRU 淘汰而下降**（全局约束独立登记）。
             //
             // 某个具体工作区的生效策略请看 `GET /api/tools/policy?cwd=<目录>`。
             "cached_workspaces": state.tool_policy.cached_workspaces(),
-            "path": state.tool_policy.path_for("").to_string_lossy(),
+            "global_sources": state.tool_policy.global_sources(),
         },
     })
 }

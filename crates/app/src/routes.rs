@@ -1279,8 +1279,18 @@ async fn list_tools(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<ToolPolicyQuery>,
 ) -> Response {
-    let cwd = resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id))
-        .unwrap_or_else(|_| crate::paths::project_dir().to_string_lossy().to_string());
+    // 会话不存在时必须返回 404，**不可**吞掉错误回落到项目根——那会让调用方以为
+    // 「该会话无限制」，实际读到的是另一个工作区的策略（与 `/api/tools/policy` 不一致）。
+    let cwd = match resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id)) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
     let policy = state.tool_policy.policy_for(&cwd);
     let (builtin, mcp, plugin_tools) = tokio::join!(
         async {

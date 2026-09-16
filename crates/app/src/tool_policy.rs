@@ -525,11 +525,37 @@ impl ToolPolicyManager {
 
 /// 合并两份策略，取**最严格**的结果。
 ///
-/// 规则（按用途排序）：
+/// # 为什么必须按「每份各自的模式」分情况，不能统一套一套 map 规则
+///
+/// 两种模式下 `map[k] == true` 的含义**相反**（黑名单 = 禁用，白名单 = 放行），
+/// 且两种模式的「未列出」默认值也相反。把两份策略按同一个模式去套规则，必然在一侧
+/// 解释错。曾犯过两次，症状都很隐蔽：
+///
+/// 1. 「模式提升为 whitelist 后两侧都套白名单交集」→ 黑名单那份的 map 只含**被禁**项，
+///    白名单那份的键几乎不可能同时出现在其中 → 交集为空 →
+///    **白名单里显式放行的工具全部变禁用**。
+/// 2. 「统一把结果记为白名单，out 里放两侧都未禁的键」→ 两侧 `map` 键的并集**不含**
+///    那些两边都没列出的工具（黑名单下它们本应放行）→ 白名单语义把它们判为禁用 →
+///    **两份黑名单合并后误禁了双方都没动的工具**。
+///
+/// 正确做法（集合论，`D` = 禁用集，`A` = 放行集，`U` = 全部工具）：
+/// 目标是 `D_a ∪ D_b`，等价于 `A_a ∩ A_b`。
+///
+/// - 黑名单：`D` = map 中 `true` 的键（**有界可枚举**）；`A = U \ D`（无界，无法枚举）。
+/// - 白名单：`A` = map 中 `true` 的键（**有界可枚举**，因为未列出即禁用）；`D = U \ A`。
+///
+/// 因此只有当**至少一侧是白名单**时，`A_a ∩ A_b` 才是可枚举的：
+/// 取 `A_a ∩ A_b = A_white \ D_other`（白名单的放行集有限，减去另一侧的禁用集即可）。
+/// 两侧都是黑名单时 `A` 无界，改用 `D_a ∪ D_b`（禁用集并集）表达，保持黑名单模式。
+///
+/// # 规则
+///
 /// - 任一份未启用 → 返回另一份（未启用 = 无限制，不该稀释已生效的约束）。
-/// - 模式不同 → 取 `Whitelist`（白名单天然比黑名单严格：它禁掉了所有未列出项）。
-/// - 同为黑名单 → 勾选项取**并集**（两份都禁 → 合并后禁）。
-/// - 同为白名单 → 放行项取**交集**（只有两份都放行才算放行）。
+/// - 两侧都黑名单 → 禁用项取**并集**，结果仍为黑名单（未列出者继续放行）。
+/// - 任一侧白名单 → 结果记为**白名单**，放行集 = `白名单侧放行集 \ 另一侧禁用集`。
+///   另一侧若是黑名单，只能减去它**显式列出**的禁用项——那些它未列出、又不在白名单
+///   放行集里的工具，按白名单语义统一判为禁用（比黑名单更严格，符合「取最严格」）。
+/// - 两侧都白名单 → 退化为「放行集取交集」，与上式一致。
 /// - 作用域取 `Global`（合并结果至少具备全局约束力，避免降级后静默放宽）。
 ///
 /// 不采用「就近覆盖」：安全类配置的静默放宽比误禁更难排查，取最严格是唯一不会
@@ -541,32 +567,73 @@ fn merge_strictest(a: &ToolPolicy, b: &ToolPolicy) -> ToolPolicy {
     if !b.is_enabled() {
         return a.clone();
     }
-    let mode = match (a.mode, b.mode) {
-        (Mode::Whitelist, _) | (_, Mode::Whitelist) => Mode::Whitelist,
-        _ => Mode::Blacklist,
-    };
+
+    /// 该份策略下**显式列出且被禁用**的键（黑名单语义下的禁用集，白名单语义下为空）。
+    ///
+    /// 用 `allow_flag` 保证与真正判定同一套语义，避免这里手写一套、`allow_tool` 里
+    /// 又写一套而两处漂移。
+    fn denied_keys(map: &HashMap<String, bool>, mode: Mode) -> std::collections::HashSet<String> {
+        map.iter()
+            .filter(|(_, v)| !allow_flag(mode, Some(**v)))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// 该份策略下**显式列出且被放行**的键（白名单语义下的放行集）。
+    fn allowed_keys(map: &HashMap<String, bool>, mode: Mode) -> std::collections::HashSet<String> {
+        map.iter()
+            .filter(|(_, v)| allow_flag(mode, Some(**v)))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    // 两侧都黑名单：禁用集取并集，结果仍是黑名单。
+    let both_blacklist = a.mode == Mode::Blacklist && b.mode == Mode::Blacklist;
+
     let merge_map = |x: &HashMap<String, bool>, y: &HashMap<String, bool>| {
         let mut out = HashMap::new();
-        for k in x.keys().chain(y.keys()) {
-            let checked = match mode {
-                // 黑名单：勾选 = 禁用，任一份勾选即禁 → 并集
-                Mode::Blacklist => x.get(k).copied().unwrap_or(false) || y.get(k).copied().unwrap_or(false),
-                // 白名单：勾选 = 放行，两份都放行才放行 → 交集
-                Mode::Whitelist => {
-                    let in_both = x.contains_key(k) && y.contains_key(k);
-                    let both_true = x.get(k).copied().unwrap_or(false) && y.get(k).copied().unwrap_or(false);
-                    in_both && both_true
-                }
-            };
-            if checked {
-                out.insert(k.clone(), true);
+        if both_blacklist {
+            // 黑名单：`true` = 被禁，两份的禁用项取并集。未列出者继续放行。
+            for k in denied_keys(x, Mode::Blacklist)
+                .into_iter()
+                .chain(denied_keys(y, Mode::Blacklist))
+            {
+                out.insert(k, true);
+            }
+            return out;
+        }
+        // 至少一侧是白名单：结果按白名单表达（`true` = 放行）。
+        //
+        // 起点选**白名单那侧的放行集**（它有限且完整）；两侧都是白名单时取交集。
+        let base: std::collections::HashSet<String> = match (a.mode, b.mode) {
+            (Mode::Whitelist, Mode::Whitelist) => {
+                let ax = allowed_keys(x, Mode::Whitelist);
+                let by = allowed_keys(y, Mode::Whitelist);
+                ax.intersection(&by).cloned().collect()
+            }
+            (Mode::Whitelist, Mode::Blacklist) => allowed_keys(x, Mode::Whitelist),
+            (Mode::Blacklist, Mode::Whitelist) => allowed_keys(y, Mode::Whitelist),
+            // 不可达（both_blacklist 已在上面提前返回），保留以满足穷尽性。
+            (Mode::Blacklist, Mode::Blacklist) => std::collections::HashSet::new(),
+        };
+        // 减去另一侧显式列出的禁用项（黑名单侧只可能显式列出禁用项）。
+        let denied_other: std::collections::HashSet<String> =
+            denied_keys(x, a.mode).into_iter().chain(denied_keys(y, b.mode)).collect();
+        for k in base {
+            if !denied_other.contains(&k) {
+                out.insert(k, true);
             }
         }
         out
     };
+
     ToolPolicy {
         enabled: true,
-        mode,
+        mode: if both_blacklist {
+            Mode::Blacklist
+        } else {
+            Mode::Whitelist
+        },
         scope: Scope::Global,
         builtin: merge_map(&a.builtin, &b.builtin),
         mcp_servers: merge_map(&a.mcp_servers, &b.mcp_servers),
@@ -598,16 +665,23 @@ struct CacheEntry {
 /// 不设上限会让每个去过的目录常驻一份 manager（含文件指纹与策略快照）。
 /// 淘汰只丢弃缓存，丢失后会按需重新读盘——配置本身在磁盘上，无状态可丢。
 ///
-/// # 全局级策略
+/// # 全局级策略为什么不与工作区缓存共生命周期
 ///
-/// [`Scope::Global`] 的策略作用于所有工作区。注册表保留**最近一次见到的全局策略**，
-/// 与项目级按「取最严格」合并（见 [`ToolPolicyRegistry::resolve`]）。全局策略同样来自
-/// 某个 `.coder/tools.json`，因此只在扫描到它时生效；未扫描到的目录不受影响——
-/// 这与「进程启动目录」的旧行为不同，旧行为在语义上是不可控的隐式全局。
+/// [`Scope::Global`] 的策略若只存在于 `cache` 里，会被 LRU 淘汰顺带丢掉：全局约束
+/// **静默消失且无任何日志**。这恰好违背「静默放宽比误禁更难排查」——是安全语义随
+/// 时间衰减，比误禁危险得多。
+///
+/// 因此携带全局策略的工作区在 [`globals`](Self::globals) 里**另存一份独立副本**，
+/// 与 `cache` 同受 LRU 淘汰（同为有界），但**独立计数**：任一工作区被挤出 `cache`
+/// 都不影响已登记的全局约束。
 pub struct ToolPolicyRegistry {
     /// 会话 cwd（规范化后）→ 该工作区的策略。
     cache: RwLock<HashMap<PathBuf, CacheEntry>>,
-    /// LRU 计数器，单调递增。
+    /// 携带 `scope: global` 的工作区 → 其全局策略（独立于 `cache` 的 LRU）。
+    ///
+    /// 只在 `set_policy_for` / `reload_for` / `policy_for` 发现该工作区是全局级时写入。
+    globals: RwLock<HashMap<PathBuf, CacheEntry>>,
+    /// LRU 计数器，单调递增（`cache` 与 `globals` 共用，便于统一比较新鲜度）。
     tick: std::sync::atomic::AtomicU64,
     /// 显式指定的工作区根（`CODER_PROJECT_DIR`），优先于会话 cwd。
     ///
@@ -616,10 +690,11 @@ pub struct ToolPolicyRegistry {
     override_root: Option<PathBuf>,
 }
 
-/// 缓存的工作区数量上限。会话可遍布任意目录，必须有界。
+/// 工作区缓存数量上限。会话可遍布任意目录，必须有界。
 ///
 /// 取 32：远超正常同时使用的项目数，而每份缓存仅持有路径 + 一个策略快照（数百字节），
 /// 即使全满也可忽略。淘汰按 LRU，最坏情况是热点工作区被反复重读一个 JSON 小文件。
+/// `globals` 用同一上限独立计数（全局策略数远少于工作区数，很少触顶）。
 const MAX_CACHED_WORKSPACES: usize = 32;
 
 impl ToolPolicyRegistry {
@@ -632,6 +707,7 @@ impl ToolPolicyRegistry {
             .map(PathBuf::from);
         Self {
             cache: RwLock::new(HashMap::new()),
+            globals: RwLock::new(HashMap::new()),
             tick: std::sync::atomic::AtomicU64::new(0),
             override_root,
         }
@@ -642,6 +718,7 @@ impl ToolPolicyRegistry {
     pub fn with_override(root: Option<PathBuf>) -> Self {
         Self {
             cache: RwLock::new(HashMap::new()),
+            globals: RwLock::new(HashMap::new()),
             tick: std::sync::atomic::AtomicU64::new(0),
             override_root: root,
         }
@@ -680,14 +757,15 @@ impl ToolPolicyRegistry {
         }
     }
 
-    /// 已缓存工作区中作用域为 [`Scope::Global`] 的**最严格**策略。
+    /// 已登记的作用域为 [`Scope::Global`] 的策略中**最严格**的一份。
     ///
-    /// 只在缓存里找，不主动扫描磁盘：全局策略必须「有人访问过那个工作区」才会被加载。
+    /// 遍历 `globals`（**不是** `cache`）：全局约束不得随普通工作区的 LRU 淘汰而消失。
+    /// 只在已登记项里找、不主动扫描磁盘：全局策略必须「有人访问过那个工作区」才会被加载。
     /// 这是刻意的——「不经访问就全机生效」正是重构前的隐式全局行为，那条路已被移除。
     fn strictest_global(&self) -> Option<Arc<ToolPolicy>> {
-        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let globals = self.globals.read().unwrap_or_else(|e| e.into_inner());
         let mut acc: Option<Arc<ToolPolicy>> = None;
-        for entry in cache.values() {
+        for entry in globals.values() {
             let p = entry.manager.policy();
             if p.scope() != Scope::Global || !p.is_enabled() {
                 continue;
@@ -700,36 +778,87 @@ impl ToolPolicyRegistry {
         acc
     }
 
+    /// 已登记的全局策略来源数量（健康端点 / 测试用）。
+    pub fn global_sources(&self) -> usize {
+        self.globals.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// 取（或建立）某个工作区根的 manager，并推进 LRU。
+    ///
+    /// 若该工作区的策略是 `scope: global`，同时把它登记进 `globals`——这样它就不会
+    /// 随 `cache` 的 LRU 淘汰而丢失约束力（见类型级文档）。
     fn manager_for_key(&self, key: PathBuf) -> Arc<ToolPolicyManager> {
         let tick = self
             .tick
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        {
+        let (manager, is_global) = {
             let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get_mut(&key) {
                 entry.last_used = tick;
-                return entry.manager.clone();
+                let m = entry.manager.clone();
+                let g = m.policy().scope() == Scope::Global;
+                (m, g)
+            } else {
+                // 未命中：新建。先淘汰再做插入，保证峰值不超过上限。
+                if cache.len() >= MAX_CACHED_WORKSPACES {
+                    if let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, e)| e.last_used)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest);
+                    }
+                }
+                let manager = Arc::new(ToolPolicyManager::load(&key));
+                let g = manager.policy().scope() == Scope::Global;
+                cache.insert(
+                    key.clone(),
+                    CacheEntry {
+                        manager: manager.clone(),
+                        last_used: tick,
+                    },
+                );
+                (manager, g)
             }
-            // 未命中：新建。先淘汰再做插入，保证峰值不超过上限。
-            if cache.len() >= MAX_CACHED_WORKSPACES {
-                if let Some(oldest) = cache
+        };
+        self.register_global(key, &manager, is_global, tick);
+        manager
+    }
+
+    /// 把（或不再把）某工作区登记为全局策略来源。
+    ///
+    /// 独立于 `cache` 的 LRU：全局约束**不得**因某个工作区长期未用而静默失效。
+    /// `globals` 自身也按 LRU 有界（上限同为 [`MAX_CACHED_WORKSPACES`]），
+    /// 但它的淘汰只由「全局策略数量」驱动，与普通工作区访问无关。
+    fn register_global(
+        &self,
+        key: PathBuf,
+        manager: &Arc<ToolPolicyManager>,
+        is_global: bool,
+        tick: u64,
+    ) {
+        let mut globals = self.globals.write().unwrap_or_else(|e| e.into_inner());
+        if is_global {
+            if globals.len() >= MAX_CACHED_WORKSPACES && !globals.contains_key(&key) {
+                if let Some(oldest) = globals
                     .iter()
                     .min_by_key(|(_, e)| e.last_used)
                     .map(|(k, _)| k.clone())
                 {
-                    cache.remove(&oldest);
+                    globals.remove(&oldest);
                 }
             }
-            let manager = Arc::new(ToolPolicyManager::load(&key));
-            cache.insert(
+            globals.insert(
                 key,
                 CacheEntry {
                     manager: manager.clone(),
                     last_used: tick,
                 },
             );
-            manager
+        } else {
+            // 该工作区的策略已不再是全局级（用户改回 project / 删除配置）→ 摘除登记，
+            // 否则会继续按过期的作用域约束其它工作区。
+            globals.remove(&key);
         }
     }
 
@@ -739,12 +868,17 @@ impl ToolPolicyRegistry {
     }
 
     /// 某会话 cwd 对应的配置文件路径（UI 展示用）。
+    ///
+    /// 展示用路径要**去掉 Windows verbatim 前缀**：`normalize` 走 `canonicalize`，
+    /// 在 Windows 上会得到 `\\?\D:\...`。该前缀对缓存键是正确的（它保证唯一性），
+    /// 但直接回显给用户是噪声——把 `\\?\D:\a\b` 粘进资源管理器或终端行为与普通路径不同。
+    /// `.coder/` 下其它端点（rules/agents/mcp）都不 canonicalize，故这里也不该暴露该前缀。
     pub fn path_for(&self, cwd: &str) -> PathBuf {
         let key = match &self.override_root {
             Some(r) => r.clone(),
             None => Self::normalize(cwd),
         };
-        key.join(CONFIG_DIR).join(CONFIG_FILE)
+        strip_verbatim(&key).join(CONFIG_DIR).join(CONFIG_FILE)
     }
 
     /// 某会话 cwd 下配置文件是否存在。
@@ -767,8 +901,15 @@ impl ToolPolicyRegistry {
             Some(r) => r.clone(),
             None => Self::normalize(cwd),
         };
-        let manager = self.manager_for_key(key);
-        manager.reload().await
+        let manager = self.manager_for_key(key.clone());
+        let changed = manager.reload().await;
+        // 重载可能改变了 scope（用户手改文件）→ 重新登记，否则会继续按旧作用域生效。
+        let tick = self
+            .tick
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let is_global = manager.policy().scope() == Scope::Global;
+        self.register_global(key, &manager, is_global, tick);
+        changed
     }
 
     /// 写入某会话 cwd 的策略（先落盘后换内存）。
@@ -777,8 +918,16 @@ impl ToolPolicyRegistry {
             Some(r) => r.clone(),
             None => Self::normalize(cwd),
         };
-        let manager = self.manager_for_key(key);
-        manager.set_policy(policy).await
+        let manager = self.manager_for_key(key.clone());
+        manager.set_policy(policy).await?;
+        // 写入的 scope 可能刚变（前端切换「作用于所有工作区」）→ 必须重新登记，
+        // 否则新设的全局约束不生效、或撤销的全局约束继续残留。
+        let tick = self
+            .tick
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let is_global = manager.policy().scope() == Scope::Global;
+        self.register_global(key, &manager, is_global, tick);
+        Ok(())
     }
 
     /// 逐项检查指纹并按需重载**已缓存**的工作区。返回发生变化的路径列表。
@@ -810,6 +959,23 @@ impl Default for ToolPolicyRegistry {
         Self::new()
     }
 }
+/// 去掉 Windows verbatim 前缀（`\\?\` / `\\?\UNC\`），仅用于**展示**。
+///
+/// `canonicalize` 在 Windows 上返回 verbatim 路径。缓存键保留它是正确的（保证唯一性），
+/// 但展示给用户时要还原成常规形式。非 Windows 或没有该前缀时原样返回。
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        // `\\?\UNC\server\share` → `\\server\share`
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    p.to_path_buf()
+}
+
+/// 读文件 → 解析。返回 `(策略, 错误)`：解析失败时策略回落到 `unrestricted()`，
 /// 但错误被如实带出（调用方负责暴露与告警）。
 fn read_policy(path: &Path) -> (ToolPolicy, Option<String>) {
     let bytes = match std::fs::read(path) {
@@ -1569,6 +1735,173 @@ mod tests {
         .unwrap();
         let r2 = p2.deny_reason("run_command").unwrap();
         assert!(r2.contains("项目级"), "项目级策略的理由应写明项目级: {r2}");
+    }
+
+    /// 回归护栏（评审 P1-1）：全局策略**不得**随普通工作区的 LRU 淘汰而失效。
+    ///
+    /// 曾把全局策略只存在 `cache` 里，于是它所在工作区被挤出缓存（上限 32）后，
+    /// `strictest_global()` 返回 `None`，该全局约束对所有工作区**静默消失、无任何日志**。
+    /// 这是安全语义随时间衰减，比误禁危险得多——故全局来源独立登记在 `globals`。
+    #[test]
+    fn 全局策略不随缓存淘汰失效() {
+        let reg = ToolPolicyRegistry::with_override(None);
+        let root = std::env::temp_dir().join(format!("coder-tp-glru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 一个携带全局策略的工作区（禁 run_command）
+        let g = root.join("global-src");
+        std::fs::create_dir_all(g.join(CONFIG_DIR)).unwrap();
+        std::fs::write(
+            g.join(CONFIG_DIR).join(CONFIG_FILE),
+            r#"{"enabled":true,"mode":"blacklist","scope":"global","builtin":{"run_command":true}}"#,
+        )
+        .unwrap();
+        let gs = g.to_string_lossy().to_string();
+        assert!(
+            !reg.policy_for(&gs).allow_builtin("run_command"),
+            "全局策略应先生效"
+        );
+        assert_eq!(reg.global_sources(), 1, "应登记 1 个全局来源");
+
+        // 灌满超过上限的工作区，把 global 来源挤出 cache
+        for i in 0..(MAX_CACHED_WORKSPACES + 8) {
+            let d = root.join(format!("filler{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            reg.policy_for(&d.to_string_lossy());
+        }
+
+        // 关键断言：任意普通工作区仍受该全局约束
+        let probe = root.join("probe");
+        std::fs::create_dir_all(&probe).unwrap();
+        assert!(
+            !reg.policy_for(&probe.to_string_lossy()).allow_builtin("run_command"),
+            "全局策略被 LRU 淘汰后仍须约束其它工作区（否则是静默放宽）"
+        );
+        assert_eq!(
+            reg.global_sources(),
+            1,
+            "全局来源不应随 cache 淘汰而减少"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 回归护栏（评审 P1-2）：混合模式合并时**不得清空白名单的放行项**。
+    ///
+    /// 曾按「模式提升为 whitelist 后两侧都套白名单交集」实现：黑名单那份的 map 只含
+    /// **被禁**项，白名单那份的键几乎不可能同时出现在其中 → 交集为空 → 白名单里显式
+    /// 放行的工具全部变成禁用。用户会看到「加了第二个策略后所有工具都不可用」。
+    #[test]
+    fn 混合模式合并不清白名单放行项() {
+        // 黑名单：只禁 run_command（其余全放行）
+        let black = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "mode": "blacklist",
+            "builtin": { "run_command": true },
+        }))
+        .unwrap();
+        // 白名单：只放行 read_file / write_file
+        let white = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "mode": "whitelist",
+            "builtin": { "read_file": true, "write_file": true },
+        }))
+        .unwrap();
+
+        let m = merge_strictest(&black, &white);
+        assert!(
+            m.allow_builtin("read_file"),
+            "白名单显式放行的 read_file 不得被混合合并清空"
+        );
+        assert!(m.allow_builtin("write_file"));
+        assert!(
+            !m.allow_builtin("run_command"),
+            "黑名单禁的项必须保持禁用（取最严格）"
+        );
+        // 白名单未列出的项：两侧都没有放行它的依据 → 禁用
+        assert!(
+            !m.allow_builtin("kill_task"),
+            "白名单未列出者不得因混合合并被放行"
+        );
+
+        // 对称性：交换顺序结果一致
+        let m2 = merge_strictest(&white, &black);
+        assert_eq!(
+            m.to_json(),
+            m2.to_json(),
+            "合并必须与参数顺序无关（否则 global 的遍历顺序会影响判定）"
+        );
+    }
+
+    /// 同为黑名单的两份合并：并集被禁，未列出者仍放行（保持重构前语义）。
+    #[test]
+    fn 同黑名单合并取并集且不误禁() {
+        let a = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "mode": "blacklist", "builtin": { "run_command": true },
+        }))
+        .unwrap();
+        let b = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "mode": "blacklist", "builtin": { "write_file": true },
+        }))
+        .unwrap();
+        let m = merge_strictest(&a, &b);
+        assert!(!m.allow_builtin("run_command"));
+        assert!(!m.allow_builtin("write_file"));
+        assert!(
+            m.allow_builtin("read_file"),
+            "两份都没禁 read_file，合并后必须放行（不得误禁）"
+        );
+    }
+
+    /// 全局策略的作用域被改回 project 后，必须从 `globals` 摘除，
+    /// 否则会继续按过期作用域约束其它工作区。
+    #[test]
+    fn 作用域改回项目级后摘除全局登记() {
+        let ws = tmp_dir("scope-downgrade");
+        let cfg = ws.join(CONFIG_DIR);
+        std::fs::create_dir_all(&cfg).unwrap();
+        let c = ws.to_string_lossy().to_string();
+
+        let reg = ToolPolicyRegistry::with_override(None);
+        // 先设成 global
+        let g = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "mode": "blacklist", "scope": "global",
+            "builtin": { "run_command": true },
+        }))
+        .unwrap();
+        futures_lite_block_on(reg.set_policy_for(&c, g)).expect("写盘应成功");
+        assert_eq!(reg.global_sources(), 1, "设成 global 后应登记");
+
+        // 改回 project（模拟前端切换作用域）
+        let p = ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true, "mode": "blacklist", "scope": "project",
+            "builtin": { "run_command": true },
+        }))
+        .unwrap();
+        futures_lite_block_on(reg.set_policy_for(&c, p)).expect("写盘应成功");
+        assert_eq!(
+            reg.global_sources(),
+            0,
+            "改回项目级后必须摘除全局登记，否则约束会残留在别的区"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// `path_for` 展示用路径不得带 Windows verbatim 前缀（`\\?\`）。
+    #[test]
+    fn 展示路径去掉verbatim前缀() {
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\D:\a\b")),
+            PathBuf::from(r"D:\a\b")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\UNC\srv\share\a")),
+            PathBuf::from(r"\\srv\share\a")
+        );
+        // 无前缀时原样返回
+        assert_eq!(
+            strip_verbatim(Path::new(r"D:\a\b")),
+            PathBuf::from(r"D:\a\b")
+        );
     }
 
     /// 本轮收敛用的小型 executor：避免为几个纯异步方法引入 tokio 运行时依赖。
