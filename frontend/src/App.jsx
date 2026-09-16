@@ -1539,6 +1539,11 @@ export default function App() {
   busyRef.current = busy
   const currentIdRef = useRef(null)                    // 最新 current.id 镜像：流式回调/状态条判定是否仍对应当前会话
   currentIdRef.current = current?.id ?? null
+  // 最新 current.cwd 镜像：工具开关按会话工作目录解析，而 8 秒轮询的定时器只建立一次
+  // （`useEffect(..., [])`），闭包里的 `current` 会锁死在首帧（null）。传 cwd 的地方
+  // 必须走这个 ref，否则轮询永远读不到真实工作区的配置。
+  const currentCwdRef = useRef(null)
+  currentCwdRef.current = current?.cwd ?? null
   const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
   const sessionEpochRef = useRef(0)                    // 会话代际：切换/新建/删除会话时递增；异步回调捕获发起时代际，过期即丢弃（会话隔离守卫）
@@ -1786,7 +1791,7 @@ export default function App() {
     setPastes(d?.pastes || [])
     setMention(null)
   }
-  const refreshTools = () => getTools().then((r) => {
+  const refreshTools = () => getTools(currentCwdRef.current).then((r) => {
     // 内置工具 + MCP 外部工具（`mcp__<server>__<tool>`）+ 插件工具（`ex__<plugin>__<tool>`）合并展示
     setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
   }).catch(() => {})
@@ -1794,9 +1799,9 @@ export default function App() {
   const refreshMcp = () => getMcpServers().then((r) => setMcpServers(r.servers || [])).catch(() => {})
   const refreshPlugins = () => getPlugins().then((r) => setPluginServers(r.servers || [])).catch(() => {})
 
-  // 项目级工具开关（设置页「工具」分区）。
+  // 工具开关按**当前会话工作目录**解析（与 rules/memory 同口径）。
   // 注意：不回退到「空配置」——加载失败时保留旧值并显示错误，否则用户会误以为限制被清空了。
-  const refreshToolPolicy = () => getToolPolicy().then((r) => {
+  const refreshToolPolicy = () => getToolPolicy(currentCwdRef.current).then((r) => {
     setToolPolicy(r)
     setToolPolicyErr(r.error || '')
   }).catch((e) => setToolPolicyErr(String(e.message || e)))
@@ -1806,7 +1811,7 @@ export default function App() {
   async function patchToolPolicy(patch, failMsg) {
     setToolPolicyBusy(true)
     try {
-      await putToolPolicy(patch)
+      await putToolPolicy(currentCwdRef.current, patch)
       await refreshToolPolicy()
       await refreshTools()
     } catch (e) {
@@ -1846,7 +1851,7 @@ export default function App() {
   async function reloadToolPolicyNow() {
     setToolPolicyBusy(true)
     try {
-      await reloadToolPolicy()
+      await reloadToolPolicy(currentCwdRef.current)
       await refreshToolPolicy()
       await refreshTools()
     } catch (e) {
@@ -2528,6 +2533,16 @@ export default function App() {
     saveDraft(current?.id)
     restoreDraft(s.id)
     setCurrent(s)
+    // 工具开关按工作区解析，切会话后必须重刷：不同工作区的 `.coder/tools.json` 不同，
+    // 不刷新会继续显示上一个工作区的限制状态。
+    // 注意此处不能依赖 `currentCwdRef`——它要到下一帧渲染才更新，此时仍是旧值。
+    getTools(s.cwd).then((r) => {
+      setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
+    }).catch(() => {})
+    getToolPolicy(s.cwd).then((r) => {
+      setToolPolicy(r)
+      setToolPolicyErr(r.error || '')
+    }).catch(() => {})
     allFilesRef.current = null
     closeRunSub() // 切走旧会话订阅；后台任务不受影响
     resetBlocks()

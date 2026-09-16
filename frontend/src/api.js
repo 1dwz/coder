@@ -52,7 +52,8 @@ export const renameWorkspace = (cwd, name) =>
   api('/api/workspaces/rename', { method: 'POST', body: JSON.stringify({ cwd, name: name || '' }) })
 export const getSettings = () => api('/api/settings')
 export const putSettings = (s) => api('/api/settings', { method: 'PUT', body: JSON.stringify(s) })
-export const getTools = () => api('/api/tools')
+// cwd：按会话工作目录解析工具开关，不传则后端回落到进程工作目录（可能与当前会话无关）。
+export const getTools = (cwd) => api(`/api/tools?cwd=${encodeURIComponent(cwd || '')}`)
 export const getSkills = () => api('/api/skills')
 export const getFiles = (sessionId, q) => api(`/api/files?session_id=${encodeURIComponent(sessionId)}&q=${encodeURIComponent(q || '')}`)
 export const pickWorkspace = () => api('/api/pick-workspace', { method: 'POST', body: '{}' })
@@ -98,15 +99,25 @@ export const pluginDelete = (name) =>
   api(`/api/plugins/servers/${encodeURIComponent(name)}`, { method: 'DELETE' })
 
 // 项目级工具开关（设置页 工具 分区）
-// 配置位于 <工作区>/.coder/tools.json，**只有项目级一层**（不做全局兜底）。
+// 配置位于 **会话工作目录**下 `<cwd>/.coder/tools.json`，**只有项目级一层**（不做全局兜底）。
 // 文件不存在 = 不做任何限制，这是默认状态。
-export const getToolPolicy = () => api('/api/tools/policy')
+//
+// 必须传 cwd（或 session_id）：后端按会话工作目录解析策略。不传时后端回落到
+// `paths::project_dir()`，那会读到与当前会话无关的工作区配置。
+export const getToolPolicy = (cwd) =>
+  api(`/api/tools/policy?cwd=${encodeURIComponent(cwd || '')}`)
 // 部分更新：只传要改的字段，其余保持。字段与配置文件一一对应。
-export const putToolPolicy = (patch) =>
-  api('/api/tools/policy', { method: 'PUT', body: JSON.stringify(patch) })
+export const putToolPolicy = (cwd, patch) =>
+  api(`/api/tools/policy?cwd=${encodeURIComponent(cwd || '')}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  })
 // 手改文件后强制立即重载（不必等 5 秒轮询）
-export const reloadToolPolicy = () =>
-  api('/api/tools/reload', { method: 'POST', body: '{}' })
+export const reloadToolPolicy = (cwd) =>
+  api(`/api/tools/reload?cwd=${encodeURIComponent(cwd || '')}`, {
+    method: 'POST',
+    body: '{}',
+  })
 
 /**
  * 任务模型（前后端彻底分离）：
