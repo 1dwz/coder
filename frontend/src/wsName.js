@@ -93,8 +93,15 @@ export function makeDisplayName(names, labelOf) {
   }
 }
 
-/** 路径归一比较（去尾斜杠 + 忽略大小写），与 App 内 samePath 语义一致。 */
+/**
+ * 路径归一比较，与 `crates/app/src/pins.rs::normalize` 逐字同源：
+ * 统一正反斜杠为 `\` → 去尾斜杠 → 转小写。
+ *
+ * **必须统一正反斜杠**：同一个工作区在 DB 里可能同时存在
+ * `D:\a\b` 与 `D:/a/b` 两种写法（不同入口写入），若只去尾斜杠+小写则二者不等，
+ * 该工作区会被拆成两组（置顶组一个、工作区组一个），侧栏出现重复的同名分组。
+ */
 export function samePath(a, b) {
-  const norm = (p) => String(p || '').replace(/[\\/]+$/, '').toLowerCase()
+  const norm = (p) => String(p || '').replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
   return !!norm(a) && norm(a) === norm(b)
 }

@@ -75,6 +75,20 @@ t('别名清除后回落消歧名', () => {
   assert.equal(label('D:\\MyFiles\\workspace\\rust\\coder'), 'rust / coder')
 })
 
+t('samePath：正反斜杠 / 大小写 / 尾斜杠 均视为同一工作区', () => {
+  // 回归：DB 里同一工作区可能同时存 `D:\a\b` 与 `D:/a/b`（不同入口写入），
+  // 若不统一正反斜杠，该工作区会被拆成「置顶组 + 工作区组」两组，侧栏出现重复分组。
+  assert.equal(samePath('D:\\MyFiles\\workspace\\rust\\coder', 'D:/MyFiles/workspace/rust/coder'), true)
+  assert.equal(samePath('D:\\MyFiles\\workspace\\rust\\coder', 'D:/MyFiles/workspace/rust/coder/'), true)
+  assert.equal(samePath('D:\\A\\B', 'd:\\a\\b'), true)
+  assert.equal(samePath('D:/A/B', 'd:\\a\\b'), true)
+  // 不同路径不得误判为同一处
+  assert.equal(samePath('D:\\a\\b', 'D:\\a\\bc'), false)
+  // 空值不得互相判等（否则会凭空合并出不存在的工作区）
+  assert.equal(samePath('', ''), false)
+  assert.equal(samePath('', 'D:\\a'), false)
+})
+
 t('空输入安全', () => {
   assert.equal(disambiguateNames([]).size, 0)
   assert.equal(disambiguateNames(undefined).size, 0)

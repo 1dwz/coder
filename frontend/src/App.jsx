@@ -11,12 +11,18 @@ import {
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
+  getToolPolicy, putToolPolicy, reloadToolPolicy,
   listDirs, addBookmark, removeBookmark,
-  startChat, getActiveRun, cancelRun, subscribeRun, savePaste,
+  startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste,
   insertRunInput, queueChat, getQueue, removeQueuedChat,
 } from './api.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
+import { isPageHidden, watchVisibility, watchActivation } from './visibility.js'
+import { isSessionRunning, sessionRunningPhase, hasAnyRunningSession } from './sessionRunning.js'
+import { OFFLINE_MESSAGE, classifyRunStatus, isTransportError, isViewStale, isRunActive } from './connectivity.js'
 import { parseChangeSets, summarize, diffLines, compactDiff } from './toolDiff.js'
+import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
+import { renderMarkdownCached } from './markdownCache.js'
 
 // ---------------- Markdown 渲染（marked + DOMPurify，离线打包） ----------------
 // 标题生成 GitHub 风格 slug id，供正文内 [x](#标题) 锚点跳转
@@ -276,7 +282,7 @@ function Fuzzy({ text, idx }) {
 }
 
 // ---------------- Markdown 渲染体 ----------------
-function MarkdownBody({ html }) {
+const MarkdownBody = React.memo(function MarkdownBody({ html }) {
   const ref = useRef(null)
   useEffect(() => {
     const el = ref.current
@@ -334,7 +340,7 @@ function MarkdownBody({ html }) {
     } catch { /* 忽略 */ }
   }
   return <div ref={ref} className="md-body" onClick={handleCopy} dangerouslySetInnerHTML={{ __html: html }} />
-}
+})
 
 function CodeBlock({ lang, code }) {
   const [copied, setCopied] = useState(false)
@@ -349,9 +355,21 @@ function CodeBlock({ lang, code }) {
   )
 }
 
+/// 单条 Markdown 的渲染配置版本号。渲染结果只取决于 `text` **和**本常量：
+/// 若将来改动上方 `marked.use(...)` / `DOMPurify.addHook(...)` 的配置，必须递增此值，
+/// 否则缓存会继续返回按旧配置渲染的结果（`renderMarkdownCached` 的键含此版本）。
+const MARKDOWN_CONFIG_VERSION = 'v1'
+
+/// Markdown 渲染入口。经 `renderMarkdownCached` 按内容缓存 `marked.parse` +
+/// `DOMPurify.sanitize` 的结果——**这是消除长会话卡顿的关键**：
+/// `App` 有 50+ 个 state，流式期间打字机每 16ms 触发一次整树重渲染，
+/// 而全树无 memo，故每次都会重跑每个已定稿历史块的解析（实测单会话 1760 个块，
+/// 即每秒约 6 万次重复解析，WebView2 内存涨到 1.6GB）。
 function Markdown({ text }) {
   if (!text) return null
-  const html = DOMPurify.sanitize(marked.parse(String(text)))
+  const key = `${MARKDOWN_CONFIG_VERSION}\u0000${text}`
+  const html = renderMarkdownCached(key, (k) =>
+    DOMPurify.sanitize(marked.parse(k.slice(MARKDOWN_CONFIG_VERSION.length + 1))))
   return <MarkdownBody html={html} />
 }
 
@@ -361,27 +379,32 @@ function Markdown({ text }) {
 /// 2. run_background 启动的后台任务与后续 wait_task / get_task_output / kill_task 关联：
 ///    按 task_id 精确匹配（从 run_background 的 tool_result 提取），
 ///    把后台命令注入 wait 系卡片（msg.bg_cmd），摘要不再显示裸 task_id。
+///
+/// **纯函数，且必须保持纯**：只返回**新对象**（`{ ...m, ...patch }`），绝不原地写 `m.group_start`。
+/// 这是 `MessageView` 用 `React.memo` 的正确性前提：若就地变异，`msg` 引用不变而内容已变，
+/// memo 会漏更新（用户看到过期的分组头/后台命令）；反之若每次都造新对象，则 memo 永远失效，
+/// 失去优化意义。返回新对象 + 调用侧 `useMemo` 缓存，两个目标同时满足。
 function decorateMessages(msgs) {
-  const out = [...msgs]
+  if (!msgs || !msgs.length) return msgs || []
   // --- 并行分组：同一个 assistant tool_calls 轮连续排布的多个 tool 消息归为一组 ---
   // 后端按 calls 顺序落库：assistant(带 tool_calls) → tool × N（连续）→ 下一轮 assistant/文本。
   // 因此连续 tool 且前一个是 assistant(tool_calls) 的第一条，就是该组起点。
-  for (let i = 0; i < out.length; i++) {
-    const m = out[i]
+  const groups = new Map()   // index → group_size
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i]
     if (m.role !== 'tool') continue
-    const prev = out[i - 1]
+    const prev = msgs[i - 1]
     const isFirstAfterAssistant = prev && prev.role === 'assistant'
-    const nxtTool = out[i + 1] && out[i + 1].role === 'tool'
+    const nxtTool = msgs[i + 1] && msgs[i + 1].role === 'tool'
     if (isFirstAfterAssistant && nxtTool) {
       let size = 1
-      for (let j = i + 1; j < out.length && out[j].role === 'tool'; j++) size++
-      m.group_start = true
-      m.group_size = size
+      for (let j = i + 1; j < msgs.length && msgs[j].role === 'tool'; j++) size++
+      groups.set(i, size)
     }
   }
   // --- 后台任务：run_background → task_id → 命令 映射（task_id 出自其 tool_result 的“任务 ID:”行）---
   const cmdByTask = {}
-  for (const m of out) {
+  for (const m of msgs) {
     if (m.role !== 'tool' || m.tool_name !== 'run_background') continue
     const res = parseJson(m.tool_result)
     const outText = typeof res?.output === 'string' ? res.output : ''
@@ -392,19 +415,28 @@ function decorateMessages(msgs) {
       cmdByTask[mm[1]] = args.command.trim()
     }
   }
-  for (const m of out) {
-    if (m.role !== 'tool' || !(m.tool_name === 'wait_task' || m.tool_name === 'get_task_output' || m.tool_name === 'kill_task')) continue
-    const args = parseJson(m.tool_args) || {}
-    const id = String(args.task_id || '')
-    if (cmdByTask[id]) m.bg_cmd = cmdByTask[id]
-  }
-  return out
+  // 只有真正需要补充字段的消息才重建对象：其余保持原引用，
+  // 这样 `MessageView` 的 memo 能拦住绝大多数未变更行。
+  return msgs.map((m, i) => {
+    const patch = {}
+    const size = groups.get(i)
+    if (size) { patch.group_start = true; patch.group_size = size }
+    if (m.role === 'tool' && (m.tool_name === 'wait_task' || m.tool_name === 'get_task_output' || m.tool_name === 'kill_task')) {
+      const args = parseJson(m.tool_args) || {}
+      const id = String(args.task_id || '')
+      if (cmdByTask[id]) patch.bg_cmd = cmdByTask[id]
+    }
+    return Object.keys(patch).length ? { ...m, ...patch } : m
+  })
 }
 
 // ---------------- 工具调用：紧凑可折叠行 ----------------
 /// 本地时区日期（toISOString 是 UTC，UTC+8 早上 8 点前会显示前一天）
 const fmtLocalDate = (d) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+/// 本地时区时间（目录名用；Windows 目录名不允许冒号 → 用短横线分隔）
+const fmtLocalTime = (d) =>
+  [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join('-')
 /// 工作目录显示名：目录名消歧与别名优先的实现见 `wsName.js`（纯函数、有单测）。
 /// 这里仅保留侧栏表格行组件所需的少量视图逻辑。
 
@@ -459,10 +491,10 @@ function WsRow({ cwd, name, pinned, open, editing, editingName, onToggle, onStar
 
 function SessionRow({ s, current, onOpen, onDelete }) {
   // 运行标记由后端最新任务摘要提供（active_run）：刷新/切换会话后仍准确。
-  // 相位（phase）也来自后端，用于 tooltip 与标记配色（thinking/tool/subagent）。
-  const ar = s.active_run
-  const running = ar && (ar.status === 'pending' || ar.status === 'running')
-  const phase = running ? (ar.phase || 'thinking') : null
+  // 判定口径集中在 `sessionRunning.js`（含「队列待执行也算在跑」的交接窗口处理），
+  // 与轮询节奏 `anyRunningRef` 共用同一函数，避免两处口径漂移。
+  const running = isSessionRunning(s)
+  const phase = sessionRunningPhase(s)
   const runTitle = running
     ? `该会话正在执行中${RUN_PHASE_LABEL[phase] ? ` · ${RUN_PHASE_LABEL[phase]}` : ''}`
     : undefined
@@ -526,11 +558,33 @@ function describeTaskCard(msg, args, meta) {
   return cmd ? `#${id.slice(-4)} ${cmd}` : id
 }
 
-function SubagentTaskCard({ task, result, running, index }) {
+/// 子代理任务卡：如实展示「派发了什么」与「模型漏写了什么」。
+///
+/// 参数有两个来源，**必须合并**（缺一都会说谎）：
+/// - `task`  = 模型原始入参 `args.tasks[i]`（`agent` 可能是 `undefined`，这正是要展示的事实）；
+/// - `result` = 后端结果条目 `res.results[i]`，额外携带 `description` / `agent`（生效类型）/
+///   `agent_explicit`（是否显式指定）/ `warnings`（参数问题）——因为运行记录表不落这些字段。
+///
+/// 反例（旧实现）：标题写 `task.agent || 'general-subagent'`——`agent` 缺失时凭空捏造
+/// 一个不存在的类型名，用户完全看不出模型漏传了参数；`description`（Schema 必填）
+/// 也被采集、被校验，却从不渲染，卡片标题退化成英文 slug 形式的 `name`。
+function SubagentTaskCard({ task, result, progress, running, index }) {
   const [open, setOpen] = useState(true)
-  const status = result?.status || (running ? 'running' : 'pending')
-  const statusLabel = status === 'done' ? '已完成' : status === 'failed' ? '执行失败' : status === 'running' ? 'Task is running' : '等待执行'
-  const title = task?.name || task?.task || `子任务 ${index + 1}`
+  // 结果只在整批子任务结束后一次性返回；运行期间以 SSE 的 subagent block 为准。
+  // 未知状态不能伪装成 pending，否则工具已成功而卡片会显示「等待执行」。
+  const progressStatus = progress?.status === 'error' ? 'failed' : progress?.status
+  const status = result?.status || progressStatus || (running ? 'running' : '')
+  const statusLabel = status === 'done' ? '已完成' : status === 'failed' ? '执行失败' : status === 'running' ? 'Task is running' : ''
+  // 参数字段：结果条目优先（后端权威），缺失时回落原始入参。
+  const description = (typeof result?.description === 'string' && result.description)
+    || (typeof task?.description === 'string' ? task.description : '')
+  const agent = (typeof result?.agent === 'string' && result.agent)
+    || (typeof task?.agent === 'string' ? task.agent : '')
+  // `agent_explicit === false` = 模型没传 agent，后端回落了默认类型。
+  // 只有后端明确回答时才判定为「未指定」；拿不到该字段（如重启后恢复）就不下断言。
+  const agentOmitted = result && result.agent_explicit === false
+  const warnings = Array.isArray(result?.warnings) ? result.warnings : []
+  const title = description || task?.name || task?.task || `子任务 ${index + 1}`
   const body = task?.task || ''
   const resultText = typeof result?.result === 'string' ? result.result : ''
   const errorText = typeof result?.error === 'string' ? result.error : ''
@@ -538,17 +592,27 @@ function SubagentTaskCard({ task, result, running, index }) {
     <div className={`subagent-task-card ${status}`}>
       <div className="subagent-task-head" onClick={() => setOpen((v) => !v)}>
         <span className="subagent-task-person">♙</span>
-        <span className="subagent-task-title">Task {task?.agent || 'general-subagent'} subagent: {title}</span>
+        <span className="subagent-task-title">{title}</span>
         <span className="subagent-task-chevron">{open ? '⌃' : '⌄'}</span>
       </div>
       {open && <div className="subagent-task-body">
-        {body && <div className="subagent-task-copy">{body}</div>}
-        {(task?.mode || task?.tools) && <div className="subagent-task-meta">
-          {task.mode && <span>模式：<code>{task.mode}</code></span>}
-          {Array.isArray(task.tools) && <span>工具：<code>{task.tools.join(' · ')}</code></span>}
+        <div className="subagent-task-meta">
+          <span className={agentOmitted ? 'subagent-task-agent missing' : 'subagent-task-agent'}>
+            类型：<code>{agent || '?'}</code>{agentOmitted ? '（未指定，已回落默认）' : ''}
+          </span>
+          {task?.name && description && <span className="subagent-task-slug">标识：<code>{task.name}</code></span>}
+          {task?.mode && <span>模式：<code>{task.mode}</code></span>}
+          {Array.isArray(task?.tools) && <span>工具：<code>{task.tools.join(' · ')}</code></span>}
+        </div>
+        {warnings.length > 0 && <div className="subagent-task-warn">
+          <span className="stw-ico">⚠</span>
+          <span className="stw-items">
+            {warnings.map((w, i) => <span key={i} className="stw-item">{String(w)}</span>)}
+          </span>
         </div>}
+        {body && <div className="subagent-task-copy">{body}</div>}
         {status === 'running' && <div className="subagent-task-status running"><span className="spinner" />{statusLabel}</div>}
-        {status === 'pending' && <div className="subagent-task-status">{statusLabel}</div>}
+        {status === 'pending' && <div className="subagent-task-status">{statusLabel || '等待执行'}</div>}
         {status === 'done' && <div className="subagent-task-summary">Execution Summary{resultText ? `: ${resultText}` : ''}</div>}
         {status === 'failed' && <div className="subagent-task-summary failed">Execution failed{errorText ? `: ${errorText}` : ''}</div>}
       </div>}
@@ -556,11 +620,25 @@ function SubagentTaskCard({ task, result, running, index }) {
   )
 }
 
-function SubagentTasks({ msg, args, res }) {
+function SubagentTasks({ msg, args, res, progress = [] }) {
   const tasks = Array.isArray(args.tasks) ? args.tasks : []
   const results = Array.isArray(res?.results) ? res.results : []
+  const resultsByIndex = new Map(results.map((r, i) => [Number.isInteger(r?.task_index) ? r.task_index : i, r]))
+  const progressByName = new Map(progress
+    .map((p) => [p?.data?.name || p?.name, p])
+    .filter(([name]) => name))
   return <div className="subagent-task-list">
-    {tasks.map((task, i) => <SubagentTaskCard key={i} task={task} result={results[i]} running={msg.running} index={i} />)}
+    {tasks.map((task, i) => {
+      const progressItem = progressByName.get(task?.name)
+      return <SubagentTaskCard
+        key={i}
+        task={task}
+        result={resultsByIndex.get(i)}
+        progress={progressItem}
+        running={msg.running}
+        index={i}
+      />
+    })}
   </div>
 }
 
@@ -639,7 +717,11 @@ function EditDiff({ change, index, total }) {
   )
 }
 
-function ToolRow({ msg }) {
+/// 工具调用行。`React.memo`：历史里的工具行数量巨大（实测单会话 2260 条），
+/// 而它仅在自身 `msg` 变化时才需要重渲染——不加 memo 时，`App` 任一无关 state 变化
+/// （打字机 tick、输入框键入）都会让全部工具行重解析 `tool_args`/`tool_result` 并重建
+/// 上千个 `parseChangeSets` diff，是长会话卡顿的主要来源之一。
+const ToolRow = React.memo(function ToolRow({ msg }) {
   const args = parseJson(msg.tool_args) || {}
   const meta = TOOL_META[msg.tool_name] || { label: msg.tool_name || '工具', icon: 'tool', kind: 'path', key: 'path' }
   const Icon = TOOL_ICONS[meta.icon] || IcoWrench
@@ -691,7 +773,7 @@ function ToolRow({ msg }) {
             {changeStat.removed > 0 && <span className="del">−{changeStat.removed}</span>}
           </span>
         )}
-        {msg.running && <span className="state running"><span className="spinner" />运行中 · {fmtDuration(nowMs - startRef.current)}</span>}
+        {!done && !failed && msg.running && <span className="state running"><span className="spinner" />运行中 · {fmtDuration(nowMs - startRef.current)}</span>}
         {(failed || done) && <span className="state">
           {failed && <span className="err-text">✗ 运行失败{duration != null ? ` · ${fmtDuration(duration)}` : ''}</span>}
           {!failed && done && <span className="ok-text">✓ 运行成功{duration != null ? ` · ${fmtDuration(duration)}` : ''}</span>}
@@ -717,7 +799,7 @@ function ToolRow({ msg }) {
       </div>
     </div>
   )
-}
+})
 
 // ---------------- 消息 ----------------
 function fmtDuration(ms) {
@@ -728,14 +810,17 @@ function fmtDuration(ms) {
 /// 流式中显示原始文本，避免每个 delta 都跑 marked + DOMPurify。
 /// 注意：流式与最终（Markdown）两态必须**同样剥掉开头换行**，否则 streaming→done 切换瞬间
 /// 内容会因空行差一跳（视觉闪烁）。
-function AssistantBody({ msg }) {
+/// assistant 气泡正文。用 `React.memo` 包裹：`msg` 对象引用在历史列表中天然稳定
+/// （`setMessages` 只在真正变更时才替换元素对象），因此 memo 能拦住
+/// 「不相关 state 变化 → 全部气泡重渲染 → 全部 Markdown 重解析」。
+const AssistantBody = React.memo(function AssistantBody({ msg }) {
   // pre-wrap 会把文本开头的换行(模型常以 \n 开头/工具后先空行)渲染成整行空白 → 剥掉，避免工具卡与文字间出现大空隙
   const text = (msg.content || '').replace(/^\n+/, '')
   if (msg.streaming) {
     return <div className="assistant-body assistant-body-streaming">{text}</div>
   }
   return <div className="assistant-body"><Markdown text={text} /></div>
-}
+})
 
 /// 阶段指示（发送后/思考/工具执行等空白期给用户反馈，避免"发送了却没反应"）
 /// 渲染为底部固定状态条，不插入消息流 → 永不批量、不与工具卡片纠缠。
@@ -1008,7 +1093,7 @@ function PluginEditor({ init, busy, onSave, onCancel }) {
 }
 /// 压缩检查点卡片：展示 role="summary" 的上下文压缩结果（默认折叠，点击展开摘要正文）。
 /// content 可能是检查点纯文本（<compacted-summary>…</compacted-summary>）或旧版 JSON。
-function SummaryCard({ msg }) {
+const SummaryCard = React.memo(function SummaryCard({ msg }) {
   const meta = parseJson(msg.content)
   // 新版持久化是 JSON 信封 {summary, checkpoint, tokens_before, tokens_after, dropped_count}
   const env = meta && typeof meta === 'object' && !Array.isArray(meta) ? meta : null
@@ -1032,7 +1117,7 @@ function SummaryCard({ msg }) {
       </div>
     </div>
   )
-}
+})
 
 /// 上下文段标记：正文以 ⟦ctx⟧ 开头（首轮注入的 user 消息：技能 / 项目规则 / MCP 状态 等）。
 /// 单独解析以便渲染为可折叠卡片，避免大段工作区规则以裸气泡淹没对话。
@@ -1045,7 +1130,7 @@ function parseContextNotice(content) {
 }
 
 /// 工作区上下文卡片：内容随工作区变化（技能/项目规则/MCP 连接状态），默认折叠。
-function ContextCard({ parsed }) {
+const ContextCard = React.memo(function ContextCard({ parsed }) {
   const [open, setOpen] = useState(false)
   // 概要用**已知的顶层分段名**（正文内的 AGENTS.md 标题不算），只在存在时展示
   const KNOWN = ['可用技能', '子代理协作', '项目规则', 'MCP 连接状态']
@@ -1065,7 +1150,7 @@ function ContextCard({ parsed }) {
       </div>
     </div>
   )
-}
+})
 
 /// 解析消息的图片列（后端存 JSON 字符串 `[{"mime","data"}]`）。
 function parseMessageImages(raw) {
@@ -1131,53 +1216,61 @@ function BlockRenderer({ block, blocks }) {
   }
   if (block.type === 'text') {
     const content = block.data?.content || ''
-    if (!content && block.status !== 'streaming') return null
-    return <div className="msg-assistant"><AssistantBody msg={{ content, streaming: block.status === 'streaming' }} /></div>
+    if (!content.trim()) return null
+    return <div className="assistant-body"><Markdown text={content} /></div>
   }
   if (block.type === 'tool') {
     const d = block.data || {}
-    const args = d.args || {}
-    let toolResult = d.result
-    // spawn_subagent：把同轮各 subagent 进度块的**实时状态/摘要**汇总成结果数组，
-    // 逐张注入子任务卡（否则任务运行中所有卡片都只显示「Task is running」，无逐个子代理粒度）。
-    if (d.tool === 'spawn_subagent' && !toolResult && Array.isArray(args.tasks)) {
-      const byName = {}
-      for (const b of blocks || []) {
-        if (b.type !== 'subagent') continue
-        const sd = b.data || {}
-        if (!sd.name) continue
-        byName[sd.name] = {
-          name: sd.name,
-          status: b.status === 'done' ? 'done' : b.status === 'error' ? 'failed' : 'running',
-          result: b.status === 'done' ? (sd.summary || '') : undefined,
-          error: b.status === 'error' ? (sd.summary || '') : undefined,
-        }
-      }
-      const anyLive = Object.keys(byName).length > 0
-      if (anyLive) {
-        toolResult = JSON.stringify({ ok: true, results: args.tasks.map((t) => byName[t.name] || { name: t.name, status: 'pending' }) })
-      }
+    // spawn_subagent 进度块：只作为「实时状态来源」注入同一轮的工具块；
+    // 若本轮没有该工具块（历史重放边界）则自行渲染，避免子任务卡消失。
+    if (d.tool === 'spawn_subagent' && !(d.args && typeof d.args === 'object')) {
+      return <ToolRow msg={{
+        id: block.id, role: 'tool', call_id: d.call_id, tool_name: d.tool,
+        tool_args: '{}', tool_result: d.result != null ? JSON.stringify(d.result) : undefined,
+        running: block.status !== 'done', elapsed_ms: d.elapsed_ms, started_at: block.startedAt,
+      }} />
+    }
+    const args = d.args && typeof d.args === 'object' ? d.args : {}
+    const toolResult = d.result != null ? JSON.stringify(d.result)
+      : (block.status === 'done' ? '' : undefined)
+    if (d.tool === 'spawn_subagent' && Array.isArray(args.tasks)) {
+      // subagent 进度块由后端单独推送；按任务名合并，避免整批 tool_result 返回前显示「等待执行」。
+      const progress = (blocks || []).filter((b) => b.type === 'subagent')
+      const result = d.result != null ? (typeof d.result === 'string' ? parseJson(d.result) : d.result) : null
+      return <SubagentTasks
+        msg={{ running: block.status !== 'done' }}
+        args={args}
+        res={result}
+        progress={progress}
+      />
     }
     return <ToolRow msg={{
       id: block.id, role: 'tool', call_id: d.call_id, tool_name: d.tool,
       tool_args: JSON.stringify(args), tool_result: toolResult,
-      running: block.status === 'running', elapsed_ms: d.elapsed_ms,
+      running: block.status !== 'done', elapsed_ms: d.elapsed_ms,
     }} />
   }
-  // subagent 进度块：卡片由 spawn_subagent 工具块统一渲染（见函数注释），此处不重复输出。
   if (block.type === 'subagent') return null
   return null
 }
 
-function MessageView({ msg }) {
-  if (msg.role === 'summary') {
-    return <SummaryCard msg={msg} />
-  }
+/// 单条消息。`React.memo` 是关键分流点：否则 `App` 因任一无相关 state（`input` 每次
+/// 键入、`queue`、`sessionTokens`、打字机 tick 的 `setMessages`）重渲染时，全部消息
+/// 子树都会重跑——对长会话（实测 1760 个 Markdown 块）就是每帧数千次重复解析。
+///
+/// 安全性：`App` 侧已用 `useMemo` 稳定 `decorateMessages` 的输出与元素引用，
+/// 且消息对象不会被原地变异（`decorateMessages` 返回新对象），故 `msg` 引用变化
+/// 总是伴随真实内容变化，memo 不会漏更新。
+const MessageView = React.memo(function MessageView({ msg }) {
+  // 压缩检查点：role='summary' 是上下文压缩的替身卡（被取代的历史行默认不进入上下文）。
+  if (msg.role === 'summary') return <SummaryCard msg={msg} />
   if (msg.role === 'user') {
-    const cn = parseContextNotice(msg.content)
-    if (cn) return <ContextCard parsed={cn} />
     const imgs = parseMessageImages(msg.images)
     const hasText = !!(msg.content || '').trim()
+    // 服务端注入的工作区上下文（技能/项目规则/MCP 状态）：渲染为可折叠卡片，
+    // 避免大段规则以裸气泡淹没对话。仅当没有附图时才降级为卡片。
+    const ctx = imgs.length === 0 ? parseContextNotice(msg.content) : null
+    if (ctx) return <ContextCard parsed={ctx} />
     // 运行中补入的消息（kind='input' 或本地乐观标记 inserted）：加标识，与普通提问区分，
     // 让用户一眼看出「这条是在任务执行中途插进去的纠偏信息」。
     const inserted = msg.kind === 'input' || msg.inserted
@@ -1205,7 +1298,7 @@ function MessageView({ msg }) {
     return <><div className="tool-group">↳ 本轮 {msg.group_size} 个工具并行执行</div><ToolRow msg={msg} /></>
   }
   return <ToolRow msg={msg} />
-}
+})
 
 // ---------------- 工具查看弹窗 ----------------
 /// 可折叠分区（默认折叠）：标题 + 计数 + 展开箭头。
@@ -1243,10 +1336,10 @@ function ToolsModalBody({ tools, skills, wsAgents, wsRules, current }) {
   return (
     <>
       <h3>工具（{tools.length}）</h3>
-      <p className="hint" style={{ marginTop: 0 }}>
-        按来源分组：内置工具编译进主程序永远在线；<code>MCP ××</code> 为外部 MCP server 工具；
-        <code>插件 ××</code> 为外部 HTTP 插件工具。点击分组标题展开。
-      </p>
+              <p className="hint" style={{ marginTop: 0 }}>
+                按来源分组：内置工具编译进主程序永远在线；<code>MCP ××</code> 为外部 MCP server 工具（<code>mcp__&lt;server&gt;__&lt;tool&gt;</code>）；
+                <code>插件 ××</code> 为外部 HTTP 插件工具（<code>ex__&lt;plugin&gt;__&lt;tool&gt;</code>）。点击分组标题展开。
+              </p>
 
       <CollapsibleSection title="内置工具" count={builtinTools.length}>
         {builtinTools.length === 0 && <p className="hint">（无）</p>}
@@ -1254,13 +1347,13 @@ function ToolsModalBody({ tools, skills, wsAgents, wsRules, current }) {
       </CollapsibleSection>
 
       <CollapsibleSection title="MCP 工具" count={mcpTools.length}>
-        <p className="hint" style={{ marginTop: 0 }}>来自外部 MCP server（配置于 <code>%APPDATA%\coder\mcp.json</code>，名称前缀 <code>&lt;server&gt;__</code>）。</p>
+        <p className="hint" style={{ marginTop: 0 }}>来自外部 MCP server（配置于 <code>%APPDATA%\coder\mcp.json</code>，工具名形如 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>）。</p>
         {mcpTools.length === 0 && <p className="hint">（无已连接 MCP 工具）</p>}
         {mcpTools.map((t) => toolCard(t, <span className="hint" style={{ marginRight: 6 }}>MCP</span>))}
       </CollapsibleSection>
 
       <CollapsibleSection title="插件工具" count={pluginTools.length}>
-        <p className="hint" style={{ marginTop: 0 }}>来自外部 HTTP 插件（配置于 <code>%APPDATA%\coder\plugins.json</code>，名称前缀 <code>&lt;plugin&gt;__</code>）。</p>
+        <p className="hint" style={{ marginTop: 0 }}>来自外部 HTTP 插件（配置于 <code>%APPDATA%\coder\plugins.json</code>，工具名 <code>ex__&lt;plugin&gt;__&lt;tool&gt;</code>）。</p>
         {pluginTools.length === 0 && <p className="hint">（无已连接插件工具）</p>}
         {pluginTools.map((t) => toolCard(t, <span className="hint" style={{ marginRight: 6 }}>插件</span>))}
       </CollapsibleSection>
@@ -1365,6 +1458,9 @@ export default function App() {
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
   const [pluginServers, setPluginServers] = useState([])
   const [pluginBusy, setPluginBusy] = useState('')          // 正在操作的插件名
+  const [toolPolicy, setToolPolicy] = useState(null)        // 项目级工具开关：{ path, exists, enabled, mode, builtin[], mcp_servers[], mcp_tools[], plugin_tools[], disabled_builtin[] }
+  const [toolPolicyBusy, setToolPolicyBusy] = useState(false)
+  const [toolPolicyErr, setToolPolicyErr] = useState('')    // 加载/保存失败提示（含「配置解析失败」这类后端如实读数）
   const [pluginEditor, setPluginEditor] = useState(null)    // 插件编辑表单：null=关闭；{originalName?, name, url, enabled, vars:[{k,v}]}
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
   // 网页内置文件夹选择器
@@ -1399,15 +1495,45 @@ export default function App() {
   const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
   const sessionEpochRef = useRef(0)                    // 会话代际：切换/新建/删除会话时递增；异步回调捕获发起时代际，过期即丢弃（会话隔离守卫）
-  const lastEventAtRef = useRef(0)                     // 最近一次收到 SSE 事件的时间戳（delta/工具起止/子代理等）
+  const lastEventAtRef = useRef(0)                     // 最近一次收到 SSE 事件的时间戳（delta/usage/tool_start 等）
   const runningToolsRef = useRef(0)                    // 正在执行中的工具数（含并行、含 spawn_subagent）
+  // 工具计时起点按 call_id 保存在回合级 ref 中，避免 SSE 重放/刷新重建组件后从 0 秒重计。
+  const toolStartTimesRef = useRef(new Map())
+  const toolStartedAt = (callId) => {
+    if (!callId) return Date.now()
+    const existing = toolStartTimesRef.current.get(callId)
+    if (existing) return existing
+    const startedAt = Date.now()
+    toolStartTimesRef.current.set(callId, startedAt)
+    return startedAt
+  }
+  // 终态权威正文：done 事件携带的 `text`（= 后端 run_exec 返回的完整正文）。
+  // 存 ref 而非直接写消息，是为了让收尾（handleRunEnd）能**无条件**用它覆盖目标气泡，
+  // 不依赖 done 分支里那次 findIndex 是否命中（指针失效时旧实现会静默丢弃全文）。
+  const finalTextRef = useRef(null)
   const pinPendingRef = useRef(false)                  // 置顶请求在途：期间跳过 sessions 轮询覆盖（保乐观更新不闪回）
   const modelPendingRef = useRef(false)                // 模型切换请求在途：同上，避免轮询覆盖乐观值
   const anyRunningRef = useRef(false)                  // 是否有任一会话在跑：驱动轮询节奏（快/慢）
+  // ---- 页面可见性与事件流健康（「切后台再回来就卡住 / 看着却不同步」的修复）----
+  // 浏览器只对**隐藏**页面节流定时器并掐断 SSE；可见但未聚焦的窗口不受影响。
+  // 因此「要不要继续轮询」的判据必须是 `pageHiddenRef`（仅 hidden 才跳过），
+  // **不能**用 hasFocus——那会让用户在别的窗口操作时本页彻底停摆（已实测复现）。
+  const pageHiddenRef = useRef(false)                  // 页面是否对用户隐藏（初值在挂载 effect 里同步）
+  const lastSeqRef = useRef(0)                         // 本轮已消费到的最大事件 seq（重订阅起点 & 陈旧判定）
+  const streamClosedRef = useRef(null)                 // 事件流关闭原因：有值即「流已不可信」
+  const resubscribingRef = useRef(false)               // 正在重建订阅（幂等守卫，防并发建流）
+  const resyncBusyRef = useRef(false)                  // 正在向后端重对齐（幂等守卫，防重入请求）
+  const offlineRef = useRef(false)                     // 后端不可达（看门狗重启窗口）：横幅显示「正在重连」而非死错误
+  const everConnectedRef = useRef(false)               // 是否成功访问过后端：用于区分「首次进不去」与「重启后回来」
 
   // ---- 共享打字机队列（提交/恢复共用；tool_start/done 边界等队列排空保持事件顺序） ----
   const TYPEWRITER_INTERVAL = 16
   const TYPEWRITER_STEP = 3
+  // 事件流静默多久后，开始用权威 status+seq 核对（见下方心跳 effect 的注释）。
+  // 长任务（如 wait_task 数分钟）期间事件日志本就不增长，静默条件会一直成立，
+  // 因此核对后把时钟推到现在，实际频率即「每 REVISIT_INTERVAL_MS 一次」。
+  // 不限频会导致每秒一次请求，长任务下累积成上万次（违反 7x24 有界性要求）。
+  const REVISIT_INTERVAL_MS = 15000
   const twRef = useRef({ queuedText: '', timer: null, stopped: false, waiters: [] })
   const typewriterTick = () => {
     const tw = twRef.current
@@ -1418,7 +1544,7 @@ export default function App() {
     const chunk = points.slice(0, TYPEWRITER_STEP).join('')
     tw.queuedText = tw.queuedText.slice(chunk.length)
     setMessages((prev) => {
-      const idx = prev.findIndex((m) => m.id === turnRef.current.assistantId)
+      const idx = findAssistantTargetIndex(prev, turnRef.current.assistantId)
       if (idx < 0) return prev
       const copy = [...prev]
       copy[idx] = { ...copy[idx], content: (copy[idx].content || '') + chunk }
@@ -1442,6 +1568,10 @@ export default function App() {
   }
   // 终态事件已经证明不会再有后续 delta；直接提交剩余队列，避免长回复按打字机速度
   // 排空后才执行 onEnd（旧逻辑 3 字符/16ms，几千字回复会让状态条和停止按钮卡住数秒）。
+  //
+  // 目标气泡用 `findAssistantTargetIndex` 解析（指针命中 → 兜底末条 assistant），
+  // 不依赖 `turnRef.current.assistantId` 在终态时刻仍然有效——指针失效时旧实现会
+  // `findIndex` 返回 -1 并**静默丢弃**剩余文本，正是「输出展示不全、F5 才完整」的成因。
   const flushTypewriter = () => {
     const tw = twRef.current
     if (tw.timer !== null) clearTimeout(tw.timer)
@@ -1450,10 +1580,10 @@ export default function App() {
     tw.queuedText = ''
     if (rest) {
       setMessages((prev) => {
-        const idx = prev.findIndex((m) => m.id === turnRef.current.assistantId)
+        const idx = findAssistantTargetIndex(prev, turnRef.current.assistantId)
         if (idx < 0) return prev
         const copy = [...prev]
-        copy[idx] = { ...copy[idx], content: (copy[idx].content || '') + rest }
+        copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}${rest}` }
         return copy
       })
     }
@@ -1469,21 +1599,89 @@ export default function App() {
     tw.waiters.splice(0).forEach((r) => r())
   }
 
-  // busy 期间兜底驱动 runPhase：超过 3s 无任何事件时，按「是否有工具在跑」给出反馈——
-  // 有工具在跑 → tool（长时间工具执行也有反馈）；否则 → thinking（等待 LLM 首 delta/思考）。
-  // 仅当仍在回合所属会话时设置 runPhase（切走后不更新旧会话的反馈状态）。
+  // busy 期间兜底驱动 runPhase，并周期校正状态：网络断线、空 EOF、浏览器睡眠/隐藏节流
+  // 都不能让输入框永久卡在「执行中」，也不能让已过期的内容一直显示旧进度。
+  //
+  // 三条探测路径（都只在**页面可见**时执行——隐藏页的定时器会被浏览器压到约 1 次/分钟，
+  // 空转只徒增唤醒开销，而重新可见时 watchVisibility 会立刻补一次）：
+  // - 本地事件流 3s 无事件：兜底驱动 runPhase（阶段条不能停在旧相位）；
+  // - 事件流已判定不可信（EventSource 进 CLOSED）：立即拉 `/api/runs/:id/status` 重对齐；
+  // - 静默超过 REVISIT_IDLE_MS：拉 `/api/runs/:id/status` 做权威核对——它同时给出 status
+  //   与 seq，既能发现「任务已结束但本端没收到终态」，也能发现「任务还在跑但事件流已静默失效」。
+  //
+  // ⚠️ 为什么不能用 `/api/active-run` 做这一步（已实测复现的反例）：
+  // 移动端切到别的 App / 锁屏时，系统会掐断 TCP，而浏览器**未必**触发 EventSource 的
+  // `onerror`（表现为静默挂起，readyState 长期停在 CONNECTING），于是 `streamClosedRef`
+  // 始终为 null。此时 `/api/active-run` 只会如实回答「run 还在跑」，代码据此什么都不做
+  // → 界面永远停在旧进度（工具卡计时器还在自增，看起来"活着"），必须 F5 才恢复。
+  // 只有比对 seq 才能发现「本地视图已落后于事件日志」，这是唯一能察觉静默失效的判据。
+  //
+  // ⚠️ 核对必须**节流**（REVISIT_INTERVAL_MS）：silence 条件一旦成立就会持续成立
+  // （长 wait_task 期间事件日志本来就不增长），若每拍都发就是每秒一次无谓请求，
+  // 长任务下会累积成上万次。每次核对后把时钟推到现在，即「至多每 N 秒一次」。
   useEffect(() => {
     if (!busy) { setRunPhase(null); return }
     const tick = () => {
       if (!busyRef.current) return
       if (turnSessionIdRef.current !== currentIdRef.current) return
-      if (Date.now() - lastEventAtRef.current > 3000) {
-        setRunPhase(runningToolsRef.current > 0 ? 'tool' : 'thinking')
+      if (pageHiddenRef.current) return   // 页面隐藏：不空转，重新可见时由 watchVisibility 一次性补齐
+      const idleMs = Date.now() - lastEventAtRef.current
+      if (idleMs > 3000) {
+        // 仅在真正变化时 setState：`setRunPhase` 传同值虽会被 React 短路，
+        // 但取决于调用时机，显式比对能让「长 wait_task 每秒一拍」不再触碰渲染路径。
+        const next = runningToolsRef.current > 0 ? 'tool' : 'thinking'
+        setRunPhase((prev) => (prev === next ? prev : next))
+      }
+      // 事件流已不可信 → 立即以后端为准重对齐（不依赖「静默多久」的启发式）
+      if (streamClosedRef.current !== null) { resyncFromServer(); return }
+      // 静默较久 → 用权威 status+seq 核对一次。resyncFromServer 内部按 seq 判定陈旧
+      // 并重建流，等价于一次「局部 F5」。核对后把时钟推到现在，即「每
+      // REVISIT_INTERVAL_MS 一次」——持续静默（长 wait_task）不会被放大成每秒一请求。
+      if (idleMs > REVISIT_INTERVAL_MS) {
+        lastEventAtRef.current = Date.now()
+        resyncFromServer()
       }
     }
     const timer = setInterval(tick, 1000)
     return () => clearInterval(timer)
   }, [busy])
+
+  // 页面可见性 / 窗口激活（核心修复）：浏览器只会节流**隐藏**标签页的定时器、掐断其 SSE
+  // 连接与自动重连。判据因此只取 `document.hidden`（`isPageHidden`），**不取窗口焦点**：
+  // 「可见但未聚焦」（同屏切到别的窗口）不会被节流，若也跳过轮询就会表现为
+  // 「明明看着窗口却不同步、任务跑完了还显示执行中」——这是已实测复现的缺陷，勿回退。
+  //
+  // 两条**互补**的「重新对齐」触发路径（口径 A），共用同一个补齐动作，避免漂移：
+  // - `watchVisibility`：页面 hidden → visible（切标签页 / 最小化恢复 / bfcache）。
+  // - `watchActivation`：窗口「未激活 → 激活」，即**可见但失焦 → 重新取得焦点**的跳变
+  //   （同屏切到别的应用再切回来）。这一档可见性始终 visible，只有本路径能覆盖。
+  // 两者都会听 focus/visibilitychange 并被去重，因此同时到达也只补一次。
+  //
+  // 补齐动作分两步：① `resyncFromServer()` 以后端权威状态决定要不要重建流/收尾/重载消息
+  // （「是否重刷」由后端事实决定，不无条件重载整段历史）；② 补刷侧栏与工具列表。
+  // 初值在挂载时同步进 ref，不触发回调（避免页面加载时白打一轮请求）。
+  useEffect(() => {
+    pageHiddenRef.current = isPageHidden()
+    const alignWithServer = () => {
+      resyncFromServer()
+      refreshSessions(); refreshPins(); refreshWsNames(); refreshTools()
+    }
+    const stopVisible = watchVisibility(() => {
+      pageHiddenRef.current = false
+      alignWithServer()
+    })
+    // 激活跳变（含「可见但失焦 → 得焦」）同样以后端为准对齐一次
+    const stopActivation = watchActivation(alignWithServer)
+    // 对称地记录「变为隐藏」：从这一刻起事件流与视图都可能变陈旧，重新可见时要重新对齐。
+    // 不在此处 close 连接——由浏览器自行决定节流/掐断，我们只负责回来后能自愈。
+    const onVis = () => { pageHiddenRef.current = isPageHidden() }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      stopVisible()
+      stopActivation()
+      document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [])
 
   // 侧栏会话列表刷新：运行标记（s-run）与「运行中」分组由后端 active_run 提供权威事实，
   // 但列表不会自己更新 —— 必须由「发送时立即刷 + 后台轮询」两条路径驱动，否则标记滞后。
@@ -1491,6 +1689,11 @@ export default function App() {
   const refreshSessions = () => getSessions()
     .then((ss) => {
       if (!pinPendingRef.current) setSessions(ss)
+      // 会话列表拉取成功 = 后端可达；若之前处于「失联」（看门狗重启窗口），此处自动收起横幅
+      if (clearOffline()) {
+        ensureBaseData()
+        restoreSavedSession()   // 重启窗口内加载的页面此时才能恢复上次打开的会话
+      }
       // 同步会话级模型映射（session_id → model；无 model 字段的会话不写键 = 跟随全局）。
       // 模型切换请求在途时让位（保乐观更新不闪回），完成后由请求回调 + 下一次轮询对齐。
       if (!modelPendingRef.current) {
@@ -1498,13 +1701,22 @@ export default function App() {
         for (const s of ss) if (s.model) map[s.id] = s.model
         setSessionModels(map)
       }
+      // 自动接管「排队任务被提升后新开的那条 run」。
+      //
+      // 为什么需要：任务结束时后端先 `finalize_run`（旧 run 标 done）再 `promote_queued_run`
+      // （创建新 run），**不广播任何「新 run 已开始」事件**。此时前端 `handleRunEnd` 已把
+      // busy 复位为 false → 心跳/重对齐 effect 全部早退（它们都以 busy 为前提）→
+      // 当前视图不会订阅新 run，表现为「队列里的下一个任务在后台跑完了，界面却停在上一轮」。
+      // 这里用**已经拿到的**会话摘要顺手补齐：当前会话出现了不同的活跃 run 而本端空闲，
+      // 就把它接过来（订阅事件流），与在别处发起的任务走同一条恢复路径。
+      adoptRunningRunForCurrentSession(ss)
     })
-    .catch((e) => setError(String(e.message || e)))
+    .catch(handleErr)
 
   // 置顶工作区列表：与 sessions 分开拉（置顶工作区可能没有会话，sessions 里根本看不到）。
-  // 置顶请求在途时让位（保乐观更新不闪回）。
+  // 置顶请求在途时让位（保乐观更新不闪回）。拉取成功同样证明后端可达，故顺带清「失联」。
   const refreshPins = () => getPins()
-    .then((r) => { if (!pinPendingRef.current) setPins(r.pins || []) })
+    .then((r) => { if (!pinPendingRef.current) setPins(r.pins || []); clearOffline() })
     .catch(() => {})
 
   // 工作区别名列表（侧栏显示名）：与 pins 同样单独拉取，工作区无会话时也要显示其别名。
@@ -1534,6 +1746,68 @@ export default function App() {
   const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})
   const refreshMcp = () => getMcpServers().then((r) => setMcpServers(r.servers || [])).catch(() => {})
   const refreshPlugins = () => getPlugins().then((r) => setPluginServers(r.servers || [])).catch(() => {})
+
+  // 项目级工具开关（设置页「工具」分区）。
+  // 注意：不回退到「空配置」——加载失败时保留旧值并显示错误，否则用户会误以为限制被清空了。
+  const refreshToolPolicy = () => getToolPolicy().then((r) => {
+    setToolPolicy(r)
+    setToolPolicyErr(r.error || '')
+  }).catch((e) => setToolPolicyErr(String(e.message || e)))
+
+  // 勾选/取消某一个工具项。**立即 PUT**（无「保存」按钮），与 MCP 卡片的启停交互一致。
+  // 之后重拉策略与工具列表：后端会把「解析失败」等真实读数带回来，前端不自行推算。
+  async function patchToolPolicy(patch, failMsg) {
+    setToolPolicyBusy(true)
+    try {
+      await putToolPolicy(patch)
+      await refreshToolPolicy()
+      await refreshTools()
+    } catch (e) {
+      setToolPolicyErr(`${failMsg}: ${e.message || e}`)
+    } finally {
+      setToolPolicyBusy(false)
+    }
+  }
+
+  function toggleBuiltin(name, checked) {
+    return patchToolPolicy({ builtin: { [name]: checked } }, `设置 ${name} 失败`)
+  }
+  function toggleMcpServer(name, checked) {
+    return patchToolPolicy({ mcp_servers: { [name]: checked } }, `设置 ${name} 失败`)
+  }
+  function toggleMcpTool(name, checked) {
+    return patchToolPolicy({ mcp_tools: { [name]: checked } }, `设置 ${name} 失败`)
+  }
+  function togglePluginTool(name, checked) {
+    return patchToolPolicy({ plugin_tools: { [name]: checked } }, `设置 ${name} 失败`)
+  }
+
+  // 切换黑白名单模式：**破坏性语义**，必须确认。
+  //
+  // 两种模式下「勾选」含义相反（黑名单 = 禁用，白名单 = 放行），后端切模式时会清空全部勾选
+  // （否则 A 模式的勾选带到 B 模式会立刻产生一批用户从未选择过的禁用项）。确认文案必须
+  // 说明这一点，否则用户会以为「切个模式把配置弄丢了」。
+  function switchToolPolicyMode(next) {
+    if (!toolPolicy || toolPolicy.mode === next) return
+    const msg = next === 'whitelist'
+      ? '切换到「白名单」：\n\n• 只有你勾选的工具可用，其余全部立即失效（含命令行执行、子代理）\n• 两种模式的勾选含义相反，切换会**清空当前所有勾选**，需重新勾选要放行的工具\n\n确定继续？'
+      : '切换到「黑名单」：\n\n• 只有你勾选的工具会被禁用，其余全部放行（含命令行执行工具）\n• 两种模式的勾选含义相反，切换会**清空当前所有勾选**，需重新勾选要禁用的工具\n\n确定继续？'
+    if (!window.confirm(msg)) return
+    patchToolPolicy({ mode: next }, '切换模式失败')
+  }
+
+  async function reloadToolPolicyNow() {
+    setToolPolicyBusy(true)
+    try {
+      await reloadToolPolicy()
+      await refreshToolPolicy()
+      await refreshTools()
+    } catch (e) {
+      setToolPolicyErr(`重载失败: ${e.message || e}`)
+    } finally {
+      setToolPolicyBusy(false)
+    }
+  }
 
   // 模型切换（评分会话级隔离）：有当前会话 → 只改该会话的模型（POST /api/sessions/:id/model）；
   // 无会话 → 回退全局 llm_active（用户未进入任何会话时的默认）。
@@ -1566,7 +1840,7 @@ export default function App() {
           else delete next[sid]
           return next
         })
-        setError(String(e.message || e))
+        handleErr(e)
       }
       return
     }
@@ -1579,7 +1853,7 @@ export default function App() {
       await putSettings({ llm_active: name })
     } catch (e) {
       setSettings((s) => ({ ...s, llm_active: prev })) // 失败回滚
-      setError(String(e.message || e))
+      handleErr(e)
     }
   }
 
@@ -1590,7 +1864,7 @@ export default function App() {
       if (op === 'reconnect') await mcpAction(name, 'reconnect')
       else if (op === 'stop') await mcpAction(name, 'stop')
       await refreshMcp(); await refreshTools()
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
     finally { setMcpBusy('') }
   }
   async function toggleMcpEnabled(name, enabled) {
@@ -1598,7 +1872,7 @@ export default function App() {
     try {
       await mcpSetEnabled(name, enabled)
       await refreshMcp(); await refreshTools()
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
     finally { setMcpBusy('') }
   }
 
@@ -1609,7 +1883,7 @@ export default function App() {
       if (op === 'reconnect') await pluginAction(name, 'reconnect')
       else if (op === 'stop') await pluginAction(name, 'stop')
       await refreshPlugins(); await refreshTools()
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
     finally { setPluginBusy('') }
   }
   async function togglePluginEnabled(name, enabled) {
@@ -1617,7 +1891,7 @@ export default function App() {
     try {
       await pluginSetEnabled(name, enabled)
       await refreshPlugins(); await refreshTools()
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
     finally { setPluginBusy('') }
   }
   // 新增/编辑插件（写回 plugins.json）：editor 为 null 时不显示表单。
@@ -1629,7 +1903,7 @@ export default function App() {
       setPluginServers(r.servers || [])
       setPluginEditor(null)
       await refreshTools()
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
     finally { setPluginBusy('') }
   }
   // 删除插件（写回 plugins.json + 内存移除）：确认后调用，刷新列表与工具。
@@ -1641,7 +1915,7 @@ export default function App() {
       setPluginServers(r.servers || [])
       if (pluginEditor?.originalName === s.name) setPluginEditor(null)
       await refreshTools()
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
     finally { setPluginBusy('') }
   }
 
@@ -1708,22 +1982,54 @@ export default function App() {
     loadDirs('')
   }
 
-  useEffect(() => {
-    // 首屏并行加载基础数据；会话列表完成后恢复上次打开的会话。
-    getSessions().then((ss) => {
-      setSessions(ss)
-      const saved = localStorage.getItem('coder:session')
-      const session = ss.find((x) => x.id === saved)
-      if (session) openSession(session)
-    }).catch((e) => setError(String(e.message || e)))
-    refreshPins()
+  /// 首屏基础数据（工具/技能/MCP/插件/设置/工作区名）。
+  ///
+  /// 抽出来是为了让「服务器重启后回来」能重新拉一次：重启前拉取失败的数据不能一直空着，
+  /// 而重启后仅仅收起「失联」横幅并不等于数据已就位。
+  function ensureBaseData() {
     refreshWsNames()
     refreshTools()
     refreshSkills()
     refreshMcp()
     refreshPlugins()
     getSettings().then(setSettings).catch(() => {})
-    const t = setInterval(refreshTools, 8000) // 插件热替换后自动刷新状态
+  }
+
+  /// 首屏/恢复时根据会话列表决定当前会话。
+  ///
+  /// 必须独立于「只跑一次的 bootstrap effect」：若页面在**服务器重启窗口**内加载，
+  /// 首次 `getSessions()` 会失败（会话列表为空），`coder:session` 里记的会话就没人恢复，
+  /// 界面会停在没有选中任何会话的空态——用户只能再按一次 F5。
+  /// 因此后端可达后（首轮或失联恢复）都要再对一次。
+  function restoreSavedSession() {
+    if (currentIdRef.current) return   // 已有当前会话（用户可能已手动切走）→ 不打扰
+    const saved = localStorage.getItem('coder:session')
+    if (!saved) return
+    getSessions()
+      .then((ss) => {
+        if (currentIdRef.current) return
+        setSessions(ss)
+        const session = ss.find((x) => x.id === saved)
+        if (session) openSession(session)
+      })
+      .catch(() => { /* 仍不可达：下次恢复时再试 */ })
+  }
+
+  useEffect(() => {
+    getSessions().then((ss) => {
+      setSessions(ss)
+      const saved = localStorage.getItem('coder:session')
+      const session = ss.find((x) => x.id === saved)
+      if (session) openSession(session)
+    }).catch(handleErr)
+    refreshPins()
+    ensureBaseData()
+    const t = setInterval(() => {
+      // 页面隐藏时跳过：浏览器会把隐藏页的定时器压到约 1 次/分钟，插件的热替换状态晚一点
+      // 看到没有影响；重新可见时由 watchVisibility 统一补刷（含 refreshTools）。
+      // 注意判据是「隐藏」而非「未聚焦」——可见但未聚焦时照常轮询。
+      if (!pageHiddenRef.current) refreshTools()
+    }, 8000) // 插件热替换后自动刷新状态
     const onDocClick = (e) => {
       if (pickerRef.current && !pickerRef.current.contains(e.target)) setModelPickerOpen(false)
     }
@@ -1735,31 +2041,31 @@ export default function App() {
   // 自适应节奏：有任一会话在跑 → 2s（尽快反映 phase 变化与结束）；全空闲 → 6s（补捉其它
   // 窗口/进程发起的任务）。自调度 setTimeout（非 setInterval）：每轮重新读取 anyRunningRef
   // 决定下一次间隔，无需因 sessions 变化重建定时器，也不会因列表引用变化而抖动。
-  // 页面隐藏（document.hidden）时跳过本轮，回到可见立即补刷一次。
+  // 页面**隐藏**时跳过本轮：隐藏页的定时器本就被浏览器压到约 1 次/分钟，而重新可见时
+  // watchVisibility 会立刻补刷，因此「跳过」不会造成标记滞后。
+  // 判据只取 hidden，**不要**引入 hasFocus：可见但未聚焦（同屏切窗口）不被节流，
+  // 若也跳过就会「看着窗口却不同步」。
   useEffect(() => {
     let stopped = false
     let timer = null
     const loop = () => {
       if (stopped) return
-      if (!(typeof document !== 'undefined' && document.hidden)) { refreshSessions(); refreshPins(); refreshWsNames() }
+      if (!pageHiddenRef.current) { refreshSessions(); refreshPins(); refreshWsNames() }
       const delay = anyRunningRef.current ? 2000 : 6000
       timer = setTimeout(loop, delay)
     }
     timer = setTimeout(loop, 2000)   // 首轮稍等，避免与首屏 getSessions 抢；之后长期节流
-    const onVisible = () => { if (!document.hidden) { refreshSessions(); refreshPins(); refreshWsNames() } }
-    document.addEventListener('visibilitychange', onVisible)
     return () => {
       stopped = true
       clearTimeout(timer)
-      document.removeEventListener('visibilitychange', onVisible)
     }
   }, [])
 
   // 从 sessions 派生「是否有任一会话在跑」写入 ref：轮询循环每轮读取它决定间隔（快 2s / 慢 6s）。
+  // 判据与 SessionRow 的标记共用 `hasAnyRunningSession`：否则「队列待执行」的会话会被
+  // 降到 6s 慢节奏，标记与真实状态的收敛变慢。
   useEffect(() => {
-    anyRunningRef.current = sessions.some(
-      (s) => s.active_run && (s.active_run.status === 'pending' || s.active_run.status === 'running'),
-    )
+    anyRunningRef.current = hasAnyRunningSession(sessions)
   }, [sessions])
 
   // 滚动到底：session 切换/历史整体替换时用**瞬时**滚动并在布局稳定前多次校正，
@@ -1890,7 +2196,7 @@ export default function App() {
       setPastes((prev) => [...prev, { path: r.path, bytes: r.bytes, preview: text.slice(0, 200) }])
       return true
     } catch (e) {
-      setError(String(e.message || e))
+      handleErr(e)
       return false   // 落盘失败 → 回退默认粘贴（内容进输入框）
     }
   }
@@ -1913,12 +2219,198 @@ export default function App() {
     ta.style.height = `${Math.min(ta.scrollHeight, 168)}px`
   }, [input])
 
+  /// 统一的错误横幅入口：把「后端暂时不可达」与真实业务错误分开。
+  ///
+  /// 为什么必须分开：coder 服务器会被 `build.ps1` + 外部看门狗 `RoboTask.exe` 自动重启。重启窗口内
+  /// 前端的轮询/心跳必然全部失败，而浏览器对 fetch 失败只给出 `TypeError: Failed to fetch`
+  /// 这种原始文案。若原样弹成「请求失败」横幅，用户看到的就是一条过期且不会自愈的报错——
+  /// 服务其实几秒后就回来了。传输层失败因此改走「失联」状态：文案说明会自动重连，
+  /// 且在后端恢复时由 `clearOffline` 自动收起横幅。
+  ///
+  /// 真实业务错误（后端返回了 4xx/5xx 与 error 正文）语义不明，不自动消失，仍由用户点击关闭。
+  function handleErr(e) {
+    if (isTransportError(e)) {
+      if (!offlineRef.current) {
+        offlineRef.current = true
+        setError(OFFLINE_MESSAGE)
+      }
+      return
+    }
+    setError(String(e?.message || e))
+  }
+
+  /// 后端恢复可达：收起「失联」横幅，并在下次需要时重新拉取首屏数据（不弹真实错误）。
+  /// 返回本次是否从「失联」恢复（调用方可据此决定要不要重载界面数据）。
+  function clearOffline() {
+    everConnectedRef.current = true
+    if (!offlineRef.current) return false
+    offlineRef.current = false
+    setError((prev) => (prev === OFFLINE_MESSAGE ? '' : prev))   // 只清失联横幅，不误清真实错误
+    return true
+  }
+
   // 关闭当前会话的 run 订阅（切换/删除/新建会话时调用；后台任务不受影响，回来重新订阅即恢复）
   function closeRunSub() {
     if (runSubRef.current) {
-      runSubRef.current.close()
+      const es = runSubRef.current
       runSubRef.current = null
+      streamClosedRef.current = null   // 主动关闭不算「流不可信」
+      es.close()
     }
+  }
+
+  /// 打开（或重建）当前回合的事件订阅。
+  ///
+  /// **必须从 since=0 重放**：重订阅时浏览器可能已经丢掉了 `last-event-id`（后台标签页
+  /// 被浏览器回收、EventSource 被掐断后重建），从 0 重放才能让界面从事件日志完整重建；
+  /// 若从「本地记的 seq」续传，服务端会补发一条终态摘要，前端会误判「任务已结束」。
+  /// 详情见 docs/DESIGN-frontend-foreground.md。
+  function subscribeActiveRun(runId, turnNo, turnId, sid, epoch) {
+    if (resubscribingRef.current) return
+    resubscribingRef.current = true
+    try {
+      if (runSubRef.current) runSubRef.current.close()
+      lastSeqRef.current = 0
+      streamClosedRef.current = null
+      runSubRef.current = subscribeRun(
+        runId,
+        (ev) => {
+          // 记录已消费游标：仅用于判断「本地视图是否落后于服务端」，不作为重放起点
+          if (Number.isFinite(ev?.seq)) lastSeqRef.current = Math.max(lastSeqRef.current, ev.seq)
+          return handleRunEvent(ev, turnNo, turnId, epoch)
+        },
+        () => handleRunEnd(turnNo, turnId, sid, epoch),
+        { since: 0, onClose: (reason) => { if (reason !== 'terminal') streamClosedRef.current = reason } },
+      )
+    } finally {
+      resubscribingRef.current = false
+    }
+  }
+
+  /// 当前会话若出现了**本端尚未订阅**的活跃 run，且本端当前空闲 → 接过来订阅。
+  ///
+  /// 触发场景（本函数存在的唯一理由）：会话队列里的下一条任务被后端自动提升时**不广播事件**，
+  /// 前端 `handleRunEnd` 已把 busy 置 false，所有以 busy 为前提的轮询/心跳都会早退，
+  /// 于是新 run 在后台跑、界面纹丝不动。这里由会话列表轮询顺手补齐。
+  ///
+  /// 守卫（缺一不可）：
+  /// - 本端**必须空闲**（`busyRef` 为假）：正在跑自己的回合时绝不抢占，否则会打断流式渲染。
+  /// - `activeRunRef` 与目标 run 不同：同一 run 不重复订阅（重复订阅会双份渲染）。
+  /// - 目标 run 确实处于活跃态：避免把已终态的历史 run 接管进来。
+  ///
+  /// 接管走 [`restoreRun`]——与「切到运行中会话」完全同一条路径，原因是它需要 run 的
+  /// 完整对象（`user_content`/`images`/`phase`），而会话列表里的 `active_run` 只是摘要，
+  /// 必须再拉一次 `/api/active-run` 与完整历史。复用同一条路径可避免第二套恢复逻辑漂移。
+  function adoptRunningRunForCurrentSession(list) {
+    if (busyRef.current) return
+    const sid = currentIdRef.current
+    if (!sid) return
+    const row = list.find((s) => s.id === sid)
+    const brief = row?.active_run
+    if (!brief || (brief.status !== 'pending' && brief.status !== 'running')) return
+    if (activeRunRef.current === brief.id) return
+    const epoch = sessionEpochRef.current
+    console.info('[session] 接管自动开始的排队任务', brief.id)
+    Promise.all([
+      getActiveRun(sid),
+      // 只拉可见上下文：正常视图从不渲染被取代行，全量回调是 10MB 级无益负载。
+      // 工具行的 `tool_args` 自带于行内，回填不依赖被取代的 assistant 行（已实测验证）。
+      getMessages(sid),
+    ])
+      .then(([ar, raw]) => {
+        // await 期间用户切走/换了回合/又忙起来了 → 本结果已过期，整体丢弃
+        if (sessionEpochRef.current !== epoch || currentIdRef.current !== sid) return
+        if (busyRef.current || activeRunRef.current === brief.id) return
+        if (!ar?.run || (ar.run.status !== 'pending' && ar.run.status !== 'running')) return
+        restoreRun(row, ar.run, backfillToolArgs(raw))
+      })
+      .catch(() => { /* 拉取失败：下一轮轮询会重试，不打扰用户 */ })
+  }
+
+  /// 与后端**重对齐**：回到前台 / 事件流已失效时调用。
+  ///
+  /// 取值来源是后端权威状态（普通 HTTP 短请求，不受后台标签页节流影响）：
+  /// - 任务仍在跑且本地视图落后（streamClosed 或 seq 落后）→ 重建事件流，从事件日志补齐；
+  /// - 任务已终态 → 统一收尾（复位 busy/停止按钮，刷新侧栏与 token）；
+  /// - 任务已终态但本端从未建过回合（`busy=false`，例如在后台期间任务跑完了）→ 重新加载
+  ///   该会话消息，把结果呈现出来。
+  async function resyncFromServer() {
+    if (resyncBusyRef.current) return
+    const sid = currentIdRef.current
+    const runId = activeRunRef.current
+    if (!sid || !runId) return
+    resyncBusyRef.current = true
+    const epoch = sessionEpochRef.current
+    const turnNo = turnNoRef.current
+    const turnId = turnRef.current.assistantId
+    try {
+      const latest = await getRunStatus(runId)
+      // 在途期间又切了会话 / 换了回合 → 本次结果已过期，丢弃
+      if (sessionEpochRef.current !== epoch || sid !== currentIdRef.current) return
+      if (latest?.id !== activeRunRef.current) return
+      const running = isRunActive(latest.status)
+      if (running) {
+        if (!busyRef.current || turnSessionIdRef.current !== sid) return   // 不接管当前视图
+        // 落后判定见 connectivity.js::isViewStale —— 必须比对 seq，不能只看 streamClosed
+        // （移动端掐断 TCP 时浏览器可能不触发 onerror，流会静默挂起）
+        const stale = isViewStale({
+          streamClosed: streamClosedRef.current !== null,
+          serverSeq: latest.seq,
+          localSeq: lastSeqRef.current,
+        })
+        if (stale) {
+          subscribeActiveRun(latest.id, turnNo, turnId, sid, epoch)
+          refreshSessions()
+        }
+        return
+      }
+      // 任务已终态。两种成因必须分开处理（详见 connectivity.js::classifyRunStatus）：
+      // - streamKnown：本端曾订阅过这条流（对话是自己发起的）→ 服务重启会把该 run 条目从
+      //   进程内存里清掉，恢复时标为 interrupted，界面停在中途 → 必须提示「该重发」；
+      //   若是 done/error/cancelled，则只是本端漏收了终态事件 → 静默统一收尾即可。
+      // - !streamKnown：这条 run 从未被本端订阅（另一窗口/重启前的历史）→ 不该弹任何错误，
+      //   直接把结果呈现出来。
+      const streamKnown = busyRef.current && turnSessionIdRef.current === sid
+      switch (classifyRunStatus(latest.status, streamKnown)) {
+        case 'interrupted':
+          // 强调：这是**业务状态**（任务真的没做完），不是失联，不自动消失
+          handleRunEnd(turnNo, turnId, sid, epoch)
+          setError(latest.error
+            ? `上次任务已中断：${latest.error}`
+            : '上次任务已中断（可能因进程重启或长时间无进展被回收）；可直接重新发送该消息继续')
+          break
+        case 'finished':
+          // 本端曾订阅该流但漏收了终态事件（后台被节流/流被掐断）：本地视图可能停在
+          // 打字机中途，且此刻已无从取回 done 的权威全文（finalTextRef 为空）。
+          // 先按终态收尾清标记，再从 DB 重载消息，用持久化的完整正文覆盖本地残缺视图。
+          // 这就是「F5 后完整」的原因——本地重建等价于一次 F5，但不必让用户手动按。
+          handleRunEnd(turnNo, turnId, sid, epoch)
+          reloadSessionMessages(sid, epoch)
+          break
+        default:   // 'reload'：本端从未建过回合 → 重载消息呈现结果
+          reloadSessionMessages(sid, epoch)
+          break
+      }
+      refreshSessions()
+    } catch { /* 探测失败：下一轮心跳/前台恢复会重试，不打扰用户 */ } finally {
+      resyncBusyRef.current = false
+    }
+  }
+
+  /// 重新拉取某会话的消息列表（不切视图、不动草稿）：
+  /// 用于「本端没订阅到任何事件，但后端已经有结果」的场景（后台期间任务跑完、另一窗口发起）。
+  function reloadSessionMessages(sid, epoch) {
+    if (sid !== currentIdRef.current || sessionEpochRef.current !== epoch) return
+    getMessages(sid)
+      .then((raw) => {
+        if (sid !== currentIdRef.current || sessionEpochRef.current !== epoch) return
+        jumpToBottomRef.current = true   // 整体替换 → 瞬时到底
+        setMessages(backfillToolArgs(raw))
+        getSessionTokens(sid).then((t) => {
+          if (sid === currentIdRef.current) setSessionTokens(tokensFromApi(t))
+        }).catch(() => {})
+      })
+      .catch(() => { /* 拉取失败：保留当前视图，下轮心跳重试 */ })
   }
 
   /// 空 token 面板（切会话/新建/删除时的复位值）。含 subagent 子段，保证结构一致。
@@ -1954,6 +2446,7 @@ export default function App() {
     activeRunRef.current = run.id
     lastEventAtRef.current = Date.now()
     runningToolsRef.current = 0
+    finalTextRef.current = null   // 恢复运行中任务：等 done 事件重新登记权威全文
     resetTypewriter()
     resetBlocks()   // 恢复运行中任务：清掉遗留 blocks，随后由事件重放（seq 0 起）重建本轮 blocks
     replayingRunRef.current = true
@@ -1969,8 +2462,12 @@ export default function App() {
       { id: initialAssistantId, role: 'assistant', content: '', streaming: true },
     ])
     runSubRef.current = subscribeRun(run.id,
-      (ev) => handleRunEvent(ev, turnNo, turnId, myEpoch),
-      () => handleRunEnd(turnNo, turnId, s.id, myEpoch))
+      (ev) => {
+        if (Number.isFinite(ev?.seq)) lastSeqRef.current = Math.max(lastSeqRef.current, ev.seq)
+        return handleRunEvent(ev, turnNo, turnId, myEpoch)
+      },
+      () => handleRunEnd(turnNo, turnId, s.id, myEpoch),
+      { since: 0, onClose: (reason) => { if (reason !== 'terminal') streamClosedRef.current = reason } })
   }
 
   async function openSession(s) {
@@ -1994,10 +2491,11 @@ export default function App() {
     refreshQueue()
     try {
       // 三个独立请求并行，且历史默认包含被压缩取代的消息，保证 UI 不丢旧记录。
+      // 历史只取可见上下文（被压缩取代的行不渲染）：实测 4571 行 / 10MB → 568 行 / 1MB。
       const [tokens, ar, rawMessages] = await Promise.all([
         getSessionTokens(s.id),
         getActiveRun(s.id),
-        getMessages(s.id, { includeSuperseded: true }),
+        getMessages(s.id),
       ])
       // 会话代际守卫：await 期间用户已切到别的会话/新建会话 → 本响应已过期，整体丢弃（不覆盖新视图）
       if (sessionEpochRef.current !== myEpoch) return
@@ -2009,8 +2507,13 @@ export default function App() {
         replayingRunRef.current = false
         jumpToBottomRef.current = true   // 切换会话加载历史：整体替换 → 瞬时到底（避免 smooth 停在旧底部）
         setMessages(history)
+        // 最近一次任务被中断：历史里不会带任何提示（事件已回收），会话看上去只是
+        // 「说到一半就没了」。这里显式告知，让用户知道该重发而不是以为模型就答完了。
+        if (ar?.run?.status === 'interrupted') {
+          setError(`上次任务已中断：${ar.run.error || '可能因进程重启或长时间无进展被回收'}；可直接重新发送该消息继续`)
+        }
       }
-    } catch (e) { if (sessionEpochRef.current === myEpoch) setError(String(e.message || e)) }
+    } catch (e) { if (sessionEpochRef.current === myEpoch) handleErr(e) }
   }
 
   async function startSession(cwd) {
@@ -2042,7 +2545,7 @@ export default function App() {
       restoreDraft(s.id)
       setBusy(false); setRunPhase(null)
       setSessionTokens(emptyTokens())
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
   }
 
   async function handlePickWorkspace() {
@@ -2050,7 +2553,7 @@ export default function App() {
       const r = await pickWorkspace()
       if (!r.cwd) return // 用户取消
       await startSession(r.cwd)
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
   }
 
   async function handleNewWorkspace() {
@@ -2058,7 +2561,7 @@ export default function App() {
       const r = await newWorkspace()
       if (!r.cwd) return
       await startSession(r.cwd)
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
   }
 
   async function handleDelete(s, ev) {
@@ -2081,7 +2584,7 @@ export default function App() {
         localStorage.removeItem('coder:session')
       }
       refreshSessions()
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
   }
 
   /// 切换工作区置顶：乐观更新本地 pins 列表，请求失败则回滚并提示。
@@ -2096,7 +2599,7 @@ export default function App() {
       if (Array.isArray(r?.pins)) setPins(r.pins)
     } catch (e) {
       setPins((prev) => (next ? prev.filter((p) => !samePath(p, cwd)) : [...prev, cwd]))
-      setError(String(e.message || e))
+      handleErr(e)
     } finally {
       pinPendingRef.current = false
       refreshPins()   // 写完后对齐服务端权威置顶集合
@@ -2131,7 +2634,7 @@ export default function App() {
       if (Array.isArray(r?.names)) setWsNames(r.names)
     } catch (e) {
       setWsNames(prev)
-      setError(String(e.message || e))
+      handleErr(e)
     }
   }
 
@@ -2144,8 +2647,11 @@ export default function App() {
     if (turnNoRef.current !== turnNo) return
     // blocks 属于当前会话视图，必须在两道守卫之后应用，否则旧会话 block 事件会污染 blocks 状态
     applyBlockEvent(ev)
-    // delta 只进队列；tool_start/done 先等队列排空，保持事件与文字顺序
-    if (ev.type !== 'delta' && (ev.type === 'tool_start' || ev.type === 'done')) await drainText()
+    // delta 只进队列；新的工具调用必须等前置文字排空，保持事件与文字顺序。
+    // done 不再等待打字机逐字排空：终态已经证明不会再有 delta，handleRunEnd
+    // 会立即 flushTypewriter。若在这里 await drainText，长回复会让「完成」状态
+    // 被人为延迟数秒（约 3 字符/16ms），表现为前端仍显示处理中。
+    if (ev.type === 'tool_start') await drainText()
     if (ev.type === 'delta') {
       lastEventAtRef.current = Date.now()
       if (replayingRunRef.current) {
@@ -2214,6 +2720,7 @@ export default function App() {
       lastEventAtRef.current = Date.now()
       const sid = turnSessionIdRef.current
       if (sid) {
+        // 压缩落地后重拉：同样只取可见上下文（默认 false），被取代行不进入列表。
         getMessages(sid).then((fresh) => {
           if (sessionEpochRef.current !== epoch || turnNoRef.current !== turnNo) return
           jumpToBottomRef.current = true   // 压缩落地：整体重建列表 → 瞬时到底
@@ -2241,7 +2748,6 @@ export default function App() {
       if (ev.type === 'subagent_start' || runningToolsRef.current > 0) setRunPhase('subagent')
     }
     setMessages((prev) => {
-      const copy = [...prev]
       if (ev.type === 'tool_start') {
         // 工具调用插在「当前正在流式的 assistant 气泡」前面。
         // 若当前 assistant 已有内容，先把它「冻结」(streaming=false) 再新建一个空 assistant 放在工具之后，
@@ -2249,9 +2755,10 @@ export default function App() {
         const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
         if (idx < 0) return prev
         const hasContent = (copy[idx].content || '').length > 0
+        const startedAt = toolStartedAt(ev.call_id)
         copy.splice(idx, 0, {
           id: `t-${ev.call_id || Date.now()}`, role: 'tool', call_id: ev.call_id,
-          tool_name: ev.tool, tool_args: JSON.stringify(ev.args), running: true,
+          tool_name: ev.tool, tool_args: JSON.stringify(ev.args), running: true, started_at: startedAt,
         })
         if (hasContent) {
           copy[idx] = { ...copy[idx], streaming: false }
@@ -2265,20 +2772,29 @@ export default function App() {
         if (ti >= 0) copy[ti] = { ...copy[ti], tool_result: ev.result, running: false, elapsed_ms: ev.elapsed_ms }
       } else if (ev.type === 'error') {
         const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
-        if (idx >= 0) copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n[错误] ${ev.message}` }
+        if (idx >= 0) copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n[${terminalNotice(ev)}]` }
       } else if (ev.type === 'cancelled') {
         const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
         if (idx >= 0) copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n[已取消]` }
       } else if (ev.type === 'done') {
-        // done 事件只是兜底收尾，文本已通过 delta 实时下发：只冻结当前 assistant 气泡
-        const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
-        if (idx >= 0) {
-          const text = ev.text && copy[idx].content !== ev.text ? ev.text : copy[idx].content
-          copy[idx] = { ...copy[idx], content: text, streaming: false }
-        }
+        // done 事件携带本轮**权威全文**（后端 run_exec 返回值）。这里只登记，不写消息：
+        // 真正落地由 handleRunEnd 的收尾统一完成（同一处写入 + 清 streaming 标记），
+        // 避免「done 命中不到指针就静默丢全文」。
+        if (typeof ev.text === 'string' && ev.text.length > 0) finalTextRef.current = ev.text
       }
       return copy
     })
+  }
+
+  // 终态事件的展示文案：把「中断」与普通「错误」区分开。
+  //
+  // 后端在 run 终态且事件日志已被回收时，会合成一条 terminal 事件（刷新/切会话/重连后
+  // 只能靠它收尾）。其中 `status === 'interrupted'` 表示任务被中断（进程重启后清理
+  // 僵尸 run），与「模型报错」是两回事——若都渲染成 [错误]，用户就无法判断
+  // 该重发还是该改配置。未知 status 保留旧行为（[错误]）以免改变既有语义。
+  function terminalNotice(ev) {
+    if (ev.status === 'interrupted') return `已中断：${ev.message || '任务已中断'}`
+    return `错误：${ev.message || '任务已结束'}`
   }
 
   // 回合收尾（终态事件后触发）：代际守卫 + 复位视图 + 以 DB 权威汇总刷新 token 面板 + 刷新侧栏
@@ -2298,15 +2814,30 @@ export default function App() {
       // 本回合仍是当前会话 → 复位视图并以后端 DB 权威汇总刷新 token 面板
       setRunPhase(null)
       setBusy(false)
+      const assistantId = turnRef.current.assistantId
       turnRef.current = { assistantId: null }
       activeRunRef.current = null
       cancelRequestedRef.current = false
       // 终态收尾会触发一次整体消息更新；必须瞬时回到底部，不能启动 smooth 动画。
       // 否则布局在最后一次渲染后变化时，平滑动画可能被打断并停在上一段位置。
       jumpToBottomRef.current = true
-      setMessages((prev) => prev.map((m) => ({
-        ...m, streaming: false, running: m.role === 'tool' ? false : m.running, mid_turn: false,
-      })))
+      // 终态收尾：把目标 assistant 气泡收敛到权威全文并清全部运行标记。
+      //
+      // 为什么集中在这一处：内容写入必须**确定性**发生，不能依赖 done 分支当时
+      // `findIndex` 是否命中指针（指针失效 → 静默丢弃全文 → 输出展示不全，F5 才恢复）。
+      // 目标下标用 `findAssistantTargetIndex`（指针命中 → 兜底末条 assistant），
+      // 内容用 `finalizeAssistantContent`（权威全文优先，缺失时回退 已渲染+队列剩余）。
+      // 注意 flushTypewriter 的 setMessages 已在本函数**之前**入队，React 会先应用它，
+      // 故此处 updater 里读到的 `content` 已含队尾文本，作为无权威全文时的兜底值。
+      const authText = finalTextRef.current
+      finalTextRef.current = null
+      setMessages((prev) => {
+        const idx = findAssistantTargetIndex(prev, assistantId)
+        const merged = idx >= 0
+          ? finalizeAssistantContent(prev[idx].content, '', authText)
+          : null
+        return applyFinalize(prev, idx, merged)
+      })
       refreshSessions()
       // 回合结束 → 队列可能已被后端自动推进（下一个任务开始 / 剩余数变化），刷新队列面板
       refreshQueue()
@@ -2318,6 +2849,7 @@ export default function App() {
       }
     } else if (isLastTurn) {
       // 回合结束但用户已切到别的会话：只刷新侧栏，不触碰新会话视图
+      finalTextRef.current = null
       refreshSessions()
     }
   }
@@ -2355,6 +2887,7 @@ export default function App() {
     turnSessionIdRef.current = current.id
     const initialAssistantId = `a-${turnId}-init`
     turnRef.current = { assistantId: initialAssistantId }
+    finalTextRef.current = null   // 新回合：清掉上一轮遗留的权威全文，避免误用
     setRunPhase('thinking')
     resetTypewriter()
     setMessages((m) => [...m,
@@ -2380,14 +2913,21 @@ export default function App() {
           refreshQueue()
           return
         } catch (e2) {
-          setError(String(e2.message || e2))
+          handleErr(e2)
         }
       } else {
-        setError(msg)
+        // 会话正忙以外的失败：可能是后端不可达（重启窗口）也可能是真错误，交给统一入口区分。
+        // 注意：失联时用户输入已从输入框清空，下面会把内容回填回去，避免白打一行字。
+        handleErr(e)
       }
       setRunPhase(null); setBusy(false)
       turnRef.current = { assistantId: null }
       setMessages((m) => m.map((x) => ({ ...x, streaming: false })))
+      if (!current.id) return
+      // 提交未成功 → 把内容交回输入框（草稿也要回填，否则切走再回来内容就没了）
+      setInput((prev) => (prev ? prev : contentWithRefs))
+      setImages(pendingImages)
+      draftsRef.current[current.id] = { input: contentWithRefs, images: pendingImages, pastes: [] }
       return
     }
     // 提交期间用户已切走会话/新建会话：任务仍然后台执行（与连接解耦），但不再订阅，
@@ -2399,23 +2939,47 @@ export default function App() {
     if (cancelRequestedRef.current) {
       cancelRun(run.id).catch(() => {})
     }
-    // 订阅事件流：EventSource 自动重连 + Last-Event-ID 断点续传
-    runSubRef.current = subscribeRun(run.id,
-      (ev) => handleRunEvent(ev, turnNo, turnId, myEpoch),
-      () => handleRunEnd(turnNo, turnId, sid, myEpoch))
+    // 订阅事件流：EventSource 自动重连 + Last-Event-ID 断点续传。
+    // since=0：本次订阅从事件日志起点重放，保证「本端从未消费过这条流」时视图完整。
+    subscribeActiveRun(run.id, turnNo, turnId, sid, myEpoch)
     // 任务已创建（后端 run 落库为 pending）→ 立即刷新侧栏，「运行中」标记同步出现，
     // 不必等到首个 SSE 事件或回合结束（这是标记「不即时」的直接成因之一）。
     refreshSessions()
   }
 
-  function handleStop() {
+  async function handleStop() {
     // 先记录意图，再发送协作式取消；覆盖 POST /api/chat 尚未返回的竞态窗口。
     cancelRequestedRef.current = true
-    const runId = activeRunRef.current
-    if (runId) {
-      cancelRun(runId).catch(() => {})
+    const sid = current.id || turnSessionIdRef.current
+    let runId = activeRunRef.current
+    // 兜底解析：`activeRunRef` 为空（openSession 恢复窗口 / 409 排队分支 / run 已被清理）
+    // 时不能静默什么都不做——那正是「点了停止没反应」的成因之一。改向后端要权威 run id。
+    if (!runId && sid) {
+      try {
+        const ar = await getActiveRun(sid)
+        const st = ar?.run?.status
+        if (ar?.run && (st === 'pending' || st === 'running')) {
+          runId = ar.run.id
+          activeRunRef.current = runId
+        }
+      } catch { /* 后端不可达：下面的分支统一提示 */ }
     }
-    setBusy(false) // 乐观复位；最终由 handleRunEnd 确认
+    if (!runId) {
+      // 后端确认没有活跃 run：本端 busy 是陈旧状态 → 立刻按终态收尾，并如实告知。
+      handleRunEnd(turnNoRef.current, Date.now(), sid, sessionEpochRef.current)
+      setError('当前没有正在运行的任务（状态已刷新）')
+      return
+    }
+    try {
+      await cancelRun(runId)
+      setError('已发送停止请求，正在终止任务…')
+    } catch (e) {
+      // 取消请求失败：不得乐观复位（否则用户以为停了、实际还在跑）。如实报错并保留停止按钮。
+      cancelRequestedRef.current = false
+      setError(`停止请求发送失败：${String(e.message || e)}`)
+      return
+    }
+    setBusy(false) // 协作式取消已送达；最终由 handleRunEnd 确认
   }
 
   /// 运行中插入消息（任务纠偏/补充）：把输入并入当前任务，不打断正在生成的一轮。
@@ -2467,7 +3031,7 @@ export default function App() {
       refreshQueue()
     } catch (e) {
       setInput(contentWithRefs)
-      setError(String(e.message || e))
+      handleErr(e)
     }
   }
 
@@ -2478,7 +3042,7 @@ export default function App() {
       await removeQueuedChat(current.id, queueId)
       refreshQueue()
     } catch (e) {
-      setError(String(e.message || e))
+      handleErr(e)
     }
   }
 
@@ -2497,6 +3061,9 @@ export default function App() {
   async function openSettings() {
     try { setSettings(await getSettings()) } catch { /* 保留已有值 */ }
     setExpandedModels({}) // 重置模型卡展开状态（回落到默认折叠）
+    // 工具开关随设置页一起加载：该分区同时依赖「策略」与「当前真实工具清单」，
+    // 后者（MCP/插件的连接状态）可能在本页期间变化，所以两个都刷新。
+    refreshToolPolicy()
     setShowSettings(true)
   }
 
@@ -2519,7 +3086,7 @@ export default function App() {
     try {
       await putSettings(settings)
       setShowSettings(false)
-    } catch (e) { setError(String(e.message || e)) }
+    } catch (e) { handleErr(e) }
   }
 
   // 侧边栏数据（Qoder 式分组：置顶 / 工作区）。
@@ -2600,6 +3167,17 @@ export default function App() {
   const phaseActive = busy && turnSessionIdRef.current === currentIdRef.current ? runPhase : null
   const activeEmpty = !!(turnRef.current.assistantId &&
     !(messages.find((m) => m.id === turnRef.current.assistantId)?.content || '').trim())
+
+  // 历史消息装饰结果缓存。
+  //
+  // 为什么必须缓存：`decorateMessages` 返回**新数组**（这是 memo 正确性所需），
+  // 若不缓存，每次 `App` 重渲染（打字机每 16ms 一次 `setMessages`、每次键入 `setInput`、
+  // 每秒的 `setRunPhase`…）都会重建整个数组 + 逐条重跑 `parseJson(tool_args/tool_result)`，
+  // 对实测 4527 条消息的会话就是每帧数千次无谓解析。
+  //
+  // 依赖 `messages`（而非 `messages.length`）：`setMessages` 在真正变更时会换数组引用，
+  // 未变更时保持原引用，因此缓存既不会漏更新，也不会在无关 state 变化时失效。
+  const decorated = useMemo(() => decorateMessages(messages), [messages])
 
   return (
     <div className="layout">
@@ -2802,7 +3380,8 @@ export default function App() {
                     if (m.role === 'user' && isInjectedUserMessage(m)) { end++; continue }
                     break
                   }
-                  const history = messages.slice(0, end)
+                  // 直接用 `decorated`（= decorateMessages(messages) 的缓存结果）切片，
+                  // 不再重新跑一次 decorateMessages，去掉每次重渲染的重复解析。
                   // 本轮中途插入的消息：按 insertAnchor（插入时刻已产生的 block 数）钉在对应
                   // block 之后渲染 —— 这样它像普通历史消息一样落位在对话流里，本轮其后新产生的
                   // block 接在它下面，不再一直挂在底部。anchor 缺失（旧记录/恢复重放）回退到末尾。
@@ -2815,7 +3394,7 @@ export default function App() {
                   const midsTail = mids.filter((m) => !anchorValid(m))
                   const renderMid = (m) => <MessageView key={m.id} msg={m} />
                   return <>
-                    {decorateMessages(history).map((m) => <MessageView key={m.id} msg={m} />)}
+                    {decorated.slice(0, end).map((m) => <MessageView key={m.id} msg={m} />)}
                     {midsAfter(0).map(renderMid)}
                     {blocks.map((block, i) => (
                       <React.Fragment key={block.id}>
@@ -2826,7 +3405,7 @@ export default function App() {
                     {/* 无法定位锚点的插入消息：兜底排在实时 blocks 之后 */}
                     {midsTail.map(renderMid)}
                   </>
-                })() : decorateMessages(messages).map((m) => (
+                })() : decorated.map((m) => (
                   <MessageView key={m.id} msg={m} />
                 ))}
                 {messages.length === 0 && blocks.length === 0 && <div className="empty">开始你的第一个任务 →</div>}
@@ -3060,7 +3639,7 @@ export default function App() {
               <button className="btn primary full" onClick={openDirPicker}>📂 打开已有工作区…</button>
               <button className="btn full" onClick={handleNewWorkspace}>
                 ✨ 新建工作区
-                <div className="sub">~/.coder/workspace/{fmtLocalDate(new Date())}</div>
+                <div className="sub">~/.coder/workspace/{fmtLocalDate(new Date())}/{fmtLocalTime(new Date())}</div>
               </button>
             </div>
             <div className="modal-actions">
@@ -3187,6 +3766,12 @@ export default function App() {
                   <span className="sni-ico">🧩</span>
                   <span className="sni-label">插件</span>
                   <span className="badge">{pluginServers.length}</span>
+                </button>
+                <button className={`settings-nav-item ${settingsTab === 'tools' ? 'active' : ''}`}
+                  onClick={() => { setSettingsTab('tools'); refreshToolPolicy() }}>
+                  <span className="sni-ico">🛠</span>
+                  <span className="sni-label">工具</span>
+                  <span className="badge">{toolPolicy?.disabled_builtin?.length || 0}</span>
                 </button>
                 <button className={`settings-nav-item ${settingsTab === 'general' ? 'active' : ''}`}
                   onClick={() => setSettingsTab('general')}>
@@ -3321,20 +3906,159 @@ export default function App() {
             </div>
             </>}
 
+            {/* ---- 工具分区：项目级工具开关（.coder/tools.json） ---- */}
+            {settingsTab === 'tools' && (
+              <div className="settings-form">
+                <div className="settings-panel-head">
+                  <span>项目级工具开关</span>
+                  <span className="spacer" />
+                  <button className="btn small" disabled={toolPolicyBusy}
+                    onClick={reloadToolPolicyNow} title="重新读取配置文件（手改后不必等 5 秒）">重载</button>
+                </div>
+
+                {toolPolicyErr && (
+                  <p className="hint tool-policy-err">⚠ {toolPolicyErr}</p>
+                )}
+
+                {!toolPolicy ? (
+                  <p className="hint">加载中…</p>
+                ) : (<>
+                  <p className="hint">
+                    配置位于 <code>{toolPolicy.path}</code>
+                    {toolPolicy.exists ? '' : '（文件尚不存在 = 不做任何限制，改动后自动创建）'}。
+                    本配置<strong>只作用于当前工作区</strong>，改动立即生效、无需重启。
+                  </p>
+
+                  <div className="tool-policy-head">
+                    <label className="chk" title="关闭后本次配置整体失效，等同于不做任何限制">
+                      <input type="checkbox" checked={!!toolPolicy.enabled} disabled={toolPolicyBusy}
+                        onChange={(e) => patchToolPolicy({ enabled: e.target.checked }, '切换总开关失败')} />
+                      启用工具开关
+                    </label>
+                    <label className="tool-policy-mode">
+                      模式
+                      <select value={toolPolicy.mode} disabled={toolPolicyBusy}
+                        onChange={(e) => switchToolPolicyMode(e.target.value)}>
+                        <option value="blacklist">黑名单（勾选的被禁用）</option>
+                        <option value="whitelist">白名单（只有勾选的可用）</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {!toolPolicy.enabled && (
+                    <p className="hint">总开关已关闭：当前所有工具均可用，下面的勾选不生效。</p>
+                  )}
+
+                  <CollapsibleSection title="内置工具" count={toolPolicy.builtin.length} defaultOpen>
+                    <div className="tool-policy-list">
+                      {toolPolicy.builtin.map((t) => (
+                        <label key={t.name} className={`tool-policy-row ${t.allowed ? '' : 'off'}`}>
+                          <input type="checkbox" checked={!!t.checked} disabled={toolPolicyBusy || !toolPolicy.enabled}
+                            onChange={(e) => toggleBuiltin(t.name, e.target.checked)} />
+                          <code>{t.name}</code>
+                          <span className={`tool-policy-flag ${t.allowed ? 'ok' : 'bad'}`}>
+                            {t.allowed ? '可用' : '已禁用'}
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </CollapsibleSection>
+
+                  <CollapsibleSection title="MCP 工具" count={toolPolicy.mcp_servers.length}>
+                    {toolPolicy.mcp_servers.length === 0 && (
+                      <p className="hint">未配置 MCP server。</p>
+                    )}
+                    {toolPolicy.mcp_servers.map((s) => (
+                      <div key={s.name} className="tool-policy-group">
+                        <label className={`tool-policy-row ${s.allowed ? '' : 'off'}`}>
+                          <input type="checkbox" checked={!!s.checked} disabled={toolPolicyBusy || !toolPolicy.enabled}
+                            onChange={(e) => toggleMcpServer(s.name, e.target.checked)} />
+                          <code>{s.name}</code>
+                          <span className="tool-policy-flag">{s.status || '未连接'}</span>
+                          <span className={`tool-policy-flag ${s.allowed ? 'ok' : 'bad'}`}>
+                            {s.allowed ? '可用' : '已禁用'}
+                          </span>
+                        </label>
+                        {toolPolicy.mcp_tools.filter((t) => t.name.startsWith(`mcp__${s.name}__`)).map((t) => (
+                          <label key={t.name} className={`tool-policy-row nested ${t.allowed ? '' : 'off'}`}>
+                            <input type="checkbox" checked={!!(s.checked && t.allowed)} disabled
+                              title="由上层 server 开关与工具级开关取与决定" readOnly />
+                            <code>{t.name}</code>
+                          </label>
+                        ))}
+                      </div>
+                    ))}
+                    <p className="hint">server 级与工具级开关<strong>取与</strong>：任一层被禁用，该工具即不可用。禁用 server 不会断开连接，需彻底停掉请到「MCP 服务器」分区操作。</p>
+                  </CollapsibleSection>
+
+                  <CollapsibleSection title="插件工具" count={toolPolicy.plugin_tools.length}>
+                    {toolPolicy.plugin_tools.length === 0 ? (
+                      <p className="hint">未配置插件工具。</p>
+                    ) : (
+                      <div className="tool-policy-list">
+                        {toolPolicy.plugin_tools.map((t) => (
+                          <label key={t.name} className={`tool-policy-row ${t.allowed ? '' : 'off'}`}>
+                            <input type="checkbox" checked={!!t.allowed} disabled={toolPolicyBusy || !toolPolicy.enabled}
+                              onChange={(e) => togglePluginTool(t.name, e.target.checked)} />
+                            <code>{t.name}</code>
+                            <span className={`tool-policy-flag ${t.allowed ? 'ok' : 'bad'}`}>
+                              {t.allowed ? '可用' : '已禁用'}
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                  </CollapsibleSection>
+
+                  <p className="hint tool-policy-note">
+                    这是<strong>行为护栏，不是权限沙箱</strong>：它只阻止模型按名调用被禁工具。
+                    命令行工具未禁用时仍可执行任意命令；插件与 MCP server 自身的能力也不受本配置约束。
+                  </p>
+
+                  {toolPolicy.mode === 'blacklist' && (
+                    <p className="hint tool-policy-warn">
+                      ⚠ 黑名单模式<strong>无法阻止能力替代</strong>：命令执行是五件套
+                      （<code>run_command</code> / <code>run_background</code> / <code>wait_task</code> /
+                      <code>get_task_output</code> / <code>kill_task</code>），只禁其中一个，
+                      模型会改用其余几个达成同样效果（已实测：禁用 <code>run_command</code> 后模型改用
+                      <code>run_background</code> 执行了同一条命令）。若要真正关掉命令执行，
+                      请切到<strong>白名单</strong>模式并只勾选文件类工具。
+                    </p>
+                  )}
+                  {toolPolicy.mode === 'whitelist' && (
+                    <p className="hint tool-policy-warn">
+                      ✓ 白名单模式已实测可有效阻止能力替代：模型找不到任何可执行路径，
+                      会如实报告能力缺失（但<strong>不能阻止它读取被禁工具之外的文件</strong>
+                      ——文件工具本身仍在授权范围内）。
+                    </p>
+                  )}
+                </>)}
+              </div>
+            )}
+
             {/* ---- 通用分区 ---- */}
             {settingsTab === 'general' && (
               <div className="settings-form">
                 <div className="settings-panel-head"><span>通用</span></div>
-                <label>Agent 最大迭代次数（一轮 LLM 调用 + 工具执行计一次，留空/0 = 默认 200）</label>
+                <label>Agent 最大迭代次数（一轮 LLM 调用 + 工具执行计一次）</label>
                 <input type="number" min="0" step="1" value={settings.max_iterations ?? ''}
                   placeholder="默认 200"
-                  onChange={(e) => setSettings({ ...settings, max_iterations: Number(e.target.value) || 0 })} />
+                  onChange={(e) => {
+                    // 空串必须与 0 区分：空 = 未设置（回落默认 200），0 = 不限制。
+                    // `Number('') || 0` 会把「清空输入框」变成「不限制」，与文案相反。
+                    const v = e.target.value.trim()
+                    setSettings({ ...settings, max_iterations: v === '' ? null : Math.max(0, Math.floor(Number(v) || 0)) })
+                  }} />
+                <p className="hint">
+                  留空 = 默认 200；填 <code>0</code> = <b>不限制</b>（由模型自行结束）；
+                  填 N = 最多 N 轮。达到上限时会给出明确的终止原因与建议。
+                </p>
 
                 <label>技能目录（Skills）</label>
                 <input value={settings.skills_dir || ''} placeholder="%APPDATA%\coder\skills"
                   onChange={(e) => setSettings({ ...settings, skills_dir: e.target.value })} />
 
-                {/* 局域网访问：绑定 0.0.0.0 供同网段手机/平板访问，重启生效 */}
+                {/* 局域网访问：绑定 0.0.0.0 供同网段手机/平板访问，保存后立即生效 */}
                 <div className="lan-card">
                   <label className="chk lan-toggle">
                     <input type="checkbox" checked={!!settings.lan_enabled}
@@ -3349,7 +4073,7 @@ export default function App() {
                   ) : (
                     <p className="hint lan-url">开启并重启后，这里会列出设备可访问的地址（如 <code>http://192.168.1.5:7610</code>）</p>
                   )}
-                  <p className="hint lan-warn">保存后需<strong>重启 coder</strong> 生效。开启时会自动放行防火墙入站（需管理员权限运行 coder，否则请在系统防火墙手动放行该端口）；手机需与电脑在同一局域网。</p>
+                  <p className="hint lan-warn">保存后<strong>立即生效</strong>（无需重启，最迟 2 秒内完成切换）。开启时会自动放行防火墙入站（需管理员权限运行 coder，否则请在系统防火墙手动放行该端口）；手机需与电脑在同一局域网。</p>
                 </div>
               </div>
             )}

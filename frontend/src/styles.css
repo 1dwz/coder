@@ -881,8 +881,21 @@ button.pk-foot:hover { color: var(--accent); }
 .subagent-task-chevron { color: #9ca1bb; font-size: 15px; flex: none; }
 .subagent-task-body { padding: 15px 14px 13px; color: #c9cce1; font-size: 12.5px; line-height: 1.75; }
 .subagent-task-copy { white-space: pre-wrap; overflow-wrap: anywhere; }
-.subagent-task-meta { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 8px; color: var(--text-faint); font-size: 11px; }
+.subagent-task-meta { display: flex; gap: 12px; flex-wrap: wrap; color: var(--text-faint); font-size: 11px; }
 .subagent-task-meta code { color: #b8c8ff; }
+/* 「未指定 agent」标注：模型漏传参数时必须一眼可见（不得与「明确选了 general」混淆） */
+.subagent-task-agent.missing { color: #d8a657; }
+.subagent-task-agent.missing code { color: #d8a657; }
+.subagent-task-slug code { color: #8e93aa; }
+/* 参数问题提示条：列出被忽略的字段/类型不符/未知字段 */
+.subagent-task-warn {
+  display: flex; gap: 7px; align-items: flex-start; margin-top: 8px; padding: 6px 9px;
+  border-left: 2px solid #d8a657; background: rgba(216, 166, 87, .1);
+  border-radius: 3px; color: #d8a657; font-size: 11px; line-height: 1.6;
+}
+.subagent-task-warn .stw-ico { flex: none; }
+.subagent-task-warn .stw-items { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.subagent-task-warn .stw-item { overflow-wrap: anywhere; }
 .subagent-task-status { margin-top: 13px; color: #777b94; font-size: 12px; font-weight: 600; }
 .subagent-task-status.running { display: flex; align-items: center; gap: 7px; color: #777b94; }
 .subagent-task-summary { margin-top: 13px; padding-top: 9px; border-top: 1px solid #3d4058; color: #8e93aa; font-size: 11.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 130px; overflow: auto; }
@@ -998,6 +1011,58 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .lan-warn { margin-top: 8px !important; color: var(--text-faint); line-height: 1.6; }
 .lan-warn strong { color: var(--err); }
+
+/* 项目级工具开关（工具分区） */
+.tool-policy-err {
+  margin: 0 0 12px !important; padding: 8px 11px; border-radius: 9px; color: #ffd7d7 !important;
+  background: rgba(255, 107, 107, .12); border: 1px solid rgba(255, 107, 107, .35);
+}
+.tool-policy-head {
+  display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+  margin: 12px 0 4px; padding: 10px 12px; border: 1px solid var(--border);
+  border-radius: 11px; background: var(--panel-2);
+}
+.tool-policy-head .chk { margin: 0 !important; cursor: pointer; }
+.tool-policy-head .chk input { width: auto; accent-color: var(--accent); margin-right: 6px; }
+.tool-policy-mode { display: flex !important; align-items: center; gap: 8px; margin: 0 !important; cursor: pointer; }
+.tool-policy-mode select {
+  width: auto; background: var(--panel-3); color: var(--text); border: 1px solid var(--border);
+  border-radius: 8px; padding: 5px 8px; font: inherit; font-size: 12px; outline: none; cursor: pointer;
+}
+.tool-policy-list { display: flex; flex-direction: column; gap: 3px; }
+.tool-policy-group { display: flex; flex-direction: column; gap: 3px; margin-bottom: 6px; }
+.tool-policy-row {
+  display: flex !important; align-items: center; gap: 9px; margin: 0 !important;
+  padding: 5px 8px; border-radius: 8px; cursor: pointer; font-size: 12px;
+}
+.tool-policy-row:hover { background: var(--panel-3); }
+.tool-policy-row.nested { padding-left: 26px; }
+.tool-policy-row input { width: auto !important; margin: 0 !important; accent-color: var(--accent); flex: none; }
+.tool-policy-row code {
+  flex: 1; font: 12px/1.6 Consolas, "Cascadia Mono", monospace;
+  color: var(--text-dim); word-break: break-all;
+}
+/* 被禁用的行整行压暗：禁用状态必须一眼可辨（否则用户在长列表里找不到原因） */
+.tool-policy-row.off code { color: var(--text-faint); text-decoration: line-through; }
+.tool-policy-flag {
+  flex: none; font-size: 11px; padding: 1px 7px; border-radius: 20px;
+  background: var(--panel-3); color: var(--text-faint);
+}
+.tool-policy-flag.ok { background: rgba(74, 222, 128, .14); color: #9ae6b4; }
+.tool-policy-flag.bad { background: rgba(255, 107, 107, .14); color: #ffb4b4; }
+.tool-policy-note { margin-top: 14px !important; line-height: 1.6; }
+/* 模式差异警示：黑名单无法阻止「能力替代」这一反直觉事实必须显著可见 */
+.tool-policy-warn {
+  margin-top: 8px !important; padding: 8px 11px; border-radius: 9px; line-height: 1.65;
+  background: rgba(255, 200, 87, .1); border: 1px solid rgba(255, 200, 87, .32);
+  color: #ffe0a3 !important;
+}
+.tool-policy-warn strong { color: #fff; }
+.tool-policy-warn code {
+  padding: 0 4px; border-radius: 4px; background: rgba(0, 0, 0, .25);
+  font: 11px/1.6 Consolas, "Cascadia Mono", monospace;
+}
+
 .settings-foot {
   display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px;
   border-top: 1px solid var(--border); background: var(--panel-2); flex: none;

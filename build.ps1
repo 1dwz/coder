@@ -32,6 +32,8 @@ if (-not $SkipFrontend) {
             npm install --no-fund --no-audit
             if ($LASTEXITCODE -ne 0) { Write-Error 'npm install 失败' }
         }
+        npm test
+        if ($LASTEXITCODE -ne 0) { Write-Error 'npm test 失败（前端单元测试未通过，已中止构建）' }
         npm run build
         if ($LASTEXITCODE -ne 0) { Write-Error 'npm run build 失败' }
     } finally {

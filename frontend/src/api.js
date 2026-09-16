@@ -18,11 +18,22 @@ export async function api(path, opts) {
 }
 
 export const getSessions = () => api('/api/sessions')
+/// 拉取会话消息。
+///
+/// `includeSuperseded` **默认 false**（只看可见上下文）：压缩采用**替换语义**，
+/// 被取代的行只是标上 `superseded_by`，并未删除。实测单会话 4527 条中 4003 条是被取代行，
+/// 全量拉回是 10 MB / 4531 行，而 UI 一条都不渲染——却要花几百毫秒下载 + 在 JS 里驻留。
+/// 后端过滤已实测有效（`include_superseded=false`：40ms / 1.06MB / 528 行，
+/// 对比 `=true`：467ms / 10.04MB / 4531 行）。
+///
+/// 需要完整历史（审计/排查）时显式传 `{ includeSuperseded: true }`。
+///
+/// ⚠️ 不要用「不传参数」当作 false：后端 `include_superseded` 的默认值是 **true**，
+/// 二者等价于全量拉取。本函数因此显式写出 `true`/`false` 两端。
 export const getMessages = (id, options = {}) => {
   const params = new URLSearchParams()
-  if (options.includeSuperseded) params.set('include_superseded', 'true')
-  const query = params.toString()
-  return api(`/api/sessions/${id}/messages${query ? `?${query}` : ''}`)
+  params.set('include_superseded', options.includeSuperseded ? 'true' : 'false')
+  return api(`/api/sessions/${id}/messages?${params.toString()}`)
 }
 export const createSession = (cwd) => api('/api/session', { method: 'POST', body: JSON.stringify({ cwd }) })
 export const deleteSession = (id) => api(`/api/sessions/${id}`, { method: 'DELETE' })
@@ -84,6 +95,17 @@ export const pluginUpsert = (cfg) =>
 export const pluginDelete = (name) =>
   api(`/api/plugins/servers/${encodeURIComponent(name)}`, { method: 'DELETE' })
 
+// 项目级工具开关（设置页 工具 分区）
+// 配置位于 <工作区>/.coder/tools.json，**只有项目级一层**（不做全局兜底）。
+// 文件不存在 = 不做任何限制，这是默认状态。
+export const getToolPolicy = () => api('/api/tools/policy')
+// 部分更新：只传要改的字段，其余保持。字段与配置文件一一对应。
+export const putToolPolicy = (patch) =>
+  api('/api/tools/policy', { method: 'PUT', body: JSON.stringify(patch) })
+// 手改文件后强制立即重载（不必等 5 秒轮询）
+export const reloadToolPolicy = () =>
+  api('/api/tools/reload', { method: 'POST', body: '{}' })
+
 /**
  * 任务模型（前后端彻底分离）：
  * - POST /api/chat 只「提交」——立即返回 run（后端后台执行，与连接无关）
@@ -97,6 +119,18 @@ export const startChat = (sessionId, content, images) =>
   })
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
+/**
+ * 任务轻量状态（**不建流**）：`{ id, status, phase, seq, terminal, error }`。
+ *
+ * 为什么不用 SSE 拿这个信息：浏览器对后台标签页会节流定时器并掐断/限制 EventSource
+ * 及其自动重连，所以「界面已过期」这件事本身无法从事件流里察觉。这是一条普通短请求，
+ * 由前台心跳与「回到前台」探测主动调用，用来判断事件流是否还跟得上。
+ *
+ * `seq` 即 `/api/runs/:id/events?since=` 的游标（同源 `run_events.id`）：
+ * 据此可无缝重订阅，既不丢事件也不重复建流。
+ */
+export const getRunStatus = (runId) =>
+  api(`/api/runs/${encodeURIComponent(runId)}/status`)
 
 /**
  * 运行中插入消息（任务纠偏/信息补充）。
@@ -134,21 +168,43 @@ export const removeQueuedChat = (sessionId, queueId) =>
  * - EventSource 断线自动重连 + Last-Event-ID 断点续传（网络抖动/睡眠免费恢复）；
  * - 收到终态事件（done/error/cancelled）后调用方主动 close，避免无谓重连。
  *
+ * 浏览器限制（**这是「切后台再回来就卡住」的根因**）：后台标签页的 EventSource
+ * 会被节流甚至掐断，自动重连同样受节流约束，因此事件流「静默失效」时前端无法自行察觉。
+ * 两点让调用方重新掌握主动权：
+ * - `since`：首次连接的重放起点。重订阅/从后台回来时传 **0**——浏览器可能已丢掉
+ *   `last-event-id`，从 0 重放才能让界面完整重建；传别的值会被服务端补发终态摘要，
+ *   前端会误判「任务已结束」。断线自动重连不受影响（仍走 Last-Event-ID）。
+ * - `onClose(reason)`：只在订阅**因自身原因关闭**时回调，reason ∈
+ *   `terminal`（收到终态事件，正常收尾）/ `source-closed`（EventSource 进入 CLOSED，
+ *   无法自动恢复）。调用方据此把「流已不可信」暴露出来，进而用 `getRunStatus` 复核。
+ *
  * @param {string} runId 任务 id
  * @param {(ev: object) => void} onEvent 事件回调（type: delta/tool_start/tool_result/subagent_* 、usage/error/done/cancelled）
  * @param {() => void} [onEnd] 终态收尾（复位 busy/刷新侧栏）
+ * @param {{since?: number, onClose?: (reason: string) => void}} [options]
  * @returns {EventSource} 调用方负责 close 的订阅句柄
  */
 export function subscribeRun(runId, onEvent, onEnd, options = {}) {
   const since = Number.isFinite(options.since) ? options.since : 0
-  const es = new EventSource(`/api/runs/${runId}/events?since=${since}`)
+  // 首次连接的重放起点：调用方已知「我的 last-event-id 已被浏览器丢掉」时（重订阅、
+  // 从后台回来重建流），从最初开始重放整个事件日志，保证界面能完整重建；
+  // 否则服务端会补发一条终态摘要，前端会据此误判「任务已结束」。
+  const replayFrom = Number.isFinite(options.since) ? options.since : 0
+  const es = new EventSource(`/api/runs/${runId}/events?since=${replayFrom}`)
   let ended = false
+  const closeOnce = (reason) => {
+    if (ended) return
+    ended = true
+    options.onClose?.(reason)
+  }
   // 事件必须按到达顺序串行处理（打字机队列排空等语义依赖顺序），用 promise 链模拟背压
   let chain = Promise.resolve()
   es.onmessage = (ev) => {
     let event
     try { event = JSON.parse(ev.data) } catch { return }
-    const terminal = event.type === 'done' || event.type === 'error' || event.type === 'cancelled'
+    // `error` 既可能是中途提示（例如 max_tokens 后仍会继续收尾），只有明确
+    // terminal=true 的错误才表示任务终态；否则过早 close 会丢掉后续 done 事件。
+    const terminal = event.type === 'done' || event.type === 'cancelled' || event.terminal === true
     // 即使渲染回调因单条异常事件抛错，终态也必须复位 busy；否则输入框会永久显示
     // 「Agent 执行中」并保留停止按钮。把 onEnd 接到同一条 promise 链的 catch 之后，
     // 同时确保它最多执行一次。
@@ -158,7 +214,7 @@ export function subscribeRun(runId, onEvent, onEnd, options = {}) {
         console.error('[coder] run event handling failed', error)
       })
     if (terminal) {
-      ended = true
+      closeOnce('terminal')
       es.close()
       if (onEnd) {
         chain = chain.then(() => {
@@ -172,10 +228,11 @@ export function subscribeRun(runId, onEvent, onEnd, options = {}) {
     }
   }
   es.onerror = () => {
-    // 服务端已收尾（重放完且任务终态）：EventSource 进入 CLOSED，通知收尾防卡。
-    // 终态事件路径已排队 onEnd；这里仅处理没有收到终态事件的异常收尾。
+    // 显式 close 后 readyState 为 CLOSED；网络抖动时 EventSource 会保持 CONNECTING
+    // 并自动重连，不能在这里误收尾。服务端对「终态且事件已回收」会发送 terminal 事件，
+    // 因此 CLOSED 仅作为没有任何可重放终态事件时的最后兜底。
     if (es.readyState === EventSource.CLOSED && !ended) {
-      ended = true
+      closeOnce('source-closed')
       if (onEnd) {
         const finish = onEnd
         onEnd = null
