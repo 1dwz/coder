@@ -36,6 +36,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/sessions/:id/messages", get(list_messages))
         .route("/api/sessions/:id/tokens", get(session_tokens))
         .route("/api/sessions/:id/active-run", get(session_active_run))
+        .route("/api/sessions/:id/goal", post(goal_command))
         .route("/api/chat", post(chat))
         .route("/api/runs/:id/events", get(run_events))
         .route("/api/runs/:id/status", get(run_status))
@@ -178,7 +179,7 @@ async fn set_session_model(
 ) -> Response {
     if state.db.get_session(&id).ok().flatten().is_none() {
         return (
-            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "会话不存在"})),
         )
             .into_response();
@@ -279,8 +280,11 @@ async fn delete_session(
     match state.db.delete_session(&id) {
         Ok(_) => {
             // 置顶按工作区（cwd）保存，不随会话删除而变——无需清理。
-            // 同步剔除会话级模型选择残留
-            let _ = crate::session_models::remove(&state.db, &id);
+            // 同步剔除会话级模型选择残留。失败只告警：主删除已成功，残留行
+            // 只是脏数据，不该把整个删除请求判为失败。
+            if let Err(e) = crate::session_models::remove(&state.db, &id) {
+                tracing::warn!(session = %id, "会话已删除，但会话级模型残留剔除失败: {e:#}");
+            }
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => server_err(e),
@@ -398,6 +402,68 @@ async fn session_tokens(
 }
 
 #[derive(Deserialize)]
+struct GoalReq {
+    command: String,
+}
+
+async fn goal_command(
+    State(state): State<SharedState>,
+    AxumPath(session_id): AxumPath<String>,
+    Json(req): Json<GoalReq>,
+) -> Response {
+    if state.db.get_session(&session_id).ok().flatten().is_none() {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"会话不存在"}))).into_response();
+    }
+    let command = req.command.trim();
+    let current = crate::goal::load(&state.db, &session_id);
+    let lower = command.to_ascii_lowercase();
+    if lower == "status" || lower == "help" || command.is_empty() {
+        return Json(serde_json::json!({"ok":true,"goal":current,"action":"status"})).into_response();
+    }
+    if lower == "clear" {
+        return match crate::goal::clear(&state.db, &session_id) {
+            Ok(()) => Json(serde_json::json!({"ok":true,"goal":null,"action":"clear"})).into_response(),
+            Err(e) => server_err(e),
+        };
+    }
+    if lower == "pause" {
+        if let Some(mut goal) = current {
+            goal.status = crate::goal::Status::Paused;
+            return match crate::goal::save(&state.db, &session_id, &goal) {
+                Ok(()) => Json(serde_json::json!({"ok":true,"goal":goal,"action":"pause"})).into_response(),
+                Err(e) => server_err(e),
+            };
+        }
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"当前没有 goal"}))).into_response();
+    }
+    if lower == "resume" || lower == "goal-resume" {
+        let Some(mut goal) = current else { return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"当前没有 goal"}))).into_response(); };
+        if matches!(goal.status, crate::goal::Status::Complete) { return Json(serde_json::json!({"ok":true,"goal":goal,"action":"resume"})).into_response(); }
+        goal.status = crate::goal::Status::Active;
+        goal.blocked_streak = 0;
+        // 恢复状态落库失败必须上报：旧写法 `let _ =` 静默吞掉失败，用户以为已恢复，
+        // 实际 goal 状态仍停在 paused，下轮 continue_prompt 会再次暂停。
+        if let Err(e) = crate::goal::save(&state.db, &session_id, &goal) {
+            return server_err(e);
+        }
+        let Some(prompt) = crate::goal::continue_prompt(&state.db, &session_id) else { return Json(serde_json::json!({"ok":true,"goal":crate::goal::load(&state.db,&session_id),"action":"resume"})).into_response(); };
+        match state.runs.create_with_mode(&session_id, &prompt, None, None) {
+            Ok(run) => { agent::spawn_run(state.clone(), run.id.clone(), true); Json(serde_json::json!({"ok":true,"goal":crate::goal::load(&state.db,&session_id),"run":run,"action":"resume"})).into_response() }
+            Err(e) => (StatusCode::CONFLICT, Json(serde_json::json!({"error":e.to_string()}))).into_response(),
+        }
+    } else {
+        let created = crate::goal::create(&state.db, &session_id, command, 100);
+        if created.get("ok") != Some(&serde_json::Value::Bool(true)) { return (StatusCode::CONFLICT, Json(created)).into_response(); }
+        let Some(goal) = crate::goal::load(&state.db, &session_id) else { return server_err(anyhow::anyhow!("goal 保存后无法读取")); };
+        let prompt = crate::goal::initial_prompt(&goal);
+        match state.runs.create_with_mode(&session_id, &prompt, None, None) {
+            Ok(run) => { agent::spawn_run(state.clone(), run.id.clone(), true); Json(serde_json::json!({"ok":true,"goal":goal,"run":run,"action":"create"})).into_response() }
+            Err(e) => (StatusCode::CONFLICT, Json(serde_json::json!({"error":e.to_string()}))).into_response(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct ChatReq {
     session_id: String,
     content: String,
@@ -476,7 +542,7 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
     };
     let Some(_session) = state.db.get_session(&req.session_id).ok().flatten() else {
         return (
-            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "会话不存在"})),
         )
             .into_response();
@@ -590,7 +656,7 @@ async fn queue_run(
     };
     if state.db.get_session(&id).ok().flatten().is_none() {
         return (
-            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "会话不存在"})),
         )
             .into_response();
@@ -1169,7 +1235,7 @@ async fn list_agents(
             Ok(Some(s)) => s.cwd,
             _ => {
                 return (
-                    StatusCode::BAD_REQUEST,
+                    StatusCode::NOT_FOUND,
                     Json(serde_json::json!({"error": "会话不存在"})),
                 )
                     .into_response()
@@ -1272,6 +1338,7 @@ async fn list_tools(State(state): State<SharedState>) -> Response {
         crate::skills::tool_def_def(),
         crate::subagent::tool_def_def(),
         crate::agent::mcp_reconnect_tool_def_def(),
+        crate::plan::tool_def_def(),
     ] {
         if builtin
             .iter()
@@ -1313,7 +1380,7 @@ async fn get_tool_policy(State(state): State<SharedState>) -> Response {
     let policy = state.tool_policy.policy();
     let builtin_names: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names()
         .into_iter()
-        .chain(["use_skill", "spawn_subagent", "mcp_reconnect"].map(String::from))
+        .chain(["use_skill", "spawn_subagent", "mcp_reconnect", "update_plan", "CreateGoal", "GetGoal", "UpdateGoal"].map(String::from))
         .collect();
     let builtin: Vec<serde_json::Value> = builtin_names
         .iter()
@@ -1712,7 +1779,7 @@ async fn list_files(
 ) -> Response {
     let Some(session) = state.db.get_session(&q.session_id).ok().flatten() else {
         return (
-            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "会话不存在"})),
         )
             .into_response();
@@ -1753,7 +1820,7 @@ async fn list_rules(
             Ok(Some(s)) => s.cwd,
             _ => {
                 return (
-                    StatusCode::BAD_REQUEST,
+                    StatusCode::NOT_FOUND,
                     Json(serde_json::json!({"error": "会话不存在"})),
                 )
                     .into_response()

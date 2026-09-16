@@ -510,11 +510,6 @@ impl McpManager {
             .collect()
     }
 
-    /// 已连接 server 的工具名列表（mock 模式 / 系统提示词工具清单用）。
-    pub async fn tool_names(&self) -> Vec<String> {
-        self.tool_defs().await.into_iter().map(|t| t.name).collect()
-    }
-
     /// 按工具全名（`mcp__<server>__<tool>`）调用外部 MCP 工具。
     ///
     /// 返回 `None` 表示**这个全名不归任何已配置的 MCP server 管**，调用方应回落内置工具分发。
@@ -966,10 +961,11 @@ async fn connect_server(
         }
     };
 
-    // 2. 拉取工具列表（翻页）
-    let tools = running
-        .list_all_tools()
+    // 2. 拉取工具列表（翻页）。必须与握手同口径加超时：server 响应握手但 tools/list
+    // 挂起时，无超时会让 connect_many 永久阻塞，进而卡住每轮任务开始的 ensure_all_connected。
+    let tools = tokio::time::timeout(cfg.connect_timeout(), running.list_all_tools())
         .await
+        .map_err(|_| format!("list_all_tools 超时（>{}s）", cfg.connect_timeout().as_secs()))?
         .map_err(|e| format!("list_all_tools 失败: {e}"))?;
 
     let defs: Vec<common::ToolDef> = tools

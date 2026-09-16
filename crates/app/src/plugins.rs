@@ -548,11 +548,6 @@ impl PluginManager {
             .collect()
     }
 
-    /// 已连接插件的工具名列表（mock 模式展示用）。
-    pub async fn tool_names(&self) -> Vec<String> {
-        self.tool_defs().await.into_iter().map(|t| t.name).collect()
-    }
-
     /// 全部已连接插件的 **manifest 指令片段**（`(插件名, 指令)`；指令为空者跳过）。
     /// 供 system prompt 的「工具插件」段使用。
     pub async fn instruction_snippets(&self) -> Vec<(String, String)> {
@@ -920,6 +915,11 @@ fn build_invoke_body(
             .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone()))),
     );
     for (key, value) in &cfg.vars {
+        // 变量覆盖模型传入的同名业务参数时必须告警：这是有意为之的「配置优先」语义，
+        // 但静默覆盖会让排障者无从发现「模型的参数为什么没生效」。
+        if body.contains_key(key) {
+            tracing::warn!(plugin = %cfg.name, var = %key, "插件变量覆盖了模型传入的同名业务参数（配置优先）");
+        }
         body.insert(key.clone(), serde_json::Value::String(value.clone()));
     }
     body.insert(
