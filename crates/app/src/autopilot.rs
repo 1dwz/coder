@@ -502,7 +502,9 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
         Ok(s) => {
             task.session_id = Some(s.id);
             task.updated_at = now();
-            let _ = db_save_task(&state.db, &task);
+            if let Err(e) = db_save_task(&state.db, &task) {
+                tracing::error!("任务 {} 会话关联落库失败: {e:#}", task.id);
+            }
         }
         Err(e) => {
             return finalize_task(
@@ -543,7 +545,9 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
 
         task.attempts = attempt;
         task.updated_at = now();
-        let _ = db_save_task(&state.db, &task);
+        if let Err(e) = db_save_task(&state.db, &task) {
+            tracing::error!("任务 {} 尝试次数落库失败: {e:#}", task.id);
+        }
         tracing::info!(
             "任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（会话 {session_id}）",
             task.id
