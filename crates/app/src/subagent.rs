@@ -471,6 +471,9 @@ pub fn recover_tool_result(
     ))
 }
 
+/// 运行记录列表，created_at 倒序，限 100 条；可按 parent_session_id 过滤。
+/// 仅用于 HTTP 查询展示：`retry_history` 是进程内诊断信息不落库，故此处的记录
+/// 恒为空列表（与 `execute` 工具结果里的同名字段语义不同，前端勿混用）。
 pub fn db_list_runs(db: &Db, parent_session_id: Option<&str>) -> anyhow::Result<Vec<SubagentRun>> {
     let conn = db_lock(db)?;
     let (sql, key): (String, Option<String>) = match parent_session_id {
@@ -700,6 +703,14 @@ fn backoff(d: Duration) -> BoxFuture<'static, ()> {
     }
 }
 
+/// 中间态回写：落库失败不静默（记 error）。中间态本身可丢（终态总会再写一次），
+/// 但「DB 已不可写」这个事实必须可观测，否则故障被静默吞到终态才暴露。
+fn save_run_or_log(state: &SharedState, run: &SubagentRun, stage: &str) {
+    if let Err(e) = db_save_run(&state.db, run) {
+        tracing::error!("子代理任务 {} 中间态（{stage}）落库失败: {e:#}", run.id);
+    }
+}
+
 /// 单个子任务的执行闭环：建子会话 → 调 runner → 成功 done / 失败重试（退避 3s/9s）→ 终态落库。
 /// 返回该 run 落库后的最终记录。
 ///
@@ -766,7 +777,7 @@ async fn run_single(
     run.status = RunStatus::Running;
     run.attempts = 1;
     run.updated_at = now();
-    let _ = db_save_run(&state.db, &run);
+    save_run_or_log(&state, &run, "running");
 
     // runner 未注册 → 直接失败
     let runner = match current_runner() {
@@ -782,7 +793,7 @@ async fn run_single(
         Ok(s) => {
             run.session_id = Some(s.id.clone());
             run.updated_at = now();
-            let _ = db_save_run(&state.db, &run);
+            save_run_or_log(&state, &run, "session_id");
             if let Err(e) = set_session_title(&state.db, &s.id, &format!("[子代理] {}", run.name))
             {
                 tracing::warn!("子代理任务 {} 子会话标题设置失败: {e:#}", run.id);
@@ -862,7 +873,7 @@ async fn run_single(
 
         run.attempts = attempt as u32;
         run.updated_at = now();
-        let _ = db_save_run(&state.db, &run);
+        save_run_or_log(&state, &run, "attempts");
         tracing::info!(
             "子代理任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（子会话 {session_id}）",
             run.id
@@ -903,7 +914,14 @@ async fn run_single(
                 ));
                 run.error = None;
                 run.updated_at = now();
-                let _ = db_save_run(&state.db, &run);
+                // 成功态落库失败不可静默：否则 DB 行永远停在 running（`recover_stale` 只在
+                // 重启时收），而结果已经回填给父任务——「活着但不可用」的假活口。
+                if let Err(e) = db_save_run(&state.db, &run) {
+                    tracing::error!(
+                        "子代理任务 {} 成功状态落库失败（结果已回填父任务，DB 行停留 running，重启后由 recover_stale 收）: {e:#}",
+                        run.id
+                    );
+                }
                 tracing::info!(
                     "子代理任务 {} 完成（{} 次尝试，耗时 {}ms）",
                     run.id,
@@ -954,26 +972,53 @@ async fn run_single(
     finish_failed(&state, &mut run, &msg, &on_event).await
 }
 
-async fn finish_cancelled(
+/// 终态收尾的**统一实现**：写状态/错误 → 落库 → 日志 → 发 Done 事件。
+///
+/// `finish_cancelled` / `finish_failed` 曾是两份逐行重复的实现，且错误处理不一致
+/// （前者 `let _ =` 静默吞掉落库失败，后者有 error 日志）。统一到此处：终态落库失败
+/// 必须留下 error 日志——否则 DB 行停在 running，成为永不推进的假活口。
+async fn finish_terminal(
     state: &SharedState,
     run: &mut SubagentRun,
+    status: RunStatus,
+    error: &str,
     on_event: &Option<SubagentEventTx>,
 ) -> SubagentRun {
-    run.status = RunStatus::Cancelled;
-    run.error = Some("主任务已取消".to_string());
+    run.status = status;
+    run.error = Some(error.to_string());
     run.updated_at = now();
-    let _ = db_save_run(&state.db, run);
+    if let Err(e) = db_save_run(&state.db, run) {
+        tracing::error!("子代理任务 {} 终态 {status:?} 落库失败: {e:#}", run.id);
+    }
+    match status {
+        RunStatus::Failed => {
+            tracing::warn!("子代理任务 {} 最终失败: {error}", run.id)
+        }
+        RunStatus::Cancelled => {
+            tracing::info!("子代理任务 {} 已随主任务取消", run.id)
+        }
+        _ => {}
+    }
     send_event(
         on_event,
         SubagentEvent::Done {
             run_id: run.id.clone(),
             name: run.name.clone(),
             status: run.status.as_str().into(),
-            summary: run.error.clone().unwrap_or_default(),
+            summary: error.to_string(),
         },
     )
     .await;
     run.clone()
+}
+
+/// 终态：主任务已取消。
+async fn finish_cancelled(
+    state: &SharedState,
+    run: &mut SubagentRun,
+    on_event: &Option<SubagentEventTx>,
+) -> SubagentRun {
+    finish_terminal(state, run, RunStatus::Cancelled, "主任务已取消", on_event).await
 }
 
 /// 终态失败：落库 + 事件 + 日志，返回最终记录。
@@ -983,24 +1028,7 @@ async fn finish_failed(
     msg: &str,
     on_event: &Option<SubagentEventTx>,
 ) -> SubagentRun {
-    run.status = RunStatus::Failed;
-    run.error = Some(msg.to_string());
-    run.updated_at = now();
-    if let Err(e) = db_save_run(&state.db, run) {
-        tracing::error!("子代理任务 {} 失败状态落库失败: {e:#}", run.id);
-    }
-    tracing::warn!("子代理任务 {} 最终失败: {msg}", run.id);
-    send_event(
-        on_event,
-        SubagentEvent::Done {
-            run_id: run.id.clone(),
-            name: run.name.clone(),
-            status: run.status.as_str().into(),
-            summary: msg.to_string(),
-        },
-    )
-    .await;
-    run.clone()
+    finish_terminal(state, run, RunStatus::Failed, msg, on_event).await
 }
 
 /// 非阻塞发送事件：通道满/关闭则忽略（进度事件是尽力而为，不阻塞主流程）。

@@ -246,6 +246,34 @@ impl RunManager {
             .remove(run_id);
     }
 
+    /// 孤儿 entry 兕底回收（周期维护调用）：移除「内存注册了、但 DB 已非 pending/running」
+    /// 的活跃 entry。
+    ///
+    /// 正常路径由 `finalize_run` 精确释放；本方法是 7x24 要求的兑底：某个执行路径若在
+    /// `ensure_active` 之后、`finish` 之前异常退出且未被 panic 兑底覆盖，entry 会永久残留，
+    /// `idx_runs_one_active` 锁死该会话且 `active_count()` 单调上升。以 DB 状态为事实源：
+    /// run 已不在 pending/running 却仍有 entry = 兕底异常，移除。
+    /// 返回移除的 entry 数（0 = 健康），供周期任务记日志。
+    pub fn prune_stale_entries(&self) -> usize {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let stale: Vec<String> = map
+            .keys()
+            .filter(|id| {
+                matches!(
+                    self.db.get_run(id).map(|r| r.map(|r| r.status)),
+                    Ok(Some(status)) if status != "pending" && status != "running"
+                )
+            })
+            .cloned()
+            .collect();
+        let n = stale.len();
+        for id in stale {
+            map.remove(&id);
+            tracing::warn!(run = %id, "回收孤儿活跃 entry（DB 已非 pending/running）");
+        }
+        n
+    }
+
     /// 删除会话级联：请求取消该会话所有活跃任务。DB 行删除由 db::delete_session 负责。
     pub fn cancel_session_runs(&self, session_id: &str) {
         let ids: Vec<String> = {

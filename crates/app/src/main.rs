@@ -17,12 +17,14 @@ mod context;
 mod core_directives;
 mod db;
 mod folders;
+mod goal;
 mod hard_facts;
 mod health;
 mod identity;
 mod llm;
 mod mcp;
 mod paths;
+mod plan;
 mod pins;
 mod plugins;
 mod routes;
@@ -376,10 +378,10 @@ fn spawn_maintenance(state: SharedState) {
             // 目录枚举 + 按 mtime 删除，不随运行时间增长。
             let mut paste = 0usize;
             let mut cwds: Vec<String> = Vec::new();
-            if let Ok(sessions) = state.db.list_sessions_with_runs(false) {
-                for (s, _) in sessions {
-                    cwds.push(s.cwd);
-                }
+            // 专用去重查询（只取 cwd）：不必为「要一个 cwd 集合」而把整张会话表
+            // 连同每个会话的最新 run 摘要全量拉进内存。
+            if let Ok(session_cwds) = state.db.distinct_session_cwds() {
+                cwds.extend(session_cwds);
             }
             cwds.extend(crate::pins::load(&state.db));
             if let Ok(cwd) = std::env::current_dir() {
@@ -401,6 +403,12 @@ fn spawn_maintenance(state: SharedState) {
             // 放在这里而非 autopilot 模块自建定时器：维护任务已是唯一回收入口，
             // 集中一处便于「磁盘/句柄有界」这条要求被一次性审计（7x24 标准）。
             let _ = autopilot::retain_terminal(&state);
+            // 孤儿活跃 entry 兑底回收：内存注册了但 DB 已终态的 entry（异常退出路径残留）。
+            // 长期不重启时这是唯一回收路径（与上方落盘文件回收同理，不能只挂启动期）。
+            let stale = state.runs.prune_stale_entries();
+            if stale > 0 {
+                tracing::warn!("周期维护：回收孤儿活跃 entry {stale} 个");
+            }
             // 数据库空间维护：回收空闲页 + 截断 WAL。
             // VACUUM 会重写整库并长时间持写锁，故放到阻塞线程池，避免堵住异步 runtime
             // （否则期间所有任务的事件写入都会被这一轮维护卡住）。内部按空闲页占比把关，
