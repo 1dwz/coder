@@ -19,6 +19,9 @@ use tokio_stream::StreamExt;
 use crate::agent;
 use crate::state::SharedState;
 
+/// MCP / 插件管理端点（从本文件抽出，见其模块文档）。
+mod mcp_plugins;
+
 /// 主路由（State = SharedState）：由 main.rs 在 merge 完 autopilot::router() 后统一 with_state。
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -46,25 +49,25 @@ pub fn router() -> Router<SharedState> {
         .route("/api/sessions/:id/queue/:qid", delete(remove_queue))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
-        .route("/api/mcp/servers", get(list_mcp_servers))
-        .route("/api/mcp/reload", post(mcp_reload))
-        .route("/api/mcp/servers/:name/reconnect", post(mcp_reconnect))
-        .route("/api/mcp/servers/:name/stop", post(mcp_stop))
-        .route("/api/mcp/servers/:name/enabled", post(mcp_set_enabled))
+        .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
+        .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
+        .route("/api/mcp/servers/:name/reconnect", post(mcp_plugins::mcp_reconnect))
+        .route("/api/mcp/servers/:name/stop", post(mcp_plugins::mcp_stop))
+        .route("/api/mcp/servers/:name/enabled", post(mcp_plugins::mcp_set_enabled))
         .route(
             "/api/plugins/servers",
-            get(list_plugins).post(plugin_upsert),
+            get(mcp_plugins::list_plugins).post(mcp_plugins::plugin_upsert),
         )
-        .route("/api/plugins/reload", post(plugin_reload))
-        .route("/api/plugins/servers/:name", delete(plugin_remove))
+        .route("/api/plugins/reload", post(mcp_plugins::plugin_reload))
+        .route("/api/plugins/servers/:name", delete(mcp_plugins::plugin_remove))
         .route(
             "/api/plugins/servers/:name/reconnect",
-            post(plugin_reconnect),
+            post(mcp_plugins::plugin_reconnect),
         )
-        .route("/api/plugins/servers/:name/stop", post(plugin_stop))
+        .route("/api/plugins/servers/:name/stop", post(mcp_plugins::plugin_stop))
         .route(
             "/api/plugins/servers/:name/enabled",
-            post(plugin_set_enabled),
+            post(mcp_plugins::plugin_set_enabled),
         )
         .route("/api/skills", get(list_skills))
         .route("/api/files", get(list_files))
@@ -1253,203 +1256,6 @@ async fn list_tools(State(state): State<SharedState>) -> Response {
     .into_response()
 }
 
-/// MCP server 列表与连接状态（前端 MCP 面板 / 调试用）。
-/// 同时返回全局与项目级配置路径，以及两张文件的监测状态。MCP 面板 / 调试用）。
-/// 同时返回全局与项目级配置路径，以及两张文件的监测状态。
-async fn list_mcp_servers(State(state): State<SharedState>) -> Response {
-    let (global, project) = state.mcp.config_paths();
-    Json(serde_json::json!({
-        "config_path": global,
-        "project_config_path": project,
-        "servers": state.mcp.status().await,
-    }))
-    .into_response()
-}
-
-/// 手动重载 MCP 配置（重读全局与项目两文件并对账，不等指纹变化）。
-///
-/// 适用于前端「刷新配置」按钮，或自动监测尚未轮到的紧急场景。
-/// 返回本次变更摘要（新增/变更/移除的 server 名）与最新 server 列表。
-async fn mcp_reload(State(state): State<SharedState>) -> Response {
-    let outcome = state.mcp.reload().await;
-    Json(serde_json::json!({
-        "ok": true,
-        "added": outcome.added,
-        "changed": outcome.changed,
-        "removed": outcome.removed,
-        "servers": state.mcp.status().await,
-    }))
-    .into_response()
-}
-
-/// 重连指定 MCP server（断开后立即重新连接，设置页「重连」按钮）。
-async fn mcp_reconnect(
-    State(state): State<SharedState>,
-    AxumPath(name): AxumPath<String>,
-) -> Response {
-    state.mcp.reconnect(&name).await;
-    Json(serde_json::json!({ "ok": true, "name": name })).into_response()
-}
-
-/// 断开指定 MCP server（工具从 agent 循环移除，直到重连/重启）。
-async fn mcp_stop(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
-    if !state.mcp.disconnect(&name).await {
-        return server_err(anyhow::anyhow!("未找到 MCP server `{name}`"));
-    }
-    Json(serde_json::json!({ "ok": true, "name": name })).into_response()
-}
-
-#[derive(Deserialize)]
-struct McpEnabledReq {
-    enabled: bool,
-}
-
-/// 启用/禁用 MCP server（写回 mcp.json；禁用即断开，启用立即连接）。
-async fn mcp_set_enabled(
-    State(state): State<SharedState>,
-    AxumPath(name): AxumPath<String>,
-    Json(req): Json<McpEnabledReq>,
-) -> Response {
-    match state.mcp.set_enabled(&name, req.enabled).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled }))
-            .into_response(),
-        Err(e) => server_err(anyhow::anyhow!(e)),
-    }
-}
-
-/// 插件列表与连接状态（前端插件面板 / 调试用）。**不返回 vars 值**（只给键名，防 token 泄漏）。
-async fn list_plugins(State(state): State<SharedState>) -> Response {
-    Json(serde_json::json!({
-        "config_path": state.plugins.config_path(),
-        "servers": state.plugins.status().await,
-    }))
-    .into_response()
-}
-
-/// 重载 `plugins.json`（无条件重读并对账；无需重启进程）。
-///
-/// 用途：AI 写完/改完 `plugins.json` 后立即生效，不必等 5 秒的周期轮询，
-/// 与 `POST /api/mcp/reload` 同口径。返回新增/变更/删除的插件名，便于自检。
-async fn plugin_reload(State(state): State<SharedState>) -> Response {
-    let outcome = state.plugins.reload().await;
-    Json(serde_json::json!({
-        "ok": true,
-        "added": outcome.added,
-        "changed": outcome.changed,
-        "removed": outcome.removed,
-        "servers": state.plugins.status().await,
-    }))
-    .into_response()
-}
-
-/// 重连指定插件（断开后立即重新连接）。
-async fn plugin_reconnect(
-    State(state): State<SharedState>,
-    AxumPath(name): AxumPath<String>,
-) -> Response {
-    state.plugins.reconnect(&name).await;
-    Json(serde_json::json!({ "ok": true, "name": name })).into_response()
-}
-
-/// 断开指定插件（工具从 agent 循环移除，直到重连/重启）。
-async fn plugin_stop(
-    State(state): State<SharedState>,
-    AxumPath(name): AxumPath<String>,
-) -> Response {
-    if !state.plugins.disconnect(&name).await {
-        return server_err(anyhow::anyhow!("未找到插件 `{name}`"));
-    }
-    Json(serde_json::json!({ "ok": true, "name": name })).into_response()
-}
-
-#[derive(Deserialize)]
-struct PluginEnabledReq {
-    enabled: bool,
-}
-
-/// 新增/编辑插件配置（写回 `plugins.json`）。
-///
-/// body：`{ name, url, vars?, enabled?, original_name? }`。
-/// `original_name` 存在则为编辑既有插件（允许改名）；否则为新增。
-/// 校验失败返回 400，写回失败返回 500。成功后返回最新插件状态列表。
-async fn plugin_upsert(
-    State(state): State<SharedState>,
-    Json(req): Json<PluginUpsertReq>,
-) -> Response {
-    let config = crate::plugins::PluginConfig {
-        name: req.name,
-        url: req.url,
-        vars: req.vars,
-        enabled: req.enabled,
-    };
-    match state
-        .plugins
-        .upsert_with_remove_vars(config, req.original_name.as_deref(), &req.remove_vars)
-        .await
-    {
-        Ok(()) => Json(serde_json::json!({
-            "ok": true,
-            "servers": state.plugins.status().await,
-        }))
-        .into_response(),
-        Err(e) => bad_request(e),
-    }
-}
-
-#[derive(Deserialize)]
-struct PluginUpsertReq {
-    name: String,
-    url: String,
-    /// 变量键值（如上认证 token）；缺省不写 set。
-    #[serde(default)]
-    vars: std::collections::HashMap<String, String>,
-    /// 是否启用（缺省 true）
-    #[serde(default = "plugin_default_enabled")]
-    enabled: bool,
-    /// 编辑既有插件时传旧名（允许改名）；新增时不传。
-    /// `alias = "originalName"` 兼容旧前端发的 camelCase（serde 默认忽略未知字段，
-    /// 只认 snake_case 时编辑保存会被误判为新增同名插件 → 400「插件名已存在」）。
-    #[serde(default, alias = "originalName")]
-    original_name: Option<String>,
-    /// 编辑时从已有配置中明确删除的变量键（值留空不会删除）。
-    /// `alias = "removeVars"` 对称兼容 camelCase 调用方。
-    #[serde(default, alias = "removeVars")]
-    remove_vars: Vec<String>,
-}
-
-fn plugin_default_enabled() -> bool {
-    true
-}
-
-/// 删除插件（内存 + 写回 `plugins.json`）；未找到返回 404。
-async fn plugin_remove(
-    State(state): State<SharedState>,
-    AxumPath(name): AxumPath<String>,
-) -> Response {
-    match state.plugins.remove(&name).await {
-        Ok(true) => Json(serde_json::json!({
-            "ok": true,
-            "servers": state.plugins.status().await,
-        }))
-        .into_response(),
-        Ok(false) => error_response(StatusCode::NOT_FOUND, format!("未找到插件 `{name}`")),
-        Err(e) => server_err(anyhow::anyhow!(e)),
-    }
-}
-
-/// 启用/禁用插件（禁用即断开，启用立即连接）。**写回 `plugins.json`**（持久化 enabled）。
-async fn plugin_set_enabled(
-    State(state): State<SharedState>,
-    AxumPath(name): AxumPath<String>,
-    Json(req): Json<PluginEnabledReq>,
-) -> Response {
-    match state.plugins.set_enabled(&name, req.enabled).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true, "name": name, "enabled": req.enabled }))
-            .into_response(),
-        Err(e) => server_err(anyhow::anyhow!(e)),
-    }
-}
-
 #[derive(Deserialize)]
 struct FilesQuery {
     session_id: String,
@@ -1468,10 +1274,6 @@ const SKIP_DIRS: &[&str] = &[
     "target",
     "dist",
     "build",
-    "out",
-    ".coder",
-    ".codebuddy",
-    "__pycache__",
     ".venv",
     "venv",
     ".idea",
@@ -2402,7 +2204,7 @@ mod tests {
     /// 导致编辑保存被误判为新增同名插件而 400「插件名已存在」。
     #[test]
     fn plugin_upsert_req_接受snake与camel两种字段名() {
-        let snake: PluginUpsertReq = serde_json::from_value(serde_json::json!({
+        let snake: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
             "name": "github",
             "url": "http://127.0.0.1:1",
             "original_name": "gh",
@@ -2412,7 +2214,7 @@ mod tests {
         assert_eq!(snake.original_name.as_deref(), Some("gh"));
         assert_eq!(snake.remove_vars, vec!["token"]);
 
-        let camel: PluginUpsertReq = serde_json::from_value(serde_json::json!({
+        let camel: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
             "name": "github",
             "url": "http://127.0.0.1:1",
             "originalName": "gh",
@@ -2423,7 +2225,7 @@ mod tests {
         assert_eq!(camel.remove_vars, vec!["token"]);
 
         // 新增（两者均缺省）→ original_name 为 None，不会被误判为编辑
-        let fresh: PluginUpsertReq = serde_json::from_value(serde_json::json!({
+        let fresh: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
             "name": "github",
             "url": "http://127.0.0.1:1",
         }))
