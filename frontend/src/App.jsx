@@ -20,6 +20,7 @@ import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } fro
 import { fmtToken, cacheHitRate, parseJson } from './format.js'
 import { fileToImage, pickImageFiles } from './images.js'
 import { fuzzyMatch, Fuzzy } from './fuzzy.jsx'
+import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } from './mention.js'
 import {
   IcoFolder, IcoEdit, IcoChevron, IcoChevronRight, IcoPlus, IcoTrash, IcoPin, IcoSidebar,
   IcoUp,
@@ -729,54 +730,27 @@ export default function App() {
   }, [messages])
 
   // ---------------- @ 引用文件 / / 调用技能 补全 ----------------
-  /// 根据光标前的文本判断是否处于 @ 或 / 补全态
-  function detectMention(text, pos) {
-    const before = text.slice(0, pos)
-    let m = before.match(/(^|\s)@([^\s]*)$/)
-    if (m) return { type: '@', start: pos - m[2].length - 1, query: m[2] }
-    m = before.match(/^\/([^\s]*)$/)
-    if (m) return { type: '/', start: 0, query: m[1] }
-    return null
-  }
+    /// 补全态识别与候选构造是纯逻辑，见 `mention.js`（有单测）；此处只保留 DOM 交互与 state。
+    const detectMention = detectMentionImpl
 
-  async function ensureFiles() {
-    if (allFilesRef.current || !current) return
-    try { allFilesRef.current = await getFiles(current.id, '') } catch { allFilesRef.current = [] }
-  }
-
-  useEffect(() => {
-    if (!mention) { setMentionItems([]); return }
-    let alive = true
-    if (mention.type === '/') {
-      // Goal 是宿主命令，不是技能；与技能一起进入 / 补全，但执行路径独立。
-      const goalItems = [
-        { key: 'goal', title: '/goal ', sub: '设置或管理持久目标：/goal <目标>、status、resume、pause、clear', kind: 'Goal', score: 1000, hl: [] },
-        { key: 'goal-resume', title: '/goal-resume ', sub: '恢复暂停或阻塞的 Goal', kind: 'Goal', score: 999, hl: [] },
-      ].filter((x) => !mention.query || x.title.toLowerCase().includes(`/${mention.query.toLowerCase()}`))
-      const items = goalItems.concat(skills
-        .map((s) => {
-          const m = fuzzyMatch(mention.query, s.name)
-          if (m) return { key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能', score: m.score, hl: m.idx.map((i) => i + 1) }
-          const d = s.description ? fuzzyMatch(mention.query, s.description) : null
-          if (d) return { key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能', score: d.score - 5, hl: [] }
-          return null
-        })
-        .filter(Boolean)
-        .sort((a, b) => b.score - a.score)
-        .slice(0, 50))
-      setMentionItems(items)
-    } else {
-      ensureFiles().then(() => {
-        if (!alive) return
-        const q = mention.query.toLowerCase()
-        setMentionItems((allFilesRef.current || [])
-          .filter((f) => f.toLowerCase().includes(q))
-          .slice(0, 50)
-          .map((f) => ({ key: f, title: f, sub: '', kind: '文件' })))
-      })
+    async function ensureFiles() {
+      if (allFilesRef.current || !current) return
+      try { allFilesRef.current = await getFiles(current.id, '') } catch { allFilesRef.current = [] }
     }
-    return () => { alive = false }
-  }, [mention, skills])
+
+    useEffect(() => {
+      if (!mention) { setMentionItems([]); return }
+      let alive = true
+      if (mention.type === '/') {
+        setMentionItems(buildSlashItems(mention.query, skills))
+      } else {
+        ensureFiles().then(() => {
+          if (!alive) return
+          setMentionItems(buildAtItems(mention.query, allFilesRef.current))
+        })
+      }
+      return () => { alive = false }
+    }, [mention, skills])
 
   function applyMention(item) {
     const ta = taRef.current
