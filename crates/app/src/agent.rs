@@ -369,11 +369,13 @@ async fn finalize_run(
 /// 的工具」不一致——用户据此判断开关是否生效，不一致即误导。
 ///
 /// 注释：`allow_subagents` 与子代理 runner 状态参与条件性工具（use_skill /
-/// spawn_subagent / mcp_reconnect）的取舍，与真实下发保持同一判据。
+/// spawn_subagent / mcp_reconnect）的取舍，与真实下发保持同一判据；
+/// `vision` 同理参与电脑控制工具的取舍。
 async fn collect_available_tool_names(
     state: &AppState,
     cwd: &str,
     allow_subagents: bool,
+    vision: bool,
 ) -> Vec<String> {
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skill_names: Vec<String> = crate::skills::list(&skills_dir)
@@ -388,6 +390,7 @@ async fn collect_available_tool_names(
         &skill_names,
         allow_subagents,
         crate::subagent::has_runner(),
+        vision,
     );
     let policy = state.tool_policy.policy_for(cwd);
     let mut names: Vec<String> = policy
@@ -432,7 +435,10 @@ async fn run_exec(
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户配置工具开关后的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
-        let tools = collect_available_tool_names(state, &cwd, allow_subagents).await;
+        //
+        // `vision=false`：未配置模型时无从得知图像能力，与真实下发保持同一保守取值
+        // （不列出一套无法使用的电脑控制工具）。
+        let tools = collect_available_tool_names(state, &cwd, allow_subagents, false).await;
         let policy = state.tool_policy.policy_for(&cwd);
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}{}",
@@ -473,13 +479,15 @@ async fn run_exec(
         .into_iter()
         .map(|s| s.name)
         .collect();
-    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect）也并入 defs，
+    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / 电脑控制）也并入 defs，
     // 使它们与其余工具同处一条流水线，能被项目级工具开关统一过滤。
+    // `cfg.vision`：电脑控制工具仅对支持图片输入的模型可见（截图对非图像模型无意义）。
     crate::tool_catalog::append_conditional_defs(
         &mut defs,
         &skill_names,
         allow_subagents,
         crate::subagent::has_runner(),
+        cfg.vision,
     );
     // **项目级工具开关（下发侧收口）**：按 `.coder/tools.json` 剔除被禁工具。
     //
@@ -523,7 +531,8 @@ async fn run_exec(
             return None;
         }
     };
-    let (system_text, context_text) = build_system_prompt(&cwd, state, allow_subagents).await;
+    let (system_text, context_text) =
+        build_system_prompt(&cwd, state, allow_subagents, cfg.vision).await;
     let mut messages: Vec<ChatMessage> = vec![ChatMessage {
         role: "system".into(),
         content: Some(system_text),
@@ -2194,6 +2203,20 @@ fn normalize_fs_tool_name(name: &str) -> String {
         "wait_task",
         "get_task_output",
         "kill_task",
+        // 电脑控制工具：它们由 `BuiltinTools::execute` 分发（名字带 `computer_` 前缀），
+        // 模型同样会幻觉出 `computer-screenshot` / `computerClick` 等变体。
+        // 不纳入本表则变体名落入「未知工具」分支（工具开关黑名单也可被变体绕过）。
+        "computer_screenshot",
+        "computer_screens",
+        "computer_windows",
+        "computer_focus",
+        "computer_click",
+        "computer_move",
+        "computer_drag",
+        "computer_scroll",
+        "computer_keys",
+        "computer_type",
+        "computer_clipboard",
     ];
     let raw = name.trim();
     let n = raw.to_lowercase();
@@ -2636,10 +2659,13 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 ///
 /// 工具清单**不进**任何文字段：模型经请求的 tools 字段（function call schema）原生获知。
 /// `allow_subagents` 为 true 且子代理 runner 已注册时，追加「子代理协作」段到**上下文**。
+/// `vision` 为 true（当前模型支持图片输入）时，追加「电脑控制」段到**上下文**——
+/// 与工具下发同一判据，避免出现「提示词讲了怎么用、工具列表里却没有」的矛盾。
 pub async fn build_system_prompt(
     cwd: &str,
     state: &AppState,
     allow_subagents: bool,
+    vision: bool,
 ) -> (String, String) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skills = crate::skills::list(&skills_dir); // 默认身份：项目级 `.coder/system.md` 优先，全局 `<数据目录>/system.md` 兜底；
@@ -2794,8 +2820,39 @@ pub async fn build_system_prompt(
         builder.push_context_section_priority("工具插件", &lines.join("\n"), Priority::Low);
     }
 
+    // 电脑控制段（**仅图像模型**）：与「工具是否下发」同一判据（`vision`）。
+    // `vision=false` 时整段缺席 → 非图像模型的 system/context 逐字节与旧版一致。
+    if vision {
+        builder.push_context_section_priority(
+            "电脑控制",
+            COMPUTER_CONTROL_SECTION,
+            Priority::Normal,
+        );
+    }
+
     (builder.build_system(), builder.build_context())
 }
+
+/// 「电脑控制」上下文段正文（仅当当前模型支持图片输入时注入）。
+///
+/// 编写纪律（同其它段）：一条一行为、可判定；每条都对应代码里的真实机制——
+/// 坐标是 `computer.rs` DPI 感知后的物理像素；截图超过 `MAX_SCREENSHOT_WIDTH`（1600）
+/// 会等比缩小，所以必须靠 `region` 与 `scale` 换算回屏幕坐标；窗口枚举已排除本进程。
+///
+/// 基调是**制止盲目点击**：「先截图 → 再点击 → 再截图核对」这个闭环是整套工具能用的
+/// 前提；不写清楚的话模型会凭文本想象坐标直接点，命中率接近 0 且很难自我发现。
+const COMPUTER_CONTROL_SECTION: &str = r#"可用工具：computer_screenshot / computer_screens / computer_windows / computer_focus / computer_click / computer_move / computer_drag / computer_scroll / computer_keys / computer_type / computer_clipboard。
+
+使用纪律：
+- **先看再动**：任何鼠标/键盘操作之前先 computer_screenshot 看清界面，不要凭猜测的坐标点击。
+- **做完核对**：点击/输入后再截一次图确认界面已按预期变化，再继续下一步。
+- **坐标口径**：所有坐标都是屏幕绝对物理像素（DPI 感知后）。把看图坐标换算回屏幕坐标：x = region[0] + px / scale，y = region[1] + py / scale（region 与 scale 由 computer_screenshot 返回）。
+- 多显示器时先 computer_screens 确定该截哪块屏（monitor 索引 0 起）。
+- 要找/切窗口时先 computer_windows 拿句柄与位置，再用 computer_focus 聚焦，避免点到被遮挡的窗口；最小化窗口需先聚焦还原。
+- 截图越大越贵：整屏会被等比缩到 1600 像素宽以内，看细节请用 region 只抓局部。
+- 长文本不要用 computer_type 逐字输入（上限 2000 字符）：把内容写入文件更合适。
+- 能用命令行/文件工具完成的事不要走图形界面；GUI 自动化只适用于「只有图形界面」的场景。
+- 滚动作用于**光标下的窗口**：要滚某个面板，先给出该面板内的 x/y。"#;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -3926,7 +3983,7 @@ mod tests {
         // 无 .coder/memory → 不注入；system 段永不含该段
         // （`Db::open` 会在 cwd 下建 data.db，故根目录清单此时已列出 3 个 DB 文件——
         //   失败断言只打印上下文摘要，不打印完整 ctx，免得刷屏。）
-        let (sys0, ctx0) = build_system_prompt(&cwd, &state, true).await;
+        let (sys0, ctx0) = build_system_prompt(&cwd, &state, true, false).await;
         assert!(!ctx0.contains("## 工作区记忆"), "无记忆目录不应注入 {ctx0}");
         assert!(!sys0.contains("## 工作区记忆"), "system 段永不含工作区记忆");
         assert!(
@@ -3939,7 +3996,7 @@ mod tests {
         std::fs::write(dir.join(".coder/memory/facts.md"), "x").unwrap();
         std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
         std::fs::write(dir.join(".coder/memory/ignore.json"), "{}").unwrap();
-        let (sys1, ctx1) = build_system_prompt(&cwd, &state, true).await;
+        let (sys1, ctx1) = build_system_prompt(&cwd, &state, true, false).await;
         assert!(ctx1.contains("## 工作区记忆"), "有记忆文件应注入: {ctx1}");
         assert!(ctx1.contains("facts.md"), "清单应含 facts.md");
         assert!(ctx1.contains("note.txt"), "清单应含 note.txt");
@@ -3951,7 +4008,7 @@ mod tests {
 
         // 根目录放一个普通文件 → 新增「工作区文件」段（一层条目：文件 + 目录）
         std::fs::write(dir.join("README.md"), "# 临时工作区").unwrap();
-        let (sys2, ctx2) = build_system_prompt(&cwd, &state, true).await;
+        let (sys2, ctx2) = build_system_prompt(&cwd, &state, true, false).await;
         assert!(ctx2.contains("## 工作区文件"), "有根条目应注入: {ctx2}");
         assert!(ctx2.contains("- README.md"), "清单应含 README.md: {ctx2}");
         assert!(ctx2.contains("- .coder/"), "目录应带尾随 / 列出: {ctx2}");
@@ -3991,7 +4048,7 @@ mod tests {
         let cwd = dir.to_string_lossy().to_string();
 
         // 无 append 文件 → 无「自定义指令」段
-        let (base, _) = build_system_prompt(&cwd, &state, true).await;
+        let (base, _) = build_system_prompt(&cwd, &state, true, false).await;
         assert!(
             !base.contains("## 自定义指令"),
             "无 append 不应有该段: {base}"
@@ -4000,7 +4057,7 @@ mod tests {
         // 建 append 文件 → 注入
         std::fs::create_dir_all(dir.join(".coder")).unwrap();
         std::fs::write(dir.join(".coder/system_append.md"), "本项目一律使用 pnpm。").unwrap();
-        let (sys, _) = build_system_prompt(&cwd, &state, true).await;
+        let (sys, _) = build_system_prompt(&cwd, &state, true, false).await;
         assert!(sys.contains("## 自定义指令"), "有 append 应有该段: {sys}");
         assert!(sys.contains("本项目一律使用 pnpm。"), "append 正文应注入");
         // 追加段紧跟「身份与目标」之后、且在「运行环境」之前

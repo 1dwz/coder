@@ -88,6 +88,18 @@ impl ToolSchemaCache {
 /// - `spawn_subagent`：主代理且子代理 runner 已注册时追加（子代理不能再派生，限深 1）。
 /// - `mcp_reconnect`：恒追加（用于开发/调试 MCP 时自救）。
 /// - `update_plan`：恒追加，负责短期任务计划；Goal 工具负责长期目标，两者保持独立。
+/// - 电脑控制工具（`computer_*`）：仅当 `vision` 为真时追加（见下）。
+///
+/// # 为何电脑控制工具必须受 `vision` 门控
+///
+/// 这套工具的闭环是「截图 → 模型看图 → 点坐标」：模型看不到图，`computer_screenshot`
+/// 就只是一堆无法解释的 base64，而「点哪里」只能凭文本想象——成功率接近 0。
+/// 两种可选做法里本函数选后者：
+/// - 常驻下发 + 调用时报错：会给非图像模型一个**看着能用**的工具，诱使它反复试错、
+///   白白烧掉轮次与上下文（而它连失败原因都看不到）；
+/// - **按能力不下发**：工具在其视野里根本不存在，它自然改用其它手段，一次不错。
+///
+/// 运行期仍有 [`crate::tools::computer`] 的第二道保险（见其模块文档）。
 ///
 /// 全部**条件性内置工具名**（单一来源）。
 ///
@@ -106,6 +118,14 @@ pub fn conditional_builtin_tool_names() -> Vec<String> {
         crate::plan::TOOL_NAME.to_string(),
     ];
     names.extend(crate::goal::defs().into_iter().map(|d| d.name));
+    // 电脑控制工具：它们也是「受条件控制的内置工具」（受 `vision` 门控），必须列入。
+    // 否则白名单模式会漏禁它们——用户在白名单里只放行了 read_file，
+    // 却仍能调用 computer_type / computer_click（与「只允许读写文件」的意图相违）。
+    names.extend(
+        crate::tools::computer::TOOL_NAMES
+            .iter()
+            .map(|s| s.to_string()),
+    );
     names.sort();
     names.dedup();
     names
@@ -116,6 +136,7 @@ pub fn append_conditional_defs(
     skills: &[String],
     allow_subagents: bool,
     subagents_available: bool,
+    vision: bool,
 ) {
     let has = |defs: &Vec<common::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
     // 追加项也可能已被前面的 defs 占用（某 MCP server 或插件恰好注册了同名工具），
@@ -135,6 +156,14 @@ pub fn append_conditional_defs(
     for goal_def in crate::goal::defs() {
         if !has(defs, &goal_def.name) {
             defs.push(goal_def);
+        }
+    }
+    // 电脑控制工具：仅图像模型可见（判据与 system 提示词段一致）。
+    if vision {
+        for d in crate::tools::computer::defs() {
+            if !has(defs, &d.name) {
+                defs.push(d);
+            }
         }
     }
 }
@@ -191,7 +220,7 @@ mod tests {
     #[test]
     fn 追加的条件性工具均被白名单名单覆盖() {
         let mut defs = Vec::new();
-        append_conditional_defs(&mut defs, &["some-skill".to_string()], true, true);
+        append_conditional_defs(&mut defs, &["some-skill".to_string()], true, true, true);
         let known = conditional_builtin_tool_names();
         for d in &defs {
             assert!(
@@ -326,7 +355,7 @@ mod tests {
     #[test]
     fn 追加项进入defs可被策略过滤() {
         let mut defs = vec![def("read_file"), def("write_file")];
-        append_conditional_defs(&mut defs, &["s1".to_string()], true, true);
+        append_conditional_defs(&mut defs, &["s1".to_string()], true, true, false);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         for n in ["use_skill", "spawn_subagent", "mcp_reconnect", "update_plan", "CreateGoal", "GetGoal", "UpdateGoal"] {
             assert!(names.contains(&n), "追加项应进入 defs: {names:?}");
@@ -352,7 +381,7 @@ mod tests {
 
         // 条件不满足时仍保留恒驻的计划与 Goal 工具（仅 use_skill / spawn_subagent 受条件控制）
         let mut bare = vec![def("read_file")];
-        append_conditional_defs(&mut bare, &[], false, false);
+        append_conditional_defs(&mut bare, &[], false, false, false);
         let bare_names: Vec<&str> = bare.iter().map(|d| d.name.as_str()).collect();
         assert!(!bare_names.contains(&"use_skill"), "无技能不应追加: {bare_names:?}");
         assert!(
@@ -370,7 +399,7 @@ mod tests {
     #[test]
     fn 追加项不与已有defs重复() {
         let mut defs = vec![def("use_skill"), def("spawn_subagent"), def("mcp_reconnect")];
-        append_conditional_defs(&mut defs, &["s1".to_string()], true, true);
+        append_conditional_defs(&mut defs, &["s1".to_string()], true, true, false);
         assert_eq!(defs.len(), 7, "已有同名项时应追加 update_plan 与三个 Goal 工具: {:?}", {
             defs.iter().map(|d| &d.name).collect::<Vec<_>>()
         });
@@ -392,7 +421,7 @@ mod tests {
         // 装配顺序（与 agent.rs::run_exec 一致）：
         // 收集内置 → 追加条件项 → 策略过滤 → get_or_build（去重 + 转 schema + 缓存）
         let mut defs = vec![def("read_file"), def("list_dir"), def("run_command")];
-        append_conditional_defs(&mut defs, &["s1".to_string()], true, true);
+        append_conditional_defs(&mut defs, &["s1".to_string()], true, true, false);
         let defs = policy.filter_defs(defs);
 
         let cache = ToolSchemaCache::new();
@@ -430,5 +459,122 @@ mod tests {
             vec!["read_file".to_string()],
             "get_or_build 只应转换传入的 defs，不得自行追加（追加是调用方职责）: {names:?}"
         );
+    }
+
+    /// **核心门控**：电脑控制工具只在 `vision=true` 时下发。
+    ///
+    /// 这是「只对支持图像的模型生效」的实际落地点：非图像模型拿到的 tools 里
+    /// **完全看不到** `computer_*`——它们连「看着能用但不报错」的机会都没有。
+    #[test]
+    fn 电脑控制工具按图像能力门控() {
+        let mut off = vec![def("read_file")];
+        append_conditional_defs(&mut off, &[], false, false, false);
+        let off_names: Vec<&str> = off.iter().map(|d| d.name.as_str()).collect();
+        for n in crate::tools::computer::TOOL_NAMES {
+            assert!(
+                !off_names.contains(n),
+                "非图像模型不得下发 `{n}`: {off_names:?}"
+            );
+        }
+
+        let mut on = vec![def("read_file")];
+        append_conditional_defs(&mut on, &[], false, false, true);
+        let on_names: Vec<&str> = on.iter().map(|d| d.name.as_str()).collect();
+        for n in crate::tools::computer::TOOL_NAMES {
+            assert!(on_names.contains(n), "图像模型必须下发 `{n}`: {on_names:?}");
+        }
+        // 截图是整套工具的入口，单独再确认一次（防 TOOL_NAMES 与 defs() 错位）
+        assert!(on_names.contains(&crate::tools::computer::SCREENSHOT));
+    }
+
+    /// 门控不得影响其它工具：开关 `vision` 只差电脑控制那一批，其余绝对相同。
+    #[test]
+    fn 图像门控只影响电脑控制工具() {
+        let mut off = vec![def("read_file"), def("run_command")];
+        let mut on = off.clone();
+        append_conditional_defs(&mut off, &["s".into()], true, true, false);
+        append_conditional_defs(&mut on, &["s".into()], true, true, true);
+        let extra: Vec<String> = on
+            .iter()
+            .filter(|d| !off.iter().any(|o| o.name == d.name))
+            .map(|d| d.name.clone())
+            .collect();
+        assert_eq!(
+            extra,
+            crate::tools::computer::TOOL_NAMES
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+            "vision 差异应恰好等于电脑控制工具集"
+        );
+    }
+
+    /// 缓存键必须能区分图像/非图像两种装配结果：否则会把上一个模型的 schema
+    /// 快照错发给另一个模型（现实后果：非图像模型看到 screenshot 工具并调用）。
+    #[test]
+    fn 图像能力不同时缓存不互吞() {
+        let cache = ToolSchemaCache::new();
+        let mk = |vision: bool| {
+            let mut d = vec![def("read_file")];
+            append_conditional_defs(&mut d, &[], false, false, vision);
+            d
+        };
+        let a = cache.get_or_build(mk(true), &[], false, false);
+        let b = cache.get_or_build(mk(false), &[], false, false);
+        assert!(!Arc::ptr_eq(&a, &b), "两种能力必须产出不同快照");
+        let has_shot = |s: &Arc<Vec<ToolSchema>>| {
+            s.iter()
+                .any(|t| t.function["name"] == crate::tools::computer::SCREENSHOT)
+        };
+        assert!(has_shot(&a), "图像模型快照应含 screenshot");
+        assert!(!has_shot(&b), "非图像模型快照不得含 screenshot");
+    }
+
+    /// 回归：外部工具占用 `computer_screenshot` 时，图像模型下不得出现重复 name
+    /// （上游对重复工具名直接 400 拒收整个请求）。
+    #[test]
+    fn 电脑控制工具与外部同名不重复() {
+        let mut defs = vec![def(crate::tools::computer::SCREENSHOT), def("read_file")];
+        append_conditional_defs(&mut defs, &[], false, false, true);
+        let n = defs
+            .iter()
+            .filter(|d| d.name == crate::tools::computer::SCREENSHOT)
+            .count();
+        assert_eq!(n, 1, "不得出现重复的 screenshot 定义: {n}");
+    }
+
+    /// 白名单必须能禁掉电脑控制工具：它们与 `use_skill` 等一样是「受条件控制的内置工具」，
+    /// 不在 `conditional_builtin_tool_names()` 中就会漏禁——用户以为「只允许读写文件」，
+    /// 实际上仍能 `computer_type` / `computer_click`。
+    #[test]
+    fn 白名单能禁掉电脑控制工具() {
+        let names = conditional_builtin_tool_names();
+        for n in crate::tools::computer::TOOL_NAMES {
+            assert!(
+                names.contains(&n.to_string()),
+                "`{n}` 不在条件性内置工具名单中，白名单会漏禁: {names:?}"
+            );
+        }
+        // 端到端：白名单只放行 read_file 时，电脑控制工具不得出现在下发 schema 中
+        let policy = crate::tool_policy::ToolPolicy::from_json(&serde_json::json!({
+            "enabled": true,
+            "mode": "whitelist",
+            "builtin": { "read_file": true },
+        }))
+        .unwrap();
+        let mut defs = vec![def("read_file")];
+        append_conditional_defs(&mut defs, &[], false, false, true);
+        let names: Vec<String> = policy
+            .filter_defs(defs)
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(names.contains(&"read_file".to_string()));
+        for n in crate::tools::computer::TOOL_NAMES {
+            assert!(
+                !names.contains(&n.to_string()),
+                "白名单外 `{n}` 必须被剔除: {names:?}"
+            );
+        }
     }
 }

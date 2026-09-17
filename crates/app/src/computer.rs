@@ -201,7 +201,6 @@ mod platform {
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
         DIB_RGB_COLORS, HBITMAP, HDC, SRCCOPY,
     };
-    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -248,7 +247,7 @@ mod platform {
         unsafe { GetSystemMetrics(index) }
     }
 
-    fn virtual_metrics() -> (i32, i32, i32, i32) {
+    pub(super) fn virtual_metrics() -> (i32, i32, i32, i32) {
         // SM_XVIRTUALSCREEN=76, SM_YVIRTUALSCREEN=77, SM_CXVIRTUALSCREEN=78, SM_CYVIRTUALSCREEN=79
         (
             metric(76),
@@ -421,7 +420,7 @@ mod platform {
     }
 
     /// 计算截图区域（物理像素，绝对屏幕坐标）+ 该区域所属显示器索引。
-    fn resolve_region(
+    pub(super) fn resolve_region(
         monitor: Option<usize>,
         region: Option<[i32; 4]>,
     ) -> Result<([i32; 4], usize), ComputerError> {
@@ -476,8 +475,8 @@ mod platform {
 
     /// 抓屏 → BGRA 像素缓冲。
     fn grab_bgra(region: [i32; 4]) -> Result<(Vec<u8>, u32, u32), ComputerError> {
-        let w = (region[2] - region[0]) as i32;
-        let h = (region[3] - region[1]) as i32;
+        let w = region[2] - region[0];
+        let h = region[3] - region[1];
         unsafe {
             let screen_dc = GetDC(std::ptr::null_mut());
             if screen_dc.is_null() {
@@ -485,7 +484,7 @@ mod platform {
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
             let bitmap: HBITMAP = CreateCompatibleBitmap(screen_dc, w, h);
-            let old = SelectObject(mem_dc, bitmap as *mut core::ffi::c_void);
+            let old = SelectObject(mem_dc, bitmap);
 
             // CAPTUREBLT：把分层窗口（部分带透明/半透明的浮层）一并抓进来，
             // 否则某些窗口会以「空白」出现在截图里，模型据此判断不了界面。
@@ -515,7 +514,7 @@ mod platform {
             info.bmiHeader.biHeight = -h;
             info.bmiHeader.biPlanes = 1;
             info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB as u32;
+            info.bmiHeader.biCompression = BI_RGB;
 
             let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
             let copied = GetDIBits(
@@ -531,7 +530,7 @@ mod platform {
             // 无论成功与否都要释放 GDI 对象：抓屏是高频操作（GUI 自动化每秒可能多次），
             // 泄漏 DC/位图会很快耗尽 GDI 句柄（系统级上限 10000，撞上后整个进程画不出任何界面）。
             SelectObject(mem_dc, old);
-            DeleteObject(bitmap as *mut core::ffi::c_void);
+            DeleteObject(bitmap);
             DeleteDC(mem_dc);
             ReleaseDC(std::ptr::null_mut(), screen_dc);
 
@@ -641,7 +640,7 @@ mod platform {
     }
 
     /// 绝对坐标 → `SendInput` 归一化坐标。
-    fn abs_norm(x: i32, y: i32) -> (i32, i32) {
+    pub(super) fn abs_norm(x: i32, y: i32) -> (i32, i32) {
         let (vx, vy, vw, vh) = virtual_metrics();
         // 归一化公式与 Windows 文档一致：((absolute - virtual_origin) * 65535) / (size - 1)。
         // 分母必须减 1，否则右下角 1 像素永远点不到（经典 off-by-one）。
@@ -652,7 +651,7 @@ mod platform {
 
     fn send_mouse(dx: i32, dy: i32, flags: u32, data: u32) -> Result<(), ComputerError> {
         let input = INPUT {
-            r#type: INPUT_KEYBOARD as u32, // 结构体联合体：MOUSEINPUT 与 KEYBDINPUT 共用同一块内存
+            r#type: INPUT_KEYBOARD, // 结构体联合体：MOUSEINPUT 与 KEYBDINPUT 共用同一块内存
             Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
                 mi: MOUSEINPUT {
                     dx,
@@ -698,7 +697,7 @@ mod platform {
     }
 
     /// 修饰键名 → VK 码。
-    fn modifier_vk(name: &str) -> Option<VIRTUAL_KEY> {
+    pub(super) fn modifier_vk(name: &str) -> Option<VIRTUAL_KEY> {
         // 只接受修饰键；普通按键走 `key_vk`
         Some(match name {
             "ctrl" | "control" => 0x11,
@@ -710,7 +709,7 @@ mod platform {
     }
 
     /// 单键名 → VK 码（大小写不敏感；支持 a-z / 0-9 / 常用功能键与符号别名）。
-    fn key_vk(name: &str) -> Option<VIRTUAL_KEY> {
+    pub(super) fn key_vk(name: &str) -> Option<VIRTUAL_KEY> {
         let n = name.trim().to_ascii_lowercase();
         if n.len() == 1 {
             let c = n.chars().next()?;
@@ -758,7 +757,7 @@ mod platform {
     fn send_key(vk: VIRTUAL_KEY, up: bool) -> Result<(), ComputerError> {
         let flags: KEYBD_EVENT_FLAGS = if up { KEYEVENTF_KEYUP } else { 0 };
         let input = INPUT {
-            r#type: INPUT_KEYBOARD as u32,
+            r#type: INPUT_KEYBOARD,
             Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
                 ki: windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYBDINPUT {
                     wVk: vk,
@@ -843,7 +842,7 @@ mod platform {
                 ki.wScan = *u;
                 ki.dwFlags = KEYEVENTF_UNICODE;
                 let input = INPUT {
-                    r#type: INPUT_KEYBOARD as u32,
+                    r#type: INPUT_KEYBOARD,
                     Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 { ki },
                 };
                 let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
@@ -853,7 +852,7 @@ mod platform {
                 let mut up = ki;
                 up.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
                 let input_up = INPUT {
-                    r#type: INPUT_KEYBOARD as u32,
+                    r#type: INPUT_KEYBOARD,
                     Anonymous: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_0 { ki: up },
                 };
                 let sent_up =
@@ -982,6 +981,7 @@ mod tests {
 
     /// 越界显示器索引必须报错，不得静默回落到主屏——静默回落会让模型以为
     /// 「我截的是副屏」而实际拿到主屏，据此做的判断全错。
+    #[cfg(windows)]
     #[test]
     fn 显示器索引越界报错() {
         let err = platform::resolve_region(Some(999), None).unwrap_err();
@@ -992,6 +992,7 @@ mod tests {
     }
 
     /// region 校验：反向/零面积区域必须拒绝（BitBlt 对这类输入行为未定义）。
+    #[cfg(windows)]
     #[test]
     fn region非法被拒绝() {
         let err = platform::resolve_region(None, Some([100, 100, 100, 200])).unwrap_err();

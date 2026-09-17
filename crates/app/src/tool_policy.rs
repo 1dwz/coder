@@ -1255,8 +1255,18 @@ mod tests {
         assert!(!p2.allow_builtin("run_command"), "未勾选者应禁用");
         assert_eq!(
             p2.disabled_builtin().len(),
-            14,
-            "16 个内置工具中应恰有 2 个放行: {:?}",
+            // 单一来源推导：全部内置工具数 − 放行的 2 个（read_file / list_dir）。
+            // 不写死数字——新增工具（如 computer_*）时无需再回来改。
+            {
+                let mut all: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names()
+                    .into_iter()
+                    .chain(crate::tool_catalog::conditional_builtin_tool_names())
+                    .collect();
+                all.sort();
+                all.dedup();
+                all.len() - 2
+            },
+            "白名单放行 2 个后，禁用集应为「全部内置 − 2」: {:?}",
             p2.disabled_builtin()
         );
 
@@ -1480,8 +1490,12 @@ mod tests {
         );
     }
 
-    /// `disabled_builtin` 必须覆盖 16 个内置工具（9 个工具集 + 4 个计划/条件工具 + 3 个 Goal 工具）。
-    /// 漏掉追加项会导致「白名单模式下 use_skill / spawn_subagent 仍可用」。
+    /// `disabled_builtin` 必须覆盖**全部**内置工具（恒驻工具集 + 条件性工具 + Goal 工具）。
+    /// 漏掉追加项会导致「白名单模式下 use_skill / spawn_subagent / computer_* 仍可用」。
+    ///
+    /// 期望集合从**单一来源**推导（`BuiltinTools::builtin_tool_names()` 串联
+    /// `conditional_builtin_tool_names()`），不在此处重抄字面量——否则每次新增工具
+    /// 都要回来改这个数字，且改动者极易只改数字不改语义。
     #[test]
     fn 被禁内置清单覆盖全部内置工具() {
         let p = ToolPolicy::from_json(&serde_json::json!({
@@ -1489,27 +1503,33 @@ mod tests {
         }))
         .unwrap();
         let disabled = p.disabled_builtin();
+        // 白名单中一个都未放行 → 禁用集必须恰好等于全部内置工具名。
+        let mut expected: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names()
+            .into_iter()
+            .chain(crate::tool_catalog::conditional_builtin_tool_names())
+            .collect();
+        expected.sort();
+        expected.dedup();
+        // 抽样断言（保证测试失败时的报错可读，而不是只给一个集合差集）
         for n in [
             "read_file",
             "write_file",
             "list_dir",
             "edit_file",
             "run_command",
-            "run_background",
-            "wait_task",
-            "get_task_output",
-            "kill_task",
             "use_skill",
             "spawn_subagent",
-            "mcp_reconnect",
             "update_plan",
             "CreateGoal",
-            "GetGoal",
-            "UpdateGoal",
+            "computer_screenshot",
+            "computer_click",
         ] {
             assert!(disabled.contains(&n.to_string()), "应禁用 {n}: {disabled:?}");
         }
-        assert_eq!(disabled.len(), 16, "内置工具共 16 个: {disabled:?}");
+        assert_eq!(
+            disabled, expected,
+            "禁用集必须恰等于全部内置工具（单一来源推导）: {disabled:?}"
+        );
     }
 
     /// 本轮重构的**核心验收**：工具开关必须按会话 cwd 解析，而不是全进程共用一份。

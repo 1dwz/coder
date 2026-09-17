@@ -525,9 +525,22 @@ const TOOL_META = {
   write_file: { label: '写入文件', icon: 'pencil', kind: 'path', key: 'path' },
   edit_file: { label: '编辑文件', icon: 'pencil', kind: 'path', key: 'path' },
   list_dir: { label: '列出目录', icon: 'folder', kind: 'path', key: 'path' },
-  use_skill: { label: '读取技能', icon: 'file', kind: 'name', key: 'name' },
+  use_skill: { label: '读取技能', icon: 'file', kind: 'name', key: 'name', prefix: '技能' },
   spawn_subagent: { label: '派发子代理', icon: 'tool', kind: 'subagent' },
   update_plan: { label: '更新任务计划', icon: 'tool', kind: 'plan' },
+  // 电脑控制工具（仅支持图片输入的模型可见）。截图结果以图片形式附在随后的消息中，
+  // 由既有的 `bubble-images` 路径渲染，这里只需给出可读的标题与摘要。
+  computer_screenshot: { label: '截取屏幕', icon: 'file', kind: 'name', key: 'monitor', prefix: '显示器' },
+  computer_screens: { label: '列出显示器', icon: 'file', kind: 'name' },
+  computer_windows: { label: '列出窗口', icon: 'folder', kind: 'name' },
+  computer_focus: { label: '聚焦窗口', icon: 'tool', kind: 'name', key: 'handle', prefix: '窗口句柄' },
+  computer_click: { label: '鼠标点击', icon: 'tool', kind: 'xy', key: 'x' },
+  computer_move: { label: '移动鼠标', icon: 'tool', kind: 'xy', key: 'x' },
+  computer_drag: { label: '鼠标拖拽', icon: 'tool', kind: 'xy', key: 'x1' },
+  computer_scroll: { label: '滚动滚轮', icon: 'tool', kind: 'name', key: 'delta', prefix: '格数' },
+  computer_keys: { label: '发送按键', icon: 'terminal', kind: 'name', key: 'keys', prefix: '按键' },
+  computer_type: { label: '输入文本', icon: 'terminal', kind: 'name', key: 'text', prefix: '文本' },
+  computer_clipboard: { label: '读取剪贴板', icon: 'file', kind: 'name' },
 }
 
 function parseJson(s) { try { return JSON.parse(s) } catch { return null } }
@@ -548,6 +561,24 @@ function backfillToolArgs(msgs) {
       ? { ...m, tool_args: argsById[m.tool_call_id] }
       : m,
   )
+}
+
+/// 电脑控制坐标摘要：把工具参数里的坐标编成一行可读文本。
+/// 原因：这组工具的入参是裸数字（`x`/`y`/`x1`/`y1`…），直接 `args[key]` 只能显示一个数，
+/// 无法看出「点哪里」「从哪拖到哪」；且这组工具的正确用法依赖模型理解坐标，用户看卡片
+/// 也要能一眼核对坐标对不对。
+function describeComputerPoint(toolName, args) {
+  if (toolName === 'computer_drag') {
+    return `(${args.x1}, ${args.y1}) → (${args.x2}, ${args.y2})`
+  }
+  const parts = []
+  if (args.x != null) parts.push(`x=${args.x}`)
+  if (args.y != null) parts.push(`y=${args.y}`)
+  if (toolName === 'computer_click') {
+    if (args.button && args.button !== 'left') parts.push(String(args.button))
+    if (args.clicks && args.clicks !== 1) parts.push(`×${args.clicks}`)
+  }
+  return parts.length ? parts.join(' ') : '（未指定坐标）'
 }
 
 /// wait_task / get_task_output / kill_task 摘要：关联同组 run_background 的真实命令，否则显示裸 task_id。
@@ -779,6 +810,8 @@ const ToolRow = React.memo(function ToolRow({ msg }) {
     summary = tasks.length ? `${tasks.length} 个子任务` : (args.task || '')
   } else if (msg.tool_name === 'wait_task' || msg.tool_name === 'get_task_output' || msg.tool_name === 'kill_task') {
     summary = describeTaskCard(msg, args, meta)
+  } else if (meta.kind === 'xy') {
+    summary = describeComputerPoint(msg.tool_name, args)
   } else {
     summary = args[meta.key] || ''
   }
@@ -830,7 +863,8 @@ const ToolRow = React.memo(function ToolRow({ msg }) {
         {meta.kind === 'command' && args.command && <CodeBlock lang="bash" code={String(args.command)} />}
         {meta.kind === 'path' && args.path && changeSets.length === 0 && <div className="kv">路径：<code>{String(args.path)}</code></div>}
         {changeSets.length > 0 && <FileChangePreview toolName={msg.tool_name} args={args} res={res} />}
-        {meta.kind === 'name' && summary && <div className="kv">技能：<code>{String(summary)}</code></div>}
+        {meta.kind === 'name' && summary && <div className="kv">{meta.prefix || '名称'}：<code>{String(summary)}</code></div>}
+        {meta.kind === 'xy' && <div className="kv">坐标：<code>{describeComputerPoint(msg.tool_name, args)}</code></div>}
         {meta.kind === 'subagent' && Array.isArray(args.tasks) && args.tasks.map((t, i) => (
           <div key={i} className="kv">子任务 {i + 1}：<code>{String(t.name || t.task || '')}</code></div>
         ))}
