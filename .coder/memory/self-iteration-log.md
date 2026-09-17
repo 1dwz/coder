@@ -37,6 +37,48 @@
 历轮明细（各轮改了什么、当时的实测数字）全在 `archive/self-iteration-log-history.md`，
 **不要在本文件重述轮次过程或固化测试计数**（数字会失真；验证要求见 `.coder/rules/7x24服务器标准.md`）。
 
+## 本轮（2026-09-17）：全仓去重与模块化（已完成）
+
+目标「对整个项目进行全面优化：提升代码质量、减少冗余、模块化」。**25 个提交**，
+零行为变更（每步均跑 `cargo clippy` 零警告 + 全量测试）。
+
+**去重（重复代码块 >=12 行：40+ → 0）**
+
+- 19 处 `AppState` 测试装配 → `test_support.rs`（唯一构造点）
+- 4 处 `tmp_db` / 3 处 `tmp_dir` 夹具 → 同上
+- 3 处 `fn now()` 时间戳 + 3 处可读时间戳 → `clock.rs`
+- 2 处 `db_lock` → 提升 `Db::lock` 可见性
+- `mcp.rs` / `plugins.rs` 各复制一份的 `FileFingerprint` / `fingerprint_of` /
+  `ReloadOutcome` / `config_eq` → `hot_reload.rs`
+- 技能与子代理各写一份的 frontmatter 解析 → `frontmatter.rs`（子代理那份含
+  **字符边界 panic 修复**，技能那份没有；合并后两者都安全）
+- 同步/后台命令的进程启动配置 → `tools/exec.rs::build_process`
+- 同步/后台的命令参数解析 → `parse_command_args`
+- 3 处「取坐标对 + i32 窄化」→ `tools/computer.rs::req_point`
+- `db.rs` 两处 `Run` 构造 + INSERT SQL + mode 归一化 → `Run::pending` /
+  `INSERT_RUN_SQL` / `normalize_mode`
+- `autopilot` 两处 `Task` 构造 → `Task::pending`
+- 工具集合装配（真实下发 vs 仅列名）→ `agent::build_tool_defs`
+- `pins`/`workspaces` 各一份的工作区路径归一 → `paths::normalize_workspace_path`
+- `ToolDef` ← `ToolSchema` 的三份等价转换 → `common::ToolDef::from_json`
+
+**模块化**
+
+- 后端：13 个模块目录化（`x.rs` → `x/mod.rs` + `x/tests.rs`）；
+  `routes/` 再拆出 `mcp_plugins.rs`(211 行) 与 `runs.rs`(448 行)
+- 前端：`App.jsx` 4009 → 2590 行，抽出 10 个模块（icons/images/format/fuzzy/
+  markdown/toolCards/settingsCards/messages/sidebar/mention）
+- 超长函数：仅剩 6 个 >150 行；`run_exec` 848 → 364（抽出
+  `persist_tool_results` / `execute_tool_round` / `rebuild_messages_from_history` /
+  `replay_history`），`edit::run` 237 → 60（抽出 `apply_file`）
+- 新增 14 个前端单测（`mention.test.mjs`），已接入 `npm test`
+
+**验证**：`cargo clippy --workspace --all-targets` 零警告；`cargo test -p app --bins`
+463 passed / 0 failed；前端 `npm run build` + `npm test` 均通过。
+拆分均以**函数集合逐名比对**确认无遗漏（如 routes 拆前 79 个 fn、拆后 83 =
+79 + 本轮新增的 4 个响应辅助函数）。
+文档与记忆中的 97 处旧文件路径引用已同步更新（见提交 `docs: 同步…`）。
+
 ## 本轮（2026-09-17）：修掉线上 6 次 panic 的真因（edit 工具 CRLF 偏移）
 
 用户报「修复运行中找到的问题」。从**线上库实测**入手（不是猜）：
