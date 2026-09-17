@@ -44,6 +44,20 @@ impl ReloadOutcome {
     pub fn has_changes(&self) -> bool {
         !(self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty())
     }
+
+    /// 有变更时打一条 info 日志（无变更时**不输出**，避免每轮轮询刷屏）。
+    ///
+    /// `scope` 是日志里的主题词（"MCP" / "插件"），使同一份格式在两套子系统里保持一致。
+    pub fn log_if_changed(&self, scope: &str) {
+        if self.has_changes() {
+            tracing::info!(
+                added = self.added.len(),
+                changed = self.changed.len(),
+                removed = self.removed.len(),
+                "{scope} 配置热重载完成"
+            );
+        }
+    }
 }
 
 /// 用序列化后的 JSON 比较两个配置是否等价。

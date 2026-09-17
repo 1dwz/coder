@@ -348,19 +348,13 @@ impl McpManager {
         if !to_connect.is_empty() {
             self.connect_many(&to_connect).await;
         }
-        if !(added.is_empty() && changed.is_empty() && removed.is_empty()) {
-            tracing::info!(
-                added = added.len(),
-                changed = changed.len(),
-                removed = removed.len(),
-                "MCP 配置热重载完成"
-            );
-        }
-        ReloadOutcome {
+        let outcome = ReloadOutcome {
             added,
             changed,
             removed,
-        }
+        };
+        outcome.log_if_changed("MCP");
+        outcome
     }
 
     /// 启动时连接全部 eager server（并发），lazy 留待 ensure_all_connected.

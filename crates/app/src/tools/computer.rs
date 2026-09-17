@@ -119,6 +119,26 @@ fn req_i64(args: &serde_json::Value, key: &str) -> Result<i64, ExecuteResponse> 
     })
 }
 
+/// 取一对坐标参数（`key_x` / `key_y`），并窄化到 `i32`。
+///
+/// 三个坐标类工具（click / move / drag）逐字重复了同一段「取两参数 → 窄化 → 报错」——
+/// 两处报错文案（缺参数 / 超出范围）必须完全一致，否则模型面对的纠错提示会随工具而异。
+#[allow(clippy::result_large_err)]
+fn req_point(
+    args: &serde_json::Value,
+    key_x: &str,
+    key_y: &str,
+) -> Result<(i32, i32), ExecuteResponse> {
+    let (x, y) = match (req_i64(args, key_x), req_i64(args, key_y)) {
+        (Ok(x), Ok(y)) => (x, y),
+        (Err(e), _) | (_, Err(e)) => return Err(e),
+    };
+    match (i32::try_from(x), i32::try_from(y)) {
+        (Ok(x), Ok(y)) => Ok((x, y)),
+        _ => Err(ExecuteResponse::err("坐标超出 32 位整数范围")),
+    }
+}
+
 /// 解析 `region` 参数：`[left, top, right, bottom]`（相对所选显示器左上角，物理像素）。
 #[allow(clippy::result_large_err)]
 fn parse_region(args: &serde_json::Value) -> Result<Option<[i32; 4]>, ExecuteResponse> {
@@ -342,13 +362,9 @@ async fn click(args: &serde_json::Value) -> ExecuteResponse {
     if let Err(why) = ensure_desktop() {
         return ExecuteResponse::err(why);
     }
-    let (x, y) = match (req_i64(args, "x"), req_i64(args, "y")) {
-        (Ok(x), Ok(y)) => (x, y),
-        (Err(e), _) | (_, Err(e)) => return e,
-    };
-    let (x, y) = match (i32::try_from(x), i32::try_from(y)) {
-        (Ok(x), Ok(y)) => (x, y),
-        _ => return ExecuteResponse::err("坐标超出 32 位整数范围"),
+    let (x, y) = match req_point(args, "x", "y") {
+        Ok(p) => p,
+        Err(e) => return e,
     };
     let button = match parse_button(args) {
         Ok(b) => b,
@@ -398,13 +414,9 @@ async fn move_mouse(args: &serde_json::Value) -> ExecuteResponse {
     if let Err(why) = ensure_desktop() {
         return ExecuteResponse::err(why);
     }
-    let (x, y) = match (req_i64(args, "x"), req_i64(args, "y")) {
-        (Ok(x), Ok(y)) => (x, y),
-        (Err(e), _) | (_, Err(e)) => return e,
-    };
-    let (x, y) = match (i32::try_from(x), i32::try_from(y)) {
-        (Ok(x), Ok(y)) => (x, y),
-        _ => return ExecuteResponse::err("坐标超出 32 位整数范围"),
+    let (x, y) = match req_point(args, "x", "y") {
+        Ok(p) => p,
+        Err(e) => return e,
     };
     match computer::mouse_move(x, y) {
         Ok(()) => ExecuteResponse::ok(format!("鼠标已移动到 ({x}, {y})")),
@@ -417,24 +429,14 @@ async fn drag(args: &serde_json::Value) -> ExecuteResponse {
     if let Err(why) = ensure_desktop() {
         return ExecuteResponse::err(why);
     }
-    let (x1, y1) = match (req_i64(args, "x1"), req_i64(args, "y1")) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => return e,
+    let (x1, y1) = match req_point(args, "x1", "y1") {
+        Ok(p) => p,
+        Err(e) => return e,
     };
-    let (x2, y2) = match (req_i64(args, "x2"), req_i64(args, "y2")) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => return e,
+    let (x2, y2) = match req_point(args, "x2", "y2") {
+        Ok(p) => p,
+        Err(e) => return e,
     };
-    let pts = match (
-        i32::try_from(x1),
-        i32::try_from(y1),
-        i32::try_from(x2),
-        i32::try_from(y2),
-    ) {
-        (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
-        _ => return ExecuteResponse::err("坐标超出 32 位整数范围"),
-    };
-    let (x1, y1, x2, y2) = pts;
     let steps = args.get("steps").and_then(|v| v.as_i64()).unwrap_or(12);
     // 步数下界 2：只发一次「起点 → 终点」的瞬移，绝大多数程序的拖拽识别逻辑
     // （依赖多次 MOVE 的轨迹）不会触发，表现为「拖不动」。上界 60：再多只是变慢。

@@ -279,6 +279,51 @@ pub struct Run {
     pub finished_at: Option<String>,
 }
 
+/// 插入新 run 的 SQL。
+///
+/// `Db::create_run`（测试用）与 `Db::create_run_if_idle`（生产路径）必须用**逐字相同**
+/// 的列清单与值绑定，否则两条路径产出的行会在列语义上分叉。
+const INSERT_RUN_SQL: &str =
+    "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+     VALUES(?1,?2,?3,?4,?5,NULL,'pending',NULL,NULL,?6,?6,NULL)";
+
+impl Run {
+    /// 一条刚插入、尚未开始的 run（内存视图，字段须与 [`INSERT_RUN_SQL`] 写入的列一致）。
+    pub(crate) fn pending(
+        id: String,
+        session_id: &str,
+        user_content: &str,
+        mode: Option<String>,
+        images: Option<&str>,
+        ts: String,
+    ) -> Self {
+        Self {
+            id,
+            session_id: session_id.into(),
+            user_content: user_content.into(),
+            mode,
+            images: images.map(String::from),
+            user_message_id: None,
+            status: "pending".into(),
+            phase: None,
+            error: None,
+            created_at: ts.clone(),
+            updated_at: ts,
+            finished_at: None,
+        }
+    }
+}
+
+/// 归一化 `mode` 参数：去空白后为空则视为未指定（存 NULL）。
+///
+/// 两条创建路径必须同口径：否则空串会被当成「有 mode」落库，读取时又因 `Option` 语义
+/// 不可区分，导致行为取决于走哪条路径。
+fn normalize_mode(mode: Option<&str>) -> Option<String> {
+    mode.map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+}
+
 /// 侧栏运行标记（联查最新 run 的摘要）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunBrief {
@@ -662,29 +707,19 @@ impl Db {
     ) -> anyhow::Result<Run> {
         let id = make_run_id();
         let ts = now();
-        let mode = mode
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_string);
+        let mode = normalize_mode(mode);
         self.lock()?.execute(
-            "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
-             VALUES(?1,?2,?3,?4,?5,NULL,'pending',NULL,NULL,?6,?6,NULL)",
+            INSERT_RUN_SQL,
             rusqlite::params![id, session_id, user_content, mode, images, ts],
         )?;
-        Ok(Run {
+        Ok(Run::pending(
             id,
-            session_id: session_id.into(),
-            user_content: user_content.into(),
+            session_id,
+            user_content,
             mode,
-            images: images.map(String::from),
-            user_message_id: None,
-            status: "pending".into(),
-            phase: None,
-            error: None,
-            created_at: ts.clone(),
-            updated_at: ts,
-            finished_at: None,
-        })
+            images,
+            ts,
+        ))
     }
 
     pub fn get_run(&self, id: &str) -> anyhow::Result<Option<Run>> {
@@ -1018,10 +1053,7 @@ impl Db {
     ) -> anyhow::Result<Run> {
         let id = make_run_id();
         let ts = now();
-        let mode_owned = mode
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map(str::to_string);
+        let mode_owned = normalize_mode(mode);
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         // 事务内检查：与索引同条件（pending/running 视为活跃）
@@ -1037,25 +1069,18 @@ impl Db {
             anyhow::bail!("该会话已有任务在运行中（{active_id}），请等待完成或取消后再发送");
         }
         tx.execute(
-            "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
-             VALUES(?1,?2,?3,?4,?5,NULL,'pending',NULL,NULL,?6,?6,NULL)",
+            INSERT_RUN_SQL,
             rusqlite::params![id, session_id, user_content, mode_owned, images, ts],
         )?;
         tx.commit()?;
-        Ok(Run {
+        Ok(Run::pending(
             id,
-            session_id: session_id.into(),
-            user_content: user_content.into(),
-            mode: mode_owned,
-            images: images.map(String::from),
-            user_message_id: None,
-            status: "pending".into(),
-            phase: None,
-            error: None,
-            created_at: ts.clone(),
-            updated_at: ts,
-            finished_at: None,
-        })
+            session_id,
+            user_content,
+            mode_owned,
+            images,
+            ts,
+        ))
     }
 
     /// 事件重放：run_id 且 id > after_id，按 id 升序。
