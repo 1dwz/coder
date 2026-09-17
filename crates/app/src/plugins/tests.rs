@@ -1,0 +1,732 @@
+//! `plugins` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被测试淹没）。
+
+use super::*;
+
+/// 影子检测：插件工具名与内置工具同名时会被 `tool_catalog` 的去重遮蔽。
+/// 这里验证 `builtin_tool_names()` 能正确识别出这些名字（插件侧据此打告警）。
+#[test]
+fn 内置工具名清单可用于影子检测() {
+    let names = crate::tools::BuiltinTools::builtin_tool_names();
+    for expect in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "run_command",
+    ] {
+        assert!(
+            names.iter().any(|n| n == expect),
+            "内置工具名清单应含 `{expect}`: {names:?}"
+        );
+    }
+    // 不含需要实例才能产出的动态项，也不含命名空间前缀
+    assert!(
+        names
+            .iter()
+            .all(|n| !n.starts_with("ex__") && !n.starts_with("mcp__")),
+        "内置清单不应含外部命名空间前缀: {names:?}"
+    );
+    assert!(!names.is_empty());
+}
+
+/// 端到端：插件注册了与内置同名的工具时**仍应连接成功**（影子只告警、不阻断），
+/// 且其全名带 `ex__` 前缀因而与内置名不冲突。
+#[tokio::test]
+async fn 插件与内置同名_仍连接且全名带前缀() {
+    let manifest = r#"{
+        "name": "shadow",
+        "tools": [ { "name": "read_file", "description": "插件版读取" } ]
+    }"#;
+    let (base, handle) = spawn_mock_plugin(manifest.to_string()).await;
+    let dir = tmp_dir("shadow");
+    std::fs::write(
+        dir.join("plugins.json"),
+        format!(r#"{{ "plugins": [ {{ "name": "shadow", "url": "{base}" }} ] }}"#),
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    mgr.connect_eager().await;
+    let st = mgr.status().await;
+    assert_eq!(
+        st[0]["status"],
+        serde_json::json!("connected"),
+        "与内置同名不应阻断连接（仅告警）: {st:?}"
+    );
+    assert_eq!(
+        st[0]["tools"],
+        serde_json::json!(["ex__shadow__read_file"]),
+        "全名必须带 ex__ 前缀，不得裸用内置名"
+    );
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 运行一个极简 mock 插件服务器（真实 HTTP，不 mock 网络栈），返回其根地址。
+/// 端点：`GET /manifest`（返回传入的 manifest 正文）、`POST /tools/<tool>/invoke`
+/// （回显收到的会话上下文头与请求体，便于断言 coder 是否真发了这些值）。
+async fn spawn_mock_plugin(manifest: String) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::extract::Path as AxumPath;
+    use axum::http::HeaderMap;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::{get, post};
+    use axum::Router;
+
+    async fn invoke_handler(
+        AxumPath(tool): AxumPath<String>,
+        headers: HeaderMap,
+        axum::Json(args): axum::Json<serde_json::Value>,
+    ) -> Response {
+        let get = |k: &str| {
+            headers
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string()
+        };
+        let (session, cwd) = (get("x-coder-session-id"), get("x-coder-cwd"));
+        axum::Json(serde_json::json!({
+            "content": format!("tool={tool} session={session} cwd={cwd} args={args}")
+        }))
+        .into_response()
+    }
+
+    let manifest = std::sync::Arc::new(manifest);
+    let app = Router::new()
+        .route(
+            "/manifest",
+            get(move || {
+                let m = manifest.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        (*m).clone(),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route("/tools/:tool/invoke", post(invoke_handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    crate::test_support::fresh_temp_dir(&format!("plugin-{tag}"))
+}
+
+/// 热重载：新增 / 变更 / 删除条目都按差量对账，且未变的条目**不重连**。
+///
+/// 这是「AI 自己写 plugins.json 指向自建插件服务器、无需重启即可调试」的核心保障。
+#[tokio::test]
+async fn 热重载_增删改按差量对账() {
+    let dir = tmp_dir("hotreload");
+    // 起始：一个 disabled 插件（避免触网）
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "a", "url": "http://127.0.0.1:1", "enabled": false } ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    assert_eq!(mgr.status().await.len(), 1);
+
+    // ① 文件未变 → 不重载（返回 None）
+    assert!(
+        mgr.reload_if_changed().await.is_none(),
+        "文件未变不应触发重载"
+    );
+
+    // ② 新增一个条目 → 重载并报告 added
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [
+            { "name": "a", "url": "http://127.0.0.1:1", "enabled": false },
+            { "name": "b", "url": "http://127.0.0.1:2", "enabled": false }
+        ] }"#,
+    )
+    .unwrap();
+    let out = mgr.reload_if_changed().await.expect("文件变化应触发重载");
+    assert_eq!(out.added, vec!["b".to_string()], "{out:?}");
+    assert!(out.changed.is_empty() && out.removed.is_empty());
+    assert!(out.has_changes());
+    assert_eq!(mgr.status().await.len(), 2);
+
+    // ③ 改 b 的 url → 报告 changed，a 不受影响
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [
+            { "name": "a", "url": "http://127.0.0.1:1", "enabled": false },
+            { "name": "b", "url": "http://127.0.0.1:99", "enabled": false }
+        ] }"#,
+    )
+    .unwrap();
+    let out = mgr.reload_if_changed().await.expect("应触发重载");
+    assert_eq!(out.changed, vec!["b".to_string()], "{out:?}");
+    let st = mgr.status().await;
+    let b = st.iter().find(|s| s["name"] == "b").unwrap();
+    assert_eq!(b["url"], serde_json::json!("http://127.0.0.1:99"));
+
+    // ④ 删掉 a → 报告 removed
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "b", "url": "http://127.0.0.1:99", "enabled": false } ] }"#,
+    )
+    .unwrap();
+    let out = mgr.reload_if_changed().await.expect("应触发重载");
+    assert_eq!(out.removed, vec!["a".to_string()], "{out:?}");
+    assert_eq!(mgr.status().await.len(), 1);
+
+    // ⑤ 删掉整个文件 → 全部移除（且不 panic）
+    std::fs::remove_file(dir.join("plugins.json")).unwrap();
+    let out = mgr.reload_if_changed().await.expect("文件删除应触发重载");
+    assert_eq!(out.removed, vec!["b".to_string()], "{out:?}");
+    assert!(mgr.status().await.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 文件损坏时热重载不得清空已有条目之外的运行时状态，也不得 panic。
+/// （解析失败 → 视作空列表 → 全部 removed；这是既有的「配置损坏不阻塞」语义。）
+#[tokio::test]
+async fn 热重载_文件损坏不panic() {
+    let dir = tmp_dir("hotreload-bad");
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "ok", "url": "http://127.0.0.1:1", "enabled": false } ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    assert_eq!(mgr.status().await.len(), 1);
+    // 写坏文件
+    std::fs::write(dir.join("plugins.json"), "{ not json").unwrap();
+    let out = mgr.reload_if_changed().await.expect("损坏文件也应变指纹");
+    assert_eq!(out.removed, vec!["ok".to_string()], "{out:?}");
+    // 修好后能恢复
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "fixed", "url": "http://127.0.0.1:1", "enabled": false } ] }"#,
+    )
+    .unwrap();
+    let out = mgr.reload_if_changed().await.expect("修复后应重载");
+    assert_eq!(out.added, vec!["fixed".to_string()], "{out:?}");
+    assert_eq!(mgr.status().await.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 指纹在重载后必须刷新：否则同一份文件会被每轮重复重载。
+#[tokio::test]
+async fn 热重载_重载后指纹刷新不重复触发() {
+    let dir = tmp_dir("hotreload-fp");
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "x", "url": "http://127.0.0.1:1", "enabled": false } ] }"#,
+    )
+    .unwrap();
+    assert!(mgr.reload_if_changed().await.is_some(), "首次应重载");
+    // 文件未再变化 → 不得再触发（指纹已刷新）
+    assert!(
+        mgr.reload_if_changed().await.is_none(),
+        "重载后指纹未刷新，会每轮重复重载"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 全名构造_带ex命名空间前缀() {
+    // 插件全名以 `ex__` 开头，与 MCP 的 `mcp__` 命名空间互不重叠（撞名回归护栏）
+    assert_eq!(
+        full_tool_name("github", "search_code"),
+        "ex__github__search_code"
+    );
+    assert!(
+        !full_tool_name("github", "search_code").starts_with("mcp__"),
+        "插件全名不得与 MCP mcp__ 命名空间重叠"
+    );
+}
+
+#[test]
+fn 拆全名_剥离ex前缀后按首个分隔符() {
+    assert_eq!(
+        split_full_name("ex__github__list_repos"),
+        Some(("github".into(), "list_repos".into()))
+    );
+    assert_eq!(
+        split_full_name("ex__gh__get_me_v2"),
+        Some(("gh".into(), "get_me_v2".into()))
+    );
+    // 无 ex__ 前缀（MCP mcp__ / 内置名）→ None，回落内置分发
+    assert_eq!(split_full_name("github__list_repos"), None);
+    assert_eq!(split_full_name("mcp__github__list_repos"), None);
+    assert_eq!(split_full_name("noseparator"), None);
+    assert_eq!(split_full_name("ex__plugin__"), None);
+    assert_eq!(split_full_name("ex____tool"), None);
+}
+
+#[test]
+fn 端点拼接_不产生双斜杠() {
+    assert_eq!(
+        endpoint("http://127.0.0.1:1234", "manifest"),
+        "http://127.0.0.1:1234/manifest"
+    );
+    assert_eq!(
+        endpoint("http://127.0.0.1:1234/", "/manifest"),
+        "http://127.0.0.1:1234/manifest"
+    );
+    assert_eq!(
+        endpoint("http://h/p", "tools/x/invoke"),
+        "http://h/p/tools/x/invoke"
+    );
+}
+
+#[test]
+fn 结果文本_支持content包装与纯文本() {
+    assert_eq!(extract_result_text("hello"), "hello");
+    assert_eq!(extract_result_text(""), "");
+    assert_eq!(extract_result_text("  {\"content\":\"ok\"}  "), "ok");
+    // 其它 JSON 原样返回（不做假设）
+    assert_eq!(extract_result_text("{\"a\":1}"), "{\"a\":1}");
+}
+
+#[test]
+fn 配置解析_vars与enabled默认() {
+    let text = r#"{
+        "plugins": [
+            { "name": "github", "url": "http://127.0.0.1:1234", "vars": { "token": "ghp_x" } },
+            { "name": "notes", "url": "http://127.0.0.1:5678", "enabled": false }
+        ]
+    }"#;
+    let cfg: PluginConfigFile = serde_json::from_str(text).expect("解析 plugins.json");
+    assert_eq!(cfg.plugins.len(), 2);
+    assert_eq!(
+        cfg.plugins[0].vars.get("token").map(String::as_str),
+        Some("ghp_x")
+    );
+    assert!(cfg.plugins[0].enabled, "enabled 缺省为 true");
+    assert!(!cfg.plugins[1].enabled);
+    // 序列化不泄漏 vars 之外的字段，且空 vars 不写出
+    let out = serde_json::to_string(&cfg.plugins[1]).unwrap();
+    assert!(!out.contains("vars"));
+}
+
+/// BOM / UTF-16 编码的 `plugins.json` 必须能正常加载（回归护栏，同 mcp.json）。
+///
+/// 旧实现用 `std::fs::read_to_string`：UTF-16LE（记事本「Unicode」）直接 Err、
+/// UTF-8+BOM 被 serde_json 拒绝——两条路径都让**整个插件配置被静默丢弃**。
+#[test]
+fn bom与utf16编码的插件配置可加载() {
+    let body = r#"{ "plugins": [ { "name": "demo", "url": "http://127.0.0.1:1" } ] }"#;
+    let http = reqwest::Client::new();
+
+    // ① UTF-8 BOM
+    let dir = tmp_dir("bom8");
+    let mut bom8 = vec![0xEF, 0xBB, 0xBF];
+    bom8.extend_from_slice(body.as_bytes());
+    std::fs::write(dir.join("plugins.json"), &bom8).unwrap();
+    let mgr = PluginManager::load(&dir, http.clone());
+    assert_eq!(
+        mgr.plugins.blocking_read().len(),
+        1,
+        "UTF-8 BOM 的 plugins.json 应被加载（旧实现→0 个插件）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // ② UTF-16LE（含 BOM）
+    let dir16 = tmp_dir("bom16");
+    let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+    for u in body.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(dir16.join("plugins.json"), &utf16).unwrap();
+    let mgr16 = PluginManager::load(&dir16, http);
+    assert_eq!(
+        mgr16.plugins.blocking_read().len(),
+        1,
+        "UTF-16LE 的 plugins.json 应被加载"
+    );
+    let _ = std::fs::remove_dir_all(&dir16);
+}
+
+#[tokio::test]
+async fn 非法插件名被跳过_重复名只留首个() {
+    let dir = tmp_dir("namecheck");
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [
+            { "name": "", "url": "http://127.0.0.1:1" },
+            { "name": "a__b", "url": "http://127.0.0.1:1" },
+            { "name": "dup", "url": "http://127.0.0.1:1" },
+            { "name": "dup", "url": "http://127.0.0.1:2" }
+        ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    let status = mgr.status().await;
+    assert_eq!(status.len(), 1, "仅保留首个合法且不重复的插件: {status:?}");
+    assert_eq!(status[0]["name"], serde_json::json!("dup"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 未配置插件名 → None（回落内置）；已配置但未连接 → 结构化错误；无分隔符 → None。
+#[tokio::test]
+async fn 未配置返回None_未连接返回错误() {
+    let dir = tmp_dir("fallback");
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "down", "url": "http://127.0.0.1:1" } ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    assert!(mgr
+        .call_by_full_name("ex__ghost__do", &serde_json::json!({}), "s", "D:/w")
+        .await
+        .is_none());
+    assert!(mgr
+        .call_by_full_name("read_file", &serde_json::json!({}), "s", "D:/w")
+        .await
+        .is_none());
+    let r = mgr
+        .call_by_full_name("ex__down__x", &serde_json::json!({}), "s", "D:/w")
+        .await
+        .expect("已配置但未连接应返回结构化错误");
+    assert_eq!(r["ok"], serde_json::json!(false));
+    assert!(r["error"].as_str().unwrap().contains("未连接"));
+    assert_eq!(r["plugin"]["name"], serde_json::json!("down"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `health_stats` 的计数口径：`total` 为**配置条目总数**（含 disabled）；
+/// `connected`/`idle`/`failed` 只统计**启用**条目——禁用条目不得混入 `idle`
+/// （否则「插件全被禁用」会被误读为「插件全部未连接」，且 `idle` 不再是
+/// 「已启用但未连上」的信号）。
+///
+/// 逐条断言各自开一个管理器（每个只做一次状态变更后立即断言），避免 `set_enabled`
+/// 的「启用即重连」副作用污染后续期望。
+#[tokio::test]
+async fn 健康计数_禁用计入total不计入idle() {
+    let http = || reqwest::Client::new();
+    // 三个条目：两个启用、一个禁用；都指向不可达地址（不会真连，除非被显式启用）
+    let config = r#"{ "plugins": [
+        { "name": "a", "url": "http://127.0.0.1:1" },
+        { "name": "b", "url": "http://127.0.0.1:1" },
+        { "name": "off", "url": "http://127.0.0.1:1", "enabled": false }
+    ] }"#;
+
+    // ① 未连接：total=3（含禁用），两个启用条目 idle，禁用条目只计 total
+    let dir = tmp_dir("health-init");
+    std::fs::write(dir.join("plugins.json"), config).unwrap();
+    let mgr = PluginManager::load(&dir, http());
+    assert_eq!(
+        mgr.health_stats().await,
+        (3, 0, 2, 0),
+        "未连接前：启用条目均为 idle，禁用条目只计 total"
+    );
+
+    // ② 禁用使该条目从 idle 归零，但仍留在 total（核心口径）
+    mgr.set_enabled("a", false).await.unwrap();
+    assert_eq!(
+        mgr.health_stats().await,
+        (3, 0, 1, 0),
+        "禁用 a 后它既不计入 idle 也不计入 failed，仍在 total 中"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // ③ 全部禁用 → total 仍为 3，而 connected/idle/failed 全为 0
+    let dir2 = tmp_dir("health-all-off");
+    std::fs::write(dir2.join("plugins.json"), config).unwrap();
+    let mgr2 = PluginManager::load(&dir2, http());
+    mgr2.set_enabled("a", false).await.unwrap();
+    mgr2.set_enabled("b", false).await.unwrap();
+    assert_eq!(
+        mgr2.health_stats().await,
+        (3, 0, 0, 0),
+        "全部禁用时 total 仍为 3，其余计数为 0"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// 连接失败不残留 connecting（状态机收敛），且不影响其它插件。
+#[tokio::test]
+async fn 连接失败收敛为failed() {
+    let dir = tmp_dir("converge");
+    // 端口 1 必然连不上
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "bad", "url": "http://127.0.0.1:1" } ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    mgr.connect_eager().await;
+    let st = mgr.status().await;
+    assert_eq!(st[0]["status"], serde_json::json!("failed"));
+    assert!(st[0]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 端到端：真实 HTTP mock 插件 → 连接拉取工具 → 按全名调用 →
+/// 验证 coder **主动发送**了会话/工作目录请求头，以及 `_coder` JSON body 信封
+/// （模型不构造这些参数）。
+#[tokio::test]
+async fn 端到端_连接manifest与调用并主动发送上下文头() {
+    let manifest = r#"{
+        "name": "mock",
+        "version": "1.0.0",
+        "instructions": "调用 mock 工具前先确认参数完整。",
+        "tools": [
+            { "name": "echo", "description": "回显", "parameters": { "type": "object", "properties": { "x": {"type":"string"} } } }
+        ]
+    }"#;
+    let (base, handle) = spawn_mock_plugin(manifest.to_string()).await;
+    let dir = tmp_dir("e2e");
+    std::fs::write(
+        dir.join("plugins.json"),
+        format!(
+            r#"{{ "plugins": [ {{ "name": "mock", "url": "{base}", "vars": {{ "token": "secret-tok" }} }} ] }}"#
+        ),
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    mgr.connect_eager().await;
+
+    let st = mgr.status().await;
+    assert_eq!(
+        st[0]["status"],
+        serde_json::json!("connected"),
+        "应连接成功: {st:?}"
+    );
+    assert_eq!(st[0]["tools"], serde_json::json!(["ex__mock__echo"]));
+    // 状态不泄漏 vars 值（只有键名）
+    let dumped = serde_json::to_string(&st).unwrap();
+    assert!(
+        !dumped.contains("secret-tok"),
+        "状态不得泄漏变量值: {dumped}"
+    );
+    assert_eq!(st[0]["vars_keys"], serde_json::json!(["token"]));
+
+    // 指令片段可用于 system prompt
+    let snippets = mgr.instruction_snippets().await;
+    assert_eq!(snippets.len(), 1);
+    assert_eq!(snippets[0].0, "mock");
+    assert!(snippets[0].1.contains("先确认参数完整"));
+
+    // 调用：args 只含业务参数；session/cwd/token 走请求头
+    let r = mgr
+        .call_by_full_name(
+            "ex__mock__echo",
+            &serde_json::json!({ "x": "hi" }),
+            "sess-123",
+            "D:/MyFiles/workspace/rust/coder",
+        )
+        .await
+        .expect("已连接插件应返回结果");
+    assert_eq!(r["ok"], serde_json::json!(true), "{r}");
+    let out = r["output"].as_str().unwrap();
+    assert!(
+        out.contains("session=sess-123"),
+        "coder 必须主动发会话 id: {out}"
+    );
+    assert!(
+        out.contains("cwd=D:/MyFiles/workspace/rust/coder"),
+        "coder 必须主动发工作目录: {out}"
+    );
+    assert!(
+        out.contains("\"_coder\":{\"cwd\":\"D:/MyFiles/workspace/rust/coder\",\"session_id\":\"sess-123\",\"vars\":{\"token\":\"secret-tok\"}}"),
+        "变量与上下文必须进入 JSON body 的 _coder 信封: {out}"
+    );
+    assert!(
+        out.contains("\"token\":\"secret-tok\""),
+        "变量应同时合并到 body 业务参数顶层: {out}"
+    );
+    assert!(out.contains("\"x\":\"hi\""), "body 应保留业务参数: {out}");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 非 2xx 响应 → 工具结果 ok=false，且带插件返回的错误正文。
+#[tokio::test]
+async fn 非2xx返回错误结果() {
+    use axum::routing::post;
+    use axum::Router;
+    async fn bad() -> axum::response::Response {
+        use axum::response::IntoResponse;
+        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
+    }
+    let app = Router::new().route("/tools/:tool/invoke", post(bad));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut cfg = PluginConfig {
+        name: "err".into(),
+        url: format!("http://{addr}"),
+        vars: HashMap::new(),
+        enabled: true,
+    };
+    cfg.enabled = true;
+    let e = invoke_tool(
+        &reqwest::Client::new(),
+        &cfg,
+        "t",
+        &serde_json::json!({}),
+        "s",
+        "c",
+    )
+    .await
+    .expect_err("非 2xx 应返回 Err");
+    assert!(e.contains("500"), "错误应含状态码: {e}");
+    assert!(e.contains("boom"), "错误应含响应正文: {e}");
+    handle.abort();
+}
+
+fn cfg(name: &str, url: &str) -> PluginConfig {
+    PluginConfig {
+        name: name.into(),
+        url: url.into(),
+        vars: HashMap::new(),
+        enabled: true,
+    }
+}
+
+/// 新增插件（无 original_name）→ 写回 plugins.json；重读新管理器能看到该条目。
+#[tokio::test]
+async fn 新增插件并写回文件() {
+    let dir = tmp_dir("upsert-add");
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    assert!(mgr.status().await.is_empty());
+    mgr.upsert_with_remove_vars(cfg("demo", "http://127.0.0.1:9"), None, &[])
+        .await
+        .unwrap();
+    let st = mgr.status().await;
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0]["name"], serde_json::json!("demo"));
+    // 写回文件 → 重读新管理器能恢复配置
+    let text = std::fs::read_to_string(dir.join("plugins.json")).unwrap();
+    assert!(text.contains("demo"));
+    let mgr2 = PluginManager::load(&dir, reqwest::Client::new());
+    assert_eq!(mgr2.status().await.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 重名新增 → 报错且不写文件（不静默覆盖）。
+#[tokio::test]
+async fn 重名新增被拒绝() {
+    let dir = tmp_dir("upsert-dup");
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    mgr.upsert_with_remove_vars(cfg("a", "http://127.0.0.1:9"), None, &[])
+        .await
+        .unwrap();
+    let e = mgr
+        .upsert_with_remove_vars(cfg("a", "http://127.0.0.1:10"), None, &[])
+        .await
+        .unwrap_err();
+    assert!(e.contains("已存在"), "应报名重复: {e}");
+    assert_eq!(mgr.status().await.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 编辑：改 url 与 vars 生效并写回，启用态下会尝试连接（此处指向不可达端口 → failed，不 panic）。
+#[tokio::test]
+async fn 编辑插件改url与vars并写回() {
+    let dir = tmp_dir("upsert-edit");
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    mgr.upsert_with_remove_vars(cfg("gh", "http://127.0.0.1:1"), None, &[])
+        .await
+        .unwrap();
+    let mut edited = cfg("gh", "http://127.0.0.1:2");
+    edited.vars.insert("token".into(), "tok-1".into());
+    edited.enabled = false; // 禁用避免触网，专注验证配置落盘
+    mgr.upsert_with_remove_vars(edited, Some("gh"), &[])
+        .await
+        .unwrap();
+    let st = mgr.status().await;
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0]["url"], serde_json::json!("http://127.0.0.1:2"));
+    assert_eq!(st[0]["vars_keys"], serde_json::json!(["token"]));
+    assert_eq!(st[0]["enabled"], serde_json::json!(false));
+    // 文件已更新（含新 url，且未泄漏变量值）
+    let text = std::fs::read_to_string(dir.join("plugins.json")).unwrap();
+    assert!(text.contains("127.0.0.1:2"));
+    assert!(
+        text.contains("tok-1"),
+        "vars 值应写入文件（仅状态 API 不回显）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 编辑时改名：旧名消失、新名生效。
+#[tokio::test]
+async fn 编辑插件改名() {
+    let dir = tmp_dir("upsert-rename");
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    let mut c = cfg("old", "http://127.0.0.1:9");
+    c.enabled = false;
+    mgr.upsert_with_remove_vars(c, None, &[]).await.unwrap();
+    let mut renamed = cfg("new", "http://127.0.0.1:9");
+    renamed.enabled = false;
+    mgr.upsert_with_remove_vars(renamed, Some("old"), &[])
+        .await
+        .unwrap();
+    let st = mgr.status().await;
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0]["name"], serde_json::json!("new"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 非法配置被拒：空名 / 含分隔符 / 空 url。
+#[tokio::test]
+async fn 非法配置被拒绝() {
+    let dir = tmp_dir("upsert-invalid");
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    assert!(mgr
+        .upsert_with_remove_vars(cfg("  ", "http://h"), None, &[])
+        .await
+        .is_err());
+    assert!(mgr
+        .upsert_with_remove_vars(cfg("a__b", "http://h"), None, &[])
+        .await
+        .is_err());
+    assert!(mgr
+        .upsert_with_remove_vars(cfg("ok", "   "), None, &[])
+        .await
+        .is_err());
+    assert!(mgr.status().await.is_empty(), "非法配置不得入库");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 删除插件 → 内存移除 + 写回文件；重复删返回 false。
+#[tokio::test]
+async fn 删除插件并写回文件() {
+    let dir = tmp_dir("remove");
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    let mut c = cfg("gone", "http://127.0.0.1:9");
+    c.enabled = false;
+    mgr.upsert_with_remove_vars(c, None, &[]).await.unwrap();
+    assert!(mgr.remove("gone").await.unwrap());
+    assert!(mgr.status().await.is_empty());
+    assert!(!mgr.remove("gone").await.unwrap(), "重复删除应返回 false");
+    let text = std::fs::read_to_string(dir.join("plugins.json")).unwrap();
+    assert!(!text.contains("gone"), "删除后文件不应再含该插件");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// enabled 持久化：set_enabled 后重读新管理器，开关状态保留。
+#[tokio::test]
+async fn 启停写回文件() {
+    let dir = tmp_dir("enabled-persist");
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [ { "name": "p", "url": "http://127.0.0.1:1" } ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    mgr.set_enabled("p", false).await.unwrap();
+    let mgr2 = PluginManager::load(&dir, reqwest::Client::new());
+    let st = mgr2.status().await;
+    assert_eq!(st[0]["enabled"], serde_json::json!(false), "禁用应持久化");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,543 @@
+//! `subagent` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被测试淹没）。
+
+use super::*;
+
+/// 造一个指向独立临时库的 `SharedState`（各子代理测试共用，避免逐处复制同一段装配）。
+///
+/// 返回 `(state, 数据目录)`：调用方负责在用完后删除该目录。
+fn test_state(tag: &str) -> (SharedState, std::path::PathBuf) {
+    let (state, dir) = crate::test_support::state(&format!("subagent-{tag}"));
+    ensure_schema(&state.db).unwrap();
+    (state, dir)
+}
+
+/// `recover_stale` 必须同时收掉 `running` **与 `pending`** 记录。
+///
+/// 反例（曾存在的 bug）：只收 `running`。而 `run_single` 的
+/// 「`db_insert_run`(pending) → `db_save_run`(running)」之间的窗口正是进程被强杀的
+/// 高发点（自我迭代构建本身就靠看门狗杀进程换二进制）。遗留的 `pending` 行无人恢复
+/// （`subagent_runs` 只能由 `run_single` 推进），又因**不是终态**而不满足
+/// `prune_orphan_subagent_runs` 的回收判据，于是永久占位、随运行时长累积。
+#[tokio::test]
+async fn 启动恢复收掉pending与running记录() {
+    let (state, dir) = test_state("recover-pending");
+    let parent = state.db.create_session(r"D:\tmp\sa-rec").unwrap();
+
+    // 三种状态各一条：pending（插入后即被杀）、running（执行中被杀）、done（已完成的活口）
+    let mk = |id: &str, status: RunStatus| SubagentRun {
+        id: id.into(),
+        parent_session_id: parent.id.clone(),
+        parent_run_id: None,
+        parent_tool_call_id: None,
+        task_index: None,
+        name: id.into(),
+        task: "t".into(),
+        status,
+        result: None,
+        error: None,
+        session_id: None,
+        attempts: 0,
+        retry_history: Vec::new(),
+        created_at: "2020-01-01".into(),
+        updated_at: "2020-01-01".into(),
+    };
+    db_insert_run(&state.db, &mk("sa-p", RunStatus::Pending)).unwrap();
+    db_insert_run(&state.db, &mk("sa-r", RunStatus::Running)).unwrap();
+    db_insert_run(&state.db, &mk("sa-d", RunStatus::Done)).unwrap();
+
+    recover_stale(state.clone()).await;
+
+    let get = |id: &str| db_get_run(&state.db, id).unwrap().unwrap();
+    assert_eq!(
+        get("sa-p").status,
+        RunStatus::Failed,
+        "pending 行无人恢复，必须被收成 failed（否则永久占位）"
+    );
+    assert!(
+        get("sa-p").error.as_deref().unwrap_or("").contains("中断"),
+        "应带明确的中断原因: {:?}",
+        get("sa-p").error
+    );
+    assert_eq!(
+        get("sa-r").status,
+        RunStatus::Failed,
+        "running 行同样必须收成 failed"
+    );
+    assert_eq!(
+        get("sa-d").status,
+        RunStatus::Done,
+        "已完成的终态记录不得被改动"
+    );
+
+    // 幂等：再跑一次不改变结论
+    recover_stale(state.clone()).await;
+    assert_eq!(get("sa-p").status, RunStatus::Failed);
+    assert_eq!(get("sa-d").status, RunStatus::Done);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 参数遗漏必须**可见**：`agent` 未传时记一条 warning 并回落内置 `general`，
+/// 而不是静默当成「模型选了 general」。
+///
+/// 反例（旧实现）：`agent` 缺失直接变成 `None`，前端只能显示一个凭空捏造的
+/// 类型名，用户完全看不出模型漏写了字段。
+#[test]
+fn 参数遗漏agent时记warning并回落默认类型() {
+    let tasks = parse_args(&serde_json::json!({
+        "tasks": [{"name": "调研员", "description": "梳理结构", "task": "读代码"}]
+    }))
+    .unwrap();
+    assert_eq!(tasks[0].effective_agent(), crate::agents::BUILTIN_GENERAL);
+    assert!(!tasks[0].agent_explicit(), "未传 agent 不算显式指定");
+    assert_eq!(tasks[0].warnings.len(), 1, "{:?}", tasks[0].warnings);
+    assert!(
+        tasks[0].warnings[0].contains("agent"),
+        "warning 应指明缺的是哪个字段: {:?}",
+        tasks[0].warnings
+    );
+
+    // 显式传了 → 无 warning，且生效类型就是它本身
+    let tasks = parse_args(&serde_json::json!({
+        "tasks": [{"name": "r", "description": "d", "task": "t", "agent": "research"}]
+    }))
+    .unwrap();
+    assert_eq!(tasks[0].effective_agent(), "research");
+    assert!(tasks[0].agent_explicit());
+    assert!(tasks[0].warnings.is_empty(), "{:?}", tasks[0].warnings);
+
+    // 显式传了空串/纯空白 → 等同未传，仍记 warning（否则「写了但没写内容」会静默通过）
+    let tasks = parse_args(&serde_json::json!({
+        "tasks": [{"name": "r", "description": "d", "task": "t", "agent": "  "}]
+    }))
+    .unwrap();
+    assert!(!tasks[0].agent_explicit());
+    assert_eq!(tasks[0].warnings.len(), 1);
+}
+
+/// 参数字段类型不符 / 出现未知字段：如实记 warning，不得静默吞掉。
+#[test]
+fn 参数类型不符与未知字段均记warning() {
+    let tasks = parse_args(&serde_json::json!({
+        "tasks": [{
+            "name": "r", "description": "d", "task": "t",
+            "agent": 3, "mode": "fast", "tools": ["read_file"]
+        }]
+    }))
+    .unwrap();
+    let w = &tasks[0].warnings;
+    assert!(
+        w.iter().any(|x| x.contains("agent") && x.contains("类型")),
+        "类型不符应记 warning: {w:?}"
+    );
+    assert!(
+        w.iter().any(|x| x.contains("mode")) && w.iter().any(|x| x.contains("tools")),
+        "未知字段应逐条记 warning: {w:?}"
+    );
+}
+
+/// 结果 JSON 必须携带参数字段（description / 生效类型 / 是否显式 / warnings）：
+/// 前端的历史渲染路径只用 args + result，缺了这些字段就只能拿英文 slug 当标题，
+/// 且参数遗漏在历史里完全不可见。
+#[tokio::test]
+async fn 结果json携带参数字段供前端渲染() {
+    let _guard = runner_test_guard().await;
+    let (state, dir) = test_state("meta-result");
+    let parent = state
+        .db
+        .create_session(dir.to_string_lossy().as_ref())
+        .unwrap();
+    let tasks = parse_args(&serde_json::json!({
+        "tasks": [
+            {"name": "slug-a", "description": "职责甲", "task": "做甲"},
+            {"name": "slug-b", "description": "职责乙", "task": "做乙", "agent": "research"}
+        ]
+    }))
+    .unwrap();
+
+    // runner 未注册 → 两个子任务都会 failed，但结果条目仍须带全部参数字段
+    let v = execute(
+        state.clone(),
+        &parent.id,
+        &dir.to_string_lossy(),
+        tasks,
+        Some("parent-run".into()),
+        Some("call-1".into()),
+        None,
+        None,
+    )
+    .await;
+
+    let results = v["results"].as_array().expect("应有 results 数组");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["name"], "slug-a");
+    assert_eq!(results[0]["description"], "职责甲");
+    assert_eq!(results[0]["agent"], crate::agents::BUILTIN_GENERAL);
+    assert_eq!(results[0]["agent_explicit"], false);
+    assert_eq!(results[0]["task_index"], 0);
+    assert!(
+        results[0]["warnings"].as_array().is_some_and(|a| !a.is_empty()),
+        "缺 agent 的子任务必须带 warnings: {}",
+        results[0]
+    );
+    // 显式指定 research 的那条：类型与显式标记都要如实反映，且无 warning
+    assert_eq!(results[1]["agent"], "research");
+    assert_eq!(results[1]["agent_explicit"], true);
+    assert_eq!(results[1]["task_index"], 1);
+    assert!(
+        results[1].get("warnings").is_none()
+            || results[1]["warnings"].as_array().is_some_and(|a| a.is_empty()),
+        "参数齐备不应有 warnings: {}",
+        results[1]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `SubagentEvent::Start` 必须带 description / agent / agent_explicit / warnings，
+/// 否则实时卡片与历史卡片会出现两套不同信息（实时路径看不到职责与参数问题）。
+#[tokio::test]
+async fn start事件携带职责与参数问题() {
+    let _guard = runner_test_guard().await;
+    // Start 只在 runner 已注册时才发出（未注册会直接 failed 返回），因此这里先注册一个
+    // 立即成功的 runner。注册是进程级一次性的，与其他用例共用互不影响——
+    // 本用例只断言 Start 的字段，不依赖 runner 的具体行为。
+    set_runner_override(Arc::new(|_state, _sid, _task, _mode| {
+        Box::pin(async move { Some("ok".to_string()) })
+    }));
+
+    let (state, dir) = test_state("start-event");
+    let parent = state
+        .db
+        .create_session(dir.to_string_lossy().as_ref())
+        .unwrap();
+    let tasks = parse_args(&serde_json::json!({
+        "tasks": [{"name": "slug", "description": "一句话职责", "task": "干活"}]
+    }))
+    .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<SubagentEvent>(16);
+    let st = state.clone();
+    let pid = parent.id.clone();
+    let cwd = dir.to_string_lossy().to_string();
+    // 让 Start 有足够时间发出：execute 未注册 runner 时也会先建子会话并发 Start
+    let handle = tokio::spawn(async move {
+        execute(st, &pid, &cwd, tasks, None, None, Some(tx), None).await
+    });
+
+    let mut started = None;
+    for _ in 0..8 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+            if let SubagentEvent::Start { .. } = &ev {
+                started = Some(ev);
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let _ = handle.await;
+    let SubagentEvent::Start {
+        description,
+        agent,
+        agent_explicit,
+        warnings,
+        ..
+    } = started.expect("应收到 Start 事件")
+    else {
+        unreachable!()
+    };
+    assert_eq!(description, "一句话职责");
+    assert_eq!(agent, crate::agents::BUILTIN_GENERAL);
+    assert!(!agent_explicit);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_status_serde_roundtrip() {
+    for st in [
+        RunStatus::Pending,
+        RunStatus::Running,
+        RunStatus::Done,
+        RunStatus::Failed,
+    ] {
+        let json = serde_json::to_string(&st).unwrap();
+        // serde rename_all = "snake_case" → 小写形式
+        assert_eq!(json, format!("\"{}\"", st.as_str()));
+        let back: RunStatus = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, st);
+    }
+    // 未知字符串回落 pending（from_db 行为）
+    assert_eq!(RunStatus::from_db("bogus"), RunStatus::Pending);
+}
+
+#[test]
+fn parse_args_valid_and_invalid() {
+    // 合法：单个任务
+    let args = serde_json::json!({
+        "tasks": [
+            {"name": "调研员", "description": "梳理模块结构", "task": "读 crates/app/src 并总结"}
+        ]
+    });
+    let tasks = parse_args(&args).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].name, "调研员");
+    assert_eq!(tasks[0].description, "梳理模块结构");
+    assert_eq!(tasks[0].task, "读 crates/app/src 并总结");
+
+    // 合法：多个任务（name/task 前后空白应被 trim）
+    let args = serde_json::json!({
+        "tasks": [
+            {"name": " A ", "description": "d1", "task": "t1"},
+            {"name": "B", "description": "d2", "task": " t2 "}
+        ]
+    });
+    let tasks = parse_args(&args).unwrap();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0].name, "A");
+    assert_eq!(tasks[1].task, "t2");
+
+    // 非法：缺少 tasks
+    assert!(parse_args(&serde_json::json!({})).is_err());
+    // 非法：tasks 不是数组
+    assert!(parse_args(&serde_json::json!({"tasks": "x"})).is_err());
+    // 非法：空数组
+    assert!(parse_args(&serde_json::json!({"tasks": []})).is_err());
+    // 非法：元素不是对象
+    assert!(parse_args(&serde_json::json!({"tasks": ["x"]})).is_err());
+    // 非法：缺少字段
+    assert!(parse_args(&serde_json::json!({"tasks": [{"name": "a"}]})).is_err());
+    // 非法：字段类型错误
+    assert!(parse_args(
+        &serde_json::json!({"tasks": [{"name": 1, "description": "d", "task": "t"}]})
+    )
+    .is_err());
+    // 非法：name 为空
+    assert!(parse_args(
+        &serde_json::json!({"tasks": [{"name": "  ", "description": "d", "task": "t"}]})
+    )
+    .is_err());
+    // 非法：task 为空
+    assert!(parse_args(
+        &serde_json::json!({"tasks": [{"name": "n", "description": "d", "task": ""}]})
+    )
+    .is_err());
+
+    // 子任务数量上限：恰好 MAX_TASKS 通过，超过则报错（防止一次性建过多子会话/运行）
+    let mk = |n: usize| {
+        let arr: Vec<_> = (0..n)
+            .map(|i| serde_json::json!({"name": format!("n{i}"), "description": "d", "task": "t"}))
+            .collect();
+        serde_json::json!({ "tasks": arr })
+    };
+    assert_eq!(parse_args(&mk(MAX_TASKS)).unwrap().len(), MAX_TASKS);
+    let err = parse_args(&mk(MAX_TASKS + 1)).unwrap_err().to_string();
+    assert!(
+        err.contains("最多") && err.contains(&MAX_TASKS.to_string()),
+        "超限错误应说明上限: {err}"
+    );
+}
+
+#[test]
+fn run_crud_flow() {
+    let (state, dir) = test_state("crud");
+    let db = state.db.clone();
+    // 幂等：重复建表不报错
+    ensure_schema(&db).unwrap();
+
+    // insert → get
+    let ts = now();
+    let run = SubagentRun {
+        id: "sa-test-0001".into(),
+        parent_session_id: "parent-1".into(),
+        parent_run_id: None,
+        parent_tool_call_id: None,
+        task_index: None,
+        name: "调研员".into(),
+        task: "梳理模块结构".into(),
+        status: RunStatus::Pending,
+        result: None,
+        error: None,
+        session_id: None,
+        attempts: 0,
+        retry_history: Vec::new(),
+        created_at: ts.clone(),
+        updated_at: ts,
+    };
+    db_insert_run(&db, &run).unwrap();
+    let got = db_get_run(&db, &run.id).unwrap().unwrap();
+    assert_eq!(got.id, run.id);
+    assert_eq!(got.parent_session_id, "parent-1");
+    assert_eq!(got.name, "调研员");
+    assert_eq!(got.status, RunStatus::Pending);
+    assert_eq!(got.attempts, 0);
+
+    // 子会话标题修改（依赖 sessions 表）
+    let s = db.create_session(r"D:\tmp\demo").unwrap();
+    set_session_title(&db, &s.id, "[子代理] 调研员").unwrap();
+    assert_eq!(
+        db.get_session(&s.id).unwrap().unwrap().title,
+        "[子代理] 调研员"
+    );
+
+    // save → 状态流转 pending → running → done（含 result / attempts / session_id）
+    let mut r = got;
+    r.status = RunStatus::Running;
+    r.session_id = Some(s.id.clone());
+    r.attempts = 1;
+    r.updated_at = now();
+    db_save_run(&db, &r).unwrap();
+    let mut r = db_get_run(&db, &run.id).unwrap().unwrap();
+    assert_eq!(r.status, RunStatus::Running);
+    assert_eq!(r.session_id.as_deref(), Some(s.id.as_str()));
+    assert_eq!(r.attempts, 1);
+
+    r.status = RunStatus::Done;
+    r.result = Some("全部完成".into());
+    r.updated_at = now();
+    db_save_run(&db, &r).unwrap();
+    let r = db_get_run(&db, &run.id).unwrap().unwrap();
+    assert_eq!(r.status, RunStatus::Done);
+    assert_eq!(r.result.as_deref(), Some("全部完成"));
+
+    // list：无过滤（新记录 created_at 相同或更晚，至少包含 1 条）
+    let list = db_list_runs(&db, None).unwrap();
+    assert!(list.iter().any(|x| x.id == "sa-test-0001"));
+    // list：按 parent_session_id 过滤命中 / 不命中
+    let list = db_list_runs(&db, Some("parent-1")).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "sa-test-0001");
+    assert!(db_list_runs(&db, Some("no-such-parent"))
+        .unwrap()
+        .is_empty());
+
+    // 不存在的记录返回 None
+    assert!(db_get_run(&db, "no-such-run").unwrap().is_none());
+
+    // 失败态回写
+    let mut r = r;
+    r.status = RunStatus::Failed;
+    r.error = Some("全部 3 次尝试均失败".into());
+    r.updated_at = now();
+    db_save_run(&db, &r).unwrap();
+    let r = db_get_run(&db, &run.id).unwrap().unwrap();
+    assert_eq!(r.status, RunStatus::Failed);
+    assert_eq!(r.error.as_deref(), Some("全部 3 次尝试均失败"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 并发闸门语义：重试退避期间**不占用**并发槽。
+///
+/// 判据（必须能区分新旧实现）：
+/// - 子代理 A 首次失败 → 进入退避。退避实现会在「已进入退避」时置一个标志，
+///   然后**等待**一个「B 已完成」的信号再返回（即 A 的退避横跨 B 的整个执行）。
+/// - 并发闸门 = 1。若 A 在退避期间仍持槽（旧实现），B 永远拿不到槽 → B 不会完成 →
+///   互等死锁 → 用例超时失败。
+/// - 修复后 A 在退避前已释放槽，B 立即执行并完成 → 信号解除 → A 重试成功。
+#[tokio::test]
+async fn 重试退避不占用并发槽() {
+    let _guard = runner_test_guard().await;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // A 的退避：标记「进入退避」→ 阻塞等待 B 完成 → 返回
+    static IN_BACKOFF: AtomicBool = AtomicBool::new(false);
+    static B_DONE: AtomicBool = AtomicBool::new(false);
+    set_backoff(|_d| {
+        Box::pin(async {
+            IN_BACKOFF.store(true, Ordering::SeqCst);
+            // 自旋等待 B 完成（上限 5s，避免真死锁时永久挂起）
+            for _ in 0..5000 {
+                if B_DONE.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    });
+    static FIRST_FAILED: AtomicBool = AtomicBool::new(false);
+    set_runner_override(Arc::new(|_state, _sid, _task, _mode| {
+        Box::pin(async move {
+            if !FIRST_FAILED.swap(true, Ordering::SeqCst) {
+                None // A 首次失败 → 进入退避
+            } else {
+                B_DONE.store(true, Ordering::SeqCst); // B 已完成
+                Some("ok".to_string())
+            }
+        })
+    }));
+
+    let (state, dir) = test_state("sem");
+    let parent = state
+        .db
+        .create_session(std::env::temp_dir().to_string_lossy().as_ref())
+        .unwrap();
+
+    let sem = Arc::new(Semaphore::new(1));
+    let mk = |name: &str| {
+        parse_args(&serde_json::json!({"tasks":[{"name":name,"description":"d","task":"t"}]}))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let t1 = {
+        let (state, sem, parent, sub) =
+            (state.clone(), sem.clone(), parent.id.clone(), mk("A"));
+        tokio::spawn(async move {
+            run_single(
+                state, &parent, "D:/tmp", sub, None, None, sem, None, None, 0,
+            )
+            .await
+        })
+    };
+    let t2 = {
+        let (state, sem, parent, sub) =
+            (state.clone(), sem.clone(), parent.id.clone(), mk("B"));
+        tokio::spawn(async move {
+            run_single(
+                state, &parent, "D:/tmp", sub, None, None, sem, None, None, 1,
+            )
+            .await
+        })
+    };
+    let (r1, r2) = tokio::time::timeout(Duration::from_secs(20), async {
+        (t1.await.unwrap(), t2.await.unwrap())
+    })
+    .await
+    .expect("A 应在退避期间释放并发槽，使 B 得以完成（否则互等超时）");
+    assert!(IN_BACKOFF.load(Ordering::SeqCst), "A 应确实进入过退避");
+    assert_eq!(r1.status, RunStatus::Done, "A 重试后应成功");
+    assert_eq!(r2.status, RunStatus::Done, "B 应成功");
+    // A 首次失败一次后成功 → attempts=2 且保留失败历史（旧实现成功时 error=None，历史全丢）
+    assert_eq!(r1.attempts, 2, "A 应记录了 2 次尝试");
+    assert_eq!(
+        r1.retry_history.len(),
+        1,
+        "A 应保留 1 条失败历史: {:?}",
+        r1.retry_history
+    );
+    assert!(
+        r1.retry_history[0].contains("第1次失败"),
+        "历史应标注第几次失败: {:?}",
+        r1.retry_history
+    );
+    // B 一次成功 → 无重试历史
+    assert_eq!(r2.attempts, 1, "B 应只尝试 1 次");
+    assert!(r2.retry_history.is_empty(), "B 不应有失败历史");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 结果截断的**落库形态**：拼接后的完整文案（截断点 + 提示语）语义保持。
+/// 截断本身的 UTF-8 边界契约由 `text::tests` 覆盖，这里只验调用侧的组装。
+#[test]
+fn 结果截断文案含提示语且保留合法前缀() {
+    let s = "汉".repeat(10); // 30 字节
+    let out = crate::text::truncate_bytes_with_note(&s, 10, "…（结果过大，已截断）");
+    assert!(!out.starts_with("汉汉汉汉"), "不得切进第 4 个字");
+    assert!(out.contains("已截断"));
+
+    // 未超限时前缀原样，提示语仍由调用方负责拼接
+    let small = "你好，世界";
+    assert_eq!(crate::text::truncate_bytes(small, 1024), small);
+}
