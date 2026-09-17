@@ -1,0 +1,448 @@
+//! 任务（run）生命周期端点：提交/排队/状态/事件流/取消/活跃查询，以及输入上限校验。
+//!
+//! 从 `routes.rs` 抽出：这是**任务模型的主链路**——`/api/chat` 创建 run，
+//! `/api/runs/:id/events` 为唯一事件订阅口（先重放 DB 再实时），排队与取消在此收口。
+
+use axum::extract::{Path as AxumPath, Query as AxumQuery, State};
+use axum::http::HeaderMap;
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::StreamExt;
+
+use std::convert::Infallible;
+
+use crate::agent;
+
+use crate::state::SharedState;
+
+use super::{error_response, server_err, session_not_found, validate_input};
+
+use axum::http::StatusCode;
+#[derive(Deserialize)]
+pub(super) struct InputReq {
+    /// 补入消息正文
+    pub(super) content: String,
+    /// 可选图片（同 `/api/chat`）
+    #[serde(default)]
+    pub(super) images: Vec<crate::llm::ImagePart>,
+}
+
+/// 运行中补入用户消息（**模拟用户输入**）：记录待插入的输入，在当前回合的**安全边界**并入上下文。
+///
+/// 语义：不在流式生成中途硬中断，而是在**当前一轮 LLM 请求完成后的边界**注入——
+/// 与既有协作式取消同一节奏，代价是延迟一个 LLM 轮次，收益是注入点永远安全
+/// （不会插进 assistant(tool_calls) 与其结果之间，破坏配对）。
+///
+/// 落位：插入消息按「插入当下已渲染到的位置」定位（`messages.surface_seq`），
+/// 而不是因为 id 自增漂到回合输出之后——与用户界面所见一致。
+///
+/// 返回 202 `{ input }`；run 不存在或已终态 → 409（调用方应改用 `POST /api/chat`）。
+///
+/// 多条待生效插入按提交顺序排队，并在轮边界按 FIFO 顺序注入；调用方应在网络
+/// 重试时自行避免重复提交。
+pub(super) async fn input_to_run(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(req): Json<InputReq>,
+) -> Response {
+    let images_json = match validate_input(&req.content, &req.images) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    // 会话 id 必须来自 run 本身（run 的归属会话，而非调用方声称的会话）；
+    // 锚点由运行层按 session 定位（None → 本会话最后一条真实用户消息）。
+    let Some(session_id) = state
+        .db
+        .get_run(&run_id)
+        .ok()
+        .flatten()
+        .map(|r| r.session_id)
+    else {
+        return error_response(StatusCode::NOT_FOUND, "任务不存在");
+    };
+    let run = state.runs.request_input(
+        &run_id,
+        &session_id,
+        &req.content,
+        images_json.as_deref(),
+        None,
+    );
+    match run {
+        Ok(Some(input)) => (StatusCode::ACCEPTED, Json(input)).into_response(),
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "任务当前不在运行，无法插入消息；请改用普通消息提交"
+            })),
+        )
+            .into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct QueueReq {
+    pub(super) content: String,
+    #[serde(default)]
+    pub(super) images: Vec<crate::llm::ImagePart>,
+}
+
+/// 排队提交任务：当前任务完成后自动执行（FIFO）。
+///
+/// 与 `POST /api/chat` 的区别：`/api/chat` 在会话忙时返回 409，本接口则**入队等待**，
+/// 用于「依次提交多个任务」（完成 A 后自动开始 B），无需前端轮询重试。
+pub(super) async fn queue_run(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<QueueReq>,
+) -> Response {
+    let images_json = match validate_input(&req.content, &req.images) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if state.db.get_session(&id).ok().flatten().is_none() {
+        return session_not_found();
+    }
+    match state
+        .db
+        .enqueue_run(&id, &req.content, images_json.as_deref())
+    {
+        Ok(q) => {
+            // 会话空闲（无活跃任务）时立刻出队执行，避免「排在队列里却没人推动」
+            agent::promote_queued_now(&state, &id);
+            (StatusCode::ACCEPTED, Json(q)).into_response()
+        }
+        // 队列满：是**调用方**的问题（且可自行等一会儿重试），必须给出 429 + 可读原因，
+        // 而不是落到 server_err 的 500「服务端内部错误」——那会误导用户以为服务坏了。
+        Err(e) if e.is::<crate::db::QueueFull>() => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
+/// 会话待执行队列（顺序即执行顺序）。
+pub(super) async fn list_queue(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+    match state.db.list_queued_runs(&id) {
+        Ok(items) => Json(serde_json::json!({ "queue": items })).into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
+/// 撤销一条排队任务（用户取消尚未开始的任务）。
+pub(super) async fn remove_queue(
+    State(state): State<SharedState>,
+    AxumPath((id, qid)): AxumPath<(String, i64)>,
+) -> Response {
+    match state.db.get_queued_run(qid) {
+        Ok(Some(q)) if q.session_id == id => match state.db.remove_queued_run(qid) {
+            Ok(_) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => server_err(e),
+        },
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "排队任务不存在"),
+        Err(e) => server_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RunEventsQuery {
+    /// 重放起点（事件 seq，不含）；EventSource 断线重连时自动带 Last-Event-ID 头
+    #[serde(default)]
+    pub(super) since: Option<i64>,
+}
+
+/// 任务轻量状态（**不建流**）：`{ id, status, phase, seq, terminal, outcome }`。
+///
+/// 为什么需要独立端点：SSE（`/events`）在浏览器把标签页切到后台时会**在客户端侧被静默
+/// 节流甚至掐断**，而 EventSource 的自动重连同样受节流约束——回到前台时用户看到的就是
+/// 「界面停在旧状态，按 F5 才恢复」。本端点是一条普通短请求，由前台的**心跳/前台恢复**
+/// 探测主动调用，用来在「事件流已经不可信」时取得权威的 status 与事件游标 `seq`。
+///
+/// `seq` 与 `/api/runs/:id/events?since=<seq>` 的 `since` 同源（即 `run_events.id`），
+/// 因此前端可以据此无缝重订阅，既不丢事件也不重复建流。
+///
+/// 不存在的 run 返回 200 + `terminal=true`：这是「终态」的如实表达（无从推进也无从恢复），
+/// 前端据此直接收尾；返回 404 会让调用方多写一份错误分支。
+pub(super) async fn run_status(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    let status = state.db.get_run(&run_id).ok().flatten();
+    match status {
+        Some(run) => {
+            let seq = state.db.run_event_max_seq(&run_id).unwrap_or(0);
+            // 终态判据与 SSE 侧 is_terminal 一致，避免两处漂移
+            let terminal = matches!(
+                run.status.as_str(),
+                "done" | "error" | "cancelled" | "interrupted"
+            );
+            Json(serde_json::json!({
+                "id": run.id,
+                "status": run.status,
+                "phase": run.phase,
+                "seq": seq,
+                "terminal": terminal,
+                // 终态原因（如中断原因）：前端收尾时可如实展示，无需再拉别的接口
+                "error": run.error,
+            }))
+            .into_response()
+        }
+        None => Json(serde_json::json!({
+            "id": run_id,
+            "status": "error",
+            "phase": null,
+            "seq": 0,
+            "terminal": true,
+            "error": "任务不存在",
+        }))
+        .into_response(),
+    }
+}
+
+/// 任务事件流（SSE）：① 重放 DB（id > since，无容量上限）→ ② 切实时广播（seq 去重）。
+/// 广播丢帧（Lagged）回 DB 补齐；无活跃执行者时退化为 DB 轮询；任务终态后正常收尾。
+/// 客户端断开只断订阅，任务不受影响。每条事件的 id = seq（Last-Event-ID 断点续传）。
+pub(super) async fn run_events(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+    headers: HeaderMap,
+    AxumQuery(q): AxumQuery<RunEventsQuery>,
+) -> Response {
+    let since_from_header = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<i64>().ok());
+    let since = q.since.or(since_from_header).unwrap_or(0);
+
+    // 不存在的 run_id：立即收尾（发一条 error 事件），不要进入下方轮询——
+    // is_terminal 对不存在的 run 恒为 false（is_some_and(None)），否则 loop 会每 300ms
+    // 轮询一次 DB 永不退出，单次请求即长期占用一个后台 task（可被反复请求放大）。
+    match state.db.get_run(&run_id) {
+        Ok(None) => {
+            let payload =
+                serde_json::json!({"seq": 0, "type": "error", "message": "任务不存在"}).to_string();
+            let stream = tokio_stream::once(Ok::<_, Infallible>(SseEvent::default().data(payload)));
+            return Sse::new(stream)
+                .keep_alive(KeepAlive::default())
+                .into_response();
+        }
+        Ok(Some(_)) => {}
+        Err(e) => {
+            tracing::error!(run = %run_id, "查询任务失败: {e:#}");
+            let payload = serde_json::json!({"seq": 0, "type": "error", "message": "查询任务失败"})
+                .to_string();
+            let stream = tokio_stream::once(Ok::<_, Infallible>(SseEvent::default().data(payload)));
+            return Sse::new(stream)
+                .keep_alive(KeepAlive::default())
+                .into_response();
+        }
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<(Option<i64>, String)>(128);
+    tokio::spawn(async move {
+        let mut last = since;
+        let is_terminal = |state: &SharedState| -> bool {
+            state.db.get_run(&run_id).ok().flatten().is_some_and(|r| {
+                matches!(
+                    r.status.as_str(),
+                    "done" | "error" | "cancelled" | "interrupted"
+                )
+            })
+        };
+
+        // ① DB 重放（起点之后全部历史，无容量问题）
+        match state.db.list_run_events(&run_id, since) {
+            Ok(events) => {
+                for e in events {
+                    // 结构化 seq 直接来自 run_events.id，避免下游为取 id 再解析整条 payload
+                    if tx.send((Some(e.id), e.payload)).await.is_err() {
+                        return;
+                    }
+                    last = e.id;
+                }
+            }
+            Err(e) => {
+                tracing::error!(run = %run_id, "重放事件失败: {e:#}");
+                // 该兜底错误事件没有真实 seq（id 传 None → 不写 SSE id 字段，保持原行为）
+                let _ = tx
+                    .send((
+                        None,
+                        serde_json::json!({"seq": 0, "type": "error", "message": "读取事件失败"})
+                            .to_string(),
+                    ))
+                    .await;
+                return;
+            }
+        }
+        if is_terminal(&state) {
+            // 终态 run 的事件已在 `finish_run` 中被清成**只剩一条 outcome 摘要**：
+            // - 重放拿到了它 → 前端按既有终态契约（terminal=true）正常收尾，无需补发；
+            // - `last == since`（即客户端起点已越过那条摘要，或库里没有）→ 必须显式补发，
+            //   否则 SSE 以空 EOF 结束，浏览器 EventSource 会自动重连且前端永远收不到 onEnd。
+            if last == since {
+                let payload = terminal_event_payload(&state, &run_id, last);
+                if tx.send((None, payload)).await.is_err() {
+                    return;
+                }
+            }
+            return;
+        }
+
+        // ② 实时段：广播优先，异动回 DB 补齐
+        loop {
+            if let Some(mut br) = state.runs.subscribe(&run_id) {
+                loop {
+                    match br.recv().await {
+                        Ok((seq, payload)) => {
+                            if seq <= last {
+                                continue; // 竞态窗口内已重放过的
+                            }
+                            if tx.send((Some(seq), payload)).await.is_err() {
+                                return;
+                            }
+                            last = seq;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // 广播溢出：回 DB 补齐遗漏（DB 是权威）
+                            if let Ok(events) = state.db.list_run_events(&run_id, last) {
+                                for e in events {
+                                    if tx.send((Some(e.id), e.payload)).await.is_err() {
+                                        return;
+                                    }
+                                    last = e.id;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break, // 任务 finish：正常收尾
+                    }
+                }
+            }
+            // 无活跃 entry（任务尚未开始 / 已结束）：轮询 DB 兜底
+            if let Ok(events) = state.db.list_run_events(&run_id, last) {
+                for e in events {
+                    if tx.send((Some(e.id), e.payload)).await.is_err() {
+                        return;
+                    }
+                    last = e.id;
+                }
+            }
+            if is_terminal(&state) {
+                // 与初始重放相同：任务可能在本轮轮询期间完成并清理事件，
+                // 必须发送显式终态而不是空 EOF。
+                let payload = terminal_event_payload(&state, &run_id, last);
+                let _ = tx.send((None, payload)).await;
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+    });
+
+    let stream = ReceiverStream::new(rx).map(|(seq, payload)| {
+        // event id = seq：EventSource 断线自动带 Last-Event-ID 续传。
+        // seq 直接取自上一步的结构化字段（run_events.id / 广播项），不再解析 payload。
+        // 无 seq 的兜底事件（如重放失败的 error）不写 id，保持与旧行为一致。
+        let mut ev = SseEvent::default().data(&payload);
+        if let Some(seq) = seq {
+            ev = ev.id(seq.to_string());
+        }
+        Ok::<_, Infallible>(ev)
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// 为「终态但重型事件已被回收」的 run 合成一条终态事件（SSE 收尾用）。
+///
+/// 为什么需要合成：`db::finish_run` 在终态事务里**清掉该 run 的重型流式事件**
+/// （它们与 `messages.tool_result` 重复存整份工具输出，占库体积主体），只留一条
+/// `outcome` 摘要。任何在终态之后才连上来的客户端（刷新页面、切换会话、断线重连）
+/// 要么拿到那条 `outcome`，要么（`since` 已越过它时）什么都拿不到——后者必须靠本函数兜底，
+/// 否则 SSE 以空 EOF 结束，浏览器 EventSource 会反复重连而前端永远收不到 onEnd。
+///
+/// 关键：**如实反映终态原因**，不要把不同的终态压成同一条模糊文案。
+/// - `done` / `cancelled`：前端已有各自的收尾语义，`message` 留空（保持既有行为）。
+/// - `interrupted`：任务被中断（如进程重启后清理僵尸 run），必须与 `done` 区分——
+///   否则用户看到的就是「对话突然停了，什么提示都没有」。这里透传 `runs.error`
+///   里的真实原因；缺失时给出兜底说明。
+/// - 其它（含 `error`）：同样透传 `runs.error`，而不是硬编码「任务已结束」——
+///   后者会丢掉失败原因，使前端与用户都无从判断到底为什么失败。
+pub(super) fn terminal_event_payload(state: &SharedState, run_id: &str, seq: i64) -> String {
+    let run = state.db.get_run(run_id).ok().flatten();
+    let status = run.as_ref().map(|r| r.status.as_str()).unwrap_or("error");
+    let error = run.as_ref().and_then(|r| r.error.clone());
+    terminal_payload_json(status, error.as_deref(), seq).to_string()
+}
+
+/// 终态事件的 JSON 构造（纯函数，供 SSE 合成与测试共用）。
+///
+/// `seq` 为 0 或负数时**不写** `seq` 字段：调用方以 `(None, payload)` 发送时
+/// 本就不写 SSE 的 `id:`，避免 payload 里出现与 SSE id 不一致的 seq。
+pub(crate) fn terminal_payload_json(
+    status: &str,
+    error: Option<&str>,
+    seq: i64,
+) -> serde_json::Value {
+    let event_type = match status {
+        "done" => "done",
+        "cancelled" => "cancelled",
+        // 中断在事件协议层用 `error` 承载（前端只认 done/cancelled/terminal），
+        // 但正文必须说明「中断」而非笼统的「任务已结束」。
+        _ => "error",
+    };
+    let message = match (status, error) {
+        // done / cancelled 无需文案
+        ("done", _) | ("cancelled", _) => String::new(),
+        ("interrupted", Some(e)) if !e.trim().is_empty() => format!("任务已中断：{e}"),
+        ("interrupted", _) => {
+            "任务已中断（可能因进程重启或长时间无进展被回收）；可重新发送该消息继续".into()
+        }
+        (_, Some(e)) if !e.trim().is_empty() => e.to_string(),
+        _ => "任务已结束".into(),
+    };
+    let mut v = serde_json::json!({
+        "type": event_type,
+        // 稳定的「摘要」标记：`type` 承载前端终态语义（done/error/cancelled）会变，
+        // 而清理逻辑需要一条与 status 无关、恒定可识别的字段来区分「摘要」与「重型流式事件」。
+        // 不用 `type` 做判据：它每终态不同，写在 SQL 里要枚举四种值，易漂移。
+        "outcome": true,
+        "terminal": true,
+        // 补充结构化 status：前端据此把「中断」与「失败」区分展示，无需解析文案
+        "status": status,
+        "message": message,
+    });
+    if seq > 0 {
+        v["seq"] = serde_json::Value::from(seq);
+    }
+    v
+}
+
+/// 取消任务（协作式：信号 → agent 在当前工具执行完成后、下轮边界停止）。幂等。
+pub(super) async fn cancel_run(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    state.runs.request_cancel(&run_id);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// 会话最新任务 + 事件游标（前端挂载/切换会话时恢复订阅：活跃 run 从 since=0 重放重建视图）。
+pub(super) async fn session_active_run(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.db.latest_run(&id) {
+        Ok(Some(run)) => {
+            let max_seq = state.db.run_event_max_seq(&run.id).unwrap_or(0);
+            Json(serde_json::json!({ "run": run, "max_seq": max_seq })).into_response()
+        }
+        Ok(None) => Json(serde_json::json!({ "run": null, "max_seq": 0 })).into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
