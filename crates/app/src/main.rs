@@ -13,6 +13,7 @@
 mod agent;
 mod agents;
 mod autopilot;
+mod clock;
 mod computer;
 mod context;
 mod core_directives;
@@ -21,6 +22,7 @@ mod folders;
 mod goal;
 mod hard_facts;
 mod health;
+mod hot_reload;
 mod identity;
 mod llm;
 mod mcp;
@@ -39,6 +41,8 @@ mod subagent;
 mod system_instruction;
 mod system_prompt;
 mod text;
+#[cfg(test)]
+mod test_support;
 mod title;
 mod tool_catalog;
 mod tools;

@@ -61,7 +61,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::Local;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -284,29 +283,23 @@ pub type SubagentEventTx = tokio::sync::mpsc::Sender<SubagentEvent>;
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> String {
-    Local::now().to_rfc3339()
+    crate::clock::now_rfc3339()
 }
 
 /// 运行 id：时间戳（含毫秒）+ 进程内单调序号，保证唯一且可读。
 fn new_run_id() -> String {
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("sa-{}-{seq:04}", Local::now().format("%Y%m%d-%H%M%S%3f"))
+    format!("sa-{}-{seq:04}", crate::clock::stamp_millis())
 }
 
 // ---------------------------------------------------------------------------
 // 持久层（自建 subagent_runs 表，不改动 db.rs）
 // ---------------------------------------------------------------------------
 
-/// PoisonError 持有非 Send 的 MutexGuard，不能直接 `?` 进 anyhow（参考 db.rs 的写法转成纯错误）。
-fn db_lock(db: &Db) -> anyhow::Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
-    db.0.lock()
-        .map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
-}
-
 /// 创建 subagent_runs 表（幂等）。集成者应在启动时调用一次；
 /// execute 入口也会防御性调用（CREATE TABLE IF NOT EXISTS 开销可忽略）。
 pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
-    let conn = db_lock(db)?;
+    let conn = db.lock()?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS subagent_runs(
             id TEXT PRIMARY KEY,
@@ -349,7 +342,7 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
 }
 
 fn db_insert_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
-    db_lock(db)?.execute(
+    db.lock()?.execute(
         "INSERT INTO subagent_runs(id, parent_session_id, parent_run_id, parent_tool_call_id, task_index, name, task, status, result, error, session_id, attempts, created_at, updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
         rusqlite::params![
@@ -374,7 +367,7 @@ fn db_insert_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
 
 /// 全量回写运行记录的可变字段（status/result/error/session_id/attempts/updated_at）。
 fn db_save_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
-    db_lock(db)?.execute(
+    db.lock()?.execute(
         "UPDATE subagent_runs SET status=?2, result=?3, error=?4, session_id=?5, attempts=?6, updated_at=?7 WHERE id=?1",
         rusqlite::params![
             r.id,
@@ -413,7 +406,7 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRun> {
 }
 
 pub fn db_get_run(db: &Db, id: &str) -> anyhow::Result<Option<SubagentRun>> {
-    let conn = db_lock(db)?;
+    let conn = db.lock()?;
     let mut stmt = conn.prepare(&format!("SELECT {RUN_COLS} FROM subagent_runs WHERE id=?1"))?;
     let mut rows = stmt.query_map([id], row_to_run)?;
     Ok(rows.next().transpose()?)
@@ -428,7 +421,7 @@ pub fn recover_tool_result(
     parent_tool_call_id: &str,
 ) -> anyhow::Result<Option<serde_json::Value>> {
     let runs = {
-        let conn = db_lock(db)?;
+        let conn = db.lock()?;
         let mut stmt = conn.prepare(&format!(
             "SELECT {RUN_COLS} FROM subagent_runs
              WHERE parent_run_id=?1 AND parent_tool_call_id=?2
@@ -475,7 +468,7 @@ pub fn recover_tool_result(
 /// 仅用于 HTTP 查询展示：`retry_history` 是进程内诊断信息不落库，故此处的记录
 /// 恒为空列表（与 `execute` 工具结果里的同名字段语义不同，前端勿混用）。
 pub fn db_list_runs(db: &Db, parent_session_id: Option<&str>) -> anyhow::Result<Vec<SubagentRun>> {
-    let conn = db_lock(db)?;
+    let conn = db.lock()?;
     let (sql, key): (String, Option<String>) = match parent_session_id {
         Some(p) => (
             format!(
@@ -495,7 +488,7 @@ pub fn db_list_runs(db: &Db, parent_session_id: Option<&str>) -> anyhow::Result<
 
 /// 把子会话标题改为「[子代理] {name}」，便于在会话列表中一眼区分。
 fn set_session_title(db: &Db, session_id: &str, title: &str) -> anyhow::Result<()> {
-    db_lock(db)?.execute(
+    db.lock()?.execute(
         "UPDATE sessions SET title=?2, updated_at=?3 WHERE id=?1",
         rusqlite::params![session_id, title, now()],
     )?;
@@ -522,15 +515,7 @@ pub const TOOL_NAME: &str = "spawn_subagent";
 /// 就需要在此处绕一圈反解析。同一份定义只写一次（DRY）——本函数委托 [`tool_def`]，
 /// 不复制 schema 字面量。
 pub fn tool_def_def() -> common::ToolDef {
-    let s = tool_def();
-    common::ToolDef {
-        name: TOOL_NAME.into(),
-        description: s.function["description"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        parameters: s.function["parameters"].clone(),
-    }
+    common::ToolDef::from_json(&tool_def().function)
 }
 
 /// `spawn_subagent` 工具的 JSON Schema 定义（ToolSchema.function）。
@@ -1203,7 +1188,7 @@ pub async fn execute(
 /// 又不满足 `prune_orphan_subagent_runs` 的「终态」判据（那会误删仍在排队的活口）。
 /// 只收 `running` 会让这种行随运行时长单调累积（违反 7x24 标准的数据有界）。
 pub async fn recover_stale(state: SharedState) {
-    let n = db_lock(&state.db).and_then(|conn| {
+    let n = state.db.lock().and_then(|conn| {
         let n = conn.execute(
             "UPDATE subagent_runs SET status='failed', error='进程重启中断', updated_at=?1 WHERE status IN ('pending','running')",
             rusqlite::params![now()],
@@ -1291,22 +1276,8 @@ mod tests {
     ///
     /// 返回 `(state, 数据目录)`：调用方负责在用完后删除该目录。
     fn test_state(tag: &str) -> (SharedState, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("coder-test-subagent-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        let db = Db::open(&dir).unwrap();
-        ensure_schema(&db).unwrap();
-        let state = Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: Arc::new(crate::runs::RunManager::new(db)),
-            tools: Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                reqwest::Client::new(),
-            )),
-            http: reqwest::Client::new(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state(&format!("subagent-{tag}"));
+        ensure_schema(&state.db).unwrap();
         (state, dir)
     }
 

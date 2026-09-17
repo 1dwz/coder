@@ -154,6 +154,19 @@ pub fn agents_dir() -> PathBuf {
     data_dir().join("agents")
 }
 
+/// 工作区路径归一：统一分隔符、去掉尾部斜杠、统一小写。
+///
+/// Windows 下 `D:\a` 与 `d:\a/` 必须视为同一处。置顶（[`crate::pins`]）与
+/// 工作区别名（[`crate::workspaces`]）都按工作区聚合，两者**必须**用同一口径，
+/// 否则同一个工作区会在一边被认出、在另一边被当成新的。
+///
+/// 唯一实现：此前 pins 与 workspaces 各写了一份完全相同的副本（连注释都在互指）。
+pub fn normalize_workspace_path(p: &str) -> String {
+    p.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 /// 环境变量在进程内是全局共享的，测试默认并行会互相踩踏（set/remove 竞态）。
 /// 用互斥锁把改动 `CODER_DATA_DIR` 的测试串行化；`identity`/`agents` 测试模块共用此锁。
 ///

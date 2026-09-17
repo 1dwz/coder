@@ -53,6 +53,21 @@ pub struct ImagePart {
     pub data: String,
 }
 
+impl ToolDef {
+    /// 从 OpenAI `function` 风格的 JSON 构造（取 `name` / `description` / `parameters` 三项）。
+    ///
+    /// 工具定义在本项目里有两种表示：`ToolSchema`（下发模型用）与 `ToolDef`
+    /// （装配/展示用）。两者本可互转，但各处曾各自手写一遍「从 `function` 里取三个字段」——
+    /// 同一段逻辑写三份，字段名一改就会漏改。此处收敛为唯一实现。
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        Self {
+            name: v["name"].as_str().unwrap_or_default().to_string(),
+            description: v["description"].as_str().unwrap_or_default().to_string(),
+            parameters: v["parameters"].clone(),
+        }
+    }
+}
+
 impl ExecuteResponse {
     pub fn ok(output: impl Into<String>) -> Self {
         Self {

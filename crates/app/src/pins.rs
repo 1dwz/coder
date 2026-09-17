@@ -34,8 +34,11 @@ pub fn save(db: &Db, cwds: &[String]) -> anyhow::Result<()> {
 /// 置顶 = 追加到列表末尾；取消 = 从列表中移除（路径比较忽略大小写与尾斜杠差异）。
 pub fn toggle(db: &Db, cwd: &str) -> anyhow::Result<(bool, Vec<String>)> {
     let mut cwds = load(db);
-    let key = normalize(cwd);
-    let pinned = if let Some(pos) = cwds.iter().position(|x| normalize(x) == key) {
+    let key = crate::paths::normalize_workspace_path(cwd);
+    let pinned = if let Some(pos) = cwds
+        .iter()
+        .position(|x| crate::paths::normalize_workspace_path(x) == key)
+    {
         cwds.remove(pos);
         false
     } else {
@@ -46,21 +49,12 @@ pub fn toggle(db: &Db, cwd: &str) -> anyhow::Result<(bool, Vec<String>)> {
     Ok((pinned, cwds))
 }
 
-/// 路径归一：去掉尾部斜杠、统一小写。Windows 下 `D:\a` 与 `d:\a/` 视为同一处。
-fn normalize(p: &str) -> String {
-    p.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tmp_db(name: &str) -> (Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        (Db::open(&dir).unwrap(), dir)
+        crate::test_support::db(name)
     }
 
     #[test]

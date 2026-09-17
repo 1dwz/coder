@@ -61,9 +61,7 @@ mod tests {
     use super::*;
 
     fn tmp_db(name: &str) -> (Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        (Db::open(&dir).unwrap(), dir)
+        crate::test_support::db(name)
     }
 
     /// 会话级隔离：两个会话各自记录模型，互不影响；重读（模拟重启）保持一致。

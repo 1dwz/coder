@@ -133,12 +133,9 @@ fn body(text: &str) -> String {
 ///
 /// 与 [`tool_def`] 同源：只在 `tool_def` 之上做一次结构转换，不复制字面量。
 pub fn tool_def_def() -> common::ToolDef {
-    let v = tool_def();
-    common::ToolDef {
-        name: "use_skill".into(),
-        description: v["description"].as_str().unwrap_or_default().to_string(),
-        parameters: v["parameters"].clone(),
-    }
+    // 注意：`tool_def()` 直接返回含 name/description/parameters 的对象，
+    // 并未像 `ToolSchema` 那样包一层 `function`。
+    common::ToolDef::from_json(&tool_def())
 }
 
 /// 内置 use_skill 工具定义（注册给 LLM）。

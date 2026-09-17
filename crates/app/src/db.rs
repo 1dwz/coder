@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
-use chrono::Local;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -353,7 +352,7 @@ pub fn make_run_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     format!(
         "run-{}-{:04x}",
-        Local::now().format("%Y%m%d-%H%M%S%3f"),
+        crate::clock::stamp_millis(),
         SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff
     )
 }
@@ -370,13 +369,13 @@ pub fn make_session_id(cwd: &str) -> String {
     format!(
         "{:08x}-{}-{:04x}",
         h.finish() as u32,
-        Local::now().format("%Y%m%d-%H%M%S%3f"),
+        crate::clock::stamp_millis(),
         SEQ.fetch_add(1, Ordering::Relaxed) & 0xffff,
     )
 }
 
 fn now() -> String {
-    Local::now().to_rfc3339()
+    crate::clock::now_rfc3339()
 }
 
 /// 解析 `messages.tool_calls` 列的原始 JSON（assistant 消息落库的 `Vec<ToolCall>` 序列化），
@@ -479,7 +478,11 @@ fn cleanup_duplicate_active_runs(conn: &Connection) -> anyhow::Result<()> {
 }
 
 impl Db {
-    fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
+    /// 取数据库连接锁。
+    ///
+    /// `pub(crate)`：`subagent` / `autopilot` 需要在自己模块里直接执行 SQL，
+    /// 而它们此前各自复制了一份完全相同的 `db_lock` 包装（含同一句中毒错误文案）。
+    pub(crate) fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
         // PoisonError 持有非 Send 的 MutexGuard，不能直接 `?` 进 anyhow，转成纯错误
         self.0
             .lock()

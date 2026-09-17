@@ -163,6 +163,52 @@ pub fn clamp_timeout(v: Option<u64>, default: u64, max: u64) -> u64 {
     v.unwrap_or(default).clamp(1, max)
 }
 
+/// `run_command` / `run_background` 共用的命令参数。
+///
+/// 两个入口的参数抽取规则必须**逐字一致**（`command` 必填且非空、`input` 空串视为未传、
+/// `env` 只接受字符串值），否则同一条命令在同步与后台两条路径上的行为会分叉。
+pub struct CommandArgs {
+    pub command: String,
+    pub timeout: u64,
+    pub input: Option<String>,
+    pub env: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// 解析命令参数；失败时返回可直接作为工具结果下发的错误响应。
+///
+/// 用 `Box<ExecuteResponse>` 而不直接返回 `ExecuteResponse`：该结构较大（含多个
+/// `Option<String>` 与图片列表），直接放进 `Err` 会触发 clippy 的 `result_large_err`
+/// （项目要求 clippy 零警告）。
+///
+/// `default_timeout` / `max_timeout` 由调用方按同步/后台语义给出
+/// （后台默认 1 小时，同步默认 60 秒；硬顶分别 24 小时 / 5 分钟）。
+pub fn parse_command_args(
+    args: &serde_json::Value,
+    default_timeout: u64,
+    max_timeout: u64,
+) -> Result<CommandArgs, Box<ExecuteResponse>> {
+    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
+        return Err(Box::new(ExecuteResponse::err("缺少 command 参数")));
+    };
+    if command.trim().is_empty() {
+        return Err(Box::new(ExecuteResponse::err("命令为空")));
+    }
+    Ok(CommandArgs {
+        command: command.to_string(),
+        timeout: clamp_timeout(
+            args.get("timeout_secs").and_then(|v| v.as_u64()),
+            default_timeout,
+            max_timeout,
+        ),
+        input: args
+            .get("input")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        env: args.get("env").and_then(|v| v.as_object()).cloned(),
+    })
+}
+
 /// 终止整个进程树（Windows: taskkill /F /T）
 pub fn kill_tree(pid: u32) {
     #[cfg(windows)]
@@ -217,6 +263,46 @@ struct Truncated {
     head_kept: usize,
     tail_kept: usize,
     by_lines: bool,
+}
+
+/// 构造一个已配置好的子进程命令（**同步与后台任务共用的唯一入口**）。
+///
+/// 这五个配置项--shell 程序 + 参数、固定 UTF-8 前缀、工作目录、三条管道、
+/// 无窗口窗口 + `kill_on_drop`--在「同步命令」与「后台任务启动」两处必须**逐字一致**：
+/// 漏掉 `kill_on_drop` 会在超时/取消时漏杀子进程树；漏掉 `creation_flags` 会在每次命令
+/// 执行时弹黑窗（后台任务尤其明显）；漏传 `resolved_command` 会让中文输出变乱码。
+/// 两处各自手写一份时，上述任一配置只能靠人眼对齐。
+///
+/// `input` 决定 stdin 是接管（`Some`）还是关闭（`None`）。
+pub fn build_process(
+    sh: &ShellInfo,
+    command: &str,
+    cwd: &std::path::Path,
+    env: Option<&serde_json::Map<String, serde_json::Value>>,
+    has_input: bool,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(&sh.program);
+    cmd.arg(sh.flag)
+        .arg(resolved_command(sh, command))
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if has_input {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    if let Some(env) = env {
+        for (k, v) in env {
+            if let Some(v) = v.as_str() {
+                cmd.env(k.as_str(), v);
+            }
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.kill_on_drop(true);
+    cmd
 }
 
 /// 头尾截断：超 2000 行保留头 1000 + 尾 1000；再超 50KB 按字节截尾。
@@ -442,49 +528,17 @@ pub async fn run_command(
     args: &serde_json::Value,
     sh: &ShellInfo,
 ) -> ExecuteResponse {
-    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
-        return ExecuteResponse::err("缺少 command 参数");
+    let a = match parse_command_args(args, SYNC_DEFAULT_TIMEOUT, SYNC_HARD_LIMIT) {
+        Ok(a) => a,
+        Err(resp) => return *resp,
     };
-    if command.trim().is_empty() {
-        return ExecuteResponse::err("命令为空");
-    }
-    let timeout = clamp_timeout(
-        args.get("timeout_secs").and_then(|v| v.as_u64()),
-        SYNC_DEFAULT_TIMEOUT,
-        SYNC_HARD_LIMIT,
-    );
-    let input = args
-        .get("input")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let env = args.get("env").and_then(|v| v.as_object()).cloned();
+    let (command, input, env) = (a.command.as_str(), a.input, a.env);
 
     if !cwd.is_dir() {
         return ExecuteResponse::err(format!("工作目录不存在: {}", cwd.display()));
     }
 
-    let mut cmd = tokio::process::Command::new(&sh.program);
-    cmd.arg(sh.flag)
-        .arg(resolved_command(sh, command))
-        .current_dir(&cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-    if let Some(env) = &env {
-        for (k, v) in env {
-            if let Some(v) = v.as_str() {
-                cmd.env(k.as_str(), v);
-            }
-        }
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd.kill_on_drop(true);
+    let mut cmd = build_process(sh, command, &cwd, env.as_ref(), input.is_some());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -528,7 +582,7 @@ pub async fn run_command(
     let started = std::time::Instant::now();
     let (wait_res, timed_out) = {
         let wait = child.wait();
-        match tokio::time::timeout(Duration::from_secs(timeout), wait).await {
+        match tokio::time::timeout(Duration::from_secs(a.timeout), wait).await {
             Ok(res) => (res, false),
             Err(_) => {
                 // 超时：先杀进程树，再短暂等待回收（管道将因此 EOF）
@@ -573,7 +627,7 @@ pub async fn run_command(
         &se_bytes,
         exit,
         timed_out,
-        timeout,
+        a.timeout,
         captured_overflow,
     );
     let mut resp = response(exit, text);

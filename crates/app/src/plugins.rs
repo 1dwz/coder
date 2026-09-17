@@ -138,33 +138,13 @@ fn parse_plugins_file(path: &Path) -> Vec<Plugin> {
 
 /// 两个插件配置是否等价（用于热重载时判断「要不要重连」）。
 ///
-/// 比较序列化后的 JSON 而非逐字段：字段增删时无需同步改本函数，且 `HashMap` 的
-/// 迭代顺序问题由 `serde_json` 的确定性输出规避（都是 `BTreeMap` 风格的有序输出）。
-/// 序列化失败时保守返回 `false`（视为变化 → 重连），不会漏掉配置变更。
-fn config_eq(a: &PluginConfig, b: &PluginConfig) -> bool {
-    match (serde_json::to_value(a), serde_json::to_value(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
-    }
-}
+/// 比较序列化后的 JSON：唯一实现见 [`crate::hot_reload::config_eq`]（与 MCP 共用）。
+use crate::hot_reload::config_eq;
 
 /// 热重载结果摘要（供日志与手动重载 API 返回）。
-#[derive(Debug, Clone, Default, serde::Serialize)]
-pub struct ReloadOutcome {
-    /// 新增的插件名
-    pub added: Vec<String>,
-    /// 配置变更并重连的插件名
-    pub changed: Vec<String>,
-    /// 被文件删除的插件名
-    pub removed: Vec<String>,
-}
-
-impl ReloadOutcome {
-    /// 是否有实际变更（仅格式变动时三者皆空）。
-    pub fn has_changes(&self) -> bool {
-        !(self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty())
-    }
-}
+///
+/// 唯一实现见 [`crate::hot_reload::ReloadOutcome`]（与 MCP 共用）。
+pub use crate::hot_reload::ReloadOutcome;
 
 /// 单个插件配置：只保留 `name` / `url` / `vars`（+ 启停开关）。
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -263,22 +243,10 @@ pub struct PluginManager {
     http: reqwest::Client,
     /// `plugins.json` 的上次读取指纹（存在性 + mtime + 大小），供热重载判定「变没变」。
     /// 固定长度，不随运行时间增长（7x24 标准）。
-    fingerprint: std::sync::Mutex<FileFingerprint>,
+    fingerprint: std::sync::Mutex<crate::hot_reload::FileFingerprint>,
 }
 
-/// 单个配置文件的指纹：`None` = 文件不存在（「从未有过」与「刚被删除」都可区分）。
-///
-/// 用（mtime, 大小）而非内容 hash：只需发现「变过」而不需知道「变了什么」，
-/// 且每轮轮询都很廉价（一次 `metadata` 调用，不读盘）。与 `mcp.rs` 同口径。
-type FileFingerprint = Option<(std::time::SystemTime, u64)>;
-
-fn fingerprint_of(path: &Path) -> FileFingerprint {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    Some((meta.modified().ok()?, meta.len()))
-}
+// 指纹口径（mtime + 大小）见 [`crate::hot_reload::FileFingerprint`]——与 mcp.rs 共用唯一实现。
 
 pub struct Plugin {
     pub config: PluginConfig,
@@ -317,7 +285,7 @@ impl PluginManager {
             data_dir: data_dir.to_path_buf(),
             plugins: RwLock::new(plugins),
             http,
-            fingerprint: std::sync::Mutex::new(fingerprint_of(&path)),
+            fingerprint: std::sync::Mutex::new(crate::hot_reload::fingerprint_of(&path)),
         }
     }
 
@@ -336,7 +304,7 @@ impl PluginManager {
     /// - 配置未变 → 保留现有连接状态，不做任何多余重连。
     pub async fn reload_if_changed(&self) -> Option<ReloadOutcome> {
         let path = self.config_path();
-        let current = fingerprint_of(&path);
+        let current = crate::hot_reload::fingerprint_of(&path);
         {
             let known = self.fingerprint.lock().unwrap_or_else(|e| e.into_inner());
             if *known == current {
@@ -352,7 +320,7 @@ impl PluginManager {
         let desired = parse_plugins_file(&path);
         let outcome = self.reconcile(desired).await;
         // 无论对账结果如何都要刷新指纹：否则文件一致不变时会每轮重复重载。
-        *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) = fingerprint_of(&path);
+        *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) = crate::hot_reload::fingerprint_of(&path);
         outcome
     }
 
@@ -1193,10 +1161,7 @@ mod tests {
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("coder-plugin-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::test_support::fresh_temp_dir(&format!("plugin-{tag}"))
     }
 
     /// 热重载：新增 / 变更 / 删除条目都按差量对账，且未变的条目**不重连**。

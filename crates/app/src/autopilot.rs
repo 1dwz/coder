@@ -43,7 +43,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Local;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 
@@ -138,29 +137,23 @@ pub struct Task {
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> String {
-    Local::now().to_rfc3339()
+    crate::clock::now_rfc3339()
 }
 
 /// 任务 id：时间戳（含毫秒）+ 进程内单调序号，保证唯一且可读。
 fn new_task_id() -> String {
     let seq = TASK_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("ap-{}-{seq:04}", Local::now().format("%Y%m%d-%H%M%S%3f"))
+    format!("ap-{}-{seq:04}", crate::clock::stamp_millis())
 }
 
 // ---------------------------------------------------------------------------
 // 持久层（自建 autopilot_tasks 表，不改动 db.rs）
 // ---------------------------------------------------------------------------
 
-/// PoisonError 持有非 Send 的 MutexGuard，不能直接 `?` 进 anyhow（参考 db.rs 的写法转成纯错误）。
-fn db_lock(db: &Db) -> anyhow::Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
-    db.0.lock()
-        .map_err(|_| anyhow::anyhow!("数据库连接锁已中毒"))
-}
-
 /// 创建 autopilot_tasks 表（幂等）。集成者应在启动时调用一次；
 /// HTTP/CLI 入口也会防御性调用（CREATE TABLE IF NOT EXISTS 开销可忽略）。
 pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
-    let conn = db_lock(db)?;
+    let conn = db.lock()?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS autopilot_tasks(
             id TEXT PRIMARY KEY,
@@ -179,7 +172,7 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
 }
 
 fn db_insert_task(db: &Db, t: &Task) -> anyhow::Result<()> {
-    db_lock(db)?.execute(
+    db.lock()?.execute(
         "INSERT INTO autopilot_tasks(id, cwd, input, status, result, error, session_id, attempts, created_at, updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         rusqlite::params![
@@ -200,7 +193,7 @@ fn db_insert_task(db: &Db, t: &Task) -> anyhow::Result<()> {
 
 /// 全量回写任务的可变字段（status/result/error/session_id/attempts/updated_at）。
 fn db_save_task(db: &Db, t: &Task) -> anyhow::Result<()> {
-    db_lock(db)?.execute(
+    db.lock()?.execute(
         "UPDATE autopilot_tasks SET status=?2, result=?3, error=?4, session_id=?5, attempts=?6, updated_at=?7 WHERE id=?1",
         rusqlite::params![
             t.id,
@@ -234,7 +227,7 @@ const TASK_COLS: &str =
     "id, cwd, input, status, result, error, session_id, attempts, created_at, updated_at";
 
 pub fn db_get_task(db: &Db, id: &str) -> anyhow::Result<Option<Task>> {
-    let conn = db_lock(db)?;
+    let conn = db.lock()?;
     let mut stmt = conn.prepare(&format!(
         "SELECT {TASK_COLS} FROM autopilot_tasks WHERE id=?1"
     ))?;
@@ -244,7 +237,7 @@ pub fn db_get_task(db: &Db, id: &str) -> anyhow::Result<Option<Task>> {
 
 /// 任务列表，created_at 倒序，限 100 条。
 pub fn db_list_tasks(db: &Db) -> anyhow::Result<Vec<Task>> {
-    let conn = db_lock(db)?;
+    let conn = db.lock()?;
     let mut stmt = conn.prepare(&format!(
         "SELECT {TASK_COLS} FROM autopilot_tasks ORDER BY created_at DESC LIMIT 100"
     ))?;
@@ -270,7 +263,7 @@ const TERMINAL_TASKS_KEEP: i64 = 100;
 /// 对应 DB 行因任何原因不存在（写入后进程被杀、库回滚等），仅按行驱动的回收永远
 /// 扫不到该文件——目录大小会无界增长。兜底窗口与落盘文件同口径（24h）。
 pub fn retain_terminal_db(db: &Db) -> usize {
-    let ids = match db_lock(db).and_then(|conn| prune_terminal_tasks(&conn)) {
+    let ids = match db.lock().and_then(|conn| prune_terminal_tasks(&conn)) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("autopilot 维护：回收过期任务失败: {e:#}");
@@ -377,7 +370,7 @@ fn prune_terminal_tasks(conn: &rusqlite::Connection) -> anyhow::Result<Vec<Strin
 /// 「查询失败」与「真的 0 条」不可区分，违反 7x24「故障可观测」。改用 `Option` 让
 /// health 序列化为 `null`（与 `integrity_ok` 的「未知≠坏」同一口径）。
 pub fn terminal_task_count(db: &Db) -> Option<i64> {
-    db_lock(db)
+    db.lock()
         .and_then(|conn| {
             Ok(conn.query_row(
                 "SELECT COUNT(*) FROM autopilot_tasks WHERE status IN ('done','failed','cancelled')",
@@ -390,7 +383,7 @@ pub fn terminal_task_count(db: &Db) -> Option<i64> {
 
 /// 启动恢复：把上次进程中断遗留的 running 任务标记为 failed，避免僵尸任务。
 pub async fn recover_stale(state: SharedState) {
-    let n = db_lock(&state.db).and_then(|conn| {
+    let n = state.db.lock().and_then(|conn| {
         conn.execute(
             "UPDATE autopilot_tasks SET status='failed', error='进程重启中断', updated_at=?1 WHERE status='running'",
             rusqlite::params![now()],
@@ -698,7 +691,7 @@ struct CreateTaskReq {
 fn internal_error(scope: &str, e: &anyhow::Error) -> Response {
     let err_id = format!(
         "err-{}-{}",
-        Local::now().format("%Y%m%d%H%M%S%3f"),
+        crate::clock::stamp_millis(),
         TASK_SEQ.fetch_add(1, Ordering::Relaxed)
     );
     tracing::error!(err_id = %err_id, scope = %scope, "autopilot 内部错误: {e:#}");
@@ -1203,20 +1196,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         std::env::set_var("CODER_DATA_DIR", &data);
 
-        let db = Db::open(&data).unwrap();
-        ensure_schema(&db).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&data)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &data,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let state = crate::test_support::state_with_dir(&data);
+        ensure_schema(&state.db).unwrap();
+        let db = state.db.clone();
         let ts = now();
         let task = Task {
             id: "ap-cancelrace".into(),

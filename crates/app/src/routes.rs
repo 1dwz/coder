@@ -101,18 +101,10 @@ async fn create_session(
 ) -> Response {
     let cwd = req.cwd.trim().to_string();
     if cwd.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "cwd 不能为空"})),
-        )
-            .into_response();
+        return bad_request("cwd 不能为空");
     }
     if !std::path::Path::new(&cwd).is_dir() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": format!("工作目录不存在: {cwd}")})),
-        )
-            .into_response();
+        return bad_request(format!("工作目录不存在: {cwd}"));
     }
     match state.db.create_session(&cwd) {
         Ok(s) => Json(s).into_response(),
@@ -173,11 +165,7 @@ async fn set_session_model(
     Json(req): Json<SessionModelReq>,
 ) -> Response {
     if state.db.get_session(&id).ok().flatten().is_none() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "会话不存在"})),
-        )
-            .into_response();
+        return session_not_found();
     }
     let model = req.model.trim();
     if !model.is_empty() {
@@ -185,11 +173,7 @@ async fn set_session_model(
             .iter()
             .any(|m| m.name == model);
         if !exists {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": format!("模型不存在: {model}")})),
-            )
-                .into_response();
+            return bad_request(format!("模型不存在: {model}"));
         }
     }
     match crate::session_models::set(&state.db, &id, model) {
@@ -215,11 +199,7 @@ struct PinToggleReq {
 async fn toggle_pin(State(state): State<SharedState>, Json(req): Json<PinToggleReq>) -> Response {
     let cwd = req.cwd.trim();
     if cwd.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "cwd 不能为空"})),
-        )
-            .into_response();
+        return bad_request("cwd 不能为空");
     }
     match crate::pins::toggle(&state.db, cwd) {
         Ok((pinned, pins)) => {
@@ -254,11 +234,7 @@ async fn rename_workspace(
 ) -> Response {
     let cwd = req.cwd.trim();
     if cwd.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "cwd 不能为空" })),
-        )
-            .into_response();
+        return bad_request("cwd 不能为空");
     }
     match crate::workspaces::set_name(&state.db, cwd, &req.name) {
         Ok(names) => Json(serde_json::json!({ "names": names })).into_response(),
@@ -416,7 +392,7 @@ async fn goal_command(
     Json(req): Json<GoalReq>,
 ) -> Response {
     if state.db.get_session(&session_id).ok().flatten().is_none() {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error":"会话不存在"}))).into_response();
+        return session_not_found();
     }
     let command = req.command.trim();
     let current = crate::goal::load(&state.db, &session_id);
@@ -438,10 +414,10 @@ async fn goal_command(
                 Err(e) => server_err(e),
             };
         }
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"当前没有 goal"}))).into_response();
+        return bad_request("当前没有 goal");
     }
     if lower == "resume" || lower == "goal-resume" {
-        let Some(mut goal) = current else { return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"当前没有 goal"}))).into_response(); };
+        let Some(mut goal) = current else { return bad_request("当前没有 goal"); };
         if matches!(goal.status, crate::goal::Status::Complete) { return Json(serde_json::json!({"ok":true,"goal":goal,"action":"resume"})).into_response(); }
         goal.status = crate::goal::Status::Active;
         goal.blocked_streak = 0;
@@ -498,11 +474,7 @@ fn validate_input(
     images: &[crate::llm::ImagePart],
 ) -> Result<Option<String>, Response> {
     if content.trim().is_empty() && images.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "内容为空"})),
-        )
-            .into_response());
+        return Err(bad_request("内容为空"));
     }
     if content.len() > MAX_CHAT_CONTENT_BYTES {
         return Err((
@@ -545,11 +517,7 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
         Err(resp) => return resp,
     };
     let Some(_session) = state.db.get_session(&req.session_id).ok().flatten() else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "会话不存在"})),
-        )
-            .into_response();
+        return session_not_found();
     };
     let run = match state.runs.create_with_mode(
         &req.session_id,
@@ -612,11 +580,7 @@ async fn input_to_run(
         .flatten()
         .map(|r| r.session_id)
     else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "任务不存在" })),
-        )
-            .into_response();
+        return error_response(StatusCode::NOT_FOUND, "任务不存在");
     };
     let run = state.runs.request_input(
         &run_id,
@@ -659,11 +623,7 @@ async fn queue_run(
         Err(resp) => return resp,
     };
     if state.db.get_session(&id).ok().flatten().is_none() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "会话不存在"})),
-        )
-            .into_response();
+        return session_not_found();
     }
     match state
         .db
@@ -703,11 +663,7 @@ async fn remove_queue(
             Ok(_) => StatusCode::NO_CONTENT.into_response(),
             Err(e) => server_err(e),
         },
-        Ok(_) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "排队任务不存在"})),
-        )
-            .into_response(),
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "排队任务不存在"),
         Err(e) => server_err(e),
     }
 }
@@ -1232,25 +1188,9 @@ async fn list_agents(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<RulesQuery>,
 ) -> Response {
-    let cwd = if !q.cwd.trim().is_empty() {
-        q.cwd.trim().to_string()
-    } else if !q.session_id.trim().is_empty() {
-        match state.db.get_session(q.session_id.trim()) {
-            Ok(Some(s)) => s.cwd,
-            _ => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({"error": "会话不存在"})),
-                )
-                    .into_response()
-            }
-        }
-    } else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "需要 cwd 或 session_id 参数"})),
-        )
-            .into_response();
+    let cwd = match resolve_query_cwd(&state, &q) {
+        Ok(cwd) => cwd,
+        Err(resp) => return *resp,
     };
     let agents = crate::agents::collect(&cwd);
     let items: Vec<serde_json::Value> = agents
@@ -1452,11 +1392,7 @@ async fn plugin_upsert(
             "servers": state.plugins.status().await,
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": e})),
-        )
-            .into_response(),
+        Err(e) => bad_request(e),
     }
 }
 
@@ -1496,11 +1432,7 @@ async fn plugin_remove(
             "servers": state.plugins.status().await,
         }))
         .into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": format!("未找到插件 `{name}`")})),
-        )
-            .into_response(),
+        Ok(false) => error_response(StatusCode::NOT_FOUND, format!("未找到插件 `{name}`")),
         Err(e) => server_err(anyhow::anyhow!(e)),
     }
 }
@@ -1552,11 +1484,7 @@ async fn list_files(
     AxumQuery(q): AxumQuery<FilesQuery>,
 ) -> Response {
     let Some(session) = state.db.get_session(&q.session_id).ok().flatten() else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "会话不存在"})),
-        )
-            .into_response();
+        return session_not_found();
     };
     let needle = q.q.to_lowercase();
     let mut files = Vec::new();
@@ -1587,25 +1515,9 @@ async fn list_rules(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<RulesQuery>,
 ) -> Response {
-    let cwd = if !q.cwd.trim().is_empty() {
-        q.cwd.trim().to_string()
-    } else if !q.session_id.trim().is_empty() {
-        match state.db.get_session(q.session_id.trim()) {
-            Ok(Some(s)) => s.cwd,
-            _ => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({"error": "会话不存在"})),
-                )
-                    .into_response()
-            }
-        }
-    } else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "需要 cwd 或 session_id 参数"})),
-        )
-            .into_response();
+    let cwd = match resolve_query_cwd(&state, &q) {
+        Ok(cwd) => cwd,
+        Err(resp) => return *resp,
     };
     let rules = crate::rules::collect(&cwd);
     let items: Vec<serde_json::Value> = rules
@@ -1651,11 +1563,7 @@ async fn list_dirs(
     let drives = crate::folders::drives();
     let bookmarks = crate::folders::load_bookmarks(&state.db);
     if !path.is_dir() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": format!("目录不存在: {}", path.display())})),
-        )
-            .into_response();
+        return bad_request(format!("目录不存在: {}", path.display()));
     }
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -1782,18 +1690,10 @@ fn purge_paste_in(dir: &std::path::Path, cutoff: std::time::SystemTime) -> usize
 /// 文件名含纳秒时间戳，避免同一次会话内多次粘贴互相覆盖。
 async fn save_paste(State(state): State<SharedState>, Json(req): Json<PasteReq>) -> Response {
     let Some(session) = state.db.get_session(&req.session_id).ok().flatten() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "会话不存在"})),
-        )
-            .into_response();
+        return session_not_found();
     };
     if req.content.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "content 不能为空"})),
-        )
-            .into_response();
+        return bad_request("content 不能为空");
     }
     if req.content.len() > MAX_PASTE_BYTES {
         return (
@@ -1843,18 +1743,10 @@ struct BookmarkReq {
 async fn add_bookmark(State(state): State<SharedState>, Json(req): Json<BookmarkReq>) -> Response {
     let path = crate::folders::normalize_dir_input(&req.path);
     if path.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "path 不能为空"})),
-        )
-            .into_response();
+        return bad_request("path 不能为空");
     }
     if !std::path::Path::new(&path).is_dir() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": format!("目录不存在: {path}")})),
-        )
-            .into_response();
+        return bad_request(format!("目录不存在: {path}"));
     }
     let name = if req.name.trim().is_empty() {
         std::path::Path::new(&path)
@@ -1986,6 +1878,50 @@ fn next_available_dir(base: &std::path::Path, stem: &str) -> std::path::PathBuf 
     dir
 }
 
+// ---------- 统一的响应构造 ----------
+//
+// 这三类响应在 routes.rs 里被重复写了 20+ 次（每次 4 行）（`Json(serde_json::json!(...))`
+// + `into_response()`），既占篇幅又容易写漏、写错状态码——例如「会话不存在」有 8 处，
+// 其中一处曾误用 400（客户端无法用统一判据处理，见 `.coder/memory/代码质量基线.md`）。
+// 收敛为命名函数后，状态码与文案各只有一处定义。
+
+/// 带 JSON 错误体的响应（统一构造入口）。
+fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(serde_json::json!({ "error": message.into() }))).into_response()
+}
+
+/// 「会话不存在」的**唯一**出口：一律 404，不得混用 400/200。
+fn session_not_found() -> Response {
+    error_response(StatusCode::NOT_FOUND, "会话不存在")
+}
+
+/// 400 + 自定义文案。
+fn bad_request(message: impl Into<String>) -> Response {
+    error_response(StatusCode::BAD_REQUEST, message)
+}
+
+/// 解析 `cwd`/`session_id` 双源查询参数（`RulesQuery`）为工作目录。
+///
+/// 两个列表端点（`list_agents` / `list_rules`）共用同一语义：
+/// 显式 `cwd` 优先 → 否则用 `session_id` 反查会话的 cwd（会话不存在即 404）→
+/// 两者都空即 400。
+///
+/// 返回 `Err(响应)` 时调用方直接 `return` 即可。用 `Box<Response>` 而不直接返回
+/// `Response`：axum 的 `Response` 较大，直接放进 `Err` 会触发 clippy 的
+/// `result_large_err`（项目要求 clippy 零警告）。
+fn resolve_query_cwd(state: &SharedState, q: &RulesQuery) -> Result<String, Box<Response>> {
+    if !q.cwd.trim().is_empty() {
+        return Ok(q.cwd.trim().to_string());
+    }
+    if !q.session_id.trim().is_empty() {
+        return match state.db.get_session(q.session_id.trim()) {
+            Ok(Some(s)) => Ok(s.cwd),
+            _ => Err(Box::new(session_not_found())),
+        };
+    }
+    Err(Box::new(bad_request("需要 cwd 或 session_id 参数")))
+}
+
 /// 内部错误的统一出口：**详情只进日志，不回客户端**。
 ///
 /// 原始 `e.to_string()` 可能带 DB 路径、锁状态（"数据库连接锁已中毒"）、SQL 片段等
@@ -2083,22 +2019,8 @@ mod tests {
     /// 这正是「任务莫名中断、界面上没有任何提示」的直接成因。
     #[tokio::test]
     async fn 终态事件如实反映中断与失败原因() {
-        let dir = std::env::temp_dir().join(format!("coder-term-ev-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("term-ev");
+        let db = state.db.clone();
         let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
         let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
 
@@ -2172,22 +2094,8 @@ mod tests {
     #[tokio::test]
     async fn 终态摘要可作为合法终态事件重放() {
         use axum::body::to_bytes;
-        let dir = std::env::temp_dir().join(format!("coder-term-replay-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("term-replay");
+        let db = state.db.clone();
         let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
         let run = db.create_run(&sid, "任务", None, None).unwrap();
         // 模拟执行中产生的重型事件 + 终态
@@ -2271,22 +2179,8 @@ mod tests {
     #[tokio::test]
     async fn 运行状态端点返回权威游标与终态标志() {
         use axum::body::to_bytes;
-        let dir = std::env::temp_dir().join(format!("coder-run-status-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("run-status");
+        let db = state.db.clone();
 
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let run = db
@@ -2394,22 +2288,8 @@ mod tests {
     #[tokio::test]
     async fn 消息正文与图片有上限() {
         use axum::body::to_bytes;
-        let dir = std::env::temp_dir().join(format!("coder-chat-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("chat-cap");
+        let db = state.db.clone();
         let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
 
         // ① 正文超限 → 413，且不创建 run
@@ -2471,22 +2351,8 @@ mod tests {
     #[tokio::test]
     async fn 粘贴落盘有大小上限() {
         use axum::body::to_bytes;
-        let dir = std::env::temp_dir().join(format!("coder-paste-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("paste-cap");
+        let db = state.db.clone();
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
 
         // 超上限 → 413，且不落盘
@@ -2571,22 +2437,8 @@ mod tests {
     #[tokio::test]
     async fn 插入与排队入口共用输入上限并有运行态校验() {
         use axum::body::to_bytes;
-        let dir = std::env::temp_dir().join(format!("coder-input-route-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("input-route");
+        let db = state.db.clone();
         let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
         let run = db.create_run(&sid, "任务", None, None).unwrap();
 

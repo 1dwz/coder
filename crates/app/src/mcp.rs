@@ -94,33 +94,20 @@ impl ConfigSource {
     }
 }
 
-/// 单个配置文件的指纹：`None` = 文件不存在（“从未有过”与“刚被删除”都可区分）。
-///
-/// 用（mtime, 大小）而非内容 hash：只需发现「变过」而不需知道「变了什么」，
-/// 且每轮轮询都很廉价（一次 `metadata` 调用，不读盘）。Windows 下 `mtime` 分辨率为
-/// 100ns，进程每 5 秒轮询一次，不会漏掉人手动保存的变更。
-type FileFingerprint = Option<(std::time::SystemTime, u64)>;
-
 /// 两个配置文件的指纹快照。固定长度，不随运行时间增长。
+///
+/// 指纹口径（mtime + 大小）见 [`crate::hot_reload::FileFingerprint`]——MCP 与插件共用唯一实现。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Fingerprints {
-    global: FileFingerprint,
-    project: FileFingerprint,
-}
-
-fn fingerprint_of(path: &Path) -> FileFingerprint {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    Some((meta.modified().ok()?, meta.len()))
+    global: crate::hot_reload::FileFingerprint,
+    project: crate::hot_reload::FileFingerprint,
 }
 
 /// 用（mtime, 大小）比较两个配置文件是否与上次读到的一致。
 fn read_fingerprints(global: &Path, project: &Path) -> Fingerprints {
     Fingerprints {
-        global: fingerprint_of(global),
-        project: fingerprint_of(project),
+        global: crate::hot_reload::fingerprint_of(global),
+        project: crate::hot_reload::fingerprint_of(project),
     }
 }
 
@@ -752,22 +739,9 @@ impl McpManager {
 // ---------------------------------------------------------------------------
 
 /// 一次重载的变更摘要（供日志与 `/api/mcp/reload` 返回）。
-#[derive(Debug, Default, Serialize)]
-pub struct ReloadOutcome {
-    /// 新增的 server 名
-    pub added: Vec<String>,
-    /// 配置变更并重连的 server 名
-    pub changed: Vec<String>,
-    /// 因文件删除而移除的 server 名
-    pub removed: Vec<String>,
-}
-
-impl ReloadOutcome {
-    /// 是否发生了实质变更（三组均空 = 仅文件指纹变化，条目无差异）。
-    pub fn has_changes(&self) -> bool {
-        !(self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty())
-    }
-}
+///
+/// 唯一实现见 [`crate::hot_reload::ReloadOutcome`]（与插件共用）。
+pub use crate::hot_reload::ReloadOutcome;
 
 /// 读取单个 mcp.json 并解析；不存在/为空/损坏均返回空表（仅 warn/error，不阻塞）。
 ///
@@ -830,14 +804,9 @@ fn build_servers(global_path: &Path, project_path: &Path) -> Vec<McpServer> {
 
 /// 比较两份 server 配置是否等价（序列化口径）。
 ///
-/// 用序列化而非 `PartialEq`：`McpServerConfig` 字段多且含 HashMap，序列化后比较
-/// 一次即可覆盖全部字段，未来新增字段也不会遗漏；序列化失败时保守视为不等（触发重连）。
-fn config_eq(a: &McpServerConfig, b: &McpServerConfig) -> bool {
-    match (serde_json::to_value(a), serde_json::to_value(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => false,
-    }
-}
+/// 比较序列化后的 JSON：唯一实现见 [`crate::hot_reload::config_eq`]。
+/// `McpServerConfig` 字段多且含 HashMap，序列化比较一次即可覆盖全部字段。
+use crate::hot_reload::config_eq;
 
 // ---------------------------------------------------------------------------
 // 连接与工具

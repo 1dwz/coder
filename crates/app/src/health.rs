@@ -203,26 +203,11 @@ mod tests {
     /// 构建一个最小 SharedState（共享临时库），供快照测试使用。
     /// `plugins_json` 为 `Some` 时写入该目录的 `plugins.json`（用于验证插件指标为真实读数）。
     fn tmp_state_with(name: &str, plugins_json: Option<&str>) -> (SharedState, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::fresh_temp_dir(name);
         if let Some(text) = plugins_json {
             std::fs::write(dir.join("plugins.json"), text).unwrap();
         }
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
-        (state, dir)
+        (crate::test_support::state_with_dir(&dir), dir)
     }
 
     fn tmp_state(name: &str) -> (SharedState, std::path::PathBuf) {

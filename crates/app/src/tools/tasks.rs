@@ -8,14 +8,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use common::ExecuteResponse;
 
-use super::exec::{self, ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT, CREATE_NO_WINDOW};
+use super::exec::{self, ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT};
 use super::shell::ShellInfo;
 use super::ToolContext;
 
@@ -256,27 +255,13 @@ impl TaskManager {
         env: Option<serde_json::Map<String, serde_json::Value>>,
         input: Option<String>,
     ) -> Result<(), String> {
-        let mut cmd = tokio::process::Command::new(&sh.program);
-        cmd.arg(sh.flag)
-            .arg(exec::resolved_command(sh, &task.command))
-            .current_dir(&cwd)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-        if let Some(env) = &env {
-            for (k, v) in env {
-                if let Some(v) = v.as_str() {
-                    cmd.env(k.as_str(), v);
-                }
-            }
-        }
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.kill_on_drop(true);
+        let mut cmd = exec::build_process(
+            sh,
+            &task.command,
+            &cwd,
+            env.as_ref(),
+            input.is_some(),
+        );
 
         let mut child = cmd.spawn().map_err(|e| format!("启动后台任务失败: {e}"))?;
         {
@@ -460,30 +445,17 @@ pub async fn run_background(
     cwd: PathBuf,
     args: &serde_json::Value,
 ) -> ExecuteResponse {
-    let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
-        return ExecuteResponse::err("缺少 command 参数");
+    let a = match exec::parse_command_args(args, ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT) {
+        Ok(a) => a,
+        Err(resp) => return *resp,
     };
-    if command.trim().is_empty() {
-        return ExecuteResponse::err("命令为空");
-    }
-    let timeout = exec::clamp_timeout(
-        args.get("timeout_secs").and_then(|v| v.as_u64()),
-        ASYNC_DEFAULT_TIMEOUT,
-        ASYNC_HARD_LIMIT,
-    );
-    let input = args
-        .get("input")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let env = args.get("env").and_then(|v| v.as_object()).cloned();
 
     if !cwd.is_dir() {
         return ExecuteResponse::err(format!("工作目录不存在: {}", cwd.display()));
     }
 
-    let task = tm.create(command, timeout);
-    if let Err(e) = tm.launch(task.clone(), sh, cwd, env, input).await {
+    let task = tm.create(&a.command, a.timeout);
+    if let Err(e) = tm.launch(task.clone(), sh, cwd, a.env, a.input).await {
         let mut inner = lock_ok(&task.inner);
         inner.status = "failed".into();
         inner.ended_at = Some(now_ms());
@@ -494,7 +466,7 @@ pub async fn run_background(
     ExecuteResponse::ok(format!(
         "后台任务已启动。\n任务 ID: {}\n命令: {}\n超时: {}s\n\n\
          用 wait_task(task_id=\"{}\") 自动等待完成，或 get_task_output / kill_task 管理。",
-        task.id, task.command, timeout, task.id
+        task.id, task.command, a.timeout, task.id
     ))
 }
 

@@ -34,9 +34,9 @@ fn save(db: &Db, list: &[Alias]) -> anyhow::Result<()> {
 /// `name` 去空白后为空 → 清除该工作区别名（回落目录名），而不是存一个空名字。
 pub fn set_name(db: &Db, cwd: &str, name: &str) -> anyhow::Result<Vec<Alias>> {
     let mut list = load(db);
-    let key = normalize(cwd);
+    let key = crate::paths::normalize_workspace_path(cwd);
     let name = name.trim();
-    list.retain(|a| normalize(&a.cwd) != key);
+    list.retain(|a| crate::paths::normalize_workspace_path(&a.cwd) != key);
     if !name.is_empty() {
         list.push(Alias {
             cwd: cwd.to_string(),
@@ -47,23 +47,12 @@ pub fn set_name(db: &Db, cwd: &str, name: &str) -> anyhow::Result<Vec<Alias>> {
     Ok(list)
 }
 
-/// 路径归一：统一分隔符、去掉尾部斜杠、统一小写。
-/// 与 [`crate::pins::normalize`] 保持同一语义（别名与置顶/分组必须对同一个工作区达成一致），
-/// Windows 下 `D:\a` 与 `d:\a/` 视为同一处。
-fn normalize(p: &str) -> String {
-    p.replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tmp_db(name: &str) -> (Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        (Db::open(&dir).unwrap(), dir)
+        crate::test_support::db(name)
     }
 
     #[test]

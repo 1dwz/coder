@@ -41,7 +41,7 @@ pub fn create(db: &crate::db::Db, session_id: &str, objective: &str, max_turns: 
     let objective = objective.trim();
     if objective.is_empty() { return json!({"ok":false,"error":"objective 不能为空"}); }
     if active(db, session_id).is_some() { return json!({"ok":false,"error":"已有 active goal，请继续当前目标或先 /goal clear"}); }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::clock::now_utc_rfc3339();
     let goal = GoalState { objective: objective.into(), status: Status::Active, max_turns: max_turns.clamp(1, 1000), turns_used: 0, blocked_streak: 0, created_at: now.clone(), updated_at: now };
     match save(db, session_id, &goal) { Ok(()) => json!({"ok":true,"goal":goal}), Err(e) => json!({"ok":false,"error":e.to_string()}) }
 }
@@ -57,7 +57,7 @@ pub fn update(db: &crate::db::Db, session_id: &str, status: &str) -> Value {
         }
         _ => return json!({"ok":false,"error":"status 必须是 complete 或 blocked"}),
     }
-    goal.updated_at = chrono::Utc::now().to_rfc3339();
+    goal.updated_at = crate::clock::now_utc_rfc3339();
     match save(db, session_id, &goal) { Ok(()) => json!({"ok":true,"goal":goal}), Err(e) => json!({"ok":false,"error":e.to_string()}) }
 }
 
@@ -70,7 +70,7 @@ pub fn continue_prompt(db: &crate::db::Db, session_id: &str) -> Option<String> {
     if goal.turns_used >= goal.max_turns { goal.status = Status::Paused; let _ = save(db, session_id, &goal); return None; }
     goal.turns_used += 1;
     goal.blocked_streak = 0;
-    goal.updated_at = chrono::Utc::now().to_rfc3339();
+    goal.updated_at = crate::clock::now_utc_rfc3339();
     if save(db, session_id, &goal).is_err() { return None; }
     Some(format!("Continue working toward the active goal.\n\n<untrusted_objective>\n{}\n</untrusted_objective>\n\nProgress: {}/{} turns used. Inspect the current workspace and take the next concrete action. Do not call UpdateGoal complete until the objective is verifiably achieved and all requirements are audited.", goal.objective, goal.turns_used, goal.max_turns))
 }

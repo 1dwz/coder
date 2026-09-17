@@ -167,9 +167,7 @@ mod tests {
     }
 
     fn tmp_db(name: &str) -> (Db, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        (Db::open(&dir).unwrap(), dir)
+        crate::test_support::db(name)
     }
 
     /// 会话级模型解析优先级：会话指定优先于全局；未指定回退全局；

@@ -2572,15 +2572,7 @@ const SUBAGENT_PROMPT_SECTION: &str = r#"**默认优先考虑派发**：只要�
 /// 与 [`subagent::tool_def_def`] 同理：统一以 `ToolDef` 列表形态参与工具装配。
 /// 同一份定义只写一次——委托 [`mcp_reconnect_tool_def`]，不复制 schema 字面量。
 pub(crate) fn mcp_reconnect_tool_def_def() -> common::ToolDef {
-    let s = mcp_reconnect_tool_def();
-    common::ToolDef {
-        name: "mcp_reconnect".into(),
-        description: s.function["description"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
-        parameters: s.function["parameters"].clone(),
-    }
+    common::ToolDef::from_json(&mcp_reconnect_tool_def().function)
 }
 
 /// `mcp_reconnect` 工具定义：让 agent 主动重连某个外部 MCP server。
@@ -2947,23 +2939,7 @@ mod tests {
     ///
     /// 返回 `(state, 数据目录)`：调用方负责在用完后删除该目录。
     fn test_state(tag: &str) -> (SharedState, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("coder-agent-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
-        (state, dir)
+        crate::test_support::state(tag)
     }
 
     /// 回归护栏（队列任务不得丢失）：队列推进时若 `create_with_mode` 失败，
@@ -3120,22 +3096,8 @@ mod tests {
     /// 直到后台任务自然结束（默认上限 1 小时、硬顶 24 小时）。
     #[tokio::test]
     async fn wait_task中取消run能及时终态化() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("agent-cancel");
+        let db = state.db.clone();
         let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
         let run = db.create_run(&sid, "取消测试", None, None).unwrap();
         let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
@@ -3219,22 +3181,8 @@ mod tests {
     /// 用 mock 模式（无 LLM）跑一次真实 run_chat，验证 done 终态与 entry 释放。
     #[tokio::test]
     async fn spawn_run_正常路径由finalize负责() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-spawnrun-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("agent-spawnrun");
+        let db = state.db.clone();
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let run = db.create_run(&session.id, "你好", None, None).unwrap();
         // 未配置 LLM → mock 回复 → run_chat 返回 Some → done
@@ -3656,22 +3604,7 @@ mod tests {
     /// 而 `/不存在的技能名` 的这一提示必须保留（提示本身是有用的）。
     #[tokio::test]
     async fn 斜杠路径消息不注入误导提示_技能名缺失仍提示() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-slash-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("agent-slash");
 
         // ① 绝对路径：原文完整保留，且不带任何「技能」提示
         let out = augment_user_content(&state, &dir.to_string_lossy(), "/etc/hosts 看一下内容");
@@ -3716,22 +3649,7 @@ mod tests {
     /// 目录带尾随 `/` 标记。三段都只进上下文，system 段逐字节不变。
     #[tokio::test]
     async fn 工作区记忆_有md与txt时注入且不进system() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-mem-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("agent-mem");
         let cwd = dir.to_string_lossy().to_string();
 
         // 无 .coder/memory → 不注入；system 段永不含该段
@@ -3782,22 +3700,7 @@ mod tests {
     /// `.coder/system_append.md`：作为紧跟角色段之后的「自定义指令」段注入；缺失则无该段。
     #[tokio::test]
     async fn 追加指令文件注入自定义指令段() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-append-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("agent-append");
         let cwd = dir.to_string_lossy().to_string();
 
         // 无 append 文件 → 无「自定义指令」段
@@ -3831,22 +3734,8 @@ mod tests {
     /// 会被误判成「已注入」→ 整个上下文段（技能/规则/子代理）被静默跳过。
     #[tokio::test]
     async fn 上下文注入判据用kind而非正文前缀() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-ctxkind-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let _state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (_state, dir) = crate::test_support::state("agent-ctxkind");
+        let db = _state.db.clone();
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let sid = session.id.clone();
 
@@ -3892,22 +3781,8 @@ mod tests {
     /// 标记 superseded）。E2E 实测触发：context_window 小时溢出路径走 hard trim 即 panic。
     #[tokio::test]
     async fn 硬裁剪后消息与id对齐且检查点在序列中() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-hardtrim-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("agent-hardtrim");
+        let db = state.db.clone();
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let sid = session.id.clone();
         // 3 条真实消息（DB 行），模拟可被裁剪的历史
@@ -4014,22 +3889,8 @@ mod tests {
     /// 否则后续压缩会把错误的 DB 行标记为 superseded（release 下静默错位）。
     #[tokio::test]
     async fn 补入消息注入后消息与id表仍等长() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-inject-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("agent-inject");
+        let db = state.db.clone();
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let sid = session.id.clone();
         let run = db.create_run(&sid, "原始任务", None, None).unwrap();
@@ -4123,23 +3984,8 @@ mod tests {
     /// 这里直接验证「工具轮中途注入」的场景：注入发生在循环顶（工具结果之后），配对完好。
     #[tokio::test]
     async fn 补入消息不插在工具调用与结果之间() {
-        let dir =
-            std::env::temp_dir().join(format!("coder-agent-inject-pair-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
+        let (state, dir) = crate::test_support::state("agent-inject-pair");
+        let db = state.db.clone();
         let session = db.create_session(&dir.to_string_lossy()).unwrap();
         let sid = session.id.clone();
         let run = db.create_run(&sid, "任务", None, None).unwrap();
