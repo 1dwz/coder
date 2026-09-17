@@ -59,6 +59,12 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // 安装 panic 位置捕获 hook（只装一次）：让 `spawn_run` / autopilot / subagent 的
+    // catch_unwind 收尾能把「哪个文件哪一行 panic」写进 `runs.error`。
+    // 背景：线上曾 6 次因 `start/end of range should be a character boundary` 终止，
+    // 但落库只有消息文本、没有任何位置信息，排查只能靠猜。
+    agent::install_panic_location_hook();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -646,17 +652,20 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
                 Ok(t) => t,
                 Err(panic) => {
                     let reason = agent::panic_message(&panic);
-                    tracing::error!(run = %run_id, "无人值守任务执行 panic，已强制收尾为 error: {reason}");
+                    let location = agent::take_panic_location();
+                    let detail = match &location {
+                        Some(loc) => {
+                            format!("无人值守执行内部错误（panic）: {reason}（位置 {loc}）")
+                        }
+                        None => format!("无人值守执行内部错误（panic）: {reason}"),
+                    };
+                    tracing::error!(run = %run_id, location = ?location, "无人值守任务执行 panic，已强制收尾为 error: {reason}");
                     if let Some(sink) = state.runs.sink_for_run(&run_id) {
                         let _ = sink.emit(&agent::ChatEvent::error(format!(
                             "任务执行时发生内部错误（panic），已中止：{reason}"
                         )));
                     }
-                    let _ = state.db.finish_run(
-                        &run_id,
-                        "error",
-                        Some(&format!("无人值守执行内部错误（panic）: {reason}")),
-                    );
+                    let _ = state.db.finish_run(&run_id, "error", Some(&detail));
                     state.runs.finish(&run_id);
                     return Err(anyhow::anyhow!("任务执行 panic: {reason}"));
                 }
@@ -700,17 +709,18 @@ fn make_subagent_runner() -> subagent::SubagentRunner {
                 Ok(text) => text,
                 Err(panic) => {
                     let reason = agent::panic_message(&panic);
-                    tracing::error!(run = %run_id, "子代理任务执行 panic，已强制收尾为 error: {reason}");
+                    let location = agent::take_panic_location();
+                    let detail = match &location {
+                        Some(loc) => format!("子代理执行内部错误（panic）: {reason}（位置 {loc}）"),
+                        None => format!("子代理执行内部错误（panic）: {reason}"),
+                    };
+                    tracing::error!(run = %run_id, location = ?location, "子代理任务执行 panic，已强制收尾为 error: {reason}");
                     if let Some(sink) = state.runs.sink_for_run(&run_id) {
                         let _ = sink.emit(&agent::ChatEvent::error(format!(
                             "子代理任务执行时发生内部错误（panic），已中止：{reason}"
                         )));
                     }
-                    let _ = state.db.finish_run(
-                        &run_id,
-                        "error",
-                        Some(&format!("子代理执行内部错误（panic）: {reason}")),
-                    );
+                    let _ = state.db.finish_run(&run_id, "error", Some(&detail));
                     state.runs.finish(&run_id);
                     None
                 }

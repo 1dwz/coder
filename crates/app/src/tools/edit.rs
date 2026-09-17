@@ -463,7 +463,13 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
                 continue;
             };
             let (actual, len) = if kind == "exact" {
-                (selected, e.old.len())
+                // **长度必须用归一化后的 `needle`，不能用 `e.old.len()`**：
+                // `norm(.., Fuzzy::Off)` 会把 oldText 里的 `\r\n` / `\r` 折叠为 `\n`
+                // （每处少 1 字节），而匹配是在归一化文本上做的。用未折叠的字节长会把
+                // 替换区间右端推出匹配区间（可能落在多字节字符内部），随后
+                // `replace_range` 直接 panic（`end of range should be a character
+                // boundary`）——实测线上 6 次任务被杀均源于此（msg 18595 的 oldText 含 CRLF）。
+                (selected, needle.len())
             } else {
                 let Some(start) = original_offset(&d.text, selected, opt.fuzzy) else {
                     lines.push(format!(
@@ -514,10 +520,43 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
         }
         if !replacements.is_empty() {
             let mut next = d.text.clone();
+            let mut skipped = 0usize;
             for (p, l, n, _) in replacements.iter().rev() {
-                if *p + *l <= next.len() {
+                // **范围必须同时通过越界与字符边界两道校验**：
+                // `*p + *l <= next.len()` 只能拦住越界；偏移落在多字节字符内部时
+                // `replace_range` 会直接 panic（`start/end of range should be a
+                // character boundary`）——实测线上 6 次任务被杀均源于一个算错的范围
+                // 穿透到这里。根因已在长度口径处修复（见上方 `needle.len()` 注释），
+                // 这里是最后一道防线：**宁可不写也不让宿主崩溃**。
+                if *p + *l <= next.len()
+                    && next.is_char_boundary(*p)
+                    && next.is_char_boundary(*p + *l)
+                {
                     next.replace_range(*p..*p + *l, n);
+                } else {
+                    skipped += 1;
+                    tracing::error!(
+                        start = *p,
+                        len = *l,
+                        total = next.len(),
+                        "编辑范围非法（越界或切断多字节字符），已拒绝写入以避免宿主 panic"
+                    );
                 }
+            }
+            if skipped > 0 {
+                // 报告必须与实际一致：此前逐条 ✓ 是按「匹配成功」输出的，但整文件
+                // 已因范围非法被拒写。回滚计数并补一条明确说明，避免模型误以为
+                // 改动已生效（与下方写入失败分支同一套处理）。
+                total_apply -= replacements.len();
+                total_fail += replacements.len();
+                reports.push(format!(
+                    "\n── {} ──\n{}\n✗ 有 {} 处编辑的范围非法（越界或切断多字节字符），\
+                     该文件未写入（文件内容未改变）",
+                    f.path,
+                    lines.join("\n"),
+                    skipped
+                ));
+                continue;
             }
             let restored = restore_line_endings(&next, ending, mixed, &original_endings);
             pending_writes.push((
@@ -1156,5 +1195,40 @@ mod tests {
         assert_eq!(restore_line_endings("a\nb", "\r", false, &[]), "a\rb");
         // LF 文件：原样
         assert_eq!(restore_line_endings("a\nb", "\n", false, &[]), "a\nb");
+    }
+
+    /// **回归护栏（实测线上事故）**：`oldText` 含 CRLF 时，精确匹配的长度必须按
+    /// **归一化后**的文本算。
+    ///
+    /// 旧实现用 `e.old.len()`（未折叠的原始字节长）作为替换长度，而匹配是在
+    /// `norm(.., Fuzzy::Off)` 折叠过 `\r\n`→`\n` 的文本上做的——每处 CRLF 多算 1 字节，
+    /// 范围右端被推出匹配区间；当它落在多字节字符（汉字）内部时
+    /// `replace_range` 直接 panic（`end of range should be a character boundary`）。
+    ///
+    /// 实测：线上 6 个 run 因该 panic 被杀，落库均为上述文案；真实数据形态是
+    /// 「oldText 含 CRLF（模型从 CRLF 文件直接复制）」且其后紧邻汉字。
+    #[tokio::test]
+    async fn CRLF老文本的长度按归一化算不得panic() {
+        let d = std::env::temp_dir().join(format!("coder-edit-crlf-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // 被匹配段落之后**紧跟汉字**（无换行）：偏移差 1 字节就会切进「中」字内部。
+        // oldText 含 2 个 CRLF → 折叠后短 2 字节；右端多走 2 字节即落入汉字中间。
+        std::fs::write(d.join("c.txt"), "a\r\nb\r\nc中文尾部\r\n").unwrap();
+        let r = run(
+            &d,
+            &json!({
+                "path": "c.txt",
+                "old_string": "a\r\nb\r\nc",
+                "new_string": "X"
+            }),
+        )
+        .await;
+        // 修复前：此处 `replace_range` 直接 panic（宿主整个任务被杀）
+        assert!(r.ok, "含 CRLF 的 oldText 不得 panic，应正常应用: {:?}", r.error);
+        let after = std::fs::read_to_string(d.join("c.txt")).unwrap();
+        assert!(after.starts_with('X'), "替换应生效，实际: {after:?}");
+        assert!(after.contains("中文尾部"), "替换后的尾部必须完整保留，实际: {after:?}");
+        let _ = std::fs::remove_dir_all(d);
     }
 }

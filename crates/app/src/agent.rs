@@ -76,9 +76,20 @@ pub fn spawn_run(
         };
         // `AssertUnwindSafe`：future 内部状态（sink / messages）在 panic 后不再被使用，
         // 我们只用捕获到的 panic 载荷做终态收尾，不依赖其内部一致性。
-        if let Err(panic) = std::panic::AssertUnwindSafe(fut).catch_unwind().await {
+        let caught = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
+        if let Err(panic) = caught {
             let reason = panic_message(&panic);
-            tracing::error!(run = %run_id, "任务执行 panic，已强制收尾为 error: {reason}");
+            // 位置来自 `main.rs::install_panic_location_hook`（进程启动时安装一次）：
+            // catch_unwind 的载荷**只有消息文本、没有位置**，而默认 hook 的 location
+            // 只打到 stderr（本服务无 stderr 收集）。实测教训：线上 6 次 panic 落库
+            // 全是一句 `start/end of range should be a character boundary`，无位置信息
+            // → 排查只能靠猜，曾误判为 frontmatter 切片。
+            let location = PANIC_LOCATION.with(|c| c.borrow_mut().take());
+            let detail = match &location {
+                Some(loc) => format!("任务执行内部错误（panic）: {reason}（位置 {loc}）"),
+                None => format!("任务执行内部错误（panic）: {reason}"),
+            };
+            tracing::error!(run = %run_id, location = ?location, "任务执行 panic，已强制收尾为 error: {reason}");
             // 尽力而为的收尾：recover 路径要求 entry 已注册才拿得到 sink；
             // 若 panic 发生在 `ensure_active` 之前，则没有 sink 可发事件，直接落库。
             if let Some(sink) = state.runs.sink_for_run(&run_id) {
@@ -86,7 +97,6 @@ pub fn spawn_run(
                     "任务执行时发生内部错误（panic），已中止：{reason}。这是宿主缺陷，请附上该任务 id 反馈"
                 )));
             }
-            let detail = format!("任务执行内部错误（panic）: {reason}");
             if let Err(e) = state.db.finish_run(&run_id, "error", Some(&detail)) {
                 tracing::error!(run = %run_id, "panic 后终态落库失败: {e:#}");
             }
@@ -94,6 +104,44 @@ pub fn spawn_run(
             state.runs.finish(&run_id);
         }
     })
+}
+
+// panic 位置（`文件:行:列`）的线程本地缓存，由进程启动时安装的 hook 写入
+// （见 `install_panic_location_hook`），`spawn_run` 的收尾路径读出并落进 `runs.error`。
+//
+// 为何用线程本地而非全局：`catch_unwind` 捕获的载荷不含位置，只能靠 hook 在 panic
+// 发生的那一刻取 `panic_info.location()`；ThreadLocal 避免多 run 并发时位置串味。
+thread_local! {
+    static PANIC_LOCATION: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 安装 panic hook：在 panic 发生瞬间记下 `文件:行:列`，供各收尾路径读取。
+///
+/// **进程启动时调用一次**（`main.rs`）。不要放进 `spawn_run`：那里每个 run 都
+/// `take_hook`/`set_hook` 会在并发 run 之间互相覆盖、恢复错 hook（且 take 全局 hook
+/// 与并行 await 天然不匹配）。hook 只额外记录位置，随后仍调用原 hook——
+/// 默认 hook 的输出（含 backtrace）行为不变。
+pub fn install_panic_location_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+        let _ = PANIC_LOCATION.try_with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut() {
+                *slot = loc;
+            }
+        });
+        prev(info);
+    }));
+}
+
+/// 取出并清除本线程最近一次 panic 的位置（`文件:行:列`）。
+///
+/// 取用即清空（`take`），避免上一个 run 的位置残留、误配给下一个 run。
+pub fn take_panic_location() -> Option<String> {
+    PANIC_LOCATION.with(|c| c.borrow_mut().take())
 }
 
 /// 从 `catch_unwind` 的 panic 载荷中提取可读文案（`&str` / `String` 两种常见形态）。
@@ -3131,6 +3179,39 @@ mod tests {
             .expect("会话必须可以再提交新任务（不再僵尸锁死）");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：panic 位置必须能被捕获并落进 `runs.error`。
+    ///
+    /// 背景（实测事故）：线上 6 个 run 因 `start/end of range should be a
+    /// character boundary` 终止，但落库只有消息文本、**没有位置**，导致排查只能
+    /// 靠猜（曾误判为 frontmatter 切片，真因在 edit 工具的偏移计算）。
+    /// `catch_unwind` 的载荷不含位置，故需在 panic 瞬间由 hook 记录。
+    #[test]
+    fn panic位置可被捕获并取出() {
+        // 取用即清空：上一次测试可能残留位置，先排空
+        let _ = take_panic_location();
+        // 顺序很关键：先装静音 hook（不打印），再让 install_panic_location_hook
+        // 包裹它（它会把当前 hook 存为 prev 并在记录后转发）。
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        install_panic_location_hook();
+        let caught = std::panic::catch_unwind(|| {
+            panic!("模拟内部 panic");
+        });
+        std::panic::set_hook(prev_hook);
+        assert!(caught.is_err(), "应捕获到 panic");
+        let loc = take_panic_location();
+        let loc = loc.expect("hook 必须已记录 panic 位置");
+        assert!(
+            loc.contains("agent.rs"),
+            "位置应指向 panic 所在文件，实际: {loc}"
+        );
+        assert!(
+            loc.split(':').count() >= 3,
+            "位置应为 文件:行:列 形态，实际: {loc}"
+        );
+        assert!(take_panic_location().is_none(), "取用后必须清空");
     }
 
     /// 回归护栏（「停止按钮无效 / 无法终止」）：run 卡在长时工具（`wait_task`）里时，
