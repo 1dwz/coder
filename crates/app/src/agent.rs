@@ -1150,108 +1150,13 @@ async fn run_exec(
                 // 取消路径下 join_set 里可能仍有未回收的任务：abort 它们，避免后台空转
                 // （子代理内部的子会话 run 由其自身的取消链路收尾）。
                 join_set.shutdown().await;
-
-                // 阶段三：按 calls 原始顺序统一 emit ToolResult + 入库 + 回填消息
-                for (i, call) in calls.iter().enumerate() {
-                    let tool_name = call.function.name.clone();
-                    let mut result_val = results[i].clone().unwrap_or_else(
-                        || serde_json::json!({"ok": false, "error": "工具执行结果缺失"}),
-                    );
-                    // 耗时注入结果 JSON（入库持久化），事件另带 elapsed_ms（实时显示）
-                    if let Some(obj) = result_val.as_object_mut() {
-                        obj.insert("duration_ms".into(), serde_json::json!(elapsed[i]));
-                    }
-                    // read_file 读取图片（模型支持图片输入）时结果带 `images`：把图片从工具结果文本中
-                    // 摘出（避免 base64 灌进 tool 结果导致 DB/文本爆炸），改由随后的 user 消息作多模态输入投喂。
-                    let tool_images: Vec<ImagePart> = result_val
-                        .as_object_mut()
-                        .and_then(|obj| obj.remove("images"))
-                        .and_then(|v| serde_json::from_value(v).ok())
-                        .unwrap_or_default();
-                    let result_text = cap_tool_result_text(
-                        serde_json::to_string_pretty(&result_val).unwrap_or_default(),
-                        &tool_name,
-                    );
-                    // 诊断计数：本轮的失败工具（ok==false）用于退出时的循环判定
-                    if result_val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                        tool_failures += 1;
-                    }
-                    if !sink.emit(&ChatEvent::ToolResult {
-                        call_id: call.id.clone(),
-                        tool: tool_name.clone(),
-                        result: result_text.clone(),
-                        elapsed_ms: elapsed[i],
-                    }) {
-                        return None; // DB 故障：以 error 收尾
-                    }
-                    if !sink.emit(&ChatEvent::BlockDone {
-                        block_id: format!("run:{}:tool:{}", sink.run_id(), call.id),
-                        block_type: "tool".into(),
-                        status: if result_val.get("ok").and_then(|v| v.as_bool()) == Some(false) { "error".into() } else { "done".into() },
-                        data: serde_json::json!({"call_id": call.id, "tool": tool_name, "result": result_text, "elapsed_ms": elapsed[i]}),
-                        error: None,
-                    }) {
-                        return None; // DB 故障：以 error 收尾
-                    }
-                    // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要
-                    let tool_msg_id = match state.db.insert_message(
-                        session_id,
-                        NewMessage::tool_result(
-                            &call.id,
-                            &tool_name,
-                            &call.function.arguments,
-                            &result_text,
-                        ),
-                    ) {
-                        Ok(m) => Some(m.id),
-                        Err(e) => {
-                            // 入库失败：本轮消息仍继续（内存 messages 已回填），但 DB 会留下孤儿 tool 结果，
-                            // 下次会话将靠 heal_orphan_tool_calls 自愈；此处告警便于排查 DB 故障。
-                            tracing::error!(
-                                call_id = %call.id,
-                                tool = %tool_name,
-                                "tool 结果入库失败（DB 故障？），下次会话将自愈游离消息: {e}"
-                            );
-                            None
-                        }
-                    };
-                    messages.push(ChatMessage {
-                        role: "tool".into(),
-                        content: Some(result_text),
-                        tool_calls: None,
-                        tool_call_id: Some(call.id.clone()),
-                        images: Vec::new(),
-                    });
-                    msg_ids.push(tool_msg_id);
-                    // 工具结果携带图片（read_file 读图）：附一条 user 消息作多模态输入，
-                    // 模型方能真正「看到」图片（tool 角色消息不能带图）。
-                    if !tool_images.is_empty() {
-                        let note = format!("[工具 {tool_name} 返回图片，以下为图片内容]",);
-                        let img_msg_id = state
-                            .db
-                            .insert_message(
-                                session_id,
-                                NewMessage {
-                                    role: "user",
-                                    content: Some(&note),
-                                    images: Some(
-                                        &serde_json::to_string(&tool_images).unwrap_or_default(),
-                                    ),
-                                    ..NewMessage::default()
-                                },
-                            )
-                            .ok()
-                            .map(|m| m.id);
-                        messages.push(ChatMessage {
-                            role: "user".into(),
-                            content: Some(note),
-                            tool_calls: None,
-                            tool_call_id: None,
-                            images: tool_images,
-                        });
-                        msg_ids.push(img_msg_id);
-                    }
+                if !persist_tool_results(
+                    state, session_id, sink, calls, &results, &elapsed, &mut messages, &mut msg_ids,
+                    &mut tool_failures,
+                ) {
+                    return None; // DB 故障：以 error 收尾
                 }
+
                 tool_rounds += 1;
                 continue; // 带着工具结果继续问 LLM
             }
@@ -2980,6 +2885,128 @@ impl ChatEvent {
     }
 }
 
+/// 阶段三：按 `calls` 原始顺序统一广播 ToolResult + 落库 + 回填 `messages`/`msg_ids`。
+///
+/// 使 **DB 行顺序与 `calls` 顺序严格一致**——否则历史重建时 tool 结果的先后会漂移，
+/// 与 assistant 声明的调用顺序对不上。
+///
+/// 返回 `false` 表示广播失败（DB 故障），调用方应以 error 收尾。
+/// `tool_failures` 累计本轮失败的工具数，供迭代上限诊断。
+#[allow(clippy::too_many_arguments)]
+fn persist_tool_results(
+    state: &AppState,
+    session_id: &str,
+    sink: &RunSink,
+    calls: &[crate::llm::ToolCall],
+    results: &[Option<serde_json::Value>],
+    elapsed: &[u64],
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+    tool_failures: &mut usize,
+) -> bool {
+    for (i, call) in calls.iter().enumerate() {
+        let tool_name = call.function.name.clone();
+        let mut result_val = results[i].clone().unwrap_or_else(
+            || serde_json::json!({"ok": false, "error": "工具执行结果缺失"}),
+        );
+        // 耗时注入结果 JSON（入库持久化），事件另带 elapsed_ms（实时显示）
+        if let Some(obj) = result_val.as_object_mut() {
+            obj.insert("duration_ms".into(), serde_json::json!(elapsed[i]));
+        }
+        // read_file 读取图片（模型支持图片输入）时结果带 `images`：把图片从工具结果文本中
+        // 摘出（避免 base64 灌进 tool 结果导致 DB/文本爆炸），改由随后的 user 消息作多模态输入投喂。
+        let tool_images: Vec<ImagePart> = result_val
+            .as_object_mut()
+            .and_then(|obj| obj.remove("images"))
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let result_text = cap_tool_result_text(
+            serde_json::to_string_pretty(&result_val).unwrap_or_default(),
+            &tool_name,
+        );
+        // 诊断计数：本轮的失败工具（ok==false）用于退出时的循环判定
+        if result_val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            *tool_failures += 1;
+        }
+        if !sink.emit(&ChatEvent::ToolResult {
+            call_id: call.id.clone(),
+            tool: tool_name.clone(),
+            result: result_text.clone(),
+            elapsed_ms: elapsed[i],
+        }) {
+            return false; // DB 故障：以 error 收尾
+        }
+        if !sink.emit(&ChatEvent::BlockDone {
+            block_id: format!("run:{}:tool:{}", sink.run_id(), call.id),
+            block_type: "tool".into(),
+            status: if result_val.get("ok").and_then(|v| v.as_bool()) == Some(false) { "error".into() } else { "done".into() },
+            data: serde_json::json!({"call_id": call.id, "tool": tool_name, "result": result_text, "elapsed_ms": elapsed[i]}),
+            error: None,
+        }) {
+            return false; // DB 故障：以 error 收尾
+        }
+        // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要
+        let tool_msg_id = match state.db.insert_message(
+            session_id,
+            NewMessage::tool_result(
+                &call.id,
+                &tool_name,
+                &call.function.arguments,
+                &result_text,
+            ),
+        ) {
+            Ok(m) => Some(m.id),
+            Err(e) => {
+                // 入库失败：本轮消息仍继续（内存 messages 已回填），但 DB 会留下孤儿 tool 结果，
+                // 下次会话将靠 heal_orphan_tool_calls 自愈；此处告警便于排查 DB 故障。
+                tracing::error!(
+                    call_id = %call.id,
+                    tool = %tool_name,
+                    "tool 结果入库失败（DB 故障？），下次会话将自愈游离消息: {e}"
+                );
+                None
+            }
+        };
+        messages.push(ChatMessage {
+            role: "tool".into(),
+            content: Some(result_text),
+            tool_calls: None,
+            tool_call_id: Some(call.id.clone()),
+            images: Vec::new(),
+        });
+        msg_ids.push(tool_msg_id);
+        // 工具结果携带图片（read_file 读图）：附一条 user 消息作多模态输入，
+        // 模型方能真正「看到」图片（tool 角色消息不能带图）。
+        if !tool_images.is_empty() {
+            let note = format!("[工具 {tool_name} 返回图片，以下为图片内容]",);
+            let img_msg_id = state
+                .db
+                .insert_message(
+                    session_id,
+                    NewMessage {
+                        role: "user",
+                        content: Some(&note),
+                        images: Some(
+                            &serde_json::to_string(&tool_images).unwrap_or_default(),
+                        ),
+                        ..NewMessage::default()
+                    },
+                )
+                .ok()
+                .map(|m| m.id);
+            messages.push(ChatMessage {
+                role: "user".into(),
+                content: Some(note),
+                tool_calls: None,
+                tool_call_id: None,
+                images: tool_images,
+            });
+            msg_ids.push(img_msg_id);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4084,3 +4111,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
