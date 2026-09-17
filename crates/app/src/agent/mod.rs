@@ -2332,7 +2332,6 @@ fn build_placeholders(ids: &[String]) -> Vec<ChatMessage> {
         .collect()
 }
 
-const MAX_FILE_REF_BYTES: usize = 100 * 1024;
 
 /// 上下文段（首轮注入的 user 消息：技能 / 项目规则 / 子代理协作）的展示标记前缀。
 /// 仅用于界面/历史可读性；「是否已注入」的判据是 `messages.kind='context'`（见 [`CONTEXT_KIND`]），
@@ -2342,11 +2341,6 @@ const CONTEXT_MARK_PREFIX: &str = "⟦ctx⟧";
 /// `messages.kind` 的上下文段取值：首轮注入的上下文段 user 消息。
 const CONTEXT_KIND: &str = "context";
 
-/// `@文件` 引用注入的**总字节预算**（单文件上限见 [`MAX_FILE_REF_BYTES`]）。
-///
-/// 单条消息可引用多个文件，只有单文件上限时总量仍可撑爆该条 user 消息；
-/// 超预算的文件按引用顺序整体跳过，并在消息末尾显式说明被跳过的文件。
-const MAX_FILE_REF_TOTAL_BYTES: usize = 256 * 1024;
 
 /// MCP 连接状态段中单条 error 文本的字符上限（去换行后截断，防整段日志进上下文）。
 const MAX_MCP_ERROR_CHARS: usize = 200;
@@ -2388,125 +2382,10 @@ async fn run_mcp_reconnect(state: &AppState, args: &serde_json::Value) -> serde_
     }
     state.mcp.reconnect_status(server).await
 }
-
-/// 判定 `/` 之后的首个 token 是否「像技能名」。
-///
-/// 技能名来自技能目录名 / SKILL.md frontmatter，**不含路径分隔符**，也不是 `.`/`..`。
-/// 因此含 `/`、`\` 或以 `~` 开头的 token 一律判为路径而非技能调用——否则 Unix 绝对路径
-/// （`/etc/hosts`、`/tmp/x`）会被误当技能名，向提示词注入一条「该技能不存在」的误导提示。
-fn is_skill_token(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains(['/', '\\'])
-        && !name.starts_with('~')
-        && name != "."
-        && name != ".."
-}
-
-/// 解析用户输入中的 @文件引用 与开头 /技能调用，为发给 LLM 的消息附加对应上下文。
-/// 数据库仍存用户原文，保持界面与历史干净。
-fn augment_user_content(state: &AppState, cwd: &str, content: &str) -> String {
-    let mut extra = String::new();
-    let mut rest = content;
-
-    // /技能：仅当消息以 / 开头时，第一个词为技能名。
-    //
-    // 触发前必须先排除「以 / 开头的**路径**」：Unix 绝对路径（`/etc/hosts 看一下`、
-    // `/usr/local/bin 权限`）同样以 `/` 打头，若不加判别会被当成技能名 `etc/hosts`，
-    // 于是往提示词里塞一条「该技能不存在」的误导性提示（技能名不可能含路径分隔符）。
-    if let Some(after) = content.strip_prefix('/') {
-        let (name, tail) = after.split_once([' ', '\n']).unwrap_or((after, ""));
-        let name = name.trim();
-        if is_skill_token(name) {
-            match crate::skills::load_body(&state.db, name) {
-                Some(body) => {
-                    extra.push_str(&format!(
-                        "\n\n[技能调用 /{name}] 用户显式调用该技能，以下是技能完整说明，请严格按其流程执行任务：\n\n{body}"
-                    ));
-                    rest = tail;
-                }
-                None => {
-                    extra.push_str(&format!(
-                        "\n\n[提示] 用户输入了 /{name}，但该技能不存在（可用技能见系统提示清单），请向用户确认。"
-                    ));
-                }
-            }
-        }
-    }
-
-    // @文件：空格分隔 token，@开头视为工作目录相对路径。
-    // **总字节预算**：单文件上限之外再设总量上限，超预算的引用整体跳过并显式说明
-    // （单文件上限只管单条，多个 @引用 叠加仍可撑爆该条 user 消息）。
-    let mut refs: Vec<String> = Vec::new();
-    for tok in rest.split_whitespace() {
-        if let Some(p) = tok.strip_prefix('@') {
-            let p = p.trim_matches(|c: char| ",.;:，。；：）)】》」』\"'`".contains(c));
-            if !p.is_empty() && !refs.iter().any(|r: &String| r == p) {
-                refs.push(p.to_string());
-            }
-        }
-    }
-    let mut ref_bytes = 0usize;
-    let mut skipped: Vec<String> = Vec::new();
-    for p in &refs {
-        let body = read_file_ref(cwd, p);
-        let cost = body.len();
-        if ref_bytes + cost > MAX_FILE_REF_TOTAL_BYTES {
-            skipped.push(p.clone());
-            continue;
-        }
-        ref_bytes += cost;
-        extra.push_str(&format!("\n\n[引用文件 {p}]\n{body}"));
-    }
-    if !skipped.is_empty() {
-        extra.push_str(&format!(
-            "\n\n[提示] 以下 @引用 因超出单条消息引用总预算（{} 字节）未注入，需要时请用 read_file 按需读取：{}",
-            MAX_FILE_REF_TOTAL_BYTES,
-            skipped.join("、")
-        ));
-    }
-
-    let mut out = rest.trim().to_string();
-    out.push_str(&extra);
-    if out.is_empty() {
-        out = content.to_string();
-    }
-    out
-}
-
-/// 读取被引用文件内容（截断至 100KB；二进制/目录/缺失给出说明而非内容）。
-/// 复用编码 hook：GBK/UTF-16 等非 UTF-8 文件与换行符自动归一。
-fn read_file_ref(cwd: &str, rel: &str) -> String {
-    let path = std::path::Path::new(cwd).join(rel);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return format!("（文件不存在或不可读: {}）", path.to_string_lossy());
-    };
-    if meta.is_dir() {
-        return format!("（{rel} 是目录，不是文件；可用 list_dir 查看）");
-    }
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            if bytes[..bytes.len().min(8192)].contains(&0) {
-                return format!("（{rel} 是二进制文件，不直接注入内容，需要时请用工具处理）");
-            }
-            // 编码 hook：统一转 UTF-8 + LF 换行符
-            let decoded = crate::tools::encoding::decode_file_bytes(&bytes);
-            let mut end = decoded.text.len().min(MAX_FILE_REF_BYTES);
-            while end > 0 && !decoded.text.is_char_boundary(end) {
-                // 不切断 UTF-8 多字节字符
-                end -= 1;
-            }
-            let text = &decoded.text[..end];
-            if bytes.len() > MAX_FILE_REF_BYTES {
-                format!(
-                    "{text}\n…（文件过大，已截断前 {MAX_FILE_REF_BYTES} 字节，完整文件: {rel}）"
-                )
-            } else {
-                text.to_string()
-            }
-        }
-        Err(e) => format!("（读取失败: {e}）"),
-    }
-}
+mod augment;
+use augment::augment_user_content;
+#[cfg(test)]
+pub(crate) use augment::is_skill_token;
 
 /// 读取某会话的 LLM 配置：**会话级模型优先**（`session_models`），未指定回退全局 `llm_active`。
 ///
