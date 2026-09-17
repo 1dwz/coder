@@ -373,6 +373,236 @@ fn original_offset_scan(original: &str, normalized_offset: usize, fuzzy: Fuzzy) 
     }
 }
 
+/// 单个文件的编辑处理结果：追加到汇总报告的行、以及待写入的字节（含失败/应用计数）。
+struct FileOutcome {
+    report: String,
+    /// 该文件待落盘的 `(绝对路径, 字节, 编辑数)`；`None` = 本文件无写入。
+    pending: Option<(PathBuf, Vec<u8>, usize)>,
+    applied: usize,
+    failed: usize,
+}
+
+/// 处理一个文件上的全部编辑：逐条定位/校验 → 合并 → 行尾还原 → 编码回写字节。
+///
+/// 抽出理由：主循环 `run` 只该负责「遍历文件 + 汇总 + 决定整体文案」，
+/// 而单文件内部有完整的「读→解码→定位→冲突检测→序列化」子流程（约 180 行），
+/// 混在一起会让两层逻辑互相湮没。**不改动任何行为**，只是边界重划。
+async fn apply_file(
+    cwd: &Path,
+    f: &F,
+    opt: &Opt,
+) -> FileOutcome {
+    let mut lines: Vec<String> = Vec::new();
+    let mut applied = 0usize;
+    let mut failed = 0usize;
+    let path = resolve_path(cwd, &f.path);
+    let raw = match tokio::fs::read(&path).await {
+        Ok(x) => x,
+        Err(e) => {
+            return FileOutcome {
+                report: format!("\n── {} ──\n✗ 文件读取失败: {}", f.path, e),
+                pending: None,
+                applied: 0,
+                failed: f.edits.len(),
+            }
+        }
+    };
+    let d = encoding::decode_file_bytes(&raw);
+    if d.text.contains('\0') {
+        return FileOutcome {
+            report: format!("\n── {} ──\n✗ 看起来是二进制文件", f.path),
+            pending: None,
+            applied: 0,
+            failed: f.edits.len(),
+        };
+    }
+    if d.text.is_empty() {
+        return FileOutcome {
+            report: format!("\n── {} ──\n✗ 文件为空，请使用 write_file", f.path),
+            pending: None,
+            applied: 0,
+            failed: f.edits.len(),
+        };
+    }
+    let (ending, mixed, original_endings) = detect_line_endings(&raw);
+    let base = norm(&d.text, Fuzzy::Off);
+    let mut replacements: Vec<(usize, usize, String, usize)> = Vec::new();
+    for (i, e) in f.edits.iter().enumerate() {
+        if e.old.is_empty() {
+            lines.push(format!("  ✗ edit #{} — oldText 不能为空", i + 1));
+            failed += 1;
+            continue;
+        }
+        let mut hay = base.clone();
+        let mut needle = norm(&e.old, Fuzzy::Off);
+        let mut kind = "exact";
+        let mut pos = count(&hay, &needle);
+        if pos.is_empty() && opt.fuzzy != Fuzzy::Off {
+            hay = norm(&d.text, opt.fuzzy);
+            needle = norm(&e.old, opt.fuzzy);
+            pos = count(&hay, &needle);
+            kind = "fuzzy";
+        }
+        if pos.is_empty() {
+            let hint = similar(&d.text, &e.old)
+                .map(|(l, s)| format!("；最相似第 {l} 行: `{}`", shown(&s)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  ✗ edit #{} — 未找到 `{}`{}；请复制 read_file 原文或重新读取",
+                i + 1,
+                shown(&e.old),
+                hint
+            ));
+            failed += 1;
+            continue;
+        }
+        let selected = if let Some(n) = e.occurrence {
+            if n == 0 {
+                pos[0]
+            } else if n > pos.len() {
+                lines.push(format!(
+                    "  ✗ edit #{} — occurrence {} 超出范围（共 {} 处）",
+                    i + 1,
+                    n,
+                    pos.len()
+                ));
+                failed += 1;
+                continue;
+            } else {
+                pos[n - 1]
+            }
+        } else if pos.len() == 1 {
+            pos[0]
+        } else {
+            lines.push(format!(
+                "  ✗ edit #{} — 出现 {} 次，oldText 必须唯一；请增加 occurrence 或上下文",
+                i + 1,
+                pos.len()
+            ));
+            failed += 1;
+            continue;
+        };
+        let (actual, len) = if kind == "exact" {
+            // **长度必须用归一化后的 `needle`，不能用 `e.old.len()`**：
+            // `norm(.., Fuzzy::Off)` 会把 oldText 里的 `\r\n` / `\r` 折叠为 `\n`
+            // （每处少 1 字节），而匹配是在归一化文本上做的。用未折叠的字节长会把
+            // 替换区间右端推出匹配区间（可能落在多字节字符内部），随后
+            // `replace_range` 直接 panic（`end of range should be a character
+            // boundary`）——实测线上 6 次任务被杀均源于此（msg 18595 的 oldText 含 CRLF）。
+            (selected, needle.len())
+        } else {
+            let Some(start) = original_offset(&d.text, selected, opt.fuzzy) else {
+                lines.push(format!(
+                    "  ✗ edit #{} — 模糊匹配位置无法映射回原文件，请使用更完整的上下文",
+                    i + 1
+                ));
+                failed += 1;
+                continue;
+            };
+            let Some(end) = original_offset(&d.text, selected + needle.len(), opt.fuzzy) else {
+                lines.push(format!(
+                    "  ✗ edit #{} — 模糊匹配范围无法映射回原文件，请使用 fuzzy=off 并复制原文",
+                    i + 1
+                ));
+                failed += 1;
+                continue;
+            };
+            (start, end - start)
+        };
+        if replacements
+            .iter()
+            .any(|(p, l, _, _)| actual < *p + *l && *p < actual + len)
+        {
+            lines.push(format!(
+                "  ✗ edit #{} — 与其他编辑重叠，请合并 oldText",
+                i + 1
+            ));
+            failed += 1;
+            continue;
+        }
+        replacements.push((actual, len, e.new.clone(), i));
+        applied += 1;
+        lines.push(format!(
+            "  ✓ edit #{} → line {} ({})",
+            i + 1,
+            line(&d.text, actual),
+            kind
+        ));
+    }
+    if opt.all && lines.iter().any(|x| x.contains('✗')) {
+        return FileOutcome {
+            report: format!(
+                "\n── {} ──\n{}\n✗ requireAll=true：未写入",
+                f.path,
+                lines.join("\n")
+            ),
+            pending: None,
+            applied: 0,
+            failed,
+        };
+    }
+    if replacements.is_empty() {
+        return FileOutcome {
+            report: format!("\n── {} ──\n{}", f.path, lines.join("\n")),
+            pending: None,
+            applied,
+            failed,
+        };
+    }
+    let mut next = d.text.clone();
+    let mut skipped = 0usize;
+    for (p, l, n, _) in replacements.iter().rev() {
+        // **范围必须同时通过越界与字符边界两道校验**：
+        // `*p + *l <= next.len()` 只能拦住越界；偏移落在多字节字符内部时
+        // `replace_range` 会直接 panic（`start/end of range should be a
+        // character boundary`）——实测线上 6 次任务被杀均源于一个算错的范围
+        // 穿透到这里。根因已在长度口径处修复（见上方 `needle.len()` 注释），
+        // 这里是最后一道防线：**宁可不写也不让宿主崩溃**。
+        if *p + *l <= next.len()
+            && next.is_char_boundary(*p)
+            && next.is_char_boundary(*p + *l)
+        {
+            next.replace_range(*p..*p + *l, n);
+        } else {
+            skipped += 1;
+            tracing::error!(
+                start = *p,
+                len = *l,
+                total = next.len(),
+                "编辑范围非法（越界或切断多字节字符），已拒绝写入以避免宿主 panic"
+            );
+        }
+    }
+    if skipped > 0 {
+        // 报告必须与实际一致：此前逐条 ✓ 是按「匹配成功」输出的，但整文件
+        // 已因范围非法被拒写。回滚计数并补一条明确说明，避免模型误以为
+        // 改动已生效（与下方写入失败分支同一套处理）。
+        return FileOutcome {
+            report: format!(
+                "\n── {} ──\n{}\n✗ 有 {} 处编辑的范围非法（越界或切断多字节字符），\
+                 该文件未写入（文件内容未改变）",
+                f.path,
+                lines.join("\n"),
+                skipped
+            ),
+            pending: None,
+            applied: 0,
+            failed: failed + replacements.len(),
+        };
+    }
+    let restored = restore_line_endings(&next, ending, mixed, &original_endings);
+    FileOutcome {
+        report: format!("\n── {} ──\n{}", f.path, lines.join("\n")),
+        pending: Some((
+            path.clone(),
+            encoding::encode_text(&restored, &d.encoding, &d.bom),
+            replacements.len(),
+        )),
+        applied,
+        failed,
+    }
+}
+
 pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
     let (files, opt) = match parse(args) {
         Ok(x) => x,
@@ -383,189 +613,13 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
     let mut total_apply = 0;
     let mut pending_writes: Vec<(PathBuf, Vec<u8>, usize)> = Vec::new();
     for f in &files {
-        let path = resolve_path(cwd, &f.path);
-        let raw = match tokio::fs::read(&path).await {
-            Ok(x) => x,
-            Err(e) => {
-                reports.push(format!("\n── {} ──\n✗ 文件读取失败: {}", f.path, e));
-                total_fail += f.edits.len();
-                continue;
-            }
-        };
-        let d = encoding::decode_file_bytes(&raw);
-        if d.text.contains('\0') {
-            reports.push(format!("\n── {} ──\n✗ 看起来是二进制文件", f.path));
-            total_fail += f.edits.len();
-            continue;
+        let out = apply_file(cwd, f, &opt).await;
+        total_apply += out.applied;
+        total_fail += out.failed;
+        if let Some(p) = out.pending {
+            pending_writes.push(p);
         }
-        if d.text.is_empty() {
-            reports.push(format!("\n── {} ──\n✗ 文件为空，请使用 write_file", f.path));
-            total_fail += f.edits.len();
-            continue;
-        }
-        let (ending, mixed, original_endings) = detect_line_endings(&raw);
-        let base = norm(&d.text, Fuzzy::Off);
-        let mut replacements: Vec<(usize, usize, String, usize)> = Vec::new();
-        let mut lines = Vec::new();
-        for (i, e) in f.edits.iter().enumerate() {
-            if e.old.is_empty() {
-                lines.push(format!("  ✗ edit #{} — oldText 不能为空", i + 1));
-                total_fail += 1;
-                continue;
-            }
-            let mut hay = base.clone();
-            let mut needle = norm(&e.old, Fuzzy::Off);
-            let mut kind = "exact";
-            let mut pos = count(&hay, &needle);
-            if pos.is_empty() && opt.fuzzy != Fuzzy::Off {
-                hay = norm(&d.text, opt.fuzzy);
-                needle = norm(&e.old, opt.fuzzy);
-                pos = count(&hay, &needle);
-                kind = "fuzzy";
-            }
-            if pos.is_empty() {
-                let hint = similar(&d.text, &e.old)
-                    .map(|(l, s)| format!("；最相似第 {l} 行: `{}`", shown(&s)))
-                    .unwrap_or_default();
-                lines.push(format!(
-                    "  ✗ edit #{} — 未找到 `{}`{}；请复制 read_file 原文或重新读取",
-                    i + 1,
-                    shown(&e.old),
-                    hint
-                ));
-                total_fail += 1;
-                continue;
-            }
-            let selected = if let Some(n) = e.occurrence {
-                if n == 0 {
-                    pos[0]
-                } else if n > pos.len() {
-                    lines.push(format!(
-                        "  ✗ edit #{} — occurrence {} 超出范围（共 {} 处）",
-                        i + 1,
-                        n,
-                        pos.len()
-                    ));
-                    total_fail += 1;
-                    continue;
-                } else {
-                    pos[n - 1]
-                }
-            } else if pos.len() == 1 {
-                pos[0]
-            } else {
-                lines.push(format!(
-                    "  ✗ edit #{} — 出现 {} 次，oldText 必须唯一；请增加 occurrence 或上下文",
-                    i + 1,
-                    pos.len()
-                ));
-                total_fail += 1;
-                continue;
-            };
-            let (actual, len) = if kind == "exact" {
-                // **长度必须用归一化后的 `needle`，不能用 `e.old.len()`**：
-                // `norm(.., Fuzzy::Off)` 会把 oldText 里的 `\r\n` / `\r` 折叠为 `\n`
-                // （每处少 1 字节），而匹配是在归一化文本上做的。用未折叠的字节长会把
-                // 替换区间右端推出匹配区间（可能落在多字节字符内部），随后
-                // `replace_range` 直接 panic（`end of range should be a character
-                // boundary`）——实测线上 6 次任务被杀均源于此（msg 18595 的 oldText 含 CRLF）。
-                (selected, needle.len())
-            } else {
-                let Some(start) = original_offset(&d.text, selected, opt.fuzzy) else {
-                    lines.push(format!(
-                        "  ✗ edit #{} — 模糊匹配位置无法映射回原文件，请使用更完整的上下文",
-                        i + 1
-                    ));
-                    total_fail += 1;
-                    continue;
-                };
-                let Some(end) = original_offset(&d.text, selected + needle.len(), opt.fuzzy) else {
-                    lines.push(format!(
-                        "  ✗ edit #{} — 模糊匹配范围无法映射回原文件，请使用 fuzzy=off 并复制原文",
-                        i + 1
-                    ));
-                    total_fail += 1;
-                    continue;
-                };
-                (start, end - start)
-            };
-            if replacements
-                .iter()
-                .any(|(p, l, _, _)| actual < *p + *l && *p < actual + len)
-            {
-                lines.push(format!(
-                    "  ✗ edit #{} — 与其他编辑重叠，请合并 oldText",
-                    i + 1
-                ));
-                total_fail += 1;
-                continue;
-            }
-            replacements.push((actual, len, e.new.clone(), i));
-            total_apply += 1;
-            lines.push(format!(
-                "  ✓ edit #{} → line {} ({})",
-                i + 1,
-                line(&d.text, actual),
-                kind
-            ));
-        }
-        if opt.all && lines.iter().any(|x| x.contains("✗")) {
-            reports.push(format!(
-                "\n── {} ──\n{}\n✗ requireAll=true：未写入",
-                f.path,
-                lines.join("\n")
-            ));
-            total_apply -= replacements.len();
-            continue;
-        }
-        if !replacements.is_empty() {
-            let mut next = d.text.clone();
-            let mut skipped = 0usize;
-            for (p, l, n, _) in replacements.iter().rev() {
-                // **范围必须同时通过越界与字符边界两道校验**：
-                // `*p + *l <= next.len()` 只能拦住越界；偏移落在多字节字符内部时
-                // `replace_range` 会直接 panic（`start/end of range should be a
-                // character boundary`）——实测线上 6 次任务被杀均源于一个算错的范围
-                // 穿透到这里。根因已在长度口径处修复（见上方 `needle.len()` 注释），
-                // 这里是最后一道防线：**宁可不写也不让宿主崩溃**。
-                if *p + *l <= next.len()
-                    && next.is_char_boundary(*p)
-                    && next.is_char_boundary(*p + *l)
-                {
-                    next.replace_range(*p..*p + *l, n);
-                } else {
-                    skipped += 1;
-                    tracing::error!(
-                        start = *p,
-                        len = *l,
-                        total = next.len(),
-                        "编辑范围非法（越界或切断多字节字符），已拒绝写入以避免宿主 panic"
-                    );
-                }
-            }
-            if skipped > 0 {
-                // 报告必须与实际一致：此前逐条 ✓ 是按「匹配成功」输出的，但整文件
-                // 已因范围非法被拒写。回滚计数并补一条明确说明，避免模型误以为
-                // 改动已生效（与下方写入失败分支同一套处理）。
-                total_apply -= replacements.len();
-                total_fail += replacements.len();
-                reports.push(format!(
-                    "\n── {} ──\n{}\n✗ 有 {} 处编辑的范围非法（越界或切断多字节字符），\
-                     该文件未写入（文件内容未改变）",
-                    f.path,
-                    lines.join("\n"),
-                    skipped
-                ));
-                continue;
-            }
-            let restored = restore_line_endings(&next, ending, mixed, &original_endings);
-            pending_writes.push((
-                path.clone(),
-                encoding::encode_text(&restored, &d.encoding, &d.bom),
-                replacements.len(),
-            ));
-        }
-        reports.push(format!("\n── {} ──\n{}", f.path, lines.join("\n")));
+        reports.push(out.report);
     }
     if !opt.dry && !(opt.all && total_fail > 0) {
         for (path, bytes, count) in pending_writes {
