@@ -14,24 +14,18 @@ import {
 } from './api.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import { isPageHidden, watchVisibility, watchActivation } from './visibility.js'
-import { isSessionRunning, sessionRunningPhase, hasAnyRunningSession } from './sessionRunning.js'
+import { hasAnyRunningSession } from './sessionRunning.js'
 import { OFFLINE_MESSAGE, classifyRunStatus, isTransportError, isViewStale, isRunActive } from './connectivity.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
 import { fmtToken, cacheHitRate, parseJson } from './format.js'
 import { fileToImage, pickImageFiles } from './images.js'
-import { fuzzyMatch, Fuzzy } from './fuzzy.jsx'
+import { Fuzzy } from './fuzzy.jsx'
 import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } from './mention.js'
-import {
-  IcoFolder, IcoEdit, IcoChevron, IcoChevronRight, IcoPlus, IcoSearch, IcoTrash, IcoPin,
-  IcoSidebar, IcoUp,
-} from './icons.jsx'
-import { Markdown, MarkdownBody } from './markdown.jsx'
+import { IcoChevron, IcoChevronRight, IcoPlus, IcoSearch, IcoSidebar, IcoUp } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { WorkChip, McpCard, PluginCard, PluginEditor } from './settingsCards.jsx'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
-import {
-  WsRow, SessionRow, CollapsibleSection, ToolsModalBody, RUN_PHASE_LABEL,
-} from './sidebar.jsx'
+import { WsRow, SessionRow, ToolsModalBody } from './sidebar.jsx'
 
 /// 消息装饰：为渲染补充展示派生字段（不改后端数据）：
 /// 1. 同轮（同一 assistant tool_calls）并发的多个 tool 消息，首个标记 group_start + group_size，
