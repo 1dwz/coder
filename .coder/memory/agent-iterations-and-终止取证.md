@@ -7,9 +7,10 @@
 
 | 表象 | 真实成因 | 判据 |
 |---|---|---|
-| 有明确文案「达到最大迭代次数（N）」 | 真的用尽上限 | `runs.error` 含该文案，且 `tool_rounds == N` |
 | 任务凭空结束、**无任何原因提示** | 执行期 **panic** 被 `spawn_run` 兜住 | `runs.error` = 「任务执行内部错误（panic）: …」 |
 | 秒级就结束（发了继续也立刻死） | **确定性 panic 复现**，每轮都触发 | 同一 `error` 文案反复出现，间隔极短 |
+
+> 「达到最大迭代次数（N）」这一类**已随上限机制删除而消失**（2026-09-18）：现在不存在因轮数被终止的情况。
 
 **实测案例（2026-09-16）**：用户设 `max_iterations=5000` 仍「被终止且无原因」。
 取证结果：`runs.error` = `任务执行内部错误（panic）: start of range should be a character boundary`。
@@ -29,29 +30,21 @@
 - 用户发「继续」= 新建一个 run = 计数器归零。
 - 因此「发继续只维持一轮又结束」**不是**计数器没重置，而是那次 run 被 panic 秒杀。
 
-## 上限语义（**默认不限制**，改动前必读）
+## 迭代次数：**没有上限，也没有设置项**（2026-09-18 改动后）
 
-设置项 `max_iterations`（`settings` 表，字符串存储）：
+`max_iterations` 设置项**已彻底删除**（不再提供、不再读取、设置页无此控件）：
 
-- **未设置 / 非法** → `None` → **不限制**（默认；一次对话的轮数不被隐藏常量截断）
-- **显式 0** → `None` → **不限制**（与未设置等价）
-- **显式 N**（N>0） → `Some(N)` → 上限 N
+- `settings::max_iterations_opt` / `max_iterations_raw` 已删除；`DEFAULT_MAX_ITERATIONS` 也不存在。
+- `agent/mod.rs::run_exec` 的轮次循环**没有任何上限**，也**没有 `break` 退出路径**：
+  所有退出都是 `return`（模型自行结束 / 取消 / 各条错误路径）。
+- `GET/PUT /api/settings` **不再有** `max_iterations` 字段；`double_option` 反序列化助手已随之删除。
+- 旧库里残留的 `max_iterations` 键会被忽略（无读取入口），不影响运行。
+- 曾经的「达到最大迭代次数（N）」文案与 `iteration_limit_message` 已一同删除。
 
-> 2026-09-18 改动：默认值从「200 轮上限」改为「不限制」。旧版「填 0 想无限」需要显式填 0，
-> 现在不填就是不限制。填 N 仍可得到一个硬上限。
+> 因此：**任务不会因轮数被宿主终止**。若用户再报「任务莫名结束」，
+> 只可能是 panic / 取消 / 上游错误（见下文），**不再有「用尽迭代上限」这一类**。
 
-关键实现点：
-
-- 读取入口是 `settings/mod.rs::max_iterations_opt` → `Option<usize>`（`None` = 不限制）。
-  **不要再退回 `usize` 返回值**——那会把「不限制」和「上限值」混成同一个域。
-- `DEFAULT_MAX_ITERATIONS` 常量**已删除**（不再有任何读取点）。
-- 设置页回显用 `settings/mod.rs::max_iterations_raw`：**不限制一律回 0**，显式 N 回 N。
-  循环侧用 `max_iterations_opt`（不限制投影为 `None`）。两者共用同一份解析，口径不得分叉。
-- 路由 `PUT /api/settings` 的 `max_iterations` 字段类型是 `Option<Option<usize>>` +
-  `deserialize_with = "double_option"`：**字段缺失**=不动、**显式 null**=删除该设置（= 不限制）。
-- 前端 `App.jsx` 文案：留空/填 0 都是**不限制**（两者现已等价），填 N = 上限 N。
-- `agent/mod.rs` 循环：`max_iterations` 为 `None` 时不设硬上限，只能靠取消/正常收尾/错误路径退出；
-  `iteration_limit_message` 仅在用户显式设过 N 时才会被触发。
+后端循环位置与调用链（改动时参考）：`run_exec`（`agent/mod.rs`）→ `stream_round` → `execute_tool_round`。
 
 ## 错误路径的收尾义务（「没有终止原因」的根因）
 
