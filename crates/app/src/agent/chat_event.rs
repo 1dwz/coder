@@ -1,0 +1,129 @@
+//! 统一的聊天/任务事件枚举（SSE 帧的唯一来源）。
+//!
+//! 从 `agent/mod.rs` 抽出：这是**前后端之间的事件契约**，与 agent 的执行逻辑正交，
+//! 但被 agent、runs（事件落库）与 routes（SSE 重放）共同引用，单独成模块更便于对照契约。
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatEvent {
+    /// Typed UI Block：UI 投影事件，不进入 LLM 上下文；旧事件仍保留兼容。
+    BlockStart {
+        block_id: String,
+        block_type: String,
+        parent_id: Option<String>,
+        status: String,
+        data: serde_json::Value,
+    },
+    BlockDelta {
+        block_id: String,
+        data: serde_json::Value,
+    },
+    BlockDone {
+        block_id: String,
+        block_type: String,
+        status: String,
+        data: serde_json::Value,
+        error: Option<String>,
+    },
+    Delta {
+        text: String,
+    },
+    ToolStart {
+        call_id: String,
+        tool: String,
+        args: serde_json::Value,
+    },
+    ToolResult {
+        call_id: String,
+        tool: String,
+        result: String,
+        elapsed_ms: u64,
+    },
+    /// 子代理开始执行（spawn_subagent 进度事件；session_id 供前端订阅子代理工具调用）
+    SubagentStart {
+        run_id: String,
+        name: String,
+        /// 一句话职责（`tasks[].description`）；前端卡片标题优先展示它
+        description: String,
+        /// 实际生效的子代理类型名（未指定时回落内置 `general`）
+        agent: String,
+        /// 模型是否显式传了 `agent`（false = 参数遗漏、回落默认）
+        agent_explicit: bool,
+        /// 该子任务解析时发现的问题（缺字段/类型不符被忽略），空 = 参数齐备
+        warnings: Vec<String>,
+        task: String,
+        session_id: String,
+    },
+    /// 子代理到达终态 done/failed（spawn_subagent 进度事件）
+    SubagentDone {
+        run_id: String,
+        name: String,
+        status: String,
+        summary: String,
+    },
+    /// 上下文压缩（自动 / 强制 / 降级硬裁剪）已落地：被压缩的历史行已在 DB 标记 superseded，
+    /// 前端应重新拉取消息列表，否则界面仍显示已被替换掉的历史。
+    Compacted {
+        /// 被本次压缩取代（隐藏）的消息条数
+        dropped_count: usize,
+        /// 压缩前后的估算 token（降级硬裁剪路径为 0，表示未做 LLM 估算）
+        tokens_before: u64,
+        tokens_after: u64,
+        /// 生成的检查点消息 id（写入失败时为 None，前端仍应刷新列表）
+        summary_id: Option<i64>,
+    },
+    /// 任务被用户取消（POST /api/runs/:id/cancel 协作式信号触发，运行中工具执行完成后停止）
+    Cancelled,
+    /// 会话标题已自动生成（首轮用户消息后由 title 模块写入 `sessions.title`）。
+    /// 前端据此刷新会话列表，即时显示新标题；不进入 LLM 上下文。
+    SessionTitle {
+        session_id: String,
+    },
+    Error {
+        message: String,
+    },
+    /// 运行中由用户补入的消息已并入当前任务上下文（`POST /api/runs/:id/input`）。
+    ///
+    /// 前端据此把乐观插入的气泡对齐到真实消息 id（并确认「已生效」），避免重放时重复渲染。
+    InputInserted {
+        /// 落库后的 user 消息 id（供前端去重/对齐）
+        message_id: i64,
+        /// `run_inputs.id`
+        input_id: i64,
+        content: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        images: Option<String>,
+    },
+    Done {
+        text: String,
+    },
+    /// 单轮 LLM 调用的真实 token 用量（取自 provider 响应 usage 字段），供前端顶栏实时展示
+    /// - prompt_tokens / completion_tokens：上游原始输入/输出 token
+    /// - prompt_tokens_billed：输入实收 = prompt_tokens - cache_read - cache_write（与 octopus 口径一致）
+    /// - cache_read_tokens / cache_write_tokens：本轮命中/新写入的缓存 token
+    /// - current_prompt_tokens：本轮请求实际发出的 prompt token 数（等于 prompt_tokens），
+    ///   即"当前上下文占用"，前端顶栏用其覆盖旧的 current 值
+    Usage {
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        prompt_tokens_billed: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        current_prompt_tokens: u64,
+        /// 思考 token（reasoning 模型上报时才有；缺失则省略保持旧 payload 逐字节一致）
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_tokens: Option<u64>,
+    },
+}
+
+impl ChatEvent {
+    pub fn delta(text: impl Into<String>) -> Self {
+        Self::Delta { text: text.into() }
+    }
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::Error {
+            message: message.into(),
+        }
+    }
+}
+
