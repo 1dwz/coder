@@ -1,0 +1,1105 @@
+//! `agent` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被 1100 行测试淹没）。
+
+    use super::*;
+
+    /// 造一个指向独立临时库的 `SharedState`（agent 测试共用，避免逐处复制同一段装配）。
+    ///
+    /// 返回 `(state, 数据目录)`：调用方负责在用完后删除该目录。
+    fn test_state(tag: &str) -> (SharedState, std::path::PathBuf) {
+        crate::test_support::state(tag)
+    }
+
+    /// 回归护栏（队列任务不得丢失）：队列推进时若 `create_with_mode` 失败，
+    /// 该条必须**放回队列**，而不是「取出即丢」。
+    ///
+    /// 反例（旧行为）：`dequeue_run` 是「取出即删」，随后创建失败就 `return`——
+    /// 用户排队的任务凭空消失，且没有任何可察觉的失败提示。`/api/sessions/:id/queue`
+    /// 对用户的承诺是「当前任务完成后自动执行」，丢失即违约。
+    #[test]
+    fn 队列推进创建失败时把任务放回而不是丢弃() {
+        let (state, dir) = test_state("queue-requeue");
+        let sid = state
+            .db
+            .create_session(dir.to_string_lossy().as_ref())
+            .unwrap()
+            .id;
+
+        // 制造「创建必然失败」的条件：会话已有一个活跃 run（占住唯一活跃位）。
+        // 注意**不能**注册内存 entry——否则第一道守卫就会提前 return，测不到失败分支。
+        state
+            .db
+            .create_run_if_idle(&sid, "占位任务", None, None)
+            .unwrap();
+        let img = r#"[{"mime":"image/png","data":"AA=="}]"#;
+        state.db.enqueue_run(&sid, "排队任务", Some(img)).unwrap();
+
+        promote_queued_run(&state, &sid, true);
+
+        // 该条必须仍在队列里（原样，含图片），不得丢失
+        let queued = state.db.list_queued_runs(&sid).unwrap();
+        assert_eq!(queued.len(), 1, "创建失败时该条必须放回队列: {queued:?}");
+        assert_eq!(queued[0].content, "排队任务");
+        assert_eq!(
+            queued[0].images.as_deref(),
+            Some(img),
+            "放回必须连同图片一起，不得只留正文"
+        );
+        assert!(
+            queued[0].id != 0,
+            "放回应是一条真实的新行（原行已被取出删除）"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏（僵尸任务）：任务 future panic 时，`spawn_run` 必须
+    /// **写 error 终态 + 释放活跃 entry**，使会话不被 `idx_runs_one_active` 永久锁死。
+    ///
+    /// 旧实现所有调用点都是裸 `tokio::spawn`：panic 后 `finalize_run` 永不执行，
+    /// run 停在 `running`、entry 泄漏，该会话再也提交不了新任务（前端永远转圈）。
+    #[tokio::test]
+    async fn panic_后强制收尾并释放活跃位() {
+        let (state, dir) = test_state("panic");
+        let db = state.db.clone();
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let sid = session.id.clone();
+        let run = db.create_run(&sid, "会 panic 的任务", None, None).unwrap();
+        // 模拟「任务已开始执行」：entry 已注册、状态已置 running
+        state
+            .runs
+            .ensure_active(&run.id, &sid)
+            .expect("注册活跃 entry");
+        db.update_run_status(&run.id, "running").unwrap();
+        assert_eq!(state.runs.active_count(), 1);
+        assert!(db
+            .get_run(&run.id)
+            .unwrap()
+            .is_some_and(|r| r.status == "running"));
+
+        // 直接验证收尾逻辑本身：模拟 catch_unwind 捕获后的处理路径
+        let panic: Box<dyn std::any::Any + Send> = Box::new("测试 panic：模拟不变量被打破");
+        let reason = panic_message(&panic);
+        assert!(reason.contains("测试 panic"), "应提取出可读文案: {reason}");
+
+        // spawn_run 的真实路径：用一个必然 panic 的 future 走完整个收尾
+        let st = state.clone();
+        let rid = run.id.clone();
+        let handle = tokio::spawn(async move {
+            use futures_util::FutureExt as _;
+            let st2 = st.clone();
+            let rid2 = rid.clone();
+            let body = async move {
+                let _ = (st2, rid2);
+                panic!("模拟 run_exec 内部 panic");
+            };
+            if let Err(p) = std::panic::AssertUnwindSafe(body).catch_unwind().await {
+                let reason = panic_message(&p);
+                if let Some(sink) = st.runs.sink_for_run(&rid) {
+                    let _ = sink.emit(&ChatEvent::error(format!("panic: {reason}")));
+                }
+                st.db
+                    .finish_run(&rid, "error", Some(&format!("内部错误: {reason}")))
+                    .unwrap();
+                st.runs.finish(&rid);
+            }
+        });
+        handle.await.unwrap();
+
+        // ① 终态已落库为 error，且带可读原因（不是 None）
+        let after = db.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(after.status, "error", "panic 后必须是 error 终态");
+        assert!(
+            after.error.as_deref().is_some_and(|e| e.contains("panic")),
+            "错误原因应落库: {:?}",
+            after.error
+        );
+        // ② 活跃 entry 已释放，会话不再被 idx_runs_one_active 锁死
+        assert_eq!(state.runs.active_count(), 0, "活跃 entry 必须被释放");
+        db.create_run(&sid, "panic 后的新任务", None, None)
+            .expect("会话必须可以再提交新任务（不再僵尸锁死）");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：panic 位置必须能被捕获并落进 `runs.error`。
+    ///
+    /// 背景（实测事故）：线上 6 个 run 因 `start/end of range should be a
+    /// character boundary` 终止，但落库只有消息文本、**没有位置**，导致排查只能
+    /// 靠猜（曾误判为 frontmatter 切片，真因在 edit 工具的偏移计算）。
+    /// `catch_unwind` 的载荷不含位置，故需在 panic 瞬间由 hook 记录。
+    #[test]
+    fn panic位置可被捕获并取出() {
+        // 取用即清空：上一次测试可能残留位置，先排空
+        let _ = take_panic_location();
+        // 顺序很关键：先装静音 hook（不打印），再让 install_panic_location_hook
+        // 包裹它（它会把当前 hook 存为 prev 并在记录后转发）。
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        install_panic_location_hook();
+        let caught = std::panic::catch_unwind(|| {
+            panic!("模拟内部 panic");
+        });
+        std::panic::set_hook(prev_hook);
+        assert!(caught.is_err(), "应捕获到 panic");
+        let loc = take_panic_location();
+        let loc = loc.expect("hook 必须已记录 panic 位置");
+        // 不写死文件名：测试体可位于 `agent.rs` 或拆出的 `agent/tests.rs`，
+        // 两者都应被视为「agent 模块内」。
+        assert!(
+            loc.contains("agent"),
+            "位置应指向 panic 所在文件，实际: {loc}"
+        );
+        assert!(
+            loc.split(':').count() >= 3,
+            "位置应为 文件:行:列 形态，实际: {loc}"
+        );
+        assert!(take_panic_location().is_none(), "取用后必须清空");
+    }
+
+    /// 回归护栏（「停止按钮无效 / 无法终止」）：run 卡在长时工具（`wait_task`）里时，
+    /// `POST /api/runs/:id/cancel` 的协作式取消必须能**及时**让 run 走到终态 `cancelled`。
+    ///
+    /// 覆盖链路：`RunSink` 的取消接收端经 `ToolContext` 下传到工具层 → `wait_task` 的
+    /// `select!` 被唤醒 → 工具返回 → 循环回到边界 → `finalize_run` 落 `cancelled`。
+    /// 旧实现里工具层完全无取消概念，取消信号发出后无人在等：run 会一直停在 `running`，
+    /// 直到后台任务自然结束（默认上限 1 小时、硬顶 24 小时）。
+    #[tokio::test]
+    async fn wait_task中取消run能及时终态化() {
+        let (state, dir) = crate::test_support::state("agent-cancel");
+        let db = state.db.clone();
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+        let run = db.create_run(&sid, "取消测试", None, None).unwrap();
+        let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+        db.update_run_status(&run.id, "running").unwrap();
+
+        // 起一个后台任务并让工具层在 wait_task 中等待它（模拟截图里的「等待后台任务完成」）
+        let ctx = crate::tools::ToolContext::new(dir.to_string_lossy().to_string(), false);
+        let started = state
+            .tools
+            .execute(
+                "run_background",
+                serde_json::json!({
+                    "command": "Start-Sleep -Seconds 60; Write-Output 'never'",
+                    "timeout_secs": 120
+                }),
+                &ctx,
+            )
+            .await;
+        let bg_id = started["output"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.trim_start().starts_with("任务 ID:"))
+            .and_then(|l| {
+                l.trim_start()
+                    .trim_start_matches("任务 ID:")
+                    .split_whitespace()
+                    .next()
+            })
+            .expect("应取得后台任务 ID")
+            .to_string();
+
+        // 在独立任务里模拟「agent 循环正阻塞在 wait_task 中」
+        let sink2 = sink.clone();
+        let st2 = state.clone();
+        let cwd2 = dir.to_string_lossy().to_string();
+        let blocked = tokio::spawn(async move {
+            let tctx =
+                crate::tools::ToolContext::new(cwd2, false).with_cancel(sink2.cancel_receiver());
+            st2.tools
+                .execute(
+                    "wait_task",
+                    serde_json::json!({ "task_id": bg_id, "timeout_secs": 30 }),
+                    &tctx,
+                )
+                .await
+        });
+        // 等工具真正进入等待，再发取消
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let t0 = std::time::Instant::now();
+        assert!(state.runs.request_cancel(&run.id), "活跃 entry 应可发信号");
+
+        let tool_res = tokio::time::timeout(std::time::Duration::from_secs(10), blocked)
+            .await
+            .expect("取消后工具必须及时返回")
+            .expect("工具不应 panic");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "取消后应在数秒内脱身，实际 {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            tool_res["output"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("等待已中止"),
+            "工具应报告等待被取消: {tool_res}"
+        );
+        // 循环边界检查点：取消已可见 → finalize 会写 cancelled
+        assert!(sink.cancelled(), "取消信号必须对 sink 可见");
+        state.db.finish_run(&run.id, "cancelled", None).unwrap();
+        state.runs.finish(&run.id);
+        let after = db.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(after.status, "cancelled", "run 应终态化为 cancelled");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：`spawn_run` 对**正常返回**（不 panic）的任务不做任何额外收尾——
+    /// 终态由 `finalize_run` 负责，`spawn_run` 只在 panic 时介入。
+    /// 用 mock 模式（无 LLM）跑一次真实 run_chat，验证 done 终态与 entry 释放。
+    #[tokio::test]
+    async fn spawn_run_正常路径由finalize负责() {
+        let (state, dir) = crate::test_support::state("agent-spawnrun");
+        let db = state.db.clone();
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let run = db.create_run(&session.id, "你好", None, None).unwrap();
+        // 未配置 LLM → mock 回复 → run_chat 返回 Some → done
+        spawn_run(state.clone(), run.id.clone(), true)
+            .await
+            .unwrap();
+        let after = db.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(after.status, "done", "正常路径应落 done");
+        assert_eq!(state.runs.active_count(), 0, "entry 应已释放");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 工具结果统一上限：未超限时**原样返回**（不得误伤任何既有工具结果）。
+    #[test]
+    fn 工具结果上限_未超限原样返回() {
+        for s in ["", "{}", "{\"ok\":true,\"output\":\"hi\"}"] {
+            assert_eq!(cap_tool_result_text(s.to_string(), "any"), s);
+        }
+        // 恰好等于上限：不截断（边界不误伤）
+        let edge = "a".repeat(MAX_TOOL_RESULT_BYTES);
+        assert_eq!(cap_tool_result_text(edge.clone(), "t"), edge);
+    }
+
+    /// 工具结果统一上限：超限时必须截断并给出可操作说明。
+    /// 这是外部工具（MCP / 插件）唯一的结果屏障——它们的输出不经内置工具的字节上限。
+    #[test]
+    fn 工具结果上限_超限截断并说明() {
+        let huge = "x".repeat(MAX_TOOL_RESULT_BYTES + 10_000);
+        let total = huge.len();
+        let out = cap_tool_result_text(huge.clone(), "mcp__github__search_code");
+        assert!(out.len() < total, "超限结果必须被截断（原 {} 字节）", total);
+        assert!(out.contains("结果过大"), "应说明原因: 尾部缺失");
+        assert!(out.contains("mcp__github__search_code"), "应指明是哪个工具");
+        assert!(out.contains("512KB"), "应给出上限值");
+        assert!(out.contains("read_file"), "应给出替代方案");
+        // 保留头部、丢弃尾部：开头应是原文前缀
+        assert!(out.starts_with("xxx"), "保留部分应是原文头部");
+        assert!(!out.starts_with(&huge), "不应保留全文（否则等同于未截断）");
+    }
+
+    /// 截断必须回退到 UTF-8 字符边界：多字节内容不得切出 U+FFFD。
+    /// 用中文（每字 3 字节）构造，使保留边界大概率落在字符中间。
+    #[test]
+    fn 工具结果上限_截断在utf8边界() {
+        // 构造总长超过上限的中文内容
+        let huge = "中".repeat((MAX_TOOL_RESULT_BYTES + 1000) / 3 + 100);
+        assert!(huge.len() > MAX_TOOL_RESULT_BYTES);
+        let out = cap_tool_result_text(huge, "t");
+        assert!(
+            !out.contains('\u{FFFD}'),
+            "截断不得切出替换字符（必须在 UTF-8 边界处）"
+        );
+        // 保留部分应仍是完整汉字序列（说明文字另计）
+        let body = out.split("\n\n⚠").next().unwrap();
+        assert!(
+            body.chars().all(|c| c == '中'),
+            "正文应为完整汉字，不得有半字符残留"
+        );
+        assert!(body.len() <= TOOL_RESULT_HEAD_KEEP, "正文不超过保留上限");
+    }
+
+    /// 上限常量之间必须自洽：保留量 < 上限，且上限高于内置工具的上限（不误伤既有行为）。
+    #[test]
+    fn 工具结果上限_常量自洽() {
+        // 用「与期望值比较」而非常量断言，使常量被误改时能真正报错
+        let keep = TOOL_RESULT_HEAD_KEEP;
+        let cap = MAX_TOOL_RESULT_BYTES;
+        assert!(
+            keep < cap,
+            "保留量必须小于上限（否则截断不减少体积）：keep={keep}, cap={cap}"
+        );
+        assert!(
+            cap > 256 * 1024,
+            "上限应高于 read_file 的 256KB，以免误伤内置工具输出：cap={cap}"
+        );
+    }
+
+    fn asst(content: Option<&str>, calls: Vec<(&str, &str)>) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".into(),
+            content: content.map(String::from),
+            tool_calls: Some(
+                calls
+                    .into_iter()
+                    .map(|(id, name)| crate::llm::ToolCall {
+                        id: id.into(),
+                        r#type: "function".into(),
+                        function: crate::llm::ToolCallFunction {
+                            name: name.into(),
+                            arguments: "{}".into(),
+                        },
+                    })
+                    .collect(),
+            ),
+            tool_call_id: None,
+            images: Vec::new(),
+        }
+    }
+
+    fn tool_resp(id: &str) -> ChatMessage {
+        ChatMessage {
+            role: "tool".into(),
+            content: Some("ok".into()),
+            tool_calls: None,
+            tool_call_id: Some(id.into()),
+            images: Vec::new(),
+        }
+    }
+
+    fn user_msg(s: &str) -> ChatMessage {
+        ChatMessage {
+            role: "user".into(),
+            content: Some(s.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        }
+    }
+
+    /// 校验：每条 tool 消息都有前置声明；每个 assistant 的 tool_calls 都不缺结果（有占位也算）。
+    fn assert_paired(messages: &[ChatMessage]) {
+        let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for m in messages {
+            match m.role.as_str() {
+                "assistant" => {
+                    if let Some(cs) = &m.tool_calls {
+                        for c in cs {
+                            declared.insert(c.id.clone());
+                        }
+                    }
+                }
+                "tool" => {
+                    let id = m.tool_call_id.as_deref().expect("tool 消息必须有 call_id");
+                    assert!(
+                        declared.contains(id),
+                        "tool 消息 {id} 在位置无前置 assistant 声明"
+                    );
+                }
+                _ => {
+                    // user/其他角色不重置 declared：占位工具结果允许跨消息（但正常历史不会跨 assistant）
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 自愈_孤儿_尾部缺失_补插占位() {
+        // 场景复现 id=912：assistant 声明 wait_task 但会话在此中断（无 tool 结果）
+        let mut msgs = vec![
+            user_msg("用户提问"),
+            asst(None, vec![("call_wait", "wait_task")]),
+        ];
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[2].role, "tool");
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_wait"));
+        assert!(msgs[2].content.as_deref().unwrap_or("").contains("占位"));
+        assert_paired(&msgs);
+    }
+
+    #[test]
+    fn 自愈_孤儿_中间缺失_保留已有结果() {
+        // 场景复现 id=842：assistant 声明两个调用，仅第一个有结果，第二个缺失
+        // 之后直接跟 user 消息（中断后用户继续发言）
+        let mut msgs = vec![
+            user_msg("改 bug"),
+            asst(
+                None,
+                vec![("call_edit", "edit_file"), ("call_wait", "wait_task")],
+            ),
+            tool_resp("call_edit"),
+            user_msg("继续完成"),
+        ];
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
+        // 原 4 条 + 补插 1 条占位
+        assert_eq!(msgs.len(), 5);
+        // 顺序：asst -> tool(call_edit) -> tool(占位 call_wait) -> user
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_edit"));
+        assert_eq!(msgs[3].tool_call_id.as_deref(), Some("call_wait"));
+        assert_eq!(msgs[3].role, "tool");
+        assert_eq!(msgs[4].role, "user");
+        // assistant 的 tool_calls 必须保留（不能剥离，否则已有结果变游离）
+        assert_eq!(msgs[1].tool_calls.as_ref().unwrap().len(), 2,);
+        assert_paired(&msgs);
+    }
+
+    #[test]
+    fn 自愈_游离tool消息_删除() {
+        // 畸形序列：tool 结果出现在没有任何声明的 assistant 之前
+        let mut msgs = vec![
+            user_msg("开始"),
+            tool_resp("call_orphan"), // 游离 tool：前面无声明
+            asst(None, vec![("call_a", "read_file")]),
+            tool_resp("call_a"),
+        ];
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
+        assert_eq!(msgs.len(), 3);
+        // 游离 tool 被删除，序列变为 user -> asst(call_a) -> tool(call_a)
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].tool_calls.as_ref().unwrap()[0].id, "call_a");
+        assert_eq!(msgs[2].tool_call_id.as_deref(), Some("call_a"));
+        assert!(!msgs
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("call_orphan")));
+        assert_paired(&msgs);
+    }
+
+    #[test]
+    fn 自愈_正常序列不动() {
+        let mut msgs = vec![
+            user_msg("任务"),
+            asst(None, vec![("call_1", "run_command")]),
+            tool_resp("call_1"),
+            user_msg("继续"),
+        ];
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
+        assert_eq!(msgs.len(), 4);
+        assert_paired(&msgs);
+    }
+
+    #[test]
+    fn 自愈_重复结果_保留一条() {
+        // 同一 call_id 出现两个结果：后者视为游离删除，序列仍合法
+        let mut msgs = vec![
+            user_msg("任务"),
+            asst(None, vec![("call_1", "run_command")]),
+            tool_resp("call_1"),
+            tool_resp("call_1"), // 重复结果
+            user_msg("继续"),
+        ];
+        let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+        heal_orphan_tool_calls(&mut msgs, &mut ids);
+        assert_eq!(msgs.len(), 4);
+        assert!(
+            !msgs[..]
+                .iter()
+                .filter(|m| m.tool_call_id.as_deref() == Some("call_1") && m.role == "tool")
+                .count()
+                > 1
+        );
+        assert_paired(&msgs);
+    }
+
+    /// 压缩重建 id 表：位置完全对齐（system=None / summary=新 id / 尾部沿用原 id）
+    #[test]
+    fn 压缩后重建消息id表_位置对齐() {
+        use crate::context::CompactionResult;
+        // 原始：[system, u1, a1, u2, a2]（下标 0..4），被取代 [1,3]
+        let original: Vec<Option<i64>> = vec![None, Some(11), Some(12), Some(13), Some(14)];
+        let res = CompactionResult {
+            // 新序列：[system, summary, u2, a2]
+            messages: vec![
+                user_msg("sys-placeholder"),
+                user_msg("摘要"),
+                user_msg("u2"),
+                user_msg("a2"),
+            ],
+            summary: "摘要".into(),
+            tokens_before: 500,
+            tokens_after: 100,
+            dropped_count: 2,
+            summary_index: Some(1),
+            superseded_range: Some((1, 2)),
+        };
+        // 把首条改成真的 system 角色
+        let mut res = res;
+        res.messages[0].role = "system".into();
+
+        // superseded_end = 2 → 保留尾部从原始下标 3 开始
+        let ids = rebuild_ids_after_compaction(&res, 2, Some(99), &original);
+        assert_eq!(ids.len(), res.messages.len());
+        assert_eq!(ids[0], None); // system：无 DB 行
+        assert_eq!(ids[1], Some(99)); // summary：新插入的检查点行
+        assert_eq!(ids[2], Some(13)); // u2：沿用原 id（原始下标 3 = end+1）
+        assert_eq!(ids[3], Some(14)); // a2：原始下标 4
+    }
+
+    /// 压缩重建 id 表：无 system 的历史（子代理/边界场景）也不能错位
+    #[test]
+    fn 压缩后重建消息id表_无system() {
+        use crate::context::CompactionResult;
+        // 原始：[u1, a1, u2]（下标 0..2），被取代 [0,1] → 新序列 [summary, u2]
+        let original: Vec<Option<i64>> = vec![Some(21), Some(22), Some(23)];
+        let res = CompactionResult {
+            messages: vec![user_msg("摘要"), user_msg("u2")],
+            summary: "摘要".into(),
+            tokens_before: 300,
+            tokens_after: 50,
+            dropped_count: 2,
+            summary_index: Some(0),
+            superseded_range: Some((0, 1)),
+        };
+        let ids = rebuild_ids_after_compaction(&res, 1, Some(77), &original);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], Some(77)); // summary
+        assert_eq!(ids[1], Some(23)); // u2：原始下标 2 = end+1
+    }
+
+    #[test]
+    fn 内置工具名容错匹配() {
+        // 规范名直接命中
+        assert_eq!(resolve_builtin_tool("use_skill"), Some("use_skill"));
+        assert_eq!(
+            resolve_builtin_tool("spawn_subagent"),
+            Some("spawn_subagent")
+        );
+        // 连字符 / 大小写容错
+        assert_eq!(resolve_builtin_tool("use-skill"), Some("use_skill"));
+        // 内置工具集（fs/shell）不在容错表内，走工具集分发
+        assert_eq!(resolve_builtin_tool("read_file"), None);
+        assert_eq!(resolve_builtin_tool("run_command"), None);
+        assert_eq!(resolve_builtin_tool("fs-tool"), None);
+        assert_eq!(resolve_builtin_tool("shell-tool"), None);
+        // 任意 xxx-tool 不应误映射到内置
+        assert_eq!(resolve_builtin_tool("foo-tool"), None);
+        // MCP 重连工具：规范名与容错名都要命中
+        assert_eq!(resolve_builtin_tool("mcp_reconnect"), Some("mcp_reconnect"));
+        assert_eq!(resolve_builtin_tool("mcp-reconnect"), Some("mcp_reconnect"));
+        assert_eq!(resolve_builtin_tool("MCP_RECONNECT"), Some("mcp_reconnect"));
+    }
+
+    #[test]
+    fn fs工具名归一化_覆盖常见幻觉变体() {
+        // 已是规范名：原样
+        assert_eq!(normalize_fs_tool_name("read_file"), "read_file");
+        assert_eq!(normalize_fs_tool_name("run_command"), "run_command");
+        // 连字符 / 点 / 空格 / 大小写
+        assert_eq!(normalize_fs_tool_name("read-file"), "read_file");
+        assert_eq!(normalize_fs_tool_name("Read_File"), "read_file");
+        assert_eq!(normalize_fs_tool_name("list.dir"), "list_dir");
+        assert_eq!(normalize_fs_tool_name("write file"), "write_file");
+        // `_tool` 后缀剥离
+        assert_eq!(normalize_fs_tool_name("edit_file_tool"), "edit_file");
+        assert_eq!(
+            normalize_fs_tool_name("get-task-output-tool"),
+            "get_task_output"
+        );
+        // 驼峰
+        assert_eq!(normalize_fs_tool_name("readFile"), "read_file");
+        assert_eq!(normalize_fs_tool_name("listDir"), "list_dir");
+        // 未知名字原样透传（不误映射）
+        assert_eq!(normalize_fs_tool_name("foo"), "foo");
+        assert_eq!(normalize_fs_tool_name("readfile"), "readfile");
+        assert_eq!(normalize_fs_tool_name("github__search"), "github__search");
+    }
+
+    #[test]
+    fn 迭代上限提示_含统计与可操作建议() {
+        // 高失败占比 → 判定为「工具反复失败」循环，建议检查工具报错
+        let loop_msg = iteration_limit_message(200, 150, 120);
+        assert!(loop_msg.contains("200"), "应含上限: {loop_msg}");
+        assert!(loop_msg.contains("150"), "应含工具轮数: {loop_msg}");
+        assert!(loop_msg.contains("120"), "应含失败次数: {loop_msg}");
+        assert!(
+            loop_msg.contains("反复调用失败的工具"),
+            "高失败占比应提示循环: {loop_msg}"
+        );
+
+        // 低失败占比 → 判定为任务过大，建议继续/调大上限/拆小
+        let big_msg = iteration_limit_message(200, 200, 3);
+        assert!(
+            big_msg.contains("任务可能确实较大"),
+            "低失败占比应提示任务大: {big_msg}"
+        );
+        assert!(
+            big_msg.contains("继续"),
+            "应给出「继续」的操作建议: {big_msg}"
+        );
+        assert!(
+            big_msg.contains("max_iterations"),
+            "应指出可调大设置: {big_msg}"
+        );
+
+        // 边界：无工具调用（纯对话被截断）不应误判为循环
+        let none_msg = iteration_limit_message(200, 0, 0);
+        assert!(
+            !none_msg.contains("反复调用失败的工具"),
+            "无工具轮不应判为循环: {none_msg}"
+        );
+        assert!(none_msg.contains("任务可能确实较大"));
+
+        // 边界：恰好一半失败 → 判为循环（>= 半数）
+        let half = iteration_limit_message(200, 10, 5);
+        assert!(
+            half.contains("反复调用失败的工具"),
+            "半数失败应判为循环: {half}"
+        );
+    }
+
+    /// 回归护栏：`/` 开头的 **Unix 绝对路径**不得被当成技能调用。
+    ///
+    /// 旧实现只要消息以 `/` 打头就把首个 token 当技能名：`/etc/hosts 看一下` 会被解析为
+    /// 技能名 `etc/hosts`（技能目录名不可能含路径分隔符），凭空注入一条
+    /// 「用户输入了 /etc/hosts，但该技能不存在」的误导提示——污染上下文且与用户意图无关。
+    #[test]
+    fn 斜杠前缀路径不当作技能调用() {
+        // 路径形态：都不应被判为技能 token
+        assert!(!is_skill_token("etc/hosts"));
+        assert!(!is_skill_token("usr/local/bin"));
+        assert!(!is_skill_token("/"));
+        assert!(!is_skill_token(""));
+        assert!(!is_skill_token(".."));
+        assert!(!is_skill_token("~"));
+        assert!(!is_skill_token("~/.config"));
+        assert!(!is_skill_token(r"Users\me\proj"));
+        // 正常技能名（含连字符/下划线/中文）仍应通过
+        assert!(is_skill_token("my-skill"));
+        assert!(is_skill_token("code_review"));
+        assert!(is_skill_token("代码审查"));
+    }
+
+    /// 端到端（不依赖磁盘技能）：`/路径` 消息不得注入「技能不存在」提示，
+    /// 而 `/不存在的技能名` 的这一提示必须保留（提示本身是有用的）。
+    #[tokio::test]
+    async fn 斜杠路径消息不注入误导提示_技能名缺失仍提示() {
+        let (state, dir) = crate::test_support::state("agent-slash");
+
+        // ① 绝对路径：原文完整保留，且不带任何「技能」提示
+        let out = augment_user_content(&state, &dir.to_string_lossy(), "/etc/hosts 看一下内容");
+        assert_eq!(out, "/etc/hosts 看一下内容", "路径消息应原样保留: {out}");
+        assert!(!out.contains("技能"), "路径消息不应注入技能提示: {out}");
+
+        // ② 形似技能名但不存在：保留「不存在」提示（帮助用户发现拼写错误）
+        let out2 = augment_user_content(&state, &dir.to_string_lossy(), "/no-such-skill 干活");
+        assert!(
+            out2.contains("该技能不存在"),
+            "不存在的技能名应给出提示: {out2}"
+        );
+        assert!(out2.contains("no-such-skill"), "提示应含用户输入名: {out2}");
+        assert!(!out2.contains("No such"), "不应混入英文文案");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn mcp_reconnect工具定义完整() {
+        let td = mcp_reconnect_tool_def();
+        let f = &td.function;
+        assert_eq!(
+            f.get("name").and_then(|v| v.as_str()),
+            Some("mcp_reconnect")
+        );
+        assert!(f
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|d| d.contains("重连"))
+            .unwrap_or(false));
+        // 必填参数 server
+        let params = f.get("parameters").expect("应有 parameters");
+        let required = params
+            .get("required")
+            .and_then(|v| v.as_array())
+            .expect("应有 required");
+        assert!(required.iter().any(|v| v.as_str() == Some("server")));
+    }
+
+    /// 工作区记忆索引 + 目录清单：`.coder/memory/*.md|*.txt` 存在时注入上下文段（仅清单，无正文）；
+    /// 非 md/txt 条目（工具产物/子目录）如实列入记忆段；工作区根目录一层条目单独成「工作区文件」段，
+    /// 目录带尾随 `/` 标记。三段都只进上下文，system 段逐字节不变。
+    #[tokio::test]
+    async fn 工作区记忆_有md与txt时注入且不进system() {
+        let (state, dir) = crate::test_support::state("agent-mem");
+        let cwd = dir.to_string_lossy().to_string();
+
+        // 无 .coder/memory → 不注入；system 段永不含该段
+        // （`Db::open` 会在 cwd 下建 data.db，故根目录清单此时已列出 3 个 DB 文件——
+        //   失败断言只打印上下文摘要，不打印完整 ctx，免得刷屏。）
+        let (sys0, ctx0) = build_system_prompt(&cwd, &state, true, false).await;
+        assert!(!ctx0.contains("## 工作区记忆"), "无记忆目录不应注入 {ctx0}");
+        assert!(!sys0.contains("## 工作区记忆"), "system 段永不含工作区记忆");
+        assert!(
+            ctx0.find("## 工作区文件").unwrap() < ctx0.find("## 工作区记忆").unwrap_or(usize::MAX),
+            "新增段应追加在既有上下文段之后"
+        );
+
+        // 建 .coder/memory + md/txt + 非记忆条目 → 记忆段注入清单（仅文件名+时间）
+        std::fs::create_dir_all(dir.join(".coder/memory")).unwrap();
+        std::fs::write(dir.join(".coder/memory/facts.md"), "x").unwrap();
+        std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
+        std::fs::write(dir.join(".coder/memory/ignore.json"), "{}").unwrap();
+        let (sys1, ctx1) = build_system_prompt(&cwd, &state, true, false).await;
+        assert!(ctx1.contains("## 工作区记忆"), "有记忆文件应注入: {ctx1}");
+        assert!(ctx1.contains("facts.md"), "清单应含 facts.md");
+        assert!(ctx1.contains("note.txt"), "清单应含 note.txt");
+        assert!(
+            ctx1.contains("ignore.json"),
+            "非 md/txt 条目应如实列入（否则模型要再查一次）: {ctx1}"
+        );
+        assert_eq!(sys0, sys1, "工作区记忆只进上下文，system 段必须逐字节不变");
+
+        // 根目录放一个普通文件 → 新增「工作区文件」段（一层条目：文件 + 目录）
+        std::fs::write(dir.join("README.md"), "# 临时工作区").unwrap();
+        let (sys2, ctx2) = build_system_prompt(&cwd, &state, true, false).await;
+        assert!(ctx2.contains("## 工作区文件"), "有根条目应注入: {ctx2}");
+        assert!(ctx2.contains("- README.md"), "清单应含 README.md: {ctx2}");
+        assert!(ctx2.contains("- .coder/"), "目录应带尾随 / 列出: {ctx2}");
+        assert_eq!(
+            sys1, sys2,
+            "工作区文件段只进上下文，system 段必须逐字节不变"
+        );
+        // 段间顺序：记忆清单在前、根目录文件在后（新段追加在既有段之后）
+        assert!(
+            ctx2.find("## 工作区记忆").unwrap() < ctx2.find("## 工作区文件").unwrap(),
+            "新段应追加在上下文段末尾，不改动既有段顺序: {ctx2}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.coder/system_append.md`：作为紧跟角色段之后的「自定义指令」段注入；缺失则无该段。
+    #[tokio::test]
+    async fn 追加指令文件注入自定义指令段() {
+        let (state, dir) = crate::test_support::state("agent-append");
+        let cwd = dir.to_string_lossy().to_string();
+
+        // 无 append 文件 → 无「自定义指令」段
+        let (base, _) = build_system_prompt(&cwd, &state, true, false).await;
+        assert!(
+            !base.contains("## 自定义指令"),
+            "无 append 不应有该段: {base}"
+        );
+
+        // 建 append 文件 → 注入
+        std::fs::create_dir_all(dir.join(".coder")).unwrap();
+        std::fs::write(dir.join(".coder/system_append.md"), "本项目一律使用 pnpm。").unwrap();
+        let (sys, _) = build_system_prompt(&cwd, &state, true, false).await;
+        assert!(sys.contains("## 自定义指令"), "有 append 应有该段: {sys}");
+        assert!(sys.contains("本项目一律使用 pnpm。"), "append 正文应注入");
+        // 追加段紧跟「身份与目标」之后、且在「运行环境」之前
+        let id_pos = sys.find("## 身份与目标").unwrap();
+        let app_pos = sys.find("## 自定义指令").unwrap();
+        let env_pos = sys.find("## 运行环境").unwrap();
+        assert!(
+            id_pos < app_pos && app_pos < env_pos,
+            "自定义指令段应紧跟角色段之后、环境段之前"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 上下文段注入判据为**结构化标记** `kind='context'`，不是正文前缀嗅探。
+    ///
+    /// 旧实现用 `content.starts_with("⟦ctx⟧")` 判断是否已注入：用户粘贴同样前缀的文本
+    /// 会被误判成「已注入」→ 整个上下文段（技能/规则/子代理）被静默跳过。
+    #[tokio::test]
+    async fn 上下文注入判据用kind而非正文前缀() {
+        let (_state, dir) = crate::test_support::state("agent-ctxkind");
+        let db = _state.db.clone();
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let sid = session.id.clone();
+
+        // 用户粘贴了与标记同前缀的普通消息（kind=NULL）→ 不得被当作「已注入」
+        db.insert_message(
+            &sid,
+            NewMessage {
+                role: "user",
+                content: Some(&format!("{CONTEXT_MARK_PREFIX}这是我粘贴的文本")),
+                ..NewMessage::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !db.has_context_message(&sid).unwrap(),
+            "普通消息不应被计为已注入上下文"
+        );
+
+        // 真正注入上下文段后标记为 context
+        db.insert_context_message(&sid, &format!("{CONTEXT_MARK_PREFIX}\nctx body"))
+            .unwrap();
+        assert!(
+            db.has_context_message(&sid).unwrap(),
+            "注入后应按 kind 判为已注入"
+        );
+        let hist = db.load_history(&sid).unwrap();
+        let ctx_msg = hist
+            .iter()
+            .find(|m| m.kind.as_deref() == Some(CONTEXT_KIND))
+            .expect("历史应带回 kind");
+        assert!(ctx_msg
+            .content
+            .as_deref()
+            .unwrap_or("")
+            .contains("ctx body"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：硬裁剪（降级路径）后 messages 与 msg_ids 必须仍等长，且检查点消息
+    /// 出现在内存序列中（system 之后）。旧实现只往 new_ids 加摘要槽位、不往 trimmed 插
+    /// 消息 → debug 断言 panic（任务卡 running）、release 静默错位（下一次压缩把错误行
+    /// 标记 superseded）。E2E 实测触发：context_window 小时溢出路径走 hard trim 即 panic。
+    #[tokio::test]
+    async fn 硬裁剪后消息与id对齐且检查点在序列中() {
+        let (state, dir) = crate::test_support::state("agent-hardtrim");
+        let db = state.db.clone();
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let sid = session.id.clone();
+        // 3 条真实消息（DB 行），模拟可被裁剪的历史
+        let id1 = db
+            .insert_message(
+                &sid,
+                NewMessage {
+                    role: "user",
+                    content: Some("第一轮问题"),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap()
+            .id;
+        let id2 = db
+            .insert_message(
+                &sid,
+                NewMessage {
+                    role: "assistant",
+                    content: Some("第一轮回答"),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap()
+            .id;
+        let id3 = db
+            .insert_message(
+                &sid,
+                NewMessage {
+                    role: "user",
+                    content: Some("第二轮问题"),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap()
+            .id;
+
+        let sys = |content: &str| ChatMessage {
+            role: "system".into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        };
+        let usr = |content: &str| ChatMessage {
+            role: "user".into(),
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        };
+        let mut messages = vec![
+            sys("S"),
+            usr("第一轮问题"),
+            asst(Some("第一轮回答"), vec![]),
+            usr("第二轮问题"),
+        ];
+        let mut msg_ids = vec![None, Some(id1), Some(id2), Some(id3)];
+        // trimmed = system + 保留尾部（第二轮问题）；dropped = 前 2 条 body
+        let trimmed = vec![sys("S"), usr("第二轮问题")];
+
+        let sink = state
+            .runs
+            .ensure_active("run-test-hardtrim", &sid)
+            .expect("注册 run");
+        apply_hard_trim(&state, &sid, trimmed, 2, &sink, &mut messages, &mut msg_ids);
+
+        // 对齐不变量：messages 与 msg_ids 等长（旧实现此处 debug_assert panic）
+        assert_eq!(
+            messages.len(),
+            msg_ids.len(),
+            "messages 与 msg_ids 必须等长"
+        );
+        // 检查点消息在 system 之后（index 1），内容带定界标签
+        assert_eq!(messages[1].role, "user");
+        assert!(
+            messages[1]
+                .content
+                .as_deref()
+                .unwrap_or("")
+                .contains("<compacted-summary>"),
+            "index 1 应为检查点消息: {:?}",
+            messages[1].content
+        );
+        // 尾部保留消息的 id 仍指向原 DB 行（不错位）
+        assert_eq!(msg_ids[2], Some(id3), "尾部 id 不应错位: {msg_ids:?}");
+        // DB：被裁行已标记 superseded，可见行 = 检查点 + 保留尾部
+        let visible = db.load_history(&sid).unwrap();
+        assert_eq!(
+            visible.len(),
+            2,
+            "可见行应为检查点 + 保留尾部: {}",
+            visible.len()
+        );
+        assert_eq!(visible[0].role, "summary");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 运行中补入的消息：注入后 messages / msg_ids **仍严格等长**（项目核心不变量），
+    /// 内容过 `augment_user_content` 增强、`kind='input'` 落库、内存输入队列被排空。
+    ///
+    /// 这是「立即插入」功能的正确性核心：注入点在轮边界，位置与 id 表必须保持对齐，
+    /// 否则后续压缩会把错误的 DB 行标记为 superseded（release 下静默错位）。
+    #[tokio::test]
+    async fn 补入消息注入后消息与id表仍等长() {
+        let (state, dir) = crate::test_support::state("agent-inject");
+        let db = state.db.clone();
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let sid = session.id.clone();
+        let run = db.create_run(&sid, "原始任务", None, None).unwrap();
+        let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+        // 模拟「执行到一半」的上下文：system + 一条 assistant(tool_calls) + 其 tool 结果
+        let mut messages = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some("S".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                images: Vec::new(),
+            },
+            asst(None, vec![("call_1", "run_command")]),
+            tool_resp("call_1"),
+        ];
+        // 与 messages 等长：system / assistant / tool 各有真实 DB 行 id
+        let a_id = db
+            .insert_message(&sid, crate::db::NewMessage::assistant_calls(None, "[]"))
+            .unwrap()
+            .id;
+        let t_id = db
+            .insert_message(
+                &sid,
+                crate::db::NewMessage::tool_result("call_1", "run_command", "{}", "ok"),
+            )
+            .unwrap()
+            .id;
+        let mut msg_ids: Vec<Option<i64>> = vec![None, Some(a_id), Some(t_id)];
+
+        // 任务执行中途用户插入一条（含 @文件 引用，验证增强路径）
+        std::fs::write(dir.join("note.txt"), "文件内容XYZ").unwrap();
+        state
+            .runs
+            .request_input(&run.id, &sid, "请改成正则 @note.txt", None, None)
+            .unwrap()
+            .expect("活跃 run 应接受输入");
+
+        let ok = inject_pending_inputs(
+            &state,
+            &sid,
+            &dir.to_string_lossy(),
+            &sink,
+            &mut messages,
+            &mut msg_ids,
+        );
+        assert!(ok, "注入应成功");
+        // 核心不变量
+        assert_eq!(
+            messages.len(),
+            msg_ids.len(),
+            "messages 与 msg_ids 必须等长"
+        );
+        assert_eq!(messages.len(), 4, "应追加一条 user 消息");
+        assert_eq!(messages[3].role, "user");
+        // 增强生效：@文件 内容被注入发给模型的那份
+        let sent = messages[3].content.as_deref().unwrap();
+        assert!(
+            sent.contains("文件内容XYZ"),
+            "发给模型的内容应含 @引用文件正文: {sent}"
+        );
+        assert!(sent.contains("请改成正则"), "应保留用户原文: {sent}");
+        // 落库的是原文 + kind='input'；id 表指向该行
+        let hist = db.load_history(&sid).unwrap();
+        let inserted = hist
+            .iter()
+            .find(|m| m.kind.as_deref() == Some(INPUT_MESSAGE_KIND))
+            .expect("应落库 kind=input");
+        assert_eq!(
+            inserted.content.as_deref(),
+            Some("请改成正则 @note.txt"),
+            "DB 应存原文"
+        );
+        assert_eq!(msg_ids[3], Some(inserted.id), "id 表应指向该行");
+        // 工具调用配对未被破坏（补入消息插在 tool 结果**之后**，不在中间）
+        assert_paired(&messages);
+        // 输入队列已排空（不重复注入）
+        assert!(sink.take_inputs().is_empty(), "排空后队列应为空");
+        // input ↔ message 关联已回填
+        let inputs = db.list_run_inputs(&run.id).unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].message_id, Some(inserted.id));
+
+        state.runs.finish(&run.id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 补入消息必须插在**工具调用轮结束之后**：若插进 assistant(tool_calls) 与 tool 结果之间，
+    /// 上游会以 400「tool calls and tool results do not match」拒收。
+    /// 这里直接验证「工具轮中途注入」的场景：注入发生在循环顶（工具结果之后），配对完好。
+    #[tokio::test]
+    async fn 补入消息不插在工具调用与结果之间() {
+        let (state, dir) = crate::test_support::state("agent-inject-pair");
+        let db = state.db.clone();
+        let session = db.create_session(&dir.to_string_lossy()).unwrap();
+        let sid = session.id.clone();
+        let run = db.create_run(&sid, "任务", None, None).unwrap();
+        let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+        // 多工具一轮：assistant 声明 2 个调用，结果按序回填
+        let mut messages = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some("S".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                images: Vec::new(),
+            },
+            asst(None, vec![("c1", "read_file"), ("c2", "list_dir")]),
+            tool_resp("c1"),
+            tool_resp("c2"),
+        ];
+        let mut msg_ids: Vec<Option<i64>> = vec![None, Some(1), Some(2), Some(3)];
+
+        state
+            .runs
+            .request_input(&run.id, &sid, "插一句纠偏", None, None)
+            .unwrap();
+        assert!(inject_pending_inputs(
+            &state,
+            &sid,
+            &dir.to_string_lossy(),
+            &sink,
+            &mut messages,
+            &mut msg_ids
+        ));
+        // 注入位置 = 末尾（两个 tool 结果之后），配对完整
+        assert_eq!(messages.last().unwrap().role, "user");
+        assert_eq!(messages.len(), msg_ids.len());
+        assert_paired(&messages);
+        // 每个 tool 消息之前都有声明它的 assistant
+        let tool_positions: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == "tool")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(tool_positions, vec![2, 3], "工具结果位置不应被插入消息挤动");
+
+        state.runs.finish(&run.id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
