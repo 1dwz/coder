@@ -27,5 +27,11 @@
   - `max_turns=25` 的 goal 实测自主续跑到 `turns_used=23~24` 且状态保持 `active`，
     明确越过默认上限 20 → 证明续跑由宿主发起且预算可控上限可放宽。
   - `max_turns=0` 实测 `turns_used=19` 仍 `active`，无 `budget_exhausted` → 0 即真不限制。
-  - `cargo test -p app --bins goal::` 覆盖 8 条不变量（含 `不限预算可无限续跑`）。
-- 验证 goal 时务必在结束时 `clear` 探针 goal：`max_turns=0` 的 goal 会无限续跑，持续消耗上游额度。
+  - `cargo test -p app --bins goal` 覆盖 15 条不变量（`goal::tests` 10 条 + `agent::tests` 5 条），
+    含 `不限预算可无限续跑` / `预算耗尽转入暂停并写交接说明` / `blocked需同一原因连续三轮` /
+    `peek预读不改状态_commit才消耗预算` / `goal已有活跃run时让位且不消耗预算`。
+- **续跑只在 run 创建成功后才扣预算**：`peek_continue_prompt`（预读，不改状态）+ `commit_continuation_turn`
+  （扣预算）分两步；不要合并——创建失败（活跃位被占/队列有任务）而仍扣预算，会让目标莫名少一轮。
+- blocked 判定是**同一原因连续三轮**（`BLOCKED_STREAK_REQUIRED=3`），原因文本变化即重新计数。
+- 验证 goal 时务必在结束时 `clear` 或 `pause` 探针 goal：`max_turns=0` 的 goal 会无限续跑，
+  持续消耗上游额度（已在 2026-09-18 实测中观察到）。

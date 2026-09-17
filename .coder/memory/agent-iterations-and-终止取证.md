@@ -29,24 +29,29 @@
 - 用户发「继续」= 新建一个 run = 计数器归零。
 - 因此「发继续只维持一轮又结束」**不是**计数器没重置，而是那次 run 被 panic 秒杀。
 
-## 上限语义（三态，改动前必读）
+## 上限语义（**默认不限制**，改动前必读）
 
 设置项 `max_iterations`（`settings` 表，字符串存储）：
 
-- **未设置 / 非法** → `DEFAULT_MAX_ITERATIONS` = 200（有限上限）
-- **显式 0** → `None` → **不限制**（循环不设硬上限）
-- **显式 N** → 上限 N
+- **未设置 / 非法** → `None` → **不限制**（默认；一次对话的轮数不被隐藏常量截断）
+- **显式 0** → `None` → **不限制**（与未设置等价）
+- **显式 N**（N>0） → `Some(N)` → 上限 N
+
+> 2026-09-18 改动：默认值从「200 轮上限」改为「不限制」。旧版「填 0 想无限」需要显式填 0，
+> 现在不填就是不限制。填 N 仍可得到一个硬上限。
 
 关键实现点：
 
 - 读取入口是 `settings/mod.rs::max_iterations_opt` → `Option<usize>`（`None` = 不限制）。
   **不要再退回 `usize` 返回值**——那会把「不限制」和「上限值」混成同一个域。
-- 设置页回显用 `settings/mod.rs::max_iterations_raw`（显式 0 就回显 0，便于前端显示「不限制」）。
-  循环侧用 `max_iterations_opt`（0 投影为 `None`）。两者共用同一份解析，口径不得分叉。
+- `DEFAULT_MAX_ITERATIONS` 常量**已删除**（不再有任何读取点）。
+- 设置页回显用 `settings/mod.rs::max_iterations_raw`：**不限制一律回 0**，显式 N 回 N。
+  循环侧用 `max_iterations_opt`（不限制投影为 `None`）。两者共用同一份解析，口径不得分叉。
 - 路由 `PUT /api/settings` 的 `max_iterations` 字段类型是 `Option<Option<usize>>` +
-  `deserialize_with = "double_option"`：**字段缺失**=不动、**显式 null**=删除该设置（恢复默认 200）。
-  这解决「清空输入框无法回到未设置」的问题。
-- 前端 `App.jsx` 必须区分空串与 0：`Number('') || 0` 会把「清空」变成「不限制」，与文案相反。
+  `deserialize_with = "double_option"`：**字段缺失**=不动、**显式 null**=删除该设置（= 不限制）。
+- 前端 `App.jsx` 文案：留空/填 0 都是**不限制**（两者现已等价），填 N = 上限 N。
+- `agent/mod.rs` 循环：`max_iterations` 为 `None` 时不设硬上限，只能靠取消/正常收尾/错误路径退出；
+  `iteration_limit_message` 仅在用户显式设过 N 时才会被触发。
 
 ## 错误路径的收尾义务（「没有终止原因」的根因）
 
