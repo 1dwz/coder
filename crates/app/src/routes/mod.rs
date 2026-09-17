@@ -39,7 +39,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/sessions/:id/messages", get(list_messages))
         .route("/api/sessions/:id/tokens", get(session_tokens))
         .route("/api/sessions/:id/active-run", get(runs::session_active_run))
-        .route("/api/sessions/:id/goal", post(goal_command))
+        .route("/api/sessions/:id/goal", get(goal_status).post(goal_command))
         .route("/api/chat", post(chat))
         .route("/api/runs/:id/events", get(runs::run_events))
         .route("/api/runs/:id/status", get(runs::run_status))
@@ -387,8 +387,32 @@ async fn session_tokens(
 #[derive(Deserialize)]
 struct GoalReq {
     command: String,
+    /// 可选轮次预算（仅 `set` / 新建时生效；缺省用 `goal::DEFAULT_MAX_TURNS`）。
+    #[serde(default)]
+    max_turns: Option<usize>,
 }
 
+/// 读取某会话的持久目标快照（`GET /api/sessions/:id/goal`）。
+/// 前端切换会话时据此渲染目标状态条，无需依赖 SSE 重放。
+async fn goal_status(
+    State(state): State<SharedState>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    if state.db.get_session(&session_id).ok().flatten().is_none() {
+        return session_not_found();
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "goal": crate::goal::snapshot(&state.db, &session_id),
+    }))
+    .into_response()
+}
+
+/// 持久目标（Goal）控制入口：`/goal` 家族斜杠命令的服务端实现。
+///
+/// 语义对齐 Qwen Code：`status`/`pause`/`clear` **不调模型**，`set`/`edit`/`resume`
+/// 会在状态落库后**立即发起一次真实 run**。每次状态变化都广播 `goal_state` 事件，
+/// 使前端状态条与库内状态同步。
 async fn goal_command(
     State(state): State<SharedState>,
     AxumPath(session_id): AxumPath<String>,
@@ -400,49 +424,160 @@ async fn goal_command(
     let command = req.command.trim();
     let current = crate::goal::load(&state.db, &session_id);
     let lower = command.to_ascii_lowercase();
-    if lower == "status" || lower == "help" || command.is_empty() {
-        return Json(serde_json::json!({"ok":true,"goal":current,"action":"status"})).into_response();
+    // 无参数 / status / help：只报告已存状态，不调模型
+    if lower.is_empty() || lower == "status" || lower == "help" {
+        return goal_response(&state, &session_id, "status").await;
     }
     if lower == "clear" {
         return match crate::goal::clear(&state.db, &session_id) {
-            Ok(()) => Json(serde_json::json!({"ok":true,"goal":null,"action":"clear"})).into_response(),
+            Ok(()) => goal_response(&state, &session_id, "clear").await,
             Err(e) => server_err(e),
         };
     }
     if lower == "pause" {
-        if let Some(mut goal) = current {
+        let Some(mut goal) = current else {
+            return bad_request("当前没有 goal");
+        };
+        if matches!(goal.status, crate::goal::Status::Active) {
             goal.status = crate::goal::Status::Paused;
-            return match crate::goal::save(&state.db, &session_id, &goal) {
-                Ok(()) => Json(serde_json::json!({"ok":true,"goal":goal,"action":"pause"})).into_response(),
-                Err(e) => server_err(e),
-            };
+            if let Err(e) = crate::goal::save(&state.db, &session_id, &goal) {
+                return server_err(e);
+            }
         }
-        return bad_request("当前没有 goal");
+        return goal_response(&state, &session_id, "pause").await;
     }
+    // resume：恢复后立即开工（先推进一轮预算再发起 run）
     if lower == "resume" || lower == "goal-resume" {
-        let Some(mut goal) = current else { return bad_request("当前没有 goal"); };
-        if matches!(goal.status, crate::goal::Status::Complete) { return Json(serde_json::json!({"ok":true,"goal":goal,"action":"resume"})).into_response(); }
+        let Some(mut goal) = current else {
+            return bad_request("当前没有 goal");
+        };
+        if goal.status.is_terminal() {
+            // 终态不可恢复（与 Qwen 一致）；clear 后重建
+            return (StatusCode::CONFLICT, Json(serde_json::json!({
+                "ok": false, "goal": goal, "action": "resume",
+                "error": format!("goal 已处于 {} 终态，无法恢复；请 /goal clear 后重建", goal.status.as_str())
+            }))).into_response();
+        }
+        // 从「预算耗尽」恢复：重置预算窗口（与 Qwen「resume 前移已花完的窗口」一致）
         goal.status = crate::goal::Status::Active;
         goal.blocked_streak = 0;
-        // 恢复状态落库失败必须上报：旧写法 `let _ =` 静默吞掉失败，用户以为已恢复，
-        // 实际 goal 状态仍停在 paused，下轮 continue_prompt 会再次暂停。
+        goal.last_reason.clear();
+        goal.handoff = None;
+        // 恢复的语义是「再给我一轮预算」：把 used 回退到上限-1，下一次 continue_prompt 吃到最后一轮
+        if goal.budget_exhausted() {
+            goal.turns_used = goal.max_turns.saturating_sub(1);
+        }
         if let Err(e) = crate::goal::save(&state.db, &session_id, &goal) {
             return server_err(e);
         }
-        let Some(prompt) = crate::goal::continue_prompt(&state.db, &session_id) else { return Json(serde_json::json!({"ok":true,"goal":crate::goal::load(&state.db,&session_id),"action":"resume"})).into_response(); };
-        match state.runs.create_with_mode(&session_id, &prompt, None, None) {
-            Ok(run) => { agent::spawn_run(state.clone(), run.id.clone(), true); Json(serde_json::json!({"ok":true,"goal":crate::goal::load(&state.db,&session_id),"run":run,"action":"resume"})).into_response() }
-            Err(e) => (StatusCode::CONFLICT, Json(serde_json::json!({"error":e.to_string()}))).into_response(),
+        // 立即发起一次续跑
+        return match start_goal_run(&state, &session_id, "resume").await {
+            Ok(resp) => resp,
+            Err(resp) => resp,
+        };
+    }
+    // edit：修订未完成 goal 的目标文本（随后立即开工）
+    let (verb, rest) = match command.split_once(char::is_whitespace) {
+        Some((v, r)) => (v.to_ascii_lowercase(), r.trim()),
+        None => (lower.clone(), ""),
+    };
+    if verb == "edit" {
+        if rest.is_empty() {
+            return bad_request("用法：/goal edit <新的目标描述>");
         }
-    } else {
-        let created = crate::goal::create(&state.db, &session_id, command, 100);
-        if created.get("ok") != Some(&serde_json::Value::Bool(true)) { return (StatusCode::CONFLICT, Json(created)).into_response(); }
-        let Some(goal) = crate::goal::load(&state.db, &session_id) else { return server_err(anyhow::anyhow!("goal 保存后无法读取")); };
-        let prompt = crate::goal::initial_prompt(&goal);
-        match state.runs.create_with_mode(&session_id, &prompt, None, None) {
-            Ok(run) => { agent::spawn_run(state.clone(), run.id.clone(), true); Json(serde_json::json!({"ok":true,"goal":goal,"run":run,"action":"create"})).into_response() }
-            Err(e) => (StatusCode::CONFLICT, Json(serde_json::json!({"error":e.to_string()}))).into_response(),
+        let edited = crate::goal::edit(&state.db, &session_id, rest);
+        if edited.get("ok") != Some(&serde_json::Value::Bool(true)) {
+            return (StatusCode::CONFLICT, Json(edited)).into_response();
         }
+        return match start_goal_run(&state, &session_id, "edit").await {
+            Ok(resp) => resp,
+            Err(resp) => resp,
+        };
+    }
+    // set <obj> / 直接给目标文本：创建或替换 goal 并立即开工
+    let objective = if verb == "set" { rest } else { command };
+    if objective.is_empty() {
+        return bad_request("目标描述不能为空");
+    }
+    // 已有未完成 goal 时，`set` 语义为**替换**（先清后建），与 Qwen 的 set 一致。
+    if current.is_some() {
+        if let Err(e) = crate::goal::clear(&state.db, &session_id) {
+            return server_err(e);
+        }
+    }
+    let created = crate::goal::create(&state.db, &session_id, objective, req.max_turns);
+    if created.get("ok") != Some(&serde_json::Value::Bool(true)) {
+        return (StatusCode::CONFLICT, Json(created)).into_response();
+    }
+    match start_goal_run(&state, &session_id, "create").await {
+        Ok(resp) => resp,
+        Err(resp) => resp,
+    }
+}
+
+/// 状态变化后广播 goal 快照并回响应（不调模型）。
+async fn goal_response(state: &SharedState, session_id: &str, action: &str) -> Response {
+    agent::emit_goal_state(state, session_id);
+    Json(serde_json::json!({
+        "ok": true,
+        "goal": crate::goal::snapshot(&state.db, session_id),
+        "action": action,
+    }))
+    .into_response()
+}
+
+/// 按 goal 语义发起一次真实 run（首轮或续跑），并广播最新 goal 快照。
+///
+/// 首轮用 `initial_prompt`（不计预算），续跑用 `continue_prompt`（原子推进预算）。
+/// 二者都由本模块统一决定，避免调用点各写一套而漏扣预算。
+async fn start_goal_run(
+    state: &SharedState,
+    session_id: &str,
+    action: &str,
+) -> Result<Response, Response> {
+    // 续跑优先（active 时 `continue_prompt` 会推进预算）；无 active 则是首轮
+    let (prompt, is_continuation) = match crate::goal::continue_prompt(&state.db, session_id) {
+        Some(p) => (p, true),
+        None => {
+            let Some(goal) = crate::goal::load(&state.db, session_id) else {
+                return Err(bad_request("当前没有 goal"));
+            };
+            if goal.status.is_terminal() {
+                return Err((StatusCode::CONFLICT, Json(serde_json::json!({
+                    "ok": false, "goal": crate::goal::snapshot(&state.db, session_id), "action": action,
+                    "error": format!("goal 已处于 {} 终态", goal.status.as_str())
+                }))).into_response());
+            }
+            // 预算耗尽 / 非 active：不发起 run，如实回报状态（让用户 resume）
+            if goal.status != crate::goal::Status::Active {
+                agent::emit_goal_state(state, session_id);
+                return Ok(Json(serde_json::json!({
+                    "ok": true, "goal": crate::goal::snapshot(&state.db, session_id), "action": action,
+                })).into_response());
+            }
+            (crate::goal::initial_prompt(&goal), false)
+        }
+    };
+    tracing::info!(session = %session_id, continuation = is_continuation, "goal 发起任务");
+    match state.runs.create_with_mode(session_id, &prompt, None, None) {
+        Ok(run) => {
+            let run_id = run.id.clone();
+            agent::spawn_run(state.clone(), run_id, true);
+            agent::emit_goal_state(state, session_id);
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "goal": crate::goal::snapshot(&state.db, session_id),
+                "run": run,
+                "action": action,
+            }))
+            .into_response())
+        }
+        Err(e) => Err((StatusCode::CONFLICT, Json(serde_json::json!({
+            "error": e.to_string(),
+            "goal": crate::goal::snapshot(&state.db, session_id),
+            "action": action,
+        })))
+            .into_response()),
     }
 }
 

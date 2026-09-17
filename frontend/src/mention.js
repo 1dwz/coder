@@ -10,7 +10,7 @@ import { fuzzyMatch } from './fuzzy.js'
 
 /// Goal 是宿主命令，不是技能；与技能一起进入 / 补全，但执行路径独立。
 const GOAL_ITEMS = [
-  { key: 'goal', title: '/goal ', sub: '设置或管理持久目标：/goal <目标>、status、resume、pause、clear', kind: 'Goal', score: 1000, hl: [] },
+  { key: 'goal', title: '/goal ', sub: '设置或管理持久目标：/goal <目标>、set、edit、status、resume、pause、clear', kind: 'Goal', score: 1000, hl: [] },
   { key: 'goal-resume', title: '/goal-resume ', sub: '恢复暂停或阻塞的 Goal', kind: 'Goal', score: 999, hl: [] },
 ]
 

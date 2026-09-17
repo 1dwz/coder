@@ -406,7 +406,26 @@ async fn finalize_run(
     state.runs.finish(run_id);
     // 任务终态后：若该会话队列还有待执行任务，自动提交下一个（FIFO）。
     promote_queued_run(state, session_id, allow_subagents);
+    // 持久目标（Goal）自主续跑：**必须在队列推进之后**（用户排队任务优先于自主续跑，
+    // 否则 goal 会饿死用户提交的任务）。子代理会话不参与 goal 续跑（allow_subagents=false）。
+    if allow_subagents && crate::goal::schedule_continuation(state, session_id).is_some() {
+        // 续跑任务已发起：广播最新的 goal 进度（已用轮次 +1）
+        emit_goal_state(state, session_id);
+    }
     text
+}
+
+/// 向订阅该会话的前端广播 goal 状态快照（无活跃订阅者时静默跳过）。
+///
+/// 集中的广播入口：所有 goal 状态变化（创建 / 续跑 / 暂停 / 完成 / 阻塞）都走这里，
+/// 避免各处手写 `ChatEvent::GoalState` 而遗漏字段。
+pub fn emit_goal_state(state: &SharedState, session_id: &str) {
+    if let Some(sink) = state.runs.sink_for_session(session_id) {
+        sink.emit(&ChatEvent::GoalState {
+            session_id: session_id.to_string(),
+            goal: crate::goal::snapshot(&state.db, session_id),
+        });
+    }
 }
 
 /// 供 mock 回复列出的可用工具名单：与真实下发**同源**地汇总全部工具

@@ -68,8 +68,14 @@ export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd ||
 export const getAgents = (sessionId) =>
   api(`/api/agents?session_id=${encodeURIComponent(sessionId || '')}`)
 export const getSessionTokens = (id) => api(`/api/sessions/${id}/tokens`)
-export const goalCommand = (sessionId, command) =>
-  api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`, { method: 'POST', body: JSON.stringify({ command }) })
+export const goalCommand = (sessionId, command, maxTurns) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`, {
+    method: 'POST',
+    body: JSON.stringify(maxTurns == null ? { command } : { command, max_turns: maxTurns }),
+  })
+// 读取会话的持久目标快照（切换会话时渲染目标状态条）；返回 { ok, goal|null }
+export const getGoal = (sessionId) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`)
 // 大剪贴板文本落盘：把超长粘贴内容写入 <cwd>/.coder/tmp/paste<ts>.txt，返回 {path, abs_path, bytes}
 export const savePaste = (sessionId, content) =>
   api('/api/paste', { method: 'POST', body: JSON.stringify({ session_id: sessionId, content }) })
