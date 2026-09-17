@@ -97,6 +97,10 @@ impl ToolSchemaCache {
 /// - **按能力不下发**：工具在其视野里根本不存在，它自然改用其它手段，一次不错。
 ///
 /// 运行期仍有 [`crate::tools::computer`] 的第二道保险（见其模块文档）。
+///
+/// 上下文段的注入判据与此处**必须同为 `vision`**（见
+/// `crate::agent::build_system_prompt`），且 `COMPUTER_CONTROL_SECTION` 正文会
+/// 如实声明「仅在支持图片输入的模型下可用」——三处同一口径，任一改动都要同步。
 pub fn append_conditional_defs(
     defs: &mut Vec<common::ToolDef>,
     skills: &[String],

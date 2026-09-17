@@ -797,6 +797,58 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 电脑控制段必须**同时**讲清两件事，否则模型会在真实场景里空转：
+    /// ① 启用条件（仅支持图片输入的模型可用）——与实际门控（`vision`）同口径；
+    /// ② `computer_focus` 的前台锁定绕过方式——`SetForegroundWindow` 返回 0 时
+    ///    如实报错且重试必然失败，正文必须给出可执行的替代动作，否则模型会反复重试。
+    ///
+    /// 段只在 `vision=true` 时注入；`vision=false` 时整段缺席（非图像模型不该看到
+    /// 一套它拿不到的工具的使用说明）。
+    #[tokio::test]
+    async fn 电脑控制段含启用条件与前台锁定绕过() {
+        let (state, dir) = crate::test_support::state("agent-computer-section");
+        let cwd = dir.to_string_lossy().to_string();
+
+        let (_, ctx_vision) = build_system_prompt(&cwd, &state, true, true).await;
+        assert!(
+            ctx_vision.contains("## 电脑控制"),
+            "图像模型应注入电脑控制段"
+        );
+        // ① 启用条件：必须说明「仅支持图片输入时可用」
+        assert!(
+            ctx_vision.contains("支持图片输入"),
+            "段内必须声明启用条件（仅图像模型可用）: {ctx_vision}"
+        );
+        // ② 前台锁定的真实报错文案与绕过方式
+        assert!(
+            ctx_vision.contains("Windows 前台锁定"),
+            "段内必须写明 focus 可能被前台锁定拒绝"
+        );
+        assert!(
+            ctx_vision.contains("不是前台进程"),
+            "应引用真实错误文案，便于模型认得这个错误"
+        );
+        // 绕过方式必须是可执行的：直接点击 / 先点可见区域
+        assert!(
+            ctx_vision.contains("computer_click"),
+            "应给出可执行的绕过动作（computer_click）"
+        );
+        // 告知「这是系统限制、重试无效」，避免模型陷入反复重试
+        assert!(
+            ctx_vision.contains("不是工具坏了"),
+            "应说明这是系统限制而非工具故障"
+        );
+
+        // 非图像模型：整段缺席（连启用条件也不该出现）
+        let (_, ctx_novision) = build_system_prompt(&cwd, &state, true, false).await;
+        assert!(
+            !ctx_novision.contains("## 电脑控制"),
+            "非图像模型不得注入电脑控制段: {ctx_novision}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 上下文段注入判据为**结构化标记** `kind='context'`，不是正文前缀嗅探。
     ///
     /// 旧实现用 `content.starts_with("⟦ctx⟧")` 判断是否已注入：用户粘贴同样前缀的文本

@@ -2199,7 +2199,8 @@ pub async fn build_system_prompt(
     }
 
     // 电脑控制段（**仅图像模型**）：与「工具是否下发」同一判据（`vision`）。
-    // `vision=false` 时整段缺席 → 非图像模型的 system/context 逐字节与旧版一致。
+    // `vision=false` 时整段缺席 → 非图像模型的 system/context 逐字节与旧版一致，
+    // 且模型不会被告知一套它根本拿不到的工具。
     if vision {
         builder.push_context_section_priority(
             "电脑控制",
@@ -2213,20 +2214,30 @@ pub async fn build_system_prompt(
 
 /// 「电脑控制」上下文段正文（仅当当前模型支持图片输入时注入）。
 ///
+/// **启用条件**（务必与代码保持一致）：这 11 个工具只在当前模型
+/// `vision=true`（支持图片输入）时才存在——装配期由
+/// `tool_catalog::append_conditional_defs` 的 `vision` 参数决定是否下发，
+/// 运行期 `tools/computer.rs::screenshot` 还有第二道保险。本段与工具下发**同一判据**，
+/// 不会出现「讲了怎么用、工具列表里却没有」。
+///
 /// 编写纪律（同其它段）：一条一行为、可判定；每条都对应代码里的真实机制——
 /// 坐标是 `computer.rs` DPI 感知后的物理像素；截图超过 `MAX_SCREENSHOT_WIDTH`（1600）
-/// 会等比缩小，所以必须靠 `region` 与 `scale` 换算回屏幕坐标；窗口枚举已排除本进程。
+/// 会等比缩小，所以必须靠 `region` 与 `scale` 换算回屏幕坐标；窗口枚举已排除本进程；
+/// 前台锁定来自 `computer.rs::focus_window` 里 `SetForegroundWindow` 返回 0 的真实失败分支。
 ///
 /// 基调是**制止盲目点击**：「先截图 → 再点击 → 再截图核对」这个闭环是整套工具能用的
 /// 前提；不写清楚的话模型会凭文本想象坐标直接点，命中率接近 0 且很难自我发现。
-const COMPUTER_CONTROL_SECTION: &str = r#"可用工具：computer_screenshot / computer_screens / computer_windows / computer_focus / computer_click / computer_move / computer_drag / computer_scroll / computer_keys / computer_type / computer_clipboard。
+const COMPUTER_CONTROL_SECTION: &str = r#"**启用条件**：这套工具只在当前模型支持图片输入（vision）时可用；不支持图片输入的模型看不到这些工具，请改用命令行/文件工具。
+
+可用工具：computer_screenshot / computer_screens / computer_windows / computer_focus / computer_click / computer_move / computer_drag / computer_scroll / computer_keys / computer_type / computer_clipboard。
 
 使用纪律：
 - **先看再动**：任何鼠标/键盘操作之前先 computer_screenshot 看清界面，不要凭猜测的坐标点击。
 - **做完核对**：点击/输入后再截一次图确认界面已按预期变化，再继续下一步。
 - **坐标口径**：所有坐标都是屏幕绝对物理像素（DPI 感知后）。把看图坐标换算回屏幕坐标：x = region[0] + px / scale，y = region[1] + py / scale（region 与 scale 由 computer_screenshot 返回）。
 - 多显示器时先 computer_screens 确定该截哪块屏（monitor 索引 0 起）。
-- 要找/切窗口时先 computer_windows 拿句柄与位置，再用 computer_focus 聚焦，避免点到被遮挡的窗口；最小化窗口需先聚焦还原。
+- 要找/切窗口时先 computer_windows 拿句柄与位置，再用 computer_focus 聚焦，避免点到被遮挡的窗口；最小化窗口会被自动还原，无需手工处理。
+- **computer_focus 可能被 Windows 前台锁定拒绝**（报「Windows 前台锁定：本进程当前不是前台进程」）：这是系统限制，不是工具坏了，重试同样会失败。绕过方式按序尝试：① 直接对该窗口内的目标元素 computer_click（点击本身会让它成为前台目标，多数场景无需先聚焦）；② 若窗口被遮挡，先 computer_click 点击其可见区域（如标题栏）使其获得焦点，再执行后续输入；③ 最小化窗口先 computer_focus 还原。不要因为 focus 失败就判定窗口不可操作。
 - 截图越大越贵：整屏会被等比缩到 1600 像素宽以内，看细节请用 region 只抓局部。
 - 长文本不要用 computer_type 逐字输入（上限 2000 字符）：把内容写入文件更合适。
 - 能用命令行/文件工具完成的事不要走图形界面；GUI 自动化只适用于「只有图形界面」的场景。
