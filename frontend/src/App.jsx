@@ -22,8 +22,8 @@ import { fileToImage, pickImageFiles } from './images.js'
 import { fuzzyMatch, Fuzzy } from './fuzzy.jsx'
 import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } from './mention.js'
 import {
-  IcoFolder, IcoEdit, IcoChevron, IcoChevronRight, IcoPlus, IcoTrash, IcoPin, IcoSidebar,
-  IcoUp,
+  IcoFolder, IcoEdit, IcoChevron, IcoChevronRight, IcoPlus, IcoSearch, IcoTrash, IcoPin,
+  IcoSidebar, IcoUp,
 } from './icons.jsx'
 import { Markdown, MarkdownBody } from './markdown.jsx'
 import { backfillToolArgs } from './toolCards.jsx'

@@ -7,12 +7,12 @@
 // 组件契约：`ToolRow` 只接收 `msg`（已由 `decorateMessages` 补好派生字段）；
 // 它内部按 `TOOL_META` 分派到具体卡片，新增内置工具时**只需在此处加一行元数据**。
 
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { parseChangeSets, summarize, diffLines, compactDiff } from './toolDiff.js'
-import { parseJson } from './format.js'
+import { parseJson, fmtDuration } from './format.js'
 import { CodeBlock } from './markdown.jsx'
 import {
-  IcoTerminal, IcoFile, IcoEdit, IcoFolder, IcoWrench, IcoClock,
+  IcoTerminal, IcoFile, IcoEdit, IcoFolder, IcoWrench, IcoClock, IcoChevron,
 } from './icons.jsx'
 const TOOL_ICONS = { terminal: IcoTerminal, file: IcoFile, pencil: IcoEdit, folder: IcoFolder, tool: IcoWrench, clock: IcoClock }
 const TOOL_META = {
