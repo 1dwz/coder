@@ -1,0 +1,881 @@
+//! `llm` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被测试淹没）。
+
+use super::*;
+
+/// 脱敏：错误正文片段中的 Authorization / API key / token 键值对必须被替换，
+/// 非敏感内容保持原样。片段会落库并注入后续每轮 LLM 请求，不得带密钥入库。
+#[test]
+fn 错误片段脱敏凭据() {
+    let out = redact_secrets("Unauthorized. Authorization: Bearer sk-abc123DEF456\nPlease retry");
+    assert!(!out.contains("sk-abc123DEF456"), "Bearer 值必须被脱敏: {out}");
+    assert!(out.contains("[REDACTED]"), "应替换为占位符: {out}");
+    assert!(out.contains("Please retry"), "非敏感正文保持原样: {out}");
+
+    let out2 = redact_secrets("bad key sk-live-9z8y7x and normal words");
+    assert!(!out2.contains("9z8y7x"), "sk- 前缀密钥必须被脱敏: {out2}");
+
+    let out3 = redact_secrets(r#"{"token": "ghp_16charsXXXXXXXX", "ok":1}"#);
+    assert!(!out3.contains("ghp_16charsXXXXXXXX"), "token 键值对必须被脱敏: {out3}");
+    // 未命中敏感模式的普通文本原样保留
+    let plain = "普通错误正文，无凭据";
+    assert_eq!(redact_secrets(plain), plain);
+}
+
+/// 折叠一组流事件，返回累积消息（测试辅助）。
+fn fold_events(events: Vec<StreamEvent>) -> (ChatMessage, Option<TokenUsage>, Option<String>) {
+    let mut message = ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    };
+    let mut usage = None;
+    let mut finish_reason = None;
+    for ev in events {
+        fold_stream_into(&mut message, &mut usage, &mut finish_reason, &ev);
+    }
+    (message, usage, finish_reason)
+}
+
+#[test]
+fn 折叠还原完整消息与用量() {
+    let events = vec![
+        StreamEvent::Delta {
+            text: "让我".into(),
+        },
+        StreamEvent::Reasoning {
+            text: "思考中".into(),
+        },
+        StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call_1".into()),
+            name: Some("read_file".into()),
+            arguments_delta: r#"{"path":""#.into(),
+        },
+        StreamEvent::ToolCallDelta {
+            index: 0,
+            id: None,
+            name: None,
+            arguments_delta: r#"a.rs"}"#.into(),
+        },
+        StreamEvent::FinishReason {
+            reason: "tool_calls".into(),
+        },
+        StreamEvent::Usage(TokenUsage {
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 120,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: None,
+        }),
+        StreamEvent::Done,
+    ];
+    let (msg, usage, finish_reason) = fold_events(events);
+    // reasoning 不进正文
+    assert_eq!(msg.content.as_deref(), Some("让我"));
+    let calls = msg.tool_calls.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "call_1");
+    assert_eq!(calls[0].function.name, "read_file");
+    assert_eq!(calls[0].function.arguments, r#"{"path":"a.rs"}"#);
+    assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(usage.unwrap().total_tokens, 120);
+}
+
+/// 回归：后续分片里 id/name 为空串（网关常见）时，不得覆盖首片还原的真实值。
+#[test]
+fn 空字符串分片不覆盖已累积的工具名与id() {
+    let events = vec![
+        StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call_abc".into()),
+            name: Some("list_dir".into()),
+            arguments_delta: r#"{"#.into(),
+        },
+        StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("".into()),
+            name: Some("".into()),
+            arguments_delta: r#""path": ""}"#.into(),
+        },
+        StreamEvent::FinishReason {
+            reason: "tool_calls".into(),
+        },
+        StreamEvent::Done,
+    ];
+    let (msg, _usage, finish_reason) = fold_events(events);
+    let calls = msg.tool_calls.unwrap();
+    assert_eq!(calls[0].id, "call_abc");
+    assert_eq!(calls[0].function.name, "list_dir");
+    assert_eq!(calls[0].function.arguments, r#"{"path": ""}"#);
+    assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+}
+
+#[test]
+fn 流式chunk解析_content与reasoning与tool_delta() {
+    let raw = r#"{"choices":[{"delta":{"content":"正文","reasoning_content":"思考"},"finish_reason":""},
+        {"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{}"}}]}}],
+        "usage":{"prompt_tokens":5,"completion_tokens":7,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":3}}}"#;
+    let chunk: StreamChunk = serde_json::from_str(raw).unwrap();
+    let events = chunk_to_events(chunk);
+    assert!(events.contains(&StreamEvent::Delta {
+        text: "正文".into()
+    }));
+    assert!(events.contains(&StreamEvent::Reasoning {
+        text: "思考".into()
+    }));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, StreamEvent::ToolCallDelta { name: Some(n), .. } if n == "bash")));
+    let usage = events
+        .iter()
+        .find_map(|e| match e {
+            StreamEvent::Usage(u) => Some(*u),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(usage.cache_read_tokens, 3);
+}
+
+#[test]
+fn 非流式响应解析() {
+    let body = r#"{"choices":[{"message":{"content":"你好","tool_calls":[
+        {"id":"c1","type":"function","function":{"name":"bash","arguments":"{}"}}]},"finish_reason":"tool_calls"}],
+        "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#;
+    let reply = parse_reply(body).unwrap();
+    assert_eq!(reply.message.content.as_deref(), Some("你好"));
+    let calls = reply.message.tool_calls.unwrap();
+    assert_eq!(calls[0].function.name, "bash");
+    assert_eq!(reply.finish_reason.as_deref(), Some("tool_calls"));
+    assert_eq!(reply.usage.unwrap().total_tokens, 12);
+}
+
+#[test]
+fn usage缺total时自动补全() {
+    let u: TokenUsage = UsageRaw {
+        prompt_tokens: Some(7),
+        completion_tokens: Some(3),
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(u.total_tokens, 10);
+    assert_eq!(u.prompt_tokens_billed(), 7);
+}
+
+#[test]
+fn usage缓存字段解析() {
+    let u: TokenUsage = UsageRaw {
+        prompt_tokens: Some(100),
+        completion_tokens: Some(5),
+        prompt_tokens_details: Some(PromptDetails {
+            cached_tokens: Some(80),
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+        }),
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(u.cache_read_tokens, 80);
+    assert_eq!(u.prompt_tokens_billed(), 20);
+}
+
+/// 回归护栏：reasoning 模型的思考 token 用量（深度求索式
+/// `completion_tokens_details.reasoning_tokens`，或顶层 `reasoning_tokens`）
+/// 必须被解析保留，不得丢弃；缺失时保持 None 且序列化省略。
+#[test]
+fn usage保留reasoning_tokens() {
+    // 顶层字段优先
+    let top: TokenUsage = UsageRaw {
+        prompt_tokens: Some(100),
+        completion_tokens: Some(50),
+        reasoning_tokens: Some(30),
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(top.reasoning_tokens, Some(30), "顶层 reasoning_tokens 丢失");
+
+    // completion_tokens_details.reasoning_tokens 兜底
+    let nested: TokenUsage = UsageRaw {
+        prompt_tokens: Some(100),
+        completion_tokens: Some(50),
+        completion_tokens_details: Some(PromptDetails {
+            cached_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: Some(18),
+        }),
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(
+        nested.reasoning_tokens,
+        Some(18),
+        "completion_tokens_details.reasoning_tokens 丢失"
+    );
+
+    // 顶层优先于嵌套
+    let both: TokenUsage = UsageRaw {
+        reasoning_tokens: Some(30),
+        completion_tokens_details: Some(PromptDetails {
+            cached_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: Some(18),
+        }),
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(both.reasoning_tokens, Some(30));
+
+    // 缺失 → None，且序列化不携带该字段（无 reasoning 路径与旧 payload 逐字节一致）
+    let none: TokenUsage = UsageRaw {
+        ..Default::default()
+    }
+    .into();
+    assert_eq!(none.reasoning_tokens, None);
+    let json = serde_json::to_string(&none).unwrap();
+    assert!(
+        !json.contains("reasoning_tokens"),
+        "无 reasoning 时不应序列化该字段: {json}"
+    );
+    let present = serde_json::to_string(&top).unwrap();
+    assert!(
+        present.contains("reasoning_tokens"),
+        "有 reasoning 时应序列化该字段: {present}"
+    );
+}
+
+#[test]
+fn 错误可重试性分类() {
+    assert!(LlmError::Network("x".into()).is_retryable());
+    assert!(LlmError::Timeout("x".into()).is_retryable());
+    assert!(LlmError::RateLimit {
+        retry_after: None,
+        detail: "x".into()
+    }
+    .is_retryable());
+    assert!(LlmError::Server("x".into()).is_retryable());
+    assert!(!LlmError::Overflow("x".into()).is_retryable());
+    assert!(!LlmError::Auth("x".into()).is_retryable());
+    assert!(!LlmError::Parse("x".into()).is_retryable());
+    assert!(!LlmError::Upstream("x".into()).is_retryable());
+}
+
+/// `Retry-After` 解析：秒数 / HTTP-date / 非法值。
+#[test]
+fn retry_after解析() {
+    assert_eq!(parse_retry_after("60", 0), Some(60));
+    assert_eq!(parse_retry_after(" 120 ", 0), Some(120));
+    // HTTP-date：未来时间 → 距 now 的秒数
+    let now = 1_700_000_000u64;
+    assert_eq!(
+        parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now),
+        Some(0),
+        "过去的日期应取 0"
+    );
+    // 非法 → None
+    assert_eq!(parse_retry_after("abc", 0), None);
+    assert_eq!(parse_retry_after("", 0), None);
+    assert_eq!(parse_retry_after("-5", 0), None);
+    // 未来日期：计算差值（近似断言 >0）
+    let future = chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2026 07:28:00 GMT").unwrap();
+    let future_secs = future.timestamp() as u64;
+    assert_eq!(
+        parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT", now),
+        Some(future_secs.saturating_sub(now))
+    );
+}
+
+/// 重试等待 = max(指数退避, Retry-After)：上游明确要求等待时必须遵守，
+/// 否则固定 2s/4s/8s 会反复撞 429 耗尽重试。
+#[test]
+fn retry_delay_遵守RetryAfter() {
+    // 无 Retry-After → 纯退避（≈ base*2^attempt）
+    let d0 = retry_delay(0, None);
+    assert!(
+        d0 >= Duration::from_secs(1) && d0 <= Duration::from_secs(3),
+        "第 0 次退避 ≈2s±20%: {d0:?}"
+    );
+
+    // Retry-After 大于退避 → 用 Retry-After
+    let d = retry_delay(0, Some(60));
+    assert_eq!(d, Duration::from_secs(60), "60s Retry-After 应覆盖 2s 退避");
+
+    // Retry-After 小于退避（第 4 次退避 = 32s±20% ∈ [25.6s, 38.4s]，Retry-After=5s）→ 用退避。
+    // backoff_delay 带抖动，两次调用值不同，故断言**区间**而非精确相等：
+    // 结果必须落在退避带内且远大于 5s（即 Retry-After 未生效）。
+    let d4 = retry_delay(4, Some(5));
+    let ms4 = d4.as_millis();
+    assert!(
+        (25_000..=39_000).contains(&ms4),
+        "第 4 次退避应在 [25.6s,38.4s] 带内: {d4:?}"
+    );
+    assert!(
+        d4 > Duration::from_secs(5),
+        "5s Retry-After 不应生效（退避更大）"
+    );
+}
+
+#[test]
+fn http错误分类() {
+    assert!(matches!(
+        classify_http_error(429, "", Some(60)),
+        LlmError::RateLimit {
+            retry_after: Some(60),
+            ..
+        }
+    ));
+    assert!(matches!(
+        classify_http_error(429, "", None),
+        LlmError::RateLimit {
+            retry_after: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        classify_http_error(401, "", None),
+        LlmError::Auth(_)
+    ));
+    assert!(matches!(
+        classify_http_error(503, "", None),
+        LlmError::Server(_)
+    ));
+    assert!(matches!(
+        classify_http_error(400, "This model's maximum context length is 8192", None),
+        LlmError::Overflow(_)
+    ));
+    assert!(matches!(
+        classify_http_error(400, "invalid parameter", None),
+        LlmError::Upstream(_)
+    ));
+}
+
+#[test]
+fn 溢出识别() {
+    assert!(is_context_overflow("maximum context length"));
+    assert!(is_context_overflow("too many tokens"));
+    assert!(!is_context_overflow("invalid parameter"));
+}
+
+#[test]
+fn 退避时长指数增长且带抖动() {
+    let d0 = backoff_delay(0).as_millis();
+    let d1 = backoff_delay(1).as_millis();
+    let d2 = backoff_delay(2).as_millis();
+    assert!((1600..=2400).contains(&d0), "d0={d0}");
+    assert!((3200..=4800).contains(&d1), "d1={d1}");
+    assert!((6400..=9600).contains(&d2), "d2={d2}");
+}
+
+#[test]
+fn 消息转换各角色() {
+    // system
+    let v = message_to_json(&ChatMessage {
+        role: "system".into(),
+        content: Some("你是助手".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(v["role"], "system");
+    assert_eq!(v["content"], "你是助手");
+
+    // user 纯文本
+    let v = message_to_json(&ChatMessage {
+        role: "user".into(),
+        content: Some("hi".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(v["content"], "hi");
+
+    // assistant with tool_calls
+    let v = message_to_json(&ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: Some(vec![ToolCall {
+            id: "call_1".into(),
+            r#type: "function".into(),
+            function: ToolCallFunction {
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.rs"}"#.into(),
+            },
+        }]),
+        tool_call_id: None,
+        images: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(v["tool_calls"][0]["function"]["name"], "read_file");
+
+    // tool 有 id
+    let v = message_to_json(&ChatMessage {
+        role: "tool".into(),
+        content: Some("ok".into()),
+        tool_calls: None,
+        tool_call_id: Some("call_1".into()),
+        images: Vec::new(),
+    })
+    .unwrap();
+    assert_eq!(v["tool_call_id"], "call_1");
+
+    // tool 无 id → None
+    let v = message_to_json(&ChatMessage {
+        role: "tool".into(),
+        content: Some("ok".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    });
+    assert!(v.is_none());
+}
+
+/// 多模态：带图 user 消息 → content 数组（text 块 + image_url 块，data URL）。
+#[test]
+fn 带图user转多模态数组() {
+    let v = message_to_json(&ChatMessage {
+        role: "user".into(),
+        content: Some("看这个".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: vec![ImagePart {
+            mime: "image/png".into(),
+            data: "aGVsbG8=".into(),
+        }],
+    })
+    .unwrap();
+    let parts = v["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["text"], "看这个");
+    assert_eq!(
+        parts[1]["image_url"]["url"],
+        "data:image/png;base64,aGVsbG8="
+    );
+}
+
+#[test]
+fn 请求构造流式与工具() {
+    let cfg = LlmConfig {
+        base_url: "http://127.0.0.1:3099/v1/".into(),
+        api_key: "root".into(),
+        model: "deepseek-v4-flash".into(),
+        context_window: 300_000,
+        max_tokens: 128_000,
+        vision: false,
+        session_id: String::new(),
+    };
+    assert_eq!(endpoint(&cfg), "http://127.0.0.1:3099/v1/chat/completions");
+    let messages = vec![ChatMessage {
+        role: "user".into(),
+        content: Some("hi".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }];
+    let tools = vec![ToolSchema {
+        r#type: "function".into(),
+        function: serde_json::json!({"name": "bash", "parameters": {"type": "object"}}),
+    }];
+    let req = build_request(&cfg, &messages, &tools, true);
+    assert_eq!(req["model"], "deepseek-v4-flash");
+    assert_eq!(req["stream"], true);
+    assert_eq!(req["stream_options"]["include_usage"], true);
+    assert_eq!(req["max_tokens"], 128_000);
+    assert_eq!(req["tools"][0]["function"]["name"], "bash");
+    // 非流式：无 stream 键
+    let req2 = build_request(&cfg, &messages, &tools, false);
+    assert!(req2.get("stream").is_none());
+}
+
+#[test]
+fn sse事件边界切分() {
+    let buf = b"data: {\"a\":1}\n\ndata: {\"b\":2}\n\n";
+    let pos = find_event_boundary(buf, 0).unwrap();
+    assert_eq!(&buf[..pos], b"data: {\"a\":1}\n\n");
+    // CRLF
+    let buf = b"data: x\r\n\r\n";
+    assert_eq!(find_event_boundary(buf, 0), Some(11));
+}
+
+/// 无法解析的 data 行必须上报（不再静默吞掉）。
+///
+/// 上游/代理在 HTTP 200 下返回非 SSE 正文（HTML 错误页、纯文本）时，旧实现会一路忽略，
+/// 最终 agent 收到空回复并以 done 收尾、用户毫无线索。现在首次失败即作为流错误上报。
+#[tokio::test]
+async fn 非JSON的data行上报为流错误() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(8);
+    let mut unparsed = 0u32;
+
+    // HTML 错误页（HTTP 200 但正文非 SSE）
+    let raw = b"data: <html><body>502 Bad Gateway</body></html>\n\n";
+    let keep = emit_sse_event(&tx, raw, &mut unparsed).await;
+    assert_eq!(unparsed, 1, "应计入未解析次数");
+    match rx.recv().await {
+        Some(Err(LlmError::Upstream(msg))) => {
+            assert!(msg.contains("无法解析"), "应说明无法解析: {msg}");
+            assert!(msg.contains("502 Bad Gateway"), "应带片段便于定位: {msg}");
+        }
+        other => panic!("首次解析失败应上报 Upstream 错误，实际: {other:?}"),
+    }
+    // 首次解析失败即停流（返回 false）：流内容已不可信，继续读只会浪费时间
+    assert!(!keep, "首次上报后应返回 false 停止读取");
+
+    // 心跳/注释（无 data 行）不应计入
+    let mut unparsed2 = 0u32;
+    let (tx2, _rx2) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(8);
+    let keep2 = emit_sse_event(&tx2, b": keep-alive\n\n", &mut unparsed2).await;
+    assert_eq!(unparsed2, 0, "无 data 行的注释不应计入未解析");
+    assert!(keep2);
+}
+
+/// 合法的 chunk 与 [DONE] 行为不变（回归）。
+#[tokio::test]
+async fn 合法data行与DONE行为不变() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(8);
+    let mut unparsed = 0u32;
+    let chunk = br#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":""}]}"#;
+    let mut raw = chunk.to_vec();
+    raw.extend_from_slice(b"\n\n");
+    let keep = emit_sse_event(&tx, &raw, &mut unparsed).await;
+    assert!(keep);
+    assert_eq!(unparsed, 0, "合法 chunk 不应计入未解析");
+    match rx.recv().await {
+        Some(Ok(StreamEvent::Delta { text })) => assert_eq!(text, "hi"),
+        other => panic!("应解析出 Delta，实际: {other:?}"),
+    }
+    // [DONE] → Done 事件且返回 false（停流）
+    let mut unparsed3 = 0u32;
+    let (tx3, mut rx3) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(8);
+    let keep3 = emit_sse_event(&tx3, b"data: [DONE]\n\n", &mut unparsed3).await;
+    assert!(!keep3, "[DONE] 应返回 false 停止读取");
+    assert!(matches!(rx3.recv().await, Some(Ok(StreamEvent::Done))));
+}
+
+/// 增量扫描（`from`）必须与「每次从 0 重扫」得到完全相同的边界序列，
+/// 且对任意 chunk 切分点都成立（模拟 SSE 网络分片）。
+#[test]
+fn sse增量扫描_等价于全量重扫() {
+    let full = b"data: {\"a\":1}\n\ndata: {\"b\":2}\r\n\r\ndata: {\"c\":3}\n\n";
+    // 参考实现：每次从头找
+    let reference = |buf: &[u8], start: usize| -> Option<usize> {
+        let mut i = start;
+        while i + 1 < buf.len() {
+            if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+                return Some(i + 2);
+            }
+            if i + 3 < buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+                return Some(i + 4);
+            }
+            i += 1;
+        }
+        None
+    };
+    // 模拟 reader：任意切分点喂入，增量扫描后应逐条切出相同事件
+    for split in 1..full.len() {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut scanned = 0usize;
+        let mut events: Vec<Vec<u8>> = Vec::new();
+        for chunk in [&full[..split], &full[split..]] {
+            buf.extend_from_slice(chunk);
+            while let Some(pos) = find_event_boundary(&buf, scanned) {
+                events.push(buf.drain(..pos).collect());
+                scanned = 0;
+            }
+            scanned = buf.len().saturating_sub(3);
+        }
+        // 参考：把整段一次性切分
+        let mut ref_events: Vec<Vec<u8>> = Vec::new();
+        let mut rest: &[u8] = full;
+        while let Some(pos) = reference(rest, 0) {
+            ref_events.push(rest[..pos].to_vec());
+            rest = &rest[pos..];
+        }
+        assert_eq!(
+            events, ref_events,
+            "split={split} 增量扫描结果应与全量重扫一致"
+        );
+    }
+}
+
+/// 端到端验证（需本地网关 127.0.0.1:3099 在线）：deepseek-v4-pro 应在流式响应中
+/// 逐块返回 Reasoning 事件（reasoning_content），验证 llm 层正确解析思考通道。
+/// 运行：cargo test -p app -- --ignored reasoning
+#[tokio::test]
+#[ignore = "需要本地网关 + deepseek-v4-pro，手动运行"]
+async fn 端到端_真实网关reasoning事件() {
+    let cfg = gateway_cfg("deepseek-v4-pro");
+    let client = build_client();
+    let messages = vec![ChatMessage {
+        role: "user".into(),
+        content: Some("先仔细思考再回答：9.11 和 9.9 哪个大？".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }];
+    let mut rx = chat_stream(&client, &cfg, &messages, &[]).await.unwrap();
+    let (mut n_reason, mut n_content) = (0, 0);
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            Ok(StreamEvent::Reasoning { .. }) => n_reason += 1,
+            Ok(StreamEvent::Delta { .. }) => n_content += 1,
+            Ok(_) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    eprintln!("Reasoning 事件数={n_reason}，正文 Delta 事件数={n_content}");
+    assert!(
+        n_reason > 0,
+        "deepseek-v4-pro 应产生 reasoning_content（Reasoning 事件）"
+    );
+}
+
+/// 手动运行的端到端测试共用的网关配置（地址与回退模型名固定）。
+///
+/// 两个 `#[ignore]` 端到端用例逐字重复了这份配置；集中一处后改地址/模型只需改一次。
+fn gateway_cfg(model: &str) -> LlmConfig {
+    LlmConfig {
+        base_url: "http://127.0.0.1:3099/v1".into(),
+        api_key: "root".into(),
+        model: model.into(),
+        context_window: 300_000,
+        max_tokens: 0,
+        vision: false,
+        session_id: String::new(),
+    }
+}
+
+/// 端到端验证（需本地网关 127.0.0.1:3099 在线）：非流式 + 流式正文两条路径。
+/// 运行：cargo test -p app -- --ignored 端到端_真实网关
+#[tokio::test]
+#[ignore = "需要本地网关 127.0.0.1:3099 在线，手动运行"]
+async fn 端到端_真实网关非流式与流式正文() {
+    let cfg = gateway_cfg("deepseek-v4.1-flash");
+    let client = build_client();
+    let messages = vec![ChatMessage {
+        role: "user".into(),
+        content: Some("只回答两个字：你好".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }];
+    // 非流式
+    let reply = chat_full(&client, &cfg, &messages, &[]).await.unwrap();
+    eprintln!(
+        "非流式 content={:?} usage={:?}",
+        reply.message.content, reply.usage
+    );
+    assert!(reply
+        .message
+        .content
+        .as_deref()
+        .map(|c| !c.is_empty())
+        .unwrap_or(false));
+    // 流式正文
+    let mut rx = chat_stream(&client, &cfg, &messages, &[]).await.unwrap();
+    let mut msg = ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    };
+    let (mut u, mut fr) = (None, None);
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            Ok(ev) => fold_stream_into(&mut msg, &mut u, &mut fr, &ev),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    eprintln!(
+        "流式 content={:?} finish={:?} usage={:?}",
+        msg.content, fr, u
+    );
+    assert!(msg
+        .content
+        .as_deref()
+        .map(|c| !c.is_empty())
+        .unwrap_or(false));
+}
+
+/// 端到端验证（需本地网关 127.0.0.1:3099 在线）：
+/// 真发一次流式工具调用，验证 SSE 解析与折叠全链路。
+/// 运行：cargo test -p app -- --ignored 流式端到端
+#[tokio::test]
+#[ignore = "需要本地网关 127.0.0.1:3099 在线，手动运行"]
+async fn 流式端到端_真实网关工具调用() {
+    let cfg = gateway_cfg("deepseek-v4.1-flash");
+    let client = build_client();
+    let messages = vec![ChatMessage {
+        role: "user".into(),
+        content: Some("用 get_weather 查一下北京天气，直接调用工具，不要多余的话。".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }];
+    let tools = vec![ToolSchema {
+        r#type: "function".into(),
+        function: serde_json::json!({
+            "name": "get_weather",
+            "description": "查询城市天气",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        }),
+    }];
+    let mut rx = chat_stream(&client, &cfg, &messages, &tools).await.unwrap();
+    let mut message = ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    };
+    let (mut usage, mut finish_reason) = (None, None);
+    let mut count = 0;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            Ok(ev) => {
+                count += 1;
+                eprintln!("[{count}] {ev:?}");
+                fold_stream_into(&mut message, &mut usage, &mut finish_reason, &ev);
+            }
+            Err(e) => panic!("流错误: {e}"),
+        }
+    }
+    assert!(count > 0, "未收到任何流事件");
+    if let Some(calls) = message.tool_calls.as_ref() {
+        for c in calls {
+            assert!(!c.function.name.is_empty(), "工具名丢失: {c:?}");
+        }
+    }
+    eprintln!(
+        "折叠结果: content={:?} finish={:?} usage={:?}",
+        message.content, finish_reason, usage
+    );
+}
+
+/// 会话粘性请求头：真实 HTTP mock 网关，断言 coder **确实**发了 `X-Session-Id`。
+///
+/// 上游中转（octopus 等）按该头做会话 → 渠道粘性；不发时只能按内容指纹推导会话，
+/// 内容前缀一变（裁剪历史 / 换模型 / 改 system）就换会话 → 换渠道 → 上游前缀缓存整段落空。
+/// 因此这条不是「加了个头」的装饰性断言：它守护的是「缓存不因内容漂移而失效」。
+#[tokio::test]
+async fn 会话id请求头随流式与非流式请求发出() {
+    use axum::extract::State as AxumState;
+    use axum::http::HeaderMap;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Seen {
+        /// 每次请求收到的 `x-session-id`（缺失记空串），按到达顺序累积
+        sessions: Arc<Mutex<Vec<String>>>,
+        /// 是否收到 Authorization（bearer_auth 未被覆盖的旁证）
+        authed: Arc<Mutex<Vec<bool>>>,
+    }
+
+    async fn handler(
+        AxumState(seen): AxumState<Seen>,
+        headers: HeaderMap,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> Response {
+        seen.sessions.lock().unwrap().push(
+            headers
+                .get("x-session-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string(),
+        );
+        seen.authed
+            .lock()
+            .unwrap()
+            .push(headers.contains_key("authorization"));
+        if body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            // 极简 SSE：一条正文增量 + finish_reason 首包收尾
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                sse,
+            )
+                .into_response()
+        } else {
+            axum::Json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+            }))
+            .into_response()
+        }
+    }
+
+    let seen = Seen {
+        sessions: Arc::new(Mutex::new(Vec::new())),
+        authed: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = build_client();
+    let messages = vec![ChatMessage {
+        role: "user".into(),
+        content: Some("hi".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }];
+    let base = |session: &str| LlmConfig {
+        base_url: format!("http://{addr}/v1"),
+        api_key: "root".into(),
+        model: "m".into(),
+        context_window: 0,
+        max_tokens: 0,
+        vision: false,
+        session_id: session.into(),
+    };
+
+    // ① 流式：带 session → 必须发出
+    let cfg = base("sess-stream-1");
+    let mut rx = chat_stream(&client, &cfg, &messages, &[])
+        .await
+        .expect("建立流式请求");
+    while let Some(ev) = rx.recv().await {
+        if ev.is_err() {
+            panic!("mock SSE 不应产生错误事件: {ev:?}");
+        }
+    }
+    // ② 非流式：带 session → 必须发出
+    chat_full(&client, &cfg, &messages, &[])
+        .await
+        .expect("非流式请求");
+    // ③ 空 session（标题调用）→ 不得发出（保持与旧请求逐字节一致）
+    let cfg_empty = base("");
+    chat_full(&client, &cfg_empty, &messages, &[])
+        .await
+        .expect("空 session 非流式请求");
+
+    server.abort();
+    let got = seen.sessions.lock().unwrap().clone();
+    assert_eq!(got.len(), 3, "mock 应收到 3 次请求: {got:?}");
+    assert_eq!(got[0], "sess-stream-1", "流式请求必须带 X-Session-Id");
+    assert_eq!(got[1], "sess-stream-1", "非流式请求必须带 X-Session-Id");
+    assert_eq!(got[2], "", "空 session 不得发 X-Session-Id");
+    assert!(
+        seen.authed.lock().unwrap().iter().all(|b| *b),
+        "三条请求都必须保留 Authorization（bearer_auth 不能被覆盖掉）"
+    );
+}
