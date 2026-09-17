@@ -450,6 +450,24 @@ mod tests {
         ToolContext::new(tmp_cwd(), false)
     }
 
+    /// 从 run_background 的返回文本里提取任务 ID。
+    ///
+    /// 格式为「任务 ID: t<毫秒>-<序号>」，即「任务 ID:」后的第一个词。
+    /// 两处测试都靠它拿 id 去 wait/kill，格式一旦改动必须同步本函数——
+    /// 抽成一份避免两处各自解析而其中一处漏改。
+    fn task_id_of(out: &str) -> String {
+        out.lines()
+            .find(|l| l.trim_start().starts_with("任务 ID:"))
+            .and_then(|l| {
+                l.trim_start()
+                    .trim_start_matches("任务 ID:")
+                    .split_whitespace()
+                    .next()
+            })
+            .expect("返回应含任务 ID")
+            .to_string()
+    }
+
     /// P4：非零退出码返回结构必须携带独立 exit_code 字段，成功时 exit_code=0。
     #[tokio::test]
     async fn run_command_exit_code_field() {
@@ -575,18 +593,7 @@ mod tests {
             )
             .await;
         let out = r["output"].as_str().unwrap_or_default();
-        // 从返回文本提取任务 ID（格式：任务 ID: t<毫秒>-<序号>，即“任务 ID:”后第一个词）
-        let id = out
-            .lines()
-            .find(|l| l.trim_start().starts_with("任务 ID:"))
-            .and_then(|l| {
-                l.trim_start()
-                    .trim_start_matches("任务 ID:")
-                    .split_whitespace()
-                    .next()
-            })
-            .expect("返回应含任务 ID")
-            .to_string();
+        let id = task_id_of(out);
         let w = t
             .execute(
                 "wait_task",
@@ -623,17 +630,7 @@ mod tests {
             )
             .await;
         let out = r["output"].as_str().unwrap_or_default();
-        let id = out
-            .lines()
-            .find(|l| l.trim_start().starts_with("任务 ID:"))
-            .and_then(|l| {
-                l.trim_start()
-                    .trim_start_matches("任务 ID:")
-                    .split_whitespace()
-                    .next()
-            })
-            .expect("返回应含任务 ID")
-            .to_string();
+        let id = task_id_of(out);
 
         // 100ms 后发出取消，然后等待 wait_task（上限 30s，若不可取消会一直等到任务结束）
         let t2 = std::sync::Arc::new(t);
