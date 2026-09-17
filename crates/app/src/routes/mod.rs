@@ -463,7 +463,7 @@ async fn goal_command(
         goal.blocked_streak = 0;
         goal.last_reason.clear();
         goal.handoff = None;
-        // 恢复的语义是「再给我一轮预算」：把 used 回退到上限-1，下一次 continue_prompt 吃到最后一轮
+        // 恢复的语义是「再给我一轮预算」：把 used 回退到上限-1，下一次预读能吃到最后一轮
         if goal.budget_exhausted() {
             goal.turns_used = goal.max_turns.saturating_sub(1);
         }
@@ -528,16 +528,17 @@ async fn goal_response(state: &SharedState, session_id: &str, action: &str) -> R
 
 /// 按 goal 语义发起一次真实 run（首轮或续跑），并广播最新 goal 快照。
 ///
-/// 首轮用 `initial_prompt`（不计预算），续跑用 `continue_prompt`（原子推进预算）。
+/// 首轮用 `initial_prompt`（不计预算），续跑用 `peek_continue_prompt` 预读、
+/// **创建成功后才**用 `commit_continuation_turn` 推进预算。
 /// 二者都由本模块统一决定，避免调用点各写一套而漏扣预算。
 async fn start_goal_run(
     state: &SharedState,
     session_id: &str,
     action: &str,
 ) -> Result<Response, Response> {
-    // 续跑优先（active 时 `continue_prompt` 会推进预算）；无 active 则是首轮
-    let (prompt, is_continuation) = match crate::goal::continue_prompt(&state.db, session_id) {
-        Some(p) => (p, true),
+    // 续跑优先（active 时预读提示，**创建成功才扣预算**）；无 active 则是首轮
+    let (prompt, is_continuation) = match crate::goal::peek_continue_prompt(&state.db, session_id) {
+        Some((p, _)) => (p, true),
         None => {
             let Some(goal) = crate::goal::load(&state.db, session_id) else {
                 return Err(bad_request("当前没有 goal"));
@@ -561,6 +562,10 @@ async fn start_goal_run(
     tracing::info!(session = %session_id, continuation = is_continuation, "goal 发起任务");
     match state.runs.create_with_mode(session_id, &prompt, None, None) {
         Ok(run) => {
+            // 续跑：**创建成功后才消耗预算**（创建失败不扣，避免目标莫名少一轮）
+            if is_continuation {
+                crate::goal::commit_continuation_turn(&state.db, session_id);
+            }
             let run_id = run.id.clone();
             agent::spawn_run(state.clone(), run_id, true);
             agent::emit_goal_state(state, session_id);
