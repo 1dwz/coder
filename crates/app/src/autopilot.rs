@@ -134,6 +134,28 @@ pub struct Task {
     pub updated_at: String,
 }
 
+impl Task {
+    /// 一条刚创建、尚未执行的任务（`pending`）。
+    ///
+    /// 两个入口（HTTP `POST /tasks` 与 CLI 单任务模式）都要建这条记录，
+    /// 两份字面量必须一致——否则两条路径产生的行会在字段默认值上分叉。
+    fn pending(cwd: String, input: String) -> Self {
+        let ts = now();
+        Self {
+            id: new_task_id(),
+            cwd,
+            input,
+            status: TaskStatus::Pending,
+            result: None,
+            error: None,
+            session_id: None,
+            attempts: 0,
+            created_at: ts.clone(),
+            updated_at: ts,
+        }
+    }
+}
+
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> String {
@@ -719,19 +741,7 @@ async fn create_task(State(state): State<SharedState>, Json(req): Json<CreateTas
         )
             .into_response();
     }
-    let ts = now();
-    let task = Task {
-        id: new_task_id(),
-        cwd,
-        input,
-        status: TaskStatus::Pending,
-        result: None,
-        error: None,
-        session_id: None,
-        attempts: 0,
-        created_at: ts.clone(),
-        updated_at: ts,
-    };
+    let task = Task::pending(cwd, input);
     if let Err(e) = ensure_schema(&state.db).and_then(|_| db_insert_task(&state.db, &task)) {
         return internal_error("create_task", &e);
     }
@@ -846,19 +856,7 @@ async fn run_headless_inner(state: SharedState, cwd: String, input: String) -> i
         return 1;
     }
 
-    let ts = now();
-    let task = Task {
-        id: new_task_id(),
-        cwd,
-        input,
-        status: TaskStatus::Pending,
-        result: None,
-        error: None,
-        session_id: None,
-        attempts: 0,
-        created_at: ts.clone(),
-        updated_at: ts,
-    };
+    let task = Task::pending(cwd, input);
     if let Err(e) = ensure_schema(&state.db).and_then(|_| db_insert_task(&state.db, &task)) {
         eprintln!("错误: 任务创建失败: {e:#}");
         return 1;

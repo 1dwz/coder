@@ -803,6 +803,48 @@ mod tests {
         t
     }
 
+    /// 插入一个「看起来正在跑」的任务到注册表（`created_at` 可回溯若干毫秒），
+    /// 供 `wait_task` 计时类测试摆状态。不起真实进程：测试靠另一个任务把状态置为完成来观测。
+    ///
+    /// `created_at` 与真实 `started_at` 刻意拉开差距——这正是要验证的「计时应以启动时刻
+    /// 而非创建时刻为基准」；若两者相同，测不出基准错误。
+    fn seeded_running_task(tm: &TaskManager, name: &str, timeout: u64, created_at_ms_ago: i64) -> Arc<Task> {
+        let seed = tm.create(name, timeout);
+        let t = Arc::new(Task {
+            id: seed.id.clone(),
+            command: seed.command.clone(),
+            timeout: seed.timeout,
+            created_at: now_ms() - created_at_ms_ago,
+            inner: Mutex::new(TaskInner {
+                status: "running".into(),
+                exit_code: None,
+                pid: None,
+                started_at: Some(now_ms()),
+                ended_at: None,
+                stdout: OutBuf::default(),
+                stderr: OutBuf::default(),
+            }),
+            done: tokio::sync::watch::channel(false).0,
+        });
+        lock_ok(&tm.tasks).insert(t.id.clone(), t.clone());
+        t
+    }
+
+    /// 起一个「若干秒后把任务置为完成」的看门狗，供计时类测试观测等待是否被钳短。
+    fn finish_after(tm: TaskManager, task_id: String, after: Duration) {
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            if let Some(tt) = tm.get(&task_id) {
+                let mut inner = lock_ok(&tt.inner);
+                inner.status = "completed".into();
+                inner.exit_code = Some(0);
+                inner.ended_at = Some(now_ms());
+                drop(inner);
+                let _ = tt.done.send(true);
+            }
+        });
+    }
+
     /// get_task_output 的 head / tail 切片语义：两个方向都必须只返回所请求的行数，
     /// 且 head 取自开头、tail 取自结尾（方向搞反会让模型读到错误进度）。
     #[tokio::test]
@@ -1218,42 +1260,11 @@ mod tests {
     async fn wait_task_以启动时刻而非创建时刻计剩余等待() {
         let tm = TaskManager::new();
         // 创建于 25 秒前、但进程刚刚启动的运行中任务（timeout=30s）
-        let t = {
-            let seed = tm.create("long-job", 30);
-            Arc::new(Task {
-                id: seed.id.clone(),
-                command: seed.command.clone(),
-                timeout: seed.timeout,
-                created_at: now_ms() - 25_000,
-                inner: Mutex::new(TaskInner {
-                    status: "running".into(),
-                    exit_code: None,
-                    pid: None,
-                    started_at: Some(now_ms()),
-                    ended_at: None,
-                    stdout: OutBuf::default(),
-                    stderr: OutBuf::default(),
-                }),
-                done: tokio::sync::watch::channel(false).0,
-            })
-        };
-        lock_ok(&tm.tasks).insert(t.id.clone(), t.clone());
+        let t = seeded_running_task(&tm, "long-job", 30, 25_000);
 
         // 关键断言：`wait_task` 内部据以计算 remaining 的基准必须是 started_at。
         // 直接调用真实函数并要求等待 30 秒；用 3 秒后把任务置为完成来观测「是否被钳短」。
-        let tm2 = tm.clone();
-        let tid = t.id.clone();
-        let finisher = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            if let Some(tt) = tm2.get(&tid) {
-                let mut inner = lock_ok(&tt.inner);
-                inner.status = "completed".into();
-                inner.exit_code = Some(0);
-                inner.ended_at = Some(now_ms());
-                drop(inner);
-                let _ = tt.done.send(true);
-            }
-        });
+        finish_after(tm.clone(), t.id.clone(), Duration::from_secs(3));
 
         let started = std::time::Instant::now();
         // 刻意**不传** timeout_secs：此时默认值 = `remaining`（由时钟决定），
@@ -1261,7 +1272,6 @@ mod tests {
         let resp = wait_task(&tm, &serde_json::json!({"task_id": t.id}), &ToolContext::default()).await;
         let waited = started.elapsed();
         let text = resp.output.unwrap_or_default();
-        finisher.await.unwrap();
 
         assert!(
             text.contains("completed"),
@@ -1285,27 +1295,8 @@ mod tests {
     #[tokio::test]
     async fn wait_task_创建超期但刚启动时仍能等待到完成() {
         let tm = TaskManager::new();
-        let t = {
-            let seed = tm.create("stale-then-start", 10);
-            Arc::new(Task {
-                id: seed.id.clone(),
-                command: seed.command.clone(),
-                timeout: seed.timeout,
-                // 创建于 60 秒前，远超 timeout=10s
-                created_at: now_ms() - 60_000,
-                inner: Mutex::new(TaskInner {
-                    status: "running".into(),
-                    exit_code: None,
-                    pid: None,
-                    started_at: Some(now_ms()),
-                    ended_at: None,
-                    stdout: OutBuf::default(),
-                    stderr: OutBuf::default(),
-                }),
-                done: tokio::sync::watch::channel(false).0,
-            })
-        };
-        lock_ok(&tm.tasks).insert(t.id.clone(), t.clone());
+        // 创建于 60 秒前（远超 timeout=10s），但进程刚刚启动
+        let t = seeded_running_task(&tm, "stale-then-start", 10, 60_000);
 
         let tm2 = tm.clone();
         let tid = t.id.clone();
