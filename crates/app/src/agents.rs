@@ -130,80 +130,17 @@ pub fn builtins() -> Vec<Agent> {
     ]
 }
 
-/// 在 `after_open`（已剥掉开头 `---` 与其后换行的正文）中找 frontmatter 结束分隔行。
-///
-/// 返回 `(frontmatter_end, body_start)`，两个下标**保证落在字符边界上**（全部由
-/// `str::find` 的返回值推导，不做任何手写算术偏移）。
-///
-/// 判定规则：某行 trim 后恰为 `---` 才算结束分隔行。因此正文里行内出现的 `---`
-/// （如 `name: a---中`）不再被误判，也不会切出非字符边界的下标。
-fn find_frontmatter_end(after_open: &str) -> Option<(usize, usize)> {
-    let mut line_start = 0usize;
-    while line_start <= after_open.len() {
-        let rest = &after_open[line_start..];
-        let line_end = match rest.find('\n') {
-            Some(i) => line_start + i,
-            None => after_open.len(),
-        };
-        if after_open[line_start..line_end].trim() == "---" {
-            // 跳过该行及其换行：`line_end` 指向 `\n`（或字符串末尾）。
-            let body_start = if line_end < after_open.len() {
-                line_end + 1 // '\n' 是 ASCII，+1 必为字符边界
-            } else {
-                line_end
-            };
-            return Some((line_start, body_start));
-        }
-        if line_end >= after_open.len() {
-            return None;
-        }
-        line_start = line_end + 1;
-    }
-    None
-}
-
 /// 去掉 frontmatter，返回 `(name, description, when_to_use, tools, body)`。
+///
+/// 边界判定统一由 [`crate::frontmatter`] 提供（与技能解析同一实现），
+/// 避免行内 `---` 导致的字符边界 panic。
 fn parse_frontmatter(text: &str) -> (String, String, String, Vec<String>, &str) {
-    let mut name = String::new();
-    let mut desc = String::new();
-    let mut when = String::new();
-    let mut tools: Vec<String> = Vec::new();
-    let trimmed = text.trim_start();
-    if !trimmed.starts_with("---") {
-        return (name, desc, when, tools, text);
-    }
-    // `"---"` 与 `"\r"` / `"\n"` 均为 ASCII，`starts_with` / `strip_prefix` 走的是
-    // 前缀匹配，切出的位置必落在字符边界上，故这三行的切片安全。
-    let after_open = &trimmed[3..];
-    let after_open = after_open.strip_prefix('\r').unwrap_or(after_open);
-    let after_open = after_open.strip_prefix('\n').unwrap_or(after_open);
-    // 结束分隔符必须整行匹配：`\n---` 之后只允许行尾（`\n` / `\r\n` / 字符串末尾）。
-    // 不可用 `find("\n---")` + 固定偏移 4 —— 那会把 `\n---中` 这类**行内**出现的
-    // `---` 当成结束符，偏移落在多字节字符内部，`&after_open[i + 4..]` 直接 panic
-    // （`start of range should be a character boundary`，实测线上曾因此整个任务被强杀）。
-    let (fm, body) = match find_frontmatter_end(after_open) {
-        Some((fm_end, body_start)) => (&after_open[..fm_end], &after_open[body_start..]),
-        None => (after_open, ""),
-    };
-    let clean = |v: &str| v.trim().trim_matches('"').trim_matches('\'').to_string();
-    for line in fm.lines() {
-        let t = line.trim();
-        if let Some(v) = t.strip_prefix("name:") {
-            name = clean(v);
-        } else if let Some(v) = t.strip_prefix("description:") {
-            desc = clean(v);
-        } else if let Some(v) = t.strip_prefix("when_to_use:") {
-            when = clean(v);
-        } else if let Some(v) = t.strip_prefix("tools:") {
-            let v = v.trim().trim_matches('[').trim_matches(']');
-            tools = v
-                .split(',')
-                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
-    }
-    (name, desc, when, tools, body)
+    let fm = crate::frontmatter::split(text);
+    let name = crate::frontmatter::value(fm.head, "name").unwrap_or_default();
+    let desc = crate::frontmatter::value(fm.head, "description").unwrap_or_default();
+    let when = crate::frontmatter::value(fm.head, "when_to_use").unwrap_or_default();
+    let tools = crate::frontmatter::list(fm.head, "tools");
+    (name, desc, when, tools, fm.body)
 }
 
 /// 解析单个子代理定义文件。文件名用于回退类型名。
@@ -572,9 +509,9 @@ tools: [\"read_file\", \"run_command\", \"use_skill\"]
             assert_eq!(name, "n");
             assert_eq!(body, tail);
         }
-        let _ = find_frontmatter_end("");
-        let _ = find_frontmatter_end("---");
-        let _ = find_frontmatter_end("---\n");
-        let _ = find_frontmatter_end("中中中");
+        let _ = crate::frontmatter::find_end("");
+        let _ = crate::frontmatter::find_end("---");
+        let _ = crate::frontmatter::find_end("---\n");
+        let _ = crate::frontmatter::find_end("中中中");
     }
 }

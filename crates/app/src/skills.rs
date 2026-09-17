@@ -38,30 +38,16 @@ pub fn resolve_dir(db: &Db) -> PathBuf {
     crate::paths::skills_dir()
 }
 
-/// 从 SKILL.md 提取 frontmatter 的 name/description（简版解析：前缀匹配）。
+/// 从 SKILL.md 提取 frontmatter 的 name/description。
+///
+/// 与子代理定义（`agents.rs`）共用 [`crate::frontmatter`] —— 两份解析器此前对
+/// 「frontmatter 在哪结束」的判定不一致（行内 `---`、CRLF 行尾），此处收敛为唯一实现。
 fn parse_frontmatter(text: &str) -> (String, String) {
-    let mut name = String::new();
-    let mut desc = String::new();
-    let mut in_fm = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t == "---" {
-            if in_fm {
-                // frontmatter 结束（break 本身即表达「已结束」，无需额外状态变量）
-                break;
-            }
-            in_fm = true;
-            continue;
-        }
-        if in_fm {
-            if let Some(v) = t.strip_prefix("name:") {
-                name = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            } else if let Some(v) = t.strip_prefix("description:") {
-                desc = v.trim().trim_matches('"').trim_matches('\'').to_string();
-            }
-        }
-    }
-    (name, desc)
+    let fm = crate::frontmatter::split(text);
+    (
+        crate::frontmatter::value(fm.head, "name").unwrap_or_default(),
+        crate::frontmatter::value(fm.head, "description").unwrap_or_default(),
+    )
 }
 
 /// 扫描技能目录，返回全部技能（目录名缺失时回退 SKILL.md frontmatter 的 name）。
