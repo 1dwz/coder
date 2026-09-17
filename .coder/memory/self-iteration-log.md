@@ -289,3 +289,25 @@ UPDATE(running)」，中间窗口恰是看门狗强杀进程的高发点（本�
   （记忆条目数保持 17，符合「并进现有主题文件而非新建」的取向）。
 - 归档策略确认有效：`archive/` 子目录**不被注入收录**（`collect_memory_index` 只读顶层），
   且两个归档文件顶部都写明了「日常不要读 + 权威结论去向」。
+
+## 前端回归：拆分时漏掉的导入（已修复）
+
+**现象**：用户在浏览器看到白屏 + `ReferenceError: IcoSearch is not defined`。
+
+**根因**：模块拆分时用「全文出现次数 ≤1」判定 import 未使用并删除。
+但一个符号**恰好只被使用一次**时，该启发式同样命中 → 误删仍在使用的 import，
+留下必炸的代码。本次共误删 3 个：`IcoSearch`、`IcoChevron`（toolCards）、
+`useRef`（toolCards，函数组件 hook，直接把 React 树炸掉）。
+
+**为什么没被发现**：`vite build`、`esbuild`、`npm test` **全部绿色**——
+JS 里未定义标识符不是构建错误，只是运行时 `ReferenceError`，
+且只在走到那条分支时才炸（搜索框、工具卡展开）。
+
+**修复**：补齐 3 个导入；新增两个静态护栏并接入 `npm test`：
+`scripts/check-imports.mjs`（用了没导入）与 `scripts/check-unused-imports.mjs`（导了没用）。
+顺带清掉 `App.jsx` 中 11 个真死导入，并把 `RUN_PHASE_LABEL` 从 `sidebar.jsx` 导出收为模块私有。
+
+**验证**：`npm test` 29 passed + 两项检查各 0；重新 `build.ps1`（含前端）后
+用真实浏览器加载 `http://127.0.0.1:7610` → 0 console/uncaught 错误、
+`#root` 685k+ 字符、342 个消息元素、`.sa-ico` 内 1 个 SVG（IcoSearch 真实渲染）、
+工具卡可展开（388 个 SVG 含 IcoChevron）。
