@@ -874,288 +874,15 @@ async fn run_exec(
                 // 这两项走带外执行上下文 `ToolContext`，只交给内置工具；外部 MCP 工具的 args
                 // 原样透传（server 的 zod `.strict()` schema 会拒绝未知键，实测 `_vision` 报错）。
                 // 旧实现「无条件注入 + mcp.rs 事后剥离」是两处对立补丁，现已从结构上消除。
-                let tool_ctx = crate::tools::ToolContext::new(cwd.clone(), cfg.vision)
-                    .with_cancel(sink.cancel_receiver());
-                let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
-                for call in calls {
-                    let args: serde_json::Value = serde_json::from_str(&call.function.arguments)
-                        .unwrap_or(serde_json::json!({}));
-                    if !sink.emit(&ChatEvent::ToolStart {
-                        call_id: call.id.clone(),
-                        tool: call.function.name.clone(),
-                        args: args.clone(),
-                    }) {
-                        return None; // DB 故障：以 error 收尾
-                    }
-                    if !sink.emit(&ChatEvent::BlockStart {
-                        block_id: format!("run:{}:tool:{}", sink.run_id(), call.id),
-                        block_type: "tool".into(),
-                        parent_id: None,
-                        status: "running".into(),
-                        data: serde_json::json!({"call_id": call.id, "tool": call.function.name, "args": args}),
-                    }) {
-                        return None; // DB 故障：以 error 收尾（非连接断开，任务不再被客户端影响）
-                    }
-                    prepared_args.push(args);
-                }
-
-                // 是否按子代理派发：仅主会话（allow_subagents）注册了该工具；
-                // 子代理会话（allow=false）即便 LLM 幻觉调用也走普通工具路径报错，保证限深 1。
-                let is_subagent = |name: &str| {
-                    allow_subagents && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME)
-                };
-
-                // 阶段二：spawn_subagent 调用全部并发执行（JoinSet），普通工具保持顺序执行。
-                // results/elapsed 按原始下标回填，最终按 calls 顺序统一入库，保证 DB 顺序确定。
-                let mut results: Vec<Option<serde_json::Value>> = vec![None; calls.len()];
-                let mut elapsed: Vec<u64> = vec![0; calls.len()];
-                let mut join_set: tokio::task::JoinSet<(usize, serde_json::Value, u64)> =
-                    tokio::task::JoinSet::new();
-                for (i, call) in calls.iter().enumerate() {
-                    if !is_subagent(&call.function.name) {
-                        continue;
-                    }
-                    // 子代理执行失败兜底结果（JoinSet 任务 panic/取消时不会被覆盖）
-                    results[i] = Some(serde_json::json!(
-                        {"ok": false, "error": "子代理派发任务异常终止（panic/取消）"}
-                    ));
-                    let args = prepared_args[i].clone();
-                    let state2 = state.clone();
-                    let session_id2 = session_id.to_string();
-                    let parent_run_id = sink.run_id().to_string();
-                    let parent_tool_call_id = call.id.clone();
-                    let cwd2 = cwd.clone();
-                    let sink2 = sink.clone();
-                    join_set.spawn(async move {
-                        use futures_util::FutureExt as _;
-                        let started = std::time::Instant::now();
-                        // 派发逻辑整体兜 panic：裸 `join_next()` 只能观察到 `JoinError`，
-                        // 但 panic 掉的子代理任务**永远不会写自己的终态**——其子会话 run 会
-                        // 永久停在 running，并通过 `idx_runs_one_active` 锁死该子会话。
-                        // 这里捕获后补一次终态收尾（error + 释放活跃 entry），
-                        // 并把可读原因回填为父任务看到的 tool 结果。
-                        let body = async {
-                            match crate::subagent::parse_args(&args) {
-                                // 参数校验失败：直接生成错误 tool result，不让主循环崩溃
-                                Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
-                                Ok(tasks) => {
-                                    // 事件转发：execute 产生的进度事件转成 SSE ChatEvent 推给前端
-                                    let (ev_tx, mut ev_rx) =
-                                        tokio::sync::mpsc::channel::<crate::subagent::SubagentEvent>(64);
-                                    let sink_for_forward = sink2.clone();
-                                    let fwd = tokio::spawn(async move {
-                                        let sink2 = sink_for_forward;
-                                        while let Some(ev) = ev_rx.recv().await {
-                                            let ce = match ev {
-                                                crate::subagent::SubagentEvent::Start { run_id, name, description, agent, agent_explicit, warnings, task, session_id } => {
-                                                    let legacy = ChatEvent::SubagentStart {
-                                                        run_id: run_id.clone(),
-                                                        name: name.clone(),
-                                                        description: description.clone(),
-                                                        agent: agent.clone(),
-                                                        agent_explicit,
-                                                        warnings: warnings.clone(),
-                                                        task: task.clone(),
-                                                        session_id: session_id.clone(),
-                                                    };
-                                                    if !sink2.emit(&ChatEvent::BlockStart {
-                                                        block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
-                                                        block_type: "subagent".into(), parent_id: None, status: "running".into(),
-                                                        data: serde_json::json!({
-                                                            "run_id": run_id, "name": name, "task": task,
-                                                            "description": description, "agent": agent,
-                                                            "agent_explicit": agent_explicit, "warnings": warnings,
-                                                            "session_id": session_id,
-                                                        }),
-                                                    }) { break; }
-                                                    legacy
-                                                }
-                                                crate::subagent::SubagentEvent::Done { run_id, name, status, summary } => {
-                                                    let legacy = ChatEvent::SubagentDone { run_id: run_id.clone(), name: name.clone(), status: status.clone(), summary: summary.clone() };
-                                                    let block_status = if status == "done" { "done" } else { "error" };
-                                                    if !sink2.emit(&ChatEvent::BlockDone {
-                                                        block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
-                                                        block_type: "subagent".into(), status: block_status.into(),
-                                                        data: serde_json::json!({"run_id": run_id, "name": name, "summary": summary}), error: None,
-                                                    }) { break; }
-                                                    legacy
-                                                },
-                                            };
-                                            // 子代理进度事件同样写日志 + 广播（任务与前端连接解耦）
-                                            if !sink2.emit(&ce) {
-                                                break; // DB 故障：剩余进度事件丢弃
-                                            }
-                                        }
-                                    });
-                                    let v = crate::subagent::execute(
-                                        state2,
-                                        &session_id2,
-                                        &cwd2,
-                                        tasks,
-                                        Some(sink2.run_id().to_string()),
-                                        Some(parent_tool_call_id.clone()),
-                                        Some(ev_tx),
-                                        Some(sink2.clone()),
-                                    ).await;
-                                    // execute 返回时全部事件发送端已关闭，等转发任务排空收尾
-                                    let _ = fwd.await;
-                                    v
-                                }
-                            }
-                        };
-                        let val = match std::panic::AssertUnwindSafe(body).catch_unwind().await {
-                            Ok(v) => v,
-                            Err(panic) => {
-                                let reason = panic_message(&panic);
-                                tracing::error!(
-                                    parent_run = %parent_run_id,
-                                    call_id = %parent_tool_call_id,
-                                    "子代理派发任务 panic，已回收: {reason}"
-                                );
-                                // 子代理的子会话 run 由 execute 内部创建；panic 时它可能
-                                // 停在 running。这里无法枚举全部子 run id，故交由
-                                // subagent::recover_stale（启动恢复）或下次派发时兜底；
-                                // 至少要让父任务拿到明确失败原因而不是无限等待。
-                                serde_json::json!({
-                                    "ok": false,
-                                    "error": format!("子代理派发任务内部错误（panic）: {reason}")
-                                })
-                            }
-                        };
-                        (i, val, started.elapsed().as_millis() as u64)
-                    });
-                }
-                for (i, call) in calls.iter().enumerate() {
-                    if is_subagent(&call.function.name) {
-                        continue;
-                    }
-                    // 协作式取消：同一轮可能有多条工具调用，每执行前检查一次。
-                    // 否则模型一轮发 N 条长命令时，Stop 要等到全部跑完（可达数分钟）才生效。
-                    if sink.cancelled() {
-                        tracing::info!(run = %sink.run_id(), "任务被取消，跳过剩余工具调用（第 {i}/{} 条）", calls.len());
-                        // 剩余工具留空结果占位，保持 calls ↔ results 配对，由下方统一回填
-                        for slot in results.iter_mut().skip(i) {
-                            if slot.is_none() {
-                                *slot = Some(serde_json::json!({
-                                    "ok": false,
-                                    "error": "任务已取消，该工具未执行",
-                                }));
-                            }
-                        }
-                        break;
-                    }
-                    let tool_name = call.function.name.clone();
-                    let args = prepared_args[i].clone();
-                    // 内置工具名容错匹配（模型常仿照命名幻觉出 use-skill 等），
-                    // use_skill 为内置工具（读取技能文档），其余走内置工具集分发
-                    let started = std::time::Instant::now();
-                    // 工具执行必须与取消信号竞速。**这是「停止按钮无效」的核心修复**：
-                    // 循环顶部（上面那条 `sink.cancelled()`）只在进入工具**之前**检查，
-                    // 一旦进入工具的 `.await` 就没有第二次机会——长时工具（wait_task 上限
-                    // 24 小时、run_command 上限 5 分钟）会让 run 一直卡在工具里，
-                    // 用户点停止后信号已发出却无人接收。
-                    //
-                    // 取消即 drop 工具 future：
-                    // - `run_command` 设了 `kill_on_drop(true)`，其子进程会随之被杀（无泄漏）；
-                    // - `wait_task` 自身已感知取消并返回说明，不会走到这里被 drop；
-                    // - 其余工具（读文件/编辑/MCP/插件）drop 只放弃等待，无副作用残留。
-                    let result = tokio::select! {
-                        biased;
-                        _ = sink.cancelled_changed() => {
-                            tracing::info!(
-                                run = %sink.run_id(),
-                                tool = %tool_name,
-                                "任务被取消，中断正在执行的工具调用（第 {i}/{} 条）",
-                                calls.len()
-                            );
-                            Err("任务已取消，该工具执行被中断".to_string())
-                        }
-                        r = async {
-                            match resolve_builtin_tool(&tool_name) {
-                                Some("use_skill") => Ok(serde_json::to_value(
-                                    crate::skills::execute_use_skill(&state.db, &args),
-                                )
-                                .unwrap_or_default()),
-                                Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
-                                Some(name) if name == crate::plan::TOOL_NAME => Ok(crate::plan::execute(&args)),
-                                Some(name) if crate::goal::tool_name(name).is_some() => Ok(crate::goal::execute(&state.db, session_id, crate::goal::tool_name(name).unwrap_or(name), &args)),
-                                Some(name) if name == crate::subagent::TOOL_NAME => {
-                                    // 由下方 JoinSet 并发执行，这里不会走到
-                                    Err(format!("内部错误：子代理工具应走并发路径: {name}"))
-                                }
-                                _ => {
-                                    // 外部工具按命名空间前缀归属：插件全名 `ex__<plugin>__<tool>`、
-                                    // MCP 全名 `mcp__<server>__<tool>`，二者互不重叠（否则同名插件与
-                                    // MCP server 会撞出重复工具名，上游以 400 拒收）。
-                                    // 先按插件已声明的完整名匹配（ex__），未命中再看 MCP（mcp__）；
-                                    // 都不匹配时归一化内置 fs/shell 工具名（模型常幻觉出 read-file /
-                                    // Read_File 等变体，直接透传会得到无信息的「未知工具」）。
-                                    if state.plugins.owns_tool(&tool_name).await {
-                                        match state
-                                            .plugins
-                                            .call_by_full_name(&tool_name, &args, session_id, &cwd)
-                                            .await
-                                        {
-                                            Some(v) => Ok(v),
-                                            None => Ok(serde_json::json!({
-                                                "ok": false,
-                                                "error": "插件工具已声明但当前调用路由失败",
-                                                "plugin_tool": tool_name,
-                                            })),
-                                        }
-                                    } else {
-                                        match state.mcp.call_by_full_name(&tool_name, &args).await {
-                                            Some(v) => Ok(v),
-                                            None => {
-                                                let resolved = normalize_fs_tool_name(&tool_name);
-                                                Ok(state.tools.execute(&resolved, args, &tool_ctx).await)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } => r,
-                    };
-                    elapsed[i] = started.elapsed().as_millis() as u64;
-                    results[i] = Some(result.unwrap_or_else(
-                        |e| serde_json::json!({"ok": false, "error": e.to_string()}),
-                    ));
-                }
-                // 回收并发子代理结果（Err = panic/取消，保留兜底错误结果）。
-                // 与普通工具同理必须可被取消打断：`join_next()` 会一直等到**全部**子代理
-                // 结束，否则用户点停止后父 run 仍被卡住。取消时丢弃 join 等待（子代理自身
-                // 已通过 `parent_sink.cancelled()` 感知取消并收尾），剩余槽位用占位结果补齐。
-                loop {
-                    let next = tokio::select! {
-                        biased;
-                        _ = sink.cancelled_changed() => {
-                            tracing::info!(
-                                run = %sink.run_id(),
-                                "任务被取消，中断等待子代理完成（剩余 {} 个）",
-                                join_set.len()
-                            );
-                            break;
-                        }
-                        n = join_set.join_next() => n,
-                    };
-                    match next {
-                        Some(Ok((i, val, ms))) => {
-                            results[i] = Some(val);
-                            elapsed[i] = ms;
-                        }
-                        Some(Err(e)) => tracing::error!("子代理派发任务 panic 或被取消: {e}"),
-                        None => break,
-                    }
-                }
-                // 取消路径下 join_set 里可能仍有未回收的任务：abort 它们，避免后台空转
-                // （子代理内部的子会话 run 由其自身的取消链路收尾）。
-                join_set.shutdown().await;
-                if !persist_tool_results(
-                    state, session_id, sink, calls, &results, &elapsed, &mut messages, &mut msg_ids,
-                    &mut tool_failures,
-                ) {
+                if !execute_tool_round(
+                    state, session_id, &cwd, sink, allow_subagents, calls, cfg.vision,
+                    &mut messages, &mut msg_ids, &mut tool_failures,
+                )
+                .await
+                {
                     return None; // DB 故障：以 error 收尾
                 }
+
 
                 tool_rounds += 1;
                 continue; // 带着工具结果继续问 LLM
@@ -1248,6 +975,313 @@ async fn run_exec(
     let _ = sink.emit(&ChatEvent::error(msg));
     None
 }
+/// 执行一轮工具调用（阶段一广播 → 阶段二并发/顺序执行 → 阶段三落盘回填）。
+///
+/// 从 `run_exec` 抽出：这是「一轮工具」的完整闭环（约 280 行），与 LLM 轮次循环
+/// 是**两层不同的逻辑**——前者关心模型说了什么、要不要继续，后者关心工具怎么跑、
+/// 结果怎么落库。混在一起时 `run_exec` 的轮次主线被工具细节湮没。
+///
+/// 返回 `false` = 广播失败（DB 故障），调用方应以 error 收尾。
+/// `tool_failures` 为本轮失败工具数的累加器（供迭代上限诊断）。
+#[allow(clippy::too_many_arguments)]
+async fn execute_tool_round(
+    state: &SharedState,
+    session_id: &str,
+    cwd: &str,
+    sink: &RunSink,
+    allow_subagents: bool,
+    calls: &[crate::llm::ToolCall],
+    vision: bool,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+    tool_failures: &mut usize,
+) -> bool {
+    let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
+        .with_cancel(sink.cancel_receiver());
+    let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
+    for call in calls {
+        let args: serde_json::Value = serde_json::from_str(&call.function.arguments)
+            .unwrap_or(serde_json::json!({}));
+        if !sink.emit(&ChatEvent::ToolStart {
+            call_id: call.id.clone(),
+            tool: call.function.name.clone(),
+            args: args.clone(),
+        }) {
+            return false; // DB 故障：以 error 收尾
+        }
+        if !sink.emit(&ChatEvent::BlockStart {
+            block_id: format!("run:{}:tool:{}", sink.run_id(), call.id),
+            block_type: "tool".into(),
+            parent_id: None,
+            status: "running".into(),
+            data: serde_json::json!({"call_id": call.id, "tool": call.function.name, "args": args}),
+        }) {
+            return false; // DB 故障：以 error 收尾（非连接断开，任务不再被客户端影响）
+        }
+        prepared_args.push(args);
+    }
+
+    // 是否按子代理派发：仅主会话（allow_subagents）注册了该工具；
+    // 子代理会话（allow=false）即便 LLM 幻觉调用也走普通工具路径报错，保证限深 1。
+    let is_subagent = |name: &str| {
+        allow_subagents && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME)
+    };
+
+    // 阶段二：spawn_subagent 调用全部并发执行（JoinSet），普通工具保持顺序执行。
+    // results/elapsed 按原始下标回填，最终按 calls 顺序统一入库，保证 DB 顺序确定。
+    let mut results: Vec<Option<serde_json::Value>> = vec![None; calls.len()];
+    let mut elapsed: Vec<u64> = vec![0; calls.len()];
+    let mut join_set: tokio::task::JoinSet<(usize, serde_json::Value, u64)> =
+        tokio::task::JoinSet::new();
+    for (i, call) in calls.iter().enumerate() {
+        if !is_subagent(&call.function.name) {
+            continue;
+        }
+        // 子代理执行失败兜底结果（JoinSet 任务 panic/取消时不会被覆盖）
+        results[i] = Some(serde_json::json!(
+            {"ok": false, "error": "子代理派发任务异常终止（panic/取消）"}
+        ));
+        let args = prepared_args[i].clone();
+        let state2 = std::sync::Arc::clone(state);
+        let session_id2 = session_id.to_string();
+        let parent_run_id = sink.run_id().to_string();
+        let parent_tool_call_id = call.id.clone();
+        let cwd2 = cwd.to_string();
+        let sink2 = sink.clone();
+        join_set.spawn(async move {
+            use futures_util::FutureExt as _;
+            let started = std::time::Instant::now();
+            // 派发逻辑整体兜 panic：裸 `join_next()` 只能观察到 `JoinError`，
+            // 但 panic 掉的子代理任务**永远不会写自己的终态**——其子会话 run 会
+            // 永久停在 running，并通过 `idx_runs_one_active` 锁死该子会话。
+            // 这里捕获后补一次终态收尾（error + 释放活跃 entry），
+            // 并把可读原因回填为父任务看到的 tool 结果。
+            let body = async {
+                match crate::subagent::parse_args(&args) {
+                    // 参数校验失败：直接生成错误 tool result，不让主循环崩溃
+                    Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+                    Ok(tasks) => {
+                        // 事件转发：execute 产生的进度事件转成 SSE ChatEvent 推给前端
+                        let (ev_tx, mut ev_rx) =
+                            tokio::sync::mpsc::channel::<crate::subagent::SubagentEvent>(64);
+                        let sink_for_forward = sink2.clone();
+                        let fwd = tokio::spawn(async move {
+                            let sink2 = sink_for_forward;
+                            while let Some(ev) = ev_rx.recv().await {
+                                let ce = match ev {
+                                    crate::subagent::SubagentEvent::Start { run_id, name, description, agent, agent_explicit, warnings, task, session_id } => {
+                                        let legacy = ChatEvent::SubagentStart {
+                                            run_id: run_id.clone(),
+                                            name: name.clone(),
+                                            description: description.clone(),
+                                            agent: agent.clone(),
+                                            agent_explicit,
+                                            warnings: warnings.clone(),
+                                            task: task.clone(),
+                                            session_id: session_id.clone(),
+                                        };
+                                        if !sink2.emit(&ChatEvent::BlockStart {
+                                            block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
+                                            block_type: "subagent".into(), parent_id: None, status: "running".into(),
+                                            data: serde_json::json!({
+                                                "run_id": run_id, "name": name, "task": task,
+                                                "description": description, "agent": agent,
+                                                "agent_explicit": agent_explicit, "warnings": warnings,
+                                                "session_id": session_id,
+                                            }),
+                                        }) { break; }
+                                        legacy
+                                    }
+                                    crate::subagent::SubagentEvent::Done { run_id, name, status, summary } => {
+                                        let legacy = ChatEvent::SubagentDone { run_id: run_id.clone(), name: name.clone(), status: status.clone(), summary: summary.clone() };
+                                        let block_status = if status == "done" { "done" } else { "error" };
+                                        if !sink2.emit(&ChatEvent::BlockDone {
+                                            block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
+                                            block_type: "subagent".into(), status: block_status.into(),
+                                            data: serde_json::json!({"run_id": run_id, "name": name, "summary": summary}), error: None,
+                                        }) { break; }
+                                        legacy
+                                    },
+                                };
+                                // 子代理进度事件同样写日志 + 广播（任务与前端连接解耦）
+                                if !sink2.emit(&ce) {
+                                    break; // DB 故障：剩余进度事件丢弃
+                                }
+                            }
+                        });
+                        let v = crate::subagent::execute(
+                            state2,
+                            &session_id2,
+                            &cwd2,
+                            tasks,
+                            Some(sink2.run_id().to_string()),
+                            Some(parent_tool_call_id.clone()),
+                            Some(ev_tx),
+                            Some(sink2.clone()),
+                        ).await;
+                        // execute 返回时全部事件发送端已关闭，等转发任务排空收尾
+                        let _ = fwd.await;
+                        v
+                    }
+                }
+            };
+            let val = match std::panic::AssertUnwindSafe(body).catch_unwind().await {
+                Ok(v) => v,
+                Err(panic) => {
+                    let reason = panic_message(&panic);
+                    tracing::error!(
+                        parent_run = %parent_run_id,
+                        call_id = %parent_tool_call_id,
+                        "子代理派发任务 panic，已回收: {reason}"
+                    );
+                    // 子代理的子会话 run 由 execute 内部创建；panic 时它可能
+                    // 停在 running。这里无法枚举全部子 run id，故交由
+                    // subagent::recover_stale（启动恢复）或下次派发时兜底；
+                    // 至少要让父任务拿到明确失败原因而不是无限等待。
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("子代理派发任务内部错误（panic）: {reason}")
+                    })
+                }
+            };
+            (i, val, started.elapsed().as_millis() as u64)
+        });
+    }
+    for (i, call) in calls.iter().enumerate() {
+        if is_subagent(&call.function.name) {
+            continue;
+        }
+        // 协作式取消：同一轮可能有多条工具调用，每执行前检查一次。
+        // 否则模型一轮发 N 条长命令时，Stop 要等到全部跑完（可达数分钟）才生效。
+        if sink.cancelled() {
+            tracing::info!(run = %sink.run_id(), "任务被取消，跳过剩余工具调用（第 {i}/{} 条）", calls.len());
+            // 剩余工具留空结果占位，保持 calls ↔ results 配对，由下方统一回填
+            for slot in results.iter_mut().skip(i) {
+                if slot.is_none() {
+                    *slot = Some(serde_json::json!({
+                        "ok": false,
+                        "error": "任务已取消，该工具未执行",
+                    }));
+                }
+            }
+            break;
+        }
+        let tool_name = call.function.name.clone();
+        let args = prepared_args[i].clone();
+        // 内置工具名容错匹配（模型常仿照命名幻觉出 use-skill 等），
+        // use_skill 为内置工具（读取技能文档），其余走内置工具集分发
+        let started = std::time::Instant::now();
+        // 工具执行必须与取消信号竞速。**这是「停止按钮无效」的核心修复**：
+        // 循环顶部（上面那条 `sink.cancelled()`）只在进入工具**之前**检查，
+        // 一旦进入工具的 `.await` 就没有第二次机会——长时工具（wait_task 上限
+        // 24 小时、run_command 上限 5 分钟）会让 run 一直卡在工具里，
+        // 用户点停止后信号已发出却无人接收。
+        //
+        // 取消即 drop 工具 future：
+        // - `run_command` 设了 `kill_on_drop(true)`，其子进程会随之被杀（无泄漏）；
+        // - `wait_task` 自身已感知取消并返回说明，不会走到这里被 drop；
+        // - 其余工具（读文件/编辑/MCP/插件）drop 只放弃等待，无副作用残留。
+        let result = tokio::select! {
+            biased;
+            _ = sink.cancelled_changed() => {
+                tracing::info!(
+                    run = %sink.run_id(),
+                    tool = %tool_name,
+                    "任务被取消，中断正在执行的工具调用（第 {i}/{} 条）",
+                    calls.len()
+                );
+                Err("任务已取消，该工具执行被中断".to_string())
+            }
+            r = async {
+                match resolve_builtin_tool(&tool_name) {
+                    Some("use_skill") => Ok(serde_json::to_value(
+                        crate::skills::execute_use_skill(&state.db, &args),
+                    )
+                    .unwrap_or_default()),
+                    Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
+                    Some(name) if name == crate::plan::TOOL_NAME => Ok(crate::plan::execute(&args)),
+                    Some(name) if crate::goal::tool_name(name).is_some() => Ok(crate::goal::execute(&state.db, session_id, crate::goal::tool_name(name).unwrap_or(name), &args)),
+                    Some(name) if name == crate::subagent::TOOL_NAME => {
+                        // 由下方 JoinSet 并发执行，这里不会走到
+                        Err(format!("内部错误：子代理工具应走并发路径: {name}"))
+                    }
+                    _ => {
+                        // 外部工具按命名空间前缀归属：插件全名 `ex__<plugin>__<tool>`、
+                        // MCP 全名 `mcp__<server>__<tool>`，二者互不重叠（否则同名插件与
+                        // MCP server 会撞出重复工具名，上游以 400 拒收）。
+                        // 先按插件已声明的完整名匹配（ex__），未命中再看 MCP（mcp__）；
+                        // 都不匹配时归一化内置 fs/shell 工具名（模型常幻觉出 read-file /
+                        // Read_File 等变体，直接透传会得到无信息的「未知工具」）。
+                        if state.plugins.owns_tool(&tool_name).await {
+                            match state
+                                .plugins
+                                .call_by_full_name(&tool_name, &args, session_id, cwd)
+                                .await
+                            {
+                                Some(v) => Ok(v),
+                                None => Ok(serde_json::json!({
+                                    "ok": false,
+                                    "error": "插件工具已声明但当前调用路由失败",
+                                    "plugin_tool": tool_name,
+                                })),
+                            }
+                        } else {
+                            match state.mcp.call_by_full_name(&tool_name, &args).await {
+                                Some(v) => Ok(v),
+                                None => {
+                                    let resolved = normalize_fs_tool_name(&tool_name);
+                                    Ok(state.tools.execute(&resolved, args, &tool_ctx).await)
+                                }
+                            }
+                        }
+                    }
+                }
+            } => r,
+        };
+        elapsed[i] = started.elapsed().as_millis() as u64;
+        results[i] = Some(result.unwrap_or_else(
+            |e| serde_json::json!({"ok": false, "error": e.to_string()}),
+        ));
+    }
+    // 回收并发子代理结果（Err = panic/取消，保留兜底错误结果）。
+    // 与普通工具同理必须可被取消打断：`join_next()` 会一直等到**全部**子代理
+    // 结束，否则用户点停止后父 run 仍被卡住。取消时丢弃 join 等待（子代理自身
+    // 已通过 `parent_sink.cancelled()` 感知取消并收尾），剩余槽位用占位结果补齐。
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = sink.cancelled_changed() => {
+                tracing::info!(
+                    run = %sink.run_id(),
+                    "任务被取消，中断等待子代理完成（剩余 {} 个）",
+                    join_set.len()
+                );
+                break;
+            }
+            n = join_set.join_next() => n,
+        };
+        match next {
+            Some(Ok((i, val, ms))) => {
+                results[i] = Some(val);
+                elapsed[i] = ms;
+            }
+            Some(Err(e)) => tracing::error!("子代理派发任务 panic 或被取消: {e}"),
+            None => break,
+        }
+    }
+    // 取消路径下 join_set 里可能仍有未回收的任务：abort 它们，避免后台空转
+    // （子代理内部的子会话 run 由其自身的取消链路收尾）。
+    join_set.shutdown().await;
+    if !persist_tool_results(
+        state, session_id, sink, calls, &results, &elapsed, messages, msg_ids,
+        tool_failures,
+    ) {
+        return false; // DB 故障：以 error 收尾
+    }
+    true
+}
+
+
 
 /// 达到迭代上限时的诊断信息（纯函数，便于单测）。
 ///
@@ -4111,4 +4145,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
