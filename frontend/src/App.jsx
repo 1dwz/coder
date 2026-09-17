@@ -22,6 +22,15 @@ import { OFFLINE_MESSAGE, classifyRunStatus, isTransportError, isViewStale, isRu
 import { parseChangeSets, summarize, diffLines, compactDiff } from './toolDiff.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
 import { renderMarkdownCached } from './markdownCache.js'
+import { fmtToken, cacheHitRate, fmtDuration, parseJson } from './format.js'
+import {
+  fileToImage, pickImageFiles,
+} from './images.js'
+import { fuzzyMatch, Fuzzy } from './fuzzy.jsx'
+import {
+  Svg, IcoTerminal, IcoFolder, IcoFile, IcoEdit, IcoWrench, IcoClock, IcoChevron,
+  IcoChevronRight, IcoSearch, IcoPlus, IcoTrash, IcoPin, IcoSidebar, IcoBrain, IcoUp,
+} from './icons.jsx'
 
 // ---------------- Markdown 渲染（marked + DOMPurify，离线打包） ----------------
 // 标题生成 GitHub 风格 slug id，供正文内 [x](#标题) 锚点跳转
@@ -86,199 +95,7 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
 })
 
 // ---------------- 图标 ----------------
-const Svg = ({ children, size = 15, ...rest }) => (
-  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
-    strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" {...rest}>{children}</svg>
-)
-const IcoTerminal = (p) => <Svg {...p}><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M7 10l2.5 2L7 14M12.5 14H17" /></Svg>
-const IcoFolder = (p) => <Svg {...p}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></Svg>
-const IcoFile = (p) => <Svg {...p}><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></Svg>
-const IcoEdit = (p) => <Svg {...p}><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></Svg>
-const IcoWrench = (p) => <Svg {...p}><path d="M14.7 6.3a4 4 0 0 0 5 5l-9.4 9.4a2.8 2.8 0 0 1-4-4z" /></Svg>
-const IcoClock = (p) => <Svg {...p}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></Svg>
-const IcoChevron = ({ size = 13 }) => <Svg size={size}><path d="M6 9l6 6 6-6" /></Svg>
-const IcoChevronRight = ({ size = 13 }) => <Svg size={size}><path d="M9 6l6 6-6 6" /></Svg>
-const IcoSearch = (p) => <Svg {...p}><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.2-3.2" /></Svg>
-const IcoPlus = (p) => <Svg {...p}><path d="M12 5v14M5 12h14" /></Svg>
-const IcoTrash = (p) => <Svg {...p}><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13" /></Svg>
-const IcoPin = ({ filled, size = 13 }) => (
-  <Svg size={size} fill={filled ? 'currentColor' : 'none'}>
-    <path d="M9 4h6l-1 6 3.5 3.5H6.5L10 10z" /><path d="M12 13.5V20" />
-  </Svg>
-)
-const IcoSidebar = (p) => <Svg {...p}><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9.5 4v16" /></Svg>
-const IcoBrain = (p) => <Svg {...p}><path d="M12 5a3 3 0 0 0-3 3v.5A2.5 2.5 0 0 0 7 11a2.5 2.5 0 0 0 .6 5A3 3 0 0 0 12 19V5z" /><path d="M12 5a3 3 0 0 1 3 3v.5A2.5 2.5 0 0 1 17 11a2.5 2.5 0 0 1-.6 5A3 3 0 0 1 12 19" /></Svg>
-const IcoUp = (p) => <Svg strokeWidth="2.2" {...p}><path d="M12 19V5M5 12l7-7 7 7" /></Svg>
-
-/// Token 数紧凑格式：&lt;1000 → "950"；&lt;10k → "9.5k"；&lt;10m → "150k"；&ge;10m → "8.1m"。
-/// 与 octopus 顶栏展示口径一致，用于「输入总 / 输出总 / 当前上下文」四段。
-const fmtToken = (n) => {
-  const v = Math.max(0, Number(n) || 0)
-  if (v < 1000) return String(v)
-  if (v < 10_000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k'
-  if (v < 10_000_000) return (v / 1000).toFixed(v < 100_000 ? 1 : 0).replace(/\.0$/, '') + 'k'
-  return (v / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'm'
-}
-
-/// 缓存命中率（百分比文本）。入参为「全部输入」的构成三件套：
-/// 命中(cache_read) / 实收(billed) / 新写(cache_write)。命中率 = 命中 / 三者之和。
-/// 分母为 0（无任何输入）时返回 '—'，不谎报 0%。
-const cacheHitRate = (read, billed, write) => {
-  const r = Math.max(0, Number(read) || 0)
-  const total = r + Math.max(0, Number(billed) || 0) + Math.max(0, Number(write) || 0)
-  if (total <= 0) return '—'
-  const pct = (r / total) * 100
-  // 整数优先（87%）；不足 1 位小数时保留 1 位（87.5%）
-  return `${pct >= 10 || pct === 0 ? Math.round(pct) : pct.toFixed(1)}%`
-}
-
-// ---------------- 图片：粘贴 / 拖拽 → base64 ----------------
-/// 允许的图片 MIME（粘贴/拖拽过滤，非图片直接忽略）。
-const IMAGE_MIME_RE = /^image\/(png|jpe?g|gif|webp|bmp)$/i
-/// 文件名后缀兜底：部分剪贴板来源（截图工具、Office、某些浏览器）给出的 File.type 为空串，
-/// 只能靠扩展名判定是否图片；同时把后缀映射为 MIME，供 image_url data URL 使用。
-const IMAGE_EXT_MIME = {
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
-  gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp',
-}
-/// 归一化图片 MIME：优先用 File.type；为空/非 image/* 时按文件名后缀推断。
-/// 返回 null 表示判定为非图片（应忽略）。
-function imageMimeOf(file) {
-  if (!file) return null
-  const t = (file.type || '').toLowerCase()
-  if (IMAGE_MIME_RE.test(t)) return t
-  // type 为空、或为不可识别的 image/* 时，用扩展名兜底
-  const name = (file.name || '').toLowerCase()
-  const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : ''
-  return IMAGE_EXT_MIME[ext] || null
-}
-
-/// File → { mime, data, url }：data 为 base64（不含 data URL 前缀，供后端发 image_url），
-/// url 为完整 data URL（供前端 <img> 预览）。超大图（>12MB）直接拒绝，避免请求体爆掉。
-const MAX_IMAGE_BYTES = 12 * 1024 * 1024
-/// 主动压缩：长边超过该像素值时等比缩放（分辨率无关的比例压缩，不改变画面信息结构）。
-/// 1568 是主流视觉模型（GPT-4o/Claude）的分块基准，超过后再大的分辨率收益递减。
-const IMAGE_MAX_DIM = 1568
-/// 压缩后目标体积（字节）：JPEG 有损压缩的目标上限，超过则逐步降质。
-const IMAGE_TARGET_BYTES = 1.5 * 1024 * 1024
-
-/// 用 canvas 把图片等比缩放到长边 ≤ maxDim，并以 JPEG 重新编码（体积远小于原始 PNG/BMP）。
-/// 返回 { dataUrl, mime }；无法解码（如 SVG）或环境不支持时返回 null（调用方回退原图）。
-async function compressImage(dataUrl, maxDim = IMAGE_MAX_DIM, targetBytes = IMAGE_TARGET_BYTES) {
-  const img = await new Promise((resolve) => {
-    const el = new Image()
-    el.onload = () => resolve(el)
-    el.onerror = () => resolve(null)
-    el.src = dataUrl
-  })
-  if (!img || !img.width || !img.height) return null
-  const scale = Math.min(1, maxDim / Math.max(img.width, img.height))
-  const w = Math.max(1, Math.round(img.width * scale))
-  const h = Math.max(1, Math.round(img.height * scale))
-  const canvas = document.createElement('canvas')
-  canvas.width = w; canvas.height = h
-  const ctx = canvas.getContext('2d')
-  if (!ctx) return null
-  // 白底填充：PNG 透明区域转 JPEG 会变黑，先铺白避免出现黑块
-  ctx.fillStyle = '#fff'
-  ctx.fillRect(0, 0, w, h)
-  ctx.drawImage(img, 0, 0, w, h)
-  // 逐步降质：先 0.85，仍超目标体积则继续降（下限 0.5）
-  let quality = 0.85
-  let out = canvas.toDataURL('image/jpeg', quality)
-  while (out.length * 0.75 > targetBytes && quality > 0.5) {
-    quality -= 0.1
-    out = canvas.toDataURL('image/jpeg', quality)
-  }
-  return { dataUrl: out, mime: 'image/jpeg' }
-}
-
-/// File → { mime, data, url }：data 为 base64（不含 data URL 前缀，供后端发 image_url），
-/// url 为完整 data URL（供前端 <img> 预览）。
-/// 读入后**主动压缩**（等比缩放 + JPEG 重编码）以减小请求 body；压缩失败则回退原图。
-async function fileToImage(file) {
-  return new Promise((resolve) => {
-    const mime = imageMimeOf(file)
-    if (!mime) return resolve(null)
-    if (file.size > MAX_IMAGE_BYTES) return resolve({ error: `图片过大（${(file.size / 1048576).toFixed(1)}MB > 12MB）` })
-    const reader = new FileReader()
-    reader.onload = async () => {
-      const rawUrl = String(reader.result || '')
-      const comma = rawUrl.indexOf(',')
-      const rawData = comma >= 0 ? rawUrl.slice(comma + 1) : ''
-      if (!rawData) return resolve(null)
-      // data URL 自带真实 MIME（`data:image/png;base64,...`）：优先采用它，比 File.type 更可靠
-      const urlMime = /^data:([^;,]+)[;,]/.exec(rawUrl)?.[1]
-      const origMime = (urlMime && /^image\//i.test(urlMime) ? urlMime : mime)
-      // GIF（动图）跳过压缩：canvas 重编码会丢失动画，直接保留原图
-      let finalUrl = rawUrl
-      let finalMime = origMime
-      if (!/gif/i.test(origMime)) {
-        try {
-          const small = await compressImage(rawUrl)
-          if (small && small.dataUrl.length < rawUrl.length) {
-            finalUrl = small.dataUrl
-            finalMime = small.mime
-          }
-        } catch { /* 压缩失败：回退原图 */ }
-      }
-      const c = finalUrl.indexOf(',')
-      const data = c >= 0 ? finalUrl.slice(c + 1) : rawData
-      if (!data) return resolve(null)
-      resolve({ mime: finalMime, data, url: finalUrl })
-    }
-    reader.onerror = () => resolve(null)
-    reader.readAsDataURL(file)
-  })
-}
-
-/// 从粘贴/拖拽的 DataTransfer 提取图片 File 列表（不做类型转换，仅筛选）。
-/// 兼容真实剪贴板的多种形态：items(kind=file) → files；两者的 File.type 可能为空，
-/// 统一用 imageMimeOf（type + 扩展名兜底）判定。
-function pickImageFiles(dt) {
-  const out = []
-  const pushIfImage = (f) => { if (f && imageMimeOf(f)) out.push(f) }
-  const items = dt?.items
-  if (items) {
-    for (const it of items) {
-      if (it.kind !== 'file') continue
-      pushIfImage(it.getAsFile ? it.getAsFile() : null)
-    }
-  }
-  if (!out.length && dt?.files?.length) {
-    for (const f of dt.files) pushIfImage(f)
-  }
-  return out
-}
-
-// ---------------- 模糊匹配 ----------------
-/// query 是 text 的子序列即命中（如 "fs" → "find-skills"）。
-/// 返回 { score, idx }（score 越大越靠前，idx 为命中字符下标供高亮），不命中返回 null。
-function fuzzyMatch(query, text) {
-  if (!query) return { score: 0, idx: [] }
-  const t = text.toLowerCase()
-  let ti = 0, score = 0, prev = -2
-  const idx = []
-  for (const qc of query.toLowerCase()) {
-    const found = t.indexOf(qc, ti)
-    if (found < 0) return null
-    idx.push(found)
-    score += 10
-    if (found === prev + 1) score += 6                       // 连续命中
-    if (found === 0 || /[\s\-_./]/.test(t[found - 1] || '')) score += 4 // 词首命中
-    prev = found
-    ti = found + 1
-  }
-  score -= (t.length - query.length) * 0.05                  // 同分时越短越靠前
-  return { score, idx }
-}
-
-/// 按命中下标加粗渲染，用于补全候选里的模糊匹配高亮
-function Fuzzy({ text, idx }) {
-  if (!idx || !idx.length) return <>{text}</>
-  const set = new Set(idx)
-  return <>{[...text].map((c, i) => (set.has(i) ? <b key={i}>{c}</b> : c))}</>
-}
+// 图标与纯工具函数已抽到独立模块（见顶部 import），此处只保留主界面逻辑。
 
 // ---------------- Markdown 渲染体 ----------------
 const MarkdownBody = React.memo(function MarkdownBody({ html }) {
@@ -541,8 +358,6 @@ const TOOL_META = {
   computer_type: { label: '输入文本', icon: 'terminal', kind: 'name', key: 'text', prefix: '文本' },
   computer_clipboard: { label: '读取剪贴板', icon: 'file', kind: 'name' },
 }
-
-function parseJson(s) { try { return JSON.parse(s) } catch { return null } }
 
 /// 旧版历史记录的 tool 消息没存 tool_args，从同组 assistant 消息的 tool_calls 里按 call_id 回填，
 /// 让刷新/重开会话后工具行仍能显示执行了什么命令。
@@ -881,10 +696,6 @@ const ToolRow = React.memo(function ToolRow({ msg }) {
 })
 
 // ---------------- 消息 ----------------
-function fmtDuration(ms) {
-  const s = Math.max(1, Math.round(ms / 1000))
-  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${s % 60}s`
-}
 
 /// 流式中显示原始文本，避免每个 delta 都跑 marked + DOMPurify。
 /// 注意：流式与最终（Markdown）两态必须**同样剥掉开头换行**，否则 streaming→done 切换瞬间
