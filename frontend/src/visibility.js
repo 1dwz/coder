@@ -70,6 +70,34 @@ export function shouldTreatAsForegroundChange(prev, next) {
 }
 
 /**
+ * 三个 watcher 共用的监听接线：同时听 `visibilitychange` / `focus` / `pageshow`。
+ *
+ * 为什么要共用：三个来源必须**完全一致**（该约束在三份重复代码的注释里都已写明
+ * 「避免各写一遍导致漂移」）——少听一个来源，对应场景（切标签页 / 同屏切窗口 /
+ * bfcache 恢复）就会漏掉「该重对齐了」。用同一个函数接线后，增删监听来源只改一处。
+ *
+ * 状态机的初值由调用方在接线前自行取得（三者口径不同：hidden / foreground / active），
+ * 因此本函数只管接线与解绑，不碰状态。
+ *
+ * @param {object} opts `doc` / `win` 可注入（单测用）
+ * @param {() => void} check 任一来源触发时调用
+ * @returns {() => void} 取消监听；无 `doc` 时返回空操作
+ */
+function listenForegroundSources(opts, check) {
+  const doc = opts.doc || (typeof document !== 'undefined' ? document : null)
+  const win = opts.win || (typeof window !== 'undefined' ? window : null)
+  if (!doc) return () => {}
+  doc.addEventListener('visibilitychange', check)
+  win?.addEventListener?.('focus', check)
+  win?.addEventListener?.('pageshow', check)
+  return () => {
+    doc.removeEventListener('visibilitychange', check)
+    win?.removeEventListener?.('focus', check)
+    win?.removeEventListener?.('pageshow', check)
+  }
+}
+
+/**
  * 监听「页面重新可见」这一**同步**信号，回调至多每次跳变触发一次。
  *
  * 与 `watchForeground` 的关键区别：本函数只关心 hidden ↔ visible，**不关心焦点**。
@@ -87,24 +115,15 @@ export function shouldTreatAsForegroundChange(prev, next) {
  */
 export function watchVisibility(onVisible, opts = {}) {
   const doc = opts.doc || (typeof document !== 'undefined' ? document : null)
-  const win = opts.win || (typeof window !== 'undefined' ? window : null)
   if (!doc) return () => {}
 
   let wasHidden = isPageHidden(doc)
-  const check = () => {
+  return listenForegroundSources(opts, () => {
     const nowHidden = isPageHidden(doc)
     const becameVisible = wasHidden && !nowHidden
     wasHidden = nowHidden
     if (becameVisible) onVisible()
-  }
-  doc.addEventListener('visibilitychange', check)
-  win?.addEventListener?.('focus', check)
-  win?.addEventListener?.('pageshow', check)
-  return () => {
-    doc.removeEventListener('visibilitychange', check)
-    win?.removeEventListener?.('focus', check)
-    win?.removeEventListener?.('pageshow', check)
-  }
+  })
 }
 
 /**
@@ -126,24 +145,15 @@ export function watchVisibility(onVisible, opts = {}) {
  */
 export function watchForeground(onEnterForeground, opts = {}) {
   const doc = opts.doc || (typeof document !== 'undefined' ? document : null)
-  const win = opts.win || (typeof window !== 'undefined' ? window : null)
   if (!doc) return () => {}
 
   let wasForeground = isForeground(doc)
-  const check = () => {
+  return listenForegroundSources(opts, () => {
     const now = isForeground(doc)
     const entered = shouldTreatAsForegroundChange(wasForeground, now)
     wasForeground = now
     if (entered) onEnterForeground()
-  }
-  doc.addEventListener('visibilitychange', check)
-  win?.addEventListener?.('focus', check)
-  win?.addEventListener?.('pageshow', check)
-  return () => {
-    doc.removeEventListener('visibilitychange', check)
-    win?.removeEventListener?.('focus', check)
-    win?.removeEventListener?.('pageshow', check)
-  }
+  })
 }
 
 /**
@@ -173,22 +183,13 @@ export function watchForeground(onEnterForeground, opts = {}) {
  */
 export function watchActivation(onActivate, opts = {}) {
   const doc = opts.doc || (typeof document !== 'undefined' ? document : null)
-  const win = opts.win || (typeof window !== 'undefined' ? window : null)
   if (!doc) return () => {}
 
   let wasActive = isForeground(doc)
-  const check = () => {
+  return listenForegroundSources(opts, () => {
     const nowActive = isForeground(doc)
     const activated = !wasActive && nowActive
     wasActive = nowActive
     if (activated) onActivate()
-  }
-  win?.addEventListener?.('focus', check)
-  doc.addEventListener('visibilitychange', check)
-  win?.addEventListener?.('pageshow', check)
-  return () => {
-    win?.removeEventListener?.('focus', check)
-    doc.removeEventListener('visibilitychange', check)
-    win?.removeEventListener?.('pageshow', check)
-  }
+  })
 }
