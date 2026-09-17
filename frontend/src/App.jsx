@@ -425,6 +425,37 @@ export default function App() {
     setPastes(d?.pastes || [])
     setMention(null)
   }
+  /// 侧栏一个工作区块（标题行 + 其会话行）。
+  ///
+  /// 「置顶」与「工作区」两个分组逐字段渲染同一结构，只差 `pinned` 标记与
+  /// 「无会话」占位文案。此前两份手写拷贝必须同步维护（增删一个回调	tab 就漏一处），
+  /// 收敛为一个局部渲染函数。
+  function renderWsBlock({ cwd }, { pinned = false } = {}) {
+    const open = wsOpen[cwd] !== false
+    const list = pinned
+      ? (pinnedWorkspaces.find((w) => w.cwd === cwd)?.list ?? [])
+      : (wsList.find((w) => w.cwd === cwd)?.list ?? [])
+    return (
+      <div key={cwd} className="ws-block">
+        <WsRow
+          cwd={cwd} name={wsDisplayName(cwd)} pinned={pinned} open={open}
+          editing={samePath(editingWs, cwd)} editingName={editingName}
+          onToggle={() => setWsOpen((m) => ({ ...m, [cwd]: !open }))}
+          onStart={() => startSession(cwd)}
+          onPin={(e) => handleTogglePin(cwd, e)}
+          onBeginRename={(e) => beginRenameWs(cwd, e)}
+          onEditingName={setEditingName}
+          onCommitRename={(opts) => commitRenameWs(cwd, opts)}
+        />
+        {open && list.map((s) => (
+          <SessionRow key={s.id} s={s} current={current} onOpen={openSession}
+            onDelete={handleDelete} />
+        ))}
+        {open && pinned && list.length === 0 && <div className="ws-empty">暂无会话</div>}
+      </div>
+    )
+  }
+
   const refreshTools = () => getTools().then((r) => {
     // 内置工具 + MCP 外部工具（`mcp__<server>__<tool>`）+ 插件工具（`ex__<plugin>__<tool>`）合并展示
     setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
@@ -1857,28 +1888,7 @@ export default function App() {
                 <span className="side-head-title">置顶</span>
                 <span className="badge">{pinnedWorkspaces.length}</span>
               </div>
-              {pinnedOpen && pinnedWorkspaces.map(({ cwd, list }) => {
-                const open = wsOpen[cwd] !== false
-                return (
-                  <div key={cwd} className="ws-block">
-                    <WsRow
-                      cwd={cwd} name={wsDisplayName(cwd)} pinned open={open}
-                      editing={samePath(editingWs, cwd)} editingName={editingName}
-                      onToggle={() => setWsOpen((m) => ({ ...m, [cwd]: !open }))}
-                      onStart={() => startSession(cwd)}
-                      onPin={(e) => handleTogglePin(cwd, e)}
-                      onBeginRename={(e) => beginRenameWs(cwd, e)}
-                      onEditingName={setEditingName}
-                      onCommitRename={(opts) => commitRenameWs(cwd, opts)}
-                    />
-                    {open && list.map((s) => (
-                      <SessionRow key={s.id} s={s} current={current} onOpen={openSession}
-                        onDelete={handleDelete} />
-                    ))}
-                    {open && list.length === 0 && <div className="ws-empty">暂无会话</div>}
-                  </div>
-                )
-              })}
+              {pinnedOpen && pinnedWorkspaces.map((w) => renderWsBlock(w, { pinned: true }))}
             </div>
           )}
 
@@ -1889,27 +1899,7 @@ export default function App() {
               <span className="side-head-title">工作区</span>
               <span className="badge">{wsList.length}</span>
             </div>
-            {showTasks && wsList.map(({ cwd, list }) => {
-              const open = wsOpen[cwd] !== false
-              return (
-                <div key={cwd} className="ws-block">
-                  <WsRow
-                    cwd={cwd} name={wsDisplayName(cwd)} open={open}
-                    editing={samePath(editingWs, cwd)} editingName={editingName}
-                    onToggle={() => setWsOpen((m) => ({ ...m, [cwd]: !open }))}
-                    onStart={() => startSession(cwd)}
-                    onPin={(e) => handleTogglePin(cwd, e)}
-                    onBeginRename={(e) => beginRenameWs(cwd, e)}
-                    onEditingName={setEditingName}
-                    onCommitRename={(opts) => commitRenameWs(cwd, opts)}
-                  />
-                  {open && list.map((s) => (
-                    <SessionRow key={s.id} s={s} current={current} onOpen={openSession}
-                      onDelete={handleDelete} />
-                  ))}
-                </div>
-              )
-            })}
+            {showTasks && wsList.map((w) => renderWsBlock(w))}
             {userSessions.length === 0 && pinnedWorkspaces.length === 0 && <div className="empty">暂无会话</div>}
             {userSessions.length > 0 && visibleSessions.length === 0 && <div className="empty">无匹配会话</div>}
           </div>
