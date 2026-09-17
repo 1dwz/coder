@@ -13,6 +13,7 @@
 mod agent;
 mod agents;
 mod autopilot;
+mod computer;
 mod context;
 mod core_directives;
 mod db;
@@ -40,7 +41,6 @@ mod system_prompt;
 mod text;
 mod title;
 mod tool_catalog;
-mod tool_policy;
 mod tools;
 mod win_dialog;
 mod workspaces;
@@ -292,18 +292,12 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
         "插件客户端就绪"
     );
 
-    // 工具开关：按会话工作目录（`<cwd>/.coder/tools.json`）解析，与 rules/memory/mcp 同口径。
-    // 注册表本身不预读盘——首次访问某工作区时才加载，避免启动时枚举未知目录。
-    let tool_policy = Arc::new(tool_policy::ToolPolicyRegistry::new());
-    tracing::info!("工具开关就绪（按工作区解析 <cwd>/.coder/tools.json）");
-
     let state: SharedState = Arc::new(AppState {
         db: db.clone(),
         runs: Arc::new(runs::RunManager::new(db)),
         tools,
         mcp,
         plugins,
-        tool_policy,
         http,
         tool_schema_cache: tool_catalog::ToolSchemaCache::new(),
     });
@@ -328,10 +322,6 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // 插件配置监测：外部编辑/恢复 `plugins.json` 后无需重启即可生效。
     // 这是「AI 自己写 plugins.json 指向自建插件服务器、自主调试、给自己设计插件」的实现基础。
     spawn_plugin_watch(state.clone());
-
-    // 工具开关监测：外部编辑/恢复 `.coder/tools.json` 后无需重启即可生效。
-    // 该文件位于**工作区**（项目级），故用 project_dir 而非 data_dir 定位。
-    spawn_tool_policy_watch(state.clone());
 
     tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
     Ok(state)
@@ -589,37 +579,6 @@ fn spawn_plugin_watch(state: SharedState) {
     });
 }
 
-/// 工具开关配置监测任务：周期检查 `<工作区>/.coder/tools.json` 的指纹，变化即热重载。
-///
-/// 为何必须有：该配置原先只在进程启动时读一次，外部（含 AI 自己）编辑后运行中的进程
-/// 毫无感知，必须重启才生效——对 7x24 不重启的服务器等于配置永久漂移。
-///
-/// 任务自身不 panic：单轮检查/重载失败（文件被占用、权限、JSON 损坏等）只记录并跳过，
-/// 循环继续；已重载/失败均会刷新指纹，不会每轮重复触发。
-fn spawn_tool_policy_watch(state: SharedState) {
-    tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(std::time::Duration::from_secs(TOOL_POLICY_WATCH_INTERVAL_SECS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            // 只遍历**已缓存**的工作区（即本进程实际有会话在用的目录）。不能为热重载
-            // 去枚举数据库里的全部 cwd——那会让一个 5 秒周期任务随时可能退化成全表扫描。
-            let changed = state.tool_policy.reload_changed().await;
-            for path in changed {
-                tracing::info!(
-                    path = %path.display(),
-                    "工具开关配置变化，已热重载"
-                );
-            }
-        }
-    });
-}
-
-/// 工具开关配置监测轮询间隔（秒）。与 `mcp.json` / `plugins.json` 同口径：
-/// 每轮只做一次 `metadata`（不读盘），仅在指纹变化时才重读并解析。
-const TOOL_POLICY_WATCH_INTERVAL_SECS: u64 = 5;
-
 /// 把 agent::run_chat 包装成 autopilot::AgentRunner：
 /// - 每次尝试创建独立任务（run）并等待执行完成（事件写入 run_events，可回看）；
 /// - run_chat 返回 None → Err（具体原因见会话记录与日志）；
@@ -840,3 +799,4 @@ fn print_help() {
          配置详见 docs/CONFIGURATION.md"
     );
 }
+
