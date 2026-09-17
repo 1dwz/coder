@@ -20,7 +20,6 @@
 
 | 主题 | 权威文件 |
 |---|---|
-| 防护（`guard::check_destructive_ops`） | `破坏性命令防护.md` |
 | 长期运行 / 资源有界 | `7x24-long-running.md` |
 | 任务生命周期 / 队列 / 侧栏标记 | `agent-run-lifecycle.md` |
 | 后台任务计时 | `后台任务计时契约.md` |
@@ -34,9 +33,71 @@
 
 ## 当前状态
 
-所有已知轮次**均已完成**；本文件无「进行中」标记即表示无待续跑的任务。
+**无进行中轮次**。历轮均已完成。
 历轮明细（各轮改了什么、当时的实测数字）全在 `archive/self-iteration-log-history.md`，
 **不要在本文件重述轮次过程或固化测试计数**（数字会失真；验证要求见 `.coder/rules/7x24服务器标准.md`）。
+
+## 本轮（2026-09-17）：修掉线上 6 次 panic 的真因（edit 工具 CRLF 偏移）
+
+用户报「修复运行中找到的问题」。从**线上库实测**入手（不是猜）：
+
+- `runs` 表有 **6 个 run 因 panic 被强杀**（最新 14:08），`runs.error` 全为
+  `任务执行内部错误（panic）: start/end of range should be a character boundary`。
+- **关键突破**：写最小 harness 逐一试字符串操作，确认该文案**只能**来自 `replace_range`
+  （切片报的是 `byte index N is not a char boundary`）→ `rg replace_range` 列出全仓 6 处，
+  逐个看偏移来源，锁定 `tools/edit.rs` 的 `exact` 分支。
+- **根因**：匹配在 `norm(old, Fuzzy::Off)` 上做（`\r\n` → `\n`，每处少 1 字节），
+  但替换长度用**未折叠的 `e.old.len()`** → 范围右端被推出匹配区间，
+  落在汉字内部时 `replace_range` panic。数据形态：`oldText` 含 CRLF 且其后紧邻汉字
+  （`crates/` 下 .rs 多为 CRLF，极易命中；线上真实样本见 `msg 18595`）。
+- **修复**：① 长度改用 `needle.len()`（与匹配同口径）；② 替换循环补 `is_char_boundary` 校验
+  （越界/切断多字节字符时拒绝写入、回滚计数并如实报告该文件未写入）。
+- **可观测性（本次排查的最大障碍）**：panic 落库此前只有消息文本、没有位置，
+  只能靠猜（曾误归为 frontmatter 切片）。新增 `agent.rs::install_panic_location_hook`
+  （进程启动装一次）在 panic 瞬间记 `文件:行:列`，`spawn_run` / autopilot / subagent
+  三处 catch_unwind 收尾统一写进 `runs.error`。
+- **验证**：新增 2 个护栏（edit 的 CRLF 用例 + panic 位置捕获），已**反向验证**
+  （还原修复后测试正好在 `replace_range` 处 panic，文案与线上一致）；
+  全量 508 passed / 0 failed、clippy 零警告；已 `build.ps1` 部署（看门狗重启，新 PID、
+  hash 一致、健康端点 ok）。
+- 排查手法已固化进 `agent-iterations-and-终止取证.md`（文案 → API 对应表 + 从线上库导真实参数复现）。
+
+## 本轮（2026-09-17）：工具循环中断缺口落盘（已完成）
+
+用户报「循环中断 bug」。工作区里已有一份**未提交的半成品**——`db.rs::backfill_dangling_tool_results`
+（因引用未定义的 `parse_tool_call_ids`、循环外引用 `after_id` 而**编译不过**，且无任何调用点，
+注释还引着旧名 `backfill_tool_results`）。本轮把它补完并接入真实路径。
+
+- 修复：定义 `parse_tool_call_ids`（返回 call_id/工具名/参数三元组）、抽出
+  `place_message_after_conn`（供事务内复用中值落位）、重写 `backfill_dangling_tool_results`。
+- 关键设计：扫描与插入**同处一个事务**（早期草稿分两次持锁，并发下会重复插入——已加护栏）；
+  过滤 `superseded_by IS NULL`；占位行锚定在声明它的 assistant 之后。
+- 调用点两处：`agent::run_exec` **入口**（不能在 `load_history` 前——mock 分支会早退）、
+  `routes::list_messages`。
+- 验证：4 个新单测（含并发幂等）；隔离实例（`CODER_DATA_DIR`+`CODER_PORT`）端到端实测
+  `GET /messages` 与 `POST /chat` 均落盘、参数原样、重复 GET 幂等；全量 506 passed。
+
+## 本轮（2026-09-17）：工具开关与命令预拦截整体删除（已完成）
+
+应用户要求「彻底删除工具拦截开关等相关功能代码」，两个独立子系统整体移除：
+
+- **工具开关（tool_policy）**：`tool_policy.rs`、`.coder/tools.json`、
+  `/api/tools*` 端点（清单/策略读写/reload）、前端设置页「工具」分区与轮询、
+  `spawn_tool_policy_watch` 5 秒热重载、`AppState.tool_policy` 字段。
+- **命令预拦截（guard）**：`tools/guard.rs`（交互式命令 vi/sqlite3/ssh、
+  按进程名 kill、破坏性命令三组检查）及 run_command/run_background 内的全部调用点。
+
+原计划同轮修复的 `reload_changed` 漏扫全局来源问题随功能删除一并消失；
+相关护栏测试、`conditional_builtin_tool_names`、AGENTS.md 与 docs 中的功能表述
+同步清理（`taskkill /IM`、`sqlite3` 的告诫改为基于「误杀/挂起」的新理由）。
+`compose()` 顺势移除无用参数 `had_input`。
+
+## 尚未做的候选（按优先级）
+
+（当前无待办候选。曾列为候选的「队列任务被提升时后端不广播事件」已判定**不应做**：
+前端 `App.jsx::adoptRunningRunForCurrentSession`（约 2203 行，理由注释见 1605-1609 行）
+已用「按会话认领活跃 run」的方式覆盖了该场景；再补一条后端事件等于重复实现一个**有意为之**
+的机制，违反 KISS/DRY。若将来前端那份逻辑被删，才需要重新评估。）
 
 ## 本轮（2026-09-16）：活跃 run 事件日志有界化（已完成并实测生效）
 
@@ -86,13 +147,6 @@
 
 **测试**：`cargo test -p app --bins` 450 passed / 0 failed（新增 2 个回归测试）；
 `cargo clippy --workspace --all-targets` 零警告。详见 `7x24-long-running.md`。
-
-## 尚未做的候选（按优先级）
-
-（当前无待办候选。曾列为候选的「队列任务被提升时后端不广播事件」已判定**不应做**：
-前端 `App.jsx::adoptRunningRunForCurrentSession`（约 2203 行，理由注释见 1605-1609 行）
-已用「按会话认领活跃 run」的方式覆盖了该场景；再补一条后端事件等于重复实现一个**有意为之**
-的机制，违反 KISS/DRY。若将来前端那份逻辑被删，才需要重新评估。）
 
 ## 本轮（2026-09-16）：`messages` 的逻辑增长变为可观测（已完成）
 

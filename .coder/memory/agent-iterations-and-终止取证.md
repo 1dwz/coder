@@ -15,6 +15,13 @@
 取证结果：`runs.error` = `任务执行内部错误（panic）: start of range should be a character boundary`。
 与迭代上限**毫无关系**。用户当时怀疑「计数的是整个会话的调用次数」——**该怀疑不成立**（见下）。
 
+> 该文案的真因 2026-09-17 才定位成功（edit 工具旧文本长度口径不一致，非 frontmatter）；
+> 关键突破是「用 `catch_unwind` 逐一试 API、确认该文案唯一对应 `replace_range`」。
+> 详见下文「已验证的真实 panic（二）」与「排查手法」。
+>
+> **落库已含位置（2026-09-17 起）**：`agent.rs::install_panic_location_hook` 在 panic 瞬间记
+> `文件:行:列`，三处 catch_unwind 收尾写进 `runs.error`（此前只有消息文本，排查只能靠猜）。
+
 ## 迭代计数器是 per-run 的，不存在「跨会话累计」
 
 - `agent.rs::run_exec` 内声明：`tool_rounds` / `tool_failures` / `iterations` 全是 `let mut` 局部变量。
@@ -53,7 +60,7 @@
 
 ## 取证脚本模板（只读，避免污染库）
 
-`sqlite3` CLI 在本机被 `interactive-tty` 规则拦截，用 Python 只读连接：
+`sqlite3` CLI 在本机被 `interactive-tty` 规则拦截（当时如此；该预拦截已于 2026-09-17 删除），用 Python 只读连接：
 
 ```python
 import sqlite3, os
@@ -118,10 +125,31 @@ for r in c.execute("SELECT id,status,phase,error FROM runs WHERE status='error'"
 - 成因：用 `find("\n---")` 定位结束符后按**固定偏移 4** 切片：
   `&after_open[i + 4..]`。当 `\n---` 后紧跟**多字节字符**（如汉字）时，偏移落在字符内部，
   触发 `byte index N is not a char boundary`（旧版 Rust 文案为
-  `start of range should be a character boundary`）。
-- 触发条件：frontmatter 正文里**行内**出现 `---` 且其后紧邻中文/emoji。
-  用户当时正在编辑含中文的 `.md` 记忆/规则文件，因此反复命中。
-- 修复：只在**整行** trim 后等于 `---` 时结束 frontmatter（`find_frontmatter_end`），
+  `start of range should be- **通用教训**：任何 `&s[a..b]` 只要 `a`/`b` 来自手写算术（`+4`、`+1`）就有越界风险；
+  一律改用 `str::find` / `split_once` / `strip_prefix` 推导下标，或先 `is_char_boundary` 回退。
+
+## 已验证的真实 panic（二）：edit 工具旧文本长度口径不一致（2026-09-17 修复，最常复发的一条）
+
+- **位置**：`tools/edit.rs::run` 的 `exact` 分支（替换循环 `next.replace_range` 处爆）。
+- **文案定位法（重要）**：panic 文案本身就能区分来源——
+  - `start/end of range should be a character boundary` → **只能**来自 `replace_range`（含 `String::truncate` 是 `assertion failed`）；
+  - `byte index N is not a char boundary` / `is inside 'x' (bytes a..b of string)` → 来自**切片** `&s[a..b]` / `split_at`。
+  （实测见下「排查手法」；旧记录把本 panic 误归为 frontmatter 切片，就是没做这一步。）
+- **成因**：匹配在**归一化文本**上做（`norm(old, Fuzzy::Off)` 把 `\r\n`/`\r` 折叠为 `\n`，每处少 1 字节），
+  但替换长度用的是**未折叠的 `e.old.len()`** → 范围右端被推出匹配区间；
+  落在多字节字符（汉字）内部时 `replace_range` 直接 panic。
+- **触发条件（实测数据形态）**：`oldText` 含 CRLF（模型从 CRLF 文件直接复制）**且其后紧邻汉字**。
+  `crates/` 下多数 .rs 是 CRLF（`core.autocrlf=true`），所以极易命中。
+- **修复**：长度改用归一化后的 `needle.len()`（与匹配同口径）；替换循环补
+  `is_char_boundary` 校验（越界/切断多字节字符时拒绝写入、回滚计数并如实报告该文件未写入）。
+- **护栏测试**：`tools::edit::tests::CRLF老文本的长度按归一化算不得panic`
+  （已反向验证：还原修复后测试正好在 `replace_range` 处 panic，文案与线上一致）。
+- **排查手法（本文件新增，排查同类问题时照做）**：
+  1. 不许猜。先写最小 harness 用 `catch_unwind` 逐一试各种字符串操作，
+     确认该文案**唯一**对应哪个 API（本次据此排除切片、锁定 `replace_range`，
+     再按 `rg replace_range` 列出全仓 6 个候选，逐个看偏移来源）。
+  2. 从线上库把**真实参数**（`messages.tool_calls` 的 args）导出来复现，比凭空造例快得多
+     （本次靠 `msg 18595` 的 oldText 含 CRLF 直接锁定形态）。 时结束 frontmatter（`find_frontmatter_end`），
   下标全部由 `str::find` 推导，不做手写算术偏移。
 - 护栏测试：`行内三横线不触发字符边界panic` / `frontmatter结束符必须整行匹配` /
   `frontmatter解析对多字节正文健壮`。
