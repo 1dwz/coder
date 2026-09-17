@@ -2509,16 +2509,16 @@ export default function App() {
                 <div className="settings-panel-head"><span>通用</span></div>
                 <label>Agent 最大迭代次数（一轮 LLM 调用 + 工具执行计一次）</label>
                 <input type="number" min="0" step="1" value={settings.max_iterations ?? ''}
-                  placeholder="默认 200"
+                  placeholder="0 = 不限制"
                   onChange={(e) => {
-                    // 空串必须与 0 区分：空 = 未设置（回落默认 200），0 = 不限制。
-                    // `Number('') || 0` 会把「清空输入框」变成「不限制」，与文案相反。
+                    // 空串与 0 都表示「不限制」：空串提交 null（删除该设置），0 原样落库。
+                    // 写库后回显都是 0，语义等价。
                     const v = e.target.value.trim()
                     setSettings({ ...settings, max_iterations: v === '' ? null : Math.max(0, Math.floor(Number(v) || 0)) })
                   }} />
                 <p className="hint">
-                  留空 = 默认 200；填 <code>0</code> = <b>不限制</b>（由模型自行结束）；
-                  填 N = 最多 N 轮。达到上限时会给出明确的终止原因与建议。
+                  默认 <b>不限制</b>（一次对话的轮数由模型自行结束，不会被隐藏上限截断）；
+                  填 <code>0</code> 或留空 = 不限制；填 N = 最多 N 轮。达到上限时会给出明确的终止原因与建议。
                 </p>
 
                 <label>技能目录（Skills）</label>

@@ -24,7 +24,7 @@ impl Db {
     /// 删除一条设置，使其回到「未设置」状态（读取端据此走各自的默认值分支）。
     ///
     /// 与 `set_setting(k, "")` 的区别：空串会被 `max_iterations_opt` 之类当作未设置，
-    /// 但对「有默认值且空串与缺失语义不同」的键，留一条空记录会让 `get_setting`
+    /// 但对「空串与缺失语义不同」的键，留一条空记录会让 `get_setting`
     /// 返回 `Some("")` 而非 `None`，使「是否配置过」的判定失真。故提供显式删除。
     pub fn delete_setting(&self, key: &str) -> anyhow::Result<()> {
         self.lock()?

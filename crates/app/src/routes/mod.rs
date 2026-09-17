@@ -575,9 +575,9 @@ async fn get_settings(State(state): State<SharedState>) -> Response {
             }),
         llm_models: crate::settings::load_models(&state.db),
         llm_active: get("llm_active"),
-        // 回传**原始**存储值（未设置时回落默认 200，显式 0 就回传 0）。
-        // 不能用 `max_iterations()`——它把 0 投影成 usize::MAX 供循环使用，
-        // 回传后设置页会显示一个天文数字，用户无从判断自己填的是「不限制」。
+        // 回传**原始**存储值：不限制（未设置 / 非法 / 显式 0）一律回传 0，显式 N 回传 N。
+        // 不能用 `max_iterations_opt`——它把「不限制」投影成 `None`，回传后设置页
+        // 会把 `null` 与「清空输入框」混为一谈。
         max_iterations: crate::settings::max_iterations_raw(&state.db),
         lan_enabled,
         lan_urls,
@@ -712,10 +712,10 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
         put("skills_dir", &req.skills_dir)?;
         if let Some(n) = req.max_iterations {
             match n {
-                // 显式数字：原样落库（读取端三态解释：0 = 不限制 / N = 上限 N）。
-                // **不得**把 0 改写成默认值——那会让「无限」静默退化为 200 轮上限。
+                // 显式数字：原样落库（读取端解释：0 = 不限制 / N = 上限 N）。
+                // **不得**把 0 改写成别的值——那会让「无限」静默退化。
                 Some(n) => state.db.set_setting("max_iterations", &n.to_string())?,
-                // 显式 null = 清空该设置 → 回到「未设置」，读取端回落默认 200。
+                // 显式 null = 清空该设置 → 回到「未设置」，读取端同样解释为不限制。
                 None => {
                     state.db.delete_setting("max_iterations")?;
                 }

@@ -51,31 +51,27 @@ fn 会话级模型解析_优先级与失效回落() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 三态语义：未设置 → 默认 200；显式 0 → 不限制（None）；N → Some(N)。
-/// 这是「填 0 想无限」曾经的失效点：旧实现把 0 与未设置都当默认值。
+/// 三态语义（**默认不限制**）：不限制（未设置 / 非法 / 显式 0）→ `None`；N → `Some(N)`。
+/// 旧实现把「未设置」当 200 轮上限，导致对话被一个隐藏常量截断。
 #[test]
-fn 最大迭代次数三态语义() {
+fn 最大迭代次数默认不限制() {
     let (db, dir) = tmp_db("coder-test-max-iter");
-    // 未设置 → 默认上限（有限）
-    assert_eq!(max_iterations_opt(&db), Some(DEFAULT_MAX_ITERATIONS));
-    assert_eq!(max_iterations_raw(&db), DEFAULT_MAX_ITERATIONS);
+    // 未设置 → 不限制
+    assert_eq!(max_iterations_opt(&db), None, "未设置必须表示不限制");
+    assert_eq!(max_iterations_raw(&db), 0, "设置页回显 0 表示不限制");
     // 显式 0 → 不限制
     db.set_setting("max_iterations", "0").unwrap();
     assert_eq!(max_iterations_opt(&db), None, "0 必须表示不限制");
     assert_eq!(max_iterations_raw(&db), 0, "设置页必须回显原始 0");
-    // 显式 N → 上限 N（真实生效，不再是默认 200）
+    // 显式 N → 上限 N（用户仍可主动设一个硬上限）
     db.set_setting("max_iterations", "5000").unwrap();
     assert_eq!(max_iterations_opt(&db), Some(5000));
     assert_eq!(max_iterations_raw(&db), 5000);
-    // 非法值 → 回落默认，不 panic
+    // 非法值 → 同样不限制，不 panic
     for bad in ["", "  ", "-1", "abc", "1e999", "999999999999999999999999"] {
         db.set_setting("max_iterations", bad).unwrap();
-        assert_eq!(
-            max_iterations_opt(&db),
-            Some(DEFAULT_MAX_ITERATIONS),
-            "非法值 {bad:?} 应回落默认"
-        );
-        assert_eq!(max_iterations_raw(&db), DEFAULT_MAX_ITERATIONS);
+        assert_eq!(max_iterations_opt(&db), None, "非法值 {bad:?} 应回落不限制");
+        assert_eq!(max_iterations_raw(&db), 0);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

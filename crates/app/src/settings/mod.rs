@@ -92,45 +92,33 @@ pub fn active_model_for_session(db: &Db, session_id: Option<&str>) -> Option<Mod
     Some(pick)
 }
 
-/// Agent 最大迭代次数默认值（设置项 max_iterations，未设置/非法 = 默认 200）
-pub const DEFAULT_MAX_ITERATIONS: usize = 200;
-
 /// 解析「最大迭代次数」设置。
 ///
-/// 语义（三态，与设置页文案一致）：
-/// - **未设置**（settings 无该键）→ `DEFAULT_MAX_ITERATIONS`（200）
-/// - **0** → `None`，表示**不限制**（由用户按「无限迭代」显式选择）
-/// - **N > 0** → `Some(N)`
+/// 语义（**默认不限制**，与设置页文案一致）：
+/// - **未设置**（settings 无该键）→ `None`，即**不限制**
+/// - **非法值**（负号、超大数溢出、非数字）→ `None`，即不限制（绝不 panic）
+/// - **0** → `None`，表示**不限制**
+/// - **N > 0** → `Some(N)`，上限 N
 ///
-/// 注意「未设置」与「显式填 0」是**两种不同语义**：前者回落默认 200，
-/// 后者是用户主动要求的无限循环。旧实现把两者都当默认值，导致「填 0 想无限」
-/// 被静默降级为 200 轮上限（用户只能看到任务莫名终止）。
+/// 默认「不限制」是刻意的：一次对话的轮数不应被宿主隐藏常量截断，
+/// 由模型自行结束（或用户显式设上限）。用户仍可填 N 得到一个硬上限。
 ///
-/// 非法值（负号、超大数溢出、非数字）一律回落默认值，绝不 panic。
+/// 三态中「未设置/非法」与「显式 0」都投影为 `None`，语义等价（都是不限制）；
+/// 这与旧版的「未设置 → 200」相反，不要再改回去。
 pub fn max_iterations_opt(db: &Db) -> Option<usize> {
-    let raw = get(db, "max_iterations");
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return Some(DEFAULT_MAX_ITERATIONS); // 未设置 → 默认上限
-    }
-    match raw.parse::<usize>() {
-        Ok(0) => None,                       // 显式 0 → 不限制
-        Ok(n) => Some(n),                    // 显式 N → 上限 N
-        Err(_) => Some(DEFAULT_MAX_ITERATIONS), // 非法 → 回落默认，不 panic
+    match get(db, "max_iterations").trim().parse::<usize>() {
+        Ok(0) => None,            // 显式 0 → 不限制
+        Ok(n) => Some(n),         // 显式 N → 上限 N
+        Err(_) => None,           // 未设置 / 非法 → 不限制（默认），不 panic
     }
 }
 
-/// 供设置页回显的**原始**取值：未设置 / 非法 → `DEFAULT_MAX_ITERATIONS`，
-/// 显式 0 → 0（前端据此显示「不限制」），显式 N → N。
+/// 供设置页回显的**原始**取值：不限制（未设置 / 非法）→ `0`，显式 N → N。
 ///
-/// 与 `max_iterations_opt` 的区别仅在于「0 的呈现」：循环侧需要 `None`（无上限），
-/// 设置页需要 `0`（用户填的就是 0）。两者共用同一份解析，避免口径分叉。
+/// 与 `max_iterations_opt` 的区别仅在于「不限制的呈现」：循环侧需要 `None`，
+/// 设置页需要 `0`（输入框显示 0 = 不限制）。两者共用同一份解析，避免口径分叉。
 pub fn max_iterations_raw(db: &Db) -> usize {
-    let raw = get(db, "max_iterations");
-    match raw.trim().parse::<usize>() {
-        Ok(n) => n,
-        Err(_) => DEFAULT_MAX_ITERATIONS,
-    }
+    max_iterations_opt(db).unwrap_or(0)
 }
 
 /// 保存：写 llm_models / llm_active，并同步旧字段（llm_base_url 等）保持兼容。

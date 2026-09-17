@@ -15,7 +15,7 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | `llm_models` | JSON 数组，全部模型配置（`ModelCfg`） |
 | `llm_active` | 当前激活的模型名（对应 `llm_models[].name`） |
 | `skills_dir` | 技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`） |
-| `max_iterations` | Agent 单轮对话最大迭代次数（默认 200，0/未设置恢复默认） |
+| `max_iterations` | Agent 单轮对话最大迭代次数（**默认不限制**；`0` / 未设置 = 不限制，填 `N` = 最多 N 轮） |
 
 > 兼容旧版单模型字段：`llm_models` 缺失时会从 `llm_base_url` / `llm_api_key` / `llm_model` 合成；保存时也会反向同步旧字段。
 

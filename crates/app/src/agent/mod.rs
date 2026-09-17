@@ -747,9 +747,9 @@ async fn run_exec(
     // 诊断计数：达到迭代上限时用于判断是否陷入「工具反复失败」的循环，给出可操作建议
     let mut tool_rounds: usize = 0;
     let mut tool_failures: usize = 0;
-    // 实际已执行的轮数。上限为 `None`（设置 0 = 不限制）时此循环不设硬上限，
-    // 仅靠取消信号 / 正常收尾 / 各条错误路径退出——用户显式选择「无限」即表示
-    // 接受「由模型自己停下来」，不应再被一个隐藏常量截断。
+    // 实际已执行的轮数。上限为 `None`（**默认**，即不限制）时此循环不设硬上限，
+    // 仅靠取消信号 / 正常收尾 / 各条错误路径退出——一次对话的轮数不应被宿主隐藏常量截断，
+    // 应由模型自行结束（或用户显式设上限 N）。
     let mut iterations: usize = 0;
 
     loop {
@@ -963,8 +963,9 @@ async fn run_exec(
         return Some(text);
     }
 
-    // 走到这里说明循环是因为「用尽迭代上限」而退出的（其他退出路径都带 return）。
-    // `max_iterations` 为 None 时循环只可能被 return 退出，故此处必有 Some。
+    // 走到这里只可能是「用尽迭代上限」（其他退出路径都带 return）。
+    // 默认不限制时 `max_iterations` 为 None，循环只能被 return 退出，
+    // 因此 `Some(limit)` 分支仅在用户显式设过上限时到达。
     let msg = match max_iterations {
         Some(limit) => iteration_limit_message(limit, tool_rounds, tool_failures),
         None => format!(
