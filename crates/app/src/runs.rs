@@ -439,20 +439,27 @@ mod tests {
     use super::*;
     use crate::db::Db;
 
-    /// `RunSink::last_error` 必须在 emit(Error) 后保留文案，供终态落库；
-    /// 非错误事件不得覆盖它，且初始为 None。
-    #[test]
-    fn sink_记录最近错误文案() {
-        let dir = std::env::temp_dir().join(format!("coder-runs-sink-{}", std::process::id()));
+    /// 造一个「已注册活跃 entry」的场景：返回 `(RunManager, sink, db, run_id, session_id, 临时目录)`。
+    ///
+    /// 两个测试都要先建库 → 建会话 → 造 run → `ensure_active`，这段装配此前被抄了两遍。
+    fn active_run(tag: &str) -> (RunManager, RunSink, Db, String, String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("coder-runs-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let db = Db::open(&dir).unwrap();
         let s = db.create_session(r"D:\tmp\demo").unwrap();
         let run = db.create_run(&s.id, "hi", None, None).unwrap();
-
         let rm = RunManager::new(db.clone());
         let sink = rm
             .ensure_active(&run.id, &s.id)
             .expect("应能注册活跃 entry");
+        (rm, sink, db, run.id, s.id, dir)
+    }
+
+    /// `RunSink::last_error` 必须在 emit(Error) 后保留文案，供终态落库；
+    /// 非错误事件不得覆盖它，且初始为 None。
+    #[test]
+    fn sink_记录最近错误文案() {
+        let (rm, sink, db, run_id, _sid, dir) = active_run("sink");
 
         assert_eq!(sink.last_error(), None, "初始无错误");
 
@@ -472,13 +479,13 @@ mod tests {
         assert_eq!(sink.last_error().as_deref(), Some("第二次错误"));
 
         // 事件确实落库（Error 事件在 run_events 中可重放）
-        let events = db.list_run_events(&run.id, 0).unwrap();
+        let events = db.list_run_events(&run_id, 0).unwrap();
         assert!(
             events.iter().any(|e| e.payload.contains("第二次错误")),
             "错误事件应写日志"
         );
 
-        rm.finish(&run.id);
+        rm.finish(&run_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -566,37 +573,28 @@ mod tests {
     /// 否则会留下永远无人消费的孤儿输入。
     #[test]
     fn 补入输入落库与内存队列一致() {
-        let dir = std::env::temp_dir().join(format!("coder-runs-input-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let db = Db::open(&dir).unwrap();
-        let s = db.create_session(r"D:\tmp\demo").unwrap();
-        let run = db.create_run(&s.id, "hi", None, None).unwrap();
-
-        let rm = RunManager::new(db.clone());
-        let sink = rm
-            .ensure_active(&run.id, &s.id)
-            .expect("应能注册活跃 entry");
+        let (rm, sink, db, run_id, sid, dir) = active_run("input");
 
         // 入队两条 → 内存与库各有两条（库是权威，重启可恢复）
         let a = rm
-            .request_input(&run.id, &s.id, "第一条纠偏", None, None)
+            .request_input(&run_id, &sid, "第一条纠偏", None, None)
             .unwrap()
             .unwrap();
         let b = rm
             .request_input(
-                &run.id,
-                &s.id,
+                &run_id,
+                &sid,
                 "第二条补充",
                 Some(r#"[{"mime":"image/png","data":"AA=="}]"#),
                 None,
             )
             .unwrap()
             .unwrap();
-        assert_eq!(a.run_id, run.id);
+        assert_eq!(a.run_id, run_id);
         assert!(a.images.is_none());
         assert!(b.images.is_some(), "图片应一并落库");
 
-        let rows = db.list_run_inputs(&run.id).unwrap();
+        let rows = db.list_run_inputs(&run_id).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| !r.consumed));
 
@@ -608,15 +606,15 @@ mod tests {
         assert!(sink.take_inputs().is_empty(), "排空后不得再取到");
 
         // 无活跃 entry → 拒绝且不入库
-        rm.finish(&run.id);
+        rm.finish(&run_id);
         assert!(
-            rm.request_input(&run.id, &s.id, "任务已结束", None, None)
+            rm.request_input(&run_id, &sid, "任务已结束", None, None)
                 .unwrap()
                 .is_none(),
             "无活跃 entry 必须返回 None"
         );
         assert_eq!(
-            db.list_run_inputs(&run.id).unwrap().len(),
+            db.list_run_inputs(&run_id).unwrap().len(),
             2,
             "拒绝路径不得写库"
         );
