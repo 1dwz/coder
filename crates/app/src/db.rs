@@ -379,6 +379,76 @@ fn now() -> String {
     Local::now().to_rfc3339()
 }
 
+/// 解析 `messages.tool_calls` 列的原始 JSON（assistant 消息落库的 `Vec<ToolCall>` 序列化），
+/// 提取 `(call_id, 工具名, 参数)` 三元组列表。
+///
+/// 格式与 `agent.rs` 落库时 `serde_json::to_string(&calls)` 的输出一致：
+/// `[{"id":"call_x","type":"function","function":{"name":"read_file","arguments":"..."}}]`。
+/// `arguments` 缺失/非字符串时返回空串（不阻断，调用方用 `{}` 兜底）。
+///
+/// 解析失败返回 `None`（调用方跳过该行），不因单条脏数据阻断整体补写。
+fn parse_tool_call_ids(raw: &str) -> Option<Vec<(String, String, String)>> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let arr = v.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let id = item.get("id")?.as_str()?.to_string();
+        let func = item.get("function")?;
+        let name = func.get("name")?.as_str()?.to_string();
+        let args = func
+            .get("arguments")
+            .and_then(|a| a.as_str())
+            .unwrap_or("")
+            .to_string();
+        out.push((id, name, args));
+    }
+    Some(out)
+}
+
+/// 把消息放到 `anchor_id` 之后（表层顺序取锚点与后继的中值）。
+///
+/// 从 [`Db::place_message_after`] 抽出，使其可在**已持有事务**的调用点复用
+/// （事务与 `Connection` 同接口，但类型不同，无法直接传递 `&self`）。
+/// 锚点不存在 / 不属于该会话时不做任何改动（保持普通追加语义）。
+fn place_message_after_conn(
+    conn: &Connection,
+    session_id: &str,
+    message_id: i64,
+    anchor_id: i64,
+) -> anyhow::Result<()> {
+    // 锚点必须属于本会话，否则两端取值会跨会话串味（surface_seq 是全局单调的）。
+    let anchor_seq: Option<Option<f64>> = conn
+        .query_row(
+            "SELECT surface_seq FROM messages WHERE id=?1 AND session_id=?2",
+            rusqlite::params![anchor_id, session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(anchor_seq) = anchor_seq else {
+        return Ok(());
+    };
+    let a = anchor_seq.unwrap_or(anchor_id as f64);
+    // 后继 = 表层顺序严格大于锚点的最近一条；取中值即可保证严格落在两者之间。
+    let next: Option<f64> = conn
+        .query_row(
+            "SELECT COALESCE(surface_seq, CAST(id AS REAL)) AS s FROM messages
+             WHERE session_id=?1 AND COALESCE(surface_seq, CAST(id AS REAL)) > ?2
+             ORDER BY s LIMIT 1",
+            rusqlite::params![session_id, a],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let b = next.unwrap_or(a + 1.0);
+    let mid = (a + b) / 2.0;
+    // 中值退化为端点（浮点精度耗尽）时只能追加到末尾，避免退化成相等而破坏严格次序。
+    let placed = if mid > a && mid < b { mid } else { a + 1.0 };
+    conn.execute(
+        "UPDATE messages SET surface_seq=?2 WHERE id=?1 AND session_id=?3",
+        rusqlite::params![message_id, placed, session_id],
+    )?;
+    Ok(())
+}
+
 /// 建唯一索引前的脏数据清理：同一会话若已有多个活跃 run（并发竞态的历史遗留），
 /// 只保留最新一个（`created_at`/`id` 最大），其余标记为 `cancelled`。
 ///
@@ -720,6 +790,108 @@ impl Db {
             let rows = stmt.query_map([], row_to_run)?;
             Ok(rows.collect::<Result<_, _>>()?)
         })
+    }
+
+    /// 为「声明了工具调用但没有对应结果」的 assistant 消息补写显式占位 tool 结果。
+    ///
+    /// **为什么必须在写入侧做**：工具循环里 assistant(tool_calls) 先入库、tool 结果后入库
+    /// （见 `agent.rs` 的 `insert_message` 调用点）。进程在两者之间被杀（本项目自迭代构建
+    /// 时看门狗重启正是这种情形）就会在 DB 里永久留下「有调用无结果」的缺口。
+    ///
+    /// 旧实现只在**读取侧**用 `heal_orphan_tool_calls` 自愈内存序列，DB 里的缺口从不落盘，
+    /// 于是：① 用户重新打开会话看到的是「助手说了要做但什么都没发生」，无从判断是被中断；
+    /// ② 缺口只能靠每次重放时重新推断，属隐性状态。
+    ///
+    /// 本函数把占位结果**落盘**，使中断成为可持久化、可展示的事实。
+    /// 只补缺失项，绝不改写已有结果；幂等（已补过的 call_id 不再重复插入）。
+    ///
+    /// **并发安全**：扫描与插入在**同一次持锁 + 单事务**内完成。若像早期草稿那样
+    /// 「先持锁扫描、释放后逐条插入」，两个并发调用（多标签页 GET `/messages`、
+    /// 或 `run_exec` 与 GET 并发）会各自扫出同一缺口、各自插入一遍，同一 call_id 得到
+    /// 多条占位行。单事务下第二个调用看到的是已补写的行，自然幂等。
+    ///
+    /// 补写的占位行按 `surface_seq` 中值鎢定在声明它的 assistant 之后（与
+    /// [`Db::insert_message_after`] 同一算法），保证展示顺序不依赖 id；忽略已被压缩取代
+    /// （`superseded_by` 非空）的声明——那段历史不再进上下文，补写只会制造游离 tool 行。
+    ///
+    /// 返回补写的条数。
+    pub fn backfill_dangling_tool_results(
+        &self,
+        session_id: &str,
+        reason: &str,
+    ) -> anyhow::Result<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        // 声明过的调用 → (call_id, assistant 行 id, 工具名, 参数 JSON)；已有结果的 call_id
+        let mut declared: Vec<(String, i64, String, String)> = Vec::new();
+        let mut answered: std::collections::HashSet<String> = std::collections::HashSet::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, role, tool_calls, tool_call_id FROM messages\n                 WHERE session_id=?1 AND superseded_by IS NULL\n                 ORDER BY COALESCE(surface_seq, id) ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([session_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (id, role, calls, call_id) = row?;
+                match role.as_str() {
+                    "assistant" => {
+                        let Some(raw) = calls else { continue };
+                        let Some(arr) = parse_tool_call_ids(&raw) else {
+                            continue;
+                        };
+                        for (cid, name, args) in arr {
+                            declared.push((cid, id, name, args));
+                        }
+                    }
+                    "tool" => {
+                        if let Some(cid) = call_id {
+                            answered.insert(cid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let missing: Vec<(String, i64, String, String)> = declared
+            .into_iter()
+            .filter(|(cid, _, _, _)| !answered.contains(cid))
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        let ts = now();
+        let mut backfilled = 0usize;
+        // 同一 assistant 声明多个缺失调用时的顺序锚：下一条鎢定刚插入的行，
+        // 而非仍鎢 assistant（否则多条会挤向同一中值、次序不确定）。
+        let mut order_anchor: Option<(i64, i64)> = None; // (assistant 行 id, 上次插入行 id)
+        for (cid, after_id, name, args) in &missing {
+            let text = format!(
+                "{{\"ok\":false,\"error\":\"工具结果缺失：{reason}；调用 {cid}（{name}）未返回结果。\"}}"
+            );
+            // 参数原样带入（供前端回放命令摘要）；解析失败时用空对象占位。
+            let args_json = if args.is_empty() { "{}" } else { args.as_str() };
+            let _inserted = tx.execute(
+                "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, images, kind, created_at)\n                 VALUES(?1,'tool',NULL,NULL,?2,?3,?4,?5,NULL,NULL,NULL,NULL,NULL,NULL,NULL,?6)",
+                rusqlite::params![session_id, cid, name, args_json, text, ts],
+            )?;
+            let new_id = tx.last_insert_rowid();
+            // 表层顺序：鎢点（上一次插入行 / assistant）之后的中值。
+            let anchor_id: i64 = match order_anchor {
+                Some((prev_after, inserted_id)) if prev_after == *after_id => inserted_id,
+                _ => *after_id,
+            };
+            place_message_after_conn(&tx, session_id, new_id, anchor_id)?;
+            order_anchor = Some((*after_id, new_id));
+            backfilled += 1;
+        }
+        tx.commit()?;
+        Ok(backfilled)
     }
 
     /// 更新任务状态（running/phase 等，不改终态列）。
@@ -1162,37 +1334,7 @@ impl Db {
         anchor_id: i64,
     ) -> anyhow::Result<()> {
         let conn = self.lock()?;
-        // 锚点必须属于本会话，否则两端取值会跨会话串味（surface_seq 是全局单调的）。
-        let anchor_seq: Option<Option<f64>> = conn
-            .query_row(
-                "SELECT surface_seq FROM messages WHERE id=?1 AND session_id=?2",
-                rusqlite::params![anchor_id, session_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(anchor_seq) = anchor_seq else {
-            return Ok(());
-        };
-        let a = anchor_seq.unwrap_or(anchor_id as f64);
-        // 后继 = 表层顺序严格大于锚点的最近一条；取中值即可保证严格落在两者之间。
-        let next: Option<f64> = conn
-            .query_row(
-                "SELECT COALESCE(surface_seq, CAST(id AS REAL)) AS s FROM messages
-                 WHERE session_id=?1 AND COALESCE(surface_seq, CAST(id AS REAL)) > ?2
-                 ORDER BY s LIMIT 1",
-                rusqlite::params![session_id, a],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let b = next.unwrap_or(a + 1.0);
-        let mid = (a + b) / 2.0;
-        // 中值退化为端点（浮点精度耗尽）时只能追加到末尾，避免退化成相等而破坏严格次序。
-        let placed = if mid > a && mid < b { mid } else { a + 1.0 };
-        conn.execute(
-            "UPDATE messages SET surface_seq=?2 WHERE id=?1 AND session_id=?3",
-            rusqlite::params![message_id, placed, session_id],
-        )?;
-        Ok(())
+        place_message_after_conn(&conn, session_id, message_id, anchor_id)
     }
 
     /// 按 id 取单条消息（插入后回读，使返回的行带上 `surface_seq`）。
@@ -2853,6 +2995,190 @@ mod tests {
             .insert_message(&s.id, NewMessage::user("看图").with_images(Some(imgs)))
             .unwrap();
         assert_eq!(u.images.as_deref(), Some(imgs));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 中断缺口落盘：assistant 声明了工具调用但没有对应结果时，补写占位 tool 行。
+    ///
+    /// 覆盖 2026-09-16 引入的 `backfill_dangling_tool_results`：
+    /// ① 已答复的 call_id 不重复补；② 缺失的 call_id 补一条显式占位结果；
+    /// ③ 幂等（重复调用不再插）；④ 占位行锚定在声明它的 assistant 之后（surface_seq 中值）；
+    /// ⑤ 已被压缩取代（superseded）的声明不补写——那段历史不再进上下文，补只会制造游离 tool 行；
+    /// ⑥ `tool_calls` 是非法 JSON 时跳过该行不阻断其余补写。
+    #[test]
+    fn 中断缺口落盘_只补缺失且幂等在assistant之后() {
+        let dir = std::env::temp_dir().join("coder-test-backfill-dangling");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\backfill").unwrap();
+
+        // assistant 声明 call_ok（已有结果）+ call_missing（缺失）+ call_bad（非法 JSON 行）
+        let calls_json = r#"[{"id":"call_ok","type":"function","function":{"name":"read_file","arguments":"{}"}},
+                              {"id":"call_missing","type":"function","function":{"name":"run_command","arguments":"{}"}}]"#;
+        let a = db
+            .insert_message(
+                &s.id,
+                NewMessage::assistant_calls(Some("执行"), calls_json),
+            )
+            .unwrap();
+        let _ = db
+            .insert_message(
+                &s.id,
+                NewMessage::tool_result("call_ok", "read_file", "{}", "内容"),
+            )
+            .unwrap();
+        // 非法 JSON 的 assistant：声明解析失败应跳过，不影响上面正常缺失的补写
+        let _ = db
+            .insert_message(&s.id, NewMessage::assistant_calls(Some("x"), "not-json"))
+            .unwrap();
+
+        let n = db
+            .backfill_dangling_tool_results(&s.id, "测试中断")
+            .unwrap();
+        assert_eq!(n, 1, "只有 call_missing 缺失，补 1 条");
+
+        // ① 已答复的 call_ok 不再补；③ 幂等
+        let n2 = db
+            .backfill_dangling_tool_results(&s.id, "测试中断")
+            .unwrap();
+        assert_eq!(n2, 0, "幂等：已补过的缺口不再重复插入");
+
+        let hist = db.load_history(&s.id).unwrap();
+        let tools: Vec<_> = hist
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| (m.tool_call_id.as_deref().unwrap_or(""), m.tool_result.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(tools.len(), 2, "call_ok 原结果 + call_missing 占位，各一条");
+        let placeholder = tools
+            .iter()
+            .find(|(cid, _)| *cid == "call_missing")
+            .expect("补写的占位必须存在");
+        assert!(
+            placeholder.1.contains("工具结果缺失") && placeholder.1.contains("call_missing"),
+            "占位结果应说明缺失，实际: {}",
+            placeholder.1
+        );
+        // ④ 占位行锚定在声明它的 assistant 之后：load_history 表层顺序里
+        // assistant 必在占位 tool 之前。
+        let asst_pos = hist.iter().position(|m| m.id == a.id).unwrap();
+        let placeholder_pos = hist
+            .iter()
+            .position(|m| m.tool_call_id.as_deref() == Some("call_missing"))
+            .unwrap();
+        assert!(
+            asst_pos < placeholder_pos,
+            "占位结果应排在声明它的 assistant 之后"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 并发调用不得重复插入占位行。
+    ///
+    /// 护栏针对早期草稿的真实缺陷：「先持锁扫描、释放后逐条插入」下，两个并发调用会
+    /// 各自扫出同一缺口、各自插一遍。现扫描与插入同处一个事务，第二个调用看到已补写的
+    /// 行而自然幂等。本测试多线程并发 8 次调用，断言同一 call_id 只有一行占位。
+    #[test]
+    fn 中断缺口_并发调用不重复插入() {
+        let dir = std::env::temp_dir().join("coder-test-backfill-concurrent");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\backfill-concurrent").unwrap();
+
+        let calls_json = r#"[{"id":"call_c","type":"function","function":{"name":"run_command","arguments":"{\"cmd\":\"ls\"}"}}]"#;
+        db.insert_message(&s.id, NewMessage::assistant_calls(Some("跑"), calls_json))
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            let sid = s.id.clone();
+            handles.push(std::thread::spawn(move || {
+                db.backfill_dangling_tool_results(&sid, "并发测试").unwrap()
+            }));
+        }
+        let total: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total, 1, "8 个并发调用合起来只应补 1 条");
+
+        let hist = db.load_history(&s.id).unwrap();
+        let placeholders: Vec<_> = hist
+            .iter()
+            .filter(|m| m.tool_call_id.as_deref() == Some("call_c"))
+            .collect();
+        assert_eq!(placeholders.len(), 1, "同一 call_id 只能有一行占位");
+        // 参数原样带入（供前端回放命令摘要）
+        assert_eq!(
+            placeholders[0].tool_args.as_deref(),
+            Some(r#"{"cmd":"ls"}"#),
+            "占位行应带上原始参数"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一条 assistant 声明多个缺失调用时，多条占位按**声明顺序**严格递增落座，
+    /// 且都排在该 assistant 之后。
+    #[test]
+    fn 中断缺口_多个缺失按声明顺序落座() {
+        let dir = std::env::temp_dir().join("coder-test-backfill-order");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\backfill-order").unwrap();
+
+        let calls_json = r#"[{"id":"c1","type":"function","function":{"name":"a","arguments":"{}"}},
+                              {"id":"c2","type":"function","function":{"name":"b","arguments":"{}"}},
+                              {"id":"c3","type":"function","function":{"name":"c","arguments":"{}"}}]"#;
+        let a = db
+            .insert_message(&s.id, NewMessage::assistant_calls(None, calls_json))
+            .unwrap();
+
+        let n = db.backfill_dangling_tool_results(&s.id, "测试").unwrap();
+        assert_eq!(n, 3);
+
+        let hist = db.load_history(&s.id).unwrap();
+        let idx = |cid: &str| {
+            hist.iter()
+                .position(|m| m.tool_call_id.as_deref() == Some(cid))
+                .unwrap()
+        };
+        let asst = hist.iter().position(|m| m.id == a.id).unwrap();
+        assert!(
+            asst < idx("c1") && idx("c1") < idx("c2") && idx("c2") < idx("c3"),
+            "三条占位应按 c1<c2<c3 顺序排在 assistant 之后"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 已被压缩取代（superseded_by 非空）的缺口不补写：
+    /// 那段历史不再进上下文，补写只会制造游离 tool 行（被 heal 删除）。
+    #[test]
+    fn 中断缺口_被压缩取代的声明不补写() {
+        let dir = std::env::temp_dir().join("coder-test-backfill-superseded");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\backfill-superseded").unwrap();
+
+        let calls_json = r#"[{"id":"call_s","type":"function","function":{"name":"read_file","arguments":"{}"}}]"#;
+        let a = db
+            .insert_message(&s.id, NewMessage::assistant_calls(Some("旧"), calls_json))
+            .unwrap();
+        // 模拟压缩取代：把该 assistant 标记为 superseded（压缩摘要落库路径同款语义）
+        let conn = db.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET superseded_by=999999 WHERE id=?1",
+            rusqlite::params![a.id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let n = db
+            .backfill_dangling_tool_results(&s.id, "测试中断")
+            .unwrap();
+        assert_eq!(n, 0, "被取代的声明不补写");
+        let hist = db.load_history(&s.id).unwrap();
+        assert!(
+            hist.iter().all(|m| m.role != "tool"),
+            "不应为被取代的缺口留下游离 tool 行"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

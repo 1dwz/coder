@@ -330,6 +330,15 @@ async fn list_messages(
     AxumPath(id): AxumPath<String>,
     AxumQuery(query): AxumQuery<MessagesQuery>,
 ) -> Response {
+    // 中断缺口落盘：用户重开会话查看历史时，把「assistant 声明了工具调用但无结果」的缺口
+    // 补写成显式占位 tool 结果（幂等）。否则用户看到的是「助手说了要做但什么都没发生」，
+    // 无法判断是被中断；且缺口只能靠每次重放时重新推断（隐性状态）。
+    if let Err(e) = state
+        .db
+        .backfill_dangling_tool_results(&id, "上次任务中断（进程重启/看门狗重启）")
+    {
+        tracing::warn!(session = %id, "list_messages 触发中断缺口落盘失败: {e:#}");
+    }
     match state
         .db
         .list_messages_filtered(&id, query.include_superseded)

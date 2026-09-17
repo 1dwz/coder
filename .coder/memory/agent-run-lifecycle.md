@@ -179,7 +179,41 @@ DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空�
 
 ## mock 回复的工具清单必须与真实下发同源
 
-- mock 分支（未配置 LLM 时）列出的工具清单是用户验证「工具开关是否生效」的**第一处可见反馈**。
+- mock 分支（未配置 LLM 时）列出的工具清单是用户核对「工具装配是否正常」的**第一处可见反馈**。
 - 与真实下发各写一份装配逻辑会漂移（改一处忘另一处）。
-  现两者共用 `agent.rs::collect_available_tool_names`（内置 + MCP + 插件 + 条件性内置 → 策略过滤 → 去重排序）。
-- 回归护栏：`agent::tests::mock回复的工具清单遵守工具开关`。
+  现两者共用 `agent.rs::collect_available_tool_names`（内置 + MCP + 插件 + 条件性内置 → 去重排序）。
+- 回归护栏：`agent::tests::mock回复的工具清单与真实下发同源`。
+
+## 工具循环中断缺口的持久化（`backfill_dangling_tool_results`，2026-09-17 新增）
+
+- **缺口从何而来**：工具循环里 `assistant(tool_calls)` 先 `insert_message` 入库、tool 结果
+  **后**入库（`agent.rs` 的两个调用点）。进程在两者之间被杀（本项目自迭代构建时
+  看门狗重启正是这种情形）→ DB 永久留下「有调用无结果」。
+- **旧行为（只有读取侧自愈）**：`heal_orphan_tool_calls` 在内存序列里补占位、**不写回 DB**。
+  于是 ① 用户重开会话看到的仍是「助手说了要做但什么都没发生」（前端 `ToolRow` 的
+  `done = !!msg.tool_result` 恒为假 → 那行永远显示「运行中」），无从判断是被中断；
+  ② 缺口只能靠每次重放重新推断，属**隐性状态**。
+- **现行为（写入侧落盘）**：`db::backfill_dangling_tool_results(session_id, reason)`
+  把占位 tool 行**落盘**，使中断成为可持久化、可展示的事实。
+- **两个调用点（缺一即漏）**：
+  1. `agent.rs::run_exec` **入口处**（拿到 cwd 后、任何 early-return 之前）——注意
+     mock 分支（未配置 LLM）会在历史重建前就 `return`，所以**不能**放在 `load_history` 之前；
+     入口处才能覆盖 mock 路径。
+  2. `routes.rs::list_messages`——用户重开会话查看历史（不发新任务）时也能落盘。
+- **实现要害**：
+  - 扫描（声明集 − 已有结果集）与插入**必须同处一个事务**。早期草稿「先持锁扫描、
+    释放后逐条插入」在并发下（多标签页 GET、或 run_exec 与 GET 并发）会各自扫出同一
+    缺口、各自插一遍 → 同一 call_id 多行占位。单事务下第二个调用看到已补写的行而天然幂等。
+  - 扫描过滤 `superseded_by IS NULL`：被压缩取代的历史声明**不补写**——那段历史不再进
+    上下文，补了只会制造游离 tool 行（反被 heal 删除）。
+  - 占位行用 `place_message_after`（抽出的自由函数 `place_message_after_conn`，供事务复用）
+    锚定在声明它的 assistant 之后；同一 assistant 多个缺失调用的后续占位锚定**刚插入的行**，
+    保证按声明顺序严格递增落座。
+  - 占位行的 `tool_args` 带入**原始参数**（供前端回放命令摘要，与 `backfillToolArgs` 同源逻辑）。
+  - 只补缺失项、绝不改写已有结果；解析 `tool_calls` 失败的行跳过，不阻断其余补写。
+- **回归护栏**（`db::tests`）：`中断缺口落盘_只补缺失且幂等在assistant之后`、
+  `中断缺口_并发调用不重复插入`（护栏针对上述并发缺陷）、`中断缺口_多个缺失按声明顺序落座`、
+  `中断缺口_被压缩取代的声明不补写`。
+- **端到端实测（2026-09-17，隔离实例 `CODER_DATA_DIR` + `CODER_PORT`）**：
+  构造真实缺口后，`GET /api/sessions/:id/messages` 与 `POST /api/chat` 两条路径
+  都把缺口落盘为显式占位、参数原样保留、重复 GET 幂等。

@@ -424,6 +424,21 @@ async fn run_exec(
     };
     let cwd = session.cwd.clone();
 
+    // **中断缺口落盘（入口处，先于任何 early-return）**：工具循环里 assistant(tool_calls)
+    // 先入库、tool 结果后入库，进程在两者之间被杀（本项目自迭代构建时看门狗重启正是这种
+    // 情形）会在 DB 留下「有调用无结果」缺口。
+    //
+    // 必须放在 `run_exec` 入口而非 `load_history` 之前——mock 分支（未配置 LLM）会在
+    // 历史重建前就 `return`，放在后面则该路径永远不落盘。
+    if let Err(e) = state
+        .db
+        .backfill_dangling_tool_results(session_id, "上次任务中断（进程重启/看门狗重启）")
+    {
+        // 补写失败不阻断本轮：内存自愈（heal_orphan_tool_calls）仍能修复本次序列，
+        // 只是缺口不会落盘成持久事实。告警便于排查 DB 故障。
+        tracing::warn!(session = %session_id, "中断缺口落盘失败（本轮仍由内存自愈兜底）: {e:#}");
+    }
+
     // MCP：任务开始时确保 lazy / 此前失败的 server 已连接（本轮才能注入其工具）
     state.mcp.ensure_all_connected().await;
     // 插件：任务开始时重试未连接的插件（连接失败不阻塞本轮，只是该插件工具缺席）
@@ -635,7 +650,7 @@ async fn run_exec(
         &mut msg_ids,
     );
     // 读取侧自愈：修复历史中「有 tool_calls 无对应结果」的孤儿消息。
-    // 旧版本在客户端断开 / 进程终止时可能把孤儿写进 DB（见 backfill_tool_results 注释），
+    // 旧版本在客户端断开 / 进程终止时可能把孤儿写进 DB（见 backfill_dangling_tool_results 注释），
     // 重开会话时上游会校验并返回 400「tool calls and tool results do not match」。
     heal_orphan_tool_calls(&mut messages, &mut msg_ids);
     // 最后一条 user 刚插入过，去掉重复拼接（历史里已包含）
@@ -2240,7 +2255,7 @@ fn normalize_fs_tool_name(name: &str) -> String {
 
 /// 读取侧自愈：修复历史中「有 tool_calls 无对应 tool 结果」的孤儿消息序列。
 ///
-/// 背景：工具循环中 assistant 消息先入库、工具结果后入库（见 backfill_tool_results），
+/// 背景：工具循环中 assistant 消息先入库、工具结果后入库（见 backfill_dangling_tool_results），
 /// 若中途客户端断开 / 进程终止，tool 结果永不入库，DB 留下孤儿 assistant；
 /// 下次重开会话把历史发给上游时，上游校验「每条 tool_calls 必有对应结果」→ 400
 /// `tool calls and tool results do not match`。
@@ -2254,7 +2269,7 @@ fn normalize_fs_tool_name(name: &str) -> String {
 /// 4. 无前置声明的游离 tool 消息（call_id 为空或从未声明）→ 删除。
 ///
 /// 仅修复内存中的消息序列，不写回 DB（DB 仍保留原始历史，每次重建都会重新自愈，幂等安全）；
-/// 新产生的中断缺口由 backfill_tool_results 在写入侧兜底。
+/// 新产生的中断缺口由 backfill_dangling_tool_results 在写入侧兜底。
 fn heal_orphan_tool_calls(messages: &mut Vec<ChatMessage>, ids: &mut Vec<Option<i64>>) {
     // 不变量：messages 与 ids 严格等长（ids[i] 为 messages[i] 的 DB 行 id，None = 临时/占位/system）
     debug_assert_eq!(messages.len(), ids.len(), "messages 与 msg_ids 必须等长");
