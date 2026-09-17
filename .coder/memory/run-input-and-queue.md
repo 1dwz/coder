@@ -17,7 +17,7 @@
 
 ## 注入点（关键不变量）
 
-注入只发生在 `agent.rs::run_exec` 主循环顶，紧随 `sink.cancelled()` 检查、`stream_round` 之前
+注入只发生在 `agent/mod.rs::run_exec` 主循环顶，紧随 `sink.cancelled()` 检查、`stream_round` 之前
 （调用 `inject_pending_inputs`）。**绝不可插在工具轮中间**——那会插进 assistant(tool_calls) 与
 tool 结果之间，破坏配对，上游以 400「tool calls and tool results do not match」拒收。
 

@@ -5,7 +5,7 @@
 
 ## 终态与事件日志（最容易踩）
 
-- `db::finish_run`（`crates/app/src/db.rs`）在**同一个事务**里 `UPDATE runs`、删掉该 run 的
+- `db::finish_run`（`db/mod.rs`）在**同一个事务**里 `UPDATE runs`、删掉该 run 的
   **重型流式事件**（`delta`/`block_delta`/`tool_result`/`block_done`/`tool_start`/`block_start`），
   **并写入一条紧凑的 `outcome` 摘要**。
 - 因此终态 run 的 `run_events` 恒为 **1 行**（那条摘要），不是 0 行。摘要约 84~100 字节，
@@ -39,7 +39,7 @@
   **单看 `type === 'error'` 不终止**。
 - 服务端合成终态事件时，`interrupted` 在协议层仍映射为 `type: "error"`，靠额外的 `status` 字段与
   `message` 文案区分；前端据此渲染「已中断：…」。
-- `status='interrupted'` 的**唯一写入者**是 `subagent.rs::recover_stale`，且只作用于**子代理子会话**。
+- `status='interrupted'` 的**唯一写入者**是 `subagent/mod.rs::recover_stale`，且只作用于**子代理子会话**。
   主会话的 run 不会自然变成 interrupted。
 - **同一套终态判据在 `GET /api/runs/:id/status` 里复现过一次**（→ `terminal:true`）。
   改状态集合时两处都要改；漂移会让「回前台重对齐」把仍在跑的任务误判为已结束
@@ -54,9 +54,9 @@
 
 **取消检查点必须齐备（三处，缺一不可）**：
 
-1. `agent.rs` 普通工具执行：`tokio::select! { biased; _ = sink.cancelled_changed() => …, r = <工具体> => r }`
+1. `agent/mod.rs` 普通工具执行：`tokio::select! { biased; _ = sink.cancelled_changed() => …, r = <工具体> => r }`
    —— 取消即 drop 工具 future。`run_command` 有 `kill_on_drop(true)`，子进程随 drop 被杀。
-2. `agent.rs` 子代理 `join_next` 回收循环：同样 `select!`，取消时 `join_set.shutdown().await`。
+2. `agent/mod.rs` 子代理 `join_next` 回收循环：同样 `select!`，取消时 `join_set.shutdown().await`。
 3. `tools/tasks.rs::wait_task`：`sleep` 换成 `select! { sleep / ctx.cancelled() }`，返回「等待已中止」文案。
 
 **取消信号如何进工具层**：`RunSink::cancel_receiver()` → `ToolContext::with_cancel(rx)` →
@@ -92,7 +92,7 @@
 
 ## 队列推进与终态的顺序（强制，勿回退）
 
-`agent.rs::finalize_run` 里三件事的顺序是**强制**的：
+`agent/mod.rs::finalize_run` 里三件事的顺序是**强制**的：
 
 1. `db.finish_run(run_id, status, err)` —— 落 DB 终态
 2. `state.runs.finish(run_id)` —— **释放内存活跃 entry**
@@ -125,9 +125,9 @@ DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空�
 ③ `idx_runs_one_active` **永久**拦住该会话的后续任务（前端永远转圈、取消也无人接收）。
 即「单点 panic 放大为会话永久不可用」。
 
-**已覆盖的调用点**（改动时一并保持）：`routes.rs::chat`、`main.rs::recover_runs`、
-`agent.rs::promote_queued_run`、`main.rs::make_subagent_runner`、`agent.rs` 子代理 `join_set.spawn`、
-`autopilot.rs::execute_task` / `run_headless`（后者必须收尾——外部脚本按
+**已覆盖的调用点**（改动时一并保持）：`routes/mod.rs::chat`、`main.rs::recover_runs`、
+`agent/mod.rs::promote_queued_run`、`main.rs::make_subagent_runner`、`agent/mod.rs` 子代理 `join_set.spawn`、
+`autopilot/mod.rs::execute_task` / `run_headless`（后者必须收尾——外部脚本按
 `<数据目录>/autopilot/<id>.json` 轮询，不收尾会**永久阻塞**）。
 
 **为什么不能只靠 `JoinHandle`**：无人观察时 `JoinError` 静默消失，必须 await 才能拿到 panic。
@@ -150,14 +150,14 @@ DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空�
 
 - 上游分片异常可能导致：正文与 `tool_calls` 都在，但 `finish_reason` 缺失；或 `arguments`
   分片未拼完、`name` 为空串。
-- `llm.rs::fold_stream_into` 对空串有保护（空 `id`/`name` 不覆盖已有值）；
+- `llm/mod.rs::fold_stream_into` 对空串有保护（空 `id`/`name` 不覆盖已有值）；
   `ToolCallDelta.index` 超过当前长度时会补齐占位项。改动前先读该函数注释。
 - 每轮 `content=None` 且无工具调用 = 空轮，由上述护栏接住。
 
 ## 流式请求的空闲上限（`SSE_IDLE_TIMEOUT_SECS`，2026-09-16 新增）
 
 - 流式路径与工具执行都要 **有终止上限**。
-- `llm.rs` 的 `REQUEST_TIMEOUT_SECS`（300s）**只作用于非流式** `chat_full`；
+- `llm/mod.rs` 的 `REQUEST_TIMEOUT_SECS`（300s）**只作用于非流式** `chat_full`；
   流式此前无任何总时长/空闲上限。现由 `spawn_stream_reader` 的
   `SSE_IDLE_TIMEOUT_SECS`（180s，两次 chunk 间最大间隔）兼底：超时投递 `LlmError::Upstream`
   并停流、释放连接；agent 侧走既有的「强制压缩后重试（仅一次）」恢复路径。
@@ -170,7 +170,7 @@ DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空�
 
 - 上游/网关错误页可能回显 `Authorization` / `sk-…` / `token=…`。
   `classify_http_error` 与 `emit_sse_event` 的错误文本会**落库并注入后续每轮请求**，
-  因此上报前必须过 `llm.rs::redact_secrets`。
+  因此上报前必须过 `llm/mod.rs::redact_secrets`。
 - **实现要害（踩过死循环）**：循环内 `replace_range` 后必须把搜索起点推到
   **替换点之后**，否则「替换结果再次命中同一 pattern」会原地打转。
   调试期间曾因 `authorization:` 比 `authorization: bearer ` 短而无限循环；
@@ -181,13 +181,13 @@ DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空�
 
 - mock 分支（未配置 LLM 时）列出的工具清单是用户核对「工具装配是否正常」的**第一处可见反馈**。
 - 与真实下发各写一份装配逻辑会漂移（改一处忘另一处）。
-  现两者共用 `agent.rs::collect_available_tool_names`（内置 + MCP + 插件 + 条件性内置 → 去重排序）。
+  现两者共用 `agent/mod.rs::collect_available_tool_names`（内置 + MCP + 插件 + 条件性内置 → 去重排序）。
 - 回归护栏：`agent::tests::mock回复的工具清单与真实下发同源`。
 
 ## 工具循环中断缺口的持久化（`backfill_dangling_tool_results`，2026-09-17 新增）
 
 - **缺口从何而来**：工具循环里 `assistant(tool_calls)` 先 `insert_message` 入库、tool 结果
-  **后**入库（`agent.rs` 的两个调用点）。进程在两者之间被杀（本项目自迭代构建时
+  **后**入库（`agent/mod.rs` 的两个调用点）。进程在两者之间被杀（本项目自迭代构建时
   看门狗重启正是这种情形）→ DB 永久留下「有调用无结果」。
 - **旧行为（只有读取侧自愈）**：`heal_orphan_tool_calls` 在内存序列里补占位、**不写回 DB**。
   于是 ① 用户重开会话看到的仍是「助手说了要做但什么都没发生」（前端 `ToolRow` 的
@@ -196,10 +196,10 @@ DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空�
 - **现行为（写入侧落盘）**：`db::backfill_dangling_tool_results(session_id, reason)`
   把占位 tool 行**落盘**，使中断成为可持久化、可展示的事实。
 - **两个调用点（缺一即漏）**：
-  1. `agent.rs::run_exec` **入口处**（拿到 cwd 后、任何 early-return 之前）——注意
+  1. `agent/mod.rs::run_exec` **入口处**（拿到 cwd 后、任何 early-return 之前）——注意
      mock 分支（未配置 LLM）会在历史重建前就 `return`，所以**不能**放在 `load_history` 之前；
      入口处才能覆盖 mock 路径。
-  2. `routes.rs::list_messages`——用户重开会话查看历史（不发新任务）时也能落盘。
+  2. `routes/mod.rs::list_messages`——用户重开会话查看历史（不发新任务）时也能落盘。
 - **实现要害**：
   - 扫描（声明集 − 已有结果集）与插入**必须同处一个事务**。早期草稿「先持锁扫描、
     释放后逐条插入」在并发下（多标签页 GET、或 run_exec 与 GET 并发）会各自扫出同一

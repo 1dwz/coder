@@ -1,6 +1,6 @@
 # 侧栏工作区属性：置顶 / 别名 / 同名消歧 / 会话排序
 
-适用：`crates/app/src/pins.rs`、`crates/app/src/workspaces.rs`、`crates/app/src/routes.rs`、
+适用：`crates/app/src/pins.rs`、`crates/app/src/workspaces.rs`、`routes/mod.rs`、
 `frontend/src/App.jsx`、`frontend/src/wsName.js`。
 
 这四项共享同一套「**工作区级属性**」思路：都按 cwd（不是会话 id）存，都共用同一份路径归一
@@ -98,6 +98,6 @@
 侧栏各工作区内会话列表按 `updated_at` 降序（`byUpdatedDesc`），工作区分组之间按各自最新会话的
 `updated_at` 排序。
 
-- 「最近使用」由 `updated_at` 表达，活动会刷新它：`agent.rs` 在首轮 user 消息落库后与
+- 「最近使用」由 `updated_at` 表达，活动会刷新它：`agent/mod.rs` 在首轮 user 消息落库后与
   **每次补入输入**时调 `db.touch_session`；重命名会话标题也刷新 `updated_at`。
 

@@ -19,12 +19,12 @@
 > 关键突破是「用 `catch_unwind` 逐一试 API、确认该文案唯一对应 `replace_range`」。
 > 详见下文「已验证的真实 panic（二）」与「排查手法」。
 >
-> **落库已含位置（2026-09-17 起）**：`agent.rs::install_panic_location_hook` 在 panic 瞬间记
+> **落库已含位置（2026-09-17 起）**：`agent/mod.rs::install_panic_location_hook` 在 panic 瞬间记
 > `文件:行:列`，三处 catch_unwind 收尾写进 `runs.error`（此前只有消息文本，排查只能靠猜）。
 
 ## 迭代计数器是 per-run 的，不存在「跨会话累计」
 
-- `agent.rs::run_exec` 内声明：`tool_rounds` / `tool_failures` / `iterations` 全是 `let mut` 局部变量。
+- `agent/mod.rs::run_exec` 内声明：`tool_rounds` / `tool_failures` / `iterations` 全是 `let mut` 局部变量。
 - `run_exec` 的唯一生产调用点是 `run_dispatch`（每 run 一次），而 run 与「一次用户输入」一一对应。
 - 用户发「继续」= 新建一个 run = 计数器归零。
 - 因此「发继续只维持一轮又结束」**不是**计数器没重置，而是那次 run 被 panic 秒杀。
@@ -39,9 +39,9 @@
 
 关键实现点：
 
-- 读取入口是 `settings.rs::max_iterations_opt` → `Option<usize>`（`None` = 不限制）。
+- 读取入口是 `settings/mod.rs::max_iterations_opt` → `Option<usize>`（`None` = 不限制）。
   **不要再退回 `usize` 返回值**——那会把「不限制」和「上限值」混成同一个域。
-- 设置页回显用 `settings.rs::max_iterations_raw`（显式 0 就回显 0，便于前端显示「不限制」）。
+- 设置页回显用 `settings/mod.rs::max_iterations_raw`（显式 0 就回显 0，便于前端显示「不限制」）。
   循环侧用 `max_iterations_opt`（0 投影为 `None`）。两者共用同一份解析，口径不得分叉。
 - 路由 `PUT /api/settings` 的 `max_iterations` 字段类型是 `Option<Option<usize>>` +
   `deserialize_with = "double_option"`：**字段缺失**=不动、**显式 null**=删除该设置（恢复默认 200）。
@@ -55,7 +55,7 @@
 - 若某条路径只 `return None` 而不 `sink.emit(ChatEvent::error(..))`，则 `runs.error` 落 `NULL`
   → 前端「上次任务已中断：」后面是空的，用户看不到任何原因。
 - 因此：**任何终止路径都必须 emit 一条带原因的 error 事件**，这是可观测性的硬要求。
-- panic 路径由 `agent.rs::spawn_run` / `main.rs::make_autopilot_runner` 的
+- panic 路径由 `agent/mod.rs::spawn_run` / `main.rs::make_autopilot_runner` 的
   `catch_unwind` 补发 `任务执行内部错误（panic）: <载荷>`，并把 panic 载荷写进 `runs.error`。
 
 ## 取证脚本模板（只读，避免污染库）

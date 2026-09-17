@@ -342,7 +342,7 @@ SSE 新增两种事件类型（`ChatEvent`，serde `tag="type"` snake_case）：
 
 ### 4.6 subagent_runs 表结构
 
-自建表（不改动 `db.rs`，启动时 `ensure_schema` 幂等建表）：
+自建表（不改动 `db/mod.rs`，启动时 `ensure_schema` 幂等建表）：
 
 ```sql
 CREATE TABLE IF NOT EXISTS subagent_runs(
@@ -374,7 +374,7 @@ CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent ON subagent_runs(parent_sess
 | `<工作区>/AGENTS.md` | 社区通用的 agent 指令约定文件，存在即载入 |
 | `<工作区>/.coder/rules/` | 目录下**全部文件**按文件名排序逐条载入（子目录与 `.` 开头隐藏文件忽略） |
 
-### 5.2 防失控参数（crates/app/src/rules.rs 常量）
+### 5.2 防失控参数（rules/mod.rs 常量）
 
 | 常量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -431,7 +431,7 @@ coder 支持两类外部工具来源，**互相独立**：
 | | MCP | HTTP 插件 |
 | --- | --- | --- |
 | 协议 | JSON-RPC 双工（stdio / streamable HTTP） | 纯 REST 三端点 |
-| 实现 | `crates/app/src/mcp.rs` | `crates/app/src/plugins.rs` |
+| 实现 | `mcp/mod.rs` | `plugins/mod.rs` |
 | 配置 | `<数据目录>/mcp.json` + `<工作区>/.coder/mcp.json` | `<数据目录>/plugins.json` |
 | 工具全名 | `mcp__<server>__<tool>` | `ex__<plugin>__<tool>` |
 | 语言限制 | 需 MCP SDK | **任何语言**（只要能起 HTTP 服务） |

@@ -6,7 +6,7 @@
 
 ### 后台任务注册表的有界性
 
-- 位置：`crates/app/src/tools/tasks.rs::TaskManager`。
+- 位置：`tools/tasks/mod.rs::TaskManager`。
 - 双规则淘汰（缺一不可）：
   1. 时间窗口：终态任务在 `TERMINAL_KEEP_MS`（1 小时）后驱逐；
   2. 总量上限：终态任务数超过 `MAX_TASKS`（400）时按 `ended_at` 升序淘汰最旧者。
@@ -46,7 +46,7 @@
 - 问题：`reclaim_free_pages` 原先只在 `Db::open`（启动）调用。SQLite 删除行只把页标为空闲
   （`freelist_count`），**文件不会自己变小**；WAL 的自动 checkpoint 也只合并、不缩小 `-wal`。
   因此长期不重启的进程，删数据后磁盘占用不下降。
-- 解法：抽出公开入口 `db.rs::reclaim_free_pages_on`，启动期与运行期共用；新增
+- 解法：抽出公开入口 `db/mod.rs::reclaim_free_pages_on`，启动期与运行期共用；新增
   `Db::maintain_storage`，由 `spawn_maintenance` 每轮在 `spawn_blocking` 中调用。
 - 必须放在**阻塞线程池**：`VACUUM` 重写整库并长时间持写锁，直接在 async 任务里执行会卡住所有事件写入。
 - 必须显式 `PRAGMA wal_checkpoint(TRUNCATE)`，且**每个返回分支都要做**（含 `freelist_count == 0`
@@ -56,18 +56,18 @@
 
 ### 健康自省
 
-- 位置：`crates/app/src/health.rs::snapshot`，路由 `GET /api/health`。
+- 位置：`health/mod.rs::snapshot`，路由 `GET /api/health`。
 - 指标：`status`、`uptime_secs`、`rss_bytes`、`db{ok,main_bytes,wal_bytes,shm_bytes,total_bytes,active_runs}`、`runs.active_entries`、`tasks{total,running}`、`autopilot{terminal_tasks}`。
 - 进程起始时刻用 `health::mark_start()` 在 `bootstrap` 记录（幂等），使 uptime 从服务启动算起而非首次探测算起。
 - **DB 探针失败必须返回 503**（`status: "degraded"`），不得返回 200：否则外部 watchdog 无法区分
   「健康」与「活着但不可用」。降级条件共三类：DB 探针失败、完整性校验 `Some(false)`、
-  有插件连接失败（见 `health.rs` 的 `degraded` 判据）。
+  有插件连接失败（见 `health/mod.rs` 的 `degraded` 判据）。
 - Windows 下 RSS 经 `GetProcessMemoryInfo`（`windows-sys` 的 `Win32_System_ProcessStatus` + `Win32_System_Threading` 两个 feature）；非 Windows 返回 0。
 
 ### autopilot 终态任务与结果文件的有界性
 
 - 问题：`autopilot_tasks` 只在建任务时 INSERT、`<数据目录>/autopilot/<task_id>.json` 只在终态写入，**二者原先都没有任何删除路径**（实测：全仓库无 `DELETE FROM autopilot_tasks`、无对应 `remove_file`）→ 长期运行磁盘与表行数无界增长。
-- 解法：`autopilot.rs::retain_terminal_db`（`retain_terminal` 是其薄包装）由 `spawn_maintenance` 每轮调用，保留最近 `TERMINAL_TASKS_KEEP = 100` 条**终态**任务（done/failed/cancelled），其余连同行 + 结果文件一起回收。
+- 解法：`autopilot/mod.rs::retain_terminal_db`（`retain_terminal` 是其薄包装）由 `spawn_maintenance` 每轮调用，保留最近 `TERMINAL_TASKS_KEEP = 100` 条**终态**任务（done/failed/cancelled），其余连同行 + 结果文件一起回收。
 - 上限取 100：与 `db_list_tasks` 的展示 `LIMIT 100` 一致——更旧的记录除占空间外无消费者。
 - **只删终态**：running 的行与文件是外部脚本正在轮询的活口，删掉会让轮询方永久阻塞（见 `write_result_file` 文档）。
 - **先删文件再删行**：若中途失败，下次维护仍能凭行重新定位文件；反之文件成孤儿无引用。
@@ -77,7 +77,7 @@
 
 ### 活跃 run 事件日志的有界性
 
-- 位置：`crates/app/src/db.rs`（`ACTIVE_RUN_STREAM_CAP` / `STREAM_PRUNE_STRIDE` /
+- 位置：`db/mod.rs`（`ACTIVE_RUN_STREAM_CAP` / `STREAM_PRUNE_STRIDE` /
   `cap_active_run_events`，由 `append_run_event` 节流调用）。
 - 问题：`run_events` 的流式帧（`delta` / `block_delta`）逐 token 写入且**只增不减**——
   `finish_run` 只管终态，`prune_stale_run_events` 显式排除活跃 run。实测单个活跃 run
@@ -91,7 +91,7 @@
 
 ### 运行中补入输入（`run_inputs`）的有界性
 
-- 位置：`crates/app/src/db.rs::finish_run`（终态事务内 `DELETE FROM run_inputs WHERE run_id=?1`）。
+- 位置：`db/mod.rs::finish_run`（终态事务内 `DELETE FROM run_inputs WHERE run_id=?1`）。
 - 问题：`run_inputs` 是「运行中补入输入」的落库副本，只在**活跃 run 的崩溃恢复窗口**里有
   消费者（`take_pending_run_inputs` 供 `run_dispatch` 重放）。但 `mark_run_input_consumed`
   只置 `consumed=1`、**从不行删**，于是每个长命会话「插入过几次输入」就永久累积几行。
@@ -105,7 +105,7 @@
 
 ### `subagent_runs` 与子代理子会话的有界性（2026-09-16 已处理）
 
-- 位置：`crates/app/src/db.rs`（`delete_session` 的级联 + `prune_orphan_subagent_runs`，
+- 位置：`db/mod.rs`（`delete_session` 的级联 + `prune_orphan_subagent_runs`，
   由 `Db::open` 与 `maintain_storage` 调用）。
 - 问题：每次 `spawn_subagent` 写一条 `subagent_runs` 并建一个**真实子会话**（含
   messages / runs / run_events）；两者**此前都无删除路径**（全仓库无 `DELETE FROM subagent_runs`），

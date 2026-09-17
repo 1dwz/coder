@@ -46,7 +46,7 @@ agent 在 coder 内执行任务
 
 支撑机制（均为已实现代码，不是设想）：
 
-- **任务自动恢复** `recover_runs`（`crates/app/src/main.rs`，在 `bootstrap()` 之后、启动 HTTP 服务之前调用）：读取 `runs` 表中状态为 `pending` / `running` 的记录（`db.rs::list_recoverable_runs`），对每个任务重新 `tokio::spawn(agent::run_chat(st, run.id))`，把任务重新调度执行。
+- **任务自动恢复** `recover_runs`（`crates/app/src/main.rs`，在 `bootstrap()` 之后、启动 HTTP 服务之前调用）：读取 `runs` 表中状态为 `pending` / `running` 的记录（`db/mod.rs::list_recoverable_runs`），对每个任务重新 `tokio::spawn(agent::run_chat(st, run.id))`，把任务重新调度执行。
 - **上下文重建**：恢复时任务上下文由 DB 消息重建（user 消息幂等插入，工具循环缺口由 `heal_orphan_tool_calls` 自愈），因此从最后一个完整边界继续，不重复已完成的工具结果。
 - **事件日志即唯一事实源**：`run_events` 表完整记录流式事件，恢复后视图可从事件日志重放重建（见 `docs/DESIGN-task-persistence.md`）。
 

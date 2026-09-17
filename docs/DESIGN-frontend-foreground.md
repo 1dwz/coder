@@ -4,7 +4,7 @@
 > ① 页面切到后台（hidden）；② 页面在服务器重启窗口内失去连接；
 > ③ 移动端切走时系统**静默**掐断 TCP（不触发 `onerror`，见 §2.5）。
 > 相关代码：`frontend/src/visibility.js`、`frontend/src/api.js`、`frontend/src/App.jsx`、
-> `crates/app/src/routes.rs::run_status`。
+> `routes/mod.rs::run_status`。
 > 任务持久化本身见 `docs/DESIGN-task-persistence.md`——本文件只处理**浏览器侧**的
 > 「视图与后端不一致」。
 >

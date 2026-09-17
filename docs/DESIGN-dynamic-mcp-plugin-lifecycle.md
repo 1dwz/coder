@@ -40,8 +40,8 @@ system + tools + messages
 
 - `crates/app/src/tool_catalog.rs`：跨 run 的最终 schema 缓存；
 - `crates/app/src/state.rs`：共享 `ToolSchemaCache`；
-- `crates/app/src/agent.rs`：run 开始时获取快照，并把同一快照用于普通请求和上下文压缩；
-- `crates/app/src/mcp.rs`、`crates/app/src/plugins.rs`：提供当前已连接工具定义，连接/断开后的下一次快照自动变化。
+- `agent/mod.rs`：run 开始时获取快照，并把同一快照用于普通请求和上下文压缩；
+- `mcp/mod.rs`、`plugins/mod.rs`：提供当前已连接工具定义，连接/断开后的下一次快照自动变化。
 
 ## 生命周期语义
 

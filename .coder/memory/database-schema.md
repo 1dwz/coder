@@ -1,6 +1,6 @@
 # 数据库 schema 与回收策略（SQLite）
 
-适用：`crates/app/src/db.rs`（`Db::open` 是唯一建库/迁移/回收入口）。
+适用：`db/mod.rs`（`Db::open` 是唯一建库/迁移/回收入口）。
 数据目录：`%APPDATA%\coder\data.db`（单用户，无多租户/无并发多进程）。
 
 ## 迁移策略（2026-09-14 归位）
@@ -90,7 +90,7 @@
 只处理终态（显式排除活跃 run）。对 7x24 不重启的进程，一次长任务即让磁盘与
 WAL 单调增长——违反「磁盘有界」。
 
-修复（`db.rs`）：
+修复（`db/mod.rs`）：
 
 - 常量 `ACTIVE_RUN_STREAM_CAP = 2000`：单 run 保留的最新流式帧条数上限。
 - 常量 `STREAM_PRUNE_STRIDE = 64`：每 64 次追加才扫描一次，摊薄每次追加的开销。
@@ -177,7 +177,7 @@ WAL 单调增长——违反「磁盘有界」。
   - 顶层 `prompt_tokens` / `completion_tokens` / `prompt_tokens_billed` / `cache_read_tokens` / `cache_write_tokens` = 主会话 + 子代理子会话的合计。
   - `main` = `message_token_totals(session_id)`；`subagent` = `subagent_token_totals(session_id)`（按 `subagent_runs.parent_session_id` 关联子会话的 `messages` 求和）。
   - `cache_hit_permille` = `cache_read * 1000 / (cache_read + billed + cache_write)`（整数千分比，分母为 0 时返回 0）。
-- 子代理各自在**独立子会话**（标题前缀 `[子代理]`）执行，其 usage **不随主会话 SSE 下发**（`subagent.rs` 不发 usage 事件）。因此流式期间顶栏只能累加主会话 usage，子代理消耗仅在**加载会话 / 回合结束**时由 `GET /tokens` 刷新。
+- 子代理各自在**独立子会话**（标题前缀 `[子代理]`）执行，其 usage **不随主会话 SSE 下发**（`subagent/mod.rs` 不发 usage 事件）。因此流式期间顶栏只能累加主会话 usage，子代理消耗仅在**加载会话 / 回合结束**时由 `GET /tokens` 刷新。
 - 前端 `sessionTokens` 状态顶层字段恒为**主会话**口径（供 SSE `usage` 累加），子代理消耗另存 `subagent` 字段，展示时相加，避免重复计数。
 - `Db::subagent_token_totals` 在 `subagent_runs` 表不存在（旧库）时返回全 0，不报错。
 

@@ -135,8 +135,8 @@ curl "http://127.0.0.1:7610/api/agents?cwd=D:/proj"
 | 模块 | 职责 |
 | --- | --- |
 | `crates/app/src/agents.rs` | 子代理类型解析（内置两类 + frontmatter/正文/上限容错）、`render_catalog` |
-| `crates/app/src/subagent.rs` | `SubTask.agent`（类型）；派发时拼装类型系统指令到任务前 |
-| `crates/app/src/agent.rs` | `build_system_prompt` 注入「可用子代理类型」清单 |
-| `crates/app/src/routes.rs` | `GET /api/agents`（元数据） |
+| `subagent/mod.rs` | `SubTask.agent`（类型）；派发时拼装类型系统指令到任务前 |
+| `agent/mod.rs` | `build_system_prompt` 注入「可用子代理类型」清单 |
+| `routes/mod.rs` | `GET /api/agents`（元数据） |
 | `crates/app/src/paths.rs` | `agents_dir()`（全局目录） |
 | `frontend/src/App.jsx` | 工具弹窗「子代理类型」分区 |

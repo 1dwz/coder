@@ -5,7 +5,7 @@
 
 ## 合并与热重载实现
 
-- 合并规则在 `mcp.rs::build_servers`：先读全局、再读项目，同名时项目条目**替换**全局条目（连同 `source`）。
+- 合并规则在 `mcp/mod.rs::build_servers`：先读全局、再读项目，同名时项目条目**替换**全局条目（连同 `source`）。
 - `McpManager::reload_if_changed()` 由 `main.rs::spawn_mcp_watch` 每 5 秒轮询调用（`MCP_WATCH_INTERVAL_SECS`）。
 - 指纹 = 两个文件的（存在性 + mtime + 大小），存于 `McpManager.fingerprints: Mutex<Fingerprints>`（固定 2 槽，不随运行时间增长——符合 7x24 有界要求）。
 - 变化即 `reload()`：重读两文件 → `reconcile()` 差量对账（added / changed / removed / 未变保留连接）。

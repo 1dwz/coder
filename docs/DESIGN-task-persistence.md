@@ -1,7 +1,7 @@
 # 任务持久化设计：彻底前后端分离（F5 刷新不再杀任务）
 
 > 状态：**已实现**（`runs` 表 + `run_events` 事件日志 + `RunManager`/`RunSink`；见
-> `crates/app/src/runs.rs`、`db.rs`、`routes.rs`，以及 AGENTS.md「任务模型」节）。
+> `runs/mod.rs`、`db/mod.rs`、`routes/mod.rs`，以及 AGENTS.md「任务模型」节）。
 > 本文保留为设计记录，描述任务生命周期从「前端连接」迁移到「后端 Run 实体 + DB 事件日志」的方案。
 > 前端只负责提交与订阅渲染；刷新 / 切换会话 / 断网均不影响后台任务。
 
@@ -38,7 +38,7 @@
 
 **核心不变式：任务是「写库 + 广播」的独立实体；SSE 连接只是它众多消费者之一，断开只影响订阅者，不影响任务。**
 
-## 3. 数据层设计（db.rs）
+## 3. 数据层设计（db/mod.rs）
 
 ```sql
 -- 任务快照（状态机：pending → running → done | error | cancelled | interrupted）
@@ -69,7 +69,7 @@ CREATE INDEX idx_run_events_run ON run_events(run_id, id);
 - **不预先合并 delta**：单次 LLM 调用约 200 条事件 × 100B ≈ 20KB，SQLite 本地写入毫秒级，重放更精确，保持简单。
 - 旧库自动迁移：`CREATE TABLE IF NOT EXISTS` 幂等；启动时把遗留 `pending/running` 置 `interrupted`（进程重启场景，见 §7）。
 
-## 4. 任务管理器（新模块 runs.rs + state.rs）
+## 4. 任务管理器（新模块 runs/mod.rs + state.rs）
 
 ```rust
 pub struct RunManager {
@@ -95,7 +95,7 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 正在执行的工具让它跑完（run_command 本身有进程级生命周期），下一轮边界停止。
 杀死 OS 进程的强取消不做（复杂且危险），与 autopilot 现有 `is_cancelled` 风格一致。
 
-## 5. agent.rs 改造（事件通道解耦）
+## 5. agent/mod.rs 改造（事件通道解耦）
 
 - `run_chat(state, session_id, user_content) -> Option<String>` **签名去掉 tx**：
   ```rust
@@ -114,7 +114,7 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 影响面（autopilot / subagent runner）：main.rs 的 `make_autopilot_runner` / `make_subagent_runner`
 里"开 mpsc + spawn drain"的包装**整体删除**，直接 `agent::run_chat(state, session_id, input)`——更简单。
 
-## 6. API 契约（routes.rs）
+## 6. API 契约（routes/mod.rs）
 
 | 端点 | 方法与行为 |
 |---|---|
@@ -197,11 +197,11 @@ export function subscribeRun(runId, onEvent) {
 
 ## 9. 实施步骤（估时）
 
-1. `db.rs`：runs/run_events schema + 方法 + 单元测试（~1h）
-2. 新 `runs.rs`：RunManager / RunSink / 广播与取消（~1h）
+1. `db/mod.rs`：runs/run_events schema + 方法 + 单元测试（~1h）
+2. 新 `runs/mod.rs`：RunManager / RunSink / 广播与取消（~1h）
 3. `state.rs` + `main.rs`：AppState 注入、启动置 interrupted、runner 简化（~30min）
-4. `agent.rs`：sink 化、删断开分支、finish 收尾（~1.5h）
-5. `routes.rs`：新 API + list_sessions 联查 + delete 级联 + session_tokens 不变（~1h）
+4. `agent/mod.rs`：sink 化、删断开分支、finish 收尾（~1.5h）
+5. `routes/mod.rs`：新 API + list_sessions 联查 + delete 级联 + session_tokens 不变（~1h）
 6. 前端 `api.js` + `App.jsx`（~1.5h）
 7. `cargo check/test` + `npm run build` + 端到端验证（F5/切换/取消/断网场景）（~1h）
 

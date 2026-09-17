@@ -53,7 +53,7 @@
 - **修复**：① 长度改用 `needle.len()`（与匹配同口径）；② 替换循环补 `is_char_boundary` 校验
   （越界/切断多字节字符时拒绝写入、回滚计数并如实报告该文件未写入）。
 - **可观测性（本次排查的最大障碍）**：panic 落库此前只有消息文本、没有位置，
-  只能靠猜（曾误归为 frontmatter 切片）。新增 `agent.rs::install_panic_location_hook`
+  只能靠猜（曾误归为 frontmatter 切片）。新增 `agent/mod.rs::install_panic_location_hook`
   （进程启动装一次）在 panic 瞬间记 `文件:行:列`，`spawn_run` / autopilot / subagent
   三处 catch_unwind 收尾统一写进 `runs.error`。
 - **验证**：新增 2 个护栏（edit 的 CRLF 用例 + panic 位置捕获），已**反向验证**
@@ -64,7 +64,7 @@
 
 ## 本轮（2026-09-17）：工具循环中断缺口落盘（已完成）
 
-用户报「循环中断 bug」。工作区里已有一份**未提交的半成品**——`db.rs::backfill_dangling_tool_results`
+用户报「循环中断 bug」。工作区里已有一份**未提交的半成品**——`db/mod.rs::backfill_dangling_tool_results`
 （因引用未定义的 `parse_tool_call_ids`、循环外引用 `after_id` 而**编译不过**，且无任何调用点，
 注释还引着旧名 `backfill_tool_results`）。本轮把它补完并接入真实路径。
 
@@ -112,7 +112,7 @@ clippy 零警告；前端 `npm test` 与 `npm run build` 均通过。
 线上两个活跃 run 分别积累 **23,832 行 / 2.5 MB** 与持续增长中（全库 `run_events` 23,745 行，
 其中 23,661 行属于这两个活跃 run）。违反 7x24 标准的「磁盘有界」。
 
-**修复**：`crates/app/src/db.rs` 新增 `ACTIVE_RUN_STREAM_CAP`(2000) /
+**修复**：`db/mod.rs` 新增 `ACTIVE_RUN_STREAM_CAP`(2000) /
 `STREAM_PRUNE_STRIDE`(64) / `cap_active_run_events`，由 `append_run_event` 按 seq 节流调用；
 只裁 `delta`/`block_delta` 旧行，保留全部结构性事件。
 并把 `prune_stale_run_events` 接入 `maintain_storage`（清理不得只挂启动期）。
@@ -137,7 +137,7 @@ clippy 零警告；前端 `npm test` 与 `npm run build` 均通过。
 **为何不能盲删**：`list_sessions_with_runs` 靠 `subagent_runs.session_id` 引用把子会话从
 主侧栏剔除；只删记录会让子会话失去标记、**冒到主侧栏**（功能回归）。
 
-**修复**（`crates/app/src/db.rs`）：
+**修复**（`db/mod.rs`）：
 1. `delete_session` 级联：先删「本会话派生 / 本身是」的子会话自身
    （两处引用 `session_id=?1 OR parent_session_id=?1` 都要收），**再**删记录行。
    抽成 `delete_session_rows` 复用（并顺手删掉了不再需要的 `clear_session_inputs_and_queue`，
@@ -185,7 +185,7 @@ clippy 零警告；前端 `npm test` 与 `npm run build` 均通过。
 （任务凭空消失，且没有任何可察觉的失败提示）。失败窗口真实存在：并发 `/api/chat`
 在「查活跃」与「建 run」之间抢占活跃位（TOCTOU）、或 DB 瞬时错误。
 
-**修复**（`crates/app/src/agent.rs`）：失败分支改为重新 `enqueue_run` 放回队列
+**修复**（`agent/mod.rs`）：失败分支改为重新 `enqueue_run` 放回队列
 （连图片一起），放回失败才记 error。放回是安全的——原行已被原子删除，不会产生重复。
 
 **验证（不仅通过，还证明是真实护栏）**：临时把失败分支还原成旧行为后，
@@ -205,7 +205,7 @@ clippy 零警告；前端 `npm test` 与 `npm run build` 均通过。
 于是每个长命会话「插入过几次输入」就永久累积几行。终态后两类条目都是死重：
 已注入的正文已在 `messages`（副本冗余），未注入的该 run 再也不会恢复。
 
-**修复**（`crates/app/src/db.rs::finish_run`）：终态事务内加
+**修复**（`db/mod.rs::finish_run`）：终态事务内加
 `DELETE FROM run_inputs WHERE run_id=?1`——与既有的重型事件回收同一处、同一事务，
 不需新增定时器。**回收的是副本，不是消息**（`messages` 里 `kind='input'` 那条不受影响）。
 
@@ -222,7 +222,7 @@ UPDATE(running)」，中间窗口恰是看门狗强杀进程的高发点（本�
 残留的 `pending` 行没有任何恢复路径，又因非终态而不被 `prune_orphan_subagent_runs` 回收
 （放宽判据会误删仍在排队的活口）→ 永久占位、单调累积。
 
-**修复**（`crates/app/src/subagent.rs`）：判据改为 `WHERE status IN ('pending','running')`。
+**修复**（`subagent/mod.rs`）：判据改为 `WHERE status IN ('pending','running')`。
 测试装配同时抽成 `test_state(tag)` 消除三处重复的 `AppState` 构造。
 
 **测试**：`cargo test -p app --bins` **451 passed / 0 failed**（新增

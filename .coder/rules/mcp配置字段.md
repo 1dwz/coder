@@ -6,7 +6,7 @@
 
 每个 server 条目只允许：
 
-- `command`（stdio 子进程可执行文件）与 `url`（streamable HTTP 端点）**二选一**。见 `mcp.rs::McpServerConfig`。
+- `command`（stdio 子进程可执行文件）与 `url`（streamable HTTP 端点）**二选一**。见 `mcp/mod.rs::McpServerConfig`。
 - `args`：字符串数组，仅 stdio 用。
 - `env`：对象，仅 stdio 用，**追加**到子进程环境。
 - `headers`：对象，仅 HTTP 用，随每个请求发送（放 `Authorization`）。

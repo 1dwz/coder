@@ -4,7 +4,7 @@ coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插�
 注入 agent 循环（工具全名 `ex__<plugin>__<tool>`），模型调用时 coder 转发到对应插件。
 **任何语言只要能提供 HTTP 服务即可实现插件**——无需 JSON-RPC / SSE 协议栈（区别于 MCP）。
 
-- 实现：`crates/app/src/plugins.rs`
+- 实现：`plugins/mod.rs`
 - 配置：`<数据目录>/plugins.json`（默认 `%APPDATA%\coder\plugins.json`）
 - 与 MCP 的关系：**独立子系统**。MCP 走 JSON-RPC 双工；插件走**纯 REST 三端点**。
 

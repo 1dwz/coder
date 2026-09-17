@@ -35,7 +35,7 @@
 
 ## 动态上下文
 
-首轮 user context 继续保留并由 `agent.rs::build_system_prompt` 组装，包括：
+首轮 user context 继续保留并由 `agent/mod.rs::build_system_prompt` 组装，包括：
 
 - 可用 skills
 - 项目规则和 `AGENTS.md`
@@ -50,7 +50,7 @@ MCP、memory、plugin 功能和工具 schema 不删除。工具仍通过请求�
 
 `CONTEXT_BUDGET_CHARS` 设为 `0`，表示不限制动态 context 的字符总量；`build_context` 按登记顺序保留所有非空段，不再按 Low/Normal/High 丢弃，也不生成预算省略提示。
 
-会话整体 context window 的压缩、摘要和硬裁剪仍由 `context.rs` / `agent.rs` 负责，它们不是首轮动态 prompt 的 section budget。
+会话整体 context window 的压缩、摘要和硬裁剪仍由 `context/mod.rs` / `agent/mod.rs` 负责，它们不是首轮动态 prompt 的 section budget。
 
 ## 外部文件优先级
 
