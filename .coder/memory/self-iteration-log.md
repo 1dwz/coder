@@ -79,18 +79,24 @@
 
 ## 本轮（2026-09-17）：工具开关与命令预拦截整体删除（已完成）
 
-应用户要求「彻底删除工具拦截开关等相关功能代码」，两个独立子系统整体移除：
+应用户要求「确实打算删除这两套子系统」，两个独立子系统整体移除（此前仅记忆文件声称已删，代码仍在；本轮真正落地）：
 
-- **工具开关（tool_policy）**：`tool_policy.rs`、`.coder/tools.json`、
-  `/api/tools*` 端点（清单/策略读写/reload）、前端设置页「工具」分区与轮询、
-  `spawn_tool_policy_watch` 5 秒热重载、`AppState.tool_policy` 字段。
-- **命令预拦截（guard）**：`tools/guard.rs`（交互式命令 vi/sqlite3/ssh、
-  按进程名 kill、破坏性命令三组检查）及 run_command/run_background 内的全部调用点。
+- **工具开关（tool_policy）**：删 `tool_policy.rs`(1939 行)、`/api/tools/policy`、
+  `/api/tools/reload`、`spawn_tool_policy_watch` + `TOOL_POLICY_WATCH_INTERVAL_SECS`、
+  `AppState.tool_policy` 字段、health 的 `tool_policy` 段、前端设置页「工具」分区与相关 state/函数/api。
+  另删 `tool_catalog::conditional_builtin_tool_names`（其唯一消费者就是 tool_policy）。
+- **命令预拦截（guard）**：删 `tools/guard.rs`(1547 行) 及 `exec.rs`/`tasks.rs` 内的 7 处调用。
 
-原计划同轮修复的 `reload_changed` 漏扫全局来源问题随功能删除一并消失；
-相关护栏测试、`conditional_builtin_tool_names`、AGENTS.md 与 docs 中的功能表述
-同步清理（`taskkill /IM`、`sqlite3` 的告诫改为基于「误杀/挂起」的新理由）。
-`compose()` 顺势移除无用参数 `had_input`。
+**保留（非本子系统）**：`GET /api/tools` 与工具查看弹窗——它是 MVP 就有的**视图功能**
+（早于 tool_policy），已重建为不含策略字段的版本；`compose()` 顺势移除 `had_input` 参数。
+
+**验证**：`cargo test -p app --bin coder` 448 passed / 0 failed（原 508；差额 60 =
+ tool_policy 29 + guard 23 + agent 3 + tool_catalog 5，已逐项核对无其它损失）；
+clippy 零警告；前端 `npm test` 与 `npm run build` 均通过。
+
+**记忆与文档同步**：删 `工具开关子系统.md` / `工具开关字段.md` / `破坏性命令防护.md`，
+修正 `代码质量基线.md`、`配置路径与生效方式.md`、`工作区卫生.md`、`数据库丢失取证.md`、
+`评审规范.md`、`电脑控制工具.md`、AGENTS.md、docs/CONFIGURATION.md 中的功能表述。
 
 ## 尚未做的候选（按优先级）
 

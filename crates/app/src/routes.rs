@@ -17,7 +17,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 
 use crate::agent;
-use crate::state::{AppState, SharedState};
+use crate::state::SharedState;
 
 /// 主路由（State = SharedState）：由 main.rs 在 merge 完 autopilot::router() 后统一 with_state。
 pub fn router() -> Router<SharedState> {
@@ -46,11 +46,6 @@ pub fn router() -> Router<SharedState> {
         .route("/api/sessions/:id/queue/:qid", delete(remove_queue))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
-        .route(
-            "/api/tools/policy",
-            get(get_tool_policy).put(put_tool_policy),
-        )
-        .route("/api/tools/reload", post(tool_policy_reload))
         .route("/api/mcp/servers", get(list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_reload))
         .route("/api/mcp/servers/:name/reconnect", post(mcp_reconnect))
@@ -1279,85 +1274,14 @@ async fn list_agents(
     .into_response()
 }
 
-/// 全部工具清单（`GET /api/tools`）：内置 + MCP + 插件。
+/// 全部工具清单（`GET /api/tools`）：内置 + MCP + 插件，供「工具查看」弹窗按来源分组展示。
 ///
-/// **每个工具附带项目级开关状态**：`blocked`（是否被 `.coder/tools.json` 禁用）与
-/// `reason`（可读原因）。没有这两个字段，用户会看到「工具在设置里关掉了，但列表里
-/// 仍有它」——无法判断开关是否真的生效。
-async fn list_tools(
-    State(state): State<SharedState>,
-    AxumQuery(q): AxumQuery<ToolPolicyQuery>,
-) -> Response {
-    // 会话不存在时必须返回 404，**不可**吞掉错误回落到项目根——那会让调用方以为
-    // 「该会话无限制」，实际读到的是另一个工作区的策略（与 `/api/tools/policy` 不一致）。
-    let cwd = match resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id)) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response()
-        }
-    };
-    let policy = state.tool_policy.policy_for(&cwd);
-    let (builtin, mcp, plugin_tools) = tokio::join!(
-        async {
-            // `status()` 返回的是 `{name, description}` 列表；这里逐个补开关状态。
-            state
-                .tools
-                .status()
-                .into_iter()
-                .map(|mut v| {
-                    let name = v
-                        .get("name")
-                        .and_then(|n| n.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    mark_policy_fields(&mut v, &policy, &name);
-                    v
-                })
-                .collect::<Vec<_>>()
-        },
-        async {
-            state
-                .mcp
-                .tool_defs()
-                .await
-                .into_iter()
-                .map(|t| {
-                    let mut v = serde_json::json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "mcp": true,
-                    });
-                    mark_policy_fields(&mut v, &policy, &t.name);
-                    v
-                })
-                .collect::<Vec<_>>()
-        },
-        async {
-            state
-                .plugins
-                .tool_defs()
-                .await
-                .into_iter()
-                .map(|t| {
-                    let mut v = serde_json::json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "plugin": true,
-                    });
-                    mark_policy_fields(&mut v, &policy, &t.name);
-                    v
-                })
-                .collect::<Vec<_>>()
-        },
-    );
-    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect）不在 `status()` 里，
-    // 但它们是真实可被禁用的工具（白名单模式下未勾选即禁用），必须一并列出——
-    // 否则设置页会出现「开关里关了、列表里找不到」的空白。
-    let mut builtin = builtin;
+/// 内置工具经 [`crate::tools::BuiltinTools::status`] 给出；条件性内置工具
+/// （use_skill / spawn_subagent / mcp_reconnect / update_plan）不在 `status()` 里，
+/// 单独补上——否则弹窗会出现「能调用但列表里找不到」的空白。
+async fn list_tools(State(state): State<SharedState>) -> Response {
+    let (mcp, plugin_tools) = tokio::join!(state.mcp.tool_defs(), state.plugins.tool_defs());
+    let mut builtin = state.tools.status();
     for d in [
         crate::skills::tool_def_def(),
         crate::subagent::tool_def_def(),
@@ -1370,298 +1294,27 @@ async fn list_tools(
         {
             continue;
         }
-        let mut v = serde_json::json!({ "name": d.name, "description": d.description });
-        mark_policy_fields(&mut v, &policy, &d.name);
-        builtin.push(v);
+        builtin.push(serde_json::json!({ "name": d.name, "description": d.description }));
     }
+    let mcp: Vec<serde_json::Value> = mcp
+        .into_iter()
+        .map(|t| serde_json::json!({ "name": t.name, "description": t.description, "mcp": true }))
+        .collect();
+    let plugin_tools: Vec<serde_json::Value> = plugin_tools
+        .into_iter()
+        .map(|t| serde_json::json!({ "name": t.name, "description": t.description, "plugin": true }))
+        .collect();
     Json(serde_json::json!({
         "builtin": true,
         "tools": builtin,
         "mcp_tools": mcp,
         "plugin_tools": plugin_tools,
-        "policy_enabled": policy.is_enabled(),
-    }))
-    .into_response()
-}
-
-/// 给单个工具的 JSON 对象补 `blocked` / `reason` 字段（未禁用时不写 `reason`，
-/// 保持既有 payload 形状逐字节稳定）。
-fn mark_policy_fields(v: &mut serde_json::Value, policy: &crate::tool_policy::ToolPolicy, name: &str) {
-    let reason = policy.deny_reason(name);
-    if let Some(obj) = v.as_object_mut() {
-        obj.insert("blocked".into(), serde_json::Value::Bool(reason.is_some()));
-        if let Some(r) = reason {
-            obj.insert("reason".into(), serde_json::Value::String(r));
-        }
-    }
-}
-
-/// 项目级工具开关的当前配置（`GET /api/tools/policy`）。
-///
-/// 返回**完整策略**（含每个内置工具的勾选状态）供前端直接渲染，而不是只给差量文件内容
-/// ——前端若自己推算「未列出 = 什么默认值」，黑白两种模式的默认值相反，极易算错。
-/// 工具开关端点的 cwd 解析：与 `/api/rules`、`/api/agents` 同口径。
-///
-/// 优先用显式 `cwd`；否则由 `session_id` 查会话工作目录。两者都拿不到时返回
-/// 进程工作目录（`paths::project_dir()`）——这是「未指定工作区」时唯一合理的兜底，
-/// 但**不再**像重构前那样把它当作全局生效的配置路径。
-fn resolve_policy_cwd(
-    state: &AppState,
-    cwd: Option<&str>,
-    session_id: Option<&str>,
-) -> Result<String, String> {
-    if let Some(c) = cwd {
-        if !c.trim().is_empty() {
-            return Ok(c.trim().to_string());
-        }
-    }
-    if let Some(sid) = session_id {
-        let sid = sid.trim();
-        if !sid.is_empty() {
-            return match state.db.get_session(sid) {
-                Ok(Some(s)) => Ok(s.cwd),
-                Ok(None) => Err("会话不存在".to_string()),
-                Err(e) => Err(format!("读取会话失败: {e}")),
-            };
-        }
-    }
-    Ok(crate::paths::project_dir().to_string_lossy().to_string())
-}
-
-/// 工具开关端点的查询参数（`cwd` 优先，其次 `session_id`）。
-#[derive(Deserialize)]
-struct ToolPolicyQuery {
-    #[serde(default)]
-    cwd: String,
-    #[serde(default)]
-    session_id: String,
-}
-
-async fn get_tool_policy(
-    State(state): State<SharedState>,
-    AxumQuery(q): AxumQuery<ToolPolicyQuery>,
-) -> Response {
-    let cwd = match resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id)) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response()
-        }
-    };
-    let policy = state.tool_policy.policy_for(&cwd);
-    let builtin_names: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names()
-        .into_iter()
-        .chain(["use_skill", "spawn_subagent", "mcp_reconnect", "update_plan", "CreateGoal", "GetGoal", "UpdateGoal"].map(String::from))
-        .collect();
-    let builtin: Vec<serde_json::Value> = builtin_names
-        .iter()
-        .map(|n| {
-            serde_json::json!({
-                "name": n,
-                "checked": policy.builtin_checked(n),
-                "allowed": policy.allow_builtin(n),
-            })
-        })
-        .collect();
-    let mcp_servers: Vec<serde_json::Value> = state
-        .mcp
-        .status()
-        .await
-        .iter()
-        .map(|s| {
-            let name = s.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-            serde_json::json!({
-                "name": name,
-                "checked": policy.mcp_server_checked(name),
-                "allowed": policy.allow_mcp_tool("", name),
-                "status": s.get("status").cloned().unwrap_or(serde_json::Value::Null),
-            })
-        })
-        .collect();
-    let mcp_tools: Vec<serde_json::Value> = state
-        .mcp
-        .tool_defs()
-        .await
-        .into_iter()
-        .map(|t| {
-            serde_json::json!({
-                "name": t.name,
-                "description": t.description,
-                "allowed": policy.allow_tool(&t.name),
-            })
-        })
-        .collect();
-    let plugin_tools: Vec<serde_json::Value> = state
-        .plugins
-        .tool_defs()
-        .await
-        .into_iter()
-        .map(|t| {
-            serde_json::json!({
-                "name": t.name,
-                "description": t.description,
-                "allowed": policy.allow_tool(&t.name),
-            })
-        })
-        .collect();
-    Json(serde_json::json!({
-        "cwd": cwd,
-        "path": state.tool_policy.path_for(&cwd).to_string_lossy(),
-        "exists": state.tool_policy.exists_for(&cwd),
-        "enabled": policy.is_enabled(),
-        "scope": match policy.scope() {
-            crate::tool_policy::Scope::Project => "project",
-            crate::tool_policy::Scope::Global => "global",
-        },
-        "mode": match policy.mode() {
-            crate::tool_policy::Mode::Blacklist => "blacklist",
-            crate::tool_policy::Mode::Whitelist => "whitelist",
-        },
-        "error": state.tool_policy.last_error_for(&cwd),
-        "builtin": builtin,
-        "mcp_servers": mcp_servers,
-        "mcp_tools": mcp_tools,
-        "plugin_tools": plugin_tools,
-        "disabled_builtin": policy.disabled_builtin(),
-    }))
-    .into_response()
-}
-
-/// 写入项目级工具开关（`PUT /api/tools/policy`）。
-///
-/// 请求体是**部分更新**：只传要改的字段，其余保持。字段语义与配置文件一一对应。
-/// 写盘走 `text::write_atomic`（UTF-8 无 BOM，原子替换）。
-async fn put_tool_policy(
-    State(state): State<SharedState>,
-    AxumQuery(q): AxumQuery<ToolPolicyQuery>,
-    Json(req): Json<ToolPolicyPut>,
-) -> Response {
-    let cwd = match resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id)) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response()
-        }
-    };
-    let mut policy = (*state.tool_policy.policy_for(&cwd)).clone();
-    if let Some(scope) = req.scope.as_deref() {
-        match scope {
-            "project" => policy.set_scope(crate::tool_policy::Scope::Project),
-            "global" => policy.set_scope(crate::tool_policy::Scope::Global),
-            other => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": format!("scope 只能是 project 或 global，收到 {other:?}")
-                    })),
-                )
-                    .into_response()
-            }
-        }
-    }
-    if let Some(enabled) = req.enabled {
-        policy.set_enabled(enabled);
-    }
-    // 切模式要**先**切再套用勾选值：`set_builtin` 的语义在两种模式下一致（都是「勾选」），
-    // 但 `disabled_builtin()` 的解释随模式变化，因此顺序不影响结果，仍按「先模式后项」写，
-    // 便于阅读时确认这一点。
-    if let Some(m) = req.mode.as_deref() {
-        match m {
-            "blacklist" => policy.set_mode(crate::tool_policy::Mode::Blacklist),
-            "whitelist" => policy.set_mode(crate::tool_policy::Mode::Whitelist),
-            other => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": format!("mode 只能是 blacklist 或 whitelist，收到 {other:?}")
-                    })),
-                )
-                    .into_response()
-            }
-        }
-    }
-    if let Some(map) = &req.builtin {
-        for (k, v) in map {
-            policy.set_builtin(k, *v);
-        }
-    }
-    if let Some(map) = &req.mcp_servers {
-        for (k, v) in map {
-            policy.set_mcp_server(k, *v);
-        }
-    }
-    if let Some(map) = &req.mcp_tools {
-        for (k, v) in map {
-            policy.set_mcp_tool(k, *v);
-        }
-    }
-    if let Some(map) = &req.plugin_tools {
-        for (k, v) in map {
-            policy.set_plugin_tool(k, *v);
-        }
-    }
-    match state.tool_policy.set_policy_for(&cwd, policy).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-/// 部分更新请求体。全部字段可选；缺省表示「不改该项」。
-#[derive(Deserialize)]
-struct ToolPolicyPut {
-    enabled: Option<bool>,
-    mode: Option<String>,
-    /// 作用域：`project`（默认，只作用于该工作区）/ `global`（作用于所有工作区）
-    scope: Option<String>,
-    /// 内置工具名 → 是否勾选
-    builtin: Option<std::collections::HashMap<String, bool>>,
-    #[serde(default, alias = "mcpServers")]
-    mcp_servers: Option<std::collections::HashMap<String, bool>>,
-    #[serde(default, alias = "mcpTools")]
-    mcp_tools: Option<std::collections::HashMap<String, bool>>,
-    #[serde(default, alias = "pluginTools")]
-    plugin_tools: Option<std::collections::HashMap<String, bool>>,
-}
-
-/// 手动重载工具开关配置（`POST /api/tools/reload`）——手改文件后不必等 5 秒轮询。
-async fn tool_policy_reload(
-    State(state): State<SharedState>,
-    AxumQuery(q): AxumQuery<ToolPolicyQuery>,
-) -> Response {
-    let cwd = match resolve_policy_cwd(&state, Some(&q.cwd), Some(&q.session_id)) {
-        Ok(c) => c,
-        Err(e) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response()
-        }
-    };
-    let changed = state.tool_policy.reload_for(&cwd).await;
-    let policy = state.tool_policy.policy_for(&cwd);
-    Json(serde_json::json!({
-        "ok": true,
-        "cwd": cwd,
-        "changed": changed,
-        "enabled": policy.is_enabled(),
-        "error": state.tool_policy.last_error_for(&cwd),
-        "disabled_builtin": policy.disabled_builtin(),
     }))
     .into_response()
 }
 
 /// MCP server 列表与连接状态（前端 MCP 面板 / 调试用）。
+/// 同时返回全局与项目级配置路径，以及两张文件的监测状态。MCP 面板 / 调试用）。
 /// 同时返回全局与项目级配置路径，以及两张文件的监测状态。
 async fn list_mcp_servers(State(state): State<SharedState>) -> Response {
     let (global, project) = state.mcp.config_paths();
@@ -2443,7 +2096,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2533,7 +2185,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2633,7 +2284,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2757,7 +2407,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2835,7 +2484,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -2936,7 +2584,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });

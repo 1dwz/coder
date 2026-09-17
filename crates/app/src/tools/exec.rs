@@ -13,7 +13,6 @@ use std::time::Duration;
 use common::ExecuteResponse;
 use tokio::sync::Mutex;
 
-use super::guard;
 use super::shell::ShellInfo;
 
 /// 解码前用于「是否为合法 UTF-8」探查的字节数上限。
@@ -332,16 +331,10 @@ fn compose(
     exit: Option<i32>,
     timed_out: bool,
     timeout: u64,
-    had_input: bool,
     captured_overflow: bool,
 ) -> String {
     let out = decode(so, sh.is_powershell);
     let err = decode(se, sh.is_powershell);
-    let hint = if matches!(exit, Some(c) if c != 0) {
-        guard::detect_interactive_error(&err, had_input)
-    } else {
-        None
-    };
     // stdout 与 stderr 分段返回，来源可辨（合并会丢失来源且顺序不保证）
     let raw = if out.trim().is_empty() && err.trim().is_empty() {
         "(无输出)".to_string()
@@ -395,10 +388,6 @@ fn compose(
     } else if let Some(c) = exit {
         if c != 0 {
             text += &format!("\n\nExit code: {c}");
-            if let Some(h) = hint {
-                text.push('\n');
-                text += &h;
-            }
         }
     }
     text
@@ -471,16 +460,6 @@ pub async fn run_command(
         .map(String::from);
     let env = args.get("env").and_then(|v| v.as_object()).cloned();
 
-    if let Some(msg) = guard::check_interactive(command) {
-        return ExecuteResponse::err(msg);
-    }
-    if let Some(msg) = guard::check_blocked_kill(command) {
-        return ExecuteResponse::err(msg);
-    }
-    // 不可逆破坏性命令（关机/格式化/删数据目录）：拦在启动子进程之前。
-    if let Some(msg) = guard::check_destructive_ops(command) {
-        return ExecuteResponse::err(msg);
-    }
     if !cwd.is_dir() {
         return ExecuteResponse::err(format!("工作目录不存在: {}", cwd.display()));
     }
@@ -595,7 +574,6 @@ pub async fn run_command(
         exit,
         timed_out,
         timeout,
-        input.is_some(),
         captured_overflow,
     );
     let mut resp = response(exit, text);
@@ -639,20 +617,20 @@ mod tests {
             is_powershell: true,
         };
         // 正常：无提示
-        let normal = compose(&sh, b"hello\n", b"", Some(0), false, 60, false, false);
+        let normal = compose(&sh, b"hello\n", b"", Some(0), false, 60, false);
         assert!(
             !normal.contains("采集上限"),
             "未溢出不应出现采集上限提示: {normal}"
         );
 
         // 溢出：必须有明确提示，且不影响既有内容
-        let over = compose(&sh, b"hello\n", b"", Some(0), false, 60, false, true);
+        let over = compose(&sh, b"hello\n", b"", Some(0), false, 60, true);
         assert!(over.contains("采集上限"), "溢出必须提示: {over}");
         assert!(over.contains("8MB"), "应写明上限大小: {over}");
         assert!(over.starts_with("hello"), "原有输出应保留: {over}");
 
         // 溢出 + 超时：两条提示共存
-        let both = compose(&sh, b"partial\n", b"", None, true, 5, false, true);
+        let both = compose(&sh, b"partial\n", b"", None, true, 5, true);
         assert!(
             both.contains("采集上限") && both.contains("命令超时"),
             "两种提示应共存: {both}"

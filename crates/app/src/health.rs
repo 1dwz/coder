@@ -159,21 +159,6 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "idle": plugins_idle,
             "failed": plugins_failed,
         },
-        "tool_policy": {
-            // 工具开关（`<cwd>/.coder/tools.json`，按工作区解析）的真实读数。
-            //
-            // 全局端点没有会话 cwd，故这里汇报**注册表层面**的事实，而不是某个具体
-            // 工作区的策略——后者只会是「进程工作目录」的读数，与任何真实会话无关，
-            // 属于「看起来正常但无意义」的值。
-            //
-            // - `cached_workspaces`：已缓存工作区数（LRU 有界，见 MAX_CACHED_WORKSPACES）。
-            // - `global_sources`：已登记的 `scope: "global"` 策略来源数。
-            //   该值**不随普通工作区的 LRU 淘汰而下降**（全局约束独立登记）。
-            //
-            // 某个具体工作区的生效策略请看 `GET /api/tools/policy?cwd=<目录>`。
-            "cached_workspaces": state.tool_policy.cached_workspaces(),
-            "global_sources": state.tool_policy.global_sources(),
-        },
     })
 }
 
@@ -234,7 +219,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });

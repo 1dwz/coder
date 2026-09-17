@@ -41,7 +41,6 @@ mod system_prompt;
 mod text;
 mod title;
 mod tool_catalog;
-mod tool_policy;
 mod tools;
 mod win_dialog;
 mod workspaces;
@@ -305,7 +304,6 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
         tools,
         mcp,
         plugins,
-        tool_policy: Arc::new(tool_policy::ToolPolicyRegistry::new()),
         http,
         tool_schema_cache: tool_catalog::ToolSchemaCache::new(),
     });
@@ -330,9 +328,6 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // 插件配置监测：外部编辑/恢复 `plugins.json` 后无需重启即可生效。
     // 这是「AI 自己写 plugins.json 指向自建插件服务器、自主调试、给自己设计插件」的实现基础。
     spawn_plugin_watch(state.clone());
-
-    // 工具开关配置监测：外部编辑/恢复工作区的 `.coder/tools.json` 后无需重启即可生效。
-    spawn_tool_policy_watch(state.clone());
 
     tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
     Ok(state)
@@ -433,12 +428,6 @@ const MCP_WATCH_INTERVAL_SECS: u64 = 5;
 /// 仅在指纹变化时才重读并差量对账 + 重连。取 5 秒让「AI 写完 plugins.json 立刻调用」的
 /// 等待短到无感。
 const PLUGIN_WATCH_INTERVAL_SECS: u64 = 5;
-
-/// 工具开关配置监测轮询间隔（秒）。
-///
-/// 与 MCP / 插件同口径：每轮只对**已缓存工作区**的 `.coder/tools.json` 做一次 `metadata`
-/// （不读盘），指纹变化时才重读。取 5 秒使「外部手改文件」无需重启也无需调 API 即生效。
-const TOOL_POLICY_WATCH_INTERVAL_SECS: u64 = 5;
 
 /// 局域网开关的检查间隔（秒）。
 ///
@@ -591,31 +580,6 @@ fn spawn_plugin_watch(state: SharedState) {
                 } else {
                     tracing::debug!("插件配置文件指纹变化但条目无差异");
                 }
-            }
-        }
-    });
-}
-
-/// 工具开关配置监测任务：周期检查**已缓存工作区**的 `.coder/tools.json` 指纹，变化即热重载。
-///
-/// 为何必须有：工具开关是「按会话 cwd 解析」的**项目级**配置（见 `tool_policy` 模块文档），
-/// 用户可以手改该文件、也可以用别的工具（编辑器 / git / AI 自己）写它。若只在启动时读一次，
-/// 7x24 不重启的进程就永远停在启动时的那份，表现为「改了配置但限制没变」——
-/// 与 `lan_enabled` 的教训同类。手动 `POST /api/tools/reload` 仍保留（用于即时验证），
-/// 但正确性不得依赖用户手点。
-///
-/// 只遍历**已缓存**项（`ToolPolicyRegistry::reload_changed` 的既定语义）：不为扫描而枚举库中
-/// 全部 cwd，与维护任务的廉价原则一致。任务自身不 panic，单轮重载失败只记录并跳过。
-fn spawn_tool_policy_watch(state: SharedState) {
-    tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(std::time::Duration::from_secs(TOOL_POLICY_WATCH_INTERVAL_SECS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            let changed = state.tool_policy.reload_changed().await;
-            if !changed.is_empty() {
-                tracing::info!(count = changed.len(), "工具开关配置变化，已热重载");
             }
         }
     });

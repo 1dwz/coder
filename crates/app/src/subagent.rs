@@ -518,7 +518,7 @@ pub const TOOL_NAME: &str = "spawn_subagent";
 
 /// `spawn_subagent` 的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
 ///
-/// 存在的理由：项目级工具开关按统一的 `ToolDef` 列表过滤，若只有 `ToolSchema` 形态
+/// 存在的理由：工具装配以统一的 `ToolDef` 列表为准，若只有 `ToolSchema` 形态
 /// 就需要在此处绕一圈反解析。同一份定义只写一次（DRY）——本函数委托 [`tool_def`]，
 /// 不复制 schema 字面量。
 pub fn tool_def_def() -> common::ToolDef {
@@ -1304,7 +1304,6 @@ mod tests {
                 &dir,
                 reqwest::Client::new(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: reqwest::Client::new(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });

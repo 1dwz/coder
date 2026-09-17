@@ -16,7 +16,6 @@ use std::time::Duration;
 use common::ExecuteResponse;
 
 use super::exec::{self, ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT, CREATE_NO_WINDOW};
-use super::guard;
 use super::shell::ShellInfo;
 use super::ToolContext;
 
@@ -479,16 +478,6 @@ pub async fn run_background(
         .map(String::from);
     let env = args.get("env").and_then(|v| v.as_object()).cloned();
 
-    if let Some(msg) = guard::check_interactive(command) {
-        return ExecuteResponse::err(msg);
-    }
-    if let Some(msg) = guard::check_blocked_kill(command) {
-        return ExecuteResponse::err(msg);
-    }
-    // 不可逆破坏性命令（关机/格式化/删数据目录）：拦在启动后台任务之前。
-    if let Some(msg) = guard::check_destructive_ops(command) {
-        return ExecuteResponse::err(msg);
-    }
     if !cwd.is_dir() {
         return ExecuteResponse::err(format!("工作目录不存在: {}", cwd.display()));
     }

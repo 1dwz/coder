@@ -41,12 +41,10 @@ pub const BODY: &str = "\
 - 子代理：工作区 `.coder/agents/` 下的 `.md`，全局兜底是数据目录下 `agents/`
 - MCP：工作区 `.coder/mcp.json`，全局兜底是数据目录下 `mcp.json`（顶层键 `mcpServers`）
 - 插件：数据目录下 `plugins.json`（只有全局层，无项目层）
-- 工具开关：工作区 `.coder/tools.json`（**只有工作区一层，无「全局目录」兜底**；按会话 cwd 解析，非进程启动目录。文件不存在 = 不做任何限制。文件内可用 `scope: global` 让该策略作用于所有工作区）
 
 ### 配置生效方式（易错，务必区分）
 - `mcp.json` 有热重载：进程每 5 秒比对文件指纹，改动无需重启即生效；要立即生效调用 `POST /api/mcp/reload`
 - `plugins.json` 有热重载：进程每 5 秒比对文件指纹，改动无需重启即生效（可据此自建并调试插件）；要立即生效调用 `POST /api/plugins/reload`
-- `.coder/tools.json` 有热重载：进程每 5 秒比对每个已缓存工作区的文件指纹，改动无需重启即生效；要立即生效调用 `POST /api/tools/reload?cwd=<目录>`
 - 规则、记忆、技能、子代理在每次组装上下文时重新读取，改动下一轮即生效
 
 ### 规模上限（超出会被截断或忽略）
@@ -91,7 +89,6 @@ mod tests {
             ".coder/rules/",
             ".coder/memory/",
             ".coder/mcp.json",
-            ".coder/tools.json",
             "plugins.json",
             "AGENTS.md",
         ] {
@@ -99,36 +96,17 @@ mod tests {
         }
     }
 
-    /// `.coder/tools.json` 的项目级工具开关有热重载（与 mcp.json 同口径）。
-    /// 不说清会让模型误以为改完要重启，从而不敢自主调整工具权限。
+    /// `.coder/tools.json` 的项目级工具开关已于 2026-09-17 整体删除。
+    /// 本测试钉住一件事：**不得再向模型描述该功能**（否则模型会去找一个不存在的
+    /// 配置文件、或以为改它能影响工具可用性）。
     #[test]
-    fn 硬事实写明工具开关有热重载() {
-        assert!(
-            BODY.contains("`.coder/tools.json` 有热重载"),
-            "必须明确 tools.json 已支持热重载"
-        );
-        assert!(
-            BODY.contains("POST /api/tools/reload"),
-            "必须给出立即生效的端点"
-        );
-        assert!(
-            BODY.contains("只有工作区一层，无「全局目录」兜底"),
-            "必须写明工具开关没有全局目录兜底（与 MCP 的两层不同，易误判）"
-        );
-        // 回归护栏（2026-09-17 重构）：工具开关按**会话 cwd** 解析。
-        // 旧实现固定读进程启动目录，表现为「实际是全局级」——换个目录开会话时
-        // 仍指向启动目录，别的工作区的配置被完全忽略。这句话是给模型的判据，
-        // 缺了它模型会按「全局配置」的心智模型去排查。
-        assert!(
-            BODY.contains("按会话 cwd 解析，非进程启动目录"),
-            "必须写明工具开关按会话 cwd 解析（防止退回「进程启动目录」的全局级行为）"
-        );
-        // `scope: "global"` 是**文件内**字段（作用于所有工作区），与「全局目录兜底」
-        // 是两回事。不写明会让模型看到该字段时误以为存在全局层。
-        assert!(
-            BODY.contains("scope: global"),
-            "必须说明 scope: global 是文件内字段，不是全局目录层"
-        );
+    fn 硬事实不再提及已删除的工具开关() {
+        for banned in [".coder/tools.json", "POST /api/tools/reload", "scope: global"] {
+            assert!(
+                !BODY.contains(banned),
+                "工具开关已删除，硬事实不得再描述它（出现: {banned}）"
+            );
+        }
     }
 
     /// `plugins.json` 现已有热重载（与 mcp.json 同口径）。这条**曾经是反例**

@@ -412,16 +412,15 @@ async fn finalize_run(
 /// 供 mock 回复列出的可用工具名单：与真实下发**同源**地汇总全部工具
 /// （内置 + MCP + 插件 + 条件性内置），再按项目级开关过滤，去重排序。
 ///
-/// 为何必须同源：mock 回复是用户配置工具开关后的第一处可见反馈。若它与真实下发
+/// 为何必须同源：mock 回复是用户核对「工具装配是否正常」的第一处可见反馈。若它与真实下发
 /// 各写一份装配逻辑（历史形态），改一处忘另一处就会让「列出的工具」与「实际可调用
-/// 的工具」不一致——用户据此判断开关是否生效，不一致即误导。
+/// 的工具」不一致。
 ///
 /// 注释：`allow_subagents` 与子代理 runner 状态参与条件性工具（use_skill /
 /// spawn_subagent / mcp_reconnect）的取舍，与真实下发保持同一判据；
 /// `vision` 同理参与电脑控制工具的取舍。
 async fn collect_available_tool_names(
     state: &AppState,
-    cwd: &str,
     allow_subagents: bool,
     vision: bool,
 ) -> Vec<String> {
@@ -440,12 +439,7 @@ async fn collect_available_tool_names(
         crate::subagent::has_runner(),
         vision,
     );
-    let policy = state.tool_policy.policy_for(cwd);
-    let mut names: Vec<String> = policy
-        .filter_defs(defs)
-        .into_iter()
-        .map(|d| d.name)
-        .collect();
+    let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
     names.sort();
     names.dedup();
@@ -495,34 +489,20 @@ async fn run_exec(
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(state, session_id).await;
     let Some(mut cfg) = llm_cfg else {
-        // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户配置工具开关后的第一处
+        // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
         //
         // `vision=false`：未配置模型时无从得知图像能力，与真实下发保持同一保守取值
         // （不列出一套无法使用的电脑控制工具）。
-        let tools = collect_available_tool_names(state, &cwd, allow_subagents, false).await;
-        let policy = state.tool_policy.policy_for(&cwd);
+        let tools = collect_available_tool_names(state, allow_subagents, false).await;
         let reply = format!(
-            "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}{}",
+            "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
             if tools.is_empty() {
                 "(无)".into()
             } else {
                 tools.join(", ")
             },
-            if policy.is_enabled() {
-                let scope = match policy.scope() {
-                    crate::tool_policy::Scope::Project => "项目级",
-                    crate::tool_policy::Scope::Global => "全局级",
-                };
-                format!(
-                    "\n（{scope}工具开关已生效：模式 {:?}，已禁用 {} 个内置工具。详见设置页「工具」分区）",
-                    policy.mode(),
-                    policy.disabled_builtin().len()
-                )
-            } else {
-                String::new()
-            }
         );
         let _ = state
             .db
@@ -543,7 +523,7 @@ async fn run_exec(
         .map(|s| s.name)
         .collect();
     // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / 电脑控制）也并入 defs，
-    // 使它们与其余工具同处一条流水线，能被项目级工具开关统一过滤。
+    // 使它们与其余工具同处一条流水线，经同一处装配后下发。
     // `cfg.vision`：电脑控制工具仅对支持图片输入的模型可见（截图对非图像模型无意义）。
     crate::tool_catalog::append_conditional_defs(
         &mut defs,
@@ -552,28 +532,6 @@ async fn run_exec(
         crate::subagent::has_runner(),
         cfg.vision,
     );
-    // **项目级工具开关（下发侧收口）**：按 `.coder/tools.json` 剔除被禁工具。
-    //
-    // 位置刻意选在 `get_or_build` **之前**：该缓存以传入的 `defs` 为键，过滤后
-    // defs 变化 → 缓存键变化 → 自动产出新快照。若在缓存之后过滤，会出现「改了策略
-    // 却拿到旧 schema 快照」的陈旧读。
-    //
-    // 只做这一步是不够的——执行分发（run_dispatch 的工具分发分支）与本清单是两套
-    // 独立实现，必须在那里同样判定，否则模型幻觉出被禁工具名照样能执行。
-    let policy = state.tool_policy.policy_for(&cwd);
-    let defs = policy.filter_defs(defs);
-    if policy.is_enabled() {
-        let disabled = policy.disabled_builtin();
-        tracing::info!(
-            run = %sink.run_id(),
-            cwd = %cwd,
-            mode = ?policy.mode(),
-            scope = ?policy.scope(),
-            disabled_builtin = ?disabled,
-            tools = defs.len(),
-            "工具开关生效：按工作区配置收敛可用工具"
-        );
-    }
     // 工具集合稳定时复用同一份 schema；MCP/插件连接或 manifest 变化时自动生成新快照。
     // Arc 在本 run 内保持不变，避免管理 API 中途变更工具导致同一请求序列不一致。
     let schemas = state.tool_schema_cache.get_or_build(
@@ -894,14 +852,8 @@ async fn run_exec(
 
                 // 是否按子代理派发：仅主会话（allow_subagents）注册了该工具；
                 // 子代理会话（allow=false）即便 LLM 幻觉调用也走普通工具路径报错，保证限深 1。
-                //
-                // 同时叠加项目级工具开关：`spawn_subagent` 被禁用时不再走并发派发路径
-                // （那条路径不经过下方的主判定，若不在此处拦截就会成为绕过点）。
-                let subagent_denied = tool_policy_deny(state, &cwd, crate::subagent::TOOL_NAME);
                 let is_subagent = |name: &str| {
-                    allow_subagents
-                        && subagent_denied.is_none()
-                        && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME)
+                    allow_subagents && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME)
                 };
 
                 // 阶段二：spawn_subagent 调用全部并发执行（JoinSet），普通工具保持顺序执行。
@@ -1070,24 +1022,6 @@ async fn run_exec(
                             Err("任务已取消，该工具执行被中断".to_string())
                         }
                         r = async {
-                            // **项目级工具开关（执行侧收口）**：与下发侧同源判定。
-                            //
-                            // 为什么两处都要拦：本宿主的下发清单与执行分发是两套独立实现，
-                            // 执行侧只看工具名能否被某个分支匹配。模型完全可能幻觉出被禁的
-                            // 工具名（尤其是它上一轮还见过该工具时），只过滤下发清单会留下
-                            // 「眼不见但手仍可及」的旁路。
-                            //
-                            // 归一化**必须先于**判定：下方 `normalize_fs_tool_name` 会把
-                            // `run-command` / `Run_Command` / `read_file_tool` 等幻觉变体映射回
-                            // 规范名。若先判定再归一化，用变体名即可绕过黑名单。
-                            if let Some(reason) = tool_policy_deny(state, &cwd, &tool_name) {
-                                tracing::warn!(
-                                    run = %sink.run_id(),
-                                    tool = %tool_name,
-                                    "已被项目级工具开关禁用，拒绝执行"
-                                );
-                                Err(reason)
-                            } else {
                             match resolve_builtin_tool(&tool_name) {
                                 Some("use_skill") => Ok(serde_json::to_value(
                                     crate::skills::execute_use_skill(&state.db, &args),
@@ -1130,7 +1064,6 @@ async fn run_exec(
                                         }
                                     }
                                 }
-                            }
                             }
                         } => r,
                     };
@@ -2192,41 +2125,6 @@ fn cap_tool_result_text(mut text: String, tool: &str) -> String {
     text
 }
 
-/// 项目级工具开关的**执行侧判定**：返回 `Some(原因)` 表示该工具被禁，调用方应拒绝执行。
-///
-/// 判定顺序（顺序本身是正确性的一部分）：
-/// 1. 先按外部工具的全名判定（`mcp__…` / `ex__…`）——它们的名字**不做**归一化，
-///    必须原样比对。
-/// 2. 内置名先经 `resolve_builtin_tool`（use_skill / spawn_subagent / mcp_reconnect）
-///    再经 `normalize_fs_tool_name` 归一化后判定。
-///
-/// **为什么必须先归一化**：模型常幻觉出 `run-command`、`Run_Command`、`read_file_tool`
-/// 这类变体，执行侧本就会把它们归一化成规范名后交给内置工具集。若用原始名去查黑名单，
-/// 用变体名即可绕过——这是本功能最容易被忽略的绕过点。
-///
-/// 策略未启用（无配置文件 / 总开关关闭）时直接返回 `None`，零开销。
-///
-/// `cwd` 必须是**发起本次调用的会话工作目录**：工具开关按工作区解析，
-/// 传入别的目录会读到错误工作区的配置（重构前正是固定读进程启动目录，表现为全局级）。
-fn tool_policy_deny(state: &AppState, cwd: &str, tool_name: &str) -> Option<String> {
-    let policy = state.tool_policy.policy_for(cwd);
-    if !policy.is_enabled() {
-        return None;
-    }
-    // ① 外部工具：全名原样判定（它们的命名空间前缀天然不与内置名相交）
-    if tool_name.starts_with(crate::mcp::TOOL_PREFIX)
-        || tool_name.starts_with(crate::plugins::TOOL_PREFIX)
-    {
-        return policy.deny_reason(tool_name);
-    }
-    // ② 内置特殊工具：先容错匹配
-    if let Some(special) = resolve_builtin_tool(tool_name) {
-        return policy.deny_reason(special);
-    }
-    // ③ 内置 fs/shell 工具：先归一化幻觉变体，再判定
-    policy.deny_reason(&normalize_fs_tool_name(tool_name))
-}
-
 /// 内置工具名容错匹配：把 LLM 实际调用的工具名映射为内置工具规范名。
 /// 容错规则：忽略大小写；剥离 `-tool`/`_tool` 后缀；`-` 归一为 `_`。
 /// 返回 None 表示走内置工具集（fs/shell）分发。
@@ -2268,7 +2166,7 @@ fn normalize_fs_tool_name(name: &str) -> String {
         "kill_task",
         // 电脑控制工具：它们由 `BuiltinTools::execute` 分发（名字带 `computer_` 前缀），
         // 模型同样会幻觉出 `computer-screenshot` / `computerClick` 等变体。
-        // 不纳入本表则变体名落入「未知工具」分支（工具开关黑名单也可被变体绕过）。
+        // 不纳入本表则变体名落入「未知工具」分支，模型幻觉的变体名会报出无信息量的错误。
         "computer_screenshot",
         "computer_screens",
         "computer_windows",
@@ -2671,7 +2569,7 @@ const SUBAGENT_PROMPT_SECTION: &str = r#"**默认优先考虑派发**：只要�
 
 /// `mcp_reconnect` 的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
 ///
-/// 与 [`subagent::tool_def_def`] 同理：项目级工具开关按统一的 `ToolDef` 列表过滤。
+/// 与 [`subagent::tool_def_def`] 同理：统一以 `ToolDef` 列表形态参与工具装配。
 /// 同一份定义只写一次——委托 [`mcp_reconnect_tool_def`]，不复制 schema 字面量。
 pub(crate) fn mcp_reconnect_tool_def_def() -> common::ToolDef {
     let s = mcp_reconnect_tool_def();
@@ -3062,7 +2960,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -3236,7 +3133,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -3336,7 +3232,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -3774,7 +3669,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -3795,241 +3689,6 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    /// 回归护栏（工具开关 × 执行侧）：`tool_policy_deny` 必须先归一化再判定。
-    ///
-    /// 模型常幻觉出 `run-command` / `Run_Command` / `read_file_tool` 这类变体，执行侧本就
-    /// 会把它们归一化成规范名后交给内置工具集。若用原始名去查黑名单，用变体名即可绕过
-    /// 黑名单——这是本功能最容易被忽略的绕过点。同样的判定必须覆盖三个追加项
-    /// （`use_skill` / `spawn_subagent` / `mcp_reconnect`）。
-    #[tokio::test]
-    async fn 工具开关执行侧判定_归一化变体不可绕过() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-policy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
-
-        // ① 无配置文件 = 全开：任何名字都不拦
-        assert!(tool_policy_deny(&state, "", "run_command").is_none());
-        assert!(tool_policy_deny(&state, "", "run-command").is_none());
-
-        // ② 黑名单禁 run_command + spawn_subagent + 某 MCP server
-        let p = crate::tool_policy::ToolPolicy::from_json(&serde_json::json!({
-            "enabled": true,
-            "mode": "blacklist",
-            "builtin": { "run_command": true, "spawn_subagent": true },
-            "mcp": { "servers": { "browser": true } },
-        }))
-        .unwrap();
-        assert!(p.is_enabled());
-        state.tool_policy.set_policy_for("", p).await.expect("写盘应成功");
-
-        // 规范名被拦
-        assert!(tool_policy_deny(&state, "", "run_command").is_some());
-        // **幻觉变体也必须被拦**（归一化先于判定）
-        for variant in [
-            "run-command",
-            "Run_Command",
-            "run.command",
-            "run command",
-            "run_command_tool",
-            "RUN_COMMAND",
-        ] {
-            assert!(
-                tool_policy_deny(&state, "", variant).is_some(),
-                "变体 `{variant}` 不得绕过黑名单（必须先归一化再判定）"
-            );
-        }
-        // 追加项变体同样被拦
-        assert!(tool_policy_deny(&state, "", "spawn_subagent").is_some());
-        assert!(tool_policy_deny(&state, "", "spawn-subagent").is_some());
-        // MCP server 级禁用：其工具全名被拦
-        assert!(tool_policy_deny(&state, "", "mcp__browser__navigate").is_some());
-        // 未被禁的工具正常放行（不得误伤）
-        assert!(tool_policy_deny(&state, "", "read_file").is_none());
-        assert!(tool_policy_deny(&state, "", "read-file").is_none());
-        assert!(tool_policy_deny(&state, "", "mcp__github__search_code").is_none());
-        assert!(tool_policy_deny(&state, "", "ex__foo__bar").is_none());
-
-        // ③ 白名单「只允许读写文件」：命令执行与追加项全被拦
-        let w = crate::tool_policy::ToolPolicy::from_json(&serde_json::json!({
-            "enabled": true,
-            "mode": "whitelist",
-            "builtin": {
-                "read_file": true, "write_file": true, "list_dir": true, "edit_file": true,
-            },
-        }))
-        .unwrap();
-        state.tool_policy.set_policy_for("", w).await.expect("写盘应成功");
-        for allowed in ["read_file", "write_file", "list_dir", "edit_file"] {
-            assert!(
-                tool_policy_deny(&state, "", allowed).is_none(),
-                "白名单内 {allowed} 应放行"
-            );
-        }
-        for banned in [
-            "run_command",
-            "run_background",
-            "wait_task",
-            "kill_task",
-            "get_task_output",
-            "use_skill",
-            "spawn_subagent",
-            "mcp_reconnect",
-            "mcp__github__search_code",
-            "ex__foo__bar",
-        ] {
-            assert!(
-                tool_policy_deny(&state, "", banned).is_some(),
-                "白名单外 {banned} 必须被拦"
-            );
-        }
-
-        // ④ 总开关关闭 → 全部放行（含刚才被禁的）
-        let off = crate::tool_policy::ToolPolicy::from_json(&serde_json::json!({
-            "enabled": false, "mode": "whitelist", "builtin": { "read_file": true },
-        }))
-        .unwrap();
-        state.tool_policy.set_policy_for("", off).await.expect("写盘应成功");
-        assert!(tool_policy_deny(&state, "", "run_command").is_none());
-        assert!(tool_policy_deny(&state, "", "mcp__github__search_code").is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归护栏：热重载后执行侧判定立即跟随新配置。
-    ///
-    /// 工具开关是「活配置」（`.coder/tools.json` 由周期任务监测）：若执行侧读到的仍是
-    /// 启动时的快照，用户改了配置却发现限制没生效——与 `lan_enabled` 的前车之鉴同类。
-    #[tokio::test]
-    async fn 工具开关热重载后立即生效() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-reload-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
-
-        assert!(tool_policy_deny(&state, "", "run_command").is_none(), "初始全开");
-
-        // 外部直接写文件（模拟用户/AI 手改），再手动重载
-        let cfg_dir = dir.join(".coder");
-        std::fs::create_dir_all(&cfg_dir).unwrap();
-        std::fs::write(
-            cfg_dir.join("tools.json"),
-            r#"{"enabled":true,"mode":"blacklist","builtin":{"run_command":true}}"#,
-        )
-        .unwrap();
-        state.tool_policy.reload_for("").await;
-        assert!(
-            tool_policy_deny(&state, "", "run_command").is_some(),
-            "重载后必须立即生效"
-        );
-
-        // 删除文件 = 回到全开（用户清空限制的合法手段）
-        std::fs::remove_file(cfg_dir.join("tools.json")).unwrap();
-        state.tool_policy.reload_for("").await;
-        assert!(
-            tool_policy_deny(&state, "", "run_command").is_none(),
-            "配置删除后应回到不做限制"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 端到端护栏（工具开关 × mock 回复）：未配置 LLM 时列出的工具必须同样遵守
-    /// 项目级开关——该清单是用户配置开关后的第一处可见反馈，若列出被禁工具，
-    /// 用户会以为开关没生效（而真实请求里它们并不存在）。
-    #[tokio::test]
-    async fn mock回复的工具清单遵守工具开关() {
-        let dir = std::env::temp_dir().join(format!("coder-agent-mock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = crate::db::Db::open(&dir).unwrap();
-        let state = std::sync::Arc::new(crate::state::AppState {
-            db: db.clone(),
-            runs: std::sync::Arc::new(crate::runs::RunManager::new(db.clone())),
-            tools: std::sync::Arc::new(crate::tools::BuiltinTools::new()),
-            mcp: std::sync::Arc::new(crate::mcp::McpManager::load(&dir)),
-            plugins: std::sync::Arc::new(crate::plugins::PluginManager::load(
-                &dir,
-                crate::llm::build_client(),
-            )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
-            http: crate::llm::build_client(),
-            tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
-        });
-        let session = db.create_session(&dir.to_string_lossy()).unwrap();
-
-        // 白名单：只允许读写文件
-        state
-            .tool_policy
-            .set_policy_for("", 
-                crate::tool_policy::ToolPolicy::from_json(&serde_json::json!({
-                    "enabled": true,
-                    "mode": "whitelist",
-                    "builtin": { "read_file": true, "write_file": true },
-                }))
-                .unwrap(),
-            )
-            .await
-            .expect("写盘应成功");
-
-        let sink = state
-            .runs
-            .ensure_active("run-mock-policy", &session.id)
-            .expect("注册 run");
-        let text = run_exec(
-            &state,
-            &session.id,
-            "列出可用工具",
-            &sink,
-            true,
-        )
-        .await
-        .expect("mock 模式应返回回复");
-        assert!(text.starts_with("[mock 模式]"), "未配置 LLM 应走 mock: {text}");
-        assert!(text.contains("read_file"), "白名单内工具应列出: {text}");
-        assert!(text.contains("write_file"), "白名单内工具应列出: {text}");
-        for banned in ["run_command", "run_background", "spawn_subagent", "mcp_reconnect"] {
-            assert!(
-                !text.contains(banned),
-                "mock 回复不得列出被禁工具 {banned}: {text}"
-            );
-        }
-        assert!(
-            text.contains("项目级工具开关已生效"),
-            "应显式告知开关已生效（否则用户不知为何工具变少）: {text}"
-        );
-
-        state.runs.finish("run-mock-policy");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn mcp_reconnect工具定义完整() {
         let td = mcp_reconnect_tool_def();
@@ -4070,7 +3729,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -4137,7 +3795,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -4187,7 +3844,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -4249,7 +3905,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -4372,7 +4027,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });
@@ -4483,7 +4137,6 @@ mod tests {
                 &dir,
                 crate::llm::build_client(),
             )),
-            tool_policy: std::sync::Arc::new(crate::tool_policy::ToolPolicyRegistry::with_override(Some(dir.clone()))),
             http: crate::llm::build_client(),
             tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
         });

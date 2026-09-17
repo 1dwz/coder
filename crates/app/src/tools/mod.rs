@@ -11,7 +11,6 @@ pub mod edit;
 pub mod encoding;
 pub mod exec;
 pub mod fs;
-pub mod guard;
 pub mod shell;
 pub mod tasks;
 

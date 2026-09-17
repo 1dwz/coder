@@ -11,7 +11,6 @@ import {
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
-  getToolPolicy, putToolPolicy, reloadToolPolicy,
   listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste,
   insertRunInput, queueChat, getQueue, removeQueuedChat,
@@ -1539,9 +1538,6 @@ export default function App() {
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
   const [pluginServers, setPluginServers] = useState([])
   const [pluginBusy, setPluginBusy] = useState('')          // 正在操作的插件名
-  const [toolPolicy, setToolPolicy] = useState(null)        // 项目级工具开关：{ path, exists, enabled, mode, builtin[], mcp_servers[], mcp_tools[], plugin_tools[], disabled_builtin[] }
-  const [toolPolicyBusy, setToolPolicyBusy] = useState(false)
-  const [toolPolicyErr, setToolPolicyErr] = useState('')    // 加载/保存失败提示（含「配置解析失败」这类后端如实读数）
   const [pluginEditor, setPluginEditor] = useState(null)    // 插件编辑表单：null=关闭；{originalName?, name, url, enabled, vars:[{k,v}]}
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
   // 网页内置文件夹选择器
@@ -1573,11 +1569,7 @@ export default function App() {
   busyRef.current = busy
   const currentIdRef = useRef(null)                    // 最新 current.id 镜像：流式回调/状态条判定是否仍对应当前会话
   currentIdRef.current = current?.id ?? null
-  // 最新 current.cwd 镜像：工具开关按会话工作目录解析，而 8 秒轮询的定时器只建立一次
-  // （`useEffect(..., [])`），闭包里的 `current` 会锁死在首帧（null）。传 cwd 的地方
-  // 必须走这个 ref，否则轮询永远读不到真实工作区的配置。
-  const currentCwdRef = useRef(null)
-  currentCwdRef.current = current?.cwd ?? null
+
   const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
   const sessionEpochRef = useRef(0)                    // 会话代际：切换/新建/删除会话时递增；异步回调捕获发起时代际，过期即丢弃（会话隔离守卫）
@@ -1825,76 +1817,13 @@ export default function App() {
     setPastes(d?.pastes || [])
     setMention(null)
   }
-  const refreshTools = () => getTools(currentCwdRef.current).then((r) => {
+  const refreshTools = () => getTools().then((r) => {
     // 内置工具 + MCP 外部工具（`mcp__<server>__<tool>`）+ 插件工具（`ex__<plugin>__<tool>`）合并展示
     setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
   }).catch(() => {})
   const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})
   const refreshMcp = () => getMcpServers().then((r) => setMcpServers(r.servers || [])).catch(() => {})
   const refreshPlugins = () => getPlugins().then((r) => setPluginServers(r.servers || [])).catch(() => {})
-
-  // 工具开关按**当前会话工作目录**解析（与 rules/memory 同口径）。
-  // 注意：不回退到「空配置」——加载失败时保留旧值并显示错误，否则用户会误以为限制被清空了。
-  const refreshToolPolicy = () => getToolPolicy(currentCwdRef.current).then((r) => {
-    setToolPolicy(r)
-    setToolPolicyErr(r.error || '')
-  }).catch((e) => setToolPolicyErr(String(e.message || e)))
-
-  // 勾选/取消某一个工具项。**立即 PUT**（无「保存」按钮），与 MCP 卡片的启停交互一致。
-  // 之后重拉策略与工具列表：后端会把「解析失败」等真实读数带回来，前端不自行推算。
-  async function patchToolPolicy(patch, failMsg) {
-    setToolPolicyBusy(true)
-    try {
-      await putToolPolicy(currentCwdRef.current, patch)
-      await refreshToolPolicy()
-      await refreshTools()
-    } catch (e) {
-      setToolPolicyErr(`${failMsg}: ${e.message || e}`)
-    } finally {
-      setToolPolicyBusy(false)
-    }
-  }
-
-  function toggleBuiltin(name, checked) {
-    return patchToolPolicy({ builtin: { [name]: checked } }, `设置 ${name} 失败`)
-  }
-  function toggleMcpServer(name, checked) {
-    return patchToolPolicy({ mcp_servers: { [name]: checked } }, `设置 ${name} 失败`)
-  }
-  function toggleMcpTool(name, checked) {
-    return patchToolPolicy({ mcp_tools: { [name]: checked } }, `设置 ${name} 失败`)
-  }
-  function togglePluginTool(name, checked) {
-    return patchToolPolicy({ plugin_tools: { [name]: checked } }, `设置 ${name} 失败`)
-  }
-
-  // 切换黑白名单模式：**破坏性语义**，必须确认。
-  //
-  // 两种模式下「勾选」含义相反（黑名单 = 禁用，白名单 = 放行），后端切模式时会清空全部勾选
-  // （否则 A 模式的勾选带到 B 模式会立刻产生一批用户从未选择过的禁用项）。确认文案必须
-  // 说明这一点，否则用户会以为「切个模式把配置弄丢了」。
-  function switchToolPolicyMode(next) {
-    if (!toolPolicy || toolPolicy.mode === next) return
-    const msg = next === 'whitelist'
-      ? '切换到「白名单」：\n\n• 只有你勾选的工具可用，其余全部立即失效（含命令行执行、子代理）\n• 两种模式的勾选含义相反，切换会**清空当前所有勾选**，需重新勾选要放行的工具\n\n确定继续？'
-      : '切换到「黑名单」：\n\n• 只有你勾选的工具会被禁用，其余全部放行（含命令行执行工具）\n• 两种模式的勾选含义相反，切换会**清空当前所有勾选**，需重新勾选要禁用的工具\n\n确定继续？'
-    if (!window.confirm(msg)) return
-    patchToolPolicy({ mode: next }, '切换模式失败')
-  }
-
-  async function reloadToolPolicyNow() {
-    setToolPolicyBusy(true)
-    try {
-      await reloadToolPolicy(currentCwdRef.current)
-      await refreshToolPolicy()
-      await refreshTools()
-    } catch (e) {
-      setToolPolicyErr(`重载失败: ${e.message || e}`)
-    } finally {
-      setToolPolicyBusy(false)
-    }
-  }
-
   // 模型切换（评分会话级隔离）：有当前会话 → 只改该会话的模型（POST /api/sessions/:id/model）；
   // 无会话 → 回退全局 llm_active（用户未进入任何会话时的默认）。
   // 落点：sessionModels[sessionId] = name（当前会话生效）；其它会话不受影响。
@@ -2567,15 +2496,10 @@ export default function App() {
     saveDraft(current?.id)
     restoreDraft(s.id)
     setCurrent(s)
-    // 工具开关按工作区解析，切会话后必须重刷：不同工作区的 `.coder/tools.json` 不同，
-    // 不刷新会继续显示上一个工作区的限制状态。
-    // 注意此处不能依赖 `currentCwdRef`——它要到下一帧渲染才更新，此时仍是旧值。
-    getTools(s.cwd).then((r) => {
+    // 工具清单按工作区相关（MCP / 插件的连接状态与工具集合可能随工作区不同），
+    // 切会话后重刷，避免继续显示上一个工作区的状态。
+    getTools().then((r) => {
       setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
-    }).catch(() => {})
-    getToolPolicy(s.cwd).then((r) => {
-      setToolPolicy(r)
-      setToolPolicyErr(r.error || '')
     }).catch(() => {})
     allFilesRef.current = null
     closeRunSub() // 切走旧会话订阅；后台任务不受影响
@@ -3178,9 +3102,6 @@ export default function App() {
   async function openSettings() {
     try { setSettings(await getSettings()) } catch { /* 保留已有值 */ }
     setExpandedModels({}) // 重置模型卡展开状态（回落到默认折叠）
-    // 工具开关随设置页一起加载：该分区同时依赖「策略」与「当前真实工具清单」，
-    // 后者（MCP/插件的连接状态）可能在本页期间变化，所以两个都刷新。
-    refreshToolPolicy()
     setShowSettings(true)
   }
 
@@ -3884,12 +3805,6 @@ export default function App() {
                   <span className="sni-label">插件</span>
                   <span className="badge">{pluginServers.length}</span>
                 </button>
-                <button className={`settings-nav-item ${settingsTab === 'tools' ? 'active' : ''}`}
-                  onClick={() => { setSettingsTab('tools'); refreshToolPolicy() }}>
-                  <span className="sni-ico">🛠</span>
-                  <span className="sni-label">工具</span>
-                  <span className="badge">{toolPolicy?.disabled_builtin?.length || 0}</span>
-                </button>
                 <button className={`settings-nav-item ${settingsTab === 'general' ? 'active' : ''}`}
                   onClick={() => setSettingsTab('general')}>
                   <span className="sni-ico">⚙</span>
@@ -4022,136 +3937,6 @@ export default function App() {
               ))}
             </div>
             </>}
-
-            {/* ---- 工具分区：项目级工具开关（.coder/tools.json） ---- */}
-            {settingsTab === 'tools' && (
-              <div className="settings-form">
-                <div className="settings-panel-head">
-                  <span>项目级工具开关</span>
-                  <span className="spacer" />
-                  <button className="btn small" disabled={toolPolicyBusy}
-                    onClick={reloadToolPolicyNow} title="重新读取配置文件（手改后不必等 5 秒）">重载</button>
-                </div>
-
-                {toolPolicyErr && (
-                  <p className="hint tool-policy-err">⚠ {toolPolicyErr}</p>
-                )}
-
-                {!toolPolicy ? (
-                  <p className="hint">加载中…</p>
-                ) : (<>
-                  <p className="hint">
-                    配置位于 <code>{toolPolicy.path}</code>
-                    {toolPolicy.exists ? '' : '（文件尚不存在 = 不做任何限制，改动后自动创建）'}。
-                    本配置<strong>只作用于当前工作区</strong>，改动立即生效、无需重启。
-                  </p>
-
-                  <div className="tool-policy-head">
-                    <label className="chk" title="关闭后本次配置整体失效，等同于不做任何限制">
-                      <input type="checkbox" checked={!!toolPolicy.enabled} disabled={toolPolicyBusy}
-                        onChange={(e) => patchToolPolicy({ enabled: e.target.checked }, '切换总开关失败')} />
-                      启用工具开关
-                    </label>
-                    <label className="tool-policy-mode">
-                      模式
-                      <select value={toolPolicy.mode} disabled={toolPolicyBusy}
-                        onChange={(e) => switchToolPolicyMode(e.target.value)}>
-                        <option value="blacklist">黑名单（勾选的被禁用）</option>
-                        <option value="whitelist">白名单（只有勾选的可用）</option>
-                      </select>
-                    </label>
-                  </div>
-
-                  {!toolPolicy.enabled && (
-                    <p className="hint">总开关已关闭：当前所有工具均可用，下面的勾选不生效。</p>
-                  )}
-
-                  <CollapsibleSection title="内置工具" count={toolPolicy.builtin.length} defaultOpen>
-                    <div className="tool-policy-list">
-                      {toolPolicy.builtin.map((t) => (
-                        <label key={t.name} className={`tool-policy-row ${t.allowed ? '' : 'off'}`}>
-                          <input type="checkbox" checked={!!t.checked} disabled={toolPolicyBusy || !toolPolicy.enabled}
-                            onChange={(e) => toggleBuiltin(t.name, e.target.checked)} />
-                          <code>{t.name}</code>
-                          <span className={`tool-policy-flag ${t.allowed ? 'ok' : 'bad'}`}>
-                            {t.allowed ? '可用' : '已禁用'}
-                          </span>
-                        </label>
-                      ))}
-                    </div>
-                  </CollapsibleSection>
-
-                  <CollapsibleSection title="MCP 工具" count={toolPolicy.mcp_servers.length}>
-                    {toolPolicy.mcp_servers.length === 0 && (
-                      <p className="hint">未配置 MCP server。</p>
-                    )}
-                    {toolPolicy.mcp_servers.map((s) => (
-                      <div key={s.name} className="tool-policy-group">
-                        <label className={`tool-policy-row ${s.allowed ? '' : 'off'}`}>
-                          <input type="checkbox" checked={!!s.checked} disabled={toolPolicyBusy || !toolPolicy.enabled}
-                            onChange={(e) => toggleMcpServer(s.name, e.target.checked)} />
-                          <code>{s.name}</code>
-                          <span className="tool-policy-flag">{s.status || '未连接'}</span>
-                          <span className={`tool-policy-flag ${s.allowed ? 'ok' : 'bad'}`}>
-                            {s.allowed ? '可用' : '已禁用'}
-                          </span>
-                        </label>
-                        {toolPolicy.mcp_tools.filter((t) => t.name.startsWith(`mcp__${s.name}__`)).map((t) => (
-                          <label key={t.name} className={`tool-policy-row nested ${t.allowed ? '' : 'off'}`}>
-                            <input type="checkbox" checked={!!(s.checked && t.allowed)} disabled
-                              title="由上层 server 开关与工具级开关取与决定" readOnly />
-                            <code>{t.name}</code>
-                          </label>
-                        ))}
-                      </div>
-                    ))}
-                    <p className="hint">server 级与工具级开关<strong>取与</strong>：任一层被禁用，该工具即不可用。禁用 server 不会断开连接，需彻底停掉请到「MCP 服务器」分区操作。</p>
-                  </CollapsibleSection>
-
-                  <CollapsibleSection title="插件工具" count={toolPolicy.plugin_tools.length}>
-                    {toolPolicy.plugin_tools.length === 0 ? (
-                      <p className="hint">未配置插件工具。</p>
-                    ) : (
-                      <div className="tool-policy-list">
-                        {toolPolicy.plugin_tools.map((t) => (
-                          <label key={t.name} className={`tool-policy-row ${t.allowed ? '' : 'off'}`}>
-                            <input type="checkbox" checked={!!t.allowed} disabled={toolPolicyBusy || !toolPolicy.enabled}
-                              onChange={(e) => togglePluginTool(t.name, e.target.checked)} />
-                            <code>{t.name}</code>
-                            <span className={`tool-policy-flag ${t.allowed ? 'ok' : 'bad'}`}>
-                              {t.allowed ? '可用' : '已禁用'}
-                            </span>
-                          </label>
-                        ))}
-                      </div>
-                    )}
-                  </CollapsibleSection>
-
-                  <p className="hint tool-policy-note">
-                    这是<strong>行为护栏，不是权限沙箱</strong>：它只阻止模型按名调用被禁工具。
-                    命令行工具未禁用时仍可执行任意命令；插件与 MCP server 自身的能力也不受本配置约束。
-                  </p>
-
-                  {toolPolicy.mode === 'blacklist' && (
-                    <p className="hint tool-policy-warn">
-                      ⚠ 黑名单模式<strong>无法阻止能力替代</strong>：命令执行是五件套
-                      （<code>run_command</code> / <code>run_background</code> / <code>wait_task</code> /
-                      <code>get_task_output</code> / <code>kill_task</code>），只禁其中一个，
-                      模型会改用其余几个达成同样效果（已实测：禁用 <code>run_command</code> 后模型改用
-                      <code>run_background</code> 执行了同一条命令）。若要真正关掉命令执行，
-                      请切到<strong>白名单</strong>模式并只勾选文件类工具。
-                    </p>
-                  )}
-                  {toolPolicy.mode === 'whitelist' && (
-                    <p className="hint tool-policy-warn">
-                      ✓ 白名单模式已实测可有效阻止能力替代：模型找不到任何可执行路径，
-                      会如实报告能力缺失（但<strong>不能阻止它读取被禁工具之外的文件</strong>
-                      ——文件工具本身仍在授权范围内）。
-                    </p>
-                  )}
-                </>)}
-              </div>
-            )}
 
             {/* ---- 通用分区 ---- */}
             {settingsTab === 'general' && (

@@ -405,7 +405,7 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 | 工具 | 说明 |
 | --- | --- |
 | `read_file` / `write_file` / `list_dir` | 文件读写与目录浏览（相对路径基于会话 cwd，绝对路径直接使用） |
-| `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止、stdin 支持、交互式命令预拦截、输出头尾截断 + 全量落盘 |
+| `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止、stdin 支持、输出头尾截断 + 全量落盘 |
 | `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id |
 | `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止 |
 
