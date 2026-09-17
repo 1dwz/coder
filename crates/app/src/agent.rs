@@ -419,11 +419,19 @@ async fn finalize_run(
 /// 注释：`allow_subagents` 与子代理 runner 状态参与条件性工具（use_skill /
 /// spawn_subagent / mcp_reconnect）的取舍，与真实下发保持同一判据；
 /// `vision` 同理参与电脑控制工具的取舍。
-async fn collect_available_tool_names(
+/// 装配本轮的完整工具定义（内置 + MCP + 插件 + 条件性内置），并返回技能名清单。
+///
+/// 为什么必须只有一处：工具集合有**两个消费者**——真实下发给模型（`run_exec`）与
+/// 只列举名字给人看（`collect_available_tool_names`，mock 回复 / 工具弹窗）。
+/// 两者若各自拼装，任一处漏加/多加一类，就会出现「能调用的工具在列表里找不到」
+/// 或反之的静默不一致。
+///
+/// `vision` 决定电脑控制工具是否入选（与系统提示词段的判据一致）。
+pub(crate) async fn build_tool_defs(
     state: &AppState,
     allow_subagents: bool,
     vision: bool,
-) -> Vec<String> {
+) -> (Vec<common::ToolDef>, Vec<String>) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skill_names: Vec<String> = crate::skills::list(&skills_dir)
         .into_iter()
@@ -432,6 +440,8 @@ async fn collect_available_tool_names(
     let mut defs = state.tools.all_defs();
     defs.extend(state.mcp.tool_defs().await);
     defs.extend(state.plugins.tool_defs().await);
+    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / 电脑控制）
+    // 也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
     crate::tool_catalog::append_conditional_defs(
         &mut defs,
         &skill_names,
@@ -439,11 +449,166 @@ async fn collect_available_tool_names(
         crate::subagent::has_runner(),
         vision,
     );
+    (defs, skill_names)
+}
+
+/// 本轮**可用**的工具名清单（去重排序，确定性输出）。
+///
+/// 与[`build_tool_defs`]同源，只取名字。
+async fn collect_available_tool_names(
+    state: &AppState,
+    allow_subagents: bool,
+    vision: bool,
+) -> Vec<String> {
+    let (defs, _skills) = build_tool_defs(state, allow_subagents, vision).await;
     let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
     names.sort();
     names.dedup();
     names
+}
+
+/// 从 DB 历史重建完整上下文序列 `(messages, msg_ids)`。
+///
+/// 三步不可调换顺序：
+/// 1. **重放**历史行（摘要检查点在前，其余正文在后）；
+/// 2. **恢复**已落库的子代理结果——子任务已完成、但父进程尚未来得及写 tool result 时，
+///    不能把它们当成普通孤儿而再次派发；
+/// 3. **自愈**真孤儿（有 tool_calls 无结果）——上游会校验并返回 400
+///    「tool calls and tool results do not match」，必须就地补占位。
+///
+/// 返回的 `msg_ids` 与 `messages` 严格等长，供压缩落库时把位置翻译成真实 DB 行 id。
+fn rebuild_messages_from_history(
+    state: &AppState,
+    session_id: &str,
+    run_id: &str,
+    history: &[crate::db::Message],
+    system_text: String,
+    context_text: &str,
+) -> (Vec<ChatMessage>, Vec<Option<i64>>) {
+    let mut messages = vec![ChatMessage {
+        role: "system".into(),
+        content: Some(system_text),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }];
+    // 与 `messages` 严格等长：每条消息对应的 messages.id（system 与临时/占位消息为 None）。
+    // 压缩落库时靠它把「被替换的后缀区间（位置）」翻译成真实的 DB 行 id 来打 superseded 标记。
+    let mut msg_ids: Vec<Option<i64>> = vec![None];
+
+    // 上下文段（可用技能 / 项目规则 / 子代理协作）：作为**首轮 user 消息**注入并落库，
+    // 之后进入历史自然复用，不再重复。空则不发。
+    //
+    // 判据：历史中已存在 `kind='context'` 的消息（或库里有）→ 已注入过，跳过。
+    let already_injected = history
+        .iter()
+        .any(|m| m.kind.as_deref() == Some(CONTEXT_KIND))
+        || state.db.has_context_message(session_id).unwrap_or(false);
+    if !context_text.is_empty() && !already_injected {
+        inject_context_segment(state, session_id, context_text, &mut messages, &mut msg_ids);
+    }
+    replay_history(history, &mut messages, &mut msg_ids);
+    recover_subagent_results(state, session_id, run_id, &mut messages, &mut msg_ids);
+    heal_orphan_tool_calls(&mut messages, &mut msg_ids);
+    (messages, msg_ids)
+}
+
+/// 把 DB 历史行转换成 `(ChatMessage, row_id)` 序列，并归位到 `messages` / `msg_ids`。
+///
+/// 两段顺序很关键：**先所有摘要检查点，再其余正文**。压缩采用「替换语义」，
+/// 摘要代表被裁掉的早期上下文，必须紧跟在 system 之后、位于保留尾部之前，
+/// 否则模型看到的时序会颠倒（先看后文再看摘要）。
+fn replay_history(
+    history: &[crate::db::Message],
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) {
+    let mut summary_messages: Vec<(ChatMessage, i64)> = Vec::new();
+    let mut body_messages: Vec<(ChatMessage, i64)> = Vec::new();
+    for m in history {
+        match m.role.as_str() {
+            "summary" => {
+                // 历史压缩检查点：重建到最前（紧跟 system），供 LLM 了解被裁掉的早期上下文
+                if let Some(cm) = parse_summary_message(m) {
+                    summary_messages.push((cm, m.id));
+                }
+            }
+            "user" => body_messages.push((
+                ChatMessage {
+                    role: "user".into(),
+                    content: m.content.clone(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    // 历史重建带回图片：多模态上下文在重开/重启后仍可见
+                    images: parse_message_images(m.images.as_deref()),
+                },
+                m.id,
+            )),
+            "assistant" => body_messages.push((
+                ChatMessage {
+                    role: "assistant".into(),
+                    content: m.content.clone(),
+                    tool_calls: m
+                        .tool_calls
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str(s).ok()),
+                    tool_call_id: None,
+                    images: Vec::new(),
+                },
+                m.id,
+            )),
+            "tool" => body_messages.push((
+                ChatMessage {
+                    role: "tool".into(),
+                    content: m.tool_result.clone(),
+                    tool_calls: None,
+                    tool_call_id: m.tool_call_id.clone(),
+                    images: Vec::new(),
+                },
+                m.id,
+            )),
+            _ => {}
+        }
+    }
+    for (cm, id) in summary_messages {
+        messages.push(cm);
+        msg_ids.push(Some(id));
+    }
+    for (cm, id) in body_messages {
+        messages.push(cm);
+        msg_ids.push(Some(id));
+    }
+}
+
+/// 上下文段（技能/规则/子代理协作）作为首轮 user 消息注入并落库。
+///
+/// 判据用**结构化标记**（`kind='context'`）而非正文前缀嗅探：用户粘贴 `⟦ctx⟧` 开头的
+/// 文本不会被误判为「已注入」而让整段上下文被静默跳过。
+/// 返回是否真的注入了一条（供调用方判断是否需 push）。
+fn inject_context_segment(
+    state: &AppState,
+    session_id: &str,
+    context_text: &str,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) {
+    let ctx_msg = format!("{CONTEXT_MARK_PREFIX}\n{context_text}");
+    let id = match state.db.insert_context_message(session_id, &ctx_msg) {
+        Ok(m) => Some(m.id),
+        Err(e) => {
+            tracing::warn!("上下文段落库失败（本轮仅内存生效）: {e:#}");
+            None
+        }
+    };
+    messages.push(ChatMessage {
+        role: "user".into(),
+        content: Some(ctx_msg),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    });
+    msg_ids.push(id);
 }
 
 async fn run_exec(
@@ -514,24 +679,7 @@ async fn run_exec(
     // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
     cfg.session_id = session_id.to_string();
 
-    let mut defs = state.tools.all_defs();
-    defs.extend(state.mcp.tool_defs().await);
-    defs.extend(state.plugins.tool_defs().await);
-    let skills_dir = crate::skills::resolve_dir(&state.db);
-    let skill_names: Vec<String> = crate::skills::list(&skills_dir)
-        .into_iter()
-        .map(|s| s.name)
-        .collect();
-    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / 电脑控制）也并入 defs，
-    // 使它们与其余工具同处一条流水线，经同一处装配后下发。
-    // `cfg.vision`：电脑控制工具仅对支持图片输入的模型可见（截图对非图像模型无意义）。
-    crate::tool_catalog::append_conditional_defs(
-        &mut defs,
-        &skill_names,
-        allow_subagents,
-        crate::subagent::has_runner(),
-        cfg.vision,
-    );
+    let (defs, skill_names) = build_tool_defs(state, allow_subagents, cfg.vision).await;
     // 工具集合稳定时复用同一份 schema；MCP/插件连接或 manifest 变化时自动生成新快照。
     // Arc 在本 run 内保持不变，避免管理 API 中途变更工具导致同一请求序列不一致。
     let schemas = state.tool_schema_cache.get_or_build(
@@ -554,113 +702,14 @@ async fn run_exec(
     };
     let (system_text, context_text) =
         build_system_prompt(&cwd, state, allow_subagents, cfg.vision).await;
-    let mut messages: Vec<ChatMessage> = vec![ChatMessage {
-        role: "system".into(),
-        content: Some(system_text),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-    }];
-    // 与 `messages` 严格等长：每条消息对应的 messages.id（system 与临时/占位消息为 None）。
-    // 压缩落库时靠它把「被替换的后缀区间（位置）」翻译成真实的 DB 行 id 来打 superseded 标记。
-    let mut msg_ids: Vec<Option<i64>> = vec![None];
-    // 上下文段（可用技能 / 项目规则 / 子代理协作）：作为**首轮 user 消息**注入并落库，
-    // 之后进入历史自然复用，不再重复。空则不发。
-    //
-    // 判据：历史中已存在 `kind='context'` 的消息 → 已注入过，跳过（重启/多轮不重复）。
-    // 用**结构化标记**而非正文前缀嗅探：用户粘贴 `⟦ctx⟧` 开头的文本不会被误判为已注入。
-    let already_injected = history
-        .iter()
-        .any(|m| m.kind.as_deref() == Some(CONTEXT_KIND))
-        || state.db.has_context_message(session_id).unwrap_or(false);
-    if !context_text.is_empty() && !already_injected {
-        let ctx_msg = format!("{CONTEXT_MARK_PREFIX}\n{context_text}");
-        let id = match state.db.insert_context_message(session_id, &ctx_msg) {
-            Ok(m) => Some(m.id),
-            Err(e) => {
-                tracing::warn!("上下文段落库失败（本轮仅内存生效）: {e:#}");
-                None
-            }
-        };
-        messages.push(ChatMessage {
-            role: "user".into(),
-            content: Some(ctx_msg),
-            tool_calls: None,
-            tool_call_id: None,
-            images: Vec::new(),
-        });
-        msg_ids.push(id);
-    }
-    let mut summary_messages: Vec<(ChatMessage, i64)> = Vec::new();
-    let mut body_messages: Vec<(ChatMessage, i64)> = Vec::new();
-    for m in &history {
-        match m.role.as_str() {
-            "summary" => {
-                // 历史压缩检查点：重建到最前（紧跟 system），供 LLM 了解被裁掉的早期上下文
-                if let Some(cm) = parse_summary_message(m) {
-                    summary_messages.push((cm, m.id));
-                }
-            }
-            "user" => body_messages.push((
-                ChatMessage {
-                    role: "user".into(),
-                    content: m.content.clone(),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    // 历史重建带回图片：多模态上下文在重开/重启后仍可见
-                    images: parse_message_images(m.images.as_deref()),
-                },
-                m.id,
-            )),
-            "assistant" => body_messages.push((
-                ChatMessage {
-                    role: "assistant".into(),
-                    content: m.content.clone(),
-                    tool_calls: m
-                        .tool_calls
-                        .as_deref()
-                        .and_then(|s| serde_json::from_str(s).ok()),
-                    tool_call_id: None,
-                    images: Vec::new(),
-                },
-                m.id,
-            )),
-            "tool" => body_messages.push((
-                ChatMessage {
-                    role: "tool".into(),
-                    content: m.tool_result.clone(),
-                    tool_calls: None,
-                    tool_call_id: m.tool_call_id.clone(),
-                    images: Vec::new(),
-                },
-                m.id,
-            )),
-            _ => {}
-        }
-    }
-    for (cm, id) in summary_messages {
-        messages.push(cm);
-        msg_ids.push(Some(id));
-    }
-    for (cm, id) in body_messages {
-        messages.push(cm);
-        msg_ids.push(Some(id));
-    }
-    // 先从持久化的子任务记录重建完整 spawn_subagent 结果：子任务已完成、但父进程
-    // 尚未来得及写 tool result 时，不能把它们误当成普通孤儿而再次派发。
-    recover_subagent_results(
+    let (mut messages, mut msg_ids) = rebuild_messages_from_history(
         state,
         session_id,
         sink.run_id(),
-        &mut messages,
-        &mut msg_ids,
+        &history,
+        system_text,
+        &context_text,
     );
-    // 读取侧自愈：修复历史中「有 tool_calls 无对应结果」的孤儿消息。
-    // 旧版本在客户端断开 / 进程终止时可能把孤儿写进 DB（见 backfill_dangling_tool_results 注释），
-    // 重开会话时上游会校验并返回 400「tool calls and tool results do not match」。
-    heal_orphan_tool_calls(&mut messages, &mut msg_ids);
-    // 最后一条 user 刚插入过，去掉重复拼接（历史里已包含）
-
     // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能 上下文的增强版
     if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
         if m.content.as_deref() == Some(user_content) {
