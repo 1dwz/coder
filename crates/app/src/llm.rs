@@ -1850,15 +1850,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要本地网关 + deepseek-v4-pro，手动运行"]
     async fn 端到端_真实网关reasoning事件() {
-        let cfg = LlmConfig {
-            base_url: "http://127.0.0.1:3099/v1".into(),
-            api_key: "root".into(),
-            model: "deepseek-v4-pro".into(),
-            context_window: 300_000,
-            max_tokens: 0,
-            vision: false,
-            session_id: String::new(),
-        };
+        let cfg = gateway_cfg("deepseek-v4-pro");
         let client = build_client();
         let messages = vec![ChatMessage {
             role: "user".into(),
@@ -1884,20 +1876,27 @@ mod tests {
         );
     }
 
+    /// 手动运行的端到端测试共用的网关配置（地址与回退模型名固定）。
+    ///
+    /// 两个 `#[ignore]` 端到端用例逐字重复了这份配置；集中一处后改地址/模型只需改一次。
+    fn gateway_cfg(model: &str) -> LlmConfig {
+        LlmConfig {
+            base_url: "http://127.0.0.1:3099/v1".into(),
+            api_key: "root".into(),
+            model: model.into(),
+            context_window: 300_000,
+            max_tokens: 0,
+            vision: false,
+            session_id: String::new(),
+        }
+    }
+
     /// 端到端验证（需本地网关 127.0.0.1:3099 在线）：非流式 + 流式正文两条路径。
     /// 运行：cargo test -p app -- --ignored 端到端_真实网关
     #[tokio::test]
     #[ignore = "需要本地网关 127.0.0.1:3099 在线，手动运行"]
     async fn 端到端_真实网关非流式与流式正文() {
-        let cfg = LlmConfig {
-            base_url: "http://127.0.0.1:3099/v1".into(),
-            api_key: "root".into(),
-            model: "deepseek-v4.1-flash".into(),
-            context_window: 300_000,
-            max_tokens: 0,
-            vision: false,
-            session_id: String::new(),
-        };
+        let cfg = gateway_cfg("deepseek-v4.1-flash");
         let client = build_client();
         let messages = vec![ChatMessage {
             role: "user".into(),
@@ -1951,15 +1950,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要本地网关 127.0.0.1:3099 在线，手动运行"]
     async fn 流式端到端_真实网关工具调用() {
-        let cfg = LlmConfig {
-            base_url: "http://127.0.0.1:3099/v1".into(),
-            api_key: "root".into(),
-            model: "deepseek-v4.1-flash".into(),
-            context_window: 300_000,
-            max_tokens: 0,
-            vision: false,
-            session_id: String::new(),
-        };
+        let cfg = gateway_cfg("deepseek-v4.1-flash");
         let client = build_client();
         let messages = vec![ChatMessage {
             role: "user".into(),
