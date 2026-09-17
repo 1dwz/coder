@@ -696,6 +696,36 @@ fn save_run_or_log(state: &SharedState, run: &SubagentRun, stage: &str) {
     }
 }
 
+/// 组装子代理的系统指令前缀：类型指令 + （可选）建议工具清单。
+///
+/// 类型不存在时回落内置 general（不阻断执行，仅告警）。
+/// 抽出理由：这段是纯字符串拼装，与 `run_single` 的会话/重试编排无关。
+fn agent_instruction_prefix(cwd: &str, sub: &SubTask) -> String {
+    let agent_type = sub.effective_agent().to_string();
+    let agent_def = crate::agents::find(cwd, &agent_type).or_else(|| {
+        tracing::warn!(
+            "子代理类型不存在: {}（回落内置 general），已忽略: {}",
+            agent_type,
+            sub.name
+        );
+        crate::agents::find(cwd, crate::agents::BUILTIN_GENERAL)
+    });
+    // 组合子代理系统指令：类型指令 + （可选）工具白名单声明 + 模式专属指令由 runner 注入
+    agent_def
+        .as_ref()
+        .map(|a| {
+            let mut s = format!("# 子代理类型：{}\n\n{}", a.name, a.instructions.trim());
+            if !a.tools.is_empty() {
+                s.push_str(&format!(
+                    "\n\n（本类型建议优先使用工具：{}；未列出的工具仍可用，按需选择。）",
+                    a.tools.join(", ")
+                ));
+            }
+            s
+        })
+        .unwrap_or_default()
+}
+
 /// 单个子任务的执行闭环：建子会话 → 调 runner → 成功 done / 失败重试（退避 3s/9s）→ 终态落库。
 /// 返回该 run 落库后的最终记录。
 ///
@@ -813,31 +843,7 @@ async fn run_single(
     .await;
 
     let sub_mode: Option<String> = None;
-    // 子代理类型：解析 `.coder/agents/` 与内置定义，把该类型的系统指令置于任务前。
-    // 类型不存在时回落内置 general，并告警（不阻断执行）。
-    let agent_type = sub.effective_agent().to_string();
-    let agent_def = crate::agents::find(cwd, &agent_type).or_else(|| {
-        tracing::warn!(
-            "子代理类型不存在: {}（回落内置 general），已忽略: {}",
-            agent_type,
-            sub.name
-        );
-        crate::agents::find(cwd, crate::agents::BUILTIN_GENERAL)
-    });
-    // 组合子代理系统指令：类型指令 + （可选）工具白名单声明 + 模式专属指令由 runner 注入
-    let agent_prefix = agent_def
-        .as_ref()
-        .map(|a| {
-            let mut s = format!("# 子代理类型：{}\n\n{}", a.name, a.instructions.trim());
-            if !a.tools.is_empty() {
-                s.push_str(&format!(
-                    "\n\n（本类型建议优先使用工具：{}；未列出的工具仍可用，按需选择。）",
-                    a.tools.join(", ")
-                ));
-            }
-            s
-        })
-        .unwrap_or_default();
+    let agent_prefix = agent_instruction_prefix(cwd, &sub);
     let mut last_err = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
         // 重试时给子代理的任务追加失败原因，帮助其调整策略
