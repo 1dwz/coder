@@ -1,0 +1,173 @@
+//! 健康自省：为 7x24 无人值守运行提供**可观测信号**。
+//!
+//! `/api/health` 的裸 `"ok"` 无法区分「健康」「僵死」「半死（DB 写失败但 HTTP 仍活着）」，
+//! 长期运行下的内存缓慢增长、后台任务静默死亡、队列堆积也都无任何观测点，运维只能靠
+//! 用户报障发现。本模块补齐这些指标，供外部 watchdog / 监控判定是否该重启或告警。
+//!
+//! 进程起始时间在本模块首次被访问时记录（`bootstrap` 会主动调用 [`mark_start`]，
+//! 使 uptime 从服务启动算起而非首次健康探测算起）。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::json;
+
+use crate::state::SharedState;
+
+/// 进程起始时刻（Unix 秒）。`0` 表示尚未记录。
+static START_SECS: AtomicU64 = AtomicU64::new(0);
+
+/// 记录进程起始时刻（幂等，只记第一次）。`bootstrap` 调用，使 uptime 语义正确。
+pub fn mark_start() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = START_SECS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// 已运行秒数；尚未记录时返回 0。
+fn uptime_secs() -> u64 {
+    let start = START_SECS.load(Ordering::Relaxed);
+    if start == 0 {
+        return 0;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_sub(start)
+}
+
+/// 当前进程常驻内存（RSS，字节）；**取不到时返回 None**（序列化为 `null`）。
+///
+/// Windows 下用 `GetProcessMemoryInfo`；其他平台或调用失败返回 None。
+/// 不用 0 表示「取不到」：0 会被读成「内存占用为 0（很健康）」，
+/// 与「不可测」混淆会掩盖真实内存问题（与 `integrity_ok` 的「未知≠坏」同一口径）。
+/// 这是判断「长期运行内存是否无界增长」最直接的单个指标。
+#[cfg(windows)]
+fn rss_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0 {
+            Some(counters.WorkingSetSize as u64)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn rss_bytes() -> Option<u64> {
+    None
+}
+
+/// 健康自省快照（JSON）。`/api/health` 直接返回。
+///
+/// `status` 为总判定：`ok` = HTTP、DB 探针、完整性校验与外部工具（插件）均正常；
+/// `degraded` = HTTP 活着但 DB 探针失败、完整性校验未通过，**或插件存在连接失败**
+/// （前者对外服务大多会 500，后者数据已不可信/工具集残缺，外部 watchdog 都应据此重启或告警）。
+///
+/// 完整性读数是**缓存值**（见 [`crate::db::Db::integrity_status`]）：刚启动、或校验尚未
+/// 运行过时为 `null`，此时不参与判定——「未知」不等于「坏」，不应误判为降级。
+///
+/// `db.wal_bytes` / `db.main_bytes` 的比值是**数据丢失风险的可见信号**：WAL 模式下已提交
+/// 数据可能绝大部分只在 `-wal` 里（实测线上 4.14MB vs 主库 647KB），此时 `-wal` 一旦丢失，
+/// 历史会静默蒸发而 `quick_check` 仍为 `ok`。故当 `wal > main` 时置 `db.wal_dominant=true`，
+/// 供外部 watchdog 观察（而非依赖某个不可能被目视的常量）。
+pub async fn snapshot(state: &SharedState) -> serde_json::Value {
+    let db_ok = state.db.health_probe().is_ok();
+    let disk = state.db.disk_usage();
+    let forensic = state.db.file_stats();
+    let integrity = state.db.integrity_status();
+    let msgs = state.db.message_stats();
+    // -wal 显著大于主库 = 已提交数据主要停留在未合并的 WAL 中，暴露面偏大。
+    // 只作可见性信号，不参与 status 判定：维护任务会把 WAL 压回主库，属可自愈的瞬态。
+    let wal_dominant = db_ok && disk.wal_bytes > disk.main_bytes && disk.main_bytes > 0;
+    let (tasks_total, tasks_active) = state.tools.task_stats();
+    let (mcp_total, mcp_connected, mcp_idle, mcp_failed) = state.mcp.health_stats().await;
+    let (plugins_total, plugins_connected, plugins_idle, plugins_failed) =
+        state.plugins.health_stats().await;
+    // 插件失败即降级：插件「配置了但连不上」是永久性能力缺失（工具集残缺），
+    // 且不会自行恢复，必须让 watchdog 可见（对齐 MCP 的语义）。
+    let degraded = !db_ok || integrity == Some(false) || plugins_failed > 0;
+    json!({
+        "status": if degraded { "degraded" } else { "ok" },
+        "uptime_secs": uptime_secs(),
+        "rss_bytes": rss_bytes(),
+        "db": {
+            "ok": db_ok,
+            // null = 尚未校验；true/false = 通过/失败
+            "integrity_ok": integrity,
+            "main_bytes": disk.main_bytes,
+            "wal_bytes": disk.wal_bytes,
+            "shm_bytes": disk.shm_bytes,
+            "total_bytes": disk.total_bytes(),
+            // true = 未合并的 WAL 大于主库（数据集中在 WAL 里，丢失风险偏高；下一轮维护会压回）
+            "wal_dominant": wal_dominant,
+            // 主库创建时间（Unix 毫秒）。**必须配合本次开机时刻解读**：开机后首次启动
+            // coder 且 `data.db` 不存在时，创建时间就等于那一刻（= 正常启动信号，
+            // 不是「事故指纹」）。若与 `-wal`/`-shm` 创建时间完全相同 → 三者是一起新建的。
+            // 判读方法见 `.coder/memory/数据库丢失取证.md`。
+            "main_created_ms": forensic.main_created_ms,
+            "wal_exists": forensic.wal_exists,
+            "active_runs": state.db.active_run_count(),
+        },
+        "messages": {
+            // 会话历史的**逻辑**增长（与 db.main_bytes 的物理占用互补）。
+            //
+            // 物理占用会因为回收/交还空闲页而回落，掩盖「历史只增不减」这一长期风险；
+            // 而压缩采用**替换语义**（被摘要的历史行标记 superseded_by 但不删除，
+            // 供 UI/审计查看全量），因此 `superseded` 随压缩次数单增。
+            // 判读：`superseded / total` 持续上升且 `bytes` 单增 = 压缩在累积死重。
+            // 不参与 status 判定：这是**容量趋势**信号，不是当前故障。
+            "total": msgs.total,
+            "superseded": msgs.superseded,
+            "bytes": msgs.bytes,
+        },
+        "runs": {
+            // 内存活跃 entry 数：长期运行下持续上涨即 entry 未释放
+            "active_entries": state.runs.active_count(),
+        },
+        "tasks": {
+            // 后台任务注册表规模（有界，见 TaskManager::retain_recent）
+            "total": tasks_total,
+            "running": tasks_active,
+        },
+        "autopilot": {
+            // 终态任务行数：超过保留上限（100）说明周期回收未生效，磁盘会无界增长。
+            // 查询失败序列化为 null（「读不到」≠「0 条」，不得把故障伪装成健康值）。
+            "terminal_tasks": crate::autopilot::terminal_task_count(&state.db),
+        },
+        "mcp": {
+            // MCP server 规模与连接状态：反映「MCP 活着但全不可用」这类半死状态。
+            // total 为配置条目数（含 disabled），connected/idle/failed 为运行时计数。
+            "total": mcp_total,
+            "connected": mcp_connected,
+            "idle": mcp_idle,
+            "failed": mcp_failed,
+        },
+        "plugins": {
+            // 插件（`ex__<plugin>__<tool>`）规模与连接状态。total 为配置条目数（含 disabled）；
+            // connected/idle/failed 只统计启用条目，failed > 0 时 status 为 degraded。
+            "total": plugins_total,
+            "connected": plugins_connected,
+            "idle": plugins_idle,
+            "failed": plugins_failed,
+        },
+    })
+}
+
+/// 首次访问时惰性记录起点（幂等）。测试用。
+#[cfg(test)]
+fn ensure_started() {
+    mark_start();
+}
+
+
+#[cfg(test)]
+mod tests;

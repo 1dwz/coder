@@ -1,0 +1,210 @@
+//! `health` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被测试淹没）。
+
+use super::*;
+
+#[test]
+fn uptime_未记录时为0_记录后非负() {
+    // 不依赖全局初值（其他测试可能已记录），只验证 mark_start 后读数单调合理
+    assert!(START_SECS.load(Ordering::Relaxed) > 0 || uptime_secs() == 0);
+    mark_start();
+    assert!(
+        START_SECS.load(Ordering::Relaxed) > 0,
+        "mark_start 后起始时刻应被记录"
+    );
+    // mark_start 幂等：重复调用不改变已记录的起点
+    let first = START_SECS.load(Ordering::Relaxed);
+    mark_start();
+    assert_eq!(START_SECS.load(Ordering::Relaxed), first);
+    // 刚启动时 uptime 应为很小的值（不设上界，只保证不发散）
+    assert!(uptime_secs() < 60, "刚启动 uptime 不应很大");
+}
+
+#[test]
+fn ensure_started_幂等不panic() {
+    ensure_started();
+    ensure_started();
+}
+
+/// 完整性读数缓存是**进程级全局**（生产中一进程一库）。三个相关测试都会改动它，
+/// 并行运行时会互相干扰，故用一把锁串行化。用 tokio 的异步锁：测试体跨 `await`，
+/// 标准库锁的 guard 跨 await 会被 clippy 判定为隐患。
+static INTEGRITY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 构建一个最小 SharedState（共享临时库），供快照测试使用。
+/// `plugins_json` 为 `Some` 时写入该目录的 `plugins.json`（用于验证插件指标为真实读数）。
+fn tmp_state_with(name: &str, plugins_json: Option<&str>) -> (SharedState, std::path::PathBuf) {
+    let dir = crate::test_support::fresh_temp_dir(name);
+    if let Some(text) = plugins_json {
+        std::fs::write(dir.join("plugins.json"), text).unwrap();
+    }
+    (crate::test_support::state_with_dir(&dir), dir)
+}
+
+fn tmp_state(name: &str) -> (SharedState, std::path::PathBuf) {
+    tmp_state_with(name, None)
+}
+
+/// 健康快照必须暴露完整性读数，且「校验通过」不得降级。
+#[tokio::test]
+async fn 快照暴露完整性读数且通过时不降级() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state("coder-health-integrity-ok");
+    crate::db::clear_integrity_status_for_test(); // 清除覆盖，回落真实缓存（新库已通过校验）
+    assert!(state.db.quick_check().unwrap(), "新库应通过完整性校验");
+    let snap = snapshot(&state).await;
+    assert_eq!(snap["status"], "ok");
+    assert_eq!(snap["db"]["ok"], true);
+    assert_eq!(
+        snap["db"]["integrity_ok"], true,
+        "通过的校验必须暴露为 true"
+    );
+    // 插件指标必须是真实读数（未配置任何插件 → total 恰为 0，不得是缺失/null）
+    assert_eq!(snap["plugins"]["total"], 0, "未配置插件时 total 为真实值 0");
+    assert_eq!(snap["plugins"]["connected"], 0);
+    assert_eq!(snap["plugins"]["idle"], 0);
+    assert_eq!(snap["plugins"]["failed"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `messages` 读数必须是**真实值**且随压缩正确变化：压缩只标记 `superseded_by`、
+/// 不删行，因此 `total` 增加（多出摘要行）而 `superseded` 也增加，`bytes` 包含新旧内容。
+///
+/// 这是「历史只增不减」风险的观测点：物理占用会因回收而回落，只有本读数能反映它。
+#[tokio::test]
+async fn 快照消息读数随压缩变化且为真实值() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state("coder-health-messages");
+    crate::db::clear_integrity_status_for_test();
+    let s = state.db.create_session(r"D:\tmp\health-msgs").unwrap();
+
+    // 空会话：真实值应为 0（不得是缺失/null）
+    let snap0 = snapshot(&state).await;
+    assert_eq!(snap0["messages"]["total"], 0, "空库 total 应为真实值 0");
+    assert_eq!(snap0["messages"]["superseded"], 0);
+    assert_eq!(snap0["messages"]["bytes"], 0);
+
+    // 插入 4 条并压缩前 2 条：total 4+1=5，superseded=2，bytes>0
+    let mut ids = Vec::new();
+    for text in ["u1", "a1", "u2", "a2"] {
+        ids.push(
+            state
+                .db
+                .insert_message(&s.id, crate::db::NewMessage::user(text))
+                .unwrap()
+                .id,
+        );
+    }
+    state
+        .db
+        .apply_compaction(&s.id, "摘要正文", &ids[..2], 2, 100, 10)
+        .unwrap();
+
+    let snap = snapshot(&state).await;
+    assert_eq!(snap["messages"]["total"], 5, "4 条原文 + 1 条摘要");
+    assert_eq!(snap["messages"]["superseded"], 2, "被取代的行数");
+    assert!(
+        snap["messages"]["bytes"].as_i64().unwrap() > 0,
+        "bytes 应统计正文与工具结果: {snap}"
+    );
+    // 容量趋势信号不得影响健康判定
+    assert_eq!(snap["status"], "ok", "仅容量趋势不应降级");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 插件的 `total` 必须是配置条目数的真实读数（而非恒定 0 / 缺失字段）。
+#[tokio::test]
+async fn 快照插件total为真实配置条目数() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state_with(
+        "coder-health-plugins-total",
+        Some(
+            r#"{ "plugins": [
+                { "name": "a", "url": "http://127.0.0.1:1" },
+                { "name": "b", "url": "http://127.0.0.1:1", "enabled": false }
+            ] }"#,
+        ),
+    );
+    crate::db::clear_integrity_status_for_test();
+    let snap = snapshot(&state).await;
+    assert_eq!(
+        snap["plugins"]["total"], 2,
+        "total 应反映配置条目数（含 disabled）: {snap}"
+    );
+    // 尚未连接：启用的条目为 idle，禁用条目只计入 total
+    assert_eq!(snap["plugins"]["idle"], 1);
+    assert_eq!(snap["plugins"]["failed"], 0);
+    assert_eq!(snap["status"], "ok", "无失败插件时不应降级");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 插件连接失败必须使健康判定降级——外部 watchdog 据此重启/告警。
+/// 同时验证 `plugins.failed` 与 `total` 为真实读数。
+#[tokio::test]
+async fn 插件失败时快照降级() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state_with(
+        "coder-health-plugins-degraded",
+        Some(r#"{ "plugins": [ { "name": "bad", "url": "http://127.0.0.1:1" } ] }"#),
+    );
+    // DB 侧必须正常，否则无法证明降级源于插件失败
+    assert!(state.db.health_probe().is_ok());
+    crate::db::clear_integrity_status_for_test();
+    // 连接前：idle，不降级
+    let before = snapshot(&state).await;
+    assert_eq!(before["status"], "ok", "连接前不应降级: {before}");
+    assert_eq!(before["plugins"]["total"], 1);
+    assert_eq!(before["plugins"]["failed"], 0);
+
+    // 端口 1 必然连不上 → failed
+    state.plugins.connect_eager().await;
+    let after = snapshot(&state).await;
+    assert_eq!(
+        after["status"], "degraded",
+        "插件失败必须降级（路由据此返回 503）: {after}"
+    );
+    assert_eq!(after["plugins"]["failed"], 1, "failed 为真实读数");
+    assert_eq!(after["plugins"]["total"], 1);
+    assert_eq!(after["plugins"]["idle"], 0);
+    assert_eq!(after["db"]["ok"], true, "降级只因插件失败");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 完整性校验失败必须使健康判定降级——外部 watchdog 据此重启/告警。
+/// 直接置缓存为失败态（`quick_check` 的检测能力已由 db 模块的单测覆盖）。
+#[tokio::test]
+async fn 完整性失败时快照降级() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state("coder-health-integrity-bad");
+    // 先确保探针本身正常（避免把「连接失败」误当成本用例要验的「完整性失败」）
+    assert!(state.db.health_probe().is_ok());
+
+    crate::db::set_integrity_status_for_test(Some(false));
+    let snap = snapshot(&state).await;
+    assert_eq!(
+        snap["status"], "degraded",
+        "完整性失败必须降级（路由据此返回 503）"
+    );
+    assert_eq!(snap["db"]["integrity_ok"], false);
+    assert_eq!(snap["db"]["ok"], true, "探针仍正常，降级只因完整性失败");
+    assert_eq!(snap["plugins"]["total"], 0, "插件指标为真实读数");
+
+    // 复原：清除覆盖，避免污染同进程其它测试的读数
+    crate::db::clear_integrity_status_for_test();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 「未知」不等于「坏」：完整性读数缺失（null）时不得降级。
+#[tokio::test]
+async fn 完整性未知时不降级() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state("coder-health-integrity-unknown");
+    crate::db::set_integrity_status_for_test(None); // 强制未知读数
+    let snap = snapshot(&state).await;
+    assert_eq!(snap["status"], "ok", "未知读数不应误判为降级");
+    assert!(snap["db"]["integrity_ok"].is_null(), "未知应序列化为 null");
+    assert_eq!(snap["plugins"]["total"], 0, "插件指标为真实读数");
+    crate::db::clear_integrity_status_for_test(); // 清除覆盖，避免污染同进程其它测试
+    let _ = std::fs::remove_dir_all(&dir);
+}
