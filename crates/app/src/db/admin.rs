@@ -1,0 +1,253 @@
+//! 设置读写与健康自省（`impl Db` 的第二块）。
+//!
+//! 从 `db/mod.rs` 抽出：这组方法不碰业务表（sessions/messages/runs），只负责
+//! **配置键值** 与 **运维读数**（库大小 / 消息统计 / 完整性校验 / 维护）。
+//! 与业务数据访问是两类关心点，分开后各自的改动动机互不干扰。
+
+use super::*;
+impl Db {
+    pub fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT value FROM settings WHERE key=?1")?;
+        let mut rows = stmt.query_map([key], |r| r.get::<_, String>(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "INSERT INTO settings(key, value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+            rusqlite::params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// 删除一条设置，使其回到「未设置」状态（读取端据此走各自的默认值分支）。
+    ///
+    /// 与 `set_setting(k, "")` 的区别：空串会被 `max_iterations_opt` 之类当作未设置，
+    /// 但对「有默认值且空串与缺失语义不同」的键，留一条空记录会让 `get_setting`
+    /// 返回 `Some("")` 而非 `None`，使「是否配置过」的判定失真。故提供显式删除。
+    pub fn delete_setting(&self, key: &str) -> anyhow::Result<()> {
+        self.lock()?
+            .execute("DELETE FROM settings WHERE key=?1", rusqlite::params![key])?;
+        Ok(())
+    }
+
+    /// 数据库文件绝对路径（取自 `PRAGMA database_list` 的 `file` 列）。
+    /// 健康自省端点据此报告库文件大小；取不到时返回 None（不 panic）。
+    pub fn path(&self) -> Option<std::path::PathBuf> {
+        let conn = self.lock().ok()?;
+        conn.query_row("PRAGMA database_list", [], |r| r.get::<_, String>(2))
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+    }
+
+    /// 数据库**磁盘占用**（主库文件 + `-wal` + `-shm`，字节）。
+    ///
+    /// 三个文件都要算：WAL 模式下的新写入先落 `-wal`，只看主库文件会严重低报真实占用，
+    /// 也无法反映「WAL 无限增长」这类长期运行问题。
+    pub fn disk_usage(&self) -> DbDiskUsage {
+        let Some(main) = self.path() else {
+            return DbDiskUsage::default();
+        };
+        let size_of = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+        let mut wal = main.as_os_str().to_owned();
+        wal.push("-wal");
+        let mut shm = main.as_os_str().to_owned();
+        shm.push("-shm");
+        DbDiskUsage {
+            main_bytes: size_of(&main),
+            wal_bytes: size_of(std::path::Path::new(&wal)),
+            shm_bytes: size_of(std::path::Path::new(&shm)),
+        }
+    }
+
+    /// 当前活跃（pending/running）任务数。健康自省用。
+    pub fn active_run_count(&self) -> i64 {
+        self.lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM runs WHERE status IN ('pending','running')",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0)
+    }
+
+    /// `messages` 表的**行数与体积读数**，供健康自省暴露「会话历史的逻辑增长」。
+    ///
+    /// 为什么需要它：`db.main_bytes` 只反映**物理**占用，而回收（`finish_run` 删事件、
+    /// `reclaim_free_pages_on` 交还空闲页）会让物理体积**回落**——于是「历史只增不减」
+    /// 这个真实的长期风险在物理读数上完全不可见。实测线上库 5640 行消息中有 4027 行
+    /// （71%）已被压缩取代（`superseded_by IS NOT NULL`）：它们不再进入模型上下文，
+    /// 但按设计**不删除**（UI 与审计仍可见全量，见 [`Message::superseded_by`]），
+    /// 因此会随压缩次数只增不减。
+    ///
+    /// 本读数把这件事变成可观测信号（对齐 7x24 标准的「资源占用必须可观测」），
+    /// 判读方法：`superseded` 占比持续上升且 `bytes` 单增，即为「压缩在累积死重」。
+    /// `bytes` 只统计正文与工具结果两列（历史的主体），不含图片 base64。
+    pub fn message_stats(&self) -> MessageStats {
+        self.lock()
+            .ok()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COUNT(*),
+                            COALESCE(SUM(CASE WHEN superseded_by IS NOT NULL THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(LENGTH(COALESCE(content,'')) + LENGTH(COALESCE(tool_result,''))), 0)
+                     FROM messages",
+                    [],
+                    |r| {
+                        Ok(MessageStats {
+                            total: r.get(0)?,
+                            superseded: r.get(1)?,
+                            bytes: r.get(2)?,
+                        })
+                    },
+                )
+                .ok()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 轻量健康探针：执行一次最小读查询，验证连接可用。
+    ///
+    /// `/api/health` 用它区分「进程活着但 DB 已不可用」与真正健康——
+    /// 未做探针时接口恒返回 `ok`，无法反映「半死」状态。
+    ///
+    /// 注意：`SELECT 1` 只验证「连接可用」，**发现不了页级损坏**（断电/部分写导致）。
+    /// 页级损坏由 [`Db::quick_check`]（低频、结果缓存）覆盖。
+    pub fn health_probe(&self) -> anyhow::Result<()> {
+        let conn = self.lock()?;
+        conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| anyhow::anyhow!("数据库探针失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 完整性校验（`PRAGMA quick_check`）：检查页级结构与索引一致性。
+    ///
+    /// 与 [`Db::health_probe`] 互补——`SELECT 1` 只能发现「连接不可用」，无法发现断电/部分写
+    /// 造成的页级损坏。`quick_check` 代价远高于探针（要扫全库索引与页），故**不进**每请求路径：
+    /// `Db::open` 跑一次、周期维护（[`Db::maintain_storage`]）刷新，结论缓存到
+    /// [`INTEGRITY_STATUS`] 供健康端点以 O(1) 读取。
+    ///
+    /// 返回 `Ok(true)` = 通过，`Ok(false)` = 检出损坏（结论已缓存）。执行本身失败（如库被
+    /// 独占）视为 `false`，因为「校验跑不起来」同样是不可信信号。
+    pub fn quick_check(&self) -> anyhow::Result<bool> {
+        use std::sync::atomic::Ordering;
+        let ok = match self.lock() {
+            Ok(conn) => conn
+                .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
+                .map(|v| v == "ok")
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        INTEGRITY_STATUS.store(
+            if ok { INTEGRITY_OK } else { INTEGRITY_FAILED },
+            Ordering::Relaxed,
+        );
+        if !ok {
+            tracing::error!("数据库完整性校验未通过（PRAGMA quick_check != ok）");
+        }
+        Ok(ok)
+    }
+
+    /// 最近一次完整性校验结论：`None` = 尚未校验，`Some(true/false)` = 通过/失败。
+    ///
+    /// 只读缓存读数，不做实际校验——健康端点据此报告，避免每请求扫全库。
+    /// 测试下若设置了覆盖值（见 `set_integrity_status_for_test`），优先返回覆盖值，
+    /// 使多个测试并行运行（各自的 `Db::open` 都会写全局读数）时结果仍然确定。
+    pub fn integrity_status(&self) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        #[cfg(test)]
+        {
+            match INTEGRITY_OVERRIDE.load(Ordering::Relaxed) {
+                1 => return Some(true),
+                0 => return Some(false),
+                2 => return None,
+                _ => {}
+            }
+        }
+        match INTEGRITY_STATUS.load(Ordering::Relaxed) {
+            INTEGRITY_OK => Some(true),
+            INTEGRITY_FAILED => Some(false),
+            // INTEGRITY_UNKNOWN（尚未校验）：返回 None，让调用方把「未知」与「失败」区分开
+            _ => {
+                debug_assert_eq!(
+                    INTEGRITY_STATUS.load(Ordering::Relaxed),
+                    INTEGRITY_UNKNOWN,
+                    "完整性状态只有 未知/通过/失败 三态"
+                );
+                None
+            }
+        }
+    }
+
+    /// 运行期维护：回收空闲页 + 截断 WAL + 刷新完整性校验。周期任务调用。
+    ///
+    /// WAL 截断由 [`reclaim_free_pages_on`] 在**每个**返回分支内完成（含 `freelist_count == 0`
+    /// 的 early-return），因此本函数只需调用它一次。旧实现把 checkpoint 摆在本函数里、
+    /// 且 `reclaim_free_pages_on` 在 `freelist_count == 0` 时 early-return —— 但调用顺序是
+    /// 「先 checkpoint 再 reclaim」，语义上仍会截断；真正的问题在于**启动期**
+    /// （`Db::open` → `reclaim_free_pages`）与任何只走 reclaim 的路径都漏掉了截断，且
+    /// 「无删除的稳态库」恰好恒有空闲页 0，于是 `-wal` 只涨不落（实测线上 4.14MB vs 主库 647KB，
+    /// 见 [`checkpoint_truncate`]）。把截断收进 reclaim 的每个分支后，两条路径都不会漏。
+    ///
+    /// 空闲页回收仍由内部阈值把关：空闲页占比未达 [`VACUUM_FREELIST_RATIO`] 时不重写整库。
+    ///
+    /// 顺带刷新 [`Db::quick_check`] 的缓存结论：完整性校验按小时级做一次即可，
+    /// 与空间回收同一节拍，健康端点因此始终持有不太陈旧的读数。
+    ///
+    /// 顺带再跑一次 [`prune_stale_run_events`]：常规终态路径（`finish_run`）已在同事务内
+    /// 回收，但**清理不得只挂在启动期**（7x24 标准明令禁止）。若某条 run 因异常（进程被杀、
+    /// 写库失败）留下终态行与重型事件不一致的残留，只有周期任务能兜住它。
+    pub fn maintain_storage(&self) -> anyhow::Result<()> {
+        {
+            let conn = self.lock()?;
+            // 单次调用即可：`reclaim_free_pages_on` 在所有分支（含无空闲页的 early-return）
+            // 都会截断 WAL。见其文档说明与 `checkpoint_truncate` 的数据安全语义。
+            reclaim_free_pages_on(&conn)?;
+            // 兜底回收：终态 run 的重型事件在常规路径已由 finish_run 清掉，这里覆盖异常残留。
+            prune_stale_run_events(&conn)?;
+            // 回收「父会话已不存在」的子代理记录及其子会话（`subagent_runs` 与子会话此前
+            // 都无删除路径，长期运行下无界增长）。
+            // 失败只告警不中断本轮维护：后续的 WAL 截断等清理动作不应被它连带跳过
+            // （旧写法 `let _ = ...?` 实际是「遇错即中止整轮维护」，语义与直觉相反）。
+            if let Err(e) = prune_orphan_subagent_runs(&conn) {
+                tracing::warn!("孤儿子代理记录回收失败（下轮维护重试）: {e:#}");
+            }
+        }
+        self.quick_check()?;
+        Ok(())
+    }
+
+    /// 数据库文件的**取证读数**：主库与 `-wal` 的存在性、大小与创建时间。
+    ///
+    /// WAL 模式下已提交数据可能绝大部分只在 `-wal` 里（实测线上 4.14MB vs 主库 647KB），
+    /// 而 `-wal` 丢失会让**已提交数据静默蒸发且 `quick_check` 仍返回 ok**。故按
+    /// 「`-wal` 是否显著大于主库」判风险（见 `health.rs` 的 `wal_dominant`）。
+    ///
+    /// `main_created_ms` 用于识别「库是不是刚被新建出来的」：**必须配合本次开机时刻
+    /// （`LastBootUpTime`）解读**——开机后首次启动 coder 时若 `data.db` 不存在，
+    /// `Db::open` 会创建一个空库，其创建时间就等于那一刻（实测 9/15 09:35:16 即当日启动时刻，
+    /// **不是**事故发生时刻）。若 `data.db` / `-wal` / `-shm` 三者创建时间**完全相同**，
+    /// 说明整个三元组是一起新建的（当时它们都不存在）；普通重启只会更新 mtime、
+    /// 保留 `-wal` 原有的创建时间。判读方法细节见 `.coder/memory/数据库丢失取证.md`。
+    pub fn file_stats(&self) -> DbFileStats {
+        let Some(main) = self.path() else {
+            return DbFileStats::default();
+        };
+        let mut wal_path = main.as_os_str().to_owned();
+        wal_path.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_path);
+        DbFileStats {
+            main_bytes: std::fs::metadata(&main).map(|m| m.len()).unwrap_or(0),
+            main_created_ms: created_epoch_ms(&main),
+            wal_exists: wal_path.is_file(),
+            wal_bytes: std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+        }
+    }
+}
+
