@@ -689,7 +689,6 @@ struct SettingsDto {
     skills_dir: String,
     llm_models: Vec<crate::settings::ModelCfg>,
     llm_active: String,
-    max_iterations: usize,
     /// 是否监听局域网（0.0.0.0）供同网段设备访问；保存后**立即生效**（无需重启，见 `spawn_lan_supervisor`）。
     #[serde(default)]
     lan_enabled: bool,
@@ -715,10 +714,6 @@ async fn get_settings(State(state): State<SharedState>) -> Response {
             }),
         llm_models: crate::settings::load_models(&state.db),
         llm_active: get("llm_active"),
-        // 回传**原始**存储值：不限制（未设置 / 非法 / 显式 0）一律回传 0，显式 N 回传 N。
-        // 不能用 `max_iterations_opt`——它把「不限制」投影成 `None`，回传后设置页
-        // 会把 `null` 与「清空输入框」混为一谈。
-        max_iterations: crate::settings::max_iterations_raw(&state.db),
         lan_enabled,
         lan_urls,
     })
@@ -816,26 +811,11 @@ fn fallback_physical_ips() -> Vec<std::net::Ipv4Addr> {
         .collect()
 }
 
-/// 三态反序列化：字段**缺失** → `None`；字段为 `null` → `Some(None)`；字段为值 → `Some(Some(v))`。
-///
-/// 为什么需要：设置接口是「部分更新」，必须区分「没带这个字段（别动）」与
-/// 「显式清空这个字段（恢复默认）」。`Option<usize>` 把两者合并成 None，导致
-/// 设置页清空输入框后无法真正回到「未设置」——旧值一直留在库里。
-fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Ok(Some(Option::<T>::deserialize(de)?))
-}
-
 #[derive(Deserialize)]
 struct SettingsPut {
     skills_dir: Option<String>,
     llm_models: Option<Vec<crate::settings::ModelCfg>>,
     llm_active: Option<String>,
-    #[serde(default, deserialize_with = "double_option")]
-    max_iterations: Option<Option<usize>>,
     /// 局域网监听开关（保存后立即生效，无需重启）
     #[serde(default)]
     lan_enabled: Option<bool>,
@@ -850,17 +830,6 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
     };
     let result = (|| -> anyhow::Result<()> {
         put("skills_dir", &req.skills_dir)?;
-        if let Some(n) = req.max_iterations {
-            match n {
-                // 显式数字：原样落库（读取端解释：0 = 不限制 / N = 上限 N）。
-                // **不得**把 0 改写成别的值——那会让「无限」静默退化。
-                Some(n) => state.db.set_setting("max_iterations", &n.to_string())?,
-                // 显式 null = 清空该设置 → 回到「未设置」，读取端同样解释为不限制。
-                None => {
-                    state.db.delete_setting("max_iterations")?;
-                }
-            }
-        }
         if let Some(lan) = req.lan_enabled {
             // 局域网监听开关：写 settings；常驻的 `spawn_lan_supervisor` 会在 ≤2s 内读到并
             // 就地切换监听地址（无需重启）。防火墙规则同在此处同步。

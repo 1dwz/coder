@@ -15,7 +15,6 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | `llm_models` | JSON 数组，全部模型配置（`ModelCfg`） |
 | `llm_active` | 当前激活的模型名（对应 `llm_models[].name`） |
 | `skills_dir` | 技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`） |
-| `max_iterations` | Agent 单轮对话最大迭代次数（**默认不限制**；`0` / 未设置 = 不限制，填 `N` = 最多 N 轮） |
 
 > 兼容旧版单模型字段：`llm_models` 缺失时会从 `llm_base_url` / `llm_api_key` / `llm_model` 合成；保存时也会反向同步旧字段。
 
@@ -165,73 +164,138 @@ system 段的固定文案统一收敛到**一个内置 XML**，编译期 `includ
 2. 压缩成功 → 摘要入库、用压缩后的消息**重试本轮调用**；压缩失败 → 硬裁剪后重试；
 3. 整轮对话内**仅重试一次**（布尔标记），再次失败则向前端发送 error 事件并终止。
 
-> 说明：流式中断后重试，中断前已实时转发给前端的 delta 会随重试重复出现，属可接受的降级表现。
-
----
-
-## 2.5 持久目标（Goal / /goal）
-
-跨 Run 的长期目标：设定后由**宿主在每个任务结束后自动续跑**，直到完成、暂停、阻塞或预算耗尽。
-语义参考 Qwen Code 的 `/goal`（Persistent Goals）。
-
-### 控制命令
-
-在输入框发送斜杠命令（也支持 `@` 补全）：
-
-| 命令 | 行为 | 是否调模型 |
-| --- | --- | --- |
-| `/goal` | 报告已存状态（等同 `status`） | 否 |
-| `/goal set <目标>` 或 `/goal <目标>` | 创建/替换目标并立即开工 | 是 |
-| `/goal edit <新目标>` | 修订未完成目标并立即开工 | 是 |
-| `/goal pause` | 暂停自主续跑 | 否 |
-| `/goal resume` | 授权新一轮预算并立即继续 | 是 |
-| `/goal clear` | 清除目标 | 否 |
-
-也可 `@goal` / `@goal-resume` 从补全菜单选择。前端底部有**目标状态条**：显示目标、进度（`turns_used/max_turns`）、状态、交接说明，并提供暂停/继续/清除按钮。
-
-### 状态机
-
-| 状态 | 含义 | 是否续跑 |
-| --- | --- | --- |
-| `active` | 进行中 | 是 |
-| `paused` | 预算耗尽或用户暂停 | 否（`/goal resume` 可恢复） |
-| `complete` | 模型声明可验证完成 | 否（不可恢复） |
-| `blocked` | 同一阻塞连续三轮 | 否（不可恢复） |
-
-### 预算与交接（handoff note）
-
-- **轮次预算**由 `max_turns` 控制（默认 `20`，上限 clamp 到 `1000`，**`0` = 不限制**）。
-- 预算只在**续跑边界**检查，**绝不在轮中打断**；耗尽即转 `paused` 并写入 **handoff note**（说明停因与下一步）。
-- `/goal resume` 会把「已花完的那道窗口前移」，从 `paused` 恢复并清零阻塞计数。
+> 说明：流式中断后重试，中断前已实时转发给前端的 delta 会随重试重复出现，属可接受的降级表现。
+
+
+
+---
+
+
+
+## 2.5 持久目标（Goal / /goal）
+
+
+
+跨 Run 的长期目标：设定后由**宿主在每个任务结束后自动续跑**，直到完成、暂停、阻塞或预算耗尽。
+
+语义参考 Qwen Code 的 `/goal`（Persistent Goals）。
+
+
+
+### 控制命令
+
+
+
+在输入框发送斜杠命令（也支持 `@` 补全）：
+
+
+
+| 命令 | 行为 | 是否调模型 |
+
+| --- | --- | --- |
+
+| `/goal` | 报告已存状态（等同 `status`） | 否 |
+
+| `/goal set <目标>` 或 `/goal <目标>` | 创建/替换目标并立即开工 | 是 |
+
+| `/goal edit <新目标>` | 修订未完成目标并立即开工 | 是 |
+
+| `/goal pause` | 暂停自主续跑 | 否 |
+
+| `/goal resume` | 授权新一轮预算并立即继续 | 是 |
+
+| `/goal clear` | 清除目标 | 否 |
+
+
+
+也可 `@goal` / `@goal-resume` 从补全菜单选择。前端底部有**目标状态条**：显示目标、进度（`turns_used/max_turns`）、状态、交接说明，并提供暂停/继续/清除按钮。
+
+
+
+### 状态机
+
+
+
+| 状态 | 含义 | 是否续跑 |
+
+| --- | --- | --- |
+
+| `active` | 进行中 | 是 |
+
+| `paused` | 预算耗尽或用户暂停 | 否（`/goal resume` 可恢复） |
+
+| `complete` | 模型声明可验证完成 | 否（不可恢复） |
+
+| `blocked` | 同一阻塞连续三轮 | 否（不可恢复） |
+
+
+
+### 预算与交接（handoff note）
+
+
+
+- **轮次预算**由 `max_turns` 控制（默认 `20`，上限 clamp 到 `1000`，**`0` = 不限制**）。
+
+- 预算只在**续跑边界**检查，**绝不在轮中打断**；耗尽即转 `paused` 并写入 **handoff note**（说明停因与下一步）。
+
+- `/goal resume` 会把「已花完的那道窗口前移」，从 `paused` 恢复并清零阻塞计数。
+
 - `blocked` 需要**同一原因连续三轮**（`UpdateGoal(blocked)` 的 `reason` 文本完全相同），
-  避免模型一次自我怀疑就终止长期目标。
-
-### HTTP API
-
-| 端点 | 方法 | 说明 |
-| --- | --- | --- |
-| `/api/sessions/:id/goal` | GET | 读目标快照（`goal` 为 `null` 表示无目标） |
-| `/api/sessions/:id/goal` | POST | 下命令，body 为 `{"command":"<命令原文>","max_turns":<可选>}` |
-
-```bash
-# 设定一个预算 25 轮的目标
-curl -X POST http://127.0.0.1:7610/api/sessions/<sid>/goal \
-  -H "Content-Type: application/json" \
-  -d '{"command":"set 完成发布清单", "max_turns":25}'
-# 读状态
-curl http://127.0.0.1:7610/api/sessions/<sid>/goal
-```
-
-### 工具
-
-模型可直接调用三个工具（与 Qwen 的 `propose_goal`/`get_goal`/`update_goal` 同构）：
+  避免模型一次自我怀疑就终止长期目标。
+
+
+
+### HTTP API
+
+
+
+| 端点 | 方法 | 说明 |
+
+| --- | --- | --- |
+
+| `/api/sessions/:id/goal` | GET | 读目标快照（`goal` 为 `null` 表示无目标） |
+
+| `/api/sessions/:id/goal` | POST | 下命令，body 为 `{"command":"<命令原文>","max_turns":<可选>}` |
+
+
+
+```bash
+
+# 设定一个预算 25 轮的目标
+
+curl -X POST http://127.0.0.1:7610/api/sessions/<sid>/goal \
+
+  -H "Content-Type: application/json" \
+
+  -d '{"command":"set 完成发布清单", "max_turns":25}'
+
+# 读状态
+
+curl http://127.0.0.1:7610/api/sessions/<sid>/goal
+
+```
+
+
+
+### 工具
+
+
+
+模型可直接调用三个工具（与 Qwen 的 `propose_goal`/`get_goal`/`update_goal` 同构）：
+
 `CreateGoal` / `GetGoal` / `UpdateGoal`。其中 `UpdateGoal` 只**提议**终态，真正的生命周期迁移
-仍由宿主校验（blocked 需连续三轮）。
-
-> 注意：`max_turns=0` 的目标会**无限续跑**，持续消耗上游额度；验证/调试后务必 `/goal clear` 或 `/goal pause`。
-
----
-
+仍由宿主校验（blocked 需连续三轮）。
+
+
+
+> 注意：`max_turns=0` 的目标会**无限续跑**，持续消耗上游额度；验证/调试后务必 `/goal clear` 或 `/goal pause`。
+
+
+
+---
+
+
+
 ## 3. 无人值守（Autopilot）
 
 「任务进入 → agent 全自动执行 → 结果输出 → 退出码」的单次执行闭环。任务状态机：`pending → running → done / failed`，`pending/running` 可 `→ cancelled`。

@@ -92,35 +92,6 @@ pub fn active_model_for_session(db: &Db, session_id: Option<&str>) -> Option<Mod
     Some(pick)
 }
 
-/// 解析「最大迭代次数」设置。
-///
-/// 语义（**默认不限制**，与设置页文案一致）：
-/// - **未设置**（settings 无该键）→ `None`，即**不限制**
-/// - **非法值**（负号、超大数溢出、非数字）→ `None`，即不限制（绝不 panic）
-/// - **0** → `None`，表示**不限制**
-/// - **N > 0** → `Some(N)`，上限 N
-///
-/// 默认「不限制」是刻意的：一次对话的轮数不应被宿主隐藏常量截断，
-/// 由模型自行结束（或用户显式设上限）。用户仍可填 N 得到一个硬上限。
-///
-/// 三态中「未设置/非法」与「显式 0」都投影为 `None`，语义等价（都是不限制）；
-/// 这与旧版的「未设置 → 200」相反，不要再改回去。
-pub fn max_iterations_opt(db: &Db) -> Option<usize> {
-    match get(db, "max_iterations").trim().parse::<usize>() {
-        Ok(0) => None,            // 显式 0 → 不限制
-        Ok(n) => Some(n),         // 显式 N → 上限 N
-        Err(_) => None,           // 未设置 / 非法 → 不限制（默认），不 panic
-    }
-}
-
-/// 供设置页回显的**原始**取值：不限制（未设置 / 非法）→ `0`，显式 N → N。
-///
-/// 与 `max_iterations_opt` 的区别仅在于「不限制的呈现」：循环侧需要 `None`，
-/// 设置页需要 `0`（输入框显示 0 = 不限制）。两者共用同一份解析，避免口径分叉。
-pub fn max_iterations_raw(db: &Db) -> usize {
-    max_iterations_opt(db).unwrap_or(0)
-}
-
 /// 保存：写 llm_models / llm_active，并同步旧字段（llm_base_url 等）保持兼容。
 pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result<()> {
     db.set_setting("llm_models", &serde_json::to_string(models)?)?;

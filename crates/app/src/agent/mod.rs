@@ -756,30 +756,14 @@ async fn run_exec(
         }
     }
 
-    let max_iterations = crate::settings::max_iterations_opt(&state.db);
     // 溢出/中断自恢复标记：整轮对话内仅允许「强制压缩后重试」一次
     let mut recovered_once = false;
     // 输出截断（finish_reason=length）自动续写标记：整轮对话内仅允许一次
     let mut continued_once = false;
     // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
     let mut empty_round_retried = false;
-    // 诊断计数：达到迭代上限时用于判断是否陷入「工具反复失败」的循环，给出可操作建议
-    let mut tool_rounds: usize = 0;
-    let mut tool_failures: usize = 0;
-    // 实际已执行的轮数。上限为 `None`（**默认**，即不限制）时此循环不设硬上限，
-    // 仅靠取消信号 / 正常收尾 / 各条错误路径退出——一次对话的轮数不应被宿主隐藏常量截断，
-    // 应由模型自行结束（或用户显式设上限 N）。
-    let mut iterations: usize = 0;
 
     loop {
-        if let Some(limit) = max_iterations {
-            if iterations >= limit {
-                // 仅当**确实**用尽上限时才报「达到最大迭代次数」，
-                // 避免把「无限模式下的正常退出」误报成超限。
-                break;
-            }
-        }
-        iterations += 1;
         // 每轮 LLM 调用前的自动压缩检查
         if context::needs_compaction(&messages, cfg.context_window, &compaction_cfg) {
             // 自动摘要也是 LLM 请求，停止按钮必须能打断它，不能等摘要完成后才检查取消。
@@ -895,7 +879,7 @@ async fn run_exec(
                 // 旧实现「无条件注入 + mcp.rs 事后剥离」是两处对立补丁，现已从结构上消除。
                 if !execute_tool_round(
                     state, session_id, &cwd, sink, allow_subagents, calls, cfg.vision,
-                    &mut messages, &mut msg_ids, &mut tool_failures,
+                    &mut messages, &mut msg_ids,
                 )
                 .await
                 {
@@ -903,7 +887,6 @@ async fn run_exec(
                 }
 
 
-                tool_rounds += 1;
                 continue; // 带着工具结果继续问 LLM
             }
         }
@@ -982,18 +965,15 @@ async fn run_exec(
         return Some(text);
     }
 
-    // 走到这里只可能是「用尽迭代上限」（其他退出路径都带 return）。
-    // 默认不限制时 `max_iterations` 为 None，循环只能被 return 退出，
-    // 因此 `Some(limit)` 分支仅在用户显式设过上限时到达。
-    let msg = match max_iterations {
-        Some(limit) => iteration_limit_message(limit, tool_rounds, tool_failures),
-        None => format!(
-            "迭代循环异常退出（当前为「不限制」模式，已执行 {iterations} 轮，\
-             本轮共 {tool_rounds} 轮工具调用、{tool_failures} 次失败）。"
-        ),
-    };
-    let _ = sink.emit(&ChatEvent::error(msg));
-    None
+    // 循环内所有退出都是 `return`（不设迭代上限、无 `break`），
+    // 故此处不可达；保留一个带原因的收尾以防未来引入 `break` 时静默停住任务。
+    #[allow(unreachable_code)]
+    {
+        let _ = sink.emit(&ChatEvent::error(
+            "迭代循环异常退出（循环已无 break 路径，出现此消息说明代码被改动）",
+        ));
+        None
+    }
 }
 /// 执行一轮工具调用（阶段一广播 → 阶段二并发/顺序执行 → 阶段三落盘回填）。
 ///
@@ -1002,7 +982,6 @@ async fn run_exec(
 /// 结果怎么落库。混在一起时 `run_exec` 的轮次主线被工具细节湮没。
 ///
 /// 返回 `false` = 广播失败（DB 故障），调用方应以 error 收尾。
-/// `tool_failures` 为本轮失败工具数的累加器（供迭代上限诊断）。
 #[allow(clippy::too_many_arguments)]
 async fn execute_tool_round(
     state: &SharedState,
@@ -1014,7 +993,6 @@ async fn execute_tool_round(
     vision: bool,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
-    tool_failures: &mut usize,
 ) -> bool {
     let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
         .with_cancel(sink.cancel_receiver());
@@ -1294,46 +1272,10 @@ async fn execute_tool_round(
     join_set.shutdown().await;
     if !persist_tool_results(
         state, session_id, sink, calls, &results, &elapsed, messages, msg_ids,
-        tool_failures,
     ) {
         return false; // DB 故障：以 error 收尾
     }
     true
-}
-
-
-
-/// 达到迭代上限时的诊断信息（纯函数，便于单测）。
-///
-/// 只说「达到最大迭代次数」对用户毫无帮助：200 轮通常意味着模型陷入**重复失败的循环**
-/// （同类工具反复报错、或反复试探同一路径）。这里给出轮数/失败数统计与可操作建议，
-/// 让用户知道下一步该做什么（调大上限 / 缩小任务 / 检查工具为何失败）。
-fn iteration_limit_message(
-    max_iterations: usize,
-    tool_rounds: usize,
-    tool_failures: usize,
-) -> String {
-    let mut msg = format!(
-        "达到最大迭代次数（{max_iterations}），任务已停止。\n\
-         本轮共执行 {tool_rounds} 轮工具调用，其中 {tool_failures} 次工具返回失败。"
-    );
-    // 失败占比高 → 大概率是「模型与工具反复较劲」的循环，而非任务本身超长
-    let looks_like_loop = tool_rounds > 0 && tool_failures * 2 >= tool_rounds;
-    if looks_like_loop {
-        msg.push_str(
-            "\n看起来模型在反复调用失败的工具（失败占比过半）。建议：\n\
-             • 检查上一次工具报错的具体原因（如路径/参数/权限/命令语法）并直接纠正\n\
-             • 或把任务拆小、明确告知期望的产物，避免模型盲目试探",
-        );
-    } else {
-        msg.push_str(
-            "\n任务可能确实较大。建议：\n\
-             • 若任务未完成，可发送「继续」让模型接着做（已完成的进度保留在上下文中）\n\
-             • 或调大设置项 max_iterations 后重试\n\
-             • 也可把任务拆成若干更小的步骤逐个完成",
-        );
-    }
-    msg
 }
 
 // ---------------------------------------------------------------------------
@@ -2273,7 +2215,6 @@ pub use chat_event::ChatEvent;
 /// 与 assistant 声明的调用顺序对不上。
 ///
 /// 返回 `false` 表示广播失败（DB 故障），调用方应以 error 收尾。
-/// `tool_failures` 累计本轮失败的工具数，供迭代上限诊断。
 #[allow(clippy::too_many_arguments)]
 fn persist_tool_results(
     state: &AppState,
@@ -2284,7 +2225,6 @@ fn persist_tool_results(
     elapsed: &[u64],
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
-    tool_failures: &mut usize,
 ) -> bool {
     for (i, call) in calls.iter().enumerate() {
         let tool_name = call.function.name.clone();
@@ -2306,10 +2246,6 @@ fn persist_tool_results(
             serde_json::to_string_pretty(&result_val).unwrap_or_default(),
             &tool_name,
         );
-        // 诊断计数：本轮的失败工具（ok==false）用于退出时的循环判定
-        if result_val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-            *tool_failures += 1;
-        }
         if !sink.emit(&ChatEvent::ToolResult {
             call_id: call.id.clone(),
             tool: tool_name.clone(),

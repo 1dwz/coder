@@ -604,49 +604,6 @@
         assert_eq!(normalize_fs_tool_name("github__search"), "github__search");
     }
 
-    #[test]
-    fn 迭代上限提示_含统计与可操作建议() {
-        // 高失败占比 → 判定为「工具反复失败」循环，建议检查工具报错
-        let loop_msg = iteration_limit_message(200, 150, 120);
-        assert!(loop_msg.contains("200"), "应含上限: {loop_msg}");
-        assert!(loop_msg.contains("150"), "应含工具轮数: {loop_msg}");
-        assert!(loop_msg.contains("120"), "应含失败次数: {loop_msg}");
-        assert!(
-            loop_msg.contains("反复调用失败的工具"),
-            "高失败占比应提示循环: {loop_msg}"
-        );
-
-        // 低失败占比 → 判定为任务过大，建议继续/调大上限/拆小
-        let big_msg = iteration_limit_message(200, 200, 3);
-        assert!(
-            big_msg.contains("任务可能确实较大"),
-            "低失败占比应提示任务大: {big_msg}"
-        );
-        assert!(
-            big_msg.contains("继续"),
-            "应给出「继续」的操作建议: {big_msg}"
-        );
-        assert!(
-            big_msg.contains("max_iterations"),
-            "应指出可调大设置: {big_msg}"
-        );
-
-        // 边界：无工具调用（纯对话被截断）不应误判为循环
-        let none_msg = iteration_limit_message(200, 0, 0);
-        assert!(
-            !none_msg.contains("反复调用失败的工具"),
-            "无工具轮不应判为循环: {none_msg}"
-        );
-        assert!(none_msg.contains("任务可能确实较大"));
-
-        // 边界：恰好一半失败 → 判为循环（>= 半数）
-        let half = iteration_limit_message(200, 10, 5);
-        assert!(
-            half.contains("反复调用失败的工具"),
-            "半数失败应判为循环: {half}"
-        );
-    }
-
     /// 回归护栏：`/` 开头的 **Unix 绝对路径**不得被当成技能调用。
     ///
     /// 旧实现只要消息以 `/` 打头就把首个 token 当技能名：`/etc/hosts 看一下` 会被解析为
