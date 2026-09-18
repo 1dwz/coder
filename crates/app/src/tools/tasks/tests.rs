@@ -212,7 +212,7 @@ fn finish_after(tm: TaskManager, task_id: String, after: Duration) {
             inner.exit_code = Some(0);
             inner.ended_at = Some(now_ms());
             drop(inner);
-            let _ = tt.done.send(true);
+            tt.done.send_replace(true);
         }
     });
 }
@@ -680,7 +680,7 @@ async fn wait_task_创建超期但刚启动时仍能等待到完成() {
             inner.exit_code = Some(0);
             inner.ended_at = Some(now_ms());
             drop(inner);
-            let _ = tt.done.send(true);
+            tt.done.send_replace(true);
         }
     });
 
@@ -697,5 +697,94 @@ async fn wait_task_创建超期但刚启动时仍能等待到完成() {
     assert!(
         !text.contains("仍在运行"),
         "旧实现 remaining=1s 会在此误报仍在运行: {text}"
+    );
+}
+
+/// 任务快照：只读视图必须包含状态/耗时/输出尾，并按创建时间倒序、受 limit 约束。
+///
+/// 这是任务面板的数据源；字段缺失会让面板显示空白行，排序错则最新任务不在最前。
+#[test]
+fn list_snapshots_字段完整且倒序() {
+    let tm = TaskManager::new();
+    let t1 = tm.create("echo one", 60);
+    let t2 = tm.create("echo two", 60);
+
+    let all = tm.list_snapshots(None, 100);
+    assert_eq!(all.len(), 2);
+    // 倒序：后创建的 t2 在前（同毫秒时以 id 稳定次序，t2 的 id 更大）
+    assert_eq!(all[0]["id"].as_str().unwrap(), t2.id.as_str());
+
+    // 字段完整性：面板逐项使用这些键
+    for k in [
+        "id", "command", "status", "exit_code", "pid", "timeout", "created_at",
+        "started_at", "ended_at", "duration_ms", "active", "stdout_bytes",
+        "stderr_bytes", "stdout_tail", "output_truncated",
+    ] {
+        assert!(all[0].get(k).is_some(), "快照缺字段 {k}: {}", all[0]);
+    }
+    // 新建但未 launch：status=running、active=true、pid=None（如实反映未启动）
+    assert_eq!(all[0]["status"], "running");
+    assert_eq!(all[0]["active"], true);
+    assert!(all[0]["pid"].is_null());
+
+    // limit 生效（夹到 >=1）
+    assert_eq!(tm.list_snapshots(None, 1).len(), 1);
+
+    // 状态过滤：全部置为 completed 后，按 running 过滤应为空
+    for t in [&t1, &t2] {
+        let mut inner = lock_ok(&t.inner);
+        inner.status = "completed".into();
+        inner.ended_at = Some(now_ms());
+    }
+    assert!(tm.list_snapshots(Some("running"), 100).is_empty());
+    assert_eq!(tm.list_snapshots(Some("completed"), 100).len(), 2);
+}
+
+/// `kill` 的幂等与「不存在」区分：
+/// - 不存在的 id → found=false（HTTP 层据此回 404，不能回 200 假装成功）；
+/// - 已终态 → found=true 且如实说明当前状态（不重复杀、不误报已终止）；
+/// - 运行中 → 状态置 killed 且释放看门狗。
+#[test]
+fn kill_幂等且区分不存在() {
+    let tm = TaskManager::new();
+
+    // 不存在
+    let (found, _) = tm.kill("t-does-not-exist");
+    assert!(!found, "不存在的任务必须回 found=false");
+
+    // 运行中 → 置 killed
+    let t = tm.create("echo hi", 60);
+    let (found, msg) = tm.kill(&t.id);
+    assert!(found);
+    assert!(msg.contains("已终止"), "运行中应报告已终止: {msg}");
+    assert_eq!(lock_ok(&t.inner).status, "killed");
+    assert!(*t.done.subscribe().borrow(), "kill 后必须放掉看门狗");
+
+    // 再次 kill：幂等，found 仍为 true 但状态说明不同
+    let (found2, msg2) = tm.kill(&t.id);
+    assert!(found2);
+    assert!(msg2.contains("无需终止"), "已终态应如实回报而非重复杀: {msg2}");
+}
+
+
+/// 回归护栏：任务结束后的「置完成」必须在**无接收者**时也生效。
+///
+/// 看门狗是延迟 spawn 的（任务先结束、看门狗后订阅是真实存在的窗口）。若用
+/// `watch::Sender::send`，该窗口里 `receiver_count()==0` → 返回 Err 且**不改值**，
+/// 看门狗随后 `subscribe()` 读到旧值 `false`，于是空睡满整个 timeout
+/// （与「任务早已结束仍占用一个长定时器」的缺陷等价）。
+/// 本测试先 `send_replace`（无人订阅）再订阅，断言读到 true。
+#[test]
+fn 任务完成置位在无接收者时也生效() {
+    let tm = TaskManager::new();
+    let t = tm.create("echo no-subscriber", 60);
+    // 此刻没有任何 receiver（create 里 channel(false).0 已丢弃 rx）
+    assert_eq!(t.done.receiver_count(), 0, "前提：创建后无接收者");
+
+    t.done.send_replace(true);
+    // 晚到的订阅者必须看到 true，而不是旧值 false
+    assert!(
+        *t.done.subscribe().borrow(),
+        "无接收者时置位也必须被记住（send 会静默丢值）"
     );
 }

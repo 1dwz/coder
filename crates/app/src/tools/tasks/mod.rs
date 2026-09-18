@@ -128,8 +128,12 @@ pub struct Task {
     pub created_at: i64,
     pub inner: Mutex<TaskInner>,
     /// 任务结束（正常退出 / 被杀 / 超时）时置 `true`。看门狗 `select!` 等待它，
-    /// 任务结束即退出，不必空睡满整个 `timeout`；`watch` 的**值会被记住**，
-    /// 因此「先结束、后启动看门狗」也不会错过通知（`Notify` 则只唤醒已在等待的一方）。
+    /// 任务结束即退出，不必空睡满整个 `timeout`。
+    ///
+    /// **只能通过 `send_replace` 写值，不得用 `send`**：`send` 在无接收者时返回 `Err`
+    /// 且不改值，而看门狗是延迟 spawn 的（存在「任务先结束、看门狗后订阅」的窗口），
+    /// 用 `send` 会让那个窗口里的置位变成静默 no-op，看门狗随后读到旧值 `false`
+    /// 并空睡满整个 `timeout`。`send_replace` 无条件写值，值会被记住。
     pub done: tokio::sync::watch::Sender<bool>,
 }
 
@@ -149,6 +153,83 @@ impl TaskManager {
 
     pub fn get(&self, id: &str) -> Option<Arc<Task>> {
         lock_ok(&self.tasks).get(id).cloned()
+    }
+
+    /// 任务快照（只读，供 HTTP 面板展示）：按创建时间倒序，可选按状态过滤。
+    ///
+    /// **只读快照而非 `Arc<Task>`**：`Task` 内涵 `Mutex<TaskInner>` 与输出缓冲，
+    /// 直接把引用交出去会让 HTTP 层自行持锁与序列化，容易与工具路径相互阻塞；
+    /// 这里在持锁期间把需要的字段一次拷出（含输出尾预览），锁不跨函数边界。
+    ///
+    /// `limit` 夹到 1..=500，防一次拉出全表（注册表本身有 `MAX_TASKS` 上限，
+    /// 此处是 HTTP 层的独立护栏）。
+    pub fn list_snapshots(&self, status: Option<&str>, limit: usize) -> Vec<serde_json::Value> {
+        let tasks = lock_ok(&self.tasks);
+        let mut items: Vec<serde_json::Value> = tasks
+            .values()
+            .filter_map(|t| {
+                let inner = lock_ok(&t.inner);
+                if let Some(want) = status {
+                    if inner.status != want {
+                        return None;
+                    }
+                }
+                let (tail, truncated, _) = inner.stdout.lines_view("tail", 20);
+                Some(serde_json::json!({
+                    "id": t.id,
+                    "command": t.command,
+                    "status": inner.status,
+                    "exit_code": inner.exit_code,
+                    "pid": inner.pid,
+                    "timeout": t.timeout,
+                    "created_at": t.created_at,
+                    "started_at": inner.started_at,
+                    "ended_at": inner.ended_at,
+                    "duration_ms": inner.duration(),
+                    "active": inner.is_active(),
+                    "stdout_bytes": inner.stdout.total_bytes,
+                    "stderr_bytes": inner.stderr.total_bytes,
+                    "stdout_tail": tail,
+                    "output_truncated": truncated,
+                }))
+            })
+            .collect();
+        // 按创建时间倒序（最新在前）；id 即时间序前缀，同毫秒时用 id 稳定次序。
+        items.sort_by(|a, b| {
+            let ka = (a["created_at"].as_i64().unwrap_or(0), a["id"].as_str().unwrap_or(""));
+            let kb = (b["created_at"].as_i64().unwrap_or(0), b["id"].as_str().unwrap_or(""));
+            kb.cmp(&ka)
+        });
+        items.truncate(limit.clamp(1, 500));
+        items
+    }
+
+    /// 终止运行中的任务（整个进程树），供 HTTP 管理端点调用。
+    ///
+    /// 与工具 `kill_task` 同语义但**不依赖 `ToolContext`**：HTTP 层没有 run 上下文。
+    /// 返回 `(是否存在, 终止后的状态描述)`：不存在则第一项为 false（HTTP 层据此回 404）。
+    /// 已是终态的任务不重复杀，如实回报其状态（幂等）。
+    pub fn kill(&self, id: &str) -> (bool, String) {
+        let Some(task) = self.get(id) else {
+            return (false, String::new());
+        };
+        let mut inner = lock_ok(&task.inner);
+        if !inner.is_active() {
+            return (true, format!("已是 {} 状态，无需终止", inner.status));
+        }
+        if let Some(pid) = inner.pid {
+            exec::kill_tree(pid);
+        }
+        inner.status = "killed".into();
+        inner.ended_at = Some(now_ms());
+        drop(inner);
+        // 让看门狗退出，不必等到超时才醒。
+        // **必须用 `send_replace` 而非 `send`**：`send` 在 `receiver_count()==0` 时直接返回 `Err`
+        // 且**不改值**，而看门狗是延迟 spawn 的（任务可能先结束、后订阅），此窗口内 `send`
+        // 是静默 no-op——看门狗随后 `subscribe()` 拿到的是旧值 `false`，于是空睡满整个 timeout。
+        // `send_replace` 无条件写值，订阅者后来者也能看到正确状态。
+        task.done.send_replace(true);
+        (true, "已终止（整个进程树已杀）".into())
     }
 
     /// 注册表规模自省：`(总数, 运行中数)`。健康端点据此暴露内存有界性指标。
@@ -312,7 +393,7 @@ impl TaskManager {
             }
             .into();
             drop(inner);
-            let _ = task_w.done.send(true); // 通知看门狗立即退出，不必空睡满 timeout
+            task_w.done.send_replace(true); // 通知看门狗立即退出，不必空睡满 timeout
         });
 
         // 看门狗：超时终止整个进程树。任务正常结束/被 kill 时被 `done` 提前唤醒，
@@ -460,7 +541,7 @@ pub async fn run_background(
         inner.status = "failed".into();
         inner.ended_at = Some(now_ms());
         drop(inner);
-        let _ = task.done.send(true); // 启动失败也要放掉看门狗
+        task.done.send_replace(true); // 启动失败也要放掉看门狗
         return ExecuteResponse::err(e);
     }
     ExecuteResponse::ok(format!(
@@ -622,7 +703,7 @@ pub async fn kill_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
     inner.status = "killed".into();
     inner.ended_at = Some(now_ms());
     drop(inner);
-    let _ = task.done.send(true); // 让看门狗退出，不再等到超时才醒
+    task.done.send_replace(true); // 让看门狗退出，不再等到超时才醒
     ExecuteResponse::ok(format!("任务 {} 已终止（整个进程树已杀）。", task.id))
 }
 

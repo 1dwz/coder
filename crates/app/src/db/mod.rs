@@ -744,6 +744,80 @@ impl Db {
         })
     }
 
+    /// 任务列表（任务管理面板 / 历史查询），按创建时间倒序。
+    ///
+    /// 三个可选项：`session_id` 限定会话，`status` 限定状态（可多值，任一命中即返回），
+    /// `exclude_subagents` 排除子代理子会话（与 [`Db::list_sessions_with_runs`] 同一判据，
+    /// 避免子代理子任务混入用户可见的任务列表）。
+    ///
+    /// `status` 用 IN 而非 `=`：`interrupted` / `cancelled` / `error` 这三个终态各有读者
+    /// （排查中断、看被取消、看失败），一次查询就能拿到，不用逐状态各查一遍。
+    /// 空 `status` 不作过滤（返回全部），避免「传空数组得到空结果」这种反直觉行为。
+    ///
+    /// `limit` 由调用方给上界（HTTP 层硬限制），避免一次拉出全表。
+    pub fn list_runs(
+        &self,
+        session_id: Option<&str>,
+        statuses: &[String],
+        exclude_subagents: bool,
+        limit: i64,
+    ) -> anyhow::Result<Vec<Run>> {
+        let conn = self.lock()?;
+        let mut wheres: Vec<String> = Vec::new();
+        if session_id.is_some() {
+            wheres.push("session_id = ?1".into());
+        }
+        if !statuses.is_empty() {
+            // 占位符从 ?2 起（?1 已被 session_id 占用），保证参数绑定顺序与 SQL 一致。
+            let base = if session_id.is_some() { 2 } else { 1 };
+            let ph: Vec<String> = (0..statuses.len())
+                .map(|i| format!("?{}", base + i))
+                .collect();
+            wheres.push(format!("status IN ({})", ph.join(",")));
+        }
+        if exclude_subagents && table_exists(&conn, "subagent_runs").unwrap_or(false) {
+            wheres.push(
+                "session_id NOT IN (SELECT session_id FROM subagent_runs WHERE session_id IS NOT NULL)"
+                    .into(),
+            );
+        }
+        let where_sql = if wheres.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", wheres.join(" AND "))
+        };
+        // limit 由调用方保证 >=1（HTTP 层 clamp）；SQL 里再夹一道，防意外传 0/负数。
+        let sql = format!(
+            "SELECT {RUN_COLUMNS} FROM runs {where_sql}
+             ORDER BY created_at DESC, id DESC LIMIT {}",
+            limit.clamp(1, 1000)
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        if let Some(sid) = session_id.as_ref() {
+            params.push(sid);
+        }
+        for s in statuses {
+            params.push(s);
+        }
+        let rows = stmt.query_map(params.as_slice(), row_to_run)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// 全局待执行队列深度（`run_queue` 行数）。供健康自省报告「积压多少」。
+    ///
+    /// 与 `queued_counts()`（按会话分组）分工：本函数只要一个标量，避免为读一个总数
+    /// 而拼出每会话的 map。
+    pub fn queued_total(&self) -> anyhow::Result<i64> {
+        self.lock().and_then(|conn| {
+            // run_queue 表在旧库中可能不存在（未被 enqueue 过），退化为 0 而不是报错。
+            if !table_exists(&conn, "run_queue").unwrap_or(false) {
+                return Ok(0);
+            }
+            Ok(conn.query_row("SELECT COUNT(*) FROM run_queue", [], |r| r.get(0))?)
+        })
+    }
+
     /// 会话列表 + 各会话最新任务摘要（侧栏运行标记），按 updated_at 降序。
     ///
     /// 默认**排除子代理子会话**（`exclude_subagents=true`）：子代理为执行子任务会各建一个

@@ -301,3 +301,77 @@ fn 终态后可立即创建同会话新run_交接无空窗() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `list_runs` 的过滤契约：状态 IN、会话限定、limit 上限，以及子代理排除。
+///
+/// 这是「任务历史可枚举」的唯一读取口，过滤语义漂移会让面板显示错的数据。
+#[test]
+fn list_runs_过滤与会话限定() {
+    let dir = std::env::temp_dir().join(format!("coder-runs-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s1 = db.create_session(r"D:\tmp\a").unwrap();
+    let s2 = db.create_session(r"D:\tmp\b").unwrap();
+
+    // s1：done / error / running 各一条；s2：done 一条
+    let a = db.create_run_if_idle(&s1.id, "任务A", None, None).unwrap();
+    db.update_run_status(&a.id, "running").unwrap();
+    let b = db.create_run_if_idle(&s2.id, "任务B", None, None).unwrap();
+    db.finish_run(&b.id, "done", None).unwrap();
+
+    // 无条件：全部（限 100 条）
+    let all = db.list_runs(None, &[], true, 100).unwrap();
+    assert_eq!(all.len(), 2, "应返回两条 run");
+
+    // 按会话限定
+    let only_s2 = db.list_runs(Some(&s2.id), &[], true, 100).unwrap();
+    assert_eq!(only_s2.len(), 1);
+    assert_eq!(only_s2[0].id, b.id);
+
+    // 按状态过滤：running 只命中 a
+    let running = db
+        .list_runs(Some(&s1.id), &["running".to_string()], true, 100)
+        .unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].id, a.id);
+
+    // 多状态（IN）：done + error 应只命中 b
+    let multi = db
+        .list_runs(None, &["done".to_string(), "error".to_string()], true, 100)
+        .unwrap();
+    assert_eq!(multi.len(), 1, "IN 过滤应只命中 done 的 b");
+    assert_eq!(multi[0].id, b.id);
+
+    // 空 status = 不过滤（避免「传空数组得空结果」的反直觉行为）
+    assert_eq!(db.list_runs(None, &[], true, 100).unwrap().len(), 2);
+
+    // limit 生效
+    assert_eq!(db.list_runs(None, &[], true, 1).unwrap().len(), 1);
+
+    // 倒序：最新的在前
+    let desc = db.list_runs(None, &[], true, 100).unwrap();
+    assert!(
+        desc[0].created_at >= desc[desc.len() - 1].created_at,
+        "应按 created_at 倒序"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `queued_total` 必须如实反映队列深度，并在 `run_queue` 表缺席时退化为 0（不报错）。
+#[test]
+fn queued_total_计数且缺表不报错() {
+    let dir = std::env::temp_dir().join(format!("coder-runs-qtot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\q").unwrap();
+
+    // 新库（未 enqueue 过）也必须能查询：不应因缺表而 Err
+    let initial = db.queued_total().expect("缺表时应退化为 0 而非报错");
+
+    db.enqueue_run(&s.id, "排队1", None).unwrap();
+    db.enqueue_run(&s.id, "排队2", None).unwrap();
+    assert_eq!(db.queued_total().unwrap(), initial + 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

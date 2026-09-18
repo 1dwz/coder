@@ -132,6 +132,9 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         "runs": {
             // 内存活跃 entry 数：长期运行下持续上涨即 entry 未释放
             "active_entries": state.runs.active_count(),
+            // 待执行队列深度（全局）：队列堆积（如 promote 卡住）的唯一全局信号，
+            // 供外部 watchdog 观测，不必逐会话翻。
+            "queued_total": state.db.queued_total().unwrap_or(0),
         },
         "tasks": {
             // 后台任务注册表规模（有界，见 TaskManager::retain_recent）

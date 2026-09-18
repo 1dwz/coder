@@ -18,6 +18,7 @@ use crate::state::SharedState;
 /// MCP / 插件管理端点（从本文件抽出，见其模块文档）。
 mod mcp_plugins;
 mod runs;
+mod tasks;
 
 /// 终态事件 JSON 的唯一构造实现位于 [`runs`]（DB 终态摘要需与其同构，故对外重导出）。
 pub(crate) use runs::terminal_payload_json;
@@ -43,9 +44,13 @@ pub fn router() -> Router<SharedState> {
         .route("/api/runs/:id/events", get(runs::run_events))
         .route("/api/runs/:id/status", get(runs::run_status))
         .route("/api/runs/:id/cancel", post(runs::cancel_run))
+        .route("/api/runs/:id/retry", post(runs::retry_run))
         .route("/api/runs/:id/input", post(runs::input_to_run))
+        .route("/api/runs", get(runs::list_runs))
         .route("/api/sessions/:id/queue", get(runs::list_queue).post(runs::queue_run))
         .route("/api/sessions/:id/queue/:qid", delete(runs::remove_queue))
+        .route("/api/tasks", get(tasks::list_tasks))
+        .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))

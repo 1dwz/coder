@@ -150,6 +150,106 @@ pub(super) async fn remove_queue(
 }
 
 #[derive(Deserialize)]
+pub(super) struct TaskListQuery {
+    /// 限定会话（省略 = 全部会话）
+    #[serde(default)]
+    pub(super) session_id: Option<String>,
+    /// 状态过滤（可重复 / 逗号分隔）：`pending,running,done,error,cancelled,interrupted`
+    #[serde(default)]
+    pub(super) status: Option<String>,
+    /// 返回条数上限（默认 50，夹到 1..=200）
+    #[serde(default)]
+    pub(super) limit: Option<i64>,
+    /// 是否包含子代理子会话的任务（默认 false：它们不是用户提交的任务）
+    #[serde(default)]
+    pub(super) include_subagents: bool,
+}
+
+/// 任务列表（任务管理面板的数据源）：按创建时间倒序，支持按会话与状态过滤。
+///
+/// 为何需要独立于会话列表：run 的读取入口原先只有「单条」与「会话最新一条」，
+/// 于是 `interrupted` / 已取消 / 已失败的历史任务**写进去就查不到**，
+/// 用户问「我之前那几个失败的任务呢」无法回答。本端点把它们变成可枚举的对象。
+///
+/// 附带各状态的**全局计数**（不受 limit 影响）：面板据此显示「有多少在跑/排队/失败」，
+/// 而不会因为只取了最新 50 条而把计数也说成 50。
+pub(super) async fn list_runs(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<TaskListQuery>,
+) -> Response {
+    // 逗号分隔 + 去空白 + 去空项：让 `?status=error,interrupted` 与重复参数同义。
+    let statuses: Vec<String> = q
+        .status
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let runs = match state.db.list_runs(
+        q.session_id.as_deref(),
+        &statuses,
+        !q.include_subagents,
+        limit,
+    ) {
+        Ok(r) => r,
+        Err(e) => return server_err(e),
+    };
+    Json(serde_json::json!({
+        "runs": runs,
+        "limit": limit,
+        // 全局指标（不受过滤与 limit 影响），供面板概览与「有没有卡住的」判断。
+        "stats": {
+            "active": state.db.active_run_count(),
+            "queued": state.db.queued_total().unwrap_or(0),
+            "active_entries": state.runs.active_count(),
+        },
+    }))
+    .into_response()
+}
+
+/// 重试一个终态任务：**复制**其原始输入（正文 + 图片）创建一个新任务。
+///
+/// 为何是「新任务」而不是「重启旧任务」：`runs.user_content` 是用户原始输入的事实源，
+/// 旧 run 的事件流/消息历史在终态后已被清理（`finish_run` 只留一条 outcome 摘要），
+/// 重放旧 run 无法还原上下文。复制输入重新执行语义更简单，且天然复用
+/// `create_run_if_idle` 的并发约束（会话忙时如实返回 409，不会插队成两个活跃 run）。
+///
+/// 仅允许对**终态** run 重试：对 pending/running 重试会造出两个并行任务。
+/// 成功返回 202 `{ run }`（新 run），供前端直接订阅其事件流。
+pub(super) async fn retry_run(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    let Some(old) = state.db.get_run(&run_id).ok().flatten() else {
+        return error_response(StatusCode::NOT_FOUND, "任务不存在");
+    };
+    if !matches!(old.status.as_str(), "done" | "error" | "cancelled" | "interrupted") {
+        return error_response(
+            StatusCode::CONFLICT,
+            format!("任务仍在执行中（{}），无需重试；如需终止请先取消", old.status),
+        );
+    }
+    let new_run = match state.db.create_run_if_idle(
+        &old.session_id,
+        &old.user_content,
+        old.mode.as_deref(),
+        old.images.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({"error": e.to_string()})))
+                .into_response()
+        }
+    };
+    agent::spawn_run(state.clone(), new_run.id.clone(), true);
+    (StatusCode::ACCEPTED, Json(new_run)).into_response()
+}
+
+#[derive(Deserialize)]
 pub(super) struct RunEventsQuery {
     /// 重放起点（事件 seq，不含）；EventSource 断线重连时自动带 Last-Event-ID 头
     #[serde(default)]

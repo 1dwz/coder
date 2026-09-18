@@ -150,6 +150,17 @@ impl BuiltinTools {
         self.tm.stats()
     }
 
+    /// 后台任务只读快照（任务管理面板）。见 [`tasks::TaskManager::list_snapshots`]。
+    pub fn task_snapshots(&self, status: Option<&str>, limit: usize) -> Vec<serde_json::Value> {
+        self.tm.list_snapshots(status, limit)
+    }
+
+    /// 终止一个后台任务（HTTP 管理端点）。返回 `None` = 任务不存在。
+    pub fn kill_background_task(&self, id: &str) -> Option<String> {
+        let (found, msg) = self.tm.kill(id);
+        found.then_some(msg)
+    }
+
     /// 统一分发执行。返回 JSON：
     /// `{"ok": true, "output": ...}`（成功）；
     /// `{"ok": false, "error": ..., "output": ...}`（参数错误/未执行）；
