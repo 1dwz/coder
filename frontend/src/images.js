@@ -7,7 +7,7 @@
 const IMAGE_MIME_RE = /^image\/(png|jpe?g|gif|webp|bmp)$/i
 /// 文件名后缀兜底：部分剪贴板来源（截图工具、Office、某些浏览器）给出的 File.type 为空串，
 /// 只能靠扩展名判定是否图片；同时把后缀映射为 MIME，供 image_url data URL 使用。
-const IMAGE_EXT_MIME = {
+export const IMAGE_EXT_MIME = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
   gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp',
 }
@@ -25,6 +25,9 @@ export function imageMimeOf(file) {
 
 /// 超大图直接拒绝，避免请求体爆掉。
 export const MAX_IMAGE_BYTES = 12 * 1024 * 1024
+/// `<input type="file" accept>` 的取值：由 IMAGE_EXT_MIME 派生，保证「选择器允许的类型」
+/// 与「imageMimeOf 实际接受的类型」永远一致（否则会出现「能选但被静默忽略」的怪象）。
+export const ACCEPT_IMAGE_ATTR = Object.keys(IMAGE_EXT_MIME).map((e) => `.${e}`).join(',')
 /// 主动压缩：长边超过该像素值时等比缩放（分辨率无关的比例压缩，不改变画面信息结构）。
 /// 1568 是主流视觉模型（GPT-4o/Claude）的分块基准，超过后再大的分辨率收益递减。
 export const IMAGE_MAX_DIM = 1568

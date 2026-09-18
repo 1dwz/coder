@@ -595,6 +595,11 @@ body {
 .bar-hint { color: var(--text-faint); font-size: 12px; }
 .hint-key { cursor: pointer; }
 .hint-key:hover { color: var(--accent); }
+/* 附件按钮（“+”）：隐藏的原生 file input + 显式点按入口。
+   移动端 `.bar-hint` 被隐藏，该按钮是唯一可点按的图片添加入口，不得随提示一起隐藏。 */
+.attach-input { display: none; }
+.attach-btn { flex: none; }
+.attach-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .composer { position: relative; }
 /* 拖拽高亮：拖入图片时整块输入区变色 */
 .composer.drag-over { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(99, 102, 241, .18), var(--shadow); }
@@ -1352,6 +1357,8 @@ button.pk-foot:hover { color: var(--accent); }
   .composer textarea { font-size: 15px; min-height: 44px; }  /* 移动端字号 ≥15px 防 iOS 聚焦缩放 */
   .composer-bar { gap: 8px; }
   .bar-hint { display: none; }
+  /* 移动端：附件按钮是唯一图片入口，放大到易点按的触摸目标 */
+  .attach-btn { width: 36px; height: 36px; border-radius: 10px; }
   .picker-btn { max-width: 150px; padding: 5px 9px; }
   .picker-pop { min-width: 240px; max-width: 84vw; }
 

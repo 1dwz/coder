@@ -20,7 +20,7 @@ import { OFFLINE_MESSAGE, classifyRunStatus, isTransportError, isViewStale, isRu
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
 import { isAtBottom, shouldFollow } from './scrollStick.js'
 import { fmtToken, cacheHitRate, parseJson } from './format.js'
-import { fileToImage, pickImageFiles } from './images.js'
+import { fileToImage, pickImageFiles, ACCEPT_IMAGE_ATTR } from './images.js'
 import { Fuzzy } from './fuzzy.jsx'
 import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } from './mention.js'
 import { IcoChevron, IcoChevronRight, IcoPlus, IcoSearch, IcoSidebar, IcoUp } from './icons.jsx'
@@ -169,6 +169,7 @@ export default function App() {
   const activeRunRef = useRef(null)                     // 当前回合 run id（停止按钮 → cancelRun）
   const cancelRequestedRef = useRef(false)              // POST /api/chat 尚未返回时记录停止意图
   const taRef = useRef(null)
+  const fileRef = useRef(null)                                 // 附件按钮触发的隐藏 file input
   const pickerRef = useRef(null)                            // 输入框模型切换下拉（点击外部收起）
   const turnRef = useRef({ assistantId: null })        // 当前回合：用于工具调用插在 assistant 气泡之间
   // 回合内 React key 序号（单调递增）：为「工具行 / 工具后新建的 assistant 气泡」生成唯一 key。
@@ -2258,6 +2259,28 @@ export default function App() {
                   }}
                 />
                 <div className="composer-bar">
+                  {/* 附件按钮（“+”）：移动端无法粘贴/拖拽图片，必须提供显式的点按入口。
+                      桌面端同样可用（等价于「粘贴/拖拽图片」这条既有链路）。 */}
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept={ACCEPT_IMAGE_ATTR}
+                    multiple
+                    className="attach-input"
+                    onChange={(e) => {
+                      addImageFiles(e.target.files)
+                      e.target.value = ''   // 复位：同一文件可再次选择
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn attach-btn"
+                    title="添加图片（从相册/文件选择）"
+                    aria-label="添加图片"
+                    onClick={() => fileRef.current?.click()}
+                  >
+                    <IcoPlus size={16} />
+                  </button>
                   <span className="bar-hint">
                     <span className="hint-key" title="引用工作目录中的文件" onClick={() => insertTrigger('@')}>@ 引用文件</span>
                     {' · '}
