@@ -66,9 +66,6 @@ pub(super) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "spawn_subagent" => Some(crate::subagent::TOOL_NAME),
         "mcp_reconnect" => Some("mcp_reconnect"),
         "update_plan" => Some(crate::plan::TOOL_NAME),
-        "creategoal" => Some(crate::goal::CREATE_TOOL),
-        "getgoal" => Some(crate::goal::GET_TOOL),
-        "updategoal" => Some(crate::goal::UPDATE_TOOL),
         _ => None,
     }
 }

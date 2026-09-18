@@ -79,15 +79,6 @@ pub enum ChatEvent {
     SessionTitle {
         session_id: String,
     },
-    /// 持久目标（Goal）状态发生变化（创建 / 续跑推进 / 暂停 / 完成 / 阻塞）。
-    ///
-    /// 前端据此渲染目标状态条；`goal` 为 `None` 表示 goal 已被清除。
-    /// 不进入 LLM 上下文（纯 UI 投影）。
-    GoalState {
-        session_id: String,
-        /// goal 快照（`null` 表示该会话当前无 goal）。形状由 `goal::snapshot` 统一决定。
-        goal: serde_json::Value,
-    },
     Error {
         message: String,
     },

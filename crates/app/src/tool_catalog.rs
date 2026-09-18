@@ -84,7 +84,7 @@ impl ToolSchemaCache {
 /// - `use_skill`：技能清单非空时才追加（无技能可加载则无意义）。
 /// - `spawn_subagent`：主代理且子代理 runner 已注册时追加（子代理不能再派生，限深 1）。
 /// - `mcp_reconnect`：恒追加（用于开发/调试 MCP 时自救）。
-/// - `update_plan`：恒追加，负责短期任务计划；Goal 工具负责长期目标，两者保持独立。
+/// - `update_plan`：恒追加，负责结构化任务计划。
 /// - 电脑控制工具（`computer_*`）：仅当 `vision` 为真时追加（见下）。
 ///
 /// # 为何电脑控制工具必须受 `vision` 门控
@@ -122,11 +122,6 @@ pub fn append_conditional_defs(
     }
     if !has(defs, crate::plan::TOOL_NAME) {
         defs.push(crate::plan::tool_def_def());
-    }
-    for goal_def in crate::goal::defs() {
-        if !has(defs, &goal_def.name) {
-            defs.push(goal_def);
-        }
     }
     // 电脑控制工具：仅图像模型可见（判据与 system 提示词段一致）。
     if vision {
@@ -274,7 +269,7 @@ mod tests {
     fn 追加项不与已有defs重复() {
         let mut defs = vec![def("use_skill"), def("spawn_subagent"), def("mcp_reconnect")];
         append_conditional_defs(&mut defs, &["s1".to_string()], true, true, false);
-        assert_eq!(defs.len(), 7, "已有同名项时应追加 update_plan 与三个 Goal 工具: {:?}", {
+        assert_eq!(defs.len(), 4, "已有同名项时应只追加 update_plan: {:?}", {
             defs.iter().map(|d| &d.name).collect::<Vec<_>>()
         });
     }

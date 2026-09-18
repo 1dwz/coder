@@ -21,17 +21,6 @@ impl Db {
         Ok(())
     }
 
-    /// 删除一条设置，使其回到「未设置」状态（读取端据此走各自的默认值分支）。
-    ///
-    /// 与 `set_setting(k, "")` 的区别：空串会被读取端当作未设置，
-    /// 但对「空串与缺失语义不同」的键，留一条空记录会让 `get_setting`
-    /// 返回 `Some("")` 而非 `None`，使「是否配置过」的判定失真。故提供显式删除。
-    pub fn delete_setting(&self, key: &str) -> anyhow::Result<()> {
-        self.lock()?
-            .execute("DELETE FROM settings WHERE key=?1", rusqlite::params![key])?;
-        Ok(())
-    }
-
     /// 数据库文件绝对路径（取自 `PRAGMA database_list` 的 `file` 列）。
     /// 健康自省端点据此报告库文件大小；取不到时返回 None（不 panic）。
     pub fn path(&self) -> Option<std::path::PathBuf> {

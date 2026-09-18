@@ -4,7 +4,7 @@ import {
   getSessions, getMessages, createSession, deleteSession, togglePin, getPins, getAgents, setSessionModel,
   getWorkspaceNames, renameWorkspace,
   getSettings, putSettings, getTools, getSkills, getFiles,
-  getRules, getSessionTokens, goalCommand, getGoal,
+  getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
@@ -149,9 +149,6 @@ export default function App() {
   const [wsRules, setWsRules] = useState([])                // 工具弹窗：当前工作区规则列表
   const [wsAgents, setWsAgents] = useState([])              // 工具弹窗：当前工作区可用子代理类型
   const [error, setError] = useState('')
-  // 当前会话的持久目标（Goal）快照：null = 无目标。由 getGoal（切换会话）与
-  // goal_state SSE 事件（创建/续跑/暂停/完成/阻塞）共同维护。
-  const [goal, setGoal] = useState(null)
   const [sessionTokens, setSessionTokens] = useState({
     prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0,
     cache_read_tokens: 0, cache_write_tokens: 0,
@@ -1233,9 +1230,6 @@ export default function App() {
     setBusy(false)
     setQueue([])   // 切会话先清空队列面板，随后按目标会话拉取
     refreshQueue()
-    // 目标状态条：切会话先清空，再拉目标会话的 goal 快照（避免显示上一个会话的目标）
-    setGoal(null)
-    getGoal(s.id).then((r) => { if (sessionEpochRef.current === myEpoch) setGoal(r.goal || null) }).catch(() => {})
     try {
       // 三个独立请求并行，且历史默认包含被压缩取代的消息，保证 UI 不丢旧记录。
       // 历史只取可见上下文（被压缩取代的行不渲染）：实测 4571 行 / 10MB → 568 行 / 1MB。
@@ -1435,14 +1429,6 @@ export default function App() {
       refreshSessions()
       return
     }
-    // 持久目标（Goal）状态变化：更新目标状态条（创建 / 续跑 / 暂停 / 完成 / 阻塞）。
-    // 仅当事件属于当前会话时接受，避免切换会话后的迟到事件写错目标。
-    if (ev.type === 'goal_state') {
-      if (!ev.session_id || ev.session_id === currentIdRef.current) {
-        setGoal(ev.goal || null)
-      }
-      return
-    }
     // 运行中插入的消息已并入上下文：把乐观气泡对齐到真实 message id（避免重放时重复渲染）。
     // 若本端没有同名乐观气泡（例如另一台设备插入的），直接追加一条。
     if (ev.type === 'input_inserted') {
@@ -1638,22 +1624,6 @@ export default function App() {
   async function handleSend() {
     if (!current || !hasInput || busy) return
     const command = input.trim()
-    if (command === '/goal' || command.startsWith('/goal ') || command === '/goal-resume') {
-      const goalText = command === '/goal-resume' ? 'resume' : command.slice('/goal'.length).trim()
-      setInput(''); setMention(null); setError('')
-      try {
-        const result = await goalCommand(current.id, goalText)
-        setGoal(result.goal || null)
-        refreshSessions()
-        if (result.run) {
-          setBusy(true); setRunPhase('thinking'); activeRunRef.current = result.run.id
-          const turnNo = ++turnNoRef.current
-          turnKeySeqRef.current = 0     // 新回合（goal 续跑）：key 序号归零
-          subscribeActiveRun(result.run.id, turnNo, Date.now(), current.id, sessionEpochRef.current)
-        }
-      } catch (e) { handleErr(e) }
-      return
-    }
     cancelRequestedRef.current = false
     replayingRunRef.current = false
     const { contentWithRefs, images: pendingImages } = composeContent()
@@ -1839,28 +1809,6 @@ export default function App() {
       if (sessionEpochRef.current !== myEpoch) return
       setQueue(r.queue || [])
     } catch { /* 忽略：队列面板非关键路径 */ }
-  }
-
-  /// 目标状态条上的控制按钮（暂停/继续/清除）。
-  /// 与 `/goal` 斜杠命令走同一后端端点，避免两套语义。
-  async function runGoalCommand(cmd, maxTurns) {
-    const sid = currentIdRef.current
-    if (!sid) return
-    const myEpoch = sessionEpochRef.current
-    try {
-      const result = await goalCommand(sid, cmd, maxTurns)
-      if (sessionEpochRef.current !== myEpoch) return
-      setGoal(result.goal || null)
-      refreshSessions()
-      if (result.run) {
-        setBusy(true); setRunPhase('thinking'); activeRunRef.current = result.run.id
-        const turnNo = ++turnNoRef.current
-        turnKeySeqRef.current = 0     // 新回合（Goal 续跑）：key 序号归零
-        subscribeActiveRun(result.run.id, turnNo, Date.now(), sid, myEpoch)
-      }
-    } catch (e) {
-      if (sessionEpochRef.current === myEpoch) handleErr(e)
-    }
   }
 
   async function openSettings() {
@@ -2176,35 +2124,6 @@ export default function App() {
             </div>
             {/* 底部固定阶段状态条：仅当活跃气泡为空时显示（有文字流出自动隐去） */}
             <WorkChip phase={phaseActive} visible={activeEmpty} />
-            {/* 持久目标（Goal）状态条：显示目标、进度与停因；无目标时不渲染。
-                续跑由后端在每个任务结束后自动发起，这里只做可见化与控制入口。 */}
-            {goal && (
-              <div className={`goal-bar goal-${goal.status || 'active'}`}>
-                <span className="goal-icon">🎯</span>
-                <span className="goal-obj" title={goal.objective}>{goal.objective}</span>
-                <span className="goal-meta">
-                  {goal.status}
-                  {goal.max_turns > 0
-                    ? ` · ${goal.turns_used}/${goal.max_turns}`
-                    : ` · ${goal.turns_used} 轮（不限）`}
-                </span>
-                {goal.handoff && (
-                  <span className="goal-handoff" title={goal.handoff}>交接说明</span>
-                )}
-                <span className="goal-actions">
-                  {goal.status === 'active' && (
-                    <button className="goal-btn" title="暂停自主续跑"
-                      onClick={() => runGoalCommand('pause')}>暂停</button>
-                  )}
-                  {(goal.status === 'paused' || goal.status === 'blocked') && (
-                    <button className="goal-btn" title="授权新一轮预算并立即继续"
-                      onClick={() => runGoalCommand('resume')}>继续</button>
-                  )}
-                  <button className="goal-btn danger" title="清除目标"
-                    onClick={() => runGoalCommand('clear')}>清除</button>
-                </span>
-              </div>
-            )}
             {/* 待执行队列：当前任务完成后自动依次执行（FIFO）。可撤销尚未开始的任务。 */}
             {queue.length > 0 && (
               <div className="queue-bar">

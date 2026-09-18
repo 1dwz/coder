@@ -205,7 +205,7 @@ export function BlockRenderer({ block, blocks }) {
 export const MessageView = React.memo(function MessageView({ msg }) {
   // 压缩检查点：role='summary' 是上下文压缩的替身卡（被取代的历史行默认不进入上下文）。
   if (msg.role === 'summary') return <SummaryCard msg={msg} />
-  if (msg.role === 'system') return <div className="goal-notice">🎯 {msg.content}</div>
+  if (msg.role === 'system') return <div className="sys-notice">🎯 {msg.content}</div>
   if (msg.role === 'user') {
     const imgs = parseMessageImages(msg.images)
     const hasText = !!(msg.content || '').trim()

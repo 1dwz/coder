@@ -20,7 +20,6 @@ mod core_directives;
 mod db;
 mod folders;
 mod frontmatter;
-mod goal;
 mod hard_facts;
 mod health;
 mod hot_reload;

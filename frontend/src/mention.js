@@ -8,12 +8,6 @@
 
 import { fuzzyMatch } from './fuzzy.js'
 
-/// Goal 是宿主命令，不是技能；与技能一起进入 / 补全，但执行路径独立。
-const GOAL_ITEMS = [
-  { key: 'goal', title: '/goal ', sub: '设置或管理持久目标：/goal <目标>、set、edit、status、resume、pause、clear', kind: 'Goal', score: 1000, hl: [] },
-  { key: 'goal-resume', title: '/goal-resume ', sub: '恢复暂停或阻塞的 Goal', kind: 'Goal', score: 999, hl: [] },
-]
-
 /**
  * 根据光标前的文本判断是否处于 @ 或 / 补全态。
  *
@@ -33,16 +27,13 @@ export function detectMention(text, pos) {
 }
 
 /**
- * 构造 `/` 补全候选：Goal 宿主命令 + 技能清单（按模糊匹配得分降序，最多 50 条）。
+ * 构造 `/` 补全候选：技能清单（按模糊匹配得分降序，最多 50 条）。
  *
  * 技能匹配优先比名称，其次比描述（描述命中降权 5 分）；
  * 名称命中时 `hl` 为描述文本里需要高亮的下标（+1 偏移，因标题带前导 `/`）。
  */
 export function buildSlashItems(query, skills) {
   const q = query || ''
-  const goalItems = GOAL_ITEMS.filter(
-    (x) => !q || x.title.toLowerCase().includes(`/${q.toLowerCase()}`),
-  )
   const skillItems = (skills || [])
     .map((s) => {
       const m = fuzzyMatch(q, s.name)
@@ -58,7 +49,7 @@ export function buildSlashItems(query, skills) {
     .filter(Boolean)
     .sort((a, b) => b.score - a.score)
     .slice(0, 50)
-  return goalItems.concat(skillItems)
+  return skillItems
 }
 
 /**

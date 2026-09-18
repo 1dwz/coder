@@ -36,7 +36,7 @@ t('@ 紧贴非空白字符（如邮箱）不算补全', () => {
 })
 
 t('/ 只在整行开头命中', () => {
-  assert.deepEqual(detectMention('/goal', 5), { type: '/', start: 0, query: 'goal' })
+  assert.deepEqual(detectMention('/skill', 6), { type: '/', start: 0, query: 'skill' })
   // 路径里的斜杠不应触发（前缀有非 / 字符）
   assert.equal(detectMention('D:/x', 4), null)
 })
@@ -58,18 +58,15 @@ const SKILLS = [
   { name: 'pdf-tools', description: '处理 pdf 文件' },
 ]
 
-t('空查询列出全部 Goal 命令与技能', () => {
+t('空查询列出全部技能', () => {
   const items = buildSlashItems('', SKILLS)
   const keys = items.map((i) => i.key)
-  assert.ok(keys.includes('goal'))
-  assert.ok(keys.includes('goal-resume'))
   assert.ok(keys.includes('android-frida'))
   assert.ok(keys.includes('pdf-tools'))
-  // Goal 命令必须排在技能之前（分数更高）
-  assert.equal(items[0].kind, 'Goal')
+  assert.equal(items[0].kind, '技能')
 })
 
-t('按查询过滤：Goal 命令也受过滤约束', () => {
+t('按查询过滤：只保留命中项', () => {
   const items = buildSlashItems('frida', SKILLS)
   assert.equal(items.length, 1)
   assert.equal(items[0].key, 'android-frida')
@@ -83,7 +80,7 @@ t('名称命中优先于描述命中', () => {
 
 t('候选数量上限 50', () => {
   const many = Array.from({ length: 200 }, (_, i) => ({ name: `s${i}`, description: 'x' }))
-  assert.equal(buildSlashItems('', many).length <= 52, true)
+  assert.equal(buildSlashItems('', many).length <= 50, true)
 })
 
 // ---------------- buildAtItems ----------------
