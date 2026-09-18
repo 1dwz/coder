@@ -11,21 +11,24 @@ import React, { useEffect, useRef, useState } from 'react'
 import { parseJson } from './format.js'
 import { IcoBrain, IcoChevron } from './icons.jsx'
 import { Markdown } from './markdown.jsx'
+import { StreamBody } from './StreamBody.jsx'
 import { ToolRow, SubagentTasks } from './toolCards.jsx'
 // ---------------- 消息 ----------------
 
-/// 流式中显示原始文本，避免每个 delta 都跑 marked + DOMPurify。
-/// 注意：流式与最终（Markdown）两态必须**同样剥掉开头换行**，否则 streaming→done 切换瞬间
-/// 内容会因空行差一跳（视觉闪烁）。
 /// assistant 气泡正文。用 `React.memo` 包裹：`msg` 对象引用在历史列表中天然稳定
 /// （`setMessages` 只在真正变更时才替换元素对象），因此 memo 能拦住
 /// 「不相关 state 变化 → 全部气泡重渲染 → 全部 Markdown 重解析」。
+///
+/// **流式与定稿共用同一套 markdown 渲染路径**（`StreamBody` → `MarkdownBody`），
+/// 这是不闪屏的关键：以前流式态是纯文本 `<div>`、定稿态是 markdown HTML 树，
+/// 终态切换时整块 DOM 被卸载重建，肉眼可见一次大闪烁。现在两者都产出 markdown 树，
+/// 终态只是尾块被补完，DOM 前缀原样复用。
+///
+/// 两态的**开头换行剥除规则必须一致**（`^\\n+`），否则切换瞬间内容会因空行差跳一行。
 const AssistantBody = React.memo(function AssistantBody({ msg }) {
-  // pre-wrap 会把文本开头的换行(模型常以 \n 开头/工具后先空行)渲染成整行空白 → 剥掉，避免工具卡与文字间出现大空隙
+  // pre-wrap 会把文本开头的换行（模型常以 \\n 开头 / 工具后先空行）渲染成整行空白 → 剥掉
   const text = (msg.content || '').replace(/^\n+/, '')
-  if (msg.streaming) {
-    return <div className="assistant-body assistant-body-streaming">{text}</div>
-  }
+  if (msg.streaming || msg.running) return <StreamBody text={text} />
   return <div className="assistant-body"><Markdown text={text} /></div>
 })
 

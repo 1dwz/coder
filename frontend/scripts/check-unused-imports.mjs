@@ -2,6 +2,11 @@
 //
 // 与 check-imports.mjs 互补：那个查「用了没导入」（会炸），这个查「导了没用」（冗余）。
 // 用法：node scripts/check-unused-imports.mjs [dir]
+//
+// ⚠️ 只检查**会被打包进 bundle 的**模块：`*.test.mjs` 不参与构建，且其断言大量写在
+// `try {} catch {}` 里、用法形态与该检查的行级启发式不兼容（会误报），故跳过。
+// 这与 `.coder/rules/build-test.md` 的告诫一致：**判「import 没人用」禁止用
+// 「全文出现次数 ≤1」**这类启发式，测试文件尤其容易误伤。
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -16,7 +21,8 @@ function stripNoise(src) {
     .replace(/"(?:[^"\\]|\\.)*"/g, '""')
 }
 
-const files = fs.readdirSync(dir).filter((f) => /\.(js|jsx|mjs)$/.test(f))
+const files = fs.readdirSync(dir)
+  .filter((f) => /\.(js|jsx)$/.test(f) && !/\.test\.js$/.test(f))
 let problems = 0
 
 for (const f of files) {
