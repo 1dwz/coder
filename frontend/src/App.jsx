@@ -17,6 +17,7 @@ import { isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
 import { OFFLINE_MESSAGE, classifyRunStatus, isTransportError, isViewStale, isRunActive } from './connectivity.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
+import { isAtBottom, shouldFollow } from './scrollStick.js'
 import { fmtToken, cacheHitRate, parseJson } from './format.js'
 import { fileToImage, pickImageFiles } from './images.js'
 import { Fuzzy } from './fuzzy.jsx'
@@ -733,8 +734,34 @@ export default function App() {
   // 「重新设定目标位置」打断，于是每帧都在重启动画 → 视觉上就是**滚动条来回抖动**，
   // 并伴随消息区整体晃动（这是「输出时闪屏」中最显眼的一环）。
   // 瞬时贴底则每帧只做一次 `scrollTop = scrollHeight`，位置单调、无动画竞争。
+  //
+  // ⚠️ **自动滚动只在「用户本来就在底部」时才允许发生**（用户反馈：往上翻看历史
+  // 会被强行拽回底部）。判据见 `scrollStick.js`（纯函数、有 19 条单测）。
+  //
+  // 为什么必须**在内容增长之前**量出「是否贴底」：内容一长，`scrollHeight` 立刻变大，
+  // 事后计算的「距底部距离」会人为变大 → 本该跟随的贴底状态被误判成「用户滚上去了」
+  // → 自动滚动失效（主路径坏掉）。因此这里用 scroll 事件维护一个**持续更新的**
+  // `atBottomRef`：每次用户滚动（或程序性滚动结束）都把当时的贴底状态记录下来，
+  // 追加内容时读它、而不是事后补算。
   const scrollRafRef = useRef(0)
   const jumpToBottomRef = useRef(false)   // 下一次 messages 变化是否为「整体替换」（切换会话/首屏恢复）→ 需多次校正
+  // 用户是否贴底。初值 true：会话刚打开时总是贴底（随后 openSession 会强制到底）。
+  const atBottomRef = useRef(true)
+  /// 读取 .messages 容器的滚动度量（无容器时返回 null）。
+  const readScrollMetrics = () => {
+    const container = bottomRef.current?.closest('.messages')
+    if (!container) return null
+    return {
+      scrollTop: container.scrollTop,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+    }
+  }
+  /// 重新测量并更新「是否贴底」。任何滚动（用户滚动 / 程序性滚动）后都应调用。
+  const refreshAtBottom = () => {
+    const m = readScrollMetrics()
+    if (m) atBottomRef.current = isAtBottom(m)
+  }
   const scrollToBottom = (instant) => {
     const el = bottomRef.current
     const container = el?.closest('.messages')
@@ -743,7 +770,11 @@ export default function App() {
     // 直接控制消息滚动容器。scrollIntoView 会沿祖先链滚动，在终态重渲染/输入框
     // 高度变化时可能把视口再次推回上一段；尤其 smooth 动画被新布局打断时会出现
     // 「任务结束后向上回滚一段」的现象。
-    const run = () => container.scrollTo({ top: container.scrollHeight, behavior: 'auto' })
+    const run = () => {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'auto' })
+      // 程序性贴底后，用户显然处于「贴底」状态：立刻固化，供下一次追加判断使用。
+      atBottomRef.current = true
+    }
     run()
     if (instant) {
       // 整体替换（切换会话/压缩落地）：布局可能仍在增长（图片/字体/KaTeX 异步撑高），
@@ -759,11 +790,49 @@ export default function App() {
       }
     }
   }
+  // 监听消息区滚动：持续维护 atBottomRef。
+  // 用 rAF 合并同帧内的多次 scroll 事件（流式期间滚动事件很密集），
+  // 只做一次度量，避免每帧多次读 scrollHeight 触发无谓的布局计算。
   useEffect(() => {
-    const instant = jumpToBottomRef.current
+    const container = bottomRef.current?.closest('.messages')
+    if (!container) return undefined
+    let raf = 0
+    const onScroll = () => {
+      if (raf) return
+      raf = requestAnimationFrame(() => { raf = 0; refreshAtBottom() })
+    }
+    container.addEventListener('scroll', onScroll, { passive: true })
+    // 容器尺寸变化（窗口缩放/侧栏折叠/输入框变高）会改变 clientHeight，
+    // 贴底状态随之改变，必须重测一次。
+    let ro = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => refreshAtBottom())
+      ro.observe(container)
+    }
+    // 初始同步一次：会话历史可能一挂载就不满一屏（此时必然贴底）。
+    refreshAtBottom()
+    return () => {
+      if (raf) cancelAnimationFrame(raf)
+      container.removeEventListener('scroll', onScroll)
+      if (ro) ro.disconnect()
+    }
+  }, [current?.id])
+  useEffect(() => {
+    const replaceAll = jumpToBottomRef.current
     jumpToBottomRef.current = false
-    scrollToBottom(instant)
+    // 整体替换（切会话/首屏恢复/压缩落地/终态收尾）→ 无条件贴底。
+    // 追加（流式 delta / 工具插入 / 新消息）→ 只在用户此前就贴底时才跟随。
+    if (replaceAll || shouldFollow(atBottomRef.current)) {
+      scrollToBottom(replaceAll)
+    }
   }, [messages])
+  // `blocks`（本轮实时渲染投影）也会在 `messages` 不变的情况下增长内容：
+  // 运行中 blocks 渲染在消息切片之后（见渲染分支），它变高同样会把用户推离底部，
+  // 因此这里也必须跟随一次，否则「工具输出在长、视口却停在旧位置」。
+  // 复用同一条判据（用户此前贴底才跟随），所以往上看时同样不会被拽下来。
+  useEffect(() => {
+    if (shouldFollow(atBottomRef.current)) scrollToBottom(false)
+  }, [blocks])
 
   // ---------------- @ 引用文件 / / 调用技能 补全 ----------------
     /// 补全态识别与候选构造是纯逻辑，见 `mention.js`（有单测）；此处只保留 DOM 交互与 state。

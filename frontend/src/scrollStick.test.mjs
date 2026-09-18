@@ -1,0 +1,80 @@
+// scrollStick 的不变式与边界单测。运行：node src/scrollStick.test.mjs
+import {
+  STICK_THRESHOLD_PX, distanceFromBottom, isAtBottom, shouldFollow, shouldJumpOnReplace,
+} from './scrollStick.js'
+
+let passed = 0
+let failed = 0
+function ok(name, cond) {
+  if (cond) { passed++; console.log(`  ok  ${name}`) }
+  else { failed++; console.error(`  FAIL ${name}`) }
+}
+
+console.log('scrollStick')
+
+// ---- distanceFromBottom ----
+ok('无滚动条（内容短于容器）距离为 0',
+  distanceFromBottom({ scrollTop: 0, scrollHeight: 100, clientHeight: 200 }) === 0)
+ok('完全贴底距离为 0',
+  distanceFromBottom({ scrollTop: 500, scrollHeight: 1000, clientHeight: 500 }) === 0)
+ok('离底 100px',
+  distanceFromBottom({ scrollTop: 400, scrollHeight: 1000, clientHeight: 500 }) === 100)
+ok('负距离被 clamp 到 0（亚像素/缩放导致的越界）',
+  distanceFromBottom({ scrollTop: 600, scrollHeight: 1000, clientHeight: 500 }) === 0)
+
+// ---- isAtBottom：阈值边界（防止「明明在底部却不跟随」的主路径回归）----
+ok('完全贴底 → 贴底', isAtBottom({ scrollTop: 500, scrollHeight: 1000, clientHeight: 500 }))
+ok('贴底误差 1px → 仍算贴底（亚像素取整容差）',
+  isAtBottom({ scrollTop: 499, scrollHeight: 1000, clientHeight: 500 }))
+ok('贴底误差恰好等于阈值 → 算贴底',
+  isAtBottom({ scrollTop: 500 - STICK_THRESHOLD_PX, scrollHeight: 1000, clientHeight: 500 }))
+ok('超出阈值 1px → 不算贴底',
+  !isAtBottom({ scrollTop: 500 - STICK_THRESHOLD_PX - 1, scrollHeight: 1000, clientHeight: 500 }))
+ok('滚到顶部 → 不算贴底',
+  !isAtBottom({ scrollTop: 0, scrollHeight: 1000, clientHeight: 500 }))
+ok('阈值可覆盖（传 0 时只认严格贴底）',
+  !isAtBottom({ scrollTop: 499, scrollHeight: 1000, clientHeight: 500 }, 0))
+
+// ---- shouldFollow：核心需求 —— 往上看时绝不被拽回去 ----
+ok('此前贴底 → 跟随（新内容自动滚下来）', shouldFollow(true) === true)
+ok('此前在看历史 → 不跟随（用户往上翻时不被拽回底部）', shouldFollow(false) === false)
+ok('undefined（尚未测量）→ 不跟随（不猜，避免误拽）', shouldFollow(undefined) === false)
+ok('null → 不跟随', shouldFollow(null) === false)
+ok('shouldFollow 只认严格 true，其他真值不跟随', shouldFollow(1) === false)
+
+// ---- shouldJumpOnReplace：整体替换语义与「跟随」不同 ----
+ok('整体替换恒为强制贴底（换列表后旧滚动位置无意义）', shouldJumpOnReplace() === true)
+
+// ---- 组合场景：模拟一次流式追加序列 ----
+{
+  // 场景 A：用户一直没动，视口贴底 → 每次追加都应跟随
+  let atBottom = isAtBottom({ scrollTop: 500, scrollHeight: 1000, clientHeight: 500 })
+  const follows = []
+  for (let i = 0; i < 3; i++) {
+    follows.push(shouldFollow(atBottom))
+    // 内容增长后仍然贴底（因为跟随了）
+    atBottom = isAtBottom({ scrollTop: 500 + 20 * (i + 1), scrollHeight: 1000 + 20 * (i + 1), clientHeight: 500 })
+  }
+  ok('场景A：全程贴底 → 每次都跟随', follows.every(Boolean))
+
+  // 场景 B：用户在追加发生后往上滚 → 之后不再跟随
+  const followsB = []
+  let atBottomB = true
+  for (let i = 0; i < 4; i++) {
+    followsB.push(shouldFollow(atBottomB))
+    if (i === 1) atBottomB = false   // 第 2 次追加后用户往上滚
+  }
+  ok('场景B：往上滚之后不再跟随', followsB.join(',') === 'true,true,false,false')
+
+  // 场景 C：用户滚回底部 → 恢复跟随
+  let atBottomC = false
+  const followsC = []
+  for (let i = 0; i < 3; i++) {
+    followsC.push(shouldFollow(atBottomC))
+    if (i === 1) atBottomC = true   // 用户又滚回底部
+  }
+  ok('场景C：滚回底部后恢复跟随', followsC.join(',') === 'false,false,true')
+}
+
+console.log(`\n${passed} passed, ${failed} failed`)
+process.exit(failed > 0 ? 1 : 0)
