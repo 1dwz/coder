@@ -25,6 +25,7 @@ import { Fuzzy } from './fuzzy.jsx'
 import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } from './mention.js'
 import { IcoChevron, IcoChevronRight, IcoPlus, IcoSearch, IcoSidebar, IcoUp } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
+import { mergePendingInputs } from './blocks.js'
 import { WorkChip, McpCard, PluginCard, PluginEditor } from './settingsCards.jsx'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { WsRow, SessionRow, ToolsModalBody } from './sidebar.jsx'
@@ -1054,14 +1055,27 @@ export default function App() {
       // 工具行的 `tool_args` 自带于行内，回填不依赖被取代的 assistant 行（已实测验证）。
       getMessages(sid),
     ])
-      .then(([ar, raw]) => {
+      .then(([ar, page]) => {
         // await 期间用户切走/换了回合/又忙起来了 → 本结果已过期，整体丢弃
         if (sessionEpochRef.current !== epoch || currentIdRef.current !== sid) return
         if (busyRef.current || activeRunRef.current === brief.id) return
         if (!ar?.run || (ar.run.status !== 'pending' && ar.run.status !== 'running')) return
-        restoreRun(row, ar.run, backfillToolArgs(raw))
+        restoreRun(row, ar.run, historyWithPending(page))
       })
       .catch(() => { /* 拉取失败：下一轮轮询会重试，不打扰用户 */ })
+  }
+
+  /// 历史页 → 消息列表：回填工具参数 + 补上「待生效补入输入」气泡。
+  ///
+  /// 为什么必须补：`POST /api/runs/:id/input` 只把输入写进 `run_inputs`，真正的 messages 行
+  /// 要等 agent 走到轮边界才插入。这段窗口里刷新页面，历史重建拿不到任何痕迹 ——
+  /// 用户刚敲进去的纠偏内容凭空消失，也看不出「是没提交成功还是还没生效」。
+  ///
+  /// 待生效气泡用**负 id**（后端以 `-run_inputs.id` 下发，天然不与任何真实消息 id 相撞，
+  /// 避免 React key 冲突导致的 DOM 迁移闪屏），并带 `pending: true`；
+  /// 它们的正文**已落库**，因此前端不做任何乐观清除——真消息落地后本条自然消失。
+  function historyWithPending(page) {
+    return mergePendingInputs(backfillToolArgs(page?.messages || []), page?.pendingInputs)
   }
 
   /// 与后端**重对齐**：回到前台 / 事件流已失效时调用。
@@ -1139,10 +1153,10 @@ export default function App() {
   function reloadSessionMessages(sid, epoch) {
     if (sid !== currentIdRef.current || sessionEpochRef.current !== epoch) return
     getMessages(sid)
-      .then((raw) => {
+      .then((page) => {
         if (sid !== currentIdRef.current || sessionEpochRef.current !== epoch) return
         jumpToBottomRef.current = true   // 整体替换 → 瞬时到底
-        setMessages(backfillToolArgs(raw))
+        setMessages(historyWithPending(page))
         getSessionTokens(sid).then((t) => {
           if (sid === currentIdRef.current) setSessionTokens(tokensFromApi(t))
         }).catch(() => {})
@@ -1235,7 +1249,7 @@ export default function App() {
     try {
       // 三个独立请求并行，且历史默认包含被压缩取代的消息，保证 UI 不丢旧记录。
       // 历史只取可见上下文（被压缩取代的行不渲染）：实测 4571 行 / 10MB → 568 行 / 1MB。
-      const [tokens, ar, rawMessages] = await Promise.all([
+      const [tokens, ar, page] = await Promise.all([
         getSessionTokens(s.id),
         getActiveRun(s.id),
         getMessages(s.id),
@@ -1243,7 +1257,7 @@ export default function App() {
       // 会话代际守卫：await 期间用户已切到别的会话/新建会话 → 本响应已过期，整体丢弃（不覆盖新视图）
       if (sessionEpochRef.current !== myEpoch) return
       setSessionTokens(tokensFromApi(tokens))
-      const history = backfillToolArgs(rawMessages)
+      const history = historyWithPending(page)
       if (ar?.run && (ar.run.status === 'pending' || ar.run.status === 'running')) {
         restoreRun(s, ar.run, history)
       } else {
@@ -1464,12 +1478,12 @@ export default function App() {
       const sid = turnSessionIdRef.current
       if (sid) {
         // 压缩落地后重拉：同样只取可见上下文（默认 false），被取代行不进入列表。
-        getMessages(sid).then((fresh) => {
+        getMessages(sid).then((page) => {
           if (sessionEpochRef.current !== epoch || turnNoRef.current !== turnNo) return
           jumpToBottomRef.current = true   // 压缩落地：整体重建列表 → 瞬时到底
           setMessages((prev) => {
             const inflight = prev.filter((m) => m.streaming || m.running)
-            const body = backfillToolArgs(fresh)
+            const body = historyWithPending(page)
             return inflight.length ? [...body, ...inflight] : body
           })
         }).catch(() => { /* 拉取失败：保持当前视图，下轮事件会再次触发 */ })

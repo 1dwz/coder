@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::agent;
+use crate::db::INPUT_MESSAGE_KIND;
 use crate::state::SharedState;
 
 /// MCP / 插件管理端点（从本文件抽出，见其模块文档）。
@@ -321,9 +322,46 @@ async fn list_messages(
         .db
         .list_messages_filtered(&id, query.include_superseded)
     {
-        Ok(m) => Json(m).into_response(),
+        Ok(m) => Json(serde_json::json!({
+            "messages": m,
+            // 已提交但尚未落成消息的补入输入（见 `Db::list_pending_run_inputs_for_session`）。
+            // 不带上它们，用户在「输入已提交、轮边界未到」这段窗口里刷新页面就会看到纠偏内容凭空消失。
+            "pending_inputs": pending_run_inputs_json(&state, &id),
+        }))
+        .into_response(),
         Err(e) => server_err(e),
     }
+}
+
+/// 会话待生效补入输入 → 前端可直接渲染的气泡形态。
+///
+/// 失败时**返回空数组而不是报错**：这是附加信息，读不到不该连累历史重建
+/// （历史消息本身是主载荷，缺了它会整块空白）。
+fn pending_run_inputs_json(state: &SharedState, session_id: &str) -> Vec<serde_json::Value> {
+    let rows = match state.db.list_pending_run_inputs_for_session(session_id) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "读取待生效补入输入失败: {e:#}");
+            return Vec::new();
+        }
+    };
+    rows.iter()
+        .map(|i| {
+            serde_json::json!({
+                // 负 id 是刻意的：`run_inputs.id` 与 `messages.id` 是两张表的独立自增，
+                // 直接透出会与某条真实消息撞 key（前端列表 key 冲突 → React 迁移 DOM → 闪屏）。
+                // 以 `-id` 表达「尚未成为消息的临时行」，天然不会与任何真实消息 id 相同。
+                "id": -i.id,
+                "role": "user",
+                "content": i.content,
+                "images": i.images,
+                "kind": INPUT_MESSAGE_KIND,
+                // 已提交、待生效：前端据此显示「待生效」而非「执行中插入」。
+                "pending": true,
+                "created_at": i.created_at,
+            })
+        })
+        .collect()
 }
 
 /// 会话 token 汇总：主会话合计 + 子代理子会话合计 + 合并总计 + 缓存命中率。

@@ -223,6 +223,64 @@ fn 未回填的补入输入在重启后重取() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 待生效补入输入按**会话**可查（历史重建用），且一旦落成消息即从该列表消失。
+///
+/// 这条护栏防的是实测缺陷：`POST /api/runs/:id/input` 只写 `run_inputs`，真正 messages 行
+/// 要等 agent 走到轮边界才插入。这段窗口里 F5 → 历史重建拿不到痕迹 → 用户刚敲的纠偏内容
+/// 凭空消失。修复方式是把未落成的行一并下发给前端（`GET /api/sessions/:id/messages` 的
+/// `pending_inputs`），其数据源即本方法。
+///
+/// 必须同时验证「跨会话不串味」（`run_inputs` 只带 run_id，会话归属靠 `runs` 关联）与
+/// 「落成后不再出现」（否则前端会长期显示一条永不消失的幽灵气泡）。
+#[test]
+fn 待生效补入输入按会话可查且落成后消失() {
+    let dir = std::env::temp_dir().join(format!("coder-pending-input-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s1 = db.create_session(r"D:\tmp\a").unwrap();
+    let s2 = db.create_session(r"D:\tmp\b").unwrap();
+    let run1 = db.create_run(&s1.id, "hi", None, None).unwrap();
+    let run2 = db.create_run(&s2.id, "hi", None, None).unwrap();
+
+    let rm = RunManager::new(db.clone());
+    let sink1 = rm.ensure_active(&run1.id, &s1.id).expect("注册 entry");
+    let _sink2 = rm.ensure_active(&run2.id, &s2.id).expect("注册 entry");
+    let a = rm
+        .request_input(&run1.id, &s1.id, "会话一的纠偏", None, None)
+        .unwrap()
+        .unwrap();
+    rm.request_input(&run2.id, &s2.id, "会话二的纠偏", None, None)
+        .unwrap()
+        .unwrap();
+
+    // 会话隔离：各只看到自己的那条（run_id → session_id 的关联必须正确）
+    let p1 = db.list_pending_run_inputs_for_session(&s1.id).unwrap();
+    let p2 = db.list_pending_run_inputs_for_session(&s2.id).unwrap();
+    assert_eq!(p1.len(), 1, "会话一应看到自己的待生效输入");
+    assert_eq!(p1[0].content, "会话一的纠偏");
+    assert_eq!(p2.len(), 1, "会话二应看到自己的待生效输入");
+    assert_eq!(p2[0].content, "会话二的纠偏");
+
+    // 落成消息（agent 走到轮边界后的动作）→ 从待生效列表消失
+    let _ = sink1.take_inputs();
+    let m = db
+        .insert_message(&s1.id, crate::db::NewMessage::user("会话一的纠偏"))
+        .unwrap();
+    db.mark_run_input_consumed(a.id, m.id).unwrap();
+    assert!(
+        db.list_pending_run_inputs_for_session(&s1.id)
+            .unwrap()
+            .is_empty(),
+        "已落成消息的输入不得再出现在待生效列表"
+    );
+    // 另一会话不受影响（不因同一轮维护被误清）
+    assert_eq!(db.list_pending_run_inputs_for_session(&s2.id).unwrap().len(), 1);
+
+    rm.finish(&run1.id);
+    rm.finish(&run2.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 队列 FIFO 与「取出即出队」：单事务删除保证同一条不会被提交两次。
 #[test]
 fn 任务队列先进先出且取出即删除() {

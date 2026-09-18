@@ -18,7 +18,7 @@ export async function api(path, opts) {
 }
 
 export const getSessions = () => api('/api/sessions')
-/// 拉取会话消息。
+/// 拉取会话消息。**返回 `{ messages, pendingInputs }`**（不再是裸数组）。
 ///
 /// `includeSuperseded` **默认 false**（只看可见上下文）：压缩采用**替换语义**，
 /// 被取代的行只是标上 `superseded_by`，并未删除。实测单会话 4527 条中 4003 条是被取代行，
@@ -30,10 +30,17 @@ export const getSessions = () => api('/api/sessions')
 ///
 /// ⚠️ 不要用「不传参数」当作 false：后端 `include_superseded` 的默认值是 **true**，
 /// 二者等价于全量拉取。本函数因此显式写出 `true`/`false` 两端。
-export const getMessages = (id, options = {}) => {
+///
+/// `pendingInputs` 是「已提交但 agent 还没走到轮边界、因而尚未落成 messages 行」的补入输入。
+/// 不带回来的话，用户在这段窗口里 F5 就会看到刚敲的纠偏内容凭空消失（真实缺陷）。
+/// 调用方**必须**把它们渲染成待生效气泡（见 `App.jsx::withPendingInputs`）。
+export const getMessages = async (id, options = {}) => {
   const params = new URLSearchParams()
   params.set('include_superseded', options.includeSuperseded ? 'true' : 'false')
-  return api(`/api/sessions/${id}/messages?${params.toString()}`)
+  const r = await api(`/api/sessions/${id}/messages?${params.toString()}`)
+  // 兼容旧响应（裸数组）：升级窗口内可能出现「新前端 + 旧后端」，不能因此整块空白。
+  if (Array.isArray(r)) return { messages: r, pendingInputs: [] }
+  return { messages: r?.messages || [], pendingInputs: r?.pending_inputs || [] }
 }
 export const createSession = (cwd) => api('/api/session', { method: 'POST', body: JSON.stringify({ cwd }) })
 export const deleteSession = (id) => api(`/api/sessions/${id}`, { method: 'DELETE' })

@@ -1266,10 +1266,35 @@ impl Db {
         Ok(())
     }
 
-    /// 某 run 的全部输入（按入队顺序；恢复与测试用）。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn list_run_inputs(&self, run_id: &str) -> anyhow::Result<Vec<RunInput>> {
-        self.lock().and_then(|conn| {
+    /// 某会话下**尚未落成消息**的补入输入（`consumed` 为假或 `message_id` 为空）。
+    ///
+    /// 为什么需要它：`POST /api/runs/:id/input` 只把输入写进 `run_inputs`，真正的
+    /// `messages` 行要等到 agent 循环走到**轮边界**才插入（那是保证消息序列安全的唯一时机）。
+    /// 于是这段窗口里前端一旦 F5 / 切换会话，历史重建拿不到任何痕迹 —— 用户刚敲进去的纠偏
+    /// 内容凭空消失，且无从判断「是没提交成功，还是还没生效」。
+    ///
+    /// 本方法让历史重建路径能把它们以 `pending` 形态一并返回，前端据此显示为「待生效」气泡。
+    /// 按会话过滤：`run_inputs` 只带 run_id，会话归属要靠 `runs` 关联。
+    pub fn list_pending_run_inputs_for_session(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Vec<RunInput>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.run_id, i.content, i.images, i.consumed, i.message_id, i.created_at
+             FROM run_inputs i JOIN runs r ON r.id = i.run_id
+             WHERE r.session_id=?1 AND (i.consumed=0 OR i.message_id IS NULL)
+             ORDER BY i.id",
+        )?;
+        let rows = stmt.query_map([session_id], row_to_run_input)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// 某 run 的全部输入（按入队顺序）。**仅测试使用**：生产路径按会话查询
+    /// （[`Db::list_pending_run_inputs_for_session`]，历史重建要的是「某会话下尚未落成消息的输入」）。
+    #[cfg(test)]
+    pub fn list_run_inputs(&self, run_id: &str) -> anyhow::Result<Vec<RunInput>> {        self.lock().and_then(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, run_id, content, images, consumed, message_id, created_at
                  FROM run_inputs WHERE run_id=?1 ORDER BY id",
