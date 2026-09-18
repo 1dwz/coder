@@ -170,6 +170,11 @@ export default function App() {
   const taRef = useRef(null)
   const pickerRef = useRef(null)                            // 输入框模型切换下拉（点击外部收起）
   const turnRef = useRef({ assistantId: null })        // 当前回合：用于工具调用插在 assistant 气泡之间
+  // 回合内 React key 序号（单调递增）：为「工具行 / 工具后新建的 assistant 气泡」生成唯一 key。
+  // 严禁改用 `Date.now()` —— 同一毫秒内插入多条（并行工具调用 / 工具紧接工具）会撞 key，
+  // 使 React 误判为同一节点而迁移 DOM，把 markdown 子树搬来搬去，表现为输出闪屏。
+  // 每回合开始时归零（key 只需在**本列表内**唯一，跨回合不复用即可）。
+  const turnKeySeqRef = useRef(0)
   const busyRef = useRef(false)                        // busy 镜像：定时器回调里读最新值
   busyRef.current = busy
   const currentIdRef = useRef(null)                    // 最新 current.id 镜像：流式回调/状态条判定是否仍对应当前会话
@@ -722,9 +727,14 @@ export default function App() {
   // 滚动到底：session 切换/历史整体替换时用**瞬时**滚动并在布局稳定前多次校正，
   // 因为历史里的 Markdown 会在挂载后（MarkdownBody 的 useEffect 包 pre/table、KaTeX、图片加载）
   // 继续撑高内容，smooth 动画会停在「旧的底部」→ 表现为「底部 + 向上一段距离」。
-  // 正常的流式追加仍用 smooth，保持顺滑。
+  //
+  // ⚠️ **流式追加也必须瞬时**（`instant`），不能沿用 smooth：流式期间打字机每 16ms
+  // 追加一次内容，而 smooth 滚动动画需要数百毫秒才走完。动画还没结束就被下一次
+  // 「重新设定目标位置」打断，于是每帧都在重启动画 → 视觉上就是**滚动条来回抖动**，
+  // 并伴随消息区整体晃动（这是「输出时闪屏」中最显眼的一环）。
+  // 瞬时贴底则每帧只做一次 `scrollTop = scrollHeight`，位置单调、无动画竞争。
   const scrollRafRef = useRef(0)
-  const jumpToBottomRef = useRef(false)   // 下一次 messages 变化是否为「整体替换」（切换会话/首屏恢复）→ 瞬时到底
+  const jumpToBottomRef = useRef(false)   // 下一次 messages 变化是否为「整体替换」（切换会话/首屏恢复）→ 需多次校正
   const scrollToBottom = (instant) => {
     const el = bottomRef.current
     const container = el?.closest('.messages')
@@ -733,13 +743,11 @@ export default function App() {
     // 直接控制消息滚动容器。scrollIntoView 会沿祖先链滚动，在终态重渲染/输入框
     // 高度变化时可能把视口再次推回上一段；尤其 smooth 动画被新布局打断时会出现
     // 「任务结束后向上回滚一段」的现象。
-    const run = () => container.scrollTo({
-      top: container.scrollHeight,
-      behavior: instant ? 'auto' : 'smooth',
-    })
+    const run = () => container.scrollTo({ top: container.scrollHeight, behavior: 'auto' })
     run()
     if (instant) {
-      // 布局可能仍在增长：连打两帧 + ResizeObserver 观察内容高度，稳定前持续校正到底部
+      // 整体替换（切换会话/压缩落地）：布局可能仍在增长（图片/字体/KaTeX 异步撑高），
+      // 连打两帧 + ResizeObserver 观察内容高度，稳定前持续校正到底部。
       const inner = el.parentElement
       let observer = null
       const fix = () => run()
@@ -1071,6 +1079,7 @@ export default function App() {
     turnSessionIdRef.current = s.id
     const initialAssistantId = `r-${turnId}-init`
     turnRef.current = { assistantId: initialAssistantId }
+    turnKeySeqRef.current = 0     // 恢复运行中任务：key 序号归零（重放会重建本轮工具行）
     activeRunRef.current = run.id
     lastEventAtRef.current = Date.now()
     runningToolsRef.current = 0
@@ -1399,15 +1408,24 @@ export default function App() {
         // 让 post-tool 文本自然出现在工具卡片下方（与对话流对齐，避免工具永远置顶）。
         const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
         if (idx < 0) return prev
-        const hasContent = (copy[idx].content || '').length > 0
+        // ⚠️ React key 必须**在同一渲染层级内唯一且稳定**：
+        // - 稳定：新建的空 assistant 气泡一旦有 key，后续所有 delta 都必须复用它（key 变化
+        //   = 节点被销毁重建 → 整块 markdown DOM 重挂载 → 肉眼可见的闪屏）。
+        // - 唯一：工具行与其**相邻**的 assistant 气泡若撞 key，React 会把两者当成同一个
+        //   节点做位置迁移（把 markdown 子树搬来搬去），同样表现为内容跳动/闪烁。
+        // 因此这里统一用 `turnKeySeqRef` 单调递增计数器构造 key，绝不使用 `Date.now()`：
+        // 同一毫秒内连续插入两条工具行（并行工具调用）时，`Date.now()` 会给出**相同**的
+        // key，而计数器天然不会重复。
+        const keySeq = ++turnKeySeqRef.current
         const startedAt = toolStartedAt(ev.call_id)
         copy.splice(idx, 0, {
-          id: `t-${ev.call_id || Date.now()}`, role: 'tool', call_id: ev.call_id,
+          id: ev.call_id ? `t-${turnId}-${ev.call_id}` : `t-${turnId}-n${keySeq}`,
+          role: 'tool', call_id: ev.call_id,
           tool_name: ev.tool, tool_args: JSON.stringify(ev.args), running: true, started_at: startedAt,
         })
         if (hasContent) {
           copy[idx] = { ...copy[idx], streaming: false }
-          const nextAssistantId = `a-${turnId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+          const nextAssistantId = `a-${turnId}-n${keySeq}`
           turnRef.current = { assistantId: nextAssistantId }
           copy.splice(idx + 2, 0, { id: nextAssistantId, role: 'assistant', content: '', streaming: true })
         }
@@ -1528,6 +1546,7 @@ export default function App() {
         if (result.run) {
           setBusy(true); setRunPhase('thinking'); activeRunRef.current = result.run.id
           const turnNo = ++turnNoRef.current
+          turnKeySeqRef.current = 0     // 新回合（goal 续跑）：key 序号归零
           subscribeActiveRun(result.run.id, turnNo, Date.now(), current.id, sessionEpochRef.current)
         }
       } catch (e) { handleErr(e) }
@@ -1549,6 +1568,7 @@ export default function App() {
     const initialAssistantId = `a-${turnId}-init`
     turnRef.current = { assistantId: initialAssistantId }
     finalTextRef.current = null   // 新回合：清掉上一轮遗留的权威全文，避免误用
+    turnKeySeqRef.current = 0     // 新回合：key 序号归零（本回合内唯一即可）
     setRunPhase('thinking')
     resetTypewriter()
     setMessages((m) => [...m,
@@ -1733,6 +1753,7 @@ export default function App() {
       if (result.run) {
         setBusy(true); setRunPhase('thinking'); activeRunRef.current = result.run.id
         const turnNo = ++turnNoRef.current
+        turnKeySeqRef.current = 0     // 新回合（Goal 续跑）：key 序号归零
         subscribeActiveRun(result.run.id, turnNo, Date.now(), sid, myEpoch)
       }
     } catch (e) {
