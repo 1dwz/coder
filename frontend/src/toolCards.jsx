@@ -10,6 +10,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { parseChangeSets, summarize, diffLines, compactDiff } from './toolDiff.js'
 import { parseJson, fmtDuration } from './format.js'
+import { parseExternalToolName } from './blocks.js'
 import { CodeBlock } from './markdown.jsx'
 import {
   IcoTerminal, IcoFile, IcoEdit, IcoFolder, IcoWrench, IcoClock, IcoChevron,
@@ -251,7 +252,14 @@ function PlanCard({ args, result, running }) {
           ))}
         </ol>
       )}
-      {!items.length && running && <div className="plan-empty">正在生成步骤…</div>}
+      {/* 无步骤时必须给出说明，而不是只剩一行标题悬浮的空卡片：
+          实测「卡片看起来是空的」有两种成因——模型没按 schema 传 items（校验失败，走 plan-error），
+          或本轮压根没产生步骤。两者都要让用户看得见，不能用折叠掩盖。 */}
+      {!items.length && (
+        <div className="plan-empty">
+          {running ? '正在生成步骤…' : (result?.ok === false ? '' : '本次更新未包含步骤')}
+        </div>
+      )}
       {result?.ok === false && <div className="plan-error">{result.error || '计划更新失败'}</div>}
     </div>
   )
@@ -284,7 +292,9 @@ function EditDiff({ change, index, total }) {
 /// 上千个 `parseChangeSets` diff，是长会话卡顿的主要来源之一。
 export const ToolRow = React.memo(function ToolRow({ msg }) {
   const args = parseJson(msg.tool_args) || {}
-  const meta = TOOL_META[msg.tool_name] || { label: msg.tool_name || '工具', icon: 'tool', kind: 'path', key: 'path' }
+  const external = TOOL_META[msg.tool_name] ? null : parseExternalToolName(msg.tool_name)
+  const meta = TOOL_META[msg.tool_name]
+    || { label: external ? external.label : (msg.tool_name || '工具'), icon: 'tool', kind: 'path', key: 'path' }
   const Icon = TOOL_ICONS[meta.icon] || IcoWrench
   const res = parseJson(msg.tool_result)
   const failed = res && res.ok === false
@@ -318,6 +328,17 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
   const changeStat = changeSets.length ? summarize(changeSets) : null
   const body = res ? (res.output ?? res.error) : ''
   const bodyText = typeof body === 'string' ? body : JSON.stringify(body ?? '', null, 2)
+  // 空内容体必须**说清为什么空**，而不是渲染一个空白块。
+  // 实测缺陷：MCP 工具的 `output` 可以是空字符串（工具只回 structuredContent 时），
+  // 而 `''` 是假值 → 旧实现 `{done && bodyText && …}` 整块不渲染，用户看到的就是
+  // 一个带内边距、没有任何内容的卡片，无法区分「没输出」与「渲染坏了」。
+  const emptyNote = res && !bodyText
+    ? (res.ok === false ? '（工具未返回错误说明）' : '（无文本输出）')
+    : ''
+  // 超长输出截断：预览区可滚动，但不截断时会把整页高度吃掉（单条工具输出可达百 KB 级）。
+  // 截断长度以「够看清结论」为准，完整内容仍在数据库里（展开前已限制 4000 字符）。
+  const MAX_BODY_CHARS = 4000
+  const bodyShown = bodyText.length > MAX_BODY_CHARS ? `${bodyText.slice(0, MAX_BODY_CHARS)}\n…（已截断）` : bodyText
   const duration = msg.elapsed_ms ?? (res && res.duration_ms)
 
   if (meta.kind === 'subagent' && Array.isArray(args.tasks)) {
@@ -373,7 +394,11 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
             {r.status === 'failed' && typeof r.error === 'string' && r.error && <pre className="result-preview">{r.error}</pre>}
           </div>
         ))}
-        {done && bodyText && <pre className="result-preview">{bodyText.length > 4000 ? `${bodyText.slice(0, 4000)}\n…（已截断）` : bodyText}</pre>}
+        {done && (bodyText || emptyNote) && (
+          <pre className={`result-preview${emptyNote ? ' empty-note' : ''}`}>
+            {emptyNote || bodyShown}
+          </pre>
+        )}
       </div>
     </div>
   )

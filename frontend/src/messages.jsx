@@ -9,6 +9,7 @@
 
 import React, { useEffect, useRef, useState } from 'react'
 import { parseJson } from './format.js'
+import { blockResult } from './blocks.js'
 import { IcoBrain, IcoChevron } from './icons.jsx'
 import { Markdown } from './markdown.jsx'
 import { StreamBody } from './StreamBody.jsx'
@@ -167,13 +168,12 @@ export function BlockRenderer({ block, blocks }) {
     if (d.tool === 'spawn_subagent' && !(d.args && typeof d.args === 'object')) {
       return <ToolRow msg={{
         id: block.id, role: 'tool', call_id: d.call_id, tool_name: d.tool,
-        tool_args: '{}', tool_result: d.result != null ? JSON.stringify(d.result) : undefined,
+        tool_args: '{}', tool_result: blockResult(d.result, block.status),
         running: block.status !== 'done', elapsed_ms: d.elapsed_ms, started_at: block.startedAt,
       }} />
     }
     const args = d.args && typeof d.args === 'object' ? d.args : {}
-    const toolResult = d.result != null ? JSON.stringify(d.result)
-      : (block.status === 'done' ? '' : undefined)
+    const toolResult = blockResult(d.result, block.status)
     if (d.tool === 'spawn_subagent' && Array.isArray(args.tasks)) {
       // subagent 进度块由后端单独推送；按任务名合并，避免整批 tool_result 返回前显示「等待执行」。
       const progress = (blocks || []).filter((b) => b.type === 'subagent')
@@ -215,10 +215,14 @@ export const MessageView = React.memo(function MessageView({ msg }) {
     if (ctx) return <ContextCard parsed={ctx} />
     // 运行中补入的消息（kind='input' 或本地乐观标记 inserted）：加标识，与普通提问区分，
     // 让用户一眼看出「这条是在任务执行中途插进去的纠偏信息」。
-    const inserted = msg.kind === 'input' || msg.inserted
+    // `pending` 是**更早的一档**：已提交落库、但 agent 还没走到轮边界，尚未成为真正的消息。
+    // 两档分开显示，用户才能判断「是没生效还是没提交成功」——此前这档在刷新后直接消失。
+    const pending = !!msg.pending
+    const inserted = !pending && (msg.kind === 'input' || msg.inserted)
+    const tag = pending ? '⏳ 已提交，等待生效' : inserted ? '↩ 任务执行中插入' : ''
     return (
-      <div className={`msg-user ${inserted ? 'inserted' : ''}`}>
-        {inserted && <div className="inserted-tag">↩ 任务执行中插入</div>}
+      <div className={`msg-user ${inserted ? 'inserted' : ''} ${pending ? 'pending-input' : ''}`}>
+        {tag && <div className={pending ? 'pending-tag' : 'inserted-tag'}>{tag}</div>}
         {imgs.length > 0 && (
           <div className="bubble-images">
             {imgs.map((im, i) => (

@@ -381,6 +381,10 @@ body {
 .tool-group + .tool { margin-top: 4px; }
 /* 切换色语义的补充类（工具条内联使用，此前只有 .ok-text/.err-text） */
 .dim-text { color: var(--text-faint); }
+/* 空内容备注：工具确实没返回文本时的明确占位（非空白块），语气比正文弱 */
+.result-preview.empty-note {
+  color: var(--text-faint); font-style: italic; white-space: normal;
+}
 /* 工作区上下文卡片：首轮注入的 user 消息（技能/项目规则/MCP 状态），默认折叠，避免淹没对话 */
 .ctx-notice {
   margin: 8px 2px; border: 1px dashed rgba(124, 92, 255, .34); border-radius: 11px;
@@ -742,6 +746,14 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .inserted-tag {
   color: var(--accent); font-size: 11px; margin-bottom: 4px; opacity: .9;
+}
+/* 已提交但尚未生效的补入输入（run_inputs 已有、messages 行未落地）。
+   与「执行中插入」用不同颜色与虚线边框区分：前者只是排队等生效，后者已并入本轮上下文。 */
+.msg-user.pending-input .bubble {
+  border: 1px dashed var(--border); background: transparent; opacity: .82;
+}
+.pending-tag {
+  color: var(--text-faint); font-size: 11px; margin-bottom: 4px;
 }
 /* 待执行队列条：显示在输入框上方 */
 .queue-bar {
