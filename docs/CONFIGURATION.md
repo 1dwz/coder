@@ -172,126 +172,52 @@ system 段的固定文案统一收敛到**一个内置 XML**，编译期 `includ
 
 
 
-## 2.5 持久目标（Goal / /goal）
+## 2.5 任务管理（任务历史 / 重试 / 后台任务）
 
+> 持久目标（Goal / `/goal`）功能**已整体移除**（模块、路由、工具、SSE 事件与前端状态条一并删除）。
+> 本节描述取而代之的任务管理能力。
 
+### 前端「任务」面板
 
-跨 Run 的长期目标：设定后由**宿主在每个任务结束后自动续跑**，直到完成、暂停、阻塞或预算耗尽。
+「⚙ 设置 → 任务」分区，两块内容：
 
-语义参考 Qwen Code 的 `/goal`（Persistent Goals）。
+- **任务历史**：按创建时间倒序列出任务（状态徽标 + 单行输入摘要 + 相对时间）。
+  可按状态筛选（全部 / 执行中 / 待执行 / 失败 / 已中断 / 已取消 / 已完成，**服务端过滤**）。
+  每行可「查看」（切到该任务的会话）；**终态任务显示「重试」**，**非终态显示「取消」**。
+- **后台任务**：`run_background` 启动的 shell 进程清单（状态 / 命令 / 耗时），可「终止」（杀整个进程树）。
+  面板如实注明：**后台任务仅保存在内存中**，服务重启后列表清空，空列表不等于从未跑过任务。
 
-
-
-### 控制命令
-
-
-
-在输入框发送斜杠命令（也支持 `@` 补全）：
-
-
-
-| 命令 | 行为 | 是否调模型 |
-
-| --- | --- | --- |
-
-| `/goal` | 报告已存状态（等同 `status`） | 否 |
-
-| `/goal set <目标>` 或 `/goal <目标>` | 创建/替换目标并立即开工 | 是 |
-
-| `/goal edit <新目标>` | 修订未完成目标并立即开工 | 是 |
-
-| `/goal pause` | 暂停自主续跑 | 否 |
-
-| `/goal resume` | 授权新一轮预算并立即继续 | 是 |
-
-| `/goal clear` | 清除目标 | 否 |
-
-
-
-也可 `@goal` / `@goal-resume` 从补全菜单选择。前端底部有**目标状态条**：显示目标、进度（`turns_used/max_turns`）、状态、交接说明，并提供暂停/继续/清除按钮。
-
-
-
-### 状态机
-
-
-
-| 状态 | 含义 | 是否续跑 |
-
-| --- | --- | --- |
-
-| `active` | 进行中 | 是 |
-
-| `paused` | 预算耗尽或用户暂停 | 否（`/goal resume` 可恢复） |
-
-| `complete` | 模型声明可验证完成 | 否（不可恢复） |
-
-| `blocked` | 同一阻塞连续三轮 | 否（不可恢复） |
-
-
-
-### 预算与交接（handoff note）
-
-
-
-- **轮次预算**由 `max_turns` 控制（默认 `20`，上限 clamp 到 `1000`，**`0` = 不限制**）。
-
-- 预算只在**续跑边界**检查，**绝不在轮中打断**；耗尽即转 `paused` 并写入 **handoff note**（说明停因与下一步）。
-
-- `/goal resume` 会把「已花完的那道窗口前移」，从 `paused` 恢复并清零阻塞计数。
-
-- `blocked` 需要**同一原因连续三轮**（`UpdateGoal(blocked)` 的 `reason` 文本完全相同），
-  避免模型一次自我怀疑就终止长期目标。
-
-
+顶部显示全局读数「执行中 N · 排队 M」（不受筛选与 limit 影响）。
 
 ### HTTP API
 
-
-
 | 端点 | 方法 | 说明 |
-
 | --- | --- | --- |
-
-| `/api/sessions/:id/goal` | GET | 读目标快照（`goal` 为 `null` 表示无目标） |
-
-| `/api/sessions/:id/goal` | POST | 下命令，body 为 `{"command":"<命令原文>","max_turns":<可选>}` |
-
-
+| `/api/runs` | GET | 任务列表。query：`session_id`、`status`（逗号分隔多值）、`limit`（默认 50，夹到 1–200）、`include_subagents`。返回 `{ runs, limit, stats: { active, queued, active_entries } }` |
+| `/api/runs/:id/retry` | POST | 重试一个**终态**任务：复制其原始输入（正文 + 图片）建新 run。非终态 → 409；不存在 → 404；成功 → 202 `{ run }` |
+| `/api/tasks` | GET | 后台任务清单。query：`status`、`limit`（默认 100，夹到 1–500）。返回 `{ tasks, stats: { total, running }, durable: false }` |
+| `/api/tasks/:id/cancel` | POST | 终止后台任务（整个进程树），幂等；不存在 → 404 |
 
 ```bash
+# 最近 20 条失败/被中断的任务
+curl "http://127.0.0.1:7610/api/runs?status=error,interrupted&limit=20"
 
-# 设定一个预算 25 轮的目标
+# 重试一个终态任务（复制原始输入新建 run）
+curl -X POST http://127.0.0.1:7610/api/runs/<run_id>/retry
 
-curl -X POST http://127.0.0.1:7610/api/sessions/<sid>/goal \
-
-  -H "Content-Type: application/json" \
-
-  -d '{"command":"set 完成发布清单", "max_turns":25}'
-
-# 读状态
-
-curl http://127.0.0.1:7610/api/sessions/<sid>/goal
-
+# 后台任务清单与终止
+curl http://127.0.0.1:7610/api/tasks
+curl -X POST http://127.0.0.1:7610/api/tasks/<task_id>/cancel
 ```
 
+**为何值得注意**：在此之前，任务的读取入口只有「单条」与「会话最新一条」两个，于是
+`interrupted` / 已取消 / 已失败的历史任务**写进去就查不到**；后台任务更是完全没有 HTTP 面，
+UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，后台进程仍在跑）。
 
+### 健康读数
 
-### 工具
-
-
-
-模型可直接调用三个工具（与 Qwen 的 `propose_goal`/`get_goal`/`update_goal` 同构）：
-
-`CreateGoal` / `GetGoal` / `UpdateGoal`。其中 `UpdateGoal` 只**提议**终态，真正的生命周期迁移
-仍由宿主校验（blocked 需连续三轮）。
-
-
-
-> 注意：`max_turns=0` 的目标会**无限续跑**，持续消耗上游额度；验证/调试后务必 `/goal clear` 或 `/goal pause`。
-
-
-
+`/api/health` 的 `runs` 段含 `active_entries`（内存活跃订阅数）与 **`queued_total`**（全局待执行队列深度）。
+队列堆积（如队列推进卡住）此前无任何全局信号，只能逐会话翻，现在由该读数暴露。
 ---
 
 
