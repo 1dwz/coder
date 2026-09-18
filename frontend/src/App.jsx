@@ -1423,7 +1423,7 @@ export default function App() {
           role: 'tool', call_id: ev.call_id,
           tool_name: ev.tool, tool_args: JSON.stringify(ev.args), running: true, started_at: startedAt,
         })
-        if (hasContent) {
+        if ((copy[idx].content || '').length > 0) {
           copy[idx] = { ...copy[idx], streaming: false }
           const nextAssistantId = `a-${turnId}-n${keySeq}`
           turnRef.current = { assistantId: nextAssistantId }
