@@ -791,13 +791,25 @@ export default function App() {
     }
   }
   // 监听消息区滚动：持续维护 atBottomRef。
-  // 用 rAF 合并同帧内的多次 scroll 事件（流式期间滚动事件很密集），
-  // 只做一次度量，避免每帧多次读 scrollHeight 触发无谓的布局计算。
+  //
+  // 处理分两条**不同时机**的路径（这是本 effect 的关键设计，勿合并成一条）：
+  // 1) **同步**判定「用户已经贴底」→ 立刻置 `atBottomRef = true`。
+  //    必须同步：内容随时可能在下一帧增长（流式 delta），若把这一步也丢进 rAF，
+  //    就会出现「用户刚滚到底、新内容就到了」时读到**过期**的 false → 不跟随（主路径坏掉）。
+  //    已实测：把置位放到 rAF 里，会让「滚到底后立刻增长」被判定为不跟随。
+  // 2) **异步**（rAF 合并）判定「用户离开底部」→ 置 false。
+  //    这一步只依赖用户主动滚动，晚一帧无害，且能避免每帧多次读 scrollHeight 触发重排。
+  // 注意异步那条必须重新测量而不是无条件置 false：同步那条已把「仍贴底」置为 true，
+  // 异步回调若无条件覆盖，就会把合法贴底状态又打回 false。
   useEffect(() => {
     const container = bottomRef.current?.closest('.messages')
     if (!container) return undefined
     let raf = 0
     const onScroll = () => {
+      // ① 同步：贴底即刻生效（保证「滚到底 + 紧接内容增长」能正确跟随）
+      const m = readScrollMetrics()
+      if (m && isAtBottom(m)) atBottomRef.current = true
+      // ② 异步：离开底部延后确认
       if (raf) return
       raf = requestAnimationFrame(() => { raf = 0; refreshAtBottom() })
     }
@@ -817,6 +829,27 @@ export default function App() {
       if (ro) ro.disconnect()
     }
   }, [current?.id])
+  // 内容高度增长的**唯一跟随入口**。
+  //
+  // 为什么用 ResizeObserver 而不是依赖 [messages]/[blocks] 的 effect：
+  // 内容增长不止这两条来路（图片/字体加载、KaTeX 渲染、代码块包装、MarkdownBody 的
+  // 命令式 DOM 改写都会撑高），而且 effect 在 DOM 提交**之后**运行，
+  // 一次 React 批次里插入多行时可能只跟随到「上一帧的底部」。
+  // 实测证据：只挂 [messages]/[blocks] 的版本在流式期间出现过
+  // `距底部 52px`（> 24px 阈值）——跟随被内容增长甩开了。
+  // 观察内容元素本身的高度，则**任何**增长都会触发同一次跟随，与增长来自哪个 state 无关。
+  //
+  // 判据仍是 `shouldFollow(atBottomRef)`：用户在看历史时绝不跟随。
+  useEffect(() => {
+    const inner = bottomRef.current?.parentElement
+    if (!inner || typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver(() => {
+      if (shouldFollow(atBottomRef.current)) scrollToBottom(false)
+    })
+    ro.observe(inner)
+    return () => ro.disconnect()
+    // 依赖 current?.id：切换/新建会话后 .messages-inner 会被重建，必须重新观察新节点。
+  }, [current?.id])
   useEffect(() => {
     const replaceAll = jumpToBottomRef.current
     jumpToBottomRef.current = false
@@ -826,10 +859,10 @@ export default function App() {
       scrollToBottom(replaceAll)
     }
   }, [messages])
-  // `blocks`（本轮实时渲染投影）也会在 `messages` 不变的情况下增长内容：
-  // 运行中 blocks 渲染在消息切片之后（见渲染分支），它变高同样会把用户推离底部，
-  // 因此这里也必须跟随一次，否则「工具输出在长、视口却停在旧位置」。
-  // 复用同一条判据（用户此前贴底才跟随），所以往上看时同样不会被拽下来。
+  // `blocks`（本轮实时渲染投影）也会在 `messages` 不变的情况下增长内容；
+  // 上面的 ResizeObserver 已能覆盖它的高度变化，这里保留一次显式跟随是为了
+  // 让「本轮新 block 出现」这类语义事件也有确定性的一跳（不依赖 RO 的调度时机）。
+  // 复用同一条判据，所以往上看时同样不会被拽下来。
   useEffect(() => {
     if (shouldFollow(atBottomRef.current)) scrollToBottom(false)
   }, [blocks])

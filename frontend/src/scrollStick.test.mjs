@@ -76,5 +76,17 @@ ok('整体替换恒为强制贴底（换列表后旧滚动位置无意义）', s
   ok('场景C：滚回底部后恢复跟随', followsC.join(',') === 'false,false,true')
 }
 
+// ---- 时序回归：内容增长**之前**的测量次序是硬契约 ----
+//
+// 反例（已在浏览器实测复现）：先让内容长高，再拿新度量去算「是否贴底」，
+// 会把「本来贴底」误判成「用户看着历史」→ 自动滚动失效。
+{
+  const beforeGrowth = { scrollTop: 500, scrollHeight: 1000, clientHeight: 500 }
+  const afterGrowth = { scrollTop: 500, scrollHeight: 1600, clientHeight: 500 }   // 内容长了 600px
+  ok('增长前测量：判定贴底（正确次序）', isAtBottom(beforeGrowth))
+  ok('增长后测量：被误判为「不贴底」（错误次序的反例，必须避免）', !isAtBottom(afterGrowth))
+  ok('因此 shouldFollow 必须基于「增长前」的测量结果', shouldFollow(isAtBottom(beforeGrowth)) === true)
+}
+
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed > 0 ? 1 : 0)
