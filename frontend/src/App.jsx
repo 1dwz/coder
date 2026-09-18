@@ -10,7 +10,8 @@ import {
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
   listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste,
-  insertRunInput, queueChat, getQueue, removeQueuedChat,
+  insertRunInput, queueChat, getQueue, removeQueuedChat, getRuns, retryRun,
+  getBackgroundTasks, cancelBackgroundTask,
 } from './api.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import { isPageHidden, watchVisibility, watchActivation } from './visibility.js'
@@ -27,6 +28,7 @@ import { backfillToolArgs } from './toolCards.jsx'
 import { WorkChip, McpCard, PluginCard, PluginEditor } from './settingsCards.jsx'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { WsRow, SessionRow, ToolsModalBody } from './sidebar.jsx'
+import TaskPanel from './taskPanel.jsx'
 
 /// 消息装饰：为渲染补充展示派生字段（不改后端数据）：
 /// 1. 同轮（同一 assistant tool_calls）并发的多个 tool 消息，首个标记 group_start + group_size，
@@ -136,7 +138,7 @@ export default function App() {
   const [settings, setSettings] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
   const [showTools, setShowTools] = useState(false)
-  const [settingsTab, setSettingsTab] = useState('model')      // 设置页：当前分区（model / mcp / general）
+  const [settingsTab, setSettingsTab] = useState('model')      // 设置页：当前分区（model / mcp / plugin / tasks / general）
   const [mcpServers, setMcpServers] = useState([])
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
   const [pluginServers, setPluginServers] = useState([])
@@ -2476,6 +2478,11 @@ export default function App() {
                   <span className="sni-label">插件</span>
                   <span className="badge">{pluginServers.length}</span>
                 </button>
+                <button className={`settings-nav-item ${settingsTab === 'tasks' ? 'active' : ''}`}
+                  onClick={() => setSettingsTab('tasks')}>
+                  <span className="sni-ico">🗂</span>
+                  <span className="sni-label">任务</span>
+                </button>
                 <button className={`settings-nav-item ${settingsTab === 'general' ? 'active' : ''}`}
                   onClick={() => setSettingsTab('general')}>
                   <span className="sni-ico">⚙</span>
@@ -2608,6 +2615,23 @@ export default function App() {
               ))}
             </div>
             </>}
+
+            {/* ---- 任务分区：任务历史 + 后台任务（可重试 / 可取消 / 可终止） ---- */}
+            {settingsTab === 'tasks' && (
+              <TaskPanel
+                loadRuns={getRuns}
+                loadBackgroundTasks={getBackgroundTasks}
+                doRetry={retryRun}
+                doCancelRun={cancelRun}
+                doCancelTask={cancelBackgroundTask}
+                onOpenSession={(sid) => {
+                  const s = sessions.find((x) => x.id === sid)
+                  if (!s) return
+                  setShowSettings(false)
+                  openSession(s)
+                }}
+              />
+            )}
 
             {/* ---- 通用分区 ---- */}
             {settingsTab === 'general' && (

@@ -134,6 +134,49 @@ export const insertRunInput = (runId, content, images) =>
   })
 
 /**
+ * 任务列表（任务管理面板）：按创建时间倒序，可按会话/状态过滤。
+ *
+ * 返回 `{ runs: [...], limit, stats: { active, queued, active_entries } }`。
+ * `stats` 是**全局计数**（不受 limit 与过滤影响），面板据此显示「正在跑/排队」总量。
+ * 此前 run 只有「单条」与「会话最新一条」两个读取口，被中断/取消/失败的历史任务查不到，
+ * 本函数打开的正是这块空白。
+ *
+ * @param {object} [opts] `{ sessionId, status, limit, includeSubagents }`
+ */
+export const getRuns = (opts = {}) => {
+  const q = new URLSearchParams()
+  if (opts.sessionId) q.set('session_id', opts.sessionId)
+  if (opts.status) q.set('status', opts.status)
+  if (opts.limit) q.set('limit', String(opts.limit))
+  if (opts.includeSubagents) q.set('include_subagents', 'true')
+  const s = q.toString()
+  return api(`/api/runs${s ? `?${s}` : ''}`)
+}
+
+/** 重试一个终态任务（复制原始输入新建 run）。非终态返回 409。返回 202 { run } */
+export const retryRun = (runId) =>
+  api(`/api/runs/${encodeURIComponent(runId)}/retry`, { method: 'POST', body: '{}' })
+
+/**
+ * 后台任务清单（`run_background` 启动的 shell 进程）。
+ *
+ * 返回 `{ tasks: [...], stats: { total, running }, durable: false }`。
+ * `durable: false` 是**如实声明**：任务注册表仅存内存，进程重启即丢，
+ * 空列表不等于「从未跑过任务」。
+ */
+export const getBackgroundTasks = (opts = {}) => {
+  const q = new URLSearchParams()
+  if (opts.status) q.set('status', opts.status)
+  if (opts.limit) q.set('limit', String(opts.limit))
+  const s = q.toString()
+  return api(`/api/tasks${s ? `?${s}` : ''}`)
+}
+
+/** 终止一个后台任务（整个进程树）。不存在返回 404 */
+export const cancelBackgroundTask = (taskId) =>
+  api(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { method: 'POST', body: '{}' })
+
+/**
  * 排队提交任务：当前任务完成后自动执行（FIFO）。
  * 与 startChat 的区别：会话忙时 startChat 返回 409，本接口入队等待。
  * 返回 202 { id, session_id, content, images, created_at }
