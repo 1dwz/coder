@@ -1,11 +1,35 @@
 //! `routes` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被 650 行测试淹没）。
 
     use super::*;
-    use super::runs::{InputReq, QueueReq, RunEventsQuery, terminal_event_payload};
+    use super::runs::{InputReq, QueueReq, RunEventsQuery, stream_error_payload, terminal_event_payload};
     use axum::http::HeaderMap;
     use axum::extract::FromRequestParts;
     use axum::extract::Query;
     use axum::http::Request;
+
+    /// **回归护栏（前端卡「执行中」）**：SSE 流自终止的三条错误事件必须带
+    /// `terminal:true`，否则前端 `subscribeRun` 的终态判据
+    /// （`type==='done' || type==='cancelled' || terminal===true`）不成立：
+    /// EventSource 会把「服务端正常关闭」当作可重连断线而反复重订阅，
+    /// 输入框持续显示「Agent 执行中」并保留停止按钮，直到 15 秒心跳兜底。
+    ///
+    /// 三条来源：run 不存在、查询 run 失败、重放事件失败，均由 `stream_error_payload`
+    /// 统一构造。变异验证：去掉该函数里的 `"terminal": true` → 本用例失败。
+    #[test]
+    fn 流自终止错误事件带terminal标记() {
+        let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        for msg in ["任务不存在", "查询任务失败", "读取事件失败"] {
+            let v = parse(&stream_error_payload(msg));
+            assert_eq!(v["type"], "error", "协议层仍是 error 类型: {v}");
+            assert_eq!(
+                v["terminal"], true,
+                "必须带 terminal:true，否则前端不收尾、输入框永久显示执行中: {v}"
+            );
+            assert_eq!(v["status"], "error", "需给出结构化 status 供前端区分: {v}");
+            assert_eq!(v["message"], msg, "必须透传可读原因: {v}");
+            assert_eq!(v["seq"], 0, "无真实事件行 id 时 seq 为 0: {v}");
+        }
+    }
 
     /// 回归护栏：同一天内重复「新建工作区」不得复用同一目录（旧实现按日期合并，
     /// 导致同日多个会话挤进同一个工作区）；同一秒的第二次点击必须追加序号得到独立目录。

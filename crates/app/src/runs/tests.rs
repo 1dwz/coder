@@ -90,6 +90,106 @@ async fn sink_for_session_反映真实取消信号() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **回归护栏（「循环中断无原因」的根因）**：`emit` 写事件日志失败时必须同时写入
+/// `last_error`，否则终态落库得到 `status=error` + `error=NULL` ——
+/// 用户看到的就是「任务莫名中断、什么原因都没有」。
+///
+/// 触发方式：把底层 SQLite 连接对应的表删掉，使 `append_run_event`（INSERT run_events）
+/// 必然失败，从而走到 `emit` 的 DB 故障分支。
+///
+/// 变异验证：若去掉 `set_last_error` 调用，本测试在 `last_error` 断言处失败。
+#[test]
+fn emit写库失败时记录错误原因() {
+    let (rm, sink, db, run_id, _sid, dir) = active_run("emit-fail");
+
+    // 前置：正常情况下能写入，且不产生错误原因
+    assert!(sink.emit(&ChatEvent::delta("before")), "正常路径应成功");
+    assert_eq!(sink.last_error(), None, "正常事件不写错误原因");
+
+    // 制造 DB 故障：删掉 run_events 表 → append_run_event 必失败
+    {
+        let conn = db.lock().unwrap();
+        conn.execute_batch("DROP TABLE run_events;").unwrap();
+    }
+    let ok = sink.emit(&ChatEvent::delta("after"));
+    assert!(!ok, "事件日志写入失败时 emit 必须返回 false（触发任务终止）");
+    let err = sink
+        .last_error()
+        .expect("emit 写库失败后必须记下可读原因（否则终态 runs.error 为 NULL）");
+    assert!(
+        err.contains("事件日志写入失败"),
+        "原因文案应说明是事件日志写入失败，实际: {err}"
+    );
+    assert!(
+        err.contains("任务已中止"),
+        "原因文案应说明任务已中止，实际: {err}"
+    );
+
+    rm.finish(&run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **回归护栏**：工具结果已落库时，缺口补写必须为 0（配对完整 = 不需要补占位）。
+///
+/// 这是 `persist_tool_results` 先落库语义的下游不变式：只要结果行在，
+/// `backfill_dangling_tool_results` 就应当认它已答复。
+#[test]
+fn 工具结果落库后缺口为零() {
+    let dir = std::env::temp_dir().join(format!("coder-runs-persist-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\persist").unwrap();
+
+    // 模拟 persist_tool_results 的核心写入：assistant 声明 + tool 结果落库。
+    let calls = r#"[{"id":"call_x","type":"function","function":{"name":"run_command","arguments":"{}"}}]"#;
+    db.insert_message(&s.id, crate::db::NewMessage::assistant_calls(None, calls))
+        .unwrap();
+    db.insert_message(
+        &s.id,
+        crate::db::NewMessage::tool_result("call_x", "run_command", "{}", "{\"ok\":true}"),
+    )
+    .unwrap();
+
+    // 配对完整：backfill 不应再补任何占位（缺口为 0）
+    let n = db
+        .backfill_dangling_tool_results(&s.id, "测试")
+        .expect("补写应成功");
+    assert_eq!(n, 0, "结果已落库时不得再补占位（配对完整）");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **契约护栏（DB 不配平缺口）**：`persist_tool_results` 必须**先落库、后广播**。
+///
+/// 为什么用结构断言而非运行时断言：该函数是 `agent` 私有函数，要让它走到「广播失败」
+/// 分支需要真实制造 DB 故障并装配完整 AppState 上下文（LLM 流、工具结果、sink 状态），
+/// 代价远高于收益，且极易写出「假护栏」。而这里的风险是**代码被改回旧顺序**——
+/// 那是纯粹的源码结构问题，用位置断言即可精确守护，且能被变异测试证伪。
+///
+/// 语义：`insert_message`（tool 结果落库）在函数体内的位置必须**早于**两处 `sink.emit`。
+/// 旧顺序（emit → insert）下，emit 返回 false 会让函数直接 return，tool 结果永不入库，
+/// 而 assistant 的 tool_calls 已落库 → 永久缺口。
+#[test]
+fn 工具结果先落库后广播() {
+    let src = include_str!("../agent/mod.rs");
+    let start = src
+        .find("fn persist_tool_results(")
+        .expect("persist_tool_results 必须存在");
+    let body = &src[start..];
+    let insert_at = body
+        .find("state.db.insert_message(")
+        .expect("persist_tool_results 必须落库 tool 结果");
+    let emit_at = body
+        .find("sink.emit(&ChatEvent::ToolResult")
+        .expect("persist_tool_results 必须广播 ToolResult 事件");
+    assert!(
+        insert_at < emit_at,
+        "persist_tool_results 必须先落库再广播（insert_message 在 sink.emit 之前）：\
+         否则广播失败时 tool 结果永不入库，DB 留下「有调用无结果」永久缺口。\
+         实测位置：insert={insert_at}, emit={emit_at}"
+    );
+}
+
 /// 取消信号链路：request_cancel → sink.cancelled() 同步检测为 true，
 /// 且挂起的 cancelled_changed() 会被唤醒。守护协作式取消的基础机制。
 #[tokio::test]
