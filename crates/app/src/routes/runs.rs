@@ -324,8 +324,7 @@ pub(super) async fn run_events(
     // 轮询一次 DB 永不退出，单次请求即长期占用一个后台 task（可被反复请求放大）。
     match state.db.get_run(&run_id) {
         Ok(None) => {
-            let payload =
-                serde_json::json!({"seq": 0, "type": "error", "message": "任务不存在"}).to_string();
+            let payload = stream_error_payload("任务不存在");
             let stream = tokio_stream::once(Ok::<_, Infallible>(SseEvent::default().data(payload)));
             return Sse::new(stream)
                 .keep_alive(KeepAlive::default())
@@ -334,8 +333,7 @@ pub(super) async fn run_events(
         Ok(Some(_)) => {}
         Err(e) => {
             tracing::error!(run = %run_id, "查询任务失败: {e:#}");
-            let payload = serde_json::json!({"seq": 0, "type": "error", "message": "查询任务失败"})
-                .to_string();
+            let payload = stream_error_payload("查询任务失败");
             let stream = tokio_stream::once(Ok::<_, Infallible>(SseEvent::default().data(payload)));
             return Sse::new(stream)
                 .keep_alive(KeepAlive::default())
@@ -370,11 +368,7 @@ pub(super) async fn run_events(
                 tracing::error!(run = %run_id, "重放事件失败: {e:#}");
                 // 该兜底错误事件没有真实 seq（id 传 None → 不写 SSE id 字段，保持原行为）
                 let _ = tx
-                    .send((
-                        None,
-                        serde_json::json!({"seq": 0, "type": "error", "message": "读取事件失败"})
-                            .to_string(),
-                    ))
+                    .send((None, stream_error_payload("读取事件失败")))
                     .await;
                 return;
             }
@@ -483,6 +477,28 @@ pub(super) fn terminal_event_payload(state: &SharedState, run_id: &str, seq: i64
 ///
 /// `seq` 为 0 或负数时**不写** `seq` 字段：调用方以 `(None, payload)` 发送时
 /// 本就不写 SSE 的 `id:`，避免 payload 里出现与 SSE id 不一致的 seq。
+/// 构造「流的自终止错误事件」payload（run 不存在 / 查询失败 / 重放失败三处共用）。
+///
+/// **必须带 `terminal:true`**：这三条事件发出后服务端随即结束该 SSE 流，语义上就是终态。
+/// 而前端 `subscribeRun` 的收尾判据是
+/// `type === 'done' || type === 'cancelled' || terminal === true`
+/// （见 `frontend/src/api.js`）——**单看 `type === 'error'` 不终止**。
+/// 因此若不带 `terminal`，浏览器 EventSource 会把「服务端正常关闭」当作可重连断线，
+/// 反复重订阅同一条不存在的 run，前端则持续显示「Agent 执行中」并保留停止按钮，
+/// 直到 15 秒心跳兜底才恢复。这正是契约要求的字段（见 `routes/tests.rs` 的终态契约测试）。
+///
+/// `seq` 恒为 0 且调用方不写 SSE `id` 字段（这些事件没有真实事件行 id），保持旧行为。
+pub(crate) fn stream_error_payload(message: &str) -> String {
+    serde_json::json!({
+        "seq": 0,
+        "type": "error",
+        "terminal": true,
+        "status": "error",
+        "message": message,
+    })
+    .to_string()
+}
+
 pub(crate) fn terminal_payload_json(
     status: &str,
     error: Option<&str>,

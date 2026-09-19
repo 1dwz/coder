@@ -326,9 +326,7 @@ impl RunSink {
     pub fn emit(&self, ev: &ChatEvent) -> bool {
         // 记录最近一条错误文案（供终态落库），先于序列化——即便后续写库失败也保留原因
         if let ChatEvent::Error { message } = ev {
-            if let Ok(mut g) = self.last_error.lock() {
-                *g = Some(message.clone());
-            }
+            self.set_last_error(message.clone());
         }
         let json = match serde_json::to_string(ev) {
             Ok(j) => j,
@@ -341,6 +339,17 @@ impl RunSink {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!(run = %self.run_id, "事件日志写入失败（DB 故障？）: {e:#}");
+                // **必须同时写 last_error**：`emit` 返回 false 会让 agent 立即
+                // `return None`/`return false` 终止任务，而这条路径不是 `ChatEvent::Error`
+                // ——调用方也不会再补发 error 事件。若不在此处记原因，`finalize_run`
+                // 取 `sink.last_error()` 会得到 None，最终落库 `status=error` + `error=NULL`，
+                // 用户看到的就是「任务莫名中断、没有任何原因」。
+                //
+                // 覆盖范围：所有 `emit` 失败导致的终止路径（工具轮广播、persist_tool_results、
+                // stream_round 的各类 UI 事件）都经由此函数，因此这一处即可让全部路径带上原因。
+                self.set_last_error(format!(
+                    "事件日志写入失败（数据库故障），任务已中止：{e}"
+                ));
                 return false;
             }
         };
@@ -431,6 +440,20 @@ impl RunSink {
     /// 最近一条 Error 事件文案（无则 None）。供 finalize 落进 `runs.error`。
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 写入「最近一条错误原因」（供 `finalize_run` 落进 `runs.error`）。
+    ///
+    /// 两处调用：① 收到 `ChatEvent::Error` 时如实记录模型/上游报的错；
+    /// ② `emit` 写事件日志失败（DB 故障）时补一条宿主侧原因——该路径不会产生
+    /// `ChatEvent::Error`，若不留痕则终态 `runs.error` 为 NULL（用户看到「无原因中断」）。
+    ///
+    /// 锁中毒时不 panic（与 `take_inputs` 等同口径）：原因丢失的后果远小于级联 panic。
+    fn set_last_error(&self, message: String) {
+        match self.last_error.lock() {
+            Ok(mut g) => *g = Some(message),
+            Err(_) => tracing::warn!(run = %self.run_id, "记录错误原因失败（锁中毒）"),
+        }
     }
 }
 
