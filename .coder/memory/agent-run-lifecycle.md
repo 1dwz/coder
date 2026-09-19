@@ -217,3 +217,48 @@ DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空�
 - **端到端实测（2026-09-17，隔离实例 `CODER_DATA_DIR` + `CODER_PORT`）**：
   构造真实缺口后，`GET /api/sessions/:id/messages` 与 `POST /api/chat` 两条路径
   都把缺口落盘为显式占位、参数原样保留、重复 GET 幂等。
+
+## 「循环中断、没有原因」的第二类成因（2026-09-19 修复，勿回退）
+
+除 panic（`runs.error` = 「任务执行内部错误（panic）: …」）外，还有一类**静默中止**：
+`runs.status='error'` 而 **`runs.error` 为 NULL**——用户看不到任何原因。实测线上库
+`error`/`interrupted` 计数为 0（该路径长期未被触发），但代码路径确定存在。
+
+两条成因与修法：
+
+1. **`RunSink::emit` 写事件日志失败时不留原因**（`runs/mod.rs`）。
+   `emit` 在 `append_run_event` 失败时直接 `return false` 触发任务终止，而该路径
+   **不是** `ChatEvent::Error`，因此不写 `last_error`；`finalize_run` 取
+   `sink.last_error()` 得 `None` → `finish_run(run_id, "error", None)`。
+   修法：DB 失败分支补 `set_last_error("事件日志写入失败（数据库故障），任务已中止：{e}")`。
+   **一处覆盖全部无原因路径**（工具轮广播 / `persist_tool_results` / `stream_round` 各类 UI 事件）。
+   护栏：`runs::tests::emit写库失败时记录错误原因`（删表制造真实 DB 故障；已变异证伪）。
+
+2. **`persist_tool_results` 先广播后落库**（`agent/mod.rs`）。
+   旧顺序下 `emit` 失败会立即 `return`，该轮 tool 结果**永不入库**，而 assistant 的
+   `tool_calls` 已落库 → DB 永久「有调用无结果」缺口。
+   修法：**先 `insert_message` 落库、再广播**两条事件。DB 配对始终完整，广播失败只损失
+   一次 UI 通知（订阅端可从 DB 重放补齐）。
+   护栏：`runs::tests::工具结果先落库后广播`（源码结构位置断言；已变异证伪）。
+   `insert_message` 自身失败仍只告警不中断本轮，交由 `heal_orphan_tool_calls` /
+   `backfill_dangling_tool_results` 自愈。
+
+**注意（易误判）**：`run_exec` 里取消路径的 `return None` **属正常**（终态写 `cancelled`、
+原因非必需），不要为它补 error 事件。判断某条 `return None` 是否缺陷，先看
+`finalize_run` 会走 `Some` / `cancelled` / `error` 哪一支。
+
+## SSE 流自终止错误事件必须带 `terminal:true`（2026-09-19 修复）
+
+`routes/runs.rs::run_events` 有三处**自终止**错误事件（发出后服务端随即结束该流）：
+run 不存在、查询 run 失败、重放事件失败。它们由 `stream_error_payload` 统一构造。
+
+- **必须带 `terminal:true`**：前端 `subscribeRun` 的收尾判据是
+  `type === 'done' || type === 'cancelled' || terminal === true`（`frontend/src/api.js`），
+  **单看 `type === 'error'` 不终止**。漏了 `terminal`，浏览器会把「服务端正常关闭」
+  当作可重连断线，反复重订阅同一条不存在的 run，输入框持续「Agent 执行中」并保留停止按钮，
+  直到 15 秒心跳（`REVISIT_INTERVAL_MS`）兜底才恢复。
+- 护栏：`routes::tests::流自终止错误事件带terminal标记`（已变异证伪）。
+- 排查入口（实测可复现）：
+  `GET /api/runs/<不存在的id>/events?since=0` → 应立即返回一条
+  `{"seq":0,"type":"error","terminal":true,"status":"error","message":"任务不存在"}`。
+
