@@ -2226,24 +2226,16 @@ fn persist_tool_results(
             serde_json::to_string_pretty(&result_val).unwrap_or_default(),
             &tool_name,
         );
-        if !sink.emit(&ChatEvent::ToolResult {
-            call_id: call.id.clone(),
-            tool: tool_name.clone(),
-            result: result_text.clone(),
-            elapsed_ms: elapsed[i],
-        }) {
-            return false; // DB 故障：以 error 收尾
-        }
-        if !sink.emit(&ChatEvent::BlockDone {
-            block_id: format!("run:{}:tool:{}", sink.run_id(), call.id),
-            block_type: "tool".into(),
-            status: if result_val.get("ok").and_then(|v| v.as_bool()) == Some(false) { "error".into() } else { "done".into() },
-            data: serde_json::json!({"call_id": call.id, "tool": tool_name, "result": result_text, "elapsed_ms": elapsed[i]}),
-            error: None,
-        }) {
-            return false; // DB 故障：以 error 收尾
-        }
-        // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要
+        // **先落库，后广播**（顺序不可颠倒）。
+        //
+        // 为什么：`emit` 在 DB 故障时返回 false，调用方随即 `return None` 终止任务。
+        // 旧顺序（广播 → 入库）下，广播失败时该轮 tool 结果**永远不入库**，而 assistant
+        // 的 tool_calls 已在 `run_exec` 里落库 → DB 留下永久「有调用无结果」缺口，
+        // 前端表现为工具卡停在无结论状态、重开会话只剩助手一句空声明。
+        // 反转为「先入库再广播」后：DB 配对完整，广播失败只损失一次 UI 通知
+        // （SSE 订阅端可从 DB 重放补齐），不会破坏历史。
+        //
+        // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要。
         let tool_msg_id = match state.db.insert_message(
             session_id,
             NewMessage::tool_result(
@@ -2255,8 +2247,9 @@ fn persist_tool_results(
         ) {
             Ok(m) => Some(m.id),
             Err(e) => {
-                // 入库失败：本轮消息仍继续（内存 messages 已回填），但 DB 会留下孤儿 tool 结果，
-                // 下次会话将靠 heal_orphan_tool_calls 自愈；此处告警便于排查 DB 故障。
+                // 入库失败：内存 messages 仍回填，但 DB 会缺这一行 tool 结果，
+                // 下次会话由 `heal_orphan_tool_calls` / `backfill_dangling_tool_results` 自愈；
+                // 此处告警便于排查 DB 故障。
                 tracing::error!(
                     call_id = %call.id,
                     tool = %tool_name,
@@ -2265,6 +2258,23 @@ fn persist_tool_results(
                 None
             }
         };
+        if !sink.emit(&ChatEvent::ToolResult {
+            call_id: call.id.clone(),
+            tool: tool_name.clone(),
+            result: result_text.clone(),
+            elapsed_ms: elapsed[i],
+        }) {
+            return false; // DB 故障：以 error 收尾（结果已入库，配对完整）
+        }
+        if !sink.emit(&ChatEvent::BlockDone {
+            block_id: format!("run:{}:tool:{}", sink.run_id(), call.id),
+            block_type: "tool".into(),
+            status: if result_val.get("ok").and_then(|v| v.as_bool()) == Some(false) { "error".into() } else { "done".into() },
+            data: serde_json::json!({"call_id": call.id, "tool": tool_name, "result": result_text, "elapsed_ms": elapsed[i]}),
+            error: None,
+        }) {
+            return false; // DB 故障：以 error 收尾（结果已入库，配对完整）
+        }
         messages.push(ChatMessage {
             role: "tool".into(),
             content: Some(result_text),
