@@ -393,6 +393,26 @@ impl std::fmt::Display for QueueFull {
 
 impl std::error::Error for QueueFull {}
 
+/// 单个 run 的运行中补入输入上限（见 [`Db::MAX_INPUTS_PER_RUN`]）。
+///
+/// 与 [`QueueFull`] 同构：HTTP 层靠 `err.is::<InputFull>()` 映射成 429。
+#[derive(Debug, Clone, Copy)]
+pub struct InputFull {
+    pub limit: i64,
+}
+
+impl std::fmt::Display for InputFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "该任务的待注入输入已满（上限 {} 条），请等当前轮次消费后再提交",
+            self.limit
+        )
+    }
+}
+
+impl std::error::Error for InputFull {}
+
 /// 任务 id：时间戳 + 进程内单调序号（简单唯一即可，会话 id 已含工作目录哈希）。
 pub fn make_run_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1054,6 +1074,16 @@ impl Db {
     ///
     /// 两者此前都留在表里（`mark_run_input_consumed` 只置 `consumed=1`、从不行删），
     /// 于是每个长命会话的「插入过几次输入」就永久累积几行——违反 7x24 标准的数据有界。
+    /// 终态落库失败时记 `tracing::error!`，不吞掉原因。
+    ///
+    /// 生产路径禁止 `let _ = db.finish_run(...)`：失败会让 run 停在 pending/running，
+    /// `idx_runs_one_active` 锁死该会话。本包装是唯一允许的「尽力而为」出口。
+    pub fn finish_run_or_log(&self, id: &str, status: &str, error: Option<&str>) {
+        if let Err(e) = self.finish_run(id, status, error) {
+            tracing::error!(run = %id, status, "终态落库失败: {e:#}");
+        }
+    }
+
     pub fn finish_run(&self, id: &str, status: &str, error: Option<&str>) -> anyhow::Result<()> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -1243,10 +1273,18 @@ impl Db {
     // 运行中插入的输入（run_inputs）与会话任务队列（run_queue）
     // ---------------------------------------------------------------------
 
+    /// 单个 run 的**待注入输入上限**。
+    ///
+    /// 与 [`Db::MAX_QUEUE_PER_SESSION`] 同口径：`POST /api/runs/:id/input` 是 LAN 可达的
+    /// 无鉴权端点，活跃窗口内 inbox / `run_inputs` 若无上限即可把内存和磁盘灌满。
+    /// 上限取 100：远超正常纠偏次数，又能挡住滥用。`finish_run` 会清掉该 run 的输入行。
+    pub const MAX_INPUTS_PER_RUN: i64 = 100;
+
     /// 追加一条待注入输入（运行中的任务）。返回落库后的记录。
     ///
     /// 只入队不直接插消息：agent 在轮边界从队列取出并作为 user 消息插入，
     /// 保证注入点总落在「一次 assistant 请求完成之后」，不会插进工具调用与结果之间。
+    /// 超过 [`Db::MAX_INPUTS_PER_RUN`] 时返回 [`InputFull`]。
     pub fn push_run_input(
         &self,
         run_id: &str,
@@ -1255,6 +1293,17 @@ impl Db {
     ) -> anyhow::Result<RunInput> {
         let ts = now();
         let conn = self.lock()?;
+        let pending: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM run_inputs WHERE run_id=?1",
+            [run_id],
+            |r| r.get(0),
+        )?;
+        if pending >= Self::MAX_INPUTS_PER_RUN {
+            return Err(InputFull {
+                limit: Self::MAX_INPUTS_PER_RUN,
+            }
+            .into());
+        }
         conn.execute(
             "INSERT INTO run_inputs(run_id, content, images, consumed, message_id, created_at)
              VALUES(?1,?2,?3,0,NULL,?4)",

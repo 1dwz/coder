@@ -206,6 +206,12 @@ impl RunManager {
             None => self.db.last_user_message_id(session_id)?,
         };
         let mut q = inbox.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() as i64 >= crate::db::Db::MAX_INPUTS_PER_RUN {
+            return Err(crate::db::InputFull {
+                limit: crate::db::Db::MAX_INPUTS_PER_RUN,
+            }
+            .into());
+        }
         let input = self.db.push_run_input(run_id, content, images)?;
         q.push(PendingInput {
             id: input.id,
@@ -229,10 +235,12 @@ impl RunManager {
             return true;
         }
         // 无活跃 entry：pending（未启动）直接终态化；running 但 entry 消失（异常）同样落库
-        if let Ok(Some(run)) = self.db.get_run(run_id) {
-            if run.status == "pending" || run.status == "running" {
-                let _ = self.db.finish_run(run_id, "cancelled", None);
+        match self.db.get_run(run_id) {
+            Ok(Some(run)) if run.status == "pending" || run.status == "running" => {
+                self.db.finish_run_or_log(run_id, "cancelled", None);
             }
+            Ok(_) => {}
+            Err(e) => tracing::error!(run = %run_id, "取消时查询任务失败: {e:#}"),
         }
         false
     }
@@ -301,7 +309,8 @@ impl RunManager {
         for id in ids {
             self.request_cancel(&id);
             self.finish(&id);
-            let _ = self.db.finish_run(&id, "cancelled", Some("主任务已取消"));
+            self.db
+                .finish_run_or_log(&id, "cancelled", Some("主任务已取消"));
         }
     }
 }

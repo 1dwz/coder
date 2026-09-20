@@ -97,9 +97,7 @@ pub fn spawn_run(
                     "任务执行时发生内部错误（panic），已中止：{reason}。这是宿主缺陷，请附上该任务 id 反馈"
                 )));
             }
-            if let Err(e) = state.db.finish_run(&run_id, "error", Some(&detail)) {
-                tracing::error!(run = %run_id, "panic 后终态落库失败: {e:#}");
-            }
+            state.db.finish_run_or_log(&run_id, "error", Some(&detail));
             // 释放活跃 entry：保证 idx_runs_one_active 放行、active_count 回落
             state.runs.finish(&run_id);
         }
@@ -210,7 +208,9 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
             Err(e) => {
                 tracing::error!(run = %run_id, "插入 user 消息失败: {e:#}");
                 sink.emit(&ChatEvent::error(format!("保存消息失败: {e}")));
-                let _ = state.db.finish_run(&run_id, "error", Some("保存消息失败"));
+                state
+                    .db
+                    .finish_run_or_log(&run_id, "error", Some("保存消息失败"));
                 state.runs.finish(&run_id);
                 return None;
             }
@@ -396,9 +396,9 @@ async fn finalize_run(
             }
         }
     };
-    if let Err(e) = state.db.finish_run(run_id, status, error.as_deref()) {
-        tracing::error!(run = %run_id, "任务终态落库失败: {e:#}");
-    }
+    state
+        .db
+        .finish_run_or_log(run_id, status, error.as_deref());
     tracing::info!(run = %run_id, status, "任务结束");
     // **释放本 run 的活跃 entry 必须先于队列推进**：`promote_queued_run` 的第一道守卫是
     // 「本会话已有活跃 run 则让位」（`active_run_for_session` 读的是**内存 entry**），

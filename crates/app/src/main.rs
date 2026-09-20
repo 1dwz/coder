@@ -633,7 +633,7 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
                             "任务执行时发生内部错误（panic），已中止：{reason}"
                         )));
                     }
-                    let _ = state.db.finish_run(&run_id, "error", Some(&detail));
+                    state.db.finish_run_or_log(&run_id, "error", Some(&detail));
                     state.runs.finish(&run_id);
                     return Err(anyhow::anyhow!("任务执行 panic: {reason}"));
                 }
@@ -688,7 +688,7 @@ fn make_subagent_runner() -> subagent::SubagentRunner {
                             "子代理任务执行时发生内部错误（panic），已中止：{reason}"
                         )));
                     }
-                    let _ = state.db.finish_run(&run_id, "error", Some(&detail));
+                    state.db.finish_run_or_log(&run_id, "error", Some(&detail));
                     state.runs.finish(&run_id);
                     None
                 }
