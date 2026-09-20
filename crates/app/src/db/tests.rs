@@ -456,6 +456,82 @@ use super::*;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 会话仍有活跃任务时，未返回的 tool 是进行中，不是中断。
+    ///
+    /// 反例（2026-09-21 实测）：进程一直活着，`spawn_subagent` 跑了十几分钟尚未返回，
+    /// `GET /messages` 把进行中的调用写成「进程重启/看门狗重启」。随后真结果入库变成
+    /// 同一 call_id 两行，自愈留下假失败、丢掉真结果——用户看到的就是「任务中断了」。
+    #[test]
+    fn 活跃会话不把进行中的工具调用写成中断() {
+        let dir = std::env::temp_dir().join("coder-test-backfill-active");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\backfill-active").unwrap();
+        let run = db.create_run(&s.id, "进行中", None, None).unwrap();
+        db.update_run_status(&run.id, "running").unwrap();
+        assert!(
+            db.session_has_active_run(&s.id).unwrap(),
+            "running 必须算活跃"
+        );
+
+        let calls_json = r#"[{"id":"call_live","type":"function","function":{"name":"spawn_subagent","arguments":"{}"}}]"#;
+        db.insert_message(&s.id, NewMessage::assistant_calls(Some("派发"), calls_json))
+            .unwrap();
+
+        // 生产路径：活跃时跳过 backfill（本测试钉住闸门本身 + 跳过的效果）
+        if !db.session_has_active_run(&s.id).unwrap() {
+            db.backfill_dangling_tool_results(&s.id, "上次任务中断（进程重启/看门狗重启）")
+                .unwrap();
+        }
+        let hist = db.load_history(&s.id).unwrap();
+        assert!(
+            hist.iter().all(|m| m.role != "tool"),
+            "活跃会话不得给进行中的调用写中断占位: {hist:?}"
+        );
+
+        // 终态后才允许补
+        db.finish_run(&run.id, "error", Some("真的中断了")).unwrap();
+        assert!(!db.session_has_active_run(&s.id).unwrap());
+        let n = db
+            .backfill_dangling_tool_results(&s.id, "上次任务中断（进程重启/看门狗重启）")
+            .unwrap();
+        assert_eq!(n, 1, "终态后才补占位");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 覆盖已有 tool 结果：把误标的中断占位换成恢复出的真实正文。
+    #[test]
+    fn 覆盖误标的中断占位为真实结果() {
+        let dir = std::env::temp_dir().join("coder-test-update-tool-result");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\upd-tool").unwrap();
+        db.insert_message(
+            &s.id,
+            NewMessage::tool_result(
+                "call_x",
+                "spawn_subagent",
+                "{}",
+                r#"{"ok":false,"error":"工具结果缺失：上次任务中断"}"#,
+            ),
+        )
+        .unwrap();
+        assert!(db
+            .update_tool_result_text(&s.id, "call_x", r#"{"ok":true,"results":[]}"#)
+            .unwrap());
+        let hist = db.load_history(&s.id).unwrap();
+        assert_eq!(
+            hist[0].tool_result.as_deref(),
+            Some(r#"{"ok":true,"results":[]}"#)
+        );
+        assert!(
+            !db.update_tool_result_text(&s.id, "no-such", "{}").unwrap(),
+            "找不到对应行不得插入"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 中断缺口落盘：assistant 声明了工具调用但没有对应结果时，补写占位 tool 行。
     ///
     /// 覆盖 2026-09-16 引入的 `backfill_dangling_tool_results`：

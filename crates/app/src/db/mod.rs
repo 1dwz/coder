@@ -752,6 +752,36 @@ impl Db {
         })
     }
 
+    /// 会话是否仍有活跃任务（pending/running）。
+    ///
+    /// 给「中断缺口落盘」当闸门：会话还在跑时，未返回的 tool 结果是进行中，
+    /// 不是中断。若在 `GET /messages` 时把它们写成「进程重启中断」，用户会看到
+    /// 假失败，而真实结果稍后入库会变成同一 call_id 两行——自愈会留下假失败、丢掉真结果。
+    pub fn session_has_active_run(&self, session_id: &str) -> anyhow::Result<bool> {
+        let n: i64 = self.lock()?.query_row(
+            "SELECT COUNT(*) FROM runs WHERE session_id=?1 AND status IN ('pending','running')",
+            [session_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// 覆盖已有 tool 结果正文（用于把误标的中断占位换成恢复出的真实子代理结果）。
+    /// 找不到对应行时返回 `false`，不插入。
+    pub fn update_tool_result_text(
+        &self,
+        session_id: &str,
+        call_id: &str,
+        result: &str,
+    ) -> anyhow::Result<bool> {
+        let n = self.lock()?.execute(
+            "UPDATE messages SET tool_result=?3
+             WHERE session_id=?1 AND tool_call_id=?2 AND role='tool' AND superseded_by IS NULL",
+            rusqlite::params![session_id, call_id, result],
+        )?;
+        Ok(n > 0)
+    }
+
     /// 会话最新一条任务（无论终态；无则 None）。
     pub fn latest_run(&self, session_id: &str) -> anyhow::Result<Option<Run>> {
         self.lock().and_then(|conn| {
@@ -927,6 +957,9 @@ impl Db {
     }
 
     /// 为「声明了工具调用但没有对应结果」的 assistant 消息补写显式占位 tool 结果。
+    ///
+    /// **调用方必须先确认会话没有活跃 run**（见 [`Db::session_has_active_run`]）。
+    /// 会话还在跑时，未返回的 tool 是进行中，不是中断；误补会写成假失败。
     ///
     /// **为什么必须在写入侧做**：工具循环里 assistant(tool_calls) 先入库、tool 结果后入库
     /// （见 `agent.rs` 的 `insert_message` 调用点）。进程在两者之间被杀（本项目自迭代构建

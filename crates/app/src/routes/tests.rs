@@ -182,6 +182,41 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 回归护栏：会话仍在跑时，`GET /messages` 不得把进行中的工具调用写成中断占位。
+    ///
+    /// 实测（2026-09-21）：进程一直活着，`spawn_subagent` 尚未返回，刷新会话却看到
+    /// 「工具结果缺失：上次任务中断（进程重启/看门狗重启）」——那是 list_messages 无条件
+    /// backfill 的产物，不是真重启。
+    #[tokio::test]
+    async fn 活跃会话拉历史不把进行中工具写成中断() {
+        let (state, dir) = crate::test_support::state("list-msg-active");
+        let db = state.db.clone();
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+        let run = db.create_run(&sid, "进行中", None, None).unwrap();
+        db.update_run_status(&run.id, "running").unwrap();
+        let calls = r#"[{"id":"call_live","type":"function","function":{"name":"spawn_subagent","arguments":"{}"}}]"#;
+        db.insert_message(&sid, crate::db::NewMessage::assistant_calls(Some("派发"), calls))
+            .unwrap();
+
+        let resp = list_messages(
+            State(state.clone()),
+            AxumPath(sid.clone()),
+            AxumQuery(MessagesQuery {
+                include_superseded: true,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let hist = db.load_history(&sid).unwrap();
+        assert!(
+            hist.iter().all(|m| m.role != "tool"),
+            "活跃会话拉历史不得写中断占位: {:?}",
+            hist.iter().map(|m| &m.role).collect::<Vec<_>>()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归护栏：include_superseded 接受 0/1/true/false（文档承诺 0/1，旧实现只认
     /// true/false 会 400）；缺省为 true。
     #[tokio::test]

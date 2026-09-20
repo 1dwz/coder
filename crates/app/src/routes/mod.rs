@@ -317,11 +317,25 @@ async fn list_messages(
     // 中断缺口落盘：用户重开会话查看历史时，把「assistant 声明了工具调用但无结果」的缺口
     // 补写成显式占位 tool 结果（幂等）。否则用户看到的是「助手说了要做但什么都没发生」，
     // 无法判断是被中断；且缺口只能靠每次重放时重新推断（隐性状态）。
-    if let Err(e) = state
-        .db
-        .backfill_dangling_tool_results(&id, "上次任务中断（进程重启/看门狗重启）")
-    {
-        tracing::warn!(session = %id, "list_messages 触发中断缺口落盘失败: {e:#}");
+    //
+    // **会话仍有活跃任务时绝对不能补**：未返回的 tool 是进行中，不是中断。
+    // 实测（2026-09-21）：进程一直活着，`spawn_subagent` 跑了 11 分钟尚未返回，
+    // GET /messages 把三条进行中的调用写成「进程重启/看门狗重启」，随后真结果入库
+    // 变成同一 call_id 两行，自愈留下假失败、丢掉真结果——用户看到的就是「任务中断了」。
+    let active = match state.db.session_has_active_run(&id) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(session = %id, "查询活跃任务失败，跳过中断缺口落盘: {e:#}");
+            true
+        }
+    };
+    if !active {
+        if let Err(e) = state
+            .db
+            .backfill_dangling_tool_results(&id, "上次任务中断（进程重启/看门狗重启）")
+        {
+            tracing::warn!(session = %id, "list_messages 触发中断缺口落盘失败: {e:#}");
+        }
     }
     match state
         .db
