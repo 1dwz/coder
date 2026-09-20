@@ -138,6 +138,42 @@ async fn 快照插件total为真实配置条目数() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// MCP 连接失败必须使健康判定降级——与插件失败同一语义，外部 watchdog 据此重启/告警。
+/// idle/lazy 未连不算 failed：只写配置、尚未 connect 时不得误判。
+#[tokio::test]
+async fn mcp失败时快照降级() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let dir = crate::test_support::fresh_temp_dir("coder-health-mcp-degraded");
+    std::fs::write(
+        dir.join("mcp.json"),
+        r#"{ "mcpServers": { "bad": { "url": "http://127.0.0.1:1" } } }"#,
+    )
+    .unwrap();
+    let state = crate::test_support::state_with_dir(&dir);
+    assert!(state.db.health_probe().is_ok());
+    crate::db::clear_integrity_status_for_test();
+
+    let before = snapshot(&state).await;
+    assert_eq!(before["status"], "ok", "连接前不应降级: {before}");
+    assert_eq!(before["mcp"]["total"], 1);
+    assert_eq!(before["mcp"]["failed"], 0);
+
+    state.mcp.connect_eager().await;
+    let after = snapshot(&state).await;
+    assert_eq!(
+        after["status"], "degraded",
+        "MCP 失败必须降级（路由据此返回 503）: {after}"
+    );
+    assert!(
+        after["mcp"]["failed"].as_u64().unwrap() >= 1,
+        "failed 为真实读数: {after}"
+    );
+    assert_eq!(after["mcp"]["total"], 1);
+    assert_eq!(after["db"]["ok"], true, "降级只因 MCP 失败");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 插件连接失败必须使健康判定降级——外部 watchdog 据此重启/告警。
 /// 同时验证 `plugins.failed` 与 `total` 为真实读数。
 #[tokio::test]

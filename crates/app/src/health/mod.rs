@@ -68,8 +68,8 @@ fn rss_bytes() -> Option<u64> {
 
 /// 健康自省快照（JSON）。`/api/health` 直接返回。
 ///
-/// `status` 为总判定：`ok` = HTTP、DB 探针、完整性校验与外部工具（插件）均正常；
-/// `degraded` = HTTP 活着但 DB 探针失败、完整性校验未通过，**或插件存在连接失败**
+/// `status` 为总判定：`ok` = HTTP、DB 探针、完整性校验与外部工具（MCP / 插件）均正常；
+/// `degraded` = HTTP 活着但 DB 探针失败、完整性校验未通过，**或 MCP / 插件存在连接失败**
 /// （前者对外服务大多会 500，后者数据已不可信/工具集残缺，外部 watchdog 都应据此重启或告警）。
 ///
 /// 完整性读数是**缓存值**（见 [`crate::db::Db::integrity_status`]）：刚启动、或校验尚未
@@ -92,9 +92,9 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     let (mcp_total, mcp_connected, mcp_idle, mcp_failed) = state.mcp.health_stats().await;
     let (plugins_total, plugins_connected, plugins_idle, plugins_failed) =
         state.plugins.health_stats().await;
-    // 插件失败即降级：插件「配置了但连不上」是永久性能力缺失（工具集残缺），
-    // 且不会自行恢复，必须让 watchdog 可见（对齐 MCP 的语义）。
-    let degraded = !db_ok || integrity == Some(false) || plugins_failed > 0;
+    // MCP / 插件失败即降级：「配置了但连不上」是能力缺失（工具集残缺），
+    // 且不会自行恢复，必须让 watchdog 可见。idle/lazy 未连不算 failed。
+    let degraded = !db_ok || integrity == Some(false) || plugins_failed > 0 || mcp_failed > 0;
     json!({
         "status": if degraded { "degraded" } else { "ok" },
         "uptime_secs": uptime_secs(),
@@ -125,16 +125,16 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             // 供 UI/审计查看全量），因此 `superseded` 随压缩次数单增。
             // 判读：`superseded / total` 持续上升且 `bytes` 单增 = 压缩在累积死重。
             // 不参与 status 判定：这是**容量趋势**信号，不是当前故障。
-            "total": msgs.total,
-            "superseded": msgs.superseded,
-            "bytes": msgs.bytes,
+            "total": msgs.as_ref().map(|m| m.total),
+            "superseded": msgs.as_ref().map(|m| m.superseded),
+            "bytes": msgs.as_ref().map(|m| m.bytes),
         },
         "runs": {
             // 内存活跃 entry 数：长期运行下持续上涨即 entry 未释放
             "active_entries": state.runs.active_count(),
             // 待执行队列深度（全局）：队列堆积（如 promote 卡住）的唯一全局信号，
             // 供外部 watchdog 观测，不必逐会话翻。
-            "queued_total": state.db.queued_total().unwrap_or(0),
+            "queued_total": state.db.queued_total().ok(),
         },
         "tasks": {
             // 后台任务注册表规模（有界，见 TaskManager::retain_recent）

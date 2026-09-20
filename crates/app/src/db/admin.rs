@@ -52,18 +52,17 @@ impl Db {
     }
 
     /// 当前活跃（pending/running）任务数。健康自省用。
-    pub fn active_run_count(&self) -> i64 {
-        self.lock()
+    ///
+    /// 查询失败返回 `None`（序列化为 `null`）：「读不到」≠「0 条」，不得把故障伪装成健康值。
+    pub fn active_run_count(&self) -> Option<i64> {
+        self.lock().ok().and_then(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM runs WHERE status IN ('pending','running')",
+                [],
+                |r| r.get(0),
+            )
             .ok()
-            .and_then(|c| {
-                c.query_row(
-                    "SELECT COUNT(*) FROM runs WHERE status IN ('pending','running')",
-                    [],
-                    |r| r.get(0),
-                )
-                .ok()
-            })
-            .unwrap_or(0)
+        })
     }
 
     /// `messages` 表的**行数与体积读数**，供健康自省暴露「会话历史的逻辑增长」。
@@ -78,27 +77,24 @@ impl Db {
     /// 本读数把这件事变成可观测信号（对齐 7x24 标准的「资源占用必须可观测」），
     /// 判读方法：`superseded` 占比持续上升且 `bytes` 单增，即为「压缩在累积死重」。
     /// `bytes` 只统计正文与工具结果两列（历史的主体），不含图片 base64。
-    pub fn message_stats(&self) -> MessageStats {
-        self.lock()
-            .ok()
-            .and_then(|c| {
-                c.query_row(
-                    "SELECT COUNT(*),
+    pub fn message_stats(&self) -> Option<MessageStats> {
+        self.lock().ok().and_then(|c| {
+            c.query_row(
+                "SELECT COUNT(*),
                             COALESCE(SUM(CASE WHEN superseded_by IS NOT NULL THEN 1 ELSE 0 END), 0),
                             COALESCE(SUM(LENGTH(COALESCE(content,'')) + LENGTH(COALESCE(tool_result,''))), 0)
                      FROM messages",
-                    [],
-                    |r| {
-                        Ok(MessageStats {
-                            total: r.get(0)?,
-                            superseded: r.get(1)?,
-                            bytes: r.get(2)?,
-                        })
-                    },
-                )
-                .ok()
-            })
-            .unwrap_or_default()
+                [],
+                |r| {
+                    Ok(MessageStats {
+                        total: r.get(0)?,
+                        superseded: r.get(1)?,
+                        bytes: r.get(2)?,
+                    })
+                },
+            )
+            .ok()
+        })
     }
 
     /// 轻量健康探针：执行一次最小读查询，验证连接可用。
