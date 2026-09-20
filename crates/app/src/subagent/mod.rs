@@ -341,7 +341,7 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn db_insert_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
+pub(crate) fn db_insert_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
     db.lock()?.execute(
         "INSERT INTO subagent_runs(id, parent_session_id, parent_run_id, parent_tool_call_id, task_index, name, task, status, result, error, session_id, attempts, created_at, updated_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
@@ -1243,11 +1243,7 @@ async fn list_runs_handler(
 ) -> Response {
     match db_list_runs(&state.db, q.parent_session_id.as_deref()) {
         Ok(runs) => Json(runs).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => crate::routes::server_err(e),
     }
 }
 
@@ -1262,11 +1258,7 @@ async fn get_run_handler(
             Json(serde_json::json!({"error": format!("子代理运行记录不存在: {id}")})),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"error": e.to_string()})),
-        )
-            .into_response(),
+        Err(e) => crate::routes::server_err(e),
     }
 }
 

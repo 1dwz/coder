@@ -262,6 +262,7 @@ fn run_status_serde_roundtrip() {
         RunStatus::Running,
         RunStatus::Done,
         RunStatus::Failed,
+        RunStatus::Cancelled,
     ] {
         let json = serde_json::to_string(&st).unwrap();
         // serde rename_all = "snake_case" → 小写形式

@@ -1073,7 +1073,13 @@ async fn execute_tool_round(
                                     }
                                     crate::subagent::SubagentEvent::Done { run_id, name, status, summary } => {
                                         let legacy = ChatEvent::SubagentDone { run_id: run_id.clone(), name: name.clone(), status: status.clone(), summary: summary.clone() };
-                                        let block_status = if status == "done" { "done" } else { "error" };
+                                        // cancelled 不是 error：主任务停止时子代理随父取消，
+                                        // 前端卡片应显示「已取消」而不是假失败。
+                                        let block_status = match status.as_str() {
+                                            "done" => "done",
+                                            "cancelled" => "cancelled",
+                                            _ => "error",
+                                        };
                                         if !sink2.emit(&ChatEvent::BlockDone {
                                             block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
                                             block_type: "subagent".into(), status: block_status.into(),
@@ -1624,52 +1630,87 @@ fn parse_summary_message(m: &crate::db::Message) -> Option<ChatMessage> {
 
 fn recover_subagent_results(
     state: &AppState,
-    _session_id: &str,
+    session_id: &str,
     parent_run_id: &str,
     messages: &mut Vec<ChatMessage>,
     ids: &mut Vec<Option<i64>>,
 ) {
-    let Some(assistant) = messages.iter().enumerate().find_map(|(i, m)| {
-        (m.role == "assistant"
-            && m.tool_calls.as_ref().is_some_and(|calls| {
-                calls.iter().any(|c| {
-                    resolve_builtin_tool(&c.function.name) == Some(crate::subagent::TOOL_NAME)
-                })
-            }))
-        .then_some(i)
-    }) else {
-        return;
-    };
-    let Some(calls) = messages[assistant].tool_calls.clone() else {
-        return;
-    };
-    for call in calls {
-        if resolve_builtin_tool(&call.function.name) != Some(crate::subagent::TOOL_NAME) {
+    let mut i = 0usize;
+    while i < messages.len() {
+        if messages[i].role != "assistant" {
+            i += 1;
             continue;
         }
-        let Ok(Some(result)) =
-            crate::subagent::recover_tool_result(&state.db, parent_run_id, &call.id)
-        else {
+        let Some(calls) = messages[i].tool_calls.clone() else {
+            i += 1;
             continue;
         };
-        if messages
-            .iter()
-            .any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(call.id.as_str()))
-        {
+        let sub_calls: Vec<_> = calls
+            .into_iter()
+            .filter(|c| {
+                resolve_builtin_tool(&c.function.name) == Some(crate::subagent::TOOL_NAME)
+            })
+            .collect();
+        if sub_calls.is_empty() {
+            i += 1;
             continue;
         }
-        let text = serde_json::to_string_pretty(&result).unwrap_or_default();
-        messages.insert(
-            assistant + 1,
-            ChatMessage {
-                role: "tool".into(),
-                content: Some(text),
-                tool_calls: None,
-                tool_call_id: Some(call.id),
-                images: Vec::new(),
-            },
-        );
-        ids.insert(assistant + 1, None);
+
+        // 插入点：本条 assistant 之后、其连续 tool 结果之后。
+        // 旧实现固定 `assistant + 1`：同一 assistant 多条子任务会倒序，
+        // 且只处理历史里第一条 spawn_subagent，后续轮次全部漏恢复。
+        let mut insert_at = i + 1;
+        while insert_at < messages.len() && messages[insert_at].role == "tool" {
+            insert_at += 1;
+        }
+
+        for call in sub_calls {
+            let Ok(Some(result)) =
+                crate::subagent::recover_tool_result(&state.db, parent_run_id, &call.id)
+            else {
+                continue;
+            };
+            let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+
+            if let Some(pos) = messages.iter().position(|m| {
+                m.role == "tool" && m.tool_call_id.as_deref() == Some(call.id.as_str())
+            }) {
+                // 已有结果：若是误标的中断占位，换成恢复出的真实结果。
+                // 否则跳过（真结果已在，不要覆盖）。
+                let is_placeholder = messages[pos]
+                    .content
+                    .as_deref()
+                    .is_some_and(|s| s.contains("工具结果缺失"));
+                if is_placeholder {
+                    messages[pos].content = Some(text.clone());
+                    if let Err(e) =
+                        state
+                            .db
+                            .update_tool_result_text(session_id, &call.id, &text)
+                    {
+                        tracing::warn!(
+                            call_id = %call.id,
+                            "回写恢复的子代理结果失败: {e:#}"
+                        );
+                    }
+                }
+                continue;
+            }
+
+            messages.insert(
+                insert_at,
+                ChatMessage {
+                    role: "tool".into(),
+                    content: Some(text),
+                    tool_calls: None,
+                    tool_call_id: Some(call.id),
+                    images: Vec::new(),
+                },
+            );
+            ids.insert(insert_at, None);
+            insert_at += 1;
+        }
+        i = insert_at;
     }
 }
 

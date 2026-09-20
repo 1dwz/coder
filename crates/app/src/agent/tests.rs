@@ -372,6 +372,153 @@
         }
     }
 
+    /// 恢复子代理结果必须扫**全部**含 spawn_subagent 的 assistant，且插入顺序与声明一致。
+    ///
+    /// 反例（旧实现）：`find_map` 只拿第一条，后续轮次漏恢复；固定 `assistant + 1`
+    /// 会把多条子任务倒序塞进去。
+    #[test]
+    fn 恢复子代理结果覆盖全部轮次且按声明顺序() {
+        let (state, dir) = test_state("recover-sa");
+        crate::subagent::ensure_schema(&state.db).unwrap();
+        let parent = state
+            .db
+            .create_session(dir.to_string_lossy().as_ref())
+            .unwrap();
+        let parent_run = "run-recover-sa";
+
+        let mk_done = |id: &str, idx: usize, name: &str, result: &str| crate::subagent::SubagentRun {
+            id: id.into(),
+            parent_session_id: parent.id.clone(),
+            parent_run_id: Some(parent_run.into()),
+            parent_tool_call_id: Some(format!("call-{name}")),
+            task_index: Some(idx),
+            name: name.into(),
+            task: "t".into(),
+            status: crate::subagent::RunStatus::Done,
+            result: Some(result.into()),
+            error: None,
+            session_id: None,
+            attempts: 1,
+            retry_history: Vec::new(),
+            created_at: "2020-01-01".into(),
+            updated_at: "2020-01-01".into(),
+        };
+        crate::subagent::db_insert_run(&state.db, &mk_done("sa-a", 0, "a", "结果甲")).unwrap();
+        crate::subagent::db_insert_run(&state.db, &mk_done("sa-b", 0, "b", "结果乙")).unwrap();
+        crate::subagent::db_insert_run(&state.db, &mk_done("sa-c", 0, "c", "结果丙")).unwrap();
+
+        let mut messages = vec![
+            user_msg("第一轮"),
+            asst(None, vec![("call-a", "spawn_subagent")]),
+            user_msg("第二轮"),
+            asst(
+                None,
+                vec![("call-b", "spawn_subagent"), ("call-c", "spawn_subagent")],
+            ),
+        ];
+        let mut ids: Vec<Option<i64>> = vec![None; messages.len()];
+        recover_subagent_results(&state, &parent.id, parent_run, &mut messages, &mut ids);
+
+        let tools: Vec<_> = messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.tool_call_id.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            tools,
+            vec!["call-a", "call-b", "call-c"],
+            "必须恢复全部三轮且按声明顺序，不得只恢复第一条或倒序: {tools:?}"
+        );
+        assert_eq!(messages.len(), ids.len());
+        assert_paired(&messages);
+        assert!(
+            messages
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some("call-a"))
+                .unwrap()
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("结果甲")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 误标的中断占位必须被真实子代理结果覆盖（内存 + 落库）。
+    #[test]
+    fn 恢复子代理结果覆盖误标的中断占位() {
+        let (state, dir) = test_state("recover-placeholder");
+        crate::subagent::ensure_schema(&state.db).unwrap();
+        let parent = state
+            .db
+            .create_session(dir.to_string_lossy().as_ref())
+            .unwrap();
+        let parent_run = "run-ph";
+        crate::subagent::db_insert_run(
+            &state.db,
+            &crate::subagent::SubagentRun {
+                id: "sa-ph".into(),
+                parent_session_id: parent.id.clone(),
+                parent_run_id: Some(parent_run.into()),
+                parent_tool_call_id: Some("call-ph".into()),
+                task_index: Some(0),
+                name: "ph".into(),
+                task: "t".into(),
+                status: crate::subagent::RunStatus::Done,
+                result: Some("真实结论".into()),
+                error: None,
+                session_id: None,
+                attempts: 1,
+                retry_history: Vec::new(),
+                created_at: "2020-01-01".into(),
+                updated_at: "2020-01-01".into(),
+            },
+        )
+        .unwrap();
+
+        let placeholder = r#"{"ok":false,"error":"工具结果缺失：上次任务中断（进程重启/看门狗重启）；调用 call-ph（spawn_subagent）未返回结果。"}"#;
+        state
+            .db
+            .insert_message(
+                &parent.id,
+                crate::db::NewMessage::tool_result("call-ph", "spawn_subagent", "{}", placeholder),
+            )
+            .unwrap();
+
+        let mut messages = vec![
+            asst(None, vec![("call-ph", "spawn_subagent")]),
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(placeholder.into()),
+                tool_calls: None,
+                tool_call_id: Some("call-ph".into()),
+                images: Vec::new(),
+            },
+        ];
+        let mut ids: Vec<Option<i64>> = vec![None, None];
+        recover_subagent_results(&state, &parent.id, parent_run, &mut messages, &mut ids);
+
+        assert_eq!(messages.len(), 2, "已有占位时不得再插一行");
+        let text = messages[1].content.as_deref().unwrap();
+        assert!(text.contains("真实结论"), "内存应换成真实结果: {text}");
+        assert!(!text.contains("工具结果缺失"), "不得保留假失败");
+        let hist = state.db.load_history(&parent.id).unwrap();
+        let stored = hist
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("call-ph"))
+            .unwrap()
+            .tool_result
+            .as_deref()
+            .unwrap_or("");
+        assert!(
+            stored.contains("真实结论"),
+            "DB 也必须覆盖占位: {stored}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 校验：每条 tool 消息都有前置声明；每个 assistant 的 tool_calls 都不缺结果（有占位也算）。
     fn assert_paired(messages: &[ChatMessage]) {
         let mut declared: std::collections::HashSet<String> = std::collections::HashSet::new();
