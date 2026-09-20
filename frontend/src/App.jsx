@@ -1452,7 +1452,7 @@ export default function App() {
       lastEventAtRef.current = Date.now()
       setMessages((prev) => {
         const optimistic = prev.findIndex(
-          (m) => m.role === 'user' && m.inserted && m.content === ev.content,
+          (m) => m.role === 'user' && (m.inserted || m.pending) && m.content === ev.content,
         )
         if (optimistic >= 0) {
           const copy = [...prev]

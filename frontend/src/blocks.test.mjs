@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseExternalToolName, blockResult } from './blocks.js'
+import { parseExternalToolName, blockResult, mergePendingInputs } from './blocks.js'
 
 test('parseExternalToolName：MCP 全名拆成来源与工具', () => {
   const r = parseExternalToolName('mcp__browser__browser_status')
@@ -56,6 +56,26 @@ test('blockResult：对象形态必须序列化（subagent 进度块走这条）
   const out = blockResult({ ok: true, output: 'x' }, 'done')
   assert.equal(typeof out, 'string')
   assert.equal(JSON.parse(out).output, 'x')
+})
+
+test('mergePendingInputs：标记待生效输入且不重复已有消息', () => {
+  const existing = [{ id: 1, role: 'user', content: '已有' }]
+  const pending = [
+    { id: -2, role: 'user', content: '待生效' },
+    { id: 1, role: 'user', content: '重复' },
+  ]
+  const result = mergePendingInputs(existing, pending)
+  assert.equal(result.length, 2)
+  assert.equal(result[1].id, -2)
+  assert.equal(result[1].pending, true)
+  assert.equal(result[1].content, '待生效')
+  assert.equal(existing[0].pending, undefined)
+})
+
+test('mergePendingInputs：空输入保持原数组引用', () => {
+  const existing = [{ id: 1 }]
+  assert.equal(mergePendingInputs(existing, []), existing)
+  assert.equal(mergePendingInputs(existing, undefined), existing)
 })
 
 test('blockResult：结果缺失时按状态区分 undefined 与空串', () => {

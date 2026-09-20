@@ -40,7 +40,11 @@ if (-not $SkipFrontend) {
         Pop-Location
     }
 } else {
-    Write-Host "==> [1/3] 跳过前端构建 (-SkipFrontend)" -ForegroundColor DarkGray
+    $EmbeddedIndex = Join-Path $Root 'frontend\dist\index.html'
+    if (-not (Test-Path $EmbeddedIndex)) {
+        Write-Error "-SkipFrontend 需要已有前端产物: $EmbeddedIndex（请先运行一次不带 -SkipFrontend 的构建）"
+    }
+    Write-Host "==> [1/3] 跳过前端构建 (-SkipFrontend)，使用现有产物" -ForegroundColor DarkGray
 }
 
 # ---------- 2. 后端 release 构建 ----------

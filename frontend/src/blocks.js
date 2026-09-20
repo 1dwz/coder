@@ -45,5 +45,10 @@ export function blockResult(result, status) {
 export function mergePendingInputs(messages, pendingInputs) {
   const base = Array.isArray(messages) ? messages : []
   const pend = Array.isArray(pendingInputs) ? pendingInputs : []
-  return pend.length ? [...base, ...pend] : base
+  if (!pend.length) return base
+  const existing = new Set(base.map((m) => m.id))
+  const pending = pend
+    .filter((m) => m && !existing.has(m.id))
+    .map((m) => ({ ...m, pending: true }))
+  return pending.length ? [...base, ...pending] : base
 }

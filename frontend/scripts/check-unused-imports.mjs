@@ -22,7 +22,7 @@ function stripNoise(src) {
 }
 
 const files = fs.readdirSync(dir)
-  .filter((f) => /\.(js|jsx)$/.test(f) && !/\.test\.js$/.test(f))
+  .filter((f) => /\.(js|jsx|mjs)$/.test(f) && !/\.test\.(js|jsx|mjs)$/.test(f))
 let problems = 0
 
 for (const f of files) {

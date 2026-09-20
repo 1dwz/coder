@@ -76,7 +76,7 @@ export default function TaskPanel({
     setNotice('')
     try {
       const r = await doRetry(id)
-      setNotice(r?.run?.id ? `已重试，新任务 ${r.run.id}` : '已重试')
+      setNotice(r?.id ? `已重试，新任务 ${r.id}` : '已重试')
       await refresh()
     } catch (e) {
       setErr(`重试失败：${e.message}`)

@@ -33,7 +33,7 @@ export const getSessions = () => api('/api/sessions')
 ///
 /// `pendingInputs` 是「已提交但 agent 还没走到轮边界、因而尚未落成 messages 行」的补入输入。
 /// 不带回来的话，用户在这段窗口里 F5 就会看到刚敲的纠偏内容凭空消失（真实缺陷）。
-/// 调用方**必须**把它们渲染成待生效气泡（见 `App.jsx::withPendingInputs`）。
+/// 调用方**必须**把它们渲染成待生效气泡（见 `App.jsx::historyWithPending`）。
 export const getMessages = async (id, options = {}) => {
   const params = new URLSearchParams()
   params.set('include_superseded', options.includeSuperseded ? 'true' : 'false')
@@ -160,7 +160,7 @@ export const getRuns = (opts = {}) => {
   return api(`/api/runs${s ? `?${s}` : ''}`)
 }
 
-/** 重试一个终态任务（复制原始输入新建 run）。非终态返回 409。返回 202 { run } */
+/** 重试一个终态任务（复制原始输入新建 run）。非终态返回 409。返回 202 Run */
 export const retryRun = (runId) =>
   api(`/api/runs/${encodeURIComponent(runId)}/retry`, { method: 'POST', body: '{}' })
 
