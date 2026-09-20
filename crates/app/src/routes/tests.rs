@@ -559,6 +559,83 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 回归：运行中补入输入超上限必须 429（与队列满同口径），不得落到 500。
+    #[tokio::test]
+    async fn 补入输入超上限返回429() {
+        let (state, dir) = crate::test_support::state("input-full-429");
+        let db = state.db.clone();
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+        let run = db.create_run(&sid, "任务", None, None).unwrap();
+        let _sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+        for i in 0..crate::db::Db::MAX_INPUTS_PER_RUN {
+            db.push_run_input(&run.id, &format!("纠偏{i}"), None).unwrap();
+        }
+        let resp = runs::input_to_run(
+            State(state.clone()),
+            AxumPath(run.id.clone()),
+            Json(InputReq {
+                content: "溢出".into(),
+                images: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            db.list_run_inputs(&run.id).unwrap().len() as i64,
+            crate::db::Db::MAX_INPUTS_PER_RUN,
+            "被拒的条目不得入库"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：会话查询 **DB 故障** 必须 500，不得被 `.ok().flatten()` 塌成 404。
+    /// 否则运维会把「库坏了」当成「会话不存在」，外部 watchdog 也看不到。
+    #[tokio::test]
+    async fn 会话查询失败返回500而非404() {
+        let (state, dir) = crate::test_support::state("session-err-500");
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch("DROP TABLE sessions;").unwrap();
+        }
+        let resp = chat(
+            State(state.clone()),
+            Json(ChatReq {
+                session_id: "nope".into(),
+                content: "hi".into(),
+                images: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "DB 故障不得伪装成会话不存在"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归：任务查询 **DB 故障** 必须 500，不得塌成「不存在 → 200 + terminal」。
+    /// `/api/runs/:id/status` 对缺失 run 返回 200 是前端契约；但对查询失败必须 5xx。
+    #[tokio::test]
+    async fn 任务查询失败返回500而非终态200() {
+        let (state, dir) = crate::test_support::state("run-err-500");
+        {
+            let conn = state.db.lock().unwrap();
+            conn.execute_batch("DROP TABLE runs;").unwrap();
+        }
+        let resp = runs::run_status(
+            State(state.clone()),
+            AxumPath("no-such-run".to_string()),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "DB 故障不得伪装成任务不存在的终态 200"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 回归：`.coder/tmp` 的 paste 回收**不能只依赖现存会话的 cwd**。
     ///
     /// 缺陷（2026-09-15 实测）：周期维护的 cwd 来源是 `list_sessions_with_runs`，

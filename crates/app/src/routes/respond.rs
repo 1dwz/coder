@@ -42,7 +42,8 @@ pub(super) fn resolve_query_cwd(state: &SharedState, q: &RulesQuery) -> Result<S
     if !q.session_id.trim().is_empty() {
         return match state.db.get_session(q.session_id.trim()) {
             Ok(Some(s)) => Ok(s.cwd),
-            _ => Err(Box::new(session_not_found())),
+            Ok(None) => Err(Box::new(session_not_found())),
+            Err(e) => Err(Box::new(server_err(e))),
         };
     }
     Err(Box::new(bad_request("需要 cwd 或 session_id 参数")))

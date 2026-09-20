@@ -15,11 +15,14 @@ const KEY: &str = "session_models";
 
 /// 读取全部会话→模型的映射；解析失败/缺省时返回空表。
 pub fn load(db: &Db) -> BTreeMap<String, String> {
-    db.get_setting(KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
-        .unwrap_or_default()
+    match db.get_setting(KEY) {
+        Ok(Some(raw)) => serde_json::from_str(&raw).unwrap_or_default(),
+        Ok(None) => BTreeMap::new(),
+        Err(e) => {
+            tracing::warn!("读取会话级模型映射失败: {e:#}");
+            BTreeMap::new()
+        }
+    }
 }
 
 fn save(db: &Db, map: &BTreeMap<String, String>) -> anyhow::Result<()> {

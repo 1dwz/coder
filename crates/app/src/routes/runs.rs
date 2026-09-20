@@ -54,14 +54,10 @@ pub(super) async fn input_to_run(
     };
     // 会话 id 必须来自 run 本身（run 的归属会话，而非调用方声称的会话）；
     // 锚点由运行层按 session 定位（None → 本会话最后一条真实用户消息）。
-    let Some(session_id) = state
-        .db
-        .get_run(&run_id)
-        .ok()
-        .flatten()
-        .map(|r| r.session_id)
-    else {
-        return error_response(StatusCode::NOT_FOUND, "任务不存在");
+    let session_id = match state.db.get_run(&run_id) {
+        Ok(Some(r)) => r.session_id,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "任务不存在"),
+        Err(e) => return server_err(e),
     };
     let run = state.runs.request_input(
         &run_id,
@@ -77,6 +73,11 @@ pub(super) async fn input_to_run(
             Json(serde_json::json!({
                 "error": "任务当前不在运行，无法插入消息；请改用普通消息提交"
             })),
+        )
+            .into_response(),
+        Err(e) if e.is::<crate::db::InputFull>() => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
         Err(e) => server_err(e),
@@ -103,8 +104,10 @@ pub(super) async fn queue_run(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if state.db.get_session(&id).ok().flatten().is_none() {
-        return session_not_found();
+    match state.db.get_session(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return session_not_found(),
+        Err(e) => return server_err(e),
     }
     match state
         .db
@@ -204,7 +207,7 @@ pub(super) async fn list_runs(
         // 全局指标（不受过滤与 limit 影响），供面板概览与「有没有卡住的」判断。
         "stats": {
             "active": state.db.active_run_count(),
-            "queued": state.db.queued_total().unwrap_or(0),
+            "queued": state.db.queued_total().ok(),
             "active_entries": state.runs.active_count(),
         },
     }))
@@ -224,8 +227,10 @@ pub(super) async fn retry_run(
     State(state): State<SharedState>,
     AxumPath(run_id): AxumPath<String>,
 ) -> Response {
-    let Some(old) = state.db.get_run(&run_id).ok().flatten() else {
-        return error_response(StatusCode::NOT_FOUND, "任务不存在");
+    let old = match state.db.get_run(&run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "任务不存在"),
+        Err(e) => return server_err(e),
     };
     if !matches!(old.status.as_str(), "done" | "error" | "cancelled" | "interrupted") {
         return error_response(
@@ -272,9 +277,8 @@ pub(super) async fn run_status(
     State(state): State<SharedState>,
     AxumPath(run_id): AxumPath<String>,
 ) -> Response {
-    let status = state.db.get_run(&run_id).ok().flatten();
-    match status {
-        Some(run) => {
+    match state.db.get_run(&run_id) {
+        Ok(Some(run)) => {
             let seq = state.db.run_event_max_seq(&run_id).unwrap_or(0);
             // 终态判据与 SSE 侧 is_terminal 一致，避免两处漂移
             let terminal = matches!(
@@ -292,7 +296,7 @@ pub(super) async fn run_status(
             }))
             .into_response()
         }
-        None => Json(serde_json::json!({
+        Ok(None) => Json(serde_json::json!({
             "id": run_id,
             "status": "error",
             "phase": null,
@@ -301,6 +305,7 @@ pub(super) async fn run_status(
             "error": "任务不存在",
         }))
         .into_response(),
+        Err(e) => server_err(e),
     }
 }
 

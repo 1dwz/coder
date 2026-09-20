@@ -41,8 +41,10 @@ pub(super) async fn list_files(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<FilesQuery>,
 ) -> Response {
-    let Some(session) = state.db.get_session(&q.session_id).ok().flatten() else {
-        return session_not_found();
+    let session = match state.db.get_session(&q.session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return session_not_found(),
+        Err(e) => return server_err(e),
     };
     let needle = q.q.to_lowercase();
     let mut files = Vec::new();
@@ -244,8 +246,10 @@ pub(super) fn purge_paste_in(dir: &std::path::Path, cutoff: std::time::SystemTim
 /// 返回相对工作目录的路径与字节数。前端据此在输入框上方显示「文本附件」而非塞满输入框。
 /// 文件名含纳秒时间戳，避免同一次会话内多次粘贴互相覆盖。
 pub(super) async fn save_paste(State(state): State<SharedState>, Json(req): Json<PasteReq>) -> Response {
-    let Some(session) = state.db.get_session(&req.session_id).ok().flatten() else {
-        return session_not_found();
+    let session = match state.db.get_session(&req.session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return session_not_found(),
+        Err(e) => return server_err(e),
     };
     if req.content.is_empty() {
         return bad_request("content 不能为空");

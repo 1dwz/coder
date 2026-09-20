@@ -27,7 +27,13 @@ pub struct ModelCfg {
 }
 
 fn get(db: &Db, key: &str) -> String {
-    db.get_setting(key).ok().flatten().unwrap_or_default()
+    match db.get_setting(key) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => {
+            tracing::warn!(key, "读取设置失败: {e:#}");
+            String::new()
+        }
+    }
 }
 
 /// 读取全部模型配置；缺失时从旧版单模型字段合成。

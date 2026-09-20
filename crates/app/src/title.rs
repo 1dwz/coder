@@ -110,7 +110,14 @@ pub async fn generate_for_session(
     session_id: &str,
     user_content: &str,
 ) -> Option<String> {
-    let session = state.db.get_session(session_id).ok().flatten()?;
+    let session = match state.db.get_session(session_id) {
+        Ok(Some(s)) => s,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "读取会话失败，跳过标题生成: {e:#}");
+            return None;
+        }
+    };
     if !is_default_title(&session.title, &session.cwd) {
         return None; // 已被手动/子代理改过，不覆盖
     }

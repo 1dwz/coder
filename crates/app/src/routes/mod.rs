@@ -131,7 +131,10 @@ async fn list_sessions(
     // 会话级模型选择集合：DTO 里带上 `model`（未指定为 undefined）→ 前端按会话显示/恢复。
     // 置顶是**工作区级**的（见 GET /api/pins），不再随会话 DTO 下发。
     let session_models = crate::session_models::load(&state.db);
-    let queued_counts = state.db.queued_counts().unwrap_or_default();
+    let queued_counts = match state.db.queued_counts() {
+        Ok(m) => m,
+        Err(e) => return server_err(e),
+    };
     match state.db.list_sessions_with_runs(!q.include_subagents) {
         Ok(rows) => {
             let dtos: Vec<serde_json::Value> = rows
@@ -172,8 +175,10 @@ async fn set_session_model(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<SessionModelReq>,
 ) -> Response {
-    if state.db.get_session(&id).ok().flatten().is_none() {
-        return session_not_found();
+    match state.db.get_session(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return session_not_found(),
+        Err(e) => return server_err(e),
     }
     let model = req.model.trim();
     if !model.is_empty() {
@@ -499,9 +504,11 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let Some(_session) = state.db.get_session(&req.session_id).ok().flatten() else {
-        return session_not_found();
-    };
+    match state.db.get_session(&req.session_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return session_not_found(),
+        Err(e) => return server_err(e),
+    }
     let run = match state.runs.create_with_mode(
         &req.session_id,
         &req.content,
@@ -538,22 +545,29 @@ struct SettingsDto {
 }
 
 async fn get_settings(State(state): State<SharedState>) -> Response {
-    let get = |k: &str| state.db.get_setting(k).ok().flatten().unwrap_or_default();
-    let lan_enabled = get("lan_enabled") == "1";
+    let get = |k: &str| -> Result<String, anyhow::Error> {
+        Ok(state.db.get_setting(k)?.unwrap_or_default())
+    };
+    let lan_enabled = match get("lan_enabled") {
+        Ok(v) => v == "1",
+        Err(e) => return server_err(e),
+    };
     let lan_urls = if lan_enabled { lan_urls() } else { Vec::new() };
+    let skills_dir = match state.db.get_setting("skills_dir") {
+        Ok(Some(v)) => v,
+        Ok(None) => crate::skills::resolve_dir(&state.db)
+            .to_string_lossy()
+            .into_owned(),
+        Err(e) => return server_err(e),
+    };
+    let llm_active = match get("llm_active") {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
+    };
     Json(SettingsDto {
-        skills_dir: state
-            .db
-            .get_setting("skills_dir")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| {
-                crate::skills::resolve_dir(&state.db)
-                    .to_string_lossy()
-                    .into_owned()
-            }),
+        skills_dir,
         llm_models: crate::settings::load_models(&state.db),
-        llm_active: get("llm_active"),
+        llm_active,
         lan_enabled,
         lan_urls,
     })
