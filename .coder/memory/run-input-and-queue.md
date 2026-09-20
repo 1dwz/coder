@@ -60,6 +60,11 @@ tool 结果之间，破坏配对，上游以 400「tool calls and tool results d
   `{"error": "该会话的待执行队列已满（上限 100 条）…"}`。**不要**按错误字符串匹配来分支——
   用 `e.is::<crate::db::QueueFull>()`（字符串匹配会因改文案而悄悄退回 500）。
   计数与 INSERT 在同一持锁区间内完成，并发入队不会双双越界。
+- 运行中补入输入有上限 `Db::MAX_INPUTS_PER_RUN = 100`（**按 run**）。`push_run_input` /
+  `RunManager::request_input`（inbox 先拦）超限返回 `db::InputFull`，`input_to_run` 映射 **429**。
+  判据同 `QueueFull`：`e.is::<crate::db::InputFull>()`。计数含该 run 全部 `run_inputs` 行
+  （含已消费未终态的），终态由 `finish_run` 清掉。护栏：`db::tests::补入输入有上限_*`、
+  `runs::tests::补入输入inbox有上限`、`routes::tests::补入输入超上限返回429`。
 - 会话**空闲**时入队即出队（`promote_queued_now`），所以连续入队看不到队列堆积；
   要观察「稳定在上限」必须让会话保持忙。
 - `promote_queued_run` 必须是**同步**函数：它与 `run_dispatch` 互相调用，任何一方是 async 都会让

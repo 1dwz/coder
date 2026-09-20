@@ -60,8 +60,9 @@
 - 指标：`status`、`uptime_secs`、`rss_bytes`、`db{ok,main_bytes,wal_bytes,shm_bytes,total_bytes,active_runs}`、`runs.active_entries`、`tasks{total,running}`、`autopilot{terminal_tasks}`。
 - 进程起始时刻用 `health::mark_start()` 在 `bootstrap` 记录（幂等），使 uptime 从服务启动算起而非首次探测算起。
 - **DB 探针失败必须返回 503**（`status: "degraded"`），不得返回 200：否则外部 watchdog 无法区分
-  「健康」与「活着但不可用」。降级条件共三类：DB 探针失败、完整性校验 `Some(false)`、
-  有插件连接失败（见 `health/mod.rs` 的 `degraded` 判据）。
+  「健康」与「活着但不可用」。降级条件：DB 探针失败、完整性校验 `Some(false)`、
+  插件 `failed > 0`、**MCP `failed > 0`**（idle/lazy 未连不算 failed）。
+  护栏：`health::tests::mcp失败时快照降级`。
 - Windows 下 RSS 经 `GetProcessMemoryInfo`（`windows-sys` 的 `Win32_System_ProcessStatus` + `Win32_System_Threading` 两个 feature）；非 Windows 返回 0。
 
 ### autopilot 终态任务与结果文件的有界性
@@ -102,6 +103,9 @@
 - **回收的是副本，不是消息**：`messages` 里那条 `kind='input'` 的 user 消息不受影响
   （回归测试断言 `load_history` 仍能看到正文）。
 - 回归测试：`终态回收运行中补入的输入副本`（含「活跃窗口内未回填条目仍可重取」的假阳性护栏）。
+- **活跃窗口也必须有上限**：`Db::MAX_INPUTS_PER_RUN = 100`。`POST /api/runs/:id/input` 是
+  LAN 可达无鉴权端点，inbox / `run_inputs` 若无上限即可在终态前把内存和磁盘灌满。
+  超限返回 `InputFull` → HTTP 429。inbox 与 DB 两侧都拦（先 inbox 再 INSERT）。
 
 ### `subagent_runs` 与子代理子会话的有界性（2026-09-16 已处理）
 
