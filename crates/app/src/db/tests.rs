@@ -47,6 +47,48 @@ use super::*;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 运行中补入输入必须有上限：灌满后返回 [`InputFull`]，且被拒条目不得入库。
+    ///
+    /// 与 [`QueueFull`] 同口径：`POST /api/runs/:id/input` 是 LAN 可达无鉴权端点，
+    /// 无上限即可在活跃窗口内把 `run_inputs` 与 inbox 灌满（违反 7x24 磁盘/内存有界）。
+    #[test]
+    fn 补入输入有上限_满则拒绝_未满正常() {
+        let dir = std::env::temp_dir().join("coder-test-input-cap-db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\input-cap").unwrap();
+        let run = db.create_run(&s.id, "t", None, None).unwrap();
+
+        for i in 0..Db::MAX_INPUTS_PER_RUN {
+            db.push_run_input(&run.id, &format!("纠偏{i}"), None)
+                .unwrap_or_else(|e| panic!("上限内的第 {i} 条不应被拒: {e}"));
+        }
+        assert_eq!(
+            db.list_run_inputs(&run.id).unwrap().len() as i64,
+            Db::MAX_INPUTS_PER_RUN
+        );
+
+        let err = db
+            .push_run_input(&run.id, "溢出", None)
+            .expect_err("超出上限必须被拒绝");
+        assert!(
+            err.is::<InputFull>(),
+            "错误类型应为 InputFull，实际: {err:?}"
+        );
+        assert_eq!(
+            db.list_run_inputs(&run.id).unwrap().len() as i64,
+            Db::MAX_INPUTS_PER_RUN,
+            "被拒的条目不得入库"
+        );
+
+        let s2 = db.create_session(r"D:\tmp\input-cap2").unwrap();
+        let run2 = db.create_run(&s2.id, "t2", None, None).unwrap();
+        db.push_run_input(&run2.id, "别的任务", None)
+            .expect("另一 run 不应受本 run 上限影响");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `PRAGMA auto_vacuum` 的取值：0=NONE、1=FULL、2=INCREMENTAL。
     /// 仅测试断言使用（生产代码不再依赖该读数，见 `reclaim_free_pages` 的说明）。
     const AUTO_VACUUM_INCREMENTAL: i64 = 2;

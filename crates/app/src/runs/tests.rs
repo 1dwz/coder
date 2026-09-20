@@ -286,6 +286,36 @@ fn 补入输入落库与内存队列一致() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 运行中补入输入的内存 inbox 必须与 DB 同口径有上限。
+///
+/// inbox 是 agent 轮边界的热路径；只限 DB 会让 inbox 先被灌满再被 DB 拒绝，
+/// 内存侧仍无界。超限必须返回 [`crate::db::InputFull`] 且不入库。
+#[test]
+fn 补入输入inbox有上限() {
+    let (rm, _sink, db, run_id, sid, dir) = active_run("input-cap");
+
+    for i in 0..crate::db::Db::MAX_INPUTS_PER_RUN {
+        rm.request_input(&run_id, &sid, &format!("纠偏{i}"), None, None)
+            .unwrap_or_else(|e| panic!("上限内的第 {i} 条不应被拒: {e}"))
+            .expect("活跃 entry 应受理");
+    }
+    let err = rm
+        .request_input(&run_id, &sid, "溢出", None, None)
+        .expect_err("超出上限必须被拒绝");
+    assert!(
+        err.is::<crate::db::InputFull>(),
+        "错误类型应为 InputFull，实际: {err:?}"
+    );
+    assert_eq!(
+        db.list_run_inputs(&run_id).unwrap().len() as i64,
+        crate::db::Db::MAX_INPUTS_PER_RUN,
+        "被拒的条目不得入库"
+    );
+
+    rm.finish(&run_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 重启恢复语义：已标记消费但未回填 message_id 的输入，`take_pending_run_inputs` 会再次取出
 /// （崩溃窗口不丢输入）；已回填的则不再取出（不重复注入）。
 #[test]
