@@ -1061,7 +1061,43 @@ impl Db {
             "UPDATE runs SET status=?2, error=?3, updated_at=?4, finished_at=?4 WHERE id=?1",
             rusqlite::params![id, status, error, now()],
         )?;
-        // 回收运行中补入输入的落库副本（终态后无消费者，见函数文档）
+        // 终态前把尚未关联真实消息的输入补写为 user 消息，再删除副本。
+        // 这一步必须和终态更新、run_inputs 清理处于同一事务：否则进程在两者之间退出
+        // 会让用户已经提交的输入既不在消息历史里，也不再有活跃消费者可以恢复。
+        {
+            let pending: Vec<(i64, String, Option<String>)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, content, images FROM run_inputs
+                     WHERE run_id=?1 AND message_id IS NULL ORDER BY id",
+                )?;
+                let rows = stmt.query_map([id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+                rows.collect::<Result<_, _>>()?
+            };
+            let session_id: String = tx.query_row(
+                "SELECT session_id FROM runs WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            let ts = now();
+            for (input_id, content, images) in pending {
+                tx.execute(
+                    "INSERT INTO messages(session_id, role, content, images, kind, created_at)
+                     VALUES(?1, 'user', ?2, ?3, ?4, ?5)",
+                    rusqlite::params![session_id, content, images, INPUT_MESSAGE_KIND, ts],
+                )?;
+                let message_id = tx.last_insert_rowid();
+                tx.execute(
+                    "UPDATE run_inputs SET consumed=1, message_id=?2 WHERE id=?1",
+                    rusqlite::params![input_id, message_id],
+                )?;
+            }
+        }
         tx.execute("DELETE FROM run_inputs WHERE run_id=?1", [id])?;
         // 终态清理：删掉**重型流式事件**（delta / block_delta / tool_result / block_done …），
         // 但**保留一条紧凑的 outcome 事件**。
@@ -1294,7 +1330,8 @@ impl Db {
     /// 某 run 的全部输入（按入队顺序）。**仅测试使用**：生产路径按会话查询
     /// （[`Db::list_pending_run_inputs_for_session`]，历史重建要的是「某会话下尚未落成消息的输入」）。
     #[cfg(test)]
-    pub fn list_run_inputs(&self, run_id: &str) -> anyhow::Result<Vec<RunInput>> {        self.lock().and_then(|conn| {
+    pub fn list_run_inputs(&self, run_id: &str) -> anyhow::Result<Vec<RunInput>> {
+        self.lock().and_then(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, run_id, content, images, consumed, message_id, created_at
                  FROM run_inputs WHERE run_id=?1 ORDER BY id",

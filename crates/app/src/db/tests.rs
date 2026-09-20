@@ -1621,9 +1621,9 @@ use super::*;
         let s = db.create_session(r"D:\tmp\fin-inputs").unwrap();
         let run = db.create_run(&s.id, "t", None, None).unwrap();
 
-        // 一条已注入（回填 message_id）+ 一条未注入（仅消费标记）
+        // 一条已注入（回填 message_id）+ 一条尚未落成消息的输入
         let a = db.push_run_input(&run.id, "已注入", None).unwrap();
-        let b = db.push_run_input(&run.id, "未注入", None).unwrap();
+        let b = db.push_run_input(&run.id, "未注入", Some("[{\"mime\":\"image/png\",\"data\":\"abc\"}]" )).unwrap();
         let m = db
             .insert_message(&s.id, NewMessage::user("已注入"))
             .unwrap();
@@ -1641,13 +1641,18 @@ use super::*;
             "终态后 run_inputs 必须被清空（无消费者）"
         );
         // 已注入的正文仍在 messages 里（回收的是副本，不是消息本身）
+        let history = db.load_history(&s.id).unwrap();
         assert!(
-            db.load_history(&s.id).unwrap().iter().any(|x| x
-                .content
-                .as_deref()
-                == Some("已注入")),
+            history.iter().any(|x| x.content.as_deref() == Some("已注入")),
             "回收副本不得影响已落库的 user 消息"
         );
+        let finalized = history
+            .iter()
+            .find(|x| x.content.as_deref() == Some("未注入"))
+            .expect("未落成消息的输入也必须在终态前转为历史消息");
+        assert_eq!(finalized.role, "user");
+        assert_eq!(finalized.kind.as_deref(), Some(INPUT_MESSAGE_KIND));
+        assert_eq!(finalized.images.as_deref(), b.images.as_deref());
         // 幂等：重复终态化不报错
         db.finish_run(&run.id, "done", None).unwrap();
         assert!(b.id > 0);
