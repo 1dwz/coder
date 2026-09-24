@@ -33,6 +33,7 @@ import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
+import { summarizeChanges } from './runChanges.js'
 import { WsRow, SessionRow, ToolsModalBody } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
 
@@ -83,10 +84,13 @@ export default function App() {
   // 发送期间用户可能立刻把开关拨回默认，标记却必须跟到该回合结束。
   const [planMode, setPlanMode] = useState(false)
   const [activePlan, setActivePlan] = useState(false)
-  // 上一条已结束任务的文件改动（快照）：{ runId, count, untouched }。
+  // 上一条已结束任务的文件改动（快照）：{ runId, files[], mirrored, unmirrored }。
   // 只在终态后拉一次，且**失败时静默清空**——撤销入口没取到数据就不出现，
   // 绝不能出现一个不知道会做什么的按钮。
   const [undoInfo, setUndoInfo] = useState(null)
+  // 文件清单默认收起：改动多时一长串路径会把输入区顶出视野，但**必须在**，
+  // 点撤销前得能看到到底会波及哪几个文件。
+  const [undoOpen, setUndoOpen] = useState(false)
   // 撤销结果的一行说明（逐文件汇总），留在会话里直到下一次任务开始。
   const [undoNote, setUndoNote] = useState('')
   // Typed UI Block：实时运行期间的统一渲染投影；历史 messages 仍作为 LLM/兼容事实源。
@@ -1224,6 +1228,7 @@ export default function App() {
     setActivePlan(false)   // 切会话：只读标记属于「这一条在跑的回合」，不跟随到新会话
     setUndoInfo(null)      // 撤销入口同理：它绑定的是上一个 run，跨会话留着等于挂错目标
     setUndoNote('')
+    setUndoOpen(false)
     setBusy(false)
     setQueue([])   // 切会话先清空队列面板，随后按目标会话拉取
     refreshQueue()
@@ -1569,6 +1574,7 @@ export default function App() {
       const endedRunId = activeRunRef.current
       activeRunRef.current = null
       setUndoInfo(null)
+      setUndoOpen(false)   // 新的 run：清单回到收起状态
       if (endedRunId) {
         getRunChanges(endedRunId)
           .then((r) => {
@@ -1576,11 +1582,10 @@ export default function App() {
             // 入口错挂到当前会话上（那是会真的改文件的按钮，不能挂错）。
             if (sessionEpochRef.current !== epoch || activeRunRef.current) return
             if (!r?.undoable) return
-            const rows = r.changes || []
-            const mirrored = rows.filter(
-              (c) => c.kind === 'overwrite' || c.kind === 'create',
-            ).length
-            setUndoInfo({ runId: endedRunId, count: mirrored, untouched: rows.length - mirrored })
+            const sum = summarizeChanges(r.changes)
+            // 后端与本地判据必须一致才显示（不一致说明数据形状超出预期，宁可少给入口）。
+            if (!sum.undoable) return
+            setUndoInfo({ runId: endedRunId, ...sum })
           })
           .catch(() => { /* 没有快照信息就不显示入口 */ })
       }
@@ -1662,6 +1667,7 @@ export default function App() {
     setActivePlan(planMode)
     setUndoInfo(null)
     setUndoNote('')
+    setUndoOpen(false)
     resetTypewriter()
     setMessages((m) => [...m,
       { id: turnId, role: 'user', content: contentWithRefs, images: JSON.stringify(pendingImages.map(({ mime, data }) => ({ mime, data }))) },
@@ -1730,10 +1736,11 @@ export default function App() {
   // 这句话必须写在确认框里，而不是等用户发现。
   async function handleUndoChanges() {
     if (!undoInfo) return
-    const { runId, count, untouched } = undoInfo
-    const extra = untouched ? `；另有 ${untouched} 处当初未镜像（超限或失败），撤销对它们无效` : ''
+    const { runId, mirrored, unmirrored, files } = undoInfo
+    const extra = unmirrored ? `；另有 ${unmirrored} 处当初未镜像（超限或失败），撤销对它们无效` : ''
+    const listed = files.slice(0, 8).map((f) => f.name).join('、') + (files.length > 8 ? '…' : '')
     if (!window.confirm(
-      `撤销本次任务对 ${count} 个文件的改动？\n`
+      `撤销本次任务对 ${mirrored} 个文件的改动？（${listed}）\n`
       + `文件会回到任务开始前的样子${extra}。\n`
       + '注意：任务结束后你手工改过的内容也会被覆盖，且这一步无法再撤销。',
     )) return
@@ -2204,21 +2211,42 @@ export default function App() {
                 并且只属于刚刚那一条 run（切会话 / 开新回合即清空）。 */}
             {undoInfo && !busy && (
               <div className="undo-bar">
-                <span className="ub-text">
-                  本次任务改动了 {undoInfo.count} 个文件
-                  {undoInfo.untouched ? `（另有 ${undoInfo.untouched} 处未镜像）` : ''}
-                </span>
-                <button type="button" className="ub-btn" onClick={handleUndoChanges}>
-                  ↩ 撤销改动
-                </button>
-                <button
-                  type="button"
-                  className="ub-dismiss"
-                  title="留着改动，关闭这条提示"
-                  onClick={() => setUndoInfo(null)}
-                >
-                  ✕
-                </button>
+                <div className="ub-row">
+                  <span className="ub-text">
+                    本次任务改动了 {undoInfo.mirrored} 个文件
+                    {undoInfo.unmirrored ? `（另有 ${undoInfo.unmirrored} 处未镜像，撤销不回来）` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="ub-toggle"
+                    onClick={() => setUndoOpen((v) => !v)}
+                  >
+                    {undoOpen ? '收起' : '查看文件'}
+                  </button>
+                  <button type="button" className="ub-btn" onClick={handleUndoChanges}>
+                    ↩ 撤销改动
+                  </button>
+                  <button
+                    type="button"
+                    className="ub-dismiss"
+                    title="留着改动，关闭这条提示"
+                    onClick={() => setUndoInfo(null)}
+                  >
+                    ✕
+                  </button>
+                </div>
+                {/* 点撤销=覆盖磁盘，所以清单必须在**按下之前**就能看到，而不是事后解释。 */}
+                {undoOpen && (
+                  <ul className="ub-files">
+                    {undoInfo.files.map((f) => (
+                      <li key={f.path} className={f.recoverable ? '' : 'skip'} title={f.path}>
+                        <span className="uf-name">{f.name || f.path}</span>
+                        {!!f.dir && <span className="uf-dir">{f.dir}</span>}
+                        <span className="uf-kind">{f.label}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
             {undoNote && !busy && (
