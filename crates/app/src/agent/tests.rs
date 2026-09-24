@@ -724,6 +724,57 @@
         assert_eq!(resolve_builtin_tool("mcp_reconnect"), Some("mcp_reconnect"));
         assert_eq!(resolve_builtin_tool("mcp-reconnect"), Some("mcp_reconnect"));
         assert_eq!(resolve_builtin_tool("MCP_RECONNECT"), Some("mcp_reconnect"));
+        assert_eq!(resolve_builtin_tool("finish_task"), Some("finish_task"));
+        assert_eq!(resolve_builtin_tool("finish-task"), Some("finish_task"));
+        assert_eq!(resolve_builtin_tool("FINISH_TASK"), Some("finish_task"));
+    }
+
+    /// finish_task 的 summary 从本轮最后一个成功 tool 结果取出。
+    #[test]
+    fn 抽出finish摘要_取本轮最后一个成功结果() {
+        let mut msgs = vec![
+            asst(None, vec![("c1", "finish_task")]),
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(r#"{"ok":true,"finished":true,"summary":"第一版"}"#.into()),
+                tool_calls: None,
+                tool_call_id: Some("c1".into()),
+                images: Vec::new(),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(r#"{"ok":true,"finished":true,"summary":"终稿"}"#.into()),
+                tool_calls: None,
+                tool_call_id: Some("c2".into()),
+                images: Vec::new(),
+            },
+        ];
+        assert_eq!(last_finish_summary(&msgs).as_deref(), Some("终稿"));
+        // 失败结果不算，回落到更早的成功结果
+        msgs[2].content = Some(r#"{"ok":false,"error":"x"}"#.into());
+        assert_eq!(last_finish_summary(&msgs).as_deref(), Some("第一版"));
+        // 本轮两个结果都失败 → 无摘要（调用方回落到正文）
+        msgs[1].content = Some(r#"{"ok":false,"error":"y"}"#.into());
+        assert_eq!(last_finish_summary(&msgs), None);
+        // 空 summary 仍返回 Some("")，调用方回落到本轮正文
+        msgs[2].content = Some(r#"{"ok":true,"finished":true,"summary":""}"#.into());
+        assert_eq!(last_finish_summary(&msgs).as_deref(), Some(""));
+        // persist_tool_results 会 pretty-print，解析必须吃得下带换行的 JSON
+        msgs[2].content = Some(
+            "{\n  \"ok\": true,\n  \"finished\": true,\n  \"summary\": \"美化后\"\n}".into(),
+        );
+        assert_eq!(last_finish_summary(&msgs).as_deref(), Some("美化后"));
+        // finished:true 但 ok:false 不算成功结束（参数校验失败不得收尾）
+        msgs[1].content = Some(r#"{"ok":true,"finished":true,"summary":"第一版"}"#.into());
+        msgs[2].content = Some(r#"{"ok":false,"finished":true,"summary":"不该用"}"#.into());
+        assert_eq!(last_finish_summary(&msgs).as_deref(), Some("第一版"));
+    }
+
+    #[test]
+    fn 追问文案要求finish_task() {
+        assert!(FINISH_NUDGE_HINT.contains("finish_task"));
+        assert!(EMPTY_ROUND_HINT.contains("finish_task"));
+        assert!(TRUNCATION_HINT.contains("finish_task"));
     }
 
     #[test]
@@ -1257,6 +1308,307 @@
         assert_eq!(tool_positions, vec![2, 3], "工具结果位置不应被插入消息挤动");
 
         state.runs.finish(&run.id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------
+    // 端到端：假 LLM 服务驱动真实 `run_chat`，验证「任务何时结束」
+    // ------------------------------------------------------------------
+    //
+    // 为什么需要这套装配：`finish_task` 改的是 `run_exec` 主循环的**终止条件**，
+    // 单元级断言（`last_finish_summary`）只证明「结果解析对了」，证明不了
+    // 「模型只吐正文时任务不会被伪装成 done」。而此前唯一跑通 `run_chat` 的用例
+    // 走的是未配置 LLM 的 mock 分支，根本不进循环。
+
+    /// 一条正文应答（`finish_reason=stop`，无工具调用）。
+    fn sse_text(text: &str) -> String {
+        sse_body(&[serde_json::json!({
+            "choices": [{"delta": {"content": text}, "finish_reason": "stop"}]
+        })])
+    }
+
+    /// 一条「调用 finish_task 并给出 summary」的应答（`body` = 同一轮流出的正文）。
+    fn sse_finish_task(body: Option<&str>, summary: &str) -> String {
+        sse_body(&[serde_json::json!({
+            "choices": [{
+                "delta": {"content": body, "tool_calls": [{
+                    "index": 0,
+                    "id": "call_finish",
+                    "type": "function",
+                    "function": {
+                        "name": "finish_task",
+                        "arguments": serde_json::json!({"summary": summary}).to_string()
+                    }
+                }]},
+                "finish_reason": "tool_calls"
+            }]
+        })])
+    }
+
+    fn sse_body(chunks: &[serde_json::Value]) -> String {
+        let mut out = String::new();
+        for c in chunks {
+            out.push_str("data: ");
+            out.push_str(&c.to_string());
+            out.push_str("\n\n");
+        }
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    #[derive(Clone)]
+    struct StubShared {
+        script: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    use axum::response::IntoResponse as _;
+
+    async fn stub_reply(
+        axum::extract::State(st): axum::extract::State<StubShared>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        st.requests.lock().unwrap().push(body);
+        let sse = st
+            .script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| sse_text("脚本已耗尽，不该再有请求"));
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            sse,
+        )
+            .into_response()
+    }
+
+    /// 假 LLM 服务：按脚本依次返回 SSE 应答，并记录收到的每个请求体。
+    struct StubLlm {
+        shared: StubShared,
+        addr: std::net::SocketAddr,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl StubLlm {
+        fn requests(&self) -> Vec<serde_json::Value> {
+            self.shared.requests.lock().unwrap().clone()
+        }
+
+        /// 第 `n` 次请求（0 起）里指定 role 的全部正文，拼接成一个字符串。
+        fn contents_of(&self, n: usize, role: &str) -> String {
+            let reqs = self.requests();
+            let Some(msgs) = reqs[n].get("messages").and_then(|v| v.as_array()) else {
+                return String::new();
+            };
+            msgs.iter()
+                .filter(|m| m.get("role").and_then(|r| r.as_str()) == Some(role))
+                .filter_map(|m| m.get("content").and_then(|c| c.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
+    async fn stub_llm(script: Vec<String>) -> StubLlm {
+        let shared = StubShared {
+            script: std::sync::Arc::new(std::sync::Mutex::new(
+                script.into(),
+            )),
+            requests: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(stub_reply),
+            )
+            .with_state(shared.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        StubLlm {
+            shared,
+            addr,
+            server,
+        }
+    }
+
+    /// 把会话模型指向假 LLM：`context_window=0` ⇒ 不触发压缩，脚本条数 = 请求条数。
+    fn point_at_stub(state: &SharedState, stub: &StubLlm) {
+        crate::settings::save_models(
+            &state.db,
+            &[crate::settings::ModelCfg {
+                name: "stub".into(),
+                base_url: format!("http://{}/v1", stub.addr),
+                api_key: "root".into(),
+                model: "stub-model".into(),
+                context_window: 0,
+                max_tokens: 0,
+                vision: false,
+            }],
+            "stub",
+        )
+        .unwrap();
+    }
+
+    /// 建会话 + 一条 pending run，返回 `(session_id, run_id)`。
+    ///
+    /// 标题改成非默认：否则首轮会后台派生一个**标题生成** LLM 请求，与本用例的脚本
+    /// 抢同一个 stub 队列（且时序不固定），使「请求条数」不可断言。
+    fn session_with_run(
+        state: &SharedState,
+        dir: &std::path::Path,
+        task: &str,
+    ) -> (String, String) {
+        let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
+        state.db.rename_session(&session.id, "e2e 会话").unwrap();
+        let run = state.db.create_run(&session.id, task, None, None).unwrap();
+        (session.id, run.id)
+    }
+
+    /// 取终态 `outcome` 摘要事件（`finish_run` 清掉重型事件后唯一留存的那条）。
+    fn outcome_event(state: &SharedState, run_id: &str) -> serde_json::Value {
+        state
+            .db
+            .list_run_events(run_id, 0)
+            .unwrap()
+            .iter()
+            .find_map(|e| {
+                let v: serde_json::Value = serde_json::from_str(&e.payload).ok()?;
+                (v.get("outcome").is_some()).then_some(v)
+            })
+            .unwrap_or_else(|| panic!("终态 run 必须留下一条 outcome 摘要"))
+    }
+
+    /// 一轮只吐正文 ⇒ 不结束任务，追问一次；随后的 `finish_task` 才收尾，
+    /// 且终态正文取 `summary`（不是模型那句开场白）。
+    #[tokio::test]
+    async fn 只吐正文不结束_调用finish_task才收尾() {
+        let (state, dir) = test_state("finish-e2e-ok");
+        let stub = stub_llm(vec![
+            sse_text("我先说一下思路"),
+            sse_finish_task(None, "已完成：改了 a.rs 并通过测试"),
+        ])
+        .await;
+        point_at_stub(&state, &stub);
+        let (_, run_id) = session_with_run(&state, &dir, "改一个文件");
+
+        spawn_run(state.clone(), run_id.clone(), true).await.unwrap();
+
+        assert_eq!(
+            stub.requests().len(),
+            2,
+            "第一轮只吐正文必须被追问、第二轮 finish 后立即停止"
+        );
+        assert!(
+            stub.contents_of(1, "user").contains(FINISH_NUDGE_HINT),
+            "第二次请求必须带上「未 finish」的追问"
+        );
+        let after = state.db.get_run(&run_id).unwrap().unwrap();
+        assert_eq!(after.status, "done", "finish_task 成功才应落 done");
+        assert_eq!(
+            outcome_event(&state, &run_id)["status"].as_str(),
+            Some("done"),
+            "终态摘要必须留证"
+        );
+        // 结论必须落进 messages：终态 run 的重型事件会被 `finish_run` 清掉，
+        // 前端刷新时只从 messages 加载——只活在 Done 事件里的正文等于没交付。
+        let msgs = state.db.list_messages(&after.session_id).unwrap();
+        let plain: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "assistant" && m.tool_calls.is_none())
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert_eq!(
+            plain.last().copied(),
+            Some("已完成：改了 a.rs 并通过测试"),
+            "只写在 summary 里的结论要补成一条正文气泡，且不得与开场白重复: {plain:?}"
+        );
+        // 工具结果照常入库（前端据此渲染「结束任务」卡）
+        assert!(
+            msgs.iter()
+                .any(|m| m.role == "tool" && m.tool_name.as_deref() == Some("finish_task")),
+            "finish_task 结果必须入库: {:?}",
+            msgs.iter()
+                .map(|m| (&m.role, &m.tool_name))
+                .collect::<Vec<_>>()
+        );
+
+        stub.server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 被追问后仍只吐正文 ⇒ 记为 `error` 并说明原因，**不得**伪装成 `done`。
+    #[tokio::test]
+    async fn 追问后仍不finish_记为error不伪装done() {
+        let (state, dir) = test_state("finish-e2e-err");
+        let stub = stub_llm(vec![sse_text("第一段说明"), sse_text("第二段说明")]).await;
+        point_at_stub(&state, &stub);
+        let (_, run_id) = session_with_run(&state, &dir, "再查一件事");
+
+        spawn_run(state.clone(), run_id.clone(), true).await.unwrap();
+
+        assert_eq!(
+            stub.requests().len(),
+            2,
+            "追问只发一次，不得与模型互相空转"
+        );
+        let after = state.db.get_run(&run_id).unwrap().unwrap();
+        assert_eq!(after.status, "error", "没有 finish_task 不得落 done");
+        assert_eq!(
+            outcome_event(&state, &run_id)["status"].as_str(),
+            Some("error"),
+            "终态摘要与 runs.status 必须一致"
+        );
+        let err = after.error.unwrap_or_default();
+        assert!(
+            err.contains("finish_task"),
+            "失败原因必须点名缺少的工具，便于对症: {err}"
+        );
+
+        stub.server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空 summary 的 `finish_task` 回落到本轮正文（模型常把结论直接写在正文里）。
+    #[tokio::test]
+    async fn finish空摘要回落到本轮正文() {
+        let (state, dir) = test_state("finish-e2e-empty");
+        let stub = stub_llm(vec![sse_finish_task(None, "  ")]).await;
+        point_at_stub(&state, &stub);
+        let (_, run_id) = session_with_run(&state, &dir, "答一句话");
+
+        spawn_run(state.clone(), run_id.clone(), true).await.unwrap();
+
+        let after = state.db.get_run(&run_id).unwrap().unwrap();
+        assert_eq!(after.status, "done", "空摘要也是显式结束");
+        assert_eq!(stub.requests().len(), 1, "finish 当轮即停，不得再追问");
+
+        stub.server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 正文里已经说过一遍的结论，不得因 summary 重复而补出第二条气泡。
+    #[tokio::test]
+    async fn 正文与摘要重复时不补第二条气泡() {
+        let (state, dir) = test_state("finish-e2e-dup");
+        let stub = stub_llm(vec![sse_finish_task(Some("结论是 42"), "结论是 42")]).await;
+        point_at_stub(&state, &stub);
+        let (_, run_id) = session_with_run(&state, &dir, "答一句话");
+
+        spawn_run(state.clone(), run_id.clone(), true).await.unwrap();
+
+        let run = state.db.get_run(&run_id).unwrap().unwrap();
+        let dup = state
+            .db
+            .list_messages(&run.session_id)
+            .unwrap()
+            .iter()
+            .filter(|m| m.content.as_deref() == Some("结论是 42"))
+            .count();
+        assert_eq!(dup, 1, "同一段结论只应出现一次: {dup}");
+
+        stub.server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -440,7 +440,7 @@ pub(crate) async fn build_tool_defs(
     let mut defs = state.tools.all_defs();
     defs.extend(state.mcp.tool_defs().await);
     defs.extend(state.plugins.tool_defs().await);
-    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / 电脑控制）
+    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task / 电脑控制）
     // 也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
     crate::tool_catalog::append_conditional_defs(
         &mut defs,
@@ -743,6 +743,9 @@ async fn run_exec(
     let mut continued_once = false;
     // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
     let mut empty_round_retried = false;
+    // 模型只吐正文、未调用 finish_task 就停下来：追问一次，要求它继续干活或显式结束。
+    // 整轮限一次，防止模型反复拒绝 finish 时与宿主互相空转。
+    let mut finish_nudge_retried = false;
 
     loop {
         // 每轮 LLM 调用前的自动压缩检查
@@ -866,8 +869,17 @@ async fn run_exec(
                 {
                     return None; // DB 故障：以 error 收尾
                 }
-
-
+                if let Some(summary) = last_finish_summary(&messages) {
+                    // 显式且成功的 finish_task：非空 summary 优先，否则回落到本轮正文。
+                    let body = message.content.clone().unwrap_or_default();
+                    let text = if summary.trim().is_empty() {
+                        body.clone()
+                    } else {
+                        summary
+                    };
+                    persist_finish_summary(state, session_id, &text, &body);
+                    return Some(text);
+                }
                 continue; // 带着工具结果继续问 LLM
             }
         }
@@ -905,13 +917,13 @@ async fn run_exec(
             return None;
         }
 
-        // 无工具调用 → 最终回答（delta 已在流式阶段实时转发，此处不再重复发送）
+        // 无工具调用：这不再是「最终回答」。模型必须显式调用 finish_task 才能结束。
+        // 正文仍要落库（用户已经在流式阶段看到了），然后追问它继续干活或 finish。
         let text = message.content.unwrap_or_default();
-        // 最终回答被截断：自动续写一次（把已输出文本留在上下文，让模型接着说）；再截断则明确告知
         if truncated {
             if !continued_once {
                 continued_once = true;
-                tracing::warn!("最终回答被截断（finish_reason=length），自动提示模型继续");
+                tracing::warn!("输出被截断（finish_reason=length），自动提示模型继续");
                 messages.push(ChatMessage {
                     role: "assistant".into(),
                     content: Some(text.clone()),
@@ -943,7 +955,34 @@ async fn run_exec(
             },
         );
         persist_usage(state, usage.as_ref(), assistant_msg.as_ref().ok());
-        return Some(text);
+        messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: Some(text),
+            tool_calls: None,
+            tool_call_id: None,
+            images: Vec::new(),
+        });
+        msg_ids.push(assistant_msg.as_ref().ok().map(|m| m.id));
+        if !finish_nudge_retried {
+            finish_nudge_retried = true;
+            tracing::info!(
+                run = %sink.run_id(),
+                "本轮无工具调用（未调用 finish_task），追问模型继续或显式结束（仅一次）"
+            );
+            messages.push(ChatMessage {
+                role: "user".into(),
+                content: Some(FINISH_NUDGE_HINT.into()),
+                tool_calls: None,
+                tool_call_id: None,
+                images: Vec::new(),
+            });
+            msg_ids.push(None);
+            continue;
+        }
+        let msg = "模型连续两轮都没有调用 finish_task，也没有继续执行工具，任务无法确认是否完成。\
+                   请重试；若反复出现，请检查模型是否遵守 finish_task 纪律";
+        let _ = sink.emit(&ChatEvent::error(msg));
+        return None;
     }
 
     // 循环内所有退出都是 `return`（不设迭代上限、无 `break`），
@@ -1185,6 +1224,9 @@ async fn execute_tool_round(
                     .unwrap_or_default()),
                     Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
                     Some(name) if name == crate::plan::TOOL_NAME => Ok(crate::plan::execute(&args)),
+                    Some(name) if name == crate::finish::TOOL_NAME => {
+                        Ok(crate::finish::execute(&args))
+                    }
                     Some(name) if name == crate::subagent::TOOL_NAME => {
                         // 由下方 JoinSet 并发执行，这里不会走到
                         Err(format!("内部错误：子代理工具应走并发路径: {name}"))
@@ -1718,10 +1760,71 @@ fn recover_subagent_results(
 ///
 /// 不指责模型"出错"（多数情况是上游流异常收尾，模型自己也只看到断流），
 /// 只明确要求它给出实质性动作：要么调用工具，要么写出正文结论。
-const EMPTY_ROUND_HINT: &str = "（系统提示：你上一轮既没有调用任何工具，也没有输出任何正文内容，任务尚未完成。请继续：需要查证/执行就调用相应工具，否则直接给出结论正文。）";
+const EMPTY_ROUND_HINT: &str = "（系统提示：你上一轮既没有调用任何工具，也没有输出任何正文内容，任务尚未完成。请继续：需要查证/执行就调用相应工具；若已完成，调用 finish_task 结束。）";
+
+/// 模型只吐正文、未调用 finish_task 就停下来时的追问。
+///
+/// 旧行为把「无工具调用 + 有正文」当最终回答，模型常在开场白或中途总结处结束。
+/// 现在必须显式 finish；这条提示只发一次，避免与模型互相空转。
+const FINISH_NUDGE_HINT: &str = "（系统提示：任务尚未结束。只输出正文不会结束会话。还有未完成的查证/编码/测试就继续调用相应工具；确实已经交付完整结果时，调用 finish_task 结束。）";
 
 /// 输出截断（finish_reason=length）时回填给模型的续写提示。
-const TRUNCATION_HINT: &str = "（系统提示：你上一条输出因达到 max_tokens 输出上限被截断，未能完成。请从截断处继续完成任务；如需调用工具请精简参数内容，避免再次截断。）";
+const TRUNCATION_HINT: &str = "（系统提示：你上一条输出因达到 max_tokens 输出上限被截断，未能完成。请从截断处继续完成任务；如需调用工具请精简参数内容，避免再次截断。完成后调用 finish_task。）";
+
+/// 从本轮已回填的 tool 结果里抽出 finish_task 的 summary（可空）。
+///
+/// 调用点在 `execute_tool_round` 之后，messages 末尾已是本轮全部 tool 结果。
+/// 同轮多个 finish_task（模型幻觉）取最后一个成功结果。
+fn last_finish_summary(messages: &[ChatMessage]) -> Option<String> {
+    for m in messages.iter().rev() {
+        if m.role != "tool" {
+            if m.role == "assistant" {
+                break;
+            }
+            continue;
+        }
+        let Some(raw) = m.content.as_deref() else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        if v.get("finished").and_then(|x| x.as_bool()) != Some(true) {
+            continue;
+        }
+        if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+            continue;
+        }
+        return Some(
+            v.get("summary")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// 终态结论落库：模型只把结论写进 `finish_task.summary`、本轮没吐任何正文时补一条 assistant 消息。
+///
+/// 为什么必须补：`finish_run` 在终态时删掉该 run 的全部重型事件，只留一条 `outcome` 摘要
+/// （见 `db::outcome_payload`），前端刷新/重放对终态 run 一律改从 `messages` 表加载。
+/// 于是若结论只存在于 `Done` 事件与折叠的工具卡里，**F5 之后用户在对话流里看不到答案正文**。
+///
+/// 正文与 summary 相同（模型自己说过一遍）时不补，避免同一段话出现两条气泡。
+fn persist_finish_summary(state: &SharedState, session_id: &str, text: &str, body: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == body.trim() {
+        return;
+    }
+    if let Err(e) = state
+        .db
+        .insert_message(session_id, NewMessage::assistant(text))
+    {
+        // 不阻断收尾：Done 事件已带正文，本轮视图正常，只是刷新后这条结论只剩工具卡。
+        tracing::warn!(session = %session_id, "终态结论落库失败（刷新后只剩工具卡）: {e:#}");
+    }
+}
 
 mod tool_names;
 use tool_names::{cap_tool_result_text, normalize_fs_tool_name, resolve_builtin_tool};

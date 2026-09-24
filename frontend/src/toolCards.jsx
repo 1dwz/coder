@@ -29,6 +29,7 @@ const TOOL_META = {
   use_skill: { label: '读取技能', icon: 'file', kind: 'name', key: 'name', prefix: '技能' },
   spawn_subagent: { label: '派发子代理', icon: 'tool', kind: 'subagent' },
   update_plan: { label: '更新任务计划', icon: 'tool', kind: 'plan' },
+  finish_task: { label: '结束任务', icon: 'tool', kind: 'name', key: 'summary', prefix: '结论' },
   // 电脑控制工具（仅支持图片输入的模型可见）。截图结果以图片形式附在随后的消息中，
   // 由既有的 `bubble-images` 路径渲染，这里只需给出可读的标题与摘要。
   computer_screenshot: { label: '截取屏幕', icon: 'file', kind: 'name', key: 'monitor', prefix: '显示器' },

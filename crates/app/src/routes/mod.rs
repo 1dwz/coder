@@ -773,7 +773,7 @@ async fn list_agents(
 /// 全部工具清单（`GET /api/tools`）：内置 + MCP + 插件，供「工具查看」弹窗按来源分组展示。
 ///
 /// 内置工具经 [`crate::tools::BuiltinTools::status`] 给出；条件性内置工具
-/// （use_skill / spawn_subagent / mcp_reconnect / update_plan）不在 `status()` 里，
+/// （use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）不在 `status()` 里，
 /// 单独补上——否则弹窗会出现「能调用但列表里找不到」的空白。
 async fn list_tools(State(state): State<SharedState>) -> Response {
     let (mcp, plugin_tools) = tokio::join!(state.mcp.tool_defs(), state.plugins.tool_defs());
@@ -783,6 +783,7 @@ async fn list_tools(State(state): State<SharedState>) -> Response {
         crate::subagent::tool_def_def(),
         crate::agent::mcp_reconnect_tool_def_def(),
         crate::plan::tool_def_def(),
+        crate::finish::tool_def_def(),
     ] {
         if builtin
             .iter()

@@ -83,12 +83,45 @@
 - 旧行为：`run_exec` 把所有「无工具调用」的一轮当最终回答（`return Some(text)`），`finalize_run` 写 `done`。
   模型只发出一句开场白（`tool_calls` 为空）时，任务以 `status=done` 结束，**日志一切正常、界面显示完成**，
   而实际什么都没做。
-- 现在：一轮既无工具调用又无正文 ⇒ 先追问一次（`EMPTY_ROUND_HINT`），仍空轮则 `emit error` + 返回 `None`
-  ⇒ 记为 `error`。
-- `run_exec` 内的三个标记变量语义各不相同，不要混用：
+- **正确结束条件（现行为）**：只有本轮成功执行了内置工具 `finish_task`（结果 JSON 同时
+  `ok:true` 且 `finished:true`）才允许 `return Some(...)` → `done`。
+  - 非空 `summary` 作为终态正文；空 summary 回落到本轮 assistant 正文。
+  - `persist_tool_results` 会 `to_string_pretty`，解析必须吃得下带换行的 JSON。
+  - `finished:true` 但 `ok:false`（参数校验失败）**不得**收尾。
+  - 同轮其它工具 + `finish_task` 混发：本轮工具全部跑完后结束（任一成功 finish 即可）。
+- 无工具 + 有正文：落库正文后追问一次（`FINISH_NUDGE_HINT`），仍不 finish / 不调工具
+  ⇒ `emit error` + 返回 `None`（记为 `error`，不是伪装 `done`）。
+- 无工具 + 无正文：先追问一次（`EMPTY_ROUND_HINT`），仍空轮则 `emit error` + 返回 `None`。
+- 取消 / panic / 截断两次 / 空轮两次 **仍可**在没有 `finish_task` 的情况下终止——那些是
+  `cancelled` / `error`，不是静默 `done`。
+- **例外**：未配置 LLM 的 mock 路径仍直接 `return Some(reply)`（没有模型可调工具）。
+- `run_exec` 内的标记变量语义各不相同，不要混用：
   - `recovered_once`：溢出/中断后「强制压缩重试」限一次
   - `continued_once`：输出被 `finish_reason=length` 截断后「自动续写」限一次
   - `empty_round_retried`：空轮追问限一次
+  - `finish_nudge_retried`：有正文但未调 `finish_task` 的追问限一次
+- 工具名是 `finish_task`（snake_case，与其它内置一致），容错匹配也认 `finish-task` / `FINISH_TASK`。
+- 装配：`tool_catalog::append_conditional_defs` 恒追加；`GET /api/tools` 必须单独补上
+  （条件性内置不在 `BuiltinTools::status()` 里）；前端 `TOOL_META` 必须有对应行。
+- **终态结论必须落进 `messages`**（`agent::persist_finish_summary`）：模型常常只在
+  `finish_task.summary` 里写结论、那一轮根本不吐正文。而 `finish_run` 在终态时会删掉该 run
+  的全部重型事件、只留一条 `outcome` 摘要，前端对终态 run 一律改从 `messages` 加载
+  → 不补这条 assistant 消息，**F5 之后用户在对话流里看不到答案**，只能在折叠的工具卡里找到。
+  正文与 summary 相同时不补（否则同一段话两条气泡）。
+
+## 用假 LLM 端到端驱动 `run_chat`（测试装配）
+
+`agent/tests.rs` 末尾的 `stub_llm(...)` 是**唯一**能在不依赖外部网关的情况下跑进主循环的装配
+（其余 `run_chat` 用例走未配置 LLM 的 mock 分支，不进循环）。要点与坑：
+
+- 脚本是一个 `Vec<String>` SSE 应答队列，**脚本条数 = 断言里的请求条数**；耗尽后返回一句
+  可辨识的正文，使「多发了请求」立刻变成可见的断言失败。
+- 指向假 LLM 用 `settings::save_models`（`context_window: 0` ⇒ 不触发压缩，请求数才确定）。
+- **必须先把会话标题改成非默认**（`db.rename_session`），否则首轮会后台派生一个*标题生成*
+  LLM 请求，与本用例抢同一个脚本队列且时序不固定。
+- **不要用 `list_run_events` 断言 `Done` 正文**：终态时重型事件已被 `finish_run` 清掉，
+  只剩 `outcome` 摘要（只能断言 `status`）。终态正文的正确观测点是 `messages`。
+- `spawn_run(state, run_id, true).await` 会等整个 run 收尾（含 panic 兜底），不需要轮询。
 
 ## 队列推进与终态的顺序（强制，勿回退）
 

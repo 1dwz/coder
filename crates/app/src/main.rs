@@ -18,6 +18,7 @@ mod computer;
 mod context;
 mod core_directives;
 mod db;
+mod finish;
 mod folders;
 mod frontmatter;
 mod hard_facts;

@@ -85,6 +85,7 @@ impl ToolSchemaCache {
 /// - `spawn_subagent`：主代理且子代理 runner 已注册时追加（子代理不能再派生，限深 1）。
 /// - `mcp_reconnect`：恒追加（用于开发/调试 MCP 时自救）。
 /// - `update_plan`：恒追加，负责结构化任务计划。
+/// - `finish_task`：恒追加，模型必须显式调用才能结束任务。
 /// - 电脑控制工具（`computer_*`）：仅当 `vision` 为真时追加（见下）。
 ///
 /// # 为何电脑控制工具必须受 `vision` 门控
@@ -122,6 +123,9 @@ pub fn append_conditional_defs(
     }
     if !has(defs, crate::plan::TOOL_NAME) {
         defs.push(crate::plan::tool_def_def());
+    }
+    if !has(defs, crate::finish::TOOL_NAME) {
+        defs.push(crate::finish::tool_def_def());
     }
     // 电脑控制工具：仅图像模型可见（判据与 system 提示词段一致）。
     if vision {
@@ -269,9 +273,17 @@ mod tests {
     fn 追加项不与已有defs重复() {
         let mut defs = vec![def("use_skill"), def("spawn_subagent"), def("mcp_reconnect")];
         append_conditional_defs(&mut defs, &["s1".to_string()], true, true, false);
-        assert_eq!(defs.len(), 4, "已有同名项时应只追加 update_plan: {:?}", {
-            defs.iter().map(|d| &d.name).collect::<Vec<_>>()
-        });
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert!(
+            names.contains(&"update_plan") && names.contains(&"finish_task"),
+            "已有同名项时应追加 update_plan 与 finish_task: {names:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|n| **n == "use_skill").count(),
+            1,
+            "同名项不得重复: {names:?}"
+        );
+        assert_eq!(defs.len(), 5, "三项已有 + update_plan + finish_task: {names:?}");
     }
     /// 契约护栏：`get_or_build` **不得**自行追加条件性工具。
     ///
