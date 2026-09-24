@@ -84,6 +84,21 @@ export const renameWorkspace = (cwd, name) =>
 export const getSettings = () => api('/api/settings')
 export const putSettings = (s) => api('/api/settings', { method: 'PUT', body: JSON.stringify(s) })
 export const getTools = () => api('/api/tools')
+/**
+ * 体检读数（容量 / 任务 / 外部工具）。判读规则都在 `storageStats.js`。
+ *
+ * **故意不走 `api()`**：`/api/health` 在降级时返回 **503**，而响应体恰恰是「为什么降级」
+ * 的完整读数。按「非 2xx 即失败」处理，等于服务器最不正常的时候界面上什么都看不到
+ * （实测正是这样：MCP 有一个连接失败 → 卡片整表 `—`）。所以：能解析出 JSON 就算取到了，
+ * 状态本身由 `status` 字段表达；只有拿不到可读响应体才算失败。
+ */
+export async function getHealth() {
+  const res = await fetch('/api/health')
+  if (res.status === 401) window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT))
+  const body = await res.json().catch(() => null)
+  if (!body || typeof body !== 'object') throw new Error(`读数不可用（HTTP ${res.status}）`)
+  return body
+}
 export const getSkills = () => api('/api/skills')
 export const getFiles = (sessionId, q) => api(`/api/files?session_id=${encodeURIComponent(sessionId)}&q=${encodeURIComponent(q || '')}`)
 export const pickWorkspace = () => api('/api/pick-workspace', { method: 'POST', body: '{}' })

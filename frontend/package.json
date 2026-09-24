@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node scripts/check-imports.mjs src && node scripts/check-unused-imports.mjs src && node scripts/check-undefined.mjs src && node src/wsName.test.mjs && node src/toolDiff.test.mjs && node src/visibility.test.mjs && node src/connectivity.test.mjs && node src/sessionRunning.test.mjs && node src/streamFinalize.test.mjs && node src/markdownCache.test.mjs && node src/decorateMessages.test.mjs && node src/mention.test.mjs && node src/streamMarkdown.test.mjs && node src/scrollStick.test.mjs && node src/taskStatus.test.mjs && node src/blocks.test.mjs && node src/images.test.mjs && node src/lanSettings.test.mjs && node src/runMode.test.mjs && node src/runChanges.test.mjs",
+    "test": "node scripts/check-imports.mjs src && node scripts/check-unused-imports.mjs src && node scripts/check-undefined.mjs src && node src/wsName.test.mjs && node src/toolDiff.test.mjs && node src/visibility.test.mjs && node src/connectivity.test.mjs && node src/sessionRunning.test.mjs && node src/streamFinalize.test.mjs && node src/markdownCache.test.mjs && node src/decorateMessages.test.mjs && node src/mention.test.mjs && node src/streamMarkdown.test.mjs && node src/scrollStick.test.mjs && node src/taskStatus.test.mjs && node src/blocks.test.mjs && node src/images.test.mjs && node src/lanSettings.test.mjs && node src/runMode.test.mjs && node src/runChanges.test.mjs && node src/storageStats.test.mjs",
     "test:e2e": "node src/connectivity.e2e.mjs && node src/banner.e2e.mjs"
   },
   "dependencies": {

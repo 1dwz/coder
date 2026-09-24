@@ -3,7 +3,7 @@ import 'katex/dist/katex.min.css'
 import {
   getSessions, getMessages, createSession, deleteSession, togglePin, getPins, getAgents, setSessionModel,
   getWorkspaceNames, renameWorkspace,
-  getSettings, putSettings, getTools, getSkills, getFiles,
+  getSettings, putSettings, getTools, getSkills, getFiles, getHealth,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
@@ -28,12 +28,13 @@ import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } fro
 import { IcoChevron, IcoChevronRight, IcoPlus, IcoSearch, IcoSidebar, IcoUp } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
-import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard } from './settingsCards.jsx'
+import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
 import { summarizeChanges } from './runChanges.js'
+import { storageRows, warnCount } from './storageStats.js'
 import { WsRow, SessionRow, ToolsModalBody } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
 
@@ -93,6 +94,11 @@ export default function App() {
   const [undoOpen, setUndoOpen] = useState(false)
   // 撤销结果的一行说明（逐文件汇总），留在会话里直到下一次任务开始。
   const [undoNote, setUndoNote] = useState('')
+  // 「存储与运行状态」卡片：/api/health 的原始读数 + 拉取状态。只在进入该分区时取，
+  // 不参与轮询——它是容量趋势读数，不需要秒级新鲜度，但需要能手动刷新。
+  const [health, setHealth] = useState(null)
+  const [healthErr, setHealthErr] = useState('')
+  const [healthBusy, setHealthBusy] = useState(false)
   // Typed UI Block：实时运行期间的统一渲染投影；历史 messages 仍作为 LLM/兼容事实源。
   const [blocks, setBlocks] = useState([])
   const blockSeqRef = useRef(0)
@@ -351,6 +357,26 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVis)
     }
   }, [])
+
+  /// 拉一次体检读数。失败**不清空**上一次的成功值，也不显示 0：
+  /// 卡片保留旧读数并单独显示一行「拉取失败」——把故障显示成「一切为 0」是最坏的降级。
+  async function refreshHealth() {
+    setHealthBusy(true)
+    setHealthErr('')
+    try {
+      setHealth(await getHealth())
+    } catch (e) {
+      setHealthErr(String(e?.message || e))
+    } finally {
+      setHealthBusy(false)
+    }
+  }
+
+  // 进入「存储」分区就取一次（打开设置面板落在别的页时不白拉）。
+  // 不做全局轮询：这是容量趋势读数，不是需要秒级新鲜度的运行状态。
+  useEffect(() => {
+    if (showSettings && settingsTab === 'storage') refreshHealth()
+  }, [showSettings, settingsTab])
 
   // 侧栏会话列表刷新：运行标记（s-run）与「运行中」分组由后端 active_run 提供权威事实，
   // 但列表不会自己更新 —— 必须由「发送时立即刷 + 后台轮询」两条路径驱动，否则标记滞后。
@@ -2662,6 +2688,16 @@ export default function App() {
                   <span className="sni-ico">🗂</span>
                   <span className="sni-label">任务</span>
                 </button>
+                <button className={`settings-nav-item ${settingsTab === 'storage' ? 'active' : ''}`}
+                  onClick={() => setSettingsTab('storage')}>
+                  <span className="sni-ico">💾</span>
+                  <span className="sni-label">存储</span>
+                  {/* 徽标只报「需留意」的项数（判据与卡片同一份，见 storageStats.warnCount），
+                      没有异常时不占位，避免一个常驻红点。 */}
+                  {warnCount(storageRows(health)) > 0 && (
+                    <span className="badge">{warnCount(storageRows(health))}</span>
+                  )}
+                </button>
                 <button className={`settings-nav-item ${settingsTab === 'general' ? 'active' : ''}`}
                   onClick={() => setSettingsTab('general')}>
                   <span className="sni-ico">⚙</span>
@@ -2810,6 +2846,19 @@ export default function App() {
                   openSession(s)
                 }}
               />
+            )}
+
+            {/* ---- 存储分区：/api/health 的容量读数 ---- */}
+            {settingsTab === 'storage' && (
+              <div className="settings-form">
+                <div className="settings-panel-head"><span>存储</span></div>
+                <StorageCard
+                  health={health}
+                  error={healthErr}
+                  busy={healthBusy}
+                  onRefresh={refreshHealth}
+                />
+              </div>
             )}
 
             {/* ---- 通用分区 ---- */}

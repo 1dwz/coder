@@ -1,0 +1,129 @@
+// `storageStats.js` 的行为契约（无框架，node 直接跑）：
+//   node frontend/src/storageStats.test.mjs
+//
+// 守的是两条会把「体检报告」变成误导的东西：
+//   1) 「读不到」显示成 0 —— 后端刻意用 null 区分故障与健康值，界面抹平它就是伪装健康；
+//   2) 判读缺失 —— `wal_bytes > main_bytes`、`integrity_ok: null` 这些数不带说明就是天书，
+//      而这台服务器历史上真出过 WAL 丢数据的事。
+import assert from 'node:assert/strict'
+import { formatBytes, formatDuration, storageRows, warnCount } from './storageStats.js'
+import { getHealth } from './api.js'
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+const byLabel = (rows, prefix) => rows.find((r) => r.label.startsWith(prefix))
+
+t('formatBytes：0 与量级切换都按人类读法', () => {
+  assert.equal(formatBytes(0), '0 B')
+  assert.equal(formatBytes(1023), '1023 B')
+  assert.equal(formatBytes(1024), '1.00 KB')
+  assert.equal(formatBytes(1536), '1.50 KB')
+  assert.equal(formatBytes(10 * 1024 * 1024), '10.0 MB')
+  assert.equal(formatBytes(1048576 * 1024), '1.00 GB')
+})
+
+t('formatBytes：不可用值一律 — 而不是 0 B（故障不得伪装成健康）', () => {
+  for (const bad of [null, undefined, NaN, -1, '1024', {}, Infinity, -Infinity]) {
+    assert.equal(formatBytes(bad), '—', `输入 ${String(bad)}`)
+  }
+})
+
+t('formatDuration：秒 / 分 / 时 / 天四档', () => {
+  assert.equal(formatDuration(45), '45秒')
+  assert.equal(formatDuration(120), '2分')
+  assert.equal(formatDuration(125), '2分5秒')
+  assert.equal(formatDuration(3600 * 3 + 60 * 12), '3小时12分')
+  assert.equal(formatDuration(3600 * 26), '1天2小时')
+  assert.equal(formatDuration(null), '—')
+})
+
+t('真实载荷：每行的值都取自对应读数', () => {
+  const rows = storageRows({
+    status: 'degraded',
+    uptime_secs: 560,
+    rss_bytes: 26963968,
+    db: { main_bytes: 172032, wal_bytes: 1137152, shm_bytes: 32768, wal_dominant: true, integrity_ok: true },
+    messages: { total: 1, superseded: 0, bytes: 22851, images_bytes: 0 },
+    snapshots: { count: 3, bytes: 1024 },
+    runs: { active_entries: 0, queued_total: 0 },
+    mcp: { connected: 3, failed: 1, idle: 1, total: 5 },
+    plugins: { connected: 0, failed: 0 },
+  })
+  assert.equal(byLabel(rows, '总体状态').value, 'degraded')
+  assert.equal(byLabel(rows, '总体状态').warn, true)
+  assert.equal(byLabel(rows, '数据库（主库').value, '168.0 KB / 1.08 MB / 32.0 KB')
+  assert.equal(byLabel(rows, '数据库（主库').warn, true, 'WAL 显著大于主库必须标出来')
+  assert.ok(byLabel(rows, '数据库（主库').hint.includes('WAL'))
+  assert.equal(byLabel(rows, '可撤销的文件快照').value, '3 项 / 1.00 KB')
+  assert.equal(byLabel(rows, 'MCP').value, '3 / 1')
+  assert.equal(byLabel(rows, 'MCP').warn, true)
+  assert.ok(warnCount(rows) >= 3)
+})
+
+t('空对象 / null 也不能崩：所有行照常出现，值全是 —', () => {
+  for (const input of [null, undefined, {}, 42]) {
+    const rows = storageRows(input)
+    assert.ok(rows.length >= 10, '行数不得因缺字段而减少（少一行就是悄悄骗人）')
+    for (const r of rows) {
+      assert.ok(typeof r.value === 'string' && r.value.length > 0, `${r.label} 必须有值`)
+      assert.ok(typeof r.hint === 'string' && r.hint.length > 0, `${r.label} 必须带判读`)
+    }
+    assert.equal(byLabel(rows, '数据库（主库').value, '— / — / —')
+    assert.equal(byLabel(rows, '总体状态').value, '—')
+  }
+})
+
+t('integrity_ok 为 null 是「尚未校验」，不算异常', () => {
+  const rows = storageRows({ db: { integrity_ok: null } })
+  const r = byLabel(rows, '数据库完整性')
+  assert.equal(r.value, '—')
+  assert.equal(r.warn, false, '未知不等于坏')
+  assert.ok(r.hint.includes('尚未校验'))
+})
+
+t('健康载荷：一个红色都不许有（避免见红就麻木）', () => {
+  const rows = storageRows({
+    status: 'ok',
+    db: { main_bytes: 100, wal_bytes: 10, shm_bytes: 0, wal_dominant: false, integrity_ok: true },
+    messages: { total: 10, superseded: 1, bytes: 100, images_bytes: 0 },
+    snapshots: { count: 0, bytes: 0 },
+    runs: { active_entries: 1, queued_total: 2 },
+    mcp: { connected: 4, failed: 0 },
+    plugins: { connected: 1, failed: 0 },
+  })
+  assert.equal(warnCount(rows), 0, JSON.stringify(rows.filter((r) => r.warn)))
+})
+
+t('getHealth：降级时的 503 仍要交出读数（体检报告的正文才是产品）', async () => {
+  const calls = []
+  globalThis.fetch = async (path) => {
+    calls.push(path)
+    return {
+      status: 503,
+      ok: false,
+      json: async () => ({ status: 'degraded', mcp: { connected: 3, failed: 1 } }),
+    }
+  }
+  const h = await getHealth()
+  assert.equal(calls[0], '/api/health')
+  assert.equal(h.status, 'degraded', '非 2xx 但响应体可读 → 必须当成取到了')
+  // 两处都要标：总体状态本身 + 造成降级的那一项（只标一个都不够指路）
+  assert.equal(warnCount(storageRows(h)), 2)
+
+  // 拿不到可解析响应体时才算失败（网络断了 / 返回 HTML）
+  globalThis.fetch = async () => ({ status: 502, ok: false, json: async () => { throw new Error('no json') } })
+  await assert.rejects(() => getHealth(), /502/)
+})
+
+let failed = 0
+for (const [name, fn] of cases) {
+  try {
+    await fn()
+    console.log(`  ok  ${name}`)
+  } catch (e) {
+    failed++
+    console.error(`  FAIL ${name}\n      ${e.message}`)
+  }
+}
+console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
+process.exit(failed ? 1 : 0)

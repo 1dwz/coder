@@ -1,0 +1,130 @@
+// `/api/health` 容量读数的**显示投影**（纯函数，可单测）。
+//
+// 为什么要单独成模块：这些数字是这台风在跑的服务器上「唯一的体检报告」，而它此前只能
+// 靠 curl 看。搬到界面上时最容易犯两件事——
+//   1) 把「读不到」显示成 0（后端刻意用 null 区分两者，`Db::active_run_count` 一类查询
+//      失败时返回 null；显示成 0 等于把故障伪装成健康）；
+//   2) 堆一串数字却不给判读（`wal_bytes > main_bytes` 到底是正常还是危险，
+//      只有当事人知道判据的人才会看第二眼）。
+// 因此每一行都带 `hint`，且 null 一律走 `UNKNOWN`。
+
+const UNKNOWN = '—'
+
+/** 人性化字节数。`null`/`undefined`/非数字 → `—`（不得显示成 0 B）。 */
+export function formatBytes(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return UNKNOWN
+  if (n < 1024) return `${n} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let v = n / 1024
+  let i = 0
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  // 一位小数足够看出量级；<10 时多给一位，避免「1.0 MB」被读成「正好 1 MB」
+  return `${v.toFixed(v < 10 ? 2 : 1)} ${units[i]}`
+}
+
+/** 秒 → 「3小时12分」/「45秒」。null → `—`。 */
+export function formatDuration(secs) {
+  if (typeof secs !== 'number' || !Number.isFinite(secs) || secs < 0) return UNKNOWN
+  const s = Math.floor(secs)
+  if (s < 60) return `${s}秒`
+  const m = Math.floor(s / 60)
+  if (m < 60) return `${m}分${s % 60 ? `${s % 60}秒` : ''}`
+  const h = Math.floor(m / 60)
+  if (h < 24) return `${h}小时${m % 60}分`
+  return `${Math.floor(h / 24)}天${h % 24}小时`
+}
+
+const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
+const txt = (v) => (v == null ? UNKNOWN : String(v))
+
+/**
+ * 把 `/api/health` 的 JSON 摊平成一张可读的表。
+ *
+ * 缺字段（旧版服务器、或某项查询失败）时**整行照常出现**，值为 `—`——
+ * 「这一项现在看不到」本身就是需要看到的信息，悄悄少一行最容易骗人。
+ */
+export function storageRows(h) {
+  const health = h && typeof h === 'object' ? h : {}
+  const db = health.db || {}
+  const msgs = health.messages || {}
+  const snap = health.snapshots || {}
+  const runs = health.runs || {}
+  const mcp = health.mcp || {}
+  const plugins = health.plugins || {}
+
+  const rows = [
+    {
+      label: '总体状态',
+      value: txt(health.status),
+      hint: health.status === 'degraded'
+        ? '有子项异常，看下面标红的行'
+        : 'HTTP / 数据库 / 外部工具均正常',
+      warn: health.status === 'degraded',
+    },
+    { label: '本次运行时长', value: formatDuration(num(health.uptime_secs)), hint: '重启会归零' },
+    { label: '进程内存 RSS', value: formatBytes(num(health.rss_bytes)), hint: '不可测时显示 — 而非 0' },
+    {
+      label: '数据库（主库 / WAL / SHM）',
+      value: `${formatBytes(num(db.main_bytes))} / ${formatBytes(num(db.wal_bytes))} / ${formatBytes(num(db.shm_bytes))}`,
+      // WAL 大于主库 = 已提交数据主要停在未合并的 WAL 里；本机历史上真丢过数据，
+      // 这一行必须自己说清楚它是「可自愈的瞬态」还是要当心的暴露面。
+      hint: db.wal_dominant === true
+        ? 'WAL 显著大于主库：已提交数据多在 WAL 里，等下一轮维护压回'
+        : '每轮维护会截断 WAL 并交还空闲页',
+      warn: db.wal_dominant === true,
+    },
+    {
+      label: '数据库完整性（quick_check）',
+      value: db.integrity_ok === true ? '通过' : db.integrity_ok === false ? '未通过' : UNKNOWN,
+      hint: 'null = 尚未校验过，不等于坏',
+      warn: db.integrity_ok === false,
+    },
+    {
+      label: '消息行（总 / 已被压缩取代）',
+      value: `${txt(num(msgs.total))} / ${txt(num(msgs.superseded))}`,
+      hint: '压缩是替换语义，被取代的行留着供审计，因此只增不减',
+    },
+    { label: '消息正文体积', value: formatBytes(num(msgs.bytes)), hint: '不含图片' },
+    {
+      label: '图片 base64 体积',
+      value: formatBytes(num(msgs.images_bytes)),
+      // 与上一行分开看才有意义：曾经两次截图就把库从 160 KB 撑到 10.4 MB，
+      // 而当时的读数完全看不出来。
+      hint: '与正文分列：工具图片每会话只保留最近几张',
+    },
+    {
+      label: '可撤销的文件快照',
+      value: `${txt(num(snap.count))} 项 / ${formatBytes(num(snap.bytes))}`,
+      hint: '预算 512 MB，超出静默淘汰最旧的（所以必须看得见还剩多少）',
+    },
+    {
+      label: '任务（活跃订阅 / 待执行队列）',
+      value: `${txt(num(runs.active_entries))} / ${txt(num(runs.queued_total))}`,
+      // 队列 >0 是正常用法（一次提交多条），只有明显堆积才值得标红——
+      // 见谁排队就报警等于教用户忽略所有红色。
+      hint: '队列深度长期不归零 = 推进卡住了',
+      warn: num(runs.queued_total) != null && runs.queued_total > 10,
+    },
+    {
+      label: 'MCP 服务器（连接 / 失败）',
+      value: `${txt(num(mcp.connected))} / ${txt(num(mcp.failed))}`,
+      hint: '有失败项即整体降级：工具集残缺且不会自愈',
+      warn: num(mcp.failed) != null && mcp.failed > 0,
+    },
+    {
+      label: '插件（连接 / 失败）',
+      value: `${txt(num(plugins.connected))} / ${txt(num(plugins.failed))}`,
+      hint: '同上',
+      warn: num(plugins.failed) != null && plugins.failed > 0,
+    },
+  ]
+  return rows
+}
+
+/** 汇总一句「有几项要当心」，供卡片标题旁显示。 */
+export function warnCount(rows) {
+  return (Array.isArray(rows) ? rows : []).filter((r) => r && r.warn).length
+}

@@ -9,6 +9,7 @@
 import React, { useState } from 'react'
 import { IcoChevron } from './icons.jsx'
 import { hasToken } from './lanSettings.js'
+import { storageRows, warnCount } from './storageStats.js'
 const PHASE_LABEL = { thinking: '正在思考…', tool: '工具执行中…', subagent: '子代理执行中…' }
 export function WorkChip({ phase, visible }) {
   if (!phase || !visible) return null
@@ -350,3 +351,49 @@ export function PluginEditor({ init, busy, onSave, onCancel }) {
   )
 }
 
+
+/// 存储与运行状态卡片：把 `GET /api/health` 的容量读数摊平成一张带判读的表。
+///
+/// 为什么值得摆在界面上：这台服务器是 7x24 跑的，「磁盘/队列/快照还有多少余量」是它自己的
+/// 硬要求（容量必须可观测），但此前**只能靠 curl**——判据在 `.coder/memory` 里写着，
+/// 读数却不在界面上。
+///
+/// 受控展示组件（与 LanCard / McpCard 同一契约）：`health` 由 App 侧拉取后注入，
+/// 这里不碰网络，所以投影逻辑（`storageStats.js`）能被纯函数单测覆盖。
+export function StorageCard({ health, error, busy, onRefresh }) {
+  const rows = storageRows(health)
+  const warns = warnCount(rows)
+  return (
+    <div className="storage-card">
+      <div className="sc-head">
+        <span className="sc-title">存储与运行状态</span>
+        {warns > 0 && <span className="sc-badge">{warns} 项需留意</span>}
+        <span className="spacer" />
+        <button className="btn small" disabled={busy} onClick={onRefresh}>
+          {busy ? '读取中…' : '刷新'}
+        </button>
+      </div>
+      {/* 拉取失败时**保留**上一次的成功读数，只在上方单独报一行：
+          把故障降级成「全是 0」比不显示更坏。 */}
+      {!!error && <p className="sc-error">读数拉取失败：{error}</p>}
+      {!health && !error && <p className="hint">尚未取到读数，点「刷新」。</p>}
+      <table className="sc-table">
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.label} className={r.warn ? 'sc-warn' : ''}>
+              <td className="sc-label">{r.label}</td>
+              <td className="sc-value">{r.value}</td>
+              <td className="sc-hint">{r.hint}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {/* 路径写成字符串表达式：裸 JSX 文本里的 `api` 会被 `check-imports.mjs` 当成
+          「用了 api.js 的导出却没导入」——它剥字符串但不剥 JSX 文本。 */}
+      <p className="hint">
+        完整字段（含每一项的原始值）见 <code>{'GET /api/health'}</code>；
+        图片与快照的回收上界见文档 §6.3 与 §2.10。
+      </p>
+    </div>
+  )
+}
