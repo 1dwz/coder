@@ -9,12 +9,14 @@
 #   pwsh ./check.ps1 -Fast        # 只跑 fmt + clippy（几十秒，边写边查）
 #   pwsh ./check.ps1 -Backend     # 只跑 Rust 侧三步
 #   pwsh ./check.ps1 -Frontend    # 只跑前端两项
+#   pwsh ./check.ps1 -E2E         # 追加「真实网关端到端」（需 127.0.0.1:3099 在线）
 #
 # 退出码 = 失败步骤数（0 = 全绿），CI/agent 都按它判定。
 param(
     [switch]$Fast,
     [switch]$Backend,
-    [switch]$Frontend
+    [switch]$Frontend,
+    [switch]$E2E
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +29,12 @@ $All = @(
     @{ Name = 'Rust 测试（app 二进制）'; Cmd = 'cargo'; Args = @('test', '-p', 'app', '--bins'); Dir = '' }
     @{ Name = '前端契约测试 + 静态检查'; Cmd = 'npm';   Args = @('test'); Dir = 'frontend' }
     @{ Name = '前端构建（vite）';        Cmd = 'npm';   Args = @('run', 'build'); Dir = 'frontend' }
+)
+
+# 依赖外部服务的用例默认不进门禁：网关离线时它们必红，而「环境没准备好」和「代码坏了」
+# 混在同一个退出码里，会让人干脆跳过整个门禁。显式 -E2E 才追加。
+$NeedsGateway = @(
+    @{ Name = '端到端（真实网关）'; Cmd = 'cargo'; Args = @('test', '-p', 'app', '--bins', '--', '--ignored'); Dir = '' }
 )
 
 function Invoke-Step($step) {
@@ -56,14 +64,16 @@ function Invoke-Step($step) {
     return $code
 }
 
-$selected = @($All)
+$pool = if ($E2E) { @($All + $NeedsGateway) } else { @($All) }
+
+$selected = @($pool)
 if ($Fast) {
     # 只查「不必编译到测试就能发现」的两项：fmt + clippy
-    $selected = @($All | Where-Object { $_.Name -like 'rustfmt*' -or $_.Name -like 'clippy*' })
+    $selected = @($pool | Where-Object { $_.Name -like 'rustfmt*' -or $_.Name -like 'clippy*' })
 } elseif ($Backend) {
-    $selected = @($All | Where-Object { $_.Cmd -eq 'cargo' })
+    $selected = @($pool | Where-Object { $_.Cmd -eq 'cargo' })
 } elseif ($Frontend) {
-    $selected = @($All | Where-Object { $_.Cmd -eq 'npm' })
+    $selected = @($pool | Where-Object { $_.Cmd -eq 'npm' })
 }
 
 $results = @()
