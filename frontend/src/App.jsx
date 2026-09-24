@@ -11,6 +11,7 @@ import {
   listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste,
   insertRunInput, queueChat, getQueue, removeQueuedChat, getRuns, retryRun,
+  getRunChanges, undoRun,
   getBackgroundTasks, cancelBackgroundTask,
   AUTH_REQUIRED_EVENT, rotateLanToken,
 } from './api.js'
@@ -132,6 +133,12 @@ export default function App() {
   // 发送期间用户可能立刻把开关拨回默认，标记却必须跟到该回合结束。
   const [planMode, setPlanMode] = useState(false)
   const [activePlan, setActivePlan] = useState(false)
+  // 上一条已结束任务的文件改动（快照）：{ runId, count, untouched }。
+  // 只在终态后拉一次，且**失败时静默清空**——撤销入口没取到数据就不出现，
+  // 绝不能出现一个不知道会做什么的按钮。
+  const [undoInfo, setUndoInfo] = useState(null)
+  // 撤销结果的一行说明（逐文件汇总），留在会话里直到下一次任务开始。
+  const [undoNote, setUndoNote] = useState('')
   // Typed UI Block：实时运行期间的统一渲染投影；历史 messages 仍作为 LLM/兼容事实源。
   const [blocks, setBlocks] = useState([])
   const blockSeqRef = useRef(0)
@@ -1265,6 +1272,8 @@ export default function App() {
     // 切走后旧回合不再影响新会话视图；新会话自身无在途回合 → 复位 busy/反馈
     setRunPhase(null)
     setActivePlan(false)   // 切会话：只读标记属于「这一条在跑的回合」，不跟随到新会话
+    setUndoInfo(null)      // 撤销入口同理：它绑定的是上一个 run，跨会话留着等于挂错目标
+    setUndoNote('')
     setBusy(false)
     setQueue([])   // 切会话先清空队列面板，随后按目标会话拉取
     refreshQueue()
@@ -1605,7 +1614,26 @@ export default function App() {
       setBusy(false)
       const assistantId = turnRef.current.assistantId
       turnRef.current = { assistantId: null }
+      // 快照入口要在 activeRunRef 被清空**之前**取走 run id：终态之后才谈得上撤销，
+      // 而这里是全流程里唯一同时知道「哪条 run 刚结束」与「视图属于哪个会话」的地方。
+      const endedRunId = activeRunRef.current
       activeRunRef.current = null
+      setUndoInfo(null)
+      if (endedRunId) {
+        getRunChanges(endedRunId)
+          .then((r) => {
+            // 拉回来时可能已切走会话 / 又开了一轮 → 丢弃，否则会把上一条任务的撤销
+            // 入口错挂到当前会话上（那是会真的改文件的按钮，不能挂错）。
+            if (sessionEpochRef.current !== epoch || activeRunRef.current) return
+            if (!r?.undoable) return
+            const rows = r.changes || []
+            const mirrored = rows.filter(
+              (c) => c.kind === 'overwrite' || c.kind === 'create',
+            ).length
+            setUndoInfo({ runId: endedRunId, count: mirrored, untouched: rows.length - mirrored })
+          })
+          .catch(() => { /* 没有快照信息就不显示入口 */ })
+      }
       cancelRequestedRef.current = false
       // 终态收尾会触发一次整体消息更新；必须瞬时回到底部，不能启动 smooth 动画。
       // 否则布局在最后一次渲染后变化时，平滑动画可能被打断并停在上一段位置。
@@ -1682,6 +1710,8 @@ export default function App() {
     setRunPhase('thinking')
     // 标记先按开关点亮，run 到手后用 `run.mode` 校正（权威来源始终是后端）。
     setActivePlan(planMode)
+    setUndoInfo(null)
+    setUndoNote('')
     resetTypewriter()
     setMessages((m) => [...m,
       { id: turnId, role: 'user', content: contentWithRefs, images: JSON.stringify(pendingImages.map(({ mime, data }) => ({ mime, data }))) },
@@ -1741,6 +1771,38 @@ export default function App() {
     // 任务已创建（后端 run 落库为 pending）→ 立即刷新侧栏，「运行中」标记同步出现，
     // 不必等到首个 SSE 事件或回合结束（这是标记「不即时」的直接成因之一）。
     refreshSessions()
+  }
+
+  // 撤销上一条已结束任务的文件改动。
+  //
+  // 必须二次确认：这是**覆盖用户磁盘**的动作，而且撤销不了人工改动——
+  // 任务结束后用户自己又编辑过同一个文件时，点撤销会把他的修改冲掉。
+  // 这句话必须写在确认框里，而不是等用户发现。
+  async function handleUndoChanges() {
+    if (!undoInfo) return
+    const { runId, count, untouched } = undoInfo
+    const extra = untouched ? `；另有 ${untouched} 处当初未镜像（超限或失败），撤销对它们无效` : ''
+    if (!window.confirm(
+      `撤销本次任务对 ${count} 个文件的改动？\n`
+      + `文件会回到任务开始前的样子${extra}。\n`
+      + '注意：任务结束后你手工改过的内容也会被覆盖，且这一步无法再撤销。',
+    )) return
+    setUndoInfo(null)
+    try {
+      const r = await undoRun(runId)
+      const rows = r.results || []
+      const n = (k) => rows.filter((x) => x.status === k).length
+      const parts = []
+      if (n('restored')) parts.push(`恢复 ${n('restored')} 个文件`)
+      if (n('deleted')) parts.push(`删除 ${n('deleted')} 个新建文件`)
+      if (n('untouched')) parts.push(`${n('untouched')} 处未镜像、无法撤销`)
+      if (n('errored')) parts.push(`${n('errored')} 处恢复失败`)
+      setUndoNote(parts.length ? `已撤销：${parts.join('、')}` : '本次任务没有可撤销的改动')
+      const failed = rows.filter((x) => x.status === 'errored')
+      if (failed.length) setError(`撤销未全部完成：${failed[0].error || ''}（点击关闭）`)
+    } catch (e) {
+      setError(`撤销失败：${String(e.message || e)}`)
+    }
   }
 
   async function handleStop() {
@@ -2187,6 +2249,30 @@ export default function App() {
                 让人确认「这一条不会改我的文件」）。来源是 run.mode，不是输入框开关。 */}
             {planActive && (
               <div className="plan-flag">🔒 只读模式 — 本任务只查证、给方案，不写文件也不执行命令</div>
+            )}
+            {/* 上一条任务的文件改动 → 撤销入口。只有后端确认「有可恢复项」时才出现，
+                并且只属于刚刚那一条 run（切会话 / 开新回合即清空）。 */}
+            {undoInfo && !busy && (
+              <div className="undo-bar">
+                <span className="ub-text">
+                  本次任务改动了 {undoInfo.count} 个文件
+                  {undoInfo.untouched ? `（另有 ${undoInfo.untouched} 处未镜像）` : ''}
+                </span>
+                <button type="button" className="ub-btn" onClick={handleUndoChanges}>
+                  ↩ 撤销改动
+                </button>
+                <button
+                  type="button"
+                  className="ub-dismiss"
+                  title="留着改动，关闭这条提示"
+                  onClick={() => setUndoInfo(null)}
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+            {undoNote && !busy && (
+              <div className="undo-note">{undoNote}</div>
             )}
             {/* 待执行队列：当前任务完成后自动依次执行（FIFO）。可撤销尚未开始的任务。 */}
             {queue.length > 0 && (

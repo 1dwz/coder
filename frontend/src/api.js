@@ -202,6 +202,23 @@ export const retryRun = (runId) =>
   api(`/api/runs/${encodeURIComponent(runId)}/retry`, { method: 'POST', body: '{}' })
 
 /**
+ * 本任务改过哪些文件（快照清单）。返回 `{ run_id, changes: [...], undoable }`。
+ *
+ * `undoable=false` 时前端不显示撤销入口：没改过文件，或改动当初都没镜像成
+ * （超限 / 失败）——显示一个点了什么都不会发生的按钮比不显示更糟。
+ */
+export const getRunChanges = (runId) => api(`/api/runs/${encodeURIComponent(runId)}/changes`)
+
+/**
+ * 撤销本任务的文件改动（把文件恢复成任务开始前的样子）。仅终态任务，运行中返回 409。
+ *
+ * 返回 `{ run_id, did_something, results: [{status: restored|deleted|untouched|errored, ...}] }`。
+ * **逐文件**报告而不是一个整体成功标志：一处没撤回来也必须看得见。
+ */
+export const undoRun = (runId) =>
+  api(`/api/runs/${encodeURIComponent(runId)}/undo`, { method: 'POST', body: '{}' })
+
+/**
  * 后台任务清单（`run_background` 启动的 shell 进程）。
  *
  * 返回 `{ tasks: [...], stats: { total, running }, durable: false }`。
