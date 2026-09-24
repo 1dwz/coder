@@ -320,3 +320,30 @@ run 不存在、查询 run 失败、重放事件失败。它们由 `stream_error
   `GET /api/runs/<不存在的id>/events?since=0` → 应立即返回一条
   `{"seq":0,"type":"error","terminal":true,"status":"error","message":"任务不存在"}`。
 
+
+## 终态错误的恢复分档（`LlmError::recovery()`，2026-09-25 修复）
+
+**症状不是崩溃，是白付代价**：`agent::try_recover` 原先对**任何**终态 LLM 错误都执行
+「强制压缩 → 失败则降级硬裁剪 → 重试一次」。而硬裁剪是**会落库**的（把历史行标记
+`superseded_by`，替换语义），于是：
+
+- API key 填错（`Auth`）→ 压缩调用同样 401 失败 → **会话活动上下文被永久改掉** →
+  重试还是同一个 401 → 报错终止。上下文的代价付了，故障一模一样。
+- `Upstream`（含上游内嵌的 `invalid_request_error`）、`Parse` 同理。
+
+修法是把判据放回错误分类（`LlmError::is_retryable` 的注释其实早就写着
+「Overflow（上层走上下文压缩）」，只是**上层从来没匹配过 Overflow**——该变体被构造出来
+却无人消费，这本身就是线索）：
+
+| 档 | 错误 | 动作 |
+|---|---|---|
+| `Compact` | `Overflow` | 强制压缩后重试（失败降级硬裁剪） |
+| `RetryAsIs` | `Network` / `Timeout` / `RateLimit` / `Server` | **不压缩**，原样重试一次 |
+| `GiveUp` | `Auth` / `Parse` / `Upstream` | 只发可读 error 事件，不重试 |
+
+- `RetryAsIs` 的集合**复用 `is_retryable()`**，不再抄第二份：两处各写一份就会漂移到
+  「既不可自动重试、又要求原样重试一次」的矛盾态。护栏：`llm::tests::恢复分档与可重试集合不冲突`。
+- 护栏：`agent::tests::非溢出错误只报错不动上下文`（断言返回 false、`recovered_once` 未被消耗、
+  内存上下文一字未动、库里 `superseded == 0`、且发出了可读 error 事件）；
+  `溢出错误仍会尝试压缩后重试` 守住「别把该救的那档一起关掉」。
+  已做反向对照：把实现改回无条件压缩 → 前者变红。

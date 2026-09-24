@@ -1918,3 +1918,172 @@ async fn 工具图片超限后库与请求体一起收敛() {
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 回归护栏：与上下文长度**无关**的错误不得改动会话上下文，只如实报错。
+///
+/// 旧行为：`try_recover` 对任何终态错误都「强制压缩 → 失败则硬裁剪（**落库**，把历史行
+/// 标记 superseded）→ 重试」。于是 API key 填错一次，就会在报错之前永久改掉这个会话的
+/// 活动上下文，而重试拿到的还是同一个 401 —— 代价付了，收益为零。
+#[tokio::test]
+async fn 非溢出错误只报错不动上下文() {
+    use crate::llm::{LlmConfig, LlmError};
+
+    let (state, dir) = test_state("recover-auth-error");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let mut msg_ids = Vec::new();
+    for (role, text) in [
+        ("user", "第一轮问题"),
+        ("assistant", "第一轮回答"),
+        ("user", "第二轮问题"),
+    ] {
+        msg_ids.push(
+            db.insert_message(
+                &sid,
+                NewMessage {
+                    role,
+                    content: Some(text),
+                    ..NewMessage::default()
+                },
+            )
+            .unwrap()
+            .id,
+        );
+    }
+    let run = db
+        .create_run(&sid, "认证失败时不该压缩上下文", None, None)
+        .unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    let cfg = LlmConfig {
+        base_url: String::new(),
+        api_key: String::new(),
+        model: "mock".into(),
+        context_window: 1000,
+        max_tokens: 0,
+        vision: false,
+        session_id: sid.clone(),
+    };
+    let mk = |role: &str, content: &str| crate::llm::ChatMessage {
+        role: role.into(),
+        content: Some(content.into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    };
+    let mut messages = vec![
+        mk("system", "S"),
+        mk("user", "第一轮问题"),
+        mk("assistant", "第一轮回答"),
+    ];
+    let mut ids = vec![None, Some(msg_ids[0]), Some(msg_ids[1])];
+    let mut recovered = false;
+
+    let ok = try_recover(
+        &state,
+        &cfg,
+        &sid,
+        &mut messages,
+        &mut ids,
+        &[],
+        &sink,
+        &mut recovered,
+        &LlmError::Auth("401: bad key".into()),
+    )
+    .await;
+
+    assert!(!ok, "认证失败不该进入重试（重试还是同一个 401）");
+    assert!(
+        !recovered,
+        "没做任何恢复动作，也就不该消耗那唯一一次重试机会"
+    );
+    assert_eq!(messages.len(), 3, "内存里的上下文必须一字未动");
+    assert_eq!(ids.len(), 3, "messages 与 msg_ids 必须仍等长");
+    assert_eq!(
+        db.message_stats().unwrap().superseded,
+        0,
+        "库里一条历史都不许被标记为已取代"
+    );
+    // 但必须让用户看到失败原因，而不是静默终止
+    let events = db.list_run_events(&run.id, 0).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.payload.contains("认证失败") && e.payload.contains("\"error\"")),
+        "要向前端发出可读的 error 事件，实际事件：{:?}",
+        events.iter().map(|e| &e.payload).collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 溢出错误仍必须走强制压缩（分档不能把该救的也一起关掉）。
+/// 这里 `base_url` 为空 → 压缩调用必失败 → 降级为硬裁剪并落库，正是「确实在动手」的证据。
+#[tokio::test]
+async fn 溢出错误仍会尝试压缩后重试() {
+    use crate::llm::{LlmConfig, LlmError};
+
+    let (state, dir) = test_state("recover-overflow");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let first = db
+        .insert_message(
+            &sid,
+            NewMessage {
+                role: "user",
+                content: Some("第一轮问题"),
+                ..NewMessage::default()
+            },
+        )
+        .unwrap()
+        .id;
+    let run = db.create_run(&sid, "溢出时要压缩重试", None, None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    let cfg = LlmConfig {
+        base_url: String::new(),
+        api_key: String::new(),
+        model: "mock".into(),
+        // 故意给极小的窗口：降级硬裁剪会真的丢弃历史行
+        context_window: 40,
+        max_tokens: 0,
+        vision: false,
+        session_id: sid.clone(),
+    };
+    let mk = |role: &str, content: &str| crate::llm::ChatMessage {
+        role: role.into(),
+        content: Some(content.into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    };
+    let long = "很长".repeat(60);
+    let mut messages = vec![mk("system", "S"), mk("user", &long), mk("user", &long)];
+    let mut ids = vec![None, Some(first), None];
+    let mut recovered = false;
+
+    let ok = try_recover(
+        &state,
+        &cfg,
+        &sid,
+        &mut messages,
+        &mut ids,
+        &[],
+        &sink,
+        &mut recovered,
+        &LlmError::Overflow("maximum context length".into()),
+    )
+    .await;
+
+    assert!(ok, "溢出必须进入「压缩后重试」");
+    assert!(recovered, "唯一一次恢复机会被用掉");
+    assert_eq!(
+        messages.len(),
+        ids.len(),
+        "压缩/裁剪后 messages 与 msg_ids 必须仍等长"
+    );
+    // 本用例只钉「溢出这一档确实走了恢复分支」。压缩到底裁没裁动，由
+    // `硬裁剪后消息与id对齐且检查点在序列中` 那个用例负责，不在此处重复断言。
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

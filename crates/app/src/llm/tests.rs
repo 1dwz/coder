@@ -885,3 +885,61 @@ async fn 会话id请求头随流式与非流式请求发出() {
         "三条请求都必须保留 Authorization（bearer_auth 不能被覆盖掉）"
     );
 }
+
+/// 终态错误的「要不要恢复、怎么恢复」分档。
+///
+/// 核心是 `Auth` 必须落在 `GiveUp`：曾经 `agent::try_recover` 对**任何**错误都
+/// 「强制压缩 → 失败则硬裁剪（会落库，把历史标记 superseded）→ 再重试」。
+/// 于是 API key 填错一次，就会在报错之前永久改掉这个会话的活动上下文，
+/// 而重试得到的还是同一个 401 —— 代价付了，收益为零。
+#[test]
+fn 错误恢复分档_只有溢出值得压缩_认证类直接放弃() {
+    assert_eq!(LlmError::Overflow("x".into()).recovery(), Recovery::Compact);
+    // 瞬时故障：原样重试一次有意义，但**不该**动上下文
+    for e in [
+        LlmError::Network("x".into()),
+        LlmError::Timeout("x".into()),
+        LlmError::Server("x".into()),
+        LlmError::RateLimit {
+            retry_after: None,
+            detail: "x".into(),
+        },
+    ] {
+        assert_eq!(e.recovery(), Recovery::RetryAsIs, "{e}");
+    }
+    // 压缩与重试都改变不了结果
+    for e in [
+        LlmError::Auth("401".into()),
+        LlmError::Parse("bad json".into()),
+        LlmError::Upstream("invalid_request_error".into()),
+    ] {
+        assert_eq!(e.recovery(), Recovery::GiveUp, "{e}");
+    }
+}
+
+/// 分档必须与 `is_retryable` 保持一致：两处的集合若各自漂移，就会出现
+/// 「既不可自动重试、又要求原样重试一次」这种自相矛盾的中间态。
+#[test]
+fn 恢复分档与可重试集合不冲突() {
+    let all = [
+        LlmError::Network("x".into()),
+        LlmError::Timeout("x".into()),
+        LlmError::RateLimit {
+            retry_after: None,
+            detail: "x".into(),
+        },
+        LlmError::Server("x".into()),
+        LlmError::Auth("x".into()),
+        LlmError::Overflow("x".into()),
+        LlmError::Parse("x".into()),
+        LlmError::Upstream("x".into()),
+    ];
+    for e in all {
+        let expect = match e.recovery() {
+            Recovery::RetryAsIs => true,
+            // Overflow 由上层压缩后再试，不在「自动重试」集合里；GiveUp 一律不重试
+            Recovery::Compact | Recovery::GiveUp => false,
+        };
+        assert_eq!(e.is_retryable(), expect, "{e}：两个判据对不上");
+    }
+}

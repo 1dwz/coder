@@ -177,6 +177,34 @@ impl LlmError {
             _ => None,
         }
     }
+
+    /// 轮次循环拿到**终态**错误后该怎么办（`agent::try_recover` 的唯一判据）。
+    ///
+    /// 为什么必须分三档而不是「出错就压缩再试」：强制压缩失败会降级成**落库的硬裁剪**
+    /// （把历史行标记 `superseded_by`，替换语义），于是「API key 填错」这种与上下文长度
+    /// 毫无关系的故障，会在报错之前永久改掉这个会话的活动上下文——而重试必然还是同一个
+    /// 401，什么也没换来。
+    pub fn recovery(&self) -> Recovery {
+        if matches!(self, LlmError::Overflow(_)) {
+            return Recovery::Compact;
+        }
+        // 瞬时故障：原样再试一次有意义（`is_retryable` 就是这份集合的唯一定义）。
+        if self.is_retryable() {
+            return Recovery::RetryAsIs;
+        }
+        Recovery::GiveUp
+    }
+}
+
+/// [`LlmError::recovery`] 的三档答案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    /// 上下文溢出：强制压缩后重试。
+    Compact,
+    /// 瞬时故障（网络/超时/限流/5xx）：**不压缩**，原样重试一次。
+    RetryAsIs,
+    /// 压缩与重试都改变不了结果（认证失败、响应解析失败、请求本身不合法）：直接如实报错。
+    GiveUp,
 }
 
 /// 上下文溢出关键词（小写匹配，覆盖常见中转站措辞）。

@@ -17,8 +17,8 @@ use crate::context::{self, CompactionConfig};
 use crate::llm::{ChatMessage, LlmConfig, LlmError, ToolSchema};
 use crate::runs::RunSink;
 use crate::state::{AppState, SharedState};
-/// 溢出/中断恢复：强制压缩（忽略 needs_compaction 阈值判断）后允许重试。
-/// 返回 true 表示已恢复可重试；false 表示恢复次数已用尽，错误已上报应终止。
+/// 溢出/中断恢复：按 [`LlmError::recovery`] 决定「强制压缩后重试」「原样重试一次」还是放弃。
+/// 返回 true 表示已恢复可重试；false 表示恢复次数已用尽（或本就不该恢复），错误已上报应终止。
 // 与 stream_round 同一批上下文 + 触发恢复的错误；理由同上。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn try_recover(
@@ -36,10 +36,28 @@ pub(super) async fn try_recover(
         let _ = sink.emit(&ChatEvent::error(format!("LLM 调用失败: {e}")));
         return false;
     }
-    *recovered_once = true;
-    tracing::warn!("LLM 调用失败（{e}），执行强制压缩后重试（仅此一次）");
-    force_compact(state, cfg, session_id, messages, msg_ids, schemas, sink).await;
-    true
+    // 判据来自错误分类本身，而不是「拿到错误就压缩」。旧实现无条件强制压缩：一次 401
+    // （key 填错）会先压缩、压缩调用同样 401 失败、于是降级成**落库的硬裁剪**，再把原请求
+    // 重试一次仍 401 —— 会话的活动上下文被永久改掉，而故障一模一样。
+    match e.recovery() {
+        crate::llm::Recovery::GiveUp => {
+            tracing::warn!(run = %sink.run_id(), "LLM 调用失败且压缩救不了（{e}），如实报错");
+            let _ = sink.emit(&ChatEvent::error(format!("LLM 调用失败: {e}")));
+            false
+        }
+        crate::llm::Recovery::Compact => {
+            *recovered_once = true;
+            tracing::warn!("上下文溢出（{e}），执行强制压缩后重试（仅此一次）");
+            force_compact(state, cfg, session_id, messages, msg_ids, schemas, sink).await;
+            true
+        }
+        crate::llm::Recovery::RetryAsIs => {
+            *recovered_once = true;
+            // 瞬时故障（网络/超时/限流/5xx）：原样再试一次就够，压缩既帮不上忙还会动库。
+            tracing::warn!("上游瞬时故障（{e}），不压缩上下文、原样重试一次");
+            true
+        }
+    }
 }
 
 /// 强制压缩（忽略阈值判断）：LLM 摘要压缩成功后按替换语义入库；
