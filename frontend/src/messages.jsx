@@ -238,6 +238,9 @@ export const MessageView = React.memo(function MessageView({ msg }) {
   if (msg.role === 'assistant') {
     const text = (msg.content || '').trim()
     if (!text) return null
+    // finish_task 追问造成的逐字复述：库里两行都在（审计事实），但同一段话只渲染一次。
+    // 标记出自 `messageDecorate.js`，实时与刷新两条路径都过它，所以两种视图不会分叉。
+    if (msg.dup_text) return null
     return <div className="msg-assistant"><AssistantBody msg={msg} /></div>
   }
   if (msg.group_start) {

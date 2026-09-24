@@ -21,7 +21,7 @@ import { hasAnyRunningSession } from './sessionRunning.js'
 import { OFFLINE_MESSAGE, classifyRunStatus, isTransportError, isViewStale, isRunActive } from './connectivity.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
 import { isAtBottom, shouldFollow } from './scrollStick.js'
-import { fmtToken, cacheHitRate, parseJson } from './format.js'
+import { fmtToken, cacheHitRate } from './format.js'
 import { fileToImage, pickImageFiles, ACCEPT_IMAGE_ATTR } from './images.js'
 import { Fuzzy } from './fuzzy.jsx'
 import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } from './mention.js'
@@ -32,65 +32,15 @@ import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard } from './settings
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
+import { decorateMessages } from './messageDecorate.js'
 import { WsRow, SessionRow, ToolsModalBody } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
 
-/// 消息装饰：为渲染补充展示派生字段（不改后端数据）：
-/// 1. 同轮（同一 assistant tool_calls）并发的多个 tool 消息，首个标记 group_start + group_size，
-///    渲染时插入「本轮 N 个工具并行执行」分组头，避免被读成先后依赖。
-/// 2. run_background 启动的后台任务与后续 wait_task / get_task_output / kill_task 关联：
-///    按 task_id 精确匹配（从 run_background 的 tool_result 提取），
-///    把后台命令注入 wait 系卡片（msg.bg_cmd），摘要不再显示裸 task_id。
-///
-/// **纯函数，且必须保持纯**：只返回**新对象**（`{ ...m, ...patch }`），绝不原地写 `m.group_start`。
-/// 这是 `MessageView` 用 `React.memo` 的正确性前提：若就地变异，`msg` 引用不变而内容已变，
-/// memo 会漏更新（用户看到过期的分组头/后台命令）；反之若每次都造新对象，则 memo 永远失效，
-/// 失去优化意义。返回新对象 + 调用侧 `useMemo` 缓存，两个目标同时满足。
-function decorateMessages(msgs) {
-  if (!msgs || !msgs.length) return msgs || []
-  // --- 并行分组：同一个 assistant tool_calls 轮连续排布的多个 tool 消息归为一组 ---
-  // 后端按 calls 顺序落库：assistant(带 tool_calls) → tool × N（连续）→ 下一轮 assistant/文本。
-  // 因此连续 tool 且前一个是 assistant(tool_calls) 的第一条，就是该组起点。
-  const groups = new Map()   // index → group_size
-  for (let i = 0; i < msgs.length; i++) {
-    const m = msgs[i]
-    if (m.role !== 'tool') continue
-    const prev = msgs[i - 1]
-    const isFirstAfterAssistant = prev && prev.role === 'assistant'
-    const nxtTool = msgs[i + 1] && msgs[i + 1].role === 'tool'
-    if (isFirstAfterAssistant && nxtTool) {
-      let size = 1
-      for (let j = i + 1; j < msgs.length && msgs[j].role === 'tool'; j++) size++
-      groups.set(i, size)
-    }
-  }
-  // --- 后台任务：run_background → task_id → 命令 映射（task_id 出自其 tool_result 的“任务 ID:”行）---
-  const cmdByTask = {}
-  for (const m of msgs) {
-    if (m.role !== 'tool' || m.tool_name !== 'run_background') continue
-    const res = parseJson(m.tool_result)
-    const outText = typeof res?.output === 'string' ? res.output : ''
-    const mm = /任务\s*ID[:：]\s*(\S+)/.exec(outText)
-    if (!mm) continue
-    const args = parseJson(m.tool_args) || {}
-    if (typeof args.command === 'string' && args.command.trim()) {
-      cmdByTask[mm[1]] = args.command.trim()
-    }
-  }
-  // 只有真正需要补充字段的消息才重建对象：其余保持原引用，
-  // 这样 `MessageView` 的 memo 能拦住绝大多数未变更行。
-  return msgs.map((m, i) => {
-    const patch = {}
-    const size = groups.get(i)
-    if (size) { patch.group_start = true; patch.group_size = size }
-    if (m.role === 'tool' && (m.tool_name === 'wait_task' || m.tool_name === 'get_task_output' || m.tool_name === 'kill_task')) {
-      const args = parseJson(m.tool_args) || {}
-      const id = String(args.task_id || '')
-      if (cmdByTask[id]) patch.bg_cmd = cmdByTask[id]
-    }
-    return Object.keys(patch).length ? { ...m, ...patch } : m
-  })
-}
+// ---------------- 消息装饰 ----------------
+/// 渲染派生字段的补充逻辑（并行分组头、后台任务命令关联、追问复述折叠）在
+/// `messageDecorate.js`：那里是纯函数、有行为契约单测。`App` 只负责 `useMemo` 缓存。
+
+// ---------------- 主界面 ----------------
 
 // ---------------- 工具调用：紧凑可折叠行 ----------------
 /// 本地时区日期（toISOString 是 UTC，UTC+8 早上 8 点前会显示前一天）

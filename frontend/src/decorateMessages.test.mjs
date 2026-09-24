@@ -15,48 +15,9 @@ function ok(name, cond) {
 }
 function eq(name, a, b) { ok(`${name}（${JSON.stringify(a)} === ${JSON.stringify(b)}）`, JSON.stringify(a) === JSON.stringify(b)) }
 
-// ---- 从 App.jsx 抽出 decorateMessages 的实现（保持逻辑逐字一致，只去掉 JSX 依赖） ----
-function parseJson(s) { try { return JSON.parse(s) } catch { return null } }
-
-function decorateMessages(msgs) {
-  if (!msgs || !msgs.length) return msgs || []
-  const groups = new Map()
-  for (let i = 0; i < msgs.length; i++) {
-    const m = msgs[i]
-    if (m.role !== 'tool') continue
-    const prev = msgs[i - 1]
-    const isFirstAfterAssistant = prev && prev.role === 'assistant'
-    const nxtTool = msgs[i + 1] && msgs[i + 1].role === 'tool'
-    if (isFirstAfterAssistant && nxtTool) {
-      let size = 1
-      for (let j = i + 1; j < msgs.length && msgs[j].role === 'tool'; j++) size++
-      groups.set(i, size)
-    }
-  }
-  const cmdByTask = {}
-  for (const m of msgs) {
-    if (m.role !== 'tool' || m.tool_name !== 'run_background') continue
-    const res = parseJson(m.tool_result)
-    const outText = typeof res?.output === 'string' ? res.output : ''
-    const mm = /任务\s*ID[:：]\s*(\S+)/.exec(outText)
-    if (!mm) continue
-    const args = parseJson(m.tool_args) || {}
-    if (typeof args.command === 'string' && args.command.trim()) {
-      cmdByTask[mm[1]] = args.command.trim()
-    }
-  }
-  return msgs.map((m, i) => {
-    const patch = {}
-    const size = groups.get(i)
-    if (size) { patch.group_start = true; patch.group_size = size }
-    if (m.role === 'tool' && (m.tool_name === 'wait_task' || m.tool_name === 'get_task_output' || m.tool_name === 'kill_task')) {
-      const args = parseJson(m.tool_args) || {}
-      const id = String(args.task_id || '')
-      if (cmdByTask[id]) patch.bg_cmd = cmdByTask[id]
-    }
-    return Object.keys(patch).length ? { ...m, ...patch } : m
-  })
-}
+// ---- 测的是**线上那份实现**：`App.jsx` 与 `messages.jsx` 都从该模块导入 ----
+// （此前本文件抄了一份 `decorateMessages` 来测，抄的测试拦不住真实代码的回归。）
+import { decorateMessages } from './messageDecorate.js'
 
 console.log('decorateMessages')
 
@@ -173,6 +134,108 @@ console.log('decorateMessages')
   let same = 0
   for (let i = 0; i < rows.length; i++) if (out[i] === rows[i]) same++
   ok(`1000 条无工具行全部保持原引用（实际 ${same}）`, same === 1000)
+}
+
+// 11. finish_task 追问后的**逐字复述**：只留最后一条（形状 A：两行相邻）
+{
+  const para = '这个模块的入口是 run_exec，它按轮次调用模型并在有工具调用时执行工具。'
+  const out = decorateMessages([
+    { id: 1, role: 'user', content: '讲讲 agent 循环' },
+    { id: 2, role: 'assistant', content: para },
+    { id: 3, role: 'assistant', content: para },
+  ])
+  ok('较早的一条被折叠（保留结论那一条）', out[1].dup_text === true)
+  ok('最后一条正文保留', !out[2].dup_text)
+  eq('折叠不删条目（必须与入参等长）', out.length, 3)
+  eq('被折叠行的正文原样保留（库是审计事实）', out[1].content, para)
+}
+
+// 12. 形状 B（实测 2026-09-25）：追问后先调工具、再把同一段正文说一遍。
+//     中间只隔「空正文的过程行」→ 仍要折叠，否则这次改动对真实缺陷无效。
+{
+  const t = 'VERBATIM-DUP-20260925-ALPHA'
+  const out = decorateMessages([
+    { id: 1, role: 'user', content: '只输出一行' },
+    { id: 2, role: 'assistant', content: t },
+    { id: 3, role: 'assistant', content: '', tool_calls: '[{"id":"c1"}]' },
+    { id: 4, role: 'tool', tool_name: 'list_dir', content: '' },
+    { id: 5, role: 'assistant', content: t },
+  ])
+  ok('隔着工具轮也折叠（过程行不打断）', out[1].dup_text === true)
+  ok('工具行本身不被标记', !out[2].dup_text && !out[3].dup_text)
+  ok('结论那一条保留', !out[4].dup_text)
+}
+
+// 13. 判据必须**保守**：以下任一条件不满足都不许折叠
+{
+  const a = '同一句话'
+  // 首尾空白差异仍算同一段（模型常多带一个换行）
+  ok('trim 后全等即算复述',
+    decorateMessages([{ id: 1, role: 'assistant', content: a }, { id: 2, role: 'assistant', content: ` ${a}\n` }])[0].dup_text === true)
+  // 跨回合（中间有 user 行）绝不折叠
+  const cross = decorateMessages([
+    { id: 1, role: 'assistant', content: a },
+    { id: 2, role: 'user', content: '再说一遍' },
+    { id: 3, role: 'assistant', content: a },
+  ])
+  ok('跨回合的同文本保留', !cross[0].dup_text && !cross[2].dup_text)
+  // 运行中插入的纠偏同样是回合边界
+  const mid = decorateMessages([
+    { id: 1, role: 'assistant', content: a },
+    { id: 2, role: 'user', content: '换个思路', mid_turn: true },
+    { id: 3, role: 'assistant', content: a },
+  ])
+  ok('中途插话之后不折叠', !mid[0].dup_text)
+  // 带 tool_calls 且**有正文**的行是「说了话又动手」：既不折叠，也打断链条
+  const both = decorateMessages([
+    { id: 1, role: 'assistant', content: a },
+    { id: 2, role: 'assistant', content: a, tool_calls: '[{"id":"c2"}]' },
+    { id: 3, role: 'tool', tool_name: 'x', content: '' },
+    { id: 4, role: 'assistant', content: a },
+  ])
+  ok('带工具调用的行不被折叠', !both[1].dup_text)
+  ok('链被打断：第 4 条不与第 1 条比较', !both[3].dup_text)
+  ok('第 1 条也不会被折叠（链已断）', !both[0].dup_text)
+  // 摘要卡隔断
+  const sum = decorateMessages([
+    { id: 1, role: 'assistant', content: a },
+    { id: 2, role: 'summary', content: '压缩摘要' },
+    { id: 3, role: 'assistant', content: a },
+  ])
+  ok('摘要卡隔断链', !sum[0].dup_text)
+  // 空正文不参与（空 assistant 由 MessageView 自己 return null）
+  const empty = decorateMessages([
+    { id: 1, role: 'assistant', content: '   ' },
+    { id: 2, role: 'assistant', content: '' },
+  ])
+  ok('空白/空正文不标折叠', !empty[0].dup_text && !empty[1].dup_text)
+  // 部分相同（前缀/包含）不算
+  const part = decorateMessages([
+    { id: 1, role: 'assistant', content: '第一句。第二句。' },
+    { id: 2, role: 'assistant', content: '第一句。' },
+  ])
+  ok('包含关系不算复述', !part[0].dup_text)
+}
+
+// 14. 三条连续复述（追问又追问）：只剩最后一条
+{
+  const t = '同一段'
+  const out = decorateMessages([
+    { id: 1, role: 'assistant', content: t },
+    { id: 2, role: 'assistant', content: t },
+    { id: 3, role: 'assistant', content: t },
+  ])
+  eq('第一条折叠', out[0].dup_text, true)
+  eq('第二条折叠', out[1].dup_text, true)
+  ok('最后一条保留', !out[2].dup_text)
+}
+
+// 15. 引用稳定性对折叠同样成立：未命中的行不得因为新判据被换成新对象
+{
+  const keep = { id: 1, role: 'assistant', content: '甲' }
+  const other = { id: 2, role: 'user', content: '乙' }
+  const out = decorateMessages([keep, other])
+  ok('普通 assistant 行保持引用', out[0] === keep && out[1] === other)
 }
 
 console.log(`\n${pass} passed, ${fail} failed`)
