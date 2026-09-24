@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import 'katex/dist/katex.min.css'
 import {
-  getSessions, getMessages, createSession, deleteSession, renameSession, togglePin, getPins, getAgents, setSessionModel,
+  getSessions, getMessages, createSession, deleteSession, renameSession, sessionExists, togglePin, getPins, getAgents, setSessionModel,
   getWorkspaceNames, renameWorkspace,
   getSettings, putSettings, getTools, getSkills, getFiles, getHealth,
   getRules, getSessionTokens,
@@ -18,6 +18,7 @@ import {
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
+import { shouldProbe, probeAction } from './sessionGone.js'
 import { OFFLINE_MESSAGE, classifyRunStatus, isTransportError, isViewStale, isRunActive } from './connectivity.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
 import { isAtBottom, shouldFollow } from './scrollStick.js'
@@ -178,6 +179,7 @@ export default function App() {
   const busyRef = useRef(false)                        // busy 镜像：定时器回调里读最新值
   busyRef.current = busy
   const currentIdRef = useRef(null)                    // 最新 current.id 镜像：流式回调/状态条判定是否仍对应当前会话
+  const probedSessionRef = useRef(null)                // 已就「是否被别处删除」问过后端的会话 id（一会话只问一次）
   currentIdRef.current = current?.id ?? null
 
   const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
@@ -465,8 +467,37 @@ export default function App() {
       // 这里用**已经拿到的**会话摘要顺手补齐：当前会话出现了不同的活跃 run 而本端空闲，
       // 就把它接过来（订阅事件流），与在别处发起的任务走同一条恢复路径。
       adoptRunningRunForCurrentSession(ss)
+      checkCurrentSessionGone(ss)
     })
     .catch(handleErr)
+
+  /// 当前会话是否已被「别处」删除。多设备/多标签是本项目的正式场景（局域网 + 口令）。
+  ///
+  /// 为什么必须逐个再问一次，而不是「本轮列表里没有 = 已删除」：缺席有三种可能
+  /// ① 确实在别处删了；② 刚 `createSession`，这一轮列表请求比它先发出去；
+  /// ③ 会话数超过后端 500 行上限，它被截断在列表外。只有 ① 该复位视图，
+  /// 而区分 ① 与 ②③ 的唯一凭据是后端对 `GET /api/sessions/:id` 回 404 还是 200。
+  ///
+  /// 第三种答案同样重要：探针本身失败（看门狗重启窗口、口令过期）返回 `null`，
+  /// 此时**不做任何破坏性动作** —— 把「问不到」当成「已删除」会在用户毫不知情时吃掉他的视图。
+  function checkCurrentSessionGone(list) {
+    const sid = currentIdRef.current
+    const absent = !!sid && !list.some((s) => s.id === sid)
+    // 会话在列表里 = 确认还活着：放开闸门，否则它下次真被删除时会被「只问一次」挡掉。
+    if (!absent) { probedSessionRef.current = null; return }
+    if (!shouldProbe({ currentId: sid, absent, probedId: probedSessionRef.current })) return
+    probedSessionRef.current = sid
+    sessionExists(sid).then((r) => {
+      // 两种「不是已删除」都要放开闸门，否则检测会被永久性地卡死：
+      //  - true：刚创建赶不上这一轮列表，或被后端 500 行上限截断在列表外；
+      //  - null：失联 / 5xx / 口令过期 —— 只是这一回问不到，下一轮还得再问。
+      //    不放开的话，看门狗重启过一次之后，真被删除的会话就再也发现不了了。
+      if (r !== false) { probedSessionRef.current = null; return }
+      if (probeAction({ probe: r, stillCurrent: currentIdRef.current === sid }) !== 'drop') return
+      dropCurrentView(sid)
+      setError('当前会话已在其它设备或标签页中被删除')
+    })
+  }
 
   // 置顶工作区列表：与 sessions 分开拉（置顶工作区可能没有会话，sessions 里根本看不到）。
   // 置顶请求在途时让位（保乐观更新不闪回）。拉取成功同样证明后端可达，故顺带清「失联」。
@@ -1412,25 +1443,33 @@ export default function App() {
     } catch (e) { handleErr(e) }
   }
 
+  /// 彻底放弃当前会话视图：会话已经不存在时（本端删除 / 别处删除）走这一条。
+  ///
+  /// 两处必须共用一份：本端删除后残留的撤销条会指向一个已不存在的 run（点下去必失败），
+  /// 别处删除后继续渲染则是把幽灵会话当成用户当前的工作。所以撤销状态一并清掉。
+  function dropCurrentView(sessionId) {
+    sessionEpochRef.current += 1 // 在途响应与旧回合事件全部作废
+    closeRunSub()
+    delete draftsRef.current[sessionId]  // 会话没了，草稿不再有归属
+    turnNoRef.current += 1               // 回合代际递增：旧回合收尾不得再触碰视图
+    turnSessionIdRef.current = null
+    resetTypewriter(); resetBlocks()
+    setCurrent(null); setMessages([]); setBusy(false); setRunPhase(null)
+    restoreDraft(null)                   // 输入区清空（当前已无会话）
+    setUndoInfo(null); setUndoNote(''); setUndoOpen(false)
+    localStorage.removeItem('coder:session')
+  }
+
   async function handleDelete(s, ev) {
     ev.stopPropagation()
     try {
       const isCurrent = current?.id === s.id
       if (isCurrent) {
-        sessionEpochRef.current += 1 // 删除当前会话：在途响应与旧回合事件全部作废
+        sessionEpochRef.current += 1 // 删除当前会话：先让在途响应作废，再发请求
         closeRunSub()
       }
       await deleteSession(s.id)
-      // 清理该会话的本地草稿（会话已删，草稿不再有归属）
-      delete draftsRef.current[s.id]
-      if (isCurrent) {
-        turnNoRef.current += 1 // 回合代际递增：旧回合收尾不得再触碰视图
-        turnSessionIdRef.current = null
-        resetTypewriter(); resetBlocks()
-        setCurrent(null); setMessages([]); setBusy(false); setRunPhase(null)
-        restoreDraft(null)     // 输入区清空（当前已无会话）
-        localStorage.removeItem('coder:session')
-      }
+      if (isCurrent) dropCurrentView(s.id)
       refreshSessions()
     } catch (e) { handleErr(e) }
   }

@@ -68,6 +68,31 @@ export const getMessages = async (id, options = {}) => {
 }
 export const createSession = (cwd) => api('/api/session', { method: 'POST', body: JSON.stringify({ cwd }) })
 export const deleteSession = (id) => api(`/api/sessions/${id}`, { method: 'DELETE' })
+/**
+ * 会话存在性探针。三态，**不得**塌成布尔：
+ *  - `true`  后端确认还在；
+ *  - `false` 后端明确回答 404 = 已被删除；
+ *  - `null`  问不到（失联 / 5xx / 口令过期）。
+ *
+ * `null` 与 `false` 的区别就是本函数存在的理由：调用方据此决定要不要清掉用户正在看的
+ * 视图，把「不知道」当成「已删除」会在后端重启的那几秒里凭空吃掉一条会话界面。
+ * 因此这里不走 `api()`（它按「非 2xx 即抛」处理，正好会抹掉这个区分）。
+ */
+export async function sessionExists(id) {
+  let res
+  try {
+    res = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: 'GET' })
+  } catch {
+    return null
+  }
+  if (res.status === 401) {
+    window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT))
+    return null
+  }
+  if (res.status === 404) return false
+  if (res.ok) return true
+  return null
+}
 // 设置某会话使用的模型（会话级隔离；空 model = 清除该会话指定，回退全局）。返回 { ok, model }
 export const setSessionModel = (sessionId, model) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/model`, { method: 'POST', body: JSON.stringify({ model }) })

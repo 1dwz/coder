@@ -1181,3 +1181,32 @@ async fn 任务列表每条都带文件改动统计() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 会话存在性探针的三种答案必须互不混淆（前端据此决定要不要清掉用户正在看的视图）。
+///
+/// 最要紧的是 500 与 404 的分流：后端失联时若回 404，前端会把「问不到」当成「已删除」，
+/// 在用户毫不知情的情况下把他的会话视图清空 —— 比不探测更糟。
+#[tokio::test]
+async fn 会话探针把存在不存在与库故障分成三种答案() {
+    let (state, dir) = crate::test_support::state("session-probe");
+    let sid = state.db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = get_session_dto(State(state.clone()), AxumPath("no-such".to_string())).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch("DROP TABLE sessions;").unwrap();
+    }
+    let resp = get_session_dto(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DB 故障不得伪装成「会话已被删除」"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

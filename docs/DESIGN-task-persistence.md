@@ -123,6 +123,7 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 | `POST /api/runs/:id/cancel` | 取消 → 204 |
 | `GET /api/sessions/:id/active-run` | `{ run: {...} \| null, max_seq }`：前端挂载/切会话恢复入口 |
 | `GET /api/sessions` | 每条 Session 附 `active_run: {id,status,phase} \| null`（联查最新 run），侧栏渲染运行标记 |
+| `GET /api/sessions/:id` | 单个会话 / **存在性探针**：存在 200 + Session，不存在 404，DB 故障 500。前端据此区分「会话被别处删除」与「刚创建还没进这一轮列表 / 被列表上限截断 / 后端失联」，只在确认 404 时复位视图 |
 | `DELETE /api/sessions/:id` | 先 cancel 该会话活跃 run + 删 runs/run_events，再删原表 |
 
 SSE handler 伪码：

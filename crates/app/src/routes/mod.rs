@@ -34,7 +34,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/auth/rotate", post(crate::auth::rotate))
         .route("/api/session", post(create_session))
         .route("/api/sessions", get(list_sessions))
-        .route("/api/sessions/:id", delete(delete_session))
+        .route(
+            "/api/sessions/:id",
+            get(get_session_dto).delete(delete_session),
+        )
         .route("/api/sessions/:id/model", post(set_session_model))
         .route("/api/sessions/:id/rename", post(rename_session))
         .route("/api/pins", get(list_pins))
@@ -183,6 +186,25 @@ async fn list_sessions(
                 .collect();
             Json(dtos).into_response()
         }
+        Err(e) => server_err(e),
+    }
+}
+
+/// 单个会话的读取 / **存在性探针**（`GET /api/sessions/:id`）。
+///
+/// 存在的理由：前端轮询到「当前打开的会话不在列表里」时，需要区分三种情况
+/// ——「它在别处被删了」「它刚创建还没来得及进这一轮列表」「它在 500 行上限之外」。
+/// 光靠列表回答不了，必须有逐个问的能力。
+///
+/// 状态码严格分流（同本模块其它会话端点）：不存在 **404**、DB 故障 **500**。
+/// 把 500 塌成 404 会让前端在「后端失联」时误判成「会话被删」，然后清掉用户正在看的视图。
+async fn get_session_dto(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.db.get_session(&id) {
+        Ok(Some(s)) => Json(s).into_response(),
+        Ok(None) => session_not_found(),
         Err(e) => server_err(e),
     }
 }
