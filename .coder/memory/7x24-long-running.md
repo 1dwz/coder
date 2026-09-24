@@ -65,6 +65,20 @@
   护栏：`health::tests::mcp失败时快照降级`。
 - Windows 下 RSS 经 `GetProcessMemoryInfo`（`windows-sys` 的 `Win32_System_ProcessStatus` + `Win32_System_Threading` 两个 feature）；非 Windows 返回 0。
 
+### 健康读数的**消费侧**（2026-09-25 补，做 UI 卡片时踩到）
+
+- 读数是给人看的，但**降级时端点返回 503**（这是给 watchdog 的正确契约，别改）。
+  任何按「非 2xx 即失败」处理的前端封装，都会**恰好在服务器最不正常的时候什么都看不到**。
+  `api.js::getHealth` 因此刻意绕开通用的 `api()`：能解析出 JSON 就算取到了，
+  状态由 `status` 字段表达；拿不到可读响应体才算失败。护栏：
+  `storageStats.test.mjs` 的「降级时的 503 仍要交出读数」。
+- 界面上的读数必须带**判据**而不是裸数字（`wal_bytes > main_bytes` 是瞬态还是危险，
+  只有写判据的人知道）；投影逻辑在 `frontend/src/storageStats.js`（纯函数、有单测）。
+- **「读不到」一律显示 `—`，不得显示 0**。后端刻意用 `null` 区分故障与健康值
+  （`active_run_count` / `message_stats` 那一类），界面抹平它就是伪装健康。
+- 只在进入对应分区时拉一次 + 手动刷新，不进全局轮询：容量是趋势读数，不是秒级状态。
+- 入口：**设置 → 存储**（导航徽标只在有项需留意时出现，避免常驻红点＝见红麻木）。
+
 ### autopilot 终态任务与结果文件的有界性
 
 - 问题：`autopilot_tasks` 只在建任务时 INSERT、`<数据目录>/autopilot/<task_id>.json` 只在终态写入，**二者原先都没有任何删除路径**（实测：全仓库无 `DELETE FROM autopilot_tasks`、无对应 `remove_file`）→ 长期运行磁盘与表行数无界增长。
