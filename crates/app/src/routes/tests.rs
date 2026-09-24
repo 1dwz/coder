@@ -1,7 +1,7 @@
 //! `routes` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被 650 行测试淹没）。
 
     use super::*;
-    use super::runs::{InputReq, QueueReq, RunEventsQuery, stream_error_payload, terminal_event_payload};
+    use super::runs::{InputReq, QueueReq, RunEventsQuery, TaskListQuery, stream_error_payload, terminal_event_payload};
     use axum::http::HeaderMap;
     use axum::extract::FromRequestParts;
     use axum::extract::Query;
@@ -236,6 +236,44 @@
                     .await
                     .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
             assert_eq!(q.include_superseded, want, "qs={qs:?}");
+        }
+    }
+
+    /// 回归护栏：`/api/runs` 的 `include_subagents` 与 `include_superseded` 同一宽松口径。
+    ///
+    /// 实测踩点：`?include_subagents=1` 曾整条请求 400
+    /// （`Failed to deserialize query string: provided string was not true or false`），
+    /// 而同一套路由里 `include_superseded` 早已放宽——两个同名参数行为不同比严格更难预测。
+    #[tokio::test]
+    async fn include_subagents_也接受0和1() {
+        let cases: [(&str, bool); 6] = [
+            ("include_subagents=0", false),
+            ("include_subagents=1", true),
+            ("include_subagents=false", false),
+            ("include_subagents=true", true),
+            ("include_subagents=yes", true),
+            ("", false), // 缺省：默认只看用户提交的任务
+        ];
+        for (qs, want) in cases {
+            let req = Request::builder().uri(format!("/?{qs}")).body(()).unwrap();
+            let (mut parts, _) = req.into_parts();
+            let q = <Query<TaskListQuery> as FromRequestParts<()>>::from_request_parts(
+                &mut parts, &(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
+            assert_eq!(q.include_subagents, want, "qs={qs:?}");
+        }
+        // 非法值仍必须报错（宽松不等于来者不拒：拼错的 `ture` 静默当 false 会给出错列表）
+        for bad in ["include_subagents=ture", "include_subagents=2"] {
+            let req = Request::builder().uri(format!("/?{bad}")).body(()).unwrap();
+            let (mut parts, _) = req.into_parts();
+            assert!(
+                <Query<TaskListQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &())
+                    .await
+                    .is_err(),
+                "{bad} 应被拒绝"
+            );
         }
     }
 

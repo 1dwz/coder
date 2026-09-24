@@ -171,8 +171,10 @@ pub(super) struct TaskListQuery {
     /// 返回条数上限（默认 50，夹到 1..=200）
     #[serde(default)]
     pub(super) limit: Option<i64>,
-    /// 是否包含子代理子会话的任务（默认 false：它们不是用户提交的任务）
-    #[serde(default)]
+    /// 是否包含子代理子会话的任务（默认 false：它们不是用户提交的任务）。
+    /// 与 `include_superseded` 同一宽松口径（`1`/`0`/`yes`/`no` 都认）：
+    /// 只认 `true`/`false` 会把 `?include_subagents=1` 整条请求顶成 400。
+    #[serde(default, deserialize_with = "super::de_bool_or_int")]
     pub(super) include_subagents: bool,
 }
 

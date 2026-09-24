@@ -228,7 +228,7 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
-| `/api/runs` | GET | 任务列表。query：`session_id`、`status`（逗号分隔多值）、`limit`（默认 50，夹到 1–200）、`include_subagents`。返回 `{ runs, limit, stats: { active, queued, active_entries } }` |
+| `/api/runs` | GET | 任务列表。query：`session_id`、`status`（逗号分隔多值）、`limit`（默认 50，夹到 1–200）、`include_subagents`（`1`/`0`/`true`/`false`/`yes`/`no` 均可，默认 false）。返回 `{ runs, limit, stats: { active, queued, active_entries } }` |
 | `/api/runs/:id/retry` | POST | 重试一个**终态**任务：复制其原始输入（正文 + 图片）建新 run。非终态 → 409；不存在 → 404；成功 → 202 `{ run }` |
 | `/api/tasks` | GET | 后台任务清单。query：`status`、`limit`（默认 100，夹到 1–500）。返回 `{ tasks, stats: { total, running }, durable: false }` |
 | `/api/tasks/:id/cancel` | POST | 终止后台任务（整个进程树），幂等；不存在 → 404 |

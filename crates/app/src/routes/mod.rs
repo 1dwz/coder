@@ -298,7 +298,12 @@ fn default_true() -> bool {
 }
 
 /// 宽松布尔：`true`/`1`/`yes` → true，`false`/`0`/`no` → false（否则反序列化错误）。
-fn de_bool_or_int<'de, D>(d: D) -> Result<bool, D::Error>
+///
+/// 路由层**所有**布尔查询参数共用这一个实现：`?include_subagents=1` 这类写法太自然
+/// （curl/shell 里到处是 1/0），而 axum 默认的 `bool` 反序列化只认 `true`/`false`，
+/// 直接把整条列表请求顶成 400。此前 `include_superseded` 已因同样的抱怨放宽过，
+/// 两处口径不同就是「文档没写清」之外的第二个坑。
+pub(super) fn de_bool_or_int<'de, D>(d: D) -> Result<bool, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
