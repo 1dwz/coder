@@ -15,6 +15,24 @@
   `target\release\coder.exe` 与 `dist\coder\coder.exe` 的 `Get-FileHash` 相等，
   且 `Get-Process coder` 的 `StartTime` ≈ `dist\coder\coder.exe` 的 `LastWriteTime`。
 
+## 静态门禁一键检查：`check.ps1`（构建之前先跑它）
+
+```powershell
+pwsh ./check.ps1            # 全部 5 项：fmt / clippy / Rust 测试 / 前端契约测试 / 前端构建
+pwsh ./check.ps1 -Fast      # 只跑 fmt + clippy（约 20s，边写边查）
+pwsh ./check.ps1 -Backend   # 只跑 Rust 侧三项
+pwsh ./check.ps1 -Frontend  # 只跑前端两项
+```
+
+- **退出码 = 失败步骤数**（0 全绿）。一步失败**不中断后续**，一次跑完能看全部问题。
+- 存在的理由：门禁不会自己保持绿色。`cargo fmt` 门禁红了一段时间才被发觉
+  （2026-09-25 恢复，见 `代码质量基线.md`），根因就是「没有一条命令会让人顺手跑一遍」。
+- clippy 用 `-D warnings`：告警即失败，不留「以后再修」。
+- 与 `build.ps1` 的分工：`check.ps1` **只验证不部署**（不产 `.new`、不触发看门狗重启）；
+  交付/自迭代仍走 `pwsh ./build.ps1`。改完源码的顺序是「check → build」。
+- 已验证它会红（不是摆设）：往 `auth.rs` 追加一段不合规矩的代码 →
+  `-Fast` 退出码非 0 并打印 FAIL。
+
 ## 强制使用 build.ps1 构建
 
 构建一律经 `build.ps1`。不要把产物直接写到 `dist\coder\coder.exe`——该文件被运行中的服务器占用，直接覆盖会因文件被锁而失败。
