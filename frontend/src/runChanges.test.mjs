@@ -186,6 +186,72 @@ t('run 级与会话级端点的路径与后端注册一致（id 需转义）', a
   assert.equal(seen[1], '/api/runs/r%201/changes')
 })
 
+// ---------------- 跨语言契约：后端的 kind 是唯一事实源 ----------------
+
+// 快照的 `kind` 取值一共有四份副本：`snapshots.rs` 的常量、`is_recoverable` 的判据、
+// 本模块的 `RECOVERABLE`/`KIND_LABEL`、以及 `docs/CONFIGURATION.md` 的措辞。
+// 此前靠注释里一句「改一处必须改另一处」维系 —— 那是人工约定，后端新增一种 kind 时
+// 前端只会把它的 `recoverable` 判成 false（撤销按钮安静地消失）而测试全绿。
+// 这里改成从 Rust 源码解析出真实集合，让不同步变成一条会 FAIL 的断言。
+import { readFileSync } from 'node:fs'
+
+const SNAPSHOTS_RS = new URL('../../crates/app/src/snapshots.rs', import.meta.url)
+const CONFIG_MD = new URL('../../docs/CONFIGURATION.md', import.meta.url)
+
+/** 解析 `pub const KIND_X: &str = "y"`，并在解析不出时直接失败（静默空集合 = 假护栏）。 */
+function backendKinds() {
+  const src = readFileSync(SNAPSHOTS_RS, 'utf8')
+  const byName = new Map()
+  for (const m of src.matchAll(/pub const (KIND_[A-Z_]+): &str = "([^"]+)"/g)) {
+    byName.set(m[1], m[2])
+  }
+  assert.ok(byName.size >= 4, `后端 kind 常量解析异常（只找到 ${byName.size} 个），断言已无意义`)
+  const fn = src.match(/fn is_recoverable[\s\S]*?matches!\(\s*kind,\s*([^)]+?)\s*\)/)
+  assert.ok(fn, '解析不到 is_recoverable 的 matches! 判据，后端写法变了要同步改这里')
+  const recoverable = new Set(
+    fn[1]
+      .split('|')
+      .map((t) => t.trim())
+      .map((name) => {
+        const v = byName.get(name)
+        assert.ok(v, `is_recoverable 里的 ${name} 没有对应的 KIND_ 常量`)
+        return v
+      }),
+  )
+  return { all: [...byName.values()], recoverable }
+}
+
+t('后端每种 kind 在前端都有标签，且可撤销判据与 is_recoverable 逐字一致', () => {
+  const { all, recoverable } = backendKinds()
+  const seen = summarizeChanges(all.map((k) => ({ path: `D:/w/${k}.txt`, kind: k })))
+  const labels = new Set()
+  for (const f of seen.files) {
+    // 「未知」是兜底、原样显示 kind 也是兜底：后端新增一种 kind 时界面必须给出真措辞，
+    // 否则清单上会出现一行用户看不懂的英文内部值（而测试仍会全绿）。
+    assert.ok(
+      f.label && f.label !== '未知' && f.label !== f.kind,
+      `kind ${f.kind} 没有界面措辞（当前显示为「${f.label}」）`,
+    )
+    assert.ok(!labels.has(f.label), `kind ${f.kind} 的标签「${f.label}」与另一种重名，界面上分不出来`)
+    labels.add(f.label)
+    assert.equal(
+      f.recoverable,
+      recoverable.has(f.kind),
+      `kind ${f.kind} 的可撤销判据与后端 is_recoverable 不一致`,
+    )
+  }
+  // 集合双向相等：前端数出的 mirrored 必须正好是后端认为可撤销的那几种。
+  assert.equal(seen.mirrored, recoverable.size, 'mirrored 与后端可撤销种类数不符')
+})
+
+t('文档把每种后端 kind 都写了出来（新增 kind 不许只改代码）', () => {
+  const { all } = backendKinds()
+  const doc = readFileSync(CONFIG_MD, 'utf8')
+  for (const k of all) {
+    assert.ok(doc.includes(`\`${k}\``), `docs/CONFIGURATION.md 未提及 kind ${k}`)
+  }
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {
