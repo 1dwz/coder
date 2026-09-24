@@ -164,6 +164,11 @@ async fn mcp失败时快照降级() {
         after["status"], "degraded",
         "MCP 失败必须降级（路由据此返回 503）: {after}"
     );
+    assert_eq!(
+        after["degraded_because"],
+        serde_json::json!(["mcp_failed"]),
+        "降级必须说清是哪条判据触发的：DB 探针失败与外部 MCP 没连上该做的事完全不同: {after}"
+    );
     assert!(
         after["mcp"]["failed"].as_u64().unwrap() >= 1,
         "failed 为真实读数: {after}"
@@ -203,6 +208,11 @@ async fn 插件失败时快照降级() {
     assert_eq!(after["plugins"]["total"], 1);
     assert_eq!(after["plugins"]["idle"], 0);
     assert_eq!(after["db"]["ok"], true, "降级只因插件失败");
+    assert_eq!(
+        after["degraded_because"],
+        serde_json::json!(["plugins_failed"]),
+        "判据码要指名道姓，别把插件失败混报成 MCP 失败: {after}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -225,9 +235,31 @@ async fn 完整性失败时快照降级() {
     assert_eq!(snap["db"]["integrity_ok"], false);
     assert_eq!(snap["db"]["ok"], true, "探针仍正常，降级只因完整性失败");
     assert_eq!(snap["plugins"]["total"], 0, "插件指标为真实读数");
+    assert_eq!(
+        snap["degraded_because"],
+        serde_json::json!(["integrity_check_failed"]),
+        "完整性失败要与探针失败分开报: {snap}"
+    );
 
     // 复原：清除覆盖，避免污染同进程其它测试的读数
     crate::db::clear_integrity_status_for_test();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 正常时必须明确回答「没有任何判据触发」，而不是缺字段——前端据此区分「健康」与「旧服务」。
+#[tokio::test]
+async fn 健康时降级判据清单为空数组() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state("coder-health-ok-reasons");
+    assert!(state.db.health_probe().is_ok());
+    crate::db::clear_integrity_status_for_test();
+    let snap = snapshot(&state).await;
+    assert_eq!(snap["status"], "ok", "{snap}");
+    assert_eq!(
+        snap["degraded_because"].as_array().map(|a| a.len()),
+        Some(0),
+        "ok 时也要给出空的判据数组: {snap}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

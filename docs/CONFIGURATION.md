@@ -291,6 +291,8 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 | 读数 | 含义 |
 | --- | --- |
+| `status` | `ok` / `degraded`。**`degraded` 时端点返回 503**，但响应体仍是完整读数 |
+| **`degraded_because`** | 触发降级的**判据码**数组（正常时为空数组）：`db_probe_failed` / `integrity_check_failed` / `mcp_failed` / `plugins_failed`。只有一个 `"degraded"` 的报告会让我把两件性质完全不同的事混成同一条命令：DB 探针失败=数据路径坏了要立刻处理；某个外部 MCP 没连上=少一批工具、进程本身正常（配置指向一个本机不存在的可执行文件时它会**永远**停在 degraded）。**要不要重启进程只取决于这个区分** |
 | `runs.active_entries` | 内存活跃订阅数（长期上涨即 entry 未释放） |
 | `runs.queued_total` | 全局待执行队列深度（队列堆积的唯一全局信号） |
 | `messages.total` / `.superseded` | 消息行数 / 其中被压缩取代的行数（替换语义，只增不减） |

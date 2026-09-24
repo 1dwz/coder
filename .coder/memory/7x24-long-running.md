@@ -63,6 +63,15 @@
   「健康」与「活着但不可用」。降级条件：DB 探针失败、完整性校验 `Some(false)`、
   插件 `failed > 0`、**MCP `failed > 0`**（idle/lazy 未连不算 failed）。
   护栏：`health::tests::mcp失败时快照降级`。
+- **`degraded_because`（判据码数组）是这份报告能指导行动的前提**（2026-09-25 补）：
+  `db_probe_failed` / `integrity_check_failed` / `mcp_failed` / `plugins_failed`，
+  正常时是空数组（不是缺字段——前端要能区分「健康」与「旧服务没这个字段」）。
+  起因是实测：本机 `ida-pro-mcp` 配置指向一个不存在的可执行文件，于是 `/api/health`
+  **永远** 503 `degraded`，而报告上只有 `"degraded"` 一个字 —— 分不清「数据路径坏了要立刻处理」
+  与「少一批外部工具，进程本身好好的」，而**要不要重启进程恰好只取决于这个区分**。
+  护栏：`health::tests::健康时降级判据清单为空数组` + 三个降级用例各断言自己的码。
+  消费侧：`storageStats.js::degradedText` 把码翻成带「该做什么」的人话，填进总体状态行的 hint
+  （未知码原样报出，缺字段才退回旧文案）。
 - Windows 下 RSS 经 `GetProcessMemoryInfo`（`windows-sys` 的 `Win32_System_ProcessStatus` + `Win32_System_Threading` 两个 feature）；非 Windows 返回 0。
 
 ### 健康读数的**消费侧**（2026-09-25 补，做 UI 卡片时踩到）

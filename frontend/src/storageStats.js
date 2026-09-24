@@ -41,6 +41,29 @@ const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 const txt = (v) => (v == null ? UNKNOWN : String(v))
 
 /**
+ * 后端 `degraded_because` 的判据码 → 人话。
+ *
+ * 之所以值得单独翻译而不是把 JSON 里的码直接贴出来：这几件事**该做的事完全不同** ——
+ * DB 探针失败意味着数据路径坏了要立刻处理，而「某个外部 MCP 没连上」只是少一批工具，
+ * 进程本身好好的（配置里指向一个本机不存在的可执行文件时，它会永远停在 degraded）。
+ * 一句「有子项异常，看下面标红的行」把判断成本全推给读者，等于没说。
+ *
+ * 未认识的码原样列出（后端新增判据时不假装认识，也不静默吞掉）。
+ */
+export function degradedText(reasons) {
+  const LIST = {
+    db_probe_failed: '数据库探针失败（数据路径不可用，需立刻处理）',
+    integrity_check_failed: '数据库完整性校验未通过（数据可能已损坏）',
+    mcp_failed: '有 MCP 服务器连接失败（少一批外部工具，进程本身正常）',
+    plugins_failed: '有插件连接失败（少一批插件工具，进程本身正常）',
+  }
+  const list = Array.isArray(reasons) ? reasons : null
+  if (!list) return null                      // 旧版服务器没这个字段 → 让调用方回退
+  if (!list.length) return '没有判据触发（与 status=ok 一致）'
+  return list.map((r) => LIST[r] || `未知判据：${r}`).join('；')
+}
+
+/**
  * 把 `/api/health` 的 JSON 摊平成一张可读的表。
  *
  * 缺字段（旧版服务器、或某项查询失败）时**整行照常出现**，值为 `—`——
@@ -60,7 +83,8 @@ export function storageRows(h) {
       label: '总体状态',
       value: txt(health.status),
       hint: health.status === 'degraded'
-        ? '有子项异常，看下面标红的行'
+        // 先说清是哪条判据触发的；旧服务器没有该字段时才退回「自己看标红的行」。
+        ? (degradedText(health.degraded_because) || '有子项异常，看下面标红的行')
         : 'HTTP / 数据库 / 外部工具均正常',
       warn: health.status === 'degraded',
     },

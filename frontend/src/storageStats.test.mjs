@@ -6,7 +6,7 @@
 //   2) 判读缺失 —— `wal_bytes > main_bytes`、`integrity_ok: null` 这些数不带说明就是天书，
 //      而这台服务器历史上真出过 WAL 丢数据的事。
 import assert from 'node:assert/strict'
-import { formatBytes, formatDuration, storageRows, warnCount } from './storageStats.js'
+import { formatBytes, formatDuration, storageRows, warnCount, degradedText } from './storageStats.js'
 import { getHealth } from './api.js'
 
 const cases = []
@@ -92,6 +92,33 @@ t('健康载荷：一个红色都不许有（避免见红就麻木）', () => {
     plugins: { connected: 1, failed: 0 },
   })
   assert.equal(warnCount(rows), 0, JSON.stringify(rows.filter((r) => r.warn)))
+})
+
+t('degradedText：把判据码翻译成人话，并保留「该做什么不同」的区分', () => {
+  assert.match(degradedText(['db_probe_failed']), /立刻处理/)
+  assert.match(degradedText(['mcp_failed']), /进程本身正常/)
+  // 多条同时触发时要全部列出，不能只报第一个
+  const both = degradedText(['integrity_check_failed', 'plugins_failed'])
+  assert.match(both, /完整性/)
+  assert.match(both, /插件/)
+  assert.equal(degradedText([]), '没有判据触发（与 status=ok 一致）')
+})
+
+t('degradedText：未知判据原样报出、缺字段回退 null（不得假装认识）', () => {
+  assert.match(degradedText(['brand_new_rule']), /未知判据：brand_new_rule/)
+  assert.equal(degradedText(undefined), null)
+  assert.equal(degradedText(null), null)
+  assert.equal(degradedText('mcp_failed'), null, '非数组按缺失处理，不能把字符串逐字符当成列表')
+})
+
+t('总体状态行的 hint 会用判据文案替掉「自己看标红的行」', () => {
+  const rows = storageRows({ status: 'degraded', degraded_because: ['mcp_failed'], mcp: { failed: 1, total: 3 } })
+  const st = byLabel(rows, '总体状态')
+  assert.equal(st.warn, true)
+  assert.match(st.hint, /MCP/)
+  // 旧服务器没有该字段 → 退回原来的指路文案，而不是显示 undefined
+  const legacy = byLabel(storageRows({ status: 'degraded' }), '总体状态')
+  assert.match(legacy.hint, /看下面标红的行/)
 })
 
 t('getHealth：降级时的 503 仍要交出读数（体检报告的正文才是产品）', async () => {
