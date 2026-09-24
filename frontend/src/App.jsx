@@ -25,7 +25,7 @@ import { fmtToken, cacheHitRate } from './format.js'
 import { fileToImage, pickImageFiles, ACCEPT_IMAGE_ATTR } from './images.js'
 import { Fuzzy } from './fuzzy.jsx'
 import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } from './mention.js'
-import { IcoChevron, IcoChevronRight, IcoPlus, IcoSearch, IcoSidebar, IcoUp } from './icons.jsx'
+import { IcoChevron, IcoChevronRight, IcoEdit, IcoPlus, IcoSearch, IcoSidebar, IcoUp } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
 import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
@@ -64,7 +64,7 @@ export default function App() {
   const [wsNames, setWsNames] = useState([])  // 工作区别名列表 [{cwd,name}]（工作区级显示名，按 cwd）
   const [editingWs, setEditingWs] = useState(null)  // 正在重命名的工作区 cwd（内联输入框）
   const [editingName, setEditingName] = useState('') // 重命名输入框内容
-  const [editingSess, setEditingSess] = useState(null)      // 正在重命名的会话 id
+  const [editingSess, setEditingSess] = useState(null)      // {id, from} 正在重命名的会话与入口（'side' | 'head'）
   const [editingSessName, setEditingSessName] = useState('') // 会话标题输入框内容
   const [tools, setTools] = useState([])
   const [skills, setSkills] = useState([])
@@ -518,7 +518,8 @@ export default function App() {
         />
         {open && list.map((s) => (
           <SessionRow key={s.id} s={s} current={current}
-            editing={editingSess === s.id} editingName={editingSessName}
+            editing={editingSess?.id === s.id && editingSess.from === 'side'}
+            editingName={editingSessName}
             onOpen={openSession} onDelete={handleDelete}
             onBeginRename={beginRenameSess}
             onEditingName={setEditingSessName}
@@ -1487,9 +1488,12 @@ export default function App() {
 
   // 会话重命名：与工作区别名是两套独立的东西（别名按 cwd 共享，标题属于单条会话）。
   /// 打开某会话的重命名输入框（预填当前标题）。
-  function beginRenameSess(s, ev) {
+  ///
+  /// `from` 记住**是谁发起的**：当前会话的标题同时出现在侧栏行与聊天顶栏两处，
+  /// 不按发起方 gate，两处会各自渲染出一个输入框（各自 autoFocus，焦点最后落点随机）。
+  function beginRenameSess(s, ev, from = 'side') {
     ev?.stopPropagation()
-    setEditingSess(s.id)
+    setEditingSess({ id: s.id, from })
     setEditingSessName(s.title || '')
   }
 
@@ -1509,7 +1513,7 @@ export default function App() {
       const r = await renameSession(s.id, title)
       const applied = typeof r?.title === 'string' && r.title ? r.title : title
       setSessions((list) => list.map((x) => (x.id === s.id ? { ...x, title: applied } : x)))
-      // 当前会话的 title 只喂给桌面通知文案，不同步就会通知到旧名字。
+      // 顶栏标题、桌面通知文案都读 current.title，不同步就会继续显示/通知旧名字。
       if (current?.id === s.id) setCurrent((c) => (c && c.id === s.id ? { ...c, title: applied } : c))
     } catch (e) {
       setSessions(prev)
@@ -2263,7 +2267,34 @@ export default function App() {
         {current ? (
           <>
             <div className="chat-head">
-              <span>工作目录</span>
+              {/* 会话标题：改名后唯一的「我现在在哪条任务上」的凭据。侧栏可折叠、窄屏还会
+                  整列隐藏，所以顶栏必须自己说得出这条会话叫什么。 */}
+              {editingSess?.id === current.id && editingSess.from === 'head' ? (
+                <input
+                  className="s-name-input chat-title-input"
+                  autoFocus
+                  value={editingSessName}
+                  placeholder="会话标题"
+                  onChange={(e) => setEditingSessName(e.target.value)}
+                  onKeyDown={(e) => {
+                    e.stopPropagation()
+                    if (e.key === 'Enter') commitRenameSess(current)
+                    else if (e.key === 'Escape') commitRenameSess(current, { cancel: true })
+                  }}
+                  onBlur={() => commitRenameSess(current)}
+                />
+              ) : (
+                <span className="chat-title" title={`${current.title || '任务'}\n点铅笔图标重命名会话`}>
+                  {current.title || '任务'}
+                </span>
+              )}
+              {!(editingSess?.id === current.id && editingSess.from === 'head') && (
+                <span className="s-rename chat-rename" title="重命名会话"
+                  onClick={(e) => beginRenameSess(current, e, 'head')}>
+                  <IcoEdit size={12} />
+                </span>
+              )}
+              <span className="chat-cwd-label">工作目录</span>
               <span className="chip">{current.cwd}</span>
               <span className="spacer" />
               {/* Token 面板：输入总（实收，扣除缓存读写）· 输出总 · 缓存命中率 · 当前上下文占用/context_window。

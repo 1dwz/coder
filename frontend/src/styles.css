@@ -230,6 +230,15 @@ body {
   font: 12px/1.6 Consolas, "Cascadia Mono", monospace; max-width: 55%;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 顶栏的会话标题：侧栏可折叠、窄屏整列隐藏，所以「现在在哪条任务上」必须由顶栏自己说清。
+   与 .chip 抢宽度时标题优先（它是人读的），cwd 用 ellipsis 收缩。 */
+.chat-title {
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--text); font-size: 13px; font-weight: 600;
+}
+.chat-rename { opacity: .38; }
+.chat-head:hover .chat-rename { opacity: 1; }
+.chat-title-input { flex: 0 1 260px; min-width: 120px; font-weight: 600; }
 /* 顶栏 Token 面板：输入总实收 · 输出总 · 当前上下文占用/context_window（四段式） */
 .tokens-chip {
   display: inline-flex; align-items: center; gap: 10px; padding: 3px 12px; border-radius: 8px;
@@ -965,7 +974,7 @@ button.pk-foot:hover { color: var(--accent); }
   .ws-row .chev, .ws-plus, .ws-pin, .ws-rename { display: none; }
   .session { justify-content: center; padding-inline: 4px; }
   .s-actions { display: none; }
-  .chat-head > span:first-child, .chat-head .dim-text { display: none; }
+  .chat-cwd-label, .chat-head .dim-text { display: none; }
   .chip { max-width: 76%; }
   .sidebar-show { display: none; }
 }
@@ -1481,7 +1490,7 @@ button.pk-foot:hover { color: var(--accent); }
 
   /* --- 主区内容：压缩留白，充分利用屏宽 --- */
   .chat-head { padding: 10px 12px; gap: 7px; font-size: 12px; }
-  .chat-head > span:first-child { display: none; }   /* “工作目录”标签省空间 */
+  .chat-cwd-label { display: none; }   /* “工作目录”标签省空间（按类名，不再靠 first-child 位置） */
   .chip { max-width: 100%; flex: 1; min-width: 0; }
   .tokens-chip { gap: 6px; padding: 3px 8px; font-size: 10.5px; }
   .tokens-chip .tk { gap: 2px; }
