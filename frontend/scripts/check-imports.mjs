@@ -72,4 +72,24 @@ for (const f of files) {
   }
 }
 console.log(`---- 缺失导入数: ${problems} ----`)
-process.exit(problems > 0 ? 1 : 0)
+
+// 顺带守住另一类**静默失效**：`src/*.test.mjs` 必须登记进 package.json 的 `scripts.test`。
+// 放在这里而不是单独写一个脚本，是因为单独的脚本同样需要被登记进 test 链 —— 那正是它要防的
+// 那个遗漏（2026-09-25：sessionGone.test.mjs 已提交，注册漏在下一条提交）。
+// 漏登记的后果是：本地跑得到（文件在磁盘上），新克隆的仓库永远不跑，护栏看起来存在。
+let unregistered = 0
+if (dir === 'src') {
+  // 按**脚本自身位置**解析（scripts/ 的上一级就是 frontend/），不依赖 cwd：
+  // 这个检查可能被 `npm test`（cwd=frontend）也可能被手工从仓库根调用。
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const chain = pkg?.scripts?.test || ''
+  for (const f of files.filter((x) => /\.test\.mjs$/.test(x))) {
+    if (!chain.includes(`src/${f}`)) {
+      console.error(`UNREGISTERED  ${f}  未出现在 package.json 的 scripts.test 链里`)
+      unregistered++
+    }
+  }
+}
+
+if (problems + unregistered > 0) process.exit(1)
+process.exit(0)
