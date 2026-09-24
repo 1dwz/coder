@@ -43,6 +43,16 @@ pub const KIND_CREATE: &str = "create";
 pub const KIND_SKIPPED_LARGE: &str = "skipped_large";
 pub const KIND_FAILED: &str = "failed";
 
+/// 这条登记**撤销时真的能还原出什么**吗？只有这两种能；`skipped_large` / `failed`
+/// 只是「我们知道它动过手，但没镜像成」的占位。
+///
+/// 判据必须只有一份：它同时决定 `undoable` 标志、撤销按钮显示与否，以及任务列表里
+/// 「改过 N 个文件」的可撤销角标。前端 `runChanges.js` 里的 `RECOVERABLE` 是同一份规则的
+/// 镜像，改这里时记得同步改那里。
+pub fn is_recoverable(kind: &str) -> bool {
+    matches!(kind, KIND_OVERWRITE | KIND_CREATE)
+}
+
 /// 本次调用将要写入的文件路径（原始参数值，未拼 cwd）。
 ///
 /// 两个写类工具的**路径键名不同**且 `edit_file` 支持别名与 `files[]` 批量形式，

@@ -1121,3 +1121,63 @@ async fn 会话重命名端点判归属并回显归一化标题() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `GET /api/runs` 的改动统计字段是前端角标的**契约**：每条 run 必须带
+/// `files_touched` / `undoable`，没动过文件的任务也要显式给 `0 / false`
+/// （缺字段会让前端把「未知」渲染成空白，用户分不清「没改」与「没统计」）。
+#[tokio::test]
+async fn 任务列表每条都带文件改动统计() {
+    use axum::body::to_bytes;
+    use axum::extract::Query;
+
+    let (state, dir) = crate::test_support::state("runs-change-counts");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    // 一个会话同时只允许一条未结束的任务（`runs.session_id` 上有部分唯一索引），
+    // 所以两条必须先后跑完，不能都停在 pending。
+    let talked = db.create_run(&sid, "只聊不改", None, None).unwrap();
+    db.finish_run(&talked.id, "done", None).unwrap();
+    let edited = db.create_run(&sid, "改了文件", None, None).unwrap();
+    db.record_file_snapshot(
+        &edited.id,
+        &sid,
+        "D:/w/a.txt",
+        crate::snapshots::KIND_OVERWRITE,
+        Some("D:/w/a.txt.bak"),
+        Some(3),
+    )
+    .unwrap();
+    db.finish_run(&edited.id, "done", None).unwrap();
+
+    let resp = runs::list_runs(
+        State(state.clone()),
+        Query(TaskListQuery {
+            session_id: Some(sid.clone()),
+            status: None,
+            limit: Some(50),
+            include_subagents: false,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 256 * 1024).await.unwrap()).unwrap();
+
+    let find = |id: &str| -> serde_json::Value {
+        body["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let e = find(&edited.id);
+    assert_eq!(e["files_touched"], 1, "{e}");
+    assert_eq!(e["undoable"], true, "{e}");
+    let t = find(&talked.id);
+    assert_eq!(t["files_touched"], 0, "{t}");
+    assert_eq!(t["undoable"], false, "{t}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

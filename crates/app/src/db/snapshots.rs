@@ -157,6 +157,55 @@ impl Db {
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         )?)
     }
+
+    /// 批量统计这些任务的改动登记：`run_id -> (登记文件数, 是否有可撤销项)`。
+    ///
+    /// 存在的理由是**不给 N+1**：任务列表一次要贴 100 条 run 的角标，逐条查就是
+    /// 100 次取库锁 + 100 条 SQL。没有登记的任务**不出现在 map 里**（而不是回 0），
+    /// 让调用方能区分「没动过手」与「还没查」。
+    ///
+    /// 可撤销判据用 [`crate::snapshots::is_recoverable`]，与 `GET /runs/:id/changes`
+    /// 同一份规则；两个 `kind` 字面量走绑定参数，SQL 里不写字面量，避免规则漂移。
+    pub fn file_change_counts(
+        &self,
+        run_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, (i64, bool)>> {
+        let mut out = std::collections::HashMap::new();
+        if run_ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.lock()?;
+        // ?1/?2 给两个 kind（SELECT 列表里先出现），?3.. 给 run_id 列表。
+        let ph: Vec<String> = (0..run_ids.len()).map(|i| format!("?{}", i + 3)).collect();
+        let sql = format!(
+            "SELECT run_id, COUNT(*),
+                    SUM(CASE WHEN kind = ?1 OR kind = ?2 THEN 1 ELSE 0 END)
+               FROM file_snapshots
+              WHERE run_id IN ({})
+              GROUP BY run_id",
+            ph.join(",")
+        );
+        let mut params: Vec<&dyn rusqlite::ToSql> = vec![
+            &crate::snapshots::KIND_OVERWRITE,
+            &crate::snapshots::KIND_CREATE,
+        ];
+        for id in run_ids {
+            params.push(id);
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params.as_slice(), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)? > 0,
+            ))
+        })?;
+        for row in rows {
+            let (id, total, undoable) = row?;
+            out.insert(id, (total, undoable));
+        }
+        Ok(out)
+    }
 }
 
 /// 会话删除时的级联：在**事务内**删掉这些会话的快照登记，并交出镜像路径。

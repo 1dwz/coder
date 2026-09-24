@@ -13,7 +13,7 @@
 
 import { useEffect, useState } from 'react'
 import { fmtDuration } from './format.js'
-import { RUN_STATUS, TASK_STATUS, statusMeta, isTerminalRun, agoText, oneLine } from './taskStatus.js'
+import { RUN_STATUS, TASK_STATUS, statusMeta, isTerminalRun, agoText, oneLine, fileBadge } from './taskStatus.js'
 
 function StatusChip({ map, status }) {
   const m = statusMeta(map, status)
@@ -144,10 +144,15 @@ export default function TaskPanel({
           <div className="tp-empty">{busy ? '加载中…' : '没有匹配的任务'}</div>
         ) : (
           <div className="tp-list">
-            {runs.map((r) => (
+            {runs.map((r) => {
+              const badge = fileBadge(r)
+              return (
               <div className="tp-row" key={r.id}>
                 <StatusChip map={RUN_STATUS} status={r.status} />
                 <span className="tp-text" title={r.user_content}>{oneLine(r.user_content)}</span>
+                {badge && (
+                  <span className={`tp-chip tp-${badge.tone}`} title={badge.title}>{badge.label}</span>
+                )}
                 <span className="tp-meta">{agoText(r.created_at)}</span>
                 {r.error && <span className="tp-err" title={r.error}>!</span>}
                 {onOpenSession && (
@@ -162,7 +167,8 @@ export default function TaskPanel({
                     onClick={() => onRetry(r.id)}>重试</button>
                 )}
               </div>
-            ))}
+              )
+            })}
           </div>
         )}
       </div>

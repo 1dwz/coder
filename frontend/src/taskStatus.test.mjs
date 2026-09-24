@@ -7,7 +7,7 @@
 // （例如对运行中的任务显示「重试」会造出两个并行任务），或状态显示成英文。
 
 import assert from 'node:assert/strict'
-import { RUN_STATUS, TASK_STATUS, statusMeta, isTerminalRun, agoText, oneLine } from './taskStatus.js'
+import { RUN_STATUS, TASK_STATUS, statusMeta, isTerminalRun, agoText, oneLine, fileBadge } from './taskStatus.js'
 
 const t = (name, fn) => {
   try {
@@ -94,4 +94,37 @@ t('超长截断并加省略号', () => {
 t('空输入返回空串（不抛）', () => {
   assert.equal(oneLine(null), '')
   assert.equal(oneLine(undefined), '')
+})
+
+// ---------------- fileBadge ----------------
+
+t('没给 files_touched 时不显示角标（旧后端 + 新前端不得伪装成「没改文件」）', () => {
+  assert.equal(fileBadge({}), null)
+  assert.equal(fileBadge({ status: 'done' }), null)
+  assert.equal(fileBadge({ files_touched: undefined, undoable: true }), null)
+  // 非数字一律按「不知道」处理：不得显示成 0，也不得渲染出 NaN
+  assert.equal(fileBadge({ files_touched: '3' }), null)
+  assert.equal(fileBadge({ files_touched: null }), null)
+  assert.equal(fileBadge({ files_touched: NaN }), null)
+  assert.equal(fileBadge(null), null)
+})
+
+t('0 或负数不显示：纯对话任务不该占一格', () => {
+  assert.equal(fileBadge({ files_touched: 0, undoable: false }), null)
+  assert.equal(fileBadge({ files_touched: -1, undoable: true }), null)
+})
+
+t('可撤销：文案指向会话里的撤销入口', () => {
+  const b = fileBadge({ files_touched: 3, undoable: true })
+  assert.equal(b.count, 3)
+  assert.equal(b.label, '改过 3 个文件')
+  assert.equal(b.tone, 'ok')
+  assert.match(b.title, /可在会话里撤销/)
+})
+
+t('动过手但都没镜像成：必须如实说明无法撤销，否则用户以为功能坏了', () => {
+  const b = fileBadge({ files_touched: 2, undoable: false })
+  assert.equal(b.label, '动过 2 个文件（未镜像）')
+  assert.equal(b.tone, 'warn')
+  assert.match(b.title, /无法撤销/)
 })

@@ -189,6 +189,10 @@ pub(super) struct TaskListQuery {
 ///
 /// 附带各状态的**全局计数**（不受 limit 影响）：面板据此显示「有多少在跑/排队/失败」，
 /// 而不会因为只取了最新 50 条而把计数也说成 50。
+///
+/// 每条 run 另附 `files_touched` / `undoable`（来自 `file_snapshots` 的一次批量统计）：
+/// 面板据此回答「这几条历史任务里，哪些真的动过我的文件」。**只给统计不给撤销入口** ——
+/// 撤销一条旧任务会把新任务之后的合法编辑一起覆盖掉，那是比不撤销更糟的默认能力。
 pub(super) async fn list_runs(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<TaskListQuery>,
@@ -214,8 +218,29 @@ pub(super) async fn list_runs(
         Ok(r) => r,
         Err(e) => return server_err(e),
     };
+    // 一次批量统计给整页贴「改过 N 个文件」角标（不做逐条 run 各查一次的 N+1）。
+    // 查失败一律 500，**不许**塌成「没有角标」：0 会被界面当成「这条任务没动过文件」
+    // 这样的事实陈述，那正是「把故障伪装成健康」。
+    let ids: Vec<String> = runs.iter().map(|r| r.id.clone()).collect();
+    let counts = match state.db.file_change_counts(&ids) {
+        Ok(m) => m,
+        Err(e) => return server_err(e),
+    };
+    let dtos: Vec<serde_json::Value> = runs
+        .iter()
+        .map(|r| {
+            let mut v = serde_json::to_value(r).unwrap_or(serde_json::Value::Null);
+            // 未出现在 counts 里 = 该任务没有任何改动登记（写类工具之外的纯对话任务）。
+            let (total, undoable) = counts.get(&r.id).copied().unwrap_or((0, false));
+            if let Some(o) = v.as_object_mut() {
+                o.insert("files_touched".into(), serde_json::json!(total));
+                o.insert("undoable".into(), serde_json::json!(undoable));
+            }
+            v
+        })
+        .collect();
     Json(serde_json::json!({
-        "runs": runs,
+        "runs": dtos,
         "limit": limit,
         // 全局指标（不受过滤与 limit 影响），供面板概览与「有没有卡住的」判断。
         "stats": {
@@ -635,12 +660,9 @@ pub(super) async fn session_last_changes(
 /// 改动清单的统一载荷。`undoable` 只认「当初真的镜像成了」的两种 kind——
 /// 全都没镜像成时应回答「不能撤」，而不是给前端一个按下去什么都没发生的按钮。
 fn changes_payload(run_id: String, changes: Vec<crate::db::FileSnapshot>) -> Response {
-    let undoable = changes.iter().any(|c| {
-        matches!(
-            c.kind.as_str(),
-            crate::snapshots::KIND_CREATE | crate::snapshots::KIND_OVERWRITE
-        )
-    });
+    let undoable = changes
+        .iter()
+        .any(|c| crate::snapshots::is_recoverable(&c.kind));
     Json(serde_json::json!({
         "run_id": if run_id.is_empty() { serde_json::Value::Null } else { serde_json::Value::from(run_id) },
         "changes": changes,

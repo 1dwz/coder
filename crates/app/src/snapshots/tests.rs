@@ -380,3 +380,42 @@ fn 运行中任务的快照目录即使没有登记也保留() {
     assert!(!dir.exists());
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// 任务列表的批量改动统计：一次查询算清「改过几个文件 / 能不能撤销」，且**没登记的任务
+/// 不出现在结果里**（调用方据此区分「没动过手」与「还没查」）。
+///
+/// `undoable` 必须是 `is_recoverable` 的口径而不是「有没有登记」：一条只留下
+/// `skipped_large` / `failed` 占位登记的任务，按下去什么都不会发生，角标却亮着就是骗人。
+#[test]
+fn 批量统计按可撤销判据给出每条任务的改动数() {
+    let (db, _data, _cwd) = setup("snap-change-counts");
+    let record = |run: &str, path: &str, kind: &str| {
+        db.record_file_snapshot(run, "s-1", path, kind, Some("/tmp/backup"), Some(3))
+            .unwrap();
+    };
+    record("r-full", "a.txt", KIND_OVERWRITE);
+    record("r-full", "b.txt", KIND_CREATE);
+    record("r-full", "c.txt", KIND_SKIPPED_LARGE);
+    record("r-placeholder", "d.txt", KIND_FAILED);
+    record("r-placeholder", "e.txt", KIND_SKIPPED_LARGE);
+
+    let ids: Vec<String> = ["r-full", "r-placeholder", "r-clean"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let m = db.file_change_counts(&ids).unwrap();
+
+    // 三条都要过一遍：登记数 3（含占位），可撤销 = 有 overwrite/create
+    assert_eq!(m.get("r-full"), Some(&(3, true)), "{:?}", m);
+    assert_eq!(
+        m.get("r-placeholder"),
+        Some(&(2, false)),
+        "只有占位登记：有改动数，但不可撤销"
+    );
+    assert!(
+        !m.contains_key("r-clean"),
+        "没动过手的任务不得混进结果里假装成 0 条登记"
+    );
+    // 空输入不查库（列表页常见：一条任务都还没有）
+    assert!(db.file_change_counts(&[]).unwrap().is_empty());
+}

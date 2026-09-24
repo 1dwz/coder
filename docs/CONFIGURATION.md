@@ -228,7 +228,7 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
-| `/api/runs` | GET | 任务列表。query：`session_id`、`status`（逗号分隔多值）、`limit`（默认 50，夹到 1–200）、`include_subagents`（`1`/`0`/`true`/`false`/`yes`/`no` 均可，默认 false）。返回 `{ runs, limit, stats: { active, queued, active_entries } }` |
+| `/api/runs` | GET | 任务列表。query：`session_id`、`status`（逗号分隔多值）、`limit`（默认 50，夹到 1–200）、`include_subagents`（`1`/`0`/`true`/`false`/`yes`/`no` 均可，默认 false）。返回 `{ runs, limit, stats: { active, queued, active_entries } }`；每条 run 另附 `files_touched` / `undoable`（见下） |
 | `/api/runs/:id/retry` | POST | 重试一个**终态**任务：复制其原始输入（正文 + 图片）建新 run。非终态 → 409；不存在 → 404；成功 → 202 `{ run }` |
 | `/api/tasks` | GET | 后台任务清单。query：`status`、`limit`（默认 100，夹到 1–500）。返回 `{ tasks, stats: { total, running }, durable: false }` |
 | `/api/tasks/:id/cancel` | POST | 终止后台任务（整个进程树），幂等；不存在 → 404 |
@@ -248,6 +248,22 @@ curl -X POST http://127.0.0.1:7610/api/tasks/<task_id>/cancel
 **为何值得注意**：在此之前，任务的读取入口只有「单条」与「会话最新一条」两个，于是
 `interrupted` / 已取消 / 已失败的历史任务**写进去就查不到**；后台任务更是完全没有 HTTP 面，
 UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，后台进程仍在跑）。
+
+**每条 run 的改动统计**（`files_touched` / `undoable`）来自 `file_snapshots` 的**一次批量查询**
+（`WHERE run_id IN (...) GROUP BY run_id`），不是逐条 run 各查一次 —— 面板一页最多 200 条，
+N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
+
+- `files_touched` 数的是**登记条数**，含 `skipped_large` / `failed` 两种占位（它们同样是
+  「真的动过手」的证据，只是没镜像成）。
+- `undoable` 判据与 `GET /api/runs/:id/changes` **同一份**（`snapshots::is_recoverable`，
+  只有 `overwrite` / `create` 算）。只留下占位登记的任务给 0 个可撤销项，但角标仍要显示
+  「动过 N 个文件（未镜像）」——否则用户去会话里找不到撤销按钮，会以为功能坏了。
+- 统计查失败一律 **500**，不许塌成「没有角标」：`0` 会被界面读成「这条任务没动过文件」
+  这样的事实陈述，那是把故障伪装成健康。
+
+面板**只提供统计、不提供旧任务的撤销按钮**：撤销第 N−1 条会把它之后（含第 N 条与用户手工
+编辑）的成果一起覆盖掉，那比不撤销更糟。撤销入口只属于会话里「最近一次动过手且已结束」
+的那条任务（见 §2.10）。
 
 ### 6.3 工具图片的保留上限（磁盘与请求体都有界）
 

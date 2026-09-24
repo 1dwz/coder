@@ -56,3 +56,20 @@ export function oneLine(text, max = 120) {
   const t = String(text || '').replace(/\s+/g, ' ').trim()
   return t.length > max ? `${t.slice(0, max)}…` : t
 }
+
+/// 任务行上的「动过文件」角标。返回 `null` = 不显示。
+///
+/// 三种情况必须分开，混了就是在编造事实：
+/// - 后端**没给** `files_touched`（旧服务 + 新前端）→ `null`。显示成「没改文件」
+///   就是把「我不知道」伪装成「没有」，是本面板最不该犯的错。
+/// - `0` → `null`。纯对话任务占一格只会稀释信息。
+/// - `>0` 且 `undoable` → 「改过 N 个文件」，提示可撤销入口在会话里。
+/// - `>0` 但**不可撤销** → 文案必须说明「都没镜像成」：用户看完清单去找撤销按钮
+///   却找不到，会以为功能坏了；超限未镜像与镜像失败是真实存在的两种情况。
+export function fileBadge(run) {
+  const n = run && run.files_touched
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return null
+  return run.undoable === true
+    ? { count: n, label: `改过 ${n} 个文件`, title: `本任务改动了 ${n} 个文件，可在会话里撤销这些改动`, tone: 'ok' }
+    : { count: n, label: `动过 ${n} 个文件（未镜像）`, title: `本任务动过 ${n} 个文件，但都没能镜像成原始内容，因此无法撤销`, tone: 'warn' }
+}
