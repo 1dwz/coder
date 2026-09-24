@@ -280,6 +280,7 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 | `messages.total` / `.superseded` | 消息行数 / 其中被压缩取代的行数（替换语义，只增不减） |
 | `messages.bytes` | 正文与工具结果的字符数合计，**不含图片** |
 | **`messages.images_bytes`** | 图片 base64 的字符数合计（见 §6.3）。必须与 `bytes` 分开看 |
+| **`snapshots.count` / `.bytes`** | 仍可撤销的文件镜像条数与总字节（见 §2.10）。预算淘汰是静默的，不暴露就分不清「没改过文件」与「可撤销的镜像已被清空」 |
 | `db.main_bytes` / `.wal_bytes` / `.wal_dominant` | 物理占用；回收会让它回落，所以容量趋势要看上面两个逻辑读数 |
 
 `status: "degraded"` 目前由 MCP/插件的失败连接数驱动，不代表数据面故障——
@@ -351,6 +352,72 @@ curl -X POST http://127.0.0.1:7610/api/chat \
 - `run_queue.mode`（`TEXT`，同上）
 
 两列都由 `migrate_legacy_schema` 用 `add_column_if_missing` 补上，老库无需重建。
+
+---
+
+## 2.10 任务级文件快照与撤销
+
+AI 写文件之前先把原文件镜像一份，于是「撤销本次任务的改动」成为可能——
+不必依赖 git，也不必指望模型记得自己动过哪些文件。实现见 `crates/app/src/snapshots.rs`
+（碰磁盘：复制/回滚）与 `crates/app/src/db/snapshots.rs`（碰库：登记）。
+
+### 覆盖范围（必须先看清，不得当成万能回滚）
+
+| 改动来源 | 是否进快照 |
+| --- | --- |
+| `write_file`、`edit_file` | ✅ 动手前镜像 |
+| `run_command`、`run_background` | ❌ 宿主无从知道一条 shell 命令会写哪些文件 |
+| 外部 MCP / 插件工具 | ❌ 同上，且不受 §2.9 的只读门禁约束 |
+
+只读（plan）任务不产生快照：它本就写不了文件。
+
+### 语义
+
+- 镜像目录：`<数据目录>/snapshots/<run_id>/<毫秒-序号>_<原文件名>`。
+- **每个路径只留任务开始前那一份**（`UNIQUE(run_id, path) ON CONFLICT IGNORE`）：
+  同一个文件被改了三遍，撤销回到的是第一次动手之前，而不是中间某一轮。
+- 单文件上限 `MAX_SNAPSHOT_BYTES` = 32 MB，超限的文件**仍登记**为 `skipped_large`
+  ——不登记就没法在撤销结果里如实说「这几处没恢复」。
+- 总量预算 `SNAPSHOT_BUDGET_BYTES` = 512 MB，超出按登记顺序淘汰最旧的镜像。
+  产生快照的条件是「有人让 AI 改文件」，与有没有人点撤销无关，所以必须是**有界**的。
+- 目录/符号链接一律不镜像（撤销一个目录树的风险比不撤销更大），登记为 `failed`。
+
+### 回收（三条路径，缺一即泄漏）
+
+| 路径 | 收的是什么 | `enforce_budget` 够不够 |
+| --- | --- | --- |
+| 会话删除级联 | 该会话全部任务的登记 + 镜像（事务内删登记、提交后删文件） | 不够：那是正常释放，不该等超预算 |
+| 预算淘汰 | 有登记行、但总字节超上限的最旧镜像 | — |
+| 周期巡检 `prune_orphan_dirs` | **登记行已消失而镜像还在**的目录（崩溃在复制与登记之间、库被回滚/替换） | **不够**：预算只按登记行的字节数求和，没有登记的目录在它眼里是 0 字节 |
+
+巡检用「任务是否还没结束」保护在跑的任务，而不是文件 mtime——正在执行写类工具的任务，
+镜像落盘与登记之间有一个空窗，此刻目录没有任何登记行；误删它的表现是撤销时「恢复失败」，
+比留一个目录严重得多。崩溃遗留的 `running` 行在开机时会被翻成终态，最晚下一轮维护收掉。
+
+### HTTP API
+
+| 端点 | 返回 | 说明 |
+| --- | --- | --- |
+| `GET /api/runs/:id/changes` | `{ run_id, changes[], undoable }` | `changes` 是 `file_snapshots` 行。`undoable=false`（没改过文件，或全都没镜像成）时前端**不显示**撤销按钮 |
+| `POST /api/runs/:id/undo` | `{ run_id, results[], did_something }` | 仅终态（`done`/`error`/`cancelled`/`interrupted`），否则 **409**。`results[].status` ∈ `restored` / `deleted` / `untouched` / `errored`，**逐文件**报告而不是一个整体成功标志 |
+
+```bash
+curl http://127.0.0.1:7610/api/runs/<run_id>/changes
+curl -X POST http://127.0.0.1:7610/api/runs/<run_id>/undo
+```
+
+### 前端
+
+任务进入终态后，若后端确认有可恢复项，输入框上方出现一条
+`本次任务改动了 N 个文件 …… ↩ 撤销改动`。点它必须二次确认，确认框里写明
+**任务结束后你手工改过的内容也会被覆盖，且这一步无法再撤销**——这是覆盖用户磁盘的动作，
+风险提示不该等用户自己发现。撤销结果按状态汇总成一行常驻说明，切会话或开新回合即清空。
+
+### 数据库
+
+`file_snapshots(id, run_id, session_id, path, kind, backup, bytes, created_at)`
++ `UNIQUE(run_id, path)` + `idx_file_snapshots_session(session_id, id)`。
+`kind` 取值 `overwrite` / `create` / `skipped_large` / `failed`。
 
 ---
 

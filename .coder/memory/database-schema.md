@@ -130,6 +130,22 @@ WAL 单调增长——违反「磁盘有界」。
 
 回归测试：`终态回收运行中补入的输入副本`（含「活跃期内未回填条目仍可重取」的假阳性护栏）。
 
+## file_snapshots 的生命周期（登记在库里，镜像在库外）
+
+`file_snapshots(id, run_id, session_id, path, kind, backup, bytes, created_at)`
++ `UNIQUE(run_id, path) ON CONFLICT IGNORE` + `idx_file_snapshots_session(session_id, id)`。
+设计原因与回收三路径见 `文件快照与撤销.md`，这里只记库侧的三条不变量：
+
+- **一行=「这个任务对这个文件动过手」的事实**，与有没有镜像文件无关：超限/失败的行
+  也必须存在（`kind` = `skipped_large` / `failed`），否则撤销无法如实报告「这几处没恢复」。
+  因此 `bytes`/`backup` 可为 NULL，而预算求和只算 `backup IS NOT NULL`。
+- 登记行的删除与镜像文件的删除**分两步**：事务内删行并交出路径，提交后再删文件
+  （`take_snapshot_backups_in_tx` → `remove_mirrors`）。理由：行要和其他会话数据同生同死，
+  而删几百个文件可能很慢，不能撑在库写锁里。
+- `snapshot_total_bytes()` / `snapshot_run_ids()` 只看**登记行**。磁盘上的残留目录必须由
+  `snapshots::prune_orphan_dirs` 单独对账，库侧读数无法覆盖它——这也是 `/api/health` 新增
+  `snapshots.count` / `.bytes` 只反映「还能撤销多少」而不反映磁盘占用的原因。
+
 ## messages 的压缩是「替换语义」，因此行数只增不减（**有意为之，不要改成删除**）
 
 压缩**不删除**被摘要的历史行，而是标记 `superseded_by=<summary_id>`，使
