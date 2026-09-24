@@ -27,6 +27,8 @@
 | MCP | `mcp-config.md`、`mcp-handshake-and-namespace.md` |
 | 数据库 schema / 回收 | `database-schema.md` |
 | 数据丢失取证 | `数据库丢失取证.md` |
+| 局域网对外访问 / 访问口令 | `局域网访问鉴权.md` |
+| 任务何时算结束（finish_task） | `agent-run-lifecycle.md` |
 | 构建与重启 | `.coder/rules/build-test.md`、`运行与部署.md` |
 | 配置路径与生效方式 | `配置路径与生效方式.md` |
 | 系统指令构建 / 三层架构 | `.coder/rules/系统指令构建.md` |
