@@ -11,7 +11,7 @@ import {
   listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste,
   insertRunInput, queueChat, getQueue, removeQueuedChat, getRuns, retryRun,
-  getRunChanges, undoRun,
+  getRunChanges, undoRun, getSessionLastChanges,
   getBackgroundTasks, cancelBackgroundTask,
   AUTH_REQUIRED_EVENT, rotateLanToken,
 } from './api.js'
@@ -1232,6 +1232,18 @@ export default function App() {
     setBusy(false)
     setQueue([])   // 切会话先清空队列面板，随后按目标会话拉取
     refreshQueue()
+    // 撤销入口必须能跨刷新/重开会话恢复：任务结束那一刻没盯着看的人，回来也该能撤销
+    // 上一条改动（后端只挑「已结束」的最近一次改动，运行中的任务不会从这里冒出来）。
+    getSessionLastChanges(s.id)
+      .then((r) => {
+        // 已切走会话 → 丢弃，否则会把别的会话的撤销入口挂到当前会话上（那是会真改文件的按钮）。
+        if (sessionEpochRef.current !== myEpoch) return
+        if (!r?.run_id || !r.undoable) return
+        const sum = summarizeChanges(r.changes)
+        if (!sum.undoable) return
+        setUndoInfo({ runId: r.run_id, ...sum })
+      })
+      .catch(() => { /* 拿不到清单就不显示入口：宁缺勿骗 */ })
     try {
       // 三个独立请求并行，且历史默认包含被压缩取代的消息，保证 UI 不丢旧记录。
       // 历史只取可见上下文（被压缩取代的行不渲染）：实测 4571 行 / 10MB → 568 行 / 1MB。
@@ -1740,7 +1752,7 @@ export default function App() {
     const extra = unmirrored ? `；另有 ${unmirrored} 处当初未镜像（超限或失败），撤销对它们无效` : ''
     const listed = files.slice(0, 8).map((f) => f.name).join('、') + (files.length > 8 ? '…' : '')
     if (!window.confirm(
-      `撤销本次任务对 ${mirrored} 个文件的改动？（${listed}）\n`
+      `撤销上一条任务对 ${mirrored} 个文件的改动？（${listed}）\n`
       + `文件会回到任务开始前的样子${extra}。\n`
       + '注意：任务结束后你手工改过的内容也会被覆盖，且这一步无法再撤销。',
     )) return
@@ -2213,7 +2225,7 @@ export default function App() {
               <div className="undo-bar">
                 <div className="ub-row">
                   <span className="ub-text">
-                    本次任务改动了 {undoInfo.mirrored} 个文件
+                    上一条任务改动了 {undoInfo.mirrored} 个文件
                     {undoInfo.unmirrored ? `（另有 ${undoInfo.unmirrored} 处未镜像，撤销不回来）` : ''}
                   </span>
                   <button

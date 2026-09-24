@@ -210,6 +210,17 @@ export const retryRun = (runId) =>
 export const getRunChanges = (runId) => api(`/api/runs/${encodeURIComponent(runId)}/changes`)
 
 /**
+ * 本会话「最近一次动过文件、且已结束」的任务的改动清单。
+ * 载荷与 `getRunChanges` **逐字同形**（`{ run_id, changes, undoable }`，无结果时
+ * `run_id` 为 null、`undoable` 为 false），所以前端只需要一份判据。
+ *
+ * 为什么需要：撤销入口原先只在任务结束那一刻出现，刷新或切走再回来就没了——
+ * 而那恰恰是最需要它的时刻（人往往过一阵才想起「刚才那次改动我不想要」）。
+ */
+export const getSessionLastChanges = (sessionId) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/last-changes`)
+
+/**
  * 撤销本任务的文件改动（把文件恢复成任务开始前的样子）。仅终态任务，运行中返回 409。
  *
  * 返回 `{ run_id, did_something, results: [{status: restored|deleted|untouched|errored, ...}] }`。

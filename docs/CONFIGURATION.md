@@ -399,6 +399,7 @@ AI 写文件之前先把原文件镜像一份，于是「撤销本次任务的�
 | 端点 | 返回 | 说明 |
 | --- | --- | --- |
 | `GET /api/runs/:id/changes` | `{ run_id, changes[], undoable }` | `changes` 是 `file_snapshots` 行。`undoable=false`（没改过文件，或全都没镜像成）时前端**不显示**撤销按钮 |
+| `GET /api/sessions/:id/last-changes` | 同上（逐字同形；无结果时 `run_id` 为 `null`） | 该会话「最近一次动过文件、且**已结束**」的任务。撤销入口靠它在刷新/重开会话后恢复；运行中的任务不会被选中（撤销端点对它一律 409） |
 | `POST /api/runs/:id/undo` | `{ run_id, results[], did_something }` | 仅终态（`done`/`error`/`cancelled`/`interrupted`），否则 **409**。`results[].status` ∈ `restored` / `deleted` / `untouched` / `errored`，**逐文件**报告而不是一个整体成功标志 |
 
 ```bash
@@ -409,12 +410,14 @@ curl -X POST http://127.0.0.1:7610/api/runs/<run_id>/undo
 ### 前端
 
 任务进入终态后，若后端确认有可恢复项，输入框上方出现一条
-`本次任务改动了 N 个文件 …… 查看文件 / ↩ 撤销改动`。「查看文件」展开的是
+`上一条任务改动了 N 个文件 …… 查看文件 / ↩ 撤销改动`；**刷新页面或重开会话后它仍在**
+（走 `/api/sessions/:id/last-changes`，撤销能力不该只在「你正好盯着结束那一刻」才可用）。「查看文件」展开的是
 `GET /changes` 的原样清单（文件名 + 目录 + `改写`/`新建`/`未镜像（超限）`/`未镜像`），
 **未镜像的行仍然列出来**——「撤销对它无效」这件事必须在按下之前就看到。
 点撤销必须二次确认，确认框里写明**任务结束后你手工改过的内容也会被覆盖，且这一步无法再撤销**
 ——这是覆盖用户磁盘的动作，风险提示不该等用户自己发现。撤销结果按状态汇总成一行常驻说明，
-切会话或开新回合即清空。投影逻辑在 `frontend/src/runChanges.js`（纯函数，`runChanges.test.mjs` 守门）。
+切会话或开新回合即清空；撤销成功后登记即删除，再刷新也不会复活。
+投影逻辑在 `frontend/src/runChanges.js`（纯函数，`runChanges.test.mjs` 守门）。
 
 ### 数据库
 

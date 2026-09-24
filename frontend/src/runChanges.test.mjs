@@ -7,6 +7,7 @@
 //   2) 文件名从混合分隔符的路径里切错（Windows 会话 cwd 常见 `D:/x\\y`）→ 清单上一片空白。
 import assert from 'node:assert/strict'
 import { summarizeChanges } from './runChanges.js'
+import { getRunChanges, getSessionLastChanges } from './api.js'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -84,10 +85,24 @@ t('顺序保持后端登记顺序（撤销按逆序应用，清单要能对着�
   assert.deepEqual(r.files.map((f) => f.name), ['1.txt', '2.txt', '3.txt'])
 })
 
+// 两个端点的路径必须与后端注册逐字一致：撤销条在「刚结束」与「重开会话」两条路径上
+// 走的是不同端点，写错一个就是入口永远不出现（而且不会报错，只是安静地没有按钮）。
+t('run 级与会话级端点的路径与后端注册一致（id 需转义）', async () => {
+  const seen = []
+  globalThis.fetch = async (path) => {
+    seen.push(path)
+    return { ok: true, status: 200, json: async () => ({}) }
+  }
+  await getSessionLastChanges('s/1')
+  await getRunChanges('r 1')
+  assert.equal(seen[0], '/api/sessions/s%2F1/last-changes')
+  assert.equal(seen[1], '/api/runs/r%201/changes')
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {
-    fn()
+    await fn()
     console.log(`  ok  ${name}`)
   } catch (e) {
     failed++
