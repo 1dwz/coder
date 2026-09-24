@@ -208,8 +208,7 @@ mod tests {
         assert!(!requires_token(IpAddr::V6(Ipv6Addr::LOCALHOST)));
         assert!(requires_token(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))));
         // 127.0.0.0/8 整段都算回环，不只是 127.0.0.1
-        assert!(!requires_token(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42))))
-        ;
+        assert!(!requires_token(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42))));
     }
 
     #[test]
@@ -238,7 +237,10 @@ mod tests {
             Some(t.as_str())
         );
         // 空 Bearer / 空 cookie 值都视为未出示
-        assert_eq!(presented(&headers_with(&[("authorization", "Bearer ")])), None);
+        assert_eq!(
+            presented(&headers_with(&[("authorization", "Bearer ")])),
+            None
+        );
         assert_eq!(
             presented(&headers_with(&[("cookie", &format!("{COOKIE_NAME}="))])),
             None
@@ -318,7 +320,12 @@ mod tests {
         let app = crate::http_app(state.clone());
         let lan = peer("192.168.1.9");
 
-        for uri in ["/api/sessions", "/api/settings", "/api/health", "/api/tools"] {
+        for uri in [
+            "/api/sessions",
+            "/api/settings",
+            "/api/health",
+            "/api/tools",
+        ] {
             assert_eq!(
                 hit(&app, "GET", uri, lan, &[], "").await,
                 StatusCode::UNAUTHORIZED,
@@ -341,7 +348,15 @@ mod tests {
         );
         // 错口令也拒（且不能与「无凭据」在状态码上混淆成 500 之类的意外值）
         assert_eq!(
-            hit(&app, "GET", "/api/sessions", lan, &[("authorization", "Bearer 不对的口令")], "").await,
+            hit(
+                &app,
+                "GET",
+                "/api/sessions",
+                lan,
+                &[("authorization", "Bearer 不对的口令")],
+                ""
+            )
+            .await,
             StatusCode::UNAUTHORIZED
         );
         // 正确口令：header 与 cookie 两条通道都放行
@@ -364,10 +379,7 @@ mod tests {
                 "GET",
                 "/api/health",
                 lan,
-                &[(
-                    "cookie",
-                    &format!("theme=dark; {COOKIE_NAME}={token}")
-                )],
+                &[("cookie", &format!("theme=dark; {COOKIE_NAME}={token}"))],
                 ""
             )
             .await,
@@ -434,7 +446,10 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default()
             .to_string();
-        assert!(cookie.starts_with(&format!("{COOKIE_NAME}={token}")), "Cookie 内容: {cookie}");
+        assert!(
+            cookie.starts_with(&format!("{COOKIE_NAME}={token}")),
+            "Cookie 内容: {cookie}"
+        );
         assert!(cookie.contains("HttpOnly"), "会话 Cookie 必须 HttpOnly");
         assert!(cookie.contains("SameSite=Lax"), "必须限制跨站携带");
 

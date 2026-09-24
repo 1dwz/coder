@@ -117,8 +117,7 @@ fn 失败与取消任务也写结果文件() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var("CODER_DATA_DIR").ok();
-    let data =
-        std::env::temp_dir().join(format!("coder-autopilot-files-{}", std::process::id()));
+    let data = std::env::temp_dir().join(format!("coder-autopilot-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     std::env::set_var("CODER_DATA_DIR", &data);
     let ts = now();
@@ -143,8 +142,7 @@ fn 失败与取消任务也写结果文件() {
         Some("全部 3 次尝试均失败"),
     );
     let p = write_result_file(&failed).expect("failed 也应写结果文件");
-    let f: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let f: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     assert_eq!(f["status"], "failed", "结果文件应含 status=failed: {f}");
     assert_eq!(f["error"], "全部 3 次尝试均失败", "应含 error: {f}");
     assert_eq!(f["attempts"], 2);
@@ -183,8 +181,7 @@ fn 过期终态任务与结果文件被回收_running_不动() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var("CODER_DATA_DIR").ok();
-    let data =
-        std::env::temp_dir().join(format!("coder-autopilot-retain-{}", std::process::id()));
+    let data = std::env::temp_dir().join(format!("coder-autopilot-retain-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     std::env::set_var("CODER_DATA_DIR", &data);
 
@@ -300,8 +297,7 @@ async fn 取消竞态_执行中取消不被done覆盖() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var("CODER_DATA_DIR").ok();
-    let data =
-        std::env::temp_dir().join(format!("coder-auto-cancelrace-{}", std::process::id()));
+    let data = std::env::temp_dir().join(format!("coder-auto-cancelrace-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     std::env::set_var("CODER_DATA_DIR", &data);
 
@@ -392,10 +388,7 @@ async fn 取消竞态_执行中取消不被done覆盖() {
 /// 长期运行时目录会无界增长（违反 7x24 磁盘有界）。
 #[test]
 fn 孤儿结果文件按mtime回收() {
-    let dir = std::env::temp_dir().join(format!(
-        "coder-autopilot-orphan-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("coder-autopilot-orphan-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 

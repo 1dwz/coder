@@ -115,6 +115,5 @@ pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests;

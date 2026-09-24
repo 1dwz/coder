@@ -176,7 +176,9 @@ async fn 结果json携带参数字段供前端渲染() {
     assert_eq!(results[0]["agent_explicit"], false);
     assert_eq!(results[0]["task_index"], 0);
     assert!(
-        results[0]["warnings"].as_array().is_some_and(|a| !a.is_empty()),
+        results[0]["warnings"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
         "缺 agent 的子任务必须带 warnings: {}",
         results[0]
     );
@@ -186,7 +188,9 @@ async fn 结果json携带参数字段供前端渲染() {
     assert_eq!(results[1]["task_index"], 1);
     assert!(
         results[1].get("warnings").is_none()
-            || results[1]["warnings"].as_array().is_some_and(|a| a.is_empty()),
+            || results[1]["warnings"]
+                .as_array()
+                .is_some_and(|a| a.is_empty()),
         "参数齐备不应有 warnings: {}",
         results[1]
     );
@@ -221,9 +225,10 @@ async fn start事件携带职责与参数问题() {
     let pid = parent.id.clone();
     let cwd = dir.to_string_lossy().to_string();
     // 让 Start 有足够时间发出：execute 未注册 runner 时也会先建子会话并发 Start
-    let handle = tokio::spawn(async move {
-        execute(st, &pid, &cwd, tasks, None, None, Some(tx), None).await
-    });
+    let handle =
+        tokio::spawn(
+            async move { execute(st, &pid, &cwd, tasks, None, None, Some(tx), None).await },
+        );
 
     let mut started = None;
     for _ in 0..8 {
@@ -483,8 +488,7 @@ async fn 重试退避不占用并发槽() {
             .unwrap()
     };
     let t1 = {
-        let (state, sem, parent, sub) =
-            (state.clone(), sem.clone(), parent.id.clone(), mk("A"));
+        let (state, sem, parent, sub) = (state.clone(), sem.clone(), parent.id.clone(), mk("A"));
         tokio::spawn(async move {
             run_single(
                 state, &parent, "D:/tmp", sub, None, None, sem, None, None, 0,
@@ -493,8 +497,7 @@ async fn 重试退避不占用并发槽() {
         })
     };
     let t2 = {
-        let (state, sem, parent, sub) =
-            (state.clone(), sem.clone(), parent.id.clone(), mk("B"));
+        let (state, sem, parent, sub) = (state.clone(), sem.clone(), parent.id.clone(), mk("B"));
         tokio::spawn(async move {
             run_single(
                 state, &parent, "D:/tmp", sub, None, None, sem, None, None, 1,

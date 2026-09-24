@@ -359,7 +359,11 @@ mod tests {
     /// 否则上游以 400 `the tool name is invalid or duplicated` 拒收整个请求。
     #[test]
     fn 追加项不与已有defs重复() {
-        let mut defs = vec![def("use_skill"), def("spawn_subagent"), def("mcp_reconnect")];
+        let mut defs = vec![
+            def("use_skill"),
+            def("spawn_subagent"),
+            def("mcp_reconnect"),
+        ];
         append_conditional_defs(&mut defs, &["s1".to_string()], true, true, false);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(
@@ -371,7 +375,11 @@ mod tests {
             1,
             "同名项不得重复: {names:?}"
         );
-        assert_eq!(defs.len(), 5, "三项已有 + update_plan + finish_task: {names:?}");
+        assert_eq!(
+            defs.len(),
+            5,
+            "三项已有 + update_plan + finish_task: {names:?}"
+        );
     }
     /// 契约护栏：`get_or_build` **不得**自行追加条件性工具。
     ///

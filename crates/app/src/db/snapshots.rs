@@ -53,12 +53,13 @@ impl Db {
     /// 不先查就会白白复制一份再丢弃（镜像可能几十 MB）。
     pub fn has_file_snapshot(&self, run_id: &str, path: &str) -> anyhow::Result<bool> {
         let conn = self.lock()?;
-        Ok(conn.query_row(
-            "SELECT 1 FROM file_snapshots WHERE run_id=?1 AND path=?2 LIMIT 1",
-            rusqlite::params![run_id, path],
-            |_| Ok(()),
-        )
-        .is_ok())
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM file_snapshots WHERE run_id=?1 AND path=?2 LIMIT 1",
+                rusqlite::params![run_id, path],
+                |_| Ok(()),
+            )
+            .is_ok())
     }
 
     /// 某条任务的全部快照，按登记顺序返回（回滚要**逆序**应用，见 `snapshots::undo`）。
@@ -112,8 +113,7 @@ impl Db {
     /// 一次 `SELECT DISTINCT` 换掉「逐目录查库」，维护轮里目录可能上百个。
     pub fn snapshot_run_ids(&self) -> anyhow::Result<Vec<String>> {
         let conn = self.lock()?;
-        let mut stmt =
-            conn.prepare("SELECT DISTINCT run_id FROM file_snapshots")?;
+        let mut stmt = conn.prepare("SELECT DISTINCT run_id FROM file_snapshots")?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;

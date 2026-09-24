@@ -132,7 +132,10 @@ async fn runner_test_guard() -> tokio::sync::MutexGuard<'static, ()> {
 /// 取当前生效的 runner：测试态优先取可覆盖的 TEST_RUNNER，否则用进程级注册的 RUNNER。
 fn current_runner() -> Option<SubagentRunner> {
     #[cfg(test)]
-    if let Some(Some(r)) = TEST_RUNNER.get().and_then(|s| s.lock().ok().map(|g| g.clone())) {
+    if let Some(Some(r)) = TEST_RUNNER
+        .get()
+        .and_then(|s| s.lock().ok().map(|g| g.clone()))
+    {
         return Some(r);
     }
     RUNNER.get().map(Arc::clone)
@@ -241,9 +244,7 @@ impl SubTask {
 
     /// 模型是否显式传了 `agent`（区分「遗漏」与「明确选 general」）。
     pub fn agent_explicit(&self) -> bool {
-        self.agent
-            .as_deref()
-            .is_some_and(|a| !a.trim().is_empty())
+        self.agent.as_deref().is_some_and(|a| !a.trim().is_empty())
     }
 }
 
@@ -1135,7 +1136,10 @@ pub async fn execute(
     let mut results = Vec::with_capacity(done.len());
     for (idx, slot) in done.into_iter().enumerate() {
         // 本子任务的参数字段（description / 生效类型 / 是否显式指定 / 参数问题）
-        let task_meta = meta.get(idx).cloned().unwrap_or_else(|| serde_json::json!({}));
+        let task_meta = meta
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
         let Some(run) = slot else {
             ok_all = false;
             let mut entry = serde_json::json!({
@@ -1285,7 +1289,6 @@ async fn get_run_handler(
 // ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
-
 
 #[cfg(test)]
 mod tests;

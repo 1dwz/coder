@@ -52,7 +52,10 @@ pub(super) async fn mcp_reconnect(
 }
 
 /// 断开指定 MCP server（工具从 agent 循环移除，直到重连/重启）。
-pub(super) async fn mcp_stop(State(state): State<SharedState>, AxumPath(name): AxumPath<String>) -> Response {
+pub(super) async fn mcp_stop(
+    State(state): State<SharedState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
     if !state.mcp.disconnect(&name).await {
         return server_err(anyhow::anyhow!("未找到 MCP server `{name}`"));
     }

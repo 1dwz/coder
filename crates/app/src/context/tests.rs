@@ -93,8 +93,10 @@ fn assert_group_integrity(messages: &[ChatMessage]) {
         if let Some(calls) = &m.tool_calls {
             for c in calls {
                 assert!(
-                    messages[i..].iter().any(|t| t.role == "tool"
-                        && t.tool_call_id.as_deref() == Some(c.id.as_str())),
+                    messages[i..]
+                        .iter()
+                        .any(|t| t.role == "tool"
+                            && t.tool_call_id.as_deref() == Some(c.id.as_str())),
                     "assistant 调用 {} 的 tool 结果缺失",
                     c.id
                 );
@@ -258,9 +260,8 @@ async fn test_compact_preserves_tool_groups() {
         keep_recent_tokens: 100,
         ..Default::default()
     };
-    let summarize: SummarizeFn = Box::new(|_input: SummarizationInput| {
-        Box::pin(async { Ok("好的摘要".to_string()) })
-    });
+    let summarize: SummarizeFn =
+        Box::new(|_input: SummarizationInput| Box::pin(async { Ok("好的摘要".to_string()) }));
 
     let result = compact(&messages, &cfg, &[], summarize).await.unwrap();
 
@@ -459,9 +460,8 @@ async fn test_compact_summarize_failure_returns_err() {
 async fn test_compact_nothing_to_drop() {
     let messages = vec![msg("system", "s"), msg("user", "hello")];
     let cfg = CompactionConfig::default(); // keep_recent_tokens=20000 足够大
-    let summarize: SummarizeFn = Box::new(|_p: SummarizationInput| {
-        Box::pin(async { Ok("不应被调用".to_string()) })
-    });
+    let summarize: SummarizeFn =
+        Box::new(|_p: SummarizationInput| Box::pin(async { Ok("不应被调用".to_string()) }));
     let result = compact(&messages, &cfg, &[], summarize).await.unwrap();
     assert!(result.summary.is_empty());
     assert_eq!(result.dropped_count, 0);
@@ -561,8 +561,7 @@ fn keep_recent_groups_工具组不被切开() {
                 .flatten()
                 .any(|m| m.role == "assistant" && m.tool_calls.is_some())
         };
-        let has_tool =
-            |side: &[Vec<ChatMessage>]| side.iter().flatten().any(|m| m.role == "tool");
+        let has_tool = |side: &[Vec<ChatMessage>]| side.iter().flatten().any(|m| m.role == "tool");
         for (side_name, side) in [("dropped", &dropped), ("kept", &kept)] {
             assert_eq!(
                 has_asst(side),

@@ -29,8 +29,8 @@ mod identity;
 mod llm;
 mod mcp;
 mod paths;
-mod plan;
 mod pins;
+mod plan;
 mod plugins;
 mod routes;
 mod rules;
@@ -44,9 +44,9 @@ mod state;
 mod subagent;
 mod system_instruction;
 mod system_prompt;
-mod text;
 #[cfg(test)]
 mod test_support;
+mod text;
 mod title;
 mod tool_catalog;
 mod tools;
@@ -703,7 +703,10 @@ fn make_subagent_runner() -> subagent::SubagentRunner {
         Box::pin(async move {
             // mode 由 `subagent::run_single` 从**父任务**继承而来（只读模式不得经派发绕过）。
             // 落进子 run 行后，子代理自己的 `run_exec` 会按它裁剪工具集合。
-            let run = match state.runs.create_with_mode(&session_id, &task, mode.as_deref(), None) {
+            let run = match state
+                .runs
+                .create_with_mode(&session_id, &task, mode.as_deref(), None)
+            {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!("子代理创建任务失败（同会话可能已有任务在运行）: {e:#}");
@@ -857,4 +860,3 @@ fn print_help() {
          配置详见 docs/CONFIGURATION.md"
     );
 }
-

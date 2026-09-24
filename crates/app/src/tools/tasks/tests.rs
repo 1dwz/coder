@@ -180,7 +180,12 @@ fn seeded_task(tm: &TaskManager, out: &str, err: &str, status: &str) -> Arc<Task
 ///
 /// `created_at` 与真实 `started_at` 刻意拉开差距——这正是要验证的「计时应以启动时刻
 /// 而非创建时刻为基准」；若两者相同，测不出基准错误。
-fn seeded_running_task(tm: &TaskManager, name: &str, timeout: u64, created_at_ms_ago: i64) -> Arc<Task> {
+fn seeded_running_task(
+    tm: &TaskManager,
+    name: &str,
+    timeout: u64,
+    created_at_ms_ago: i64,
+) -> Arc<Task> {
     let seed = tm.create(name, timeout);
     let t = Arc::new(Task {
         id: seed.id.clone(),
@@ -641,7 +646,12 @@ async fn wait_task_以启动时刻而非创建时刻计剩余等待() {
     let started = std::time::Instant::now();
     // 刻意**不传** timeout_secs：此时默认值 = `remaining`（由时钟决定），
     // 正是暴露旧实现缺陷的路径（传了 timeout_secs 会绕过 remaining 的作用）。
-    let resp = wait_task(&tm, &serde_json::json!({"task_id": t.id}), &ToolContext::default()).await;
+    let resp = wait_task(
+        &tm,
+        &serde_json::json!({"task_id": t.id}),
+        &ToolContext::default(),
+    )
+    .await;
     let waited = started.elapsed();
     let text = resp.output.unwrap_or_default();
 
@@ -686,7 +696,12 @@ async fn wait_task_创建超期但刚启动时仍能等待到完成() {
 
     // 同样不传 timeout_secs：默认 = remaining。旧实现（created_at 已过 60s）会把
     // remaining 压成 1 秒 → 2 秒后才完成的任务会被误报「仍在运行」。
-    let resp = wait_task(&tm, &serde_json::json!({"task_id": t.id}), &ToolContext::default()).await;
+    let resp = wait_task(
+        &tm,
+        &serde_json::json!({"task_id": t.id}),
+        &ToolContext::default(),
+    )
+    .await;
     let text = resp.output.unwrap_or_default();
     finisher.await.unwrap();
 
@@ -716,9 +731,21 @@ fn list_snapshots_字段完整且倒序() {
 
     // 字段完整性：面板逐项使用这些键
     for k in [
-        "id", "command", "status", "exit_code", "pid", "timeout", "created_at",
-        "started_at", "ended_at", "duration_ms", "active", "stdout_bytes",
-        "stderr_bytes", "stdout_tail", "output_truncated",
+        "id",
+        "command",
+        "status",
+        "exit_code",
+        "pid",
+        "timeout",
+        "created_at",
+        "started_at",
+        "ended_at",
+        "duration_ms",
+        "active",
+        "stdout_bytes",
+        "stderr_bytes",
+        "stdout_tail",
+        "output_truncated",
     ] {
         assert!(all[0].get(k).is_some(), "快照缺字段 {k}: {}", all[0]);
     }
@@ -763,9 +790,11 @@ fn kill_幂等且区分不存在() {
     // 再次 kill：幂等，found 仍为 true 但状态说明不同
     let (found2, msg2) = tm.kill(&t.id);
     assert!(found2);
-    assert!(msg2.contains("无需终止"), "已终态应如实回报而非重复杀: {msg2}");
-}
-
+    assert!(
+        msg2.contains("无需终止"),
+        "已终态应如实回报而非重复杀: {msg2}"
+    );
+}
 
 /// 回归护栏：任务结束后的「置完成」必须在**无接收者**时也生效。
 ///

@@ -116,7 +116,10 @@ enum Mirror {
     Created,
     /// 存在但超过上限，附带实际字节数。
     TooLarge(u64),
-    Copied { path: PathBuf, size: u64 },
+    Copied {
+        path: PathBuf,
+        size: u64,
+    },
     Failed(String),
 }
 
@@ -159,7 +162,18 @@ fn unique_name(src: &Path) -> String {
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 10_000;
     let stem = src
         .file_name()
-        .map(|s| s.to_string_lossy().chars().map(|c| if c.is_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect::<String>())
+        .map(|s| {
+            s.to_string_lossy()
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || c == '.' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>()
+        })
         .unwrap_or_else(|| "file".into());
     format!("{ms}-{n:04}_{stem}")
 }
@@ -292,7 +306,12 @@ pub fn prune_orphan_dirs(db: &Db, data_dir: &Path) -> anyhow::Result<usize> {
 pub fn undo(db: &Db, run_id: &str) -> Vec<UndoOutcome> {
     let rows = match db.list_file_snapshots(run_id) {
         Ok(r) => r,
-        Err(e) => return vec![UndoOutcome::Errored { path: String::new(), error: format!("读取快照登记失败: {e:#}") }],
+        Err(e) => {
+            return vec![UndoOutcome::Errored {
+                path: String::new(),
+                error: format!("读取快照登记失败: {e:#}"),
+            }]
+        }
     };
     let mut out = Vec::new();
     for s in rows.iter().rev() {
@@ -328,11 +347,17 @@ fn undo_one(db: &Db, s: &FileSnapshot) -> UndoOutcome {
                 let _ = db.delete_file_snapshot(s.id);
                 UndoOutcome::Deleted { path }
             }
-            Err(e) => UndoOutcome::Errored { path, error: format!("删除失败: {e}") },
+            Err(e) => UndoOutcome::Errored {
+                path,
+                error: format!("删除失败: {e}"),
+            },
         },
         KIND_OVERWRITE => {
             let Some(backup) = s.backup.as_ref() else {
-                return UndoOutcome::Untouched { path, reason: "登记里没有镜像路径".into() };
+                return UndoOutcome::Untouched {
+                    path,
+                    reason: "登记里没有镜像路径".into(),
+                };
             };
             match std::fs::copy(backup, &path) {
                 Ok(n) => {
@@ -341,9 +366,15 @@ fn undo_one(db: &Db, s: &FileSnapshot) -> UndoOutcome {
                     if let Some(parent) = Path::new(backup).parent() {
                         let _ = std::fs::remove_dir(parent);
                     }
-                    UndoOutcome::Restored { path, bytes: n as i64 }
+                    UndoOutcome::Restored {
+                        path,
+                        bytes: n as i64,
+                    }
                 }
-                Err(e) => UndoOutcome::Errored { path, error: format!("恢复失败: {e}") },
+                Err(e) => UndoOutcome::Errored {
+                    path,
+                    error: format!("恢复失败: {e}"),
+                },
             }
         }
         other => UndoOutcome::Untouched {

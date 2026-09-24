@@ -112,7 +112,10 @@ fn emit写库失败时记录错误原因() {
         conn.execute_batch("DROP TABLE run_events;").unwrap();
     }
     let ok = sink.emit(&ChatEvent::delta("after"));
-    assert!(!ok, "事件日志写入失败时 emit 必须返回 false（触发任务终止）");
+    assert!(
+        !ok,
+        "事件日志写入失败时 emit 必须返回 false（触发任务终止）"
+    );
     let err = sink
         .last_error()
         .expect("emit 写库失败后必须记下可读原因（否则终态 runs.error 为 NULL）");
@@ -141,7 +144,8 @@ fn 工具结果落库后缺口为零() {
     let s = db.create_session(r"D:\tmp\persist").unwrap();
 
     // 模拟 persist_tool_results 的核心写入：assistant 声明 + tool 结果落库。
-    let calls = r#"[{"id":"call_x","type":"function","function":{"name":"run_command","arguments":"{}"}}]"#;
+    let calls =
+        r#"[{"id":"call_x","type":"function","function":{"name":"run_command","arguments":"{}"}}]"#;
     db.insert_message(&s.id, crate::db::NewMessage::assistant_calls(None, calls))
         .unwrap();
     db.insert_message(
@@ -320,8 +324,7 @@ fn 补入输入inbox有上限() {
 /// （崩溃窗口不丢输入）；已回填的则不再取出（不重复注入）。
 #[test]
 fn 未回填的补入输入在重启后重取() {
-    let dir =
-        std::env::temp_dir().join(format!("coder-runs-input-recover-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("coder-runs-input-recover-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let db = Db::open(&dir).unwrap();
     let s = db.create_session(r"D:\tmp\demo").unwrap();
@@ -404,7 +407,12 @@ fn 待生效补入输入按会话可查且落成后消失() {
         "已落成消息的输入不得再出现在待生效列表"
     );
     // 另一会话不受影响（不因同一轮维护被误清）
-    assert_eq!(db.list_pending_run_inputs_for_session(&s2.id).unwrap().len(), 1);
+    assert_eq!(
+        db.list_pending_run_inputs_for_session(&s2.id)
+            .unwrap()
+            .len(),
+        1
+    );
 
     rm.finish(&run1.id);
     rm.finish(&run2.id);

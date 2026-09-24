@@ -320,7 +320,8 @@ impl PluginManager {
         let desired = parse_plugins_file(&path);
         let outcome = self.reconcile(desired).await;
         // 无论对账结果如何都要刷新指纹：否则文件一致不变时会每轮重复重载。
-        *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) = crate::hot_reload::fingerprint_of(&path);
+        *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) =
+            crate::hot_reload::fingerprint_of(&path);
         outcome
     }
 
@@ -1037,7 +1038,6 @@ fn split_full_name(full: &str) -> Option<(String, String)> {
     }
     Some((plugin, tool))
 }
-
 
 #[cfg(test)]
 mod tests;

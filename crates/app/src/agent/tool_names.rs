@@ -122,4 +122,3 @@ pub(super) fn normalize_fs_tool_name(name: &str) -> String {
     }
     raw.to_string()
 }
-

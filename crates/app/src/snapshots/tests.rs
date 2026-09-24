@@ -3,360 +3,380 @@
 //! 每个用例都把快照目录指向自己的临时目录（`data_dir` 是注入的，不读环境变量），
 //! 因此不会碰线上 `%APPDATA%\coder\snapshots`。
 
-    use super::*;
-    use crate::test_support;
+use super::*;
+use crate::test_support;
 
-    /// 建 `(Db, 数据目录, 工作目录)`。工作目录单独一个子目录，模拟会话 cwd。
-    fn setup(tag: &str) -> (Db, PathBuf, PathBuf) {
-        let dir = test_support::fresh_temp_dir(tag);
-        let db = test_support::open_db(&dir);
-        let cwd = dir.join("workspace");
-        std::fs::create_dir_all(&cwd).unwrap();
-        (db, dir, cwd)
+/// 建 `(Db, 数据目录, 工作目录)`。工作目录单独一个子目录，模拟会话 cwd。
+fn setup(tag: &str) -> (Db, PathBuf, PathBuf) {
+    let dir = test_support::fresh_temp_dir(tag);
+    let db = test_support::open_db(&dir);
+    let cwd = dir.join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    (db, dir, cwd)
+}
+
+fn kinds(db: &Db, run: &str) -> Vec<(String, String)> {
+    db.list_file_snapshots(run)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.path, s.kind))
+        .collect()
+}
+
+/// 覆盖已有文件：撤销要回到**任务开始前**的内容。
+#[test]
+fn 撤销把被覆盖的文件恢复成任务开始前的内容() {
+    let (db, data, cwd) = setup("snap-undo-overwrite");
+    let file = cwd.join("a.txt");
+    std::fs::write(&file, "原始内容").unwrap();
+
+    before_write(
+        &db,
+        &data,
+        "run-1",
+        "s-1",
+        &cwd,
+        "write_file",
+        &serde_json::json!({"path": "a.txt", "content": "改后内容"}),
+    );
+    let rows = db.list_file_snapshots("run-1").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, KIND_OVERWRITE);
+    let backup = rows[0].backup.clone().expect("必须留下镜像路径");
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), "原始内容");
+
+    // 任务真的写了新内容
+    std::fs::write(&file, "改后内容").unwrap();
+
+    let out = undo(&db, "run-1");
+    assert!(
+        matches!(out.first(), Some(UndoOutcome::Restored { .. })),
+        "应报告恢复成功: {out:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "原始内容");
+    assert!(
+        !Path::new(&backup).exists(),
+        "恢复完的镜像该一起删掉，否则快照目录只增不减"
+    );
+    assert!(
+        db.list_file_snapshots("run-1").unwrap().is_empty(),
+        "撤销后登记即清空，重复点撤销是幂等空操作"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// 任务新建的文件：撤销是**删除**它，而不是留下一个空文件。
+#[test]
+fn 撤销删除任务新建的文件() {
+    let (db, data, cwd) = setup("snap-undo-create");
+    let file = cwd.join("new.txt");
+    before_write(
+        &db,
+        &data,
+        "run-c",
+        "s-c",
+        &cwd,
+        "write_file",
+        &serde_json::json!({"path": "new.txt", "content": "hello"}),
+    );
+    let rows = db.list_file_snapshots("run-c").unwrap();
+    assert_eq!(rows[0].kind, KIND_CREATE);
+    assert!(rows[0].backup.is_none(), "原本不存在就没有镜像可言");
+
+    std::fs::write(&file, "hello").unwrap();
+    let out = undo(&db, "run-c");
+    assert!(
+        matches!(out.first(), Some(UndoOutcome::Deleted { .. })),
+        "{out:?}"
+    );
+    assert!(!file.exists(), "新建的文件必须被删掉");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// 同一任务改同一个文件三次：只留**最初**那份镜像。
+///
+/// 这是撤销语义的核心：回到「任务开始前」，不是「上一轮之间」。
+#[test]
+fn 同任务同一路径只保留最初那份镜像() {
+    let (db, data, cwd) = setup("snap-first-wins");
+    let file = cwd.join("a.txt");
+    std::fs::write(&file, "v1").unwrap();
+    let args = |c: &str| serde_json::json!({"path": "a.txt", "content": c});
+    before_write(&db, &data, "run-x", "s-x", &cwd, "write_file", &args("v2"));
+    std::fs::write(&file, "v2").unwrap();
+    before_write(&db, &data, "run-x", "s-x", &cwd, "write_file", &args("v3"));
+    std::fs::write(&file, "v3").unwrap();
+    before_write(&db, &data, "run-x", "s-x", &cwd, "edit_file", &args("v4"));
+
+    let rows = db.list_file_snapshots("run-x").unwrap();
+    assert_eq!(rows.len(), 1, "同一任务同一路径只能有一条登记: {rows:?}");
+    undo(&db, "run-x");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "v1",
+        "撤销必须回到任务开始前的内容"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `edit_file` 的批量形式（`files[]`）也要逐个镜像。
+///
+/// 只测 `path` 单文件形式的话，批量形式就会静默漏镜像——撤销时报「已恢复」
+/// 而文件其实没动，那种错比没有撤销功能更糟。
+#[test]
+fn 批量edit_file的每个文件都被镜像() {
+    let (db, data, cwd) = setup("snap-batch-edit");
+    std::fs::write(cwd.join("a.txt"), "AAA").unwrap();
+    std::fs::write(cwd.join("sub").join("b.txt"), "BBB").unwrap_or_else(|_| {
+        std::fs::create_dir_all(cwd.join("sub")).unwrap();
+        std::fs::write(cwd.join("sub").join("b.txt"), "BBB").unwrap()
+    });
+    before_write(
+        &db,
+        &data,
+        "run-b",
+        "s-b",
+        &cwd,
+        crate::tools::edit::TOOL_NAME,
+        &serde_json::json!({
+            "files": [
+                {"path": "a.txt", "edits": [{"oldText": "AAA", "newText": "X"}]},
+                {"path": "sub/b.txt", "edits": [{"oldText": "BBB", "newText": "Y"}]}
+            ]
+        }),
+    );
+    let got = kinds(&db, "run-b");
+    assert_eq!(got.len(), 2, "两个文件都该有登记: {got:?}");
+    assert!(got.iter().all(|(_, k)| k == KIND_OVERWRITE), "{got:?}");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `dryRun` 不写盘，因此也不该镜像（否则每次预览都留一份废文件）。
+#[test]
+fn 预览模式的编辑不产生镜像() {
+    let (db, data, cwd) = setup("snap-dryrun");
+    std::fs::write(cwd.join("a.txt"), "AAA").unwrap();
+    before_write(
+        &db,
+        &data,
+        "run-d",
+        "s-d",
+        &cwd,
+        crate::tools::edit::TOOL_NAME,
+        &serde_json::json!({
+            "path": "a.txt", "old_string": "AAA", "new_string": "X",
+            "options": {"dryRun": true}
+        }),
+    );
+    assert!(
+        db.list_file_snapshots("run-d").unwrap().is_empty(),
+        "预览不写盘就不该镜像"
+    );
+    assert!(
+        !root(&data).join("run-d").exists(),
+        "更不该建出空的快照目录"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// 当初没镜像成的文件（超限 / 失败），撤销必须**如实报未处理**。
+///
+/// 反例是把它们统计成成功：用户看到「已撤销 3 处改动」，实际只恢复了 1 个文件。
+#[test]
+fn 未镜像的登记在撤销里报未处理而不是成功() {
+    let (db, data, cwd) = setup("snap-untouched");
+    let big = cwd.join("big.bin");
+    std::fs::write(&big, "x").unwrap();
+    db.record_file_snapshot(
+        "run-u",
+        "s-u",
+        &big.to_string_lossy(),
+        KIND_SKIPPED_LARGE,
+        None,
+        Some((MAX_SNAPSHOT_BYTES + 1) as i64),
+    )
+    .unwrap();
+    let out = undo(&db, "run-u");
+    match out.as_slice() {
+        [UndoOutcome::Untouched { reason, .. }] => {
+            assert!(reason.contains("上限"), "原因要说清为什么撤不回: {reason}")
+        }
+        other => panic!("应报告未处理: {other:?}"),
     }
+    assert!(big.exists(), "未处理就是真的没动过文件");
+    let _ = std::fs::remove_dir_all(&data);
+}
 
-    fn kinds(db: &Db, run: &str) -> Vec<(String, String)> {
-        db.list_file_snapshots(run)
-            .unwrap()
-            .into_iter()
-            .map(|s| (s.path, s.kind))
-            .collect()
-    }
-
-    /// 覆盖已有文件：撤销要回到**任务开始前**的内容。
-    #[test]
-    fn 撤销把被覆盖的文件恢复成任务开始前的内容() {
-        let (db, data, cwd) = setup("snap-undo-overwrite");
-        let file = cwd.join("a.txt");
-        std::fs::write(&file, "原始内容").unwrap();
-
+/// 总量预算：超了就按登记顺序淘汰最旧的镜像，并把文件一起删掉。
+///
+/// 没有这一条，快照目录就是一个只增不减的磁盘口子（7x24 标准明令禁止）。
+#[test]
+fn 超出预算时淘汰最旧的镜像并删除文件() {
+    let (db, data, cwd) = setup("snap-budget");
+    let mut backups = Vec::new();
+    for i in 0..4 {
+        let f = cwd.join(format!("f{i}.txt"));
+        std::fs::write(&f, "内容内容内容").unwrap();
         before_write(
             &db,
             &data,
-            "run-1",
-            "s-1",
+            &format!("run-{i}"),
+            "s-bg",
             &cwd,
             "write_file",
-            &serde_json::json!({"path": "a.txt", "content": "改后内容"}),
+            &serde_json::json!({"path": f.file_name().unwrap().to_str().unwrap(), "content": "新"}),
         );
-        let rows = db.list_file_snapshots("run-1").unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].kind, KIND_OVERWRITE);
-        let backup = rows[0].backup.clone().expect("必须留下镜像路径");
-        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "原始内容");
-
-        // 任务真的写了新内容
-        std::fs::write(&file, "改后内容").unwrap();
-
-        let out = undo(&db, "run-1");
-        assert!(
-            matches!(out.first(), Some(UndoOutcome::Restored { .. })),
-            "应报告恢复成功: {out:?}"
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "原始内容");
-        assert!(
-            !Path::new(&backup).exists(),
-            "恢复完的镜像该一起删掉，否则快照目录只增不减"
-        );
-        assert!(db.list_file_snapshots("run-1").unwrap().is_empty(), "撤销后登记即清空，重复点撤销是幂等空操作");
-        let _ = std::fs::remove_dir_all(&data);
+        let rows = db.list_file_snapshots(&format!("run-{i}")).unwrap();
+        backups.push(rows[0].backup.clone().unwrap());
     }
+    let total = db.snapshot_total_bytes().unwrap();
+    assert!(total > 0);
+    // 预算压到「只剩一半」，最旧的镜像就该被淘汰
+    enforce_budget(&db, total / 2);
 
-    /// 任务新建的文件：撤销是**删除**它，而不是留下一个空文件。
-    #[test]
-    fn 撤销删除任务新建的文件() {
-        let (db, data, cwd) = setup("snap-undo-create");
-        let file = cwd.join("new.txt");
-        before_write(
-            &db,
-            &data,
-            "run-c",
-            "s-c",
-            &cwd,
-            "write_file",
-            &serde_json::json!({"path": "new.txt", "content": "hello"}),
-        );
-        let rows = db.list_file_snapshots("run-c").unwrap();
-        assert_eq!(rows[0].kind, KIND_CREATE);
-        assert!(rows[0].backup.is_none(), "原本不存在就没有镜像可言");
-
-        std::fs::write(&file, "hello").unwrap();
-        let out = undo(&db, "run-c");
-        assert!(matches!(out.first(), Some(UndoOutcome::Deleted { .. })), "{out:?}");
-        assert!(!file.exists(), "新建的文件必须被删掉");
-        let _ = std::fs::remove_dir_all(&data);
+    let left = db.oldest_snapshots(50).unwrap();
+    assert!(
+        (left.len() as i64) < 4,
+        "淘汰必须真的减少登记条数，剩下 {}",
+        left.len()
+    );
+    for p in &backups[..backups.len() - left.len()] {
+        assert!(!Path::new(p).exists(), "被淘汰的镜像文件必须一起删掉: {p}");
     }
+    let _ = std::fs::remove_dir_all(&data);
+}
 
-    /// 同一任务改同一个文件三次：只留**最初**那份镜像。
-    ///
-    /// 这是撤销语义的核心：回到「任务开始前」，不是「上一轮之间」。
-    #[test]
-    fn 同任务同一路径只保留最初那份镜像() {
-        let (db, data, cwd) = setup("snap-first-wins");
-        let file = cwd.join("a.txt");
-        std::fs::write(&file, "v1").unwrap();
-        let args = |c: &str| serde_json::json!({"path": "a.txt", "content": c});
-        before_write(&db, &data, "run-x", "s-x", &cwd, "write_file", &args("v2"));
-        std::fs::write(&file, "v2").unwrap();
-        before_write(&db, &data, "run-x", "s-x", &cwd, "write_file", &args("v3"));
-        std::fs::write(&file, "v3").unwrap();
-        before_write(&db, &data, "run-x", "s-x", &cwd, "edit_file", &args("v4"));
-
-        let rows = db.list_file_snapshots("run-x").unwrap();
-        assert_eq!(rows.len(), 1, "同一任务同一路径只能有一条登记: {rows:?}");
-        undo(&db, "run-x");
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "v1",
-            "撤销必须回到任务开始前的内容"
-        );
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    /// `edit_file` 的批量形式（`files[]`）也要逐个镜像。
-    ///
-    /// 只测 `path` 单文件形式的话，批量形式就会静默漏镜像——撤销时报「已恢复」
-    /// 而文件其实没动，那种错比没有撤销功能更糟。
-    #[test]
-    fn 批量edit_file的每个文件都被镜像() {
-        let (db, data, cwd) = setup("snap-batch-edit");
-        std::fs::write(cwd.join("a.txt"), "AAA").unwrap();
-        std::fs::write(cwd.join("sub").join("b.txt"), "BBB").unwrap_or_else(|_| {
-            std::fs::create_dir_all(cwd.join("sub")).unwrap();
-            std::fs::write(cwd.join("sub").join("b.txt"), "BBB").unwrap()
-        });
-        before_write(
-            &db,
-            &data,
-            "run-b",
-            "s-b",
-            &cwd,
-            crate::tools::edit::TOOL_NAME,
-            &serde_json::json!({
-                "files": [
-                    {"path": "a.txt", "edits": [{"oldText": "AAA", "newText": "X"}]},
-                    {"path": "sub/b.txt", "edits": [{"oldText": "BBB", "newText": "Y"}]}
-                ]
-            }),
-        );
-        let got = kinds(&db, "run-b");
-        assert_eq!(got.len(), 2, "两个文件都该有登记: {got:?}");
-        assert!(got.iter().all(|(_, k)| k == KIND_OVERWRITE), "{got:?}");
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    /// `dryRun` 不写盘，因此也不该镜像（否则每次预览都留一份废文件）。
-    #[test]
-    fn 预览模式的编辑不产生镜像() {
-        let (db, data, cwd) = setup("snap-dryrun");
-        std::fs::write(cwd.join("a.txt"), "AAA").unwrap();
-        before_write(
-            &db,
-            &data,
-            "run-d",
-            "s-d",
-            &cwd,
-            crate::tools::edit::TOOL_NAME,
-            &serde_json::json!({
-                "path": "a.txt", "old_string": "AAA", "new_string": "X",
-                "options": {"dryRun": true}
-            }),
-        );
-        assert!(db.list_file_snapshots("run-d").unwrap().is_empty(), "预览不写盘就不该镜像");
-        assert!(!root(&data).join("run-d").exists(), "更不该建出空的快照目录");
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    /// 当初没镜像成的文件（超限 / 失败），撤销必须**如实报未处理**。
-    ///
-    /// 反例是把它们统计成成功：用户看到「已撤销 3 处改动」，实际只恢复了 1 个文件。
-    #[test]
-    fn 未镜像的登记在撤销里报未处理而不是成功() {
-        let (db, data, cwd) = setup("snap-untouched");
-        let big = cwd.join("big.bin");
-        std::fs::write(&big, "x").unwrap();
-        db.record_file_snapshot(
-            "run-u",
-            "s-u",
-            &big.to_string_lossy(),
-            KIND_SKIPPED_LARGE,
-            None,
-            Some((MAX_SNAPSHOT_BYTES + 1) as i64),
-        )
+/// 删除会话时，登记与镜像文件一起回收（含子代理子会话）。
+#[test]
+fn 删除会话连带回收快照登记与镜像文件() {
+    let (db, data, cwd) = setup("snap-purge");
+    let f = cwd.join("a.txt");
+    std::fs::write(&f, "旧").unwrap();
+    before_write(
+        &db,
+        &data,
+        "run-p",
+        "s-p",
+        &cwd,
+        "write_file",
+        &serde_json::json!({"path": "a.txt", "content": "新"}),
+    );
+    let backup = db.list_file_snapshots("run-p").unwrap()[0]
+        .backup
+        .clone()
         .unwrap();
-        let out = undo(&db, "run-u");
-        match out.as_slice() {
-            [UndoOutcome::Untouched { reason, .. }] => {
-                assert!(reason.contains("上限"), "原因要说清为什么撤不回: {reason}")
-            }
-            other => panic!("应报告未处理: {other:?}"),
-        }
-        assert!(big.exists(), "未处理就是真的没动过文件");
-        let _ = std::fs::remove_dir_all(&data);
-    }
+    assert!(Path::new(&backup).exists());
 
-    /// 总量预算：超了就按登记顺序淘汰最旧的镜像，并把文件一起删掉。
-    ///
-    /// 没有这一条，快照目录就是一个只增不减的磁盘口子（7x24 标准明令禁止）。
-    #[test]
-    fn 超出预算时淘汰最旧的镜像并删除文件() {
-        let (db, data, cwd) = setup("snap-budget");
-        let mut backups = Vec::new();
-        for i in 0..4 {
-            let f = cwd.join(format!("f{i}.txt"));
-            std::fs::write(&f, "内容内容内容").unwrap();
-            before_write(
-                &db,
-                &data,
-                &format!("run-{i}"),
-                "s-bg",
-                &cwd,
-                "write_file",
-                &serde_json::json!({"path": f.file_name().unwrap().to_str().unwrap(), "content": "新"}),
-            );
-            let rows = db.list_file_snapshots(&format!("run-{i}")).unwrap();
-            backups.push(rows[0].backup.clone().unwrap());
-        }
-        let total = db.snapshot_total_bytes().unwrap();
-        assert!(total > 0);
-        // 预算压到「只剩一半」，最旧的镜像就该被淘汰
-        enforce_budget(&db, total / 2);
+    db.delete_session("s-p").unwrap();
+    assert!(
+        db.list_file_snapshots("run-p").unwrap().is_empty(),
+        "会话没了，登记也不能留"
+    );
+    assert!(
+        !Path::new(&backup).exists(),
+        "登记删了而镜像还在 = 磁盘上的孤儿，必须一起删"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
 
-        let left = db.oldest_snapshots(50).unwrap();
-        assert!(
-            (left.len() as i64) < 4,
-            "淘汰必须真的减少登记条数，剩下 {}",
-            left.len()
-        );
-        for p in &backups[..backups.len() - left.len()] {
-            assert!(!Path::new(p).exists(), "被淘汰的镜像文件必须一起删掉: {p}");
-        }
-        let _ = std::fs::remove_dir_all(&data);
-    }
+/// 镜像失败不能挡住任务：登记要留下（`failed`），并让撤销如实报告无效。
+#[test]
+fn 目录无法创建时仍登记失败而不是丢改动或panic() {
+    let (db, data, cwd) = setup("snap-fail");
+    // 把快照根目录做成一个**文件**，create_dir_all 必然失败
+    std::fs::write(root(&data), "占位").unwrap();
+    let f = cwd.join("a.txt");
+    std::fs::write(&f, "原").unwrap();
+    before_write(
+        &db,
+        &data,
+        "run-f",
+        "s-f",
+        &cwd,
+        "write_file",
+        &serde_json::json!({"path": "a.txt", "content": "新"}),
+    );
+    let got = kinds(&db, "run-f");
+    assert_eq!(
+        got.len(),
+        1,
+        "镜像失败也要留一条登记，否则界面会谎报「没有改动」"
+    );
+    assert_eq!(got[0].1, KIND_FAILED, "{got:?}");
+    assert_eq!(
+        std::fs::read_to_string(&f).unwrap(),
+        "原",
+        "镜像失败不得改动源文件"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
 
-    /// 删除会话时，登记与镜像文件一起回收（含子代理子会话）。
-    #[test]
-    fn 删除会话连带回收快照登记与镜像文件() {
-        let (db, data, cwd) = setup("snap-purge");
-        let f = cwd.join("a.txt");
-        std::fs::write(&f, "旧").unwrap();
-        before_write(
-            &db,
-            &data,
-            "run-p",
-            "s-p",
-            &cwd,
-            "write_file",
-            &serde_json::json!({"path": "a.txt", "content": "新"}),
-        );
-        let backup = db.list_file_snapshots("run-p").unwrap()[0]
-            .backup
-            .clone()
-            .unwrap();
-        assert!(Path::new(&backup).exists());
+/// 登记行没了但镜像还在（崩溃在复制与登记之间、或库被回滚）→ 目录必须被回收。
+///
+/// 这条测的是 `enforce_budget` **够不到**的那一类：预算只按登记行的字节数算账，
+/// 没有登记的目录在预算看来是 0 字节，于是永远不淘汰——不留这条就会无声泄漏磁盘。
+#[test]
+fn 无人认领的快照目录被周期回收() {
+    let (db, data, cwd) = setup("snap-orphan");
+    let file = cwd.join("a.txt");
+    std::fs::write(&file, "原").unwrap();
+    let s = db.create_session(cwd.to_str().unwrap()).unwrap();
+    let run = db.create_run(&s.id, "t", None, None).unwrap();
+    before_write(
+        &db,
+        &data,
+        &run.id,
+        &s.id,
+        &cwd,
+        "write_file",
+        &serde_json::json!({"path": "a.txt", "content": "新"}),
+    );
+    let dir = run_dir(&data, &run.id);
+    assert!(dir.is_dir());
+    let rows = db.list_file_snapshots(&run.id).unwrap();
+    assert_eq!(rows.len(), 1);
 
-        db.delete_session("s-p").unwrap();
-        assert!(
-            db.list_file_snapshots("run-p").unwrap().is_empty(),
-            "会话没了，登记也不能留"
-        );
-        assert!(
-            !Path::new(&backup).exists(),
-            "登记删了而镜像还在 = 磁盘上的孤儿，必须一起删"
-        );
-        let _ = std::fs::remove_dir_all(&data);
-    }
+    // 有登记行的目录不动：那是「还能撤销」的正当占用。
+    db.update_run_status(&run.id, "done").unwrap();
+    assert_eq!(
+        prune_orphan_dirs(&db, &data).unwrap(),
+        0,
+        "仍有登记行的目录不得被删"
+    );
+    assert!(dir.is_dir());
 
-    /// 镜像失败不能挡住任务：登记要留下（`failed`），并让撤销如实报告无效。
-    #[test]
-    fn 目录无法创建时仍登记失败而不是丢改动或panic() {
-        let (db, data, cwd) = setup("snap-fail");
-        // 把快照根目录做成一个**文件**，create_dir_all 必然失败
-        std::fs::write(root(&data), "占位").unwrap();
-        let f = cwd.join("a.txt");
-        std::fs::write(&f, "原").unwrap();
-        before_write(
-            &db,
-            &data,
-            "run-f",
-            "s-f",
-            &cwd,
-            "write_file",
-            &serde_json::json!({"path": "a.txt", "content": "新"}),
-        );
-        let got = kinds(&db, "run-f");
-        assert_eq!(
-            got.len(),
-            1,
-            "镜像失败也要留一条登记，否则界面会谎报「没有改动」"
-        );
-        assert_eq!(got[0].1, KIND_FAILED, "{got:?}");
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "原", "镜像失败不得改动源文件");
-        let _ = std::fs::remove_dir_all(&data);
-    }
+    // 登记行消失（模拟库回滚）后，同一个目录就成了纯残留。
+    db.delete_file_snapshot(rows[0].id).unwrap();
+    assert_eq!(prune_orphan_dirs(&db, &data).unwrap(), 1);
+    assert!(!dir.exists(), "孤儿目录必须连镜像一起收掉");
+    // 根目录本身留着（下次写文件还要用），只收 run 子目录。
+    assert!(root(&data).is_dir());
+    let _ = std::fs::remove_dir_all(&data);
+}
 
-    /// 登记行没了但镜像还在（崩溃在复制与登记之间、或库被回滚）→ 目录必须被回收。
-    ///
-    /// 这条测的是 `enforce_budget` **够不到**的那一类：预算只按登记行的字节数算账，
-    /// 没有登记的目录在预算看来是 0 字节，于是永远不淘汰——不留这条就会无声泄漏磁盘。
-    #[test]
-    fn 无人认领的快照目录被周期回收() {
-        let (db, data, cwd) = setup("snap-orphan");
-        let file = cwd.join("a.txt");
-        std::fs::write(&file, "原").unwrap();
-        let s = db.create_session(cwd.to_str().unwrap()).unwrap();
-        let run = db.create_run(&s.id, "t", None, None).unwrap();
-        before_write(
-            &db,
-            &data,
-            &run.id,
-            &s.id,
-            &cwd,
-            "write_file",
-            &serde_json::json!({"path": "a.txt", "content": "新"}),
-        );
-        let dir = run_dir(&data, &run.id);
-        assert!(dir.is_dir());
-        let rows = db.list_file_snapshots(&run.id).unwrap();
-        assert_eq!(rows.len(), 1);
+/// 在跑的任务**不得**被回收：它的镜像与登记之间有一个空窗，误删等于撤销时「恢复失败」。
+#[test]
+fn 运行中任务的快照目录即使没有登记也保留() {
+    let (db, data, cwd) = setup("snap-orphan-running");
+    let s = db.create_session(cwd.to_str().unwrap()).unwrap();
+    let run = db.create_run(&s.id, "t", None, None).unwrap();
+    db.update_run_status(&run.id, "running").unwrap();
+    // 手工造一个「目录已建、登记未落」的中间态（进程在两步之间被杀的那个瞬间）
+    let dir = run_dir(&data, &run.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mirror"), "x").unwrap();
+    assert!(db.list_file_snapshots(&run.id).unwrap().is_empty());
 
-        // 有登记行的目录不动：那是「还能撤销」的正当占用。
-        db.update_run_status(&run.id, "done").unwrap();
-        assert_eq!(prune_orphan_dirs(&db, &data).unwrap(), 0, "仍有登记行的目录不得被删");
-        assert!(dir.is_dir());
+    assert_eq!(
+        prune_orphan_dirs(&db, &data).unwrap(),
+        0,
+        "run 还是 running 时删它的镜像，等于把这条任务的撤销能力打掉"
+    );
+    assert!(dir.is_dir());
 
-        // 登记行消失（模拟库回滚）后，同一个目录就成了纯残留。
-        db.delete_file_snapshot(rows[0].id).unwrap();
-        assert_eq!(prune_orphan_dirs(&db, &data).unwrap(), 1);
-        assert!(!dir.exists(), "孤儿目录必须连镜像一起收掉");
-        // 根目录本身留着（下次写文件还要用），只收 run 子目录。
-        assert!(root(&data).is_dir());
-        let _ = std::fs::remove_dir_all(&data);
-    }
-
-    /// 在跑的任务**不得**被回收：它的镜像与登记之间有一个空窗，误删等于撤销时「恢复失败」。
-    #[test]
-    fn 运行中任务的快照目录即使没有登记也保留() {
-        let (db, data, cwd) = setup("snap-orphan-running");
-        let s = db.create_session(cwd.to_str().unwrap()).unwrap();
-        let run = db.create_run(&s.id, "t", None, None).unwrap();
-        db.update_run_status(&run.id, "running").unwrap();
-        // 手工造一个「目录已建、登记未落」的中间态（进程在两步之间被杀的那个瞬间）
-        let dir = run_dir(&data, &run.id);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("mirror"), "x").unwrap();
-        assert!(db.list_file_snapshots(&run.id).unwrap().is_empty());
-
-        assert_eq!(
-            prune_orphan_dirs(&db, &data).unwrap(),
-            0,
-            "run 还是 running 时删它的镜像，等于把这条任务的撤销能力打掉"
-        );
-        assert!(dir.is_dir());
-
-        // 崩溃遗留的 running 行在开机时被翻成终态 → 同一下一轮维护就能收掉。
-        db.update_run_status(&run.id, "interrupted").unwrap();
-        assert_eq!(prune_orphan_dirs(&db, &data).unwrap(), 1);
-        assert!(!dir.exists());
-        let _ = std::fs::remove_dir_all(&data);
-    }
+    // 崩溃遗留的 running 行在开机时被翻成终态 → 同一下一轮维护就能收掉。
+    db.update_run_status(&run.id, "interrupted").unwrap();
+    assert_eq!(prune_orphan_dirs(&db, &data).unwrap(), 1);
+    assert!(!dir.exists());
+    let _ = std::fs::remove_dir_all(&data);
+}

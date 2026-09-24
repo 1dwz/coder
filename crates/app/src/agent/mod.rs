@@ -330,41 +330,34 @@ fn promote_queued_run(state: &SharedState, session_id: &str, allow_subagents: bo
             return;
         }
     };
-    let new_run =
-        match state
-            .runs
-            .create_with_mode(
+    let new_run = match state.runs.create_with_mode(
+        session_id,
+        &next.content,
+        // 模式必须随队列一起落地：少了它，只读模式排队的任务出队时会静默变成全能力
+        next.mode.as_deref(),
+        next.images.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            // 放回队列，避免「用户提交的任务凭空消失」（见函数文档）
+            match state.db.enqueue_run(
                 session_id,
                 &next.content,
-                // 模式必须随队列一起落地：少了它，只读模式排队的任务出队时会静默变成全能力
-                next.mode.as_deref(),
                 next.images.as_deref(),
-            )
-        {
-            Ok(r) => r,
-            Err(e) => {
-                // 放回队列，避免「用户提交的任务凭空消失」（见函数文档）
-                match state
-                    .db
-                    .enqueue_run(
-                    session_id,
-                    &next.content,
-                    next.images.as_deref(),
-                    next.mode.as_deref(),
-                )
-                {
-                    Ok(_) => tracing::warn!(
-                        session = %session_id,
-                        "队列任务提交失败，已放回队列待重试: {e}"
-                    ),
-                    Err(e2) => tracing::error!(
-                        session = %session_id,
-                        "队列任务提交失败且放回失败，该条已丢失: create={e}; requeue={e2}"
-                    ),
-                }
-                return;
+                next.mode.as_deref(),
+            ) {
+                Ok(_) => tracing::warn!(
+                    session = %session_id,
+                    "队列任务提交失败，已放回队列待重试: {e}"
+                ),
+                Err(e2) => tracing::error!(
+                    session = %session_id,
+                    "队列任务提交失败且放回失败，该条已丢失: create={e}; requeue={e2}"
+                ),
             }
-        };
+            return;
+        }
+    };
     let remaining = state
         .db
         .list_queued_runs(session_id)
@@ -409,9 +402,7 @@ async fn finalize_run(
             }
         }
     };
-    state
-        .db
-        .finish_run_or_log(run_id, status, error.as_deref());
+    state.db.finish_run_or_log(run_id, status, error.as_deref());
     tracing::info!(run = %run_id, status, "任务结束");
     // **释放本 run 的活跃 entry 必须先于队列推进**：`promote_queued_run` 的第一道守卫是
     // 「本会话已有活跃 run 则让位」（`active_run_for_session` 读的是**内存 entry**），
@@ -881,8 +872,16 @@ async fn run_exec(
                 // 原样透传（server 的 zod `.strict()` schema 会拒绝未知键，实测 `_vision` 报错）。
                 // 旧实现「无条件注入 + mcp.rs 事后剥离」是两处对立补丁，现已从结构上消除。
                 if !execute_tool_round(
-                    state, session_id, &cwd, sink, allow_subagents, calls, cfg.vision, mode,
-                    &mut messages, &mut msg_ids,
+                    state,
+                    session_id,
+                    &cwd,
+                    sink,
+                    allow_subagents,
+                    calls,
+                    cfg.vision,
+                    mode,
+                    &mut messages,
+                    &mut msg_ids,
                 )
                 .await
                 {
@@ -1044,12 +1043,11 @@ async fn execute_tool_round(
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
-    let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
-        .with_cancel(sink.cancel_receiver());
+    let tool_ctx = crate::tools::ToolContext::new(cwd, vision).with_cancel(sink.cancel_receiver());
     let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
     for call in calls {
-        let args: serde_json::Value = serde_json::from_str(&call.function.arguments)
-            .unwrap_or(serde_json::json!({}));
+        let args: serde_json::Value =
+            serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::json!({}));
         if !sink.emit(&ChatEvent::ToolStart {
             call_id: call.id.clone(),
             tool: call.function.name.clone(),
@@ -1334,9 +1332,9 @@ async fn execute_tool_round(
             } => r,
         };
         elapsed[i] = started.elapsed().as_millis() as u64;
-        results[i] = Some(result.unwrap_or_else(
-            |e| serde_json::json!({"ok": false, "error": e.to_string()}),
-        ));
+        results[i] = Some(
+            result.unwrap_or_else(|e| serde_json::json!({"ok": false, "error": e.to_string()})),
+        );
     }
     // 回收并发子代理结果（Err = panic/取消，保留兜底错误结果）。
     // 与普通工具同理必须可被取消打断：`join_next()` 会一直等到**全部**子代理
@@ -1599,9 +1597,9 @@ async fn stream_round(
     }
 }
 mod compaction;
-use compaction::{apply_compaction, apply_hard_trim, compact_with_llm, degrade_trim, try_recover};
 #[cfg(test)]
 pub(crate) use compaction::rebuild_ids_after_compaction;
+use compaction::{apply_compaction, apply_hard_trim, compact_with_llm, degrade_trim, try_recover};
 
 /// 把运行中补入的用户消息落到当前上下文（轮边界调用）。
 ///
@@ -1758,9 +1756,7 @@ fn recover_subagent_results(
         };
         let sub_calls: Vec<_> = calls
             .into_iter()
-            .filter(|c| {
-                resolve_builtin_tool(&c.function.name) == Some(crate::subagent::TOOL_NAME)
-            })
+            .filter(|c| resolve_builtin_tool(&c.function.name) == Some(crate::subagent::TOOL_NAME))
             .collect();
         if sub_calls.is_empty() {
             i += 1;
@@ -1794,10 +1790,9 @@ fn recover_subagent_results(
                     .is_some_and(|s| s.contains("工具结果缺失"));
                 if is_placeholder {
                     messages[pos].content = Some(text.clone());
-                    if let Err(e) =
-                        state
-                            .db
-                            .update_tool_result_text(session_id, &call.id, &text)
+                    if let Err(e) = state
+                        .db
+                        .update_tool_result_text(session_id, &call.id, &text)
                     {
                         tracing::warn!(
                             call_id = %call.id,
@@ -2050,7 +2045,6 @@ fn build_placeholders(ids: &[String]) -> Vec<ChatMessage> {
         .collect()
 }
 
-
 /// 上下文段（首轮注入的 user 消息：技能 / 项目规则 / 子代理协作）的展示标记前缀。
 /// 仅用于界面/历史可读性；「是否已注入」的判据是 `messages.kind='context'`（见 [`CONTEXT_KIND`]），
 /// 不做正文前缀嗅探。
@@ -2058,7 +2052,6 @@ const CONTEXT_MARK_PREFIX: &str = "⟦ctx⟧";
 
 /// `messages.kind` 的上下文段取值：首轮注入的上下文段 user 消息。
 const CONTEXT_KIND: &str = "context";
-
 
 /// MCP 连接状态段中单条 error 文本的字符上限（去换行后截断，防整段日志进上下文）。
 const MAX_MCP_ERROR_CHARS: usize = 200;
@@ -2436,9 +2429,9 @@ fn persist_tool_results(
 ) -> bool {
     for (i, call) in calls.iter().enumerate() {
         let tool_name = call.function.name.clone();
-        let mut result_val = results[i].clone().unwrap_or_else(
-            || serde_json::json!({"ok": false, "error": "工具执行结果缺失"}),
-        );
+        let mut result_val = results[i]
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({"ok": false, "error": "工具执行结果缺失"}));
         // 耗时注入结果 JSON（入库持久化），事件另带 elapsed_ms（实时显示）
         if let Some(obj) = result_val.as_object_mut() {
             obj.insert("duration_ms".into(), serde_json::json!(elapsed[i]));
@@ -2466,12 +2459,7 @@ fn persist_tool_results(
         // 原始 args 入库（不含注入的 cwd），刷新/重开会话后前端仍能显示命令摘要。
         let tool_msg_id = match state.db.insert_message(
             session_id,
-            NewMessage::tool_result(
-                &call.id,
-                &tool_name,
-                &call.function.arguments,
-                &result_text,
-            ),
+            NewMessage::tool_result(&call.id, &tool_name, &call.function.arguments, &result_text),
         ) {
             Ok(m) => Some(m.id),
             Err(e) => {
@@ -2522,9 +2510,7 @@ fn persist_tool_results(
                     NewMessage {
                         role: "user",
                         content: Some(&note),
-                        images: Some(
-                            &serde_json::to_string(&tool_images).unwrap_or_default(),
-                        ),
+                        images: Some(&serde_json::to_string(&tool_images).unwrap_or_default()),
                         // 标成工具图片：这是它与用户上传的图**唯一**的结构化区别，
                         // 保留上限据此只回收前者（用户上传的图丢了回不来）。
                         kind: Some(crate::db::TOOL_IMAGE_MESSAGE_KIND),
@@ -2564,13 +2550,14 @@ fn persist_tool_results(
                         }
                     }
                 }
-                Err(e) => tracing::warn!(session = %session_id, "读取工具图片状态失败（本轮仍会带着已回收的旧图）: {e:#}"),
+                Err(e) => {
+                    tracing::warn!(session = %session_id, "读取工具图片状态失败（本轮仍会带着已回收的旧图）: {e:#}")
+                }
             }
         }
     }
     true
 }
-
 
 #[cfg(test)]
 mod tests;

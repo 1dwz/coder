@@ -1,943 +1,944 @@
 //! `routes` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被 650 行测试淹没）。
 
-    use super::*;
-    use super::runs::{InputReq, QueueReq, RunEventsQuery, TaskListQuery, stream_error_payload, terminal_event_payload};
-    use axum::http::HeaderMap;
-    use axum::extract::FromRequestParts;
-    use axum::extract::Query;
-    use axum::http::Request;
+use super::runs::{
+    stream_error_payload, terminal_event_payload, InputReq, QueueReq, RunEventsQuery, TaskListQuery,
+};
+use super::*;
+use axum::extract::FromRequestParts;
+use axum::extract::Query;
+use axum::http::HeaderMap;
+use axum::http::Request;
 
-    /// **回归护栏（前端卡「执行中」）**：SSE 流自终止的三条错误事件必须带
-    /// `terminal:true`，否则前端 `subscribeRun` 的终态判据
-    /// （`type==='done' || type==='cancelled' || terminal===true`）不成立：
-    /// EventSource 会把「服务端正常关闭」当作可重连断线而反复重订阅，
-    /// 输入框持续显示「Agent 执行中」并保留停止按钮，直到 15 秒心跳兜底。
-    ///
-    /// 三条来源：run 不存在、查询 run 失败、重放事件失败，均由 `stream_error_payload`
-    /// 统一构造。变异验证：去掉该函数里的 `"terminal": true` → 本用例失败。
-    #[test]
-    fn 流自终止错误事件带terminal标记() {
-        let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
-        for msg in ["任务不存在", "查询任务失败", "读取事件失败"] {
-            let v = parse(&stream_error_payload(msg));
-            assert_eq!(v["type"], "error", "协议层仍是 error 类型: {v}");
-            assert_eq!(
-                v["terminal"], true,
-                "必须带 terminal:true，否则前端不收尾、输入框永久显示执行中: {v}"
-            );
-            assert_eq!(v["status"], "error", "需给出结构化 status 供前端区分: {v}");
-            assert_eq!(v["message"], msg, "必须透传可读原因: {v}");
-            assert_eq!(v["seq"], 0, "无真实事件行 id 时 seq 为 0: {v}");
-        }
-    }
-
-    /// 回归护栏：同一天内重复「新建工作区」不得复用同一目录（旧实现按日期合并，
-    /// 导致同日多个会话挤进同一个工作区）；同一秒的第二次点击必须追加序号得到独立目录。
-    #[test]
-    fn 新建工作区同秒撞名时追加序号() {
-        let base = std::env::temp_dir().join(format!("coder-ws-avail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let first = next_available_dir(&base, "10-00-00");
-        std::fs::create_dir_all(&first).unwrap();
-        assert!(first.ends_with("10-00-00"), "{}", first.display());
-        let second = next_available_dir(&base, "10-00-00");
-        assert!(second.ends_with("10-00-00-2"), "{}", second.display());
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// 回归护栏：终态合成事件必须**如实区分** done / cancelled / interrupted / error。
-    ///
-    /// 旧实现在两处重复硬编码 `_ => "error"` + `message: "任务已结束"`：
-    /// ① `interrupted` 被退化成普通 error，且真实 `runs.error` 被丢弃；
-    /// ② 前端拿不到任何区分依据，只会渲染成 [错误] 或干脆什么都不显 ——
-    /// 这正是「任务莫名中断、界面上没有任何提示」的直接成因。
-    #[tokio::test]
-    async fn 终态事件如实反映中断与失败原因() {
-        let (state, dir) = crate::test_support::state("term-ev");
-        let db = state.db.clone();
-        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-        let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
-
-        // done：terminal，无文案（保持旧行为）
-        let r1 = db.create_run(&sid, "t", None, None).unwrap();
-        db.finish_run(&r1.id, "done", None).unwrap();
-        let v = parse(&terminal_event_payload(&state, &r1.id, 7));
-        assert_eq!(v["type"], "done");
-        assert_eq!(v["terminal"], true);
-        assert_eq!(v["status"], "done");
-        assert_eq!(v["message"], "");
-        assert_eq!(v["seq"], 7);
-
-        // interrupted：type 仍为 error（事件协议不变）但 status/message 必须体现「中断」
-        let r2 = db.create_run(&sid, "t2", None, None).unwrap();
-        db.finish_run(&r2.id, "interrupted", Some("仅保留于子会话之外的中断"))
-            .unwrap();
-        let v2 = parse(&terminal_event_payload(&state, &r2.id, 0));
-        assert_eq!(v2["type"], "error");
-        assert_eq!(v2["status"], "interrupted", "前端靠 status 区分中断");
-        assert!(
-            v2["message"].as_str().unwrap().contains("中断"),
-            "文案必须说明是中断: {v2}"
-        );
-        assert!(
-            v2["message"]
-                .as_str()
-                .unwrap()
-                .contains("仅保留于子会话之外的中断"),
-            "必须透传真实原因，不得硬编码「任务已结束」: {v2}"
-        );
-        assert_ne!(v2["message"], "任务已结束", "不得用模糊文案覆盖真实原因");
-
-        // interrupted 且原因为空：仍有可读兜底（而不是空文案）
-        let r3 = db.create_run(&sid, "t3", None, None).unwrap();
-        db.finish_run(&r3.id, "interrupted", None).unwrap();
-        let v3 = parse(&terminal_event_payload(&state, &r3.id, 0));
-        assert_eq!(v3["status"], "interrupted");
-        assert!(
-            !v3["message"].as_str().unwrap().is_empty(),
-            "无原因时也要有可读说明"
-        );
-
-        // error：透传真实失败原因（旧实现丢弃它，只留「任务已结束」）
-        let r4 = db.create_run(&sid, "t4", None, None).unwrap();
-        db.finish_run(&r4.id, "error", Some("LLM 调用失话: 401"))
-            .unwrap();
-        let v4 = parse(&terminal_event_payload(&state, &r4.id, 0));
-        assert_eq!(v4["type"], "error");
-        assert_eq!(v4["status"], "error");
-        assert!(
-            v4["message"].as_str().unwrap().contains("401"),
-            "必须带上真实失败原因: {v4}"
-        );
-
-        // cancelled：terminal，无文案
-        let r5 = db.create_run(&sid, "t5", None, None).unwrap();
-        db.finish_run(&r5.id, "cancelled", None).unwrap();
-        let v5 = parse(&terminal_event_payload(&state, &r5.id, 0));
-        assert_eq!(v5["type"], "cancelled");
-        assert_eq!(v5["message"], "");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归护栏：终态 run 的 `outcome` 摘要必须能作为**合法终态事件**被重放。
-    ///
-    /// 这是 `db::finish_run` 不再整表删事件的前提：前端 `subscribeRun` 只认
-    /// `type==='done' | 'cancelled' | terminal===true`。若摘要写成 `type="outcome"`
-    /// 而不带 `terminal:true`，重放到它的客户端就会卡住不收尾（事件流不结束）。
-    #[tokio::test]
-    async fn 终态摘要可作为合法终态事件重放() {
-        use axum::body::to_bytes;
-        let (state, dir) = crate::test_support::state("term-replay");
-        let db = state.db.clone();
-        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-        let run = db.create_run(&sid, "任务", None, None).unwrap();
-        // 模拟执行中产生的重型事件 + 终态
-        db.append_run_event(&run.id, r#"{"type":"delta","text":"hi"}"#)
-            .unwrap();
-        db.finish_run(&run.id, "interrupted", Some("进程重启回收"))
-            .unwrap();
-
-        // 从 since=0 订阅：必须收到那条摘要，且它本身就是一个终态事件
-        let resp = runs::run_events(
-            State(state.clone()),
-            AxumPath(run.id.clone()),
-            HeaderMap::new(),
-            AxumQuery(RunEventsQuery { since: None }),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let text = String::from_utf8_lossy(&raw);
-        assert!(text.contains("\"terminal\":true"), "应重放终态事件: {text}");
-        assert!(
-            text.contains("\"status\":\"interrupted\""),
-            "应如实带中断状态: {text}"
-        );
-        assert!(text.contains("中断"), "中断文案应透传: {text}");
-        // 重型事件不得泄漏回来（它已被终态清理）
-        assert!(
-            !text.contains("\"text\":\"hi\""),
-            "重型流式事件应在终态被清理，不得重放: {text}"
-        );
-
-        // since 已越过摘要（客户端已消费过）→ 仍必须补发终态，不得以空 EOF 结束
-        let seq = db.run_event_max_seq(&run.id).unwrap();
-        let resp2 = runs::run_events(
-            State(state),
-            AxumPath(run.id.clone()),
-            HeaderMap::new(),
-            AxumQuery(RunEventsQuery { since: Some(seq) }),
-        )
-        .await;
-        let raw2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
-        let text2 = String::from_utf8_lossy(&raw2);
-        assert!(
-            text2.contains("\"terminal\":true"),
-            "起点越过摘要时必须补发终态，否则前端永远收不到 onEnd: {text2}"
-        );
-        assert!(text2.contains("\"status\":\"interrupted\""));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归护栏：会话仍在跑时，`GET /messages` 不得把进行中的工具调用写成中断占位。
-    ///
-    /// 实测（2026-09-21）：进程一直活着，`spawn_subagent` 尚未返回，刷新会话却看到
-    /// 「工具结果缺失：上次任务中断（进程重启/看门狗重启）」——那是 list_messages 无条件
-    /// backfill 的产物，不是真重启。
-    #[tokio::test]
-    async fn 活跃会话拉历史不把进行中工具写成中断() {
-        let (state, dir) = crate::test_support::state("list-msg-active");
-        let db = state.db.clone();
-        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-        let run = db.create_run(&sid, "进行中", None, None).unwrap();
-        db.update_run_status(&run.id, "running").unwrap();
-        let calls = r#"[{"id":"call_live","type":"function","function":{"name":"spawn_subagent","arguments":"{}"}}]"#;
-        db.insert_message(&sid, crate::db::NewMessage::assistant_calls(Some("派发"), calls))
-            .unwrap();
-
-        let resp = list_messages(
-            State(state.clone()),
-            AxumPath(sid.clone()),
-            AxumQuery(MessagesQuery {
-                include_superseded: true,
-            }),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let hist = db.load_history(&sid).unwrap();
-        assert!(
-            hist.iter().all(|m| m.role != "tool"),
-            "活跃会话拉历史不得写中断占位: {:?}",
-            hist.iter().map(|m| &m.role).collect::<Vec<_>>()
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归护栏：include_superseded 接受 0/1/true/false（文档承诺 0/1，旧实现只认
-    /// true/false 会 400）；缺省为 true。
-    #[tokio::test]
-    async fn include_superseded_接受0和1() {
-        let cases: [(&str, bool); 5] = [
-            ("include_superseded=0", false),
-            ("include_superseded=1", true),
-            ("include_superseded=false", false),
-            ("include_superseded=true", true),
-            ("", true), // 缺省
-        ];
-        for (qs, want) in cases {
-            let req = Request::builder().uri(format!("/?{qs}")).body(()).unwrap();
-            let (mut parts, _) = req.into_parts();
-            let q =
-                <Query<MessagesQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &())
-                    .await
-                    .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
-            assert_eq!(q.include_superseded, want, "qs={qs:?}");
-        }
-    }
-
-    /// 回归护栏：`/api/runs` 的 `include_subagents` 与 `include_superseded` 同一宽松口径。
-    ///
-    /// 实测踩点：`?include_subagents=1` 曾整条请求 400
-    /// （`Failed to deserialize query string: provided string was not true or false`），
-    /// 而同一套路由里 `include_superseded` 早已放宽——两个同名参数行为不同比严格更难预测。
-    #[tokio::test]
-    async fn include_subagents_也接受0和1() {
-        let cases: [(&str, bool); 6] = [
-            ("include_subagents=0", false),
-            ("include_subagents=1", true),
-            ("include_subagents=false", false),
-            ("include_subagents=true", true),
-            ("include_subagents=yes", true),
-            ("", false), // 缺省：默认只看用户提交的任务
-        ];
-        for (qs, want) in cases {
-            let req = Request::builder().uri(format!("/?{qs}")).body(()).unwrap();
-            let (mut parts, _) = req.into_parts();
-            let q = <Query<TaskListQuery> as FromRequestParts<()>>::from_request_parts(
-                &mut parts, &(),
-            )
-            .await
-            .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
-            assert_eq!(q.include_subagents, want, "qs={qs:?}");
-        }
-        // 非法值仍必须报错（宽松不等于来者不拒：拼错的 `ture` 静默当 false 会给出错列表）
-        for bad in ["include_subagents=ture", "include_subagents=2"] {
-            let req = Request::builder().uri(format!("/?{bad}")).body(()).unwrap();
-            let (mut parts, _) = req.into_parts();
-            assert!(
-                <Query<TaskListQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &())
-                    .await
-                    .is_err(),
-                "{bad} 应被拒绝"
-            );
-        }
-    }
-
-    /// 回归护栏：`/api/runs/:id/status` 必须如实返回 status / seq / terminal。
-    ///
-    /// 这个端点是「浏览器把标签页切到后台 → SSE 被掐断 → 回到前台界面卡住必须 F5」的
-    /// 修复基础：前台只在事件流不可信时调用它来取得权威状态与事件游标。三件事必须成立：
-    /// ① `seq` 与 `/events?since=` 同源（`runs::run_events.id`），否则重订阅会丢事件或重复；
-    /// ② 活跃 run 的 `terminal` 为 false（前端据此重建流而不是收尾）；
-    /// ③ 终态 run 的 `terminal` 为 true 且带 `error`（前端据此收尾并展示原因）。
-    #[tokio::test]
-    async fn 运行状态端点返回权威游标与终态标志() {
-        use axum::body::to_bytes;
-        let (state, dir) = crate::test_support::state("run-status");
-        let db = state.db.clone();
-
-        let session = db.create_session(&dir.to_string_lossy()).unwrap();
-        let run = db
-            .create_run_if_idle(&session.id, "hello", None, None)
-            .unwrap();
-
-        // ① 活跃 run：terminal=false，seq 与 runs::run_events 的 max(id) 一致（未产生事件时为 0）
-        let resp = runs::run_status(
-            axum::extract::State(state.clone()),
-            axum::extract::Path(run.id.clone()),
-        )
-        .await;
-        let v: serde_json::Value =
-            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
-        assert_eq!(v["status"], "pending");
-        assert_eq!(v["terminal"], false, "活跃 run 不得报终态");
-        assert_eq!(v["seq"], 0);
-
-        // 产生一条事件后再查：seq 必须跟随 runs::run_events.id
-        let seq = db
-            .append_run_event(&run.id, r#"{"type":"delta","text":"a"}"#)
-            .unwrap();
-        let resp = runs::run_status(
-            axum::extract::State(state.clone()),
-            axum::extract::Path(run.id.clone()),
-        )
-        .await;
-        let v: serde_json::Value =
-            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
-        assert_eq!(v["seq"], seq, "seq 必须与 /events?since= 同源");
-
-        // ② 终态 run：terminal=true 且带真实原因
-        db.finish_run(&run.id, "interrupted", Some("进程重启"))
-            .unwrap();
-        let resp = runs::run_status(
-            axum::extract::State(state.clone()),
-            axum::extract::Path(run.id.clone()),
-        )
-        .await;
-        let v: serde_json::Value =
-            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
-        assert_eq!(v["status"], "interrupted");
-        assert_eq!(v["terminal"], true);
+/// **回归护栏（前端卡「执行中」）**：SSE 流自终止的三条错误事件必须带
+/// `terminal:true`，否则前端 `subscribeRun` 的终态判据
+/// （`type==='done' || type==='cancelled' || terminal===true`）不成立：
+/// EventSource 会把「服务端正常关闭」当作可重连断线而反复重订阅，
+/// 输入框持续显示「Agent 执行中」并保留停止按钮，直到 15 秒心跳兜底。
+///
+/// 三条来源：run 不存在、查询 run 失败、重放事件失败，均由 `stream_error_payload`
+/// 统一构造。变异验证：去掉该函数里的 `"terminal": true` → 本用例失败。
+#[test]
+fn 流自终止错误事件带terminal标记() {
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    for msg in ["任务不存在", "查询任务失败", "读取事件失败"] {
+        let v = parse(&stream_error_payload(msg));
+        assert_eq!(v["type"], "error", "协议层仍是 error 类型: {v}");
         assert_eq!(
-            v["error"], "进程重启",
-            "终态原因必须如实透传，前端据此提示用户"
+            v["terminal"], true,
+            "必须带 terminal:true，否则前端不收尾、输入框永久显示执行中: {v}"
         );
-
-        // ③ 不存在的 run：视为终态（无从推进也无从恢复），不得让调用方陷入等待
-        let resp = runs::run_status(
-            axum::extract::State(state.clone()),
-            axum::extract::Path("no-such-run".to_string()),
-        )
-        .await;
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
-        let v: serde_json::Value =
-            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
-        assert_eq!(v["terminal"], true);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(v["status"], "error", "需给出结构化 status 供前端区分: {v}");
+        assert_eq!(v["message"], msg, "必须透传可读原因: {v}");
+        assert_eq!(v["seq"], 0, "无真实事件行 id 时 seq 为 0: {v}");
     }
+}
 
-    /// 回归护栏：局域网地址枚举必须排除虚拟/代理网卡（Clash fake-ip 保留段
-    /// 198.18.0.0/15、VMware/Hyper-V vEthernet 等），只保留真实物理网卡 IPv4。
-    #[test]
-    fn lan_urls_排除虚拟网卡地址() {
-        let urls = lan_urls();
-        // 物理网卡存在性无法在 CI 保证，但若本机有多网卡，绝不能出现虚拟段
-        for u in &urls {
-            let ip = u.trim_start_matches("http://").split(':').next().unwrap();
-            assert!(!ip.starts_with("198.18."), "Clash fake-ip 不得入选: {u}");
-            assert!(!ip.starts_with("198.19."), "Clash fake-ip 不得入选: {u}");
-        }
-    }
+/// 回归护栏：同一天内重复「新建工作区」不得复用同一目录（旧实现按日期合并，
+/// 导致同日多个会话挤进同一个工作区）；同一秒的第二次点击必须追加序号得到独立目录。
+#[test]
+fn 新建工作区同秒撞名时追加序号() {
+    let base = std::env::temp_dir().join(format!("coder-ws-avail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let first = next_available_dir(&base, "10-00-00");
+    std::fs::create_dir_all(&first).unwrap();
+    assert!(first.ends_with("10-00-00"), "{}", first.display());
+    let second = next_available_dir(&base, "10-00-00");
+    assert!(second.ends_with("10-00-00-2"), "{}", second.display());
+    let _ = std::fs::remove_dir_all(&base);
+}
 
-    /// 回归护栏：盘根判定。`D:\` 必须判为根（父为空串会回到自身）；其子目录 `D:\x`
-    /// 不是根；`/` 是根；相对路径既不是根、也不得返回空串父路径（否则前端会导航到 ""）。
-    #[test]
-    fn 盘根判定与相对路径() {
-        use std::path::Path;
-        // 盘根（Windows）
-        assert!(is_drive_root(Path::new("D:\\")), "D:\\ 应判为盘根");
-        // 盘根的子目录不是根
-        assert!(!is_drive_root(Path::new("D:\\x")), "D:\\x 不是盘根");
-        assert!(!is_drive_root(Path::new("D:\\x\\y")), "D:\\x\\y 不是盘根");
-        // 相对路径：不是根（否则「↑ 上级」会被错误禁用）
-        assert!(
-            !is_drive_root(Path::new("target")),
-            "相对路径不是盘根——此前会误判为根导致上级按钮失效"
-        );
-        // 相对路径的父路径必须是 None（不得是空串，避免前端导航到 ""）
-        let p = Path::new("target");
-        let parent: Option<String> = if p.parent().is_none() || is_drive_root(p) {
-            None
-        } else {
-            p.parent()
-                .map(|q| q.to_string_lossy().into_owned())
-                .filter(|q| !q.is_empty())
-        };
-        assert_eq!(parent, None, "相对路径不应给出空串父路径");
-    }
+/// 回归护栏：终态合成事件必须**如实区分** done / cancelled / interrupted / error。
+///
+/// 旧实现在两处重复硬编码 `_ => "error"` + `message: "任务已结束"`：
+/// ① `interrupted` 被退化成普通 error，且真实 `runs.error` 被丢弃；
+/// ② 前端拿不到任何区分依据，只会渲染成 [错误] 或干脆什么都不显 ——
+/// 这正是「任务莫名中断、界面上没有任何提示」的直接成因。
+#[tokio::test]
+async fn 终态事件如实反映中断与失败原因() {
+    let (state, dir) = crate::test_support::state("term-ev");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
 
-    /// 回归护栏：非法 `mode` 必须 **400 拒绝**，而不是静默按默认模式受理。
-    ///
-    /// 为什么这条值得单列：`RunMode::parse`（读库用）刻意宽松——未知值按默认，免得老库
-    /// 残留让任务半残。若请求路径复用同一宽松口径，客户端写错 `"readonly"` / `"Plan"`
-    /// 时会拿到一个**能改文件**的任务，而它以为要的是只读。降级方向必须是拒绝而不是放行。
-    #[tokio::test]
-    async fn 非法运行模式被拒而不是降级() {
-        use axum::body::to_bytes;
-        let (state, dir) = crate::test_support::state("chat-mode");
-        let db = state.db.clone();
-        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    // done：terminal，无文案（保持旧行为）
+    let r1 = db.create_run(&sid, "t", None, None).unwrap();
+    db.finish_run(&r1.id, "done", None).unwrap();
+    let v = parse(&terminal_event_payload(&state, &r1.id, 7));
+    assert_eq!(v["type"], "done");
+    assert_eq!(v["terminal"], true);
+    assert_eq!(v["status"], "done");
+    assert_eq!(v["message"], "");
+    assert_eq!(v["seq"], 7);
 
-        for bad in ["PLAN", "Plan", "readonly", "read-only", "任意值"] {
-            let resp = chat(
-                State(state.clone()),
-                Json(ChatReq {
-                    session_id: sid.clone(),
-                    content: "查一下".into(),
-                    images: Vec::new(),
-                    mode: Some(bad.into()),
-                }),
-            )
-            .await;
-            assert_eq!(
-                resp.status(),
-                StatusCode::BAD_REQUEST,
-                "非法 mode={bad:?} 应 400，实际 {:?}",
-                resp.status()
-            );
-            let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-            assert!(
-                v["error"].as_str().unwrap().contains("mode"),
-                "错误文案必须点明是 mode 的问题: {v}"
-            );
-        }
-        assert!(
-            db.list_runs(Some(&sid), &[], true, 100)
-                .unwrap()
-                .is_empty(),
-            "被拒的请求一条 run 都不该创建"
-        );
-
-        // 合法值照常受理，且模式真的随 run 返回（重启恢复据库里这列续跑同一模式）
-        let resp = chat(
-            State(state.clone()),
-            Json(ChatReq {
-                session_id: sid.clone(),
-                content: "只读查一下".into(),
-                images: Vec::new(),
-                mode: Some("plan".into()),
-            }),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        assert_eq!(v["mode"], "plan", "模式必须随 run 落库并回显: {v}");
-        let stored = db.get_run(v["id"].as_str().unwrap()).unwrap().unwrap();
-        assert_eq!(stored.mode.as_deref(), Some("plan"));
-
-        // 省略 mode = 默认全能力，存 NULL（不写没有信息量的 "default"）。
-        // 用**另一个会话**：上一请求的 run 还在活跃位，同会话再提交会撞 409。
-        let sid2 = db.create_session(&dir.to_string_lossy()).unwrap().id;
-        let resp2 = chat(
-            State(state),
-            Json(ChatReq {
-                session_id: sid2,
-                content: "正常干活".into(),
-                images: Vec::new(),
-                mode: None,
-            }),
-        )
-        .await;
-        assert_eq!(resp2.status(), StatusCode::ACCEPTED);
-        let b2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
-        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
-        assert!(
-            v2.get("mode").is_none(),
-            "默认模式不得往响应/库里写字面量: {v2}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归护栏：只读模式必须**穿过队列**活下来。
-    ///
-    /// 反例（很容易写成）：出队时 `create_with_mode(.., None, ..)` —— 用户以 `plan`
-    /// 排队的任务会在真正执行时静默升级为全能力，那是**扩大权限**且界面上看不出区别。
-    #[test]
-    fn 排队任务保留运行模式() {
-        let (db, dir) = crate::test_support::db("queue-mode");
-        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-        db.enqueue_run(&sid, "只读排查", None, Some("plan"))
-            .unwrap();
-        db.enqueue_run(&sid, "正常任务", None, None).unwrap();
-
-        let q = db.list_queued_runs(&sid).unwrap();
-        assert_eq!(q.len(), 2);
-        assert_eq!(q[0].mode.as_deref(), Some("plan"), "入队模式必须可读回");
-        assert_eq!(q[1].mode, None);
-
-        let head = db.dequeue_run(&sid).unwrap().expect("队首");
-        assert_eq!(head.mode.as_deref(), Some("plan"), "出队不得丢模式");
-        let run = db
-            .create_run_if_idle(&sid, &head.content, head.mode.as_deref(), head.images.as_deref())
-            .unwrap();
-        assert_eq!(run.mode.as_deref(), Some("plan"), "落成 run 后仍是只读模式");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    /// 无上限时一次请求即可撑大 DB 与上下文（局域网下同网段设备皆可发）；上限内正常受理。
-    #[tokio::test]
-    async fn 消息正文与图片有上限() {
-        use axum::body::to_bytes;
-        let (state, dir) = crate::test_support::state("chat-cap");
-        let db = state.db.clone();
-        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-
-        // ① 正文超限 → 413，且不创建 run
-        let resp = chat(
-            State(state.clone()),
-            Json(ChatReq {
-                session_id: sid.clone(),
-                content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
-                images: Vec::new(),
-                mode: None,
-            }),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        assert!(
-            v["error"].as_str().unwrap().contains("过大"),
-            "应说明过大: {v}"
-        );
-
-        // ② 图片总量超限 → 413
-        let resp2 = chat(
-            State(state.clone()),
-            Json(ChatReq {
-                session_id: sid.clone(),
-                content: "看图".into(),
-                images: vec![crate::llm::ImagePart {
-                    mime: "image/png".into(),
-                    data: "A".repeat(MAX_CHAT_IMAGE_BYTES + 1),
-                }],
-                mode: None,
-            }),
-        )
-        .await;
-        assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let b2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
-        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
-        assert!(
-            v2["error"].as_str().unwrap().contains("图片"),
-            "应说明图片过大: {v2}"
-        );
-
-        // ③ 上限内 → 202 受理
-        let resp3 = chat(
-            State(state),
-            Json(ChatReq {
-                session_id: sid,
-                content: "正常消息".into(),
-                images: Vec::new(),
-                mode: None,
-            }),
-        )
-        .await;
-        assert_eq!(resp3.status(), StatusCode::ACCEPTED, "上限内应受理");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归护栏：`/api/paste` 必须有大小上限——无上限时任何客户端都能反复把超大 body
-    /// 写进工作区（`.coder/tmp/` 无自动清理），撑爆磁盘；上限内正常落盘。
-    #[tokio::test]
-    async fn 粘贴落盘有大小上限() {
-        use axum::body::to_bytes;
-        let (state, dir) = crate::test_support::state("paste-cap");
-        let db = state.db.clone();
-        let session = db.create_session(&dir.to_string_lossy()).unwrap();
-
-        // 超上限 → 413，且不落盘
-        let huge = "x".repeat(MAX_PASTE_BYTES + 1);
-        let resp = save_paste(
-            State(state.clone()),
-            Json(PasteReq {
-                session_id: session.id.clone(),
-                content: huge,
-            }),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            v["error"].as_str().unwrap().contains("过大"),
-            "应说明过大: {v}"
-        );
-        let tmp = dir.join(".coder").join("tmp");
-        assert!(
-            !tmp.exists() || std::fs::read_dir(&tmp).unwrap().next().is_none(),
-            "超限请求不得落盘"
-        );
-
-        // 上限内 → 200 且写盘
-        let resp2 = save_paste(
-            State(state),
-            Json(PasteReq {
-                session_id: session.id.clone(),
-                content: "正常粘贴内容".into(),
-            }),
-        )
-        .await;
-        assert_eq!(resp2.status(), StatusCode::OK);
-        let body2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
-        let v2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
-        let rel = v2["path"].as_str().unwrap();
-        assert!(rel.starts_with(".coder/tmp/paste"), "应返回相对路径: {rel}");
-        assert!(dir.join(rel).is_file(), "上限内应落盘");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归护栏：插件保存契约必须同时接受后端 snake_case 与旧前端 camelCase 的
-    /// original_name / remove_vars。曾因只认 snake_case、serde 静默丢弃 originalName，
-    /// 导致编辑保存被误判为新增同名插件而 400「插件名已存在」。
-    #[test]
-    fn plugin_upsert_req_接受snake与camel两种字段名() {
-        let snake: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
-            "name": "github",
-            "url": "http://127.0.0.1:1",
-            "original_name": "gh",
-            "remove_vars": ["token"],
-        }))
-        .expect("snake_case 应可解析");
-        assert_eq!(snake.original_name.as_deref(), Some("gh"));
-        assert_eq!(snake.remove_vars, vec!["token"]);
-
-        let camel: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
-            "name": "github",
-            "url": "http://127.0.0.1:1",
-            "originalName": "gh",
-            "removeVars": ["token"],
-        }))
-        .expect("camelCase 应可解析（alias 兼容旧前端）");
-        assert_eq!(camel.original_name.as_deref(), Some("gh"));
-        assert_eq!(camel.remove_vars, vec!["token"]);
-
-        // 新增（两者均缺省）→ original_name 为 None，不会被误判为编辑
-        let fresh: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
-            "name": "github",
-            "url": "http://127.0.0.1:1",
-        }))
-        .expect("缺省字段应可解析");
-        assert_eq!(fresh.original_name, None);
-        assert!(fresh.remove_vars.is_empty());
-    }
-
-    /// 回归护栏：运行中插入消息的**三个入口共用同一套上限**（避免新入口成为绕过限制的旁路）。
-    /// 同时验证：任务不在运行时返回 409（应改用普通提交），运行中返回 202。
-    #[tokio::test]
-    async fn 插入与排队入口共用输入上限并有运行态校验() {
-        use axum::body::to_bytes;
-        let (state, dir) = crate::test_support::state("input-route");
-        let db = state.db.clone();
-        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-        let run = db.create_run(&sid, "任务", None, None).unwrap();
-
-        // ① 任务未注册为活跃 → 409（不能留下无主输入）
-        let resp = runs::input_to_run(
-            State(state.clone()),
-            AxumPath(run.id.clone()),
-            Json(InputReq {
-                content: "纠偏".into(),
-                images: Vec::new(),
-            }),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CONFLICT);
-        assert!(
-            db.list_run_inputs(&run.id).unwrap().is_empty(),
-            "被拒绝的插入不得入库"
-        );
-
-        // ② 超限正文 → 413（与 /api/chat 同一上限）
-        let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
-        let resp2 = runs::input_to_run(
-            State(state.clone()),
-            AxumPath(run.id.clone()),
-            Json(InputReq {
-                content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
-                images: Vec::new(),
-            }),
-        )
-        .await;
-        assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(
-            db.list_run_inputs(&run.id).unwrap().is_empty(),
-            "超限不得入库"
-        );
-
-        // ③ 上限内 → 202 且落库
-        let resp3 = runs::input_to_run(
-            State(state.clone()),
-            AxumPath(run.id.clone()),
-            Json(InputReq {
-                content: "改成读取配置".into(),
-                images: Vec::new(),
-            }),
-        )
-        .await;
-        assert_eq!(resp3.status(), StatusCode::ACCEPTED);
-        assert_eq!(db.list_run_inputs(&run.id).unwrap().len(), 1);
-        assert_eq!(sink.take_inputs().len(), 1);
-
-        // ④ 排队入口：会话空闲时入队后**立即出队执行**（无活跃 run → 立刻创建新 run）
-        state.runs.finish(&run.id);
-        db.finish_run(&run.id, "done", None).unwrap();
-        let resp4 = runs::queue_run(
-            State(state.clone()),
-            AxumPath(sid.clone()),
-            Json(QueueReq {
-                content: "任务B".into(),
-                images: Vec::new(),
-                mode: None,
-            }),
-        )
-        .await;
-        assert_eq!(resp4.status(), StatusCode::ACCEPTED);
-        // 空闲会话入队即执行：队列被清空，且存在一条新的 pending/running run
-        assert!(
-            db.list_queued_runs(&sid).unwrap().is_empty(),
-            "空闲会话入队后应立即出队执行"
-        );
-
-        // ⑤ 撤销排队任务
-        let q = db.enqueue_run(&sid, "任务C", None, None).unwrap();
-        let resp5 = runs::remove_queue(State(state.clone()), AxumPath((sid.clone(), q.id))).await;
-        assert_eq!(resp5.status(), StatusCode::NO_CONTENT);
-        assert!(db.list_queued_runs(&sid).unwrap().is_empty());
-
-        // ⑥ 队列查询端点
-        let resp6 = runs::list_queue(State(state.clone()), AxumPath(sid.clone())).await;
-        assert_eq!(resp6.status(), StatusCode::OK);
-        let body = to_bytes(resp6.into_body(), usize::MAX).await.unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["queue"].as_array().unwrap().len(), 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归：运行中补入输入超上限必须 429（与队列满同口径），不得落到 500。
-    #[tokio::test]
-    async fn 补入输入超上限返回429() {
-        let (state, dir) = crate::test_support::state("input-full-429");
-        let db = state.db.clone();
-        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-        let run = db.create_run(&sid, "任务", None, None).unwrap();
-        let _sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
-        for i in 0..crate::db::Db::MAX_INPUTS_PER_RUN {
-            db.push_run_input(&run.id, &format!("纠偏{i}"), None).unwrap();
-        }
-        let resp = runs::input_to_run(
-            State(state.clone()),
-            AxumPath(run.id.clone()),
-            Json(InputReq {
-                content: "溢出".into(),
-                images: Vec::new(),
-            }),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(
-            db.list_run_inputs(&run.id).unwrap().len() as i64,
-            crate::db::Db::MAX_INPUTS_PER_RUN,
-            "被拒的条目不得入库"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归：会话查询 **DB 故障** 必须 500，不得被 `.ok().flatten()` 塌成 404。
-    /// 否则运维会把「库坏了」当成「会话不存在」，外部 watchdog 也看不到。
-    #[tokio::test]
-    async fn 会话查询失败返回500而非404() {
-        let (state, dir) = crate::test_support::state("session-err-500");
-        {
-            let conn = state.db.lock().unwrap();
-            conn.execute_batch("DROP TABLE sessions;").unwrap();
-        }
-        let resp = chat(
-            State(state.clone()),
-            Json(ChatReq {
-                session_id: "nope".into(),
-                content: "hi".into(),
-                images: Vec::new(),
-                mode: None,
-            }),
-        )
-        .await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DB 故障不得伪装成会话不存在"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归：任务查询 **DB 故障** 必须 500，不得塌成「不存在 → 200 + terminal」。
-    /// `/api/runs/:id/status` 对缺失 run 返回 200 是前端契约；但对查询失败必须 5xx。
-    #[tokio::test]
-    async fn 任务查询失败返回500而非终态200() {
-        let (state, dir) = crate::test_support::state("run-err-500");
-        {
-            let conn = state.db.lock().unwrap();
-            conn.execute_batch("DROP TABLE runs;").unwrap();
-        }
-        let resp = runs::run_status(
-            State(state.clone()),
-            AxumPath("no-such-run".to_string()),
-        )
-        .await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DB 故障不得伪装成任务不存在的终态 200"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 回归：`.coder/tmp` 的 paste 回收**不能只依赖现存会话的 cwd**。
-    ///
-    /// 缺陷（2026-09-15 实测）：周期维护的 cwd 来源是 `list_sessions_with_runs`，
-    /// 一旦产生该 paste 文件的会话被删除（或换过工作目录），其 cwd 不再被枚举，
-    /// 该目录下的过期 paste 文件**永不被扫**→ 磁盘单调增长，违反 7x24 有界要求。
-    ///
-    /// 本测试钉住事实：删除会话后 cwd 列表为空，故「按会话枚举」这一路径天然覆盖不到。
-    #[test]
-    fn paste回收不能只依赖现存会话的cwd() {
-        let dir = std::env::temp_dir().join(format!("coder-paste-cwd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join(".coder").join("tmp")).unwrap();
-        let cwd = dir.to_string_lossy().to_string();
-
-        let db = crate::db::Db::open(&dir).unwrap();
-        let session = db.create_session(&cwd).unwrap();
-        db.create_run_if_idle(&session.id, "任务", None, None)
-            .unwrap();
-
-        // 该会话名下产生过一个 paste 落盘文件。
-        let paste = dir.join(".coder").join("tmp").join("paste-regression.txt");
-        std::fs::write(&paste, "pasted body").unwrap();
-        assert!(paste.exists());
-
-        let enumerated: Vec<String> = db
-            .list_sessions_with_runs(false)
+    // interrupted：type 仍为 error（事件协议不变）但 status/message 必须体现「中断」
+    let r2 = db.create_run(&sid, "t2", None, None).unwrap();
+    db.finish_run(&r2.id, "interrupted", Some("仅保留于子会话之外的中断"))
+        .unwrap();
+    let v2 = parse(&terminal_event_payload(&state, &r2.id, 0));
+    assert_eq!(v2["type"], "error");
+    assert_eq!(v2["status"], "interrupted", "前端靠 status 区分中断");
+    assert!(
+        v2["message"].as_str().unwrap().contains("中断"),
+        "文案必须说明是中断: {v2}"
+    );
+    assert!(
+        v2["message"]
+            .as_str()
             .unwrap()
-            .into_iter()
-            .map(|(s, _)| s.cwd)
-            .collect();
-        assert!(
-            enumerated.contains(&cwd),
-            "会话存在时其 cwd 应被枚举（这是当前回收路径的唯一来源）"
-        );
+            .contains("仅保留于子会话之外的中断"),
+        "必须透传真实原因，不得硬编码「任务已结束」: {v2}"
+    );
+    assert_ne!(v2["message"], "任务已结束", "不得用模糊文案覆盖真实原因");
 
-        db.delete_session(&session.id).unwrap();
-        let after: Vec<String> = db
-            .list_sessions_with_runs(false)
-            .unwrap()
-            .into_iter()
-            .map(|(s, _)| s.cwd)
-            .collect();
-        assert!(
-            !after.contains(&cwd),
-            "会话删除后 cwd 不再被枚举 —— 故按会话枚举无法覆盖其残留 paste，需另设兜底扫描"
-        );
+    // interrupted 且原因为空：仍有可读兜底（而不是空文案）
+    let r3 = db.create_run(&sid, "t3", None, None).unwrap();
+    db.finish_run(&r3.id, "interrupted", None).unwrap();
+    let v3 = parse(&terminal_event_payload(&state, &r3.id, 0));
+    assert_eq!(v3["status"], "interrupted");
+    assert!(
+        !v3["message"].as_str().unwrap().is_empty(),
+        "无原因时也要有可读说明"
+    );
 
-        // 清理函数本身是对的：只要 cwd 被送到它面前，过期文件就会被删。
-        let removed = cleanup_paste_dir(&cwd, std::time::Duration::from_secs(0));
-        assert_eq!(removed, 1, "cwd 可达时过期 paste 应被回收");
+    // error：透传真实失败原因（旧实现丢弃它，只留「任务已结束」）
+    let r4 = db.create_run(&sid, "t4", None, None).unwrap();
+    db.finish_run(&r4.id, "error", Some("LLM 调用失话: 401"))
+        .unwrap();
+    let v4 = parse(&terminal_event_payload(&state, &r4.id, 0));
+    assert_eq!(v4["type"], "error");
+    assert_eq!(v4["status"], "error");
+    assert!(
+        v4["message"].as_str().unwrap().contains("401"),
+        "必须带上真实失败原因: {v4}"
+    );
 
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    // cancelled：terminal，无文案
+    let r5 = db.create_run(&sid, "t5", None, None).unwrap();
+    db.finish_run(&r5.id, "cancelled", None).unwrap();
+    let v5 = parse(&terminal_event_payload(&state, &r5.id, 0));
+    assert_eq!(v5["type"], "cancelled");
+    assert_eq!(v5["message"], "");
 
-    /// 回归：维护任务的 cwd 收集必须**多源**（现存会话 + 置顶 + 当前工作区），
-    /// 单靠现存会话会漏掉「会话已删但工作区仍置顶」的残留 paste。
-    #[test]
-    fn 维护收集的cwd需多源以覆盖孤儿工作区() {
-        let root = std::env::temp_dir().join(format!("coder-paste-multi-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-        // 会话仍存在的工作区
-        let live = root.join("live");
-        std::fs::create_dir_all(live.join(".coder").join("tmp")).unwrap();
-        let live_cwd = live.to_string_lossy().to_string();
-
-        // 会话已删除、但工作区仍被置顶的「孤儿」工作区
-        let orphan = root.join("orphan");
-        std::fs::create_dir_all(orphan.join(".coder").join("tmp")).unwrap();
-        let orphan_cwd = orphan.to_string_lossy().to_string();
-        std::fs::write(
-            orphan.join(".coder").join("tmp").join("paste-x.txt"),
-            "body",
-        )
+/// 回归护栏：终态 run 的 `outcome` 摘要必须能作为**合法终态事件**被重放。
+///
+/// 这是 `db::finish_run` 不再整表删事件的前提：前端 `subscribeRun` 只认
+/// `type==='done' | 'cancelled' | terminal===true`。若摘要写成 `type="outcome"`
+/// 而不带 `terminal:true`，重放到它的客户端就会卡住不收尾（事件流不结束）。
+#[tokio::test]
+async fn 终态摘要可作为合法终态事件重放() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("term-replay");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "任务", None, None).unwrap();
+    // 模拟执行中产生的重型事件 + 终态
+    db.append_run_event(&run.id, r#"{"type":"delta","text":"hi"}"#)
+        .unwrap();
+    db.finish_run(&run.id, "interrupted", Some("进程重启回收"))
         .unwrap();
 
-        let db = crate::db::Db::open(&root).unwrap();
-        let session = db.create_session(&live_cwd).unwrap();
-        db.create_run_if_idle(&session.id, "任务", None, None)
-            .unwrap();
-        crate::pins::save(&db, std::slice::from_ref(&orphan_cwd)).unwrap();
+    // 从 since=0 订阅：必须收到那条摘要，且它本身就是一个终态事件
+    let resp = runs::run_events(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        HeaderMap::new(),
+        AxumQuery(RunEventsQuery { since: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("\"terminal\":true"), "应重放终态事件: {text}");
+    assert!(
+        text.contains("\"status\":\"interrupted\""),
+        "应如实带中断状态: {text}"
+    );
+    assert!(text.contains("中断"), "中断文案应透传: {text}");
+    // 重型事件不得泄漏回来（它已被终态清理）
+    assert!(
+        !text.contains("\"text\":\"hi\""),
+        "重型流式事件应在终态被清理，不得重放: {text}"
+    );
 
-        // 多源收集（与 main.rs::spawn_maintenance 同口径）
-        let mut cwds: Vec<String> = db
-            .list_sessions_with_runs(false)
-            .unwrap()
-            .into_iter()
-            .map(|(s, _)| s.cwd)
-            .collect();
-        cwds.extend(crate::pins::load(&db));
-        cwds.sort();
-        cwds.dedup();
+    // since 已越过摘要（客户端已消费过）→ 仍必须补发终态，不得以空 EOF 结束
+    let seq = db.run_event_max_seq(&run.id).unwrap();
+    let resp2 = runs::run_events(
+        State(state),
+        AxumPath(run.id.clone()),
+        HeaderMap::new(),
+        AxumQuery(RunEventsQuery { since: Some(seq) }),
+    )
+    .await;
+    let raw2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    let text2 = String::from_utf8_lossy(&raw2);
+    assert!(
+        text2.contains("\"terminal\":true"),
+        "起点越过摘要时必须补发终态，否则前端永远收不到 onEnd: {text2}"
+    );
+    assert!(text2.contains("\"status\":\"interrupted\""));
 
-        assert!(cwds.contains(&live_cwd), "现存会话的 cwd 应在收集结果中");
-        assert!(
-            cwds.contains(&orphan_cwd),
-            "置顶的孤儿工作区也必须在收集结果中，否则其过期 paste 永不被回收"
-        );
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
-        // 用收集结果逐个清理：两个工作区的过期 paste 都应被回收。
-        std::fs::write(live.join(".coder").join("tmp").join("paste-y.txt"), "body").unwrap();
-        let mut removed = 0usize;
-        for cwd in &cwds {
-            removed += cleanup_paste_dir(cwd, std::time::Duration::from_secs(0));
-        }
-        assert_eq!(
-            removed, 2,
-            "多源收集后，live 与 orphan 两个工作区的过期 paste 都应被回收"
-        );
-        assert!(!orphan
-            .join(".coder")
-            .join("tmp")
-            .join("paste-x.txt")
-            .exists());
+/// 回归护栏：会话仍在跑时，`GET /messages` 不得把进行中的工具调用写成中断占位。
+///
+/// 实测（2026-09-21）：进程一直活着，`spawn_subagent` 尚未返回，刷新会话却看到
+/// 「工具结果缺失：上次任务中断（进程重启/看门狗重启）」——那是 list_messages 无条件
+/// backfill 的产物，不是真重启。
+#[tokio::test]
+async fn 活跃会话拉历史不把进行中工具写成中断() {
+    let (state, dir) = crate::test_support::state("list-msg-active");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "进行中", None, None).unwrap();
+    db.update_run_status(&run.id, "running").unwrap();
+    let calls = r#"[{"id":"call_live","type":"function","function":{"name":"spawn_subagent","arguments":"{}"}}]"#;
+    db.insert_message(
+        &sid,
+        crate::db::NewMessage::assistant_calls(Some("派发"), calls),
+    )
+    .unwrap();
 
-        let _ = std::fs::remove_dir_all(&root);
+    let resp = list_messages(
+        State(state.clone()),
+        AxumPath(sid.clone()),
+        AxumQuery(MessagesQuery {
+            include_superseded: true,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let hist = db.load_history(&sid).unwrap();
+    assert!(
+        hist.iter().all(|m| m.role != "tool"),
+        "活跃会话拉历史不得写中断占位: {:?}",
+        hist.iter().map(|m| &m.role).collect::<Vec<_>>()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：include_superseded 接受 0/1/true/false（文档承诺 0/1，旧实现只认
+/// true/false 会 400）；缺省为 true。
+#[tokio::test]
+async fn include_superseded_接受0和1() {
+    let cases: [(&str, bool); 5] = [
+        ("include_superseded=0", false),
+        ("include_superseded=1", true),
+        ("include_superseded=false", false),
+        ("include_superseded=true", true),
+        ("", true), // 缺省
+    ];
+    for (qs, want) in cases {
+        let req = Request::builder().uri(format!("/?{qs}")).body(()).unwrap();
+        let (mut parts, _) = req.into_parts();
+        let q = <Query<MessagesQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &())
+            .await
+            .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
+        assert_eq!(q.include_superseded, want, "qs={qs:?}");
     }
+}
 
+/// 回归护栏：`/api/runs` 的 `include_subagents` 与 `include_superseded` 同一宽松口径。
+///
+/// 实测踩点：`?include_subagents=1` 曾整条请求 400
+/// （`Failed to deserialize query string: provided string was not true or false`），
+/// 而同一套路由里 `include_superseded` 早已放宽——两个同名参数行为不同比严格更难预测。
+#[tokio::test]
+async fn include_subagents_也接受0和1() {
+    let cases: [(&str, bool); 6] = [
+        ("include_subagents=0", false),
+        ("include_subagents=1", true),
+        ("include_subagents=false", false),
+        ("include_subagents=true", true),
+        ("include_subagents=yes", true),
+        ("", false), // 缺省：默认只看用户提交的任务
+    ];
+    for (qs, want) in cases {
+        let req = Request::builder().uri(format!("/?{qs}")).body(()).unwrap();
+        let (mut parts, _) = req.into_parts();
+        let q = <Query<TaskListQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &())
+            .await
+            .unwrap_or_else(|e| panic!("qs={qs:?} 应可解析: {e}"));
+        assert_eq!(q.include_subagents, want, "qs={qs:?}");
+    }
+    // 非法值仍必须报错（宽松不等于来者不拒：拼错的 `ture` 静默当 false 会给出错列表）
+    for bad in ["include_subagents=ture", "include_subagents=2"] {
+        let req = Request::builder().uri(format!("/?{bad}")).body(()).unwrap();
+        let (mut parts, _) = req.into_parts();
+        assert!(
+            <Query<TaskListQuery> as FromRequestParts<()>>::from_request_parts(&mut parts, &())
+                .await
+                .is_err(),
+            "{bad} 应被拒绝"
+        );
+    }
+}
+
+/// 回归护栏：`/api/runs/:id/status` 必须如实返回 status / seq / terminal。
+///
+/// 这个端点是「浏览器把标签页切到后台 → SSE 被掐断 → 回到前台界面卡住必须 F5」的
+/// 修复基础：前台只在事件流不可信时调用它来取得权威状态与事件游标。三件事必须成立：
+/// ① `seq` 与 `/events?since=` 同源（`runs::run_events.id`），否则重订阅会丢事件或重复；
+/// ② 活跃 run 的 `terminal` 为 false（前端据此重建流而不是收尾）；
+/// ③ 终态 run 的 `terminal` 为 true 且带 `error`（前端据此收尾并展示原因）。
+#[tokio::test]
+async fn 运行状态端点返回权威游标与终态标志() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("run-status");
+    let db = state.db.clone();
+
+    let session = db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = db
+        .create_run_if_idle(&session.id, "hello", None, None)
+        .unwrap();
+
+    // ① 活跃 run：terminal=false，seq 与 runs::run_events 的 max(id) 一致（未产生事件时为 0）
+    let resp = runs::run_status(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+    )
+    .await;
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["status"], "pending");
+    assert_eq!(v["terminal"], false, "活跃 run 不得报终态");
+    assert_eq!(v["seq"], 0);
+
+    // 产生一条事件后再查：seq 必须跟随 runs::run_events.id
+    let seq = db
+        .append_run_event(&run.id, r#"{"type":"delta","text":"a"}"#)
+        .unwrap();
+    let resp = runs::run_status(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+    )
+    .await;
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["seq"], seq, "seq 必须与 /events?since= 同源");
+
+    // ② 终态 run：terminal=true 且带真实原因
+    db.finish_run(&run.id, "interrupted", Some("进程重启"))
+        .unwrap();
+    let resp = runs::run_status(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+    )
+    .await;
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["status"], "interrupted");
+    assert_eq!(v["terminal"], true);
+    assert_eq!(
+        v["error"], "进程重启",
+        "终态原因必须如实透传，前端据此提示用户"
+    );
+
+    // ③ 不存在的 run：视为终态（无从推进也无从恢复），不得让调用方陷入等待
+    let resp = runs::run_status(
+        axum::extract::State(state.clone()),
+        axum::extract::Path("no-such-run".to_string()),
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let v: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(v["terminal"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：局域网地址枚举必须排除虚拟/代理网卡（Clash fake-ip 保留段
+/// 198.18.0.0/15、VMware/Hyper-V vEthernet 等），只保留真实物理网卡 IPv4。
+#[test]
+fn lan_urls_排除虚拟网卡地址() {
+    let urls = lan_urls();
+    // 物理网卡存在性无法在 CI 保证，但若本机有多网卡，绝不能出现虚拟段
+    for u in &urls {
+        let ip = u.trim_start_matches("http://").split(':').next().unwrap();
+        assert!(!ip.starts_with("198.18."), "Clash fake-ip 不得入选: {u}");
+        assert!(!ip.starts_with("198.19."), "Clash fake-ip 不得入选: {u}");
+    }
+}
+
+/// 回归护栏：盘根判定。`D:\` 必须判为根（父为空串会回到自身）；其子目录 `D:\x`
+/// 不是根；`/` 是根；相对路径既不是根、也不得返回空串父路径（否则前端会导航到 ""）。
+#[test]
+fn 盘根判定与相对路径() {
+    use std::path::Path;
+    // 盘根（Windows）
+    assert!(is_drive_root(Path::new("D:\\")), "D:\\ 应判为盘根");
+    // 盘根的子目录不是根
+    assert!(!is_drive_root(Path::new("D:\\x")), "D:\\x 不是盘根");
+    assert!(!is_drive_root(Path::new("D:\\x\\y")), "D:\\x\\y 不是盘根");
+    // 相对路径：不是根（否则「↑ 上级」会被错误禁用）
+    assert!(
+        !is_drive_root(Path::new("target")),
+        "相对路径不是盘根——此前会误判为根导致上级按钮失效"
+    );
+    // 相对路径的父路径必须是 None（不得是空串，避免前端导航到 ""）
+    let p = Path::new("target");
+    let parent: Option<String> = if p.parent().is_none() || is_drive_root(p) {
+        None
+    } else {
+        p.parent()
+            .map(|q| q.to_string_lossy().into_owned())
+            .filter(|q| !q.is_empty())
+    };
+    assert_eq!(parent, None, "相对路径不应给出空串父路径");
+}
+
+/// 回归护栏：非法 `mode` 必须 **400 拒绝**，而不是静默按默认模式受理。
+///
+/// 为什么这条值得单列：`RunMode::parse`（读库用）刻意宽松——未知值按默认，免得老库
+/// 残留让任务半残。若请求路径复用同一宽松口径，客户端写错 `"readonly"` / `"Plan"`
+/// 时会拿到一个**能改文件**的任务，而它以为要的是只读。降级方向必须是拒绝而不是放行。
+#[tokio::test]
+async fn 非法运行模式被拒而不是降级() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("chat-mode");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    for bad in ["PLAN", "Plan", "readonly", "read-only", "任意值"] {
+        let resp = chat(
+            State(state.clone()),
+            Json(ChatReq {
+                session_id: sid.clone(),
+                content: "查一下".into(),
+                images: Vec::new(),
+                mode: Some(bad.into()),
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "非法 mode={bad:?} 应 400，实际 {:?}",
+            resp.status()
+        );
+        let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains("mode"),
+            "错误文案必须点明是 mode 的问题: {v}"
+        );
+    }
+    assert!(
+        db.list_runs(Some(&sid), &[], true, 100).unwrap().is_empty(),
+        "被拒的请求一条 run 都不该创建"
+    );
+
+    // 合法值照常受理，且模式真的随 run 返回（重启恢复据库里这列续跑同一模式）
+    let resp = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: sid.clone(),
+            content: "只读查一下".into(),
+            images: Vec::new(),
+            mode: Some("plan".into()),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["mode"], "plan", "模式必须随 run 落库并回显: {v}");
+    let stored = db.get_run(v["id"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(stored.mode.as_deref(), Some("plan"));
+
+    // 省略 mode = 默认全能力，存 NULL（不写没有信息量的 "default"）。
+    // 用**另一个会话**：上一请求的 run 还在活跃位，同会话再提交会撞 409。
+    let sid2 = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let resp2 = chat(
+        State(state),
+        Json(ChatReq {
+            session_id: sid2,
+            content: "正常干活".into(),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::ACCEPTED);
+    let b2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+    assert!(
+        v2.get("mode").is_none(),
+        "默认模式不得往响应/库里写字面量: {v2}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：只读模式必须**穿过队列**活下来。
+///
+/// 反例（很容易写成）：出队时 `create_with_mode(.., None, ..)` —— 用户以 `plan`
+/// 排队的任务会在真正执行时静默升级为全能力，那是**扩大权限**且界面上看不出区别。
+#[test]
+fn 排队任务保留运行模式() {
+    let (db, dir) = crate::test_support::db("queue-mode");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    db.enqueue_run(&sid, "只读排查", None, Some("plan"))
+        .unwrap();
+    db.enqueue_run(&sid, "正常任务", None, None).unwrap();
+
+    let q = db.list_queued_runs(&sid).unwrap();
+    assert_eq!(q.len(), 2);
+    assert_eq!(q[0].mode.as_deref(), Some("plan"), "入队模式必须可读回");
+    assert_eq!(q[1].mode, None);
+
+    let head = db.dequeue_run(&sid).unwrap().expect("队首");
+    assert_eq!(head.mode.as_deref(), Some("plan"), "出队不得丢模式");
+    let run = db
+        .create_run_if_idle(
+            &sid,
+            &head.content,
+            head.mode.as_deref(),
+            head.images.as_deref(),
+        )
+        .unwrap();
+    assert_eq!(run.mode.as_deref(), Some("plan"), "落成 run 后仍是只读模式");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+/// 无上限时一次请求即可撑大 DB 与上下文（局域网下同网段设备皆可发）；上限内正常受理。
+#[tokio::test]
+async fn 消息正文与图片有上限() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("chat-cap");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    // ① 正文超限 → 413，且不创建 run
+    let resp = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: sid.clone(),
+            content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert!(
+        v["error"].as_str().unwrap().contains("过大"),
+        "应说明过大: {v}"
+    );
+
+    // ② 图片总量超限 → 413
+    let resp2 = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: sid.clone(),
+            content: "看图".into(),
+            images: vec![crate::llm::ImagePart {
+                mime: "image/png".into(),
+                data: "A".repeat(MAX_CHAT_IMAGE_BYTES + 1),
+            }],
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let b2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+    assert!(
+        v2["error"].as_str().unwrap().contains("图片"),
+        "应说明图片过大: {v2}"
+    );
+
+    // ③ 上限内 → 202 受理
+    let resp3 = chat(
+        State(state),
+        Json(ChatReq {
+            session_id: sid,
+            content: "正常消息".into(),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp3.status(), StatusCode::ACCEPTED, "上限内应受理");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：`/api/paste` 必须有大小上限——无上限时任何客户端都能反复把超大 body
+/// 写进工作区（`.coder/tmp/` 无自动清理），撑爆磁盘；上限内正常落盘。
+#[tokio::test]
+async fn 粘贴落盘有大小上限() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("paste-cap");
+    let db = state.db.clone();
+    let session = db.create_session(&dir.to_string_lossy()).unwrap();
+
+    // 超上限 → 413，且不落盘
+    let huge = "x".repeat(MAX_PASTE_BYTES + 1);
+    let resp = save_paste(
+        State(state.clone()),
+        Json(PasteReq {
+            session_id: session.id.clone(),
+            content: huge,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        v["error"].as_str().unwrap().contains("过大"),
+        "应说明过大: {v}"
+    );
+    let tmp = dir.join(".coder").join("tmp");
+    assert!(
+        !tmp.exists() || std::fs::read_dir(&tmp).unwrap().next().is_none(),
+        "超限请求不得落盘"
+    );
+
+    // 上限内 → 200 且写盘
+    let resp2 = save_paste(
+        State(state),
+        Json(PasteReq {
+            session_id: session.id.clone(),
+            content: "正常粘贴内容".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+    let rel = v2["path"].as_str().unwrap();
+    assert!(rel.starts_with(".coder/tmp/paste"), "应返回相对路径: {rel}");
+    assert!(dir.join(rel).is_file(), "上限内应落盘");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：插件保存契约必须同时接受后端 snake_case 与旧前端 camelCase 的
+/// original_name / remove_vars。曾因只认 snake_case、serde 静默丢弃 originalName，
+/// 导致编辑保存被误判为新增同名插件而 400「插件名已存在」。
+#[test]
+fn plugin_upsert_req_接受snake与camel两种字段名() {
+    let snake: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
+        "name": "github",
+        "url": "http://127.0.0.1:1",
+        "original_name": "gh",
+        "remove_vars": ["token"],
+    }))
+    .expect("snake_case 应可解析");
+    assert_eq!(snake.original_name.as_deref(), Some("gh"));
+    assert_eq!(snake.remove_vars, vec!["token"]);
+
+    let camel: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
+        "name": "github",
+        "url": "http://127.0.0.1:1",
+        "originalName": "gh",
+        "removeVars": ["token"],
+    }))
+    .expect("camelCase 应可解析（alias 兼容旧前端）");
+    assert_eq!(camel.original_name.as_deref(), Some("gh"));
+    assert_eq!(camel.remove_vars, vec!["token"]);
+
+    // 新增（两者均缺省）→ original_name 为 None，不会被误判为编辑
+    let fresh: mcp_plugins::PluginUpsertReq = serde_json::from_value(serde_json::json!({
+        "name": "github",
+        "url": "http://127.0.0.1:1",
+    }))
+    .expect("缺省字段应可解析");
+    assert_eq!(fresh.original_name, None);
+    assert!(fresh.remove_vars.is_empty());
+}
+
+/// 回归护栏：运行中插入消息的**三个入口共用同一套上限**（避免新入口成为绕过限制的旁路）。
+/// 同时验证：任务不在运行时返回 409（应改用普通提交），运行中返回 202。
+#[tokio::test]
+async fn 插入与排队入口共用输入上限并有运行态校验() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("input-route");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "任务", None, None).unwrap();
+
+    // ① 任务未注册为活跃 → 409（不能留下无主输入）
+    let resp = runs::input_to_run(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        Json(InputReq {
+            content: "纠偏".into(),
+            images: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert!(
+        db.list_run_inputs(&run.id).unwrap().is_empty(),
+        "被拒绝的插入不得入库"
+    );
+
+    // ② 超限正文 → 413（与 /api/chat 同一上限）
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+    let resp2 = runs::input_to_run(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        Json(InputReq {
+            content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
+            images: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        db.list_run_inputs(&run.id).unwrap().is_empty(),
+        "超限不得入库"
+    );
+
+    // ③ 上限内 → 202 且落库
+    let resp3 = runs::input_to_run(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        Json(InputReq {
+            content: "改成读取配置".into(),
+            images: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(resp3.status(), StatusCode::ACCEPTED);
+    assert_eq!(db.list_run_inputs(&run.id).unwrap().len(), 1);
+    assert_eq!(sink.take_inputs().len(), 1);
+
+    // ④ 排队入口：会话空闲时入队后**立即出队执行**（无活跃 run → 立刻创建新 run）
+    state.runs.finish(&run.id);
+    db.finish_run(&run.id, "done", None).unwrap();
+    let resp4 = runs::queue_run(
+        State(state.clone()),
+        AxumPath(sid.clone()),
+        Json(QueueReq {
+            content: "任务B".into(),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(resp4.status(), StatusCode::ACCEPTED);
+    // 空闲会话入队即执行：队列被清空，且存在一条新的 pending/running run
+    assert!(
+        db.list_queued_runs(&sid).unwrap().is_empty(),
+        "空闲会话入队后应立即出队执行"
+    );
+
+    // ⑤ 撤销排队任务
+    let q = db.enqueue_run(&sid, "任务C", None, None).unwrap();
+    let resp5 = runs::remove_queue(State(state.clone()), AxumPath((sid.clone(), q.id))).await;
+    assert_eq!(resp5.status(), StatusCode::NO_CONTENT);
+    assert!(db.list_queued_runs(&sid).unwrap().is_empty());
+
+    // ⑥ 队列查询端点
+    let resp6 = runs::list_queue(State(state.clone()), AxumPath(sid.clone())).await;
+    assert_eq!(resp6.status(), StatusCode::OK);
+    let body = to_bytes(resp6.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["queue"].as_array().unwrap().len(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：运行中补入输入超上限必须 429（与队列满同口径），不得落到 500。
+#[tokio::test]
+async fn 补入输入超上限返回429() {
+    let (state, dir) = crate::test_support::state("input-full-429");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "任务", None, None).unwrap();
+    let _sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+    for i in 0..crate::db::Db::MAX_INPUTS_PER_RUN {
+        db.push_run_input(&run.id, &format!("纠偏{i}"), None)
+            .unwrap();
+    }
+    let resp = runs::input_to_run(
+        State(state.clone()),
+        AxumPath(run.id.clone()),
+        Json(InputReq {
+            content: "溢出".into(),
+            images: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        db.list_run_inputs(&run.id).unwrap().len() as i64,
+        crate::db::Db::MAX_INPUTS_PER_RUN,
+        "被拒的条目不得入库"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：会话查询 **DB 故障** 必须 500，不得被 `.ok().flatten()` 塌成 404。
+/// 否则运维会把「库坏了」当成「会话不存在」，外部 watchdog 也看不到。
+#[tokio::test]
+async fn 会话查询失败返回500而非404() {
+    let (state, dir) = crate::test_support::state("session-err-500");
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch("DROP TABLE sessions;").unwrap();
+    }
+    let resp = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: "nope".into(),
+            content: "hi".into(),
+            images: Vec::new(),
+            mode: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DB 故障不得伪装成会话不存在"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：任务查询 **DB 故障** 必须 500，不得塌成「不存在 → 200 + terminal」。
+/// `/api/runs/:id/status` 对缺失 run 返回 200 是前端契约；但对查询失败必须 5xx。
+#[tokio::test]
+async fn 任务查询失败返回500而非终态200() {
+    let (state, dir) = crate::test_support::state("run-err-500");
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch("DROP TABLE runs;").unwrap();
+    }
+    let resp = runs::run_status(State(state.clone()), AxumPath("no-such-run".to_string())).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DB 故障不得伪装成任务不存在的终态 200"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：`.coder/tmp` 的 paste 回收**不能只依赖现存会话的 cwd**。
+///
+/// 缺陷（2026-09-15 实测）：周期维护的 cwd 来源是 `list_sessions_with_runs`，
+/// 一旦产生该 paste 文件的会话被删除（或换过工作目录），其 cwd 不再被枚举，
+/// 该目录下的过期 paste 文件**永不被扫**→ 磁盘单调增长，违反 7x24 有界要求。
+///
+/// 本测试钉住事实：删除会话后 cwd 列表为空，故「按会话枚举」这一路径天然覆盖不到。
+#[test]
+fn paste回收不能只依赖现存会话的cwd() {
+    let dir = std::env::temp_dir().join(format!("coder-paste-cwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".coder").join("tmp")).unwrap();
+    let cwd = dir.to_string_lossy().to_string();
+
+    let db = crate::db::Db::open(&dir).unwrap();
+    let session = db.create_session(&cwd).unwrap();
+    db.create_run_if_idle(&session.id, "任务", None, None)
+        .unwrap();
+
+    // 该会话名下产生过一个 paste 落盘文件。
+    let paste = dir.join(".coder").join("tmp").join("paste-regression.txt");
+    std::fs::write(&paste, "pasted body").unwrap();
+    assert!(paste.exists());
+
+    let enumerated: Vec<String> = db
+        .list_sessions_with_runs(false)
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s.cwd)
+        .collect();
+    assert!(
+        enumerated.contains(&cwd),
+        "会话存在时其 cwd 应被枚举（这是当前回收路径的唯一来源）"
+    );
+
+    db.delete_session(&session.id).unwrap();
+    let after: Vec<String> = db
+        .list_sessions_with_runs(false)
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s.cwd)
+        .collect();
+    assert!(
+        !after.contains(&cwd),
+        "会话删除后 cwd 不再被枚举 —— 故按会话枚举无法覆盖其残留 paste，需另设兜底扫描"
+    );
+
+    // 清理函数本身是对的：只要 cwd 被送到它面前，过期文件就会被删。
+    let removed = cleanup_paste_dir(&cwd, std::time::Duration::from_secs(0));
+    assert_eq!(removed, 1, "cwd 可达时过期 paste 应被回收");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归：维护任务的 cwd 收集必须**多源**（现存会话 + 置顶 + 当前工作区），
+/// 单靠现存会话会漏掉「会话已删但工作区仍置顶」的残留 paste。
+#[test]
+fn 维护收集的cwd需多源以覆盖孤儿工作区() {
+    let root = std::env::temp_dir().join(format!("coder-paste-multi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 会话仍存在的工作区
+    let live = root.join("live");
+    std::fs::create_dir_all(live.join(".coder").join("tmp")).unwrap();
+    let live_cwd = live.to_string_lossy().to_string();
+
+    // 会话已删除、但工作区仍被置顶的「孤儿」工作区
+    let orphan = root.join("orphan");
+    std::fs::create_dir_all(orphan.join(".coder").join("tmp")).unwrap();
+    let orphan_cwd = orphan.to_string_lossy().to_string();
+    std::fs::write(
+        orphan.join(".coder").join("tmp").join("paste-x.txt"),
+        "body",
+    )
+    .unwrap();
+
+    let db = crate::db::Db::open(&root).unwrap();
+    let session = db.create_session(&live_cwd).unwrap();
+    db.create_run_if_idle(&session.id, "任务", None, None)
+        .unwrap();
+    crate::pins::save(&db, std::slice::from_ref(&orphan_cwd)).unwrap();
+
+    // 多源收集（与 main.rs::spawn_maintenance 同口径）
+    let mut cwds: Vec<String> = db
+        .list_sessions_with_runs(false)
+        .unwrap()
+        .into_iter()
+        .map(|(s, _)| s.cwd)
+        .collect();
+    cwds.extend(crate::pins::load(&db));
+    cwds.sort();
+    cwds.dedup();
+
+    assert!(cwds.contains(&live_cwd), "现存会话的 cwd 应在收集结果中");
+    assert!(
+        cwds.contains(&orphan_cwd),
+        "置顶的孤儿工作区也必须在收集结果中，否则其过期 paste 永不被回收"
+    );
+
+    // 用收集结果逐个清理：两个工作区的过期 paste 都应被回收。
+    std::fs::write(live.join(".coder").join("tmp").join("paste-y.txt"), "body").unwrap();
+    let mut removed = 0usize;
+    for cwd in &cwds {
+        removed += cleanup_paste_dir(cwd, std::time::Duration::from_secs(0));
+    }
+    assert_eq!(
+        removed, 2,
+        "多源收集后，live 与 orphan 两个工作区的过期 paste 都应被回收"
+    );
+    assert!(!orphan
+        .join(".coder")
+        .join("tmp")
+        .join("paste-x.txt")
+        .exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

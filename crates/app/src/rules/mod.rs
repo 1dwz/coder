@@ -391,6 +391,5 @@ fn truncate_index_name(name: &str) -> String {
     chars.into_iter().collect()
 }
 
-
 #[cfg(test)]
 mod tests;

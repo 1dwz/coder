@@ -63,10 +63,7 @@ impl ToolContext {
 
     /// 同步查询当前 run 是否已被取消（无 run 上下文时为 false）。
     pub fn is_cancelled(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .map(|c| *c.borrow())
-            .unwrap_or(false)
+        self.cancel.as_ref().map(|c| *c.borrow()).unwrap_or(false)
     }
 
     /// 等待取消信号；无 run 上下文（`cancel == None`）时**永不**返回，
@@ -668,10 +665,7 @@ mod tests {
             "取消后应在数秒内返回，实际 {elapsed:?}"
         );
         let wout = res["output"].as_str().unwrap_or_default();
-        assert!(
-            wout.contains("等待已中止"),
-            "应明确说明等待被取消: {wout}"
-        );
+        assert!(wout.contains("等待已中止"), "应明确说明等待被取消: {wout}");
         assert!(
             wout.contains("仍在运行"),
             "应说明后台任务未被终止（取消的是等待，不是用户的任务）: {wout}"

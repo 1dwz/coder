@@ -138,7 +138,10 @@ pub(super) async fn queue_run(
 }
 
 /// 会话待执行队列（顺序即执行顺序）。
-pub(super) async fn list_queue(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+pub(super) async fn list_queue(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
     match state.db.list_queued_runs(&id) {
         Ok(items) => Json(serde_json::json!({ "queue": items })).into_response(),
         Err(e) => server_err(e),
@@ -242,10 +245,16 @@ pub(super) async fn retry_run(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "任务不存在"),
         Err(e) => return server_err(e),
     };
-    if !matches!(old.status.as_str(), "done" | "error" | "cancelled" | "interrupted") {
+    if !matches!(
+        old.status.as_str(),
+        "done" | "error" | "cancelled" | "interrupted"
+    ) {
         return error_response(
             StatusCode::CONFLICT,
-            format!("任务仍在执行中（{}），无需重试；如需终止请先取消", old.status),
+            format!(
+                "任务仍在执行中（{}），无需重试；如需终止请先取消",
+                old.status
+            ),
         );
     }
     let new_run = match state.db.create_run_if_idle(
@@ -256,7 +265,10 @@ pub(super) async fn retry_run(
     ) {
         Ok(r) => r,
         Err(e) => {
-            return (StatusCode::CONFLICT, Json(serde_json::json!({"error": e.to_string()})))
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
                 .into_response()
         }
     };
@@ -382,9 +394,7 @@ pub(super) async fn run_events(
             Err(e) => {
                 tracing::error!(run = %run_id, "重放事件失败: {e:#}");
                 // 该兜底错误事件没有真实 seq（id 传 None → 不写 SSE id 字段，保持原行为）
-                let _ = tx
-                    .send((None, stream_error_payload("读取事件失败")))
-                    .await;
+                let _ = tx.send((None, stream_error_payload("读取事件失败"))).await;
                 return;
             }
         }
@@ -577,7 +587,6 @@ pub(super) async fn session_active_run(
     }
 }
 
-
 /// 本任务改过哪些文件（`GET /api/runs/:id/changes`）。
 ///
 /// 为什么需要独立端点：`write_file` / `edit_file` 的参数与结果已在事件流与消息里，
@@ -635,9 +644,9 @@ pub(super) async fn undo_run(
         );
     }
     let outcomes = crate::snapshots::undo(&state.db, &run_id);
-    let touched = outcomes.iter().any(|o| {
-        !matches!(o, crate::snapshots::UndoOutcome::Untouched { .. })
-    });
+    let touched = outcomes
+        .iter()
+        .any(|o| !matches!(o, crate::snapshots::UndoOutcome::Untouched { .. }));
     (
         StatusCode::OK,
         Json(serde_json::json!({

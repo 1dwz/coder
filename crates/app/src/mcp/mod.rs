@@ -928,7 +928,12 @@ async fn connect_server(
     // 挂起时，无超时会让 connect_many 永久阻塞，进而卡住每轮任务开始的 ensure_all_connected。
     let tools = tokio::time::timeout(cfg.connect_timeout(), running.list_all_tools())
         .await
-        .map_err(|_| format!("list_all_tools 超时（>{}s）", cfg.connect_timeout().as_secs()))?
+        .map_err(|_| {
+            format!(
+                "list_all_tools 超时（>{}s）",
+                cfg.connect_timeout().as_secs()
+            )
+        })?
         .map_err(|e| format!("list_all_tools 失败: {e}"))?;
 
     let defs: Vec<common::ToolDef> = tools
@@ -1033,7 +1038,6 @@ fn is_cmd_shim(command: &str) -> bool {
     let lower = command.to_lowercase();
     lower.ends_with(".cmd") || lower.ends_with(".bat")
 }
-
 
 #[cfg(test)]
 mod tests;

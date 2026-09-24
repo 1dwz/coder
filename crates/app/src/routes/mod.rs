@@ -4,7 +4,6 @@
 //! 事件先写 runs::run_events（唯一事实源）再广播，前端经 GET /api/runs/:id/events 先重放后实时订阅。
 //! 任务生命周期与 SSE 连接解耦：F5 刷新/切换会话/断网不影响任务，进程重启自动恢复执行。
 
-
 use axum::extract::{Path as AxumPath, Query as AxumQuery, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -43,7 +42,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/workspaces/rename", post(rename_workspace))
         .route("/api/sessions/:id/messages", get(list_messages))
         .route("/api/sessions/:id/tokens", get(session_tokens))
-        .route("/api/sessions/:id/active-run", get(runs::session_active_run))
+        .route(
+            "/api/sessions/:id/active-run",
+            get(runs::session_active_run),
+        )
         .route("/api/chat", post(chat))
         .route("/api/runs/:id/events", get(runs::run_events))
         .route("/api/runs/:id/status", get(runs::run_status))
@@ -53,7 +55,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/runs/:id/undo", post(runs::undo_run))
         .route("/api/runs/:id/input", post(runs::input_to_run))
         .route("/api/runs", get(runs::list_runs))
-        .route("/api/sessions/:id/queue", get(runs::list_queue).post(runs::queue_run))
+        .route(
+            "/api/sessions/:id/queue",
+            get(runs::list_queue).post(runs::queue_run),
+        )
         .route("/api/sessions/:id/queue/:qid", delete(runs::remove_queue))
         .route("/api/tasks", get(tasks::list_tasks))
         .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
@@ -61,20 +66,32 @@ pub fn router() -> Router<SharedState> {
         .route("/api/tools", get(list_tools))
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
-        .route("/api/mcp/servers/:name/reconnect", post(mcp_plugins::mcp_reconnect))
+        .route(
+            "/api/mcp/servers/:name/reconnect",
+            post(mcp_plugins::mcp_reconnect),
+        )
         .route("/api/mcp/servers/:name/stop", post(mcp_plugins::mcp_stop))
-        .route("/api/mcp/servers/:name/enabled", post(mcp_plugins::mcp_set_enabled))
+        .route(
+            "/api/mcp/servers/:name/enabled",
+            post(mcp_plugins::mcp_set_enabled),
+        )
         .route(
             "/api/plugins/servers",
             get(mcp_plugins::list_plugins).post(mcp_plugins::plugin_upsert),
         )
         .route("/api/plugins/reload", post(mcp_plugins::plugin_reload))
-        .route("/api/plugins/servers/:name", delete(mcp_plugins::plugin_remove))
+        .route(
+            "/api/plugins/servers/:name",
+            delete(mcp_plugins::plugin_remove),
+        )
         .route(
             "/api/plugins/servers/:name/reconnect",
             post(mcp_plugins::plugin_reconnect),
         )
-        .route("/api/plugins/servers/:name/stop", post(mcp_plugins::plugin_stop))
+        .route(
+            "/api/plugins/servers/:name/stop",
+            post(mcp_plugins::plugin_stop),
+        )
         .route(
             "/api/plugins/servers/:name/enabled",
             post(mcp_plugins::plugin_set_enabled),
@@ -564,7 +581,6 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
     (StatusCode::ACCEPTED, Json(run)).into_response()
 }
 
-
 #[derive(serde::Serialize)]
 struct SettingsDto {
     skills_dir: String,
@@ -832,7 +848,9 @@ async fn list_tools(State(state): State<SharedState>) -> Response {
         .collect();
     let plugin_tools: Vec<serde_json::Value> = plugin_tools
         .into_iter()
-        .map(|t| serde_json::json!({ "name": t.name, "description": t.description, "plugin": true }))
+        .map(
+            |t| serde_json::json!({ "name": t.name, "description": t.description, "plugin": true }),
+        )
         .collect();
     Json(serde_json::json!({
         "builtin": true,
@@ -844,16 +862,16 @@ async fn list_tools(State(state): State<SharedState>) -> Response {
 }
 
 mod files;
-use files::{
-    add_bookmark, list_dirs, list_files, list_rules, new_workspace, pick_workspace, remove_bookmark,
-    save_paste,
-};
 pub(crate) use files::cleanup_paste_dir;
-#[cfg(test)]
-use files::{is_drive_root, next_available_dir, PasteReq};
+pub(super) use files::RulesQuery;
 #[cfg(test)]
 use files::MAX_PASTE_BYTES;
-pub(super) use files::RulesQuery;
+use files::{
+    add_bookmark, list_dirs, list_files, list_rules, new_workspace, pick_workspace,
+    remove_bookmark, save_paste,
+};
+#[cfg(test)]
+use files::{is_drive_root, next_available_dir, PasteReq};
 
 // ---------- 统一的响应构造 ----------
 //

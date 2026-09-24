@@ -101,7 +101,11 @@ mod tests {
     /// 配置文件、或以为改它能影响工具可用性）。
     #[test]
     fn 硬事实不再提及已删除的工具开关() {
-        for banned in [".coder/tools.json", "POST /api/tools/reload", "scope: global"] {
+        for banned in [
+            ".coder/tools.json",
+            "POST /api/tools/reload",
+            "scope: global",
+        ] {
             assert!(
                 !BODY.contains(banned),
                 "工具开关已删除，硬事实不得再描述它（出现: {banned}）"

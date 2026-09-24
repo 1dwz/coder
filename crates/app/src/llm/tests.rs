@@ -7,7 +7,10 @@ use super::*;
 #[test]
 fn 错误片段脱敏凭据() {
     let out = redact_secrets("Unauthorized. Authorization: Bearer sk-abc123DEF456\nPlease retry");
-    assert!(!out.contains("sk-abc123DEF456"), "Bearer 值必须被脱敏: {out}");
+    assert!(
+        !out.contains("sk-abc123DEF456"),
+        "Bearer 值必须被脱敏: {out}"
+    );
     assert!(out.contains("[REDACTED]"), "应替换为占位符: {out}");
     assert!(out.contains("Please retry"), "非敏感正文保持原样: {out}");
 
@@ -15,7 +18,10 @@ fn 错误片段脱敏凭据() {
     assert!(!out2.contains("9z8y7x"), "sk- 前缀密钥必须被脱敏: {out2}");
 
     let out3 = redact_secrets(r#"{"token": "ghp_16charsXXXXXXXX", "ok":1}"#);
-    assert!(!out3.contains("ghp_16charsXXXXXXXX"), "token 键值对必须被脱敏: {out3}");
+    assert!(
+        !out3.contains("ghp_16charsXXXXXXXX"),
+        "token 键值对必须被脱敏: {out3}"
+    );
     // 未命中敏感模式的普通文本原样保留
     let plain = "普通错误正文，无凭据";
     assert_eq!(redact_secrets(plain), plain);

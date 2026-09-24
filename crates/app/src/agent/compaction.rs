@@ -351,4 +351,3 @@ pub(super) fn apply_hard_trim(
         });
     }
 }
-

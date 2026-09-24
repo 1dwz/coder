@@ -91,10 +91,8 @@ mod tests {
 
     #[test]
     fn 存在的文件指纹随内容变化() {
-        let p = std::env::temp_dir().join(format!(
-            "coder-hot-reload-fp-{}.json",
-            std::process::id()
-        ));
+        let p =
+            std::env::temp_dir().join(format!("coder-hot-reload-fp-{}.json", std::process::id()));
         std::fs::write(&p, "a").unwrap();
         let f1 = fingerprint_of(&p).expect("存在文件应有指纹");
         std::fs::write(&p, "abcdef").unwrap();
@@ -129,7 +127,10 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
         };
-        assert!(config_eq(&mk(&[("a", "1"), ("b", "2")]), &mk(&[("b", "2"), ("a", "1")])));
+        assert!(config_eq(
+            &mk(&[("a", "1"), ("b", "2")]),
+            &mk(&[("b", "2"), ("a", "1")])
+        ));
         assert!(!config_eq(&mk(&[("a", "1")]), &mk(&[("a", "2")])));
     }
 }

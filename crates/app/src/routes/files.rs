@@ -245,7 +245,10 @@ pub(super) fn purge_paste_in(dir: &std::path::Path, cutoff: std::time::SystemTim
 /// 大剪贴板文本落盘：把超长粘贴内容写入 `<cwd>/.coder/tmp/paste<时间戳>.txt`，
 /// 返回相对工作目录的路径与字节数。前端据此在输入框上方显示「文本附件」而非塞满输入框。
 /// 文件名含纳秒时间戳，避免同一次会话内多次粘贴互相覆盖。
-pub(super) async fn save_paste(State(state): State<SharedState>, Json(req): Json<PasteReq>) -> Response {
+pub(super) async fn save_paste(
+    State(state): State<SharedState>,
+    Json(req): Json<PasteReq>,
+) -> Response {
     let session = match state.db.get_session(&req.session_id) {
         Ok(Some(s)) => s,
         Ok(None) => return session_not_found(),
@@ -299,7 +302,10 @@ pub(super) struct BookmarkReq {
 }
 
 /// 新增/更新书签（同名路径幂等覆盖，按 path 去重）。
-pub(super) async fn add_bookmark(State(state): State<SharedState>, Json(req): Json<BookmarkReq>) -> Response {
+pub(super) async fn add_bookmark(
+    State(state): State<SharedState>,
+    Json(req): Json<BookmarkReq>,
+) -> Response {
     let path = crate::folders::normalize_dir_input(&req.path);
     if path.is_empty() {
         return bad_request("path 不能为空");
@@ -436,4 +442,3 @@ pub(super) fn next_available_dir(base: &std::path::Path, stem: &str) -> std::pat
     }
     dir
 }
-

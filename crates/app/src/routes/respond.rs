@@ -35,7 +35,10 @@ pub(super) fn bad_request(message: impl Into<String>) -> Response {
 /// 返回 `Err(响应)` 时调用方直接 `return` 即可。用 `Box<Response>` 而不直接返回
 /// `Response`：axum 的 `Response` 较大，直接放进 `Err` 会触发 clippy 的
 /// `result_large_err`（项目要求 clippy 零警告）。
-pub(super) fn resolve_query_cwd(state: &SharedState, q: &RulesQuery) -> Result<String, Box<Response>> {
+pub(super) fn resolve_query_cwd(
+    state: &SharedState,
+    q: &RulesQuery,
+) -> Result<String, Box<Response>> {
     if !q.cwd.trim().is_empty() {
         return Ok(q.cwd.trim().to_string());
     }
@@ -69,4 +72,3 @@ pub(crate) fn server_err(e: anyhow::Error) -> Response {
     )
         .into_response()
 }
-

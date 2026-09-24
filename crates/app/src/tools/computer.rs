@@ -50,17 +50,7 @@ pub const CLIPBOARD: &str = "computer_clipboard";
 
 /// 全部工具名（顺序即 `defs()` 输出顺序，供应方做「是否属于电脑控制」判定）。
 pub const TOOL_NAMES: &[&str] = &[
-    SCREENSHOT,
-    SCREENS,
-    WINDOWS,
-    FOCUS,
-    CLICK,
-    MOVE,
-    DRAG,
-    SCROLL,
-    KEYS,
-    TYPE_TEXT,
-    CLIPBOARD,
+    SCREENSHOT, SCREENS, WINDOWS, FOCUS, CLICK, MOVE, DRAG, SCROLL, KEYS, TYPE_TEXT, CLIPBOARD,
 ];
 
 /// 截图输出的**最大宽度**（像素，超出即等比缩小）。
@@ -114,9 +104,9 @@ fn fail(e: ComputerError) -> ExecuteResponse {
 /// 取必填整数参数。
 #[allow(clippy::result_large_err)] // ExecuteResponse 是大结构（同 tasks.rs/routes.rs 的既有做法）
 fn req_i64(args: &serde_json::Value, key: &str) -> Result<i64, ExecuteResponse> {
-    args.get(key).and_then(|v| v.as_i64()).ok_or_else(|| {
-        ExecuteResponse::err(format!("缺少 `{key}` 参数（必须是整数）"))
-    })
+    args.get(key)
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| ExecuteResponse::err(format!("缺少 `{key}` 参数（必须是整数）")))
 }
 
 /// 取一对坐标参数（`key_x` / `key_y`），并窄化到 `i32`。
@@ -159,12 +149,11 @@ fn parse_region(args: &serde_json::Value) -> Result<Option<[i32; 4]>, ExecuteRes
     }
     let mut out = [0i32; 4];
     for (i, item) in arr.iter().enumerate() {
-        let n = item.as_i64().ok_or_else(|| {
-            ExecuteResponse::err(format!("`region[{i}]` 不是整数：{item}"))
-        })?;
-        out[i] = i32::try_from(n).map_err(|_| {
-            ExecuteResponse::err(format!("`region[{i}]` 超出 32 位整数范围：{n}"))
-        })?;
+        let n = item
+            .as_i64()
+            .ok_or_else(|| ExecuteResponse::err(format!("`region[{i}]` 不是整数：{item}")))?;
+        out[i] = i32::try_from(n)
+            .map_err(|_| ExecuteResponse::err(format!("`region[{i}]` 超出 32 位整数范围：{n}")))?;
     }
     Ok(Some(out))
 }
@@ -906,17 +895,31 @@ mod tests {
     async fn 滚动参数越界被拒绝() {
         let ctx = ToolContext::new(".", true);
         let r = dispatch(SCROLL, &json!({"delta": 0}), &ctx).await;
-        assert!(!r.ok && r.error.as_deref().unwrap_or("").contains("不能为 0"), "{r:?}");
+        assert!(
+            !r.ok && r.error.as_deref().unwrap_or("").contains("不能为 0"),
+            "{r:?}"
+        );
         let r2 = dispatch(SCROLL, &json!({"delta": 1000}), &ctx).await;
-        assert!(!r2.ok && r2.error.as_deref().unwrap_or("").contains("上限"), "{r2:?}");
+        assert!(
+            !r2.ok && r2.error.as_deref().unwrap_or("").contains("上限"),
+            "{r2:?}"
+        );
     }
 
     /// 拖拽步数越界必须被拒绝：步数 1 会让多数程序识别不到拖拽（静默无效最难排查）。
     #[tokio::test]
     async fn 拖拽步数越界被拒绝() {
         let ctx = ToolContext::new(".", true);
-        let r = dispatch(DRAG, &json!({"x1": 0, "y1": 0, "x2": 10, "y2": 10, "steps": 1}), &ctx).await;
-        assert!(!r.ok && r.error.as_deref().unwrap_or("").contains("steps"), "{r:?}");
+        let r = dispatch(
+            DRAG,
+            &json!({"x1": 0, "y1": 0, "x2": 10, "y2": 10, "steps": 1}),
+            &ctx,
+        )
+        .await;
+        assert!(
+            !r.ok && r.error.as_deref().unwrap_or("").contains("steps"),
+            "{r:?}"
+        );
     }
 
     /// 输入文本长度上限：超长文本逐字符 SendInput 会长时间阻塞 agent 循环。
@@ -925,7 +928,10 @@ mod tests {
         let long = "a".repeat(2001);
         let ctx = ToolContext::new(".", true);
         let r = dispatch(TYPE_TEXT, &json!({"text": long}), &ctx).await;
-        assert!(!r.ok && r.error.as_deref().unwrap_or("").contains("过长"), "{r:?}");
+        assert!(
+            !r.ok && r.error.as_deref().unwrap_or("").contains("过长"),
+            "{r:?}"
+        );
     }
 
     /// 空文本必须拒绝：SendInput 空输入会静默成功，模型会误以为「输入了但界面没反应」。
@@ -933,7 +939,10 @@ mod tests {
     async fn 空文本被拒绝() {
         let ctx = ToolContext::new(".", true);
         let r = dispatch(TYPE_TEXT, &json!({"text": ""}), &ctx).await;
-        assert!(!r.ok && r.error.as_deref().unwrap_or("").contains("不能为空"), "{r:?}");
+        assert!(
+            !r.ok && r.error.as_deref().unwrap_or("").contains("不能为空"),
+            "{r:?}"
+        );
     }
 
     /// 未知工具名走统一错误出口（分发漏改时的可见兜底）。
@@ -941,6 +950,12 @@ mod tests {
     async fn 未知工具名报错() {
         let ctx = ToolContext::new(".", true);
         let r = dispatch("computer_nope", &json!({}), &ctx).await;
-        assert!(!r.ok && r.error.as_deref().unwrap_or("").contains("未知的电脑控制工具"));
+        assert!(
+            !r.ok
+                && r.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("未知的电脑控制工具")
+        );
     }
 }

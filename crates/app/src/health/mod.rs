@@ -186,6 +186,5 @@ fn ensure_started() {
     mark_start();
 }
 
-
 #[cfg(test)]
 mod tests;

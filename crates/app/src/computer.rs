@@ -201,6 +201,10 @@ mod platform {
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
         DIB_RGB_COLORS, HBITMAP, HDC, SRCCOPY,
     };
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -209,20 +213,14 @@ mod platform {
         SendInput, INPUT, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
         MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MOUSEEVENTF_WHEEL, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_DELETE,
-        VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
-        VK_UP,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_BACK, VK_DELETE,
+        VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetSystemMetrics, GetWindowLongW,
-        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, SW_RESTORE, WS_EX_TOOLWINDOW,
-        GWL_EXSTYLE,
+        EnumWindows, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE,
+        SW_RESTORE, WS_EX_TOOLWINDOW,
     };
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, OpenClipboard,
-    };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 
     /// 物理屏幕坐标的最大值（Windows 的虚拟桌面坐标空间）。
     /// `MOUSEEVENTF_ABSOLUTE` 的坐标被归一化到 0..65535 的 16 位值，
@@ -235,7 +233,8 @@ mod platform {
     /// 失败（旧系统不支持该上下文）不是致命错误：退化为默认虚拟化行为，
     /// 但**必须**留日志，否则「坐标与截图系统性偏移」会变成无从归因的谜题。
     pub(super) fn set_dpi_awareness() {
-        let ok = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let ok =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         if ok == 0 {
             tracing::warn!(
                 "设置 DPI 感知失败（屏幕截图/点击坐标可能按缩放比缩放，与截图尺寸不一致）"
@@ -249,12 +248,7 @@ mod platform {
 
     pub(super) fn virtual_metrics() -> (i32, i32, i32, i32) {
         // SM_XVIRTUALSCREEN=76, SM_YVIRTUALSCREEN=77, SM_CXVIRTUALSCREEN=78, SM_CYVIRTUALSCREEN=79
-        (
-            metric(76),
-            metric(77),
-            metric(78).max(1),
-            metric(79).max(1),
-        )
+        (metric(76), metric(77), metric(78).max(1), metric(79).max(1))
     }
 
     pub(super) fn screen_size() -> Result<(u32, u32), ComputerError> {
@@ -368,9 +362,7 @@ mod platform {
             }
             let title = String::from_utf16_lossy(&buf[..n as usize]);
             let mut pid = 0u32;
-            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
-                hwnd, &mut pid,
-            );
+            windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid);
             // 排除自身：coder 自己的窗口（含原生对话框）不该成为「电脑控制」的目标——
             // 让模型去点自己会形成自指循环，且通常并非用户意图。
             if pid == ctx.own_pid {
@@ -407,12 +399,7 @@ mod platform {
             out: Vec::new(),
             limit: LIMIT,
         };
-        let ok = unsafe {
-            EnumWindows(
-                Some(cb),
-                &mut ctx as *mut WindowCtx as LPARAM,
-            )
-        };
+        let ok = unsafe { EnumWindows(Some(cb), &mut ctx as *mut WindowCtx as LPARAM) };
         if ok == 0 && ctx.out.is_empty() {
             return Err(ComputerError::Os("枚举窗口失败".into()));
         }
@@ -550,7 +537,10 @@ mod platform {
     ) -> Result<(Vec<u8>, u32, u32), ComputerError> {
         let (out_w, out_h) = if max_width > 0 && w > max_width {
             let scale = max_width as f64 / w as f64;
-            ((max_width).max(1), ((h as f64 * scale).round() as u32).max(1))
+            (
+                (max_width).max(1),
+                ((h as f64 * scale).round() as u32).max(1),
+            )
         } else {
             (w, h)
         };
@@ -624,7 +614,9 @@ mod platform {
         const CF_UNICODETEXT: u32 = 13;
         unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return Err(ComputerError::Os("打开剪贴板失败（可能被其它程序占用）".into()));
+                return Err(ComputerError::Os(
+                    "打开剪贴板失败（可能被其它程序占用）".into(),
+                ));
             }
             let handle = GetClipboardData(CF_UNICODETEXT);
             if handle.is_null() {
@@ -662,7 +654,10 @@ mod platform {
         // 分母必须减 1，否则右下角 1 像素永远点不到（经典 off-by-one）。
         let nx = ((x - vx) as i64 * MOUSE_ABS_MAX / (vw as i64 - 1).max(1)) as i32;
         let ny = ((y - vy) as i64 * MOUSE_ABS_MAX / (vh as i64 - 1).max(1)) as i32;
-        (nx.clamp(0, MOUSE_ABS_MAX as i32), ny.clamp(0, MOUSE_ABS_MAX as i32))
+        (
+            nx.clamp(0, MOUSE_ABS_MAX as i32),
+            ny.clamp(0, MOUSE_ABS_MAX as i32),
+        )
     }
 
     fn send_mouse(dx: i32, dy: i32, flags: u32, data: u32) -> Result<(), ComputerError> {
@@ -690,7 +685,12 @@ mod platform {
         ensure_dpi_awareness_once();
         let (nx, ny) = abs_norm(x, y);
         // VIRTUALDESK 必须与 ABSOLUTE 同用：否则坐标按主屏解释，副屏点击全部落在主屏上
-        send_mouse(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0)
+        send_mouse(
+            nx,
+            ny,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            0,
+        )
     }
 
     pub(super) fn mouse_button(button: MouseButton, down: bool) -> Result<(), ComputerError> {
@@ -803,7 +803,9 @@ mod platform {
             .filter(|p| !p.is_empty())
             .collect();
         if parts.is_empty() {
-            return Err(ComputerError::Invalid(format!("无法解析按键组合 `{chord}`")));
+            return Err(ComputerError::Invalid(format!(
+                "无法解析按键组合 `{chord}`"
+            )));
         }
         let (last, mods) = parts.split_last().expect("非空已保证");
         let mut mod_vks: Vec<VIRTUAL_KEY> = Vec::new();
@@ -883,14 +885,11 @@ mod platform {
 
     pub(super) fn focus_window(handle: &str) -> Result<(), ComputerError> {
         ensure_dpi_awareness_once();
-        let hwnd: HWND = handle
-            .trim()
-            .parse::<isize>()
-            .map_err(|_| {
-                ComputerError::Invalid(format!(
-                    "窗口句柄 `{handle}` 不是合法数值（应为 list_windows 返回的 handle 字段）"
-                ))
-            })? as HWND;
+        let hwnd: HWND = handle.trim().parse::<isize>().map_err(|_| {
+            ComputerError::Invalid(format!(
+                "窗口句柄 `{handle}` 不是合法数值（应为 list_windows 返回的 handle 字段）"
+            ))
+        })? as HWND;
         if hwnd.is_null() {
             return Err(ComputerError::Invalid("窗口句柄不能为空".into()));
         }
@@ -1114,10 +1113,7 @@ mod tests {
             let mut enc = png::Encoder::new(&mut legacy, w, h);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
-            enc.write_header()
-                .unwrap()
-                .write_image_data(&rgba)
-                .unwrap();
+            enc.write_header().unwrap().write_image_data(&rgba).unwrap();
         }
         assert!(
             png.len() * 2 < legacy.len(),

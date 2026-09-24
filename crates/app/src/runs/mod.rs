@@ -358,9 +358,7 @@ impl RunSink {
                 //
                 // 覆盖范围：所有 `emit` 失败导致的终止路径（工具轮广播、persist_tool_results、
                 // stream_round 的各类 UI 事件）都经由此函数，因此这一处即可让全部路径带上原因。
-                self.set_last_error(format!(
-                    "事件日志写入失败（数据库故障），任务已中止：{e}"
-                ));
+                self.set_last_error(format!("事件日志写入失败（数据库故障），任务已中止：{e}"));
                 return false;
             }
         };
@@ -467,7 +465,6 @@ impl RunSink {
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests;

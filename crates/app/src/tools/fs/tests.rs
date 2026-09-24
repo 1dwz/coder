@@ -125,8 +125,7 @@ const PNG_1X1: &[u8] = &[
     0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR 长度 + 类型
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // 宽 1 高 1
     0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, // 位深/色型/CRC
-    0x89, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
-    0x4E, // IEND 等占位（仅需魔数命中）
+    0x89, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, // IEND 等占位（仅需魔数命中）
     0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
@@ -152,8 +151,7 @@ fn image_mime_detection() {
 /// 不得按文本返回乱码（此前会走文本解码 → 乱码）。
 #[tokio::test]
 async fn read_image_no_vision_rejected() {
-    let dir =
-        std::env::temp_dir().join(format!("coder-tools-fs-img-nv-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("coder-tools-fs-img-nv-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("pic.png"), PNG_1X1).unwrap();
     let ctx = ToolContext::new(&dir, false);

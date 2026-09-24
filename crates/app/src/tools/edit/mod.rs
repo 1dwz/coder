@@ -408,11 +408,7 @@ struct FileOutcome {
 /// 抽出理由：主循环 `run` 只该负责「遍历文件 + 汇总 + 决定整体文案」，
 /// 而单文件内部有完整的「读→解码→定位→冲突检测→序列化」子流程（约 180 行），
 /// 混在一起会让两层逻辑互相湮没。**不改动任何行为**，只是边界重划。
-async fn apply_file(
-    cwd: &Path,
-    f: &F,
-    opt: &Opt,
-) -> FileOutcome {
+async fn apply_file(cwd: &Path, f: &F, opt: &Opt) -> FileOutcome {
     let mut lines: Vec<String> = Vec::new();
     let mut applied = 0usize;
     let mut failed = 0usize;
@@ -579,10 +575,7 @@ async fn apply_file(
         // character boundary`）——实测线上 6 次任务被杀均源于一个算错的范围
         // 穿透到这里。根因已在长度口径处修复（见上方 `needle.len()` 注释），
         // 这里是最后一道防线：**宁可不写也不让宿主崩溃**。
-        if *p + *l <= next.len()
-            && next.is_char_boundary(*p)
-            && next.is_char_boundary(*p + *l)
-        {
+        if *p + *l <= next.len() && next.is_char_boundary(*p) && next.is_char_boundary(*p + *l) {
             next.replace_range(*p..*p + *l, n);
         } else {
             skipped += 1;
@@ -685,7 +678,6 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
         ExecuteResponse::ok(out)
     }
 }
-
 
 #[cfg(test)]
 mod tests;

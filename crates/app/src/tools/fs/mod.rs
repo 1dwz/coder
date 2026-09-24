@@ -302,6 +302,5 @@ pub async fn list_dir(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
     })
 }
 
-
 #[cfg(test)]
 mod tests;

@@ -58,7 +58,10 @@ pub(crate) fn find_end(after_open: &str) -> Option<(usize, usize)> {
 pub fn split(text: &str) -> Frontmatter<'_> {
     let trimmed = text.trim_start();
     if !trimmed.starts_with("---") {
-        return Frontmatter { head: "", body: text };
+        return Frontmatter {
+            head: "",
+            body: text,
+        };
     }
     // `"---"` 与 `"\r"` / `"\n"` 均为 ASCII，`starts_with` / `strip_prefix` 走的是
     // 前缀匹配，切出的位置必落在字符边界上，故这三行的切片安全。
@@ -70,7 +73,10 @@ pub fn split(text: &str) -> Frontmatter<'_> {
             head: &after_open[..head_end],
             body: &after_open[body_start..],
         },
-        None => Frontmatter { head: after_open, body: "" },
+        None => Frontmatter {
+            head: after_open,
+            body: "",
+        },
     }
 }
 

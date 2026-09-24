@@ -778,14 +778,7 @@ impl Db {
             INSERT_RUN_SQL,
             rusqlite::params![id, session_id, user_content, mode, images, ts],
         )?;
-        Ok(Run::pending(
-            id,
-            session_id,
-            user_content,
-            mode,
-            images,
-            ts,
-        ))
+        Ok(Run::pending(id, session_id, user_content, mode, images, ts))
     }
 
     pub fn get_run(&self, id: &str) -> anyhow::Result<Option<Run>> {
@@ -1186,11 +1179,10 @@ impl Db {
                 })?;
                 rows.collect::<Result<_, _>>()?
             };
-            let session_id: String = tx.query_row(
-                "SELECT session_id FROM runs WHERE id=?1",
-                [id],
-                |r| r.get(0),
-            )?;
+            let session_id: String =
+                tx.query_row("SELECT session_id FROM runs WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
             let ts = now();
             for (input_id, content, images) in pending {
                 tx.execute(
@@ -2030,7 +2022,6 @@ impl Db {
         )?;
         Ok(())
     }
-
 }
 
 /// 数据库文件取证读数。见 [`Db::file_stats`]。
@@ -2247,7 +2238,9 @@ fn tool_image_states_on(conn: &Connection, session_id: &str) -> anyhow::Result<V
           WHERE session_id=?1 AND kind='tool_image'",
     )?;
     let rows = stmt
-        .query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))?
+        .query_map([session_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }
@@ -2675,7 +2668,10 @@ fn delete_session_rows(conn: &Connection, id: &str) -> anyhow::Result<()> {
         "DELETE FROM run_events WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
         [id],
     )?;
-    conn.execute("DELETE FROM run_inputs WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)", [id])?;
+    conn.execute(
+        "DELETE FROM run_inputs WHERE run_id IN (SELECT id FROM runs WHERE session_id=?1)",
+        [id],
+    )?;
     conn.execute("DELETE FROM run_queue WHERE session_id=?1", [id])?;
     conn.execute("DELETE FROM runs WHERE session_id=?1", [id])?;
     conn.execute("DELETE FROM messages WHERE session_id=?1", [id])?;
@@ -2716,10 +2712,9 @@ fn prune_orphan_subagent_runs(conn: &Connection) -> anyhow::Result<usize> {
                 AND parent_session_id NOT IN (SELECT id FROM sessions)
               ORDER BY created_at LIMIT ?1",
         )?;
-        let it = stmt.query_map(
-            [SUBAGENT_ORPHAN_SWEEP_MAX as i64],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
-        )?;
+        let it = stmt.query_map([SUBAGENT_ORPHAN_SWEEP_MAX as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
         it.collect::<Result<_, _>>()?
     };
     let mut removed = 0usize;
@@ -2779,7 +2774,6 @@ fn index_exists(conn: &Connection, index: &str) -> anyhow::Result<bool> {
     )?;
     Ok(n > 0)
 }
-
 
 #[cfg(test)]
 mod tests;

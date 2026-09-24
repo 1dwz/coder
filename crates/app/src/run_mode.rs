@@ -105,7 +105,12 @@ impl RunMode {
 fn is_mutating(name: &str) -> bool {
     matches!(
         name,
-        "write_file" | "edit_file" | "run_command" | "run_background" | "kill_task" | "mcp_reconnect"
+        "write_file"
+            | "edit_file"
+            | "run_command"
+            | "run_background"
+            | "kill_task"
+            | "mcp_reconnect"
     ) || MUTATING_COMPUTER.contains(&name)
 }
 
@@ -116,8 +121,18 @@ mod tests {
     #[test]
     fn 只有plan字面值开启只读() {
         assert_eq!(RunMode::parse(Some("plan")), RunMode::Plan);
-        assert!(RunMode::parse(Some(" plan ")).readonly(), "首尾空白不得影响判定");
-        for raw in [None, Some(""), Some("   "), Some("default"), Some("PLAN"), Some("随便")] {
+        assert!(
+            RunMode::parse(Some(" plan ")).readonly(),
+            "首尾空白不得影响判定"
+        );
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("default"),
+            Some("PLAN"),
+            Some("随便"),
+        ] {
             assert_eq!(
                 RunMode::parse(raw),
                 RunMode::Default,
@@ -129,12 +144,18 @@ mod tests {
     #[test]
     fn 请求里的非法模式必须被拒而不是降级() {
         assert_eq!(RunMode::parse_requested(None).unwrap(), RunMode::Default);
-        assert_eq!(RunMode::parse_requested(Some("")).unwrap(), RunMode::Default);
+        assert_eq!(
+            RunMode::parse_requested(Some("")).unwrap(),
+            RunMode::Default
+        );
         assert_eq!(
             RunMode::parse_requested(Some("default")).unwrap(),
             RunMode::Default
         );
-        assert_eq!(RunMode::parse_requested(Some("plan")).unwrap(), RunMode::Plan);
+        assert_eq!(
+            RunMode::parse_requested(Some("plan")).unwrap(),
+            RunMode::Plan
+        );
         // 静默降级 = 交付一个能改文件的任务，而客户端以为要的是只读
         for bad in ["PLAN", "Plan", "readonly", "read-only", "随便"] {
             let e = RunMode::parse_requested(Some(bad)).unwrap_err();
@@ -160,7 +181,10 @@ mod tests {
     #[test]
     fn 默认模式不禁止任何工具() {
         for name in crate::tools::BuiltinTools::builtin_tool_names() {
-            assert!(!RunMode::Default.blocked(&name), "默认模式必须能调用 {name}");
+            assert!(
+                !RunMode::Default.blocked(&name),
+                "默认模式必须能调用 {name}"
+            );
         }
         assert!(!RunMode::Default.blocked("run_command"));
     }
@@ -235,7 +259,10 @@ mod tests {
         assert_eq!(RunMode::Default.notice(), None, "默认模式不得描述限制");
         let n = RunMode::Plan.notice().unwrap();
         assert!(n.contains("只读模式"), "必须点名模式");
-        assert!(n.contains("write_file") && n.contains("run_command"), "必须列出被禁工具");
+        assert!(
+            n.contains("write_file") && n.contains("run_command"),
+            "必须列出被禁工具"
+        );
         assert!(
             n.contains("MCP") && n.contains("不受该限制"),
             "必须如实说明外部工具不在约束内（否则是对保证的过度声称）"

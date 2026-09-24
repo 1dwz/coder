@@ -196,8 +196,14 @@ impl TaskManager {
             .collect();
         // 按创建时间倒序（最新在前）；id 即时间序前缀，同毫秒时用 id 稳定次序。
         items.sort_by(|a, b| {
-            let ka = (a["created_at"].as_i64().unwrap_or(0), a["id"].as_str().unwrap_or(""));
-            let kb = (b["created_at"].as_i64().unwrap_or(0), b["id"].as_str().unwrap_or(""));
+            let ka = (
+                a["created_at"].as_i64().unwrap_or(0),
+                a["id"].as_str().unwrap_or(""),
+            );
+            let kb = (
+                b["created_at"].as_i64().unwrap_or(0),
+                b["id"].as_str().unwrap_or(""),
+            );
             kb.cmp(&ka)
         });
         items.truncate(limit.clamp(1, 500));
@@ -336,13 +342,7 @@ impl TaskManager {
         env: Option<serde_json::Map<String, serde_json::Value>>,
         input: Option<String>,
     ) -> Result<(), String> {
-        let mut cmd = exec::build_process(
-            sh,
-            &task.command,
-            &cwd,
-            env.as_ref(),
-            input.is_some(),
-        );
+        let mut cmd = exec::build_process(sh, &task.command, &cwd, env.as_ref(), input.is_some());
 
         let mut child = cmd.spawn().map_err(|e| format!("启动后台任务失败: {e}"))?;
         {
@@ -706,7 +706,6 @@ pub async fn kill_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
     task.done.send_replace(true); // 让看门狗退出，不再等到超时才醒
     ExecuteResponse::ok(format!("任务 {} 已终止（整个进程树已杀）。", task.id))
 }
-
 
 #[cfg(test)]
 mod tests;

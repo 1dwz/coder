@@ -612,9 +612,16 @@ async fn CRLF老文本的长度按归一化算不得panic() {
     )
     .await;
     // 修复前：此处 `replace_range` 直接 panic（宿主整个任务被杀）
-    assert!(r.ok, "含 CRLF 的 oldText 不得 panic，应正常应用: {:?}", r.error);
+    assert!(
+        r.ok,
+        "含 CRLF 的 oldText 不得 panic，应正常应用: {:?}",
+        r.error
+    );
     let after = std::fs::read_to_string(d.join("c.txt")).unwrap();
     assert!(after.starts_with('X'), "替换应生效，实际: {after:?}");
-    assert!(after.contains("中文尾部"), "替换后的尾部必须完整保留，实际: {after:?}");
+    assert!(
+        after.contains("中文尾部"),
+        "替换后的尾部必须完整保留，实际: {after:?}"
+    );
     let _ = std::fs::remove_dir_all(d);
 }

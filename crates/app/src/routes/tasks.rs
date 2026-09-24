@@ -55,8 +55,9 @@ pub(super) async fn cancel_task(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.tools.kill_background_task(&id) {
-        Some(message) => Json(serde_json::json!({ "ok": true, "id": id, "message": message }))
-            .into_response(),
+        Some(message) => {
+            Json(serde_json::json!({ "ok": true, "id": id, "message": message })).into_response()
+        }
         None => error_response(
             StatusCode::NOT_FOUND,
             "任务不存在（可能 ID 无效，或服务已重启——后台任务仅保存在内存中）",

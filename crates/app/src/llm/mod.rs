@@ -954,9 +954,9 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
                     if buf.len() > MAX_SSE_EVENT_BYTES {
                         let _ = tx
                             .send(Err(LlmError::Upstream(format!(
-                            "单个 SSE 事件超过 {} MiB，判定上游异常并断开",
-                            MAX_SSE_EVENT_BYTES / (1024 * 1024)
-                        ))))
+                                "单个 SSE 事件超过 {} MiB，判定上游异常并断开",
+                                MAX_SSE_EVENT_BYTES / (1024 * 1024)
+                            ))))
                             .await;
                         return;
                     }
@@ -1221,7 +1221,11 @@ fn redact_secrets(text: &str) -> String {
                     break;
                 };
                 let at = search_from + rel + pat.len();
-                let val_start = if out[at..].starts_with('"') { at + 1 } else { at };
+                let val_start = if out[at..].starts_with('"') {
+                    at + 1
+                } else {
+                    at
+                };
                 let val_end = out[val_start..]
                     .find(['"', '\n', '&', ' '])
                     .map(|i| val_start + i)
@@ -1242,7 +1246,6 @@ fn redact_secrets(text: &str) -> String {
 // ---------------------------------------------------------------------------
 // 单元测试（纯函数，不依赖网络）
 // ---------------------------------------------------------------------------
-
 
 #[cfg(test)]
 mod tests;

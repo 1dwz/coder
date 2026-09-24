@@ -255,7 +255,10 @@ async fn 健康读数暴露文件快照的真实规模() {
     crate::db::clear_integrity_status_for_test();
 
     let snap0 = snapshot(&state).await;
-    assert_eq!(snap0["snapshots"]["count"], 0, "空库应是真实值 0，不得是 null");
+    assert_eq!(
+        snap0["snapshots"]["count"], 0,
+        "空库应是真实值 0，不得是 null"
+    );
     assert_eq!(snap0["snapshots"]["bytes"], 0);
 
     let s = state.db.create_session(dir.to_str().unwrap()).unwrap();
@@ -276,8 +279,7 @@ async fn 健康读数暴露文件快照的真实规模() {
     let snap = snapshot(&state).await;
     assert_eq!(snap["snapshots"]["count"], 1);
     assert_eq!(
-        snap["snapshots"]["bytes"],
-        12,
+        snap["snapshots"]["bytes"], 12,
         "字节数是**原文件**的实际字节数（4 个汉字 = 12 字节），与改后的内容无关"
     );
 
