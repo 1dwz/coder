@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import 'katex/dist/katex.min.css'
 import {
-  getSessions, getMessages, createSession, deleteSession, togglePin, getPins, getAgents, setSessionModel,
+  getSessions, getMessages, createSession, deleteSession, renameSession, togglePin, getPins, getAgents, setSessionModel,
   getWorkspaceNames, renameWorkspace,
   getSettings, putSettings, getTools, getSkills, getFiles, getHealth,
   getRules, getSessionTokens,
@@ -64,6 +64,8 @@ export default function App() {
   const [wsNames, setWsNames] = useState([])  // 工作区别名列表 [{cwd,name}]（工作区级显示名，按 cwd）
   const [editingWs, setEditingWs] = useState(null)  // 正在重命名的工作区 cwd（内联输入框）
   const [editingName, setEditingName] = useState('') // 重命名输入框内容
+  const [editingSess, setEditingSess] = useState(null)      // 正在重命名的会话 id
+  const [editingSessName, setEditingSessName] = useState('') // 会话标题输入框内容
   const [tools, setTools] = useState([])
   const [skills, setSkills] = useState([])
   const [current, setCurrent] = useState(null)
@@ -515,8 +517,12 @@ export default function App() {
           onCommitRename={(opts) => commitRenameWs(cwd, opts)}
         />
         {open && list.map((s) => (
-          <SessionRow key={s.id} s={s} current={current} onOpen={openSession}
-            onDelete={handleDelete} />
+          <SessionRow key={s.id} s={s} current={current}
+            editing={editingSess === s.id} editingName={editingSessName}
+            onOpen={openSession} onDelete={handleDelete}
+            onBeginRename={beginRenameSess}
+            onEditingName={setEditingSessName}
+            onCommitRename={(opts) => commitRenameSess(s, opts)} />
         ))}
         {open && pinned && list.length === 0 && <div className="ws-empty">暂无会话</div>}
       </div>
@@ -1475,6 +1481,38 @@ export default function App() {
       if (Array.isArray(r?.names)) setWsNames(r.names)
     } catch (e) {
       setWsNames(prev)
+      handleErr(e)
+    }
+  }
+
+  // 会话重命名：与工作区别名是两套独立的东西（别名按 cwd 共享，标题属于单条会话）。
+  /// 打开某会话的重命名输入框（预填当前标题）。
+  function beginRenameSess(s, ev) {
+    ev?.stopPropagation()
+    setEditingSess(s.id)
+    setEditingSessName(s.title || '')
+  }
+
+  /// 提交会话重命名。`opts.cancel` = 用户按 Esc 放弃。
+  ///
+  /// 用**服务端回显**的 title 落库并刷新界面：归一化（折叠换行、按字符截断）发生在后端，
+  /// 回显用户输入的那一份会让界面与库里不一致（看起来改成了长标题，刷新后变短）。
+  async function commitRenameSess(s, opts) {
+    setEditingSess(null)
+    if (opts?.cancel) return
+    const title = editingSessName.trim()
+    // 空标题后端一律 400，未改动则无必要发请求 —— 两种情况都静默收起、保留原标题。
+    if (!title || title === (s.title || '').trim()) return
+    const prev = sessions
+    setSessions((list) => list.map((x) => (x.id === s.id ? { ...x, title } : x)))
+    try {
+      const r = await renameSession(s.id, title)
+      const applied = typeof r?.title === 'string' && r.title ? r.title : title
+      setSessions((list) => list.map((x) => (x.id === s.id ? { ...x, title: applied } : x)))
+      // 当前会话的 title 只喂给桌面通知文案，不同步就会通知到旧名字。
+      if (current?.id === s.id) setCurrent((c) => (c && c.id === s.id ? { ...c, title: applied } : c))
+    } catch (e) {
+      setSessions(prev)
       handleErr(e)
     }
   }

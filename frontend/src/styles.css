@@ -148,6 +148,20 @@ body {
 }
 .ws-block .session, .side-section > .session { padding-left: 30px; }
 .s-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 会话重命名：铅笔 + 内联输入框。样式沿用工作区别名那一套，避免同一动作两种观感。
+   编辑态整行不再响应「打开会话」的点击（见 sidebar.jsx：单击会切走草稿与订阅）。 */
+.s-rename {
+  flex: none; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center;
+  color: var(--text-faint); transition: .15s;
+}
+.s-rename:hover { background: var(--panel-3); color: var(--accent); }
+.s-name-input {
+  flex: 1; min-width: 0; margin: -3px 0; padding: 3px 8px; border-radius: 7px;
+  background: var(--panel); border: 1px solid var(--accent); color: var(--text);
+  font: inherit; font-size: 13px; outline: none;
+}
+.s-name-input::placeholder { color: var(--text-faint); }
+.session.editing { background: var(--panel-2); }
 /* 会话行右侧动作：置顶 + 删除，hover 才出现（保持列表清爽） */
 .s-actions { flex: none; display: inline-flex; align-items: center; gap: 2px; opacity: 0; transition: .15s; }
 .session:hover .s-actions { opacity: 1; }

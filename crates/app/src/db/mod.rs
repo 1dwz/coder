@@ -731,15 +731,19 @@ impl Db {
         Ok(())
     }
 
-    /// 重命名会话标题（同时刷新 updated_at）。标题为空串时拒绝，避免把会话标题清空。
+    /// 重命名会话标题。标题为空串时拒绝，避免把会话标题清空。
+    ///
+    /// **故意不刷新 `updated_at`**：侧栏按 `updated_at DESC` 排序，那个字段的意思是
+    /// 「最近有过对话」，而改名只是改元数据。旧实现顺手刷新它，结果是
+    /// 「重命名一条很久以前的会话」会把它整条顶到列表最前 —— 用户没做任何事却重排了列表。
     pub fn rename_session(&self, id: &str, title: &str) -> anyhow::Result<()> {
         let title = title.trim();
         if title.is_empty() {
             anyhow::bail!("标题不能为空");
         }
         self.lock()?.execute(
-            "UPDATE sessions SET title=?2, updated_at=?3 WHERE id=?1",
-            rusqlite::params![id, title, now()],
+            "UPDATE sessions SET title=?2 WHERE id=?1",
+            rusqlite::params![id, title],
         )?;
         Ok(())
     }

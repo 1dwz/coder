@@ -1035,3 +1035,89 @@ async fn 会话最后改动端点按可撤销判据选出已结束的任务() {
     assert_eq!(one["changes"], v["changes"]);
     assert_eq!(one["undoable"], v["undoable"]);
 }
+
+/// 会话手动重命名端点：先判归属再判内容，且回显**归一化后**的值。
+///
+/// 三条判据各挡一种真实错误：
+/// - 会话不存在 → **404**（不得塌成 400「标题不能为空」：客户端要靠 404 剔除本地残留项）；
+/// - DB 故障 → 500，不得伪装成 404（同 `会话查询失败返回500而非404` 的口径）；
+/// - 响应里的 `title` 必须是入库的那一份，前端据此更新侧栏；若回显原始输入，
+///   「换行折叠 + 截断」在服务端发生而界面看不见，用户会以为改成功了。
+#[tokio::test]
+async fn 会话重命名端点判归属并回显归一化标题() {
+    use axum::body::to_bytes;
+    use axum::response::Response;
+
+    async fn call(
+        state: &crate::state::SharedState,
+        sid: &str,
+        title: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp: Response = rename_session(
+            State(state.clone()),
+            AxumPath(sid.to_string()),
+            Json(SessionRenameReq {
+                title: title.into(),
+            }),
+        )
+        .await;
+        let code = resp.status();
+        let body = serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap_or(serde_json::Value::Null);
+        (code, body)
+    }
+
+    let (state, dir) = crate::test_support::state("rename-session");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    // ① 不存在 → 404，且**不**因为标题合法就变成 200
+    let (code, body) = call(&state, "no-such-session", "任意标题").await;
+    assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
+
+    // ② 纯空白 → 400（DB 层的 bail 文案不该以 500 泄漏出去）
+    let (code, _) = call(&state, &sid, "  \n\t  ").await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        db.get_session(&sid).unwrap().unwrap().title,
+        dir.file_name().unwrap().to_string_lossy(),
+        "被拒绝的请求不得改动标题"
+    );
+
+    // ③ 多行 + 首尾空白：入库与回显都是折叠后的单行
+    let (code, body) = call(&state, &sid, "  修复登录\n  bug  \n").await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["title"], "修复登录 bug",
+        "回显必须是归一化后的值: {body}"
+    );
+    assert_eq!(db.get_session(&sid).unwrap().unwrap().title, "修复登录 bug");
+
+    // ④ 超长被截断，且回显与库内一致（不是「收到的那份」）
+    let long = "一".repeat(200);
+    let (code, body) = call(&state, &sid, &long).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["title"].as_str().unwrap().chars().count(), 60);
+    assert_eq!(db.get_session(&sid).unwrap().unwrap().title, body["title"]);
+
+    // ⑤ DB 故障 → 500，不得伪装成 404
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute_batch("DROP TABLE sessions;").unwrap();
+    }
+    let resp: Response = rename_session(
+        State(state.clone()),
+        AxumPath(sid.to_string()),
+        Json(SessionRenameReq {
+            title: "标题".into(),
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DB 故障不得伪装成会话不存在"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

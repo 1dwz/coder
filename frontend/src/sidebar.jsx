@@ -58,7 +58,12 @@ export function WsRow({ cwd, name, pinned, open, editing, editingName, onToggle,
   )
 }
 
-export function SessionRow({ s, current, onOpen, onDelete }) {
+/// 侧栏会话行。支持内联重命名（点铅笔图标进入，Enter/失焦提交、Esc 取消）。
+///
+/// 与 `WsRow` 的**一处有意差异**：这里不绑双击进入编辑。工作区行的单击只是展开/折叠，
+/// 而本行的单击是 `openSession`（换草稿、断订阅、清撤销条）—— 双击改名会顺手把当前视图切走，
+/// 用户只是想改个名。所以只留铅笔一个入口，并让它 `stopPropagation` 不吃掉单击。
+export function SessionRow({ s, current, editing, editingName, onOpen, onDelete, onBeginRename, onEditingName, onCommitRename }) {
   // 运行标记由后端最新任务摘要提供（active_run）：刷新/切换会话后仍准确。
   // 判定口径集中在 `sessionRunning.js`（含「队列待执行也算在跑」的交接窗口处理），
   // 与轮询节奏 `anyRunningRef` 共用同一函数，避免两处口径漂移。
@@ -69,13 +74,35 @@ export function SessionRow({ s, current, onOpen, onDelete }) {
     : undefined
   return (
     <div
-      className={`session ${current?.id === s.id ? 'active' : ''} ${running ? 'running' : ''}`}
-      onClick={() => onOpen(s)}
-      title={s.title ? `${s.title}\n${s.cwd}` : s.cwd}
+      className={`session ${current?.id === s.id ? 'active' : ''} ${running ? 'running' : ''} ${editing ? 'editing' : ''}`}
+      onClick={() => !editing && onOpen(s)}
+      title={editing ? undefined : (s.title ? `${s.title}\n${s.cwd}\n点铅笔图标重命名` : `${s.cwd}\n点铅笔图标重命名`)}
     >
       {running && <span className={`s-run ${phase || ''}`} title={runTitle} />}
-      <span className="s-title">{s.title || '任务'}</span>
+      {editing ? (
+        <input
+          className="s-name-input"
+          autoFocus
+          value={editingName}
+          placeholder="会话标题"
+          onClick={(e) => e.stopPropagation()}
+          onChange={(e) => onEditingName(e.target.value)}
+          onKeyDown={(e) => {
+            e.stopPropagation()
+            if (e.key === 'Enter') onCommitRename()
+            else if (e.key === 'Escape') onCommitRename({ cancel: true })
+          }}
+          onBlur={() => onCommitRename()}
+        />
+      ) : (
+        <span className="s-title">{s.title || '任务'}</span>
+      )}
       <span className="s-actions">
+        {!editing && (
+          <span className="s-rename" title="重命名会话" onClick={(e) => onBeginRename(s, e)}>
+            <IcoEdit size={12} />
+          </span>
+        )}
         <span className="s-del" title="删除会话" onClick={(e) => onDelete(s, e)}>
           <IcoTrash size={13} />
         </span>

@@ -36,6 +36,7 @@ pub fn router() -> Router<SharedState> {
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", delete(delete_session))
         .route("/api/sessions/:id/model", post(set_session_model))
+        .route("/api/sessions/:id/rename", post(rename_session))
         .route("/api/pins", get(list_pins))
         .route("/api/pins/toggle", post(toggle_pin))
         .route("/api/workspaces/names", get(list_workspace_names))
@@ -217,6 +218,38 @@ async fn set_session_model(
     }
     match crate::session_models::set(&state.db, &id, model) {
         Ok(applied) => Json(serde_json::json!({ "ok": true, "model": applied })).into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionRenameReq {
+    /// 新标题。服务端会折叠空白并按字符截断；归一后为空则 400。
+    title: String,
+}
+
+/// 手动重命名会话标题。返回 `{ ok, title }`（`title` 是**归一化后实际入库**的值）。
+///
+/// 与自动标题生成的关系：`title::is_default_title` 用「标题 == 工作目录 basename」判定
+/// 「还没被改过」，所以手动改名后自动生成不会再覆盖它（见 `title.rs` 模块头）。
+/// 反过来，把标题改成恰好等于目录名会被视为「仍是默认值」——这是该判据固有的歧义，
+/// 代价只是可能被重新生成一次，不值得为此加一列标志位。
+async fn rename_session(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<SessionRenameReq>,
+) -> Response {
+    match state.db.get_session(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return session_not_found(),
+        Err(e) => return server_err(e),
+    }
+    let title = crate::title::normalize_manual_title(&req.title);
+    if title.is_empty() {
+        return bad_request("标题不能为空");
+    }
+    match state.db.rename_session(&id, &title) {
+        Ok(()) => Json(serde_json::json!({ "ok": true, "title": title })).into_response(),
         Err(e) => server_err(e),
     }
 }

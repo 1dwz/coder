@@ -22,6 +22,7 @@
 |---|---|
 | 长期运行 / 资源有界 | `7x24-long-running.md` |
 | 任务生命周期 / 队列 / 侧栏标记 | `agent-run-lifecycle.md` |
+| 侧栏置顶 / 工作区别名 / 会话重命名 | `sidebar-pins.md` |
 | 后台任务计时 | `后台任务计时契约.md` |
 | 插件 | `plugins-subsystem.md` |
 | MCP | `mcp-config.md`、`mcp-handshake-and-namespace.md` |

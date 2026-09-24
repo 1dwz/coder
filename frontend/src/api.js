@@ -71,6 +71,10 @@ export const deleteSession = (id) => api(`/api/sessions/${id}`, { method: 'DELET
 // 设置某会话使用的模型（会话级隔离；空 model = 清除该会话指定，回退全局）。返回 { ok, model }
 export const setSessionModel = (sessionId, model) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/model`, { method: 'POST', body: JSON.stringify({ model }) })
+// 手动重命名会话。返回 { ok, title } —— title 是**服务端归一化后实际入库**的值
+// （折叠换行/多余空白、按字符截断），必须用它更新界面，不能回显用户输入的那一份。
+export const renameSession = (sessionId, title) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/rename`, { method: 'POST', body: JSON.stringify({ title }) })
 // 置顶/取消置顶某工作区（按 cwd；侧栏「置顶」分组）；返回 { pinned, pins }
 export const togglePin = (cwd) =>
   api('/api/pins/toggle', { method: 'POST', body: JSON.stringify({ cwd }) })

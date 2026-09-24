@@ -433,6 +433,38 @@ curl -X POST http://127.0.0.1:7610/api/runs/<run_id>/undo
 
 ---
 
+## 2.11 会话与工作区的命名
+
+两套互相独立的显示名，别混为一谈：**工作区别名**按 `cwd` 共享（改一次，该工作区下所有会话都变），
+**会话标题**属于单条会话。
+
+| 端点 | 返回 | 说明 |
+| --- | --- | --- |
+| `GET /api/workspaces/names` | `{ names: [{cwd, name}] }` | 工作区别名列表 |
+| `POST /api/workspaces/rename` | `{ names }` | body `{cwd, name}`；`name` 去空白后为空 = **清除别名**（回落目录名） |
+| `POST /api/sessions/:id/rename` | `{ ok, title }` | body `{title}`。**先判归属再判内容**：会话不存在 404、DB 故障 500、归一后为空 400。`title` 是**归一化后实际入库**的值 |
+
+### 会话标题的三个来源
+
+1. 建会话时 = 工作目录 basename（`paths::cwd_basename`，与判定默认值共用同一实现）。
+2. 首轮用户消息后由 LLM 自动生成一次（`title::generate_for_session`，后台非阻塞、失败只 warn、
+   不写 messages）。闸门是 `is_default_title(标题 == basename)`，**因此手动改过名后不会被覆盖**。
+   固有歧义（有意接受）：把标题改回恰好等于目录名会被视作「仍是默认值」，可能被重新生成一次。
+3. 用户手动重命名：侧栏会话行的铅笔图标 → 内联输入框，Enter/失焦提交、Esc 取消。
+   **不绑双击**：这里的单击是「打开会话」，会换草稿、断订阅、清撤销条，双击改名等于顺手切走视图。
+
+手动标题走 `title::normalize_manual_title`：折叠空白（含换行）为单空格、去首尾、按 **Unicode
+字符**截断到 60。它与清洗模型输出的 `clean_title` 故意不同 —— 剥引号、剥 Markdown 前缀、
+去末尾句号是治模型的习惯性赘余，用户手打的字符是他的原意，不该被改。
+
+### 改名不改变会话顺序
+
+侧栏按 `sessions.updated_at DESC` 排（意思是「最近聊过」）。`rename_session` **只写 `title`**，
+不刷新 `updated_at`：改名是改元数据，不是活动。否则「给一条三个月前的会话补个标题」会把整条
+顶到列表最前 —— 用户什么也没做却看到列表重排。
+
+---
+
 ## 3. 无人值守（Autopilot）
 
 「任务进入 → agent 全自动执行 → 结果输出 → 退出码」的单次执行闭环。任务状态机：`pending → running → done / failed`，`pending/running` 可 `→ cancelled`。
