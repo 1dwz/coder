@@ -42,7 +42,7 @@ Float64Array BigInt64Array BigUint64Array Atomics Intl NaN Infinity undefined ev
 parseInt parseFloat decodeURI decodeURIComponent encodeURI encodeURIComponent structuredClone
 queueMicrotask arguments undefined
 
-window document navigator location history screen console fetch Headers Request Response
+window document navigator location history screen console fetch Headers Request Response Notification
 AbortController AbortSignal URL URLSearchParams Blob File FileReader FormData TextEncoder TextDecoder
 EventSource WebSocket Worker SharedWorker MutationObserver IntersectionObserver ResizeObserver
 requestAnimationFrame cancelAnimationFrame requestIdleCallback cancelIdleCallback setTimeout

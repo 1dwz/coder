@@ -16,7 +16,7 @@ import {
   AUTH_REQUIRED_EVENT, rotateLanToken,
 } from './api.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
-import { isPageHidden, watchVisibility, watchActivation } from './visibility.js'
+import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
 import { OFFLINE_MESSAGE, classifyRunStatus, isTransportError, isViewStale, isRunActive } from './connectivity.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
@@ -34,6 +34,9 @@ import { tokenFromRotateResponse } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
 import { summarizeChanges } from './runChanges.js'
+import {
+  baseTitle, canNotify, notificationBody, permissionText, shouldCountUnseen, titleWithBadge,
+} from './unseen.js'
 import { storageRows, warnCount } from './storageStats.js'
 import { WsRow, SessionRow, ToolsModalBody } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
@@ -99,6 +102,14 @@ export default function App() {
   const [health, setHealth] = useState(null)
   const [healthErr, setHealthErr] = useState('')
   const [healthBusy, setHealthBusy] = useState(false)
+  // 「没被看到」的收尾提醒：在后台标签页 / 失焦窗口里跑完的任务计数，写进标题徽标。
+  const [unseen, setUnseen] = useState(0)
+  // 终态状态由事件里捕获（handleRunEnd 的调用点有 5 处，逐处传参会漏）。
+  const terminalStatusRef = useRef(null)
+  // 桌面通知**默认关**：静默 requestPermission 会被浏览器判为打扰，且等于没经用户同意。
+  const [desktopNotify, setDesktopNotify] = useState(() => localStorage.getItem('coder:notifyDesktop') === '1')
+  const [notifyPerm, setNotifyPerm] = useState(() => (
+    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission))
   // Typed UI Block：实时运行期间的统一渲染投影；历史 messages 仍作为 LLM/兼容事实源。
   const [blocks, setBlocks] = useState([])
   const blockSeqRef = useRef(0)
@@ -377,6 +388,53 @@ export default function App() {
   useEffect(() => {
     if (showSettings && settingsTab === 'storage') refreshHealth()
   }, [showSettings, settingsTab])
+
+  // 标题徽标：baseTitle 先把上一次的徽标剥掉再重新派生，所以别的代码写 document.title
+  // 也不会叠成 "(1) (2) x"；计数归零时**必须**回到原始标题（不留 "(0)"）。
+  useEffect(() => {
+    document.title = titleWithBadge(baseTitle(document.title), unseen)
+  }, [unseen])
+
+  // 回到前台（可见且有焦点）即清零：人已经看到界面了，徽标就该消失。
+  useEffect(() => {
+    const clear = () => { if (isForeground()) setUnseen(0) }
+    document.addEventListener('visibilitychange', clear)
+    window.addEventListener('focus', clear)
+    const stop = watchActivation(clear)
+    return () => {
+      document.removeEventListener('visibilitychange', clear)
+      window.removeEventListener('focus', clear)
+      stop()
+    }
+  }, [])
+
+  /// 打开桌面通知时才申请权限；三种结果都如实回显，不静默重试。
+  /// 关掉时同时清掉 localStorage，避免「显示关着、下次开机又偷偷开着」。
+  async function toggleDesktopNotify(e) {
+    if (!e.target.checked) {
+      setDesktopNotify(false)
+      localStorage.removeItem('coder:notifyDesktop')
+      return
+    }
+    if (typeof Notification === 'undefined') {
+      setNotifyPerm('unsupported')
+      setDesktopNotify(false)
+      return
+    }
+    let perm = Notification.permission
+    if (perm !== 'granted') {
+      try {
+        perm = await Notification.requestPermission()
+      } catch {
+        /* 非安全上下文（http://局域网IP）或被策略拦截：拿不到权限就走「未授权」 */
+      }
+    }
+    setNotifyPerm(perm)
+    const on = perm === 'granted'
+    setDesktopNotify(on)
+    if (on) localStorage.setItem('coder:notifyDesktop', '1')
+    else localStorage.removeItem('coder:notifyDesktop')
+  }
 
   // 侧栏会话列表刷新：运行标记（s-run）与「运行中」分组由后端 active_run 提供权威事实，
   // 但列表不会自己更新 —— 必须由「发送时立即刷 + 后台轮询」两条路径驱动，否则标记滞后。
@@ -1131,6 +1189,7 @@ export default function App() {
       switch (classifyRunStatus(latest.status, streamKnown)) {
         case 'interrupted':
           // 强调：这是**业务状态**（任务真的没做完），不是失联，不自动消失
+          terminalStatusRef.current = latest.status || 'interrupted'
           handleRunEnd(turnNo, turnId, sid, epoch)
           setError(latest.error
             ? `上次任务已中断：${latest.error}`
@@ -1141,6 +1200,7 @@ export default function App() {
           // 打字机中途，且此刻已无从取回 done 的权威全文（finalTextRef 为空）。
           // 先按终态收尾清标记，再从 DB 重载消息，用持久化的完整正文覆盖本地残缺视图。
           // 这就是「F5 后完整」的原因——本地重建等价于一次 F5，但不必让用户手动按。
+          terminalStatusRef.current = latest.status || 'done'
           handleRunEnd(turnNo, turnId, sid, epoch)
           reloadSessionMessages(sid, epoch)
           break
@@ -1427,6 +1487,10 @@ export default function App() {
     // 回合代际守卫（第二道）：若期间又发起了新回合（切到别的会话发送），本回合事件不再触碰视图
     if (turnNoRef.current !== turnNo) return
     // blocks 属于当前会话视图，必须在两道守卫之后应用，否则旧会话 block 事件会污染 blocks 状态
+    if (ev.type === 'done' || ev.type === 'error' || ev.type === 'cancelled') {
+      // 后端把「中断」也发成 type=error，真实状态在 ev.status 里（见 terminalNotice）。
+      terminalStatusRef.current = ev.type === 'done' ? 'done' : (ev.status || ev.type)
+    }
     applyBlockEvent(ev)
     // delta 只进队列；新的工具调用必须等前置文字排空，保持事件与文字顺序。
     // done 不再等待打字机逐字排空：终态已经证明不会再有 delta，handleRunEnd
@@ -1609,6 +1673,23 @@ export default function App() {
       turnRef.current = { assistantId: null }
       // 快照入口要在 activeRunRef 被清空**之前**取走 run id：终态之后才谈得上撤销，
       // 而这里是全流程里唯一同时知道「哪条 run 刚结束」与「视图属于哪个会话」的地方。
+      const endedStatus = terminalStatusRef.current
+      terminalStatusRef.current = null
+      // 判据是 isForeground（没在看）而不是 isPageHidden（会被节流）：
+      // 用户在另一个窗口操作时确实没看到我们，但页面并没有被节流，两件事不能混。
+      if (shouldCountUnseen({ foreground: isForeground(), ended: true })) {
+        setUnseen((n) => n + 1)
+        if (canNotify({ enabled: desktopNotify, permission: notifyPerm })) {
+          try {
+            new Notification('Coder', {
+              body: notificationBody({ status: endedStatus, detail: current?.title }),
+              tag: 'coder-run-end',
+            })
+          } catch {
+            /* 无 ServiceWorker/权限被回收时抛错：标题徽标已经计上了，不再打扰 */
+          }
+        }
+      }
       const endedRunId = activeRunRef.current
       activeRunRef.current = null
       setUndoInfo(null)
@@ -2871,6 +2952,18 @@ export default function App() {
 
                 {/* 局域网访问：绑定 0.0.0.0 供同网段手机/平板访问，保存后立即生效；
                     非本机来源还需出示访问口令（见 settingsCards::LanCard 与后端 auth::gate） */}
+                {/* 桌面通知：默认关，且**只有用户主动打开时**才申请权限。
+                    权限状态如实回显（被浏览器拒绝时界面无法绕过，得去站点设置放行）。 */}
+                <label className="chk">
+                  <input type="checkbox" checked={desktopNotify}
+                    onChange={toggleDesktopNotify} />
+                  <span>
+                    <b>任务在后台完成时发桌面通知</b>
+                    <small>不勾选时只在浏览器标签页标题上显示未看条数（(N) 前缀），不弹系统通知。</small>
+                  </span>
+                </label>
+                <p className="hint">通知权限：{permissionText(notifyPerm)}</p>
+
                 <LanCard
                   settings={settings}
                   onPatch={(p) => setSettings({ ...settings, ...p })}
