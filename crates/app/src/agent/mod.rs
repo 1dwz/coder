@@ -1245,6 +1245,22 @@ async fn execute_tool_round(
             }));
             continue;
         }
+        // 写类工具动手**之前**先镜像原文件——这是「撤销本次任务的改动」唯一的取证时机。
+        // 为什么放在这一层而不是工具内部：① 只有这里同时拿得到 run_id / session_id
+        // （工具签名里没有，也不该有——那是模型可注入的参数面）；② 「哪些工具会改文件」
+        // 的清单必须与上面只读模式的门禁在同一处判定，否则以后新加一个写类工具会
+        // 静默地既不受限、也不被镜像。
+        if canonical == "write_file" || canonical == crate::tools::edit::TOOL_NAME {
+            crate::snapshots::before_write(
+                &state.db,
+                &state.data_dir,
+                sink.run_id(),
+                session_id,
+                std::path::Path::new(cwd),
+                &canonical,
+                &prepared_args[i],
+            );
+        }
         // 内置工具名容错匹配（模型常仿照命名幻觉出 use-skill 等），
         // use_skill 为内置工具（读取技能文档），其余走内置工具集分发
         let started = std::time::Instant::now();

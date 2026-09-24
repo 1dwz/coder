@@ -39,6 +39,7 @@ mod runs;
 mod session_models;
 mod settings;
 mod skills;
+mod snapshots;
 mod state;
 mod subagent;
 mod system_instruction;
@@ -342,6 +343,7 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
         plugins,
         http,
         tool_schema_cache: tool_catalog::ToolSchemaCache::new(),
+        data_dir: data_dir.clone(),
     });
 
     // 无人值守执行器：包装 agent::run_chat（内部开 mpsc 通道丢弃事件）

@@ -577,3 +577,75 @@ pub(super) async fn session_active_run(
     }
 }
 
+
+/// 本任务改过哪些文件（`GET /api/runs/:id/changes`）。
+///
+/// 为什么需要独立端点：`write_file` / `edit_file` 的参数与结果已在事件流与消息里，
+/// 但「这个任务一共动了哪些文件、能不能撤销」要按**任务**聚合才看得懂——
+/// 撤销按钮的可点性、以及「有几处改动撤销不回来」的提示都来自这里。
+///
+/// 返回 `{ run_id, changes: [...], undoable }`。`undoable=false` 表示没有任何可恢复项
+/// （没改过文件，或全都因超限/失败没镜像成）——前端据此不显示按钮，而不是显示一个
+/// 点了什么也不会发生的按钮。
+pub(super) async fn run_changes(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    let changes = match state.db.list_file_snapshots(&run_id) {
+        Ok(c) => c,
+        Err(e) => return server_err(e),
+    };
+    let undoable = changes.iter().any(|c| {
+        matches!(
+            c.kind.as_str(),
+            crate::snapshots::KIND_CREATE | crate::snapshots::KIND_OVERWRITE
+        )
+    });
+    Json(serde_json::json!({ "run_id": run_id, "changes": changes, "undoable": undoable }))
+        .into_response()
+}
+
+/// 撤销本任务的文件改动（`POST /api/runs/:id/undo`）。
+///
+/// 只对**终态**任务开放：任务还在跑时撤销，等于和正在写入的进程抢同一个文件，
+/// 撤完它又写回去，结果不可预测（也与界面上「撤销=回到任务开始前的状态」这句话矛盾）。
+///
+/// 如实声明的范围（响应里逐条给出，不做整体成功/失败的含糊）：
+/// - `restored` 原先存在的文件被恢复；`deleted` 任务新建的文件被删除；
+/// - `untouched` 当初因超限/失败没镜像，撤销对它无效；
+/// - `errored` 恢复动作本身失败（权限、目标被占用等）。
+///
+/// 撤销过的登记随即删除，因此重复点击是幂等的空操作（第二次报告 nothing）。
+pub(super) async fn undo_run(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    let run = match state.db.get_run(&run_id) {
+        Ok(Some(r)) => r,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "任务不存在"),
+        Err(e) => return server_err(e),
+    };
+    if !matches!(
+        run.status.as_str(),
+        "done" | "error" | "cancelled" | "interrupted"
+    ) {
+        return error_response(
+            StatusCode::CONFLICT,
+            format!("任务仍在执行中（{}），请先停止再撤销", run.status),
+        );
+    }
+    let outcomes = crate::snapshots::undo(&state.db, &run_id);
+    let touched = outcomes.iter().any(|o| {
+        !matches!(o, crate::snapshots::UndoOutcome::Untouched { .. })
+    });
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "run_id": run_id,
+            "results": outcomes,
+            // 全 untouched = 什么都没做（该任务的改动当初就没镜像成）
+            "did_something": touched,
+        })),
+    )
+        .into_response()
+}

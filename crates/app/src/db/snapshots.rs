@@ -1,0 +1,162 @@
+//! `file_snapshots` 表的数据访问（`impl Db` 的又一块）。
+//!
+//! 与 [`crate::snapshots`] 的分工：本文件只管**登记**（哪条任务动过哪个文件、镜像在哪），
+//! 真正的字节复制/回滚在 `snapshots.rs`。分开是因为「写库」与「碰用户磁盘」是两类风险，
+//! 前者失败可以让后者的成果作废，反过来不行。
+
+use super::*;
+
+/// 一条文件快照记录（`GET /api/runs/:id/changes` 的返回单元）。
+#[derive(Debug, Clone, Serialize)]
+pub struct FileSnapshot {
+    pub id: i64,
+    pub run_id: String,
+    pub session_id: String,
+    /// 被改动文件的**绝对路径**（与工具实际写入的那条路径同源，见 `snapshots::target_paths`）。
+    pub path: String,
+    /// `overwrite` / `create` / `skipped_large` / `failed`，取值含义见 [`create_schema`] 的建表注释。
+    pub kind: String,
+    /// 镜像文件路径；`create` 与不可镜像的两种取值为 None。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+    /// 原文件字节数（None = 当时就没读到）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<i64>,
+    pub created_at: String,
+}
+
+impl Db {
+    /// 登记一条快照。**同任务同路径只保留最初那份**：
+    /// `UNIQUE(run_id, path) ON CONFLICT IGNORE` 让重复登记变成 no-op，
+    /// 于是撤销回到的是「任务开始前」而不是「上一轮之间」。
+    ///
+    /// 返回 `false` = 已有该路径的记录（未写入），`true` = 新增了。
+    pub fn record_file_snapshot(
+        &self,
+        run_id: &str,
+        session_id: &str,
+        path: &str,
+        kind: &str,
+        backup: Option<&str>,
+        bytes: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        let ts = now();
+        let inserted = self.lock()?.execute(
+            "INSERT OR IGNORE INTO file_snapshots(run_id, session_id, path, kind, backup, bytes, created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            rusqlite::params![run_id, session_id, path, kind, backup, bytes, ts],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// 该任务是否已登记过这个路径。**先问再复制**：同一任务反复改同一个文件时，
+    /// 不先查就会白白复制一份再丢弃（镜像可能几十 MB）。
+    pub fn has_file_snapshot(&self, run_id: &str, path: &str) -> anyhow::Result<bool> {
+        let conn = self.lock()?;
+        Ok(conn.query_row(
+            "SELECT 1 FROM file_snapshots WHERE run_id=?1 AND path=?2 LIMIT 1",
+            rusqlite::params![run_id, path],
+            |_| Ok(()),
+        )
+        .is_ok())
+    }
+
+    /// 某条任务的全部快照，按登记顺序返回（回滚要**逆序**应用，见 `snapshots::undo`）。
+    pub fn list_file_snapshots(&self, run_id: &str) -> anyhow::Result<Vec<FileSnapshot>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, session_id, path, kind, backup, bytes, created_at
+               FROM file_snapshots WHERE run_id=?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([run_id], row_to_snapshot)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// 全局快照总字节数（镜像文件之和，`NULL` 按 0 计）。
+    ///
+    /// 保留策略据此判断是否超预算；只统计**登记过镜像路径**的行，
+    /// `create`/`skipped_large` 本来就不占空间。
+    pub fn snapshot_total_bytes(&self) -> anyhow::Result<i64> {
+        let conn = self.lock()?;
+        Ok(conn.query_row(
+            "SELECT COALESCE(SUM(bytes), 0) FROM file_snapshots WHERE backup IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?)
+    }
+
+    /// 最旧的一批快照（按 `id` 升序，限量 `max`），供超预算时逐条淘汰。
+    pub fn oldest_snapshots(&self, max: i64) -> anyhow::Result<Vec<FileSnapshot>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, session_id, path, kind, backup, bytes, created_at
+               FROM file_snapshots WHERE backup IS NOT NULL ORDER BY id ASC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map([max], row_to_snapshot)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// 删除一条快照登记（镜像文件由调用方负责删——文件系统操作不在这层的职责里）。
+    pub fn delete_file_snapshot(&self, id: i64) -> anyhow::Result<()> {
+        self.lock()?
+            .execute("DELETE FROM file_snapshots WHERE id=?1", [id])?;
+        Ok(())
+    }
+}
+
+/// 会话删除时的级联：在**事务内**删掉这些会话的快照登记，并交出镜像路径。
+///
+/// 为什么拆成「事务内删登记 / 提交后删文件」两步：登记必须与其余会话数据同生同死
+/// （回滚时不能出现「行没了、镜像还在」或反之）；而文件系统操作不该把长事务撑在库锁里
+/// ——删除几百个镜像可能很慢，期间所有读写都会被阻塞。
+///
+/// 交出的路径由 [`crate::snapshots::remove_mirrors`] 在提交后清理。
+pub(super) fn take_snapshot_backups_in_tx(
+    conn: &Connection,
+    session_ids: &[String],
+) -> anyhow::Result<Vec<String>> {
+    if session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = session_ids
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut backups: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT backup FROM file_snapshots WHERE session_id IN ({placeholders})"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(session_ids.iter()), |r| {
+            r.get::<_, Option<String>>(0)
+        })?;
+        for row in rows {
+            if let Some(p) = row? {
+                backups.push(p);
+            }
+        }
+    }
+    conn.execute(
+        &format!("DELETE FROM file_snapshots WHERE session_id IN ({placeholders})"),
+        rusqlite::params_from_iter(session_ids.iter()),
+    )?;
+    Ok(backups)
+}
+
+fn row_to_snapshot(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileSnapshot> {
+    Ok(FileSnapshot {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        session_id: r.get(2)?,
+        path: r.get(3)?,
+        kind: r.get(4)?,
+        backup: r.get(5)?,
+        bytes: r.get(6)?,
+        created_at: r.get(7)?,
+    })
+}

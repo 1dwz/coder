@@ -1596,6 +1596,58 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 端到端护栏：模型真的调用 `write_file` 时，快照必须在**写入之前**被抓到。
+    ///
+    /// 单元测试证不了这件事——镜像的时机在 `execute_tool_round` 里，且只有那一层
+    /// 同时拿得到 run_id / session_id。接线一旦断开（工具改名、换分发路径、挪进并发分支），
+    /// 后果是「撤销」永远报没有改动，而没有任何报错。
+    #[tokio::test]
+    async fn 模型写文件时先镜像再落盘() {
+        let (state, dir) = test_state("snapshot-hook");
+        std::fs::write(dir.join("target.txt"), "任务开始前的内容").unwrap();
+        let stub = stub_llm(vec![
+            sse_tool_call(
+                "write_file",
+                serde_json::json!({"path": "target.txt", "content": "改后"}),
+            ),
+            sse_finish_task(None, "已写入"),
+        ])
+        .await;
+        point_at_stub(&state, &stub);
+        let (sid, run_id) = session_with_run(&state, &dir, "把 target.txt 改成改后");
+
+        spawn_run(state.clone(), run_id.clone(), true).await.unwrap();
+
+        let rows = state.db.list_file_snapshots(&run_id).unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "一次 write_file 必须留下一条快照登记（会话 {sid}）: {rows:?}"
+        );
+        assert_eq!(rows[0].kind, crate::snapshots::KIND_OVERWRITE);
+        assert_eq!(
+            std::fs::read_to_string(rows[0].backup.as_ref().unwrap()).unwrap(),
+            "任务开始前的内容",
+            "镜像必须是**动手之前**的内容——写完之后再去读就只剩新内容了"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("target.txt")).unwrap(),
+            "改后",
+            "任务确实写了新内容（否则撤销无从谈起）"
+        );
+
+        let out = crate::snapshots::undo(&state.db, &run_id);
+        assert_eq!(out.len(), 1, "撤销应逐文件报告结果: {out:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("target.txt")).unwrap(),
+            "任务开始前的内容",
+            "撤销必须真的把文件恢复"
+        );
+
+        stub.server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 默认模式必须**不**受任何影响：写类工具照常下发（防止门禁误伤主路径）。
     #[tokio::test]
     async fn 默认模式仍然下发写类工具() {

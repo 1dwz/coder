@@ -9,6 +9,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 mod admin;
+mod snapshots;
+pub use snapshots::FileSnapshot;
 
 /// 连接包在 Mutex 中（Arc 包装以便多持有者共享，如 RunManager），只做同步小操作，不跨 await 持锁。
 #[derive(Clone)]
@@ -710,7 +712,14 @@ impl Db {
             )?;
         }
         delete_session_rows(&tx, id)?;
+        // 文件快照的登记一并删掉，镜像路径取出来留到提交后删文件
+        // （两步的理由见 `snapshots::take_snapshot_backups_in_tx`）。
+        let mut snap_ids = sub_session_ids.clone();
+        snap_ids.push(id.to_string());
+        let mirrors = snapshots::take_snapshot_backups_in_tx(&tx, &snap_ids)?;
         tx.commit()?;
+        drop(conn);
+        crate::snapshots::remove_mirrors(&mirrors);
         Ok(())
     }
 
@@ -2512,6 +2521,24 @@ fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             images TEXT,
             mode TEXT,
             created_at TEXT NOT NULL
+        );
+        -- 任务级文件快照：写类工具动手**之前**把原文件镜像一份，供「撤销本次任务的改动」用。
+        --
+        -- `UNIQUE(run_id, path)` 是刻意的：同一任务里第二次改同一个文件时，撤销要回到的是
+        -- **任务开始前**的状态，不是上一轮之间。有了唯一约束 + `INSERT OR IGNORE`，
+        -- 「只存最初那份」由数据库保证，而不是靠先查后写的竞态。
+        -- `kind`：overwrite=原文件存在（backup 指向镜像）；create=原本不存在（撤销=删除）；
+        -- skipped_large=文件超过镜像上限（撤销对它无能为力，必须如实列出来而不是静默跳过）。
+        CREATE TABLE IF NOT EXISTS file_snapshots(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            backup TEXT,
+            bytes INTEGER,
+            created_at TEXT NOT NULL,
+            UNIQUE(run_id, path) ON CONFLICT IGNORE
         );",
     )?;
     Ok(())
@@ -2530,7 +2557,9 @@ fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_runs_session ON runs(session_id, created_at);
         CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);
         CREATE INDEX IF NOT EXISTS idx_run_inputs_run ON run_inputs(run_id, consumed, id);
-        CREATE INDEX IF NOT EXISTS idx_run_queue_session ON run_queue(session_id, id);",
+        CREATE INDEX IF NOT EXISTS idx_run_queue_session ON run_queue(session_id, id);
+        -- 快照的删除入口是「按会话/按任务回收」，表会随写类工具调用线性增长，必须有索引。
+        CREATE INDEX IF NOT EXISTS idx_file_snapshots_session ON file_snapshots(session_id, id);",
     )?;
     // 同一会话至多一个活跃 run：部分唯一索引兜底并发提交竞态
     // （应用层 check-then-insert 非原子，两个并发 /api/chat 可双双通过检查）。

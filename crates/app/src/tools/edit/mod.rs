@@ -6,9 +6,30 @@ use common::{ExecuteResponse, ToolDef};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+/// 内置工具名（与 `finish::TOOL_NAME` / `plan::TOOL_NAME` 同一口径）。
+///
+/// 快照等外围逻辑必须引用这个常量而不是再写一遍字面量：改名时编译器会跟着走，
+/// 而散落的 `"edit_file"` 只会在运行时静默失配（那意味着不再镜像，撤销悄悄失效）。
+pub const TOOL_NAME: &str = "edit_file";
+
+/// 本次调用**将要写入**的文件路径清单（原样取自参数，未拼 cwd）。
+///
+/// 复用 [`parse`] 而不是自己猜键名：`edit_file` 支持 `path` / `file` / `file_path` /
+/// `target` 等别名与 `files[]` 批量形式，两份键名清单必然漂移。快照若镜像到别的文件，
+/// 撤销就是把无关文件恢复、把真正被改的文件留着。
+///
+/// `dryRun` 返回空（预览不写盘，无需镜像）；解析失败也返回空（那种情况 `run` 自己会报错，
+/// 什么都没写）。
+pub(crate) fn target_paths(args: &Value) -> Vec<String> {
+    match parse(args) {
+        Ok((files, opt)) if !opt.dry => files.into_iter().map(|f| f.path).collect(),
+        _ => Vec::new(),
+    }
+}
+
 pub fn def() -> ToolDef {
     ToolDef {
-        name: "edit_file".into(),
+        name: TOOL_NAME.into(),
         description: "精确编辑一个或多个文本文件。支持旧式 path/old_string/new_string，以及批量 edits[{oldText,newText,occurrence}] 和 files[]。默认 exact 匹配；options.fuzzy=auto 允许行尾/行末空白/Unicode 标点差异，aggressive 还忽略大小写。批量编辑均对原始内容匹配；默认部分成功仍写入并逐条报告，requireAll=true 时任一失败则全部不写入，dryRun=true 只预览。失败报告包含行号、出现次数、相似文本和修复建议。".into(),
         parameters: json!({
             "type":"object",
