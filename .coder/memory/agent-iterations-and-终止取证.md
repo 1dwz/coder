@@ -37,9 +37,10 @@
 
 - `settings::max_iterations_opt` / `max_iterations_raw` 已删除；`DEFAULT_MAX_ITERATIONS` 也不存在。
 - `agent/mod.rs::run_exec` 的轮次循环**没有任何上限**，也**没有 `break` 退出路径**：
-  所有退出都是 `return`（成功调用 `finish_task` / 取消 / 各条错误路径）。
-  **不得**把「无工具调用 + 有正文」当成模型自行结束——那是旧的静默 done，见
-  `agent-run-lifecycle.md`。
+  所有退出都是 `return`（成功调用 `finish_task` / 取消 / 各条错误路径 / 追问一次后仍以正文收尾）。
+  **不得**把「无工具调用 + 有正文」的**第一轮**当成模型自行结束——那正是旧的静默 done
+  （模型常在只说了句开场白时就停）。判据是「先追问一次（`FINISH_NUDGE_HINT`），
+  第二轮仍只吐正文才按正文交付」，两条 `done` 来源详见 `agent-run-lifecycle.md`。
 - `GET/PUT /api/settings` **不再有** `max_iterations` 字段；`double_option` 反序列化助手已随之删除。
 - 旧库里残留的 `max_iterations` 键会被忽略（无读取入口），不影响运行。
 - 曾经的「达到最大迭代次数（N）」文案与 `iteration_limit_message` 已一同删除。

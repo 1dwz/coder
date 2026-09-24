@@ -83,17 +83,26 @@
 - 旧行为：`run_exec` 把所有「无工具调用」的一轮当最终回答（`return Some(text)`），`finalize_run` 写 `done`。
   模型只发出一句开场白（`tool_calls` 为空）时，任务以 `status=done` 结束，**日志一切正常、界面显示完成**，
   而实际什么都没做。
-- **正确结束条件（现行为）**：只有本轮成功执行了内置工具 `finish_task`（结果 JSON 同时
-  `ok:true` 且 `finished:true`）才允许 `return Some(...)` → `done`。
+- **正确结束条件（现行为）**：本轮成功执行了内置工具 `finish_task`（结果 JSON 同时
+  `ok:true` 且 `finished:true`）→ `return Some(...)` → `done`；
+  或**追问过一次后模型仍以正文收尾** → 同样按 `done`（见下条）。
   - 非空 `summary` 作为终态正文；空 summary 回落到本轮 assistant 正文。
   - `persist_tool_results` 会 `to_string_pretty`，解析必须吃得下带换行的 JSON。
   - `finished:true` 但 `ok:false`（参数校验失败）**不得**收尾。
   - 同轮其它工具 + `finish_task` 混发：本轮工具全部跑完后结束（任一成功 finish 即可）。
-- 无工具 + 有正文：落库正文后追问一次（`FINISH_NUDGE_HINT`），仍不 finish / 不调工具
-  ⇒ `emit error` + 返回 `None`（记为 `error`，不是伪装 `done`）。
+- 无工具 + 有正文：落库正文后追问一次（`FINISH_NUDGE_HINT`）；**第二次仍以正文收尾就按
+  `done` 结束**（终态正文 = 最后一轮的正文），不再记 `error`。
+  - 为什么改（2026-09-25 实测）：只读模式的两条真实任务都给出了完整正确的结论，只因为
+    没调用 `finish_task` 就被记成 `error`「模型连续两轮都没有调用 finish_task，请重试」。
+    那不是失败，而且「请重试」会诱导用户重跑一次已经成功的任务。
+  - 追问这一轮**保留**：它确实能拉回只说了句开场白就停下的模型；拉不回来才按正文交付
+    （与 codex 的 end-of-turn 语义一致）。
+  - 已知遗留（实测但未修，勿当成已解决）：被追问后模型常**逐字复述**上一轮正文，于是
+    `messages` 里出现两条同内容气泡。曾试过「复述不落库」，但那会让实时视图（两条都流给
+    过用户）与刷新后（只剩一条）不一致，反而更难解释 —— 要动它得连带渲染层一起验。
 - 无工具 + 无正文：先追问一次（`EMPTY_ROUND_HINT`），仍空轮则 `emit error` + 返回 `None`。
-- 取消 / panic / 截断两次 / 空轮两次 **仍可**在没有 `finish_task` 的情况下终止——那些是
-  `cancelled` / `error`，不是静默 `done`。
+- 取消 / panic / 截断两次 / 空轮两次 **仍可**在没有 `finish_task` 的情况下终止为 `error`；
+  `done` 的两条来源只有「本轮 finish 成功」与「追问过一次后仍以正文收尾」。
 - **例外**：未配置 LLM 的 mock 路径仍直接 `return Some(reply)`（没有模型可调工具）。
 - `run_exec` 内的标记变量语义各不相同，不要混用：
   - `recovered_once`：溢出/中断后「强制压缩重试」限一次

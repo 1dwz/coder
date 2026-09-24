@@ -1681,10 +1681,15 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 被追问后仍只吐正文 ⇒ 记为 `error` 并说明原因，**不得**伪装成 `done`。
+    /// 被追问后仍只吐正文 ⇒ **按完成收尾**（不记 error）。
+    ///
+    /// 为什么钉这条（2026-09-25 实测）：只读模式的两条真实任务都给出过完整、正确的结论，
+    /// 但没调用 `finish_task`，旧行为把它们记成 `error`「模型连续两轮都没有调用 finish_task，
+    /// 请重试」。那不是失败：答案已经交付，「请重试」只会让人重跑一次已经成功的任务。
+    /// 追问本身要保留（能拉回真正只说了句开场白就停下的模型），拉不回来才按正文交付。
     #[tokio::test]
-    async fn 追问后仍不finish_记为error不伪装done() {
-        let (state, dir) = test_state("finish-e2e-err");
+    async fn 追问后仍以正文收尾_按完成结束不记error() {
+        let (state, dir) = test_state("finish-e2e-text-only-done");
         let stub = stub_llm(vec![sse_text("第一段说明"), sse_text("第二段说明")]).await;
         point_at_stub(&state, &stub);
         let (_, run_id) = session_with_run(&state, &dir, "再查一件事");
@@ -1694,20 +1699,29 @@
         assert_eq!(
             stub.requests().len(),
             2,
-            "追问只发一次，不得与模型互相空转"
+            "追问只发一次，不得与模型互相空转: 请求数 {}",
+            stub.requests().len()
         );
         let after = state.db.get_run(&run_id).unwrap().unwrap();
-        assert_eq!(after.status, "error", "没有 finish_task 不得落 done");
+        assert_eq!(after.status, "done", "以正文交付的任务算完成，不是失败");
+        assert_eq!(after.error, None, "done 不得残留失败原因");
         assert_eq!(
             outcome_event(&state, &run_id)["status"].as_str(),
-            Some("error"),
+            Some("done"),
             "终态摘要与 runs.status 必须一致"
         );
-        let err = after.error.unwrap_or_default();
-        assert!(
-            err.contains("finish_task"),
-            "失败原因必须点名缺少的工具，便于对症: {err}"
-        );
+        // 终态交付的正文必须是**最后一轮**的结论（不是被追问前那句），并且真的落了库
+        // —— 终态 run 的重型事件会被 `finish_run` 清掉，只剩 `messages` 与 outcome 摘要。
+        let last_plain = state
+            .db
+            .list_messages(&after.session_id)
+            .unwrap()
+            .iter()
+            .filter(|m| m.role == "assistant" && m.tool_calls.is_none())
+            .filter_map(|m| m.content.clone())
+            .next_back()
+            .unwrap_or_default();
+        assert_eq!(last_plain, "第二段说明", "以正文收尾时最后一段就是交付物");
 
         stub.server.abort();
         let _ = std::fs::remove_dir_all(&dir);

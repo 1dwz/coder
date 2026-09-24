@@ -976,7 +976,7 @@ async fn run_exec(
         persist_usage(state, usage.as_ref(), assistant_msg.as_ref().ok());
         messages.push(ChatMessage {
             role: "assistant".into(),
-            content: Some(text),
+            content: Some(text.clone()),
             tool_calls: None,
             tool_call_id: None,
             images: Vec::new(),
@@ -998,10 +998,20 @@ async fn run_exec(
             msg_ids.push(None);
             continue;
         }
-        let msg = "模型连续两轮都没有调用 finish_task，也没有继续执行工具，任务无法确认是否完成。\
-                   请重试；若反复出现，请检查模型是否遵守 finish_task 纪律";
-        let _ = sink.emit(&ChatEvent::error(msg));
-        return None;
+        // 追问过一次，模型仍然只吐正文、不调用 `finish_task` —— **按完成收尾**，不再记 error。
+        //
+        // 为什么改（2026-09-25 实测）：只读模式的两条真实任务都栽在旧行为上。模型给出完整、
+        // 正确的结论后被追问，逐字复述同一段正文，于是任务被记成 `error`
+        // 「模型连续两轮都没有调用 finish_task」——而用户已经在流式视图里看到了答案。
+        // 那既不是失败也没法恢复（「请重试」只会让人重跑一次已经成功的任务）。
+        //
+        // 保留追问那一轮的理由：它能拉回真正中途停下的模型（只吐一句开场白就结束）。
+        // 拉不回来的情况按「模型以正文交付」处理——这与 codex 的 end-of-turn 语义一致。
+        tracing::info!(
+            run = %sink.run_id(),
+            "追问后模型仍以正文收尾（未调用 finish_task），按完成结束任务"
+        );
+        return Some(text);
     }
 
     // 循环内所有退出都是 `return`（不设迭代上限、无 `break`），
@@ -1808,8 +1818,13 @@ const EMPTY_ROUND_HINT: &str = "（系统提示：你上一轮既没有调用任
 /// 模型只吐正文、未调用 finish_task 就停下来时的追问。
 ///
 /// 旧行为把「无工具调用 + 有正文」当最终回答，模型常在开场白或中途总结处结束。
-/// 现在必须显式 finish；这条提示只发一次，避免与模型互相空转。
-const FINISH_NUDGE_HINT: &str = "（系统提示：任务尚未结束。只输出正文不会结束会话。还有未完成的查证/编码/测试就继续调用相应工具；确实已经交付完整结果时，调用 finish_task 结束。）";
+/// 现在追问一次把它拉回来继续干活；**整轮只追问一次**，第二次仍以正文收尾就按完成结束。
+///
+/// 文案不得写「只输出正文不会结束会话」——那已不成立（实测：模型会逐字复述同一段正文，
+/// 于是任务被记成 error，而答案其实已经交付完）。按实际行为说：再做就调用工具，
+/// 交付完了就 finish_task，否则这段正文就是最终结果。
+const FINISH_NUDGE_HINT: &str = "（系统提示：你上一轮只输出了正文、没有调用任何工具。还有未完成的查证/编码/测试就继续调用相应工具；\
+确实已经交付完整结果时，调用 finish_task 给出结论摘要。若下一轮仍然只输出正文，任务将以那段正文作为最终结果结束。）";
 
 /// 输出截断（finish_reason=length）时回填给模型的续写提示。
 const TRUNCATION_HINT: &str = "（系统提示：你上一条输出因达到 max_tokens 输出上限被截断，未能完成。请从截断处继续完成任务；如需调用工具请精简参数内容，避免再次截断。完成后调用 finish_task。）";
