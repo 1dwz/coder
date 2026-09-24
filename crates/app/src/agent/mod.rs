@@ -282,6 +282,8 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
         &run.user_content,
         &sink,
         allow_subagents,
+        // 模式随 run 行落库，因此进程重启后由 `recover_runs` 续跑的任务**仍是同一模式**
+        crate::run_mode::RunMode::parse(run.mode.as_deref()),
     )
     .await;
     let out = finalize_run(
@@ -331,14 +333,25 @@ fn promote_queued_run(state: &SharedState, session_id: &str, allow_subagents: bo
     let new_run =
         match state
             .runs
-            .create_with_mode(session_id, &next.content, None, next.images.as_deref())
+            .create_with_mode(
+                session_id,
+                &next.content,
+                // 模式必须随队列一起落地：少了它，只读模式排队的任务出队时会静默变成全能力
+                next.mode.as_deref(),
+                next.images.as_deref(),
+            )
         {
             Ok(r) => r,
             Err(e) => {
                 // 放回队列，避免「用户提交的任务凭空消失」（见函数文档）
                 match state
                     .db
-                    .enqueue_run(session_id, &next.content, next.images.as_deref())
+                    .enqueue_run(
+                    session_id,
+                    &next.content,
+                    next.images.as_deref(),
+                    next.mode.as_deref(),
+                )
                 {
                     Ok(_) => tracing::warn!(
                         session = %session_id,
@@ -427,10 +440,13 @@ async fn finalize_run(
 /// 或反之的静默不一致。
 ///
 /// `vision` 决定电脑控制工具是否入选（与系统提示词段的判据一致）。
+/// `mode` 决定最终集合：只读模式下写类工具被整体剔除（见 [`tool_catalog::apply_run_mode`]），
+/// 与系统提示词里「本次任务是只读模式」那段同一判据。
 pub(crate) async fn build_tool_defs(
     state: &AppState,
     allow_subagents: bool,
     vision: bool,
+    mode: crate::run_mode::RunMode,
 ) -> (Vec<common::ToolDef>, Vec<String>) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skill_names: Vec<String> = crate::skills::list(&skills_dir)
@@ -449,6 +465,7 @@ pub(crate) async fn build_tool_defs(
         crate::subagent::has_runner(),
         vision,
     );
+    crate::tool_catalog::apply_run_mode(&mut defs, mode);
     (defs, skill_names)
 }
 
@@ -459,8 +476,9 @@ async fn collect_available_tool_names(
     state: &AppState,
     allow_subagents: bool,
     vision: bool,
+    mode: crate::run_mode::RunMode,
 ) -> Vec<String> {
-    let (defs, _skills) = build_tool_defs(state, allow_subagents, vision).await;
+    let (defs, _skills) = build_tool_defs(state, allow_subagents, vision, mode).await;
     let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
     names.sort();
@@ -617,6 +635,7 @@ async fn run_exec(
     user_content: &str,
     sink: &RunSink,
     allow_subagents: bool,
+    mode: crate::run_mode::RunMode,
 ) -> Option<String> {
     let session = match state.db.get_session(session_id) {
         Ok(Some(s)) => s,
@@ -660,7 +679,7 @@ async fn run_exec(
         //
         // `vision=false`：未配置模型时无从得知图像能力，与真实下发保持同一保守取值
         // （不列出一套无法使用的电脑控制工具）。
-        let tools = collect_available_tool_names(state, allow_subagents, false).await;
+        let tools = collect_available_tool_names(state, allow_subagents, false, mode).await;
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
             if tools.is_empty() {
@@ -679,7 +698,7 @@ async fn run_exec(
     // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
     cfg.session_id = session_id.to_string();
 
-    let (defs, skill_names) = build_tool_defs(state, allow_subagents, cfg.vision).await;
+    let (defs, skill_names) = build_tool_defs(state, allow_subagents, cfg.vision, mode).await;
     // 工具集合稳定时复用同一份 schema；MCP/插件连接或 manifest 变化时自动生成新快照。
     // Arc 在本 run 内保持不变，避免管理 API 中途变更工具导致同一请求序列不一致。
     let schemas = state.tool_schema_cache.get_or_build(
@@ -701,7 +720,7 @@ async fn run_exec(
         }
     };
     let (system_text, context_text) =
-        build_system_prompt(&cwd, state, allow_subagents, cfg.vision).await;
+        build_system_prompt(&cwd, state, allow_subagents, cfg.vision, mode).await;
     let (mut messages, mut msg_ids) = rebuild_messages_from_history(
         state,
         session_id,
@@ -862,7 +881,7 @@ async fn run_exec(
                 // 原样透传（server 的 zod `.strict()` schema 会拒绝未知键，实测 `_vision` 报错）。
                 // 旧实现「无条件注入 + mcp.rs 事后剥离」是两处对立补丁，现已从结构上消除。
                 if !execute_tool_round(
-                    state, session_id, &cwd, sink, allow_subagents, calls, cfg.vision,
+                    state, session_id, &cwd, sink, allow_subagents, calls, cfg.vision, mode,
                     &mut messages, &mut msg_ids,
                 )
                 .await
@@ -1011,6 +1030,7 @@ async fn execute_tool_round(
     allow_subagents: bool,
     calls: &[crate::llm::ToolCall],
     vision: bool,
+    mode: crate::run_mode::RunMode,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
@@ -1192,6 +1212,29 @@ async fn execute_tool_round(
         }
         let tool_name = call.function.name.clone();
         let args = prepared_args[i].clone();
+        // 只读模式的**第二道保险**：受限工具本就不在下发的 `tools` 数组里，但模型仍可能
+        // 幻觉出同名调用（或它的变形名，如 `write-file`）。这里必须显式拒绝——否则会
+        // 落到下面的正常分发路径去改本机文件 / 执行命令，那正是只读模式要挡掉的东西。
+        // 判定用**解析后的规范名**：两条解析路径（特殊内置工具与 fs/shell 工具集）都要过，
+        // 只归一化其中一条会留下 `mcp-reconnect` 这类绕过口。
+        let canonical = resolve_builtin_tool(&tool_name)
+            .map(str::to_string)
+            .unwrap_or_else(|| normalize_fs_tool_name(&tool_name));
+        if mode.blocked(&canonical) {
+            tracing::info!(
+                run = %sink.run_id(),
+                tool = %tool_name,
+                "只读模式拒绝执行写类工具"
+            );
+            results[i] = Some(serde_json::json!({
+                "ok": false,
+                "error": format!(
+                    "本次任务是只读模式（plan），不允许调用 {canonical}（会改变本机状态）。\
+                     请改用读类工具完成查证；需要落地改动，由用户以默认模式重新提交该任务"
+                ),
+            }));
+            continue;
+        }
         // 内置工具名容错匹配（模型常仿照命名幻觉出 use-skill 等），
         // use_skill 为内置工具（读取技能文档），其余走内置工具集分发
         let started = std::time::Instant::now();
@@ -2125,11 +2168,14 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 /// `allow_subagents` 为 true 且子代理 runner 已注册时，追加「子代理协作」段到**上下文**。
 /// `vision` 为 true（当前模型支持图片输入）时，追加「电脑控制」段到**上下文**——
 /// 与工具下发同一判据，避免出现「提示词讲了怎么用、工具列表里却没有」的矛盾。
+/// `mode` 为只读时追加「运行模式」段（判据与 `tool_catalog::apply_run_mode` 同源），
+/// 否则**一个字都不加**：默认模式描述一个不存在的限制只会让模型分神。
 pub async fn build_system_prompt(
     cwd: &str,
     state: &AppState,
     allow_subagents: bool,
     vision: bool,
+    mode: crate::run_mode::RunMode,
 ) -> (String, String) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skills = crate::skills::list(&skills_dir); // 默认身份：项目级 `.coder/system.md` 优先，全局 `<数据目录>/system.md` 兜底；
@@ -2293,6 +2339,13 @@ pub async fn build_system_prompt(
             COMPUTER_CONTROL_SECTION,
             Priority::Normal,
         );
+    }
+
+    // 运行模式段（**仅只读模式**）：与「工具是否下发」同一判据（`mode`）。
+    // 默认模式整段缺席 → 绝大多数任务的 system/context 逐字节不变（不吃前缀缓存）。
+    // 放在工具段之后：模型先看到自己有什么工具，再看到「本次任务不许用其中哪些」。
+    if let Some(notice) = mode.notice() {
+        builder.push_context_section_priority("运行模式", notice, Priority::High);
     }
 
     (builder.build_system(), builder.build_context())

@@ -465,6 +465,13 @@ body {
   padding: 7px 0 2px;
   color: var(--text-faint); font-size: 12.5px; user-select: none;
 }
+/* 只读回合的常驻提示条：整段任务期间都在（文字流出后仍需确认「这条不会改文件」）。
+   与输入框开关无关 —— 文案出自后端 run.mode，恢复/重连后依然正确。 */
+.plan-flag {
+  max-width: 900px; margin: 0 auto 6px; padding: 5px 10px;
+  border: 1px solid var(--accent); border-radius: 9px; background: var(--panel-2);
+  color: var(--accent); font-size: 12px; text-align: center;
+}
 .work-dots { display: inline-flex; align-items: center; gap: 3px; }
 .work-dots i {
   width: 4px; height: 4px; border-radius: 50%; background: var(--accent); opacity: .25;
@@ -666,6 +673,21 @@ body {
 .picker-btn.open { color: var(--text); border-color: var(--accent); background: var(--panel-3); }
 /* 模型切换器：中性命；模式切换器：强调色，并区分「是否已选具体模式」 */
 .picker-btn.model .pk-ico { color: var(--accent); }
+/* 只读（plan）模式开关：与模型切换器同款的胶囊按钮，开启时用强调色实心描边。
+   视觉上必须和「一次性的提示文字」区分开——它决定后端是否下发写类工具，是权限开关。 */
+.mode-chip {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  padding: 5px 11px; border-radius: 20px; cursor: pointer; font-size: 12px;
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--text-dim);
+  font-family: inherit; transition: .15s;
+}
+.mode-chip:hover { color: var(--text); border-color: var(--accent); }
+.mode-chip .mc-ico { font-size: 11px; opacity: .75; }
+.mode-chip.on {
+  color: #fff; background: var(--accent); border-color: var(--accent);
+}
+.mode-chip.on .mc-ico { opacity: 1; }
+.mode-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .picker-pop {
   position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 40;
@@ -771,6 +793,12 @@ button.pk-foot:hover { color: var(--accent); }
 .qb-idx {
   flex: none; width: 16px; height: 16px; border-radius: 50%; background: var(--border);
   color: var(--text-faint); font-size: 10px; display: grid; place-items: center;
+}
+/* 排队任务的只读标记：队列条目**自己**带 mode（出队时原样落成 run），
+   所以这里显示的是「它将来会怎么跑」，与输入框开关无关。 */
+.qb-mode {
+  flex: none; font-size: 10px; line-height: 1; padding: 2px 5px; border-radius: 6px;
+  color: var(--accent); border: 1px solid var(--accent); white-space: nowrap;
 }
 .qb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qb-del {

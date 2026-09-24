@@ -256,7 +256,9 @@ pub struct Run {
     pub id: String,
     pub session_id: String,
     pub user_content: String,
-    /// 预留字段（历史模式扮演）：当前恒为 None，保留列与字段以兼容旧库读取。
+    /// 运行模式（[`crate::run_mode::RunMode`] 的 DB 表示）：`None` = 默认全能力，
+    /// `Some("plan")` = 只读。由 `/api/chat` 一次性写入，恢复与子代理派发都从这里读回。
+    /// `alias = "role"` 是早期接口字面量，保留以免旧客户端 JSON 解析失败。
     #[serde(
         rename = "mode",
         alias = "role",
@@ -369,6 +371,12 @@ pub struct QueuedRun {
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub images: Option<String>,
+    /// 运行模式（`runs.mode` 的同义列）。`None` = 默认全能力。
+    ///
+    /// 为什么队列必须带着它：出队时用 `create_with_mode(.., next.mode, ..)` 落成 run，
+    /// 少了这一列就等于「只读模式排队的任务，真正跑起来变成全能力」——静默扩大权限。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub created_at: String,
 }
 
@@ -1439,6 +1447,7 @@ impl Db {
         session_id: &str,
         content: &str,
         images: Option<&str>,
+        mode: Option<&str>,
     ) -> anyhow::Result<QueuedRun> {
         let ts = now();
         let conn = self.lock()?;
@@ -1455,14 +1464,15 @@ impl Db {
             .into());
         }
         conn.execute(
-            "INSERT INTO run_queue(session_id, content, images, created_at) VALUES(?1,?2,?3,?4)",
-            rusqlite::params![session_id, content, images, ts],
+            "INSERT INTO run_queue(session_id, content, images, mode, created_at) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![session_id, content, images, mode, ts],
         )?;
         Ok(QueuedRun {
             id: conn.last_insert_rowid(),
             session_id: session_id.into(),
             content: content.into(),
             images: images.map(String::from),
+            mode: mode.map(String::from),
             created_at: ts,
         })
     }
@@ -1473,7 +1483,7 @@ impl Db {
         let tx = conn.transaction()?;
         let row: Option<QueuedRun> = tx
             .query_row(
-                "SELECT id, session_id, content, images, created_at FROM run_queue
+                "SELECT id, session_id, content, images, mode, created_at FROM run_queue
                  WHERE session_id=?1 ORDER BY id LIMIT 1",
                 [session_id],
                 |r| {
@@ -1482,7 +1492,10 @@ impl Db {
                         session_id: r.get(1)?,
                         content: r.get(2)?,
                         images: r.get(3)?,
-                        created_at: r.get(4)?,
+
+                        mode: r.get(4)?,
+
+                        created_at: r.get(5)?,
                     })
                 },
             )
@@ -1498,7 +1511,7 @@ impl Db {
     pub fn get_queued_run(&self, id: i64) -> anyhow::Result<Option<QueuedRun>> {
         self.lock().and_then(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, session_id, content, images, created_at FROM run_queue WHERE id=?1",
+                "SELECT id, session_id, content, images, mode, created_at FROM run_queue WHERE id=?1",
             )?;
             let mut rows = stmt.query_map([id], |r| {
                 Ok(QueuedRun {
@@ -1506,7 +1519,10 @@ impl Db {
                     session_id: r.get(1)?,
                     content: r.get(2)?,
                     images: r.get(3)?,
-                    created_at: r.get(4)?,
+
+                    mode: r.get(4)?,
+
+                    created_at: r.get(5)?,
                 })
             })?;
             Ok(rows.next().transpose()?)
@@ -1525,7 +1541,7 @@ impl Db {
     pub fn list_queued_runs(&self, session_id: &str) -> anyhow::Result<Vec<QueuedRun>> {
         self.lock().and_then(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, session_id, content, images, created_at FROM run_queue
+                "SELECT id, session_id, content, images, mode, created_at FROM run_queue
                  WHERE session_id=?1 ORDER BY id",
             )?;
             let it = stmt.query_map([session_id], |r| {
@@ -1534,7 +1550,10 @@ impl Db {
                     session_id: r.get(1)?,
                     content: r.get(2)?,
                     images: r.get(3)?,
-                    created_at: r.get(4)?,
+
+                    mode: r.get(4)?,
+
+                    created_at: r.get(5)?,
                 })
             })?;
             Ok(it.collect::<Result<_, _>>()?)
@@ -2374,6 +2393,7 @@ fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             session_id TEXT NOT NULL,
             content TEXT NOT NULL,
             images TEXT,
+            mode TEXT,
             created_at TEXT NOT NULL
         );",
     )?;
@@ -2451,6 +2471,12 @@ fn migrate_legacy_schema(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch("ALTER TABLE runs DROP COLUMN role;")?;
         tracing::info!("数据库迁移：已删除废弃列 runs.role（其值已回填到 runs.mode）");
     }
+
+    // — run_queue：补 `mode` 列（排队的任务也要带上运行模式）—
+    // 队列行出队时会落成 runs 行；若队列不带 mode，用户以只读模式排队的任务会在真正
+    // 执行时被静默升级成全能力（`create_with_mode(.., None, ..)`）。
+    // 老库的残留行 mode 为 NULL → 按默认模式，与历史行为一致。
+    add_column_if_missing(conn, "run_queue", "mode TEXT")?;
 
     // — 删除与 idx_messages_visible 前缀重复的冗余索引 —
     if index_exists(conn, "idx_messages_session")? {

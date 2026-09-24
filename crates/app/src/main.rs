@@ -34,6 +34,7 @@ mod pins;
 mod plugins;
 mod routes;
 mod rules;
+mod run_mode;
 mod runs;
 mod session_models;
 mod settings;
@@ -688,9 +689,11 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
 /// `idx_runs_one_active` 锁死该子会话（子会话是真实会话，用户可打开并要求重跑）。
 /// 这里捕获 panic 后补一次终态收尾（error + 释放活跃 entry），让子会话可再次使用。
 fn make_subagent_runner() -> subagent::SubagentRunner {
-    Arc::new(|state, session_id, task, _mode| {
+    Arc::new(|state, session_id, task, mode| {
         Box::pin(async move {
-            let run = match state.runs.create_with_mode(&session_id, &task, None, None) {
+            // mode 由 `subagent::run_single` 从**父任务**继承而来（只读模式不得经派发绕过）。
+            // 落进子 run 行后，子代理自己的 `run_exec` 会按它裁剪工具集合。
+            let run = match state.runs.create_with_mode(&session_id, &task, mode.as_deref(), None) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!("子代理创建任务失败（同会话可能已有任务在运行）: {e:#}");

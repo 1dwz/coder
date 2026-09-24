@@ -31,7 +31,7 @@
             .create_run_if_idle(&sid, "占位任务", None, None)
             .unwrap();
         let img = r#"[{"mime":"image/png","data":"AA=="}]"#;
-        state.db.enqueue_run(&sid, "排队任务", Some(img)).unwrap();
+        state.db.enqueue_run(&sid, "排队任务", Some(img), None).unwrap();
 
         promote_queued_run(&state, &sid, true);
 
@@ -879,7 +879,7 @@
         // 无 .coder/memory → 不注入；system 段永不含该段
         // （`Db::open` 会在 cwd 下建 data.db，故根目录清单此时已列出 3 个 DB 文件——
         //   失败断言只打印上下文摘要，不打印完整 ctx，免得刷屏。）
-        let (sys0, ctx0) = build_system_prompt(&cwd, &state, true, false).await;
+        let (sys0, ctx0) = build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
         assert!(!ctx0.contains("## 工作区记忆"), "无记忆目录不应注入 {ctx0}");
         assert!(!sys0.contains("## 工作区记忆"), "system 段永不含工作区记忆");
         assert!(
@@ -892,7 +892,7 @@
         std::fs::write(dir.join(".coder/memory/facts.md"), "x").unwrap();
         std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
         std::fs::write(dir.join(".coder/memory/ignore.json"), "{}").unwrap();
-        let (sys1, ctx1) = build_system_prompt(&cwd, &state, true, false).await;
+        let (sys1, ctx1) = build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
         assert!(ctx1.contains("## 工作区记忆"), "有记忆文件应注入: {ctx1}");
         assert!(ctx1.contains("facts.md"), "清单应含 facts.md");
         assert!(ctx1.contains("note.txt"), "清单应含 note.txt");
@@ -904,7 +904,7 @@
 
         // 根目录放一个普通文件 → 新增「工作区文件」段（一层条目：文件 + 目录）
         std::fs::write(dir.join("README.md"), "# 临时工作区").unwrap();
-        let (sys2, ctx2) = build_system_prompt(&cwd, &state, true, false).await;
+        let (sys2, ctx2) = build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
         assert!(ctx2.contains("## 工作区文件"), "有根条目应注入: {ctx2}");
         assert!(ctx2.contains("- README.md"), "清单应含 README.md: {ctx2}");
         assert!(ctx2.contains("- .coder/"), "目录应带尾随 / 列出: {ctx2}");
@@ -928,7 +928,7 @@
         let cwd = dir.to_string_lossy().to_string();
 
         // 无 append 文件 → 无「自定义指令」段
-        let (base, _) = build_system_prompt(&cwd, &state, true, false).await;
+        let (base, _) = build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
         assert!(
             !base.contains("## 自定义指令"),
             "无 append 不应有该段: {base}"
@@ -937,7 +937,7 @@
         // 建 append 文件 → 注入
         std::fs::create_dir_all(dir.join(".coder")).unwrap();
         std::fs::write(dir.join(".coder/system_append.md"), "本项目一律使用 pnpm。").unwrap();
-        let (sys, _) = build_system_prompt(&cwd, &state, true, false).await;
+        let (sys, _) = build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
         assert!(sys.contains("## 自定义指令"), "有 append 应有该段: {sys}");
         assert!(sys.contains("本项目一律使用 pnpm。"), "append 正文应注入");
         // 追加段紧跟「身份与目标」之后、且在「运行环境」之前
@@ -964,7 +964,7 @@
         let (state, dir) = crate::test_support::state("agent-computer-section");
         let cwd = dir.to_string_lossy().to_string();
 
-        let (_, ctx_vision) = build_system_prompt(&cwd, &state, true, true).await;
+        let (_, ctx_vision) = build_system_prompt(&cwd, &state, true, true, crate::run_mode::RunMode::Default).await;
         assert!(
             ctx_vision.contains("## 电脑控制"),
             "图像模型应注入电脑控制段"
@@ -995,7 +995,7 @@
         );
 
         // 非图像模型：整段缺席（连启用条件也不该出现）
-        let (_, ctx_novision) = build_system_prompt(&cwd, &state, true, false).await;
+        let (_, ctx_novision) = build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
         assert!(
             !ctx_novision.contains("## 电脑控制"),
             "非图像模型不得注入电脑控制段: {ctx_novision}"
@@ -1464,6 +1464,149 @@
         state.db.rename_session(&session.id, "e2e 会话").unwrap();
         let run = state.db.create_run(&session.id, task, None, None).unwrap();
         (session.id, run.id)
+    }
+
+    /// 同 [`session_with_run`]，但指定运行模式（`Some("plan")` = 只读）。
+    fn session_with_run_mode(
+        state: &SharedState,
+        dir: &std::path::Path,
+        task: &str,
+        mode: Option<&str>,
+    ) -> (String, String) {
+        let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
+        state.db.rename_session(&session.id, "e2e 会话").unwrap();
+        let run = state
+            .db
+            .create_run(&session.id, task, mode, None)
+            .unwrap();
+        (session.id, run.id)
+    }
+
+    /// 一条「调用指定工具」的应答（用于构造只读模式下不该被执行的调用）。
+    fn sse_tool_call(name: &str, args: serde_json::Value) -> String {
+        sse_body(&[serde_json::json!({
+            "choices": [{
+                "delta": {"tool_calls": [{
+                    "index": 0,
+                    "id": "call_x",
+                    "type": "function",
+                    "function": {"name": name, "arguments": args.to_string()}
+                }]},
+                "finish_reason": "tool_calls"
+            }]
+        })])
+    }
+
+    /// 某次请求里下发给模型的工具名清单。
+    fn tool_names_of(req: &serde_json::Value) -> Vec<String> {
+        req.get("tools")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| {
+                        t.get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|n| n.as_str())
+                            .map(String::from)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 只读模式：写类工具**既不下发也不可执行**，且模型被告知的边界与真实集合一致。
+    ///
+    /// 两条保证都必须钉住，各测一条都会漏掉另一半：
+    /// - 只测「不下发」→ 模型幻觉出同名调用时是否被挡无人验证（那才是真正的执行路径）；
+    /// - 只测「执行期拒绝」→ 工具照样出现在请求里，模型会去试并白烧轮次。
+    #[tokio::test]
+    async fn 只读模式不下发也不可执行写类工具() {
+        let (state, dir) = test_state("plan-mode-e2e");
+        let stub = stub_llm(vec![
+            sse_tool_call(
+                "write_file",
+                serde_json::json!({"path": "pwned.txt", "content": "越权写入"}),
+            ),
+            sse_finish_task(None, "已查清，未做任何改动"),
+        ])
+        .await;
+        point_at_stub(&state, &stub);
+        let (sid, run_id) = session_with_run_mode(&state, &dir, "先看看这个仓库", Some("plan"));
+
+        spawn_run(state.clone(), run_id.clone(), true).await.unwrap();
+
+        // ① 下发集合：读类在、写类不在
+        let req0 = stub.requests()[0].clone();
+        let names = tool_names_of(&req0);
+        assert!(
+            names.contains(&"read_file".to_string()) && names.contains(&"list_dir".to_string()),
+            "只读模式必须保留读类工具: {names:?}"
+        );
+        for banned in ["write_file", "edit_file", "run_command", "run_background"] {
+            assert!(
+                !names.iter().any(|n| n == banned),
+                "只读模式不得下发 {banned}（模型视野里没有它才不会去试）: {names:?}"
+            );
+        }
+        // ② 提示词如实声明模式（context 段随首条 user 消息下发）
+        assert!(
+            stub.contents_of(0, "user").contains("只读模式"),
+            "只读模式必须在上下文里声明，否则模型不知道限制存在"
+        );
+        // ③ 模型幻觉出的 write_file 调用被拒绝，且**没有真的落盘**
+        assert!(
+            !dir.join("pwned.txt").exists(),
+            "被拒绝的调用绝不能落盘： {:?}",
+            dir.join("pwned.txt")
+        );
+        let msgs = state.db.list_messages(&sid).unwrap();
+        let rejected = msgs
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("write_file"))
+            .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
+        let body = rejected.tool_result.clone().unwrap_or_default();
+        assert!(
+            body.contains("只读模式") && body.contains("默认模式"),
+            "拒绝原因必须可读且给出下一步: {body}"
+        );
+        // ④ 任务照常以 finish_task 收尾（拒绝工具不等于任务失败）
+        assert_eq!(
+            state.db.get_run(&run_id).unwrap().unwrap().status,
+            "done"
+        );
+
+        stub.server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 默认模式必须**不**受任何影响：写类工具照常下发（防止门禁误伤主路径）。
+    #[tokio::test]
+    async fn 默认模式仍然下发写类工具() {
+        let (state, dir) = test_state("plan-mode-default");
+        let stub = stub_llm(vec![sse_finish_task(None, "完成")]).await;
+        point_at_stub(&state, &stub);
+        let (_, run_id) = session_with_run(&state, &dir, "改个文件");
+
+        spawn_run(state.clone(), run_id.clone(), true).await.unwrap();
+
+        let names = tool_names_of(&stub.requests()[0]);
+        for must in ["write_file", "edit_file", "run_command"] {
+            assert!(
+                names.iter().any(|n| n == must),
+                "默认模式必须能用到 {must}（只读门禁不得泄漏到默认路径）: {names:?}"
+            );
+        }
+        assert!(
+            !stub.contents_of(0, "user").contains("只读模式"),
+            "默认模式不得向模型描述一个不存在的限制"
+        );
+        assert_eq!(
+            state.db.get_run(&run_id).unwrap().unwrap().status,
+            "done"
+        );
+
+        stub.server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 取终态 `outcome` 摘要事件（`finish_run` 清掉重型事件后唯一留存的那条）。

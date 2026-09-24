@@ -456,6 +456,10 @@ struct ChatReq {
     /// 每项 `{ mime, data }`，data 为 base64（不含 data URL 前缀）。
     #[serde(default)]
     images: Vec<crate::llm::ImagePart>,
+    /// 可选：运行模式。省略 = 默认全能力；`plan` = 只读（写类工具不下发也不执行）。
+    /// 非法值被拒绝而不是降级，见 `RunMode::parse_requested`。
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 /// 单条用户消息的**正文上限**（字节）。
@@ -526,10 +530,16 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
         Ok(None) => return session_not_found(),
         Err(e) => return server_err(e),
     }
+    let mode = match crate::run_mode::RunMode::parse_requested(req.mode.as_deref()) {
+        Ok(m) => m,
+        // 非法 mode 是**调用方的输入错误** → 400；绝不能静默按默认模式跑：
+        // 客户端以为要的是只读，实际却拿到一个能改文件的任务。
+        Err(e) => return bad_request(e),
+    };
     let run = match state.runs.create_with_mode(
         &req.session_id,
         &req.content,
-        None,
+        mode.as_db(),
         images_json.as_deref(),
     ) {
         Ok(r) => r,

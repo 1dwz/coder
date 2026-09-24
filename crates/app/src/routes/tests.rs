@@ -353,7 +353,116 @@
         assert_eq!(parent, None, "相对路径不应给出空串父路径");
     }
 
-    /// 回归护栏：`/api/chat` 必须有正文与图片上限——正文/图片直接落库并进入每轮 LLM 请求，
+    /// 回归护栏：非法 `mode` 必须 **400 拒绝**，而不是静默按默认模式受理。
+    ///
+    /// 为什么这条值得单列：`RunMode::parse`（读库用）刻意宽松——未知值按默认，免得老库
+    /// 残留让任务半残。若请求路径复用同一宽松口径，客户端写错 `"readonly"` / `"Plan"`
+    /// 时会拿到一个**能改文件**的任务，而它以为要的是只读。降级方向必须是拒绝而不是放行。
+    #[tokio::test]
+    async fn 非法运行模式被拒而不是降级() {
+        use axum::body::to_bytes;
+        let (state, dir) = crate::test_support::state("chat-mode");
+        let db = state.db.clone();
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+        for bad in ["PLAN", "Plan", "readonly", "read-only", "任意值"] {
+            let resp = chat(
+                State(state.clone()),
+                Json(ChatReq {
+                    session_id: sid.clone(),
+                    content: "查一下".into(),
+                    images: Vec::new(),
+                    mode: Some(bad.into()),
+                }),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "非法 mode={bad:?} 应 400，实际 {:?}",
+                resp.status()
+            );
+            let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert!(
+                v["error"].as_str().unwrap().contains("mode"),
+                "错误文案必须点明是 mode 的问题: {v}"
+            );
+        }
+        assert!(
+            db.list_runs(Some(&sid), &[], true, 100)
+                .unwrap()
+                .is_empty(),
+            "被拒的请求一条 run 都不该创建"
+        );
+
+        // 合法值照常受理，且模式真的随 run 返回（重启恢复据库里这列续跑同一模式）
+        let resp = chat(
+            State(state.clone()),
+            Json(ChatReq {
+                session_id: sid.clone(),
+                content: "只读查一下".into(),
+                images: Vec::new(),
+                mode: Some("plan".into()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["mode"], "plan", "模式必须随 run 落库并回显: {v}");
+        let stored = db.get_run(v["id"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(stored.mode.as_deref(), Some("plan"));
+
+        // 省略 mode = 默认全能力，存 NULL（不写没有信息量的 "default"）。
+        // 用**另一个会话**：上一请求的 run 还在活跃位，同会话再提交会撞 409。
+        let sid2 = db.create_session(&dir.to_string_lossy()).unwrap().id;
+        let resp2 = chat(
+            State(state),
+            Json(ChatReq {
+                session_id: sid2,
+                content: "正常干活".into(),
+                images: Vec::new(),
+                mode: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::ACCEPTED);
+        let b2 = to_bytes(resp2.into_body(), usize::MAX).await.unwrap();
+        let v2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert!(
+            v2.get("mode").is_none(),
+            "默认模式不得往响应/库里写字面量: {v2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归护栏：只读模式必须**穿过队列**活下来。
+    ///
+    /// 反例（很容易写成）：出队时 `create_with_mode(.., None, ..)` —— 用户以 `plan`
+    /// 排队的任务会在真正执行时静默升级为全能力，那是**扩大权限**且界面上看不出区别。
+    #[test]
+    fn 排队任务保留运行模式() {
+        let (db, dir) = crate::test_support::db("queue-mode");
+        let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+        db.enqueue_run(&sid, "只读排查", None, Some("plan"))
+            .unwrap();
+        db.enqueue_run(&sid, "正常任务", None, None).unwrap();
+
+        let q = db.list_queued_runs(&sid).unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].mode.as_deref(), Some("plan"), "入队模式必须可读回");
+        assert_eq!(q[1].mode, None);
+
+        let head = db.dequeue_run(&sid).unwrap().expect("队首");
+        assert_eq!(head.mode.as_deref(), Some("plan"), "出队不得丢模式");
+        let run = db
+            .create_run_if_idle(&sid, &head.content, head.mode.as_deref(), head.images.as_deref())
+            .unwrap();
+        assert_eq!(run.mode.as_deref(), Some("plan"), "落成 run 后仍是只读模式");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     /// 无上限时一次请求即可撑大 DB 与上下文（局域网下同网段设备皆可发）；上限内正常受理。
     #[tokio::test]
     async fn 消息正文与图片有上限() {
@@ -369,6 +478,7 @@
                 session_id: sid.clone(),
                 content: "x".repeat(MAX_CHAT_CONTENT_BYTES + 1),
                 images: Vec::new(),
+                mode: None,
             }),
         )
         .await;
@@ -390,6 +500,7 @@
                     mime: "image/png".into(),
                     data: "A".repeat(MAX_CHAT_IMAGE_BYTES + 1),
                 }],
+                mode: None,
             }),
         )
         .await;
@@ -408,6 +519,7 @@
                 session_id: sid,
                 content: "正常消息".into(),
                 images: Vec::new(),
+                mode: None,
             }),
         )
         .await;
@@ -568,6 +680,7 @@
             Json(QueueReq {
                 content: "任务B".into(),
                 images: Vec::new(),
+                mode: None,
             }),
         )
         .await;
@@ -579,7 +692,7 @@
         );
 
         // ⑤ 撤销排队任务
-        let q = db.enqueue_run(&sid, "任务C", None).unwrap();
+        let q = db.enqueue_run(&sid, "任务C", None, None).unwrap();
         let resp5 = runs::remove_queue(State(state.clone()), AxumPath((sid.clone(), q.id))).await;
         assert_eq!(resp5.status(), StatusCode::NO_CONTENT);
         assert!(db.list_queued_runs(&sid).unwrap().is_empty());
@@ -638,6 +751,7 @@
                 session_id: "nope".into(),
                 content: "hi".into(),
                 images: Vec::new(),
+                mode: None,
             }),
         )
         .await;

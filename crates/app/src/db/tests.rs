@@ -17,7 +17,7 @@ use super::*;
 
         // 上限内：每条都应成功（假阳性护栏 —— 别把正常排队也拒了）
         for i in 0..Db::MAX_QUEUE_PER_SESSION {
-            db.enqueue_run(&s.id, &format!("任务{i}"), None)
+            db.enqueue_run(&s.id, &format!("任务{i}"), None, None)
                 .unwrap_or_else(|e| panic!("上限内的第 {i} 条不应被拒: {e}"));
         }
         assert_eq!(
@@ -27,7 +27,7 @@ use super::*;
 
         // 超上限：必须返回 QueueFull（而非静默丢弃或 500）
         let err = db
-            .enqueue_run(&s.id, "溢出", None)
+            .enqueue_run(&s.id, "溢出", None, None)
             .expect_err("超出上限必须被拒绝");
         assert!(
             err.is::<QueueFull>(),
@@ -41,7 +41,7 @@ use super::*;
 
         // 另一个会话有自己的独立额度（上限是**按会话**而非全局）
         let s2 = db.create_session(r"D:\tmp\queue-cap2").unwrap();
-        db.enqueue_run(&s2.id, "别的会话", None)
+        db.enqueue_run(&s2.id, "别的会话", None, None)
             .expect("另一会话不应受本会话上限影响");
 
         let _ = std::fs::remove_dir_all(&dir);

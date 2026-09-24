@@ -132,10 +132,23 @@ export const pluginDelete = (name) =>
  * - GET  /api/runs/:id/events 为唯一事件订阅口（SSE，先重放 DB 后实时）
  * - F5 刷新 / 切换会话 / 断网均不影响后台任务；回来重新订阅即恢复
  */
-export const startChat = (sessionId, content, images) =>
+/**
+ * 提交任务。
+ * @param {string} sessionId
+ * @param {string} content
+ * @param {Array<{mime:string,data:string}>} [images]
+ * @param {string} [mode] `'plan'` = 只读模式（后端不下发也不可执行写类工具）；省略 = 默认全能力。
+ *   非法值后端返回 400 而不是降级成默认模式——「以为只要方案，实际却改了文件」是最坏的失败。
+ */
+export const startChat = (sessionId, content, images, mode) =>
   api('/api/chat', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId, content, images: images || [] }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      content,
+      images: images || [],
+      ...(mode ? { mode } : {}),
+    }),
   })
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
@@ -210,12 +223,14 @@ export const cancelBackgroundTask = (taskId) =>
 /**
  * 排队提交任务：当前任务完成后自动执行（FIFO）。
  * 与 startChat 的区别：会话忙时 startChat 返回 409，本接口入队等待。
- * 返回 202 { id, session_id, content, images, created_at }
+ * `mode` 同 startChat（`'plan'` = 只读）：队列条目自带模式，出队时原样落成 run，
+ * 否则「排队的只读任务」会在真正开始时悄悄变成全能力。
+ * 返回 202 { id, session_id, content, images, mode?, created_at }
  */
-export const queueChat = (sessionId, content, images) =>
+export const queueChat = (sessionId, content, images, mode) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/queue`, {
     method: 'POST',
-    body: JSON.stringify({ content, images: images || [] }),
+    body: JSON.stringify({ content, images: images || [], ...(mode ? { mode } : {}) }),
   })
 
 /** 会话待执行队列（顺序即执行顺序）。返回 { queue: [...] } */

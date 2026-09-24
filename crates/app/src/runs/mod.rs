@@ -72,7 +72,9 @@ impl RunManager {
         self.create_with_mode(session_id, user_content, None, None)
     }
 
-    /// 带模式创建任务：`mode` 落 runs 表（当前恒为 None，保留参数位以兼容既有调用）。
+    /// 带模式创建任务：`mode` 落 `runs.mode`（`None` = 默认全能力，`Some("plan")` = 只读）。
+    /// 入队出队、子代理继承与重启恢复都以这一列为准，因此**必须在创建时写对**——
+    /// 事后补写会让「只读任务」在恢复后悄悄变成全能力。
     /// `images` 为本次 user 消息附带图片的 JSON 数组（无图传 None）。
     ///
     /// 「检查活跃 run + 插入」在 DB 层**单事务**内完成（[`Db::create_run_if_idle`]），

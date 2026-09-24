@@ -126,6 +126,12 @@ export default function App() {
   const [busy, setBusy] = useState(false)   // 当前视图会话是否有回合在跑（切到运行中会话时恢复 true）
   const [runPhase, setRunPhase] = useState(null)   // 回合反馈阶段：thinking / tool / subagent / null
   const [queue, setQueue] = useState([])    // 当前会话的待执行任务队列（完成后自动依次执行）
+  // 只读（plan）模式：本回合不下发、也不可执行写类工具（write/edit/run_command…）。
+  // `planMode` 是**提交前**的开关（下一次发送/排队带上 mode:'plan'）；
+  // `activePlan` 是**提交后**的回显（这一条在跑的确实是只读任务）——两者分开是因为
+  // 发送期间用户可能立刻把开关拨回默认，标记却必须跟到该回合结束。
+  const [planMode, setPlanMode] = useState(false)
+  const [activePlan, setActivePlan] = useState(false)
   // Typed UI Block：实时运行期间的统一渲染投影；历史 messages 仍作为 LLM/兼容事实源。
   const [blocks, setBlocks] = useState([])
   const blockSeqRef = useRef(0)
@@ -1209,6 +1215,8 @@ export default function App() {
     turnRef.current = { assistantId: initialAssistantId }
     turnKeySeqRef.current = 0     // 恢复运行中任务：key 序号归零（重放会重建本轮工具行）
     activeRunRef.current = run.id
+    // 刷新/切回会话时按 run.mode 复原只读标记（标记的权威来源始终是后端，不是本地开关）。
+    setActivePlan(run.mode === 'plan')
     lastEventAtRef.current = Date.now()
     runningToolsRef.current = 0
     finalTextRef.current = null   // 恢复运行中任务：等 done 事件重新登记权威全文
@@ -1256,6 +1264,7 @@ export default function App() {
     setSessionTokens(emptyTokens())
     // 切走后旧回合不再影响新会话视图；新会话自身无在途回合 → 复位 busy/反馈
     setRunPhase(null)
+    setActivePlan(false)   // 切会话：只读标记属于「这一条在跑的回合」，不跟随到新会话
     setBusy(false)
     setQueue([])   // 切会话先清空队列面板，随后按目标会话拉取
     refreshQueue()
@@ -1671,6 +1680,8 @@ export default function App() {
     finalTextRef.current = null   // 新回合：清掉上一轮遗留的权威全文，避免误用
     turnKeySeqRef.current = 0     // 新回合：key 序号归零（本回合内唯一即可）
     setRunPhase('thinking')
+    // 标记先按开关点亮，run 到手后用 `run.mode` 校正（权威来源始终是后端）。
+    setActivePlan(planMode)
     resetTypewriter()
     setMessages((m) => [...m,
       { id: turnId, role: 'user', content: contentWithRefs, images: JSON.stringify(pendingImages.map(({ mime, data }) => ({ mime, data }))) },
@@ -1679,14 +1690,14 @@ export default function App() {
     // 提交任务：后端立即返回 run（后台执行，与前端连接解耦——刷新/切走均不影响）
     let run
     try {
-      run = await startChat(current.id, contentWithRefs, pendingImages.map(({ mime, data }) => ({ mime, data })))
+      run = await startChat(current.id, contentWithRefs, pendingImages, planMode ? 'plan' : undefined)
     } catch (e) {
       // 会话正忙（409）：不丢用户输入——自动改为**排队**（当前任务完成后自动执行）。
       // 这正是「依次提交多个任务」的主路径：用户在任务跑着时按 Enter，任务自然接在后面。
       const msg = String(e.message || e)
       if (msg.includes('已有任务在运行')) {
         try {
-          await queueChat(current.id, contentWithRefs, pendingImages.map(({ mime, data }) => ({ mime, data })))
+          await queueChat(current.id, contentWithRefs, pendingImages, planMode ? 'plan' : undefined)
           setRunPhase(null); setBusy(true)   // 本会话仍在跑（当前任务），只是新增了一条排队任务
           turnRef.current = { assistantId: null }
           // 乐观气泡撤下（排队的任务尚未开始，开始时会由 SSE/恢复流程重建）；
@@ -1716,6 +1727,9 @@ export default function App() {
     // 避免旧会话事件污染新会话视图；回来时会由 openSession 的 active-run 分支恢复订阅。
     if (sessionEpochRef.current !== myEpoch) { refreshSessions(); return }
     activeRunRef.current = run.id
+    // run.mode 是**后端**认定的模式（400 已在 `startChat` 的 catch 里走统一错误路径）。
+    // 用它而不是 `planMode` 来点亮标记：开关只代表「我提交了什么」，标记要代表「正在跑什么」。
+    setActivePlan(run.mode === 'plan')
     const sid = current.id
     // 停止按钮可能在 POST /api/chat 返回前被点击；run id 到手后补发取消，避免竞态漏取消。
     if (cancelRequestedRef.current) {
@@ -1809,7 +1823,7 @@ export default function App() {
     setInput(''); setImages([]); setPastes([]); setMention(null); setError('')
     if (current.id) delete draftsRef.current[current.id]
     try {
-      await queueChat(current.id, contentWithRefs, pendingImages)
+      await queueChat(current.id, contentWithRefs, pendingImages, planMode ? 'plan' : undefined)
       refreshQueue()
     } catch (e) {
       setInput(contentWithRefs)
@@ -1954,6 +1968,9 @@ export default function App() {
   // 当前回合活跃气泡是否为空（无文字在流）：状态条仅在此情况下显示
   // busy 与 runPhase 均对应当前会话（回合已切走则清零）
   const phaseActive = busy && turnSessionIdRef.current === currentIdRef.current ? runPhase : null
+  // 只读标记同样要「只对应当前会话」：切走会话后 busy 会复位，但标记若残留
+  // 就等于对另一个会话谎称「这条不会改文件」。
+  const planActive = !!(busy && activePlan && turnSessionIdRef.current === currentIdRef.current)
   const activeEmpty = !!(turnRef.current.assistantId &&
     !(messages.find((m) => m.id === turnRef.current.assistantId)?.content || '').trim())
 
@@ -2166,6 +2183,11 @@ export default function App() {
             </div>
             {/* 底部固定阶段状态条：仅当活跃气泡为空时显示（有文字流出自动隐去） */}
             <WorkChip phase={phaseActive} visible={activeEmpty} />
+            {/* 只读回合的常驻标记：与 WorkChip 不同，它在整段回合里都在（文字流出后仍需
+                让人确认「这一条不会改我的文件」）。来源是 run.mode，不是输入框开关。 */}
+            {planActive && (
+              <div className="plan-flag">🔒 只读模式 — 本任务只查证、给方案，不写文件也不执行命令</div>
+            )}
             {/* 待执行队列：当前任务完成后自动依次执行（FIFO）。可撤销尚未开始的任务。 */}
             {queue.length > 0 && (
               <div className="queue-bar">
@@ -2174,6 +2196,9 @@ export default function App() {
                   {queue.map((q, i) => (
                     <div className="qb-item" key={q.id}>
                       <span className="qb-idx">{i + 1}</span>
+                      {q.mode === 'plan' && (
+                        <span className="qb-mode" title="该任务以只读模式执行：只查不改">只读</span>
+                      )}
                       <span className="qb-text" title={q.content}>{q.content}</span>
                       <button className="qb-del" title="撤销该任务" onClick={() => handleUnqueue(q.id)}>✕</button>
                     </div>
@@ -2312,6 +2337,22 @@ export default function App() {
                     <span className="hint-key" title="调用技能" onClick={() => insertTrigger('/')}>/ 调用技能</span>
                   </span>
                   <span className="spacer" />
+                  {/* 只读（plan）模式开关 —— 影响**下一条**提交/排队的任务。
+                      与后端 `run_mode::RunMode::Plan` 一一对应：写类工具既不下发给模型，
+                      执行处还有一道兜底，所以「勾了就绝不会改文件」这句话是成立的。
+                      运行中的任务另有 `activePlan` 标记（本开关随时可能被拨走，不能拿来当回显）。 */}
+                  <button
+                    type="button"
+                    className={`mode-chip ${planMode ? 'on' : ''}`}
+                    aria-pressed={planMode}
+                    title={planMode
+                      ? '只读模式：只查不改（不写文件、不执行命令）。点击切回正常模式'
+                      : '切为只读模式：让 AI 先读代码给方案，不改动本机任何文件'}
+                    onClick={() => setPlanMode((v) => !v)}
+                  >
+                    <span className="mc-ico">🔒</span>
+                    <span>只读</span>
+                  </button>
                   {/* 模型切换：独立下拉，直接切换并持久化，不打开设置页 */}
                   <div className="picker" ref={pickerRef}>
                     <button

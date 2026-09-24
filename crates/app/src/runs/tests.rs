@@ -419,9 +419,9 @@ fn 任务队列先进先出且取出即删除() {
     let db = Db::open(&dir).unwrap();
     let s = db.create_session(r"D:\tmp\demo").unwrap();
 
-    db.enqueue_run(&s.id, "任务A", None).unwrap();
-    db.enqueue_run(&s.id, "任务B", None).unwrap();
-    db.enqueue_run(&s.id, "任务C", None).unwrap();
+    db.enqueue_run(&s.id, "任务A", None, None).unwrap();
+    db.enqueue_run(&s.id, "任务B", None, None).unwrap();
+    db.enqueue_run(&s.id, "任务C", None, None).unwrap();
     assert_eq!(db.list_queued_runs(&s.id).unwrap().len(), 3);
     assert_eq!(db.queued_counts().unwrap().get(&s.id).copied(), Some(3));
 
@@ -436,14 +436,14 @@ fn 任务队列先进先出且取出即删除() {
     // 撤销一条
     let c = db.dequeue_run(&s.id).unwrap().unwrap();
     assert_eq!(c.content, "任务C");
-    db.enqueue_run(&s.id, "任务D", None).unwrap();
+    db.enqueue_run(&s.id, "任务D", None, None).unwrap();
     let d = db.list_queued_runs(&s.id).unwrap();
     assert!(db.remove_queued_run(d[0].id).unwrap());
     assert!(db.list_queued_runs(&s.id).unwrap().is_empty());
     assert!(db.dequeue_run(&s.id).unwrap().is_none());
 
     // 删会话级联清空队列
-    db.enqueue_run(&s.id, "任务E", None).unwrap();
+    db.enqueue_run(&s.id, "任务E", None, None).unwrap();
     db.delete_session(&s.id).unwrap();
     assert_eq!(db.list_queued_runs(&s.id).unwrap().len(), 0);
 
@@ -476,7 +476,7 @@ fn 终态后可立即创建同会话新run_交接无空窗() {
     );
 
     // 队列里排好下一条
-    db.enqueue_run(&s.id, "下一条", None).unwrap();
+    db.enqueue_run(&s.id, "下一条", None, None).unwrap();
 
     // 关键路径：finish_run（等价 finalize 中对 DB 的那一步）
     db.finish_run(&a.id, "done", None).unwrap();
@@ -557,8 +557,8 @@ fn queued_total_计数且缺表不报错() {
     // 新库（未 enqueue 过）也必须能查询：不应因缺表而 Err
     let initial = db.queued_total().expect("缺表时应退化为 0 而非报错");
 
-    db.enqueue_run(&s.id, "排队1", None).unwrap();
-    db.enqueue_run(&s.id, "排队2", None).unwrap();
+    db.enqueue_run(&s.id, "排队1", None, None).unwrap();
+    db.enqueue_run(&s.id, "排队2", None, None).unwrap();
     assert_eq!(db.queued_total().unwrap(), initial + 2);
 
     let _ = std::fs::remove_dir_all(&dir);

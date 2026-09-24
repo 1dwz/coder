@@ -1,0 +1,244 @@
+//! 运行模式（`runs.mode`）：目前只有一种受限模式 `plan`（只读），其余取值一律按默认处理。
+//!
+//! 语义（对齐 codex 的 read-only 沙箱思路）：`plan` 模式下 agent 只能**看**不能**改**——
+//! 写文件、执行命令、注入键鼠全部不可用。用途是「先摸清现状给出方案，落地由人确认」，
+//! 以及让不受信任的输入源跑一遍分析而不担心本机被改。
+//!
+//! 四条实现约束，缺一条就是假保证：
+//! 1. **不下发**：受限工具不出现在请求的 `tools` 数组里（与 `vision` 门控同一手法）——
+//!    模型视野里没有它，才不会去试、也不会为它烧轮次。
+//! 2. **执行期兜第二道**：模型幻觉出同名调用时明确拒绝并给出原因，绝不静默执行。
+//! 3. **子代理继承**：派发子任务时把模式原样传下去，否则一次派发就能绕过只读。
+//! 4. **如实声明边界**：外部 MCP / 插件工具**不在**本模式约束内（宿主无从判断某个远端
+//!    工具是否只读），提示词与文档都必须这样写，不得宣称「什么都改不了」。
+
+/// 电脑控制工具里**会改变本机状态**的那些（截图 / 列窗口 / 读剪贴板是只读，不在列）。
+const MUTATING_COMPUTER: &[&str] = &[
+    crate::tools::computer::CLICK,
+    crate::tools::computer::MOVE,
+    crate::tools::computer::DRAG,
+    crate::tools::computer::SCROLL,
+    crate::tools::computer::KEYS,
+    crate::tools::computer::TYPE_TEXT,
+    crate::tools::computer::FOCUS,
+];
+
+/// 一次任务的运行模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunMode {
+    /// 全能力（现状）。
+    Default,
+    /// 只读：禁止内置写类工具与命令执行。
+    Plan,
+}
+
+/// `plan` 模式在 `runs.mode` 列里的字面值。
+pub const PLAN: &str = "plan";
+
+impl RunMode {
+    /// 解析库里的字面值。**未知值按默认处理**：受限模式是新增能力，老库残留的任意字符串
+    /// （历史上 `mode` 长期无人写入，也无人读取）不该让任务变成半残。
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(PLAN) => Self::Plan,
+            _ => Self::Default,
+        }
+    }
+
+    /// 校验**客户端请求**里的模式字面值：`None` / 空 = 默认，`plan` = 只读，其它 = 报错。
+    ///
+    /// 为什么不与 [`parse`] 共用「未知按默认」的宽松口径：请求里写错 `"readonly"`、`"Plan"`
+    /// 时静默降级会交付一个**能改文件**的任务，而客户端以为要的是只读——那种错法比报错危险。
+    /// 宽松解析只用于读库（那是历史数据，不是本次意图）。
+    pub fn parse_requested(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("default") => Ok(Self::Default),
+            Some(PLAN) => Ok(Self::Plan),
+            Some(other) => Err(format!(
+                "mode 只支持 {PLAN}（只读）或省略（默认全能力），收到 {other:?}"
+            )),
+        }
+    }
+
+    /// 落库值：默认模式存 `NULL`，不往库里写没有信息量的 `"default"`。
+    pub fn as_db(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Plan => Some(PLAN),
+        }
+    }
+
+    pub fn readonly(self) -> bool {
+        matches!(self, Self::Plan)
+    }
+
+    /// 该工具在本模式下是否禁止。
+    pub fn blocked(self, tool: &str) -> bool {
+        self.readonly() && is_mutating(tool)
+    }
+
+    /// 提示词里的一句话说明。默认模式返回 `None`（不占上下文，也不向模型描述一个不存在的限制）。
+    pub fn notice(self) -> Option<&'static str> {
+        if !self.readonly() {
+            return None;
+        }
+        Some(
+            "本次任务是**只读模式（plan）**：`write_file` / `edit_file` / `run_command` / \
+             `run_background` / `kill_task` / `mcp_reconnect` 与键鼠注入类 `computer_*` 均不可用，\
+             调用了也会被拒绝。需要查证只能用读类工具（`read_file` / `list_dir` / \
+             `computer_screenshot` 等）；外部 MCP 与插件工具不受该限制，其副作用由各自提供方决定。\
+             产出方案而不是改动：把结论写进正文与 `finish_task` 的 summary，不要试图落地。",
+        )
+    }
+}
+
+/// 内置工具是否「会改变本机状态」。
+///
+/// 只按**内置工具的规范名**匹配：外部工具一律带命名空间前缀（`mcp__server__tool` /
+/// `ex__插件__工具`），而 `tool_catalog` 已保证外部工具不得占用内置名（影子检测），
+/// 因此这里命中的一定是宿主自己实现的那个工具——不存在「远端工具恰好叫 write_file」
+/// 这种绕过口。
+///
+/// 判据用白名单而不是黑名单：新加的内置工具默认按**只读**归类，但
+/// `内置工具全部被显式分类` 测试会遍历全部内置工具名，漏分类即红——
+/// 既不会悄悄放行写工具，也不会误伤读工具。
+fn is_mutating(name: &str) -> bool {
+    matches!(
+        name,
+        "write_file" | "edit_file" | "run_command" | "run_background" | "kill_task" | "mcp_reconnect"
+    ) || MUTATING_COMPUTER.contains(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 只有plan字面值开启只读() {
+        assert_eq!(RunMode::parse(Some("plan")), RunMode::Plan);
+        assert!(RunMode::parse(Some(" plan ")).readonly(), "首尾空白不得影响判定");
+        for raw in [None, Some(""), Some("   "), Some("default"), Some("PLAN"), Some("随便")] {
+            assert_eq!(
+                RunMode::parse(raw),
+                RunMode::Default,
+                "未知/缺省取值必须按默认处理: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 请求里的非法模式必须被拒而不是降级() {
+        assert_eq!(RunMode::parse_requested(None).unwrap(), RunMode::Default);
+        assert_eq!(RunMode::parse_requested(Some("")).unwrap(), RunMode::Default);
+        assert_eq!(
+            RunMode::parse_requested(Some("default")).unwrap(),
+            RunMode::Default
+        );
+        assert_eq!(RunMode::parse_requested(Some("plan")).unwrap(), RunMode::Plan);
+        // 静默降级 = 交付一个能改文件的任务，而客户端以为要的是只读
+        for bad in ["PLAN", "Plan", "readonly", "read-only", "随便"] {
+            let e = RunMode::parse_requested(Some(bad)).unwrap_err();
+            assert!(e.contains(bad), "报错必须回显收到的值: {e}");
+        }
+        // 首尾空白是传输噪音，不是非法值
+        assert_eq!(
+            RunMode::parse_requested(Some("  plan  ")).unwrap(),
+            RunMode::Plan
+        );
+    }
+
+    #[test]
+    fn 默认模式存NULL不写无意义字面量() {
+        assert_eq!(RunMode::Default.as_db(), None);
+        assert_eq!(RunMode::Plan.as_db(), Some("plan"));
+        // 往返一致：落库再读回必须还是同一个模式
+        for m in [RunMode::Default, RunMode::Plan] {
+            assert_eq!(RunMode::parse(m.as_db()), m);
+        }
+    }
+
+    #[test]
+    fn 默认模式不禁止任何工具() {
+        for name in crate::tools::BuiltinTools::builtin_tool_names() {
+            assert!(!RunMode::Default.blocked(&name), "默认模式必须能调用 {name}");
+        }
+        assert!(!RunMode::Default.blocked("run_command"));
+    }
+
+    /// 反向护栏：新加内置工具时必须在此显式归类，否则测试即红。
+    ///
+    /// 为什么值得钉：只读模式的保证是「写类工具不可用」。一个没被归类的新写工具
+    /// 会被静默当成只读放行——那种缺口在测试里看不出来，只在真跑任务时才炸。
+    #[test]
+    fn 内置工具全部被显式分类() {
+        let known = |n: &str| {
+            matches!(
+                n,
+                "read_file"
+                    | "list_dir"
+                    | "write_file"
+                    | "edit_file"
+                    | "run_command"
+                    | "run_background"
+                    | "wait_task"
+                    | "get_task_output"
+                    | "kill_task"
+            ) || crate::tools::computer::TOOL_NAMES.contains(&n)
+        };
+        for name in crate::tools::BuiltinTools::builtin_tool_names() {
+            assert!(known(&name), "内置工具未归类，请补进只读模式的判据: {name}");
+        }
+    }
+
+    #[test]
+    fn 只读模式禁写类与命令但保留读类() {
+        let p = RunMode::Plan;
+        for name in [
+            "write_file",
+            "edit_file",
+            "run_command",
+            "run_background",
+            "kill_task",
+            "mcp_reconnect",
+            crate::tools::computer::CLICK,
+            crate::tools::computer::TYPE_TEXT,
+            crate::tools::computer::KEYS,
+            crate::tools::computer::SCROLL,
+            crate::tools::computer::DRAG,
+            crate::tools::computer::MOVE,
+            crate::tools::computer::FOCUS,
+        ] {
+            assert!(p.blocked(name), "只读模式必须禁止: {name}");
+        }
+        for name in [
+            "read_file",
+            "list_dir",
+            "wait_task",
+            "get_task_output",
+            "use_skill",
+            "update_plan",
+            "finish_task",
+            "spawn_subagent",
+            crate::tools::computer::SCREENSHOT,
+            crate::tools::computer::SCREENS,
+            crate::tools::computer::WINDOWS,
+            crate::tools::computer::CLIPBOARD,
+        ] {
+            assert!(!p.blocked(name), "只读模式不应误伤读类/规划类工具: {name}");
+        }
+        // 外部工具（带命名空间前缀）宿主无法判定读写属性 → 不受限（边界必须如实声明）
+        assert!(!p.blocked("mcp__github__create_issue"));
+    }
+
+    #[test]
+    fn 提示词如实声明边界() {
+        assert_eq!(RunMode::Default.notice(), None, "默认模式不得描述限制");
+        let n = RunMode::Plan.notice().unwrap();
+        assert!(n.contains("只读模式"), "必须点名模式");
+        assert!(n.contains("write_file") && n.contains("run_command"), "必须列出被禁工具");
+        assert!(
+            n.contains("MCP") && n.contains("不受该限制"),
+            "必须如实说明外部工具不在约束内（否则是对保证的过度声称）"
+        );
+    }
+}

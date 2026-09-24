@@ -89,6 +89,10 @@ pub(super) struct QueueReq {
     pub(super) content: String,
     #[serde(default)]
     pub(super) images: Vec<crate::llm::ImagePart>,
+    /// 可选：运行模式（`plan` = 只读）。与 `POST /api/chat` 同口径，
+    /// 排队行会把它带到出队时创建的 run —— 否则只读任务出队即升级为全能力。
+    #[serde(default)]
+    pub(super) mode: Option<String>,
 }
 
 /// 排队提交任务：当前任务完成后自动执行（FIFO）。
@@ -109,9 +113,13 @@ pub(super) async fn queue_run(
         Ok(None) => return session_not_found(),
         Err(e) => return server_err(e),
     }
+    let mode = match crate::run_mode::RunMode::parse_requested(req.mode.as_deref()) {
+        Ok(m) => m,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+    };
     match state
         .db
-        .enqueue_run(&id, &req.content, images_json.as_deref())
+        .enqueue_run(&id, &req.content, images_json.as_deref(), mode.as_db())
     {
         Ok(q) => {
             // 会话空闲（无活跃任务）时立刻出队执行，避免「排在队列里却没人推动」

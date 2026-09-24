@@ -75,6 +75,29 @@ impl ToolSchemaCache {
     }
 }
 
+/// 按运行模式把「本模式不允许的工具」从 `defs` 里剔除。
+///
+/// 必须在**追加条件项之后、进缓存之前**调用：此时 `defs` 才是完整集合（内置 + MCP +
+/// 插件 + 条件性内置），一处过滤就覆盖全部来源；放进 `get_or_build` 内部会让缓存键
+/// 与实际下发集合脱节（同一个缓存槽会被两种模式来回覆盖）。
+///
+/// 只读模式下这些工具对模型**完全不可见**——与 `vision` 门控同一手法，理由也相同：
+/// 下发一个只会报错的工具，等于诱使模型反复试错、白烧轮次与上下文。
+/// 执行期另有第二道拒绝（`agent::execute_tool_round`），兜住模型幻觉出的同名调用。
+pub fn apply_run_mode(defs: &mut Vec<common::ToolDef>, mode: crate::run_mode::RunMode) {
+    if !mode.readonly() {
+        return; // 默认模式：集合原样不动
+    }
+    let before = defs.len();
+    defs.retain(|d| !mode.blocked(&d.name));
+    if defs.len() != before {
+        tracing::debug!(
+            removed = before - defs.len(),
+            "只读模式：已从下发集合中剔除写类工具"
+        );
+    }
+}
+
 /// 把计划工具与条件性内置工具追加进 `defs`。
 ///
 /// **从 `get_or_build` 内部提到公开函数**，使调用方（`agent.rs::run_exec`）能在统一位置
@@ -267,6 +290,71 @@ mod tests {
         assert_eq!(mcp, "mcp__github__search_code");
         assert_eq!(plugin, "ex__github__search_code");
     }
+    /// 只读模式过滤：写类工具被剔除、读类与外部工具保留、默认模式一字不动。
+    ///
+    /// 为什么单独测这一处：E2E（`agent::tests::只读模式不下发也不可执行写类工具`）
+    /// 断言的是最终下发集合，一旦失败看不出是「过滤没生效」还是「装配顺序错了」。
+    /// 这条把责任收窄到本函数。
+    #[test]
+    fn 只读模式过滤写类工具() {
+        use crate::run_mode::RunMode;
+        let defs = || {
+            vec![
+                def("read_file"),
+                def("list_dir"),
+                def("write_file"),
+                def("edit_file"),
+                def("run_command"),
+                def("run_background"),
+                def("kill_task"),
+                def("mcp_reconnect"),
+                def("computer_screenshot"),
+                def("computer_click"),
+                def("update_plan"),
+                def("finish_task"),
+                def("spawn_subagent"),
+                def("mcp__github__search_code"),
+            ]
+        };
+        let names = |d: &Vec<common::ToolDef>| -> Vec<String> {
+            d.iter().map(|x| x.name.clone()).collect()
+        };
+        let has = |v: &Vec<String>, n: &str| v.iter().any(|x| x == n);
+
+        // 默认模式：集合必须逐字不变（不得因为新增门禁而少发任何一个工具）
+        let mut base = defs();
+        let expect = names(&base);
+        apply_run_mode(&mut base, RunMode::Default);
+        assert_eq!(names(&base), expect, "默认模式不得改动工具集合");
+
+        let mut d = defs();
+        apply_run_mode(&mut d, RunMode::Plan);
+        let kept = names(&d);
+        for banned in [
+            "write_file",
+            "edit_file",
+            "run_command",
+            "run_background",
+            "kill_task",
+            "mcp_reconnect",
+            "computer_click",
+        ] {
+            assert!(!has(&kept, banned), "只读模式必须剔除 {banned}: {kept:?}");
+        }
+        for must in [
+            "read_file",
+            "list_dir",
+            "computer_screenshot",
+            "update_plan",
+            "finish_task",
+            "spawn_subagent",
+            // 外部工具带命名空间前缀，宿主判不了读写属性 → 不受限（边界已如实声明）
+            "mcp__github__search_code",
+        ] {
+            assert!(has(&kept, must), "只读模式不得误伤 {must}: {kept:?}");
+        }
+    }
+
     /// 追加项不得重复：某 MCP server 恰好注册了同名工具时，`defs` 里只能有一份，
     /// 否则上游以 400 `the tool name is invalid or duplicated` 拒收整个请求。
     #[test]
