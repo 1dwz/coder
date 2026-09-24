@@ -942,3 +942,96 @@ fn 维护收集的cwd需多源以覆盖孤儿工作区() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 撤销入口的**跨刷新恢复**：`GET /api/sessions/:id/last-changes` 必须选出
+/// 「最近一次真的动过手、且已经结束」的任务，并且载荷与 `GET /api/runs/:id/changes` 同形。
+///
+/// 三条判据各挡一种真实错误：
+/// - 无快照的会话回 `run_id:null` + `undoable:false` → 前端不显示按钮（显示了就是骗人）；
+/// - **仍在运行**的任务即使有更新的登记也不能被选中（撤销端点对它一律 409）；
+/// - 只登记了 `skipped_large`/`failed` 的任务 `undoable=false`（按下去什么都不会发生）。
+#[tokio::test]
+async fn 会话最后改动端点按可撤销判据选出已结束的任务() {
+    use axum::body::to_bytes;
+    use axum::response::Response;
+
+    async fn json_of(resp: Response) -> serde_json::Value {
+        serde_json::from_slice(&to_bytes(resp.into_body(), 256 * 1024).await.unwrap()).unwrap()
+    }
+    async fn last_changes(state: &crate::state::SharedState, sid: &str) -> serde_json::Value {
+        json_of(
+            runs::session_last_changes(
+                axum::extract::State(state.clone()),
+                axum::extract::Path(sid.to_string()),
+            )
+            .await,
+        )
+        .await
+    }
+    async fn of_run(state: &crate::state::SharedState, rid: &str) -> serde_json::Value {
+        json_of(
+            runs::run_changes(
+                axum::extract::State(state.clone()),
+                axum::extract::Path(rid.to_string()),
+            )
+            .await,
+        )
+        .await
+    }
+
+    let (state, dir) = crate::test_support::state("last-changes");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+
+    // ① 干净会话：没有入口
+    let v = last_changes(&state, &sid).await;
+    assert!(v["run_id"].is_null(), "无快照时不得给出 run_id：{:?}", v);
+    assert_eq!(v["undoable"], false);
+    assert_eq!(v["changes"].as_array().unwrap().len(), 0);
+
+    // ② 唯一登记是「超限未镜像」→ 有 run_id，但不可撤销。
+    //    （backup 传 Some 而不是 None：预算淘汰只看 `backup IS NOT NULL` 的行，
+    //      造一条纯占位登记会在下一次任何写类工具执行时被当垃圾清掉，测试就会时好时坏。）
+    let r1 = db.create_run(&sid, "t1", None, None).unwrap();
+    db.record_file_snapshot(
+        &r1.id,
+        &sid,
+        "D:/w/big.bin",
+        "skipped_large",
+        Some("D:/w/big.bin.bak"),
+        Some(99),
+    )
+    .unwrap();
+    db.finish_run(&r1.id, "done", None).unwrap();
+    let v = last_changes(&state, &sid).await;
+    assert_eq!(v["run_id"], r1.id.clone());
+    assert_eq!(v["undoable"], false, "什么都没镜像成时就该回答「不能撤」");
+
+    // ③ 之后一条**运行中**的任务动了文件：不得被选中（撤销会 409）
+    let r2 = db.create_run(&sid, "t2", None, None).unwrap();
+    db.record_file_snapshot(
+        &r2.id,
+        &sid,
+        "D:/w/a.txt",
+        "overwrite",
+        Some("D:/w/a.txt.bak"),
+        Some(10),
+    )
+    .unwrap();
+    let v = last_changes(&state, &sid).await;
+    assert_eq!(v["run_id"], r1.id.clone(), "running 的任务不能当撤销目标");
+
+    // ④ 它结束并成为「最后一次动手」→ 换成它，且可撤销
+    db.finish_run(&r2.id, "done", None).unwrap();
+    let v = last_changes(&state, &sid).await;
+    assert_eq!(v["run_id"], r2.id.clone());
+    assert_eq!(v["undoable"], true);
+    assert_eq!(v["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(v["changes"][0]["path"], "D:/w/a.txt");
+
+    // ⑤ 与按 run 查的端点**逐字同形**（前端只维护一份判据的前提）
+    let one = of_run(&state, &r2.id).await;
+    assert_eq!(one["run_id"], v["run_id"]);
+    assert_eq!(one["changes"], v["changes"]);
+    assert_eq!(one["undoable"], v["undoable"]);
+}

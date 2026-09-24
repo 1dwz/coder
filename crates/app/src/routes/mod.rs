@@ -46,6 +46,10 @@ pub fn router() -> Router<SharedState> {
             "/api/sessions/:id/active-run",
             get(runs::session_active_run),
         )
+        .route(
+            "/api/sessions/:id/last-changes",
+            get(runs::session_last_changes),
+        )
         .route("/api/chat", post(chat))
         .route("/api/runs/:id/events", get(runs::run_events))
         .route("/api/runs/:id/status", get(runs::run_status))

@@ -108,6 +108,29 @@ impl Db {
         Ok(())
     }
 
+    /// 该会话里**最近一次留下文件快照、且已经结束**的 run id（撤销入口跨刷新恢复用）。
+    ///
+    /// 为什么要排除 pending/running：撤销端点对运行中的任务一律 409，若这里把它选出来，
+    /// 界面就会先给一个点了必然失败的按钮。「按最后一条登记的顺序」而不是 `runs.created_at`，
+    /// 是因为排队任务可能先创建后落笔——用户要撤销的永远是**最后一次动手**的那个任务。
+    pub fn latest_snapshot_run_in_session(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT fs.run_id FROM file_snapshots fs
+               JOIN runs r ON r.id = fs.run_id
+              WHERE fs.session_id = ?1
+                AND r.status NOT IN ('pending','running')
+              GROUP BY fs.run_id
+              ORDER BY MAX(fs.id) DESC
+              LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map([session_id], |r| r.get::<_, String>(0))?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// 当前**有登记**的全部 run id，供磁盘侧对账（`snapshots::prune_orphan_dirs`）。
     ///
     /// 一次 `SELECT DISTINCT` 换掉「逐目录查库」，维护轮里目录可能上百个。

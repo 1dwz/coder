@@ -604,14 +604,49 @@ pub(super) async fn run_changes(
         Ok(c) => c,
         Err(e) => return server_err(e),
     };
+    changes_payload(run_id, changes)
+}
+
+/// 会话里「最近一次动过文件、且已经结束」的任务的改动清单
+/// （`GET /api/sessions/:id/last-changes`）。
+///
+/// 存在的理由：撤销入口原先只在**任务结束的那一刻**出现（前端 `handleRunEnd` 才去查
+/// changes）。刷新、切走再回来就再也看不到，而那恰恰是最需要它的时刻——人往往是
+/// 过了一阵才想起「刚才那次改动我不想要」。本端点让入口能跨刷新恢复。
+///
+/// 载荷与 `run_changes` **逐字同形**（含空清单时的 `run_id: null` / `undoable: false`），
+/// 否则前端要维护两份判据，早晚分叉。
+pub(super) async fn session_last_changes(
+    State(state): State<SharedState>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Response {
+    let run_id = match state.db.latest_snapshot_run_in_session(&session_id) {
+        Ok(Some(id)) => id,
+        Ok(None) => return changes_payload(String::new(), Vec::new()),
+        Err(e) => return server_err(e),
+    };
+    let changes = match state.db.list_file_snapshots(&run_id) {
+        Ok(c) => c,
+        Err(e) => return server_err(e),
+    };
+    changes_payload(run_id, changes)
+}
+
+/// 改动清单的统一载荷。`undoable` 只认「当初真的镜像成了」的两种 kind——
+/// 全都没镜像成时应回答「不能撤」，而不是给前端一个按下去什么都没发生的按钮。
+fn changes_payload(run_id: String, changes: Vec<crate::db::FileSnapshot>) -> Response {
     let undoable = changes.iter().any(|c| {
         matches!(
             c.kind.as_str(),
             crate::snapshots::KIND_CREATE | crate::snapshots::KIND_OVERWRITE
         )
     });
-    Json(serde_json::json!({ "run_id": run_id, "changes": changes, "undoable": undoable }))
-        .into_response()
+    Json(serde_json::json!({
+        "run_id": if run_id.is_empty() { serde_json::Value::Null } else { serde_json::Value::from(run_id) },
+        "changes": changes,
+        "undoable": undoable,
+    }))
+    .into_response()
 }
 
 /// 撤销本任务的文件改动（`POST /api/runs/:id/undo`）。
