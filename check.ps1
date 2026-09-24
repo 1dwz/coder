@@ -5,10 +5,10 @@
 # 一步失败**不中断后续步骤**：一次跑完能看到全部问题，而不是修一个跑一次。
 #
 # 用法：
-#   pwsh ./check.ps1              # 全部：fmt + clippy + Rust 测试 + 前端契约与构建
+#   pwsh ./check.ps1              # 全部步骤（看下面 $All / $NeedsGateway 两张表）
 #   pwsh ./check.ps1 -Fast        # 只跑 fmt + clippy（几十秒，边写边查）
 #   pwsh ./check.ps1 -Backend     # 只跑 Rust 侧三步
-#   pwsh ./check.ps1 -Frontend    # 只跑前端两项
+#   pwsh ./check.ps1 -Frontend    # 只跑前端步骤
 #   pwsh ./check.ps1 -E2E         # 追加「真实网关端到端」（需 127.0.0.1:3099 在线）
 #
 # 退出码 = 失败步骤数（0 = 全绿），CI/agent 都按它判定。
@@ -28,6 +28,9 @@ $All = @(
     @{ Name = 'clippy（零告警）';        Cmd = 'cargo'; Args = @('clippy', '--workspace', '--all-targets', '--', '-D', 'warnings'); Dir = '' }
     @{ Name = 'Rust 测试（app 二进制）'; Cmd = 'cargo'; Args = @('test', '-p', 'app', '--bins'); Dir = '' }
     @{ Name = '前端契约测试 + 静态检查'; Cmd = 'npm';   Args = @('test'); Dir = 'frontend' }
+    # 前端端到端：自带最小 HTTP 服务与一个刻意无人监听的端口，不需要 coder 在跑，
+    # 所以留在默认门禁里（它们守护的是「重启窗口 → 失联横幅 → 自动收起」这条真实路径）。
+    @{ Name = '前端端到端（横幅生命周期）'; Cmd = 'npm'; Args = @('run', 'test:e2e'); Dir = 'frontend' }
     @{ Name = '前端构建（vite）';        Cmd = 'npm';   Args = @('run', 'build'); Dir = 'frontend' }
 )
 

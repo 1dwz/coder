@@ -18,10 +18,10 @@
 ## 静态门禁一键检查：`check.ps1`（构建之前先跑它）
 
 ```powershell
-pwsh ./check.ps1            # 全部 5 项：fmt / clippy / Rust 测试 / 前端契约测试 / 前端构建
+pwsh ./check.ps1            # 全部步骤：fmt / clippy / Rust 测试 / 前端契约 / 前端端到端 / 前端构建
 pwsh ./check.ps1 -Fast      # 只跑 fmt + clippy（约 20s，边写边查）
 pwsh ./check.ps1 -Backend   # 只跑 Rust 侧三项
-pwsh ./check.ps1 -Frontend  # 只跑前端两项
+pwsh ./check.ps1 -Frontend  # 只跑前端步骤
 pwsh ./check.ps1 -E2E       # 追加「端到端（真实网关）」，与上面任意组合叠加
 ```
 
@@ -68,7 +68,8 @@ build.ps1 **不**终止任何进程、**不**覆盖 `dist\coder\coder.exe`。
 
 ```powershell
 cd frontend
-npm test            # 含 wsName/toolDiff/visibility/... 单测 + 两项静态检查
+npm test            # 含 wsName/toolDiff/visibility/... 单测 + 静态检查
+npm run test:e2e      # 端到端：自带临时 HTTP 服务，不需要 coder 在跑（已并入 check.ps1）
 npm run build
 ```
 
@@ -78,6 +79,10 @@ npm run build
 |---|---|
 | `check-imports.mjs` | 「用了没导入」→ 浏览器白屏级 `ReferenceError` |
 | `check-unused-imports.mjs` | 「导了没用」→ 死导入清理 |
+| `check-imports.mjs`（末段）| `src/*.test.mjs` / `src/*.e2e.mjs` **漏登记**进 package.json 的两条 test 链 |
+
+最后一条针对的是**静默失效**：漏登记的测试在本地照样跑（文件在磁盘上），新克隆的仓库却永远不跑它，
+护栏看起来存在。新增测试文件时**不需要**再记得去改 package.json —— 门禁会红着告诉你。
 
 **判「import 没人用」时禁止用「全文出现次数 ≤1」**：一个符号恰好只被使用一次时该启发式会误删 import。
 
