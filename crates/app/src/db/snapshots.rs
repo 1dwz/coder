@@ -106,6 +106,34 @@ impl Db {
             .execute("DELETE FROM file_snapshots WHERE id=?1", [id])?;
         Ok(())
     }
+
+    /// 当前**有登记**的全部 run id，供磁盘侧对账（`snapshots::prune_orphan_dirs`）。
+    ///
+    /// 一次 `SELECT DISTINCT` 换掉「逐目录查库」，维护轮里目录可能上百个。
+    pub fn snapshot_run_ids(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT run_id FROM file_snapshots")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// 快照的整体读数（`{count, bytes}`），供健康端点暴露。
+    ///
+    /// 必须有：预算淘汰是静默的，光看数据目录大小说不清「还剩多少可撤销」以及
+    /// 「是不是已经被预算清空了」。与 `messages.images_bytes` 同一教训——不可观测的
+    /// 目录增长等于没有增长管理。
+    pub fn snapshot_stats(&self) -> anyhow::Result<(i64, i64)> {
+        let conn = self.lock()?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(bytes), 0)
+               FROM file_snapshots WHERE backup IS NOT NULL",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?)
+    }
 }
 
 /// 会话删除时的级联：在**事务内**删掉这些会话的快照登记，并交出镜像路径。

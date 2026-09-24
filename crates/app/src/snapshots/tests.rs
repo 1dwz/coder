@@ -294,3 +294,69 @@
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "原", "镜像失败不得改动源文件");
         let _ = std::fs::remove_dir_all(&data);
     }
+
+    /// 登记行没了但镜像还在（崩溃在复制与登记之间、或库被回滚）→ 目录必须被回收。
+    ///
+    /// 这条测的是 `enforce_budget` **够不到**的那一类：预算只按登记行的字节数算账，
+    /// 没有登记的目录在预算看来是 0 字节，于是永远不淘汰——不留这条就会无声泄漏磁盘。
+    #[test]
+    fn 无人认领的快照目录被周期回收() {
+        let (db, data, cwd) = setup("snap-orphan");
+        let file = cwd.join("a.txt");
+        std::fs::write(&file, "原").unwrap();
+        let s = db.create_session(cwd.to_str().unwrap()).unwrap();
+        let run = db.create_run(&s.id, "t", None, None).unwrap();
+        before_write(
+            &db,
+            &data,
+            &run.id,
+            &s.id,
+            &cwd,
+            "write_file",
+            &serde_json::json!({"path": "a.txt", "content": "新"}),
+        );
+        let dir = run_dir(&data, &run.id);
+        assert!(dir.is_dir());
+        let rows = db.list_file_snapshots(&run.id).unwrap();
+        assert_eq!(rows.len(), 1);
+
+        // 有登记行的目录不动：那是「还能撤销」的正当占用。
+        db.update_run_status(&run.id, "done").unwrap();
+        assert_eq!(prune_orphan_dirs(&db, &data).unwrap(), 0, "仍有登记行的目录不得被删");
+        assert!(dir.is_dir());
+
+        // 登记行消失（模拟库回滚）后，同一个目录就成了纯残留。
+        db.delete_file_snapshot(rows[0].id).unwrap();
+        assert_eq!(prune_orphan_dirs(&db, &data).unwrap(), 1);
+        assert!(!dir.exists(), "孤儿目录必须连镜像一起收掉");
+        // 根目录本身留着（下次写文件还要用），只收 run 子目录。
+        assert!(root(&data).is_dir());
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 在跑的任务**不得**被回收：它的镜像与登记之间有一个空窗，误删等于撤销时「恢复失败」。
+    #[test]
+    fn 运行中任务的快照目录即使没有登记也保留() {
+        let (db, data, cwd) = setup("snap-orphan-running");
+        let s = db.create_session(cwd.to_str().unwrap()).unwrap();
+        let run = db.create_run(&s.id, "t", None, None).unwrap();
+        db.update_run_status(&run.id, "running").unwrap();
+        // 手工造一个「目录已建、登记未落」的中间态（进程在两步之间被杀的那个瞬间）
+        let dir = run_dir(&data, &run.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mirror"), "x").unwrap();
+        assert!(db.list_file_snapshots(&run.id).unwrap().is_empty());
+
+        assert_eq!(
+            prune_orphan_dirs(&db, &data).unwrap(),
+            0,
+            "run 还是 running 时删它的镜像，等于把这条任务的撤销能力打掉"
+        );
+        assert!(dir.is_dir());
+
+        // 崩溃遗留的 running 行在开机时被翻成终态 → 同一下一轮维护就能收掉。
+        db.update_run_status(&run.id, "interrupted").unwrap();
+        assert_eq!(prune_orphan_dirs(&db, &data).unwrap(), 1);
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&data);
+    }

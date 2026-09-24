@@ -65,6 +65,20 @@ impl Db {
         })
     }
 
+    /// 尚未结束（pending/running）的**全部**任务 id。
+    ///
+    /// 用途只有一个：快照目录回收时保护正在执行的任务（见
+    /// [`crate::snapshots::prune_orphan_dirs`]）。查询失败**如实返回 Err** 而不是空表——
+    /// 空表等于「没有任何在跑的任务」，会让回收把在跑任务的镜像文件删光。
+    pub fn unfinished_run_ids(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT id FROM runs WHERE status IN ('pending','running')")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// `messages` 表的**行数与体积读数**，供健康自省暴露「会话历史的逻辑增长」。
     ///
     /// 为什么需要它：`db.main_bytes` 只反映**物理**占用，而回收（`finish_run` 删事件、

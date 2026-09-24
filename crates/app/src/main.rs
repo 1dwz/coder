@@ -444,9 +444,17 @@ fn spawn_maintenance(state: SharedState) {
             // （否则期间所有任务的事件写入都会被这一轮维护卡住）。内部按空闲页占比把关，
             // 多数轮次是廉价的 early-return。
             let db = state.db.clone();
+            let data_dir = state.data_dir.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 if let Err(e) = db.maintain_storage() {
                     tracing::warn!("周期维护：数据库空间回收失败: {e:#}");
+                }
+                // 快照镜像的**磁盘侧**对账：登记行已经没了、目录还留着的那些。
+                // 预算淘汰只看登记行的字节数，够不到这一类残留（详见 prune_orphan_dirs）。
+                match snapshots::prune_orphan_dirs(&db, &data_dir) {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(dirs = n, "周期维护：回收孤儿快照目录"),
+                    Err(e) => tracing::warn!("孤儿快照目录回收失败（下轮维护重试）: {e:#}"),
                 }
             })
             .await;

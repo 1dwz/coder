@@ -8,7 +8,8 @@
 //! - 只覆盖 `write_file` / `edit_file`。`run_command` / 后台任务 / 外部 MCP 与插件工具改的文件
 //!   **不在**快照范围内（宿主无从知道一条 shell 命令会写哪些文件）。
 //! - 超过 [`MAX_SNAPSHOT_BYTES`] 的文件不镜像（登记为 `skipped_large`，让界面能说清「撤销对它无效」）。
-//! - 镜像落在数据目录下、按 run 分文件夹，随会话删除与总量预算一起回收。
+//! - 镜像落在数据目录下、按 run 分文件夹，随会话删除、总量预算和孤儿目录巡检
+//!   ([`prune_orphan_dirs`]，挂在周期维护上) 一起回收。
 
 use std::path::{Path, PathBuf};
 
@@ -240,6 +241,48 @@ pub fn remove_mirrors(paths: &[String]) {
     for d in dirs {
         let _ = std::fs::remove_dir(d);
     }
+}
+
+/// 回收磁盘上没人认领的快照目录（登记行已消失、镜像还留着）。
+///
+/// 为什么 [`enforce_budget`] 兜不住它：预算按**登记行的字节数**求和，行没了的镜像文件
+/// 根本不在这笔账里——于是「复制成功、登记前被杀」或「库被回滚/替换」留下的目录
+/// 属于**只增不减**的泄漏，与 7x24 的磁盘有界要求直接冲突。
+///
+/// 为什么按「任务是否还没结束」来保护：正在执行写类工具的任务，镜像落盘与登记之间
+/// 有一个空窗，此刻目录还没有任何登记行。用运行状态判定而不是文件时间，是因为
+/// 状态是库里的权威事实，而 mtime 会被复制、同步、时钟回跳改动——误删在跑任务的镜像
+/// 表现为撤销时「恢复失败」，比留一个目录严重得多。崩溃遗留的 `running` 行在开机时
+/// 会被翻成终态，因此这类目录最晚在下一下轮维护被收掉。
+pub fn prune_orphan_dirs(db: &Db, data_dir: &Path) -> anyhow::Result<usize> {
+    let root = root(data_dir);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Ok(0); // 目录还不存在 = 从没写过文件，无需回收
+    };
+    // 两次查询都要 `?` 上抛：读不到就当没有任何保护对象，宁可不删。
+    let registered: std::collections::HashSet<String> =
+        db.snapshot_run_ids()?.into_iter().collect();
+    let unfinished: std::collections::HashSet<String> =
+        db.unfinished_run_ids()?.into_iter().collect();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(run_id) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if registered.contains(&run_id) || unfinished.contains(&run_id) {
+            continue;
+        }
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(dir = %path.display(), "孤儿快照目录删除失败: {e}"),
+        }
+    }
+    Ok(removed)
 }
 
 /// 撤销一条任务的改动：按登记**逆序**把每个文件恢复成任务开始前的样子。

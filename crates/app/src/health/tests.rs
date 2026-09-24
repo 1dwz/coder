@@ -244,3 +244,47 @@ async fn 完整性未知时不降级() {
     crate::db::clear_integrity_status_for_test(); // 清除覆盖，避免污染同进程其它测试
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 快照规模必须进健康读数：预算淘汰是**静默**的，只有这里能区分「这个库从没改过文件」
+/// 与「能撤销的镜像已经被预算清空了」。同一教训来自 `messages.images_bytes`——
+/// 不可观测的目录增长等于没有回收。
+#[tokio::test]
+async fn 健康读数暴露文件快照的真实规模() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state("coder-health-snapshots");
+    crate::db::clear_integrity_status_for_test();
+
+    let snap0 = snapshot(&state).await;
+    assert_eq!(snap0["snapshots"]["count"], 0, "空库应是真实值 0，不得是 null");
+    assert_eq!(snap0["snapshots"]["bytes"], 0);
+
+    let s = state.db.create_session(dir.to_str().unwrap()).unwrap();
+    let run = state.db.create_run(&s.id, "t", None, None).unwrap();
+    let cwd = dir.join("ws");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("a.txt"), "原始内容").unwrap();
+    crate::snapshots::before_write(
+        &state.db,
+        &dir,
+        &run.id,
+        &s.id,
+        &cwd,
+        "write_file",
+        &serde_json::json!({"path": "a.txt", "content": "改后"}),
+    );
+
+    let snap = snapshot(&state).await;
+    assert_eq!(snap["snapshots"]["count"], 1);
+    assert_eq!(
+        snap["snapshots"]["bytes"],
+        12,
+        "字节数是**原文件**的实际字节数（4 个汉字 = 12 字节），与改后的内容无关"
+    );
+
+    // 撤销之后读数归零：读数跟着登记走，不留幽灵占用。
+    let _ = crate::snapshots::undo(&state.db, &run.id);
+    let snap2 = snapshot(&state).await;
+    assert_eq!(snap2["snapshots"]["count"], 0);
+    assert_eq!(snap2["snapshots"]["bytes"], 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

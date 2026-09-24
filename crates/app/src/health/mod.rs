@@ -85,6 +85,8 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     let forensic = state.db.file_stats();
     let integrity = state.db.integrity_status();
     let msgs = state.db.message_stats();
+    // 快照读数取不到（表还没建/库不可用）时报 null，不能让 /api/health 因此 500。
+    let snaps = state.db.snapshot_stats().ok();
     // -wal 显著大于主库 = 已提交数据主要停留在未合并的 WAL 中，暴露面偏大。
     // 只作可见性信号，不参与 status 判定：维护任务会把 WAL 压回主库，属可自愈的瞬态。
     let wal_dominant = db_ok && disk.wal_bytes > disk.main_bytes && disk.main_bytes > 0;
@@ -133,6 +135,14 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             // 回收上限：每会话只保留最近若干张工具图片（`db::TOOL_IMAGE_KEEP_LAST`），
             // 用户上传的图不在回收范围内。
             "images_bytes": msgs.as_ref().map(|m| m.images_bytes),
+        },
+        "snapshots": {
+            // 文件快照镜像的规模——「撤销上一条任务的改动」这项能力还有多少可用。
+            // 必须单独读数：预算淘汰是静默的，只看数据目录大小说不清是被预算清空了
+            // 还是本来就没改过文件（与 messages.images_bytes 同一教训：不可观测=没有回收）。
+            // 上界：单文件 32 MB、总量 512 MB（`snapshots::SNAPSHOT_BUDGET_BYTES`）。
+            "count": snaps.as_ref().map(|(c, _)| *c),
+            "bytes": snaps.as_ref().map(|(_, b)| *b),
         },
         "runs": {
             // 内存活跃 entry 数：长期运行下持续上涨即 entry 未释放
