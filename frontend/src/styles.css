@@ -1490,6 +1490,12 @@ button.pk-foot:hover { color: var(--accent); }
 
   /* --- 主区内容：压缩留白，充分利用屏宽 --- */
   .chat-head { padding: 10px 12px; gap: 7px; font-size: 12px; }
+  /* 触屏上改名只有顶栏这一个入口（侧栏的 .s-actions 在窄屏整排隐藏），
+     所以这里把 20px 的图标放大到可点的尺寸；hover 在触屏上不存在，
+     常显用的 .38 透明度也一并提亮，否则它看起来像不可点。 */
+  .chat-rename {
+    width: 30px; height: 30px; margin: -5px; opacity: .72;
+  }
   .chat-cwd-label { display: none; }   /* “工作目录”标签省空间（按类名，不再靠 first-child 位置） */
   .chip { max-width: 100%; flex: 1; min-width: 0; }
   .tokens-chip { gap: 6px; padding: 3px 8px; font-size: 10.5px; }
