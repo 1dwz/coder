@@ -153,6 +153,13 @@
 - 问题（实测）：一次 `computer_screenshot` 往 `messages.images` 写 **4.98 MB** base64
   （PNG 3,737,117 字节），而这一列**此前没有任何上界**。两次截图就把库从 160 KB 撑到
   10.4 MB，同时**历史重建会把这些 base64 逐条重新发给模型**——磁盘和请求体付同一笔钱。
+- 另有一处**常数级**改善（`computer::platform::encode_png`）：丢掉恒为 255 的 alpha 通道
+  （改 `ColorType::Rgb`）+ `Compression::Best` + `FilterType::Paeth` 逐行自适应滤波，
+  实测 3,737,117 → **2,815,871** 字节（base64 3.75 MB）。**只有 25%**，
+  数量级的改善靠上面的保留上限；不要因为做了编码调优就把 `TOOL_IMAGE_KEEP_LAST` 调松。
+  护栏 `截图PNG是合法RGB且比默认档明显更小`：同一份像素比两种配置（配置改回默认即红），
+  并断言解码后色彩类型是 RGB 且采样像素不错位——丢 alpha 写错就是红蓝互换，那种错
+  肉眼在测试里看不见，只能靠断言。
 - 更糟的是它**不可观测**：`messages.bytes` 有意只算 `content`+`tool_result`（不含图片），
   所以那 10 MB 在三个健康读数里谁也说不出来。现已新增 `messages.images_bytes` 单列。
 - **回收对象必须用 `kind='tool_image'` 认领，不能看正文**：同一列里也存**用户上传**的图，
