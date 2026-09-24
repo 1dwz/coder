@@ -114,12 +114,15 @@ t('0 或负数不显示：纯对话任务不该占一格', () => {
   assert.equal(fileBadge({ files_touched: -1, undoable: true }), null)
 })
 
-t('可撤销：文案指向会话里的撤销入口', () => {
+t('可撤销：说清镜像已就位，但**不**许「这一行可撤销」的诺', () => {
   const b = fileBadge({ files_touched: 3, undoable: true })
   assert.equal(b.count, 3)
   assert.equal(b.label, '改过 3 个文件')
   assert.equal(b.tone, 'ok')
-  assert.match(b.title, /可在会话里撤销/)
+  assert.match(b.title, /原始内容都已镜像/)
+  assert.match(b.title, /最近一次改动的那条任务/)
+  // 会话里的撤销入口只属于最近那条；对旧行说「可撤销」是界面兑现不了的承诺
+  assert.doesNotMatch(b.title, /可在会话里撤销/)
 })
 
 t('动过手但都没镜像成：必须如实说明无法撤销，否则用户以为功能坏了', () => {

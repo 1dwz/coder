@@ -63,13 +63,15 @@ export function oneLine(text, max = 120) {
 /// - 后端**没给** `files_touched`（旧服务 + 新前端）→ `null`。显示成「没改文件」
 ///   就是把「我不知道」伪装成「没有」，是本面板最不该犯的错。
 /// - `0` → `null`。纯对话任务占一格只会稀释信息。
-/// - `>0` 且 `undoable` → 「改过 N 个文件」，提示可撤销入口在会话里。
+/// - `>0` 且 `undoable` → 「改过 N 个文件」。**不承诺这一行可撤销**：会话里的撤销入口
+///   只属于「最近一次动过手且已结束」的那条任务，对着旧行说「可撤销」就是许了一个
+///   界面兑现不了的诺（撤销旧任务会把它之后的合法编辑一起覆盖掉，本就没有那个按钮）。
 /// - `>0` 但**不可撤销** → 文案必须说明「都没镜像成」：用户看完清单去找撤销按钮
 ///   却找不到，会以为功能坏了；超限未镜像与镜像失败是真实存在的两种情况。
 export function fileBadge(run) {
   const n = run && run.files_touched
   if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return null
   return run.undoable === true
-    ? { count: n, label: `改过 ${n} 个文件`, title: `本任务改动了 ${n} 个文件，可在会话里撤销这些改动`, tone: 'ok' }
+    ? { count: n, label: `改过 ${n} 个文件`, title: `本任务改动了 ${n} 个文件，原始内容都已镜像。撤销入口只给会话里最近一次改动的那条任务（撤销更早的会连它之后的编辑一起覆盖）`, tone: 'ok' }
     : { count: n, label: `动过 ${n} 个文件（未镜像）`, title: `本任务动过 ${n} 个文件，但都没能镜像成原始内容，因此无法撤销`, tone: 'warn' }
 }
