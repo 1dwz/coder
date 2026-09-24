@@ -857,6 +857,16 @@ button.pk-foot:hover { color: var(--accent); }
 .undo-bar .ub-files .uf-kind { flex: none; color: var(--text-dim); font-size: 11px; }
 .undo-bar .ub-files li.skip .uf-name { color: var(--text-faint); text-decoration: line-through; }
 .undo-bar .ub-files li.skip .uf-kind { color: var(--err); }
+/* 「被改过」= 撤销会吃掉任务之后的手工编辑，是警示；「未变」= 撤销对它无效，是消警。
+   两者颜色必须相反，混成一个色调就等于没区分。 */
+.undo-bar .ub-files .uf-drift {
+  flex: none; padding: 0 5px; border-radius: 5px; font-size: 11px;
+  background: rgba(208, 138, 26, .16); border: 1px solid rgba(208, 138, 26, .45); color: #d08a1a;
+}
+.undo-bar .ub-files .uf-same {
+  flex: none; padding: 0 5px; border-radius: 5px; font-size: 11px;
+  color: var(--text-faint); border: 1px solid var(--border);
+}
 /* 撤销结果说明：逐文件汇总后留在会话里，到下一次任务开始才清掉。
    放在这里而不是只弹一次 toast —— 用户点完撤销会切去看文件，需要回来还能看到「撤回了什么」。 */
 .undo-note {

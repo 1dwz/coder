@@ -6,7 +6,7 @@
 //   1) 把 `skipped_large` / `failed` 也算进「可撤销」→ 用户以为能恢复，实际什么都没发生；
 //   2) 文件名从混合分隔符的路径里切错（Windows 会话 cwd 常见 `D:/x\\y`）→ 清单上一片空白。
 import assert from 'node:assert/strict'
-import { summarizeChanges } from './runChanges.js'
+import { summarizeChanges, undoSummaryText } from './runChanges.js'
 import { getRunChanges, getSessionLastChanges } from './api.js'
 
 const cases = []
@@ -83,6 +83,93 @@ t('顺序保持后端登记顺序（撤销按逆序应用，清单要能对着�
     { path: 'D:/w/3.txt', kind: 'create' },
   ])
   assert.deepEqual(r.files.map((f) => f.name), ['1.txt', '2.txt', '3.txt'])
+})
+
+// ---------------- will_change / 摘要文案 ----------------
+
+t('will_change 三态原样透出，缺字段不得默认成「不会改动」', () => {
+  const r = summarizeChanges([
+    { path: 'a.txt', kind: 'overwrite', will_change: true },
+    { path: 'b.txt', kind: 'overwrite', will_change: false },
+    { path: 'c.txt', kind: 'overwrite' },                       // 旧服务：没有该字段
+    { path: 'd.txt', kind: 'overwrite', will_change: null },    // 后端说判不了
+  ])
+  assert.deepEqual(r.files.map((f) => f.willChange), [true, false, null, null])
+  assert.equal(r.drifted, 1)
+  assert.equal(r.unchanged, 1)
+})
+
+t('没镜像成的行不参与 will_change 计数（撤销本来就碰不到它们）', () => {
+  const r = summarizeChanges([
+    { path: 'a.txt', kind: 'skipped_large', will_change: true },
+    { path: 'b.txt', kind: 'failed', will_change: true },
+    { path: 'c.txt', kind: 'overwrite', will_change: true },
+  ])
+  assert.equal(r.mirrored, 1)
+  assert.equal(r.drifted, 1, '只有 overwrite 那行算')
+})
+
+t('摘要文案跟着事实走：全未变时说「不会改动任何文件」', () => {
+  const sum = summarizeChanges([
+    { path: 'a.txt', kind: 'overwrite', will_change: false },
+    { path: 'b.txt', kind: 'create', will_change: false },
+  ])
+  const text = undoSummaryText(sum)
+  assert.match(text, /与任务开始前一致/)
+  assert.match(text, /不会改动任何文件/)
+  assert.doesNotMatch(text, /覆盖掉/, '没有任何文件被改动过时不许吓用户')
+})
+
+t('有文件此后又被改过时，必须把后果写在按下之前', () => {
+  const sum = summarizeChanges([
+    { path: 'a.txt', kind: 'overwrite', will_change: true },
+    { path: 'b.txt', kind: 'overwrite', will_change: false },
+  ])
+  const text = undoSummaryText(sum)
+  assert.match(text, /其中 1 个此后又被改过/)
+  assert.match(text, /撤销会覆盖掉那些改动/)
+})
+
+t('判不了时不假装安全：明说「判不了」并给出可能的后果', () => {
+  const sum = summarizeChanges([{ path: 'a.txt', kind: 'overwrite' }])
+  const text = undoSummaryText(sum)
+  assert.match(text, /判不了/)
+  assert.doesNotMatch(text, /一致|不会改动任何文件/, '没比较过就不许说撤销安全')
+  // 兜底文案必须与「有偏离」那条不同形：新旧 bundle 撞出同一串字符时，
+  // 缓存问题会被误读成功能问题（真踩过，见 .coder/memory/文件快照与撤销.md）。
+  assert.doesNotMatch(text, /^上一条任务改动了 1 个文件$/)
+})
+
+t('未镜像的补充说明在四种文案里都不丢', () => {
+  const cases = [
+    // 有偏离
+    [
+      { path: 'a.txt', kind: 'overwrite', will_change: true },
+      { path: 'b.txt', kind: 'skipped_large' },
+    ],
+    // 全部与镜像一致
+    [
+      { path: 'a.txt', kind: 'overwrite', will_change: false },
+      { path: 'b.txt', kind: 'failed' },
+    ],
+    // 判不了
+    [
+      { path: 'a.txt', kind: 'overwrite' },
+      { path: 'b.txt', kind: 'skipped_large' },
+    ],
+    // 一条都没改动（只有未镜像登记）
+    [{ path: 'b.txt', kind: 'skipped_large' }],
+  ]
+  for (const rows of cases) {
+    const text = undoSummaryText(summarizeChanges(rows))
+    assert.match(text, /另有 1 处未镜像/, `${JSON.stringify(rows)} → ${text}`)
+  }
+})
+
+t('脏输入下摘要也不炸', () => {
+  assert.match(undoSummaryText(summarizeChanges(null)), /没有改动文件/)
+  assert.match(undoSummaryText({}), /没有改动文件/)
+  assert.match(undoSummaryText(undefined), /没有改动文件/)
 })
 
 // 两个端点的路径必须与后端注册逐字一致：撤销条在「刚结束」与「重开会话」两条路径上

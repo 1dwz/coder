@@ -629,7 +629,7 @@ pub(super) async fn run_changes(
         Ok(c) => c,
         Err(e) => return server_err(e),
     };
-    changes_payload(run_id, changes)
+    changes_payload(run_id, changes).await
 }
 
 /// 会话里「最近一次动过文件、且已经结束」的任务的改动清单
@@ -647,25 +647,55 @@ pub(super) async fn session_last_changes(
 ) -> Response {
     let run_id = match state.db.latest_snapshot_run_in_session(&session_id) {
         Ok(Some(id)) => id,
-        Ok(None) => return changes_payload(String::new(), Vec::new()),
+        Ok(None) => return changes_payload(String::new(), Vec::new()).await,
         Err(e) => return server_err(e),
     };
     let changes = match state.db.list_file_snapshots(&run_id) {
         Ok(c) => c,
         Err(e) => return server_err(e),
     };
-    changes_payload(run_id, changes)
+    changes_payload(run_id, changes).await
+}
+
+/// `GET /changes` 的一行：登记行原样 + `will_change`。
+///
+/// 用 `flatten` 而不是 `serde_json::to_value` 再塞字段：后者要把序列化失败折叠成
+/// `Value::Null`，等于让一行改动清单静默变成 `null` 交给前端。
+#[derive(serde::Serialize)]
+struct ChangeRow {
+    #[serde(flatten)]
+    snapshot: crate::db::FileSnapshot,
+    will_change: Option<bool>,
 }
 
 /// 改动清单的统一载荷。`undoable` 只认「当初真的镜像成了」的两种 kind——
 /// 全都没镜像成时应回答「不能撤」，而不是给前端一个按下去什么都没发生的按钮。
-fn changes_payload(run_id: String, changes: Vec<crate::db::FileSnapshot>) -> Response {
+async fn changes_payload(run_id: String, changes: Vec<crate::db::FileSnapshot>) -> Response {
     let undoable = changes
         .iter()
         .any(|c| crate::snapshots::is_recoverable(&c.kind));
+    // `will_change` 要碰磁盘（必要时逐字节比镜像与目标），而本端点在**每次打开会话**时
+    // 都会被调用（撤销入口靠它恢复）。直接在 async 处理器里读会占住 tokio worker，
+    // 单文件上限 8 MB × 每任务几十条就是几百毫秒的同步 IO —— 交给 spawn_blocking。
+    let rows = tokio::task::spawn_blocking(move || {
+        changes
+            .into_iter()
+            .map(|c| ChangeRow {
+                will_change: crate::snapshots::will_change(&c),
+                snapshot: c,
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let rows = match rows {
+        // 比对任务没跑成（阻塞池 shut down / panic）：如实 500。
+        // 塌成空清单会被前端读成「这条任务没动过文件」，那是把故障伪装成健康。
+        Ok(v) => v,
+        Err(e) => return server_err(anyhow::Error::from(e)),
+    };
     Json(serde_json::json!({
         "run_id": if run_id.is_empty() { serde_json::Value::Null } else { serde_json::Value::from(run_id) },
-        "changes": changes,
+        "changes": rows,
         "undoable": undoable,
     }))
     .into_response()

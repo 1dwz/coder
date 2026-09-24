@@ -34,7 +34,7 @@ import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
-import { summarizeChanges } from './runChanges.js'
+import { summarizeChanges, undoSummaryText } from './runChanges.js'
 import {
   baseTitle, canNotify, notificationBody, permissionText, shouldCountUnseen, titleWithBadge,
 } from './unseen.js'
@@ -1936,13 +1936,20 @@ export default function App() {
   // 这句话必须写在确认框里，而不是等用户发现。
   async function handleUndoChanges() {
     if (!undoInfo) return
-    const { runId, mirrored, unmirrored, files } = undoInfo
+    const { runId, mirrored, unmirrored, files, drifted, unchanged } = undoInfo
     const extra = unmirrored ? `；另有 ${unmirrored} 处当初未镜像（超限或失败），撤销对它们无效` : ''
     const listed = files.slice(0, 8).map((f) => f.name).join('、') + (files.length > 8 ? '…' : '')
+    // 警告要具体到「哪几个文件真的会被覆盖」。原来一律写「你手工改过的内容也会被覆盖」，
+    // 可当所有文件都与镜像一致时，撤销其实什么都不会改动 —— 虚假警告会让用户不相信真警告。
+    const risk = drifted > 0
+      ? `注意：其中 ${drifted} 个文件在任务之后又被改过，撤销会覆盖掉那些改动，且这一步无法再撤销。`
+      : (unchanged === mirrored && mirrored > 0
+        ? '这些文件当前内容与任务开始前一致，撤销不会改动任何内容。'
+        : '注意：任务结束后你手工改过的内容也会被覆盖，且这一步无法再撤销。')
     if (!window.confirm(
       `撤销上一条任务对 ${mirrored} 个文件的改动？（${listed}）\n`
       + `文件会回到任务开始前的样子${extra}。\n`
-      + '注意：任务结束后你手工改过的内容也会被覆盖，且这一步无法再撤销。',
+      + risk,
     )) return
     setUndoInfo(null)
     try {
@@ -2440,8 +2447,7 @@ export default function App() {
               <div className="undo-bar">
                 <div className="ub-row">
                   <span className="ub-text">
-                    上一条任务改动了 {undoInfo.mirrored} 个文件
-                    {undoInfo.unmirrored ? `（另有 ${undoInfo.unmirrored} 处未镜像，撤销不回来）` : ''}
+                    {undoSummaryText(undoInfo)}
                   </span>
                   <button
                     type="button"
@@ -2469,6 +2475,14 @@ export default function App() {
                       <li key={f.path} className={f.recoverable ? '' : 'skip'} title={f.path}>
                         <span className="uf-name">{f.name || f.path}</span>
                         {!!f.dir && <span className="uf-dir">{f.dir}</span>}
+                        {/* 三态各有说法：`被改过` 是必须按下之前就看到的后果，`未变` 说明撤销
+                            对它无效（空操作），而 null（后端判不了/没镜像）什么都不标——不猜。 */}
+                        {f.willChange === true && (
+                          <span className="uf-drift" title="任务之后这个文件又被改过，撤销会覆盖掉那些改动">被改过</span>
+                        )}
+                        {f.willChange === false && (
+                          <span className="uf-same" title="当前内容与任务开始前一致，撤销对它是什么都不会做的事">未变</span>
+                        )}
                         <span className="uf-kind">{f.label}</span>
                       </li>
                     ))}

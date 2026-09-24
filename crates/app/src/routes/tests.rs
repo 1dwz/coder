@@ -1210,3 +1210,53 @@ async fn 会话探针把存在不存在与库故障分成三种答案() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `GET /runs/:id/changes` 每条改动都要带 `will_change`：用户在按下撤销之前，
+/// 需要知道「撤销会不会真的改动这个文件」——一致时是空操作，偏离时会吃掉其后的手工编辑。
+/// 这里用真文件走一遍两种情形，而不是只断言字段存在（存在但永远是 null 也算"有字段"）。
+#[tokio::test]
+async fn 改动清单给出撤销会不会真的改动磁盘() {
+    use axum::body::to_bytes;
+
+    let (state, dir) = crate::test_support::state("changes-will-change");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "改一个文件", None, None).unwrap();
+
+    let file = dir.join("a.txt");
+    let backup = dir.join("a.txt.mirror");
+    std::fs::write(&file, "原始内容").unwrap();
+    std::fs::write(&backup, "原始内容").unwrap();
+    db.record_file_snapshot(
+        &run.id,
+        &sid,
+        &file.to_string_lossy(),
+        crate::snapshots::KIND_OVERWRITE,
+        Some(&backup.to_string_lossy()),
+        Some(12),
+    )
+    .unwrap();
+    db.finish_run(&run.id, "done", None).unwrap();
+
+    let call = || async {
+        let resp = runs::run_changes(State(state.clone()), AxumPath(run.id.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        serde_json::from_slice::<serde_json::Value>(
+            &to_bytes(resp.into_body(), 256 * 1024).await.unwrap(),
+        )
+        .unwrap()
+    };
+
+    let v = call().await;
+    assert_eq!(
+        v["changes"][0]["will_change"], false,
+        "内容与镜像一致时撤销是空操作: {v}"
+    );
+
+    // 任务之后又被人手工改过 → 撤销会覆盖掉这次手工编辑，必须在按下之前就看见
+    std::fs::write(&file, "任务之后手工改的内容").unwrap();
+    let v = call().await;
+    assert_eq!(v["changes"][0]["will_change"], true, "{v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

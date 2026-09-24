@@ -419,3 +419,75 @@ fn 批量统计按可撤销判据给出每条任务的改动数() {
     // 空输入不查库（列表页常见：一条任务都还没有）
     assert!(db.file_change_counts(&[]).unwrap().is_empty());
 }
+
+/// 「撤销这条会不会真的改动磁盘」的三态，必须与 `undo_one` 实际做的事一致。
+///
+/// 这是按下撤销前唯一有用的警示：内容与镜像一致时撤销是空操作（不必吓用户），
+/// 已经偏离时撤销会**吃掉其后的手工编辑**（必须说清楚）。
+#[test]
+fn 判定撤销是否会改动磁盘() {
+    let dir = test_support::fresh_temp_dir("snap-will-change");
+    let file = dir.join("a.txt");
+    let backup = dir.join("a.bak");
+    std::fs::write(&file, "原始内容").unwrap();
+    std::fs::write(&backup, "原始内容").unwrap();
+
+    let row = |kind: &str, path: &str, bak: Option<&str>| FileSnapshot {
+        id: 1,
+        run_id: "r".into(),
+        session_id: "s".into(),
+        path: path.into(),
+        kind: kind.into(),
+        backup: bak.map(|s| s.into()),
+        bytes: Some(12),
+        created_at: "now".into(),
+    };
+    let p = file.to_string_lossy().to_string();
+    let b = backup.to_string_lossy().to_string();
+
+    // overwrite + 内容一致 → 撤销是空操作
+    assert_eq!(will_change(&row(KIND_OVERWRITE, &p, Some(&b))), Some(false));
+    // 文件后来被改过 → 撤销会覆盖掉新内容
+    std::fs::write(&file, "任务之后手工改的更长内容").unwrap();
+    assert_eq!(will_change(&row(KIND_OVERWRITE, &p, Some(&b))), Some(true));
+    // 文件被删了 → 撤销会把它写回来，同样是「有改动」
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(will_change(&row(KIND_OVERWRITE, &p, Some(&b))), Some(true));
+    // 登记里没有镜像路径 → 判不了（undo_one 这里会给 Untouched）
+    assert_eq!(will_change(&row(KIND_OVERWRITE, &p, None)), None);
+    // 没镜像成的两种占位 → 撤销对它无能为力，不是「会改动」
+    assert_eq!(will_change(&row(KIND_SKIPPED_LARGE, &p, None)), None);
+    assert_eq!(will_change(&row(KIND_FAILED, &p, None)), None);
+
+    // create：文件还在 → 撤销会删掉它；已经不在了 → 什么都不会发生
+    std::fs::write(&file, "whatever").unwrap();
+    assert_eq!(will_change(&row(KIND_CREATE, &p, None)), Some(true));
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(will_change(&row(KIND_CREATE, &p, None)), Some(false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 超过比较上限时如实报「判不了」，而不是把一次列表请求变成几百 MB 的读取；
+/// 也**不许**把「判不了」写成 `false`（那等于断言「没变化，放心撤」）。
+#[test]
+fn 超大文件不比较而是报判不了() {
+    let dir = test_support::fresh_temp_dir("snap-will-change-big");
+    let file = dir.join("big.bin");
+    let backup = dir.join("big.bak");
+    let big = vec![7u8; (DRIFT_COMPARE_LIMIT + 1) as usize];
+    std::fs::write(&file, &big).unwrap();
+    std::fs::write(&backup, &big).unwrap();
+    let row = FileSnapshot {
+        id: 1,
+        run_id: "r".into(),
+        session_id: "s".into(),
+        path: file.to_string_lossy().to_string(),
+        kind: KIND_OVERWRITE.into(),
+        backup: Some(backup.to_string_lossy().to_string()),
+        bytes: None,
+        created_at: "now".into(),
+    };
+    assert_eq!(will_change(&row), None, "超限必须是 null");
+    let _ = std::fs::remove_dir_all(&dir);
+}

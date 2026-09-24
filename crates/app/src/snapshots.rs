@@ -27,6 +27,55 @@ pub const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
 /// 7x24 服务器上这必须是**有界**的：任务不会因为没人点撤销而停止产生快照。
 pub const SNAPSHOT_BUDGET_BYTES: i64 = 512 * 1024 * 1024;
 
+/// 逐字节比较「当前文件 vs 镜像」的单文件上限。
+///
+/// 为什么要有：`GET /runs/:id/changes` 在**每次打开会话**时都会被调用（撤销入口要靠它恢复），
+/// 而快照单文件上限是 32 MB —— 不设比较上限就等于让一次列表请求去读几百 MB 磁盘。
+/// 超限时报 `None`（不知道），**不报** `false`（不用比也没变化）。
+const DRIFT_COMPARE_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// 撤销这一条**会不会真的改动磁盘**（`GET /changes` 里给前端当警示用）。
+///
+/// 回答的是按下撤销前唯一有用的那个问题：这个文件自任务开始后就没人动过吗？
+/// - `Some(false)` 内容与镜像一致（或 `create` 的文件已经不在了）→ 撤销对它是空操作；
+/// - `Some(true)`  已经偏离 → 撤销会把它覆盖回任务开始前的样子，**其后的手工编辑会丢**；
+/// - `None`        判不了（超过 [`DRIFT_COMPARE_LIMIT`]、读取出错、或本就没镜像）。
+///
+/// 判据与 [`undo_one`] 实际做的事一一对应，别在这里另造一套语义。
+pub fn will_change(s: &FileSnapshot) -> Option<bool> {
+    match s.kind.as_str() {
+        // 任务新建的文件：还在 → 撤销会删掉它；已不在 → 目标状态已达成，什么都不会发生。
+        KIND_CREATE => Some(Path::new(&s.path).exists()),
+        KIND_OVERWRITE => {
+            let backup = s.backup.as_deref()?;
+            let Ok(a) = std::fs::metadata(backup) else {
+                // 镜像本身不见了：撤销会报 Errored，这里如实说「判不了」。
+                return None;
+            };
+            let Ok(b) = std::fs::metadata(&s.path) else {
+                // 目标文件当前不存在 → 撤销会把镜像写回去，**是**一次真实改动。
+                return Some(true);
+            };
+            // 超过比较上限就放弃比对：宁可报 null，也不让一次列表请求读几十 MB。
+            if a.len() > DRIFT_COMPARE_LIMIT || b.len() > DRIFT_COMPARE_LIMIT {
+                return None;
+            }
+            // 长度都不同，无需读内容即可断定不同（多数情况走这条，零额外 IO）。
+            if a.len() != b.len() {
+                return Some(true);
+            }
+            Some(!files_equal(backup, &s.path)?)
+        }
+        // 当初就没镜像成：撤销对它无能为力，谈不上改动。
+        _ => None,
+    }
+}
+
+/// 两个路径的逐字节比较。任何 IO 失败都返回 `None`（判不了 ≠ 相同）。
+fn files_equal(a: &str, b: &str) -> Option<bool> {
+    Some(std::fs::read(a).ok()? == std::fs::read(b).ok()?)
+}
+
 /// 快照根目录（`<数据目录>/snapshots`）。
 pub fn root(data_dir: &Path) -> PathBuf {
     data_dir.join("snapshots")
