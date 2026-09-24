@@ -145,6 +145,33 @@
   failed 且带「中断」原因，done 必须原样不动；且幂等）。
 - 测试装配抽成 `subagent::tests::test_state(tag)`，避免每个用例复制同一段 `AppState` 构造。
 
+### 工具图片（`messages.images`）的有界性（2026-09-25 已处理）
+
+- 位置：`db/mod.rs`（`TOOL_IMAGE_KEEP_LAST` / `prune_tool_images_on` / `Db::prune_tool_images` /
+  `tool_image_states`），写入侧在 `agent/mod.rs::persist_tool_results`，
+  启动与周期回收分别挂在 `Db::open` 与 `Db::maintain_storage`。
+- 问题（实测）：一次 `computer_screenshot` 往 `messages.images` 写 **4.98 MB** base64
+  （PNG 3,737,117 字节），而这一列**此前没有任何上界**。两次截图就把库从 160 KB 撑到
+  10.4 MB，同时**历史重建会把这些 base64 逐条重新发给模型**——磁盘和请求体付同一笔钱。
+- 更糟的是它**不可观测**：`messages.bytes` 有意只算 `content`+`tool_result`（不含图片），
+  所以那 10 MB 在三个健康读数里谁也说不出来。现已新增 `messages.images_bytes` 单列。
+- **回收对象必须用 `kind='tool_image'` 认领，不能看正文**：同一列里也存**用户上传**的图，
+  那种图丢了就回不来（工具截图重拍一张就有）。`kind` 是这个机制与新代码同时引入的，
+  因此 `migrate_legacy_schema` 里有一次性归位（按正文固定形状 `[工具 % 返回图片，以下为图片内容]`
+  反标——该形状只由 `persist_tool_results` 一处生成），否则线上既有数据永远回收不掉。
+- **两件事都要做，只做一件是假收敛**：
+  1. 库里 `images=NULL` 并在正文后追加一句回收说明（人和模型都看得懂图片为什么没了）；
+  2. **同步清内存 `messages`**——发给模型的是它，不是库。判据用
+     `Db::tool_image_states(session_id)` 的 `(行 id, 图片是否仍在)`，靠 `messages[i] ↔ msg_ids[i]`
+     对齐；用正文前缀在内存里认「这条是工具图」会在改文案时静默失效并波及用户的图。
+- 取值 3 的依据：最近三张画面仍在上下文里，更早的那张拍到的是已经过去的屏幕状态；
+  模型要看当前画面随时可以再截（`computer_screenshot` 幂等）。
+- 回归测试：`工具图片超出保留上限时回收更早的base64`、
+  `回收只碰工具图片_用户上传的图与别的会话都不动`（含幂等：第二次回收必须返回 0，
+  否则会重复追加说明）、`旧库工具图片重新打开时归位并回收`、
+  端到端 `工具图片超限后库与请求体一起收敛`（断言 stub 收到的**请求体**里只剩 3 个
+  `image_url` 分片——把两处实现分别关掉都能让对应断言变红，已实测）。
+
 ## 已核实为安全、不要误改的点
 
 - **`put_settings` 无需额外大小限制**：`axum` 0.7 的 `Json` 提取器自带 `DefaultBodyLimit` = 2 MiB，

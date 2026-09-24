@@ -2509,6 +2509,9 @@ fn persist_tool_results(
                         images: Some(
                             &serde_json::to_string(&tool_images).unwrap_or_default(),
                         ),
+                        // 标成工具图片：这是它与用户上传的图**唯一**的结构化区别，
+                        // 保留上限据此只回收前者（用户上传的图丢了回不来）。
+                        kind: Some(crate::db::TOOL_IMAGE_MESSAGE_KIND),
                         ..NewMessage::default()
                     },
                 )
@@ -2522,6 +2525,31 @@ fn persist_tool_results(
                 images: tool_images,
             });
             msg_ids.push(img_msg_id);
+            // 回收超出上限的工具图片（单张全屏截图 base64 实测约 4.98 MB）。
+            // 当场做、不等小时级维护：一次连拍几十张的任务会先把库撑起来。
+            if let Err(e) = state.db.prune_tool_images(session_id) {
+                tracing::warn!(session = %session_id, "工具图片回收失败（下轮维护重试）: {e:#}");
+            }
+            // **内存历史也要跟上**：发给模型的是 `messages`，不是库。只回收库里而不清内存，
+            // 本 run 剩下的每一轮仍然会带上全部历史截图（几十 MB 的请求体）。
+            // 判据取自库里的 `kind`：`ChatMessage` 没有 kind，用正文前缀去认会在改文案时
+            // 静默失效，还有把**用户上传**的图一起清掉的风险（那些不在这张表里，天然不会被波及）。
+            match state.db.tool_image_states(session_id) {
+                Ok(states) => {
+                    for (i, m) in messages.iter_mut().enumerate() {
+                        if m.images.is_empty() {
+                            continue;
+                        }
+                        let Some(id) = msg_ids.get(i).copied().flatten() else {
+                            continue;
+                        };
+                        if states.iter().any(|(sid, kept)| *sid == id && !*kept) {
+                            m.images.clear();
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!(session = %session_id, "读取工具图片状态失败（本轮仍会带着已回收的旧图）: {e:#}"),
+            }
         }
     }
     true

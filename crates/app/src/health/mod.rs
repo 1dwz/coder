@@ -128,6 +128,11 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "total": msgs.as_ref().map(|m| m.total),
             "superseded": msgs.as_ref().map(|m| m.superseded),
             "bytes": msgs.as_ref().map(|m| m.bytes),
+            // 图片 base64 的合计，与 `bytes` **分开**报：混在一起就看不出「库是被图片撑大的」。
+            // 实测两次 `computer_screenshot` 写入 9.97 MB，而同期 `bytes` 只有 35 KB。
+            // 回收上限：每会话只保留最近若干张工具图片（`db::TOOL_IMAGE_KEEP_LAST`），
+            // 用户上传的图不在回收范围内。
+            "images_bytes": msgs.as_ref().map(|m| m.images_bytes),
         },
         "runs": {
             // 内存活跃 entry 数：长期运行下持续上涨即 entry 未释放

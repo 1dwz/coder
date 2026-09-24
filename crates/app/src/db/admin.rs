@@ -76,13 +76,16 @@ impl Db {
     ///
     /// 本读数把这件事变成可观测信号（对齐 7x24 标准的「资源占用必须可观测」），
     /// 判读方法：`superseded` 占比持续上升且 `bytes` 单增，即为「压缩在累积死重」。
-    /// `bytes` 只统计正文与工具结果两列（历史的主体），不含图片 base64。
+    /// `bytes` 只统计正文与工具结果两列（历史的主体），**图片单列在 `images_bytes`**：
+    /// 二者必须分开看，否则「两次截图写进 9.97 MB」这种事在 `bytes` 上完全不可见
+    /// （实测同期 `bytes` 只有 35 KB）。
     pub fn message_stats(&self) -> Option<MessageStats> {
         self.lock().ok().and_then(|c| {
             c.query_row(
                 "SELECT COUNT(*),
                             COALESCE(SUM(CASE WHEN superseded_by IS NOT NULL THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(LENGTH(COALESCE(content,'')) + LENGTH(COALESCE(tool_result,''))), 0)
+                            COALESCE(SUM(LENGTH(COALESCE(content,'')) + LENGTH(COALESCE(tool_result,''))), 0),
+                            COALESCE(SUM(LENGTH(COALESCE(images,''))), 0)
                      FROM messages",
                 [],
                 |r| {
@@ -90,6 +93,7 @@ impl Db {
                         total: r.get(0)?,
                         superseded: r.get(1)?,
                         bytes: r.get(2)?,
+                        images_bytes: r.get(3)?,
                     })
                 },
             )
@@ -202,6 +206,13 @@ impl Db {
             // （旧写法 `let _ = ...?` 实际是「遇错即中止整轮维护」，语义与直觉相反）。
             if let Err(e) = prune_orphan_subagent_runs(&conn) {
                 tracing::warn!("孤儿子代理记录回收失败（下轮维护重试）: {e:#}");
+            }
+            // 回收超出保留上限的**工具图片**（单张全屏截图 base64 约 4.98 MB，且历史重建会
+            // 逐条重新发给模型）。写入侧每会话已即时收敛，这里兜住异常残留与老库既有数据。
+            match prune_tool_images_on(&conn, TOOL_IMAGE_KEEP_LAST) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(count = n, "维护：回收超出上限的工具图片"),
+                Err(e) => tracing::warn!("工具图片回收失败（下轮维护重试）: {e:#}"),
             }
         }
         self.quick_check()?;

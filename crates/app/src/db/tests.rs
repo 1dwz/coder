@@ -456,6 +456,119 @@ use super::*;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 一条工具图片消息（`kind='tool_image'`）。
+    fn tool_image<'a>(text: &'a str, b64: &'a str) -> NewMessage<'a> {
+        NewMessage {
+            role: "user",
+            content: Some(text),
+            images: Some(b64),
+            kind: Some(TOOL_IMAGE_MESSAGE_KIND),
+            ..NewMessage::default()
+        }
+    }
+
+    /// 工具图片只保留最近 `TOOL_IMAGE_KEEP_LAST` 张，更早的回收 base64。
+    ///
+    /// 钉的是实测缺陷：一个会话里两次 `computer_screenshot` 就往 `messages.images` 写了
+    /// 9.97 MB（单张约 4.98 MB），而历史重建会把这些 base64 **逐条重新发给模型**。
+    #[test]
+    fn 工具图片超出保留上限时回收更早的base64() {
+        let dir = std::env::temp_dir().join("coder-test-image-prune");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\image-prune").unwrap();
+
+        let n = TOOL_IMAGE_KEEP_LAST + 2;
+        for i in 0..n {
+            let text = format!("[工具 computer_screenshot 返回图片，以下为图片内容] #{i}");
+            let b64 = format!(r#"[{{"data":"IMG{i}"}}]"#);
+            db.insert_message(&s.id, tool_image(&text, &b64)).unwrap();
+        }
+
+        let reclaimed = db.prune_tool_images(&s.id).unwrap();
+        assert_eq!(reclaimed, 2, "只应回收最旧的两张，实际 {reclaimed}");
+
+        let msgs = db.list_messages(&s.id).unwrap();
+        let images: Vec<&Message> = msgs
+            .iter()
+            .filter(|m| m.kind.as_deref() == Some(TOOL_IMAGE_MESSAGE_KIND))
+            .collect();
+        assert_eq!(images.len(), n as usize);
+        let keep_from = images.len() - TOOL_IMAGE_KEEP_LAST as usize;
+        for (i, m) in images.iter().enumerate() {
+            let c = m.content.clone().unwrap_or_default();
+            if i < keep_from {
+                assert!(
+                    m.images.as_ref().filter(|s| !s.is_empty()).is_none(),
+                    "第 {i} 张是最旧的，必须清掉 base64（否则库与请求体都在为它付钱）"
+                );
+                assert!(c.contains("已回收"), "正文要说明图片为什么没了: {c}");
+                assert!(c.contains(&format!("#{i}")), "原始说明不得丢失: {c}");
+            } else {
+                assert!(m.images.is_some(), "最新 {TOOL_IMAGE_KEEP_LAST} 张必须保留图片");
+                assert!(!c.contains("已回收"), "保留下来的行不得被改写正文: {c}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **用户上传的图**不在回收范围内（重拍不回来），且回收必须幂等、不得跨会话。
+    #[test]
+    fn 回收只碰工具图片_用户上传的图与别的会话都不动() {
+        let dir = std::env::temp_dir().join("coder-test-image-prune-scope");
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::open(&dir).unwrap();
+        let s = db.create_session(r"D:\tmp\scope-a").unwrap();
+        let other = db.create_session(r"D:\tmp\scope-b").unwrap();
+
+        db.insert_message(
+            &s.id,
+            NewMessage::user("这是我截的报错图")
+                .with_images(Some(r#"[{"mime":"image/png","data":"USER1"}]"#)),
+        )
+        .unwrap();
+        for i in 0..TOOL_IMAGE_KEEP_LAST + 3 {
+            db.insert_message(
+                &s.id,
+                tool_image(&format!("图 {i}"), &format!(r#"[{{"data":"A{i}"}}]"#)),
+            )
+            .unwrap();
+        }
+        // 另一个会话只放一张，也必须是工具图片（否则它不该被本会话的上限波及）
+        db.insert_message(
+            &other.id,
+            tool_image("别会话的图", r#"[{"data":"B0"}]"#),
+        )
+        .unwrap();
+
+        let first = db.prune_tool_images(&s.id).unwrap();
+        assert_eq!(first, 3, "本会话超出的三张应被回收");
+        let a = db.list_messages(&s.id).unwrap();
+        let user_row = a
+            .iter()
+            .find(|m| m.content.as_deref() == Some("这是我截的报错图"))
+            .expect("用户上传的那条");
+        assert_eq!(
+            user_row.images.as_deref(),
+            Some(r#"[{"mime":"image/png","data":"USER1"}]"#),
+            "用户上传的图没有 kind，绝不能被工具图片的上限波及"
+        );
+        assert!(
+            db.list_messages(&other.id)
+                .unwrap()
+                .iter()
+                .any(|m| m.images.is_some()),
+            "按会话分窗：别的会话只有 1 张，未超上限"
+        );
+        assert_eq!(
+            db.prune_tool_images(&s.id).unwrap(),
+            0,
+            "第二次不得再改动任何行（否则会重复追加回收说明）"
+        );
+        assert_eq!(db.prune_tool_images(&other.id).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 会话仍有活跃任务时，未返回的 tool 是进行中，不是中断。
     ///
     /// 反例（2026-09-21 实测）：进程一直活着，`spawn_subagent` 跑了十几分钟尚未返回，
@@ -2004,3 +2117,61 @@ use super::*;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    /// 旧库（上一版二进制写的、没有 `kind` 的工具图片）在重新打开时被归位并回收。
+    ///
+    /// 钉的是「修了龙头忘了水池」：回收按 `kind` 认领对象，而 `kind` 与新机制同时引入，
+    /// 不回填则线上库里已经躺着的截图（实测两次 `computer_screenshot` = 9.97 MB）永远回收不掉。
+    #[test]
+    fn 旧库工具图片重新打开时归位并回收() {
+        let dir = std::env::temp_dir().join("coder-test-image-legacy-tag");
+        let _ = std::fs::remove_dir_all(&dir);
+        let s;
+        {
+            let db = Db::open(&dir).unwrap();
+            s = db.create_session(r"D:\tmp\legacy-tag").unwrap();
+            // 模拟上一版二进制：同一条正文形状，但 kind 为空
+            for i in 0..TOOL_IMAGE_KEEP_LAST + 2 {
+                let text = "[工具 computer_screenshot 返回图片，以下为图片内容]";
+                let b64 = format!(r#"[{{"data":"OLD{i}"}}]"#);
+                db.insert_message(
+                    &s.id,
+                    NewMessage {
+                        role: "user",
+                        content: Some(text),
+                        images: Some(&b64),
+                        ..NewMessage::default()
+                    },
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                db.tool_image_states(&s.id).unwrap().len(),
+                0,
+                "没打标记时本机制不该认领这些行"
+            );
+        }
+
+        // 重新打开 = 走一遍 `migrate_legacy_schema` + 启动期回收
+        let db = Db::open(&dir).unwrap();
+        let states = db.tool_image_states(&s.id).unwrap();
+        assert_eq!(
+            states.len(),
+            (TOOL_IMAGE_KEEP_LAST + 2) as usize,
+            "旧行必须被归位为工具图片，否则永远回收不掉"
+        );
+        assert_eq!(
+            states.iter().filter(|(_, kept)| *kept).count(),
+            TOOL_IMAGE_KEEP_LAST as usize,
+            "归位后当场就该收敛到上限"
+        );
+        // 归位判据不得波及用户上传的图（正文形状不同）
+        let msgs = db.list_messages(&s.id).unwrap();
+        assert!(
+            msgs.iter()
+                .filter(|m| m.kind.as_deref() == Some(TOOL_IMAGE_MESSAGE_KIND))
+                .all(|m| m.content.as_deref().unwrap_or_default().contains("返回图片")),
+            "只有工具那条形制的消息才允许被归位"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }

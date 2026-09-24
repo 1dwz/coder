@@ -66,6 +66,25 @@ pub const CONTEXT_MESSAGE_KIND: &str = "context";
 /// 与普通 user 消息的唯一区别就是这个标记，模型侧完全按普通 user 消息处理。
 pub const INPUT_MESSAGE_KIND: &str = "input";
 
+/// 工具返回的图片所补写的那条 user 消息（`messages.kind`）。
+///
+/// 为什么需要这个标记：它是「**图片由工具产生、随时可重拍**」与「**图片由用户上传、丢了就没了**」
+/// 之间唯一的结构化区别。工具图片的保留上限（[`Db::prune_tool_images`]）只能回收前者；
+/// 若靠正文前缀去猜，改一次文案就静默失效（把用户上传的图也回收掉）。
+pub const TOOL_IMAGE_MESSAGE_KIND: &str = "tool_image";
+
+/// 每个会话保留的**工具图片**条数上限（超出的旧图回收 base64，保留文字说明）。
+///
+/// 取值依据：一条全屏截图的 base64 实测约 **4.98 MB**（PNG 3,737,117 字节），
+/// 而它同时是**磁盘**与**每次请求体**两笔开销——历史重建会把所有图重新发给模型，
+/// 10 张就是 50 MB 的请求。取 3 的含义是「最近三张画面仍在上下文里，更早的那张拍到的是
+/// 已经过去的屏幕状态」，模型要看当前画面随时可以再截一次（`computer_screenshot` 幂等）。
+pub const TOOL_IMAGE_KEEP_LAST: i64 = 3;
+
+/// 工具图片被回收后追加在原正文后的一句说明（同时给模型和看界面的人）。
+pub const TOOL_IMAGE_RECLAIMED_NOTE: &str =
+    "\n（该图片已回收：会话内只保留最近 3 张工具图片。需要看当前画面请重新截图。）";
+
 /// 会话列表单次返回的**硬上限**（条）。侧栏只需要近期会话；无上限时
 /// `list_sessions_with_runs` 会把整个 sessions 表拉进内存并序列化给前端，
 /// 随运行时间线性增长（7x24 要求内存有界）。取 500：远超实际使用量，
@@ -597,6 +616,13 @@ impl Db {
         // 失败只告警不阻断建库：孤儿行由下轮维护继续回收，不应让服务起不来。
         if let Err(e) = prune_orphan_subagent_runs(&conn) {
             tracing::warn!("启动期孤儿子代理记录回收失败（下轮维护重试）: {e:#}");
+        }
+        // 老库既有的超量工具图片就地回收（单张全屏截图 base64 约 4.98 MB）。
+        // 此后由写入侧的每会话收敛与周期维护兜住，见 [`prune_tool_images_on`]。
+        match prune_tool_images_on(&conn, TOOL_IMAGE_KEEP_LAST) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(count = n, "启动维护：回收超出上限的工具图片"),
+            Err(e) => tracing::warn!("启动期工具图片回收失败（下轮维护重试）: {e:#}"),
         }
         reclaim_free_pages(&conn)?;
         // 完整性校验（页级结构 + 索引一致性）：`SELECT 1` 探针发现不了断电/部分写造成的页级
@@ -2028,8 +2054,16 @@ pub struct MessageStats {
     /// 其中已被压缩取代（`superseded_by IS NOT NULL`）的行数。
     /// 这些行不再进入模型上下文，但按设计保留供 UI/审计查看，故随压缩次数只增不减。
     pub superseded: i64,
-    /// 正文与工具结果的字符数合计（历史的逻辑体积，不含图片 base64）
+    /// 正文与工具结果的字符数合计（历史的逻辑体积，**不含**图片 base64）
     pub bytes: i64,
+    /// `messages.images` 列的字符数合计（图片 base64）。
+    ///
+    /// 为什么要单独报：`bytes` 有意不含图片，于是「截图把库撑大」这件事在健康读数上
+    /// 完全看不见。实测两次 `computer_screenshot` 就往库里写了 **9.97 MB**
+    /// （单张约 4.98 MB），而同期 `bytes` 只有 35 KB、`db.main_bytes` 从 160 KB 跳到 10.4 MB
+    /// ——三个读数没有一个说得出「是图片在长」。
+    /// 回收口径见 [`Db::reclaim_superseded_images`]（被压缩取代的行不再进上下文）。
+    pub images_bytes: i64,
 }
 
 /// 数据库磁盘占用明细（字节）。见 [`Db::disk_usage`]。
@@ -2124,6 +2158,88 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
 fn outcome_payload(status: &str, error: Option<&str>) -> String {
     // 与 routes 侧共用同一套 status→type/message 映射（避免两处各写一份而漂移）
     crate::routes::terminal_payload_json(status, error, 0).to_string()
+}
+
+/// 工具图片保留上限的执行处：把每个会话**超出最新 [`TOOL_IMAGE_KEEP_LAST`] 张**的
+/// 工具图片（`kind='tool_image'`）的 base64 回收掉，只留一句说明。
+///
+/// 为什么必须回收（实测，2026-09-25）：一个会话里两次 `computer_screenshot` 就往
+/// `messages.images` 写了 **9.97 MB**，而同一时刻 `messages.bytes`（只算正文）只有 35 KB、
+/// `/api/health` 三个读数没有一个说得出「是图片在长」。这些 base64 不只是占库：
+/// 历史重建会把它们**逐条重新发给模型**，于是每次请求都带着全部历史截图。
+///
+/// 只回收工具图片，**不碰用户上传的图**（`images` 同样落在这一列，但 kind 为空）：
+/// 用户贴的截图丢了就回不来，工具截的图重拍一张就有。
+///
+/// 幂等：条件要求 `images IS NOT NULL`，已回收过的行不会被再次改写（也不会重复追加说明）。
+/// 返回被回收的行数。
+fn prune_tool_images_on(conn: &Connection, keep: i64) -> anyhow::Result<u64> {
+    let reclaimed = conn.execute(
+        "UPDATE messages
+            SET images = NULL,
+                content = COALESCE(content,'') || ?1
+          WHERE kind = 'tool_image'
+            AND images IS NOT NULL AND images <> ''
+            AND id NOT IN (
+                SELECT id FROM (
+                    SELECT id, row_number() OVER (PARTITION BY session_id ORDER BY id DESC) AS rn
+                      FROM messages
+                     WHERE kind = 'tool_image' AND images IS NOT NULL AND images <> ''
+                ) WHERE rn <= ?2
+            )",
+        rusqlite::params![TOOL_IMAGE_RECLAIMED_NOTE, keep],
+    )?;
+    Ok(reclaimed as u64)
+}
+
+/// [`prune_tool_images_on`] 的 `Db` 入口。
+impl Db {
+    /// 单个会话的即时回收：在**插入新的工具图片之后**立刻调用，把该会话的驻留量当场钉回上限，
+    /// 而不是等到下一轮小时级维护（一次连续截几十张图的任务不该先把库撑起来）。
+    pub fn prune_tool_images(&self, session_id: &str) -> anyhow::Result<u64> {
+        let conn = self.lock()?;
+        let reclaimed = conn.execute(
+            "UPDATE messages
+                SET images = NULL,
+                    content = COALESCE(content,'') || ?1
+              WHERE session_id = ?2 AND kind = 'tool_image'
+                AND images IS NOT NULL AND images <> ''
+                AND id NOT IN (
+                    SELECT id FROM messages
+                     WHERE session_id = ?2 AND kind = 'tool_image'
+                       AND images IS NOT NULL AND images <> ''
+                     ORDER BY id DESC LIMIT ?3
+                )",
+            rusqlite::params![TOOL_IMAGE_RECLAIMED_NOTE, session_id, TOOL_IMAGE_KEEP_LAST],
+        )?;
+        Ok(reclaimed as u64)
+    }
+
+    /// 本会话所有工具图片行的 `(行 id, 图片是否仍在)`，用于把**内存历史**与库里的回收结果对齐。
+    ///
+    /// 见 [`tool_image_states_on`]：没有这张表，调用方就只能靠正文前缀去认「这条是工具图」，
+    /// 改一次文案就静默失效，还有把用户上传的图一并清掉的风险。
+    pub fn tool_image_states(&self, session_id: &str) -> anyhow::Result<Vec<(i64, bool)>> {
+        let conn = self.lock()?;
+        tool_image_states_on(&conn, session_id)
+    }
+}
+
+/// [`Db::prune_tool_images`] 的判据表：本会话每一条工具图片行的 `(id, 图片是否还在)`。
+///
+/// 为什么调用方需要它：内存里的 `messages` 与本 run 的历史**同构但没有 kind**，
+/// 光看正文前缀去认「这条是工具图」会在改文案时静默失效。用 DB 行 id 对齐
+/// （`messages[i]` ↔ `msg_ids[i]`）就能精确判定，且**用户上传的图不在这张表里**，
+/// 因此绝不会被顺手清空。
+fn tool_image_states_on(conn: &Connection, session_id: &str) -> anyhow::Result<Vec<(i64, bool)>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, COALESCE(images,'') <> '' FROM messages
+          WHERE session_id=?1 AND kind='tool_image'",
+    )?;
+    let rows = stmt
+        .query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 /// 清理终态 run 的**重型**事件日志（保留 `outcome` 摘要）。
@@ -2456,6 +2572,26 @@ fn migrate_legacy_schema(conn: &Connection) -> anyhow::Result<()> {
         "kind TEXT",
     ] {
         add_column_if_missing(conn, "messages", col)?;
+    }
+
+    // 一次性归位：给**上一版二进制**写下的工具图片补上 `kind='tool_image'`。
+    //
+    // 为什么必须补而不是只等新数据：图片保留上限按 `kind` 认领收对象，而 `kind` 是这个
+    // 机制同时引入的——不回填的话，线上库里已经躺着的几十 MB 截图（实测两次
+    // `computer_screenshot` 就写了 9.97 MB）永远回收不掉，等于修了龙头忘了水池。
+    //
+    // 判据是那条正文的**固定形状**（`[工具 <名字> 返回图片，以下为图片内容]`），
+    // 它只由 `agent::persist_tool_results` 一处生成，用户上传的图片消息不长这样，
+    // 因此不会把用户的图误标成可回收。只处理还带着 base64 的行（回收过的无需再动）。
+    let backfilled = conn.execute(
+        "UPDATE messages SET kind = ?1
+          WHERE kind IS NULL AND role = 'user'
+            AND images IS NOT NULL AND images <> ''
+            AND content LIKE '[工具 % 返回图片，以下为图片内容]'",
+        rusqlite::params![TOOL_IMAGE_MESSAGE_KIND],
+    )?;
+    if backfilled > 0 {
+        tracing::info!(count = backfilled, "模式归位：为既有工具图片补上 kind 标记");
     }
 
     // — runs：`mode` 取代 `role` —

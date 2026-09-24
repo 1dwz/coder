@@ -1435,6 +1435,14 @@
 
     /// 把会话模型指向假 LLM：`context_window=0` ⇒ 不触发压缩，脚本条数 = 请求条数。
     fn point_at_stub(state: &SharedState, stub: &StubLlm) {
+        point_at_stub_vision(state, stub, false);
+    }
+
+    /// 同上，但可指定模型是否支持图片输入。
+    ///
+    /// `vision=false` 时 `read_file` 读图会直接报错、根本不会产生工具图片，
+    /// 所以图片保留上限那组端到端断言必须走 `vision=true`。
+    fn point_at_stub_vision(state: &SharedState, stub: &StubLlm, vision: bool) {
         crate::settings::save_models(
             &state.db,
             &[crate::settings::ModelCfg {
@@ -1444,7 +1452,7 @@
                 model: "stub-model".into(),
                 context_window: 0,
                 max_tokens: 0,
-                vision: false,
+                vision,
             }],
             "stub",
         )
@@ -1484,11 +1492,20 @@
 
     /// 一条「调用指定工具」的应答（用于构造只读模式下不该被执行的调用）。
     fn sse_tool_call(name: &str, args: serde_json::Value) -> String {
+        sse_tool_call_id("call_x", name, args)
+    }
+
+    /// 同 [`sse_tool_call`]，但可指定 `call_id`。
+    ///
+    /// 连续多轮都要调工具时必须给不同 id：上游按 id 配对调用与结果，
+    /// 五轮都用同一个 `call_x` 会让 DB 里出现重复 `tool_call_id`，
+    /// 自愈逻辑（`heal_orphan_tool_calls`）随之错配。
+    fn sse_tool_call_id(id: &str, name: &str, args: serde_json::Value) -> String {
         sse_body(&[serde_json::json!({
             "choices": [{
                 "delta": {"tool_calls": [{
                     "index": 0,
-                    "id": "call_x",
+                    "id": id,
                     "type": "function",
                     "function": {"name": name, "arguments": args.to_string()}
                 }]},
@@ -1769,3 +1786,80 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    /// 一次请求体里的图片分片条数（`content` 为数组时的 `image_url` 块）。
+    ///
+    /// 只看请求体，不看库：内存 `messages` 是否真的跟着收敛，唯一的可观测证据就是
+    /// stub 记录下来的这份 JSON。
+    fn count_image_parts(req: &serde_json::Value) -> usize {
+        req.get("messages")
+            .and_then(|m| m.as_array())
+            .map(|msgs| {
+                msgs.iter()
+                    .filter_map(|m| m.get("content").and_then(|c| c.as_array()))
+                    .flatten()
+                    .filter(|part| part.get("type").and_then(|t| t.as_str()) == Some("image_url"))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// 连拍 5 张工具图片后：**库与请求体一起**收敛到保留上限。
+    ///
+    /// 为什么必须端到端跑（DB 单测证不了这件事）：真正发给模型的上下文是内存里的
+    /// `messages`，不是库。只回收库而不同步内存，本 run 剩下的每一轮仍会带上全部历史
+    /// 截图 —— 实测单张全屏截图 base64 约 4.98 MB，那才是最贵的一笔。
+    #[tokio::test]
+    async fn 工具图片超限后库与请求体一起收敛() {
+        let (state, dir) = test_state("image-prune-e2e");
+        // 5 个 .png：`read_file` 按扩展名即判定为图片（内容不会被解码，无需真 PNG 结构）
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("p{i}.png")), format!("PNG{i}-content")).unwrap();
+        }
+        let mut script = Vec::new();
+        for i in 0..5 {
+            script.push(sse_tool_call_id(
+                &format!("call_img{i}"),
+                "read_file",
+                serde_json::json!({"path": format!("p{i}.png")}),
+            ));
+        }
+        script.push(sse_finish_task(None, "五张都看过了"));
+        let stub = stub_llm(script).await;
+        point_at_stub_vision(&state, &stub, true);
+        let (sid, run_id) = session_with_run(&state, &dir, "依次读这五张图");
+
+        spawn_run(state.clone(), run_id.clone(), true).await.unwrap();
+
+        // 库里：5 行工具图片，只有最新 3 行还带着 base64
+        let states = state.db.tool_image_states(&sid).unwrap();
+        assert_eq!(states.len(), 5, "每次 read_file 都应留下一行工具图片");
+        assert_eq!(
+            states.iter().filter(|(_, kept)| *kept).count(),
+            crate::db::TOOL_IMAGE_KEEP_LAST as usize,
+            "保留上限必须恰好生效"
+        );
+        assert_eq!(states.iter().filter(|(_, kept)| !*kept).count(), 2);
+
+        // 请求体：finish 那一轮（最后一次请求）只可能带着上限数量的图片
+        let reqs = stub.requests();
+        let last = reqs.last().expect("模型至少被请求过一次");
+        assert_eq!(
+            count_image_parts(last),
+            crate::db::TOOL_IMAGE_KEEP_LAST as usize,
+            "发给模型的请求体里图片必须已收敛（否则每轮都重发全部历史截图）"
+        );
+        // 回收要留痕：被回收的那两行正文里说清了图片为什么没了
+        let msgs = state.db.list_messages(&sid).unwrap();
+        let noted = msgs
+            .iter()
+            .filter(|m| {
+                m.kind.as_deref() == Some(crate::db::TOOL_IMAGE_MESSAGE_KIND)
+                    && m.content.as_deref().unwrap_or_default().contains("已回收")
+            })
+            .count();
+        assert_eq!(noted, 2, "被回收的两条要各留一句说明，人和模型都要看得懂: {noted}");
+
+        stub.server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
