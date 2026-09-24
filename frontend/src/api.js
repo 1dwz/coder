@@ -1,5 +1,8 @@
 // 极简 API 封装 + 任务事件 SSE 订阅
 
+/// 局域网鉴权失败（401）时派发的全局事件名。
+export const AUTH_REQUIRED_EVENT = 'coder:auth-required'
+
 export async function api(path, opts) {
   const res = await fetch(path, {
     headers: { 'Content-Type': 'application/json' },
@@ -11,11 +14,32 @@ export async function api(path, opts) {
       const body = await res.json()
       msg = body.error || msg
     } catch { /* ignore */ }
+    if (res.status === 401) {
+      // 用全局事件而不是抛特殊错误类型：API 调用点有十几处（含启动时并行加载的
+      // 会话/设置/工具列表），逐处分支必然漏一处——漏掉的那处只会显示「加载失败」，
+      // 用户看不到其实只是没输口令。一处订阅即可覆盖全部入口。
+      window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT))
+    }
     throw new Error(msg)
   }
   if (res.status === 204) return null
   return res.json()
 }
+
+/// 用访问口令换取会话 Cookie（后端 Set-Cookie，之后同浏览器内自动携带）。
+/// 不走 `api()`：它会对 401 广播「需要口令」，而这里正是处理该状态的地方。
+export async function submitLanToken(token) {
+  const res = await fetch('/api/auth', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+  })
+  if (!res.ok) throw new Error(res.status === 401 ? '口令不正确' : `${res.status}`)
+  return res.json()
+}
+
+/// 重新生成访问口令（会把其它已登录设备下线）。返回 `{ token }`。
+export const rotateLanToken = () => api('/api/auth/rotate', { method: 'POST' })
 
 export const getSessions = () => api('/api/sessions')
 /// 拉取会话消息。**返回 `{ messages, pendingInputs }`**（不再是裸数组）。

@@ -12,6 +12,7 @@
 
 mod agent;
 mod agents;
+mod auth;
 mod autopilot;
 mod clock;
 mod computer;
@@ -118,11 +119,17 @@ async fn main() -> anyhow::Result<()> {
         apply_lan_firewall(port, true);
     }
 
+    // 局域网访问口令：无论当前是否开着 LAN 都保证存在。
+    // 放在启动而不是「第一次拒绝时再生成」，是为了让开关随时可拨——否则第一次
+    // 局域网请求面对的是一个还不存在的口令，只能选择放行（漏洞）或直接锁死。
+    if let Err(e) = auth::ensure_token(&state.db) {
+        // 生成失败（随机源/写库故障）时**不得**放行：gate 读不到口令会一律 401，
+        // 本机回环仍可用，因此这里只记错误并把原因留给设置页排查。
+        tracing::error!("局域网访问口令初始化失败（非本机请求将被拒绝）: {e:#}");
+    }
+
     // 路由合并：主路由 / autopilot / subagent 均为 Router<SharedState>，合并后统一 with_state
-    let app = routes::router()
-        .merge(autopilot::router())
-        .merge(subagent::router())
-        .with_state(state.clone());
+    let app = http_app(state.clone());
 
     // 局域网开关监听：设置页改动后**就地重建监听器**，无需重启进程。
     spawn_lan_supervisor(state.clone(), port, lan_enabled);
@@ -131,6 +138,22 @@ async fn main() -> anyhow::Result<()> {
     // （见 `serve_swappable` 与 `LanListener` 的说明），因此「开关立即生效」不依赖进程重启。
     serve_swappable(lan_listener(), app).await;
     Ok(())
+}
+
+/// 对外 HTTP 应用：合并全部路由并挂上局域网鉴权门。
+///
+/// 单独成一个函数只为让测试能对**真实接线**（含 gate 层）发请求；生产路径只有 `run()` 调用它。
+fn http_app(state: SharedState) -> axum::Router {
+    routes::router()
+        .merge(autopilot::router())
+        .merge(subagent::router())
+        // gate 必须是**最后一道**（挂到合并后的整体上，且在 with_state 之前）：
+        // 挂在单个子路由上会留下「另一个子路由忘了挂」的缺口。
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth::gate,
+        ))
+        .with_state(state)
 }
 
 /// 服务监听地址：`lan_enabled` 决定绑定 `0.0.0.0`（同网段设备可访问）还是仅 `127.0.0.1`。
@@ -168,13 +191,20 @@ async fn serve_swappable(listener: LanListener, app: axum::Router) {
             }
         };
         match accepted {
-            Ok((stream, _peer)) => {
+            Ok((stream, peer)) => {
                 let app = app.clone();
                 tokio::spawn(async move {
                     let io = hyper_util::rt::TokioIo::new(stream);
-                    let svc = hyper::service::service_fn(move |req| {
+                    let svc = hyper::service::service_fn(move |mut req| {
                         let app = app.clone();
-                        async move { tower::ServiceExt::oneshot(app, req).await }
+                        async move {
+                            // 对端地址必须交给路由层：局域网鉴权门靠它区分「本机」与「同网段设备」。
+                            // 漏了这一行会让所有请求（含本机）都按未知来源处理而 401——
+                            // 响亮的失败，不会静默放行。
+                            req.extensions_mut()
+                                .insert(axum::extract::ConnectInfo(peer));
+                            tower::ServiceExt::oneshot(app, req).await
+                        }
                     });
                     if let Err(e) = hyper_util::server::conn::auto::Builder::new(
                         hyper_util::rt::TokioExecutor::new(),

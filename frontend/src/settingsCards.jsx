@@ -8,6 +8,7 @@
 
 import React, { useState } from 'react'
 import { IcoChevron } from './icons.jsx'
+import { hasToken } from './lanSettings.js'
 const PHASE_LABEL = { thinking: '正在思考…', tool: '工具执行中…', subagent: '子代理执行中…' }
 export function WorkChip({ phase, visible }) {
   if (!phase || !visible) return null
@@ -15,6 +16,80 @@ export function WorkChip({ phase, visible }) {
     <div className="work-chip">
       <span className="work-dots"><i /><i /><i /></span>
       <span>{PHASE_LABEL[phase] || '工作中…'}</span>
+    </div>
+  )
+}
+
+/// 局域网访问卡片：开关 + 设备地址 + 访问口令。
+///
+/// 口令为什么必须显示出来：非本机来源一律要出示它（见后端 `auth::gate`），而口令存在
+/// 服务端的库里，设备上没有任何办法「猜出来」。不给复制入口，开启局域网就等于把自己锁在外面。
+export function LanCard({ settings, onPatch, onRotate }) {
+  const [copied, setCopied] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const token = settings.lan_token || ''
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(token)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1500)
+    } catch {
+      // 非安全上下文（http://192.168.x.x 从另一台设备访问）没有 clipboard API；
+      // 此时用户可手动选中复制，不当作错误弹出。
+      setCopied(false)
+    }
+  }
+
+  const rotate = async () => {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    try {
+      await onRotate()
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="lan-card">
+      <label className="chk lan-toggle">
+        <input type="checkbox" checked={!!settings.lan_enabled}
+          onChange={(e) => onPatch({ lan_enabled: e.target.checked })} />
+        <span>
+          <b>启用局域网访问</b>
+          <small>监听 0.0.0.0，同局域网内的手机 / 平板等设备可通过本机 IP 访问</small>
+        </span>
+      </label>
+      {Array.isArray(settings.lan_urls) && settings.lan_urls.length > 0 ? (
+        <p className="hint lan-url">设备访问地址：{settings.lan_urls.map((u) => <code key={u}>{u}</code>)}</p>
+      ) : (
+        <p className="hint lan-url">开启后这里会列出设备可访问的地址（如 <code>http://192.168.1.5:7610</code>）</p>
+      )}
+
+      <div className="lan-token">
+        <label>访问口令（非本机设备必须出示）</label>
+        {hasToken(settings) ? (
+          <div className="token-row">
+            <code className="token-value" onDoubleClick={copy}>{token}</code>
+            <button className="btn small" onClick={copy}>{copied ? '已复制' : '复制'}</button>
+            <button className="btn small" disabled={busy} onClick={rotate}>
+              {busy ? '生成中…' : '重新生成'}
+            </button>
+          </div>
+        ) : (
+          <p className="hint">未读到口令：重启 coder 会自动生成一个。</p>
+        )}
+        {err && <p className="hint token-err">{err}</p>}
+        <p className="hint">口令即凭据：拿到它的设备可以驱动本机 agent 执行命令。泄露时点「重新生成」，
+          旧口令立即失效（其它设备需重新输入）。</p>
+      </div>
+
+      <p className="hint lan-warn">保存后<strong>立即生效</strong>（无需重启，最迟 2 秒内完成切换）。开启时会自动放行防火墙入站（需管理员权限运行 coder，否则请在系统防火墙手动放行该端口）；手机需与电脑在同一局域网。</p>
     </div>
   )
 }

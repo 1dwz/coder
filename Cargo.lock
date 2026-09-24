@@ -57,6 +57,7 @@ dependencies = [
  "encoding_rs",
  "futures-util",
  "get_if_addrs",
+ "getrandom 0.4.3",
  "http",
  "hyper",
  "hyper-util",

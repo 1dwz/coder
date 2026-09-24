@@ -30,6 +30,9 @@ pub fn router() -> Router<SharedState> {
         .route("/", get(assets))
         .route("/*path", get(assets))
         .route("/api/health", get(health))
+        // 局域网鉴权入口：`/api/auth` 是 gate 中间件唯一放行的 /api 路径（见 `crate::auth`）
+        .route("/api/auth", post(crate::auth::login))
+        .route("/api/auth/rotate", post(crate::auth::rotate))
         .route("/api/session", post(create_session))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", delete(delete_session))
@@ -556,6 +559,11 @@ struct SettingsDto {
     /// 开启局域网时本机供设备访问的地址列表（如 `["http://192.168.1.5:7610"]`）。
     #[serde(default)]
     lan_urls: Vec<String>,
+    /// 局域网访问口令（非回环来源必须出示；见 `crate::auth`）。
+    /// 进程启动时保证已生成。能读到本响应说明已通过鉴权（或来自本机回环），
+    /// 因此回显它是安全的——设置页需要把它显示出来才能复制给其它设备。
+    #[serde(default)]
+    lan_token: String,
 }
 
 async fn get_settings(State(state): State<SharedState>) -> Response {
@@ -566,7 +574,10 @@ async fn get_settings(State(state): State<SharedState>) -> Response {
         Ok(v) => v == "1",
         Err(e) => return server_err(e),
     };
-    let lan_urls = if lan_enabled { lan_urls() } else { Vec::new() };
+    let lan_token = match get(crate::auth::TOKEN_KEY) {
+        Ok(v) => v,
+        Err(e) => return server_err(e),
+    };
     let skills_dir = match state.db.get_setting("skills_dir") {
         Ok(Some(v)) => v,
         Ok(None) => crate::skills::resolve_dir(&state.db)
@@ -578,12 +589,17 @@ async fn get_settings(State(state): State<SharedState>) -> Response {
         Ok(v) => v,
         Err(e) => return server_err(e),
     };
+    // 探测放最后：`lan_urls()` 要起一次 `netstat -rn` 子进程并枚举网卡，而上面任何一次
+    // 读库失败都会以 500 收场。先做完所有可能失败的读，再付这笔开销——否则 DB 故障时
+    // 每次打开设置页都白跑一个子进程（见 `.coder/rules/7x24服务器标准.md` 的有界性要求）。
+    let lan_urls = if lan_enabled { lan_urls() } else { Vec::new() };
     Json(SettingsDto {
         skills_dir,
         llm_models: crate::settings::load_models(&state.db),
         llm_active,
         lan_enabled,
         lan_urls,
+        lan_token,
     })
     .into_response()
 }

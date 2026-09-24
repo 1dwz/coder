@@ -1116,6 +1116,31 @@ button.pk-foot:hover { color: var(--accent); }
 .lan-warn { margin-top: 8px !important; color: var(--text-faint); line-height: 1.6; }
 .lan-warn strong { color: var(--err); }
 
+/* 局域网访问口令：设置页展示 + 未鉴权时的整屏门 */
+.lan-token { margin-top: 12px; }
+.lan-token > label { display: block; margin-bottom: 6px; }
+.token-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.token-value {
+  flex: 1 1 220px; padding: 6px 9px; border-radius: 8px; word-break: break-all;
+  background: rgba(255, 255, 255, .05); border: 1px solid var(--border);
+  font: 12px/1.7 Consolas, "Cascadia Mono", monospace; color: var(--text);
+  user-select: all;
+}
+.token-err { color: var(--err) !important; }
+.token-gate {
+  position: fixed; inset: 0; z-index: 90; display: grid; place-items: center;
+  padding: 24px; background: rgba(10, 12, 18, .86); backdrop-filter: blur(2px);
+}
+.token-card {
+  width: min(420px, 100%); display: flex; flex-direction: column; gap: 12px;
+  padding: 22px; border-radius: 14px; background: var(--panel, #151822);
+  border: 1px solid var(--border); box-shadow: 0 18px 50px rgba(0, 0, 0, .45);
+}
+.token-card h2 { margin: 0; font-size: 16px; color: var(--text); }
+.token-card p { margin: 0; font-size: 13px; line-height: 1.7; color: var(--text-dim); }
+.token-card input { width: 100%; }
+.token-card button { align-self: flex-start; }
+
 /* 项目级工具开关（工具分区） */
 .tool-policy-err {
   margin: 0 0 12px !important; padding: 8px 11px; border-radius: 9px; color: #ffd7d7 !important;

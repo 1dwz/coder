@@ -12,6 +12,7 @@ import {
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste,
   insertRunInput, queueChat, getQueue, removeQueuedChat, getRuns, retryRun,
   getBackgroundTasks, cancelBackgroundTask,
+  AUTH_REQUIRED_EVENT, rotateLanToken,
 } from './api.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import { isPageHidden, watchVisibility, watchActivation } from './visibility.js'
@@ -26,7 +27,9 @@ import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } fro
 import { IcoChevron, IcoChevronRight, IcoPlus, IcoSearch, IcoSidebar, IcoUp } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
-import { WorkChip, McpCard, PluginCard, PluginEditor } from './settingsCards.jsx'
+import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard } from './settingsCards.jsx'
+import { TokenGate } from './tokenGate.jsx'
+import { tokenFromRotateResponse } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { WsRow, SessionRow, ToolsModalBody } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
@@ -152,6 +155,15 @@ export default function App() {
   const [wsRules, setWsRules] = useState([])                // 工具弹窗：当前工作区规则列表
   const [wsAgents, setWsAgents] = useState([])              // 工具弹窗：当前工作区可用子代理类型
   const [error, setError] = useState('')
+  // 局域网鉴权门：任何 API 返回 401 就置位（判定在 api.js，事件名 AUTH_REQUIRED_EVENT）。
+  // 之所以不在各调用点分别处理：首屏是并行拉 会话/设置/工具 三批，逐处分支必漏，
+  // 漏掉的那处只会显示「加载失败」，而真相只是没输口令。
+  const [needsToken, setNeedsToken] = useState(false)
+  useEffect(() => {
+    const on = () => setNeedsToken(true)
+    window.addEventListener(AUTH_REQUIRED_EVENT, on)
+    return () => window.removeEventListener(AUTH_REQUIRED_EVENT, on)
+  }, [])
   const [sessionTokens, setSessionTokens] = useState({
     prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0,
     cache_read_tokens: 0, cache_write_tokens: 0,
@@ -1851,9 +1863,19 @@ export default function App() {
 
   async function saveSettings() {
     try {
-      await putSettings(settings)
+      // lan_token 是服务端凭据，只读展示用，不回传（PUT 里没有这个字段）
+      const { lan_token, ...patch } = settings
+      await putSettings(patch)
       setShowSettings(false)
     } catch (e) { handleErr(e) }
+  }
+
+  /// 重新生成长期访问口令。成功后立即把新值写回本地 settings —— 旧口令此刻在服务端
+  /// 已失效，界面上若还留着旧值，用户会拿一个作废的口令去配设备。
+  /// 响应里没有可用口令时**保留原值**并报错（`tokenFromRotateResponse` 负责抛）。
+  async function rotateLanTokenAndShow() {
+    const next = tokenFromRotateResponse(await rotateLanToken())
+    setSettings((s) => ({ ...s, lan_token: next }))
   }
 
   // 侧边栏数据（Qoder 式分组：置顶 / 工作区）。
@@ -1948,6 +1970,9 @@ export default function App() {
 
   return (
     <div className="layout">
+      {/* 局域网鉴权门：任一 API 返回 401 即盖住整个界面，只留口令输入。
+          输入成功后整页重载——首屏那批请求全部失败过，不重新拉一遍会是空界面。 */}
+      {needsToken && <TokenGate onPass={() => window.location.reload()} />}
       {/* 移动端抽屉遮罩：侧栏展开时点击关闭 */}
       {!sidebarHidden && <div className="sidebar-mask" onClick={() => setSidebarHidden(true)} />}
       <aside
@@ -2678,23 +2703,13 @@ export default function App() {
                 <input value={settings.skills_dir || ''} placeholder="%APPDATA%\coder\skills"
                   onChange={(e) => setSettings({ ...settings, skills_dir: e.target.value })} />
 
-                {/* 局域网访问：绑定 0.0.0.0 供同网段手机/平板访问，保存后立即生效 */}
-                <div className="lan-card">
-                  <label className="chk lan-toggle">
-                    <input type="checkbox" checked={!!settings.lan_enabled}
-                      onChange={(e) => setSettings({ ...settings, lan_enabled: e.target.checked })} />
-                    <span>
-                      <b>启用局域网访问</b>
-                      <small>监听 0.0.0.0，同局域网内的手机 / 平板等设备可通过本机 IP 访问</small>
-                    </span>
-                  </label>
-                  {Array.isArray(settings.lan_urls) && settings.lan_urls.length > 0 ? (
-                    <p className="hint lan-url">设备访问地址：{settings.lan_urls.map((u) => <code key={u}>{u}</code>)}</p>
-                  ) : (
-                    <p className="hint lan-url">开启并重启后，这里会列出设备可访问的地址（如 <code>http://192.168.1.5:7610</code>）</p>
-                  )}
-                  <p className="hint lan-warn">保存后<strong>立即生效</strong>（无需重启，最迟 2 秒内完成切换）。开启时会自动放行防火墙入站（需管理员权限运行 coder，否则请在系统防火墙手动放行该端口）；手机需与电脑在同一局域网。</p>
-                </div>
+                {/* 局域网访问：绑定 0.0.0.0 供同网段手机/平板访问，保存后立即生效；
+                    非本机来源还需出示访问口令（见 settingsCards::LanCard 与后端 auth::gate） */}
+                <LanCard
+                  settings={settings}
+                  onPatch={(p) => setSettings({ ...settings, ...p })}
+                  onRotate={rotateLanTokenAndShow}
+                />
               </div>
             )}
               </div>
