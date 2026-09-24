@@ -257,6 +257,72 @@ UI 上不可见、也无法终止（点「停止」只取消了 run 的等待，
 
 
 
+## 2.9 运行模式：默认 / 只读（plan）
+
+每条任务可以是**全能力**（默认）或**只读**。用途有二：先看现状拿方案、落地由人确认；
+以及让不受信任的输入源跑一遍分析而不担心本机被改。实现见 `crates/app/src/run_mode.rs`。
+
+### 只读模式禁止什么
+
+被禁的是**内置**的改动物工具：`write_file`、`edit_file`、`run_command`、`run_background`、
+`kill_task`、`mcp_reconnect`，以及键鼠注入类 `computer_click` / `move` / `drag` / `scroll` /
+`keys` / `type_text` / `focus`。读类工具（`read_file`、`list_dir`、`computer_screenshot`、
+`wait_task`、`get_task_output`…）与 `update_plan` / `finish_task` / `spawn_subagent` 不受影响。
+
+> **边界（如实声明）**：外部 MCP 与插件工具**不在**本模式约束内。宿主无从判断某个远端工具
+> 是否只读（一个叫 `search` 的工具完全可能去删数据），因此声称"只读模式什么都改不了"是假的。
+> 提示词里的说明段与本文都按这个口径写。
+
+### 四条保证，缺一条就是假保证
+
+1. **不下发**：被禁工具根本不出现在请求的 `tools` 数组里（与 `vision` 门控同一手法）。
+   模型视野里没有它，才不会去试，也不会为它白烧一轮。
+2. **执行期兜第二道**：模型幻觉出同名调用时明确拒绝并回一段可读原因（`同轮工具执行模型`
+   的两道门禁都过），绝不静默执行。
+3. **子代理继承**：`spawn_subagent` 派发的子任务沿用父任务的 `mode`。否则"父任务不能写、
+   但可以让子任务替它写"，一次派发即绕过门禁。
+4. **排队不降级**：`run_queue.mode` 与 `runs.mode` 同义列，出队时用 `create_with_mode` 原样
+   落成 run。少了这一列，"排队的只读任务"在真正开始跑时会悄悄变成全能力。
+
+### 取值的两套口径（刻意不同）
+
+| 入口 | 口径 | 理由 |
+| --- | --- | --- |
+| 客户端请求 `mode` | **严格**：`plan` / `default` / 省略，其它 → **400** | 静默降级等于交付一个能改文件的任务，而客户端以为要的是只读 |
+| 读库 `runs.mode` | **宽松**：未知值按默认 | 那是历史数据（该列长期无人写入也无人读取），不该让任务变半残 |
+
+默认模式在库里存 `NULL`，不写没有信息量的 `"default"`。
+
+### HTTP API
+
+| 端点 | 字段 | 说明 |
+| --- | --- | --- |
+| `POST /api/chat` | `mode`（可选） | `"plan"` = 只读；省略/`"default"` = 全能力；其它 → 400 `{"error":"mode 只支持 plan…"}` |
+| `POST /api/sessions/:id/queue` | `mode`（可选） | 同上。入队即固化，出队时原样落成 run |
+| `POST /api/runs/:id/retry` | — | 复制原任务的 `mode`（只读任务重试后仍是只读） |
+
+```bash
+# 只读：让 AI 先摸清代码给方案，不动任何文件
+curl -X POST http://127.0.0.1:7610/api/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"<sid>","content":"读一下 crates/app/src/agent，说明工具装配的顺序","mode":"plan"}'
+```
+
+### 前端
+
+输入框右下角的 `🔒 只读` 胶囊开关。打开后**下一条**发送/排队的任务带 `mode:"plan"`。
+运行中的只读任务会额外显示一条常驻提示条（来源是 `run.mode`，刷新/重连后依然正确），
+队列条目上显示 `只读` 徽标。开关本身只是"将要提交什么"，标记才是"正在跑什么"。
+
+### 数据库
+
+- `runs.mode`（`TEXT`，`NULL` = 默认）
+- `run_queue.mode`（`TEXT`，同上）
+
+两列都由 `migrate_legacy_schema` 用 `add_column_if_missing` 补上，老库无需重建。
+
+---
+
 ## 3. 无人值守（Autopilot）
 
 「任务进入 → agent 全自动执行 → 结果输出 → 退出码」的单次执行闭环。任务状态机：`pending → running → done / failed`，`pending/running` 可 `→ cancelled`。
