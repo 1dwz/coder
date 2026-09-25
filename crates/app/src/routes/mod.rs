@@ -321,7 +321,7 @@ struct WorkspaceRenameReq {
 
 /// 重命名工作区（设置侧栏显示名）。返回 `{names: [...]}`。
 ///
-/// 只改显示名，不动真实路径——工作目录仍是执行隔离边界。
+/// 只改显示名，不动真实路径——cwd 仍按原目录参与寻址（它不是沙箱，见 `tools/fs` 与文档 §1.5）。
 async fn rename_workspace(
     State(state): State<SharedState>,
     Json(req): Json<WorkspaceRenameReq>,

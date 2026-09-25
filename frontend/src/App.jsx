@@ -2734,7 +2734,7 @@ export default function App() {
         ) : (
           <div className="empty big">
             <h2>Coder — AI 编程服务器</h2>
-            <p>网页即 GUI。选择或新建一个任务会话，工作目录即执行隔离边界。</p>
+            <p>网页即 GUI。选择或新建一个任务会话，工作目录决定相对路径与命令的起始位置。</p>
             <button className="btn primary" onClick={() => setShowNew(true)}>＋ 新建任务</button>
           </div>
         )}
@@ -2745,7 +2745,13 @@ export default function App() {
         <div className="modal-mask" onClick={() => setShowNew(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>新建任务</h3>
-            <p className="hint" style={{ marginTop: 0 }}>选择任务的工作区（即执行隔离边界）。</p>
+            {/* 这里必须说清工作区**不管什么**：界面原先写「即执行隔离边界」，
+                而 `tools/fs` 明确「不做路径沙箱限制」、`run_command` 以服务器进程身份执行任意命令
+                （文档 §1.5）。这句话会让人放心把服务开到局域网，所以按实际语义写。 */}
+            <p className="hint" style={{ marginTop: 0 }}>
+              选择任务的工作区：它是相对路径的基准与命令的起始目录，
+              <strong>不是沙箱</strong> —— 绝对路径和 run_command 仍能读写该进程有权访问的任何位置。
+            </p>
             <div className="new-actions">
               <button className="btn primary full" onClick={openDirPicker}>📂 打开已有工作区…</button>
               <button className="btn full" onClick={handleNewWorkspace}>
