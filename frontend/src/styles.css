@@ -820,7 +820,11 @@ button.pk-foot:hover { color: var(--accent); }
 /* 上一条任务的文件改动 → 撤销入口（放在队列面板之前，与它同一块视觉区域）。
    用告警色而不是主色：这个按钮会覆盖磁盘上的文件。 */
 .undo-bar {
-  max-width: 900px; margin: 0 auto 6px; padding: 6px 10px;
+  /* width 必须写死：`margin:0 auto` 在交叉轴上会**顶掉** flex 子项默认的 stretch，
+     于是条子改成按内容定宽。清单里两段文字都不换行之后，内容宽度=一整行路径不折行的
+     宽度，实测 390px 屏上条子撑到 726px 被 .main 的 overflow-x:hidden 裁掉——
+     撤销警告看不见就是没有警告。max-width 仍负责宽屏限宽。 */
+  width: 100%; max-width: 900px; margin: 0 auto 6px; padding: 6px 10px;
   border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2);
   font-size: 12.5px; color: var(--text-dim);
 }
@@ -858,8 +862,17 @@ button.pk-foot:hover { color: var(--accent); }
 .undo-bar .ub-files li {
   display: flex; align-items: baseline; gap: 8px; padding: 2px 0; font-size: 12px;
 }
-.undo-bar .ub-files .uf-name { color: var(--text); word-break: break-all; }
-.undo-bar .ub-files .uf-dir { color: var(--text-faint); font-size: 11px; word-break: break-all; flex: 1; min-width: 0; }
+/* 两段文字都必须**省略**而不是折行：只省略目录时，长文件名会把目录挤到 17px 宽
+   （等于只剩一个省略号，等于没给）。各留一半空间，文件名优先，完整路径在 `<li title>` 里。 */
+.undo-bar .ub-files .uf-name {
+  flex: none; max-width: 58%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* 目录段只做省略，不参与换行：实测长文件名 + 深目录时两段文字互相挤，
+   目录被压到 17px 宽、整行高 473px。完整路径本来就在 `<li title=...>` 里，省略不丢信息。 */
+.undo-bar .ub-files .uf-dir {
+  color: var(--text-faint); font-size: 11px; flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .undo-bar .ub-files .uf-kind { flex: none; color: var(--text-dim); font-size: 11px; }
 .undo-bar .ub-files li.skip .uf-name { color: var(--text-faint); text-decoration: line-through; }
 .undo-bar .ub-files li.skip .uf-kind { color: var(--err); }
