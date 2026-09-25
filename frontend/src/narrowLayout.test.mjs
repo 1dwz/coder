@@ -62,4 +62,45 @@ t('条子仍受 max-width 限制（宽屏不许拉成一整行）', () => {
   assert.match(bar, /max-width:/)
 })
 
+/** @media 块：条件 + 花括号配平后的正文（本文件里只嵌套一层）。 */
+function mediaBlocks() {
+  const out = []
+  const re = /@media[^{]*\{/g
+  let m
+  while ((m = re.exec(css))) {
+    let i = m.index + m[0].length
+    const end = i - 1
+    let depth = 1
+    while (i < css.length && depth > 0) {
+      if (css[i] === '{') depth++
+      else if (css[i] === '}') depth--
+      i++
+    }
+    out.push({ cond: m[0].slice(0, end).trim(), body: css.slice(end + 1, i - 1) })
+    re.lastIndex = m.index + 1
+  }
+  return out
+}
+
+/** 断点 ≤ 600px 的窄屏规则。 */
+const narrow = () =>
+  mediaBlocks().filter((b) => {
+    const m = /max-width:\s*(\d+)px/.exec(b.cond)
+    return m && Number(m[1]) <= 600
+  })
+
+t('三列读数表必须有窄屏堆叠规则（表格自动布局会被判读句撑破）', () => {
+  // 触发条件：这张表确实是「标签 + 读数 + 一句判读」的三列表。
+  assert.ok(/\.storage-card \.sc-hint/.test(css), '判读列不见了 —— 守卫与被守的样式脱钩，先确认组件是否还在')
+  const hit = narrow().some((b) =>
+    /\.storage-card \.sc-table tr\s*\{[^}]*display:\s*(grid|flex|block)/.test(b.body),
+  )
+  assert.ok(
+    hit,
+    '.sc-table 是 <table>，宽度取各列 min-content 之和；标签列 nowrap + 判读长句 = 表格比卡片宽，' +
+      '多出来的列被 .settings-panel 直接裁掉（实测 390px 屏上整列判读消失在屏幕外）。' +
+      '必须在窄屏把行改成堆叠布局。',
+  )
+})
+
 console.log(`\n全部 ${n} 个用例通过`)

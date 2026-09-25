@@ -1259,6 +1259,17 @@ button.pk-foot:hover { color: var(--accent); }
 .storage-card .sc-value { color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .storage-card .sc-hint { color: var(--text-faint); font-size: 11.5px; line-height: 1.5; }
 .storage-card .sc-warn .sc-value { color: var(--err); }
+/* 窄屏放不下三列表格：表格是自动布局，宽度取各列 min-content 之和，而标签列 nowrap、
+   判读句又长 —— 实测 390px 屏上表格 387px、卡片只有 360px，**整列判读被 .settings-panel
+   裁到屏幕外**（左边界落在 373px）。判读句是这张卡片里唯一说明「这个数字为什么要留意」
+   的部分，裁掉之后就只剩一排看不出好坏的数字。
+   改成每行两排：标签 + 读数（靠右）一行，判读单独占满整行。 */
+@media (max-width: 560px) {
+  .storage-card .sc-table tr { display: grid; grid-template-columns: 1fr auto; column-gap: 10px; }
+  .storage-card .sc-table td { display: block; }
+  .storage-card .sc-label { white-space: normal; width: auto; }
+  .storage-card .sc-hint { grid-column: 1 / -1; padding-top: 1px; }
+}
 .lan-toggle { display: flex !important; align-items: flex-start !important; gap: 10px; margin: 0 !important; cursor: pointer; }
 .lan-toggle input { width: auto; margin-top: 3px; accent-color: var(--accent); }
 .lan-toggle b { display: block; color: var(--text); font-size: 13px; font-weight: 600; }
