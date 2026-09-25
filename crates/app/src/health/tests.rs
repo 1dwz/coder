@@ -146,7 +146,10 @@ async fn mcp失败时快照降级() {
     let dir = crate::test_support::fresh_temp_dir("coder-health-mcp-degraded");
     std::fs::write(
         dir.join("mcp.json"),
-        r#"{ "mcpServers": { "bad": { "url": "http://127.0.0.1:1" } } }"#,
+        r#"{ "mcpServers": {
+            "zzz-bad": { "url": "http://127.0.0.1:1" },
+            "aaa-bad": { "url": "http://127.0.0.1:2" }
+        } }"#,
     )
     .unwrap();
     let state = crate::test_support::state_with_dir(&dir);
@@ -155,7 +158,7 @@ async fn mcp失败时快照降级() {
 
     let before = snapshot(&state).await;
     assert_eq!(before["status"], "ok", "连接前不应降级: {before}");
-    assert_eq!(before["mcp"]["total"], 1);
+    assert_eq!(before["mcp"]["total"], 2);
     assert_eq!(before["mcp"]["failed"], 0);
 
     state.mcp.connect_eager().await;
@@ -173,10 +176,75 @@ async fn mcp失败时快照降级() {
         after["mcp"]["failed"].as_u64().unwrap() >= 1,
         "failed 为真实读数: {after}"
     );
-    assert_eq!(after["mcp"]["total"], 1);
+    assert_eq!(after["mcp"]["total"], 2);
     assert_eq!(after["db"]["ok"], true, "降级只因 MCP 失败");
 
+    // 「哪一个失败了」必须写在读数里：只有计数时，多个 server 里坏的是哪一个得去翻启动日志，
+    // 而这条读数存在的意义就是让人不必去翻日志。顺序稳定，便于逐次比对。
+    let names: Vec<&str> = after["mcp"]["failed_detail"]
+        .as_array()
+        .unwrap_or_else(|| panic!("failed_detail 应为数组: {after}"))
+        .iter()
+        .map(|v| v["name"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["aaa-bad", "zzz-bad"],
+        "失败条目要按名称点名: {after}"
+    );
+    for row in after["mcp"]["failed_detail"].as_array().unwrap() {
+        assert!(
+            !row["error"].as_str().unwrap_or_default().is_empty(),
+            "点名还要带上原因，只有名字等于没报: {row}"
+        );
+    }
+    assert_eq!(
+        after["mcp"]["failed_detail"].as_array().unwrap().len(),
+        after["mcp"]["failed"].as_u64().unwrap() as usize,
+        "名字数与 failed 计数必须同源，否则读数自相矛盾"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 失败详情的两个上限：条目数与原因长度。
+///
+/// `/api/health` 被看门狗高频轮询，而失败原因可能是整段 stderr；不设限等于让一条报错
+/// 撑大每一次读数。截断必须留 `…`，不能看起来像「原因就这么短」。
+#[test]
+fn 失败详情按条目数与原因长度设限() {
+    let long = "错误细节".repeat(200); // 800 个字符，远超上限
+    let v = failed_detail(vec![("svc".into(), long.clone())]);
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    let reason = arr[0]["error"].as_str().unwrap();
+    assert!(
+        reason.chars().count() <= FAILED_REASON_MAX_CHARS + 1,
+        "原因必须被截断，实际 {} 字符",
+        reason.chars().count()
+    );
+    assert!(reason.ends_with('…'), "截断必须留下标记: {reason}");
+    assert!(
+        long.chars().count() > FAILED_REASON_MAX_CHARS,
+        "用例本身要能失败：构造的字符串必须真的超限"
+    );
+
+    // 未超限的原因不得被改动（也不得加省略号）
+    let v = failed_detail(vec![("svc".into(), "端口被占用".into())]);
+    assert_eq!(v[0]["error"], "端口被占用");
+
+    // 条目数上限：25 个只留 20 个，且顺序按名称稳定
+    let many: Vec<(String, String)> = (0..25).map(|i| (format!("s{i:02}"), "x".into())).collect();
+    let v = failed_detail(many);
+    assert_eq!(v.as_array().unwrap().len(), FAILED_DETAIL_MAX);
+    assert_eq!(v[0]["name"], "s00");
+    assert_eq!(
+        v[FAILED_DETAIL_MAX - 1]["name"],
+        format!("s{:02}", FAILED_DETAIL_MAX - 1)
+    );
+
+    // 空集合序列化成 []，不是 null（前端据此区分「没有失败」与「读不到」）
+    assert_eq!(failed_detail(Vec::new()), serde_json::json!([]));
 }
 
 /// 插件连接失败必须使健康判定降级——外部 watchdog 据此重启/告警。

@@ -620,6 +620,25 @@ impl McpManager {
         (total, connected, idle, failed)
     }
 
+    /// 失败条目的 `(名称, 原因)`，供 `/api/health` **点名**。
+    ///
+    /// 为什么不只给计数：`failed: 1` 只说明「配置了但连不上」，而 5 个 server 里到底是
+    /// 哪一个才是人要的答案 —— 没有名字就得去翻启动日志。
+    /// 计数口径与 [`health_stats`] 保持一致（都覆盖全部条目，含 disabled），
+    /// 否则名字数与 `failed` 对不上会让人以为读数坏了。
+    pub async fn failed_summaries(&self) -> Vec<(String, String)> {
+        let guard = self.servers.read().await;
+        let mut out: Vec<(String, String)> = guard
+            .iter()
+            .filter_map(|s| match &s.status {
+                McpStatus::Failed { error } => Some((s.name.clone(), error.clone())),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// 断开指定 server（Connected → Idle；drop running 句柄即关闭子进程 / HTTP 连接）。
     /// 返回是否找到该 server。
     pub async fn disconnect(&self, name: &str) -> bool {

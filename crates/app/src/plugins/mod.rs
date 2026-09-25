@@ -669,6 +669,22 @@ impl PluginManager {
         (total, connected, idle, failed)
     }
 
+    /// 失败条目的 `(名称, 原因)`，供 `/api/health` **点名**（与 [`health_stats`] 同口径：
+    /// 只统计启用条目，否则名字数与 `failed` 计数对不上）。
+    pub async fn failed_summaries(&self) -> Vec<(String, String)> {
+        let guard = self.plugins.read().await;
+        let mut out: Vec<(String, String)> = guard
+            .iter()
+            .filter(|p| p.config.enabled)
+            .filter_map(|p| match &p.status {
+                PluginStatus::Failed { error } => Some((p.config.name.clone(), error.clone())),
+                _ => None,
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     /// 断开指定插件（Connected → Idle）。
     pub async fn disconnect(&self, name: &str) -> bool {
         let mut guard = self.plugins.write().await;

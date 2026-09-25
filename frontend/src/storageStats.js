@@ -41,6 +41,19 @@ const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 const txt = (v) => (v == null ? UNKNOWN : String(v))
 
 /**
+ * 给失败行的 hint 加上「坏的是哪一个」。后端 `failed_detail` 给名称与原因，
+ * 而计数只回答「坏了几个」——后者触发告警，前者才让人能动手。
+ *
+ * 旧版服务器没有这个字段（或没有失败项）时返回空串，调用方退回笼统说法；
+ * **不得**返回「没有失败项」之类的话：那与「读不到」是两件事。
+ */
+function withNames(sec) {
+  const list = Array.isArray(sec?.failed_detail) ? sec.failed_detail : []
+  const names = list.map((d) => String(d?.name || '').trim()).filter(Boolean).join('、')
+  return names ? `（失败的是：${names}）` : ''
+}
+
+/**
  * 后端 `degraded_because` 的判据码 → 人话。
  *
  * 之所以值得单独翻译而不是把 JSON 里的码直接贴出来：这几件事**该做的事完全不同** ——
@@ -135,13 +148,13 @@ export function storageRows(h) {
     {
       label: 'MCP 服务器（连接 / 失败）',
       value: `${txt(num(mcp.connected))} / ${txt(num(mcp.failed))}`,
-      hint: '有失败项即整体降级：工具集残缺且不会自愈',
+      hint: `有失败项即整体降级：工具集残缺且不会自愈${withNames(mcp)}`,
       warn: num(mcp.failed) != null && mcp.failed > 0,
     },
     {
       label: '插件（连接 / 失败）',
       value: `${txt(num(plugins.connected))} / ${txt(num(plugins.failed))}`,
-      hint: '同上',
+      hint: `同上${withNames(plugins)}`,
       warn: num(plugins.failed) != null && plugins.failed > 0,
     },
   ]

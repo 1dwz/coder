@@ -121,6 +121,29 @@ t('总体状态行的 hint 会用判据文案替掉「自己看标红的行」',
   assert.match(legacy.hint, /看下面标红的行/)
 })
 
+t('失败项要点名：计数只说坏了几个，名字才让人能动手', () => {
+  const rows = storageRows({
+    status: 'degraded',
+    degraded_because: ['mcp_failed', 'plugins_failed'],
+    mcp: { connected: 3, failed: 2, failed_detail: [{ name: 'zzz', error: '握手失败' }, { name: 'aaa', error: '端口被占用' }] },
+    plugins: { connected: 1, failed: 1, failed_detail: [{ name: 'p1', error: 'x' }] },
+  })
+  // 顺序按**后端给来的顺序**原样显示（排序是后端的职责，前端再排一次就是第二份判据）
+  assert.match(byLabel(rows, 'MCP').hint, /失败的是：zzz、aaa/)
+  assert.match(byLabel(rows, '插件').hint, /失败的是：p1/)
+
+  // 有计数没有名字（旧服务器）：退回笼统说法，**不许**暗示「没有失败项」
+  const legacy = storageRows({ mcp: { connected: 3, failed: 1 } })
+  const lrow = byLabel(legacy, 'MCP')
+  assert.equal(lrow.warn, true, '旧读数仍要标红')
+  assert.doesNotMatch(lrow.hint, /失败的是/, '点不出名字时不许编一个')
+  assert.doesNotMatch(lrow.hint, /没有失败|均正常/, '读不到名字不等于没有失败')
+
+  // 脏数据（空数组 / 缺 name）不得留下「（失败的是：）」这种空壳
+  const dirty = storageRows({ mcp: { failed: 1, failed_detail: [{ error: '没有名字' }, null] } })
+  assert.doesNotMatch(byLabel(dirty, 'MCP').hint, /失败的是：/)
+})
+
 t('getHealth：降级时的 503 仍要交出读数（体检报告的正文才是产品）', async () => {
   const calls = []
   globalThis.fetch = async (path) => {

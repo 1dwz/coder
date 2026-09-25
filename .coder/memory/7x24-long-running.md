@@ -72,6 +72,16 @@
   护栏：`health::tests::健康时降级判据清单为空数组` + 三个降级用例各断言自己的码。
   消费侧：`storageStats.js::degradedText` 把码翻成带「该做什么」的人话，填进总体状态行的 hint
   （未知码原样报出，缺字段才退回旧文案）。
+- **`mcp.failed_detail` / `plugins.failed_detail`：点名比计数有用**（2026-09-25 补）：
+  `[{name, error}]`，两个管理器各加 `failed_summaries()`，**排序与口径与各自 `health_stats()` 一致**
+  （MCP 含 disabled、插件只算启用）——否则「名字数」与「failed 计数」自相矛盾。
+  上限两处都要有：`/api/health` 被看门狗高频轮询，而失败原因可能是整段 stderr
+  （rmcp 的握手错误实测就有几百字符），所以**条目 ≤20、原因 ≤200 字符并补 `…`**；
+  截断标记不能省，否则读者以为原因就这么短。
+  护栏：`health::tests::失败详情按条目数与原因长度设限`（内含「构造的字符串必须真的超限」
+  这条自我校验，防止用例因为上限被调大而悄悄变成恒真）、`mcp失败时快照降级` 断言名字数组
+  与 `failed` 计数同源同数。消费侧 `storageStats.js::withNames` 把它拼成「失败的是：xxx」，
+  **旧服务缺字段时退回笼统说法且不得显示成「没有失败项」**（读不到 ≠ 没有）。
 - Windows 下 RSS 经 `GetProcessMemoryInfo`（`windows-sys` 的 `Win32_System_ProcessStatus` + `Win32_System_Threading` 两个 feature）；非 Windows 返回 0。
 
 ### 健康读数的**消费侧**（2026-09-25 补，做 UI 卡片时踩到）

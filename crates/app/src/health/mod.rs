@@ -66,6 +66,30 @@ fn rss_bytes() -> Option<u64> {
     None
 }
 
+/// `/api/health` 里失败条目的展示上限。
+///
+/// 两个上限都必须有：`/api/health` 被看门狗**高频轮询**，而失败原因可能是整段 stderr
+/// （子进程启动失败会带上命令行与环境）；不设限等于让一条报错撑大每一次读数。
+/// 截断标记 `…` 明确告诉读者后面还有内容，不要伪装成完整原因。
+const FAILED_DETAIL_MAX: usize = 20;
+const FAILED_REASON_MAX_CHARS: usize = 200;
+
+/// 把 `(名称, 原因)` 摊成 JSON 数组，带上限（顺序由调用方保证稳定）。
+fn failed_detail(items: Vec<(String, String)>) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = items
+        .into_iter()
+        .take(FAILED_DETAIL_MAX)
+        .map(|(name, error)| {
+            let mut reason: String = error.chars().take(FAILED_REASON_MAX_CHARS).collect();
+            if error.chars().count() > FAILED_REASON_MAX_CHARS {
+                reason.push('…')
+            }
+            serde_json::json!({ "name": name, "error": reason })
+        })
+        .collect();
+    serde_json::Value::from(list)
+}
+
 /// 健康自省快照（JSON）。`/api/health` 直接返回。
 ///
 /// `status` 为总判定：`ok` = HTTP、DB 探针、完整性校验与外部工具（MCP / 插件）均正常；
@@ -101,6 +125,9 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     let (mcp_total, mcp_connected, mcp_idle, mcp_failed) = state.mcp.health_stats().await;
     let (plugins_total, plugins_connected, plugins_idle, plugins_failed) =
         state.plugins.health_stats().await;
+    // 「哪一个失败了」比「有几个失败了」有用：计数只能触发告警，名字才回答得了问题。
+    let mcp_failed_detail = failed_detail(state.mcp.failed_summaries().await);
+    let plugins_failed_detail = failed_detail(state.plugins.failed_summaries().await);
     // MCP / 插件失败即降级：「配置了但连不上」是能力缺失（工具集残缺），
     // 且不会自行恢复，必须让 watchdog 可见。idle/lazy 未连不算 failed。
     let mut reasons: Vec<&'static str> = Vec::new();
@@ -193,6 +220,8 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "connected": mcp_connected,
             "idle": mcp_idle,
             "failed": mcp_failed,
+            // 失败的是**哪一个**、为什么：只有计数时人还得去翻启动日志。
+            "failed_detail": mcp_failed_detail,
         },
         "plugins": {
             // 插件（`ex__<plugin>__<tool>`）规模与连接状态。total 为配置条目数（含 disabled）；
@@ -201,6 +230,7 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "connected": plugins_connected,
             "idle": plugins_idle,
             "failed": plugins_failed,
+            "failed_detail": plugins_failed_detail,
         },
     })
 }
