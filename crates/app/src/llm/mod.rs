@@ -150,7 +150,9 @@ pub enum LlmError {
     Auth(String),
     #[error("上下文溢出: {0}")]
     Overflow(String),
-    #[error("上游服务错误(5xx): {0}")]
+    /// 上游**服务器端**故障：HTTP 5xx，或 200 里内嵌的 `api_error` / `overloaded_error` 等
+    /// 同类错误。文案不再写死「(5xx)」——两条来源都算上游服务错误，写死会对内嵌故障撒谎。
+    #[error("上游服务错误: {0}")]
     Server(String),
     #[error("解析响应失败: {0}")]
     Parse(String),
@@ -219,6 +221,70 @@ const OVERFLOW_MARKERS: [&str; 5] = [
 fn is_context_overflow(body: &str) -> bool {
     let lower = body.to_lowercase();
     OVERFLOW_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// 上游「服务器端故障」的错误标识。出现在 200 响应的内嵌错误对象里
+/// （`type` / `code`，有些网关直接把这个词塞进 `message`），语义等同 HTTP 5xx：
+/// 请求本身没问题，**原样再发一次就有意义**。
+const TRANSIENT_UPSTREAM_CODES: [&str; 5] = [
+    "api_error",
+    "server_error",
+    "internal_server_error",
+    "service_unavailable",
+    "overloaded_error",
+];
+
+fn is_transient_upstream_code(s: &str) -> bool {
+    let t = s.trim().to_ascii_lowercase();
+    !t.is_empty() && TRANSIENT_UPSTREAM_CODES.iter().any(|c| *c == t)
+}
+
+/// 分类上游**在 200 之下内嵌返回**的错误对象（`{"error":{...}}` 或 `{"error":"文本"}`）。
+///
+/// 流式与非流式共用这一份判据：两条路径对同一个上游故障给出不同结论，就会出现
+/// 「对话会退避重试、而摘要调用直接把任务判死」这种无法解释的差异。
+///
+/// 顺序是有意义的：
+/// ① `invalid_request_error` 是请求本身不合法（重试必然还是同一个错）；
+/// ② 溢出关键词优先于内嵌 code —— 部分网关把溢出也报成 `api_error`，
+///    判成 Server 就只会原地重试，判成 Overflow 上层才会去压缩上下文；
+/// ③ 剩下的按 code 分瞬时/未知。
+fn classify_inband_error(err: &serde_json::Value) -> LlmError {
+    let field = |k: &str| -> String {
+        err.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let (typ, code, msg) = match err {
+        serde_json::Value::String(s) => (String::new(), String::new(), s.clone()),
+        _ => (field("type"), field("code"), field("message")),
+    };
+    // 与 classify_http_error 同一要求：错误片段会经 `to_string()` 落库并注入后续每轮请求，
+    // 而网关的错误正文常常原样回显请求头 —— 不脱敏就等于把密钥写进持久化上下文。
+    let (typ, code, msg) = (
+        redact_secrets(&typ),
+        redact_secrets(&code),
+        redact_secrets(&msg),
+    );
+    let msg = if msg.is_empty() {
+        "upstream error".to_string()
+    } else {
+        msg
+    };
+    if typ == "invalid_request_error" {
+        return LlmError::Upstream(format!("内嵌请求错误: {msg}"));
+    }
+    if is_context_overflow(&msg) {
+        return LlmError::Overflow(msg);
+    }
+    if is_transient_upstream_code(&typ)
+        || is_transient_upstream_code(&code)
+        || is_transient_upstream_code(&msg)
+    {
+        return LlmError::Server(format!("200 内嵌 {typ}/{code}: {msg}"));
+    }
+    LlmError::Upstream(msg)
 }
 
 /// 按 HTTP 状态与响应体把上游错误分类为 `LlmError`。
@@ -474,6 +540,10 @@ struct RespBody {
     choices: Vec<RespChoice>,
     #[serde(default)]
     usage: Option<UsageRaw>,
+    /// 网关在 **HTTP 200** 下回吐的错误对象。必须显式接住：`choices` 是 `#[serde(default)]`，
+    /// 少了它就等于 `choices: []`，于是「上游失败」会被解析成「模型回了个空消息」。
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -585,9 +655,23 @@ impl From<UsageRaw> for TokenUsage {
 }
 
 /// 非流式响应体 → ChatReply。
+///
+/// 两条「什么都没拿到」的路径都必须报错，不能返回空消息：
+/// - 带 `error`：网关在 200 下回内嵌错误（分类见 [`classify_inband_error`]）；
+/// - 既无 `error` 也无 `choices`：上游没履行协议，按 5xx 同档处理（值得重试一次，
+///   但绝不能当成「模型回了空」——那会让任务静默结束，用户看不到任何失败痕迹）。
 fn parse_reply(body: &str) -> Result<ChatReply, LlmError> {
     let resp: RespBody =
         serde_json::from_str(body).map_err(|e| LlmError::Parse(format!("{e}: {body:.500}")))?;
+    if let Some(err) = resp.error.as_ref() {
+        return Err(classify_inband_error(err));
+    }
+    if resp.choices.is_empty() {
+        return Err(LlmError::Server(format!(
+            "200 响应既没有 choices 也没有 error 字段: {}",
+            truncate(&redact_secrets(body), 300)
+        )));
+    }
     let choice = resp.choices.into_iter().next();
     let message = match choice.as_ref().and_then(|c| c.message.as_ref()) {
         Some(m) => ChatMessage {
@@ -1099,16 +1183,7 @@ async fn emit_sse_event(
 fn extract_stream_error(data: &str) -> Option<LlmError> {
     let v: serde_json::Value = serde_json::from_str(data).ok()?;
     let err = v.get("error")?;
-    let msg = err
-        .get("message")
-        .and_then(|m| m.as_str())
-        .unwrap_or("upstream stream error");
-    let typ = err.get("type").and_then(|t| t.as_str()).unwrap_or("");
-    Some(match typ {
-        "invalid_request_error" => LlmError::Upstream(format!("内嵌请求错误: {msg}")),
-        _ if is_context_overflow(msg) => LlmError::Overflow(msg.to_string()),
-        _ => LlmError::Upstream(msg.to_string()),
-    })
+    Some(classify_inband_error(err))
 }
 
 // ---------------------------------------------------------------------------

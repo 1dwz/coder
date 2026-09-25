@@ -943,3 +943,205 @@ fn 恢复分档与可重试集合不冲突() {
         assert_eq!(e.is_retryable(), expect, "{e}：两个判据对不上");
     }
 }
+
+/// 上游在 **HTTP 200 之下**内嵌返回的服务器端故障，必须与 5xx 同档（可重试），
+/// 且流式与非流式共用一份判据。
+///
+/// 真实触发过：本地网关把一次上游抖动包成 `{"error":{"type":"api_error",…}}` 回 200，
+/// 而 `Upstream` 不在可重试集合里 → 任务直接判死，一次退避重试都没有。
+#[test]
+fn 内嵌上游故障按瞬时故障处理且两条路径同判据() {
+    for (label, data) in [
+        (
+            "type=api_error",
+            r#"{"error":{"type":"api_error","message":"上游抖动"}}"#,
+        ),
+        (
+            "code=overloaded_error",
+            r#"{"error":{"code":"overloaded_error","message":"busy"}}"#,
+        ),
+        ("裸字符串形式", r#"{"error":"api_error"}"#),
+        (
+            "message 里就是 code",
+            r#"{"error":{"message":"api_error"}}"#,
+        ),
+    ] {
+        let e = extract_stream_error(data).unwrap_or_else(|| panic!("{label} 应识别为内嵌错误"));
+        assert!(e.is_retryable(), "{label} 应可重试：{e}");
+        assert_eq!(e.recovery(), Recovery::RetryAsIs, "{label} 应原样重试");
+        assert!(
+            !e.to_string().contains("5xx"),
+            "{label} 并非 HTTP 5xx，文案不得谎称：{e}"
+        );
+    }
+    // 非流式路径必须给出同样的结论
+    let same = parse_reply(r#"{"error":{"type":"api_error","message":"上游抖动"}}"#).unwrap_err();
+    assert!(same.is_retryable());
+    assert_eq!(same.recovery(), Recovery::RetryAsIs);
+}
+
+/// 「什么都没拿到」不得被解析成一条空消息：有 `error` 就如实上报，
+/// 既无 error 又无 choices 属于上游违约 → 按瞬时故障重试，而不是静默成功。
+#[test]
+fn 空响应不再被当成空回复() {
+    for body in [
+        r#"{"choices":[]}"#,
+        r#"{"id":"chatcmpl-1","object":"chat.completion"}"#,
+    ] {
+        let e = parse_reply(body).unwrap_err();
+        assert!(e.is_retryable(), "上游违约应可重试：{e}");
+    }
+    // error 优先于「没有 choices」：报上游给的原因，而不是我们自己猜的违约
+    let e = parse_reply(r#"{"choices":[],"error":{"type":"api_error","message":"队列已满"}}"#)
+        .unwrap_err();
+    assert!(e.to_string().contains("队列已满"), "应转述上游原因：{e}");
+    // 健康路径不得被一起打死
+    let ok = parse_reply(
+        r#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(ok.message.content.as_deref(), Some("hi"));
+}
+
+/// 判据不能放宽成「内嵌错误一律重试」：请求本身不合法与未知类型，重试只会原地再撞一次。
+#[test]
+fn 内嵌错误不可重试的那一侧仍然守住() {
+    let bad =
+        extract_stream_error(r#"{"error":{"type":"invalid_request_error","message":"字段错了"}}"#)
+            .unwrap();
+    assert!(!bad.is_retryable());
+    assert_eq!(bad.recovery(), Recovery::GiveUp);
+
+    let billing =
+        extract_stream_error(r#"{"error":{"type":"billing_error","message":"额度用尽"}}"#).unwrap();
+    assert!(!billing.is_retryable(), "未知类型不得被顺手重试：{billing}");
+
+    // 溢出优先于内嵌 code：部分网关把溢出也报成 api_error，判成 Server 只会原地重试，
+    // 判成 Overflow 上层才会去压缩上下文。
+    let of = extract_stream_error(
+        r#"{"error":{"type":"api_error","message":"maximum context length is 8192 tokens"}}"#,
+    )
+    .unwrap();
+    assert_eq!(of.recovery(), Recovery::Compact);
+}
+
+/// 内嵌错误的片段也要脱敏：它会经 `to_string()` 落库并注入后续每轮 LLM 请求，
+/// 而网关的错误正文常常原样回显请求头。
+#[test]
+fn 内嵌错误片段脱敏凭据() {
+    let e = extract_stream_error(
+        r#"{"error":{"type":"api_error","message":"上游抖动 Authorization: Bearer sk-proj-abcdef123456"}}"#,
+    )
+    .unwrap();
+    let s = e.to_string();
+    assert!(!s.contains("abcdef123456"), "密钥片段不得进入错误文本：{s}");
+    assert!(s.contains("[REDACTED]"), "应替换为占位符：{s}");
+    // 脱敏不得顺手把判据一起抹掉：仍然是可重试的瞬时故障
+    assert!(e.is_retryable(), "脱敏后判据应不变：{s}");
+}
+
+/// 端到端复现真实事故：上游抖动被网关包成 **HTTP 200 + 内嵌 `api_error`** 时，
+/// 真的 `chat_with_retry` 必须退避重试把任务救回来；而「请求本身不合法」不得重试。
+///
+/// 为什么单测不够：分类函数的断言只证明「我们怎么归类」，这条证明的是
+/// 「一次真实抖动之后，回答照样回来了，而且只多花了一次请求」。
+/// 2026-09-25 本地网关就是这么回过两次的，当时 run 直接 error，一次重试都没有。
+#[tokio::test]
+async fn 内嵌api_error在真实重试循环里被救回() {
+    use axum::extract::State as AxumState;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct Gate {
+        hits: Arc<AtomicUsize>,
+        /// 前 N 次请求返回「200 + 内嵌 api_error」
+        fail_times: usize,
+        /// true 则恒定返回 invalid_request_error
+        bad_request: bool,
+    }
+
+    async fn handler(AxumState(g): AxumState<Gate>) -> Response {
+        let n = g.hits.fetch_add(1, Ordering::SeqCst) + 1;
+        if g.bad_request {
+            return axum::Json(serde_json::json!({
+                "error": {"type": "invalid_request_error", "message": "字段错了"}
+            }))
+            .into_response();
+        }
+        if n <= g.fail_times {
+            // 关键：状态码是 200 —— 只看状态码一切正常，故障藏在正文里
+            return axum::Json(serde_json::json!({
+                "error": {"type": "api_error", "message": "api_error"}
+            }))
+            .into_response();
+        }
+        axum::Json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "recovered"},
+                         "finish_reason": "stop"}]
+        }))
+        .into_response()
+    }
+
+    async fn serve(
+        fail_times: usize,
+        bad_request: bool,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(handler).with_state(Gate {
+                hits: hits.clone(),
+                fail_times,
+                bad_request,
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, hits)
+    }
+
+    let msgs = vec![ChatMessage {
+        role: "user".into(),
+        content: Some("hi".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }];
+    let cfg_for = |addr: std::net::SocketAddr| LlmConfig {
+        base_url: format!("http://{addr}/v1"),
+        api_key: "root".into(),
+        model: "m".into(),
+        context_window: 0,
+        max_tokens: 0,
+        vision: false,
+        session_id: "s".into(),
+    };
+    let client = build_client();
+
+    // ① 抖一次就好：第二次请求拿到正文，任务不该失败
+    let (addr, hits) = serve(1, false).await;
+    let reply = chat_with_retry(&client, &cfg_for(addr), &msgs, &[])
+        .await
+        .expect("内嵌 api_error 是瞬时故障，重试后必须成功");
+    assert_eq!(reply.message.content.as_deref(), Some("recovered"));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "应当只多花一次请求，而不是重试到上限"
+    );
+
+    // ② 请求本身不合法：一次就如实报错，重试只会原地再撞同一个 400
+    let (addr2, hits2) = serve(0, true).await;
+    let err = chat_with_retry(&client, &cfg_for(addr2), &msgs, &[])
+        .await
+        .expect_err("invalid_request_error 不得被当成瞬时故障");
+    assert!(!err.is_retryable(), "判据应仍是不可重试：{err}");
+    assert_eq!(hits2.load(Ordering::SeqCst), 1, "不该为重试再发一次请求");
+}
