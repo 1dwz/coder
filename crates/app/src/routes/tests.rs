@@ -1372,3 +1372,56 @@ async fn 撤销子集入口拒绝点错与未镜像的路径() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 未知的 `/api/*` 路径必须 404 + JSON，而不是被 SPA 回退接走。
+///
+/// 实测踩点：`GET /api/runs/<不存在的 id>` 原先返回 **200 + text/html**，于是调用方
+/// 只能从「JSON 解析失败」里猜到底发生了什么，而 200 会被任何「状态码即成功」的
+/// 客户端读成「查到了，只是内容为空」。回 index.html 只在浏览器刷新前端路由时才需要。
+#[tokio::test]
+async fn 未知接口路径返回404而不是页面() {
+    use axum::body::to_bytes;
+    use axum::http::header::CONTENT_TYPE;
+
+    let ct_of = |resp: &Response| -> String {
+        resp.headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    for uri in [
+        "/api",
+        "/api/nope",
+        "/api/runs/does-not-exist",
+        "/api/sessions/abc/x/y",
+    ] {
+        let resp = assets(Uri::from_static(uri)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{uri} 应 404");
+        assert!(
+            ct_of(&resp).starts_with("application/json"),
+            "{uri} 应回 JSON，实际 {}",
+            ct_of(&resp)
+        );
+        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("接口不存在")),
+            "{uri} 的 404 应带可读原因：{v}"
+        );
+    }
+
+    // 非 API 路径的 SPA 回退不得受影响（刷新 /sessions/xxx 这类前端路由靠它）
+    for uri in ["/", "/sessions/abc", "/some/spa/route"] {
+        let resp = assets(Uri::from_static(uri)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri} 应回前端页面");
+        assert!(
+            ct_of(&resp).starts_with("text/html"),
+            "{uri} 实际 {}",
+            ct_of(&resp)
+        );
+    }
+}

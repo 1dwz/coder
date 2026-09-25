@@ -270,6 +270,13 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 
 ### HTTP API
 
+> **未知路径的口径**：`/api/*` 下没有注册的路径一律 **404 + `{"error":"接口不存在：/api/…"}`**，
+> 不会回前端页面。曾经它返回 **200 + `text/html`**（SPA 回退把所有未匹配路径都接了），
+> 于是 `GET /api/runs/<写错的 id>` 看起来像成功，客户端只能从「JSON 解析失败」里猜原因。
+> 非 `/api/` 路径仍然回 `index.html`（浏览器刷新前端路由靠它）。
+> 注意区分**有意的例外**：已注册的路由按各自契约走，例如 `GET /api/runs/:id/status`
+> 对不存在的 run 仍返回 200 + `terminal:true`（前端契约，见 `.coder/memory/代码质量基线.md`）。
+
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
 | `/api/runs` | GET | 任务列表。query：`session_id`、`status`（逗号分隔多值）、`limit`（默认 50，夹到 1–200）、`include_subagents`（`1`/`0`/`true`/`false`/`yes`/`no` 均可，默认 false）。返回 `{ runs, limit, stats: { active, queued, active_entries } }`；每条 run 另附 `files_touched` / `undoable`（见下） |

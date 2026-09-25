@@ -949,6 +949,12 @@ use respond::{bad_request, error_response, resolve_query_cwd, session_not_found}
 #[folder = "../../frontend/dist"]
 struct Assets;
 
+/// 是否落在 API 命名空间下（`/api` 本身也算）。用于把「接口不存在」与
+/// 「前端路由刷新」这两类未知路径分开：前者该 404 JSON，后者该回 index.html。
+fn is_api_path(path: &str) -> bool {
+    path == "api" || path.starts_with("api/")
+}
+
 async fn assets(uri: Uri) -> Response {
     let raw = uri.path().trim_start_matches('/');
     let path = if raw.is_empty() { "index.html" } else { raw };
@@ -973,7 +979,13 @@ async fn assets(uri: Uri) -> Response {
             )
                 .into_response()
         }
-        // SPA 回退：未知路径一律回 index.html
+        // SPA 回退：未知路径一律回 index.html —— 但 **`/api/*` 不回退**。
+        // 接口路径回 HTML 会让「这个接口不存在 / 这个 id 写错了」在客户端看起来像成功：
+        // 实测 `GET /api/runs/<不存在>` 返回 200 + `text/html`，只有 JSON 解析才失败，
+        // 而调用方拿到的是「解析错误」而不是「找不到」。404 + JSON 才是可用判据。
+        None if is_api_path(path) => {
+            error_response(StatusCode::NOT_FOUND, format!("接口不存在：/{path}"))
+        }
         None => match Assets::get("index.html") {
             Some(content) => (
                 StatusCode::OK,
