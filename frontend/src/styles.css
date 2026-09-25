@@ -991,6 +991,11 @@ button.pk-foot:hover { color: var(--accent); }
   .session { justify-content: center; padding-inline: 4px; }
   .s-actions { display: none; }
   .chat-cwd-label, .chat-head .dim-text { display: none; }
+  /* 撤销条加了「只撤未变的 N 个」之后一行放不下四个控件：文字列被挤到 41px 宽
+     （实测 390px 视口下一行一个字、整条 255px 高），而它恰恰是最该读清楚的那句警告。
+     窄屏让它先占满一行，按钮换到第二行。 */
+  .undo-bar .ub-row { flex-wrap: wrap; }
+  .undo-bar .ub-text { flex: 1 1 100%; }
   .chip { max-width: 76%; }
   .sidebar-show { display: none; }
 }
