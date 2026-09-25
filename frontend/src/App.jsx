@@ -19,7 +19,7 @@ import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
 import { shouldProbe, probeAction } from './sessionGone.js'
-import { OFFLINE_MESSAGE, classifyRunStatus, isTransportError, isViewStale, isRunActive } from './connectivity.js'
+import { classifyRunStatus, createBannerMachine, isViewStale, isRunActive } from './connectivity.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
 import { isAtBottom, shouldFollow } from './scrollStick.js'
 import { fmtToken, cacheHitRate } from './format.js'
@@ -213,7 +213,9 @@ export default function App() {
   const streamClosedRef = useRef(null)                 // 事件流关闭原因：有值即「流已不可信」
   const resubscribingRef = useRef(false)               // 正在重建订阅（幂等守卫，防并发建流）
   const resyncBusyRef = useRef(false)                  // 正在向后端重对齐（幂等守卫，防重入请求）
-  const offlineRef = useRef(false)                     // 后端不可达（看门狗重启窗口）：横幅显示「正在重连」而非死错误
+  // 失联横幅的转移规则只有一份实现（`connectivity.js`），端到端测试 import 的是同一个它。
+  // `setError` 是 React 状态 setter，跨渲染稳定，故依赖数组留空。
+  const bannerMachine = useMemo(() => createBannerMachine(setError), [])
   const everConnectedRef = useRef(false)               // 是否成功访问过后端：用于区分「首次进不去」与「重启后回来」
 
   // ---- 共享打字机队列（提交/恢复共用；tool_start/done 边界等队列排空保持事件顺序） ----
@@ -1069,24 +1071,14 @@ export default function App() {
   ///
   /// 真实业务错误（后端返回了 4xx/5xx 与 error 正文）语义不明，不自动消失，仍由用户点击关闭。
   function handleErr(e) {
-    if (isTransportError(e)) {
-      if (!offlineRef.current) {
-        offlineRef.current = true
-        setError(OFFLINE_MESSAGE)
-      }
-      return
-    }
-    setError(String(e?.message || e))
+    bannerMachine.onError(e)
   }
 
   /// 后端恢复可达：收起「失联」横幅，并在下次需要时重新拉取首屏数据（不弹真实错误）。
   /// 返回本次是否从「失联」恢复（调用方可据此决定要不要重载界面数据）。
   function clearOffline() {
     everConnectedRef.current = true
-    if (!offlineRef.current) return false
-    offlineRef.current = false
-    setError((prev) => (prev === OFFLINE_MESSAGE ? '' : prev))   // 只清失联横幅，不误清真实错误
-    return true
+    return bannerMachine.onRecover()
   }
 
   // 关闭当前会话的 run 订阅（切换/删除/新建会话时调用；后台任务不受影响，回来重新订阅即恢复）

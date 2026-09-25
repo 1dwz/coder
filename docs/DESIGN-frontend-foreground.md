@@ -214,20 +214,30 @@ status ∈ {pending, running}?
 两者语义完全不同：前者表示「后端暂时不在，稍后会回来」，不该当成用户要处理的错误。
 `AbortError`（主动取消）也不算故障。
 
-### 4.2 单一错误入口（`App.jsx::handleErr`）
+### 4.2 单一错误入口（`App.jsx::handleErr` → `connectivity.js::createBannerMachine`）
 
-全部 20 处网络调用 catch 统一走它：传输失败 → `OFFLINE_MESSAGE`（明说「正在自动重连」）；
-业务错误 → 原样显示、**不自动消失**（用户需要看到并决定怎么办）。
+全部网络调用的 catch 统一走 `handleErr`，而**转移规则本身在 `connectivity.js::createBannerMachine`
+里只有一份**（`App.jsx` 用 `useMemo(() => createBannerMachine(setError), [])` 挂上）：
+
+- 传输失败 → `OFFLINE_MESSAGE`（明说「正在自动重连」），且**只在第一次**刷横幅 —— 重启窗口内
+  轮询会连续失败几十次，反复 `setError` 同一句话会让用户以为错误在更新；
+- 业务错误（有 HTTP 状态码）→ 原样显示、**不自动消失**（用户需要看到并决定怎么办）。
 
 新增网络调用必须走 `handleErr`，直接 `setError(String(e.message))` 会让本修复退化。
 
-### 4.3 自动收起（`App.jsx::clearOffline`）
+### 4.3 自动收起（`App.jsx::clearOffline` → 同一台状态机）
 
-任何一次**成功**的请求都证明后端已回来，因此挂在 `refreshSessions` / `refreshPins` 上：
+任何一次**成功**的请求都证明后端已回来，因此挂在 `refreshSessions` / `refreshPins` 上；
+`clearOffline` 只做两件事：置 `everConnectedRef`、转调 `bannerMachine.onRecover()`。
 
-- 用 `prev === OFFLINE_MESSAGE` 精确比对，**只清失联横幅**，不误清真实业务错误；
+- 用 `prev === OFFLINE_MESSAGE` 精确比对，**只清失联横幅**，不误清真实业务错误
+  （失联之后又冒出业务错误时，恢复动作必须把那条业务错误留在屏幕上）；
 - 返回「本次是否从失联恢复」，调用方据此重拉首屏基础数据（工具/技能/MCP/插件/设置）；
 - 同时调 `restoreSavedSession()`，补上重启窗口内加载页面错过的会话恢复。
+
+端到端护栏 `banner.e2e.mjs` **import 的就是这台状态机**（不再抄一份 App 里的实现），
+用真实 `fetch` 打真实端口：宕机 → 失联文案 → 连续失败不重复刷 → 服务回来自动收起 →
+业务错误不被清掉。
 
 ### 4.4 终态分类（`connectivity.js::classifyRunStatus`）
 

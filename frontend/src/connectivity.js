@@ -83,3 +83,51 @@ export function isViewStale({ streamClosed, serverSeq, localSeq }) {
   if (streamClosed) return true          // 流已明确不可信
   return (Number(serverSeq) || 0) > (Number(localSeq) || 0)
 }
+
+/**
+ * 失联横幅的状态机——把「出现 → 自愈」的转移规则收成**唯一一份实现**。
+ *
+ * 为什么要有这个工厂：这套规则原先内联在 `App.jsx` 的两个函数里，端到端测试
+ * `banner.e2e.mjs` 为了跑真端口又**逐行抄了一遍**（铁律 4 禁止的形态：抄的那份一改
+ * 就静默失真，测试绿着但测的已经不是产品逻辑）。现在两边都 import 本函数，
+ * 测试用真实 fetch 打真端口，规则仍然只有一份。
+ *
+ * `setText` 接受 React `setState` 那种「值或 updater」两种入参，因此界面侧可以直接
+ * `createBannerMachine(setError)`；测试侧传一个普通函数即可。
+ *
+ * @param {(v: string | ((prev: string) => string)) => void} setText
+ */
+export function createBannerMachine(setText) {
+  let offline = false
+  return {
+    /**
+     * 一次请求失败。
+     *
+     * 传输层失败（后端没在听）走「失联」文案，且**只在第一次**刷横幅——重启窗口内
+     * 轮询会连续失败几十次，反复 setError 同一句话会让用户以为错误在更新。
+     * 业务错误（有 HTTP 状态码）语义不明，原样展示、由用户自己关。
+     */
+    onError(e) {
+      if (isTransportError(e)) {
+        const first = !offline
+        offline = true
+        if (first) setText(OFFLINE_MESSAGE)
+        return
+      }
+      setText(String(e?.message || e))
+    },
+    /**
+     * 一次请求成功。返回**本次是否从失联恢复**（调用方据此决定要不要重载首屏数据）。
+     *
+     * 清横幅时只清失联那一条：真实业务错误留在屏幕上，自动清掉等于把错误藏起来。
+     */
+    onRecover() {
+      if (!offline) return false
+      offline = false
+      setText((prev) => (prev === OFFLINE_MESSAGE ? '' : prev))
+      return true
+    },
+    /** 当前是否处于失联态（诊断与测试用）。 */
+    isOffline: () => offline,
+  }
+}

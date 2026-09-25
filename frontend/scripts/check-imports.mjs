@@ -100,4 +100,39 @@ if (dir === 'src') {
 }
 
 if (problems + unregistered > 0) process.exit(1)
+
+// 铁律 4 的门禁：测试文件**不得抄一份被测实现**。
+// 判据（两条，都按函数名比对）：
+//   1) 测试里 `function X` 且 X 是某个 src 模块的导出 → 测的很可能是副本而不是产品逻辑；
+//   2) 测试里 `function X` 且 X 是 `App.jsx` 的内部函数 → 抄界面实现的形态
+//      （2026-09-25 的 `banner.e2e.mjs` 就是把 `handleErr`/`clearOffline` 逐行抄了一遍，
+//       那次是靠人工扫出来的，扫的时候只看了 `*.test.mjs`，漏了 `*.e2e.mjs` 这类文件）。
+// 抄出来的副本改了产品代码也不会红，属于**比没有测试更糟的假绿灯**。
+// 修法是把规则抽成模块导出，让测试 `import`（`connectivity.js::createBannerMachine` 是样板）。
+let shadowed = 0
+if (dir === 'src') {
+  const allExports = new Set()
+  for (const names of exportsBy.values()) for (const n of names) allExports.add(n)
+  const appInternals = new Set()
+  const appPath = path.join(dir, 'App.jsx')
+  if (fs.existsSync(appPath)) {
+    const app = stripNoise(fs.readFileSync(appPath, 'utf8'))
+    for (const m of app.matchAll(/^\s*(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/gm)) {
+      appInternals.add(m[1])
+    }
+  }
+  for (const f of files.filter((x) => /\.(test|e2e)\.mjs$/.test(x))) {
+    const code = stripNoise(fs.readFileSync(path.join(dir, f), 'utf8'))
+    const local = new Set()
+    for (const m of code.matchAll(/^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/gm)) local.add(m[1])
+    for (const n of local) {
+      if (allExports.has(n) || appInternals.has(n)) {
+        console.error(`SHADOWED  ${f}  自己定义了 ${n}()，而产品代码里已有同名实现 —— 测试应 import 那一份`)
+        shadowed++
+      }
+    }
+  }
+}
+
+if (problems + unregistered + shadowed > 0) process.exit(1)
 process.exit(0)
