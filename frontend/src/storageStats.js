@@ -54,6 +54,62 @@ function withNames(sec) {
 }
 
 /**
+ * 后端 `CallMode::as_str()` 的取值 → 说法。
+ *
+ * 逐值映射而不是「非 stream_setup 就当整次成功」：后端加一种新模式时，这里漏改会
+ * 把没把握的结论写成「成功」。宁可落到未知兜底。
+ */
+const LLM_MODE = {
+  chat: {
+    word: '成功',
+    note: (n) => `非流式调用拿到了正文；含重试共 ${n} 次请求`,
+  },
+  stream_setup: {
+    word: '已连通',
+    note: (n) => `流式请求建立成功，正文失败不记在这里；含重试共 ${n} 次请求`,
+  },
+}
+
+/** 前端映射覆盖到的后端 `CallMode` 取值（跨语言契约测试拿它比对）。 */
+export const LLM_CALL_MODES = Object.keys(LLM_MODE)
+
+/**
+ * 「最近一次 LLM 调用」这一行的读数（后端 `health.llm`）。
+ *
+ * 三个决定各自挡掉一种假信号：
+ * 1. **没有读数就是 `—`**，不得显示成「成功」：本次进程还没调用过 LLM，
+ *    把「没数据」渲染成好消息是这类面板最常见的假绿灯。
+ * 2. 说法按 [`LLM_MODE`] 逐值映射：流式的正文失败发生在返回通道里，
+ *    「建立成功」不等于「整轮成功」。
+ * 3. 失败时把原因搬进 hint。这行不主动探测上游 —— 实测上游 chat 连续报错时
+ *    `GET /v1/models` 仍返回 200，探测只会把红说成绿；这里只报告「上次真的发生了什么」。
+ */
+function llmCall(llm) {
+  const c = llm && llm.last_call
+  if (!c) {
+    return { value: UNKNOWN, hint: '本次进程还没调用过 LLM —— 没有读数不等于正常', warn: false }
+  }
+  const age = formatDuration(num(llm.age_secs))
+  const n = txt(num(c.attempts))
+  if (c.ok === true) {
+    const m = LLM_MODE[c.mode]
+    if (!m) {
+      return {
+        value: `已结束 · ${age}`,
+        hint: `未知的调用模式 ${txt(c.mode)}（后端新增、前端未映射），不猜结论；含重试共 ${n} 次请求`,
+        warn: false,
+      }
+    }
+    return { value: `${m.word} · ${age}`, hint: m.note(n), warn: false }
+  }
+  return {
+    value: `失败 · ${age}`,
+    hint: `${txt(c.error)}｜退避重试用尽后停在这里，下一次成功会盖掉它`,
+    warn: true,
+  }
+}
+
+/**
  * 后端 `degraded_because` 的判据码 → 人话。
  *
  * 之所以值得单独翻译而不是把 JSON 里的码直接贴出来：这几件事**该做的事完全不同** ——
@@ -90,6 +146,7 @@ export function storageRows(h) {
   const runs = health.runs || {}
   const mcp = health.mcp || {}
   const plugins = health.plugins || {}
+  const llm = health.llm || {}
 
   const rows = [
     {
@@ -144,6 +201,10 @@ export function storageRows(h) {
       // 见谁排队就报警等于教用户忽略所有红色。
       hint: '队列深度长期不归零 = 推进卡住了',
       warn: num(runs.queued_total) != null && runs.queued_total > 10,
+    },
+    {
+      label: '最近一次 LLM 调用',
+      ...llmCall(llm),
     },
     {
       label: 'MCP 服务器（连接 / 失败）',

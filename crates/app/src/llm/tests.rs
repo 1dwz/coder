@@ -1117,13 +1117,15 @@ async fn 内嵌api_error在真实重试循环里被救回() {
     let cfg_for = |addr: std::net::SocketAddr| LlmConfig {
         base_url: format!("http://{addr}/v1"),
         api_key: "root".into(),
-        model: "m".into(),
+        model: "m-e2e-record".into(),
         context_window: 0,
         max_tokens: 0,
         vision: false,
         session_id: "s".into(),
     };
     let client = build_client();
+    // 读数落在进程级 static 上：拿锁，避免与其他用例互相盖掉
+    let _rec_lock = llm_record_lock().await;
 
     // ① 抖一次就好：第二次请求拿到正文，任务不该失败
     let (addr, hits) = serve(1, false).await;
@@ -1136,6 +1138,11 @@ async fn 内嵌api_error在真实重试循环里被救回() {
         2,
         "应当只多花一次请求，而不是重试到上限"
     );
+    let rec = last_llm_call().expect("调用结束后必须有「最近一次调用」读数");
+    assert_eq!(rec.model, "m-e2e-record", "读数应来自本用例");
+    assert_eq!(rec.mode, "chat", "非流式调用应记成 chat");
+    assert!(rec.ok && rec.error.is_none(), "成功不该带错误：{rec:?}");
+    assert_eq!(rec.attempts, 2, "抖一次应记录 2 次请求，而不是只记最后一次");
 
     // ② 请求本身不合法：一次就如实报错，重试只会原地再撞同一个 400
     let (addr2, hits2) = serve(0, true).await;
@@ -1144,4 +1151,41 @@ async fn 内嵌api_error在真实重试循环里被救回() {
         .expect_err("invalid_request_error 不得被当成瞬时故障");
     assert!(!err.is_retryable(), "判据应仍是不可重试：{err}");
     assert_eq!(hits2.load(Ordering::SeqCst), 1, "不该为重试再发一次请求");
+    let rec2 = last_llm_call().expect("失败同样要留下读数");
+    assert!(!rec2.ok, "最终失败不得被记成成功");
+    assert_eq!(rec2.attempts, 1, "不可重试的错误只发了一次请求");
+    assert!(
+        rec2.error
+            .as_deref()
+            .is_some_and(|e| e.contains("内嵌请求错误")),
+        "失败原因必须留在读数里，否则这一行等于空的：{rec2:?}"
+    );
+}
+
+/// 「最近一次调用」读数的字段口径：`mode` 能区分流式建立与整次调用，
+/// 错误文本入库前必须脱敏并截断（它会出现在健康页与日志里）。
+#[tokio::test]
+async fn 最近一次调用读数分模式且脱敏截断() {
+    let _rec_lock = llm_record_lock().await;
+    let long = "上".repeat(LAST_ERROR_MAX_CHARS + 120);
+    let e = LlmError::Upstream(format!("{long} Authorization: Bearer sk-proj-leak77"));
+    record_llm_call(CallMode::StreamSetup, "m-stream", false, 4, Some(&e));
+    let rec = last_llm_call().expect("应有读数");
+    assert_eq!(
+        rec.mode, "stream_setup",
+        "流式只覆盖建立阶段，必须能与非流式整次调用区分"
+    );
+    assert_eq!(rec.attempts, 4);
+    let stored = rec.error.expect("失败必须留下原因");
+    assert!(!stored.contains("leak77"), "凭据不得进入读数：{stored}");
+    assert!(
+        stored.chars().count() <= LAST_ERROR_MAX_CHARS,
+        "读数应被截断到上限内，实际 {}",
+        stored.chars().count()
+    );
+
+    record_llm_call(CallMode::Chat, "m-ok", true, 1, None);
+    let ok = last_llm_call().expect("应有读数");
+    assert!(ok.ok && ok.error.is_none() && ok.attempts == 1);
+    assert_eq!(ok.mode, "chat");
 }

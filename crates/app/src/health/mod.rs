@@ -144,6 +144,19 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         reasons.push("plugins_failed");
     }
     let degraded = !reasons.is_empty();
+    // 最近一次 LLM 调用：**被动**记录的真实结果，不参与 `status` 判定。
+    // 两条理由：① 它是历史事实而不是当前状态 —— 一次失败会一直留在这里直到被下一次成功
+    //   盖掉，拿它判 degraded 会让体检页在上游早已恢复之后仍长期报红；
+    // ② 主动探测在这里给不出可信答案 —— 实测上游 chat 连续报错时 `GET /v1/models` 仍返回 200，
+    //   探测会把红说成绿。宁可只报告「上一次真的发生了什么」。
+    let last_llm = crate::llm::last_llm_call();
+    let llm_age_secs = last_llm.as_ref().and_then(|c| {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        now_ms.checked_sub(c.at_unix_ms).map(|ms| ms / 1000)
+    });
     json!({
         "status": if degraded { "degraded" } else { "ok" },
         // 到底是**哪一条**判据触发了降级。只有 `status: "degraded"` 的体检报告等于没报告：
@@ -231,6 +244,13 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "idle": plugins_idle,
             "failed": plugins_failed,
             "failed_detail": plugins_failed_detail,
+        },
+        "llm": {
+            // null = 本次进程还没调用过 LLM（不等于「好的」，也不等于「坏的」）。
+            // mode 区分「非流式一整次」与「流式的建立阶段」：后者的正文失败发生在通道里，
+            // 建立成功不代表整轮成功。
+            "last_call": last_llm,
+            "age_secs": llm_age_secs,
         },
     })
 }

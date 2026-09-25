@@ -390,3 +390,50 @@ async fn 健康读数暴露文件快照的真实规模() {
     assert_eq!(snap2["snapshots"]["bytes"], 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 「最近一次 LLM 调用」必须出现在健康读数里，但**不参与** `status` 判定。
+///
+/// 为什么值得单独钉：这条读数只会被下一次成功盖掉，不会自己消失 —— 拿它判 degraded
+/// 会让体检页在上游早已恢复之后仍长期报红。而它也不该只躺在日志里：今天两次上游抖动
+/// 都是靠「跑一个任务、然后失败」才发现的。
+#[tokio::test]
+async fn 最近一次LLM调用进读数但不影响status() {
+    let (state, _dir) = tmp_state("health_llm_last_call");
+    let _rec = crate::llm::llm_record_lock().await;
+    // 先留一条**成功**读数再取基线：若把实现改成「失败就降级」，下面 before/after
+    // 才会真的分开（基线若取自「上一条别的用例留下的失败读数」，两边都是 degraded，
+    // 这条断言就成了永真的假护栏）。
+    crate::llm::record_llm_call(crate::llm::CallMode::Chat, "m-health-warm", true, 1, None);
+    let before = snapshot(&state).await;
+    crate::llm::record_llm_call(
+        crate::llm::CallMode::Chat,
+        "m-health",
+        false,
+        2,
+        Some(&crate::llm::LlmError::Server("上游抖动".into())),
+    );
+    let after = snapshot(&state).await;
+    let last = &after["llm"]["last_call"];
+    assert_eq!(last["model"], "m-health");
+    assert_eq!(last["mode"], "chat", "模式要能区分非流式整次调用与流式建立");
+    assert_eq!(last["ok"], false);
+    assert_eq!(last["attempts"], 2);
+    assert!(
+        last["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("上游抖动")),
+        "读数必须能回答「为什么」：{last}"
+    );
+    let age = after["llm"]["age_secs"].as_u64();
+    assert!(
+        age.is_some_and(|a| a < 5),
+        "刚发生的调用年龄应接近 0：{age:?}"
+    );
+    // 关键：多了一条失败读数，status 与判据都必须原样不动
+    assert_eq!(
+        before["status"], "ok",
+        "基线本身不健康时，「不改 status」这条断言是空的"
+    );
+    assert_eq!(after["status"], before["status"]);
+    assert_eq!(after["degraded_because"], before["degraded_because"]);
+}

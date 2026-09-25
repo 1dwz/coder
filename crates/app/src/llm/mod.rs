@@ -769,7 +769,7 @@ pub async fn chat_with_retry(
     messages: &[ChatMessage],
     tools: &[ToolSchema],
 ) -> Result<ChatReply, LlmError> {
-    retry_with_backoff("LLM 调用", cfg, || {
+    retry_with_backoff("LLM 调用", CallMode::Chat, cfg, || {
         chat_full(client, cfg, messages, tools)
     })
     .await
@@ -807,10 +807,101 @@ fn retry_delay(attempt: u32, retry_after: Option<u64>) -> Duration {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 最近一次 LLM 调用（被动观察，不做主动探测）
+// ---------------------------------------------------------------------------
+
+/// 这次调用走到哪一步算「结束」：
+/// - `chat`：非流式请求，返回即拿到完整正文；
+/// - `stream_setup`：流式请求的**建立阶段**（到首包之前）。流中的失败发生在返回通道里、
+///   不经过这里，所以建立成功**不等于**整轮成功 —— 读数必须能区分，否则「最近一次调用：成功」
+///   会在上游只撑到一半时撒谎。
+#[derive(Debug, Clone, Copy)]
+pub enum CallMode {
+    Chat,
+    StreamSetup,
+}
+
+impl CallMode {
+    /// 进入 JSON 的稳定字面量（前端按值映射文案，未知值走中性兜底）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CallMode::Chat => "chat",
+            CallMode::StreamSetup => "stream_setup",
+        }
+    }
+}
+
+/// 写进健康读数与界面的「最近一次**已结束**的 LLM 调用」：一次成功返回，
+/// 或退避重试用尽后的最终失败（中间的重试不记录，否则健康页会随退避闪烁）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LastLlmCall {
+    /// Unix 毫秒
+    pub at_unix_ms: u64,
+    pub ok: bool,
+    /// 见 [`CallMode`]
+    pub mode: &'static str,
+    pub model: String,
+    /// 实际发出的请求次数（1 = 一次就成功，或一次就判死）
+    pub attempts: u32,
+    /// 最终失败的错误文本（入库前已脱敏 + 截断）
+    pub error: Option<String>,
+}
+
+/// 错误文本的显示上限：健康页一行放不下，而完整原因在 run 的 `status.error` 里看得到。
+const LAST_ERROR_MAX_CHARS: usize = 180;
+
+static LAST_LLM_CALL: std::sync::Mutex<Option<LastLlmCall>> = std::sync::Mutex::new(None);
+
+/// `LAST_LLM_CALL` 是**进程级**读数，而 cargo 默认多线程跑用例：
+/// 任何写入或断言它的测试都必须先拿这把锁，否则两条用例会互相盖掉对方的读数
+/// （表现为与产品代码无关的偶发失败）。用 tokio 的异步锁：测试体要跨 `await` 持有，
+/// 标准库锁的 guard 跨 await 会被 clippy 判定为隐患（同 `health::INTEGRITY_TEST_LOCK`）。
+#[cfg(test)]
+pub(crate) static LLM_RECORD_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) async fn llm_record_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    LLM_RECORD_TEST_LOCK.lock().await
+}
+
+pub(crate) fn record_llm_call(
+    mode: CallMode,
+    model: &str,
+    ok: bool,
+    attempts: u32,
+    error: Option<&LlmError>,
+) {
+    let at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let entry = LastLlmCall {
+        at_unix_ms,
+        ok,
+        mode: mode.as_str(),
+        model: model.to_string(),
+        attempts,
+        error: error
+            .map(|e| truncate(&redact_secrets(&e.to_string()), LAST_ERROR_MAX_CHARS).to_string()),
+    };
+    if let Ok(mut g) = LAST_LLM_CALL.lock() {
+        *g = Some(entry);
+    }
+}
+
+/// 供 `/api/health` 读取。`None` = 本次进程还没发起过 LLM 调用，
+/// 前端必须显示成「—」而不是「成功」或「失败」：没数据不是好消息也不是坏消息。
+pub fn last_llm_call() -> Option<LastLlmCall> {
+    LAST_LLM_CALL.lock().ok().and_then(|g| g.clone())
+}
+
 /// 通用重试循环：可重试错误按退避重试，最多 `MAX_RETRIES` 次。
-/// 供非流式与流式（连接建立阶段）复用。
+/// 供非流式与流式（连接建立阶段）复用。两条路径都在此记录「最近一次调用」，
+/// 但含义由 `mode` 区分 —— 见 [`CallMode`]。
 async fn retry_with_backoff<T, F, Fut>(
     label: &str,
+    mode: CallMode,
     cfg: &LlmConfig,
     mut call: F,
 ) -> Result<T, LlmError>
@@ -826,6 +917,7 @@ where
                 if attempts_done > 0 {
                     tracing::info!(attempts = attempts_done + 1, model = %cfg.model, elapsed_ms = started.elapsed().as_millis() as u64, "{label}重试成功");
                 }
+                record_llm_call(mode, &cfg.model, true, attempts_done + 1, None);
                 return Ok(v);
             }
             Err(e) if e.is_retryable() && attempts_done < MAX_RETRIES => {
@@ -850,6 +942,7 @@ where
             }
             Err(e) => {
                 tracing::error!(attempts = attempts_done + 1, model = %cfg.model, error = %e, "{label}最终失败");
+                record_llm_call(mode, &cfg.model, false, attempts_done + 1, Some(&e));
                 return Err(e);
             }
         }
@@ -1004,7 +1097,7 @@ pub async fn chat_stream_with_retry(
     messages: &[ChatMessage],
     tools: &[ToolSchema],
 ) -> Result<StreamReceiver, LlmError> {
-    let rx = retry_with_backoff("LLM 流式请求", cfg, || {
+    let rx = retry_with_backoff("LLM 流式请求", CallMode::StreamSetup, cfg, || {
         chat_stream(client, cfg, messages, tools)
     })
     .await?;

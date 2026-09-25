@@ -6,7 +6,8 @@
 //   2) 判读缺失 —— `wal_bytes > main_bytes`、`integrity_ok: null` 这些数不带说明就是天书，
 //      而这台服务器历史上真出过 WAL 丢数据的事。
 import assert from 'node:assert/strict'
-import { formatBytes, formatDuration, storageRows, warnCount, degradedText } from './storageStats.js'
+import { readFileSync } from 'node:fs'
+import { formatBytes, formatDuration, storageRows, warnCount, degradedText, LLM_CALL_MODES } from './storageStats.js'
 import { getHealth } from './api.js'
 
 const cases = []
@@ -163,6 +164,67 @@ t('getHealth：降级时的 503 仍要交出读数（体检报告的正文才是
   // 拿不到可解析响应体时才算失败（网络断了 / 返回 HTML）
   globalThis.fetch = async () => ({ status: 502, ok: false, json: async () => { throw new Error('no json') } })
   await assert.rejects(() => getHealth(), /502/)
+})
+
+
+// —— 「最近一次 LLM 调用」这一行 ——
+// 这一行的全部价值是回答「上次上游到底怎么了」，所以最怕两种伪装：
+// 没数据时给出结论、以及把流式「只建立了连接」说成整轮成功。
+t('没有 LLM 读数时显示 —，不得伪装成成功或失败', () => {
+  for (const h of [{}, { llm: {} }, { llm: { last_call: null } }]) {
+    const row = byLabel(storageRows(h), '最近一次 LLM 调用')
+    assert.ok(row, '这一行必须存在')
+    assert.equal(row.value, '—', `空读数必须是 —：${JSON.stringify(h)}`)
+    assert.ok(!/成功|失败|已连通/.test(row.value + row.hint), `空读数不能带结论：${row.hint}`)
+    assert.equal(row.warn, false, '没调用过不是告警')
+  }
+})
+
+t('LLM 成功按模式给不同说法（流式建立 ≠ 整轮成功）', () => {
+  const chat = byLabel(
+    storageRows({ llm: { last_call: { ok: true, mode: 'chat', attempts: 1 }, age_secs: 42 } }),
+    '最近一次 LLM 调用',
+  )
+  assert.equal(chat.value, '成功 · 42秒')
+  assert.match(chat.hint, /含重试共 1 次请求/)
+  const s = byLabel(
+    storageRows({ llm: { last_call: { ok: true, mode: 'stream_setup', attempts: 3 }, age_secs: 180 } }),
+    '最近一次 LLM 调用',
+  )
+  assert.equal(s.value, '已连通 · 3分', '流式建立成功不得写成整轮成功')
+  assert.match(s.hint, /正文失败/)
+  assert.equal(s.warn, false)
+})
+
+t('LLM 最终失败：原因进 hint 并计入需留意', () => {
+  const rows = storageRows({
+    llm: {
+      last_call: {
+        ok: false, mode: 'chat', attempts: 4,
+        error: '上游服务错误: 200 内嵌 api_error/api_error: api_error',
+      },
+      age_secs: 60,
+    },
+  })
+  const row = byLabel(rows, '最近一次 LLM 调用')
+  assert.equal(row.value, '失败 · 1分')
+  assert.match(row.hint, /api_error/, '只说「失败」等于没报告，原因必须带上来')
+  assert.equal(row.warn, true)
+  assert.ok(warnCount(rows) >= 1, '失败要进入「N 项需留意」计数')
+})
+
+t('后端 CallMode 字面量与前端映射不脱节（跨语言契约）', () => {
+  const rs = readFileSync(new URL('../../crates/app/src/llm/mod.rs', import.meta.url), 'utf8')
+  const at = rs.indexOf('impl CallMode')
+  assert.ok(at >= 0, '没找到 impl CallMode —— 生产侧改名了，先确认守卫还守得住')
+  const lits = [...rs.slice(at).matchAll(/=> "([a-z_]+)"/g)].map((m) => m[1]).slice(0, 4)
+  assert.ok(lits.length >= 2, `没解析到 mode 字面量集合，正则失配=假护栏：${lits}`)
+  assert.deepEqual(
+    [...LLM_CALL_MODES].sort(),
+    [...lits].sort(),
+    '前端映射与后端 CallMode 取值必须一一对应：多出来的模式会被写成错误的结论，' +
+      '少掉的那侧则说明有人在无映射地兜底',
+  )
 })
 
 let failed = 0
