@@ -455,7 +455,7 @@ AI 写文件之前先把原文件镜像一份，于是「撤销本次任务的�
 | --- | --- | --- |
 | `GET /api/runs/:id/changes` | `{ run_id, changes[], undoable }` | `changes` 是 `file_snapshots` 行，每行附 `will_change`（见下）。`undoable=false`（没改过文件，或全都没镜像成）时前端**不显示**撤销按钮 |
 | `GET /api/sessions/:id/last-changes` | 同上（逐字同形；无结果时 `run_id` 为 `null`） | 该会话「最近一次动过文件、且**已结束**」的任务。撤销入口靠它在刷新/重开会话后恢复；运行中的任务不会被选中（撤销端点对它一律 409） |
-| `POST /api/runs/:id/undo` | `{ run_id, results[], did_something }` | 仅终态（`done`/`error`/`cancelled`/`interrupted`），否则 **409**。`results[].status` ∈ `restored` / `deleted` / `untouched` / `errored`，**逐文件**报告而不是一个整体成功标志 |
+| `POST /api/runs/:id/undo` | `{ run_id, results[], did_something, scope }` | 仅终态（`done`/`error`/`cancelled`/`interrupted`），否则 **409**。`results[].status` ∈ `restored` / `deleted` / `untouched` / `errored`，**逐文件**报告而不是一个整体成功标志 |
 
 ```bash
 curl http://127.0.0.1:7610/api/runs/<run_id>/changes
@@ -494,6 +494,30 @@ curl -X POST http://127.0.0.1:7610/api/runs/<run_id>/undo
 虚假警告用多了，真警告就没人信了。撤销结果按状态汇总成一行常驻说明，
 切会话或开新回合即清空；撤销成功后登记即删除，再刷新也不会复活。
 投影逻辑在 `frontend/src/runChanges.js`（纯函数，`runChanges.test.mjs` 守门）。
+
+### 子集撤销：让「会被吃掉的那些」有第二条路
+
+`will_change` 说出后果之后，如果只有「全撤」和「不撤」两个按钮，用户就被逼去手工拷文件。
+所以撤销端点接受可选的 `paths` 子集：
+
+```bash
+# 只撤 a.txt（路径必须是 /changes 里原样的 path 值）
+curl -X POST http://127.0.0.1:7610/api/runs/<run_id>/undo \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"paths":["D:/proj/a.txt"]}'
+```
+
+- **省略 `paths` = 撤全部**，与加这个字段之前的行为逐字一致（旧客户端不发 body 也照常工作）。
+- 点选的路径必须①属于本任务的登记、②当初镜像成功，否则一律 **400** 并点名是哪一个：
+  静默忽略一个拼错的路径，等于让用户以为那个文件已经撤回去了，而它此刻还是任务之后的内容。
+- `[]` 空数组同样 **400**（语义不明：撤 0 个还是撤全部？），前端 `undoRun` 更是直接拒绝发请求 ——
+  把「安全子集」点成「全撤」是这条路上最危险的错法。
+- 只撤销点选的行，**其余登记原样留着**（之后还能再撤）；`未镜像` 的占位行撤销后仍保留，
+  因为界面上的「另有 N 处未镜像」就数它。
+- 界面上「↩ 只撤未变的 N 个」只在 `drifted > 0 且 unchanged > 0` 时出现：
+  全被改过 → 没有安全子集；全未变 → 全撤本身就是安全的，不必多一个按钮。
+  分堆判据在 `runChanges.js::splitByDrift`（纯函数，已单测），`will_change` 为 `null` 的行
+  **两堆都不进**：后果不明时不给一个看起来像安全出口的按钮。
 
 ### 数据库
 

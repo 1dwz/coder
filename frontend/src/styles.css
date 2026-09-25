@@ -838,6 +838,12 @@ button.pk-foot:hover { color: var(--accent); }
   border: 1px solid var(--err); background: none; color: var(--err); font-family: inherit;
 }
 .undo-bar .ub-btn:hover { background: var(--err); color: #fff; }
+/* 「只撤未变的 N 个」不覆盖任何人工编辑，配色必须比全撤温和 ——
+   两个按钮同样醒目同样发红，等于把安全出口画成火警出口。 */
+.undo-bar .ub-btn.alt {
+  border-color: var(--border); color: var(--text-dim);
+}
+.undo-bar .ub-btn.alt:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
 .undo-bar .ub-dismiss {
   flex: none; border: none; background: none; cursor: pointer; color: var(--text-faint);
   font-size: 13px; line-height: 1; padding: 2px 4px;

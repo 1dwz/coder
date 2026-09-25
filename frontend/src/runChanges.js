@@ -67,6 +67,25 @@ export function summarizeChanges(rows) {
 }
 
 /**
+ * 按「撤销会不会真的改动这个文件」把可撤销的行分成两堆，供**子集撤销**选路。
+ *
+ * `ok` = 当前内容与任务开始前一致（撤销它不会吃掉任何东西）；
+ * `keep` = 此后又被改过（撤它会吃掉那些改动，所以要留着）。
+ * 判不了（`willChange === null`）与没镜像成的行**两堆都不进**：宁可不给按钮，
+ * 也不要在后果不明时替用户按下覆盖磁盘的动作。
+ *
+ * @param {Array<{path:string, recoverable:boolean, willChange:boolean|null}>} files
+ * @returns {{ok: string[], keep: string[]}}
+ */
+export function splitByDrift(files) {
+  const list = Array.isArray(files) ? files : []
+  return {
+    ok: list.filter((f) => f.recoverable && f.willChange === false).map((f) => f.path),
+    keep: list.filter((f) => f.recoverable && f.willChange === true).map((f) => f.path),
+  }
+}
+
+/**
  * 撤销条的一句话摘要。
  *
  * 措辞必须跟着 `drifted` 走，不能永远写「改动了 N 个文件」：

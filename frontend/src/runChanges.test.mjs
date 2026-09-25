@@ -6,8 +6,8 @@
 //   1) 把 `skipped_large` / `failed` 也算进「可撤销」→ 用户以为能恢复，实际什么都没发生；
 //   2) 文件名从混合分隔符的路径里切错（Windows 会话 cwd 常见 `D:/x\\y`）→ 清单上一片空白。
 import assert from 'node:assert/strict'
-import { summarizeChanges, undoSummaryText } from './runChanges.js'
-import { getRunChanges, getSessionLastChanges } from './api.js'
+import { summarizeChanges, splitByDrift, undoSummaryText } from './runChanges.js'
+import { getRunChanges, getSessionLastChanges, undoRun } from './api.js'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -184,6 +184,60 @@ t('run 级与会话级端点的路径与后端注册一致（id 需转义）', a
   await getRunChanges('r 1')
   assert.equal(seen[0], '/api/sessions/s%2F1/last-changes')
   assert.equal(seen[1], '/api/runs/r%201/changes')
+})
+
+// 撤销是覆盖磁盘的动作，请求体就是它的「作用范围声明」。这一条钉三件事：
+// 路径要转义、省略 paths 必须是全量、给了 paths 必须逐字带上去。
+t('undo 请求体：省略 paths = 全量，给 paths = 子集（且 id 转义）', async () => {
+  const sent = []
+  globalThis.fetch = async (path, init) => {
+    sent.push([path, init?.body])
+    return { ok: true, status: 200, json: async () => ({ results: [], scope: 'all' }) }
+  }
+  await undoRun('r/1')
+  assert.equal(sent[0][0], '/api/runs/r%2F1/undo')
+  assert.equal(sent[0][1], '{}', '不带子集时必须发空对象（后端据此判为全量）')
+
+  await undoRun('r1', ['D:/w\\a.txt', 'b.txt'])
+  assert.deepEqual(JSON.parse(sent[1][1]), { paths: ['D:/w\\a.txt', 'b.txt'] })
+
+  // 空数组语义不明（撤 0 个？撤全部？），而且若退化成全量就等于把「安全子集」点成最危险的那种
+  await assert.rejects(() => undoRun('r1', []), /不等于撤全部/)
+  assert.equal(sent.length, 2, '空列表必须就地拒绝，一个请求都不该发出去')
+})
+
+// ---------------- 子集撤销的分堆 ----------------
+
+t('分堆只收 willChange 明确的行，判不了的两堆都不进', () => {
+  const sum = summarizeChanges([
+    { path: 'a.txt', kind: 'overwrite', will_change: false },   // 未变 → 可安全撤
+    { path: 'b.txt', kind: 'overwrite', will_change: true },    // 被改过 → 要留着
+    { path: 'c.txt', kind: 'overwrite' },                        // 判不了 → 两边都不进
+    { path: 'd.txt', kind: 'create', will_change: false },      // 新建且已不在 → 未变
+    { path: 'e.txt', kind: 'skipped_large', will_change: false }, // 没镜像成 → 撤销碰不到
+  ])
+  const { ok, keep } = splitByDrift(sum.files)
+  assert.deepEqual(ok, ['a.txt', 'd.txt'])
+  assert.deepEqual(keep, ['b.txt'])
+})
+
+t('全空/脏输入下分堆也不炸', () => {
+  assert.deepEqual(splitByDrift(null), { ok: [], keep: [] })
+  assert.deepEqual(splitByDrift([]), { ok: [], keep: [] })
+})
+
+t('子集按钮的条件是「既有被改过的、又有未变的」', () => {
+  // 只有一种状态时按钮没有意义：全被改过 → 没有安全子集；全未变 → 全撤本身就是安全的。
+  const onlyDrift = summarizeChanges([{ path: 'a', kind: 'overwrite', will_change: true }])
+  const onlySame = summarizeChanges([{ path: 'a', kind: 'overwrite', will_change: false }])
+  const both = summarizeChanges([
+    { path: 'a', kind: 'overwrite', will_change: true },
+    { path: 'b', kind: 'overwrite', will_change: false },
+  ])
+  const show = (s) => s.drifted > 0 && s.unchanged > 0
+  assert.equal(show(onlyDrift), false)
+  assert.equal(show(onlySame), false)
+  assert.equal(show(both), true)
 })
 
 // ---------------- 跨语言契约：后端的 kind 是唯一事实源 ----------------

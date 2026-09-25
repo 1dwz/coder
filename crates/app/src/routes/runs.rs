@@ -18,7 +18,7 @@ use crate::agent;
 
 use crate::state::SharedState;
 
-use super::{error_response, server_err, session_not_found, validate_input};
+use super::{bad_request, error_response, server_err, session_not_found, validate_input};
 
 use axum::http::StatusCode;
 #[derive(Deserialize)]
@@ -701,10 +701,23 @@ async fn changes_payload(run_id: String, changes: Vec<crate::db::FileSnapshot>) 
     .into_response()
 }
 
+/// 撤销请求体：`paths` 省略或为 `null` = 撤销该任务的全部改动（旧行为，逐字不变）。
+#[derive(Debug, Default, serde::Deserialize)]
+pub(super) struct UndoReq {
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+}
+
 /// 撤销本任务的文件改动（`POST /api/runs/:id/undo`）。
 ///
 /// 只对**终态**任务开放：任务还在跑时撤销，等于和正在写入的进程抢同一个文件，
 /// 撤完它又写回去，结果不可预测（也与界面上「撤销=回到任务开始前的状态」这句话矛盾）。
+///
+/// 可选体 `{"paths": [...]}`：只撤销点选的那些文件，其余登记**留着**（之后还能再撤）。
+/// 界面上「其中 N 个此后又被改过」这句话要能落地，靠的就是这个子集入口——
+/// 否则用户只有「全撤（连带吃掉手工编辑）」和「不撤」两个选项。
+/// 点选的路径必须是本任务登记过且当初镜像成功的；写错或点了未镜像的行一律 **400**，
+/// 因为静默忽略会让人以为「已经撤了」。
 ///
 /// 如实声明的范围（响应里逐条给出，不做整体成功/失败的含糊）：
 /// - `restored` 原先存在的文件被恢复；`deleted` 任务新建的文件被删除；
@@ -715,6 +728,7 @@ async fn changes_payload(run_id: String, changes: Vec<crate::db::FileSnapshot>) 
 pub(super) async fn undo_run(
     State(state): State<SharedState>,
     AxumPath(run_id): AxumPath<String>,
+    body: Option<Json<UndoReq>>,
 ) -> Response {
     let run = match state.db.get_run(&run_id) {
         Ok(Some(r)) => r,
@@ -730,7 +744,49 @@ pub(super) async fn undo_run(
             format!("任务仍在执行中（{}），请先停止再撤销", run.status),
         );
     }
-    let outcomes = crate::snapshots::undo(&state.db, &run_id);
+    let req = body.map(|Json(r)| r);
+    let selected = match req.and_then(|r| r.paths) {
+        None => None,
+        Some(list) => {
+            let rows = match state.db.list_file_snapshots(&run_id) {
+                Ok(r) => r,
+                Err(e) => return server_err(e),
+            };
+            let mut bad_unknown: Vec<String> = Vec::new();
+            let mut bad_unmirrored: Vec<String> = Vec::new();
+            for p in &list {
+                match rows.iter().find(|s| &s.path == p) {
+                    None => bad_unknown.push(p.clone()),
+                    Some(s) if !crate::snapshots::is_recoverable(&s.kind) => {
+                        bad_unmirrored.push(p.clone())
+                    }
+                    _ => {}
+                }
+            }
+            if !bad_unknown.is_empty() {
+                return bad_request(format!(
+                    "这些文件不在本任务的改动登记里：{}",
+                    bad_unknown.join(", ")
+                ));
+            }
+            if !bad_unmirrored.is_empty() {
+                return bad_request(format!(
+                    "这些文件当初没镜像成功，撤销对它们无效：{}",
+                    bad_unmirrored.join(", ")
+                ));
+            }
+            if list.is_empty() {
+                return bad_request(
+                    "paths 为空数组时应当省略该字段而不是发空数组（空数组语义不明）",
+                );
+            }
+            Some(list)
+        }
+    };
+    let outcomes = match &selected {
+        Some(paths) => crate::snapshots::undo_subset(&state.db, &run_id, Some(paths)),
+        None => crate::snapshots::undo(&state.db, &run_id),
+    };
     let touched = outcomes
         .iter()
         .any(|o| !matches!(o, crate::snapshots::UndoOutcome::Untouched { .. }));
@@ -739,6 +795,9 @@ pub(super) async fn undo_run(
         Json(serde_json::json!({
             "run_id": run_id,
             "results": outcomes,
+            // 回显本次作用范围：界面据此说明「撤了全部」还是「只撤了点选的这几个」，
+            // 而不是让用户从条数里反推。
+            "scope": if selected.is_some() { "selected" } else { "all" },
             // 全 untouched = 什么都没做（该任务的改动当初就没镜像成）
             "did_something": touched,
         })),

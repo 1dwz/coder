@@ -363,6 +363,15 @@ pub fn prune_orphan_dirs(db: &Db, data_dir: &Path) -> anyhow::Result<usize> {
 /// 每个路径只有一条记录（`UNIQUE(run_id, path)`），因此「同一个文件被改了三遍」
 /// 回到的是第一次动手之前的内容，而不是中间某一轮。
 pub fn undo(db: &Db, run_id: &str) -> Vec<UndoOutcome> {
+    undo_subset(db, run_id, None)
+}
+
+/// `only = Some(paths)` 时只撤销点选的那些文件（其余登记**原样留着**，之后仍可撤）。
+///
+/// 存在的理由：界面上的 `will_change` 说的是「这个文件任务之后又被改过，撤销会吃掉那些改动」，
+/// 如果只有「全撤」和「不动」两个选项，用户想让其余几个回到任务开始前就只能手工拷。
+/// 点选子集才是这句话的落地。
+pub fn undo_subset(db: &Db, run_id: &str, only: Option<&[String]>) -> Vec<UndoOutcome> {
     let rows = match db.list_file_snapshots(run_id) {
         Ok(r) => r,
         Err(e) => {
@@ -374,6 +383,11 @@ pub fn undo(db: &Db, run_id: &str) -> Vec<UndoOutcome> {
     };
     let mut out = Vec::new();
     for s in rows.iter().rev() {
+        if let Some(paths) = only {
+            if !paths.iter().any(|p| p == &s.path) {
+                continue;
+            }
+        }
         out.push(undo_one(db, s));
     }
     out

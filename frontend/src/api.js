@@ -267,11 +267,24 @@ export const getSessionLastChanges = (sessionId) =>
 /**
  * 撤销本任务的文件改动（把文件恢复成任务开始前的样子）。仅终态任务，运行中返回 409。
  *
- * 返回 `{ run_id, did_something, results: [{status: restored|deleted|untouched|errored, ...}] }`。
+ * 返回 `{ run_id, did_something, scope: 'all'|'selected', results: [...] }`。
  * **逐文件**报告而不是一个整体成功标志：一处没撤回来也必须看得见。
+ *
+ * `paths` 省略 = 撤全部（旧行为）；给数组 = 只撤点选那几个，值必须是 `/changes` 里**原样**的
+ * `path`（后端按登记键精确比对）。点错路径或点了未镜像的行一律 400 —— 静默忽略会让人以为已经撤了。
+ * 后端回显 `scope`，界面据此说明撤了什么，而不是从条数反推。
  */
-export const undoRun = (runId) =>
-  api(`/api/runs/${encodeURIComponent(runId)}/undo`, { method: 'POST', body: '{}' })
+export const undoRun = (runId, paths) => {
+  // 空数组**不能**退化成「撤全部」：那正好把用户点的安全子集操作变成最危险的那一种。
+  // 后端也会以 400 拒绝空数组，但在这里就拦住，比发出去等一个错误更快也更容易定位。
+  if (Array.isArray(paths) && paths.length === 0) {
+    return Promise.reject(new Error('子集撤销的路径列表为空，已拒绝发送（空列表不等于撤全部）'))
+  }
+  return api(`/api/runs/${encodeURIComponent(runId)}/undo`, {
+    method: 'POST',
+    body: JSON.stringify(Array.isArray(paths) ? { paths } : {}),
+  })
+}
 
 /**
  * 后台任务清单（`run_background` 启动的 shell 进程）。

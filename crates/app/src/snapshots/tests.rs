@@ -491,3 +491,88 @@ fn 超大文件不比较而是报判不了() {
     assert_eq!(will_change(&row), None, "超限必须是 null");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 子集撤销：**只**动点选的那些，其余登记必须原样留着（之后还能再撤）。
+///
+/// 这是界面上「其中 N 个此后又被改过」那句话的落地手段：不加子集入口，
+/// 用户就只能在「全撤（连带吃掉手工编辑）」与「不撤」之间二选一。
+#[test]
+fn 子集撤销只动点选的文件而其余登记留着() {
+    let (db, data, cwd) = setup("snap-undo-subset");
+    let a = cwd.join("a.txt");
+    let b = cwd.join("b.txt");
+    std::fs::write(&a, "A 原始").unwrap();
+
+    for (tool, args) in [
+        (
+            "write_file",
+            serde_json::json!({"path": "a.txt", "content": "A 改后"}),
+        ),
+        (
+            "write_file",
+            serde_json::json!({"path": "b.txt", "content": "B 新建"}),
+        ),
+    ] {
+        before_write(&db, &data, "run-sub", "s-sub", &cwd, tool, &args);
+    }
+    std::fs::write(&a, "A 改后").unwrap();
+    std::fs::write(&b, "B 改后").unwrap();
+    let rows = db.list_file_snapshots("run-sub").unwrap();
+    assert_eq!(rows.len(), 2);
+    // 路径键取自登记本身：登记的键是绝对路径且可能是「cwd 正斜杠 + Windows 反斜杠」的混合形态，
+    // 自己拼一份字符串来筛就等于在测一个界面上根本传不出来的东西。
+    let a_path = rows
+        .iter()
+        .find(|r| r.path.ends_with("a.txt"))
+        .unwrap()
+        .path
+        .clone();
+
+    let out = undo_subset(&db, "run-sub", Some(std::slice::from_ref(&a_path)));
+    assert_eq!(out.len(), 1, "点选一个就只该报一条: {out:?}");
+    assert!(
+        matches!(out[0], UndoOutcome::Restored { .. }),
+        "a.txt 应被恢复: {:?}",
+        out[0]
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "A 原始");
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "B 改后",
+        "没点选的 b.txt 一律不许碰"
+    );
+
+    let left = db.list_file_snapshots("run-sub").unwrap();
+    assert_eq!(left.len(), 1, "未撤销的登记必须留着，否则第二次就没法撤了");
+    assert!(left[0].path.ends_with("b.txt"));
+
+    // 剩下的那条照旧可撤（走全量入口），撤销后登记清空
+    let out2 = undo(&db, "run-sub");
+    assert_eq!(out2.len(), 1);
+    assert!(!Path::new(&b).exists(), "create 的撤销是删除该文件");
+    assert!(db.list_file_snapshots("run-sub").unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `None` = 全部，与加了子集参数之前的行为**逐字一致**（旧客户端不发 body，必须原样工作）。
+#[test]
+fn 子集为空时等价于全量撤销() {
+    let (db, data, cwd) = setup("snap-undo-subset-none");
+    std::fs::write(cwd.join("a.txt"), "原始").unwrap();
+    before_write(
+        &db,
+        &data,
+        "run-none",
+        "s-none",
+        &cwd,
+        "write_file",
+        &serde_json::json!({"path": "a.txt", "content": "改后"}),
+    );
+    let out = undo_subset(&db, "run-none", None);
+    assert!(
+        matches!(out.first(), Some(UndoOutcome::Restored { .. })),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "原始");
+    let _ = std::fs::remove_dir_all(&data);
+}

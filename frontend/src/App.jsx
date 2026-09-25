@@ -34,7 +34,7 @@ import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
-import { summarizeChanges, undoSummaryText } from './runChanges.js'
+import { summarizeChanges, splitByDrift, undoSummaryText } from './runChanges.js'
 import {
   baseTitle, canNotify, notificationBody, permissionText, shouldCountUnseen, titleWithBadge,
 } from './unseen.js'
@@ -1921,31 +1921,38 @@ export default function App() {
     refreshSessions()
   }
 
-  // 撤销上一条已结束任务的文件改动。
+  // 撤销上一条已结束任务的文件改动。`onlyUnchanged` = 只撤「此后没被人改过」的那些。
   //
   // 必须二次确认：这是**覆盖用户磁盘**的动作，而且撤销不了人工改动——
   // 任务结束后用户自己又编辑过同一个文件时，点撤销会把他的修改冲掉。
   // 这句话必须写在确认框里，而不是等用户发现。
-  async function handleUndoChanges() {
+  //
+  // 为什么要有子集入口：光说「N 个文件又被改过，撤销会吃掉那些改动」而没有出路，
+  // 用户就只能在「全撤（连带吃掉手工编辑）」和「什么都不撤」之间二选一。
+  async function handleUndoChanges(onlyUnchanged = false) {
     if (!undoInfo) return
     const { runId, mirrored, unmirrored, files, drifted, unchanged } = undoInfo
+    // 只认 `willChange` 明确的行：判不了（null）的既不撤也不留作「安全」，
+    // 后果不明时不给一个看起来像安全出口的按钮。
+    const { ok: pick, keep } = splitByDrift(files)
     const extra = unmirrored ? `；另有 ${unmirrored} 处当初未镜像（超限或失败），撤销对它们无效` : ''
     const listed = files.slice(0, 8).map((f) => f.name).join('、') + (files.length > 8 ? '…' : '')
     // 警告要具体到「哪几个文件真的会被覆盖」。原来一律写「你手工改过的内容也会被覆盖」，
     // 可当所有文件都与镜像一致时，撤销其实什么都不会改动 —— 虚假警告会让用户不相信真警告。
-    const risk = drifted > 0
-      ? `注意：其中 ${drifted} 个文件在任务之后又被改过，撤销会覆盖掉那些改动，且这一步无法再撤销。`
-      : (unchanged === mirrored && mirrored > 0
-        ? '这些文件当前内容与任务开始前一致，撤销不会改动任何内容。'
-        : '注意：任务结束后你手工改过的内容也会被覆盖，且这一步无法再撤销。')
-    if (!window.confirm(
-      `撤销上一条任务对 ${mirrored} 个文件的改动？（${listed}）\n`
-      + `文件会回到任务开始前的样子${extra}。\n`
-      + risk,
-    )) return
+    const risk = onlyUnchanged
+      ? `只撤销与任务开始前一致的文件，${drifted} 个此后被人改过的文件原样保留，且这一步无法再撤销。`
+      : (drifted > 0
+        ? `注意：其中 ${drifted} 个文件在任务之后又被改过，撤销会覆盖掉那些改动，且这一步无法再撤销。`
+        : (unchanged === mirrored && mirrored > 0
+          ? '这些文件当前内容与任务开始前一致，撤销不会改动任何内容。'
+          : '注意：任务结束后你手工改过的内容也会被覆盖，且这一步无法再撤销。'))
+    const head = onlyUnchanged
+      ? `只撤销上一条任务里 ${unchanged} 个未被改过的文件？\n`
+      : `撤销上一条任务对 ${mirrored} 个文件的改动？（${listed}）\n`
+    if (!window.confirm(head + `文件会回到任务开始前的样子${extra}。\n` + risk)) return
     setUndoInfo(null)
     try {
-      const r = await undoRun(runId)
+      const r = await undoRun(runId, onlyUnchanged ? pick : undefined)
       const rows = r.results || []
       const n = (k) => rows.filter((x) => x.status === k).length
       const parts = []
@@ -1953,7 +1960,11 @@ export default function App() {
       if (n('deleted')) parts.push(`删除 ${n('deleted')} 个新建文件`)
       if (n('untouched')) parts.push(`${n('untouched')} 处未镜像、无法撤销`)
       if (n('errored')) parts.push(`${n('errored')} 处恢复失败`)
-      setUndoNote(parts.length ? `已撤销：${parts.join('、')}` : '本次任务没有可撤销的改动')
+      // 后端回显作用范围，界面照着说 —— 不从条数反推「到底撤了全部还是只撤了一部分」。
+      const keptNote = r.scope === 'selected' && keep.length
+        ? `（${keep.length} 个此后被改过的文件未撤销）`
+        : ''
+      setUndoNote(parts.length ? `已撤销：${parts.join('、')}${keptNote}` : '本次任务没有可撤销的改动')
       const failed = rows.filter((x) => x.status === 'errored')
       if (failed.length) setError(`撤销未全部完成：${failed[0].error || ''}（点击关闭）`)
     } catch (e) {
@@ -2448,9 +2459,21 @@ export default function App() {
                   >
                     {undoOpen ? '收起' : '查看文件'}
                   </button>
-                  <button type="button" className="ub-btn" onClick={handleUndoChanges}>
+                  <button type="button" className="ub-btn" onClick={() => handleUndoChanges()}>
                     ↩ 撤销改动
                   </button>
+                  {/* 有文件此后又被改过时，必须给一条「不吃掉那些改动」的出路；
+                      只报后果而不给选项，等于把人逼回「要么全撤、要么手工拷」。 */}
+                  {undoInfo.drifted > 0 && undoInfo.unchanged > 0 && (
+                    <button
+                      type="button"
+                      className="ub-btn alt"
+                      title={`只撤销这 ${undoInfo.unchanged} 个此后没被人改过的文件，另外 ${undoInfo.drifted} 个原样保留`}
+                      onClick={() => handleUndoChanges(true)}
+                    >
+                      ↩ 只撤未变的 {undoInfo.unchanged} 个
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="ub-dismiss"

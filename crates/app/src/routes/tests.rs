@@ -1260,3 +1260,115 @@ async fn 改动清单给出撤销会不会真的改动磁盘() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 子集撤销端点的校验：点错路径、点了没镜像成的行、空数组，都必须 **400**。
+///
+/// 为什么不能宽容处理：静默忽略一个不存在的路径，等于让用户以为「那个文件已经撤回去了」，
+/// 而它此刻还是任务之后的内容 —— 这类误信比报错难查得多。
+#[tokio::test]
+async fn 撤销子集入口拒绝点错与未镜像的路径() {
+    use axum::body::to_bytes;
+
+    let (state, dir) = crate::test_support::state("undo-subset");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let run = db.create_run(&sid, "改两个文件", None, None).unwrap();
+    let a = dir.join("a.txt");
+    let bak = dir.join("a.bak");
+    std::fs::write(&a, "原始").unwrap();
+    std::fs::write(&bak, "原始").unwrap();
+    db.record_file_snapshot(
+        &run.id,
+        &sid,
+        &a.to_string_lossy(),
+        crate::snapshots::KIND_OVERWRITE,
+        Some(&bak.to_string_lossy()),
+        Some(6),
+    )
+    .unwrap();
+    let big = dir.join("big.bin");
+    std::fs::write(&big, "太大没镜像").unwrap();
+    db.record_file_snapshot(
+        &run.id,
+        &sid,
+        &big.to_string_lossy(),
+        crate::snapshots::KIND_SKIPPED_LARGE,
+        None,
+        Some(99_999_999),
+    )
+    .unwrap();
+    db.finish_run(&run.id, "done", None).unwrap();
+    std::fs::write(&a, "改后").unwrap();
+
+    let call = |body: Option<axum::Json<super::runs::UndoReq>>| async {
+        let resp = runs::undo_run(State(state.clone()), AxumPath(run.id.clone()), body).await;
+        let code = resp.status();
+        let v: serde_json::Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 256 * 1024).await.unwrap()).unwrap();
+        (code, v)
+    };
+    let pick = |paths: Vec<String>| {
+        Some(axum::Json(
+            serde_json::from_value(serde_json::json!({ "paths": paths })).unwrap(),
+        ))
+    };
+
+    // ① 本任务没动过的路径 → 400，且把坏的那个说清楚
+    let a_path = a.to_string_lossy().to_string();
+    let (code, v) = call(pick(vec!["D:/nope/never-touched.txt".into()])).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{code} {v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("never-touched"),
+        "拒绝时要点名: {v}"
+    );
+
+    // ② 点了「超限未镜像」的行：撤销对它无效，不能说成功
+    let (code, v) = call(pick(vec![big.to_string_lossy().to_string()])).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{code} {v}");
+    assert!(
+        v["error"].as_str().unwrap_or_default().contains("没镜像"),
+        "要说清为什么不能撤: {v}"
+    );
+
+    // ③ 空数组语义不明（是「什么都不撤」还是「撤全部」？）→ 拒绝，别猜
+    let (code, v) = call(pick(Vec::new())).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{code} {v}");
+
+    // ④ 合法子集：只撤 a.txt，big.bin 的登记原样留着
+    let (code, v) = call(pick(vec![a_path.clone()])).await;
+    assert_eq!(code, StatusCode::OK, "{code} {v}");
+    assert_eq!(v["scope"], "selected", "响应要回显作用范围: {v}");
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v["results"][0]["status"], "restored");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "原始");
+    let left = db.list_file_snapshots(&run.id).unwrap();
+    assert_eq!(left.len(), 1, "没点选的登记必须留着: {left:?}");
+    assert_eq!(left[0].kind, crate::snapshots::KIND_SKIPPED_LARGE);
+
+    // ⑤ 不发 body = 旧行为，撤全部（scope=all）
+    // 镜像文件在 ④ 撤销成功时被一并删掉（快照目录不许残留），所以这里要重新落一份才能再登记。
+    std::fs::write(&a, "又改了一次").unwrap();
+    std::fs::write(&bak, "原始").unwrap();
+    db.record_file_snapshot(
+        &run.id,
+        &sid,
+        &a_path,
+        crate::snapshots::KIND_OVERWRITE,
+        Some(&bak.to_string_lossy()),
+        Some(6),
+    )
+    .unwrap();
+    let (code, v) = call(None).await;
+    assert_eq!(code, StatusCode::OK, "{code} {v}");
+    assert_eq!(v["scope"], "all", "省略 body 必须是全量: {v}");
+    // 可撤销的那条被撤掉；「超限未镜像」的占位登记**留着** —— 它是「这几处撤不回来」的证据，
+    // 界面上的「另有 N 处未镜像」就数它，删了界面就报不出来。
+    let left2 = db.list_file_snapshots(&run.id).unwrap();
+    assert_eq!(left2.len(), 1, "{left2:?}");
+    assert_eq!(left2[0].kind, crate::snapshots::KIND_SKIPPED_LARGE);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
