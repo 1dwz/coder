@@ -645,6 +645,221 @@ fn 自愈_重复结果_保留一条() {
     assert_paired(&msgs);
 }
 
+/// 回归护栏（2026-09-28 线上 400 事故）：夹在工具块中间的非 tool 消息必须移到本块
+/// 最后一条 tool 结果之后，恢复「assistant(tool_calls) → 连续 tool 结果」的配对。
+///
+/// 事故现场：`assistant(3 调用) → tool → tool → user(工具图片) → tool`，图片行落库 11ms
+/// 后的下一次请求即被上游 400 拒收（tool calls and tool results do not match），
+/// 其后 12 次重试全败。
+#[test]
+fn 归位_夹层消息移到工具块之后() {
+    let mut msgs = vec![
+        user_msg("任务"),
+        asst(
+            None,
+            vec![
+                ("call_0", "read_file"),
+                ("call_1", "read_file"),
+                ("call_2", "read_file"),
+            ],
+        ),
+        tool_resp("call_0"),
+        user_msg("[工具 read_file 返回图片，以下为图片内容]"),
+        tool_resp("call_1"),
+        tool_resp("call_2"),
+        user_msg("继续"),
+    ];
+    // id 与消息一一对应（100 起）：归位必须连带 id 一起移动，
+    // 否则压缩落库时「位置 → DB 行 id」的翻译会错位。
+    let mut ids: Vec<Option<i64>> = (0..msgs.len() as i64).map(|i| Some(100 + i)).collect();
+    hoist_tool_block_interlopers(&mut msgs, &mut ids);
+
+    let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(
+        roles,
+        ["user", "assistant", "tool", "tool", "tool", "user", "user"],
+        "工具结果必须连续，图片消息移到整批之后"
+    );
+    assert_eq!(msgs[3].tool_call_id.as_deref(), Some("call_1"));
+    assert_eq!(msgs[4].tool_call_id.as_deref(), Some("call_2"));
+    assert!(msgs[5]
+        .content
+        .as_deref()
+        .unwrap_or("")
+        .contains("返回图片"));
+    // id 跟着各自的消息走：tool(call_1) 原下标 4 → id 104；图片原下标 3 → id 103
+    assert_eq!(ids[3], Some(104));
+    assert_eq!(ids[4], Some(105));
+    assert_eq!(ids[5], Some(103));
+    assert_eq!(ids[6], Some(106));
+    assert_paired(&msgs);
+}
+
+/// 归位的边界：块尾/中断块的消息不得被误移；多轮历史每块各自归位。
+#[test]
+fn 归位_块尾消息与中断块不动() {
+    // ① 中断块：assistant 声明两个调用只回来一个，图片已在**全部已有结果之后**——
+    //    它不在工具结果之间，移动没有意义（缺失的 call_1 由 heal 补占位）。
+    let mut msgs = vec![
+        user_msg("任务"),
+        asst(
+            None,
+            vec![
+                ("call_0", "computer_screenshot"),
+                ("call_1", "computer_screenshot"),
+            ],
+        ),
+        tool_resp("call_0"),
+        user_msg("[工具 computer_screenshot 返回图片，以下为图片内容]"),
+    ];
+    let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+    hoist_tool_block_interlopers(&mut msgs, &mut ids);
+    let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(
+        roles,
+        ["user", "assistant", "tool", "user"],
+        "块尾消息不得被挪动"
+    );
+
+    // ② 正常边界：调用已全部满足，之后的 user 消息保持原位
+    let mut msgs = vec![
+        user_msg("任务"),
+        asst(None, vec![("call_0", "read_file")]),
+        tool_resp("call_0"),
+        user_msg("继续"),
+    ];
+    let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+    hoist_tool_block_interlopers(&mut msgs, &mut ids);
+    let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "user"]);
+
+    // ③ 多轮历史：两个块各自归位，互不影响
+    let mut msgs = vec![
+        user_msg("任务"),
+        asst(None, vec![("c1", "read_file"), ("c2", "read_file")]),
+        tool_resp("c1"),
+        user_msg("[图片1]"),
+        tool_resp("c2"),
+        user_msg("继续"),
+        asst(None, vec![("c3", "read_file"), ("c4", "read_file")]),
+        tool_resp("c3"),
+        user_msg("[图片2]"),
+        tool_resp("c4"),
+    ];
+    let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
+    hoist_tool_block_interlopers(&mut msgs, &mut ids);
+    let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(
+        roles,
+        [
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "user",
+            "user",
+            "assistant",
+            "tool",
+            "tool",
+            "user"
+        ]
+    );
+    assert!(msgs[4].content.as_deref().unwrap_or("").contains("图片1"));
+    assert!(msgs[9].content.as_deref().unwrap_or("").contains("图片2"));
+    assert_paired(&msgs);
+}
+
+/// 回归护栏（400 事故的存量库修复）：库里已写坏的「夹层」历史（工具图片 user 消息夹在
+/// 并行批次的 tool 结果中间）重建时必须归位，且**不得丢掉其后真实的 tool 结果**。
+///
+/// 旧行为：`heal_orphan_tool_calls` 把夹层当块边界 → 给尚未返回的调用补「结果缺失」占位，
+/// 再把其后真实的 tool 结果当游离消息删掉——库里明明有结果，模型却永远看不到。
+#[test]
+fn 重建_夹层历史归位且不丢真实结果() {
+    let (state, dir) = test_state("hoist-rebuild");
+    let sid = state
+        .db
+        .create_session(dir.to_string_lossy().as_ref())
+        .unwrap()
+        .id;
+    // 事故现场序列：assistant(3 调用) → tool → tool → user(图片) → tool
+    let calls = serde_json::json!([
+        {"id": "call_0", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+        {"id": "call_1", "type": "function", "function": {"name": "computer_screenshot", "arguments": "{}"}},
+        {"id": "call_2", "type": "function", "function": {"name": "mcp__browser__browser_status", "arguments": "{}"}}
+    ])
+    .to_string();
+    state
+        .db
+        .insert_message(&sid, crate::db::NewMessage::assistant_calls(None, &calls))
+        .unwrap();
+    state
+        .db
+        .insert_message(
+            &sid,
+            crate::db::NewMessage::tool_result("call_0", "read_file", "{}", "结果0"),
+        )
+        .unwrap();
+    state
+        .db
+        .insert_message(
+            &sid,
+            crate::db::NewMessage::tool_result("call_1", "computer_screenshot", "{}", "结果1"),
+        )
+        .unwrap();
+    state
+        .db
+        .insert_message(
+            &sid,
+            crate::db::NewMessage {
+                role: "user",
+                content: Some("[工具 computer_screenshot 返回图片，以下为图片内容]"),
+                images: Some(r#"[{"mime":"image/png","data":"AA=="}]"#),
+                kind: Some(crate::db::TOOL_IMAGE_MESSAGE_KIND),
+                ..crate::db::NewMessage::default()
+            },
+        )
+        .unwrap();
+    state
+        .db
+        .insert_message(
+            &sid,
+            crate::db::NewMessage::tool_result(
+                "call_2",
+                "mcp__browser__browser_status",
+                "{}",
+                "结果2",
+            ),
+        )
+        .unwrap();
+
+    let history = state.db.load_history(&sid).unwrap();
+    let (messages, ids) =
+        rebuild_messages_from_history(&state, &sid, "run-x", &history, "系统提示".into(), "");
+    assert_eq!(messages.len(), ids.len(), "messages 与 msg_ids 必须等长");
+
+    let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(
+        roles,
+        ["system", "assistant", "tool", "tool", "tool", "user"],
+        "工具结果必须连续，图片消息归位到整批之后"
+    );
+    let real = messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call_2"))
+        .expect("call_2 的真实结果必须还在（旧行为会当游离消息删掉）");
+    assert!(real.content.as_deref().unwrap_or("").contains("结果2"));
+    assert!(
+        !messages
+            .iter()
+            .any(|m| m.content.as_deref().unwrap_or("").contains("工具结果缺失")),
+        "已有结果的调用不得被补插「结果缺失」占位: {messages:#?}"
+    );
+    assert_paired(&messages);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 压缩重建 id 表：位置完全对齐（system=None / summary=新 id / 尾部沿用原 id）
 #[test]
 fn 压缩后重建消息id表_位置对齐() {
@@ -1505,6 +1720,30 @@ fn sse_tool_call_id(id: &str, name: &str, args: serde_json::Value) -> String {
     })])
 }
 
+/// 一条「同一轮并行调用多个工具」的应答（单个 delta 里带全部 `tool_calls`，各有 index）。
+///
+/// 并行批次是本次 400 事故的触发条件：只有一个调用时，图片消息恰好落在块尾、看不出问题。
+fn sse_tool_batch(calls: &[(&str, &str, serde_json::Value)]) -> String {
+    let tool_calls: Vec<serde_json::Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name, args))| {
+            serde_json::json!({
+                "index": i,
+                "id": id,
+                "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}
+            })
+        })
+        .collect();
+    sse_body(&[serde_json::json!({
+        "choices": [{
+            "delta": {"tool_calls": tool_calls},
+            "finish_reason": "tool_calls"
+        }]
+    })])
+}
+
 /// 某次请求里下发给模型的工具名清单。
 fn tool_names_of(req: &serde_json::Value) -> Vec<String> {
     req.get("tools")
@@ -1913,6 +2152,100 @@ async fn 工具图片超限后库与请求体一起收敛() {
     assert_eq!(
         noted, 2,
         "被回收的两条要各留一句说明，人和模型都要看得懂: {noted}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏（2026-09-28 线上 400 事故）：一个并行批次里只有**前一个**调用返回图片时，
+/// 图片 user 消息必须追加在整批 tool 结果之后，绝不能插进块中间。
+///
+/// 事故现场（DB 实测）：`assistant(3 调用) → tool → tool → user(图片) → tool`——图片行落库
+/// 11ms 后的下一次请求即被上游 400 拒收「tool calls and tool results do not match」，
+/// 其后 12 次重试（含跨渠道）全败。旧实现把图片消息就地追加在产出它的那条 tool 结果之后，
+/// 于是第 k 个调用返回图片就切断了「assistant(tool_calls) → 连续 tool 结果」的配对。
+///
+/// 断言只看**发给模型的请求体**：那才是上游校验的对象（内存 messages 是否合规的唯一证据）。
+#[tokio::test]
+async fn 并行批次图片消息追加在全部tool结果之后() {
+    let (state, dir) = test_state("image-batch-order");
+    // 第一个调用读图（产图片），第二个读普通文本（不产图）——夹层才会出现在块中间
+    std::fs::write(dir.join("shot.png"), "PNG-content").unwrap();
+    std::fs::write(dir.join("note.txt"), "文本内容").unwrap();
+    let script = vec![
+        sse_tool_batch(&[
+            (
+                "call_a",
+                "read_file",
+                serde_json::json!({"path": "shot.png"}),
+            ),
+            (
+                "call_b",
+                "read_file",
+                serde_json::json!({"path": "note.txt"}),
+            ),
+        ]),
+        sse_finish_task(None, "两个都看过了"),
+    ];
+    let stub = stub_llm(script).await;
+    point_at_stub_vision(&state, &stub, true);
+    let (sid, run_id) = session_with_run(&state, &dir, "读图再读文本");
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    // 第二次请求 = 带着本批工具结果的那一轮：此时工具块必须连续，图片消息在其后
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 2, "一轮工具 + 一轮 finish，不应有额外请求");
+    let msgs = reqs[1]["messages"].as_array().expect("messages 数组");
+    let start = msgs
+        .iter()
+        .position(|m| {
+            m.get("tool_calls")
+                .and_then(|c| c.as_array())
+                .is_some_and(|cs| {
+                    cs.iter()
+                        .any(|c| c.get("id").and_then(|i| i.as_str()) == Some("call_a"))
+                })
+        })
+        .expect("本轮 assistant(tool_calls) 必须在请求里");
+    let roles: Vec<&str> = msgs[start + 1..]
+        .iter()
+        .map(|m| m.get("role").and_then(|r| r.as_str()).unwrap_or("?"))
+        .collect();
+    assert_eq!(
+        &roles[..3],
+        ["tool", "tool", "user"],
+        "整批 tool 结果必须连续，图片消息只能跟在其后（夹在中间会被上游 400 拒收）: {roles:?}"
+    );
+    assert_eq!(
+        count_image_parts(&reqs[1]),
+        1,
+        "图片仍须作为多模态输入发出去，不能被丢弃"
+    );
+
+    // 库里行序与内存一致：图片行排在本批全部 tool 结果之后（重建顺序依赖它）
+    let rows = state.db.list_messages(&sid).unwrap();
+    let row_id = |what: &str, pred: &dyn Fn(&crate::db::Message) -> bool| {
+        rows.iter()
+            .find(|m| pred(m))
+            .map(|m| m.id)
+            .unwrap_or_else(|| panic!("库中找不到 {what}"))
+    };
+    let tool_a = row_id("call_a 的 tool 行", &|m: &crate::db::Message| {
+        m.tool_call_id.as_deref() == Some("call_a")
+    });
+    let tool_b = row_id("call_b 的 tool 行", &|m: &crate::db::Message| {
+        m.tool_call_id.as_deref() == Some("call_b")
+    });
+    let img = row_id("工具图片行", &|m: &crate::db::Message| {
+        m.kind.as_deref() == Some(crate::db::TOOL_IMAGE_MESSAGE_KIND)
+    });
+    assert!(
+        img > tool_a && img > tool_b,
+        "图片行必须排在本批全部 tool 结果之后（tool_a={tool_a} tool_b={tool_b} img={img}）"
     );
 
     stub.server.abort();

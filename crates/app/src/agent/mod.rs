@@ -479,11 +479,13 @@ async fn collect_available_tool_names(
 
 /// 从 DB 历史重建完整上下文序列 `(messages, msg_ids)`。
 ///
-/// 三步不可调换顺序：
+/// 四步不可调换顺序：
 /// 1. **重放**历史行（摘要检查点在前，其余正文在后）；
-/// 2. **恢复**已落库的子代理结果——子任务已完成、但父进程尚未来得及写 tool result 时，
+/// 2. **归位**夹在工具块中间的非 tool 消息（见 [`hoist_tool_block_interlopers`]）——
+///    必须早于第 3 步，否则子代理结果的插入点会落在夹层之前、heal 又会误删真实结果；
+/// 3. **恢复**已落库的子代理结果——子任务已完成、但父进程尚未来得及写 tool result 时，
 ///    不能把它们当成普通孤儿而再次派发；
-/// 3. **自愈**真孤儿（有 tool_calls 无结果）——上游会校验并返回 400
+/// 4. **自愈**真孤儿（有 tool_calls 无结果）——上游会校验并返回 400
 ///    「tool calls and tool results do not match」，必须就地补占位。
 ///
 /// 返回的 `msg_ids` 与 `messages` 严格等长，供压缩落库时把位置翻译成真实 DB 行 id。
@@ -518,6 +520,7 @@ fn rebuild_messages_from_history(
         inject_context_segment(state, session_id, context_text, &mut messages, &mut msg_ids);
     }
     replay_history(history, &mut messages, &mut msg_ids);
+    hoist_tool_block_interlopers(&mut messages, &mut msg_ids);
     recover_subagent_results(state, session_id, run_id, &mut messages, &mut msg_ids);
     heal_orphan_tool_calls(&mut messages, &mut msg_ids);
     (messages, msg_ids)
@@ -1900,6 +1903,82 @@ use tool_names::{cap_tool_result_text, normalize_fs_tool_name, resolve_builtin_t
 #[cfg(test)]
 pub(crate) use tool_names::{MAX_TOOL_RESULT_BYTES, TOOL_RESULT_HEAD_KEEP};
 
+/// 读取侧归位：把夹在工具块中间的非 tool 消息（历史遗留的「工具图片」user 消息）移到
+/// 本块最后一条 tool 结果之后，恢复「assistant(tool_calls) → 连续 tool 结果」的配对。
+///
+/// 背景（2026-09-28 实测）：工具图片原先就地在产出它的 tool 结果后追加，并行批次里第 k 个
+/// 调用返回图片时，发出的序列是 `assistant(3 调用) → tool → tool → user(图片) → tool`，
+/// 上游按块校验即 400「tool calls and tool results do not match」。写入侧已改为整批 tool
+/// 结果之后统一追加（见 [`persist_tool_results`]），这里修复**库里已经写坏**的历史：
+/// 不先归位的话，[`heal_orphan_tool_calls`] 会把夹层当块边界——给尚未返回的调用补插
+/// 「结果缺失」占位，并把其后**真实的** tool 结果当游离消息删掉，模型永久丢失该结果。
+///
+/// 只后移「其后还有本块 tool 结果」的夹层；块尾消息（调用已全部满足，或其后不再有 tool
+/// 结果）原地不动，真正的孤儿仍交给 heal_orphan_tool_calls 处理。
+fn hoist_tool_block_interlopers(messages: &mut Vec<ChatMessage>, ids: &mut Vec<Option<i64>>) {
+    // 不变量：messages 与 ids 严格等长（ids[i] 为 messages[i] 的 DB 行 id，None = 临时/占位/system）
+    debug_assert_eq!(messages.len(), ids.len(), "messages 与 msg_ids 必须等长");
+    let mut i = 0usize;
+    while i < messages.len() {
+        let mut pending: Vec<String> = match messages[i].tool_calls.as_ref() {
+            Some(cs) if messages[i].role == "assistant" && !cs.is_empty() => {
+                cs.iter().map(|c| c.id.clone()).collect()
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let mut last_tool: Option<usize> = None;
+        let mut interlopers: Vec<usize> = Vec::new();
+        let mut j = i + 1;
+        while j < messages.len() && !pending.is_empty() {
+            match messages[j].role.as_str() {
+                "assistant" | "system" => break,
+                "tool" => {
+                    if let Some(id) = messages[j].tool_call_id.as_deref() {
+                        pending.retain(|x| x != id);
+                    }
+                    last_tool = Some(j);
+                    j += 1;
+                }
+                _ => {
+                    interlopers.push(j);
+                    j += 1;
+                }
+            }
+        }
+        let to_move: Vec<usize> = match last_tool {
+            Some(lt) => interlopers.into_iter().filter(|&k| k < lt).collect(),
+            None => Vec::new(),
+        };
+        if to_move.is_empty() {
+            // 无夹层：既有序列已经是连续块（或中断块，交给 heal 处理缺失结果）
+            i += 1;
+            continue;
+        }
+        // 从后往前摘出夹层（按住下标删除不会串位），再按原相对顺序插到本块最后一条 tool 结果之后。
+        // 夹层均取自 last_tool 之前：删除后它前移 to_move.len() 位，插入点即其后一位。
+        let mut moved: Vec<(ChatMessage, Option<i64>)> = Vec::with_capacity(to_move.len());
+        for &k in to_move.iter().rev() {
+            let m = messages.remove(k);
+            let id = ids.remove(k);
+            moved.push((m, id));
+        }
+        moved.reverse();
+        let insert_at = last_tool.expect("to_move 非空必有 last_tool") - to_move.len() + 1;
+        for (offset, (m, id)) in moved.into_iter().enumerate() {
+            messages.insert(insert_at + offset, m);
+            ids.insert(insert_at + offset, id);
+        }
+        tracing::warn!(
+            moved = to_move.len(),
+            "修复历史：夹在工具块中间的非 tool 消息已移到本块 tool 结果之后（配对被切断会被上游 400 拒收）"
+        );
+        i = insert_at + to_move.len();
+    }
+}
+
 /// 读取侧自愈：修复历史中「有 tool_calls 无对应 tool 结果」的孤儿消息序列。
 ///
 /// 背景：工具循环中 assistant 消息先入库、工具结果后入库（见 backfill_dangling_tool_results），
@@ -2427,6 +2506,14 @@ fn persist_tool_results(
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
+    // 本批工具结果产出的图片（工具名 + 图片），**收集到整批 tool 结果之后统一追加**。
+    //
+    // 为什么不能在产出它的那条 tool 结果后就地追加：图片只能随 user 消息投喂，而
+    // 「assistant(tool_calls) → 连续 tool 结果」必须配成连续块——并行批次里第 k 个调用
+    // 返回图片时，就地追加会发出 `assistant(3 调用) → tool → tool → user(图片) → tool`，
+    // 上游按块校验直接 400「tool calls and tool results do not match」（实测 2026-09-28：
+    // 图片行落库 11ms 后的下一次请求即被拒，此后 12 次重试全败）。
+    let mut pending_images: Vec<(String, Vec<ImagePart>)> = Vec::new();
     for (i, call) in calls.iter().enumerate() {
         let tool_name = call.function.name.clone();
         let mut result_val = results[i]
@@ -2437,7 +2524,7 @@ fn persist_tool_results(
             obj.insert("duration_ms".into(), serde_json::json!(elapsed[i]));
         }
         // read_file 读取图片（模型支持图片输入）时结果带 `images`：把图片从工具结果文本中
-        // 摘出（避免 base64 灌进 tool 结果导致 DB/文本爆炸），改由随后的 user 消息作多模态输入投喂。
+        // 摘出（避免 base64 灌进 tool 结果导致 DB/文本爆炸），改由整批之后的 user 消息作多模态输入投喂。
         let tool_images: Vec<ImagePart> = result_val
             .as_object_mut()
             .and_then(|obj| obj.remove("images"))
@@ -2499,9 +2586,16 @@ fn persist_tool_results(
             images: Vec::new(),
         });
         msg_ids.push(tool_msg_id);
-        // 工具结果携带图片（read_file 读图）：附一条 user 消息作多模态输入，
-        // 模型方能真正「看到」图片（tool 角色消息不能带图）。
+        // 工具结果携带图片（read_file 读图 / 截图）：图片只能随 user 消息作多模态输入
+        // 投喂（tool 角色消息不能带图），收集起来等整批 tool 结果入座后再追加。
         if !tool_images.is_empty() {
+            pending_images.push((tool_name, tool_images));
+        }
+    }
+    // 整批 tool 结果已入座，此时追加图片消息才不会切断「assistant(tool_calls) → 连续 tool
+    // 结果」的配对。逐条落库并 push（与 tool 结果同序），保证 msg_ids 与 messages 仍严格等长。
+    if !pending_images.is_empty() {
+        for (tool_name, tool_images) in pending_images {
             let note = format!("[工具 {tool_name} 返回图片，以下为图片内容]",);
             let img_msg_id = state
                 .db
@@ -2527,32 +2621,32 @@ fn persist_tool_results(
                 images: tool_images,
             });
             msg_ids.push(img_msg_id);
-            // 回收超出上限的工具图片（单张全屏截图 base64 实测约 4.98 MB）。
-            // 当场做、不等小时级维护：一次连拍几十张的任务会先把库撑起来。
-            if let Err(e) = state.db.prune_tool_images(session_id) {
-                tracing::warn!(session = %session_id, "工具图片回收失败（下轮维护重试）: {e:#}");
-            }
-            // **内存历史也要跟上**：发给模型的是 `messages`，不是库。只回收库里而不清内存，
-            // 本 run 剩下的每一轮仍然会带上全部历史截图（几十 MB 的请求体）。
-            // 判据取自库里的 `kind`：`ChatMessage` 没有 kind，用正文前缀去认会在改文案时
-            // 静默失效，还有把**用户上传**的图一起清掉的风险（那些不在这张表里，天然不会被波及）。
-            match state.db.tool_image_states(session_id) {
-                Ok(states) => {
-                    for (i, m) in messages.iter_mut().enumerate() {
-                        if m.images.is_empty() {
-                            continue;
-                        }
-                        let Some(id) = msg_ids.get(i).copied().flatten() else {
-                            continue;
-                        };
-                        if states.iter().any(|(sid, kept)| *sid == id && !*kept) {
-                            m.images.clear();
-                        }
+        }
+        // 回收超出上限的工具图片（单张全屏截图 base64 实测约 4.98 MB）。
+        // 当场做、不等小时级维护：一次连拍几十张的任务会先把库撑起来。
+        if let Err(e) = state.db.prune_tool_images(session_id) {
+            tracing::warn!(session = %session_id, "工具图片回收失败（下轮维护重试）: {e:#}");
+        }
+        // **内存历史也要跟上**：发给模型的是 `messages`，不是库。只回收库里而不清内存，
+        // 本 run 剩下的每一轮仍然会带上全部历史截图（几十 MB 的请求体）。
+        // 判据取自库里的 `kind`：`ChatMessage` 没有 kind，用正文前缀去认会在改文案时
+        // 静默失效，还有把**用户上传**的图一起清掉的风险（那些不在这张表里，天然不会被波及）。
+        match state.db.tool_image_states(session_id) {
+            Ok(states) => {
+                for (i, m) in messages.iter_mut().enumerate() {
+                    if m.images.is_empty() {
+                        continue;
+                    }
+                    let Some(id) = msg_ids.get(i).copied().flatten() else {
+                        continue;
+                    };
+                    if states.iter().any(|(sid, kept)| *sid == id && !*kept) {
+                        m.images.clear();
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(session = %session_id, "读取工具图片状态失败（本轮仍会带着已回收的旧图）: {e:#}")
-                }
+            }
+            Err(e) => {
+                tracing::warn!(session = %session_id, "读取工具图片状态失败（本轮仍会带着已回收的旧图）: {e:#}")
             }
         }
     }
