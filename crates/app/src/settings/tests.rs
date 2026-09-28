@@ -51,6 +51,21 @@ fn 会话级模型解析_优先级与失效回落() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn 保存斜杠模型名并清理首尾空白() {
+    let (db, dir) = tmp_db("coder-test-model-name-slash");
+    let models = vec![model(" sensenova/deepseek-flash ", "http://example.test")];
+
+    save_models(&db, &models, " sensenova/deepseek-flash ").unwrap();
+
+    let saved = load_models(&db);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].name, "sensenova/deepseek-flash");
+    assert_eq!(get(&db, "llm_active"), "sensenova/deepseek-flash");
+    assert_eq!(active_model(&db).unwrap().name, "sensenova/deepseek-flash");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 旧的「最大迭代次数」（`max_iterations`）设置已**彻底移除**：
 /// 一次对话的调用次数不再设任何上限，也不再提供/读取该设置项。
 /// 库里即使残留旧键也会被忽略（没有任何读取入口）。

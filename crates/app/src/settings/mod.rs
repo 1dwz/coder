@@ -40,8 +40,11 @@ fn get(db: &Db, key: &str) -> String {
 pub fn load_models(db: &Db) -> Vec<ModelCfg> {
     let raw = get(db, "llm_models");
     if !raw.trim().is_empty() {
-        if let Ok(v) = serde_json::from_str::<Vec<ModelCfg>>(&raw) {
-            return v;
+        if let Ok(mut models) = serde_json::from_str::<Vec<ModelCfg>>(&raw) {
+            for model in &mut models {
+                model.name = model.name.trim().to_string();
+            }
+            return models;
         }
     }
     // 兼容旧字段
@@ -100,7 +103,16 @@ pub fn active_model_for_session(db: &Db, session_id: Option<&str>) -> Option<Mod
 
 /// 保存：写 llm_models / llm_active，并同步旧字段（llm_base_url 等）保持兼容。
 pub fn save_models(db: &Db, models: &[ModelCfg], active: &str) -> anyhow::Result<()> {
-    db.set_setting("llm_models", &serde_json::to_string(models)?)?;
+    let models: Vec<ModelCfg> = models
+        .iter()
+        .cloned()
+        .map(|mut model| {
+            model.name = model.name.trim().to_string();
+            model
+        })
+        .collect();
+    let active = active.trim();
+    db.set_setting("llm_models", &serde_json::to_string(&models)?)?;
     db.set_setting("llm_active", active)?;
     // 同步旧字段为当前激活模型，保证旧逻辑/展示兼容
     if let Some(m) = models
