@@ -88,20 +88,6 @@ pub(super) fn normalize_fs_tool_name(name: &str) -> String {
         "wait_task",
         "get_task_output",
         "kill_task",
-        // 电脑控制工具：它们由 `BuiltinTools::execute` 分发（名字带 `computer_` 前缀），
-        // 模型同样会幻觉出 `computer-screenshot` / `computerClick` 等变体。
-        // 不纳入本表则变体名落入「未知工具」分支，模型幻觉的变体名会报出无信息量的错误。
-        "computer_screenshot",
-        "computer_screens",
-        "computer_windows",
-        "computer_focus",
-        "computer_click",
-        "computer_move",
-        "computer_drag",
-        "computer_scroll",
-        "computer_keys",
-        "computer_type",
-        "computer_clipboard",
     ];
     let raw = name.trim();
     let n = raw.to_lowercase();

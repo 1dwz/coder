@@ -19,9 +19,6 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = "8"
 mime_guess = "2"
 base64 = "0.22"
-# 电脑控制工具（截图回传）需要把 BGRA 位图编码成 PNG。选 png crate 而非 image：
-# 只需编码、体积小、无 C 依赖，且本项目其它地方（前端/依赖）已有同族编解码器。
-png = "0.17"
 rfd = "0.15"
 encoding_rs = "0.8"
 chardetng = "0.1"
@@ -45,12 +42,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Com",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
-    # 电脑控制工具：屏幕截图（GDI）、鼠标键盘注入（SendInput）、窗口枚举、
-    # 显示器枚举（EnumDisplayMonitors）、剪贴板读取、DPI 感知（HiDpi）。
-    "Win32_Graphics_Gdi",
-    "Win32_UI_HiDpi",
-    "Win32_System_DataExchange",
-    "Win32_System_Memory",
 ] }
 anyhow.workspace = true
 tracing.workspace = true

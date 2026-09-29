@@ -702,15 +702,9 @@ fn 归位_块尾消息与中断块不动() {
     //    它不在工具结果之间，移动没有意义（缺失的 call_1 由 heal 补占位）。
     let mut msgs = vec![
         user_msg("任务"),
-        asst(
-            None,
-            vec![
-                ("call_0", "computer_screenshot"),
-                ("call_1", "computer_screenshot"),
-            ],
-        ),
+        asst(None, vec![("call_0", "read_file"), ("call_1", "read_file")]),
         tool_resp("call_0"),
-        user_msg("[工具 computer_screenshot 返回图片，以下为图片内容]"),
+        user_msg("[工具 read_file 返回图片，以下为图片内容]"),
     ];
     let mut ids: Vec<Option<i64>> = vec![None; msgs.len()];
     hoist_tool_block_interlopers(&mut msgs, &mut ids);
@@ -785,7 +779,7 @@ fn 重建_夹层历史归位且不丢真实结果() {
     // 事故现场序列：assistant(3 调用) → tool → tool → user(图片) → tool
     let calls = serde_json::json!([
         {"id": "call_0", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
-        {"id": "call_1", "type": "function", "function": {"name": "computer_screenshot", "arguments": "{}"}},
+        {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
         {"id": "call_2", "type": "function", "function": {"name": "mcp__browser__browser_status", "arguments": "{}"}}
     ])
     .to_string();
@@ -804,7 +798,7 @@ fn 重建_夹层历史归位且不丢真实结果() {
         .db
         .insert_message(
             &sid,
-            crate::db::NewMessage::tool_result("call_1", "computer_screenshot", "{}", "结果1"),
+            crate::db::NewMessage::tool_result("call_1", "read_file", "{}", "结果1"),
         )
         .unwrap();
     state
@@ -813,7 +807,7 @@ fn 重建_夹层历史归位且不丢真实结果() {
             &sid,
             crate::db::NewMessage {
                 role: "user",
-                content: Some("[工具 computer_screenshot 返回图片，以下为图片内容]"),
+                content: Some("[工具 read_file 返回图片，以下为图片内容]"),
                 images: Some(r#"[{"mime":"image/png","data":"AA=="}]"#),
                 kind: Some(crate::db::TOOL_IMAGE_MESSAGE_KIND),
                 ..crate::db::NewMessage::default()
@@ -1091,7 +1085,7 @@ async fn 工作区记忆_有md与txt时注入且不进system() {
     // （`Db::open` 会在 cwd 下建 data.db，故根目录清单此时已列出 3 个 DB 文件——
     //   失败断言只打印上下文摘要，不打印完整 ctx，免得刷屏。）
     let (sys0, ctx0) =
-        build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
     assert!(!ctx0.contains("## 工作区记忆"), "无记忆目录不应注入 {ctx0}");
     assert!(!sys0.contains("## 工作区记忆"), "system 段永不含工作区记忆");
     assert!(
@@ -1105,7 +1099,7 @@ async fn 工作区记忆_有md与txt时注入且不进system() {
     std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
     std::fs::write(dir.join(".coder/memory/ignore.json"), "{}").unwrap();
     let (sys1, ctx1) =
-        build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
     assert!(ctx1.contains("## 工作区记忆"), "有记忆文件应注入: {ctx1}");
     assert!(ctx1.contains("facts.md"), "清单应含 facts.md");
     assert!(ctx1.contains("note.txt"), "清单应含 note.txt");
@@ -1118,7 +1112,7 @@ async fn 工作区记忆_有md与txt时注入且不进system() {
     // 根目录放一个普通文件 → 新增「工作区文件」段（一层条目：文件 + 目录）
     std::fs::write(dir.join("README.md"), "# 临时工作区").unwrap();
     let (sys2, ctx2) =
-        build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
     assert!(ctx2.contains("## 工作区文件"), "有根条目应注入: {ctx2}");
     assert!(ctx2.contains("- README.md"), "清单应含 README.md: {ctx2}");
     assert!(ctx2.contains("- .coder/"), "目录应带尾随 / 列出: {ctx2}");
@@ -1143,7 +1137,7 @@ async fn 追加指令文件注入自定义指令段() {
 
     // 无 append 文件 → 无「自定义指令」段
     let (base, _) =
-        build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
     assert!(
         !base.contains("## 自定义指令"),
         "无 append 不应有该段: {base}"
@@ -1152,8 +1146,7 @@ async fn 追加指令文件注入自定义指令段() {
     // 建 append 文件 → 注入
     std::fs::create_dir_all(dir.join(".coder")).unwrap();
     std::fs::write(dir.join(".coder/system_append.md"), "本项目一律使用 pnpm。").unwrap();
-    let (sys, _) =
-        build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
+    let (sys, _) = build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
     assert!(sys.contains("## 自定义指令"), "有 append 应有该段: {sys}");
     assert!(sys.contains("本项目一律使用 pnpm。"), "append 正文应注入");
     // 追加段紧跟「身份与目标」之后、且在「运行环境」之前
@@ -1163,60 +1156,6 @@ async fn 追加指令文件注入自定义指令段() {
     assert!(
         id_pos < app_pos && app_pos < env_pos,
         "自定义指令段应紧跟角色段之后、环境段之前"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 电脑控制段必须**同时**讲清两件事，否则模型会在真实场景里空转：
-/// ① 启用条件（仅支持图片输入的模型可用）——与实际门控（`vision`）同口径；
-/// ② `computer_focus` 的前台锁定绕过方式——`SetForegroundWindow` 返回 0 时
-///    如实报错且重试必然失败，正文必须给出可执行的替代动作，否则模型会反复重试。
-///
-/// 段只在 `vision=true` 时注入；`vision=false` 时整段缺席（非图像模型不该看到
-/// 一套它拿不到的工具的使用说明）。
-#[tokio::test]
-async fn 电脑控制段含启用条件与前台锁定绕过() {
-    let (state, dir) = crate::test_support::state("agent-computer-section");
-    let cwd = dir.to_string_lossy().to_string();
-
-    let (_, ctx_vision) =
-        build_system_prompt(&cwd, &state, true, true, crate::run_mode::RunMode::Default).await;
-    assert!(
-        ctx_vision.contains("## 电脑控制"),
-        "图像模型应注入电脑控制段"
-    );
-    // ① 启用条件：必须说明「仅支持图片输入时可用」
-    assert!(
-        ctx_vision.contains("支持图片输入"),
-        "段内必须声明启用条件（仅图像模型可用）: {ctx_vision}"
-    );
-    // ② 前台锁定的真实报错文案与绕过方式
-    assert!(
-        ctx_vision.contains("Windows 前台锁定"),
-        "段内必须写明 focus 可能被前台锁定拒绝"
-    );
-    assert!(
-        ctx_vision.contains("不是前台进程"),
-        "应引用真实错误文案，便于模型认得这个错误"
-    );
-    // 绕过方式必须是可执行的：直接点击 / 先点可见区域
-    assert!(
-        ctx_vision.contains("computer_click"),
-        "应给出可执行的绕过动作（computer_click）"
-    );
-    // 告知「这是系统限制、重试无效」，避免模型陷入反复重试
-    assert!(
-        ctx_vision.contains("不是工具坏了"),
-        "应说明这是系统限制而非工具故障"
-    );
-
-    // 非图像模型：整段缺席（连启用条件也不该出现）
-    let (_, ctx_novision) =
-        build_system_prompt(&cwd, &state, true, false, crate::run_mode::RunMode::Default).await;
-    assert!(
-        !ctx_novision.contains("## 电脑控制"),
-        "非图像模型不得注入电脑控制段: {ctx_novision}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

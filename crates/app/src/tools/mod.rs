@@ -6,7 +6,6 @@
 //! - `execute()`：统一分发，**执行上下文**（cwd / vision）经 [`ToolContext`] 带外传入，
 //!   不进入工具参数 args——外部 MCP 工具因此天然不会收到私有键（见 [`ToolContext`] 文档）。
 
-pub mod computer;
 pub mod edit;
 pub mod encoding;
 pub mod exec;
@@ -120,15 +119,11 @@ impl BuiltinTools {
     /// 供外部工具（插件 / MCP）的注册路径做「影子检测」：这些名字**不带命名空间前缀**，
     /// 外部工具若与之同名，会被 `tool_catalog` 的去重遮蔽。插件侧据此打告警日志，
     /// 让运维能从日志发现冲突（而不是只看到插件工具悄悄消失）。
-    ///
-    /// 含电脑控制工具名——它们虽受门控，但名字仍是内置命名空间的一部分，
-    /// 外部工具占用同名会让「图像模型下电脑控制工具静默消失」，必须一并纳入冲突检测。
     pub fn builtin_tool_names() -> Vec<String> {
         fs::defs()
             .into_iter()
             .chain(std::iter::once(edit::def()))
             .chain(shell_defs())
-            .chain(computer::defs())
             .map(|d| d.name)
             .collect()
     }
@@ -226,12 +221,6 @@ impl BuiltinTools {
             "wait_task" => tasks::wait_task(&self.tm, &args, ctx).await,
             "get_task_output" => tasks::get_task_output(&self.tm, &args).await,
             "kill_task" => tasks::kill_task(&self.tm, &args).await,
-            // 电脑控制工具：名字统一 `computer_` 前缀，无需门控判定——
-            // 门控发生在**装配期**（不放给模型）；此处是模型（可能幻觉）已经调用的路径，
-            // 交给各工具自行按 ctx.vision 决定拒绝还是执行。
-            other if computer::is_computer_tool(other) => {
-                computer::dispatch(other, &args, ctx).await
-            }
             other => common::ExecuteResponse::err(format!("未知工具: {other}")),
         }
     }
@@ -344,9 +333,6 @@ mod tests {
     use super::*;
 
     /// 工具名与定义一一对应，分发表覆盖全部定义（漏注册会直接报「未知工具」）。
-    ///
-    /// 本测试只覆盖 `all_defs()`（恒驻内置工具）；电脑控制工具受能力门控、由
-    /// `append_conditional_defs` 追加，其覆盖性另由 `分发覆盖全部电脑控制工具` 保证。
     #[test]
     fn dispatch_covers_all_defs() {
         let defs = BuiltinTools::new().all_defs();
@@ -363,35 +349,6 @@ mod tests {
         ];
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, expected.to_vec());
-    }
-
-    /// 门控契约：电脑控制工具**不得**出现在恒驻内置定义中（否则无论模型是否支持图片
-    /// 都会被下发），但必须在 `builtin_tool_names()`（命名空间冲突检测）中。
-    #[test]
-    fn 电脑控制工具不进恒驻定义但参与冲突检测() {
-        let defs = BuiltinTools::new().all_defs();
-        for n in computer::TOOL_NAMES {
-            assert!(
-                !defs.iter().any(|d| d.name == *n),
-                "`{n}` 受能力门控，不得进 all_defs（否则非图像模型也会看到）"
-            );
-            assert!(
-                BuiltinTools::builtin_tool_names().iter().any(|x| x == n),
-                "`{n}` 属内置命名空间，必须纳入外部工具影子检测"
-            );
-        }
-    }
-
-    /// 分发表必须覆盖全部电脑控制工具名：漏一个即模型调用时报「未知工具」。
-    #[tokio::test]
-    async fn 分发覆盖全部电脑控制工具() {
-        let t = BuiltinTools::new();
-        let ctx = ToolContext::new(".", false);
-        for n in computer::TOOL_NAMES {
-            let r = t.execute(n, serde_json::json!({}), &ctx).await;
-            let err = r["error"].as_str().unwrap_or_default();
-            assert!(!err.contains("未知工具"), "`{n}` 未被分发表覆盖: {err}");
-        }
     }
 
     #[tokio::test]

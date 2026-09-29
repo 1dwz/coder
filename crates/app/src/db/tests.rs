@@ -467,7 +467,7 @@ fn tool_image<'a>(text: &'a str, b64: &'a str) -> NewMessage<'a> {
 
 /// 工具图片只保留最近 `TOOL_IMAGE_KEEP_LAST` 张，更早的回收 base64。
 ///
-/// 钉的是实测缺陷：一个会话里两次 `computer_screenshot` 就往 `messages.images` 写了
+/// 钉的是实测缺陷：一个会话里两次全屏截图 就往 `messages.images` 写了
 /// 9.97 MB（单张约 4.98 MB），而历史重建会把这些 base64 **逐条重新发给模型**。
 #[test]
 fn 工具图片超出保留上限时回收更早的base64() {
@@ -478,7 +478,7 @@ fn 工具图片超出保留上限时回收更早的base64() {
 
     let n = TOOL_IMAGE_KEEP_LAST + 2;
     for i in 0..n {
-        let text = format!("[工具 computer_screenshot 返回图片，以下为图片内容] #{i}");
+        let text = format!("[工具 read_file 返回图片，以下为图片内容] #{i}");
         let b64 = format!(r#"[{{"data":"IMG{i}"}}]"#);
         db.insert_message(&s.id, tool_image(&text, &b64)).unwrap();
     }
@@ -2119,7 +2119,7 @@ fn 恢复列表排除子代理子会话() {
 /// 旧库（上一版二进制写的、没有 `kind` 的工具图片）在重新打开时被归位并回收。
 ///
 /// 钉的是「修了龙头忘了水池」：回收按 `kind` 认领对象，而 `kind` 与新机制同时引入，
-/// 不回填则线上库里已经躺着的截图（实测两次 `computer_screenshot` = 9.97 MB）永远回收不掉。
+/// 不回填则线上库里已经躺着的截图（实测两次全屏截图 = 9.97 MB）永远回收不掉。
 #[test]
 fn 旧库工具图片重新打开时归位并回收() {
     let dir = std::env::temp_dir().join("coder-test-image-legacy-tag");
@@ -2130,7 +2130,7 @@ fn 旧库工具图片重新打开时归位并回收() {
         s = db.create_session(r"D:\tmp\legacy-tag").unwrap();
         // 模拟上一版二进制：同一条正文形状，但 kind 为空
         for i in 0..TOOL_IMAGE_KEEP_LAST + 2 {
-            let text = "[工具 computer_screenshot 返回图片，以下为图片内容]";
+            let text = "[工具 read_file 返回图片，以下为图片内容]";
             let b64 = format!(r#"[{{"data":"OLD{i}"}}]"#);
             db.insert_message(
                 &s.id,

@@ -215,16 +215,12 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
 - 位置：`db/mod.rs`（`TOOL_IMAGE_KEEP_LAST` / `prune_tool_images_on` / `Db::prune_tool_images` /
   `tool_image_states`），写入侧在 `agent/mod.rs::persist_tool_results`，
   启动与周期回收分别挂在 `Db::open` 与 `Db::maintain_storage`。
-- 问题（实测）：一次 `computer_screenshot` 往 `messages.images` 写 **4.98 MB** base64
+- 问题（实测）：一次全屏截图往 `messages.images` 写 **4.98 MB** base64
   （PNG 3,737,117 字节），而这一列**此前没有任何上界**。两次截图就把库从 160 KB 撑到
   10.4 MB，同时**历史重建会把这些 base64 逐条重新发给模型**——磁盘和请求体付同一笔钱。
-- 另有一处**常数级**改善（`computer::platform::encode_png`）：丢掉恒为 255 的 alpha 通道
-  （改 `ColorType::Rgb`）+ `Compression::Best` + `FilterType::Paeth` 逐行自适应滤波，
-  实测 3,737,117 → **2,815,871** 字节（base64 3.75 MB）。**只有 25%**，
-  数量级的改善靠上面的保留上限；不要因为做了编码调优就把 `TOOL_IMAGE_KEEP_LAST` 调松。
-  护栏 `截图PNG是合法RGB且比默认档明显更小`：同一份像素比两种配置（配置改回默认即红），
-  并断言解码后色彩类型是 RGB 且采样像素不错位——丢 alpha 写错就是红蓝互换，那种错
-  肉眼在测试里看不见，只能靠断言。
+- 编码侧能省的量级有限（实测曾把同一张图从 3,737,117 压到 **2,815,871** 字节：丢恒为 255 的
+  alpha 通道 + `Compression::Best` + `FilterType::Paeth` 逐行自适应滤波，约 **25%**）。
+  **数量级的改善靠上面的保留上限**，不要因为「编码还有优化空间」就调松 `TOOL_IMAGE_KEEP_LAST`。
 - 更糟的是它**不可观测**：`messages.bytes` 有意只算 `content`+`tool_result`（不含图片），
   所以那 10 MB 在三个健康读数里谁也说不出来。现已新增 `messages.images_bytes` 单列。
 - **回收对象必须用 `kind='tool_image'` 认领，不能看正文**：同一列里也存**用户上传**的图，
@@ -236,8 +232,8 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
   2. **同步清内存 `messages`**——发给模型的是它，不是库。判据用
      `Db::tool_image_states(session_id)` 的 `(行 id, 图片是否仍在)`，靠 `messages[i] ↔ msg_ids[i]`
      对齐；用正文前缀在内存里认「这条是工具图」会在改文案时静默失效并波及用户的图。
-- 取值 3 的依据：最近三张画面仍在上下文里，更早的那张拍到的是已经过去的屏幕状态；
-  模型要看当前画面随时可以再截（`computer_screenshot` 幂等）。
+- 取值 3 的依据：最近三张图仍在上下文里，更早的那张拍的已是过去；
+  需要看当前状态随时可以让工具再给一张（同一调用幂等）。
 - 回归测试：`工具图片超出保留上限时回收更早的base64`、
   `回收只碰工具图片_用户上传的图与别的会话都不动`（含幂等：第二次回收必须返回 0，
   否则会重复追加说明）、`旧库工具图片重新打开时归位并回收`、

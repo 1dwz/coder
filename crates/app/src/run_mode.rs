@@ -1,27 +1,16 @@
 //! 运行模式（`runs.mode`）：目前只有一种受限模式 `plan`（只读），其余取值一律按默认处理。
 //!
 //! 语义（对齐 codex 的 read-only 沙箱思路）：`plan` 模式下 agent 只能**看**不能**改**——
-//! 写文件、执行命令、注入键鼠全部不可用。用途是「先摸清现状给出方案，落地由人确认」，
+//! 写文件、执行命令全部不可用。用途是「先摸清现状给出方案，落地由人确认」，
 //! 以及让不受信任的输入源跑一遍分析而不担心本机被改。
 //!
 //! 四条实现约束，缺一条就是假保证：
-//! 1. **不下发**：受限工具不出现在请求的 `tools` 数组里（与 `vision` 门控同一手法）——
+//! 1. **不下发**：受限工具不出现在请求的 `tools` 数组里——
 //!    模型视野里没有它，才不会去试、也不会为它烧轮次。
 //! 2. **执行期兜第二道**：模型幻觉出同名调用时明确拒绝并给出原因，绝不静默执行。
 //! 3. **子代理继承**：派发子任务时把模式原样传下去，否则一次派发就能绕过只读。
 //! 4. **如实声明边界**：外部 MCP / 插件工具**不在**本模式约束内（宿主无从判断某个远端
 //!    工具是否只读），提示词与文档都必须这样写，不得宣称「什么都改不了」。
-
-/// 电脑控制工具里**会改变本机状态**的那些（截图 / 列窗口 / 读剪贴板是只读，不在列）。
-const MUTATING_COMPUTER: &[&str] = &[
-    crate::tools::computer::CLICK,
-    crate::tools::computer::MOVE,
-    crate::tools::computer::DRAG,
-    crate::tools::computer::SCROLL,
-    crate::tools::computer::KEYS,
-    crate::tools::computer::TYPE_TEXT,
-    crate::tools::computer::FOCUS,
-];
 
 /// 一次任务的运行模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,9 +73,9 @@ impl RunMode {
         }
         Some(
             "本次任务是**只读模式（plan）**：`write_file` / `edit_file` / `run_command` / \
-             `run_background` / `kill_task` / `mcp_reconnect` 与键鼠注入类 `computer_*` 均不可用，\
-             调用了也会被拒绝。需要查证只能用读类工具（`read_file` / `list_dir` / \
-             `computer_screenshot` 等）；外部 MCP 与插件工具不受该限制，其副作用由各自提供方决定。\
+             `run_background` / `kill_task` / `mcp_reconnect` 均不可用，调用了也会被拒绝。\
+             需要查证只能用读类工具（`read_file` / `list_dir`）；外部 MCP 与插件工具不受该限制，\
+             其副作用由各自提供方决定。\
              产出方案而不是改动：把结论写进正文与 `finish_task` 的 summary，不要试图落地。",
         )
     }
@@ -111,7 +100,7 @@ fn is_mutating(name: &str) -> bool {
             | "run_background"
             | "kill_task"
             | "mcp_reconnect"
-    ) || MUTATING_COMPUTER.contains(&name)
+    )
 }
 
 #[cfg(test)]
@@ -207,7 +196,7 @@ mod tests {
                     | "wait_task"
                     | "get_task_output"
                     | "kill_task"
-            ) || crate::tools::computer::TOOL_NAMES.contains(&n)
+            )
         };
         for name in crate::tools::BuiltinTools::builtin_tool_names() {
             assert!(known(&name), "内置工具未归类，请补进只读模式的判据: {name}");
@@ -224,13 +213,6 @@ mod tests {
             "run_background",
             "kill_task",
             "mcp_reconnect",
-            crate::tools::computer::CLICK,
-            crate::tools::computer::TYPE_TEXT,
-            crate::tools::computer::KEYS,
-            crate::tools::computer::SCROLL,
-            crate::tools::computer::DRAG,
-            crate::tools::computer::MOVE,
-            crate::tools::computer::FOCUS,
         ] {
             assert!(p.blocked(name), "只读模式必须禁止: {name}");
         }
@@ -243,10 +225,6 @@ mod tests {
             "update_plan",
             "finish_task",
             "spawn_subagent",
-            crate::tools::computer::SCREENSHOT,
-            crate::tools::computer::SCREENS,
-            crate::tools::computer::WINDOWS,
-            crate::tools::computer::CLIPBOARD,
         ] {
             assert!(!p.blocked(name), "只读模式不应误伤读类/规划类工具: {name}");
         }

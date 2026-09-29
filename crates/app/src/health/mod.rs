@@ -196,7 +196,7 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "superseded": msgs.as_ref().map(|m| m.superseded),
             "bytes": msgs.as_ref().map(|m| m.bytes),
             // 图片 base64 的合计，与 `bytes` **分开**报：混在一起就看不出「库是被图片撑大的」。
-            // 实测两次 `computer_screenshot` 写入 9.97 MB，而同期 `bytes` 只有 35 KB。
+            // 实测两次全屏截图写入 9.97 MB，而同期 `bytes` 只有 35 KB。
             // 回收上限：每会话只保留最近若干张工具图片（`db::TOOL_IMAGE_KEEP_LAST`），
             // 用户上传的图不在回收范围内。
             "images_bytes": msgs.as_ref().map(|m| m.images_bytes),

@@ -421,8 +421,7 @@ async fn finalize_run(
 /// 的工具」不一致。
 ///
 /// 注释：`allow_subagents` 与子代理 runner 状态参与条件性工具（use_skill /
-/// spawn_subagent / mcp_reconnect）的取舍，与真实下发保持同一判据；
-/// `vision` 同理参与电脑控制工具的取舍。
+/// spawn_subagent / mcp_reconnect）的取舍，与真实下发保持同一判据。
 /// 装配本轮的完整工具定义（内置 + MCP + 插件 + 条件性内置），并返回技能名清单。
 ///
 /// 为什么必须只有一处：工具集合有**两个消费者**——真实下发给模型（`run_exec`）与
@@ -430,13 +429,11 @@ async fn finalize_run(
 /// 两者若各自拼装，任一处漏加/多加一类，就会出现「能调用的工具在列表里找不到」
 /// 或反之的静默不一致。
 ///
-/// `vision` 决定电脑控制工具是否入选（与系统提示词段的判据一致）。
 /// `mode` 决定最终集合：只读模式下写类工具被整体剔除（见 [`tool_catalog::apply_run_mode`]），
 /// 与系统提示词里「本次任务是只读模式」那段同一判据。
 pub(crate) async fn build_tool_defs(
     state: &AppState,
     allow_subagents: bool,
-    vision: bool,
     mode: crate::run_mode::RunMode,
 ) -> (Vec<common::ToolDef>, Vec<String>) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
@@ -447,14 +444,13 @@ pub(crate) async fn build_tool_defs(
     let mut defs = state.tools.all_defs();
     defs.extend(state.mcp.tool_defs().await);
     defs.extend(state.plugins.tool_defs().await);
-    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task / 电脑控制）
+    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）
     // 也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
     crate::tool_catalog::append_conditional_defs(
         &mut defs,
         &skill_names,
         allow_subagents,
         crate::subagent::has_runner(),
-        vision,
     );
     crate::tool_catalog::apply_run_mode(&mut defs, mode);
     (defs, skill_names)
@@ -466,10 +462,9 @@ pub(crate) async fn build_tool_defs(
 async fn collect_available_tool_names(
     state: &AppState,
     allow_subagents: bool,
-    vision: bool,
     mode: crate::run_mode::RunMode,
 ) -> Vec<String> {
-    let (defs, _skills) = build_tool_defs(state, allow_subagents, vision, mode).await;
+    let (defs, _skills) = build_tool_defs(state, allow_subagents, mode).await;
     let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
     names.sort();
@@ -670,10 +665,7 @@ async fn run_exec(
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
-        //
-        // `vision=false`：未配置模型时无从得知图像能力，与真实下发保持同一保守取值
-        // （不列出一套无法使用的电脑控制工具）。
-        let tools = collect_available_tool_names(state, allow_subagents, false, mode).await;
+        let tools = collect_available_tool_names(state, allow_subagents, mode).await;
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
             if tools.is_empty() {
@@ -692,7 +684,7 @@ async fn run_exec(
     // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
     cfg.session_id = session_id.to_string();
 
-    let (defs, skill_names) = build_tool_defs(state, allow_subagents, cfg.vision, mode).await;
+    let (defs, skill_names) = build_tool_defs(state, allow_subagents, mode).await;
     // 工具集合稳定时复用同一份 schema；MCP/插件连接或 manifest 变化时自动生成新快照。
     // Arc 在本 run 内保持不变，避免管理 API 中途变更工具导致同一请求序列不一致。
     let schemas = state.tool_schema_cache.get_or_build(
@@ -713,8 +705,7 @@ async fn run_exec(
             return None;
         }
     };
-    let (system_text, context_text) =
-        build_system_prompt(&cwd, state, allow_subagents, cfg.vision, mode).await;
+    let (system_text, context_text) = build_system_prompt(&cwd, state, allow_subagents, mode).await;
     let (mut messages, mut msg_ids) = rebuild_messages_from_history(
         state,
         session_id,
@@ -2269,15 +2260,12 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 ///
 /// 工具清单**不进**任何文字段：模型经请求的 tools 字段（function call schema）原生获知。
 /// `allow_subagents` 为 true 且子代理 runner 已注册时，追加「子代理协作」段到**上下文**。
-/// `vision` 为 true（当前模型支持图片输入）时，追加「电脑控制」段到**上下文**——
-/// 与工具下发同一判据，避免出现「提示词讲了怎么用、工具列表里却没有」的矛盾。
 /// `mode` 为只读时追加「运行模式」段（判据与 `tool_catalog::apply_run_mode` 同源），
 /// 否则**一个字都不加**：默认模式描述一个不存在的限制只会让模型分神。
 pub async fn build_system_prompt(
     cwd: &str,
     state: &AppState,
     allow_subagents: bool,
-    vision: bool,
     mode: crate::run_mode::RunMode,
 ) -> (String, String) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
@@ -2433,17 +2421,6 @@ pub async fn build_system_prompt(
         builder.push_context_section_priority("工具插件", &lines.join("\n"), Priority::Low);
     }
 
-    // 电脑控制段（**仅图像模型**）：与「工具是否下发」同一判据（`vision`）。
-    // `vision=false` 时整段缺席 → 非图像模型的 system/context 逐字节与旧版一致，
-    // 且模型不会被告知一套它根本拿不到的工具。
-    if vision {
-        builder.push_context_section_priority(
-            "电脑控制",
-            COMPUTER_CONTROL_SECTION,
-            Priority::Normal,
-        );
-    }
-
     // 运行模式段（**仅只读模式**）：与「工具是否下发」同一判据（`mode`）。
     // 默认模式整段缺席 → 绝大多数任务的 system/context 逐字节不变（不吃前缀缓存）。
     // 放在工具段之后：模型先看到自己有什么工具，再看到「本次任务不许用其中哪些」。
@@ -2453,37 +2430,6 @@ pub async fn build_system_prompt(
 
     (builder.build_system(), builder.build_context())
 }
-
-/// 「电脑控制」上下文段正文（仅当当前模型支持图片输入时注入）。
-///
-/// **启用条件**（务必与代码保持一致）：这 11 个工具只在当前模型
-/// `vision=true`（支持图片输入）时才存在——装配期由
-/// `tool_catalog::append_conditional_defs` 的 `vision` 参数决定是否下发，
-/// 运行期 `tools/computer.rs::screenshot` 还有第二道保险。本段与工具下发**同一判据**，
-/// 不会出现「讲了怎么用、工具列表里却没有」。
-///
-/// 编写纪律（同其它段）：一条一行为、可判定；每条都对应代码里的真实机制——
-/// 坐标是 `computer.rs` DPI 感知后的物理像素；截图超过 `MAX_SCREENSHOT_WIDTH`（1600）
-/// 会等比缩小，所以必须靠 `region` 与 `scale` 换算回屏幕坐标；窗口枚举已排除本进程；
-/// 前台锁定来自 `computer.rs::focus_window` 里 `SetForegroundWindow` 返回 0 的真实失败分支。
-///
-/// 基调是**制止盲目点击**：「先截图 → 再点击 → 再截图核对」这个闭环是整套工具能用的
-/// 前提；不写清楚的话模型会凭文本想象坐标直接点，命中率接近 0 且很难自我发现。
-const COMPUTER_CONTROL_SECTION: &str = r#"**启用条件**：这套工具只在当前模型支持图片输入（vision）时可用；不支持图片输入的模型看不到这些工具，请改用命令行/文件工具。
-
-可用工具：computer_screenshot / computer_screens / computer_windows / computer_focus / computer_click / computer_move / computer_drag / computer_scroll / computer_keys / computer_type / computer_clipboard。
-
-使用纪律：
-- **先看再动**：任何鼠标/键盘操作之前先 computer_screenshot 看清界面，不要凭猜测的坐标点击。
-- **做完核对**：点击/输入后再截一次图确认界面已按预期变化，再继续下一步。
-- **坐标口径**：所有坐标都是屏幕绝对物理像素（DPI 感知后）。把看图坐标换算回屏幕坐标：x = region[0] + px / scale，y = region[1] + py / scale（region 与 scale 由 computer_screenshot 返回）。
-- 多显示器时先 computer_screens 确定该截哪块屏（monitor 索引 0 起）。
-- 要找/切窗口时先 computer_windows 拿句柄与位置，再用 computer_focus 聚焦，避免点到被遮挡的窗口；最小化窗口会被自动还原，无需手工处理。
-- **computer_focus 可能被 Windows 前台锁定拒绝**（报「Windows 前台锁定：本进程当前不是前台进程」）：这是系统限制，不是工具坏了，重试同样会失败。绕过方式按序尝试：① 直接对该窗口内的目标元素 computer_click（点击本身会让它成为前台目标，多数场景无需先聚焦）；② 若窗口被遮挡，先 computer_click 点击其可见区域（如标题栏）使其获得焦点，再执行后续输入；③ 最小化窗口先 computer_focus 还原。不要因为 focus 失败就判定窗口不可操作。
-- 截图越大越贵：整屏会被等比缩到 1600 像素宽以内，看细节请用 region 只抓局部。
-- 长文本不要用 computer_type 逐字输入（上限 2000 字符）：把内容写入文件更合适。
-- 能用命令行/文件工具完成的事不要走图形界面；GUI 自动化只适用于「只有图形界面」的场景。
-- 滚动作用于**光标下的窗口**：要滚某个面板，先给出该面板内的 x/y。"#;
 
 mod chat_event;
 

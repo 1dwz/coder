@@ -15,7 +15,6 @@ mod agents;
 mod auth;
 mod autopilot;
 mod clock;
-mod computer;
 mod context;
 mod core_directives;
 mod db;
