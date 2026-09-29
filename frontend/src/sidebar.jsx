@@ -5,6 +5,7 @@
 
 import React, { useState } from 'react'
 import { isSessionRunning, sessionRunningPhase } from './sessionRunning.js'
+import { gateDotClass, gateMarkText, toolGateMark } from './toolPolicy.js'
 import {
   IcoChevronRight, IcoEdit, IcoFolder, IcoPin, IcoPlus, IcoTrash,
 } from './icons.jsx'
@@ -129,30 +130,56 @@ export function CollapsibleSection({ title, count, defaultOpen = false, children
 
 /// 工具查看弹窗正文：工具按来源（内置 / MCP / 插件）分三组折叠，技能 / 子代理 / 规则各一组。
 /// 默认全部折叠，点击分区标题展开查看。
-export function ToolsModalBody({ tools, skills, wsAgents, wsRules, current }) {
+///
+/// `policySource` 是 `GET /api/tools?cwd=` 回显的标注来源（project / default / null）：
+/// 有它时逐条区分「可用 / 未启用」（判据与真实下发同源），没有它时**不出标记**——
+/// 把「没标注」渲染成「可用」等于宣称默认开着全部工具，而默认只有三个。
+export function ToolsModalBody({ tools, skills, wsAgents, wsRules, current, policySource }) {
   // 按来源拆分：MCP 工具带 mcp 标记，插件工具带 plugin 标记，其余为内置
   const builtinTools = tools.filter((t) => !t.mcp && !t.plugin)
   const mcpTools = tools.filter((t) => t.mcp)
   const pluginTools = tools.filter((t) => t.plugin)
-  const toolCard = (t, extra) => (
-    <div key={t.name} className="tool-card">
-      <div className="tool-head">
-        <span className="dot ok" />
-        {extra}
-        <b><code>{t.name}</code></b>
+  const offCount = builtinTools.filter((t) => toolGateMark(t, policySource) === 'off').length
+  const toolCard = (t, extra) => {
+    const mark = toolGateMark(t, policySource)
+    return (
+      <div key={t.name} className={`tool-card ${mark === 'off' ? 'gated-off' : ''}`}>
+        <div className="tool-head">
+          <span className={gateDotClass(mark)} />
+          {extra}
+          <b><code>{t.name}</code></b>
+          {mark && (
+            <span className={`tool-policy-flag ${mark === 'on' ? 'ok' : 'bad'}`}>{gateMarkText(mark)}</span>
+          )}
+        </div>
+        <div className="skill-desc">{t.description || '（无描述）'}</div>
       </div>
-      <div className="skill-desc">{t.description || '（无描述）'}</div>
-    </div>
-  )
+    )
+  }
   return (
     <>
       <h3>工具（{tools.length}）</h3>
               <p className="hint" style={{ marginTop: 0 }}>
-                按来源分组：内置工具编译进主程序永远在线；<code>MCP ××</code> 为外部 MCP server 工具（<code>mcp__&lt;server&gt;__&lt;tool&gt;</code>）；
+                按来源分组：内置工具编译进主程序，<b>但能不能用由当前工作区的
+                <code>.coder/tools.json</code> 白名单决定</b>（默认只放行读文件 / 写文件 / 列目录，开关在「设置 → 工具」里按项目改）；
+                <code>MCP ××</code> 为外部 MCP server 工具（<code>mcp__&lt;server&gt;__&lt;tool&gt;</code>）；
                 <code>插件 ××</code> 为外部 HTTP 插件工具（<code>ex__&lt;plugin&gt;__&lt;tool&gt;</code>）。点击分组标题展开。
               </p>
 
       <CollapsibleSection title="内置工具" count={builtinTools.length}>
+        {policySource && (
+          <p className="hint" style={{ marginTop: 0 }}>
+            按当前会话工作区的白名单标注（来源：{policySource === 'project' ? '该项目的 .coder/tools.json' : '内置最小默认'}）：
+            {offCount > 0 ? `${offCount} 个未启用——不下发、调用也会被拒绝；` : '本工作区未裁剪内置工具；'}
+            没有标记的条目（<code>update_plan</code> / <code>finish_task</code> 与 MCP / 插件工具）不受该开关管辖。
+            开关在「设置 → 工具」里按项目改。
+          </p>
+        )}
+        {!policySource && (
+          <p className="hint" style={{ marginTop: 0 }}>
+            本次没有按工作区标注启用状态（尚未打开会话，或清单早于该标注）：这里列出的是「存在的工具」，不代表模型当前能不能调用它。
+          </p>
+        )}
         {builtinTools.length === 0 && <p className="hint">（无）</p>}
         {builtinTools.map((t) => toolCard(t))}
       </CollapsibleSection>

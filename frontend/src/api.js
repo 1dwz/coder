@@ -112,7 +112,26 @@ export const renameWorkspace = (cwd, name) =>
   api('/api/workspaces/rename', { method: 'POST', body: JSON.stringify({ cwd, name: name || '' }) })
 export const getSettings = () => api('/api/settings')
 export const putSettings = (s) => api('/api/settings', { method: 'PUT', body: JSON.stringify(s) })
-export const getTools = () => api('/api/tools')
+/**
+ * 全部工具清单。
+ *
+ * 传 `cwd` 时后端按该工作区的白名单逐工具标注 `enabled` / `gated`，顶层带 `policy_source`；
+ * 不传时**这些字段不存在**（旧调用方照常可用）。调用方不得把「字段缺失」当成「全部可用」，
+ * 判据见 `toolPolicy.js::toolGateMark`。
+ */
+export const getTools = (cwd) => api(`/api/tools${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
+/**
+ * 项目级工具开关（设置页「工具」分区）。
+ *
+ * 策略只有项目级一层：读与写都落在 `<工作区根>/.coder/tools.json`，所以 cwd 必带，
+ * 缺失或目录不存在后端返回 400（`{ error }` 文案由 `api()` 转成抛出的 Error.message）。
+ * `getToolWorkspaces` 是全局层的唯一职责——把各工作区的配置汇成一张表供挑选，它不存策略。
+ */
+export const getToolPolicy = (cwd) => api(`/api/tools/policy?cwd=${encodeURIComponent(cwd || '')}`)
+/// 整份覆盖白名单。空数组合法（= 只留协议工具），因此这里不能给 `tools` 兜成 `undefined`。
+export const putToolPolicy = (cwd, tools) =>
+  api('/api/tools/policy', { method: 'PUT', body: JSON.stringify({ cwd, tools: Array.isArray(tools) ? tools : [] }) })
+export const getToolWorkspaces = () => api('/api/tools/workspaces')
 /**
  * 体检读数（容量 / 任务 / 外部工具）。判读规则都在 `storageStats.js`。
  *

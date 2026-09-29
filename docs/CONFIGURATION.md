@@ -487,6 +487,9 @@ curl -X PUT http://127.0.0.1:7610/api/tools/policy \
 > **这是行为护栏，不是权限沙箱**：`write_file` 一旦放行，模型仍可改工作区内任何文件；
 > MCP / 插件工具的副作用完全不受本清单约束。
 
+前端入口：「⚙ 设置 → 🛠 工具」分区（按工作区勾选并写回该项目的文件），以及「🧰 工具」弹窗里逐条的
+可用 / 未启用标注（判据与真实下发同源；未打开会话时不标注，也不画绿点）。
+
 实现见 `crates/app/src/tool_policy.rs`（判据与读写）、`tool_catalog::apply_tool_policy`（装配期过滤）、
 `agent/mod.rs` 的 `deny_reason`（执行期第二道）。细节与不变量见 `.coder/memory/工具开关子系统.md`。
 
@@ -873,7 +876,9 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 
 ## 6. 工具系统（Tools）
 
-文件与命令工具为**内置工具**（fs / shell 直接编译进主程序），无外部插件进程，永远在线。
+文件与命令工具为**内置工具**（fs / shell 直接编译进主程序），无外部插件进程。
+「编译进来」不等于「随时可用」：**能不能下发由所在工作区的 `.coder/tools.json` 白名单决定**
+（见 §2.9.5），缺该文件时只有 `read_file` / `write_file` / `list_dir`。
 
 ### 6.1 工具清单
 

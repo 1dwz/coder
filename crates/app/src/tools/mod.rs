@@ -128,7 +128,8 @@ impl BuiltinTools {
             .collect()
     }
 
-    /// 工具状态（前端展示）：全部工具均为内置、恒在线。
+    /// 工具状态（前端展示）：全部工具均为内置（无外部进程），但**是否可用由所在工作区的
+    /// `.coder/tools.json` 白名单决定**，见 [`crate::tool_policy`]。
     pub fn status(&self) -> Vec<serde_json::Value> {
         self.all_defs()
             .into_iter()
