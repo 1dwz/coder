@@ -378,7 +378,6 @@ query string，才让缺陷形状被测到；变异验证现在会红（①只�
 「配置：<路径>」→弹窗逐条显示 可用/未启用（9 个未启用），协议工具不带标记。
 顺带清掉过时表述：内置工具不再「永远在线 / 恒在线」（`tools/mod.rs` 注释与文档 §6）。
 
-**顺手发现但未修**（先于本轮存在，非本次改动引入）：`GET /api/rules?cwd=` 与
-`GET /api/agents?cwd=` 只带 cwd 不带 session_id 时后端直接 400
-（`Failed to deserialize query string: missing field session_id`），线上 7610 同样如此；
-前端的规则分区因此常年拿不到数据。属于另一条契约，不在本轮范围内。
+**顺手发现、下一轮已修**（先于本轮存在，非本次改动引入）：`GET /api/rules` / `GET /api/agents`
+只带单源参数时后端直接 400（`missing field session_id`）。修法与验证见下一节
+「`/api/rules`、`/api/agents` 的单源查询参数」。
