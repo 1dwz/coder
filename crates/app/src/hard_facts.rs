@@ -41,11 +41,13 @@ pub const BODY: &str = "\
 - 子代理：工作区 `.coder/agents/` 下的 `.md`，全局兜底是数据目录下 `agents/`
 - MCP：工作区 `.coder/mcp.json`，全局兜底是数据目录下 `mcp.json`（顶层键 `mcpServers`）
 - 插件：数据目录下 `plugins.json`（只有全局层，无项目层）
+- 工具开关：工作区 `.coder/tools.json`（**只有项目级**，全局层不存策略、只做跨工作区聚合）
 
 ### 配置生效方式（易错，务必区分）
 - `mcp.json` 有热重载：进程每 5 秒比对文件指纹，改动无需重启即生效；要立即生效调用 `POST /api/mcp/reload`
 - `plugins.json` 有热重载：进程每 5 秒比对文件指纹，改动无需重启即生效（可据此自建并调试插件）；要立即生效调用 `POST /api/plugins/reload`
 - 规则、记忆、技能、子代理在每次组装上下文时重新读取，改动下一轮即生效
+- `.coder/tools.json` 不带热重载监测线程：每次任务组装工具集合时现读，改动在**下一轮任务**生效（无需重启）。它是**白名单**：数组里没写的内置工具既不下发也不能执行；缺该文件时只启用 `read_file` / `write_file` / `list_dir`。`update_plan` 与 `finish_task` 恒开，MCP / 插件工具不受它约束
 
 ### 规模上限（超出会被截断或忽略）
 - 规则：单条 64 KiB、总数 50 条、总体积 256 KiB
@@ -96,21 +98,35 @@ mod tests {
         }
     }
 
-    /// `.coder/tools.json` 的项目级工具开关已于 2026-09-17 整体删除。
-    /// 本测试钉住一件事：**不得再向模型描述该功能**（否则模型会去找一个不存在的
-    /// 配置文件、或以为改它能影响工具可用性）。
+    /// 项目级工具开关（`.coder/tools.json`）是**白名单**，且只有项目级一层。
+    /// 模型必须知道缺文件时只有三个工具、以及「未列出的内置工具不可用」——否则它会去
+    /// 试 `run_command` 并把它当成宿主的 bug 报告给用户。
+    ///
+    /// 反向也钉：已删除的 `POST /api/tools/reload` 与 `scope: global` 不得再出现，
+    /// 那是旧子系统的接口，写了模型就会去调一个不存在的路径。
     #[test]
-    fn 硬事实不再提及已删除的工具开关() {
-        for banned in [
-            ".coder/tools.json",
-            "POST /api/tools/reload",
-            "scope: global",
-        ] {
+    fn 硬事实描述项目级工具白名单() {
+        assert!(
+            BODY.contains(".coder/tools.json"),
+            "工具开关已恢复为项目级配置，硬事实必须描述它"
+        );
+        for name in crate::tool_policy::DEFAULT_ENABLED {
             assert!(
-                !BODY.contains(banned),
-                "工具开关已删除，硬事实不得再描述它（出现: {banned}）"
+                BODY.contains(name),
+                "默认启用的工具 {name} 必须在硬事实里点名（改默认值要同步改文案）"
             );
         }
+        for must in ["白名单", "下一轮任务", "恒开"] {
+            assert!(BODY.contains(must), "硬事实缺少工具开关要点: {must}");
+        }
+        assert!(
+            !BODY.contains("scope: global"),
+            "全局层不存工具策略，不得再描述已删除的 scope 字段"
+        );
+        assert!(
+            !BODY.contains("POST /api/tools/reload"),
+            "该端点已随旧子系统删除，不得再向模型描述"
+        );
     }
 
     /// `plugins.json` 现已有热重载（与 mcp.json 同口径）。这条**曾经是反例**

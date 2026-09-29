@@ -1818,10 +1818,164 @@ async fn 模型写文件时先镜像再落盘() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 给会话工作区写一份「全部内置工具都启用」的 `.coder/tools.json`。
+///
+/// 为什么需要它：项目级白名单**默认只放行三个工具**（read_file / write_file / list_dir），
+/// 于是凡是验证**别的能力**（运行模式、技能、子代理、MCP……）的端到端用例都会在工具门禁处
+/// 断掉——那是开关在起作用，不是被测功能失败。这类用例应先显式放开，把被测路径与门禁解耦。
+fn enable_all_tools(dir: &std::path::Path) {
+    crate::tool_policy::save(&dir.to_string_lossy(), &crate::tool_policy::gated_names())
+        .expect("写入测试用的 tools.json 失败");
+}
+
+/// 端到端护栏：默认（无 `.coder/tools.json`）只下发三个内置工具，且模型幻觉出的
+/// 未启用工具名**既不在下发集合里，执行时也被拒绝、绝不落地执行**。
+///
+/// 单元测试（`tool_catalog::白名单只放行清单内的内置工具`）证不了第二件事：执行分发
+/// 只看工具名能否被分支匹配，压根不查询本轮下发了什么。少了执行期那道闸门，
+/// 模型一句 `run_command` 照样能在本机执行命令。
+#[tokio::test]
+async fn 默认白名单只下发三工具并拒绝未启用调用() {
+    let (state, dir) = test_state("policy-default-e2e");
+    let stub = stub_llm(vec![
+        sse_tool_call(
+            "run_command",
+            serde_json::json!({"command": "echo PWNED > policy-switch.txt"}),
+        ),
+        sse_finish_task(None, "已按可用工具完成任务"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run_mode(&state, &dir, "列一下目录", None);
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    // ① 下发集合：清单内的三个 + 恒开的协议工具，其余内置工具一律不可见
+    let names = tool_names_of(&stub.requests()[0]);
+    for must in [
+        "read_file",
+        "write_file",
+        "list_dir",
+        "finish_task",
+        "update_plan",
+    ] {
+        assert!(
+            names.iter().any(|n| n == must),
+            "默认必须保留 {must}: {names:?}"
+        );
+    }
+    for banned in [
+        "edit_file",
+        "run_command",
+        "run_background",
+        "wait_task",
+        "use_skill",
+        "spawn_subagent",
+        "mcp_reconnect",
+    ] {
+        assert!(
+            !names.iter().any(|n| n == banned),
+            "默认白名单不得下发 {banned}（模型视野里没有它才不会去试）: {names:?}"
+        );
+    }
+    // ② 上下文如实声明白名单边界（与下发同判据），否则模型不知道缺了什么
+    assert!(
+        stub.contents_of(0, "user").contains("工具白名单"),
+        "裁剪过的工作区必须在上下文里声明工具边界"
+    );
+    // ③ 被拒的调用**没有真的执行**
+    assert!(
+        !dir.join("policy-switch.txt").exists(),
+        "被拒绝的命令绝不能在本机留下痕迹"
+    );
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let rejected = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
+        .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
+    let body = rejected.tool_result.clone().unwrap_or_default();
+    assert!(
+        body.contains("未启用") && body.contains(".coder/tools.json"),
+        "拒绝原因要说明是项目开关，并给出下一步: {body}"
+    );
+    assert!(
+        body.contains("read_file"),
+        "拒绝理由要列出当前可用的工具，否则模型会换个变体再试: {body}"
+    );
+    // ④ 任务照常以 finish_task 收尾（拒绝工具不等于任务失败）
+    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 端到端护栏：改项目配置**不需要重启**，下一轮任务就按新白名单下发并真的能执行。
+///
+/// 反向也证：清单外的 `edit_file` 同样不下发。这条是「开关是否接进了主链路」的唯一证据，
+/// 单元测试只能证到过滤函数本身。
+#[tokio::test]
+async fn 项目配置生效后未列入的工具仍不可用() {
+    let (state, dir) = test_state("policy-enabled-e2e");
+    crate::tool_policy::save(
+        &dir.to_string_lossy(),
+        &["read_file".to_string(), "run_command".to_string()],
+    )
+    .unwrap();
+    let stub = stub_llm(vec![
+        sse_tool_call(
+            "run_command",
+            serde_json::json!({"command": "echo POLICY_RAN"}),
+        ),
+        sse_finish_task(None, "命令已执行"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run_mode(&state, &dir, "跑一条命令", None);
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    let names = tool_names_of(&stub.requests()[0]);
+    assert!(
+        names.iter().any(|n| n == "run_command"),
+        "项目里启用了 run_command，必须下发: {names:?}"
+    );
+    for banned in ["write_file", "list_dir", "edit_file"] {
+        assert!(
+            !names.iter().any(|n| n == banned),
+            "清单外的 {banned} 不得下发: {names:?}"
+        );
+    }
+    // 真的执行了（而不是被拒后模型编了个结果）
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let ran = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
+        .expect("run_command 应有 tool 结果");
+    assert!(
+        ran.tool_result
+            .clone()
+            .unwrap_or_default()
+            .contains("POLICY_RAN"),
+        "启用后必须真的执行并回传输出: {:?}",
+        ran.tool_result
+    );
+    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 默认模式必须**不**受任何影响：写类工具照常下发（防止门禁误伤主路径）。
 #[tokio::test]
 async fn 默认模式仍然下发写类工具() {
     let (state, dir) = test_state("plan-mode-default");
+    // 本用例证的是**运行模式**门禁，与项目工具白名单无关；先按全开解耦
+    // （默认白名单只放行三个工具，不下这些工具是开关的效果，不是只读门禁泄漏）。
+    enable_all_tools(&dir);
     let stub = stub_llm(vec![sse_finish_task(None, "完成")]).await;
     point_at_stub(&state, &stub);
     let (_, run_id) = session_with_run(&state, &dir, "改个文件");
@@ -1840,6 +1994,10 @@ async fn 默认模式仍然下发写类工具() {
     assert!(
         !stub.contents_of(0, "user").contains("只读模式"),
         "默认模式不得向模型描述一个不存在的限制"
+    );
+    assert!(
+        !stub.contents_of(0, "user").contains("工具白名单"),
+        "白名单未裁剪时同样不得描述限制（一个字都不加）"
     );
     assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
 

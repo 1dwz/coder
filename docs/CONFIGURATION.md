@@ -430,6 +430,68 @@ curl -X POST http://127.0.0.1:7610/api/chat \
 
 ---
 
+## 2.9.5 项目级工具开关（`.coder/tools.json`）
+
+每个工作区**自己**决定启用哪些内置工具。文件不存在时的默认只有三个：
+`read_file`、`write_file`、`list_dir`。要更多能力必须显式写出来——这是**白名单**，不是黑名单。
+
+```json
+{
+  "tools": [
+    "read_file", "write_file", "edit_file", "list_dir",
+    "run_command", "run_background", "wait_task", "get_task_output", "kill_task",
+    "use_skill", "spawn_subagent", "mcp_reconnect"
+  ]
+}
+```
+
+| 项 | 取值 |
+| --- | --- |
+| 位置 | `<工作区根>/.coder/tools.json`（**只有项目级**，全局数据目录不存策略）。这里的「工作区根」是**该会话自己的 cwd**（每条任务按 `sessions.cwd` 解析），不是进程启动目录——与 `mcp.json` 走 `CODER_PROJECT_DIR` 的口径**不同** |
+| 语义 | 数组 = 该项目启用的内置工具**全集**；未列出的内置工具既不下发给模型，执行时也被拒绝 |
+| 缺省 | 无文件 / 非法 JSON / 缺 `tools` 字段 → 只启用上述三个工具。**不回落到全开**（配置损坏时静默放开命令执行比少给工具危险） |
+| 恒开 | `update_plan`、`finish_task`（协议动作，不表达对外部世界的能力，关掉只会让每次运行多一轮追问） |
+| 不受约束 | `mcp__*` / `ex__*` 外部工具，开关在 `.coder/mcp.json` 与 `plugins.json` |
+| 生效 | 下一轮任务即生效，无需重启；无热重载线程、无 reload 端点。本轮内工具集合冻结 |
+| 编码 | UTF-8 且**不带 BOM**（与其它配置文件同口径） |
+
+**为什么不做「项目覆盖全局」的合并**：若项目只写 `{"tools":["read_file"]}`，替换语义会得到
+一个只剩一个工具的空集，合并语义又让「关掉一个工具」变成要写全清单。单层白名单把两条都避开了：
+一份文件即完整答案。全局层的职责只有**聚合调度**——`GET /api/tools/workspaces` 把各工作区的
+配置汇成一张表，写操作路由回对应项目文件。
+
+**为什么没有黑名单模式**：实测只禁 `run_command` 时，模型会改用 `run_background` + `wait_task`
+执行同一条命令；白名单下模型找不到可执行路径，会如实报告能力缺失。
+
+### 与只读模式（§2.9）的分工
+
+两套独立门禁，串联在同一个装配函数里：`mode` 按**任务**裁剪写类工具，
+`tools.json` 按**工作区**裁剪能力。互不看对方。
+
+### HTTP API
+
+| 端点 | 说明 |
+| --- | --- |
+| `GET /api/tools/policy?cwd=<工作区根>` | 该项目的开关视图（含 `catalog` 与 `source`: project/default） |
+| `PUT /api/tools/policy` | 整份覆盖该项目文件。body `{"cwd":"...","tools":[...]}`；未知工具名 → 400 且不落文件 |
+| `GET /api/tools/workspaces` | 全局聚合视图：所有已知工作区（置顶 ∪ 别名 ∪ 历史会话 cwd）的启用清单 |
+| `GET /api/tools?cwd=<工作区根>` | 工具清单逐项标注 `enabled` / `gated`（判据与真实下发同源） |
+
+```bash
+# 给某工作区只放开「读文件 + 跑命令」
+curl -X PUT http://127.0.0.1:7610/api/tools/policy \
+  -H 'Content-Type: application/json' \
+  -d '{"cwd":"D:/MyFiles/workspace/demo","tools":["read_file","run_command"]}'
+```
+
+> **这是行为护栏，不是权限沙箱**：`write_file` 一旦放行，模型仍可改工作区内任何文件；
+> MCP / 插件工具的副作用完全不受本清单约束。
+
+实现见 `crates/app/src/tool_policy.rs`（判据与读写）、`tool_catalog::apply_tool_policy`（装配期过滤）、
+`agent/mod.rs` 的 `deny_reason`（执行期第二道）。细节与不变量见 `.coder/memory/工具开关子系统.md`。
+
+---
+
 ## 2.10 任务级文件快照与撤销
 
 AI 写文件之前先把原文件镜像一份，于是「撤销本次任务的改动」成为可能——

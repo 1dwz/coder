@@ -61,3 +61,19 @@ pub fn state(tag: &str) -> (SharedState, PathBuf) {
     let dir = fresh_temp_dir(tag);
     (state_with_dir(&dir), dir)
 }
+
+/// 把响应当成 JSON 读出来（端点测试里重复了十来次的 `to_bytes` + `from_slice`）。
+///
+/// 只用于**期望 2xx 且响应体是 JSON** 的场合；错误路径按 `resp.status()` 断言状态码，
+/// 不要去猜错误体。
+pub async fn json_body(resp: axum::response::Response) -> serde_json::Value {
+    let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+        .await
+        .expect("读取响应体失败");
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "响应体不是合法 JSON: {e}（原文: {}）",
+            String::from_utf8_lossy(&bytes)
+        )
+    })
+}

@@ -48,6 +48,7 @@ mod test_support;
 mod text;
 mod title;
 mod tool_catalog;
+mod tool_policy;
 mod tools;
 mod win_dialog;
 mod workspaces;

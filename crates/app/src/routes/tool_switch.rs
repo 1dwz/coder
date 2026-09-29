@@ -1,0 +1,311 @@
+//! 工具开关端点：项目级读写 + 全局聚合调度。
+//!
+//! # 三端点的分工
+//!
+//! - `GET/PUT /api/tools/policy`：**单个项目**的开关视图与写入。读写都落在
+//!   `<工作区根>/.coder/tools.json`，`cwd` 必带——策略只有项目级一层，
+//!   不带 cwd 就没有「该改哪份文件」的答案。早期实现按进程 cwd 解析，
+//!   结果「项目级配置」实际是全机一份（2026-09 已修过一次，不得回退）。
+//! - `GET /api/tools/workspaces`：全局层的**唯一**职责——把所有已知工作区的配置汇成一张表，
+//!   供设置页挑选要编辑哪个项目。它不存策略、不做合并，只读+汇总。
+//!
+//! 全局（数据目录）下**没有** tools.json：若允许一份全局配置去覆盖/合并项目配置，
+//! 「改了 A 项目、B 项目跟着变」这类串联将无法排查（判据见 `crate::tool_policy` 模块文档）。
+
+use std::collections::HashMap;
+
+use axum::extract::{Query as AxumQuery, State};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::Deserialize;
+
+use crate::state::SharedState;
+use crate::tool_policy;
+
+use super::{bad_request, server_err};
+
+/// 校验并归一 `cwd`：空 / 目录不存在 → 返回错误文案（由调用方转成 400）。
+///
+/// 只返回文案不返回 `Response`：构造响应是 handler 的事，且 `Result<_, Response>` 的
+/// Err 分支太大（clippy `result_large_err`），校验函数会被每个 handler 复制一份响应体。
+///
+/// 返回去空白后的原始路径：路径大小写/分隔符的归一只在比较时使用
+/// （`paths::normalize_workspace_path`），落库与展示保持用户给的那一份。
+fn require_cwd(raw: Option<String>) -> Result<String, String> {
+    let cwd = raw.unwrap_or_default().trim().to_string();
+    if cwd.is_empty() {
+        return Err("cwd 不能为空：工具开关是项目级的，必须指明要读/写哪个工作区".to_string());
+    }
+    if !std::path::Path::new(&cwd).is_dir() {
+        return Err(format!("工作目录不存在: {cwd}"));
+    }
+    Ok(cwd)
+}
+
+/// 工具名 → 可读说明与参数摘要，供设置页渲染（描述来自工具定义本身，不另写一份）。
+fn descriptions(state: &SharedState) -> HashMap<String, String> {
+    let mut map: HashMap<String, String> = state
+        .tools
+        .all_defs()
+        .into_iter()
+        .map(|d| (d.name, d.description))
+        .collect();
+    for d in [
+        crate::skills::tool_def_def(),
+        crate::subagent::tool_def_def(),
+        crate::agent::mcp_reconnect_tool_def_def(),
+    ] {
+        map.insert(d.name, d.description);
+    }
+    map
+}
+
+#[derive(Deserialize)]
+pub(super) struct PolicyQuery {
+    pub(super) cwd: Option<String>,
+}
+
+/// `GET /api/tools/policy?cwd=<工作区根>` —— 该项目的开关视图。
+pub(super) async fn get_tool_policy(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<PolicyQuery>,
+) -> Response {
+    let cwd = match require_cwd(q.cwd) {
+        Ok(cwd) => cwd,
+        Err(msg) => return bad_request(msg),
+    };
+    let policy = tool_policy::resolve(&cwd);
+    let desc = descriptions(&state);
+    let enabled: Vec<String> = policy.enabled();
+    let catalog: Vec<serde_json::Value> = tool_policy::gated_names()
+        .into_iter()
+        .map(|name| {
+            serde_json::json!({
+                "name": name,
+                "group": tool_policy::group_of(&name),
+                "description": desc.get(&name).cloned().unwrap_or_default(),
+                "enabled": enabled.contains(&name),
+                "in_default": tool_policy::DEFAULT_ENABLED.contains(&name.as_str()),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "cwd": cwd,
+        "config_path": tool_policy::config_path(&cwd).to_string_lossy(),
+        // 生效来源：project = 该项目已有配置文件；default = 尚无文件，用内置最小默认
+        "source": if policy.config_path().is_some() { "project" } else { "default" },
+        "has_config": policy.config_path().is_some(),
+        "enabled": enabled,
+        "default_enabled": tool_policy::DEFAULT_ENABLED,
+        "protocol_always_on": tool_policy::protocol_names(),
+        // 本清单是否裁掉了工具（未裁剪时提示词里一个字都不加）
+        "restricted": policy.is_restrictive(),
+        "catalog": catalog,
+        "external_note": "外部 MCP / 插件工具不受本清单约束：它们的开关在 \
+                          `.coder/mcp.json` 与数据目录 `plugins.json`。",
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub(super) struct PolicyPut {
+    cwd: String,
+    /// 白名单：本项目启用的内置工具全集。空数组 = 只留协议工具（聊天/规划，无实操能力）。
+    tools: Vec<String>,
+}
+
+/// `PUT /api/tools/policy` —— 写该项目的 `.coder/tools.json`（整份覆盖，不做增量合并）。
+///
+/// 校验失败（未知工具名 / 外部工具名）直接 400，不落半截文件：白名单语义下
+/// 写了没用名字等于把它从集合里去掉，静默接受会让用户以为「我已经开启了它」。
+pub(super) async fn put_tool_policy(
+    State(_state): State<SharedState>,
+    Json(req): Json<PolicyPut>,
+) -> Response {
+    let cwd = match require_cwd(Some(req.cwd)) {
+        Ok(cwd) => cwd,
+        Err(msg) => return bad_request(msg),
+    };
+    match tool_policy::save(&cwd, &req.tools) {
+        Ok(path) => {
+            let policy = tool_policy::resolve(&cwd);
+            tracing::info!(
+                cwd = %cwd,
+                path = %path.display(),
+                enabled = ?policy.enabled(),
+                "项目工具白名单已更新（下一轮任务即生效）"
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "cwd": cwd,
+                "config_path": path.to_string_lossy(),
+                "enabled": policy.enabled(),
+            }))
+            .into_response()
+        }
+        Err(e) => bad_request(e),
+    }
+}
+
+/// `GET /api/tools/workspaces` —— 全局聚合视图：所有已知工作区的开关概览。
+///
+/// 工作区来源是置顶 ∪ 别名 ∪ 历史会话 cwd（并集、按归一路径去重），
+/// 见 [`tool_policy::overview`]。本端点**不返回任何「全局策略」**：全局层不存策略。
+pub(super) async fn list_tool_workspaces(State(state): State<SharedState>) -> Response {
+    match tool_policy::overview(&state.db) {
+        Ok(workspaces) => Json(serde_json::json!({
+            "workspaces": workspaces,
+            "default_enabled": tool_policy::DEFAULT_ENABLED,
+        }))
+        .into_response(),
+        Err(e) => server_err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State;
+
+    /// 读的是**该 cwd** 的配置，不是进程所在项目的配置（旧实现就在这里翻过车）。
+    #[tokio::test]
+    async fn 读取按传入cwd解析且缺文件为最小默认() {
+        let (state, dir) = crate::test_support::state("policy-get");
+        let project = dir.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_str().unwrap().to_string();
+
+        let res = get_tool_policy(
+            State(state.clone()),
+            AxumQuery(PolicyQuery {
+                cwd: Some(cwd.clone()),
+            }),
+        )
+        .await;
+        let body = crate::test_support::json_body(res).await;
+        assert_eq!(body["source"], "default");
+        assert_eq!(body["has_config"], false);
+        assert_eq!(body["cwd"], cwd);
+        assert_eq!(body["enabled"].as_array().unwrap().len(), 3);
+        assert_eq!(body["restricted"], true);
+        // 目录名 .coder + 文件名 tools.json 要在响应里可见，用户才知道去手改哪儿
+        assert!(body["config_path"].as_str().unwrap().contains(&format!(
+            ".coder{os_sep}tools.json",
+            os_sep = std::path::MAIN_SEPARATOR
+        )));
+
+        // 写一份进去 → 同一 cwd 立刻读到项目来源
+        let res = put_tool_policy(
+            State(state.clone()),
+            Json(PolicyPut {
+                cwd: cwd.clone(),
+                tools: vec!["read_file".into(), "run_command".into()],
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let res = get_tool_policy(State(state), AxumQuery(PolicyQuery { cwd: Some(cwd) })).await;
+        let body = crate::test_support::json_body(res).await;
+        assert_eq!(body["source"], "project");
+        assert_eq!(
+            body["enabled"],
+            serde_json::json!(["read_file", "run_command"])
+        );
+        assert_eq!(body["has_config"], true);
+        // 目录不存在的路径不得被凭空造出配置
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 不带 cwd 必须 400：默认回落进程 cwd 会把「项目级配置」悄悄变成全局级。
+    #[tokio::test]
+    async fn 缺cwd或目录不存在时报400() {
+        let (state, dir) = crate::test_support::state("policy-badreq");
+        let res = get_tool_policy(State(state.clone()), AxumQuery(PolicyQuery { cwd: None })).await;
+        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST);
+        let res = get_tool_policy(
+            State(state),
+            AxumQuery(PolicyQuery {
+                cwd: Some(dir.join("不存在的目录").to_string_lossy().into_owned()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn 写入拒绝未知工具名且不落文件() {
+        let (state, dir) = crate::test_support::state("policy-reject");
+        let project = dir.join("proj2");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_str().unwrap().to_string();
+        let res = put_tool_policy(
+            State(state),
+            Json(PolicyPut {
+                cwd: cwd.clone(),
+                tools: vec!["no_such_tool".into()],
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(!tool_policy::config_path(&cwd).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 聚合视图必须把「只有会话、没置顶也没别名」的工作区也带上——否则用户在这个项目里
+    /// 关掉工具后，设置页的聚合面板看不到它，会以为改动没生效。
+    #[tokio::test]
+    async fn 聚合视图含仅有会话的工作区() {
+        let (state, dir) = crate::test_support::state("policy-agg");
+        let project = dir.join("only-session");
+        std::fs::create_dir_all(&project).unwrap();
+        let cwd = project.to_str().unwrap().to_string();
+        state.db.create_session(&cwd).unwrap();
+
+        let res = list_tool_workspaces(State(state)).await;
+        let body = crate::test_support::json_body(res).await;
+        let rows = body["workspaces"].as_array().unwrap();
+        let row = rows
+            .iter()
+            .find(|r| {
+                crate::paths::normalize_workspace_path(r["cwd"].as_str().unwrap())
+                    == crate::paths::normalize_workspace_path(&cwd)
+            })
+            .expect("仅有会话的工作区也要出现在聚合视图里");
+        assert_eq!(row["enabled"].as_array().unwrap().len(), 3);
+        assert_eq!(row["has_config"], false);
+        assert!(row["disabled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "run_command"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 设置页要能显示每个工具的中文名与说明，且清单覆盖全部受管辖工具（漏一个就会在
+    /// 面板上「看不见但已被默认关掉」——那是最难报告的 bug）。
+    #[tokio::test]
+    async fn 视图带全部受管辖工具的目录() {
+        let (state, dir) = crate::test_support::state("policy-catalog");
+        let res = get_tool_policy(
+            State(state),
+            AxumQuery(PolicyQuery {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+            }),
+        )
+        .await;
+        let body = crate::test_support::json_body(res).await;
+        let names: Vec<&str> = body["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        for name in tool_policy::gated_names() {
+            assert!(names.contains(&name.as_str()), "目录缺少 {name}");
+        }
+        assert_eq!(names.len(), tool_policy::gated_names().len());
+        assert_eq!(body["protocol_always_on"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

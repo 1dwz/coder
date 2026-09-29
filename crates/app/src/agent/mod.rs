@@ -431,10 +431,16 @@ async fn finalize_run(
 ///
 /// `mode` 决定最终集合：只读模式下写类工具被整体剔除（见 [`tool_catalog::apply_run_mode`]），
 /// 与系统提示词里「本次任务是只读模式」那段同一判据。
+///
+/// `policy` 决定最终集合的另一半：本工作区 `.coder/tools.json` 白名单之外的内置工具
+/// 同样不下发（见 [`tool_catalog::apply_tool_policy`]）。**由调用方解析一次后传入**，
+/// 而不是在这里现读文件——下发侧与执行侧必须用同一份策略，否则用户在任务跑到一半时
+/// 改文件会出现「本轮还在用旧集合、下一轮突然被拒」的分裂。
 pub(crate) async fn build_tool_defs(
     state: &AppState,
     allow_subagents: bool,
     mode: crate::run_mode::RunMode,
+    policy: &crate::tool_policy::ToolPolicy,
 ) -> (Vec<common::ToolDef>, Vec<String>) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skill_names: Vec<String> = crate::skills::list(&skills_dir)
@@ -453,6 +459,7 @@ pub(crate) async fn build_tool_defs(
         crate::subagent::has_runner(),
     );
     crate::tool_catalog::apply_run_mode(&mut defs, mode);
+    crate::tool_catalog::apply_tool_policy(&mut defs, policy);
     (defs, skill_names)
 }
 
@@ -463,8 +470,9 @@ async fn collect_available_tool_names(
     state: &AppState,
     allow_subagents: bool,
     mode: crate::run_mode::RunMode,
+    policy: &crate::tool_policy::ToolPolicy,
 ) -> Vec<String> {
-    let (defs, _skills) = build_tool_defs(state, allow_subagents, mode).await;
+    let (defs, _skills) = build_tool_defs(state, allow_subagents, mode, policy).await;
     let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
     names.sort();
@@ -638,6 +646,10 @@ async fn run_exec(
         }
     };
     let cwd = session.cwd.clone();
+    // 项目级工具白名单（`<工作区根>/.coder/tools.json`）**本轮只解析一次**：
+    // 下发集合、执行期拒绝、系统提示词三段说明共用同一份，任务跑到一半改文件不会让
+    // 本轮出现「工具还在下发、下一句就被拒」的分裂。
+    let tool_policy = crate::tool_policy::resolve(&cwd);
 
     // **中断缺口落盘（入口处，先于任何 early-return）**：工具循环里 assistant(tool_calls)
     // 先入库、tool 结果后入库，进程在两者之间被杀（本项目自迭代构建时看门狗重启正是这种
@@ -665,7 +677,7 @@ async fn run_exec(
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
-        let tools = collect_available_tool_names(state, allow_subagents, mode).await;
+        let tools = collect_available_tool_names(state, allow_subagents, mode, &tool_policy).await;
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
             if tools.is_empty() {
@@ -684,7 +696,7 @@ async fn run_exec(
     // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
     cfg.session_id = session_id.to_string();
 
-    let (defs, skill_names) = build_tool_defs(state, allow_subagents, mode).await;
+    let (defs, skill_names) = build_tool_defs(state, allow_subagents, mode, &tool_policy).await;
     // 工具集合稳定时复用同一份 schema；MCP/插件连接或 manifest 变化时自动生成新快照。
     // Arc 在本 run 内保持不变，避免管理 API 中途变更工具导致同一请求序列不一致。
     let schemas = state.tool_schema_cache.get_or_build(
@@ -874,6 +886,7 @@ async fn run_exec(
                     calls,
                     cfg.vision,
                     mode,
+                    &tool_policy,
                     &mut messages,
                     &mut msg_ids,
                 )
@@ -1034,6 +1047,7 @@ async fn execute_tool_round(
     calls: &[crate::llm::ToolCall],
     vision: bool,
     mode: crate::run_mode::RunMode,
+    tool_policy: &crate::tool_policy::ToolPolicy,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
@@ -1235,6 +1249,19 @@ async fn execute_tool_round(
                      请改用读类工具完成查证；需要落地改动，由用户以默认模式重新提交该任务"
                 ),
             }));
+            continue;
+        }
+        // 项目级工具白名单的**第二道保险**（判据与下发侧 `apply_tool_policy` 同源）。
+        // 未启用的内置工具本就不在下发的 `tools` 里，但模型可能幻觉出同名调用或其变形名
+        // （`run-command`、`Run_Command`、`run_command_tool`）——这里必须按**解析后的规范名**
+        // 显式拒绝，否则会落到下面的正常分发路径去执行命令。
+        if let Some(reason) = tool_policy.deny_reason(&canonical) {
+            tracing::info!(
+                run = %sink.run_id(),
+                tool = %tool_name,
+                "本工作区未启用该工具，拒绝执行"
+            );
+            results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
             continue;
         }
         // 写类工具动手**之前**先镜像原文件——这是「撤销本次任务的改动」唯一的取证时机。
@@ -2426,6 +2453,14 @@ pub async fn build_system_prompt(
     // 放在工具段之后：模型先看到自己有什么工具，再看到「本次任务不许用其中哪些」。
     if let Some(notice) = mode.notice() {
         builder.push_context_section_priority("运行模式", notice, Priority::High);
+    }
+
+    // 项目工具白名单段（**仅有裁剪时**）：判据与下发侧 `apply_tool_policy` 同源。
+    // 模型若不知道边界是「本工作区关掉的」而不是「宿主没有这个能力」，会去编造替代方案
+    // 或反复试探同名变体。全量启用时一个字都不加。
+    // 这里按 cwd 现读，与 `run_exec` 的解析结果同值（同一份小文件、同一轮内不会变）。
+    if let Some(notice) = crate::tool_policy::resolve(cwd).notice() {
+        builder.push_context_section_priority("工具白名单", &notice, Priority::High);
     }
 
     (builder.build_system(), builder.build_context())

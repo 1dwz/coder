@@ -19,6 +19,12 @@ use crate::state::SharedState;
 mod mcp_plugins;
 mod runs;
 mod tasks;
+/// 项目级工具开关端点（单项目读写 + 全局聚合），从本文件抽出：
+/// 这组端点是**配置管理面**，与对话/任务主链路无关（同 [`mcp_plugins`] 的划分理由）。
+///
+/// 文件名不叫 `tool_policy`：那样会让本文件里裸写的 `tool_policy::` 指向路由子模块，
+/// 而不是领域模型 `crate::tool_policy` —— 同名遮蔽是后续改错的温床。
+mod tool_switch;
 
 /// 终态事件 JSON 的唯一构造实现位于 [`runs`]（DB 终态摘要需与其同构，故对外重导出）。
 pub(crate) use runs::terminal_payload_json;
@@ -72,6 +78,15 @@ pub fn router() -> Router<SharedState> {
         .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
+        // 项目级工具开关：单项目读写 + 全局聚合视图（见 [`tool_switch`]）
+        .route(
+            "/api/tools/policy",
+            get(tool_switch::get_tool_policy).put(tool_switch::put_tool_policy),
+        )
+        .route(
+            "/api/tools/workspaces",
+            get(tool_switch::list_tool_workspaces),
+        )
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
         .route(
@@ -883,7 +898,17 @@ async fn list_agents(
 /// 内置工具经 [`crate::tools::BuiltinTools::status`] 给出；条件性内置工具
 /// （use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）不在 `status()` 里，
 /// 单独补上——否则弹窗会出现「能调用但列表里找不到」的空白。
-async fn list_tools(State(state): State<SharedState>) -> Response {
+///
+/// 带 `?cwd=<工作区根>` 时逐工具标注 `enabled`（该项目 `.coder/tools.json` 白名单是否放行）
+/// 与 `gated`（该工具是否受开关管辖）。**判据与真实下发同源**（`ToolPolicy::is_allowed`）：
+/// 弹窗里标着「可用」却调不动、或反过来，都会让人以为开关没生效。不带 cwd 时不标注
+/// （旧调用方仍可正常用）。
+async fn list_tools(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<tool_switch::PolicyQuery>,
+) -> Response {
+    let cwd = q.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    let policy = cwd.map(crate::tool_policy::resolve);
     let (mcp, plugin_tools) = tokio::join!(state.mcp.tool_defs(), state.plugins.tool_defs());
     let mut builtin = state.tools.status();
     for d in [
@@ -901,6 +926,25 @@ async fn list_tools(State(state): State<SharedState>) -> Response {
         }
         builtin.push(serde_json::json!({ "name": d.name, "description": d.description }));
     }
+    if let Some(policy) = &policy {
+        let gated = crate::tool_policy::gated_names();
+        for v in builtin.iter_mut() {
+            // 先取出名字的所有权：`v.get(..)` 的不可变借用与下面的 `as_object_mut()` 互斥
+            let Some(name) = v.get("name").and_then(|n| n.as_str()).map(str::to_string) else {
+                continue;
+            };
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "enabled".into(),
+                    serde_json::json!(policy.is_allowed(&name)),
+                );
+                obj.insert(
+                    "gated".into(),
+                    serde_json::json!(gated.iter().any(|g| g == &name)),
+                );
+            }
+        }
+    }
     let mcp: Vec<serde_json::Value> = mcp
         .into_iter()
         .map(|t| serde_json::json!({ "name": t.name, "description": t.description, "mcp": true }))
@@ -916,6 +960,12 @@ async fn list_tools(State(state): State<SharedState>) -> Response {
         "tools": builtin,
         "mcp_tools": mcp,
         "plugin_tools": plugin_tools,
+        // 标注来源：project = 该工作区的 tools.json；default = 内置最小默认；
+        // null = 本次请求没带 cwd，未做标注（前端不得把「没有该字段」当成「全部可用」）
+        "policy_source": policy.as_ref().map(|p| match p.source() {
+            crate::tool_policy::Source::Project(_) => "project",
+            crate::tool_policy::Source::Default => "default",
+        }),
     }))
     .into_response()
 }
