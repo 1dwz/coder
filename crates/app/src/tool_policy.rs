@@ -230,8 +230,8 @@ pub fn config_path(cwd: &str) -> PathBuf {
 /// 配置文件损坏时静默放开命令执行，比少给几个工具危险得多。
 pub fn resolve(cwd: &str) -> ToolPolicy {
     let path = config_path(cwd);
-    let raw = match std::fs::read_to_string(&path) {
-        Ok(raw) => raw,
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(path = %path.display(), "读取项目工具配置失败，按最小默认处理: {e:#}");
@@ -239,6 +239,10 @@ pub fn resolve(cwd: &str) -> ToolPolicy {
             return ToolPolicy::default_minimal();
         }
     };
+    // 与 mcp.json / plugins.json 同一解码入口：记事本存出的 UTF-8 BOM / UTF-16 文件
+    // 用 `read_to_string` 会当成解析失败，症状是「明明写了 run_command 却用不了」
+    // （数据目录的 mcp.json 就因 BOM 整份被静默丢弃过，见 hard_facts 的编码条目）。
+    let raw = crate::tools::encoding::decode_file_bytes(&bytes).text;
     let parsed: ConfigFile = match serde_json::from_str(&raw) {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -503,6 +507,41 @@ mod tests {
             vec!["list_dir", "read_file", "write_file"]
         );
         assert!(!policy.is_allowed("run_command"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 手改配置是最常见的写入口，记事本默认可能加 BOM、甚至存成 UTF-16。
+    /// 这类文件必须照常生效——否则症状是「写了 run_command 却用不了」，
+    /// 而数据目录的 `mcp.json` 正因为同样的问题被整份静默丢弃过。
+    #[test]
+    fn 带bom与utf16的配置照常解析() {
+        let dir = temp_dir("bom");
+        std::fs::create_dir_all(dir.join(".coder")).unwrap();
+        let file = dir.join(".coder").join(CONFIG_FILE);
+        let json = r#"{"tools":["read_file","run_command"]}"#;
+
+        let mut utf8bom = vec![0xEF, 0xBB, 0xBF];
+        utf8bom.extend(json.as_bytes());
+        std::fs::write(&file, &utf8bom).unwrap();
+        let policy = resolve(dir.to_str().unwrap());
+        assert_eq!(
+            policy.enabled(),
+            vec!["read_file", "run_command"],
+            "UTF-8 BOM 不得让配置退回最小默认"
+        );
+
+        let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+        for unit in json.encode_utf16() {
+            utf16.extend(unit.to_le_bytes());
+        }
+        std::fs::write(&file, &utf16).unwrap();
+        let policy = resolve(dir.to_str().unwrap());
+        assert_eq!(
+            policy.enabled(),
+            vec!["read_file", "run_command"],
+            "UTF-16LE 不得让配置退回最小默认"
+        );
+        assert!(policy.config_path().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
