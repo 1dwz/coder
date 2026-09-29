@@ -158,8 +158,11 @@ export default function App() {
   // 网页内置文件夹选择器
   const [dirPicker, setDirPicker] = useState(null)        // { path, dirs, files, parent, is_root, base, drives, bookmarks, loading, error }
   const [expandedModels, setExpandedModels] = useState({})  // 设置页：各模型卡展开状态（默认仅当前模型展开）
-  const [wsRules, setWsRules] = useState([])                // 工具弹窗：当前工作区规则列表
-  const [wsAgents, setWsAgents] = useState([])              // 工具弹窗：当前工作区可用子代理类型
+  // null = 没读到（未打开会话 / 请求失败），[] = 读成功但该工作区确实没有。
+  // 必须区分：把失败渲染成空列表等于告诉用户「你没有规则文件」——
+  // 之前 /api/rules 恒 400 时正是这样把缺陷藏了好一阵（见 routes/files.rs::RulesQuery）。
+  const [wsRules, setWsRules] = useState(null)              // 工具弹窗：当前工作区规则列表
+  const [wsAgents, setWsAgents] = useState(null)            // 工具弹窗：当前工作区可用子代理类型
   const [error, setError] = useState('')
   // 局域网鉴权门：任何 API 返回 401 就置位（判定在 api.js，事件名 AUTH_REQUIRED_EVENT）。
   // 之所以不在各调用点分别处理：首屏是并行拉 会话/设置/工具 三批，逐处分支必漏，
@@ -2237,14 +2240,14 @@ export default function App() {
     // 免得两轮轮询之间手改了 tools.json 的人看到过期标注（标注错项目比不标注更容易误导）。
     refreshTools()
     if (current?.cwd) {
-      getRules(current.cwd).then((r) => setWsRules(r.rules || [])).catch(() => setWsRules([]))
+      getRules(current.cwd).then((r) => setWsRules(r.rules || [])).catch(() => setWsRules(null))
     } else {
-      setWsRules([])
+      setWsRules(null)
     }
     if (current?.id) {
-      getAgents(current.id).then((r) => setWsAgents(r.agents || [])).catch(() => setWsAgents([]))
+      getAgents(current.id).then((r) => setWsAgents(r.agents || [])).catch(() => setWsAgents(null))
     } else {
-      setWsAgents([])
+      setWsAgents(null)
     }
   }
 

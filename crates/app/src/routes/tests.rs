@@ -1425,3 +1425,132 @@ async fn 未知接口路径返回404而不是页面() {
         );
     }
 }
+
+/// 回归护栏：`/api/rules` 与 `/api/agents` 接受 **任一** 工作目录来源（`cwd` 或 `session_id`）。
+///
+/// 缺陷形状：`RulesQuery` 两个字段都是必填 `String`，序列化层在进 handler 之前就把单源请求
+/// 判成 400。而前端恰恰是单源的（`getRules(cwd)` / `getAgents(sessionId)`），于是工具弹窗的
+/// 「项目规则 / 子代理类型」两栏**恒为空**，`.catch()` 又把错误吞掉——用户只看到 0 条、
+/// 没有任何报错（线上 7610 实测如此）。`resolve_query_cwd` 的双源分支与「会话不存在 404」
+/// 也因此全是死码。
+///
+/// 必须走真实 HTTP 抽取器：早先版本直接在 Rust 里构造 `RulesQuery` 字面量，绕过了 serde，
+/// 摘掉 `#[serde(default)]` 后测试照样绿——那是假测试。
+#[tokio::test]
+async fn 规则与子代理端点接受单源查询参数() {
+    use axum::body::to_bytes;
+    use tower::ServiceExt;
+    let (state, dir) = crate::test_support::state("rules-agents-single-source");
+    let project = dir.join("proj");
+    std::fs::create_dir_all(project.join(".coder/rules")).unwrap();
+    std::fs::create_dir_all(project.join(".coder/agents")).unwrap();
+    std::fs::write(
+        project.join("AGENTS.md"),
+        "# 工作区约定
+只读优先
+",
+    )
+    .unwrap();
+    std::fs::write(project.join(".coder/rules/x.md"), "规则正文").unwrap();
+    std::fs::write(
+        project.join(".coder/agents/reviewer.md"),
+        "---
+name: reviewer
+description: 只读评审
+---
+
+正文
+",
+    )
+    .unwrap();
+    let cwd = project.to_string_lossy().into_owned();
+    let session = state.db.create_session(&cwd).unwrap();
+    let app = super::router().with_state(state.clone());
+    let qs = urlencoding(&cwd);
+
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                panic!(
+                    "响应体不是 JSON: {e}（{}）",
+                    String::from_utf8_lossy(&bytes)
+                )
+            });
+            (status, json)
+        }
+    };
+    let names = |v: &serde_json::Value, key: &str| -> Vec<String> {
+        v[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // ① 只带 cwd（前端 getRules 的真实形态）
+    let (status, v) = get(format!("/api/rules?cwd={qs}")).await;
+    assert_eq!(status, StatusCode::OK, "只带 cwd 不得再被判 400");
+    assert_eq!(v["cwd"], cwd.as_str());
+    assert!(
+        names(&v, "rules").contains(&"AGENTS.md".to_string()),
+        "AGENTS.md 必须在规则清单里: {v}"
+    );
+
+    // ② 只带 session_id（前端 getAgents 的真实形态）
+    let (status, v) = get(format!("/api/agents?session_id={}", session.id)).await;
+    assert_eq!(status, StatusCode::OK, "只带 session_id 不得再被判 400");
+    assert!(
+        names(&v, "agents").contains(&"reviewer".to_string()),
+        "项目级子代理必须按会话 cwd 列出: {v}"
+    );
+
+    // ③ 两个都带：cwd 优先（与 resolve_query_cwd 的文档口径一致）
+    let other = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let (_status, v) = get(format!(
+        "/api/rules?cwd={}&session_id={}",
+        qs,
+        urlencoding(&other.id)
+    ))
+    .await;
+    assert_eq!(v["cwd"], cwd.as_str(), "显式 cwd 必须压过 session_id");
+
+    // ④ 两者皆空 → 400（这条判据此前不可能被执行到）
+    let (status, _) = get("/api/rules".to_string()).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "两个来源都不给时必须报错，而不是悄悄用进程 cwd"
+    );
+
+    // ⑤ 会话不存在 → 404，而不是 400/500（前端要能区分「会话没了」）
+    let (status, _) = get("/api/agents?session_id=no-such-session".to_string()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 查询参数值转义（测试里手搓，避免为一个断言引入 crate）。
+fn urlencoding(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

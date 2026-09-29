@@ -206,7 +206,7 @@ export function ToolsModalBody({ tools, skills, wsAgents, wsRules, current, poli
         ))}
       </CollapsibleSection>
 
-      <CollapsibleSection title="子代理类型" count={wsAgents.length}>
+      <CollapsibleSection title="子代理类型" count={(wsAgents || []).length}>
         <p className="hint" style={{ marginTop: 0 }}>
           主 agent 用 <code>spawn_subagent</code> 派发子任务时的可选类型：内置 <code>general</code>
           （通用）与 <code>research</code>（研究分析），或工作区 <code>.coder/agents/*.md</code> / 全局
@@ -214,7 +214,8 @@ export function ToolsModalBody({ tools, skills, wsAgents, wsRules, current, poli
           <code>name</code>/<code>description</code>/<code>when_to_use</code>/<code>tools</code>，正文即子代理系统指令。
         </p>
         {!current && <p className="hint">打开一个任务会话后可查看该工作区的子代理类型。</p>}
-        {wsAgents.map((a) => (
+        {current && !wsAgents && <p className="hint">子代理清单读取失败（见浏览器控制台），并非「该工作区没有」。</p>}
+        {(wsAgents || []).map((a) => (
           <div key={a.name} className="tool-card">
             <div className="tool-head">
               <span className="dot ok" />
@@ -230,13 +231,14 @@ export function ToolsModalBody({ tools, skills, wsAgents, wsRules, current, poli
         ))}
       </CollapsibleSection>
 
-      <CollapsibleSection title="项目规则（当前工作区）" count={wsRules.length}>
+      <CollapsibleSection title="项目规则（当前工作区）" count={(wsRules || []).length}>
         <p className="hint" style={{ marginTop: 0 }}>
           工作区根目录 <code>AGENTS.md</code> 与 <code>.coder/rules/*.md</code> 自动载入并注入系统提示词（含无人值守与子代理）。
         </p>
         {!current && <p className="hint">打开一个任务会话后可查看该工作区的规则。</p>}
-        {current && wsRules.length === 0 && <p className="hint">当前工作区暂无规则文件。</p>}
-        {wsRules.map((r) => (
+        {current && !wsRules && <p className="hint">规则读取失败（见浏览器控制台），并非「该工作区没有」。</p>}
+        {current && Array.isArray(wsRules) && wsRules.length === 0 && <p className="hint">当前工作区暂无规则文件。</p>}
+        {(wsRules || []).map((r) => (
           <div key={r.name} className="tool-card">
             <div className="tool-head">
               <span className="dot ok" /><b>{r.name}</b>

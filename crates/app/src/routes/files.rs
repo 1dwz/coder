@@ -60,11 +60,23 @@ pub(super) async fn list_files(
     Json(files).into_response()
 }
 
+/// `GET /api/rules` 与 `GET /api/agents` 的查询参数（两个端点共用同一判据）。
+///
+/// **两个字段都必须可缺省**：真正的取舍在 [`crate::routes::resolve_query_cwd`]
+/// （`cwd` 优先 → 否则用 `session_id` 反查 → 两者都空即 400）。此前这里是必填的
+/// `String`，序列化层直接挡掉任何只带其中一个的请求 —— 于是：
+/// - 前端 `getRules(cwd)`（只带 cwd）与 `getAgents(sessionId)`（只带 session_id）**恒返回 400**，
+///   工具弹窗的「项目规则 / 子代理类型」两栏因此常年显示空，且 `.catch()` 把错误吞掉了；
+/// - `resolve_query_cwd` 的双源分支与「会话不存在 404」全是死码。
+///
+/// 所以缺省值不是宽容，而是让那条已写好的逻辑真正可达。
 #[derive(Deserialize)]
 pub(crate) struct RulesQuery {
-    /// 直接指定工作目录（优先）
+    /// 直接指定工作目录（优先）；缺省 = 空串，交由 `session_id` 反查
+    #[serde(default)]
     pub(crate) cwd: String,
-    /// 或通过会话反查工作目录
+    /// 或通过会话反查工作目录；缺省 = 空串
+    #[serde(default)]
     pub(crate) session_id: String,
 }
 
