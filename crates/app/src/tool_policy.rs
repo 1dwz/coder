@@ -182,30 +182,22 @@ impl ToolPolicy {
     ///
     /// 文案要给模型「下一步怎么办」：列出当前可用的内置工具，否则它只看到一句「未启用」，
     /// 会在同一轮里继续换着花样试。
+    ///
+    /// 只会对**受管辖的内置工具**产生：外部工具与协议工具在 [`Self::is_allowed`] 里恒放行，
+    /// 所以这里不需要（也不该有）「外部工具」分支——写了就是永远走不到的死码。
     pub fn deny_reason(&self, name: &str) -> Option<String> {
         if self.is_allowed(name) {
             return None;
         }
+        let enabled = if self.enabled.is_empty() {
+            "（无）".to_string()
+        } else {
+            self.enabled.iter().cloned().collect::<Vec<_>>().join(", ")
+        };
         Some(format!(
-            "工具 {name} 在本工作区未启用（白名单见 `.coder/{CONFIG_FILE}`）。当前启用的内置工具：{}。{}。\
+            "工具 {name} 在本工作区未启用（白名单见 `.coder/{CONFIG_FILE}`）。当前启用的内置工具：{enabled}。\
              请改用已启用的工具完成工作；确实需要更多能力时，如实告知用户由其在设置页的「工具」分区开启，\
-             或让用户直接执行该操作。",
-            if self.enabled.is_empty() {
-                "（无）".to_string()
-            } else {
-                self.enabled
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
-            if Self::is_external(name) {
-                "外部 MCP / 插件工具不受该清单约束，其可用性由 mcp.json / plugins.json 决定"
-                    .to_string()
-            } else {
-                String::new()
-            }
-            .trim_end(),
+             或让用户直接执行该操作。"
         ))
     }
 
@@ -559,6 +551,25 @@ mod tests {
         assert!(deny.contains("run_command"));
         assert!(deny.contains("read_file"), "拒绝理由要列出可用工具");
         assert!(minimal.deny_reason("read_file").is_none());
+        // 文案要能读：模型会把它当说明看，出现「。。」或空占位就说明拼接写错了
+        for bad in ["。。", "）。。", "：。"] {
+            assert!(!deny.contains(bad), "拒绝文案含拼接残留 {bad:?}: {deny}");
+        }
+        let empty = ToolPolicy {
+            enabled: BTreeSet::new(),
+            source: Source::Default,
+        };
+        let deny_empty = empty.deny_reason("read_file").unwrap();
+        assert!(
+            deny_empty.contains("（无）"),
+            "无可用工具时要如实说明: {deny_empty}"
+        );
+        for bad in ["。。", "：。"] {
+            assert!(
+                !deny_empty.contains(bad),
+                "拒绝文案含拼接残留 {bad:?}: {deny_empty}"
+            );
+        }
     }
 
     /// 反向护栏：`unrestricted()` 必须真的放开每一个受管辖工具，否则「全开」是个假状态，
