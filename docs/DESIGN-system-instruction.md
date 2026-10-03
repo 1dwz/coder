@@ -2,7 +2,10 @@
 
 ## 目标
 
-系统提示词固定部分保持极简：内置 XML 只承载一个 `<role>`，动态信息由运行时按工作区组装。解析器和旧 section 接口暂时保留，便于兼容既有测试与扩展，但内置 XML 不再启用 section。
+系统提示词固定部分保持三分层：内置 XML 只承载一个 `<role>`（身份/人格/方法论，**可被外部文件整段替换**），
+行为指令固化在 `core_directives.rs`、客观事实固化在 `hard_facts.rs`（两者**不可被替换**），动态信息由运行时按工作区组装。
+XML 顶层元素只认 `<role>`；历史上支持过的 `<section id="…">` 已移除且**被解析器拒绝**（测试 `section已废弃且报错` 守着）。
+渲染输出用的 `Section` 结构（`with_section`）与 XML 的 `<section>` 不是一回事，仍保留。
 
 ## 固定提示词
 
@@ -10,8 +13,12 @@
 
 - 根元素保持 `<system-instruction version="2">`。
 - 只使用非空 `<role>`。
-- role 承载身份、任务目标、执行纪律与输出导向；以 `#` 分节组织，无长度上限。
-- role 正文**不做内容校验**：它是身份陈述，仅要求非空（空白视为缺失即 `Err`）。编写红线（不可判定措辞/分号/上下文段字样等）只约束行为规范条款，不适用于 role。
+- role 承载身份、人格、工作风格与方法论；以 `#` 分节组织，无长度上限。
+- **行为指令不得写进 role**：它可被 `.coder/system.md` 整段替换，写进去等于「一次替换即永久丢失」。
+  必须无条件生效的内容放 `core_directives.rs`（行为内核）/ `hard_facts.rs`（客观事实）。
+- role 正文**不做内容校验**：它是身份陈述，仅要求非空（空白视为缺失即 `Err`）。
+- **改 role 必须重新构建**：XML 经 `include_str!` 编译期内嵌，改文件本身不生效。
+- 硬红线（有测试断言）：role 内不得出现反斜杠 `\` 与时间词。
 - 不得在 role 内书写形如 `<system-reminder>` 的字面标签：解析器会把它当元素并报「嵌套过深」。需要引用此类标签时改用不带尖括号的写法。
 - `.coder/system.md` 或全局 `system.md` 仍可替换 role。
 - `.coder/system_append.md` 或全局追加文件仍紧跟 role 注入。
@@ -24,14 +31,17 @@
 
 ## SystemPromptBuilder
 
-`system_prompt.rs` 只将以下内容放入 system：
+`system_prompt.rs::build_system` 按固定顺序放入 system：
 
-1. `## 身份与目标`
-2. 可选的自定义追加段
-3. `## 运行环境`
-4. 显式调用方追加的 system section
+1. `## 身份与目标`（外部身份覆盖 > XML `<role>` 默认）
+2. `## 核心指令`（`core_directives.rs`，代码固化，不依赖 `<role>`）
+3. `## 自定义指令`（可选，`.coder/system_append.md`）
+4. `## 运行环境`（cwd / OS）
+5. `## 工程事实`（`hard_facts.rs`，代码固化，不依赖 `<role>`）
+6. 显式调用方追加的 system 段（`with_section`）
 
-内置 XML section 不再渲染。`with_instruction`、`SystemInstruction`、XML parser 和 `SECTION_ORDER` 保留为兼容接口。
+顺序由编号注释与测试双重固化（`核心指令段位置` 断言 身份<核心<运行环境；`工程事实段位于运行环境之后`），
+调整即破坏 KV cache 前缀复用。`with_identity` / `with_instruction` / `SystemInstruction` / XML parser 保留为兼容接口。
 
 ## 动态上下文
 

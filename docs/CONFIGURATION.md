@@ -90,9 +90,15 @@ system 段固定顺序：
 | 段 | 内容 | 来源 |
 | --- | --- | --- |
 | `## 身份与目标` | 你是谁、目标 | XML `<role>`（或被 `.coder/system.md` 覆盖） |
+| `## 核心指令` | 行为内核：必须做什么、禁止什么 | `crates/app/src/core_directives.rs`（**代码固化，不可被外部文件覆盖**） |
 | `## 自定义指令` | 项目/全局追加指令（可选） | `.coder/system_append.md` |
 | `## 运行环境` | 工作目录 / 操作系统 | 内置（动态但每会话稳定） |
+| `## 工程事实` | 路径、上限、生效方式 | `crates/app/src/hard_facts.rs`（**代码固化，不可被外部文件覆盖**） |
 | 额外 system 段 | 显式调用方追加内容 | `with_section` |
+
+段序由 `system_prompt.rs::build_system` 的编号注释固化，并有测试守着，调整即破坏 KV cache 前缀复用。
+三层职责互斥：身份/人格/方法论在 `<role>`（可替换），行为指令在 `core_directives.rs`，客观事实在 `hard_facts.rs`；
+同一句话只能属于一层，不得重复书写。
 
 可编程覆盖（供以 coder 作内嵌助手的场景）：`with_identity`（身份正文）、
 `with_section`（追加系统段）、`with_context_section`（追加上下文段）、
@@ -102,11 +108,19 @@ system 段固定顺序：
 
 system 段的固定文案统一收敛到**一个内置 XML**，编译期 `include_str!` 进 exe，是系统指令的**唯一来源**：
 
-- 文件：`crates/app/resources/system-instruction.xml`（改文案只改此文件，无需动 Rust 代码）。
-- 结构：只保留 `<role>`，以 `#` 分节承载身份、任务目标、执行纪律与输出导向；无长度上限。
+- 文件：`crates/app/resources/system-instruction.xml`（改文案无需动 Rust 代码，但**必须重新构建才生效**——见下条）。
+- 结构：只保留 `<role>`，以 `#` 分节承载身份、人格、工作风格与方法论；无长度上限。行为指令（维护规则/记忆、
+  工具调用纪律、交付纪律）不在 XML 内，见 `crates/app/src/core_directives.rs`（「核心指令」段）；客观事实见
+  `crates/app/src/hard_facts.rs`（「工程事实」段）。后两层由代码固化，**不被 `.coder/system.md` 覆盖**。
+- **生效方式（反直觉，最容易踩）**：XML 经 `include_str!`（`system_instruction.rs::BUILTIN_XML`）**编译期内嵌**
+  进 exe，**改文件本身不生效**，必须 `pwsh ./build.ps1 -SkipFrontend` 重建并等看门狗重启。
+  判据：`[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes('dist/coder/coder.exe')).Contains('<本次写入的字面量>')`
+  必须为 `True`。
 - role 正文**不做内容校验**（仅要求非空），编写红线只约束行为规范条款。
 - role 内不得书写形如 `<system-reminder>` 的字面标签——解析器会当作子元素并报「嵌套过深」。
-- 解析：`crates/app/src/system_instruction.rs` 继续提供手写 XML 解析器和旧 section 接口，保证兼容；内置 XML 不再启用 section。
+- 解析：`crates/app/src/system_instruction.rs` 提供手写 XML 解析器；顶层元素只认 `<role>`，历史上支持过的
+  `<section id="…">` 分段**已移除且被解析器拒绝**（报「未知顶层元素」，测试 `section已废弃且报错` 守着）。
+  注意区分：渲染输出用的 `Section` 结构（`with_section` / `push_section`）是另一回事，仍然保留。
 - **无运行时外部覆盖**：不再读取项目级/全局 `system-instruction.xml`。
 
 **身份与追加段**（保留/新增的少量外部入口）：
