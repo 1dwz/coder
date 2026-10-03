@@ -78,14 +78,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/tools", get(list_tools))
-        // 项目级工具开关：单项目读写 + 全局聚合视图（见 [`tool_switch`]）
+        // 项目级工具开关：**单项目**读写（目标工作区由前端按当前会话给出，见 [`tool_switch`]）
         .route(
             "/api/tools/policy",
             get(tool_switch::get_tool_policy).put(tool_switch::put_tool_policy),
-        )
-        .route(
-            "/api/tools/workspaces",
-            get(tool_switch::list_tool_workspaces),
         )
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
@@ -160,7 +156,8 @@ async fn create_session(
         return bad_request(format!("工作目录不存在: {cwd}"));
     }
     match state.db.create_session(&cwd) {
-        Ok(s) => Json(s).into_response(),
+        // 目录刚在校验里确认过，因此这里是 `true`——用同一构造函数保证载荷同形。
+        Ok(s) => Json(session_dto(&s, true)).into_response(),
         Err(e) => server_err(e),
     }
 }
@@ -182,14 +179,19 @@ async fn list_sessions(
     };
     match state.db.list_sessions_with_runs(!q.include_subagents) {
         Ok(rows) => {
+            // 工作区目录存在性：按归一路径**去重后**各判一次。几十条会话通常只落在少数几个
+            // 工作区，逐个 stat 是白费；而同一工作区的多条会话必须给出**同一答案**。
+            let mut dirs = CwdDirs::default();
             let dtos: Vec<serde_json::Value> = rows
                 .into_iter()
                 .map(|(s, brief)| {
                     let model = session_models.get(&s.id);
                     let queued = queued_counts.get(&s.id).copied().unwrap_or(0);
+                    let exists = dirs.get(&s.cwd);
                     serde_json::json!({
                         "id": s.id,
                         "cwd": s.cwd,
+                        "cwd_exists": exists,
                         "title": s.title,
                         "created_at": s.created_at,
                         "updated_at": s.updated_at,
@@ -205,7 +207,7 @@ async fn list_sessions(
     }
 }
 
-/// 单个会话的读取 / **存在性探针**（`GET /api/sessions/:id`）。
+/// 单会话的读取 / **存在性探针**（`GET /api/sessions/:id`）。
 ///
 /// 存在的理由：前端轮询到「当前打开的会话不在列表里」时，需要区分三种情况
 /// ——「它在别处被删了」「它刚创建还没来得及进这一轮列表」「它在 500 行上限之外」。
@@ -213,14 +215,56 @@ async fn list_sessions(
 ///
 /// 状态码严格分流（同本模块其它会话端点）：不存在 **404**、DB 故障 **500**。
 /// 把 500 塌成 404 会让前端在「后端失联」时误判成「会话被删」，然后清掉用户正在看的视图。
+///
+/// 载荷与列表行**同形**（含 `cwd_exists`）：前端在这条路径上也会复用它来刷新当前会话，
+/// 两处字段不一致会让界面在刷新前后显示不同的只读状态。
 async fn get_session_dto(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.db.get_session(&id) {
-        Ok(Some(s)) => Json(s).into_response(),
+        Ok(Some(s)) => {
+            let exists = crate::workspaces::dir_exists(&s.cwd);
+            Json(session_dto(&s, exists)).into_response()
+        }
         Ok(None) => session_not_found(),
         Err(e) => server_err(e),
+    }
+}
+
+/// 会话 DTO：`Session` 的全部字段 + **工作区目录是否仍在**。
+///
+/// 为什么把「目录还在不在」放在会话 DTO 里：工作区目录被删除后该会话必然是只读的
+/// （判据见 [`crate::run_mode::RunMode::effective`]），而界面要在**不打开任务**的情况下
+/// 也能如实标注它（侧栏角标、聊天区常驻提示、设置页工具分区）。前端判断不了——
+/// 路径是**服务器**上的路径，浏览器无从 stat。
+pub(super) fn session_dto(s: &crate::db::Session, cwd_exists: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id": s.id,
+        "cwd": s.cwd,
+        "cwd_exists": cwd_exists,
+        "title": s.title,
+        "created_at": s.created_at,
+        "updated_at": s.updated_at,
+    })
+}
+
+/// 工作区目录存在性缓存（键为归一路径）。
+///
+/// 只用于「一次请求内不要重复 stat 同一个工作区」：不跨请求存活，因而没有失效问题，
+/// 也不会随运行时间增长（符合 7x24 的有界性要求——它不是注册表，随请求一起结束）。
+#[derive(Default)]
+struct CwdDirs {
+    seen: std::collections::HashMap<String, bool>,
+}
+
+impl CwdDirs {
+    fn get(&mut self, cwd: &str) -> bool {
+        let key = crate::paths::normalize_workspace_path(cwd);
+        *self
+            .seen
+            .entry(key)
+            .or_insert_with(|| crate::workspaces::dir_exists(cwd))
     }
 }
 

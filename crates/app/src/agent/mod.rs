@@ -646,6 +646,20 @@ async fn run_exec(
         }
     };
     let cwd = session.cwd.clone();
+    // 工作区目录不存在 ⇒ 本轮只读（判据唯一实现见 `RunMode::effective`）。
+    // 创建时（`RunManager::create_with_mode`）已判过一次，这里再判一次覆盖两类漏网：
+    // ① 任务**创建后被删**（排队中的任务、跑了一半的工作区）；② 本次改动之前落库、
+    // 又要被 `recover_runs` 续跑的旧 run。只判一处时，这些任务的相对路径基准已经失效，
+    // 却仍握着写类工具——`write_file` 的 `create_dir_all(parent)` 会把目录骨架静默重建出来。
+    let stored_mode = mode;
+    let mode = mode.effective(&cwd);
+    if mode != stored_mode {
+        tracing::warn!(
+            session = %session_id,
+            cwd = %cwd,
+            "工作区目录不存在，本轮强制只读（写类工具既不下发也不执行）"
+        );
+    }
     // 项目级工具白名单（`<工作区根>/.coder/tools.json`）**本轮只解析一次**：
     // 下发集合、执行期拒绝、系统提示词三段说明共用同一份，任务跑到一半改文件不会让
     // 本轮出现「工具还在下发、下一句就被拒」的分裂。
@@ -2453,6 +2467,25 @@ pub async fn build_system_prompt(
     // 放在工具段之后：模型先看到自己有什么工具，再看到「本次任务不许用其中哪些」。
     if let Some(notice) = mode.notice() {
         builder.push_context_section_priority("运行模式", notice, Priority::High);
+    }
+
+    // 工作区目录不存在段（**仅目录确实不在时**）：只读模式的说明只讲「不许写」，
+    // 不讲「为什么」——模型会把它当成用户设的偏好，于是换个工具继续试，或去猜
+    // 「是不是权限不够」。这里必须把物理事实说清：相对路径的基准没了。
+    if !crate::workspaces::dir_exists(cwd) {
+        let shown = cwd.trim().replace('\\', "/");
+        builder.push_context_section_priority(
+            "工作区",
+            &format!(
+                "本会话的工作目录 `{shown}` **不存在**（被删除、改名，或所在盘未挂载）。\
+                 它既是相对路径的基准，也是执行命令的起始目录，因此文件读写与命令执行都不会成功；\
+                 本次任务已被强制为只读模式。\n\
+                 不要试图创建这个目录、也不要改用其它绝对路径绕过——那样只是把内容写到无人预期的地方。\
+                 请直接告诉用户「工作区目录已不存在」，并说明需要在电脑上重新指定工作区\
+                 （新建任务时选择目录，或恢复该目录后重开会话）。"
+            ),
+            Priority::High,
+        );
     }
 
     // 项目工具白名单段（**仅有裁剪时**）：判据与下发侧 `apply_tool_policy` 同源。

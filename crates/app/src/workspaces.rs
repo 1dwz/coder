@@ -1,5 +1,6 @@
-//! 工作区别名（侧栏显示名）。与置顶（[`crate::pins`]）同属**工作区级**属性：按工作目录
-//! cwd 记录，不随某个会话的存亡变化。
+//! 工作区级属性：别名（侧栏显示名）与**目录可用性**。
+//!
+//! 别名与置顶（[`crate::pins`]）同属工作区级属性：按工作目录 cwd 记录，不随某个会话的存亡变化。
 //!
 //! 存储复用 settings 表：键 `workspace_aliases` 存 JSON 数组 `[{cwd, name}]`，
 //! 与书签（`ws_bookmarks`）、置顶（`workspace_pins`）同一套路，无需新增表/迁移。
@@ -11,6 +12,19 @@
 use crate::db::Db;
 
 const ALIASES_KEY: &str = "workspace_aliases";
+
+/// 工作区目录是否仍可用（存在且确实是目录）。
+///
+/// **唯一实现**，三个消费者必须同源：会话只读判定（[`crate::run_mode::RunMode::effective`]）、
+/// 界面角标（`routes::session_dto`）与工具开关端点（`routes::tool_switch::require_cwd`）。
+/// 它们各写一份 `is_dir()` 的后果是「面板说这个项目能用、任务却报只读」这类互相矛盾的界面——
+/// 而三种「不存在」（被删、改名、盘未挂载）在用户眼里本来就是同一件事。
+///
+/// 空 cwd 也算不可用：它连「相对路径的基准」都不是，任何基于它的判定都没有意义。
+pub fn dir_exists(cwd: &str) -> bool {
+    let trimmed = cwd.trim();
+    !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir()
+}
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Alias {

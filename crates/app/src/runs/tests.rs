@@ -571,3 +571,46 @@ fn queued_total_计数且缺表不报错() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 工作区目录被删除 ⇒ 创建任务时就把 `runs.mode` 落成 `plan`。
+///
+/// 为什么必须在**创建**这一刻判：此后没有任何一处会再回头看工作区还在不在——队列条目、
+/// 重启恢复的旧 run、子代理继承、界面标记读的都是 `runs.mode` 这一列。漏掉这一步的后果是
+/// 「目录已被删，任务仍握着 `write_file`」，而它会 `create_dir_all(parent)` 把目录骨架
+/// 静默重建出来。
+#[test]
+fn 工作区目录被删除时创建即只读() {
+    let dir = std::env::temp_dir().join(format!("coder-runs-wsgone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let project = dir.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let s = db.create_session(project.to_str().unwrap()).unwrap();
+    let rm = RunManager::new(db.clone());
+
+    // 目录仍在：默认模式不写 mode，显式 plan 原样保留
+    let run = rm.create_with_mode(&s.id, "hi", None, None).unwrap();
+    assert_eq!(run.mode, None, "工作区正常时不得凭空把默认模式改成只读");
+    db.finish_run(&run.id, "done", None).unwrap();
+    let run = rm
+        .create_with_mode(&s.id, "hi", Some("plan"), None)
+        .unwrap();
+    assert_eq!(run.mode.as_deref(), Some("plan"));
+    db.finish_run(&run.id, "done", None).unwrap();
+
+    // 目录被删：无论调用方要什么模式，落库的都是 plan
+    std::fs::remove_dir_all(&project).unwrap();
+    for requested in [None, Some("default"), Some("plan")] {
+        let run = rm.create_with_mode(&s.id, "hi", requested, None).unwrap();
+        assert_eq!(
+            run.mode.as_deref(),
+            Some("plan"),
+            "工作区目录不存在时必须落成只读（请求的模式: {requested:?}）"
+        );
+        // 落库的那一份也要是 plan：恢复与子代理读的是 DB，而不是这次调用的返回值
+        let stored = db.get_run(&run.id).unwrap().unwrap();
+        assert_eq!(stored.mode.as_deref(), Some("plan"));
+        db.finish_run(&run.id, "done", None).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

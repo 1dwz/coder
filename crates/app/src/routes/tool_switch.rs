@@ -1,13 +1,17 @@
-//! 工具开关端点：项目级读写 + 全局聚合调度。
+//! 工具开关端点：**单个项目**的读写。
 //!
-//! # 三端点的分工
+//! # 一个端点，一个职责
 //!
-//! - `GET/PUT /api/tools/policy`：**单个项目**的开关视图与写入。读写都落在
+//! - `GET/PUT /api/tools/policy`：该项目的开关视图与写入。读写都落在
 //!   `<工作区根>/.coder/tools.json`，`cwd` 必带——策略只有项目级一层，
 //!   不带 cwd 就没有「该改哪份文件」的答案。早期实现按进程 cwd 解析，
 //!   结果「项目级配置」实际是全机一份（2026-09 已修过一次，不得回退）。
-//! - `GET /api/tools/workspaces`：全局层的**唯一**职责——把所有已知工作区的配置汇成一张表，
-//!   供设置页挑选要编辑哪个项目。它不存策略、不做合并，只读+汇总。
+//!
+//! 曾经还有一个 `GET /api/tools/workspaces`「全局聚合视图 + 工作区选择器」：它把已知工作区
+//! 汇成一张表，让用户在设置页挑选要编辑哪个项目。**2026-10-04 已删除**，因为选择器让
+//! 「改哪个项目」变成一个可以忘记的状态——用户以为在改当前项目，实际写进了别人的
+//! `.coder/tools.json`；而开关回答的问题本来就是「我**现在这个**项目能不能跑命令」。
+//! 现在目标工作区由前端按当前会话的 cwd 给出，全局层不再参与任何决策。
 //!
 //! 全局（数据目录）下**没有** tools.json：若允许一份全局配置去覆盖/合并项目配置，
 //! 「改了 A 项目、B 项目跟着变」这类串联将无法排查（判据见 `crate::tool_policy` 模块文档）。
@@ -22,7 +26,7 @@ use serde::Deserialize;
 use crate::state::SharedState;
 use crate::tool_policy;
 
-use super::{bad_request, server_err};
+use super::bad_request;
 
 /// 校验并归一 `cwd`：空 / 目录不存在 → 返回错误文案（由调用方转成 400）。
 ///
@@ -36,8 +40,14 @@ fn require_cwd(raw: Option<String>) -> Result<String, String> {
     if cwd.is_empty() {
         return Err("cwd 不能为空：工具开关是项目级的，必须指明要读/写哪个工作区".to_string());
     }
-    if !std::path::Path::new(&cwd).is_dir() {
-        return Err(format!("工作目录不存在: {cwd}"));
+    // 判定与「该会话已按只读处理」同源（`workspaces::dir_exists`）：这里必须拒绝而不是
+    // 回落最小默认，因为开关要**写入**该目录下的 `.coder/tools.json`，
+    // 而对不存在的目录写只会在磁盘上凭空造出一个 `.coder/` 骨架。
+    if !crate::workspaces::dir_exists(&cwd) {
+        return Err(format!(
+            "工作区目录不存在: {cwd}。该会话已按只读处理（不能写文件、执行命令），\
+             工具开关也无法读写——它要写入的是该目录下的 .coder/tools.json"
+        ));
     }
     Ok(cwd)
 }
@@ -147,21 +157,6 @@ pub(super) async fn put_tool_policy(
     }
 }
 
-/// `GET /api/tools/workspaces` —— 全局聚合视图：所有已知工作区的开关概览。
-///
-/// 工作区来源是置顶 ∪ 别名 ∪ 历史会话 cwd（并集、按归一路径去重），
-/// 见 [`tool_policy::overview`]。本端点**不返回任何「全局策略」**：全局层不存策略。
-pub(super) async fn list_tool_workspaces(State(state): State<SharedState>) -> Response {
-    match tool_policy::overview(&state.db) {
-        Ok(workspaces) => Json(serde_json::json!({
-            "workspaces": workspaces,
-            "default_enabled": tool_policy::DEFAULT_ENABLED,
-        }))
-        .into_response(),
-        Err(e) => server_err(e),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,33 +247,55 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 聚合视图必须把「只有会话、没置顶也没别名」的工作区也带上——否则用户在这个项目里
-    /// 关掉工具后，设置页的聚合面板看不到它，会以为改动没生效。
+    /// 工作区目录被删除后，工具开关**既读不了也写不了**，且必须给出可操作的说明。
+    ///
+    /// 为什么必须拒绝而不是回落最小默认：开关要写入该目录下的 `.coder/tools.json`，
+    /// 对不存在的目录写只会在磁盘上凭空造出一个 `.coder/` 骨架（而该会话已被判为只读，
+    /// 用户什么都没同意就被建了目录）。文案要点出「该会话已按只读处理」——
+    /// 只说「目录不存在」会让人以为再选一个项目就好了。
     #[tokio::test]
-    async fn 聚合视图含仅有会话的工作区() {
-        let (state, dir) = crate::test_support::state("policy-agg");
-        let project = dir.join("only-session");
+    async fn 工作区目录被删除后开关不可读写() {
+        let (state, dir) = crate::test_support::state("policy-gone");
+        let project = dir.join("gone");
         std::fs::create_dir_all(&project).unwrap();
         let cwd = project.to_str().unwrap().to_string();
-        state.db.create_session(&cwd).unwrap();
+        // 先确认目录在时是好的
+        let res = get_tool_policy(
+            State(state.clone()),
+            AxumQuery(PolicyQuery {
+                cwd: Some(cwd.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
 
-        let res = list_tool_workspaces(State(state)).await;
+        std::fs::remove_dir_all(&project).unwrap();
+        let res = get_tool_policy(
+            State(state.clone()),
+            AxumQuery(PolicyQuery {
+                cwd: Some(cwd.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST);
         let body = crate::test_support::json_body(res).await;
-        let rows = body["workspaces"].as_array().unwrap();
-        let row = rows
-            .iter()
-            .find(|r| {
-                crate::paths::normalize_workspace_path(r["cwd"].as_str().unwrap())
-                    == crate::paths::normalize_workspace_path(&cwd)
-            })
-            .expect("仅有会话的工作区也要出现在聚合视图里");
-        assert_eq!(row["enabled"].as_array().unwrap().len(), 3);
-        assert_eq!(row["has_config"], false);
-        assert!(row["disabled"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "run_command"));
+        let msg = body["error"].as_str().unwrap();
+        assert!(msg.contains("工作区目录不存在"), "文案: {msg}");
+        assert!(msg.contains("只读"), "要说清该会话已按只读处理: {msg}");
+
+        let res = put_tool_policy(
+            State(state),
+            Json(PolicyPut {
+                cwd: cwd.clone(),
+                tools: vec!["read_file".into()],
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            !std::path::Path::new(&cwd).exists(),
+            "拒绝写入时不得把删掉的目录（或其 .coder/）重建出来"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

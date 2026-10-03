@@ -11,10 +11,13 @@
 //!    模型会改用 `run_background` + `wait_task` 跑同一条命令。白名单下模型找不到可执行
 //!    路径，会如实报告能力缺失。
 //!
-//! 2. **全局层不存策略**。全局（数据目录）只提供**聚合调度**：列出已知工作区、读它们
-//!    各自的配置、把改动写回对应项目文件（见 [`overview`] 与 `routes` 的 `/api/tools/*`）。
-//!    工具是否可用**只**由该工作区自己的 `.coder/tools.json` 决定——否则「在设置页改了
-//!    A 项目，B 项目跟着变」这类隐式串联无法排查。
+//! 2. **全局层不存策略、也不参与决策**。全局（数据目录）只提供数据目录与维护任务所需的
+//!    路径解析；工具是否可用**只**由该工作区自己的 `.coder/tools.json` 决定——否则
+//!    「在设置页改了 A 项目，B 项目跟着变」这类隐式串联无法排查。
+//!    曾经有一个「聚合视图 + 工作区选择器」（`tool_policy::overview` +
+//!    `GET /api/tools/workspaces`）让用户在设置页挑项目改，**2026-10-04 已删除**：
+//!    选择器让「改哪个项目」变成一个可以忘记的状态，用户以为在改当前项目、实际写进了别人的
+//!    配置文件（见 `routes::tool_switch` 模块文档）。
 //!
 //! 3. **不下发 ≠ 不能执行**。执行分发（`agent::execute_tool_round`）只看工具名能否被某个
 //!    分支匹配，完全不查询本轮下发了什么。因此下发侧（[`tool_catalog::apply_tool_policy`]）
@@ -281,6 +284,9 @@ pub fn resolve(cwd: &str) -> ToolPolicy {
 /// 只接受受管辖的内置工具名：写进一个不认识的名字在白名单语义下毫无作用，
 /// 却会让用户以为「我开启了它」。这里直接报错，让错误停在保存那一刻。
 /// 外部工具名同理拒绝（它们的开关不在这里）。
+///
+/// **调用方必须先确认目录存在**（`routes::tool_switch::require_cwd`）：对不存在的目录写
+/// 会凭空造出 `.coder/` 骨架——在「工作区已被删、该会话只读」的状态下那是最不该发生的事。
 pub fn save(cwd: &str, tools: &[String]) -> Result<PathBuf, String> {
     let path = config_path(cwd);
     let gated = gated_names();
@@ -320,74 +326,6 @@ pub fn save(cwd: &str, tools: &[String]) -> Result<PathBuf, String> {
         .map_err(|e| format!("写入 {} 失败: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("替换 {} 失败: {e}", path.display()))?;
     Ok(path)
-}
-
-/// 一个工作区的策略概览（全局聚合视图的一行）。
-#[derive(Debug, Clone, Serialize)]
-pub struct Overview {
-    pub cwd: String,
-    /// 侧栏显示名（别名，缺省为空串）。
-    pub name: String,
-    pub config_path: String,
-    /// 该项目是否有配置文件（false = 走最小默认）。
-    pub has_config: bool,
-    /// 当前启用的内置工具名。
-    pub enabled: Vec<String>,
-    /// 受管辖但未启用的内置工具名。
-    pub disabled: Vec<String>,
-}
-
-/// 聚合调度视图：把所有**已知工作区**的工具配置读成一张表。
-///
-/// 工作区来源取三者的并集（按 `paths::normalize_workspace_path` 去重，保留首次出现的原样路径）：
-/// 置顶（[`crate::pins`]）、工作区别名（[`crate::workspaces`]）、历史会话的 cwd。
-/// 三者口径必须一致，否则同一个项目在面板上会出现两行。
-///
-/// 本函数只做「读 + 汇总」，不写任何文件：全局层不持有策略。
-pub fn overview(db: &crate::db::Db) -> anyhow::Result<Vec<Overview>> {
-    let mut cwds: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut push = |cwd: &str| {
-        let key = crate::paths::normalize_workspace_path(cwd);
-        if !key.is_empty() && seen.insert(key) {
-            cwds.push(cwd.to_string());
-        }
-    };
-    for cwd in crate::pins::load(db) {
-        push(&cwd);
-    }
-    let aliases = crate::workspaces::load(db);
-    for alias in &aliases {
-        push(&alias.cwd);
-    }
-    for cwd in db.distinct_session_cwds()? {
-        push(&cwd);
-    }
-
-    let mut rows: Vec<Overview> = Vec::with_capacity(cwds.len());
-    for cwd in cwds {
-        let policy = resolve(&cwd);
-        let gated = gated_names();
-        rows.push(Overview {
-            enabled: policy.enabled(),
-            disabled: gated
-                .into_iter()
-                .filter(|n| !policy.enabled.contains(n))
-                .collect(),
-            config_path: config_path(&cwd).to_string_lossy().into_owned(),
-            has_config: policy.config_path().is_some(),
-            name: aliases
-                .iter()
-                .find(|a| {
-                    crate::paths::normalize_workspace_path(&a.cwd)
-                        == crate::paths::normalize_workspace_path(&cwd)
-                })
-                .map(|a| a.name.clone())
-                .unwrap_or_default(),
-            cwd,
-        });
-    }
-    Ok(rows)
 }
 
 #[cfg(test)]
@@ -675,55 +613,27 @@ mod tests {
         assert!(matches!(policy.source(), Source::Project(_)));
     }
 
+    /// 工作区**被删**时 `resolve` 仍必须收敛到最小默认，而不是报错或放开：
+    /// 只读判定（`run_mode::RunMode::effective`）与提示词构造都会在目录已消失的会话上
+    /// 调用它，这两条路径都不能因为「目录不在」而 panic 或放行全部工具。
     #[test]
-    fn 聚合视图覆盖三个来源且每项只出现一次() {
-        let dir = temp_dir("overview");
-        let db = crate::test_support::open_db(&dir);
-        let this = dir.to_str().unwrap();
-        let other = dir.join("other");
-        std::fs::create_dir_all(&other).unwrap();
-        let other = other.to_str().unwrap();
-
-        // 三个来源各塞一次：置顶 / 别名（写成带尾斜杠的同一项目，检验归一口径）/ 会话 cwd
-        crate::pins::save(&db, &[this.into()]).unwrap();
-        crate::workspaces::set_name(&db, &format!("{this}\\"), "本项目").unwrap();
-        db.create_session(other).unwrap();
-
-        // 每次重新取表再查：闭包若捕获第一批 `overview` 结果，写入配置后再查会读到旧快照
-        // （测试会「假绿」，因为它根本看不见刚写进去的那份文件）
-        let find = |rows: &[Overview], p: &str| {
-            rows.iter()
-                .find(|r| {
-                    crate::paths::normalize_workspace_path(&r.cwd)
-                        == crate::paths::normalize_workspace_path(p)
-                })
-                .cloned()
-        };
-        let rows = overview(&db).unwrap();
-        let row = find(&rows, this).expect("聚合视图应包含该项目");
-        // 视图里的清单按名字排序（BTreeSet），不受 DEFAULT_ENABLED 的声明顺序影响
-        assert_eq!(row.enabled, vec!["list_dir", "read_file", "write_file"]);
-        assert!(!row.has_config, "没写配置文件时不得谎报来源");
-        assert_eq!(row.name, "本项目");
-        assert!(row.disabled.contains(&"run_command".to_string()));
-
-        // 只在其中一个来源出现过的另一个项目，也必须被聚合到（会话 cwd 一路）
-        assert!(find(&rows, other).is_some());
-        // 未写配置时按最小默认，写了就按清单，且同一项目不因来源重复而行重复
-        save(other, &["read_file".into()]).unwrap();
-        let rows = overview(&db).unwrap();
-        let again = find(&rows, other).expect("配置写入后仍在视图里");
-        assert_eq!(again.enabled, vec!["read_file".to_string()]);
-        assert!(again.has_config);
+    fn 目录不存在时仍收敛到最小默认() {
+        let dir = temp_dir("gone-workspace");
+        let gone = dir.join("deleted");
+        std::fs::create_dir_all(&gone).unwrap();
         assert_eq!(
-            rows.iter()
-                .filter(|r| crate::paths::normalize_workspace_path(&r.cwd)
-                    == crate::paths::normalize_workspace_path(other))
-                .count(),
-            1,
-            "同一项目不得出现多行"
+            resolve(gone.to_str().unwrap()).enabled(),
+            vec!["list_dir", "read_file", "write_file"]
         );
-        // 清理：临时目录里挂着测试库（SQLite 句柄未关时会锁文件），忽略删除失败即可
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let policy = resolve(gone.to_str().unwrap());
+        assert_eq!(
+            policy.enabled(),
+            vec!["list_dir", "read_file", "write_file"],
+            "目录消失后不得放开任何工具"
+        );
+        assert!(!policy.is_allowed("run_command"));
+        assert_eq!(policy.source(), &Source::Default);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

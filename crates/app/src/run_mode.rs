@@ -61,6 +61,27 @@ impl RunMode {
         matches!(self, Self::Plan)
     }
 
+    /// 把「库里记的模式」收敛为**本轮真正生效**的模式。
+    ///
+    /// 判据只有一条：**会话工作区目录不存在 ⇒ 只读**（判定唯一实现在
+    /// [`crate::workspaces::dir_exists`]）。理由不是原则而是实测行为——cwd 是相对路径的
+    /// 基准与命令的起始目录，目录被删后两者同时失效，而工具层的表现各不相同：
+    ///
+    /// - `write_file` 会 `create_dir_all(parent)`，一条相对路径写入就把工作区目录骨架
+    ///   **静默重建**出来（用户删掉的目录自己长回来，且新内容落在无人预期的位置）；
+    /// - `run_command` 因起始目录不存在直接失败，模型会以为是权限问题而反复换写法试探；
+    /// - 绝对路径的读写则完全不受影响——也就是说此时「工作区」这个概念已经不再约束任何东西。
+    ///
+    /// 必须同时用在**创建时**（[`crate::runs::RunManager::create_with_mode`]）与
+    /// **执行时**（`agent::run_exec`）：只判创建时会漏掉「排队中被删」「重启恢复的旧 run」。
+    pub fn effective(self, cwd: &str) -> Self {
+        if crate::workspaces::dir_exists(cwd) {
+            self
+        } else {
+            Self::Plan
+        }
+    }
+
     /// 该工具在本模式下是否禁止。
     pub fn blocked(self, tool: &str) -> bool {
         self.readonly() && is_mutating(tool)
@@ -165,6 +186,53 @@ mod tests {
         for m in [RunMode::Default, RunMode::Plan] {
             assert_eq!(RunMode::parse(m.as_db()), m);
         }
+    }
+
+    /// 工作区目录不存在 ⇒ 无论库里记的是什么，本轮都只读。
+    ///
+    /// 这是「目录被删的会话只读」这条保证的唯一判据，两个方向都要钉住：
+    /// 目录在 → 原模式不动（否则默认模式会被误降级成只读）；目录不在 → 强制只读
+    /// （否则 `write_file` 的 `create_dir_all(parent)` 会把删掉的目录静默重建出来）。
+    #[test]
+    fn 工作区目录不存在时强制只读() {
+        let dir = std::env::temp_dir().join(format!("coder-runmode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.to_str().unwrap().to_string();
+
+        for stored in [RunMode::Default, RunMode::Plan] {
+            assert_eq!(
+                stored.effective(&existing),
+                stored,
+                "目录仍在时不得改变模式: {stored:?}"
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!crate::workspaces::dir_exists(&existing));
+        for stored in [RunMode::Default, RunMode::Plan] {
+            assert_eq!(
+                stored.effective(&existing),
+                RunMode::Plan,
+                "目录被删后必须只读: {stored:?}"
+            );
+        }
+        // 空 cwd / 不存在的路径 / 指向普通文件（不是目录）一律按「不可用」
+        for bad in ["", "   ", "Z:/__不存在的目录__"] {
+            assert!(
+                RunMode::Default.effective(bad).readonly(),
+                "非目录路径必须强制只读: {bad:?}"
+            );
+        }
+        let file = std::env::temp_dir().join(format!("coder-runmode-file-{}", std::process::id()));
+        std::fs::write(&file, b"x").unwrap();
+        assert!(
+            RunMode::Default
+                .effective(file.to_str().unwrap())
+                .readonly(),
+            "指向普通文件时工作区不可用（cwd 必须是目录）"
+        );
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

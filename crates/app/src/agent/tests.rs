@@ -2572,3 +2572,132 @@ async fn 子代理继承主agent的system段与项目规则() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 工作区目录被删除后出发的任务**执行期**必须只读：写类工具不再下发。
+///
+/// 这条覆盖的是「创建之后目录才被删」与「本次改动之前落库、又被重启恢复的旧 run」——
+/// 那两类任务的 `runs.mode` 里什么都没写，唯一还能拦住它们的地方就是执行期的同一个判据。
+/// 用 mock 分支（未配置 LLM）跑**真实** `spawn_run → run_exec`：mock 回复列出的工具清单与
+/// 真实下发同源（`build_tool_defs`），所以「清单里没有 write_file」就等于「没下发写工具」。
+#[tokio::test]
+async fn 工作区目录被删除后任务执行期只读() {
+    let (state, dir) = crate::test_support::state("agent-wsgone");
+    let db = state.db.clone();
+    let project = dir.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    let sid = db.create_session(project.to_str().unwrap()).unwrap().id;
+
+    // 直接用 db 建 run（绕过 `create_with_mode` 的创建期判定），
+    // 制造「mode 什么都没写、但工作区已经不在了」这一真实形态。
+    let run = db.create_run(&sid, "你好", None, None).unwrap();
+    assert_eq!(run.mode, None);
+
+    // 目录在：写文件类工具应当在清单里（对照组，证明这个断言不是恒真）
+    spawn_run(state.clone(), run.id.clone(), true)
+        .await
+        .unwrap();
+    let before = db
+        .list_messages(&sid)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .map(|m| m.content.clone().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        before.contains("write_file") && before.contains("read_file"),
+        "对照组：目录仍在时写文件工具必须可用: {before}"
+    );
+
+    // 目录被删 → 同一形态的任务再跑一次
+    std::fs::remove_dir_all(&project).unwrap();
+    let run2 = db.create_run(&sid, "你好", None, None).unwrap();
+    spawn_run(state.clone(), run2.id.clone(), true)
+        .await
+        .unwrap();
+    let after = db
+        .list_messages(&sid)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .map(|m| m.content.clone().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // 取最后一次 assistant 回复（mock 清单只出现在它里面）
+    let last = after.rsplit("[mock 模式]").next().unwrap_or("");
+    assert!(
+        last.contains("read_file") && last.contains("list_dir"),
+        "只读模式仍应保留读类工具: {last}"
+    );
+    for blocked in ["write_file", "edit_file", "run_command"] {
+        assert!(
+            !last.contains(blocked),
+            "工作区目录不存在时必须剔除写类工具 {blocked}: {last}"
+        );
+    }
+    // 执行期判定**不回写** run.mode：那一列记的是「创建时请求了什么」，
+    // 把它当唯一真相来读的调用方必须自己再过一次 `RunMode::effective`。
+    assert_eq!(
+        db.get_run(&run2.id).unwrap().unwrap().mode,
+        None,
+        "执行期闸门不得悄悄改写 runs.mode"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 工作区目录不存在时，提示词必须同时给出「只读」与**为什么**。
+///
+/// 只读模式的既有说明只讲「不许写」：模型会把它当成用户设的偏好，于是换个工具继续试，
+/// 或猜「是不是权限不够」。缺了原因段，本轮的每一次工具失败都要靠模型自己去归因。
+#[tokio::test]
+async fn 工作区不存在时提示词给出原因() {
+    let (state, dir) = crate::test_support::state("agent-wsgone-prompt");
+    let project = dir.join("gone");
+    std::fs::create_dir_all(&project).unwrap();
+    let cwd = project.to_string_lossy().to_string();
+
+    // 目录仍在：整段缺席（不能凭空描述一个不存在的状况）
+    let (_, ctx_before) =
+        build_system_prompt(&cwd, &state, false, crate::run_mode::RunMode::Default).await;
+    assert!(
+        !ctx_before.contains("## 工作区\n"),
+        "目录正常时不得出现「工作区不存在」段: {ctx_before}"
+    );
+
+    // 目录被删：出现原因段，且与只读说明同时在场
+    std::fs::remove_dir_all(&project).unwrap();
+    let mode = crate::run_mode::RunMode::Default.effective(&cwd);
+    assert!(mode.readonly(), "前提：该工作区已不可用");
+    let (sys_after, ctx_after) = build_system_prompt(&cwd, &state, false, mode).await;
+    let section = ctx_after
+        .split("## 工作区\n")
+        .nth(1)
+        .expect("目录不存在时必须给出「工作区」段")
+        .split("\n\n##")
+        .next()
+        .unwrap_or("")
+        .to_string();
+    assert!(section.contains("不存在"), "要说清物理事实: {section}");
+    assert!(
+        section.contains("只读"),
+        "要点明本次任务已被强制只读: {section}"
+    );
+    assert!(
+        section.contains("重新指定工作区"),
+        "要给出人的下一步（选目录 / 恢复目录），否则模型只会提议重试: {section}"
+    );
+    assert!(
+        ctx_after.contains("## 运行模式"),
+        "只读说明与原因段必须同时在场"
+    );
+    // 该段属上下文，不进 system（system 要逐字节稳定、可复用前缀缓存）
+    assert!(!sys_after.contains("## 工作区"), "原因段不得进 system");
+    // 路径按仓内约定用正斜杠展示（与「运行环境」段一致）
+    assert!(
+        !section.contains('\\'),
+        "段内路径必须归一为正斜杠: {section}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

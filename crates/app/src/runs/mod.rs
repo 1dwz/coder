@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::agent::ChatEvent;
 use crate::db::{Db, Run, RunInput};
+use crate::run_mode::RunMode;
 
 /// 活跃任务的广播容量（条）。事件量小（无 delta 逐字，按 LLM chunk），512 足够承接秒级流量；
 /// 即使溢出，订阅端有 DB 重放兜底，不会丢事件。
@@ -77,6 +78,13 @@ impl RunManager {
     /// 事后补写会让「只读任务」在恢复后悄悄变成全能力。
     /// `images` 为本次 user 消息附带图片的 JSON 数组（无图传 None）。
     ///
+    /// **工作区目录不存在 ⇒ 强制只读**（判据唯一实现见 [`RunMode::effective`]）：目录被删后
+    /// 相对路径的基准与命令的起始目录同时失效，而 `write_file` 会把目录骨架静默重建出来。
+    /// 判定必须落在**创建**这一刻，因为此后没有任何一处会再回头看工作区还在不在：
+    /// 队列条目、恢复的旧 run、子代理继承、界面标记读的都是 `runs.mode` 这一列。
+    /// 读不到会话（并发删除 / DB 故障）不改既有行为——按调用方给的模式落库，
+    /// 执行期还有一道同判据的闸（`agent::run_exec`）。
+    ///
     /// 「检查活跃 run + 插入」在 DB 层**单事务**内完成（[`Db::create_run_if_idle`]），
     /// 消除并发 `/api/chat` 双双通过检查、为同一会话建两个活跃 run 的竞态；
     /// 另有部分唯一索引 `idx_runs_one_active` 兜底。
@@ -87,6 +95,10 @@ impl RunManager {
         mode: Option<&str>,
         images: Option<&str>,
     ) -> anyhow::Result<Run> {
+        let mode = match self.db.get_session(session_id) {
+            Ok(Some(s)) => RunMode::parse(mode).effective(&s.cwd).as_db(),
+            _ => mode,
+        };
         self.db
             .create_run_if_idle(session_id, user_content, mode, images)
     }
