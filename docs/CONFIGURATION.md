@@ -110,7 +110,7 @@ system 段的固定文案统一收敛到**一个内置 XML**，编译期 `includ
 
 - 文件：`crates/app/resources/system-instruction.xml`（改文案无需动 Rust 代码，但**必须重新构建才生效**——见下条）。
 - 结构：只保留 `<role>`，以 `#` 分节承载身份、人格、工作风格与方法论；无长度上限。行为指令（维护规则/记忆、
-  工具调用纪律、交付纪律）不在 XML 内，见 `crates/app/src/core_directives.rs`（「核心指令」段）；客观事实见
+  工具调用纪律、交付纪律、反拒绝与工作范围）不在 XML 内，见 `crates/app/src/core_directives.rs`（「核心指令」段）；客观事实见
   `crates/app/src/hard_facts.rs`（「工程事实」段）。后两层由代码固化，**不被 `.coder/system.md` 覆盖**。
 - **生效方式（反直觉，最容易踩）**：XML 经 `include_str!`（`system_instruction.rs::BUILTIN_XML`）**编译期内嵌**
   进 exe，**改文件本身不生效**，必须 `pwsh ./build.ps1 -SkipFrontend` 重建并等看门狗重启。
