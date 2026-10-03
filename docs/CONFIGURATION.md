@@ -477,8 +477,7 @@ curl -X POST http://127.0.0.1:7610/api/chat \
 
 ## 2.9.5 项目级工具开关（`.coder/tools.json`）
 
-每个工作区**自己**决定启用哪些内置工具。文件不存在时的默认只有三个：
-`read_file`、`write_file`、`list_dir`。要更多能力必须显式写出来——这是**白名单**，不是黑名单。
+每个工作区**自己**决定启用哪些内置工具与哪些 MCP 工具。两条**独立的轴**：
 
 ```json
 {
@@ -486,19 +485,38 @@ curl -X POST http://127.0.0.1:7610/api/chat \
     "read_file", "write_file", "edit_file", "list_dir",
     "run_command", "run_background", "wait_task", "get_task_output", "kill_task",
     "use_skill", "spawn_subagent", "mcp_reconnect"
-  ]
+  ],
+  "mcp": { "static": true, "tools": ["mcp__github__list_issues"] }
 }
 ```
+
+- `tools`：内置工具白名单。文件不存在时的默认只有三个：`read_file`、`write_file`、`list_dir`。
+- `mcp.static`：**MCP 静态白名单开关**，默认 `true`；`mcp.tools` 是静态模式下放行的 MCP 工具全名。
+  `static` 为 `false` 时**所有已连接的 MCP 工具都可用**（`mcp.tools` 被忽略但保留在文件里，
+  这样临时关掉白名单再打开时勾选不丢）。
 
 | 项 | 取值 |
 | --- | --- |
 | 位置 | `<工作区根>/.coder/tools.json`（**只有项目级**，全局数据目录不存策略）。这里的「工作区根」是**该会话自己的 cwd**（每条任务按 `sessions.cwd` 解析），不是进程启动目录——与 `mcp.json` 走 `CODER_PROJECT_DIR` 的口径**不同** |
-| 语义 | 数组 = 该项目启用的内置工具**全集**；未列出的内置工具既不下发给模型，执行时也被拒绝 |
-| 缺省 | 无文件 / 非法 JSON / 缺 `tools` 字段 → 只启用上述三个工具。**不回落到全开**（配置损坏时静默放开命令执行比少给工具危险） |
+| 内置语义 | `tools` 数组 = 该项目启用的内置工具**全集**；未列出的内置工具既不下发给模型，执行时也被拒绝 |
+| 内置缺省 | 无文件 / 非法 JSON / 缺 `tools` 字段 → 只启用上述三个工具。**不回落到全开**（配置损坏时静默放开命令执行比少给工具危险） |
+| **MCP 缺省** | 缺 `mcp` 段 → **静态 + 清单为空 = 一个 MCP 工具都不可用**（与内置只给三个同一个道理：能力要显式打开） |
+| **MCP 语义** | `static` 为真时只有 `mcp.tools` 里的 MCP 工具下发与执行；为假时全部已连接 MCP 工具可用 |
 | 恒开 | `update_plan`、`finish_task`（协议动作，不表达对外部世界的能力，关掉只会让每次运行多一轮追问） |
-| 不受约束 | `mcp__*` / `ex__*` 外部工具，开关在 `.coder/mcp.json` 与 `plugins.json` |
+| 不受约束 | 插件工具（`ex__*`），开关在数据目录 `plugins.json` |
 | 生效 | 下一轮任务即生效，无需重启；无热重载线程、无 reload 端点。本轮内工具集合冻结 |
 | 编码 | 推荐 UTF-8 无 BOM（`PUT /api/tools/policy` 就是这样写出的）。读取与 `mcp.json` 同口径走编码探测，带 BOM 的 UTF-8 / UTF-16 / GBK 都能读 |
+
+**为什么 MCP 是「可选静态白名单」而不是纯白名单**：MCP 的工具集合由外部 server **在运行时**
+决定（实测一个 server 能暴露 103 个工具），全量罗列既不现实也不稳定；而默认「静态 + 空清单」
+把「不显式打开就没有能力」这条同样落实了。想恢复全开只需 `"mcp": { "static": false }`。
+
+**两条轴互不影响**：内置白名单管不到 MCP 工具，MCP 白名单也管不到内置工具。任一条被裁剪，
+系统提示词里就会多一段说明（各说各自那一轴）；两条都不裁剪时**一个字都不加**。
+
+**MCP 的判定用模型请求里的原始全名**：分发（`mcp.call_by_full_name`）就是按这个名字精确路由的，
+所以下发侧过滤与执行期拒绝都以 `mcp__<server>__<tool>` 为键——写白名单时必须用**全名**，
+`PUT` 会拒绝非 `mcp__` 前缀的名字（400，并指出正确位置）。
 
 **为什么不做「项目覆盖全局」的合并**：若项目只写 `{"tools":["read_file"]}`，替换语义会得到
 一个只剩一个工具的空集，合并语义又让「关掉一个工具」变成要写全清单。单层白名单把两条都避开了：
@@ -512,33 +530,40 @@ curl -X POST http://127.0.0.1:7610/api/chat \
 
 ### 与只读模式（§2.9）的分工
 
-两套独立门禁，串联在同一个装配函数里：`mode` 按**任务**裁剪写类工具，
-`tools.json` 按**工作区**裁剪能力。互不看对方。
+三套独立门禁：`mode` 按**任务**裁剪写类工具，`tools` 按**工作区**裁剪内置能力，
+`mcp` 按**工作区**裁剪外部 MCP 能力。互不看对方。
 
 ### HTTP API
 
 | 端点 | 说明 |
 | --- | --- |
-| `GET /api/tools/policy?cwd=<工作区根>` | 该项目的开关视图（含 `catalog` 与 `source`: project/default） |
-| `PUT /api/tools/policy` | 整份覆盖该项目文件。body `{"cwd":"...","tools":[...]}`；未知工具名 → 400 且不落文件；目录不存在 → 400（拒绝凭空造出 `.coder/`） |
-| `GET /api/tools?cwd=<工作区根>` | 工具清单逐项标注 `enabled` / `gated`（判据与真实下发同源） |
+| `GET /api/tools/policy?cwd=<工作区根>` | 该项目的开关视图。内置：`enabled` / `catalog` / `source`；MCP：`mcp_static` / `mcp_enabled` / `mcp_available`（当前已连接的工具，含所属 server） / `mcp_unavailable`（**已配置但当前不可用**，见下） |
+| `PUT /api/tools/policy` | 整份覆盖该项目文件。body `{"cwd":"...","tools":[...],"mcp_static":bool,"mcp_tools":[...]}`；未知内置名 / 插件名 / 非 `mcp__` 前缀的 MCP 名 → 400 且不落文件；目录不存在 → 400（拒绝凭空造出 `.coder/`）。省略 `mcp_static` 按默认（静态）处理——**不得**把缺字段当成「全放开」 |
+| `GET /api/tools?cwd=<工作区根>` | 工具清单逐项标注 `enabled` / `gated`（**含 MCP 工具**，判据与真实下发同源） |
 
 ```bash
-# 给某工作区只放开「读文件 + 跑命令」
+# 只放开「读文件 + 跑命令」，并只允许一个 MCP 工具
 curl -X PUT http://127.0.0.1:7610/api/tools/policy \
   -H 'Content-Type: application/json' \
-  -d '{"cwd":"D:/MyFiles/workspace/demo","tools":["read_file","run_command"]}'
+  -d '{"cwd":"D:/MyFiles/workspace/demo","tools":["read_file","run_command"],
+       "mcp_static":true,"mcp_tools":["mcp__github__list_issues"]}'
 ```
 
-> **这是行为护栏，不是权限沙箱**：`write_file` 一旦放行，模型仍可改工作区内任何文件；
-> MCP / 插件工具的副作用完全不受本清单约束。
+> **`mcp_unavailable` 是给界面用的护栏，不是装饰**：MCP 工具清单只能列出**当前已连接** server
+> 的工具，而保存是整份覆盖。若界面在这种状态下只用「当前可见」的勾选去写回，断连 server 的
+> 白名单条目就会被静默抹掉（`static:false` 时看不出来，切回静态才发现勾没了）。因此视图会把
+> 「已保存但当前不可用」的名字单独列出，界面把它们**并回草稿**再保存，只在用户显式点 × 时移除。
 
-前端入口：「⚙ 设置 → 🛠 工具」分区。面板顶部只**显示**当前工作区（不可切换），
-勾选并写回该项目的文件；以及「🧰 工具」弹窗里逐条的可用 / 未启用标注
-（判据与真实下发同源；未打开会话时不标注，也不画绿点）。
+> **这是行为护栏，不是权限沙箱**：内置工具一旦放行，模型仍可改工作区内任何文件；
+> 插件工具的副作用完全不受本清单约束。
+
+前端入口：「⚙ 设置 → 🛠 工具」分区。面板顶部只**显示**当前工作区（不可切换）；
+上半段是内置白名单，下半段是 MCP 白名单（开关 + 按 server 分组勾选 + per-server 全选/清空），
+以及「🧰 工具」弹窗里逐条的可用 / 未启用标注（判据与真实下发同源；未打开会话时不标注，也不画绿点）。
 
 实现见 `crates/app/src/tool_policy.rs`（判据与读写）、`tool_catalog::apply_tool_policy`（装配期过滤）、
-`agent/mod.rs` 的 `deny_reason`（执行期第二道）。细节与不变量见 `.coder/memory/工具开关子系统.md`。
+`agent/mod.rs` 的 `deny_reason`（执行期第二道，按规范名与**原始名**各判一次）。
+细节与不变量见 `.coder/memory/工具开关子系统.md`。
 
 ---
 
@@ -930,8 +955,9 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 ## 6. 工具系统（Tools）
 
 文件与命令工具为**内置工具**（fs / shell 直接编译进主程序），无外部插件进程。
-「编译进来」不等于「随时可用」：**能不能下发由所在工作区的 `.coder/tools.json` 白名单决定**
-（见 §2.9.5），缺该文件时只有 `read_file` / `write_file` / `list_dir`。
+「编译进来」不等于「随时可用」：**能不能下发由所在工作区的 `.coder/tools.json` 决定**——
+内置工具按 `tools` 数组（缺该文件时只有 `read_file` / `write_file` / `list_dir`），
+MCP 工具按 `mcp` 段（默认静态白名单且为空 = 一个都不可用，见 §2.9.5）。
 
 ### 6.1 工具清单
 
@@ -968,6 +994,7 @@ coder 支持两类外部工具来源，**互相独立**：
 | 配置 | `<数据目录>/mcp.json` + `<工作区>/.coder/mcp.json` | `<数据目录>/plugins.json` |
 | 工具全名 | `mcp__<server>__<tool>` | `ex__<plugin>__<tool>` |
 | 语言限制 | 需 MCP SDK | **任何语言**（只要能起 HTTP 服务） |
+| **能否使用** | 连接由 `mcp.json` 决定，**但还受当前工作区 `.coder/tools.json` 的 `mcp` 段约束**（默认静态白名单且为空 = 全部不可用，见 §2.9.5） | 不受该清单约束，只由 `plugins.json` 的 `enabled` 决定 |
 
 ### 7.1 MCP server 配置
 

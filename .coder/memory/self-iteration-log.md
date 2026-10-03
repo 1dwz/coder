@@ -401,3 +401,29 @@ query string，才让缺陷形状被测到；变异验证现在会红（①只�
 结论去哪查：[[工具开关子系统]]、[[运行模式与只读门禁]]、`docs/CONFIGURATION.md` §2.9 / §2.9.5。
 后端新增 5 个用例（run_mode / runs / agent ×2 / tool_switch）+ tool_policy 一条改写，
 前端新增 `toolsTab.test.mjs` 静态护栏。
+
+## 本轮（2026-10-04 续）：MCP 工具白名单（静态开关，默认全禁）
+
+用户要求：「有一个勾选静态 mcp 的选项，勾选后只能使用勾选的 mcp 工具（默认勾选并且不勾选任何
+mcp 工具），如果不勾选默认可用所有 mcp」。
+
+实现为 `.coder/tools.json` 的**第二条轴** `mcp: { static, tools[] }`：`static` 默认 `true`
+且清单默认空 = 默认一个 MCP 工具都不可用；`static:false` 时所有已连接 MCP 工具可用
+（清单被忽略但保留，切回来不丢）。判定落在两处：下发侧 `apply_tool_policy`（判据
+`is_allowed` → 新增 `McpState::allows`）、执行期 `deny_reason`（按**规范名与原始全名各问一次**，
+因为 MCP 分发按原始名精确路由）。
+
+**同批必须改本仓配置**：MCP 默认从「全开」翻成「静态空清单」，若不同时把仓库自身
+`.coder/tools.json` 写成 `mcp.static=false`，正在跑的自迭代会话会立刻失去全部 MCP 工具。
+这是「默认值变更必须同批改仓库配置」的真实实例，已加测试钉住。
+
+一处易漏点：`is_restrictive()` 必须计入 MCP 轴。少了它，「内置全开 + MCP 静态空清单」时
+下发侧会提前 return，白名单形同不存在。
+
+一条静默数据丢失路径也已封住：MCP 工具只在 server 连接时出现在枚举里，而保存是整份覆盖——
+界面必须把「已保存但当前不可用」的名字并回草稿（`GET /api/tools/policy` 的 `mcp_unavailable`）。
+实测：断开 server → 保存 → 文件里的名字仍在。
+
+结论去哪查：[[工具开关子系统]]（含五条硬要求与测试锚点）、`docs/CONFIGURATION.md` §2.9.5 / §7。
+后端新增 11 条用例 + 前端新增 7 条，变异验证一条（把 `is_allowed` 的 MCP 分支改成恒 true →
+端到端用例红）。
