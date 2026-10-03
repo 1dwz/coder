@@ -79,6 +79,8 @@ npm run build
 |---|---|
 | `check-imports.mjs` | 「用了没导入」→ 浏览器白屏级 `ReferenceError` |
 | `check-unused-imports.mjs` | 「导了没用」→ 死导入清理 |
+| `check-undefined.mjs` | 「未声明的自由标识符」→ 同样是白屏级（AST 实现，不用正则） |
+| `check-tdz.mjs` | 「同一作用域内先引用后声明的 `let`/`const`」→ 渲染期 TDZ 白屏 |
 | `check-imports.mjs`（末段）| `src/*.test.mjs` / `src/*.e2e.mjs` **漏登记**进 package.json 的两条 test 链 |
 
 最后一条针对的是**静默失效**：漏登记的测试在本地照样跑（文件在磁盘上），新克隆的仓库却永远不跑它，

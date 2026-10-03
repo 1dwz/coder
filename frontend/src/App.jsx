@@ -232,6 +232,19 @@ export default function App() {
   currentIdRef.current = current?.id ?? null
   currentCwdRef.current = current?.cwd ?? null
 
+  // 当前会话的工作区是否已被删除/改名（后端 `GET /api/sessions` 每轮轮询给出 `cwd_exists`）。
+  // 从**列表行**读而不是 `current.cwd_exists`：`current` 是打开会话那一刻的快照，
+  // 工作区可以在会话开着的时候被删掉，而列表每轮都会刷新。
+  //
+  // ⚠ 这两个值必须在这里（任何 effect 之前）算出来：它们被下面的 `useEffect` 依赖数组引用，
+  // 而 `const` 在同一函数作用域里**先引用后声明会抛 TDZ**（`Cannot access 'x' before
+  // initialization`）——渲染期就炸，整棵 React 树白屏，而 `npm test` / vite build 都拦不住
+  // （静态检查只看「有没有声明」，不做时序分析）。这是 2026-10-04 真实踩过一次的坑。
+  const wsRow = sessions.find((s) => s.id === current?.id) || current
+  const wsMissing = !!current && wsRow?.cwd_exists === false
+  // 工具开关的目标工作区恒为当前会话那个（没有选择器，见 loadToolPolicy 上方注释）。
+  const toolState = toolPanelState(!!current?.cwd, wsMissing)
+
   const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
   const sessionEpochRef = useRef(0)                    // 会话代际：切换/新建/删除会话时递增；异步回调捕获发起时代际，过期即丢弃（会话隔离守卫）
@@ -448,9 +461,11 @@ export default function App() {
   // 进入「工具」分区就重读一次；并在**当前会话的工作区变了**时重读 —— 开关是按项目的，
   // 而目标工作区恒为当前会话那个（没有选择器）。少这个依赖会出现最坏形态：
   // 面板还显示上一个项目的勾选，用户一点保存就把它写进了**新**项目的配置文件。
+  // 依赖里也要有 `wsMissing`：工作区被删/被恢复（`cwd_exists` 随会话轮询翻转）时面板要跟着自愈，
+  // 否则「在别处把目录恢复了」这一幕会停在上一轮的错误上，只有切分区才能刷出来。
   useEffect(() => {
     if (showSettings && settingsTab === 'tools') loadToolPolicy(current?.cwd || '')
-  }, [showSettings, settingsTab, current?.cwd])
+  }, [showSettings, settingsTab, current?.cwd, wsMissing])
 
   // 标题徽标：baseTitle 先把上一次的徽标剥掉再重新派生，所以别的代码写 document.title
   // 也不会叠成 "(1) (2) x"；计数归零时**必须**回到原始标题（不留 "(0)"）。
@@ -2355,14 +2370,6 @@ export default function App() {
   // 只读标记同样要「只对应当前会话」：切走会话后 busy 会复位，但标记若残留
   // 就等于对另一个会话谎称「这条不会改文件」。
   const planActive = !!(busy && activePlan && turnSessionIdRef.current === currentIdRef.current)
-
-  // 当前会话的工作区是否已被删除/改名（后端 `GET /api/sessions` 每轮轮询给出 `cwd_exists`）。
-  // 从**列表行**读而不是 `current.cwd_exists`：`current` 是打开会话那一刻的快照，
-  // 工作区可以在会话开着的时候被删掉，而列表每轮都会刷新。
-  const wsRow = sessions.find((s) => s.id === current?.id) || current
-  const wsMissing = !!current && wsRow?.cwd_exists === false
-  // 工具开关的目标工作区恒为当前会话那个（没有选择器，见 loadToolPolicy 上方注释）。
-  const toolState = toolPanelState(!!current?.cwd, wsMissing)
   const activeEmpty = !!(turnRef.current.assistantId &&
     !(messages.find((m) => m.id === turnRef.current.assistantId)?.content || '').trim())
 
@@ -3257,8 +3264,8 @@ export default function App() {
                 <div className="settings-panel-head">
                   <span>项目工具开关</span>
                   <span className="spacer" />
-                  <button className="btn small" disabled={toolBusy || toolState !== 'ok'} onClick={reloadToolPanel}
-                    title="重新读取当前工作区当前的配置">刷新</button>
+                  <button className="btn small" disabled={toolBusy || !current?.cwd} onClick={reloadToolPanel}
+                    title="重新读取当前工作区（若目录已恢复，点这里可立刻读到）">刷新</button>
                   <button className="btn small primary" disabled={toolBusy || !toolPolicy}
                     onClick={saveToolPolicy}
                     title={toolPolicy && hasChanges(toolPolicy.enabled, toolChecked)
@@ -3266,7 +3273,10 @@ export default function App() {
                       : '写入当前勾选（与配置文件一致时内容不变）'}>保存工具开关</button>
                 </div>
 
-                {toolErr && <p className="hint tool-policy-err">⚠ {toolErr}</p>}
+                {/* 读/写失败的原始报错。工作区失踪时**不显示**：那条 400 说的就是下一段
+                    「工作区目录不存在」这同一件事，同一句话在一屏里说两遍会让人以为有两个问题
+                    （而这里只有一个，且下面那段还多给了「接下来怎么办」）。 */}
+                {toolErr && toolState !== 'missing' && <p className="hint tool-policy-err">⚠ {toolErr}</p>}
                 {toolSaved && !toolErr && <p className="hint tool-policy-ok">✓ {toolSaved}</p>}
 
                 {/* 目标工作区：只显示「是哪个项目」，不可切换 */}
