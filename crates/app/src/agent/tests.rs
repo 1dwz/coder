@@ -2517,3 +2517,58 @@ async fn 溢出错误仍会尝试压缩后重试() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 回归护栏（本项目曾真实判错）：`run_chat`(`mod.rs:32`) 与 `run_subagent`(`mod.rs:38`)
+/// 只是 `allow_subagents` 取值不同的两个入口，二者都汇聚到 `run_dispatch → run_exec`，
+/// 而 `run_exec` **无条件**调用 `build_system_prompt`(`mod.rs:720`)。
+///
+/// 因此子代理的 **system 段与主 agent 逐字节相同**：`## 身份与目标`（`identity::load`，
+/// 兜底 XML `<role>`）、`## 核心指令`（`core_directives`）、`## 工程事实`（`hard_facts`）
+/// 全部送达子代理；项目规则（`AGENTS.md` / `.coder/rules/*`）同样无条件注入。
+/// `allow_subagents` **只**影响上下文段的「子代理协作」。
+///
+/// 反例（曾经的误判）：只看 `subagent/mod.rs::agent_instruction_prefix`(`subagent/mod.rs:704`)
+/// 的注释「组装子代理的**系统指令**前缀」，便以为子代理不继承 `<role>` 与核心指令，
+/// 进而得出「子代理没有行为护栏、需要为它另写一份提示词」的错误结论。
+/// 该函数拼的其实是**任务正文（user 消息）**前缀（见 `subagent/mod.rs:880-884`）。
+#[tokio::test]
+async fn 子代理继承主agent的system段与项目规则() {
+    let (state, dir) = test_state("agent-subagent-inherit");
+    let cwd = dir.to_string_lossy().to_string();
+    std::fs::write(dir.join("AGENTS.md"), "# 规则\n- 这条规则必须到达子代理。").unwrap();
+
+    // allow_subagents=true → 主 agent；false → 子代理（见两个执行入口）
+    let (main_sys, main_ctx) =
+        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
+    let (sub_sys, sub_ctx) =
+        build_system_prompt(&cwd, &state, false, crate::run_mode::RunMode::Default).await;
+
+    assert_eq!(
+        main_sys, sub_sys,
+        "allow_subagents 不得影响 system 段：子代理必须与主 agent 拿到逐字节相同的 system"
+    );
+    for needle in ["## 身份与目标", "## 核心指令", "## 工程事实"] {
+        assert!(
+            sub_sys.contains(needle),
+            "子代理 system 缺少 {needle}（代码固化层必须无条件送达）"
+        );
+    }
+    // 项目规则是工作区硬约束，对子代理同样注入
+    assert!(
+        main_ctx.contains("这条规则必须到达子代理。"),
+        "主 agent 应拿到项目规则: {main_ctx}"
+    );
+    assert!(
+        sub_ctx.contains("这条规则必须到达子代理。"),
+        "子代理同样必须拿到项目规则: {sub_ctx}"
+    );
+    // 唯一差异：派发准则只给允许派发的层级（子代理限深 1，不得再派发）。
+    // 注意**不可**反向断言主 agent 一定有该段：该段还取决于 `subagent::has_runner()`，
+    // 而 `TEST_RUNNER` 是进程级单例，并行测试下主 agent 侧的结果不稳定。
+    assert!(
+        !sub_ctx.contains("## 子代理协作"),
+        "子代理不得再获派发准则（限深 1）: {sub_ctx}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
