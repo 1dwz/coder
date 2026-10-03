@@ -36,6 +36,7 @@ import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } fro
 import { IcoChevron, IcoChevronRight, IcoEdit, IcoPlus, IcoSearch, IcoSidebar, IcoUp } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
+import { messagesPaneKey, shouldClearSessionError } from './sessionScope.js'
 import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
@@ -293,6 +294,15 @@ export default function App() {
   const streamClosedRef = useRef(null)                 // 事件流关闭原因：有值即「流已不可信」
   const resubscribingRef = useRef(false)               // 正在重建订阅（幂等守卫，防并发建流）
   const resyncBusyRef = useRef(false)                  // 正在向后端重对齐（幂等守卫，防重入请求）
+  // 会话切换在途：从「开始切/建会话」到「新会话已提交渲染」之间为真。
+  //
+  // 为什么必须有它：`currentIdRef` 在**渲染期**才更新（见其声明处），而切会话要等
+  // `await createSession/openSession` 完成才提交渲染。这段窗口里会话代际
+  // （`sessionEpochRef`）**已经**递增，而 `currentIdRef` 还指着上一个会话 —— 于是所有
+  // 「代际一致 + 这个 id 就是当前会话」的守卫都会误判成『这些还在飞的回调仍然代表当前视图』，
+  // 把上一个会话的运行中任务/历史/事件写进刚建好的新会话视图。
+  // 窗口内一律不动作即可根治（窗口通常只有几十毫秒，等下一轮轮询就补上了）。
+  const sessionSwitchRef = useRef(false)
   // 失联横幅的转移规则只有一份实现（`connectivity.js`），端到端测试 import 的是同一个它。
   // `setError` 是 React 状态 setter，跨渲染稳定，故依赖数组留空。
   const bannerMachine = useMemo(() => createBannerMachine(setError), [])
@@ -572,6 +582,9 @@ export default function App() {
   /// 第三种答案同样重要：探针本身失败（看门狗重启窗口、口令过期）返回 `null`，
   /// 此时**不做任何破坏性动作** —— 把「问不到」当成「已删除」会在用户毫不知情时吃掉他的视图。
   function checkCurrentSessionGone(list) {
+    // 切换在途：此刻 `currentIdRef` 还是上一个会话的 id，而它很可能不在这一轮列表里
+    // （刚建的会话要等下一轮才会出现）→ 会通过探针把**新会话的视图**当成「已删除」清掉。
+    if (sessionSwitchRef.current) return
     const sid = currentIdRef.current
     const absent = !!sid && !list.some((s) => s.id === sid)
     // 会话在列表里 = 确认还活着：放开闸门，否则它下次真被删除时会被「只问一次」挡掉。
@@ -1030,6 +1043,11 @@ export default function App() {
     }
   }, [])
 
+  // 切/建会话完成（新会话已提交渲染）→ 撒掉「切换在途」闸门。
+  // 依赖 `current?.id`：只有真正换了会话才会跑到这里；effect 在提交之后执行，
+  // 因此此刻 `currentIdRef` 已与新会话一致，闸门内的那些回调可以正常开工。
+  useEffect(() => { sessionSwitchRef.current = false }, [current?.id])
+
   // 从 sessions 派生「是否有任一会话在跑」写入 ref：轮询循环每轮读取它决定间隔（快 2s / 慢 6s）。
   // 判据与 SessionRow 的标记共用 `hasAnyRunningSession`：否则「队列待执行」的会话会被
   // 降到 6s 慢节奏，标记与真实状态的收敛变慢。
@@ -1342,6 +1360,9 @@ export default function App() {
   /// 完整对象（`user_content`/`images`/`phase`），而会话列表里的 `active_run` 只是摘要，
   /// 必须再拉一次 `/api/active-run` 与完整历史。复用同一条路径可避免第二套恢复逻辑漂移。
   function adoptRunningRunForCurrentSession(list) {
+    // 切换在途：`currentIdRef` 还指着上一个会话，而它可能正有任务在跑 —— 接管下去就是把
+    // 别的会话（乃至别的工作区）的运行内容写进新会话视图。等切换完成后下一轮轮询再接管。
+    if (sessionSwitchRef.current) return
     if (busyRef.current) return
     const sid = currentIdRef.current
     if (!sid) return
@@ -1389,6 +1410,8 @@ export default function App() {
   ///   该会话消息，把结果呈现出来。
   async function resyncFromServer() {
     if (resyncBusyRef.current) return
+    // 切换在途：sid/runId 都还指向上一个会话，此刻重建流就是把旧会话的事件灌进新视图。
+    if (sessionSwitchRef.current) return
     const sid = currentIdRef.current
     const runId = activeRunRef.current
     if (!sid || !runId) return
@@ -1528,26 +1551,54 @@ export default function App() {
       { since: 0, onClose: (reason) => { if (reason !== 'terminal') streamClosedRef.current = reason } })
   }
 
+  /// 按**目标会话**的 cwd 重刷工具清单与「可用 / 未启用」标注来源。
+  ///
+  /// 必须显式传 `session.cwd`，不能读 `currentCwdRef`：`setCurrent(s)` 要等一次渲染，
+  /// 此刻 ref 里还是上一个项目，标注就会挂错工作区（用户看到的「可用」是别的项目的白名单）。
+  /// 拉不到时**撤掉标注**（`policy_source = null`）而不是保留旧标注：宁可不标注，
+  /// 也不能把上一个项目的结论留在新会话里。
+  function refreshToolsForSession(session, epoch) {
+    getTools(session.cwd).then((r) => {
+      // 切走两次以上（代际变了）时丢弃过期响应，否则上一个会话的标注会盖掉当前会话的
+      if (sessionEpochRef.current !== epoch) return
+      setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
+      setToolsPolicySource(r.policy_source || null)
+    }).catch(() => {
+      if (sessionEpochRef.current === epoch) setToolsPolicySource(null)
+    })
+  }
+
+  /// 会话切换时的**工作区级**展示状态复位。
+  ///
+  /// 这三项都在「工具」弹窗里展示，且都按 `cwd` 取值（与会话是两码事）：
+  /// 工具白名单标注、项目规则（AGENTS.md + .coder/rules）、可用子代理类型。
+  /// 不复位就会出现最坏形态：弹窗开着时切了会话 → 弹窗里写的是**上一个项目**的规则与子代理，
+  /// 用户据此判断「这个项目能用什么」。置空是显式的「未知」，不是「没有」（弹窗文案已区分）。
+  /// 它们会在打开弹窗时重新拉取（见 `openTools`），所以这里只需置空。
+  function resetWorkspaceScopedView() {
+    setToolsPolicySource(null)
+    setWsRules(null)
+    setWsAgents(null)
+    setMention(null)
+    setMentionItems([])
+    // 错误条：上一个会话的业务错误（如「上次任务已中断」）不属于新会话；
+    // 但**失联横幅不能清**（状态机只在首次失败时写文案，外部清掉就再也不会回来）。
+    if (shouldClearSessionError({ offline: bannerMachine.isOffline() })) setError('')
+  }
+
   async function openSession(s) {
     // 会话代际：并发切换时后到响应必须丢弃，否则旧会话内容会覆盖新会话视图
     const myEpoch = ++sessionEpochRef.current
+    // 切换在途闸门：闸门内 `currentIdRef` 还指着上一个会话，所有以它为前掉的异步回调
+    // （列表轮询接管运行中任务、心跳重对齐、已删除探针）必须让位。见 `sessionSwitchRef` 声明。
+    sessionSwitchRef.current = true
     // 保存当前会话草稿、恢复目标会话草稿（输入框按会话隔离）
     saveDraft(current?.id)
     restoreDraft(s.id)
     setCurrent(s)
-    // 工具清单按工作区相关（MCP / 插件的连接状态与工具集合可能随工作区不同），
-    // 切会话后重刷，避免继续显示上一个工作区的状态。
-    // 这里必须显式传**目标会话**的 cwd 而不是读 currentCwdRef：`setCurrent(s)` 还要等一次渲染，
-    // 此刻 ref 里是上一个项目，标注就会挂错工作区（用户看到的「可用」是别的项目的白名单）。
-    getTools(s.cwd).then((r) => {
-      // 切走两次以上时丢弃过期响应，否则上一个会话的标注会盖掉当前会话的
-      if (sessionEpochRef.current !== myEpoch) return
-      setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
-      setToolsPolicySource(r.policy_source || null)
-    }).catch(() => {
-      // 同 refreshTools：拉不到就撤掉标注，别让上一个工作区的「可用」留在这个会话里
-      if (sessionEpochRef.current === myEpoch) setToolsPolicySource(null)
-    })
+    // 工作区级展示状态（工具标注 / 项目规则 / 子代理清单）先按新会话复位，再按新工作区重拉
+    resetWorkspaceScopedView()
+    refreshToolsForSession(s, myEpoch)
     allFilesRef.current = null
     closeRunSub() // 切走旧会话订阅；后台任务不受影响
     resetBlocks()
@@ -1611,7 +1662,10 @@ export default function App() {
     saveDraft(current?.id)
     // 新建会话：递增会话代际使在途的旧会话响应/事件全部过期；并完整复位回合状态，
     // 否则旧回合的 blocks/子代理窗口/busy/打字机队列会泄漏到新会话视图（"新会话附加在老会话上"）
-    sessionEpochRef.current += 1
+    const myEpoch = ++sessionEpochRef.current
+    // 切换在途闸门：从此刻到新会话提交渲染之间，`currentIdRef` 还指着上一个会话而代际
+    // 已经递增 —— 轮询/心跳若在这段窗口里动作，会把上一个会话的运行中任务接管进新会话视图。
+    sessionSwitchRef.current = true
     try {
       const s = await createSession(cwd)
       setShowNew(false)
@@ -1632,6 +1686,10 @@ export default function App() {
       setCurrent(s); setMessages([])
       // 新会话：输入区清空（草稿隔离——不继承上一个会话的未发送内容）
       restoreDraft(s.id)
+      // 工作区级展示状态（工具白名单标注 / 项目规则 / 子代理清单）按**新会话的工作区**重建：
+      // 否则新会话里会留着刚离开的那个项目的「可用」结论（用户报的「新对话里有其他工作区的残留信息」）。
+      resetWorkspaceScopedView()
+      refreshToolsForSession(s, myEpoch)
       setBusy(false); setRunPhase(null)
       setSessionTokens(emptyTokens())
       // 撤销条 / 撤销结果说明 / 排队面板都是**会话级**的：新建会话必须复位，
@@ -1663,6 +1721,8 @@ export default function App() {
   /// 别处删除后继续渲染则是把幽灵会话当成用户当前的工作。所以撤销状态一并清掉。
   function dropCurrentView(sessionId) {
     sessionEpochRef.current += 1 // 在途响应与旧回合事件全部作废
+    // 与切会话同理：从此刻到 `current` 置空提交渲染之间，refs 还指着刚被丢弃的会话。
+    sessionSwitchRef.current = true
     closeRunSub()
     delete draftsRef.current[sessionId]  // 会话没了，草稿不再有归属
     turnNoRef.current += 1               // 回合代际递增：旧回合收尾不得再触碰视图
@@ -1680,6 +1740,7 @@ export default function App() {
       const isCurrent = current?.id === s.id
       if (isCurrent) {
         sessionEpochRef.current += 1 // 删除当前会话：先让在途响应作废，再发请求
+        sessionSwitchRef.current = true   // 删库期间不得被轮询接管该会话的运行中任务
         closeRunSub()
       }
       await deleteSession(s.id)
@@ -2627,7 +2688,12 @@ export default function App() {
               })()}
 
             </div>
-            <div className="messages">
+            {/* 消息区容器带**会话级 key**（见 `sessionScope.js::messagesPaneKey`）：
+                换会话（含新建）时 React 会卸载旧容器并挂载新容器，而不是就地 diff。
+                这是「新会话里不能出现上一个会话的残留内容」的结构保证：残留节点无论什么
+                来历（React 自己的、或外部脚本/浏览器扩展插进去的），都随子树一起被摘掉。
+                key 只在会话 id 变化时变，所以同一会话内的流式重渲染不受影响。 */}
+            <div className="messages" key={messagesPaneKey(current?.id)}>
               <div className="messages-inner">
                 {busy && blocks.length > 0 ? (() => {
                   // 只保留到「本轮用户输入」为止的历史，其后由 blocks（本轮实时渲染）接续。
