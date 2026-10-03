@@ -50,7 +50,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// 项目级工具配置文件名（位于 `<工作区根>/.coder/` 下）。
 pub const CONFIG_FILE: &str = "tools.json";
@@ -117,13 +117,44 @@ pub fn group_of(name: &str) -> &'static str {
     }
 }
 
-/// 配置来源：项目文件，或「无文件 → 内置最小默认」。
+/// 配置来源：项目文件，或「确实没有文件 → 内置最小默认」。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// `<工作区根>/.coder/tools.json` 生效中。
+    /// `<工作区根>/.coder/tools.json` 存在（不论其中是否有问题）。
     Project(PathBuf),
-    /// 该工作区没有配置文件（或文件不可用），使用 [`DEFAULT_ENABLED`]。
+    /// 该工作区**根本没有**这个文件。注意：文件存在但内容有问题时**不是**这一支——
+    /// 报成「无文件」会让界面显示「尚无配置，用内置最小默认」，与用户看到的事实相反，
+    /// 那正是「我明明改了却没生效」最误导人的一种提示。
     Default,
+}
+
+/// 配置文件里的一处问题。
+///
+/// **为什么要有它**：工具开关的失效方式大多是**静默**的——旧实现整份反序列化，
+/// 任一字段写错就整份丢弃、回落到三个工具（实测：某工作区把 MCP 段写成数组
+/// `"mcp": []`，于是连写对的 `tools` 也一起不生效了），而用户只会看到
+/// 「我把 run_command 加进去了，它还说没有这个工具」。
+/// 把问题**原样带到视图与日志**，是让这种静默失效变成可自查的提示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigProblem {
+    /// 出问题的字段名（`tools` / `mcp` / `<整个文件>` / 未知键）。
+    pub field: String,
+    /// 人可读说明：出了什么问题、这一部分被当成什么处理。
+    pub detail: String,
+}
+
+impl ConfigProblem {
+    fn new(field: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// `字段：说明` 一行式，供日志与界面直接展示。
+    pub fn line(&self) -> String {
+        format!("{}：{}", self.field, self.detail)
+    }
 }
 
 /// MCP 工具的启用状态：静态白名单，或「全部可用」。
@@ -177,33 +208,30 @@ pub struct ToolPolicy {
     /// MCP 工具的启用状态。独立一轴：内置白名单管不到外部工具，反之亦然。
     mcp: McpState,
     source: Source,
+    /// 读配置时发现的问题（空 = 一切正常）。**必须带出来**，否则失效是静默的。
+    problems: Vec<ConfigProblem>,
 }
 
 /// 配置文件里的 MCP 段（`{"static": bool, "tools": [...]}`）。
 ///
 /// `static` 等于默认值（`true`）时**不写进文件**：那是默认状态，写出来只是噪音
-/// （缺字段时的 serde 默认值就是它）。只有 `static: false` 会被写出——那是「显式放弃
+/// （缺字段时的处理就是默认值）。只有 `static: false` 会被写出——那是「显式放弃
 /// 白名单」，必须落盘，否则重启后又回到静态空清单。
 ///
 /// `static: false` 时 `tools` 被**忽略但照样保留**在文件里：那样「临时关掉白名单」再打开时
 /// 勾选不会丢。这是有意为之，不是冗余数据。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// 同样**不实现 `Deserialize`**（理由见 [`ConfigFile`]）：读取一律走 [`parse_policy`]。
+#[derive(Debug, Clone, Serialize)]
 pub struct McpSelection {
-    #[serde(
-        default = "default_mcp_static",
-        rename = "static",
-        skip_serializing_if = "is_default_mcp_static"
-    )]
+    #[serde(rename = "static", skip_serializing_if = "is_default_mcp_static")]
     pub static_only: bool,
     /// 静态模式下放行的 MCP 工具全名。
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
 }
 
-fn default_mcp_static() -> bool {
-    DEFAULT_MCP_STATIC
-}
-
+/// 静态是默认值 → 不写进文件（写了只是噪音，缺字段时的处理就是它）。
 fn is_default_mcp_static(v: &bool) -> bool {
     *v == DEFAULT_MCP_STATIC
 }
@@ -224,7 +252,13 @@ impl Default for McpSelection {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// 落盘用的文件形状（**只用于写**）。
+///
+/// 故意**不实现 `Deserialize`**：读路径是 [`parse_policy`] 的按轴解析，而只要这个结构
+/// 能反序列化，就一定有人会回到「整份反序列化」的写法——那时一个字段类型不符
+/// （实测：`"mcp": []`）就会让整份配置连带丢失，而用户只看到「我改了却没生效」。
+/// 去掉反序列化后，那个 bug 在编译期就不成立。
+#[derive(Serialize)]
 struct ConfigFile {
     /// `None` = 文件里没写这个字段 → 按 [`DEFAULT_ENABLED`] 处理，而不是按空集处理。
     /// 这样「写了文件但只改了别的字段」不会把工具一次性全关掉。
@@ -235,14 +269,221 @@ struct ConfigFile {
     mcp: Option<McpSelection>,
 }
 
+/// 内置轴的默认集合。
+fn default_enabled_set() -> BTreeSet<String> {
+    DEFAULT_ENABLED.iter().map(|s| s.to_string()).collect()
+}
+
+/// 把 JSON 数组里能当工具名用的项挑出来；顺带把非字符串项报成问题。
+///
+/// 不因为「有一个数字」就丢掉整个数组：丢掉整份清单正是「我写了却不生效」的成因。
+fn strings_of(
+    value: &serde_json::Value,
+    field: &str,
+    problems: &mut Vec<ConfigProblem>,
+) -> Vec<String> {
+    let Some(items) = value.as_array() else {
+        problems.push(ConfigProblem::new(
+            field,
+            format!(
+                "应当是字符串数组，实际是 {}。该部分按默认处理",
+                json_type_name(value)
+            ),
+        ));
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    let mut skipped = 0usize;
+    for item in items {
+        match item.as_str() {
+            Some(s) => out.push(s.to_string()),
+            None => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        problems.push(ConfigProblem::new(
+            field,
+            format!("有 {skipped} 项不是字符串，已忽略；其余照常生效"),
+        ));
+    }
+    out
+}
+
+/// JSON 值的类型名（错误提示里要说清「收到的是什么」）。
+fn json_type_name(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "布尔值",
+        serde_json::Value::Number(_) => "数字",
+        serde_json::Value::String(_) => "字符串",
+        serde_json::Value::Array(_) => "数组",
+        serde_json::Value::Object(_) => "对象",
+    }
+}
+
+/// 解析 `mcp` 段（宽容：写错只影响这一轴，并留下问题记录）。
+fn parse_mcp_section(value: &serde_json::Value, problems: &mut Vec<ConfigProblem>) -> McpState {
+    let Some(obj) = value.as_object() else {
+        problems.push(ConfigProblem::new(
+            MCP_KEY,
+            format!(
+                "应当是对象 `{{\"{MCP_STATIC_KEY}\": true, \"tools\": [\"mcp__server__tool\"]}}`，实际是 {}。\
+                 该轴按默认处理（静态白名单 + 空清单）",
+                json_type_name(value)
+            ),
+        ));
+        return McpState::default_selection();
+    };
+    let static_only = match obj.get(MCP_STATIC_KEY) {
+        None => DEFAULT_MCP_STATIC,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(other) => {
+            problems.push(ConfigProblem::new(
+                format!("{MCP_KEY}.{MCP_STATIC_KEY}"),
+                format!(
+                    "应当是布尔值，实际是 {}；按默认（静态白名单）处理",
+                    json_type_name(other)
+                ),
+            ));
+            DEFAULT_MCP_STATIC
+        }
+    };
+    let tools = match obj.get(TOOLS_KEY) {
+        None => Vec::new(),
+        Some(v) => strings_of(v, &format!("{MCP_KEY}.{TOOLS_KEY}"), problems),
+    };
+    // 段内的未知键也点出来：写错键名（如 `enabled`）的人正是不知道它没被读。
+    for key in obj.keys() {
+        if key != MCP_STATIC_KEY && key != TOOLS_KEY {
+            problems.push(ConfigProblem::new(
+                format!("{MCP_KEY}.{key}"),
+                "未知字段，已忽略（本段只认 static 与 tools）",
+            ));
+        }
+    }
+    McpState {
+        static_only,
+        enabled: tools
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+    }
+}
+
+/// 解析一份配置文件文本。
+///
+/// **两条轴各自独立解析**（而不是整份反序列化）：一处写错只影响它自己，
+/// 其余部分照常生效，并留下 [`ConfigProblem`] 供视图与日志展示。
+///
+/// 旧实现是 `serde_json::from_str` 整份反序列化，任一字段类型不符
+/// 就整份丢弃、回落到三个工具。实测（2026-10-04）某个 agent 把 MCP 段写成数组
+/// `"mcp": []`，于是连写对的 `tools` 也一起不生效——用户视角是「工具开关生效有问题」。
+///
+/// 不接受「顶层不是 JSON」这种情况的宽容处理：那不是字段写法问题，无从猜意图。
+fn parse_policy(path: &Path, raw: &str) -> ToolPolicy {
+    let source = Source::Project(path.to_path_buf());
+    let mut problems: Vec<ConfigProblem> = Vec::new();
+
+    let value: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(e) => {
+            problems.push(ConfigProblem::new(
+                "<整个文件>",
+                format!(
+                    "不是合法 JSON（{e}）。本工作区按内置最小默认处理，只启用：{}",
+                    DEFAULT_ENABLED.join(" / ")
+                ),
+            ));
+            return ToolPolicy {
+                enabled: default_enabled_set(),
+                mcp: McpState::default_selection(),
+                source,
+                problems,
+            };
+        }
+    };
+
+    let Some(obj) = value.as_object() else {
+        problems.push(ConfigProblem::new(
+            "<整个文件>",
+            format!(
+                "顶层应当是对象（形如 `{{\"{TOOLS_KEY}\": [...]}}`），实际是 {}。\
+                 本工作区按内置最小默认处理",
+                json_type_name(&value)
+            ),
+        ));
+        return ToolPolicy {
+            enabled: default_enabled_set(),
+            mcp: McpState::default_selection(),
+            source,
+            problems,
+        };
+    };
+
+    // ---- 内置轴 ----
+    let enabled: BTreeSet<String> = match obj.get(TOOLS_KEY) {
+        None => {
+            // 写了文件但没写 `tools` 字段：等价于「没做裁剪声明」，用最小默认。
+            // MCP 段照常解析（用户可以只配 MCP 而不写内置白名单）。
+            problems.push(ConfigProblem::new(
+                TOOLS_KEY,
+                format!(
+                    "缺少该字段，内置工具按最小默认处理，只启用：{}",
+                    DEFAULT_ENABLED.join(" / ")
+                ),
+            ));
+            default_enabled_set()
+        }
+        Some(v) => strings_of(v, TOOLS_KEY, &mut problems)
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+    };
+
+    // ---- MCP 轴（独立于上一轴）----
+    let mcp = match obj.get(MCP_KEY) {
+        None => McpState::default_selection(),
+        Some(v) => parse_mcp_section(v, &mut problems),
+    };
+
+    // 顶层未知键：不阻止任何字段生效，但必须点出来——写错键名的人正是不知道它没被读。
+    for key in obj.keys() {
+        if key != TOOLS_KEY && key != MCP_KEY {
+            problems.push(ConfigProblem::new(
+                key.clone(),
+                format!("未知的顶层字段，已忽略（本文件只认 {TOOLS_KEY} 与 {MCP_KEY}）"),
+            ));
+        }
+    }
+
+    for p in &problems {
+        tracing::warn!(path = %path.display(), "项目工具配置有问题：{}", p.line());
+    }
+
+    ToolPolicy {
+        enabled,
+        mcp,
+        source,
+        problems,
+    }
+}
+
 impl ToolPolicy {
     /// 内置最小默认（无配置文件时的取值）。
     pub fn default_minimal() -> Self {
         Self {
-            enabled: DEFAULT_ENABLED.iter().map(|s| s.to_string()).collect(),
+            enabled: default_enabled_set(),
             mcp: McpState::default_selection(),
             source: Source::Default,
+            problems: Vec::new(),
         }
+    }
+
+    /// 读配置时发现的问题（空 = 一切正常）。
+    pub fn problems(&self) -> &[ConfigProblem] {
+        &self.problems
     }
 
     /// 全部内置与全部 MCP 工具都启用的策略：**仅测试用**的「未裁剪」基准。
@@ -255,6 +496,7 @@ impl ToolPolicy {
             enabled: gated_names().into_iter().collect(),
             mcp: McpState::unrestricted(),
             source: Source::Default,
+            problems: Vec::new(),
         }
     }
 
@@ -422,8 +664,24 @@ pub fn config_path(cwd: &str) -> PathBuf {
         .join(CONFIG_FILE)
 }
 
-/// 读取并解析某工作区的策略。**任何异常都回落到最小默认**，绝不回落到「全开」：
+/// 本工作区工具配置的**文件指纹**，用于「改过才重建工具集合」的变更检测。
+///
+/// 与 `mcp.json` / `plugins.json` 的热重载共用同一原语（[`crate::hot_reload::fingerprint_of`]）：
+/// 只做一次 `metadata`，**不读盘、不解析**。agent 的每个工具轮都会查它一次，
+/// 所以稳态开销必须可忽略；只有指纹真的变了才值得重建下发集合
+/// （重建要克隆全部 MCP / 插件定义并序列化缓存键）。
+///
+/// 判定「变过」用（mtime, 大小）而不是内容 hash：配置文件是几行 JSON，人手动保存、
+/// 或经 `POST /api/tools/policy` 落盘，两者都会改动 mtime；不需要知道「变了什么」。
+pub fn fingerprint(cwd: &str) -> crate::hot_reload::FileFingerprint {
+    crate::hot_reload::fingerprint_of(&config_path(cwd))
+}
+
+/// 读取并解析某工作区的策略。**任何异常都回落到最小默认**，决不回落到「全开」：
 /// 配置文件损坏时静默放开命令执行，比少给几个工具危险得多。
+///
+/// 回落是**按轴**的：一处写错只影响它自己（见 [`parse_policy`]），并且问题会记进
+/// [`ToolPolicy::problems`] 带到视图上，不让失效变成静默。
 pub fn resolve(cwd: &str) -> ToolPolicy {
     let path = config_path(cwd);
     let bytes = match std::fs::read(&path) {
@@ -439,58 +697,7 @@ pub fn resolve(cwd: &str) -> ToolPolicy {
     // 用 `read_to_string` 会当成解析失败，症状是「明明写了 run_command 却用不了」
     // （数据目录的 mcp.json 就因 BOM 整份被静默丢弃过，见 hard_facts 的编码条目）。
     let raw = crate::tools::encoding::decode_file_bytes(&bytes).text;
-    let parsed: ConfigFile = match serde_json::from_str(&raw) {
-        Ok(parsed) => parsed,
-        Err(e) => {
-            tracing::warn!(path = %path.display(), "项目工具配置不是合法 JSON，按最小默认处理: {e}");
-            return ToolPolicy::default_minimal();
-        }
-    };
-    let tools = match parsed.tools {
-        Some(tools) => tools,
-        None => {
-            // 写了文件但没写 `tools` 字段：等价于「没做裁剪声明」，用最小默认，
-            // 并把来源记成该文件——设置页要能显示「这份文件正在生效」。
-            // MCP 段照常解析（用户可以只配 MCP 而不写内置白名单）。
-            tracing::warn!(
-                path = %path.display(),
-                "项目工具配置缺少 `{TOOLS_KEY}` 字段，按最小默认处理"
-            );
-            return ToolPolicy {
-                enabled: DEFAULT_ENABLED.iter().map(|s| s.to_string()).collect(),
-                mcp: mcp_state(parsed.mcp),
-                source: Source::Project(path),
-            };
-        }
-    };
-    let enabled: BTreeSet<String> = tools
-        .into_iter()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .collect();
-    ToolPolicy {
-        enabled,
-        mcp: mcp_state(parsed.mcp),
-        source: Source::Project(path),
-    }
-}
-
-/// 配置里的 MCP 段 → 运行期状态。缺席 = 默认选择（静态 + 空清单）。
-///
-/// 名字照原样收进集合（去空白、丢空项）：**不校验前缀**。理由与写入侧相反——读取要宽容，
-/// 手改文件是正当用法，一个多写的怪名字只会导致该名字永不匹配（无副作用），
-/// 而在这里报错会把整份配置变成「不生效」，用户看到的却是「我明明写了」。
-fn mcp_state(sel: Option<McpSelection>) -> McpState {
-    let sel = sel.unwrap_or_default();
-    McpState {
-        static_only: sel.static_only,
-        enabled: sel
-            .tools
-            .into_iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect(),
-    }
+    parse_policy(&path, &raw)
 }
 
 /// 校验并写入某工作区的 `.coder/tools.json`（内置白名单 + MCP 段）。
@@ -870,6 +1077,111 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 回归：**一个字段写错，不得让整份配置失效**。
+    ///
+    /// 实测来源（2026-10-04，`D:/MyFiles/workspace/go/octopus/.coder/tools.json`）：某个
+    /// agent 为了「规避键名不确定」同时写了 `tools` 与 `builtin` 两个键，并把 MCP 段写成
+    /// `"mcp": []`（数组）。旧实现整份反序列化，`[]` 无法变成
+    /// `Option<McpSelection>` → **整个文件解析失败** → 回落到最小默认（只有三个工具）。
+    /// 用户视角就是「我明明把 run_command 加进去了，它还是说没有这个工具」——
+    /// 也就是「工具开关生效有问题」。
+    ///
+    /// 修法：两条轴**各自独立解析**，一处坏只影响它自己，并把问题原样报出来。
+    /// 本用例同时钉住三件事：`tools` 生效、未知键被报告、MCP 段的问题被报告。
+    #[test]
+    fn 一个字段写错不影响另一条轴() {
+        let dir = temp_dir("partial-bad");
+        std::fs::create_dir_all(dir.join(".coder")).unwrap();
+        std::fs::write(
+            dir.join(".coder").join(CONFIG_FILE),
+            r#"{
+  "tools": ["list_dir","read_file","write_file","edit_file","run_command","run_background"],
+  "builtin": ["list_dir","read_file"],
+  "mcp": []
+}"#,
+        )
+        .unwrap();
+
+        let policy = resolve(dir.to_str().unwrap());
+        // ① tools 轴必须照常生效（这是用户的真实意图，不能被 mcp 段带崩）
+        assert_eq!(
+            policy.enabled(),
+            vec![
+                "edit_file",
+                "list_dir",
+                "read_file",
+                "run_background",
+                "run_command",
+                "write_file"
+            ],
+            "tools 数组必须生效"
+        );
+        assert!(policy.is_allowed("run_command"), "写进白名单的工具必须可用");
+        // ② MCP 段写错 → 只有该段回落默认（静态 + 空清单），并报出问题
+        assert!(policy.mcp().is_static());
+        assert!(policy.mcp().enabled().is_empty());
+        let problems = policy.problems();
+        assert!(
+            problems.iter().any(|p| p.field == "mcp"),
+            "MCP 段的问题必须被报出来: {problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.field == "builtin"),
+            "未知键（builtin）也要点出来，否则用户永远不知道它没被读: {problems:?}"
+        );
+        // ③ 文件确实存在 → 来源必须是 project（旧实现在这里报 default，
+        //    界面显示「尚无文件，用内置最小默认」，与用户看到的事实矛盾）
+        assert_eq!(
+            policy.source(),
+            &Source::Project(config_path(dir.to_str().unwrap())),
+            "文件存在就不能报「无配置文件」"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 整份文件不是 JSON 时，同样要报出问题（而不是静默按默认处理）。
+    #[test]
+    fn 非法json也记下问题() {
+        let dir = temp_dir("invalid-json-problem");
+        std::fs::create_dir_all(dir.join(".coder")).unwrap();
+        std::fs::write(dir.join(".coder").join(CONFIG_FILE), "{ not json").unwrap();
+        let policy = resolve(dir.to_str().unwrap());
+        assert_eq!(
+            policy.enabled(),
+            vec!["list_dir", "read_file", "write_file"]
+        );
+        assert!(
+            !policy.problems().is_empty(),
+            "解析失败必须留下问题记录，否则用户只会看到「没生效」"
+        );
+        assert_eq!(
+            policy.source(),
+            &Source::Project(config_path(dir.to_str().unwrap()))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 无文件 / 配置正常时 `problems` 必须为空——否则界面会常驻一条假警告。
+    #[test]
+    fn 正常配置没有问题记录() {
+        let dir = temp_dir("no-problems");
+        assert!(
+            resolve(dir.to_str().unwrap()).problems().is_empty(),
+            "无文件时不该有问题记录"
+        );
+        save(
+            dir.to_str().unwrap(),
+            &["read_file".into()],
+            &McpSelection::new(false, Vec::new()),
+        )
+        .unwrap();
+        assert!(
+            resolve(dir.to_str().unwrap()).problems().is_empty(),
+            "自己写出的文件必须能被自己无误解析"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn 写了清单就按清单来() {
         let dir = temp_dir("written");
@@ -1038,6 +1350,7 @@ mod tests {
             enabled: BTreeSet::new(),
             mcp: McpState::default_selection(),
             source: Source::Default,
+            problems: Vec::new(),
         };
         let deny_empty = empty.deny_reason("read_file").unwrap();
         assert!(

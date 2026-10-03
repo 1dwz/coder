@@ -146,6 +146,12 @@ pub(super) async fn get_tool_policy(
         "mcp_available": mcp_available,
         // 已保存但当前不可用（server 未连接 / 已被移除）的名字：保存时**必须原样带回**
         "mcp_unavailable": mcp_unavailable,
+        // 读配置时发现的问题（空数组 = 一切正常）。
+        //
+        // **必须下发**：开关的失效方式大多是静默的——一个字段写错就可能让整份清单
+        // 或其中一条轴回落默认，而用户只会看到「我改了却没生效」。
+        // 把问题带到界面上，他才知道是写法不对而不是功能坏了。
+        "problems": policy.problems(),
         "external_note": "插件工具（ex__ 前缀）不受本清单约束：它们的开关在数据目录 \
                           plugins.json。MCP 工具连不连接由 mcp.json 决定，但能不能用还受上面的 \
                           MCP 白名单约束。",
@@ -194,7 +200,7 @@ pub(super) async fn put_tool_policy(
                 enabled = ?policy.enabled(),
                 mcp_static = policy.mcp().is_static(),
                 mcp_enabled = ?policy.mcp().enabled(),
-                "项目工具白名单已更新（下一轮任务即生效）"
+                "项目工具白名单已更新（正在运行的任务从下一轮工具调用起立即生效）"
             );
             Json(serde_json::json!({
                 "ok": true,
@@ -361,6 +367,77 @@ mod tests {
             !std::path::Path::new(&cwd).exists(),
             "拒绝写入时不得把删掉的目录（或其 .coder/）重建出来"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 写错的配置必须**可见**：视图要带出问题列表，否则用户只会看到「改了没生效」。
+    ///
+    /// 复现来源：某工作区把 MCP 段写成数组 `"mcp": []`，旧实现整份反序列化失败、
+    /// 连写对的 `tools` 也一起不生效，而视图上毫无提示。
+    #[tokio::test]
+    async fn 视图带出配置问题() {
+        let (state, dir) = crate::test_support::state("policy-problems");
+        let project = dir.join("proj3");
+        std::fs::create_dir_all(project.join(".coder")).unwrap();
+        let cwd = project.to_str().unwrap().to_string();
+
+        // 正常配置：不得有假警告
+        tool_policy::save(
+            &cwd,
+            &["read_file".into()],
+            &tool_policy::McpSelection::new(true, Vec::new()),
+        )
+        .unwrap();
+        let body = crate::test_support::json_body(
+            get_tool_policy(
+                State(state.clone()),
+                AxumQuery(PolicyQuery {
+                    cwd: Some(cwd.clone()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            body["problems"],
+            serde_json::json!([]),
+            "自写的配置不该有问题"
+        );
+
+        // 写坏 mcp 段（数组）+ 一个未知顶层键
+        std::fs::write(
+            tool_policy::config_path(&cwd),
+            r#"{"tools":["read_file","run_command"],"builtin":["read_file"],"mcp":[]}"#,
+        )
+        .unwrap();
+        let body = crate::test_support::json_body(
+            get_tool_policy(
+                State(state),
+                AxumQuery(PolicyQuery {
+                    cwd: Some(cwd.clone()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        // tools 轴照常生效
+        assert_eq!(
+            body["enabled"],
+            serde_json::json!(["read_file", "run_command"]),
+            "一处写错不得让整份清单失效: {body}"
+        );
+        // 问题列表要同时点出 mcp 段与未知键，且要有一句人话
+        let problems = body["problems"].as_array().unwrap();
+        let fields: Vec<&str> = problems
+            .iter()
+            .map(|p| p["field"].as_str().unwrap())
+            .collect();
+        assert!(fields.contains(&"mcp"), "要点出 mcp 段: {problems:?}");
+        assert!(fields.contains(&"builtin"), "要点出未知键: {problems:?}");
+        for p in problems {
+            let detail = p["detail"].as_str().unwrap();
+            assert!(!detail.is_empty(), "每条问题都要能给用户看的说明: {p}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
