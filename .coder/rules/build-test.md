@@ -126,12 +126,25 @@ agent 在 coder 内执行任务
 
 ### 固定资源与产物
 
-- Pake 图标：`assets\app-icon.ico`。
+- Pake 图标：`assets\app-icon.ico`。**2026-10-03 已换为原创图标**（终端提示符 `>_` + 蓝紫渐变圆角方块，7 档尺寸 16/24/32/48/64/128/256，纯几何绘制、无外部素材）。
+  换图标后**必须重跑 Pake 打包**，否则安装器内仍是旧图标。
 - Pake 输出目录：`dist\pake`。
 - `dist\pake` **只保留**安装器 `Coder.msi`；独立 `Coder.exe` 不需要，必须删除，避免与服务端 `dist\coder\coder.exe` 混淆。
 - 服务端程序仍是：`dist\coder\coder.exe`。
 
 ### 前端壳编译命令
+
+**脚本路径（2026-10-03 实测纠正，勿再写旧路径）**：`build-pake.ps1` 在
+**`D:\MyFiles\workspace\skills\pake-webapp\scripts\build-pake.ps1`**。
+旧文档写的 `%APPDATA%\coder\skills\pake-webapp\scripts\...` **整个目录不存在**
+（数据目录下没有 `skills\`，程序也不内置技能），照它执行会直接报「找不到脚本」。
+不确定时先 `Test-Path`，可用 `-CheckOnly` 只查环境（node/pake/rust）。
+
+**实测耗时**：冷编译约 **3.3 分钟**（首次会下载并编译 Rust 壳）——必须用 `run_background`，
+不要用默认 60s 同步超时。实测产物：`Coder.msi` 约 **3.4 MB**、`Coder.exe` 约 **8.5 MB**（后者按约定删除）。
+
+**执行前先记录 `dist\coder\coder.exe` 的哈希**，构建后比对以验证「未被覆盖」（验收 5）。
+该脚本会在 OutDir 下建 `src-tauri/` 等目录（`dist/` 已被 `.gitignore` 忽略，不污染仓库）。
 
 在项目根目录执行以下命令。命令会加载 MSVC 环境，使用本机 MSVC Rust 工具链，并启用系统托盘与关闭隐藏功能：
 
@@ -146,7 +159,7 @@ foreach ($line in $envLines) {
 $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
 $env:PAKE_USE_CN_MIRROR = '1'
 
-pwsh C:\Users\Administrator\AppData\Roaming\coder\skills\pake-webapp\scripts\build-pake.ps1 `
+pwsh D:\MyFiles\workspace\skills\pake-webapp\scripts\build-pake.ps1 `
   -Url "http://127.0.0.1:7610" `
   -Name "Coder" `
   -OutDir "D:/MyFiles/workspace/rust/coder/dist/pake" `
