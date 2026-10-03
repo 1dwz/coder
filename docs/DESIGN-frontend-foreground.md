@@ -300,3 +300,44 @@ status ∈ {pending, running}?
 - 手工验证：发一条长任务 → 切到别的标签页停留 1 分钟以上 → 切回：
   应立刻看到进度继续（或直接呈现已完成结果），**无需 F5**。
 - 端到端（真断网，见 §2.5）：CDP 置 offline → 任务服务端跑完 → 恢复 → 页面自动呈现结果。
+
+## 7. 会话切换的视图卫生（2026-10-04 补：用户报「新对话里出现其他工作区的残留信息」）
+
+**现象**：新建会话后消息区里仍显示上一个会话的一串工具卡片，新会话的空状态被挤到卡片
+下方紧贴输入框。截图经像素级核对（PIL 逐行墨迹带 + 亮度扫描）：卡片与空状态
+**同一容器、同一水平中心**（x≈1011，即 `max-width:820px` 的 `.messages-inner`），
+输入框是另一容器（更宽，x≈691–1339）；整屏**无滚动条**（内容 716px < 容器 800px）。
+这两条一起排除了「陈旧像素」的可能——残留卡片是**真实布局内容**，即容器里确实多出了节点。
+
+两类成因，逐一根治：
+
+1. **DOM 残留**：`.messages` 原先只做就地 diff。现在带**会话级 key**
+   （`sessionScope.js::messagesPaneKey`）：
+   - 不同会话 ⇒ 不同 key ⇒ React 卸载旧容器并挂载新容器，残留节点无论来历
+     （React 自己的、或外部脚本/扩展插入的）都随子树一起被摘掉；
+   - 同一会话 ⇒ key 不变 ⇒ 流式重渲染不重建 DOM（否则滚动位置会跳、打字机被打断）。
+   - 无会话时的键是 `no-session`（带 `session:` 前缀，故不与任何真实会话 id 相撞）。
+2. **状态残留**：工具白名单标注（`toolsPolicySource`）、项目规则（`wsRules`）、
+   可用子代理（`wsAgents`）都按 **cwd** 取值，与会话是两码事。切/建会话必须
+   `resetWorkspaceScopedView()` 置空，并用 `refreshToolsForSession(session, myEpoch)`
+   按**目标会话的 cwd** 重拉（显式传 cwd，不读 `currentCwdRef`：它要等一次渲染，
+   读它会把标注挂到上一个项目上）。错误条一并清，但**失联横幅不能清**——
+   `connectivity.js::createBannerMachine` 只在首次失败时写文案，外部清空后
+   「与服务器失联」永久消失；判据固化在 `sessionScope.js::shouldClearSessionError`。
+
+**切换在途闸门**（同类残留的另一条路径）：`currentIdRef` 在**渲染期**才更新，而切会话要
+`await createSession/openSession` 之后才提交渲染。这段窗口里 `sessionEpochRef` **已经**递增、
+`currentIdRef` 还指着上一个会话，于是「代际一致 + id 就是当前会话」的守卫会误判为
+「这些在途回调仍代表当前视图」。受影响的三处都加 `if (sessionSwitchRef.current) return`：
+`adoptRunningRunForCurrentSession`（列表轮询接管运行中任务，会把旧 run 的历史与事件灌进新视图）、
+`resyncFromServer`（心跳/激活重对齐）、`checkCurrentSessionGone`（已删除探针，会把新会话的
+视图当成「已被别处删除」清掉）。闸门在 `startSession` / `openSession` / `dropCurrentView` /
+删除当前会话时置位，由 `useEffect(..., [current?.id])` 在新会话提交渲染后清除。
+
+**验证**：
+
+- `frontend/src/sessionScope.test.mjs`：换会话换 key、同会话稳定、无会话键不与真实 id 相撞、
+  失联中不清错误条（`npm test` 已登记）。
+- 端到端（浏览器 MCP）：打开有历史的会话 → 点另一个工作区的「＋」新建 →
+  断言 `.messages` 是**新的 DOM 节点**、`.messages-inner` 只剩「空状态 + 尾锚」两个子节点、
+  且发出的是 `/api/tools?cwd=<新工作区>`。
