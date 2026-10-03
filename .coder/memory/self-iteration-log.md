@@ -381,3 +381,23 @@ query string，才让缺陷形状被测到；变异验证现在会红（①只�
 **顺手发现、下一轮已修**（先于本轮存在，非本次改动引入）：`GET /api/rules` / `GET /api/agents`
 只带单源参数时后端直接 400（`missing field session_id`）。修法与验证见下一节
 「`/api/rules`、`/api/agents` 的单源查询参数」。
+
+## 本轮（2026-10-04）：工具开关恒对当前会话工作区 + 工作区目录被删则只读（已完成并实测生效）
+
+用户要求两件事：①「工具控制模块 当前在哪个工作区就改哪个工作区配置 无需切换 更加稳定直观」；
+②「工作区文件夹被删除了，这个时候工作区的会话应该是只读的」。
+
+- **去掉工作区选择器**：删 `GET /api/tools/workspaces` + `tool_policy::overview` +
+  前端 `getToolWorkspaces` / `pickInitialWorkspace` / `workspaceOptions`。理由是它会**改错项目**：
+  选中值是可以忘记的状态，用户按「保存」就把白名单写进了别人的 `.coder/tools.json`，
+  而那份文件决定的是「这个项目能不能跑命令」。现在目标工作区 = 当前会话的 cwd，
+  切会话即换目标（`useEffect` 依赖 `current?.cwd`，少了它会显示旧项目的勾选、写进新项目）。
+- **目录不存在 ⇒ 只读**：`RunMode::effective(cwd)`（判据 `workspaces::dir_exists`）用在创建时
+  （`RunManager::create_with_mode` → `runs.mode`）与执行时（`agent::run_exec`）两处。
+  驱动这件事的实测行为是 `write_file` 会 `create_dir_all(parent)`——目录被删后一条相对路径写入
+  就把目录骨架**静默重建**出来。界面同步：只读开关常亮禁用、聊天区常驻告警条、侧栏 🗂 记号，
+  判据是会话 DTO 的 `cwd_exists`（服务器上的路径，浏览器 stat 不到）。
+
+结论去哪查：[[工具开关子系统]]、[[运行模式与只读门禁]]、`docs/CONFIGURATION.md` §2.9 / §2.9.5。
+后端新增 5 个用例（run_mode / runs / agent ×2 / tool_switch）+ tool_policy 一条改写，
+前端新增 `toolsTab.test.mjs` 静态护栏。
