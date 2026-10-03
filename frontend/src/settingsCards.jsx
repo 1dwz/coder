@@ -6,9 +6,10 @@
 // 契约：这些组件是**受控展示组件**（busy/回调都由外部传入），
 // 自身只管理「展开/收起」这类局部 UI 状态，便于单独演进。
 
-import React, { useState } from 'react'
+import React, { useMemo, useState } from 'react'
 import { IcoChevron } from './icons.jsx'
-import { hasToken } from './lanSettings.js'
+import { hasToken, loginUrl } from './lanSettings.js'
+import { qrMatrix, qrPathData } from './qr.js'
 import { storageRows, warnCount } from './storageStats.js'
 const PHASE_LABEL = { thinking: '正在思考…', tool: '工具执行中…', subagent: '子代理执行中…' }
 export function WorkChip({ phase, visible }) {
@@ -29,7 +30,15 @@ export function LanCard({ settings, onPatch, onRotate }) {
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  // 二维码编码哪一个地址：本机可能同时有多张网卡（有线 + 无线 + 虚拟网卡的残留），
+  // 手机能访问到的通常只有其中一个，所以把选择权交给用户而不是替它猜。
+  const [qrUrl, setQrUrl] = useState('')
   const token = settings.lan_token || ''
+  const urls = Array.isArray(settings.lan_urls) ? settings.lan_urls : []
+  // 选中的地址若已不在列表里（关掉又打开局域网会重算地址）就回落第一个，
+  // 这样不必为「列表变化」再写一个同步 effect。
+  const target = urls.includes(qrUrl) ? qrUrl : (urls[0] || '')
+  const qrText = hasToken(settings) ? loginUrl(target, token) : ''
 
   const copy = async () => {
     try {
@@ -66,8 +75,8 @@ export function LanCard({ settings, onPatch, onRotate }) {
           <small>监听 0.0.0.0，同局域网内的手机 / 平板等设备可通过本机 IP 访问</small>
         </span>
       </label>
-      {Array.isArray(settings.lan_urls) && settings.lan_urls.length > 0 ? (
-        <p className="hint lan-url">设备访问地址：{settings.lan_urls.map((u) => <code key={u}>{u}</code>)}</p>
+      {urls.length > 0 ? (
+        <p className="hint lan-url">设备访问地址：{urls.map((u) => <code key={u}>{u}</code>)}</p>
       ) : (
         <p className="hint lan-url">开启后这里会列出设备可访问的地址（如 <code>http://192.168.1.5:7610</code>）</p>
       )}
@@ -90,8 +99,59 @@ export function LanCard({ settings, onPatch, onRotate }) {
           旧口令立即失效（其它设备需重新输入）。</p>
       </div>
 
+      {/* 扫码入口：手机扫一下即带着口令打开，省掉在手机键盘上敲 32 位十六进制。
+          只在「局域网已开 + 有设备地址 + 口令就绪」时出现——三者缺一时二维码指向的
+          地址要么连不上、要么注定登录失败，显示它只会制造一次失败尝试。 */}
+      {urls.length > 0 && hasToken(settings) && (
+        <div className="lan-qr">
+          <QrCode text={qrText} />
+          <div className="lan-qr-side">
+            <b>手机扫码直接进</b>
+            <p className="hint">
+              用手机相机扫这个码：链接里带着访问口令，打开即自动登录，不用在手机上手输。
+            </p>
+            {urls.length > 1 && (
+              <div className="lan-qr-pick">
+                <span className="hint">本机有多个地址，选手机能访问到的那个：</span>
+                {urls.map((u) => (
+                  <button key={u} type="button" className={`btn small ${u === target ? 'primary' : ''}`}
+                    onClick={() => setQrUrl(u)}>{u}</button>
+                ))}
+              </div>
+            )}
+            <p className="hint">口令轮换后，之前截图的二维码立即失效。</p>
+          </div>
+        </div>
+      )}
+
       <p className="hint lan-warn">保存后<strong>立即生效</strong>（无需重启，最迟 2 秒内完成切换）。开启时会自动放行防火墙入站（需管理员权限运行 coder，否则请在系统防火墙手动放行该端口）；手机需与电脑在同一局域网。</p>
     </div>
+  )
+}
+
+/// 扫码登录二维码。
+///
+/// 白底与静默区都画在图内（`<rect>` + `qrPathData` 的 margin），不依赖容器留白：
+/// 深色主题下容器留白仍是深色，缺了白边界的二维码手机很难定位。
+function QrCode({ text, size = 148 }) {
+  const qr = useMemo(() => {
+    try {
+      return qrMatrix(text)
+    } catch {
+      // 位置不够（口令与地址拼出来超出本编码器支持的版本上限）时显式说清，
+      // 而不是渲染一个扫不出来的方块。
+      return null
+    }
+  }, [text])
+  if (!qr) return <div className="lan-qr-fail">地址过长，无法生成二维码</div>
+  const margin = 4
+  const extent = qr.size + margin * 2
+  return (
+    <svg width={size} height={size} viewBox={`0 0 ${extent} ${extent}`} role="img"
+      aria-label="扫码登录二维码（含访问口令）">
+      <rect width={extent} height={extent} fill="#ffffff" />
+      <path d={qrPathData(qr.modules, margin)} fill="#000000" shapeRendering="crispEdges" />
+    </svg>
   )
 }
 

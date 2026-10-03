@@ -14,7 +14,7 @@ import {
   insertRunInput, queueChat, getQueue, removeQueuedChat, getRuns, retryRun,
   getRunChanges, undoRun, getSessionLastChanges,
   getBackgroundTasks, cancelBackgroundTask,
-  AUTH_REQUIRED_EVENT, rotateLanToken,
+  AUTH_REQUIRED_EVENT, rotateLanToken, submitLanToken,
 } from './api.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import {
@@ -36,7 +36,7 @@ import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
 import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
 import { TokenGate } from './tokenGate.jsx'
-import { tokenFromRotateResponse } from './lanSettings.js'
+import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
 import { summarizeChanges, splitByDrift, undoSummaryText, isUndoForSession } from './runChanges.js'
@@ -173,6 +173,31 @@ export default function App() {
     window.addEventListener(AUTH_REQUIRED_EVENT, on)
     return () => window.removeEventListener(AUTH_REQUIRED_EVENT, on)
   }, [])
+  // 扫码登录：二维码链接形如 `http://192.168.1.5:7610/#t=<口令>`（见 settingsCards::LanCard）。
+  // 口令放在**哈希**里而不是查询串里，所以它永不发给服务端；读出后立刻从地址栏抹掉——
+  // 留在地址栏等于把它一并写进浏览历史与书签。成功后整页重载：首屏那批请求是在还没有
+  // Cookie 的时候发出去的，不重新拉一遍会是一片空界面。
+  const [scanToken] = useState(() => tokenFromHash(window.location.hash))
+  const [scanErr, setScanErr] = useState('')
+  const [scanPending, setScanPending] = useState(!!scanToken)
+  useEffect(() => {
+    if (!scanToken) return
+    if (window.location.hash) {
+      // 口令已进内存；`replaceState` 不触发导航，也不留历史条目
+      window.history.replaceState(null, '', window.location.pathname + window.location.search)
+    }
+    let alive = true
+    submitLanToken(scanToken).then(
+      () => { if (alive) window.location.reload() },
+      (e) => {
+        if (!alive) return
+        setScanErr(e.message)
+        setScanPending(false)
+        setNeedsToken(true) // 把口令门放出来，并带上这次失败的原因
+      },
+    )
+    return () => { alive = false }
+  }, [scanToken])
   const [sessionTokens, setSessionTokens] = useState({
     prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0,
     cache_read_tokens: 0, cache_write_tokens: 0,
@@ -2369,9 +2394,18 @@ export default function App() {
 
   return (
     <div className="layout">
+      {/* 扫码登录在途：先别弹口令门，否则会「先要求输入口令、一秒后自己进去」 */}
+      {scanPending && (
+        <div className="token-gate">
+          <form className="token-card" onSubmit={(e) => e.preventDefault()}>
+            <h2>正在用扫码口令登录…</h2>
+            <p>二维码里带着访问口令，正在校验；通过后会自动进入，无需手输。</p>
+          </form>
+        </div>
+      )}
       {/* 局域网鉴权门：任一 API 返回 401 即盖住整个界面，只留口令输入。
           输入成功后整页重载——首屏那批请求全部失败过，不重新拉一遍会是空界面。 */}
-      {needsToken && <TokenGate onPass={() => window.location.reload()} />}
+      {needsToken && !scanPending && <TokenGate onPass={() => window.location.reload()} initialError={scanErr} />}
       {/* 移动端抽屉遮罩：侧栏展开时点击关闭 */}
       {!sidebarHidden && <div className="sidebar-mask" onClick={() => setSidebarHidden(true)} />}
       <aside

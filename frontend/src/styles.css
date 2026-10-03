@@ -1294,6 +1294,24 @@ button.pk-foot:hover { color: var(--accent); }
   user-select: all;
 }
 .token-err { color: var(--err) !important; }
+/* 扫码登录：二维码 + 说明。白底与静默区画在图内（`<rect>`），不靠容器留白——
+   深色主题下容器留白仍是深色，扫码会因缺少白边界而失败。 */
+.lan-qr {
+  display: flex; align-items: flex-start; gap: 14px; flex-wrap: wrap;
+  margin-top: 12px; padding: 11px 12px;
+  border: 1px solid var(--border-soft); border-radius: 11px; background: var(--panel);
+}
+.lan-qr svg { flex: none; display: block; border-radius: 6px; }
+.lan-qr-side { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.lan-qr-side > b { color: var(--text); font-size: 13px; font-weight: 600; }
+.lan-qr-side .hint { margin: 0 !important; }
+.lan-qr-pick { display: flex; flex-wrap: wrap; gap: 6px; }
+.lan-qr-pick .btn { font: 11.5px/1.6 Consolas, "Cascadia Mono", monospace; }
+/* 生成失败（内容超出本编码器支持的版本上限）时不留白框：说清原因而不是显示一个空白方块 */
+.lan-qr-fail {
+  flex: none; width: 132px; padding: 10px; border-radius: 8px; text-align: center;
+  border: 1px dashed var(--border); color: var(--err); font-size: 11.5px; line-height: 1.6;
+}
 .token-gate {
   position: fixed; inset: 0; z-index: 90; display: grid; place-items: center;
   padding: 24px; background: rgba(10, 12, 18, .86); backdrop-filter: blur(2px);

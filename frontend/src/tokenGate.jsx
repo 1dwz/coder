@@ -7,10 +7,12 @@
 import React, { useState } from 'react'
 import { submitLanToken } from './api.js'
 
-export function TokenGate({ onPass }) {
+export function TokenGate({ onPass, initialError }) {
   const [token, setToken] = useState('')
   const [busy, setBusy] = useState(false)
-  const [err, setErr] = useState('')
+  // 扫码进来的那次失败原因要显示出来：否则用户对着一个空表单只会想「我明明扫了」，
+  // 而最常见的原因恰恰是——二维码是口令轮换**之前**截的图。
+  const [err, setErr] = useState(initialError || '')
 
   const submit = async (e) => {
     e.preventDefault()
@@ -45,6 +47,12 @@ export function TokenGate({ onPass }) {
           onChange={(e) => setToken(e.target.value)}
         />
         {err && <div className="token-err">{err}</div>}
+        {!!initialError && (
+          <p>
+            扫码链接里的口令已失效（多半是口令被「重新生成」过）。请在电脑上重新扫一次码，
+            或把当前口令复制过来粘贴在这里。
+          </p>
+        )}
         <button type="submit" disabled={busy || !token.trim()}>
           {busy ? '校验中…' : '进入'}
         </button>

@@ -17,3 +17,29 @@ export function tokenFromRotateResponse(res) {
 export function hasToken(settings) {
   return typeof settings?.lan_token === 'string' && settings.lan_token.trim() !== ''
 }
+
+/// 扫码登录链接：`<设备地址>/#t=<口令>`。
+///
+/// 口令放在 **URL 哈希**里而不是查询串：哈希只在浏览器本地存在，永不随请求发给服务端，
+/// 因此口令不会出现在服务端访问日志、`Referer`，也不会被中间代理记进请求行。
+/// 前端读到后立刻用 `history.replaceState` 抹掉地址栏里那一份（见 `App.jsx` 的扫码流程）。
+export function loginUrl(base, token) {
+  const b = String(base || '').trim().replace(/\/+$/, '')
+  const t = String(token || '').trim()
+  // 缺任一半都不生成「半截链接」：扫出来只会是打不开的地址或注定失败的口令。
+  if (!b || !t) return ''
+  return `${b}/#t=${encodeURIComponent(t)}`
+}
+
+/// 从 `location.hash` 里取出口令；不是扫码进来的（哈希里没有 `t`）时返回空串。
+export function tokenFromHash(hash) {
+  const raw = String(hash || '').trim().replace(/^#/, '')
+  if (!raw) return ''
+  let v = ''
+  try {
+    v = new URLSearchParams(raw).get('t') || ''
+  } catch {
+    return ''
+  }
+  return v.trim()
+}
