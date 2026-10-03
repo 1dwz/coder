@@ -134,7 +134,7 @@ impl Db {
     /// 与 [`Db::health_probe`] 互补——`SELECT 1` 只能发现「连接不可用」，无法发现断电/部分写
     /// 造成的页级损坏。`quick_check` 代价远高于探针（要扫全库索引与页），故**不进**每请求路径：
     /// `Db::open` 跑一次、周期维护（[`Db::maintain_storage`]）刷新，结论缓存到
-    /// [`INTEGRITY_STATUS`] 供健康端点以 O(1) 读取。
+    /// 供健康端点以 O(1) 读取（本实例上的读数，见 `Db` 定义处）。
     ///
     /// 返回 `Ok(true)` = 通过，`Ok(false)` = 检出损坏（结论已缓存）。执行本身失败（如库被
     /// 独占）视为 `false`，因为「校验跑不起来」同样是不可信信号。
@@ -147,7 +147,8 @@ impl Db {
                 .unwrap_or(false),
             Err(_) => false,
         };
-        INTEGRITY_STATUS.store(
+        // 写**本实例**的读数（不是进程级 static）：见 `Db` 定义处的说明。
+        self.integrity_cell().store(
             if ok { INTEGRITY_OK } else { INTEGRITY_FAILED },
             Ordering::Relaxed,
         );
@@ -157,11 +158,17 @@ impl Db {
         Ok(ok)
     }
 
+    /// 本实例的完整性读数单元格（`Db` 的第二个字段）。维护路径与测试直接用它读写。
+    pub(crate) fn integrity_cell(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.1
+    }
+
     /// 最近一次完整性校验结论：`None` = 尚未校验，`Some(true/false)` = 通过/失败。
     ///
     /// 只读缓存读数，不做实际校验——健康端点据此报告，避免每请求扫全库。
-    /// 测试下若设置了覆盖值（见 `set_integrity_status_for_test`），优先返回覆盖值，
-    /// 使多个测试并行运行（各自的 `Db::open` 都会写全局读数）时结果仍然确定。
+    /// 读的是**本实例**上的值（不是进程级 static）：两个不同的库各说各话，
+    /// 并行测试之间也不会互相覆盖（曾因共用 static 而随机红，见 `Db` 定义处）。
+    /// 测试下若设置了覆盖值（见 `set_integrity_status_for_test`），优先返回覆盖值。
     pub fn integrity_status(&self) -> Option<bool> {
         use std::sync::atomic::Ordering;
         #[cfg(test)]
@@ -173,13 +180,13 @@ impl Db {
                 _ => {}
             }
         }
-        match INTEGRITY_STATUS.load(Ordering::Relaxed) {
+        match self.integrity_cell().load(Ordering::Relaxed) {
             INTEGRITY_OK => Some(true),
             INTEGRITY_FAILED => Some(false),
             // INTEGRITY_UNKNOWN（尚未校验）：返回 None，让调用方把「未知」与「失败」区分开
             _ => {
                 debug_assert_eq!(
-                    INTEGRITY_STATUS.load(Ordering::Relaxed),
+                    self.integrity_cell().load(Ordering::Relaxed),
                     INTEGRITY_UNKNOWN,
                     "完整性状态只有 未知/通过/失败 三态"
                 );

@@ -13,25 +13,32 @@ mod snapshots;
 pub use snapshots::FileSnapshot;
 
 /// 连接包在 Mutex 中（Arc 包装以便多持有者共享，如 RunManager），只做同步小操作，不跨 await 持锁。
-#[derive(Clone)]
-pub struct Db(pub Arc<Mutex<Connection>>);
-
-/// 最近一次完整性校验（`PRAGMA quick_check`）的结论编码。
 ///
-/// 校验代价远高于 `SELECT 1` 探针，不能放进 `/api/health` 的每请求路径，因此缓存在此
-/// 进程级静态里：`Db::open` 跑一次、周期维护（`maintain_storage`）再刷新。健康端点只读
-/// 这个读数，不触发实际校验。
+/// 第二个字段是**最近一次完整性校验**（`PRAGMA quick_check`）的结论编码。
+/// 校验代价远高于 `SELECT 1` 探针，不能放进 `/api/health` 的每请求路径，故缓存在此：
+/// `Db::open` 跑一次、周期维护（`maintain_storage`）再刷新，健康端点只读这个读数。
 ///
-/// `0` = 尚未校验（进程刚起、或校验未及运行），`1` = 通过，`2` = 失败。
+/// **为什么挂实例而不是进程级 static**（曾长期是 static，是个真实的测试缺陷）：
+/// `Db::open` 会跑 `quick_check` 并写这个读数，而测试是并行跑的——任何模块打开的库都会
+/// 覆盖它，于是「断言某个库损坏时读数应为失败」的用例会随机红
+/// （`db::tests::quick_check_检出页级损坏` 与 `health::tests` 里几条都踩过，
+/// 见 `.coder/memory/database-schema.md`）。结论本就是**一个连接**的属性，挂在实例上既
+/// 消除了跨用例污染，也让语义更准：两个不同的库各说各话，而不是后开的那个说了算。
+///
+/// 取值：`0` = 尚未校验（刚起、或校验未及运行），`1` = 通过，`2` = 失败。
 /// 用整数而非 `bool`：需要一个「未知」态与「通过」区分开，前者不应让健康判定变红。
-static INTEGRITY_STATUS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[derive(Clone)]
+pub struct Db(
+    pub Arc<Mutex<Connection>>,
+    pub(crate) Arc<std::sync::atomic::AtomicU64>,
+);
 
-/// 测试专用：完整性读数覆盖值。取值：`-1` = 不覆盖（走真实缓存）、`0` = 强制失败、
+/// 测试专用：完整性读数覆盖值。取值：`-1` = 不覆盖（走实例上的真实读数）、`0` = 强制失败、
 /// `1` = 强制通过、`2` = 强制未知（null）。
 ///
-/// 生产路径下恒为 `-1`。测试用它驱动健康快照的三个分支（未知/通过/失败），
-/// 且**不受并发 `Db::open`（其 `quick_check` 会写 [`INTEGRITY_STATUS`]）干扰**：
-/// 覆盖值优先于真实缓存，故多个测试并行跑时读数仍然确定。
+/// 生产路径下恒为 `-1`。测试用它驱动健康快照的三个分支（未知/通过/失败）——
+/// 这三个分支里有两条在真实库上无法自然构造（没人能保证「尚未校验」或「通过」的时序），
+/// 所以需要这个注入口。它是进程级的，故用完必须 `clear_integrity_status_for_test()`。
 #[cfg(test)]
 static INTEGRITY_OVERRIDE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 
@@ -631,7 +638,10 @@ impl Db {
         // 完整性校验（页级结构 + 索引一致性）：`SELECT 1` 探针发现不了断电/部分写造成的页级
         // 损坏，而自迭代构建 + 看门狗重启正是这类中断的高发场景。此处跑一次并把结论缓存，
         // 供健康端点 O(1) 读取（不进每请求路径，代价见 `Db::quick_check`）。
-        let db = Self(Arc::new(Mutex::new(conn)));
+        let db = Self(
+            Arc::new(Mutex::new(conn)),
+            Arc::new(std::sync::atomic::AtomicU64::new(INTEGRITY_UNKNOWN)),
+        );
         db.quick_check()?;
         Ok(db)
     }

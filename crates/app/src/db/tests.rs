@@ -1345,6 +1345,44 @@ fn quick_check_检出页级损坏() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 完整性读数是**实例**属性，两个 `Db` 互不影响。
+///
+/// 这是「门禁随机红」的直接反例测试：读数曾是进程级 static，于是任何模块打开的库都会
+/// 覆盖它——`quick_check_检出页级损坏` 断言「损坏的库应报失败」，却被**另一个**用例
+/// 打开的完好库改写成「通过」，于是随机红（全量跑约两次红一次）。
+/// 把读数挂到实例上之后，本条用例必须稳定通过；若改回 static，本条立刻红。
+#[test]
+fn 完整性读数按库隔离且不受其它库影响() {
+    use std::sync::atomic::Ordering;
+
+    let (good, good_dir) = crate::test_support::db("integrity-good");
+    clear_integrity_status_for_test();
+    assert_eq!(
+        good.integrity_status(),
+        Some(true),
+        "完好库在 open 时跑过 quick_check，读数应为通过"
+    );
+
+    // 另一个库：直接把它的读数标成失败（等价于它自己跑出了损坏结论）
+    let (bad, bad_dir) = crate::test_support::db("integrity-bad");
+    bad.integrity_cell()
+        .store(INTEGRITY_FAILED, Ordering::Relaxed);
+    assert_eq!(bad.integrity_status(), Some(false));
+
+    // 关键断言：另一个库的失败读数不得污染本库
+    assert_eq!(
+        good.integrity_status(),
+        Some(true),
+        "另一个库的校验结论不得污染本库读数（曾因共用进程级 static 而随机红）"
+    );
+    // 反向再验一次，防止「两边都返回同一个值」的伪隔离
+    good.integrity_cell().store(INTEGRITY_OK, Ordering::Relaxed);
+    assert_eq!(bad.integrity_status(), Some(false));
+
+    let _ = std::fs::remove_dir_all(&good_dir);
+    let _ = std::fs::remove_dir_all(&bad_dir);
+}
+
 #[test]
 fn run_id_format() {
     let id = make_run_id();
