@@ -79,12 +79,15 @@ tool 结果之间，破坏配对，上游以 400「tool calls and tool results d
 1. 「待执行 N」提示条在**切换会话或 F5 刷新后消失**——队列其实还在服务端，只是从没被拉过。
 2. 提示条**跨会话显示**——旧会话的队列渲染在当前会话上。
 
-回归用例 `frontend/src/queueScope.test.mjs`（7 例，随 `npm test` 运行）：归属判据真值表 +
-静态不变量（不许出现无参 `refreshQueue()`、不许自造队列字面量、门禁必须紧贴 `.queue-bar`）。
+回归用例 `frontend/src/queueScope.test.mjs`（9 例，随 `npm test` 运行）：归属判据真值表 +
+静态不变量（不许出现无参 `refreshQueue()`、不许自造队列字面量、门禁必须紧贴 `.queue-bar`）
++ 编辑提交的会话归属与请求形状（真调 API 层 stub fetch）。
 两个 bug 各自做过变异还原，均转红。
 
 - Enter 绑定：busy 时 **Enter = 排队**（`handleQueue`）、**Ctrl+Enter = 插入**（`handleInsert`）；
-  空闲时 Enter = 发送。排队队列显示在输入区上方的 `queue-bar` 面板，可逐条撤销。
+  空闲时 Enter = 发送。排队队列显示在输入区上方的 `queue-bar` 面板，可逐条
+  **撤销**（✕）与**编辑**（✎ → 行内 textarea：Enter 保存 / Shift+Enter 换行 / Esc 取消；
+  编辑只改正文，图片与只读标记由服务端保留）。
 
 ## 验证队列相关 UI 的前提：把「会话保持忙」变成确定性条件
 
