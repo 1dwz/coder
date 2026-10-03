@@ -78,6 +78,28 @@ tool 结果之间，破坏配对，上游以 400「tool calls and tool results d
 - Enter 绑定：busy 时 **Enter = 排队**（`handleQueue`）、**Ctrl+Enter = 插入**（`handleInsert`）；
   空闲时 Enter = 发送。排队队列显示在输入区上方的 `queue-bar` 面板，可逐条撤销。
 
+## 验证队列相关 UI 的前提：把「会话保持忙」变成确定性条件
+
+队列只在会话**忙**时堆积（空闲时 `promote_queued_now` 立刻出队），所以任何「队列条显示」的
+浏览器验证都必须先让会话忙起来并**保持**忙。靠真实模型不够确定——它一返回任务就终态。
+
+可行的确定性做法（已实测）：
+1. 起一个**黑洞 TCP 服务**（`TcpListener` 接受连接后不读不写不回）；
+2. 把实例的 LLM `base_url` 指向它（`PUT /api/settings` 的 `llm_models`），
+   于是 `startChat` 的那次请求**永远挂着** → 会话稳定处于忙态；
+3. 此时 `POST /api/sessions/:id/queue` 才真的入队（`GET` 回读到的 `queue` 长度即断言的依据）；
+4. 浏览器里就能稳定观察到 `queue-bar` 的显示/隐藏。
+
+验证环境一律**另起一个实例**（`CODER_DATA_DIR` + `CODER_PORT` 都换个值，用
+`dist/coder/coder.exe` 同一个二进制）——不要拿 7610 的线上库做实验（会留下假会话与队列）。
+
+浏览器侧的判据（本轮实跑过）：
+- 刷新（`location.reload()`）后 `.qb-label` 仍在，且条数与服务端一致；
+- 切到别的会话 → `document.querySelectorAll('.queue-bar').length === 0`；
+- 切回来 → 恢复；
+- 逐条点 ✕ 撤到空 → 条子消失（证明它真的是由队列驱动的，不是卡住的渲染）。
+- 注意 `wait_until: 'networkidle'` 会超时：会话在跑时 SSE 长连接不断，永远不 idle，用 `'load'`。
+
 ## 易踩的坑
 
 - 队列深度有上限 `Db::MAX_QUEUE_PER_SESSION = 100`（**按会话**，非全局）。`enqueue_run` 超限返回
