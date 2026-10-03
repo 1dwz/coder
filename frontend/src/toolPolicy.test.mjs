@@ -16,8 +16,8 @@ import {
   toolGateMark,
   gateMarkText,
   gateDotClass,
-  pickInitialWorkspace,
-  workspaceOptions,
+  toolPanelState,
+  wsMissingNote,
   errorMessage,
 } from './toolPolicy.js'
 
@@ -125,23 +125,25 @@ t('policy_source 缺失时不出「可用」标记（缺失 ≠ 全部可用）'
   assert.equal(gateMarkText('on'), '可用')
 })
 
-t('默认选中当前会话的 cwd，没有会话时用聚合列表首行', () => {
-  const rows = [{ cwd: 'D:\\a' }, { cwd: 'D:\\b' }]
-  assert.equal(pickInitialWorkspace(rows, 'D:\\b'), 'D:\\b')
-  assert.equal(pickInitialWorkspace(rows, ''), 'D:\\a')
-  assert.equal(pickInitialWorkspace([], ''), '')
-  assert.equal(pickInitialWorkspace(null, undefined), '')
+t('工具面板三态必须分开：没有会话 ≠ 工作区不存在（下一步动作不同）', () => {
+  assert.equal(toolPanelState(true, false), 'ok')
+  assert.equal(toolPanelState(true, true), 'missing')
+  assert.equal(toolPanelState(false, false), 'no-session')
+  // 没有会话时即便「目录不存在」为真也不该报失踪：那时根本没有目标工作区，
+  // 把「还没开任务」说成「目录没了」会把人赶去磁盘上查一个根本没在用的路径。
+  assert.equal(toolPanelState(false, true), 'no-session')
 })
 
-t('当前工作区不在聚合列表里时必须补一行（否则改的是别的项目）', () => {
-  const rows = [{ cwd: 'D:\\a', name: '甲' }]
-  const withCur = workspaceOptions(rows, 'D:\\new', '新项目')
-  assert.equal(withCur.length, 2)
-  assert.equal(withCur[0].cwd, 'D:\\new')
-  assert.equal(withCur[0].fallback, true, '兜底行要可辨认：它的 enabled 是未知而非为空集')
-  // 已在列表里（含斜杠/大小写差异）不重复补行
-  assert.equal(workspaceOptions([{ cwd: 'D:\\a\\b' }], 'D:/a/b/').length, 1)
-  assert.equal(workspaceOptions(rows, '').length, 1)
+t('工作区失踪文案：交代事实 + 只读后果 + 人的下一步', () => {
+  const note = wsMissingNote('D:/ws/demo')
+  assert.match(note, /工作区目录不存在/)
+  assert.match(note, /D:\/ws\/demo/, '要点名是哪个目录')
+  assert.match(note, /只读/, '要说清该会话已只读')
+  assert.match(note, /不能写文件/, '要说清具体失去了什么能力')
+  assert.match(note, /重新选择工作区|恢复该目录/, '要给出人的下一步')
+  // 路径为空时不得产出「目录不存在：」这种半截句子
+  assert.match(wsMissingNote(''), /（路径为空）/)
+  assert.match(wsMissingNote(undefined), /（路径为空）/)
 })
 
 t('错误文案优先取后端的 error 字段（与 respond.rs 的 bad_request 同字段）', () => {

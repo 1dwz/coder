@@ -73,13 +73,24 @@ export function SessionRow({ s, current, editing, editingName, onOpen, onDelete,
   const runTitle = running
     ? `该会话正在执行中${RUN_PHASE_LABEL[phase] ? ` · ${RUN_PHASE_LABEL[phase]}` : ''}`
     : undefined
+  // 工作区目录已不存在（后端 `cwd_exists`）：该会话只读。
+  // 侧栏也要标出来，否则用户只有点进去才发现——而那时他已经在打字了。
+  const gone = s.cwd_exists === false
+  const title = editing ? undefined : [
+    s.title || '任务',
+    s.cwd,
+    gone ? '⚠ 工作区目录已不存在：该会话只读（不能写文件、执行命令）' : '',
+    '点铅笔图标重命名',
+  ].filter(Boolean).join('\n')
   return (
     <div
-      className={`session ${current?.id === s.id ? 'active' : ''} ${running ? 'running' : ''} ${editing ? 'editing' : ''}`}
+      className={`session ${current?.id === s.id ? 'active' : ''} ${running ? 'running' : ''} ${editing ? 'editing' : ''} ${gone ? 'ws-gone' : ''}`}
       onClick={() => !editing && onOpen(s)}
-      title={editing ? undefined : (s.title ? `${s.title}\n${s.cwd}\n点铅笔图标重命名` : `${s.cwd}\n点铅笔图标重命名`)}
+      title={title}
     >
       {running && <span className={`s-run ${phase || ''}`} title={runTitle} />}
+      {/* 工作区丢失：用一个明确的记号，而不是只把标题压暗（那看起来像「已归档」） */}
+      {gone && <span className="s-gone" title="工作区目录已不存在：该会话只读">🗂</span>}
       {editing ? (
         <input
           className="s-name-input"

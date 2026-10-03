@@ -3,7 +3,10 @@
 // 语义只有一个：`.coder/tools.json` 里的数组是该项目**启用的内置工具全集**（白名单）。
 // 这里不出现「禁用清单」「总开关」「模式」这些旧概念——它们曾让界面与后端各有一份
 // 相反的解释（见 crates/app/src/tool_policy.rs 模块文档第 1 条）。
-import { samePath } from './wsName.js'
+//
+// 目标工作区**恒为当前会话的工作区**（后端已删除「聚合工作区 + 选择器」那一层，见
+// crates/app/src/routes/tool_switch.rs）。因此这里不再有「挑哪个项目」的函数：
+// 挑选本身就是那个已被删掉的缺陷——它让「改哪个项目」变成一个可以忘记的状态。
 
 /// 状态圆点的类名：只有**已标注**时才允许出现「可用」的绿点。
 ///
@@ -90,6 +93,29 @@ export function sourceNote(policy) {
   return '该工作区尚无 tools.json，当前为默认三个工具'
 }
 
+/// 工具开关面板的可用状态。三态**必须分开**，它们的下一步动作各不相同：
+///
+/// - `ok`：当前会话有工作区 → 可读可写该项目的 `.coder/tools.json`；
+/// - `no-session`：还没打开任何任务 → 没有「当前项目」这个目标，先开一个任务；
+///   文案不得说成「工作区不存在」——那会让人去查磁盘，而他只是没开任务；
+/// - `missing`：工作区目录已被删除/改名 → 该会话只读（判据见后端
+///   `run_mode::RunMode::effective`），开关也读写不了：它要写的正是这个目录下的文件。
+export function toolPanelState(hasSession, cwdMissing) {
+  if (!hasSession) return 'no-session'
+  return cwdMissing ? 'missing' : 'ok'
+}
+
+/// 会话行/聊天区通用的「工作区已被删」说明。
+///
+/// 这句话要同时交代**事实**与**人的下一步**，因为「目录不存在」本身不足以让人知道
+/// 该做什么（重开一个任务选目录？把目录恢复？还是在设置里改？）。
+export function wsMissingNote(cwd) {
+  const shown = String(cwd || '').trim()
+  return `工作区目录不存在：${shown || '（路径为空）'}。本会话已按只读处理：不能写文件、不能执行命令` +
+    `（它们的相对路径基准就是这个目录，目录没了之后任何写入都可能落到别处）。` +
+    `请在电脑上恢复该目录，或新建一个任务重新选择工作区。`
+}
+
 /// 工具描述取第一句。
 ///
 /// 描述是给模型看的长文（含用法、参数、注意事项），整段铺在清单里会把开关本身挤出视野。
@@ -157,27 +183,6 @@ export function gateMarkText(mark) {
   if (mark === 'on') return '可用'
   if (mark === 'off') return '未启用'
   return ''
-}
-
-/// 默认选中哪个工作区：当前会话的 cwd 优先（开关是「我这个项目能不能跑命令」的问题，
-/// 不是「有哪些项目」的问题）；没有会话时用聚合列表的第一行。
-export function pickInitialWorkspace(rows, currentCwd) {
-  const cwd = typeof currentCwd === 'string' ? currentCwd.trim() : ''
-  if (cwd) return cwd
-  const list = Array.isArray(rows) ? rows : []
-  return list.find((r) => r && r.cwd)?.cwd || ''
-}
-
-/// 聚合列表 + 当前工作区 → 选择器要渲染的行。
-///
-/// 兜底是必要的：聚合视图的来源是置顶 ∪ 别名 ∪ 历史会话，一个「刚新建、还没落会话」的
-/// 工作区不在其中。若直接把它丢掉，选择器会停在别的项目上，用户改的其实是**另一个项目**的
-/// 配置文件——这是本功能最坏的误用形态。
-export function workspaceOptions(rows, currentCwd, currentAlias = '') {
-  const list = (Array.isArray(rows) ? rows : []).filter((r) => r && typeof r.cwd === 'string' && r.cwd)
-  const cwd = typeof currentCwd === 'string' ? currentCwd.trim() : ''
-  if (!cwd || list.some((r) => samePath(r.cwd, cwd))) return list
-  return [{ cwd, name: currentAlias || '', has_config: false, enabled: [], disabled: [], fallback: true }, ...list]
 }
 
 /// 取要展示的错误文案。

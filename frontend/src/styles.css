@@ -1283,6 +1283,25 @@ button.pk-foot:hover { color: var(--accent); }
 .lan-warn { margin-top: 8px !important; color: var(--text-faint); line-height: 1.6; }
 .lan-warn strong { color: var(--err); }
 
+/* 工作区目录已不存在（该会话只读）：用记号 + 压暗标题，不改变行的可点击性
+   —— 会话本身还在，历史可读，只是不能再落地改动。 */
+.session.ws-gone .s-title { color: var(--text-faint); }
+.s-gone {
+  flex: none; font-size: 11px; line-height: 1; opacity: .8;
+  color: var(--warn, #d08a1a); filter: grayscale(.25);
+}
+.session.ws-gone .s-gone { opacity: 1; }
+/* 聊天区的常驻提示：与 .plan-flag 同层，但用告警色 —— 它描述的是一个需要用户动手的故障，
+   而只读标记描述的是用户自己的选择。 */
+.ws-missing-flag {
+  max-width: 900px; margin: 0 auto 6px; padding: 6px 10px;
+  display: flex; align-items: flex-start; gap: 8px;
+  border: 1px solid rgba(208, 138, 26, .5); border-radius: 9px;
+  background: rgba(208, 138, 26, .1);
+  color: #e8c07a; font-size: 12px; line-height: 1.6;
+}
+.ws-missing-flag .wm-ico { flex: none; line-height: 1.5; }
+
 /* 局域网访问口令：设置页展示 + 未鉴权时的整屏门 */
 .lan-token { margin-top: 12px; }
 .lan-token > label { display: block; margin-bottom: 6px; }
@@ -1341,13 +1360,10 @@ button.pk-foot:hover { color: var(--accent); }
   margin: 4px 0 6px; padding: 10px 12px; border: 1px solid var(--border);
   border-radius: 11px; background: var(--panel-2);
 }
-.tool-policy-ws { display: flex !important; align-items: center; gap: 8px; margin: 0 !important; cursor: default; }
-.tool-policy-ws select {
-  max-width: 260px; width: auto; background: var(--panel-3); color: var(--text);
-  border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px;
-  font: inherit; font-size: 12px; outline: none; cursor: pointer;
-}
-/* 真实路径始终另起一行可见：别名会重名，选中项到底改了哪个项目不能靠猜 */
+.tool-policy-ws-label { color: var(--text-faint); font-size: 12px; white-space: nowrap; }
+/* 当前工作区：显示名 + 真实路径。**不可切换**——目标就是当前会话那个项目
+   （选择器已删除，见 toolPolicy.js 模块头）。 */
+.tool-policy-name { color: var(--text); font-size: 13px; font-weight: 600; white-space: nowrap; }
 .tool-policy-path {
   flex: 1; min-width: 0; color: var(--text-faint); font: 11px/1.6 Consolas, "Cascadia Mono", monospace;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

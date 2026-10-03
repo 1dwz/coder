@@ -131,7 +131,6 @@ export const getToolPolicy = (cwd) => api(`/api/tools/policy?cwd=${encodeURIComp
 /// 整份覆盖白名单。空数组合法（= 只留协议工具），因此这里不能给 `tools` 兜成 `undefined`。
 export const putToolPolicy = (cwd, tools) =>
   api('/api/tools/policy', { method: 'PUT', body: JSON.stringify({ cwd, tools: Array.isArray(tools) ? tools : [] }) })
-export const getToolWorkspaces = () => api('/api/tools/workspaces')
 /**
  * 体检读数（容量 / 任务 / 外部工具）。判读规则都在 `storageStats.js`。
  *

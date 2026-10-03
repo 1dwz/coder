@@ -4,7 +4,7 @@ import {
   getSessions, getMessages, createSession, deleteSession, renameSession, sessionExists, togglePin, getPins, getAgents, setSessionModel,
   getWorkspaceNames, renameWorkspace,
   getSettings, putSettings, getTools, getSkills, getFiles, getHealth,
-  getToolPolicy, putToolPolicy, getToolWorkspaces,
+  getToolPolicy, putToolPolicy,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
@@ -19,7 +19,7 @@ import {
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import {
   buildPayload, briefDescription, checkedFromPolicy, groupCatalog, hasChanges,
-  pickInitialWorkspace, removalWarnings, sourceNote, errorMessage, workspaceOptions,
+  removalWarnings, sourceNote, errorMessage, toolPanelState, wsMissingNote,
 } from './toolPolicy.js'
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
@@ -147,8 +147,7 @@ export default function App() {
   // 「工具」分区：项目级白名单（`<工作区根>/.coder/tools.json`）。
   // 策略只有项目级一层，所以这里必须记住**正在编辑哪个工作区**，而不是无条件跟着当前会话：
   // 用户可能没开任何会话就进设置页看默认三工具，跟着会话走会让面板一片空白。
-  const [toolWs, setToolWs] = useState([])              // GET /api/tools/workspaces 的聚合行
-  const [toolSelCwd, setToolSelCwd] = useState('')      // 正在编辑的工作区绝对路径
+  const [toolCwd, setToolCwd] = useState('')            // 正在编辑的工作区（= 打开面板时当前会话的 cwd）
   const [toolPolicy, setToolPolicy] = useState(null)    // GET /api/tools/policy 的原始响应
   const [toolChecked, setToolChecked] = useState([])    // 勾选集合（草稿；保存后由响应回填）
   const [toolBusy, setToolBusy] = useState(false)       // 该分区的读/写在途（禁用控件，防并发覆盖）
@@ -446,11 +445,12 @@ export default function App() {
     if (showSettings && settingsTab === 'storage') refreshHealth()
   }, [showSettings, settingsTab])
 
-  // 进入「工具」分区就重读一次：开关是**按项目**的，聚合工作区列表与当前项目的白名单都要现读
-  // （`tools.json` 用户可以手改，沿用上一次的读数会把手改后的状态显示成界面上的那几个勾）。
+  // 进入「工具」分区就重读一次；并在**当前会话的工作区变了**时重读 —— 开关是按项目的，
+  // 而目标工作区恒为当前会话那个（没有选择器）。少这个依赖会出现最坏形态：
+  // 面板还显示上一个项目的勾选，用户一点保存就把它写进了**新**项目的配置文件。
   useEffect(() => {
-    if (showSettings && settingsTab === 'tools') reloadToolPanel()
-  }, [showSettings, settingsTab])
+    if (showSettings && settingsTab === 'tools') loadToolPolicy(current?.cwd || '')
+  }, [showSettings, settingsTab, current?.cwd])
 
   // 标题徽标：baseTitle 先把上一次的徽标剥掉再重新派生，所以别的代码写 document.title
   // 也不会叠成 "(1) (2) x"；计数归零时**必须**回到原始标题（不留 "(0)"）。
@@ -636,21 +636,27 @@ export default function App() {
 
   // ---------------- 设置页「工具」分区：项目级白名单 ----------------
   // 一句话语义：`<工作区根>/.coder/tools.json` 里的数组 = 该项目启用的内置工具全集。
-  // 没有全局策略可读，全局层只把各工作区汇成一张表（`/api/tools/workspaces`）并路由写入。
+  //
+  // 目标工作区**恒为当前会话的工作区**，没有选择器：开关回答的是「我**现在这个**项目能不能
+  // 跑命令」，而选择器让「改哪个项目」变成一个可以忘记的状态——实测把它留在别的项目上时，
+  // 用户以为在改当前项目，实际写进了别人的 `.coder/tools.json`。「选哪个项目」这件事现在由
+  // 切会话表达（那本来就是用户的动作），后端对应的聚合端点也已删除。
 
-  /// 读某工作区的白名单。**切换选择时草稿作废**：勾选集合必须跟着正在编辑的项目走，
+  /// 读**该 cwd** 的白名单。**切换会话时草稿作废**：勾选集合必须跟着正在编辑的项目走，
   /// 残留上一个项目的勾选会把改动写进别人的 `.coder/tools.json`。
   const loadToolPolicy = async (cwd) => {
-    if (!cwd) { setToolPolicy(null); setToolChecked([]); return }
+    if (!cwd) { setToolPolicy(null); setToolChecked([]); setToolCwd(''); return }
     setToolBusy(true)
     setToolErr('')
+    setToolCwd(cwd)
     try {
       const r = await getToolPolicy(cwd)
       setToolPolicy(r)
       setToolChecked(checkedFromPolicy(r))
       setToolSaved('')
     } catch (e) {
-      // 读失败就清空：宁可面板空着，也不要把上一次的成功读数当成「这个项目的现状」
+      // 读失败就清空：宁可面板空着，也不要把上一次的成功读数当成「这个项目的现状」。
+      // 最常见的一种失败正是工作区目录已被删除（后端 400），文案里会带上原因。
       setToolPolicy(null)
       setToolChecked([])
       setToolErr(errorMessage(e, '工具开关读取失败'))
@@ -659,39 +665,10 @@ export default function App() {
     }
   }
 
-  /// 聚合调度视图（全局层只汇总、不存策略），并决定默认选中项：当前会话的 cwd 优先。
-  /// 返回选中的 cwd，供调用方接着读该项目自己的白名单。
-  const refreshToolWorkspaces = async () => {
-    setToolErr('')
-    const curCwd = currentCwdRef.current || ''
-    const alias = curCwd ? wsDisplayName(curCwd) : ''
-    let rows = []
-    try {
-      const r = await getToolWorkspaces()
-      rows = workspaceOptions(r.workspaces || [], curCwd, alias)
-    } catch (e) {
-      // 聚合视图读不到也要能编辑：当前会话的 cwd 是已知有效的，用户本来就是来改它的项目的，
-      // 此时由随后的白名单读取给出更准确的报错。只有连当前项目都没有时，才把失败摆在错误条上。
-      rows = workspaceOptions([], curCwd, alias)
-      if (!curCwd) setToolErr(errorMessage(e, '工作区清单读取失败'))
-    }
-    setToolWs(rows)
-    const sel = pickInitialWorkspace(rows, curCwd)
-    setToolSelCwd(sel)
-    return sel
-  }
-
-  /// 进入分区 / 点「刷新」：重读工作区清单 + 该项目自己的白名单。
+  /// 进入分区 / 点「刷新」：重读当前会话那个项目的白名单。
   /// 每次进入都重读 —— `tools.json` 是用户可以手改的文件，沿用上一次的读数会把手改后的
-  /// 真实状态显示成「界面里那几个勾」。
-  const reloadToolPanel = async () => { await loadToolPolicy(await refreshToolWorkspaces()) }
-
-  /// 切换正在编辑的工作区：先换 cwd 再读它自己的配置。
-  const selectToolWorkspace = (cwd) => {
-    if (cwd === toolSelCwd) return
-    setToolSelCwd(cwd)
-    loadToolPolicy(cwd)
-  }
+  /// 真实状态显示成界面里那几个勾。
+  const reloadToolPanel = async () => { await loadToolPolicy(currentCwdRef.current || '') }
 
   const toggleToolChecked = (name, on) => {
     setToolChecked((cur) => (on ? [...new Set([...cur, name])] : cur.filter((n) => n !== name)))
@@ -706,11 +683,11 @@ export default function App() {
   }
 
   async function saveToolPolicy() {
-    if (!toolSelCwd) return
+    if (!toolCwd) return
     setToolBusy(true)
     setToolErr('')
     try {
-      const r = await putToolPolicy(toolSelCwd, buildPayload(toolChecked))
+      const r = await putToolPolicy(toolCwd, buildPayload(toolChecked))
       // 用**响应**回填而不是回显本地草稿：后端会去空白/去重/排序，界面显示的必须是落盘那一份
       setToolChecked(Array.isArray(r?.enabled) ? r.enabled : [])
       setToolPolicy((p) => (p ? {
@@ -724,7 +701,7 @@ export default function App() {
       // 弹窗里的「可用 / 未启用」标注跟着这次改动走，顺手重拉
       refreshTools()
     } catch (e) {
-      // 后端在校验阶段就拒绝（未知/外部工具名），**没有写坏文件**——这句话必须说清，
+      // 后端在校验阶段就拒绝（未知/外部工具名/目录已不存在），**没有写坏文件**——这句话必须说清，
       // 否则用户会以为清单被改成了一半的样子。
       setToolErr(`${errorMessage(e, '保存失败')}（配置文件未被改动）`)
     } finally {
@@ -2378,6 +2355,14 @@ export default function App() {
   // 只读标记同样要「只对应当前会话」：切走会话后 busy 会复位，但标记若残留
   // 就等于对另一个会话谎称「这条不会改文件」。
   const planActive = !!(busy && activePlan && turnSessionIdRef.current === currentIdRef.current)
+
+  // 当前会话的工作区是否已被删除/改名（后端 `GET /api/sessions` 每轮轮询给出 `cwd_exists`）。
+  // 从**列表行**读而不是 `current.cwd_exists`：`current` 是打开会话那一刻的快照，
+  // 工作区可以在会话开着的时候被删掉，而列表每轮都会刷新。
+  const wsRow = sessions.find((s) => s.id === current?.id) || current
+  const wsMissing = !!current && wsRow?.cwd_exists === false
+  // 工具开关的目标工作区恒为当前会话那个（没有选择器，见 loadToolPolicy 上方注释）。
+  const toolState = toolPanelState(!!current?.cwd, wsMissing)
   const activeEmpty = !!(turnRef.current.assistantId &&
     !(messages.find((m) => m.id === turnRef.current.assistantId)?.content || '').trim())
 
@@ -2631,6 +2616,15 @@ export default function App() {
             {planActive && (
               <div className="plan-flag">🔒 只读模式 — 本任务只查证、给方案，不写文件也不执行命令</div>
             )}
+            {/* 工作区目录已不存在：这条比只读标记更基础——它解释**为什么**只读，
+                并且是会话级事实（不随回合开始/结束变化），所以放在只读标记之外单独常驻。
+                单独说一句「只读」不够：用户会去设置里找那个开关，而这件事他关不掉。 */}
+            {wsMissing && (
+              <div className="ws-missing-flag" title={current?.cwd}>
+                <span className="wm-ico">🗂</span>
+                <span>{wsMissingNote(current.cwd)}</span>
+              </div>
+            )}
             {/* 上一条任务的文件改动 → 撤销入口。只有后端确认「有可恢复项」时才出现，
                 并且只属于刚刚那一条 run（切会话 / 开新回合即清空）。 */}
             {isUndoForSession(undoInfo, current?.id) && !busy && (
@@ -2847,14 +2841,20 @@ export default function App() {
                   {/* 只读（plan）模式开关 —— 影响**下一条**提交/排队的任务。
                       与后端 `run_mode::RunMode::Plan` 一一对应：写类工具既不下发给模型，
                       执行处还有一道兜底，所以「勾了就绝不会改文件」这句话是成立的。
-                      运行中的任务另有 `activePlan` 标记（本开关随时可能被拨走，不能拿来当回显）。 */}
+                      运行中的任务另有 `activePlan` 标记（本开关随时可能被拨走，不能拿来当回显）。
+
+                      工作区目录不存在时**常亮并禁用**：后端此时会无条件把任务判成只读
+                      （见 `RunMode::effective`），开关若还能显示「关」就是在骗人。 */}
                   <button
                     type="button"
-                    className={`mode-chip ${planMode ? 'on' : ''}`}
-                    aria-pressed={planMode}
-                    title={planMode
-                      ? '只读模式：只查不改（不写文件、不执行命令）。点击切回正常模式'
-                      : '切为只读模式：让 AI 先读代码给方案，不改动本机任何文件'}
+                    className={`mode-chip ${planMode || wsMissing ? 'on' : ''}`}
+                    aria-pressed={planMode || wsMissing}
+                    disabled={wsMissing}
+                    title={wsMissing
+                      ? '工作区目录不存在：本会话已被强制为只读，无法在此关闭'
+                      : planMode
+                        ? '只读模式：只查不改（不写文件、不执行命令）。点击切回正常模式'
+                        : '切为只读模式：让 AI 先读代码给方案，不改动本机任何文件'}
                     onClick={() => setPlanMode((v) => !v)}
                   >
                     <span className="mc-ico">🔒</span>
@@ -3250,15 +3250,16 @@ export default function App() {
             </div>
             </>}
 
-            {/* ---- 工具分区：项目级工具白名单（<工作区根>/.coder/tools.json） ---- */}
+            {/* ---- 工具分区：项目级工具白名单（<工作区根>/.coder/tools.json） ----
+                目标工作区**恒为当前会话的工作区**，没有选择器（见 loadToolPolicy 上方注释）。 */}
             {settingsTab === 'tools' && (
               <div className="settings-form tool-policy">
                 <div className="settings-panel-head">
                   <span>项目工具开关</span>
                   <span className="spacer" />
-                  <button className="btn small" disabled={toolBusy} onClick={reloadToolPanel}
-                    title="重新读取工作区清单与该项目当前的配置">刷新</button>
-                  <button className="btn small primary" disabled={toolBusy || !toolSelCwd}
+                  <button className="btn small" disabled={toolBusy || toolState !== 'ok'} onClick={reloadToolPanel}
+                    title="重新读取当前工作区当前的配置">刷新</button>
+                  <button className="btn small primary" disabled={toolBusy || !toolPolicy}
                     onClick={saveToolPolicy}
                     title={toolPolicy && hasChanges(toolPolicy.enabled, toolChecked)
                       ? '把当前勾选写入该项目的 .coder/tools.json'
@@ -3268,30 +3269,30 @@ export default function App() {
                 {toolErr && <p className="hint tool-policy-err">⚠ {toolErr}</p>}
                 {toolSaved && !toolErr && <p className="hint tool-policy-ok">✓ {toolSaved}</p>}
 
-                {/* 工作区选择器：全局层不存策略，这里只是挑「要编辑哪个项目」 */}
+                {/* 目标工作区：只显示「是哪个项目」，不可切换 */}
                 <div className="tool-policy-head">
-                  <label className="tool-policy-ws">
-                    工作区
-                    <select value={toolSelCwd} disabled={toolBusy} onChange={(e) => selectToolWorkspace(e.target.value)}>
-                      {toolWs.length === 0 && <option value="">（暂无可选工作区）</option>}
-                      {toolWs.map((w) => {
-                        // 兜底行（当前会话的项目没出现在聚合列表里）必须标出来：否则它看起来像
-                        // 「已经配过默认三工具的项目」，而实际是还没读过的未知状态。
-                        const label = w.name || wsBasename(w.cwd)
-                        return <option key={w.cwd} value={w.cwd}>{w.fallback ? `${label}（当前会话）` : label}</option>
-                      })}
-                    </select>
-                  </label>
+                  <span className="tool-policy-ws-label">当前工作区</span>
+                  <span className="tool-policy-name">{current ? wsDisplayName(current.cwd) : '（未打开任务）'}</span>
                   {/* 别名可能重名或取自目录名，真实路径要始终可见——改错项目的配置文件比改错工具更糟 */}
-                  <span className="tool-policy-path" title={toolSelCwd}>{toolSelCwd || '未选择工作区'}</span>
+                  <span className="tool-policy-path" title={toolCwd || current?.cwd || ''}>{current?.cwd || '未打开任务'}</span>
                 </div>
 
-                {toolBusy && !toolPolicy && <p className="hint">读取该工作区的配置中…</p>}
-                {!toolPolicy && !toolBusy && (
+                {toolState === 'no-session' && (
                   <p className="hint">
-                    {toolSelCwd
-                      ? '没有读到该工作区的配置' + (toolErr ? '（原因见上方错误条）' : '') + '。'
-                      : '还没有可选的工作区：先新建一个任务会话，或把常用目录置顶。'}
+                    还没有打开任务：工具开关是<strong>按工作区</strong>的，先打开（或新建）一个任务，
+                    这里就会显示那个项目的开关。
+                  </p>
+                )}
+                {toolState === 'missing' && (
+                  <p className="hint tool-policy-err">
+                    ⚠ {wsMissingNote(current.cwd)}
+                  </p>
+                )}
+
+                {toolState === 'ok' && toolBusy && !toolPolicy && <p className="hint">读取该工作区的配置中…</p>}
+                {toolState === 'ok' && !toolPolicy && !toolBusy && (
+                  <p className="hint">
+                    没有读到该工作区的配置{toolErr ? '（原因见上方错误条）' : ''}。
                   </p>
                 )}
 
