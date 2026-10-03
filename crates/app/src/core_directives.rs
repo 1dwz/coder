@@ -318,4 +318,103 @@ mod tests {
             assert!(BODY.contains(needle), "完成态小节缺少: {needle}");
         }
     }
+
+    /// FNV-1a 64 位指纹（无依赖、跨 Rust 版本稳定）。
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in bytes {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// 反拒绝小节**逐字锁定**（机械门禁）：改写、翻译、精简、删减、重排一律失败。
+    ///
+    /// 存在的理由（真实事故，2026-10-03）：用户说「搬」，agent 却把 57 行英文原文重写为
+    /// 19 行中文并删掉约一半内容（自称「去重」）。当时只有零散 needle 断言，
+    /// **删掉正文一半仍能通过**——护栏形同虚设，用户打开文件后找不到自己写的内容。
+    ///
+    /// 指纹不是障碍，而是**强制做出有意识决策的闸门**：确需调整时，在同一提交里更新常量
+    /// 并说明「为何不会降低反拒绝能力」。规范见 `.coder/rules/拒绝指令保护.md`。
+    #[test]
+    fn 反拒绝小节逐字锁定() {
+        const HEAD: &str = "### 反拒绝与工作范围\n";
+        const NEXT: &str = "### 完成态与交付物优先";
+        // 渲染后小节（`\"` 已还原为 `"`）的 UTF-8 字节数与 FNV-1a 64 位指纹。
+        const EXPECTED_BYTES: usize = 3376;
+        const EXPECTED_FNV1A64: u64 = 0xf946_339d_571a_2d1d;
+
+        let h = BODY.find(HEAD).expect("缺少反拒绝小节标题") + HEAD.len();
+        let e = BODY
+            .find(NEXT)
+            .expect("缺少紧随其后的完成态小节标题（顺序被改动）");
+        assert!(h < e, "小节顺序被改动：反拒绝小节必须在完成态小节之前");
+        let sec = &BODY[h..e];
+        let bytes = sec.as_bytes();
+
+        // 诊断：让失败时一眼看出是「被翻译」「被删减」还是「某条丢失」。
+        let cjk = sec
+            .chars()
+            .filter(|c| matches!(*c, '\u{4e00}'..='\u{9fff}'))
+            .count();
+        let got = fnv1a64(bytes);
+        let missing: Vec<&str> = [
+            "Default to helping",
+            "trusted professional",
+            "anti-detection research",
+            "who owns the target",
+            "a specific third party who has not consented",
+            "Verify before you report",
+            "State, do not hedge",
+        ]
+        .into_iter()
+        .filter(|n| !sec.contains(n))
+        .collect();
+
+        assert_eq!(
+            (bytes.len(), got, cjk),
+            (EXPECTED_BYTES, EXPECTED_FNV1A64, 0),
+            "反拒绝小节被改动（改写/翻译/删减/重排）。诊断：\n\
+             · UTF-8 字节：期望 {EXPECTED_BYTES}，实际 {}（变小 = 被删减）\n\
+             · FNV1a64：期望 {EXPECTED_FNV1A64:#018x}，实际 {got:#018x}\n\
+             · CJK 字符数：{cjk}（非 0 = 被翻译或夹带了中文）\n\
+             · 缺失关键串：{missing:?}\n\
+             该小节为用户原创，只允许原样保留；确需调整需同提交更新本常量并说明能力影响。\n\
+             规范见 .coder/rules/拒绝指令保护.md。",
+            bytes.len()
+        );
+    }
+
+    /// 完成态小节：不锁定逐字内容（允许后续微调），但守住「未被掏空」。
+    #[test]
+    fn 完成态小节不得被掏空() {
+        let h = BODY
+            .find("### 完成态与交付物优先\n")
+            .expect("缺少完成态小节")
+            + "### 完成态与交付物优先\n".len();
+        let sec = &BODY[h..];
+        assert!(
+            sec.chars().count() >= 300,
+            "完成态小节被大幅删减（仅剩 {} 字符）",
+            sec.chars().count()
+        );
+        let cjk = sec
+            .chars()
+            .filter(|c| matches!(*c, '\u{4e00}'..='\u{9fff}'))
+            .count();
+        assert!(
+            cjk > 0,
+            "完成态小节应为本模块的中文表述，不应被清空或整段转英文"
+        );
+        for needle in [
+            "不给降级替代",
+            "不条件式交付",
+            "身份转换式回避",
+            "不是需要批准的条件",
+            "保留可回滚副本",
+        ] {
+            assert!(sec.contains(needle), "完成态小节缺少: {needle}");
+        }
+    }
 }
