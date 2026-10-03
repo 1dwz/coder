@@ -39,7 +39,7 @@ import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
-import { summarizeChanges, splitByDrift, undoSummaryText } from './runChanges.js'
+import { summarizeChanges, splitByDrift, undoSummaryText, isUndoForSession } from './runChanges.js'
 import {
   baseTitle, canNotify, notificationBody, permissionText, shouldCountUnseen, titleWithBadge,
 } from './unseen.js'
@@ -1501,7 +1501,9 @@ export default function App() {
         if (!r?.run_id || !r.undoable) return
         const sum = summarizeChanges(r.changes)
         if (!sum.undoable) return
-        setUndoInfo({ runId: r.run_id, ...sum })
+        // 带上会话归属：渲染处据此强制「只在本会话显示」。光靠切换时清空不够 ——
+        // 新建会话那条路径就漏过一次（实测：空会话里挂着上一个会话的撤销条）。
+        setUndoInfo({ sessionId: s.id, runId: r.run_id, ...sum })
       })
       .catch(() => { /* 拿不到清单就不显示入口：宁缺勿骗 */ })
     try {
@@ -1560,6 +1562,10 @@ export default function App() {
       restoreDraft(s.id)
       setBusy(false); setRunPhase(null)
       setSessionTokens(emptyTokens())
+      // 撤销条 / 撤销结果说明 / 排队面板都是**会话级**的：新建会话必须复位，
+      // 否则空会话里会挂着上一个会话的撤销入口（按下覆盖的是别人任务改过的文件）。
+      setUndoInfo(null); setUndoNote(''); setUndoOpen(false)
+      setQueue([])
     } catch (e) { handleErr(e) }
   }
 
@@ -1921,7 +1927,7 @@ export default function App() {
             const sum = summarizeChanges(r.changes)
             // 后端与本地判据必须一致才显示（不一致说明数据形状超出预期，宁可少给入口）。
             if (!sum.undoable) return
-            setUndoInfo({ runId: endedRunId, ...sum })
+            setUndoInfo({ sessionId: sid, runId: endedRunId, ...sum })
           })
           .catch(() => { /* 没有快照信息就不显示入口 */ })
       }
@@ -2593,7 +2599,7 @@ export default function App() {
             )}
             {/* 上一条任务的文件改动 → 撤销入口。只有后端确认「有可恢复项」时才出现，
                 并且只属于刚刚那一条 run（切会话 / 开新回合即清空）。 */}
-            {undoInfo && !busy && (
+            {isUndoForSession(undoInfo, current?.id) && !busy && (
               <div className="undo-bar">
                 <div className="ub-row">
                   <span className="ub-text">

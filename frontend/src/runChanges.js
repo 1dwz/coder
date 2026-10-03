@@ -86,6 +86,24 @@ export function splitByDrift(files) {
 }
 
 /**
+ * 撤销条是否属于**当前**会话（渲染处的唯一准入判据）。
+ *
+ * 撤销条绑定的是「某条 run 改动过的文件」，而 run 属于某一个会话。把它渲染到别的会话上，
+ * 用户会把它当成自己当前任务的改动 —— 按下去覆盖的是**另一个会话那个任务**动过的文件，
+ * 是真的会改磁盘。因此这条判据必须由渲染处强制，不能只靠「切换会话时记得清空」：
+ * 切换路径每加一条就会漏一次（新建会话 `startSession` 就漏过，已实测复现）。
+ *
+ * `sessionId` 缺失（旧数据/未登记）时返回 `false`：宁可不显示，也不给一个不知道会做什么的按钮。
+ *
+ * @param {{sessionId?: string}|null|undefined} undoInfo
+ * @param {string|null|undefined} sessionId 当前会话 id
+ */
+export function isUndoForSession(undoInfo, sessionId) {
+  if (!undoInfo || !sessionId) return false
+  return !!undoInfo.sessionId && undoInfo.sessionId === sessionId
+}
+
+/**
  * 撤销条的一句话摘要。
  *
  * 措辞必须跟着 `drifted` 走，不能永远写「改动了 N 个文件」：
