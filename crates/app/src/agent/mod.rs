@@ -422,6 +422,66 @@ async fn finalize_run(
 ///
 /// 注释：`allow_subagents` 与子代理 runner 状态参与条件性工具（use_skill /
 /// spawn_subagent / mcp_reconnect）的取舍，与真实下发保持同一判据。
+/// 一个 run 内的「能力边界快照」：只含**能被用户改动**的那两项。
+///
+/// 为什么要这个东西：工具开关（`.coder/tools.json`）与工作区目录的存在性都是
+/// **外部可变状态**——用户随时能在设置页里改、或在文件管理器里把目录删掉。
+/// 而「改完立即生效」要求 agent 每轮都重新确认边界，每轮重建下发集合的代价
+/// （克隆全部 MCP/插件定义 + 序列化缓存键）却不能每轮付一次。
+///
+/// 判定用（mtime, 大小）+ 一次目录存在性检查：两者都是 `metadata`，**不读盘不解析**，
+/// 稳态下每轮的开销可忽略；只有真变了才重建。
+///
+/// 用指纹而不是「解析后比较策略值」：指纹变化时**多重建一次**只是多一次克隆，
+/// 而漏掉变化会让「改开关不生效」（本类正确性优先于那点开销）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CapabilitySnapshot {
+    /// `.coder/tools.json` 的（mtime, 大小）；`None` = 文件不存在。
+    tools_config: crate::hot_reload::FileFingerprint,
+    /// 工作区目录是否存在（不存在 ⇒ 强制只读，见 [`crate::run_mode::RunMode::effective`]）。
+    workspace_exists: bool,
+}
+
+impl CapabilitySnapshot {
+    fn of(cwd: &str) -> Self {
+        Self {
+            tools_config: crate::tool_policy::fingerprint(cwd),
+            workspace_exists: crate::workspaces::dir_exists(cwd),
+        }
+    }
+}
+
+/// 重新解析本轮真正生效的 `(工具策略, 运行模式)`。
+///
+/// **下发侧与执行侧必须用同一份返回值**（而不是各自调一次 `resolve`）：否则同一轮内
+/// 可能出现「下发集合按新开关、执行拒绝按旧开关」（或反之）的分裂。
+/// 调用点只有两处：run 开头一次，以及每个工具轮检测到边界变化时一次。
+fn capability_now(
+    cwd: &str,
+    stored_mode: crate::run_mode::RunMode,
+) -> (crate::tool_policy::ToolPolicy, crate::run_mode::RunMode) {
+    (crate::tool_policy::resolve(cwd), stored_mode.effective(cwd))
+}
+
+/// 组装本次请求真正下发的 tools schema（已过运行模式与项目开关两道闸门）。
+///
+/// 与 [`build_tool_defs`] 拆开只为去掉调用点重复的缓存调用样板：装配与缓存键的
+/// 四个入参（defs / skills / allow_subagents / runner 可用性）必须处处一致。
+async fn build_round_tools(
+    state: &AppState,
+    allow_subagents: bool,
+    mode: crate::run_mode::RunMode,
+    policy: &crate::tool_policy::ToolPolicy,
+) -> std::sync::Arc<Vec<crate::llm::ToolSchema>> {
+    let (defs, skill_names) = build_tool_defs(state, allow_subagents, mode, policy).await;
+    state.tool_schema_cache.get_or_build(
+        defs,
+        &skill_names,
+        allow_subagents,
+        crate::subagent::has_runner(),
+    )
+}
+
 /// 装配本轮的完整工具定义（内置 + MCP + 插件 + 条件性内置），并返回技能名清单。
 ///
 /// 为什么必须只有一处：工具集合有**两个消费者**——真实下发给模型（`run_exec`）与
@@ -433,9 +493,10 @@ async fn finalize_run(
 /// 与系统提示词里「本次任务是只读模式」那段同一判据。
 ///
 /// `policy` 决定最终集合的另一半：本工作区 `.coder/tools.json` 白名单之外的内置工具
-/// 同样不下发（见 [`tool_catalog::apply_tool_policy`]）。**由调用方解析一次后传入**，
-/// 而不是在这里现读文件——下发侧与执行侧必须用同一份策略，否则用户在任务跑到一半时
-/// 改文件会出现「本轮还在用旧集合、下一轮突然被拒」的分裂。
+/// 同样不下发（见 [`tool_catalog::apply_tool_policy`]）。
+/// **由调用方解析后传入**，而不是在这里现读文件：下发侧与执行侧必须用同一份策略，
+/// 否则同一轮内会出现「下发集合按新开关、执行拒绝按旧开关」的分裂。
+/// 调用方（`run_exec`）在**每个工具轮**重新解析并传入，因此改开关立即生效。
 pub(crate) async fn build_tool_defs(
     state: &AppState,
     allow_subagents: bool,
@@ -652,7 +713,19 @@ async fn run_exec(
     // 又要被 `recover_runs` 续跑的旧 run。只判一处时，这些任务的相对路径基准已经失效，
     // 却仍握着写类工具——`write_file` 的 `create_dir_all(parent)` 会把目录骨架静默重建出来。
     let stored_mode = mode;
-    let mode = mode.effective(&cwd);
+    // 能力边界（项目工具开关 + 真正生效的运行模式）：**每个工具轮重新确认**，改完立即生效。
+    //
+    // 曾经的实现是「run 开始时解析一次、整轮冻结」，理由写在 `build_tool_defs` 的文档里：
+    // 避免「工具还在下发、下一句就被拒」的分裂。**那个取舍是错的**：工具开关是行为护栏，
+    // 用户看到 AI 在跑 `run_command` 时去关掉它，期望的是立刻止血；整轮冻结会让关闭动作
+    // 在本任务内完全无效（AI 继续跑命令直到任务结束）——护栏最糟的失效方式就是
+    // 「用户以为已经关掉了」。而所谓分裂的代价极小：执行侧会给出拒绝理由与当前可用清单，
+    // 模型据此换方案即可（见 `execute_tool_round`）。
+    //
+    // 变更检测用 [`CapabilitySnapshot`]（两次 `metadata`，不读盘）：稳态下每轮几乎零成本，
+    // 只有真变了才重建下发集合。
+    let mut caps = CapabilitySnapshot::of(&cwd);
+    let (mut tool_policy, mut mode) = capability_now(&cwd, stored_mode);
     if mode != stored_mode {
         tracing::warn!(
             session = %session_id,
@@ -660,10 +733,6 @@ async fn run_exec(
             "工作区目录不存在，本轮强制只读（写类工具既不下发也不执行）"
         );
     }
-    // 项目级工具白名单（`<工作区根>/.coder/tools.json`）**本轮只解析一次**：
-    // 下发集合、执行期拒绝、系统提示词三段说明共用同一份，任务跑到一半改文件不会让
-    // 本轮出现「工具还在下发、下一句就被拒」的分裂。
-    let tool_policy = crate::tool_policy::resolve(&cwd);
 
     // **中断缺口落盘（入口处，先于任何 early-return）**：工具循环里 assistant(tool_calls)
     // 先入库、tool 结果后入库，进程在两者之间被杀（本项目自迭代构建时看门狗重启正是这种
@@ -710,15 +779,7 @@ async fn run_exec(
     // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
     cfg.session_id = session_id.to_string();
 
-    let (defs, skill_names) = build_tool_defs(state, allow_subagents, mode, &tool_policy).await;
-    // 工具集合稳定时复用同一份 schema；MCP/插件连接或 manifest 变化时自动生成新快照。
-    // Arc 在本 run 内保持不变，避免管理 API 中途变更工具导致同一请求序列不一致。
-    let schemas = state.tool_schema_cache.get_or_build(
-        defs,
-        &skill_names,
-        allow_subagents,
-        crate::subagent::has_runner(),
-    );
+    let mut schemas = build_round_tools(state, allow_subagents, mode, &tool_policy).await;
 
     // 组装会话历史：[system, 历史压缩检查点(role=summary), 其余未被取代的消息]
     //
@@ -810,6 +871,22 @@ async fn run_exec(
         // 绝不插在工具轮中间——那会插进 assistant(tool_calls) 与 tool 结果之间，破坏配对。
         if !inject_pending_inputs(state, session_id, &cwd, sink, &mut messages, &mut msg_ids) {
             return None; // DB 故障：以 error 收尾
+        }
+        // 能力边界**每个工具轮重新确认**：改了工具开关（设置页保存也算）、工作区被删，
+        // 从这一轮起立即生效——下发集合与执行拒绝同时收紧。
+        // 位置在注入之后、组装请求之前：此刻重建的 `schemas` 才是本次请求真正下发的那一份。
+        let now = CapabilitySnapshot::of(&cwd);
+        if now != caps {
+            caps = now;
+            (tool_policy, mode) = capability_now(&cwd, stored_mode);
+            schemas = build_round_tools(state, allow_subagents, mode, &tool_policy).await;
+            tracing::info!(
+                run = %sink.run_id(),
+                cwd = %cwd,
+                read_only = mode.readonly(),
+                tools = schemas.len(),
+                "能力边界已变化（工具开关 / 工作区状态），本轮起即时生效"
+            );
         }
         let (message, finish_reason, usage) = match stream_round(
             state,
@@ -1095,6 +1172,36 @@ async fn execute_tool_round(
         allow_subagents && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME)
     };
 
+    // 单条调用的门禁裁定（只读模式 + 项目工具开关）。
+    //
+    // **两处共用同一函数**而不是各写一份：子代理走的是并发分支（下面的 JoinSet），
+    // 普通工具走顺序分支，而两条分支原先各自判定——于是子代理分支曾经**漏掉了白名单拦截**。
+    // 后果：用户把 `spawn_subagent` 从白名单里去掉（或默认三个工具的工程），模型幻觉出的
+    // `spawn_subagent` 调用照样会被真派发出去——即「关掉的工具依然能跑」。
+    //
+    // 两个名字都问一次：
+    // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
+    // - 原始名：MCP 的分发是按原始全名精确路由的，只问归一化后的名字，等于把白名单
+    //   建在一个「归一化恰好不改动 MCP 名」的隐含前提上。
+    let verdict = |tool_name: &str| -> Option<(String, String)> {
+        let canonical = resolve_builtin_tool(tool_name)
+            .map(str::to_string)
+            .unwrap_or_else(|| normalize_fs_tool_name(tool_name));
+        if mode.blocked(&canonical) {
+            return Some((
+                canonical.clone(),
+                format!(
+                    "本次任务是只读模式（plan），不允许调用 {canonical}（会改变本机状态）。\
+                     请改用读类工具完成查证；需要落地改动，由用户以默认模式重新提交该任务"
+                ),
+            ));
+        }
+        tool_policy
+            .deny_reason(&canonical)
+            .or_else(|| tool_policy.deny_reason(tool_name))
+            .map(|reason| (canonical, reason))
+    };
+
     // 阶段二：spawn_subagent 调用全部并发执行（JoinSet），普通工具保持顺序执行。
     // results/elapsed 按原始下标回填，最终按 calls 顺序统一入库，保证 DB 顺序确定。
     let mut results: Vec<Option<serde_json::Value>> = vec![None; calls.len()];
@@ -1103,6 +1210,17 @@ async fn execute_tool_round(
         tokio::task::JoinSet::new();
     for (i, call) in calls.iter().enumerate() {
         if !is_subagent(&call.function.name) {
+            continue;
+        }
+        // 子代理同样要过门禁（原先这里直接派发，是「关掉的工具依然能跑」的漏洞）。
+        if let Some((canonical, reason)) = verdict(&call.function.name) {
+            tracing::info!(
+                run = %sink.run_id(),
+                tool = %call.function.name,
+                "子代理调用未通过门禁（只读模式 / 项目工具开关），拒绝派发"
+            );
+            results[i] = Some(serde_json::json!({"ok": false, "error": reason}));
+            let _ = canonical;
             continue;
         }
         // 子代理执行失败兜底结果（JoinSet 任务 panic/取消时不会被覆盖）
@@ -1242,52 +1360,31 @@ async fn execute_tool_round(
         }
         let tool_name = call.function.name.clone();
         let args = prepared_args[i].clone();
-        // 只读模式的**第二道保险**：受限工具本就不在下发的 `tools` 数组里，但模型仍可能
-        // 幻觉出同名调用（或它的变形名，如 `write-file`）。这里必须显式拒绝——否则会
-        // 落到下面的正常分发路径去改本机文件 / 执行命令，那正是只读模式要挡掉的东西。
-        // 判定用**解析后的规范名**：两条解析路径（特殊内置工具与 fs/shell 工具集）都要过，
-        // 只归一化其中一条会留下 `mcp-reconnect` 这类绕过口。
-        let canonical = resolve_builtin_tool(&tool_name)
-            .map(str::to_string)
-            .unwrap_or_else(|| normalize_fs_tool_name(&tool_name));
-        if mode.blocked(&canonical) {
-            tracing::info!(
-                run = %sink.run_id(),
-                tool = %tool_name,
-                "只读模式拒绝执行写类工具"
-            );
-            results[i] = Some(serde_json::json!({
-                "ok": false,
-                "error": format!(
-                    "本次任务是只读模式（plan），不允许调用 {canonical}（会改变本机状态）。\
-                     请改用读类工具完成查证；需要落地改动，由用户以默认模式重新提交该任务"
-                ),
-            }));
-            continue;
-        }
-        // 项目级工具白名单的**第二道保险**（判据与下发侧 `apply_tool_policy` 同源）。
-        // 未启用的工具本就不在下发的 `tools` 里，但模型可能幻觉出同名调用或其变形名
-        // （`run-command`、`Run_Command`、`mcp__server__tool`）——这里必须显式拒绝，
-        // 否则会落到下面的正常分发路径（内置分发或 `mcp.call_by_full_name`）真的执行掉。
-        //
-        // 两个名字都问一次：
-        // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
-        // - `tool_name`（模型请求里的**原始名**）：MCP 的分发是按原始全名精确路由的，
-        //   只问归一化后的名字，等于把「白名单」建在一个「归一化恰好不改动 MCP 名」
-        //   的隐含前提上——那个前提今天成立，但它不是我们想依赖的东西。
-        // `deny_reason` 放行时返回 `None`，因此 `or_else` 拿到的就是第一条拒绝理由。
-        if let Some(reason) = tool_policy
-            .deny_reason(&canonical)
-            .or_else(|| tool_policy.deny_reason(&tool_name))
-        {
-            tracing::info!(
-                run = %sink.run_id(),
-                tool = %tool_name,
-                "本工作区未启用该工具（内置白名单或 MCP 白名单），拒绝执行"
-            );
+        // 只读模式与项目工具开关的**第二道保险**（判据与下发侧同一函数）。
+        // 受限工具本就不在下发的 `tools` 数组里，但模型仍可能幻觉出同名调用（或它的变形名，
+        // 如 `write-file`）。这里必须显式拒绝——否则会落到下面的正常分发路径去改本机文件 /
+        // 执行命令 / 真派发子代理，那正是这两道门禁要挡掉的东西。
+        if let Some((canonical, reason)) = verdict(&tool_name) {
+            if mode.blocked(&canonical) {
+                tracing::info!(
+                    run = %sink.run_id(),
+                    tool = %tool_name,
+                    "只读模式拒绝执行写类工具"
+                );
+            } else {
+                tracing::info!(
+                    run = %sink.run_id(),
+                    tool = %tool_name,
+                    "本工作区未启用该工具（内置白名单或 MCP 白名单），拒绝执行"
+                );
+            }
             results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
             continue;
         }
+        // 规范化名单独取一次：下面的快照登记与分发只关心内置工具名。
+        let canonical = resolve_builtin_tool(&tool_name)
+            .map(str::to_string)
+            .unwrap_or_else(|| normalize_fs_tool_name(&tool_name));
         // 写类工具动手**之前**先镜像原文件——这是「撤销本次任务的改动」唯一的取证时机。
         // 为什么放在这一层而不是工具内部：① 只有这里同时拿得到 run_id / session_id
         // （工具签名里没有，也不该有——那是模型可注入的参数面）；② 「哪些工具会改文件」

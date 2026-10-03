@@ -1764,6 +1764,165 @@ async fn 只读模式不下发也不可执行写类工具() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 端到端：**任务跑到一半把工具开关关掉，从下一轮起立即生效**（下发与执行两侧同时收紧）。
+///
+/// 这是用户报的「工具开关生效有问题？变更后要立即生效！！！」的直接回归——旧实现把
+/// 策略在 run 开头解析一次就冻结整轮，于是用户在 AI 正跑 `run_command` 时去关掉它，
+/// 关闭动作在本任务内**完全无效**，AI 继续跑命令直到任务结束。
+///
+/// 用例结构（不依赖任何外部时序，全部由模型的脚本决定）：
+/// 第 1 轮：模型自己调 `write_file` 把 `.coder/tools.json` 改成只留 `read_file`
+///         —— 这正是用户在设置页点保存所做的事（走同一个落盘结果）；
+/// 第 2 轮：模型调 `run_command`。此时它必须**已经不在下发集合里**，且执行被拒。
+///
+/// 两个断言缺一不可：只测下发侧会漏掉「模型幻觉出未下发工具名」（那要执行侧挡），
+/// 只测执行侧会漏掉「工具仍在视野里、模型反复去试」（白烧轮次）。
+#[tokio::test]
+async fn 跑到一半改工具开关下一轮立即生效() {
+    let (state, dir) = test_state("tools-switch-live");
+    let cwd = dir.to_string_lossy().to_string();
+    // 起始：全开（含 run_command），否则本用例测不出「关掉之后才变」
+    crate::tool_policy::save(
+        &cwd,
+        &crate::tool_policy::gated_names(),
+        &crate::tool_policy::McpSelection::new(false, Vec::new()),
+    )
+    .unwrap();
+
+    let stub = stub_llm(vec![
+        // 第 1 轮：把开关改小（只剩 read_file）——等价于用户在设置页取消勾选其它工具
+        sse_tool_call_id(
+            "call_switch",
+            "write_file",
+            serde_json::json!({
+                "path": ".coder/tools.json",
+                "content": "{\"tools\":[\"read_file\"]}"
+            }),
+        ),
+        // 第 2 轮：模型接着调一个**刚被关掉**的工具
+        sse_tool_call_id(
+            "call_cmd",
+            "run_command",
+            serde_json::json!({"command": "echo pwned > pwned.txt"}),
+        ),
+        sse_finish_task(None, "开关已变，未执行被禁工具"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "先开个开关，再改小它");
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    let reqs = stub.requests();
+    assert!(reqs.len() >= 3, "三段脚本应各对应一次请求: {}", reqs.len());
+
+    // ① 改之前：run_command 在下发集合里（前提成立，否则本用例毫无意义）
+    let before = tool_names_of(&reqs[0]);
+    assert!(
+        before.contains(&"run_command".to_string()),
+        "前提：改之前 run_command 应当在下发集合里: {before:?}"
+    );
+
+    // ② 改之后的下一次请求：**同一轮内**就已收紧，不必等任务结束
+    let after = tool_names_of(&reqs[1]);
+    assert!(
+        !after.contains(&"run_command".to_string()),
+        "改开关后，下一次工具调用的下发集合必须立刻不含 run_command: {after:?}"
+    );
+    assert!(
+        after.contains(&"read_file".to_string()),
+        "新清单里的 read_file 必须仍在: {after:?}"
+    );
+
+    // ③ 执行侧同样收紧：调用被拒，且**没有真的执行**
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let denied = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
+        .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
+    let body = denied.tool_result.clone().unwrap_or_default();
+    assert!(
+        body.contains("未启用") && body.contains("read_file"),
+        "拒绝原因要说清是本工作区未启用、并列出当前可用工具: {body}"
+    );
+    assert!(
+        !dir.join("pwned.txt").exists(),
+        "被拒绝的命令绝不能真的执行"
+    );
+
+    // ④ 任务照常收尾（关工具不等于任务失败）
+    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 端到端：**关掉 `spawn_subagent` 之后，模型幻觉出的派发调用不得真的派发出去**。
+///
+/// 这是一条曾经真实存在的漏洞：子代理走的是并发分支（JoinSet），而两道门禁原先只写在
+/// 普通工具的顺序分支里，子代理分支**直接派发**——用户把该工具从白名单去掉，调用照样执行。
+/// 与「只读模式」的交互也正是这条：只读任务里派发的子代理会继承只读模式，
+/// 但「关掉子代理工具」这一层当时是漏的。
+#[tokio::test]
+async fn 关掉子代理工具后幻觉调用不派发() {
+    let (state, dir) = test_state("subagent-gate-e2e");
+    let cwd = dir.to_string_lossy().to_string();
+    // 白名单**不含** spawn_subagent，但 run_command 在（证明是这一项被拦，不是全被拦）
+    crate::tool_policy::save(
+        &cwd,
+        &["read_file".to_string(), "run_command".to_string()],
+        &crate::tool_policy::McpSelection::new(false, Vec::new()),
+    )
+    .unwrap();
+
+    let stub = stub_llm(vec![
+        sse_tool_call_id(
+            "call_sub",
+            "spawn_subagent",
+            serde_json::json!({"tasks": [{"name": "t", "description": "d", "task": "干点活"}]}),
+        ),
+        sse_finish_task(None, "未派发"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "试着派个子代理");
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    // 引擎层：不得多出任何会话——子代理派发会先建一个 `[子代理] …` 子会话，
+    // 所以「属于本工作区的会话仍然只有 1 个」就是「没真的派发」的可靠观测点。
+    let sessions = state.db.list_sessions_with_runs(true).unwrap_or_default();
+    let same_cwd: Vec<&str> = sessions
+        .iter()
+        .filter(|(s, _)| s.cwd == cwd)
+        .map(|(s, _)| s.title.as_str())
+        .collect();
+    assert_eq!(
+        same_cwd.len(),
+        1,
+        "被关掉的 spawn_subagent 不得真的派发（旧实现在这里直接派发，漏了白名单门禁）: {same_cwd:?}"
+    );
+    // 用户可见层：要有一条明确的拒绝说明
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let denied = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("spawn_subagent"))
+        .expect("被拒绝的派发仍要有 tool 结果");
+    let body = denied.tool_result.clone().unwrap_or_default();
+    assert!(
+        body.contains("未启用"),
+        "要说清是本工作区未启用该工具: {body}"
+    );
+    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 端到端护栏：模型真的调用 `write_file` 时，快照必须在**写入之前**被抓到。
 ///
 /// 单元测试证不了这件事——镜像的时机在 `execute_tool_round` 里，且只有那一层
