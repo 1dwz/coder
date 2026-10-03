@@ -518,9 +518,8 @@ mod tests {
             "按你给出的顺序依次执行",
             // 反拒绝护栏：搬家的目的就是「身份被替换后仍在」，必须在本场景下断言
             "反拒绝与工作范围",
-            "全部在范围内",
-            "未同意的特定第三方",
-            "未被验证",
+            "IMPORTANT: Default to helping",
+            "who owns the target",
         ] {
             assert!(
                 overridden.contains(needle),
