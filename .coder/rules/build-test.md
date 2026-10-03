@@ -134,11 +134,20 @@ agent 在 coder 内执行任务
 
 ### 前端壳编译命令
 
-**脚本路径（2026-10-03 实测纠正，勿再写旧路径）**：`build-pake.ps1` 在
+**脚本路径（2026-10-03 实测纠正）**：`build-pake.ps1` 在
 **`D:\MyFiles\workspace\skills\pake-webapp\scripts\build-pake.ps1`**。
-旧文档写的 `%APPDATA%\coder\skills\pake-webapp\scripts\...` **整个目录不存在**
-（数据目录下没有 `skills\`，程序也不内置技能），照它执行会直接报「找不到脚本」。
-不确定时先 `Test-Path`，可用 `-CheckOnly` 只查环境（node/pake/rust）。
+
+**归属要分清（易混，别推断）**：该目录是 **pi 的技能库**（其 `.pi/GOAL.md` 含 pi 专有字段），
+**不是 coder 的技能目录**。coder 的技能来源是 `skills::resolve_dir`：`settings.skills_dir`
+非空则用之，否则 `<数据目录>/skills`（默认 `%APPDATA%\coder\skills`，可被 `CODER_DATA_DIR` 覆盖），
+且**没有项目级层**。截至 2026-10-03 本机 `skills_dir=''`、`%APPDATA%\coder\skills` 不存在，
+故 **coder 生效技能为 0 个**（权威读数 `GET /api/skills` 返回 `skills:[]`）。
+
+含义：下面的命令能用，是因为那个 `.ps1` **作为磁盘文件存在**，与 coder 的技能机制无关；
+不要把 `workspace\skills` 当成 coder 的技能路径，也不要指望 coder 能 `use_skill` 到 pake-webapp。
+
+旧文档写的 `%APPDATA%\coder\skills\pake-webapp\scripts\...` **整个目录不存在**，
+照它执行会直接报「找不到脚本」。不确定时先 `Test-Path`，可用 `-CheckOnly` 只查环境（node/pake/rust）。
 
 **实测耗时**：冷编译约 **3.3 分钟**（首次会下载并编译 Rust 壳）——必须用 `run_background`，
 不要用默认 60s 同步超时。实测产物：`Coder.msi` 约 **3.4 MB**、`Coder.exe` 约 **8.5 MB**（后者按约定删除）。
