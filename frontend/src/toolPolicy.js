@@ -105,6 +105,140 @@ export function toolPanelState(hasSession, cwdMissing) {
   return cwdMissing ? 'missing' : 'ok'
 }
 
+// ---------------- MCP 白名单（`.coder/tools.json` 的 `mcp` 段） ----------------
+//
+// 语义：`mcp.static` 为真时只有 `mcp.tools` 里的 MCP 工具可用；为假时已连接的 MCP 工具全可用。
+// 与内置白名单是**两条独立的轴**（一条管内置、一条管外部 MCP），互不影响。
+//
+// 默认（后端）是「静态 + 空清单」= 一个 MCP 工具都不可用，与内置默认只给三个工具同一个道理。
+
+/// MCP 工具全名 → 所属 server 名（不是 MCP 工具全名时返回空串）。
+///
+/// 必须与后端 `mcp::split_full_name` **同一口径**：剥掉 `mcp__` 前缀后按**首个** `__` 切分，
+/// 因此 server 名自身不能含 `__`，而工具名可以含。前端再切一次是因为「已配置但当前不可用」
+/// 的名字只剩名字（server 字段是后端为**已连接**工具补的），要按 server 归类就得自己解析。
+export function mcpServerOf(name) {
+  const s = String(name ?? '')
+  const prefix = 'mcp__'
+  if (!s.startsWith(prefix)) return ''
+  const rest = s.slice(prefix.length)
+  const i = rest.indexOf('__')
+  if (i <= 0 || i + 2 >= rest.length) return ''
+  return rest.slice(0, i)
+}
+
+/// 工具全名 → 工具名部分（去掉 `mcp__<server>__`）。非 MCP 名返回原串。
+export function mcpToolOf(name) {
+  const s = String(name ?? '')
+  const server = mcpServerOf(s)
+  return server ? s.slice(('mcp__' + server + '__').length) : s
+}
+
+/// GET /api/tools/policy 的响应 + **当前草稿** → MCP 区块的展示模型。
+///
+/// 为什么草稿要同时给「开关位置」与「勾选清单」：两者都是用户随时可改的，界面必须跟着改，
+/// 而不是等保存完再变。曾经只传了清单、开关仍读响应里的基线值，于是关掉开关后出现
+/// **自相矛盾的一屏**：勾选框已置灰（说明「此刻不生效」），说明文字却还写着「静态白名单已开启」。
+///
+/// 为什么不可用的名单要就地推导（而不是直接用响应里的 `mcp_unavailable`）：服务端那一条是
+/// 「**已保存**但当前不可用」的权威答案（供 API 消费者用），而界面需要的是「**草稿里**但当前
+/// 不可用」——用户把某个不可用名字点掉后它就该消失，这个信息只有前端知道。
+///
+/// `groups` 只含**当前已连接**的工具（可勾选）。`unavailable` 必须原样展示并可单独移除：
+/// 保存是整份覆盖，若不把它们带回来，用户在这个状态下按一次保存就会抹掉断连 server 的勾选。
+export function mcpSectionModel(policy, draftChecked, draftStatic) {
+  const staticOn = draftStatic === undefined
+    ? policy?.mcp_static !== false
+    : !!draftStatic
+  const available = (Array.isArray(policy?.mcp_available) ? policy.mcp_available : [])
+    .filter((t) => t && typeof t.name === 'string' && t.name)
+  const draft = draftChecked === undefined
+    ? normalizeNames(policy?.mcp_enabled)
+    : normalizeNames(draftChecked)
+  const checked = new Set(draft)
+  const availableNames = new Set(available.map((t) => t.name))
+
+  const buckets = new Map()
+  for (const t of available) {
+    const server = t.server || mcpServerOf(t.name)
+    if (!buckets.has(server)) buckets.set(server, [])
+    buckets.get(server).push({
+      name: t.name,
+      tool: mcpToolOf(t.name),
+      description: typeof t.description === 'string' ? t.description : '',
+      enabled: checked.has(t.name),
+    })
+  }
+  const groups = [...buckets.entries()]
+    .map(([server, items]) => ({
+      server,
+      items: items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+    }))
+    .sort((a, b) => (a.server < b.server ? -1 : a.server > b.server ? 1 : 0))
+
+  const unavailable = draft
+    .filter((n) => !availableNames.has(n))
+    .map((name) => ({ name, server: mcpServerOf(name), tool: mcpToolOf(name) }))
+
+  return {
+    staticOn,
+    groups,
+    unavailable,
+    // 已勾选但当前不可见的名字也计入「启用数」，否则界面上的数字与实际生效的清单不符
+    checkedCount: checked.size,
+    availableCount: available.length,
+    summary: mcpSummaryText(staticOn, checked.size, available.length, unavailable.length),
+  }
+}
+
+/// MCP 区块的状态说明。必须如实覆盖三种形态，且不能把「关掉静态」说成「安全」。
+///
+/// **纯文本**：它渲染在 `<p>` 里，`**粗体**` 与反引号会原样显示出来（不是 Markdown 容器）。
+export function mcpSummaryText(staticOn, checkedCount, availableCount, unavailableCount) {
+  if (!staticOn) {
+    return '静态白名单已关闭：所有已连接的 MCP 工具都可用（下面的勾选会被忽略，' +
+      '但会保留在配置文件里，重新开启时勾选不丢）。'
+  }
+  if (checkedCount === 0) {
+    return '静态白名单已开启，且未启用任何 MCP 工具（默认）：模型看不到、也调不动任何 MCP 工具。'
+  }
+  return `静态白名单已开启：启用 ${checkedCount} 个 MCP 工具（当前已连接 ${availableCount} 个）` +
+    `${unavailableCount > 0 ? `，其中 ${unavailableCount} 个当前不可用（server 未连接）` : ''}；` +
+    '其余 MCP 工具既不下发也不能执行。'
+}
+
+/// 「已配置但当前不可用」的说明。要说清它为什么不可用、以及保存在即会发生什么。
+export function mcpUnavailableNote(items) {
+  const list = (Array.isArray(items) ? items : []).filter((x) => x && x.name)
+  if (list.length === 0) return ''
+  const servers = [...new Set(list.map((x) => x.server || '（无法识别 server）'))]
+  return `${list.length} 个已启用的 MCP 工具当前不可用（所属 server 未连接：${servers.join('、')}）。` +
+    '它们仍会保留在白名单里，server 连上后即生效；在这里保存不会丢掉它们。'
+}
+
+/// 勾选集合 → MCP 段 payload（`mcp_static` + `mcp_tools`）。
+///
+/// 传入的 `checked` 必须**包含**「已配置但当前不可用」的名字（调用方把它们并进草稿），
+/// 否则保存会把它们抹掉——那是本功能最隐蔽的数据丢失路径。
+export function mcpPayload(checked, staticOn) {
+  return { mcp_static: !!staticOn, mcp_tools: normalizeNames(checked) }
+}
+
+/// MCP 轴是否有未保存改动（开关位置或清单任一变化）。
+export function mcpHasChanges(policy, staticOn, checked) {
+  const baseStatic = policy?.mcp_static !== false
+  if (baseStatic !== !!staticOn) return true
+  const base = normalizeNames(policy?.mcp_enabled)
+  const draft = normalizeNames(checked)
+  return base.length !== draft.length || base.some((n, i) => n !== draft[i])
+}
+
+/// 某个 server 的「全选 / 清空」结果：只动这个 server 的工具，其它保持原样。
+export function toggleServerChecked(checked, names, on) {
+  const keep = normalizeNames(checked).filter((n) => !names.includes(n))
+  return on ? normalizeNames([...keep, ...names]) : keep
+}
+
 /// 会话行/聊天区通用的「工作区已被删」说明。
 ///
 /// 这句话要同时交代**事实**与**人的下一步**，因为「目录不存在」本身不足以让人知道

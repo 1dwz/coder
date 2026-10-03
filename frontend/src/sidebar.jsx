@@ -182,8 +182,10 @@ export function ToolsModalBody({ tools, skills, wsAgents, wsRules, current, poli
           <p className="hint" style={{ marginTop: 0 }}>
             按当前会话工作区的白名单标注（来源：{policySource === 'project' ? '该项目的 .coder/tools.json' : '内置最小默认'}）：
             {offCount > 0 ? `${offCount} 个未启用——不下发、调用也会被拒绝；` : '本工作区未裁剪内置工具；'}
-            没有标记的条目（<code>update_plan</code> / <code>finish_task</code> 与 MCP / 插件工具）不受该开关管辖。
-            开关在「设置 → 工具」里按项目改。
+            <b>MCP 工具也在管辖范围内</b>（该文件的 <code>mcp</code> 段：默认静态白名单且为空，
+            因此 MCP 工具默认全部不可用）；只有 <code>update_plan</code> / <code>finish_task</code>
+            与插件工具（<code>ex__</code> 前缀）不受该开关管辖。
+            两类开关都在「设置 → 工具」里按项目改。
           </p>
         )}
         {!policySource && (
@@ -196,7 +198,7 @@ export function ToolsModalBody({ tools, skills, wsAgents, wsRules, current, poli
       </CollapsibleSection>
 
       <CollapsibleSection title="MCP 工具" count={mcpTools.length}>
-        <p className="hint" style={{ marginTop: 0 }}>来自外部 MCP server（配置于 <code>%APPDATA%\coder\mcp.json</code>，工具名形如 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>）。</p>
+        <p className="hint" style={{ marginTop: 0 }}>来自外部 MCP server（配置于 <code>%APPDATA%\coder\mcp.json</code>，工具名形如 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>）。<b>可用性还受当前工作区的 MCP 白名单约束</b>（默认静态且为空 = 全部不可用），开关在「设置 → 工具 → 静态 MCP 白名单」。</p>
         {mcpTools.length === 0 && <p className="hint">（无已连接 MCP 工具）</p>}
         {mcpTools.map((t) => toolCard(t, <span className="hint" style={{ marginRight: 6 }}>MCP</span>))}
       </CollapsibleSection>

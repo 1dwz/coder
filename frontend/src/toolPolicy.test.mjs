@@ -18,6 +18,14 @@ import {
   gateDotClass,
   toolPanelState,
   wsMissingNote,
+  mcpServerOf,
+  mcpToolOf,
+  mcpSectionModel,
+  mcpSummaryText,
+  mcpPayload,
+  mcpHasChanges,
+  mcpUnavailableNote,
+  toggleServerChecked,
   errorMessage,
 } from './toolPolicy.js'
 
@@ -144,6 +152,127 @@ t('工作区失踪文案：交代事实 + 只读后果 + 人的下一步', () =>
   // 路径为空时不得产出「目录不存在：」这种半截句子
   assert.match(wsMissingNote(''), /（路径为空）/)
   assert.match(wsMissingNote(undefined), /（路径为空）/)
+})
+
+// ---------------- MCP 轴 ----------------
+
+t('MCP 全名解析与后端 split_full_name 同口径：server 取首个 __ 之前', () => {
+  assert.equal(mcpServerOf('mcp__github__list_issues'), 'github')
+  assert.equal(mcpToolOf('mcp__github__list_issues'), 'list_issues')
+  // server 名自身可含单破折号与点（实测 ida-pro-mcp）
+  assert.equal(mcpServerOf('mcp__ida-pro-mcp__decompile'), 'ida-pro-mcp')
+  // 工具名可含 __（按首个分隔符切分，其余归工具）
+  assert.equal(mcpServerOf('mcp__a__b__c'), 'a')
+  assert.equal(mcpToolOf('mcp__a__b__c'), 'b__c')
+  // 非 MCP 名 / 缺段 → 空串（不得瞎猜，否则会进错分组）
+  for (const bad of ['ex__plugin__t', 'read_file', 'mcp__a', 'mcp____b', 'mcp__', '', null, undefined]) {
+    assert.equal(mcpServerOf(bad), '', `不应解析出 server: ${JSON.stringify(bad)}`)
+  }
+})
+
+t('MCP 区块：按 server 分组、组内排序、勾选态来自草稿', () => {
+  const policy = {
+    mcp_static: true,
+    mcp_available: [
+      { name: 'mcp__web__search', description: '搜索' },
+      { name: 'mcp__github__list_issues', description: '列 issue' },
+      { name: 'mcp__github__create_issue', description: '建 issue' },
+    ],
+    mcp_enabled: ['mcp__github__list_issues'],
+  }
+  const m = mcpSectionModel(policy, ['mcp__github__list_issues', 'mcp__github__create_issue'])
+  assert.deepEqual(m.groups.map((g) => g.server), ['github', 'web'])
+  assert.deepEqual(m.groups[0].items.map((i) => i.tool), ['create_issue', 'list_issues'])
+  assert.equal(m.groups[0].items.find((i) => i.tool === 'create_issue').enabled, true, '草稿说了算')
+  assert.equal(m.groups[1].items[0].enabled, false)
+  assert.equal(m.availableCount, 3)
+  assert.equal(m.checkedCount, 2)
+  // 不传草稿 → 回落到已保存清单（组件首帧/只读场景）
+  const base = mcpSectionModel(policy)
+  assert.equal(base.checkedCount, 1)
+  // **开关位置也必须跟草稿走**：只传清单时，用户关掉开关后勾选框会置灰（说明此刻不生效），
+  // 而说明文字仍写着「静态白名单已开启」——那种自相矛盾的一屏真实出现过。
+  assert.equal(mcpSectionModel(policy, [], false).staticOn, false)
+  assert.match(mcpSectionModel(policy, [], false).summary, /静态白名单已关闭/)
+  assert.equal(mcpSectionModel(policy, [], true).staticOn, true)
+  // 传 undefined 才是「用基线值」
+  assert.equal(mcpSectionModel(policy, []).staticOn, true)
+})
+
+t('已配置但当前不可用的名字必须出现在 unavailable（否则保存会静默抹掉它们）', () => {
+  const policy = {
+    mcp_static: true,
+    mcp_available: [{ name: 'mcp__github__list_issues' }],
+    // 断连 server 的工具只在已保存清单里
+    mcp_enabled: ['mcp__github__list_issues', 'mcp__browser__navigate', 'mcp__gone__x'],
+  }
+  const m = mcpSectionModel(policy)
+  assert.deepEqual(m.unavailable.map((u) => u.name), ['mcp__browser__navigate', 'mcp__gone__x'])
+  assert.equal(m.unavailable[0].server, 'browser', '要解析出 server 便于人辨认')
+  assert.equal(m.checkedCount, 3, '不可用的也要计入已启用数（数字必须与落盘清单一致）')
+  const note = mcpUnavailableNote(m.unavailable)
+  assert.match(note, /2 个/)
+  assert.match(note, /browser|gone/, '要点名是哪些 server')
+  assert.match(note, /保存不会丢掉/, '要打消「保存会丢」的顾虑')
+  // 面板是纯文本渲染：Markdown 记号会原样画给用户看。
+  // 反引号用 String.fromCharCode 构造——**源码里不得出现孤立的反引号**：
+  // `check-imports.mjs` 的 stripNoise 按正则配对剥模板串，源码里一个散落的反引号
+  // 会让它把后面一大段代码误当成模板串内容（于是字符串没被剥掉、报出假 MISSING）。
+  const BACKTICK = String.fromCharCode(96)
+  assert.ok(!note.includes('**'), '不得出现粗体记号')
+  assert.ok(!note.includes(BACKTICK), '不得出现反引号')
+  // 用户点 × 移除后，它必须从 unavailable 里消失
+  const after = mcpSectionModel(policy, ['mcp__github__list_issues', 'mcp__gone__x'])
+  assert.deepEqual(after.unavailable.map((u) => u.name), ['mcp__gone__x'])
+})
+
+t('MCP payload：开关原样送出、清单去重排序；缺字段按「静态」处理（不得静默扩权）', () => {
+  assert.deepEqual(mcpPayload(['b', 'a', 'a', '  c  '], true), {
+    mcp_static: true,
+    mcp_tools: ['a', 'b', 'c'],
+  })
+  assert.deepEqual(mcpPayload([], false), { mcp_static: false, mcp_tools: [] })
+  // `mcp_static` 缺失（老响应/字段未定义）= 静态：把 undefined 当 false 会静默放开全部 MCP
+  assert.equal(mcpSectionModel({ mcp_enabled: [] }).staticOn, true)
+  assert.equal(mcpSectionModel({ mcp_static: false, mcp_enabled: [] }).staticOn, false)
+})
+
+t('未保存改动判定：开关位置与清单任一变化都要算', () => {
+  const policy = { mcp_static: true, mcp_enabled: ['mcp__a__b'] }
+  assert.equal(mcpHasChanges(policy, true, ['mcp__a__b']), false)
+  assert.equal(mcpHasChanges(policy, true, []), true, '清空清单是改动')
+  assert.equal(mcpHasChanges(policy, true, ['mcp__a__b', 'mcp__c__d']), true)
+  assert.equal(mcpHasChanges(policy, false, ['mcp__a__b']), true, '关掉静态是改动')
+  assert.equal(mcpHasChanges({ mcp_static: false, mcp_enabled: [] }, false, []), false)
+})
+
+t('per-server 全选/清空只动该 server 的项，其它保持原样', () => {
+  const cur = ['mcp__github__a', 'mcp__web__x']
+  assert.deepEqual(
+    toggleServerChecked(cur, ['mcp__github__a', 'mcp__github__b'], true),
+    ['mcp__github__a', 'mcp__github__b', 'mcp__web__x'],
+  )
+  assert.deepEqual(toggleServerChecked(cur, ['mcp__github__a'], false), ['mcp__web__x'])
+  assert.deepEqual(toggleServerChecked(cur, [], true), cur, '空名单不得改动任何东西')
+})
+
+t('状态说明必须如实覆盖三种形态（默认空清单不能说得像「一切正常」）', () => {
+  const empty = mcpSummaryText(true, 0, 4, 0)
+  assert.match(empty, /未启用任何 MCP 工具/)
+  assert.match(empty, /看不到、也调不动/, '要说清后果')
+  const some = mcpSummaryText(true, 2, 4, 1)
+  assert.match(some, /启用 2 个/)
+  assert.match(some, /1 个当前不可用/)
+  const off = mcpSummaryText(false, 0, 4, 0)
+  assert.match(off, /所有已连接的 MCP 工具都可用/)
+  assert.match(off, /勾选会被忽略/, '关掉白名单时要说清勾选此刻不生效')
+  assert.match(off, /保留在配置文件里/, '同时说明为什么不清空它')
+  // 面板是纯文本渲染：Markdown 记号会原样画出来，不得出现在这些文案里。
+  const BACKTICK = String.fromCharCode(96)
+  for (const s of [empty, some, off]) {
+    assert.ok(!s.includes('**'), `说明不得含粗体记号: ${s}`)
+    assert.ok(!s.includes(BACKTICK), `说明不得含反引号: ${s}`)
+  }
 })
 
 t('错误文案优先取后端的 error 字段（与 respond.rs 的 bad_request 同字段）', () => {

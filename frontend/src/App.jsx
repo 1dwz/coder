@@ -18,8 +18,10 @@ import {
 } from './api.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import {
-  buildPayload, briefDescription, checkedFromPolicy, groupCatalog, hasChanges,
+  buildPayload, briefDescription, checkedFromPolicy, groupCatalog, hasChanges, normalizeNames,
   removalWarnings, sourceNote, errorMessage, toolPanelState, wsMissingNote,
+  mcpSectionModel, mcpPayload, mcpHasChanges, mcpUnavailableNote,
+  toggleServerChecked,
 } from './toolPolicy.js'
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
@@ -150,6 +152,8 @@ export default function App() {
   const [toolCwd, setToolCwd] = useState('')            // 正在编辑的工作区（= 打开面板时当前会话的 cwd）
   const [toolPolicy, setToolPolicy] = useState(null)    // GET /api/tools/policy 的原始响应
   const [toolChecked, setToolChecked] = useState([])    // 勾选集合（草稿；保存后由响应回填）
+  const [mcpStatic, setMcpStatic] = useState(true)      // MCP 静态白名单开关（草稿）
+  const [mcpChecked, setMcpChecked] = useState([])      // 启用的 MCP 工具全名（草稿；含当前不可用的）
   const [toolBusy, setToolBusy] = useState(false)       // 该分区的读/写在途（禁用控件，防并发覆盖）
   const [toolErr, setToolErr] = useState('')            // 错误条（加载或保存失败；保存失败时后端**未落文件**）
   const [toolSaved, setToolSaved] = useState('')        // 保存成功的一行说明（改动在下一轮任务生效）
@@ -244,6 +248,13 @@ export default function App() {
   const wsMissing = !!current && wsRow?.cwd_exists === false
   // 工具开关的目标工作区恒为当前会话那个（没有选择器，见 loadToolPolicy 上方注释）。
   const toolState = toolPanelState(!!current?.cwd, wsMissing)
+  // MCP 区块的展示模型与「有未保存改动」判定（都是纯函数，见 toolPolicy.js）。
+  // 依赖两个草稿（勾选清单 + 开关位置）：两者都随用户操作实时变，只传其一会让界面自相矛盾
+  // ——曾出现「勾选框已置灰、说明却仍写着『静态白名单已开启』」。
+  const mcpModel = mcpSectionModel(toolPolicy, mcpChecked, mcpStatic)
+  const toolDirty = !!toolPolicy && (
+    hasChanges(toolPolicy.enabled, toolChecked) || mcpHasChanges(toolPolicy, mcpStatic, mcpChecked)
+  )
 
   const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
@@ -657,10 +668,10 @@ export default function App() {
   // 用户以为在改当前项目，实际写进了别人的 `.coder/tools.json`。「选哪个项目」这件事现在由
   // 切会话表达（那本来就是用户的动作），后端对应的聚合端点也已删除。
 
-  /// 读**该 cwd** 的白名单。**切换会话时草稿作废**：勾选集合必须跟着正在编辑的项目走，
-  /// 残留上一个项目的勾选会把改动写进别人的 `.coder/tools.json`。
+  /// 读**该 cwd** 的白名单（内置 + MCP）。**切换会话时草稿作废**：勾选集合必须跟着正在
+  /// 编辑的项目走，残留上一个项目的勾选会把改动写进别人的 `.coder/tools.json`。
   const loadToolPolicy = async (cwd) => {
-    if (!cwd) { setToolPolicy(null); setToolChecked([]); setToolCwd(''); return }
+    if (!cwd) { setToolPolicy(null); setToolChecked([]); setMcpChecked([]); setToolCwd(''); return }
     setToolBusy(true)
     setToolErr('')
     setToolCwd(cwd)
@@ -668,12 +679,19 @@ export default function App() {
       const r = await getToolPolicy(cwd)
       setToolPolicy(r)
       setToolChecked(checkedFromPolicy(r))
+      // MCP 草稿 = 已启用清单（**含**当前不可用的名字）。少带它们，保存就会把
+      // 断连 server 的勾选抹掉——那是本功能最隐蔽的数据丢失路径。
+      setMcpChecked(normalizeNames(r?.mcp_enabled))
+      // 缺字段按「静态」处理：后端默认就是静态空清单，把缺失当成「全开」会造成静默扩权
+      // （界面显示全可用、一保存就落成 static:false）。
+      setMcpStatic(r?.mcp_static !== false)
       setToolSaved('')
     } catch (e) {
       // 读失败就清空：宁可面板空着，也不要把上一次的成功读数当成「这个项目的现状」。
       // 最常见的一种失败正是工作区目录已被删除（后端 400），文案里会带上原因。
       setToolPolicy(null)
       setToolChecked([])
+      setMcpChecked([])
       setToolErr(errorMessage(e, '工具开关读取失败'))
     } finally {
       setToolBusy(false)
@@ -690,6 +708,27 @@ export default function App() {
     setToolSaved('')
   }
 
+  /// MCP 勾选：单个 / 整个 server / 全部可用。
+  /// `available` 为「当前已连接」的工具名——全选只覆盖它们，已在清单里但当前不可用的名字
+  /// 原样保留（它们只有用户显式点 × 才会消失）。
+  const toggleMcpChecked = (name, on) => {
+    setMcpChecked((cur) => (on ? [...new Set([...cur, name])] : cur.filter((n) => n !== name)))
+    setToolSaved('')
+  }
+  const toggleMcpServer = (names, on) => {
+    setMcpChecked((cur) => toggleServerChecked(cur, names, on))
+    setToolSaved('')
+  }
+  const setAllMcpChecked = (on) => {
+    const avail = (toolPolicy?.mcp_available || []).map((t) => t.name)
+    setMcpChecked((cur) => (on ? [...new Set([...cur, ...avail])] : []))
+    setToolSaved('')
+  }
+  const toggleMcpStatic = (on) => {
+    setMcpStatic(on)
+    setToolSaved('')
+  }
+
   /// 快捷按钮：默认三工具 / 全部启用。写的是**勾选集合**，仍需保存才落盘——
   /// 一键改配置文件的语义要让「保存」这一步可见。
   const applyToolPreset = (names) => {
@@ -702,15 +741,25 @@ export default function App() {
     setToolBusy(true)
     setToolErr('')
     try {
-      const r = await putToolPolicy(toolCwd, buildPayload(toolChecked))
+      const r = await putToolPolicy(
+        toolCwd,
+        buildPayload(toolChecked),
+        mcpPayload(mcpChecked, mcpStatic),
+      )
       // 用**响应**回填而不是回显本地草稿：后端会去空白/去重/排序，界面显示的必须是落盘那一份
       setToolChecked(Array.isArray(r?.enabled) ? r.enabled : [])
+      setMcpChecked(normalizeNames(r?.mcp_enabled))
+      setMcpStatic(r?.mcp_static !== false)
       setToolPolicy((p) => (p ? {
         ...p,
         source: 'project',
         has_config: true,
         config_path: r?.config_path || p.config_path,
         enabled: Array.isArray(r?.enabled) ? r.enabled : [],
+        mcp_static: r?.mcp_static !== false,
+        mcp_enabled: normalizeNames(r?.mcp_enabled),
+        // 「已保存但当前不可用」不必在这里重算：展示模型由**草稿** + 当前可用清单推导
+        // （草稿就是刚落盘那一份），多算一处就会多一处能对不上的地方。
       } : p))
       setToolSaved('已写入该项目的 .coder/tools.json，下一轮任务起生效（无需重启）')
       // 弹窗里的「可用 / 未启用」标注跟着这次改动走，顺手重拉
@@ -3268,8 +3317,8 @@ export default function App() {
                     title="重新读取当前工作区（若目录已恢复，点这里可立刻读到）">刷新</button>
                   <button className="btn small primary" disabled={toolBusy || !toolPolicy}
                     onClick={saveToolPolicy}
-                    title={toolPolicy && hasChanges(toolPolicy.enabled, toolChecked)
-                      ? '把当前勾选写入该项目的 .coder/tools.json'
+                    title={toolDirty
+                      ? '把当前勾选（内置 + MCP）写入该项目的 .coder/tools.json'
                       : '写入当前勾选（与配置文件一致时内容不变）'}>保存工具开关</button>
                 </div>
 
@@ -3317,7 +3366,7 @@ export default function App() {
                     <span className="spacer" />
                     <span className="tool-policy-count">
                       已启用 {toolChecked.length} / {(toolPolicy.catalog || []).length}
-                      {hasChanges(toolPolicy.enabled, toolChecked) ? '（有未保存的改动）' : ''}
+                      {toolDirty ? '（有未保存的改动）' : ''}
                     </span>
                   </div>
 
@@ -3357,6 +3406,100 @@ export default function App() {
                     {(toolPolicy.protocol_always_on || []).join(' / ')} 是协议工具，恒开、不可配置。
                     {toolPolicy.external_note}
                   </p>
+
+                  {/* ---- MCP 轴：独立于上面的内置白名单 ----
+                      为什么要单独一轴：MCP 工具由外部 server 实现，一个 server 能暴露上百个
+                      工具（实测 browser 有 103 个），其中不少会改本机或远端状态。默认值为
+                      「静态 + 空清单」，即不显式打开就没有任何 MCP 能力。 */}
+                  <div className="mcp-policy">
+                    <label className="chk mcp-policy-toggle">
+                      <input type="checkbox" checked={mcpStatic} disabled={toolBusy}
+                        onChange={(e) => toggleMcpStatic(e.target.checked)} />
+                      <span>
+                        <b>静态 MCP 白名单</b>
+                        <small>
+                          勾选（默认）：只有下面勾上的 MCP 工具可用；
+                          取消勾选：已连接 server 的 MCP 工具<strong>全部可用</strong>。
+                        </small>
+                      </span>
+                    </label>
+
+                    <p className="hint mcp-policy-summary">{mcpModel.summary}</p>
+
+                    {mcpModel.availableCount === 0 && (
+                      <p className="hint">
+                        当前没有已连接的 MCP server，因此列不出可勾选的工具
+                        （连接状态见「MCP 服务器」分区；断开时它的工具不在列表里）。
+                      </p>
+                    )}
+
+                    {mcpModel.availableCount > 0 && (
+                      <div className="mcp-policy-tools">
+                        <div className="mcp-policy-bar">
+                          <span className="mcp-policy-count">
+                            已启用 {mcpModel.checkedCount} / 当前可用 {mcpModel.availableCount}
+                          </span>
+                          <span className="spacer" />
+                          <button className="btn small" disabled={toolBusy || !mcpStatic}
+                            onClick={() => setAllMcpChecked(true)}>全选可用</button>
+                          <button className="btn small" disabled={toolBusy || !mcpStatic}
+                            onClick={() => setAllMcpChecked(false)}>清空</button>
+                        </div>
+                        {mcpModel.groups.map((g) => {
+                          const names = g.items.map((t) => t.name)
+                          const onCount = g.items.filter((t) => t.enabled).length
+                          return (
+                            <div key={g.server} className="mcp-policy-group">
+                              <div className="mcp-policy-group-head">
+                                <code>{g.server}</code>
+                                <span className="mcp-policy-count">{onCount} / {g.items.length}</span>
+                                <span className="spacer" />
+                                <button className="btn small" disabled={toolBusy || !mcpStatic}
+                                  onClick={() => toggleMcpServer(names, true)}>全选</button>
+                                <button className="btn small" disabled={toolBusy || !mcpStatic}
+                                  onClick={() => toggleMcpServer(names, false)}>清空</button>
+                              </div>
+                              <div className="tool-policy-list">
+                                {g.items.map((t) => (
+                                  <label key={t.name}
+                                    className={`tool-policy-row ${t.enabled ? '' : 'off'}`}
+                                    title={`${t.name}${t.description ? `\n${t.description}` : ''}`}>
+                                    <input type="checkbox" checked={t.enabled} disabled={toolBusy || !mcpStatic}
+                                      onChange={(e) => toggleMcpChecked(t.name, e.target.checked)} />
+                                    <code>{t.tool}</code>
+                                    <span className="tool-policy-desc">{briefDescription(t.description)}</span>
+                                    <span className={`tool-policy-flag ${t.enabled ? 'ok' : 'bad'}`}>
+                                      {t.enabled ? '启用' : '未启用'}
+                                    </span>
+                                  </label>
+                                ))}
+                              </div>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    )}
+
+                    {/* 已配置但当前不可用：必须显示、且**只能显式移除**。
+                        保存是整份覆盖——若不把它们并回草稿，用户在这个状态下按一次保存
+                        就会把断连 server 的勾选全部抹掉。 */}
+                    {mcpModel.unavailable.length > 0 && (
+                      <>
+                        <p className="hint mcp-policy-warn">{mcpUnavailableNote(mcpModel.unavailable)}</p>
+                        <div className="mcp-policy-missing">
+                          {mcpModel.unavailable.map((u) => (
+                            <span key={u.name} className="mcp-policy-missing-item" title={u.name}>
+                              <code>{u.server ? `${u.server} / ${u.tool}` : u.name}</code>
+                              <button className="btn small danger" disabled={toolBusy}
+                                title="从白名单移除这个名字"
+                                onClick={() => toggleMcpChecked(u.name, false)}>×</button>
+                            </span>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </div>
+
                   <p className="hint tool-policy-note">
                     改动写入 <code>{toolPolicy.config_path}</code>，在<strong>下一轮任务</strong>生效，无需重启。
                     它是行为护栏而不是权限限制：放行 <code>write_file</code> 之后模型仍能在该项目之外读写文件，

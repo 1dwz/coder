@@ -13,6 +13,7 @@ import { readFileSync } from 'node:fs'
 
 const APP = new URL('./App.jsx', import.meta.url)
 const API = new URL('./api.js', import.meta.url)
+const TOOL_POLICY = new URL('./toolPolicy.js', import.meta.url)
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -43,6 +44,55 @@ t('只读开关在工作区目录丢失时必须禁用（后端此时无条件�
   assert.match(src, /wsMissing = /, '工作区丢失的判定必须来自会话列表的 cwd_exists')
   assert.match(src, /cwd_exists === false/, '判据是后端给的 cwd_exists')
   assert.match(src, /disabled=\{wsMissing\}/, '丢失时开关必须禁用')
+})
+
+t('保存必须同时提交 MCP 轴（漏传等于让后端按默认处理 = 静默清空勾选）', () => {
+  const src = readFileSync(APP, 'utf8')
+  // 断言的是「保存调用把 MCP 草稿一起送出去了」，**不写函数名**（模块导出名一旦出现在源码里，
+  // `check-imports.mjs` 会把它当成「用了却没导入」——包括正则字面量里的那次出现）。
+  assert.match(src, /\(mcpChecked, mcpStatic\)/, '保存必须带上 MCP 草稿')
+  assert.match(
+    src,
+    /setMcpChecked\([^)]*mcp_enabled/,
+    'MCP 草稿要来自「已保存清单」（含当前不可用的名字），否则 server 断连时保存会抹掉勾选',
+  )
+})
+
+t('MCP 区块的勾选框在静态关闭时必须禁用（此时勾选不生效，可点等于骗人）', () => {
+  const src = readFileSync(APP, 'utf8')
+  assert.match(src, /disabled=\{toolBusy \|\| !mcpStatic\}/, '静态关闭时勾选/按钮必须禁用')
+  assert.match(src, /mcp-policy-summary/, '要有状态说明（当前启用数 / 不可用数）')
+  assert.match(src, /mcp-policy-warn/, '「已配置但当前不可用」要有独立提示区')
+  assert.match(src, /mcp-policy-missing-item/, '每个不可用的名字都要能单独移除')
+  // 展示模型必须同时拿到两个草稿：只传清单时，关掉开关会出现「勾选框已置灰、说明仍写
+  // 『静态白名单已开启』」的自相矛盾一屏（真实出现过）。
+  assert.match(
+    src,
+    /\(toolPolicy, mcpChecked, mcpStatic\)/,
+    '开关位置也要进展示模型（否则说明文字与勾选框状态会打架）',
+  )
+})
+
+t('MCP 状态说明不得把「关掉白名单」说成安全（那是放开全部 MCP 能力）', () => {
+  const src = readFileSync(TOOL_POLICY, 'utf8')
+  assert.match(src, /所有已连接的 MCP 工具都可用/, '要如实说清关掉之后的后果')
+  assert.match(src, /未启用任何 MCP 工具/, '默认空清单要说清后果')
+  assert.match(src, /看不到、也调不动/, '要说清默认态的后果，而不是只说「未勾选」')
+  assert.doesNotMatch(src, /默认可用所有/, '不得用「默认可用」这种含糊说法描述默认态')
+})
+
+t('「已配置但当前不可用」的提示必须说清保存不会丢（否则用户不敢保存）', () => {
+  const src = readFileSync(TOOL_POLICY, 'utf8')
+  assert.match(src, /保存不会丢掉/, '要明确打消「保存会丢」的顾虑')
+  assert.match(src, /仍会保留在白名单里/, '要说明它只是当前不可用')
+  // 这些说明以**纯文本**渲染在 <p> 里，Markdown 记号会被原样画给用户看（真实踩过一次）
+  assert.doesNotMatch(src, /保存\*\*不会\*\*/, '不得把粗体记号写进面向用户的文案')
+})
+
+t('前端 MCP 全名解析必须与后端同口径（首个 __ 切分）', () => {
+  const src = readFileSync(TOOL_POLICY, 'utf8')
+  assert.match(src, /indexOf\('__'\)/, '按首个分隔符切分')
+  assert.match(src, /mcp__/, '要认 MCP 前缀')
 })
 
 let failed = 0

@@ -1302,6 +1302,40 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .ws-missing-flag .wm-ico { flex: none; line-height: 1.5; }
 
+/* MCP 白名单（工具分区内的第二轴）。与上方内置白名单视觉上分段——两块分别是独立的开关，
+   混成一段会让人以为「勾了 MCP 就等于勾了内置」。 */
+.mcp-policy {
+  margin-top: 16px; padding: 12px 13px; border: 1px solid var(--border);
+  border-radius: 12px; background: var(--panel-2);
+}
+.mcp-policy-toggle { display: flex !important; align-items: flex-start !important; gap: 10px; margin: 0 !important; cursor: pointer; }
+.mcp-policy-toggle input { width: auto; margin-top: 3px; accent-color: var(--accent); }
+.mcp-policy-toggle b { display: block; color: var(--text); font-size: 13px; font-weight: 600; }
+.mcp-policy-toggle small { display: block; color: var(--text-faint); font-size: 12px; line-height: 1.5; margin-top: 2px; }
+.mcp-policy-summary { margin: 10px 0 0 !important; color: var(--text-dim); line-height: 1.6; }
+.mcp-policy-tools { margin-top: 10px; }
+.mcp-policy-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.mcp-policy-count { color: var(--text-faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.mcp-policy-group + .mcp-policy-group { margin-top: 10px; }
+.mcp-policy-group-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.mcp-policy-group-head code {
+  color: var(--accent); font: 12px/1.6 Consolas, "Cascadia Mono", monospace; font-weight: 600;
+}
+/* 已启用但当前不可用：琥珀色警示而不是红色——它不是错误，是「server 没连上」这个常态。
+   逐项可移除，因为保存会整份覆盖，留着它们才是正确行为。 */
+.mcp-policy-warn { margin: 10px 0 0 !important; color: #e8c07a !important; line-height: 1.6; }
+.mcp-policy-missing { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.mcp-policy-missing-item {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+  padding: 3px 4px 3px 8px; border-radius: 8px;
+  border: 1px solid rgba(208, 138, 26, .45); background: rgba(208, 138, 26, .1);
+}
+.mcp-policy-missing-item code {
+  color: #e8c07a; font: 11.5px/1.6 Consolas, "Cascadia Mono", monospace;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mcp-policy-missing-item .btn { padding: 1px 7px; }
+
 /* 局域网访问口令：设置页展示 + 未鉴权时的整屏门 */
 .lan-token { margin-top: 12px; }
 .lan-token > label { display: block; margin-bottom: 6px; }

@@ -128,9 +128,22 @@ export const getTools = (cwd) => api(`/api/tools${cwd ? `?cwd=${encodeURICompone
  * `getToolWorkspaces` 是全局层的唯一职责——把各工作区的配置汇成一张表供挑选，它不存策略。
  */
 export const getToolPolicy = (cwd) => api(`/api/tools/policy?cwd=${encodeURIComponent(cwd || '')}`)
-/// 整份覆盖白名单。空数组合法（= 只留协议工具），因此这里不能给 `tools` 兜成 `undefined`。
-export const putToolPolicy = (cwd, tools) =>
-  api('/api/tools/policy', { method: 'PUT', body: JSON.stringify({ cwd, tools: Array.isArray(tools) ? tools : [] }) })
+/**
+ * 整份覆盖白名单。空数组合法（= 只留协议工具），因此这里不能给 `tools` 兜成 `undefined`。
+ *
+ * `mcp` 是 MCP 轴（`{ mcp_static, mcp_tools }`，见 `toolPolicy.js::mcpPayload`）。
+ * **省略它等于让后端按默认处理**（静态白名单 + 空清单）——那会把用户已有的 MCP 勾选静默清空，
+ * 所以调用方必须显式传（省略只用于「确实要恢复默认」的场景）。
+ */
+export const putToolPolicy = (cwd, tools, mcp) =>
+  api('/api/tools/policy', {
+    method: 'PUT',
+    body: JSON.stringify({
+      cwd,
+      tools: Array.isArray(tools) ? tools : [],
+      ...(mcp || {}),
+    }),
+  })
 /**
  * 体检读数（容量 / 任务 / 外部工具）。判读规则都在 `storageStats.js`。
  *
