@@ -21,7 +21,7 @@ import {
   buildPayload, briefDescription, checkedFromPolicy, groupCatalog, hasChanges, normalizeNames,
   removalWarnings, sourceNote, errorMessage, toolPanelState, wsMissingNote,
   mcpSectionModel, mcpPayload, mcpHasChanges, mcpUnavailableNote,
-  toggleServerChecked,
+  toggleServerChecked, configProblemLines, configProblemTitle,
 } from './toolPolicy.js'
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
@@ -162,7 +162,7 @@ export default function App() {
   const [mcpChecked, setMcpChecked] = useState([])      // 启用的 MCP 工具全名（草稿；含当前不可用的）
   const [toolBusy, setToolBusy] = useState(false)       // 该分区的读/写在途（禁用控件，防并发覆盖）
   const [toolErr, setToolErr] = useState('')            // 错误条（加载或保存失败；保存失败时后端**未落文件**）
-  const [toolSaved, setToolSaved] = useState('')        // 保存成功的一行说明（改动在下一轮任务生效）
+  const [toolSaved, setToolSaved] = useState('')        // 保存成功的一行说明（改动立即生效，见下）
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
   // 网页内置文件夹选择器
   const [dirPicker, setDirPicker] = useState(null)        // { path, dirs, files, parent, is_root, base, drives, bookmarks, loading, error }
@@ -767,7 +767,7 @@ export default function App() {
         // 「已保存但当前不可用」不必在这里重算：展示模型由**草稿** + 当前可用清单推导
         // （草稿就是刚落盘那一份），多算一处就会多一处能对不上的地方。
       } : p))
-      setToolSaved('已写入该项目的 .coder/tools.json，下一轮任务起生效（无需重启）')
+      setToolSaved('已写入该项目的 .coder/tools.json，正在运行的任务从下一轮工具调用起立即生效（无需重启）')
       // 弹窗里的「可用 / 未启用」标注跟着这次改动走，顺手重拉
       refreshTools()
     } catch (e) {
@@ -3412,7 +3412,7 @@ export default function App() {
                     </div>
                   ))}
 
-                  {/* 取消勾选的影响必须在勾的那一瞬间说清：改动要到下一轮任务才生效，
+                  {/* 取消勾选的影响必须在勾的那一瞬间说清：改动从正在跑的任务的下一轮起生效，
                       否则用户只能靠模型报「工具未启用」才知道自己关掉了什么。 */}
                   {removalWarnings(toolPolicy.enabled, toolChecked).map((w) => (
                     <p key={w} className="hint tool-policy-warn">{w}</p>
@@ -3424,6 +3424,21 @@ export default function App() {
                     {(toolPolicy.protocol_always_on || []).join(' / ')} 是协议工具，恒开、不可配置。
                     {toolPolicy.external_note}
                   </p>
+
+                  {/* 配置文件的问题：**必须显眼**。一个字段写错可能让整份清单或其中一条轴
+                      回落默认，而用户只会看到「我改了却没生效」——实测过（MCP 段写成数组
+                      `"mcp": []`，旧后端因此把写对的 tools 也一起丢掉）。这里原样列出后端
+                      读到的问题，并说清「能读的部分照常生效」，免得用户以为全都白改了。 */}
+                  {configProblemTitle(toolPolicy.problems) && (
+                    <div className="tool-policy-problems">
+                      <p className="hint tool-policy-warn">{configProblemTitle(toolPolicy.problems)}</p>
+                      <ul className="hint">
+                        {configProblemLines(toolPolicy.problems).map((line) => (
+                          <li key={line}>{line}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
 
                   {/* ---- MCP 轴：独立于上面的内置白名单 ----
                       为什么要单独一轴：MCP 工具由外部 server 实现，一个 server 能暴露上百个
@@ -3519,7 +3534,8 @@ export default function App() {
                   </div>
 
                   <p className="hint tool-policy-note">
-                    改动写入 <code>{toolPolicy.config_path}</code>，在<strong>下一轮任务</strong>生效，无需重启。
+                    改动写入 <code>{toolPolicy.config_path}</code>，<strong>立即生效</strong>：
+                    正在运行的任务从下一轮工具调用起就按新开关下发与拒绝，无需重启。
                     它是行为护栏而不是权限限制：放行 <code>write_file</code> 之后模型仍能在该项目之外读写文件，
                     真要限制范围得靠访问口令与部署边界。
                   </p>

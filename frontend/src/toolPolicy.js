@@ -299,6 +299,41 @@ export function removalWarnings(baseline, draft) {
   return out
 }
 
+// ---------------- 配置文件的问题（读到就报，不让失效静默） ----------------
+//
+// 为什么必须有这一块：工具开关的失效方式大多是**静默**的。实测（2026-10-04）某个工作区
+// 把 MCP 段写成数组 `"mcp": []`（另加一个未知键 `builtin`），旧后端整份反序列化失败 →
+// 连写对的 `tools` 也一起不生效，而界面上只说「尚无配置，用内置最小默认」——
+// 用户看到的就是「工具开关生效有问题」。现在后端按轴独立解析并把问题带出来，
+// 这里把它渲染成可读的行。
+
+/// 后端 `problems` 字段 → 界面要展示的行（空数组 = 一切正常，不占位置）。
+///
+/// 宽容处理两种异常形状：字段缺失（旧后端）与含空字段的条目——这类问题列表
+/// 本身就是「出意外时的救命信息」，它自己出问题不能再把面板搞崩。
+export function configProblemLines(problems) {
+  return (Array.isArray(problems) ? problems : [])
+    .map((p) => {
+      if (!p || typeof p !== 'object') return String(p ?? '').trim()
+      const field = String(p.field ?? '').trim()
+      const detail = String(p.detail ?? '').trim()
+      if (!field) return detail
+      if (!detail) return field
+      return `${field}：${detail}`
+    })
+    .filter(Boolean)
+}
+
+/// 问题列表的一句话抬头（空列表 → 空串，调用方据此不渲染）。
+///
+/// 必须点出「已改的部分照常生效」：用户看到「配置有问题」时最想知道的是
+/// 「我刚才那次修改到底起作用了没有」。
+export function configProblemTitle(problems) {
+  const n = configProblemLines(problems).length
+  if (n === 0) return ''
+  return `配置文件有 ${n} 处问题（能读的部分已照常生效，下面列出被忽略/按默认处理的部分）`
+}
+
 /// 工具查看弹窗里单条目的标注。
 ///
 /// 三种「不知道」必须区分开，它们的最坏后果都是误导：

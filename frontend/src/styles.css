@@ -1433,12 +1433,23 @@ button.pk-foot:hover { color: var(--accent); }
 .tool-policy-flag.ok { background: rgba(74, 222, 128, .14); color: #9ae6b4; }
 .tool-policy-flag.bad { background: rgba(255, 107, 107, .14); color: #ffb4b4; }
 .tool-policy-note { margin-top: 14px !important; line-height: 1.6; }
-/* 取消勾选的即时影响：改动要到下一轮任务才生效，后果必须在这一刻显著可见 */
+/* 取消勾选的即时影响：改动从正在跑的任务的下一轮起生效，后果必须在这一刻显著可见 */
 .tool-policy-warn {
   margin-top: 8px !important; padding: 8px 11px; border-radius: 9px; line-height: 1.65;
   background: rgba(255, 200, 87, .1); border: 1px solid rgba(255, 200, 87, .32);
   color: #ffe0a3 !important;
 }
+
+/* 配置文件读出来的问题（一个字段写错就可能让整份清单或某一条轴回落默认）。
+   这是**失效时的唯一线索**，必须比普通提示更显眼，所以用警告色边框把它围成一块；
+   列表里每条一个字段，窄屏用 pre-wrap 让长说明能折行而不被裁掉。 */
+.tool-policy-problems { margin-top: 10px; }
+.tool-policy-problems .tool-policy-warn { margin-top: 0 !important; }
+.tool-policy-problems ul {
+  margin: 6px 0 0; padding-left: 18px;
+  color: var(--text-faint) !important; line-height: 1.6;
+}
+.tool-policy-problems li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .tool-policy-warn strong { color: #fff; }
 .tool-policy-warn code {
   padding: 0 4px; border-radius: 4px; background: rgba(0, 0, 0, .25);
