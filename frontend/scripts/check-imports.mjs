@@ -8,18 +8,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { stripNoise } from './stripNoise.mjs'
+
 const dir = process.argv[2] || 'src'
 
 /** 去掉注释与字符串字面量，避免把注释/文案里的词当成标识符。 */
-function stripNoise(src) {
-  return src
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/(^|[^:])\/\/.*$/gm, '$1 ')
-    .replace(/`(?:[^`\\]|\\.)*`/g, '``')
-    .replace(/'(?:[^'\\]|\\.)*'/g, "''")
-    .replace(/"(?:[^"\\]|\\.)*"/g, '""')
-}
-
 const files = fs.readdirSync(dir).filter((f) => /\.(js|jsx|mjs)$/.test(f))
 const exportsBy = new Map()
 for (const f of files) {

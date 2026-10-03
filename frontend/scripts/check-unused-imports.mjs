@@ -10,16 +10,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-const dir = process.argv[2] || 'src'
+import { stripNoise } from './stripNoise.mjs'
 
-function stripNoise(src) {
-  return src
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/(^|[^:])\/\/.*$/gm, '$1 ')
-    .replace(/`(?:[^`\\]|\\.)*`/g, '``')
-    .replace(/'(?:[^'\\]|\\.)*'/g, "''")
-    .replace(/"(?:[^"\\]|\\.)*"/g, '""')
-}
+const dir = process.argv[2] || 'src'
 
 const files = fs.readdirSync(dir)
   .filter((f) => /\.(js|jsx|mjs)$/.test(f) && !/\.test\.(js|jsx|mjs)$/.test(f))
