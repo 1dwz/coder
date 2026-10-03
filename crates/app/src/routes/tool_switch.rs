@@ -75,7 +75,7 @@ pub(super) struct PolicyQuery {
     pub(super) cwd: Option<String>,
 }
 
-/// `GET /api/tools/policy?cwd=<工作区根>` —— 该项目的开关视图。
+/// `GET /api/tools/policy?cwd=<工作区根>` —— 该项目的开关视图（内置 + MCP）。
 pub(super) async fn get_tool_policy(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<PolicyQuery>,
@@ -99,6 +99,32 @@ pub(super) async fn get_tool_policy(
             })
         })
         .collect();
+    // MCP 工具清单只能列出**当前已连接** server 的工具。已保存但此刻不可用的名字必须
+    // 原样带出来（`mcp_unavailable`），否则用户在这种状态下按「保存」就会把它们抹掉——
+    // 而「某个 server 只是暂时没连上」是常态（lazy 生命周期、进程未启动、临时禁用）。
+    let mcp_enabled = policy.mcp().enabled();
+    let mcp_available: Vec<serde_json::Value> = state
+        .mcp
+        .tool_defs()
+        .await
+        .into_iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "server": crate::mcp::server_of_full_name(&t.name).unwrap_or_default(),
+                "description": t.description,
+                "enabled": mcp_enabled.contains(&t.name),
+            })
+        })
+        .collect();
+    let available_names: Vec<&str> = mcp_available
+        .iter()
+        .filter_map(|v| v["name"].as_str())
+        .collect();
+    let mcp_unavailable: Vec<&String> = mcp_enabled
+        .iter()
+        .filter(|n| !available_names.contains(&n.as_str()))
+        .collect();
     Json(serde_json::json!({
         "cwd": cwd,
         "config_path": tool_policy::config_path(&cwd).to_string_lossy(),
@@ -111,8 +137,18 @@ pub(super) async fn get_tool_policy(
         // 本清单是否裁掉了工具（未裁剪时提示词里一个字都不加）
         "restricted": policy.is_restrictive(),
         "catalog": catalog,
-        "external_note": "外部 MCP / 插件工具不受本清单约束：它们的开关在 \
-                          `.coder/mcp.json` 与数据目录 `plugins.json`。",
+        // ---- MCP 轴 ----
+        // 静态白名单开关：true = 只有 `mcp_enabled` 里的工具可用；false = 已连接的全都可用。
+        "mcp_static": policy.mcp().is_static(),
+        "mcp_default_static": tool_policy::DEFAULT_MCP_STATIC,
+        "mcp_enabled": mcp_enabled,
+        // 当前**已连接** server 暴露的 MCP 工具（含描述与所属 server）
+        "mcp_available": mcp_available,
+        // 已保存但当前不可用（server 未连接 / 已被移除）的名字：保存时**必须原样带回**
+        "mcp_unavailable": mcp_unavailable,
+        "external_note": "插件工具（ex__ 前缀）不受本清单约束：它们的开关在数据目录 \
+                          plugins.json。MCP 工具连不连接由 mcp.json 决定，但能不能用还受上面的 \
+                          MCP 白名单约束。",
     }))
     .into_response()
 }
@@ -122,12 +158,24 @@ pub(super) struct PolicyPut {
     cwd: String,
     /// 白名单：本项目启用的内置工具全集。空数组 = 只留协议工具（聊天/规划，无实操能力）。
     tools: Vec<String>,
+    /// MCP 静态白名单开关。缺省 = 默认（静态，即「不显式勾选就没有 MCP 能力」），
+    /// 与 [`tool_policy::DEFAULT_MCP_STATIC`] 同一口径——老客户端不发这个字段时**不得**
+    /// 因为「字段缺失」而把 MCP 全放开（那是静默扩权）。
+    #[serde(default = "default_mcp_static_flag")]
+    mcp_static: bool,
+    /// 静态模式下放行的 MCP 工具全名。
+    #[serde(default)]
+    mcp_tools: Vec<String>,
+}
+
+fn default_mcp_static_flag() -> bool {
+    tool_policy::DEFAULT_MCP_STATIC
 }
 
 /// `PUT /api/tools/policy` —— 写该项目的 `.coder/tools.json`（整份覆盖，不做增量合并）。
 ///
-/// 校验失败（未知工具名 / 外部工具名）直接 400，不落半截文件：白名单语义下
-/// 写了没用名字等于把它从集合里去掉，静默接受会让用户以为「我已经开启了它」。
+/// 校验失败（未知内置工具名 / 插件工具名 / 非 `mcp__` 前缀的 MCP 名）直接 400，不落半截文件：
+/// 白名单语义下写了没用名字等于把它从集合里去掉，静默接受会让用户以为「我已经开启了它」。
 pub(super) async fn put_tool_policy(
     State(_state): State<SharedState>,
     Json(req): Json<PolicyPut>,
@@ -136,13 +184,16 @@ pub(super) async fn put_tool_policy(
         Ok(cwd) => cwd,
         Err(msg) => return bad_request(msg),
     };
-    match tool_policy::save(&cwd, &req.tools) {
+    let mcp = tool_policy::McpSelection::new(req.mcp_static, req.mcp_tools);
+    match tool_policy::save(&cwd, &req.tools, &mcp) {
         Ok(path) => {
             let policy = tool_policy::resolve(&cwd);
             tracing::info!(
                 cwd = %cwd,
                 path = %path.display(),
                 enabled = ?policy.enabled(),
+                mcp_static = policy.mcp().is_static(),
+                mcp_enabled = ?policy.mcp().enabled(),
                 "项目工具白名单已更新（下一轮任务即生效）"
             );
             Json(serde_json::json!({
@@ -150,6 +201,8 @@ pub(super) async fn put_tool_policy(
                 "cwd": cwd,
                 "config_path": path.to_string_lossy(),
                 "enabled": policy.enabled(),
+                "mcp_static": policy.mcp().is_static(),
+                "mcp_enabled": policy.mcp().enabled(),
             }))
             .into_response()
         }
@@ -195,6 +248,10 @@ mod tests {
             Json(PolicyPut {
                 cwd: cwd.clone(),
                 tools: vec!["read_file".into(), "run_command".into()],
+                // 这些用例只关心内置白名单：MCP 轴显式写成「静态 + 空清单」
+                //（与默认一致），避免默认值变化时用例含义漂移到 MCP 上。
+                mcp_static: true,
+                mcp_tools: Vec::new(),
             }),
         )
         .await;
@@ -239,6 +296,10 @@ mod tests {
             Json(PolicyPut {
                 cwd: cwd.clone(),
                 tools: vec!["no_such_tool".into()],
+                // 这些用例只关心内置白名单：MCP 轴显式写成「静态 + 空清单」
+                //（与默认一致），避免默认值变化时用例含义漂移到 MCP 上。
+                mcp_static: true,
+                mcp_tools: Vec::new(),
             }),
         )
         .await;
@@ -288,6 +349,10 @@ mod tests {
             Json(PolicyPut {
                 cwd: cwd.clone(),
                 tools: vec!["read_file".into()],
+                // 这些用例只关心内置白名单：MCP 轴显式写成「静态 + 空清单」
+                //（与默认一致），避免默认值变化时用例含义漂移到 MCP 上。
+                mcp_static: true,
+                mcp_tools: Vec::new(),
             }),
         )
         .await;

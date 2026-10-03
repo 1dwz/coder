@@ -1266,14 +1266,24 @@ async fn execute_tool_round(
             continue;
         }
         // 项目级工具白名单的**第二道保险**（判据与下发侧 `apply_tool_policy` 同源）。
-        // 未启用的内置工具本就不在下发的 `tools` 里，但模型可能幻觉出同名调用或其变形名
-        // （`run-command`、`Run_Command`、`run_command_tool`）——这里必须按**解析后的规范名**
-        // 显式拒绝，否则会落到下面的正常分发路径去执行命令。
-        if let Some(reason) = tool_policy.deny_reason(&canonical) {
+        // 未启用的工具本就不在下发的 `tools` 里，但模型可能幻觉出同名调用或其变形名
+        // （`run-command`、`Run_Command`、`mcp__server__tool`）——这里必须显式拒绝，
+        // 否则会落到下面的正常分发路径（内置分发或 `mcp.call_by_full_name`）真的执行掉。
+        //
+        // 两个名字都问一次：
+        // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
+        // - `tool_name`（模型请求里的**原始名**）：MCP 的分发是按原始全名精确路由的，
+        //   只问归一化后的名字，等于把「白名单」建在一个「归一化恰好不改动 MCP 名」
+        //   的隐含前提上——那个前提今天成立，但它不是我们想依赖的东西。
+        // `deny_reason` 放行时返回 `None`，因此 `or_else` 拿到的就是第一条拒绝理由。
+        if let Some(reason) = tool_policy
+            .deny_reason(&canonical)
+            .or_else(|| tool_policy.deny_reason(&tool_name))
+        {
             tracing::info!(
                 run = %sink.run_id(),
                 tool = %tool_name,
-                "本工作区未启用该工具，拒绝执行"
+                "本工作区未启用该工具（内置白名单或 MCP 白名单），拒绝执行"
             );
             results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
             continue;

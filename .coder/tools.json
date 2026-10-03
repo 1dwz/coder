@@ -12,5 +12,8 @@
     "use_skill",
     "wait_task",
     "write_file"
-  ]
+  ],
+  "mcp": {
+    "static": false
+  }
 }

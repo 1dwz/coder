@@ -1824,8 +1824,14 @@ async fn 模型写文件时先镜像再落盘() {
 /// 于是凡是验证**别的能力**（运行模式、技能、子代理、MCP……）的端到端用例都会在工具门禁处
 /// 断掉——那是开关在起作用，不是被测功能失败。这类用例应先显式放开，把被测路径与门禁解耦。
 fn enable_all_tools(dir: &std::path::Path) {
-    crate::tool_policy::save(&dir.to_string_lossy(), &crate::tool_policy::gated_names())
-        .expect("写入测试用的 tools.json 失败");
+    // MCP 轴也要放开：内置白名单与 MCP 白名单是**两条独立的轴**，只放开内置的话，
+    // 该助手名不副实（`mcp__*` 仍会被默认的静态空清单挡掉）。
+    crate::tool_policy::save(
+        &dir.to_string_lossy(),
+        &crate::tool_policy::gated_names(),
+        &crate::tool_policy::McpSelection::new(false, Vec::new()),
+    )
+    .expect("写入测试用的 tools.json 失败");
 }
 
 /// 端到端护栏：默认（无 `.coder/tools.json`）只下发三个内置工具，且模型幻觉出的
@@ -1921,6 +1927,7 @@ async fn 项目配置生效后未列入的工具仍不可用() {
     crate::tool_policy::save(
         &dir.to_string_lossy(),
         &["read_file".to_string(), "run_command".to_string()],
+        &crate::tool_policy::McpSelection::default(),
     )
     .unwrap();
     let stub = stub_llm(vec![
@@ -2699,5 +2706,68 @@ async fn 工作区不存在时提示词给出原因() {
         "段内路径必须归一为正斜杠: {section}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 端到端护栏：MCP 静态白名单在**执行期**也拦得住幻觉出的调用。
+///
+/// 为什么必须单独测这一处：MCP 的分发是按模型请求里的**原始全名**精确路由的
+/// （`mcp.call_by_full_name`），而下发侧过滤只保证「模型视野里没有它」——模型仍可能
+/// 凭记忆/猜测造出一个 `mcp__*` 名。此时若执行期不拦，调用会直接打到外部 server，白名单
+/// 形同不存在。护栏判据是**工具结果文案**：被策略拦下与「本机没有该 server」是两种不同的
+/// 结果（后者会说路由失败/未知工具），只有前者才是我们要的证据。
+#[tokio::test]
+async fn mcp白名单在执行期拦住未启用的调用() {
+    let (state, dir) = test_state("mcp-policy-e2e");
+    // 内置全开 + MCP 静态白名单只放行一个名字（不是被测的那个）
+    crate::tool_policy::save(
+        &dir.to_string_lossy(),
+        &crate::tool_policy::gated_names(),
+        &crate::tool_policy::McpSelection::new(true, vec!["mcp__allowed__ok".into()]),
+    )
+    .unwrap();
+
+    let stub = stub_llm(vec![
+        sse_tool_call("mcp__blocked__do_thing", serde_json::json!({"x": 1})),
+        sse_finish_task(None, "该工具本工作区未启用，已如实说明"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "调一下那个 MCP 工具");
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    // ① 下发集合里不得出现它（静态白名单只放行另一个名字；本机也没有这两个 server，
+    //    因此这里断言的是「不存在」而不是「被过滤」——真正的过滤已在 tool_catalog 单测里
+    //    用合成 defs 覆盖）
+    let names = tool_names_of(&stub.requests()[0].clone());
+    assert!(
+        !names.iter().any(|n| n == "mcp__blocked__do_thing"),
+        "未启用的 MCP 工具不得下发: {names:?}"
+    );
+
+    // ② 执行期拒绝，且文案要点明「白名单 + 静态 MCP」这条出路
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let rejected = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("mcp__blocked__do_thing"))
+        .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
+    let body = rejected.tool_result.clone().unwrap_or_default();
+    assert!(
+        body.contains("MCP 白名单"),
+        "拒绝原因必须说明是 MCP 白名单拦的（而不是『server 没连上』那种误导）: {body}"
+    );
+    assert!(body.contains("静态 MCP"), "必须给出可执行的下一步: {body}");
+    assert!(
+        body.contains("mcp__allowed__ok"),
+        "要列出当前启用的 MCP 工具，否则模型只会反复换名字试: {body}"
+    );
+
+    // ③ 任务照常收尾
+    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+
+    stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

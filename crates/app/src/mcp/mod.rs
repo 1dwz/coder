@@ -997,6 +997,15 @@ fn split_full_name(full: &str) -> Option<(String, String)> {
     Some((server, tool))
 }
 
+/// 工具全名 → 所属 server 名（不是 MCP 工具全名时 `None`）。
+///
+/// 设置页要把 MCP 工具**按 server 分组**展示（一个 server 动辄几十个工具，平铺没法用），
+/// 而分组只能从全名反解。复用 [`split_full_name`] 而不是在前端再切一次：`__` 分隔规则
+/// 只有一处实现，前端一份副本必然会与它对不上（server 名含 `__` 时切点不同）。
+pub fn server_of_full_name(full: &str) -> Option<String> {
+    split_full_name(full).map(|(server, _)| server)
+}
+
 /// 把 MCP 工具结果转成 coder 统一的 {ok, output, ...} JSON：
 /// - 文本块按顺序拼接为 output；图片/音频给占位说明（不把 base64 大块灌给 LLM）；
 /// - structured_content（2026-07-28 结构化结果）原样附上，output 为空时兜底展示。

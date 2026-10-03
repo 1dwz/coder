@@ -991,7 +991,22 @@ async fn list_tools(
     }
     let mcp: Vec<serde_json::Value> = mcp
         .into_iter()
-        .map(|t| serde_json::json!({ "name": t.name, "description": t.description, "mcp": true }))
+        .map(|t| {
+            let mut v =
+                serde_json::json!({ "name": t.name, "description": t.description, "mcp": true });
+            // MCP 工具同样受开关管辖（`mcp.static` 白名单），因此也要标注 —— 不标的话
+            // 弹窗会按「不受开关管辖」渲染（无标记），而它其实可能已经被关掉了。
+            if let Some(policy) = &policy {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert(
+                        "enabled".into(),
+                        serde_json::json!(policy.is_allowed(&t.name)),
+                    );
+                    obj.insert("gated".into(), serde_json::json!(true));
+                }
+            }
+            v
+        })
         .collect();
     let plugin_tools: Vec<serde_json::Value> = plugin_tools
         .into_iter()

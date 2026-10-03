@@ -1,15 +1,21 @@
 //! 项目级工具开关：`<工作区根>/.coder/tools.json`。
 //!
-//! 用途：按**项目**粒度决定哪些内置工具下发给模型、哪些允许执行。典型形态是
-//! 「只让 AI 读写文件」——命令执行、子代理、技能加载这些能力要在该项目里显式打开。
+//! 用途：按**项目**粒度决定哪些内置工具与哪些 MCP 工具下发给模型、哪些允许执行。
+//! 典型形态是「只让 AI 读写文件」——命令执行、子代理、技能加载、以及大部分 MCP 工具
+//! 都要在该项目里显式打开。
 //!
-//! # 四条设计约束（改动前必读）
+//! # 五条设计约束（改动前必读）
 //!
-//! 1. **只有项目级一层，且是白名单**。配置文件里的 `tools` 数组就是该项目启用的内置
-//!    工具全集；没写这个文件的工作区用 [`DEFAULT_ENABLED`]（读文件 / 写文件 / 列目录）。
-//!    不做黑名单：实测（2026-09-15）黑名单挡不住「能力替代」——只禁 `run_command`，
-//!    模型会改用 `run_background` + `wait_task` 跑同一条命令。白名单下模型找不到可执行
-//!    路径，会如实报告能力缺失。
+//! 1. **内置工具只有一层白名单，MCP 工具是一层「可选静态白名单」**。配置文件里的 `tools`
+//!    数组就是该项目启用的内置工具全集；`mcp.static` 为 `true` 时，`mcp.tools` 数组才是
+//!    启用的 MCP 工具全集；`static` 为 `false` 时全部已连接 MCP 工具可用。没写这个文件的
+//!    工作区用 [`DEFAULT_ENABLED`]（读文件 / 写文件 / 列目录）与
+//!    [`DEFAULT_MCP_STATIC`]（静态且清单为空，即**一个 MCP 工具都不可用**）。
+//!    内置工具刻意不做黑名单：实测（2026-09-15）黑名单挡不住「能力替代」——只禁
+//!    `run_command`，模型会改用 `run_background` + `wait_task` 跑同一条命令。白名单下模型
+//!    找不到可执行路径，会如实报告能力缺失。MCP 之所以给「静态开关」而不是纯白名单：MCP 的
+//!    工具集合由外部 server **在运行时**决定（实测一个 server 能暴露 103 个），全量罗列既
+//!    不现实也不稳定；而默认静态空清单把「不显式打开就没有能力」这条同样落实了。
 //!
 //! 2. **全局层不存策略、也不参与决策**。全局（数据目录）只提供数据目录与维护任务所需的
 //!    路径解析；工具是否可用**只**由该工作区自己的 `.coder/tools.json` 决定——否则
@@ -22,12 +28,18 @@
 //! 3. **不下发 ≠ 不能执行**。执行分发（`agent::execute_tool_round`）只看工具名能否被某个
 //!    分支匹配，完全不查询本轮下发了什么。因此下发侧（[`tool_catalog::apply_tool_policy`]）
 //!    与执行侧（[`ToolPolicy::deny_reason`]）**必须成对拦截**，只写一边会留下
-//!    「模型幻觉出未启用工具名照样执行」的旁路。
+//!    「模型幻觉出未启用工具名照样执行」的旁路。MCP 侧还有一条额外要求：判定必须用
+//!    **模型请求里的原始全名**（`mcp__<server>__<tool>`），因为分发就是按这个名字精确路由的
+//!    （见 `agent::execute_tool_round` 的 `call_by_full_name`），把名字归一化后再判会留下绕过口。
 //!
 //! 4. **这是行为护栏，不是权限沙箱**。它只阻止「按名调用」这条路：`write_file` 一旦放行，
-//!    模型仍可改任何文件；MCP / 插件工具的副作用也不受本清单约束（宿主无从判断某个远端
-//!    工具是否只读，它们的开关在 `.coder/mcp.json` 与 `plugins.json`）。文案不得暗示它是
-//!    安全隔离机制。
+//!    模型仍可改任何文件；插件工具（`ex__*`）的副作用也不受本清单约束（它们的开关在
+//!    数据目录 `plugins.json`）。
+//!
+//! 5. **清单必须能容纳「当前不可见的名字」**。MCP 工具集合随连接状态变化（server 断开时
+//!    它的工具不在枚举里），所以读视图必须把「已配置但当前不可用」的名字**原样带出来**，
+//!    否则用户一旦在这种状态下保存，那些名字就被静默抹掉了（`GET /api/tools/policy` 的
+//!    `mcp_unavailable` 就是为此存在）。
 //!
 //! # 为什么不套用 mcp.json 的「项目覆盖全局」合并规则
 //!
@@ -49,8 +61,24 @@ pub const CONFIG_FILE: &str = "tools.json";
 /// （实测提醒：默认全开时用户以为「没勾就是禁了」，实际是反的）。
 pub const DEFAULT_ENABLED: &[&str] = &["read_file", "write_file", "list_dir"];
 
-/// 配置文件里的数组字段名。
+/// MCP 工具的默认选择：**静态白名单开启，且清单为空 = 一个 MCP 工具都不可用**。
+///
+/// 与 [`DEFAULT_ENABLED`] 同一个道理：MCP server 是外部进程实现的能力面，一个 server 能
+/// 暴露几十上百个工具，其中相当一部分会改本机或远端状态（写文件、发请求、跑命令）。
+/// 「不显式打开就没有这个能力」比「默认全开、出了事再关」可预期得多。
+///
+/// 想恢复「全部 MCP 工具可用」的口径：在该工作区的 `.coder/tools.json` 里写
+/// `"mcp": { "static": false }`（或在该项目的设置页把「静态 MCP」关掉）。
+pub const DEFAULT_MCP_STATIC: bool = true;
+
+/// 配置文件里的数组字段名（内置工具白名单）。
 const TOOLS_KEY: &str = "tools";
+
+/// 配置文件里的 MCP 段字段名。
+const MCP_KEY: &str = "mcp";
+
+/// MCP 段的「静态」字段名（`static` 是 Rust 关键字，故结构体字段名另取）。
+const MCP_STATIC_KEY: &str = "static";
 
 /// 「恒开、不可配置」的协议工具：它们不表达对外部世界的能力，只表达本轮的协议动作。
 ///
@@ -98,12 +126,102 @@ pub enum Source {
     Default,
 }
 
+/// MCP 工具的启用状态：静态白名单，或「全部可用」。
+#[derive(Debug, Clone)]
+pub struct McpState {
+    /// `true` = 只有 [`McpState::enabled`] 里的 MCP 工具可用（默认）。
+    static_only: bool,
+    /// 静态模式下放行的 MCP 工具全名（`mcp__<server>__<tool>`）。
+    enabled: BTreeSet<String>,
+}
+
+impl McpState {
+    /// 默认选择：静态 + 空清单（见 [`DEFAULT_MCP_STATIC`]）。
+    fn default_selection() -> Self {
+        Self {
+            static_only: DEFAULT_MCP_STATIC,
+            enabled: BTreeSet::new(),
+        }
+    }
+
+    /// 全部 MCP 工具可用（`static: false`）。**仅测试用**：与 [`ToolPolicy::unrestricted`]
+    /// 配套，用来断言「未裁剪时集合逐字不变」。
+    #[cfg(test)]
+    fn unrestricted() -> Self {
+        Self {
+            static_only: false,
+            enabled: BTreeSet::new(),
+        }
+    }
+
+    pub fn is_static(&self) -> bool {
+        self.static_only
+    }
+
+    /// 当前放行的 MCP 工具名（排序，确定性输出）。
+    pub fn enabled(&self) -> Vec<String> {
+        self.enabled.iter().cloned().collect()
+    }
+
+    /// 某个 MCP 工具是否放行。**只接受全名**（`mcp__<server>__<tool>`）。
+    pub fn allows(&self, name: &str) -> bool {
+        !self.static_only || self.enabled.contains(name)
+    }
+}
+
 /// 一份已解析的工具策略（纯数据，便于单测与跨层传递）。
 #[derive(Debug, Clone)]
 pub struct ToolPolicy {
     /// 启用的**内置**工具名（白名单）。外部工具与协议工具不在此表内判定。
     enabled: BTreeSet<String>,
+    /// MCP 工具的启用状态。独立一轴：内置白名单管不到外部工具，反之亦然。
+    mcp: McpState,
     source: Source,
+}
+
+/// 配置文件里的 MCP 段（`{"static": bool, "tools": [...]}`）。
+///
+/// `static` 等于默认值（`true`）时**不写进文件**：那是默认状态，写出来只是噪音
+/// （缺字段时的 serde 默认值就是它）。只有 `static: false` 会被写出——那是「显式放弃
+/// 白名单」，必须落盘，否则重启后又回到静态空清单。
+///
+/// `static: false` 时 `tools` 被**忽略但照样保留**在文件里：那样「临时关掉白名单」再打开时
+/// 勾选不会丢。这是有意为之，不是冗余数据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpSelection {
+    #[serde(
+        default = "default_mcp_static",
+        rename = "static",
+        skip_serializing_if = "is_default_mcp_static"
+    )]
+    pub static_only: bool,
+    /// 静态模式下放行的 MCP 工具全名。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+}
+
+fn default_mcp_static() -> bool {
+    DEFAULT_MCP_STATIC
+}
+
+fn is_default_mcp_static(v: &bool) -> bool {
+    *v == DEFAULT_MCP_STATIC
+}
+
+impl McpSelection {
+    pub fn new(static_only: bool, tools: Vec<String>) -> Self {
+        Self { static_only, tools }
+    }
+}
+
+impl Default for McpSelection {
+    /// 默认选择：静态 + 空清单（与 [`McpState::default_selection`] 同一口径）。
+    fn default() -> Self {
+        Self {
+            static_only: DEFAULT_MCP_STATIC,
+            tools: Vec::new(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -112,6 +230,9 @@ struct ConfigFile {
     /// 这样「写了文件但只改了别的字段」不会把工具一次性全关掉。
     #[serde(default)]
     tools: Option<Vec<String>>,
+    /// `None` = 没写 MCP 段 → 默认选择（静态 + 空清单）。
+    #[serde(default)]
+    mcp: Option<McpSelection>,
 }
 
 impl ToolPolicy {
@@ -119,11 +240,12 @@ impl ToolPolicy {
     pub fn default_minimal() -> Self {
         Self {
             enabled: DEFAULT_ENABLED.iter().map(|s| s.to_string()).collect(),
+            mcp: McpState::default_selection(),
             source: Source::Default,
         }
     }
 
-    /// 全部内置工具都启用的策略：**仅测试用**的「未裁剪」基准。
+    /// 全部内置与全部 MCP 工具都启用的策略：**仅测试用**的「未裁剪」基准。
     ///
     /// 生产路径不需要它（未裁剪由 [`ToolPolicy::is_restrictive`] 判定），造出来只为了让
     /// 「全量启用时提示词一个字都不加」和「每个受管辖工具都放行」这两条可断言。
@@ -131,6 +253,7 @@ impl ToolPolicy {
     pub fn unrestricted() -> Self {
         Self {
             enabled: gated_names().into_iter().collect(),
+            mcp: McpState::unrestricted(),
             source: Source::Default,
         }
     }
@@ -152,45 +275,70 @@ impl ToolPolicy {
         self.enabled.iter().cloned().collect()
     }
 
-    /// 是否对内置工具做了裁剪（即没有全部启用）。
-    ///
-    /// 用于决定要不要往系统提示词里写那段说明：全量启用时一个字都不加，
-    /// 描述一个不存在的限制只会让模型分神（与 [`crate::run_mode::RunMode::notice`] 同口径）。
-    pub fn is_restrictive(&self) -> bool {
+    /// MCP 轴的启用状态（视图、提示词与端点都要用）。
+    pub fn mcp(&self) -> &McpState {
+        &self.mcp
+    }
+
+    /// 内置工具是否被裁剪（有任何一个受管辖工具没启用）。
+    fn builtin_restricted(&self) -> bool {
         gated_names()
             .into_iter()
             .any(|n| !self.enabled.contains(&n))
     }
 
+    /// 是否对工具做了任何裁剪（内置或 MCP 任一轴）。
+    ///
+    /// 决定要不要往系统提示词里写那段说明、以及下发侧要不要过滤：全量启用时一个字都不加，
+    /// 描述一个不存在的限制只会让模型分神（与 [`crate::run_mode::RunMode::notice`] 同口径）。
+    ///
+    /// **MCP 轴必须计入**：否则「内置全开 + MCP 静态空清单」时 `is_restrictive()` 为假，
+    /// 下发侧会提前 return，白名单形同不存在（这是本功能最容易漏的一处）。
+    pub fn is_restrictive(&self) -> bool {
+        self.builtin_restricted() || self.mcp.static_only
+    }
+
     /// 某工具是否放行。
     ///
-    /// 三类工具判据不同，必须按前缀与协议名单分流：
-    /// - 外部工具（`mcp__*` / `ex__*`）→ 一律放行，开关在 mcp.json / plugins.json；
+    /// 四类工具判据不同，必须按前缀与协议名单分流：
+    /// - MCP 工具（`mcp__*`）→ 按 [`McpState`] 判定（静态模式下只有清单内放行）；
+    /// - 插件工具（`ex__*`）→ 一律放行，开关在 `plugins.json`；
     /// - 协议工具（`finish_task` / `update_plan`）→ 一律放行；
     /// - 其余按白名单查表。未登记过的名字（未来新增而不在此表）按**不放行**处理——
     ///   白名单模式下「不确定即拒绝」比「不确定即放行」更可预期。
     pub fn is_allowed(&self, name: &str) -> bool {
-        if Self::is_external(name) || protocol_names().iter().any(|p| p == name) {
+        if Self::is_plugin(name) {
+            return true;
+        }
+        if Self::is_mcp(name) {
+            return self.mcp.allows(name);
+        }
+        if protocol_names().iter().any(|p| p == name) {
             return true;
         }
         self.enabled.contains(name)
     }
 
-    /// 外部工具（带命名空间前缀）：不受本清单约束。
-    fn is_external(name: &str) -> bool {
-        name.starts_with(crate::mcp::TOOL_PREFIX) || name.starts_with(crate::plugins::TOOL_PREFIX)
+    /// MCP 工具（`mcp__<server>__<tool>`）。
+    pub fn is_mcp(name: &str) -> bool {
+        name.starts_with(crate::mcp::TOOL_PREFIX)
+    }
+
+    /// 插件工具（`ex__<plugin>__<tool>`）：不受本清单约束。
+    pub fn is_plugin(name: &str) -> bool {
+        name.starts_with(crate::plugins::TOOL_PREFIX)
     }
 
     /// 执行期的拒绝理由（`None` = 放行）。
     ///
-    /// 文案要给模型「下一步怎么办」：列出当前可用的内置工具，否则它只看到一句「未启用」，
+    /// 文案要给模型「下一步怎么办」：列出当前可用的工具，否则它只看到一句「未启用」，
     /// 会在同一轮里继续换着花样试。
-    ///
-    /// 只会对**受管辖的内置工具**产生：外部工具与协议工具在 [`Self::is_allowed`] 里恒放行，
-    /// 所以这里不需要（也不该有）「外部工具」分支——写了就是永远走不到的死码。
     pub fn deny_reason(&self, name: &str) -> Option<String> {
         if self.is_allowed(name) {
             return None;
+        }
+        if Self::is_mcp(name) {
+            return Some(self.mcp_deny_reason(name));
         }
         let enabled = if self.enabled.is_empty() {
             "（无）".to_string()
@@ -204,24 +352,69 @@ impl ToolPolicy {
         ))
     }
 
+    /// MCP 工具被拒时的说明。
+    ///
+    /// 必须区别于内置工具那条：模型看到的名字来自外部 server，它需要知道**这是本工作区的
+    /// 白名单**（而不是「宿主没有这个 server / 连接坏了」），否则会去试别的 server 或反复重连。
+    fn mcp_deny_reason(&self, name: &str) -> String {
+        let enabled = if self.mcp.enabled.is_empty() {
+            "（无）".to_string()
+        } else {
+            self.mcp
+                .enabled
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "MCP 工具 {name} 不在本工作区的 MCP 白名单里（`.coder/{CONFIG_FILE}` 的 \
+             `{MCP_KEY}.{MCP_STATIC_KEY}` 为 true，只有清单内的 MCP 工具可用）。当前启用的 MCP 工具：{enabled}。\
+             请改用已启用的工具完成工作；确实需要它时，如实告知用户由其在「设置 → 工具 → MCP」勾选，\
+             或把「静态 MCP」关掉（关掉后已连接 server 的 MCP 工具全部可用）。"
+        )
+    }
+
     /// 系统提示词里的能力声明（未裁剪时返回 `None`，一个字都不加）。
+    ///
+    /// 各段只说各自那一轴：内置白名单、MCP 白名单、插件不受约束。某一轴未裁剪时**不写**那一轴
+    /// ——描述一个不存在的限制只会让模型分神。
     pub fn notice(&self) -> Option<String> {
         if !self.is_restrictive() {
             return None;
         }
-        Some(format!(
-            "本工作区的内置工具受 `.coder/{CONFIG_FILE}` **白名单**约束，当前启用：{}。\
-             未列出的内置工具不会下发给你，调用也会被宿主拒绝——不要靠试错去猜边界。\
-             外部 MCP 与插件工具不受该清单约束，其副作用由各自提供方决定。",
-            if self.enabled.is_empty() {
-                "（无内置工具）".to_string()
-            } else {
-                self.enabled.iter().cloned().collect::<Vec<_>>().join(", ")
-            }
-        ))
+        let mut parts: Vec<String> = Vec::new();
+        if self.builtin_restricted() {
+            parts.push(format!(
+                "本工作区的**内置**工具受 `.coder/{CONFIG_FILE}` **白名单**约束，当前启用：{}。\
+                 未列出的内置工具不会下发给你，调用也会被宿主拒绝——不要靠试错去猜边界。",
+                if self.enabled.is_empty() {
+                    "（无内置工具）".to_string()
+                } else {
+                    self.enabled.iter().cloned().collect::<Vec<_>>().join(", ")
+                }
+            ));
+        }
+        if self.mcp.static_only {
+            parts.push(format!(
+                "**MCP 工具**同样受该文件的 `{MCP_KEY}` 段约束（静态白名单），当前启用：{}。\
+                 未列出的 MCP 工具不会下发给你，调用也会被拒绝；不要靠试错去猜边界。",
+                if self.mcp.enabled.is_empty() {
+                    "（无 MCP 工具）".to_string()
+                } else {
+                    self.mcp
+                        .enabled
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ));
+        }
+        parts.push("插件工具（`ex__` 前缀）不受本清单约束，其副作用由各自提供方决定。".to_string());
+        Some(parts.join(""))
     }
 }
-
 /// 某工作区的配置文件路径（不论是否存在）。
 pub fn config_path(cwd: &str) -> PathBuf {
     Path::new(cwd)
@@ -258,12 +451,14 @@ pub fn resolve(cwd: &str) -> ToolPolicy {
         None => {
             // 写了文件但没写 `tools` 字段：等价于「没做裁剪声明」，用最小默认，
             // 并把来源记成该文件——设置页要能显示「这份文件正在生效」。
+            // MCP 段照常解析（用户可以只配 MCP 而不写内置白名单）。
             tracing::warn!(
                 path = %path.display(),
                 "项目工具配置缺少 `{TOOLS_KEY}` 字段，按最小默认处理"
             );
             return ToolPolicy {
                 enabled: DEFAULT_ENABLED.iter().map(|s| s.to_string()).collect(),
+                mcp: mcp_state(parsed.mcp),
                 source: Source::Project(path),
             };
         }
@@ -275,19 +470,42 @@ pub fn resolve(cwd: &str) -> ToolPolicy {
         .collect();
     ToolPolicy {
         enabled,
+        mcp: mcp_state(parsed.mcp),
         source: Source::Project(path),
     }
 }
 
-/// 校验并写入某工作区的 `.coder/tools.json`（白名单）。
+/// 配置里的 MCP 段 → 运行期状态。缺席 = 默认选择（静态 + 空清单）。
 ///
-/// 只接受受管辖的内置工具名：写进一个不认识的名字在白名单语义下毫无作用，
+/// 名字照原样收进集合（去空白、丢空项）：**不校验前缀**。理由与写入侧相反——读取要宽容，
+/// 手改文件是正当用法，一个多写的怪名字只会导致该名字永不匹配（无副作用），
+/// 而在这里报错会把整份配置变成「不生效」，用户看到的却是「我明明写了」。
+fn mcp_state(sel: Option<McpSelection>) -> McpState {
+    let sel = sel.unwrap_or_default();
+    McpState {
+        static_only: sel.static_only,
+        enabled: sel
+            .tools
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect(),
+    }
+}
+
+/// 校验并写入某工作区的 `.coder/tools.json`（内置白名单 + MCP 段）。
+///
+/// 内置名只接受受管辖的内置工具：写进一个不认识的名字在白名单语义下毫无作用，
 /// 却会让用户以为「我开启了它」。这里直接报错，让错误停在保存那一刻。
-/// 外部工具名同理拒绝（它们的开关不在这里）。
+/// 插件工具名同理拒绝（它们的开关在 `plugins.json`）。
+///
+/// MCP 名只校验**前缀**（`mcp__`）：它们的集合由外部 server 在运行时决定，
+/// 此刻连不上的 server 的工具也必须能写进去（否则用户在断连状态下一保存就把勾选抹了），
+/// 因此这里不做「是否已连接」的存在性校验。
 ///
 /// **调用方必须先确认目录存在**（`routes::tool_switch::require_cwd`）：对不存在的目录写
 /// 会凭空造出 `.coder/` 骨架——在「工作区已被删、该会话只读」的状态下那是最不该发生的事。
-pub fn save(cwd: &str, tools: &[String]) -> Result<PathBuf, String> {
+pub fn save(cwd: &str, tools: &[String], mcp: &McpSelection) -> Result<PathBuf, String> {
     let path = config_path(cwd);
     let gated = gated_names();
     let mut normalized: Vec<String> = Vec::with_capacity(tools.len());
@@ -296,9 +514,14 @@ pub fn save(cwd: &str, tools: &[String]) -> Result<PathBuf, String> {
         if name.is_empty() {
             continue;
         }
-        if ToolPolicy::is_external(name) {
+        if ToolPolicy::is_mcp(name) {
             return Err(format!(
-                "{name} 是外部工具，不受本清单约束；请在 mcp.json / plugins.json 里启停它"
+                "{name} 是 MCP 工具，请写进 `{MCP_KEY}.tools`（`tools` 数组只放内置工具）"
+            ));
+        }
+        if ToolPolicy::is_plugin(name) {
+            return Err(format!(
+                "{name} 是插件工具，不受本清单约束；请在 plugins.json 里启停它"
             ));
         }
         if !gated.iter().any(|g| g == name) {
@@ -312,11 +535,28 @@ pub fn save(cwd: &str, tools: &[String]) -> Result<PathBuf, String> {
     normalized.sort();
     normalized.dedup();
 
+    let mut mcp_tools: Vec<String> = Vec::with_capacity(mcp.tools.len());
+    for name in &mcp.tools {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !ToolPolicy::is_mcp(name) {
+            return Err(format!(
+                "MCP 白名单只接受 `mcp__<server>__<tool>` 形式的名字，收到 {name}"
+            ));
+        }
+        mcp_tools.push(name.to_string());
+    }
+    mcp_tools.sort();
+    mcp_tools.dedup();
+
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
     }
     let body = serde_json::to_string_pretty(&ConfigFile {
         tools: Some(normalized),
+        mcp: Some(McpSelection::new(mcp.static_only, mcp_tools)),
     })
     .map_err(|e| e.to_string())?;
     // 写临时文件再 rename：本仓的看门狗可能在任意时刻重启进程，半截 JSON 会让下次
@@ -368,7 +608,7 @@ mod tests {
     #[test]
     fn 协议工具恒开() {
         let dir = temp_dir("protocol");
-        save(dir.to_str().unwrap(), &[]).unwrap();
+        save(dir.to_str().unwrap(), &[], &McpSelection::default()).unwrap();
         let policy = resolve(dir.to_str().unwrap());
         assert!(policy.enabled().is_empty());
         for name in protocol_names() {
@@ -377,13 +617,257 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 外部工具不受白名单约束（它们的开关在 mcp.json / plugins.json）。
-    /// 若这里变成「拒绝」，所有 MCP 用户会在不改任何配置的情况下突然失去远端工具。
+    /// 默认口径：**MCP 静态白名单开启且清单为空**，插件工具不受约束。
+    ///
+    /// 这是本功能的核心契约，两个方向都要钉住：
+    /// - MCP 默认**不放行**（不显式打开就没有远端能力，与内置工具只给三个同一个道理）；
+    /// - 插件默认放行（它的开关在 `plugins.json`，本清单管不着）。
     #[test]
-    fn 外部工具不受本清单约束() {
+    fn 默认不放行任何mcp工具但插件不受约束() {
         let policy = ToolPolicy::default_minimal();
-        assert!(policy.is_allowed("mcp__github__list_issues"));
+        assert!(
+            !policy.is_allowed("mcp__github__list_issues"),
+            "默认必须不放行 MCP 工具"
+        );
         assert!(policy.is_allowed("ex__myplugin__do_thing"));
+        assert!(policy.is_restrictive(), "MCP 静态轴必须计入裁剪判定");
+        // 拒绝理由要可读、点名是白名单、并给出下一步（否则模型会以为 server 坏了）
+        let reason = policy.deny_reason("mcp__github__list_issues").unwrap();
+        assert!(reason.contains("MCP"), "要说明是 MCP 工具: {reason}");
+        assert!(reason.contains("白名单"), "要说明是白名单拦的: {reason}");
+        assert!(
+            reason.contains("静态 MCP"),
+            "要给出可执行的下一步: {reason}"
+        );
+    }
+
+    /// `static: false` = 全部已连接 MCP 工具可用；此时 `mcp.tools` 里的清单**忽略但保留**。
+    #[test]
+    fn 静态关闭时全部mcp放行() {
+        let dir = temp_dir("mcp-off");
+        let sel = McpSelection::new(false, vec!["mcp__github__list_issues".into()]);
+        save(dir.to_str().unwrap(), &["read_file".into()], &sel).unwrap();
+        let policy = resolve(dir.to_str().unwrap());
+        assert!(!policy.mcp().is_static());
+        // 清单里的、没写进清单的、以及将来才存在的 server 的工具，全部放行
+        for name in [
+            "mcp__github__list_issues",
+            "mcp__browser__navigate",
+            "mcp__某个以后才会连上的_server__x",
+        ] {
+            assert!(policy.is_allowed(name), "{name} 应放行");
+            assert!(policy.deny_reason(name).is_none());
+        }
+        // 清单照样留在文件里（切回静态时勾选不丢）
+        assert_eq!(policy.mcp().enabled(), vec!["mcp__github__list_issues"]);
+        // 文件里必须显式写出 `static: false`——缺字段读回来就是「静态」，那等于没落盘
+        let raw = std::fs::read_to_string(config_path(dir.to_str().unwrap())).unwrap();
+        assert!(
+            raw.contains("\"static\": false"),
+            "必须显式落盘 static=false: {raw}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 静态模式下：清单内放行、清单外拒绝，且内置白名单与 MCP 白名单互不影响。
+    #[test]
+    fn 静态模式只放行清单内的mcp工具() {
+        let dir = temp_dir("mcp-static");
+        let sel = McpSelection::new(true, vec!["mcp__github__list_issues".into()]);
+        save(
+            dir.to_str().unwrap(),
+            &["read_file".into(), "run_command".into()],
+            &sel,
+        )
+        .unwrap();
+        let policy = resolve(dir.to_str().unwrap());
+        assert!(policy.mcp().is_static());
+        assert!(policy.is_allowed("mcp__github__list_issues"));
+        assert!(!policy.is_allowed("mcp__browser__navigate"));
+        assert!(!policy.is_allowed("mcp__github__create_issue"));
+        // 两条轴互不影响：内置按内置清单、MCP 按 MCP 清单
+        assert!(policy.is_allowed("run_command"));
+        assert!(!policy.is_allowed("write_file"));
+        // 拒绝文案要列出当前启用的 MCP 工具（模型据此换方案，而不是反复试）
+        let reason = policy.deny_reason("mcp__browser__navigate").unwrap();
+        assert!(
+            reason.contains("mcp__github__list_issues"),
+            "要列出可用项: {reason}"
+        );
+        assert!(!reason.contains("（无）"), "有可用项时不得说「（无）」");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 只裁 MCP、内置全开时，`is_restrictive()` 也必须为真。
+    ///
+    /// 少了它，下发侧 `apply_tool_policy` 会提前 return，MCP 白名单形同不存在——
+    /// 而这也正是「内置没裁过」时最容易漏的一处。
+    #[test]
+    fn 只裁mcp也算裁剪() {
+        let dir = temp_dir("mcp-only");
+        let all_builtin: Vec<String> = gated_names();
+        save(
+            dir.to_str().unwrap(),
+            &all_builtin,
+            &McpSelection::new(true, Vec::new()),
+        )
+        .unwrap();
+        let policy = resolve(dir.to_str().unwrap());
+        assert!(!policy.builtin_restricted(), "前提：内置工具全开");
+        assert!(policy.is_restrictive(), "MCP 静态空清单必须算作裁剪");
+    }
+
+    /// 提示词只说各自那一轴：内置全开时不写内置那段，且**不得**再声称「MCP 不受约束」。
+    #[test]
+    fn 提示词分轴说明且不再声称mcp不受约束() {
+        let dir = temp_dir("mcp-notice");
+        // 内置全开 + MCP 静态空清单 → 只应有 MCP 段 + 插件段
+        save(
+            dir.to_str().unwrap(),
+            &gated_names(),
+            &McpSelection::new(true, Vec::new()),
+        )
+        .unwrap();
+        let notice = resolve(dir.to_str().unwrap()).notice().unwrap();
+        assert!(notice.contains("MCP"), "要点名 MCP 轴: {notice}");
+        assert!(
+            notice.contains("（无 MCP 工具）"),
+            "要如实说当前为空: {notice}"
+        );
+        assert!(
+            !notice.contains("**内置**工具受"),
+            "内置未裁剪时不得描述那个限制: {notice}"
+        );
+        assert!(
+            !notice.contains("MCP 与插件工具不受"),
+            "旧的『MCP 不受清单约束』说法必须消失（它已不成立）: {notice}"
+        );
+        assert!(notice.contains("插件工具"), "插件那一句仍要有: {notice}");
+
+        // 两轴都裁 → 两段都在
+        save(
+            dir.to_str().unwrap(),
+            &["read_file".into()],
+            &McpSelection::new(true, vec!["mcp__github__list_issues".into()]),
+        )
+        .unwrap();
+        let notice = resolve(dir.to_str().unwrap()).notice().unwrap();
+        assert!(notice.contains("**内置**工具受"), "内置段要在: {notice}");
+        assert!(
+            notice.contains("mcp__github__list_issues"),
+            "要列出 MCP 白名单: {notice}"
+        );
+
+        // 两轴都不裁 → 一个字都不加
+        save(
+            dir.to_str().unwrap(),
+            &gated_names(),
+            &McpSelection::new(false, Vec::new()),
+        )
+        .unwrap();
+        assert!(
+            resolve(dir.to_str().unwrap()).notice().is_none(),
+            "全不裁时不得描述任何限制"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 老配置文件（只有 `tools` 字段）读回来 = MCP 走默认（静态空清单）。
+    /// 这是**行为变更的显式记录**：新增字段之前的项目也会失去 MCP 工具。
+    #[test]
+    fn 老配置只有tools字段时mcp走默认() {
+        let dir = temp_dir("mcp-legacy");
+        std::fs::create_dir_all(dir.join(".coder")).unwrap();
+        std::fs::write(
+            dir.join(".coder").join(CONFIG_FILE),
+            r#"{"tools":["read_file","run_command"]}"#,
+        )
+        .unwrap();
+        let policy = resolve(dir.to_str().unwrap());
+        assert_eq!(policy.enabled(), vec!["read_file", "run_command"]);
+        assert!(policy.mcp().is_static(), "缺 mcp 段 → 默认静态");
+        assert!(policy.mcp().enabled().is_empty());
+        assert!(!policy.is_allowed("mcp__github__x"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 落盘格式对外契约：`mcp.static` 与 `mcp.tools` 的字段名、以及「默认不写 static」。
+    #[test]
+    fn 落盘格式含mcp段且默认不写static() {
+        let dir = temp_dir("mcp-format");
+        // 默认（静态）→ 只写 tools，不写 static（写了是噪音，缺字段读回来也是静态）
+        save(
+            dir.to_str().unwrap(),
+            &["read_file".into()],
+            &McpSelection::new(true, vec!["mcp__a__b".into()]),
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(config_path(dir.to_str().unwrap())).unwrap();
+        assert!(raw.contains("\"mcp\""), "要有 mcp 段: {raw}");
+        assert!(raw.contains("mcp__a__b"), "要写出 MCP 清单: {raw}");
+        assert!(
+            !raw.contains("\"static\""),
+            "静态是默认值，不该写进文件（否则每个项目都多一行噪音）: {raw}"
+        );
+        let back = resolve(dir.to_str().unwrap());
+        assert!(back.mcp().is_static() && back.is_allowed("mcp__a__b"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 写入校验：MCP 清单只接受 `mcp__` 前缀，内置数组拒绝 MCP 名。
+    #[test]
+    fn 保存分别校验两条轴的命名空间() {
+        let dir = temp_dir("mcp-reject");
+        let cwd = dir.to_str().unwrap();
+        // 内置数组里写 MCP 名 → 拒绝（并指出该写哪儿）
+        let e = save(cwd, &["mcp__github__x".into()], &McpSelection::default()).unwrap_err();
+        assert!(e.contains("mcp.tools"), "要指出正确位置: {e}");
+        // MCP 清单里写非 mcp__ 前缀 → 拒绝
+        for bad in ["read_file", "ex__plugin__x", "github__x"] {
+            let e = save(cwd, &[], &McpSelection::new(true, vec![bad.to_string()])).unwrap_err();
+            assert!(e.contains("mcp__<server>__<tool>"), "文案: {e}");
+        }
+        // 被拒时不得留下半截文件
+        assert!(!config_path(cwd).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// MCP 清单去重排序（落盘顺序稳定，两次保存同内容不产生 diff）。
+    #[test]
+    fn mcp清单去重排序() {
+        let dir = temp_dir("mcp-norm");
+        save(
+            dir.to_str().unwrap(),
+            &[],
+            &McpSelection::new(
+                true,
+                vec![" mcp__b__x ".into(), "mcp__a__y".into(), "mcp__b__x".into()],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve(dir.to_str().unwrap()).mcp().enabled(),
+            vec!["mcp__a__y", "mcp__b__x"]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 读取宽容：手改文件时多写一个怪名字不该让整份配置失效（它只会永不匹配）。
+    #[test]
+    fn 手改的怪名字只影响它自己() {
+        let dir = temp_dir("mcp-handwritten");
+        std::fs::create_dir_all(dir.join(".coder")).unwrap();
+        std::fs::write(
+            dir.join(".coder").join(CONFIG_FILE),
+            r#"{"tools":["read_file"],"mcp":{"static":true,"tools":["not-an-mcp-name","mcp__a__b"]}}"#,
+        )
+        .unwrap();
+        let policy = resolve(dir.to_str().unwrap());
+        assert_eq!(policy.enabled(), vec!["read_file"]);
+        assert!(policy.is_allowed("mcp__a__b"));
+        assert!(!policy.is_allowed("not-an-mcp-name"));
+        assert!(!policy.is_allowed("mcp__other__x"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -392,6 +876,7 @@ mod tests {
         save(
             dir.to_str().unwrap(),
             &["read_file".into(), "run_command".into()],
+            &McpSelection::default(),
         )
         .unwrap();
         let policy = resolve(dir.to_str().unwrap());
@@ -409,7 +894,12 @@ mod tests {
     #[test]
     fn 落盘是含tools数组的json() {
         let dir = temp_dir("format");
-        let path = save(dir.to_str().unwrap(), &["list_dir".into()]).unwrap();
+        let path = save(
+            dir.to_str().unwrap(),
+            &["list_dir".into()],
+            &McpSelection::default(),
+        )
+        .unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"tools\""));
         assert!(raw.contains("list_dir"));
@@ -486,8 +976,19 @@ mod tests {
     #[test]
     fn 保存拒绝未知工具名与外部工具名() {
         let dir = temp_dir("reject");
-        assert!(save(dir.to_str().unwrap(), &["no_such_tool".into()]).is_err());
-        assert!(save(dir.to_str().unwrap(), &["mcp__github__x".into()]).is_err());
+        assert!(save(
+            dir.to_str().unwrap(),
+            &["no_such_tool".into()],
+            &McpSelection::default()
+        )
+        .is_err());
+        // MCP 名写进内置 `tools` 数组必须被拒（它该进 `mcp.tools`）
+        assert!(save(
+            dir.to_str().unwrap(),
+            &["mcp__github__x".into()],
+            &McpSelection::default()
+        )
+        .is_err());
         // 被拒时不得留下半截文件
         assert!(!config_path(dir.to_str().unwrap()).exists());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -503,6 +1004,7 @@ mod tests {
                 "read_file".into(),
                 "run_command".into(),
             ],
+            &McpSelection::default(),
         )
         .unwrap();
         assert_eq!(
@@ -534,6 +1036,7 @@ mod tests {
         }
         let empty = ToolPolicy {
             enabled: BTreeSet::new(),
+            mcp: McpState::default_selection(),
             source: Source::Default,
         };
         let deny_empty = empty.deny_reason("read_file").unwrap();
@@ -611,6 +1114,14 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(matches!(policy.source(), Source::Project(_)));
+        // MCP 轴也必须全开：本仓的自迭代任务要用 browser / ida-pro / web 等 MCP 工具，
+        // 而 MCP 的默认是「静态 + 空清单」。少这一条，下一次自迭代会在**工具门禁**处
+        // 静默失败（症状是「AI 说它没有这个工具」），而不是在编译或测试里红。
+        assert!(
+            !policy.mcp().is_static(),
+            "本仓配置必须显式 `mcp.static: false`（否则自迭代任务用不了任何 MCP 工具）"
+        );
+        assert!(!policy.is_restrictive(), "本仓配置两条轴都必须全开");
     }
 
     /// 工作区**被删**时 `resolve` 仍必须收敛到最小默认，而不是报错或放开：

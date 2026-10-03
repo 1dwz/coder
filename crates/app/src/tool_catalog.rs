@@ -358,7 +358,7 @@ mod tests {
     }
 
     /// 项目工具白名单（下发侧）：默认只留 read_file / write_file / list_dir，
-    /// 协议工具与外部工具不受影响。
+    /// 协议工具与插件工具不受影响；**MCP 工具在默认（静态空清单）下同样被剔除**。
     ///
     /// 与只读模式分开测的理由同上：本函数负责「按项目裁剪能力」，只读模式负责「按任务裁剪」。
     /// 两道闸门在 `build_tool_defs` 里串联，任一处写错都会让另一处看起来「没生效」。
@@ -391,14 +391,13 @@ mod tests {
         apply_tool_policy(&mut d, &crate::tool_policy::ToolPolicy::default_minimal());
         let kept = names(&d);
         let has = |n: &str| kept.iter().any(|x| x == n);
-        // 白名单里的三个内置工具 + 恒开的协议工具 + 不受约束的外部工具
+        // 白名单里的三个内置工具 + 恒开的协议工具 + 不受约束的插件工具
         for must in [
             "read_file",
             "write_file",
             "list_dir",
             "update_plan",
             "finish_task",
-            "mcp__github__search_code",
             "ex__plugin__do_it",
         ] {
             assert!(has(must), "默认白名单必须保留 {must}: {kept:?}");
@@ -413,10 +412,79 @@ mod tests {
             "use_skill",
             "spawn_subagent",
             "mcp_reconnect",
+            // MCP 的默认是「静态 + 空清单」：一条都不留（不显式打开就没有远端能力）
+            "mcp__github__search_code",
         ] {
             assert!(!has(banned), "默认白名单应剔除 {banned}: {kept:?}");
         }
-        assert_eq!(kept.len(), 7, "留下的应当恰好是上面 7 个: {kept:?}");
+        assert_eq!(kept.len(), 6, "留下的应当恰好是上面 6 个: {kept:?}");
+    }
+
+    /// 下发侧按 MCP 白名单过滤（静态模式的两种取值）。
+    ///
+    /// 这条把「MCP 轴的过滤是否真的接上了」收窄到本函数：漏接的症状是模型视野里**仍然有**
+    /// 未启用的 MCP 工具（它会去试、会被拒、白烧轮次），而不是任何报错。
+    #[test]
+    fn 白名单按mcp静态开关过滤mcp工具() {
+        let defs = || {
+            vec![
+                def("read_file"),
+                def("mcp__github__search_code"),
+                def("mcp__browser__navigate"),
+                def("ex__plugin__do_it"),
+            ]
+        };
+        let names = |d: &Vec<common::ToolDef>| -> Vec<String> {
+            d.iter().map(|x| x.name.clone()).collect()
+        };
+
+        // 静态 + 只勾一个 → 只留那一个（插件不受影响）
+        let dir = std::env::temp_dir().join(format!("coder-catalog-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::tool_policy::save(
+            dir.to_str().unwrap(),
+            &crate::tool_policy::gated_names(),
+            &crate::tool_policy::McpSelection::new(true, vec!["mcp__github__search_code".into()]),
+        )
+        .unwrap();
+        let policy = crate::tool_policy::resolve(dir.to_str().unwrap());
+        let mut d = defs();
+        apply_tool_policy(&mut d, &policy);
+        let kept = names(&d);
+        assert!(
+            kept.contains(&"mcp__github__search_code".to_string()),
+            "{kept:?}"
+        );
+        assert!(
+            !kept.contains(&"mcp__browser__navigate".to_string()),
+            "{kept:?}"
+        );
+        assert!(kept.contains(&"ex__plugin__do_it".to_string()), "{kept:?}");
+        assert!(kept.contains(&"read_file".to_string()), "{kept:?}");
+
+        // 静态关闭 → MCP 全留
+        crate::tool_policy::save(
+            dir.to_str().unwrap(),
+            &crate::tool_policy::gated_names(),
+            &crate::tool_policy::McpSelection::new(false, Vec::new()),
+        )
+        .unwrap();
+        let policy = crate::tool_policy::resolve(dir.to_str().unwrap());
+        let mut d = defs();
+        apply_tool_policy(&mut d, &policy);
+        let kept = names(&d);
+        for must in [
+            "mcp__github__search_code",
+            "mcp__browser__navigate",
+            "ex__plugin__do_it",
+        ] {
+            assert!(
+                kept.contains(&must.to_string()),
+                "静态关闭后必须保留 {must}: {kept:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 未裁剪时**集合逐字不变**：不得因为新增门禁就少发工具（全量启用的项目不该感到存在过开关）。
