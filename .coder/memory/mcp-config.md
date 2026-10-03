@@ -26,6 +26,24 @@
 `%APPDATA%\coder\mcp.json`：`ida-pro-mcp`（IDA 反编译，eager）、`browser`（浏览器自动化，eager）、
 `github`（远程 HTTP，eager）、`ahk`（AutoHotkey v2，lazy）、`web`（Tavily 网络搜索，eager，见下）。
 
+### ida-pro-mcp — 正确路径（已踩过，勿再写错）
+
+`command` **必须**是 `C:\Users\Administrator\.local\bin\idalib-mcp.exe`（`uv tool` 安装的位置）。
+
+- 错误值（2026-10-03 修复前）：`C:\Users\Administrator\.idalib-mcp\venv\Scripts\idalib-mcp.exe`。
+  该目录**根本不存在**（`.idalib-mcp` 整个目录都没有），会让整个 server 连接失败：
+  `启动子进程 … 失败: 系统找不到指定的路径。 (os error 3)`。
+- **判据（反直觉）**：`GET /api/health` 会因这一个 server 返回 **503 + `status=degraded`
+  `degraded_because=["mcp_failed"]`**。即一个 MCP 连不上会让整个服务健康检查变红，
+  排查时不要误以为是数据库或主流程故障。修复后应为 `200 + status=ok + degraded_because=[]`。
+- 查正确路径的方法：`Get-Command idalib-mcp`（本机命中的就是真正可用的那个），
+  或 `uv tool list` 看安装清单。不要凭猜写旧 venv 路径。
+- 修复后已实测：`connected`，注册 **65 个工具**（`decompile` / `disasm` / `patch` /
+  `idb_open` / `survey_binary` 等）。
+- 该 server 的存在是 `core_directives.rs`「完成态与交付物优先」小节里
+  「桌面装有 IDA Professional 9.3、MCP 已配置 ida-pro-mcp」这条**事实框定**的依据，
+  路径错了会让那条框定与实情不符，修好后勿再改回。
+
 ### web — Tavily 网络搜索
 
 - 位置：`D:\MyFiles\workspace\mcp-server\web-tool`（**独立仓库，非本工作区**）。
