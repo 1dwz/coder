@@ -50,8 +50,10 @@
 `SELECT 1` 探针只能发现「连接不可用」，**发现不了页级损坏**（断电/部分写），而自迭代构建 +
 看门狗重启正是这类中断的高发场景。补齐方式：
 
-- `Db::quick_check()`：跑 `PRAGMA quick_check`，结论缓存到进程级静态 `INTEGRITY_STATUS`
-  （0=未校验、1=通过、2=失败）；`Db::integrity_status()` 只读缓存，O(1)。
+- `Db::quick_check()`：跑 `PRAGMA quick_check`，结论缓存到 **`Db` 实例的第二个字段**
+  （`Arc<AtomicU64>`，0=未校验、1=通过、2=失败）；`Db::integrity_status()` 只读缓存，O(1)。
+  **读数是实例属性，不是进程级 static**（2026 改动）：两个不同的库各说各话，
+  并行测试之间互不覆盖——曾共用 static，导致全量跑约 2 次红 1 次，见本文件末「测试隔离」节。
 - 刷新时机：`Db::open` 一次 + 周期维护 `Db::maintain_storage`（与空间回收同节拍）。
   **不放进每请求路径**——quick_check 要扫全库。
 - `/api/health` 暴露 `db.integrity_ok`（null/true/false）；`Some(false)` 使总判定降级为
@@ -199,13 +201,23 @@ WAL 单调增长——违反「磁盘有界」。
 
 ## 测试隔离：进程级全局读数的污染（踩过的坑）
 
-`INTEGRITY_STATUS` / `INTEGRITY_OVERRIDE` 是**进程级静态**，而 `Db::open` 每次都跑 `quick_check` 并写它。
-并行测试下，任何模块的 `Db::open` 都会覆盖该读数，导致 `health::tests` 里断言「未知/通过/失败」的用例随机失败。
+两处读数**是两种不同的东西**，别混：
 
-解法（已落地）：测试用**独立覆盖值** `INTEGRITY_OVERRIDE`（`-1`=不覆盖、`0`=强制失败、`1`=强制通过、`2`=强制未知），
-`integrity_status()` 优先返回覆盖值，故与并发 `Db::open` 的真实缓存写互不干扰：
-- `set_integrity_status_for_test(Some(b))` = 强制通过/失败；`set_integrity_status_for_test(None)` = **强制未知**（非「清除」）。
-- `clear_integrity_status_for_test()` = 清除覆盖，回落真实缓存（断言真实读数的用例在开头调用它）。
+- 真实读数：`Db` **实例**第二个字段（`Arc<AtomicU64>`）。`Db::open` 跑一次 `quick_check` 写它、
+  周期维护刷新。**实例属性**，故两个库、两个并行用例互不影响。
+  （2026 改动前它是进程级 static `INTEGRITY_STATUS`：任何模块的 `Db::open` 都会覆盖，
+  于是「断言某库损坏→读数应为失败」的用例被另一个用例的完好库改写成通过，
+  `db::tests::quick_check_检出页级损坏` 全量跑约 2 次红 1 次。改为实例字段后
+  连跑 6 次全绿。回归用例：`db::tests::完整性读数按库隔离且不受其它库影响`——
+  把读数改回共享即红，已变异验证。）
+- 覆盖值：`INTEGRITY_OVERRIDE`（`-1`=不覆盖、`0`=强制失败、`1`=强制通过、`2`=强制未知），
+  **仍是进程级**，只用来驱动健康快照的三个分支（其中「未知」「通过」在真实库上无法自然构造）。
+  - `set_integrity_status_for_test(Some(b))` = 强制通过/失败（`None` = **强制未知**，非「清除」）。
+  - `clear_integrity_status_for_test()` = 清除覆盖，回落实例上的真实读数。
+  - 它是进程级的，故**用完必须清**，否则污染同进程其它用例。
+
+**写新测试时的规矩**：断言「某个库的真实读数」就直接读 `db.integrity_status()`（已经天然隔离，
+不必也不该靠覆盖值绕）；要驱动健康快照的分支才用覆盖值，并在用例末尾清理。
 
 ## sqlite3 CLI 用法（本机）
 

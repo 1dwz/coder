@@ -50,6 +50,31 @@ tool 结果之间，破坏配对，上游以 400「tool calls and tool results d
   锚点为空或超界（恢复重放后 block 变少）的消息归入 `midsTail` 兜底排在 blocks 之后。
 - `handleSend` 收到 409「已有任务在运行」时**自动降级为排队**，这是「依次提交多个任务」的主路径。
 - 输入区按钮：busy 时并列「插入(↩)」+「排队(≡)」+「停止」；空闲时「排队(≡)」+「发送」。
+
+## 队列条的前端归属门禁（`queue-bar`，2026 修复）
+
+**状态形状与判据集中在纯模块 `frontend/src/queueState.js`**：`EMPTY_QUEUE` /
+`queueFor(sessionId, items)` / `isQueueForSession(queueState, sessionId)`。
+`App.jsx` 不得自己造 `{ sessionId: null, items: [] }` 字面量（有静态用例钉住）。
+
+两条硬规矩：
+
+- **`refreshQueue(sid)` 必须由调用方显式传目标会话**，不得读 `currentIdRef.current`。
+  ref 是在**渲染期**赋值的，所以切会话路径上 `setCurrent(s)` 之后紧接着读它拿到的仍是
+  **上一个**会话的 id；F5 恢复会话时它甚至还是 `null`（于是直接早退，队列从未被拉过）。
+- **渲染处用 `isQueueForSession(queue, current?.id)` 强制归属**，与撤销条
+  （`runChanges.isUndoForSession`）同一手法。只靠「切换时清空」挡不住：清空发生在请求**之前**，
+  被污染的响应是之后才到的。
+
+修的两个用户可见 bug（同源）：
+
+1. 「待执行 N」提示条在**切换会话或 F5 刷新后消失**——队列其实还在服务端，只是从没被拉过。
+2. 提示条**跨会话显示**——旧会话的队列渲染在当前会话上。
+
+回归用例 `frontend/src/queueScope.test.mjs`（7 例，随 `npm test` 运行）：归属判据真值表 +
+静态不变量（不许出现无参 `refreshQueue()`、不许自造队列字面量、门禁必须紧贴 `.queue-bar`）。
+两个 bug 各自做过变异还原，均转红。
+
 - Enter 绑定：busy 时 **Enter = 排队**（`handleQueue`）、**Ctrl+Enter = 插入**（`handleInsert`）；
   空闲时 Enter = 发送。排队队列显示在输入区上方的 `queue-bar` 面板，可逐条撤销。
 
