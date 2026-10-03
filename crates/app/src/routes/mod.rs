@@ -73,7 +73,10 @@ pub fn router() -> Router<SharedState> {
             "/api/sessions/:id/queue",
             get(runs::list_queue).post(runs::queue_run),
         )
-        .route("/api/sessions/:id/queue/:qid", delete(runs::remove_queue))
+        .route(
+            "/api/sessions/:id/queue/:qid",
+            delete(runs::remove_queue).patch(runs::update_queue),
+        )
         .route("/api/tasks", get(tasks::list_tasks))
         .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
         .route("/api/settings", get(get_settings).put(put_settings))

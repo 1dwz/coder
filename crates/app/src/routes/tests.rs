@@ -1,7 +1,8 @@
 //! `routes` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被 650 行测试淹没）。
 
 use super::runs::{
-    stream_error_payload, terminal_event_payload, InputReq, QueueReq, RunEventsQuery, TaskListQuery,
+    stream_error_payload, terminal_event_payload, InputReq, QueueEditReq, QueueReq, RunEventsQuery,
+    TaskListQuery,
 };
 use super::*;
 use axum::extract::FromRequestParts;
@@ -1537,6 +1538,86 @@ description: 只读评审
     // ⑤ 会话不存在 → 404，而不是 400/500（前端要能区分「会话没了」）
     let (status, _) = get("/api/agents?session_id=no-such-session".to_string()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：待执行条目可在开始前被**编辑**（手机端队列条上的 ✎）。
+///
+/// 三条不变量：
+/// ① 回显必须来自服务端落库的那一份（不是把请求体原样吐回来）；
+/// ② 只改正文 —— `mode`（只读）必须活下来，否则「编辑」就成了静默扩权的入口；
+/// ③ 归属与时效都要判：别的会话的条目 404，已被出队的条目 404（且不凭空造条目）。
+#[tokio::test]
+async fn 编辑排队任务只改正文且校验归属() {
+    let (state, dir) = crate::test_support::state("queue-edit-route");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let other = db
+        .create_session(&dir.join("other").to_string_lossy())
+        .unwrap()
+        .id;
+    let q = db.enqueue_run(&sid, "原正文", None, Some("plan")).unwrap();
+
+    // ① 正常编辑：200 + 回显服务端落库的那一份；mode 原样保留
+    let resp = runs::update_queue(
+        State(state.clone()),
+        AxumPath((sid.clone(), q.id)),
+        Json(QueueEditReq {
+            content: "改后的正文".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = crate::test_support::json_body(resp).await;
+    assert_eq!(v["content"], "改后的正文", "回显应来自服务端: {v}");
+    assert_eq!(v["mode"], "plan", "编辑不得改掉只读模式: {v}");
+    let stored = db.get_queued_run(q.id).unwrap().unwrap();
+    assert_eq!(stored.content, "改后的正文");
+    assert_eq!(stored.mode.as_deref(), Some("plan"));
+
+    // ② 空正文 → 400（与提交同口径），且库内一个字都没动
+    let resp2 = runs::update_queue(
+        State(state.clone()),
+        AxumPath((sid.clone(), q.id)),
+        Json(QueueEditReq {
+            content: "   ".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        db.get_queued_run(q.id).unwrap().unwrap().content,
+        "改后的正文"
+    );
+
+    // ③ 别的会话的条目 → 404（不得跨会话改别人的待执行任务）
+    let resp3 = runs::update_queue(
+        State(state.clone()),
+        AxumPath((other, q.id)),
+        Json(QueueEditReq {
+            content: "越权".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp3.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        db.get_queued_run(q.id).unwrap().unwrap().content,
+        "改后的正文"
+    );
+
+    // ④ 已被出队（等价于不存在）→ 404，且不凭空造出条目
+    db.remove_queued_run(q.id).unwrap();
+    let resp4 = runs::update_queue(
+        State(state.clone()),
+        AxumPath((sid.clone(), q.id)),
+        Json(QueueEditReq {
+            content: "来晚了".into(),
+        }),
+    )
+    .await;
+    assert_eq!(resp4.status(), StatusCode::NOT_FOUND);
+    assert!(db.list_queued_runs(&sid).unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

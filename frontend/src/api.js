@@ -357,6 +357,23 @@ export const removeQueuedChat = (sessionId, queueId) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/queue/${queueId}`, { method: 'DELETE' })
 
 /**
+ * 修改一条排队中的任务（尚未开始执行）。
+ *
+ * **只改正文**：图片与只读标记（`mode`）由服务端原样保留 —— 编辑顺带改模式，
+ * 就是「排队的只读任务在开始前被静默升级为全能力」的入口，所以请求体里刻意不带 mode。
+ * 想换模式请撤销后重新排队。
+ *
+ * 返回 200 + 服务端落库后的条目（用**响应**回填列表，别回显自己提交的那一份）。
+ * 条目已被出队开始执行 / 已被撤销 / 不属于该会话 → 404：调用方应刷新队列后如实告知，
+ * 此时改这条任务要改用 `insertRunInput`（它已经在跑了）。
+ */
+export const updateQueuedChat = (sessionId, queueId, content) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/queue/${queueId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ content }),
+  })
+
+/**
  * 订阅任务事件流（SSE，EventSource）。
  * - 服务端先重放 DB（事件日志，含刷新前已产生的事件），再发实时增量；
  * - EventSource 断线自动重连 + Last-Event-ID 断点续传（网络抖动/睡眠免费恢复）；

@@ -490,8 +490,10 @@ body {
 }
 /* 只读回合的常驻提示条：整段任务期间都在（文字流出后仍需确认「这条不会改文件」）。
    与输入框开关无关 —— 文案出自后端 run.mode，恢复/重连后依然正确。 */
+/* width 与 .undo-bar / .queue-bar 同理：`margin: 0 auto` 会顶掉 flex 子项的 stretch，
+   不写死宽度就会按内容定宽 → 窄屏上溢出被裁（提示条被裁就等于没提示）。 */
 .plan-flag {
-  max-width: 900px; margin: 0 auto 6px; padding: 5px 10px;
+  width: 100%; max-width: 900px; margin: 0 auto 6px; padding: 5px 10px;
   border: 1px solid var(--accent); border-radius: 9px; background: var(--panel-2);
   color: var(--accent); font-size: 12px; text-align: center;
 }
@@ -617,6 +619,9 @@ body {
 }
 .composer textarea::placeholder { color: var(--text-faint); }
 .composer-bar { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+/* 发送区的按钮组（插入 / 排队 / 停止 / 发送）：包成**一项**，窄屏才能整组换到下一行，
+   而不是被逐个拆散（拆散后「停止」这种关键按钮会落在看不见的位置）。 */
+.cb-actions { display: inline-flex; align-items: center; gap: 10px; flex: none; }
 .icon-btn {
   width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; cursor: pointer;
   background: var(--panel-2); border: 1px solid var(--border); color: var(--text-dim); transition: .15s;
@@ -807,7 +812,12 @@ button.pk-foot:hover { color: var(--accent); }
 }
 /* 待执行队列条：显示在输入框上方 */
 .queue-bar {
-  max-width: 900px; margin: 0 auto 6px; padding: 6px 10px; border: 1px solid var(--border);
+  /* width 必须写死：`margin: 0 auto` 在交叉轴上会**顶掉** flex 子项默认的 stretch，
+     于是条子改成按内容定宽 —— 长任务正文把 min-content 抬成「一整行不折行文字」的宽度，
+     360px 屏上条子撑到屏幕外，被 .main 的 overflow-x:hidden 裁掉。被裁的恰好是右端，
+     也就是 ✎（编辑）与 ✕（撤销）两个按钮所在的位置 —— **看得见样式，点不到按钮**，
+     这正是用户报的「待执行点不到 ✕」。与 .undo-bar 同一处事故、同一处修法。 */
+  width: 100%; max-width: 900px; margin: 0 auto 6px; padding: 6px 10px; border: 1px solid var(--border);
   border-radius: 10px; background: var(--panel-2); display: flex; gap: 8px; align-items: flex-start;
 }
 .qb-label { color: var(--text-faint); font-size: 11.5px; white-space: nowrap; padding-top: 2px; }
@@ -901,11 +911,25 @@ button.pk-foot:hover { color: var(--accent); }
   color: var(--accent); border: 1px solid var(--accent); white-space: nowrap;
 }
 .qb-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.qb-del {
-  flex: none; border: none; background: none; color: var(--text-faint); cursor: pointer;
-  font-size: 12px; line-height: 1; padding: 2px 4px;
+/* 条目操作按钮（✎ 编辑 / ✕ 撤销）：两个都必须能在触屏上点中。
+   原先 ✕ 只有 12px 字号 + 2px padding（约 20×16px 热区），手指点不中；
+   这里统一给 26×26 的方块（窄屏再放大到 32×32，见移动端段）。 */
+.qb-act {
+  flex: none; width: 26px; height: 26px; padding: 0; border-radius: 7px;
+  display: grid; place-items: center; cursor: pointer; font: 12px/1 inherit;
+  background: none; border: 1px solid transparent; color: var(--text-faint); transition: .15s;
 }
-.qb-del:hover { color: var(--err); }
+.qb-act:hover { color: var(--text); background: var(--panel-3); border-color: var(--border); }
+.qb-act.edit:hover { color: var(--accent); border-color: var(--accent); }
+.qb-act.del:hover { color: var(--err); border-color: var(--err); }
+.qb-act:disabled { opacity: .4; cursor: default; }
+/* 行内编辑框：改一条待执行任务的正文。多行（正文常含列表/代码），
+   因此 Enter 保存、Shift+Enter 换行，与输入区同一套手感。 */
+.qb-edit {
+  flex: 1; min-width: 0; height: 48px; resize: none; padding: 4px 8px;
+  border: 1px solid var(--accent); border-radius: 8px; background: var(--panel);
+  color: var(--text); font: 12px/1.6 inherit; outline: none;
+}
 .foot-note { max-width: 900px; margin: 8px auto 0; text-align: center; color: var(--text-faint); font-size: 11.5px; }
 
 /* ---------- 任务面板（设置页「任务」分区）：任务历史 + 后台任务 ---------- */
@@ -1294,7 +1318,7 @@ button.pk-foot:hover { color: var(--accent); }
 /* 聊天区的常驻提示：与 .plan-flag 同层，但用告警色 —— 它描述的是一个需要用户动手的故障，
    而只读标记描述的是用户自己的选择。 */
 .ws-missing-flag {
-  max-width: 900px; margin: 0 auto 6px; padding: 6px 10px;
+  width: 100%; max-width: 900px; margin: 0 auto 6px; padding: 6px 10px;
   display: flex; align-items: flex-start; gap: 8px;
   border: 1px solid rgba(208, 138, 26, .5); border-radius: 9px;
   background: rgba(208, 138, 26, .1);
@@ -1654,10 +1678,24 @@ button.pk-foot:hover { color: var(--accent); }
   .composer-wrap { padding: 8px 10px 14px; }
   .composer { padding: 10px 10px 8px; border-radius: 14px; }
   .composer textarea { font-size: 15px; min-height: 44px; }  /* 移动端字号 ≥15px 防 iOS 聚焦缩放 */
-  .composer-bar { gap: 8px; }
+  /* 底部按钮区：**允许换行**，按钮组靠右独占一行。
+     一行放「附件 + 只读 + 模型 + 插入 + 排队 + 停止」在 360px 屏上放不下，
+     末位按钮会落到屏幕外（看得见样式、点不到按钮）。换行之后任何窄屏都能点全。 */
+  .composer-bar { flex-wrap: wrap; gap: 8px; }
+  .cb-actions { margin-left: auto; gap: 8px; }
+  .send { width: 36px; height: 36px; }
+  .mode-chip { padding: 5px 9px; }
   .bar-hint { display: none; }
   /* 移动端：附件按钮是唯一图片入口，放大到易点按的触摸目标 */
   .attach-btn { width: 36px; height: 36px; border-radius: 10px; }
+
+  /* --- 待执行队列条：编辑 / 撤销按钮放大到能点中（触屏最小 ~32px） --- */
+  .queue-bar { padding: 8px 10px; gap: 6px; }
+  .qb-item { min-height: 34px; gap: 5px; }
+  .qb-act { width: 32px; height: 32px; font-size: 14px; border-radius: 9px; }
+  .qb-edit { height: 54px; font-size: 13px; }
+  /* 撤销条上的 ✕（关闭提示）同样只有十几像素，一并放大 */
+  .undo-bar .ub-dismiss { width: 30px; height: 30px; font-size: 15px; padding: 0; }
   .picker-btn { max-width: 150px; padding: 5px 9px; }
   .picker-pop { min-width: 240px; max-width: 84vw; }
 

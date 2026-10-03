@@ -163,6 +163,52 @@ pub(super) async fn remove_queue(
     }
 }
 
+/// 编辑一条排队任务的请求体。
+///
+/// 只有 `content`：图片与运行模式（`plan` = 只读）**不接受**在编辑里改动 ——
+/// 编辑顺带改模式就是「排队的只读任务在开始前被静默升级为全能力」的入口，
+/// 想要别的模式请撤销后重新排队（见 [`update_queue`] 与 `QueuedRun::mode`）。
+#[derive(Deserialize)]
+pub(super) struct QueueEditReq {
+    /// 修改后的正文
+    pub(super) content: String,
+}
+
+/// 修改一条排队中的任务（尚未开始执行）。用户可以在它开始前改掉正文。
+///
+/// 与 `POST /api/sessions/:id/queue` 共用 `validate_input`：正文上限、空正文拒绝
+/// 的口径必须与提交完全一致，否则会出现「排队时被拒、编辑时能写进去」的越限后门。
+///
+/// 条目不存在、不属于该会话、或**已被后端出队开始执行**（并发）时一律 404：
+/// 后一种情形下它已经是一条 run，改它应走 `POST /api/runs/:id/input`，
+/// 静默改到别处（或凭空造条目）都比报错更糟。
+///
+/// 返回 200 + **服务端落库后**的条目（不是回显请求体）：前端据此回填列表，
+/// 避免界面显示一份与队列不一致的正文。
+pub(super) async fn update_queue(
+    State(state): State<SharedState>,
+    AxumPath((id, qid)): AxumPath<(String, i64)>,
+    Json(req): Json<QueueEditReq>,
+) -> Response {
+    if let Err(resp) = validate_input(&req.content, &[]) {
+        return resp;
+    }
+    match state.db.get_queued_run(qid) {
+        Ok(Some(q)) if q.session_id == id => match state.db.update_queued_run(qid, &req.content) {
+            Ok(true) => match state.db.get_queued_run(qid) {
+                Ok(Some(updated)) => (StatusCode::OK, Json(updated)).into_response(),
+                // 写入成功到回读之间被出队/撤销（用户同时点了 ✕）：如实报 404。
+                Ok(None) => error_response(StatusCode::NOT_FOUND, "排队任务已不存在"),
+                Err(e) => server_err(e),
+            },
+            Ok(false) => error_response(StatusCode::NOT_FOUND, "排队任务已不存在"),
+            Err(e) => server_err(e),
+        },
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "排队任务不存在"),
+        Err(e) => server_err(e),
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct TaskListQuery {
     /// 限定会话（省略 = 全部会话）

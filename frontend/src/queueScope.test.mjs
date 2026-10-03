@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs'
 
 import { stripNoise } from '../scripts/stripNoise.mjs'
 import { EMPTY_QUEUE, queueFor, isQueueForSession } from './queueState.js'
+import { updateQueuedChat } from './api.js'
 
 const APP_RAW = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 // 判据用剥壳后的代码（注释/文案里的词不算），但**字符串字面量要另用原文**：
@@ -108,10 +109,67 @@ t('切会话必须按**目标会话**拉队列（不能读还没更新的 ref）
   )
 })
 
+t('待执行条目的编辑提交必须带会话归属（与撤销同一条纪律）', () => {
+  // 队列是会话级的：提交编辑与重拉队列都必须显式带上**当前会话**，
+  // 不能读还没跟上的 currentIdRef（切会话路径上它指向上一个会话）。
+  assert.match(
+    APP,
+    /updateQueuedChat\(current\.id,\s*edit\.id,\s*text\)/,
+    '编辑提交必须写 updateQueuedChat(current.id, …)：不显式传会话会改到别的会话的待执行任务上',
+  )
+  assert.match(
+    APP,
+    /await updateQueuedChat\([\s\S]{0,120}?refreshQueue\(current\.id\)/,
+    '编辑成功后必须按当前会话重拉队列（不做乐观改写：编辑期间这条可能已被出队开始执行）',
+  )
+  // 行内编辑态只允许有一条（同时编辑两条会让「Enter 保存」的归属含糊）。
+  const edits = [...APP.matchAll(/setQueueEdit\(\{\s*id:/g)]
+  assert.ok(edits.length >= 1, '找不到打开编辑态的入口')
+  assert.ok(
+    /queueEdit\?\.id === q\.id/.test(APP),
+    '渲染必须按 queueEdit.id === q.id 判定是哪一条在编辑（否则会同时打开多行编辑框）',
+  )
+  // 编辑只能改正文：请求里不得携带 mode（那是权限语义，改它等于静默扩权）。
+  assert.ok(
+    !/updateQueuedChat[\s\S]{0,200}?mode/.test(APP),
+    '编辑请求不得携带 mode —— 只读标记由服务端原样保留，编辑正文不该改变权限语义',
+  )
+})
+
+t('编辑接口的请求形状：PATCH + 只带 content（不夹带 mode）', async () => {
+  // 真调 API 层（stub fetch），而不是扫源码：这条钉的是**请求契约**本身 ——
+  // 方法、路径、以及「请求体里只有 content」。
+  // 最后一条最重要：一旦请求体里夹带 mode，服务端就可能据此把只读标记改掉，
+  // 而「编辑正文顺手把只读任务变成全能力」是**静默扩权**，界面上看不出区别。
+  const calls = []
+  const orig = globalThis.fetch
+  globalThis.fetch = async (url, opts) => {
+    calls.push({ url, opts })
+    return { ok: true, status: 200, json: async () => ({ id: 7, content: '改后' }) }
+  }
+  try {
+    await updateQueuedChat('s/1', 7, '改后')
+  } finally {
+    globalThis.fetch = orig
+  }
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].opts.method, 'PATCH', '编辑必须用 PATCH（同一个 URL 上的 DELETE 是撤销）')
+  assert.equal(
+    calls[0].url,
+    '/api/sessions/s%2F1/queue/7',
+    '路径里的会话 id 必须转义，且指向该会话的那条排队任务',
+  )
+  assert.deepEqual(
+    Object.keys(JSON.parse(calls[0].opts.body)),
+    ['content'],
+    '编辑请求体只允许有 content：带上 mode 就是允许「编辑」改变只读标记',
+  )
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {
-    fn()
+    await fn()
     console.log(`  ok  ${name}`)
   } catch (e) {
     failed++

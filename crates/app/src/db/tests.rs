@@ -2262,3 +2262,50 @@ fn 重命名会话不刷新活动时间因此不重排列表() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 编辑排队条目必须**只**改正文：模式（只读）与图片原样保留，且不存在的条目如实返回 false。
+///
+/// 为何必须有：编辑入口很容易写成「整条覆盖」—— 前端只回传了正文，若实现连 mode 一起写，
+/// 用户以只读模式排队的任务会在改一次错别字之后变成全能力（静默扩权，界面上看不出区别）。
+/// `false` 这一半同样重要：出队是「取出即删除」，改不到时必须让调用方知道，
+/// 否则它会回 200 让界面显示一条根本不存在的待执行任务。
+#[test]
+fn 编辑排队条目只改正文并保留模式与图片() {
+    let (db, dir) = crate::test_support::db("queue-edit");
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let images = r#"[{"mime":"image/png","data":"AAAA"}]"#;
+    let q = db
+        .enqueue_run(&sid, "旧正文", Some(images), Some("plan"))
+        .unwrap();
+
+    assert!(
+        db.update_queued_run(q.id, "新正文").unwrap(),
+        "条目在，应写到"
+    );
+    let after = db.get_queued_run(q.id).unwrap().expect("条目仍在");
+    assert_eq!(after.content, "新正文");
+    assert_eq!(
+        after.mode.as_deref(),
+        Some("plan"),
+        "编辑不得改动只读模式 —— 那是静默扩权"
+    );
+    assert_eq!(
+        after.images.as_deref(),
+        Some(images),
+        "编辑不得丢掉已选附件"
+    );
+    assert_eq!(after.created_at, q.created_at, "编辑不改变入队顺序/时间");
+
+    // 不存在的条目 → false（调用方据此回 404，而不是假装写成功）
+    assert!(
+        !db.update_queued_run(999_999, "无主正文").unwrap(),
+        "不存在的条目必须返回 false"
+    );
+
+    // 删除后再编辑（等价于已被出队）→ false，且不得凭空造出行
+    assert!(db.remove_queued_run(q.id).unwrap());
+    assert!(!db.update_queued_run(q.id, "迟到的修改").unwrap());
+    assert!(db.list_queued_runs(&sid).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -11,7 +11,7 @@ import {
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
   listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste,
-  insertRunInput, queueChat, getQueue, removeQueuedChat, getRuns, retryRun,
+  insertRunInput, queueChat, getQueue, removeQueuedChat, updateQueuedChat, getRuns, retryRun,
   getRunChanges, undoRun, getSessionLastChanges,
   getBackgroundTasks, cancelBackgroundTask,
   AUTH_REQUIRED_EVENT, rotateLanToken, submitLanToken,
@@ -44,6 +44,7 @@ import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
 import { summarizeChanges, splitByDrift, undoSummaryText, isUndoForSession } from './runChanges.js'
 import { EMPTY_QUEUE, queueFor, isQueueForSession } from './queueState.js'
+import { composerHint } from './composerHint.js'
 import {
   baseTitle, canNotify, notificationBody, permissionText, shouldCountUnseen, titleWithBadge,
 } from './unseen.js'
@@ -66,6 +67,27 @@ const fmtLocalTime = (d) =>
   [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join('-')
 /// 工作目录显示名：目录名消歧与别名优先的实现见 `wsName.js`（纯函数、有单测）。
 /// 这里仅保留侧栏表格行组件所需的少量视图逻辑。
+
+/// 窄屏（手机）监听：用于**换文案**这类 CSS 管不到的地方。
+///
+/// 为什么需要：输入区占位提示里写全了「Enter 排队 · Ctrl+Enter 插入 · 大段文本自动存为附件」，
+/// 桌面宽屏一行放得下，手机上同一段要占三行 —— 输入区是屏幕上最贵的一块地方。
+/// 断点**必须与移动端样式一致（700px）**，否则会出现「样式已按手机排版、文案还是长句」的错配。
+/// 判据用 `matchMedia` 而不是「窗口宽度快照」：旋转屏幕/分屏拖动都要即时跟上。
+function useNarrowScreen(maxWidth = 700) {
+  const query = `(max-width: ${maxWidth}px)`
+  const [narrow, setNarrow] = useState(() => (
+    typeof window !== 'undefined' && window.matchMedia(query).matches
+  ))
+  useEffect(() => {
+    const mq = window.matchMedia(query)
+    const on = (e) => setNarrow(e.matches)
+    setNarrow(mq.matches)
+    mq.addEventListener('change', on)
+    return () => mq.removeEventListener('change', on)
+  }, [query])
+  return narrow
+}
 
 // ---------------- 主界面 ----------------
 export default function App() {
@@ -98,6 +120,10 @@ export default function App() {
   const [busy, setBusy] = useState(false)   // 当前视图会话是否有回合在跑（切到运行中会话时恢复 true）
   const [runPhase, setRunPhase] = useState(null)   // 回合反馈阶段：thinking / tool / subagent / null
   const [queue, setQueue] = useState(EMPTY_QUEUE)
+  // 待执行条目的**行内编辑态**：`{ id, text }`（null = 没在编辑）。
+  // 只放一条 —— 同时编辑两条待执行任务既无意义，也让「Enter 保存」的归属变得含糊。
+  // 它属于某条队列条目，切会话/新建会话时随队列一并收起（见各会话切换路径）。
+  const [queueEdit, setQueueEdit] = useState(null)
   // 待执行队列（完成后自动依次执行）。**必须带上会话归属**：
   // 队列是**会话级**的，而拉取是异步的——旧会话的响应可能晚于切会话那一刻到达，
   // 只靠「切换时清空」挡不住（清空发生在请求之前）。渲染处据此强制只在本会话显示，
@@ -1614,6 +1640,7 @@ export default function App() {
     setUndoOpen(false)
     setBusy(false)
     setQueue(EMPTY_QUEUE)   // 切会话先清空队列面板，随后按**目标会话**拉取
+    setQueueEdit(null)      // 行内编辑态属于刚离开的那条条目，随队列一并收起
     refreshQueue(s.id)   // 必须显式传 s.id：此刻 currentIdRef 还是上一个会话的 id
     // 撤销入口必须能跨刷新/重开会话恢复：任务结束那一刻没盯着看的人，回来也该能撤销
     // 上一条改动（后端只挑「已结束」的最近一次改动，运行中的任务不会从这里冒出来）。
@@ -1696,6 +1723,7 @@ export default function App() {
       // 否则空会话里会挂着上一个会话的撤销入口（按下覆盖的是别人任务改过的文件）。
       setUndoInfo(null); setUndoNote(''); setUndoOpen(false)
       setQueue(EMPTY_QUEUE)
+      setQueueEdit(null)
     } catch (e) { handleErr(e) }
   }
 
@@ -1731,6 +1759,7 @@ export default function App() {
     setCurrent(null); setMessages([]); setBusy(false); setRunPhase(null)
     restoreDraft(null)                   // 输入区清空（当前已无会话）
     setUndoInfo(null); setUndoNote(''); setUndoOpen(false)
+    setQueueEdit(null)                   // 会话没了：行内编辑态失去归属
     localStorage.removeItem('coder:session')
   }
 
@@ -2355,6 +2384,38 @@ export default function App() {
     }
   }
 
+  /// 打开待执行条目的**行内编辑**（预填当前正文）。
+  ///
+  /// 只改正文：图片与只读标记由后端原样保留（见 `api.js::updateQueuedChat`），
+  /// 所以这里既不高亮、也不触碰那两项 —— 编辑正文不该顺带改变权限语义。
+  function beginQueueEdit(q) {
+    setQueueEdit({ id: q.id, text: q.content })
+  }
+
+  /// 提交行内编辑：写回服务端后按**该会话**重拉队列。
+  ///
+  /// 不做乐观本地改写：编辑期间后端完全可能把这条出队开始执行（前一条任务刚结束），
+  /// 本地数组此刻已不是事实。重拉回来的那一份才是权威 —— 条目如果已经开跑，
+  /// 它会从队列里消失，界面自然就说清了「改不上了」。
+  async function saveQueueEdit() {
+    const edit = queueEdit
+    if (!current || !edit) return
+    const text = edit.text.trim()
+    // 空正文没有意义（后端也会 400）：保持编辑态，等用户继续输入或按 Esc 取消。
+    if (!text) return
+    setQueueEdit(null)
+    try {
+      await updateQueuedChat(current.id, edit.id, text)
+      refreshQueue(current.id)
+    } catch (e) {
+      // 最常见的原因是这条已经被出队开始执行（404）。如实报错并刷新队列；
+      // 保留编辑态：条目若还在（例如只是网络抖动），用户敲的内容不丢。
+      setQueueEdit(edit)
+      refreshQueue(current.id)
+      handleErr(e)
+    }
+  }
+
   /// 拉取排队任务列表。
   ///
   /// `sid` **必须由调用方显式传入目标会话**（缺省才回落 `currentIdRef`）：
@@ -2488,6 +2549,9 @@ export default function App() {
     })
   }
   function setActiveModel(name) { setSettings((s) => ({ ...s, llm_active: name })) }
+
+  // 窄屏判据（手机）：只服务于**换文案**这类 CSS 管不到的地方（输入区占位提示）。
+  const narrowScreen = useNarrowScreen()
 
   // 当前回合活跃气泡是否为空（无文字在流）：状态条仅在此情况下显示
   // busy 与 runPhase 均对应当前会话（回合已切走则清零）
@@ -2840,8 +2904,40 @@ export default function App() {
                       {q.mode === 'plan' && (
                         <span className="qb-mode" title="该任务以只读模式执行：只查不改">只读</span>
                       )}
-                      <span className="qb-text" title={q.content}>{q.content}</span>
-                      <button className="qb-del" title="撤销该任务" onClick={() => handleUnqueue(q.id)}>✕</button>
+                      {queueEdit?.id === q.id ? (
+                        /* 行内编辑：Enter 保存 · Shift+Enter 换行 · Esc 取消。
+                           用 textarea 而不是 input —— 任务正文常常是多行的（列表、代码片段），
+                           单行框会把换行悄悄吃掉，而换行对模型是有意义的。
+                           编辑期间不渲染 ✎/✕：同一行里三个按钮在手机上必然点错。 */
+                        <>
+                          <textarea
+                            className="qb-edit"
+                            autoFocus
+                            rows={2}
+                            value={queueEdit.text}
+                            placeholder="修改这条待执行任务（Enter 保存 · Shift+Enter 换行）"
+                            onChange={(e) => setQueueEdit({ id: q.id, text: e.target.value })}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveQueueEdit() }
+                              else if (e.key === 'Escape') { e.preventDefault(); setQueueEdit(null) }
+                            }}
+                          />
+                          <button type="button" className="qb-act edit" title="保存修改（Enter）"
+                            aria-label="保存待执行任务的修改"
+                            disabled={!queueEdit.text.trim()} onClick={saveQueueEdit}>✓</button>
+                          <button type="button" className="qb-act" title="取消修改（Esc）"
+                            aria-label="取消修改待执行任务"
+                            onClick={() => setQueueEdit(null)}>✕</button>
+                        </>
+                      ) : (
+                        <>
+                          <span className="qb-text" title={q.content}>{q.content}</span>
+                          <button type="button" className="qb-act edit" title="修改这条待执行任务的内容"
+                            aria-label="修改待执行任务" onClick={() => beginQueueEdit(q)}>✎</button>
+                          <button type="button" className="qb-act del" title="撤销该任务"
+                            aria-label="撤销待执行任务" onClick={() => handleUnqueue(q.id)}>✕</button>
+                        </>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -2902,9 +2998,7 @@ export default function App() {
                   ref={taRef}
                   value={input}
                   rows={2}
-                  placeholder={busy
-                    ? 'Agent 执行中… Enter 排队（完成后自动开始）· Ctrl+Enter 插入到当前任务（纠偏/补充）'
-                    : '输入任务，例如：给我写个 README（@ 引用文件 · / 调用技能 · 可粘贴/拖拽图片 · 大段文本自动存为附件 · Enter 发送）'}
+                  placeholder={composerHint({ busy, narrow: narrowScreen })}
                   onChange={(e) => {
                     setInput(e.target.value)
                     setMention(detectMention(e.target.value, e.target.selectionStart))
@@ -3056,6 +3150,10 @@ export default function App() {
                       </div>
                     )}
                   </div>
+                  {/* 按钮组：窄屏上它与「附件 / 只读 / 模型」不在同一行（.composer-bar 换行 +
+                      margin-left:auto 靠右）。原先它们抢一行，360px 屏上最后一个按钮
+                      （停止 / 发送）会被挤出屏幕 —— 看得见样式、点不到按钮。 */}
+                  <div className="cb-actions">
                   {busy ? (
                     <>
                       <button className="send insert" title="插入到当前任务（Ctrl+Enter，下一轮生效）"
@@ -3077,6 +3175,7 @@ export default function App() {
                       <button className="send" title="发送" disabled={!hasInput} onClick={handleSend}><IcoUp /></button>
                     </>
                   )}
+                  </div>
                 </div>
               </div>
             </div>

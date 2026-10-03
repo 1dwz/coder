@@ -1579,6 +1579,25 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// 修改一条排队输入的**正文**（用户在执行前编辑待执行任务）。
+    ///
+    /// **只更新 `content`**，`images` 与 `mode` 原样保留：
+    /// - `images` 是用户已经选定的附件，一次文字编辑不该把它丢掉；
+    /// - `mode`（`plan` = 只读）是**权限语义**。若编辑顺带把它重置，就等于给出一个
+    ///   「改一次错别字即静默扩权」的入口 —— 那正是 `QueuedRun::mode` 这一列要防的事
+    ///   （见其字段文档与 `routes::runs::update_queue`）。需要换模式时请撤销后重新排队。
+    ///
+    /// 返回是否确有该条目。返回 `false` 时**什么都没写**：条目要么已被出队（出队是
+    /// 「取出即删除」的原子动作，此刻它已经变成 run），要么已被用户撤销，
+    /// 调用方据此回 404 而不是假装改成功。
+    pub fn update_queued_run(&self, id: i64, content: &str) -> anyhow::Result<bool> {
+        let n = self.lock()?.execute(
+            "UPDATE run_queue SET content=?2 WHERE id=?1",
+            rusqlite::params![id, content],
+        )?;
+        Ok(n > 0)
+    }
+
     /// 会话的待执行队列（按入队顺序）。
     pub fn list_queued_runs(&self, session_id: &str) -> anyhow::Result<Vec<QueuedRun>> {
         self.lock().and_then(|conn| {

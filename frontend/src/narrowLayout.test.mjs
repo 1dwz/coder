@@ -103,4 +103,44 @@ t('三列读数表必须有窄屏堆叠规则（表格自动布局会被判读�
   )
 })
 
+/** 断点 ≤ 700px 的窄屏规则（移动端优化段，比上面 600px 那一档宽一档）。 */
+const narrow700 = () =>
+    mediaBlocks().filter((b) => {
+      const m = /max-width:\s*(\d+)px/.exec(b.cond)
+      return m && Number(m[1]) <= 700
+    })
+
+t('待执行队列条必须有确定的 width（否则右端的 ✎/✕ 被裁到屏幕外，点不到）', () => {
+  // 与 .undo-bar 完全同因：正文段用省略号（nowrap）→ min-content 抬成一整行文字的宽度；
+  // 而 `.queue-bar` 用 `margin: 0 auto` 居中，交叉轴上 auto margin 会顶掉 flex 子项默认的
+  // stretch → 条子改成按内容定宽 → 360px 屏上撑出屏幕，被 .main 的 overflow-x:hidden 裁掉。
+  // 被裁的正是右端：用户报的「待执行点不到 ✕」就是这个。
+  assert.ok(nowrap(block('.qb-text')), '前提变了：.qb-text 不再 nowrap（省略号）时这条守卫要重新评估')
+  assert.ok(
+    hasWidth(block('.queue-bar')),
+    '.queue-bar 必须写死 width（与 .undo-bar 同一处事故）：不写就按内容定宽，' +
+      '窄屏溢出被 .main 裁掉，右端的编辑/撤销按钮落在屏外点不到。',
+  )
+})
+
+t('窄屏下待执行条与发送区的按钮必须够大、且整组不越出屏幕', () => {
+  const wide = narrow700().filter((b) =>
+    /\.qb-act\s*\{[^}]*width:\s*(3[0-9]|4[0-9])px/.test(b.body),
+  )
+  assert.ok(
+    wide.length > 0,
+    '窄屏缺少 .qb-act 的放大规则：12px 字号 + 2px padding（约 20×16px）手指点不中，' +
+      '而这正是用户报的「点不到 ✕」。',
+  )
+  assert.ok(
+    narrow700().some((b) => /\.composer-bar\s*\{[^}]*flex-wrap:\s*wrap/.test(b.body)),
+    '.composer-bar 在窄屏必须允许换行：一行放不下「附件 + 只读 + 模型 + 插入 + 排队 + 停止」时，' +
+      '末位按钮（停止/发送）会被挤出屏幕 —— 看得见样式、点不到按钮。',
+  )
+  assert.ok(
+    narrow700().some((b) => /\.cb-actions\s*\{[^}]*margin-left:\s*auto/.test(b.body)),
+    '换行后的按钮组必须靠右独占一行（margin-left:auto），否则它会贴着左边、与内容混在一起。',
+  )
+})
+
 console.log(`\n全部 ${n} 个用例通过`)
