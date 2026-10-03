@@ -2771,3 +2771,117 @@ async fn mcp白名单在执行期拦住未启用的调用() {
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 「子代理协作」段只在 `spawn_subagent` **真的会下发**时才注入。
+///
+/// 三种「不能派发」的情形里，前两种与 `has_runner()` 无关、结果完全确定：
+/// ① 子代理会话（`allow_subagents=false`，限深 1）；② 本工作区白名单没放行
+/// `spawn_subagent`（默认只放行三个工具 —— 这是**本次修复**针对的那一种）。
+/// 第三种（runner 未注册）由 `子代理协作段不越过 has_runner 判据` 覆盖。
+#[tokio::test]
+async fn 子代理协作段仅在工具真的会下发时注入() {
+    let (state, dir) = crate::test_support::state("agent-subagent-section");
+    let cwd = dir.to_string_lossy().to_string();
+    let mode = crate::run_mode::RunMode::Default;
+
+    // ① 白名单**未**放行 spawn_subagent（默认三工具）→ 不得注入
+    crate::tool_policy::save(
+        &cwd,
+        &crate::tool_policy::DEFAULT_ENABLED
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        &crate::tool_policy::McpSelection::new(false, Vec::new()),
+    )
+    .unwrap();
+    let (_, ctx_off) = build_system_prompt(&cwd, &state, true, mode).await;
+    assert!(
+        !ctx_off.contains("## 子代理协作"),
+        "白名单未放行 spawn_subagent 时不得注入该段（提示词与工具清单必须一致）: {ctx_off}"
+    );
+    // 但「工具白名单」段要在场：模型得知道这是本工作区关掉的，而不是宿主没有这个能力
+    assert!(
+        ctx_off.contains("## 工具白名单"),
+        "要有工具白名单段说明边界: {ctx_off}"
+    );
+
+    // ② 白名单放行 → 是否注入**只**取决于 runner 是否注册（不依赖白名单了）
+    crate::tool_policy::save(
+        &cwd,
+        &crate::tool_policy::gated_names(),
+        &crate::tool_policy::McpSelection::new(false, Vec::new()),
+    )
+    .unwrap();
+    let (_, ctx_on) = build_system_prompt(&cwd, &state, true, mode).await;
+    assert_eq!(
+        ctx_on.contains("## 子代理协作"),
+        crate::subagent::has_runner(),
+        "放行后该段应恰好跟随 has_runner()（true 则注入、false 则不注入）: {ctx_on}"
+    );
+
+    // ③ 子代理会话（限深 1）→ 不得注入，即便白名单放行、runner 已注册
+    let (_, ctx_sub) = build_system_prompt(&cwd, &state, false, mode).await;
+    assert!(
+        !ctx_sub.contains("## 子代理协作"),
+        "子代理会话不得注入该段（限深 1）: {ctx_sub}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 判据本身：三条件缺一不可，且**下发侧与本段注入必须给出同一答案**。
+///
+/// 用合成 policy 交叉断言两条独立实现（`subagents_dispatchable` 与
+/// `append_conditional_defs` + `apply_tool_policy`）——只测其中一条时，
+/// 「提示词说能派、工具清单里没有」这类自相矛盾能一直藏着。
+#[test]
+fn 子代理协作段不越过has_runner判据() {
+    use crate::tool_policy::ToolPolicy;
+
+    // 白名单未放行（默认三工具）→ 无论 allow_subagents 为何，都不可派发
+    let minimal = ToolPolicy::default_minimal();
+    assert!(!subagents_dispatchable(false, &minimal));
+    assert!(
+        !subagents_dispatchable(true, &minimal),
+        "白名单挡住的必须判为不可派发"
+    );
+
+    // 白名单放行 → 只剩 allow_subagents 与 has_runner 两个条件
+    let all = ToolPolicy::unrestricted();
+    assert!(!subagents_dispatchable(false, &all), "子代理限深 1");
+    assert_eq!(
+        subagents_dispatchable(true, &all),
+        crate::subagent::has_runner(),
+        "放行后只应取决于 runner 是否注册"
+    );
+
+    // 交叉断言：下发集合里的 spawn_subagent ⇔ 判据为真
+    let mut defs = Vec::new();
+    crate::tool_catalog::append_conditional_defs(
+        &mut defs,
+        &[],
+        true,
+        crate::subagent::has_runner(),
+    );
+    crate::tool_catalog::apply_tool_policy(&mut defs, &minimal);
+    assert!(
+        !defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME),
+        "白名单未放行时下发集合里不得有 spawn_subagent"
+    );
+    assert!(!subagents_dispatchable(true, &minimal));
+
+    let mut defs = Vec::new();
+    crate::tool_catalog::append_conditional_defs(
+        &mut defs,
+        &[],
+        true,
+        crate::subagent::has_runner(),
+    );
+    crate::tool_catalog::apply_tool_policy(&mut defs, &all);
+    let has_tool = defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME);
+    assert_eq!(
+        has_tool,
+        subagents_dispatchable(true, &all),
+        "下发集合与上下文段判据必须同值"
+    );
+}

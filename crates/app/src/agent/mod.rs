@@ -2299,6 +2299,25 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
     }
 }
 
+/// 「子代理协作」上下文段是否注入的**唯一判据**。
+///
+/// 三个条件缺一不可，且各有各的失效方式：
+/// - `allow_subagents`：主会话才允许派发（子代理限深 1）；
+/// - `has_runner()`：runner 未注册时该工具即使下发也只会失败；
+/// - `policy.is_allowed(TOOL_NAME)`：本工作区白名单可能没放行它（默认只放行三个工具）。
+///
+/// 只判前两条（历史实现）会让提示词与请求的 `tools` 清单**自相矛盾**：教模型用
+/// `spawn_subagent`，而这次请求里根本没有它。
+///
+/// 下发侧（[`build_tool_defs`] → `append_conditional_defs` + `apply_tool_policy`）走的是
+/// 「先无条件追加、再按白名单过滤」，与本判据同值——`子代理协作段仅在工具真的会下发时注入`
+/// 用合成 policy 交叉断言这两条路径必须给出同一答案。
+fn subagents_dispatchable(allow_subagents: bool, policy: &crate::tool_policy::ToolPolicy) -> bool {
+    allow_subagents
+        && crate::subagent::has_runner()
+        && policy.is_allowed(crate::subagent::TOOL_NAME)
+}
+
 /// 结构化提示词：SystemPromptBuilder 分两层组装。
 ///
 /// 返回 `(system, context)`：
@@ -2310,7 +2329,8 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 ///   空串表示不发该消息。
 ///
 /// 工具清单**不进**任何文字段：模型经请求的 tools 字段（function call schema）原生获知。
-/// `allow_subagents` 为 true 且子代理 runner 已注册时，追加「子代理协作」段到**上下文**。
+/// `allow_subagents` 为 true、子代理 runner 已注册、**且 `spawn_subagent` 真的会下发**
+/// （本工作区白名单放行）时，才追加「子代理协作」段到**上下文**。
 /// `mode` 为只读时追加「运行模式」段（判据与 `tool_catalog::apply_run_mode` 同源），
 /// 否则**一个字都不加**：默认模式描述一个不存在的限制只会让模型分神。
 pub async fn build_system_prompt(
@@ -2323,6 +2343,10 @@ pub async fn build_system_prompt(
     let skills = crate::skills::list(&skills_dir); // 默认身份：项目级 `.coder/system.md` 优先，全局 `<数据目录>/system.md` 兜底；
                                                    // 都缺失则 None（回退 XML <role>）。逐字节稳定，可安全进 system。
     let identity = crate::identity::load(cwd);
+    // 项目级工具白名单**本轮解析一次**，供下面两处共用：是否注入「子代理协作」段、
+    // 以及「工具白名单」提示段。三者（含 `run_exec` 那两处）必须同值，否则会出现
+    // 「提示词说能派子代理、请求的 tools 里却没有它」这类自相矛盾。
+    let tool_policy = crate::tool_policy::resolve(cwd);
     // 追加指令：项目级 `.coder/system_append.md` 优先，全局 `<数据目录>/system_append.md` 兜底；
     // 紧跟在「## 身份与目标」段**之后**注入（「## 自定义指令」段）。
     let append = crate::identity::load_append(cwd);
@@ -2337,7 +2361,15 @@ pub async fn build_system_prompt(
         builder = builder.with_post_role_append("自定义指令", text);
     }
 
-    let builder = if allow_subagents && crate::subagent::has_runner() {
+    // 「子代理协作」段只在**真的能派发**时才注入。
+    //
+    // 判据必须含 `tool_policy.is_allowed(TOOL_NAME)`：`allow_subagents` 只说明「这是主会话」，
+    // `has_runner()` 只说明「runner 已注册」，都不代表该工具会出现在本次请求的 tools 里——
+    // 本工作区的 `.coder/tools.json` 白名单（默认只放行三个工具）同样能把它挡掉。
+    // 少了这条判据的症状很隐蔽：提示词用一整段教模型「默认优先派发子代理」，
+    // 而工具清单里根本没有 `spawn_subagent`，模型要么反复试一个不存在的工具、要么
+    // 反过来怀疑自己读错了上下文。
+    let builder = if subagents_dispatchable(allow_subagents, &tool_policy) {
         // 子代理协作准则 + 可用子代理类型清单（仅元数据）；核心协作机制 → High（不因预算丢弃）
         let catalog = crate::agents::render_catalog(&crate::agents::collect(cwd));
         let body = format!("{SUBAGENT_PROMPT_SECTION}\n\n{catalog}");
@@ -2501,8 +2533,8 @@ pub async fn build_system_prompt(
     // 项目工具白名单段（**仅有裁剪时**）：判据与下发侧 `apply_tool_policy` 同源。
     // 模型若不知道边界是「本工作区关掉的」而不是「宿主没有这个能力」，会去编造替代方案
     // 或反复试探同名变体。全量启用时一个字都不加。
-    // 这里按 cwd 现读，与 `run_exec` 的解析结果同值（同一份小文件、同一轮内不会变）。
-    if let Some(notice) = crate::tool_policy::resolve(cwd).notice() {
+    // 复用上面那份 `tool_policy`（同一轮内不重复读文件，值与 `run_exec` 的解析结果同源）。
+    if let Some(notice) = tool_policy.notice() {
         builder.push_context_section_priority("工具白名单", &notice, Priority::High);
     }
 
