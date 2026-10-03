@@ -449,6 +449,10 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 | `POST /api/sessions/:id/queue` | `mode`（可选） | 同上。入队即固化，出队时原样落成 run |
 | `POST /api/runs/:id/retry` | — | 复制原任务的 `mode`（只读任务重试后仍是只读） |
 
+编辑**待执行**条目（尚未开始的任务）用 `PATCH /api/sessions/:id/queue/:qid`，请求体只有
+`content`：**不接受 `mode`** —— 编辑正文不得顺带改动只读标记，那等于「改一次错别字即静默扩权」。
+条目已被出队 / 不存在 / 不属于该会话 → 404。
+
 ```bash
 # 只读：让 AI 先摸清代码给方案，不动任何文件
 curl -X POST http://127.0.0.1:7610/api/chat \

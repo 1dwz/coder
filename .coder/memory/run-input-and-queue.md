@@ -14,6 +14,14 @@
    - 会话忙时不再 409，而是 FIFO 入队；当前任务终态后自动提交下一个。
    - 会话空闲时入队即出队执行（`agent::promote_queued_now`）。
    - 撤销：`DELETE /api/sessions/:id/queue/:qid`。
+   - 编辑（尚未开始前改正文）：`PATCH /api/sessions/:id/queue/:qid`，体 `{"content": "…"}`。
+     **只改 `content`**：`images` 与 `mode`（只读标记）由服务端原样保留 —— 请求体刻意没有 mode
+     字段，否则「编辑」就成了「改一次错别字即静默扩权」的入口（`QueuedRun::mode` 存在的理由）。
+     校验复用 `validate_input`（空正文 400、超 1 MiB 413）。条目不存在 / 不属于该会话 /
+     **已被出队**（并发）→ 404，且不凭空造条目；返回的是**服务端落库后**的那一份。
+     护栏：`db::tests::编辑排队条目只改正文并保留模式与图片`、
+     `routes::tests::编辑排队任务只改正文且校验归属`，前端 `queueScope.test.mjs::编辑接口的请求形状`
+     （真调 API 层并 stub fetch，断言 PATCH + 请求体里只有 content）。
 
 ## 注入点（关键不变量）
 
@@ -133,3 +141,24 @@ tool 结果之间，破坏配对，上游以 400「tool calls and tool results d
 随后创建新 run）。这两个动作之间，会话摘要会短暂满足「无活跃 run」；若只看 `active_run`，
 标记会在交接瞬间熄灭/闪烁。`queued > 0` 是同一事实的**先行可见信号**，用它兜住窗口。
 **别把 `queued` 从判据里删掉**（有单测钉住，见 `sessionRunning.test.mjs`，随 `npm test` 运行）。
+
+## 队列条的宽度与触摸热区（手机端「点不到 ✕」的根因，2026-10 修）
+
+**`.queue-bar` 必须有确定的 `width`**：写 `width: 100%` + `max-width: 900px`。
+根因与 `.undo-bar` 完全同一条：`.main` 是 `display: flex; flex-direction: column`，而
+`margin: 0 auto` 在交叉轴上会**顶掉** flex 子项默认的 stretch → 条子改成按内容定宽；
+`.qb-text` 是 nowrap（省略号），min-content 由此变成「一整行不折行文字」的宽度 →
+360px 屏上条子撑出屏幕，被 `.main` 的 `overflow-x: hidden` 裁掉。
+**被裁的恰好是右端**，也就是 ✎（编辑）/ ✕（撤销）按钮所在处：样式照画（部分可见），
+手指落在屏外 —— 用户报的「待执行点不到 ✕」就是这个。`.plan-flag` / `.ws-missing-flag`
+属同一族，一并补了 `width: 100%`。
+
+触摸目标：条目按钮统一用 `.qb-act`（基础 26×26、窄屏 32×32）。**不要把 `.qb-del` 加回来** ——
+它只有 12px 字号 + 2px padding（约 20×16px），触屏点不中。静态护栏在
+`frontend/src/narrowLayout.test.mjs`（直接读 `styles.css`）。
+
+底部发送区同理：窄屏 `.composer-bar { flex-wrap: wrap }`，按钮组包在 `.cb-actions`
+（`margin-left: auto`）里整组换行右对齐。**不这么做**时，「附件 + 只读 + 模型 + 插入 + 排队 + 停止」
+一行在 360px 屏上放不下，末位的「停止/发送」落到屏幕外点不到 —— 与 ✕ 是同一种横向溢出。
+输入区占位提示按屏选词在 `frontend/src/composerHint.js`（窄屏短文案，只砍解释不砍操作键名），
+其 `700px` 判据必须与移动端样式断点一致。
