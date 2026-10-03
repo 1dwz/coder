@@ -1,0 +1,122 @@
+// 待执行队列的**会话归属**不变量（纯函数 + 静态读 App.jsx，不启浏览器）。
+//   node frontend/src/queueScope.test.mjs
+//
+// 为什么值得钉住：队列是会话级的，而拉取是异步的。此前 `queue` 只是一个裸数组、
+// `refreshQueue()` 不带目标会话，于是两个 bug 同源爆发（都实测复现过）：
+//   1. 刷新（F5）后「待执行 N」提示条消失 —— 恢复会话时 `currentIdRef` 还是 `null`，
+//      `refreshQueue` 直接早退，队列从来没被拉过（服务端队列其实还在）；
+//   2. 提示条跨会话显示 —— 切会话时 `setCurrent(s)` 要等一次渲染才更新 ref，紧接着读
+//      `currentIdRef` 拿到的是**上一个**会话的 id，于是拉回旧会话的队列渲染在新会话上。
+//
+// 「切换时记得清空」挡不住这两条：清空发生在请求**之前**，而污染的响应是之后才到的。
+// 所以判据必须由渲染处自己验（与撤销条 isUndoForSession 同一手法），本文件第 1、3 条钉它。
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+import { stripNoise } from '../scripts/stripNoise.mjs'
+import { EMPTY_QUEUE, queueFor, isQueueForSession } from './queueState.js'
+
+const APP_RAW = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+// 判据用剥壳后的代码（注释/文案里的词不算），但**字符串字面量要另用原文**：
+// stripNoise 会把 `className="queue-bar"` 变成 `className=""`，注释则整句消失。
+const APP = stripNoise(APP_RAW)
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+// ---------------- 归属判据 ----------------
+
+t('只有 sessionId 与会话一致时才显示，缺失一律不显示', () => {
+  const q = queueFor('A', [{ id: 1 }])
+  assert.equal(isQueueForSession(q, 'A'), true)
+  assert.equal(isQueueForSession(q, 'B'), false, '别的会话的待执行条必须藏起来')
+  assert.equal(isQueueForSession(EMPTY_QUEUE, 'A'), false, '空态（未拉过）不显示')
+  assert.equal(isQueueForSession({ items: [{ id: 1 }] }, 'A'), false, '缺 sessionId 不得当成当前会话')
+  assert.equal(isQueueForSession(q, null), false, '没有当前会话（空态）不显示')
+  assert.equal(isQueueForSession(null, 'A'), false)
+  assert.equal(isQueueForSession(undefined, undefined), false)
+})
+
+t('队列条上的条数取自**已验归属**的那份数组', () => {
+  // 计数与显示必须是同一条判据的产物：本用例钉「计数直接读 queue.items」，
+  // 归属判据由上面那条用例与下面的渲染门禁一起保证。
+  const m = /isQueueForSession\(queue,\s*current\?\.id\)\s*&&\s*queue\.items\.length\s*>\s*0/.exec(APP)
+  assert.ok(m, '门禁必须先验归属再读 queue.items.length')
+})
+
+t('queueFor 对缺字段/非数组保持健壮（后端字段缺失不该让界面崩）', () => {
+  assert.deepEqual(queueFor('A', null), { sessionId: 'A', items: [] })
+  assert.deepEqual(queueFor('A', undefined), { sessionId: 'A', items: [] })
+  assert.deepEqual(queueFor('A', 'oops'), { sessionId: 'A', items: [] })
+  assert.deepEqual(queueFor(null, [{ id: 1 }]), { sessionId: null, items: [{ id: 1 }] })
+})
+
+// ---------------- 静态不变量 ----------------
+
+t('渲染条件必须验会话归属', () => {
+  const m = /isQueueForSession\(queue,\s*current\?\.id\)\s*&&\s*queue\.items\.length\s*>\s*0/.exec(APP)
+  assert.ok(m, '队列条必须写成 isQueueForSession(queue, current?.id) && queue.items.length > 0 && (…)')
+  const bar = APP_RAW.indexOf('className="queue-bar"')
+  assert.ok(bar >= 0, 'App.jsx 里找不到 .queue-bar 渲染')
+  // 判据必须在 .queue-bar **之前**且相邻（同一处分支）——换成一屏之外的另一处条件
+  // 就会变成「门禁与渲染各自为政」，那正是这个 bug 的成因。
+  // 门禁必须紧贴在 .queue-bar 那条分支上（原文里量距离：剥壳后类名已变成 ""，量不到）。
+  const near = APP_RAW.slice(Math.max(0, bar - 600), bar)
+  assert.ok(
+    near.includes('isQueueForSession(queue, current?.id)') && near.includes('queue.items.length > 0'),
+    'isQueueForSession 门禁必须与 .queue-bar 渲染同处、且就在它前面 600 字符内',
+  )
+})
+
+t('每一处 refreshQueue 调用都必须显式传目标会话', () => {
+  // 定义处 `async function refreshQueue(sid)` 本身带形参，故只扫调用点。
+  const calls = [...APP.matchAll(/refreshQueue\(([^)]*)\)/g)].filter((c) =>
+    !/function\s+$/.test(APP.slice(Math.max(0, c.index - 20), c.index)),
+  )
+  assert.ok(calls.length >= 5, `只找到 ${calls.length} 处 refreshQueue 调用，入口不止这些`)
+  for (const c of calls) {
+    const arg = c[1].trim()
+    assert.ok(arg, `这处 refreshQueue 没传目标会话（会读到还没跟上的 currentIdRef）：${c[0]}`)
+    assert.ok(
+      arg !== 'currentIdRef.current',
+      `这处 refreshQueue 读了可能已切走的 currentIdRef：${c[0]}`,
+    )
+  }
+})
+
+t('队列状态不得自己造字面量（形状只在 queueState.js 一处）', () => {
+  const literals = [...APP.matchAll(/setQueue\(\{/g)]
+  assert.equal(
+    literals.length,
+    0,
+    `App.jsx 里有 ${literals.length} 处 setQueue({…}) 字面量，应改用 EMPTY_QUEUE / queueFor()`,
+  )
+})
+
+t('切会话必须按**目标会话**拉队列（不能读还没更新的 ref）', () => {
+  // 纯代码判据（注释已被剥掉，不能靠注释定位）：
+  // 队列复位与 refreshQueue(s.id) 必须紧邻成对出现。
+  assert.match(
+    APP,
+    /setQueue\(EMPTY_QUEUE\)[\s\S]{0,300}?refreshQueue\(s\.id\)/,
+    '切会话后必须 refreshQueue(s.id)：此刻 currentIdRef 还是上一个会话的 id',
+  )
+  // 反向：整个文件不得出现「复位了队列却没传目标会话」的形态。
+  assert.ok(
+    !/setQueue\(EMPTY_QUEUE\)\s*;?\s*refreshQueue\(\)/.test(APP),
+    '复位队列后必须显式传目标会话，不能调用无参 refreshQueue()',
+  )
+})
+
+let failed = 0
+for (const [name, fn] of cases) {
+  try {
+    fn()
+    console.log(`  ok  ${name}`)
+  } catch (e) {
+    failed++
+    console.error(`  FAIL ${name}\n      ${e.message}`)
+  }
+}
+console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
+process.exit(failed ? 1 : 0)

@@ -42,6 +42,7 @@ import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
 import { summarizeChanges, splitByDrift, undoSummaryText, isUndoForSession } from './runChanges.js'
+import { EMPTY_QUEUE, queueFor, isQueueForSession } from './queueState.js'
 import {
   baseTitle, canNotify, notificationBody, permissionText, shouldCountUnseen, titleWithBadge,
 } from './unseen.js'
@@ -95,7 +96,12 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false)   // 拖拽进入输入区高亮
   const [busy, setBusy] = useState(false)   // 当前视图会话是否有回合在跑（切到运行中会话时恢复 true）
   const [runPhase, setRunPhase] = useState(null)   // 回合反馈阶段：thinking / tool / subagent / null
-  const [queue, setQueue] = useState([])    // 当前会话的待执行任务队列（完成后自动依次执行）
+  const [queue, setQueue] = useState(EMPTY_QUEUE)
+  // 待执行队列（完成后自动依次执行）。**必须带上会话归属**：
+  // 队列是**会话级**的，而拉取是异步的——旧会话的响应可能晚于切会话那一刻到达，
+  // 只靠「切换时清空」挡不住（清空发生在请求之前）。渲染处据此强制只在本会话显示，
+  // 与撤销条（`isUndoForSession`）同一手法：归属判据由渲染处自己验，而不是
+  // 依赖「每个切换路径都记得清」——那种约定每多一条路径就会漏一次（新建会话漏过、切会话也漏过）。
   // 只读（plan）模式：本回合不下发、也不可执行写类工具（write/edit/run_command…）。
   // `planMode` 是**提交前**的开关（下一次发送/排队带上 mode:'plan'）；
   // `activePlan` 是**提交后**的回显（这一条在跑的确实是只读任务）——两者分开是因为
@@ -1556,8 +1562,8 @@ export default function App() {
     setUndoNote('')
     setUndoOpen(false)
     setBusy(false)
-    setQueue([])   // 切会话先清空队列面板，随后按目标会话拉取
-    refreshQueue()
+    setQueue(EMPTY_QUEUE)   // 切会话先清空队列面板，随后按**目标会话**拉取
+    refreshQueue(s.id)   // 必须显式传 s.id：此刻 currentIdRef 还是上一个会话的 id
     // 撤销入口必须能跨刷新/重开会话恢复：任务结束那一刻没盯着看的人，回来也该能撤销
     // 上一条改动（后端只挑「已结束」的最近一次改动，运行中的任务不会从这里冒出来）。
     getSessionLastChanges(s.id)
@@ -1631,7 +1637,7 @@ export default function App() {
       // 撤销条 / 撤销结果说明 / 排队面板都是**会话级**的：新建会话必须复位，
       // 否则空会话里会挂着上一个会话的撤销入口（按下覆盖的是别人任务改过的文件）。
       setUndoInfo(null); setUndoNote(''); setUndoOpen(false)
-      setQueue([])
+      setQueue(EMPTY_QUEUE)
     } catch (e) { handleErr(e) }
   }
 
@@ -2019,8 +2025,9 @@ export default function App() {
         return applyFinalize(prev, idx, merged)
       })
       refreshSessions()
-      // 回合结束 → 队列可能已被后端自动推进（下一个任务开始 / 剩余数变化），刷新队列面板
-      refreshQueue()
+      // 回合结束 → 队列可能已被后端自动推进（下一个任务开始 / 剩余数变化），刷新队列面板。
+      // 显式传 sid：不读此刻可能已被切走的 currentIdRef。
+      refreshQueue(sid)
       if (sid) {
         // 回合结束 → 重新拉取权威汇总（含子代理子会话消耗，流式期间不可见）
         getSessionTokens(sid).then((t) => {
@@ -2097,7 +2104,7 @@ export default function App() {
           // 乐观气泡撤下（排队的任务尚未开始，开始时会由 SSE/恢复流程重建）；
           // 反馈由下方队列面板给出（条目立刻出现），不再另设提示条。
           setMessages((m) => m.filter((x) => x.id !== turnId && x.id !== initialAssistantId))
-          refreshQueue()
+          refreshQueue(current.id)   // 这条队列属于本回合提交进去的那个会话
           return
         } catch (e2) {
           handleErr(e2)
@@ -2269,7 +2276,7 @@ export default function App() {
     if (current.id) delete draftsRef.current[current.id]
     try {
       await queueChat(current.id, contentWithRefs, pendingImages, planMode ? 'plan' : undefined)
-      refreshQueue()
+      refreshQueue(current.id)
     } catch (e) {
       setInput(contentWithRefs)
       handleErr(e)
@@ -2281,21 +2288,29 @@ export default function App() {
     if (!current) return
     try {
       await removeQueuedChat(current.id, queueId)
-      refreshQueue()
+      refreshQueue(current.id)
     } catch (e) {
       handleErr(e)
     }
   }
 
-  /// 拉取当前会话的排队任务列表。
-  async function refreshQueue() {
-    const sid = currentIdRef.current
-    if (!sid) { setQueue([]); return }
+  /// 拉取排队任务列表。
+  ///
+  /// `sid` **必须由调用方显式传入目标会话**（缺省才回落 `currentIdRef`）：
+  /// - 切会话路径下 `currentIdRef` 还没跟上（`setCurrent` 要等一次渲染），读它拿到的是
+  ///   **上一个**会话的 id → 拉回旧会话的队列并渲染在当前会话上（跨会话显示）；
+  /// - 首次加载（F5 恢复会话）时它甚至是 `null` → `refreshQueue` 直接早退，
+  ///   队列**从来没被拉过**，于是「待执行」提示条在刷新后消失（而队列其实还在）。
+  /// 与 `getTools(s.cwd)` / `getSessionLastChanges(s.id)` 同一个理由：切换路径上必须显式传目标。
+  async function refreshQueue(sid) {
+    const target = sid || currentIdRef.current
+    if (!target) { setQueue(EMPTY_QUEUE); return }
     const myEpoch = sessionEpochRef.current
     try {
-      const r = await getQueue(sid)
+      const r = await getQueue(target)
+      // 会话代际守卫：await 期间又切走了就丢弃（否则旧响应会盖到新会话上）
       if (sessionEpochRef.current !== myEpoch) return
-      setQueue(r.queue || [])
+      setQueue(queueFor(target, r.queue))
     } catch { /* 忽略：队列面板非关键路径 */ }
   }
 
@@ -2745,12 +2760,15 @@ export default function App() {
             {undoNote && !busy && (
               <div className="undo-note">{undoNote}</div>
             )}
-            {/* 待执行队列：当前任务完成后自动依次执行（FIFO）。可撤销尚未开始的任务。 */}
-            {queue.length > 0 && (
+            {/* 待执行队列：当前任务完成后自动依次执行（FIFO）。可撤销尚未开始的任务。
+                **只在它自己那条会话里显示**：队列是会话级的，而拉取是异步的，旧会话的响应
+                可能晚于切会话那一刻到达（切换时清空发生在请求之前，挡不住）。归属判据由渲染处
+                自己验，与撤销条（isUndoForSession）同一手法。 */}
+            {isQueueForSession(queue, current?.id) && queue.items.length > 0 && (
               <div className="queue-bar">
-                <span className="qb-label">待执行 {queue.length}</span>
+                <span className="qb-label">待执行 {queue.items.length}</span>
                 <div className="qb-list">
-                  {queue.map((q, i) => (
+                  {queue.items.map((q, i) => (
                     <div className="qb-item" key={q.id}>
                       <span className="qb-idx">{i + 1}</span>
                       {q.mode === 'plan' && (

@@ -69,9 +69,15 @@ t('每一处 setUndoInfo(对象) 都必须带上 sessionId', () => {
 
 t('新建会话必须复位会话级状态（撤销条 / 撤销说明 / 排队面板）', () => {
   const body = blockFrom(APP, 'async function startSession(')
-  for (const need of ['setUndoInfo(null)', 'setUndoNote(', 'setQueue([])']) {
+  for (const need of ['setUndoInfo(null)', 'setUndoNote(', 'setQueue(EMPTY_QUEUE)']) {
     assert.ok(body.includes(need), `startSession 少了 ${need}：新会话会显示上一个会话的状态`)
   }
+  // 队列状态的形状只在 queueState.js 定义一处：这里再写 `{ sessionId: null, items: [] }`
+  // 就等于形状有两个来源，以后加字段必然漏改一处（归属判据正是栽在这种「两处形状」上）。
+  assert.ok(
+    !/setQueue\(\{/.test(body),
+    'startSession 不要自己造队列字面量，用 EMPTY_QUEUE',
+  )
 })
 
 let failed = 0
