@@ -4,10 +4,13 @@
 //! 的分段组装思想，核心要点：
 //!
 //! - **两层构建**：
-//!   - [`SystemPromptBuilder::build_system`]：**system 段**——角色与运行环境，逐字节稳定。
+//!   - [`SystemPromptBuilder::build_system`]：**system 段**——身份与目标、核心指令、
+//!     运行环境、工程事实，逐字节稳定。
 //!   - [`SystemPromptBuilder::build_context`]：**上下文段**——可用技能、项目规则、
 //!     子代理协作等随工作区变化的内容，作为**首轮 user 消息**注入。空则返回空串。
-//! - 内置 XML 只提供 role；旧 section 解析接口保留兼容，但不进入 system 渲染。
+//! - 内置 XML 只提供 role：顶层元素**只认 `role`**，历史上支持过的 `<section id="…">`
+//!   分段已被解析器**拒绝**（测试 `section已废弃且报错`）。渲染输出用的 [`Section`]
+//!   （`with_section` / `push_section`）是另一件事，仍然保留。
 //! - **工具不进 system 文字**：模型通过请求的 `tools` 字段（function call schema）
 //!   原生获知工具名称/参数/描述，system 内不重复罗列。
 //! - **空段自动跳过**：某能力不存在（如技能清单为空）时对应分段整体省略。
@@ -19,8 +22,8 @@
 //! - **可扩展**：`with_section`/`push_section`（系统段）与
 //!   `with_context_section`/`push_context_section`/`push_context_section_priority`（上下文段）。
 //!
-//! system 段顺序（固定，空段跳过）：
-//! `## 身份与目标` → 追加段 → `## 运行环境` → 追加系统段。
+//! system 段顺序（固定，空段跳过）：身份与目标 → 核心指令 → 追加段（自定义指令）
+//! → 运行环境 → 工程事实 → 追加系统段。段序有测试守着，调整即破坏 KV cache 前缀复用。
 
 use crate::text::truncate_chars;
 use std::collections::HashSet;
@@ -88,8 +91,10 @@ const CONTEXT_SECTION_SEPARATOR_CHARS: usize = 2;
 /// 系统提示词构建器。
 ///
 /// 分两层：
-/// - [`build_system`]：**system 段**——角色、运行环境、行为规范，逐字节稳定（KV cache 前缀）。
-///   不含工具清单、技能、项目规则等动态内容。
+/// - [`build_system`]：**system 段**——身份与目标、核心指令、运行环境、工程事实，
+///   逐字节稳定（KV cache 前缀）。不含工具清单、技能、项目规则等动态内容。
+///   其中「核心指令」与「工程事实」来自代码常量（`core_directives` / `hard_facts`），
+///   不依赖 `<role>`：身份被外部文件整段替换后二者仍在。
 /// - [`build_context`]：**上下文段**（作为**首轮 user 消息**注入）——可用技能、项目规则、
 ///   子代理协作等随工作区变化的内容。空段自动跳过；全部为空时返回空串（调用方不发该消息）。
 ///
