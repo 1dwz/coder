@@ -643,6 +643,72 @@ pub(super) async fn cancel_run(
     StatusCode::NO_CONTENT.into_response()
 }
 
+#[derive(Deserialize)]
+pub(super) struct AnswerReq {
+    /// 那次工具调用的 id（`tool_start` / 工具块事件里下发的 `call_id`）。
+    pub(super) call_id: String,
+    /// 用户主动放弃回答（卡片上的「取消」）。
+    #[serde(default)]
+    pub(super) cancelled: bool,
+    /// 全局补充说明（可选，不针对某个问题）。
+    #[serde(default)]
+    pub(super) note: String,
+    /// 逐题作答（允许只答一部分）。
+    #[serde(default)]
+    pub(super) answers: Vec<crate::ask::AnswerReq>,
+}
+
+/// 提交对 `ask_user_question` 的回答（`POST /api/runs/:id/answer`）。
+///
+/// 这是**唤醒一个正在阻塞的工具调用**的唯一入口：`ask_user_question` 挂起在提问注册表
+/// 上（见 `crate::ask`），本端点把载荷投给那个等待端；工具随即返回，回答以工具结果的
+/// 形式进入模型上下文。
+///
+/// 状态码：
+/// - 202 已投递（等待端已被唤醒）；
+/// - 400 载荷不合法（越界索引 / 未知选项 / 单选多投 / 超长）——**不投递**，因此不会
+///   把一份对不上问题的答案塞给模型；
+/// - 404 任务不存在；
+/// - 409 该 `call_id` 没有挂起的提问（已回答、已超时、任务已取消，或进程重启过）。
+///   调用方应刷新页面看最新状态，而不是重试同一请求。
+pub(super) async fn answer_run(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(req): Json<AnswerReq>,
+) -> Response {
+    let call_id = req.call_id.trim();
+    if call_id.is_empty() {
+        return bad_request("call_id 不能为空（它是那次工具调用的 id）");
+    }
+    // 任务必须存在：与 /input、/cancel 同口径（写侧一律先确认对象存在）。少了这一步，
+    // 打错任务 id 会被当成「提问已过期」而给出误导性的 409。
+    match state.db.get_run(&run_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "任务不存在"),
+        Err(e) => return server_err(e),
+    }
+    let sub = crate::ask::Submission {
+        cancelled: req.cancelled,
+        note: req.note,
+        answers: req.answers,
+    };
+    match state.tools.ask_registry().submit(call_id, &run_id, &sub) {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "ok": true })),
+        )
+            .into_response(),
+        Err(crate::ask::SubmitError::NotFound) => error_response(
+            StatusCode::CONFLICT,
+            "该提问已结束（可能已被回答、已超时，或服务重启过）；请刷新页面查看最新状态",
+        ),
+        Err(crate::ask::SubmitError::RunMismatch) => {
+            error_response(StatusCode::CONFLICT, "该提问不属于这个任务")
+        }
+        Err(crate::ask::SubmitError::Rejected(msg)) => bad_request(msg),
+    }
+}
+
 /// 会话最新任务 + 事件游标（前端挂载/切换会话时恢复订阅：活跃 run 从 since=0 重放重建视图）。
 pub(super) async fn session_active_run(
     State(state): State<SharedState>,

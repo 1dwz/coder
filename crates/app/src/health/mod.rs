@@ -122,6 +122,7 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     // 只作可见性信号，不参与 status 判定：维护任务会把 WAL 压回主库，属可自愈的瞬态。
     let wal_dominant = db_ok && disk.wal_bytes > disk.main_bytes && disk.main_bytes > 0;
     let (tasks_total, tasks_active) = state.tools.task_stats();
+    let ask = state.tools.ask_registry().stats();
     let (mcp_total, mcp_connected, mcp_idle, mcp_failed) = state.mcp.health_stats().await;
     let (plugins_total, plugins_connected, plugins_idle, plugins_failed) =
         state.plugins.health_stats().await;
@@ -220,6 +221,14 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             // 后台任务注册表规模（有界，见 TaskManager::retain_recent）
             "total": tasks_total,
             "running": tasks_active,
+        },
+        "ask": {
+            // 挂起中的用户提问（ask_user_question 的等待数）：有界（`ask::MAX_PENDING_ASKS`）。
+            // 7x24 运行下必须可见：长期 >0 说明有人在界面上一直没作答（或卡片没渲染出来，
+            // 例如前端缺了提问卡），而那个 run 会一直占着会话的活跃位直到超时。
+            // `answered_total` 是单调计数，只看趋势用（判断投递通道是否真的在工作）。
+            "pending": ask.pending,
+            "answered_total": ask.answered_total,
         },
         "autopilot": {
             // 终态任务行数：超过保留上限（100）说明周期回收未生效，磁盘会无界增长。

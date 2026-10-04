@@ -68,6 +68,8 @@ pub fn router() -> Router<SharedState> {
         .route("/api/runs/:id/changes", get(runs::run_changes))
         .route("/api/runs/:id/undo", post(runs::undo_run))
         .route("/api/runs/:id/input", post(runs::input_to_run))
+        // 回答 ask_user_question（唤醒阻塞中的工具调用）；只能投给**该 run** 挂起的提问
+        .route("/api/runs/:id/answer", post(runs::answer_run))
         .route("/api/runs", get(runs::list_runs))
         .route(
             "/api/sessions/:id/queue",

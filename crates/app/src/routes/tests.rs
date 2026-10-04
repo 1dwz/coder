@@ -1,8 +1,8 @@
 //! `routes` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被 650 行测试淹没）。
 
 use super::runs::{
-    stream_error_payload, terminal_event_payload, InputReq, QueueEditReq, QueueReq, RunEventsQuery,
-    TaskListQuery,
+    stream_error_payload, terminal_event_payload, AnswerReq, InputReq, QueueEditReq, QueueReq,
+    RunEventsQuery, TaskListQuery,
 };
 use super::*;
 use axum::extract::FromRequestParts;
@@ -1787,4 +1787,254 @@ fn settings_model(name: &str, base: &str) -> crate::settings::ModelCfg {
         model: format!("{name}-id"),
         ..crate::settings::ModelCfg::default()
     }
+}
+
+// ------------------------------------------------------------------
+// ask_user_question：回答端点（唤醒阻塞中的工具调用）
+// ------------------------------------------------------------------
+
+/// 挂起一次真实的提问（与 `ask::execute` 走**同一条**注册路径），返回等待端供断言。
+fn pending_ask(state: &SharedState, call_id: &str, run_id: &str) -> crate::ask::AskWaiter {
+    let questions = crate::ask::parse_questions(&serde_json::json!({
+        "questions": [{
+            "question": "用哪种鉴权？",
+            "header": "鉴权",
+            "options": [
+                {"label": "Cookie", "description": "浏览器自动携带"},
+                {"label": "Bearer", "description": "需要显式带上头"},
+            ],
+        }]
+    }))
+    .expect("夹具的问题必须合法");
+    state
+        .tools
+        .ask_registry()
+        .begin(call_id, run_id, std::sync::Arc::new(questions))
+        .expect("登记挂起提问")
+}
+
+/// 回答端点必须真的**唤醒**挂起的工具调用，并把载荷原样投递过去。
+///
+/// 这是「模型提问 → 用户作答」这条链路的唯一交付口：端点若只回 200 却不投递，
+/// 表现就是用户点了提交、卡片转圈、run 一直到超时才继续（最难排查的一种「没用」）。
+#[tokio::test]
+async fn 回答端点把答案投递给挂起的提问() {
+    let (state, dir) = crate::test_support::state("answer-ok");
+    let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = state
+        .db
+        .create_run(&session.id, "帮我定鉴权", None, None)
+        .unwrap();
+    let mut waiter = pending_ask(&state, "call_ask", &run.id);
+    assert_eq!(state.tools.ask_registry().stats().pending, 1);
+
+    let resp = runs::answer_run(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+        axum::Json(AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: "顺手更新文档".into(),
+            answers: vec![crate::ask::AnswerReq {
+                question_index: 0,
+                selected: vec!["Bearer".into()],
+                custom: String::new(),
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::ACCEPTED,
+        "投递成功应为 202"
+    );
+    let got = waiter.rx.try_recv().expect("等待端必须被唤醒");
+    assert_eq!(got.note, "顺手更新文档");
+    assert_eq!(got.answers[0].selected, vec!["Bearer".to_string()]);
+    assert_eq!(
+        state.tools.ask_registry().stats().pending,
+        0,
+        "投递后条目必须被摘掉（否则守卫之外的路径会残留）"
+    );
+    assert_eq!(state.tools.ask_registry().stats().answered_total, 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 各条拒绝路径的状态码与「不得误摘条目」的保证。
+///
+/// 重点在最后一条：校验失败**必须发生在摘除之前**。否则用户提交一份过期载荷（选项已被
+/// 新一轮修改）会把那条挂起的提问一并毁掉——用户再点一次正确的提交也送不到了。
+#[tokio::test]
+async fn 回答端点拒绝非法载荷但不毁掉挂起的提问() {
+    let (state, dir) = crate::test_support::state("answer-reject");
+    let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = state
+        .db
+        .create_run(&session.id, "帮我定鉴权", None, None)
+        .unwrap();
+    let mut waiter = pending_ask(&state, "call_ask", &run.id);
+
+    let post = |state: SharedState, run_id: String, req: AnswerReq| async move {
+        runs::answer_run(
+            axum::extract::State(state),
+            axum::extract::Path(run_id),
+            axum::Json(req),
+        )
+        .await
+    };
+    let answer = |selected: Vec<String>| crate::ask::AnswerReq {
+        question_index: 0,
+        selected,
+        custom: String::new(),
+    };
+
+    // ① 任务不存在 → 404（不得把打错的任务 id 说成「提问已过期」）
+    let resp = post(
+        state.clone(),
+        "no-such-run".into(),
+        AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+
+    // ② 空 call_id → 400
+    let resp = post(
+        state.clone(),
+        run.id.clone(),
+        AnswerReq {
+            call_id: "   ".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // ③ 没有该 call_id 的挂起提问 → 409（前端应刷新，而不是重试）
+    let resp = post(
+        state.clone(),
+        run.id.clone(),
+        AnswerReq {
+            call_id: "call-other".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT);
+
+    // ④ 提问属于别的任务 → 409（用**另一个会话**的任务，避免被 idx_runs_one_active 挡住）
+    let session2 = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let other = state
+        .db
+        .create_run(&session2.id, "另一个任务", None, None)
+        .unwrap();
+    let resp = post(
+        state.clone(),
+        other.id.clone(),
+        AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![],
+        },
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        axum::http::StatusCode::CONFLICT,
+        "别的任务的提问不得被本任务回答"
+    );
+    assert_eq!(
+        state.tools.ask_registry().stats().pending,
+        1,
+        "归属不匹配不得摘掉挂起的提问"
+    );
+
+    // ⑤ 载荷非法（选了不存在的选项）→ 400，且**条目仍在**
+    let resp = post(
+        state.clone(),
+        run.id.clone(),
+        AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![answer(vec!["不存在的选项".into()])],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.tools.ask_registry().stats().pending,
+        1,
+        "校验失败不得摘掉挂起的提问（否则用户改对后再提交也送不到）"
+    );
+    assert!(waiter.rx.try_recv().is_err(), "非法载荷不得被投递");
+
+    // ⑥ 改对之后同一个 call_id 仍能投递
+    let resp = post(
+        state.clone(),
+        run.id.clone(),
+        AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: false,
+            note: String::new(),
+            answers: vec![answer(vec!["Cookie".into()])],
+        },
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::ACCEPTED);
+    let got = waiter.rx.try_recv().expect("修正后必须能送达");
+    assert_eq!(got.answers[0].selected, vec!["Cookie".to_string()]);
+    assert_eq!(state.tools.ask_registry().stats().pending, 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 「取消作答」也是一条合法载荷：投递到，且模型侧会看到拒绝说明（见 `ask::render_answer`）。
+#[tokio::test]
+async fn 回答端点接受取消作答() {
+    let (state, dir) = crate::test_support::state("answer-cancel");
+    let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = state
+        .db
+        .create_run(&session.id, "帮我定鉴权", None, None)
+        .unwrap();
+    let questions = crate::ask::parse_questions(&serde_json::json!({
+        "questions": [{
+            "question": "用哪种鉴权？",
+            "header": "鉴权",
+            "options": [
+                {"label": "Cookie", "description": "自动携带"},
+                {"label": "Bearer", "description": "显式带头"},
+            ],
+        }]
+    }))
+    .unwrap();
+    let mut waiter = state
+        .tools
+        .ask_registry()
+        .begin("call_ask", &run.id, std::sync::Arc::new(questions))
+        .unwrap();
+    let resp = runs::answer_run(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(run.id.clone()),
+        axum::Json(AnswerReq {
+            call_id: "call_ask".into(),
+            cancelled: true,
+            note: "先别动这块".into(),
+            answers: vec![],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), axum::http::StatusCode::ACCEPTED);
+    let got = waiter.rx.try_recv().expect("取消作答同样必须送达");
+    assert!(got.cancelled);
+    std::fs::remove_dir_all(&dir).ok();
 }
