@@ -27,7 +27,7 @@ import { isForeground, isPageHidden, watchVisibility, watchActivation } from './
 import { hasAnyRunningSession } from './sessionRunning.js'
 import { shouldProbe, probeAction } from './sessionGone.js'
 import { classifyRunStatus, createBannerMachine, isViewStale, isRunActive } from './connectivity.js'
-import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize } from './streamFinalize.js'
+import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize, appendAssistantNotice, withFailureNotice } from './streamFinalize.js'
 import { isAtBottom, shouldFollow } from './scrollStick.js'
 import { fmtToken, cacheHitRate } from './format.js'
 import { fileToImage, pickImageFiles, ACCEPT_IMAGE_ATTR } from './images.js'
@@ -1502,10 +1502,10 @@ export default function App() {
           // 这就是「F5 后完整」的原因——本地重建等价于一次 F5，但不必让用户手动按。
           terminalStatusRef.current = latest.status || 'done'
           handleRunEnd(turnNo, turnId, sid, epoch)
-          reloadSessionMessages(sid, epoch)
+          reloadSessionMessages(sid, epoch, latest)
           break
         default:   // 'reload'：本端从未建过回合 → 重载消息呈现结果
-          reloadSessionMessages(sid, epoch)
+          reloadSessionMessages(sid, epoch, latest)
           break
       }
       refreshSessions()
@@ -1516,13 +1516,18 @@ export default function App() {
 
   /// 重新拉取某会话的消息列表（不切视图、不动草稿）：
   /// 用于「本端没订阅到任何事件，但后端已经有结果」的场景（后台期间任务跑完、另一窗口发起）。
-  function reloadSessionMessages(sid, epoch) {
+  ///
+  /// `terminalRun`（可选）：本次重载对应的终态 run（`getRunStatus` 的返回值）。
+  /// 终态失败的 run 在 DB 里没有任何 assistant 行，只重建历史会让界面看上去
+  /// 「只发了消息、模型没有响应」，所以要把失败原因补在末尾；非 error 状态原样返回
+  /// （见 streamFinalize.js::withFailureNotice）。
+  function reloadSessionMessages(sid, epoch, terminalRun) {
     if (sid !== currentIdRef.current || sessionEpochRef.current !== epoch) return
     getMessages(sid)
       .then((page) => {
         if (sid !== currentIdRef.current || sessionEpochRef.current !== epoch) return
         jumpToBottomRef.current = true   // 整体替换 → 瞬时到底
-        setMessages(historyWithPending(page))
+        setMessages(withFailureNotice(historyWithPending(page), terminalRun))
         getSessionTokens(sid).then((t) => {
           if (sid === currentIdRef.current) setSessionTokens(tokensFromApi(t))
         }).catch(() => {})
@@ -1686,7 +1691,9 @@ export default function App() {
       } else {
         replayingRunRef.current = false
         jumpToBottomRef.current = true   // 切换会话加载历史：整体替换 → 瞬时到底（避免 smooth 停在旧底部）
-        setMessages(history)
+        // 终态失败的 run 在 DB 里没有任何 assistant 行 → 历史末尾补一条失败提示，
+        // 否则会话看上去只是「发了消息、模型没响应」（原因见 streamFinalize.js::withFailureNotice）。
+        setMessages(withFailureNotice(history, ar?.run))
         // 最近一次任务被中断：历史里不会带任何提示（事件已回收），会话看上去只是
         // 「说到一半就没了」。这里显式告知，让用户知道该重发而不是以为模型就答完了。
         if (ar?.run?.status === 'interrupted') {
@@ -2028,11 +2035,13 @@ export default function App() {
         if (ti < 0) ti = copy.findIndex((m) => m.role === 'tool' && m.tool_name === ev.tool && m.tool_result === undefined)
         if (ti >= 0) copy[ti] = { ...copy[ti], tool_result: ev.result, running: false, elapsed_ms: ev.elapsed_ms }
       } else if (ev.type === 'error') {
-        const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
-        if (idx >= 0) copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n[${terminalNotice(ev)}]` }
+        // 必须走 appendAssistantNotice（内部退化为末条 assistant 气泡）而不是裸 findIndex：
+        // 本 updater 与紧随其后的 handleRunEnd 在同一批 microtask 入队，React 渲染时
+        // turnRef.current 已被清成 null → 裸 findIndex 返回 -1，失败原因被静默丢弃。
+        // 实测就是「上游 400 时界面毫无反应」（原因见 streamFinalize.js::appendAssistantNotice）。
+        return appendAssistantNotice(copy, turnRef.current.assistantId, `[${terminalNotice(ev)}]`)
       } else if (ev.type === 'cancelled') {
-        const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
-        if (idx >= 0) copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n[已取消]` }
+        return appendAssistantNotice(copy, turnRef.current.assistantId, '[已取消]')
       } else if (ev.type === 'done') {
         // done 事件携带本轮**权威全文**（后端 run_exec 返回值）。这里只登记，不写消息：
         // 真正落地由 handleRunEnd 的收尾统一完成（同一处写入 + 清 streaming 标记），

@@ -11,6 +11,8 @@ import {
   findAssistantTargetIndex,
   finalizeAssistantContent,
   applyFinalize,
+  appendAssistantNotice,
+  withFailureNotice,
 } from './streamFinalize.js'
 
 let passed = 0
@@ -127,6 +129,72 @@ ok('不修改入参（纯函数）', () => {
   const out = applyFinalize(src, 0, '完整')
   assert.equal(src[0].content, '前半')
   assert.equal(src[0].streaming, true)
+  assert.notEqual(out, src)
+})
+
+console.log('appendAssistantNotice')
+
+ok('指针有效 → 追加到该气泡', () => {
+  const out = appendAssistantNotice(msgs, A, '[错误：上游 400]')
+  assert.equal(out[1].content, '前半\n\n[错误：上游 400]')
+})
+
+// 核心回归（本次实测缺陷）：终态提示的 updater 在 turnRef 被清空之后才执行，
+// 裸 findIndex 会返回 -1 并静默丢弃提示；界面表现就是「发出去完全没有响应」。
+ok('指针已失效（null）→ 仍追加到末条 assistant 气泡，不丢提示', () => {
+  const out = appendAssistantNotice(msgs, null, '[错误：上游 400]')
+  assert.equal(out[1].content, '前半\n\n[错误：上游 400]')
+})
+ok('空气泡 → 内容就是提示本身（不产生多余前缀）', () => {
+  const empty = [
+    { id: 'u1', role: 'user', content: 'hi' },
+    { id: A, role: 'assistant', content: '', streaming: true },
+  ]
+  assert.equal(appendAssistantNotice(empty, A, '[错误：x]')[1].content, '\n\n[错误：x]')
+})
+ok('列表里没有任何 assistant 气泡 → 原样返回', () => {
+  const onlyUser = [{ id: 'u1', role: 'user', content: 'hi' }]
+  const out = appendAssistantNotice(onlyUser, null, '[错误：x]')
+  assert.equal(out, onlyUser)
+})
+ok('notice 为空 / 非法入参 → 原样返回', () => {
+  assert.equal(appendAssistantNotice(msgs, A, ''), msgs)
+  assert.equal(appendAssistantNotice(null, A, '[错误：x]'), null)
+})
+ok('不修改入参（纯函数）', () => {
+  const src = [{ id: A, role: 'assistant', content: '前半', streaming: true }]
+  const out = appendAssistantNotice(src, A, '[错误：x]')
+  assert.equal(src[0].content, '前半')
+  assert.equal(out[0].content, '前半\n\n[错误：x]')
+  assert.notEqual(out, src)
+})
+
+console.log('withFailureNotice')
+
+const RUN = { id: 'run-1', status: 'error', error: 'LLM 调用失败: 上游返回错误: 400 model not found' }
+
+ok('error → 末尾补一条 assistant 失败提示（自带稳定 id）', () => {
+  const out = withFailureNotice(msgs, RUN)
+  assert.equal(out.length, msgs.length + 1)
+  const last = out[out.length - 1]
+  assert.equal(last.role, 'assistant')
+  assert.equal(last.id, 'err-run-1')
+  assert.match(last.content, /上游返回错误/)
+})
+ok('error 但无 error 文案 → 回落通用文案（不显示 undefined）', () => {
+  const out = withFailureNotice(msgs, { id: 'run-2', status: 'error' })
+  assert.equal(out[out.length - 1].content, '[错误：任务已失败]')
+})
+ok('非 error（done / running / cancelled / 缺 run）→ 原样返回', () => {
+  assert.equal(withFailureNotice(msgs, { id: 'r', status: 'done' }), msgs)
+  assert.equal(withFailureNotice(msgs, { id: 'r', status: 'cancelled' }), msgs)
+  assert.equal(withFailureNotice(msgs, { id: 'r', status: 'running' }), msgs)
+  assert.equal(withFailureNotice(msgs, undefined), msgs)
+})
+ok('不修改入参（纯函数）', () => {
+  const src = [{ id: 'u1', role: 'user', content: 'hi' }]
+  const out = withFailureNotice(src, RUN)
+  assert.equal(src.length, 1)
   assert.notEqual(out, src)
 })
 

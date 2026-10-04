@@ -87,3 +87,51 @@ export function applyFinalize(messages, index, finalContent) {
     return cleared
   })
 }
+
+/**
+ * 把一条终态提示（错误 / 已取消）追加到目标 assistant 气泡。
+ *
+ * 为什么必须经 `findAssistantTargetIndex` 而不是裸 `findIndex(m => m.id === assistantId)`：
+ * 这个 updater 的**执行时机与调用点不同帧**。终态事件与紧随其后的 `handleRunEnd` 在
+ * 同一批 microtask 里入队，React 会在两者都入队之后才统一渲染；届时 `turnRef.current`
+ * 已被 `handleRunEnd` 清成 `null`，updater 内读可变指针必然读到 null，`findIndex` 返回 -1，
+ * 提示被静默丢弃。实测形态：模型名在上游不存在（400）时，界面只剩用户那一条消息，
+ * 既不显示原因也不显示「失败」——用户看到的就是「发出去完全没有响应」。
+ *
+ * @param {Array} messages
+ * @param {any} assistantId 本回合 assistant 气泡 id（可能已失效）
+ * @param {string} notice 要追加的文本（方括号等展示形态由调用方决定）
+ * @returns {Array} 新数组；当前列表里没有任何 assistant 气泡时原样返回
+ */
+export function appendAssistantNotice(messages, assistantId, notice) {
+  if (!Array.isArray(messages) || !notice) return messages
+  const idx = findAssistantTargetIndex(messages, assistantId)
+  if (idx < 0) return messages
+  const copy = [...messages]
+  copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n${notice}` }
+  return copy
+}
+
+/**
+ * 重新打开会话时，为**终态失败且没有任何输出**的 run 补一条可见的失败提示。
+ *
+ * 为什么必须在历史末尾补：run 以 error 结束时**不落库任何 assistant 行**，而
+ * `openSession` 在 run 非 pending/running 时只显示 DB 历史、也不重放事件日志
+ * （重放只发生在运行中的 run 上）。于是失败原因无处可寻：刷新或切回该会话后，
+ * 界面看上去就是「只发了消息、模型没有响应」。
+ *
+ * 只处理 `error`：`interrupted` 另有带处置建议的顶部提示（「可直接重新发送该消息继续」），
+ * `cancelled` 是用户主动停止，不必在历史里留一条噪声。
+ *
+ * @param {Array} messages 由 DB 重建的历史
+ * @param {object} run 终态 run（需 `id` / `status`，失败原因在可选字段 `error`）
+ * @returns {Array}
+ */
+export function withFailureNotice(messages, run) {
+  if (!Array.isArray(messages) || run?.status !== 'error') return messages
+  return [...messages, {
+    id: `err-${run.id}`,
+    role: 'assistant',
+    content: `[错误：${run.error || '任务已失败'}]`,
+  }]
+}
