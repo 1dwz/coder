@@ -1,11 +1,12 @@
-// 侧栏行与「工具查看」弹窗：工作区行、会话行、可折叠分区、工具/技能/规则清单。
+// 侧栏行：工作区行与会话行（置顶、别名、重命名、运行中标记）。
 //
-// 从 App.jsx 抽出：这是**侧栏与弹窗的展示层**，只依赖 icons 与运行态判定函数，
+// 从 App.jsx 抽出：这是**侧栏的展示层**，只依赖 icons 与运行态判定函数，
 // 不参与主界面的状态机（所有交互经 props 回调传出）。
+// 「工具 / 技能 / 子代理 / 规则」那份只读清单不在这里 —— 它已并入设置页
+// （见 `settingsCatalog.jsx`：清单属于配置面，不该占一个一级入口）。
 
-import React, { useState } from 'react'
+import React from 'react'
 import { isSessionRunning, sessionRunningPhase } from './sessionRunning.js'
-import { gateDotClass, gateMarkText, toolGateMark } from './toolPolicy.js'
 import {
   IcoChevronRight, IcoEdit, IcoFolder, IcoPin, IcoPlus, IcoTrash,
 } from './icons.jsx'
@@ -122,147 +123,3 @@ export function SessionRow({ s, current, editing, editingName, onOpen, onDelete,
     </div>
   )
 }
-
-// ---------------- 工具查看弹窗 ----------------
-/// 可折叠分区（默认折叠）：标题 + 计数 + 展开箭头。
-export function CollapsibleSection({ title, count, defaultOpen = false, children }) {
-  const [open, setOpen] = useState(defaultOpen)
-  return (
-    <div className={`tool-section ${open ? 'open' : ''}`}>
-      <div className="tool-section-head" onClick={() => setOpen(!open)}>
-        <span className={`chev ${open ? 'open' : ''}`}><IcoChevronRight size={12} /></span>
-        <span className="tool-section-title">{title}</span>
-        <span className="badge">{count}</span>
-      </div>
-      {open && <div className="tool-section-body">{children}</div>}
-    </div>
-  )
-}
-
-/// 工具查看弹窗正文：工具按来源（内置 / MCP / 插件）分三组折叠，技能 / 子代理 / 规则各一组。
-/// 默认全部折叠，点击分区标题展开查看。
-///
-/// `policySource` 是 `GET /api/tools?cwd=` 回显的标注来源（project / default / null）：
-/// 有它时逐条区分「可用 / 未启用」（判据与真实下发同源），没有它时**不出标记**——
-/// 把「没标注」渲染成「可用」等于宣称默认开着全部工具，而默认只有三个。
-export function ToolsModalBody({ tools, skills, wsAgents, wsRules, current, policySource }) {
-  // 按来源拆分：MCP 工具带 mcp 标记，插件工具带 plugin 标记，其余为内置
-  const builtinTools = tools.filter((t) => !t.mcp && !t.plugin)
-  const mcpTools = tools.filter((t) => t.mcp)
-  const pluginTools = tools.filter((t) => t.plugin)
-  const offCount = builtinTools.filter((t) => toolGateMark(t, policySource) === 'off').length
-  const toolCard = (t, extra) => {
-    const mark = toolGateMark(t, policySource)
-    return (
-      <div key={t.name} className={`tool-card ${mark === 'off' ? 'gated-off' : ''}`}>
-        <div className="tool-head">
-          <span className={gateDotClass(mark)} />
-          {extra}
-          <b><code>{t.name}</code></b>
-          {mark && (
-            <span className={`tool-policy-flag ${mark === 'on' ? 'ok' : 'bad'}`}>{gateMarkText(mark)}</span>
-          )}
-        </div>
-        <div className="skill-desc">{t.description || '（无描述）'}</div>
-      </div>
-    )
-  }
-  return (
-    <>
-      <h3>工具（{tools.length}）</h3>
-              <p className="hint" style={{ marginTop: 0 }}>
-                按来源分组：内置工具编译进主程序，<b>能不能用由当前工作区的
-                <code>.coder/tools.json</code> 开关决定</b>（默认不限制 = 全部可用；一旦保存清单，就只有清单里的工具可用。开关在「设置 → 工具」里按项目改）；
-                <code>MCP ××</code> 为外部 MCP server 工具（<code>mcp__&lt;server&gt;__&lt;tool&gt;</code>）；
-                <code>插件 ××</code> 为外部 HTTP 插件工具（<code>ex__&lt;plugin&gt;__&lt;tool&gt;</code>）。点击分组标题展开。
-              </p>
-
-      <CollapsibleSection title="内置工具" count={builtinTools.length}>
-        {policySource && (
-          <p className="hint" style={{ marginTop: 0 }}>
-            按当前会话工作区的开关标注（来源：{policySource === 'project' ? '该项目的 .coder/tools.json' : '无配置文件（不限制）'}）：
-            {offCount > 0 ? `${offCount} 个未启用——不下发、调用也会被拒绝；` : '本工作区未收窄内置工具；'}
-            <b>MCP 工具也在管辖范围内</b>（该文件的 <code>mcp</code> 段：默认不收窄、已连接的 MCP 工具全部可用，
-            勾上静态白名单后才只放行清单里的）；只有 <code>update_plan</code> / <code>finish_task</code>
-            与插件工具（<code>ex__</code> 前缀）不受该开关管辖。
-            两类开关都在「设置 → 工具」里按项目改。
-          </p>
-        )}
-        {!policySource && (
-          <p className="hint" style={{ marginTop: 0 }}>
-            本次没有按工作区标注启用状态（尚未打开会话，或清单早于该标注）：这里列出的是「存在的工具」，不代表模型当前能不能调用它。
-          </p>
-        )}
-        {builtinTools.length === 0 && <p className="hint">（无）</p>}
-        {builtinTools.map((t) => toolCard(t))}
-      </CollapsibleSection>
-
-      <CollapsibleSection title="MCP 工具" count={mcpTools.length}>
-        <p className="hint" style={{ marginTop: 0 }}>来自外部 MCP server（配置于 <code>%APPDATA%\coder\mcp.json</code>，工具名形如 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>）。<b>可用性还受当前工作区的 MCP 开关约束</b>（默认不收窄 = 全部可用；勾上静态白名单后只放行清单里的），开关在「设置 → 工具 → 静态 MCP 白名单」。</p>
-        {mcpTools.length === 0 && <p className="hint">（无已连接 MCP 工具）</p>}
-        {mcpTools.map((t) => toolCard(t, <span className="hint" style={{ marginRight: 6 }}>MCP</span>))}
-      </CollapsibleSection>
-
-      <CollapsibleSection title="插件工具" count={pluginTools.length}>
-        <p className="hint" style={{ marginTop: 0 }}>来自外部 HTTP 插件（配置于 <code>%APPDATA%\coder\plugins.json</code>，工具名 <code>ex__&lt;plugin&gt;__&lt;tool&gt;</code>）。</p>
-        {pluginTools.length === 0 && <p className="hint">（无已连接插件工具）</p>}
-        {pluginTools.map((t) => toolCard(t, <span className="hint" style={{ marginRight: 6 }}>插件</span>))}
-      </CollapsibleSection>
-
-      <CollapsibleSection title="技能" count={skills.length}>
-        {skills.length === 0 && <p className="hint">技能目录下暂无技能（每个技能 = 一个含 SKILL.md 的子目录）</p>}
-        {skills.map((s) => (
-          <div key={s.name} className="tool-card">
-            <div className="tool-head"><span className="dot ok" /><b>{s.name}</b></div>
-            <div className="skill-desc">{s.description || '（无描述）'}</div>
-          </div>
-        ))}
-      </CollapsibleSection>
-
-      <CollapsibleSection title="子代理类型" count={(wsAgents || []).length}>
-        <p className="hint" style={{ marginTop: 0 }}>
-          主 agent 用 <code>spawn_subagent</code> 派发子任务时的可选类型：内置 <code>general</code>
-          （通用）与 <code>research</code>（研究分析），或工作区 <code>.coder/agents/*.md</code> / 全局
-          <code>%APPDATA%\coder\agents\*.md</code> 自定义。文件用 frontmatter 写
-          <code>name</code>/<code>description</code>/<code>when_to_use</code>/<code>tools</code>，正文即子代理系统指令。
-        </p>
-        {!current && <p className="hint">打开一个任务会话后可查看该工作区的子代理类型。</p>}
-        {current && !wsAgents && <p className="hint">子代理清单读取失败（见浏览器控制台），并非「该工作区没有」。</p>}
-        {(wsAgents || []).map((a) => (
-          <div key={a.name} className="tool-card">
-            <div className="tool-head">
-              <span className="dot ok" />
-              {a.builtin && <span className="hint" style={{ marginRight: 6 }}>内置</span>}
-              <b><code>{a.name}</code></b>
-            </div>
-            <div className="skill-desc">{a.description || '（无描述）'}</div>
-            {a.when_to_use && <div className="skill-desc dim-text">何时用：{a.when_to_use}</div>}
-            {Array.isArray(a.tools) && a.tools.length > 0 && (
-              <div className="skill-desc">工具：<code>{a.tools.join(', ')}</code></div>
-            )}
-          </div>
-        ))}
-      </CollapsibleSection>
-
-      <CollapsibleSection title="项目规则（当前工作区）" count={(wsRules || []).length}>
-        <p className="hint" style={{ marginTop: 0 }}>
-          工作区根目录 <code>AGENTS.md</code> 与 <code>.coder/rules/*.md</code> 自动载入并注入系统提示词（含无人值守与子代理）。
-        </p>
-        {!current && <p className="hint">打开一个任务会话后可查看该工作区的规则。</p>}
-        {current && !wsRules && <p className="hint">规则读取失败（见浏览器控制台），并非「该工作区没有」。</p>}
-        {current && Array.isArray(wsRules) && wsRules.length === 0 && <p className="hint">当前工作区暂无规则文件。</p>}
-        {(wsRules || []).map((r) => (
-          <div key={r.name} className="tool-card">
-            <div className="tool-head">
-              <span className="dot ok" /><b>{r.name}</b>
-              <span className="hint">{r.bytes} 字节{r.truncated ? ' · 已截断' : ''}</span>
-            </div>
-            <div className="skill-desc">{r.preview}</div>
-          </div>
-        ))}
-      </CollapsibleSection>
-    </>
-  )
-}
-
-

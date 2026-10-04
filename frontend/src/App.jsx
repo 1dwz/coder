@@ -54,8 +54,9 @@ import {
   baseTitle, canNotify, notificationBody, permissionText, shouldCountUnseen, titleWithBadge,
 } from './unseen.js'
 import { storageRows, warnCount } from './storageStats.js'
-import { WsRow, SessionRow, ToolsModalBody } from './sidebar.jsx'
+import { WsRow, SessionRow } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
+import { CatalogSection } from './settingsCatalog.jsx'
 
 // ---------------- 消息装饰 ----------------
 /// 渲染派生字段的补充逻辑（并行分组头、后台任务命令关联、追问复述折叠）在
@@ -105,8 +106,8 @@ export default function App() {
   const [editingSessName, setEditingSessName] = useState('') // 会话标题输入框内容
   const [tools, setTools] = useState([])
   // 工具清单的标注来源（`GET /api/tools?cwd=` 的 policy_source）：project / default / null。
-  // null 表示这次没带 cwd、后端没标注 —— 弹窗据此**不出**「可用/未启用」标记，
-  // 把缺失当成「全部可用」会让人以为默认开了十几个工具，而默认只有三个。
+  // null 表示这次没带 cwd、后端没标注 —— 设置页「工具与能力」据此**不出**「可用/未启用」
+  // 标记，把缺失当成「全部可用」会让人以为已经比对过开关。
   const [toolsPolicySource, setToolsPolicySource] = useState(null)
   const [skills, setSkills] = useState([])
   const [current, setCurrent] = useState(null)
@@ -177,8 +178,7 @@ export default function App() {
   ) // 侧栏收起：宽屏为折叠按钮，移动端为抽屉开关
   const [settings, setSettings] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
-  const [showTools, setShowTools] = useState(false)
-  const [settingsTab, setSettingsTab] = useState('model')      // 设置页：当前分区（model / mcp / plugin / tools / tasks / storage / general）
+  const [settingsTab, setSettingsTab] = useState('model')      // 设置页：当前分区（见 settingsModel.js::SETTINGS_GROUPS）
   const [settingsQuery, setSettingsQuery] = useState('')        // 设置页：左侧导航的搜索词
   const [addWizard, setAddWizard] = useState(null)              // 添加模型向导：null=关闭；{ step, draft }
   const [mcpServers, setMcpServers] = useState([])
@@ -207,8 +207,8 @@ export default function App() {
   // null = 没读到（未打开会话 / 请求失败），[] = 读成功但该工作区确实没有。
   // 必须区分：把失败渲染成空列表等于告诉用户「你没有规则文件」——
   // 之前 /api/rules 恒 400 时正是这样把缺陷藏了好一阵（见 routes/files.rs::RulesQuery）。
-  const [wsRules, setWsRules] = useState(null)              // 工具弹窗：当前工作区规则列表
-  const [wsAgents, setWsAgents] = useState(null)            // 工具弹窗：当前工作区可用子代理类型
+  const [wsRules, setWsRules] = useState(null)              // 设置页「工具与能力」：当前工作区规则列表
+  const [wsAgents, setWsAgents] = useState(null)            // 设置页「工具与能力」：当前工作区可用子代理类型
   const [error, setError] = useState('')
   // 局域网鉴权门：任何 API 返回 401 就置位（判定在 api.js，事件名 AUTH_REQUIRED_EVENT）。
   // 之所以不在各调用点分别处理：首屏是并行拉 会话/设置/工具 三批，逐处分支必漏，
@@ -521,13 +521,14 @@ export default function App() {
     if (showSettings && settingsTab === 'storage') refreshHealth()
   }, [showSettings, settingsTab])
 
-  // 进入「工具」分区就重读一次；并在**当前会话的工作区变了**时重读 —— 开关是按项目的，
-  // 而目标工作区恒为当前会话那个（没有选择器）。少这个依赖会出现最坏形态：
-  // 面板还显示上一个项目的勾选，用户一点保存就把它写进了**新**项目的配置文件。
-  // 依赖里也要有 `wsMissing`：工作区被删/被恢复（`cwd_exists` 随会话轮询翻转）时面板要跟着自愈，
-  // 否则「在别处把目录恢复了」这一幕会停在上一轮的错误上，只有切分区才能刷出来。
+  // 进入「工具与能力」分区就取一次（工作区级数据：工具清单 / 项目规则 / 子代理类型）。
+  // 与「项目工具开关」分区同一理由：这三项都按 cwd 取值，而 cwd 可以随会话切换而变，
+  // 少这个依赖会出现「面板还列着上一个项目的规则」——它与开关分区是同一屏上的结论与依据，
+  // 两者对不上比不显示更容易误导。
   useEffect(() => {
-    if (showSettings && settingsTab === 'tools') loadToolPolicy(current?.cwd || '')
+    if (!showSettings) return
+    if (settingsTab === 'catalog') refreshCatalogScope()
+    else if (settingsTab === 'tools') loadToolPolicy(current?.cwd || '')
   }, [showSettings, settingsTab, current?.cwd, wsMissing])
 
   // 标题徽标：baseTitle 先把上一次的徽标剥掉再重新派生，所以别的代码写 document.title
@@ -1608,11 +1609,11 @@ export default function App() {
 
   /// 会话切换时的**工作区级**展示状态复位。
   ///
-  /// 这三项都在「工具」弹窗里展示，且都按 `cwd` 取值（与会话是两码事）：
+  /// 这三项都在设置页「工具与能力」分区里展示，且都按 `cwd` 取值（与会话是两码事）：
   /// 工具白名单标注、项目规则（AGENTS.md + .coder/rules）、可用子代理类型。
-  /// 不复位就会出现最坏形态：弹窗开着时切了会话 → 弹窗里写的是**上一个项目**的规则与子代理，
-  /// 用户据此判断「这个项目能用什么」。置空是显式的「未知」，不是「没有」（弹窗文案已区分）。
-  /// 它们会在打开弹窗时重新拉取（见 `openTools`），所以这里只需置空。
+  /// 不复位就会出现最坏形态：分区开着时切了会话 → 里写的是**上一个项目**的规则与子代理，
+  /// 用户据此判断「这个项目能用什么」。置空是显式的「未知」，不是「没有」（分区文案已区分）。
+  /// 它们会在进入该分区时重新拉取（见 `refreshCatalogScope`），所以这里只需置空。
   function resetWorkspaceScopedView() {
     setToolsPolicySource(null)
     setWsRules(null)
@@ -2465,11 +2466,13 @@ export default function App() {
     setShowSettings(true)
   }
 
-  // 工具/技能弹窗顺带加载当前工作区的项目规则（AGENTS.md + .coder/rules/）与可用子代理类型
-  function openTools() {
-    setShowTools(true)
-    // 弹窗里的「可用 / 未启用」标注是按当前工作区的白名单算的：打开这一刻重拉一次，
-    // 免得两轮轮询之间手改了 tools.json 的人看到过期标注（标注错项目比不标注更容易误导）。
+  /// 「工具与能力」分区要显示的三项都是**工作区级**数据，都按当前会话的 cwd 取值：
+  /// 工具清单（含逐条的可用标注）、项目规则（AGENTS.md + .coder/rules/）、可用子代理类型。
+  ///
+  /// 进入该分区时重拉一次：`tools.json` 与规则文件都是用户可以手改的，沿用上一次的读数会把手改
+  /// 后的真实状态显示成界面里那几条。标注错项目比不标注更容易误导 —— 它与同一屏上
+  /// 「项目工具开关」的结论必须同源。
+  function refreshCatalogScope() {
     refreshTools()
     if (current?.cwd) {
       getRules(current.cwd).then((r) => setWsRules(r.rules || [])).catch(() => setWsRules(null))
@@ -2590,6 +2593,8 @@ export default function App() {
 
   /// 导航徽标：只在**有意义的计数**上显示；`null` = 不占位。
   /// 与各分区卡片同一份判据（存储用 `warnCount`），否则会出现「侧栏有红点、进去无异常」。
+  /// 不列 `catalog`：它是一份只读清单，条数多且不表达「需要你处理什么」——
+  /// 徽标一多，真正该看的红色警告就被淹没了。
   function navBadge(key) {
     if (key === 'model') return (settings?.llm_models || []).length
     if (key === 'mcp') return mcpServers.length
@@ -2798,11 +2803,6 @@ export default function App() {
         </div>
 
         <div className="sidebar-footer">
-          <button className="footer-btn" onClick={openTools}>
-            <span className="fb-ico">🧰</span>
-            <span className="fb-label">工具</span>
-            <span className="badge">{tools.length}</span>
-          </button>
           <button className="footer-btn" onClick={openSettings}>
             <span className="fb-ico">⚙</span>
             <span className="fb-label">设置</span>
@@ -3816,6 +3816,22 @@ export default function App() {
               </div>
             )}
 
+            {/* ---- 「工具与能力」分区：内置 / MCP / 插件工具、技能、子代理类型、项目规则的只读清单 ----
+                这块内容原先是一个独立弹窗（挂在侧栏底部、与「设置」并列）。搬进来的理由：
+                它展示的每一项都由本页管理（工具清单受左侧「项目工具开关」管辖、技能目录在
+                「常规」、子代理类型与项目规则来自工作区文件），放在同一页里「改完开关往下核对
+                清单」不必在两个界面之间来回；而一个只读清单本来也不该占一个一级入口。 */}
+            {settingsTab === 'catalog' && (
+              <CatalogSection
+                tools={tools}
+                skills={skills}
+                wsAgents={wsAgents}
+                wsRules={wsRules}
+                current={current}
+                policySource={toolsPolicySource}
+              />
+            )}
+
             {/* ---- 任务分区：任务历史 + 后台任务（可重试 / 可取消 / 可终止） ---- */}
             {settingsTab === 'tasks' && (
               <TaskPanel
@@ -3901,21 +3917,6 @@ export default function App() {
         />
       )}
 
-      {showTools && (
-        <div className="modal-mask" onClick={() => setShowTools(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <ToolsModalBody
-              tools={tools}
-              skills={skills}
-              wsAgents={wsAgents}
-              wsRules={wsRules}
-              current={current}
-              policySource={toolsPolicySource}
-            />
-            <div className="modal-actions"><button className="btn" onClick={() => setShowTools(false)}>关闭</button></div>
-          </div>
-        </div>
-      )}
     </div>
   )
 }

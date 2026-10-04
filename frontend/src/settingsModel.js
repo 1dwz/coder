@@ -717,8 +717,16 @@ export const SETTINGS_GROUPS = [
         key: 'tools',
         ico: '🧰',
         label: '项目工具开关',
-        desc: '本工作区下发的工具白名单（与 MCP 轴各自独立）。',
-        keywords: '工具 tools policy 开关 白名单 只读 readonly 项目 工作区',
+        desc: '本工作区下发的工具白名单与 MCP 轴（写入 .coder/tools.json）。',
+        keywords: '工具 tools policy 开关 白名单 只读 readonly 项目 工作区 内置 协议工具',
+      },
+      {
+        key: 'catalog',
+        ico: '📋',
+        label: '工具与能力',
+        desc: '内置 / MCP / 插件工具、技能、子代理类型与项目规则的只读清单。',
+        keywords:
+          '工具 tools 清单 catalog 内置 builtin mcp 插件 plugin 技能 skills 子代理 subagent agent 规则 rules 命名空间',
       },
     ],
   },

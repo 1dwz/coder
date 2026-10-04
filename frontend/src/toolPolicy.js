@@ -339,7 +339,7 @@ export function configProblemTitle(problems) {
   return `配置文件有 ${n} 处问题（能读的部分已照常生效，下面列出被忽略/按默认处理的部分）`
 }
 
-/// 工具查看弹窗里单条目的标注。
+/// 设置页「工具与能力」分区里单条目的标注。
 ///
 /// 三种「不知道」必须区分开，它们的最坏后果都是误导：
 /// - `policySource` 为空 = 本次没带 cwd、后端没标注 → **不出标记**（当成「全部可用」会让人
@@ -357,6 +357,23 @@ export function gateMarkText(mark) {
   if (mark === 'on') return '可用'
   if (mark === 'off') return '未启用'
   return ''
+}
+
+/// 工具清单按来源拆分（内置 / MCP / 插件）。
+///
+/// 判据是后端 `GET /api/tools` 的三个数组各自打的标记位（`mcp` / `plugin`），
+/// **不按名字前缀猜**：前缀是命名空间约定，而这里要回答的是「它由谁提供」，
+/// 标记位才是权威（且它同时覆盖了「服务端把某类工具混进 tools 数组」的情形）。
+/// 条目不是对象时**直接丢弃**：它进不了任何一组，若落进内置组，渲染层读 `t.name` 会抛错、
+/// 整页白屏（而调用方只会看到一个「莫名其妙打不开的设置页」）。
+/// 任何输入都必须返回三个数组——调用方直接 `.length` 与 `.map`，兜底缺失会让整页空白。
+export function splitTools(tools) {
+  const list = (Array.isArray(tools) ? tools : []).filter((t) => t && typeof t === 'object')
+  return {
+    builtin: list.filter((t) => !t.mcp && !t.plugin),
+    mcp: list.filter((t) => t.mcp),
+    plugin: list.filter((t) => t.plugin),
+  }
 }
 
 /// 取要展示的错误文案。

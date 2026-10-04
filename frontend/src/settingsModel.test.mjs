@@ -435,9 +435,13 @@ t('设置页导航：分组与项目齐全，且每项都有说明（说明在�
   const flat = SETTINGS_GROUPS.flatMap((g) => g.items)
   assert.deepEqual(
     flat.map((i) => i.key),
-    ['model', 'general', 'mcp', 'plugin', 'tools', 'tasks', 'storage'],
-    '七个分区一个都不能少（漏一个就等于那一页进不去）',
+    ['model', 'general', 'mcp', 'plugin', 'tools', 'catalog', 'tasks', 'storage'],
+    '八个分区一个都不能少（漏一个就等于那一页进不去）',
   )
+  // key 必须唯一：侧栏按 key 高亮、`settingsTab` 按 key 分发内容，重复 key 会让两个分区
+  // 同时高亮、或点一个进到另一个。
+  const keys = flat.map((i) => i.key)
+  assert.equal(new Set(keys).size, keys.length, `设置分区 key 不得重复：${keys.join(', ')}`)
   for (const g of SETTINGS_GROUPS) {
     assert.ok(g.title, '分组必须有标题')
     assert.ok(g.items.length > 0, `${g.title} 不得是空组`)
@@ -460,6 +464,9 @@ t('设置搜索：按标签/英文别名/说明匹配，空组去掉', () => {
   assert.ok(filterSettingsGroups('reasoning').flatMap((g) => g.items).some((i) => i.key === 'model'))
   assert.ok(filterSettingsGroups('mcp').flatMap((g) => g.items).some((i) => i.key === 'mcp'))
   assert.ok(filterSettingsGroups('快照').flatMap((g) => g.items).some((i) => i.key === 'storage'))
+  assert.ok(filterSettingsGroups('技能').flatMap((g) => g.items).some((i) => i.key === 'catalog'),
+    '「技能」清单现在住在工具与能力分区里，搜它必须能找到那一页')
+  assert.ok(filterSettingsGroups('子代理').flatMap((g) => g.items).some((i) => i.key === 'catalog'))
   // 大小写与空白
   assert.deepEqual(filterSettingsGroups('  MCP  '), filterSettingsGroups('mcp'))
   // 说明文字也算命中
