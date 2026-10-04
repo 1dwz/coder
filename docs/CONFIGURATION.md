@@ -10,7 +10,7 @@
 | 2 | 上下文压缩（§2.1–2.3）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、运行模式（§2.9）、项目级工具开关（§2.9.5）、文件快照与撤销（§2.10）、会话与工作区命名（§2.11） |
 | 3 | 无人值守（Autopilot）与 headless CLI |
 | 4 | 子代理（Sub-Agent） |
-| 5 | 规则系统（Rules） |
+| 5 | 规则系统（Rules），含工作区记忆与目录清单的采集口径（§5.4） |
 | 6 | 工具系统（Tools，含用户提问 §6.3） |
 | 7 | MCP 与工具插件（外部工具） |
 | 8 | 环境变量与数据目录布局 |
@@ -180,7 +180,9 @@ curl http://127.0.0.1:7610/api/settings
 
 - **system 段**（`build_system`）：**逐字节稳定**、位于 KV cache 前缀最前端，任何字节变化都会击穿前缀复用。
   只含与请求无关的静态内容——**不含**工具清单、技能、项目规则、时间戳（工具由请求的 `tools` 字段原生传递）。
-- **上下文段**（`build_context`）：随工作区变化（可用技能 / 项目规则 / 子代理协作 / 工作区记忆 / MCP 连接状态 / 插件指令），
+- **上下文段**（`build_context`）：随工作区变化（可用技能 / 子代理协作 / 项目规则 / 工作区记忆 /
+  工作区文件 / MCP 连接状态 / 插件指令，另三段**仅在需要时**出现：运行模式、工作区目录不存在、
+  工具白名单，完整登记顺序见 §5.4 与 `.coder/rules/系统指令构建.md`），
   作为**首轮 user 消息**注入一次（落库 `kind='context'`，注入判据即该结构化标记，不做正文前缀嗅探），
   之后进入历史自然复用；全部为空时返回空串（不发该消息）。上下文段保留登记顺序，不做首轮 prompt 的总字符裁剪。
 
@@ -1068,8 +1070,11 @@ CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent ON subagent_runs(parent_sess
 | `PER_RULE_MAX_BYTES` | 64 KB | 单条规则截断（UTF-8 边界安全，截断后提示模型用 read_file 读取完整文件） |
 | `MAX_RULE_COUNT` | 50 | 规则条数上限 |
 | `TOTAL_MAX_BYTES` | 256 KB | 全部规则总体积上限 |
+| `PREVIEW_CHARS` | 200 | `GET /api/rules` 每条规则的预览字符数 |
 
 读取失败 / 二进制文件（含 NUL）自动跳过并记录 warn 日志，绝不阻塞任务执行。
+解码与 `identity` / `agents` 同一口径（支持 BOM / UTF-16 / GBK），因此中文 Windows 上另存成
+ANSI/GBK 的规则文件不会被静默丢弃。
 
 ### 5.3 查询 API
 
@@ -1080,6 +1085,23 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 ```
 
 前端入口：「⚙ 设置 → 📋 工具与能力」分区的「项目规则（当前工作区）」一节（打开任务会话后可见）。
+
+### 5.4 工作区记忆与目录清单（同一条采集链路）
+
+`.coder/memory/` 不是规则，但由同一模块（`rules/mod.rs`）采集并注入**上下文段**，判据不同：
+
+| 段 | 内容 | 上限常量 |
+| --- | --- | --- |
+| 工作区记忆 | `.coder/memory/` 顶层 `*.md` / `*.txt` 的**文件名 + 最后修改时间**（**从不注入正文**） | `MAX_MEMORY_ITEMS` = 60 条、`MAX_MEMORY_NAME_CHARS` = 80 字符 |
+| 记忆目录里的非记忆条目 | 同目录下的子目录与其它扩展名，另起一行如实列出（避免模型误判目录构成而多发一次 `list_dir`） | `MAX_MEMORY_FILES` = 200 条 |
+| 工作区文件 | 工作区根**一层**条目名（目录带尾随 `/`），只给名称不给大小/时间 | `MAX_ROOT_ITEMS` = 200 条 |
+
+由此得出两条硬口径（权威在 `.coder/rules/规则与记忆时效性.md`）：
+
+- 记忆**只注入文件名**，所以单个记忆文件写多大都不会自动占上下文；但 `archive/` 这类**子目录
+  不被收录**，历史转录必须移进去，顶层只留「当前状态 + 结论索引」。
+- 段体积随条目数线性增长，超预算时整段丢弃（优先级 Low）；`CONTEXT_BUDGET_CHARS` 当前取 0，
+  即默认不触发丢弃，见 §1.4。
 
 ---
 
@@ -1288,19 +1310,32 @@ $env:CODER_DATA_DIR = "D:\coder-data"
 前置要求：Rust（stable，含 MSVC 工具链）、Node.js + npm（仅前端源码变更时需要）。
 
 ```powershell
-# 快速构建（仅后端）
+# 静态门禁（构建前先跑；退出码 = 失败步骤数，0 为全绿）
+pwsh ./check.ps1            # fmt / clippy(-D warnings) / Rust 测试 / 前端契约 / 前端构建
+pwsh ./check.ps1 -Fast      # 只跑 fmt + clippy（边写边查）
+pwsh ./check.ps1 -Backend   # 只跑 Rust 侧三项
+pwsh ./check.ps1 -Frontend  # 只跑前端步骤
+pwsh ./check.ps1 -E2E       # 追加「端到端（真实网关）」，需本地 LLM 网关在线，故默认不跑
+
+# 开发期单独编译（不部署、不触发重启）
 cargo build -p app            # 产物: target/debug/coder.exe
 cargo build --release -p app  # 产物: target/release/coder.exe
 
-# 完整发布构建：前端(vite) + 后端(release) + 组装 dist/coder
+# 发布构建与部署：前端(vite) + 后端(release --workspace) + 写产物
 pwsh ./build.ps1
-# 前端源码未改动时跳过前端构建
-pwsh ./build.ps1 -SkipFrontend
+pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend/dist/index.html）
 ```
 
-- **前端已内嵌**：`frontend/dist` 通过 rust-embed 编译进二进制，正常运行无需额外部署前端文件；只有前端源码变更后才需要重新执行 `build.ps1`（或 `npm run build` + `cargo build`）。
-- `build.ps1` 会组装 `dist/coder`（仅 coder.exe，前端已内嵌），启动方式：`cd dist\coder; .\coder.exe`，访问 `http://127.0.0.1:7610`。数据目录为全局 `%APPDATA%\coder`，与发布目录无关。
-- 验证：`cargo check` → `cargo test -p app` → `cargo build -p app`。
+- **前端已内嵌**：`frontend/dist` 通过 rust-embed 编译进二进制，正常运行无需额外部署前端文件；只有前端源码变更后才需要重跑 `build.ps1`（或 `npm run build` + `cargo build`）。
+- **`build.ps1` 不覆盖 `dist/coder/coder.exe`，也不重启任何进程**：它只把
+  `target/release/coder.exe` 复制为**不被运行进程占用**的 `dist/coder/coder.exe.new`，等 5 秒后退出。
+  真正的替换与重启由仓库外的 `RoboTask.exe` 看门狗完成（约 2 秒内）。因此：
+  **不要手工替换/重启 `coder.exe`**（会与看门狗争抢文件造成重启竞态），也不要「先停服务再编译」。
+  细节、判据与恢复链路见 `.coder/rules/build-test.md`（权威）。
+- 启动方式（首次部署或看门狗不在位时）：`cd dist\coder; .\coder.exe`，访问 `http://127.0.0.1:7610`。
+  数据目录为全局 `%APPDATA%\coder`，与发布目录无关。
+- 前端源码改动**必须跑 `npm test`**（含四条静态检查）：JS/JSX 没有编译期标识符检查，
+  「用了没导入」不会让 `vite build` 失败，只会在浏览器里抛 `ReferenceError` 并炸掉整棵 React 树。
 
 ---
 
@@ -1312,7 +1347,8 @@ pwsh ./build.ps1 -SkipFrontend
 | 无人值守任务 failed：「LLM 未配置…」 | 先完成 LLM 配置再提交任务 |
 | 日志出现「自动压缩失败，降级为硬裁剪」 | 摘要调用失败（网络/额度），已自动降级，无需处理但建议检查模型可用性 |
 | 日志出现「强制压缩后重试」 | 触发溢出自恢复（2.3），上下文超窗口 |
-| 任务一直 running | 进程是否重启过（重启会标记 failed）；查看日志与 `GET /api/autopilot/:id` |
+| 任务一直 running | 先看 `GET /api/health` 的 `uptime_secs`：进程刚起说明发生过重启。**主会话任务重启后由 `recover_runs` 自动续跑**（不会停在 running）；只有**无人值守任务**重启后会被 `recover_stale` 标为 failed，子代理遗留记录同理。查日志与 `GET /api/autopilot/:id` |
+| 改了 `.coder/tools.json` / `mcp.json` / `plugins.json` 不生效 | 都是热重载（指纹周期任务，约 5 秒一轮；tools.json 在每个工具轮开头比对）。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃）；要立即生效用 `POST /api/mcp/reload` / `POST /api/plugins/reload` |
 | 子代理任务 failed：「subagent runner 未注册」 | 启动流程被绕过（正常经 main 启动必然注册）；检查启动日志 |
 | 子代理运行记录查询 404 | run_id 是否正确；进程重启后遗留 running 记录会被标记 failed（非丢失） |
 
