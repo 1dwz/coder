@@ -1328,9 +1328,14 @@ button.pk-foot:hover { color: var(--accent); }
 .mcp-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 
 /* ================= 设置页：双栏布局（导航 + 面板） ================= */
+/* 高度必须**固定**（height 而不是只给 max-height）：
+   只限制最大高度时，弹窗会被当前分区的内容撑成不同高度 ——
+   切分区、展开/折叠模型卡、健康读数与工具策略异步到达，
+   都会让整个弹窗（含底部保存按钮）上下跳一下。固定后内部滚动条位置稳定。 */
 .modal.settings {
   width: 760px; max-width: 94vw; padding: 0; overflow: hidden;
-  display: flex; flex-direction: column; max-height: 86vh;
+  display: flex; flex-direction: column;
+  height: 86vh; max-height: 86vh;
 }
 .settings-top {
   display: flex; align-items: center; gap: 12px; padding: 16px 20px;
@@ -1356,6 +1361,9 @@ button.pk-foot:hover { color: var(--accent); }
 .settings-nav {
   width: 186px; min-width: 186px; padding: 14px 10px; display: flex; flex-direction: column; gap: 4px;
   background: var(--panel-2); border-right: 1px solid var(--border);
+  /* 弹窗高度固定后，矮窗口（如 86vh < 导航项总高）下导航会溢出：
+     父级是 overflow:hidden，不自己滚就会把末几项剪掉且点不到。 */
+  overflow-y: auto;
 }
 .settings-nav-item {
   display: flex; align-items: center; gap: 9px; width: 100%; padding: 9px 11px;
