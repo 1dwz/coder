@@ -197,7 +197,7 @@ fn 降级请求体真的去掉了思考字段() {
 }
 
 /// `reasoning` 与 `reasoning_content` 是两个同义字段名，必须都解析出 Reasoning 事件。
-/// 只认一个时，用另一个返回思考的上游会被静默丢弃，用户看到「思考开关没反应」。
+/// 只认一个时，用另一个返回思考的上游会被静默丢弃，用户看到「思考配置没反应」。
 #[test]
 fn 两个思考字段名都能解析出reasoning事件() {
     for field in ["reasoning_content", "reasoning"] {

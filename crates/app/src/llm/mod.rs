@@ -1237,7 +1237,7 @@ struct StreamDelta {
     /// 思考内容（另一些模型/网关用这个字段名，例如 glm 系）。
     ///
     /// 必须并列解析：只认 `reasoning_content` 时，用 `reasoning` 返回思考的上游
-    /// 会被**静默丢弃**——前端思考块永远为空，用户看到的是「思考开关没反应」。
+    /// 会被**静默丢弃**——前端思考块永远为空，用户看到的是「思考配置没反应」。
     #[serde(default)]
     reasoning: Option<String>,
     #[serde(default)]
@@ -1275,7 +1275,7 @@ fn chunk_to_events(chunk: StreamChunk) -> Vec<StreamEvent> {
             events.push(StreamEvent::Delta { text });
         }
         // 两个字段名互为同义（不同上游各用其一），并列解析——只认一个时，
-        // 用另一个的上游会被静默丢弃，用户看到的是「思考开关没反应」。
+        // 用另一个的上游会被静默丢弃，用户看到的是「思考配置没反应」。
         if let Some(text) = non_empty(&choice.delta.reasoning_content)
             .or_else(|| non_empty(&choice.delta.reasoning))
         {
