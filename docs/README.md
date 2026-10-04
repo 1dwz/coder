@@ -39,6 +39,12 @@
   同时写明它是「现状描述」还是「历史记录」——两者混在一起会让后来者把过期快照当事实。
 - `research/`：外部调研存档，不参与现状判定。
 
+**不要为了「名字整齐」重命名既有文件**：文件名与 §号同样是交叉引用锚点——
+`AGENTS.md`、`.coder/rules/`、`.coder/memory/`、`crates/app/src/routes/mod.rs` 的注释，
+以及 `frontend/src/uiCopy.test.mjs` / `runChanges.test.mjs` 里写死的
+`../../docs/CONFIGURATION.md` 路径都按字面寻址。改名会让这些引用静默失效，
+而断言存在性的测试不一定变红。
+
 ## 改代码时的文档同步义务
 
 以下位置由**测试**钉住，改了对应行为而没改文档，门禁会红：
