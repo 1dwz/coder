@@ -461,7 +461,8 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 被禁的是**内置**的写入类工具：`write_file`、`edit_file`、`run_command`、`run_background`、
 `kill_task`、`mcp_reconnect`。读类工具（`read_file`、`list_dir`、`wait_task`、
-`get_task_output`…）与 `update_plan` / `finish_task` / `spawn_subagent` 不受影响。
+`get_task_output`…）与 `update_plan` / `finish_task` / `spawn_subagent` / `ask_user_question`
+不受影响（提问只作用于人的注意力，不改本机任何状态——只读模式下恰恰最需要它）。
 
 > **边界（如实声明）**：外部 MCP 与插件工具**不在**本模式约束内。宿主无从判断某个远端工具
 > 是否只读（一个叫 `search` 的工具完全可能去删数据），因此声称"只读模式什么都改不了"是假的。
@@ -549,7 +550,7 @@ curl -X POST http://127.0.0.1:7610/api/chat \
   "tools": [
     "read_file", "write_file", "edit_file", "list_dir", "search_code",
     "run_command", "run_background", "wait_task", "get_task_output", "kill_task",
-    "use_skill", "spawn_subagent", "mcp_reconnect"
+    "use_skill", "spawn_subagent", "mcp_reconnect", "ask_user_question"
   ],
   "mcp": { "static": true, "tools": ["mcp__github__list_issues"] }
 }
@@ -1058,6 +1059,7 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 | `run_command` | 同步执行命令：看门狗超时（默认 60s / 上限 300s）+ 进程树终止、stdin 支持、输出头尾截断 + 全量落盘 |
 | `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id |
 | `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止 |
+| `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
 
 内置 `use_skill` 工具（读取技能文档）与 `spawn_subagent` 工具（子代理派发）同样随主进程提供。
 
@@ -1071,6 +1073,45 @@ curl "http://127.0.0.1:7610/api/tools"
 `mcp_tools` 为已连接 MCP server 的工具（`mcp__<server>__<tool>`），`plugin_tools` 为已连接 HTTP 插件的工具
 （`ex__<plugin>__<tool>`）。前端入口：「🧰 工具」弹窗（工具按来源分为内置 / MCP / 插件三组，默认折叠）。
 后台任务仅存于内存，主进程重启后丢失。
+
+### 6.3 用户提问（`ask_user_question`）
+
+模型可以**阻塞式**向用户提 1-4 个选择题，把用户的选择当作工具结果拿到后再继续。
+与「在正文里发问」的区别是后者**不阻塞**——正文发问时模型会按自己的假设继续往下做，
+用户看到问题时改动已经落地了。实现见 `crates/app/src/ask.rs`。
+
+- **参数**：`questions`（1-4 个）；每项 `{ question, header(≤16 字符), options(2-4 个), multiSelect? }`；
+  每个选项 `{ label(≤60 字符), description, preview? }`（`preview` 是选中时展示的 Markdown，仅单选有效）。
+- **校验在代码里做**（不假定 provider 会执行 JSON Schema 的 `maxLength` / `minItems`）：问题数、选项数、
+  各字段长度、重复问题、重复选项名，以及**保留选项名** `其他（自行输入）`——那一行由宿主自动追加，
+  模型自己写同名选项会被拒，并收到一句可读的报错（含该怎么改）。
+- **等待上限 30 分钟**（`ask::ANSWER_TIMEOUT_SECS`，工具描述里的时限由同一个常量插值）。超时后本次提问作废，
+  模型收到一份**可执行**的说明（按自己的判断继续、把假设写进交付说明），不会被诱导重试同一问题。
+- **只有有界面的执行环境能问**：主会话可以；子代理调用会**立刻**被拒并附替代做法
+  （前端只订阅主会话的事件流，子代理没有独立的提问通道，给它通道只会白等到超时）。
+- **挂起数上限 64**（`ask::MAX_PENDING_ASKS`）：达到上限时拒绝新提问而**不驱逐**旧提问
+  （驱逐会让那条工具调用永远等不到回答）。挂起数在 `GET /api/health` 的 `ask.pending` 可观测。
+- **进程重启会丢掉挂起中的提问**（注册表只在内存里，与工具调用同寿）：恢复任务时该调用以「结果缺失」占位继续，
+  模型通常会重新提问。
+
+**回答端点**（前端卡片提交用；也是唤醒阻塞中工具调用的唯一入口）：
+
+```powershell
+curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: application/json" -d '{
+  "call_id": "<tool_start 事件里的 call_id>",
+  "cancelled": false,
+  "note": "顺手把文档也更新一下",
+  "answers": [{"question_index": 0, "selected": ["Bearer"], "custom": ""}]
+}'
+# 202 已投递；400 载荷不合法（越界索引 / 未知选项 / 单选多投）；404 任务不存在；
+# 409 该 call_id 没有挂起的提问（已回答 / 已超时 / 任务已取消 / 服务重启过）
+```
+
+载荷与后端 `ask::Submission` 同形。校验失败**不投递**（一份对不上问题的答案会让模型拿到无法对应的东西），
+且条目在投递成功前不会被摘掉——因此「改对之后用同一个 `call_id` 再提交」一定能送到。
+
+前端：卡片 `frontend/src/toolCards.jsx::AskCard`，数据层 `frontend/src/askCard.js`（保留行标签与后端
+`ask::CUSTOM_LABEL` 逐字一致，两侧各有测试钉住）。
 
 ---
 
