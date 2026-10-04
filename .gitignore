@@ -6,6 +6,10 @@ data/
 .coder/*
 !.coder/rules/
 !.coder/memory/
+# .coder/agents/：AGENTS.md 与评审规范都要求「派 reviewer 子代理」，而该类型就定义在
+# .coder/agents/reviewer.md。不纳入版本库时，干净克隆后这个类型不存在，派发会静默回落
+# general（不报错、结果只是少一路独立审查），而规则读起来仍然像它可用。
+!.coder/agents/
 # 工具开关是本仓库的行为约定（自迭代任务要能跑命令/编辑），必须入库；
 # 缺它会让 `tool_policy::本仓配置启用全部受管辖工具` 在干净克隆后立刻红。
 !.coder/tools.json

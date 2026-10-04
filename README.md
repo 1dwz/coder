@@ -33,27 +33,52 @@ cd dist\coder; .\coder.exe
 ## 目录结构
 
 ```text
-crates/common/        工具定义与共享类型（ToolDef 等）
-crates/app/src/       后端主体
-  main.rs             启动、周期维护、mcp/plugins 热重载、局域网监听自愈、任务恢复调度
-  agent/              agent 循环、系统提示词组装、事件与工具轮执行
-  core_directives.rs  「核心指令」段（行为内核，代码固化，外部不可覆盖）
-  hard_facts.rs       「工程事实」段（路径/上限/生效方式，代码固化）
-  system_prompt.rs    SystemPromptBuilder：system 段与首轮 context 段
-  llm/ context/ thinking/ settings/   上游调用、压缩、思考等级、模型配置
-  runs/ db/ snapshots/ ask/ plan/ finish/  任务生命周期、存储、撤销、交互工具
-  tools/ rules/ agents/ skills/ subagent/  内置工具、规则/记忆、子代理类型、技能、派发
-  mcp/ plugins/ tool_catalog.rs tool_policy.rs run_mode.rs   外部工具与两道闸门
-  routes/ health/ autopilot/ workspaces/ identity/ title/    HTTP、自省、无人值守
-crates/app/resources/system-instruction.xml   内置身份 `<role>`（改它必须重新构建）
-frontend/             React 前端（JS/JSX，无编译期标识符检查）
-  src/                界面与逻辑 + 同名 *.test.mjs / *.e2e.mjs
-  scripts/            静态检查：check-imports / check-unused-imports / check-undefined / check-tdz
-docs/                 面向人的文档，索引见 docs/README.md
-AGENTS.md             工作区级硬约束（每轮无条件生效）
-.coder/rules/         规则（祈使句）；.coder/memory/ 跨会话事实缓存
-assets/app-icon.ico   前端桌面壳（Pake）图标
-build.ps1 check.ps1   构建 / 静态门禁
+Cargo.toml / Cargo.lock        workspace = crates/common + crates/app
+build.ps1 check.ps1            构建部署 / 静态门禁（见上文用法）
+AGENTS.md                      工作区级硬约束，每轮无条件生效
+assets/app-icon.ico            前端桌面壳（Pake）图标
+
+crates/common/                 跨 crate 共享类型：ToolDef、ExecuteResponse、ImagePart
+crates/app/resources/system-instruction.xml   内置身份 <role>；include_str! 内嵌，改它必须重建
+
+crates/app/src/
+  main.rs                      启动装配、周期维护、mcp/plugins 指纹热重载、
+                               局域网监听自愈、recover_runs 任务恢复
+  agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
+                               build_system_prompt、事件类型 chat_event、压缩 compaction
+  system_prompt.rs             SystemPromptBuilder：system 段与首轮 context 段
+  system_instruction.rs        内置 XML 的解析（含 BUILTIN_XML）
+  core_directives.rs           「核心指令」段（行为内核，代码固化，外部不可覆盖）
+  hard_facts.rs                「工程事实」段（路径/上限/生效方式，代码固化）
+  identity.rs                  外部身份与追加指令的加载（项目优先、全局兜底）
+  llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
+  settings/ session_models.rs subagent_models.rs   模型配置与用途解析链、按会话/按类型选模型
+  runs/ db/                    任务生命周期（RunManager / RunSink）与 SQLite 存储、恢复查询
+  routes/                      HTTP 面（含 runs / sessions / settings / tools / health 等）
+  health/                      /api/health 的真实读数（探针失败即 503，不硬编码）
+  tools/ tool_catalog.rs tool_policy.rs run_mode.rs   内置工具分发；schema 缓存与装配；
+                               进缓存前的两道闸门（只读模式、项目白名单）
+  rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引
+  agents.rs skills.rs subagent/   子代理类型注册表；技能；派发、记录与恢复
+  mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）
+  snapshots/ ask/ plan/ finish/   任务级文件快照与撤销；阻塞式提问；计划；结束任务
+  autopilot/                   无人值守任务与结果落盘、遗留任务回收
+  workspaces.rs folders.rs pins.rs title.rs   工作区、目录、置顶别名、会话标题生成
+  hot_reload.rs paths.rs state.rs text.rs frontmatter.rs auth.rs clock.rs win_dialog.rs
+                               配置指纹监测、数据目录、共享状态、文本截断、元数据解析、
+                               局域网口令与访问令牌、时钟、系统对话框
+  （各模块的 #[cfg(test)] mod tests 与 test_support.rs 为测试脚手架）
+
+frontend/                      React 前端（JS/JSX，**没有编译期标识符检查**）
+  src/                         界面与纯逻辑，同名 *.test.mjs / *.e2e.mjs 与之并排
+  scripts/                     静态检查：check-imports / check-unused-imports /
+                               check-undefined / check-tdz（由 npm test 串联执行）
+  dist/                        vite 产物，经 rust-embed 编进 exe（故已 gitignore）
+
+docs/                          面向人的文档；索引与分层职责见 docs/README.md
+.coder/rules/                  规则（祈使句，每轮注入）
+.coder/memory/                 跨会话事实缓存（只注入文件名）；archive/ 存历史转录
+.coder/agents/                 本仓自定义子代理类型（如 reviewer）
 ```
 
 `target/`、`dist/`、`.tmp/`、`node_modules/`、`*.db` 均由 `.gitignore` 排除，不要提交。

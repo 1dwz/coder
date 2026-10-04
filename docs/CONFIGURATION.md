@@ -332,11 +332,12 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 
 **触发**：每轮 LLM 调用前检查 `context_tokens > context_window - reserve_tokens`（即 `needs_compaction`）。仅当模型 `context_window > 0` 且 `enabled=true` 时可能触发；`context_window=0` 表示不限窗口，永不触发。
 
-> **预留大于窗口时的兜底**（反直觉，容易配错）：`reserve_tokens > context_window × 15%` 时
-> （典型误配：8K 窗口的模型配默认的 16384 预留），按 `window - reserve` 算出的预算会被压到
-> 0 甚至负值，于是**任何内容都触发压缩**、每轮都白摘要一次。这种情况改走另一条预算口径
-> （实现见 `context/mod.rs::compaction_budget` 一带的分支），而不是照朴素公式算。
-> 结论：**给小窗口模型调低 `reserve_tokens`**，别指望公式自动兜住。
+> **小窗口地板**（反直觉，容易配错）：当 `reserve_tokens > context_window × 15%` 时
+> （典型误配：8K 窗口的模型配默认 16384 预留），朴素公式 `window - reserve` 会塌到 0，
+> 于是**任何内容都触发压缩**、压完还超、每轮空转。此时触发预算改取地板值
+> `context_window × 85%`（实现：`context/mod.rs::trigger_budget`，`needs_compaction` 与
+> 统计共用同一口径）。也就是说**小窗口模型上 `reserve_tokens` 实际不起作用**，
+> 触发点恒为窗口的 85%；想让它在更早的位置触发，得把 `reserve_tokens` 调到窗口 15% 以内。
 
 **压缩流程**：
 
