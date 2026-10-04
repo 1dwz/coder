@@ -85,8 +85,12 @@ export function purposeRows(purposes, models, draft) {
   const subDefaultBound = String(draft?.subagentDefault || '').trim()
   const typeBound = (t) => String(draft?.subagentTypes?.[t] || '').trim()
 
-  // 默认模型这一用途的生效值（其它用途的最后一层都落在它上面）
-  const chatPick = usable(chatBound) || (chatBound ? null : firstUsable)
+  // 默认模型这一用途的生效值（其它用途的最后一层都落在它上面）。
+  //
+  // 注意与 subagent 两层同口径：「绑定的模型不可用（已停用）就跳过并回落首个可用」，
+  // 而不是「绑定了就认它」。后端 `resolve_model` 就是这么做的（`take` 失败后走 fallback），
+  // 两边不一致会让界面显示「→ 无可用模型」而实际跑着首个可用模型。
+  const chatPick = usable(chatBound) || firstUsable
   const chatSource = usable(chatBound) ? 'default' : 'first_available'
 
   return (Array.isArray(purposes) ? purposes : []).map((p) => {

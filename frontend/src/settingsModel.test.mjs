@@ -90,6 +90,24 @@ t('停用（Base URL 为空）的绑定被跳过并继续往下找', () => {
   assert.equal(rs.effective, '默认')
 })
 
+/// **默认模型自己**停用时也必须回落首个可用模型（与后端 `resolve_model` 同口径）。
+///
+/// 这条曾经漏过：前端写成「绑定了就认它」，于是默认模型停用时界面显示「→ 无可用模型」，
+/// 而执行期实际跑的是列表里第一个可用模型——正是本功能最坏的失效形态（显示与执行分叉）。
+t('默认模型停用时回落首个可用模型（与后端同口径）', () => {
+  const rows = purposeRows(purposes(), M(), { llm_active: '停用', subagentDefault: '', subagentTypes: {} })
+  const chat = rows.find((r) => r.key === 'chat')
+  assert.equal(chat.effective, '默认', '停用的默认模型必须跳过，回落首个可用')
+  assert.equal(chat.source, 'first_available')
+  // 各子代理行也顺着这条链落到同一个模型
+  for (const r of rows) {
+    assert.equal(r.effective, '默认', `${r.title} 应与默认模型同值`)
+  }
+  // 完全没有可用模型时才报「无可用模型」
+  const none = purposeRows(purposes(), [model('停用', '')], { llm_active: '停用', subagentDefault: '', subagentTypes: {} })
+  assert.equal(none.find((r) => r.key === 'chat').effective, '')
+})
+
 t('未配默认模型时回落到首个可用模型', () => {
   const rows = purposeRows(purposes(), M(), { llm_active: '', subagentDefault: '', subagentTypes: {} })
   const chat = rows.find((r) => r.key === 'chat')
