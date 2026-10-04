@@ -60,8 +60,9 @@
 
 - 一个自洽的改动就提交一次，细粒度、高频次，不在结尾补一次性大提交。
 - 提交信息用祈使语气 + 前缀（`feat:` / `fix:` / `refactor:` / `test:` / `docs:` / `chore:`）。
-- 本仓库的 `post-commit` 钩子会重新暂存工作区改动，**每次提交后立即 `git reset -q`**，
-  且不要使用 `GIT_INDEX_FILE`。
+- 提交后读一眼 `git status --porcelain`：只有出现被重新装回的改动时才 `git reset -q`
+  （那说明 Qoder tracker 型 `post-commit` 钩子被激活了；2026-10-04 实测该钩子当前是空脚本，不重新暂存）。
+- **不要使用 `GIT_INDEX_FILE`**：真实索引与 HEAD 对不上时，被激活的钩子会把改动记成假删除。
 
 ## 构建与部署
 
