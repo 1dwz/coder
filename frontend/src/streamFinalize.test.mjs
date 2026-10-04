@@ -161,6 +161,20 @@ ok('notice 为空 / 非法入参 → 原样返回', () => {
   assert.equal(appendAssistantNotice(msgs, A, ''), msgs)
   assert.equal(appendAssistantNotice(null, A, '[错误：x]'), null)
 })
+
+// 核心回归（部署后真浏览器实测发现）：终态错误在事件日志里有两份（中途提示 + 终态摘要），
+// 且重订阅固定 since=0 重放整段日志，不去重就会把同一句话叠两遗。
+ok('同一条提示重复到达 → 只追加一次（幂等）', () => {
+  const once = appendAssistantNotice(msgs, A, '[错误：上游 400]')
+  const twice = appendAssistantNotice(once, A, '[错误：上游 400]')
+  assert.equal(twice[1].content, '前半\n\n[错误：上游 400]')
+  assert.equal(twice, once)
+})
+ok('不同的提示仍会各自追加上去（幂等不得误吞新信息）', () => {
+  const a = appendAssistantNotice(msgs, A, '[错误：上游 400]')
+  const b = appendAssistantNotice(a, A, '[已取消]')
+  assert.equal(b[1].content, '前半\n\n[错误：上游 400]\n\n[已取消]')
+})
 ok('不修改入参（纯函数）', () => {
   const src = [{ id: A, role: 'assistant', content: '前半', streaming: true }]
   const out = appendAssistantNotice(src, A, '[错误：x]')

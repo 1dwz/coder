@@ -107,8 +107,13 @@ export function appendAssistantNotice(messages, assistantId, notice) {
   if (!Array.isArray(messages) || !notice) return messages
   const idx = findAssistantTargetIndex(messages, assistantId)
   if (idx < 0) return messages
+  // 幂等：同一条终态提示在事件流里不止一份（agent 发的中途提示 + run 终态摘要），
+  // 而重订阅又固定从 `since=0` 重放整段日志。不去重就会把同一句话叠成一串
+  // （实测上游 400 时界面显示两遍）。
+  const rendered = messages[idx].content || ''
+  if (rendered.endsWith(notice)) return messages
   const copy = [...messages]
-  copy[idx] = { ...copy[idx], content: `${copy[idx].content || ''}\n\n${notice}` }
+  copy[idx] = { ...copy[idx], content: `${rendered}\n\n${notice}` }
   return copy
 }
 
