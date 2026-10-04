@@ -43,6 +43,46 @@
 历轮明细（各轮改了什么、当时的实测数字）全在 `archive/self-iteration-log-history.md`，
 **不要在本文件重述轮次过程或固化测试计数**（数字会失真；验证要求见 `.coder/rules/7x24服务器标准.md`）。
 
+## 本轮（2026-10-04 续）：工具清单并入设置页（已完成并实测生效）
+
+用户要求：「移除前端的工具显示，全部放到设置页面里面；继续优化设置页面，提高代码质量」。
+
+侧栏底部原先有两个并列按钮：「工具」（带工具数徽标）+「设置」，前者打开的 `ToolsModalBody`
+是一个**只读**清单弹窗。它占掉一个一级入口，而它展示的每一项又都由设置页管理
+（工具清单受 `tools` 分区管辖、技能目录在 `general`、子代理类型与项目规则来自工作区文件）。
+
+- **删除**：侧栏「工具」按钮、`showTools` / `setShowTools`、
+  `sidebar.jsx::ToolsModalBody` / `CollapsibleSection`（sidebar.jsx 只剩两个侧栏行组件，
+  不再 import toolPolicy）、CSS 里的 `.tool-card` / `.tool-section` / `.tool-head` / `.skill-desc`
+  （`.dot.off` 保留：新清单仍用 `gateDotClass` 的 off 值）。
+- **新增**：设置分区 `catalog`（📋 工具与能力），正文在 `frontend/src/settingsCatalog.jsx`，
+  六节（内置 / MCP / 插件工具、技能、子代理类型、项目规则）各默认折叠（内置工具展开）。
+  纯逻辑 `toolPolicy.js::splitTools` 按后端标记位 `mcp` / `plugin` 分类——**不按名字前缀猜**。
+  按 cwd 取值的三项由 `App.jsx::refreshCatalogScope()` 按「进入分区 + cwd 变化」重拉。
+- **顺带的质量改进**：折叠头从 `<div onClick>` 改 `<button>` + `aria-expanded`（键盘可达）；
+  `navBadge` 不给 `catalog` 返回值（只读清单的条数不表达「需要处理什么」）；
+  删除 4 个死样式类与 11 行重复定义。
+
+**真实浏览器实测**（headless CloakBrowser，vite dev，非 harness）：新增会话指向一个**隔离**
+工作区（`.tmp/catalog-verify-ws`，写完即删）来验「未启用」那一侧，另用本仓库工作区验「未收窄」那一侧。
+
+- 8 个分区逐一点开：侧栏标签 == 内容区标题、内容非空、`panel.scrollWidth == clientWidth`、
+  `.settings-page` 高度恒为 900（抖动 0）、`window.onerror` 与 `console.error` 全空。
+- 隔离工作区（白名单只留 3 个工具）：`11 个未启用` 的抬头 + 11 条 `gated-off`（点暗 + 名字划掉 +
+  「未启用」标注）+ 3 条 `可用`；协议工具 `update_plan` / `finish_task` 中性点、无标注。
+- 切回本仓库工作区：子代理类型 `2 → 3`、项目规则 `0 → 7`（**跨工作区刷新有效**）。
+- 窄屏 390×844：导航可横滚到末项且完整落在可视区、`documentElement.scrollWidth == 390`、
+  无元素比父元素宽、无「内容被静默截断」的元素。
+- 搜索：`技能` / `子代理` / `规则` / `catalog` 四个词都能命中新分区。
+
+**新增护栏** `frontend/src/catalogTab.test.mjs`（8 例，已登记 package.json）钉住三类
+「改一半也不会有检查变红」的形态：① 旧入口/弹窗标识符不得复活（残留即白屏）；
+② 新分区必须真的接进 `settingsTab === 'catalog'` 渲染分支（只删不接 = 功能凭空消失）；
+③ `splitTools` 的归类与「未标注不画绿点」这条纪律在搬迁后不得丢。
+
+**验证**：`npm test` exit 0（含 4 项静态检查与新用例）、`npm run test:e2e` exit 0、
+`npm run build` exit 0。结论去哪查：[[设置页布局]]、[[工具开关子系统]]。
+
 ## 本轮（2026-09-17）：全仓去重与模块化（已完成）
 
 目标「对整个项目进行全面优化：提升代码质量、减少冗余、模块化」。**25 个提交**，

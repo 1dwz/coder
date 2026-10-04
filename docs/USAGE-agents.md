@@ -119,7 +119,7 @@ curl "http://127.0.0.1:7610/api/agents?cwd=D:/proj"
 #    "agents":[{"name":"general","description":"...","when_to_use":"...","tools":[],"builtin":true,"source":"<builtin>"}, ...]}
 ```
 
-前端入口：「🧰 工具」弹窗的「子代理类型」分区。
+前端入口：「⚙ 设置 → 📋 工具与能力」分区的「子代理类型」一节。
 
 ---
 
@@ -144,4 +144,4 @@ curl "http://127.0.0.1:7610/api/agents?cwd=D:/proj"
 | `agent/mod.rs` | `build_system_prompt` 注入「可用子代理类型」清单 |
 | `routes/mod.rs` | `GET /api/agents`（元数据） |
 | `crates/app/src/paths.rs` | `agents_dir()`（全局目录） |
-| `frontend/src/App.jsx` | 工具弹窗「子代理类型」分区 |
+| `frontend/src/settingsCatalog.jsx` | 设置页「工具与能力」分区的「子代理类型」一节 |
