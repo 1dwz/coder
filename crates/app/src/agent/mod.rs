@@ -1176,7 +1176,7 @@ async fn execute_tool_round(
     //
     // **两处共用同一函数**而不是各写一份：子代理走的是并发分支（下面的 JoinSet），
     // 普通工具走顺序分支，而两条分支原先各自判定——于是子代理分支曾经**漏掉了白名单拦截**。
-    // 后果：用户把 `spawn_subagent` 从白名单里去掉（或默认三个工具的工程），模型幻觉出的
+    // 后果：用户把 `spawn_subagent` 从开关清单里去掉之后，模型幻觉出的
     // `spawn_subagent` 调用照样会被真派发出去——即「关掉的工具依然能跑」。
     //
     // 两个名字都问一次：
@@ -2401,7 +2401,7 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 /// 三个条件缺一不可，且各有各的失效方式：
 /// - `allow_subagents`：主会话才允许派发（子代理限深 1）；
 /// - `has_runner()`：runner 未注册时该工具即使下发也只会失败；
-/// - `policy.is_allowed(TOOL_NAME)`：本工作区白名单可能没放行它（默认只放行三个工具）。
+/// - `policy.is_allowed(TOOL_NAME)`：本工作区的 `.coder/tools.json` 可能把它收窄掉了。
 ///
 /// 只判前两条（历史实现）会让提示词与请求的 `tools` 清单**自相矛盾**：教模型用
 /// `spawn_subagent`，而这次请求里根本没有它。
@@ -2462,7 +2462,7 @@ pub async fn build_system_prompt(
     //
     // 判据必须含 `tool_policy.is_allowed(TOOL_NAME)`：`allow_subagents` 只说明「这是主会话」，
     // `has_runner()` 只说明「runner 已注册」，都不代表该工具会出现在本次请求的 tools 里——
-    // 本工作区的 `.coder/tools.json` 白名单（默认只放行三个工具）同样能把它挡掉。
+    // 本工作区的 `.coder/tools.json`（写了 `tools` 数组就是白名单）同样能把它挡掉。
     // 少了这条判据的症状很隐蔽：提示词用一整段教模型「默认优先派发子代理」，
     // 而工具清单里根本没有 `spawn_subagent`，模型要么反复试一个不存在的工具、要么
     // 反过来怀疑自己读错了上下文。

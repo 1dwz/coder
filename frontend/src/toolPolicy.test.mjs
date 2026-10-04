@@ -32,7 +32,7 @@ import {
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
-const cat = (name, group) => ({ name, group, description: `${name} 的第一句。后面是给模型看的长文，界面不该铺开。`, enabled: false, in_default: false })
+const cat = (name, group) => ({ name, group, description: `${name} 的第一句。后面是给模型看的长文，界面不该铺开。`, enabled: false })
 
 t('白名单 payload 只含勾选的名字（协议工具与外部工具不进 payload）', () => {
   const payload = buildPayload(['write_file', 'read_file', 'read_file', '  list_dir  ', ''])
@@ -226,14 +226,16 @@ t('已配置但当前不可用的名字必须出现在 unavailable（否则保�
   assert.deepEqual(after.unavailable.map((u) => u.name), ['mcp__gone__x'])
 })
 
-t('MCP payload：开关原样送出、清单去重排序；缺字段按「静态」处理（不得静默扩权）', () => {
+t('MCP payload：开关原样送出、清单去重排序；缺字段按「不收窄」处理（与后端默认同口径）', () => {
   assert.deepEqual(mcpPayload(['b', 'a', 'a', '  c  '], true), {
     mcp_static: true,
     mcp_tools: ['a', 'b', 'c'],
   })
   assert.deepEqual(mcpPayload([], false), { mcp_static: false, mcp_tools: [] })
-  // `mcp_static` 缺失（老响应/字段未定义）= 静态：把 undefined 当 false 会静默放开全部 MCP
-  assert.equal(mcpSectionModel({ mcp_enabled: [] }).staticOn, true)
+  // `mcp_static` 缺失（老响应/字段未定义）= 后端默认值（不收窄）：
+  // 缺失时按「静态」处理会造成自相矛盾的一屏（界面显示全禁，模型实际全可用）。
+  assert.equal(mcpSectionModel({ mcp_enabled: [] }).staticOn, false)
+  assert.equal(mcpSectionModel({ mcp_static: true, mcp_enabled: [] }).staticOn, true)
   assert.equal(mcpSectionModel({ mcp_static: false, mcp_enabled: [] }).staticOn, false)
 })
 
@@ -256,7 +258,7 @@ t('per-server 全选/清空只动该 server 的项，其它保持原样', () => 
   assert.deepEqual(toggleServerChecked(cur, [], true), cur, '空名单不得改动任何东西')
 })
 
-t('状态说明必须如实覆盖三种形态（默认空清单不能说得像「一切正常」）', () => {
+t('状态说明必须如实覆盖三种形态（静态空清单不能说得像「一切正常」）', () => {
   const empty = mcpSummaryText(true, 0, 4, 0)
   assert.match(empty, /未启用任何 MCP 工具/)
   assert.match(empty, /看不到、也调不动/, '要说清后果')
@@ -282,7 +284,7 @@ t('错误文案优先取后端的 error 字段（与 respond.rs 的 bad_request 
   assert.equal(errorMessage(null, '加载失败'), '加载失败')
 })
 
-t('未标注时不得画绿点（绿点=可用，而默认白名单只有三个工具）', () => {
+t('未标注时不得画绿点（绿点=可用，而未标注时没人比对过开关）', () => {
   assert.equal(gateDotClass('on'), 'dot ok')
   assert.equal(gateDotClass('off'), 'dot off')
   assert.equal(gateDotClass(null), 'dot', '未标注只能是中性点')

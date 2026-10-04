@@ -1,4 +1,4 @@
-//! 工具开关端点：**单个项目**的读写。
+//! 工具开关端点：**单个项目**的可选收窄。
 //!
 //! # 一个端点，一个职责
 //!
@@ -95,7 +95,6 @@ pub(super) async fn get_tool_policy(
                 "group": tool_policy::group_of(&name),
                 "description": desc.get(&name).cloned().unwrap_or_default(),
                 "enabled": enabled.contains(&name),
-                "in_default": tool_policy::DEFAULT_ENABLED.contains(&name.as_str()),
             })
         })
         .collect();
@@ -128,13 +127,12 @@ pub(super) async fn get_tool_policy(
     Json(serde_json::json!({
         "cwd": cwd,
         "config_path": tool_policy::config_path(&cwd).to_string_lossy(),
-        // 生效来源：project = 该项目已有配置文件；default = 尚无文件，用内置最小默认
+        // 生效来源：project = 该项目已有配置文件；default = 尚无文件（= 不裁剪）
         "source": if policy.config_path().is_some() { "project" } else { "default" },
         "has_config": policy.config_path().is_some(),
         "enabled": enabled,
-        "default_enabled": tool_policy::DEFAULT_ENABLED,
         "protocol_always_on": tool_policy::protocol_names(),
-        // 本清单是否裁掉了工具（未裁剪时提示词里一个字都不加）
+        // 本清单是否收窄了工具（未收窄时提示词里一个字都不加，且模型能看到全部内置工具）
         "restricted": policy.is_restrictive(),
         "catalog": catalog,
         // ---- MCP 轴 ----
@@ -162,11 +160,10 @@ pub(super) async fn get_tool_policy(
 #[derive(Deserialize)]
 pub(super) struct PolicyPut {
     cwd: String,
-    /// 白名单：本项目启用的内置工具全集。空数组 = 只留协议工具（聊天/规划，无实操能力）。
+    /// 内置清单：本项目启用的内置工具全集。空数组 = 只留协议工具（聊天/规划，无实操能力）。
     tools: Vec<String>,
-    /// MCP 静态白名单开关。缺省 = 默认（静态，即「不显式勾选就没有 MCP 能力」），
-    /// 与 [`tool_policy::DEFAULT_MCP_STATIC`] 同一口径——老客户端不发这个字段时**不得**
-    /// 因为「字段缺失」而把 MCP 全放开（那是静默扩权）。
+    /// MCP 静态白名单开关。缺省 = 默认（不裁剪，即已连接的 MCP 工具全部可用），
+    /// 与 [`tool_policy::DEFAULT_MCP_STATIC`] 同一口径。
     #[serde(default = "default_mcp_static_flag")]
     mcp_static: bool,
     /// 静态模式下放行的 MCP 工具全名。
@@ -181,7 +178,7 @@ fn default_mcp_static_flag() -> bool {
 /// `PUT /api/tools/policy` —— 写该项目的 `.coder/tools.json`（整份覆盖，不做增量合并）。
 ///
 /// 校验失败（未知内置工具名 / 插件工具名 / 非 `mcp__` 前缀的 MCP 名）直接 400，不落半截文件：
-/// 白名单语义下写了没用名字等于把它从集合里去掉，静默接受会让用户以为「我已经开启了它」。
+/// 清单语义下写了没用的名字等于把它从集合里去掉，静默接受会让用户以为「我已经开启了它」。
 pub(super) async fn put_tool_policy(
     State(_state): State<SharedState>,
     Json(req): Json<PolicyPut>,
@@ -200,7 +197,7 @@ pub(super) async fn put_tool_policy(
                 enabled = ?policy.enabled(),
                 mcp_static = policy.mcp().is_static(),
                 mcp_enabled = ?policy.mcp().enabled(),
-                "项目工具白名单已更新（正在运行的任务从下一轮工具调用起立即生效）"
+                "项目工具开关已更新（正在运行的任务从下一轮工具调用起立即生效）"
             );
             Json(serde_json::json!({
                 "ok": true,
@@ -222,8 +219,10 @@ mod tests {
     use axum::extract::State;
 
     /// 读的是**该 cwd** 的配置，不是进程所在项目的配置（旧实现就在这里翻过车）。
+    ///
+    /// 缺文件时的读数 = 不裁剪（全部受管辖工具都算“已启用”），不是“一个都没有”。
     #[tokio::test]
-    async fn 读取按传入cwd解析且缺文件为最小默认() {
+    async fn 读取按传入cwd解析且缺文件为不裁剪() {
         let (state, dir) = crate::test_support::state("policy-get");
         let project = dir.join("proj");
         std::fs::create_dir_all(&project).unwrap();
@@ -240,8 +239,21 @@ mod tests {
         assert_eq!(body["source"], "default");
         assert_eq!(body["has_config"], false);
         assert_eq!(body["cwd"], cwd);
-        assert_eq!(body["enabled"].as_array().unwrap().len(), 3);
-        assert_eq!(body["restricted"], true);
+        assert_eq!(
+            body["enabled"].as_array().unwrap().len(),
+            tool_policy::gated_names().len(),
+            "缺文件 = 不裁剪，面板应显示全部受管辖工具都已启用: {body}"
+        );
+        assert_eq!(body["restricted"], false, "缺文件不是收窄态");
+        // 面板必须能告诉用户「当前不限制」而不是「启用数 0」
+        assert!(
+            body["catalog"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["enabled"] == serde_json::json!(true)),
+            "每一项都应标为已启用: {body}"
+        );
         // 目录名 .coder + 文件名 tools.json 要在响应里可见，用户才知道去手改哪儿
         assert!(body["config_path"].as_str().unwrap().contains(&format!(
             ".coder{os_sep}tools.json",
@@ -270,6 +282,7 @@ mod tests {
             serde_json::json!(["read_file", "run_command"])
         );
         assert_eq!(body["has_config"], true);
+        assert_eq!(body["restricted"], true, "写了清单就是收窄态");
         // 目录不存在的路径不得被凭空造出配置
         std::fs::remove_dir_all(&dir).ok();
     }

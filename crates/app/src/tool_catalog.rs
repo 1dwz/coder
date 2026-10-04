@@ -98,13 +98,14 @@ pub fn apply_run_mode(defs: &mut Vec<common::ToolDef>, mode: crate::run_mode::Ru
     }
 }
 
-/// 把「本工作区未启用的内置工具」从 `defs` 里剔除（项目级 `.coder/tools.json` 白名单）。
+/// 把「本工作区已收窄掉的内置工具」从 `defs` 里剔掉（项目级 `.coder/tools.json` 的可选收窄）。
 ///
 /// 与 [`apply_run_mode`] 同样是**下发侧**的第一道闸门，判据来自
 /// [`crate::tool_policy::ToolPolicy::is_allowed`]：
+/// - **未声明收窄**（无文件 / 无 `tools` 字段）时本函数直接返回，集合逐字不变；
 /// - 外部工具（`mcp__*` / `ex__*`）与协议工具（`finish_task` / `update_plan`）恒放行，
 ///   它们的启停各由 `mcp.json` / `plugins.json` 与协议本身决定，本清单管不着也不该管；
-/// - 其余内置工具只有在白名单里才可见。
+/// - 其余内置工具只有在启用清单里才可见。
 ///
 /// 位置与 `apply_run_mode` 一致：**追加条件项之后、进缓存之前**。两道闸门顺序无关
 /// （都是 retain），但都必须早于缓存，否则缓存键会与实际下发集合脱节。
@@ -123,8 +124,8 @@ pub fn apply_tool_policy(defs: &mut Vec<common::ToolDef>, policy: &crate::tool_p
             cwd_policy = %policy
                 .config_path()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "内置最小默认".into()),
-            "项目工具白名单：已从下发集合中剔除未启用的内置工具"
+                .unwrap_or_else(|| "不裁剪".into()),
+            "项目工具开关：已从下发集合中剔除未启用的内置工具"
         );
     }
 }
@@ -357,19 +358,20 @@ mod tests {
         }
     }
 
-    /// 项目工具白名单（下发侧）：默认只留 read_file / write_file / list_dir，
-    /// 协议工具与插件工具不受影响；**MCP 工具在默认（静态空清单）下同样被剔除**。
+    /// 项目工具开关（下发侧）：收窄后只留清单内的内置工具，
+    /// 协议工具与插件工具不受影响；**MCP 工具在静态空清单下同样被剔掉**。
     ///
-    /// 与只读模式分开测的理由同上：本函数负责「按项目裁剪能力」，只读模式负责「按任务裁剪」。
+    /// 与只读模式分开测的理由同上：本函数负责「按项目收窄能力」，只读模式负责「按任务收窄」。
     /// 两道闸门在 `build_tool_defs` 里串联，任一处写错都会让另一处看起来「没生效」。
     #[test]
-    fn 白名单只放行清单内的内置工具() {
+    fn 收窄后只放行清单内的内置工具() {
         let defs = || {
             vec![
                 def("read_file"),
                 def("write_file"),
                 def("list_dir"),
                 def("edit_file"),
+                def("search_code"),
                 def("run_command"),
                 def("run_background"),
                 def("wait_task"),
@@ -388,10 +390,17 @@ mod tests {
             d.iter().map(|x| x.name.clone()).collect()
         };
         let mut d = defs();
-        apply_tool_policy(&mut d, &crate::tool_policy::ToolPolicy::default_minimal());
+        apply_tool_policy(
+            &mut d,
+            &crate::tool_policy::ToolPolicy::restricted_to(&[
+                "read_file",
+                "write_file",
+                "list_dir",
+            ]),
+        );
         let kept = names(&d);
         let has = |n: &str| kept.iter().any(|x| x == n);
-        // 白名单里的三个内置工具 + 恒开的协议工具 + 不受约束的插件工具
+        // 清单里的三个内置工具 + 恒开的协议工具 + 不受约束的插件工具
         for must in [
             "read_file",
             "write_file",
@@ -400,10 +409,11 @@ mod tests {
             "finish_task",
             "ex__plugin__do_it",
         ] {
-            assert!(has(must), "默认白名单必须保留 {must}: {kept:?}");
+            assert!(has(must), "收窄后必须保留 {must}: {kept:?}");
         }
         for banned in [
             "edit_file",
+            "search_code",
             "run_command",
             "run_background",
             "wait_task",
@@ -412,10 +422,10 @@ mod tests {
             "use_skill",
             "spawn_subagent",
             "mcp_reconnect",
-            // MCP 的默认是「静态 + 空清单」：一条都不留（不显式打开就没有远端能力）
+            // MCP 收窄为静态 + 空清单：一条都不留
             "mcp__github__search_code",
         ] {
-            assert!(!has(banned), "默认白名单应剔除 {banned}: {kept:?}");
+            assert!(!has(banned), "收窄后应剔除 {banned}: {kept:?}");
         }
         assert_eq!(kept.len(), 6, "留下的应当恰好是上面 6 个: {kept:?}");
     }
@@ -498,34 +508,32 @@ mod tests {
             def("mcp__github__search_code"),
         ];
         let expect: Vec<String> = d.iter().map(|x| x.name.clone()).collect();
-        apply_tool_policy(&mut d, &crate::tool_policy::ToolPolicy::unrestricted());
+        apply_tool_policy(&mut d, &crate::tool_policy::ToolPolicy::default_open());
         assert_eq!(d.into_iter().map(|x| x.name).collect::<Vec<_>>(), expect);
     }
 
-    /// 真实工具定义也要被白名单覆盖到：`gated_names()` 若漏登记某个内置工具，
-    /// 那个工具会在所有项目里被静默剔除，而设置页上根本看不见它。
+    /// 真实工具定义也要被开关面覆盖到：`gated_names()` 若漏登记某个内置工具，
+    /// 那个工具会在所有项目里被静默剔掉，而设置页上根本看不见它。
     #[test]
-    fn 白名单覆盖每一个内置工具定义() {
+    fn 开关面覆盖每个内置工具且默认不删任何一个() {
         for name in crate::tools::BuiltinTools::builtin_tool_names() {
             assert!(
                 crate::tool_policy::gated_names().contains(&name),
-                "内置工具 {name} 未登记进开关面，会被白名单永久剔除"
+                "内置工具 {name} 未登记进开关面，会被清单永久剔除"
             );
         }
-        // 默认白名单必须真的能命中三个工具名（名字打错时集合会变空，且没人报警）
+        // 未裁剪（默认）下必须**一个都不删**：登记漏项或名字打错时集合会变小，这里就红。
         let mut d: Vec<common::ToolDef> = crate::tools::BuiltinTools::builtin_tool_names()
             .into_iter()
             .map(|name| def(&name))
             .collect();
-        apply_tool_policy(&mut d, &crate::tool_policy::ToolPolicy::default_minimal());
+        apply_tool_policy(&mut d, &crate::tool_policy::ToolPolicy::default_open());
         let mut kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         kept.sort();
-        let mut want: Vec<String> = crate::tool_policy::DEFAULT_ENABLED
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let mut want = crate::tools::BuiltinTools::builtin_tool_names();
         want.sort();
-        assert_eq!(kept, want, "默认应恰好留下这三个工具");
+        want.dedup();
+        assert_eq!(kept, want, "未裁剪时全部内置工具都应保留");
     }
 
     /// 追加项不得重复：某 MCP server 恰好注册了同名工具时，`defs` 里只能有一份，

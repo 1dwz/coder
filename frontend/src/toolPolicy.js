@@ -1,6 +1,8 @@
 // 项目级工具开关的纯逻辑（与渲染分离，便于单测）。
 //
-// 语义只有一个：`.coder/tools.json` 里的数组是该项目**启用的内置工具全集**（白名单）。
+// 语义只有一个：`.coder/tools.json` 里的数组是该项目**启用的内置工具全集**（清单）。
+// **没写这个文件（或没写 `tools` 字段）= 不收窄**：全部内置工具都可用。也就是
+// 「能力默认全开，用户显式收窄」。
 // 这里不出现「禁用清单」「总开关」「模式」这些旧概念——它们曾让界面与后端各有一份
 // 相反的解释（见 crates/app/src/tool_policy.rs 模块文档第 1 条）。
 //
@@ -11,7 +13,7 @@
 /// 状态圆点的类名：只有**已标注**时才允许出现「可用」的绿点。
 ///
 /// 圆点是这张卡上最强的视觉信号。未标注时给绿点，等于用图形宣称「这个工具能调用」，
-/// 而默认白名单只放行三个工具——同一段文案里刚说了「不代表模型当前能不能调用它」。
+/// 而本次请求根本没带 cwd、没人比对过开关——同一段文案里刚说了「不代表模型当前能不能调用它」。
 export function gateDotClass(mark) {
   if (mark === 'off') return 'dot off'
   if (mark === 'on') return 'dot ok'
@@ -67,7 +69,7 @@ export function checkedFromPolicy(policy) {
   return normalizeNames(policy?.enabled)
 }
 
-/// 勾选集合 → PUT payload（白名单：只含勾选的名字）。
+/// 勾选集合 → PUT payload（清单：只含勾选的名字）。
 ///
 /// 协议工具（`update_plan` / `finish_task`）与外部工具（`mcp__*` / `ex__*`）都不该出现在这里，
 /// 后端会拒绝——所以 payload 由勾选态直接生成，绝不做「全部名字里去掉未勾选的」这类反推。
@@ -90,7 +92,7 @@ export function hasChanges(baseline, draft) {
 export function sourceNote(policy) {
   if (!policy) return ''
   if (policy.source === 'project') return `配置：${policy.config_path}`
-  return '该工作区尚无 tools.json，当前为默认三个工具'
+  return '该工作区尚无 tools.json：不限制（全部内置工具都可用，MCP 工具按下面那一轴另算）'
 }
 
 /// 工具开关面板的可用状态。三态**必须分开**，它们的下一步动作各不相同：
@@ -107,10 +109,9 @@ export function toolPanelState(hasSession, cwdMissing) {
 
 // ---------------- MCP 白名单（`.coder/tools.json` 的 `mcp` 段） ----------------
 //
-// 语义：`mcp.static` 为真时只有 `mcp.tools` 里的 MCP 工具可用；为假时已连接的 MCP 工具全可用。
-// 与内置白名单是**两条独立的轴**（一条管内置、一条管外部 MCP），互不影响。
-//
-// 默认（后端）是「静态 + 空清单」= 一个 MCP 工具都不可用，与内置默认只给三个工具同一个道理。
+// 语义：`mcp.static` 为真时只有 `mcp.tools` 里的 MCP 工具可用；为假（默认）时已连接的 MCP 工具全可用。
+// 与内置清单是**两条独立的轴**（一条管内置、一条管外部 MCP），互不影响。
+// 默认（后端）是「不裁剪」= 已连接的 MCP 工具全部可用；要收窄就显式勾上静态白名单。
 
 /// MCP 工具全名 → 所属 server 名（不是 MCP 工具全名时返回空串）。
 ///
@@ -148,7 +149,7 @@ export function mcpToolOf(name) {
 /// 保存是整份覆盖，若不把它们带回来，用户在这个状态下按一次保存就会抹掉断连 server 的勾选。
 export function mcpSectionModel(policy, draftChecked, draftStatic) {
   const staticOn = draftStatic === undefined
-    ? policy?.mcp_static !== false
+    ? policy?.mcp_static === true
     : !!draftStatic
   const available = (Array.isArray(policy?.mcp_available) ? policy.mcp_available : [])
     .filter((t) => t && typeof t.name === 'string' && t.name)
@@ -193,14 +194,16 @@ export function mcpSectionModel(policy, draftChecked, draftStatic) {
 
 /// MCP 区块的状态说明。必须如实覆盖三种形态，且不能把「关掉静态」说成「安全」。
 ///
+/// 前两种是**两种不同的“全可用”**：关掉静态 = 不收窄（开关没开），静态空清单 = 收窄到零。
+/// 文案不得把两者混为一谈。
 /// **纯文本**：它渲染在 `<p>` 里，`**粗体**` 与反引号会原样显示出来（不是 Markdown 容器）。
 export function mcpSummaryText(staticOn, checkedCount, availableCount, unavailableCount) {
   if (!staticOn) {
-    return '静态白名单已关闭：所有已连接的 MCP 工具都可用（下面的勾选会被忽略，' +
+    return '静态白名单已关闭（默认）：所有已连接的 MCP 工具都可用（下面的勾选会被忽略，' +
       '但会保留在配置文件里，重新开启时勾选不丢）。'
   }
   if (checkedCount === 0) {
-    return '静态白名单已开启，且未启用任何 MCP 工具（默认）：模型看不到、也调不动任何 MCP 工具。'
+    return '静态白名单已开启，且未启用任何 MCP 工具：模型看不到、也调不动任何 MCP 工具。'
   }
   return `静态白名单已开启：启用 ${checkedCount} 个 MCP 工具（当前已连接 ${availableCount} 个）` +
     `${unavailableCount > 0 ? `，其中 ${unavailableCount} 个当前不可用（server 未连接）` : ''}；` +
@@ -226,7 +229,7 @@ export function mcpPayload(checked, staticOn) {
 
 /// MCP 轴是否有未保存改动（开关位置或清单任一变化）。
 export function mcpHasChanges(policy, staticOn, checked) {
-  const baseStatic = policy?.mcp_static !== false
+  const baseStatic = policy?.mcp_static === true
   if (baseStatic !== !!staticOn) return true
   const base = normalizeNames(policy?.mcp_enabled)
   const draft = normalizeNames(checked)
@@ -276,6 +279,7 @@ const REMOVAL_HINTS = {
   write_file: '取消 write_file：模型不能新建或覆盖文件，产出只能落在回复正文里',
   edit_file: '取消 edit_file：模型不能做定点修改，整份重写仍然可用（write_file）',
   list_dir: '取消 list_dir：模型看不到目录结构，无法自行定位文件',
+  search_code: '取消 search_code：模型不能按内容搜索文件，只能整份读文件或改用命令分组里的 run_command',
   run_command: '取消 run_command：模型不能在前台执行命令；命令分组里的 run_background 等另算',
   run_background: '取消 run_background：模型不能启动后台进程，wait_task / get_task_output 也就无物可查',
   wait_task: '取消 wait_task：模型不能等待后台任务结束，只能反复读输出',
@@ -288,7 +292,7 @@ const REMOVAL_HINTS = {
 
 /// 未启用清单（协议工具恒开，因此勾选为空 ≠ 什么都不剩）。
 export const EMPTY_SELECTION_HINT = '勾选集合为空：内置工具一个都不下发，模型只剩 update_plan / finish_task ' +
-  '两个协议工具，没有任何实操能力（读写文件与执行命令都不行）'
+  '两个协议工具，没有任何实操能力（读写文件、搜索、执行命令都不行）'
 
 /// 由「已保存 → 草稿」的差异得到要即时展示的取消影响文案（按名字稳定排序）。
 export function removalWarnings(baseline, draft) {
@@ -338,7 +342,7 @@ export function configProblemTitle(problems) {
 ///
 /// 三种「不知道」必须区分开，它们的最坏后果都是误导：
 /// - `policySource` 为空 = 本次没带 cwd、后端没标注 → **不出标记**（当成「全部可用」会让人
-///   以为默认开了十几个工具，实际默认只有三个）；
+///   以为已经比对过开关，实际没比对过）；
 /// - `gated === false` = 该工具不受开关管辖（协议工具 / 外部工具）→ 不出标记；
 /// - 其余按 `enabled` 出「可用 / 未启用」。
 export function toolGateMark(tool, policySource) {

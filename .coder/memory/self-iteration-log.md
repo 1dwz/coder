@@ -427,3 +427,24 @@ mcp 工具），如果不勾选默认可用所有 mcp」。
 结论去哪查：[[工具开关子系统]]（含五条硬要求与测试锚点）、`docs/CONFIGURATION.md` §2.9.5 / §7。
 后端新增 11 条用例 + 前端新增 7 条，变异验证一条（把 `is_allowed` 的 MCP 分支改成恒 true →
 端到端用例红）。
+
+## 本轮（2026-10-04 续）：工具开关默认改为「全面开放」+ 新增 search_code（已完成）
+
+用户要求两条：①新增代码搜索工具；②`.coder/tools.json` 的默认逻辑改为**全面开放、不限制**
+（所有工具 + MCP + 插件）。默认语义因此**反转**：缺文件 / 缺 `tools` 字段 / 缺 `mcp` 段 /
+整个文件不是 JSON → **不收窄**（`ToolPolicy::default_open()`，内置轴用 `Option<BTreeSet>` 的
+`None` 表达）；写了 `tools` 数组才是白名单，`mcp.static: true` 才收窄 MCP。
+
+反转后必须记住的两条反直觉事实：
+
+- 配置写坏**不再清空能力**，而是「不收窄 + 记一条 problem」（随 `GET /api/tools/policy` 的
+  `problems` 上界面）。旧口径是回落到三个工具。
+- `mcp.static` **两个方向都显式落盘**（`skip_serializing_if` 已移除）：读取端对「缺字段」的
+  推断是「有清单即收窄」，不显式写会让「留着清单但关着收窄」的配置在存盘读回后自己变成
+  收窄态——本轮实测到这个 bug（`不裁剪时全部mcp放行且清单仍保留`）。
+
+同批必须改的关联位置（本次已全部改）：本仓 `.coder/tools.json`（补 `search_code`，仍是显式
+清单）、API 去掉 `default_enabled` / `catalog[].in_default`、前端「仅默认三工具」按钮换成
+「全部启用 / 全部取消」、`hard_facts.rs` 的工具开关段、`docs/CONFIGURATION.md` §2.9.5/§6.1/§7、
+`.coder/memory/` 三份文件。权威结论：[[工具开关子系统]]（已按新口径重写）、
+[[代码搜索工具]]（新增，含「新增内置工具的同步清单」）。

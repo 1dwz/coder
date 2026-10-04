@@ -1022,7 +1022,7 @@ async fn list_tools(
         "tools": builtin,
         "mcp_tools": mcp,
         "plugin_tools": plugin_tools,
-        // 标注来源：project = 该工作区的 tools.json；default = 内置最小默认；
+        // 标注来源：project = 该工作区的 tools.json；default = 无文件（不裁剪）；
         // null = 本次请求没带 cwd，未做标注（前端不得把「没有该字段」当成「全部可用」）
         "policy_source": policy.as_ref().map(|p| match p.source() {
             crate::tool_policy::Source::Project(_) => "project",

@@ -1,21 +1,38 @@
 //! 项目级工具开关：`<工作区根>/.coder/tools.json`。
 //!
-//! 用途：按**项目**粒度决定哪些内置工具与哪些 MCP 工具下发给模型、哪些允许执行。
-//! 典型形态是「只让 AI 读写文件」——命令执行、子代理、技能加载、以及大部分 MCP 工具
-//! 都要在该项目里显式打开。
+//! 用途：按**项目**粒度**可选地收窄**哪些内置工具与哪些 MCP 工具下发给模型、哪些允许执行。
+//! 典型形态是「这个项目只让 AI 读写文件」——命令执行、子代理、技能加载、以及 MCP 工具
+//! 都不该出现在这里。
+//!
+//! # 默认：不裁剪（两条轴都放开）
+//!
+//! **没有这个文件、或文件里没声明某一轴 ⇒ 该轴不裁剪**：全部受管辖的内置工具都下发，
+//! 全部已连接的 MCP 工具可用，插件工具照样只由 `plugins.json` 决定。
+//! `update_plan` / `finish_task` 恒开。
+//!
+//! 即「能力默认全开，用户**显式**收窄」。想要收窄就写文件：
+//!
+//! ```json
+//! { "tools": ["read_file", "write_file", "list_dir"],
+//!   "mcp": { "static": true, "tools": ["mcp__github__list_issues"] } }
+//! ```
+//!
+//! - `tools` 数组 = 该项目启用的内置工具**全集**（写了它才是白名单，**不是**黑名单）；
+//! - `mcp.static` 为 `true` 时只有 `mcp.tools` 里的 MCP 工具可用；为 `false`（默认）时
+//!   全部已连接的 MCP 工具可用。
+//!
+//! 为什么内置轴只做白名单、不做黑名单：实测（2026-09-15）黑名单挡不住「能力替代」——只禁
+//! `run_command`，模型会改用 `run_background` + `wait_task` 跑同一条命令。白名单下模型
+//! 找不到可执行路径，会如实报告能力缺失（这条与「默认为什么全开」无关，是「一旦收窄就按
+//! 白名单收窄」的理由）。
+//! MCP 之所以给「静态开关」而不是纯白名单：MCP 的工具集合由外部 server **在运行时**决定
+//! （实测一个 server 能暴露 103 个），全量罗列既不现实也不稳定。
 //!
 //! # 五条设计约束（改动前必读）
 //!
-//! 1. **内置工具只有一层白名单，MCP 工具是一层「可选静态白名单」**。配置文件里的 `tools`
-//!    数组就是该项目启用的内置工具全集；`mcp.static` 为 `true` 时，`mcp.tools` 数组才是
-//!    启用的 MCP 工具全集；`static` 为 `false` 时全部已连接 MCP 工具可用。没写这个文件的
-//!    工作区用 [`DEFAULT_ENABLED`]（读文件 / 写文件 / 列目录）与
-//!    [`DEFAULT_MCP_STATIC`]（静态且清单为空，即**一个 MCP 工具都不可用**）。
-//!    内置工具刻意不做黑名单：实测（2026-09-15）黑名单挡不住「能力替代」——只禁
-//!    `run_command`，模型会改用 `run_background` + `wait_task` 跑同一条命令。白名单下模型
-//!    找不到可执行路径，会如实报告能力缺失。MCP 之所以给「静态开关」而不是纯白名单：MCP 的
-//!    工具集合由外部 server **在运行时**决定（实测一个 server 能暴露 103 个），全量罗列既
-//!    不现实也不稳定；而默认静态空清单把「不显式打开就没有能力」这条同样落实了。
+//! 1. **每条轴各自「声明了才裁剪」**。缺文件、缺 `tools` 字段、缺 `mcp` 段都等于「这条轴
+//!    没有收窄声明」→ 该轴全放行；只有真正读到声明才按声明收窄。因此「配置写坏了」的
+//!    后果不是「能力被清空」而是「收窄没生效」，并且会经 [`ToolPolicy::problems`] 报到界面。
 //!
 //! 2. **全局层不存策略、也不参与决策**。全局（数据目录）只提供数据目录与维护任务所需的
 //!    路径解析；工具是否可用**只**由该工作区自己的 `.coder/tools.json` 决定——否则
@@ -55,21 +72,15 @@ use serde::Serialize;
 /// 项目级工具配置文件名（位于 `<工作区根>/.coder/` 下）。
 pub const CONFIG_FILE: &str = "tools.json";
 
-/// 没有配置文件时的启用清单：**读文件 / 写文件 / 列目录**。
+/// MCP 轴的默认选择：**不裁剪**（`static: false`，全部已连接的 MCP 工具都可用）。
 ///
-/// 故意取最小集：工具能力要在该项目里被显式打开，而不是默认全开后靠用户去关
-/// （实测提醒：默认全开时用户以为「没勾就是禁了」，实际是反的）。
-pub const DEFAULT_ENABLED: &[&str] = &["read_file", "write_file", "list_dir"];
-
-/// MCP 工具的默认选择：**静态白名单开启，且清单为空 = 一个 MCP 工具都不可用**。
+/// 与内置轴同一个口径——**声明了才收窄**。想只放行清单里的 MCP 工具：在该工作区的
+/// `.coder/tools.json` 里写 `"mcp": { "static": true, "tools": ["mcp__server__tool"] }`
+/// （或在设置页勾上「静态 MCP 白名单」）。
 ///
-/// 与 [`DEFAULT_ENABLED`] 同一个道理：MCP server 是外部进程实现的能力面，一个 server 能
-/// 暴露几十上百个工具，其中相当一部分会改本机或远端状态（写文件、发请求、跑命令）。
-/// 「不显式打开就没有这个能力」比「默认全开、出了事再关」可预期得多。
-///
-/// 想恢复「全部 MCP 工具可用」的口径：在该工作区的 `.coder/tools.json` 里写
-/// `"mcp": { "static": false }`（或在该项目的设置页把「静态 MCP」关掉）。
-pub const DEFAULT_MCP_STATIC: bool = true;
+/// 注意它与 [`McpSelection`] 的落盘规则联动：等于默认值（`false`）时**不写进文件**，
+/// 只有 `static: true` 才会被显式写出。
+pub const DEFAULT_MCP_STATIC: bool = false;
 
 /// 配置文件里的数组字段名（内置工具白名单）。
 const TOOLS_KEY: &str = "tools";
@@ -111,19 +122,19 @@ pub fn gated_names() -> Vec<String> {
 /// 工具所属类别（设置页分组展示用）。
 pub fn group_of(name: &str) -> &'static str {
     match name {
-        "read_file" | "write_file" | "edit_file" | "list_dir" => "文件",
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" => "文件",
         "run_command" | "run_background" | "wait_task" | "get_task_output" | "kill_task" => "命令",
         _ => "扩展能力",
     }
 }
 
-/// 配置来源：项目文件，或「确实没有文件 → 内置最小默认」。
+/// 配置来源：项目文件，或「确实没有文件 → 默认（不裁剪）」。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// `<工作区根>/.coder/tools.json` 存在（不论其中是否有问题）。
     Project(PathBuf),
     /// 该工作区**根本没有**这个文件。注意：文件存在但内容有问题时**不是**这一支——
-    /// 报成「无文件」会让界面显示「尚无配置，用内置最小默认」，与用户看到的事实相反，
+    /// 报成「无文件」会让界面显示「尚无配置」，与用户看到的事实相反，
     /// 那正是「我明明改了却没生效」最误导人的一种提示。
     Default,
 }
@@ -167,20 +178,10 @@ pub struct McpState {
 }
 
 impl McpState {
-    /// 默认选择：静态 + 空清单（见 [`DEFAULT_MCP_STATIC`]）。
+    /// 默认选择：不裁剪（见 [`DEFAULT_MCP_STATIC`]）。
     fn default_selection() -> Self {
         Self {
             static_only: DEFAULT_MCP_STATIC,
-            enabled: BTreeSet::new(),
-        }
-    }
-
-    /// 全部 MCP 工具可用（`static: false`）。**仅测试用**：与 [`ToolPolicy::unrestricted`]
-    /// 配套，用来断言「未裁剪时集合逐字不变」。
-    #[cfg(test)]
-    fn unrestricted() -> Self {
-        Self {
-            static_only: false,
             enabled: BTreeSet::new(),
         }
     }
@@ -203,8 +204,12 @@ impl McpState {
 /// 一份已解析的工具策略（纯数据，便于单测与跨层传递）。
 #[derive(Debug, Clone)]
 pub struct ToolPolicy {
-    /// 启用的**内置**工具名（白名单）。外部工具与协议工具不在此表内判定。
-    enabled: BTreeSet<String>,
+    /// 内置轴的**收窄声明**：`Some(set)` = 该工作区写了 `tools`，只放行 `set` 里的内置工具；
+    /// `None` = **没有声明**（缺文件 / 缺字段）→ 全部受管辖的内置工具都放行。
+    ///
+    /// 用 `Option` 而不是「空集」表达「不裁剪」：空集是一次**真实**的收窄（只留协议工具），
+    /// 两者混为一谈会让「没写配置」与「写了空清单」变得无法区分。
+    builtin: Option<BTreeSet<String>>,
     /// MCP 工具的启用状态。独立一轴：内置白名单管不到外部工具，反之亦然。
     mcp: McpState,
     source: Source,
@@ -214,9 +219,11 @@ pub struct ToolPolicy {
 
 /// 配置文件里的 MCP 段（`{"static": bool, "tools": [...]}`）。
 ///
-/// `static` 等于默认值（`true`）时**不写进文件**：那是默认状态，写出来只是噪音
-/// （缺字段时的处理就是默认值）。只有 `static: false` 会被写出——那是「显式放弃
-/// 白名单」，必须落盘，否则重启后又回到静态空清单。
+/// `static` **总是显式落盘**（不得加回 `skip_serializing_if`）：它旁边的 `tools` 是
+/// 「`static: false` 时被忽略但保留」的，只写 `tools` 而不写 `static` 的文件在读取端无法区分
+/// 「不收窄但留着清单」与「想按清单收窄（漏写了 static）」——而读取端对缺字段的推断是
+/// 「有清单即收窄」，于是「收了清单但关着收窄」的配置会在存盘再读回后**自己变成收窄态**。
+/// 显式写出来就消除了这个歧义；推断只服务手写文件（见 [`parse_mcp_section`]）。
 ///
 /// `static: false` 时 `tools` 被**忽略但照样保留**在文件里：那样「临时关掉白名单」再打开时
 /// 勾选不会丢。这是有意为之，不是冗余数据。
@@ -224,16 +231,12 @@ pub struct ToolPolicy {
 /// 同样**不实现 `Deserialize`**（理由见 [`ConfigFile`]）：读取一律走 [`parse_policy`]。
 #[derive(Debug, Clone, Serialize)]
 pub struct McpSelection {
-    #[serde(rename = "static", skip_serializing_if = "is_default_mcp_static")]
+    /// 是否收窄到 `tools` 清单。落盘总是显式写出（理由见本结构体文档）。
+    #[serde(rename = "static")]
     pub static_only: bool,
     /// 静态模式下放行的 MCP 工具全名。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
-}
-
-/// 静态是默认值 → 不写进文件（写了只是噪音，缺字段时的处理就是它）。
-fn is_default_mcp_static(v: &bool) -> bool {
-    *v == DEFAULT_MCP_STATIC
 }
 
 impl McpSelection {
@@ -243,7 +246,7 @@ impl McpSelection {
 }
 
 impl Default for McpSelection {
-    /// 默认选择：静态 + 空清单（与 [`McpState::default_selection`] 同一口径）。
+    /// 默认选择：不裁剪（与 [`McpState::default_selection`] 同一口径）。
     fn default() -> Self {
         Self {
             static_only: DEFAULT_MCP_STATIC,
@@ -260,7 +263,7 @@ impl Default for McpSelection {
 /// 去掉反序列化后，那个 bug 在编译期就不成立。
 #[derive(Serialize)]
 struct ConfigFile {
-    /// `None` = 文件里没写这个字段 → 按 [`DEFAULT_ENABLED`] 处理，而不是按空集处理。
+    /// `None` = 文件里没写这个字段 → 该轴**不裁剪**（全部内置工具可用），而不是按空集处理。
     /// 这样「写了文件但只改了别的字段」不会把工具一次性全关掉。
     #[serde(default)]
     tools: Option<Vec<String>>,
@@ -269,9 +272,12 @@ struct ConfigFile {
     mcp: Option<McpSelection>,
 }
 
-/// 内置轴的默认集合。
-fn default_enabled_set() -> BTreeSet<String> {
-    DEFAULT_ENABLED.iter().map(|s| s.to_string()).collect()
+/// 内置轴「不裁剪」时的全量集合 = 全部受管辖的内置工具。
+///
+/// 目前只在测试里用来断言「不裁剪 = 全部放行」；生产路径直接用 `builtin: None` 表达。
+#[cfg(test)]
+fn all_builtin() -> BTreeSet<String> {
+    gated_names().into_iter().collect()
 }
 
 /// 把 JSON 数组里能当工具名用的项挑出来；顺带把非字符串项报成问题。
@@ -328,30 +334,33 @@ fn parse_mcp_section(value: &serde_json::Value, problems: &mut Vec<ConfigProblem
             MCP_KEY,
             format!(
                 "应当是对象 `{{\"{MCP_STATIC_KEY}\": true, \"tools\": [\"mcp__server__tool\"]}}`，实际是 {}。\
-                 该轴按默认处理（静态白名单 + 空清单）",
+                 该轴按默认处理（不裁剪，全部已连接的 MCP 工具可用）",
                 json_type_name(value)
             ),
         ));
         return McpState::default_selection();
     };
-    let static_only = match obj.get(MCP_STATIC_KEY) {
-        None => DEFAULT_MCP_STATIC,
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(other) => {
-            problems.push(ConfigProblem::new(
-                format!("{MCP_KEY}.{MCP_STATIC_KEY}"),
-                format!(
-                    "应当是布尔值，实际是 {}；按默认（静态白名单）处理",
-                    json_type_name(other)
-                ),
-            ));
-            DEFAULT_MCP_STATIC
-        }
-    };
     let tools = match obj.get(TOOLS_KEY) {
         None => Vec::new(),
         Some(v) => strings_of(v, &format!("{MCP_KEY}.{TOOLS_KEY}"), problems),
     };
+    // `static` 缺字段或写错类型时：**有清单就按清单收窄**（写了清单就是想用清单），否则不裁剪。
+    // 两种情况共用这一条推断，免得出现「缺字段一套规则、写错另一套」两处口径。
+    let declared = match obj.get(MCP_STATIC_KEY) {
+        None => None,
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(other) => {
+            problems.push(ConfigProblem::new(
+                format!("{MCP_KEY}.{MCP_STATIC_KEY}"),
+                format!(
+                    "应当是布尔值，实际是 {}；按「有清单即收窄」处理",
+                    json_type_name(other)
+                ),
+            ));
+            None
+        }
+    };
+    let static_only = declared.unwrap_or(!tools.is_empty());
     // 段内的未知键也点出来：写错键名（如 `enabled`）的人正是不知道它没被读。
     for key in obj.keys() {
         if key != MCP_STATIC_KEY && key != TOOLS_KEY {
@@ -380,7 +389,9 @@ fn parse_mcp_section(value: &serde_json::Value, problems: &mut Vec<ConfigProblem
 /// 就整份丢弃、回落到三个工具。实测（2026-10-04）某个 agent 把 MCP 段写成数组
 /// `"mcp": []`，于是连写对的 `tools` 也一起不生效——用户视角是「工具开关生效有问题」。
 ///
-/// 不接受「顶层不是 JSON」这种情况的宽容处理：那不是字段写法问题，无从猜意图。
+/// 整份不是 JSON 时，本函数的处理与「该轴没声明收窄」一致：**不裁剪 + 记一条问题**。
+/// 理由：这个文件的职责只有一个——**收窄**。收窄声明读不出来，结果就是没收窄；
+/// 反向选择（清空能力）会让用户撞上一个与「删掉文件」完全不同的行为，而他并没有做任何事。
 fn parse_policy(path: &Path, raw: &str) -> ToolPolicy {
     let source = Source::Project(path.to_path_buf());
     let mut problems: Vec<ConfigProblem> = Vec::new();
@@ -390,13 +401,10 @@ fn parse_policy(path: &Path, raw: &str) -> ToolPolicy {
         Err(e) => {
             problems.push(ConfigProblem::new(
                 "<整个文件>",
-                format!(
-                    "不是合法 JSON（{e}）。本工作区按内置最小默认处理，只启用：{}",
-                    DEFAULT_ENABLED.join(" / ")
-                ),
+                format!("不是合法 JSON（{e}）。本工作区按未声明收窄处理：内置与 MCP 工具都不裁剪"),
             ));
             return ToolPolicy {
-                enabled: default_enabled_set(),
+                builtin: None,
                 mcp: McpState::default_selection(),
                 source,
                 problems,
@@ -409,12 +417,12 @@ fn parse_policy(path: &Path, raw: &str) -> ToolPolicy {
             "<整个文件>",
             format!(
                 "顶层应当是对象（形如 `{{\"{TOOLS_KEY}\": [...]}}`），实际是 {}。\
-                 本工作区按内置最小默认处理",
+                 本工作区按未声明收窄处理",
                 json_type_name(&value)
             ),
         ));
         return ToolPolicy {
-            enabled: default_enabled_set(),
+            builtin: None,
             mcp: McpState::default_selection(),
             source,
             problems,
@@ -422,25 +430,15 @@ fn parse_policy(path: &Path, raw: &str) -> ToolPolicy {
     };
 
     // ---- 内置轴 ----
-    let enabled: BTreeSet<String> = match obj.get(TOOLS_KEY) {
-        None => {
-            // 写了文件但没写 `tools` 字段：等价于「没做裁剪声明」，用最小默认。
-            // MCP 段照常解析（用户可以只配 MCP 而不写内置白名单）。
-            problems.push(ConfigProblem::new(
-                TOOLS_KEY,
-                format!(
-                    "缺少该字段，内置工具按最小默认处理，只启用：{}",
-                    DEFAULT_ENABLED.join(" / ")
-                ),
-            ));
-            default_enabled_set()
-        }
-        Some(v) => strings_of(v, TOOLS_KEY, &mut problems)
+    // 没写 `tools`（`None`）=**不收窄**。这是一份合法的部分配置（例如只想收窄 MCP 轴），
+    // 因此不记问题——把它报成「配置有问题」会让界面常驻一条假警告。
+    let builtin: Option<BTreeSet<String>> = obj.get(TOOLS_KEY).map(|v| {
+        strings_of(v, TOOLS_KEY, &mut problems)
             .into_iter()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
-            .collect(),
-    };
+            .collect()
+    });
 
     // ---- MCP 轴（独立于上一轴）----
     let mcp = match obj.get(MCP_KEY) {
@@ -463,7 +461,7 @@ fn parse_policy(path: &Path, raw: &str) -> ToolPolicy {
     }
 
     ToolPolicy {
-        enabled,
+        builtin,
         mcp,
         source,
         problems,
@@ -471,11 +469,31 @@ fn parse_policy(path: &Path, raw: &str) -> ToolPolicy {
 }
 
 impl ToolPolicy {
-    /// 内置最小默认（无配置文件时的取值）。
-    pub fn default_minimal() -> Self {
+    /// 没有配置文件（或该轴未声明）时的取值：**两条轴都不裁剪**。
+    ///
+    /// 即「能力默认全开，用户显式收窄」：用户不写这个文件时，工具集合就是内置全量；
+    /// 想要更小的集合就自己写一份 `tools` 数组。
+    pub fn default_open() -> Self {
         Self {
-            enabled: default_enabled_set(),
+            builtin: None,
             mcp: McpState::default_selection(),
+            source: Source::Default,
+            problems: Vec::new(),
+        }
+    }
+
+    /// **仅测试用**：内置轴只放行 `names`、MCP 轴为静态空清单的「已收窄」策略。
+    ///
+    /// 生产路径不需要它——收窄态一律经 [`save`] + [`resolve`] 从文件读出来，
+    /// 造一个假策略只为了让「收窄后集合逐字不变」这类断言不必碰磁盘。
+    #[cfg(test)]
+    pub fn restricted_to(names: &[&str]) -> Self {
+        Self {
+            builtin: Some(names.iter().map(|s| s.to_string()).collect()),
+            mcp: McpState {
+                static_only: true,
+                enabled: BTreeSet::new(),
+            },
             source: Source::Default,
             problems: Vec::new(),
         }
@@ -484,20 +502,6 @@ impl ToolPolicy {
     /// 读配置时发现的问题（空 = 一切正常）。
     pub fn problems(&self) -> &[ConfigProblem] {
         &self.problems
-    }
-
-    /// 全部内置与全部 MCP 工具都启用的策略：**仅测试用**的「未裁剪」基准。
-    ///
-    /// 生产路径不需要它（未裁剪由 [`ToolPolicy::is_restrictive`] 判定），造出来只为了让
-    /// 「全量启用时提示词一个字都不加」和「每个受管辖工具都放行」这两条可断言。
-    #[cfg(test)]
-    pub fn unrestricted() -> Self {
-        Self {
-            enabled: gated_names().into_iter().collect(),
-            mcp: McpState::unrestricted(),
-            source: Source::Default,
-            problems: Vec::new(),
-        }
     }
 
     pub fn source(&self) -> &Source {
@@ -512,9 +516,20 @@ impl ToolPolicy {
         }
     }
 
-    /// 当前启用的内置工具名（排序，确定性输出）。
+    /// 当前放行的内置工具名（排序，确定性输出）。
+    ///
+    /// 未裁剪时返回**全部受管辖的内置工具**（不是空集）：界面按它渲染勾选态与计数，
+    /// 返回空集会让面板显示「一个都没启用」——与「默认全开」正好相反。
     pub fn enabled(&self) -> Vec<String> {
-        self.enabled.iter().cloned().collect()
+        match &self.builtin {
+            Some(set) => set.iter().cloned().collect(),
+            None => {
+                let mut all: Vec<String> = gated_names();
+                all.sort();
+                all.dedup();
+                all
+            }
+        }
     }
 
     /// MCP 轴的启用状态（视图、提示词与端点都要用）。
@@ -522,11 +537,12 @@ impl ToolPolicy {
         &self.mcp
     }
 
-    /// 内置工具是否被裁剪（有任何一个受管辖工具没启用）。
+    /// 内置工具轴是否被收窄（写了 `tools` 且漏掉了某个受管辖工具）。
     fn builtin_restricted(&self) -> bool {
-        gated_names()
-            .into_iter()
-            .any(|n| !self.enabled.contains(&n))
+        match &self.builtin {
+            None => false,
+            Some(set) => gated_names().into_iter().any(|n| !set.contains(&n)),
+        }
     }
 
     /// 是否对工具做了任何裁剪（内置或 MCP 任一轴）。
@@ -546,8 +562,10 @@ impl ToolPolicy {
     /// - MCP 工具（`mcp__*`）→ 按 [`McpState`] 判定（静态模式下只有清单内放行）；
     /// - 插件工具（`ex__*`）→ 一律放行，开关在 `plugins.json`；
     /// - 协议工具（`finish_task` / `update_plan`）→ 一律放行；
-    /// - 其余按白名单查表。未登记过的名字（未来新增而不在此表）按**不放行**处理——
-    ///   白名单模式下「不确定即拒绝」比「不确定即放行」更可预期。
+    /// - 其余按内置轴判定：**没有 `tools` 声明（`None`）就一律放行**；有声明则查表。
+    ///   未登记的名字在未收窄时放行是有意的：执行分发会回一句准确的「未知工具: xxx」，
+    ///   比在这里笼统地说「本工作区未启用」更准确（后者会让模型以为是自己被关了权限，
+    ///   于是开始找替代工具）。
     pub fn is_allowed(&self, name: &str) -> bool {
         if Self::is_plugin(name) {
             return true;
@@ -558,7 +576,10 @@ impl ToolPolicy {
         if protocol_names().iter().any(|p| p == name) {
             return true;
         }
-        self.enabled.contains(name)
+        match &self.builtin {
+            None => true,
+            Some(set) => set.contains(name),
+        }
     }
 
     /// MCP 工具（`mcp__<server>__<tool>`）。
@@ -582,13 +603,15 @@ impl ToolPolicy {
         if Self::is_mcp(name) {
             return Some(self.mcp_deny_reason(name));
         }
-        let enabled = if self.enabled.is_empty() {
+        let enabled = self.enabled().join(", ");
+        let enabled = if enabled.is_empty() {
             "（无）".to_string()
         } else {
-            self.enabled.iter().cloned().collect::<Vec<_>>().join(", ")
+            enabled
         };
         Some(format!(
-            "工具 {name} 在本工作区未启用（白名单见 `.coder/{CONFIG_FILE}`）。当前启用的内置工具：{enabled}。\
+            "工具 {name} 在本工作区未启用（`.coder/{CONFIG_FILE}` 的 `{TOOLS_KEY}` 数组里没有它）。\
+             当前启用的内置工具：{enabled}。\
              请改用已启用的工具完成工作；确实需要更多能力时，如实告知用户由其在设置页的「工具」分区开启，\
              或让用户直接执行该操作。"
         ))
@@ -628,12 +651,15 @@ impl ToolPolicy {
         let mut parts: Vec<String> = Vec::new();
         if self.builtin_restricted() {
             parts.push(format!(
-                "本工作区的**内置**工具受 `.coder/{CONFIG_FILE}` **白名单**约束，当前启用：{}。\
+                "本工作区的**内置**工具受 `.coder/{CONFIG_FILE}` 的 `{TOOLS_KEY}` 数组收窄，当前启用：{}。\
                  未列出的内置工具不会下发给你，调用也会被宿主拒绝——不要靠试错去猜边界。",
-                if self.enabled.is_empty() {
-                    "（无内置工具）".to_string()
-                } else {
-                    self.enabled.iter().cloned().collect::<Vec<_>>().join(", ")
+                {
+                    let enabled = self.enabled().join(", ");
+                    if enabled.is_empty() {
+                        "（无内置工具）".to_string()
+                    } else {
+                        enabled
+                    }
                 }
             ));
         }
@@ -677,20 +703,24 @@ pub fn fingerprint(cwd: &str) -> crate::hot_reload::FileFingerprint {
     crate::hot_reload::fingerprint_of(&config_path(cwd))
 }
 
-/// 读取并解析某工作区的策略。**任何异常都回落到最小默认**，决不回落到「全开」：
-/// 配置文件损坏时静默放开命令执行，比少给几个工具危险得多。
+/// 读取并解析某工作区的策略。**读不到就按「未声明收窄」处理**：
 ///
-/// 回落是**按轴**的：一处写错只影响它自己（见 [`parse_policy`]），并且问题会记进
-/// [`ToolPolicy::problems`] 带到视图上，不让失效变成静默。
+/// - 文件不存在（最常见）→ [`ToolPolicy::default_open`]，与「没写配置」同义；
+/// - 文件存在但读失败（权限、目录已删除等）→ 同上，并记一条 warn 日志。
+///
+/// 为什么不再像旧实现那样「回落到只有三个工具」：本文件的职责是**可选地收窄**，而默认状态
+/// 本身就是全开。读不到收窄声明 → 就是没收窄；反过来把全部能力清空，会让用户撞上一个
+/// 与「删掉文件」截然不同的行为，而他只是写坏了一个字段（问题仍会经
+/// [`ToolPolicy::problems`] 报到界面，不会静默）。
 pub fn resolve(cwd: &str) -> ToolPolicy {
     let path = config_path(cwd);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(path = %path.display(), "读取项目工具配置失败，按最小默认处理: {e:#}");
+                tracing::warn!(path = %path.display(), "读取项目工具配置失败，按不裁剪处理: {e:#}");
             }
-            return ToolPolicy::default_minimal();
+            return ToolPolicy::default_open();
         }
     };
     // 与 mcp.json / plugins.json 同一解码入口：记事本存出的 UTF-8 BOM / UTF-16 文件
@@ -700,9 +730,13 @@ pub fn resolve(cwd: &str) -> ToolPolicy {
     parse_policy(&path, &raw)
 }
 
-/// 校验并写入某工作区的 `.coder/tools.json`（内置白名单 + MCP 段）。
+/// 校验并写入某工作区的 `.coder/tools.json`（内置清单 + MCP 段）。
 ///
-/// 内置名只接受受管辖的内置工具：写进一个不认识的名字在白名单语义下毫无作用，
+/// 写入的是一份**当前状态的完整快照**（整份覆盖）：写出来的 `tools` 数组从此成为该项目的
+/// 启用清单，将来新增的内置工具**不会**自动包含在内——这是「显式清单」的应有之义，
+/// 界面上必须说清。
+///
+/// 内置名只接受受管辖的内置工具：写进一个不认识的名字在清单语义下毫无作用，
 /// 却会让用户以为「我开启了它」。这里直接报错，让错误停在保存那一刻。
 /// 插件工具名同理拒绝（它们的开关在 `plugins.json`）。
 ///
@@ -787,29 +821,40 @@ mod tests {
         dir
     }
 
-    /// 默认取值是这个改动的**主要交付物**：没写配置的工作区只有三个工具。
+    /// 默认取值是这个改动的**主要交付物**：没写配置的工作区**不裁剪**任何工具。
     #[test]
-    fn 无配置文件时只启用读文件写文件列目录() {
+    fn 无配置文件时全部受管辖工具都放行() {
         let dir = temp_dir("default");
         let policy = resolve(dir.to_str().unwrap());
-        assert_eq!(
-            policy.enabled(),
-            vec!["list_dir", "read_file", "write_file"]
-        );
+        let mut want = gated_names();
+        want.sort();
+        assert_eq!(policy.enabled(), want, "缺文件 = 不裁剪");
         assert_eq!(policy.source(), &Source::Default);
         assert!(policy.config_path().is_none());
-        assert!(policy.is_allowed("read_file"));
-        assert!(policy.is_allowed("write_file"));
-        assert!(policy.is_allowed("list_dir"));
-        for gated in ["edit_file", "run_command", "use_skill", "spawn_subagent"] {
-            assert!(!policy.is_allowed(gated), "{gated} 默认不得启用");
+        for name in gated_names() {
+            assert!(policy.is_allowed(&name), "{name} 默认必须放行");
+            assert!(policy.deny_reason(&name).is_none());
         }
+        assert!(!policy.is_restrictive(), "默认不是收窄态");
+        assert!(policy.notice().is_none(), "未裁剪时不得描述任何限制");
+        // 未收窄时连不认识的名字也放行：让执行分发回一句准确的「未知工具」，
+        // 比在这里笼统地说「本工作区未启用」准确（后者会让模型以为是自己被关了权限）。
+        assert!(policy.is_allowed("no_such_tool"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 两条轴的默认值都是「不裁剪」，而且这是**公开契约**（后端视图与前端文案都引用它）。
     #[test]
-    fn 默认清单就是三个工具() {
-        assert_eq!(DEFAULT_ENABLED, &["read_file", "write_file", "list_dir"]);
+    fn 两条轴的默认都是不裁剪() {
+        assert!(
+            !McpSelection::default().static_only,
+            "MCP 轴的默认必须是不裁剪（static = false；缺字段也按它处理）"
+        );
+        let p = ToolPolicy::default_open();
+        assert!(!p.is_restrictive(), "默认不是收窄态");
+        assert!(p.is_allowed("mcp__任意__工具"), "MCP 默认放行");
+        assert!(p.is_allowed("ex__插件__工具"), "插件本就不受本清单约束");
+        assert!(p.problems().is_empty(), "默认态不该自带问题记录");
     }
 
     #[test]
@@ -824,33 +869,32 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 默认口径：**MCP 静态白名单开启且清单为空**，插件工具不受约束。
+    /// 默认口径：**MCP 轴也不裁剪**，插件工具不受本清单约束。
     ///
-    /// 这是本功能的核心契约，两个方向都要钉住：
-    /// - MCP 默认**不放行**（不显式打开就没有远端能力，与内置工具只给三个同一个道理）；
+    /// 两个方向都要钉住：
+    /// - MCP 默认**放行**（收窄必须显式写 `mcp.static: true`）；
     /// - 插件默认放行（它的开关在 `plugins.json`，本清单管不着）。
+    ///
+    /// 收窄态的拒绝文案（「MCP 白名单 / 静态 MCP」那句）在
+    /// `静态模式只放行清单内的mcp工具` 里断言。
     #[test]
-    fn 默认不放行任何mcp工具但插件不受约束() {
-        let policy = ToolPolicy::default_minimal();
-        assert!(
-            !policy.is_allowed("mcp__github__list_issues"),
-            "默认必须不放行 MCP 工具"
-        );
+    fn 默认不裁剪mcp且插件不受约束() {
+        let policy = ToolPolicy::default_open();
+        for name in ["mcp__github__list_issues", "mcp__browser__navigate"] {
+            assert!(policy.is_allowed(name), "默认必须放行 {name}");
+            assert!(policy.deny_reason(name).is_none());
+        }
         assert!(policy.is_allowed("ex__myplugin__do_thing"));
-        assert!(policy.is_restrictive(), "MCP 静态轴必须计入裁剪判定");
-        // 拒绝理由要可读、点名是白名单、并给出下一步（否则模型会以为 server 坏了）
-        let reason = policy.deny_reason("mcp__github__list_issues").unwrap();
-        assert!(reason.contains("MCP"), "要说明是 MCP 工具: {reason}");
-        assert!(reason.contains("白名单"), "要说明是白名单拦的: {reason}");
-        assert!(
-            reason.contains("静态 MCP"),
-            "要给出可执行的下一步: {reason}"
-        );
+        assert!(!policy.is_restrictive(), "两条轴都不裁剪");
     }
 
-    /// `static: false` = 全部已连接 MCP 工具可用；此时 `mcp.tools` 里的清单**忽略但保留**。
+    /// 不裁剪态的 MCP：清单**忽略但保留**（切回收窄时勾选不丢），且 `static` 必须显式落盘。
+    ///
+    /// 为什么必须显式写 `false`（实测踩过）：读取端对「`static` 缺字段」的推断是
+    /// **有清单即收窄**（服务手写配置），于是「收了清单但关着收窄」的文件存盘再读回后会
+    /// 自己变成收窄态——那正是本用例第一版实现过的 bug。
     #[test]
-    fn 静态关闭时全部mcp放行() {
+    fn 不裁剪时全部mcp放行且清单仍保留() {
         let dir = temp_dir("mcp-off");
         let sel = McpSelection::new(false, vec!["mcp__github__list_issues".into()]);
         save(dir.to_str().unwrap(), &["read_file".into()], &sel).unwrap();
@@ -865,13 +909,12 @@ mod tests {
             assert!(policy.is_allowed(name), "{name} 应放行");
             assert!(policy.deny_reason(name).is_none());
         }
-        // 清单照样留在文件里（切回静态时勾选不丢）
+        // 清单照样留在文件里（切回收窄时勾选不丢），且 `static` 必须显式写出来
         assert_eq!(policy.mcp().enabled(), vec!["mcp__github__list_issues"]);
-        // 文件里必须显式写出 `static: false`——缺字段读回来就是「静态」，那等于没落盘
         let raw = std::fs::read_to_string(config_path(dir.to_str().unwrap())).unwrap();
         assert!(
             raw.contains("\"static\": false"),
-            "必须显式落盘 static=false: {raw}"
+            "static 必须显式落盘（否则读回时会被「有清单即收窄」的推断翻成收窄态）: {raw}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -979,10 +1022,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 老配置文件（只有 `tools` 字段）读回来 = MCP 走默认（静态空清单）。
-    /// 这是**行为变更的显式记录**：新增字段之前的项目也会失去 MCP 工具。
+    /// 老配置文件（只有 `tools` 字段）读回来：内置轴按 `tools` 收窄（语义不变），
+    /// MCP 段未声明 → **不裁剪**。
+    ///
+    /// 这是**行为变更的显式记录**：MCP 默认从「静态空清单（全禁）」翻成「不裁剪（全开）」，
+    /// 所以早于本次改动写下的配置会多出一批 MCP 能力；要恢复旧口径就写
+    /// `"mcp": { "static": true }`。
     #[test]
-    fn 老配置只有tools字段时mcp走默认() {
+    fn 老配置只有tools字段时mcp不裁剪() {
         let dir = temp_dir("mcp-legacy");
         std::fs::create_dir_all(dir.join(".coder")).unwrap();
         std::fs::write(
@@ -992,17 +1039,37 @@ mod tests {
         .unwrap();
         let policy = resolve(dir.to_str().unwrap());
         assert_eq!(policy.enabled(), vec!["read_file", "run_command"]);
-        assert!(policy.mcp().is_static(), "缺 mcp 段 → 默认静态");
+        assert!(!policy.mcp().is_static(), "缺 mcp 段 → 不裁剪");
         assert!(policy.mcp().enabled().is_empty());
-        assert!(!policy.is_allowed("mcp__github__x"));
+        assert!(policy.is_allowed("mcp__github__x"));
+        // 内置轴确实收窄了（这条是本次未改动的旧语义）
+        assert!(!policy.is_allowed("list_dir"));
+        assert!(policy.is_restrictive(), "内置轴收窄即算收窄");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 落盘格式对外契约：`mcp.static` 与 `mcp.tools` 的字段名、以及「默认不写 static」。
+    /// 落盘格式对外契约：`static` **两个方向都显式写出**（`false` 与 `true`），
+    /// 因为缺字段的含义是「未声明」（读取端会按「有清单即收窄」推断）。
     #[test]
-    fn 落盘格式含mcp段且默认不写static() {
+    fn 落盘格式显式写出static两个方向() {
         let dir = temp_dir("mcp-format");
-        // 默认（静态）→ 只写 tools，不写 static（写了是噪音，缺字段读回来也是静态）
+        save(
+            dir.to_str().unwrap(),
+            &["read_file".into()],
+            &McpSelection::new(false, vec!["mcp__a__b".into()]),
+        )
+        .unwrap();
+        let raw = std::fs::read_to_string(config_path(dir.to_str().unwrap())).unwrap();
+        assert!(raw.contains("\"mcp\""), "要有 mcp 段: {raw}");
+        assert!(raw.contains("mcp__a__b"), "要写出 MCP 清单: {raw}");
+        assert!(
+            raw.contains("\"static\": false"),
+            "不收窄也要显式写出 static=false（否则读回时会被推断成收窄）: {raw}"
+        );
+        let back = resolve(dir.to_str().unwrap());
+        assert!(!back.mcp().is_static() && back.is_allowed("mcp__a__b"));
+
+        // 收窄方向
         save(
             dir.to_str().unwrap(),
             &["read_file".into()],
@@ -1010,14 +1077,13 @@ mod tests {
         )
         .unwrap();
         let raw = std::fs::read_to_string(config_path(dir.to_str().unwrap())).unwrap();
-        assert!(raw.contains("\"mcp\""), "要有 mcp 段: {raw}");
-        assert!(raw.contains("mcp__a__b"), "要写出 MCP 清单: {raw}");
         assert!(
-            !raw.contains("\"static\""),
-            "静态是默认值，不该写进文件（否则每个项目都多一行噪音）: {raw}"
+            raw.contains("\"static\": true"),
+            "收窄必须显式落盘 static=true: {raw}"
         );
         let back = resolve(dir.to_str().unwrap());
         assert!(back.mcp().is_static() && back.is_allowed("mcp__a__b"));
+        assert!(!back.is_allowed("mcp__other__x"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1117,9 +1183,10 @@ mod tests {
             "tools 数组必须生效"
         );
         assert!(policy.is_allowed("run_command"), "写进白名单的工具必须可用");
-        // ② MCP 段写错 → 只有该段回落默认（静态 + 空清单），并报出问题
-        assert!(policy.mcp().is_static());
+        // ② MCP 段写错 → 只有该段回落默认（不裁剪），并报出问题
+        assert!(!policy.mcp().is_static());
         assert!(policy.mcp().enabled().is_empty());
+        assert!(policy.is_allowed("mcp__github__x"));
         let problems = policy.problems();
         assert!(
             problems.iter().any(|p| p.field == "mcp"),
@@ -1140,16 +1207,18 @@ mod tests {
     }
 
     /// 整份文件不是 JSON 时，同样要报出问题（而不是静默按默认处理）。
+    ///
+    /// 收窄声明读不出来 → 就是未收窄（与删掉文件同义），而不是把能力清空。
     #[test]
     fn 非法json也记下问题() {
         let dir = temp_dir("invalid-json-problem");
         std::fs::create_dir_all(dir.join(".coder")).unwrap();
         std::fs::write(dir.join(".coder").join(CONFIG_FILE), "{ not json").unwrap();
         let policy = resolve(dir.to_str().unwrap());
-        assert_eq!(
-            policy.enabled(),
-            vec!["list_dir", "read_file", "write_file"]
-        );
+        let mut want = gated_names();
+        want.sort();
+        assert_eq!(policy.enabled(), want, "读不出收窄声明 = 未收窄");
+        assert!(!policy.is_restrictive());
         assert!(
             !policy.problems().is_empty(),
             "解析失败必须留下问题记录，否则用户只会看到「没生效」"
@@ -1221,32 +1290,42 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// 文件存在但没写 `tools` 字段 = 该轴**未收窄**（不记问题：这是合法的部分配置，
+    /// 例如只想收窄 MCP 轴），且来源仍必须是 project。
     #[test]
-    fn 文件里缺tools字段按最小默认但记为项目来源() {
+    fn 缺tools字段等于未收窄() {
         let dir = temp_dir("missingkey");
         std::fs::create_dir_all(dir.join(".coder")).unwrap();
         std::fs::write(dir.join(".coder").join(CONFIG_FILE), r#"{"other":1}"#).unwrap();
         let policy = resolve(dir.to_str().unwrap());
-        assert_eq!(
-            policy.enabled(),
-            vec!["list_dir", "read_file", "write_file"]
+        let mut want = gated_names();
+        want.sort();
+        assert_eq!(policy.enabled(), want, "缺 tools 字段 = 该轴未收窄");
+        assert!(!policy.is_restrictive());
+        assert!(policy.config_path().is_some(), "文件存在就必须报项目来源");
+        // 未知键要报出来（写错键名是常见形态），但不影响任何一条轴生效
+        assert!(
+            policy.problems().iter().any(|p| p.field == "other"),
+            "未知键必须上报: {:?}",
+            policy.problems()
         );
-        assert!(policy.config_path().is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 损坏配置必须**收紧**而不是放开：回落到全开等于「配置坏掉就能跑命令」。
+    /// 配置损坏时**不再清空能力**：本文件的职责只是可选收窄，读不出来就是没收窄，
+    /// 并记下问题（界面与日志都能看到）。
+    ///
+    /// 旧行为（回落到三个工具）会让用户撞上一个与「删掉文件」截然不同的状态，
+    /// 而他只是写坏了一个字段。
     #[test]
-    fn 损坏的json回落到最小默认而不是全开() {
+    fn 损坏的json不裁剪但记下问题() {
         let dir = temp_dir("broken");
         std::fs::create_dir_all(dir.join(".coder")).unwrap();
         std::fs::write(dir.join(".coder").join(CONFIG_FILE), "{ not json").unwrap();
         let policy = resolve(dir.to_str().unwrap());
-        assert_eq!(
-            policy.enabled(),
-            vec!["list_dir", "read_file", "write_file"]
-        );
-        assert!(!policy.is_allowed("run_command"));
+        assert!(!policy.is_restrictive());
+        assert!(policy.is_allowed("run_command"));
+        assert!(!policy.problems().is_empty(), "不能静默");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1328,15 +1407,20 @@ mod tests {
 
     #[test]
     fn 裁剪状态决定提示词与拒绝文案() {
-        let minimal = ToolPolicy::default_minimal();
+        let minimal = ToolPolicy::restricted_to(&["read_file"]);
         assert!(minimal.is_restrictive());
         let n = minimal.notice().unwrap();
         assert!(n.contains(".coder/tools.json"));
         assert!(n.contains("read_file"));
         assert!(n.contains("MCP"));
-        let all = ToolPolicy::unrestricted();
+        let all = ToolPolicy::default_open();
         assert!(!all.is_restrictive());
         assert!(all.notice().is_none(), "全量启用时不得描述一个不存在的限制");
+        assert_eq!(
+            all.enabled(),
+            all_builtin().into_iter().collect::<Vec<_>>(),
+            "不裁剪时 enabled() 必须列出全部受管辖工具（面板按它渲染勾选态）"
+        );
 
         let deny = minimal.deny_reason("run_command").unwrap();
         assert!(deny.contains("run_command"));
@@ -1347,7 +1431,7 @@ mod tests {
             assert!(!deny.contains(bad), "拒绝文案含拼接残留 {bad:?}: {deny}");
         }
         let empty = ToolPolicy {
-            enabled: BTreeSet::new(),
+            builtin: Some(BTreeSet::new()),
             mcp: McpState::default_selection(),
             source: Source::Default,
             problems: Vec::new(),
@@ -1365,11 +1449,11 @@ mod tests {
         }
     }
 
-    /// 反向护栏：`unrestricted()` 必须真的放开每一个受管辖工具，否则「全开」是个假状态，
+    /// 反向护栏：`default_open()` 必须真的放开每一个受管辖工具，否则「全开」是个假状态，
     /// `is_restrictive` 会永远为真、提示词会永远占上下文。
     #[test]
     fn 受管辖工具在全部启用时全放行() {
-        let all = ToolPolicy::unrestricted();
+        let all = ToolPolicy::default_open();
         for name in gated_names() {
             assert!(all.is_allowed(&name), "{name} 应被放行");
             assert!(all.deny_reason(&name).is_none());
@@ -1399,65 +1483,79 @@ mod tests {
             assert!(!group_of(&name).is_empty(), "{name} 没有分组");
         }
         assert_eq!(group_of("read_file"), "文件");
+        assert_eq!(group_of("search_code"), "文件");
         assert_eq!(group_of("run_command"), "命令");
         assert_eq!(group_of("use_skill"), "扩展能力");
     }
 
-    /// 本仓库自己的 `.coder/tools.json` 必须全开。
+    /// 本仓库自己的配置**不得收窄任何受管辖工具**。
     ///
-    /// 默认只放行三个工具，而自迭代任务要跑 `cargo test` / `build.ps1` / `edit_file`。
-    /// 将来新增一个内置工具却忘了登记到这里，本项目会在下一次自迭代时**静默用不上它**，
-    /// 症状是「AI 说它不能执行命令」——那种问题最难从测试里回溯，所以在这里钉死。
+    /// 自迭代任务要跑 `cargo test` / `build.ps1`，要用 `edit_file` / `search_code`，
+    /// 还要用 browser / ida-pro / web 等 MCP 工具。将来新增一个内置工具时，若本仓配置是
+    /// 「显式清单」且没同步补上它，本项目会在下一次自迭代时**静默用不上它**，
+    /// 症状是「AI 说它没有这个工具」——那种问题最难从测试里回溯，所以在这里钉死。
+    ///
+    /// 默认值已是「不裁剪」，所以删掉这份文件同样能通过；仓库仍保留它作为**显式声明**：
+    /// 将来若默认值再次收紧，这里先是红的，而不是下一次自迭代静默失效。
     #[test]
-    fn 本仓配置启用全部受管辖工具() {
+    fn 本仓配置不裁剪任何受管辖工具() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest
             .parent()
             .and_then(|p| p.parent())
             .expect("crates/app 的上两级是仓库根");
-        let file = repo_root.join(".coder").join(CONFIG_FILE);
-        assert!(file.exists(), "本仓库必须有工具配置：{}", file.display());
         let policy = resolve(repo_root.to_str().unwrap());
         assert!(
             !policy.is_restrictive(),
-            "本仓配置必须全开，缺: {:?}",
+            "本仓必须全开，缺: {:?}",
             gated_names()
                 .into_iter()
                 .filter(|n| !policy.is_allowed(n))
                 .collect::<Vec<_>>()
         );
-        assert!(matches!(policy.source(), Source::Project(_)));
-        // MCP 轴也必须全开：本仓的自迭代任务要用 browser / ida-pro / web 等 MCP 工具，
-        // 而 MCP 的默认是「静态 + 空清单」。少这一条，下一次自迭代会在**工具门禁**处
-        // 静默失败（症状是「AI 说它没有这个工具」），而不是在编译或测试里红。
+        // MCP 轴也不得收窄：自迭代要用 browser / ida-pro / web 等 MCP 工具。
         assert!(
             !policy.mcp().is_static(),
-            "本仓配置必须显式 `mcp.static: false`（否则自迭代任务用不了任何 MCP 工具）"
+            "本仓配置不得启用静态 MCP 白名单（否则自迭代任务用不了任何 MCP 工具）"
         );
-        assert!(!policy.is_restrictive(), "本仓配置两条轴都必须全开");
+        let file = repo_root.join(".coder").join(CONFIG_FILE);
+        if file.exists() {
+            // 文件在就必须列全：它的形状是白名单，少一个名字就是少一项能力。
+            let mut want = gated_names();
+            want.sort();
+            want.dedup();
+            assert_eq!(
+                policy.enabled(),
+                want,
+                "本仓 {} 必须列全所有受管辖工具（含新加的工具）",
+                file.display()
+            );
+        }
     }
 
-    /// 工作区**被删**时 `resolve` 仍必须收敛到最小默认，而不是报错或放开：
+    /// 工作区**被删**时 `resolve` 仍必须可用（不 panic、不报错、不凭空收窄）：
     /// 只读判定（`run_mode::RunMode::effective`）与提示词构造都会在目录已消失的会话上
-    /// 调用它，这两条路径都不能因为「目录不在」而 panic 或放行全部工具。
+    /// 调用它。
+    ///
+    /// 收敛结果就是「不裁剪」——本文件的职责只是可选收窄，目录没了自然读不到收窄声明；
+    /// 而那个会话已被只读模式接管（写类工具不下发也不执行），不靠这份清单兜底。
     #[test]
-    fn 目录不存在时仍收敛到最小默认() {
+    fn 目录不存在时不panic也不凭空收窄() {
         let dir = temp_dir("gone-workspace");
         let gone = dir.join("deleted");
         std::fs::create_dir_all(&gone).unwrap();
-        assert_eq!(
-            resolve(gone.to_str().unwrap()).enabled(),
-            vec!["list_dir", "read_file", "write_file"]
+        assert!(
+            !resolve(gone.to_str().unwrap()).is_restrictive(),
+            "目录在且无文件时不该收窄"
         );
         std::fs::remove_dir_all(&gone).unwrap();
         let policy = resolve(gone.to_str().unwrap());
-        assert_eq!(
-            policy.enabled(),
-            vec!["list_dir", "read_file", "write_file"],
-            "目录消失后不得放开任何工具"
-        );
-        assert!(!policy.is_allowed("run_command"));
+        assert!(!policy.is_restrictive(), "目录消失后不得凭空收窄");
         assert_eq!(policy.source(), &Source::Default);
+        assert!(
+            !gone.join(".coder").exists(),
+            "只读解析不得凭空造出 .coder/ 骨构"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

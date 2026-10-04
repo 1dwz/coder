@@ -1979,12 +1979,13 @@ async fn 模型写文件时先镜像再落盘() {
 
 /// 给会话工作区写一份「全部内置工具都启用」的 `.coder/tools.json`。
 ///
-/// 为什么需要它：项目级白名单**默认只放行三个工具**（read_file / write_file / list_dir），
-/// 于是凡是验证**别的能力**（运行模式、技能、子代理、MCP……）的端到端用例都会在工具门禁处
-/// 断掉——那是开关在起作用，不是被测功能失败。这类用例应先显式放开，把被测路径与门禁解耦。
+/// 默认值已经是「不裁剪」，这份文件因此是**冗余的显式声明**，但用例仍需它：
+/// 凡是验证**别的能力**（运行模式、技能、子代理、MCP……）的端到端用例都应先把开关写成
+/// 明确的全开态，这样将来若默认值再变，被测路径不会在工具门禁处静默断掉
+/// ——那是开关在起作用，不是被测功能失败。
 fn enable_all_tools(dir: &std::path::Path) {
-    // MCP 轴也要放开：内置白名单与 MCP 白名单是**两条独立的轴**，只放开内置的话，
-    // 该助手名不副实（`mcp__*` 仍会被默认的静态空清单挡掉）。
+    // MCP 轴也要放开：内置轴与 MCP 轴是**两条独立的轴**，只放开内置的话，
+    // 该助手名不副实（`mcp__*` 仍会被静态空清单挡掉）。
     crate::tool_policy::save(
         &dir.to_string_lossy(),
         &crate::tool_policy::gated_names(),
@@ -1992,16 +1993,88 @@ fn enable_all_tools(dir: &std::path::Path) {
     )
     .expect("写入测试用的 tools.json 失败");
 }
-
-/// 端到端护栏：默认（无 `.coder/tools.json`）只下发三个内置工具，且模型幻觉出的
-/// 未启用工具名**既不在下发集合里，执行时也被拒绝、绝不落地执行**。
+/// 端到端护栏：默认（无 `.coder/tools.json`）**不限制**——全部内置工具都下发，且真的能执行。
 ///
-/// 单元测试（`tool_catalog::白名单只放行清单内的内置工具`）证不了第二件事：执行分发
+/// 与下一条（收窄后必须拦住）成对：只测「不限制」会漏掉执行期闸门；只测「收窄」会漏掉
+/// 「默认态其实是能用的」。两条一起才钉住「默认全开、显式收窄」这条语义。
+#[tokio::test]
+async fn 默认不限制时全部内置工具都下发且可执行() {
+    let (state, dir) = test_state("policy-open-e2e");
+    let stub = stub_llm(vec![
+        sse_tool_call(
+            "run_command",
+            serde_json::json!({"command": "echo POLICY_DEFAULT_OPEN"}),
+        ),
+        sse_finish_task(None, "命令已执行"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run_mode(&state, &dir, "列一下目录", None);
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    // ① 下发集合：全部内置工具都在（含新加的 search_code）
+    let names = tool_names_of(&stub.requests()[0]);
+    for must in [
+        "read_file",
+        "write_file",
+        "list_dir",
+        "edit_file",
+        "search_code",
+        "run_command",
+        "run_background",
+        "wait_task",
+        "get_task_output",
+        "kill_task",
+        "mcp_reconnect",
+    ] {
+        assert!(
+            names.iter().any(|n| n == must),
+            "默认（未收窄）必须下发 {must}: {names:?}"
+        );
+    }
+    // ② 未收窄时不产生「工具白名单」说明（描述一个不存在的限制只会让模型分神）
+    assert!(
+        !stub.contents_of(0, "user").contains("工具白名单"),
+        "未收窄时不得描述任何限制"
+    );
+    // ③ 真的执行了（而不是被拒后模型编了个结果）
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let ran = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
+        .expect("run_command 应有 tool 结果");
+    assert!(
+        ran.tool_result
+            .clone()
+            .unwrap_or_default()
+            .contains("POLICY_DEFAULT_OPEN"),
+        "默认态必须真的能执行命令: {:?}",
+        ran.tool_result
+    );
+    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 端到端护栏：显式收窄后，未列入的内置工具**既不下发，执行时也被拒绝、绝不落地执行**。
+///
+/// 单元测试（`tool_catalog::收窄后只放行清单内的内置工具`）证不了第二件事：执行分发
 /// 只看工具名能否被分支匹配，压根不查询本轮下发了什么。少了执行期那道闸门，
 /// 模型一句 `run_command` 照样能在本机执行命令。
 #[tokio::test]
-async fn 默认白名单只下发三工具并拒绝未启用调用() {
+async fn 收窄后未列入的工具既不下发也不能执行() {
     let (state, dir) = test_state("policy-default-e2e");
+    // 内置轴只留读类工具；MCP 轴收窄为静态空清单（= 一条 MCP 工具都不放）
+    crate::tool_policy::save(
+        &dir.to_string_lossy(),
+        &["read_file".to_string(), "list_dir".to_string()],
+        &crate::tool_policy::McpSelection::new(true, Vec::new()),
+    )
+    .unwrap();
     let stub = stub_llm(vec![
         sse_tool_call(
             "run_command",
@@ -2017,22 +2090,18 @@ async fn 默认白名单只下发三工具并拒绝未启用调用() {
         .await
         .unwrap();
 
-    // ① 下发集合：清单内的三个 + 恒开的协议工具，其余内置工具一律不可见
+    // ① 下发集合：清单内的两个 + 恒开的协议工具，其余内置工具一律不可见
     let names = tool_names_of(&stub.requests()[0]);
-    for must in [
-        "read_file",
-        "write_file",
-        "list_dir",
-        "finish_task",
-        "update_plan",
-    ] {
+    for must in ["read_file", "list_dir", "finish_task", "update_plan"] {
         assert!(
             names.iter().any(|n| n == must),
-            "默认必须保留 {must}: {names:?}"
+            "收窄后必须保留 {must}: {names:?}"
         );
     }
     for banned in [
+        "write_file",
         "edit_file",
+        "search_code",
         "run_command",
         "run_background",
         "wait_task",
@@ -2042,13 +2111,13 @@ async fn 默认白名单只下发三工具并拒绝未启用调用() {
     ] {
         assert!(
             !names.iter().any(|n| n == banned),
-            "默认白名单不得下发 {banned}（模型视野里没有它才不会去试）: {names:?}"
+            "清单外的 {banned} 不得下发（模型视野里没有它才不会去试）: {names:?}"
         );
     }
-    // ② 上下文如实声明白名单边界（与下发同判据），否则模型不知道缺了什么
+    // ② 上下文如实声明开关边界（与下发同判据），否则模型不知道缺了什么
     assert!(
         stub.contents_of(0, "user").contains("工具白名单"),
-        "裁剪过的工作区必须在上下文里声明工具边界"
+        "收窄过的工作区必须在上下文里声明工具边界"
     );
     // ③ 被拒的调用**没有真的执行**
     assert!(
@@ -2076,7 +2145,7 @@ async fn 默认白名单只下发三工具并拒绝未启用调用() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 端到端护栏：改项目配置**不需要重启**，下一轮任务就按新白名单下发并真的能执行。
+/// 端到端护栏：改项目配置**不需要重启**，下一轮任务就按新清单下发并真的能执行。
 ///
 /// 反向也证：清单外的 `edit_file` 同样不下发。这条是「开关是否接进了主链路」的唯一证据，
 /// 单元测试只能证到过滤函数本身。
@@ -2139,8 +2208,8 @@ async fn 项目配置生效后未列入的工具仍不可用() {
 #[tokio::test]
 async fn 默认模式仍然下发写类工具() {
     let (state, dir) = test_state("plan-mode-default");
-    // 本用例证的是**运行模式**门禁，与项目工具白名单无关；先按全开解耦
-    // （默认白名单只放行三个工具，不下这些工具是开关的效果，不是只读门禁泄漏）。
+    // 本用例证的是**运行模式**门禁，与项目工具开关无关；先按全开解耦
+    // （不下写类工具的可能性来自开关，不是只读门禁泄漏）。
     enable_all_tools(&dir);
     let stub = stub_llm(vec![sse_finish_task(None, "完成")]).await;
     point_at_stub(&state, &stub);
@@ -2934,8 +3003,8 @@ async fn mcp白名单在执行期拦住未启用的调用() {
 /// 「子代理协作」段只在 `spawn_subagent` **真的会下发**时才注入。
 ///
 /// 三种「不能派发」的情形里，前两种与 `has_runner()` 无关、结果完全确定：
-/// ① 子代理会话（`allow_subagents=false`，限深 1）；② 本工作区白名单没放行
-/// `spawn_subagent`（默认只放行三个工具 —— 这是**本次修复**针对的那一种）。
+/// ① 子代理会话（`allow_subagents=false`，限深 1）；② 本工作区开关收窄了、清单里没有
+/// `spawn_subagent`（这是**本次修复**针对的那一种）。
 /// 第三种（runner 未注册）由 `子代理协作段不越过 has_runner 判据` 覆盖。
 #[tokio::test]
 async fn 子代理协作段仅在工具真的会下发时注入() {
@@ -2943,28 +3012,29 @@ async fn 子代理协作段仅在工具真的会下发时注入() {
     let cwd = dir.to_string_lossy().to_string();
     let mode = crate::run_mode::RunMode::Default;
 
-    // ① 白名单**未**放行 spawn_subagent（默认三工具）→ 不得注入
+    // ① 收窄清单里**没有** spawn_subagent → 不得注入
     crate::tool_policy::save(
         &cwd,
-        &crate::tool_policy::DEFAULT_ENABLED
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<_>>(),
+        &[
+            "read_file".to_string(),
+            "write_file".to_string(),
+            "list_dir".to_string(),
+        ],
         &crate::tool_policy::McpSelection::new(false, Vec::new()),
     )
     .unwrap();
     let (_, ctx_off) = build_system_prompt(&cwd, &state, true, mode).await;
     assert!(
         !ctx_off.contains("## 子代理协作"),
-        "白名单未放行 spawn_subagent 时不得注入该段（提示词与工具清单必须一致）: {ctx_off}"
+        "清单未放行 spawn_subagent 时不得注入该段（提示词与工具清单必须一致）: {ctx_off}"
     );
     // 但「工具白名单」段要在场：模型得知道这是本工作区关掉的，而不是宿主没有这个能力
     assert!(
         ctx_off.contains("## 工具白名单"),
-        "要有工具白名单段说明边界: {ctx_off}"
+        "要有工具开关段说明边界: {ctx_off}"
     );
 
-    // ② 白名单放行 → 是否注入**只**取决于 runner 是否注册（不依赖白名单了）
+    // ② 清单放行（含 spawn_subagent）→ 是否注入**只**取决于 runner 是否注册
     crate::tool_policy::save(
         &cwd,
         &crate::tool_policy::gated_names(),
@@ -2997,16 +3067,16 @@ async fn 子代理协作段仅在工具真的会下发时注入() {
 fn 子代理协作段不越过has_runner判据() {
     use crate::tool_policy::ToolPolicy;
 
-    // 白名单未放行（默认三工具）→ 无论 allow_subagents 为何，都不可派发
-    let minimal = ToolPolicy::default_minimal();
-    assert!(!subagents_dispatchable(false, &minimal));
+    // 收窄清单未放行（只有 read_file）→ 无论 allow_subagents 为何，都不可派发
+    let restricted = ToolPolicy::restricted_to(&["read_file"]);
+    assert!(!subagents_dispatchable(false, &restricted));
     assert!(
-        !subagents_dispatchable(true, &minimal),
-        "白名单挡住的必须判为不可派发"
+        !subagents_dispatchable(true, &restricted),
+        "清单挡住的必须判为不可派发"
     );
 
-    // 白名单放行 → 只剩 allow_subagents 与 has_runner 两个条件
-    let all = ToolPolicy::unrestricted();
+    // 未收窄 → 只剩 allow_subagents 与 has_runner 两个条件
+    let all = ToolPolicy::default_open();
     assert!(!subagents_dispatchable(false, &all), "子代理限深 1");
     assert_eq!(
         subagents_dispatchable(true, &all),
@@ -3022,12 +3092,12 @@ fn 子代理协作段不越过has_runner判据() {
         true,
         crate::subagent::has_runner(),
     );
-    crate::tool_catalog::apply_tool_policy(&mut defs, &minimal);
+    crate::tool_catalog::apply_tool_policy(&mut defs, &restricted);
     assert!(
         !defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME),
-        "白名单未放行时下发集合里不得有 spawn_subagent"
+        "清单未放行时下发集合里不得有 spawn_subagent"
     );
-    assert!(!subagents_dispatchable(true, &minimal));
+    assert!(!subagents_dispatchable(true, &restricted));
 
     let mut defs = Vec::new();
     crate::tool_catalog::append_conditional_defs(
