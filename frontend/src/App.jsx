@@ -38,6 +38,11 @@ import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
 import { messagesPaneKey, shouldClearSessionError } from './sessionScope.js'
 import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
+import { PurposeSection, DanglingSection, ModelLibraryList } from './settingsCardsModel.jsx'
+import {
+  THINKING_ON,
+  purposeRows, bindingsPayload, bindingsChanged, thinkingPayload,
+} from './settingsModel.js'
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
@@ -193,7 +198,10 @@ export default function App() {
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
   // 网页内置文件夹选择器
   const [dirPicker, setDirPicker] = useState(null)        // { path, dirs, files, parent, is_root, base, drives, bookmarks, loading, error }
-  const [expandedModels, setExpandedModels] = useState({})  // 设置页：各模型卡展开状态（默认仅当前模型展开）
+  const [expandedModels, setExpandedModels] = useState({})  // 设置页：各模型卡展开状态（默认全部折叠）
+  // 模型用途绑定的**草稿**（与 `settings` 里的 llm_models 分开，因为后端下发的是「已保存值 +
+  // 解析视图」，而用户改完未保存时界面必须显示「保存后会怎样」，不能照抄已保存值）。
+  const [subDraft, setSubDraft] = useState({ llm_active: '', subagentDefault: '', subagentTypes: {} })
   // null = 没读到（未打开会话 / 请求失败），[] = 读成功但该工作区确实没有。
   // 必须区分：把失败渲染成空列表等于告诉用户「你没有规则文件」——
   // 之前 /api/rules 恒 400 时正是这样把缺陷藏了好一阵（见 routes/files.rs::RulesQuery）。
@@ -1000,7 +1008,9 @@ export default function App() {
     refreshSkills()
     refreshMcp()
     refreshPlugins()
-    getSettings().then(setSettings).catch(() => {})
+    getSettings(currentCwdRef.current || '')
+      .then((s) => { setSettings(s); syncSubDraft(s) })
+      .catch(() => {})
   }
 
   /// 首屏/恢复时根据会话列表决定当前会话。
@@ -2437,7 +2447,13 @@ export default function App() {
   }
 
   async function openSettings() {
-    try { setSettings(await getSettings()) } catch { /* 保留已有值 */ }
+    // 带上当前工作区：后端才能列出该工作区的**自定义**子代理类型供绑定模型
+    //（自定义类型定义在 `<工作区>/.coder/agents/*.md`，不带 cwd 就看不到它们）。
+    try {
+      const s = await getSettings(currentCwdRef.current || '')
+      setSettings(s)
+      syncSubDraft(s)
+    } catch { /* 保留已有值 */ }
     setExpandedModels({}) // 重置模型卡展开状态（回落到默认折叠）
     setShowSettings(true)
   }
@@ -2460,11 +2476,40 @@ export default function App() {
     }
   }
 
+  /// 后端设置的**已保存值** → 用途草稿。
+  ///
+  /// 每次拉到设置后都调一次：草稿是「用户正在编辑但还没保存」的意图，
+  /// 而重拉意味着服务端状态才是基线（如轮换口令、在别处改了配置）。
+  /// 只在**拉取时**重置，不放 `useEffect` 跟着 `settings` 变——那会让用户的下拉选择被自己的编辑冲掉。
+  function syncSubDraft(s) {
+    setSubDraft({
+      llm_active: String(s?.llm_active || ''),
+      subagentDefault: String(s?.subagent_models?.default || ''),
+      subagentTypes: { ...(s?.subagent_models?.types || {}) },
+    })
+  }
+
   async function saveSettings() {
     try {
-      // lan_token 是服务端凭据，只读展示用，不回传（PUT 里没有这个字段）
-      const { lan_token, ...patch } = settings
-      await putSettings(patch)
+      // lan_token 是服务端凭据，只读展示用，不回传（PUT 里没有这个字段）。
+      // `model_purposes` / `model_references` / `thinking` 是后端下发的**只读派生视图**，
+      // 回传会让 PUT 多出一批无意义字段（且它们的语义是“算出来的”，不是“存起来的”）。
+      const { lan_token, model_purposes, model_references, thinking, ...rest } = settings
+      // 用途绑定改名了两个字段（`llm_active` 沿用、子代理模型是新字段），一并写回。
+      const bindings = bindingsPayload(subDraft)
+      // 思考两字段也从模型卡草稿写回（缺字段会让后端按默认处理 = 静默重置用户的配置）。
+      // 注意这里用 `Object.assign` 而不是对象展开：静态检查把 `...thinkingPayload(m)` 里的
+      // 展开号当成成员访问，会误报「导入了没用」——用显式变量还顺带可读性好一点。
+      const modelsWithThinking = (rest.llm_models || []).map((m) =>
+        Object.assign({}, m, thinkingPayload(m)),
+      )
+      await putSettings({
+        ...rest,
+        ...bindings,
+        // `llm_active` 必须跟用途草稿走（用户可能只在用途区改了下拉，模型卡里没动任何东西）。
+        llm_active: bindings.llm_active,
+        llm_models: modelsWithThinking,
+      })
       setShowSettings(false)
     } catch (e) { handleErr(e) }
   }
@@ -2538,7 +2583,7 @@ export default function App() {
     setSettings((s) => ({
       ...s,
       llm_models: [...(s.llm_models || []),
-        { name: '新模型', base_url: '', api_key: '', model: '', context_window: 0, max_tokens: 0, vision: false }],
+        { name: '新模型', base_url: '', api_key: '', model: '', context_window: 0, max_tokens: 0, vision: false, thinking: THINKING_ON, thinking_effort: '' }],
     }))
   }
   function removeModel(i) {
@@ -2547,8 +2592,46 @@ export default function App() {
       const active = models.some((m) => m.name === s.llm_active) ? s.llm_active : (models[0]?.name || '')
       return { ...s, llm_models: models, llm_active: active }
     })
+    // 删了模型后，子代理草稿里可能留下指向它的绑定：不回滚（用户可能只是改名/重建），
+    // 但工具区与用途区会把它归入「失效引用」并给出逐条清除按钮——不静默抹掉用户输入，
+    // 也不让它无声留在那里。
   }
-  function setActiveModel(name) { setSettings((s) => ({ ...s, llm_active: name })) }
+  function setActiveModel(name) { setSubDraft((d) => ({ ...d, llm_active: name })) }
+
+  /// 用途绑定：从下拉选一个模型写进草稿。
+  ///
+  /// `row` 是 `settingsModel::purposeRows` 造出的展示行，因此只需要认 `key`：
+  /// - `chat` → 默认模型（`llm_active`，仍存在既有字段里，存储不变）
+  /// - `subagent` → 子代理默认
+  /// - `type:<名称>` → 该类型的专属绑定
+  const pickPurposeModel = (row, value) => {
+    const v = String(value || '')
+    if (row.key === 'chat') {
+      setSubDraft((d) => ({ ...d, llm_active: v }))
+      return
+    }
+    if (row.key === 'subagent') {
+      setSubDraft((d) => ({ ...d, subagentDefault: v }))
+      return
+    }
+    const t = String(row.key).replace(/^type:/, '')
+    setSubDraft((d) => ({ ...d, subagentTypes: { ...d.subagentTypes, [t]: v } }))
+  }
+
+  /// 清除一条失效绑定（只清那一条，不动其它用途）。
+  const clearPurposeBinding = (bad) => {
+    if (bad.key === 'chat') {
+      setSubDraft((d) => ({ ...d, llm_active: '' }))
+    } else if (bad.key === 'subagent') {
+      setSubDraft((d) => ({ ...d, subagentDefault: '' }))
+    } else {
+      const t = String(bad.key).replace(/^type:/, '')
+      setSubDraft((d) => ({
+        ...d,
+        subagentTypes: { ...d.subagentTypes, [t]: '' },
+      }))
+    }
+  }
 
   // 窄屏判据（手机）：只服务于**换文案**这类 CSS 管不到的地方（输入区占位提示）。
   const narrowScreen = useNarrowScreen()
@@ -3364,79 +3447,55 @@ export default function App() {
               </nav>
 
               <div className="settings-panel">
-            {/* ---- 模型分区：模型卡可折叠（收起显示摘要行） ---- */}
-            {settingsTab === 'model' && <>
-            <div className="settings-panel-head">
-              <span>模型</span>
-              <span className="spacer" />
-              <button className="btn small" onClick={addModel}>＋ 添加模型</button>
-            </div>
-            {(settings.llm_models || []).map((m, i) => {
-              // 默认全部折叠（即使当前模型也不展开）：展开状态由用户点击决定，避免设置页一进来就是一屏表单
-              const open = expandedModels[i] ?? false
-              const enabled = !!m.base_url?.trim()
+            {/* ---- 模型分区：用途绑定 + 模型库 + 思考配置 ----
+                目标不再是「一堆模型卡」，而是先回答「谁在用哪个模型」，再管模型本身。
+                三块共用一个真值：`purposeRows(settings.model_purposes, settings.llm_models, subDraft)`
+                ——用途区与模型卡上的「被 N 处引用」必须同源，否则会出现自相矛盾的一屏。 */}
+            {settingsTab === 'model' && (() => {
+              const rows = purposeRows(settings.model_purposes, settings.llm_models, subDraft)
+              const dirty = bindingsChanged(settings, subDraft)
               return (
-                <div key={i} className={`model-card ${settings.llm_active === m.name ? 'active' : ''}`}>
-                  <div className="model-head" onClick={() => setExpandedModels((s) => ({ ...s, [i]: !open }))}>
-                    <span className={`chev ${open ? 'open' : ''}`}><IcoChevron size={12} /></span>
-                    <span className="mh-name">{m.name || '未命名模型'}</span>
-                    <span className="mh-model" title={m.model || ''}>{m.model || '未配置模型 ID'}</span>
-                    <span className={`mh-dot ${enabled ? 'ok' : ''}`}
-                      title={enabled ? '已启用' : '未启用（Base URL 为空时不参与调用）'} />
-                    {settings.llm_active === m.name && <span className="active-tag">当前</span>}
+                <>
+                  <div className="settings-panel-head">
+                    <span>模型</span>
+                    {dirty && <span className="dirty-tag">未保存</span>}
+                    <span className="spacer" />
                   </div>
-                  {open && (
-                    <div className="model-body">
-                      <div className="mf-group">
-                        <div className="mf-title">连接</div>
-                        <label>Base URL
-                          <input value={m.base_url} placeholder="https://api.example.com/v1（留空该模型不启用）"
-                            onChange={(e) => updateModel(i, { base_url: e.target.value })} />
-                        </label>
-                        <label>API Key
-                          <input type="password" value={m.api_key} placeholder="API Key"
-                            onChange={(e) => updateModel(i, { api_key: e.target.value })} />
-                        </label>
-                      </div>
-                      <div className="mf-group">
-                        <div className="mf-title">模型参数</div>
-                        <label>显示名称
-                          <input className="model-name" value={m.name} placeholder="如：DeepSeek V4"
-                            onChange={(e) => updateModel(i, { name: e.target.value })} />
-                        </label>
-                        <label>模型 ID
-                          <input value={m.model} placeholder="如 gpt-4o / claude-opus-4-6-thinking"
-                            onChange={(e) => updateModel(i, { model: e.target.value })} />
-                        </label>
-                        <div className="model-row">
-                          <label className="num">上下文窗口
-                            <input type="number" min="0" step="1000" value={m.context_window || ''} placeholder="如 128000"
-                              onChange={(e) => updateModel(i, { context_window: Number(e.target.value) || 0 })} />
-                          </label>
-                          <label className="num">最大输出
-                            <input type="number" min="0" step="1000" value={m.max_tokens || ''} placeholder="如 8192（0=默认）"
-                              onChange={(e) => updateModel(i, { max_tokens: Number(e.target.value) || 0 })} />
-                          </label>
-                        </div>
-                        <label className="chk" style={{ marginTop: 6 }} title="该模型是否支持图片输入">
-                          <input type="checkbox" checked={!!m.vision}
-                            onChange={(e) => updateModel(i, { vision: e.target.checked })} /> 支持图片输入
-                        </label>
-                      </div>
-                      <div className="model-row model-foot">
-                        {settings.llm_active === m.name
-                          ? <span className="active-tag">当前使用</span>
-                          : <button className="btn small" onClick={() => setActiveModel(m.name)}>设为当前</button>}
-                        <span className="spacer" />
-                        <button className="btn small danger" onClick={() => removeModel(i)}>删除</button>
-                      </div>
-                    </div>
-                  )}
-                </div>
+
+                  <PurposeSection
+                    purposes={settings.model_purposes}
+                    models={settings.llm_models}
+                    draft={subDraft}
+                    onPick={pickPurposeModel}
+                  />
+
+                  <ModelLibraryList
+                    models={settings.llm_models}
+                    rows={rows}
+                    expanded={expandedModels}
+                    thinking={settings.thinking}
+                    onToggle={(i) => setExpandedModels((s) => ({ ...s, [i]: !(s[i] ?? false) }))}
+                    onChange={updateModel}
+                    onDelete={removeModel}
+                    onSetDefault={setActiveModel}
+                    onAdd={addModel}
+                  />
+
+                  <DanglingSection
+                    rows={rows}
+                    models={settings.llm_models}
+                    onClear={clearPurposeBinding}
+                  />
+
+                  <p className="hint">
+                    上下文窗口用于自动压缩/裁剪历史（0 = 不限制）；最大输出为 0 时使用上游默认；
+                    Base URL 为空的模型不参与调用（但仍可留在列表里备用）。
+                    子代理的模型在**每个子代理进程启动时**解析一次，改完对本任务内已派发的子代理不生效。
+                    所有改动都要点弹窗底部的「保存」才会生效。
+                  </p>
+                </>
               )
-            })}
-            <p className="hint">上下文窗口用于自动压缩/裁剪历史（0 = 不限制）；最大输出为 0 时使用上游默认；Base URL 为空的模型不参与调用。</p>
-            </>}
+            })()}
 
             {/* ---- MCP 分区：server 连接状态 + 重连/断开/启用开关 ---- */}
             {settingsTab === 'mcp' && <>

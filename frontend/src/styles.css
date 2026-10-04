@@ -1118,6 +1118,59 @@ button.pk-foot:hover { color: var(--accent); }
 .mh-dot.ok { background: var(--ok); }
 .model-body { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .model-foot { justify-content: flex-end; }
+
+/* ---------- 设置页：模型用途绑定 / 失效引用 / 思考配置 ----------
+   为什么单独一块样式：模型分区重构后新增了「用途绑定」与「失效引用」两个区块，
+   它们的信息密度与模型卡不同（一行一个用途，右侧要能一眼看到实际生效值）。 */
+.settings-block { margin-bottom: 14px; }
+.settings-block .mf-title { margin-bottom: 6px; }
+.purpose-block { border-bottom: 1px solid var(--border-soft); padding-bottom: 10px; }
+.purpose-row {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px;
+  padding: 8px 10px; margin-bottom: 6px;
+  border: 1px solid var(--border-soft); border-radius: 10px; background: var(--panel-2);
+}
+/* 「跟随上一层」的行弱化一档：它没有自己的绑定，不该在视觉上与已配置的行等价 */
+.purpose-row.follow { background: transparent; border-style: dashed; }
+.purpose-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.purpose-title { font-weight: 600; font-size: 13px; color: var(--text); white-space: nowrap; }
+.purpose-eff {
+  flex: 1; min-width: 0; color: var(--ok); font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.purpose-eff.none { color: var(--warn, #d6a44f); }
+.purpose-src {
+  flex: none; font-size: 11px; color: var(--text-faint);
+  border: 1px solid var(--border-soft); border-radius: 999px; padding: 1px 8px;
+}
+.purpose-select {
+  width: 100%; background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; font: inherit; font-size: 13px; outline: none;
+}
+.purpose-select:focus { border-color: var(--accent); }
+.purpose-hint { color: var(--text-faint); font-size: 11px; }
+.purpose-problem { color: var(--danger, #e5645c); font-size: 11px; }
+.dangling-block {
+  border: 1px solid var(--danger, #e5645c); border-radius: 10px; padding: 8px 10px; background: var(--panel-2);
+}
+.dangling-row { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 3px 0; }
+.dangling-who { color: var(--text-dim); white-space: nowrap; }
+/* 引用徽标 / 思考已关标记：卡片折叠时也要能看出「这个模型被谁用着」 */
+.mh-refs, .mh-flag {
+  flex: none; font-size: 11px; color: var(--text-faint);
+  border: 1px solid var(--border-soft); border-radius: 999px; padding: 1px 8px;
+}
+.mh-flag { color: var(--warn, #d6a44f); }
+.model-card.disabled .mh-name { color: var(--text-dim); }
+/* 思考等级在「已关思考」时必须一眼看出不可用 */
+.mf-group label.dim { opacity: .55; }
+/* 用途绑定有未保存改动时的标记（与模型卡编辑共用同一个「保存」） */
+.dirty-tag {
+  flex: none; font-size: 11px; color: var(--warn, #d6a44f);
+  border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px;
+}
+.thinking-note { margin-top: 4px; }
+.thinking-caveat { margin-top: 2px; color: var(--text-faint); font-size: 11px; }
 /* ---------- Token 面板：输入/输出上下箭头区分 ---------- */
 .tokens-chip .tk.up b { color: var(--accent); }
 .tokens-chip .tk.down b { color: #b48cff; }

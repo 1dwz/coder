@@ -110,7 +110,8 @@ export const getWorkspaceNames = () => api('/api/workspaces/names')
 // 重命名工作区（只改显示名，不动真实路径）；name 为空 = 清除别名回落目录名。返回 { names }
 export const renameWorkspace = (cwd, name) =>
   api('/api/workspaces/rename', { method: 'POST', body: JSON.stringify({ cwd, name: name || '' }) })
-export const getSettings = () => api('/api/settings')
+export const getSettings = (cwd) =>
+  api(`/api/settings${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
 export const putSettings = (s) => api('/api/settings', { method: 'PUT', body: JSON.stringify(s) })
 /**
  * 全部工具清单。
