@@ -81,6 +81,12 @@
 
 ### 2.5 设置界面现状
 
+> **本节是设计前的快照（写于 2026-10-04 重构之前），行号为当时读数，现已全部漂移。**
+> 界面的**当前**形态与分区清单见 `.coder/memory/设置页布局.md`（权威）。
+> 两处差异最容易误导后来者，先在这里点明：① 设置早已不是弹窗，而是**全屏页面**
+> （`position: fixed; inset: 0`）；② 分区已从 7 个增到 **8 个**（新增 `catalog`「工具与能力」，
+> 收的是原先侧栏「🧰 工具」弹窗的内容），且模型分区**已有** `settingsModel.test.mjs` 覆盖。
+
 - 弹窗 `.modal.settings` 双栏（`App.jsx:3302-3777`），7 个 tab 由 `settingsTab`（默认 `'model'`）驱动。
 - 模型分区：`App.jsx:3368-3440`；草稿态 `settings.llm_models` + `settings.llm_active`，
   展开态 `expandedModels`（默认全折叠）；7 个字段控件在 `3389-3435`；
