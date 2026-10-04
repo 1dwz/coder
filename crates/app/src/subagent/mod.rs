@@ -74,10 +74,22 @@ use crate::state::SharedState;
 // Agent runner 解耦
 // ---------------------------------------------------------------------------
 
-/// 子代理执行器签名：入参 (state, 子会话id, task 任务全文)，返回最终文本（None 视为失败）。
+/// 子代理执行器签名：入参 (state, 子会话id, task 任务全文, 运行模式, 模型覆盖)，
+/// 返回最终文本（None 视为失败）。
 /// 由集成者包装 agent 循环（如 `agent::run_chat` + 丢弃型 SSE 通道）后注册。
+///
+/// `model_override` 是子代理的**模型覆盖**（类型专属 / 子代理默认 / 父会话级指定三层之一，
+/// 见 `settings::subagent_model_override`）；`None` = 用默认链条。
+/// 它是执行期参数而非落库状态：子会话是保留的历史会话，把内部决定写成它的会话级模型
+/// 会让用户看到「子会话有自己的模型设置」，也让那份 JSON 随子代理数单调增长。
 pub type SubagentRunner = Arc<
-    dyn Fn(SharedState, String, String, Option<String>) -> BoxFuture<'static, Option<String>>
+    dyn Fn(
+            SharedState,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        ) -> BoxFuture<'static, Option<String>>
         + Send
         + Sync,
 >;
@@ -865,6 +877,20 @@ async fn run_single(
         );
     }
     let agent_prefix = agent_instruction_prefix(cwd, &sub);
+    // 子代理的模型覆盖：类型专属 → 子代理默认 → 父会话级指定（均未配置时为 None，
+    // 让 `load_llm_config` 走默认链条）。在**调用 runner 之前**算一次，重试之间保持一致。
+    let sub_model = crate::settings::subagent_model_override(
+        &state.db,
+        sub.effective_agent(),
+        parent_session_id,
+    );
+    if let Some(name) = &sub_model {
+        tracing::info!(
+            "子代理任务 {} 使用模型覆盖 {name}（类型 {}）",
+            run.id,
+            sub.effective_agent()
+        );
+    }
     let mut last_err = String::new();
     for attempt in 1..=MAX_ATTEMPTS {
         // 重试时给子代理的任务追加失败原因，帮助其调整策略
@@ -901,6 +927,7 @@ async fn run_single(
                 session_id.clone(),
                 task_text,
                 sub_mode.clone(),
+                sub_model.clone(),
             );
             if let Some(parent_sink) = &parent_sink {
                 tokio::select! {

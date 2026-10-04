@@ -30,13 +30,23 @@ use crate::text::truncate_chars;
 /// 执行完成后 run 终态落库（done/error/cancelled）并通过事件日志广播终态事件。
 /// 返回最终文本（None 表示失败/取消/客户端中断以外的终止，错误已写入 run.error）。
 pub async fn run_chat(state: SharedState, run_id: String) -> Option<String> {
-    run_dispatch(state, run_id, true).await
+    run_dispatch(state, run_id, true, None).await
 }
 
 /// 子代理入口：由 `subagent::SubagentRunner` 包装调用。
 /// `allow_subagents = false` → 不注册 spawn_subagent 工具，子代理不能再派生子代理（限深 1）。
-pub async fn run_subagent(state: SharedState, run_id: String) -> Option<String> {
-    run_dispatch(state, run_id, false).await
+///
+/// `model_override` 为**执行期**的模型覆盖（子代理类型专属 / 子代理默认 / 父会话级指定，
+/// 由 `settings::subagent_model_override` 一次性解析）：`None` = 无覆盖，走默认链条。
+/// 它是参数而不是写进库的会话状态——`session_models` 存的是「用户对该会话的显式选择」，
+/// 把子代理的内部决定写进去会污染用户可见状态，而且子会话是保留的历史数据，
+/// 「每个终态出口都记得清理」的有界性迟早会漏。
+pub async fn run_subagent(
+    state: SharedState,
+    run_id: String,
+    model_override: Option<String>,
+) -> Option<String> {
+    run_dispatch(state, run_id, false, model_override).await
 }
 
 /// 后台派发一次任务执行，并**兜住任何 panic**。
@@ -71,7 +81,9 @@ pub fn spawn_run(
             if allow_subagents {
                 run_chat(st, rid).await;
             } else {
-                run_subagent(st, rid).await;
+                // `spawn_run` 只给非子代理路径用（子代理走 `SubagentRunner`），
+                // 因此这里不需要模型覆盖。
+                run_subagent(st, rid, None).await;
             }
         };
         // `AssertUnwindSafe`：future 内部状态（sink / messages）在 panic 后不再被使用，
@@ -156,7 +168,12 @@ pub fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// 统一执行入口：加载 run → 注册活跃 entry → 幂等插入 user 消息 → 执行 → 终态落库。
-async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool) -> Option<String> {
+async fn run_dispatch(
+    state: SharedState,
+    run_id: String,
+    allow_subagents: bool,
+    model_override: Option<String>,
+) -> Option<String> {
     let Ok(Some(run)) = state.db.get_run(&run_id) else {
         tracing::warn!(run = %run_id, "任务不存在，跳过执行");
         return None;
@@ -284,6 +301,7 @@ async fn run_dispatch(state: SharedState, run_id: String, allow_subagents: bool)
         allow_subagents,
         // 模式随 run 行落库，因此进程重启后由 `recover_runs` 续跑的任务**仍是同一模式**
         crate::run_mode::RunMode::parse(run.mode.as_deref()),
+        model_override.as_deref(),
     )
     .await;
     let out = finalize_run(
@@ -694,6 +712,7 @@ async fn run_exec(
     sink: &RunSink,
     allow_subagents: bool,
     mode: crate::run_mode::RunMode,
+    model_override: Option<&str>,
 ) -> Option<String> {
     let session = match state.db.get_session(session_id) {
         Ok(Some(s)) => s,
@@ -755,7 +774,7 @@ async fn run_exec(
     state.plugins.ensure_all_connected().await;
 
     // 未配置 LLM → mock 回复，保证开箱可跑
-    let llm_cfg = load_llm_config(state, session_id).await;
+    let llm_cfg = load_llm_config(state, session_id, model_override).await;
     let Some(mut cfg) = llm_cfg else {
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
@@ -2316,12 +2335,37 @@ use augment::augment_user_content;
 #[cfg(test)]
 pub(crate) use augment::is_skill_token;
 
-/// 读取某会话的 LLM 配置：**会话级模型优先**（`session_models`），未指定回退全局 `llm_active`。
+/// 读取某会话的 LLM 配置：**模型覆盖优先**（子代理执行期参数），否则会话级模型，否则默认模型。
 ///
-/// 模型选择因此成为会话级属性：两个会话可同时使用不同模型；
-/// 会话未显式指定（或指定的模型已失效）时行为与旧版全局选择逐一一致。
-async fn load_llm_config(state: &AppState, session_id: &str) -> Option<LlmConfig> {
-    let cfg = crate::settings::active_model_for_session(&state.db, Some(session_id))?;
+/// 模型选择因此是会话级属性：两个会话可同时使用不同模型；会话未显式指定（或指定的模型已失效）
+/// 时行为与旧版全局选择逐一一致。
+///
+/// `model_override` 只由子代理路径传入（`subagent::run_single` 按类型/子代理默认/父会话三层算出），
+/// 名字不可用时**回落正常链条并告警**：一个失效绑定不该让子代理彻底没模型可用。
+async fn load_llm_config(
+    state: &AppState,
+    session_id: &str,
+    model_override: Option<&str>,
+) -> Option<LlmConfig> {
+    let picked = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(
+            |name| match crate::settings::model_by_name(&state.db, name) {
+                Some(m) if m.is_usable() => Some(m),
+                other => {
+                    tracing::warn!(
+                        session = %session_id,
+                        wanted = %name,
+                        found = other.is_some(),
+                        "子代理模型覆盖不可用（已删或已停用），已回落默认链条"
+                    );
+                    None
+                }
+            },
+        );
+    let cfg = picked
+        .or_else(|| crate::settings::active_model_for_session(&state.db, Some(session_id)))?;
     Some(LlmConfig {
         base_url: cfg.base_url,
         api_key: cfg.api_key,
@@ -2329,6 +2373,9 @@ async fn load_llm_config(state: &AppState, session_id: &str) -> Option<LlmConfig
         context_window: cfg.context_window,
         max_tokens: cfg.max_tokens,
         vision: cfg.vision,
+        // 思考参数在这里从设置归一为发送计划：模型设置里是「开关 + 等级」两个字符串，
+        // 归一责任收在一处（`ThinkingPlan::from_settings`），调用点不需要知道映射规则。
+        thinking: crate::llm::ThinkingPlan::from_settings(&cfg.thinking, &cfg.thinking_effort),
         // 会话 id 由调用方（run_exec）按当前会话填充；此处是「与具体请求无关」的模型配置。
         session_id: String::new(),
     })

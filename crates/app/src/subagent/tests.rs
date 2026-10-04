@@ -206,7 +206,7 @@ async fn start事件携带职责与参数问题() {
     // Start 只在 runner 已注册时才发出（未注册会直接 failed 返回），因此这里先注册一个
     // 立即成功的 runner。注册是进程级一次性的，与其他用例共用互不影响——
     // 本用例只断言 Start 的字段，不依赖 runner 的具体行为。
-    set_runner_override(Arc::new(|_state, _sid, _task, _mode| {
+    set_runner_override(Arc::new(|_state, _sid, _task, _mode, _model| {
         Box::pin(async move { Some("ok".to_string()) })
     }));
 
@@ -463,7 +463,7 @@ async fn 重试退避不占用并发槽() {
         })
     });
     static FIRST_FAILED: AtomicBool = AtomicBool::new(false);
-    set_runner_override(Arc::new(|_state, _sid, _task, _mode| {
+    set_runner_override(Arc::new(|_state, _sid, _task, _mode, _model| {
         Box::pin(async move {
             if !FIRST_FAILED.swap(true, Ordering::SeqCst) {
                 None // A 首次失败 → 进入退避

@@ -707,6 +707,22 @@ struct SettingsDto {
     skills_dir: String,
     llm_models: Vec<crate::settings::ModelCfg>,
     llm_active: String,
+    /// 子代理模型配置（子代理默认 + 按类型覆盖）。空串 = 跟随上一层。
+    #[serde(default)]
+    subagent_models: crate::subagent_models::SubagentModels,
+    /// **各用途的解析结果**（默认模型/子代理默认/每个子代理类型）：界面据此显示
+    /// 「这个用途实际在用哪个模型、值来自哪一层、哪条绑定失效了」。
+    ///
+    /// 为什么由后端算而不是前端推：解析链只有一处实现（`settings::resolve_model`），
+    /// 前端再算一遍就一定会与执行期用到的模型分叉——那是本功能最坏的失效形态。
+    #[serde(default)]
+    model_purposes: Vec<PurposeView>,
+    /// 模型名 → 引用它的用途描述（界面用来提示「删这个会影响谁」）。
+    #[serde(default)]
+    model_references: std::collections::BTreeMap<String, Vec<String>>,
+    /// 思考等级的**可选项与预算映射**（前端不再硬编码这张表，改数值只需改一处）。
+    #[serde(default)]
+    thinking: ThinkingOptions,
     /// 是否监听局域网（0.0.0.0）供同网段设备访问；保存后**立即生效**（无需重启，见 `spawn_lan_supervisor`）。
     #[serde(default)]
     lan_enabled: bool,
@@ -720,7 +736,142 @@ struct SettingsDto {
     lan_token: String,
 }
 
-async fn get_settings(State(state): State<SharedState>) -> Response {
+/// 一个「模型用途」的视图行。
+#[derive(serde::Serialize)]
+struct PurposeView {
+    /// `chat`（主对话） / `subagent`（子代理默认） / `subagent_type`（某类型）
+    kind: String,
+    /// 类型行的类型名（其它为空）
+    #[serde(skip_serializing_if = "String::is_empty")]
+    agent_type: String,
+    /// 用户为该用途**显式绑定**的模型名（空 = 跟随上一层）
+    bound: String,
+    /// 实际生效的模型名（空 = 当前无可用模型）
+    effective: String,
+    /// 该用途是否被**显式绑定**（空 = 跟随上一层；界面据此显示「跟随默认」而非一个空下拉）
+    configured: bool,
+    /// 生效值来自哪一层（`settings::ModelSource` 的 snake_case 名）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<crate::settings::ModelSource>,
+    /// 该用途链条上被跳过的绑定（已删 / 已停用）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    problems: Vec<String>,
+}
+
+/// 思考配置的可选项（前端据此渲染下拉，不再自己维护一张表）。
+#[derive(serde::Serialize)]
+struct ThinkingOptions {
+    /// 开关取值：第一个是默认（跟随上游）
+    modes: Vec<&'static str>,
+    /// 等级（从低到高；空串 = 不指定等级，已在 modes 的语义里）
+    efforts: Vec<&'static str>,
+    /// 等级 → `budget_tokens`
+    budgets: std::collections::BTreeMap<&'static str, u32>,
+}
+
+impl ThinkingOptions {
+    fn current() -> Self {
+        Self {
+            modes: vec![crate::settings::THINKING_ON, crate::settings::THINKING_OFF],
+            efforts: crate::settings::EFFORTS.to_vec(),
+            budgets: crate::settings::EFFORT_BUDGETS.iter().copied().collect(),
+        }
+    }
+}
+
+/// 组装各用途的解析视图。`cwd` 为空时只列内置子代理类型（自定义类型要读工作区）。
+fn purpose_views(state: &SharedState, cwd: Option<&str>) -> Vec<PurposeView> {
+    let db = &state.db;
+    let sub = crate::subagent_models::load(db);
+    let chat =
+        crate::settings::resolve_model(db, crate::settings::Purpose::Chat { session_id: None });
+    let mut out = vec![PurposeView {
+        kind: "chat".into(),
+        agent_type: String::new(),
+        bound: crate::settings::default_model_name(db),
+        effective: chat
+            .model
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_default(),
+        source: chat.source,
+        problems: chat.problems,
+        configured: !crate::settings::default_model_name(db).is_empty(),
+    }];
+
+    // 子代理默认：生效值 = 它自己（若可用），否则回落默认模型。
+    //
+    // 这里用「子代理默认」自己的解析结果而不是「某类型的解析结果」：类型行会叠加
+    // 类型专属与父会话覆盖，展示「子代理默认这一层到底指向谁」必须剥掉那些覆盖。
+    // `agent_type` 故意给一个不可能存在的名字（含 NUL），使类型专属那一层必然不命中。
+    let sub_default = crate::settings::resolve_model(
+        db,
+        crate::settings::Purpose::Subagent {
+            agent_type: "\u{0}不存在的类型\u{0}",
+            parent_session_id: "",
+        },
+    );
+    out.push(PurposeView {
+        kind: "subagent".into(),
+        agent_type: String::new(),
+        bound: sub.default.clone(),
+        effective: sub_default
+            .model
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_default(),
+        source: sub_default.source,
+        problems: sub_default.problems,
+        // 整份配置为空（子代理默认与所有类型都没绑）时，界面要能显示「未配置」
+        // 而不是「绑定为空」的歧义态。
+        configured: !sub.is_empty(),
+    });
+
+    // 类型行：只列**真正存在**的类型（定义文件被移除后不再出现在界面上，
+    // 但它的旧绑定仍留在文件里——`subagent_models::load` 不主动删，避免用户临时移走文件就丢配置）。
+    let types: Vec<String> = match cwd {
+        Some(cwd) => crate::agents::collect(cwd)
+            .into_iter()
+            .map(|a| a.name)
+            .collect(),
+        None => crate::agents::builtins()
+            .into_iter()
+            .map(|a| a.name)
+            .collect(),
+    };
+    for t in types {
+        // 父会话传空串：展示的是「没有任何父会话覆盖时」的生效值；
+        // 真实执行时若父会话显式指定了模型，子代理会跟随（界面在这一行下方说明）。
+        let r = crate::settings::resolve_model(
+            db,
+            crate::settings::Purpose::Subagent {
+                agent_type: &t,
+                parent_session_id: "",
+            },
+        );
+        out.push(PurposeView {
+            kind: "subagent_type".into(),
+            agent_type: t.clone(),
+            bound: sub.type_model(&t).to_string(),
+            effective: r.model.as_ref().map(|m| m.name.clone()).unwrap_or_default(),
+            source: r.source,
+            problems: r.problems,
+            configured: !sub.type_model(&t).is_empty(),
+        });
+    }
+    out
+}
+
+#[derive(Deserialize)]
+pub(super) struct SettingsQuery {
+    /// 可选工作区：给出时才能列出该工作区的**自定义**子代理类型。
+    cwd: Option<String>,
+}
+
+async fn get_settings(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<SettingsQuery>,
+) -> Response {
     let get = |k: &str| -> Result<String, anyhow::Error> {
         Ok(state.db.get_setting(k)?.unwrap_or_default())
     };
@@ -747,10 +898,19 @@ async fn get_settings(State(state): State<SharedState>) -> Response {
     // 读库失败都会以 500 收场。先做完所有可能失败的读，再付这笔开销——否则 DB 故障时
     // 每次打开设置页都白跑一个子进程（见 `.coder/rules/7x24服务器标准.md` 的有界性要求）。
     let lan_urls = if lan_enabled { lan_urls() } else { Vec::new() };
+    let agent_types: Vec<String> = purpose_views(&state, q.cwd.as_deref())
+        .into_iter()
+        .filter(|v| v.kind == "subagent_type")
+        .map(|v| v.agent_type)
+        .collect();
     Json(SettingsDto {
         skills_dir,
         llm_models: crate::settings::load_models(&state.db),
         llm_active,
+        subagent_models: crate::subagent_models::load(&state.db),
+        model_purposes: purpose_views(&state, q.cwd.as_deref()),
+        model_references: crate::settings::references(&state.db, &agent_types),
+        thinking: ThinkingOptions::current(),
         lan_enabled,
         lan_urls,
         lan_token,
@@ -854,6 +1014,13 @@ struct SettingsPut {
     skills_dir: Option<String>,
     llm_models: Option<Vec<crate::settings::ModelCfg>>,
     llm_active: Option<String>,
+    /// 子代理模型配置（整份覆盖）。
+    ///
+    /// **省略它 = 不动这一项**（与 `skills_dir` 同口径）；要清空就显式传空对象。
+    /// 这与 MCP 轴那边的「整份覆盖、省略即默认」不同，因为这里是同一份设置对象里的
+    /// 一个并列字段，不是开关型语义。
+    #[serde(default)]
+    subagent_models: Option<crate::subagent_models::SubagentModels>,
     /// 局域网监听开关（保存后立即生效，无需重启）
     #[serde(default)]
     lan_enabled: Option<bool>,
@@ -889,6 +1056,12 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
         } else if let Some(active) = &req.llm_active {
             // 仅切换当前模型
             state.db.set_setting("llm_active", active)?;
+        }
+        // 子代理模型：只写不改模型库，因此与上面的分支互不影响。
+        // 保存不做「模型名必须存在」的校验：模型可能临时改名，拒绝会让用户
+        // 改个名字就存不进去；失效绑定由解析期跳过并在 `model_purposes.problems` 里如实上报。
+        if let Some(sub) = &req.subagent_models {
+            crate::subagent_models::save(&state.db, sub)?;
         }
         Ok(())
     })();

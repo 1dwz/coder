@@ -86,10 +86,85 @@ pub struct LlmConfig {
     pub max_tokens: u64,
     /// 模型是否支持图片输入
     pub vision: bool,
+    /// 思考参数的发送计划（由模型设置里的「思考开关 + 思考等级」归一而来）。
+    ///
+    /// 用枚举而不是两个裸字符串：让「等级有值但开关是 off」这种矛盾组合在类型上不成立
+    /// （归一发生在 [`ThinkingPlan::from_settings`]）。
+    #[serde(default = "ThinkingPlan::follow")]
+    pub thinking: ThinkingPlan,
     /// 会话 id（随请求头发 `X-Session-Id`，空串表示不发）。上游中转按它做
     /// **会话粘性**：同一会话固定路由到同一渠道，前缀缓存才不会因换渠道而全部落空。
     #[serde(default)]
     pub session_id: String,
+}
+
+/// 思考参数的发送计划。
+///
+/// # 为什么「开」是不发送任何参数
+///
+/// 实测（2026-10-04，本机 OpenAI 兼容网关，逐参数真打）：
+/// - `"thinking":{"type":"disabled"}` **生效**（reasoning 帧 74 → 0）；
+/// - `"thinking":{"type":"enabled","budget_tokens":N}`、`enable_thinking`、`reasoning_effort`、
+///   `chat_template_kwargs`、`thinking_budget` 全部被**静默忽略**（不报错、无效果）；
+/// - 基线下 `deepseek-v4-pro` / `-flash` / `glm-5.3` 等推理模型**默认就思考**。
+///
+/// 因此「开」的正确实现是**什么都不发**（跟随上游默认）；发 `enabled` 只会让用户以为
+/// 开关生效了——那是假保证。而「等级」按 OpenAI / Anthropic 惯例发标准字段
+/// （`reasoning_effort` + `thinking.budget_tokens`），**不保证任何网关都认**，
+/// 界面文案必须如实标注这一点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ThinkingPlan {
+    /// 不发送任何思考参数（跟随上游默认）——默认值（`#[default]`）。
+    #[default]
+    Follow,
+    /// 显式关闭思考（发送已实测生效的 `thinking.type = "disabled"`）。
+    Off,
+    /// 指定思考等级：发 `reasoning_effort` + `thinking.budget_tokens`。
+    Effort { label: String, budget: u32 },
+}
+
+impl ThinkingPlan {
+    /// 默认计划：跟随上游（不发送任何参数）。
+    ///
+    /// 与 `Default` 派生同值；保留这个具名函数是因为它常被当作 `serde` 默认值引用
+    /// （`#[serde(default = "ThinkingPlan::follow")]`），而该属性只接受路径、不能写 `Default::default`。
+    pub fn follow() -> Self {
+        Self::Follow
+    }
+
+    /// 由模型设置的两个字段归一。
+    ///
+    /// 规则与理由：
+    /// - 开关为 `off` → [`ThinkingPlan::Off`]（等级被忽略：一个请求不能既「不想思考」
+    ///   又「思考 16384 token」）；
+    /// - 开关非 off 且等级合法 → [`ThinkingPlan::Effort`]；
+    /// - 其余（未知开关、空等级、未知等级）→ [`ThinkingPlan::Follow`]（宽容，不报错）。
+    pub fn from_settings(thinking: &str, effort: &str) -> Self {
+        if thinking.trim() == crate::settings::THINKING_OFF {
+            return Self::Off;
+        }
+        let effort = effort.trim().to_lowercase();
+        match crate::settings::EFFORT_BUDGETS
+            .iter()
+            .find(|(name, _)| *name == effort)
+        {
+            Some((name, budget)) => Self::Effort {
+                label: (*name).to_string(),
+                budget: *budget,
+            },
+            None => Self::Follow,
+        }
+    }
+
+    pub fn is_follow(&self) -> bool {
+        matches!(self, Self::Follow)
+    }
+
+    /// 开关是否会在请求体里写入任何思考参数（供降级判定用）。
+    pub fn emits_request_fields(&self) -> bool {
+        !self.is_follow()
+    }
 }
 
 /// 一次 LLM 调用的 token 用量。
@@ -471,11 +546,28 @@ fn message_to_json(m: &ChatMessage) -> Option<serde_json::Value> {
 }
 
 /// 组装请求体。使用 `max_tokens`（本网关 deepseek 兼容层只识别该字段）。
+///
+/// 思考参数按 `cfg.thinking` 写入（见 [`ThinkingPlan`]）；`Follow` 时**一个键都不写**，
+/// 保证「未配置思考」的请求体与历史版本逐字节一致。
 fn build_request(
     cfg: &LlmConfig,
     messages: &[ChatMessage],
     tools: &[ToolSchema],
     stream: bool,
+) -> serde_json::Value {
+    build_request_with(cfg, messages, tools, stream, &cfg.thinking)
+}
+
+/// 与 [`build_request`] 同，但思考计划可覆盖。
+///
+/// 存在理由只有一个：上游拒绝思考参数时的降级重试（见 [`post_chat_request`]）。
+/// 降级走同一条组装路径，避免「降级后的请求体」与「正常请求体」出现两处实现而漂移。
+fn build_request_with(
+    cfg: &LlmConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolSchema],
+    stream: bool,
+    thinking: &ThinkingPlan,
 ) -> serde_json::Value {
     let msgs: Vec<serde_json::Value> = messages.iter().filter_map(message_to_json).collect();
     let mut req = serde_json::json!({ "model": cfg.model, "messages": msgs });
@@ -485,6 +577,18 @@ fn build_request(
     if cfg.max_tokens > 0 {
         req["max_tokens"] = serde_json::json!(cfg.max_tokens);
     }
+    match thinking {
+        ThinkingPlan::Follow => {}
+        ThinkingPlan::Off => {
+            req["thinking"] = serde_json::json!({ "type": "disabled" });
+        }
+        ThinkingPlan::Effort { label, budget } => {
+            // 两个字段都发：OpenAI 系认 `reasoning_effort`，Anthropic 系认 `thinking.budget_tokens`。
+            // 认不得的那一个会被忽略（实测），不会报错。
+            req["reasoning_effort"] = serde_json::json!(label);
+            req["thinking"] = serde_json::json!({ "type": "enabled", "budget_tokens": budget });
+        }
+    }
     if stream {
         req["stream"] = serde_json::json!(true);
         req["stream_options"] = serde_json::json!({ "include_usage": true });
@@ -492,27 +596,77 @@ fn build_request(
     req
 }
 
-/// 发起一次 chat/completions 请求（非流式），返回响应体文本；非 2xx 已分类为 Err。
-async fn post_once(
+/// 发送一次 chat/completions 请求（流式/非流式共用），返回成功响应。
+///
+/// # 思考参数被拒时的降级
+///
+/// 思考参数是我们**可选新增**的字段，异构网关可能对未知字段直接 400/422
+/// （本机网关忽略未知字段，但那是它的宽容，不能当作所有上游的保证）。
+/// 若因它导致整个请求失败，用户看到的会是「以前能用，开了思考就全挂」——不可接受。
+///
+/// 因此：**带思考参数收到 400/422 时，去掉思考参数再发一次**（只降一次）。
+/// - 第二次成功 → 本次调用正常进行，思考配置不生效，日志留痕；
+/// - 第二次仍失败 → 返回**第二次**的错误（真实的失败原因，不拿第一次的 400 顶替）；
+/// - 本来就没有思考参数（`Follow`）→ 不做任何额外请求，行为与历史完全一致。
+async fn post_chat_request(
+    client: &reqwest::Client,
+    cfg: &LlmConfig,
+    messages: &[ChatMessage],
+    tools: &[ToolSchema],
+    stream: bool,
+) -> Result<reqwest::Response, LlmError> {
+    let accept = if stream {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    let body = build_request(cfg, messages, tools, stream);
+    match post_raw(client, cfg, &body, accept).await {
+        Ok(resp) => Ok(resp),
+        Err((status, err)) => {
+            let rejected_thinking =
+                matches!(status, 400 | 422) && cfg.thinking.emits_request_fields();
+            if !rejected_thinking {
+                return Err(err);
+            }
+            tracing::warn!(
+                model = %cfg.model,
+                status,
+                thinking = ?cfg.thinking,
+                "上游拒绝请求（可能是思考参数不被支持），去掉思考参数后重试一次"
+            );
+            let retry_body =
+                build_request_with(cfg, messages, tools, stream, &ThinkingPlan::Follow);
+            post_raw(client, cfg, &retry_body, accept)
+                .await
+                .map_err(|(_, second)| second)
+        }
+    }
+}
+
+/// 发送一次请求并做非 2xx 分类；`Err` 里带上 HTTP 状态码（供降级判定使用）。
+async fn post_raw(
     client: &reqwest::Client,
     cfg: &LlmConfig,
     body: &serde_json::Value,
-) -> Result<reqwest::Response, LlmError> {
+    accept: &str,
+) -> Result<reqwest::Response, (u16, LlmError)> {
     let resp = apply_headers(client.post(endpoint(cfg)), cfg)
         .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
+        .header("Accept", accept)
         .json(body)
         .send()
         .await
-        .map_err(|e| classify_transport_error(&e))?;
+        .map_err(|e| (0, classify_transport_error(&e)))?;
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
     }
     // 429 的 Retry-After 头在 text() 消费 body 前先取出（响应仍是完整的）
     let retry_after = parse_retry_after_header(&resp);
+    let code = status.as_u16();
     let text = resp.text().await.unwrap_or_default();
-    Err(classify_http_error(status.as_u16(), &text, retry_after))
+    Err((code, classify_http_error(code, &text, retry_after)))
 }
 
 /// 从响应头解析 `Retry-After`（秒）。非 429 响应通常没有该头，返回 None。
@@ -734,12 +888,11 @@ pub async fn chat_full(
     tools: &[ToolSchema],
 ) -> Result<ChatReply, LlmError> {
     let started = Instant::now();
-    let body = build_request(cfg, messages, tools, false);
     // 超时必须包住**整笔**请求（含 body 读取）：reqwest 0.13 客户端默认无 total timeout
-    // （只有连接超时），若只包 `post_once`（内部到 `.send()` 返回为止），上游在返回
+    // （只有连接超时），若只包发送（内部到 `.send()` 返回为止），上游在返回
     // 响应头之后挂起不吐 body 时会无限等待——请求永远不返回、也不触发重试。
     let text = tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), async {
-        let resp = post_once(client, cfg, &body).await?;
+        let resp = post_chat_request(client, cfg, messages, tools, false).await?;
         resp.text().await.map_err(|e| classify_transport_error(&e))
     })
     .await
@@ -958,7 +1111,7 @@ where
 pub enum StreamEvent {
     /// 正文增量（delta.content）
     Delta { text: String },
-    /// 思考增量（delta.reasoning_content）
+    /// 思考增量（`delta.reasoning_content` 或 `delta.reasoning`，两者同义）
     Reasoning { text: String },
     /// 工具调用增量：index 标识第几个调用；id/name 通常仅首片出现，
     /// arguments 为分片文本，消费方按 index 累积 arguments。
@@ -1003,6 +1156,12 @@ struct StreamDelta {
     /// 思考内容（deepseek 等推理模型在此字段流式返回）。
     #[serde(default)]
     reasoning_content: Option<String>,
+    /// 思考内容（另一些模型/网关用这个字段名，例如 glm 系）。
+    ///
+    /// 必须并列解析：只认 `reasoning_content` 时，用 `reasoning` 返回思考的上游
+    /// 会被**静默丢弃**——前端思考块永远为空，用户看到的是「思考开关没反应」。
+    #[serde(default)]
+    reasoning: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<StreamToolCall>>,
 }
@@ -1025,6 +1184,11 @@ struct StreamFunction {
     arguments: Option<String>,
 }
 
+/// 克隆一个非空字符串；空串或 None 返回 None（空串必须视为缺失）。
+fn non_empty(v: &Option<String>) -> Option<String> {
+    v.clone().filter(|s| !s.is_empty())
+}
+
 /// 把一个流式 chunk 转为 0..n 个本层事件。
 fn chunk_to_events(chunk: StreamChunk) -> Vec<StreamEvent> {
     let mut events = Vec::new();
@@ -1032,7 +1196,11 @@ fn chunk_to_events(chunk: StreamChunk) -> Vec<StreamEvent> {
         if let Some(text) = non_empty(&choice.delta.content) {
             events.push(StreamEvent::Delta { text });
         }
-        if let Some(text) = non_empty(&choice.delta.reasoning_content) {
+        // 两个字段名互为同义（不同上游各用其一），并列解析——只认一个时，
+        // 用另一个的上游会被静默丢弃，用户看到的是「思考开关没反应」。
+        if let Some(text) = non_empty(&choice.delta.reasoning_content)
+            .or_else(|| non_empty(&choice.delta.reasoning))
+        {
             events.push(StreamEvent::Reasoning { text });
         }
         for tc in choice.delta.tool_calls.iter().flatten() {
@@ -1059,33 +1227,17 @@ fn push_tool_delta(events: &mut Vec<StreamEvent>, tc: &StreamToolCall) {
     });
 }
 
-/// 克隆一个非空字符串；空串或 None 返回 None（空串必须视为缺失）。
-fn non_empty(v: &Option<String>) -> Option<String> {
-    v.clone().filter(|s| !s.is_empty())
-}
-
 /// 发起流式调用（单次，不重试）。建立失败（含非 2xx）立即返回 Err；
 /// 成功则在后台任务解析 SSE 并投递事件。
+///
+/// 发送（含「思考参数被拒 → 去掉后重试一次」的降级）收在 `post_chat_request`。
 pub async fn chat_stream(
     client: &reqwest::Client,
     cfg: &LlmConfig,
     messages: &[ChatMessage],
     tools: &[ToolSchema],
 ) -> Result<StreamReceiver, LlmError> {
-    let body = build_request(cfg, messages, tools, true);
-    let resp = apply_headers(client.post(endpoint(cfg)), cfg)
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| classify_transport_error(&e))?;
-    let status = resp.status();
-    if !status.is_success() {
-        let retry_after = parse_retry_after_header(&resp);
-        let text = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status.as_u16(), &text, retry_after));
-    }
+    let resp = post_chat_request(client, cfg, messages, tools, true).await?;
     Ok(spawn_stream_reader(resp))
 }
 

@@ -1605,6 +1605,7 @@ fn point_at_stub_vision(state: &SharedState, stub: &StubLlm, vision: bool) {
             context_window: 0,
             max_tokens: 0,
             vision,
+            ..crate::settings::ModelCfg::default()
         }],
         "stub",
     )
@@ -1977,7 +1978,85 @@ async fn 模型写文件时先镜像再落盘() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 给会话工作区写一份「全部内置工具都启用」的 `.coder/tools.json`。
+/// 端到端护栏：**子代理真的用上了按类型/默认配置的模型**。
+///
+/// 单元测试（`settings::tests::执行期覆盖与展示解析同值`）只能证到「解析结果一致」，
+/// 证不了「子代理执行时真把那个模型名发给了上游」。这条走真链路：
+/// 配好子代理默认模型 → 调 `run_subagent`（带 `subagent_model_override` 的结果）
+/// → 断言请求体的 `model` 字段。
+///
+/// 反例（真实发生过的形态）：子代理跑在**独立子会话**里，而子会话在 `session_models`
+/// 没有条目，于是历史实现下「父会话选了模型 X、子代理却用默认模型」——用户无法解释。
+#[tokio::test]
+async fn 子代理按配置用上专属模型() {
+    let (state, dir) = test_state("subagent-model-e2e");
+    let stub = stub_llm(vec![sse_finish_task(None, "干完了")]).await;
+    // 两个模型都指向同一个 stub 地址（只靠请求体里的 model 字段区分）
+    crate::settings::save_models(
+        &state.db,
+        &[
+            crate::settings::ModelCfg {
+                name: "默认".into(),
+                base_url: format!("http://{}/v1", stub.addr),
+                api_key: "root".into(),
+                model: "默认-model".into(),
+                ..crate::settings::ModelCfg::default()
+            },
+            crate::settings::ModelCfg {
+                name: "探索专用".into(),
+                base_url: format!("http://{}/v1", stub.addr),
+                api_key: "root".into(),
+                model: "探索-model".into(),
+                ..crate::settings::ModelCfg::default()
+            },
+        ],
+        "默认",
+    )
+    .unwrap();
+    crate::subagent_models::save(
+        &state.db,
+        &crate::subagent_models::SubagentModels {
+            default: "探索专用".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 子会话（子代理的真实形态：独立会话，`session_models` 里没有它）
+    let child = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    state.db.rename_session(&child.id, "[子代理] t").unwrap();
+    let run = state
+        .db
+        .create_run(&child.id, "干点活", None, None)
+        .unwrap();
+
+    // 与 `subagent::run_single` 同一条解析：拿到覆盖名后再调 run_subagent
+    let override_name = crate::settings::subagent_model_override(&state.db, "general", "父会话");
+    assert_eq!(override_name.as_deref(), Some("探索专用"));
+    spawn_run_with_override(state.clone(), run.id.clone(), override_name).await;
+
+    let reqs = stub.requests();
+    assert!(!reqs.is_empty(), "子代理应当真的发起了请求");
+    assert_eq!(
+        reqs[0]["model"], "探索-model",
+        "子代理必须用配置里的模型，而不是默认模型: {}",
+        reqs[0]["model"]
+    );
+    assert_eq!(state.db.get_run(&run.id).unwrap().unwrap().status, "done");
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 起一个子代理 run（带模型覆盖），并等它跑完。
+///
+/// 与 `spawn_run(state, id, false)` 等价，但把覆盖直接透传给 `run_subagent`——
+/// 生产路径上这份覆盖由 `subagent::run_single` 算出后经 `SubagentRunner` 传入，
+/// 测试里直接构造以免连带拉起整个子代理批次（那需要先注册 runner，与用例目标无关）。
+async fn spawn_run_with_override(state: SharedState, run_id: String, model: Option<String>) {
+    let _ = crate::agent::run_subagent(state, run_id, model).await;
+}
+
+/// `enable_all_tools`：给会话工作区写一份「全部内置工具都启用」的 `.coder/tools.json`。
 ///
 /// 默认值已经是「不裁剪」，这份文件因此是**冗余的显式声明**，但用例仍需它：
 /// 凡是验证**别的能力**（运行模式、技能、子代理、MCP……）的端到端用例都应先把开关写成
@@ -2628,6 +2707,7 @@ async fn 非溢出错误只报错不动上下文() {
         max_tokens: 0,
         vision: false,
         session_id: sid.clone(),
+        thinking: crate::llm::ThinkingPlan::Follow,
     };
     let mk = |role: &str, content: &str| crate::llm::ChatMessage {
         role: role.into(),
@@ -2714,6 +2794,7 @@ async fn 溢出错误仍会尝试压缩后重试() {
         max_tokens: 0,
         vision: false,
         session_id: sid.clone(),
+        thinking: crate::llm::ThinkingPlan::Follow,
     };
     let mk = |role: &str, content: &str| crate::llm::ChatMessage {
         role: role.into(),

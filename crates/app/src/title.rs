@@ -157,6 +157,10 @@ pub async fn generate_for_session(
         // 标题调用与主对话**不是同一个上游前缀**（独立 system + 独立 messages），
         // 若沿用会话 id 会让中转把它当作同会话请求而牵动主对话的渠道粘性；留空即不发该头。
         session_id: String::new(),
+        // 标题生成是**辅助调用**：max_tokens 很小，主动要求思考只会挤占输出（甚至把标题
+        // 挤成空）。因此这里固定「不发送思考参数」——注意这不等于「不思考」：
+        // 实测基线默认就思考的模型仍会思考，那是上游默认行为，本地不干预。
+        thinking: crate::llm::ThinkingPlan::Follow,
     };
 
     let preview: String = user_content.chars().take(INPUT_PREVIEW_CHARS).collect();

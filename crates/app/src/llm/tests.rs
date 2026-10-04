@@ -2,6 +2,269 @@
 
 use super::*;
 
+// ---------------------------------------------------------------------------
+// 思考参数（开关 + 等级）
+//
+// 本组用例守护的是「界面上的开关与等级真的变成了请求体里的字段」，
+// 且「未配置思考时请求体与历史版本逐字节一致」——后者是防止新增字段把
+// 所有存量用户的请求体都改一遍（KV cache 前缀与网关白名单都依赖它的稳定）。
+// ---------------------------------------------------------------------------
+
+/// 测试用的最小 cfg（思考计划由参数给定）。
+fn thinking_cfg(plan: ThinkingPlan) -> LlmConfig {
+    LlmConfig {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key: "k".into(),
+        model: "m".into(),
+        context_window: 0,
+        max_tokens: 0,
+        vision: false,
+        thinking: plan,
+        session_id: String::new(),
+    }
+}
+
+fn one_message() -> Vec<ChatMessage> {
+    vec![ChatMessage {
+        role: "user".into(),
+        content: Some("hi".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }]
+}
+
+/// 请求体逐键断言：`Follow` 一个思考键都不写；`Off` 只写 disabled；
+/// `Effort` 同时写 `reasoning_effort` 与 `thinking.budget_tokens`。
+#[test]
+fn 思考计划决定请求体字段() {
+    let m = one_message();
+
+    // ① Follow：与旧版逐字节一致（只有 model / messages）
+    let req = build_request(&thinking_cfg(ThinkingPlan::Follow), &m, &[], false);
+    assert!(
+        req.get("thinking").is_none() && req.get("reasoning_effort").is_none(),
+        "Follow 不得写入任何思考字段: {req}"
+    );
+    assert_eq!(
+        req.as_object().unwrap().len(),
+        2,
+        "只有 model + messages: {req}"
+    );
+
+    // ② Off：只写已实测生效的 disabled（不带 budget）
+    let req = build_request(&thinking_cfg(ThinkingPlan::Off), &m, &[], false);
+    assert_eq!(req["thinking"]["type"], "disabled");
+    assert!(req["thinking"].get("budget_tokens").is_none());
+    assert!(
+        req.get("reasoning_effort").is_none(),
+        "关闭时不得再指定等级"
+    );
+
+    // ③ Effort：两个惯例字段都写
+    let plan = ThinkingPlan::from_settings("on", "max");
+    assert_eq!(
+        plan,
+        ThinkingPlan::Effort {
+            label: "max".into(),
+            budget: 16_384
+        }
+    );
+    let req = build_request(&thinking_cfg(plan), &m, &[], false);
+    assert_eq!(req["reasoning_effort"], "max");
+    assert_eq!(req["thinking"]["type"], "enabled");
+    assert_eq!(req["thinking"]["budget_tokens"], 16_384);
+}
+
+/// 归一：开关为 off 时**吃掉**等级（一个请求不能既不想思考又要思考预算）。
+#[test]
+fn 开关优先级高于等级() {
+    let plan = ThinkingPlan::from_settings("off", "max");
+    assert_eq!(plan, ThinkingPlan::Off, "开关关了就不得再带等级");
+    assert!(!plan.is_follow());
+    // 未知取值宽容回落「跟随上游」，不报错
+    assert_eq!(
+        ThinkingPlan::from_settings("随便", ""),
+        ThinkingPlan::Follow
+    );
+    assert_eq!(
+        ThinkingPlan::from_settings("on", "ultra"),
+        ThinkingPlan::Follow
+    );
+    assert_eq!(
+        ThinkingPlan::from_settings("on", "  HIGH  "),
+        ThinkingPlan::Effort {
+            label: "high".into(),
+            budget: 8_192
+        }
+    );
+    // 默认计划 = Follow；只有它在「不发任何字段」这一侧
+    assert!(ThinkingPlan::default().is_follow());
+    assert!(ThinkingPlan::Off.emits_request_fields());
+    assert!(!ThinkingPlan::Follow.emits_request_fields());
+    assert!(ThinkingPlan::Effort {
+        label: "low".into(),
+        budget: 1_024
+    }
+    .emits_request_fields());
+}
+
+/// 流式/非流式共用同一个组装入口：降级用的 `build_request_with` 必须真的把
+/// 思考字段去掉，否则「去掉参数重试」会重发一个同样被拒的请求体。
+#[test]
+fn 降级请求体真的去掉了思考字段() {
+    let m = one_message();
+    let cfg = thinking_cfg(ThinkingPlan::from_settings("on", "high"));
+    assert!(build_request(&cfg, &m, &[], true)["thinking"].is_object());
+    let degraded = build_request_with(&cfg, &m, &[], true, &ThinkingPlan::Follow);
+    assert!(degraded.get("thinking").is_none(), "{degraded}");
+    assert!(degraded.get("reasoning_effort").is_none(), "{degraded}");
+    // 其它字段不受降级影响（stream 仍在）
+    assert_eq!(degraded["stream"], true);
+    assert_eq!(degraded["model"], "m");
+}
+
+/// `reasoning` 与 `reasoning_content` 是两个同义字段名，必须都解析出 Reasoning 事件。
+/// 只认一个时，用另一个返回思考的上游会被静默丢弃，用户看到「思考开关没反应」。
+#[test]
+fn 两个思考字段名都能解析出reasoning事件() {
+    for field in ["reasoning_content", "reasoning"] {
+        let raw = format!(r#"{{"choices":[{{"delta":{{"{field}":"想一下"}}}}]}}"#);
+        let chunk: StreamChunk = serde_json::from_str(&raw).unwrap();
+        let events = chunk_to_events(chunk);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Reasoning { text } if text == "想一下")),
+            "{field} 必须产出 Reasoning 事件: {events:?}"
+        );
+    }
+}
+
+/// 上游拒绝思考参数（400）时必须**去掉参数重试一次**，并最终成功。
+///
+/// 为什么必须有这条：思考参数是本功能新手加的字段，异构网关对未知字段直接 400 是常见行为。
+/// 少了降级，用户看到的会是「以前能用、一开思考就全挂」——而思考开关本是一个可选优化。
+///
+/// 同时钉两个边界：① 只降级一次（否则会与上游形成重试风暴）；
+/// ② 不带思考参数时不做任何额外请求（`Follow` 路径与历史行为逐字一致）。
+#[tokio::test]
+async fn 上游拒绘思考参数时降级重试且只降一次() {
+    use axum::extract::State as AxumState;
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::{Arc, Mutex};
+
+    /// 每次请求的 body 是否含思考字段（按到达顺序累积）。
+    #[derive(Clone)]
+    struct Seen(Arc<Mutex<Vec<bool>>>);
+
+    async fn handler(
+        AxumState(seen): AxumState<Seen>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        let has_thinking = body.get("thinking").is_some() || body.get("reasoning_effort").is_some();
+        seen.0.lock().unwrap().push(has_thinking);
+        if has_thinking {
+            // 模拟「不认识这个字段」的网关
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                "unknown field: thinking",
+            )
+                .into_response();
+        }
+        axum::Json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        }))
+        .into_response()
+    }
+
+    let seen = Seen(Arc::new(Mutex::new(Vec::new())));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = build_client();
+    let mut cfg = thinking_cfg(ThinkingPlan::from_settings("on", "high"));
+    cfg.base_url = format!("http://{addr}/v1");
+
+    // ① 带思考参数 → 被拒 → 降级 → 成功
+    let reply = chat_full(&client, &cfg, &one_message(), &[])
+        .await
+        .expect("降级后应当成功（而不是把第一次的 400 直接返回）");
+    assert_eq!(reply.message.content.as_deref(), Some("ok"));
+    let calls = seen.0.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![true, false],
+        "应先带参数被拒、再去掉参数重试，且只降级一次: {calls:?}"
+    );
+
+    // ② 不带思考参数（Follow）→ 只发一次，不做任何额外请求
+    seen.0.lock().unwrap().clear();
+    let mut follow = cfg.clone();
+    follow.thinking = ThinkingPlan::Follow;
+    chat_full(&client, &follow, &one_message(), &[])
+        .await
+        .expect("Follow 应当直接成功");
+    assert_eq!(
+        seen.0.lock().unwrap().len(),
+        1,
+        "没有思考参数时不得多发一次请求"
+    );
+
+    // ③ 降级后仍失败 → 返回第二次的错误，且仍只发两次（不得反复降级）
+    let seen2 = Seen(Arc::new(Mutex::new(Vec::new())));
+    let app2 = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                |AxumState(seen): AxumState<Seen>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let has_thinking =
+                        body.get("thinking").is_some() || body.get("reasoning_effort").is_some();
+                    seen.0.lock().unwrap().push(has_thinking);
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        if has_thinking {
+                            "first-400"
+                        } else {
+                            "second-400"
+                        },
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .with_state(seen2.clone());
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+    cfg.base_url = format!("http://{addr2}/v1");
+    let err = chat_full(&client, &cfg, &one_message(), &[])
+        .await
+        .expect_err("两次都失败时必须报错");
+    let text = err.to_string();
+    assert!(
+        text.contains("second-400"),
+        "应返回第二次（去掉思考参数后）的真实错误，而不是拿第一次的 400 顶替: {text}"
+    );
+    assert_eq!(
+        seen2.0.lock().unwrap().clone(),
+        vec![true, false],
+        "只降级一次：总共两次请求"
+    );
+}
+
 /// 脱敏：错误正文片段中的 Authorization / API key / token 键值对必须被替换，
 /// 非敏感内容保持原样。片段会落库并注入后续每轮 LLM 请求，不得带密钥入库。
 #[test]
@@ -471,6 +734,7 @@ fn 请求构造流式与工具() {
         max_tokens: 128_000,
         vision: false,
         session_id: String::new(),
+        thinking: crate::llm::ThinkingPlan::Follow,
     };
     assert_eq!(endpoint(&cfg), "http://127.0.0.1:3099/v1/chat/completions");
     let messages = vec![ChatMessage {
@@ -649,6 +913,7 @@ fn gateway_cfg(model: &str) -> LlmConfig {
         max_tokens: 0,
         vision: false,
         session_id: String::new(),
+        thinking: crate::llm::ThinkingPlan::Follow,
     }
 }
 
@@ -852,6 +1117,7 @@ async fn 会话id请求头随流式与非流式请求发出() {
         max_tokens: 0,
         vision: false,
         session_id: session.into(),
+        thinking: crate::llm::ThinkingPlan::Follow,
     };
 
     // ① 流式：带 session → 必须发出
@@ -1122,6 +1388,7 @@ async fn 内嵌api_error在真实重试循环里被救回() {
         max_tokens: 0,
         vision: false,
         session_id: "s".into(),
+        thinking: crate::llm::ThinkingPlan::Follow,
     };
     let client = build_client();
     // 读数落在进程级 static 上：拿锁，避免与其他用例互相盖掉

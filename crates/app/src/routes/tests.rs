@@ -1635,3 +1635,156 @@ fn urlencoding(s: &str) -> String {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// 模型用途视图（`GET /api/settings` 的 `model_purposes` / `model_references`）
+//
+// 这三条钉住的是「界面看到的生效模型必须与执行期用到的模型同源」：
+// 解析链只有一处实现（`settings::resolve_model`），端点只做投影。
+// 端点若自己再推一遍，就会与 `subagent_model_override` 分叉——那是本功能最坏的失效形态。
+// ---------------------------------------------------------------------------
+
+/// 用途视图逐层反映解析链，且每一项都带 `bound` / `effective` / `source`。
+#[tokio::test]
+async fn 设置视图带出各用途的生效模型与来源() {
+    let (state, dir) = crate::test_support::state("settings-purposes");
+    crate::settings::save_models(
+        &state.db,
+        &[
+            settings_model("默认", "http://d"),
+            settings_model("便宜", "http://c"),
+        ],
+        "默认",
+    )
+    .unwrap();
+    crate::subagent_models::save(
+        &state.db,
+        &crate::subagent_models::SubagentModels {
+            default: "便宜".into(),
+            types: [("research".to_string(), "默认".to_string())].into(),
+        },
+    )
+    .unwrap();
+
+    let body = crate::test_support::json_body(
+        get_settings(State(state.clone()), Query(SettingsQuery { cwd: None })).await,
+    )
+    .await;
+
+    // 默认模型（主对话）
+    let chat = body["model_purposes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "chat")
+        .unwrap();
+    assert_eq!(chat["bound"], "默认");
+    assert_eq!(chat["effective"], "默认");
+    assert_eq!(chat["source"], "default");
+
+    // 子代理默认：生效 = 自己那一层
+    let sub = body["model_purposes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "subagent")
+        .unwrap();
+    assert_eq!(sub["bound"], "便宜");
+    assert_eq!(sub["effective"], "便宜");
+    assert_eq!(sub["source"], "subagent_default");
+
+    // 类型行：research 有专属 → 来源是类型；general 没绑定 → 落到子代理默认
+    let rows = body["model_purposes"].as_array().unwrap();
+    let research = rows
+        .iter()
+        .find(|p| p["kind"] == "subagent_type" && p["agent_type"] == "research")
+        .expect("类型行必须出现（否则界面无法按类型绑定）");
+    assert_eq!(research["bound"], "默认");
+    assert_eq!(research["effective"], "默认");
+    assert_eq!(research["source"], "subagent_type");
+    let general = rows
+        .iter()
+        .find(|p| p["kind"] == "subagent_type" && p["agent_type"] == "general")
+        .unwrap();
+    assert_eq!(general["effective"], "便宜");
+    assert_eq!(general["source"], "subagent_default");
+
+    // 引用表：删除提示据此生成（少一项就会出现「删了才发现某用途指向它」）
+    assert_eq!(body["model_references"]["便宜"][0], "子代理默认");
+    assert_eq!(body["model_references"]["默认"][0], "子代理：research");
+
+    // 思考可选项由后端下发（前端不硬编码预算表）
+    assert_eq!(body["thinking"]["modes"][0], "on");
+    assert_eq!(body["thinking"]["efforts"][3], "max");
+    assert_eq!(body["thinking"]["budgets"]["max"], 16384);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `PUT` 能写子代理模型，且**省略该字段不动它**（与 `skills_dir` 同口径）。
+#[tokio::test]
+async fn 设置写入支持子代理模型且省略即不动() {
+    let (state, dir) = crate::test_support::state("settings-subagent-put");
+    // 先写一份
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(SettingsPut {
+            skills_dir: None,
+            llm_models: Some(vec![settings_model("A", "http://a")]),
+            llm_active: Some("A".into()),
+            subagent_models: Some(crate::subagent_models::SubagentModels {
+                default: "A".into(),
+                types: Default::default(),
+            }),
+            lan_enabled: None,
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(crate::subagent_models::load(&state.db).default, "A");
+
+    // 省略 `subagent_models` → 不得被清空（它就是「不动这一项」）
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(SettingsPut {
+            skills_dir: None,
+            llm_models: None,
+            llm_active: Some("A".into()),
+            subagent_models: None,
+            lan_enabled: None,
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::subagent_models::load(&state.db).default,
+        "A",
+        "省略字段必须是「不动」，否则前端一次局部保存就会静默清空子代理模型"
+    );
+
+    // 显式传空配置 → 清空
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(SettingsPut {
+            skills_dir: None,
+            llm_models: None,
+            llm_active: None,
+            subagent_models: Some(crate::subagent_models::SubagentModels::default()),
+            lan_enabled: None,
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert!(crate::subagent_models::load(&state.db).is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 测试用最小模型配置（字段多了以后不再逐处重复字面量）。
+fn settings_model(name: &str, base: &str) -> crate::settings::ModelCfg {
+    crate::settings::ModelCfg {
+        name: name.into(),
+        base_url: base.into(),
+        model: format!("{name}-id"),
+        ..crate::settings::ModelCfg::default()
+    }
+}
