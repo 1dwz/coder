@@ -265,6 +265,7 @@ mod tests {
                     | "wait_task"
                     | "get_task_output"
                     | "kill_task"
+                    | "ask_user_question"
             )
         };
         for name in crate::tools::BuiltinTools::builtin_tool_names() {
@@ -295,6 +296,9 @@ mod tests {
             "update_plan",
             "finish_task",
             "spawn_subagent",
+            // 提问只读地作用于「人的注意力」，不改本机任何状态；只读模式下恰恰最需要它
+            // （先摸清现状、把需要拍板的取舍问清楚，再给方案）。
+            "ask_user_question",
         ] {
             assert!(!p.blocked(name), "只读模式不应误伤读类/规划类工具: {name}");
         }

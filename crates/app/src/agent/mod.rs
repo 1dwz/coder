@@ -1178,7 +1178,15 @@ async fn execute_tool_round(
             block_type: "tool".into(),
             parent_id: None,
             status: "running".into(),
-            data: serde_json::json!({"call_id": call.id, "tool": call.function.name, "args": args}),
+            // `run_id` 必须随块下发：工具块是**运行期唯一的渲染来源**（`App.jsx` 在
+            // `busy && blocks.length > 0` 时只渲染 blocks），而交互式工具卡片要拿它
+            // 去 `POST /api/runs/:id/answer`。缺了它，卡片就只能显示「无法提交」。
+            data: serde_json::json!({
+                "call_id": call.id,
+                "run_id": sink.run_id(),
+                "tool": call.function.name,
+                "args": args,
+            }),
         }) {
             return false; // DB 故障：以 error 收尾（非连接断开，任务不再被客户端影响）
         }
@@ -1433,6 +1441,24 @@ async fn execute_tool_round(
         // - `run_command` 设了 `kill_on_drop(true)`，其子进程会随之被杀（无泄漏）；
         // - `wait_task` 自身已感知取消并返回说明，不会走到这里被 drop；
         // - 其余工具（读文件/编辑/MCP/插件）drop 只放弃等待，无副作用残留。
+        // 本调用的执行上下文（在工具轮共享的 `tool_ctx` 基础上补一层「这是哪一次调用」）。
+        //
+        // 为什么必须逐调用构造：`ask_user_question` 要把用户的回答投给**正在等待的那一次
+        // 工具调用**，而 `call_id` 是每次调用独有的（同一个 ctx 无法表达）。其余字段
+        // 原样继承，工具看到的行为与之前完全一致。
+        //
+        // 只在主会话挂上通道（`allow_subagents`）：子代理 run 没有独立的交互界面
+        // （前端只订阅主会话的事件流，见 `crate::ask` 的模块文档），给它通道只会白等到
+        // 超时——不挂时工具会立刻如实拒绝并给出替代做法。
+        let call_ctx = if allow_subagents {
+            tool_ctx.clone().with_ask(crate::ask::AskHandle {
+                registry: std::sync::Arc::clone(state.tools.ask_registry()),
+                run_id: sink.run_id().to_string(),
+                call_id: call.id.clone(),
+            })
+        } else {
+            tool_ctx.clone()
+        };
         let result = tokio::select! {
             biased;
             _ = sink.cancelled_changed() => {
@@ -1484,7 +1510,7 @@ async fn execute_tool_round(
                                 Some(v) => Ok(v),
                                 None => {
                                     let resolved = normalize_fs_tool_name(&tool_name);
-                                    Ok(state.tools.execute(&resolved, args, &tool_ctx).await)
+                                    Ok(state.tools.execute(&resolved, args, &call_ctx).await)
                                 }
                             }
                         }

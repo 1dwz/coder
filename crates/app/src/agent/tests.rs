@@ -2187,6 +2187,7 @@ async fn 收窄后未列入的工具既不下发也不能执行() {
         "use_skill",
         "spawn_subagent",
         "mcp_reconnect",
+        "ask_user_question",
     ] {
         assert!(
             !names.iter().any(|n| n == banned),
@@ -3194,4 +3195,184 @@ fn 子代理协作段不越过has_runner判据() {
         subagents_dispatchable(true, &all),
         "下发集合与上下文段判据必须同值"
     );
+}
+
+/// 端到端：`ask_user_question` 必须**真的阻塞**，并把用户的回答作为工具结果交给模型。
+///
+/// 覆盖本功能的全部价值所在（链路任一环断开都表现为「提问没人能答」或「答了模型看不到」）：
+///   假 LLM 发出提问工具调用 → 事件流里出现带 `run_id` 的工具块（前端据此渲染卡片并提交）
+///   → 回答投递唤醒挂起的工具调用 → 工具返回 → 答案进入**下一次**请求的 tool 消息。
+///
+/// 断言顺序刻意如此：先在「提问已挂起、尚未作答」的窗口里查事件日志（run 终态时重型事件
+/// 会被回收，那时就查不到了），再投递回答，最后看模型是否真的收到了答案。
+#[tokio::test]
+async fn 提问工具阻塞等待回答并把回答交给模型() {
+    let (state, dir) = test_state("ask-e2e");
+    enable_all_tools(&dir);
+    let stub = stub_llm(vec![
+        sse_tool_call_id(
+            "call_ask",
+            "ask_user_question",
+            serde_json::json!({
+                "questions": [{
+                    "question": "用哪种鉴权？",
+                    "header": "鉴权",
+                    "options": [
+                        {"label": "Cookie", "description": "浏览器自动携带"},
+                        {"label": "Bearer", "description": "需要显式带上头"}
+                    ]
+                }]
+            }),
+        ),
+        sse_finish_task(None, "已按用户选择的 Bearer 实现"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "帮我定一个鉴权方式");
+
+    let running = spawn_run(state.clone(), run_id.clone(), true);
+
+    // ── 窗口一：提问已挂起、用户尚未作答 ────────────────────────────────
+    // 工具进入等待的唯一可靠信号是注册表里出现挂起项（比 sleep 猜时间稳）。
+    let reg = std::sync::Arc::clone(state.tools.ask_registry());
+    for _ in 0..300 {
+        if reg.stats().pending == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(reg.stats().pending, 1, "工具必须真的挂起等待用户作答");
+    // 工具块必须带 `run_id`：前端在运行期只渲染 blocks，卡片全靠它去 POST 回答。
+    let events: Vec<serde_json::Value> = state
+        .db
+        .list_run_events(&run_id, 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| serde_json::from_str(&e.payload).ok())
+        .collect();
+    let tool_block = events
+        .iter()
+        .find(|e| {
+            e["type"] == "block_start"
+                && e["block_type"] == "tool"
+                && e["data"]["call_id"] == "call_ask"
+        })
+        .expect("应有工具块事件（前端据此渲染提问卡）");
+    assert_eq!(
+        tool_block["data"]["run_id"], run_id,
+        "工具块必须带 run_id，否则卡片无法提交: {tool_block}"
+    );
+    assert_eq!(
+        tool_block["data"]["args"]["questions"][0]["header"], "鉴权",
+        "问题必须原样下发到前端: {tool_block}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "tool_start" && e["tool"] == "ask_user_question"),
+        "应有 tool_start 事件"
+    );
+    // 挂起期间不得有第二次请求：这正是「阻塞」的含义（旧行为是模型自问自答往下做）
+    assert_eq!(stub.requests().len(), 1, "工具挂起期间不得继续请求模型");
+
+    // ── 窗口二：用户作答 ──────────────────────────────────────────────
+    reg.submit(
+        "call_ask",
+        &run_id,
+        &crate::ask::Submission {
+            answers: vec![crate::ask::AnswerReq {
+                question_index: 0,
+                selected: vec!["Bearer".into()],
+                custom: String::new(),
+            }],
+            ..Default::default()
+        },
+    )
+    .expect("回答必须被投递给挂起的提问");
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("作答后任务必须继续跑完")
+        .expect("任务不应 panic");
+
+    assert_eq!(
+        state.db.get_run(&run_id).unwrap().unwrap().status,
+        "done",
+        "任务应以正常终态结束"
+    );
+    // 答案必须以**工具结果**落到消息里（刷新 / 重开会话后模型仍看得到）
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let tool_msg = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_ask"))
+        .expect("应有 ask_user_question 的工具结果");
+    let body = tool_msg.tool_result.clone().unwrap_or_default();
+    // 工具结果本身是 JSON（`{ok, output, duration_ms}`），问答对在 `output` 里。
+    let result: serde_json::Value = serde_json::from_str(&body).expect("工具结果应是 JSON");
+    assert_eq!(result["ok"], serde_json::json!(true), "提问应成功: {body}");
+    let out = result["output"].as_str().unwrap_or_default().to_string();
+    assert!(
+        out.contains("\"用哪种鉴权？\" = \"Bearer\""),
+        "工具结果必须回填问答对: {out}"
+    );
+    // 且真的进了下一次 LLM 请求（模型据此决策，而不是只落到库里）
+    assert!(
+        stub.contents_of(1, "tool").contains("Bearer"),
+        "答案必须进入下一轮请求: {}",
+        stub.contents_of(1, "tool")
+    );
+    // 挂起项已释放（7x24 有界性的直接观测点）
+    assert_eq!(reg.stats().pending, 0, "提问结束后不得残留挂起项");
+    assert_eq!(reg.stats().answered_total, 1);
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 端到端：子代理拿不到交互通道，调用 `ask_user_question` 必须**立刻**如实拒绝，
+/// 而不是挂到超时（那会把子代理和父任务一起拖住 30 分钟）。
+#[tokio::test]
+async fn 子代理调用提问工具被明确拒绝而不是挂到超时() {
+    let (state, dir) = test_state("ask-subagent-e2e");
+    enable_all_tools(&dir);
+    let stub = stub_llm(vec![
+        sse_tool_call_id(
+            "call_ask",
+            "ask_user_question",
+            serde_json::json!({
+                "questions": [{
+                    "question": "用哪种鉴权？",
+                    "header": "鉴权",
+                    "options": [
+                        {"label": "Cookie", "description": "浏览器自动携带"},
+                        {"label": "Bearer", "description": "需要显式带上头"}
+                    ]
+                }]
+            }),
+        ),
+        sse_finish_task(None, "子代理已按自己的判断继续"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "子代理里问一句");
+
+    // allow_subagents = false 就是子代理路径（`run_subagent`）
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        spawn_run(state.clone(), run_id.clone(), false),
+    )
+    .await
+    .expect("不得挂住：无交互界面时必须立刻返回")
+    .expect("任务不应 panic");
+
+    assert_eq!(state.tools.ask_registry().stats().pending, 0);
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let tool_msg = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_ask"))
+        .expect("应有工具结果（拒绝也必须是可读的结果，保持 calls↔results 配对）");
+    let body = tool_msg.tool_result.clone().unwrap_or_default();
+    assert!(body.contains("没有交互界面"), "必须如实说明原因: {body}");
+    assert!(body.contains("交付说明"), "必须给出替代做法: {body}");
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

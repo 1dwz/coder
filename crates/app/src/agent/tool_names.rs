@@ -88,6 +88,7 @@ pub(super) fn normalize_fs_tool_name(name: &str) -> String {
         "wait_task",
         "get_task_output",
         "kill_task",
+        "ask_user_question",
     ];
     let raw = name.trim();
     let n = raw.to_lowercase();

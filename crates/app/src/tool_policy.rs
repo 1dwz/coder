@@ -124,6 +124,10 @@ pub fn group_of(name: &str) -> &'static str {
     match name {
         "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" => "文件",
         "run_command" | "run_background" | "wait_task" | "get_task_output" | "kill_task" => "命令",
+        // 与人交互的工具单独成组：它不改变本机任何状态，能力属性与「文件 / 命令」都不同，
+        // 混进「扩展能力」会让用户以为它和 MCP / 技能是一类东西（要不要让它提问，
+        // 是一个关于「我是否愿意被打断」的偏好决定）。
+        "ask_user_question" => "交互",
         _ => "扩展能力",
     }
 }
@@ -1486,6 +1490,8 @@ mod tests {
         assert_eq!(group_of("search_code"), "文件");
         assert_eq!(group_of("run_command"), "命令");
         assert_eq!(group_of("use_skill"), "扩展能力");
+        // 交互类单独成组：前端 `GROUP_ORDER` 里也要有它，否则会落到末尾（顺序不稳定）
+        assert_eq!(group_of("ask_user_question"), "交互");
     }
 
     /// 本仓库自己的配置**不得收窄任何受管辖工具**。

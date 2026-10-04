@@ -1,5 +1,6 @@
 {
   "tools": [
+    "ask_user_question",
     "edit_file",
     "get_task_output",
     "kill_task",

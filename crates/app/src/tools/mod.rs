@@ -44,6 +44,16 @@ pub struct ToolContext {
     /// 取消检查（`agent.rs` 每条工具调用之前）根本没有机会被求值。信号经带外通道传入，
     /// 与工具参数 args 完全无关，外部 MCP / 插件工具拿不到它（也不该拿到）。
     pub cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// 交互式工具（`ask_user_question`）的投递通道：**只有存在交互界面的执行环境**才有。
+    ///
+    /// 语义上这是「本工具调用可以被人在界面上作答」这一能力，而不是「有哪些工具可用」：
+    /// - 主会话（用户正开着页面）→ `Some(handle)`，`ask_user_question` 才能登记等待；
+    /// - 子代理 run → `None`（前端只订阅主会话的事件流，子代理没有独立的提问通道）；
+    /// - 无 run 上下文（单测 / 直接调用）→ `None`。
+    ///
+    /// 用 `None` 而不是「等超时」表达「没有界面」：让工具**立刻**如实拒绝并给出替代做法，
+    /// 而不是让 agent 空等到超时。判据在 `agent::execute_tool_round`（唯一构造点）。
+    pub ask: Option<crate::ask::AskHandle>,
 }
 
 impl ToolContext {
@@ -52,12 +62,20 @@ impl ToolContext {
             cwd: cwd.into(),
             vision,
             cancel: None,
+            ask: None,
         }
     }
 
     /// 附加取消信号（链式，构造处一行接入，避免每个调用点都写全结构体字面量）。
     pub fn with_cancel(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// 附加「可被用户在界面上作答」的投递通道（链式，仅主会话的工具轮使用）。
+    /// 语义与调用点见字段文档；子代理 / 无 run 上下文不得调用它。
+    pub fn with_ask(mut self, ask: crate::ask::AskHandle) -> Self {
+        self.ask = Some(ask);
         self
     }
 
@@ -86,10 +104,12 @@ impl ToolContext {
     }
 }
 
-/// 内置工具集：shell 探测（进程启动时确定一次）+ 后台任务管理器（进程存活期内有效）。
+/// 内置工具集：shell 探测（进程启动时确定一次）+ 后台任务管理器（进程存活期内有效）
+/// + 用户提问注册表（跨请求共享，见 [`crate::ask`]）。
 pub struct BuiltinTools {
     sh: Arc<ShellInfo>,
     tm: Arc<TaskManager>,
+    ask: Arc<crate::ask::AskRegistry>,
 }
 
 impl BuiltinTools {
@@ -99,11 +119,22 @@ impl BuiltinTools {
         Self {
             sh: Arc::new(sh),
             tm: Arc::new(TaskManager::new()),
+            ask: crate::ask::AskRegistry::new(),
         }
     }
 
+    /// 用户提问注册表。
+    ///
+    /// 挂在工具集上而不是 `AppState` 上：提问的**唯一**产生者是内置工具
+    /// （`ask::execute` 经 `ToolContext` 拿到句柄），唯一消费者是回答端点；
+    /// 挂在工具集上使「工具注册的通道」与「路由投递的通道」是同一个对象，
+    /// 不存在两处各持一份、互相收不到对方信号的中间态。
+    pub fn ask_registry(&self) -> &Arc<crate::ask::AskRegistry> {
+        &self.ask
+    }
+
     /// 全部内置工具定义（read_file / write_file / list_dir + edit_file + search_code +
-    /// shell 五件套）。
+    /// shell 五件套 + ask_user_question）。
     /// 注意：`edit_file` 由 [`edit::def`] 提供（增强编辑引擎），`search_code` 由
     /// [`search::def`] 提供，`fs::defs()` 两者都不含。
     ///
@@ -115,6 +146,7 @@ impl BuiltinTools {
             .chain(std::iter::once(edit::def()))
             .chain(std::iter::once(search::def()))
             .chain(shell_defs())
+            .chain(std::iter::once(crate::ask::tool_def_def()))
             .collect()
     }
 
@@ -129,6 +161,7 @@ impl BuiltinTools {
             .chain(std::iter::once(edit::def()))
             .chain(std::iter::once(search::def()))
             .chain(shell_defs())
+            .chain(std::iter::once(crate::ask::tool_def_def()))
             .map(|d| d.name)
             .collect()
     }
@@ -228,6 +261,15 @@ impl BuiltinTools {
             "wait_task" => tasks::wait_task(&self.tm, &args, ctx).await,
             "get_task_output" => tasks::get_task_output(&self.tm, &args).await,
             "kill_task" => tasks::kill_task(&self.tm, &args).await,
+            // 交互式工具：会一直等到用户作答（或超时/取消），时限取自 ask 模块的唯一常量。
+            crate::ask::TOOL_NAME => {
+                crate::ask::execute(
+                    ctx,
+                    &args,
+                    std::time::Duration::from_secs(crate::ask::ANSWER_TIMEOUT_SECS),
+                )
+                .await
+            }
             other => common::ExecuteResponse::err(format!("未知工具: {other}")),
         }
     }
@@ -354,6 +396,7 @@ mod tests {
             "wait_task",
             "get_task_output",
             "kill_task",
+            "ask_user_question",
         ];
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, expected.to_vec());
