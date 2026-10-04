@@ -189,6 +189,9 @@ export function BlockRenderer({ block, blocks }) {
       id: block.id, role: 'tool', call_id: d.call_id, tool_name: d.tool,
       tool_args: JSON.stringify(args), tool_result: toolResult,
       running: block.status !== 'done', elapsed_ms: d.elapsed_ms,
+      // 交互式工具（ask_user_question）要拿 run_id 去 POST 回答；它是后端随工具块下发的
+      // （`data.run_id`），不是前端猜出来的。缺它时卡片会明确说明无法提交。
+      run_id: d.run_id,
     }} />
   }
   if (block.type === 'subagent') return null

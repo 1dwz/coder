@@ -27,3 +27,4 @@ export const IcoPin = ({ filled, size = 13 }) => (
 export const IcoSidebar = (p) => <Svg {...p}><rect x="3" y="4" width="18" height="16" rx="3" /><path d="M9.5 4v16" /></Svg>
 export const IcoBrain = (p) => <Svg {...p}><path d="M12 5a3 3 0 0 0-3 3v.5A2.5 2.5 0 0 0 7 11a2.5 2.5 0 0 0 .6 5A3 3 0 0 0 12 19V5z" /><path d="M12 5a3 3 0 0 1 3 3v.5A2.5 2.5 0 0 1 17 11a2.5 2.5 0 0 1-.6 5A3 3 0 0 1 12 19" /></Svg>
 export const IcoUp = (p) => <Svg strokeWidth="2.2" {...p}><path d="M12 19V5M5 12l7-7 7 7" /></Svg>
+export const IcoQuestion = (p) => <Svg {...p}><circle cx="12" cy="12" r="9" /><path d="M9.4 9.4a2.6 2.6 0 0 1 5.1.7c0 1.7-2.5 1.9-2.5 3.4" /><path d="M12 17.1v.3" /></Svg>

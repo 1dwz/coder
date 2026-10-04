@@ -21,7 +21,7 @@ export function gateDotClass(mark) {
 }
 
 /// 分组显示顺序（分组名与后端 `tool_policy::group_of` 逐字一致）。
-export const GROUP_ORDER = ['文件', '命令', '扩展能力']
+export const GROUP_ORDER = ['文件', '命令', '交互', '扩展能力']
 /// 后端未归类工具的兜底分组名（与 `group_of` 的 `_` 分支同值）。
 export const FALLBACK_GROUP = '扩展能力'
 
@@ -288,6 +288,7 @@ const REMOVAL_HINTS = {
   use_skill: '取消 use_skill：技能目录不会被加载，技能类工作流不可用',
   spawn_subagent: '取消 spawn_subagent：模型不能派发子代理',
   mcp_reconnect: '取消 mcp_reconnect：模型不能重连失败的 MCP server（server 本身仍可在「MCP 服务器」分区操作）',
+  ask_user_question: '取消 ask_user_question：模型不能再就偏好/取舍向你提问，遇到只有人能定的问题只能按自己的假设往下做（并在结论里说明假设）',
 }
 
 /// 未启用清单（协议工具恒开，因此勾选为空 ≠ 什么都不剩）。

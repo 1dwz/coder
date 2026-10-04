@@ -65,12 +65,16 @@ t('从 catalog 分组：分组顺序固定、组内按名字排序、乱序输�
     cat('edit_file', '文件'),
     cat('wait_task', '命令'),
     cat('use_skill', '扩展能力'),
+    // 交互类（ask_user_question）：新分组必须出现在夹具里，否则「顺序 == GROUP_ORDER」
+    // 这条断言会在新增分组时变成假绿（缺席的分组不会出现在结果里）
+    cat('ask_user_question', '交互'),
   ]
   const groups = groupCatalog(shuffled)
   assert.deepEqual(groups.map((g) => g.group), GROUP_ORDER, '分组顺序固定')
   assert.deepEqual(groups[0].items.map((i) => i.name), ['edit_file', 'list_dir', 'write_file'])
   assert.deepEqual(groups[1].items.map((i) => i.name), ['run_command', 'wait_task'])
-  assert.deepEqual(groups[2].items.map((i) => i.name), ['spawn_subagent', 'use_skill'])
+  assert.deepEqual(groups[2].items.map((i) => i.name), ['ask_user_question'])
+  assert.deepEqual(groups[3].items.map((i) => i.name), ['spawn_subagent', 'use_skill'])
   // 换一种输入顺序，结果必须逐字相同（React key 抖动会让复选框丢焦点）
   const reversed = [...shuffled].reverse()
   assert.deepEqual(groupCatalog(reversed), groups)

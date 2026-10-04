@@ -228,6 +228,20 @@ export const startChat = (sessionId, content, images, mode) =>
   })
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
+
+/// 提交对 `ask_user_question` 的回答（唤醒那个正在阻塞的工具调用）。
+///
+/// `payload` 与后端 `ask::Submission` 同形：`{ call_id, cancelled, note, answers }`
+/// （构造见 `askCard.js::buildSubmission` / `buildDecline`，不要手写）。
+///
+/// 失败语义（后端状态码）：409 = 该提问已结束（已回答/已超时/服务重启过），
+/// 400 = 载荷不合法（选项过期），404 = 任务不存在。三者都是**不可重试**的，
+/// 调用方应刷新视图而不是重发。
+export const answerAsk = (runId, payload) =>
+  api(`/api/runs/${encodeURIComponent(runId)}/answer`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 /**
  * 任务轻量状态（**不建流**）：`{ id, status, phase, seq, terminal, error }`。
  *

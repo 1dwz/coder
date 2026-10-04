@@ -2009,6 +2009,10 @@ export default function App() {
           id: ev.call_id ? `t-${turnId}-${ev.call_id}` : `t-${turnId}-n${keySeq}`,
           role: 'tool', call_id: ev.call_id,
           tool_name: ev.tool, tool_args: JSON.stringify(ev.args), running: true, started_at: startedAt,
+          // 本回合所属 run：交互式工具（ask_user_question）要拿它去 POST 回答。
+          // 取 `activeRunRef`（本端正在订阅的 run），不是从事件里猜——后端也会随工具块
+          // 下发同一个值（见 `messages.jsx::BlockRenderer`），两条渲染路径都有它。
+          run_id: activeRunRef.current,
         })
         if ((copy[idx].content || '').length > 0) {
           copy[idx] = { ...copy[idx], streaming: false }

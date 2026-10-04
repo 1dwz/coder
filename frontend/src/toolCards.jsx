@@ -11,11 +11,16 @@ import React, { useEffect, useRef, useState } from 'react'
 import { parseChangeSets, summarize, diffLines, compactDiff } from './toolDiff.js'
 import { parseJson, fmtDuration } from './format.js'
 import { parseExternalToolName } from './blocks.js'
-import { CodeBlock } from './markdown.jsx'
+import { CodeBlock, Markdown } from './markdown.jsx'
+import { answerAsk } from './api.js'
 import {
-  IcoTerminal, IcoFile, IcoEdit, IcoFolder, IcoWrench, IcoClock, IcoChevron,
+  TOOL_NAME as ASK_TOOL, CUSTOM_LABEL as ASK_CUSTOM_LABEL, parseAsk, createDraft,
+  toggleOption, setCustom, setNote, hasAnswer, buildSubmission, buildDecline, summarizeAnswers,
+} from './askCard.js'
+import {
+  IcoTerminal, IcoFile, IcoEdit, IcoFolder, IcoWrench, IcoClock, IcoChevron, IcoQuestion,
 } from './icons.jsx'
-const TOOL_ICONS = { terminal: IcoTerminal, file: IcoFile, pencil: IcoEdit, folder: IcoFolder, tool: IcoWrench, clock: IcoClock }
+const TOOL_ICONS = { terminal: IcoTerminal, file: IcoFile, pencil: IcoEdit, folder: IcoFolder, tool: IcoWrench, clock: IcoClock, question: IcoQuestion }
 const TOOL_META = {
   run_command: { label: '运行命令', icon: 'terminal', kind: 'command', key: 'command' },
   run_background: { label: '后台运行命令', icon: 'terminal', kind: 'command', key: 'command' },
@@ -30,6 +35,7 @@ const TOOL_META = {
   spawn_subagent: { label: '派发子代理', icon: 'tool', kind: 'subagent' },
   update_plan: { label: '更新任务计划', icon: 'tool', kind: 'plan' },
   finish_task: { label: '结束任务', icon: 'tool', kind: 'name', key: 'summary', prefix: '结论' },
+  ask_user_question: { label: '询问用户', icon: 'question', kind: 'ask' },
 }
 
 /// 旧版历史记录的 tool 消息没存 tool_args，从同组 assistant 消息的 tool_calls 里按 call_id 回填，
@@ -256,6 +262,176 @@ function EditDiff({ change, index, total }) {
   )
 }
 
+/// 用户提问卡（`ask_user_question`）：模型提出 1-4 个选择题，工具**阻塞**等待用户作答。
+/// 全仓唯一需要用户交互的工具卡（其余都是只读展示）。
+///
+/// 数据来源与其它卡片完全一致，因此**不需要新的事件类型**：
+/// - 问题清单来自 `tool_start` 的 `args.questions`（后端校验通过后才会走到这里）；
+/// - `tool_result` 一出现就代表提问已经结束（作答 / 拒绝 / 超时 / 无交互界面被拒），
+///   卡片随即切成只读视图——`res.output` / `res.error` 是后端的权威原文，
+///   前端不解析它、只展示它（刷新后本地草稿没了，靠这段原文仍能还原「答了什么」）。
+///
+/// 提交地址用 `msg.run_id`（后端随工具块与 `tool_start` 一起下发）。缺它时**不渲染
+/// 可点的按钮**，而是说明缺什么——一个点了没反应的按钮比没有按钮更糟。
+function AskCard({ msg, questions, res, done }) {
+  const [draft, setDraft] = useState(() => createDraft(questions))
+  const [phase, setPhase] = useState('idle')   // idle | sending | sent | error
+  const [err, setErr] = useState('')
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const startRef = useRef(Date.now())
+
+  // 等待中每秒刷新计时：让用户看见「它确实在等我」，而不是一个静止的卡片
+  useEffect(() => {
+    if (done) return
+    const t = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [done])
+
+  const runId = msg.run_id
+  const locked = phase === 'sending' || phase === 'sent'
+  const submit = async (payload) => {
+    setPhase('sending')
+    setErr('')
+    try {
+      await answerAsk(runId, { call_id: msg.call_id, ...payload })
+      setPhase('sent')
+    } catch (e) {
+      // 后端 409/400/404 都是不可重试的（提问已结束 / 载荷过期 / 任务不存在），
+      // 因此只如实显示原因，不自动重发。
+      setPhase('error')
+      setErr(String(e?.message || e))
+    }
+  }
+
+  const Icon = IcoQuestion
+  const stateNode = done ? (
+    <span className="state">
+      {res?.ok === false
+        ? <span className="err-text">✗ 未作答{msg.elapsed_ms != null ? ` · ${fmtDuration(msg.elapsed_ms)}` : ''}</span>
+        : <span className="ok-text">✓ 已回答{msg.elapsed_ms != null ? ` · ${fmtDuration(msg.elapsed_ms)}` : ''}</span>}
+    </span>
+  ) : (
+    <span className="state running">
+      <span className="spinner" />
+      {phase === 'sent' ? '已提交，等待模型继续' : `等待你的回答 · ${fmtDuration(nowMs - startRef.current)}`}
+    </span>
+  )
+
+  return (
+    <div className={`tool ask-tool ${done ? 'settled' : 'pending'}`}>
+      <div className="tool-row">
+        <span className="ico"><Icon /></span>
+        <span className="label">询问用户</span>
+        <span className="meta">{questions.length} 个问题</span>
+        {stateNode}
+      </div>
+      <div className="ask-body">
+        {done ? (
+          <>
+            <AskAnswers lines={summarizeAnswers(draft, questions)} />
+            <pre className={`result-preview${res?.ok === false ? ' ask-declined' : ''}`}>
+              {(res?.ok === false ? res.error : res.output) || '（提问已结束）'}
+            </pre>
+          </>
+        ) : (
+          <>
+            {questions.map((q, qi) => {
+              const a = draft.answers[qi] || { selected: [], custom: '' }
+              const preview = !q.multiSelect
+                ? (q.options.find((o) => o.label === a.selected[0]) || {}).preview
+                : ''
+              return (
+                <div key={qi} className="ask-question">
+                  <div className="ask-q-head">
+                    {q.header && <span className="ask-q-chip">{q.header}</span>}
+                    <span className="ask-q-text">{q.question}</span>
+                    {q.multiSelect && <span className="ask-q-multi">可多选</span>}
+                  </div>
+                  <div className="ask-options">
+                    {q.options.map((o) => {
+                      const on = a.selected.includes(o.label)
+                      return (
+                        <label key={o.label} className={`ask-option${on ? ' on' : ''}`}>
+                          <input
+                            type={q.multiSelect ? 'checkbox' : 'radio'}
+                            checked={on}
+                            disabled={locked}
+                            onChange={() => setDraft((d) => toggleOption(d, qi, o.label, q.multiSelect))}
+                          />
+                          <span className="ask-option-main">
+                            <span className="ask-option-label">{o.label}</span>
+                            {o.description && <span className="ask-option-desc">{o.description}</span>}
+                          </span>
+                        </label>
+                      )
+                    })}
+                    <div className={`ask-option ask-option-custom${a.custom.trim() ? ' on' : ''}`}>
+                      <span className="ask-option-label">{ASK_CUSTOM_LABEL}</span>
+                      <input
+                        type="text"
+                        className="ask-custom-input"
+                        value={a.custom}
+                        disabled={locked}
+                        placeholder="直接输入你的答案（填了就以此为准）"
+                        onChange={(e) => setDraft((d) => setCustom(d, qi, e.target.value))}
+                      />
+                    </div>
+                  </div>
+                  {preview && <div className="ask-preview"><Markdown text={preview} /></div>}
+                </div>
+              )
+            })}
+            <textarea
+              className="ask-note"
+              rows={2}
+              value={draft.note}
+              disabled={locked}
+              placeholder="补充说明（可选）：选项之外的要求、约束或原因都可以写在这里"
+              onChange={(e) => setDraft((d) => setNote(d, e.target.value))}
+            />
+            {err && <div className="ask-error">提交失败：{err}</div>}
+            {!runId && (
+              <div className="ask-error">
+                缺少任务标识（run_id），无法提交回答。请刷新页面重试；不提交的话，该提问会在超时后自动作废，
+                模型将自行决策并在结论里说明假设。
+              </div>
+            )}
+            <div className="ask-actions">
+              <span className="ask-hint">模型会一直等到你作答</span>
+              <button
+                className="ask-btn"
+                disabled={!runId || locked}
+                onClick={() => submit(buildDecline(draft))}
+              >拒绝回答</button>
+              <button
+                className="ask-btn primary"
+                disabled={!runId || locked || !hasAnswer(draft)}
+                onClick={() => submit(buildSubmission(draft))}
+              >提交回答</button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/// 本地作答摘要（每题一行）。提交后到 `tool_result` 到达之间显示，让用户核对「我选的是这个」。
+/// 刷新后本地草稿为空 → 整块不渲染，此时以后端原文为准。
+function AskAnswers({ lines }) {
+  if (!lines.length) return null
+  return (
+    <div className="ask-answers">
+      {lines.map((l, i) => (
+        <div key={i} className="ask-answer">
+          <span className="ask-answer-q">{l.question}</span>
+          <span className="ask-answer-a">{l.answer}{l.custom ? <em>（自行输入）</em> : null}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 /// 工具调用行。`React.memo`：历史里的工具行数量巨大（实测单会话 2260 条），
 /// 而它仅在自身 `msg` 变化时才需要重渲染——不加 memo 时，`App` 任一无关 state 变化
 /// （打字机 tick、输入框键入）都会让全部工具行重解析 `tool_args`/`tool_result` 并重建
@@ -309,6 +485,12 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
   const bodyShown = bodyText.length > MAX_BODY_CHARS ? `${bodyText.slice(0, MAX_BODY_CHARS)}\n…（已截断）` : bodyText
   const duration = msg.elapsed_ms ?? (res && res.duration_ms)
 
+  // 交互式提问卡：只在参数形状合法时才接管渲染。非法形状退回下面的通用工具行
+  // （至少把原始参数摆出来），而不是渲染半张点不动的卡片。
+  if (msg.tool_name === ASK_TOOL) {
+    const ask = parseAsk(msg.tool_name, args)
+    if (ask) return <AskCard msg={msg} questions={ask.questions} res={res} done={done} />
+  }
   if (meta.kind === 'subagent' && Array.isArray(args.tasks)) {
     return <SubagentTasks msg={msg} args={args} res={res} />
   }
