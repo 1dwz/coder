@@ -201,68 +201,209 @@ export function bindingsChanged(saved, draft) {
   return ka.some((k, i) => k !== kb[i] || a.subagent_models.types[k] !== b.subagent_models.types[kb[i]])
 }
 
-// ---------------- 思考开关与等级 ----------------
+// ---------------- 思考等级 ----------------
+//
+// **单一维度**：`thinking_level` 取 `off`..`max`，空串 = 不指定（不发送任何思考参数）。
+// 旧实现的「开关 + 等级」两字段已废弃 —— 它天然产生「等级有值但开关是 off」的组合，
+// 也无法表达「这个模型不支持 xhigh」这类能力信息。
 //
 // 语义边界（必须如实呈现在界面上，不得对未生效的能力做假保证）：
-//   • 「关闭」是真能力：发 `thinking.type = "disabled"`，实测生效（reasoning 帧降为 0）。
-//   • 「跟随上游」（默认）**不发送任何参数**：实测基线里推理模型默认就思考，
-//     显式发 enabled 反而被忽略——所以「开」的正确实现就是不干预。
-//   • 等级按 OpenAI / Anthropic 惯例发 `reasoning_effort` + `thinking.budget_tokens`；
-//     实测本机网关忽略它们，因此**只能**说「取决于上游是否支持」。
+//   • 「不指定」（默认）不发送任何思考参数：实测基线下推理模型默认就思考，
+//     显式发 enabled 反而被忽略 —— 不干预才是「开」。
+//   • 「关闭」要发**上游认的关闭形态**；openai 与 string-thinking 没有公认的关闭值，
+//     这两种格式下只能什么都不发（凭空发 `reasoning_effort: "off"` 对多数上游是非法值）。
+//   • 「等级」先按模型声明的能力收敛（`thinking_map`），再按上游格式发对应字段；
+//     认不得的字段一律不发（发一个被静默忽略的字段只会让人以为它生效了）。
 
-/// 思考开关的取值（必须与后端常量逐字一致）。
-export const THINKING_ON = 'on'
-export const THINKING_OFF = 'off'
+/// 等级全集（后端 `thinking.levels` 缺失时的兜底；顺序从低到高，与后端逐字一致）。
+export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
-/// 思考开关的可选项（含各自的后果说明）。
-export function thinkingModes() {
-  return [
-    { value: THINKING_ON, label: '跟随上游（默认）', hint: '不发送任何思考参数；多数推理模型默认就会思考。' },
-    { value: THINKING_OFF, label: '关闭思考', hint: '发送 thinking.type=disabled；对不认该字段的上游无效。' },
-  ]
+/// 等级文案。
+const LEVEL_LABEL = {
+  off: '关闭思考（off）',
+  minimal: 'minimal（最省）',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'xhigh',
+  max: 'max',
 }
 
-/// 思考等级的可选项：空串（不指定）+ 后端下发的等级表（从低到高）。
+/// 发送格式文案（键必须与后端 `thinking::Format` 的取值逐字一致）。
+const FORMAT_LABEL = {
+  auto: '自动探测（按地址与模型名）',
+  openai: 'openai：顶层 reasoning_effort',
+  openrouter: 'openrouter：reasoning.effort',
+  deepseek: 'deepseek：thinking.type + reasoning_effort',
+  together: 'together：reasoning.enabled + reasoning_effort',
+  zai: 'zai / GLM：thinking.type + reasoning_effort',
+  qwen: 'qwen / DashScope：enable_thinking',
+  'string-thinking': 'string-thinking：顶层 thinking 字符串',
+  'chat-template': 'chat-template：chat_template_kwargs',
+}
+
+/// `reasoning_effort` 三态文案。
+const EFFORT_LABEL = {
+  auto: '自动（按上游探测）',
+  on: '总是发送',
+  off: '从不发送',
+}
+
+/// 选项表兜底（后端总是下发，这里只为字段缺失时下拉不至于空白）。
+const FALLBACK = {
+  formats: Object.keys(FORMAT_LABEL),
+  effortModes: Object.keys(EFFORT_LABEL),
+}
+
+/// 按后端下发的取值表归一一个枚举字段；未知值返回空串（由后端归一为默认）。
+function pickEnum(value, list, fallback) {
+  const v = String(value || '').trim().toLowerCase()
+  const all = Array.isArray(list) && list.length ? list : fallback
+  return all.includes(v) ? v : ''
+}
+
+/// 归一思考等级：只接受后端下发的等级。
+/// 手改数据库写入怪值时，前端不得把它当成有效等级显示（那会与后端归一结果不一致）。
+export function normalizeLevel(value, options) {
+  const list = Array.isArray(options?.levels) && options.levels.length ? options.levels : THINKING_LEVELS
+  const v = String(value || '').trim().toLowerCase()
+  return list.includes(v) ? v : ''
+}
+
+/// 解析 `thinking_map` 能力声明，返回 `{ levels, values }`。
 ///
-/// 等级表由后端下发（`thinking.efforts` / `thinking.budgets`），前端不硬编码——
-/// 改预算值只需改 `settings::EFFORT_BUDGETS` 一处。
-export function thinkingEfforts(options) {
-  const list = Array.isArray(options?.efforts) ? options.efforts : []
-  const budgets = options?.budgets || {}
+/// 这是本项目**第二处**允许复刻后端逻辑的地方（第一处是 `purposeRows` 的模型解析链）：
+/// 界面必须显示「保存后会实际发出哪个等级」，而照抄后端算好的结果做不到
+/// （用户改了能力声明还没保存时，后端给不出新值）。规则与后端 `thinking::capability` 对齐，
+/// 由 `settingsModel.test.mjs` 的「思考等级」组守住。
+export function thinkingCapability(spec) {
+  const text = String(spec || '').trim()
+  if (!text) {
+    // 未声明 = 默认支持除 xhigh / max 外的全部等级
+    return { levels: THINKING_LEVELS.filter((l) => l !== 'xhigh' && l !== 'max'), values: {} }
+  }
+  const found = new Map()
+  for (const raw of text.split(/[,;\n]/)) {
+    const item = raw.trim()
+    if (!item) continue
+    const eq = item.indexOf('=')
+    const name = (eq === -1 ? item : item.slice(0, eq)).trim().toLowerCase()
+    if (!THINKING_LEVELS.includes(name)) continue
+    // 没有 `=` = 声明支持（取值用等级名本身）；有 `=` 而值为 `-` / 空 = 显式声明不支持。
+    // 两者必须分开：写成 `null` 统一处理会把「low」误判成「不支持 low」。
+    if (eq === -1) {
+      found.set(name, '')
+      continue
+    }
+    const value = item.slice(eq + 1).trim()
+    found.set(name, value === '-' || value === '' ? null : value)
+  }
+  const levels = []
+  const values = {}
+  for (const l of THINKING_LEVELS) {
+    if (!found.has(l)) continue
+    const v = found.get(l)
+    if (v === null) continue
+    levels.push(l)
+    if (v) values[l] = v
+  }
+  return { levels, values }
+}
+
+/// 把请求的等级收敛到模型声明的等级（复刻后端 `thinking::clamp_level`）：
+/// 先向上找最近的更高等级，再向下找，都没有则 `off`。
+export function clampLevel(level, cap) {
+  const want = String(level || '').trim().toLowerCase()
+  const levels = Array.isArray(cap?.levels) ? cap.levels : []
+  if (!THINKING_LEVELS.includes(want)) return 'off'
+  if (levels.includes(want)) return want
+  const from = THINKING_LEVELS.indexOf(want)
+  for (let i = from + 1; i < THINKING_LEVELS.length; i++) {
+    if (levels.includes(THINKING_LEVELS[i])) return THINKING_LEVELS[i]
+  }
+  for (let i = from - 1; i >= 0; i--) {
+    if (levels.includes(THINKING_LEVELS[i])) return THINKING_LEVELS[i]
+  }
+  return 'off'
+}
+
+/// 一个下拉选项表（后端下发的取值 + 中文文案）。
+function optionList(list, fallback, labels) {
+  const all = Array.isArray(list) && list.length ? list : fallback
+  return all.map((v) => ({ value: v, label: labels[v] || v }))
+}
+
+/// 等级下拉的可选项：空串（不指定）+ 后端下发的等级表（从低到高）。
+export function thinkingLevels(options) {
+  const list = Array.isArray(options?.levels) && options.levels.length ? options.levels : THINKING_LEVELS
   return [
-    { value: '', label: '不指定等级', budget: null },
-    ...list.map((e) => ({ value: e, label: e, budget: budgets[e] ?? null })),
+    { value: '', label: '不指定（跟随上游）' },
+    ...list.map((l) => ({ value: l, label: LEVEL_LABEL[l] || l })),
   ]
 }
 
-/// 某模型当前的思考展示模型（含「关掉时等级被忽略」的如实提示）。
-export function thinkingModel(model, options) {
-  const mode = model?.thinking === THINKING_OFF ? THINKING_OFF : THINKING_ON
-  const opts = thinkingEfforts(options)
-  const effort = opts.some((o) => o.value === (model?.thinking_effort || ''))
-    ? model?.thinking_effort || ''
+export function thinkingFormats(options) {
+  return optionList(options?.formats, FALLBACK.formats, FORMAT_LABEL)
+}
+
+export function thinkingEffortModes(options) {
+  return optionList(options?.effort_modes, FALLBACK.effortModes, EFFORT_LABEL)
+}
+
+/// 界面上一句话说明「保存后会发什么」。
+function thinkingNote({ level, effective, clamped, format, degraded }) {
+  if (degraded) {
+    return '上游拒绝过思考参数，宿主已自动降级为「不发送」；保存一次模型设置会重新尝试。'
+  }
+  if (!level) return '不指定等级：不发送任何思考参数（多数推理模型默认就会思考）。'
+  if (level === 'off') {
+    return (
+      '关闭思考：按格式发送关闭形态；openai 与 string-thinking 没有公认的关闭值，' +
+      '这两种格式下不发送任何参数（等于不干预上游默认）。'
+    )
+  }
+  const clampedHint = clamped
+    ? `（你选的 ${level} 未被该模型声明支持，已回落到最近的可用等级）`
     : ''
-  const selected = opts.find((o) => o.value === effort)
-  const disabled = mode === THINKING_OFF
+  return `将按「${format}」格式发送等级 ${effective}${clampedHint}。`
+}
+
+/// 某模型当前的思考展示模型。
+export function thinkingModel(model, options) {
+  const formats = Array.isArray(options?.formats) && options.formats.length ? options.formats : FALLBACK.formats
+  const effortModes = Array.isArray(options?.effort_modes) && options.effort_modes.length ? options.effort_modes : FALLBACK.effortModes
+  const level = normalizeLevel(model?.thinking_level, options)
+  const cap = thinkingCapability(model?.thinking_map)
+  const effective = level ? clampLevel(level, cap) : ''
+  const clamped = !!level && effective !== level
+  const format = pickEnum(model?.thinking_format, formats, FALLBACK.formats) || 'auto'
+  const effort = pickEnum(model?.effort_mode, effortModes, FALLBACK.effortModes) || 'auto'
+  const degraded = (Array.isArray(options?.degraded) ? options.degraded : []).includes(model?.name)
   return {
-    mode,
+    level,
+    effective,
+    clamped,
+    format,
     effort,
-    // 关掉思考时等级不发送 —— 界面必须把下拉置灰，否则用户会以为「设了 max 又关了思考」
-    // 会有某种特殊效果（实际是等级被完全忽略）。
-    effortDisabled: disabled,
-    effortNote: disabled
-      ? '已关闭思考：等级不会发送（一个请求不能既不想思考、又要思考预算）。'
-      : effort
-        ? `将发送 reasoning_effort=${effort} 与 thinking.budget_tokens=${selected?.budget ?? 0}（是否生效取决于上游是否支持该字段）。`
-        : '不指定等级：只跟随上游默认。',
+    degraded,
+    off: level === 'off',
+    declared: cap.levels,
+    note: thinkingNote({ level, effective, clamped, format, degraded }),
   }
 }
 
-/// 模型设置 payload 里要带上思考两字段（缺字段会被后端按默认处理，等于静默重置）。
+/// 模型设置 payload 里要带上四个思考字段（缺字段会被后端按默认处理 = 静默重置用户的配置）。
+///
+/// 这里**不做**取值校验：后端 `ModelCfg::normalize` 才是唯一权威的归一实现
+/// （前端再归一一次就会与后端分叉）。
 export function thinkingPayload(model) {
-  const mode = model?.thinking === THINKING_OFF ? THINKING_OFF : THINKING_ON
-  const effort = String(model?.thinking_effort || '').trim().toLowerCase()
-  return { thinking: mode, thinking_effort: effort }
+  const str = (v) => String(v ?? '').trim().toLowerCase()
+  return {
+    thinking_level: str(model?.thinking_level),
+    thinking_map: String(model?.thinking_map ?? '').trim(),
+    thinking_format: str(model?.thinking_format),
+    effort_mode: str(model?.effort_mode),
+  }
 }
 
 /// 模型卡上的一行摘要（折叠时显示）。
@@ -277,15 +418,12 @@ export function modelSummary(model, usage, options) {
     id: id || '未配置模型 ID',
     usable,
     refs,
-    // 折叠时的徽标优先级：被引用 > 未启用 > 关闭思考
+    // 折叠时的徽标优先级：被引用 > 未启用 > 思考相关
     flagged: refs.length > 0,
-    thinkingOff: th.mode === THINKING_OFF,
+    thinkingOff: th.off,
+    thinkingEffort: th.effective,
+    thinkingClamped: th.clamped,
+    thinkingDegraded: th.degraded,
   }
 }
 
-/// 思考相关字段的静态自检：`thinking_effort` 只接受后端下发的等级。
-/// 手改数据库写入怪值时，前端不得把它当成有效等级显示（那会与后端归一结果不一致）。
-export function normalizeEffort(value, options) {
-  const v = String(value || '').trim().toLowerCase()
-  return thinkingEfforts(options).some((o) => o.value === v) ? v : ''
-}

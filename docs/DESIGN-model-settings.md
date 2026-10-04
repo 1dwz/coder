@@ -151,21 +151,39 @@ subagent::execute → run_single（在此按 sub.effective_agent() 解析出模�
 
 `load_llm_config` 的 `model_override` 为 `Some` 时按名字取模型（取不到则回落正常链条并 warn）。
 
-### 3.4 思考开关与等级
+### 3.4 思考等级（**已于第二轮重做**，设计取自 pi）
 
-**建模**（`ModelCfg` / `LlmConfig` 同步新增两字段）：
+> 本节原先记录的是首版实现（`thinking` 开关 + `thinking_effort` 等级两个字段 + 预算映射）。
+> 该版本已被推翻：等级现在是**单一维度**，预算整套移除，并新增能力收敛与按格式发送。
+> 当前权威描述在 `docs/CONFIGURATION.md` §1.1.2；本节只保留两条**不能回退**的决策依据。
 
-- `thinking`: `"on"`（默认）| `"off"`
-  - `off` → 发 `"thinking": {"type": "disabled"}`（**实测生效**）
-  - `on` → **不发任何参数**（实测基线默认就思考；发 `enabled` 反而无效）
-- `thinking_effort`: `""`（默认）| `low` | `medium` | `high` | `max`
-  - 非空 → 发 `"reasoning_effort": <值>` + `"thinking": {"type":"enabled","budget_tokens": <映射>}`
-  - 映射：low 1024 / medium 4096 / high 8192 / max 16384（常量表 + 测试）
-  - `thinking == "off"` 时等级**不发送**（开关优先，避免自相矛盾的请求体）
+**首版为什么被推翻**（两条都写下来，免得以后又退回去）：
 
-`ThinkingPlan` 枚举承载归一结果（`Follow` / `Off` / `Effort(&'static str, u32)`），
-`LlmConfig` 用 `ThinkingPlan` 而不是两个裸字符串：**让「等级有值但开关是 off」这种矛盾组合
-在类型上不成立**（parse 时归一）。
+1. **两个字段表达同一件事**：`thinking`（开关）+ `thinking_effort`（等级）天然产生
+   「等级有值但开关是 off」这种必须靠约定排除的组合，且无法描述「这个模型不支持 xhigh」。
+   现代做法（pi `ModelThinkingLevel`）是单维度：`off` 就是最低那一档。
+2. **思考预算是旧玩法**：`budget_tokens` / `thinking_budget` / `thinking_token_budget`
+   在不同上游叫不同名字、且大量上游直接静默忽略。发一个不会生效的字段，
+   比不发更坏——它让用户以为预算生效了。已整套移除（连设置字段都不保留）。
+
+**保留自首版且仍然成立的部分**：
+
+- **400 降级**（`llm::post_chat_request`，流式/非流式共用）：带思考参数收到 400/422 时
+  去掉思考参数重发一次（只降一次）。异构网关对未知字段直接 400 是常见行为，
+  少了它用户看到的会是「以前能用、一开思考就全挂」。
+  现已加强为「被拒一次即记住」：`llm::mark_thinking_rejected` 记录模型名（FIFO 上限 64），
+  后续请求直接按「不发送」构造，不再每个请求白撞一次 4xx；保存模型设置会清掉该记忆。
+- **`reasoning` 与 `reasoning_content` 并列解析**（`StreamDelta`）：只认一个会让那些模型的
+  思考内容被静默丢弃（前端思考块永远为空）。
+
+**当前实现的三条硬规则**（细节见 `crates/app/src/thinking/mod.rs` 与 `CONFIGURATION.md`）：
+
+- 请求的等级先按模型声明的能力收敛（先向上找最近的更高等级，再向下），
+  而不是把一个上游不认的等级直接发出去等它报错。
+- 按上游格式写对应字段（`reasoning_effort` / `thinking.type` / `reasoning.effort` /
+  `enable_thinking` / 顶层字符串 / `chat_template_kwargs`），`auto` 按 `base_url` **与模型 id** 探测。
+- 关闭思考要发**该格式的关闭形态**；`openai` 与 `string-thinking` 没有公认关闭值，
+  只在用户显式写了 `off=值` 时才发。
 
 **400 降级**（`llm/mod.rs`，两条路径共用 helper）：
 

@@ -1713,10 +1713,12 @@ async fn 设置视图带出各用途的生效模型与来源() {
     assert_eq!(body["model_references"]["便宜"][0], "子代理默认");
     assert_eq!(body["model_references"]["默认"][0], "子代理：research");
 
-    // 思考可选项由后端下发（前端不硬编码预算表）
-    assert_eq!(body["thinking"]["modes"][0], "on");
-    assert_eq!(body["thinking"]["efforts"][3], "max");
-    assert_eq!(body["thinking"]["budgets"]["max"], 16384);
+    // 思考可选项与降级状态由后端下发（前端不硬编码等级表/格式表）
+    assert_eq!(body["thinking"]["levels"][0], "off");
+    assert_eq!(body["thinking"]["levels"][6], "max");
+    assert_eq!(body["thinking"]["formats"][0], "auto");
+    assert_eq!(body["thinking"]["effort_modes"][0], "auto");
+    assert!(body["thinking"]["degraded"].is_array());
 
     std::fs::remove_dir_all(&dir).ok();
 }

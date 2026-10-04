@@ -760,23 +760,30 @@ struct PurposeView {
     problems: Vec<String>,
 }
 
-/// 思考配置的可选项（前端据此渲染下拉，不再自己维护一张表）。
+/// 思考配置的可选项与当前状态（前端据此渲染下拉与徽标，不再自己维护一张表）。
 #[derive(serde::Serialize)]
 struct ThinkingOptions {
-    /// 开关取值：第一个是默认（跟随上游）
-    modes: Vec<&'static str>,
-    /// 等级（从低到高；空串 = 不指定等级，已在 modes 的语义里）
-    efforts: Vec<&'static str>,
-    /// 等级 → `budget_tokens`
-    budgets: std::collections::BTreeMap<&'static str, u32>,
+    /// 等级（从低到高）。`off` 是最低那一档 —— 「不指定等级」是**另一个**语义
+    /// （不发送任何思考参数），由前端单独给一项空值。
+    levels: Vec<&'static str>,
+    /// 思考参数的发送格式（含 `auto`）。
+    formats: Vec<&'static str>,
+    /// `reasoning_effort` 三态（`auto` / `on` / `off`）。
+    effort_modes: &'static [&'static str],
+    /// 思考参数被上游 4xx 拒绝、已自动降级的模型名。
+    ///
+    /// 降级是静默的（任务照常成功），不展示出来用户就永远不会知道
+    /// 自己设的等级其实一个字段都没发出去 —— 「失效必须可见」。
+    degraded: Vec<String>,
 }
 
 impl ThinkingOptions {
     fn current() -> Self {
         Self {
-            modes: vec![crate::settings::THINKING_ON, crate::settings::THINKING_OFF],
-            efforts: crate::settings::EFFORTS.to_vec(),
-            budgets: crate::settings::EFFORT_BUDGETS.iter().copied().collect(),
+            levels: crate::thinking::level_names(),
+            formats: crate::thinking::format_names(),
+            effort_modes: crate::thinking::EFFORT_MODES,
+            degraded: crate::llm::thinking_rejected_models(),
         }
     }
 }
@@ -1055,6 +1062,11 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
                 .or_else(|| models.first().map(|m| m.name.clone()))
                 .unwrap_or_default();
             crate::settings::save_models(&state.db, models, &active)?;
+            // 用户改了模型配置 → 清掉这些模型的「思考参数被上游拒绝」记忆，
+            // 重新给一次机会（否则改了格式/等级，降级记忆还在，新配置永远不会被尝试）。
+            for m in models {
+                crate::llm::forget_thinking_rejection(&m.name);
+            }
         } else if let Some(active) = &req.llm_active {
             // 仅切换当前模型
             state.db.set_setting("llm_active", active)?;

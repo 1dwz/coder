@@ -7,14 +7,17 @@
 //  ② 复刻的后端解析链必须逐层正确（类型 > 子代理默认 > 默认模型），否则「界面说用 A、
 //     实际跑 B」——本功能最坏的失效形态；
 //  ③ 引用计数与失效引用必须与用途行同源，否则会出现「用途区说没人用、卡片上说被 2 处引用」；
-//  ④ 思考语义：关掉时等级必须被忽略、payload 必须显式带两个字段（缺字段 = 后端按默认处理）。
+//  ④ 思考语义：等级必须按模型声明的能力收敛（先向上、再向下）、payload 必须显式带五个字段
+//     （缺字段 = 后端按默认处理 = 静默重置用户配置）。
 import assert from 'node:assert/strict'
 
 import {
-  FOLLOW_VALUE, KIND_CHAT, KIND_SUBAGENT, KIND_SUBAGENT_TYPE, THINKING_OFF, THINKING_ON,
+  FOLLOW_VALUE, KIND_CHAT, KIND_SUBAGENT, KIND_SUBAGENT_TYPE, THINKING_LEVELS,
   purposeRows, purposeTitle, purposeHint, sourceLabel, modelOptions,
   bindingsPayload, bindingsChanged, usageByModel, danglingBindings,
-  thinkingModes, thinkingEfforts, thinkingModel, thinkingPayload, normalizeEffort,
+  thinkingCapability, clampLevel, normalizeLevel,
+  thinkingLevels, thinkingFormats, thinkingEffortModes,
+  thinkingModel, thinkingPayload,
 } from './settingsModel.js'
 
 const cases = []
@@ -25,7 +28,7 @@ const t = (name, fn) => cases.push([name, fn])
 const model = (name, base = 'http://x', extra = {}) => ({
   name, base_url: base, api_key: '', model: `${name}-id`,
   context_window: 0, max_tokens: 0, vision: false,
-  thinking: THINKING_ON, thinking_effort: '', ...extra,
+  thinking_level: '', thinking_map: '', thinking_format: 'auto', effort_mode: 'auto', ...extra,
 })
 
 /// 后端 `GET /api/settings` 里 `model_purposes` 的形状（agent_type 只在类型行出现）。
@@ -178,46 +181,93 @@ t('改动判定：逐字段比较，不受键顺序影响', () => {
   assert.equal(bindingsChanged(saved, { ...same, llm_active: '' }), true, '清空默认模型是改动')
 })
 
-// ---------------- ⑤ 思考语义 ----------------
+// ---------------- ⑤ 思考等级 ----------------
 
-t('思考开关：关闭时等级被忽略（不自相矛盾）', () => {
-  const options = { efforts: ['low', 'medium', 'high', 'max'], budgets: { low: 1024, medium: 4096, high: 8192, max: 16384 } }
-  const off = thinkingModel({ thinking: THINKING_OFF, thinking_effort: 'max' }, options)
-  assert.equal(off.mode, THINKING_OFF)
-  assert.equal(off.effortDisabled, true, '关掉思考时等级下拉必须置灰')
-  assert.match(off.effortNote, /不会发送/, '要说清等级此刻不生效，否则用户以为二者能叠加')
-  const on = thinkingModel({ thinking: THINKING_ON, thinking_effort: 'max' }, options)
-  assert.equal(on.effortDisabled, false)
-  assert.match(on.effortNote, /reasoning_effort=max/)
-  assert.match(on.effortNote, /16384/, '要带出预算值，用户才知道 max 到底是多少')
-  assert.match(on.effortNote, /取决于上游/, '不得对未实测生效的能力做保证')
+/// 后端 `GET /api/settings` 里 `thinking` 的形状。
+const TH = {
+  levels: THINKING_LEVELS,
+  formats: ['auto', 'openai', 'deepseek', 'zai'],
+  effort_modes: ['auto', 'on', 'off'],
+  degraded: [],
+}
+
+t('能力声明：留空 = 默认除高两档外全部可用；非空 = 白名单', () => {
+  assert.deepEqual(thinkingCapability('').levels, ['off', 'minimal', 'low', 'medium', 'high'])
+  assert.deepEqual(thinkingCapability('low, high ,max').levels, ['low', 'high', 'max'])
+  assert.deepEqual(thinkingCapability('low,high=-,max').levels, ['low', 'max'])
+  assert.deepEqual(thinkingCapability('off').levels, ['off'], '只声明 off = 这个模型不做推理')
+  assert.deepEqual(thinkingCapability('low, 随便').levels, ['low'], '无法识别的词跳过')
+  assert.deepEqual(thinkingCapability('max, low').levels, ['low', 'max'], '顺序按等级从低到高')
 })
 
-t('未知等级/未知开关值按默认归一（与后端同口径）', () => {
-  const options = { efforts: ['high'], budgets: { high: 8192 } }
-  assert.equal(normalizeEffort('  MAX  ', options), '', '不在下发表里的等级归一为空')
-  assert.equal(normalizeEffort('high', options), 'high')
-  const m = thinkingModel({ thinking: '随便', thinking_effort: 'ultra' }, options)
-  assert.equal(m.mode, THINKING_ON)
-  assert.equal(m.effort, '')
+t('等级收敛：先向上找、再向下找，都没有则 off（与后端同口径）', () => {
+  assert.equal(clampLevel('max', thinkingCapability('off,low,high')), 'high')
+  assert.equal(clampLevel('max', thinkingCapability('low,medium')), 'medium')
+  assert.equal(clampLevel('minimal', thinkingCapability('low,high')), 'low')
+  assert.equal(clampLevel('low', thinkingCapability('low,high')), 'low')
+  assert.equal(clampLevel('max', thinkingCapability('off')), 'off')
+  assert.equal(clampLevel('随便', thinkingCapability('low')), 'off')
 })
 
-t('思考 payload 必须显式带两个字段（缺字段 = 后端按默认处理 = 静默重置）', () => {
-  assert.deepEqual(thinkingPayload({ thinking: THINKING_OFF, thinking_effort: 'high' }),
-    { thinking: THINKING_OFF, thinking_effort: 'high' })
-  assert.deepEqual(thinkingPayload({}), { thinking: THINKING_ON, thinking_effort: '' })
-  assert.deepEqual(thinkingPayload({ thinking_effort: 'MAX' }).thinking_effort, 'max')
+t('思考展示：等级被收敛时必须说清「你选的是 X、会发的是 Y」', () => {
+  const m = thinkingModel({ name: 'A', thinking_level: 'max', thinking_map: 'low,high' }, TH)
+  assert.equal(m.level, 'max')
+  assert.equal(m.effective, 'high')
+  assert.equal(m.clamped, true)
+  assert.match(m.note, /high/, '必须带出实际会发的等级')
+  assert.match(m.note, /max/, '必须说明用户选的是什么')
 })
 
-t('等级表由后端下发，前端不硬编码预算', () => {
-  const opts = thinkingEfforts({ efforts: ['low', 'max'], budgets: { low: 7, max: 9 } })
-  assert.deepEqual(opts.map((o) => o.value), ['', 'low', 'max'])
-  assert.equal(opts[0].label, '不指定等级')
-  assert.equal(opts.find((o) => o.value === 'low').budget, 7)
-  // 后端没给预算时不得显示成 0（那是「没数据」而不是「预算为零」）
-  assert.equal(thinkingEfforts({ efforts: ['high'] }).find((o) => o.value === 'high').budget, null)
-  // 空选项也要能渲染
-  assert.deepEqual(thinkingEfforts(undefined).map((o) => o.value), [''])
+t('思考展示：不指定等级 = 不发送任何参数（默认），且这不是错误', () => {
+  const m = thinkingModel({ name: 'A' }, TH)
+  assert.equal(m.level, '')
+  assert.equal(m.effective, '')
+  assert.equal(m.clamped, false)
+  assert.match(m.note, /不发送任何思考参数/)
+})
+
+t('思考展示：关闭与降级都要在界面上说出来', () => {
+  const off = thinkingModel({ name: 'A', thinking_level: 'off', thinking_format: 'deepseek' }, TH)
+  assert.equal(off.off, true)
+  assert.match(off.note, /关闭形态/, '关闭要说明是发关闭形态而不是什么都不发')
+  const degraded = thinkingModel({ name: 'A', thinking_level: 'high' }, { ...TH, degraded: ['A'] })
+  assert.equal(degraded.degraded, true)
+  assert.match(degraded.note, /降级/, '静默降级必须在界面上可见')
+})
+
+t('思考展示：未知等级/未知枚举值按未指定与 auto 归一（与后端同口径）', () => {
+  const m = thinkingModel(
+    { name: 'A', thinking_level: 'ultra', thinking_format: '乱写', effort_mode: '乱写' },
+    TH,
+  )
+  assert.equal(m.level, '')
+  assert.equal(m.format, 'auto')
+  assert.equal(m.effort, 'auto')
+  assert.equal(normalizeLevel('  HIGH ', TH), 'high')
+  assert.equal(normalizeLevel('max', { levels: ['low'] }), '', '不在下发表里的等级归一为空')
+})
+
+t('思考 payload 必须显式带四个字段（缺字段 = 后端按默认处理 = 静默重置）', () => {
+  assert.deepEqual(
+    thinkingPayload({
+      thinking_level: 'OFF', thinking_map: ' low , high ', thinking_format: 'DeepSeek', effort_mode: 'ON',
+    }),
+    { thinking_level: 'off', thinking_map: 'low , high', thinking_format: 'deepseek', effort_mode: 'on' },
+  )
+  assert.deepEqual(thinkingPayload({}),
+    { thinking_level: '', thinking_map: '', thinking_format: '', effort_mode: '' })
+})
+
+t('思考选项表由后端下发：空选项也要能渲染，且不得再出现预算', () => {
+  const ls = thinkingLevels({ levels: ['low', 'max'] })
+  assert.deepEqual(ls.map((o) => o.value), ['', 'low', 'max'])
+  assert.equal(ls[0].label, '不指定（跟随上游）')
+  assert.deepEqual(thinkingLevels(undefined).map((o) => o.value), ['', ...THINKING_LEVELS])
+  assert.ok(thinkingFormats(TH).find((o) => o.value === 'deepseek').label.includes('deepseek'))
+  assert.ok(thinkingEffortModes(TH).some((o) => o.value === 'auto'))
+  // 预算那一套是旧玩法，已整套移除：选项文案里不得再出现「预算」
+  const labels = [...ls, ...thinkingFormats(TH), ...thinkingEffortModes(TH)].map((o) => o.label).join()
+  assert.ok(!labels.includes('预算'), `选项文案不得再提预算: ${labels}`)
 })
 
 t('文案与选项齐全（缺一个就会出现 undefined 或空白）', () => {
@@ -229,7 +279,6 @@ t('文案与选项齐全（缺一个就会出现 undefined 或空白）', () => 
   assert.equal(purposeTitle({ kind: KIND_SUBAGENT }), '子代理默认模型')
   assert.equal(purposeTitle({ kind: KIND_SUBAGENT_TYPE, agent_type: 'research' }), '子代理：research')
   assert.ok(purposeHint({ kind: KIND_SUBAGENT_TYPE }).includes('优先'))
-  assert.equal(thinkingModes().length, 2)
   assert.equal(FOLLOW_VALUE, '', '「跟随上一层」必须是空串（与后端「空串 = 不覆盖」同口径）')
 })
 

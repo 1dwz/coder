@@ -160,7 +160,7 @@ pub async fn generate_for_session(
         // 标题生成是**辅助调用**：max_tokens 很小，主动要求思考只会挤占输出（甚至把标题
         // 挤成空）。因此这里固定「不发送思考参数」——注意这不等于「不思考」：
         // 实测基线默认就思考的模型仍会思考，那是上游默认行为，本地不干预。
-        thinking: crate::llm::ThinkingPlan::Follow,
+        thinking: crate::thinking::Plan::follow(),
     };
 
     let preview: String = user_content.chars().take(INPUT_PREVIEW_CHARS).collect();

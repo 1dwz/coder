@@ -2708,7 +2708,7 @@ async fn 非溢出错误只报错不动上下文() {
         max_tokens: 0,
         vision: false,
         session_id: sid.clone(),
-        thinking: crate::llm::ThinkingPlan::Follow,
+        thinking: crate::thinking::Plan::follow(),
     };
     let mk = |role: &str, content: &str| crate::llm::ChatMessage {
         role: role.into(),
@@ -2795,7 +2795,7 @@ async fn 溢出错误仍会尝试压缩后重试() {
         max_tokens: 0,
         vision: false,
         session_id: sid.clone(),
-        thinking: crate::llm::ThinkingPlan::Follow,
+        thinking: crate::thinking::Plan::follow(),
     };
     let mk = |role: &str, content: &str| crate::llm::ChatMessage {
         role: role.into(),

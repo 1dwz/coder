@@ -15,8 +15,9 @@ import {
   modelOptions,
   purposeRows,
   sourceLabel,
-  thinkingEfforts,
-  thinkingModes,
+  thinkingEffortModes,
+  thinkingFormats,
+  thinkingLevels,
   thinkingModel,
   usageByModel,
   danglingBindings,
@@ -118,56 +119,71 @@ export function DanglingSection({ rows, models, onClear }) {
   )
 }
 
-/// 单个模型的思考配置（开关 + 等级）。
+/// 单个模型的思考配置（等级 + 能力声明 + 发送格式 + effort）。
 ///
-/// 文案是本组件的**主要职责**：哪些参数真的生效（关闭思考）、哪些只是按惯例发送
-/// （等级）必须写清楚，否则界面就是在承诺一件做不到的事。
+/// 文案是本组件的**主要职责**：等级会被收敛到什么、关闭在某格式下到底发不发关闭形态
+/// ——这些必须写清楚，否则界面就是在承诺一件做不到的事。
+/// 实际取值不在前端硬编码：等级表与格式表都来自 `GET /api/settings`。
 export function ThinkingFields({ model, options, onChange }) {
   const th = thinkingModel(model, options)
-  const efforts = thinkingEfforts(options)
-  const selected = efforts.find((e) => e.value === th.effort)
+  const levels = thinkingLevels(options)
   return (
     <div className="mf-group">
       <div className="mf-title">思考</div>
       <label>
-        思考开关
-        <select
-          value={th.mode}
-          onChange={(e) => onChange({ thinking: e.target.value })}
-        >
-          {thinkingModes().map((m) => (
-            <option key={m.value} value={m.value}>
-              {m.label}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className={th.effortDisabled ? 'dim' : ''}>
         思考等级
         <select
-          value={th.effort}
-          disabled={th.effortDisabled}
-          onChange={(e) => onChange({ thinking_effort: e.target.value })}
+          value={th.level}
+          onChange={(e) => onChange({ thinking_level: e.target.value })}
         >
-          {efforts.map((e) => (
-            <option key={e.value || 'none'} value={e.value}>
-              {e.label}
-              {e.budget != null ? `（预算 ${e.budget}）` : ''}
+          {levels.map((l) => (
+            <option key={l.value || 'none'} value={l.value}>
+              {l.label}
             </option>
           ))}
         </select>
       </label>
-      <p className="hint thinking-note">
-        {th.effortNote}
-        {selected?.budget != null && !th.effortDisabled
-          ? ''
-          : ''}
-      </p>
+      <label title="留空 = 默认支持除 xhigh / max 外的全部等级。可写 low,high=high1,max；用 - 表示不支持该等级（例如只写 off = 这个模型不做推理）。">
+        该模型支持的等级
+        <input
+          value={model.thinking_map || ''}
+          placeholder="留空 = 默认；如 low,high,max；只写 off = 不支持思考"
+          onChange={(e) => onChange({ thinking_map: e.target.value })}
+        />
+      </label>
+      <div className="model-row">
+        <label>
+          发送格式
+          <select
+            value={th.format}
+            onChange={(e) => onChange({ thinking_format: e.target.value })}
+          >
+            {thinkingFormats(options).map((f) => (
+              <option key={f.value} value={f.value}>
+                {f.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label title="是否发送 reasoning_effort。多数国产网关不认这个字段，自动探测会避开它们。">
+          发送 reasoning_effort
+          <select
+            value={th.effort}
+            onChange={(e) => onChange({ effort_mode: e.target.value })}
+          >
+            {thinkingEffortModes(options).map((m) => (
+              <option key={m.value} value={m.value}>
+                {m.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <p className="hint thinking-note">{th.note}</p>
       <p className="hint thinking-caveat">
-        「跟随上游」不发送任何参数；「关闭」发送 <code>thinking.type=disabled</code>（已实测生效）。
-        等级按 OpenAI / Anthropic 惯例发送 <code>reasoning_effort</code> 与{' '}
-        <code>thinking.budget_tokens</code>，<strong>是否生效取决于上游是否支持</strong>；
-        上游若因此拒绝请求，宿主会自动去掉这些参数重试一次，不会让任务失败。
+        「不指定」不发送任何参数（不干预上游默认）；等级会先按「该模型支持的等级」收敛，
+        再按发送格式写对应的字段。宿主不发任何思考预算（`budget_tokens` 那套是旧玩法）。
+        上游若因此拒绝整个请求，宿主会自动去掉思考参数重试一次，不会让任务失败。
       </p>
     </div>
   )
@@ -205,6 +221,16 @@ export function ModelCard({
           </span>
         )}
         {sum.thinkingOff && <span className="mh-flag">思考已关</span>}
+        {sum.thinkingClamped && (
+          <span className="mh-flag" title="所选等级未被该模型声明支持，已收敛到最近的可用等级">
+            等级将收敛
+          </span>
+        )}
+        {sum.thinkingDegraded && (
+          <span className="mh-flag warn" title="上游拒绝过思考参数，宿主已自动降级为不发送">
+            思考降级
+          </span>
+        )}
         <span
           className={`mh-dot ${sum.usable ? 'ok' : ''}`}
           title={sum.usable ? '已启用' : '未启用（Base URL 为空时不参与调用）'}

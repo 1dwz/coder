@@ -2392,6 +2392,12 @@ async fn load_llm_config(
         );
     let cfg = picked
         .or_else(|| crate::settings::active_model_for_session(&state.db, Some(session_id)))?;
+    // 思考计划要在把字段移进 `LlmConfig` **之前**算：`Plan::from_model` 借用整个 cfg，
+    // 而下面的结构体字面量会逐个 move 这些 String 字段。
+    //
+    // 归一责任全在 `crate::thinking`（等级按模型能力收敛 + 格式探测 + 预算按答案空间收敛），
+    // 调用点不需要知道任何映射规则。
+    let thinking = crate::thinking::Plan::from_model(&cfg);
     Some(LlmConfig {
         base_url: cfg.base_url,
         api_key: cfg.api_key,
@@ -2399,9 +2405,7 @@ async fn load_llm_config(
         context_window: cfg.context_window,
         max_tokens: cfg.max_tokens,
         vision: cfg.vision,
-        // 思考参数在这里从设置归一为发送计划：模型设置里是「开关 + 等级」两个字符串，
-        // 归一责任收在一处（`ThinkingPlan::from_settings`），调用点不需要知道映射规则。
-        thinking: crate::llm::ThinkingPlan::from_settings(&cfg.thinking, &cfg.thinking_effort),
+        thinking,
         // 会话 id 由调用方（run_exec）按当前会话填充；此处是「与具体请求无关」的模型配置。
         session_id: String::new(),
     })

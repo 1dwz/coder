@@ -1241,6 +1241,7 @@ button.pk-foot:hover { color: var(--accent); }
   border: 1px solid var(--border-soft); border-radius: 999px; padding: 1px 8px;
 }
 .mh-flag { color: var(--warn, #d6a44f); }
+.mh-flag.warn { color: #e0685f; }
 .model-card.disabled .mh-name { color: var(--text-dim); }
 /* 思考等级在「已关思考」时必须一眼看出不可用 */
 .mf-group label.dim { opacity: .55; }

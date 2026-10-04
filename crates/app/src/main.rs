@@ -48,6 +48,7 @@ mod system_prompt;
 #[cfg(test)]
 mod test_support;
 mod text;
+mod thinking;
 mod title;
 mod tool_catalog;
 mod tool_policy;

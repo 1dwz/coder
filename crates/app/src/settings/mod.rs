@@ -27,42 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Db;
 
-/// 思考开关的取值：显式关闭（发 `thinking.type = "disabled"`）。
-pub const THINKING_OFF: &str = "off";
-/// 思考开关的取值：跟随上游默认（**不发送任何思考参数**）。
-///
-/// 为什么「开」是不发参数：实测（2026-10-04，本机 OpenAI 兼容网关）基线下
-/// `deepseek-v4-pro` / `-flash` / `glm-5.3` 等推理模型**默认就思考**，而显式发
-/// `thinking.type = "enabled"` 反而被静默忽略。发一个被忽略的参数只会让「开关」
-/// 看起来无效，所以「开」= 什么都不发。
-pub const THINKING_ON: &str = "on";
-
-/// 思考等级取值（顺序即展示顺序，从低到高）。
-pub const EFFORTS: &[&str] = &["low", "medium", "high", "max"];
-
-/// 思考等级 → `thinking.budget_tokens`。
-///
-/// 这是**惯例映射**，不是上游承诺：OpenAI 系认 `reasoning_effort`，Anthropic 系认
-/// `thinking.budget_tokens`，两者都发以覆盖更多网关。实测本机网关忽略全部等级字段
-/// （静默，不报错），因此界面上必须如实标注「取决于上游是否支持」，不得承诺效果。
-/// 常量表放这里而不是散在各处，改数值只有一处。
-pub const EFFORT_BUDGETS: &[(&str, u32)] = &[
-    ("low", 1_024),
-    ("medium", 4_096),
-    ("high", 8_192),
-    ("max", 16_384),
-];
-
-/// 等级对应的预算；未知等级返回 `None`（调用方按「不发送」处理）。
-pub fn effort_budget(effort: &str) -> Option<u32> {
-    EFFORT_BUDGETS
-        .iter()
-        .find(|(name, _)| *name == effort)
-        .map(|(_, budget)| *budget)
-}
-
 /// 一个模型配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModelCfg {
     pub name: String,
     #[serde(default)]
@@ -80,51 +46,81 @@ pub struct ModelCfg {
     /// 模型是否支持图片输入
     #[serde(default)]
     pub vision: bool,
-    /// 思考开关：[`THINKING_ON`]（默认，跟随上游）或 [`THINKING_OFF`]（显式关闭）。
-    #[serde(default = "default_thinking")]
-    pub thinking: String,
-    /// 思考等级：[`EFFORTS`] 之一；空串（默认）= 不指定等级。
+    /// 思考等级：**空串（默认）= 不指定**（不发送任何思考参数，跟随上游默认）；
+    /// 否则为 `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` 之一。
+    ///
+    /// 等级是**单一维度**（`off` 就是最低那一档），不是旧实现的「开关 + 等级」两个字段：
+    /// 两个字段天然产生「等级有值但开关是 off」这种必须靠约定排除的组合，也无法表达
+    /// 「这个模型不支持 xhigh」这类能力信息。归一为发送计划的唯一实现在 [`crate::thinking::plan`]。
     #[serde(default)]
-    pub thinking_effort: String,
+    pub thinking_level: String,
+    /// 该模型支持的思考等级：逗号分隔的 `等级` 或 `等级=上游取值`，`-` 表示不支持该等级。
+    ///
+    /// 留空 = 未声明 = 默认支持除 `xhigh` / `max` 外的全部等级；非空即白名单。
+    /// 语法与语义见 [`crate::thinking::capability`]。
+    #[serde(default)]
+    pub thinking_map: String,
+    /// 思考参数的发送格式：`auto`（按 `base_url` 与模型 id 探测）或
+    /// [`crate::thinking::Format`] 的取值之一。字段名发错不会被上游报错，只会被静默忽略。
+    #[serde(default)]
+    pub thinking_format: String,
+    /// 是否发送 `reasoning_effort`：`auto`（探测）/ `on` / `off`。
+    #[serde(default)]
+    pub effort_mode: String,
+    /// 旧字段（**只读**，不再写回）：原「思考开关」`on` / `off`。
+    ///
+    /// 公开只是为了让外部模块能用 `..ModelCfg::default()` 构造（功能更新语法要求字段可见）；
+    /// 语义上它只由 [`ModelCfg::normalize`] 读取并迁移，任何写入都会被下一次归一清掉。
+    #[serde(default, rename = "thinking", skip_serializing)]
+    pub legacy_thinking: Option<String>,
+    /// 旧字段（**只读**，不再写回）：原「思考等级」。
+    #[serde(default, rename = "thinking_effort", skip_serializing)]
+    pub legacy_thinking_effort: Option<String>,
 }
 
-fn default_thinking() -> String {
-    THINKING_ON.to_string()
-}
-
-impl Default for ModelCfg {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            base_url: String::new(),
-            api_key: String::new(),
-            model: String::new(),
-            context_window: 0,
-            max_tokens: 0,
-            vision: false,
-            thinking: default_thinking(),
-            thinking_effort: String::new(),
-        }
+/// 旧「思考开关 + 等级」两个字段 → 新单一等级维度。
+///
+/// 旧语义：`thinking = "off"` 关闭思考；`thinking = "on"`（默认）时由 `thinking_effort`
+/// 指定等级（等级为空 = 不指定）。映射即：开关为 off → `off` 等级；否则取等级本身
+/// （空 = 不指定 = 跟随上游）。
+fn migrate_legacy_thinking(thinking: Option<&str>, effort: Option<&str>) -> String {
+    let off = thinking
+        .map(|t| t.trim().eq_ignore_ascii_case("off"))
+        .unwrap_or(false);
+    if off {
+        return crate::thinking::Level::Off.as_str().to_string();
     }
+    effort
+        .and_then(crate::thinking::Level::parse)
+        .map(|l| l.as_str().to_string())
+        .unwrap_or_default()
 }
 
 impl ModelCfg {
-    /// 归一化手改/历史数据里的取值：未知思考开关回落「跟随上游」，未知等级回落「不指定」。
+    /// 归一化手改/历史数据里的取值：未知思考字段一律回落「未指定」（宽容，不报错）。
     ///
-    /// 宽容而不是报错：这两个字段只影响请求体的可选项，写错了不该让整个模型不可用
+    /// 宽容而不是报错：这些字段只影响请求体的可选项，写错了不该让整个模型不可用
     /// （与 [`resolve_model`] 的跳过策略同一考虑）。
     fn normalize(&mut self) {
         self.name = self.name.trim().to_string();
-        self.thinking = match self.thinking.trim() {
-            THINKING_OFF => THINKING_OFF.to_string(),
-            _ => THINKING_ON.to_string(),
-        };
-        let effort = self.thinking_effort.trim().to_lowercase();
-        self.thinking_effort = if effort_budget(&effort).is_some() {
-            effort
-        } else {
-            String::new()
-        };
+        self.thinking_level = crate::thinking::Level::parse(&self.thinking_level)
+            .map(|l| l.as_str().to_string())
+            .unwrap_or_default();
+        // 旧数据迁移：只在「新字段为空」时做一次，随后清掉旧值。
+        // `skip_serializing` 保证旧字段不再写回，因此第二次读就是新形态 —— 迁移幂等。
+        if self.thinking_level.is_empty() {
+            self.thinking_level = migrate_legacy_thinking(
+                self.legacy_thinking.as_deref(),
+                self.legacy_thinking_effort.as_deref(),
+            );
+        }
+        self.legacy_thinking = None;
+        self.legacy_thinking_effort = None;
+        self.thinking_map = crate::thinking::normalize_map_spec(&self.thinking_map);
+        self.thinking_format = crate::thinking::Format::parse(&self.thinking_format)
+            .map(|f| f.as_str().to_string())
+            .unwrap_or_else(|| crate::thinking::Format::Auto.as_str().to_string());
+        self.effort_mode = crate::thinking::normalize_effort_mode(&self.effort_mode);
     }
 
     /// 该模型是否可用于调用：Base URL 为空视作未配置（不参与调用）。

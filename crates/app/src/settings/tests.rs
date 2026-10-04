@@ -245,45 +245,100 @@ fn 子代理失效绑定被跳过并上报() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 思考字段的归一：未知开关回落「跟随上游」，未知等级回落「不指定」。
-/// 宽容是刻意的——这两个字段只影响请求体的可选项，写错不该让整个模型不可用。
+/// 思考字段的归一：等级大小写归一、未知值回落「未指定」，能力声明归一为标准写法。
+/// 宽容是刻意的——这些字段只影响请求体的可选项，写错不该让整个模型不可用。
 #[test]
 fn 思考字段归一与未知值宽容() {
     let (db, dir) = tmp_db("coder-test-thinking-normalize");
     db.set_setting(
         "llm_models",
-        r#"[{"name":"A","base_url":"http://a","thinking":"随便写的","thinking_effort":"MAX"},
-            {"name":"B","base_url":"http://b","thinking":"off","thinking_effort":"ultra"}]"#,
+        r#"[{"name":"A","base_url":"http://a","thinking_level":"MAX","thinking_map":" high , low=low1 ",
+             "thinking_format":"DEEPSEEK","effort_mode":"乱写"},
+            {"name":"B","base_url":"http://b","thinking_level":"ultra","thinking_map":"随便写的"}]"#,
     )
     .unwrap();
     let models = load_models(&db);
-    assert_eq!(models[0].thinking, THINKING_ON, "未知开关 → 跟随上游");
+    assert_eq!(models[0].thinking_level, "max", "等级大小写归一");
     assert_eq!(
-        models[0].thinking_effort, "max",
-        "等级大小写归一（MAX → max）"
+        models[0].thinking_map, "low=low1,high",
+        "能力声明归一（去空白并按等级从低到高排序）"
     );
-    assert_eq!(models[1].thinking, THINKING_OFF);
-    assert_eq!(models[1].thinking_effort, "", "未知等级 → 不指定");
-    // 老库（没有这两个字段）读回来必须是默认值，而不是空串
+    assert_eq!(models[0].thinking_format, "deepseek");
+    assert_eq!(models[0].effort_mode, "auto", "未知 effort 模式 → auto");
+    assert_eq!(models[1].thinking_level, "", "未知等级 → 不指定等级");
+    assert_eq!(
+        models[1].thinking_map, "",
+        "能力声明全是非法项 → 回到未声明"
+    );
+    // 老库（没有这些字段）读回来必须是默认值，而不是空串以外的怪值
     db.set_setting("llm_models", r#"[{"name":"A","base_url":"http://a"}]"#)
         .unwrap();
     let m = load_models(&db);
-    assert_eq!(m[0].thinking, THINKING_ON);
-    assert_eq!(m[0].thinking_effort, "");
+    assert_eq!(m[0].thinking_level, "");
+    assert_eq!(m[0].thinking_format, "auto");
+    assert_eq!(m[0].effort_mode, "auto");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 等级 → 预算的映射表是一处实现，未知等级没有预算（调用方按「不发送」处理）。
+/// 旧的「开关 + 等级」两字段必须被迁移成新的单一等级维度，且**只迁移一次**
+/// （迁移后落盘只剩新字段，旧字段不再写回）。
 #[test]
-fn 等级预算映射() {
-    assert_eq!(effort_budget("low"), Some(1_024));
-    assert_eq!(effort_budget("medium"), Some(4_096));
-    assert_eq!(effort_budget("high"), Some(8_192));
-    assert_eq!(effort_budget("max"), Some(16_384));
-    assert_eq!(effort_budget(""), None);
-    assert_eq!(effort_budget("ultra"), None);
-    // 展示顺序必须与「从低到高」一致（前端按它渲染下拉）
-    assert_eq!(EFFORTS, &["low", "medium", "high", "max"]);
+fn 旧思考字段迁移为单一等级维度() {
+    let (db, dir) = tmp_db("coder-test-thinking-migrate");
+    db.set_setting(
+        "llm_models",
+        r#"[{"name":"A","base_url":"http://a","thinking":"off","thinking_effort":"max"},
+            {"name":"B","base_url":"http://b","thinking":"on","thinking_effort":"HIGH"},
+            {"name":"C","base_url":"http://c","thinking":"on","thinking_effort":""},
+            {"name":"D","base_url":"http://d","thinking":"随便","thinking_effort":"ultra"}]"#,
+    )
+    .unwrap();
+    let models = load_models(&db);
+    assert_eq!(models[0].thinking_level, "off", "关掉的开关 → off 等级");
+    assert_eq!(models[1].thinking_level, "high", "开关 + 等级 → 该等级");
+    assert_eq!(
+        models[2].thinking_level, "",
+        "开关开 + 无等级 → 不指定（跟随上游）"
+    );
+    assert_eq!(models[3].thinking_level, "", "两个旧字段都非法 → 不指定");
+    // 迁移后落盘不再带旧字段（否则每次读都要再迁移一次）
+    save_models(&db, &models, "A").unwrap();
+    let raw = db.get_setting("llm_models").unwrap().unwrap();
+    assert!(!raw.contains("\"thinking\""), "旧字段不得再写回: {raw}");
+    assert!(!raw.contains("thinking_effort"), "旧字段不得再写回: {raw}");
+    // 迁移幂等：再读一次结果不变
+    assert_eq!(load_models(&db)[0].thinking_level, "off");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 等级 → 传输计划的每一步（能力收敛 + 格式/effort 探测 + 预算收敛）都由
+/// 模型设置驱动：这条用例钉住「设置里的四个字符串 θ 真的影响了请求计划」。
+#[test]
+fn 模型设置驱动传输计划() {
+    let mut cfg = model("A", "http://127.0.0.1:3099/v1");
+    cfg.model = "deepseek-v4-pro".into();
+    cfg.max_tokens = 4_096;
+    cfg.thinking_level = "max".into();
+    cfg.thinking_map = "off,low,high".into();
+    cfg.thinking_format = "auto".into();
+    cfg.normalize();
+    let plan = crate::thinking::Plan::from_model(&cfg);
+    assert_eq!(
+        plan.level,
+        Some(crate::thinking::Level::High),
+        "max 不在能力集里 → 收敛到 high"
+    );
+    assert_eq!(
+        plan.format,
+        crate::thinking::Format::Deepseek,
+        "按模型名探测出 deepseek 格式"
+    );
+    assert!(plan.effort);
+
+    // 未指定等级 → 完全不干预上游
+    cfg.thinking_level = String::new();
+    cfg.normalize();
+    assert!(crate::thinking::Plan::from_model(&cfg).is_follow());
 }
 
 /// 引用计数：界面据此提示「删这个模型会影响哪些用途」。

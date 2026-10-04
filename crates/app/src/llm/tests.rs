@@ -3,15 +3,17 @@
 use super::*;
 
 // ---------------------------------------------------------------------------
-// 思考参数（开关 + 等级）
+// 思考参数（等级 → 请求体字段）
 //
-// 本组用例守护的是「界面上的开关与等级真的变成了请求体里的字段」，
-// 且「未配置思考时请求体与历史版本逐字节一致」——后者是防止新增字段把
-// 所有存量用户的请求体都改一遍（KV cache 前缀与网关白名单都依赖它的稳定）。
+// 本组用例守护两件事：
+// ① 界面上的等级真的变成了**对应上游认的那个字段**——字段名发错不会报错，
+//    只会被静默忽略（用户以为设了，上游根本没看见）；
+// ② 未配置思考时请求体与历史版本逐字节一致（新增字段不该把存量用户的请求体改一遍，
+//    KV cache 前缀与网关白名单都依赖它的稳定）。
 // ---------------------------------------------------------------------------
 
 /// 测试用的最小 cfg（思考计划由参数给定）。
-fn thinking_cfg(plan: ThinkingPlan) -> LlmConfig {
+fn thinking_cfg(plan: crate::thinking::Plan) -> LlmConfig {
     LlmConfig {
         base_url: "http://127.0.0.1:1/v1".into(),
         api_key: "k".into(),
@@ -24,6 +26,11 @@ fn thinking_cfg(plan: ThinkingPlan) -> LlmConfig {
     }
 }
 
+/// 由「等级 + 格式」算计划，走生产同一条 [`crate::thinking::plan`]。
+fn plan_of(level: &str, format: &str) -> crate::thinking::Plan {
+    crate::thinking::plan(level, "", format, "auto", "http://127.0.0.1:1/v1", "m")
+}
+
 fn one_message() -> Vec<ChatMessage> {
     vec![ChatMessage {
         role: "user".into(),
@@ -34,79 +41,143 @@ fn one_message() -> Vec<ChatMessage> {
     }]
 }
 
-/// 请求体逐键断言：`Follow` 一个思考键都不写；`Off` 只写 disabled；
-/// `Effort` 同时写 `reasoning_effort` 与 `thinking.budget_tokens`。
+/// 跟随上游（未指定等级）：**任何格式**都一个思考键都不写。
+/// 这是「未配置思考的请求体与历史版本逐字节一致」的机械保证。
 #[test]
-fn 思考计划决定请求体字段() {
+fn 跟随上游时不写任何思考键() {
     let m = one_message();
-
-    // ① Follow：与旧版逐字节一致（只有 model / messages）
-    let req = build_request(&thinking_cfg(ThinkingPlan::Follow), &m, &[], false);
-    assert!(
-        req.get("thinking").is_none() && req.get("reasoning_effort").is_none(),
-        "Follow 不得写入任何思考字段: {req}"
-    );
-    assert_eq!(
-        req.as_object().unwrap().len(),
-        2,
-        "只有 model + messages: {req}"
-    );
-
-    // ② Off：只写已实测生效的 disabled（不带 budget）
-    let req = build_request(&thinking_cfg(ThinkingPlan::Off), &m, &[], false);
-    assert_eq!(req["thinking"]["type"], "disabled");
-    assert!(req["thinking"].get("budget_tokens").is_none());
-    assert!(
-        req.get("reasoning_effort").is_none(),
-        "关闭时不得再指定等级"
-    );
-
-    // ③ Effort：两个惯例字段都写
-    let plan = ThinkingPlan::from_settings("on", "max");
-    assert_eq!(
-        plan,
-        ThinkingPlan::Effort {
-            label: "max".into(),
-            budget: 16_384
-        }
-    );
-    let req = build_request(&thinking_cfg(plan), &m, &[], false);
-    assert_eq!(req["reasoning_effort"], "max");
-    assert_eq!(req["thinking"]["type"], "enabled");
-    assert_eq!(req["thinking"]["budget_tokens"], 16_384);
+    for f in crate::thinking::Format::ALL {
+        let plan = plan_of("", f.as_str());
+        assert!(plan.is_follow());
+        let req = build_request(&thinking_cfg(plan), &m, &[], false);
+        assert_eq!(
+            req.as_object().unwrap().len(),
+            2,
+            "{} 格式下 Follow 只能有 model + messages: {req}",
+            f.as_str()
+        );
+    }
 }
 
-/// 归一：开关为 off 时**吃掉**等级（一个请求不能既不想思考又要思考预算）。
+/// 开启：每个格式写**它自己那个字段**（分支取自 pi `openai-completions.ts::buildParams`）。
 #[test]
-fn 开关优先级高于等级() {
-    let plan = ThinkingPlan::from_settings("off", "max");
-    assert_eq!(plan, ThinkingPlan::Off, "开关关了就不得再带等级");
-    assert!(!plan.is_follow());
-    // 未知取值宽容回落「跟随上游」，不报错
+fn 各格式按自己的字段名写等级() {
+    let m = one_message();
+    let body = |f: &str| build_request(&thinking_cfg(plan_of("high", f)), &m, &[], false);
+
+    // OpenAI 原生：只有顶层 reasoning_effort，不写 thinking
+    let req = body("openai");
+    assert_eq!(req["reasoning_effort"], "high");
+    assert!(req.get("thinking").is_none(), "{req}");
+
+    // DeepSeek 兼容层：thinking.type 开关 + reasoning_effort（**不带** budget_tokens）
+    let req = body("deepseek");
+    assert_eq!(req["thinking"]["type"], "enabled");
+    assert!(req["thinking"].get("budget_tokens").is_none(), "{req}");
+    assert_eq!(req["reasoning_effort"], "high");
+
+    // z.ai / 智谱 GLM
+    let req = body("zai");
+    assert_eq!(req["thinking"]["type"], "enabled");
+    assert_eq!(req["thinking"]["clear_thinking"], false);
+    assert_eq!(req["reasoning_effort"], "high");
+
+    // OpenRouter：嵌套 reasoning.effort（不得同时发顶层）
+    let req = body("openrouter");
+    assert_eq!(req["reasoning"]["effort"], "high");
+    assert!(req.get("reasoning_effort").is_none(), "{req}");
+
+    // Together：reasoning.enabled + reasoning_effort
+    let req = body("together");
+    assert_eq!(req["reasoning"]["enabled"], true);
+    assert_eq!(req["reasoning_effort"], "high");
+
+    // Qwen / DashScope：顶层 enable_thinking
+    let req = body("qwen");
+    assert_eq!(req["enable_thinking"], true);
+    assert_eq!(req["reasoning_effort"], "high");
+
+    // 顶层字符串形态
+    let req = body("string-thinking");
+    assert_eq!(req["thinking"], "high");
+
+    // 本地模板（vLLM / llama.cpp）
+    let req = body("chat-template");
+    assert_eq!(req["chat_template_kwargs"]["enable_thinking"], true);
+    assert_eq!(req["chat_template_kwargs"]["preserve_thinking"], true);
+}
+
+/// `effort_mode = "off"` 时不发 `reasoning_effort`，但格式自身的结构仍要发
+/// —— 少发一个上游不认的字段，而不是少发整个思考配置。
+#[test]
+fn 不发effort时仍保留格式结构() {
+    let m = one_message();
+    let plan = crate::thinking::plan("high", "", "deepseek", "off", "", "deepseek-chat");
+    let req = build_request(&thinking_cfg(plan), &m, &[], false);
+    assert_eq!(req["thinking"]["type"], "enabled");
+    assert!(req.get("reasoning_effort").is_none(), "{req}");
+}
+
+/// 关闭思考：**必须发关闭形态**，否则等于「跟随上游默认」，开关看起来毫无反应。
+#[test]
+fn 关闭思考发各自格式的关闭形态() {
+    let m = one_message();
+    let body = |f: &str| build_request(&thinking_cfg(plan_of("off", f)), &m, &[], false);
+
+    assert_eq!(body("deepseek")["thinking"]["type"], "disabled");
+    assert_eq!(body("zai")["thinking"]["type"], "disabled");
+    assert_eq!(body("openrouter")["reasoning"]["effort"], "none");
+    assert_eq!(body("together")["reasoning"]["enabled"], false);
+    assert_eq!(body("qwen")["enable_thinking"], false);
     assert_eq!(
-        ThinkingPlan::from_settings("随便", ""),
-        ThinkingPlan::Follow
+        body("chat-template")["chat_template_kwargs"]["enable_thinking"],
+        false
     );
-    assert_eq!(
-        ThinkingPlan::from_settings("on", "ultra"),
-        ThinkingPlan::Follow
-    );
-    assert_eq!(
-        ThinkingPlan::from_settings("on", "  HIGH  "),
-        ThinkingPlan::Effort {
-            label: "high".into(),
-            budget: 8_192
+
+    // OpenAI 原生与顶层字符串格式：**没有**公认的关闭值，只有用户显式写了 `off=值` 才发。
+    // 凭空发 `reasoning_effort: "off"` 对多数上游是非法值，反而会把请求打挂。
+    let req = body("openai");
+    assert!(req.get("reasoning_effort").is_none(), "{req}");
+    assert!(req.get("thinking").is_none(), "{req}");
+    let req = body("string-thinking");
+    assert!(req.get("thinking").is_none(), "{req}");
+
+    // 显式写了关闭值就必须发出去
+    let plan = crate::thinking::plan("off", "off=none", "openai", "auto", "", "m");
+    let req = build_request(&thinking_cfg(plan), &m, &[], false);
+    assert_eq!(req["reasoning_effort"], "none");
+    let plan = crate::thinking::plan("off", "off=none", "string-thinking", "auto", "", "m");
+    let req = build_request(&thinking_cfg(plan), &m, &[], false);
+    assert_eq!(req["thinking"], "none");
+}
+
+/// **一个预算字段都不发**。`budget_tokens` / `thinking_budget` 那一套是旧玩法，
+/// 现代上游只用等级；发一个被静默忽略的字段只会让人以为它生效了。
+///
+/// 这里逐个格式断言，是因为「不发」很容易被顺手加回来（比如为了兼容某个老网关），
+/// 而没有任何上游会用报错提醒你多发了字段。
+#[test]
+fn 不发任何思考预算字段() {
+    let m = one_message();
+    let budget_keys = [
+        "thinking_budget",
+        "thinking_token_budget",
+        "thinking_budget_tokens",
+        "budget_tokens",
+    ];
+    for f in crate::thinking::Format::ALL {
+        for level in ["low", "medium", "high", "max"] {
+            let req = build_request(&thinking_cfg(plan_of(level, f.as_str())), &m, &[], true);
+            let text = req.to_string();
+            for key in budget_keys {
+                assert!(
+                    !text.contains(key),
+                    "{} 格式 level={level} 不得写入预算字段 {key}: {req}",
+                    f.as_str()
+                );
+            }
         }
-    );
-    // 默认计划 = Follow；只有它在「不发任何字段」这一侧
-    assert!(ThinkingPlan::default().is_follow());
-    assert!(ThinkingPlan::Off.emits_request_fields());
-    assert!(!ThinkingPlan::Follow.emits_request_fields());
-    assert!(ThinkingPlan::Effort {
-        label: "low".into(),
-        budget: 1_024
     }
-    .emits_request_fields());
 }
 
 /// 流式/非流式共用同一个组装入口：降级用的 `build_request_with` 必须真的把
@@ -114,9 +185,10 @@ fn 开关优先级高于等级() {
 #[test]
 fn 降级请求体真的去掉了思考字段() {
     let m = one_message();
-    let cfg = thinking_cfg(ThinkingPlan::from_settings("on", "high"));
-    assert!(build_request(&cfg, &m, &[], true)["thinking"].is_object());
-    let degraded = build_request_with(&cfg, &m, &[], true, &ThinkingPlan::Follow);
+    let cfg = thinking_cfg(plan_of("high", "deepseek"));
+    let full = build_request(&cfg, &m, &[], true);
+    assert!(full["thinking"].is_object(), "{full}");
+    let degraded = build_request_with(&cfg, &m, &[], true, &crate::thinking::Plan::follow());
     assert!(degraded.get("thinking").is_none(), "{degraded}");
     assert!(degraded.get("reasoning_effort").is_none(), "{degraded}");
     // 其它字段不受降级影响（stream 仍在）
@@ -141,15 +213,17 @@ fn 两个思考字段名都能解析出reasoning事件() {
     }
 }
 
-/// 上游拒绝思考参数（400）时必须**去掉参数重试一次**，并最终成功。
+/// 上游拒绝思考参数（400）时必须**去掉参数重试一次**，并最终成功；
+/// 且被拒一次就记住，后续请求不再先白撞一次 4xx。
 ///
-/// 为什么必须有这条：思考参数是本功能新手加的字段，异构网关对未知字段直接 400 是常见行为。
-/// 少了降级，用户看到的会是「以前能用、一开思考就全挂」——而思考开关本是一个可选优化。
+/// 为什么必须有这条：思考参数是本功能新增的字段，异构网关对未知字段直接 400 是常见行为。
+/// 少了降级，用户看到的会是「以前能用、一开思考就全挂」——而思考本是一个可选优化。
 ///
-/// 同时钉两个边界：① 只降级一次（否则会与上游形成重试风暴）；
-/// ② 不带思考参数时不做任何额外请求（`Follow` 路径与历史行为逐字一致）。
+/// 同时钉三个边界：① 只降级一次（否则会与上游形成重试风暴）；
+/// ② 被拒后不再重复「先带参数」的那一次请求；
+/// ③ 不带思考参数时不做任何额外请求（`Follow` 路径与历史行为逐字一致）。
 #[tokio::test]
-async fn 上游拒绘思考参数时降级重试且只降一次() {
+async fn 上游拒绝思考参数时降级重试且只降一次() {
     use axum::extract::State as AxumState;
     use axum::response::IntoResponse;
     use axum::routing::post;
@@ -192,7 +266,10 @@ async fn 上游拒绘思考参数时降级重试且只降一次() {
     });
 
     let client = build_client();
-    let mut cfg = thinking_cfg(ThinkingPlan::from_settings("on", "high"));
+    // 降级记忆是进程级静态量：本用例断言它的行为，因此先清干净
+    // （否则会与其它用例、以及本用例内部的前后步骤互相干扰）。
+    super::THINKING_REJECTED.lock().unwrap().clear();
+    let mut cfg = thinking_cfg(plan_of("high", "deepseek"));
     cfg.base_url = format!("http://{addr}/v1");
 
     // ① 带思考参数 → 被拒 → 降级 → 成功
@@ -206,11 +283,30 @@ async fn 上游拒绘思考参数时降级重试且只降一次() {
         vec![true, false],
         "应先带参数被拒、再去掉参数重试，且只降级一次: {calls:?}"
     );
+    assert!(
+        super::thinking_rejected_models().contains(&"m".to_string()),
+        "被拒后必须记住，供界面如实展示"
+    );
 
-    // ② 不带思考参数（Follow）→ 只发一次，不做任何额外请求
+    // ② 已被拒绝过的模型：不再先白撞一次 4xx，直接按「不带思考参数」发
+    seen.0.lock().unwrap().clear();
+    chat_full(&client, &cfg, &one_message(), &[])
+        .await
+        .expect("已记忆降级的模型应直接成功");
+    assert_eq!(
+        seen.0.lock().unwrap().clone(),
+        vec![false],
+        "降级记忆必须避免每个请求都先撞一次 400"
+    );
+
+    // ③ 用户改了模型配置 → 记忆清掉，重新给一次机会
+    super::forget_thinking_rejection("m");
+    assert!(!super::thinking_rejected("m"));
+
+    // ④ 不带思考参数（Follow）→ 只发一次，不做任何额外请求
     seen.0.lock().unwrap().clear();
     let mut follow = cfg.clone();
-    follow.thinking = ThinkingPlan::Follow;
+    follow.thinking = crate::thinking::Plan::follow();
     chat_full(&client, &follow, &one_message(), &[])
         .await
         .expect("Follow 应当直接成功");
@@ -220,7 +316,8 @@ async fn 上游拒绘思考参数时降级重试且只降一次() {
         "没有思考参数时不得多发一次请求"
     );
 
-    // ③ 降级后仍失败 → 返回第二次的错误，且仍只发两次（不得反复降级）
+    // ⑤ 降级后仍失败 → 返回第二次的错误，且仍只发两次（不得反复降级）
+    super::THINKING_REJECTED.lock().unwrap().clear();
     let seen2 = Seen(Arc::new(Mutex::new(Vec::new())));
     let app2 = Router::new()
         .route(
@@ -250,6 +347,8 @@ async fn 上游拒绘思考参数时降级重试且只降一次() {
         let _ = axum::serve(listener2, app2).await;
     });
     cfg.base_url = format!("http://{addr2}/v1");
+    // 换个模型名：上一步的降级记忆按模型名生效，不换名字就会跳过「先带参数」那一次。
+    cfg.model = "m2".into();
     let err = chat_full(&client, &cfg, &one_message(), &[])
         .await
         .expect_err("两次都失败时必须报错");
@@ -734,7 +833,7 @@ fn 请求构造流式与工具() {
         max_tokens: 128_000,
         vision: false,
         session_id: String::new(),
-        thinking: crate::llm::ThinkingPlan::Follow,
+        thinking: crate::thinking::Plan::follow(),
     };
     assert_eq!(endpoint(&cfg), "http://127.0.0.1:3099/v1/chat/completions");
     let messages = vec![ChatMessage {
@@ -913,7 +1012,7 @@ fn gateway_cfg(model: &str) -> LlmConfig {
         max_tokens: 0,
         vision: false,
         session_id: String::new(),
-        thinking: crate::llm::ThinkingPlan::Follow,
+        thinking: crate::thinking::Plan::follow(),
     }
 }
 
@@ -1117,7 +1216,7 @@ async fn 会话id请求头随流式与非流式请求发出() {
         max_tokens: 0,
         vision: false,
         session_id: session.into(),
-        thinking: crate::llm::ThinkingPlan::Follow,
+        thinking: crate::thinking::Plan::follow(),
     };
 
     // ① 流式：带 session → 必须发出
@@ -1388,7 +1487,7 @@ async fn 内嵌api_error在真实重试循环里被救回() {
         max_tokens: 0,
         vision: false,
         session_id: "s".into(),
-        thinking: crate::llm::ThinkingPlan::Follow,
+        thinking: crate::thinking::Plan::follow(),
     };
     let client = build_client();
     // 读数落在进程级 static 上：拿锁，避免与其他用例互相盖掉

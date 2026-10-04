@@ -86,85 +86,15 @@ pub struct LlmConfig {
     pub max_tokens: u64,
     /// 模型是否支持图片输入
     pub vision: bool,
-    /// 思考参数的发送计划（由模型设置里的「思考开关 + 思考等级」归一而来）。
-    ///
-    /// 用枚举而不是两个裸字符串：让「等级有值但开关是 off」这种矛盾组合在类型上不成立
-    /// （归一发生在 [`ThinkingPlan::from_settings`]）。
-    #[serde(default = "ThinkingPlan::follow")]
-    pub thinking: ThinkingPlan,
+    /// 思考参数的发送计划（由模型设置里的思考字段归一而来，唯一实现在
+    /// [`crate::thinking::plan`]）。`level = None` 表示不发送任何思考参数 ——
+    /// 保证「未配置思考」的请求体与历史版本逐字节一致。
+    #[serde(default)]
+    pub thinking: crate::thinking::Plan,
     /// 会话 id（随请求头发 `X-Session-Id`，空串表示不发）。上游中转按它做
     /// **会话粘性**：同一会话固定路由到同一渠道，前缀缓存才不会因换渠道而全部落空。
     #[serde(default)]
     pub session_id: String,
-}
-
-/// 思考参数的发送计划。
-///
-/// # 为什么「开」是不发送任何参数
-///
-/// 实测（2026-10-04，本机 OpenAI 兼容网关，逐参数真打）：
-/// - `"thinking":{"type":"disabled"}` **生效**（reasoning 帧 74 → 0）；
-/// - `"thinking":{"type":"enabled","budget_tokens":N}`、`enable_thinking`、`reasoning_effort`、
-///   `chat_template_kwargs`、`thinking_budget` 全部被**静默忽略**（不报错、无效果）；
-/// - 基线下 `deepseek-v4-pro` / `-flash` / `glm-5.3` 等推理模型**默认就思考**。
-///
-/// 因此「开」的正确实现是**什么都不发**（跟随上游默认）；发 `enabled` 只会让用户以为
-/// 开关生效了——那是假保证。而「等级」按 OpenAI / Anthropic 惯例发标准字段
-/// （`reasoning_effort` + `thinking.budget_tokens`），**不保证任何网关都认**，
-/// 界面文案必须如实标注这一点。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ThinkingPlan {
-    /// 不发送任何思考参数（跟随上游默认）——默认值（`#[default]`）。
-    #[default]
-    Follow,
-    /// 显式关闭思考（发送已实测生效的 `thinking.type = "disabled"`）。
-    Off,
-    /// 指定思考等级：发 `reasoning_effort` + `thinking.budget_tokens`。
-    Effort { label: String, budget: u32 },
-}
-
-impl ThinkingPlan {
-    /// 默认计划：跟随上游（不发送任何参数）。
-    ///
-    /// 与 `Default` 派生同值；保留这个具名函数是因为它常被当作 `serde` 默认值引用
-    /// （`#[serde(default = "ThinkingPlan::follow")]`），而该属性只接受路径、不能写 `Default::default`。
-    pub fn follow() -> Self {
-        Self::Follow
-    }
-
-    /// 由模型设置的两个字段归一。
-    ///
-    /// 规则与理由：
-    /// - 开关为 `off` → [`ThinkingPlan::Off`]（等级被忽略：一个请求不能既「不想思考」
-    ///   又「思考 16384 token」）；
-    /// - 开关非 off 且等级合法 → [`ThinkingPlan::Effort`]；
-    /// - 其余（未知开关、空等级、未知等级）→ [`ThinkingPlan::Follow`]（宽容，不报错）。
-    pub fn from_settings(thinking: &str, effort: &str) -> Self {
-        if thinking.trim() == crate::settings::THINKING_OFF {
-            return Self::Off;
-        }
-        let effort = effort.trim().to_lowercase();
-        match crate::settings::EFFORT_BUDGETS
-            .iter()
-            .find(|(name, _)| *name == effort)
-        {
-            Some((name, budget)) => Self::Effort {
-                label: (*name).to_string(),
-                budget: *budget,
-            },
-            None => Self::Follow,
-        }
-    }
-
-    pub fn is_follow(&self) -> bool {
-        matches!(self, Self::Follow)
-    }
-
-    /// 开关是否会在请求体里写入任何思考参数（供降级判定用）。
-    pub fn emits_request_fields(&self) -> bool {
-        !self.is_follow()
-    }
 }
 
 /// 一次 LLM 调用的 token 用量。
@@ -547,8 +477,12 @@ fn message_to_json(m: &ChatMessage) -> Option<serde_json::Value> {
 
 /// 组装请求体。使用 `max_tokens`（本网关 deepseek 兼容层只识别该字段）。
 ///
-/// 思考参数按 `cfg.thinking` 写入（见 [`ThinkingPlan`]）；`Follow` 时**一个键都不写**，
-/// 保证「未配置思考」的请求体与历史版本逐字节一致。
+/// 思考参数按 `cfg.thinking` 写入（见 [`apply_thinking`]）；`level = None`（跟随上游）时
+/// **一个键都不写**，保证「未配置思考」的请求体与历史版本逐字节一致。
+///
+/// 生产路径走 [`build_request_with`]（它要按「降级记忆」覆盖计划），因此本函数
+/// 只在测试里用：它代表「不做任何覆盖」的那份请求体。
+#[cfg(test)]
 fn build_request(
     cfg: &LlmConfig,
     messages: &[ChatMessage],
@@ -567,7 +501,7 @@ fn build_request_with(
     messages: &[ChatMessage],
     tools: &[ToolSchema],
     stream: bool,
-    thinking: &ThinkingPlan,
+    thinking: &crate::thinking::Plan,
 ) -> serde_json::Value {
     let msgs: Vec<serde_json::Value> = messages.iter().filter_map(message_to_json).collect();
     let mut req = serde_json::json!({ "model": cfg.model, "messages": msgs });
@@ -577,23 +511,99 @@ fn build_request_with(
     if cfg.max_tokens > 0 {
         req["max_tokens"] = serde_json::json!(cfg.max_tokens);
     }
-    match thinking {
-        ThinkingPlan::Follow => {}
-        ThinkingPlan::Off => {
-            req["thinking"] = serde_json::json!({ "type": "disabled" });
-        }
-        ThinkingPlan::Effort { label, budget } => {
-            // 两个字段都发：OpenAI 系认 `reasoning_effort`，Anthropic 系认 `thinking.budget_tokens`。
-            // 认不得的那一个会被忽略（实测），不会报错。
-            req["reasoning_effort"] = serde_json::json!(label);
-            req["thinking"] = serde_json::json!({ "type": "enabled", "budget_tokens": budget });
-        }
-    }
+    apply_thinking(&mut req, thinking);
     if stream {
         req["stream"] = serde_json::json!(true);
         req["stream_options"] = serde_json::json!({ "include_usage": true });
     }
     req
+}
+
+/// 按 [`crate::thinking::Plan`] 把思考参数写进请求体。
+///
+/// 每种格式的写法取自 pi `openai-completions.ts::buildParams` 的对应分支。两处容易写错：
+///
+/// - **关闭思考不等于「什么都不写」**。有些上游需要一个显式的关闭值
+///   （OpenRouter 的 `reasoning.effort = "none"`、DeepSeek / z.ai 的 `thinking.type = "disabled"`），
+///   不写就等于「跟随上游默认」—— 开关看起来毫无反应。而 OpenAI 原生格式的关闭值只在
+///   用户显式写了 `off=值` 时才发：凭空发 `reasoning_effort: "off"` 对多数上游是非法值，
+///   反而会把请求打挂。
+/// - **认不得的字段不要发**。发一个会被静默忽略的字段，只会让人以为它生效了。
+///   预算字段尤其如此，所以本函数一个预算字段都不写（旧玩法，见 [`crate::thinking`]）。
+fn apply_thinking(req: &mut serde_json::Value, plan: &crate::thinking::Plan) {
+    use crate::thinking::{Format, Level};
+    // 未指定等级（`Plan::follow`）= 不发送任何思考参数：这是「未配置思考的请求体与历史版本
+    // 逐字节一致」的机械保证，不靠各分支自己记得检查。
+    let Some(level) = plan.level else {
+        return;
+    };
+    let on = level != Level::Off;
+    let value = plan.on_value().to_string();
+    let off_value = plan.off_value().to_string();
+    match plan.format {
+        Format::Auto | Format::Openai => {
+            if !plan.effort {
+                return;
+            }
+            if on {
+                req["reasoning_effort"] = serde_json::json!(value);
+            } else if !off_value.is_empty() {
+                req["reasoning_effort"] = serde_json::json!(off_value);
+            }
+        }
+        Format::Openrouter => {
+            let effort = if on {
+                value
+            } else if off_value.is_empty() {
+                "none".to_string()
+            } else {
+                off_value
+            };
+            req["reasoning"] = serde_json::json!({ "effort": effort });
+        }
+        Format::Deepseek => {
+            // 关闭形态**无条件发**：这个格式有公认的关闭写法，而「不发」等于跟随上游默认
+            // （推理模型默认就思考），等于关不掉。
+            req["thinking"] =
+                serde_json::json!({ "type": if on { "enabled" } else { "disabled" } });
+            if on && plan.effort {
+                req["reasoning_effort"] = serde_json::json!(value);
+            }
+        }
+        Format::Together => {
+            req["reasoning"] = serde_json::json!({ "enabled": on });
+            if on && plan.effort {
+                req["reasoning_effort"] = serde_json::json!(value);
+            }
+        }
+        Format::Zai => {
+            req["thinking"] = if on {
+                serde_json::json!({ "type": "enabled", "clear_thinking": false })
+            } else {
+                serde_json::json!({ "type": "disabled" })
+            };
+            if on && plan.effort {
+                req["reasoning_effort"] = serde_json::json!(value);
+            }
+        }
+        Format::Qwen => {
+            req["enable_thinking"] = serde_json::json!(on);
+            if on && plan.effort {
+                req["reasoning_effort"] = serde_json::json!(value);
+            }
+        }
+        Format::StringThinking => {
+            if on {
+                req["thinking"] = serde_json::json!(value);
+            } else if !off_value.is_empty() {
+                req["thinking"] = serde_json::json!(off_value);
+            }
+        }
+        Format::ChatTemplate => {
+            req["chat_template_kwargs"] =
+                serde_json::json!({ "enable_thinking": on, "preserve_thinking": true });
+        }
+    }
 }
 
 /// 发送一次 chat/completions 请求（流式/非流式共用），返回成功响应。
@@ -607,7 +617,11 @@ fn build_request_with(
 /// 因此：**带思考参数收到 400/422 时，去掉思考参数再发一次**（只降一次）。
 /// - 第二次成功 → 本次调用正常进行，思考配置不生效，日志留痕；
 /// - 第二次仍失败 → 返回**第二次**的错误（真实的失败原因，不拿第一次的 400 顶替）；
-/// - 本来就没有思考参数（`Follow`）→ 不做任何额外请求，行为与历史完全一致。
+/// - 本来就没有思考参数（`level = None`）→ 不做任何额外请求，行为与历史完全一致。
+///
+/// **被拒一次即记住**（[`mark_thinking_rejected`]）：同一个模型 + 同一组思考参数被 400/422
+/// 拒绝是**确定性**的，没必要每个请求都先白撞一次上游（流式路径还要多建一条连接）。
+/// 保存模型设置时按名字清掉记忆（[`forget_thinking_rejection`]）：用户改了配置就该重新给一次机会。
 async fn post_chat_request(
     client: &reqwest::Client,
     cfg: &LlmConfig,
@@ -620,28 +634,92 @@ async fn post_chat_request(
     } else {
         "application/json"
     };
-    let body = build_request(cfg, messages, tools, stream);
+    // 已被上游拒绝过思考参数的模型：直接按「不发送思考参数」构造，不再每个请求先白撞一次 4xx。
+    let plan = if cfg.thinking.is_follow() || thinking_rejected(&cfg.model) {
+        crate::thinking::Plan::follow()
+    } else {
+        cfg.thinking.clone()
+    };
+    let body = build_request_with(cfg, messages, tools, stream, &plan);
     match post_raw(client, cfg, &body, accept).await {
         Ok(resp) => Ok(resp),
         Err((status, err)) => {
-            let rejected_thinking =
-                matches!(status, 400 | 422) && cfg.thinking.emits_request_fields();
+            let rejected_thinking = matches!(status, 400 | 422) && plan.emits_request_fields();
             if !rejected_thinking {
                 return Err(err);
             }
+            mark_thinking_rejected(&cfg.model);
             tracing::warn!(
                 model = %cfg.model,
                 status,
-                thinking = ?cfg.thinking,
+                thinking = ?plan,
                 "上游拒绝请求（可能是思考参数不被支持），去掉思考参数后重试一次"
             );
-            let retry_body =
-                build_request_with(cfg, messages, tools, stream, &ThinkingPlan::Follow);
+            let retry_body = build_request_with(
+                cfg,
+                messages,
+                tools,
+                stream,
+                &crate::thinking::Plan::follow(),
+            );
             post_raw(client, cfg, &retry_body, accept)
                 .await
                 .map_err(|(_, second)| second)
         }
     }
+}
+
+/// 曾被上游 4xx 拒绝过思考参数的模型名（FIFO，硬上限 [`MAX_THINKING_REJECTIONS`]）。
+///
+/// 降级本身是「先撞一次 400 再重发」；对**每次请求都带思考参数**的配置来说，这意味着
+/// 每个请求都要白打一次上游。确定性拒绝记住一次即可，之后直接按「不发送思考参数」构造请求。
+///
+/// 有界性：FIFO + 硬上限，不随时间增长（`.coder/rules/7x24服务器标准.md`）。
+static THINKING_REJECTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// 降级记忆的容量：模型列表通常只有几个，64 足够容纳「多套配置来回切」的场景，
+/// 又不会因为模型名频繁变化（每次改配置换一个名字）而无限增长。
+const MAX_THINKING_REJECTIONS: usize = 64;
+
+/// 该模型的上游是否已确认拒绝思考参数。
+fn thinking_rejected(model: &str) -> bool {
+    THINKING_REJECTED
+        .lock()
+        .map(|g| g.iter().any(|m| m == model))
+        .unwrap_or(false)
+}
+
+/// 记住「该模型的上游不接受思考参数」。已存在则不动（避免重复项挤掉别人）；
+/// 满员时淘汰最早的。
+fn mark_thinking_rejected(model: &str) {
+    let Ok(mut guard) = THINKING_REJECTED.lock() else {
+        return;
+    };
+    if guard.iter().any(|m| m == model) {
+        return;
+    }
+    if guard.len() >= MAX_THINKING_REJECTIONS {
+        guard.remove(0);
+    }
+    guard.push(model.to_string());
+}
+
+/// 忘掉某模型的降级记忆。保存模型设置时调用：用户改了思考配置就该重新给一次机会。
+pub(crate) fn forget_thinking_rejection(model: &str) {
+    if let Ok(mut guard) = THINKING_REJECTED.lock() {
+        guard.retain(|m| m != model);
+    }
+}
+
+/// 正在被降级的模型名清单，供 `GET /api/settings` 如实展示。
+///
+/// 「失效必须可见」：降级是静默的（任务照常成功），不展示出来用户就永远不知道
+/// 自己设的思考等级其实一个字段都没发出去。
+pub fn thinking_rejected_models() -> Vec<String> {
+    THINKING_REJECTED
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 /// 发送一次请求并做非 2xx 分类；`Err` 里带上 HTTP 状态码（供降级判定使用）。

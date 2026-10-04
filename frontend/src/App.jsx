@@ -40,7 +40,6 @@ import { messagesPaneKey, shouldClearSessionError } from './sessionScope.js'
 import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
 import { PurposeSection, DanglingSection, ModelLibraryList } from './settingsCardsModel.jsx'
 import {
-  THINKING_ON,
   purposeRows, bindingsPayload, bindingsChanged, thinkingPayload,
 } from './settingsModel.js'
 import { TokenGate } from './tokenGate.jsx'
@@ -2587,7 +2586,8 @@ export default function App() {
     setSettings((s) => ({
       ...s,
       llm_models: [...(s.llm_models || []),
-        { name: '新模型', base_url: '', api_key: '', model: '', context_window: 0, max_tokens: 0, vision: false, thinking: THINKING_ON, thinking_effort: '' }],
+        { name: '新模型', base_url: '', api_key: '', model: '', context_window: 0, max_tokens: 0, vision: false,
+          thinking_level: '', thinking_map: '', thinking_format: 'auto', effort_mode: 'auto' }],
     }))
   }
   function removeModel(i) {

@@ -38,34 +38,55 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
   设置页会把它列成「失效引用」并提供逐条清除。
 - 标题生成（`title.rs`）跟随**该会话**的默认模型，固定 `max_tokens` 上限。
 
-### 1.1.2 思考开关与思考等级（实测口径）
+### 1.1.2 思考等级（模型能力 × 发送格式）
 
-`ModelCfg` 新增两个字段（都带 `#[serde(default)]`，老库读回即默认值）：
+设计取舍取自 [earendil-works/pi](https://github.com/earendil-works/pi)（`packages/ai/src/models.ts`
+的 `clampThinkingLevel` / `getSupportedThinkingLevels`，`packages/ai/src/api/openai-completions.ts`
+的 `thinkingFormat` 分支）。`ModelCfg` 四个字段（都带 `#[serde(default)]`，老库读回即默认值）：
 
 | 字段 | 取值 | 行为 |
 | --- | --- | --- |
-| `thinking` | `"on"`（默认）/ `"off"` | `off` 发 `thinking.type="disabled"`；`on` **不发任何参数** |
-| `thinking_effort` | `""`（默认）/ `low` / `medium` / `high` / `max` | 非空时发 `reasoning_effort` + `thinking.budget_tokens` |
+| `thinking_level` | `""`（默认，不指定）/ `off` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | 空串→**不发任何思考参数**（跟随上游默认）；否则按能力收敛后按格式发送 |
+| `thinking_map` | `""`（未声明）/ `low,high,max` / `low=low1,max` | 该模型支持哪些等级；未声明默认除 `xhigh` / `max` 外全部可用；非空即白名单（`-` 显式声明不支持） |
+| `thinking_format` | `auto`（默认）/ `openai` / `openrouter` / `deepseek` / `together` / `zai` / `qwen` / `string-thinking` / `chat-template` | 思考参数字段写哪种；`auto` 按 `base_url` 与**模型 id** 探测 |
+| `effort_mode` | `auto`（默认）/ `on` / `off` | 是否发送 `reasoning_effort`；`auto` 避开已知不认它的上游（z.ai / GLM / x.ai / moonshot / kimi / together） |
 
-预算映射（`settings::EFFORT_BUDGETS`，一处实现）：low 1024 / medium 4096 / high 8192 / max 16384。
+四条硬规则：
 
-**为什么「开」是不发参数**：2026-10-04 对本机 OpenAI 兼容网关逐参数真打实测——
+1. **等级是单一维度**，不再是「开关 + 等级」两个字段（后者天然产生「等级有值但开关是 off」这种
+   必须靠约定排除的组合，也表达不了「这个模型不支持 xhigh」）。旧字段会被
+   `settings::migrate_legacy_thinking` 迁移一次：旧 `thinking=off` → 新 `off` 等级；
+   旧 `on` + `thinking_effort=X` → 新 `X`。迁移后旧键不再写回（`skip_serializing`）。
+2. **等级先按模型能力收敛**（`thinking::clamp_level`）：请求 `max` 而模型只声明到 `high` 时发
+   `high`；先向上找最近的更高等级，再向下找，都没有则 `off`。
+3. **关闭思考必须发关闭形态**（`thinking.type=disabled` / `reasoning.effort="none"` /
+   `enable_thinking=false` / `chat_template_kwargs.enable_thinking=false`），否则等于「跟随上游默认」。
+   `openai` 与 `string-thinking` 两种格式**没有**公认的关闭值，只在 `thinking_map` 显式写了
+   `off=值` 时才发（凭空发 `reasoning_effort: "off"` 对多数上游是非法值）。
+4. **不发任何思考预算**。`budget_tokens` / `thinking_budget` / `thinking_token_budget`
+   那一套是旧玩法，已整套移除：发一个被静默忽略的字段只会让人以为它生效了。
+
+**为什么「不指定」是不发参数**：2026-10-04 对本机 OpenAI 兼容网关逐参数真打实测——
 
 - `thinking.type=disabled` **生效**（reasoning 帧 74 → 0，reasoning_tokens 300 → 0）；
 - `thinking.type=enabled` / `enable_thinking` / `reasoning_effort` / `chat_template_kwargs` /
   `thinking_budget` 全部被**静默忽略**（HTTP 200、无错、无效果）；
 - 基线下 `deepseek-v4-pro` / `-flash` / `glm-5.3` 等推理模型**默认就思考**。
 
-因此「跟随上游」才是「开」的正确实现（发 `enabled` 只会让用户以为开关生效了）；
-而「等级」**只能**说「按惯例发送、是否生效取决于上游」——设置页文案已按此写，不得改成承诺。
+因此「不指定」= 不干预才是正确默认；`thinking_format = auto` 对这类网关探测出 `deepseek`
+（按模型名命中），于是只发实测有效的 `thinking.type`，不白发 `reasoning_effort`。
+**等级是否真的改变上游行为取决于上游**，设置页文案不得写成承诺。
 
 **参数被拒时的降级**（`llm::post_chat_request`）：带思考参数收到 400/422 时，
 **去掉思考参数再发一次**（只降一次）；第二次仍失败就返回第二次的错误。
-少了它，异构网关对未知字段直接 400 会让用户看到「以前能用、一开思考就全挂」。
+被拒一次即记住（`llm::mark_thinking_rejected`，FIFO 上限 64），后续请求直接按「不发送」构造，
+不再每个请求先白撞一次 4xx；保存模型设置会清掉该记忆（重新给一次机会）。
+降级状态随 `GET /api/settings` 的 `thinking.degraded` 下发，设置页展示为「思考降级」徽标
+（**静默降级必须可见**）。
 
 **另修一处静默丢数据**：部分网关用 `reasoning` 而不是 `reasoning_content` 返回思考，
 客户端现在并列解析两者（`StreamDelta`），否则那些模型的思考内容永远为空、
-思考块不显示——用户会以为「思考开关没反应」。
+思考块不显示——用户会以为「思考配置没反应」。
 
 `ModelCfg` 字段：
 
@@ -78,15 +99,17 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
   "context_window": 65536,
   "max_tokens": 8192,
   "vision": false,
-  "thinking": "on",
-  "thinking_effort": "max"
+  "thinking_level": "high",
+  "thinking_map": "off,low,medium,high",
+  "thinking_format": "auto",
+  "effort_mode": "auto"
 }
 ```
 
 - `context_window`：上下文窗口（tokens），`0` = 未设置（不做历史裁剪、不触发自动压缩）
 - `max_tokens`：最大输出 tokens，`0` = 未设置（不传给上游）
 - `vision`：是否支持图片输入
-- `thinking` / `thinking_effort`：思考开关与等级（见 §1.1.2）
+- 四个思考字段：见上面 §1.1.2 的表
 
 ### 1.2 HTTP API 配置示例
 
@@ -120,7 +143,7 @@ curl -X PUT http://127.0.0.1:7610/api/settings \
 
 # 查看当前配置（带 ?cwd= 时会额外列出该工作区的自定义子代理类型）
 # 响应含 model_purposes（各用途的生效模型与来源）/ model_references（谁引用了哪个模型）
-# / thinking（等级与预算表，前端不硬编码）
+# / thinking（等级表与格式表，前端不硬编码）
 curl http://127.0.0.1:7610/api/settings
 ```
 
