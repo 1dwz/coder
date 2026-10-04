@@ -56,6 +56,10 @@
 | 评审口径（缺陷优先 / P0-P3） | `评审规范.md` |
 | 任务何时算结束 / 迭代上限取证 | `agent-iterations-and-终止取证.md` |
 | 输入区附件与图片上传 | `输入区附件与图片上传.md` |
+| 任务管理（run / 后台任务）总览 | `任务管理子系统.md` |
+| 运行中补入输入 / 会话队列 | `run-input-and-queue.md` |
+| 子代理派发与记录 | `子代理子系统.md` |
+| 新建工作区目录规则 | `new-workspace.md` |
 | 面向人的文档入口 | 仓库根 `README.md` → `docs/README.md` → `docs/CONFIGURATION.md` |
 
 ## 当前状态

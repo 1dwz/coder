@@ -107,9 +107,9 @@ agent 在 coder 内执行任务
 
 支撑机制（均为已实现代码，不是设想）：
 
-- **任务自动恢复** `recover_runs`（`crates/app/src/main.rs`，在 `bootstrap()` 之后、启动 HTTP 服务之前调用）：读取 `runs` 表中状态为 `pending` / `running` 的记录（`db/mod.rs::list_recoverable_runs`），对每个任务重新 `tokio::spawn(agent::run_chat(st, run.id))`，把任务重新调度执行。
+- **任务自动恢复** `recover_runs`（`crates/app/src/main.rs`，在 `bootstrap()` 之后、启动 HTTP 服务之前调用）：读取 `runs` 表中状态为 `pending` / `running` 的记录（`db/mod.rs::list_recoverable_runs`），对每个任务调 `agent::spawn_run(state, run_id, true)` 重新调度。**必须用 `spawn_run` 而不是裸 `tokio::spawn(run_chat)`**：它兜住 panic 并补一次终态收尾（error 事件 + 释放活跃 entry），否则 `runs.status` 会永久停在 `running` 并被部分唯一索引 `idx_runs_one_active` 锁死该会话。
 - **上下文重建**：恢复时任务上下文由 DB 消息重建（user 消息幂等插入，工具循环缺口由 `heal_orphan_tool_calls` 自愈），因此从最后一个完整边界继续，不重复已完成的工具结果。
-- **事件日志即唯一事实源**：`run_events` 表完整记录流式事件，恢复后视图可从事件日志重放重建（见 `docs/DESIGN-task-persistence.md`）。
+- **事件日志是运行期唯一事实源，但不是永久归档**：`run_events` 记录流式事件供重放，但有三层回收（活跃 run 流式帧裁到窗口、`finish_run` 终态只留一条 `outcome` 摘要、周期维护按窗口清旧终态事件）。因此**恢复中的任务靠事件重放重建视图，而终态任务的正文必须同时落 `messages` 表**（见 `docs/DESIGN-task-persistence.md` 与 `.coder/memory/database-schema.md`）；新加一个只写事件、不写消息的可见内容，刷新后就会丢。
 
 ## 执行自迭代任务时的约定
 

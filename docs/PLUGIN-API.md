@@ -167,7 +167,7 @@ coder **不调用**此端点；仅供插件自检 / 运维探活使用。coder �
 | `/api/plugins/servers/:name` | DELETE | 删除插件（内存 + 写回 `plugins.json`）；未找到 404 |
 | `/api/plugins/servers/:name/reconnect` | POST | 断开后立即重连 |
 | `/api/plugins/servers/:name/stop` | POST | 断开（工具从 agent 循环移除，直到重连/重启） |
-| `/api/plugins/servers/:name/enabled` | POST | 启用/禁用（body `{"enabled": true|false}`；**写回配置文件**） |
+| `/api/plugins/servers/:name/enabled` | POST | 启用/禁用（body `{"enabled": true/false}`；**写回配置文件**） |
 | `/api/tools` | GET | 含 `plugin_tools` 字段（已连接插件的工具清单） |
 | `/api/plugins/reload` | POST | 立即重读 `plugins.json` 并按差量对账（否则由约 5 秒一轮的指纹任务自动发现，无需重启） |
 

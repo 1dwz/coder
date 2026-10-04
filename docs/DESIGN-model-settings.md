@@ -259,7 +259,8 @@ payload 组装）+ `frontend/src/settingsCardsModel.jsx`（组件；实际落地
 | LLM 客户端 | `llm/mod.rs` | `LlmConfig` +`thinking`；`ThinkingPlan`；`build_request` 组装；400 降级 helper；`reasoning` 字段解析修复；11 处字面量构造点同步 |
 | Agent | `agent/mod.rs` | `load_llm_config` 加 `model_override`；`run_subagent` 传递 |
 | 子代理 | `subagent/mod.rs` | `SubagentRunner` 签名 +1 参；`run_single` 解析并传入 |
-| 集成 | `main.rs`（`make_subagent_runner`） | runn| HTTP | `routes/mod.rs` | `SettingsDto`/`SettingsPut` 增字段；`model_purposes` / `model_references` 计算 |del_resolution` 计算 |
+| 集成 | `main.rs`（`make_subagent_runner`） | runner 闭包签名同步 |
+| HTTP | `routes/mod.rs` | `SettingsDto`/`SettingsPut` 增字段；`model_purposes` / `model_references` 计算 |
 | 前端 | `settingsModel.js(x)`（新）、`App.jsx`、`api.js`、`styles.css` | 模型分区重构 + 思考配置 + 失效引用提示 |
 | 测试 | `settings/tests.rs`、`subagent_models` 内测、`llm/tests.rs`、`agent/tests.rs`、`subagent/tests.rs`（stub 签名）、`frontend/src/settingsModel.test.mjs`（新） | 见 §5 |
 | 文档 | `docs/CONFIGURATION.md`、`docs/USAGE-agents.md`、`.coder/memory/`（子代理子系统 / 新增模型配置记忆）、`crates/app/src/hard_facts.rs` 若涉及模型默认值 | 同步 |
