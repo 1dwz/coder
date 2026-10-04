@@ -156,6 +156,18 @@ export function bindingsPayload(draft) {
   }
 }
 
+/// 服务端设置 → 用途绑定草稿（`App.jsx` 在打开设置页与保存成功后各调一次）。
+///
+/// 只挑出用户**可编辑**的三个绑定值：`llm_active` 沿用既有字段名，子代理走新字段。
+/// 其余字段（`model_purposes` 之类）不进草稿——它们是算出来的，不是存起来的。
+export function draftFromSettings(s) {
+  return {
+    llm_active: String(s?.llm_active || ''),
+    subagentDefault: String(s?.subagent_models?.default || ''),
+    subagentTypes: { ...(s?.subagent_models?.types || {}) },
+  }
+}
+
 /// 每个模型的引用清单：`模型名 → [用途标题]`。
 ///
 /// 渲染层据此显示「被 N 处引用」，并在删除前提示会影响到谁。
@@ -559,6 +571,48 @@ export function modelsChanged(saved, draft) {
   if (a.length !== b.length) return true
   const val = (m, f) => (typeof m?.[f] === 'boolean' ? (m[f] ? '1' : '0') : String(m?.[f] ?? '').trim())
   return b.some((m, i) => MODEL_FIELDS.some((f) => val(a[i], f) !== val(m, f)))
+}
+
+// ---------------- 未保存判定（草稿 vs 已保存基线） ----------------
+//
+// 判定的**第一个参数永远是「服务端读回来的基线」**，第二个才是用户正在编辑的草稿。
+// 曾经写成 `modelsChanged(settings, subDraft)`（草稿 vs 草稿，而第二个参数里根本没有
+// `llm_models`），于是只要模型库非空就恒为「有改动」——一个常亮的「未保存」标记
+// 配着一个「保存」按钮，等于不告诉用户任何事（这正是它显得混乱的根源）。
+
+/// 「改完要点保存」的通用分区字段（模型库与用途绑定另有各自的判定）。
+///
+/// 必须与后端写入契约 `routes::SettingsPut` 的可写字段**逐字对齐**：
+/// 多一个 → 改了它却不亮「未保存」，用户以为已经存了；少一个 → 永远亮着。
+/// 不列入的字段：`lan_token`（服务端凭据，只读展示）、`model_purposes` /
+/// `model_references` / `thinking`（后端算出来的派生视图，前端不回传）。
+export const SETTINGS_DRAFT_FIELDS = ['skills_dir', 'lan_enabled']
+
+/// 单值比较：布尔归一成 '1'/'0'，其余去空白。
+///
+/// 后端回数字、输入框回字符串（`0` 与 `'0'`），按字面比会得到假「有改动」——
+/// 而假「有改动」和真「有改动」在界面上长得一模一样，只能靠归一化避免。
+function sameScalar(a, b) {
+  const norm = (v) => (typeof v === 'boolean' ? (v ? '1' : '0') : String(v ?? '').trim())
+  return norm(a) === norm(b)
+}
+
+/// 有未保存改动的分区 key 列表（'model' / 'general'，顺序固定）。
+///
+/// 返回来源而不只返回一个布尔：底部保存条要能说出「哪里改了」。草稿是整页共用的，
+/// 站在「MCP」分区时看不见模型分区里的编辑——只说一句「有未保存的改动」，
+/// 用户还得自己猜是哪一页没存。
+export function settingsDirtyScopes(saved, draft, subDraft) {
+  const out = []
+  if (!saved || !draft) return out
+  if (modelsChanged(saved, draft) || bindingsChanged(saved, subDraft)) out.push('model')
+  if (SETTINGS_DRAFT_FIELDS.some((f) => !sameScalar(saved[f], draft[f]))) out.push('general')
+  return out
+}
+
+/// 设置页是否有未保存的改动（决定底部「放弃改动 / 保存」的可点性）。
+export function settingsDraftChanged(saved, draft, subDraft) {
+  return settingsDirtyScopes(saved, draft, subDraft).length > 0
 }
 
 // ---------------- 思考展示与 payload ----------------

@@ -40,8 +40,8 @@ import { messagesPaneKey, shouldClearSessionError } from './sessionScope.js'
 import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
 import { PurposeSection, DanglingSection, ModelLibraryList, ModelWizard } from './settingsCardsModel.jsx'
 import {
-  purposeRows, bindingsPayload, bindingsChanged, thinkingPayload,
-  modelsChanged, filterSettingsGroups, settingsItem, emptyModel, advanceFromStep1,
+  purposeRows, bindingsPayload, thinkingPayload, draftFromSettings, settingsDirtyScopes,
+  filterSettingsGroups, settingsItem, emptyModel, advanceFromStep1,
 } from './settingsModel.js'
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
@@ -178,6 +178,13 @@ export default function App() {
   ) // 侧栏收起：宽屏为折叠按钮，移动端为抽屉开关
   const [settings, setSettings] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
+  // 设置页草稿的**基线**：最后一次从服务端读到的设置（打开页面时 / 保存成功后各刷一次）。
+  // 「有未保存的改动」= 草稿与它逐字段对不上；没有基线就只能拿草稿跟自己比（旧实现正是如此）。
+  const [settingsSaved, setSettingsSaved] = useState(null)
+  const [settingsBusy, setSettingsBusy] = useState(false) // 保存请求在途（禁用按钮，防重复提交）
+  const [leaveConfirm, setLeaveConfirm] = useState(false) // 「返回应用」撞上未保存改动时的确认条
+  const [saveNote, setSaveNote] = useState(false)         // 保存成功后的短暂回执
+  const saveNoteTimerRef = useRef(null)                   // 回执的定时器（重设前先清，避免叠加）
   const [settingsTab, setSettingsTab] = useState('model')      // 设置页：当前分区（见 settingsModel.js::SETTINGS_GROUPS）
   const [settingsQuery, setSettingsQuery] = useState('')        // 设置页：左侧导航的搜索词
   const [addWizard, setAddWizard] = useState(null)              // 添加模型向导：null=关闭；{ step, draft }
@@ -2468,10 +2475,18 @@ export default function App() {
     try {
       const s = await getSettings(currentCwdRef.current || '')
       setSettings(s)
+      setSettingsSaved(s)
       syncSubDraft(s)
-    } catch { /* 保留已有值 */ }
+    } catch (e) {
+      // 读失败时**没有基线**（置 null）：页面会如实说明「无法判断是否有未保存的改动」，
+      // 而不是拿一个不知来自哪个工作区的旧基线去下结论。
+      setSettingsSaved(null)
+      handleErr(e)
+    }
     setExpandedModels({}) // 重置模型卡展开状态（回落到默认折叠）
     setSettingsQuery('') // 清空上次的搜索词（带过来会让人以为设置项少了）
+    setLeaveConfirm(false) // 上次留下的确认条不得带进这一次
+    clearSaveNote()
     setShowSettings(true)
   }
 
@@ -2501,14 +2516,74 @@ export default function App() {
   /// 而重拉意味着服务端状态才是基线（如轮换口令、在别处改了配置）。
   /// 只在**拉取时**重置，不放 `useEffect` 跟着 `settings` 变——那会让用户的下拉选择被自己的编辑冲掉。
   function syncSubDraft(s) {
-    setSubDraft({
-      llm_active: String(s?.llm_active || ''),
-      subagentDefault: String(s?.subagent_models?.default || ''),
-      subagentTypes: { ...(s?.subagent_models?.types || {}) },
-    })
+    setSubDraft(draftFromSettings(s))
   }
 
+  /// 保存成功后的短暂回执（2.5s 后自行消失）。重设前先清掉上一个定时器：连点保存
+  /// 不得留下多个定时器叠加（它们会互相踩"何时收起回执"）。
+  function flashSavedNote() {
+    if (saveNoteTimerRef.current) clearTimeout(saveNoteTimerRef.current)
+    setSaveNote(true)
+    saveNoteTimerRef.current = setTimeout(() => {
+      saveNoteTimerRef.current = null
+      setSaveNote(false)
+    }, 2500)
+  }
+
+  /// 收起回执并取消它的定时器（关闭 / 放弃改动 / 重开设置页时都要走到，
+  /// 否则会留下一个空转到超时的定时任务）。
+  function clearSaveNote() {
+    if (saveNoteTimerRef.current) {
+      clearTimeout(saveNoteTimerRef.current)
+      saveNoteTimerRef.current = null
+    }
+    setSaveNote(false)
+  }
+
+  /// 放弃未保存的改动：草稿回到基线（打开设置页时 / 上次保存成功后从服务端读到的值）。
+  ///
+  /// 用「放弃改动」而不是「取消」：后者同时可以指「关掉页面」和「丢掉编辑」，
+  /// 而两者后果完全不同（一个只是离开，另一个丢掉输入）——一个按钮只能有一个含义。
+  function discardDrafts() {
+    if (!settingsSaved) return
+    setSettings(settingsSaved)
+    syncSubDraft(settingsSaved)
+    clearSaveNote()
+    setLeaveConfirm(false)
+  }
+
+  /// 真正关闭设置页：**同时把草稿恢复到基线**。
+  ///
+  /// 旧实现只 `setShowSettings(false)`，草稿留在 state 里：聊天界面会拿这份没保存的
+  /// `llm_active` / `llm_models` 当已保存值用（模型标签、上下文窗口都跟着变），直到下次
+  /// 打开设置页才被服务端值悄悄冲掉——界面显示了一个「其实没保存」的配置。
+  function closeSettings() {
+    setShowSettings(false)
+    setLeaveConfirm(false)
+    clearSaveNote()
+    if (settingsSaved) {
+      setSettings(settingsSaved)
+      syncSubDraft(settingsSaved)
+    }
+  }
+
+  /// 「返回应用」：有未保存改动时先问一句，不静默丢弃（离开就失去这些编辑）。
+  function requestCloseSettings() {
+    if (draftsDirty) { setLeaveConfirm(true); return }
+    closeSettings()
+  }
+
+  /// 保存：写完**留在页面上**（不关页）。
+  ///
+  /// 关页的旧行为让「保存成功」只能靠「页面关了」来推断，而保存失败与保存成功看起来
+  /// 完全一样（都关不了页就看不到），因此现在明确不改页：脏→净的转变就在保存条上发生。
   async function saveSettings() {
+    if (!draftsDirty || settingsBusy) return
+    // 保存前后的草稿快照：await 期间用户可能又改了东西，回来时只覆盖**没被再改过**的
+    // 那些字段（引用比较即「期间无人编辑」）——否则会把他等待期间敲进去的内容一并抹掉。
+    const draftAtSave = settings
+    const subAtSave = subDraft
+    setSettingsBusy(true)
     try {
       // lan_token 是服务端凭据，只读展示用，不回传（PUT 里没有这个字段）。
       // `model_purposes` / `model_references` / `thinking` 是后端下发的**只读派生视图**，
@@ -2529,8 +2604,15 @@ export default function App() {
         llm_active: bindings.llm_active,
         llm_models: modelsWithThinking,
       })
-      setShowSettings(false)
-    } catch (e) { handleErr(e) }
+      // 保存后**重读**服务端当新基线：后端会归一化（思考声明、模型字段），而用途绑定、
+      // 引用计数这些派生视图也是它算出来的。拿自己的 payload 当基线会让界面上的
+      // 「已保存」与服务的真实状态产生偏差，而这个偏差自己不会消失。
+      const s = await getSettings(currentCwdRef.current || '')
+      setSettingsSaved(s)
+      setSettings((cur) => (cur === draftAtSave ? s : cur))
+      setSubDraft((cur) => (cur === subAtSave ? draftFromSettings(s) : cur))
+      flashSavedNote()
+    } catch (e) { handleErr(e) } finally { setSettingsBusy(false) }
   }
 
   /// 重新生成长期访问口令。成功后立即把新值写回本地 settings —— 旧口令此刻在服务端
@@ -2616,10 +2698,22 @@ export default function App() {
     return null
   }
 
-  // 模型分区的「未保存」：**两处草稿都要算**。用途绑定与模型库字段是各自独立改的，
-  // 只算前者会让「改了模型字段」时标记不亮 —— 而保存按钮就在旁边，很容易漏掉那一半。
-  const modelDraftDirty =
-    bindingsChanged(settings, subDraft) || modelsChanged(settings, subDraft)
+  // 「有未保存的改动」：整页共用一个草稿，因此也共用一个基线（`settingsSaved`），
+  // 两块草稿都要算（模型分区的用途绑定 + 模型库，通用分区的技能目录 + 局域网）。
+  const dirtyScopes = settingsDirtyScopes(settingsSaved, settings, subDraft)
+  const draftsDirty = dirtyScopes.length > 0
+  // 带上分区名：草稿是整页共用的，站在别的分区时看不见模型分区里改了什么。
+  const dirtyText = dirtyScopes.map((k) => (settingsItem(k) || {}).label).filter(Boolean).join('、')
+  // 只有这两个分区的字段是「改完要点保存」的（其余分区改一下即时生效）。
+  const draftTab = settingsTab === 'model' || settingsTab === 'general'
+  // 保存条的左半边文案：全页唯一一处回答「现在到底有没有没保存的东西」。
+  // 分支顺序就是优先级——读不到基线时**不能说「没有改动」**，那是在拿猜测报告事实。
+  const draftStatus = !settingsSaved
+    ? '未读到服务端设置，无法判断是否有未保存的改动'
+    : draftsDirty
+      ? `● 有未保存的改动（${dirtyText}）`
+      : draftTab ? '没有未保存的改动' : '本页改动即时生效，无需保存'
+  const draftStatusWarn = !settingsSaved || draftsDirty
 
   function updateModel(i, patch) {
     setSettings((s) => ({ ...s, llm_models: s.llm_models.map((m, j) => (j === i ? { ...m, ...patch } : m)) }))
@@ -3449,7 +3543,7 @@ export default function App() {
           {/* 左栏：返回 + 搜索 + 分组导航。设置是**全屏一层**（不再是叠在半透明遮罩上的弹窗）：
               它有搜索与分组，本质是一个页面而不是一个对话框。 */}
           <aside className="settings-side">
-            <button className="settings-back" onClick={() => setShowSettings(false)}>
+            <button className="settings-back" onClick={requestCloseSettings}>
               <span className="sb-arrow">←</span> 返回应用
             </button>
             <div className="settings-search">
@@ -3499,13 +3593,11 @@ export default function App() {
                 <p className="settings-head-desc">{tabInfo.desc}</p>
               </div>
               <span className="spacer" />
+                      {/* 「未保存」不再挂在这里：它与底部的「保存」隔着一整屏，用户得在两处做关联，
+                  而唯一的状态指示现在就在保存条里、与按钮同一行（见 .settings-foot）。 */}
               {settingsTab === 'model' && (
-                <>
-                  {modelDraftDirty && <span className="dirty-tag">未保存</span>}
-                  <button className="btn primary" onClick={startAddModel}>＋ 添加模型</button>
-                </>
-              )}
-              {settingsTab === 'plugin' && (
+                <button className="btn primary" onClick={startAddModel}>＋ 添加模型</button>
+              )}       {settingsTab === 'plugin' && (
                 <>
                   <button className="btn small" onClick={refreshPlugins} title="重新读取连接状态">刷新</button>
                   <button className="btn primary" onClick={startAddPlugin}>＋ 添加插件</button>
@@ -3568,9 +3660,8 @@ export default function App() {
                   <p className="hint">
                     上下文窗口用于自动压缩/裁剪历史（0 = 不限制）；最大输出为 0 时使用上游默认；
                     Base URL 为空的模型不参与调用（但仍可留在列表里备用）。
-                    子代理的模型在**每个子代理进程启动时**解析一次，改完对本任务内已派发的子代理不生效。
-                    所有改动都要点弹窗底部的「保存」才会生效。
-                  </p>
+                            子代理的模型在**每个子代理进程启动时**解析一次，改完对本任务内已派发的子代理不生效。
+                    本页与「常规」的改动要在页面底部的保存条里点「保存」才生效（其余分区改一下即时生效）。           </p>
                 </>
               )
             })()}
@@ -3852,7 +3943,7 @@ export default function App() {
                 onOpenSession={(sid) => {
                   const s = sessions.find((x) => x.id === sid)
                   if (!s) return
-                  setShowSettings(false)
+                  closeSettings()
                   openSession(s)
                 }}
               />
@@ -3900,12 +3991,35 @@ export default function App() {
             )}
             </div>
 
-            {/* 保存条：模型/通用两个分区走草稿+保存，其余分区是即时生效的。
-                放在这里（而不是弹窗底部）是为了让「有草稿要保存」这件事在全屏页面上
-                仍然一眼可见——全屏之后用户更容易忘记自己在编辑草稿。 */}
+            {/* 保存条：**唯一**的「未保存」指示位置，且只对草稿型分区（模型 / 常规）有意义
+                ——其余分区改一下即时生效（那类分区也会在这里如实说明）。
+                状态、放弃、保存同处一行，用户不必再去页面顶部找一个孤立的标记；
+                草稿非空时「返回应用」会先确认一次，不静默丢掉编辑。 */}
             <footer className="settings-foot">
-              <button className="btn" onClick={() => setShowSettings(false)}>取消</button>
-              <button className="btn primary" onClick={saveSettings}>保存</button>
+              {leaveConfirm ? (
+                <>
+                  <span className="settings-foot-status warn">
+                    有未保存的改动（{dirtyText}），返回将丢弃它们。
+                  </span>
+                  <span className="spacer" />
+                  <button className="btn" onClick={() => setLeaveConfirm(false)}>继续编辑</button>
+                  <button className="btn danger" onClick={closeSettings}>丢弃并返回</button>
+                </>
+              ) : (
+                <>
+                  <span className={`settings-foot-status ${draftStatusWarn ? 'warn' : ''}`}>
+                    {draftStatus}
+                  </span>
+                  {saveNote && <span className="settings-foot-status ok">✓ 已保存</span>}
+                  <span className="spacer" />
+                  <button className="btn" disabled={!draftsDirty || settingsBusy}
+                    onClick={discardDrafts} title="把这一页的编辑恢复到上次保存的状态（不关闭设置页）">放弃改动</button>
+                  <button className="btn primary" disabled={!draftsDirty || settingsBusy}
+                    onClick={saveSettings} title="写入配置并留在本页（保存成功后状态会变成「没有未保存的改动」）">
+                    {settingsBusy ? '保存中…' : '保存'}
+                  </button>
+                </>
+              )}
             </footer>
           </section>
         </div>

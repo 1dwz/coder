@@ -1240,11 +1240,6 @@ button.pk-foot:hover { color: var(--accent); }
 .model-card.disabled .mh-name { color: var(--text-dim); }
 /* 思考等级在「已关思考」时必须一眼看出不可用 */
 .mf-group label.dim { opacity: .55; }
-/* 用途绑定有未保存改动时的标记（与模型卡编辑共用同一个「保存」） */
-.dirty-tag {
-  flex: none; font-size: 11px; color: var(--warn, #d6a44f);
-  border: 1px solid currentColor; border-radius: 999px; padding: 1px 8px;
-}
 .thinking-note { margin-top: 4px; }
 .thinking-caveat { margin-top: 2px; color: var(--text-faint); font-size: 11px; }
 /* ---------- Token 面板：输入/输出上下箭头区分 ---------- */
@@ -1404,7 +1399,6 @@ button.pk-foot:hover { color: var(--accent); }
 .settings-head h2 { margin: 0; font-size: 21px; font-weight: 600; }
 .settings-head-desc { margin: 5px 0 0; color: var(--text-dim); font-size: 12.5px; }
 .settings-head .spacer { flex: 1; }
-.settings-head .dirty-tag { align-self: center; }
 
 /* 内容区：**滚动在这里**（页面本身不滚），因此高度约束要能传进来（min-height: 0）。 */
 .settings-panel {
@@ -1655,9 +1649,17 @@ button.pk-foot:hover { color: var(--accent); }
 .dot.off { background: var(--text-faint); }
 
 .settings-foot {
-  display: flex; justify-content: flex-end; gap: 10px; padding: 14px 32px;
-  border-top: 1px solid var(--border); background: var(--panel-2); flex: none;
+  display: flex; justify-content: flex-end; align-items: center; gap: 10px;
+  padding: 14px 32px; flex: none;
+  border-top: 1px solid var(--border); background: var(--panel-2);
 }
+/* 保存条是**唯一**的「未保存」指示位置：状态、放弃、保存必须同处一行。
+   挂到内容区标题旁边时（旧版），它与保存按钮隔着一整屏，用户得在两处做关联 ——
+   而它同时又常亮（判定用了草稿自己跟自己比），等于既不指认也不报信。 */
+.settings-foot-status { flex: none; align-self: center; font-size: 12.5px; color: var(--text-dim); }
+.settings-foot-status.warn { color: var(--warn, #d6a44f); }
+.settings-foot-status.ok { color: #4fd6a3; }
+.settings-foot .spacer { flex: 1; }
 
 /* ---------- 模型卡：强度按钮组 / 能力开关 / 高级折叠 ---------- */
 /* 强度是一排按钮（对齐参考实现）：一次点击就是一次选择，不用先展开下拉再找。 */
@@ -2001,7 +2003,10 @@ button.pk-foot:hover { color: var(--accent); }
   .settings-head { padding: 14px 14px 10px; }
   .settings-head h2 { font-size: 18px; }
   .settings-panel { padding: 2px 14px 18px; }
-  .settings-foot { padding: 12px 14px; }
+  /* 窄屏：状态说明自己占一行，否则它与两个按钮挤在一行里被压成省略号 */
+  .settings-foot { padding: 12px 14px; flex-wrap: wrap; }
+  .settings-foot-status { flex: 1 1 100%; }
+  .settings-foot .spacer { display: none; }
   .mcp-card { padding: 10px 11px; }
   .mcp-actions { flex-wrap: wrap; }
   .mcp-name { max-width: 100%; }
