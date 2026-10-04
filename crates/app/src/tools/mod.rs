@@ -10,6 +10,7 @@ pub mod edit;
 pub mod encoding;
 pub mod exec;
 pub mod fs;
+pub mod search;
 pub mod shell;
 pub mod tasks;
 
@@ -101,8 +102,10 @@ impl BuiltinTools {
         }
     }
 
-    /// 全部内置工具定义（read_file / write_file / list_dir + edit_file + shell 五件套）。
-    /// 注意：`edit_file` 由 [`edit::def`] 提供（增强编辑引擎），`fs::defs()` 不含它。
+    /// 全部内置工具定义（read_file / write_file / list_dir + edit_file + search_code +
+    /// shell 五件套）。
+    /// 注意：`edit_file` 由 [`edit::def`] 提供（增强编辑引擎），`search_code` 由
+    /// [`search::def`] 提供，`fs::defs()` 两者都不含。
     ///
     /// **不含电脑控制工具**：它们受能力门控（仅图像模型可见），由
     /// [`crate::tool_catalog::append_conditional_defs`] 按当前模型能力追加。
@@ -110,6 +113,7 @@ impl BuiltinTools {
         fs::defs()
             .into_iter()
             .chain(std::iter::once(edit::def()))
+            .chain(std::iter::once(search::def()))
             .chain(shell_defs())
             .collect()
     }
@@ -123,6 +127,7 @@ impl BuiltinTools {
         fs::defs()
             .into_iter()
             .chain(std::iter::once(edit::def()))
+            .chain(std::iter::once(search::def()))
             .chain(shell_defs())
             .map(|d| d.name)
             .collect()
@@ -217,6 +222,7 @@ impl BuiltinTools {
             "write_file" => fs::write_file(&cwd, &args).await,
             "edit_file" => edit::run(&cwd, &args).await,
             "list_dir" => fs::list_dir(&cwd, &args).await,
+            "search_code" => search::run(ctx, &args).await,
             "run_command" => exec::run_command(cwd, &args, &self.sh).await,
             "run_background" => tasks::run_background(&self.tm, &self.sh, cwd, &args).await,
             "wait_task" => tasks::wait_task(&self.tm, &args, ctx).await,
@@ -342,6 +348,7 @@ mod tests {
             "write_file",
             "list_dir",
             "edit_file",
+            "search_code",
             "run_command",
             "run_background",
             "wait_task",

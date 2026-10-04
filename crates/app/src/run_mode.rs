@@ -257,6 +257,7 @@ mod tests {
                 n,
                 "read_file"
                     | "list_dir"
+                    | "search_code"
                     | "write_file"
                     | "edit_file"
                     | "run_command"
@@ -287,6 +288,7 @@ mod tests {
         for name in [
             "read_file",
             "list_dir",
+            "search_code",
             "wait_task",
             "get_task_output",
             "use_skill",

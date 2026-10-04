@@ -8,6 +8,7 @@
     "read_file",
     "run_background",
     "run_command",
+    "search_code",
     "spawn_subagent",
     "use_skill",
     "wait_task",
