@@ -201,33 +201,42 @@ export function bindingsChanged(saved, draft) {
   return ka.some((k, i) => k !== kb[i] || a.subagent_models.types[k] !== b.subagent_models.types[kb[i]])
 }
 
-// ---------------- 思考等级 ----------------
+// ---------------- 思考强度 ----------------
 //
-// **单一维度**：`thinking_level` 取 `off`..`max`，空串 = 不指定（不发送任何思考参数）。
+// **单一维度**：强度就是 `thinking_level` 一个字段（`off` 是最低那一档；空串 = 不指定）。
 // 旧实现的「开关 + 等级」两字段已废弃 —— 它天然产生「等级有值但开关是 off」的组合，
-// 也无法表达「这个模型不支持 xhigh」这类能力信息。
+// 也无法表达「这个模型不支持极高」这类能力信息。
 //
-// 语义边界（必须如实呈现在界面上，不得对未生效的能力做假保证）：
-//   • 「不指定」（默认）不发送任何思考参数：实测基线下推理模型默认就思考，
-//     显式发 enabled 反而被忽略 —— 不干预才是「开」。
-//   • 「关闭」要发**上游认的关闭形态**；openai 与 string-thinking 没有公认的关闭值，
-//     这两种格式下只能什么都不发（凭空发 `reasoning_effort: "off"` 对多数上游是非法值）。
-//   • 「等级」先按模型声明的能力收敛（`thinking_map`），再按上游格式发对应字段；
-//     认不得的字段一律不发（发一个被静默忽略的字段只会让人以为它生效了）。
+// 界面形态对齐参考实现（设置页「配置模型能力」）：强度是一排**按钮**，不是下拉。
+// 比参考多两个档位，但不能省：
+//   • 不指定：不发送任何思考参数（跟随上游默认）。这是历史默认行为，也是「上游默认就思考」
+//     的模型下唯一不会帮倒忙的选择；
+//   • 关闭：发送该格式的**关闭形态**（实测唯一真正能关掉思考的做法）。
+// 加上这两个之后，按钮与后端 `Level` 枚举一一对应，不再有组合歧义。
+//
+// **文案纪律：界面里不出现内部术语。** 原先那句「等级将收敛」是错的——它描述的是实现动作
+// （把不支持的强度挪到最近的可用档位），用户看不出「到底会发什么」。现在一律用白话直接说清。
 
-/// 等级全集（后端 `thinking.levels` 缺失时的兜底；顺序从低到高，与后端逐字一致）。
-export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+/// 强度按钮（顺序从低到高；`value` 必须与后端 `thinking::Level` 逐字一致）。
+export const STRENGTHS = [
+  { value: '', label: '不指定' },
+  { value: 'off', label: '关闭' },
+  { value: 'minimal', label: '最小' },
+  { value: 'low', label: '低' },
+  { value: 'medium', label: '中' },
+  { value: 'high', label: '高' },
+  { value: 'xhigh', label: '极高' },
+  { value: 'max', label: '最大' },
+]
 
-/// 等级文案。
-const LEVEL_LABEL = {
-  off: '关闭思考（off）',
-  minimal: 'minimal（最省）',
-  low: 'low',
-  medium: 'medium',
-  high: 'high',
-  xhigh: 'xhigh',
-  max: 'max',
+/// 强度值 → 按钮文案（未知值原样返回，便于如实显示手改库里的怪值）。
+export function strengthLabel(value) {
+  const v = String(value ?? '')
+  return STRENGTHS.find((s) => s.value === v)?.label || v
 }
+
+/// 后端 `thinking.levels` 缺失时的兜底等级表（顺序从低到高，与后端逐字一致）。
+export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 /// 发送格式文案（键必须与后端 `thinking::Format` 的取值逐字一致）。
 const FORMAT_LABEL = {
@@ -240,6 +249,21 @@ const FORMAT_LABEL = {
   qwen: 'qwen / DashScope：enable_thinking',
   'string-thinking': 'string-thinking：顶层 thinking 字符串',
   'chat-template': 'chat-template：chat_template_kwargs',
+}
+
+/// 格式的**短**名称（只用于「会发什么」这类句子）。
+/// 为什么不直接拼 FORMAT_LABEL：那里面带字段名与冒号（「deepseek：thinking.type + …」），
+/// 嵌进句子会变成「会按「deepseek：thinking.type + reasoning_effort」的字段发送」——无法阅读。
+const FORMAT_SHORT = {
+  auto: '自动探测',
+  openai: 'OpenAI',
+  openrouter: 'OpenRouter',
+  deepseek: 'DeepSeek',
+  together: 'Together',
+  zai: 'GLM',
+  qwen: '通义千问',
+  'string-thinking': '字符串',
+  'chat-template': '本地模板',
 }
 
 /// `reasoning_effort` 三态文案。
@@ -262,20 +286,20 @@ function pickEnum(value, list, fallback) {
   return all.includes(v) ? v : ''
 }
 
-/// 归一思考等级：只接受后端下发的等级。
-/// 手改数据库写入怪值时，前端不得把它当成有效等级显示（那会与后端归一结果不一致）。
+/// 归一思考强度：只接受后端下发的等级。
+/// 手改数据库写入怪值时，前端不得把它当成有效强度显示（那会与后端归一结果不一致）。
 export function normalizeLevel(value, options) {
   const list = Array.isArray(options?.levels) && options.levels.length ? options.levels : THINKING_LEVELS
   const v = String(value || '').trim().toLowerCase()
   return list.includes(v) ? v : ''
 }
 
-/// 解析 `thinking_map` 能力声明，返回 `{ levels, values }`。
+/// 解析「支持的思考强度」文本，返回 `{ levels, values }`。
 ///
 /// 这是本项目**第二处**允许复刻后端逻辑的地方（第一处是 `purposeRows` 的模型解析链）：
-/// 界面必须显示「保存后会实际发出哪个等级」，而照抄后端算好的结果做不到
-/// （用户改了能力声明还没保存时，后端给不出新值）。规则与后端 `thinking::capability` 对齐，
-/// 由 `settingsModel.test.mjs` 的「思考等级」组守住。
+/// 界面必须显示「保存后会实际发出哪个强度」，而照抄后端算好的结果做不到
+/// （用户改了声明还没保存时，后端给不出新值）。规则与后端 `thinking::capability` 对齐，
+/// 由 `settingsModel.test.mjs` 的「思考强度」组守住。
 export function thinkingCapability(spec) {
   const text = String(spec || '').trim()
   if (!text) {
@@ -310,8 +334,8 @@ export function thinkingCapability(spec) {
   return { levels, values }
 }
 
-/// 把请求的等级收敛到模型声明的等级（复刻后端 `thinking::clamp_level`）：
-/// 先向上找最近的更高等级，再向下找，都没有则 `off`。
+/// 把请求的强度落到模型声明的集合里（复刻后端 `thinking::clamp_level`）：
+/// 先向上找最近的更高档位，再向下找，都没有则 `off`。
 export function clampLevel(level, cap) {
   const want = String(level || '').trim().toLowerCase()
   const levels = Array.isArray(cap?.levels) ? cap.levels : []
@@ -333,15 +357,6 @@ function optionList(list, fallback, labels) {
   return all.map((v) => ({ value: v, label: labels[v] || v }))
 }
 
-/// 等级下拉的可选项：空串（不指定）+ 后端下发的等级表（从低到高）。
-export function thinkingLevels(options) {
-  const list = Array.isArray(options?.levels) && options.levels.length ? options.levels : THINKING_LEVELS
-  return [
-    { value: '', label: '不指定（跟随上游）' },
-    ...list.map((l) => ({ value: l, label: LEVEL_LABEL[l] || l })),
-  ]
-}
-
 export function thinkingFormats(options) {
   return optionList(options?.formats, FALLBACK.formats, FORMAT_LABEL)
 }
@@ -350,45 +365,254 @@ export function thinkingEffortModes(options) {
   return optionList(options?.effort_modes, FALLBACK.effortModes, EFFORT_LABEL)
 }
 
-/// 界面上一句话说明「保存后会发什么」。
-function thinkingNote({ level, effective, clamped, format, degraded }) {
+/// 强度按钮组：每个按钮在「该模型支持的思考强度」下是否可用，以及谁被选中。
+///
+/// `supported=false` 的按钮**仍然可点**（灰显 + 标注「不支持」）：用户可能正打算去
+/// 「高级 → 该模型支持的思考强度」里把它打开，砍掉点击会让他先改声明再回来选，
+/// 白跑一趟。点了之后会发生什么由下面的 `effect` 用白话说明。
+export function strengthButtons(model, options) {
+  const level = normalizeLevel(model?.thinking_level, options)
+  const cap = thinkingCapability(model?.thinking_map)
+  return STRENGTHS.map((s) => ({
+    ...s,
+    active: s.value === level,
+    supported: s.value === '' || cap.levels.includes(s.value),
+  }))
+}
+
+// ---------------- 能力开关（视觉 / 思考模式） ----------------
+
+/// 两个能力开关。`key` 与落盘字段的对应关系写在一处，渲染层不重复映射规则。
+export const CAPABILITIES = [
+  { key: 'vision', label: '视觉', ico: '👁', title: '该模型能读图片（关掉后贴图会被拒绝）' },
+  { key: 'thinking', label: '思考模式', ico: '✦', title: '该模型是推理模型：回答前会先思考' },
+]
+
+/// 从模型读出能力开关状态。
+///
+/// 「思考模式」落在 `thinking_map` 上：关 = `"off"`（该模型一个思考强度都不支持），
+/// 开 = 空串（默认集合）。这样能力声明与开关是同一个事实，不需要第二个字段。
+export function capabilityState(model) {
+  const map = String(model?.thinking_map || '').trim().toLowerCase()
+  return { vision: !!model?.vision, thinking: map !== 'off' }
+}
+
+/// 把能力集合写回 `thinking_map` 文本（与后端 `normalize_map_spec` 同口径：
+/// 按等级从低到高、逗号分隔，显式写了上游取值的写成 `等级=值`）。
+export function levelsToSpec(levels, values = {}) {
+  const set = new Set(Array.isArray(levels) ? levels : [])
+  return THINKING_LEVELS.filter((l) => set.has(l))
+    .map((l) => (values[l] ? `${l}=${values[l]}` : l))
+    .join(',')
+}
+
+/// 点强度按钮：设当前档位；若它不在该模型的**支持集合**里，把它加进去。
+///
+/// 为什么点一下要顺手改声明：用户点「极高」的意图就是「我要用极高」。若只把值设上、
+/// 却让它因为一条看不见的声明而实际发「高」，那就变成「界面显示极高、上游收到高」——
+/// 本功能最坏的失效形态。声明保持与点击一致，按钮上的说明才能说实话。
+///
+/// 两个前提：
+/// • 未声明时（`thinking_map` 为空）支持集合是**默认集合**，而默认集合不含极高/最大
+///   （对齐 pi：它们只在显式声明时可用）。因此空值走同一条「加进去」分支，
+///   而不是特殊处理 —— 否则会出现「声明为空时点了不加、声明非空时点一下却加」这种
+///   自相矛盾的行为。
+/// • 「不指定」不是档位而是「不参预」，只改值、不动声明。
+export function applyStrength(model, value) {
+  const v = String(value ?? '')
+  if (!v) return { thinking_level: '' }
+  const cap = thinkingCapability(model?.thinking_map)
+  if (cap.levels.includes(v)) return { thinking_level: v }
+  return { thinking_level: v, thinking_map: levelsToSpec([...cap.levels, v], cap.values) }
+}
+
+/// 切换能力开关，返回要合并进模型的字段。
+///
+/// 「思考模式」只表达**能力**（这个模型是不是推理模型），不表达「这一轮想不想思考」：
+/// 关掉只是声明「一个思考档位都不支持」，因此不发送任何思考参数（非推理模型没什么可关的）。
+/// 「让一个会思考的模型这一轮不要思考」是另一件事，由强度里的「关闭」按钮承担 ——
+/// 两个控件各只有一个含义，不会出现「关了两个地方才真的关掉」那种要试才知道的界面。
+export function applyCapability(key, on) {
+  if (key === 'vision') return { vision: !!on }
+  if (key === 'thinking') {
+    return on
+      // 开：回到默认集合（除极高/最大外全部支持），强度仍保持「不指定」。
+      ? { thinking_map: '', thinking_level: '' }
+      // 关：该模型不是推理模型 —— 声明「一个档位都不支持」，且不发任何思考参数。
+      : { thinking_map: 'off', thinking_level: '' }
+  }
+  return {}
+}
+
+// ---------------- 上下文窗口 ----------------
+
+/// 上下文窗口的常用档位（对齐参考实现的「默认上下文窗口」下拉）。
+export const CONTEXT_PRESETS = [
+  { value: '0', label: '不限制' },
+  { value: '32000', label: '32K' },
+  { value: '64000', label: '64K' },
+  { value: '128000', label: '128K' },
+  { value: '200000', label: '200K' },
+  { value: '256000', label: '256K' },
+  { value: '1000000', label: '1M' },
+]
+
+/// 上下文窗口的展示模型：命中档位就选中它，否则标为「自定义」。
+///
+/// 下拉只是**快捷填入**，真值始终是 `context_window` 这个数字；因此下面同时保留一个
+/// 数字输入框。两者同源、无隐藏状态——「选了自定义之后值存在哪」这种问题不会出现。
+export function contextWindowChoice(value) {
+  const n = Number(value) || 0
+  const hit = CONTEXT_PRESETS.find((p) => Number(p.value) === n)
+  return { value: n, preset: hit ? hit.value : 'custom', custom: !hit, label: hit ? hit.label : '自定义' }
+}
+
+// ---------------- 新建 / 校验 ----------------
+
+/// 新建模型的默认值（与后端 `ModelCfg::default()` 同形）。
+///
+/// `thinking_level` 与 `thinking_map` 都留空 = 不指定强度 + 默认能力集合：
+/// 与历史配置逐字节一致（不发送任何思考参数），新模型不会因为默认值而改变上游收到的东西。
+export function emptyModel() {
+  return {
+    name: '',
+    base_url: '',
+    api_key: '',
+    model: '',
+    context_window: 0,
+    max_tokens: 0,
+    vision: false,
+    thinking_level: '',
+    thinking_map: '',
+    thinking_format: 'auto',
+    effort_mode: 'auto',
+  }
+}
+
+/// HTTP 明文地址的警告（对齐参考实现那条琥珀色提示，文案逐字照抄其含义）。
+///
+/// 出现条件是「地址以 http:// 开头」——包括 127.0.0.1：参考实现对本机地址也给这条提示，
+/// 因为 Key 与对话内容确实以明文经过该连接。
+export function httpWarning(baseUrl) {
+  const u = String(baseUrl || '').trim().toLowerCase()
+  if (!u.startsWith('http://')) return ''
+  return '可使用 HTTP 地址，但数据以明文传输，存在 API Key 和对话内容泄露风险。建议使用 HTTPS 以保障数据安全。'
+}
+
+/// 第 1 步 → 第 2 步：Model ID 填了但显示名称还空着时，用 Model ID 兜底。
+///
+/// 参考实现里「显示名称」在第 2 步，默认就等于 Model ID；这样第 1 步不必多问一个名字，
+/// 而又不会出现「没有名字的模型」——用途绑定是按名称引用模型的。
+export function advanceFromStep1(draft) {
+  const name = String(draft?.name || '').trim()
+  if (name) return draft
+  return { ...(draft || {}), name: String(draft?.model || '').trim() }
+}
+
+/// 向导里拦住保存的问题（`field` 用于按步骤分发到对应输入框下方）。
+///
+/// 只拦**真的会让功能坏掉**的两类：没有 Model ID（请求体里的 `model` 字段就是它）、
+/// 显示名称缺失或重名（用途绑定按名称定位，重名会指向不确定的那个）。
+/// 其余（Base URL 为空 = 该模型不参与调用）是合法状态，只提示不拦。
+export function wizardProblems(draft, models, index) {
+  const out = []
+  const name = String(draft?.name || '').trim()
+  const id = String(draft?.model || '').trim()
+  if (!id) out.push({ field: 'model', message: 'Model ID 不能为空（它就是请求体里的 model 字段）' })
+  if (!name) out.push({ field: 'name', message: '显示名称不能为空（用途绑定按名称引用模型）' })
+  const list = Array.isArray(models) ? models : []
+  const dup = list.findIndex((m, i) => i !== index && name && String(m?.name || '').trim() === name)
+  if (dup >= 0) {
+    out.push({ field: 'name', message: `显示名称「${name}」已被另一个模型占用，重名会让用途绑定指向不确定的那个` })
+  }
+  return out
+}
+
+/// 某一步要显示的问题：第 1 步只管 Model ID，第 2 步管其余。
+export function stepProblems(problems, step) {
+  const list = Array.isArray(problems) ? problems : []
+  return step === 1 ? list.filter((p) => p.field === 'model') : list.filter((p) => p.field !== 'model')
+}
+
+/// 模型列表是否有未保存改动（决定「未保存」标记是否亮）。
+///
+/// 逐字段比较而不是 `JSON.stringify`：对象键顺序差异会造成假「有改动」，
+/// 让保存按钮在一个什么都没改的界面上常亮。字段表与后端 `ModelCfg` 对齐，
+/// 新增字段时这里要一起加（否则改那一个字段不会亮「未保存」）。
+export const MODEL_FIELDS = [
+  'name',
+  'base_url',
+  'api_key',
+  'model',
+  'context_window',
+  'max_tokens',
+  'vision',
+  'thinking_level',
+  'thinking_map',
+  'thinking_format',
+  'effort_mode',
+]
+
+export function modelsChanged(saved, draft) {
+  const a = Array.isArray(saved?.llm_models) ? saved.llm_models : []
+  const b = Array.isArray(draft?.llm_models) ? draft.llm_models : []
+  if (a.length !== b.length) return true
+  const val = (m, f) => (typeof m?.[f] === 'boolean' ? (m[f] ? '1' : '0') : String(m?.[f] ?? '').trim())
+  return b.some((m, i) => MODEL_FIELDS.some((f) => val(a[i], f) !== val(m, f)))
+}
+
+// ---------------- 思考展示与 payload ----------------
+
+/// 一句话说清「保存后实际会发什么」。
+///
+/// 这里是原先「等级将收敛」那句错文案的替代：**只讲结果，不讲实现动作**。
+function strengthEffect({ level, effective, adjusted, format, formatName, degraded, thinking }) {
   if (degraded) {
-    return '上游拒绝过思考参数，宿主已自动降级为「不发送」；保存一次模型设置会重新尝试。'
+    return '上游拒绝过思考参数，宿主已自动改为不发送；保存一次模型设置会重新尝试。'
   }
-  if (!level) return '不指定等级：不发送任何思考参数（多数推理模型默认就会思考）。'
+  if (!thinking) return '未开启思考模式：不会发送任何思考参数。'
+  if (!level) return '不发送任何思考参数（跟随上游默认，上游可能仍然思考）。'
+  // 字段名写在哪里由后端按地址与模型名探测，前端拿不到那个结果。
+  // 因此 `auto` 下不能报一个具体格式名（报了就是编），只能说「自动探测到的字段」。
+  const fmt = format === 'auto' ? '自动探测到的字段' : `「${formatName}」的字段`
   if (level === 'off') {
-    return (
-      '关闭思考：按格式发送关闭形态；openai 与 string-thinking 没有公认的关闭值，' +
-      '这两种格式下不发送任何参数（等于不干预上游默认）。'
-    )
+    return format === 'openai' || format === 'string-thinking'
+      ? '关闭：该格式没有公认的关闭写法，因此实际不发任何参数（等于不干预上游默认）。'
+      : `关闭：按${fmt}发送关闭写法，明确要求上游不思考。`
   }
-  const clampedHint = clamped
-    ? `（你选的 ${level} 未被该模型声明支持，已回落到最近的可用等级）`
-    : ''
-  return `将按「${format}」格式发送等级 ${effective}${clampedHint}。`
+  if (adjusted) {
+    return `「${strengthLabel(level)}」该模型未声明支持，实际会发「${strengthLabel(effective)}」（取最接近的支持档位）。`
+  }
+  return `会按${fmt}发送强度「${strengthLabel(effective)}」。`
 }
 
 /// 某模型当前的思考展示模型。
 export function thinkingModel(model, options) {
   const formats = Array.isArray(options?.formats) && options.formats.length ? options.formats : FALLBACK.formats
-  const effortModes = Array.isArray(options?.effort_modes) && options.effort_modes.length ? options.effort_modes : FALLBACK.effortModes
+  const effortModes = Array.isArray(options?.effort_modes) && options.effort_modes.length
+    ? options.effort_modes
+    : FALLBACK.effortModes
   const level = normalizeLevel(model?.thinking_level, options)
   const cap = thinkingCapability(model?.thinking_map)
   const effective = level ? clampLevel(level, cap) : ''
-  const clamped = !!level && effective !== level
+  // 只有「开启思考且档位被换掉」才算调整过；关闭（off）不算。
+  const adjusted = !!level && level !== 'off' && effective !== level
   const format = pickEnum(model?.thinking_format, formats, FALLBACK.formats) || 'auto'
   const effort = pickEnum(model?.effort_mode, effortModes, FALLBACK.effortModes) || 'auto'
   const degraded = (Array.isArray(options?.degraded) ? options.degraded : []).includes(model?.name)
+  const thinking = capabilityState(model).thinking
+  const formatName = FORMAT_SHORT[format] || format
   return {
     level,
     effective,
-    clamped,
+    adjusted,
     format,
+    formatName,
     effort,
     degraded,
     off: level === 'off',
     declared: cap.levels,
-    note: thinkingNote({ level, effective, clamped, format, degraded }),
+    effect: strengthEffect({ level, effective, adjusted, format, formatName, degraded, thinking }),
   }
 }
 
@@ -406,24 +630,141 @@ export function thinkingPayload(model) {
   }
 }
 
-/// 模型卡上的一行摘要（折叠时显示）。
+/// 模型列表一行要显示的徽标（折叠态也要能看出「它在发什么」）。
+///
+/// 原来的「等级将收敛」徽标已删除：它只说明「发生了调整」，看不出**发的是什么**。
+/// 现在直接显示实际会发的档位（「极高→高」），信息量更大且不含术语。
+export function modelBadges(model, options) {
+  const th = thinkingModel(model, options)
+  if (th.degraded) {
+    return [{ kind: 'warn', text: '思考 降级', title: '上游拒绝过思考参数，宿主已自动改为不发送' }]
+  }
+  if (th.off) {
+    return [{ kind: 'flag', text: '思考 已关', title: th.effect }]
+  }
+  if (!th.level) return []
+  const text = th.adjusted
+    ? `思考 ${strengthLabel(th.level)}→${strengthLabel(th.effective)}`
+    : `思考 ${strengthLabel(th.effective)}`
+  return [{ kind: th.adjusted ? 'flag' : 'plain', text, title: th.effect }]
+}
+
+/// 模型卡上的一行摘要（列表行用）。
 export function modelSummary(model, usage, options) {
   const name = model?.name || '未命名模型'
   const id = String(model?.model || '').trim()
   const usable = !!String(model?.base_url || '').trim()
   const refs = usage?.get?.(name) || []
-  const th = thinkingModel(model, options)
   return {
     name,
-    id: id || '未配置模型 ID',
+    id: id || '未配置 Model ID',
     usable,
     refs,
-    // 折叠时的徽标优先级：被引用 > 未启用 > 思考相关
     flagged: refs.length > 0,
-    thinkingOff: th.off,
-    thinkingEffort: th.effective,
-    thinkingClamped: th.clamped,
-    thinkingDegraded: th.degraded,
+    badges: modelBadges(model, options),
   }
+}
+
+// ---------------- 设置页导航 ----------------
+
+/// 设置分区目录：分组 → 项目。
+///
+/// 每一组、每一项都在**数据里**定义（而不是散在 JSX 里），因为三处都要用到：
+/// 侧栏导航、内容区顶部的「标题 + 一句话说明」、以及搜索匹配。
+/// 散在 JSX 里就必然出现「搜索能搜到但点进去没有说明」这类不一致。
+///
+/// `keywords` 是搜索的**别名表**（中文界面 + 英文术语混用，用户可能按任一种找）：
+/// 例如找「思考强度」的人会输入 `reasoning` 或 `强度`，两者都必须命中。
+export const SETTINGS_GROUPS = [
+  {
+    title: '应用',
+    items: [
+      {
+        key: 'model',
+        ico: '✦',
+        label: '模型',
+        desc: '使用自有 API Key 管理自定义模型，并指定每个用途用哪一个。',
+        keywords:
+          'model llm 模型 api key 供应商 provider base url 上下文窗口 context 思考 强度 reasoning effort 用途绑定 子代理 subagent',
+      },
+      {
+        key: 'general',
+        ico: '⚙',
+        label: '常规',
+        desc: '技能目录与局域网访问口令。',
+        keywords: 'general 常规 技能 skills 目录 dir 局域网 lan 口令 token 访问 手机',
+      },
+    ],
+  },
+  {
+    title: '集成',
+    items: [
+      {
+        key: 'mcp',
+        ico: '🔌',
+        label: 'MCP 服务器',
+        desc: '外部 MCP server 的连接状态、重连与工具注入。',
+        keywords: 'mcp server 服务器 连接 重连 reconnect 工具 tool 注入 失败',
+      },
+      {
+        key: 'plugin',
+        ico: '🧩',
+        label: '工具插件',
+        desc: 'HTTP 插件：它的工具与变量声明。',
+        keywords: 'plugin 插件 http manifest 变量 vars 工具 tool',
+      },
+      {
+        key: 'tools',
+        ico: '🧰',
+        label: '项目工具开关',
+        desc: '本工作区下发的工具白名单（与 MCP 轴各自独立）。',
+        keywords: '工具 tools policy 开关 白名单 只读 readonly 项目 工作区',
+      },
+    ],
+  },
+  {
+    title: '运行',
+    items: [
+      {
+        key: 'tasks',
+        ico: '🗂',
+        label: '任务监控',
+        desc: '进行中与已结束的任务、后台任务。',
+        keywords: '任务 task run 运行 后台 background 取消 cancel 重试 retry',
+      },
+      {
+        key: 'storage',
+        ico: '💾',
+        label: '存储',
+        desc: '数据库、快照与磁盘占用。',
+        keywords: '存储 storage 数据库 database 快照 snapshot 磁盘 空间 health 健康',
+      },
+    ],
+  },
+]
+
+/// 按 key 取分区定义（内容区顶部要用它的 `label` / `desc`）。
+export function settingsItem(key) {
+  for (const g of SETTINGS_GROUPS) {
+    const hit = g.items.find((i) => i.key === key)
+    if (hit) return { ...hit, group: g.title }
+  }
+  return null
+}
+
+/// 搜索过滤：命中 label / key / 关键词别名 / 说明 任意一处即保留。
+///
+/// 返回**去掉空组**的分组（一个只留组标题、下面什么都没有的侧栏看起来像坏了）。
+/// 空查询返回全部分组。
+export function filterSettingsGroups(query) {
+  const q = String(query || '').trim().toLowerCase()
+  if (!q) return SETTINGS_GROUPS
+  const hit = (item) =>
+    [item.label, item.key, item.keywords, item.desc]
+      .filter(Boolean)
+      .some((s) => String(s).toLowerCase().includes(q))
+  return SETTINGS_GROUPS.map((g) => ({ ...g, items: g.items.filter(hit) })).filter(
+    (g) => g.items.length > 0,
+  )
 }
 

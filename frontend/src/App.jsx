@@ -38,9 +38,10 @@ import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
 import { messagesPaneKey, shouldClearSessionError } from './sessionScope.js'
 import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
-import { PurposeSection, DanglingSection, ModelLibraryList } from './settingsCardsModel.jsx'
+import { PurposeSection, DanglingSection, ModelLibraryList, ModelWizard } from './settingsCardsModel.jsx'
 import {
   purposeRows, bindingsPayload, bindingsChanged, thinkingPayload,
+  modelsChanged, filterSettingsGroups, settingsItem, emptyModel, advanceFromStep1,
 } from './settingsModel.js'
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
@@ -178,6 +179,8 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false)
   const [showTools, setShowTools] = useState(false)
   const [settingsTab, setSettingsTab] = useState('model')      // 设置页：当前分区（model / mcp / plugin / tools / tasks / storage / general）
+  const [settingsQuery, setSettingsQuery] = useState('')        // 设置页：左侧导航的搜索词
+  const [addWizard, setAddWizard] = useState(null)              // 添加模型向导：null=关闭；{ step, draft }
   const [mcpServers, setMcpServers] = useState([])
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
   const [pluginServers, setPluginServers] = useState([])
@@ -2458,6 +2461,7 @@ export default function App() {
       syncSubDraft(s)
     } catch { /* 保留已有值 */ }
     setExpandedModels({}) // 重置模型卡展开状态（回落到默认折叠）
+    setSettingsQuery('') // 清空上次的搜索词（带过来会让人以为设置项少了）
     setShowSettings(true)
   }
 
@@ -2579,16 +2583,32 @@ export default function App() {
   // 上下文窗口：从当前激活模型取；0 表示未配置（不显示 /context_window）
   const contextWindow = Number(activeModel?.context_window) || 0
 
+  // ---- 设置页左栏与右栏标题（都从 `settingsModel::SETTINGS_GROUPS` 派生，**两处同源**）----
+  // 两处各写一份时必然出现「侧栏叫 A、内容区标题叫 B」，而搜索又是按同一份数据筛的。
+  const navGroups = filterSettingsGroups(settingsQuery)
+  const tabInfo = settingsItem(settingsTab) || { label: '', desc: '' }
+
+  /// 导航徽标：只在**有意义的计数**上显示；`null` = 不占位。
+  /// 与各分区卡片同一份判据（存储用 `warnCount`），否则会出现「侧栏有红点、进去无异常」。
+  function navBadge(key) {
+    if (key === 'model') return (settings?.llm_models || []).length
+    if (key === 'mcp') return mcpServers.length
+    if (key === 'plugin') return pluginServers.length
+    if (key === 'tools') return toolPolicy ? (toolPolicy.enabled || []).length : null
+    if (key === 'storage') {
+      const n = warnCount(storageRows(health))
+      return n > 0 ? n : null
+    }
+    return null
+  }
+
+  // 模型分区的「未保存」：**两处草稿都要算**。用途绑定与模型库字段是各自独立改的，
+  // 只算前者会让「改了模型字段」时标记不亮 —— 而保存按钮就在旁边，很容易漏掉那一半。
+  const modelDraftDirty =
+    bindingsChanged(settings, subDraft) || modelsChanged(settings, subDraft)
+
   function updateModel(i, patch) {
     setSettings((s) => ({ ...s, llm_models: s.llm_models.map((m, j) => (j === i ? { ...m, ...patch } : m)) }))
-  }
-  function addModel() {
-    setSettings((s) => ({
-      ...s,
-      llm_models: [...(s.llm_models || []),
-        { name: '新模型', base_url: '', api_key: '', model: '', context_window: 0, max_tokens: 0, vision: false,
-          thinking_level: '', thinking_map: '', thinking_format: 'auto', effort_mode: 'auto' }],
-    }))
   }
   function removeModel(i) {
     setSettings((s) => {
@@ -2601,6 +2621,35 @@ export default function App() {
     // 也不让它无声留在那里。
   }
   function setActiveModel(name) { setSubDraft((d) => ({ ...d, llm_active: name })) }
+
+  // ---- 添加模型向导（两步）----
+  //
+  // 为什么用向导而不是往列表里插一张空卡：新建卡一铺开就是 11 个输入框，其中
+  // 「思考强度」「发送格式」在填完 Model ID 之前没有意义（还被能力开关决定可不可用）。
+  // 两步把「连哪个上游」与「这个模型能做什么」分开，第二步才需要做判断。
+  function startAddModel() {
+    setAddWizard({ step: 1, draft: emptyModel() })
+  }
+  function patchWizardDraft(p) {
+    setAddWizard((w) => (w ? { ...w, draft: { ...w.draft, ...p } } : w))
+  }
+  /// 进第 2 步时把显示名称补上（留空则用 Model ID）——用途绑定按名称引用模型，
+  /// 第 1 步不问名字，但不能因此出现一个没有名字的模型。
+  function goWizardStep(step) {
+    setAddWizard((w) => (w ? { step, draft: step === 2 ? advanceFromStep1(w.draft) : w.draft } : w))
+  }
+  function submitWizard() {
+    const w = addWizard
+    if (!w) return
+    const at = (settings?.llm_models || []).length
+    setSettings((s) => ({ ...s, llm_models: [...(s.llm_models || []), w.draft] }))
+    // 新加的模型展开着交付：用户刚填完这些字段，多半还要复核一眼。
+    setExpandedModels((m) => ({ ...m, [at]: true }))
+    setAddWizard(null)
+  }
+  function startAddPlugin() {
+    setPluginEditor({ name: '', url: '', enabled: true, varsKeys: [], vars: [] })
+  }
 
   /// 用途绑定：从下拉选一个模型写进草稿。
   ///
@@ -3387,84 +3436,101 @@ export default function App() {
       )}
 
       {showSettings && settings && (
-        <div className="modal-mask" onClick={() => setShowSettings(false)}>
-          <div className="modal settings" onClick={(e) => e.stopPropagation()}>
-            {/* 顶部标题栏：图标 + 标题 + 关闭 */}
-            <div className="settings-top">
-              <span className="settings-logo">⚙</span>
-              <div className="settings-top-text">
-                <h3>设置</h3>
-                <span className="settings-sub">模型 · MCP 服务器 · 插件 · 工具 · 通用</span>
-              </div>
-              <button className="settings-x" title="关闭" onClick={() => setShowSettings(false)}>✕</button>
+        <div className="settings-page">
+          {/* 左栏：返回 + 搜索 + 分组导航。设置是**全屏一层**（不再是叠在半透明遮罩上的弹窗）：
+              它有搜索与分组，本质是一个页面而不是一个对话框。 */}
+          <aside className="settings-side">
+            <button className="settings-back" onClick={() => setShowSettings(false)}>
+              <span className="sb-arrow">←</span> 返回应用
+            </button>
+            <div className="settings-search">
+              <span className="ss-ico">🔍</span>
+              <input
+                className="ss-input"
+                value={settingsQuery}
+                placeholder="搜索设置…"
+                onChange={(e) => setSettingsQuery(e.target.value)}
+              />
+              {settingsQuery && (
+                <button className="ss-clear" title="清空搜索" onClick={() => setSettingsQuery('')}>
+                  ✕
+                </button>
+              )}
             </div>
+            <nav className="settings-nav">
+              {navGroups.map((g) => (
+                <div key={g.title} className="settings-group">
+                  <div className="settings-group-title">{g.title}</div>
+                  {g.items.map((it) => (
+                    <button
+                      key={it.key}
+                      className={`settings-nav-item ${settingsTab === it.key ? 'active' : ''}`}
+                      onClick={() => setSettingsTab(it.key)}
+                    >
+                      <span className="sni-ico">{it.ico}</span>
+                      <span className="sni-label">{it.label}</span>
+                      {navBadge(it.key) != null && <span className="badge">{navBadge(it.key)}</span>}
+                    </button>
+                  ))}
+                </div>
+              ))}
+              {navGroups.length === 0 && (
+                <p className="hint settings-nav-empty">没有匹配「{settingsQuery}」的设置项。</p>
+              )}
+            </nav>
+          </aside>
 
-            {/* 双栏：左侧分区导航 + 右侧内容面板 */}
-            <div className="settings-body">
-              <nav className="settings-nav">
-                <button className={`settings-nav-item ${settingsTab === 'model' ? 'active' : ''}`}
-                  onClick={() => setSettingsTab('model')}>
-                  <span className="sni-ico">✦</span>
-                  <span className="sni-label">模型</span>
-                  <span className="badge">{settings.llm_models?.length || 0}</span>
-                </button>
-                <button className={`settings-nav-item ${settingsTab === 'mcp' ? 'active' : ''}`}
-                  onClick={() => setSettingsTab('mcp')}>
-                  <span className="sni-ico">🔌</span>
-                  <span className="sni-label">MCP 服务器</span>
-                  <span className="badge">{mcpServers.length}</span>
-                </button>
-                <button className={`settings-nav-item ${settingsTab === 'plugin' ? 'active' : ''}`}
-                  onClick={() => setSettingsTab('plugin')}>
-                  <span className="sni-ico">🧩</span>
-                  <span className="sni-label">插件</span>
-                  <span className="badge">{pluginServers.length}</span>
-                </button>
-                <button className={`settings-nav-item ${settingsTab === 'tools' ? 'active' : ''}`}
-                  onClick={() => setSettingsTab('tools')}>
-                  <span className="sni-ico">🛠</span>
-                  <span className="sni-label">工具</span>
-                  {/* 徽标报的是「当前这个项目**已落盘**启用几个内置工具」（不是界面草稿的勾选数），
-                      分区还没读出来时不占位，避免显示一个和任何项目都无关的数字。 */}
-                  {toolPolicy && <span className="badge">{(toolPolicy.enabled || []).length}</span>}
-                </button>
-                <button className={`settings-nav-item ${settingsTab === 'tasks' ? 'active' : ''}`}
-                  onClick={() => setSettingsTab('tasks')}>
-                  <span className="sni-ico">🗂</span>
-                  <span className="sni-label">任务</span>
-                </button>
-                <button className={`settings-nav-item ${settingsTab === 'storage' ? 'active' : ''}`}
-                  onClick={() => setSettingsTab('storage')}>
-                  <span className="sni-ico">💾</span>
-                  <span className="sni-label">存储</span>
-                  {/* 徽标只报「需留意」的项数（判据与卡片同一份，见 storageStats.warnCount），
-                      没有异常时不占位，避免一个常驻红点。 */}
-                  {warnCount(storageRows(health)) > 0 && (
-                    <span className="badge">{warnCount(storageRows(health))}</span>
-                  )}
-                </button>
-                <button className={`settings-nav-item ${settingsTab === 'general' ? 'active' : ''}`}
-                  onClick={() => setSettingsTab('general')}>
-                  <span className="sni-ico">⚙</span>
-                  <span className="sni-label">通用</span>
-                </button>
-              </nav>
+          {/* 右栏：分区标题 + 内容 + 保存条。
+              标题与说明都取自 `settingsModel::SETTINGS_GROUPS`（与侧栏同源），
+              因此不会出现「侧栏叫 A、内容区标题叫 B」这种两处各写一份的漂移。 */}
+          <section className="settings-main">
+            <header className="settings-head">
+              <div className="settings-head-text">
+                <h2>{tabInfo.label}</h2>
+                <p className="settings-head-desc">{tabInfo.desc}</p>
+              </div>
+              <span className="spacer" />
+              {settingsTab === 'model' && (
+                <>
+                  {modelDraftDirty && <span className="dirty-tag">未保存</span>}
+                  <button className="btn primary" onClick={startAddModel}>＋ 添加模型</button>
+                </>
+              )}
+              {settingsTab === 'plugin' && (
+                <>
+                  <button className="btn small" onClick={refreshPlugins} title="重新读取连接状态">刷新</button>
+                  <button className="btn primary" onClick={startAddPlugin}>＋ 添加插件</button>
+                </>
+              )}
+              {settingsTab === 'mcp' && (
+                <button className="btn small" onClick={refreshMcp} title="重新读取连接状态">刷新</button>
+              )}
+              {settingsTab === 'tools' && (
+                <>
+                  <button className="btn small" disabled={toolBusy || !current?.cwd} onClick={reloadToolPanel}
+                    title="重新读取该工作区的 .coder/tools.json（若目录已恢复，点这里可立刻读到）">重新加载</button>
+                  <button className="btn primary" disabled={toolBusy || !toolPolicy} onClick={saveToolPolicy}
+                    title={toolDirty
+                      ? '把当前勾选（内置 + MCP）写入该项目的 .coder/tools.json'
+                      : '写入当前勾选（与配置文件一致时内容不变）'}>保存工具开关</button>
+                </>
+              )}
+              {settingsTab === 'storage' && (
+                <button className="btn small" onClick={refreshHealth}>刷新</button>
+              )}
+            </header>
 
-              <div className="settings-panel">
+            <div className="settings-panel">
             {/* ---- 模型分区：用途绑定 + 模型库 + 思考配置 ----
                 目标不再是「一堆模型卡」，而是先回答「谁在用哪个模型」，再管模型本身。
                 三块共用一个真值：`purposeRows(settings.model_purposes, settings.llm_models, subDraft)`
                 ——用途区与模型卡上的「被 N 处引用」必须同源，否则会出现自相矛盾的一屏。 */}
             {settingsTab === 'model' && (() => {
               const rows = purposeRows(settings.model_purposes, settings.llm_models, subDraft)
-              const dirty = bindingsChanged(settings, subDraft)
               return (
                 <>
-                  <div className="settings-panel-head">
-                    <span>模型</span>
-                    {dirty && <span className="dirty-tag">未保存</span>}
-                    <span className="spacer" />
-                  </div>
+                  {/* 标题与「+ 添加模型」已提到外层 header（与侧栏同源那个），
+                      这里只剩本分区的草稿提示 —— 两处各写一份标题必然漂移。 */}
 
                   <PurposeSection
                     purposes={settings.model_purposes}
@@ -3482,7 +3548,6 @@ export default function App() {
                     onChange={updateModel}
                     onDelete={removeModel}
                     onSetDefault={setActiveModel}
-                    onAdd={addModel}
                   />
 
                   <DanglingSection
@@ -3503,11 +3568,6 @@ export default function App() {
 
             {/* ---- MCP 分区：server 连接状态 + 重连/断开/启用开关 ---- */}
             {settingsTab === 'mcp' && <>
-            <div className="settings-panel-head">
-              <span>MCP 服务器</span>
-              <span className="spacer" />
-              <button className="btn small" onClick={refreshMcp} title="重新读取连接状态">刷新</button>
-            </div>
             <div className="mcp-list">
               <p className="hint" style={{ marginTop: 0 }}>外部 MCP server 工具以 <code>&lt;server&gt;__&lt;tool&gt;</code> 注入 agent 循环；禁用将断开连接并移除其工具（配置写回 <code>%APPDATA%\coder\mcp.json</code>）。</p>
               {mcpServers.length === 0 && <p className="hint">未配置 MCP server（<code>%APPDATA%\coder\mcp.json</code>）</p>}
@@ -3522,13 +3582,6 @@ export default function App() {
 
             {/* ---- 插件分区：HTTP 工具插件连接状态 + 重连/断开/启用开关 ---- */}
             {settingsTab === 'plugin' && <>
-            <div className="settings-panel-head">
-              <span>工具插件</span>
-              <span className="spacer" />
-              <button className="btn small"
-                onClick={() => setPluginEditor({ name: '', url: '', enabled: true, varsKeys: [], vars: [] })}>＋ 添加插件</button>
-              <button className="btn small" onClick={refreshPlugins} title="重新读取连接状态">刷新</button>
-            </div>
             <div className="mcp-list">
               <p className="hint" style={{ marginTop: 0 }}>
                 外部 HTTP 插件工具以 <code>&lt;plugin&gt;__&lt;tool&gt;</code> 注入 agent 循环；插件需实现三端点 REST 契约
@@ -3556,17 +3609,8 @@ export default function App() {
                 目标工作区**恒为当前会话的工作区**，没有选择器（见 loadToolPolicy 上方注释）。 */}
             {settingsTab === 'tools' && (
               <div className="settings-form tool-policy">
-                <div className="settings-panel-head">
-                  <span>项目工具开关</span>
-                  <span className="spacer" />
-                  <button className="btn small" disabled={toolBusy || !current?.cwd} onClick={reloadToolPanel}
-                    title="重新读取当前工作区（若目录已恢复，点这里可立刻读到）">刷新</button>
-                  <button className="btn small primary" disabled={toolBusy || !toolPolicy}
-                    onClick={saveToolPolicy}
-                    title={toolDirty
-                      ? '把当前勾选（内置 + MCP）写入该项目的 .coder/tools.json'
-                      : '写入当前勾选（与配置文件一致时内容不变）'}>保存工具开关</button>
-                </div>
+                {/* 顶部两盏操作按钮（重新加载 / 保存工具开关）已提到外层 header ——
+                    那里是每个分区放主操作的地方，本分区不再自画一个标题栏。 */}
 
                 {/* 读/写失败的原始报错。工作区失踪时**不显示**：那条 400 说的就是下一段
                     「工作区目录不存在」这同一件事，同一句话在一屏里说两遍会让人以为有两个问题
@@ -3792,7 +3836,6 @@ export default function App() {
             {/* ---- 存储分区：/api/health 的容量读数 ---- */}
             {settingsTab === 'storage' && (
               <div className="settings-form">
-                <div className="settings-panel-head"><span>存储</span></div>
                 <StorageCard
                   health={health}
                   error={healthErr}
@@ -3805,7 +3848,6 @@ export default function App() {
             {/* ---- 通用分区 ---- */}
             {settingsTab === 'general' && (
               <div className="settings-form">
-                <div className="settings-panel-head"><span>通用</span></div>
                 <label>技能目录（Skills）</label>
                 <input value={settings.skills_dir || ''} placeholder="%APPDATA%\coder\skills"
                   onChange={(e) => setSettings({ ...settings, skills_dir: e.target.value })} />
@@ -3831,15 +3873,32 @@ export default function App() {
                 />
               </div>
             )}
-              </div>
             </div>
 
-            <div className="settings-foot">
+            {/* 保存条：模型/通用两个分区走草稿+保存，其余分区是即时生效的。
+                放在这里（而不是弹窗底部）是为了让「有草稿要保存」这件事在全屏页面上
+                仍然一眼可见——全屏之后用户更容易忘记自己在编辑草稿。 */}
+            <footer className="settings-foot">
               <button className="btn" onClick={() => setShowSettings(false)}>取消</button>
               <button className="btn primary" onClick={saveSettings}>保存</button>
-            </div>
-          </div>
+            </footer>
+          </section>
         </div>
+      )}
+
+      {/* 添加模型向导（两步）。渲染在设置页**之上**，因此整页替换时它仍然可见。 */}
+      {addWizard && (
+        <ModelWizard
+          draft={addWizard.draft}
+          step={addWizard.step}
+          index={-1}
+          models={settings?.llm_models || []}
+          options={settings?.thinking}
+          onChange={patchWizardDraft}
+          onStep={goWizardStep}
+          onCancel={() => setAddWizard(null)}
+          onSubmit={submitWizard}
+        />
       )}
 
       {showTools && (

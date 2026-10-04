@@ -1,11 +1,17 @@
 // 设置页「模型」分区的展示组件（纯受控，无状态、无请求）。
 //
-// 与 `settingsModel.js` 的分工：那里是纯逻辑（用途行、引用计数、payload 组装、思考语义），
-// 这里只负责画。这样「哪个用途该用哪个模型」这类容易出错的判断可以脱离浏览器单测。
+// 与 `settingsModel.js` 的分工：那里是纯逻辑（用途行、引用计数、payload 组装、思考强度语义、
+// 向导校验），这里只负责画。这样「哪个用途该用哪个模型」这类容易出错的判断可以脱离浏览器单测。
 //
-// 为什么单开一个文件而不是继续堆在 App.jsx：App.jsx 已近 3800 行，
-// 模型分区重构后有三块（用途绑定 / 模型库 / 失效引用），全部内联会让设置页那段
-// 再也读不动。拆出来后 App.jsx 只保留状态与保存调用。
+// 界面形态对齐参考实现（设置页「配置模型能力」）：
+//   • 强度是一排**按钮**，不是下拉；
+//   • 能力（视觉 / 思考模式）是两个开关按钮；
+//   • 连接类字段（Base URL / API Key）先填，模型与能力其次，格式类细节收进「高级」。
+// 两条本仓库的硬约束（与参考实现不同，不能省）：
+//   • 强度多出「不指定」与「关闭」两档 —— 前者是历史默认行为（不发任何思考参数），
+//     后者是实测唯一真正能关掉思考的做法；
+//   • 文案里**不出现内部术语**：只说「会发什么」，不说「做了什么处理」
+//     （曾经的「等级将收敛」就是反例，用户看不出到底会发什么）。
 
 import { IcoChevron } from './icons.jsx'
 import {
@@ -15,10 +21,19 @@ import {
   modelOptions,
   purposeRows,
   sourceLabel,
-  thinkingEffortModes,
+  strengthButtons,
+  applyStrength,
+  CAPABILITIES,
+  capabilityState,
+  applyCapability,
   thinkingFormats,
-  thinkingLevels,
+  thinkingEffortModes,
   thinkingModel,
+  CONTEXT_PRESETS,
+  contextWindowChoice,
+  httpWarning,
+  wizardProblems,
+  stepProblems,
   usageByModel,
   danglingBindings,
   modelSummary,
@@ -119,43 +134,79 @@ export function DanglingSection({ rows, models, onClear }) {
   )
 }
 
-/// 单个模型的思考配置（等级 + 能力声明 + 发送格式 + effort）。
+/// 思考强度：一排按钮（对齐参考实现的「思考强度」）。
 ///
-/// 文案是本组件的**主要职责**：等级会被收敛到什么、关闭在某格式下到底发不发关闭形态
-/// ——这些必须写清楚，否则界面就是在承诺一件做不到的事。
-/// 实际取值不在前端硬编码：等级表与格式表都来自 `GET /api/settings`。
-export function ThinkingFields({ model, options, onChange }) {
+/// 灰显的是「该模型未声明支持这一档」。它**仍然可点**：点了就把这一档加进声明
+/// （见 `applyStrength`）——用户点「极高」的意思就是「我要用极高」，让他先去别的
+/// 输入框里改一行字再回来点，属于把内部模型漏到界面上。
+export function StrengthButtons({ model, options, onChange }) {
   const th = thinkingModel(model, options)
-  const levels = thinkingLevels(options)
+  const btns = strengthButtons(model, options)
   return (
     <div className="mf-group">
-      <div className="mf-title">思考</div>
-      <label>
-        思考等级
-        <select
-          value={th.level}
-          onChange={(e) => onChange({ thinking_level: e.target.value })}
-        >
-          {levels.map((l) => (
-            <option key={l.value || 'none'} value={l.value}>
-              {l.label}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label title="留空 = 默认支持除 xhigh / max 外的全部等级。可写 low,high=high1,max；用 - 表示不支持该等级（例如只写 off = 这个模型不做推理）。">
-        该模型支持的等级
-        <input
-          value={model.thinking_map || ''}
-          placeholder="留空 = 默认；如 low,high,max；只写 off = 不支持思考"
-          onChange={(e) => onChange({ thinking_map: e.target.value })}
-        />
-      </label>
-      <div className="model-row">
-        <label>
+      <div className="mf-title">思考强度</div>
+      <div className="strength-row">
+        {btns.map((b) => (
+          <button
+            key={b.value || 'none'}
+            type="button"
+            className={`strength-btn ${b.active ? 'active' : ''} ${b.supported ? '' : 'unsupported'}`}
+            title={b.supported ? '' : '该模型未声明支持这一档；点它会把它加入支持列表'}
+            onClick={() => onChange(applyStrength(model, b.value))}
+          >
+            {b.label}
+          </button>
+        ))}
+      </div>
+      <p className="hint thinking-note">{th.effect}</p>
+    </div>
+  )
+}
+
+/// 能力开关：视觉 / 思考模式（对齐参考实现的「能力」两个按钮）。
+///
+/// 「思考模式」只表达**能力**（这个模型是不是推理模型），不表达「这一轮想不想思考」：
+/// 关掉只是声明「不需要思考」，因此不发送任何思考参数。想让一个会思考的模型这一轮不思考，
+/// 用强度里的「关闭」——两个控件各只有一个含义，不会出现「两处都关才真的关掉」。
+export function CapabilityToggles({ model, onChange }) {
+  const st = capabilityState(model)
+  return (
+    <div className="mf-group">
+      <div className="mf-title">能力</div>
+      <div className="cap-row">
+        {CAPABILITIES.map((c) => {
+          const on = st[c.key]
+          return (
+            <button
+              key={c.key}
+              type="button"
+              className={`cap-btn ${on ? 'on' : ''}`}
+              title={c.title}
+              onClick={() => onChange(applyCapability(c.key, !on))}
+            >
+              <span className="cap-ico">{c.ico}</span>
+              <span>{c.label}</span>
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+/// 高级：发送格式、是否发 `reasoning_effort`、该模型支持的强度。
+///
+/// 为什么收进折叠区：这三项都是「上游选错了才需要动」的细节，日常配置不该看见它们
+/// ——但**必须有**，因为它们是「字段名发错被静默忽略」这类问题的唯一出口。
+export function AdvancedFields({ model, options, onChange }) {
+  return (
+    <details className="adv">
+      <summary>高级（发送格式与支持的强度）</summary>
+      <div className="adv-body">
+        <label title="思考参数写进请求体的哪种字段。发错字段名不会被报错，只会被静默忽略。">
           发送格式
           <select
-            value={th.format}
+            value={thinkingModel(model, options).format}
             onChange={(e) => onChange({ thinking_format: e.target.value })}
           >
             {thinkingFormats(options).map((f) => (
@@ -168,7 +219,7 @@ export function ThinkingFields({ model, options, onChange }) {
         <label title="是否发送 reasoning_effort。多数国产网关不认这个字段，自动探测会避开它们。">
           发送 reasoning_effort
           <select
-            value={th.effort}
+            value={thinkingModel(model, options).effort}
             onChange={(e) => onChange({ effort_mode: e.target.value })}
           >
             {thinkingEffortModes(options).map((m) => (
@@ -178,13 +229,62 @@ export function ThinkingFields({ model, options, onChange }) {
             ))}
           </select>
         </label>
+        <label title="留空 = 默认支持除极高/最大外全部档位。可写 low,high=high1,max；用 - 表示不支持（例如只写 off = 这个模型不做推理）。">
+          该模型支持的思考强度
+          <input
+            value={model.thinking_map || ''}
+            placeholder="留空 = 默认；如 low,high,max"
+            onChange={(e) => onChange({ thinking_map: e.target.value })}
+          />
+        </label>
+        <p className="hint">
+          上游若不认这些参数而拒绝整个请求，宿主会自动去掉思考参数重试一次，不会让任务失败。
+          宿主不发任何思考预算（<code>budget_tokens</code> 那套是旧玩法，新款上游只用强度）。
+        </p>
       </div>
-      <p className="hint thinking-note">{th.note}</p>
-      <p className="hint thinking-caveat">
-        「不指定」不发送任何参数（不干预上游默认）；等级会先按「该模型支持的等级」收敛，
-        再按发送格式写对应的字段。宿主不发任何思考预算（`budget_tokens` 那套是旧玩法）。
-        上游若因此拒绝整个请求，宿主会自动去掉思考参数重试一次，不会让任务失败。
-      </p>
+    </details>
+  )
+}
+
+/// 上下文窗口：常用档位下拉 + 数字输入（两者同源，都写 `context_window` 这一个字段）。
+///
+/// 下拉只是**快捷填入**，所以在它下面同时保留数字框：改完下拉能立刻看到写进去的数字，
+/// 想填 150K 这种非标准值也能直接改。这样不会出现「选了自定义之后值存在哪」的问题。
+export function ContextWindowField({ model, onChange }) {
+  const ctx = contextWindowChoice(model.context_window)
+  return (
+    <div className="mf-group">
+      <div className="mf-title">上下文窗口</div>
+      <div className="model-row">
+        <label className="num">
+          常用档位
+          <select
+            value={ctx.preset}
+            onChange={(e) =>
+              e.target.value !== 'custom' && onChange({ context_window: Number(e.target.value) })
+            }
+          >
+            {CONTEXT_PRESETS.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+            {ctx.custom && <option value="custom">自定义（{ctx.value || 0}）</option>}
+          </select>
+        </label>
+        <label className="num">
+          实际值（tokens）
+          <input
+            type="number"
+            min="0"
+            step="1000"
+            value={model.context_window || ''}
+            placeholder="0 = 不限制"
+            onChange={(e) => onChange({ context_window: Number(e.target.value) || 0 })}
+          />
+        </label>
+      </div>
+      <p className="hint">用于自动压缩与裁剪历史；0 = 不限制（不裁剪、不触发自动压缩）。</p>
     </div>
   )
 }
@@ -204,6 +304,7 @@ export function ModelCard({
 }) {
   const sum = modelSummary(model, usage, thinking)
   const refs = sum.refs
+  const patch = (p) => onChange(index, p)
   return (
     <div className={`model-card ${isDefault ? 'active' : ''} ${sum.usable ? '' : 'disabled'}`}>
       <div className="model-head" onClick={onToggle}>
@@ -220,17 +321,11 @@ export function ModelCard({
             被 {refs.length} 处引用
           </span>
         )}
-        {sum.thinkingOff && <span className="mh-flag">思考已关</span>}
-        {sum.thinkingClamped && (
-          <span className="mh-flag" title="所选等级未被该模型声明支持，已收敛到最近的可用等级">
-            等级将收敛
+        {sum.badges.map((b) => (
+          <span key={b.text} className={`mh-flag ${b.kind}`} title={b.title}>
+            {b.text}
           </span>
-        )}
-        {sum.thinkingDegraded && (
-          <span className="mh-flag warn" title="上游拒绝过思考参数，宿主已自动降级为不发送">
-            思考降级
-          </span>
-        )}
+        ))}
         <span
           className={`mh-dot ${sum.usable ? 'ok' : ''}`}
           title={sum.usable ? '已启用' : '未启用（Base URL 为空时不参与调用）'}
@@ -241,80 +336,53 @@ export function ModelCard({
           <div className="mf-group">
             <div className="mf-title">连接</div>
             <label>
-              Base URL
+              接口地址（Base URL）
               <input
                 value={model.base_url}
                 placeholder="https://api.example.com/v1（留空该模型不启用）"
-                onChange={(e) => onChange(index, { base_url: e.target.value })}
+                onChange={(e) => patch({ base_url: e.target.value })}
               />
             </label>
+            {httpWarning(model.base_url) && (
+              <p className="http-warn">⚠ {httpWarning(model.base_url)}</p>
+            )}
             <label>
               API Key
               <input
                 type="password"
                 value={model.api_key}
                 placeholder="API Key"
-                onChange={(e) => onChange(index, { api_key: e.target.value })}
+                onChange={(e) => patch({ api_key: e.target.value })}
               />
             </label>
           </div>
+
           <div className="mf-group">
-            <div className="mf-title">模型参数</div>
+            <div className="mf-title">模型</div>
             <label>
               显示名称
               <input
                 className="model-name"
                 value={model.name}
-                placeholder="如：DeepSeek V4"
-                onChange={(e) => onChange(index, { name: e.target.value })}
+                placeholder="用途绑定按它引用模型，改名会断开引用"
+                onChange={(e) => patch({ name: e.target.value })}
               />
             </label>
             <label>
-              模型 ID
+              Model ID
               <input
                 value={model.model}
-                placeholder="如 gpt-4o / claude-opus-4-6-thinking"
-                onChange={(e) => onChange(index, { model: e.target.value })}
+                placeholder="如 deepseek-v4.1-flash / gpt-5.2-codex"
+                onChange={(e) => patch({ model: e.target.value })}
               />
-            </label>
-            <div className="model-row">
-              <label className="num">
-                上下文窗口
-                <input
-                  type="number"
-                  min="0"
-                  step="1000"
-                  value={model.context_window || ''}
-                  placeholder="如 128000"
-                  onChange={(e) => onChange(index, { context_window: Number(e.target.value) || 0 })}
-                />
-              </label>
-              <label className="num">
-                最大输出
-                <input
-                  type="number"
-                  min="0"
-                  step="1000"
-                  value={model.max_tokens || ''}
-                  placeholder="如 8192（0=默认）"
-                  onChange={(e) => onChange(index, { max_tokens: Number(e.target.value) || 0 })}
-                />
-              </label>
-            </div>
-            <label className="chk" style={{ marginTop: 6 }} title="该模型是否支持图片输入">
-              <input
-                type="checkbox"
-                checked={!!model.vision}
-                onChange={(e) => onChange(index, { vision: e.target.checked })}
-              />
-              支持图片输入
             </label>
           </div>
-          <ThinkingFields
-            model={model}
-            options={thinking}
-            onChange={(patch) => onChange(index, patch)}
-          />
+
+          <ContextWindowField model={model} onChange={patch} />
+          <CapabilityToggles model={model} onChange={patch} />
+          <StrengthButtons model={model} options={thinking} onChange={patch} />
+          <AdvancedFields model={model} options={thinking} onChange={patch} />
+
           <div className="model-row model-foot">
             {isDefault ? (
               <span className="active-tag">默认模型</span>
@@ -338,42 +406,155 @@ export function ModelCard({
   )
 }
 
+/// 添加模型向导（两步，对齐参考实现）。
+///
+/// 第 1 步只问「连哪个上游」——地址、Key、Model ID；第 2 步问「这个模型能做什么」——
+/// 名称、上下文窗口、能力、强度。为什么分两步而不是一张长表单：模型列表的新增卡
+/// 一旦把所有字段铺开，用户在一屏里面对 11 个输入框，其中「思考强度」「发送格式」
+/// 这两项在填完 Model ID 之前根本没有意义（还被能力开关决定可不可用）。
+export function ModelWizard({ draft, step, index, models, options, onChange, onStep, onCancel, onSubmit }) {
+  const problems = wizardProblems(draft, models, index)
+  const shown = stepProblems(problems, step)
+  const blocking = shown.length > 0
+  const issue = (field) => shown.find((p) => p.field === field)
+  const patch = (p) => onChange(p)
+  return (
+    <div className="modal-mask" onClick={onCancel}>
+      <div className="modal wizard" onClick={(e) => e.stopPropagation()}>
+        <div className="wizard-top">
+          <h3>{step === 1 ? '添加模型' : '配置模型能力'}</h3>
+          <button className="settings-x" title="关闭" onClick={onCancel}>
+            ✕
+          </button>
+        </div>
+
+        {step === 1 ? (
+          <div className="wizard-body">
+            {/* 供应商与 API 类型：本服务只实现了 OpenAI 兼容的 chat/completions，
+                因此这两个下拉**只有一项**。保持禁用并写明原因，而不是删掉它们——
+                用户需要知道「这里没有别的选项」是产品事实，不是界面少画了。 */}
+            <label className="dim">
+              供应商
+              <select value="openai-compatible" disabled>
+                <option value="openai-compatible">OpenAI Compatible</option>
+              </select>
+            </label>
+            <label className="dim">
+              API 类型
+              <select value="chat-completions" disabled>
+                <option value="chat-completions">Chat Completions API</option>
+              </select>
+            </label>
+
+            <label>
+              接口地址（Base URL）
+              <input
+                value={draft.base_url}
+                placeholder="https://api.example.com/v1"
+                onChange={(e) => patch({ base_url: e.target.value })}
+              />
+            </label>
+            {httpWarning(draft.base_url) && (
+              <p className="http-warn">⚠ {httpWarning(draft.base_url)}</p>
+            )}
+
+            <label>
+              API Key
+              <input
+                type="password"
+                value={draft.api_key}
+                placeholder="API Key"
+                onChange={(e) => patch({ api_key: e.target.value })}
+              />
+            </label>
+
+            <label>
+              Model ID
+              <input
+                value={draft.model}
+                placeholder="如 deepseek-v4.1-flash"
+                onChange={(e) => patch({ model: e.target.value })}
+              />
+            </label>
+            {issue('model') && <p className="wizard-problem">⚠ {issue('model').message}</p>}
+          </div>
+        ) : (
+          <div className="wizard-body">
+            <div className="wizard-picked">
+              <span className="wp-model">{draft.model || '（未填 Model ID）'}</span>
+              <span className="wp-url">{draft.base_url || '（未填地址，保存后该模型不参与调用）'}</span>
+            </div>
+
+            <label>
+              显示名称
+              <input
+                value={draft.name}
+                placeholder="用途绑定按它引用模型"
+                onChange={(e) => patch({ name: e.target.value })}
+              />
+            </label>
+            {issue('name') && <p className="wizard-problem">⚠ {issue('name').message}</p>}
+
+            <label className="dim">
+              Model ID
+              <input value={draft.model} disabled />
+            </label>
+
+            <ContextWindowField model={draft} onChange={patch} />
+            <CapabilityToggles model={draft} onChange={patch} />
+            <StrengthButtons model={draft} options={options} onChange={patch} />
+            <AdvancedFields model={draft} options={options} onChange={patch} />
+          </div>
+        )}
+
+        <div className="wizard-foot">
+          <button className="btn" onClick={step === 1 ? onCancel : () => onStep(1)}>
+            {step === 1 ? '取消' : '返回'}
+          </button>
+          {step === 1 ? (
+            <button className="btn primary" disabled={blocking} onClick={() => onStep(2)}>
+              下一步
+            </button>
+          ) : (
+            <button className="btn primary" disabled={blocking} onClick={onSubmit}>
+              校验并添加模型
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 /// 模型库（含引用徽标）。`rows` 由调用方用 `purposeRows` 算好（与用途区同源）。
 ///
 /// 同源是硬要求：两处各算一份引用关系时，会出现「用途区说没人用它、模型卡上却写着
 /// 被 2 处引用」这类互相矛盾的屏幕。
-export function ModelLibraryList({ models, rows, expanded, thinking, onToggle, onChange, onDelete, onSetDefault, onAdd }) {
+export function ModelLibraryList({ models, rows, expanded, thinking, onToggle, onChange, onDelete, onSetDefault }) {
   const usage = usageByModel(rows)
   const chatRow = rows.find((r) => r.key === KIND_CHAT)
   const isDefault = (name) => !!chatRow && chatRow.bound === name
+  if ((models || []).length === 0) {
+    return <p className="hint">（还没有模型。点右上角「＋ 添加模型」开始。）</p>
+  }
   return (
-    <>
-      <div className="settings-block">
-        <div className="settings-panel-head">
-          <span>模型库</span>
-          <span className="spacer" />
-          <button className="btn small" onClick={onAdd}>
-            ＋ 添加模型
-          </button>
-        </div>
-        {(models || []).length === 0 && <p className="hint">（还没有模型，点右上角添加）</p>}
-        {(models || []).map((m, i) => (
-          <ModelCard
-            key={i}
-            model={m}
-            index={i}
-            open={expanded[i] ?? false}
-            isDefault={isDefault(m.name)}
-            usage={usage}
-            thinking={thinking}
-            onToggle={() => onToggle(i)}
-            onChange={onChange}
-            onDelete={onDelete}
-            onSetDefault={onSetDefault}
-          />
-        ))}
-      </div>
-    </>
+    <div className="model-list">
+      {(models || []).map((m, i) => (
+        <ModelCard
+          key={i}
+          model={m}
+          index={i}
+          open={expanded[i] ?? false}
+          isDefault={isDefault(m.name)}
+          usage={usage}
+          thinking={thinking}
+          onToggle={() => onToggle(i)}
+          onChange={onChange}
+          onDelete={onDelete}
+          onSetDefault={onSetDefault}
+        />
+      ))}
+    </div>
   )
 }
 

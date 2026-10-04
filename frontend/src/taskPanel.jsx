@@ -107,12 +107,14 @@ export default function TaskPanel({
 
   return (
     <div className="tp-wrap">
-      <div className="settings-panel-head">
-        <span>任务</span>
-        <span className="spacer" />
+      {/* 区内工具条：只放本分区特有的非主操作（全局统计 + 刷新）。
+          标题已由设置页外层 header 提供，这里不再自画一个「任务」——重复标题
+          在全屏页面上只是白占一行。 */}
+      <div className="tp-bar">
         <span className="tp-stat" title="全局：正在执行 / 排队中（不受下方筛选影响）">
           执行中 {runStats.active ?? 0} · 排队 {runStats.queued ?? 0}
         </span>
+        <span className="spacer" />
         <button className="btn small" disabled={busy} onClick={refresh}>
           {busy ? '刷新中…' : '刷新'}
         </button>

@@ -1015,6 +1015,8 @@ button.pk-foot:hover { color: var(--accent); }
 /* ---------- 任务面板（设置页「任务」分区）：任务历史 + 后台任务 ---------- */
 /* 行式布局：状态徽标 + 单行摘要 + 元信息 + 操作按钮；窄屏下摘要自动截断 */
 .tp-wrap { display: flex; flex-direction: column; gap: 10px; }
+/* 区内工具条：统计靠左、刷新靠右（`.spacer` 的 margin-left:auto 把右侧内容推到头） */
+.tp-bar { display: flex; align-items: center; gap: 10px; }
 .tp-stat { color: var(--text-faint); font-size: 12px; white-space: nowrap; }
 .tp-alert {
   padding: 7px 10px; border-radius: 8px; font-size: 12.5px;
@@ -1327,47 +1329,64 @@ button.pk-foot:hover { color: var(--accent); }
 .mcp-tools code { color: var(--accent); }
 .mcp-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 
-/* ================= 设置页：双栏布局（导航 + 面板） ================= */
-/* 高度必须**固定**（height 而不是只给 max-height）：
-   只限制最大高度时，弹窗会被当前分区的内容撑成不同高度 ——
-   切分区、展开/折叠模型卡、健康读数与工具策略异步到达，
-   都会让整个弹窗（含底部保存按钮）上下跳一下。固定后内部滚动条位置稳定。 */
-.modal.settings {
-  width: 760px; max-width: 94vw; padding: 0; overflow: hidden;
-  display: flex; flex-direction: column;
-  height: 86vh; max-height: 86vh;
+/* ================= 设置页：全屏页面（左栏导航 + 右栏内容） =================
+   为什么是**全屏页面**而不是弹窗：设置里有搜索与分组导航，它本质是一个页面。
+   做成叠在半透明遮罩上的对话框时，一是尺寸要迁就屏幕（高度、宽度都要额外算），
+   二是「设置」与「应用」两个界面同时在屏幕上，注意力被劈成两半。
+   全屏之后天然没有「弹窗高度随内容变」这一整类问题（原先为此写过一层固定高度）。 */
+.settings-page {
+  position: fixed; inset: 0; z-index: 50;
+  display: flex; background: var(--bg); color: var(--text);
 }
-.settings-top {
-  display: flex; align-items: center; gap: 12px; padding: 16px 20px;
-  border-bottom: 1px solid var(--border); background: var(--panel-2);
-  flex: none;
-}
-.settings-top .settings-logo {
-  width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center;
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  color: #fff; font-size: 17px; flex: none;
-}
-.settings-top-text { display: flex; flex-direction: column; line-height: 1.35; }
-.settings-top-text h3 { margin: 0; font-size: 15px; }
-.settings-sub { color: var(--text-faint); font-size: 11.5px; }
-.settings-x {
-  margin-left: auto; width: 30px; height: 30px; border-radius: 8px; cursor: pointer;
-  background: transparent; border: 1px solid transparent; color: var(--text-faint);
-  font-size: 14px; line-height: 1; display: grid; place-items: center;
-}
-.settings-x:hover { background: var(--panel-3); color: var(--text); border-color: var(--border); }
 
-.settings-body { display: flex; min-height: 0; flex: 1; }
-.settings-nav {
-  width: 186px; min-width: 186px; padding: 14px 10px; display: flex; flex-direction: column; gap: 4px;
-  background: var(--panel-2); border-right: 1px solid var(--border);
-  /* 弹窗高度固定后，矮窗口（如 86vh < 导航项总高）下导航会溢出：
-     父级是 overflow:hidden，不自己滚就会把末几项剪掉且点不到。 */
-  overflow-y: auto;
+/* ---------- 左栏：返回 + 搜索 + 分组导航 ---------- */
+.settings-side {
+  width: 268px; min-width: 268px; flex: none;
+  display: flex; flex-direction: column;
+  border-right: 1px solid var(--border); background: var(--panel-2);
 }
+.settings-back {
+  display: flex; align-items: center; gap: 9px;
+  margin: 12px 12px 4px; padding: 9px 10px;
+  border: 1px solid transparent; border-radius: 10px; background: transparent;
+  color: var(--text-dim); font: inherit; font-size: 13.5px; cursor: pointer; text-align: left;
+}
+.settings-back:hover { background: var(--panel-3); color: var(--text); border-color: var(--border); }
+.settings-back .sb-arrow { font-size: 15px; line-height: 1; }
+
+.settings-search {
+  position: relative; display: flex; align-items: center;
+  margin: 8px 12px 10px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--panel);
+}
+.settings-search:focus-within { border-color: var(--accent); }
+.settings-search .ss-ico { color: var(--text-faint); font-size: 13px; flex: none; }
+.settings-search .ss-input {
+  flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+  color: var(--text); font: inherit; font-size: 13px; padding: 8px 8px;
+}
+.settings-search .ss-clear {
+  flex: none; width: 22px; height: 22px; border-radius: 6px; cursor: pointer;
+  border: none; background: transparent; color: var(--text-faint); font-size: 12px;
+}
+.settings-search .ss-clear:hover { background: var(--panel-3); color: var(--text); }
+
+.settings-nav {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 2px 10px 14px; display: flex; flex-direction: column; gap: 2px;
+}
+.settings-group { display: flex; flex-direction: column; gap: 2px; }
+.settings-group + .settings-group { margin-top: 12px; }
+.settings-group-title {
+  /* 用 `--text-dim` 而不是 `--text-faint`：分组标题是导航结构的一部分，
+     11px 小字配 `--text-faint` 在深色面板上只有 3.29 对比度（实测），明显不够。 */
+  color: var(--text-dim); font-size: 11px; font-weight: 600; letter-spacing: .4px;
+  padding: 4px 10px 4px;
+}
+.settings-nav-empty { padding: 6px 10px; }
 .settings-nav-item {
-  display: flex; align-items: center; gap: 9px; width: 100%; padding: 9px 11px;
-  border-radius: 10px; cursor: pointer; font: inherit; font-size: 13px; text-align: left;
+  display: flex; align-items: center; gap: 9px; width: 100%; padding: 7px 10px;
+  border-radius: 9px; cursor: pointer; font: inherit; font-size: 13px; text-align: left;
   background: transparent; border: 1px solid transparent; color: var(--text-dim);
 }
 .settings-nav-item:hover { background: var(--panel-3); color: var(--text); }
@@ -1375,19 +1394,32 @@ button.pk-foot:hover { color: var(--accent); }
   background: rgba(79, 140, 255, .14); color: var(--text);
   border-color: rgba(79, 140, 255, .35);
 }
-.settings-nav-item .sni-ico { font-size: 15px; width: 18px; text-align: center; flex: none; }
-.settings-nav-item .sni-label { flex: 1; }
+.settings-nav-item .sni-ico { font-size: 14px; width: 18px; text-align: center; flex: none; }
+.settings-nav-item .sni-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-nav-item .badge { margin: 0; }
 
+/* ---------- 右栏：标题 + 内容 + 保存条 ---------- */
+/* `min-height: 0` 是**必需**的：窄屏下本容器变成 column 方向的 flex 子项，而 flex 子项
+   默认 `min-height: auto` 会被内容撑高（实测内容高 1232px 而视口只有 844）——
+   于是 `.settings-panel` 的 `flex:1 + overflow` 算不出可滚动高度，整页反而溢出被裁。 */
+.settings-main { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.settings-head {
+  display: flex; align-items: flex-start; gap: 12px;
+  padding: 26px 32px 14px 32px; flex: none;
+}
+.settings-head-text { min-width: 0; }
+.settings-head h2 { margin: 0; font-size: 21px; font-weight: 600; }
+.settings-head-desc { margin: 5px 0 0; color: var(--text-dim); font-size: 12.5px; }
+.settings-head .spacer { flex: 1; }
+.settings-head .dirty-tag { align-self: center; }
+
+/* 内容区：**滚动在这里**（页面本身不滚），因此高度约束要能传进来（min-height: 0）。 */
 .settings-panel {
-  flex: 1; min-width: 0; padding: 18px 20px; overflow-y: auto; overflow-x: hidden;
+  flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+  padding: 4px 32px 22px;
 }
-.settings-panel-head {
-  display: flex; align-items: center; gap: 8px; margin-bottom: 14px;
-  color: var(--text); font-size: 13px; font-weight: 600;
-}
-.settings-panel-head .spacer { flex: 1; }
 .settings-panel .hint { color: var(--text-faint); font-size: 12px; margin-top: 10px; }
+/* 表单类字段在本分区里的排布（原先挂在 .settings-form 上，现在两者都在 panel 内） */
 .settings-form label {
   display: block; color: var(--text-dim); font-size: 12px; margin: 12px 0 4px;
 }
@@ -1397,11 +1429,17 @@ button.pk-foot:hover { color: var(--accent); }
   border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; font: inherit; outline: none;
 }
 .settings-form input:focus, .settings-form textarea:focus { border-color: var(--accent); }
-/* 局域网访问开关卡片（通用分区） */
-.lan-card {
-  margin-top: 16px; padding: 13px 14px; border: 1px solid var(--border);
-  border-radius: 12px; background: var(--panel-2);
+/* 向导里的字段排布与分区表单一致：同一套「标签在上、输入框在下」 */
+.wizard-body label {
+  display: block; color: var(--text-dim); font-size: 12px; margin: 12px 0 4px;
 }
+.wizard-body label.dim { opacity: .6; }
+.wizard-body input, .wizard-body select {
+  width: 100%; margin-top: 4px; background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; font: inherit; outline: none;
+}
+.wizard-body input:focus, .wizard-body select:focus { border-color: var(--accent); }
+.wizard-body input:disabled, .wizard-body select:disabled { cursor: not-allowed; }
 /* 存储与运行状态卡片：一张表，每行「读数 + 一句判读」。
    只有真需要留意的那行标红——见红就麻木等于没有红色。 */
 .storage-card {
@@ -1627,14 +1665,80 @@ button.pk-foot:hover { color: var(--accent); }
 .dot.off { background: var(--text-faint); }
 
 .settings-foot {
-  display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px;
+  display: flex; justify-content: flex-end; gap: 10px; padding: 14px 32px;
   border-top: 1px solid var(--border); background: var(--panel-2); flex: none;
 }
-@media (max-width: 640px) {
-  .settings-nav { width: 60px; min-width: 60px; padding: 12px 6px; }
-  .settings-nav-item { justify-content: center; padding: 9px 4px; }
-  .settings-nav-item .sni-label, .settings-nav-item .badge { display: none; }
+
+/* ---------- 模型卡：强度按钮组 / 能力开关 / 高级折叠 ---------- */
+/* 强度是一排按钮（对齐参考实现）：一次点击就是一次选择，不用先展开下拉再找。 */
+.strength-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.strength-btn {
+  padding: 6px 14px; border-radius: 9px; cursor: pointer; font: inherit; font-size: 12.5px;
+  border: 1px solid var(--border); background: var(--panel-2); color: var(--text-dim);
 }
+.strength-btn:hover { border-color: rgba(79, 140, 255, .55); color: var(--text); }
+.strength-btn.active {
+  background: rgba(79, 140, 255, .16); border-color: rgba(79, 140, 255, .5); color: var(--text);
+}
+/* 未声明支持的档位：虚线边框 = 「可点，但该模型没声明支持它」（点下去会把它加进支持列表） */
+.strength-btn.unsupported { border-style: dashed; }
+
+.cap-row { display: flex; gap: 8px; }
+.cap-btn {
+  display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px;
+  border-radius: 9px; cursor: pointer; font: inherit; font-size: 12.5px;
+  border: 1px solid var(--border); background: var(--panel-2); color: var(--text-faint);
+}
+.cap-btn:hover { border-color: rgba(79, 140, 255, .55); color: var(--text); }
+.cap-btn.on { background: rgba(79, 140, 255, .16); border-color: rgba(79, 140, 255, .5); color: var(--text); }
+.cap-btn .cap-ico { font-size: 13px; }
+
+/* HTTP 明文地址警告：琥珀色块（与参考实现那条提示同一位置、同一语义） */
+.http-warn {
+  margin: 6px 0 0; padding: 8px 11px; border-radius: 9px;
+  font-size: 12px; line-height: 1.55;
+  background: rgba(214, 164, 79, .12); border: 1px solid rgba(214, 164, 79, .45); color: #e6c07b;
+}
+
+/* 高级（发送格式 / 支持的强度）：默认折叠，展开后是普通表单字段 */
+.adv { margin-top: 4px; }
+/* 可点的折叠标题也是导航级文字，用 `--text-dim`（`--text-faint` 在此背景上只有 3.29） */
+.adv > summary {
+  cursor: pointer; user-select: none; color: var(--text-dim); font-size: 12px; padding: 4px 0;
+}
+.adv > summary:hover { color: var(--text); }
+.adv-body { padding: 4px 0 2px; }
+.adv-body label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 0; }
+.adv-body input, .adv-body select {
+  width: 100%; margin-top: 4px; background: var(--panel-2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 9px; padding: 7px 10px;
+  font: inherit; font-size: 13px; outline: none;
+}
+.adv-body input:focus, .adv-body select:focus { border-color: var(--accent); }
+
+/* ---------- 添加模型向导 ---------- */
+.modal.wizard { width: 560px; max-width: 94vw; max-height: 88vh; overflow-y: auto; }
+.wizard-top { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.wizard-top h3 { margin: 0; flex: 1; }
+.wizard-body { display: flex; flex-direction: column; }
+.wizard-picked {
+  display: flex; flex-direction: column; gap: 3px; margin: 8px 0 2px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2);
+}
+.wizard-picked .wp-model { font-size: 13.5px; font-weight: 600; }
+.wizard-picked .wp-url { color: var(--text-faint); font-size: 11.5px; overflow-wrap: anywhere; }
+.wizard-problem { margin: 6px 0 0; color: var(--danger, #e5645c); font-size: 12px; }
+.wizard-foot {
+  display: flex; justify-content: flex-end; gap: 10px;
+  margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);
+}
+/* 弹窗/向导右上角的关闭按钮（原先挂在设置弹窗上，弹窗改全屏后仍被向导复用） */
+.settings-x {
+  width: 30px; height: 30px; border-radius: 8px; cursor: pointer; flex: none;
+  background: transparent; border: 1px solid transparent; color: var(--text-faint);
+  font-size: 14px; line-height: 1; display: grid; place-items: center;
+}
+.settings-x:hover { background: var(--panel-3); color: var(--text); border-color: var(--border); }
 
 /* ---------- 设置页：模型表单分组 ---------- */
 .mf-group { display: flex; flex-direction: column; gap: 2px; }
@@ -1794,9 +1898,8 @@ button.pk-foot:hover { color: var(--accent); }
     z-index: 10; border-radius: 10px; box-shadow: var(--shadow);
   }
 
-  /* --- iOS 刘海屏安全区避让（输入区/弹窗底部） --- */
+  /* --- iOS 刘海屏安全区避让（输入区/设置页底部） --- */
   .composer-wrap { padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
-  .modal.settings { padding-bottom: env(safe-area-inset-bottom); }
   .settings-foot { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
   .sidebar { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
 
@@ -1852,19 +1955,32 @@ button.pk-foot:hover { color: var(--accent); }
 
   /* --- 弹窗：接近全屏，触控舒适 --- */
   .modal { width: 96vw; max-width: 96vw; max-height: 90vh; padding: 16px; border-radius: 14px; }
-  .modal.settings { width: 100vw; max-width: 100vw; height: 100vh; max-height: 100vh; border-radius: 0; }
-  .settings-top { padding: 14px 14px; }
-  .settings-body { flex-direction: column; }
-  /* 设置页导航：顶部横向滚动标签条（替代窄图标列） */
-  .settings-nav {
-    width: 100%; min-width: 0; flex-direction: row; overflow-x: auto;
-    padding: 8px 10px; gap: 6px; border-right: none; border-bottom: 1px solid var(--border);
-    -webkit-overflow-scrolling: touch;
+  /* --- 设置页：左栏收到顶部（返回 + 搜索一行、导航横向标签条），内容区占满剩余高度 ---
+     全屏页面在窄屏上不能保留 268px 的左栏：留给内容的宽度会只剩一百多像素。 --- */
+  .settings-page { flex-direction: column; }
+  .settings-side {
+    width: 100%; min-width: 0; flex: none; min-height: 0;
+    border-right: none; border-bottom: 1px solid var(--border);
   }
-  .settings-nav-item { flex: none; justify-content: flex-start; padding: 8px 12px; }
-  .settings-nav-item .sni-label { display: inline; }
-  .settings-nav-item .badge { display: inline; }
-  .settings-panel { padding: 14px 14px 24px; }
+  .settings-back { margin: 8px 10px 0; padding: 7px 8px; }
+  .settings-search { margin: 6px 10px 8px; }
+  /* 导航改成横向滚动的标签条；分组标题隐藏（横向条里它只会白占一格） */
+  .settings-nav {
+    flex: none; flex-direction: row; overflow-x: auto; overflow-y: hidden;
+    padding: 0 10px 8px; gap: 6px; -webkit-overflow-scrolling: touch;
+  }
+  .settings-group { flex: none; flex-direction: row; gap: 6px; }
+  .settings-group + .settings-group { margin-top: 0; }
+  .settings-group-title { display: none; }
+  /* `width: auto` 必须写：桌面纵向侧栏里项是 `width: 100%`（撑满 268px），
+     搬到横向条里会变成「宽度 = 分组宽度」，而分组宽度又由内容决定 → 循环放大
+     （实测导航 scrollWidth 膨胀到 1484px，末项被推到屏幕左侧 -269px）。 */
+  .settings-nav-item { flex: none; width: auto; padding: 6px 11px; }
+  /* 横向条里名称不能被省略号吃掉（项宽由内容决定，min-content=0 会让它塔成只剩图标） */
+  .settings-nav-item .sni-label { flex: none; overflow: visible; }
+  .settings-head { padding: 14px 14px 10px; }
+  .settings-head h2 { font-size: 18px; }
+  .settings-panel { padding: 2px 14px 18px; }
   .settings-foot { padding: 12px 14px; }
   .mcp-card { padding: 10px 11px; }
   .mcp-actions { flex-wrap: wrap; }

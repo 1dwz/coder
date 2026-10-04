@@ -15,9 +15,12 @@ import {
   FOLLOW_VALUE, KIND_CHAT, KIND_SUBAGENT, KIND_SUBAGENT_TYPE, THINKING_LEVELS,
   purposeRows, purposeTitle, purposeHint, sourceLabel, modelOptions,
   bindingsPayload, bindingsChanged, usageByModel, danglingBindings,
-  thinkingCapability, clampLevel, normalizeLevel,
-  thinkingLevels, thinkingFormats, thinkingEffortModes,
-  thinkingModel, thinkingPayload,
+  thinkingCapability, clampLevel, normalizeLevel, strengthButtons, applyStrength, levelsToSpec,
+  thinkingFormats, thinkingEffortModes, thinkingModel, thinkingPayload, modelBadges,
+  CAPABILITIES, capabilityState, applyCapability,
+  CONTEXT_PRESETS, contextWindowChoice, emptyModel, httpWarning,
+  advanceFromStep1, wizardProblems, stepProblems, modelsChanged,
+  SETTINGS_GROUPS, settingsItem, filterSettingsGroups,
 } from './settingsModel.js'
 
 const cases = []
@@ -181,7 +184,7 @@ t('改动判定：逐字段比较，不受键顺序影响', () => {
   assert.equal(bindingsChanged(saved, { ...same, llm_active: '' }), true, '清空默认模型是改动')
 })
 
-// ---------------- ⑤ 思考等级 ----------------
+// ---------------- ⑤ 思考强度 ----------------
 
 /// 后端 `GET /api/settings` 里 `thinking` 的形状。
 const TH = {
@@ -191,7 +194,7 @@ const TH = {
   degraded: [],
 }
 
-t('能力声明：留空 = 默认除高两档外全部可用；非空 = 白名单', () => {
+t('能力声明：留空 = 默认除极高/最大外全部可用；非空 = 白名单', () => {
   assert.deepEqual(thinkingCapability('').levels, ['off', 'minimal', 'low', 'medium', 'high'])
   assert.deepEqual(thinkingCapability('low, high ,max').levels, ['low', 'high', 'max'])
   assert.deepEqual(thinkingCapability('low,high=-,max').levels, ['low', 'max'])
@@ -200,7 +203,7 @@ t('能力声明：留空 = 默认除高两档外全部可用；非空 = 白名�
   assert.deepEqual(thinkingCapability('max, low').levels, ['low', 'max'], '顺序按等级从低到高')
 })
 
-t('等级收敛：先向上找、再向下找，都没有则 off（与后端同口径）', () => {
+t('强度落到支持集合：先向上找、再向下找，都没有则 off（与后端同口径）', () => {
   assert.equal(clampLevel('max', thinkingCapability('off,low,high')), 'high')
   assert.equal(clampLevel('max', thinkingCapability('low,medium')), 'medium')
   assert.equal(clampLevel('minimal', thinkingCapability('low,high')), 'low')
@@ -209,30 +212,111 @@ t('等级收敛：先向上找、再向下找，都没有则 off（与后端同�
   assert.equal(clampLevel('随便', thinkingCapability('low')), 'off')
 })
 
-t('思考展示：等级被收敛时必须说清「你选的是 X、会发的是 Y」', () => {
-  const m = thinkingModel({ name: 'A', thinking_level: 'max', thinking_map: 'low,high' }, TH)
-  assert.equal(m.level, 'max')
-  assert.equal(m.effective, 'high')
-  assert.equal(m.clamped, true)
-  assert.match(m.note, /high/, '必须带出实际会发的等级')
-  assert.match(m.note, /max/, '必须说明用户选的是什么')
+t('强度按钮组：全部档位都在（含「不指定」「关闭」），并标出哪些未被声明支持', () => {
+  const btns = strengthButtons({ thinking_level: 'high', thinking_map: 'low,high' }, TH)
+  assert.deepEqual(btns.map((b) => b.value), ['', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+  assert.equal(btns.find((b) => b.value === 'high').active, true)
+  assert.equal(btns.find((b) => b.value === 'high').supported, true)
+  assert.equal(btns.find((b) => b.value === 'low').supported, true)
+  assert.equal(btns.find((b) => b.value === 'max').supported, false, '未声明的档位要标出来')
+  assert.equal(btns.find((b) => b.value === '').supported, true, '「不指定」永远可用')
+  for (const b of btns) assert.ok(b.label, `${b.value} 必须有中文文案`)
 })
 
-t('思考展示：不指定等级 = 不发送任何参数（默认），且这不是错误', () => {
-  const m = thinkingModel({ name: 'A' }, TH)
-  assert.equal(m.level, '')
-  assert.equal(m.effective, '')
-  assert.equal(m.clamped, false)
-  assert.match(m.note, /不发送任何思考参数/)
+t('点强度按钮：顺手把未声明的档位加进支持集合（否则会「显示极高、实际发高」）', () => {
+  // 默认集合含低/中/高：只改当前值，不动声明
+  assert.deepEqual(applyStrength({ thinking_map: '' }, 'high'), { thinking_level: 'high' })
+  assert.deepEqual(applyStrength({ thinking_map: 'low,high' }, 'low'), { thinking_level: 'low' })
+  // 默认集合**不含**极高/最大：点它们必须把声明写出来（否则用户点了却拿到别的档位）
+  assert.deepEqual(applyStrength({ thinking_map: '' }, 'xhigh'), {
+    thinking_level: 'xhigh',
+    thinking_map: 'off,minimal,low,medium,high,xhigh',
+  })
+  // 已声明但不含该档位：把它加进去（保留原有的显式上游取值写法）
+  assert.deepEqual(
+    applyStrength({ thinking_map: 'low=low1,high' }, 'max'),
+    { thinking_level: 'max', thinking_map: 'low=low1,high,max' },
+  )
+  // 声明过「不做推理」的模型点某一档 = 把它变成推理模型
+  assert.deepEqual(
+    applyStrength({ thinking_map: 'off' }, 'high'),
+    { thinking_level: 'high', thinking_map: 'off,high' },
+  )
+  // 「不指定」只改值，不动声明
+  assert.deepEqual(applyStrength({ thinking_map: 'low,high' }, ''), { thinking_level: '' })
+
+  // 关键不变式：点完之后，这个模型真的会发那一档（不会静默降级）
+  for (const want of THINKING_LEVELS.filter((l) => l !== 'off')) {
+    for (const start of ['', 'off', 'low,high']) {
+      const patch = applyStrength({ thinking_map: start }, want)
+      const after = { name: 'A', thinking_map: start, ...patch }
+      const th = thinkingModel(after, TH)
+      assert.equal(th.effective, want, `从 ${start || '（未声明）'} 点「${want}」必须真的发它`)
+      assert.equal(th.adjusted, false, `从 ${start || '（未声明）'} 点「${want}」不得再需要调整`)
+    }
+  }
 })
 
-t('思考展示：关闭与降级都要在界面上说出来', () => {
-  const off = thinkingModel({ name: 'A', thinking_level: 'off', thinking_format: 'deepseek' }, TH)
-  assert.equal(off.off, true)
-  assert.match(off.note, /关闭形态/, '关闭要说明是发关闭形态而不是什么都不发')
-  const degraded = thinkingModel({ name: 'A', thinking_level: 'high' }, { ...TH, degraded: ['A'] })
-  assert.equal(degraded.degraded, true)
-  assert.match(degraded.note, /降级/, '静默降级必须在界面上可见')
+t('能力集合写回文本：按等级从低到高、保留显式上游取值（与后端同口径）', () => {
+  assert.equal(levelsToSpec(['max', 'low']), 'low,max')
+  assert.equal(levelsToSpec(['low', 'high'], { low: 'low1' }), 'low=low1,high')
+  assert.equal(levelsToSpec([]), '')
+})
+
+t('能力开关：「思考模式」关 = 只声明不做推理（不由它替用户关本质上的思考）', () => {
+  assert.deepEqual(applyCapability('vision', true), { vision: true })
+  assert.deepEqual(applyCapability('vision', false), { vision: false })
+  assert.deepEqual(applyCapability('thinking', true), { thinking_map: '', thinking_level: '' })
+  assert.deepEqual(applyCapability('thinking', false), { thinking_map: 'off', thinking_level: '' })
+  // 开关状态必须与声明同源（不存在第二个字段）
+  assert.deepEqual(capabilityState({ vision: true, thinking_map: '' }), { vision: true, thinking: true })
+  assert.deepEqual(capabilityState({ thinking_map: 'off' }), { vision: false, thinking: false })
+  assert.deepEqual(capabilityState({}), { vision: false, thinking: true }, '留空 = 默认支持 = 开着')
+})
+
+t('思考文案：只说会发什么，不说内部动作（「收敛」这类词不得出现在界面上）', () => {
+  const adjusted = thinkingModel({ name: 'A', thinking_level: 'max', thinking_map: 'low,high' }, TH)
+  assert.equal(adjusted.adjusted, true)
+  assert.match(adjusted.effect, /最大/, '要说清用户选的是哪一档')
+  assert.match(adjusted.effect, /发「高」/, '要说清实际会发哪一档')
+  assert.doesNotMatch(adjusted.effect, /收敛/, '内部术语不得出现在文案里')
+
+  const plain = thinkingModel({ name: 'A', thinking_level: 'high' }, TH)
+  assert.equal(plain.adjusted, false)
+  assert.match(plain.effect, /发送强度「高」/)
+  assert.match(plain.effect, /自动探测到的字段/, 'auto 下只能这么说，不能编一个具体格式名')
+  assert.doesNotMatch(plain.effect, /「auto」/, '不得露出内部值')
+  // 显式选了格式时才能报具体名字
+  const ds = thinkingModel({ name: 'A', thinking_level: 'high', thinking_format: 'deepseek' }, TH)
+  assert.match(ds.effect, /「DeepSeek」的字段/)
+
+  const none = thinkingModel({ name: 'A' }, TH)
+  assert.equal(none.level, '')
+  assert.match(none.effect, /不发送任何思考参数/)
+
+  // 关闭：openai / string-thinking 没有公认的关闭写法，必须如实说明
+  const off = thinkingModel({ name: 'A', thinking_level: 'off', thinking_format: 'openai' }, TH)
+  assert.match(off.effect, /没有公认的关闭写法/)
+  const offDs = thinkingModel({ name: 'A', thinking_level: 'off', thinking_format: 'deepseek' }, TH)
+  assert.match(offDs.effect, /明确要求上游不思考/)
+  assert.match(offDs.effect, /DeepSeek/, '关闭文案里的格式也要说人话')
+
+  // 降级（静默）必须在界面上可见
+  const deg = thinkingModel({ name: 'A', thinking_level: 'high' }, { ...TH, degraded: ['A'] })
+  assert.equal(deg.degraded, true)
+  assert.match(deg.effect, /降级|自动改为不发送/)
+})
+
+t('模型行徽标：直接显示会发的档位，不再只说「发生了调整」', () => {
+  const b = modelBadges({ name: 'A', thinking_level: 'max', thinking_map: 'low,high' }, TH)
+  assert.equal(b.length, 1)
+  assert.match(b[0].text, /最大/, '徽标要带出用户选的档位')
+  assert.match(b[0].text, /→高/, '也要带出会发的档位')
+  assert.doesNotMatch(b[0].text, /收敛/)
+  assert.ok(b[0].title)
+  assert.deepEqual(modelBadges({ name: 'A' }, TH), [], '不指定强度时不留空徽标')
+  assert.match(modelBadges({ name: 'A', thinking_level: 'off' }, TH)[0].text, /已关/)
+  assert.equal(modelBadges({ name: 'A', thinking_level: 'high' }, { ...TH, degraded: ['A'] })[0].kind, 'warn')
 })
 
 t('思考展示：未知等级/未知枚举值按未指定与 auto 归一（与后端同口径）', () => {
@@ -258,18 +342,134 @@ t('思考 payload 必须显式带四个字段（缺字段 = 后端按默认处�
     { thinking_level: '', thinking_map: '', thinking_format: '', effort_mode: '' })
 })
 
-t('思考选项表由后端下发：空选项也要能渲染，且不得再出现预算', () => {
-  const ls = thinkingLevels({ levels: ['low', 'max'] })
-  assert.deepEqual(ls.map((o) => o.value), ['', 'low', 'max'])
-  assert.equal(ls[0].label, '不指定（跟随上游）')
-  assert.deepEqual(thinkingLevels(undefined).map((o) => o.value), ['', ...THINKING_LEVELS])
+t('格式/effort 选项表由后端下发，且不得再出现预算', () => {
   assert.ok(thinkingFormats(TH).find((o) => o.value === 'deepseek').label.includes('deepseek'))
   assert.ok(thinkingEffortModes(TH).some((o) => o.value === 'auto'))
+  assert.equal(thinkingFormats(TH).length, TH.formats.length)
   // 预算那一套是旧玩法，已整套移除：选项文案里不得再出现「预算」
-  const labels = [...ls, ...thinkingFormats(TH), ...thinkingEffortModes(TH)].map((o) => o.label).join()
+  const labels = [...thinkingFormats(TH), ...thinkingEffortModes(TH)].map((o) => o.label).join()
   assert.ok(!labels.includes('预算'), `选项文案不得再提预算: ${labels}`)
 })
 
+// ---------------- ⑥ 新建向导与上下文窗口 ----------------
+
+t('新建模型默认值：不发送任何思考参数（与历史配置逐字节一致）', () => {
+  const m = emptyModel()
+  assert.equal(m.thinking_level, '')
+  assert.equal(m.thinking_map, '')
+  assert.equal(m.thinking_format, 'auto')
+  assert.equal(m.effort_mode, 'auto')
+  assert.equal(m.context_window, 0)
+  assert.deepEqual(Object.keys(m).sort(), Object.keys(model('x')).sort(), '字段表必须与既有模型一致')
+})
+
+t('HTTP 明文地址必须给警告（含本机地址：Key 与对话确实以明文经过该连接）', () => {
+  assert.match(httpWarning('http://127.0.0.1:3099/v1'), /明文/)
+  assert.match(httpWarning('HTTP://api.example.com/v1'), /明文/, '大小写不敏感')
+  assert.match(httpWarning('http://x'), /HTTPS/, '要给出建议')
+  assert.equal(httpWarning('https://api.example.com/v1'), '')
+  assert.equal(httpWarning(''), '')
+})
+
+t('向导第 1 步 → 第 2 步：显示名称留空则用 Model ID 兜底', () => {
+  assert.equal(advanceFromStep1({ model: 'deepseek-v4', name: '' }).name, 'deepseek-v4')
+  assert.equal(advanceFromStep1({ model: 'x', name: '  我的模型  ' }).name, '  我的模型  ')
+  assert.equal(advanceFromStep1({ model: 'x' }).name, 'x')
+})
+
+t('向导校验：只拦真的会让功能坏掉的两类（缺 Model ID / 名称缺失或重名）', () => {
+  const models = [model('已有', 'http://a')]
+  // 缺 Model ID
+  assert.deepEqual(wizardProblems({ model: '', name: 'x' }, models, -1).map((p) => p.field), ['model'])
+  // 名称缺失（Model ID 填了）
+  assert.deepEqual(wizardProblems({ model: 'gpt-5', name: '' }, models, -1).map((p) => p.field), ['name'])
+  // 重名（新增时 index=-1，与所有现有项比）
+  const dup = wizardProblems({ model: 'gpt-5', name: '已有' }, models, -1)
+  assert.equal(dup.length, 1)
+  assert.equal(dup[0].field, 'name')
+  assert.match(dup[0].message, /已被另一个模型占用/)
+  // 编辑自己时不算重名
+  assert.deepEqual(wizardProblems({ model: 'gpt-5', name: '已有' }, models, 0), [])
+  // Base URL 为空**不拦**（那是合法的「暂不启用」状态）
+  assert.deepEqual(wizardProblems({ model: 'gpt-5', name: '新的', base_url: '' }, models, -1), [])
+})
+
+t('向导校验按步骤分发：第 1 步只管 Model ID，其余在第 2 步', () => {
+  const ps = [{ field: 'model', message: 'm' }, { field: 'name', message: 'n' }]
+  assert.deepEqual(stepProblems(ps, 1).map((p) => p.field), ['model'])
+  assert.deepEqual(stepProblems(ps, 2).map((p) => p.field), ['name'])
+  assert.deepEqual(stepProblems(null, 1), [], '没有问题时不得抛错')
+})
+
+t('上下文窗口：命中档位就选中它，否则标为自定义（真值始终是那一个数字）', () => {
+  assert.equal(contextWindowChoice(200000).preset, '200000')
+  assert.equal(contextWindowChoice(200000).custom, false)
+  assert.equal(contextWindowChoice(0).preset, '0')
+  assert.equal(contextWindowChoice(150000).preset, 'custom')
+  assert.equal(contextWindowChoice(150000).custom, true)
+  assert.equal(contextWindowChoice('128000').preset, '128000', '字符串数字也要命中')
+  assert.equal(contextWindowChoice(undefined).value, 0)
+  for (const p of CONTEXT_PRESETS) assert.ok(p.label, `${p.value} 必须有文案`)
+})
+
+t('模型列表的未保存判定：逐字段比较，两处草稿各自独立', () => {
+  const saved = { llm_models: [model('A', 'http://a')] }
+  assert.equal(modelsChanged(saved, { llm_models: [model('A', 'http://a')] }), false)
+  // 任一关注字段变化都要算（漏一个字段 = 改了它却不亮「未保存」）
+  for (const patch of [
+    { name: 'B' }, { base_url: 'http://b' }, { api_key: 'k' }, { model: 'other' },
+    { context_window: 1000 }, { max_tokens: 500 }, { vision: true },
+    { thinking_level: 'high' }, { thinking_map: 'low' }, { thinking_format: 'qwen' }, { effort_mode: 'off' },
+  ]) {
+    const draft = { llm_models: [{ ...model('A', 'http://a'), ...patch }] }
+    assert.equal(modelsChanged(saved, draft), true, `${Object.keys(patch)[0]} 变更必须算作有改动`)
+  }
+  // 数量变化 / 空值差异
+  assert.equal(modelsChanged(saved, { llm_models: [] }), true)
+  assert.equal(modelsChanged({}, { llm_models: [model('A', 'http://a')] }), true)
+})
+
+// ---------------- ⑦ 设置页导航 ----------------
+
+t('设置页导航：分组与项目齐全，且每项都有说明（说明在内容区顶部显示）', () => {
+  const flat = SETTINGS_GROUPS.flatMap((g) => g.items)
+  assert.deepEqual(
+    flat.map((i) => i.key),
+    ['model', 'general', 'mcp', 'plugin', 'tools', 'tasks', 'storage'],
+    '七个分区一个都不能少（漏一个就等于那一页进不去）',
+  )
+  for (const g of SETTINGS_GROUPS) {
+    assert.ok(g.title, '分组必须有标题')
+    assert.ok(g.items.length > 0, `${g.title} 不得是空组`)
+    for (const i of g.items) {
+      assert.ok(i.label && i.ico && i.desc && i.keywords, `${i.key} 缺 label/ico/desc/keywords`)
+    }
+  }
+  // settingsItem 要能取到标题与说明（内容区顶部靠它；取不到就显示空白标题）
+  const it = settingsItem('model')
+  assert.equal(it.label, '模型')
+  assert.ok(it.desc.includes('API Key'))
+  assert.equal(it.group, '应用')
+  assert.equal(settingsItem('不存在'), null)
+})
+
+t('设置搜索：按标签/英文别名/说明匹配，空组去掉', () => {
+  // 中文标签
+  assert.deepEqual(filterSettingsGroups('模型').flatMap((g) => g.items.map((i) => i.key)), ['model'])
+  // 英文别名（用户可能按术语找）
+  assert.ok(filterSettingsGroups('reasoning').flatMap((g) => g.items).some((i) => i.key === 'model'))
+  assert.ok(filterSettingsGroups('mcp').flatMap((g) => g.items).some((i) => i.key === 'mcp'))
+  assert.ok(filterSettingsGroups('快照').flatMap((g) => g.items).some((i) => i.key === 'storage'))
+  // 大小写与空白
+  assert.deepEqual(filterSettingsGroups('  MCP  '), filterSettingsGroups('mcp'))
+  // 说明文字也算命中
+  assert.ok(filterSettingsGroups('局域网').flatMap((g) => g.items).some((i) => i.key === 'general'))
+  // 空查询 = 全部
+  assert.deepEqual(filterSettingsGroups(''), SETTINGS_GROUPS)
+  assert.deepEqual(filterSettingsGroups(undefined), SETTINGS_GROUPS)
+  // 无命中：返回空数组（不是「留着组标题的空壳」）
+  assert.deepEqual(filterSettingsGroups('绝对不存在的词'), [])
+})
 t('文案与选项齐全（缺一个就会出现 undefined 或空白）', () => {
   assert.equal(sourceLabel(undefined), '')
   for (const s of ['session_override', 'subagent_type', 'subagent_default', 'parent_session', 'default', 'first_available']) {
