@@ -132,8 +132,8 @@ export const getToolPolicy = (cwd) => api(`/api/tools/policy?cwd=${encodeURIComp
  * 整份覆盖白名单。空数组合法（= 只留协议工具），因此这里不能给 `tools` 兜成 `undefined`。
  *
  * `mcp` 是 MCP 轴（`{ mcp_static, mcp_tools }`，见 `toolPolicy.js::mcpPayload`）。
- * **省略它等于让后端按默认处理**（静态白名单 + 空清单）——那会把用户已有的 MCP 勾选静默清空，
- * 所以调用方必须显式传（省略只用于「确实要恢复默认」的场景）。
+ * **省略它等于让后端按默认处理**（不收窄），而保存是**整份覆盖**——不传就等于把用户已有的
+ * MCP 勾选改成「默认态」，所以调用方必须显式传（省略只用于「确实要恢复默认」的场景）。
  */
 export const putToolPolicy = (cwd, tools, mcp) =>
   api('/api/tools/policy', {

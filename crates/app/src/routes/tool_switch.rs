@@ -151,8 +151,8 @@ pub(super) async fn get_tool_policy(
         // 把问题带到界面上，他才知道是写法不对而不是功能坏了。
         "problems": policy.problems(),
         "external_note": "插件工具（ex__ 前缀）不受本清单约束：它们的开关在数据目录 \
-                          plugins.json。MCP 工具连不连接由 mcp.json 决定，但能不能用还受上面的 \
-                          MCP 白名单约束。",
+                          plugins.json。MCP 工具连不连接由 mcp.json 决定，但能不能用还受上面那一轴约束 \
+                          （默认不收窄；勾上静态白名单后只放行清单里的）。",
     }))
     .into_response()
 }
@@ -266,8 +266,8 @@ mod tests {
             Json(PolicyPut {
                 cwd: cwd.clone(),
                 tools: vec!["read_file".into(), "run_command".into()],
-                // 这些用例只关心内置白名单：MCP 轴显式写成「静态 + 空清单」
-                //（与默认一致），避免默认值变化时用例含义漂移到 MCP 上。
+                // 这些用例只关心内置轴：MCP 轴显式写成「收窄到空清单」
+                //（不写死默认值），避免默认值变化时用例含义漂移到 MCP 上。
                 mcp_static: true,
                 mcp_tools: Vec::new(),
             }),
@@ -315,8 +315,8 @@ mod tests {
             Json(PolicyPut {
                 cwd: cwd.clone(),
                 tools: vec!["no_such_tool".into()],
-                // 这些用例只关心内置白名单：MCP 轴显式写成「静态 + 空清单」
-                //（与默认一致），避免默认值变化时用例含义漂移到 MCP 上。
+                // 这些用例只关心内置轴：MCP 轴显式写成「收窄到空清单」
+                //（不写死默认值），避免默认值变化时用例含义漂移到 MCP 上。
                 mcp_static: true,
                 mcp_tools: Vec::new(),
             }),
@@ -368,8 +368,8 @@ mod tests {
             Json(PolicyPut {
                 cwd: cwd.clone(),
                 tools: vec!["read_file".into()],
-                // 这些用例只关心内置白名单：MCP 轴显式写成「静态 + 空清单」
-                //（与默认一致），避免默认值变化时用例含义漂移到 MCP 上。
+                // 这些用例只关心内置轴：MCP 轴显式写成「收窄到空清单」
+                //（不写死默认值），避免默认值变化时用例含义漂移到 MCP 上。
                 mcp_static: true,
                 mcp_tools: Vec::new(),
             }),
