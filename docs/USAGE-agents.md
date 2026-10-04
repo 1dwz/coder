@@ -78,6 +78,11 @@ tools: read_file, write_file, run_command
 
 正文字段：**整段正文**即子代理系统指令，运行该类型时置于其任务前。
 
+> **模型不在 frontmatter 里配**（写 `model:` 会被静默忽略，因为解析器不读该键）：
+> 子代理用哪个模型统一在**设置 → 模型 → 用途绑定**里配，存取 `settings` 表的
+> `subagent_models`。解析链（左优先）：类型专属 → 子代理默认 → 父会话级指定 → 默认模型。
+> 详见 `docs/CONFIGURATION.md` §1.1.1 与 `.coder/memory/模型配置与用途绑定.md`。
+
 ### 3.3 上限与容错
 
 | 项 | 值 |
@@ -135,7 +140,7 @@ curl "http://127.0.0.1:7610/api/agents?cwd=D:/proj"
 | 模块 | 职责 |
 | --- | --- |
 | `crates/app/src/agents.rs` | 子代理类型解析（内置两类 + frontmatter/正文/上限容错）、`render_catalog` |
-| `subagent/mod.rs` | `SubTask.agent`（类型）；派发时拼装类型系统指令到任务前 |
+| `subagent/mod.rs` | `SubTask.agent`（类型）；派发时拼装类型系统指令到任务前；按类型解析模型覆盖（`subagent_model_override`）并经 `SubagentRunner` 第 5 参传入 |
 | `agent/mod.rs` | `build_system_prompt` 注入「可用子代理类型」清单 |
 | `routes/mod.rs` | `GET /api/agents`（元数据） |
 | `crates/app/src/paths.rs` | `agents_dir()`（全局目录） |

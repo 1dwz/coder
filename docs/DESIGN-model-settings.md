@@ -1,0 +1,269 @@
+# 设计：模型用途绑定 · 思考配置 · 设置界面重构
+
+> 状态：已实施（本文档先于实现写成，实施后逐条回填了「实测/验证」）。
+> 关键词：默认模型、子代理模型、模型用途绑定、思考开关、思考等级、设置页重构。
+
+## 1. 需求与验收标准
+
+用户原话拆解：
+
+| # | 需求 | 验收标准（可判定） |
+|---|---|---|
+| R1 | 支持配置默认模型 | 设置页能明确指定「默认模型」，并显示它当前实际生效于哪些用途；引用了不存在的模型时界面**显式**提示 |
+| R2 | 支持配置默认子代理模型（如探索类子代理） | 能配「子代理默认模型」与**按子代理类型**的模型（general / research / 自定义类型）；执行子代理时真的用上该模型 |
+| R3 | 设置界面重构，交互与管理更好 | 模型相关配置集中在一处；能一眼看出「哪个用途在用哪个模型」；不引入「可以忘记的状态」 |
+| R4 | 思考开关 + 思考等级（如 max） | 能关掉思考、能设等级；**哪些参数真的生效必须有实测证据**，界面不得对未生效的能力做假保证 |
+
+非目标（本轮明确不做，见 §7）：为标题生成/上下文压缩单独配模型、按项目配模型、主动探测上游能力。
+
+## 2. 现状（实测与代码证据）
+
+### 2.1 模型解析链
+
+- 主 agent：`agent/mod.rs:758` → `load_llm_config(state, session_id)`（`:2323`）→
+  `settings::active_model_for_session(db, Some(session_id))`（`settings/mod.rs:81`）。
+  优先级：会话级 `session_models` → 全局 `llm_active` → 首个模型；指定模型名失效时回落全局。
+- 子代理：**不继承父会话模型**。链路
+  `agent/mod.rs:1171(is_subagent)` → `subagent::execute`（`subagent/mod.rs:1062`）→
+  `run_single`（`:749`）→ `create_session` 子会话（`:819`）→ runner（`:899`）→
+  `agent::run_subagent`（`agent/mod.rs:38`）→ `run_exec` → `load_llm_config(子会话id)`。
+  子会话在 `session_models` 无条目 ⇒ 落回全局 `llm_active`。
+  **含义：父会话显式选了模型 X，子代理仍用默认模型——与直觉不符，属需要一并修正的行为。**
+- 子代理**类型名**在 `run_single` 里可用：`sub.effective_agent()`（见 `:848` 已用于 Start 事件）。
+- `.coder/agents/*.md` 的 frontmatter 只解析 `name` / `description` / `when_to_use` / `tools`
+  （`agents.rs:139-145`），**没有** `model` 字段。
+
+### 2.2 请求体与思考参数
+
+- 请求体唯一组装点：`llm/mod.rs::build_request`（`:474`），当前只会写 5 类键：
+  `model` / `messages` / `tools`(非空) / `max_tokens`(>0) / `stream`+`stream_options`。
+  **没有任何 extra-body 透传通道**。
+- 配置三层链：`settings::ModelCfg`（`settings/mod.rs:10-27`，持久化 JSON 数组）
+  → `agent::load_llm_config`（`:2323`）→ `llm::LlmConfig`（`llm/mod.rs:76-93`）→ `build_request`。
+- 读侧已就绪：`TokenUsage.reasoning_tokens`（`llm/mod.rs:104-108`）已解析并落用量。
+- 写侧已有：`StreamEvent::Reasoning`（`:958`）由 `delta.reasoning_content`（`:1005`）驱动，
+  经 `agent/mod.rs:1635` 上报为 `block_type="reasoning"`，前端 `messages.jsx` 的 `ReasoningBlock` 渲染。
+  **不落库**（`fold_stream_into` 显式丢弃），只在实时流里可见。
+
+### 2.3 上游对思考参数的接受度（真实网关实测，2026-10-04）
+
+对本机 OpenAI 兼容网关（`http://127.0.0.1:3099/v1`）逐个打真实请求，`max_tokens` 给小值：
+
+| 参数 | 状态码 | 是否生效（看 `reasoning_content` 帧数与 reasoning_tokens） |
+|---|---|---|
+| 基线（无参数） | 200 | `deepseek-v4-pro`/`-flash`/`-1-flash`/`glm-5.3` **默认就思考** |
+| `"thinking":{"type":"disabled"}` | 200 | **生效**：reasoning 帧 74 → 0，rt 300 → 0 |
+| `"thinking":{"type":"enabled","budget_tokens":1024}` | 200 | 无变化（忽略） |
+| `"enable_thinking": true/false` | 200 | 无变化（忽略） |
+| `"reasoning_effort": "low"/"high"/"max"` | 200 | 无变化（忽略） |
+| `"chat_template_kwargs":{"thinking":false}` | 200 | 无变化（忽略） |
+| `"thinking_budget": 4096` | 200 | 无变化（忽略） |
+
+三条结论直接决定设计：
+
+1. **「关思考」有真实可用的字段**（`thinking.type = "disabled"`），因此开关是**真能力**，可以如实承诺。
+2. **「思考等级」在本网关无效**：所有候选字段名都被静默忽略（不报错、不改行为）。
+   因此等级**只能按业界惯例发标准字段**（`reasoning_effort` + `thinking.budget_tokens`），
+   并在界面上如实标注「取决于上游是否支持」——**不得**在界面上承诺「设成 max 就一定思考更久」。
+3. 基线默认就思考 ⇒ 「开」的正确实现是**不发任何参数**（跟随上游默认），而不是发 `enabled`。
+
+额外发现（同批修复）：本网关部分模型用 **`reasoning`** 字段返回思考，而客户端只读
+`reasoning_content`（`llm/mod.rs:1005`）⇒ 那些模型的思考内容被静默丢弃、前端思考块为空。
+这会让「思考开关」看起来无效，属同一功能的必要修复。
+
+### 2.4 错误行为（决定要不要做兜底）
+
+`classify_http_error`（`llm/mod.rs:293`）把普通 400 归为 `Upstream` → `is_retryable()=false`
+→ `recovery=GiveUp`：任务**立即失败、零重试**，用户看到
+「LLM 调用失败: 上游返回错误: 400: …」。本网关对未知字段宽容（不 400），
+但**异构网关可能对未知字段直接 400**——那样新增思考参数就会让任务从「能用」变成「全挂」。
+故必须做「参数被拒 → 去掉参数重试一次」的降级（§3.4）。
+
+### 2.5 设置界面现状
+
+- 弹窗 `.modal.settings` 双栏（`App.jsx:3302-3777`），7 个 tab 由 `settingsTab`（默认 `'model'`）驱动。
+- 模型分区：`App.jsx:3368-3440`；草稿态 `settings.llm_models` + `settings.llm_active`，
+  展开态 `expandedModels`（默认全折叠）；7 个字段控件在 `3389-3435`；
+  `updateModel` `2534` / `addModel` `2537` / `removeModel` `2544` / `setActiveModel` `2551`；
+  保存走弹窗底部 `saveSettings`（`:2463`）→ `putSettings`（`api.js:114`）。
+- 「通用」分区混用三种保存语义：草稿+保存（skills_dir）、即时（桌面通知走 localStorage）、
+  即时请求（轮换口令）。
+- **模型分区零测试覆盖**；而 settings 相关其他分区有 `toolsTab.test.mjs` /
+  `toolsLive.test.mjs` / `uiCopy.test.mjs` / `narrowLayout.test.mjs` 按**字面量**扫 `App.jsx`
+  ⇒ 重构搬走文案/类名会连带红（「改一半」高危区，必须逐个核对）。
+- 无通用组件抽象可复用（只有 `settingsCards.jsx` 的 6 个展示组件）。
+
+## 3. 设计决策
+
+### 3.1 统一「模型用途」解析器（R1 + R2 的核心）
+
+把「哪个用途该用哪个模型」收敛成**一个**解析函数，每个用途一条**显式**的解析链：
+
+```rust
+pub enum Purpose<'a> {
+    /// 主对话：会话级指定 → 默认模型
+    Chat { session_id: Option<&'a str> },
+    /// 子代理：类型专属 → 子代理默认 → 父会话级指定 → 默认模型
+    Subagent { agent_type: &'a str, parent_session_id: &'a str },
+}
+pub fn resolve_model(db: &Db, p: Purpose<'_>) -> Option<ModelCfg>;
+```
+
+- **为什么子代理链要含「父会话级指定」**：现状是父会话选了模型、子代理却用另一个（§2.1），
+  用户无法解释。纳入链条后默认行为变成「子代理跟父会话一致」，而「子代理默认」「类型专属」
+  两层让「想让子代理用便宜模型」成为显式配置。每层都有唯一用途，不重叠。
+- `active_model_for_session` 保留为 `Purpose::Chat` 的薄包装（现有调用点零改动）。
+- 解析结果**同时**能回答「这一层的值来自哪里」（回填界面用，见 §3.5），因此返回
+  `(ModelCfg, ModelSource)`，`ModelSource` 枚举：`SessionOverride` / `SubagentType` /
+  `SubagentDefault` / `Default` / `FirstAvailable`。
+- **失效名字不静默**：名字已不存在时回落下一层并返回 `problems`（界面红字提示）。
+  不拒绝保存——模型可能临时改名，拒绝会让用户改个名字就存不进去（与 `tool_policy` 的
+  「宽容解析 + problems 上报」同口径）。
+
+### 3.2 存储契约
+
+| 键（settings 表） | 形状 | 语义 |
+|---|---|---|
+| `llm_active`（沿用） | 字符串 | **默认模型**名。UI 上正名为「默认模型」，存储与兼容都不变 |
+| `subagent_models`（新增） | `{"default": "...", "types": {"research": "..."}}` | 子代理默认模型 + 按类型覆盖；**空串 = 未配置 = 跟随上一层** |
+| `llm_models`（沿用，元素加字段） | 数组 | 每个模型新增 `thinking` / `thinking_effort`（`#[serde(default)]`，老库读回即默认值） |
+
+- 新增模块 `subagent_models.rs`，**照 `session_models.rs` 的既有模式**（同表、JSON、无迁移）。
+- 清理：`types` 里引用了已不存在的子代理类型时，解析忽略并报 problem；
+  **不主动删除**（用户可能只是临时移走了定义文件）。
+
+### 3.3 子代理模型的注入点
+
+两个候选：
+
+| 方案 | 做法 | 评价 |
+|---|---|---|
+| A. 写 `session_models` 子会话条目 | 复用现有按 session_id 解析的链路，零签名变更 | **否**。`session_models` 是「用户对这个会话的显式选择」，写进去会污染用户可见状态（前端会显示子会话有独立模型）；且子代理会话是保留的历史会话，条目只有靠「每个终态出口都记得清理」才不会单调增长——7x24 不允许这种「靠记性」的有界性 |
+| B. 扩展 `SubagentRunner` 签名 | 加一个 `Option<String>`（模型名覆盖），执行期参数，无持久化 | **采用**。无状态、无增长、无清理遗漏；代价是签名变更 3 处（`main.rs:701` 注册、`subagent/tests.rs` 两处 stub） |
+
+落地：
+
+```
+subagent::execute → run_single（在此按 sub.effective_agent() 解析出模型名）
+   → (runner)(state, session_id, task, mode, model_override)
+   → agent::run_subagent → run_exec → load_llm_config(state, session_id, model_override)
+```
+
+`load_llm_config` 的 `model_override` 为 `Some` 时按名字取模型（取不到则回落正常链条并 warn）。
+
+### 3.4 思考开关与等级
+
+**建模**（`ModelCfg` / `LlmConfig` 同步新增两字段）：
+
+- `thinking`: `"on"`（默认）| `"off"`
+  - `off` → 发 `"thinking": {"type": "disabled"}`（**实测生效**）
+  - `on` → **不发任何参数**（实测基线默认就思考；发 `enabled` 反而无效）
+- `thinking_effort`: `""`（默认）| `low` | `medium` | `high` | `max`
+  - 非空 → 发 `"reasoning_effort": <值>` + `"thinking": {"type":"enabled","budget_tokens": <映射>}`
+  - 映射：low 1024 / medium 4096 / high 8192 / max 16384（常量表 + 测试）
+  - `thinking == "off"` 时等级**不发送**（开关优先，避免自相矛盾的请求体）
+
+`ThinkingPlan` 枚举承载归一结果（`Follow` / `Off` / `Effort(&'static str, u32)`），
+`LlmConfig` 用 `ThinkingPlan` 而不是两个裸字符串：**让「等级有值但开关是 off」这种矛盾组合
+在类型上不成立**（parse 时归一）。
+
+**400 降级**（`llm/mod.rs`，两条路径共用 helper）：
+
+```
+发请求（带思考参数）→ 400/422 → warn 日志 → 重建请求体（不带任何思考参数）→ 再发一次
+```
+
+- 只在**首次**400 时降级一次，不会与既有重试叠加（`chat_full` / `chat_stream` 内部，
+  单次调用内完成，`retry_with_backoff` 语义不变）。
+- 降级发生后，本次调用的思考配置**不生效**——因此把降级原因写进 `tracing::warn`，
+  且**不**在界面承诺任何事（界面文案已经说明「取决于上游」）。
+
+**顺带修复**：`StreamDelta` 并列解析 `reasoning` 字段（与 `reasoning_content` 同义），
+否则部分模型的思考内容永远为空。
+
+**界面文案的诚实边界**（写入代码常量与文档，避免后人不慎改成承诺）：
+
+- 关闭：真能力（已实测）。
+- 等级：按 OpenAI / Anthropic 惯例发送；**部分网关忽略它**，不可承诺效果。
+
+### 3.5 设置界面重构（R3）
+
+模型分区重排为三段，全部收在**草稿 + 统一保存**（与现状一致，不引入第二种语义）：
+
+1. **用途绑定**（顶部，回答「谁在用哪个模型」）
+   - 默认模型（下拉）
+   - 子代理默认模型（下拉，含「跟随默认模型」空选项）
+   - 每个子代理类型一行（下拉，含「跟随子代理默认」空选项）
+   - 每行右侧显示**解析结果**（如「→ DeepSeek V4（来自子代理默认）」），来自后端
+     `GET /api/settings` 的 `model_resolution` 字段——让用户看到真实生效值而不是猜。
+2. **模型库**（中部）：模型卡列表
+   - 卡头摘要行：名称 / 模型 ID / 状态点 / 徽标（`默认`、`被 N 处引用`）
+   - 展开后：连接（Base URL / API Key）+ 模型参数（显示名 / 模型 ID / 上下文窗口 / 最大输出 / 图片）
+     + **思考**（开关 + 等级，含「取决于上游」说明）
+   - 引用中的模型**删除前提示**，避免出现悬空引用
+3. **失效引用提示**（底部）：列出「引用了不存在的模型名」的用途，逐条给出清除按钮
+   ——这是现状缺失的可管理性（`llm_active` 指向已删模型时界面完全无感，只在运行时静默回落）。
+
+新增前端文件 `frontend/src/settingsModel.jsx`（组件）+ `frontend/src/settingsModel.js`
+（纯逻辑：用途列表构造、引用计数、失效引用检测、payload 组装），后端 `model_resolution`
+只做数据源，展示逻辑留在前端纯函数里便于单测。
+
+**不引入「可以忘记的状态」**（工具开关那条历史教训）：所有用途绑定的目标工作区无关，
+是全局设置，因此不需要工作区选择器；下拉值全部来自当前 `llm_models`，没有「上一次的草稿」
+跨会话残留问题。
+
+## 4. 影响面清单（改动完整性）
+
+| 层 | 位置 | 改动 |
+|---|---|---|
+| 设置模型 | `settings/mod.rs` | `ModelCfg` +2 字段；`Purpose` / `resolve_model` / `ModelSource` / `problems`；`active_model_for_session` 变薄包装 |
+| 设置存储 | `subagent_models.rs`（新） | 子代理模型映射（读写、单测） |
+| LLM 客户端 | `llm/mod.rs` | `LlmConfig` +`thinking`；`ThinkingPlan`；`build_request` 组装；400 降级 helper；`reasoning` 字段解析修复；11 处字面量构造点同步 |
+| Agent | `agent/mod.rs` | `load_llm_config` 加 `model_override`；`run_subagent` 传递 |
+| 子代理 | `subagent/mod.rs` | `SubagentRunner` 签名 +1 参；`run_single` 解析并传入 |
+| 集成 | `main.rs:701` | runner 闭包签名同步 |
+| HTTP | `routes/mod.rs` | `SettingsDto`/`SettingsPut` 增字段；`model_resolution` 计算 |
+| 前端 | `settingsModel.js(x)`（新）、`App.jsx`、`api.js`、`styles.css` | 模型分区重构 + 思考配置 + 失效引用提示 |
+| 测试 | `settings/tests.rs`、`subagent_models` 内测、`llm/tests.rs`、`agent/tests.rs`、`subagent/tests.rs`（stub 签名）、`frontend/src/settingsModel.test.mjs`（新） | 见 §5 |
+| 文档 | `docs/CONFIGURATION.md`、`docs/USAGE-agents.md`、`.coder/memory/`（子代理子系统 / 新增模型配置记忆）、`.coder/hard_facts.rs` 若涉及模型默认值 | 同步 |
+| 反例护栏 | `frontend/src/toolsTab.test.mjs` / `uiCopy.test.mjs` / `narrowLayout.test.mjs` | 逐条核对字面量不被打散 |
+
+## 5. 测试计划
+
+后端（`cargo test -p app --bins`）：
+
+1. `resolve_model` 每条链：Chat（会话级覆盖 / 默认 / 失效回落）、Subagent（类型 > 子代理默认 >
+   父会话 > 默认，逐层覆盖与空串跟随）。
+2. `subagent_models` 存储：读写往返、脏数据回落、空串语义。
+3. `ThinkingPlan`：`on`（不发）/ `off`（发 disabled）/ 各等级（发 effort + budget）；
+   `off` + 等级 → 不发送；未知值回落默认（宽容）。
+4. `build_request`：三种思考形态的请求体逐键断言；`Follow` 时**请求体与旧版逐字节一致**
+   （不能因为新增字段改变既有 payload）。
+5. 400 降级：stub 上游，首次 400 断言「第二次请求体里思考参数消失」且**只降级一次**。
+6. `reasoning` 字段：stub SSE 用 `reasoning` 返回 → 产出 `StreamEvent::Reasoning`。
+7. 子代理模型注入（agent 集成）：配了类型专属模型 → 子会话 run 的请求体 `model` 命中该模型。
+8. 前端 `settingsModel.test.mjs`：用途行构造、引用计数、失效引用检测、payload 组装、
+   「跟随上一层」的空值语义。
+
+变异验证（至少一条）：把「子代理类型专属优先」改成「无条件用默认」→ 用例 1/7 应变红。
+
+## 6. 验收命令
+
+```powershell
+pwsh ./check.ps1            # fmt / clippy / Rust 测试 / 前端契约 / 前端 e2e / 前端构建
+pwsh ./build.ps1            # 部署（看门狗替换 + 重启）
+# 线上读数
+curl "http://127.0.0.1:7610/api/settings"     # 含 subagent_models 与 model_resolution
+```
+
+浏览器点验：设置 → 模型，改默认模型 / 子代理默认 / 类型专属，保存后刷新确认落库；
+把某用途指向一个不存在的模型名，确认界面出现失效提示。
+
+## 7. 明确不做（YAGNI）
+
+- 不为「标题生成」「上下文压缩」单独配模型：它们复用默认模型已够，多一层配置多一处要维护的
+  一致性。将来真需要时，`Purpose` 枚举加一个分支即可（本设计已把扩展点留好）。
+- 不做主动能力探测（发请求去探测上游是否支持某参数）：与本仓「健康读数被动观察」的既有口径冲突，
+  且会给上游产生额外调用。
+- 不做按项目/按工作区配模型：模型是账号级资源，与工作区无关。
+- 不做 `reasoning_effort` 的「等级真的生效」保证：实测证据不支持（§2.3）。

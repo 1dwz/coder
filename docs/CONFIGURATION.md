@@ -13,10 +13,59 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | key | 说明 |
 | --- | --- |
 | `llm_models` | JSON 数组，全部模型配置（`ModelCfg`） |
-| `llm_active` | 当前激活的模型名（对应 `llm_models[].name`） |
+| `llm_active` | **默认模型**名（对应 `llm_models[].name`） |
+| `subagent_models` | 子代理模型：`{"default": "<名>", "types": {"<子代理类型>": "<名>"}}`；**空串 = 不覆盖、跟随上一层** |
 | `skills_dir` | 技能目录（默认 `<数据目录>/skills`，即 `%APPDATA%\coder\skills`） |
 
 > 兼容旧版单模型字段：`llm_models` 缺失时会从 `llm_base_url` / `llm_api_key` / `llm_model` 合成；保存时也会反向同步旧字段。
+
+### 1.1.1 模型「用途」——谁在用哪个模型
+
+同一个模型库被**多个用途**共用，每个用途一条**显式解析链**，全部收敛在
+`settings::resolve_model`（唯一实现）：
+
+| 用途 | 解析链（从左到右优先） |
+| --- | --- |
+| 主对话 | 会话级指定（`session_models`）→ **默认模型**（`llm_active`）→ 首个可用模型 |
+| 子代理 | 类型专属（`subagent_models.types[类型]`）→ 子代理默认（`subagent_models.default`）→ **父会话级指定** → 默认模型 → 首个可用模型 |
+
+- **子代理链里的「父会话级指定」是有意加的**：子代理跑在独立子会话里，而子会话在
+  `session_models` 没有条目，所以历史实现下「父会话选了模型 X、子代理却用默认模型」——
+  用户无法解释。纳入链条后默认行为是「子代理与父会话一致」，而前两层让「让探索类子代理
+  用便宜模型」变成显式配置。
+- **解析不报错，失效要可见**：候选模型被删/改名/未启用（`base_url` 为空）时**跳过并继续下一层**，
+  同时把「哪个绑定没生效」记进 `GET /api/settings` 的 `model_purposes[].problems`，
+  设置页会把它列成「失效引用」并提供逐条清除。
+- 标题生成（`title.rs`）跟随**该会话**的默认模型，固定 `max_tokens` 上限。
+
+### 1.1.2 思考开关与思考等级（实测口径）
+
+`ModelCfg` 新增两个字段（都带 `#[serde(default)]`，老库读回即默认值）：
+
+| 字段 | 取值 | 行为 |
+| --- | --- | --- |
+| `thinking` | `"on"`（默认）/ `"off"` | `off` 发 `thinking.type="disabled"`；`on` **不发任何参数** |
+| `thinking_effort` | `""`（默认）/ `low` / `medium` / `high` / `max` | 非空时发 `reasoning_effort` + `thinking.budget_tokens` |
+
+预算映射（`settings::EFFORT_BUDGETS`，一处实现）：low 1024 / medium 4096 / high 8192 / max 16384。
+
+**为什么「开」是不发参数**：2026-10-04 对本机 OpenAI 兼容网关逐参数真打实测——
+
+- `thinking.type=disabled` **生效**（reasoning 帧 74 → 0，reasoning_tokens 300 → 0）；
+- `thinking.type=enabled` / `enable_thinking` / `reasoning_effort` / `chat_template_kwargs` /
+  `thinking_budget` 全部被**静默忽略**（HTTP 200、无错、无效果）；
+- 基线下 `deepseek-v4-pro` / `-flash` / `glm-5.3` 等推理模型**默认就思考**。
+
+因此「跟随上游」才是「开」的正确实现（发 `enabled` 只会让用户以为开关生效了）；
+而「等级」**只能**说「按惯例发送、是否生效取决于上游」——设置页文案已按此写，不得改成承诺。
+
+**参数被拒时的降级**（`llm::post_chat_request`）：带思考参数收到 400/422 时，
+**去掉思考参数再发一次**（只降一次）；第二次仍失败就返回第二次的错误。
+少了它，异构网关对未知字段直接 400 会让用户看到「以前能用、一开思考就全挂」。
+
+**另修一处静默丢数据**：部分网关用 `reasoning` 而不是 `reasoning_content` 返回思考，
+客户端现在并列解析两者（`StreamDelta`），否则那些模型的思考内容永远为空、
+思考块不显示——用户会以为「思考开关没反应」。
 
 `ModelCfg` 字段：
 
@@ -28,13 +77,16 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
   "model": "deepseek-chat",
   "context_window": 65536,
   "max_tokens": 8192,
-  "vision": false
+  "vision": false,
+  "thinking": "on",
+  "thinking_effort": "max"
 }
 ```
 
 - `context_window`：上下文窗口（tokens），`0` = 未设置（不做历史裁剪、不触发自动压缩）
 - `max_tokens`：最大输出 tokens，`0` = 未设置（不传给上游）
 - `vision`：是否支持图片输入
+- `thinking` / `thinking_effort`：思考开关与等级（见 §1.1.2）
 
 ### 1.2 HTTP API 配置示例
 
@@ -56,12 +108,19 @@ curl -X PUT http://127.0.0.1:7610/api/settings \
     ]
   }'
 
-# 仅切换当前激活模型
+# 仅切换默认模型
 curl -X PUT http://127.0.0.1:7610/api/settings \
   -H "Content-Type: application/json" \
   -d '{"llm_active": "deepseek-v3"}'
 
-# 查看当前配置
+# 子代理模型：默认用便宜的，研究类用强的；类型值留空 = 不覆盖
+curl -X PUT http://127.0.0.1:7610/api/settings \
+  -H "Content-Type: application/json" \
+  -d '{"subagent_models": {"default": "deepseek-v3", "types": {"research": "claude-sonnet"}}}'
+
+# 查看当前配置（带 ?cwd= 时会额外列出该工作区的自定义子代理类型）
+# 响应含 model_purposes（各用途的生效模型与来源）/ model_references（谁引用了哪个模型）
+# / thinking（等级与预算表，前端不硬编码）
 curl http://127.0.0.1:7610/api/settings
 ```
 
