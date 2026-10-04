@@ -4010,14 +4010,21 @@ export default function App() {
                   <span className={`settings-foot-status ${draftStatusWarn ? 'warn' : ''}`}>
                     {draftStatus}
                   </span>
-                  {saveNote && <span className="settings-foot-status ok">✓ 已保存</span>}
-                  <span className="spacer" />
-                  <button className="btn" disabled={!draftsDirty || settingsBusy}
-                    onClick={discardDrafts} title="把这一页的编辑恢复到上次保存的状态（不关闭设置页）">放弃改动</button>
-                  <button className="btn primary" disabled={!draftsDirty || settingsBusy}
-                    onClick={saveSettings} title="写入配置并留在本页（保存成功后状态会变成「没有未保存的改动」）">
-                    {settingsBusy ? '保存中…' : '保存'}
-                  </button>
+                  {/* 草稿按钮只在「本分区是草稿型」或「确实有草稿待处理」时出现。
+                      否则一页上会同时站着两个保存按钮（本分区头部的主操作 + 这里这个），
+                      而这里那个在非草稿分区点了什么也不会发生 —— 用户只能问「两个都要点吗」。 */}
+                  {(draftTab || draftsDirty) && (
+                    <>
+                      {saveNote && <span className="settings-foot-status ok">✓ 已保存</span>}
+                      <span className="spacer" />
+                      <button className="btn" disabled={!draftsDirty || settingsBusy}
+                        onClick={discardDrafts} title="把草稿恢复到上次保存的状态（不关闭设置页）">放弃改动</button>
+                      <button className="btn primary" disabled={!draftsDirty || settingsBusy}
+                        onClick={saveSettings} title="写入配置并留在本页（保存成功后状态会变成「没有未保存的改动」）">
+                        {settingsBusy ? '保存中…' : (draftTab ? '保存' : `保存（${dirtyText}）`)}
+                      </button>
+                    </>
+                  )}
                 </>
               )}
             </footer>

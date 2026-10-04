@@ -80,6 +80,30 @@ t('文案不得再提「弹窗底部」（设置页早已是全屏页面）', ()
   assert.doesNotMatch(APP, /弹窗底部/)
 })
 
+t('一页只能有一个「保存」：保存条的草稿按钮必须带守卫', () => {
+  // 「项目工具开关」这类分区的主操作在头部（保存工具开关，写 .coder/tools.json），
+  // 保存条里那个「保存」在那种页上点了什么也不会发生——两个保存按钮并列时，
+  // 用户只能问「两个都要点吗」。因此它必须只在草稿型分区或确有草稿时出现。
+  const f = foot()
+  const guard = f.indexOf('(draftTab || draftsDirty) &&')
+  assert.ok(guard > 0, '草稿按钮必须有「草稿型分区或有草稿」这个守卫')
+  assert.ok(f.indexOf('放弃改动') > guard, '「放弃改动」必须在守卫之内')
+  assert.ok(f.indexOf('onClick={saveSettings}') > guard, '「保存」必须在守卫之内')
+  assert.ok(guard > f.indexOf('{draftStatus}'), '状态行无论如何都要显示（它本身就是「本页无需保存」的说明）')
+  // 站在非草稿分区却带着草稿时，这个按钮必须**自报家门**：一页上可能同时有
+  // 「保存工具开关」（写 .coder/tools.json）与它，而它写的是模型/常规的草稿。
+  assert.match(f, /draftTab \? '保存' : `保存（\$\{dirtyText\}）`/, '非草稿分区上的保存按钮要写明它保存的是哪个分区')
+  // 头部各分区的主操作不得被合并到保存条里（两个位置各管各的事，不能互相取代）
+  const head = APP.slice(APP.indexOf('<header className="settings-head">'), APP.indexOf('</header>'))
+  assert.match(head, /saveToolPolicy/, '工具分区的主操作仍在头部')
+})
+
+t('禁用的按钮必须看得出禁用（否则用户会去点一个不会响应的按钮）', () => {
+  assert.match(CSS, /\.btn:disabled\s*\{[^}]*opacity/, '`.btn:disabled` 必须压暗——.btn.primary 是渐变背景，没这条就与可点的一模一样')
+  assert.match(CSS, /\.btn:hover:not\(:disabled\)/, '悬停高亮要排除禁用态')
+  assert.match(CSS, /\.btn\.danger:hover:not\(:disabled\)/, '危险按钮同理')
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {
