@@ -1,5 +1,22 @@
 # coder 配置文档
 
+> 文档索引与「docs / `.coder/rules/` / `.coder/memory/` 三者分工」见 [`README.md`](./README.md)。
+
+**章节导航**（新增小节请一并登记本表）：
+
+| § | 主题 |
+| --- | --- |
+| 1 | LLM 配置（模型来源、用途绑定 §1.1.1、思考等级 §1.1.2、mock、系统提示词 §1.4、监听地址与局域网鉴权 §1.5） |
+| 2 | 上下文压缩（§2.1–2.3）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、运行模式（§2.9）、项目级工具开关（§2.9.5）、文件快照与撤销（§2.10）、会话与工作区命名（§2.11） |
+| 3 | 无人值守（Autopilot）与 headless CLI |
+| 4 | 子代理（Sub-Agent） |
+| 5 | 规则系统（Rules） |
+| 6 | 工具系统（Tools，含用户提问 §6.3） |
+| 7 | MCP 与工具插件（外部工具） |
+| 8 | 环境变量与数据目录布局 |
+| 9 | 构建说明 |
+| 10 | 常用故障排查 |
+
 Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配置、上下文压缩、无人值守（Autopilot）、子代理（Sub-Agent）、工具系统、MCP 与 HTTP 插件、规则、环境变量与构建说明。
 
 ---
@@ -426,7 +443,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 编辑）的成果一起覆盖掉，那比不撤销更糟。撤销入口只属于会话里「最近一次动过手且已结束」
 的那条任务（见 §2.10）。
 
-### 6.3 工具图片的保留上限（磁盘与请求体都有界）
+### 2.6 工具图片的保留上限（磁盘与请求体都有界）
 
 `read_file`（读图片文件）与外部工具（如浏览器截图类 MCP）会把图片作为多模态输入附到会话里，
 落库在 `messages.images`（base64 JSON 数组）。**一张全屏截图实测 2.82 MB PNG / 3.75 MB base64**
@@ -445,7 +462,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 为什么值得较真：此前这一列完全没有上界，两次截图就把库从 160 KB 撑到 10.4 MB，
 而 `/api/health` 的 `messages.bytes` 有意只统计正文，**这笔增长在当时不可观测**。
 
-### 健康读数
+### 2.7 健康读数
 
 `/api/health` 的相关读数：
 
@@ -458,7 +475,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 | `runs.queued_total` | 全局待执行队列深度（队列堆积的唯一全局信号） |
 | `messages.total` / `.superseded` | 消息行数 / 其中被压缩取代的行数（替换语义，只增不减） |
 | `messages.bytes` | 正文与工具结果的字符数合计，**不含图片** |
-| **`messages.images_bytes`** | 图片 base64 的字符数合计（见 §6.3）。必须与 `bytes` 分开看 |
+| **`messages.images_bytes`** | 图片 base64 的字符数合计（见 §2.6）。必须与 `bytes` 分开看 |
 | **`snapshots.count` / `.bytes`** | 仍可撤销的文件镜像条数与总字节（见 §2.10）。预算淘汰是静默的，不暴露就分不清「没改过文件」与「可撤销的镜像已被清空」 |
 | **`llm.last_call` / `llm.age_secs`** | 最近一次**已结束**的 LLM 调用：`{at_unix_ms, ok, mode, model, attempts, error}`；`null` = 本次进程还没调用过（界面显示 `—`，不得显示成成功或失败）。`mode` 取 `chat`（非流式整次）或 `stream_setup`（**仅**流式建立阶段——正文失败发生在返回通道里，建立成功不等于整轮成功，所以界面写「已连通」）。`attempts` 是**实际发出的请求数**，重试过几次一眼可见。**这条读数不参与 `status` 判定**：它是历史事实，只会被下一次成功盖掉，接进降级判据会让页面在上游早已恢复之后仍长期报红。护栏：`health::tests::最近一次LLM调用进读数但不影响status`。为什么不做主动探测：实测上游 chat 连续报错时 `GET /v1/models` 仍返回 200，探测等于把红说成绿 |
 | `db.main_bytes` / `.wal_bytes` / `.wal_dominant` | 物理占用；回收会让它回落，所以容量趋势要看上面两个逻辑读数 |
@@ -1084,8 +1101,16 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 | `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id |
 | `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止 |
 | `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
+| `update_plan` | 维护当前任务的结构化计划（复杂任务建两步以上计划，逐步更新状态） |
+| `finish_task` | 结束当前任务并给出交付说明；只有调用它才会收尾 |
+| `use_skill` | 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段 |
+| `spawn_subagent` | 派发子代理（并发 5、单任务重试 3 次、限深 1，见 §4） |
+| `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 
-内置 `use_skill` 工具（读取技能文档）与 `spawn_subagent` 工具（子代理派发）同样随主进程提供。
+以上 16 个即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
+`spawn_subagent` / `mcp_reconnect` / `update_plan` / `finish_task` 是**条件性内置工具**，
+由 `tool_catalog::append_conditional_defs` 与其余工具走同一条装配流水线；
+其中 `update_plan` / `finish_task` 不受项目开关约束、恒下发。
 
 ### 6.2 查询 API
 
@@ -1188,8 +1213,10 @@ MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<工作
 }
 ```
 
-插件需实现三端点 REST 契约（`GET /manifest` + `POST /tools/<tool>/invoke`），
-coder 每次请求主动经请求头发送 `X-Coder-Session-Id` / `X-Coder-Cwd` / `X-Coder-Var-<key>`。
+插件需实现三端点 REST 契约（`GET /manifest` + `POST /tools/<tool>/invoke`，`GET /health` 可选且
+coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，并追加保留字段 `_coder`
+（`{session_id, cwd, vars}`）；向后兼容仍发送请求头 `X-Coder-Session-Id` / `X-Coder-Cwd`，
+**旧的 `X-Coder-Var-<key>` 变量头已移除**，新插件一律从 `_coder.vars` 读变量。
 **完整契约见 [`docs/PLUGIN-API.md`](./PLUGIN-API.md)**。动态工具快照、MCP/插件生命周期与缓存边界见 [`docs/DESIGN-dynamic-mcp-plugin-lifecycle.md`](./DESIGN-dynamic-mcp-plugin-lifecycle.md)。
 
 ### 7.3 管理 API

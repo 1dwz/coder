@@ -1,9 +1,25 @@
 # 任务持久化设计：彻底前后端分离（F5 刷新不再杀任务）
 
 > 状态：**已实现**（`runs` 表 + `run_events` 事件日志 + `RunManager`/`RunSink`；见
-> `runs/mod.rs`、`db/mod.rs`、`routes/mod.rs`，以及 AGENTS.md「任务模型」节）。
+> `runs/mod.rs`、`db/mod.rs`、`routes/mod.rs`）。
 > 本文保留为设计记录，描述任务生命周期从「前端连接」迁移到「后端 Run 实体 + DB 事件日志」的方案。
 > 前端只负责提交与订阅渲染；刷新 / 切换会话 / 断网均不影响后台任务。
+>
+> **时效定位**：§1–§3 的根因与架构不变式、§8 的边界与取舍**仍然有效**，是这套设计的依据存放处。
+> §4–§7 与 §9 是**当时的改造草案**，落地后签名与命名已漂，别按字面去找符号：
+>
+> | 文中写法 | 现行实现 |
+> |---|---|
+> | `run_chat_inner(state, session_id, content, &sink, true)` | 入口统一为 `run_dispatch(state, run_id, allow_subagents, model_override)`，内部调 `run_exec` |
+> | `sink.is_cancelled()` | `sink.cancelled()`（同步判据）+ `sink.cancelled_changed()`（可打断的等待，用于与工具执行、摘要、LLM 建立竞速） |
+> | `sink.emit(ev).await` **恒成功** | `sink.emit(&ev) -> bool`：返回 false 表示**落库失败（DB 故障）**，调用方以 error 收尾；与「客户端断开」无关，后者只断订阅 |
+> | `backfill_tool_results`（断开补插） | 拆成写入侧 `db::backfill_dangling_tool_results`（`run_exec` 入口先补历史缺口）与读取侧 `heal_orphan_tool_calls`（只修内存序列，不写库） |
+> | 两个 runner 工厂「整体删除」 | 并未删除：`make_autopilot_runner` / `make_subagent_runner` 仍在，负责包装与限深 |
+> | `startChat(sid, content)` / `subscribeRun(runId, onEvent)` | 均已扩参（模式 `mode`、图片、`since` 等），`subscribeRun` 的 `since` **必须从 0 重放** |
+>
+> 现行表结构、事件回收与恢复链路的权威读数在 `.coder/memory/database-schema.md` 与
+> `.coder/memory/agent-run-lifecycle.md`；`runs` 表另有后续新增列（`mode` / `images` /
+> `user_message_id`），本文 §3 的建表语句只到设计当时。
 
 ---
 
@@ -66,8 +82,12 @@ CREATE INDEX idx_run_events_run ON run_events(run_id, id);
 ```
 
 - **事件即真相**：delta / tool_start / tool_result / subagent_* / usage / error / done 全部先写库拿 seq，再广播 (seq, payload)。
-- **不预先合并 delta**：单次 LLM 调用约 200 条事件 × 100B ≈ 20KB，SQLite 本地写入毫秒级，重放更精确，保持简单。
-- 旧库自动迁移：`CREATE TABLE IF NOT EXISTS` 幂等；启动时把遗留 `pending/running` 置 `interrupted`（进程重启场景，见 §7）。
+- **不预先合并 delta**：重放更精确、实现更简单（SQLite 本地写入毫秒级）。但活跃 run 的
+  逐 token 帧必须有上界（否则单次长输出实测可积累两万余行 / 2.5MB，违反 7x24 的「磁盘有界」），
+  现行回收见 §8「事件量」行与 `.coder/memory/database-schema.md`。
+- 旧库自动迁移：`CREATE TABLE IF NOT EXISTS` 幂等。进程重启遗留的 `pending/running` **不置
+  `interrupted`**，而是由 `main.rs::recover_runs` 重新 `spawn_run` 继续执行（设计时拟置
+  `interrupted`，实施后改为自动续跑；`interrupted` 现在只用于子代理遗留任务的回收与前端呈现）。
 
 ## 4. 任务管理器（新模块 runs/mod.rs + state.rs）
 
@@ -86,14 +106,19 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
 |---|---|
 | `create(session_id, content) -> Run` | 同 session 有活跃 run → 409；插入 DB pending；注册 RunEntry；返回 run |
 | `sink(run_id) -> RunSink` | agent 拿事件出口（Sender Clone） |
-| `sink.emit(ev)` | **恒成功**：append_run_event(DB)→seq → 更新 runs.phase → `bcast.send((seq, json))`。不再有"客户端断开"语义 |
+| `sink.emit(ev)` | append_run_event(DB)→seq → 更新 runs.phase → 广播 `(seq, json)`。**不再有"客户端断开"语义**，但**不是恒成功**：返回 `false` 代表落库失败（DB 故障），调用方以 error 收尾（现行签名 `emit(&self, ev: &ChatEvent) -> bool`，非 async） |
 | `subscribe(run_id) -> Option<Receiver>` | SSE 实时订阅；无活跃 run 返回 None |
 | `cancel(run_id)` | `cancel.send(true)`；pending 态直接置 cancelled |
 | `finish(run_id, status, error?)` | 更新终态 + finished_at；**发出 Done/Error 事件**；drop RunEntry（订阅端 recv 得 Closed，SSE 收尾） |
 
-取消语义：**协作式**。agent 每轮 LLM 调用前 / 每个工具执行前检查 `sink.is_cancelled()`；
-正在执行的工具让它跑完（run_command 本身有进程级生命周期），下一轮边界停止。
-杀死 OS 进程的强取消不做（复杂且危险），与 autopilot 现有 `is_cancelled` 风格一致。
+取消语义：**协作式，且能打断正在执行的工具**。agent 每轮 LLM 调用前 / 每个工具执行前检查
+`sink.cancelled()`；工具执行本身与取消信号**竞速**（`tokio::select!` 对
+`sink.cancelled_changed()`），取消即 drop 工具 future——`run_command` 设了
+`kill_on_drop(true)`，子进程随之被杀，无泄漏。上下文压缩摘要与 LLM 建立阶段同样可被打断。
+
+> 设计时写的是「正在执行的工具让它跑完，下一轮边界停止」。**实施后推翻**：那会让
+> `wait_task`（上限 24h）/ `run_command`（上限 5min）把停止按钮顶到几分钟以后，即用户报的
+> 「点了停止没反应」。现行行为以本节为准；杀整个进程树的强取消仍不做。
 
 ## 5. agent/mod.rs 改造（事件通道解耦）
 
@@ -107,12 +132,18 @@ pub struct RunSink { run_id, mgr: Arc<RunManager> }   // agent 持有的事件�
   //   None    → sink.emit(Error{msg}) + finish(error)   （cancel 场景 finish(cancelled)）
   ```
 - 所有 `emit(&tx, ...)` / `tx.send(...)` → `sink.emit(ev).await`；**删除全部"客户端断开 → return None / backfill 补插"分支**（事件已入日志，任务不再因连接消失而中断）。
-- `stream_round` / `try_recover` / `force_compact` / `backfill_tool_results` 的 `tx` 参数换成 `&RunSink`。
+- `stream_round` / `try_recover` 与压缩降级路径的参数均改为 `&RunSink`（实际拆到
+  `agent/compaction.rs`：`compact_with_llm` / `apply_compaction` / `degrade_trim` /
+  `apply_hard_trim` / `try_recover`）。
 - **messages 表仍作最终归档**：工具结果 / 最终回答照常 insert_message（刷新历史会话用）；`heal_orphan_tool_calls` 只读自愈保留（兼容旧脏数据）。
-- `backfill_tool_results` 的"断开补插"分支删除——事件日志已覆盖，无需补救。
+- “断开补插”分支删除（事件日志已覆盖），但**进程被杀留下的缺口仍要补**：现行实现是写入侧
+  `db::backfill_dangling_tool_results`（`run_exec` 入口先扫历史）+ 读取侧
+  `heal_orphan_tool_calls`（只修内存序列、不写库，幂等）。
 
-影响面（autopilot / subagent runner）：main.rs 的 `make_autopilot_runner` / `make_subagent_runner`
-里"开 mpsc + spawn drain"的包装**整体删除**，直接 `agent::run_chat(state, session_id, input)`——更简单。
+影响面（autopilot / subagent runner）：设计里打算把 main.rs 的 `make_autopilot_runner` /
+`make_subagent_runner` 里“开 mpsc + spawn drain”的包装**整体删除**、直接调 `agent::run_chat`。
+**实施后两个工厂仍保留**（一个负责无人值守提交与终态回写，一个包装 `agent::run_subagent`
+并保证限深 1），被删的只是其中的 mpsc drain 样板。
 
 ## 6. API 契约（routes/mod.rs）
 
@@ -185,8 +216,8 @@ export function subscribeRun(runId, onEvent) {
 | 切换期间任务已完成 | 重放 or messages API 都能看到完整归档 | DB 双来源一致 |
 | **后端进程重启** | **自动恢复**：启动时把 pending/running 任务重新调度执行；上下文由 DB 消息重建（user 消息幂等插入、工具缺口由 heal_orphan_tool_calls 自愈），从最后一个完整边界继续；正在执行中的工具结果丢失时 LLM 收到占位说明自行决策 | 已实现（recover_runs） |
 | 同会话并发 | 同 session 同时只允许一个活跃 run（create 409/409 Conflict），多会话天然并行 | 与现有前端 busy 语义对齐 |
-| 取消 | 协作式：当前工具跑完，下一轮循环边界停止；终态发 cancelled 事件 | 不做进程强杀 |
-| 事件量 | 单 run 数百~数千条，本地 SQLite 无压力；不清理（可后续加保留策略） | — |
+| 取消 | 协作式：正在执行的工具与取消信号竞速（取消即 drop future，子进程随之被杀）；终态发 cancelled 事件 | 不做杀进程树级强取消 |
+| 事件量 | **已有三层回收**（旧写法「不清理，可后续加保留策略」已作废，别据此重复造轮子）：① 活跃 run 每次追加后裁到窗口（`ACTIVE_RUN_STREAM_CAP` = 2000 帧，每 64 条裁一次）；② `finish_run` 终态只留一条 `outcome` 摘要（与写终态同事务）；③ 周期维护按窗口清旧终态 run 的事件 + `VACUUM`/WAL 截断。数值与理由见 `.coder/memory/database-schema.md` | — |
 
 ## 9.5 实施后更新（2026-09-10 验证结论）
 
@@ -194,9 +225,10 @@ export function subscribeRun(runId, onEvent) {
   工具执行中杀进程→重启→自动恢复→完成（run 终态 done）；cancel→工具跑完→cancelled 终态。
 - 修复一：RunSink.emit 除广播外**回写 DB payload（注入 seq）**，保证重放段也有 event id，Last-Event-ID 断点续传可用。
 - 协同取舍：工具执行中杀进程，该工具结果丢失（进程内状态无法跨进程恢复）→ LLM 收到占位说明后自行决定重试/继续，属预期行为。
-- 备注：async-openai byot 不识别 SSE `[DONE]` 行（会解析失败），mock/网关应以关闭连接结束流（真实网关已验证可行）。
+- 备注（已过时）：当时用过 async-openai 的 byot 流解析，它不识别 SSE `[DONE]` 行。
+  本仓现为**自写 SSE 解析**（`llm/mod.rs`），不再依赖该 crate；mock 与网关均以关闭连接结束流。
 
-## 9. 实施步骤（估时）
+## 9. 实施步骤（估时）〔历史记录：已按此顺序完成；不要据其中的估时与文件清单排期〕
 
 1. `db/mod.rs`：runs/run_events schema + 方法 + 单元测试（~1h）
 2. 新 `runs/mod.rs`：RunManager / RunSink / 广播与取消（~1h）

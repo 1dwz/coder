@@ -1,0 +1,50 @@
+# 文档索引
+
+本目录是**面向人**的文档。另两处文档资产分工不同，别混用：
+
+| 位置 | 定位 | 写法要求 |
+| --- | --- | --- |
+| `docs/`（本目录） | 解释「为什么这样设计」「怎么配」，给人读 | 设计决策 + 契约，可较长 |
+| `AGENTS.md` + `.coder/rules/` | 工作区**硬约束**，每轮无条件生效 | 祈使句，可判定「做到没有」 |
+| `.coder/memory/` | 跨会话的**事实缓存**（端口、路径、常量、踩过的坑） | 「适用条件 + 结论」；只注入文件名，正文按需读 |
+
+同一事实只保留一个权威位置。`docs/` 与 `.coder/memory/` 重叠时：
+**会随改动漂移的具体值**（端点键名、常量数值、测试用例数、界面入口）以记忆/代码为准，
+`docs/` 只留设计意图并指过去；反之，面向用户的完整能力说明以 `docs/CONFIGURATION.md` 为准。
+
+## 阅读顺序
+
+- 想知道**能配什么、怎么配** → [`CONFIGURATION.md`](./CONFIGURATION.md)（唯一入口，按 § 分主题）
+- 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
+- 想给 agent **加一种子代理类型** → [`USAGE-agents.md`](./USAGE-agents.md)
+- 想看某块**为什么这么设计 / 当时否掉了什么** → `DESIGN-*.md`（见下表，注意各自的时效定位）
+
+## DESIGN-\* 各篇的定位（现状描述 vs 历史记录）
+
+| 文件 | 讲什么 | 时效 | 权威让给 |
+| --- | --- | --- | --- |
+| `DESIGN-task-persistence.md` | 任务与 SSE 连接解耦、F5 不杀任务、事件日志持久化 | 设计已实现；§9「实施步骤」与 §9.5 回顾段是**历史记录** | 表结构与回收策略见 `.coder/memory/database-schema.md`、`agent-run-lifecycle.md` |
+| `DESIGN-frontend-foreground.md` | 页面可见性判定、事件流自愈、后台完成提醒 | 主体仍有效 | 可变契约（端点键名、用例数）见 `.coder/memory/前端前台后台同步.md` |
+| `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置 + 设置页重构的决策过程 | **需求与决策有效**；文内的界面快照与逐项行号已过期 | 思考等级与用途解析链见 `CONFIGURATION.md` §1.1.1 / §1.1.2 与 `.coder/memory/模型配置与用途绑定.md` |
+| `DESIGN-dynamic-mcp-plugin-lifecycle.md` | 工具 schema 缓存与 MCP/插件运行期启停 | 缓存与生命周期语义有效；「整轮冻结」那条**已被推翻**，文内已就地标注现行做法 | 热重载与生效方式见 `.coder/rules/系统指令构建.md`、`mcp配置字段.md` |
+| `DESIGN-system-instruction.md` | system 提示词的三分层（可替换身份 / 行为内核 / 客观事实）与段序 | 有效 | 完整段序、新增指令流程与测试护栏见 `.coder/rules/系统指令构建.md` |
+
+`research/pi-reference.md` 是**外部项目调研存档**（第三方实现的参考笔记），不是本仓现状说明：
+本仓若与之不同，以本仓代码为准。
+
+## 命名约定
+
+- `CONFIGURATION.md` / `PLUGIN-API.md` / `USAGE-agents.md`：面向使用者的说明书，前缀表达读者意图。
+- `DESIGN-<主题>.md`：设计记录。**新写的设计文档必须带 `DESIGN-` 前缀**，并在上表登记一行，
+  同时写明它是「现状描述」还是「历史记录」——两者混在一起会让后来者把过期快照当事实。
+- `research/`：外部调研存档，不参与现状判定。
+
+## 改代码时的文档同步义务
+
+以下位置由**测试**钉住，改了对应行为而没改文档，门禁会红：
+
+- `frontend/src/uiCopy.test.mjs`：`CONFIGURATION.md` §1.5 必须写明「工作目录不是沙箱」与「唯一的安全措施是访问口令」。
+- `frontend/src/runChanges.test.mjs`：`snapshots.rs` 里每种 `kind` 都必须在 `CONFIGURATION.md` 出现。
+
+其余无门禁的事实（端口、端点、常量、界面入口）靠自觉：改动后在本目录与 `.coder/rules/`、
+`.coder/memory/` 内**检索旧值字面量**并同步，见 `.coder/rules/规则与记忆时效性.md`。
