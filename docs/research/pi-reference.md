@@ -1,5 +1,12 @@
 # pi（earendil-works/pi）参考设计调研 — Rust 实现参考知识包
 
+> **本文件是调研存档，不是本仓现状说明。**它记录的是第三方项目 pi（TypeScript monorepo）在
+> main 分支上的做法，抓取自调研当时；本仓只**选择性吸收**了其中一部分（系统提示词分层、
+> compaction 触发与替换语义、思考等级的单维度收敛等），其余明确未采纳（身份/模式声明、
+> 笼统的「不推理归属」等，取舍理由见 `.coder/rules/系统指令构建.md`）。
+> 判据：**本仓代码与本文件的描述不一致时，一律以本仓代码为准**，不要据本文推断某个端点或
+> 常量的现行取值。日常查证请去 `docs/CONFIGURATION.md` 与 `.coder/memory/`。
+
 > 调研对象：https://github.com/earendil-works/pi （TypeScript monorepo，MIT，~102k stars）
 > 相关包：`packages/coding-agent`（CLI/会话/压缩/模式）、`packages/agent`（agent 循环）、`packages/ai`（统一 LLM API）
 > 用途：为 Rust + axum + SQLite 的 Windows AI 编程服务器四个模块提供设计参考。

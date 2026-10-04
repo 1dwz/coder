@@ -8,6 +8,13 @@
 > 任务持久化本身见 `docs/DESIGN-task-persistence.md`——本文件只处理**浏览器侧**的
 > 「视图与后端不一致」。
 >
+> **时效定位**：本文的机制（可见性判据 / 隐藏时不做事 / 重对齐 / seq 比对发现静默失效 /
+> 横幅状态机 / 会话切换视图卫生）**仍与代码一致**。但它是设计记录，不保证随每次改动同步：
+> 文内的**计数与尺寸**（用例个数、调用点个数、历史体积读数）与**端点载荷字段名**属易漂移项，
+> 权威口径在 `.coder/memory/前端前台后台同步.md` 与代码，两边不一致时以那两处为准。
+> 另：主会话任务在进程重启后由 `recover_runs` **自动续跑**，不会被置成 `interrupted`；
+> 该状态现在只用于子代理遗留任务的回收与前端呈现（§4.4 的分类表仍成立，只是主会话很少进入该分支）。
+>
 > ⚠️ 判据是**页面是否隐藏**，不是**窗口是否聚焦**——详见 §2 的前置纠正。
 
 ---
@@ -62,7 +69,7 @@ watchActivation(cb)  // 未激活 → 激活（含「可见但失焦 → 得焦�
 - 三个事件来源（`focus` / `visibilitychange` / `pageshow`）都会重复触发，因此每个 watcher
   内部都用状态机**只在跳变时回调一次**，且初始状态不空触发。
 - 纯逻辑（`isPageHidden` / `isForeground` / `shouldTreatAsForegroundChange`）与副作用
-  （事件绑定）分离，由 `frontend/src/visibility.test.mjs` 用桩对象覆盖 27 个用例
+  （事件绑定）分离，由 `frontend/src/visibility.test.mjs` 用桩对象覆盖一组用例
   （含「可见但未聚焦不得判为隐藏」「失焦→得焦驱动 watchActivation 而非 watchVisibility」等回归护栏）。
 
 ### 2.2 隐藏时不做无用功，重新可见/激活时一次补齐
@@ -172,7 +179,7 @@ status ∈ {pending, running}?
   ⚠️ 未申请过时 Chrome 报的是 **`"default"`**，不是 `"prompt"`——把文案落到 `default` 分支上，
   就会在**支持**通知的浏览器里显示「这台设备的浏览器不支持桌面通知」（实测踩过）。
   发送前还要 `canNotify()` 再确认一次权限，因为用户可能事后在浏览器里收回它。
-- 终态状态由 `handleRunEvent` 捕获到 `terminalStatusRef`（`handleRunEnd` 有 5 个调用点，
+- 终态状态由 `handleRunEvent` 捕获到 `terminalStatusRef`（`handleRunEnd` 的调用点会随改动增减，
   逐处传参必漏）；后端把「中断」也发成 `type=error`，真状态在 `ev.status`，
   所以通知文案取 `ev.status || ev.type`，四种终态各有说法。
 
@@ -276,7 +283,7 @@ status ∈ {pending, running}?
 | 前台网络抖动断线 | 不变：EventSource 自动重连 + Last-Event-ID | 免费获得 |
 | 前端探测请求失败 | 静默忽略，下一轮心跳/下次可见或激活时再试 | 不打扰用户 |
 
-**取舍**：对齐**不无条件重载整段会话历史**（实测一次重载约 744 KB / 218 条）。
+**取舍**：对齐**不无条件重载整段会话历史**（当时实测的重载体积只作量级直觉，不是现行读数）。
 先打 `/api/runs/:id/status`（外加 4 个列表请求，约 120ms），**由后端状态决定**是否
 重建流 / 收尾 / 重载消息。因此每次「激活」的常态开销很小，只有本地确实落后时才做重活。
 
@@ -286,12 +293,12 @@ status ∈ {pending, running}?
 
 ## 6. 验证
 
-- `node frontend/src/visibility.test.mjs`（或 `npm test`）：27 个用例。关键回归护栏：
+- `node frontend/src/visibility.test.mjs`（或 `npm test`）。关键回归护栏：
   `isPageHidden：可见但未聚焦 => false`（不得把焦点当轮询判据）、
   `watchVisibility：可见但失焦→获得焦点不得触发`（同步未中断，不该补）、
   `watchActivation：可见但失焦 → 取得焦点即触发`（口径 A 必须补对齐）。
   其余覆盖去重、初始不空触发、仅跳变才回调、bfcache、取消监听、`hasFocus` 抛错。
-- `frontend/src/connectivity.test.mjs`：18 个用例，其中 6 例钉住 §2.5 的 seq 判据，
+- `frontend/src/connectivity.test.mjs`，其中多例钉住 §2.5 的 seq 判据，
   最关键的是「流看似健康但后端 seq 已超前 → 陈旧」（这正是「像卡住」的形状）
   与「存量库全局自增 id 不得误判」（防请求风暴）。
 - `cargo test -p app --bins`：`routes::tests::运行状态端点返回权威游标与终态标志`

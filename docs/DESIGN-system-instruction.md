@@ -1,5 +1,10 @@
 # 设计：system-instruction.xml
 
+> 时效定位：本文只解释**分层与段序为何这样定**，以及预算为何取 0。
+> 完整段序、新增/修改指令的步骤、测试护栏清单与「验证送达」的方法，权威在
+> `.coder/rules/系统指令构建.md`；行为指令本身在 `core_directives.rs`，客观事实在
+> `hard_facts.rs`。两边不一致时以代码与该规则为准（本文不重复其内容，只引用）。
+
 ## 目标
 
 系统提示词固定部分保持三分层：内置 XML 只承载一个 `<role>`（身份/人格/方法论，**可被外部文件整段替换**），
@@ -45,20 +50,33 @@ XML 顶层元素只认 `<role>`；历史上支持过的 `<section id="…">` 已
 
 ## 动态上下文
 
-首轮 user context 继续保留并由 `agent/mod.rs::build_system_prompt` 组装，包括：
+首轮 user context 继续保留并由 `agent/mod.rs::build_system_prompt` 组装，**按登记顺序**包括：
 
 - 可用 skills
-- 项目规则和 `AGENTS.md`
-- 子代理清单
-- 工作区 memory 索引
-- MCP 连接状态
+- 子代理协作（仅在 `spawn_subagent` 真的会下发时注入）+ 可用子代理类型清单
+- 项目规则（`AGENTS.md` + `.coder/rules/`）
+- 工作区记忆索引（只列文件名 + 修改时间，**不注入正文**）
+- 工作区根目录一层清单
+- MCP 连接状态（**仅在有未连接 server 时**）
 - 插件指令片段
+- 运行模式（**仅只读时**）、工作区目录不存在提示（**仅目录确实不在时**）、
+  项目工具白名单（**仅有裁剪时**）
 
 MCP、memory、plugin 功能和工具 schema 不删除。工具仍通过请求的 `tools` 字段传递，不重复写入 system。
 
+完整段序、各段优先级与新增指令的流程见 `.coder/rules/系统指令构建.md`（权威）；本节只保留
+「为什么分三层」的设计意图。
+
 ## 上下文预算
 
-`CONTEXT_BUDGET_CHARS` 设为 `0`，表示不限制动态 context 的字符总量；`build_context` 按登记顺序保留所有非空段，不再按 Low/Normal/High 丢弃，也不生成预算省略提示。
+`CONTEXT_BUDGET_CHARS` 设为 `0`，表示**默认不限制**动态 context 的字符总量；`build_context`
+按登记顺序保留所有非空段。
+
+必须区分两件事：常量取 0 只意味着「当前不触发裁剪」，**丢弃机制本身仍然存在**——
+`Priority`（High / Normal / Low）与「超预算时按优先级整段丢弃、并在末尾追加『N 个较小的段
+已被省略』提示」都是现役代码（`system_prompt.rs::build_context`），常量改成正值即生效，
+并有同文件的用例覆盖该行为。因此不得把它叙述成「已不再按 Low/Normal/High 丢弃」——
+那是把「当前取值」当成了「能力已删除」。
 
 会话整体 context window 的压缩、摘要和硬裁剪仍由 `context/mod.rs` / `agent/mod.rs` 负责，它们不是首轮动态 prompt 的 section budget。
 
@@ -78,5 +96,5 @@ MCP、memory、plugin 功能和工具 schema 不删除。工具仍通过请求�
 - role 和运行环境仍存在；
 - 内置 section 不再进入 system；
 - 外部身份覆盖和追加位置不变；
-- 动态 context 不裁剪；
+- 动态 context 默认不裁剪（预算取 0；预算为正时按优先级整段丢弃的行为仍有用例）；
 - skills、rules、memory、MCP、plugin、agents 链路仍可使用。

@@ -117,7 +117,8 @@ curl -X POST http://127.0.0.1:1234/tools/list_repos/invoke \
 
 ### 2.3 `GET <url>/health`（可选）
 
-coder **不调用**此端点；仅供插件自检 / 运维探活使用。
+coder **不调用**此端点；仅供插件自检 / 运维探活使用。coder 侧的插件健康读数在
+`GET /api/health` 的 `plugins` 指标（总数 / connected / idle / failed，并点名失败条目）。
 
 ---
 
@@ -168,6 +169,7 @@ coder **不调用**此端点；仅供插件自检 / 运维探活使用。
 | `/api/plugins/servers/:name/stop` | POST | 断开（工具从 agent 循环移除，直到重连/重启） |
 | `/api/plugins/servers/:name/enabled` | POST | 启用/禁用（body `{"enabled": true|false}`；**写回配置文件**） |
 | `/api/tools` | GET | 含 `plugin_tools` 字段（已连接插件的工具清单） |
+| `/api/plugins/reload` | POST | 立即重读 `plugins.json` 并按差量对账（否则由约 5 秒一轮的指纹任务自动发现，无需重启） |
 
 状态取值：`connected`（已连接）/ `connecting`（连接中）/ `failed`（失败，带 `error`）/ `idle`（未连接）。
 
@@ -231,13 +233,20 @@ ThreadingHTTPServer(("127.0.0.1", 1234), H).serve_forever()
 { "plugins": [ { "name": "demo", "url": "http://127.0.0.1:1234" } ] }
 ```
 
-重启 coder（或设置页「插件 → 重连」）后，工具 `ex__demo__echo` 即可被 agent 调用。
+**不需要重启 coder**：`plugins.json` 由指纹周期任务热重载（约 5 秒一轮）；要立即生效用
+`POST /api/plugins/reload`，或设置页「插件 → ＋ 添加插件 / 重连」。之后工具
+`ex__demo__echo` 即可被 agent 调用。
 
 ---
 
 ## 8. 动态工具集合与缓存边界
 
-插件新增、删除、停用、重连或 manifest 中的工具描述/参数 schema 变化后，下一次 agent run 会使用新的 tools 快照；已经开始的 run 继续使用开始时的旧快照，以保证同一 run 内的工具定义稳定。工具集合没有变化时，coder 会复用最终工具 schema，避免重复构造。
+插件新增、删除、停用、重连或 manifest 中的工具描述/参数 schema 变化后，agent 会重建下发集合。
+**生效粒度是「工具轮」而不是「整个 run」**：能力边界（本工作区 `.coder/tools.json` 的指纹、
+工作区目录是否存在）在每个工具轮开头比对一次，没变就复用旧 `Arc` 快照，变了就本轮重建。
+旧版写的「已开始的 run 继续用开始时的旧快照，以保证 run 内工具定义稳定」**已被推翻**，理由见
+[`DESIGN-dynamic-mcp-plugin-lifecycle.md`](./DESIGN-dynamic-mcp-plugin-lifecycle.md) 的「并发边界」
+一节——工具开关是行为护栏，整轮冻结等于让「把它关掉」这个动作在本任务内完全无效。
 
 这不会把上游 LLM 的 KV/prefix cache 变成强制命中。工具 schema 仍属于请求的 `tools` 字段，工具集合变化可能使上游从变化位置重新建立前缀；system 和更早的公共前缀仍可能命中。偶尔动态增删工具通常只造成变更请求附近的命中损失。
 
