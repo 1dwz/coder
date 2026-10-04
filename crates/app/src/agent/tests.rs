@@ -2047,6 +2047,56 @@ async fn 子代理按配置用上专属模型() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 思考配置必须真的进到**请求体**里 —— 这是「设置里配了」与「上游收到什么」之间唯一的连接点。
+///
+/// 单元测试逐个格式断言 `apply_thinking` 的写入结果，但那条路径的数据来源
+/// （`settings::ModelCfg` → `thinking::Plan::from_model` → `LlmConfig`）只有**真跑一轮**才能覆盖：
+/// 字段名写错、忘了透传、或归一环节把值吃掉，纯单元测试都看不出来。
+#[tokio::test]
+async fn 思考等级真的进了请求体且不发预算() {
+    let (state, dir) = test_state("thinking-e2e");
+    let stub = stub_llm(vec![sse_finish_task(None, "干完了")]).await;
+    // 模型名里带 `deepseek` ⇒ `thinking_format = auto` 探测出 deepseek 格式
+    // （本项目网关地址不含上游线索，探测必须看得见模型 id）。
+    crate::settings::save_models(
+        &state.db,
+        &[crate::settings::ModelCfg {
+            name: "stub".into(),
+            base_url: format!("http://{}/v1", stub.addr),
+            api_key: "root".into(),
+            model: "deepseek-stub".into(),
+            thinking_level: "max".into(),
+            thinking_map: "low,high".into(),
+            ..crate::settings::ModelCfg::default()
+        }],
+        "stub",
+    )
+    .unwrap();
+
+    let (_sid, run_id) = session_with_run_mode(&state, &dir, "干点活", None);
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    let reqs = stub.requests();
+    assert!(!reqs.is_empty(), "应当真的发起了请求");
+    let req = &reqs[0];
+    // ① 等级按模型能力收敛：请求 max、模型只声明到 high → 发 high
+    assert_eq!(req["thinking"]["type"], "enabled", "{req}");
+    assert_eq!(
+        req["reasoning_effort"], "high",
+        "max 未被该模型声明支持，必须收敛到 high: {req}"
+    );
+    // ② 一个预算字段都不发（`budget_tokens` 那套是旧玩法）
+    let text = req.to_string();
+    for key in ["budget_tokens", "thinking_budget", "thinking_token_budget"] {
+        assert!(!text.contains(key), "不得发送预算字段 {key}: {req}");
+    }
+    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 起一个子代理 run（带模型覆盖），并等它跑完。
 ///
 /// 与 `spawn_run(state, id, false)` 等价，但把覆盖直接透传给 `run_subagent`——
