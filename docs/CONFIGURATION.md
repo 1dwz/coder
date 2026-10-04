@@ -17,6 +17,15 @@
 | 9 | 构建说明 |
 | 10 | 常用故障排查 |
 
+**界面入口的统一口径**（本文各处只写分区名，不再重复描述形态）：设置页是**全屏页面**
+（不是弹窗，`position: fixed; inset: 0`），共八个分区，键 → 显示名依次为
+`model` 模型、`general` 常规、`mcp` MCP 服务器、`plugin` 工具插件、`tools` 项目工具开关、
+`catalog` 工具与能力、`tasks` 任务监控、`storage` 存储。权威清单在
+`frontend/src/settingsModel.js::SETTINGS_GROUPS`，布局契约与验收方法见
+`.coder/memory/设置页布局.md`。注意两处高频误写：局域网/技能目录在**「常规」**（不叫「通用」），
+任务面板的显示名是**「任务监控」**。历史上曾有「无人值守」分区与侧栏「🧰 工具」弹窗，
+两者都已删除，别再按旧名去找入口。
+
 Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配置、上下文压缩、无人值守（Autopilot）、子代理（Sub-Agent）、工具系统、MCP 与 HTTP 插件、规则、环境变量与构建说明。
 
 ---
@@ -165,6 +174,11 @@ curl http://127.0.0.1:7610/api/settings
 ```
 
 兼容任意 OpenAI 格式的中转/代理：`base_url` 填到 `/v1` 为止（服务自动拼接 `/chat/completions`），支持流式（SSE）与非流式，流式请求自动附带 `stream_options.include_usage` 以获取 token 用量。
+
+> **`PUT /api/settings` 是部分更新**：`SettingsPut` 的每个字段都是 `Option`，**没写的字段不动**。
+> 因此不必先 `GET` 再整份回写（那种写法容易把 `api_key` 覆盖成空）。唯一例外是
+> `subagent_models`——它是「整份覆盖」语义：省略 = 不动这一项，要清空得显式传空对象。
+> 模型字段名集合以 `crates/app/src/settings/mod.rs::ModelCfg` 为准。
 
 ### 1.3 mock 模式
 
@@ -317,6 +331,12 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 ### 2.2 触发条件与流程
 
 **触发**：每轮 LLM 调用前检查 `context_tokens > context_window - reserve_tokens`（即 `needs_compaction`）。仅当模型 `context_window > 0` 且 `enabled=true` 时可能触发；`context_window=0` 表示不限窗口，永不触发。
+
+> **预留大于窗口时的兜底**（反直觉，容易配错）：`reserve_tokens > context_window × 15%` 时
+> （典型误配：8K 窗口的模型配默认的 16384 预留），按 `window - reserve` 算出的预算会被压到
+> 0 甚至负值，于是**任何内容都触发压缩**、每轮都白摘要一次。这种情况改走另一条预算口径
+> （实现见 `context/mod.rs::compaction_budget` 一带的分支），而不是照朴素公式算。
+> 结论：**给小窗口模型调低 `reserve_tokens`**，别指望公式自动兜住。
 
 **压缩流程**：
 
@@ -862,9 +882,18 @@ curl -X POST http://127.0.0.1:7610/api/runs/<run_id>/undo \
 
 「任务进入 → agent 全自动执行 → 结果输出 → 退出码」的单次执行闭环。任务状态机：`pending → running → done / failed`，`pending/running` 可 `→ cancelled`。
 
-### 3.0 前端面板
+### 3.0 界面入口
 
-网页端「⚙ 设置 → 无人值守」分区（可折叠）：展示任务列表（状态徽标：待执行/执行中/已完成/失败/已取消），点击任务行展开查看任务 ID、工作目录、关联会话、重试进度与结果/错误详情；分区展开期间每 5 秒自动刷新，也可手动「↻ 刷新」。模型分区同样支持折叠（模型卡**默认全部折叠**，收起时显示名称/模型 ID/启用状态摘要行，点击展开编辑），通用设置（迭代次数/技能目录）位于「通用」分区。
+**前端已不再提供无人值守面板**（`frontend/` 内搜不到 `autopilot`，该入口已随设置页整轮重排移除）。
+提交与查看只走下面两条路：
+
+- HTTP API（§3.1）：`POST /api/autopilot` 提交、`GET /api/autopilot/:id` 轮询；结果落盘在
+  `<数据目录>/autopilot/<task_id>.json`。
+- CLI（§3.2）：`coder --unattended --cwd <dir> --task <text>`。
+
+每个无人值守任务仍会创建**专属会话**，因此可在会话列表里回看 agent 全过程——但那是从会话
+维度看的，不是一个专门的「无人值守」分区。要恢复界面入口得先说清它与 `runs` 表语义的分工
+（历史上面板正因重叠而被删），别只加一张卡片。
 
 ### 3.1 HTTP API
 
@@ -1027,7 +1056,10 @@ SSE 新增两种事件类型（`ChatEvent`，serde `tag="type"` snake_case）：
 {"type": "subagent_done",  "run_id": "…", "name": "代码调研员", "status": "done", "summary": "……"}
 ```
 
-旧前端不识别未知 `type` 会自动忽略，不影响其余事件与正常使用；新前端可据此实时展示子代理进度。
+前端已**实时渲染**子代理进度：工具轮除上面两种事件外还会并行发出
+`block_start` / `block_done`（`block_type="subagent"`），卡片可点下去看子会话自己的事件流。
+注意 **`cancelled` 不是 `error`**：主任务停止时子代理随父取消，卡片应显示「已取消」而不是假失败
+（历史上曾统一归为 error，误导过用户）。
 
 ### 4.6 subagent_runs 表结构
 
@@ -1037,10 +1069,15 @@ SSE 新增两种事件类型（`ChatEvent`，serde `tag="type"` snake_case）：
 CREATE TABLE IF NOT EXISTS subagent_runs(
     id TEXT PRIMARY KEY,             -- 运行 id：sa-<时间戳含毫秒>-<序号>
     parent_session_id TEXT NOT NULL, -- 派发方（主）会话 id
+    parent_run_id TEXT,              -- 派发方 run（旧库经 ALTER 补列，可为空）
+    parent_tool_call_id TEXT,        -- 对应主会话里那次 spawn_subagent 的 call_id
+    task_index INTEGER,              -- 本次派发的批次序号（重复派发判据）
     name TEXT NOT NULL,              -- 子代理名称
     task TEXT NOT NULL,              -- 完整任务描述
     status TEXT NOT NULL DEFAULT 'pending',  -- pending → running → done / failed
-    result TEXT,                     -- 成功结果（≤20KB）
+                                             -- 进程重启遗留的 running 由 recover_stale 置 failed，
+                                             -- 它那条子会话 run 则置 interrupted
+    result TEXT,                     -- 成功结果（截断上限 RESULT_TRUNCATE_BYTES = 20KB）
     error TEXT,                      -- 失败原因
     session_id TEXT,                 -- 子会话 id
     attempts INTEGER NOT NULL DEFAULT 0,     -- 实际尝试次数
@@ -1048,7 +1085,15 @@ CREATE TABLE IF NOT EXISTS subagent_runs(
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_subagent_runs_parent ON subagent_runs(parent_session_id);
+-- 防同一次派发的同一子任务被重复记录（部分唯一索引，三列都非空时才生效）：
+CREATE UNIQUE INDEX IF NOT EXISTS idx_subagent_runs_parent_task
+    ON subagent_runs(parent_run_id, parent_tool_call_id, task_index)
+    WHERE parent_run_id IS NOT NULL AND parent_tool_call_id IS NOT NULL AND task_index IS NOT NULL;
 ```
+
+`retry_history`（每次重试的原因）**不落库**，只存在于进程内，供 `GET /api/subagents/:id`
+当场展示——避免为此改 schema，代价是重启后该字段为空。表结构与回收策略的权威读数的确在
+`.coder/memory/database-schema.md`。
 
 ---
 
@@ -1217,8 +1262,18 @@ MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<工作
 }
 ```
 
-可选字段：`enabled`（默认 true）；`lifecycle`：`eager`（默认，启动连接）/ `lazy`（首次任务前连接）；
-`requestTimeoutMs`（连接与工具调用超时）。任一 server 连接失败只标记 `failed`，不阻塞启动。
+字段闭集（**只认这些，多写的键被静默忽略**）：`command` 与 `url` 二选一（stdio / streamable HTTP）、
+`args`（仅 stdio）、`env`（仅 stdio，追加到子进程环境）、`headers`（仅 HTTP，每个请求发送）、
+`enabled`（默认 true；false 的 server 既不连接也不暴露工具）、
+`lifecycle`（`eager` 默认，启动连接 / `lazy` 首次任务前连接）、
+`requestTimeoutMs`（**同时**作用于连接与工具调用；缺省回落 30s 连接 / 60s 调用）。
+
+> `idleTimeout` 仅为兼容旧配置保留在结构体里，**当前实现不生效**（`#[allow(dead_code)]`），
+> 不要依赖它做空闲回收。
+
+任一 server 连接失败只标记 `failed` 并记录原因，**不阻塞启动、不影响其它 server 与内置工具**；
+每轮任务开始（`ensure_all_connected`）会对未连接者重试。排查一律先看 `GET /api/mcp/servers` 的
+`status` 与 `error`，不要凭日志猜。字段级契约的权威在 `.coder/rules/mcp配置字段.md`。
 
 **热重载（文件监测）**：进程每 5 秒检查两份配置文件的指纹（存在性 + mtime + 大小），
 任一变化即重读并**差量对账**（新增 / 变更 / 移除 / 不变四类分别处理，未变条目保留现有连接、不重连）。
@@ -1251,7 +1306,8 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 | `/api/plugins/servers` | GET | 插件列表与状态（只回 vars 键名，不回值） |
 | `/api/plugins/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | 插件重连 / 断开 / 启停（启停写回 plugins.json） |
 
-前端入口：「⚙ 设置 → MCP 服务器 / 插件」分区。
+前端入口：「设置 → MCP 服务器」与「设置 → 工具插件」两个分区（插件卡片可增删改、启停、重连，
+写回 `plugins.json`；详见 `docs/PLUGIN-API.md` §6）。
 
 ---
 ## 8. 环境变量
