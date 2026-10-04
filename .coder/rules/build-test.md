@@ -88,9 +88,6 @@ npm run build
 
 **判「import 没人用」时禁止用「全文出现次数 ≤1」**：一个符号恰好只被使用一次时该启发式会误删 import。
 
-前端资源是**编译时嵌入** `coder.exe` 的，所以改前端后必须跑**完整** `pwsh ./build.ps1`
-（**不带** `-SkipFrontend`）并等看门狗重启，否则服务端仍在伺服旧 bundle。
-识别方法：比对首页 HTML 里 `src=` 的 bundle hash 与 `frontend/dist/assets/index-*.js` 的文件名。
 
 **验收口径是「浏览器里能跑」，不是「构建通过」**：
 用 `browser_navigate` 打开 `http://127.0.0.1:7610`，再用 `browser_evaluate` 收集
