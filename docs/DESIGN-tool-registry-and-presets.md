@@ -43,7 +43,7 @@ L1214~1229），无注册表、无流水线、无 preset。本文件下方的组
 | `ToolRuntime.register/restrict/schemas` | `ToolRegistry::{register_dynamic,unregister_dynamic,defs_for}` | 目的：把「有哪些工具」收敛为一处 |
 | `tools/pre-execute` waterfall + `ToolGuard` | `tools/pipeline.rs` 的 `ToolGate` 链 | 现有 mode/policy 判据改挂为 gate |
 | `ToolRestriction{allow,deny}` | `tools/registry.rs::ToolRestriction` | allow∩deny，作用域内注册不受限 |
-| `ToolPresentationMode` | M5 的声明与切换点（不含 PTC 沙箱） | 目标物见 `.pi/goal.md` §8 #2 |
+| `ToolPresentationMode` | `preset.rs::ToolPresentationMode`（声明 + 切换点；`native` 有效，`ptc` **已声明未实现，提交即 400**） | 目标物见 `.pi/goal.md` §8 #2 |
 | agent preset（per-session 能力集） | `preset.rs::Preset` + `RunMode::Preset` | 本次只做内置声明式 preset |
 | `sdk-minimal` profile | `minimal` preset | 最小 roster |
 
@@ -210,7 +210,7 @@ resolve(raw) → 归一化规范名（resolve_builtin_tool → normalize_fs_tool
 
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
-| `GET` | `/api/presets`（新） | — | `{"presets":[{"name","description","read_only","tools"}...]}`；`tools=null` 表示全量 |
+| `GET` | `/api/presets`（新） | — | `{"default":"default","presets":[{"name","description","read_only","tools","presentation","presentation_implemented"}]}`；`tools=null` 表示全量；`presentation` 目前恒为 `"native"`（`ptc` 已声明未实现） |
 | `POST` | `/api/chat`（改） | `mode` 新增接受预设名 | 202；非法值仍 400 且文案保持「只支持 plan…或省略」的可读性（补上预设名枚举） |
 | `GET` | `/api/tools`（现有） | — | 增加 `presets` 字段可选；内置清单改为读注册表 |
 | `POST` | `/api/tools`（新） | `{name,description?,parameters?}` | 200 `{"ok":true,"name":...}`；冲突/非法名 400 |
@@ -246,7 +246,7 @@ resolve(raw) → 归一化规范名（resolve_builtin_tool → normalize_fs_tool
 | M2 | `pipeline.rs` 的 `Pipeline::check` 成为下发/执行共用判据；补齐 `RunMode::deny_reason` | D2 |
 | M3 | `ToolRestriction` 成为模式/预设的唯一判据（`RunMode::restriction`）；项目级仍走前缀分流 | D3 |
 | M4 | `preset.rs` + `RunMode::Preset` + `GET /api/presets` + `mode=minimal` 全链路（DB/队列/子代理/重试透传） | D4/D5 |
-| M5 | 展示词汇后端投影 + `ToolPresentationMode` 声明切换点 + 前端最小接线 | D6 |
+| M5 | 展示词汇后端投影 + `ToolPresentationMode` 声明切换点（`ptc` 提交即 400，不静默降级）+ 前端最小接线 | D6 |
 | M6 | 契约定稿、`.coder/memory/` 更新、黑盒脚本连续 2 次 PASS | D8 |
 
 ## 6. 测试清单（必须在 `check.ps1` 口径内全绿）

@@ -1157,6 +1157,10 @@ async fn list_presets() -> Response {
                 "description": p.description,
                 "read_only": p.read_only,
                 "tools": p.tools,
+                // 工具呈现方式（ToolPresentationMode）：已合法取值只有 native；ptc 已声明未实现，
+                // 提交 ptc 会被 400 拒绝而非静默降级（见 `run_mode::mode_reject_reason`）。
+                "presentation": p.presentation().label(),
+                "presentation_implemented": p.presentation().is_implemented(),
             })
         })
         .collect();

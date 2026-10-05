@@ -54,6 +54,39 @@ pub(crate) const BANNED_FOR_MINIMAL: &[&str] = &[
     "mcp_reconnect",
 ];
 
+/// 工具面对模型的呈现方式（对齐 deepseek-harness `ToolPresentationMode`）。
+///
+/// - `Native`：工具各自作为 `tools[]` 条目下发（coder 现状，也是默认）；
+/// - `Ptc`：只下发一个 `run_code` 传输工具，其余工具由程序在传输内子分派。
+///
+/// **边界（不得过度声称）**：本次只交付**声明与切换点**——`Ptc` 会明确报错
+/// （见 [`crate::preset::Preset::presentation`] 与 `GET /api/presets` 的 `presentation` 字段），
+/// 因为 PTC 需要 run_code 沙箱本体，工程量大于本目标其余部分之和（`.pi/goal.md` §8 #2 已把它列为后续）。
+/// 保留它而不是删掉的理由：`Preset` 的呈现方式是声明的**一个维度**，接口先就位、
+/// 取值只有一个可用，后续补齐沙箱时不必再改 schema（前端/配置的兼容面不震动）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPresentationMode {
+    /// 工具各自作为 `tools[]` 条目下发。
+    Native,
+    /// 只用 `run_code` 传输（**未实现**，声明它会得到明确报错）。
+    Ptc,
+}
+
+impl ToolPresentationMode {
+    /// 字面值（`GET /api/presets` 与请求体解析共用）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Ptc => "ptc",
+        }
+    }
+
+    /// 是否已实现（`Ptc` 尚未）。路由与提示词据此如实拒绝，而不是静默降级成 native。
+    pub fn is_implemented(self) -> bool {
+        matches!(self, Self::Native)
+    }
+}
+
 /// 一个声明式预设。
 #[derive(Debug, Clone, Copy)]
 pub struct Preset {
@@ -68,6 +101,10 @@ pub struct Preset {
 }
 
 impl Preset {
+    /// 本预设的工具呈现方式（目前所有内置预设都是 [`ToolPresentationMode::Native`]）。
+    pub fn presentation(&self) -> ToolPresentationMode {
+        ToolPresentationMode::Native
+    }
     /// 本预设对应的作用域限制（`allow` = roster；`read_only` 时额外 deny 写类）。
     ///
     /// 与 [`crate::run_mode::RunMode::restriction`] 同源：这里的 `tools: None` 表示
@@ -155,6 +192,18 @@ mod tests {
         assert!(p.tools.is_none());
         assert!(!p.read_only);
         assert!(p.restriction().permits("write_file"));
+    }
+
+    #[test]
+    fn 内置预设的呈现方式为native且ptc未实现() {
+        for p in builtin() {
+            assert_eq!(p.presentation(), ToolPresentationMode::Native);
+        }
+        assert_eq!(ToolPresentationMode::Native.label(), "native");
+        assert!(ToolPresentationMode::Native.is_implemented());
+        // ptc 只有声明，没有实现：调用方据此如实拒绝而非静默降级
+        assert_eq!(ToolPresentationMode::Ptc.label(), "ptc");
+        assert!(!ToolPresentationMode::Ptc.is_implemented());
     }
 
     #[test]

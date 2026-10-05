@@ -535,6 +535,10 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 | `default` | false | `null`（全量） |
 | `minimal` | true | `read_file` / `list_dir` / `search_code` / `ask_user_question` / `update_plan` / `finish_task` |
 
+每个预设另带 `presentation`（工具呈现方式，`ToolPresentationMode`）：目前恒为 `"native"`
+（工具各自作为 `tools[]` 条目下发）。`"ptc"`（只用 `run_code` 传输）**已声明但未实现**——
+提交它会得到 **400**（报错文案明说“未实现”），**不会静默降级成 native**。
+
 模式落在 `runs.mode` 列（`NULL` / `"plan"` / `"minimal"`；无新增列、无 DB 迁移），
 因此排队、重试、子代理派发**天然继承**。判据唯一源：`RunMode::restriction()`，
 由 `tools::pipeline::Pipeline` 在**下发期与执行期共用**。

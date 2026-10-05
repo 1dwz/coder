@@ -29,6 +29,27 @@ pub enum RunMode {
 /// `plan` 模式在 `runs.mode` 列里的字面值。
 pub const PLAN: &str = "plan";
 
+/// 拒绝一个无法解析的 `mode` 值时的人读原因（唯一实现，测试与路由共用）。
+///
+/// 特别处理已声明但**未实现**的工具呈现方式：`ptc` 是 `ToolPresentationMode` 的合法取值，
+/// 但不是可提交的模式。把它归入「不认识」会让人去查拼写，而真正的原因是「还没实现」——
+/// 必须明说，不得静默降级成 native（那会交付一个与请求不符的任务）。
+fn mode_reject_reason(v: &str) -> String {
+    if v == crate::preset::ToolPresentationMode::Ptc.label() {
+        return format!(
+            "mode 不支持 {v:?}：ptc（run_code 传输）已声明但未实现\
+             （见 docs/DESIGN-tool-registry-and-presets.md），不会静默降级成 native；\
+             请省略 mode 或改用 {PLAN} / 预设 {}",
+            crate::preset::names().join(" / ")
+        );
+    }
+    format!(
+        "mode 不支持 {v:?}：只支持 {PLAN}（只读）、省略/{d}（默认全能力），或预设 {presets} 之一",
+        d = crate::preset::DEFAULT,
+        presets = crate::preset::names().join(" / "),
+    )
+}
+
 /// `plan` 模式的提示词说明（从 `notice()` 抽出为常量：预设的 notice 来自 `preset` 表，
 /// 这里的文案仍按 `RunMode::Plan` 注入）。
 const PLAN_NOTICE: &str = "本次任务是**只读模式（plan）**：`write_file` / `edit_file` / \
@@ -63,11 +84,7 @@ impl RunMode {
             Some(PLAN) => Ok(Self::Plan),
             Some(v) => match crate::preset::get(v) {
                 Some(p) if p.name != crate::preset::DEFAULT => Ok(Self::Preset(p.name)),
-                _ => Err(format!(
-                    "mode 不支持 {v:?}：只支持 {PLAN}（只读）、省略/{d}（默认全能力），或预设 {presets} 之一",
-                    d = crate::preset::DEFAULT,
-                    presets = crate::preset::names().join(" / "),
-                )),
+                _ => Err(mode_reject_reason(v)),
             },
         }
     }
@@ -249,6 +266,10 @@ mod tests {
             let e = RunMode::parse_requested(Some(bad)).unwrap_err();
             assert!(e.contains(bad), "报错必须回显收到的值: {e}");
         }
+        // ptc 是已声明但未实现：报错必须说「未实现」而不是让人去查拼写，
+        // 更不能静默降级成 native（那会交付出与请求不符的工具呈现方式）。
+        let e = RunMode::parse_requested(Some("ptc")).unwrap_err();
+        assert!(e.contains("未实现"), "ptc 的拒绝理由必须说明未实现: {e}");
         // 首尾空白是传输噪音，不是非法值
         assert_eq!(
             RunMode::parse_requested(Some("  plan  ")).unwrap(),
