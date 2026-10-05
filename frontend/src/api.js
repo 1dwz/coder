@@ -213,7 +213,9 @@ export const pluginDelete = (name) =>
  * @param {string} sessionId
  * @param {string} content
  * @param {Array<{mime:string,data:string}>} [images]
- * @param {string} [mode] `'plan'` = 只读模式（后端不下发也不可执行写类工具）；省略 = 默认全能力。
+ * @param {string} [mode] 运行模式（模式系统）。取值与后端 `RunMode::parse_requested` 一致：
+ *   `'plan'` = 只读；预设名（如 `'minimal'` 极简）= 该预设的 roster；省略 = 默认全能力。
+ *   取值清单由 `GET /api/presets` 给出（不在此硬编码，否则新增预设要改两处）。
  *   非法值后端返回 400 而不是降级成默认模式——「以为只要方案，实际却改了文件」是最坏的失败。
  */
 export const startChat = (sessionId, content, images, mode) =>
@@ -226,6 +228,7 @@ export const startChat = (sessionId, content, images, mode) =>
       ...(mode ? { mode } : {}),
     }),
   })
+export const getPresets = () => api('/api/presets')
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
 
