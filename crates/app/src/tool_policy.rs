@@ -43,7 +43,7 @@
 //!    配置文件（见 `routes::tool_switch` 模块文档）。
 //!
 //! 3. **不下发 ≠ 不能执行**。执行分发（`agent::execute_tool_round`）只看工具名能否被某个
-//!    分支匹配，完全不查询本轮下发了什么。因此下发侧（[`tool_catalog::apply_tool_policy`]）
+//!    分支匹配，完全不查询本轮下发了什么。因此下发侧（[`tool_catalog::apply_pipeline`]）
 //!    与执行侧（[`ToolPolicy::deny_reason`]）**必须成对拦截**，只写一边会留下
 //!    「模型幻觉出未启用工具名照样执行」的旁路。MCP 侧还有一条额外要求：判定必须用
 //!    **模型请求里的原始全名**（`mcp__<server>__<tool>`），因为分发就是按这个名字精确路由的
@@ -954,7 +954,7 @@ mod tests {
 
     /// 只裁 MCP、内置全开时，`is_restrictive()` 也必须为真。
     ///
-    /// 少了它，下发侧 `apply_tool_policy` 会提前 return，MCP 白名单形同不存在——
+    /// 少了它，下发侧 `apply_pipeline` 会提前 return，MCP 白名单形同不存在——
     /// 而这也正是「内置没裁过」时最容易漏的一处。
     #[test]
     fn 只裁mcp也算裁剪() {

@@ -87,6 +87,18 @@ impl RunMode {
         self.readonly() && is_mutating(tool)
     }
 
+    /// 执行期拒绝文案（**唯一实现**：`tools::pipeline` 与 `agent::execute_tool_round` 共用，
+    /// 避免两处各写一句、改一处漏一处）。
+    pub fn deny_reason(self, tool: &str) -> String {
+        match self {
+            Self::Plan => format!(
+                "本次任务是只读模式（plan），不允许调用 {tool}（会改变本机状态）。\
+                 请改用读类工具完成查证；需要落地改动，由用户以默认模式重新提交该任务"
+            ),
+            Self::Default => format!("不允许调用 {tool}"),
+        }
+    }
+
     /// 提示词里的一句话说明。默认模式返回 `None`（不占上下文，也不向模型描述一个不存在的限制）。
     pub fn notice(self) -> Option<&'static str> {
         if !self.readonly() {

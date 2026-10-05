@@ -3193,7 +3193,7 @@ async fn 子代理协作段仅在工具真的会下发时注入() {
 /// 判据本身：三条件缺一不可，且**下发侧与本段注入必须给出同一答案**。
 ///
 /// 用合成 policy 交叉断言两条独立实现（`subagents_dispatchable` 与
-/// `append_conditional_defs` + `apply_tool_policy`）——只测其中一条时，
+/// `append_conditional_defs` + `apply_pipeline`）——只测其中一条时，
 /// 「提示词说能派、工具清单里没有」这类自相矛盾能一直藏着。
 #[test]
 fn 子代理协作段不越过has_runner判据() {
@@ -3224,7 +3224,7 @@ fn 子代理协作段不越过has_runner判据() {
         true,
         crate::subagent::has_runner(),
     );
-    crate::tool_catalog::apply_tool_policy(&mut defs, &restricted);
+    crate::tool_catalog::apply_pipeline(&mut defs, crate::run_mode::RunMode::Default, &restricted);
     assert!(
         !defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME),
         "清单未放行时下发集合里不得有 spawn_subagent"
@@ -3238,7 +3238,7 @@ fn 子代理协作段不越过has_runner判据() {
         true,
         crate::subagent::has_runner(),
     );
-    crate::tool_catalog::apply_tool_policy(&mut defs, &all);
+    crate::tool_catalog::apply_pipeline(&mut defs, crate::run_mode::RunMode::Default, &all);
     let has_tool = defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME);
     assert_eq!(
         has_tool,

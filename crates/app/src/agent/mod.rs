@@ -507,11 +507,11 @@ async fn build_round_tools(
 /// 两者若各自拼装，任一处漏加/多加一类，就会出现「能调用的工具在列表里找不到」
 /// 或反之的静默不一致。
 ///
-/// `mode` 决定最终集合：只读模式下写类工具被整体剔除（见 [`tool_catalog::apply_run_mode`]），
+/// `mode` 决定最终集合：只读模式下写类工具被整体剔除（见 [`tool_catalog::apply_pipeline`]），
 /// 与系统提示词里「本次任务是只读模式」那段同一判据。
 ///
 /// `policy` 决定最终集合的另一半：本工作区 `.coder/tools.json` 白名单之外的内置工具
-/// 同样不下发（见 [`tool_catalog::apply_tool_policy`]）。
+/// 同样不下发（见 [`tool_catalog::apply_pipeline`]）。
 /// **由调用方解析后传入**，而不是在这里现读文件：下发侧与执行侧必须用同一份策略，
 /// 否则同一轮内会出现「下发集合按新开关、执行拒绝按旧开关」的分裂。
 /// 调用方（`run_exec`）在**每个工具轮**重新解析并传入，因此改开关立即生效。
@@ -537,8 +537,7 @@ pub(crate) async fn build_tool_defs(
         allow_subagents,
         crate::subagent::has_runner(),
     );
-    crate::tool_catalog::apply_run_mode(&mut defs, mode);
-    crate::tool_catalog::apply_tool_policy(&mut defs, policy);
+    crate::tool_catalog::apply_pipeline(&mut defs, mode, policy);
     (defs, skill_names)
 }
 
@@ -1199,34 +1198,27 @@ async fn execute_tool_round(
         allow_subagents && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME)
     };
 
-    // 单条调用的门禁裁定（只读模式 + 项目工具开关）。
+    // 单条调用的门禁裁定（只读/预设模式 + 项目工具开关）。
     //
-    // **两处共用同一函数**而不是各写一份：子代理走的是并发分支（下面的 JoinSet），
-    // 普通工具走顺序分支，而两条分支原先各自判定——于是子代理分支曾经**漏掉了白名单拦截**。
-    // 后果：用户把 `spawn_subagent` 从开关清单里去掉之后，模型幻觉出的
-    // `spawn_subagent` 调用照样会被真派发出去——即「关掉的工具依然能跑」。
+    // 判据唯一实现在 [`crate::tools::pipeline::Pipeline`]：装配期 `apply_pipeline` 与这里
+    // 共用同一份 mode/policy 组合逻辑。旧版把两处各写一份（这里一个闭包、装配期两个函数），
+    // 曾导致子代理分支漏掉白名单拦截——「关掉的工具依然能跑」。
     //
     // 两个名字都问一次：
     // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
-    // - 原始名：MCP 的分发是按原始全名精确路由的，只问归一化后的名字，等于把白名单
-    //   建在一个「归一化恰好不改动 MCP 名」的隐含前提上。
+    // - 原始名：MCP 的分发按原始全名精确路由。
+    let pipeline = crate::tools::pipeline::Pipeline::new(mode, tool_policy);
     let verdict = |tool_name: &str| -> Option<(String, String)> {
         let canonical = resolve_builtin_tool(tool_name)
             .map(str::to_string)
             .unwrap_or_else(|| normalize_fs_tool_name(tool_name));
-        if mode.blocked(&canonical) {
-            return Some((
-                canonical.clone(),
-                format!(
-                    "本次任务是只读模式（plan），不允许调用 {canonical}（会改变本机状态）。\
-                     请改用读类工具完成查证；需要落地改动，由用户以默认模式重新提交该任务"
-                ),
-            ));
+        match pipeline.check(&canonical, tool_name) {
+            crate::tools::pipeline::GateDecision {
+                canonical,
+                reason: Some(reason),
+            } => Some((canonical, reason)),
+            _ => None,
         }
-        tool_policy
-            .deny_reason(&canonical)
-            .or_else(|| tool_policy.deny_reason(tool_name))
-            .map(|reason| (canonical, reason))
     };
 
     // 阶段二：spawn_subagent 调用全部并发执行（JoinSet），普通工具保持顺序执行。
@@ -2471,7 +2463,7 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 /// 只判前两条（历史实现）会让提示词与请求的 `tools` 清单**自相矛盾**：教模型用
 /// `spawn_subagent`，而这次请求里根本没有它。
 ///
-/// 下发侧（[`build_tool_defs`] → `append_conditional_defs` + `apply_tool_policy`）走的是
+/// 下发侧（[`build_tool_defs`] → `append_conditional_defs` + `apply_pipeline`）走的是
 /// 「先无条件追加、再按白名单过滤」，与本判据同值——`子代理协作段仅在工具真的会下发时注入`
 /// 用合成 policy 交叉断言这两条路径必须给出同一答案。
 fn subagents_dispatchable(allow_subagents: bool, policy: &crate::tool_policy::ToolPolicy) -> bool {
@@ -2493,7 +2485,7 @@ fn subagents_dispatchable(allow_subagents: bool, policy: &crate::tool_policy::To
 /// 工具清单**不进**任何文字段：模型经请求的 tools 字段（function call schema）原生获知。
 /// `allow_subagents` 为 true、子代理 runner 已注册、**且 `spawn_subagent` 真的会下发**
 /// （本工作区白名单放行）时，才追加「子代理协作」段到**上下文**。
-/// `mode` 为只读时追加「运行模式」段（判据与 `tool_catalog::apply_run_mode` 同源），
+/// `mode` 为只读时追加「运行模式」段（判据与 `tool_catalog::apply_pipeline` 同源），
 /// 否则**一个字都不加**：默认模式描述一个不存在的限制只会让模型分神。
 pub async fn build_system_prompt(
     cwd: &str,
@@ -2692,7 +2684,7 @@ pub async fn build_system_prompt(
         );
     }
 
-    // 项目工具白名单段（**仅有裁剪时**）：判据与下发侧 `apply_tool_policy` 同源。
+    // 项目工具白名单段（**仅有裁剪时**）：判据与下发侧 `apply_pipeline` 同源。
     // 模型若不知道边界是「本工作区关掉的」而不是「宿主没有这个能力」，会去编造替代方案
     // 或反复试探同名变体。全量启用时一个字都不加。
     // 复用上面那份 `tool_policy`（同一轮内不重复读文件，值与 `run_exec` 的解析结果同源）。

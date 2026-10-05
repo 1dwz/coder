@@ -75,57 +75,31 @@ impl ToolSchemaCache {
     }
 }
 
-/// 按运行模式把「本模式不允许的工具」从 `defs` 里剔除。
+/// 统一下发侧闸门：按**任务**（[`crate::run_mode::RunMode`]）与**项目**
+/// （[`crate::tool_policy::ToolPolicy`]）裁剪 `defs`。
+///
+/// 判据与执行期 [`crate::tools::pipeline::Pipeline`] 是**同一实现**：这里不再各写一份
+/// mode/policy 判定（旧版是 `apply_run_mode` + `apply_tool_policy` 两个函数，执行期再写
+/// 第三份）——只改一处不会漏另一处。
 ///
 /// 必须在**追加条件项之后、进缓存之前**调用：此时 `defs` 才是完整集合（内置 + MCP +
 /// 插件 + 条件性内置），一处过滤就覆盖全部来源；放进 `get_or_build` 内部会让缓存键
-/// 与实际下发集合脱节（同一个缓存槽会被两种模式来回覆盖）。
+/// 与实际下发集合脱节（同一个缓存槽会被两种集合来回覆盖）。
 ///
-/// 只读模式下这些工具对模型**完全不可见**：下发一个只会报错的工具，等于诱使模型反复试错、
-/// 白烧轮次与上下文。
-/// 执行期另有第二道拒绝（`agent::execute_tool_round`），兜住模型幻觉出的同名调用。
-pub fn apply_run_mode(defs: &mut Vec<common::ToolDef>, mode: crate::run_mode::RunMode) {
-    if !mode.readonly() {
-        return; // 默认模式：集合原样不动
-    }
+/// 对模型而言被剔除的工具**完全不可见**：下发一个只会报错的工具，等于诱使模型反复试错、
+/// 白烧轮次与上下文。执行期由同一个 `Pipeline` 再拒一次，兜住模型幻觉出的同名调用。
+pub fn apply_pipeline(
+    defs: &mut Vec<common::ToolDef>,
+    mode: crate::run_mode::RunMode,
+    policy: &crate::tool_policy::ToolPolicy,
+) {
+    let pipeline = crate::tools::pipeline::Pipeline::new(mode, policy);
     let before = defs.len();
-    defs.retain(|d| !mode.blocked(&d.name));
+    defs.retain(|d| pipeline.check(&d.name, &d.name).allowed());
     if defs.len() != before {
         tracing::debug!(
             removed = before - defs.len(),
-            "只读模式：已从下发集合中剔除写类工具"
-        );
-    }
-}
-
-/// 把「本工作区已收窄掉的内置工具」从 `defs` 里剔掉（项目级 `.coder/tools.json` 的可选收窄）。
-///
-/// 与 [`apply_run_mode`] 同样是**下发侧**的第一道闸门，判据来自
-/// [`crate::tool_policy::ToolPolicy::is_allowed`]：
-/// - **未声明收窄**（无文件 / 无 `tools` 字段）时本函数直接返回，集合逐字不变；
-/// - 外部工具（`mcp__*` / `ex__*`）与协议工具（`finish_task` / `update_plan`）恒放行，
-///   它们的启停各由 `mcp.json` / `plugins.json` 与协议本身决定，本清单管不着也不该管；
-/// - 其余内置工具只有在启用清单里才可见。
-///
-/// 位置与 `apply_run_mode` 一致：**追加条件项之后、进缓存之前**。两道闸门顺序无关
-/// （都是 retain），但都必须早于缓存，否则缓存键会与实际下发集合脱节。
-///
-/// 执行期另有第二道拒绝（`agent::execute_tool_round` 里的 `deny_reason`），
-/// 兜住模型幻觉出的同名调用。
-pub fn apply_tool_policy(defs: &mut Vec<common::ToolDef>, policy: &crate::tool_policy::ToolPolicy) {
-    if !policy.is_restrictive() {
-        return; // 未裁剪：集合原样不动，全量启用时不该有任何额外开销
-    }
-    let before = defs.len();
-    defs.retain(|d| policy.is_allowed(&d.name));
-    if defs.len() != before {
-        tracing::debug!(
-            removed = before - defs.len(),
-            cwd_policy = %policy
-                .config_path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "不裁剪".into()),
-            "项目工具开关：已从下发集合中剔除未启用的内置工具"
+            "下发闸门：已从下发集合中剔除不允许的工具"
         );
     }
 }
@@ -329,11 +303,19 @@ mod tests {
         // 默认模式：集合必须逐字不变（不得因为新增门禁而少发任何一个工具）
         let mut base = defs();
         let expect = names(&base);
-        apply_run_mode(&mut base, RunMode::Default);
+        apply_pipeline(
+            &mut base,
+            RunMode::Default,
+            &crate::tool_policy::ToolPolicy::default_open(),
+        );
         assert_eq!(names(&base), expect, "默认模式不得改动工具集合");
 
         let mut d = defs();
-        apply_run_mode(&mut d, RunMode::Plan);
+        apply_pipeline(
+            &mut d,
+            RunMode::Plan,
+            &crate::tool_policy::ToolPolicy::default_open(),
+        );
         let kept = names(&d);
         for banned in [
             "write_file",
@@ -390,8 +372,9 @@ mod tests {
             d.iter().map(|x| x.name.clone()).collect()
         };
         let mut d = defs();
-        apply_tool_policy(
+        apply_pipeline(
             &mut d,
+            crate::run_mode::RunMode::Default,
             &crate::tool_policy::ToolPolicy::restricted_to(&[
                 "read_file",
                 "write_file",
@@ -460,7 +443,7 @@ mod tests {
         .unwrap();
         let policy = crate::tool_policy::resolve(dir.to_str().unwrap());
         let mut d = defs();
-        apply_tool_policy(&mut d, &policy);
+        apply_pipeline(&mut d, crate::run_mode::RunMode::Default, &policy);
         let kept = names(&d);
         assert!(
             kept.contains(&"mcp__github__search_code".to_string()),
@@ -482,7 +465,7 @@ mod tests {
         .unwrap();
         let policy = crate::tool_policy::resolve(dir.to_str().unwrap());
         let mut d = defs();
-        apply_tool_policy(&mut d, &policy);
+        apply_pipeline(&mut d, crate::run_mode::RunMode::Default, &policy);
         let kept = names(&d);
         for must in [
             "mcp__github__search_code",
@@ -508,7 +491,11 @@ mod tests {
             def("mcp__github__search_code"),
         ];
         let expect: Vec<String> = d.iter().map(|x| x.name.clone()).collect();
-        apply_tool_policy(&mut d, &crate::tool_policy::ToolPolicy::default_open());
+        apply_pipeline(
+            &mut d,
+            crate::run_mode::RunMode::Default,
+            &crate::tool_policy::ToolPolicy::default_open(),
+        );
         assert_eq!(d.into_iter().map(|x| x.name).collect::<Vec<_>>(), expect);
     }
 
@@ -527,7 +514,11 @@ mod tests {
             .into_iter()
             .map(|name| def(&name))
             .collect();
-        apply_tool_policy(&mut d, &crate::tool_policy::ToolPolicy::default_open());
+        apply_pipeline(
+            &mut d,
+            crate::run_mode::RunMode::Default,
+            &crate::tool_policy::ToolPolicy::default_open(),
+        );
         let mut kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         kept.sort();
         let mut want = crate::tools::BuiltinTools::builtin_tool_names();
