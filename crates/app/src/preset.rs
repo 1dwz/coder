@@ -1,0 +1,176 @@
+//! 声明式预设（模式系统）：一个 **名字 → 工具 roster + 只读性 + 提示词档位** 的注册表。
+//!
+//! 对齐 deepseek-harness 的 agent preset（per-session 能力集）与 `sdk-minimal` profile 的
+//! 定位：预设按**任务**裁剪能力，与按**工作区**裁剪的 `.coder/tools.json` 正交，两者取交集。
+//! 内置预设由代码声明（与协议工具、内置工具同源，不依赖配置文件），因此不存在
+//! 「预设文件解析失败 → 静默全能力」的降级口。
+//!
+//! 与 [`crate::run_mode::RunMode`] 的分工：`RunMode` 是**持久化与解析**的载体
+//! （`runs.mode` 列 / 请求 `mode` 字段），preset 是**判据表**。`RunMode::Preset(name)`
+//! 只存名字，每次判定都回查本表——名字非法时按「全拒」处理，绝不静默放行（见 `blocked`）。
+
+/// 默认预设名（等价于请求里省略 `mode`）。
+pub const DEFAULT: &str = "default";
+/// 极简预设名。
+pub const MINIMAL: &str = "minimal";
+
+/// 极简预设的工具 roster（冻结值，`.pi/goal.md` §8 #3 的 A 方案）。
+///
+/// 只读检索 + 提问 + 协议工具；不含任何写文件 / 执行命令 / 后台任务 / 子代理 / 插件重连。
+/// 协议工具必须**显式列入**：roster 是白名单，不列即不可用，而 `finish_task` 不可用会让
+/// 任务永远无法正常收尾。
+const MINIMAL_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "search_code",
+    "ask_user_question",
+    "update_plan",
+    "finish_task",
+];
+
+/// 极简预设的提示词说明。必须与**实际执行**一致：roster 是绝对白名单，
+/// 外部 MCP / 插件工具也按名字被剔除（`RunMode::blocked` 对它们不做例外），
+/// 不得写成「外部工具不受限」（那是 plan 模式的边界，不是本预设的）。
+const MINIMAL_NOTICE: &str = "本次任务是**极简模式（minimal）**：只会下发 `read_file` / \
+     `list_dir` / `search_code` / `ask_user_question` 与协议工具（`update_plan` / `finish_task`）。\
+     roster 之外的任何工具——包括写文件、执行命令、后台任务、子代理，以及外部 MCP / \
+     插件工具——都不会下发，被幻觉调用也会被拒绝。\
+     需要落地改动时，把方案与结论写进正文与 `finish_task` 的 summary，由用户切换模式后执行。";
+
+/// 一个声明式预设。
+#[derive(Debug, Clone, Copy)]
+pub struct Preset {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// true = 改动物工具即便在 roster 内也一律禁止（叠加只读语义）。
+    pub read_only: bool,
+    /// `None` = 不裁剪（全量）；`Some` = 白名单，白名单外一律不下发也不执行。
+    pub tools: Option<&'static [&'static str]>,
+    /// 追加进系统提示词的一句话（`None` = 不加）。
+    pub notice: Option<&'static str>,
+}
+
+impl Preset {
+    /// 该工具是否在 roster 内（`tools: None` 视为全通过）。
+    pub fn in_roster(&self, tool: &str) -> bool {
+        match self.tools {
+            None => true,
+            Some(list) => list.contains(&tool),
+        }
+    }
+}
+
+/// 内置预设表。顺序即 `GET /api/presets` 的顺序。
+static BUILTIN: &[Preset] = &[
+    Preset {
+        name: DEFAULT,
+        description: "全能力（等价于省略 mode）",
+        read_only: false,
+        tools: None,
+        notice: None,
+    },
+    Preset {
+        name: MINIMAL,
+        description: "极简：只读检索与提问，不写文件、不跑命令、不派子代理",
+        read_only: true,
+        tools: Some(MINIMAL_TOOLS),
+        notice: Some(MINIMAL_NOTICE),
+    },
+];
+
+/// 全部内置预设。
+pub fn builtin() -> &'static [Preset] {
+    BUILTIN
+}
+
+/// 按名查预设。
+pub fn get(name: &str) -> Option<&'static Preset> {
+    BUILTIN.iter().find(|p| p.name == name)
+}
+
+/// 全部预设名（按声明顺序）。
+pub fn names() -> Vec<&'static str> {
+    BUILTIN.iter().map(|p| p.name).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 极简roster冻结且不含写类工具() {
+        let p = get(MINIMAL).expect("minimal 必须存在");
+        let tools = p.tools.expect("minimal 必须是白名单");
+        assert_eq!(
+            tools,
+            &[
+                "read_file",
+                "list_dir",
+                "search_code",
+                "ask_user_question",
+                "update_plan",
+                "finish_task"
+            ]
+        );
+        for banned in [
+            "write_file",
+            "edit_file",
+            "run_command",
+            "run_background",
+            "wait_task",
+            "get_task_output",
+            "kill_task",
+            "spawn_subagent",
+            "use_skill",
+            "mcp_reconnect",
+        ] {
+            assert!(!p.in_roster(banned), "minimal 不得含 {banned}");
+        }
+        assert!(p.read_only);
+    }
+
+    #[test]
+    fn 默认预设为全量且非只读() {
+        let p = get(DEFAULT).unwrap();
+        assert!(p.tools.is_none());
+        assert!(!p.read_only);
+        assert!(p.in_roster("write_file"));
+    }
+
+    #[test]
+    fn 名字枚举与查找() {
+        assert_eq!(names(), vec![DEFAULT, MINIMAL]);
+        assert!(get("nope").is_none());
+    }
+
+    /// roster 白名单必须覆盖「受管辖内置工具 + 协议工具」里它能用到的那部分：
+    /// 漏列一个本应可用的读类工具，模型就会在极简模式下「查都查不了」。
+    #[test]
+    fn 极简roster只含真实存在的内置或协议工具() {
+        let known: Vec<String> = crate::tools::BuiltinTools::builtin_tool_names()
+            .into_iter()
+            .chain(["update_plan".to_string(), "finish_task".to_string()])
+            .collect();
+        for t in get(MINIMAL).unwrap().tools.unwrap() {
+            assert!(
+                known.contains(&t.to_string()),
+                "minimal 列了不存在的工具 {t}"
+            );
+        }
+    }
+
+    /// 提示词不得声称外部 MCP / 插件工具不受限：本预设的 roster 是绝对白名单，
+    /// 外部工具同样按名字被剔除。文案与执行不一致就是「如实声明边界」的反面。
+    #[test]
+    fn 极简notice与roster拦截一致() {
+        let p = get(MINIMAL).unwrap();
+        let notice = p.notice.unwrap();
+        assert!(
+            !notice.contains("不受该限制") && !notice.contains("不受本预设约束"),
+            "极简 roster 是绝对白名单，不得宣称外部工具不受限: {notice}"
+        );
+        assert!(notice.contains("MCP"), "必须点名外部工具也被剔除: {notice}");
+        assert!(!p.in_roster("mcp__github__search_code"));
+        assert!(!p.in_roster("ex__plugin__do_it"));
+    }
+}

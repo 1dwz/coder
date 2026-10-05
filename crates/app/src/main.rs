@@ -32,6 +32,7 @@ mod paths;
 mod pins;
 mod plan;
 mod plugins;
+mod preset;
 mod routes;
 mod rules;
 mod run_mode;

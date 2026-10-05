@@ -1,14 +1,17 @@
-//! 运行模式（`runs.mode`）：目前只有一种受限模式 `plan`（只读），其余取值一律按默认处理。
+//! 运行模式（`runs.mode`）：`plan`（只读）与声明式预设（如 `minimal` 极简）。
 //!
-//! 语义（对齐 codex 的 read-only 沙箱思路）：`plan` 模式下 agent 只能**看**不能**改**——
+//! 语义（对齐 codex 的 read-only 沙箱思路）：受限模式下 agent 只能**看**不能**改**——
 //! 写文件、执行命令全部不可用。用途是「先摸清现状给出方案，落地由人确认」，
 //! 以及让不受信任的输入源跑一遍分析而不担心本机被改。
+//!
+//! 预设（[`crate::preset`]）与 `plan` 共用同一套约束：预设的 roster 是白名单，
+//! roster 外的工具既不下发也不能执行。
 //!
 //! 四条实现约束，缺一条就是假保证：
 //! 1. **不下发**：受限工具不出现在请求的 `tools` 数组里——
 //!    模型视野里没有它，才不会去试、也不会为它烧轮次。
 //! 2. **执行期兜第二道**：模型幻觉出同名调用时明确拒绝并给出原因，绝不静默执行。
-//! 3. **子代理继承**：派发子任务时把模式原样传下去，否则一次派发就能绕过只读。
+//! 3. **子代理继承**：派发子任务时把模式原样传下去，否则一次派发就能绕过限制。
 //! 4. **如实声明边界**：外部 MCP / 插件工具**不在**本模式约束内（宿主无从判断某个远端
 //!    工具是否只读），提示词与文档都必须这样写，不得宣称「什么都改不了」。
 
@@ -19,10 +22,20 @@ pub enum RunMode {
     Default,
     /// 只读：禁止内置写类工具与命令执行。
     Plan,
+    /// 声明式预设：名字必须能经 [`crate::preset::get`] 解析；名字非法时按「全拒」处理。
+    Preset(&'static str),
 }
 
 /// `plan` 模式在 `runs.mode` 列里的字面值。
 pub const PLAN: &str = "plan";
+
+/// `plan` 模式的提示词说明（从 `notice()` 抽出为常量：预设的 notice 来自 `preset` 表，
+/// 这里的文案仍按 `RunMode::Plan` 注入）。
+const PLAN_NOTICE: &str = "本次任务是**只读模式（plan）**：`write_file` / `edit_file` / \
+     `run_command` / `run_background` / `kill_task` / `mcp_reconnect` 均不可用，调用了也会被拒绝。\
+     需要查证只能用读类工具（`read_file` / `list_dir`）；外部 MCP 与插件工具不受该限制，\
+     其副作用由各自提供方决定。\
+     产出方案而不是改动：把结论写进正文与 `finish_task` 的 summary，不要试图落地。";
 
 impl RunMode {
     /// 解析库里的字面值。**未知值按默认处理**：受限模式是新增能力，老库残留的任意字符串
@@ -30,35 +43,52 @@ impl RunMode {
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim) {
             Some(PLAN) => Self::Plan,
-            _ => Self::Default,
+            Some(v) => match crate::preset::get(v) {
+                Some(p) if p.name != crate::preset::DEFAULT => Self::Preset(p.name),
+                _ => Self::Default,
+            },
+            None => Self::Default,
         }
     }
 
-    /// 校验**客户端请求**里的模式字面值：`None` / 空 = 默认，`plan` = 只读，其它 = 报错。
+    /// 校验**客户端请求**里的模式字面值：`None` / 空 / `default` = 默认，`plan` = 只读，
+    /// 命中内置预设 = 该预设，其它 = 报错。
     ///
     /// 为什么不与 [`parse`] 共用「未知按默认」的宽松口径：请求里写错 `"readonly"`、`"Plan"`
     /// 时静默降级会交付一个**能改文件**的任务，而客户端以为要的是只读——那种错法比报错危险。
     /// 宽松解析只用于读库（那是历史数据，不是本次意图）。
     pub fn parse_requested(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim) {
-            None | Some("") | Some("default") => Ok(Self::Default),
+            None | Some("") | Some(crate::preset::DEFAULT) => Ok(Self::Default),
             Some(PLAN) => Ok(Self::Plan),
-            Some(other) => Err(format!(
-                "mode 只支持 {PLAN}（只读）或省略（默认全能力），收到 {other:?}"
-            )),
+            Some(v) => match crate::preset::get(v) {
+                Some(p) if p.name != crate::preset::DEFAULT => Ok(Self::Preset(p.name)),
+                _ => Err(format!(
+                    "mode 不支持 {v:?}：只支持 {PLAN}（只读）、省略/{d}（默认全能力），或预设 {presets} 之一",
+                    d = crate::preset::DEFAULT,
+                    presets = crate::preset::names().join(" / "),
+                )),
+            },
         }
     }
 
-    /// 落库值：默认模式存 `NULL`，不往库里写没有信息量的 `"default"`。
+    /// 落库值：默认模式存 `NULL`，不往库里写没有信息量的 `"default"`；预设存其名字。
     pub fn as_db(self) -> Option<&'static str> {
         match self {
             Self::Default => None,
             Self::Plan => Some(PLAN),
+            Self::Preset(name) => Some(name),
         }
     }
 
     pub fn readonly(self) -> bool {
-        matches!(self, Self::Plan)
+        match self {
+            Self::Plan => true,
+            Self::Preset(name) => crate::preset::get(name)
+                .map(|p| p.read_only)
+                .unwrap_or(true),
+            Self::Default => false,
+        }
     }
 
     /// 把「库里记的模式」收敛为**本轮真正生效**的模式。
@@ -83,8 +113,20 @@ impl RunMode {
     }
 
     /// 该工具在本模式下是否禁止。
+    ///
+    /// - `Default`：全放行；
+    /// - `Plan`：写类工具全禁；
+    /// - `Preset`：roster 外全禁（白名单），且 `read_only` 时 roster 内的写类工具也禁；
+    ///   预设名解析不到（理论上只在手改库时出现）→ **全禁**，绝不静默放行。
     pub fn blocked(self, tool: &str) -> bool {
-        self.readonly() && is_mutating(tool)
+        match self {
+            Self::Default => false,
+            Self::Plan => is_mutating(tool),
+            Self::Preset(name) => match crate::preset::get(name) {
+                Some(p) => !p.in_roster(tool) || (p.read_only && is_mutating(tool)),
+                None => true,
+            },
+        }
     }
 
     /// 执行期拒绝文案（**唯一实现**：`tools::pipeline` 与 `agent::execute_tool_round` 共用，
@@ -95,22 +137,25 @@ impl RunMode {
                 "本次任务是只读模式（plan），不允许调用 {tool}（会改变本机状态）。\
                  请改用读类工具完成查证；需要落地改动，由用户以默认模式重新提交该任务"
             ),
+            Self::Preset(name) => match crate::preset::get(name) {
+                Some(p) => format!(
+                    "本次任务是预设模式（{name}）：{}，不允许调用 {tool}。\
+                     需要更多能力时由用户切换模式后重新提交该任务。",
+                    p.description
+                ),
+                None => format!("不允许调用 {tool}（未知预设 {name}）"),
+            },
             Self::Default => format!("不允许调用 {tool}"),
         }
     }
 
     /// 提示词里的一句话说明。默认模式返回 `None`（不占上下文，也不向模型描述一个不存在的限制）。
     pub fn notice(self) -> Option<&'static str> {
-        if !self.readonly() {
-            return None;
+        match self {
+            Self::Default => None,
+            Self::Plan => Some(PLAN_NOTICE),
+            Self::Preset(name) => crate::preset::get(name).and_then(|p| p.notice),
         }
-        Some(
-            "本次任务是**只读模式（plan）**：`write_file` / `edit_file` / `run_command` / \
-             `run_background` / `kill_task` / `mcp_reconnect` 均不可用，调用了也会被拒绝。\
-             需要查证只能用读类工具（`read_file` / `list_dir`）；外部 MCP 与插件工具不受该限制，\
-             其副作用由各自提供方决定。\
-             产出方案而不是改动：把结论写进正文与 `finish_task` 的 summary，不要试图落地。",
-        )
     }
 }
 
@@ -188,6 +233,61 @@ mod tests {
             RunMode::parse_requested(Some("  plan  ")).unwrap(),
             RunMode::Plan
         );
+    }
+
+    /// 预设（极简模式）：请求可选中、落库往返一致、roster 外工具一律 blocked。
+    #[test]
+    fn 极简预设解析与roster拦截() {
+        let m = RunMode::parse_requested(Some("minimal")).unwrap();
+        assert_eq!(m, RunMode::Preset(crate::preset::MINIMAL));
+        assert_eq!(m.as_db(), Some("minimal"));
+        assert_eq!(RunMode::parse(Some("minimal")), m, "落库再读回必须一致");
+        assert!(m.readonly(), "极简是只读预设");
+        assert!(m.notice().unwrap().contains("极简"));
+
+        // roster 外（含读类之外的写/执行/子代理/后台）全部拒绝
+        for banned in [
+            "write_file",
+            "edit_file",
+            "run_command",
+            "run_background",
+            "wait_task",
+            "get_task_output",
+            "kill_task",
+            "spawn_subagent",
+            "use_skill",
+            "mcp_reconnect",
+        ] {
+            assert!(m.blocked(banned), "极简模式必须拒绝 {banned}");
+        }
+        // roster 内放行（含协议工具，否则任务无法正常收尾）
+        for allowed in [
+            "read_file",
+            "list_dir",
+            "search_code",
+            "ask_user_question",
+            "update_plan",
+            "finish_task",
+        ] {
+            assert!(!m.blocked(allowed), "极简模式必须放行 {allowed}");
+        }
+        // 拒绝文案带预设名与工具名
+        let reason = m.deny_reason("write_file");
+        assert!(
+            reason.contains("minimal") && reason.contains("write_file"),
+            "{reason}"
+        );
+    }
+
+    /// 预设名解析不到（手改库/未来删预设）时：读库宽容变默认，但一旦以 `Preset` 进入判定
+    /// 就全拒——绝不静默放行。
+    #[test]
+    fn 未知预设判定为全拒而读库宽容() {
+        assert_eq!(RunMode::parse(Some("ghost")), RunMode::Default);
+        let ghost = RunMode::Preset("ghost");
+        assert!(ghost.blocked("read_file"), "未知预设必须连读类也拒");
+        assert!(ghost.readonly(), "未知预设按只读处理");
+        assert!(RunMode::parse_requested(Some("ghost")).is_err());
     }
 
     #[test]

@@ -89,6 +89,7 @@ pub fn router() -> Router<SharedState> {
                 .post(tool_registry::add_tool)
                 .delete(tool_registry::remove_tool),
         )
+        .route("/api/presets", get(list_presets))
         // 项目级工具开关：**单项目**读写（目标工作区由前端按当前会话给出，见 [`tool_switch`]）
         .route(
             "/api/tools/policy",
@@ -1143,6 +1144,29 @@ async fn list_agents(
 /// 与 `gated`（该工具是否受开关管辖）。**判据与真实下发同源**（`ToolPolicy::is_allowed`）：
 /// 弹窗里标着「可用」却调不动、或反过来，都会让人以为开关没生效。不带 cwd 时不标注
 /// （旧调用方仍可正常用）。
+/// 全部可用预设（模式系统）：名称 / 说明 / 是否只读 / roster（`tools=null` 表示全量）。
+///
+/// 这是模式系统的**外部枚举面**：黑盒验收靠它确认 `minimal` 存在且 roster 与声明一致，
+/// 而不是去读内部结构体。
+async fn list_presets() -> Response {
+    let items: Vec<serde_json::Value> = crate::preset::builtin()
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "description": p.description,
+                "read_only": p.read_only,
+                "tools": p.tools,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({
+        "default": crate::preset::DEFAULT,
+        "presets": items,
+    }))
+    .into_response()
+}
+
 async fn list_tools(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<tool_switch::PolicyQuery>,
