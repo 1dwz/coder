@@ -37,6 +37,23 @@ const MINIMAL_NOTICE: &str = "本次任务是**极简模式（minimal）**：只
      插件工具——都不会下发，被幻觉调用也会被拒绝。\
      需要落地改动时，把方案与结论写进正文与 `finish_task` 的 summary，由用户切换模式后执行。";
 
+/// 极简预设**必须拒绝**的工具名（一条清单，两处测试共用，避免两份清单漂移）。
+///
+/// 只在测试编译时存在：它本身不影响运行行为，只是把「拒绝了哪些」的事实钉在一处。
+#[cfg(test)]
+pub(crate) const BANNED_FOR_MINIMAL: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "run_command",
+    "run_background",
+    "wait_task",
+    "get_task_output",
+    "kill_task",
+    "spawn_subagent",
+    "use_skill",
+    "mcp_reconnect",
+];
+
 /// 一个声明式预设。
 #[derive(Debug, Clone, Copy)]
 pub struct Preset {
@@ -126,18 +143,7 @@ mod tests {
             ]
         );
         let r = p.restriction();
-        for banned in [
-            "write_file",
-            "edit_file",
-            "run_command",
-            "run_background",
-            "wait_task",
-            "get_task_output",
-            "kill_task",
-            "spawn_subagent",
-            "use_skill",
-            "mcp_reconnect",
-        ] {
+        for banned in BANNED_FOR_MINIMAL {
             assert!(!r.permits(banned), "minimal 不得放行 {banned}");
         }
         assert!(p.read_only);

@@ -267,29 +267,16 @@ mod tests {
         assert!(m.notice().unwrap().contains("极简"));
 
         // roster 外（含读类之外的写/执行/子代理/后台）全部拒绝
-        for banned in [
-            "write_file",
-            "edit_file",
-            "run_command",
-            "run_background",
-            "wait_task",
-            "get_task_output",
-            "kill_task",
-            "spawn_subagent",
-            "use_skill",
-            "mcp_reconnect",
-        ] {
+        for banned in crate::preset::BANNED_FOR_MINIMAL {
             assert!(m.blocked(banned), "极简模式必须拒绝 {banned}");
         }
-        // roster 内放行（含协议工具，否则任务无法正常收尾）
-        for allowed in [
-            "read_file",
-            "list_dir",
-            "search_code",
-            "ask_user_question",
-            "update_plan",
-            "finish_task",
-        ] {
+        // roster 内放行（含协议工具，否则任务无法正常收尾）——名单取自声明本身，
+        // 不在这里再抄一份（两份清单必然漂移）。
+        for allowed in crate::preset::get(crate::preset::MINIMAL)
+            .unwrap()
+            .tools
+            .unwrap()
+        {
             assert!(!m.blocked(allowed), "极简模式必须放行 {allowed}");
         }
         // 拒绝文案带预设名与工具名
