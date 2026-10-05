@@ -192,6 +192,10 @@ export function BlockRenderer({ block, blocks }) {
       // 交互式工具（ask_user_question）要拿 run_id 去 POST 回答；它是后端随工具块下发的
       // （`data.run_id`），不是前端猜出来的。缺它时卡片会明确说明无法提交。
       run_id: d.run_id,
+      // 展示词汇（`card` 渲染意图）：后端 `tools::presentation` 投影，卡片类型由**工具语义**
+      // 决定（命令→terminal、写入→diff、搜索→search、读取→read）。前端不在多处硬编码同一张表，
+      // 未知/缺失时回落 `TOOL_META`（见 toolCards.jsx）。
+      presentation: d.presentation,
     }} />
   }
   if (block.type === 'subagent') return null

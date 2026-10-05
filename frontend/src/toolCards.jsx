@@ -38,6 +38,36 @@ const TOOL_META = {
   ask_user_question: { label: '询问用户', icon: 'question', kind: 'ask' },
 }
 
+/// 展示词汇（`card` 渲染意图）→ 卡片表现的映射。
+///
+/// 键是**后端** `crates/app/src/tools/presentation.rs::card_of` 发出的字面值（唯一来源）；
+/// 前端不再各自维护一份「哪个工具是哪种卡片」的判据（那必然与后端漂移）。
+/// `TOOL_META` 仍负责**中文标签**（`card` 描述的是形态，不是名字），两者互补：
+/// 已知内置工具走 `TOOL_META`，形态由 `card` 校正；未知/外部工具只靠 `card` 也能拿到正确形态。
+///
+/// 未知 `card`（后端新增形态而这里未跟进）→ 不覆盖，静默回落 `TOOL_META`，绝不渲染坏卡片。
+export const CARD_HINTS = {
+  terminal: { icon: 'terminal', kind: 'command', key: 'command' },
+  diff: { icon: 'pencil', kind: 'path', key: 'path' },
+  search: { icon: 'folder', kind: 'path', key: 'pattern' },
+  read: { icon: 'file', kind: 'path', key: 'path' },
+  generic: null,
+}
+
+/// 把后端下发的 `presentation`（`card` 渲染意图）合并进工具元数据。
+///
+/// 合并规则（顺序即优先级）：`TOOL_META`（已知内置工具的**中文标签**）为底，
+/// `CARD_HINTS[card]` 覆盖**形态**（icon/kind/key）。这样：
+/// - 已知工具：名字不变，形态由后端校正（与后端 `card_of` 同源）；
+/// - 外部/未知工具（`TOOL_META` 缺项）：也能靠 `card` 拿到正确形态；
+/// - `card` 缺失或未识别：逐字回落，行为与接线前完全一致。
+function mergePresentation(meta, presentation) {
+  const card = presentation && typeof presentation === 'object' ? presentation.card : null
+  const hint = card ? CARD_HINTS[card] : null
+  if (!hint) return meta
+  return { ...meta, icon: hint.icon, kind: hint.kind || meta.kind, key: hint.key || meta.key }
+}
+
 /// 旧版历史记录的 tool 消息没存 tool_args，从同组 assistant 消息的 tool_calls 里按 call_id 回填，
 /// 让刷新/重开会话后工具行仍能显示执行了什么命令。
 export function backfillToolArgs(msgs) {
@@ -439,8 +469,11 @@ function AskAnswers({ lines }) {
 export const ToolRow = React.memo(function ToolRow({ msg }) {
   const args = parseJson(msg.tool_args) || {}
   const external = TOOL_META[msg.tool_name] ? null : parseExternalToolName(msg.tool_name)
-  const meta = TOOL_META[msg.tool_name]
-    || { label: external ? external.label : (msg.tool_name || '工具'), icon: 'tool', kind: 'path', key: 'path' }
+  const meta = mergePresentation(
+    TOOL_META[msg.tool_name]
+      || { label: external ? external.label : (msg.tool_name || '工具'), icon: 'tool', kind: 'path', key: 'path' },
+    msg.presentation,
+  )
   const Icon = TOOL_ICONS[meta.icon] || IcoWrench
   const res = parseJson(msg.tool_result)
   const failed = res && res.ok === false
