@@ -51,11 +51,24 @@ pub struct Preset {
 }
 
 impl Preset {
-    /// 该工具是否在 roster 内（`tools: None` 视为全通过）。
-    pub fn in_roster(&self, tool: &str) -> bool {
-        match self.tools {
-            None => true,
-            Some(list) => list.contains(&tool),
+    /// 本预设对应的作用域限制（`allow` = roster；`read_only` 时额外 deny 写类）。
+    ///
+    /// 与 [`crate::run_mode::RunMode::restriction`] 同源：这里的 `tools: None` 表示
+    /// **不限 allow**（不是空白名单），空 roster 必须用 `Some(&[])` 表达。
+    pub fn restriction(&self) -> crate::tools::restriction::ToolRestriction {
+        use crate::tools::restriction::ToolRestriction;
+        let base = match self.tools {
+            None => ToolRestriction::open(),
+            Some(list) => ToolRestriction::allow_only(list.iter().map(|s| (*s).to_string())),
+        };
+        if self.read_only {
+            base.and_deny(
+                crate::run_mode::MUTATING_TOOLS
+                    .iter()
+                    .map(|s| (*s).to_string()),
+            )
+        } else {
+            base
         }
     }
 }
@@ -112,6 +125,7 @@ mod tests {
                 "finish_task"
             ]
         );
+        let r = p.restriction();
         for banned in [
             "write_file",
             "edit_file",
@@ -124,7 +138,7 @@ mod tests {
             "use_skill",
             "mcp_reconnect",
         ] {
-            assert!(!p.in_roster(banned), "minimal 不得含 {banned}");
+            assert!(!r.permits(banned), "minimal 不得放行 {banned}");
         }
         assert!(p.read_only);
     }
@@ -134,7 +148,7 @@ mod tests {
         let p = get(DEFAULT).unwrap();
         assert!(p.tools.is_none());
         assert!(!p.read_only);
-        assert!(p.in_roster("write_file"));
+        assert!(p.restriction().permits("write_file"));
     }
 
     #[test]
@@ -170,7 +184,8 @@ mod tests {
             "极简 roster 是绝对白名单，不得宣称外部工具不受限: {notice}"
         );
         assert!(notice.contains("MCP"), "必须点名外部工具也被剔除: {notice}");
-        assert!(!p.in_roster("mcp__github__search_code"));
-        assert!(!p.in_roster("ex__plugin__do_it"));
+        let r = p.restriction();
+        assert!(!r.permits("mcp__github__search_code"));
+        assert!(!r.permits("ex__plugin__do_it"));
     }
 }

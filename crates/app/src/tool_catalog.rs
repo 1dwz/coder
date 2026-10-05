@@ -99,6 +99,7 @@ pub fn apply_pipeline(
     if defs.len() != before {
         tracing::debug!(
             removed = before - defs.len(),
+            restrictive = mode.readonly() || policy.is_restrictive(),
             "下发闸门：已从下发集合中剔除不允许的工具"
         );
     }

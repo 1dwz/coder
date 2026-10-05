@@ -112,21 +112,36 @@ impl RunMode {
         }
     }
 
-    /// 该工具在本模式下是否禁止。
+    /// 本模式对工具集合的限制（[`crate::tools::restriction::ToolRestriction`]）。
     ///
-    /// - `Default`：全放行；
-    /// - `Plan`：写类工具全禁；
-    /// - `Preset`：roster 外全禁（白名单），且 `read_only` 时 roster 内的写类工具也禁；
-    ///   预设名解析不到（理论上只在手改库时出现）→ **全禁**，绝不静默放行。
-    pub fn blocked(self, tool: &str) -> bool {
+    /// **唯一判据源**：`blocked` / `deny_reason` 与下发侧 `apply_pipeline` 都从这里派生，
+    /// 因此「预设的 allow 名单」与「plan 的 deny 写类」在语义上合并为一处：
+    ///
+    /// - `Default` → 不限制；
+    /// - `Plan` → deny 掉写类工具（[`MUTATING_TOOLS`]）；
+    /// - `Preset(n)` → `allow` 取预设 roster（`tools: None` 则不限）；`read_only` 时
+    ///   额外 deny 写类（即「roster ∩ 非写类」）；
+    /// - 预设名解析不到 → `allow` 空集 = **全拒**（绝不静默放行）。
+    pub fn restriction(self) -> crate::tools::restriction::ToolRestriction {
+        use crate::tools::restriction::ToolRestriction;
         match self {
-            Self::Default => false,
-            Self::Plan => is_mutating(tool),
+            Self::Default => ToolRestriction::open(),
+            Self::Plan => {
+                ToolRestriction::deny_only(MUTATING_TOOLS.iter().map(|s| (*s).to_string()))
+            }
             Self::Preset(name) => match crate::preset::get(name) {
-                Some(p) => !p.in_roster(tool) || (p.read_only && is_mutating(tool)),
-                None => true,
+                Some(p) => p.restriction(),
+                None => ToolRestriction::allow_only(Vec::<String>::new()),
             },
         }
+    }
+
+    /// 该工具在本模式下是否禁止。
+    ///
+    /// 判据唯一来自 [`RunMode::restriction`]：`Default` 全放行；`Plan` 拒写类；
+    /// `Preset` 拒 roster 外（及只读预设下的写类）；未知预设名**全拒**。
+    pub fn blocked(self, tool: &str) -> bool {
+        !self.restriction().permits(tool)
     }
 
     /// 执行期拒绝文案（**唯一实现**：`tools::pipeline` 与 `agent::execute_tool_round` 共用，
@@ -169,17 +184,23 @@ impl RunMode {
 /// 判据用白名单而不是黑名单：新加的内置工具默认按**只读**归类，但
 /// `内置工具全部被显式分类` 测试会遍历全部内置工具名，漏分类即红——
 /// 既不会悄悄放行写工具，也不会误伤读工具。
-fn is_mutating(name: &str) -> bool {
-    matches!(
-        name,
-        "write_file"
-            | "edit_file"
-            | "run_command"
-            | "run_background"
-            | "kill_task"
-            | "mcp_reconnect"
-    )
-}
+/// 「会改变本机状态」的内置工具名（唯一清单）。
+///
+/// 只列**内置工具的规范名**：外部工具一律带命名空间前缀（`mcp__server__tool` / `ex__插件__工具`），
+/// 而 `tool_catalog` 已保证外部工具不得占用内置名（影子检测），因此命中的一定是宿主自己实现的
+/// 那个工具——不存在「远端工具恰好叫 write_file」这种绕过口。
+///
+/// 判据用白名单而不是黑名单：新加的内置工具默认按**只读**归类，但
+/// `内置工具全部被显式分类` 测试会遍历全部内置工具名，漏分类即红——
+/// 既不会悄悄放行写工具，也不会误伤读工具。
+pub const MUTATING_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "run_command",
+    "run_background",
+    "kill_task",
+    "mcp_reconnect",
+];
 
 #[cfg(test)]
 mod tests {

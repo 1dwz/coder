@@ -32,6 +32,15 @@ impl GateDecision {
 }
 
 /// 有序门禁链。
+///
+/// 构造时把**任务级**（模式 / 预设 roster）与*/// 有序门禁链。
+///
+/// 两段判据，职责不重叠：
+/// 1. **任务级**（模式 / 预设 roster）——名字集合语义，由 [`RunMode::restriction`] 表达；
+/// 2. **项目级**（`.coder/tools.json`）——内置轴是名字集合，MCP / 插件轴是**前缀 + 清单**
+///    语义（`mcp__*` 里只有清单内的放行，但清单外的名字无法枚举），因此交给
+///    [`ToolPolicy::deny_reason`]（它已内置前缀分流）。强行把项目级折进名字集合
+///    会漏掉 MCP / 插件，反而制造「下发集合与开关面各算一遍」的回归。
 pub struct Pipeline<'a> {
     mode: RunMode,
     policy: &'a ToolPolicy,
@@ -44,9 +53,10 @@ impl<'a> Pipeline<'a> {
 
     /// 裁定一次调用（或一个待下发的定义）。
     ///
-    /// `canonical` 是归一化后的规范名，`raw` 是调用方给的原始名。
+    /// 先按任务级名字集合，再按策略的前缀分流（两个名字都问一次：`canonical` 让内置
+    /// 变形名归位，`raw` 保 MCP 原全名能精确路由）。
     pub fn check(&self, canonical: &str, raw: &str) -> GateDecision {
-        if self.mode.blocked(canonical) {
+        if !self.mode.restriction().permits(canonical) {
             return GateDecision {
                 canonical: canonical.to_string(),
                 reason: Some(self.mode.deny_reason(canonical)),
@@ -100,6 +110,7 @@ mod tests {
         let p = Pipeline::new(RunMode::Default, &policy);
         assert!(p.check("read_file", "read_file").allowed());
         assert!(!p.check("edit_file", "edit_file").allowed());
+        // 协议工具与插件工具恒放行（不在收窄面内）
         assert!(p.check("finish_task", "finish_task").allowed());
         assert!(p.check("ex__plugin__do_it", "ex__plugin__do_it").allowed());
     }

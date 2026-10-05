@@ -1185,6 +1185,15 @@ async fn execute_tool_round(
                 "run_id": sink.run_id(),
                 "tool": call.function.name,
                 "args": args,
+                // 展示词汇（card 渲染意图）：卡片类型由工具语义决定，是宿主事实，
+                // 收敛到后端才不会让每个客户端各写一遍。见 `tools::presentation`。
+                "presentation": crate::tools::presentation::presentation_of(
+                    &resolve_builtin_tool(&call.function.name)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| normalize_fs_tool_name(&call.function.name)),
+                    &args,
+                    true,
+                ),
             }),
         }) {
             return false; // DB 故障：以 error 收尾（非连接断开，任务不再被客户端影响）

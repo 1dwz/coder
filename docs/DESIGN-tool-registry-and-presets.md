@@ -144,23 +144,31 @@ impl ToolRegistry {
 }
 ```
 
-`ToolRestriction`（D3）：
+`ToolRestriction`（D3，实现于 `crates/app/src/tools/restriction.rs`）：
 
 ```rust
 pub struct ToolRestriction {
-    pub allow: Option<BTreeSet<String>>,   // Some ⇒ 只保留其中的全局工具
-    pub deny: Option<BTreeSet<String>>,    // 与 allow 求交后再移除
+    pub allow: Option<BTreeSet<String>>,   // Some ⇒ 只保留其中（Some(空集) = 一个都不许）
+    pub deny: Option<BTreeSet<String>>,    // 与 allow 无关，命中即拒（deny 压过 allow）
 }
 impl ToolRestriction {
-    pub fn permits(&self, name: &str) -> bool;   // allow(缺省=全通过) && !deny
-    pub fn intersect(&self, other: &Self) -> Self;
+    pub fn permits(&self, name: &str) -> bool;
+    pub fn and_deny<I: IntoIterator<Item = S>, S: Into<String>>(self, names: I) -> Self;
 }
-/// 装配期应用：只作用域**继承来的**（内置/MCP/插件）工具；作用域内注册不受限。
-pub fn apply_restriction(defs: &mut Vec<common::ToolDef>, r: &ToolRestriction);
 ```
 
-M1 范围内 `ToolRestriction` 先由 preset 的 `tools` 白名单驱动（单一生产者）；
-M3 扩展为「每个会话可叠加自定义 allow/deny」，并补 `.coder/tools.json` 的映射。
+**唯一使用点**：任务级判据由 [`crate::run_mode::RunMode::restriction`] 构造
+（`Default` = 不限；`Plan` = deny 写类；`Preset` = allow roster，`read_only` 时再 deny 写类；
+未知预设 = `allow(空集)` = **全拒**），`Pipeline::check` 在**下发期与执行期共用**它。
+
+**为什么项目级（`.coder/tools.json`）不折进这个名字集合**（实现中已踩过这个坑）：
+策略的内置轴是名字集合，但 MCP 轴是「前缀 + 清单」语义（`mcp__*` 里只有清单内的放行，
+而清单外的名字**无法枚举**），插件轴完全不受策略约束。把项目级强行折进名字集合会漏掉
+MCP / 插件，反而制造「下发集合与开关面各算一遍」的回归（实测：3 条既有测试变红）。
+因此 `Pipeline::check` 是两段：先任务级名字集合，再 [`ToolPolicy::deny_reason`]（已内置前缀分流）。
+
+M1 范围外：M3 只把「模式 / 预设 → 名字集合」这一半收敛为唯一类型，
+**不做**「每个会话叠加自定义 allow/deny」——那需要会话级配置载体，列入后续目标。
 
 动态工具的执行：`BuiltinTools::dispatch` 在未知名字处先问注册表；动态工具返回
 `{"ok":true,"output":"动态工具 <name> 已执行（args=<json>)"}`。**明确记入不做清单**：
@@ -190,9 +198,9 @@ resolve(raw) → 归一化规范名（resolve_builtin_tool → normalize_fs_tool
 
 | gate | 来源 | 现状位置 |
 |---|---|---|
-| `RunModeGate` | `RunMode::blocked` + 文案 | `tool_catalog::apply_run_mode` + `verdict` |
-| `ToolPolicyGate` | `ToolPolicy::deny_reason` | `tool_catalog::apply_tool_policy` + `verdict` |
-| `PresetRosterGate` | `Preset.tools` | 新增（M2） |
+| `RunModeGate`（含预设 roster） | `RunMode::restriction` + `deny_reason` | `tool_catalog::apply_pipeline`（下发）+ `Pipeline::check`（执行） |
+| `ToolPolicyGate` | `ToolPolicy::deny_reason`（前缀分流 MCP/插件） | 同上 |
+| 动态工具 | `ToolRegistry` 名字集合 | `BuiltinTools::dispatch`（stub 执行体） |
 
 **两道闸门必须成对**（下发侧 `apply_*` + 执行侧 gate），这是现有系统里已用血换来的
 不变量（`.coder/memory/工具开关子系统.md`「两道闸门必须成对」），本次改造**不得**退化为只有一侧。
@@ -235,7 +243,7 @@ resolve(raw) → 归一化规范名（resolve_builtin_tool → normalize_fs_tool
 |---|---|---|
 | M1 | `tool_catalog::append_conditional_defs` + `BuiltinTools::all_defs` 的收集结果灌进 `ToolRegistry`；`/api/tools` 与 `run_exec` 装配读注册表；动态注册/注销 API | D1 |
 | M2 | `pipeline.rs` gate 链；`apply_run_mode`/`apply_tool_policy`/`verdict` 改为共用同一 gate 实例；补 `PresetRosterGate` | D2 |
-| M3 | `ToolRestriction` 接入 preset 白名单 + 会话级叠加；`.coder/tools.json` 映射为 restriction | D3 |
+| M3 | `ToolRestriction` 成为模式/预设的唯一判据（`RunMode::restriction`）；项目级仍走前缀分流 | D3 |
 | M4 | `preset.rs` + `RunMode::Preset` + `GET /api/presets` + `mode=minimal` 全链路（DB/队列/子代理/重试透传） | D4/D5 |
 | M5 | 展示词汇后端投影 + `ToolPresentationMode` 声明切换点 + 前端最小接线 | D6 |
 | M6 | 契约定稿、`.coder/memory/` 更新、黑盒脚本连续 2 次 PASS | D8 |
