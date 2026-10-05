@@ -17,6 +17,7 @@ pub const TOOL_NAME: &str = "finish_task";
 const MAX_SUMMARY_CHARS: usize = 4000;
 
 pub fn tool_def() -> common::ToolDef {
+    use crate::tools::schema::{params_object, string};
     common::ToolDef {
         name: TOOL_NAME.into(),
         description: "结束当前任务。只有调用本工具后会话才会正常收尾；\
@@ -24,15 +25,11 @@ pub fn tool_def() -> common::ToolDef {
                       简单问答、已经交付完整结果、或确实无法继续时才调用。\
                       还有未完成的查证/编码/测试时禁止调用。"
             .into(),
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "summary": {
-                    "type": "string",
-                    "description": "给用户看的最终结论或交付说明（可空：已在正文里写完时不必重复）"
-                }
-            }
-        }),
+        parameters: params_object(&[(
+            "summary",
+            string().desc("给用户看的最终结论或交付说明（可空：已在正文里写完时不必重复）"),
+            false,
+        )]),
     }
 }
 

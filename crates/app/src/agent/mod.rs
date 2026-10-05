@@ -526,7 +526,7 @@ pub(crate) async fn build_tool_defs(
         .into_iter()
         .map(|s| s.name)
         .collect();
-    let mut defs = state.tools.all_defs();
+    let mut defs = state.tools.registered_defs();
     defs.extend(state.mcp.tool_defs().await);
     defs.extend(state.plugins.tool_defs().await);
     // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）

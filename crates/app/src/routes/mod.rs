@@ -19,6 +19,7 @@ use crate::state::SharedState;
 mod mcp_plugins;
 mod runs;
 mod tasks;
+mod tool_registry;
 /// 项目级工具开关端点（单项目读写 + 全局聚合），从本文件抽出：
 /// 这组端点是**配置管理面**，与对话/任务主链路无关（同 [`mcp_plugins`] 的划分理由）。
 ///
@@ -82,7 +83,12 @@ pub fn router() -> Router<SharedState> {
         .route("/api/tasks", get(tasks::list_tasks))
         .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
         .route("/api/settings", get(get_settings).put(put_settings))
-        .route("/api/tools", get(list_tools))
+        .route(
+            "/api/tools",
+            get(list_tools)
+                .post(tool_registry::add_tool)
+                .delete(tool_registry::remove_tool),
+        )
         // 项目级工具开关：**单项目**读写（目标工作区由前端按当前会话给出，见 [`tool_switch`]）
         .route(
             "/api/tools/policy",
@@ -1160,6 +1166,17 @@ async fn list_tools(
         }
         builtin.push(serde_json::json!({ "name": d.name, "description": d.description }));
     }
+    // 标注动态注册工具：前端/黑盒据此区分「内置工具」与「运行期注册」。
+    for v in builtin.iter_mut() {
+        let Some(name) = v.get("name").and_then(|n| n.as_str()).map(str::to_string) else {
+            continue;
+        };
+        if state.tools.is_dynamic_tool(&name) {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("dynamic".into(), serde_json::json!(true));
+            }
+        }
+    }
     if let Some(policy) = &policy {
         let gated = crate::tool_policy::gated_names();
         for v in builtin.iter_mut() {
@@ -1209,6 +1226,8 @@ async fn list_tools(
         "tools": builtin,
         "mcp_tools": mcp,
         "plugin_tools": plugin_tools,
+        // 动态注册工具名：与内置清单里的 `dynamic:true` 标记配合，便于黑盒/前端区分来源。
+        "dynamic_tools": state.tools.dynamic_tool_names(),
         // 标注来源：project = 该工作区的 tools.json；default = 无文件（不裁剪）；
         // null = 本次请求没带 cwd，未做标注（前端不得把「没有该字段」当成「全部可用」）
         "policy_source": policy.as_ref().map(|p| match p.source() {

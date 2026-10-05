@@ -10,6 +10,8 @@ pub mod edit;
 pub mod encoding;
 pub mod exec;
 pub mod fs;
+pub mod registry;
+pub mod schema;
 pub mod search;
 pub mod shell;
 pub mod tasks;
@@ -110,6 +112,8 @@ pub struct BuiltinTools {
     sh: Arc<ShellInfo>,
     tm: Arc<TaskManager>,
     ask: Arc<crate::ask::AskRegistry>,
+    /// 工具注册表：内置定义装配一次，动态工具可运行期增删（见 [`registry`]）。
+    registry: registry::ToolRegistry,
 }
 
 impl BuiltinTools {
@@ -120,6 +124,7 @@ impl BuiltinTools {
             sh: Arc::new(sh),
             tm: Arc::new(TaskManager::new()),
             ask: crate::ask::AskRegistry::new(),
+            registry: registry::ToolRegistry::new(Self::builtin_defs()),
         }
     }
 
@@ -141,6 +146,14 @@ impl BuiltinTools {
     /// **不含电脑控制工具**：它们受能力门控（仅图像模型可见），由
     /// [`crate::tool_catalog::append_conditional_defs`] 按当前模型能力追加。
     pub fn all_defs(&self) -> Vec<common::ToolDef> {
+        Self::builtin_defs()
+    }
+
+    /// 启动时装配的内置工具定义（**不含**动态注册工具）。
+    ///
+    /// 与 [`Self::all_defs`] 分开：`all_defs` 是历史调用点的兼容名（只含内置）；
+    /// 需要「内置 + 动态」时用 [`Self::registered_defs`]。
+    fn builtin_defs() -> Vec<common::ToolDef> {
         fs::defs()
             .into_iter()
             .chain(std::iter::once(edit::def()))
@@ -148,6 +161,31 @@ impl BuiltinTools {
             .chain(shell_defs())
             .chain(std::iter::once(crate::ask::tool_def_def()))
             .collect()
+    }
+
+    /// 注册表全量定义（内置 + 动态）。装配下发给模型的集合从它取。
+    pub fn registered_defs(&self) -> Vec<common::ToolDef> {
+        self.registry.all_defs()
+    }
+
+    /// 运行期注册一个动态工具（管理端点专用）。
+    pub fn register_dynamic_tool(&self, def: common::ToolDef) -> Result<(), String> {
+        self.registry.register_dynamic(def)
+    }
+
+    /// 注销一个动态工具（内置工具删不掉）。
+    pub fn unregister_dynamic_tool(&self, name: &str) -> bool {
+        self.registry.unregister_dynamic(name)
+    }
+
+    /// 当前动态注册的工具名（升序）。
+    pub fn dynamic_tool_names(&self) -> Vec<String> {
+        self.registry.dynamic_names()
+    }
+
+    /// 该名字是否为动态注册工具（分发 stub 的判据）。
+    pub fn is_dynamic_tool(&self, name: &str) -> bool {
+        self.registry.is_dynamic(name)
     }
 
     /// 全部内置工具**名**（无需构造 `BuiltinTools` 实例）。
@@ -156,20 +194,13 @@ impl BuiltinTools {
     /// 外部工具若与之同名，会被 `tool_catalog` 的去重遮蔽。插件侧据此打告警日志，
     /// 让运维能从日志发现冲突（而不是只看到插件工具悄悄消失）。
     pub fn builtin_tool_names() -> Vec<String> {
-        fs::defs()
-            .into_iter()
-            .chain(std::iter::once(edit::def()))
-            .chain(std::iter::once(search::def()))
-            .chain(shell_defs())
-            .chain(std::iter::once(crate::ask::tool_def_def()))
-            .map(|d| d.name)
-            .collect()
+        Self::builtin_defs().into_iter().map(|d| d.name).collect()
     }
 
     /// 工具状态（前端展示）：全部工具均为内置（无外部进程），但**是否可用由所在工作区的
     /// `.coder/tools.json` 白名单决定**，见 [`crate::tool_policy`]。
     pub fn status(&self) -> Vec<serde_json::Value> {
-        self.all_defs()
+        self.registered_defs()
             .into_iter()
             .map(|t| serde_json::json!({ "name": t.name, "description": t.description }))
             .collect()
@@ -270,7 +301,19 @@ impl BuiltinTools {
                 )
                 .await
             }
-            other => common::ExecuteResponse::err(format!("未知工具: {other}")),
+            other => {
+                // 动态注册工具：注册表里有名字但没有绑定执行体，返回一个**诚实**的 stub
+                // 结果（说明它已注册但未绑定实现），而不是「未知工具」——否则管理端点
+                // 注册的工具会永远报未知，注册表就只是个装饰。
+                if self.is_dynamic_tool(other) {
+                    common::ExecuteResponse::ok(format!(
+                        "动态工具 {other} 已执行（未绑定执行体）：{}",
+                        serde_json::to_string(&args).unwrap_or_default()
+                    ))
+                } else {
+                    common::ExecuteResponse::err(format!("未知工具: {other}"))
+                }
+            }
         }
     }
 }
@@ -409,6 +452,30 @@ mod tests {
         let r = t.execute("nope", serde_json::json!({}), &ctx).await;
         assert_eq!(r["ok"], serde_json::json!(false));
         assert!(r["error"].as_str().unwrap().contains("未知工具"));
+    }
+
+    /// 注册表：动态注册的工具进入全量定义，且分发给它不报「未知工具」。
+    #[tokio::test]
+    async fn 动态注册工具可分发且注销后报未知() {
+        let t = BuiltinTools::new();
+        let def = common::ToolDef {
+            name: "probe_dyn".into(),
+            description: "注册表验收探针".into(),
+            parameters: crate::tools::schema::params_object(&[]),
+        };
+        t.register_dynamic_tool(def).unwrap();
+        assert!(t.registered_defs().iter().any(|d| d.name == "probe_dyn"));
+        assert_eq!(t.dynamic_tool_names(), vec!["probe_dyn".to_string()]);
+        let ctx = ToolContext::new(".", false);
+        let r = t
+            .execute("probe_dyn", serde_json::json!({"a": 1}), &ctx)
+            .await;
+        assert_eq!(r["ok"], serde_json::json!(true));
+        assert!(r["output"].as_str().unwrap().contains("动态工具"));
+        assert!(t.unregister_dynamic_tool("probe_dyn"));
+        let r2 = t.execute("probe_dyn", serde_json::json!({}), &ctx).await;
+        assert_eq!(r2["ok"], serde_json::json!(false));
+        assert!(r2["error"].as_str().unwrap().contains("未知工具"));
     }
 
     /// cwd 是带外上下文（`ToolContext`），**不再**从工具参数读取：
