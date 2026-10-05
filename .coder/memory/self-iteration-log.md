@@ -34,7 +34,9 @@
 | 数据库 schema / 回收 | `database-schema.md` |
 | 数据丢失取证 | `数据库丢失取证.md` |
 | 局域网对外访问 / 访问口令 | `局域网访问鉴权.md` |
-| 运行模式 / 只读（plan）门禁 | `运行模式与只读门禁.md` |
+| 运行模式 / 只读（plan） / 预设（minimal） | `运行模式与只读门禁.md` |
+| 工具注册表 / 动态注册 / 三道门禁 | `工具开关子系统.md` |
+| 工具系统与模式系统设计契约（施工图） | `docs/DESIGN-tool-registry-and-presets.md` |
 | 项目级工具开关 / 工具白名单 | `工具开关子系统.md` |
 | 文件快照 / 撤销本次任务的改动 | `文件快照与撤销.md` |
 | 任务何时算结束（finish_task） | `agent-run-lifecycle.md` |

@@ -520,10 +520,24 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 
 
-## 2.9 运行模式：默认 / 只读（plan）
+## 2.9 运行模式：默认 / 只读（plan）/ 预设（模式系统）
 
-每条任务可以是**全能力**（默认）或**只读**。用途有二：先看现状拿方案、落地由人确认；
-以及让不受信任的输入源跑一遍分析而不担心本机被改。实现见 `crates/app/src/run_mode.rs`。
+每条任务可以是**全能力**（默认）、**只读**或一个**预设**（如 `minimal` 极简）。
+用途有三：全能力日常干活；只读/预设先看现状拿方案、落地由人确认；以及让不受信任的输入源
+跑一遍分析而不担心本机被改。实现见 `crates/app/src/run_mode.rs` 与 `crates/app/src/preset.rs`。
+
+请求体中 `mode` 字段的取值：省略/空/`"default"` = 全能力；`"plan"` = 只读；
+预设名（如 `"minimal"`）= 该预设的 roster 白名单；其他 → 400。
+可用模式清单由 **`GET /api/presets`** 下发（前端不硬编码）：
+
+| 预设 | read_only | roster |
+|---|---|---|
+| `default` | false | `null`（全量） |
+| `minimal` | true | `read_file` / `list_dir` / `search_code` / `ask_user_question` / `update_plan` / `finish_task` |
+
+模式落在 `runs.mode` 列（`NULL` / `"plan"` / `"minimal"`；无新增列、无 DB 迁移），
+因此排队、重试、子代理派发**天然继承**。判据唯一源：`RunMode::restriction()`，
+由 `tools::pipeline::Pipeline` 在**下发期与执行期共用**。
 
 ### 只读模式禁止什么
 
@@ -532,9 +546,12 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 `get_task_output`…）与 `update_plan` / `finish_task` / `spawn_subagent` / `ask_user_question`
 不受影响（提问只作用于人的注意力，不改本机任何状态——只读模式下恰恰最需要它）。
 
-> **边界（如实声明）**：外部 MCP 与插件工具**不在**本模式约束内。宿主无从判断某个远端工具
+> **边界（如实声明）**：**只读模式**不约束外部 MCP 与插件工具。宿主无从判断某个远端工具
 > 是否只读（一个叫 `search` 的工具完全可能去删数据），因此声称"只读模式什么都改不了"是假的。
 > 提示词里的说明段与本文都按这个口径写。
+>
+> **预设不一样**：预设的 roster 是**绝对白名单**，`mcp__*` / `ex__*` 也按名字被剔除——
+> `minimal` 不写「外部工具不受限」那句，否则与执行不一致。
 
 ### 五条保证，缺一条就是假保证
 
@@ -720,8 +737,8 @@ curl -X PUT http://127.0.0.1:7610/api/tools/policy \
 逐条的可用 / 未启用标注在**同一页的**「📋 工具与能力」分区里（判据与真实下发同源；
 未打开会话时不标注，也不画绿点）。两者同页是有意的：开关与它造成的后果必须在同一屏上互相印证。
 
-实现见 `crates/app/src/tool_policy.rs`（判据与读写）、`tool_catalog::apply_tool_policy`（装配期过滤）、
-`agent/mod.rs` 的 `deny_reason`（执行期第二道，按规范名与**原始名**各判一次）。
+实现见 `crates/app/src/tool_policy.rs`（判据与读写）、`tool_catalog::apply_pipeline`（下发期过滤）、
+`tools::pipeline::Pipeline::check`（执行期第二道，与下发期共用；按规范名与**原始名**各判一次）。
 细节与不变量见 `.coder/memory/工具开关子系统.md`。
 
 ---

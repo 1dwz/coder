@@ -20,9 +20,10 @@
 | `GET /api/tools` | 200，16 个内置（含未下发但已注册的 `use_skill`） |
 | 对照（`plan` + mock 回 `write_file` 幻觉调用） | `MOCK_WRITE.txt` **未创建** → 执行侧兜底在 plan 下已生效 |
 
-代码现状：门禁是**两套独立实现**（装配期 `tool_catalog::apply_run_mode` L87 +
+代码现状（**改造前**，2026-10-05）：门禁是**两套独立实现**（装配期 `tool_catalog::apply_run_mode` L87 +
 `apply_tool_policy` L115；执行期 `agent::execute_tool_round` 的 `verdict` 闭包
-L1214~1229），无注册表、无流水线、无 preset。
+L1214~1229），无注册表、无流水线、无 preset。本文件下方的组件契约已按 M1~M5
+**落地后的实际形态**修订（实现路径以代码为准）。
 
 ### 1.2 目标（可观测）
 
@@ -242,7 +243,7 @@ resolve(raw) → 归一化规范名（resolve_builtin_tool → normalize_fs_tool
 | 步 | 内容 | 交付物 |
 |---|---|---|
 | M1 | `tool_catalog::append_conditional_defs` + `BuiltinTools::all_defs` 的收集结果灌进 `ToolRegistry`；`/api/tools` 与 `run_exec` 装配读注册表；动态注册/注销 API | D1 |
-| M2 | `pipeline.rs` gate 链；`apply_run_mode`/`apply_tool_policy`/`verdict` 改为共用同一 gate 实例；补 `PresetRosterGate` | D2 |
+| M2 | `pipeline.rs` 的 `Pipeline::check` 成为下发/执行共用判据；补齐 `RunMode::deny_reason` | D2 |
 | M3 | `ToolRestriction` 成为模式/预设的唯一判据（`RunMode::restriction`）；项目级仍走前缀分流 | D3 |
 | M4 | `preset.rs` + `RunMode::Preset` + `GET /api/presets` + `mode=minimal` 全链路（DB/队列/子代理/重试透传） | D4/D5 |
 | M5 | 展示词汇后端投影 + `ToolPresentationMode` 声明切换点 + 前端最小接线 | D6 |
