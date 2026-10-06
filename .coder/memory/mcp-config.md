@@ -38,8 +38,8 @@
   排查时不要误以为是数据库或主流程故障。修复后应为 `200 + status=ok + degraded_because=[]`。
 - 查正确路径的方法：`Get-Command idalib-mcp`（本机命中的就是真正可用的那个），
   或 `uv tool list` 看安装清单。不要凭猜写旧 venv 路径。
-- 修复后已实测：`connected`，注册 **65 个工具**（`decompile` / `disasm` / `patch` /
-  `idb_open` / `survey_binary` 等）。
+- 修复后已实测：`connected`，注册 **66 个工具**（`decompile` / `disasm` / `patch` /
+  `idb_open` / `survey_binary` 等）。曾为 65，随 server 版本增减——**以 `GET /api/mcp/servers` 为准**，不要据本文写死。
 - 该 server 的存在是 `core_directives.rs`「完成态与交付物优先」小节里
   「桌面装有 IDA Professional 9.3、MCP 已配置 ida-pro-mcp」这条**事实框定**的依据，
   路径错了会让那条框定与实情不符，修好后勿再改回。
@@ -52,3 +52,18 @@
 - 工具均带 `mcp__web__` 前缀；**具体清单以 `GET /api/mcp/servers` 为准**，不要据本文写死。
 - API 密钥：`TAVILY_API_KEYS` 环境变量（逗号分隔）优先；否则用 `server.py::get_api_keys` 里的内置兜底密钥。
   客户端做**密钥轮换**：401/403 永久标 DEAD，429/5xx 换下一个；单密钥连续 3 次失败即 DEAD。
+
+## 提示词里注入的是「运行状态」，不是配置
+
+- 注入点：`agent/mod.rs::build_system_prompt`（约 2591 行），段名 `## MCP 连接状态`，`Priority::Low`。
+  它进的是 **context 段**（首轮 user 消息，落库 `kind='context'`），**不是 system 段**——system 段里没有任何 MCP 状态。
+- **只在存在未连接 server 时整段注入**（判据 `any_down`）。一旦注入，列出的是**全部** server（含已连接的）：
+  所以段首文案「以下外部 MCP server 未连接」底下出现 `- xxx（eager）：已连接，N 个工具` 是**正常形态**，不是 bug。
+- 每行只取 `name / lifecycle / status / 工具数量 / error` 五项：connected 写「已连接，N 个工具」，
+  failed 写「连接失败——{error}」（error 去换行后截断至 `MAX_MCP_ERROR_CHARS = 200`）。
+  最多列 `MAX_MCP_STATUS_ROWS = 20` 行，超出在段尾声明省略数。
+- **`mcp.json` 的配置内容（command / args / env / headers / url、API key）绝不进提示词**：
+  实测对线上 `data.db` 的 `kind='context'` 消息做子串比对，配置值零命中。
+  工具名也不进文字段，只经请求的 `tools` 字段下发。
+- system 段里与 MCP 有关的只有 `hard_facts.rs` 的**静态**条目（路径、顶层键 `mcpServers`、热重载语义、
+  命名空间前缀、`GET /api/mcp/servers` 端点）——逐字节稳定，不含任何动态状态。
