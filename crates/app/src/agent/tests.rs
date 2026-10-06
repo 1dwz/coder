@@ -2773,7 +2773,7 @@ async fn 非溢出错误只报错不动上下文() {
         mk("assistant", "第一轮回答"),
     ];
     let mut ids = vec![None, Some(msg_ids[0]), Some(msg_ids[1])];
-    let mut recovered = false;
+    let mut budget = crate::agent::compaction::RecoveryBudget::default();
 
     let ok = try_recover(
         &state,
@@ -2783,15 +2783,15 @@ async fn 非溢出错误只报错不动上下文() {
         &mut ids,
         &[],
         &sink,
-        &mut recovered,
+        &mut budget,
         &LlmError::Auth("401: bad key".into()),
     )
     .await;
 
     assert!(!ok, "认证失败不该进入重试（重试还是同一个 401）");
     assert!(
-        !recovered,
-        "没做任何恢复动作，也就不该消耗那唯一一次重试机会"
+        !budget.compact_used && !budget.retry_used,
+        "没做任何恢复动作，也就不该消耗任何一份配额"
     );
     assert_eq!(messages.len(), 3, "内存里的上下文必须一字未动");
     assert_eq!(ids.len(), 3, "messages 与 msg_ids 必须仍等长");
@@ -2857,7 +2857,7 @@ async fn 溢出错误仍会尝试压缩后重试() {
     let long = "很长".repeat(60);
     let mut messages = vec![mk("system", "S"), mk("user", &long), mk("user", &long)];
     let mut ids = vec![None, Some(first), None];
-    let mut recovered = false;
+    let mut budget = crate::agent::compaction::RecoveryBudget::default();
 
     let ok = try_recover(
         &state,
@@ -2867,13 +2867,17 @@ async fn 溢出错误仍会尝试压缩后重试() {
         &mut ids,
         &[],
         &sink,
-        &mut recovered,
+        &mut budget,
         &LlmError::Overflow("maximum context length".into()),
     )
     .await;
 
     assert!(ok, "溢出必须进入「压缩后重试」");
-    assert!(recovered, "唯一一次恢复机会被用掉");
+    assert!(budget.compact_used, "压缩那份配额被用掉");
+    assert!(
+        !budget.retry_used,
+        "原样重试那份配额不得被溢出消耗（两档独立，见 RecoveryBudget）"
+    );
     assert_eq!(
         messages.len(),
         ids.len(),
@@ -2881,6 +2885,123 @@ async fn 溢出错误仍会尝试压缩后重试() {
     );
     // 本用例只钉「溢出这一档确实走了恢复分支」。压缩到底裁没裁动，由
     // `硬裁剪后消息与id对齐且检查点在序列中` 那个用例负责，不在此处重复断言。
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **回归（本项目真实的功能退化）**：瞬时抖动不得吃掉「溢出压缩」那份配额。
+///
+/// 旧实现两档共用一份 `recovered_once`。后果实测可推：网关上抖一下（它确实会把上游
+/// 报错包成 `HTTP 200 + 内嵌 api_error`，见 `llm` 模块的内嵌错误处理）先消耗掉那唯一
+/// 一次机会；紧接着上下文真溢出时，`recovered_once` 已置位 → 直接以 error 终止任务，
+/// **而它本可以压缩后继续**。反之（先溢出再抖动）同样退化。
+///
+/// 本用例按真实时序驱动三件事：① 先把「原样重试」那份用掉；② 再报溢出，必须仍被
+/// 接受（不再直接终止）；③ 两份都用完后才终止。
+///
+/// 反向对照：把 `RecoveryBudget` 换回单个 bool（两档共用）→ 第 ② 步立即变红。
+#[tokio::test]
+async fn 瞬时抖动不消耗溢出压缩的配额() {
+    use crate::llm::{LlmConfig, LlmError};
+
+    let (state, dir) = test_state("recover-budget-independent");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let first = db
+        .insert_message(
+            &sid,
+            NewMessage {
+                role: "user",
+                content: Some("第一轮问题"),
+                ..NewMessage::default()
+            },
+        )
+        .unwrap()
+        .id;
+    let run = db.create_run(&sid, "配额独立", None, None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    let cfg = LlmConfig {
+        base_url: String::new(),
+        api_key: String::new(),
+        model: "mock".into(),
+        // 极小窗口：溢出时降级硬裁剪会真的丢历史（这正是「压缩那份配额」的代价）
+        context_window: 40,
+        max_tokens: 0,
+        vision: false,
+        session_id: sid.clone(),
+        thinking: crate::thinking::Plan::follow(),
+    };
+    let mk = |role: &str, content: &str| crate::llm::ChatMessage {
+        role: role.into(),
+        content: Some(content.into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    };
+    let long = "很长".repeat(60);
+    let mut messages = vec![mk("system", "S"), mk("user", &long), mk("user", &long)];
+    let mut ids = vec![None, Some(first), None];
+    let mut budget = crate::agent::compaction::RecoveryBudget::default();
+
+    // ① 瞬时抖动（Server 5xx）→ 原样重试一次
+    let ok = try_recover(
+        &state,
+        &cfg,
+        &sid,
+        &mut messages,
+        &mut ids,
+        &[],
+        &sink,
+        &mut budget,
+        &LlmError::Server("上游 502".into()),
+    )
+    .await;
+    assert!(ok, "瞬时故障应被接受（原样重试一次）");
+    assert!(budget.retry_used, "原样重试那份被用掉");
+    assert!(
+        !budget.compact_used,
+        "抖动不得消耗压缩配额——旧实现两档共用一份，这一步就会置位"
+    );
+
+    // ② 紧接着真溢出：**必须仍被接受**（旧实现在这里直接终止任务）
+    let ok = try_recover(
+        &state,
+        &cfg,
+        &sid,
+        &mut messages,
+        &mut ids,
+        &[],
+        &sink,
+        &mut budget,
+        &LlmError::Overflow("maximum context length".into()),
+    )
+    .await;
+    assert!(
+        ok,
+        "抖动过后遇到溢出仍必须能压缩重试（旧实现：配额已被抖动吃掉，任务当场死）"
+    );
+    assert!(budget.compact_used, "现在压缩那份才被用掉");
+    assert_eq!(
+        messages.len(),
+        ids.len(),
+        "压缩后 messages 与 msg_ids 必须仍等长"
+    );
+
+    // ③ 两档都用完后再遇溢出 → 才终止（防止无限循环）
+    let ok = try_recover(
+        &state,
+        &cfg,
+        &sid,
+        &mut messages,
+        &mut ids,
+        &[],
+        &sink,
+        &mut budget,
+        &LlmError::Overflow("maximum context length".into()),
+    )
+    .await;
+    assert!(!ok, "压缩配额已用完，不得再恢复（否则会无限循环）");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

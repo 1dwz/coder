@@ -846,8 +846,8 @@ async fn run_exec(
         }
     }
 
-    // 溢出/中断自恢复标记：整轮对话内仅允许「强制压缩后重试」一次
-    let mut recovered_once = false;
+    // 溢出/中断自恢复配额：两档各自一次（见 `RecoveryBudget`）
+    let mut recovery = compaction::RecoveryBudget::default();
     // 输出截断（finish_reason=length）自动续写标记：整轮对话内仅允许一次
     let mut continued_once = false;
     // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
@@ -914,7 +914,7 @@ async fn run_exec(
             &mut msg_ids,
             &schemas,
             sink,
-            &mut recovered_once,
+            &mut recovery,
         )
         .await
         {
@@ -1567,7 +1567,7 @@ async fn execute_tool_round(
 
 /// 一轮流式 LLM 调用：Delta 实时转发前端，折叠出最终 (ChatMessage, finish_reason, usage)（含 usage 日志与 Usage 事件）。
 /// 建立阶段错误（chat_stream_with_retry 的可重试退避已耗尽）与流中断错误
-/// 均走一次「强制压缩后重试」（`recovered_once` 标记保证整轮对话内仅一次）。
+/// 均走一次「按错误分档的恢复」（配额见 [`compaction::RecoveryBudget`]，两档各自一次）。
 /// 返回 `None` 表示客户端已断开或错误已上报（调用方应终止循环）。
 /// 上游未返回 usage 时第三个元素为 None（前端顶栏跳过本轮，不误报 0）。
 // 8 个参数是「一轮 LLM 调用所需的最小上下文」；抽成结构体只会把同一批借用
@@ -1584,7 +1584,7 @@ async fn stream_round(
     msg_ids: &mut Vec<Option<i64>>,
     schemas: &[ToolSchema],
     sink: &RunSink,
-    recovered_once: &mut bool,
+    budget: &mut compaction::RecoveryBudget,
 ) -> Option<(ChatMessage, Option<String>, Option<TokenUsage>)> {
     loop {
         let stream_result = tokio::select! {
@@ -1598,7 +1598,7 @@ async fn stream_round(
             Ok(rx) => rx,
             Err(e) => {
                 let recovered = tokio::select! {
-                    result = try_recover(state, cfg, session_id, messages, msg_ids, schemas, sink, recovered_once, &e) => result,
+                    result = try_recover(state, cfg, session_id, messages, msg_ids, schemas, sink, budget, &e) => result,
                     _ = sink.cancelled_changed() => {
                         tracing::info!(run = %sink.run_id(), "任务在 LLM 请求恢复期间被取消");
                         return None;
@@ -1731,7 +1731,7 @@ async fn stream_round(
         }
         if let Some(e) = stream_err {
             let recovered = tokio::select! {
-                result = try_recover(state, cfg, session_id, messages, msg_ids, schemas, sink, recovered_once, &e) => result,
+                result = try_recover(state, cfg, session_id, messages, msg_ids, schemas, sink, budget, &e) => result,
                 _ = sink.cancelled_changed() => {
                     tracing::info!(run = %sink.run_id(), "任务在流恢复期间被取消");
                     return None;

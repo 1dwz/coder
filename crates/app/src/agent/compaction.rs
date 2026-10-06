@@ -19,6 +19,18 @@ use crate::runs::RunSink;
 use crate::state::{AppState, SharedState};
 /// 溢出/中断恢复：按 [`LlmError::recovery`] 决定「强制压缩后重试」「原样重试一次」还是放弃。
 /// 返回 true 表示已恢复可重试；false 表示恢复次数已用尽（或本就不该恢复），错误已上报应终止。
+///
+/// **两档错误各自独立配额**（`budget`，不是单个 bool）：这是实测逼出来的修正。
+/// 旧实现共用一份 `recovered_once`，而它被两种性质完全不同的故障先后消耗：
+/// - `Compact`：上下文溢出（必须压缩，重代价）
+/// - `RetryAsIs`：网络/超时/限流/5xx（原样重试，零代价）
+///
+/// 于是「一次网络抖动」会把真溢出的那份配额吃掉：紧接着溢出时报
+/// `recovered_once` 已置位 → 直接以 error 终止任务，**而它本可以压缩后继续**。
+/// 反之亦然（先溢出再抖动）——两个方向都是功能退化。
+///
+/// 分档依据是 [`crate::llm::Recovery`] 已经给出的分类，因此不需要新增判据：
+/// `Compact` 与 `RetryAsIs` 本就是两个不同的处置动作，各自一次是自然语义。
 // 与 stream_round 同一批上下文 + 触发恢复的错误；理由同上。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn try_recover(
@@ -29,13 +41,9 @@ pub(super) async fn try_recover(
     msg_ids: &mut Vec<Option<i64>>,
     schemas: &[ToolSchema],
     sink: &RunSink,
-    recovered_once: &mut bool,
+    budget: &mut RecoveryBudget,
     e: &LlmError,
 ) -> bool {
-    if *recovered_once {
-        let _ = sink.emit(&ChatEvent::error(format!("LLM 调用失败: {e}")));
-        return false;
-    }
     // 判据来自错误分类本身，而不是「拿到错误就压缩」。旧实现无条件强制压缩：一次 401
     // （key 填错）会先压缩、压缩调用同样 401 失败、于是降级成**落库的硬裁剪**，再把原请求
     // 重试一次仍 401 —— 会话的活动上下文被永久改掉，而故障一模一样。
@@ -46,18 +54,38 @@ pub(super) async fn try_recover(
             false
         }
         crate::llm::Recovery::Compact => {
-            *recovered_once = true;
+            if budget.compact_used {
+                let _ = sink.emit(&ChatEvent::error(format!("LLM 调用失败: {e}")));
+                return false;
+            }
+            budget.compact_used = true;
             tracing::warn!("上下文溢出（{e}），执行强制压缩后重试（仅此一次）");
             force_compact(state, cfg, session_id, messages, msg_ids, schemas, sink).await;
             true
         }
         crate::llm::Recovery::RetryAsIs => {
-            *recovered_once = true;
+            if budget.retry_used {
+                let _ = sink.emit(&ChatEvent::error(format!("LLM 调用失败: {e}")));
+                return false;
+            }
+            budget.retry_used = true;
             // 瞬时故障（网络/超时/限流/5xx）：原样再试一次就够，压缩既帮不上忙还会动库。
             tracing::warn!("上游瞬时故障（{e}），不压缩上下文、原样重试一次");
             true
         }
     }
+}
+
+/// 一轮对话内的**恢复配额**：两档各自一次。
+///
+/// 为何不合成一个计数器：两者的代价与后果不同（压缩会**落库改历史**，原样重试不会），
+/// 共用一件会让一个便宜的动作吃掉贵动作的机会（详见 [`try_recover`]）。
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct RecoveryBudget {
+    /// 「强制压缩后重试」是否已用过（`Recovery::Compact`）
+    pub compact_used: bool,
+    /// 「原样重试」是否已用过（`Recovery::RetryAsIs`）
+    pub retry_used: bool,
 }
 
 /// 强制压缩（忽略阈值判断）：LLM 摘要压缩成功后按替换语义入库；

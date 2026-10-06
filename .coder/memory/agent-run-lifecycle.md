@@ -323,6 +323,16 @@ run 不存在、查询 run 失败、重放事件失败。它们由 `stream_error
 
 ## 终态错误的恢复分档（`LlmError::recovery()`，2026-09-25 修复）
 
+适用条件：改动 `agent/compaction.rs::try_recover`、`RecoveryBudget`、或 `LlmError::recovery()` 时。
+**两档配额必须各自独立**（`RecoveryBudget { compact_used, retry_used }`），不得合回一个 bool。
+
+旧实现（单个 `recovered_once`）的后果：一次**网络抖动**（`RetryAsIs`）就把「溢出压缩」那份配额
+吃掉，紧接着上下文真溢出时直接以 error 终止任务——而它本可以压缩后继续。
+反向（先溢出再抖动）同样退化。「两个不同处置动作各一次」才是自然语义，
+而分档依据就是 `LlmError::recovery()` 已经给出的分类，不需要新增判据。
+
+护栏：`agent::tests::瞬时抖动不消耗溢出压缩的配额`（反向对照：改回共用一份 → 变红）。
+
 **症状不是崩溃，是白付代价**：`agent::try_recover` 原先对**任何**终态 LLM 错误都执行
 「强制压缩 → 失败则降级硬裁剪 → 重试一次」。而硬裁剪是**会落库**的（把历史行标记
 `superseded_by`，替换语义），于是：
