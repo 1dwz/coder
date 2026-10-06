@@ -11,7 +11,7 @@ pwsh ./check.ps1;-Fast=fmt+clippy;-Backend=Rust 三项;-Frontend=前端;-E2E=追
 - 退出码=失败步骤数;一步失败不中断后续;clippy 用 -D warnings.
 - -E2E 默认不跑:3 个 #[ignore] 用例打 LLM 网关 127.0.0.1:3099,离线必红.
 - 只验证不部署(不产 .new);先 check 后 build.
-- 读退出码用 $LASTEXITCODE,不要用 $?:接管道时 $? 只反映管道末端那条命令(恒为 0),而 $LASTEXITCODE 仍是脚本的(PS 7.6.6 实测:接管道/Out-Null/赋值变量三种形态均保持)。
+- 读退出码用 $LASTEXITCODE,不要用 $?:$? 会被紧随其后的任何命令重置(含赋值与 Out-Null),$LASTEXITCODE 只被下一条原生命令改写、不受 cmdlet 影响;接管道不破坏 $LASTEXITCODE(PS 7.6.6 实测),但要紧跟读或立即存变量。
 
 # build.ps1
 
