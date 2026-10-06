@@ -2375,7 +2375,23 @@ const VACUUM_FREELIST_RATIO: f64 = 0.25;
 /// 启动期（`Db::open`）与运行期（[`Db::maintain_storage`]）共用本实现：
 /// 启动时无并发压力、可放心重写整库；运行期由内部阈值把关，只在空闲页确实
 /// 显著时才付出 VACUUM 的代价，空闲页为 0 时是两次 PRAGMA 读的廉价 early-return。
+///
+/// **两个动作的成败互相独立**（这层包装的全部意义）：回收与 WAL 截断在结构上被拆开，
+/// 截断**无条件执行**，因此不存在「某条 `?` 分支漏了截断」的可能。历史形态就是三条
+/// 失败分支（`incremental_vacuum` / `pragma_update` / `VACUUM`）各自 `?` 直接上抛，
+/// 而它们恰恰是 `-wal` 最可能很大的时刻（回收失败往往因为被占用或磁盘紧张）——
+/// 已提交数据继续只停在 `-wal` 里，丢失风险窗口不必要地拉长。规则要求「每个返回分支
+/// 都须截断 WAL」，这里用结构而非纪律来保证它。
 pub fn reclaim_free_pages_on(conn: &Connection) -> anyhow::Result<()> {
+    let reclaimed = reclaim_free_pages_inner(conn);
+    // 截断与回收成败无关：WAL 是否膨胀与空闲页数量无关（见 `checkpoint_truncate`）。
+    // 先做回收再截断的顺序也对：VACUUM 会重写整库并刷新 WAL，截断放在其后才真正收起文件。
+    checkpoint_truncate(conn);
+    reclaimed
+}
+
+/// [`reclaim_free_pages_on`] 的回收部分（不含 WAL 截断，由外层无条件负责）。
+fn reclaim_free_pages_inner(conn: &Connection) -> anyhow::Result<()> {
     let page_count = pragma_i64(conn, "page_count");
     let page_size = pragma_i64(conn, "page_size").max(1);
     if page_count <= 0 {
@@ -2383,10 +2399,7 @@ pub fn reclaim_free_pages_on(conn: &Connection) -> anyhow::Result<()> {
     }
     let before = pragma_i64(conn, "freelist_count");
     if before == 0 {
-        // 无空闲页可回收——但**仍必须截断 WAL**：WAL 是否膨胀与空闲页无关，
-        // 已提交数据可能全都还挂在 `-wal` 里（见 `checkpoint_truncate` 的说明）。
-        // 若在这里直接 return，线上「主库无空闲页 + WAL 4MB」的库将永远得不到收缩。
-        checkpoint_truncate(conn);
+        // 无空闲页可回收（WAL 截断已由外层完成）。
         return Ok(());
     }
     // 增量回收（仅对**真实**处于 INCREMENTAL 模式的库有效；否则为 no-op）。
@@ -2398,8 +2411,6 @@ pub fn reclaim_free_pages_on(conn: &Connection) -> anyhow::Result<()> {
             freed_bytes = before * page_size,
             "维护：增量回收空闲页"
         );
-        // 增量回收已把空闲页交还 → 顺手截断 WAL（WAL 自身不会自动缩小文件）
-        checkpoint_truncate(conn);
         return Ok(());
     }
     // 增量回收无效（库并非真的处于增量模式）→ 空闲页占比显著时做一次性 VACUUM。
@@ -2415,7 +2426,6 @@ pub fn reclaim_free_pages_on(conn: &Connection) -> anyhow::Result<()> {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "维护：VACUUM 回收空闲页并切换为增量回收模式"
         );
-        checkpoint_truncate(conn);
     }
     Ok(())
 }

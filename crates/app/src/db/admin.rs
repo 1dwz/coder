@@ -214,30 +214,63 @@ impl Db {
     /// 回收，但**清理不得只挂在启动期**（7x24 标准明令禁止）。若某条 run 因异常（进程被杀、
     /// 写库失败）留下终态行与重型事件不一致的残留，只有周期任务能兜住它。
     pub fn maintain_storage(&self) -> anyhow::Result<()> {
+        // 逐项**独立成败**，最后汇总。两个要求同时成立：
+        //
+        // ① **每一项都要被尝试**，不能因为前面某项失败就跳过后面。它们彼此无依赖，
+        //    而排在前面的恰好是最容易因瞬时竞争失败的那几项（SQLITE_BUSY 超
+        //    `busy_timeout`、磁盘紧张）。一路 `?` 会把故障从「一项没干成」放大成
+        //    「本轮什么都没干」，而且下一轮很可能碰上同一个竞争——实测：库里只要有一条
+        //    畸形 `run_events.payload`，`json_extract` 就报 `malformed JSON`，
+        //    整轮维护从此**永久**卡在第一步。
+        // ② **失败不得静默**：每项各记一条带原因的日志（便于直接定位是哪件事），
+        //    汇总后再回报调用方，使「这轮维护不干净」仍是一个可判定的结果，
+        //    而不是被摸平成 `Ok(())`。
+        let mut failed: Vec<&str> = Vec::new();
         {
             let conn = self.lock()?;
-            // 单次调用即可：`reclaim_free_pages_on` 在所有分支（含无空闲页的 early-return）
-            // 都会截断 WAL。见其文档说明与 `checkpoint_truncate` 的数据安全语义。
-            reclaim_free_pages_on(&conn)?;
+            // 空闲页回收 + WAL 截断。截断同时是数据安全动作（已提交数据可能只在 `-wal` 里）。
+            if let Err(e) = reclaim_free_pages_on(&conn) {
+                tracing::warn!("周期维护：空闲页回收/WAL 截断失败（下轮重试）: {e:#}");
+                failed.push("空闲页回收");
+            }
             // 兜底回收：终态 run 的重型事件在常规路径已由 finish_run 清掉，这里覆盖异常残留。
-            prune_stale_run_events(&conn)?;
+            if let Err(e) = prune_stale_run_events(&conn) {
+                tracing::warn!("周期维护：终态任务重型事件回收失败（下轮重试）: {e:#}");
+                failed.push("终态事件回收");
+            }
             // 回收「父会话已不存在」的子代理记录及其子会话（`subagent_runs` 与子会话此前
             // 都无删除路径，长期运行下无界增长）。
-            // 失败只告警不中断本轮维护：后续的 WAL 截断等清理动作不应被它连带跳过
-            // （旧写法 `let _ = ...?` 实际是「遇错即中止整轮维护」，语义与直觉相反）。
             if let Err(e) = prune_orphan_subagent_runs(&conn) {
-                tracing::warn!("孤儿子代理记录回收失败（下轮维护重试）: {e:#}");
+                tracing::warn!("周期维护：孤儿子代理记录回收失败（下轮重试）: {e:#}");
+                failed.push("孤儿子代理回收");
             }
             // 回收超出保留上限的**工具图片**（单张全屏截图 base64 约 4.98 MB，且历史重建会
             // 逐条重新发给模型）。写入侧每会话已即时收敛，这里兜住异常残留与老库既有数据。
             match prune_tool_images_on(&conn, TOOL_IMAGE_KEEP_LAST) {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(count = n, "维护：回收超出上限的工具图片"),
-                Err(e) => tracing::warn!("工具图片回收失败（下轮维护重试）: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("周期维护：工具图片回收失败（下轮重试）: {e:#}");
+                    failed.push("工具图片回收");
+                }
             }
         }
-        self.quick_check()?;
-        Ok(())
+        // 完整性校验同样独立成项：它的代价是扫全库，失败（如库被独占）不应
+        // 让上面四项的成果被看作没发生。
+        if let Err(e) = self.quick_check() {
+            tracing::warn!("周期维护：完整性校验未完成（保留上次读数）: {e:#}");
+            failed.push("完整性校验");
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            // 只列项目名、不重复错误正文：原因已在上面逐项记过，重复一份会让日志翻倍。
+            anyhow::bail!(
+                "本轮维护有 {} 项未完成：{}",
+                failed.len(),
+                failed.join("、")
+            )
+        }
     }
 
     /// 数据库文件的**取证读数**：主库与 `-wal` 的存在性、大小与创建时间。

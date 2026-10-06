@@ -2309,3 +2309,144 @@ fn 编辑排队条目只改正文并保留模式与图片() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **回归**：单项失败不得让整轮维护中止。
+///
+/// 反例（修前）：`maintain_storage` 前两项一路 `?`，只要它们中任一失败，其后的
+/// 孤儿子代理回收与工具图片回收就被整轮跳过。而失败源可以是**永久性的**：
+/// `prune_stale_run_events` 用 `json_extract(payload,'$.outcome')` 判摘要，
+/// 库里只要有一条非法 JSON 的 payload，它就报 `malformed JSON` 而**永远**失败
+/// ——工具图片（单张可达 4.98 MB）的无界滞留就此无人过问。
+///
+/// 关于触发方式：正常写入路径的 payload 都经 `serde_json` 序列化，不会产生非法 JSON，
+/// 因此这里**手工注入**一条脏行来构造该故障（与同一类「库内容损坏」的形态一致；
+/// 更常见的瞬时故障是 SQLITE_BUSY，但它会让写类回收一起失败，测不出「互不连坐」）。
+/// 本用例的价值在于：把实现改回一路 `?`，第 ⑤ 步断言立刻变红。
+#[test]
+fn 维护单项失败不连坐其余回收() {
+    let dir = std::env::temp_dir().join("coder-test-maintain-isolation");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\maintain-iso").unwrap();
+    let run = db.create_run(&s.id, "t", None, None).unwrap();
+
+    // 先让 run 正常到达终态（`finish_run` 自己也用 json_extract，脏行必须插在它之后）
+    db.finish_run(&run.id, "done", None).unwrap();
+    // 注入脏 payload：卡住 `prune_stale_run_events`
+    db.lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1, ?2, ?3)",
+            rusqlite::params![run.id, "这不是 JSON {{{ 缺右引号", now()],
+        )
+        .unwrap();
+
+    // ① 前置确认：这一步现在确实会失败（否则本用例是个假护栏）。
+    assert!(
+        db.lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM run_events WHERE json_extract(payload,'$.outcome') IS NOT 1",
+                [],
+            )
+            .is_err(),
+        "前置条件失败：脏 payload 未卡住 json_extract，本用例失去意义"
+    );
+
+    // ② 造出「超出保留上限」的工具图片（keep = TOOL_IMAGE_KEEP_LAST）
+    let over = TOOL_IMAGE_KEEP_LAST as usize + 2;
+    let mut img_ids = Vec::new();
+    for i in 0..over {
+        let m = db
+            .insert_message(
+                &s.id,
+                NewMessage {
+                    kind: Some(TOOL_IMAGE_MESSAGE_KIND),
+                    images: Some("[{\"mime\":\"image/png\",\"data\":\"AAA\"}]"),
+                    ..NewMessage::user(&format!("图{i}"))
+                },
+            )
+            .unwrap();
+        img_ids.push(m.id);
+    }
+
+    // ③ 维护：必须报出未完成项（不静默吞掉）
+    let err = db
+        .maintain_storage()
+        .expect_err("有项未完成时必须如实报错，不得静默返回 Ok");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("终态事件回收"),
+        "报错要点名是哪一项失败: {msg}"
+    );
+    assert!(
+        !msg.contains("工具图片回收"),
+        "工具图片回收不该同时失败（它不碰 json_extract）: {msg}"
+    );
+
+    // ④ 关键断言：与脏数据**无关**的工具图片回收照样完成
+    let states = db.tool_image_states(&s.id).unwrap();
+    let still_have: Vec<i64> = states
+        .iter()
+        .filter_map(|(id, has)| has.then_some(*id))
+        .collect();
+    assert_eq!(
+        still_have.len(),
+        TOOL_IMAGE_KEEP_LAST as usize,
+        "工具图片必须只保留最近 {TOOL_IMAGE_KEEP_LAST} 张（实际 {still_have:?}）\
+         —— 前一一项失败把它连坐跳过了？"
+    );
+    assert_eq!(
+        still_have,
+        img_ids[over - TOOL_IMAGE_KEEP_LAST as usize..].to_vec(),
+        "保留的应是最近那几张"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **回归**：回收失败时也必须截断 WAL（结构级断言）。
+///
+/// 反例（修前）：`reclaim_free_pages_on` 里 `incremental_vacuum` / `auto_vacuum` / `VACUUM`
+/// 三条语句各自 `?` 上抛，而它们正是 `-wal` 最可能很大的时刻（回收失败往往
+/// 因为被占用或磁盘紧张）——已提交数据继续只停在 `-wal` 里，丢失风险窗口被拉长，
+/// 而规则明确要求「每个返回分支都须截断 WAL」。
+///
+/// **为何用结构断言而不是运行时断言**（实测踩过）：想让「回收失败」与
+/// 「checkpoint 仍能截断」同时成立是做不到的。实测（探针）：另一连接持写锁时
+/// `PRAGMA incremental_vacuum` 报 `database is locked`，而
+/// `PRAGMA wal_checkpoint(TRUNCATE)` 同样无法截断——它返回 `(busy=1, log, ckpt)`
+/// 且 `-wal` 大小不变。两者失败于同一个原因，因此“回收失败时 WAL 仍被截断”
+/// 在真实库上**不可观测**（第一版运行时用例在修前/修后都红，是假护栏）。
+///
+/// 可守卫的是**结构**：截断必须**无条件**执行，不得位于任何 `?` 之后。
+/// 判据：`reclaim_free_pages_on` 函数体内，`checkpoint_truncate` 之前不得出现 `?`。
+#[test]
+fn 回收失败时仍截断wal() {
+    let src = include_str!("mod.rs");
+    let start = src
+        .find("pub fn reclaim_free_pages_on(")
+        .expect("reclaim_free_pages_on 必须存在（规则要求启动期与运行期共用它）");
+    // 只取外层函数体：到内层实现为止（内层里的 `?` 不属于「提前返回」风险区）
+    let end = src[start..]
+        .find("fn reclaim_free_pages_inner(")
+        .expect("回收实现应拆为 reclaim_free_pages_inner（截断才能无条件执行）")
+        + start;
+    let body = &src[start..end];
+    let ckpt = body
+        .find("checkpoint_truncate(conn)")
+        .expect("reclaim_free_pages_on 必须调用 checkpoint_truncate（否则 WAL 永不收缩）");
+    let before = &body[..ckpt];
+    assert!(
+        !before.contains("?;"),
+        "checkpoint_truncate 之前不得有 `?` 提前返回：\
+         那会让「回收失败」变成「WAL 也不截断」，而已提交数据可能全都只在 `-wal` 里\
+         （实测线上 4.14MB vs 主库 647KB）。截断必须无条件执行。\
+         实测片段: {before:?}"
+    );
+    // 另一个方向：回收本身必须真的被调用（别为了过上面的断言把回收删了）
+    assert!(
+        body.contains("reclaim_free_pages_inner(conn)"),
+        "外层必须调用回收实现，否则截断就成了空转"
+    );
+}
