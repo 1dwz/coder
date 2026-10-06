@@ -115,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
     let addr = lan_bind_addr(port, lan_enabled);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     // 把启动监听器装入共享句柄：supervisor 之后的切换就是替换它，
-    // accept 循环（由 axum::serve 驱动）每轮从该句柄取「当前」监听器。
+    // accept 循环（`serve_swappable`）每轮从该句柄取「当前」监听器。
     *lan_listener().lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
     tracing::info!("coder 主进程启动: {addr}");
     if lan_enabled {
@@ -177,8 +177,8 @@ pub(crate) fn lan_bind_addr(port: u16, lan_enabled: bool) -> String {
 /// 不重写协议解析）。
 ///
 /// 为何取到连接后立刻释放锁：`accept()` 会在等待期间挂起，若持锁等待，supervisor 就
-/// 永远拿不到锁去替换监听器，开关等于没生效。因此先 `try_clone` 出一份监听器，
-/// 释放锁，再 `await` 接收连接。
+/// 永远拿不到锁去替换监听器，开关等于没生效。因此锁内只做一次**非阻塞**的 `try_accept`
+/// （`accept().now_or_never()`），随即释放锁再处理连接。
 async fn serve_swappable(listener: LanListener, app: axum::Router) {
     // 在锁内只做「取连接」这一件非阻塞的事：`try_accept` 在无连接待处理时立即返回
     // `WouldBlock`，不挂起，因此锁持有时间是微秒级，supervisor 随时能拿到锁替换监听器。
@@ -301,9 +301,14 @@ pub(crate) fn apply_lan_firewall(port: u16, enable: bool) {
     }
 }
 
-/// 公共启动序列：打开数据库 → 构建共享 HTTP client → 构建内置工具集
-/// → 注册 autopilot runner → 建 autopilot 表 → 恢复遗留 running 任务。
-/// server 与 --unattended 两种模式共用。
+/// 公共启动序列（server 与 `--unattended` 两种模式共用）：
+/// 打开数据库 → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP client →
+/// 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` →
+/// 注册 autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 →
+/// 拉起三个常驻任务（周期维护 / MCP 热重载 / 插件热重载）。
+///
+/// 局域网监听切换（第四个常驻任务）与 accept 循环不在本函数，因为它们是 **server 模式专属**
+/// （`--unattended` 不监听端口），见 `main` 与 [`spawn_lan_supervisor`]。
 async fn bootstrap() -> anyhow::Result<SharedState> {
     let data_dir = paths::data_dir();
 
