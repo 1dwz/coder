@@ -11,6 +11,44 @@
 - 变化即 `reload()`：重读两文件 → `reconcile()` 差量对账（added / changed / removed / 未变保留连接）。
 - 只有 `enabled && lifecycle != lazy` 的条目在对账后才立即连接（与启动口径一致）；lazy 留给 `ensure_all_connected`（每轮任务开始会重试未连接者）。
 
+## 热重载的两个必守不变量（2026-10-06 修复，勿回退）
+
+适用条件：改动 `mcp/mod.rs` 或 `plugins/mod.rs` 的 `reload` / `reconcile` / `connect_many` /
+`disconnect` / `set_enabled` 时。
+
+### ① 指纹必须与配置内容同刻取下
+
+`reload` 里 `read_fingerprints` 必须**先于** `reconcile`，不得照直觉写在最后。
+`reconcile` 会 await 连接（新增/变更条目的 eager 连接），本机实测该窗口可达分钟级；
+若指纹取在它之后，窗口内对文件的改动会被当成「已生效」记进指纹而**永远不会**被下一轮对账
+发现——配置删了/改了，内存里还留着旧条目。取在窗口前则：窗口内的新变更让下一轮指纹比对
+不相等 → 自动再对账一次（最多多一次，绝不漏）。
+
+### ② 连接结果写回必须校验「代次」
+
+`McpServer` / `Plugin` 都有 `generation: u64`：每次 `connect_many` 标记 Connecting 时递增，
+写回时要求「状态仍是 Connecting **且**代次相符」（`accepts_connect_result`）。
+不校验的后果：连接慢且异步，用户在连接期间按的「断开/禁用」会被随后完成的连接拨回
+`Connected`——界面表现是「点了停止，过一会它自己又连上了」，且禁用态被静默恢复。
+`disconnect` / `set_enabled(false)` / `reconcile` 重建条目三处都要递增代次。
+
+### 写这类时序测试的坑（连续写三个假护栏才做对）
+
+要让「指纹取在窗口前 vs 后」真的产生差异，必须同时满足三条，缺一条用例就永远不会红：
+
+1. **窗口要真的开着**：仅「新增或变更（CHANGED）」的条目才会走 `connect_many` 去 await。
+   用 `enabled:false` 或与内存一致的配置时，对账在微秒内结束、窗口为零。
+   判据用**轮询到 `McpStatus::Connecting` 出现**，不要 `sleep` 一个猜出来的时长
+   （实测 sleep(200ms) 就长于整个对账，写文件发生在对账之后）。
+2. **`reload` 要完整跑完**：不能 `abort()` —— 那样写指纹那一步根本没执行，
+   指纹停在 `load` 时那份，下一轮自然能发现改动（假绿）。
+3. **替换后的配置要真的不同**：注意测试辅助函数的条目名是否写死。
+   实测踩坑：helper 恒用键 `"a"`，两次调用只得到「名为 a 的两份不同配置」，永远看不到 b。
+   换 server 名要手写 JSON。
+
+护栏：`mcp::tests::对账期间的配置变更不被指纹丢掉`（反向对照：指纹改回对账之后 → 红，
+已实测 `FAILED 0 passed; 1 failed`）、`mcp::tests::在飞连接不复活已断开或禁用的条目`。
+
 ## 写回语义
 
 - `persist_config` 按条目 `source` 分组：全局条目写全局文件、项目条目写项目文件。

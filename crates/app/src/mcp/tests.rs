@@ -524,6 +524,199 @@ async fn health_stats_计数正确() {
     let _ = std::fs::remove_dir_all(&proj);
 }
 
+/// **回归**：对账期间的配置变更不得被指纹盖掉（永久丢弃）。
+///
+/// 旧实现把指纹读在 `reconcile` **之后**。而 `reconcile` 会 await 连接（新增/变更条目的
+/// eager 连接），于是这整段窗口里对文件的改动会被当成「已生效」记进指纹，
+/// 永远不会被下一轮对账发现——配置删了/改了，内存里还留着旧条目。
+///
+/// **窗口何时真的打开**（插桩实测，三个错误版本都因此假绿）：
+/// 窗口仅在条目被判定为 **新增或变更（CHANGED）** 时才存在——此时 `reconcile` 才会调
+/// `connect_many` 去 await 网络。若文件内容与内存一致（UNCHANGED），对账在微秒内结束，
+/// 窗口为零，两种写法行为一致。因此本用例必须**先让条目变更**（改 args 触发重连），
+/// 再用「该连接真的停在 Connecting」作为窗口已开的证据——而不是 sleep 一个猜出来的时长。
+///
+/// 反向对照：把 `reload` 里的指纹读改回对账之后 → 本用例变红（已实测）。
+#[tokio::test]
+async fn 对账期间的配置变更不被指纹丢掉() {
+    let data = tmp_mcp_dir("fp-window-data");
+    let proj = tmp_mcp_dir("fp-window-proj");
+    let path = data.join("mcp.json");
+    // 版本 1：不存在的脚本 → 启动即退出（连接很快失败，窗口极短）
+    write_json(&path, &mcp_json("node", &["missing-1.js"], 3000));
+    let mgr = std::sync::Arc::new(McpManager::load_with_project(&data, &proj));
+
+    // 版本 2：内容**确实变了**（args 不同）→ reconcile 判定 CHANGED → 会 connect_many →
+    // 而该命令指向一个会阻塞的 node 进程，使连接真的停在 Connecting。
+    // 把版本 2 写好后**先不重载**，而是手动触发一次 reload，同时在窗口内改文件。
+    write_json(
+        &path,
+        r#"{ "mcpServers": { "a": { "command": "node",
+              "args": ["-e", "setTimeout(() => {}, 30000)"],
+              "requestTimeoutMs": 3000, "enabled": true } } }"#,
+    );
+
+    // 后台跑 reload：它会看到「a 从 missing-1.js 变成阻塞命令」→ CHANGED → 连接 → await
+    let m2 = mgr.clone();
+    let reload_task = tokio::spawn(async move { m2.reload().await });
+
+    // 轮询等待「窗口真的打开」：连接进入 Connecting（确定证据，不靠猜时长）
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut opened = false;
+    while std::time::Instant::now() < deadline {
+        if mgr
+            .servers
+            .read()
+            .await
+            .iter()
+            .any(|s| matches!(s.status, McpStatus::Connecting))
+        {
+            opened = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        opened,
+        "前置条件失败：对账未进入 Connecting（窗口未开，用例会退化为假护栏）"
+    );
+
+    // ——窗口确实开着——把配置换成完全不同的 b（a 被删除）
+    write_json(
+        &path,
+        r#"{ "mcpServers": { "b": { "command": "node",
+              "args": ["b.js"], "requestTimeoutMs": 3000, "enabled": false } } }"#,
+    );
+
+    // 让 reload 完整跑完（**不 abort**：必须走到写指纹那一步才能区分两种实现）
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), reload_task).await;
+
+    // 关键断言：窗口内写入的 b 必须能生效。
+    //
+    // 两种实现的区别恰好体现在**下一次 reload 的入参**上：
+    // - 新写法（指纹取在窗口前）：指纹仍是 a 的，于是下一次对账读到的是 b → 生效；
+    // - 旧写法（指纹取在窗口后）：指纹已是 b 的，于是新配置被当成「已生效」而跳过——
+    //   内存永远停在 a（旧条目残留、新条目永不出现）。
+    //
+    // 因此先主动跑一轮 `reload_if_changed`（有变更则应用），再看内存。
+    let first = mgr.reload_if_changed().await;
+    if first.is_none() {
+        // 旧写法：指纹已被窗口后的读取吃掉，新配置永远不会被对账 —— 直接失败。
+        panic!(
+            "窗口内写入的新配置未被 watch 发现（指纹取在了对账之后）——\
+             内存停在中间态，新配置永不生效"
+        );
+    }
+    let names: Vec<String> = mgr
+        .status()
+        .await
+        .iter()
+        .filter_map(|s| s["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        names.contains(&"b".to_string()) && !names.contains(&"a".to_string()),
+        "经过一次 watch 对账后内存应为文件实况（b），实际 {names:?}"
+    );
+
+    // 稳态：内容未变时不得每轮重复重载
+    assert!(
+        mgr.reload_if_changed().await.is_none(),
+        "内容未变时必须返回 None（否则每 5 秒白重载一次）"
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
+/// 造一份单条目 mcp.json（条目名固定为 a），供上面的时序用例使用。
+///
+/// 注意：**换 server 名要另外写出 JSON**，不能复用本函数——它固定用 `"a"` 当键，
+/// 重复调用只会得到「名为 a 的两份不同配置」。本用例第一版就因此踩了坑：
+/// 它以为换出了 b，实际两次读到的都是 a，断言自然对不上。
+fn mcp_json(command: &str, args: &[&str], timeout_ms: u64) -> String {
+    let args_json: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
+    format!(
+        r#"{{ "mcpServers": {{ "a": {{ "command": {command:?},
+             "args": [{}], "requestTimeoutMs": {timeout_ms}, "enabled": true }} }} }}"#,
+        args_json.join(", ")
+    )
+}
+
+/// **回归**：在飞连接不得覆盖「断开/禁用」（旧的按名字写回会复活已停用的 server）。
+///
+/// 旧实现写回连接结果时只按名字定位、不校验代次。而连接是异步且慢的，期间按下的
+/// 「断开」会被随后完成的一次连接拨回 `Connected`——界面上就是「点了停止，过一会它自己又连上了」
+/// （且禁用态被静默恢复）。
+///
+/// 这里直接验证代次判据的三种失效情形（不依赖真实网络）：
+#[tokio::test]
+async fn 在飞连接不复活已断开或禁用的条目() {
+    let data = tmp_mcp_dir("gen-check-data");
+    let proj = tmp_mcp_dir("gen-check-proj");
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": { "s": { "command": "node", "args": ["x.js"], "enabled": true } } }"#,
+    );
+    let mgr = McpManager::load_with_project(&data, &proj);
+
+    // 取当前代次作为「本次连接尝试」的期望值
+    let gen_now = {
+        let g = mgr.servers.read().await;
+        g.iter().find(|s| s.name == "s").unwrap().generation
+    };
+    let want = vec![("s".to_string(), gen_now)];
+
+    // ① 断开后：状态已是 Idle，代次已递增 → 在飞结果必须被丢弃
+    mgr.disconnect("s").await;
+    {
+        let g = mgr.servers.read().await;
+        let s = g.iter().find(|s| s.name == "s").unwrap();
+        assert!(
+            !McpManager::accepts_connect_result(s, &want),
+            "断开后不得接受在飞连接结果（否则会复活成 connected）"
+        );
+    }
+
+    // ② 禁用后：同样必须丢弃
+    let gen_after = {
+        let g = mgr.servers.read().await;
+        g.iter().find(|s| s.name == "s").unwrap().generation
+    };
+    let want2 = vec![("s".to_string(), gen_after)];
+    mgr.set_enabled("s", false).await.expect("禁用应成功");
+    {
+        let g = mgr.servers.read().await;
+        let s = g.iter().find(|s| s.name == "s").unwrap();
+        assert!(
+            !McpManager::accepts_connect_result(s, &want2),
+            "禁用后不得接受在飞连接结果（否则等于静默恢复已禁用项）"
+        );
+    }
+
+    // ③ 对照：若状态确实是 Connecting 且代次相符，就应当接受（证明判据不是恒假）
+    {
+        let mut g = mgr.servers.write().await;
+        let s = g.iter_mut().find(|s| s.name == "s").unwrap();
+        s.status = McpStatus::Connecting;
+        s.generation = 7;
+    }
+    {
+        let g = mgr.servers.read().await;
+        let s = g.iter().find(|s| s.name == "s").unwrap();
+        assert!(
+            McpManager::accepts_connect_result(s, &[("s".to_string(), 7)]),
+            "状态与代次都相符时必须接受（否则判据恒假，等于永不写回）"
+        );
+        assert!(
+            !McpManager::accepts_connect_result(s, &[("s".to_string(), 8)]),
+            "代次不符时必须拒绝"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
 /// `set_enabled` 写回必须落到条目**来源文件**：全局条目写全局、项目条目写项目，
 /// 不得把项目条目“拉平”到全局文件。
 #[tokio::test]

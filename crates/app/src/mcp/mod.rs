@@ -191,6 +191,12 @@ pub struct McpServer {
     /// 该条目来自哪个配置文件（决定写回目标与展示来源）。
     pub source: ConfigSource,
     pub status: McpStatus,
+    /// 「连接尝试」代次：每次 `connect_many` 标记 Connecting 时递增。
+    ///
+    /// 存在的理由：连接是异步且慢的，而期间用户可能断开/禁用/改配置。写回结果时
+    /// 只凭名字定位就会把刚置下的 `Idle` 又拨回 `Connected`（「点了停止它自己又连上」）。
+    /// 代次 + 「状态仍是 Connecting」两条一起才能确认这次结果仍属于当前期望。
+    pub generation: u64,
 }
 
 pub enum McpStatus {
@@ -279,13 +285,23 @@ impl McpManager {
     }
 
     /// 无条件重读两配置文件并对账（不受指纹限制）。供手动重载 API 使用。
+    ///
+    /// **指纹必须在读配置的同一时刻取下**（见下方注释），否则对账窗口内的变更会被永久丢弃。
     pub async fn reload(&self) -> ReloadOutcome {
         let (global, project) = self.config_paths();
+        // 指纹与配置内容必须来自**同一个瞬间**：`reconcile` 内部会 await 连接（本机实测
+        // requestTimeoutMs 可达分钟级），若像旧实现那样在对账**之后**才读指纹，这整段窗口里
+        // 对文件的改动会被当成「已生效」记进指纹而永远不会被对账——配置删了/改了，
+        // 内存里还留着旧连接与旧工具（违反 7xx24 标准的「状态可自愈」）。
+        // 取在这里的语义：指纹代表「我这次读到的内容」，窗口内的新变更会让下一轮轮的
+        // 指纹比对不相等，于是自动再重载一次——最多多一次对账，绝不会漏。
+        let read = read_fingerprints(&global, &project);
         let desired = build_servers(&global, &project);
         let outcome = self.reconcile(desired).await;
-        // 无论对账结果如何都要刷新指纹：否则文件一致不变时会每轮重复重载。
-        let fresh = read_fingerprints(&global, &project);
-        *self.fingerprints.lock().unwrap_or_else(|e| e.into_inner()) = fresh;
+        // 仍要在末尾再记一次吗：不要。末尾再记会把窗口内的新变更盖掉（回到旧缺陷）；
+        // 而「读配置时」的指纹若已过期，下一轮轮的 reload_if_changed 会自己发现并重载。
+        // 唯一的例外是**读配置的同时**文件又被改——那次改动由下一轮轮负责，语义正确。
+        *self.fingerprints.lock().unwrap_or_else(|e| e.into_inner()) = read;
         outcome
     }
 
@@ -330,6 +346,9 @@ impl McpManager {
                                 config: want.config,
                                 source: want.source,
                                 status: McpStatus::Idle,
+                                // 代次继续递增（不从 0 重计）：让配置变更前发出的
+                                // 在飞连接也失效——否则旧配置的连接结果会写到新条目上。
+                                generation: existing.generation.wrapping_add(1),
                             });
                             changed.push(name.clone());
                             if eager {
@@ -384,16 +403,28 @@ impl McpManager {
     }
 
     /// 并发连接指定 server 列表（每个失败独立记录，互不影响）。
+    ///
+    /// **写回连接结果时必须校验「期望代次」**（见 `Connecting` 里的 `generation`）：连接是
+    /// 异步且慢的（实测 http server 握手可长达分钟级），而期间用户可能按了「断开」或
+    /// 「禁用」——若写回只看名字，一个在飞的连接会把刚置下的 `Idle` 又拨回 `Connected`，
+    /// 界面上表现为「点了停止，过一会儿它自己又连上了」（且禁用态被静默恢复）。
     async fn connect_many(&self, names: &[String]) {
         if names.is_empty() {
             return;
         }
-        // 逐个标记 Connecting（并发写锁内只改状态，不 await 网络）
+        // 逐个标记 Connecting（并发写锁内只改状态，不 await 网络），并取回各自的期望代次。
+        // 代次在这里递增（而不是在写回时比较名字）：它代表「本次连接尝试」，
+        // 任何使它失效的改动（disconnect / set_enabled(false) / reconcile 重建）
+        // 都会把状态换掉，因此写回时只认「状态仍是 Connecting 且代次相同」。
+        let mut want_generation: Vec<(String, u64)> = Vec::with_capacity(names.len());
         {
             let mut guard = self.servers.write().await;
             for s in guard.iter_mut() {
                 if names.contains(&s.name) && !s.is_connected() {
+                    s.generation = s.generation.wrapping_add(1);
+                    let gen = s.generation;
                     s.status = McpStatus::Connecting;
+                    want_generation.push((s.name.clone(), gen));
                 }
             }
         }
@@ -423,6 +454,15 @@ impl McpManager {
                     claimed.insert(name.clone());
                     let mut guard = self.servers.write().await;
                     if let Some(s) = guard.iter_mut().find(|s| s.name == name) {
+                        // 代次/状态校验：期间被断开、禁用或重建过的 server 不认这次结果，
+                        // 直接丢弃连接（`running` 随本次迭代结束而 drop，子进程一并回收）。
+                        if !Self::accepts_connect_result(s, &want_generation) {
+                            tracing::info!(
+                                server = %name,
+                                "连接完成时该 server 已被断开/禁用/重建，丢弃本次连接结果（不复活）"
+                            );
+                            continue;
+                        }
                         tracing::info!(server = %name, tools = tools.len(), "MCP server 已连接");
                         s.status = McpStatus::Connected {
                             running: Arc::new(running),
@@ -435,7 +475,12 @@ impl McpManager {
                     tracing::error!(server = %name, "MCP server 连接失败: {error}");
                     let mut guard = self.servers.write().await;
                     if let Some(s) = guard.iter_mut().find(|s| s.name == name) {
-                        s.status = McpStatus::Failed { error };
+                        // 同样要校验：被断开/禁用的 server 不应该因为一个失败的
+                        // 在飞连接而被标成 Failed（那会让它出现在健康降级里，
+                        // 而它实际上是用户主动关掉的）。
+                        if Self::accepts_connect_result(s, &want_generation) {
+                            s.status = McpStatus::Failed { error };
+                        }
                     }
                 }
                 Err(e) => {
@@ -448,9 +493,11 @@ impl McpManager {
                             tracing::error!(server = %name, "MCP 连接任务 panic 或被取消: {e}");
                             let mut guard = self.servers.write().await;
                             if let Some(s) = guard.iter_mut().find(|s| s.name == name) {
-                                s.status = McpStatus::Failed {
-                                    error: format!("连接任务异常终止: {e}"),
-                                };
+                                if Self::accepts_connect_result(s, &want_generation) {
+                                    s.status = McpStatus::Failed {
+                                        error: format!("连接任务异常终止: {e}"),
+                                    };
+                                }
                             }
                         }
                         None => tracing::error!("MCP 连接任务 panic，但无法定位对应 server: {e}"),
@@ -461,6 +508,17 @@ impl McpManager {
         // 收尾兜底：任何仍处于 Connecting 的目标 server（如任务 panic / spawn 后从未被 join 到）
         // 置为 Failed，保证状态机收敛到终态，杜绝「永久 connecting」。
         self.fail_stuck_connecting(names).await;
+    }
+
+    /// 本次连接结果是否该被写回：该 server 仍处于「本次尝试标记的 Connecting」且代次未变。
+    ///
+    /// 三种使它失效的情形各对应一类用户/编排动作，都必须丢弃结果：
+    /// - `disconnect`（→ Idle）或 `set_enabled(false)`（→ Idle）；
+    /// - `reconcile` 重建条目（配置变了 → 新 Idle + 新代次）；
+    /// - 另一轮 `connect_many` 抢先（代次已递增）。
+    fn accepts_connect_result(s: &McpServer, want: &[(String, u64)]) -> bool {
+        matches!(s.status, McpStatus::Connecting)
+            && want.iter().any(|(n, g)| *n == s.name && *g == s.generation)
     }
 
     /// 收尾兜底：把 `names` 中仍停留在 `Connecting` 的 server 标记为 `Failed`。
@@ -641,9 +699,13 @@ impl McpManager {
 
     /// 断开指定 server（Connected → Idle；drop running 句柄即关闭子进程 / HTTP 连接）。
     /// 返回是否找到该 server。
+    ///
+    /// 递增 `generation`：让任何有在飞连接的 `connect_many` 在写回时判定失效，
+    /// 丢弃那一次连接结果（否则它是「点了停止但它自己又连上」的成因）。
     pub async fn disconnect(&self, name: &str) -> bool {
         let mut guard = self.servers.write().await;
         if let Some(s) = guard.iter_mut().find(|s| s.name == name) {
+            s.generation = s.generation.wrapping_add(1);
             s.status = McpStatus::Idle;
             tracing::info!(server = %name, "MCP server 已断开");
             true
@@ -693,6 +755,9 @@ impl McpManager {
             };
             s.config.enabled = enabled;
             if !enabled {
+                // 递增 generation：禁用是有意要让该 server 停下来，
+                // 在飞的连接不得把状态拨回 Connected（那等于静默恢复已禁用项）。
+                s.generation = s.generation.wrapping_add(1);
                 s.status = McpStatus::Idle;
             }
         }
@@ -807,6 +872,7 @@ fn build_servers(global_path: &Path, project_path: &Path) -> Vec<McpServer> {
                 config,
                 source,
                 status: McpStatus::Idle,
+                generation: 0,
             }
         })
         .collect();

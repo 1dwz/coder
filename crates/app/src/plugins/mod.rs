@@ -131,6 +131,7 @@ fn parse_plugins_file(path: &Path) -> Vec<Plugin> {
         plugins.push(Plugin {
             config: PluginConfig { name, ..config },
             status: PluginStatus::Idle,
+            generation: 0,
         });
     }
     plugins
@@ -251,6 +252,12 @@ pub struct PluginManager {
 pub struct Plugin {
     pub config: PluginConfig,
     pub status: PluginStatus,
+    /// 「连接尝试」代次：每次 `connect_many` 标记 Connecting 时递增。
+    ///
+    /// 与 MCP 侧同因同法（见 `mcp::McpServer::generation`）：连接慢且异步，写回时不校验
+    /// 代次会让在飞结果把刚置下的 `Idle` 又拨回 `Connected`（「点了断开但过一会自己又连上」），
+    /// 也会让已禁用的插件被静默恢复。
+    pub generation: u64,
 }
 
 pub enum PluginStatus {
@@ -350,15 +357,19 @@ impl PluginManager {
                     }
                     Some(idx) => {
                         let existing = guard.remove(idx);
+                        let existing_generation = existing.generation;
                         let name = want.config.name.clone();
                         if config_eq(&existing.config, &want.config) {
                             // 未变：保留现有连接状态（不断开、不重连）
                             next.push(existing);
                         } else {
-                            // 变更：置 Idle（丢弃旧工具集），稍后按 eager 重连拉新 manifest
+                            // 变更：置 Idle（丢弃旧工具集），稍后按 eager 重连拉新 manifest。
+                            // 代次继续递增（不从 0 重计）：让变更前发出的在飞连接也失效，
+                            // 否则旧配置的连接结果会写到新条目上。
                             next.push(Plugin {
                                 config: want.config,
                                 status: PluginStatus::Idle,
+                                generation: existing_generation.wrapping_add(1),
                             });
                             changed.push(name.clone());
                             if eager {
@@ -413,15 +424,25 @@ impl PluginManager {
     }
 
     /// 并发连接指定插件（每个失败独立记录，互不影响）。
+    /// 并发连接指定插件（每个失败独立记录）。
+    ///
+    /// **写回连接结果时必须校验「期望代次」**（见 `Plugin::generation`）：连接是异步且慢的，
+    /// 而期间用户可能按「断开」或「禁用」——若写回只看名字，在飞连接会把刚置下的 `Idle`
+    /// 又拨回 `Connected`（界面上表现为「点了断开，过一会它自己又连上了」）。
     async fn connect_many(&self, names: &[String]) {
         if names.is_empty() {
             return;
         }
+        // 标记 Connecting 并取回各自的期望代次；代次在此递增而非写回时比名字。
+        let mut want_generation: Vec<(String, u64)> = Vec::with_capacity(names.len());
         {
             let mut guard = self.plugins.write().await;
             for p in guard.iter_mut() {
                 if names.contains(&p.config.name) && !p.is_connected() {
+                    p.generation = p.generation.wrapping_add(1);
+                    let gen = p.generation;
                     p.status = PluginStatus::Connecting;
+                    want_generation.push((p.config.name.clone(), gen));
                 }
             }
         }
@@ -451,6 +472,15 @@ impl PluginManager {
                     claimed.insert(name.clone());
                     let mut guard = self.plugins.write().await;
                     if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
+                        // 代次/状态校验：期间被断开、禁用或重建过的插件不认这次结果，
+                        // 直接丢弃（否则是「点了断开它自己又连上」的成因）。
+                        if !Self::accepts_connect_result(p, &want_generation) {
+                            tracing::info!(
+                                plugin = %name,
+                                "连接完成时该插件已被断开/禁用/重建，丢弃本次连接结果（不复活）"
+                            );
+                            continue;
+                        }
                         tracing::info!(plugin = %name, tools = tools.len(), "插件已连接");
                         p.status = PluginStatus::Connected { manifest, tools };
                     }
@@ -460,7 +490,10 @@ impl PluginManager {
                     tracing::error!(plugin = %name, "插件连接失败: {error}");
                     let mut guard = self.plugins.write().await;
                     if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
-                        p.status = PluginStatus::Failed { error };
+                        // 同样要校验：被断开/禁用的插件不应因一个失败的在飞连接而被标成 Failed。
+                        if Self::accepts_connect_result(p, &want_generation) {
+                            p.status = PluginStatus::Failed { error };
+                        }
                     }
                 }
                 Err(e) => {
@@ -473,9 +506,11 @@ impl PluginManager {
                             tracing::error!(plugin = %name, "插件连接任务 panic 或被取消: {e}");
                             let mut guard = self.plugins.write().await;
                             if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
-                                p.status = PluginStatus::Failed {
-                                    error: format!("连接任务异常终止: {e}"),
-                                };
+                                if Self::accepts_connect_result(p, &want_generation) {
+                                    p.status = PluginStatus::Failed {
+                                        error: format!("连接任务异常终止: {e}"),
+                                    };
+                                }
                             }
                         }
                         None => tracing::error!("插件连接任务 panic，但无法定位对应插件: {e}"),
@@ -484,6 +519,17 @@ impl PluginManager {
             }
         }
         self.fail_stuck_connecting(names).await;
+    }
+
+    /// 本次连接结果是否该被写回：该插件仍处于「本次尝试标记的 Connecting」且代次未变。
+    ///
+    /// 三种使它失效的情形：`disconnect`（→ Idle）、`set_enabled(false)`（→ Idle）、
+    /// `reconcile` 重建条目（配置变了），以及另一轮 `connect_many` 抢先（代次已递增）。
+    fn accepts_connect_result(p: &Plugin, want: &[(String, u64)]) -> bool {
+        matches!(p.status, PluginStatus::Connecting)
+            && want
+                .iter()
+                .any(|(n, g)| *n == p.config.name && *g == p.generation)
     }
 
     /// 收尾兜底：把 `names` 中仍停留在 `Connecting` 的插件标记为 `Failed`。
@@ -785,6 +831,7 @@ impl PluginManager {
                     guard.push(Plugin {
                         config: new_config.clone(),
                         status: PluginStatus::Idle,
+                        generation: 0,
                     });
                     name.clone()
                 }
