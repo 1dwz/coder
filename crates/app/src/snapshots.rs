@@ -275,10 +275,73 @@ fn enforce_budget(db: &Db, budget: i64) {
     }
 }
 
+/// 删除文件，必要时先清掉 Windows **只读位**再重试一次。
+///
+/// 为何必须有（实测）：`std::fs::copy` 会把源文件的只读属性带到镜像上，
+/// 而 Windows 下删除只读文件返回 `拒绝访问 (os error 5)`——
+/// 于是「镜像一份只读源码文件」之后，三条回收路径（预算淘汰 / 会话级联 / 孤儿目录巡检）
+/// 全部删不掉它，快照目录只增不减（违反 7x24 标准的「磁盘有界」）。
+/// 首次失败就只是权限问题，重试前把属性改回可写即可；其它错误（不存在、被占用）原样返回。
+fn remove_file_force(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
+        Err(_) => {
+            clear_readonly(path);
+            std::fs::remove_file(path)
+        }
+    }
+}
+
+/// 递归删除目录树，逐个清掉只读位后再删。
+///
+/// `std::fs::remove_dir_all` 碰到含只读文件的目录同样报 `os error 5`（实测），
+/// 而孤儿快照目录里恰好可能全是从只读源文件复制来的镜像。
+fn remove_dir_all_force(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
+        Err(_) => {
+            clear_readonly_recursive(path);
+            std::fs::remove_dir_all(path)
+        }
+    }
+}
+
+/// 递归把目录树里所有条目的只读位清掉（失败只忽略，由后续删除如实报错）。
+fn clear_readonly_recursive(path: &Path) {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            clear_readonly_recursive(&p);
+        }
+        clear_readonly(&p);
+    }
+}
+
+/// 清掉单个路径的只读位（不存在、无权限、平台不支持都静默忽略）。
+///
+/// 为何需要它：Windows 下只读属性会同时掣住**写**（`fs::copy` → `os error 5`）与
+/// **删**（`remove_file` / `remove_dir_all` → `os error 5`），而 `fs::copy` 又会把
+/// 只读位从源文件带到镜像——于是只要库里有只读文件，回收与撤销两条链都会断。
+fn clear_readonly(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut perm = meta.permissions();
+        if perm.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perm);
+        }
+    }
+}
+
 /// 删除一条快照对应的镜像文件（登记行由调用方删）。
 fn remove_mirror(s: &FileSnapshot) {
     if let Some(p) = s.backup.as_ref() {
-        if let Err(e) = std::fs::remove_file(p) {
+        if let Err(e) = remove_file_force(Path::new(p)) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(file = %p, "镜像文件删除失败: {e}");
             }
@@ -298,7 +361,7 @@ pub fn remove_mirrors(paths: &[String]) {
     let mut dirs: Vec<PathBuf> = Vec::new();
     for p in paths {
         let path = Path::new(p);
-        match std::fs::remove_file(path) {
+        match remove_file_force(path) {
             Ok(()) => {
                 if let Some(parent) = path.parent() {
                     if !dirs.iter().any(|d| d == parent) {
@@ -349,7 +412,7 @@ pub fn prune_orphan_dirs(db: &Db, data_dir: &Path) -> anyhow::Result<usize> {
         if registered.contains(&run_id) || unfinished.contains(&run_id) {
             continue;
         }
-        match std::fs::remove_dir_all(&path) {
+        match remove_dir_all_force(&path) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(dir = %path.display(), "孤儿快照目录删除失败: {e}"),
@@ -410,7 +473,7 @@ pub enum UndoOutcome {
 fn undo_one(db: &Db, s: &FileSnapshot) -> UndoOutcome {
     let path = s.path.clone();
     match s.kind.as_str() {
-        KIND_CREATE => match std::fs::remove_file(&path) {
+        KIND_CREATE => match remove_file_force(Path::new(&path)) {
             Ok(()) => {
                 let _ = db.delete_file_snapshot(s.id);
                 UndoOutcome::Deleted { path }
@@ -432,9 +495,15 @@ fn undo_one(db: &Db, s: &FileSnapshot) -> UndoOutcome {
                     reason: "登记里没有镜像路径".into(),
                 };
             };
+            // 目标文件可能是**只读**的（源文件本来就只读，或任务把它改成了只读）：
+            // `fs::copy` 写只读目标会 `os error 5`（实测）。不先清只读位的话，
+            // 一个只读文件会同时掣住「写」与「撤销」两侧，而用户点撤销时期望的是恢复到任务前。
+            // 镜像侧也预先清一次：有些镜像本身继承了只读位。
+            clear_readonly(Path::new(backup));
+            clear_readonly(Path::new(&path));
             match std::fs::copy(backup, &path) {
                 Ok(n) => {
-                    let _ = std::fs::remove_file(backup);
+                    let _ = remove_file_force(Path::new(backup));
                     let _ = db.delete_file_snapshot(s.id);
                     if let Some(parent) = Path::new(backup).parent() {
                         let _ = std::fs::remove_dir(parent);

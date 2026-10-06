@@ -246,6 +246,101 @@ fn 超出预算时淘汰最旧的镜像并删除文件() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
+/// **回归**：只读源文件的镜像必须能被回收（`std::fs::copy` 会把只读位带到镜像）。
+///
+/// 实测（本机两次独立探针一致）：Windows 下 `remove_file(只读文件)` 与
+/// `remove_dir_all(含只读文件的目录)` 均返回 `拒绝访问 (os error 5)`。
+/// 而 `mirror()` 用 `std::fs::copy`——它**会把源文件的只读属性带到镜像上**。
+/// 于是「镜像一份只读文件」（只读源文件很常见：签出版本、CI 产物、刻意设只读的配置）
+/// 之后，三条回收路径（撤销 / 孤儿目录巡检 / 预算淘汰）全部删不掉它，
+/// 快照目录只增不减（违反 7x24 的磁盘有界）。
+///
+/// 反向对照：把 `remove_file_force` / `remove_dir_all_force` 换回裸 `std::fs::remove_*`
+/// → 本用例变红。
+#[test]
+fn 只读源文件的镜像也能被回收() {
+    let (db, data, cwd) = setup("snap-readonly-mirror");
+    let file = cwd.join("ro.txt");
+    std::fs::write(&file, "只读内容").unwrap();
+    // 设为只读（用 std 的 API 而不是 attrib，语义跨平台一致）
+    let mut perm = std::fs::metadata(&file).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perm.set_readonly(true);
+    std::fs::set_permissions(&file, perm).unwrap();
+
+    before_write(
+        &db,
+        &data,
+        "run-ro",
+        "s-ro",
+        &cwd,
+        "write_file",
+        &serde_json::json!({"path": "ro.txt", "content": "新"}),
+    );
+    let rows = db.list_file_snapshots("run-ro").unwrap();
+    let backup = rows[0].backup.clone().expect("应镜像成功");
+    assert!(Path::new(&backup).exists());
+
+    // 前置条件：镜像确实继承了只读位（否则本用例测不到那条路径）。
+    // 这条断言是可失效的——若 `std::fs::copy` 将来不再带只读位，它会红，提醒改用例而不是静默失效。
+    assert!(
+        std::fs::metadata(&backup).unwrap().permissions().readonly(),
+        "前置条件失效：镜像未继承只读位（copy 行为变了？），本用例已测不到目标路径"
+    );
+
+    // ① 撤销路径：恢复并回收只读镜像
+    let out = undo(&db, "run-ro");
+    assert!(
+        matches!(out.first(), Some(UndoOutcome::Restored { .. })),
+        "只读镜像的撤销应成功: {out:?}"
+    );
+    assert!(
+        !Path::new(&backup).exists(),
+        "只读镜像必须被删掉（裸 remove_file 在 Windows 上会 os error 5）"
+    );
+
+    // ② 孤儿目录巡检：目录里全是只读镜像时也要能整目录收掉
+    let dir = run_dir(&data, "run-ro-orphan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = dir.join("m.txt");
+    std::fs::write(&m, "x").unwrap();
+    let mut p2 = std::fs::metadata(&m).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    p2.set_readonly(true);
+    std::fs::set_permissions(&m, p2).unwrap();
+    assert_eq!(
+        prune_orphan_dirs(&db, &data).unwrap(),
+        1,
+        "含只读镜像的孤儿目录必须被回收"
+    );
+    assert!(!dir.exists());
+
+    // ③ 预算淘汰：`remove_mirror` 同样要能删只读镜像
+    let f2 = cwd.join("ro2.txt");
+    std::fs::write(&f2, "只读内容2").unwrap();
+    let mut p3 = std::fs::metadata(&f2).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    p3.set_readonly(true);
+    std::fs::set_permissions(&f2, p3).unwrap();
+    before_write(
+        &db,
+        &data,
+        "run-ro2",
+        "s-ro",
+        &cwd,
+        "write_file",
+        &serde_json::json!({"path": "ro2.txt", "content": "新"}),
+    );
+    let b2 = db.list_file_snapshots("run-ro2").unwrap()[0]
+        .backup
+        .clone()
+        .unwrap();
+    enforce_budget(&db, 0); // 预算清零 → 全部淘汰
+    assert!(!Path::new(&b2).exists(), "预算淘汰必须能删掉只读镜像: {b2}");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 /// 删除会话时，登记与镜像文件一起回收（含子代理子会话）。
 #[test]
 fn 删除会话连带回收快照登记与镜像文件() {
