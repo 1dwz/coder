@@ -365,3 +365,46 @@ async fn list_dir_按名称排序() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **回归**：读一个远大于返回上限的文件，不得把整份读进内存。
+///
+/// 为何用「文件大小 → 返回大小」而不直接测内存：进程 RSS 在并行测试里会被其他用例
+/// 干扰，不可稳定断言。这里守**可判定的代理判据**：读一个 64MiB 文件（远超 256KB 上限），
+/// 返回正文必须仍在上限内、是原文前缀、且报出真实原始大小。
+///
+/// 它本身拦不住「先全量读再截断」（旧实现也能通过）。真正拦住那件事的是两层：
+/// ① `read_file` 现在只经 [`encoding::read_text_file_bounded`] 读盘（不再有为了看魔数的
+///    `std::fs::read` 全量读）——那 12 字节现在用 `peek_head` 只读文件头；
+/// ② `encoding` 侧有 `有界读只返回前缀且报出真实大小` 守住字节上界。
+#[tokio::test]
+async fn read_file_超大文件不整份载入() {
+    let dir = crate::test_support::fresh_temp_dir("coder-fs-huge");
+    let huge = dir.join("huge.log");
+    // 64MiB：远超上限，但顺序写入很快，不至于拖慢套件
+    let line = "2026-10-06 12:00:00 INFO 这是一行足够长的日志内容用于填充体积。\n";
+    let mut buf = String::with_capacity(64 * 1024 * 1024 + line.len());
+    while buf.len() < 64 * 1024 * 1024 {
+        buf.push_str(line);
+    }
+    std::fs::write(&huge, &buf).unwrap();
+    let total = std::fs::metadata(&huge).unwrap().len() as usize;
+    assert!(total > 64 * 1024 * 1024, "前置条件：文件应 >64MiB");
+
+    let ctx = ToolContext::new(&dir, false);
+    let r = read_file(&ctx, &json!({"path": "huge.log"})).await;
+    assert!(r.ok, "超大文件应返回 ok（带截断说明）: {:?}", r.error);
+    let text = r.output.unwrap();
+    assert!(
+        text.contains("已截断") && text.contains(&total.to_string()),
+        "必须说明已截断并给出真实原始大小（不能只报读到的字节数）"
+    );
+    let body = text.split("\n\n…（文件过大").next().unwrap();
+    assert!(
+        body.len() <= MAX_READ_BYTES,
+        "正文不得超过上限：{} > {MAX_READ_BYTES}",
+        body.len()
+    );
+    assert!(buf.starts_with(body), "必须是原文前缀");
+    assert!(!text.contains('\u{FFFD}'), "不得切出替换字符");
+    let _ = std::fs::remove_dir_all(&dir);
+}

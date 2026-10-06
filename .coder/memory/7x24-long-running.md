@@ -21,7 +21,6 @@
 - **必须用 `watch` 而非 `Notify`**：`Notify` 只唤醒「已在等待」的一方，若任务在看门狗首次 await 之前就结束，通知会被错过；`watch` 的值会被记住，天然覆盖该竞态窗口。看门狗首次进入时应先 `*rx.borrow()` 查一次。
 
 ### 落盘文件的周期性回收
-
 - 问题：`%TEMP%/coder-shell-tool/out-*.txt`（命令输出落盘）与 `<会话cwd>/.coder/tmp/paste*.txt`（大文本粘贴）原先都只在 `bootstrap` 清理一次——对不重启的进程等于没有清理。
 - 解法：`main.rs::spawn_maintenance` 周期任务（每小时 `MAINTENANCE_INTERVAL_SECS`，保留 24h `MAINTENANCE_KEEP_SECS`）统一回收。
 - 新增临时落盘必须接入该任务。清理函数做成「传入 cutoff 的纯函数」（`purge_spill_in` / `purge_paste_in`），便于用可控 cutoff 覆盖过期/未过期两侧边界。
@@ -267,6 +266,19 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
   `image_url` 分片——把两处实现分别关掉都能让对应断言变红，已实测）。
 
 ## 已核实为安全、不要误改的点
+
+- **`read_file` 的内存上界由两层保证，改动时两层都要守**（2026-10-06）：
+  ① `read_file` 只经 `encoding::read_text_file_bounded(path, MAX_READ_BYTES)` 读盘，
+     不再为看魔数而 `std::fs::read` 全量读（那 12 字节现在用 `peek_head` 只读文件头）；
+  ② `decode_file_bytes` 对 `from_utf8` 的 **`error_len() == None`**（尾部不完整）分支
+     必须按 UTF-8 处理（保留 `valid_up_to` 之前的内容），**不得**直接交给 chardetng。
+  为何②如此重要（实测）：1MiB 合法 UTF-8 文本砍掉末尾 2 字节后 `from_utf8` 失败，
+  chardetng 判成 `windows-1252`，**整份中文变乱码**。真实文件里这很常见
+  （日志写入中、上传中断、被截断的文件）。
+  尺寸参照（实测）：512MB 文件旧实现在 async 任务里同步全量读两次，
+  ~1GB 瞬时分配 + ~1.1s 阻塞 worker；现只读 256KB。
+  护栏：`encoding::tests::截断在多字节字符中间不误判编码`（反向对照：删掉该分支即红）、
+  `encoding::tests::有界读只返回前缀且报出真实大小`、`fs::tests::read_file_超大文件不整份载入`。
 
 - **`put_settings` 无需额外大小限制**：`axum` 0.7 的 `Json` 提取器自带 `DefaultBodyLimit` = 2 MiB，
   超限请求在进入 handler 前就被拒。实测：3 MiB 的 `PUT /api/settings` → **HTTP 413**；

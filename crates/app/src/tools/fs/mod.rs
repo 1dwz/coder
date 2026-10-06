@@ -52,28 +52,31 @@ pub fn defs() -> Vec<ToolDef> {
     ]
 }
 
-/// `read_file` 单次返回的**正文上限**（字节，UTF-8 边界安全截断）。
+/// `read_file` 单次返回的**正文上限**（字节）。
 ///
 /// 原本无上限：一次 `read_file` 可把数百 MB 的文件整段塞进工具结果 → 落库（DB 暴涨）
 /// 并进入后续每轮 LLM 请求（上下文被一条结果挤爆）。项目对其它注入路径都有同类上限
 /// （`@引用` 单文件 100KB / 规则单条 64KB / 技能正文 30KB），只读工具本身不该是例外。
 /// 超限时截断并明确告知——需要更多内容时用 `run_command`（grep/sed 定向取片段）
 /// 或 `edit_file` 做定点修改，而不是整文件读取。
-const MAX_READ_BYTES: usize = 256 * 1024;
+///
+/// 它同时是**内存上界**：读取走 [`encoding::read_text_file_bounded`]，只读这么多字节，
+/// 不再全量读盘（旧实现为看 12 字节魔数先全量读一次，实测 512MB 文件 ~1GB 瞬时分配）。
+pub const MAX_READ_BYTES: usize = 256 * 1024;
 
-/// 按 UTF-8 字符边界截断，并给出「已截断」说明（含原始大小与后续取用建议）。
-fn truncate_read_text(text: String, full_len: usize) -> String {
-    if full_len <= MAX_READ_BYTES {
+/// 截断已由 [`encoding::read_text_file_bounded`] 在**字节层面**完成（只读了前 `MAX_READ_BYTES`），
+/// 本函数只负责把「原文多大、只给了多少」说清楚。
+///
+/// `total_bytes` 取自 `metadata`，因此即便只读前缀也能报出真实大小；
+/// `truncated` 由调用方给出（而不是拿 `text.len()` 与上限比）——多字节编码下
+/// 解码后的字符数本就不等于字节数，用长度对比会把「正好读完的 UTF-16 文件」误判成截断。
+fn truncate_read_text(text: String, total_bytes: usize, truncated: bool) -> String {
+    if !truncated {
         return text;
     }
-    let mut end = MAX_READ_BYTES;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
     format!(
-        "{}\n\n…（文件过大，已截断：仅返回前 {MAX_READ_BYTES} 字节，共 {full_len} 字节。\
-         需要其它片段请用 run_command（如 grep/sed）定向读取，或用 edit_file 定点修改。）",
-        &text[..end]
+        "{text}\n\n…（文件过大，已截断：仅返回前 {MAX_READ_BYTES} 字节，共 {total_bytes} 字节。\
+         需要其它片段请用 run_command（如 grep/sed）定向读取，或用 edit_file 定点修改。）"
     )
 }
 
@@ -166,6 +169,33 @@ pub fn read_image_file(full: &Path, vision: bool) -> ExecuteResponse {
     resp
 }
 
+/// 判定「这是图片」所需的文件头字节数。
+///
+/// 取 12：最长的一个魔数判据是 WebP 的 `RIFF????WEBP`（需要 `bytes[8..12]`），
+/// 再多读没有意义。旧实现为做这件事调用 `std::fs::read(&full)` **整份读盘**——
+/// 读一张 4 GB 的镜像/视频就瞬时分配 4 GB（实测 512 MB 文件两次全量读合计 ~1 GB），
+/// 而它只是想看前 12 个字节。
+const MAGIC_PEEK_BYTES: usize = 12;
+
+/// 只读文件头 `MAGIC_PEEK_BYTES` 字节用于魔数判定；文件比这短就返回实际读到的。
+/// 打不开（不存在/无权限）时返回 `None`，由调用方走常规文本路径给出可读错误。
+fn peek_head(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; MAGIC_PEEK_BYTES];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(filled);
+    Some(buf)
+}
+
 pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteResponse {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return ExecuteResponse::err("缺少 path 参数");
@@ -173,26 +203,32 @@ pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteRe
     let full = resolve_path(ctx.cwd(), path);
     // 图片文件：走多模态读取路径（魔数优先、扩展名兜底）；vision 由 ToolContext 带外传入
     // （不再从 args 读 `_vision`——那是旧实现把进程级能力伪装成调用参数的遗留，见 ToolContext 文档）。
-    if let Ok(peek) = std::fs::read(&full) {
-        if image_mime_by_magic(&peek).is_some() || image_mime_by_ext(&full).is_some() {
-            return read_image_file(&full, ctx.vision);
-        }
+    //
+    // 只看文件头，**不做全量读**：见 `MAGIC_PEEK_BYTES`。扩展名命中时仍需读全量（那是真要把
+    // 图片交给模型），但那种情况本来就只有图片，不会把 GB 级文本拖进来。
+    if peek_head(&full).is_some_and(|head| image_mime_by_magic(&head).is_some())
+        || image_mime_by_ext(&full).is_some()
+    {
+        return read_image_file(&full, ctx.vision);
     }
-    match encoding::read_text_file(&full) {
-        Ok((text, enc, bom)) => {
+    match encoding::read_text_file_bounded(&full, MAX_READ_BYTES) {
+        Ok(r) => {
             // 二进制文件（含 NUL）拒绝按文本读取——与 edit.rs / rules.rs / identity.rs 同一口径，
             // 否则模型拿到的是一堆乱码文本，误以为解码成功（文件实际是二进制）。
-            if text.contains('\0') {
+            if r.text.contains('\0') {
                 return ExecuteResponse::err(format!(
                     "看起来是二进制文件（内容含 NUL 字节），无法按文本读取: {}",
                     full.display()
                 ));
             }
-            let full_len = text.len();
-            let mut resp = ExecuteResponse::ok(truncate_read_text(text, full_len));
-            resp.encoding = Some(enc);
-            if !bom.is_empty() {
-                resp.bom = Some(bom);
+            let mut resp = ExecuteResponse::ok(truncate_read_text(
+                r.text,
+                r.total_bytes as usize,
+                r.truncated,
+            ));
+            resp.encoding = Some(r.encoding);
+            if !r.bom.is_empty() {
+                resp.bom = Some(r.bom);
             }
             resp
         }

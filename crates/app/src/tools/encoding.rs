@@ -7,7 +7,11 @@
 //! 2. **编码转换**：统一转为 UTF-8 文本返回。
 //! 3. **换行符统一**：CRLF / 单独 CR 统一转为 LF（`\n`）。
 //!
-//! 头 4KB 用于 BOM 与启发式检测（覆盖绝大多数文件）；超长文件全量解码。
+//! 头 4KB 用于 BOM 与启发式检测（覆盖绝大多数文件）。
+//!
+//! 读取入口只有 [`read_text_file_bounded`]（只读前缀，内存有上界）：面向任意用户路径的
+//! 读取不能全量读盘——`read_file` 只需要前 256KB，而全量读一个数 GB 的日志/镜像
+//! 会瞬时分配等量内存。（曾有 `read_text_file` 全量版，已随 `read_file` 改用有界读而删除。）
 
 use std::path::Path;
 
@@ -45,6 +49,16 @@ pub fn decode_file_bytes(bytes: &[u8]) -> Decoded {
     } else {
         match std::str::from_utf8(bytes) {
             Ok(s) => ("UTF-8".to_string(), s.to_string()),
+            // 尾部不完整 ≠ 编码不是 UTF-8。`from_utf8` 用 `error_len() == None` 精确表示
+            // 「输入在序列中途结束」（即尾部是一个合法序列的前缀），此时前面的字节**已证明**
+            // 是合法 UTF-8。旧实现不看这个标记，直接交给 chardetng——实测：一段合法 UTF-8
+            // 文本去掉末尾 2 字节后会被判成 `windows-1252`，**整份中文变乱码**。
+            // 这在真实文件里很常见：日志写入中、上传中断、或被截断的文件。
+            Err(e) if e.error_len().is_none() => {
+                let valid = &bytes[..e.valid_up_to()];
+                let s = std::str::from_utf8(valid).unwrap_or_default().to_string();
+                ("UTF-8".to_string(), s)
+            }
             Err(_) => {
                 // 非 UTF-8：chardetng 启发式检测，回退 GBK
                 let mut det = chardetng::EncodingDetector::new();
@@ -64,11 +78,87 @@ pub fn decode_file_bytes(bytes: &[u8]) -> Decoded {
     }
 }
 
-/// 从文件读取并解码（供 read_file 使用）。
-pub fn read_text_file(path: &Path) -> std::io::Result<(String, String, String)> {
-    let bytes = std::fs::read(path)?;
-    let d = decode_file_bytes(&bytes);
-    Ok((d.text, d.encoding, d.bom))
+/// 有界读取的结果：解码文本 + 编码名 + BOM + **文件总字节数** + 是否被截断。
+pub struct BoundedRead {
+    pub text: String,
+    pub encoding: String,
+    pub bom: String,
+    /// 文件真实大小（字节）。用 `metadata` 取，因此即便只读前缀也知道「原文有多大」。
+    pub total_bytes: u64,
+    /// true = 只读到前 `max_bytes` 字节（内容被截断）。
+    pub truncated: bool,
+}
+
+/// 只读文件**前缀**并解码（内存占用上界 ≈ `max_bytes`）。
+///
+/// 为什么要它：`read_file` 面向任意用户路径，而它只需要返回前 256KB。旧实现先
+/// `std::fs::read` 全量读（为了看魔数）再全量读一次（`read_text_file`），实测一个
+/// 512MB 文件产生 ~1GB 瞬时分配——而结果只截取前 256KB。指向数 GB 的日志/镜像时，
+/// 这是**进程级**风险（7x24 不重启的服务被一次工具调用顶穿内存）。
+///
+/// **为何不能只读前缀了事**：多字节编码的文件前缀可能切断在字符中间（UTF-8 中部、
+/// UTF-16 半个码元）。实测：1MiB 合法 UTF-8 文本砍掉末尾 2 字节后 `from_utf8` 直接失败，
+/// chardetng 据此判成 `windows-1252` —— 整份中文内容变成乱码。因此这里在**未达文件末尾**时
+/// 先把尾部不完整的编码单元退回（[`repair_tail`]），再交给 [`decode_file_bytes`] 判定。
+/// 退回只影响末尾几个字节，远小于提示里那 256KB。
+pub fn read_text_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<BoundedRead> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)?;
+    let total_bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // 读多少就多少：`max_bytes` 是**字节级**上界，读满就不再读。
+    // 不做 `+4` 之类的对齐补偿——那样返回值可能超出调用方声明要的上限；
+    // 切在多字节字符中间时宁可少返几个字节（最多 3），由 `repair_tail` 退回。
+    let want = max_bytes.min(usize::try_from(total_bytes).unwrap_or(usize::MAX));
+    let mut buf = vec![0u8; want];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    buf.truncate(filled);
+    let truncated = total_bytes > filled as u64;
+    if truncated {
+        buf.truncate(repair_tail(&buf));
+    }
+    let d = decode_file_bytes(&buf);
+    Ok(BoundedRead {
+        text: d.text,
+        encoding: d.encoding,
+        bom: d.bom,
+        total_bytes,
+        truncated,
+    })
+}
+
+/// 把尾部**不完整**的编码单元退回，返回可安全解码的字节数。
+///
+/// 判据来自文件已经自证的编码线索，不靠猜：
+/// - **带 BOM 的 UTF-16 / UTF-32**：码元宽度由 BOM 唯一确定，按宽度向下取整即可
+///   （先判 4 字节的 UTF-32，再判 2 字节的 UTF-16——两者的 BOM 有前缀重叠）。
+/// - **其余一切**（合法 UTF-8，以及判 UTF-8 失败时的情形）：按 UTF-8 规则退到
+///   `valid_up_to`。这一支是实测逼出来的：1MiB 合法 UTF-8 文本砍掉末尾 2 字节后
+///   `from_utf8` 失败，chardetng 据此判成 `windows-1252`，**整份中文变乱码**。
+///   对单字节编码族（windows-1252）截断本无影响，退到 `valid_up_to` 最多多丢几字节。
+fn repair_tail(bytes: &[u8]) -> usize {
+    let n = bytes.len();
+    // UTF-32 BOM（4 字节）优先于 UTF-16（两者前两字节相同，必须按长的那条先匹配）
+    if n >= 4
+        && (bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+            || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]))
+    {
+        return 4 + ((n - 4) / 4) * 4;
+    }
+    if n >= 2 && (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])) {
+        return 2 + ((n - 2) / 2) * 2;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(_) => n,
+        Err(e) => e.valid_up_to(),
+    }
 }
 
 /// Encode edited text back to the detected source encoding and BOM.
@@ -336,7 +426,101 @@ mod tests {
         );
     }
 
-    /// UTF-8 BOM 文件在编码/解码往返后 BOM 必须保留（不得被静默去掉）。
+    /// 有界读：超出上限的文件只读前缀，不得把整份读进内存。
+    ///
+    /// 为什么值得钉：`read_file` 面向**任意用户路径**，而它只需要前 256KB。旧实现先
+    /// `std::fs::read` 全量读（只为看 12 字节魔数）再全量读一次，实测 512MB 文件产生
+    /// ~1GB 瞬时分配；指向数 GB 的日志/镜像时是进程级风险（7x24 不重启的服务被一次
+    /// 工具调用顶穿内存）。本用例断言「返回正文 ≤ 上限」且「原文大小仍是真实值」。
+    #[test]
+    fn 有界读只返回前缀且报出真实大小() {
+        let dir = crate::test_support::fresh_temp_dir("coder-enc-bounded");
+        let big = dir.join("big.txt");
+        // 中文每字 3 字节，总量远超上限；总字节数刻意不是 3 的整数倍
+        let content = "测".repeat(super::super::fs::MAX_READ_BYTES / 3 + 5000);
+        std::fs::write(&big, &content).unwrap();
+        let total = std::fs::metadata(&big).unwrap().len() as usize;
+        let cap = super::super::fs::MAX_READ_BYTES;
+        assert!(total > cap, "前置条件：文件必须超限");
+
+        let r = read_text_file_bounded(&big, cap).unwrap();
+        assert!(r.truncated, "超限必须报 truncated");
+        assert_eq!(
+            r.total_bytes as usize, total,
+            "原文大小取 metadata，必须准确"
+        );
+        assert!(
+            r.text.len() <= cap,
+            "返回正文不得超上限：{} > {cap}",
+            r.text.len()
+        );
+        // 尾部被退回后仍应是原文前缀（退回只为避开半个汉字，不得产生替换字符）
+        assert!(!r.text.contains('\u{FFFD}'), "不得出现替换字符");
+        assert!(content.starts_with(&r.text), "必须是原文前缀");
+        // 关键：编码不被误判（截断造成 from_utf8 失败时 chardetng 会判成 windows-1252）
+        assert_eq!(
+            r.encoding, "UTF-8",
+            "截断不得让编码探测退化成 windows-1252（实测过的乱码形态）"
+        );
+
+        // 未超限的文件必须完整返回（确认非误伤）
+        let small = dir.join("small.txt");
+        std::fs::write(&small, "小文件内容").unwrap();
+        let r2 = read_text_file_bounded(&small, super::super::fs::MAX_READ_BYTES).unwrap();
+        assert!(!r2.truncated);
+        assert_eq!(r2.text, "小文件内容");
+        assert_eq!(r2.total_bytes, 15, "「小文件内容」5 个汉字 = 15 字节");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 截断造成「恰好砍在多字节字符中间」时，编码探测不得被带偏。
+    ///
+    /// 这是只读前缀方案最容易踩的坑（实测：1MiB 合法 UTF-8 砍掉末尾 2 字节 → `from_utf8`
+    /// 失败 → chardetng 判成 `windows-1252` → 整份中文变乱码）。`repair_tail` 负责退回
+    /// 不完整的尾部，因此三种偏移（砍 1/2/3 字节）都必须仍判为 UTF-8。
+    #[test]
+    fn 截断在多字节字符中间不误判编码() {
+        let dir = crate::test_support::fresh_temp_dir("coder-enc-midcut");
+        for cut in 1..=3usize {
+            let body = "中文内容".repeat(2000);
+            let mut full = body.into_bytes();
+            full.truncate(full.len() - cut); // 砍在最后一个汉字中间
+            let p = dir.join(format!("cut{cut}.txt"));
+            std::fs::write(&p, &full).unwrap();
+            // 上限取「整份字节数 + 1」→ 不触发截断分支，直接把整份交给探测器
+            let r = read_text_file_bounded(&p, full.len() + 1).unwrap();
+            assert!(!r.truncated);
+            assert_eq!(
+                r.encoding, "UTF-8",
+                "砍 {cut} 字节后仍应判为 UTF-8（否则中文全成乱码）"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// UTF-16 文件被有界读截断时，必须按**码元**对齐（半个码元会让解码出替换字符）。
+    #[test]
+    fn 有界读对utf16按码元对齐() {
+        let dir = crate::test_support::fresh_temp_dir("coder-enc-utf16-cut");
+        let mut bytes = vec![0xFF, 0xFE]; // UTF-16LE BOM
+        for u in "甲乙丙丁".repeat(300).encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        let p = dir.join("u16.txt");
+        std::fs::write(&p, &bytes).unwrap();
+        // 取一个奇数长的上限：恰好切断半个码元
+        let cap = 101;
+        let r = read_text_file_bounded(&p, cap).unwrap();
+        assert!(r.truncated);
+        assert_eq!(r.encoding, "UTF-16LE", "BOM 决定的编码不得漂移");
+        assert!(
+            !r.text.contains('\u{FFFD}'),
+            "半个码元必须被退回，不得解出替换字符: {:?}",
+            &r.text[r.text.len().saturating_sub(20)..]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bom_往返保留() {
         for (bytes, enc, bom) in [
