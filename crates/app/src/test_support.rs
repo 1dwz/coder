@@ -45,6 +45,7 @@ pub fn state_with_dir(dir: &Path) -> SharedState {
         )),
         http: crate::llm::build_client(),
         tool_schema_cache: crate::tool_catalog::ToolSchemaCache::new(),
+        residents: Arc::new(crate::resident::ResidentRegistry::new()),
         data_dir: dir.to_path_buf(),
     })
 }

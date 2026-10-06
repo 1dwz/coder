@@ -98,6 +98,9 @@ t('健康载荷：一个红色都不许有（避免见红就麻木）', () => {
 t('degradedText：把判据码翻译成人话，并保留「该做什么不同」的区分', () => {
   assert.match(degradedText(['db_probe_failed']), /立刻处理/)
   assert.match(degradedText(['mcp_failed']), /进程本身正常/)
+  // 常驻任务停摆 = 进程活着但后台不再干活，属「必须处理」那一类
+  assert.match(degradedText(['resident_stalled']), /停摆/)
+  assert.match(degradedText(['resident_stalled']), /重启/)
   // 多条同时触发时要全部列出，不能只报第一个
   const both = degradedText(['integrity_check_failed', 'plugins_failed'])
   assert.match(both, /完整性/)
@@ -166,6 +169,50 @@ t('getHealth：降级时的 503 仍要交出读数（体检报告的正文才是
   await assert.rejects(() => getHealth(), /502/)
 })
 
+
+// —— 「常驻后台任务」这一行 ——
+// 周期维护 / MCP 热重载 / 插件热重载 / 局域网监听停摆时，HTTP 仍正常响应、
+// uptime 照样增长；这一行是唯一能回答「后台还在干活吗」的读数。最怕两种伪装：
+// 读不到时显示成「没停摆」，以及有任务在 panic 却与一切正常长得一样。
+t('常驻任务：停摆要点名并进告警，panic 计数要合计', () => {
+  const rows = storageRows({
+    status: 'degraded',
+    degraded_because: ['resident_stalled'],
+    residents: {
+      total: 4,
+      omitted: 0,
+      list: [
+        { name: 'maintenance', interval_secs: 3600, age_secs: 14400, panics: 2, last_panic: '磁盘忙', stalled: true },
+        { name: 'mcp_watch', interval_secs: 5, age_secs: 1, panics: 0, stalled: false },
+        { name: 'plugin_watch', interval_secs: 5, age_secs: 1, panics: 0, stalled: false },
+        { name: 'lan_supervisor', interval_secs: 2, age_secs: 1, panics: 0, stalled: false },
+      ],
+    },
+  })
+  const row = byLabel(rows, '常驻后台任务')
+  assert.ok(row, '这一行必须存在')
+  assert.equal(row.value, '4 / 2', '总数与 panic 合计要分开报')
+  assert.equal(row.warn, true)
+  assert.match(row.hint, /maintenance/, '点名是哪一个停摆（计数只说坏了几个）')
+  assert.ok(warnCount(rows) >= 2, '总体状态行 + 这一行都要标')
+  // 全部正常时不许留红（避免见红就麻木）
+  const okRows = storageRows({
+    status: 'ok',
+    residents: { total: 1, omitted: 0, list: [{ name: 'maintenance', interval_secs: 3600, age_secs: 10, panics: 0, stalled: false }] },
+  })
+  assert.equal(byLabel(okRows, '常驻后台任务').warn, false)
+  assert.equal(byLabel(okRows, '常驻后台任务').value, '1 / 0')
+})
+
+t('常驻任务：读不到时显 — 而非 0 / 空数组（不得把读不到伪装成没停摆）', () => {
+  for (const h of [{}, { residents: {} }, { residents: { list: null } }, 42]) {
+    const row = byLabel(storageRows(h), '常驻后台任务')
+    assert.ok(row, '这一行必须存在（少一行就是悄悄骗人）')
+    assert.equal(row.value, '— / —', `缺字段时不得显成 0：${JSON.stringify(h)}`)
+    assert.equal(row.warn, false, '读不到不等于停摆')
+    assert.doesNotMatch(row.hint, /停摆的是/, '点不出名字时不许编一个')
+  }
+})
 
 // —— 「最近一次 LLM 调用」这一行 ——
 // 这一行的全部价值是回答「上次上游到底怎么了」，所以最怕两种伪装：

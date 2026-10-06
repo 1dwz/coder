@@ -16,6 +16,12 @@ pub struct AppState {
     pub plugins: Arc<PluginManager>,
     pub http: reqwest::Client,
     pub tool_schema_cache: ToolSchemaCache,
+    /// 常驻后台任务的存活读数（周期维护 / 配置热重载 / 监听切换）。
+    ///
+    /// 为什么放在状态上而不是进程级 static：每个服务实例各说各话。
+    /// 测试会并发装配多个 `SharedState`，进程级读数会被后开的那个覆盖
+    /// （`Db` 的完整性读数踩过同一个坑）。
+    pub residents: Arc<crate::resident::ResidentRegistry>,
     /// 数据目录（`%APPDATA%\coder`，测试里指向各自的临时目录）。
     ///
     /// 为什么放进状态而不是让各处现调 `paths::data_dir()`：那个函数读环境变量，

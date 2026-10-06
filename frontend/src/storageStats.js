@@ -125,6 +125,9 @@ export function degradedText(reasons) {
     integrity_check_failed: '数据库完整性校验未通过（数据可能已损坏）',
     mcp_failed: '有 MCP 服务器连接失败（少一批外部工具，进程本身正常）',
     plugins_failed: '有插件连接失败（少一批插件工具，进程本身正常）',
+    // 常驻任务停摆：进程还在响应，但周期维护/配置热重载已经不再干活。
+    // 与“DB 探针失败”同理属于「必须处理」那一类——它不会自愈。
+    resident_stalled: '有常驻后台任务停摆（磁盘回收或配置热重载已停止生效，需重启进程）',
   }
   const list = Array.isArray(reasons) ? reasons : null
   if (!list) return null                      // 旧版服务器没这个字段 → 让调用方回退
@@ -147,6 +150,16 @@ export function storageRows(h) {
   const mcp = health.mcp || {}
   const plugins = health.plugins || {}
   const llm = health.llm || {}
+  // 常驻任务：`list` 缺失（旧版服务器）时整组读数为 null → 行内显 —，且**不**报警。
+  // 不给 `?? []`：空数组会被读成「一个都没停摆」，而实际是「读不到」——那正是把故障
+  // 伪装成健康的经典形态（与 `active_run_count: null` 同一条纪律）。
+  const residents = health.residents || {}
+  const resList = Array.isArray(residents.list) ? residents.list : null
+  const stalledNames = resList
+    ? resList.filter((r) => r?.stalled).map((r) => String(r?.name || '')).filter(Boolean).join('、')
+    : ''
+  const stalled = Boolean(stalledNames)
+  const panics = resList ? resList.reduce((n, r) => n + (Number(r?.panics) || 0), 0) : null
 
   const rows = [
     {
@@ -217,6 +230,17 @@ export function storageRows(h) {
       value: `${txt(num(plugins.connected))} / ${txt(num(plugins.failed))}`,
       hint: `同上${withNames(plugins)}`,
       warn: num(plugins.failed) != null && plugins.failed > 0,
+    },
+    {
+      label: '常驻后台任务（总数 / 有 panic）',
+      value: `${txt(num(residents.total))} / ${txt(num(panics))}`,
+      // 这一行回答的是「后台还在干活吗」——周期维护、MCP 热重载、插件热重载、
+      // 局域网监听停摆时，HTTP 仍正常响应、uptime 照样增长，只有这里看得出来。
+      // 旧服务器没这个字段 → 显 —（而不是 0），且不停摆告警：读不到 ≠ 没有停摆。
+      hint: stalled
+        ? `停摆的是：${stalledNames}；进程活着但已不再回收磁盘/感知配置变化`
+        : '有 panic 说明该任务至少有一轮没干成事（已被自愈接住，要看原因就查日志）',
+      warn: stalled,
     },
   ]
   return rows

@@ -144,6 +144,14 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
     if plugins_failed > 0 {
         reasons.push("plugins_failed");
     }
+    // 常驻任务停摆也必须降级（见 `resident` 模块）：周期维护 / MCP 热重载 /
+    // 插件热重载 / 局域网监听一旦静默死掉，服务「活着」但已不再回收磁盘、
+    // 不再感知配置变化 —— 只看 uptime 与 rss 完全看不出来，而外部 watchdog
+    // 该不该重启这个进程恰好只取决于这件事。
+    let (residents, residents_omitted) = state.residents.snapshot();
+    if residents.iter().any(|r| r.stalled) {
+        reasons.push("resident_stalled");
+    }
     let degraded = !reasons.is_empty();
     // 最近一次 LLM 调用：**被动**记录的真实结果，不参与 `status` 判定。
     // 两条理由：① 它是历史事实而不是当前状态 —— 一次失败会一直留在这里直到被下一次成功
@@ -234,6 +242,21 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             // 终态任务行数：超过保留上限（100）说明周期回收未生效，磁盘会无界增长。
             // 查询失败序列化为 null（「读不到」≠「0 条」，不得把故障伪装成健康值）。
             "terminal_tasks": crate::autopilot::terminal_task_count(&state.db),
+        },
+        "residents": {
+            // 常驻后台任务的存活读数。
+            //
+            // 为何必须有：这四个循环（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听）
+            // 原先都是裸 `tokio::spawn(loop { … })`，一次 panic 就永久停摆，而 `/api/health`
+            // 仍报 ok、`uptime_secs` 照样增长。「活着但不可用」是 7x24 标准里要求必须
+            // 被健康端点反映的状态，而这是唯一能回答「后台还在干活吗」的读数。
+            //
+            // 判读：`panics > 0` = 至少有一轮没干成事（已被自愈接住，值得看 last_panic）；
+            // `stalled = true` = 已连续三倍间隔没成功完成，会被汇总成 `resident_stalled` 降级。
+            "total": state.residents.len(),
+            // 超上限时的省略数（读数面板上「少一行」最容易骗人，必须报出来）
+            "omitted": residents_omitted,
+            "list": residents,
         },
         "mcp": {
             // MCP server 规模与连接状态：反映「MCP 活着但全不可用」这类半死状态。

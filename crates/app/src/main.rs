@@ -33,6 +33,7 @@ mod pins;
 mod plan;
 mod plugins;
 mod preset;
+mod resident;
 mod routes;
 mod rules;
 mod run_mode;
@@ -348,6 +349,7 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
         http,
         tool_schema_cache: tool_catalog::ToolSchemaCache::new(),
         data_dir: data_dir.clone(),
+        residents: Arc::new(resident::ResidentRegistry::new()),
     });
 
     // 无人值守执行器：包装 agent::run_chat（内部开 mpsc 通道丢弃事件）
@@ -381,89 +383,118 @@ const MAINTENANCE_INTERVAL_SECS: u64 = 3600;
 /// 落盘文件保留窗口：超过即回收。与启动维护一致（24h）。
 const MAINTENANCE_KEEP_SECS: u64 = 24 * 3600;
 
+/// 常驻任务名（同时是 `/api/health` 的 `residents[].name`）。
+///
+/// 名字是**读数契约**的一部分：改名会让监控侧基于旧名字的判据静默失配，
+/// 因此集中在此声明并只此一处。
+pub(crate) const RESIDENT_MAINTENANCE: &str = "maintenance";
+pub(crate) const RESIDENT_MCP_WATCH: &str = "mcp_watch";
+pub(crate) const RESIDENT_PLUGIN_WATCH: &str = "plugin_watch";
+pub(crate) const RESIDENT_LAN_SUPERVISOR: &str = "lan_supervisor";
+
 /// 启动**常驻维护任务**：周期回收命令输出落盘文件（`%TEMP%`）与各会话工作区的
 /// 粘贴落盘文件（`.coder/tmp`）。
 ///
 /// 为何必须有：这两类文件原本只在 `bootstrap` 清理一次，对「进程长期不重启」的
 /// 7x24 场景等于没有回收——反复执行长命令/粘贴大文本会让磁盘单调增长。
 ///
-/// 任务自身不 panic：单次回收失败（目录被占用、权限等）只跳过并记录，循环继续。
+/// 单轮内的失败各自就地处理（目录被占用、权限等只跳过并记录，循环继续）；
+/// 真 panic 由 [`resident::drive`] 隔离，且心跳/panic 次数进 `/api/health`——
+/// 此前它是裸 `tokio::spawn`，一次 panic 就永久停摆而无人知晓。
 fn spawn_maintenance(state: SharedState) {
+    let handle = state
+        .residents
+        .register(RESIDENT_MAINTENANCE, MAINTENANCE_INTERVAL_SECS);
+    let registry = state.residents.clone();
     tokio::spawn(async move {
-        let keep = std::time::Duration::from_secs(MAINTENANCE_KEEP_SECS);
-        let mut ticker =
-            tokio::time::interval(std::time::Duration::from_secs(MAINTENANCE_INTERVAL_SECS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            let spill = tools::exec::cleanup_spill_dir(keep);
-            // 工作区 `.coder/tmp/` 的粘贴文件。
-            //
-            // 两条来源缺一不可：
-            // ① 现存会话的 cwd（常规路径）；
-            // ② 置顶工作区 + 当前工作区（兜底）。
-            //
-            // 为什么必须有 ②：产生 paste 文件的会话一旦被删除（或用户换了工作目录），
-            // 其 cwd 就不再出现在 `list_sessions_with_runs` 里，于是那个目录下的过期
-            // paste 文件**永不被扫**，磁盘单调增长。实测（routes.rs 回归测试
-            // `paste回收不能只依赖现存会话的cwd`）：删除会话后该 cwd 列表为空。
-            // paste 文件里是用户粘贴的正文（可能很大），不能任由其长期滞留。
-            // 来源数量有界：置顶列表本身的规模由用户手工维护，且这里每轮只做一次
-            // 目录枚举 + 按 mtime 删除，不随运行时间增长。
-            let mut paste = 0usize;
-            let mut cwds: Vec<String> = Vec::new();
-            // 专用去重查询（只取 cwd）：不必为「要一个 cwd 集合」而把整张会话表
-            // 连同每个会话的最新 run 摘要全量拉进内存。
-            if let Ok(session_cwds) = state.db.distinct_session_cwds() {
-                cwds.extend(session_cwds);
-            }
-            cwds.extend(crate::pins::load(&state.db));
-            if let Ok(cwd) = std::env::current_dir() {
-                cwds.push(cwd.to_string_lossy().to_string());
-            }
-            cwds.sort();
-            cwds.dedup();
-            for cwd in cwds {
-                paste += routes::cleanup_paste_dir(&cwd, keep);
-            }
-            if spill > 0 || paste > 0 {
-                tracing::info!(
-                    spill_removed = spill,
-                    paste_removed = paste,
-                    "周期维护：回收过期落盘文件"
-                );
-            }
-            // autopilot 终态任务行与结果文件（见 autopilot::retain_terminal）。
-            // 放在这里而非 autopilot 模块自建定时器：维护任务已是唯一回收入口，
-            // 集中一处便于「磁盘/句柄有界」这条要求被一次性审计（7x24 标准）。
-            let _ = autopilot::retain_terminal(&state);
-            // 孤儿活跃 entry 兑底回收：内存注册了但 DB 已终态的 entry（异常退出路径残留）。
-            // 长期不重启时这是唯一回收路径（与上方落盘文件回收同理，不能只挂启动期）。
-            let stale = state.runs.prune_stale_entries();
-            if stale > 0 {
-                tracing::warn!("周期维护：回收孤儿活跃 entry {stale} 个");
-            }
-            // 数据库空间维护：回收空闲页 + 截断 WAL。
-            // VACUUM 会重写整库并长时间持写锁，故放到阻塞线程池，避免堵住异步 runtime
-            // （否则期间所有任务的事件写入都会被这一轮维护卡住）。内部按空闲页占比把关，
-            // 多数轮次是廉价的 early-return。
-            let db = state.db.clone();
-            let data_dir = state.data_dir.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(e) = db.maintain_storage() {
-                    tracing::warn!("周期维护：数据库空间回收失败: {e:#}");
-                }
-                // 快照镜像的**磁盘侧**对账：登记行已经没了、目录还留着的那些。
-                // 预算淘汰只看登记行的字节数，够不到这一类残留（详见 prune_orphan_dirs）。
-                match snapshots::prune_orphan_dirs(&db, &data_dir) {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(dirs = n, "周期维护：回收孤儿快照目录"),
-                    Err(e) => tracing::warn!("孤儿快照目录回收失败（下轮维护重试）: {e:#}"),
-                }
-            })
-            .await;
-        }
+        let st = state.clone();
+        resident::drive(registry, handle, move || {
+            let state = st.clone();
+            async move { maintenance_round(&state).await }
+        })
+        .await;
     });
+}
+
+/// 维护循环的**单轮**执行体（抽出为独立函数，使 panic 隔离边界恰好是「一轮」）。
+async fn maintenance_round(state: &SharedState) {
+    let keep = std::time::Duration::from_secs(MAINTENANCE_KEEP_SECS);
+    let spill = tools::exec::cleanup_spill_dir(keep);
+    // 工作区 `.coder/tmp/` 的粘贴文件。
+    //
+    // 两条来源缺一不可：
+    // ① 现存会话的 cwd（常规路径）；
+    // ② 置顶工作区 + 当前工作区（兜底）。
+    //
+    // 为什么必须有 ②：产生 paste 文件的会话一旦被删除（或用户换了工作目录），
+    // 其 cwd 就不再出现在 `list_sessions_with_runs` 里，于是那个目录下的过期
+    // paste 文件**永不被扫**，磁盘单调增长。实测（routes.rs 回归测试
+    // `paste回收不能只依赖现存会话的cwd`）：删除会话后该 cwd 列表为空。
+    // paste 文件里是用户粘贴的正文（可能很大），不能任由其长期滞留。
+    // 来源数量有界：置顶列表本身的规模由用户手工维护，且这里每轮只做一次
+    // 目录枚举 + 按 mtime 删除，不随运行时间增长。
+    let mut paste = 0usize;
+    let mut cwds: Vec<String> = Vec::new();
+    // 专用去重查询（只取 cwd）：不必为「要一个 cwd 集合」而把整张会话表
+    // 连同每个会话的最新 run 摘要全量拉进内存。
+    if let Ok(session_cwds) = state.db.distinct_session_cwds() {
+        cwds.extend(session_cwds);
+    }
+    cwds.extend(crate::pins::load(&state.db));
+    if let Ok(cwd) = std::env::current_dir() {
+        cwds.push(cwd.to_string_lossy().to_string());
+    }
+    cwds.sort();
+    cwds.dedup();
+    for cwd in cwds {
+        paste += routes::cleanup_paste_dir(&cwd, keep);
+    }
+    if spill > 0 || paste > 0 {
+        tracing::info!(
+            spill_removed = spill,
+            paste_removed = paste,
+            "周期维护：回收过期落盘文件"
+        );
+    }
+    // autopilot 终态任务行与结果文件（见 autopilot::retain_terminal）。
+    // 放在这里而非 autopilot 模块自建定时器：维护任务已是唯一回收入口，
+    // 集中一处便于「磁盘/句柄有界」这条要求被一次性审计（7x24 标准）。
+    // 它返回回收条数（内部已逐项记日志），没有失败态可传，因此无需 `let _ =`。
+    let retained = autopilot::retain_terminal(state);
+    if retained > 0 {
+        tracing::info!(count = retained, "周期维护：回收 autopilot 终态任务");
+    }
+    // 孤儿活跃 entry 兑底回收：内存注册了但 DB 已终态的 entry（异常退出路径残留）。
+    // 长期不重启时这是唯一回收路径（与上方落盘文件回收同理，不能只挂启动期）。
+    let stale = state.runs.prune_stale_entries();
+    if stale > 0 {
+        tracing::warn!("周期维护：回收孤儿活跃 entry {stale} 个");
+    }
+    // 数据库空间维护：回收空闲页 + 截断 WAL。
+    // VACUUM 会重写整库并长时间持写锁，故放到阻塞线程池，避免堵住异步 runtime
+    // （否则期间所有任务的事件写入都会被这一轮维护卡住）。内部按空闲页占比把关，
+    // 多数轮次是廉价的 early-return。
+    let db = state.db.clone();
+    let data_dir = state.data_dir.clone();
+    // `spawn_blocking` 的 `JoinError` 必须显式处理：`let _ = ...` 会把
+    // 「阻塞任务 panic/被取消」与「正常完成」抹成同一种结果，而这一轮维护实际什么都没做。
+    match tokio::task::spawn_blocking(move || {
+        if let Err(e) = db.maintain_storage() {
+            tracing::warn!("周期维护：数据库空间回收失败: {e:#}");
+        }
+        // 快照镜像的**磁盘侧**对账：登记行已经没了、目录还留着的那些。
+        // 预算淘汰只看登记行的字节数，够不到这一类残留（详见 prune_orphan_dirs）。
+        match snapshots::prune_orphan_dirs(&db, &data_dir) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(dirs = n, "周期维护：回收孤儿快照目录"),
+            Err(e) => tracing::warn!("孤儿快照目录回收失败（下轮维护重试）: {e:#}"),
+        }
+    })
+    .await
+    {
+        Ok(()) => {}
+        Err(e) => tracing::error!("周期维护：数据库维护阻塞任务异常结束（该轮未生效）: {e}"),
+    }
 }
 
 /// MCP 配置监测轮询间隔（秒）。
@@ -500,55 +531,66 @@ const LAN_WATCH_INTERVAL_SECS: u64 = 2;
 ///   绝不先解绑再绑定，否则一次失败就会让服务彻底不可达。
 /// - 防火墙规则同步失败只记日志（需要管理员权限，见 [`apply_lan_firewall`]）。
 ///
-/// 任务自身不 panic：单轮读取/切换失败只记录并跳过，循环继续（7x24 标准要求）。
+/// 单轮读取/切换失败只记录并跳过，循环继续；真 panic 由 [`resident::drive`] 隔离
+/// （该守卫的 `current` 跨轮持有，若被 panic 打断而丢掉，表现会是「开关拨了没反应」）。
 fn spawn_lan_supervisor(state: SharedState, port: u16, initial: bool) {
     // 共享监听器：`serve_swappable` 每轮从它取「当前」监听器，本任务负责替换。
     let listener = lan_listener();
+    let handle = state
+        .residents
+        .register(RESIDENT_LAN_SUPERVISOR, LAN_WATCH_INTERVAL_SECS);
+    let registry = state.residents.clone();
     tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(std::time::Duration::from_secs(LAN_WATCH_INTERVAL_SECS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut current = initial;
-        loop {
-            ticker.tick().await;
-            let want = state
-                .db
-                .get_setting("lan_enabled")
-                .ok()
-                .flatten()
-                .as_deref()
-                == Some("1");
-            if want == current {
-                continue;
-            }
-            let addr = lan_bind_addr(port, want);
-            match tokio::net::TcpListener::bind(&addr).await {
-                Ok(next) => {
-                    // 先装新监听器、再解绑旧地址：新地址此前未被占用（bind 成功即证明），
-                    // 因此交换点之后 accept 立即走新地址，不存在「两头都断」的窗口。
-                    *listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
-                    current = want;
-                    let port = server_port();
-                    let apply = want;
-                    tokio::task::spawn_blocking(move || apply_lan_firewall(port, apply));
-                    if want {
-                        tracing::info!(
-                            "局域网访问已开启（即时生效，无需重启）: http://0.0.0.0:{port}"
+        // `current` 必须放在 `Arc<AtomicBool>` 里跨轮共享：`drive` 的闭包每轮返回一个
+        // `async move` 块，而 `bool` 是 `Copy` 的——把状态留在闭包局部变量里会被每轮的
+        // 异步块**拷贝一份**，块内的写入下一轮就看不见了（结果：每轮都重新 bind 一次）。
+        let current = Arc::new(std::sync::atomic::AtomicBool::new(initial));
+        resident::drive(registry, handle, move || {
+            let state = state.clone();
+            let listener = listener.clone();
+            let current = current.clone();
+            async move {
+                use std::sync::atomic::Ordering;
+                let want = state
+                    .db
+                    .get_setting("lan_enabled")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("1");
+                if want == current.load(Ordering::Relaxed) {
+                    return;
+                }
+                let addr = lan_bind_addr(port, want);
+                match tokio::net::TcpListener::bind(&addr).await {
+                    Ok(next) => {
+                        // 先装新监听器、再解绑旧地址：新地址此前未被占用（bind 成功即证明），
+                        // 因此交换点之后 accept 立即走新地址，不存在「两头都断」的窗口。
+                        *listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+                        current.store(want, Ordering::Relaxed);
+                        let port = server_port();
+                        let apply = want;
+                        tokio::task::spawn_blocking(move || apply_lan_firewall(port, apply));
+                        if want {
+                            tracing::info!(
+                                "局域网访问已开启（即时生效，无需重启）: http://0.0.0.0:{port}"
+                            );
+                        } else {
+                            tracing::info!("局域网访问已关闭（即时生效，仅监听 127.0.0.1）");
+                        }
+                    }
+                    Err(e) => {
+                        // 保持旧监听器可用，下一轮重试；不得让一次失败把服务变成不可达。
+                        tracing::warn!(
+                            addr = %addr,
+                            err = %e,
+                            "切换监听地址失败（端口可能被占用），保持当前监听不变，稍后重试"
                         );
-                    } else {
-                        tracing::info!("局域网访问已关闭（即时生效，仅监听 127.0.0.1）");
                     }
                 }
-                Err(e) => {
-                    // 保持旧监听器可用，下一轮重试；不得让一次失败把服务变成不可达。
-                    tracing::warn!(
-                        addr = %addr,
-                        err = %e,
-                        "切换监听地址失败（端口可能被占用），保持当前监听不变，稍后重试"
-                    );
-                }
             }
-        }
+        })
+        .await;
     });
 }
 
@@ -575,28 +617,34 @@ fn lan_listener() -> LanListener {
 /// （例如误删后找回）时运行中的进程毫无感知，必须重启才能生效——对 7x24 不重启的
 /// 服务器等于配置永久漂移。本任务使两份配置文件成为“活”配置。
 ///
-/// 任务自身不 panic：单轮检查/重载失败（文件被占用、权限、JSON 损坏等）只记录并跳过，
-/// 循环继续；已重载/失败均会刷新指纹，不会每轮重复触发。
+/// 单轮失败（文件被占用、权限、JSON 损坏等）由 `reload_if_changed` 自己记日志并刷新指纹，
+/// 不会每轮重复触发；真 panic 由 [`resident::drive`] 隔离并计入 `/api/health` 读数
+/// ——热重载停摆的表现是「改了配置却不生效」，没有读数时完全无法与「配置写错了」区分。
 fn spawn_mcp_watch(state: SharedState) {
+    let handle = state
+        .residents
+        .register(RESIDENT_MCP_WATCH, MCP_WATCH_INTERVAL_SECS);
+    let registry = state.residents.clone();
     tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(std::time::Duration::from_secs(MCP_WATCH_INTERVAL_SECS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            match state.mcp.reload_if_changed().await {
-                Some(outcome) if outcome.has_changes() => {
-                    tracing::info!(
-                        added = outcome.added.len(),
-                        changed = outcome.changed.len(),
-                        removed = outcome.removed.len(),
-                        "MCP 配置文件变化，已热重载"
-                    );
+        let st = state.clone();
+        resident::drive(registry, handle, move || {
+            let state = st.clone();
+            async move {
+                match state.mcp.reload_if_changed().await {
+                    Some(outcome) if outcome.has_changes() => {
+                        tracing::info!(
+                            added = outcome.added.len(),
+                            changed = outcome.changed.len(),
+                            removed = outcome.removed.len(),
+                            "MCP 配置文件变化，已热重载"
+                        );
+                    }
+                    Some(_) => tracing::debug!("MCP 配置文件指纹变化但条目无差异"),
+                    None => {}
                 }
-                Some(_) => tracing::debug!("MCP 配置文件指纹变化但条目无差异"),
-                None => {}
             }
-        }
+        })
+        .await;
     });
 }
 
@@ -610,28 +658,32 @@ fn spawn_mcp_watch(state: SharedState) {
 /// ② 写 `plugins.json` 指向它；③ 不重启就获得 `ex__<name>__<tool>` 工具并能立刻调用调试；
 /// ④ 改插件代码/改 url/改 vars 后同样无需重启即生效。整条闭环不需要人工介入。
 ///
-/// 任务自身不 panic：单轮检查/重载失败（文件被占用、权限、JSON 损坏等）只记录并跳过，
-/// 循环继续；已重载/失败均会刷新指纹，不会每轮重复触发。
+/// 单轮失败的处理与读数口径同 [`spawn_mcp_watch`]。
 fn spawn_plugin_watch(state: SharedState) {
+    let handle = state
+        .residents
+        .register(RESIDENT_PLUGIN_WATCH, PLUGIN_WATCH_INTERVAL_SECS);
+    let registry = state.residents.clone();
     tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(std::time::Duration::from_secs(PLUGIN_WATCH_INTERVAL_SECS));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticker.tick().await;
-            if let Some(outcome) = state.plugins.reload_if_changed().await {
-                if outcome.has_changes() {
-                    tracing::info!(
-                        added = outcome.added.len(),
-                        changed = outcome.changed.len(),
-                        removed = outcome.removed.len(),
-                        "插件配置文件变化，已热重载"
-                    );
-                } else {
-                    tracing::debug!("插件配置文件指纹变化但条目无差异");
+        let st = state.clone();
+        resident::drive(registry, handle, move || {
+            let state = st.clone();
+            async move {
+                if let Some(outcome) = state.plugins.reload_if_changed().await {
+                    if outcome.has_changes() {
+                        tracing::info!(
+                            added = outcome.added.len(),
+                            changed = outcome.changed.len(),
+                            removed = outcome.removed.len(),
+                            "插件配置文件变化，已热重载"
+                        );
+                    } else {
+                        tracing::debug!("插件配置文件指纹变化但条目无差异");
+                    }
                 }
             }
-        }
+        })
+        .await;
     });
 }
 

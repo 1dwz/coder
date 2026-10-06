@@ -392,7 +392,6 @@ async fn 健康读数暴露文件快照的真实规模() {
 }
 
 /// 「最近一次 LLM 调用」必须出现在健康读数里，但**不参与** `status` 判定。
-///
 /// 为什么值得单独钉：这条读数只会被下一次成功盖掉，不会自己消失 —— 拿它判 degraded
 /// 会让体检页在上游早已恢复之后仍长期报红。而它也不该只躺在日志里：今天两次上游抖动
 /// 都是靠「跑一个任务、然后失败」才发现的。
@@ -436,4 +435,105 @@ async fn 最近一次LLM调用进读数但不影响status() {
     );
     assert_eq!(after["status"], before["status"]);
     assert_eq!(after["degraded_because"], before["degraded_because"]);
+}
+
+/// 常驻任务读数：空注册表是真读数（不得缺字段），且不误判降级。
+#[tokio::test]
+async fn 常驻任务读数为真实值且空时不降级() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state("coder-health-residents-empty");
+    crate::db::clear_integrity_status_for_test();
+    let snap = snapshot(&state).await;
+    assert_eq!(
+        snap["residents"]["total"], 0,
+        "未注册任何常驻任务时 total 是真实值 0（不得缺失/null）: {snap}"
+    );
+    assert_eq!(snap["residents"]["omitted"], 0);
+    assert_eq!(snap["residents"]["list"], serde_json::json!([]));
+    assert_eq!(snap["status"], "ok", "没有常驻任务不是降级理由: {snap}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **核心护栏**：常驻任务停摆必须使健康判定降级并给出判据码。
+///
+/// 为何单独钉：这四个循环一旦静默死掉，服务仍在响应 HTTP、`uptime_secs` 照样增长，
+/// 磁盘却不再被回收、配置改了也不再生效 —— 只看 status/rss 完全看不出来。
+/// 外部 watchdog「该不该重启这个进程」的判断恰好取决于这条读数。
+///
+/// 反向对照：把 `resident_stalled` 从 `reasons` 里拿掉 → 本用例变红。
+#[tokio::test]
+async fn 常驻任务停摆时快照降级() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state("coder-health-residents-stalled");
+    crate::db::clear_integrity_status_for_test();
+    assert!(state.db.health_probe().is_ok());
+
+    // 注册两个任务：一个正常，一个停摆（把心跳推到 3 倍间隔之外）
+    let ok = state.residents.register("ok_task", 60);
+    let stalled = state.residents.register("stalled_task", 1);
+    ok.complete(&state.residents);
+
+    let before = snapshot(&state).await;
+    assert_eq!(before["status"], "ok", "刚注册不应降级: {before}");
+    assert_eq!(before["residents"]["total"], 2);
+    assert_eq!(before["residents"]["omitted"], 0);
+
+    // 制造停摆：直接调 panic 记账不能推进心跳，但更直接的是让时间过去。
+    // 用间隔 1 秒 + 真实等待会拖慢用例，因此改用「记录一次 panic 且不完成轮次」
+    // 之外的路径：注册时把间隔设为 0 秒，阈值 = 3 * max(interval,?) … 不可行。
+    // 因此这里用测试专用的时钟推进：直接把 last_tick 往回拨。
+    assert_eq!(stalled.name(), "stalled_task");
+    state
+        .residents
+        .backdate_for_test("stalled_task", 1 + crate::resident::STALL_TICK_MULTIPLE);
+
+    let after = snapshot(&state).await;
+    let list = after["residents"]["list"].as_array().unwrap();
+    let by = |n: &str| list.iter().find(|r| r["name"] == n).unwrap().clone();
+    assert_eq!(
+        by("stalled_task")["stalled"],
+        true,
+        "心跳过期必须报 stalled: {after}"
+    );
+    assert_eq!(by("ok_task")["stalled"], false, "另一个任务不受影响");
+    assert_eq!(
+        after["status"], "degraded",
+        "停摆必须降级（否则 watchdog 看不出后台已经死了）: {after}"
+    );
+    assert_eq!(
+        after["degraded_because"],
+        serde_json::json!(["resident_stalled"]),
+        "必须是这条判据，不能与 DB/MCP 失败混报: {after}"
+    );
+    assert_eq!(after["db"]["ok"], true, "除停摆外一切正常");
+
+    // 自愈后恢复：完成一轮即回到 ok（否则重启判定会永久卡在红）
+    stalled.complete(&state.residents);
+    let healed = snapshot(&state).await;
+    assert_eq!(healed["status"], "ok", "推进心跳后必须恢复: {healed}");
+    assert_eq!(healed["degraded_because"], serde_json::json!([]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// panic 次数与原因要进读数：只有 `stalled` 时无法区分「任务跑得慢」与
+/// 「它每轮都在 panic」（后者需要看代码，前者只需等下一轮）。
+#[tokio::test]
+async fn 常驻任务panic记账进读数() {
+    let _guard = INTEGRITY_TEST_LOCK.lock().await;
+    let (state, dir) = tmp_state("coder-health-residents-panic");
+    crate::db::clear_integrity_status_for_test();
+    let h = state.residents.register("flaky", 3600);
+    h.record_panic(&state.residents, "人为注入的原因");
+    let snap = snapshot(&state).await;
+    let list = snap["residents"]["list"].as_array().unwrap();
+    assert_eq!(list[0]["panics"], 1);
+    assert_eq!(list[0]["last_panic"], "人为注入的原因");
+    assert_eq!(
+        list[0]["interval_secs"], 3600,
+        "间隔要跟着报出来，否则 age 无法判读"
+    );
+    // 单次 panic 不该立刻降级（已被自愈接住，下一轮若成功就恢复正常）
+    assert_eq!(list[0]["stalled"], false);
+    assert_eq!(snap["status"], "ok", "{snap}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,0 +1,197 @@
+//! `resident` 模块的单元测试。
+//!
+//! 这里守的是两条**没有别的防线能兜住**的性质：
+//! 1. 常驻循环单轮 panic 之后必须继续跑（否则维护/热重载从此静默停摆）；
+//! 2. 停摆必须能从读数看出来（否则「活着但不可用」在 `/api/health` 上是一片绿）。
+
+use super::*;
+
+/// 造一个注册表 + 句柄（间隔取 1 秒：`drive` 用 `tokio::time::interval`，其首 tick 立即返回，
+/// 因此无需真正等待就能跑完一轮）。
+fn reg(name: &'static str, interval: u64) -> (Arc<ResidentRegistry>, ResidentHandle) {
+    let r = Arc::new(ResidentRegistry::new());
+    let h = r.register(name, interval);
+    (r, h)
+}
+
+#[test]
+fn 注册幂等且间隔不被后续注册改写() {
+    let r = ResidentRegistry::new();
+    let a = r.register("t", 60);
+    let b = r.register("t", 5);
+    assert_eq!(a.name(), b.name());
+    assert_eq!(
+        a.interval_secs(),
+        60,
+        "同名重复注册不得静默改掉间隔（心跳判据的基准）"
+    );
+    assert_eq!(r.len(), 1, "同名只占一条");
+}
+
+#[test]
+fn 刚注册的任务不算停摆() {
+    let (r, _) = reg("fresh", 60);
+    let (list, omitted) = r.snapshot();
+    assert_eq!(omitted, 0);
+    assert_eq!(list.len(), 1);
+    // 注册时就把心跳置为「当下」，否则刚启动的服务会被判成停摆（假红）
+    assert!(!list[0].stalled, "刚注册不应停摆: {list:?}");
+    assert!(list[0].age_secs < 5, "年龄应接近 0: {list:?}");
+    assert_eq!(list[0].panics, 0);
+    assert!(list[0].last_panic.is_none());
+}
+
+#[test]
+fn 心跳过期即判停摆_阈值是间隔的三倍() {
+    let (r, h) = reg("stall", 10);
+    // 直接改内部时刻，避免用例真的睡 30 秒（判据本身是纯算术）
+    r.backdate_for_test("stall", 3 * 10 + 1); // 刚好越过阈值
+    let (list, _) = r.snapshot();
+    assert!(list[0].stalled, "超过 3 倍间隔必须判停摆: {list:?}");
+
+    // 推进一轮心跳后立刻恢复（自愈可见）
+    h.complete(&r);
+    let (list, _) = r.snapshot();
+    assert!(!list[0].stalled, "成功完成一轮后必须恢复: {list:?}");
+}
+
+#[test]
+fn panic计数与最近原因进读数且原因被截断() {
+    let (r, h) = reg("boom", 60);
+    h.record_panic(&r, "短的");
+    let (list, _) = r.snapshot();
+    assert_eq!(list[0].panics, 1);
+    assert_eq!(list[0].last_panic.as_deref(), Some("短的"));
+
+    let long = "长".repeat(MAX_LAST_PANIC_CHARS + 50);
+    h.record_panic(&r, &long);
+    let (list, _) = r.snapshot();
+    assert_eq!(list[0].panics, 2);
+    let p = list[0].last_panic.as_deref().unwrap();
+    assert!(
+        p.chars().count() <= MAX_LAST_PANIC_CHARS + 1,
+        "原因必须被截断，实际 {} 字符",
+        p.chars().count()
+    );
+    assert!(p.ends_with('…'), "截断必须留标记: {p}");
+    assert!(
+        long.chars().count() > MAX_LAST_PANIC_CHARS,
+        "用例本身要能失败：构造的字符串必须真的超限"
+    );
+}
+
+/// 条目数上限：超限截断并如实报出省略数（不得静默少一行）。
+#[test]
+fn 超上限时截断并报出省略数() {
+    let r = ResidentRegistry::new();
+    for i in 0..(MAX_RESIDENTS + 3) {
+        // 借用泄漏只为构造足量具名条目；进程内总量受本用例限制
+        let name: &'static str = Box::leak(format!("t{i:02}").into_boxed_str());
+        r.register(name, 60);
+    }
+    let (list, omitted) = r.snapshot();
+    assert_eq!(list.len(), MAX_RESIDENTS);
+    assert_eq!(omitted, 3, "省略数必须报出来");
+    // 顺序稳定（BTreeMap 按名称序）
+    assert_eq!(list[0].name, "t00");
+}
+
+/// **核心护栏**：`drive` 驱动的循环在闭包 panic 之后必须继续跑。
+///
+/// 这是本模块存在的全部理由——此前四个常驻任务都是裸 `tokio::spawn(loop { … })`，
+/// 一次 panic 即永久停摆且无人知晓。反向对照：把 `drive` 里的 `catch_unwind` 去掉，
+/// 本用例会因为「第 2、3 轮没有发生」而超时/断言失败。
+#[tokio::test]
+async fn drive在单轮panic后继续执行后续轮次() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (r, h) = reg("drive-panic", 1);
+    let rounds = Arc::new(AtomicU64::new(0));
+    let seen = rounds.clone();
+    let task = tokio::spawn(async move {
+        drive(r, h, move || {
+            let seen = seen.clone();
+            async move {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                // 第 1 轮 panic；其后各轮正常
+                if n == 0 {
+                    panic!("人为注入的单轮 panic");
+                }
+            }
+        })
+        .await;
+    });
+
+    // 等到第 3 轮（首 tick 立即返回，通常几毫秒内完成）
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while rounds.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let n = rounds.load(Ordering::SeqCst);
+    task.abort();
+    assert!(
+        n >= 3,
+        "panic 后循环必须继续执行（实际只跑了 {n} 轮）——catch_unwind 被去掉了？"
+    );
+}
+
+/// panic 必须真的被记上，且**不推进心跳**（否则「自愈了但你看不见」+ 停摆永远报不出来）。
+///
+/// 这里的判据是**机制**而不是「等 3 秒看它变停摆」：`drive` 的 `Ok` 分支才调
+/// `complete_round`，`Err` 分支只记数。因此退一步说：把心跳回拨到阈值之外后，
+/// 继续跑若干轮 panic **不得**把停摆状态清掉；反之成功轮次会立刻清掉它
+/// （后者由 `drive成功轮次推进心跳` 验证）。两半合起来才证明心跳确实只在成功时推进。
+#[tokio::test]
+async fn drive记录panic次数且不推进心跳() {
+    let (r, h) = reg("drive-count", 1);
+    // 先造成「已停摆」状态：若 panic 会推进心跳，下面的断言就会看到 stalled 被清掉
+    r.backdate_for_test("drive-count", STALL_TICK_MULTIPLE + 2);
+    assert!(r.snapshot().0[0].stalled, "前置条件：应已处于停摆");
+
+    let r2 = r.clone();
+    let task = tokio::spawn(async move {
+        drive(r2, h, move || async move { panic!("注入") }).await;
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while r.snapshot().0[0].panics < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (list, _) = r.snapshot();
+    task.abort();
+    assert!(
+        list[0].panics >= 2,
+        "每轮 panic 都要计数，实际 {}",
+        list[0].panics
+    );
+    assert_eq!(
+        list[0].last_panic.as_deref(),
+        Some("注入"),
+        "原因要如实带上来"
+    );
+    // 关键：跑了几轮 panic，心跳仍停在原处（没被 panic 推进）
+    assert!(
+        list[0].stalled,
+        "panic 不得推进心跳：心跳取「成功完成」而非「开始执行」，\
+         否则一个每轮都 panic 的循环会永远显示健康: {list:?}"
+    );
+    assert!(
+        list[0].age_secs > STALL_TICK_MULTIPLE,
+        "心跳时刻必须原封不动（只被 complete_round 推进）: {list:?}"
+    );
+}
+
+/// 正常完成的轮次要推进心跳（否则所有任务都会看起来停摆）。
+#[tokio::test]
+async fn drive成功轮次推进心跳() {
+    let (r, h) = reg("drive-ok", 1);
+    r.backdate_for_test("drive-ok", 4 * 60); // 先造一个停摆态
+    let r2 = r.clone();
+    let task = tokio::spawn(async move { drive(r2, h, move || async move {}).await });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while r.snapshot().0[0].stalled && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (list, _) = r.snapshot();
+    task.abort();
+    assert!(!list[0].stalled, "成功轮次必须推进心跳: {list:?}");
+    assert_eq!(list[0].panics, 0);
+}
