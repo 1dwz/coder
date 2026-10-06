@@ -118,6 +118,36 @@ export function appendAssistantNotice(messages, assistantId, notice) {
 }
 
 /**
+ * 终态时是否必须回 DB 重拉历史。
+ *
+ * 为什么需要（真实缺陷，已实测验证每一环）：
+ *   `done` 事件才是最终正文的载体（后端 `run_exec` 的返回值，见 `ChatEvent::Done`）。
+ *   但终态 run 的重型事件在 `finish_run` 里已被回收，只剩一条紧凑 `outcome` 摘要，
+ *   因此**任何在 run 结束之后才接上的订阅者**只能拿到合成的那条终态帧
+ *   （实测：`{"message":"","outcome":true,"status":"done","terminal":true,"type":"done"}`
+ *   —— 根本没有 `text` 字段）。
+ *
+ *   于是“run 跑到一半 SSE 断了（看门狗重启进程、后台标签页被节流、网络抖动），
+ *   EventSource 自动重连时 run 已终态”这条路径上：前端拿不到最终正文，
+ *   `handleRunEnd` 又只把“已渲染 + 队列剩余”当全文，于是最终答复**根本不显示**，
+ *   用户看到的就是“叙述停在一半、任务像没做完就结束了”，要手动 F5 才看得到答案。
+ *   而不看 F5 就无法拿到结果，正是本仓最忌讳的“刷新就好”类缺陷。
+ *
+ * 判据取“status === 'done' 且没拿到权威正文”：
+ * - `done` 却无正文 ⇒ 结果必定在 DB（只是没经事件流送达），必须回拉；
+ * - `error` / `cancelled` / `interrupted` ⇒ 没有“待显示的答案”可丢，各有自己的
+ *   提示路径（错误提示 / 取消标记 / 中断横幅），不重拉，避免每个失败任务都多一次请求。
+ *
+ * @param {string|null|undefined} terminalStatus 终态状态
+ * @param {string|null|undefined} authoritativeText `done` 事件携带的权威全文（未收到则为空）
+ * @returns {boolean}
+ */
+export function needsAuthoritativeReload(terminalStatus, authoritativeText) {
+  if (terminalStatus !== 'done') return false
+  return !(typeof authoritativeText === 'string' && authoritativeText.length > 0)
+}
+
+/**
  * 重新打开会话时，为**终态失败且没有任何输出**的 run 补一条可见的失败提示。
  *
  * 为什么必须在历史末尾补：run 以 error 结束时**不落库任何 assistant 行**，而

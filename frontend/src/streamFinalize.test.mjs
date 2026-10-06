@@ -13,6 +13,7 @@ import {
   applyFinalize,
   appendAssistantNotice,
   withFailureNotice,
+  needsAuthoritativeReload,
 } from './streamFinalize.js'
 
 let passed = 0
@@ -210,6 +211,27 @@ ok('不修改入参（纯函数）', () => {
   const out = withFailureNotice(src, RUN)
   assert.equal(src.length, 1)
   assert.notEqual(out, src)
+})
+
+console.log('needsAuthoritativeReload')
+
+// 守的是「跑到一半断流、重连时 run 已终态」这条路径：此时终态帧是 outcome 摘要，
+// **不带 text**（实测 {"message":"","outcome":true,"status":"done",...}），
+// 不回拉的话最终答复永不显示 —— 用户看到的就是「叙述停在一半、像没做完」，
+// 必须手动 F5 才看得到答案。
+ok('done 但没拿到权威全文 → 必须回拉（本组即线上「像没做完」缺陷的回归）', () => {
+  assert.equal(needsAuthoritativeReload('done', null), true, 'done + 无 text ⇒ 答案只在 DB')
+  assert.equal(needsAuthoritativeReload('done', undefined), true)
+  assert.equal(needsAuthoritativeReload('done', ''), true, '空串等同没拿到')
+})
+ok('done 且已拿到权威全文 → 不回拉（避免每次收尾都多一次请求）', () => {
+  assert.equal(needsAuthoritativeReload('done', '收到了。'), false)
+})
+ok('非 done 终态一律不回拉：error/cancelled/interrupted 各有自己的提示路径', () => {
+  assert.equal(needsAuthoritativeReload('error', null), false)
+  assert.equal(needsAuthoritativeReload('cancelled', null), false)
+  assert.equal(needsAuthoritativeReload('interrupted', null), false)
+  assert.equal(needsAuthoritativeReload(undefined, null), false)
 })
 
 console.log(`\n全部通过：${passed} 项`)
