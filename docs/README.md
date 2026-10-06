@@ -15,6 +15,7 @@
 ## 阅读顺序
 
 - 想知道**能配什么、怎么配** → [`CONFIGURATION.md`](./CONFIGURATION.md)（唯一入口，按 § 分主题）
+- 想知道**代码怎么分层、一次任务怎么跑完、该往哪改** → [`DESIGN-architecture.md`](./DESIGN-architecture.md)（架构总览，**改代码前先读这篇**）
 - 想知道**有哪些运行模式 / 预设（极简模式）** → `CONFIGURATION.md` 的「运行模式与预设」一节，或 `GET /api/presets`
 - 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
 - 想给 agent **加一种子代理类型** → [`USAGE-agents.md`](./USAGE-agents.md)
@@ -24,6 +25,7 @@
 
 | 文件 | 讲什么 | 时效 | 权威让给 |
 | --- | --- | --- | --- |
+| `DESIGN-architecture.md` | **架构总览**：分层与职责边界、一次任务从提交到收尾的完整链路、事件契约、启动与四个常驻任务、扩展点落点表、三条不变式 | **现状描述** | 全部可变具体值（端点键名、常量、用例数、界面入口）见代码与 `.coder/memory/`；配置用法见 `CONFIGURATION.md`；模块清单见根 `README.md`「目录结构」 |
 | `DESIGN-task-persistence.md` | 任务与 SSE 连接解耦、F5 不杀任务、事件日志持久化 | 设计已实现；§9「实施步骤」与 §9.5 回顾段是**历史记录** | 表结构与回收策略见 `.coder/memory/database-schema.md`、`agent-run-lifecycle.md` |
 | `DESIGN-frontend-foreground.md` | 页面可见性判定、事件流自愈、后台完成提醒 | 主体仍有效 | 可变契约（端点键名、用例数）见 `.coder/memory/前端前台后台同步.md` |
 | `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置 + 设置页重构的决策过程 | **需求与决策有效**；文内的界面快照与逐项行号已过期 | 思考等级与用途解析链见 `CONFIGURATION.md` §1.1.1 / §1.1.2 与 `.coder/memory/模型配置与用途绑定.md` |
@@ -46,6 +48,17 @@
 以及 `frontend/src/uiCopy.test.mjs` / `runChanges.test.mjs` 里写死的
 `../../docs/CONFIGURATION.md` 路径都按字面寻址。改名会让这些引用静默失效，
 而断言存在性的测试不一定变红。
+
+## 三篇的分工边界（避免重复表述）
+
+同一件事不要写三遍；三处的职责是这样切的：
+
+- **`README.md`「目录结构」** —— 回答「**东西在哪**」：文件/目录的清单与一句话说明。
+- **`DESIGN-architecture.md`** —— 回答「**为什么这么切、运行时怎么连起来、该往哪改**」：
+  跨模块的链路与不变式，不列逐个文件。
+- **`CONFIGURATION.md`** —— 回答「**用户能配什么**」：面向使用者的能力说明。
+
+新增模块时改 `README.md` 的清单；改变模块间的契约或顺序时改 `DESIGN-architecture.md`。
 
 ## 改代码时的文档同步义务
 

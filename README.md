@@ -85,6 +85,8 @@ docs/                          面向人的文档；索引与分层职责见 doc
 
 ## 文档从哪儿读
 
+- **改代码前先读**（代码怎么分层、一次任务怎么跑完、该往哪改）→ [`docs/DESIGN-architecture.md`](docs/DESIGN-architecture.md)
+- **东西在哪**（模块清单）→ 本文件上面的「目录结构」
 - **能配什么、怎么配** → [`docs/README.md`](docs/README.md)（索引）→ [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md)
 - **写自己的工具插件**（纯 REST 三端点，任何语言）→ [`docs/PLUGIN-API.md`](docs/PLUGIN-API.md)
 - **加一种子代理类型** → [`docs/USAGE-agents.md`](docs/USAGE-agents.md)

@@ -1,0 +1,303 @@
+# 架构总览
+
+**时效定位**：**现状描述**（不是历史记录）。写的是本仓代码此刻的骨架与运行时机制。
+会随改动漂移的具体值（端点键名、常量数值、测试用例数、界面入口）一律**不在本文写死**，
+以代码与 `.coder/memory/` 为准；本文只解释「为什么这么切、横向怎么连」。
+
+读者：准备改本仓、或要判断「这个需求该落在哪一层」的人。只想配置或使用请看
+[`CONFIGURATION.md`](./CONFIGURATION.md)。
+
+---
+
+## 1. 一句话骨架
+
+Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前端经 `rust-embed`
+编译进同一个 `coder.exe`。任务在**服务端**执行并全程落库，浏览器只是观察者与输入源。
+因此「刷新页面 / 切会话 / 断网 / 进程重启」都不改变任务本身的状态机。
+
+```
+浏览器 ──HTTP/SSE──▶ axum 路由 ──┬─▶ 创建 run（落库，pending）──▶ 立即返回 202
+                                  │
+                                  └─▶ agent::spawn_run（后台）
+                                          └─ run_exec 轮次循环
+                                               ├─ LLM 流式调用（llm/）
+                                               ├─ 工具轮（tools/ + mcp/ + plugins/）
+                                               └─ 每步事件 → run_events 表 + 内存广播
+                                                                          │
+浏览器 ◀──SSE（先重放 DB，再切实时广播）───────────────────────────────────┘
+```
+
+关键取舍：**任务生命周期与 SSE 连接解耦**。事件先落 `run_events` 再广播，所以连接断了
+只影响订阅者，不影响任务；重连后按 `Last-Event-ID` 从库里补齐。这条不变式贯穿
+`runs/`、`routes/runs.rs` 与前端 `api.js`，改动这三处时都要维持它。
+
+---
+
+## 2. 代码分层（改代码时先定位层次）
+
+本仓按**关心点**分层，不按技术类型分层。新增功能请先判断它属于哪一层：
+
+| 层 | 目录/文件 | 职责 | 不该做的事 |
+| --- | --- | --- | --- |
+| 进程装配 | `main.rs`、`state.rs`、`paths.rs` | 启动顺序、常驻任务、共享状态、路径解析 | 不含业务判定 |
+| HTTP 面 | `routes/`（含 `runs` `files` `mcp_plugins` `tool_switch` `tool_registry` `tasks` `respond`） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| 任务生命周期 | `runs/`、`agent/` | 活跃注册表、事件出口、轮次循环、压缩 | 不解析 HTTP |
+| 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`agents.rs` | 能做什么 | 不管权限（权限在 `pipeline`） |
+| 能力门禁 | `run_mode.rs`、`preset.rs`、`tool_policy.rs`、`tools/pipeline.rs` | **能不能做** | 不实现工具本身 |
+| 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
+| 提示词 | `system_prompt.rs`、`core_directives.rs`、`hard_facts.rs`、`identity.rs`、`rules/` | 模型看到什么 | 三层归属见 `.coder/rules/系统指令构建.md` |
+| 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
+| 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
+
+**判据**：如果一段逻辑同时需要 HTTP 类型和 agent 类型，那它多半放错了——本仓
+用 DTO 与事件契约把两侧隔开（`chat_event.rs` 是唯一的事件契约来源）。
+
+---
+
+## 3. 一次任务的完整链路
+
+### 3.1 提交（同步、极短）
+
+`POST /api/chat` → `validate_input`（正文/图片上限）→ 校验会话存在 → 解析 `mode`
+（非法值 **400**，不静默降级）→ `RunManager::create_with_mode` → `db::create_run_if_idle`
+（**单事务**内「检查活跃 + 插入」，外加部分唯一索引 `idx_runs_one_active` 兜底并发）
+→ `agent::spawn_run` → 返回 **202**。
+
+`create_with_mode` 里还有一处易漏的判定：**工作区目录不存在 ⇒ 强制只读**，在此刻经
+`RunMode::parse(mode).effective(&cwd)` 落进 `runs.mode`。为什么必须**同时**在创建时落库：
+此后读这一列的有队列出队、重启恢复、子代理继承与界面标记，它们都不会回头看目录还在不在。
+只判创建时也会漏掉「排队中被删」「重启要续跑的旧 run」，所以 `run_exec` 每轮用
+`CapabilitySnapshot`（两次 `metadata`，不读盘）再确认一次——创建时与执行时**两处都要**，
+判据同一份（`RunMode::effective`）。
+
+### 3.2 后台执行（`agent::spawn_run` → `run_dispatch` → `run_exec`）
+
+- **必须走 `spawn_run`，不得裸 `tokio::spawn(run_chat)`**：`spawn_run` 用
+  `catch_unwind` 包住整个 run，panic 时补一次终态收尾（emit error → 写 `runs.error`
+  → 释放活跃 entry）。裸 spawn 下一次 panic 会让 `runs.status` 永久停在 `running`，
+  并被 `idx_runs_one_active` **永久**锁死该会话。全部派发点（`routes::chat`、
+  `main::recover_runs`、`promote_queued_run`、子代理 runner、autopilot）都遵守这条。
+- **`run_dispatch`** 负责入场：注册活跃 entry（`ensure_active`，幂等）→ 幂等插入 user
+  消息 → 恢复「重启前未消费的补入输入」→ 调 `run_exec` → `finalize_run` 收尾。
+- **`run_exec`** 是轮次循环。每轮大致：自动压缩检查 → 取消检查 → 在**轮边界**注入运行中
+  补入的输入（绝不插进工具轮中间，那会插进 assistant(tool_calls) 与 tool 结果之间、破坏
+  配对）→ 用 `CapabilitySnapshot` 重确认能力边界（工具开关/工作区变了就重建下发集合，
+  见 §3.1）→ 调 LLM 流式 → 有工具调用则 `execute_tool_round`，否则走「空轮/正文收尾」判定。
+
+**结束条件是显式的**：只有成功调用 `finish_task` 才算 done；无工具调用但只吐正文时
+先追问一次，第二次仍以正文收尾才按 done 结束（否则模型说句开场白就停了，任务会以
+`status=done` 静默结束）。完整判定表与全部「限一次」标记见
+`.coder/memory/agent-run-lifecycle.md`——那段是排查任务异常的第一入口。
+
+### 3.3 工具轮（`execute_tool_round`）三阶段
+
+1. **广播**：为每条调用发 `ToolStart` + `BlockStart`（块里带 `run_id`，前端提问卡片
+   靠它回投答案）。
+2. **执行**：`spawn_subagent` 走 `JoinSet` **并发**；其余工具**保持顺序**。每条执行都与
+   `sink.cancelled_changed()` 用 `select! { biased }` 竞速——这是「停止按钮真的能停下」
+   的所在（取消即 drop 工具 future，`run_command` 的 `kill_on_drop` 随之杀子进程）。
+3. **落库**：`persist_tool_results` **先写 `messages` 再广播**。顺序不可颠倒：反过来的话
+   广播失败会让该轮结果永不入库，而 assistant 的 `tool_calls` 已落库 → DB 留下永久
+   「有调用无结果」缺口。
+
+**门禁只有一处判据**：`tools/pipeline.rs::Pipeline::check`，装配期（决定下发哪些工具）
+与执行期（决定放不放行）**共用**它。历史事故是两处各写一份，留下「不下发但照样执行」
+的旁路且不报错。顺序是先任务级（模式/预设），再项目级（`.coder/tools.json`）。
+
+### 3.4 收尾（`finalize_run`）顺序是强制的
+
+```
+db.finish_run_or_log(...)   →   runs.finish(run_id)   →   promote_queued_run(...)
+```
+
+`runs.finish` 必须早于队列推进：后者第一道守卫读的是**内存 entry**（«本会话已有活跃
+run 就让位»），提前推进会让新任务被静默跳过，表现是「队列永不动、侧栏标记常亮」。
+
+`finalize_run` 同时用 `sink.last_error()` 落 `runs.error`，所以**任何**终止路径都必须
+先 emit 一条带原因的 error 事件，否则用户看到的是「任务莫名中断、没有原因」。
+
+---
+
+## 4. 事件流（前后端契约）
+
+- **唯一契约来源**：`agent/chat_event.rs::ChatEvent`（`#[serde(tag = "type")]`）。
+  agent、`runs`（落库）、`routes`（SSE 重放）三方共用它，改事件形状只改这一处。
+- **顺序**：`RunSink::emit` = 写 `run_events`（拿 seq）→ 更新 `runs.phase` → 回写带 seq 的
+  payload → 内存广播。写库失败**必须同时记 `last_error`**，否则终态 `runs.error` 为 NULL
+  （第二类「无原因中断」的成因）。
+- **订阅端**：`GET /api/runs/:id/events` 先重放 DB（`since` 游标），再切广播增量；广播
+  `Lagged` 时回 DB 补齐；无活跃 entry 时退化为 DB 轮询。
+- **终态收敛**：`finish_run` 在**同一事务**里删掉该 run 的重型事件、只留一条紧凑
+  `outcome` 摘要（带 `terminal: true`，使重放本身就能收尾）。前端对终态 run 一律改从
+  `messages` 加载——所以终态正文**必须**也落进 `messages`（`persist_finish_summary`
+  就是为「模型只把结论写进 `finish_task.summary`」补的那条）。
+
+---
+
+## 5. 共享状态与生命周期
+
+`AppState`（`state.rs`）经 `Arc` 共享，字段都是**进程级单例**：
+`db`、`runs`（RunManager）、`tools`、`mcp`、`plugins`、`http`、`tool_schema_cache`、
+`residents`、`data_dir`。
+
+反向的约定同样重要——**每请求/每任务**创建、不进 `AppState` 的东西：
+`RunSink`（每 run 一个事件出口）、`ToolContext`（每工具调用的带外上下文）、
+`messages`/`msg_ids`（每 run 的上下文序列）、`tool_policy`/`mode`（每工具轮重新解析，
+这样改开关立即生效）。
+
+`RunManager` 与三个取 sink 的函数语义不同，**不要混用**：
+
+| 入口 | 语义 |
+| --- | --- |
+| `ensure_active` | 注册活跃 entry（幂等）；entry 已存在则返回 `None`。执行入口用 |
+| `sink_for_session` | 按会话取**已存在** entry 的旁路出口，携带**真实** cancel 接收端 |
+| `sink_for_run` | 按 run_id 精确取；用于异常收尾，**不新建** entry |
+
+取消是**协作式**的：`request_cancel` 只置 `watch` 标志，不 abort future。所以「能不能停」
+取决于代码在哪些 await 点读它——三级检查点（循环边界 → 每条工具执行前 → 工具执行中
+`select!`）缺一不可，`ToolContext::cancel` 是把它带进工具层的**带外通道**
+（外部 MCP/插件工具拿不到，只能靠 `select!` 被 drop）。
+
+---
+
+## 6. 启动与常驻任务
+
+### 6.1 启动顺序（`main` → `bootstrap`）
+
+`bootstrap()` 依次：打开 DB → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP
+client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` → 注册
+autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 → 拉起三个常驻
+任务（维护 / MCP watch / 插件 watch）。
+
+回到 `main` 后：`recover_runs`（续跑重启前未完成的任务）→ `--unattended` 则跑完即退
+→ 否则绑监听 → `ensure_token`（口令）→ 合并路由并挂鉴权门 → `spawn_lan_supervisor`
+（第四个常驻任务）→ `serve_swappable` 进入 accept 循环。
+
+**顺序里有依赖**：`recover_runs` 必须在 runner 注册（`set_runner`）之后，否则恢复出来
+的任务派发子代理时找不到 runner。
+
+### 6.2 非典型的 HTTP 服务：`serve_swappable`
+
+不用 `axum::serve`，而是自己跑 accept 循环，因为**「局域网开关立即生效」要求运行期整体
+替换监听地址**，而 `axum::serve` 只接受固定 `TcpListener`。做法：
+
+- 监听器放在进程级 `LanListener = Arc<Mutex<Option<TcpListener>>>`，supervisor 替换它；
+- accept 循环每轮在**锁内只做一次非阻塞的 `try_accept`**（`accept().now_or_never()`），
+  随即释放锁再把连接交给 hyper 的 auto builder（复用 axum 的 HTTP/1+HTTP/2 栈）；
+- 绝不能在锁内 `accept().await`——那会让 supervisor 永远拿不到锁，开关等于没生效；
+- 切换时**先绑定新地址成功再替换**，失败保留旧监听重试（严禁先解绑）；
+- 对端地址由这里手工注入 `ConnectInfo`，鉴权门靠它区分本机与同网段设备（漏注入会让
+  本机也 401，是响亮的失败而非静默放行）。
+
+### 6.3 四个常驻任务（都经 `resident::drive`）
+
+| 任务 | 职责 | 间隔 |
+| --- | --- | --- |
+| maintenance | 回收过期落盘文件（命令输出、粘贴）、autopilot 终态、孤儿活跃 entry、DB 空间与 WAL、孤儿快照目录 | 小时级 |
+| mcp_watch | `mcp.json` 指纹热重载（差量对账） | 秒级 |
+| plugin_watch | `plugins.json` 指纹热重载 | 秒级 |
+| lan_supervisor | 读 `lan_enabled` 并就地切换监听器 | 秒级 |
+
+**一律经 `resident::drive`，不得再写裸 `tokio::spawn(loop {…})`**：`drive` 把每轮循环体
+包进 `catch_unwind`，单轮 panic 只记数、下一轮照常执行；心跳取「**成功完成**」（按「开始
+执行」记的话，一个每轮都 panic 的循环会永远显示健康）；停摆判据是
+「连续 3 倍间隔没有成功完成」，任一停摆即 `/api/health` 降级为 `resident_stalled`。
+注册表挂 `AppState.residents` 而非进程级 static（同 `Db` 完整性读数的理由：测试会并发
+装配多个 `SharedState`，进程级读数会互相覆盖）。
+
+本仓是 7x24 长跑服务，**有界性与自愈是硬要求**：新增任何长期存活结构、落盘文件或
+常驻任务，都要接入对应的回收/观测路径。清单与判据见 `.coder/rules/7x24服务器标准.md`。
+
+### 6.4 鉴权门
+
+`auth::gate` 挂在**合并后的整体路由**上、`with_state` 之前（挂在单个子路由会留下
+「另一个子路由忘了挂」的缺口）。判据：回环永远放行；其余来源必须出示口令
+（`Authorization: Bearer` 或会话 Cookie）。`/api/auth` 是唯一放行的 `/api` 路径
+（否则无从登录），非 `/api/` 的静态资源不鉴权（前端要先能渲染出口令输入框）。
+取不到对端地址时 **fail-closed**。
+
+---
+
+## 7. 数据与配置的落点
+
+**数据目录**（默认 `%APPDATA%\coder`，`CODER_DATA_DIR` 覆盖）：
+`data.db`（SQLite，含 `-wal`/`-shm`）、`mcp.json`、`plugins.json`、`skills/`、`agents/`、
+`system.md`、`system_append.md`、`snapshots/`（任务级文件镜像）、`autopilot/`（无人值守产物）。
+
+**项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`system.md`、
+`system_append.md`、`rules/`、`memory/`、`agents/`、`tools.json`。
+
+**按会话 cwd 解析**是一条纪律：规则/记忆/子代理/MCP/身份/工具开关都以**当前会话的
+cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `main.rs` 启动时加载成单例，
+它实际上就是全局级，换目录开会话时会被完全忽略。`CODER_PROJECT_DIR` 是显式覆盖，
+存在时上述解析对所有会话固定同一根（这是它的语义，不是 bug）。
+
+---
+
+## 8. 参考面：扩展点在哪
+
+| 想做的事 | 落点 | 别忘了 |
+| --- | --- | --- |
+| 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `run_mode.rs::MUTATING_TOOLS` 分类（有测试守着）、`.coder/tools.json`、前端 `TOOL_META` |
+| 加一种运行模式/预设 | `preset.rs` 声明 + `RunMode` 解析 | roster 是白名单，协议工具必须显式列入 |
+| 加一种子代理类型 | 工作区 `.coder/agents/*.md` | 面向用户的做法见 [`USAGE-agents.md`](./USAGE-agents.md) |
+| 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |
+| 加一个 MCP server / 插件 | 配置文件，热重载自动接管 | 两条轴各自独立解析，写错一条不影响另一条 |
+| 加一个事件类型 | `chat_event.rs` + 前端 `subscribeRun` | 终态必须是 `type=done/cancelled` **或** `terminal:true`，否则前端不收尾 |
+| 加一个落盘文件 | 接入 `main.rs::spawn_maintenance` | 只挂 `bootstrap` 等于没有回收（不重启的进程永不清理） |
+
+---
+
+## 9. 前端
+
+`frontend/` 是 React（JS/JSX，**没有编译期标识符检查**）。产物经 `rust-embed` 的
+`#[folder = "../../frontend/dist"]` 编进 exe，所以**改前端必须重跑 `build.ps1`（不带
+`-SkipFrontend`）**，否则服务端仍伺服旧 bundle。
+
+`App.jsx` 是一个约 4 千行的单文件组件，承担主界面编排（会话/消息/侧栏/设置入口）；
+纯逻辑尽量抽成同级模块并有同名 `*.test.mjs`（零依赖、`node` 直接跑）。
+
+**四道静态检查**（由 `npm test` 串联）各自守一类「构建阶段拦不住、只在浏览器里炸」的缺陷：
+
+| 脚本 | 守什么 |
+| --- | --- |
+| `check-imports.mjs` | 「用了但没导入」的标识符（JS 里只是运行时 ReferenceError）；兼查测试漏登记 |
+| `check-unused-imports.mjs` | 「导了但没用」的死导入 |
+| `check-undefined.mjs` | 未声明的自由标识符（用 AST，**不得退回正则**） |
+| `check-tdz.mjs` | 同一作用域内「先引用后声明的 let/const」——渲染期 TDZ 会整棵 React 树白屏 |
+
+四者共用一个 `stripNoise.mjs` 定义「什么算代码」，它失步会让检查**两个方向同时失守
+且无提示**。
+
+**验收口径是 `#root` 非空**，不是「构建通过」。构建绿 + 四道静态检查绿 + 单测绿都不代表
+界面能起来——历史事故都记在 `.coder/memory/代码质量基线.md` 的铁律里，改前端前值得读。
+
+---
+
+## 10. 构建、门禁与部署
+
+- `pwsh ./check.ps1` —— 六项门禁（fmt / clippy / Rust 测试 / 前端契约+静态检查 /
+  前端 e2e / 前端构建）。**退出码 = 失败步骤数**，0 为全绿。`-Fast` `-Backend`
+  `-Frontend` `-E2E` 可缩小范围。只验证，不部署。
+- `pwsh ./build.ps1` —— 编译并写出 `dist/coder/coder.exe.new`。**不覆盖正在运行的
+  `coder.exe`，也不重启进程**。
+- 替换与重启由**仓库外**的 `RoboTask.exe` 看门狗完成。判据：`target/release/coder.exe`
+  与 `dist/coder/coder.exe` 哈希相等，且进程启动时间 ≈ 该 exe 的 mtime。
+  **不要手工替换或重启**（会与看门狗抢文件）。重启会打断正在跑的任务，而 `recover_runs`
+  会把它们接着跑完。
+
+---
+
+## 11. 三条贯穿全局的不变式
+
+改任何模块时，这三条都适用；它们的详细判据分散在 `.coder/rules/` 与 `.coder/memory/`。
+
+1. **失败不得静默**。落库失败、广播失败、回收失败都要留下可读原因。生产路径上
+   `let _ = db_xxx(...)` 是禁止的；`/api/health` 的读数不得硬编码，读不到就是 `null`
+   而不是 0。判定口径：一个失败若会让「状态/读数」与实际不符，就必须至少记日志，
+   能上报就上报（如 `finish_run_or_log` / `Db` 的完整性读数那样）。
+2. **终态与回收同处一个事务/临界区**。`finish_run` 同时做：落终态、清重型事件留
+   `outcome` 摘要、清 `run_inputs` 副本。任何「先落终态、稍后再清」的写法都会留下
+   中间态窗口。
+3. **有界**。长期存活的集合要有上限或回收路径，上限是显式常量并注明理由；
+   清理必须挂周期任务而非只挂启动期。新增落盘、新增常驻任务、新增注册表时逐条自查。
