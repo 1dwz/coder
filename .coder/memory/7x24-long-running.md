@@ -57,7 +57,7 @@
 ### 健康自省
 
 - 位置：`health/mod.rs::snapshot`，路由 `GET /api/health`。
-- 指标：`status`、`uptime_secs`、`rss_bytes`、`db{ok,main_bytes,wal_bytes,shm_bytes,total_bytes,active_runs}`、`runs.active_entries`、`tasks{total,running}`、`autopilot{terminal_tasks}`。
+- 指标：`status`、`uptime_secs`、`rss_bytes`、`db{ok,main_bytes,wal_bytes,shm_bytes,total_bytes,active_runs}`、`runs.active_entries`、`tasks{total,running}`、`autopilot{terminal_tasks}`、`residents{total,omitted,list[]}`。
 - 进程起始时刻用 `health::mark_start()` 在 `bootstrap` 记录（幂等），使 uptime 从服务启动算起而非首次探测算起。
 - **DB 探针失败必须返回 503**（`status: "degraded"`），不得返回 200：否则外部 watchdog 无法区分
   「健康」与「活着但不可用」。降级条件：DB 探针失败、完整性校验 `Some(false)`、
@@ -83,6 +83,32 @@
   与 `failed` 计数同源同数。消费侧 `storageStats.js::withNames` 把它拼成「失败的是：xxx」，
   **旧服务缺字段时退回笼统说法且不得显示成「没有失败项」**（读不到 ≠ 没有）。
 - Windows 下 RSS 经 `GetProcessMemoryInfo`（`windows-sys` 的 `Win32_System_ProcessStatus` + `Win32_System_Threading` 两个 feature）；非 Windows 返回 0。
+
+### 常驻任务的自愈与存活读数（`resident` 模块，2026-10-06 新增）
+
+适用条件：新增或改动 `main.rs` 里任何一个常驻循环（周期维护 / MCP 热重载 / 插件热重载 /
+局域网监听），或在 `/api/health` 上增加读数时。
+
+- **四个常驻循环必须经 `resident::drive` 驱动**，不得再写裸 `tokio::spawn(loop { … })`。
+  裸写法对「返回 `Result` 的失败」有处理，但**真 panic 无人接管**：一次 panic 就让该任务
+  永久消失，此后落盘回收/配置热重载/监听切换全部静默停摆，而 `/api/health` 仍报 `ok`。
+- `drive` 把每轮循环体包进 `AssertUnwindSafe(..).catch_unwind()`：单轮 panic 只记数、
+  不扩散，下一轮照常执行。**每个调用点的循环体请抽成独立函数**（如
+  `maintenance_round`），使隔离边界恰好是「一轮」。
+- 心跳取「**成功完成**」而非「开始执行」（`complete_round` 只在 `Ok(())` 分支调用）：
+  按「开始执行」记的话，一个每轮都 panic 的循环会一直显示为健康。
+- 停摆判据 `age_secs > interval_secs × 3`（`STALL_TICK_MULTIPLE`）：取 3 是为容忍
+  `VACUUM` 重写整库、磁盘繁忙、休眠唤醒后的首次 tick。太紧会把正常长轮次报成停摆，
+  从而训练出「这个红可以忽略」的习惯。
+- 任一任务 `stalled` → `/api/health` 的 `degraded_because` 含 `resident_stalled`。
+  消费侧 `frontend/src/storageStats.js` 把它翻成「需重启进程」，并在存储卡片单列一行
+  （`residents.list` 缺失时显 `—` 而非 `0`，且不报警：读不到 ≠ 没有停摆）。
+- **注册表挂在 `AppState.residents` 而非进程级 static**：测试并发装配多个 `SharedState`，
+  进程级读数会互相覆盖而让「断言某任务停摆」的用例随机红（`Db` 完整性读数踩过同一坑）。
+- 构造停摆态测试用 `ResidentRegistry::backdate_for_test`（`cfg(test)` 专用），
+  不要「注册一个短间隔任务再真等 3 秒」：700+ 用例的套件不值得为一条断言付这个时间。
+- 反向对照：把 `drive` 里的 `catch_unwind` 去掉 → `drive在单轮panic后继续执行后续轮次` 红；
+  把 `resident_stalled` 从 `health::snapshot` 的 `reasons` 拿掉 → `常驻任务停摆时快照降级` 红。
 
 ### 健康读数的**消费侧**（2026-09-25 补，做 UI 卡片时踩到）
 

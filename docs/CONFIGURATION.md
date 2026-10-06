@@ -497,7 +497,8 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 | 读数 | 含义 |
 | --- | --- |
 | `status` | `ok` / `degraded`。**`degraded` 时端点返回 503**，但响应体仍是完整读数 |
-| **`degraded_because`** | 触发降级的**判据码**数组（正常时为空数组）：`db_probe_failed` / `integrity_check_failed` / `mcp_failed` / `plugins_failed`。只有一个 `"degraded"` 的报告会让我把两件性质完全不同的事混成同一条命令：DB 探针失败=数据路径坏了要立刻处理；某个外部 MCP 没连上=少一批工具，进程本身正常（配置指向一个本机不存在的可执行文件时它会**永远**停在 degraded）。**要不要重启进程只取决于这个区分** |
+| **`degraded_because`** | 触发降级的**判据码**数组（正常时为空数组）：`db_probe_failed` / `integrity_check_failed` / `mcp_failed` / `plugins_failed` / `resident_stalled`。只有一个 `"degraded"` 的报告会让我把性质完全不同的事混成同一条命令：DB 探针失败=数据路径坏了要立刻处理；某个外部 MCP 没连上=少一批工具，进程本身正常（配置指向一个本机不存在的可执行文件时它会**永远**停在 degraded）。**要不要重启进程只取决于这个区分** |
+| **`residents.total` / `.omitted` / `.list`** | 常驻后台任务的**存活读数**（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听）。每项：`{name, interval_secs, age_secs, panics, last_panic?, stalled}`。存在的理由：这四个循环停摆时 HTTP 仍正常响应、`uptime_secs` 照样增长，磁盘却不再被回收、配置改了也不再生效——“活着但不可用”只能靠这条读数看出来。`panics > 0` = 至少有一轮没干成事（已被自愈接住，要看原因就看 `last_panic` 或日志）；`stalled` = 已连续三倍间隔没**成功完成**（阈值 `resident::STALL_TICK_MULTIPLE`，心跳取「成功完成」而非「开始执行」，否则持续 panic 的循环会显示健康）。任一 `stalled` 即降级为 `resident_stalled`。`omitted` 是超上限时的省略数（可能不为 0 时必须报出来，读数面板上“少一行”最容易骗人）。旧版服务器没这个字段时界面显 `—` 且**不**报警 |
 | **`mcp.failed_detail` / `plugins.failed_detail`** | 失败条目的 `[{name, error}]`，按名称有序，最多 20 条、原因截到 200 字符（末尾带 `…`）。计数只回答「坏了几个」，**名字才回答得了「坏的是哪一个」**——没有它就得去翻启动日志，而这条读数的存在意义正是不必翻日志。设置页的「存储与运行状态」卡片把它拼进该行提示（`失败的是：xxx`）。旧版服务器没这个字段时界面退回笼统说法，**不**显示成「没有失败项」 |
 | `runs.active_entries` | 内存活跃订阅数（长期上涨即 entry 未释放） |
 | `runs.queued_total` | 全局待执行队列深度（队列堆积的唯一全局信号） |
@@ -508,8 +509,8 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 | **`llm.last_call` / `llm.age_secs`** | 最近一次**已结束**的 LLM 调用：`{at_unix_ms, ok, mode, model, attempts, error}`；`null` = 本次进程还没调用过（界面显示 `—`，不得显示成成功或失败）。`mode` 取 `chat`（非流式整次）或 `stream_setup`（**仅**流式建立阶段——正文失败发生在返回通道里，建立成功不等于整轮成功，所以界面写「已连通」）。`attempts` 是**实际发出的请求数**，重试过几次一眼可见。**这条读数不参与 `status` 判定**：它是历史事实，只会被下一次成功盖掉，接进降级判据会让页面在上游早已恢复之后仍长期报红。护栏：`health::tests::最近一次LLM调用进读数但不影响status`。为什么不做主动探测：实测上游 chat 连续报错时 `GET /v1/models` 仍返回 200，探测等于把红说成绿 |
 | `db.main_bytes` / `.wal_bytes` / `.wal_dominant` | 物理占用；回收会让它回落，所以容量趋势要看上面两个逻辑读数 |
 
-`status: "degraded"` 目前由 MCP/插件的失败连接数驱动，不代表数据面故障——
-`db.ok` 与 `db.integrity_ok` 才是。
+`status: "degraded"` 的常见成因是 MCP/插件的失败连接数或常驻任务停摆，**不代表数据面故障**——
+`db.ok` 与 `db.integrity_ok` 才是。逐条成因看 `degraded_because`。
 
 ⚠️ 降级时该端点返回 **HTTP 503**（给外部 watchdog 探测用），但**响应体仍是完整读数**。
 消费它的代码不能按「非 2xx 即失败」处理，否则恰恰在服务器最不正常的时候什么都看不到
