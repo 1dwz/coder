@@ -71,10 +71,13 @@
 `archive/self-iteration-log-history-2.md`，**不要在本文件重述轮次过程或固化测试计数**
 （数字会失真；验证要求见 `.coder/rules/7x24服务器标准.md`）。
 
-2026-10-06 轮：常驻任务自愈与存活读数（新增 `crates/app/src/resident.rs` + `AppState.residents`），
-以及 DB 维护的两处健壮性修复（`maintain_storage` 逐项独立成败、`reclaim_free_pages_on` 无条件截断 WAL）。
-结论已固化进 `7x24-long-running.md`、`.coder/rules/7x24服务器标准.md`、`代码质量基线.md` 与
-`docs/CONFIGURATION.md` §2.7，**本文件不重述**。
+2026-10-06 轮：分两批做。
+第一批：常驻任务自愈与存活读数（新增 `crates/app/src/resident.rs` + `AppState.residents`）、
+DB 维护两处健壮性（`maintain_storage` 逐项独立成败、`reclaim_free_pages_on` 无条件截断 WAL）。
+第二批：`read_file` 改有界读（不再整份载入内存）+ 修「截断 UTF-8 被判成 windows-1252」、
+LLM 错误两档恢复配额拆分（`RecoveryBudget`）。
+结论已固化进 `7x24-long-running.md`、`agent-run-lifecycle.md`、`.coder/rules/7x24服务器标准.md`、
+`代码质量基线.md` 与 `docs/CONFIGURATION.md` §2.7，**本文件不重述**。
 
 一轮做完后的习贯动作：结论写进对应主题的专门记忆文件，过轮叙述**追加到归档那份文件末尾**，
 本文件只改「当前状态」与（必要时）「结论去哪查」表。

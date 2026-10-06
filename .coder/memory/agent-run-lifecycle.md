@@ -108,7 +108,8 @@
   `done` 的两条来源只有「本轮 finish 成功」与「追问过一次后仍以正文收尾」。
 - **例外**：未配置 LLM 的 mock 路径仍直接 `return Some(reply)`（没有模型可调工具）。
 - `run_exec` 内的标记变量语义各不相同，不要混用：
-  - `recovered_once`：溢出/中断后「强制压缩重试」限一次
+  - `RecoveryBudget { compact_used, retry_used }`：LLM 错误的两档恢复各自限一次
+    （**不是**单个 bool，见下文「终态错误的恢复分档」）
   - `continued_once`：输出被 `finish_reason=length` 截断后「自动续写」限一次
   - `empty_round_retried`：空轮追问限一次
   - `finish_nudge_retried`：有正文但未调 `finish_task` 的追问限一次
@@ -353,7 +354,7 @@ run 不存在、查询 run 失败、重放事件失败。它们由 `stream_error
 
 - `RetryAsIs` 的集合**复用 `is_retryable()`**，不再抄第二份：两处各写一份就会漂移到
   「既不可自动重试、又要求原样重试一次」的矛盾态。护栏：`llm::tests::恢复分档与可重试集合不冲突`。
-- 护栏：`agent::tests::非溢出错误只报错不动上下文`（断言返回 false、`recovered_once` 未被消耗、
+- 护栏：`agent::tests::非溢出错误只报错不动上下文`（断言返回 false、两份配额都未被消耗、
   内存上下文一字未动、库里 `superseded == 0`、且发出了可读 error 事件）；
   `溢出错误仍会尝试压缩后重试` 守住「别把该救的那档一起关掉」。
   已做反向对照：把实现改回无条件压缩 → 前者变红。
