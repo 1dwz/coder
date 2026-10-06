@@ -27,8 +27,9 @@ import { isForeground, isPageHidden, watchVisibility, watchActivation } from './
 import { hasAnyRunningSession } from './sessionRunning.js'
 import { shouldProbe, probeAction } from './sessionGone.js'
 import { classifyRunStatus, createBannerMachine, isViewStale, isRunActive } from './connectivity.js'
-import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize, appendAssistantNotice, withFailureNotice } from './streamFinalize.js'
+import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize, appendAssistantNotice, withFailureNotice, needsAuthoritativeReload } from './streamFinalize.js'
 import { isAtBottom, shouldFollow } from './scrollStick.js'
+import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
 import { fileToImage, pickImageFiles, ACCEPT_IMAGE_ATTR } from './images.js'
 import { Fuzzy } from './fuzzy.jsx'
@@ -2007,36 +2008,32 @@ export default function App() {
     setMessages((prev) => {
       const copy = [...prev]
       if (ev.type === 'tool_start') {
-        // 工具调用插在「当前正在流式的 assistant 气泡」前面。
-        // 若当前 assistant 已有内容，先把它「冻结」(streaming=false) 再新建一个空 assistant 放在工具之后，
+        // 工具调用插在「当前正在流式的 assistant 气泡」前面；若该气泡已有正文，
+        // 先把它「冻结」(streaming=false) 再新建一个空 assistant 放在工具之后，
         // 让 post-tool 文本自然出现在工具卡片下方（与对话流对齐，避免工具永远置顶）。
-        const idx = copy.findIndex((m) => m.id === turnRef.current.assistantId)
-        if (idx < 0) return prev
-        // ⚠️ React key 必须**在同一渲染层级内唯一且稳定**：
-        // - 稳定：新建的空 assistant 气泡一旦有 key，后续所有 delta 都必须复用它（key 变化
-        //   = 节点被销毁重建 → 整块 markdown DOM 重挂载 → 肉眼可见的闪屏）。
-        // - 唯一：工具行与其**相邻**的 assistant 气泡若撞 key，React 会把两者当成同一个
-        //   节点做位置迁移（把 markdown 子树搬来搬去），同样表现为内容跳动/闪烁。
-        // 因此这里统一用 `turnKeySeqRef` 单调递增计数器构造 key，绝不使用 `Date.now()`：
-        // 同一毫秒内连续插入两条工具行（并行工具调用）时，`Date.now()` 会给出**相同**的
-        // key，而计数器天然不会重复。
+        //
+        // 抽成 `turnMessages.js::beginToolRound` 的理由：这里曾有一个**下标陷阱**——
+        // `splice(idx, 0, tool)` 之后 `copy[idx]` 已经是刚插入的工具行（没有 content），
+        // 于是「有正文→冻结并新建」的分支恒不成立，本轮与后续每一轮的正文被连续追加进
+        // 同一个气泡，表现为 `AAA 第一段BBB 第二段` 这样无分隔的长文（实测复现）。
+        // DB 里本是两条独立行，刷新后反而正常——纯渲染侧缺陷，故必须有单测钉住时序。
         const keySeq = ++turnKeySeqRef.current
-        const startedAt = toolStartedAt(ev.call_id)
-        copy.splice(idx, 0, {
-          id: ev.call_id ? `t-${turnId}-${ev.call_id}` : `t-${turnId}-n${keySeq}`,
-          role: 'tool', call_id: ev.call_id,
-          tool_name: ev.tool, tool_args: JSON.stringify(ev.args), running: true, started_at: startedAt,
+        const res = beginToolRound(copy, turnRef.current.assistantId, {
+          turnId,
+          callId: ev.call_id,
+          toolName: ev.tool,
+          toolArgs: JSON.stringify(ev.args),
+          keySeq,
+          hasStartedAt: true,
+          startedAt: toolStartedAt(ev.call_id),
           // 本回合所属 run：交互式工具（ask_user_question）要拿它去 POST 回答。
           // 取 `activeRunRef`（本端正在订阅的 run），不是从事件里猜——后端也会随工具块
           // 下发同一个值（见 `messages.jsx::BlockRenderer`），两条渲染路径都有它。
-          run_id: activeRunRef.current,
+          runId: activeRunRef.current,
         })
-        if ((copy[idx].content || '').length > 0) {
-          copy[idx] = { ...copy[idx], streaming: false }
-          const nextAssistantId = `a-${turnId}-n${keySeq}`
-          turnRef.current = { assistantId: nextAssistantId }
-          copy.splice(idx + 2, 0, { id: nextAssistantId, role: 'assistant', content: '', streaming: true })
-        }
+        if (!res.applied) return prev
+        turnRef.current = { assistantId: res.assistantId }
+        return res.messages
       } else if (ev.type === 'tool_result') {
         let ti = copy.findIndex((m) => m.role === 'tool' && m.call_id && m.call_id === ev.call_id)
         if (ti < 0) ti = copy.findIndex((m) => m.role === 'tool' && m.tool_name === ev.tool && m.tool_result === undefined)
@@ -2140,6 +2137,9 @@ export default function App() {
       // 故此处 updater 里读到的 `content` 已含队尾文本，作为无权威全文时的兜底值。
       const authText = finalTextRef.current
       finalTextRef.current = null
+      // 必须在 authText 清空**之前**取判据：清空后就无从区分“本端收到过权威全文”与
+      // “从未收到”（两者都是 null）。见 streamFinalize.js::needsAuthoritativeReload。
+      const shouldReloadAfterEnd = needsAuthoritativeReload(endedStatus, authText)
       setMessages((prev) => {
         const idx = findAssistantTargetIndex(prev, assistantId)
         const merged = idx >= 0
@@ -2147,6 +2147,13 @@ export default function App() {
           : null
         return applyFinalize(prev, idx, merged)
       })
+      // 终态却是 done、但本端没拿到权威全文 ⇒ 答案只存在 DB 里（典型：
+      // “跑到一半断流，重连时 run 已终态”，此时的终态帧是 outcome 摘要，不带 text）。
+      // 不回拉的话最终答复永不显示，用户看到的就是“叙述停在一半、像没做完”——
+      // 而这恰恰是不可接受的“F5 才能看到结果”。
+      // 注意：本函数的 flushTypewriter/setMessages 已在前几步入队，React 会先把它们
+      // 应用完再跑本次重拉的回调，所以重拉结果不会把已渲染内容又盖回残缺版本。
+      if (shouldReloadAfterEnd) reloadSessionMessages(sid, epoch, null)
       refreshSessions()
       // 回合结束 → 队列可能已被后端自动推进（下一个任务开始 / 剩余数变化），刷新队列面板。
       // 显式传 sid：不读此刻可能已被切走的 currentIdRef。
