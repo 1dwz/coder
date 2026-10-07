@@ -39,7 +39,9 @@ AGENTS.md                      工作区级硬约束，每轮无条件生效
 assets/app-icon.ico            前端桌面壳（Pake）图标
 
 crates/common/                 跨 crate 共享类型：ToolDef、ExecuteResponse、ImagePart
-crates/app/resources/system-instruction.xml   内置身份 <role>；include_str! 内嵌，改它必须重建
+crates/app/resources/           内置系统指令（markdown，include_str! 内嵌，改它必须重建）：
+  system-instruction.md         身份 / 核心指令 / 工程事实 三节（`# ` 分节）
+  tool-instructions.md          工具指令规则（跨工具通用调用纪律）
 
 crates/app/src/
   main.rs                      启动装配、周期维护、mcp/plugins 指纹热重载、
@@ -47,9 +49,10 @@ crates/app/src/
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、事件类型 chat_event、压缩 compaction
   system_prompt.rs             SystemPromptBuilder：system 段与首轮 context 段
-  system_instruction.rs        内置 XML 的解析（含 BUILTIN_XML）
-  core_directives.rs           「核心指令」段（行为内核，代码固化，外部不可覆盖）
-  hard_facts.rs                「工程事实」段（路径/上限/生效方式，代码固化）
+  system_instruction.rs        内置 markdown 的分段解析（含 BUILTIN_MD / TOOL_MD）
+  core_directives.rs           「核心指令」段读取器（读 system-instruction.md 的 # 核心指令）
+  tool_instructions.rs         「工具指令规则」段读取器（读 tool-instructions.md）
+  hard_facts.rs                「工程事实」段读取器（读 system-instruction.md 的 # 工程事实）
   identity.rs                  外部身份与追加指令的加载（项目优先、全局兜底）
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
   settings/ session_models.rs subagent_models.rs   模型配置与用途解析链、按会话/按类型选模型

@@ -1,52 +1,62 @@
-# 设计：system-instruction.xml
+# 设计：内置系统指令（resources/*.md）
 
 > 时效定位：本文只解释**分层与段序为何这样定**，以及预算为何取 0。
 > 完整段序、新增/修改指令的步骤、测试护栏清单与「验证送达」的方法，权威在
-> `.coder/rules/系统指令构建.md`；行为指令本身在 `core_directives.rs`，客观事实在
-> `hard_facts.rs`。两边不一致时以代码与该规则为准（本文不重复其内容，只引用）。
+> `.coder/rules/系统指令构建.md`；正文本身在两份内置 markdown
+> （`resources/system-instruction.md` / `tool-instructions.md`）。两边不一致时以代码与该规则为准
+> （本文不重复其内容，只引用）。
 
 ## 目标
 
-系统提示词固定部分保持三分层：内置 XML 只承载一个 `<role>`（身份/人格/方法论，**可被外部文件整段替换**），
-行为指令固化在 `core_directives.rs`、客观事实固化在 `hard_facts.rs`（两者**不可被替换**），动态信息由运行时按工作区组装。
-XML 顶层元素只认 `<role>`；历史上支持过的 `<section id="…">` 已移除且**被解析器拒绝**（测试 `section已废弃且报错` 守着）。
-渲染输出用的 `Section` 结构（`with_section`）与 XML 的 `<section>` 不是一回事，仍保留。
+系统提示词固定部分保持三分层：内置 markdown 的 `# 身份与目标` 承载身份/人格/方法论
+（**可被外部文件整段替换**），行为指令在 `# 核心指令`、客观事实在 `# 工程事实`
+（两者**不可被替换**），跨工具通用纪律在另一份 markdown 的 `# 工具指令规则`；
+动态信息由运行时按工作区组装。
+
+工具**专属**规则不写进指令文件，而是**下沉到各工具的 `description`**——它们随请求的 `tools`
+字段原生下发，只在模型真正看到该工具时出现，避免 system 文字里堆砌用不上的纪律。
 
 ## 固定提示词
 
-文件：`crates/app/resources/system-instruction.xml`
+文件：`crates/app/resources/system-instruction.md`（身份 / 核心指令 / 工程事实）与
+`crates/app/resources/tool-instructions.md`（工具指令规则）。
 
-- 根元素保持 `<system-instruction version="2">`。
-- 只使用非空 `<role>`。
-- role 承载身份、人格、工作风格与方法论；以 `#` 分节组织，无长度上限。
-- **行为指令不得写进 role**：它可被 `.coder/system.md` 整段替换，写进去等于「一次替换即永久丢失」。
-  必须无条件生效的内容放 `core_directives.rs`（行为内核）/ `hard_facts.rs`（客观事实）。
-- role 正文**不做内容校验**：它是身份陈述，仅要求非空（空白视为缺失即 `Err`）。
-- **改 role 必须重新构建**：XML 经 `include_str!` 编译期内嵌，改文件本身不生效。
-- 硬红线（有测试断言）：role 内不得出现反斜杠 `\` 与时间词。
-- 不得在 role 内书写形如 `<system-reminder>` 的字面标签：解析器会把它当元素并报「嵌套过深」。需要引用此类标签时改用不带尖括号的写法。
-- `.coder/system.md` 或全局 `system.md` 仍可替换 role。
-- `.coder/system_append.md` 或全局追加文件仍紧跟 role 注入。
-
-当前 role（节选首行；完整正文见 XML）：
-
-```text
-# Role：自主编码智能体
-```
+- 用行首 `# `（一级标题）分节；正文为两标题之间的文本（去首尾空白）。
+- `system-instruction.md` 必须含 `# 身份与目标` / `# 核心指令` / `# 工程事实` 三节且均非空；
+  `tool-instructions.md` 只含 `# 工具指令规则` 一节。未知一级标题、重复标题、空节 → 解析 `Err`。
+- 身份段承载身份、人格、工作风格与方法论；无长度上限，**不做内容校验**（仅要求非空）。
+- **行为指令不得写进身份段**：它可被 `.coder/system.md` 整段替换，写进去等于「一次替换即永久丢失」。
+  必须无条件生效的内容放 `# 核心指令` / `# 工程事实` / `# 工具指令规则`。
+- **改文案必须重新构建**：两份 md 经 `include_str!` 编译期内嵌，改文件本身不生效。
+- 硬红线（有测试断言）：正文不得出现反斜杠 `\` 与时间词。
+- 分节正文内不得出现行首 `# `（`### ` 子标题不受影响），否则会被当作未知一级标题拒绝。
+- `.coder/system.md` 或全局 `system.md` 仍可替换身份段。
+- `.coder/system_append.md` 或全局追加文件仍作为「## 自定义指令」段紧跟身份段注入。
 
 ## SystemPromptBuilder
 
 `system_prompt.rs::build_system` 按固定顺序放入 system：
 
-1. `## 身份与目标`（外部身份覆盖 > XML `<role>` 默认）
-2. `## 核心指令`（`core_directives.rs`，代码固化，不依赖 `<role>`）
-3. `## 自定义指令`（可选，`.coder/system_append.md`）
-4. `## 运行环境`（cwd / OS）
-5. `## 工程事实`（`hard_facts.rs`，代码固化，不依赖 `<role>`）
-6. 显式调用方追加的 system 段（`with_section`）
+1. `## 身份与目标`（外部身份覆盖 > 内置 md 的身份段默认）
+2. `## 核心指令`（读 `system-instruction.md` 的 `# 核心指令`）
+3. `## 工具指令规则`（读 `tool-instructions.md` 的 `# 工具指令规则`）
+4. `## 自定义指令`（可选，`.coder/system_append.md`）
+5. `## 运行环境`（cwd / OS）
+6. `## 工程事实`（读 `system-instruction.md` 的 `# 工程事实`）
+7. 显式调用方追加的 system 段（`with_section`）
 
-顺序由编号注释与测试双重固化（`核心指令段位置` 断言 身份<核心<运行环境；`工程事实段位于运行环境之后`），
-调整即破坏 KV cache 前缀复用。`with_identity` / `with_instruction` / `SystemInstruction` / XML parser 保留为兼容接口。
+顺序由编号注释与测试双重固化（`核心指令段位置` 断言 身份<核心<工具规则<运行环境；
+`工程事实段位于运行环境之后`），调整即破坏 KV cache 前缀复用。
+`with_identity` / `with_instruction` / `SystemInstruction` 保留为兼容接口。
+
+## 工具专属规则下沉
+
+以下纪律写在各工具 `ToolDef.description`（不在指令文件里）：
+
+- `update_plan`：复杂任务先建 ≥2 步计划、每完成一步就更新、同一时刻只能一个 `in_progress`。
+- `finish_task`：只有调用才收尾、已交付或确实无法继续才调用、有未完成工作时禁止调用。
+- `spawn_subagent`：2 个及以上可并行的独立子任务才派发；一次命令能解决的并行用多条 `run_command`。
+- `run_command`：反复试错/多步/超过一行的命令，先 `write_file` 落临时脚本再**同轮**执行。
 
 ## 动态上下文
 
@@ -62,7 +72,8 @@ XML 顶层元素只认 `<role>`；历史上支持过的 `<section id="…">` 已
 - 运行模式（**仅只读时**）、工作区目录不存在提示（**仅目录确实不在时**）、
   项目工具白名单（**仅有裁剪时**）
 
-MCP、memory、plugin 功能和工具 schema 不删除。工具仍通过请求的 `tools` 字段传递，不重复写入 system。
+MCP、memory、plugin 功能和工具 schema 不删除。工具及其专属规则仍通过请求的 `tools` 字段传递，
+不重复写入 system。
 
 完整段序、各段优先级与新增指令的流程见 `.coder/rules/系统指令构建.md`（权威）；本节只保留
 「为什么分三层」的设计意图。
@@ -91,10 +102,9 @@ MCP、memory、plugin 功能和工具 schema 不删除。工具仍通过请求�
 
 ## 验证
 
-保留 XML parser 的结构测试，更新 system prompt 测试以验证：
+保留 md 分段器的结构测试，更新 system prompt 测试以验证：
 
-- role 和运行环境仍存在；
-- 内置 section 不再进入 system；
+- 身份段和运行环境仍存在；核心指令 / 工具指令规则 / 工程事实三段均送达；
 - 外部身份覆盖和追加位置不变；
 - 动态 context 默认不裁剪（预算取 0；预算为正时按优先级整段丢弃的行为仍有用例）；
 - skills、rules、memory、MCP、plugin、agents 链路仍可使用。

@@ -3011,12 +3011,12 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
 /// 而 `run_exec` **无条件**调用 `build_system_prompt`(`mod.rs:720`)。
 ///
 /// 因此子代理的 **system 段与主 agent 逐字节相同**：`## 身份与目标`（`identity::load`，
-/// 兜底 XML `<role>`）、`## 核心指令`（`core_directives`）、`## 工程事实`（`hard_facts`）
-/// 全部送达子代理；项目规则（`AGENTS.md` / `.coder/rules/*`）同样无条件注入。
+/// 兜底内置 md 身份段）、`## 核心指令`（`core_directives`）、`## 工具指令规则`（`tool_instructions`）、
+/// `## 工程事实`（`hard_facts`）全部送达子代理；项目规则（`AGENTS.md` / `.coder/rules/*`）同样无条件注入。
 /// `allow_subagents` **只**影响上下文段的「子代理协作」。
 ///
 /// 反例（曾经的误判）：只看 `subagent/mod.rs::agent_instruction_prefix`(`subagent/mod.rs:704`)
-/// 的注释「组装子代理的**系统指令**前缀」，便以为子代理不继承 `<role>` 与核心指令，
+/// 的注释「组装子代理的**系统指令**前缀」，便以为子代理不继承身份段与核心指令，
 /// 进而得出「子代理没有行为护栏、需要为它另写一份提示词」的错误结论。
 /// 该函数拼的其实是**任务正文（user 消息）**前缀（见 `subagent/mod.rs:880-884`）。
 #[tokio::test]

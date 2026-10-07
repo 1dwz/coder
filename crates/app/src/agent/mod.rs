@@ -9,8 +9,8 @@
 //! （allow_subagents=false）作为子代理执行入口，不暴露该工具——子代理不能再派生子代理。
 //!
 //! 集成的模块：
-//! - `system_prompt`：SystemPromptBuilder 结构化系统提示词（固定文案来自内置 system-instruction.xml）
-//! - `system_instruction`：内置系统指令 XML 的解析（source of truth）
+//! - `system_prompt`：SystemPromptBuilder 结构化系统提示词（固定文案来自内置 system-instruction.md）
+//! - `system_instruction`：内置系统指令 markdown 的分段解析（source of truth）
 //! - `llm`：chat_stream_with_retry 流式调用（mpsc 事件流）+ chat_with_retry 摘要调用
 //! - `context`：上下文压缩（needs_compaction / compact / trim_hard_report / SUMMARY_PROMPT）
 //! - 溢出自恢复：LLM 返回 Overflow 或流中断错误时，强制压缩后重试（仅一次）
@@ -2485,7 +2485,7 @@ fn subagents_dispatchable(allow_subagents: bool, policy: &crate::tool_policy::To
 ///
 /// 返回 `(system, context)`：
 /// - `system`：system 消息（身份 / 环境 / 行为规范分段），逐字节稳定。
-///   固定文案来自**内置 `system-instruction.xml`**（唯一来源，见 `system_instruction`）。
+///   固定文案来自**内置 `system-instruction.md`**（唯一来源，见 `system_instruction`）。
 ///   身份段可被 `.coder/system.md`（优先）或 `<数据目录>/system.md`（兜底）覆盖
 ///   （见 `identity::load`）；追加指令来自 `.coder/system_append.md`（兜底全局）。
 /// - `context`：**首轮 user 消息**（可用技能 / 项目规则 / 子代理协作），
@@ -2504,7 +2504,7 @@ pub async fn build_system_prompt(
 ) -> (String, String) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skills = crate::skills::list(&skills_dir); // 默认身份：项目级 `.coder/system.md` 优先，全局 `<数据目录>/system.md` 兜底；
-                                                   // 都缺失则 None（回退 XML <role>）。逐字节稳定，可安全进 system。
+                                                   // 都缺失则 None（回退内置 md 身份段）。逐字节稳定，可安全进 system。
     let identity = crate::identity::load(cwd);
     // 项目级工具白名单**本轮解析一次**，供下面两处共用：是否注入「子代理协作」段、
     // 以及「工具白名单」提示段。三者（含 `run_exec` 那两处）必须同值，否则会出现

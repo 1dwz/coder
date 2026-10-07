@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// 工具专属规则（原「### 工具调用纪律」的派发判据）已下沉到 `spawn_subagent` description。
+#[test]
+fn 描述含派发判据() {
+    let d = tool_def();
+    let desc = d.function["description"].as_str().unwrap_or("");
+    for needle in ["可并行的独立子任务", "不要派子代理", "严格先后依赖"] {
+        assert!(desc.contains(needle), "spawn_subagent 描述缺少: {needle}");
+    }
+}
+
 /// 造一个指向独立临时库的 `SharedState`（各子代理测试共用，避免逐处复制同一段装配）。
 ///
 /// 返回 `(state, 数据目录)`：调用方负责在用完后删除该目录。

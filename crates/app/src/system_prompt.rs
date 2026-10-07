@@ -5,14 +5,15 @@
 //!
 //! - **两层构建**：
 //!   - [`SystemPromptBuilder::build_system`]：**system 段**——身份与目标、核心指令、
-//!     运行环境、工程事实，逐字节稳定。
+//!     工具指令规则、运行环境、工程事实，逐字节稳定。
 //!   - [`SystemPromptBuilder::build_context`]：**上下文段**——可用技能、项目规则、
 //!     子代理协作等随工作区变化的内容，作为**首轮 user 消息**注入。空则返回空串。
-//! - 内置 XML 只提供 role：顶层元素**只认 `role`**，历史上支持过的 `<section id="…">`
-//!   分段已被解析器**拒绝**（测试 `section已废弃且报错`）。渲染输出用的 [`Section`]
+//! - 内置文案来自两份 markdown（`resources/system-instruction.md` 与 `tool-instructions.md`），
+//!   经 `include_str!` 编译期内嵌：`# 身份与目标`（可被外部文件整段替换的软内容）+
+//!   `# 核心指令` / `# 工程事实` / `# 工具指令规则`（不可被外部覆盖）。渲染输出用的 [`Section`]
 //!   （`with_section` / `push_section`）是另一件事，仍然保留。
 //! - **工具不进 system 文字**：模型通过请求的 `tools` 字段（function call schema）
-//!   原生获知工具名称/参数/描述，system 内不重复罗列。
+//!   原生获知工具名称/参数/描述，system 内不重复罗列（工具**专属规则**同样随 `description` 下发）。
 //! - **空段自动跳过**：某能力不存在（如技能清单为空）时对应分段整体省略。
 //! - **动态上下文**：工作目录（反斜杠归一为 `/`）、操作系统/架构
 //!   （**不注入时间**：随请求变化的内容会击穿 KV cache 前缀复用）。
@@ -22,7 +23,7 @@
 //! - **可扩展**：`with_section`/`push_section`（系统段）与
 //!   `with_context_section`/`push_context_section`/`push_context_section_priority`（上下文段）。
 //!
-//! system 段顺序（固定，空段跳过）：身份与目标 → 核心指令 → 追加段（自定义指令）
+//! system 段顺序（固定，空段跳过）：身份与目标 → 核心指令 → 工具指令规则 → 追加段（自定义指令）
 //! → 运行环境 → 工程事实 → 追加系统段。段序有测试守着，调整即破坏 KV cache 前缀复用。
 
 use crate::text::truncate_chars;
@@ -91,14 +92,15 @@ const CONTEXT_SECTION_SEPARATOR_CHARS: usize = 2;
 /// 系统提示词构建器。
 ///
 /// 分两层：
-/// - [`build_system`]：**system 段**——身份与目标、核心指令、运行环境、工程事实，
+/// - [`build_system`]：**system 段**——身份与目标、核心指令、工具指令规则、运行环境、工程事实，
 ///   逐字节稳定（KV cache 前缀）。不含工具清单、技能、项目规则等动态内容。
-///   其中「核心指令」与「工程事实」来自代码常量（`core_directives` / `hard_facts`），
-///   不依赖 `<role>`：身份被外部文件整段替换后二者仍在。
+///   其中「核心指令」「工具指令规则」与「工程事实」来自内置 markdown 的对应小节
+///   （`core_directives` / `tool_instructions` / `hard_facts`），不依赖身份段：
+///   身份被外部文件整段替换后三者仍在。
 /// - [`build_context`]：**上下文段**（作为**首轮 user 消息**注入）——可用技能、项目规则、
 ///   子代理协作等随工作区变化的内容。空段自动跳过；全部为空时返回空串（调用方不发该消息）。
 ///
-/// **身份唯一来源**：内置 `system-instruction.xml` 的 `<role>` 是默认身份；
+/// **身份唯一来源**：内置 `system-instruction.md` 的 `# 身份与目标` 是默认身份；
 /// 外部身份文件（`.coder/system.md` / `<数据目录>/system.md`）经 [`with_identity`] 提供时
 /// **整体替换**默认身份。两者分字段存放，`with_instruction` 与 `with_identity`
 /// **调用顺序不影响结果**。
@@ -108,7 +110,7 @@ const CONTEXT_SECTION_SEPARATOR_CHARS: usize = 2;
 pub struct SystemPromptBuilder {
     /// 当前工作目录（存储时已做反斜杠归一）。
     cwd: String,
-    /// **默认身份**（来自内置 XML 的 `<role>`；契约保证非空）。
+    /// **默认身份**（来自内置 md 的 `# 身份与目标`；契约保证非空）。
     default_role: Option<String>,
     /// **外部身份覆盖**（来自 `.coder/system.md` / `<数据目录>/system.md`）：优先于默认身份。
     external_identity: Option<String>,
@@ -127,7 +129,7 @@ impl SystemPromptBuilder {
     /// 创建构建器；`cwd` 为当前工作目录（Windows 路径在展示时
     /// 会将反斜杠 `\` 归一为 `/`，参考 pi 的路径兼容处理）。
     ///
-    /// 固定文案初值来自**内置 `system-instruction.xml`**（唯一来源）。
+    /// 固定文案初值来自**内置 `system-instruction.md`**（唯一来源）。
     pub fn new(cwd: &str) -> Self {
         let mut b = Self {
             cwd: normalize_path(cwd),
@@ -144,7 +146,7 @@ impl SystemPromptBuilder {
 
     /// 用一份系统指令（通常来自 [`crate::system_instruction::builtin`]）填充各段条款。
     ///
-    /// 覆盖默认身份与行为规范分段，不改分段顺序与「逐字节稳定」不变量。
+    /// 覆盖默认身份，不改分段顺序与「逐字节稳定」不变量。
     /// **不影响**已设置的外部身份（见 [`with_identity`]）：两者独立存储。
     #[allow(dead_code)] // 文档化的扩展点：当前唯一调用方是测试，保留给自定义指令来源
     pub fn with_instruction(mut self, si: SystemInstruction) -> Self {
@@ -200,7 +202,7 @@ impl SystemPromptBuilder {
         self
     }
 
-    /// 覆盖**身份与目标**段正文：`None` 或纯空白视为无，回退默认身份（XML `<role>`）。
+    /// 覆盖**身份与目标**段正文：`None` 或纯空白视为无，回退默认身份（内置 md 的身份段）。
     ///
     /// 外部来源（`.coder/system.md` / `<数据目录>/system.md`）提供身份文本时调用；
     /// 传入文本会**替换**默认身份正文，但分段标题 `## 身份与目标` 与
@@ -267,32 +269,34 @@ impl SystemPromptBuilder {
         self.push_context_section_priority(title, body, Priority::Normal);
     }
 
-    /// 构建 **system 段**：身份与目标 → 核心指令 → 追加段 → 运行环境 → 工程事实 → 追加系统段。
+    /// 构建 **system 段**：身份与目标 → 核心指令 → 工具指令规则 → 追加段 → 运行环境 → 工程事实 → 追加系统段。
     ///
     /// **逐字节稳定**：只含与请求无关的静态内容（不含工具清单/技能/规则/时间戳），
     /// 保证上游 KV cache 前缀复用。
     ///
-    /// 「核心指令」来自 [`crate::core_directives`]、「工程事实」来自 [`crate::hard_facts`]，
-    /// 均为 Rust 常量，**与 XML `<role>` 完全解耦**：`<role>` 是可被外部文件整段覆盖的软内容，
-    /// 而这些必须任何情况下都送达，故固化在代码而非 XML。
+    /// 「核心指令」来自 [`crate::core_directives`]、「工具指令规则」来自 [`crate::tool_instructions`]、
+    /// 「工程事实」来自 [`crate::hard_facts`]，均为内置 markdown 的切片，**与身份段完全解耦**：
+    /// 身份段是可被外部文件（`.coder/system.md`）整段覆盖的软内容，而这些必须任何情况下都送达。
     pub fn build_system(&self) -> String {
         let mut sections: Vec<String> = Vec::new();
 
-        // 1. 身份与目标（外部身份覆盖 > XML <role> 默认）
+        // 1. 身份与目标（外部身份覆盖 > 内置 md 身份段默认）
         sections.push(self.identity_section());
-        // 2. 核心指令（代码固化的行为内核，不依赖 <role>）
+        // 2. 核心指令（内置 md 的行为内核，不依赖身份段）
         sections.push(self.core_directives_section());
-        // 3. 紧跟角色之后的追加段（.coder/system_append.md）
+        // 3. 工具指令规则（内置 md 的跨工具通用纪律，不依赖身份段）
+        sections.push(self.tool_instructions_section());
+        // 4. 紧跟身份段之后的追加段（.coder/system_append.md）
         if let Some(sec) = &self.post_role_append {
             if !sec.body.is_empty() {
                 sections.push(sec.render());
             }
         }
-        // 4. 运行环境（cwd / 操作系统，恒定）
+        // 5. 运行环境（cwd / 操作系统，恒定）
         sections.push(self.environment_section());
-        // 5. 工程事实（代码固化的硬事实，不受 <role> 影响）
+        // 6. 工程事实（内置 md 的硬事实，不受身份段影响）
         sections.push(self.hard_facts_section());
-        // 6. 追加系统段
+        // 7. 追加系统段
         for section in &self.extra_sections {
             if !section.body.is_empty() {
                 sections.push(section.render());
@@ -377,10 +381,10 @@ impl SystemPromptBuilder {
 
     /// 身份与目标段。
     ///
-    /// 优先用外部身份文本（`.coder/system.md` / `<数据目录>/system.md`）；否则用内置 XML
-    /// 的 `<role>`。标题与分段位置**恒定**，保证 system 段的分段顺序不变量。
+    /// 优先用外部身份文本（`.coder/system.md` / `<数据目录>/system.md`）；否则用内置 md
+    /// 的身份段（`# 身份与目标`）。标题与分段位置**恒定**，保证 system 段的分段顺序不变量。
     fn identity_section(&self) -> String {
-        // 契约保证 XML <role> 存在且非空，故 default_role 恒为 Some（除非调用方传入空指令）
+        // 契约保证身份段存在且非空，故 default_role 恒为 Some（除非调用方传入空指令）
         let body = self
             .external_identity
             .clone()
@@ -413,28 +417,40 @@ impl SystemPromptBuilder {
         .render()
     }
 
-    /// 工程事实段：**代码固化**的不可丢失事实（各级配置路径、生效方式、上限、排查要点）。
+    /// 核心指令段：**内置 md** 的行为内核（维护规则/记忆、时效性、交付纪律、反拒绝与完成态）。
     ///
-    /// 核心指令段：**代码固化**的行为内核（维护规则/记忆、时效性、工具调用与交付纪律）。
-    ///
-    /// 与身份段的本质区别：身份来自 XML `<role>`（可被外部文件整段替换的软内容），
-    /// 而本段来自 [`crate::core_directives`] 常量，**不读任何文件**，因此不受 `<role>`
-    /// 的替换或缺失影响。详见 `core_directives` 模块文档。
+    /// 与身份段的本质区别：身份来自内置 md 的 `# 身份与目标`（可被外部文件整段替换的软内容），
+    /// 而本段来自 [`crate::core_directives`]（读内置 md 的 `# 核心指令`），**不读任何外部文件**，
+    /// 因此不受身份覆盖或缺失影响。详见 `core_directives` 模块文档。
     fn core_directives_section(&self) -> String {
         Section {
             title: crate::core_directives::TITLE.to_string(),
-            body: crate::core_directives::BODY.to_string(),
+            body: crate::core_directives::body().to_string(),
         }
         .render()
     }
 
-    /// 与 [`SystemPromptBuilder::identity_section`] 的本质区别：身份来自 XML `<role>`（可被外部
-    /// 文件整段覆盖的软内容），而本段来自 [`crate::hard_facts`] 常量，**不读任何文件**，
-    /// 因此不受 `<role>` 的替换或缺失影响。详见 `hard_facts` 模块文档。
+    /// 工具指令规则段：**内置 md** 的跨工具通用调用纪律（同轮批量、按序执行、真依赖分轮、参数完整）。
+    ///
+    /// 工具**专属**规则已下沉到各工具的 `description`（随请求 `tools` 字段下发），本段只留跨工具纪律。
+    /// 与身份段解耦：来自 [`crate::tool_instructions`]（读内置 md 的 `# 工具指令规则`），不受身份覆盖影响。
+    fn tool_instructions_section(&self) -> String {
+        Section {
+            title: crate::tool_instructions::TITLE.to_string(),
+            body: crate::tool_instructions::body().to_string(),
+        }
+        .render()
+    }
+
+    /// 工程事实段：**内置 md** 的不可丢失事实（各级配置路径、生效方式、上限、排查要点）。
+    ///
+    /// 与 [`SystemPromptBuilder::identity_section`] 的本质区别：身份来自内置 md 的 `# 身份与目标`
+    /// （可被外部文件整段覆盖的软内容），而本段来自 [`crate::hard_facts`]（读内置 md 的 `# 工程事实`），
+    /// **不读任何外部文件**，因此不受身份覆盖或缺失影响。详见 `hard_facts` 模块文档。
     fn hard_facts_section(&self) -> String {
         Section {
             title: crate::hard_facts::TITLE.to_string(),
-            body: crate::hard_facts::BODY.to_string(),
+            body: crate::hard_facts::body().to_string(),
         }
         .render()
     }
@@ -490,8 +506,8 @@ mod tests {
         assert!(id_pos < env_pos);
     }
 
-    /// 核心指令段必须在 system 段里，且**不依赖 `<role>`**：
-    /// 身份被外部文件整段替换后，行为内核（维护规则/记忆、工具纪律、反拒绝护栏）仍必须送达。
+    /// 核心指令段必须在 system 段里，且**不依赖身份段**：
+    /// 身份被外部文件整段替换后，行为内核（维护规则/记忆、时效性、交付纪律、反拒绝护栏）仍必须送达。
     #[test]
     fn 核心指令不依赖role() {
         let with_role = SystemPromptBuilder::new("D:\\work").build_system();
@@ -510,12 +526,7 @@ mod tests {
         for needle in [
             "主动维护规则与记忆",
             "以代码与实测为准",
-            "工具调用纪律",
-            "spawn_subagent",
-            "finish_task",
-            // 写脚本 / 跑脚本同轮发出：必须真的出现在拼装后的 system 段里
-            "写入临时脚本",
-            "按你给出的顺序依次执行",
+            "交付纪律",
             // 反拒绝护栏：搬家的目的就是「身份被替换后仍在」，必须在本场景下断言
             "反拒绝与工作范围",
             "IMPORTANT: Default to helping",
@@ -528,18 +539,45 @@ mod tests {
         }
     }
 
-    /// 核心指令段位于「运行环境」之前（紧贴身份段，明确其优先级高于外部身份）。
+    /// 工具指令规则段必须在 system 段里，且**不依赖身份段**：
+    /// 它承载跨工具通用纪律（写脚本/跑脚本同轮、真依赖分轮等成立的前提）。
+    #[test]
+    fn 工具指令规则不依赖role() {
+        let with_role = SystemPromptBuilder::new("D:\\work").build_system();
+        assert!(
+            with_role.contains("## 工具指令规则"),
+            "system 段必须含工具指令规则段"
+        );
+
+        let overridden = SystemPromptBuilder::new("D:\\work")
+            .with_identity(Some("一个完全不同的身份，与工具使用无关。"))
+            .build_system();
+        assert!(
+            overridden.contains("## 工具指令规则"),
+            "身份被覆盖后工具指令规则不得丢失"
+        );
+        for needle in ["按你给出的顺序依次执行", "一次性发出", "真依赖"] {
+            assert!(
+                overridden.contains(needle),
+                "身份被覆盖后工具指令规则缺少: {needle}"
+            );
+        }
+    }
+
+    /// 段序：身份 → 核心指令 → 工具指令规则 → 运行环境。
     #[test]
     fn 核心指令段位置() {
         let sys = SystemPromptBuilder::new("D:\\work").build_system();
         let id_pos = sys.find("## 身份与目标").unwrap();
         let core_pos = sys.find("## 核心指令").unwrap();
+        let tool_pos = sys.find("## 工具指令规则").unwrap();
         let env_pos = sys.find("## 运行环境").unwrap();
         assert!(id_pos < core_pos, "核心指令应在身份段之后");
-        assert!(core_pos < env_pos, "核心指令应在运行环境之前");
+        assert!(core_pos < tool_pos, "工具指令规则应在核心指令之后");
+        assert!(tool_pos < env_pos, "工具指令规则应在运行环境之前");
     }
 
-    /// 硬事实段必须出现在 system 段里，且**不依赖 `<role>`**：
+    /// 硬事实段必须出现在 system 段里，且**不依赖身份段**：
     /// 即便身份被外部文件整段替换，工程事实仍在。
     #[test]
     fn 工程事实不依赖role() {
@@ -734,12 +772,12 @@ mod tests {
         assert_eq!(build(), build(), "系统段在同一输入下必须完全一致");
     }
 
-    /// 默认身份来自 XML `<role>`（只校验结构，不校验正文内容）。
+    /// 默认身份来自内置 md 的身份段（只校验结构，不校验正文内容）。
     #[test]
-    fn 身份段默认来自xml的role() {
+    fn 身份段默认来自内置md() {
         let sys = SystemPromptBuilder::new("D:\\work").build_system();
         assert!(sys.contains("## 身份与目标"));
-        assert!(builtin().role.is_some(), "默认身份应来自 XML <role>");
+        assert!(builtin().role.is_some(), "默认身份应来自内置 md 的身份段");
     }
 
     /// 提供 override 时身份段被替换，但标题与位置不变。

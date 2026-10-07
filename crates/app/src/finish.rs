@@ -22,8 +22,9 @@ pub fn tool_def() -> common::ToolDef {
         name: TOOL_NAME.into(),
         description: "结束当前任务。只有调用本工具后会话才会正常收尾；\
                       只输出正文、不调用本工具时任务会继续。\
-                      简单问答、已经交付完整结果、或确实无法继续时才调用。\
-                      还有未完成的查证/编码/测试时禁止调用。"
+                      已交付完整结果、简单问答或确实无法继续时才调用；\
+                      还有未完成的查证/编码/测试/关联改动时禁止调用。\
+                      summary 写给用户看，正文已写完时可留空（不要把同一段话再说一遍）。"
             .into(),
         parameters: params_object(&[(
             "summary",
@@ -85,11 +86,23 @@ mod tests {
         assert!(!out.contains('\u{FFFD}'));
     }
 
+    /// 工具专属规则（原「### 结束任务」）已下沉到本工具 description。
     #[test]
     fn 工具定义含结束语义() {
         let d = tool_def();
         assert_eq!(d.name, "finish_task");
-        assert!(d.description.contains("结束当前任务"));
-        assert!(d.description.contains("禁止调用") || d.description.contains("才会正常收尾"));
+        for needle in [
+            "结束当前任务",
+            "才会正常收尾",
+            "任务会继续",
+            "禁止调用",
+            "写给用户看",
+            "可留空",
+        ] {
+            assert!(
+                d.description.contains(needle),
+                "finish_task 描述缺少: {needle}"
+            );
+        }
     }
 }

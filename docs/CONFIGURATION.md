@@ -209,45 +209,47 @@ system 段固定顺序：
 
 | 段 | 内容 | 来源 |
 | --- | --- | --- |
-| `## 身份与目标` | 你是谁、目标 | XML `<role>`（或被 `.coder/system.md` 覆盖） |
-| `## 核心指令` | 行为内核：必须做什么、禁止什么 | `crates/app/src/core_directives.rs`（**代码固化，不可被外部文件覆盖**） |
+| `## 身份与目标` | 你是谁、目标 | `resources/system-instruction.md` 的 `# 身份与目标`（或被 `.coder/system.md` 覆盖） |
+| `## 核心指令` | 行为内核：必须做什么、禁止什么 | `resources/system-instruction.md` 的 `# 核心指令`（**内置，不可被外部文件覆盖**） |
+| `## 工具指令规则` | 跨工具通用调用纪律（同轮批量 / 按序执行 / 真依赖分轮） | `resources/tool-instructions.md`（**内置，不可被外部文件覆盖**；工具专属规则见各工具 `description`） |
 | `## 自定义指令` | 项目/全局追加指令（可选） | `.coder/system_append.md` |
 | `## 运行环境` | 工作目录 / 操作系统 | 内置（动态但每会话稳定） |
-| `## 工程事实` | 路径、上限、生效方式 | `crates/app/src/hard_facts.rs`（**代码固化，不可被外部文件覆盖**） |
+| `## 工程事实` | 路径、上限、生效方式 | `resources/system-instruction.md` 的 `# 工程事实`（**内置，不可被外部文件覆盖**） |
 | 额外 system 段 | 显式调用方追加内容 | `with_section` |
 
 段序由 `system_prompt.rs::build_system` 的编号注释固化，并有测试守着，调整即破坏 KV cache 前缀复用。
-三层职责互斥：身份/人格/方法论在 `<role>`（可替换），行为指令在 `core_directives.rs`，客观事实在 `hard_facts.rs`；
-同一句话只能属于一层，不得重复书写。
+三层职责互斥：身份/人格/方法论在身份段（可替换），行为指令在 `# 核心指令`（工具**专属**规则下沉到各工具
+`description`），客观事实在 `# 工程事实`；同一句话只能属于一层，不得重复书写。
 
 可编程覆盖（供以 coder 作内嵌助手的场景）：`with_identity`（身份正文）、
 `with_section`（追加系统段）、`with_context_section`（追加上下文段）、
 `push_context_section_priority`（指定优先级的上下文段）。覆盖只改动对应段，不破坏分段顺序与逐字节稳定性。
 
-#### 1.4.1 内置系统指令（system-instruction.xml）
+#### 1.4.1 内置系统指令（resources/*.md）
 
-system 段的固定文案统一收敛到**一个内置 XML**，编译期 `include_str!` 进 exe，是系统指令的**唯一来源**：
+system 段的固定文案收敛到**两份内置 markdown**，编译期 `include_str!` 进 exe，是系统指令的**唯一来源**：
 
-- 文件：`crates/app/resources/system-instruction.xml`（改文案无需动 Rust 代码，但**必须重新构建才生效**——见下条）。
-- 结构：只保留 `<role>`，以 `#` 分节承载身份、人格、工作风格与方法论；无长度上限。行为指令（维护规则/记忆、
-  工具调用纪律、交付纪律、反拒绝与工作范围、完成态与交付物优先）不在 XML 内，见
-  `crates/app/src/core_directives.rs`（「核心指令」段）；客观事实见
-  `crates/app/src/hard_facts.rs`（「工程事实」段）。后两层由代码固化，**不被 `.coder/system.md` 覆盖**。
-- **生效方式（反直觉，最容易踩）**：XML 经 `include_str!`（`system_instruction.rs::BUILTIN_XML`）**编译期内嵌**
-  进 exe，**改文件本身不生效**，必须 `pwsh ./build.ps1 -SkipFrontend` 重建并等看门狗重启。
+- 文件：`crates/app/resources/system-instruction.md`（身份 / 核心指令 / 工程事实，按行首 `# ` 分节）与
+  `crates/app/resources/tool-instructions.md`（工具指令规则）。改文案无需动 Rust 代码，但**必须重新构建才生效**——见下条。
+- 结构：`system-instruction.md` 必须含 `# 身份与目标` / `# 核心指令` / `# 工程事实` 三节且均非空；
+  `tool-instructions.md` 只含 `# 工具指令规则` 一节。解析器拒绝未知一级标题、重复标题与空节。
+- **工具专属规则下沉到工具 `description`**：`update_plan` / `finish_task` / `spawn_subagent` / `run_command` 等
+  工具的专属纪律写在各自 `ToolDef.description`（随请求的 `tools` 字段原生下发）；`# 工具指令规则` 只保留
+  **跨工具通用纪律**（同轮批量调用、按序执行、真依赖分轮、参数完整）。
+- **生效方式（反直觉，最容易踩）**：两份 md 经 `include_str!`（`system_instruction.rs::BUILTIN_MD` / `TOOL_MD`）
+  **编译期内嵌**进 exe，**改文件本身不生效**，必须 `pwsh ./build.ps1 -SkipFrontend` 重建并等看门狗重启。
   判据：`[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes('dist/coder/coder.exe')).Contains('<本次写入的字面量>')`
   必须为 `True`。
-- role 正文**不做内容校验**（仅要求非空），编写红线只约束行为规范条款。
-- role 内不得书写形如 `<system-reminder>` 的字面标签——解析器会当作子元素并报「嵌套过深」。
-- 解析：`crates/app/src/system_instruction.rs` 提供手写 XML 解析器；顶层元素只认 `<role>`，历史上支持过的
-  `<section id="…">` 分段**已移除且被解析器拒绝**（报「未知顶层元素」，测试 `section已废弃且报错` 守着）。
-  注意区分：渲染输出用的 `Section` 结构（`with_section` / `push_section`）是另一回事，仍然保留。
-- **无运行时外部覆盖**：不再读取项目级/全局 `system-instruction.xml`。
+- 身份段正文**不做内容校验**（仅要求非空）；核心指令 / 工程事实 / 工具规则的正文由契约校验存在性与非空。
+- 分节正文内不得出现行首 `# `（`### ` 子标题不受影响），否则会被当作未知一级标题拒绝。
+- 解析：`crates/app/src/system_instruction.rs` 提供手写分段器；三个读取器
+  `core_directives.rs` / `tool_instructions.rs` / `hard_facts.rs` 只提供 `body()`（内容单一来源是 md）。
+- **无运行时外部覆盖**：不再读取项目级/全局同名文件。
 
 **身份与追加段**（保留/新增的少量外部入口）：
 
 - `.coder/system.md`：默认身份文件（项目级优先 → 全局 `<数据目录>/system.md` 兜底），
-  整段正文覆盖 XML `<role>`，注入 system「## 身份与目标」段。
+  整段正文覆盖内置 md 的 `# 身份与目标`，注入 system「## 身份与目标」段。
 - `.coder/system_append.md`：系统指令追加段（项目级优先 → 全局 `<数据目录>/system_append.md` 兜底），
   整段正文作为「## 自定义指令」段**紧跟角色段（身份与目标）之后**注入。见 `identity.rs::load_append`。
 
@@ -1365,7 +1367,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 ```text
 <工作区>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局，自动监测热重载）
-<工作区>/.coder/system.md         项目级身份（覆盖 <role>）
+<工作区>/.coder/system.md         项目级身份（覆盖内置身份段）
 <工作区>/.coder/system_append.md  项目级系统指令追加段
 <工作区>/.coder/rules/            项目级规则
 <工作区>/.coder/agents/           项目级子代理类型
@@ -1376,7 +1378,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 > 默认身份由 `<工作区>/.coder/system.md`（优先）或 `<数据目录>/system.md`（兜底）定义，都无则内置身份。
 > 系统指令追加段由 `<工作区>/.coder/system_append.md`（优先）或 `<数据目录>/system_append.md`（兜底）定义。
-> 系统指令固定文案内置于 `crates/app/resources/system-instruction.xml`（无运行时外部覆盖，见 §1.4.1）。
+> 系统指令固定文案内置于 `crates/app/resources/system-instruction.md` 与 `tool-instructions.md`（无运行时外部覆盖，见 §1.4.1）。
 > 技能（Skills）无工作区级目录，仅全局 + 可经 `skills_dir` 覆盖。
 
 示例：

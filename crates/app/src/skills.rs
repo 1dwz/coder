@@ -3,7 +3,7 @@
 //! 技能清单注入 system prompt；LLM 通过内置 `use_skill` 工具按需加载正文。
 //!
 //! 技能**只来自磁盘**：不内置任何技能。coder 自身的用法说明改由 system 段的固定章节承载
-//! （见 `resources/system-instruction.xml`），不占用技能机制——技能是「用户可增删的工作流程」，
+//! （见 `resources/system-instruction.md`），不占用技能机制——技能是「用户可增删的工作流程」，
 //! 而程序自身用法属于程序，两者职责不同，混在一起会让技能清单变成不该由用户管理的东西。
 
 use std::path::PathBuf;

@@ -30,7 +30,7 @@
 | `DESIGN-frontend-foreground.md` | 页面可见性判定、事件流自愈、后台完成提醒 | 主体仍有效 | 可变契约（端点键名、用例数）见 `.coder/memory/前端前台后台同步.md` |
 | `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置 + 设置页重构的决策过程 | **需求与决策有效**；文内的界面快照与逐项行号已过期 | 思考等级与用途解析链见 `CONFIGURATION.md` §1.1.1 / §1.1.2 与 `.coder/memory/模型配置与用途绑定.md` |
 | `DESIGN-dynamic-mcp-plugin-lifecycle.md` | 工具 schema 缓存与 MCP/插件运行期启停 | 缓存与生命周期语义有效；「整轮冻结」那条**已被推翻**，文内已就地标注现行做法 | 热重载与生效方式见 `.coder/rules/系统指令构建.md`、`mcp配置字段.md` |
-| `DESIGN-system-instruction.md` | system 提示词的三分层（可替换身份 / 行为内核 / 客观事实）与段序 | 有效 | 完整段序、新增指令流程与测试护栏见 `.coder/rules/系统指令构建.md` |
+| `DESIGN-system-instruction.md` | 内置系统指令（两份 md）：三分层（可替换身份 / 行为内核 / 客观事实）与段序，工具专属规则下沉到工具 description | 有效 | 完整段序、新增指令流程与测试护栏见 `.coder/rules/系统指令构建.md` |
 | `DESIGN-tool-registry-and-presets.md` | 工具注册表 / 执行流水线 / 声明式 preset（含 `minimal` 极简模式）的目标契约与迁移步骤 | **施工图（进行中）**：描述目标而非现状；现状以 `.coder/memory/工具开关子系统.md` / `运行模式与只读门禁.md` 为准 | 落地后的可变值（端点、roster、常量）见 `.coder/memory/` 与本文件 §3 |
 
 `research/pi-reference.md` 是**外部项目调研存档**（第三方实现的参考笔记），不是本仓现状说明：

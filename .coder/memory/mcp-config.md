@@ -1,6 +1,6 @@
 # MCP 内部机制与已装载 server
 
-路径、优先级、生效方式与字段闭集见 system 段的「工程事实」章节（源：`crates/app/src/hard_facts.rs`）和 `.coder/rules/mcp配置字段.md`；
+路径、优先级、生效方式与字段闭集见 system 段的「工程事实」章节（源：`resources/system-instruction.md` 的 `# 工程事实`）和 `.coder/rules/mcp配置字段.md`；
 此处只记**内部实现细节**与**本机实际装载了哪些 server**。
 
 ## 合并与热重载实现
@@ -78,7 +78,7 @@
   或 `uv tool list` 看安装清单。不要凭猜写旧 venv 路径。
 - 修复后已实测：`connected`，注册 **66 个工具**（`decompile` / `disasm` / `patch` /
   `idb_open` / `survey_binary` 等）。曾为 65，随 server 版本增减——**以 `GET /api/mcp/servers` 为准**，不要据本文写死。
-- 该 server 的存在是 `core_directives.rs`「完成态与交付物优先」小节里
+- 该 server 的存在是 `resources/system-instruction.md`「完成态与交付物优先」小节里
   「桌面装有 IDA Professional 9.3、MCP 已配置 ida-pro-mcp」这条**事实框定**的依据，
   路径错了会让那条框定与实情不符，修好后勿再改回。
 
@@ -103,5 +103,5 @@
 - **`mcp.json` 的配置内容（command / args / env / headers / url、API key）绝不进提示词**：
   实测对线上 `data.db` 的 `kind='context'` 消息做子串比对，配置值零命中。
   工具名也不进文字段，只经请求的 `tools` 字段下发。
-- system 段里与 MCP 有关的只有 `hard_facts.rs` 的**静态**条目（路径、顶层键 `mcpServers`、热重载语义、
+- system 段里与 MCP 有关的只有 `# 工程事实`（`system-instruction.md`）的**静态**条目（路径、顶层键 `mcpServers`、热重载语义、
   命名空间前缀、`GET /api/mcp/servers` 端点）——逐字节稳定，不含任何动态状态。
