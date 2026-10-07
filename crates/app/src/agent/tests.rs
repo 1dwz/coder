@@ -828,9 +828,13 @@ fn 重建_夹层历史归位且不丢真实结果() {
         .unwrap();
 
     let history = state.db.load_history(&sid).unwrap();
-    let (messages, ids) =
+    let (messages, ids, injected) =
         rebuild_messages_from_history(&state, &sid, "run-x", &history, "系统提示".into(), "");
     assert_eq!(messages.len(), ids.len(), "messages 与 msg_ids 必须等长");
+    // 第三个返回值是「本次新注入的上下文段行 id」。这里 context_text 为空 → 不该注入，
+    // 也就不该发 ContextInjected 事件：写成 `let _` 会让「空上下文仍落一行」这种
+    // 回归（历史里莫名多出一条工作区上下文卡）无人拦截。
+    assert_eq!(injected, None, "空 context_text 不得注入上下文段");
 
     let roles: Vec<&str> = messages.iter().map(|m| m.role.as_str()).collect();
     assert_eq!(
@@ -3757,6 +3761,492 @@ async fn 断流且无输出时重发本轮() {
         stub.requests().len() >= 2,
         "空断流必须重发本轮流（旧行为：补 Done → 空轮 → 空转）"
     );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ─── 手动压缩上下文（manual_compaction）───────────────────────────────────
+
+// ─── 手动压缩上下文（manual_compaction）───────────────────────────────────
+//
+// 为什么必须有：这条路径**直接改写会话历史**（把早期行标记 superseded、插入摘要行），
+// 而且是用户主动按下的动作。它此前一条测试都没有，而它的三条边界——有任务在跑时必须
+// 拒绝、压不动时不许假装成功、摘要失败时不许改库——任何一条被改坏，代价都是**用户丢历史**。
+//
+// 用真实 stub LLM 走完整链路（`compact_with_llm` → `commit_compaction` → DB），
+// 而不是只单测 `rebuild_visible`：只测纯函数的话，「位置区间翻译成 DB 行 id 时翻错了」
+// 这一类（把 system 行算进 shadowed、或把区间当成 id 列表）根本测不到。
+//
+// 数字是算过的：`context::est_tokens` = (字符数 + 4) / 2，`keep_recent_tokens` 默认
+// 20000 且从尾部回退累积。一轮 = user + assistant 各一条（都独立成组）。
+// 12 轮 × 每条 4000 字 ⇒ 每条 ~2002 tokens ⇒ body ~48k tokens，
+// 从尾部最多保留 ~9 条（9×2002=18018，第 10 条会到 20020 > 20000 而停），
+// 于是**必然**有 ~15 条前缀可丢 —— 压得动。反之 1 轮 40 字全被保留 ⇒ 压不动。
+
+/// 手动压缩用的模型配置：指向 stub，但 `context_window` 由调用方指定。
+///
+/// 为什么不复用现成的 `point_at_stub`：它把窗口写死为 0（= 永不自动触发），而这里要
+/// 验证 `preview` 的 `auto_threshold_reached` 真/假两种取值，必须能把窗口调大调小。
+/// 两处共用一份就会有一处测不到。
+fn point_at_stub_window(state: &SharedState, stub: &StubLlm, window: u64) {
+    crate::settings::save_models(
+        &state.db,
+        &[crate::settings::ModelCfg {
+            name: "stub".into(),
+            base_url: format!("http://{}/v1", stub.addr),
+            api_key: "root".into(),
+            model: "stub-model".into(),
+            context_window: window,
+            max_tokens: 0,
+            vision: false,
+            ..crate::settings::ModelCfg::default()
+        }],
+        "stub",
+    )
+    .unwrap();
+}
+
+/// 造一个会话并塞进 `rounds` 轮对话，每条正文 `chars` 字符。返回会话 id 与消息行 id。
+fn session_with_long_history(
+    state: &SharedState,
+    cwd: &str,
+    rounds: usize,
+    chars: usize,
+) -> (String, Vec<i64>) {
+    let session = state.db.create_session(cwd).unwrap();
+    state.db.rename_session(&session.id, "手动压缩").unwrap();
+    let pad: String = "内".repeat(chars);
+    let pad2: String = "答".repeat(chars);
+    let mut ids = Vec::new();
+    for i in 0..rounds {
+        let body = format!("第{i}轮用户提问：{pad}");
+        ids.push(
+            state
+                .db
+                .insert_message(&session.id, crate::db::NewMessage::user(&body))
+                .unwrap()
+                .id,
+        );
+        let reply = format!("第{i}轮助手回答：{pad2}");
+        ids.push(
+            state
+                .db
+                .insert_message(
+                    &session.id,
+                    crate::db::NewMessage {
+                        role: "assistant",
+                        content: Some(&reply),
+                        ..crate::db::NewMessage::default()
+                    },
+                )
+                .unwrap()
+                .id,
+        );
+    }
+    (session.id, ids)
+}
+
+/// 压得动的标准装配：12 轮 × 4000 字，摘要脚本给一条极小的应答。
+async fn compactable_session(
+    tag: &str,
+) -> (SharedState, std::path::PathBuf, StubLlm, String, Vec<i64>) {
+    let (state, dir) = test_state(tag);
+    let cwd = dir.to_string_lossy().into_owned();
+    let stub = stub_llm(vec![sse_text("已折叠早期对话：目标是修前端。")]).await;
+    point_at_stub_window(&state, &stub, 100_000);
+    let (sid, ids) = session_with_long_history(&state, &cwd, 12, 4000);
+    (state, dir, stub, sid, ids)
+}
+
+#[tokio::test]
+async fn 手动压缩真的落库_可见历史变短而原文仍在库里() {
+    let (state, dir, stub, sid, ids) = compactable_session("mc-real").await;
+
+    let out = crate::agent::manual_compact(&state, &sid).await.unwrap();
+    assert!(out.compacted, "压得动时必须真的压缩: {out:?}");
+    assert!(out.dropped_count > 0);
+    assert!(
+        out.tokens_after < out.tokens_before,
+        "压缩后必须更小: {:?}",
+        (out.tokens_before, out.tokens_after)
+    );
+    assert_eq!(out.reason, None, "压成了就不该带原因");
+    let summary_id = out.summary_id.expect("必须返回新摘要行 id");
+
+    // ① 库里确实多了一条 role="summary"，且信封形状与自动路径一致
+    let all = state.db.list_messages(&sid).unwrap();
+    let summary = all
+        .iter()
+        .find(|m| m.id == summary_id)
+        .expect("摘要行必须落库");
+    assert_eq!(summary.role, "summary");
+    let env: serde_json::Value = serde_json::from_str(summary.content.as_deref().unwrap()).unwrap();
+    assert_eq!(env["summary"], "已折叠早期对话：目标是修前端。");
+    assert!(env["checkpoint"]
+        .as_str()
+        .unwrap()
+        .contains("已折叠早期对话"));
+    assert_eq!(
+        env["dropped_count"].as_u64().unwrap(),
+        out.dropped_count as u64
+    );
+
+    // ② **替换语义**：被取代的行不删，只打标记；可见集合因此变短
+    let visible = state.db.load_history(&sid).unwrap();
+    assert!(
+        visible.len() < all.len(),
+        "可见历史必须变短（可见 {} / 全量 {}）",
+        visible.len(),
+        all.len()
+    );
+    let superseded: Vec<i64> = all
+        .iter()
+        .filter(|m| m.superseded_by == Some(summary_id))
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(
+        superseded.len(),
+        out.dropped_count,
+        "被标记的行数必须等于 dropped_count"
+    );
+    // 关键防呆：被打标记的**必须全是原来的消息行**——把 system / 摘要行自己算进去，
+    // 或区间平移一格，都是只有落库后才看得见、且后果是「历史凭空消失」的错。
+    for id in &superseded {
+        assert!(
+            ids.contains(id),
+            "被取代的必须是原有消息行，got {id}（区间翻译错位了）"
+        );
+        assert!(all.iter().any(|m| m.id == *id), "被取代的行不得物理删除");
+    }
+    // **必须是 body 的最早 N 条**（`keep_recent_groups` 永远从尾部保留、丢的是前缀）。
+    // 只断言「条数相等 + 都是原来的行」挡不住整体平移一格：那样条数不变、
+    // 每一行也都真实存在，但被折叠的是「最近一段的开头」而留下「最老的一条」——
+    // 用户看到的上下文顺序直接错乱，而上面的两条断言全部照过（反向对照实测踩过）。
+    assert_eq!(
+        superseded,
+        ids[..out.dropped_count],
+        "被取代的必须是会话最早的 dropped_count 行"
+    );
+
+    // ③ 摘要行的表层位置落在被取代区间**之前**（否则 UI 把检查点甩到整段对话末尾）
+    let seq = |id: i64| {
+        all.iter()
+            .find(|m| m.id == id)
+            .and_then(|m| m.surface_seq)
+            .unwrap_or(id as f64)
+    };
+    assert!(
+        seq(summary_id) < seq(superseded[0]),
+        "检查点必须排在它取代的那段历史之前: {} !< {}",
+        seq(summary_id),
+        seq(superseded[0])
+    );
+
+    // ④ 审计表写了一条
+    let recs = state.db.list_compactions(&sid).unwrap();
+    assert_eq!(recs.len(), 1, "一次压缩应有一条审计记录");
+    assert_eq!(recs[0].summary_message_id, Some(summary_id));
+    assert_eq!(recs[0].dropped_count, out.dropped_count as i64);
+
+    // ⑤ 只发了一次 LLM 调用（摘要）——没有顺手跑一轮 agent、没有改任何文件
+    assert_eq!(stub.requests().len(), 1, "手动压缩不得触发对话轮");
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 有任务在跑时拒绝压缩且一条都不改库() {
+    let (state, dir, stub, sid, _) = compactable_session("mc-active").await;
+    // 只在库里造 pending run：判据是 DB 而非内存注册表（LAN 上别的设备提交也算）
+    state
+        .db
+        .create_run(&sid, "正在跑的任务", None, None)
+        .unwrap();
+
+    let before = state.db.list_messages(&sid).unwrap();
+    let err = crate::agent::manual_compact(&state, &sid)
+        .await
+        .expect_err("有活跃任务时必须拒绝");
+    assert!(
+        err.to_string().contains("任务正在执行"),
+        "拒绝理由要能直接给用户看: {err}"
+    );
+
+    // 三件都没发生：没请求摘要、没插摘要行、没打取代标记
+    assert!(
+        stub.requests().is_empty(),
+        "拒绝必须发生在调用摘要之前（否则白烧一次 token 还多等一次往返）"
+    );
+    let after = state.db.list_messages(&sid).unwrap();
+    assert_eq!(after.len(), before.len(), "库里一条都不许多");
+    assert_eq!(state.db.list_compactions(&sid).unwrap().len(), 0);
+    assert!(
+        !after.iter().any(|m| m.role == "summary"),
+        "拒绝后不得留下摘要行"
+    );
+    assert!(
+        !after.iter().any(|m| m.superseded_by.is_some()),
+        "拒绝后不得有任何行被标记取代——那会让历史在下次重建时凭空消失"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 摘要不缩小时报错且历史完好() {
+    let (state, dir) = test_state("mc-llm-fail");
+    let cwd = dir.to_string_lossy().into_owned();
+    // 被替换区域约 15 × 2002 ≈ 30k tokens；摘要故意给到 ~40k（模型跑偏/膨胀输出）。
+    // `compact` 的缩小校验必须拒收——否则上下文越压越大，而用户以为压好了。
+    let fat = format!("摘要跑偏：{}", "肥".repeat(82_000));
+    let stub = stub_llm(vec![sse_text(&fat)]).await;
+    point_at_stub_window(&state, &stub, 100_000);
+    let (sid, _) = session_with_long_history(&state, &cwd, 12, 4000);
+
+    let before = state.db.list_messages(&sid).unwrap();
+    let err = crate::agent::manual_compact(&state, &sid)
+        .await
+        .expect_err("摘要不缩小时必须报错而不是硬塞");
+    assert!(
+        err.to_string().contains("摘要"),
+        "原因要指向摘要环节: {err}"
+    );
+
+    let after = state.db.list_messages(&sid).unwrap();
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "摘要失败不得改库（一条都不许多）"
+    );
+    assert!(
+        !after.iter().any(|m| m.superseded_by.is_some()),
+        "半途而废的压缩（历史已标记、摘要没写进去）等于直接丢历史"
+    );
+    assert_eq!(state.db.list_compactions(&sid).unwrap().len(), 0);
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 压不动时如实返回未压缩且不烧摘要调用() {
+    let (state, dir) = test_state("mc-skip");
+    let cwd = dir.to_string_lossy().into_owned();
+    let stub = stub_llm(vec![sse_text("不该被用到")]).await;
+    point_at_stub_window(&state, &stub, 100_000);
+    // 单轮小内容：最近一组无条件保留 ⇒ 没有可丢的前缀
+    let (sid, _) = session_with_long_history(&state, &cwd, 1, 40);
+
+    let out = crate::agent::manual_compact(&state, &sid).await.unwrap();
+    assert!(!out.compacted, "压不动时必须是 false，不许静默成功");
+    assert!(
+        out.reason.is_some(),
+        "必须给出人话原因，否则用户会反复按一个看起来毫无反应的按钮"
+    );
+    assert_eq!(out.dropped_count, 0);
+    assert_eq!(out.summary_id, None);
+    assert_eq!(
+        out.tokens_before, out.tokens_after,
+        "没压成就不能报出一个更小的数字"
+    );
+    // 关键：`dropped_groups` 为空时 `compact` 根本不调 summarize ⇒ 一次请求都没发
+    assert!(
+        stub.requests().is_empty(),
+        "压不动时不该白烧一次摘要调用（它同步阻塞用户点击）"
+    );
+    assert_eq!(state.db.list_compactions(&sid).unwrap().len(), 0);
+    assert_eq!(state.db.list_messages(&sid).unwrap().len(), 2);
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 空会话压缩返回未压缩且不向库里注入任何东西() {
+    let (state, dir) = test_state("mc-empty");
+    let cwd = dir.to_string_lossy().into_owned();
+    let stub = stub_llm(vec![sse_text("不该被用到")]).await;
+    point_at_stub_window(&state, &stub, 100_000);
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    state.db.rename_session(&sid, "空会话").unwrap();
+
+    let out = crate::agent::manual_compact(&state, &sid).await.unwrap();
+    assert!(!out.compacted);
+    assert!(
+        out.reason.unwrap().contains("还没有"),
+        "要说清是「没内容」而不是笼统的「压不动」"
+    );
+    // 最容易犯的错：这条路径顺手注入工作区上下文段（`rebuild_visible` 刻意不做）——
+    // 一旦注入，用户只是点了下「压缩」，库里就凭空多出一条他没写过的消息。
+    assert!(
+        state.db.list_messages(&sid).unwrap().is_empty(),
+        "手动压缩不得向库里写入任何消息（包括上下文段）"
+    );
+    assert!(stub.requests().is_empty());
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 会话不存在时报错而不是panic或静默成功() {
+    let (state, dir) = test_state("mc-nosuch");
+    let err = crate::agent::manual_compact(&state, "no-such-session")
+        .await
+        .expect_err("不存在的会话必须报错");
+    assert!(err.to_string().contains("会话不存在"));
+    let err = crate::agent::manual_compact_preview(&state, "no-such-session")
+        .await
+        .expect_err("预览同样要报错");
+    assert!(err.to_string().contains("会话不存在"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 预览只估算不写入且如实报告窗口与活跃状态() {
+    let (state, dir) = test_state("mc-preview");
+    let cwd = dir.to_string_lossy().into_owned();
+    let stub = stub_llm(vec![sse_text("不该被用到的摘要")]).await;
+    // 窗口故意小于当前估算 ⇒ auto_threshold_reached=true
+    point_at_stub_window(&state, &stub, 3_000);
+    // ⚠ 这里必须用**真的压得动**的体量（12 轮 × 4000 字，见上面的算式），不能用小样本。
+    // 小样本下 `compact_session` 自己也压不动（返回 compacted=false、不写库），于是
+    // 「预览不得写入」这条断言会**因为前提不成立而恒真**：哪天 preview 里多手调了一次
+    // 压缩，这条用例照样绿（反向对照实测到这一点）。只有数据本身压得动，
+    // 「库里条数没变」才是真的在守东西。
+    let (sid, _) = session_with_long_history(&state, &cwd, 12, 4000);
+
+    let before = state.db.list_messages(&sid).unwrap().len();
+    let v = crate::agent::manual_compact_preview(&state, &sid)
+        .await
+        .unwrap();
+    assert!(v["est_tokens"].as_u64().unwrap() > 0, "估算必须有值: {v}");
+    assert_eq!(v["context_window"].as_u64().unwrap(), 3_000);
+    assert_eq!(
+        v["auto_threshold_reached"].as_bool(),
+        Some(true),
+        "超过触发预算就该报「已到自动阈值」: {v}"
+    );
+    assert_eq!(v["message_count"].as_u64().unwrap(), 12 * 2);
+    assert_eq!(v["active_run"].as_bool(), Some(false));
+
+    // 预览是只读的：一条都不许多、一次请求都不该发
+    assert_eq!(state.db.list_messages(&sid).unwrap().len(), before);
+    assert!(stub.requests().is_empty(), "预览不该调用模型");
+    assert_eq!(state.db.list_compactions(&sid).unwrap().len(), 0);
+
+    // 有活跃任务时 active_run 必须翻成 true（前端据此禁用按钮，与压缩入口同一判据）
+    state.db.create_run(&sid, "在跑", None, None).unwrap();
+    let v = crate::agent::manual_compact_preview(&state, &sid)
+        .await
+        .unwrap();
+    assert_eq!(v["active_run"].as_bool(), Some(true));
+
+    // 未配置窗口（0）：必须报 0 而不猜一个，且永不得报「已到阈值」
+    point_at_stub_window(&state, &stub, 0);
+    let v = crate::agent::manual_compact_preview(&state, &sid)
+        .await
+        .unwrap();
+    assert_eq!(v["context_window"].as_u64().unwrap(), 0);
+    assert_eq!(
+        v["auto_threshold_reached"].as_bool(),
+        Some(false),
+        "窗口未知时不得判「已到阈值」——那会误导用户以为不用手动压"
+    );
+
+    // **完全没有配置模型**（一个模型都没有）：预览仍必须能用，且窗口报 0。
+    // 这条是上面那条测不到的分支：`active_model_for_session(...).map(|m| m.context_window)
+    // .unwrap_or(0)` 里，`unwrap_or` 只在**解析不到模型**时才走到；有模型但窗口为 0 时
+    // 拿到的是 `Some(0)`，永远碰不到兜底值。所以只测「窗口=0」挡不住兜底值被改成
+    // 一个凭空猜的数（反向对照 ⑧ 实测到：改成 `unwrap_or(999_999)` 后原断言全部照过）。
+    // 预览还必须是**只读且不依赖模型**的：它用来决定按钮该不该亮，
+    // 用户很可能就是在他还没配好模型时打开会话——此时 preview 报 500 会让整块输入区失去提示。
+    crate::settings::save_models(&state.db, &[], "").unwrap();
+    let v = crate::agent::manual_compact_preview(&state, &sid)
+        .await
+        .expect("没有模型时预览也要能用（它只估算，不需要调用模型）");
+    assert_eq!(
+        v["context_window"].as_u64().unwrap(),
+        0,
+        "无模型时不得凭空造一个窗口数字: {v}"
+    );
+    assert_eq!(v["auto_threshold_reached"].as_bool(), Some(false));
+    assert!(
+        v["est_tokens"].as_u64().unwrap() > 0,
+        "估算与模型无关，仍要有值: {v}"
+    );
+    assert_eq!(
+        state.db.list_messages(&sid).unwrap().len(),
+        24,
+        "预览依旧不写入"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 未配置模型时报错并说清是模型的问题() {
+    let (state, dir) = test_state("mc-nomodel");
+    let cwd = dir.to_string_lossy().into_owned();
+    let (sid, _) = session_with_long_history(&state, &cwd, 12, 4000);
+    crate::settings::save_models(&state.db, &[], "").unwrap();
+
+    let err = crate::agent::manual_compact(&state, &sid)
+        .await
+        .expect_err("没有模型就不能生成摘要");
+    assert!(
+        err.to_string().contains("模型"),
+        "要指向「未配置模型」，否则用户只看到一个陌生词: {err}"
+    );
+    assert_eq!(state.db.list_compactions(&sid).unwrap().len(), 0);
+    assert!(!state
+        .db
+        .list_messages(&sid)
+        .unwrap()
+        .iter()
+        .any(|m| m.superseded_by.is_some()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn 手动压缩的检查点与自动路径同构_重建后不重复不丢失() {
+    // 这条守的是「同一份压缩形状」：手动压完的历史，下一轮由 `load_history` 重建必须
+    // 得到 [摘要, 未被取代的尾部]——既不重复（原文又回来了，等于白压）也不丢（尾部被吃掉）。
+    let (state, dir, stub, sid, ids) = compactable_session("mc-shape").await;
+
+    let out = crate::agent::manual_compact(&state, &sid).await.unwrap();
+    assert!(out.compacted);
+
+    let visible = state.db.load_history(&sid).unwrap();
+    let kept = ids
+        .iter()
+        .filter(|id| visible.iter().any(|m| m.id == **id))
+        .count();
+    assert_eq!(
+        visible.len(),
+        kept + 1,
+        "可见集合必须恰是 [摘要] + [未取代的原始行]，不得混入别的东西"
+    );
+    assert!(kept > 0, "最近一组必须无条件保留，否则等于删掉当前话题");
+    // 摘要行的 content 是 JSON 信封（前端 SummaryCard 与重建都按这个形状读）
+    let summary = visible.iter().find(|m| m.role == "summary").unwrap();
+    let env: serde_json::Value = serde_json::from_str(summary.content.as_deref().unwrap()).unwrap();
+    for key in [
+        "summary",
+        "checkpoint",
+        "tokens_before",
+        "tokens_after",
+        "dropped_count",
+    ] {
+        assert!(
+            env.get(key).is_some(),
+            "信封缺 {key}（与自动路径漂移了）: {env}"
+        );
+    }
 
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);

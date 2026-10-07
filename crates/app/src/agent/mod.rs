@@ -570,6 +570,10 @@ async fn collect_available_tool_names(
 ///    「tool calls and tool results do not match」，必须就地补占位。
 ///
 /// 返回的 `msg_ids` 与 `messages` 严格等长，供压缩落库时把位置翻译成真实 DB 行 id。
+///
+/// 第三个返回值是**本次新注入**的上下文段消息 id（已注入过 / 无上下文段 / 落库失败均为 None）。
+/// 调用方靠它发 `ContextInjected` 事件：那一行是此刻才进 DB 的，不告诉前端，
+/// 「工作区上下文」卡就只能等用户刷新（F5）才出现（实测）。
 fn rebuild_messages_from_history(
     state: &AppState,
     session_id: &str,
@@ -577,7 +581,7 @@ fn rebuild_messages_from_history(
     history: &[crate::db::Message],
     system_text: String,
     context_text: &str,
-) -> (Vec<ChatMessage>, Vec<Option<i64>>) {
+) -> (Vec<ChatMessage>, Vec<Option<i64>>, Option<i64>) {
     let mut messages = vec![ChatMessage {
         role: "system".into(),
         content: Some(system_text),
@@ -597,14 +601,16 @@ fn rebuild_messages_from_history(
         .iter()
         .any(|m| m.kind.as_deref() == Some(CONTEXT_KIND))
         || state.db.has_context_message(session_id).unwrap_or(false);
+    let mut injected_id = None;
     if !context_text.is_empty() && !already_injected {
-        inject_context_segment(state, session_id, context_text, &mut messages, &mut msg_ids);
+        injected_id =
+            inject_context_segment(state, session_id, context_text, &mut messages, &mut msg_ids);
     }
     replay_history(history, &mut messages, &mut msg_ids);
     hoist_tool_block_interlopers(&mut messages, &mut msg_ids);
     recover_subagent_results(state, session_id, run_id, &mut messages, &mut msg_ids);
     heal_orphan_tool_calls(&mut messages, &mut msg_ids);
-    (messages, msg_ids)
+    (messages, msg_ids, injected_id)
 }
 
 /// 把 DB 历史行转换成 `(ChatMessage, row_id)` 序列，并归位到 `messages` / `msg_ids`。
@@ -678,14 +684,16 @@ fn replay_history(
 ///
 /// 判据用**结构化标记**（`kind='context'`）而非正文前缀嗅探：用户粘贴 `⟦ctx⟧` 开头的
 /// 文本不会被误判为「已注入」而让整段上下文被静默跳过。
-/// 返回是否真的注入了一条（供调用方判断是否需 push）。
+///
+/// 返回落库后的消息 id（DB 写失败时为 None：那一行只存在于内存里）。调用方拿它发
+/// `ContextInjected` 事件，让「工作区上下文」卡在任务开始时就出现，而不是等用户刷新。
 fn inject_context_segment(
     state: &AppState,
     session_id: &str,
     context_text: &str,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
-) {
+) -> Option<i64> {
     let ctx_msg = format!("{CONTEXT_MARK_PREFIX}\n{context_text}");
     let id = match state.db.insert_context_message(session_id, &ctx_msg) {
         Ok(m) => Some(m.id),
@@ -702,6 +710,7 @@ fn inject_context_segment(
         images: Vec::new(),
     });
     msg_ids.push(id);
+    id
 }
 
 async fn run_exec(
@@ -811,7 +820,7 @@ async fn run_exec(
         }
     };
     let (system_text, context_text) = build_system_prompt(&cwd, state, allow_subagents, mode).await;
-    let (mut messages, mut msg_ids) = rebuild_messages_from_history(
+    let (mut messages, mut msg_ids, injected_ctx_id) = rebuild_messages_from_history(
         state,
         session_id,
         sink.run_id(),
@@ -819,6 +828,16 @@ async fn run_exec(
         system_text,
         &context_text,
     );
+    // 上下文段刚被注入并落库 → 通知前端重拉消息列表，让「工作区上下文」卡立刻出现。
+    //
+    // 只在**真的落库成功**时发：DB 写失败时那一行只存在于内存，前端重拉什么也拿不到，
+    // 报一条「已注入」再去拉一个空，等于用一次无益请求换一个假信号。
+    if let Some(message_id) = injected_ctx_id {
+        let _ = sink.emit(&ChatEvent::ContextInjected {
+            session_id: session_id.to_string(),
+            message_id: Some(message_id),
+        });
+    }
     // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能 上下文的增强版
     if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
         if m.content.as_deref() == Some(user_content) {
@@ -1946,9 +1965,14 @@ async fn stream_round(
     }
 }
 mod compaction;
+/// 手动压缩上下文（`POST /api/sessions/:id/compact`）：与自动压缩共用摘要链路与落库入口。
+mod manual_compaction;
 #[cfg(test)]
 pub(crate) use compaction::rebuild_ids_after_compaction;
 use compaction::{apply_compaction, apply_hard_trim, compact_with_llm, degrade_trim, try_recover};
+pub(crate) use manual_compaction::{
+    compact_session as manual_compact, preview as manual_compact_preview,
+};
 
 /// 把运行中补入的用户消息落到当前上下文（轮边界调用）。
 ///

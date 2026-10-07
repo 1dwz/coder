@@ -53,6 +53,12 @@ pub fn router() -> Router<SharedState> {
         .route("/api/workspaces/rename", post(rename_workspace))
         .route("/api/sessions/:id/messages", get(list_messages))
         .route("/api/sessions/:id/tokens", get(session_tokens))
+        // 手动压缩上下文（与自动压缩同一条摘要与落库链路）；预览与执行共用一个路径，
+        // 分开两种方法而不是靠 query 开关：两者副作用不同（一个只读、一个改库）。
+        .route(
+            "/api/sessions/:id/compact",
+            get(compact_preview).post(compact_now),
+        )
         .route(
             "/api/sessions/:id/active-run",
             get(runs::session_active_run),
@@ -1023,6 +1029,55 @@ fn fallback_physical_ips() -> Vec<std::net::Ipv4Addr> {
         })
         .map(|(_, ip)| ip)
         .collect()
+}
+
+/// 上下文压缩预览（`GET /api/sessions/:id/compact`）：这次点下去大概是什么情况。
+///
+/// 只估算不写库，因此不拒绝「有活跃任务」——前端需要它来把按钮说准（已到/未到阈值、
+/// 大概多少 token），而活跃判定已经包含在响应里。
+async fn compact_preview(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match crate::agent::manual_compact_preview(&state, &id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => not_found_or_server(&e),
+    }
+}
+
+/// 手动压缩上下文（`POST /api/sessions/:id/compact`）。
+///
+/// 返回 `{compacted, dropped_count, tokens_before, tokens_after, summary_id, reason}`。
+/// 三种结果必须分得清，否则界面会「什么都没变但弹一个成功」：
+/// - `compacted=true` → 真的写了检查点；
+/// - `compacted=false` → 没改任何库，附人话 `reason`（内容太少 / 压不动）；
+/// - HTTP 错误 → 有任务在跑、未配置模型、摘要调用或落库失败（历史未被改动）。
+async fn compact_now(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+    match crate::agent::manual_compact(&state, &id).await {
+        Ok(r) => Json(serde_json::json!({
+            "compacted": r.compacted,
+            "dropped_count": r.dropped_count,
+            "tokens_before": r.tokens_before,
+            "tokens_after": r.tokens_after,
+            "summary_id": r.summary_id,
+            "reason": r.reason,
+        }))
+        .into_response(),
+        Err(e) => not_found_or_server(&e),
+    }
+}
+
+/// 把「会话不存在」这类**客户端可修正**的失败报 404/400，其余归 500。
+///
+/// 手动压缩的失败原因全是一句话人话（“该会话有任务正在执行…”、“未配置可用的模型…”），
+/// 必须直接回给客户端显示；而 `server_err` 会把它抹成「服务端内部错误」，
+/// 用户就再也看不到“等任务结束再压缩”这句话。
+fn not_found_or_server(e: &anyhow::Error) -> Response {
+    let msg = e.to_string();
+    if msg.contains("会话不存在") {
+        return session_not_found();
+    }
+    error_response(StatusCode::BAD_REQUEST, msg)
 }
 
 #[derive(Deserialize)]

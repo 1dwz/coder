@@ -82,6 +82,16 @@ pub enum ChatEvent {
     Error {
         message: String,
     },
+    /// 服务端已注入「工作区上下文」段（`kind='context'` 的 user 消息）并落库。
+    ///
+    /// 前端据此重拉消息列表：那一行是 **agent 在 `run_exec` 开头才插入 DB** 的，
+    /// 而消息列表是提交任务**之前**拿的快照——少了这个事件，「工作区上下文」卡
+    /// 只能在刷新（F5）后才看到，运行中永远不出现（实测）。与 `Compacted` 同一机制。
+    ContextInjected {
+        session_id: String,
+        /// 落库后的消息 id（DB 写失败时为 None：本轮仅内存生效，仍要重拉一次以对齐）
+        message_id: Option<i64>,
+    },
     /// 运行中由用户补入的消息已并入当前任务上下文（`POST /api/runs/:id/input`）。
     ///
     /// 前端据此把乐观插入的气泡对齐到真实消息 id（并确认「已生效」），避免重放时重复渲染。

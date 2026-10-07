@@ -1797,9 +1797,12 @@ impl Db {
         )
     }
 
-    /// 会话内是否已存在上下文段消息（`kind='context'`）。
+    /// 会话内是否存在上下文段消息（**含已被压缩取代的行**）。
     ///
     /// 首轮注入判据：已存在 → 不再重复注入（重启/多轮/续跑均幂等）。
+    /// 必须看全量而不只看可见行：一个会话**一辈子只注入一条**上下文段
+    /// （`rebuild_messages_from_history` 用它做幂等），若只数可见行，压缩把那条
+    /// 取代掉之后就会「再注入一次」，用户在历史里看到两遍工作区上下文。
     pub fn has_context_message(&self, session_id: &str) -> anyhow::Result<bool> {
         let conn = self.lock()?;
         let n: i64 = conn.query_row(

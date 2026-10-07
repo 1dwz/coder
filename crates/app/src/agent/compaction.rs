@@ -182,16 +182,49 @@ pub(super) async fn compact_with_llm(
 /// 摘要调用的输出上限（tokens）：不随主对话 max_tokens 放大，避免压缩调用自身撑爆窗口。
 const SUMMARY_MAX_TOKENS: u64 = 8192;
 
+/// 压缩结果按**替换语义**落库（自动、溢出自恢复、手动三条路径**共用**的唯一入口）。
+///
+/// 为什么必须只有一处：检查点信封的字段集与「位置区间 → DB 行 id」的翻译是
+/// 【持久化契约】——手写第二份就会漂移，而漂移要到「重启后重建历史」时才暴露
+/// （表现为摘要看不见、或被取代的行又回到上下文）。
+///
+/// 返回 `Ok(None)` = 本次压缩没有可取代的区间（**什么都没改库**）；
+/// `Err` = 落库失败（[`Db::apply_compaction`] 是单事务，失败即整体回滚，历史完好）。
+/// 两者必须分开：自动路径两者都是「继续用内存里的压缩结果」，而手动路径要把
+/// 失败如实告诉用户（他以为压了，实际什么都没变）。
+pub(super) fn commit_compaction(
+    state: &AppState,
+    session_id: &str,
+    res: &context::CompactionResult,
+    msg_ids: &[Option<i64>],
+) -> anyhow::Result<Option<i64>> {
+    let Some((start, end)) = res.superseded_range else {
+        return Ok(None);
+    };
+    // 位置区间 → DB 行 id（跳过 id 为 None 的 system / 临时提示 / 占位消息）
+    let shadowed = shadowed_ids(msg_ids, start, end);
+    state
+        .db
+        .apply_compaction(
+            session_id,
+            &checkpoint_envelope(res),
+            &shadowed,
+            res.dropped_count,
+            res.tokens_before,
+            res.tokens_after,
+        )
+        .map(Some)
+}
+
 /// 压缩结果按**替换语义**落库并同步内存消息表。
 ///
 /// 步骤：
-/// 1. `res.superseded_range` 是**位置区间**（相对传入的 messages，含首部 system 偏移）；
-///    用并行维护的 `msg_ids` 把它翻译成真实 DB 行 id，只对「有 id 的行」打标记
-///    （system / 临时提示 / 历史占位消息 id 为 None，天然跳过）。
-/// 2. `Db::apply_compaction` 在单事务里插摘要行 + 标记被取代行，返回摘要行 id。
-/// 3. 内存侧用 `res.messages` 替换，并重建与之等长的 `msg_ids`：
+/// 1. 落库走 [`commit_compaction`]（与手动压缩共用）：`res.superseded_range` 是**位置区间**
+///    （相对传入的 messages，含首部 system 偏移），用并行维护的 `msg_ids` 把它翻译成
+///    真实 DB 行 id，只对「有 id 的行」打标记（system / 临时提示 / 历史占位消息 id 为 None，天然跳过）。
+/// 2. 内存侧用 `res.messages` 替换，并重建与之等长的 `msg_ids`：
 ///    [None(system)] + 摘要行 id + 保留尾部的原 id（保留尾部是原序列后缀 → 位置对齐安全）。
-/// 4. 广播 `Compacted` 事件，前端据此刷新消息列表（否则界面仍显示被压缩掉的历史）。
+/// 3. 广播 `Compacted` 事件，前端据此刷新消息列表（否则界面仍显示被压缩掉的历史）。
 pub(super) fn apply_compaction(
     state: &AppState,
     session_id: &str,
@@ -200,23 +233,11 @@ pub(super) fn apply_compaction(
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) {
-    let (start, end) = match res.superseded_range {
-        Some(r) => r,
-        None => return,
+    let Some((_, end)) = res.superseded_range else {
+        return; // 没有可取代的区间：库里什么都没改（与 commit_compaction 的 Ok(None) 同一判据）
     };
-    // 位置区间 → DB 行 id（跳过 id 为 None 的临时/占位消息）
-    let shadowed = shadowed_ids(msg_ids, start, end);
-
-    let summary_text = checkpoint_envelope(res);
-    let summary_id = match state.db.apply_compaction(
-        session_id,
-        &summary_text,
-        &shadowed,
-        res.dropped_count,
-        res.tokens_before,
-        res.tokens_after,
-    ) {
-        Ok(id) => Some(id),
+    let summary_id = match commit_compaction(state, session_id, res, msg_ids) {
+        Ok(id) => id,
         Err(e) => {
             tracing::error!("压缩落库失败（内存仍按压缩结果继续）: {e:#}");
             None
@@ -238,12 +259,14 @@ pub(super) fn apply_compaction(
     });
 }
 
-/// 构造检查点的**持久化信封**（JSON）。
+/// 检查点的**持久化信封**（JSON）。自动、溢出、手动三条压缩路径共用，见 [`commit_compaction`]。
 ///
 /// 为什么不用纯文本：历史重建需要**逐字**的检查点（前缀对齐），UI 需要摘要正文与统计
 /// （折叠了几条、token 变化），二者共存于一行 `role="summary"` 记录中。JSON 信封同时满足，
 /// 且向后兼容——旧库里的纯文本/旧版 JSON 由 [`parse_summary_message`] 兜底解析。
-fn checkpoint_envelope(res: &context::CompactionResult) -> String {
+/// 压缩结果的**持久化信封**（自动与手动压缩共用，见 [`commit_compaction`]）。
+/// 硬裁剪降级路径（[`apply_hard_trim`]）也走本构造，因此字段集只在一处定义。
+pub(super) fn checkpoint_envelope(res: &context::CompactionResult) -> String {
     serde_json::json!({
         "summary": res.summary,
         "checkpoint": context::make_summary_message_text(&res.summary),
