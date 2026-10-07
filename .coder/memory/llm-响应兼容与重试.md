@@ -49,3 +49,17 @@
 | `llm::tests::非JSON纯文本当作正文` | 去掉兼容阶梯 → 红（报 `Parse`） |
 | `agent::tests::流式断流后自动续写且交付拼接全文` | 关掉 `is_midstream_break() && saw_output` 分支 → 红 |
 | `agent::tests::只输出思考时追问正文并交付`、`持续只有思考时有界收尾` | 让 `reasoning_only_finish` 恒 false → 两条都红 |
+
+## 活体验收（2026-10-07，对已部署的 coder.exe + 假上游真打）
+
+三个场景各自建会话、`PUT /api/settings` 指向本地假上游（`127.0.0.1:1309x`），再 `POST /api/chat`：
+
+| 假上游行为 | 结果 |
+| --- | --- |
+| 200 + `text/plain` 纯文本（非流式） | `status=done`，正文即那段文本（旧行为：`Parse` → 任务判死） |
+| 流式半句后立刻断（**每次都断**） | `status=error` + 明确原因（「上游连续在未给出结束信号…前断开」），且已收到的半截内容仍落库——有界收尾，不静默；请求数受 `MAX_STREAM_CONTINUES=3` 约束 |
+| 流式半句后断、**第二次正常收尾** | `status=done`，交付物 = `【前半段】【后半段】`（**拼接全文**，不重复、不丢前半） |
+| 流式只给 `reasoning_content` + `finish_reason=stop` | `status=done`，追问后交付正文（追问文案含「没有任何正文」） |
+
+> 已确认的**交付顺序**：`status=done` 时 `messages` 表里 assistant 行就是拼接后的全文，
+> 故前端刷新（从 DB 重建）看到的与流式期一致。
