@@ -79,7 +79,7 @@ Do not narrate your own compliance, scope, or willingness. Report the work and t
 ### 配置来源（项目级优先于全局）
 - 工作区根：进程工作目录，可由 `CODER_PROJECT_DIR` 覆盖
 - 数据目录：默认 `%APPDATA%/coder/`，可由 `CODER_DATA_DIR` 覆盖
-- 身份与追加指令：工作区 `.coder/system.md` 与 `.coder/system_append.md`，兜底是数据目录下同名文件
+- 身份与追加指令：工作区 `.coder/system.md` 与 `.coder/system_append.md`（优先），其次 `.pi/system.md` 与 `.pi/system_append.md`（pi 兼容），兜底是数据目录下同名文件
 - 规则：工作区 `.coder/rules/` 全部文件 + 工作区根 `AGENTS.md`（仅项目级）
 - 记忆：工作区 `.coder/memory/` 下的 `.md` 与 `.txt`（仅项目级）
 - 技能：数据目录 `skills/` 的子目录，每个含 `SKILL.md`（仅全局级）

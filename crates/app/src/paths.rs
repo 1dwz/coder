@@ -20,7 +20,8 @@
 //!
 //! ```text
 //! <项目根>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局）
-//! <项目根>/.coder/system.md         项目级身份
+//! <项目根>/.coder/system.md         项目级身份（优先级最高的身份载体）
+//! <项目根>/.pi/system.md            项目级身份（pi 兼容，`.coder/system.md` 缺失时兜底）
 //! <项目根>/.coder/rules/            项目级规则
 //! ```
 //!
@@ -138,13 +139,15 @@ pub fn project_dir() -> PathBuf {
 /// 项目级配置（MCP / 身份 / 规则等）统一置于 `<项目根>/.coder/` 下。
 pub const PROJECT_CONFIG_DIR: &str = ".coder";
 
-/// 全局默认身份文件（`<数据目录>/system.md`），作为项目级 `.coder/system.md` 的兜底。
+/// 全局默认身份文件（`<数据目录>/system.md`），作为项目级 `.coder/system.md`（优先）与
+/// `.pi/system.md`（pi 兼容兜底）之后的最后兜底。
 pub fn system_identity_path() -> PathBuf {
     data_dir().join("system.md")
 }
 
 /// 全局追加指令文件（`<数据目录>/system_append.md`），作为项目级
-/// `.coder/system_append.md` 的兜底（紧跟角色段之后注入「自定义指令」段）。
+/// `.coder/system_append.md`（优先）与 `.pi/system_append.md`（pi 兼容兜底）之后的最后兜底
+/// （紧跟角色段之后注入「自定义指令」段）。
 pub fn system_append_path() -> PathBuf {
     data_dir().join("system_append.md")
 }

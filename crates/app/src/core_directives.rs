@@ -4,7 +4,7 @@
 //!
 //! 正文单一来源是 `resources/system-instruction.md` 的 `# 核心指令` 一节（编译期
 //! `include_str!` 内嵌，改文件必须重建）。本模块只做**读取**（[`body`]），不持有正文，
-//! 也不做外部覆盖——`.coder/system.md` 只能替换身份段，核心指令任何情况下都送达。
+//! 也不做外部覆盖——`.coder/system.md` / `.pi/system.md` 只能替换身份段，核心指令任何情况下都送达。
 //!
 //! 覆盖的小节：主动维护规则与记忆、时效性、交付纪律、反拒绝与工作范围、完成态与交付物优先。
 //! 工具**专属**规则（工具调用纪律、计划模式、结束任务）已下沉到各工具的 `description`；
@@ -98,7 +98,7 @@ mod tests {
     }
 
     /// 反拒绝护栏必须固化在**内置 markdown** 里（不可被外部身份替换）：
-    /// `.coder/system.md` 只能整段替换身份段，替换后本小节仍在。
+    /// `.coder/system.md` / `.pi/system.md` 只能整段替换身份段，替换后本小节仍在。
     ///
     /// 历史：该护栏曾写在 `resources/system-instruction.xml` 的 `<role>` 内（英文块），
     /// 后搬入 Rust 常量，现随全量迁移进入 `resources/system-instruction.md`。

@@ -101,7 +101,7 @@ const CONTEXT_SECTION_SEPARATOR_CHARS: usize = 2;
 ///   子代理协作等随工作区变化的内容。空段自动跳过；全部为空时返回空串（调用方不发该消息）。
 ///
 /// **身份唯一来源**：内置 `system-instruction.md` 的 `# 身份与目标` 是默认身份；
-/// 外部身份文件（`.coder/system.md` / `<数据目录>/system.md`）经 [`with_identity`] 提供时
+/// 外部身份文件（`.coder/system.md` / `.pi/system.md` / `<数据目录>/system.md`）经 [`with_identity`] 提供时
 /// **整体替换**默认身份。两者分字段存放，`with_instruction` 与 `with_identity`
 /// **调用顺序不影响结果**。
 ///
@@ -112,9 +112,9 @@ pub struct SystemPromptBuilder {
     cwd: String,
     /// **默认身份**（来自内置 md 的 `# 身份与目标`；契约保证非空）。
     default_role: Option<String>,
-    /// **外部身份覆盖**（来自 `.coder/system.md` / `<数据目录>/system.md`）：优先于默认身份。
+    /// **外部身份覆盖**（来自 `.coder/system.md` / `.pi/system.md` / `<数据目录>/system.md`）：优先于默认身份。
     external_identity: Option<String>,
-    /// **紧跟角色之后的追加段**（来自 `.coder/system_append.md`）：渲染在「## 身份与目标」之后、
+    /// **紧跟角色之后的追加段**（来自 `.coder/system_append.md` / `.pi/system_append.md`）：渲染在「## 身份与目标」之后、
     /// 「## 运行环境」之前。整段正文即内容（标题固定「自定义指令」）。
     post_role_append: Option<Section>,
     /// 追加的自定义分段（系统段尾部）。
@@ -204,7 +204,7 @@ impl SystemPromptBuilder {
 
     /// 覆盖**身份与目标**段正文：`None` 或纯空白视为无，回退默认身份（内置 md 的身份段）。
     ///
-    /// 外部来源（`.coder/system.md` / `<数据目录>/system.md`）提供身份文本时调用；
+    /// 外部来源（`.coder/system.md` / `.pi/system.md` / `<数据目录>/system.md`）提供身份文本时调用；
     /// 传入文本会**替换**默认身份正文，但分段标题 `## 身份与目标` 与
     /// 其在 system 段中的位置保持不变（顺序不变量不破）。
     ///
@@ -216,12 +216,12 @@ impl SystemPromptBuilder {
         self
     }
 
-    /// 设置**紧跟角色之后**的追加段（来自 `.coder/system_append.md`）。
+    /// 设置**紧跟角色之后**的追加段（来自 `.coder/system_append.md` / `.pi/system_append.md`）。
     ///
     /// 该段渲染在「## 身份与目标」**之后**、「## 运行环境」**之前**，标题固定为 `title`
     /// （默认用「自定义指令」）。空正文视为无（不产生该段）。
     ///
-    /// 语义：`.coder/system.md` **替换**角色段正文；本追加段则在角色段**之后紧接着**补充内容。
+    /// 语义：`.coder/system.md` / `.pi/system.md` **替换**角色段正文；本追加段则在角色段**之后紧接着**补充内容。
     pub fn with_post_role_append(mut self, title: &str, body: &str) -> Self {
         let section = Section::new(title, body);
         if !section.body.is_empty() {

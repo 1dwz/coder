@@ -2486,8 +2486,9 @@ fn subagents_dispatchable(allow_subagents: bool, policy: &crate::tool_policy::To
 /// 返回 `(system, context)`：
 /// - `system`：system 消息（身份 / 环境 / 行为规范分段），逐字节稳定。
 ///   固定文案来自**内置 `system-instruction.md`**（唯一来源，见 `system_instruction`）。
-///   身份段可被 `.coder/system.md`（优先）或 `<数据目录>/system.md`（兜底）覆盖
-///   （见 `identity::load`）；追加指令来自 `.coder/system_append.md`（兜底全局）。
+///   身份段可被 `.coder/system.md`（优先）、`.pi/system.md`（pi 兼容兜底）或
+///   `<数据目录>/system.md`（最后兜底）覆盖（见 `identity::load`）；
+///   追加指令来自 `.coder/system_append.md` / `.pi/system_append.md`（兜底全局）。
 /// - `context`：**首轮 user 消息**（可用技能 / 项目规则 / 子代理协作），
 ///   空串表示不发该消息。
 ///
@@ -2503,15 +2504,16 @@ pub async fn build_system_prompt(
     mode: crate::run_mode::RunMode,
 ) -> (String, String) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
-    let skills = crate::skills::list(&skills_dir); // 默认身份：项目级 `.coder/system.md` 优先，全局 `<数据目录>/system.md` 兜底；
+    let skills = crate::skills::list(&skills_dir); // 默认身份：`.coder/system.md`（优先）→ `.pi/system.md`（pi 兼容）
+                                                   // → 全局 `<数据目录>/system.md`（最后兜底）；
                                                    // 都缺失则 None（回退内置 md 身份段）。逐字节稳定，可安全进 system。
     let identity = crate::identity::load(cwd);
     // 项目级工具白名单**本轮解析一次**，供下面两处共用：是否注入「子代理协作」段、
     // 以及「工具白名单」提示段。三者（含 `run_exec` 那两处）必须同值，否则会出现
     // 「提示词说能派子代理、请求的 tools 里却没有它」这类自相矛盾。
     let tool_policy = crate::tool_policy::resolve(cwd);
-    // 追加指令：项目级 `.coder/system_append.md` 优先，全局 `<数据目录>/system_append.md` 兜底；
-    // 紧跟在「## 身份与目标」段**之后**注入（「## 自定义指令」段）。
+    // 追加指令：`.coder/system_append.md`（优先）→ `.pi/system_append.md`（pi 兼容）→ 全局
+    // `<数据目录>/system_append.md`（最后兜底）；紧跟在「## 身份与目标」段**之后**注入（「## 自定义指令」段）。
     let append = crate::identity::load_append(cwd);
     let mut builder = crate::system_prompt::SystemPromptBuilder::new(cwd)
         .with_skills(

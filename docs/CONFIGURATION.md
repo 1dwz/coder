@@ -209,10 +209,10 @@ system 段固定顺序：
 
 | 段 | 内容 | 来源 |
 | --- | --- | --- |
-| `## 身份与目标` | 你是谁、目标 | `resources/system-instruction.md` 的 `# 身份与目标`（或被 `.coder/system.md` 覆盖） |
+| `## 身份与目标` | 你是谁、目标 | `resources/system-instruction.md` 的 `# 身份与目标`（或被 `.coder/system.md` / `.pi/system.md` 覆盖） |
 | `## 核心指令` | 行为内核：必须做什么、禁止什么 | `resources/system-instruction.md` 的 `# 核心指令`（**内置，不可被外部文件覆盖**） |
 | `## 工具指令规则` | 跨工具通用调用纪律（同轮批量 / 按序执行 / 真依赖分轮） | `resources/tool-instructions.md`（**内置，不可被外部文件覆盖**；工具专属规则见各工具 `description`） |
-| `## 自定义指令` | 项目/全局追加指令（可选） | `.coder/system_append.md` |
+| `## 自定义指令` | 项目/全局追加指令（可选） | `.coder/system_append.md` / `.pi/system_append.md` |
 | `## 运行环境` | 工作目录 / 操作系统 | 内置（动态但每会话稳定） |
 | `## 工程事实` | 路径、上限、生效方式 | `resources/system-instruction.md` 的 `# 工程事实`（**内置，不可被外部文件覆盖**） |
 | 额外 system 段 | 显式调用方追加内容 | `with_section` |
@@ -248,10 +248,12 @@ system 段的固定文案收敛到**两份内置 markdown**，编译期 `include
 
 **身份与追加段**（保留/新增的少量外部入口）：
 
-- `.coder/system.md`：默认身份文件（项目级优先 → 全局 `<数据目录>/system.md` 兜底），
+- `.coder/system.md`：默认身份文件（**最高优先** → `.pi/system.md`（pi 兼容）→ 全局 `<数据目录>/system.md` 兜底），
   整段正文覆盖内置 md 的 `# 身份与目标`，注入 system「## 身份与目标」段。
-- `.coder/system_append.md`：系统指令追加段（项目级优先 → 全局 `<数据目录>/system_append.md` 兜底），
-  整段正文作为「## 自定义指令」段**紧跟角色段（身份与目标）之后**注入。见 `identity.rs::load_append`。
+- `.pi/system.md`：**pi 兼容**的项目级身份文件；`.coder/system.md` 缺失（或全为空白）时生效。
+- `.coder/system_append.md`：系统指令追加段（**最高优先** → `.pi/system_append.md`（pi 兼容）→ 全局
+  `<数据目录>/system_append.md` 兜底），整段正文作为「## 自定义指令」段**紧跟角色段（身份与目标）之后**注入。
+  见 `identity.rs::load_append`。
 
 `CONTEXT_BUDGET_CHARS = 0` 表示首轮动态上下文不做总字符裁剪；会话整体 context window 的压缩仍独立运行。
 
@@ -1367,8 +1369,10 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 ```text
 <工作区>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局，自动监测热重载）
-<工作区>/.coder/system.md         项目级身份（覆盖内置身份段）
+<工作区>/.coder/system.md         项目级身份（优先级最高，覆盖内置身份段）
+<工作区>/.pi/system.md            项目级身份（pi 兼容，.coder/system.md 缺失时兜底）
 <工作区>/.coder/system_append.md  项目级系统指令追加段
+<工作区>/.pi/system_append.md     项目级系统指令追加段（pi 兼容兜底）
 <工作区>/.coder/rules/            项目级规则
 <工作区>/.coder/agents/           项目级子代理类型
 <工作区>/.coder/memory/           工作区记忆
@@ -1376,8 +1380,8 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 解析优先级：`CODER_DATA_DIR` 环境变量（非空即用，最高优先）→ 平台默认：Windows `%APPDATA%\coder`（Roaming，`APPDATA` 缺失时回落 `~/.coder`）/ 类 Unix `$XDG_DATA_HOME/coder`（未设置则 `~/.local/share/coder`）。
 
-> 默认身份由 `<工作区>/.coder/system.md`（优先）或 `<数据目录>/system.md`（兜底）定义，都无则内置身份。
-> 系统指令追加段由 `<工作区>/.coder/system_append.md`（优先）或 `<数据目录>/system_append.md`（兜底）定义。
+> 默认身份按 `<工作区>/.coder/system.md`（优先）→ `<工作区>/.pi/system.md`（pi 兼容）→ `<数据目录>/system.md`（兜底）取首个非空，都无则内置身份。
+> 系统指令追加段按 `<工作区>/.coder/system_append.md`（优先）→ `<工作区>/.pi/system_append.md`（pi 兼容）→ `<数据目录>/system_append.md`（兜底）取首个非空。
 > 系统指令固定文案内置于 `crates/app/resources/system-instruction.md` 与 `tool-instructions.md`（无运行时外部覆盖，见 §1.4.1）。
 > 技能（Skills）无工作区级目录，仅全局 + 可经 `skills_dir` 覆盖。
 

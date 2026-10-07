@@ -25,13 +25,13 @@
 - `system-instruction.md` 必须含 `# 身份与目标` / `# 核心指令` / `# 工程事实` 三节且均非空；
   `tool-instructions.md` 只含 `# 工具指令规则` 一节。未知一级标题、重复标题、空节 → 解析 `Err`。
 - 身份段承载身份、人格、工作风格与方法论；无长度上限，**不做内容校验**（仅要求非空）。
-- **行为指令不得写进身份段**：它可被 `.coder/system.md` 整段替换，写进去等于「一次替换即永久丢失」。
+- **行为指令不得写进身份段**：它可被 `.coder/system.md`（或 `.pi/system.md`）整段替换，写进去等于「一次替换即永久丢失」。
   必须无条件生效的内容放 `# 核心指令` / `# 工程事实` / `# 工具指令规则`。
 - **改文案必须重新构建**：两份 md 经 `include_str!` 编译期内嵌，改文件本身不生效。
 - 硬红线（有测试断言）：正文不得出现反斜杠 `\` 与时间词。
 - 分节正文内不得出现行首 `# `（`### ` 子标题不受影响），否则会被当作未知一级标题拒绝。
-- `.coder/system.md` 或全局 `system.md` 仍可替换身份段。
-- `.coder/system_append.md` 或全局追加文件仍作为「## 自定义指令」段紧跟身份段注入。
+- `.coder/system.md`（优先）、`.pi/system.md`（pi 兼容兜底）或全局 `system.md` 仍可替换身份段。
+- `.coder/system_append.md`（优先）、`.pi/system_append.md`（pi 兼容兜底）或全局追加文件仍作为「## 自定义指令」段紧跟身份段注入。
 
 ## SystemPromptBuilder
 
@@ -40,7 +40,7 @@
 1. `## 身份与目标`（外部身份覆盖 > 内置 md 的身份段默认）
 2. `## 核心指令`（读 `system-instruction.md` 的 `# 核心指令`）
 3. `## 工具指令规则`（读 `tool-instructions.md` 的 `# 工具指令规则`）
-4. `## 自定义指令`（可选，`.coder/system_append.md`）
+4. `## 自定义指令`（可选，`.coder/system_append.md` / `.pi/system_append.md`）
 5. `## 运行环境`（cwd / OS）
 6. `## 工程事实`（读 `system-instruction.md` 的 `# 工程事实`）
 7. 显式调用方追加的 system 段（`with_section`）
@@ -93,10 +93,10 @@ MCP、memory、plugin 功能和工具 schema 不删除。工具及其专属规�
 
 ## 外部文件优先级
 
-项目级文件优先于全局文件：
+项目级先于全局，且项目级本身分两档（coder 原生优先，pi 兼容兜底）：
 
-- `.coder/system.md` → 全局 `system.md`
-- `.coder/system_append.md` → 全局 `system_append.md`
+- 身份：`.coder/system.md` → `.pi/system.md` → 全局 `system.md`
+- 追加段：`.coder/system_append.md` → `.pi/system_append.md` → 全局 `system_append.md`
 
 项目规则、skills、agents、memory、MCP 和 plugin 的原有收集与工具链保持不变。
 

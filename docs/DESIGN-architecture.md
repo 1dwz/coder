@@ -226,6 +226,8 @@ autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗�
 
 **项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`system.md`、
 `system_append.md`、`rules/`、`memory/`、`agents/`、`tools.json`。
+身份与追加段额外兼容 **pi 目录** `<工作区根>/.pi/` 下的 `system.md` / `system_append.md`
+（`.coder` 缺失时兜底，优先于全局）。
 
 **按会话 cwd 解析**是一条纪律：规则/记忆/子代理/MCP/身份/工具开关都以**当前会话的
 cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `main.rs` 启动时加载成单例，

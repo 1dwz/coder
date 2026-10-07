@@ -1,4 +1,5 @@
-//! 默认身份文件加载：项目级 `.coder/system.md` → 全局 `<数据目录>/system.md`。
+//! 默认身份文件加载：项目级 `.coder/system.md`（优先）→ 项目级 `.pi/system.md`（pi 兼容兜底）
+//! → 全局 `<数据目录>/system.md`。
 //!
 //! # 为什么需要
 //!
@@ -9,17 +10,19 @@
 //! 同时提供**追加指令**载体 `system_append.md`：其正文不做替换，而是作为「自定义指令」段
 //! 紧跟在**角色段（身份与目标）之后**追加（用户补充要求，如「本项目一律用 pnpm」）。
 //!
-//! # 载体（四处：工作区优先，全局兜底）
+//! # 载体（六处：项目级优先，全局兜底）
 //!
 //! ```text
-//! <工作区>/.coder/system.md          # 项目级身份（覆盖内置身份段，优先）
-//! <数据目录>/system.md                # 用户级全局身份（%APPDATA%\coder\system.md，兜底）
-//! <工作区>/.coder/system_append.md   # 项目级追加指令（优先）
-//! <数据目录>/system_append.md         # 用户级全局追加指令（兜底）
+//! <工作区>/.coder/system.md          # 项目级身份（coder 原生，优先）
+//! <工作区>/.pi/system.md             # 项目级身份（pi 兼容，.coder 缺失时兜底）
+//! <数据目录>/system.md                # 用户级全局身份（%APPDATA%\coder\system.md，最后兜底）
+//! <工作区>/.coder/system_append.md   # 项目级追加指令（coder 原生，优先）
+//! <工作区>/.pi/system_append.md      # 项目级追加指令（pi 兼容兜底）
+//! <数据目录>/system_append.md         # 用户级全局追加指令（最后兜底）
 //! ```
 //!
-//! 按上述顺序返回**首个存在且非空**的文件正文；都无则返回 `None`
-//! （调用方回退到 `system_instruction.md` 的身份段（`# 身份与目标`）内置身份）。
+//! 身份与追加段都按 `.coder` → `.pi` → 全局 的顺序，各返回**首个存在且非空**的文件正文；
+//! 都无则返回 `None`（调用方回退到 `system_instruction.md` 的身份段（`# 身份与目标`）内置身份）。
 //!
 //! # 不变量
 //!
@@ -33,45 +36,54 @@
 use crate::text::truncate_bytes_with_note;
 use std::path::Path;
 
-/// 项目级身份文件（相对工作区根）。
+/// 项目级身份文件（相对工作区根，coder 原生）。
 pub const PROJECT_IDENTITY_FILE: &str = ".coder/system.md";
 
-/// 项目级追加指令文件（相对工作区根）。
+/// 项目级身份文件（相对工作区根，pi 兼容）：`.coder/system.md` 缺失时兜底。
+pub const PI_IDENTITY_FILE: &str = ".pi/system.md";
+
+/// 项目级追加指令文件（相对工作区根，coder 原生）。
 pub const PROJECT_APPEND_FILE: &str = ".coder/system_append.md";
+
+/// 项目级追加指令文件（相对工作区根，pi 兼容）：`.coder/system_append.md` 缺失时兜底。
+pub const PI_APPEND_FILE: &str = ".pi/system_append.md";
 
 /// 单份身份正文截断字节（UTF-8 边界安全）。
 pub const PER_IDENTITY_MAX_BYTES: usize = 32 * 1024;
 
-/// 按【项目 `.coder/system.md` → 全局 `<数据目录>/system.md`】顺序，
-/// 返回首个存在且非空的身份文件正文；都不存在（或全为空白）时返回 `None`。
-pub fn load(cwd: &str) -> Option<String> {
-    let project = Path::new(cwd).join(PROJECT_IDENTITY_FILE);
-    if let Some(text) = read_identity(&project) {
-        return Some(text);
-    }
-    let global = crate::paths::system_identity_path();
-    if global != project {
-        if let Some(text) = read_identity(&global) {
+/// 按项目级候选（`rels`，依优先级）→ 全局（`global`）顺序，返回首个存在且非空的文件正文。
+///
+/// 全局路径与某个项目级候选重合时不再重复读取（原实现用 `global != project` 表达同一意图）。
+fn first_non_empty(ws: &Path, rels: &[&str], global: &Path) -> Option<String> {
+    for rel in rels {
+        if let Some(text) = read_identity(&ws.join(rel)) {
             return Some(text);
         }
     }
-    None
+    if rels.iter().any(|rel| ws.join(rel) == *global) {
+        return None;
+    }
+    read_identity(global)
 }
 
-/// 按【项目 `.coder/system_append.md` → 全局 `<数据目录>/system_append.md`】顺序，
-/// 返回首个存在且非空的追加指令正文；都不存在时返回 `None`。
+/// 按【项目 `.coder/system.md` → 项目 `.pi/system.md` → 全局 `<数据目录>/system.md`】顺序，
+/// 返回首个存在且非空的身份文件正文；都不存在（或全为空白）时返回 `None`。
+pub fn load(cwd: &str) -> Option<String> {
+    first_non_empty(
+        Path::new(cwd),
+        &[PROJECT_IDENTITY_FILE, PI_IDENTITY_FILE],
+        &crate::paths::system_identity_path(),
+    )
+}
+
+/// 按【项目 `.coder/system_append.md` → 项目 `.pi/system_append.md` → 全局
+/// `<数据目录>/system_append.md`】顺序，返回首个存在且非空的追加指令正文；都不存在时返回 `None`。
 pub fn load_append(cwd: &str) -> Option<String> {
-    let project = Path::new(cwd).join(PROJECT_APPEND_FILE);
-    if let Some(text) = read_identity(&project) {
-        return Some(text);
-    }
-    let global = crate::paths::system_append_path();
-    if global != project {
-        if let Some(text) = read_identity(&global) {
-            return Some(text);
-        }
-    }
-    None
+    first_non_empty(
+        Path::new(cwd),
+        &[PROJECT_APPEND_FILE, PI_APPEND_FILE],
+        &crate::paths::system_append_path(),
+    )
 }
 
 /// 读取并解码单个身份文件；不存在 / 为空 / 读取失败 → `None`。
@@ -177,6 +189,45 @@ mod tests {
         write(&data.join("system.md"), "全局身份文本。");
         let got = with_data_dir(&data, || load(ws.to_string_lossy().as_ref()));
         assert_eq!(got.as_deref(), Some("全局身份文本。"));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// `.pi/system.md` 是 pi 兼容的项目级兜底：`.coder/system.md` 缺失（或空白）时用它，
+    /// 且它优先于全局身份；两者都在时 `.coder` 胜。
+    #[test]
+    fn pi身份文件兜底与优先级() {
+        let ws = tmp_dir("pi-ws");
+        let data = tmp_dir("pi-data");
+        // 只有 .pi + 全局 → .pi 优先于全局
+        write(&ws.join(PI_IDENTITY_FILE), "pi 身份文本。");
+        write(&data.join("system.md"), "全局身份文本。");
+        let got = with_data_dir(&data, || load(ws.to_string_lossy().as_ref()));
+        assert_eq!(got.as_deref(), Some("pi 身份文本。"));
+        // `.coder` 为空白 → 仍回退 `.pi`（空白视为无）
+        write(&ws.join(PROJECT_IDENTITY_FILE), "   \n\t ");
+        let got = with_data_dir(&data, || load(ws.to_string_lossy().as_ref()));
+        assert_eq!(got.as_deref(), Some("pi 身份文本。"));
+        // `.coder` 有内容 → 优先于 `.pi`
+        write(&ws.join(PROJECT_IDENTITY_FILE), "coder 身份文本。");
+        let got = with_data_dir(&data, || load(ws.to_string_lossy().as_ref()));
+        assert_eq!(got.as_deref(), Some("coder 身份文本。"));
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 追加段同样支持 `.pi/system_append.md`：项目级兜底、优先于全局、`.coder` 更优先。
+    #[test]
+    fn pi追加指令兜底与优先级() {
+        let ws = tmp_dir("pi-append-ws");
+        let data = tmp_dir("pi-append-data");
+        write(&ws.join(PI_APPEND_FILE), "pi 追加。");
+        write(&data.join("system_append.md"), "全局追加。");
+        let got = with_data_dir(&data, || load_append(ws.to_string_lossy().as_ref()));
+        assert_eq!(got.as_deref(), Some("pi 追加。"));
+        write(&ws.join(PROJECT_APPEND_FILE), "coder 追加。");
+        let got = with_data_dir(&data, || load_append(ws.to_string_lossy().as_ref()));
+        assert_eq!(got.as_deref(), Some("coder 追加。"));
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&data);
     }
