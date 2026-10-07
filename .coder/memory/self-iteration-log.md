@@ -40,6 +40,7 @@
 | 项目级工具开关 / 工具白名单 | `工具开关子系统.md` |
 | 文件快照 / 撤销本次任务的改动 | `文件快照与撤销.md` |
 | 任务何时算结束（finish_task） | `agent-run-lifecycle.md` |
+| 任务结论卡（HTML 格式、正文折叠） | `agent-run-lifecycle.md`；用户文档见 `docs/CONFIGURATION.md` §6.4 |
 | 构建与重启 | `.coder/rules/build-test.md`、`运行与部署.md` |
 | 配置路径与生效方式 | `配置路径与生效方式.md` |
 | 系统指令构建 / 三层架构 | `.coder/rules/系统指令构建.md` |

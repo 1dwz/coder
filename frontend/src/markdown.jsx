@@ -14,6 +14,7 @@ import { marked } from 'marked'
 import katex from 'katex'
 import DOMPurify from 'dompurify'
 import { renderMarkdownCached } from './markdownCache.js'
+import { sanitizeConclusionRoot } from './finishCard.js'
 
 // 标题生成 GitHub 风格 slug id，供正文内 [x](#标题) 锚点跳转
 const slugify = (s) => s.toLowerCase().trim()
@@ -76,11 +77,15 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
   }
 })
 
-export const MarkdownBody = React.memo(function MarkdownBody({ html }) {
+export const MarkdownBody = React.memo(function MarkdownBody({ html, styleGuard }) {
   const ref = useRef(null)
   useEffect(() => {
     const el = ref.current
     if (!el) return
+    // 结论卡：模型直接产出的 HTML 先过一遍本地样式收口（剥掉会脱离卡片布局的声明）。
+    // 必须在包 pre/table 之前做——那两个包装步骤会新建元素，对它们再过滤毫无意义。
+    // 只读+改写属性，不增删节点，因此不会破坏 React 对容器的 DOM 复用。
+    if (styleGuard) sanitizeConclusionRoot(el)
     // 给 marked 输出的 pre 包上「语言栏 + 复制按钮」外壳
     el.querySelectorAll('pre').forEach((pre) => {
       if (pre.closest('.code-block')) return
@@ -159,10 +164,14 @@ export const MARKDOWN_CONFIG_VERSION = 'v1'
 /// `App` 有 50+ 个 state，流式期间打字机每 16ms 触发一次整树重渲染，
 /// 而全树无 memo，故每次都会重跑每个已定稿历史块的解析（实测单会话 1760 个块，
 /// 即每秒约 6 万次重复解析，WebView2 内存涨到 1.6GB）。
-export function Markdown({ text }) {
+///
+/// @param {string} text Markdown 原文
+/// @param {boolean} [styleGuard] 是否启用「结论卡」样式收口（见 finishCard.js）。
+///   只有 finish_task 的结论正文需要——那是**唯一**由模型直接产出 HTML 的地方。
+export function Markdown({ text, styleGuard }) {
   if (!text) return null
   const key = `${MARKDOWN_CONFIG_VERSION}\u0000${text}`
   const html = renderMarkdownCached(key, (k) =>
     DOMPurify.sanitize(marked.parse(k.slice(MARKDOWN_CONFIG_VERSION.length + 1))))
-  return <MarkdownBody html={html} />
+  return <MarkdownBody html={html} styleGuard={styleGuard} />
 }

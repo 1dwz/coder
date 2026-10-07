@@ -14,6 +14,7 @@ import { IcoBrain, IcoChevron } from './icons.jsx'
 import { Markdown } from './markdown.jsx'
 import { StreamBody } from './StreamBody.jsx'
 import { ToolRow, SubagentTasks } from './toolCards.jsx'
+import { findCollapsibleLiveTextIndexes } from './finishCard.js'
 // ---------------- 消息 ----------------
 
 /// assistant 气泡正文。用 `React.memo` 包裹：`msg` 对象引用在历史列表中天然稳定
@@ -144,6 +145,31 @@ function ReasoningBlock({ block }) {
   )
 }
 
+/// 过程叙述折叠条：结论已在结论卡里时，把同轮的过场正文收成一行。
+///
+/// 为什么不直接删掉：那段正文是模型当时的真实输出，也是刷新/审计的事实；
+/// 删它会重演本仓忌讳的「实时看到的与刷新后不一致」。折叠保留可展开的入口。
+/// 默认折叠：任务结果是**结论**，过场话不该占掉首屏。
+///
+/// 定义必须在 `BlockRenderer` **之前**：这里是 `const`（TDZ），被下面的函数体引用时
+/// 只要求「调用发生在定义之后」，但同模块内提前引用会让 `check-tdz.mjs` 报红。
+const ProcessNote = React.memo(function ProcessNote({ msg }) {
+  const [open, setOpen] = useState(false)
+  const chars = (msg.content || '').length
+  return (
+    <div className={`process-note${open ? ' open' : ''}`}>
+      <div className="process-note-head" onClick={() => setOpen((v) => !v)}>
+        <span className="chev"><IcoChevron /></span>
+        <span>本轮过程叙述（结论见下方任务结论卡）</span>
+        <span className="len">{chars} 字</span>
+      </div>
+      <div className="process-note-body">
+        <Markdown text={msg.content} />
+      </div>
+    </div>
+  )
+})
+
 /// 单条 UI block 渲染。`blocks` 为本轮全量 block 列表：spawn_subagent 的工具块需要它来
 /// 关联**同一轮的 subagent 进度块**（按任务名匹配），把子代理的实时状态注入各自的子任务卡。
 ///
@@ -156,9 +182,17 @@ export function BlockRenderer({ block, blocks }) {
   if (block.type === 'reasoning') {
     return <ReasoningBlock block={block} />
   }
+  // 收尾轮的过场正文：整批 blocks 一起算一次（每个文本块都单独算会重复遍历）。
+  // 规则与刷新后的 `process_text` 一致，见 finishCard.js::findCollapsibleLiveTextIndexes。
+  const collapsibleTexts = findCollapsibleLiveTextIndexes(blocks)
   if (block.type === 'text') {
     const content = block.data?.content || ''
     if (!content.trim()) return null
+    // 同轮的过场正文（结论已在结论卡里）：与刷新后的 `process_text` 同一形态、同一判据，
+    // 避免「实时两条正文 / 刷新后折叠」的分叉。
+    if (collapsibleTexts.has(blocks.indexOf(block))) {
+      return <ProcessNote msg={{ content }} />
+    }
     return <div className="assistant-body"><Markdown text={content} /></div>
   }
   if (block.type === 'tool') {
@@ -248,6 +282,8 @@ export const MessageView = React.memo(function MessageView({ msg }) {
     // finish_task 追问造成的逐字复述：库里两行都在（审计事实），但同一段话只渲染一次。
     // 标记出自 `messageDecorate.js`，实时与刷新两条路径都过它，所以两种视图不会分叉。
     if (msg.dup_text) return null
+    // 同轮的过场正文（结论已在结论卡里）：折叠成一行，避免与结论卡内容重复。
+    if (msg.process_text) return <div className="msg-assistant"><ProcessNote msg={msg} /></div>
     return <div className="msg-assistant"><AssistantBody msg={msg} /></div>
   }
   if (msg.group_start) {

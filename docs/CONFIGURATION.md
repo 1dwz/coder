@@ -11,7 +11,7 @@
 | 3 | 无人值守（Autopilot）与 headless CLI |
 | 4 | 子代理（Sub-Agent） |
 | 5 | 规则系统（Rules），含工作区记忆与目录清单的采集口径（§5.4） |
-| 6 | 工具系统（Tools，含用户提问 §6.3） |
+| 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4） |
 | 7 | MCP 与工具插件（外部工具） |
 | 8 | 环境变量与数据目录布局 |
 | 9 | 构建说明 |
@@ -1326,7 +1326,7 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 | `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止 |
 | `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
 | `update_plan` | 维护当前任务的结构化计划（复杂任务建两步以上计划，逐步更新状态） |
-| `finish_task` | 结束当前任务并给出交付说明。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error |
+| `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。`summary` 是本次任务**唯一**的结论，渲染成一张**结论卡**（默认展开）显示在对话末尾；同一轮的正文会被折叠成一行「过程叙述」（可展开，库里两份都留） |
 | `use_skill` | 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段 |
 | `spawn_subagent` | 派发子代理（并发 5、单任务重试 3 次、限深 1，见 §4） |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
@@ -1386,6 +1386,40 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 
 前端：卡片 `frontend/src/toolCards.jsx::AskCard`，数据层 `frontend/src/askCard.js`（保留行标签与后端
 `ask::CUSTOM_LABEL` 逐字一致，两侧各有测试钉住）。
+
+### 6.4 任务结论卡（`finish_task.summary`）
+
+**结论只应出现一次。** `finish_task` 的 `summary` 是本次任务的**唯一**交付结论，渲染成一张
+默认展开的**结论卡**（`frontend/src/toolCards.jsx::FinishCard`）放在对话末尾；同一轮模型写出的
+正文会被折叠成一行「过程叙述（结论见下方任务结论卡）」，点击可展开。
+
+- 为什么这么定：实测（2026-10-08，本机 7 次结束任务）有 **6 次**同轮正文与 `summary` 都非空、
+  各 1200~2500 字、**措辞不同**——界面上因此是「正文气泡 + 工具行摘要 + 工具详情」三份结论。
+  收敛不改库：两份都照常落库（审计事实），只改渲染。
+- 折叠对**两条渲染路径**都生效：本轮实时（UI blocks）与刷新后（`messages`）。
+  只折叠一条会重演「实时看到的与刷新后不一致」。
+- 成功的 `finish_task` 不再渲染工具行（结论就是那张卡）；**失败/未收尾**的调用照常渲染成
+  普通工具行，让用户看见它没成功。判据是结果里的 `ok:true` **且** `finished:true`，
+  与后端 `agent::last_finish_summary` 同口径。
+
+**`summary` 的内容格式是 HTML（不是 Markdown）**，规则写在工具 description 里（模型可见的唯一说明）。
+落进前端后的处理链：`marked.parse` → `DOMPurify.sanitize` → 结论卡的**样式收口**。
+
+| 项 | 可用 | 说明 |
+| --- | --- | --- |
+| 内联 `style` | ✅ | 装在 `style` 属性里 |
+| 主题变量 | ✅ | `var(--text)` / `--text-dim` / `--text-faint` / `--accent` / `--accent-2` / `--ok` / `--err` / `--panel` / `--panel-2` / `--panel-3` / `--border` / `--border-soft`，随主题自适应 |
+| 预定义类名 | ✅ | `fcon-section`+`fcon-h`、`fcon-kpis`+`fcon-kpi`+`fcon-kpi-v`+`fcon-kpi-k`、`fcon-badge`（可加 `fcon-ok`/`fcon-warn`/`fcon-err`）、`fcon-note`、`fcon-list`+`fcon-li`、`fcon-file`、`fcon-grid`、`fcon-mono`。**清单三方一致**（后端 description / `frontend/src/finishCard.js` / `styles.css`），由 `finishCard.test.mjs` 机械钉住 |
+| 标准标签 | ✅ | `<table>` 已有样式；`<details>` 可折叠 |
+| `<style>` / `<script>` / `<link>` / `<iframe>` | ❌ | 被 DOMPurify 剥除（实测：`<style>` 剥掉、内联 `style` 保留） |
+| `position` / `top` / `inset` / `z-index` / `float` / `transform` 等 | ❌ | 会被**样式收口**剥掉（`finishCard.js::stripUnsafeStyleProps`）：这些值能把结论卡变成全屏遮罩，且刷新后依然如此。其余声明（配色/间距/边框/圆角）原样保留 |
+| `!important` | 被去掉 | 内联样式本就优先于样式表，加它只会与卡片样式打架 |
+| 整段 ```html 围栏 | 自动剥 | 模型若把 HTML 包进代码围栏，`unwrapCodeFence` 会剥掉外壳（否则会渲染成一整块源码） |
+
+- `summary` 上限 `finish.rs::MAX_SUMMARY_CHARS = 8000` 字符：HTML 的标签与样式比纯文本多占
+  约 30%~60%，4000 会把一张正常规模的卡片拦腰截断（标签不闭合 → 版式坏掉）。
+- **三方清单漂移是静默失效**：类名只在其中一方存在时，界面不报错，只是「看起来没生效」。
+  改任一处务必同时改另两处，并跑 `node frontend/src/finishCard.test.mjs`。
 
 ---
 

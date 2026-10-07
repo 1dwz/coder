@@ -343,6 +343,121 @@ body {
 }
 .md-body pre { margin: 0; }
 
+/* ---------- 任务结论卡（finish_task.summary）：本次任务的唯一交付结论 ---------- */
+/* 为什么单独成套样式（而不是复用 .assistant-body）：结论卡是**模型产出 HTML** 的地方，
+   它的版式必须由宿主决定，模型只填内容与指标。卡片默认展开：它是任务的结果，
+   折叠它等于把答案藏起来（过程叙述才该折叠）。 */
+.conclusion-card {
+  margin: 10px 0 6px; border: 1px solid var(--border); border-radius: 12px;
+  background: linear-gradient(180deg, rgba(79, 140, 255, .07), transparent 42%), var(--panel);
+  overflow: hidden;
+}
+.conclusion-head {
+  display: flex; align-items: center; gap: 9px; padding: 9px 13px;
+  border-bottom: 1px solid var(--border-soft); cursor: pointer; user-select: none;
+}
+.conclusion-head:hover { background: var(--panel-2); }
+.conclusion-head .ico { width: 18px; height: 18px; display: grid; place-items: center; color: var(--ok); }
+.conclusion-head .label { color: var(--text); font-weight: 600; font-size: 13px; }
+.conclusion-head .meta { margin-left: auto; color: var(--text-faint); font-size: 11.5px; }
+.conclusion-head .chev { margin-left: 4px; transition: transform .18s; color: var(--text-faint); display: inline-flex; }
+.conclusion-card.collapsed .conclusion-head { border-bottom: none; }
+.conclusion-card.collapsed .conclusion-head .chev { transform: rotate(-90deg); }
+/* 正文：模型 HTML 的落地容器。子元素样式全部走 .fcon-* 与内联 style，
+   这里只给排版基线（字号/行高/首末元素贴边），避免与卡片自身的内边距叠加。 */
+.conclusion-body { padding: 12px 14px; font-size: 13.5px; line-height: 1.68; color: var(--text-dim); }
+.conclusion-card.collapsed .conclusion-body { display: none; }
+.conclusion-body > :first-child { margin-top: 0; }
+.conclusion-body > :last-child { margin-bottom: 0; }
+.conclusion-body p { margin: 0 0 8px; }
+.conclusion-body ul, .conclusion-body ol { margin: 0 0 8px; padding-left: 20px; }
+.conclusion-body code {
+  padding: 1px 6px; border-radius: 6px;
+  background: rgba(79, 140, 255, .15); border: 1px solid rgba(79, 140, 255, .35);
+  font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace; color: #b9caff;
+}
+.conclusion-body table { border-collapse: collapse; width: 100%; font-size: 12.5px; margin: 0 0 10px; }
+.conclusion-body th, .conclusion-body td {
+  border-bottom: 1px solid var(--border-soft); padding: 6px 10px; text-align: left; vertical-align: top;
+  word-break: break-word;
+}
+.conclusion-body th { background: var(--panel-2); font-weight: 600; white-space: nowrap; color: var(--text); }
+.conclusion-body tbody tr:last-child td { border-bottom: none; }
+/* 结论卡内的 Markdown 兜底：模型仍写了 Markdown 时（title/****/列表混排）也能看 */
+.conclusion-body h1, .conclusion-body h2, .conclusion-body h3, .conclusion-body h4 {
+  margin: 14px 0 7px; font-size: 14.5px; font-weight: 650; color: var(--text);
+}
+
+/* 预定义类名（模型直接用，无需写样式）。清单必须与 frontend/src/finishCard.js
+   的 CONCLUSION_CLASS_NAMES 及 crates/app/src/finish.rs 的 description 三方一致，
+   由 finishCard.test.mjs 机械钉住。 */
+.conclusion-body .fcon-h { margin: 14px 0 7px; font-size: 14px; font-weight: 650; color: var(--text); }
+.conclusion-body .fcon-section {
+  margin: 12px 0; padding: 11px 13px; border-radius: 10px;
+  border: 1px solid var(--border-soft); background: var(--panel-2);
+}
+.conclusion-body .fcon-section > .fcon-h:first-child { margin-top: 0; }
+.conclusion-body .fcon-kpis { display: flex; flex-wrap: wrap; gap: 9px; margin: 0 0 10px; }
+.conclusion-body .fcon-kpi {
+  flex: 1 1 118px; min-width: 0; padding: 9px 11px; border-radius: 10px;
+  border: 1px solid var(--border-soft); background: var(--panel-2);
+}
+.conclusion-body .fcon-kpi-v {
+  display: block; font-size: 17px; font-weight: 650; color: var(--text); line-height: 1.3;
+  font-family: Consolas, "Cascadia Mono", monospace;
+}
+.conclusion-body .fcon-kpi-k { display: block; margin-top: 2px; font-size: 11.5px; color: var(--text-faint); }
+.conclusion-body .fcon-badge {
+  display: inline-block; padding: 2px 9px; border-radius: 999px;
+  background: var(--panel-3); color: var(--text-dim); font-size: 11.5px; line-height: 1.6;
+}
+.conclusion-body .fcon-note {
+  margin: 9px 0; padding: 9px 12px; border-radius: 9px; font-size: 12.5px;
+  border-left: 3px solid var(--accent); background: var(--panel-2); color: var(--text-dim);
+}
+.conclusion-body .fcon-list { display: flex; flex-direction: column; gap: 5px; margin: 0 0 9px; padding: 0; list-style: none; }
+.conclusion-body .fcon-li { position: static; padding-left: 15px; font-size: 13px; line-height: 1.6; }
+.conclusion-body .fcon-li::before { content: '·'; margin-left: -15px; margin-right: 7px; color: var(--accent); }
+.conclusion-body .fcon-file {
+  font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace; color: #b9caff;
+  word-break: break-all;
+}
+.conclusion-body .fcon-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin: 0 0 10px; }
+.conclusion-body .fcon-mono { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; }
+.conclusion-body .fcon-ok { color: var(--ok); }
+.conclusion-body .fcon-warn { color: #e0b341; }
+.conclusion-body .fcon-err { color: var(--err); }
+.conclusion-body .fcon-note.fcon-warn { border-left-color: #e0b341; }
+.conclusion-body .fcon-note.fcon-err { border-left-color: var(--err); }
+.conclusion-body .fcon-badge.fcon-ok { background: rgba(53, 196, 138, .16); color: var(--ok); }
+.conclusion-body .fcon-badge.fcon-warn { background: rgba(224, 179, 65, .16); color: #e0b341; }
+.conclusion-body .fcon-badge.fcon-err { background: rgba(255, 107, 107, .16); color: var(--err); }
+@media (max-width: 700px) {
+  .conclusion-body .fcon-grid { grid-template-columns: 1fr; }
+}
+
+/* 过程叙述折叠 + 结束任务工具行紧凑化 */
+/* 一轮的正文若只是过场话（结论在结论卡里），折叠成一行让位给结论 */
+.process-note {
+  margin: 4px 2px; border: 1px dashed var(--border-soft); border-radius: 10px;
+  background: var(--panel); overflow: hidden;
+}
+.process-note-head {
+  display: flex; align-items: center; gap: 8px; padding: 7px 11px; cursor: pointer; user-select: none;
+  color: var(--text-faint); font-size: 12px; transition: .15s;
+}
+.process-note-head:hover { color: var(--text-dim); background: var(--panel-2); }
+.process-note-head .chev { transition: transform .18s; display: inline-flex; }
+.process-note.open .process-note-head .chev { transform: rotate(180deg); }
+.process-note-head .len { margin-left: auto; font: 11px/1.6 Consolas, "Cascadia Mono", monospace; }
+.process-note-body {
+  display: none; padding: 4px 14px 11px; border-top: 1px solid var(--border-soft);
+  font-size: 13.5px; color: var(--text-dim); max-height: 60vh; overflow: auto;
+}
+.process-note.open .process-note-body { display: block; }
+/* 结束任务工具行：结论已在正文卡里完整呈现，这一行只作「发生过的动作」留痕 */
+.tool.finish-tool .tool-row .label { color: var(--text-dim); font-weight: 500; }
+
 /* ---------- KaTeX 数学公式 ---------- */
 .md-body .katex-display {
   margin: 10px 0; padding: 10px 14px;

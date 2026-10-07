@@ -10,6 +10,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { parseChangeSets, summarize, diffLines, compactDiff } from './toolDiff.js'
 import { parseJson, fmtDuration } from './format.js'
+import { unwrapCodeFence, isSuccessfulFinish } from './finishCard.js'
 import { parseExternalToolName } from './blocks.js'
 import { CodeBlock, Markdown } from './markdown.jsx'
 import { answerAsk } from './api.js'
@@ -34,7 +35,10 @@ const TOOL_META = {
   use_skill: { label: '读取技能', icon: 'file', kind: 'name', key: 'name', prefix: '技能' },
   spawn_subagent: { label: '派发子代理', icon: 'tool', kind: 'subagent' },
   update_plan: { label: '更新任务计划', icon: 'tool', kind: 'plan' },
-  finish_task: { label: '结束任务', icon: 'tool', kind: 'name', key: 'summary', prefix: '结论' },
+  // `kind: 'finish'` 而非 `'name'`：summary 现在是**整篇 HTML 结论**，
+  // 塞进行内 `meta`（等宽小字 + 省略号）只会显示成一串标签源码。
+  // 成功的结束任务由 `FinishCard` 接管渲染（见下）；这里只服务失败/异常的那条回退路径。
+  finish_task: { label: '结束任务', icon: 'tool', kind: 'finish' },
   ask_user_question: { label: '询问用户', icon: 'question', kind: 'ask' },
 }
 
@@ -267,6 +271,40 @@ function PlanCard({ args, result, running }) {
         </div>
       )}
       {result?.ok === false && <div className="plan-error">{result.error || '计划更新失败'}</div>}
+    </div>
+  )
+}
+
+/// 任务结论卡（`finish_task`）：本次任务的**唯一**交付结论。
+///
+/// 为什么单独成卡（而不是继续当普通工具行）：实测（2026-10-08，本机 7 次结束任务）
+/// 有 6 次同轮正文与 `summary` 都非空、各 1200~2500 字、措辞不同 —— 用户看到的是
+/// 「正文气泡 + 工具行 meta + 工具详情」三份结论。收敛办法：
+///   1. 成功的 finish_task **不渲染**工具行，只渲染这张卡（本组件）；
+///   2. 同一轮的正文降级为可折叠的「过程叙述」（`messageDecorate.js::process_text`）。
+///
+/// 内容按 **HTML** 渲染（`summary` 的契约就是 HTML，见 `crates/app/src/finish.rs`）：
+/// 走 `Markdown` 是因为它会兜底 Markdown 与纯文本（模型偶尔仍写 Markdown），
+/// 而 `styleGuard` 让模型的内联 style 里「会脱离卡片布局」的声明被剥掉。
+///
+/// 默认展开：它是任务的结果，折叠等于把答案藏起来（要折叠的是**过程**）。
+function FinishCard({ summary, duration }) {
+  const [open, setOpen] = useState(true)
+  // 围栏剥壳只在渲染前做一次：模型把结论包进 ```html … ``` 时，
+  // 不剥就会把源码当代码块渲染（与「观感更好」正好相反）。
+  const body = unwrapCodeFence(summary || '')
+  if (!body.trim()) return null
+  return (
+    <div className={`conclusion-card${open ? '' : ' collapsed'}`}>
+      <div className="conclusion-head" onClick={() => setOpen((v) => !v)}>
+        <span className="ico">✓</span>
+        <span className="label">任务结论</span>
+        {duration != null && <span className="meta">{fmtDuration(duration)}</span>}
+        <span className="chev"><IcoChevron /></span>
+      </div>
+      <div className="conclusion-body">
+        <Markdown text={body} styleGuard />
+      </div>
     </div>
   )
 }
@@ -538,6 +576,17 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
           {failed && <span className="state"><span className="err-text">✗ 更新失败</span></span>}
         </div>
         <PlanCard args={args} result={res} running={!done && !!msg.running} />
+      </div>
+    )
+  }
+  // 任务结论卡：成功的 finish_task 不再渲染工具行——结论就是这张卡本身。
+  // 判据用 `isSuccessfulFinish`（ok && finished 双真），与后端「何时算收尾」同一口径；
+  // 失败/异常的调用继续走下面的通用工具行，让用户看见它没成功。
+  if (msg.tool_name === 'finish_task' && isSuccessfulFinish(msg.tool_result)) {
+    const summary = typeof args.summary === 'string' ? args.summary : ''
+    return (
+      <div className="tool finish-tool">
+        <FinishCard summary={summary} duration={duration} />
       </div>
     )
   }

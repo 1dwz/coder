@@ -131,6 +131,13 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
   `outcome` 摘要（带 `terminal: true`，使重放本身就能收尾）。前端对终态 run 一律改从
   `messages` 加载——所以终态正文**必须**也落进 `messages`（`persist_finish_summary`
   就是为「模型只把结论写进 `finish_task.summary`」补的那条）。
+- **结论只显示一次**：`finish_task.summary` 是唯一交付结论，渲染成结论卡
+  （`toolCards.jsx::FinishCard`）；同一轮的正文折叠成一行「过程叙述」（`messages.jsx::ProcessNote`）。
+  折叠对**两条渲染路径**都做（本轮实时 UI blocks / 刷新后 `messages`），只做一条会重演
+  「实时看到的与刷新后不一致」。`summary` 的内容格式是 **HTML**（含内联 style + 主题变量 +
+  预定义类名），前端在渲染后做**样式收口**（`finishCard.js::stripUnsafeStyleProps`，
+  剥掉 `position` 系以免盖住整页）。用户文档见 `CONFIGURATION.md` §6.4，
+  判据与实测见 `.coder/memory/agent-run-lifecycle.md`。
 
 ---
 

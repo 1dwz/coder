@@ -122,6 +122,72 @@
   → 不补这条 assistant 消息，**F5 之后用户在对话流里看不到答案**，只能在折叠的工具卡里找到。
   正文与 summary 相同时不补（否则同一段话两条气泡）。
 
+## 结论只显示一次（`summary` = 唯一结论）
+
+实测（2026-10-08，本机 7 次结束任务里 **6 次**）：模型在调用 `finish_task` 的**同一轮**
+先写一段 1200~2500 字正文，再把措辞不同的同类内容写进 `summary`。库里两份都留（正确，
+是审计事实），但**渲染层必须收敛成一份**，否则用户看到「正文气泡 + 工具行摘要 + 工具详情」
+三份结论。
+
+- **`summary` 是唯一结论**，渲染成默认展开的**结论卡**（`toolCards.jsx::FinishCard`）；
+  同轮正文折叠成一行「过程叙述」可展开（`messages.jsx::ProcessNote`）。
+- **两条渲染路径都要折叠**：本轮实时走 UI blocks（`finishCard.js::findCollapsibleLiveTextIndexes`），
+  刷新后走 `messages`（`messageDecorate.js::findProcessTextIndexes`）。只做一条会重演
+  「实时看到的与刷新后不一致」——本仓最忌讳的一类缺陷。
+- 成功的 finish **不再渲染工具行**（结论就是那张卡）；失败/未收尾的照常渲染普通工具行。
+  判据是 `ok:true` **且** `finished:true`，与后端 `last_finish_summary` 同口径
+  （前端 `finishCard.js::isSuccessfulFinish`）。只认 `ok` 会把参数校验失败渲染成空结论卡。
+
+### 折叠边界：`crossedTool`（三种真实形态逼出来的，别再简化）
+
+判据必须**遍历每一次成功的 finish**（一个会话实测 1~3 次收尾；只看最后一次时 3 次收尾里
+2 次没折叠）。每次从该 finish 往回走：
+
+| 遇到的行 | 处置 |
+|---|---|
+| `tool` 结果行 | 置 `crossedTool = true`，继续 |
+| `assistant` 空正文（工具调用行） | 继续 |
+| `assistant` 有正文 且 `crossedTool === false` | **收下** |
+| `assistant` 有正文 但 `crossedTool === true` | **停** |
+| 其它 role（user / summary） | 停 |
+
+三种实测形态（改了判据必须同时跑这三条）：
+
+1. 正文 → 空 tool_calls 行 → finish（`120/121/122`）→ **要收**；
+2. 过场自述 → 收尾正文 → finish（`148/149/150`，中间无工具轮）→ **两条都收**；
+3. 过程简报 → 工具轮 → 收尾正文 → finish（`137…143/144/145`）→ **只收 143，137/140 不折**。
+
+放宽成「上一条 user 为止」会在真实会话里误标 38 行；收紧成「只认紧邻的纯文本气泡」会一条
+都折不到（实测 `process_text = 0`）。**本仓真实数据上正确值：逆向VIP 会话 finish=3 → 折叠 4 条。**
+
+- 护栏：`frontend/src/decorateMessages.test.mjs` 第 16 组 + `finishCard.test.mjs` 的流式组。
+  两条反向对照已实测会红：(a) 删掉 `crossedTool` 停判据 → 形态 3 红；
+  (b) 只处理最后一次 finish → 多轮用例红。
+- ⚠️ 测判据时**不要只断言第 0 条**：user 行被误标时界面看不出来（user 分支不读该字段），
+  但它是错的。用 `every((m) => m.process_text !== true)` 这类全量断言。
+
+## `summary` 是 HTML（不是 Markdown）
+
+工具 description（`crates/app/src/finish.rs`）要求模型用 HTML 写结论，可用内联 `style` +
+主题变量 + 一套预定义类名。落地链：`marked.parse` → `DOMPurify.sanitize` → **结论卡样式收口**。
+
+- **DOMPurify 实测行为**（2026-10-08，真实 Chromium，marked 18 + DOMPurify 3.4.15）：
+  内联 `style` **保留**（连 `position:fixed;inset:0;z-index:99999` 都留）、`var()` 可用；
+  `<style>` 标签**剥掉**、`<script>` / `onerror` / `javascript:` 清除。
+  即「安全」由 DOMPurify 负责，「不脱离卡片布局」必须**自己收口**。
+- 收口实现 `frontend/src/finishCard.js::stripUnsafeStyleProps`：按属性名剥掉
+  `position` / `inset` / `top|right|bottom|left` / `z-index` / `float` / `transform` /
+  `animation` / `transition` / `filter` 等，其余声明与 `var()` 原样保留；去掉 `!important`。
+  由 `markdown.jsx::MarkdownBody` 的 `styleGuard` 在渲染后调用。
+- 类名清单**三方一致**（后端 description / `finishCard.js::CONCLUSION_CLASS_NAMES` /
+  `styles.css` 的 `.conclusion-body .fcon-*`），`finishCard.test.mjs` 用**边界匹配**钉住。
+  漂移是静默失效（界面不报错，只是类名没有样式）。
+  ⚠️ 判据不能用 `css.includes('.fcon-kpis')`：改名成 `.fcon-kpis-REMOVED` 时子串判定
+  **仍然通过**——反向对照当场抓到过这个假绿，必须用 `\.name(?![\w-])`。
+- `summary` 上限 `finish.rs::MAX_SUMMARY_CHARS = 8000`：HTML 比纯文本多占约 30%~60%，
+  4000 会把正常规模的卡片拦腰截断（标签不闭合 → 版式坏掉）。上界仍必须有（该结果会随每轮请求重复进上下文）。
+- 模型仍可能把 HTML 包进 ```html 围栏 → `unwrapCodeFence` 剥掉外壳，否则渲染成一整块源码。
+
 ## 用假 LLM 端到端驱动 `run_chat`（测试装配）
 
 `agent/tests.rs` 末尾的 `stub_llm(...)` 是**唯一**能在不依赖外部网关的情况下跑进主循环的装配
