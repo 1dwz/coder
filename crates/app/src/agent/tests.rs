@@ -3547,3 +3547,217 @@ async fn 子代理调用提问工具被明确拒绝而不是挂到超时() {
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// 端到端：真实 `run_chat` + 假上游，验证「输出不完整」被补救
+// ---------------------------------------------------------------------------
+//
+// 这两条对应用户报的两类故障，钉的是**任务最终交付了什么**而不是某个内部函数：
+// 假上游在 SSE 上做手脚（断开 / 只给思考），真跑 `spawn_run` 走完整链路。
+
+/// 带 `finish_reason` 的正常收尾（用于收尾）。
+fn sse_done(text: &str) -> String {
+    sse_body(&[serde_json::json!({
+        "choices": [{"delta": {"content": text}, "finish_reason": "stop"}]
+    })])
+}
+
+/// **断流（无 `finish_reason` / `[DONE]`）** 的 SSE：正文只发一半就结束连接。
+fn sse_broken(text: &str) -> String {
+    let mut out = String::new();
+    out.push_str("data: ");
+    out.push_str(&serde_json::json!({"choices":[{"delta":{"content":text}}]}).to_string());
+    out.push_str("\n\n");
+    // 故意不补 finish_reason，也不补 [DONE]
+    out
+}
+
+/// 只发思考、不补正文与结束信号的 SSE（「输出只有思考内容」）。
+fn sse_reasoning_only(reasoning: &str) -> String {
+    let mut out = String::new();
+    out.push_str("data: ");
+    out.push_str(
+        &serde_json::json!({"choices":[{"delta":{"reasoning_content":reasoning}}]}).to_string(),
+    );
+    out.push_str("\n\n");
+    out.push_str("data: ");
+    out.push_str(&serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]}).to_string());
+    out.push_str("\n\n");
+    out
+}
+
+/// 断流之后模型接着写完：**交付物是拼接后的完整正文**，且半截内容不重复。
+///
+/// 为何必须拼：前端在流式阶段已经逐 token 显示了前半段，`done` 事件的权威全文
+/// 若只有后半段，界面上就会出现「前半段 + 后半段」而 DB 只存后半段——
+/// 刷新后正文从中间开始，这正是「输出一半截断」的一种变体。
+#[tokio::test]
+async fn 流式断流后自动续写且交付拼接全文() {
+    let (state, dir) = test_state("stream-break-continue");
+    let stub = stub_llm(vec![
+        sse_broken("第一段正文。"),
+        sse_done("第二段正文。"),
+        // 追问「未 finish」之后模型直接结束
+        sse_finish_task(None, "第一段正文。第二段正文。"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (_, run_id) = session_with_run(&state, &dir, "写一段话");
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    let reqs = stub.requests().len();
+    assert!(
+        reqs >= 2,
+        "断流后必须自动再发一次请求（旧行为：补一个 Done 就当模型说完了）: {reqs}"
+    );
+    // 第二次请求必须带上「继续写」的提示，且上下文里有第一段（模型才知道从哪续）
+    assert!(
+        stub.contents_of(1, "user").contains("接着往下写")
+            || stub.contents_of(1, "user").contains("续写"),
+        "续写提示必须发给模型: {:?}",
+        stub.contents_of(1, "user")
+    );
+    assert!(
+        stub.contents_of(1, "assistant").contains("第一段正文。"),
+        "半截正文必须留在上下文里（否则模型不知道从哪接）: {:?}",
+        stub.contents_of(1, "assistant")
+    );
+
+    let after = state.db.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(after.status, "done", "续写成功后任务应当完成: {after:?}");
+    // 交付物必须是**拼接后的完整正文**（半截 + 续写），不是只有后半段
+    let plain: Vec<String> = state
+        .db
+        .list_messages(&after.session_id)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == "assistant" && m.tool_calls.is_none())
+        .filter_map(|m| m.content.clone())
+        .collect();
+    assert!(
+        plain.iter().any(|c| c == "第一段正文。第二段正文。"),
+        "交付物必须是拼接后的完整正文: {plain:?}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **只输出思考、没有正文**：必须自动追问要点正文，最终交付正文而不是空手收尾。
+///
+/// 旧行为把它当「空轮」，追问文案是「你没有输出任何内容」——与模型看到的事实不符
+/// （它写了一整段思考），于是往往再想一遍还是不写正文；追问用尽后任务甚至记 error。
+#[tokio::test]
+async fn 只输出思考时追问正文并交付() {
+    let (state, dir) = test_state("reasoning-only");
+    let stub = stub_llm(vec![
+        sse_reasoning_only("让我先想想……"),
+        sse_finish_task(Some("正文来了。"), "正文来了。"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (_, run_id) = session_with_run(&state, &dir, "回答一个问题");
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    assert!(
+        stub.requests().len() >= 2,
+        "只有思考时必须自动追问正文（旧行为：当成空轮或直接收尾）"
+    );
+    let second = stub.contents_of(1, "user");
+    assert!(
+        second.contains("没有任何正文") || second.contains("直接给出正文"),
+        "追问必须明确要正文，而不是笼统说「你没输出任何内容」: {second:?}"
+    );
+
+    let after = state.db.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(after.status, "done", "{after:?}");
+    // 断言口径：带 `finish_task` 的收尾轮把正文与 tool_calls 写在同一行 assistant 上，
+    // 因此不能只看「无 tool_calls 的 assistant 行」（那会把正文本身筛掉）。
+    let delivered: Vec<String> = state
+        .db
+        .list_messages(&after.session_id)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.content.clone())
+        .collect();
+    assert!(
+        delivered.iter().any(|c| c == "正文来了。"),
+        "最终必须交付正文: {delivered:?}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 追问上限：上游一直只给思考时必须**有界收尾**（记 error、给出原因），不得无声打转。
+///
+/// 反向对照：把 `MAX_CONTINUES` 的判据去掉（改成无条件 continue）→ 本用例会挂住。
+#[tokio::test]
+async fn 持续只有思考时有界收尾() {
+    let (state, dir) = test_state("reasoning-only-bounded");
+    // 永远只回思考（脚本耗尽后 stub 回一条兜底正文，但我们提前断言终态）
+    let script: Vec<String> = (0..8).map(|_| sse_reasoning_only("又想了想……")).collect();
+    let stub = stub_llm(script).await;
+    point_at_stub(&state, &stub);
+    let (_, run_id) = session_with_run(&state, &dir, "一个问题");
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    let after = state.db.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(
+        after.status, "error",
+        "追问用尽后必须以可解释的失败收尾，而不是无声停住: {after:?}"
+    );
+    assert!(
+        after.error.as_deref().is_some_and(|e| e.contains("思考")),
+        "失败原因要写明「只输出了思考」: {:?}",
+        after.error
+    );
+    let reqs = stub.requests().len();
+    assert!(
+        reqs <= MAX_CONTINUES as usize + 3,
+        "追问次数必须有界（含初次与 finish 追问）: {reqs} 次请求"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 断流发生在**建立阶段之后、首包之前**（什么都没收到）时：重发本轮流，零代价。
+///
+/// 与「已收到部分」分开的意义：那种情形重发会双写正文，这种不会——
+/// 若两者混为一谈，要么丢内容（都续写，模型看到空上下文），要么双写。
+#[tokio::test]
+async fn 断流且无输出时重发本轮() {
+    let (state, dir) = test_state("stream-break-empty");
+    // 一条 data 行都不给结束信号（相当于首包后立刻断）——用空 SSE 体模拟
+    let stub = stub_llm(vec![String::new(), sse_finish_task(Some("好了"), "好了")]).await;
+    point_at_stub(&state, &stub);
+    let (_, run_id) = session_with_run(&state, &dir, "做件事");
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    let after = state.db.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(
+        after.status, "done",
+        "空断流后重发应当继续走完任务: {after:?}"
+    );
+    assert!(
+        stub.requests().len() >= 2,
+        "空断流必须重发本轮流（旧行为：补 Done → 空轮 → 空转）"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

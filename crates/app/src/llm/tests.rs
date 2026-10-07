@@ -623,6 +623,10 @@ fn 错误可重试性分类() {
     }
     .is_retryable());
     assert!(LlmError::Server("x".into()).is_retryable());
+    assert!(
+        LlmError::Incomplete("x".into()).is_retryable(),
+        "流式响应不完整必须可重试（旧实现把断流当正常结束，一字都不重试）"
+    );
     assert!(!LlmError::Overflow("x".into()).is_retryable());
     assert!(!LlmError::Auth("x".into()).is_retryable());
     assert!(!LlmError::Parse("x".into()).is_retryable());
@@ -876,27 +880,35 @@ fn sse事件边界切分() {
 async fn 非JSON的data行上报为流错误() {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(8);
     let mut unparsed = 0u32;
+    // 已出现过 SSE 结构 → 半截 JSON 属于「传断了」（Incomplete，可补救），
+    // 不是「上游换了个协议」（Upstream，重试无意义）。
+    let mut progress = StreamProgress {
+        saw_any_sse: true,
+        ..StreamProgress::default()
+    };
 
     // HTML 错误页（HTTP 200 但正文非 SSE）
     let raw = b"data: <html><body>502 Bad Gateway</body></html>\n\n";
-    let keep = emit_sse_event(&tx, raw, &mut unparsed).await;
+    let keep = emit_sse_event(&tx, raw, &mut unparsed, &mut progress).await;
     assert_eq!(unparsed, 1, "应计入未解析次数");
     match rx.recv().await {
-        Some(Err(LlmError::Upstream(msg))) => {
+        Some(Err(LlmError::Incomplete(msg))) => {
             assert!(msg.contains("无法解析"), "应说明无法解析: {msg}");
             assert!(msg.contains("502 Bad Gateway"), "应带片段便于定位: {msg}");
         }
-        other => panic!("首次解析失败应上报 Upstream 错误，实际: {other:?}"),
+        other => panic!("首次解析失败应上报可重试的流错误，实际: {other:?}"),
     }
-    // 首次解析失败即停流（返回 false）：流内容已不可信，继续读只会浪费时间
-    assert!(!keep, "首次上报后应返回 false 停止读取");
+    // 首次解析失败即停流（返回 Stop）：流内容已不可信，继续读只会浪费时间
+    assert_eq!(keep, EmitOutcome::Stop, "首次上报后应停止读取");
 
     // 心跳/注释（无 data 行）不应计入
     let mut unparsed2 = 0u32;
+    let mut progress2 = StreamProgress::default();
     let (tx2, _rx2) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(8);
-    let keep2 = emit_sse_event(&tx2, b": keep-alive\n\n", &mut unparsed2).await;
+    let keep2 = emit_sse_event(&tx2, b": keep-alive\n\n", &mut unparsed2, &mut progress2).await;
     assert_eq!(unparsed2, 0, "无 data 行的注释不应计入未解析");
-    assert!(keep2);
+    assert_eq!(keep2, EmitOutcome::Continue);
+    assert!(!progress2.saw_any_sse, "注释行不构成「这是 SSE」的证据");
 }
 
 /// 合法的 chunk 与 [DONE] 行为不变（回归）。
@@ -904,21 +916,36 @@ async fn 非JSON的data行上报为流错误() {
 async fn 合法data行与DONE行为不变() {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(8);
     let mut unparsed = 0u32;
+    let mut progress = StreamProgress::default();
     let chunk = br#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":""}]}"#;
     let mut raw = chunk.to_vec();
     raw.extend_from_slice(b"\n\n");
-    let keep = emit_sse_event(&tx, &raw, &mut unparsed).await;
-    assert!(keep);
+    let keep = emit_sse_event(&tx, &raw, &mut unparsed, &mut progress).await;
+    assert_eq!(keep, EmitOutcome::Continue);
     assert_eq!(unparsed, 0, "合法 chunk 不应计入未解析");
+    assert!(
+        !progress.finished(),
+        "finish_reason 为空串不算结束信号（网关的非结束 chunk 常带空串）"
+    );
+    assert!(progress.saw_any_sse, "合法 data 行构成「这是 SSE」的证据");
     match rx.recv().await {
         Some(Ok(StreamEvent::Delta { text })) => assert_eq!(text, "hi"),
         other => panic!("应解析出 Delta，实际: {other:?}"),
     }
-    // [DONE] → Done 事件且返回 false（停流）
+    // 带 finish_reason 的 chunk → progress 记下「上游说完了」
+    let mut progress2 = StreamProgress::default();
+    let mut unparsed2 = 0u32;
+    let (tx2, _rx2) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(8);
+    let raw2 = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    emit_sse_event(&tx2, raw2, &mut unparsed2, &mut progress2).await;
+    assert!(progress2.finished(), "finish_reason 就是结束信号");
+    // [DONE] → Done 事件且 Stop（停流）
     let mut unparsed3 = 0u32;
+    let mut progress3 = StreamProgress::default();
     let (tx3, mut rx3) = tokio::sync::mpsc::channel::<Result<StreamEvent, LlmError>>(8);
-    let keep3 = emit_sse_event(&tx3, b"data: [DONE]\n\n", &mut unparsed3).await;
-    assert!(!keep3, "[DONE] 应返回 false 停止读取");
+    let keep3 = emit_sse_event(&tx3, b"data: [DONE]\n\n", &mut unparsed3, &mut progress3).await;
+    assert_eq!(keep3, EmitOutcome::Stop, "[DONE] 应停止读取");
+    assert!(progress3.finished(), "[DONE] 就是结束信号");
     assert!(matches!(rx3.recv().await, Some(Ok(StreamEvent::Done))));
 }
 
@@ -1554,4 +1581,487 @@ async fn 最近一次调用读数分模式且脱敏截断() {
     let ok = last_llm_call().expect("应有读数");
     assert!(ok.ok && ok.error.is_none() && ok.attempts == 1);
     assert_eq!(ok.mode, "chat");
+}
+
+// ---------------------------------------------------------------------------
+// 200 + 非 JSON 正文的兼容（用户报的第 1 类故障）
+// ---------------------------------------------------------------------------
+
+/// 纯文本正文：HTTP 200 但既不是 JSON 也不是 SSE 时，**当正文用**。
+///
+/// 旧行为是 `LlmError::Parse` → `recovery() = GiveUp` → 任务立刻判死，
+/// 而正文其实是一段可用的模型回答（异构网关直通不守协议的后端就会这样）。
+#[test]
+fn 非JSON纯文本当作正文() {
+    let reply = parse_reply("你好，这是纯文本回复。").expect("纯文本应被接纳为正文");
+    assert_eq!(
+        reply.message.content.as_deref(),
+        Some("你好，这是纯文本回复。")
+    );
+    assert!(reply.finish_reason.is_none(), "没有协议层结束原因");
+    assert!(reply.usage.is_none());
+
+    // 前后空白要去掉（网关常带换行包一层）
+    let reply = parse_reply("\n\n  ok  \n").unwrap();
+    assert_eq!(reply.message.content.as_deref(), Some("ok"));
+}
+
+/// 网关/代理错误页（短文本 + 特征措辞）**不**当正文：按瞬时故障报，让退避重试接手。
+///
+/// 这条是「不能一律当正文」的那一侧：真把 HTML 错误页塞进上下文，
+/// 模型会把它当成用户输入来回答，故障被伪装成一次成功的对话。
+#[test]
+fn 网关错误页按瞬时故障报且可重试() {
+    for body in [
+        "<html><body>502 Bad Gateway</body></html>",
+        "upstream connect error or disconnect/reset before headers",
+        "Service Unavailable: no healthy upstream",
+    ] {
+        let e = parse_reply(body).unwrap_err();
+        assert!(e.is_retryable(), "错误页必须可重试：{e}");
+        assert_eq!(e.recovery(), Recovery::RetryAsIs, "{body}");
+        assert!(
+            !body.is_empty() && e.to_string().contains("不是 JSON"),
+            "应说明「不是 JSON」便于排障：{e}"
+        );
+    }
+    // 长文本即使含特征词也当正文（长度上限把误判面收窄）
+    let long = format!(
+        "{} cloudflare {}",
+        "正常正文".repeat(80),
+        "正常正文".repeat(20)
+    );
+    let reply = parse_reply(&long).expect("超长正文不得被误判成错误页");
+    assert!(reply
+        .message
+        .content
+        .as_deref()
+        .is_some_and(|c| c.contains("cloudflare")));
+}
+
+/// SSE 正文（网关无视 `stream:false` 直接回整轮 SSE）：折叠出回复，而不是报解析失败。
+#[test]
+fn 非流式路径收到SSE正文时折叠出回复() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"第一段\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"第二段\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let reply = parse_reply(body).expect("SSE 正文应被折叠");
+    assert_eq!(reply.message.content.as_deref(), Some("第一段第二段"));
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+
+    // 带工具的 SSE 正文（同一折叠路径）
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",",
+        "\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+    );
+    let reply = parse_reply(body).unwrap();
+    let calls = reply.message.tool_calls.expect("工具调用应被还原");
+    assert_eq!(calls[0].function.name, "read_file");
+
+    // 是 SSE 但一条 data 行都解析不出 → 可重试的上游故障（不得当纯文本正文用：
+    // 半截 JSON 当正文会送进上下文，比报错坏得多）
+    let e = parse_reply("data: {\"choices\":[{\"delta\":{\"content\"").unwrap_err();
+    assert!(e.is_retryable(), "{e}");
+}
+
+/// 信封形状（`{"data":{choices…}}` / `{"result":…}`）：拆一层后仍能取到正文。
+#[test]
+fn 信封形状的JSON仍能解析出正文() {
+    let body = r#"{"data":{"choices":[{"message":{"role":"assistant","content":"包了一层"},"finish_reason":"stop"}]}}"#;
+    let reply = parse_reply(body).expect("信封形状应被拆开解析");
+    assert_eq!(reply.message.content.as_deref(), Some("包了一层"));
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+
+    let body =
+        r#"{"result":{"choices":[{"message":{"content":"result 信封"},"finish_reason":"stop"}]}}"#;
+    let reply = parse_reply(body).unwrap();
+    assert_eq!(reply.message.content.as_deref(), Some("result 信封"));
+}
+
+/// `choices[].text`（旧版 text-completions 形状）也要取到正文：
+/// 只看 `message.content` 时，这种网关会返回「空回复」。
+#[test]
+fn 旧版text形状取出正文() {
+    let body = r#"{"choices":[{"text":"旧形状正文","finish_reason":"stop"}]}"#;
+    let reply = parse_reply(body).unwrap();
+    assert_eq!(reply.message.content.as_deref(), Some("旧形状正文"));
+    assert_eq!(reply.finish_reason.as_deref(), Some("stop"));
+}
+
+/// 200 + 空体：按瞬时故障（可重试），不得当成「模型回了空消息」。
+#[test]
+fn 空响应体按瞬时故障() {
+    for body in ["", "   ", "\n"] {
+        let e = parse_reply(body).unwrap_err();
+        assert!(e.is_retryable(), "空体应可重试：{e}");
+    }
+}
+
+/// 二进制/乱码不得当正文（可打印率下限）。
+#[test]
+fn 乱码不当正文() {
+    let mut junk = String::new();
+    for _ in 0..20 {
+        junk.push('\u{1}');
+        junk.push('\u{2}');
+    }
+    let e = parse_reply(&junk).unwrap_err();
+    assert!(
+        matches!(e, LlmError::Parse(_)),
+        "乱码应报 Parse（重试也没用）：{e}"
+    );
+}
+
+/// 非流式调用：200 + 纯文本 → 真 `chat_with_retry` 直接拿到正文（一次请求，不重试）。
+#[tokio::test]
+async fn 真实重试循环里纯文本直接当正文() {
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h2 = hits.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let h = h2.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                // 关键：200 + text/plain（不是 JSON）
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                    "纯文本答案",
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = LlmConfig {
+        base_url: format!("http://{addr}/v1"),
+        api_key: "k".into(),
+        model: "m-text".into(),
+        context_window: 0,
+        max_tokens: 0,
+        vision: false,
+        session_id: String::new(),
+        thinking: crate::thinking::Plan::follow(),
+    };
+    let reply = chat_with_retry(&build_client(), &cfg, &one_message(), &[])
+        .await
+        .expect("200 + 纯文本必须被接纳，而不是判 Parse 失败");
+    assert_eq!(reply.message.content.as_deref(), Some("纯文本答案"));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "不该为重试再打一次（本来就是成功）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 流式不完整（用户报的第 2 类故障）
+// ---------------------------------------------------------------------------
+
+/// SSE 流回复体（可指定是否带结束信号）。
+#[allow(dead_code)]
+fn sse_response(body: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+/// 起一个只回**同一段 SSE 正文**的假上游，返回其 base_url 与请求计数。
+/// 用正文而非 `Response`（后者持有 `Body`，不可 Clone，装不进闭包状态）。
+async fn stub_upstream(body: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::response::IntoResponse;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h2 = hits.clone();
+    let text = body.to_string();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let h = h2.clone();
+            let t = text.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], t).into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/v1"), hits)
+}
+
+fn stream_cfg(base_url: String) -> LlmConfig {
+    LlmConfig {
+        base_url,
+        api_key: "k".into(),
+        model: "m-stream".into(),
+        context_window: 0,
+        max_tokens: 0,
+        vision: false,
+        session_id: String::new(),
+        thinking: crate::thinking::Plan::follow(),
+    }
+}
+
+/// **断流必须报错**：SSE 有正文但既无 `finish_reason` 也无 `[DONE]` 就断开时，
+/// 通道里必须是 `Incomplete` 而不是一个假的 `Done`。
+///
+/// 这是「输出一半就没有了」被当成功交付的根源：旧实现无条件补 `Done`。
+#[tokio::test]
+async fn 流式无结束信号时上报不完整() {
+    // 注意：没有 finish_reason，也没有 [DONE]
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"前半句\"}}]}\n\n";
+    let (base, hits) = stub_upstream(body).await;
+    let mut rx = chat_stream(&build_client(), &stream_cfg(base), &one_message(), &[])
+        .await
+        .expect("建立应当成功（HTTP 200）");
+
+    let mut deltas = String::new();
+    let mut err = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            Ok(StreamEvent::Delta { text }) => deltas.push_str(&text),
+            Ok(StreamEvent::Done) => panic!("断流不得补 Done（那会把半截正文当模型说完了）"),
+            Ok(_) => {}
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        }
+    }
+    assert_eq!(deltas, "前半句", "半截正文仍要先送达（由上层决定续写）");
+    let e = err.expect("无结束信号必须上报错误");
+    assert!(
+        matches!(e, LlmError::Incomplete(_)),
+        "应报 Incomplete（可重试且走续写），实际 {e}"
+    );
+    assert!(e.is_retryable(), "{e}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// 正常结束（带 `finish_reason`）不得被误判成断流——否则每次请求都白重试一轮。
+#[tokio::test]
+async fn 有结束信号时不报不完整() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"完整回答\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    let (base, _hits) = stub_upstream(body).await;
+    let mut rx = chat_stream(&build_client(), &stream_cfg(base), &one_message(), &[])
+        .await
+        .unwrap();
+    let mut saw_done = false;
+    let mut err = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            Ok(StreamEvent::Done) => saw_done = true,
+            Err(e) => err = Some(e),
+            _ => {}
+        }
+    }
+    assert!(err.is_none(), "有 finish_reason 就是正常结束：{err:?}");
+    assert!(saw_done, "正常结束必须补 Done");
+}
+
+/// `[DONE]` 单独出现（无 finish_reason）也算正常结束——很多网关只发这个。
+#[tokio::test]
+async fn 仅DONE也算正常结束() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"内容\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (base, _hits) = stub_upstream(body).await;
+    let mut rx = chat_stream(&build_client(), &stream_cfg(base), &one_message(), &[])
+        .await
+        .unwrap();
+    let mut err = None;
+    let mut saw_done = false;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            Ok(StreamEvent::Done) => saw_done = true,
+            Err(e) => err = Some(e),
+            _ => {}
+        }
+    }
+    assert!(err.is_none(), "只有 [DONE] 也是正常结束：{err:?}");
+    assert!(saw_done);
+}
+
+/// 流式请求收到**完整 JSON**（网关无视 `stream:true`）：当作完整答案拆成事件，
+/// 而不是「SSE 里没有 data 行」被静默丢掉（用户看到任务莫名结束、没有正文）。
+#[tokio::test]
+async fn 流式收到完整JSON时按事件下发() {
+    use axum::extract::State as AxumState;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Cfg(Arc<Mutex<Vec<bool>>>); // 每次请求的 body 是否带 stream:true
+
+    async fn handler(
+        AxumState(c): AxumState<Cfg>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        c.0.lock().unwrap().push(
+            body.get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        );
+        // 关键：无论请求怎么要，都回一个完整的非流式 JSON
+        axum::Json(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "非流式答案"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+        }))
+        .into_response()
+    }
+
+    let seen = Cfg(Arc::new(Mutex::new(Vec::new())));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut rx = chat_stream(
+        &build_client(),
+        &stream_cfg(format!("http://{addr}/v1")),
+        &one_message(),
+        &[],
+    )
+    .await
+    .expect("建立成功");
+    let mut message = ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    };
+    let (mut usage, mut finish) = (None, None);
+    while let Some(ev) = rx.recv().await {
+        let ev = ev.expect("兼容路径不得产生错误事件");
+        fold_stream_into(&mut message, &mut usage, &mut finish, &ev);
+    }
+    assert_eq!(
+        message.content.as_deref(),
+        Some("非流式答案"),
+        "完整 JSON 的正文必须送达（旧实现：静默丢掉 → 任务成功但正文为空）"
+    );
+    assert_eq!(finish.as_deref(), Some("stop"), "finish_reason 也要送达");
+    assert_eq!(usage.map(|u| u.total_tokens), Some(7), "usage 也要送达");
+    assert!(
+        seen.0.lock().unwrap().iter().all(|b| *b),
+        "请求侧仍必须发 stream:true（兼容不能靠改请求）"
+    );
+}
+
+/// 流式请求收到纯文本：按正文拆成事件下发（与上面同一条兼容阶梯）。
+#[tokio::test]
+async fn 流式收到纯文本时按正文下发() {
+    let (base, _hits) = stub_upstream("纯文本的流式响应").await;
+    let mut rx = chat_stream(&build_client(), &stream_cfg(base), &one_message(), &[])
+        .await
+        .unwrap();
+    let mut message = ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    };
+    let (mut usage, mut finish) = (None, None);
+    while let Some(ev) = rx.recv().await {
+        let ev = ev.expect("纯文本不得产生错误事件");
+        fold_stream_into(&mut message, &mut usage, &mut finish, &ev);
+    }
+    assert_eq!(message.content.as_deref(), Some("纯文本的流式响应"));
+}
+
+/// 流式请求收到**网关错误页**：必须报可重试错误，不得把 HTML 当正文喂给模型。
+#[tokio::test]
+async fn 流式收到错误页时上报可重试错误() {
+    let (base, _hits) =
+        stub_upstream("<html><head><title>502 Bad Gateway</title></head></html>").await;
+    let mut rx = chat_stream(&build_client(), &stream_cfg(base), &one_message(), &[])
+        .await
+        .unwrap();
+    let mut content = String::new();
+    let mut err = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            Ok(StreamEvent::Delta { text }) => content.push_str(&text),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(content.is_empty(), "错误页不得作为正文送达：{content:?}");
+    let e = err.expect("应上报错误");
+    assert!(e.is_retryable(), "错误页应可重试：{e}");
+}
+
+/// `data_line_at`：只在**行首**命中，且对任意切分点都成立。
+#[test]
+fn data行判定只看行首() {
+    // 行首
+    assert!(data_line_at(b"data: {}\n\n", 0));
+    assert!(data_line_at(b": hi\n\ndata: {}\n\n", 0));
+    // 非行首（JSON 正文里的子串）不算
+    assert!(!data_line_at(br#"{"note":"data: not sse"}"#, 0));
+    assert!(!data_line_at(b"xdata: y", 0));
+    // 首个 `data:` 前无换行、但它就是文件开头
+    assert!(data_line_at(b"data:", 0));
+    // 增量扫描：任意切分点都必须能判出来（含被切断的 `\ndata:`）。
+    //
+    // 必须按**真实调用契约**模拟：`buf` 是同一段累积缓冲（`extend_from_slice`），
+    // `from` = 上次扫描结束时的 buf.len()。把每块当成独立缓冲去扫是另一个契约
+    // （“每次给新缓冲”）——那样回退窗口根本无从谈起。
+    let full = b": keep-alive\n\ndata: {\"a\":1}\n\n";
+    for split in 0..=full.len() {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut scanned = 0usize;
+        let mut found = false;
+        for chunk in [&full[..split], &full[split..]] {
+            buf.extend_from_slice(chunk);
+            if data_line_at(&buf, scanned) {
+                found = true;
+            }
+            scanned = buf.len();
+        }
+        assert!(found, "split={split} 未能判出 SSE");
+    }
+    // 反向对照：没有 data 行的正文判不出来
+    let json = b"{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}";
+    assert!(!data_line_at(json, 0));
 }

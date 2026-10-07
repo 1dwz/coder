@@ -848,8 +848,12 @@ async fn run_exec(
 
     // 溢出/中断自恢复配额：两档各自一次（见 `RecoveryBudget`）
     let mut recovery = compaction::RecoveryBudget::default();
-    // 输出截断（finish_reason=length）自动续写标记：整轮对话内仅允许一次
-    let mut continued_once = false;
+    // 输出未完成时的「续写」预算（截断与流中断共用，整轮对话内最多 `MAX_CONTINUES` 次）
+    let mut continues_used: u32 = 0;
+    // 续写前已交付的半截正文。交付与落库的是「半截 + 续写」拼起来的**完整内容**：
+    // 旧实现只交付续写那一段，前半段只存在于事件流里（终态一回收就彻底消失），
+    // 用户看到的就是「回答从中途开始」——与「输出一半就没有了」是同一类缺陷。
+    let mut carry = String::new();
     // 空轮（无工具调用且无正文）追问标记：整轮对话内仅允许一次，防止与模型互相空转
     let mut empty_round_retried = false;
     // 模型只吐正文、未调用 finish_task 就停下来：追问一次，要求它继续干活或显式结束。
@@ -922,23 +926,46 @@ async fn run_exec(
             None => return None, // DB 故障或错误已上报
         };
         let truncated = finish_reason.as_deref() == Some("length");
+        // 上游没给出结束信号就断流（`llm::spawn_stream_reader` 投递 Incomplete）。
+        // 与截断同类处置（都不能当成模型说完了），但提示文案不同：
+        // 截断是本地 max_tokens 小了，断流是链路被掐断，模型该做的事不一样。
+        let broken = finish_reason.as_deref() == Some(INCOMPLETE_REASON);
+        // 正常结束但只有思考、没有正文（推理模型把预算花在思考上，或上游在思考阶段收尾）。
+        // 旧实现把它当「空轮」，追问文案是「你没有输出任何内容」——与模型看到的事实不符
+        // （它明明写了很长的思考），于是往往再想一遍还是不写正文。
+        let reasoning_only = finish_reason.as_deref() == Some(REASONING_ONLY_REASON);
+        // 本轮「模型还没说完」：三者共用「把已收到的内容留下 + 追问续写」的处置。
+        let unfinished = truncated || broken || reasoning_only;
+        // 对应的续写提示（按原因分开：同一句话不能在两种故障下都成立）
+        let continue_hint = if broken {
+            STREAM_BREAK_HINT
+        } else if reasoning_only {
+            REASONING_ONLY_HINT
+        } else {
+            TRUNCATION_HINT
+        };
 
         if let Some(calls) = &message.tool_calls {
             if !calls.is_empty() {
-                // 截断的工具调用参数不可信（JSON 可能被切断）：不执行，提示模型精简后重发（整轮限一次）
-                if truncated {
-                    if continued_once {
-                        let msg = "模型输出因 max_tokens 上限被截断（finish_reason=length），工具调用不完整，已停止。请调大模型 max_tokens 配置后重试";
+                // 截断/中断的工具调用参数不可信（JSON 可能被切断）：不执行，提示模型精简后重发（整轮限次）
+                if truncated || broken {
+                    if continues_used >= MAX_CONTINUES {
+                        let msg = "模型输出因 max_tokens 上限或上游中断而未完成，工具调用不完整，已停止。请调大模型 max_tokens 配置、或检查上游服务后重试";
                         let _ = sink.emit(&ChatEvent::error(msg));
                         return None;
                     }
-                    continued_once = true;
+                    continues_used += 1;
+                    // 本轮已吐出的正文同样属于「已交付内容」，进 carry（不能只丢工具调用而忘正文）
+                    carry.push_str(message.content.as_deref().unwrap_or(""));
                     tracing::warn!(
-                        "工具调用输出被截断（finish_reason=length），丢弃不完整调用并提示模型重发"
+                        run = %sink.run_id(),
+                        broken,
+                        used = continues_used,
+                        "工具调用未完成（截断/上游中断），丢弃不完整调用并提示模型重发"
                     );
                     messages.push(ChatMessage {
                         role: "user".into(),
-                        content: Some(TRUNCATION_HINT.into()),
+                        content: Some(continue_hint.into()),
                         tool_calls: None,
                         tool_call_id: None,
                         images: Vec::new(),
@@ -1027,7 +1054,7 @@ async fn run_exec(
         //
         // 处理：先原地重问一次（把空轮如实记进上下文，让模型接着产出）；仍然空轮则
         // 明确以 error 收尾，让前端显示失败原因而不是伪装成完成。
-        if message.content.as_deref().unwrap_or("").trim().is_empty() && !truncated {
+        if message.content.as_deref().unwrap_or("").trim().is_empty() && !unfinished {
             if !empty_round_retried {
                 empty_round_retried = true;
                 tracing::warn!(
@@ -1054,41 +1081,89 @@ async fn run_exec(
         // 无工具调用：这不再是「最终回答」。模型必须显式调用 finish_task 才能结束。
         // 正文仍要落库（用户已经在流式阶段看到了），然后追问它继续干活或 finish。
         let text = message.content.unwrap_or_default();
-        if truncated {
-            if !continued_once {
-                continued_once = true;
-                tracing::warn!("输出被截断（finish_reason=length），自动提示模型继续");
-                messages.push(ChatMessage {
-                    role: "assistant".into(),
-                    content: Some(text.clone()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                    images: Vec::new(),
-                });
+        // 追问次数已用尽却仍「没说完整」：**以失败收尾**，不再落入下面的「按完成结束」。
+        //
+        // 为何不能继续往下走：下端默认把正文当交付物（`return Some(text)`），而此时
+        // `text` 要么是半截、要么是空串——前者会把截断当成功，后者会给出一个
+        // **空白且状态为 done** 的任务（用户什么也看不到，日志一切正常）。
+        let mut exhausted = false;
+        if unfinished {
+            if continues_used < MAX_CONTINUES {
+                continues_used += 1;
+                // 半截正文先进 carry：交付与落库必须是拼起来的完整内容（见 carry 声明处）。
+                // 只有思考内容时 `text` 为空——那就什么都不带，只把追问交给模型。
+                if !text.is_empty() {
+                    carry.push_str(&text);
+                    messages.push(ChatMessage {
+                        role: "assistant".into(),
+                        content: Some(text.clone()),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        images: Vec::new(),
+                    });
+                    msg_ids.push(None);
+                }
+                tracing::warn!(
+                    run = %sink.run_id(),
+                    truncated,
+                    broken,
+                    reasoning_only,
+                    used = continues_used,
+                    max = MAX_CONTINUES,
+                    "本轮输出未完成，已提示模型接着写"
+                );
                 messages.push(ChatMessage {
                     role: "user".into(),
-                    content: Some(TRUNCATION_HINT.into()),
+                    content: Some(continue_hint.into()),
                     tool_calls: None,
                     tool_call_id: None,
                     images: Vec::new(),
                 });
-                msg_ids.push(None);
                 msg_ids.push(None);
                 continue;
             }
-            let _ = sink.emit(&ChatEvent::error(
-                "模型输出因 max_tokens 上限被截断（finish_reason=length），回复可能不完整。请调大模型 max_tokens 配置",
-            ));
+            exhausted = true;
+            let _ = sink.emit(&ChatEvent::error(if broken {
+                "上游连续在未给出结束信号（finish_reason / [DONE]）前断开连接，已交付目前收到的内容；回复可能不完整。请重试，或检查上游服务状态"
+            } else if reasoning_only {
+                "模型只输出了思考内容、没有正文（已自动追问仍未改善）。请重试，或检查该模型/上游对本次请求的支持情况"
+            } else {
+                "模型输出因 max_tokens 上限被截断（finish_reason=length），回复可能不完整。请调大模型 max_tokens 配置"
+            }));
         }
-        let assistant_msg = state.db.insert_message(
-            session_id,
-            NewMessage {
-                role: "assistant",
-                content: Some(&text),
-                ..NewMessage::default()
-            },
+        // 与续写拼接后才交付与落库（carry 为空时逐字节等同旧行为）。
+        //
+        // 注：`messages` 里保留的是「半截正文单独一条 assistant + 续写提示」
+        //（模型的上下文据此知道从哪里接着写），而 DB 行与返回给前端的是拼接结果——
+        // 两者只有这一点差异，且刷新后（由 DB 重建）看到的正是拼接后的完整正文。
+        let text = if carry.is_empty() {
+            text
+        } else {
+            format!("{carry}{text}")
+        };
+        // 空内容不得落成一条 assistant 行：DB 里多一条空行不会让用户看到任何东西，
+        // 却会让「已交付」与「什么都没说」在历史里变得一样（排查时无法区分）。
+        let assistant_msg = if text.is_empty() {
+            Ok(None)
+        } else {
+            state
+                .db
+                .insert_message(
+                    session_id,
+                    NewMessage {
+                        role: "assistant",
+                        content: Some(&text),
+                        ..NewMessage::default()
+                    },
+                )
+                .map(Some)
+        };
+        // 空内容时不落库（`Ok(None)`）——因此取 `Message` 引用要先展平两层 `Option`。
+        persist_usage(
+            state,
+            usage.as_ref(),
+            assistant_msg.as_ref().ok().and_then(|m| m.as_ref()),
         );
-        persist_usage(state, usage.as_ref(), assistant_msg.as_ref().ok());
         messages.push(ChatMessage {
             role: "assistant".into(),
             content: Some(text.clone()),
@@ -1096,7 +1171,16 @@ async fn run_exec(
             tool_call_id: None,
             images: Vec::new(),
         });
-        msg_ids.push(assistant_msg.as_ref().ok().map(|m| m.id));
+        msg_ids.push(
+            assistant_msg
+                .as_ref()
+                .ok()
+                .and_then(|m| m.as_ref().map(|m| m.id)),
+        );
+        // 续写次数用尽仍未完成：不落入下端的「按完成结束」（那会把半截/空内容当交付物）。
+        if exhausted {
+            return None;
+        }
         if !finish_nudge_retried {
             finish_nudge_retried = true;
             tracing::info!(
@@ -1570,6 +1654,21 @@ async fn execute_tool_round(
 /// 均走一次「按错误分档的恢复」（配额见 [`compaction::RecoveryBudget`]，两档各自一次）。
 /// 返回 `None` 表示客户端已断开或错误已上报（调用方应终止循环）。
 /// 上游未返回 usage 时第三个元素为 None（前端顶栏跳过本轮，不误报 0）。
+///
+/// # 流中断（无 `finish_reason` / `[DONE]`）的处理
+///
+/// 这是用户报的「输出一半截断」与「只输出思考内容」两类故障的根因：旧实现把
+/// 连接关闭一律当正常结束，于是半截正文（或只有思考块的空正文）被当成
+/// 「模型说完了」写进历史。现在按**已经收到了多少内容**分两种情形：
+///
+/// - **什么都没收到**：重发本轮流，零代价（已转发给前端的事件为空，重发不会双写）。
+/// - **已收到部分输出**：**不能重发**——前半段已经逐 token 转发给前端并落了事件，
+///   重发会让同一段文字在界面上再出现一遍（`block_delta` 是追加语义）。
+///   因此把已收到的部分当本轮结果返回（`finish_reason` 打 [`INCOMPLETE_REASON`] 哨兵），
+///   由调用方走「留下半截内容 + 追问续写」的处置。
+///
+/// 两种情形共用 `budget.stream_continues` 计数与 `MAX_STREAM_CONTINUES` 上限：
+/// 上游持续断流时必须有界（否则会在一轮里无声地打转）。
 // 8 个参数是「一轮 LLM 调用所需的最小上下文」；抽成结构体只会把同一批借用
 // （messages/msg_ids 需 &mut 共存）包一层，调用点反而更冗长，故保留扁平签名。
 //
@@ -1667,6 +1766,9 @@ async fn stream_round(
         let mut usage = None;
         let mut finish_reason = None;
         let mut stream_err: Option<LlmError> = None;
+        // 本轮是否已从事件流里拿到过任何内容（正文 / 思考 / 工具调用分片）。
+        // 断流时它决定「重发」还是「接着写」——见本函数文档。
+        let mut saw_output = false;
         loop {
             let ev = tokio::select! {
                 event = rx.recv() => event,
@@ -1679,6 +1781,7 @@ async fn stream_round(
             match ev {
                 // 思考增量：懒开思考块 → 累积 → 发 BlockDelta（不转发旧 delta 事件）
                 Ok(StreamEvent::Reasoning { text }) => {
+                    saw_output = true;
                     if !reasoning_open {
                         if !sink.emit(&ChatEvent::BlockStart {
                             block_id: reasoning_block_id.clone(),
@@ -1700,6 +1803,7 @@ async fn stream_round(
                     }
                 }
                 Ok(StreamEvent::Delta { text }) => {
+                    saw_output = true;
                     close_reasoning!(); // 正文开始 → 思考块收尾
                     if !open_text_block() {
                         return None;
@@ -1721,6 +1825,9 @@ async fn stream_round(
                     }
                 }
                 Ok(ev) => {
+                    if matches!(ev, StreamEvent::ToolCallDelta { .. }) {
+                        saw_output = true;
+                    }
                     crate::llm::fold_stream_into(&mut message, &mut usage, &mut finish_reason, &ev)
                 }
                 Err(e) => {
@@ -1730,6 +1837,40 @@ async fn stream_round(
             }
         }
         if let Some(e) = stream_err {
+            // **断流但已有输出**：不能重发本轮（半截正文已转发给前端，重发会双写），
+            // 改为把它当作本轮结果交回去，由调用方插续写提示让模型接着写。
+            //
+            // 为何放在 `try_recover` 之前：后者对可重试错误是「原样重试本轮流」，
+            // 那正是双写的来源。两种情形的配额也分开计（`stream_continues` 与 `retry_used`）。
+            if e.is_midstream_break() && saw_output {
+                if budget.stream_continues >= MAX_STREAM_CONTINUES {
+                    sink.emit(&ChatEvent::error(format!(
+                        "上游反复在流式传输中途断开（已尝试续写 {MAX_STREAM_CONTINUES} 次仍未完成）: {e}"
+                    )));
+                    return None;
+                }
+                budget.stream_continues += 1;
+                tracing::warn!(
+                    run = %sink.run_id(),
+                    used = budget.stream_continues,
+                    max = MAX_STREAM_CONTINUES,
+                    error = %e,
+                    "流在中途断开但已收到部分输出：本轮按半截返回，由调用方提示模型接着写"
+                );
+                close_reasoning!();
+                if text_open
+                    && !sink.emit(&ChatEvent::BlockDone {
+                        block_id: text_block_id,
+                        block_type: "text".into(),
+                        status: "done".into(),
+                        data: serde_json::json!({"content": message.content.clone().unwrap_or_default()}),
+                        error: None,
+                    })
+                {
+                    return None;
+                }
+                return Some((message, Some(INCOMPLETE_REASON.to_string()), usage));
+            }
             let recovered = tokio::select! {
                 result = try_recover(state, cfg, session_id, messages, msg_ids, schemas, sink, budget, &e) => result,
                 _ = sink.cancelled_changed() => {
@@ -1754,6 +1895,26 @@ async fn stream_round(
         {
             return None;
         }
+        // 正常结束但只有思考、没有正文：不能当成「模型什么都没说」——
+        // 它明明写了一整段思考，只是没来得及给正文。打上哨兵值交给调用方追问。
+        let reason_for_caller = if reasoning_only_finish(
+            finish_reason.as_deref(),
+            !reasoning_text.is_empty(),
+            message
+                .content
+                .as_deref()
+                .map(|c| !c.trim().is_empty())
+                .unwrap_or(false),
+        ) {
+            tracing::warn!(
+                run = %sink.run_id(),
+                reasoning_chars = reasoning_text.chars().count(),
+                "本轮只输出了思考内容、没有正文：交给调用方追问正文"
+            );
+            Some(REASONING_ONLY_REASON.to_string())
+        } else {
+            finish_reason.clone()
+        };
         if let Some(u) = usage {
             tracing::info!(
                 prompt_tokens = u.prompt_tokens,
@@ -1781,7 +1942,7 @@ async fn stream_round(
                 return None;
             }
         }
-        return Some((message, finish_reason, usage));
+        return Some((message, reason_for_caller, usage));
     }
 }
 mod compaction;
@@ -2027,6 +2188,59 @@ const FINISH_NUDGE_HINT: &str = "（系统提示：你上一轮只输出了正�
 
 /// 输出截断（finish_reason=length）时回填给模型的续写提示。
 const TRUNCATION_HINT: &str = "（系统提示：你上一条输出因达到 max_tokens 输出上限被截断，未能完成。请从截断处继续完成任务；如需调用工具请精简参数内容，避免再次截断。完成后调用 finish_task。）";
+
+/// 输出未完成（截断 / 只有思考）时自动追问模型续写的次数上限。
+///
+/// 取 2：一次通常能拉回来；上游持续只给思考时追问也得停下（否则会在一轮里无声地
+/// 反复打转，既烧 token 又让人看不见进度）。
+const MAX_CONTINUES: u32 = 2;
+
+/// 单轮**流中断后接着写**的次数上限。
+///
+/// 与 [`MAX_CONTINUES`] 分开：它管的是传输层断流（一个任务里可能被掐断多次），
+/// 而上面那个管的是「模型自己没说完」。两者各自计数、互不占用，但都有界。
+const MAX_STREAM_CONTINUES: u32 = 3;
+
+/// 上游没给出结束信号就断流时回填给模型的续写提示。
+///
+/// 与 [`TRUNCATION_HINT`] 分开的理由是**原因不同、模型该做的事也不同**：截断是本地
+/// `max_tokens` 设小了（精简参数或调大配置就行），断流是链路上被掐断（与模型自己的
+/// 输出长度无关，重试同样长度的内容往往就过去了）。混成一句会让模型误以为是自己太长。
+const STREAM_BREAK_HINT: &str = "（系统提示：上一条输出在传输中被中断（上游未给出结束信号），内容可能停在半句。请从断点处接着往下写，不要重复已经写过的部分；如需调用工具，请重新完整地发出调用。完成后调用 finish_task。）";
+
+/// 模型只输了思考、没有正文时回填的追问。
+///
+/// 真实形态（用户报的「输出只有思考内容」）：推理模型把全部预算花在思考上、或上游在
+/// 思考阶段就收尾，于是前端只看到一个思考块、正文一个字都没有。
+/// 旧实现把它当「空轮」——追问的文案是「你没有输出任何内容」，与模型看到的事实不符
+/// （它明明写了很长的思考），于是模型往往再想一遍还是不写正文。这里明确告诉它：
+/// 思考已经收到了，现在要的是正文。
+const REASONING_ONLY_HINT: &str = "（系统提示：你已经输出了思考内容，但没有任何正文。请**直接给出正文**：给出结论、或调用相应工具推进任务，不要再输出一次思考。确实已经交付完整结果时，调用 finish_task 给出结论摘要。）";
+
+/// 「本轮只有思考、没有正文」在 `finish_reason` 里的哨兵值。
+///
+/// 由 `stream_round` 在流正常结束但正文为空、思考非空时写入：它**不是**上游的
+/// finish_reason（SSE 里没有这个取值），而是本层与轮次循环之间的内部信号。
+/// 借用同一个字段而不是新加一个返回位，是为了不改「谁负责收尾」的那条主线。
+const REASONING_ONLY_REASON: &str = "reasoning_only";
+
+/// 「上游没说完就断开，但已收到部分输出」在 `finish_reason` 里的哨兵值。
+///
+/// 同上，也不是上游取值：断流本身是个 `LlmError`，但**已收到内容**时不能走
+/// 「重发本轮流」——那会让已转发给前端的半截正文再出现一遍。`stream_round`
+/// 因此把「已收到的部分」当成本轮结果返回，用这个值告知调用方「这是半截，得续写」。
+const INCOMPLETE_REASON: &str = "incomplete";
+
+/// 从 `finish_reason` 推断「本轮只输了思考、没有正文」。
+///
+/// 判据只排除一个取值：**`length`**（那是「字数撞上限」，处置是提示模型精简重发，
+/// 与「只想不写」不同）。`stop` / `tool_calls` / 空 / 缺失都是「模型自己决定停下、
+/// 却没给正文」——这正是用户报的「输出只有思考内容」的形态，必须追问正文。
+///
+/// 调用点只在流**正常结束**的路径上（断流由 `Incomplete` 单独处理），因此不必再判一遍。
+fn reasoning_only_finish(reason: Option<&str>, reasoning_seen: bool, has_content: bool) -> bool {
+    reasoning_seen && !has_content && reason != Some("length")
+}
 
 /// 从本轮已回填的 tool 结果里抽出 finish_task 的 summary（可空）。
 ///

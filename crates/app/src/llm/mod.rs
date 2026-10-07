@@ -135,7 +135,7 @@ pub struct ChatReply {
 // 错误分类
 // ---------------------------------------------------------------------------
 
-/// 可重试：Network / Timeout / RateLimit / Server；
+/// 可重试：Network / Timeout / RateLimit / Server / Incomplete；
 /// 不可重试：Overflow（上层走上下文压缩）、Auth、Parse、Upstream。
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
@@ -159,6 +159,14 @@ pub enum LlmError {
     /// 同类错误。文案不再写死「(5xx)」——两条来源都算上游服务错误，写死会对内嵌故障撒谎。
     #[error("上游服务错误: {0}")]
     Server(String),
+    /// 上游**流式响应不完整**：连接关闭时既没有 `finish_reason` 也没有 `[DONE]`，
+    /// 说明这一轮的话没说完（连接被掐断、网关提前收尾、进程被杀）。
+    ///
+    /// 属于可重试，但单独成类（`Recovery::RetryIncomplete`）：它的配额与瞬时故障独立
+    /// （见 `agent::compaction::RecoveryBudget`），而且**已收到半截正文**时由上层续写
+    /// 而不是重发（见 `agent::RoundStop`）。
+    #[error("流式响应不完整: {0}")]
+    Incomplete(String),
     #[error("解析响应失败: {0}")]
     Parse(String),
     #[error("上游返回错误: {0}")]
@@ -166,6 +174,22 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    /// 这一轮是「**传到一半断掉**」而不是「上游拒绝 / 正常结束」。
+    ///
+    /// 判据决定调用方怎么补救：带输出的中途断流**不能重发本轮**（已送达前端的正文
+    /// 会随重发再送一遍，前端按 `block_id` 追加 → 正文双写），只能接着续写；
+    /// 什么都没收到时重发是零代价的。
+    ///
+    /// 覆盖四类：流式响应不完整（无 `finish_reason`/`[DONE]`）、传输层错误
+    /// （连接被掐断时 reqwest 报的是这个，比干净 EOF 更常见）、空闲超时、
+    /// 流中出现非 SSE 垃圾 / 半截 JSON。
+    pub fn is_midstream_break(&self) -> bool {
+        matches!(
+            self,
+            LlmError::Incomplete(_) | LlmError::Network(_) | LlmError::Timeout(_)
+        )
+    }
+
     /// 是否可自动重试。Overflow 不在此列：上层应先压缩再重试。
     pub fn is_retryable(&self) -> bool {
         matches!(
@@ -174,6 +198,7 @@ impl LlmError {
                 | LlmError::Timeout(_)
                 | LlmError::RateLimit { .. }
                 | LlmError::Server(_)
+                | LlmError::Incomplete(_)
         )
     }
 
@@ -195,7 +220,9 @@ impl LlmError {
         if matches!(self, LlmError::Overflow(_)) {
             return Recovery::Compact;
         }
-        // 瞬时故障：原样再试一次有意义（`is_retryable` 就是这份集合的唯一定义）。
+        // 瞬时故障（含流式中断）：原样再试一次有意义（`is_retryable` 就是这份集合的唯一定义）。
+        // 「带部分正文时该续写而不是重发」是**另一种**判断，由 `LlmError::is_midstream_break`
+        // 单独表达 —— 两者轴不同，不合成一个枚举（否则 agent 那边要拆两遍）。
         if self.is_retryable() {
             return Recovery::RetryAsIs;
         }
@@ -208,7 +235,7 @@ impl LlmError {
 pub enum Recovery {
     /// 上下文溢出：强制压缩后重试。
     Compact,
-    /// 瞬时故障（网络/超时/限流/5xx）：**不压缩**，原样重试一次。
+    /// 瞬时故障（网络/超时/限流/5xx/流式中断）：**不压缩**，原样重试一次。
     RetryAsIs,
     /// 压缩与重试都改变不了结果（认证失败、响应解析失败、请求本身不合法）：直接如实报错。
     GiveUp,
@@ -782,6 +809,10 @@ struct RespBody {
 struct RespChoice {
     #[serde(default)]
     message: Option<RespMessage>,
+    /// 旧版 text-completions 形状（`choices[].text`）。部分中转把 `/completions` 与
+    /// `/chat/completions` 混用，正文就落在这个字段里；不解析就等于把内容丢掉。
+    #[serde(default)]
+    text: Option<String>,
     #[serde(default)]
     finish_reason: Option<String>,
 }
@@ -892,30 +923,54 @@ impl From<UsageRaw> for TokenUsage {
 /// - 带 `error`：网关在 200 下回内嵌错误（分类见 [`classify_inband_error`]）；
 /// - 既无 `error` 也无 `choices`：上游没履行协议，按 5xx 同档处理（值得重试一次，
 ///   但绝不能当成「模型回了空」——那会让任务静默结束，用户看不到任何失败痕迹）。
+///
+/// 不是 JSON 时**不直接判死**：走上兼容阶梯（见 [`compat_reply_from_non_json`]）。
+/// 异构中转在 200 下返回纯文本 / SSE 正文 / 网关错误页都是真实存在的行为，
+/// 一律回 `Parse` 会让一次本可恢复的请求变成「任务失败」。
 fn parse_reply(body: &str) -> Result<ChatReply, LlmError> {
-    let resp: RespBody =
-        serde_json::from_str(body).map_err(|e| LlmError::Parse(format!("{e}: {body:.500}")))?;
+    match serde_json::from_str::<RespBody>(body) {
+        Ok(resp) => {
+            // 结构体形状能解出来**不代表解对了**：所有字段都是 `#[serde(default)]`，
+            // 所以 `{"data":{choices…}}` 这种套了一层的信封会「成功」解成 `choices: []`。
+            // 因此先看它到底拿到了内容没，没拿到时再试一次拆信封（顺序不能颠倒：
+            // 直接解出的真回复必须优先，拆信封只用来救「空壳成功」）。
+            if resp.choices.is_empty() && resp.error.is_none() {
+                if let Some(reply) = reply_from_envelope(body) {
+                    return Ok(reply);
+                }
+            }
+            reply_from_body(resp, body)
+        }
+        Err(json_err) => compat_reply_from_non_json(body, json_err),
+    }
+}
+
+/// 已成功解析出结构体形状时的归一（两条入口共用：直接解析与拆信封后重试）。
+fn reply_from_body(resp: RespBody, raw: &str) -> Result<ChatReply, LlmError> {
     if let Some(err) = resp.error.as_ref() {
         return Err(classify_inband_error(err));
     }
     if resp.choices.is_empty() {
         return Err(LlmError::Server(format!(
             "200 响应既没有 choices 也没有 error 字段: {}",
-            truncate(&redact_secrets(body), 300)
+            truncate(&redact_secrets(raw), 300)
         )));
     }
     let choice = resp.choices.into_iter().next();
+    // 正文来源二选一：`message.content`（chat 形状）优先，缺失时回落 `choices[].text`
+    // （text-completions 形状）。只看前者时，把旧形状的网关会返回「空回复」。
+    let legacy_text = choice.as_ref().and_then(|c| c.text.clone());
     let message = match choice.as_ref().and_then(|c| c.message.as_ref()) {
         Some(m) => ChatMessage {
             role: "assistant".into(),
-            content: m.content.clone(),
+            content: m.content.clone().or(legacy_text),
             tool_calls: Some(convert_tool_calls(m.tool_calls.as_deref())),
             tool_call_id: None,
             images: Vec::new(),
         },
         None => ChatMessage {
             role: "assistant".into(),
-            content: None,
+            content: legacy_text,
             tool_calls: None,
             tool_call_id: None,
             images: Vec::new(),
@@ -927,6 +982,217 @@ fn parse_reply(body: &str) -> Result<ChatReply, LlmError> {
         finish_reason: choice
             .and_then(|c| c.finish_reason)
             .filter(|s| !s.is_empty()),
+    })
+}
+
+/// 网关/代理在 HTTP 200 下回的**错误页**特征（小写子串匹配）。
+///
+/// 只在「正文既不是 JSON 也不是 SSE」时使用，因此不会误伤正常答复；
+/// 长度上限（[`INTERSTITIAL_MAX_CHARS`]）进一步把误判面收到「短提示文本」上——
+/// 真正的模型答复几乎不会只有几十个字符且恰好命中这些网关措辞。
+const INTERSTITIAL_MARKERS: [&str; 14] = [
+    "<html",
+    "<!doctype",
+    "<head",
+    "<body",
+    "</html",
+    "<center",
+    "bad gateway",
+    "gateway time-out",
+    "gateway timeout",
+    "service unavailable",
+    "temporarily unavailable",
+    "no healthy upstream",
+    "upstream connect error",
+    "cloudflare",
+];
+
+/// 错误页判定的长度上限：超过此长度的文本一律当正文（避免把长答复误判成错误页）。
+const INTERSTITIAL_MAX_CHARS: usize = 400;
+
+/// 这段文本是否像网关/代理的错误页（而非模型答复）。
+fn looks_like_interstitial_error(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > INTERSTITIAL_MAX_CHARS {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    INTERSTITIAL_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// 正文是否可作为「纯文本答复」使用：非空、不含 NUL/控制字符噪声。
+///
+/// 上游把 JSON 协议换成了裸文本（网关直通某个不守协议的后端）时，这段文本就是
+/// 模型真正的回答——直接当 content 用，比回一个「解析失败」让任务判死有价值得多。
+fn usable_plain_text(text: &str) -> Option<String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // 可打印率下限（0.8）：二进制/乱码（压缩体、被截断的 UTF-8 块）不得当正文。
+    let total = t.chars().count().max(1);
+    let printable = t
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .count();
+    if printable * 10 < total * 8 {
+        return None;
+    }
+    Some(t.to_string())
+}
+
+/// 非 JSON 正文的**兼容阶梯**（非流式；流式侧由 [`fallback_events_from_non_sse`] 复用同一套判据）。
+///
+/// 顺序即优先级：
+/// ① **SSE 正文**——网关忽略了 `stream:false`（或路径混用），回了一整段 SSE；按事件折叠出回复。
+/// ② **信封形状**（`{"data":{choices…}}` / `{"result":…}`）——拆一层后重试结构解析。
+/// ③ **错误页**——按瞬时故障报（`Server`），让 `chat_with_retry` 退避重试而不是判死。
+/// ④ **纯文本正文**——当 content 用（这才是「200 + 非 JSON」最可能的真相）。
+/// ⑤ 都不成立 → `Parse`（重试也没用的垃圾正文）。
+fn compat_reply_from_non_json(
+    body: &str,
+    json_err: serde_json::Error,
+) -> Result<ChatReply, LlmError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        // 空体不是「模型回了空」：它是一条没有内容的 200，重发有意义。
+        return Err(LlmError::Server("200 响应体为空".into()));
+    }
+    if looks_like_sse(trimmed) {
+        return reply_from_sse_text(trimmed);
+    }
+    if let Some(reply) = reply_from_envelope(trimmed) {
+        return Ok(reply);
+    }
+    if looks_like_interstitial_error(trimmed) {
+        return Err(LlmError::Server(format!(
+            "200 响应不是 JSON（疑似网关/代理错误页，已按瞬时故障重试）: {}",
+            truncate(&redact_secrets(trimmed), 300)
+        )));
+    }
+    if let Some(text) = usable_plain_text(trimmed) {
+        return Ok(ChatReply {
+            message: ChatMessage {
+                role: "assistant".into(),
+                content: Some(text),
+                tool_calls: None,
+                tool_call_id: None,
+                images: Vec::new(),
+            },
+            usage: None,
+            // 没有协议层结束原因：留空（上层按「有正文」处理）
+            finish_reason: None,
+        });
+    }
+    Err(LlmError::Parse(format!(
+        "{json_err}: 200 响应既不是 JSON 也不是可读文本: {}",
+        truncate(&redact_secrets(trimmed), 300)
+    )))
+}
+
+/// ② 信封形状：`{"data": {choices…}}` / `{"result": …}` / `{"response": …}`。
+///
+/// 只在**内层是对象**时尝试拆一层；拆完仍解析不出结构体就返回 None（交给后面的阶梯）。
+fn reply_from_envelope(body: &str) -> Option<ChatReply> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    for key in ["data", "result", "response"] {
+        let Some(inner) = v.get(key) else { continue };
+        if !inner.is_object() {
+            continue;
+        }
+        if let Ok(resp) = serde_json::from_value::<RespBody>(inner.clone()) {
+            if !resp.choices.is_empty() {
+                return reply_from_body(resp, body).ok();
+            }
+        }
+    }
+    None
+}
+
+/// 正文是否是 SSE（存在行首 `data:` 行）。
+fn looks_like_sse(body: &str) -> bool {
+    body.lines()
+        .any(|l| l.trim_end_matches('\r').starts_with("data:"))
+}
+
+/// 原始字节里是否存在**行首** `data:`（不转字符串：正文可能是任意字节）。
+///
+/// `from` = 上次扫描结束时的 `buf.len()`（调用方保证其之前的**起始位置**已扫过），
+/// 每次从返回值往前回退 `NEEDLE.len()-1` 字节重扫，以覆盖被切到两次读取之间的目标串。
+/// 行首判据直接对 `buf` 取前一个字节（不回退到切片外，因此不会漏判也不会越界）：
+/// 判据是「行首」而不是「出现过 data:」——JSON 正文里完全可能出现
+/// `"content":"data:xxx"` 这类子串，那不代表它是 SSE。
+fn data_line_at(buf: &[u8], from: usize) -> bool {
+    const NEEDLE: &[u8] = b"data:";
+    let mut i = from.saturating_sub(NEEDLE.len() - 1);
+    while i + NEEDLE.len() <= buf.len() {
+        if &buf[i..i + NEEDLE.len()] == NEEDLE {
+            // 行首：文件开头，或前一个字节是换行（CRLF 的前一个是 `\n`，同样命中）
+            if i == 0 || buf[i - 1] == b'\n' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// ① SSE 正文：按 `data:` 行折叠出一条完整回复（`[DONE]` 与内嵌 error 同样处理）。
+///
+/// 上游无视 `stream:false`（或路径混用）时会把整轮 SSE 一次性回给我们，
+/// 这段正文**就是**答复——把它当成「解析失败」会白丢一次已经成功的上游调用。
+///
+/// 一条一行都解析不出 → 报可重试的上游故障（而不是拖去当纯文本正文用：
+/// 半截 JSON 当正文会送进上下文，比报错坏得多）。
+fn reply_from_sse_text(body: &str) -> Result<ChatReply, LlmError> {
+    let mut message = ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    };
+    let mut usage = None;
+    let mut finish_reason = None;
+    let mut parsed_any = false;
+    let mut unparsed = 0u32;
+    for line in body.lines() {
+        let line = line.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = rest.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            parsed_any = true;
+            continue;
+        }
+        if let Some(err) = extract_stream_error(data) {
+            // 内嵌错误先判：否则会被当成「没有 choices 的 chunk」静默丢掉，
+            // 最终表现为「任务成功、正文为空」。
+            return Err(err);
+        }
+        let Ok(chunk) = serde_json::from_str::<StreamChunk>(data) else {
+            unparsed += 1;
+            continue;
+        };
+        parsed_any = true;
+        for ev in chunk_to_events(chunk) {
+            fold_stream_into(&mut message, &mut usage, &mut finish_reason, &ev);
+        }
+    }
+    if !parsed_any {
+        return Err(LlmError::Server(format!(
+            "200 响应是 SSE 但没有一条可解析的 data 行（{unparsed} 条无效）: {}",
+            truncate(&redact_secrets(body), 300)
+        )));
+    }
+    Ok(ChatReply {
+        message,
+        usage,
+        finish_reason,
     })
 }
 
@@ -1203,11 +1469,39 @@ pub enum StreamEvent {
     FinishReason { reason: String },
     /// token 用量
     Usage(TokenUsage),
-    /// 流结束（SSE "[DONE]" 或连接关闭）
+    /// 流结束（SSE `[DONE]` / 上游给了 `finish_reason` 后正常收尾）。
     Done,
 }
 
+/// [DONE] / finish_reason / 断流三者兼有的收尾判定状态。
+///
+/// 为什么不只看 `[DONE]`：大量网关**不发** `[DONE]`，只发 `finish_reason`。
+/// 只看其中一个信号会把正常结束误判成断流 → 每次请求都白重试一轮。
+#[derive(Debug, Default)]
+struct StreamProgress {
+    /// 收到过任何一条能解析的 `data:` 行（判据：本次响应到底是不是 SSE）。
+    /// 全程为假 ⇒ 上游回了非 SSE 正文，走兼容阶梯。
+    saw_any_sse: bool,
+    /// 收到过正文 / 工具调用 / 思考增量（续写提示据此判断「有没有半截正文」）。
+    saw_content: bool,
+    /// 收到过 `finish_reason`。
+    saw_finish: bool,
+    /// 收到过 `[DONE]`。
+    saw_done: bool,
+}
+
+impl StreamProgress {
+    /// 上游是否给过协议层结束信号。不给就说明这一轮的话没说完。
+    fn finished(&self) -> bool {
+        self.saw_finish || self.saw_done
+    }
+}
+
 /// 流式事件通道类型。
+///
+/// 元素仍是 `Result<StreamEvent, LlmError>`（消费端不必区分「通道关闭」的两种含义）：
+/// 正常结束一定伴随 `Ok(StreamEvent::Done)`；**没说清就结束**的，读取端会先投递
+/// `Err(LlmError::Incomplete)` 再关闭通道。
 pub type StreamReceiver = tokio::sync::mpsc::Receiver<Result<StreamEvent, LlmError>>;
 
 /// 宽松流式 chunk：字段全部可空，兼容网关非标准行为。
@@ -1340,12 +1634,85 @@ pub async fn chat_stream_with_retry(
     Ok(rx)
 }
 
+/// 上游在流式请求下回了**非 SSE 的 JSON**（完整 chat 回复体）时的兼容处理。
+///
+/// 常见的真实行为：网关无视 `stream:true` 直接回一个完整的 `{"choices":[…]}`。
+/// 旧实现会把它当成「SSE 里没有 data 行」静默丢掉（或报一句无信息量的「无法解析」），
+/// 而那段 JSON 里就是完整答案——用户看到的是「任务莫名结束、没有正文」。
+/// 这里把它拆成等价的事件序列喂给消费端，与真流式的下半程完全一致。
+fn fallback_events_from_non_sse(buf: &[u8]) -> Option<Vec<StreamEvent>> {
+    let raw = String::from_utf8_lossy(buf);
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // ① 完整 JSON 回复体（可选地包在 SSE 的 `data: ` 前缀里）
+    let json_text = text.strip_prefix("data:").map(str::trim).unwrap_or(text);
+    if let Ok(resp) = serde_json::from_str::<RespBody>(json_text) {
+        match reply_from_body(resp, json_text) {
+            Ok(reply) => {
+                return Some(reply_to_events(&reply, "stream:true 但上游回了非流式 JSON"));
+            }
+            Err(e) => {
+                // 内嵌错误：按分类上报（不拆成事件），让重试/报错走既有链路。
+                tracing::warn!("流式请求收到非流式 JSON 且内含错误: {e}");
+                return None;
+            }
+        }
+    }
+    // ② 纯文本正文（网关直通了一个不守协议的后端）
+    if let Some(t) = usable_plain_text(text) {
+        if looks_like_interstitial_error(&t) {
+            return None; // 错误页：交给上层按瞬时故障重试
+        }
+        tracing::warn!(
+            bytes = t.len(),
+            "流式响应不是 SSE 也不是 JSON，按纯文本正文处理（上游未遵守协议）"
+        );
+        return Some(vec![StreamEvent::Delta { text: t }]);
+    }
+    None
+}
+
+/// 把一条完整回复展开为事件序列（兼容路径用）。
+///
+/// 事件顺序与真流式一致（正文 → 工具调用 → finish_reason → usage → Done），
+/// 因此下游折叠逻辑（`fold_stream_into` / agent 的流消费）一行都不用改。
+fn reply_to_events(reply: &ChatReply, why: &str) -> Vec<StreamEvent> {
+    tracing::warn!(reason = why, "流式请求收到非流式响应，已当作完整答案是接纳");
+    let mut events = Vec::new();
+    if let Some(text) = reply.message.content.as_ref().filter(|t| !t.is_empty()) {
+        events.push(StreamEvent::Delta { text: text.clone() });
+    }
+    for (i, call) in reply.message.tool_calls.iter().flatten().enumerate() {
+        events.push(StreamEvent::ToolCallDelta {
+            index: i,
+            id: Some(call.id.clone()),
+            name: Some(call.function.name.clone()),
+            arguments_delta: call.function.arguments.clone(),
+        });
+    }
+    if let Some(reason) = reply.finish_reason.clone() {
+        events.push(StreamEvent::FinishReason { reason });
+    }
+    if let Some(u) = reply.usage {
+        events.push(StreamEvent::Usage(u));
+    }
+    events.push(StreamEvent::Done);
+    events
+}
+
 /// 后台任务：按 SSE 规范读响应体，把每个事件解析为 0..n 个 StreamEvent。
 /// 消费方丢弃 receiver（取消）时关闭 tx，本任务退出并释放 HTTP 连接。
 ///
 /// 空闲超时：上游保持 TCP 但不发数据（或只发 keep-alive 注释行）超过 [`SSE_IDLE_TIMEOUT_SECS`]
 /// 时投递超时错误并停流，释放连接。非流式路径有 [`REQUEST_TIMEOUT_SECS`] 兑底，
 /// 流式路径原本没有任何总时长/空闲上限——上游挂起会让 agent 循环永久卡在 rx.recv()。
+///
+/// 收尾语义（本函数最容易错的一处）：连接关闭**不等于**上游说完了。
+/// 只有拿到协议层结束信号（`finish_reason` / `[DONE]`）才算说完；否则先投递
+/// `Err(LlmError::Incomplete)`，由 agent 决定「重发 / 续写」。
+/// 旧实现无条件补一个 `Done`，于是半截正文被当成「模型说完了」写进历史。
 fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
     let (tx, rx) = tokio::sync::mpsc::channel(SSE_CHANNEL_CAPACITY);
     tokio::spawn(async move {
@@ -1356,15 +1723,26 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
         let mut scanned = 0usize;
         // 无法解析的 data 行计数（用于「首次即上报、后续仅告警」的去重策略）
         let mut unparsed = 0u32;
+        // 收尾证据（finish_reason / [DONE]）：它才是「上游说完了」的判据。
+        let mut progress = StreamProgress::default();
+        // 是否已确认本次响应是 SSE。
+        //
+        // 为何不能直接按空行切：非 SSE 的正文（完整 JSON、纯文本）**自己也可能含空行**，
+        // 那样切出的碎块既不是事件、又已不是原正文了——兼容阶梯就拿不到可解析的整段。
+        // 因此**先确认是 SSE 再按事件切**：真实 SSE 的首包就是 `data:`，判一次即成立；
+        // 未确认前整个正文原样累计（上限仍是 [`MAX_SSE_EVENT_BYTES`]）。
+        let mut sse_confirmed = false;
+        // 上述确认的扫描游标（只扫新增字节，避免大正文下 O(n²)）
+        let mut hint_scanned = 0usize;
         loop {
             let next = tokio::select! {
                 biased;
                 _ = tx.closed() => return,
                 _ = tokio::time::sleep(Duration::from_secs(SSE_IDLE_TIMEOUT_SECS)) => {
-                    // 空闲超时：投递错误并退出，释放连接。消费端把 Upstream 错误走
-                    // 既有的「强制压缩后重试（仅一次）」恢复路径，不会无限重试。
+                    // 空闲超时：投递错误并退出，释放连接。消费端把 Incomplete 错误走
+                    // 「重发或续写」的恢复路径，不会无限重试。
                     let _ = tx
-                        .send(Err(LlmError::Upstream(format!(
+                        .send(Err(LlmError::Incomplete(format!(
                             "流式响应空闲超过 {SSE_IDLE_TIMEOUT_SECS}s，判定上游挂起并断开"
                         ))))
                         .await;
@@ -1375,12 +1753,22 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
             match next {
                 Some(Ok(bytes)) => {
                     buf.extend_from_slice(&bytes);
-                    // 按空行切分完整 SSE 事件，逐条处理
-                    while let Some(pos) = find_event_boundary(&buf, scanned) {
-                        let raw: Vec<u8> = buf.drain(..pos).collect();
+                    if !sse_confirmed && data_line_at(&buf, hint_scanned) {
+                        // 首次确认：从头扫一遍（首个事件边界可能早已到达）
+                        sse_confirmed = true;
                         scanned = 0;
-                        if !emit_sse_event(&tx, &raw, &mut unparsed).await {
-                            return;
+                    } else if !sse_confirmed {
+                        hint_scanned = buf.len();
+                    }
+                    if sse_confirmed {
+                        // 按空行切分完整 SSE 事件，逐条处理
+                        while let Some(pos) = find_event_boundary(&buf, scanned) {
+                            let raw: Vec<u8> = buf.drain(..pos).collect();
+                            scanned = 0;
+                            match emit_sse_event(&tx, &raw, &mut unparsed, &mut progress).await {
+                                EmitOutcome::Stop => return,
+                                EmitOutcome::Continue => {}
+                            }
                         }
                     }
                     // 单个 SSE 事件过大：上游异常（不换行的超长行）会让 buf 单调增长。
@@ -1388,7 +1776,7 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
                     // chunk（几 KB）与巨型单步工具参数（几百 KB）都远够用。
                     if buf.len() > MAX_SSE_EVENT_BYTES {
                         let _ = tx
-                            .send(Err(LlmError::Upstream(format!(
+                            .send(Err(LlmError::Incomplete(format!(
                                 "单个 SSE 事件超过 {} MiB，判定上游异常并断开",
                                 MAX_SSE_EVENT_BYTES / (1024 * 1024)
                             ))))
@@ -1403,20 +1791,171 @@ fn spawn_stream_reader(resp: reqwest::Response) -> StreamReceiver {
                     return;
                 }
                 None => {
-                    // 连接就绪关闭：处理残留事件，再补 Done（若上游未发 [DONE]）
-                    if !buf.is_empty() {
-                        let raw = std::mem::take(&mut buf);
-                        if !emit_sse_event(&tx, &raw, &mut unparsed).await {
-                            return;
+                    // 连接就绪关闭或读尽。三种情况必须分开（旧实现一律补 Done，正是断流被当成功的根源）：
+                    // ① 确实是 SSE（含未处理尾部）：先按事件处理，再看有没有结束信号；
+                    // ② 全程没出现过任何 SSE 结构（非 SSE 正文）：走兼容阶梯；
+                    // ③ 既不是 SSE、兼容阶梯也接不下：按「不完整」上抛（可重试）。
+                    let tail = std::mem::take(&mut buf);
+                    if !tail.is_empty()
+                        && (sse_confirmed || looks_like_sse(&String::from_utf8_lossy(&tail)))
+                    {
+                        for piece in split_tail_events(&tail) {
+                            match emit_sse_event(&tx, &piece, &mut unparsed, &mut progress).await {
+                                EmitOutcome::Stop => return,
+                                EmitOutcome::Continue => {}
+                            }
+                        }
+                    } else if !progress.saw_any_sse {
+                        // 整段响应里一条 data 行都没有：上游回了非 SSE 正文。
+                        // 兼容阶梯拆出的事件已含完整语义（正文 / 工具调用 / 结束信号 / Done），
+                        // 直接下发即可——此刻就要 return，无需再维护 progress。
+                        if let Some(events) = fallback_events_from_non_sse(&tail) {
+                            if !events.is_empty() {
+                                for ev in events {
+                                    let _ = tx.send(Ok(ev)).await;
+                                }
+                                tracing::info!(
+                                    "流式响应不是 SSE：已按完整响应拆成事件下发（上游未遵守协议）"
+                                );
+                                return;
+                            }
                         }
                     }
-                    let _ = tx.send(Ok(StreamEvent::Done)).await;
+                    // 走到这里仍没有结束信号时，上抛「不完整」而不是假装 Done。
+                    // 这是本模块最重要的一条：把断流变成**可重试的具名错误**，
+                    // 而不是一个会让半截正文落库成功的 Done。
+                    if progress.finished() {
+                        let _ = tx.send(Ok(StreamEvent::Done)).await;
+                    } else {
+                        let detail = if progress.saw_content {
+                            "上游在未给出结束信号（finish_reason / [DONE]）前断开，已收到部分输出"
+                        } else {
+                            "上游在未给出结束信号（finish_reason / [DONE]）前断开，没有任何输出"
+                        };
+                        let _ = tx.send(Err(LlmError::Incomplete(detail.into()))).await;
+                    }
                     return;
                 }
             }
         }
     });
     rx
+}
+
+/// 把连接关闭时残留的尾部拆成 0..n 个完整事件块。
+///
+/// 上游在最后一个事件后没补空行（或补了半个）时，尾部是一个**没有分隔符**的事件。
+/// 旧实现把它整块喂给 `emit_sse_event`（能解析就行），但尾部若是「多个事件粘在一起、
+/// 最后一个没换行」就会只处理第一个。按分隔符拆开、最后一块原样收下即可两者兼顾。
+fn split_tail_events(tail: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = tail.to_vec();
+    let mut scanned = 0usize;
+    while let Some(pos) = find_event_boundary(&buf, scanned) {
+        out.push(buf.drain(..pos).collect());
+        scanned = 0;
+    }
+    if !buf.is_empty() {
+        out.push(buf);
+    }
+    out
+}
+
+/// [`emit_sse_event`] 的处理结果（比 bool 更难读错）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmitOutcome {
+    /// 继续读流
+    Continue,
+    /// 已收到结束信号（`[DONE]`）或消费方已关闭：停止读流
+    Stop,
+}
+
+/// 解析单个 SSE 事件原始块：拼接所有 `data:` 行，解析为事件并投递。
+/// 返回 false 表示消费方已关闭，应停止。
+///
+/// `unparsed` 记录本流中「data 行不是合法 JSON」的累计次数。这类内容通常意味着上游/中间代理
+/// 在 HTTP 200 下返回了非 SSE 正文（HTML 错误页、纯文本错误体），或流被截断成半截 JSON。
+/// 旧实现对此**静默忽略**，最终 agent 收到空回复并以 done 收尾，用户毫无线索；
+/// 现在把首次失败作为流错误上报，并累计计数供后续诊断/告警。
+async fn emit_sse_event(
+    tx: &tokio::sync::mpsc::Sender<Result<StreamEvent, LlmError>>,
+    raw: &[u8],
+    unparsed: &mut u32,
+    progress: &mut StreamProgress,
+) -> EmitOutcome {
+    let text = String::from_utf8_lossy(raw);
+    let mut data = String::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(rest.trim_start());
+        }
+    }
+    if data.is_empty() {
+        return EmitOutcome::Continue; // 无 data 行（如注释/keep-alive），忽略
+    }
+    progress.saw_any_sse = true;
+    if data == "[DONE]" {
+        progress.saw_done = true;
+        let _ = tx.send(Ok(StreamEvent::Done)).await;
+        return EmitOutcome::Stop;
+    }
+    match serde_json::from_str::<StreamChunk>(&data) {
+        Ok(chunk) => {
+            // SSE 内嵌错误对象（HTTP 200 但流中带 error）
+            if let Some(err) = extract_stream_error(&data) {
+                let _ = tx.send(Err(err)).await;
+                return EmitOutcome::Stop;
+            }
+            // 结束信号与内容标记先落进 progress：消费端据此判断「本轮完了没」。
+            let events = chunk_to_events(chunk);
+            for ev in &events {
+                match ev {
+                    StreamEvent::Delta { .. }
+                    | StreamEvent::ToolCallDelta { .. }
+                    | StreamEvent::Reasoning { .. } => progress.saw_content = true,
+                    StreamEvent::FinishReason { .. } => progress.saw_finish = true,
+                    _ => {}
+                }
+            }
+            if events.is_empty() {
+                return EmitOutcome::Continue;
+            }
+            for ev in events {
+                if tx.send(Ok(ev)).await.is_err() {
+                    return EmitOutcome::Stop;
+                }
+            }
+            EmitOutcome::Continue
+        }
+        Err(e) => {
+            *unparsed += 1;
+            // 只对首次失败上报错误，避免刷屏；同时给出片段帮助定位上游返回了什么。
+            // 片段会经错误文本落库进持久化上下文：先脱敏（网关错误页可能回显请求头/密钥）。
+            if *unparsed == 1 {
+                let redacted = redact_secrets(data.trim());
+                let snippet = truncate(&redacted, 200);
+                // 半截 JSON 也是**断流**（传输被切断）而不是「上游换了个协议」：
+                // 判成 Incomplete 才能让上层按传输层故障补救而不是直接判死。
+                let msg = format!(
+                    "上游流式响应包含无法解析的数据（第 1 次）：{e}；片段: {snippet}\
+                     \n常见原因：网关/代理在 200 下返回了非 SSE 正文（HTML 错误页/纯文本），或响应被截断。"
+                );
+                let kind = if progress.saw_any_sse {
+                    LlmError::Incomplete(msg)
+                } else {
+                    LlmError::Upstream(msg)
+                };
+                let _ = tx.send(Err(kind)).await;
+                return EmitOutcome::Stop;
+            }
+            tracing::warn!(count = *unparsed, error = %e, "上游流式响应含无法解析的数据行（已忽略）");
+            EmitOutcome::Continue
+        }
+    }
 }
 
 /// 找到缓冲区中一个完整 SSE 事件的结束位置（含分隔的空行）。
@@ -1436,70 +1975,6 @@ fn find_event_boundary(buf: &[u8], from: usize) -> Option<usize> {
         i += 1;
     }
     None
-}
-
-/// 解析单个 SSE 事件原始块：拼接所有 `data:` 行，解析为事件并投递。
-/// 返回 false 表示消费方已关闭，应停止。
-///
-/// `unparsed` 记录本流中「data 行不是合法 JSON」的累计次数。这类内容通常意味着上游/中间代理
-/// 在 HTTP 200 下返回了非 SSE 正文（HTML 错误页、纯文本错误体），或流被截断成半截 JSON。
-/// 旧实现对此**静默忽略**，最终 agent 收到空回复并以 done 收尾，用户毫无线索；
-/// 现在把首次失败作为流错误上报，并累计计数供后续诊断/告警。
-async fn emit_sse_event(
-    tx: &tokio::sync::mpsc::Sender<Result<StreamEvent, LlmError>>,
-    raw: &[u8],
-    unparsed: &mut u32,
-) -> bool {
-    let text = String::from_utf8_lossy(raw);
-    let mut data = String::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(rest.trim_start());
-        }
-    }
-    if data.is_empty() {
-        return true; // 无 data 行（如注释/keep-alive），忽略
-    }
-    if data == "[DONE]" {
-        let _ = tx.send(Ok(StreamEvent::Done)).await;
-        return false;
-    }
-    match serde_json::from_str::<StreamChunk>(&data) {
-        Ok(chunk) => {
-            // SSE 内嵌错误对象（HTTP 200 但流中带 error）
-            if let Some(err) = extract_stream_error(&data) {
-                let _ = tx.send(Err(err)).await;
-                return false;
-            }
-            for ev in chunk_to_events(chunk) {
-                if tx.send(Ok(ev)).await.is_err() {
-                    return false;
-                }
-            }
-            true
-        }
-        Err(e) => {
-            *unparsed += 1;
-            // 只对首次失败上报错误，避免刷屏；同时给出片段帮助定位上游返回了什么。
-            // 片段会经错误文本落库进持久化上下文：先脱敏（网关错误页可能回显请求头/密钥）。
-            if *unparsed == 1 {
-                let redacted = redact_secrets(data.trim());
-                let snippet = truncate(&redacted, 200);
-                let msg = format!(
-                    "上游流式响应包含无法解析的数据（第 1 次）：{e}；片段: {snippet}\
-                     \n常见原因：网关/代理在 200 下返回了非 SSE 正文（HTML 错误页/纯文本），或响应被截断。"
-                );
-                let _ = tx.send(Err(LlmError::Upstream(msg))).await;
-                return false;
-            }
-            tracing::warn!(count = *unparsed, error = %e, "上游流式响应含无法解析的数据行（已忽略）");
-            true
-        }
-    }
 }
 
 /// 从 SSE data JSON 中提取内嵌错误（`{"error": {...}}`）。
