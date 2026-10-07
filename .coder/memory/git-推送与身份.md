@@ -37,3 +37,13 @@
 
 - 不得为了"把代码弄上去"而用 MCP `github` 的文件写接口把整个工作树压成单个提交：那会丢掉本地领先的
   整段提交历史，并让本地与远端分叉。API 写接口只用于确需的单文件写入。
+
+## 2026-10-07 复测：两条通道结论未变
+
+- HTTPS：`git ls-remote origin` 仍失败，`fatal: unable to access 'https://github.com/1dwz/coder.git/':
+  Recv failure: Connection was reset`（约 20 秒后才报错；2026-10-04 记的是 `Empty reply from server`，
+  文案随网络状态变化，**「HTTPS 到 github.com 不可用」这个结论不变**）。
+- SSH：`git ls-remote git@github.com:1dwz/coder.git` 仍 `Permission denied (publickey)`，
+  **约 2 秒即返回**——快返回说明 TCP 与协议握手正常，卡点是「本机密钥未被账号授权」，不是网络不通。
+- 因此 `git commit` 只落本地库即可；领先量用 `git rev-list --count origin/main..HEAD` 现查
+  （**不要记具体数字**，它每提交一次就变）。推送需先恢复上述任一通道。
