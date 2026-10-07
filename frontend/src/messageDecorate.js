@@ -31,8 +31,9 @@ import { isSuccessfulFinish } from './finishCard.js'
  */
 const trimOf = (m) => (typeof m?.content === 'string' ? m.content.trim() : '')
 
-/// `isTextBubble` 已不再需要：收尾轮里的「说了话又调工具」的行也算过程叙述
-/// （见 `messageDecorate.js::findProcessTextIndexes` 的说明），因此判据不按气泡形态分。
+/** 该行是否是「纯正文气泡」：assistant、不带工具调用、有正文。
+ *  仅用于 `findVerbatimRepeats`（逐字复述折叠）；过程叙述的判据不再按气泡形态分
+ *  （「说了话又调工具」的行也算收尾轮的过场叙述，见 `findProcessTextIndexes`）。 */
 const isTextBubble = (m) => !!m && m.role === 'assistant' && !m.tool_calls && trimOf(m) !== ''
 
 /**
