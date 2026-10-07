@@ -4251,3 +4251,34 @@ async fn 手动压缩的检查点与自动路径同构_重建后不重复不丢�
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 事件的**线上名字**就是前后端的契约（前端整段逻辑只看 `ev.type`）。
+///
+/// 为什么必须单独钉：`ContextInjected` 序列化成 `context_injected` 靠的是
+/// `#[serde(rename_all = "snake_case")]` 的**推导**，全仓没有任何一处写着这个字符串。
+/// 于是「给这个变体单独加 rename」与「把变体重命名」（名字变了、类型照样编译）两种改法
+/// 都会安静地破坏前端而全仓测试照绿。后果不是报错，而是**回到本轮要修的那个缺陷本身**：
+/// 事件发了、前端不认，「工作区上下文」卡又变成只有 F5 才出现——最难查的那种失效。
+/// `App.jsx` 里消费的是字面量 `'context_injected'`（`compactContext.test.mjs` 只能静态查到它），
+/// 所以这里断言的是**后端真的产出那个字符串**。
+#[test]
+fn 上下文注入事件的线上名字是前端在听的那个() {
+    let v = serde_json::to_value(&crate::agent::ChatEvent::ContextInjected {
+        session_id: "s1".into(),
+        message_id: Some(7),
+    })
+    .unwrap();
+    assert_eq!(v["type"], "context_injected", "前端按这个字面量分支: {v}");
+    assert_eq!(v["session_id"], "s1");
+    assert_eq!(v["message_id"], 7);
+
+    // 压缩事件同理（两条都要重拉消息列表，前端各有一个分支）
+    let c = serde_json::to_value(&crate::agent::ChatEvent::Compacted {
+        dropped_count: 3,
+        tokens_before: 100,
+        tokens_after: 40,
+        summary_id: Some(9),
+    })
+    .unwrap();
+    assert_eq!(c["type"], "compacted", "{c}");
+}

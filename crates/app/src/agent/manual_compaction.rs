@@ -63,7 +63,6 @@ pub async fn compact_session(state: &SharedState, session_id: &str) -> anyhow::R
     if state.db.session_has_active_run(session_id)? {
         anyhow::bail!("该会话有任务正在执行，等它结束（或先取消）再压缩上下文");
     }
-    let llm_cfg = llm_config_for(state, session_id)?;
 
     let (mut messages, mut msg_ids) = rebuild_visible(state, session_id, &session.cwd).await;
     // 修复「有 tool_calls 无结果」的历史缺口（会话被中断过就会留下）：上游会按块校验
@@ -74,9 +73,15 @@ pub async fn compact_session(state: &SharedState, session_id: &str) -> anyhow::R
     super::heal_orphan_tool_calls(&mut messages, &mut msg_ids);
     let before = context::est_total_tokens(&messages);
     // 只有 system 一条：这个会话还没有任何可压的内容（连摘要的输入都凑不出来）。
+    //
+    // **必须排在解析模型之前**：反过来的话，一个还没有对话内容的会话会先撞上
+    // 「未配置可用的模型，无法生成摘要」，用户于是跑去配模型——而这跟他按的按钮毫无关系
+    // （空会话配好模型照样压不动）。先说清真正的原因，再谈别的先决条件。
     if messages.len() <= 1 {
         return Ok(empty_outcome(before, "这个会话还没有可压缩的对话内容"));
     }
+
+    let llm_cfg = llm_config_for(state, session_id)?;
 
     let schemas = round_schemas(state, &session.cwd).await;
     let res = compact_with_llm(state, &llm_cfg, &messages, &schemas).await?;

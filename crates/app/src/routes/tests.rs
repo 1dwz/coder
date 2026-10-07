@@ -2040,3 +2040,138 @@ async fn 回答端点接受取消作答() {
     assert!(got.cancelled);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ─── 手动压缩上下文端点（路由层）─────────────────────────────────────────
+//
+// 为什么在 `agent::tests` 已有 9 条的情况下还要补这几条：那 9 条直接调
+// `manual_compact` / `manual_compact_preview`，**证明不了路由存在**。
+// 本项目栽过一模一样的跟头（`catalogTab.test.mjs` 钉的就是「登记了分区但没有渲染分支」）：
+// 函数写对了、`.route(...)` 少写一行、或方法挂错（GET 挂了执行、POST 挂了预览），
+// 单元级用例全部照绿，而前端点按钮得到 404。
+// 这里走真 `router()` + oneshot，断言的是「按 HTTP 语义发一次请求，回来的是什么」。
+
+/// 真路由 + oneshot：只用来验证注册与方法分派，不碰 agent 内部。
+async fn call_compact(
+    method: &str,
+    uri: String,
+    state: &crate::state::SharedState,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::body::to_bytes;
+    use tower::ServiceExt;
+    let app = super::router().with_state(state.clone());
+    let req = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        panic!(
+            "{method} 响应体不是 JSON: {e}（{}）",
+            String::from_utf8_lossy(&bytes)
+        )
+    });
+    (status, json)
+}
+
+/// 会话 id 里有 `/` 时必须能命中路由。
+///
+/// 前端两处都写了 `encodeURIComponent(id)`（`api.js`），那是**契约的一半**；
+/// 另一半是后端确实按路径段解码。撤销端踩过这个坑（见 `runChanges.test.mjs`），
+/// 所以这里把同一形态在新端点上再钉一次：不转义就是 404，而 404 在界面上
+/// 长得和「会话不存在」一模一样，没人会怀疑是转义问题。
+#[tokio::test]
+async fn 压缩端点已注册且同一路径按方法分派() {
+    let (state, dir) = crate::test_support::state("compact-route");
+    let cwd = dir.to_string_lossy().into_owned();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let qs = urlencoding(&sid);
+
+    // ① GET = 预览：只读，必须 200 且给出前端按钮提示要用的全部字段
+    let (status, v) = call_compact("GET", format!("/api/sessions/{qs}/compact"), &state).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET 预览必须命中路由（404 = .route 少写或方法挂错）"
+    );
+    for key in [
+        "est_tokens",
+        "context_window",
+        "auto_threshold_reached",
+        "message_count",
+        "active_run",
+    ] {
+        assert!(
+            v.get(key).is_some(),
+            "预览响应缺 {key}（前端提示会显示 undefined）: {v}"
+        );
+    }
+
+    // ② POST = 执行：空会话压不动，但必须是**业务层的 false**而不是「没有这个接口」
+    let (status, v) = call_compact("POST", format!("/api/sessions/{qs}/compact"), &state).await;
+    assert_eq!(status, StatusCode::OK, "压不动不是 HTTP 错误");
+    assert_eq!(
+        v["compacted"].as_bool(),
+        Some(false),
+        "空会话必须如实返回未压缩: {v}"
+    );
+    assert!(
+        v["reason"].as_str().unwrap_or("").contains("还没有"),
+        "执行响应也必须带原因（前端直接显示这句）: {v}"
+    );
+
+    // ③ 方法没挂错：GET 不写库、POST 才写。压一次之后 GET 的 message_count 要跟着变。
+    //    （空会话压不动，所以这里改判「GET 反复调用不改变库」这条更硬的性质）
+    let before = state.db.list_messages(&sid).unwrap().len();
+    for _ in 0..3 {
+        let (s, _) = call_compact("GET", format!("/api/sessions/{qs}/compact"), &state).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    assert_eq!(
+        state.db.list_messages(&sid).unwrap().len(),
+        before,
+        "GET 预览必须是只读的（重复调用不产生任何行）"
+    );
+
+    // ④ 会话不存在 → 404，而不是 400/500
+    let (status, v) =
+        call_compact("GET", "/api/sessions/no-such/compact".to_string(), &state).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "打错的会话 id 要说 404: {v}");
+    let (status, _) =
+        call_compact("POST", "/api/sessions/no-such/compact".to_string(), &state).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 有任务在跑时，端点必须把「等任务结束」这句人话原样送到响应里。
+///
+/// 这条专门守 `not_found_or_server` 的设计：**不能**图省事用 `server_err`（500）。
+/// 一旦归成 500，前端 `api()` 拿到的 `body.error` 会是通用文案，
+/// 用户看到的就只有「服务器错误」，而他真正需要知道的「是有任务在跑、等一下」被抹掉。
+#[tokio::test]
+async fn 端点把拒绝原因原文送出而不是折成服务器错误() {
+    let (state, dir) = crate::test_support::state("compact-409");
+    let cwd = dir.to_string_lossy().into_owned();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let qs = urlencoding(&sid);
+    state.db.create_run(&sid, "在跑的任务", None, None).unwrap();
+
+    let (status, v) = call_compact("POST", format!("/api/sessions/{qs}/compact"), &state).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "拒绝是客户端可修正的，不是 500: {v}"
+    );
+    let msg = v["error"].as_str().unwrap_or("");
+    assert!(msg.contains("任务正在执行"), "拒绝理由必须原样可见: {msg}");
+
+    // 预览不拒绝活跃任务（它只读），但仍要把 active_run 报出来供前端禁用按钮
+    let (status, p) = call_compact("GET", format!("/api/sessions/{qs}/compact"), &state).await;
+    assert_eq!(status, StatusCode::OK, "有任务在跑时预览仍要可用: {p}");
+    assert_eq!(p["active_run"].as_bool(), Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
