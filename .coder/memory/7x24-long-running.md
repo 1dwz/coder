@@ -280,6 +280,20 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
   护栏：`encoding::tests::截断在多字节字符中间不误判编码`（反向对照：删掉该分支即红）、
   `encoding::tests::有界读只返回前缀且报出真实大小`、`fs::tests::read_file_超大文件不整份载入`。
 
+- **`read_file` 的行范围读取另有时间上界**（2026-10-08 新增，`encoding::read_text_file_lines`）：
+  内存仍只有 `LINE_WINDOW`（64KB 窗口），但「读第 N 行」必须把前面 N 行**扫过去**
+  （文本无行索引），因此一次调用肯读多少盘要有独立上限：`LINE_SCAN_LIMIT_BYTES = 16 MiB`。
+  没有它，指向 GB 级转储就能在 `spawn_blocking`  worker 上堵几十秒（同进程的 SSE 与其它 run 一起付）。
+  护栏：`fs::tests::read_file_行范围_扫不到时报扫描上限而不是无内容`（要求报「扫描上限」
+  而不是误报「超出文件末尾」——两种成因弄混会让模型报告「该函数不存在」）。
+  参数语义与编码同源的完整结论见 `文件读取与编码探测.md`。
+
+- **`search_code` 的输出体积上限不靠条数上限**（2026-10-08 新增）：`context` 把一条命中
+  展成最多 41 行，1000 条 × 41 行 × 300 字符合法上可达 12 MB，一条工具结果就能顶穿上下文。
+  所以 `MAX_OUTPUT_BYTES = 48 KiB` 与 `max_results` **必须并存**：前者按全部输出行计，
+  后者只按命中行计（`Stats::matched`）。护栏：`search::tests::输出字节上限命中时如实说明`、
+  `context不挤占结果条数名额`（后者反向对照：改成 `hits.len()` 即红）。
+
 - **`put_settings` 无需额外大小限制**：`axum` 0.7 的 `Json` 提取器自带 `DefaultBodyLimit` = 2 MiB，
   超限请求在进入 handler 前就被拒。实测：3 MiB 的 `PUT /api/settings` → **HTTP 413**；
   正常大小的写入 → 204。故「`skills_dir`/`api_key` 无长度上限」**不是**真实缺口，别去加。

@@ -214,7 +214,7 @@ async fn read_large_file_truncated() {
         "截断不得切出替换字符（必须在 UTF-8 边界处）"
     );
     // 正文部分不超过上限（说明文字另计）
-    let body = text.split("\n\n…（文件过大").next().unwrap();
+    let body = text.split("\n\n……（已截断").next().unwrap();
     assert!(body.len() <= MAX_READ_BYTES, "正文不应超过上限");
     assert!(content.starts_with(body), "截断应是原文前缀");
 
@@ -336,6 +336,425 @@ async fn read_file_缺参数与不存在() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 行范围读取（`start_line` / `end_line`）：本次改动要消除「用 shell 切片」的核心能力。
+///
+/// 必须钉住：行号是**绝对行号**且内容逐字对应（否则模型拿它去 `edit_file` 会错位）；
+/// 范围外不得漏行；超出末尾要说清「不是内容为空」。
+#[tokio::test]
+async fn read_file_行范围_小文件与偏移正确() {
+    let dir = crate::test_support::fresh_temp_dir("coder-fs-lines");
+    let body: String = (1..=50).map(|i| format!("line {i} 内容\n")).collect();
+    std::fs::write(dir.join("m.txt"), &body).unwrap();
+    let ctx = ToolContext::new(&dir, false);
+
+    let r = read_file(
+        &ctx,
+        &json!({"path": "m.txt", "start_line": 10, "end_line": 12}),
+    )
+    .await;
+    assert!(r.ok, "{:?}", r.error);
+    let text = r.output.unwrap();
+    assert!(text.contains("10\tline 10 内容"), "{text}");
+    assert!(text.contains("12\tline 12 内容"), "{text}");
+    assert!(!text.contains("line 9 "), "范围外不得出现: {text}");
+    assert!(!text.contains("line 13 "), "范围外不得出现: {text}");
+    // 开头必须说清范围与全文行数（模型据此判断能不能继续往下读）
+    assert!(text.contains("全文共 50 行"), "{text}");
+
+    // 只给 start_line → 读到末尾
+    let text = read_file(&ctx, &json!({"path": "m.txt", "start_line": 49}))
+        .await
+        .output
+        .unwrap();
+    assert!(text.contains("49\tline 49 内容"), "{text}");
+    assert!(text.contains("50\tline 50 内容"), "{text}");
+
+    // 以换行结尾的文件不得多算一行空行（与 `str::lines()` 口径一致）
+    let text = read_file(
+        &ctx,
+        &json!({"path": "m.txt", "start_line": 50, "end_line": 51}),
+    )
+    .await
+    .output
+    .unwrap();
+    assert!(
+        text.contains("全文共 50 行"),
+        "尾部空行不得计入行数: {text}"
+    );
+
+    // 超出末尾：要说清「不是内容为空」，否则模型会报告「该函数不存在」
+    let text = read_file(&ctx, &json!({"path": "m.txt", "start_line": 999}))
+        .await
+        .output
+        .unwrap();
+    assert!(
+        text.contains("全文共 50 行") && text.contains("超出文件末尾"),
+        "{text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 行范围读取的**大文件流式路径**：文件远超 256KB 时仍能读到中段。
+///
+/// 这是旧实现真正的能力缺口：它只有前 256KB，想读第 7000 行就只能去 shell。
+/// 本用例刻意把目标行放在前缀之后，「整份解码再切行」那条路根本够不到。
+#[tokio::test]
+async fn read_file_行范围_大文件中段走流式路径() {
+    let dir = crate::test_support::fresh_temp_dir("coder-fs-lines-big");
+    // 每行 ~120 字节，共 8000 行 ≈ 0.9MB（远超 256KB 上限）
+    let pad = "x".repeat(100);
+    let mut body = String::new();
+    for i in 1..=8000 {
+        body.push_str(&format!("{pad} MARK{i} 中文\n"));
+    }
+    std::fs::write(dir.join("big.txt"), &body).unwrap();
+    assert!(
+        std::fs::metadata(dir.join("big.txt")).unwrap().len() as usize > MAX_READ_BYTES,
+        "前置条件：必须远超上限"
+    );
+    let ctx = ToolContext::new(&dir, false);
+
+    let r = read_file(
+        &ctx,
+        &json!({"path": "big.txt", "start_line": 7000, "end_line": 7002}),
+    )
+    .await;
+    assert!(r.ok, "大文件中段应可读: {:?}", r.error);
+    let text = r.output.unwrap();
+    assert!(text.contains("7000\t"), "{text}");
+    assert!(text.contains("MARK7000"), "必须拿到目标行: {text}");
+    assert!(text.contains("MARK7002"), "{text}");
+    assert!(!text.contains("MARK7003"), "范围外不得出现: {text}");
+    // 提前早退时**不知道**总行数：必须报字节数并明说未读到末尾，
+    // 不得臆造一个「全文共 N 行」（那会让模型误判文件到此为止而漏掉后面的同名函数）。
+    assert!(text.contains("未读到末尾"), "应如实说总行数未知: {text}");
+    assert!(!text.contains("全文共 8000 行"), "不得臆造总行数: {text}");
+    // 反过来：请求一直读到末尾时，必须真的报出准确行数
+    let to_end = read_file(&ctx, &json!({"path": "big.txt", "start_line": 7999}))
+        .await
+        .output
+        .unwrap();
+    assert!(
+        to_end.contains("全文共 8000 行"),
+        "读到末尾才报行数: {to_end}"
+    );
+    assert!(!text.contains('\u{FFFD}'), "流式路径不得破坏中文: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 行范围参数校验：非法值必须**报错**，不得静默当成未传而返回全文前缀。
+///
+/// 静默降级比报错危险：模型以为它按行读了，会把错误结论带到下游的 `edit_file`。
+#[tokio::test]
+async fn read_file_行范围_参数非法时报错() {
+    let dir = crate::test_support::fresh_temp_dir("coder-fs-lines-bad");
+    let body: String = (1..=30).map(|i| format!("l{i}\n")).collect();
+    std::fs::write(dir.join("s.txt"), &body).unwrap();
+    let ctx = ToolContext::new(&dir, false);
+
+    // end < start
+    let r = read_file(
+        &ctx,
+        &json!({"path": "s.txt", "start_line": 20, "end_line": 5}),
+    )
+    .await;
+    assert!(!r.ok, "end < start 必须报错");
+    assert!(
+        r.error.unwrap().contains("不得小于"),
+        "报错要给出下一步做法"
+    );
+
+    // start_line = 0 / 负数
+    for bad in [0, -1] {
+        let r = read_file(&ctx, &json!({"path": "s.txt", "start_line": bad})).await;
+        assert!(!r.ok, "start_line={bad} 必须报错");
+        assert!(r.error.unwrap().contains("必须 ≥ 1"), "{bad}");
+    }
+
+    // 非整数：不能当成未传（旧行为会静默返回全文前缀）
+    let r = read_file(&ctx, &json!({"path": "s.txt", "start_line": "abc"})).await;
+    assert!(!r.ok, "非整数 start_line 必须报错");
+    assert!(r.error.unwrap().contains("必须是整数"));
+
+    // 数字字符串要吃得下（模型实际会写 `"820"`）
+    let r = read_file(
+        &ctx,
+        &json!({"path": "s.txt", "start_line": "10", "end_line": "11"}),
+    )
+    .await;
+    assert!(r.ok, "字符串形式的行号应被接受: {:?}", r.error);
+    let text = r.output.unwrap();
+    assert!(
+        text.contains("10\tl10") && text.contains("11\tl11"),
+        "{text}"
+    );
+
+    // 不存在的文件仍给可读错误
+    let r = read_file(&ctx, &json!({"path": "nope.txt", "start_line": 5})).await;
+    assert!(!r.ok && r.error.unwrap().contains("读取失败"));
+
+    // 二进制文件按行读同样拒绍，不得返一堆乱码
+    std::fs::write(dir.join("b.bin"), [0u8, 1, 2, 3, 0, 0xEF, 0xBB, 0xBF]).unwrap();
+    let r = read_file(&ctx, &json!({"path": "b.bin", "start_line": 1})).await;
+    assert!(!r.ok, "二进制按行读必须报错: {:?}", r.output);
+    assert!(r.error.unwrap().contains("二进制"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 行为回归（**本次修复的根因**）：截断提示与工具描述必须指向 `start_line` / `search_code`，
+/// 而**不再**指向 `run_command`。旧提示写「需要其它片段请用 run_command（grep/sed）定向读取」，
+/// 于是用户看到的是满屏 `Get-Content` + 索引循环。
+#[tokio::test]
+async fn read_file_截断提示指向行范围参数而不是shell() {
+    let dir = crate::test_support::fresh_temp_dir("coder-fs-hint");
+    let content = "测".repeat(MAX_READ_BYTES / 3 + 5000);
+    std::fs::write(dir.join("big.md"), &content).unwrap();
+    let ctx = ToolContext::new(&dir, false);
+
+    let text = read_file(&ctx, &json!({"path": "big.md"}))
+        .await
+        .output
+        .unwrap();
+    assert!(text.contains("已截断"), "{text}");
+    assert!(text.contains("start_line="), "应给出内置续读参数: {text}");
+    assert!(text.contains("search_code"), "应给出定位手段: {text}");
+    assert!(
+        !text.contains("run_command"),
+        "不得再把模型推向 shell 切片: {text}"
+    );
+
+    // 工具描述同样要把行范围能力写出来，并把旧的 shell 引导改掉
+    let rf = defs()
+        .into_iter()
+        .find(|d| d.name == "read_file")
+        .expect("read_file 定义必须存在");
+    assert!(
+        rf.description.contains("start_line"),
+        "描述要告知行范围能力"
+    );
+    assert!(rf.description.contains("end_line"), "描述要告知行范围能力");
+    assert!(
+        !rf.description.contains("定向读取"),
+        "旧的「用 run_command 定向读取」引导应已改掉: {}",
+        rf.description
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 行范围与全文两条路径的**一致性**：CRLF 归一、尾部无换行、行数口径必须同源。
+///
+/// 小文件走「整份解码后切行」，大文件走「流式逐行解码」。两套实现很容易在
+/// CRLF / 尾部无换行 / GBK 上走出不一致，而模型无法分辨，只会拿到与行号错位的代码。
+#[tokio::test]
+async fn read_file_行范围两条路径口径一致() {
+    let dir = crate::test_support::fresh_temp_dir("coder-fs-lines-agree");
+    let mut small = String::new();
+    for i in 1..=20 {
+        small.push_str(&format!("r{i} 中文\r\n"));
+    }
+    small.push_str("tail 尾部无换行");
+    std::fs::write(dir.join("small.txt"), &small).unwrap();
+
+    let pad = "p".repeat(200);
+    let mut big = String::new();
+    for i in 1..=2000 {
+        big.push_str(&format!("{pad} r{i} 中文\r\n"));
+    }
+    big.push_str(&format!("{pad} tail 尾部无换行"));
+    std::fs::write(dir.join("big.txt"), &big).unwrap();
+    assert!(
+        std::fs::metadata(dir.join("big.txt")).unwrap().len() as usize > MAX_READ_BYTES,
+        "前置条件：大文件必须走流式"
+    );
+
+    let ctx = ToolContext::new(&dir, false);
+    let a = read_file(
+        &ctx,
+        &json!({"path": "small.txt", "start_line": 3, "end_line": 6}),
+    )
+    .await
+    .output
+    .unwrap();
+    assert!(a.contains("3\tr3 中文"), "小文件路径: {a:?}");
+    assert!(!a.contains('\r'), "CRLF 应已归一: {a:?}");
+
+    let b = read_file(
+        &ctx,
+        &json!({"path": "big.txt", "start_line": 3, "end_line": 6}),
+    )
+    .await
+    .output
+    .unwrap();
+    assert!(!b.contains('\r'), "流式路径同样要处理 CRLF: {b:?}");
+    assert!(b.contains("3\t"), "{b}");
+    // 两边带行号的行数必须相同（都是 4 行）
+    assert_eq!(
+        a.lines().filter(|l| l.contains('\t')).count(),
+        b.lines().filter(|l| l.contains('\t')).count(),
+        "两条路径的输出行数结构必须一致"
+    );
+
+    // 尾部无换行那行在两条路径上都必须算作一行
+    let c = read_file(&ctx, &json!({"path": "small.txt", "start_line": 21}))
+        .await
+        .output
+        .unwrap();
+    assert!(c.contains("21\ttail 尾部无换行"), "尾部无换行也算一行: {c}");
+    let d = read_file(&ctx, &json!({"path": "big.txt", "start_line": 2001}))
+        .await
+        .output
+        .unwrap();
+    assert!(d.contains("2001\t"), "流式路径尾部无换行也算一行: {d}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 行范围读取必须能跟上**宽字符编码**的大文件（UTF-16/32），并按码元对齐切行。
+///
+/// 为何用 BOM 的 UTF-16 而不是 GBK：编码由 BOM **唯一确定**（不经 chardetng 启发式），
+/// 因此本用例断的是我真正保证的东西：流式切行只能在偶/四字节偏移上认 `0x000A`。
+/// 按单字节 `0x0A` 切会把多字节字符里的 `0A 00` 当成换行，行号从此全错——
+/// 而这比乱码更难发现（内容看上去仍然是中文）。
+#[tokio::test]
+async fn read_file_行范围_utf16大文件按码元切行() {
+    let dir = crate::test_support::fresh_temp_dir("coder-fs-lines-u16");
+    let mut text = String::new();
+    for i in 1..=9000 {
+        text.push_str(&format!("第{i}行 内容 mixed 123\n"));
+    }
+    let mut bytes = vec![0xFF, 0xFE]; // UTF-16LE BOM
+    for u in text.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(dir.join("u16.txt"), &bytes).unwrap();
+    assert!(bytes.len() > MAX_READ_BYTES, "前置条件：必须走流式路径");
+
+    let ctx = ToolContext::new(&dir, false);
+    let r = read_file(
+        &ctx,
+        &json!({"path": "u16.txt", "start_line": 8999, "end_line": 9000}),
+    )
+    .await;
+    assert!(r.ok, "{:?}", r.error);
+    let out = r.output.unwrap();
+    assert!(
+        out.contains("8999\t第8999行 内容 mixed 123"),
+        "必须按码元切行: {out}"
+    );
+    assert!(out.contains("9000\t第9000行 内容 mixed 123"), "{out}");
+    assert!(!out.contains("第8998行"), "范围外不得出现: {out}");
+    assert!(!out.contains('\u{FFFD}'), "半个码元不得解出替换字符: {out}");
+    assert_eq!(
+        r.encoding.as_deref(),
+        Some("UTF-16LE"),
+        "BOM 决定的编码不得漂移"
+    );
+
+    // 全文读与按行读必须同源（同一段正文逐字一致）
+    let full = read_file(
+        &ctx,
+        &json!({"path": "u16.txt", "start_line": 1, "end_line": 1}),
+    )
+    .await
+    .output
+    .unwrap();
+    assert!(full.contains("1\t第1行 内容 mixed 123"), "{full}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// GBK 大文件按行读：**只保证两条路径同源**，不保证猜对编码。
+///
+/// 为什么不断言「一定是 GBK / 正文一定是中文」：实测 chardetng 对大 GBK 文件会猜成
+/// `windows-1252`（4/16/64/256 KiB 样本全错），那是检测精度局限（见
+/// `tools::encoding::guess_encoding` 与 `.coder/memory/文件读取与编码探测.md`）。
+/// 而**行号与内容必须同源**：同一个文件走整份解码与走行范围流式解码，
+/// 拿到的正文得逐字一致，否则模型会拿着错位的行号去 `edit_file`。
+#[tokio::test]
+async fn read_file_行范围_非UTF8与整份路径同源() {
+    let dir = crate::test_support::fresh_temp_dir("coder-fs-lines-gbk");
+    let sentence = "这是一段足够长的简体中文文本，用于让编码检测器做出稳定判断。它包含标点、数字 12345 与英文 mixed content。";
+    let mut text = String::new();
+    for i in 1..=3000 {
+        text.push_str(&format!("{sentence} 第{i}行\n"));
+    }
+    let (gbk, _, had_errors) = encoding_rs::GBK.encode(&text);
+    assert!(!had_errors, "测试数据必须能完整编成 GBK");
+    std::fs::write(dir.join("g.txt"), &gbk).unwrap();
+    assert!(gbk.len() > MAX_READ_BYTES, "前置条件：必须走流式路径");
+
+    let ctx = ToolContext::new(&dir, false);
+    let r = read_file(
+        &ctx,
+        &json!({"path": "g.txt", "start_line": 2999, "end_line": 3000}),
+    )
+    .await;
+    assert!(r.ok, "{:?}", r.error);
+    let out = r.output.unwrap();
+    // 必须真的给出行（旧实现的大文件缺口：根本读不到中段）
+    assert!(
+        out.contains("2999\t") && out.contains("3000\t"),
+        "应拿到目标两行: {out}"
+    );
+
+    // 同源：同一行在两条路径上逐字一致（不管检测结 guess 成什么）
+    let whole = super::super::encoding::decode_file_bytes(&gbk);
+    let want = whole
+        .text
+        .lines()
+        .nth(2998)
+        .expect("整份路径必须数得到第 2999 行")
+        .to_string();
+    let got = out
+        .lines()
+        .find(|l| l.trim_start().starts_with("2999"))
+        .and_then(|l| l.split('\t').nth(1))
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(
+        got.trim_end(),
+        want.trim_end(),
+        "同一行在两条路径上的正文必须逐字一致"
+    );
+    assert_eq!(
+        r.encoding.as_deref(),
+        Some(whole.encoding.as_str()),
+        "两条路径不得给出不同编码标签"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 反向对照：如果流式路径把「扫描上限」当成「文件就这么长」，本用例会绿；
+/// 因此它刻意断言 scan_limited 与「超出末尾」两种成因给的是不同文案。
+#[tokio::test]
+async fn read_file_行范围_扫不到时报扫描上限而不是无内容() {
+    let dir = crate::test_support::fresh_temp_dir("coder-fs-lines-scanlimit");
+    // 把 start_line 推到扫描上限之外（行号×行长 > 16MiB）
+    let line = "z".repeat(200) + "\n";
+    let n_lines = (encoding::LINE_SCAN_LIMIT_BYTES as usize / line.len()) + 500;
+    let body: String = line.repeat(n_lines);
+    std::fs::write(dir.join("deep.txt"), &body).unwrap();
+    let ctx = ToolContext::new(&dir, false);
+
+    let r = read_file(
+        &ctx,
+        &json!({"path": "deep.txt", "start_line": n_lines + 10}),
+    )
+    .await;
+    assert!(!r.ok, "扫不到的范围必须报错: {:?}", r.output);
+    let e = r.error.unwrap();
+    assert!(e.contains("扫描上限"), "要说清是没读到那里: {e}");
+    assert!(e.contains("search_code"), "要给出可行下一步: {e}");
+    assert!(!e.contains("超出文件末尾"), "不得误报为越界: {e}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `list_dir` 输出按名称升序排列（顺序稳定，便于模型定位与 diff）。
 #[tokio::test]
 async fn list_dir_按名称排序() {
@@ -398,7 +817,7 @@ async fn read_file_超大文件不整份载入() {
         text.contains("已截断") && text.contains(&total.to_string()),
         "必须说明已截断并给出真实原始大小（不能只报读到的字节数）"
     );
-    let body = text.split("\n\n…（文件过大").next().unwrap();
+    let body = text.split("\n\n……（已截断").next().unwrap();
     assert!(
         body.len() <= MAX_READ_BYTES,
         "正文不得超过上限：{} > {MAX_READ_BYTES}",

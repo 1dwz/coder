@@ -13,11 +13,21 @@ pub fn defs() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "read_file".into(),
-            description: "读取文本文件内容。自动检测并转换编码（UTF-8/UTF-16/UTF-32/GBK/Big5/Shift_JIS 等统一转为 UTF-8），并统一换行符为 LF。输出：内容为解码后的文本；encoding 为检测到的原始编码；bom 为 BOM 标记（如有）。超大文件只返回前 256KB 并附截断说明，需要其它片段请用 run_command 定向读取。".into(),
+            description: "读取文本文件内容。自动检测并转换编码（UTF-8/UTF-16/UTF-32/GBK/Big5/Shift_JIS 等统一转为 UTF-8），并统一换行符为 LF。\n\
+             参数：path 必填；start_line / end_line 可选（**1 起、双端包含**）只要文件某几行。\n\
+             输出：内容为解码后的文本；encoding 为检测到的原始编码；bom 为 BOM 标记（如有）。\n\
+             • 看大文件的**某一段**（函数 / 报错上下文 / 某个 test）请直接用 start_line + end_line——这是内置能力，\
+               不要用 run_command 跑 `Get-Content` + 索引循环去切片（切片不中时还要反复重试，且 PowerShell 的引号/`$` 插值会报错）。\n\
+             • 不传行范围时只返回前 256KB（上下文保护），尾部会给出「已读到第几行」与续读该用的 start_line 值，\
+               而不是让你去 shell 里切。\n\
+             • 不知道内容在哪先用 search_code（返回文件:行号），再拿行号过来读这一段。"
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "文件路径：相对工作目录的路径或任意绝对路径"}
+                    "path": {"type": "string", "description": "文件路径：相对工作目录的路径或任意绝对路径"},
+                    "start_line": {"type": "integer", "description": "起始行号（1 起，包含）。省略则从第 1 行开始"},
+                    "end_line": {"type": "integer", "description": "结束行号（包含）。省略则到文件末尾，且受 256KB 上限约束"}
                 },
                 "required": ["path"]
             }),
@@ -57,8 +67,10 @@ pub fn defs() -> Vec<ToolDef> {
 /// 原本无上限：一次 `read_file` 可把数百 MB 的文件整段塞进工具结果 → 落库（DB 暴涨）
 /// 并进入后续每轮 LLM 请求（上下文被一条结果挤爆）。项目对其它注入路径都有同类上限
 /// （`@引用` 单文件 100KB / 规则单条 64KB / 技能正文 30KB），只读工具本身不该是例外。
-/// 超限时截断并明确告知——需要更多内容时用 `run_command`（grep/sed 定向取片段）
-/// 或 `edit_file` 做定点修改，而不是整文件读取。
+///
+/// 超限时**不是**把模型推向 shell：旧描述写「需要片段请用 run_command（grep/sed）定向读取」，
+/// 后果就是用户看到的「AI 总是用 `Get-Content` + 索引循环去切片」。现在由 `start_line` /
+/// `end_line` 自己接住（见 [`encoding::read_text_file_lines`]），截断提示也只指向这两个参数。
 ///
 /// 它同时是**内存上界**：读取走 [`encoding::read_text_file_bounded`]，只读这么多字节，
 /// 不再全量读盘（旧实现为看 12 字节魔数先全量读一次，实测 512MB 文件 ~1GB 瞬时分配）。
@@ -70,13 +82,26 @@ pub const MAX_READ_BYTES: usize = 256 * 1024;
 /// `total_bytes` 取自 `metadata`，因此即便只读前缀也能报出真实大小；
 /// `truncated` 由调用方给出（而不是拿 `text.len()` 与上限比）——多字节编码下
 /// 解码后的字符数本就不等于字节数，用长度对比会把「正好读完的 UTF-16 文件」误判成截断。
+///
+/// 结尾建议必须是**内置参数**（`start_line` / `search_code`）而不是 `run_command`：
+/// 工具描述就是模型的行动手册，写「用 shell 切片段」就会真的长出满屏
+/// `Get-Content` + 索引循环（用户报的原始现象）。
 fn truncate_read_text(text: String, total_bytes: usize, truncated: bool) -> String {
     if !truncated {
         return text;
     }
+    // 已给出的行数：与行范围读取同一口径（末尾换行不额外算一行空行）。
+    let newlines = text.matches('\n').count();
+    let lines_delivered = if text.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    };
     format!(
-        "{text}\n\n…（文件过大，已截断：仅返回前 {MAX_READ_BYTES} 字节，共 {total_bytes} 字节。\
-         需要其它片段请用 run_command（如 grep/sed）定向读取，或用 edit_file 定点修改。）"
+        "{text}\n\n……（已截断：仅返回前 {MAX_READ_BYTES} 字节，即前 {lines_delivered} 行；\
+         全文共 {total_bytes} 字节。接着读请再调一次本工具并给 start_line={}，\
+         可配 end_line 限定结束行；找具体位置用 search_code。）",
+        lines_delivered + 1
     )
 }
 
@@ -196,10 +221,56 @@ fn peek_head(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// 解析行号参数：缺省 → `None`；整数或纯数字字符串 → `Some(n)`；其它 → `Err`。
+///
+/// 为什么吃字符串：模型实际会写出 `"start_line": "820"`（JSON 里把数字当成字串），
+/// 而「静默当成未传」会给出【全文前缀】而不是报错——模型以为它按行读了，
+/// 错误会一直传到下游的 `edit_file`。报错比降级便宜。
+fn parse_line_no(name: &str, v: Option<&serde_json::Value>) -> Result<Option<i64>, String> {
+    let Some(v) = v else {
+        return Ok(None);
+    };
+    if let Some(n) = v.as_i64() {
+        return Ok(Some(n));
+    }
+    if let Some(s) = v.as_str().map(str::trim) {
+        if let Ok(n) = s.parse::<i64>() {
+            return Ok(Some(n));
+        }
+    }
+    Err(format!(
+        "{name} 必须是整数（行号从 1 起、包含边界），实际收到: {v}"
+    ))
+}
+
 pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteResponse {
     let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
         return ExecuteResponse::err("缺少 path 参数");
     };
+    // 行范围：1 起、双端包含。非法值（0 / 负数 / end < start / 非整数）一律**报错**，
+    // 不静默当成未传：静默降级会让模型以为「按行读了」而实际拿到全文前缀。
+    let start_raw = match parse_line_no("start_line", args.get("start_line")) {
+        Ok(v) => v,
+        Err(e) => return ExecuteResponse::err(e),
+    };
+    let end_raw = match parse_line_no("end_line", args.get("end_line")) {
+        Ok(v) => v,
+        Err(e) => return ExecuteResponse::err(e),
+    };
+    let start_line = start_raw.unwrap_or(1);
+    if start_line < 1 {
+        return ExecuteResponse::err(format!(
+            "start_line 必须 ≥ 1（行号从 1 起），实际: {start_line}"
+        ));
+    }
+    if let Some(e) = end_raw {
+        if e < start_line {
+            return ExecuteResponse::err(format!(
+                "end_line({e}) 不得小于 start_line({start_line})：要读到末尾就删掉 end_line，\
+                 否则把 start_line 改小。"
+            ));
+        }
+    }
     let full = resolve_path(ctx.cwd(), path);
     // 图片文件：走多模态读取路径（魔数优先、扩展名兜底）；vision 由 ToolContext 带外传入
     // （不再从 args 读 `_vision`——那是旧实现把进程级能力伪装成调用参数的遗留，见 ToolContext 文档）。
@@ -209,7 +280,22 @@ pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteRe
     if peek_head(&full).is_some_and(|head| image_mime_by_magic(&head).is_some())
         || image_mime_by_ext(&full).is_some()
     {
+        if start_line != 1 || end_raw.is_some() {
+            return ExecuteResponse::err(format!(
+                "图片文件不是文本，不支持按行读取: {}",
+                full.display()
+            ));
+        }
         return read_image_file(&full, ctx.vision);
+    }
+    // 请求了行范围 → 走行范围读取（内存/扫描都有界，不附 256KB 全文截断说明）。
+    if start_line != 1 || end_raw.is_some() {
+        return read_line_range(
+            &full,
+            path,
+            start_line as usize,
+            end_raw.map(|e| e as usize),
+        );
     }
     match encoding::read_text_file_bounded(&full, MAX_READ_BYTES) {
         Ok(r) => {
@@ -226,6 +312,113 @@ pub async fn read_file(ctx: &ToolContext, args: &serde_json::Value) -> ExecuteRe
                 r.total_bytes as usize,
                 r.truncated,
             ));
+            resp.encoding = Some(r.encoding);
+            if !r.bom.is_empty() {
+                resp.bom = Some(r.bom);
+            }
+            resp
+        }
+        Err(e) => ExecuteResponse::err(format!("读取失败: {e}")),
+    }
+}
+
+/// 行范围读取结果的渲染宽度：行号右对齐到此位数（与 `cat -n` / `grep -n` 同形，
+/// 模型一看就知道「这是带行号的源码窗口」而不是正文）。
+const LINE_NO_WIDTH: usize = 5;
+
+/// 把 `(行号, 正文)` 渲染成 `行号\t正文`，并在开头说明本次范围与全文规模。
+///
+/// 开头那句必须说清**行号语义**与「全文共多少行」：否则模型会把行号当正文的一部分，
+/// 并在下次 `edit_file` 时把 `123\t` 前缀一起塞进 `old_string`。
+fn render_lines(
+    lines: &[(usize, String)],
+    start_line: usize,
+    end_line: Option<usize>,
+    total_lines: Option<usize>,
+    total_bytes: u64,
+) -> String {
+    let range = match end_line {
+        Some(e) => format!("{start_line}-{e}"),
+        None => format!("{start_line}-"),
+    };
+    // 行数口径只有一个来源：已逐行读到末尾才报「全文共 N 行」；否则必须报**字节数**，
+    // 并明说「未读到末尾、不知道还有多少行」。把「未读完」写成「全文共 N 行」
+    // 会让模型误判文件就到这里，从而漏掉后面的同名函数。
+    let mut out = match total_lines {
+        Some(t) => format!(
+            "[行 {range}，全文共 {t} 行；行号仅供定位，edit_file 的 old_string 不要带上行号与制表符]\n"
+        ),
+        None => format!(
+            "[行 {range}，全文共 {total_bytes} 字节但未读到末尾（因此总行数未知）；\
+             行号仅供定位，old_string 不要带上行号与制表符]\n"
+        ),
+    };
+    for (no, text) in lines {
+        out.push_str(&format!("{no:>LINE_NO_WIDTH$}\t{text}\n"));
+    }
+    out
+}
+
+/// 按行范围读取并包装成工具响应。
+fn read_line_range(
+    full: &Path,
+    path: &str,
+    start_line: usize,
+    end_line: Option<usize>,
+) -> ExecuteResponse {
+    match encoding::read_text_file_lines(full, start_line, end_line, MAX_READ_BYTES) {
+        Ok(r) => {
+            if r.binary {
+                return ExecuteResponse::err(format!(
+                    "看起来是二进制文件（内容含 NUL 字节），无法按文本读取: {}",
+                    full.display()
+                ));
+            }
+            if r.lines.is_empty() && r.scan_limited {
+                // 一行也没拿到，而且是因为**没扫到那里**。必须说清「不是那里没内容」，
+                // 否则模型会把空结果当成「该函数不存在」而转去改写法。
+                return ExecuteResponse::err(format!(
+                    "start_line={start_line} 超出单次扫描上限（{} MiB 顺序扫描）: {}。\
+                     先用 search_code 定位行号（它逐文件扫描，不受这个上限约束），再按行读。",
+                    encoding::LINE_SCAN_LIMIT_BYTES / (1024 * 1024),
+                    full.display()
+                ));
+            }
+            if r.lines.is_empty() {
+                // 范围内一行也没有。两种成因必须分开说，否则模型不知道该往前还是往后调。
+                return ExecuteResponse::ok(match r.total_lines {
+                    Some(t) if start_line > t => format!(
+                        "{} 全文共 {t} 行；start_line={start_line} 已超出文件末尾（不是「内容为空」）。",
+                        path
+                    ),
+                    Some(t) => format!(
+                        "{} 第 {start_line}-{} 行区间内没有任何内容（全文共 {t} 行）。",
+                        path,
+                        end_line.unwrap_or(t)
+                    ),
+                    None => format!("{}：未读到该范围的任何内容。", path),
+                });
+            }
+            let mut body =
+                render_lines(&r.lines, start_line, end_line, r.total_lines, r.total_bytes);
+            if r.capped {
+                // 字节上限先到（而**不是**扫描上限）：范围里还有行，只是本次不给了。
+                // 不说清这一点，模型会把「最后一行就是结尾」当成事实。
+                body.push_str(&format!(
+                    "\n[已达本次字节上限 {}KB，范围内还有未读出的行；继续读请下次传 start_line={}]",
+                    MAX_READ_BYTES / 1024,
+                    r.lines.last().map(|(n, _)| n + 1).unwrap_or(start_line)
+                ));
+            }
+            if r.scan_limited && !r.reached_end {
+                // 已给出部分行但撞上了扫描上限：说清「后面还可能有的原因」，
+                // 不能只留「字节上限」那句（那是另一种成因）。
+                body.push_str(&format!(
+                    "\n[已达单次扫描上限 {} MiB，后续行本次未读到]",
+                    encoding::LINE_SCAN_LIMIT_BYTES / (1024 * 1024)
+                ));
+            }
+            let mut resp = ExecuteResponse::ok(body);
             resp.encoding = Some(r.encoding);
             if !r.bom.is_empty() {
                 resp.bom = Some(r.bom);
