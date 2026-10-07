@@ -13,9 +13,15 @@ import {
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste,
   insertRunInput, queueChat, getQueue, removeQueuedChat, updateQueuedChat, getRuns, retryRun,
   getRunChanges, undoRun, getSessionLastChanges,
+  getCompactPreview, compactSession,
   getBackgroundTasks, cancelBackgroundTask,
   AUTH_REQUIRED_EVENT, rotateLanToken, submitLanToken,
 } from './api.js'
+import {
+  compactIdle, compactBegin, compactSettled, compactRejected,
+  compactPreviewSet, compactResetForTurn, compactButtonState, compactTooltip,
+  isCompactNoteForSession, compactNoteText,
+} from './compactContext.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import {
   buildPayload, briefDescription, checkedFromPolicy, groupCatalog, hasChanges, normalizeNames,
@@ -28,6 +34,7 @@ import { hasAnyRunningSession } from './sessionRunning.js'
 import { shouldProbe, probeAction } from './sessionGone.js'
 import { classifyRunStatus, createBannerMachine, isViewStale, isRunActive } from './connectivity.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize, appendAssistantNotice, withFailureNotice, needsAuthoritativeReload } from './streamFinalize.js'
+import { mergeServerHistoryWithInflight } from './contextHistory.js'
 import { isAtBottom, shouldFollow } from './scrollStick.js'
 import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
@@ -151,6 +158,11 @@ export default function App() {
   const [undoOpen, setUndoOpen] = useState(false)
   // 撤销结果的一行说明（逐文件汇总），留在会话里直到下一次任务开始。
   const [undoNote, setUndoNote] = useState('')
+  // 手动压缩上下文：一份状态机（预览值 / 请求中 / 结果一行话 / 发起方会话）。
+  // 用状态机而不是几个散装 bool：这个动作有连点、切会话后回写、预览值过期三个并发风险，
+  // 三处都靠 `owner`（发起方会话）这一个字段挡，而不是靠每个调用点记得检查。
+  // 判据与文案的唯一实现是 `compactContext.js`（有单测），这里只做装配。
+  const [compact, setCompact] = useState(compactIdle)
   // 「存储与运行状态」卡片：/api/health 的原始读数 + 拉取状态。只在进入该分区时取，
   // 不参与轮询——它是容量趋势读数，不需要秒级新鲜度，但需要能手动刷新。
   const [health, setHealth] = useState(null)
@@ -1991,6 +2003,25 @@ export default function App() {
       }
       return
     }
+    // 服务端刚注入「工作区上下文」段（kind='context' 的 user 消息）并落库：
+    // 必须像 `compacted` 那样重拉列表——那一行是 agent 在本次任务开头才插进 DB 的，
+    // 而消息列表是**提交任务之前**拿的快照。少了这个处理，卡片只能在用户 F5 后才出现
+    // （实测：「工作区上下文」这部分 UI 从不主动出现）。
+    if (ev.type === 'context_injected') {
+      lastEventAtRef.current = Date.now()
+      const sid = turnSessionIdRef.current
+      if (sid) {
+        getMessages(sid).then((page) => {
+          if (sessionEpochRef.current !== epoch || turnNoRef.current !== turnNo) return
+          jumpToBottomRef.current = true   // 整体重建列表 → 瞬时到底
+          // 合并必须去重：refetch 回来的列表**已经**含本轮那条 user（它在 run 创建前就入库），
+          // 而本地那份是乐观气泡（id 不同）→ 一律拼末尾就是把用户输入显示两遍。
+          // 判据唯一实现在 `contextHistory.js`（有单测），不在此内联。
+          setMessages((prev) => mergeServerHistoryWithInflight(historyWithPending(page), prev))
+        }).catch(() => { /* 拉取失败：保持当前视图，任务收尾时还会重拉一次 */ })
+      }
+      return
+    }
     // 阶段反馈（在消息更新外设置，避免 updater 副作用）
     if (ev.type === 'tool_start') {
       runningToolsRef.current += 1
@@ -2213,6 +2244,9 @@ export default function App() {
     setUndoInfo(null)
     setUndoNote('')
     setUndoOpen(false)
+    // 压缩反馈同理：上一轮的「已折叠 N 条」挂在新任务头上会误导，
+    // 预览估算值也不再代表现在（刚被这条新输入撑大）。保留 owner，清其余。
+    setCompact((st) => compactResetForTurn(st))
     resetTypewriter()
     setMessages((m) => [...m,
       { id: turnId, role: 'user', content: contentWithRefs, images: JSON.stringify(pendingImages.map(({ mime, data }) => ({ mime, data }))) },
@@ -2322,6 +2356,47 @@ export default function App() {
       if (failed.length) setError(`撤销未全部完成：${failed[0].error || ''}（点击关闭）`)
     } catch (e) {
       setError(`撤销失败：${String(e.message || e)}`)
+    }
+  }
+
+  // 进入/切换会话时拉一次压缩预览（估算占用、是否已到自动阈值）。
+  //
+  // 它是**可选信息**：拉不到就只是按钮提示少一行，绝不能因此把按钮藏掉或禁用
+  // （用户照样能压）。所以失败静默、不 setError——那会把一个装饰性失败说成故障。
+  // 归属由 `compactPreviewSet` 判：正在跑压缩动作且预览不属于那个会话时丢弃。
+  useEffect(() => {
+    const sid = current?.id
+    if (!sid) return
+    let alive = true
+    getCompactPreview(sid)
+      .then((p) => { if (alive) setCompact((st) => compactPreviewSet(st, sid, p)) })
+      .catch(() => { /* 预览失败：保持无预览状态，按钮仍可点 */ })
+    return () => { alive = false }
+  }, [current?.id])
+
+  /// 手动压缩当前会话的上下文（`POST /api/sessions/:id/compact`）。
+  ///
+  /// 与自动压缩同一条后端链路（摘要 + 落库共用 `agent::compaction`），所以这里只负责
+  /// 「什么时候允许按」与「按完说什么话」——判据与文案都在 `compactContext.js`（有单测）。
+  ///
+  /// 三条硬要求：
+  /// - **连点不发第二个请求**：后端是同步的（要等一次摘要 LLM 调用），并发两次会白烧
+  ///   一轮 token 并多出一条检查点。`compactBegin` 在 running 时原样返回即为此。
+  /// - **归属核对**：`owner` 记下发起方会话，切走会话后回来的结果整个丢弃——
+  ///   否则会把「上一个会话折叠了 37 条」显示在当前会话上。
+  /// - **成功也要重拉列表**：被折叠的行不再可见、多出一条检查点卡，
+  ///   不重拉界面就会继续显示已被取代的历史（与 `compacted` 事件同理）。
+  async function handleCompact() {
+    const sid = current?.id
+    if (!sid) return
+    setCompact((st) => compactBegin(st, sid))
+    try {
+      const r = await compactSession(sid)
+      setCompact((st) => compactSettled(st, sid, r))
+      // 只有真的写了检查点才需要重拉（未压缩时库里没动，重拉是白请求）
+      if (r?.compacted) reloadSessionMessages(sid, sessionEpochRef.current, null)
+    } catch (e) {
+      setCompact((st) => compactRejected(st, sid, e?.message || e))
     }
   }
 
@@ -3136,6 +3211,22 @@ export default function App() {
             {undoNote && !busy && (
               <div className="undo-note">{undoNote}</div>
             )}
+            {/* 上下文压缩的一行说明：折叠了几条 / 为什么没压成 / 为什么失败。
+                **不按 busy 隐藏**（与撤销说明相反）：压缩是会话级的一次性事实，
+                新任务开始不会让它变成假话——上下文确实已经变小了；而失败原因更该一直
+                留到用户看见为止（他得据此判断「是有任务在跑」还是「模型没配好」）。
+                文字走 `compactNoteText`：失败信息住在 `error` 字段里，只读 `note`
+                就会让失败变成静默失败（点完按钮界面毫无反应，只有 title 里有原因）。
+                可点掉。归属仍按会话判定，不跨会话残留。 */}
+            {isCompactNoteForSession(compact, current?.id) && (
+              <div
+                className={`undo-note compact-note ${compact.error ? 'is-error' : ''}`}
+                title="点击关闭这条说明"
+                onClick={() => setCompact((st) => ({ ...st, note: '', error: '' }))}
+              >
+                {compactNoteText(compact)}
+              </div>
+            )}
             {/* 待执行队列：当前任务完成后自动依次执行（FIFO）。可撤销尚未开始的任务。
                 **只在它自己那条会话里显示**：队列是会话级的，而拉取是异步的，旧会话的响应
                 可能晚于切会话那一刻到达（切换时清空发生在请求之前，挡不住）。归属判据由渲染处
@@ -3318,6 +3409,33 @@ export default function App() {
                     <span className="hint-key" title="调用技能" onClick={() => insertTrigger('/')}>/ 调用技能</span>
                   </span>
                   <span className="spacer" />
+                  {/* 手动压缩上下文：把早期对话折叠成摘要，腾出上下文。
+                      与自动压缩同一条后端链路（同一摘要提示词、同一落库入口），
+                      所以检查点形状与自动产生的逐字节同构，不额外发明第二套压缩。
+
+                      运行中禁用不是「保守」，而是如实反映后端约束：agent 手里握着
+                      一份内存消息表，此刻改库会让它和 DB 分叉（下一轮把已取代的行又发一遍）。
+                      判据与文案的唯一实现见 `compactContext.js`。 */}
+                  {(() => {
+                    const cs = compactButtonState(compact, {
+                      busy,
+                      hasSession: !!current?.id,
+                    })
+                    return (
+                      <button
+                        type="button"
+                        className={`mode-chip compact-chip ${compact.phase === 'running' ? 'on' : ''}`}
+                        disabled={!cs.enabled}
+                        title={compactTooltip(compact, { busy, hasSession: !!current?.id })}
+                        onClick={() => { handleCompact() }}
+                      >
+                        <span className="mc-ico">{compact.phase === 'running' ? '⏳' : '🗜'}</span>
+                        <span>{compact.phase === 'running' ? '压缩中' : '压缩上下文'}</span>
+                      </button>
+                    )
+                  })()}
+                  {/* 压缩结果的一行说明不放在这里（composer-bar 窄屏已经很挤），
+                      它与撤销说明同类，渲染在消息区下方那一行（见 `compact-note`）。 */}
                   {/* 只读（plan）模式开关 —— 影响**下一条**提交/排队的任务。
                       与后端 `run_mode::RunMode::Plan` 一一对应：写类工具既不下发给模型，
                       执行处还有一道兜底，所以「勾了就绝不会改文件」这句话是成立的。

@@ -1,0 +1,57 @@
+// 「服务端在任务中途插进来的消息」如何并入运行中的视图（纯函数，可单测）。
+//
+// ## 为什么必须有这一步（真实缺陷）
+//
+// 后端在 `run_exec` 开头把上下文段落库成一条 `kind='context'` 的 user 消息，
+// 并把它的 id 通过 `context_injected` 事件告知前端。前端要重拉消息列表才能显示它。
+//
+// 而重拉那一刻，界面上正在流式输出的那几条气泡（本轮提问、以及 agent 现在写的正文）
+// **还没入库**，refetch 拿不到它们。既有 `compacted` 分支的做法是
+// `[...refetch, ...inflight]`——把在飞气泡一律拼到末尾。对压缩是对的
+// （压缩发生在 LLM 调用之前，末尾正是下一个气泡该在的位置），对本事件却是错的：
+//
+//   重拉回来的列表里**已经**含本轮那条 user 消息（它在 run 创建前就入库了），
+//   而本地那份 user 气泡仍在 `inflight` 里 → 同一条用户输入显示两遍，
+//   且正文气泡被挤到它下面。于是「修一个不显示」换来「多一条重复」。
+//
+// 所以这里显式去重：本地那条**已在服务端列表里出现**的（按 id，或按 user 的正文匹配）
+// 就不再追加；只有真正未入库的（正在流式的 assistant）才留在末尾。
+//
+// ## 为什么 user 用「正文相等」而不只比 id
+//
+// 乐观气泡的 id 是本地生成的（`turnId = Date.now()`），与服务端行 id 永不相等；
+// 而它的正文与服务端那条 user 消息在「无 @文件引用」时逐字相同——这是唯一能把两者
+// 认成同一条的判据。带 @引用时正文被改写（服务端存原文、发送时发增强版），
+// 认不出来就会短暂重复一次；这与既有 `input_inserted` 的乐观对齐同属一类可接受降级，
+// 且任务收尾的整体刷新会把它对齐掉。
+
+/**
+ * 把服务端重拉的历史与本地在飞气泡合并。
+ *
+ * @param {Array} server 重拉到的消息（已含本轮 user 与 `kind='context'` 那条）
+ * @param {Array} local  当前界面上的消息列表
+ * @returns {Array} 新列表：服务端顺序为准，只补上**尚未入库**的在飞气泡
+ */
+export function mergeServerHistoryWithInflight(server, local) {
+  // 服务端行也过滤空洞：正常响应不会有 null，但 `historyWithPending` 的上游
+  // （`backfillToolArgs` / `mergePendingInputs`）任一环返回稀疏数组时，
+  // 这里不挡住就会把 null 传进 `.map(<MessageView key={m.id}>)` → 整块白屏。
+  const body = (Array.isArray(server) ? server : []).filter((m) => m != null)
+  const prev = (Array.isArray(local) ? local : []).filter((m) => m != null)
+  const ids = new Set(body.map((m) => m && m.id).filter((x) => x != null))
+  // 服务端 user 消息正文（用于认那条被乐观插入的提问；只认非空正文）
+  const userTexts = new Set(
+    body
+      .filter((m) => m && m.role === 'user' && typeof m.content === 'string' && m.content.trim())
+      .map((m) => m.content),
+  )
+  const isPresent = (m) => {
+    if (!m) return false
+    if (m.id != null && ids.has(m.id)) return true
+    // 只有 user 气泡按正文认：assistant 的正文是逐 token 累积的，与服务端终态不可能逐字相等，
+    // 拿它比正文就会把正在写的气泡当成「已入库」而吃掉（表现为流式输出突然消失）。
+    return m.role === 'user' && typeof m.content === 'string' && userTexts.has(m.content)
+  }
+  const inflight = prev.filter((m) => m && (m.streaming || m.running || m.inserted || m.pending) && !isPresent(m))
+  return inflight.length ? [...body, ...inflight] : body
+}

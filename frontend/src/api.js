@@ -175,6 +175,26 @@ export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd ||
 export const getAgents = (sessionId) =>
   api(`/api/agents?session_id=${encodeURIComponent(sessionId || '')}`)
 export const getSessionTokens = (id) => api(`/api/sessions/${id}/tokens`)
+/**
+ * 上下文压缩预览（`GET /api/sessions/:id/compact`）：只估算、不写库。
+ * 返回 `{ est_tokens, context_window, auto_threshold_reached, message_count, active_run }`。
+ */
+export const getCompactPreview = (id) => api(`/api/sessions/${encodeURIComponent(id)}/compact`)
+/**
+ * 手动压缩上下文（`POST /api/sessions/:id/compact`）。
+ *
+ * 返回 `{ compacted, dropped_count, tokens_before, tokens_after, summary_id, reason }`。
+ * 三种结局必须分开处理（界面上说错一句就是骗人）：
+ *  - `compacted=true`  真的写了检查点，前端应重拉消息列表；
+ *  - `compacted=false` 库里什么都没改，`reason` 是人话原因（内容太少 / 压不动）；
+ *  - HTTP 错误         有任务在跑、未配置模型、摘要或落库失败（历史未被改动）。
+ *
+ * 4xx 的 `error` 字段就是一句人话（后端刻意不抹成「服务端内部错误」），`api()` 已把它
+ * 放进 `Error.message`，调用方直接显示即可。后端是同步的（要等一次摘要 LLM 调用），
+ * 因此**不能并发点**：调用方自己置 in-flight 标志禁用按钮，不要指望服务端排队。
+ */
+export const compactSession = (id) =>
+  api(`/api/sessions/${encodeURIComponent(id)}/compact`, { method: 'POST' })
 // 大剪贴板文本落盘：把超长粘贴内容写入 <cwd>/.coder/tmp/paste<ts>.txt，返回 {path, abs_path, bytes}
 export const savePaste = (sessionId, content) =>
   api('/api/paste', { method: 'POST', body: JSON.stringify({ session_id: sessionId, content }) })

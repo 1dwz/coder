@@ -796,6 +796,19 @@ body {
 }
 .mode-chip.on .mc-ico { opacity: 1; }
 .mode-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* 手动压缩上下文：与「只读」开关同款胶囊，但要能看出它是**一次性动作**而不是开关——
+   所以不加常驻高亮，只有请求在途时点亮（`.on` 此时含义是「正在跑」）。
+   不可用靠原生 disabled 变灰：可用性判据与后端 `session_has_active_run` 同源，
+   前端只把后端已有的拒绝提前成「不可点 + 说明」，不额外发明限制。 */
+.mode-chip.compact-chip { user-select: none; }
+.mode-chip.compact-chip:disabled { cursor: default; opacity: .55; }
+.mode-chip.compact-chip:disabled:hover { border-color: var(--border); color: var(--text-dim); }
+
+/* 压缩的一行结果说明：复用 .undo-note 的外形（同为「会话级一次性事实」），
+   只把颜色区分开——成功/未压成是中性信息，失败才是需要看见的坏消息。
+   不跟随 busy 隐藏，理由写在 App.jsx 的渲染处注释里。 */
+.compact-note { cursor: pointer; }
+.compact-note.is-error { color: var(--danger, #e5645c); }
 
 .picker-pop {
   position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 40;
