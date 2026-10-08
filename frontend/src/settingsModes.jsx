@@ -6,7 +6,7 @@
 import React, { useState, useMemo, useEffect } from 'react'
 import {
   validateModeName, modeDraft, modePayload, modeDirty,
-  modePanelState, canDelete,
+  modePanelState, canDelete, canEdit,
   PROMPT_MAX_BYTES, promptBytes, promptTooLong,
 } from './modeEditor.js'
 import { groupCatalog, normalizeNames, errorMessage, briefDescription } from './toolsCatalog.js'
@@ -45,9 +45,10 @@ function NewModeForm({ existingNames, onSubmit, onCancel }) {
 }
 
 /// 模式列表项：标「内置 / 自定义 / 已覆盖」「只读」「不加载外部」「会话锁定」徽章。
+/// 「内置」和「已覆盖」两种来源分开标：把手写覆盖文件当自定义会误导用户。
 function ModeListItem({ mode, selected, onClick }) {
   const badges = []
-  if (mode.file && mode.source === 'workspace') badges.push(<span key="ws" className="badge ok">自定义</span>)
+  if (mode.source === 'workspace') badges.push(<span key="ws" className="badge ok">自定义</span>)
   if (mode.source === 'builtin' && !mode.file) badges.push(<span key="bi" className="badge">内置</span>)
   if (mode.source === 'builtin' && mode.file) badges.push(<span key="ov" className="badge">内置·已覆盖</span>)
   if (mode.read_only) badges.push(<span key="ro" className="badge">只读</span>)
@@ -64,6 +65,56 @@ function ModeListItem({ mode, selected, onClick }) {
       <span className="modes-list-name">{mode.name}</span>
       <span className="modes-list-badges">{badges}</span>
     </button>
+  )
+}
+
+/// 模式详情字段的**只读快照**：内置模式用格式展示定义，不渲染任何可改控件。
+/// 为什么要单一个组件而不是给 input 加 `disabled`：一屏灰蒙蒙的控件仍会被当成
+/// 「可以改只是暂时改不了」，而这里的语义是「这些值属于宿主代码，从来就不归你改」。
+function ModeReadOnlyView({ mode }) {
+  const tools = mode?.tools
+  const toolsText = tools === null || tools === undefined
+    ? '不限制（全部内置工具可用）'
+    : (tools.length === 0 ? '白名单为空（仅两个协议工具）' : tools.join(' / '))
+  return (
+    <div className="modes-readonly" data-testid="mode-readonly">
+      <p className="hint modes-info">
+        <b>内置模式，定义不可修改。</b>
+        它的工具 roster、只读性与专属系统指令由宿主代码声明，是唯一来源，因此本页不提供编辑与保存。
+        需要不同配置时，请点左侧「＋ 新建」建一个自定义模式（模式名不要与内置名重名）。
+      </p>
+      <label>
+        <span>说明</span>
+        <div className="modes-ro-value">{mode.description || '（无）'}</div>
+      </label>
+      <label>
+        <span>只读</span>
+        <div className="modes-ro-value">{mode.read_only ? '是（写类与执行类工具一律拒绝）' : '否'}</div>
+      </label>
+      <label>
+        <span>加载外部资源</span>
+        <div className="modes-ro-value">{mode.external === false ? '否（不加载 MCP / 插件 / 技能）' : '是'}</div>
+      </label>
+      <label>
+        <span>会话锁定</span>
+        <div className="modes-ro-value">{mode.lock ? '是（一旦被使用，本会话后续任务都只能用它）' : '否'}</div>
+      </label>
+      <label>
+        <span>工具</span>
+        <div className="modes-ro-value">{toolsText}</div>
+      </label>
+      <label>
+        <span>子代理模式</span>
+        <div className="modes-ro-value">{mode.subagent_mode ? mode.subagent_mode : '继承本模式'}</div>
+      </label>
+      <label>
+        <span>专属系统指令正文</span>
+        <pre className="modes-ro-prompt">{mode.prompt || '（无）'}</pre>
+      </label>
+      <p className="hint">
+        手写 <code>.coder/modes/{mode.name}.md</code> 仍会覆盖这份内置定义（那条路径不由本页写入）。
+      </p>
+    </div>
   )
 }
 
@@ -153,12 +204,16 @@ export function ModesSection({
   const bytes = effectiveDraft ? promptBytes(effectiveDraft.prompt) : 0
   const oversize = effectiveDraft ? promptTooLong(effectiveDraft.prompt) : false
   const isNew = !!draft && !detailFor
+  // 内置模式只读：不渲染任何可改控件，也不给保存/删除入口（后端 PUT 同样 400）。
+  // 新建草稿（isNew）永远可编辑——它还未落盘，不可能是内置定义。
+  const readOnlyBuiltin = !isNew && !canEdit(detailFor)
 
   return (
     <div className="settings-form modes-section">
       <p className="hint" style={{ marginTop: 0 }}>
         自定义运行模式：配置专属系统指令与工具白名单，写入当前工作区的
-        <code> .coder/modes/&lt;模式名&gt;.md</code>。内置模式可被工作区同名文件覆盖；
+        <code> .coder/modes/&lt;模式名&gt;.md</code>。<strong>内置模式（default / orchestrator / minimal）
+        只读</strong>，不可在本页修改——需要变体请新建一个不重名的模式；
         模式的启用入口在输入框上方（每个任务开始时选一次）。
       </p>
 
@@ -199,6 +254,8 @@ export function ModesSection({
             <p className="hint">从左侧选一个模式，或点「＋ 新建」。</p>
           ) : !effectiveDraft ? (
             <p className="hint">正在读取该模式的详情…</p>
+          ) : readOnlyBuiltin ? (
+            <ModeReadOnlyView mode={detailFor} />
           ) : (
             <>
               <div className="modes-editor-head">
@@ -371,8 +428,8 @@ export function ModesSection({
                       onClick={() => setConfirmDelete(true)}>删除该模式文件</button>
                   )
                 )}
-                {!isNew && !canDelete(detailFor) && (
-                  <span className="hint">内置模式没有工作区文件，不可删除；保存会写出覆盖文件。</span>
+                {!isNew && !readOnlyBuiltin && !canDelete(detailFor) && (
+                  <span className="hint">这个模式没有工作区定义文件，不可删除。</span>
                 )}
               </div>
             </>

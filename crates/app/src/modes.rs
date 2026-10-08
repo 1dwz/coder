@@ -52,6 +52,15 @@ pub const PER_MODE_PROMPT_MAX_BYTES: usize = 32 * 1024;
 /// `subagent_mode` 的「继承本模式」取值（与不写该字段同义，供手写配置显式表达意图）。
 pub const SUBAGENT_INHERIT: &str = "inherit";
 
+/// 拒绝改写内置模式定义时的统一文案（界面与 API 共用同一句话，避免两处各写一版）。
+pub fn builtin_readonly_message(name: &str) -> String {
+    format!(
+        "{name} 是内置模式，其定义不可修改（内置模式由宿主代码声明，是唯一来源）；\
+         如需定制，请新建一个模式（模式名不与内置名重名）——\
+         手写 .coder/modes/{name}.md 覆盖内置定义的做法仍受支持，但不再由界面与 API 写入"
+    )
+}
+
 /// 一个模式（内置声明 或 工作区 `.md` 定义）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mode {
@@ -309,6 +318,34 @@ pub fn selectable(cwd: &str) -> Vec<Mode> {
 /// 对外提供的模式名（按 [`selectable`] 顺序）。
 pub fn selectable_names(cwd: &str) -> Vec<String> {
     selectable(cwd).into_iter().map(|m| m.name).collect()
+}
+
+/// 全部**内置**模式名（不论工作区是否有同名覆盖文件）。
+///
+/// 判定「这个名字是不是内置的」必须用**内置表**而不是 `collect` 的结果：工作区放一份
+/// `minimal.md` 覆盖后，`Mode::builtin` 仍是 true（[`collect`] 刻意保留该标记），
+/// 但按名字去 `collect` 里找会命中那个**工作区定义**，据此判来源就会把内置名认成自定义名。
+///
+/// 非测试构建下当前无调用方（生产判据一律用 [`is_builtin_name`]），但它是后者的枚举面：
+/// 「哪些名字是保留的」需要能整体列出才会被测试逐名逐个覆盖（`routes/modes_admin.rs`
+/// 的「内置模式不可通过接口改写」就是逐名跑一遍），删掉就只能手写一份可能漏项的名单。
+#[allow(dead_code)]
+pub fn builtin_names() -> Vec<String> {
+    builtin().into_iter().map(|m| m.name).collect()
+}
+
+/// 该名字是否为内置模式的**保留名**（内置表里的名字，当前工作区有无覆盖文件都一样）。
+///
+/// 用途：**内置模式定义不可被改写**——设置页与 `PUT /api/modes/:name` 一律拒绝写入
+/// 同名 `.md`（见 `routes/modes_admin.rs::put_mode`）。内置模式是宿主的既定行为载体
+/// （`default` / `orchestrator` / `minimal` / `plan` 的 roster 与专属指令被代码与文档引用），
+/// 让界面把它整份覆盖掉，等于把「内置模式表」这条唯一来源交给一次误点。
+///
+/// 手写 `.coder/modes/<内置名>.md` 仍按覆盖生效（[`collect`] 的行为不变）：那是一份**显式**
+/// 落盘的声明，且已有用户靠它把内部模式 `plan` 拿回界面（见 `docs/CONFIGURATION.md`），
+/// 禁掉会让升级后的行为静默改变。
+pub fn is_builtin_name(name: &str) -> bool {
+    builtin().iter().any(|m| m.name == name)
 }
 
 /// 收集全部模式：内置（可被工作区同名 `.md` 覆盖）+ 工作区新增。

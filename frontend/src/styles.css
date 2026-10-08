@@ -2093,6 +2093,20 @@ button.pk-foot:hover { color: var(--accent); }
   font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace;
 }
 .modes-prompt:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent); }
+/* 内置模式只读视图：定义值用文本展示（不渲染灰掉的控件——那仍会被当成「可以改只是暂时改不了」） */
+.modes-readonly label { display: block; margin-top: 12px; }
+.modes-readonly label > span { display: block; color: var(--text-dim); font-size: 11.5px; margin-bottom: 4px; }
+.modes-ro-value {
+  padding: 7px 10px; border: 1px dashed var(--border); border-radius: 8px;
+  background: var(--panel-2); color: var(--text); font-size: 12.5px;
+}
+.modes-ro-prompt {
+  margin: 0; padding: 10px; border: 1px dashed var(--border); border-radius: 8px;
+  background: var(--panel-2); color: var(--text-dim); white-space: pre-wrap; word-break: break-word;
+  font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace; max-height: 320px; overflow: auto;
+}
+.modes-info { color: var(--text-dim) !important; }
+.modes-info b { color: var(--text); }
 .modes-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
 .modes-err { color: var(--danger, #ff6b6b) !important; }
 .modes-ok { color: var(--ok, #4ade80) !important; }

@@ -148,6 +148,18 @@ export function canDelete(mode) {
   return mode?.source === 'workspace'
 }
 
+/// 该模式是否**可编辑/可保存**：内置模式只读（定义由宿主代码声明，不得从界面改写）。
+///
+/// 判据是 `builtin` 标记（服务端下发，与「当前来源是 workspace 还是 builtin」无关）：
+/// 工作区手写一份 `<内置名>.md` 后 `source` 变成 `workspace`，但那条模式**依然是内置模式**，
+/// 界面仍不得提供编辑入口（后端 `PUT` 也会 400）。
+/// 缺 `builtin` 字段（老服务端 / 造出来的测试对象）时按「可编辑」处理，
+/// 避免整块界面突然变成只读。
+export function canEdit(mode) {
+  if (!mode) return false
+  return mode.builtin !== true
+}
+
 /// prompt 最大字节数：后端校验 32 KiB，前端先拦。
 export const PROMPT_MAX_BYTES = 32 * 1024
 

@@ -9,6 +9,7 @@ import {
   toolsSummary,
   modePanelState,
   canDelete,
+  canEdit,
   PROMPT_MAX_BYTES,
   promptBytes,
   promptTooLong,
@@ -180,6 +181,24 @@ t('canDelete：仅 source=workspace 返回 true', () => {
   assert.equal(canDelete({ source: 'builtin' }), false)
   assert.equal(canDelete({ source: null }), false)
   assert.equal(canDelete({}), false)
+})
+
+// ---------------- canEdit ----------------
+// 内置模式定义不得从界面改写（后端 PUT 同名内置名亦 400）。
+// 判据必须是 `builtin` 而不是 `source`：手写一份 <内置名>.md 后 source 变成 workspace，
+// 但那条模式**依然是内置模式**，仍不得给编辑入口（否则界面亮着按钮、一点就 400）。
+t('canEdit：内置模式不可编辑，自定义可编辑', () => {
+  assert.equal(canEdit({ name: 'minimal', builtin: true, source: 'builtin' }), false)
+  assert.equal(
+    canEdit({ name: 'minimal', builtin: true, source: 'workspace' }), false,
+    '有工作区覆盖文件的内置模式仍不可从界面编辑',
+  )
+  assert.equal(canEdit({ name: 'my-mode', builtin: false, source: 'workspace' }), true)
+  assert.equal(canEdit({ name: 'my-mode', builtin: false, source: 'builtin' }), true)
+  // 缺 builtin 字段（造出来的对象 / 老接口）按可编辑，避免整块界面突然只读
+  assert.equal(canEdit({ name: 'x' }), true)
+  assert.equal(canEdit(null), false)
+  assert.equal(canEdit(undefined), false)
 })
 
 // ---------------- prompt 大小校验 ----------------

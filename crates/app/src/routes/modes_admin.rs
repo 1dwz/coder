@@ -350,6 +350,11 @@ fn render_mode_file(put: &ModePut, name: &str) -> Result<String, String> {
 ///
 /// 成功后返回**更新后的完整对外清单**（与 `GET /api/modes` 的 `modes` 同形）：前端拿它直接
 /// 回填列表，不必再发一次请求，也就不会出现「保存了但列表还是旧的」。
+///
+/// **内置模式名一律 400**（`modes::is_builtin_name`）：内置定义由宿主代码声明，是唯一来源，
+/// 不得经本接口被整份覆盖。这条校验必须在这里（而不只在界面）——设置页只是其中一个调用方，
+/// 界面隐藏按钮挡不住直接打接口。允许的定制路径是新建一个不重名的模式；手写
+/// `.coder/modes/<内置名>.md` 仍按覆盖生效（那是显式落盘声明，见 `docs/CONFIGURATION.md`）。
 pub(super) async fn put_mode(
     AxumPath(name): AxumPath<String>,
     Json(req): Json<ModePut>,
@@ -360,6 +365,11 @@ pub(super) async fn put_mode(
     };
     if let Err(msg) = check_name(&name) {
         return bad_request(msg);
+    }
+    // 内置名判定**必须在写任何文件之前**：跑到 `std::fs::write` 之后再拒就晚了
+    // （写入已完成，用户拿到 400 却已经把内置定义覆盖掉，症状是「报错但模式确实变了」）。
+    if crate::modes::is_builtin_name(&name) {
+        return bad_request(crate::modes::builtin_readonly_message(&name));
     }
     let body = match render_mode_file(&req, &name) {
         Ok(b) => b,
@@ -713,6 +723,75 @@ mod tests {
         )
         .await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 内置模式定义**不得经 API 被改写**：`PUT /api/modes/<内置名>` 必须 400，
+    /// 且**不得落盘**（不能出现「报错但文件已写」）。
+    ///
+    /// 反向对照：把 `put_mode` 里的 `is_builtin_name` 那条去掉即红（会变成 200 并写出覆盖文件）。
+    /// 同时验证**不误伤**：同名自定义模式（非内置名）仍能正常保存——
+    /// 否则这条校验会退化成「谁都存不了」。
+    #[tokio::test]
+    async fn 内置模式不可通过接口改写() {
+        let dir = tmp_ws("builtin-readonly");
+        let cwd = dir.to_str().unwrap().to_string();
+        std::fs::create_dir_all(Path::new(&cwd).join(crate::modes::MODES_DIR)).unwrap();
+
+        // 四个内置名全部拒绝（含内部模式 plan）
+        for name in crate::modes::builtin_names() {
+            let target = mode_file(&cwd, &name);
+            let res = put_mode(
+                AxumPath(name.clone()),
+                Json(ModePut {
+                    description: Some("篡改".into()),
+                    prompt: Some("被改写的正文".into()),
+                    ..put_of(&cwd)
+                }),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{name} 必须被拒");
+            assert!(
+                !target.exists(),
+                "{name}: 被拒时不得落盘 {}",
+                target.display()
+            );
+        }
+
+        // 不误伤：非内置名照常可写
+        let ok_name = "my-custom-mode";
+        assert!(!crate::modes::is_builtin_name(ok_name));
+        let res = put_mode(
+            AxumPath(ok_name.to_string()),
+            Json(ModePut {
+                description: Some("自定义".into()),
+                ..put_of(&cwd)
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK, "自定义模式必须仍能保存");
+        assert!(mode_file(&cwd, ok_name).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 内置名判定必须基于**内置表**，而不是当前生效的模式来源：
+    /// 工作区放一份 `minimal.md` 覆盖后，`minimal` 仍是内置名（`PUT` 依旧 400），
+    /// 否则「先手写覆盖文件、再从界面保存」就能绕开这条门禁。
+    #[test]
+    fn 覆盖文件不改变内置名的保留性() {
+        let dir = tmp_ws("builtin-name-stable");
+        let cwd = dir.to_str().unwrap();
+        let name = crate::preset::MINIMAL;
+        assert!(crate::modes::is_builtin_name(name));
+        let p = mode_file(cwd, name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "---\ndescription: 我的极简\n---\n正文\n").unwrap();
+        assert!(
+            crate::modes::is_builtin_name(name),
+            "有覆盖文件也仍是内置名"
+        );
+        assert_eq!(source_of(cwd, name), "workspace");
+        assert!(!crate::modes::is_builtin_name("临时自定义"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
