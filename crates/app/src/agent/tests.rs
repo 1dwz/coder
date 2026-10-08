@@ -1089,7 +1089,7 @@ async fn 工作区记忆_有md与txt时注入且不进system() {
     // （`Db::open` 会在 cwd 下建 data.db，故根目录清单此时已列出 3 个 DB 文件——
     //   失败断言只打印上下文摘要，不打印完整 ctx，免得刷屏。）
     let (sys0, ctx0) =
-        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
     assert!(!ctx0.contains("## 工作区记忆"), "无记忆目录不应注入 {ctx0}");
     assert!(!sys0.contains("## 工作区记忆"), "system 段永不含工作区记忆");
     assert!(
@@ -1103,7 +1103,7 @@ async fn 工作区记忆_有md与txt时注入且不进system() {
     std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
     std::fs::write(dir.join(".coder/memory/ignore.json"), "{}").unwrap();
     let (sys1, ctx1) =
-        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
     assert!(ctx1.contains("## 工作区记忆"), "有记忆文件应注入: {ctx1}");
     assert!(ctx1.contains("facts.md"), "清单应含 facts.md");
     assert!(ctx1.contains("note.txt"), "清单应含 note.txt");
@@ -1116,7 +1116,7 @@ async fn 工作区记忆_有md与txt时注入且不进system() {
     // 根目录放一个普通文件 → 新增「工作区文件」段（一层条目：文件 + 目录）
     std::fs::write(dir.join("README.md"), "# 临时工作区").unwrap();
     let (sys2, ctx2) =
-        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
     assert!(ctx2.contains("## 工作区文件"), "有根条目应注入: {ctx2}");
     assert!(ctx2.contains("- README.md"), "清单应含 README.md: {ctx2}");
     assert!(ctx2.contains("- .coder/"), "目录应带尾随 / 列出: {ctx2}");
@@ -1141,7 +1141,7 @@ async fn 追加指令文件注入自定义指令段() {
 
     // 无 append 文件 → 无「自定义指令」段
     let (base, _) =
-        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
     assert!(
         !base.contains("## 自定义指令"),
         "无 append 不应有该段: {base}"
@@ -1150,7 +1150,8 @@ async fn 追加指令文件注入自定义指令段() {
     // 建 append 文件 → 注入
     std::fs::create_dir_all(dir.join(".coder")).unwrap();
     std::fs::write(dir.join(".coder/system_append.md"), "本项目一律使用 pnpm。").unwrap();
-    let (sys, _) = build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
+    let (sys, _) =
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
     assert!(sys.contains("## 自定义指令"), "有 append 应有该段: {sys}");
     assert!(sys.contains("本项目一律使用 pnpm。"), "append 正文应注入");
     // 追加段紧跟「身份与目标」之后、且在「运行环境」之前
@@ -3031,9 +3032,9 @@ async fn 子代理继承主agent的system段与项目规则() {
 
     // allow_subagents=true → 主 agent；false → 子代理（见两个执行入口）
     let (main_sys, main_ctx) =
-        build_system_prompt(&cwd, &state, true, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
     let (sub_sys, sub_ctx) =
-        build_system_prompt(&cwd, &state, false, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, false, &crate::run_mode::RunMode::Default).await;
 
     assert_eq!(
         main_sys, sub_sys,
@@ -3151,7 +3152,7 @@ async fn 工作区不存在时提示词给出原因() {
 
     // 目录仍在：整段缺席（不能凭空描述一个不存在的状况）
     let (_, ctx_before) =
-        build_system_prompt(&cwd, &state, false, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, false, &crate::run_mode::RunMode::Default).await;
     assert!(
         !ctx_before.contains("## 工作区\n"),
         "目录正常时不得出现「工作区不存在」段: {ctx_before}"
@@ -3161,7 +3162,7 @@ async fn 工作区不存在时提示词给出原因() {
     std::fs::remove_dir_all(&project).unwrap();
     let mode = crate::run_mode::RunMode::Default.effective(&cwd);
     assert!(mode.readonly(), "前提：该工作区已不可用");
-    let (sys_after, ctx_after) = build_system_prompt(&cwd, &state, false, mode).await;
+    let (sys_after, ctx_after) = build_system_prompt(&cwd, &state, false, &mode).await;
     let section = ctx_after
         .split("## 工作区\n")
         .nth(1)
@@ -3280,7 +3281,7 @@ async fn 子代理协作段仅在工具真的会下发时注入() {
         &crate::tool_policy::McpSelection::new(false, Vec::new()),
     )
     .unwrap();
-    let (_, ctx_off) = build_system_prompt(&cwd, &state, true, mode).await;
+    let (_, ctx_off) = build_system_prompt(&cwd, &state, true, &mode).await;
     assert!(
         !ctx_off.contains("## 子代理协作"),
         "清单未放行 spawn_subagent 时不得注入该段（提示词与工具清单必须一致）: {ctx_off}"
@@ -3298,7 +3299,7 @@ async fn 子代理协作段仅在工具真的会下发时注入() {
         &crate::tool_policy::McpSelection::new(false, Vec::new()),
     )
     .unwrap();
-    let (_, ctx_on) = build_system_prompt(&cwd, &state, true, mode).await;
+    let (_, ctx_on) = build_system_prompt(&cwd, &state, true, &mode).await;
     assert_eq!(
         ctx_on.contains("## 子代理协作"),
         crate::subagent::has_runner(),
@@ -3306,7 +3307,7 @@ async fn 子代理协作段仅在工具真的会下发时注入() {
     );
 
     // ③ 子代理会话（限深 1）→ 不得注入，即便白名单放行、runner 已注册
-    let (_, ctx_sub) = build_system_prompt(&cwd, &state, false, mode).await;
+    let (_, ctx_sub) = build_system_prompt(&cwd, &state, false, &mode).await;
     assert!(
         !ctx_sub.contains("## 子代理协作"),
         "子代理会话不得注入该段（限深 1）: {ctx_sub}"
@@ -3349,7 +3350,12 @@ fn 子代理协作段不越过has_runner判据() {
         true,
         crate::subagent::has_runner(),
     );
-    crate::tool_catalog::apply_pipeline(&mut defs, crate::run_mode::RunMode::Default, &restricted);
+    crate::tool_catalog::apply_pipeline(
+        &mut defs,
+        "",
+        &crate::run_mode::RunMode::Default,
+        &restricted,
+    );
     assert!(
         !defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME),
         "清单未放行时下发集合里不得有 spawn_subagent"
@@ -3363,7 +3369,7 @@ fn 子代理协作段不越过has_runner判据() {
         true,
         crate::subagent::has_runner(),
     );
-    crate::tool_catalog::apply_pipeline(&mut defs, crate::run_mode::RunMode::Default, &all);
+    crate::tool_catalog::apply_pipeline(&mut defs, "", &crate::run_mode::RunMode::Default, &all);
     let has_tool = defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME);
     assert_eq!(
         has_tool,

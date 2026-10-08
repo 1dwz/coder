@@ -741,13 +741,24 @@ fn agent_instruction_prefix(cwd: &str, sub: &SubTask) -> String {
 
 /// 子代理**继承父任务的运行模式**（只读模式不得经一次派发绕过：父任务不能写文件，
 /// 却能让子任务替它写）。父 run 读不到（并发删除等）时按默认模式，与
-/// [`crate::run_mode::RunMode::parse`] 对未知取值的宽松口径一致。
+/// [`crate::run_mode::RunMode::parse_stored`] 对未知取值的宽松口径一致。
+///
+/// 必须用 `parse_stored(父会话 cwd, ..)` 而非 `parse`：后者只看内置模式，会把父任务的
+/// **工作区自定义模式**（`.coder/modes/*.md`）静默降级成默认——一次派发即绕过了该模式
+/// 的工具 roster（与「只读不得经派发绕过」是同一类漏洞）。
 fn inherited_mode(db: &crate::db::Db, parent_run_id: Option<&str>) -> Option<String> {
-    parent_run_id
-        .and_then(|pid| db.get_run(pid).ok().flatten())
-        .and_then(|r| r.mode)
-        .and_then(|m| crate::run_mode::RunMode::parse(Some(m.as_str())).as_db())
-        .map(String::from)
+    let parent = parent_run_id.and_then(|pid| db.get_run(pid).ok().flatten())?;
+    let cwd = db
+        .get_session(&parent.session_id)
+        .ok()
+        .flatten()
+        .map(|s| s.cwd)
+        .unwrap_or_default();
+    parent.mode.and_then(|m| {
+        crate::run_mode::RunMode::parse_stored(&cwd, Some(m.as_str()))
+            .as_db()
+            .map(str::to_string)
+    })
 }
 
 /// 单个子任务的执行闭环：建子会话 → 调 runner → 成功 done / 失败重试（退避 3s/9s）→ 终态落库。

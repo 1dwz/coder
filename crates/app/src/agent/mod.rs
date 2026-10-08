@@ -299,8 +299,22 @@ async fn run_dispatch(
         &run.user_content,
         &sink,
         allow_subagents,
-        // 模式随 run 行落库，因此进程重启后由 `recover_runs` 续跑的任务**仍是同一模式**
-        crate::run_mode::RunMode::parse(run.mode.as_deref()),
+        // 模式随 run 行落库（创建时已按当时的 cwd 解析并锁定），因此进程重启后由
+        // `recover_runs` 续跑的任务**仍是同一模式**。
+        //
+        // 用 `parse_stored(cwd, ..)` 而非 `parse`：后者只看内置模式，会把工作区自定义模式
+        //（`.coder/modes/*.md`）静默降级成默认。取不到会话（并发删除）时退化为空 cwd，
+        // 此时自定义模式名按默认处理——与 `parse` 的宽容口径一致。
+        crate::run_mode::RunMode::parse_stored(
+            &state
+                .db
+                .get_session(&run.session_id)
+                .ok()
+                .flatten()
+                .map(|s| s.cwd)
+                .unwrap_or_default(),
+            run.mode.as_deref(),
+        ),
         model_override.as_deref(),
     )
     .await;
@@ -487,11 +501,12 @@ fn capability_now(
 /// 四个入参（defs / skills / allow_subagents / runner 可用性）必须处处一致。
 async fn build_round_tools(
     state: &AppState,
+    cwd: &str,
     allow_subagents: bool,
-    mode: crate::run_mode::RunMode,
+    mode: &crate::run_mode::RunMode,
     policy: &crate::tool_policy::ToolPolicy,
 ) -> std::sync::Arc<Vec<crate::llm::ToolSchema>> {
-    let (defs, skill_names) = build_tool_defs(state, allow_subagents, mode, policy).await;
+    let (defs, skill_names) = build_tool_defs(state, cwd, allow_subagents, mode, policy).await;
     state.tool_schema_cache.get_or_build(
         defs,
         &skill_names,
@@ -515,10 +530,13 @@ async fn build_round_tools(
 /// **由调用方解析后传入**，而不是在这里现读文件：下发侧与执行侧必须用同一份策略，
 /// 否则同一轮内会出现「下发集合按新开关、执行拒绝按旧开关」的分裂。
 /// 调用方（`run_exec`）在**每个工具轮**重新解析并传入，因此改开关立即生效。
+///
+/// `cwd` 必须传入：工作区自定义模式（`.coder/modes/*.md`）的 roster 只能靠 cwd 解析。
 pub(crate) async fn build_tool_defs(
     state: &AppState,
+    cwd: &str,
     allow_subagents: bool,
-    mode: crate::run_mode::RunMode,
+    mode: &crate::run_mode::RunMode,
     policy: &crate::tool_policy::ToolPolicy,
 ) -> (Vec<common::ToolDef>, Vec<String>) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
@@ -537,7 +555,7 @@ pub(crate) async fn build_tool_defs(
         allow_subagents,
         crate::subagent::has_runner(),
     );
-    crate::tool_catalog::apply_pipeline(&mut defs, mode, policy);
+    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, policy);
     (defs, skill_names)
 }
 
@@ -546,11 +564,12 @@ pub(crate) async fn build_tool_defs(
 /// 与[`build_tool_defs`]同源，只取名字。
 async fn collect_available_tool_names(
     state: &AppState,
+    cwd: &str,
     allow_subagents: bool,
-    mode: crate::run_mode::RunMode,
+    mode: &crate::run_mode::RunMode,
     policy: &crate::tool_policy::ToolPolicy,
 ) -> Vec<String> {
-    let (defs, _skills) = build_tool_defs(state, allow_subagents, mode, policy).await;
+    let (defs, _skills) = build_tool_defs(state, cwd, allow_subagents, mode, policy).await;
     let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
     names.sort();
@@ -752,7 +771,7 @@ async fn run_exec(
     // 变更检测用 [`CapabilitySnapshot`]（两次 `metadata`，不读盘）：稳态下每轮几乎零成本，
     // 只有真变了才重建下发集合。
     let mut caps = CapabilitySnapshot::of(&cwd);
-    let (mut tool_policy, mut mode) = capability_now(&cwd, stored_mode);
+    let (mut tool_policy, mut mode) = capability_now(&cwd, stored_mode.clone());
     if mode != stored_mode {
         tracing::warn!(
             session = %session_id,
@@ -787,7 +806,8 @@ async fn run_exec(
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
-        let tools = collect_available_tool_names(state, allow_subagents, mode, &tool_policy).await;
+        let tools =
+            collect_available_tool_names(state, &cwd, allow_subagents, &mode, &tool_policy).await;
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
             if tools.is_empty() {
@@ -806,7 +826,7 @@ async fn run_exec(
     // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
     cfg.session_id = session_id.to_string();
 
-    let mut schemas = build_round_tools(state, allow_subagents, mode, &tool_policy).await;
+    let mut schemas = build_round_tools(state, &cwd, allow_subagents, &mode, &tool_policy).await;
 
     // 组装会话历史：[system, 历史压缩检查点(role=summary), 其余未被取代的消息]
     //
@@ -819,7 +839,8 @@ async fn run_exec(
             return None;
         }
     };
-    let (system_text, context_text) = build_system_prompt(&cwd, state, allow_subagents, mode).await;
+    let (system_text, context_text) =
+        build_system_prompt(&cwd, state, allow_subagents, &mode).await;
     let (mut messages, mut msg_ids, injected_ctx_id) = rebuild_messages_from_history(
         state,
         session_id,
@@ -919,12 +940,12 @@ async fn run_exec(
         let now = CapabilitySnapshot::of(&cwd);
         if now != caps {
             caps = now;
-            (tool_policy, mode) = capability_now(&cwd, stored_mode);
-            schemas = build_round_tools(state, allow_subagents, mode, &tool_policy).await;
+            (tool_policy, mode) = capability_now(&cwd, stored_mode.clone());
+            schemas = build_round_tools(state, &cwd, allow_subagents, &mode, &tool_policy).await;
             tracing::info!(
                 run = %sink.run_id(),
                 cwd = %cwd,
-                read_only = mode.readonly(),
+                read_only = mode.readonly_at(&cwd),
                 tools = schemas.len(),
                 "能力边界已变化（工具开关 / 工作区状态），本轮起即时生效"
             );
@@ -1040,7 +1061,7 @@ async fn run_exec(
                     allow_subagents,
                     calls,
                     cfg.vision,
-                    mode,
+                    &mode,
                     &tool_policy,
                     &mut messages,
                     &mut msg_ids,
@@ -1258,7 +1279,7 @@ async fn execute_tool_round(
     allow_subagents: bool,
     calls: &[crate::llm::ToolCall],
     vision: bool,
-    mode: crate::run_mode::RunMode,
+    mode: &crate::run_mode::RunMode,
     tool_policy: &crate::tool_policy::ToolPolicy,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
@@ -1319,7 +1340,7 @@ async fn execute_tool_round(
     // 两个名字都问一次：
     // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
     // - 原始名：MCP 的分发按原始全名精确路由。
-    let pipeline = crate::tools::pipeline::Pipeline::new(mode, tool_policy);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_policy);
     let verdict = |tool_name: &str| -> Option<(String, String)> {
         let canonical = resolve_builtin_tool(tool_name)
             .map(str::to_string)
@@ -2739,7 +2760,7 @@ pub async fn build_system_prompt(
     cwd: &str,
     state: &AppState,
     allow_subagents: bool,
-    mode: crate::run_mode::RunMode,
+    mode: &crate::run_mode::RunMode,
 ) -> (String, String) {
     let skills_dir = crate::skills::resolve_dir(&state.db);
     let skills = crate::skills::list(&skills_dir); // 默认身份：`.coder/system.md`（优先）→ `.pi/system.md`（pi 兼容）
@@ -2907,11 +2928,16 @@ pub async fn build_system_prompt(
         builder.push_context_section_priority("工具插件", &lines.join("\n"), Priority::Low);
     }
 
-    // 运行模式段（**仅只读模式**）：与「工具是否下发」同一判据（`mode`）。
+    // 运行模式段（**仅非默认模式**）：与「工具是否下发」同一判据（`mode`）。
     // 默认模式整段缺席 → 绝大多数任务的 system/context 逐字节不变（不吃前缀缓存）。
     // 放在工具段之后：模型先看到自己有什么工具，再看到「本次任务不许用其中哪些」。
-    if let Some(notice) = mode.notice() {
-        builder.push_context_section_priority("运行模式", notice, Priority::High);
+    //
+    // `notice_at(cwd)` 会取该模式的**专属系统指令**（内置 `modes.rs` 的 prompt / 工作区
+    // `.coder/modes/*.md` 的正文）——这是「模式 = 一种工作方式」的落地处。
+    // 该段**只注入 context**，绝不碰身份段与「核心指令」/「工程事实」两段
+    //（外部调研结论：模式 prompt 覆盖行为内核是已知反模式）。
+    if let Some(notice) = mode.notice_at(cwd) {
+        builder.push_context_section_priority("运行模式", &notice, Priority::High);
     }
 
     // 工作区目录不存在段（**仅目录确实不在时**）：只读模式的说明只讲「不许写」，

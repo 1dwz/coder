@@ -187,7 +187,7 @@ fn llm_config_for(state: &SharedState, session_id: &str) -> anyhow::Result<LlmCo
 /// 手动压缩发生在轮边界（无活跃任务），取当前装配结果即可，无需还原历史某一轮的原样。
 async fn round_schemas(state: &SharedState, cwd: &str) -> std::sync::Arc<Vec<ToolSchema>> {
     let (policy, mode) = capability_now(cwd, crate::run_mode::RunMode::Default);
-    build_round_tools(state, true, mode, &policy).await
+    build_round_tools(state, cwd, true, &mode, &policy).await
 }
 
 /// 由 DB 历史重建 `[system, 检查点…, 正文…]`，并返回与之等长的 DB 行 id 表。
@@ -206,7 +206,7 @@ async fn rebuild_visible(
 ) -> (Vec<ChatMessage>, Vec<Option<i64>>) {
     let history = state.db.load_history(session_id).unwrap_or_default();
     let (system_text, _context_text) =
-        build_system_prompt(cwd, state, true, crate::run_mode::RunMode::Default).await;
+        build_system_prompt(cwd, state, true, &crate::run_mode::RunMode::Default).await;
     let mut messages = vec![ChatMessage {
         role: "system".into(),
         content: Some(system_text),

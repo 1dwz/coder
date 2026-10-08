@@ -43,6 +43,7 @@ impl ToolRestriction {
     }
 
     /// 黑名单：移除 `names`，其余放行。
+    #[allow(dead_code)] // 类型 API：当前由 `and_deny` 覆盖，保留为完整的两轴构造口
     pub fn deny_only<I, S>(names: I) -> Self
     where
         I: IntoIterator<Item = S>,

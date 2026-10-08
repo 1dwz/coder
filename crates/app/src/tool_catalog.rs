@@ -90,16 +90,17 @@ impl ToolSchemaCache {
 /// 白烧轮次与上下文。执行期由同一个 `Pipeline` 再拒一次，兜住模型幻觉出的同名调用。
 pub fn apply_pipeline(
     defs: &mut Vec<common::ToolDef>,
-    mode: crate::run_mode::RunMode,
+    cwd: &str,
+    mode: &crate::run_mode::RunMode,
     policy: &crate::tool_policy::ToolPolicy,
 ) {
-    let pipeline = crate::tools::pipeline::Pipeline::new(mode, policy);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, policy);
     let before = defs.len();
     defs.retain(|d| pipeline.check(&d.name, &d.name).allowed());
     if defs.len() != before {
         tracing::debug!(
             removed = before - defs.len(),
-            restrictive = mode.readonly() || policy.is_restrictive(),
+            restrictive = mode.readonly_at(cwd) || policy.is_restrictive(),
             "下发闸门：已从下发集合中剔除不允许的工具"
         );
     }
@@ -306,7 +307,8 @@ mod tests {
         let expect = names(&base);
         apply_pipeline(
             &mut base,
-            RunMode::Default,
+            "",
+            &RunMode::Default,
             &crate::tool_policy::ToolPolicy::default_open(),
         );
         assert_eq!(names(&base), expect, "默认模式不得改动工具集合");
@@ -314,7 +316,8 @@ mod tests {
         let mut d = defs();
         apply_pipeline(
             &mut d,
-            RunMode::Plan,
+            "",
+            &RunMode::Plan,
             &crate::tool_policy::ToolPolicy::default_open(),
         );
         let kept = names(&d);
@@ -375,7 +378,8 @@ mod tests {
         let mut d = defs();
         apply_pipeline(
             &mut d,
-            crate::run_mode::RunMode::Default,
+            "",
+            &crate::run_mode::RunMode::Default,
             &crate::tool_policy::ToolPolicy::restricted_to(&[
                 "read_file",
                 "write_file",
@@ -444,7 +448,7 @@ mod tests {
         .unwrap();
         let policy = crate::tool_policy::resolve(dir.to_str().unwrap());
         let mut d = defs();
-        apply_pipeline(&mut d, crate::run_mode::RunMode::Default, &policy);
+        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, &policy);
         let kept = names(&d);
         assert!(
             kept.contains(&"mcp__github__search_code".to_string()),
@@ -466,7 +470,7 @@ mod tests {
         .unwrap();
         let policy = crate::tool_policy::resolve(dir.to_str().unwrap());
         let mut d = defs();
-        apply_pipeline(&mut d, crate::run_mode::RunMode::Default, &policy);
+        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, &policy);
         let kept = names(&d);
         for must in [
             "mcp__github__search_code",
@@ -494,7 +498,8 @@ mod tests {
         let expect: Vec<String> = d.iter().map(|x| x.name.clone()).collect();
         apply_pipeline(
             &mut d,
-            crate::run_mode::RunMode::Default,
+            "",
+            &crate::run_mode::RunMode::Default,
             &crate::tool_policy::ToolPolicy::default_open(),
         );
         assert_eq!(d.into_iter().map(|x| x.name).collect::<Vec<_>>(), expect);
@@ -517,7 +522,8 @@ mod tests {
             .collect();
         apply_pipeline(
             &mut d,
-            crate::run_mode::RunMode::Default,
+            "",
+            &crate::run_mode::RunMode::Default,
             &crate::tool_policy::ToolPolicy::default_open(),
         );
         let mut kept: Vec<String> = d.into_iter().map(|x| x.name).collect();

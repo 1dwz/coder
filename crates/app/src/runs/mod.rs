@@ -96,11 +96,14 @@ impl RunManager {
         images: Option<&str>,
     ) -> anyhow::Result<Run> {
         let mode = match self.db.get_session(session_id) {
-            Ok(Some(s)) => RunMode::parse(mode).effective(&s.cwd).as_db(),
-            _ => mode,
+            Ok(Some(s)) => {
+                let effective = RunMode::parse_stored(&s.cwd, mode).effective(&s.cwd);
+                effective.as_db().map(str::to_string)
+            }
+            _ => mode.map(str::to_string),
         };
         self.db
-            .create_run_if_idle(session_id, user_content, mode, images)
+            .create_run_if_idle(session_id, user_content, mode.as_deref(), images)
     }
 
     /// 执行入口注册活跃 entry（幂等）：entry 已存在（另一执行者在跑，如重复恢复）→ None。
