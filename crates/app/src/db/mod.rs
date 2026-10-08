@@ -190,6 +190,13 @@ pub struct Session {
     pub id: String,
     pub cwd: String,
     pub title: String,
+    /// **会话级锁定模式**（[`crate::run_mode::RunMode`] 的字面值）：会话首次提交任务时写入，
+    /// 此后该会话所有轮次都用它。`None` = 尚未提交过（模式仍可选）/ 默认全能力。
+    ///
+    /// 与 `runs.mode` 的关系：`runs.mode` 是**单条任务**的模式快照（恢复/子代理继承读它），
+    /// `sessions.mode` 是**会话**的锁定值（创建新 run 时用它覆盖请求里的模式）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -658,6 +665,8 @@ impl Db {
             id,
             cwd: cwd.into(),
             title,
+            // 新模式会话尚未提交任务：`mode = NULL` = 模式仍可选。
+            mode: None,
             created_at: ts.clone(),
             updated_at: ts,
         })
@@ -665,18 +674,64 @@ impl Db {
 
     pub fn get_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT id, cwd, title, created_at, updated_at FROM sessions WHERE id=?1")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, cwd, title, mode, created_at, updated_at FROM sessions WHERE id=?1",
+        )?;
         let mut rows = stmt.query_map([id], |r| {
             Ok(Session {
                 id: r.get(0)?,
                 cwd: r.get(1)?,
                 title: r.get(2)?,
-                created_at: r.get(3)?,
-                updated_at: r.get(4)?,
+                mode: r.get(3)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
             })
         })?;
         Ok(rows.next().transpose()?)
+    }
+
+    /// 读会话的模式锁定状态：`(是否已锁定, 锁定的模式字面值)`。会话不存在返回 `None`。
+    ///
+    /// 「已锁定」不能由 `mode IS NULL` 推断：`NULL` 既表示「未锁定」也表示
+    /// 「锁定为默认全能力」，必须读 `mode_locked` 列（见 [`Db::lock_session_mode`]）。
+    pub fn session_mode_lock(&self, id: &str) -> anyhow::Result<Option<(bool, Option<String>)>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT mode_locked, mode FROM sessions WHERE id=?1")?;
+        let mut rows = stmt.query_map([id], |r| {
+            Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<String>>(1)?))
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// **原子地**把会话的模式锁定为 `mode`（`None` = 锁成默认全能力）。
+    ///
+    /// 只在**尚未锁定**（`mode IS NULL`）时写入，返回锁定后的权威值。
+    /// 单条 SQL 完成「条件更新 + 回读」，因此并发的两个首个任务不会写出两个不同的锁定值——
+    /// 「先查后写」在两次 `/api/chat` 并发时会各自看到 NULL 并双双写入（后写覆盖先写）。
+    ///
+    /// 返回 `None` 表示会话不存在。
+    pub fn lock_session_mode(
+        &self,
+        id: &str,
+        mode: Option<&str>,
+    ) -> anyhow::Result<Option<Option<String>>> {
+        let conn = self.lock()?;
+        // 只在未锁定时写入：`COALESCE` 保不住「显式锁成 Default（NULL）」这一情形，
+        // 故用一个哨兵列语义——写入 `mode` 列的**非 NULL 哨兵**不能表达「锁成默认」，
+        // 因此这里改用两列表意：`mode` 存字面值，`mode_locked` 存是否已锁定。
+        let changed = conn.execute(
+            "UPDATE sessions SET mode=?2, mode_locked=1, updated_at=?3 \
+             WHERE id=?1 AND mode_locked=0",
+            rusqlite::params![id, mode, now()],
+        )?;
+        let mut stmt = conn.prepare("SELECT mode FROM sessions WHERE id=?1")?;
+        let mut rows = stmt.query_map([id], |r| r.get::<_, Option<String>>(0))?;
+        let current = match rows.next() {
+            Some(v) => v?,
+            None => return Ok(None),
+        };
+        tracing::debug!(session = %id, changed, "会话模式锁定结果");
+        Ok(Some(current))
     }
 
     /// 删除会话（含级联清理）。
@@ -950,7 +1005,7 @@ impl Db {
             ""
         };
         let sql = format!(
-            "SELECT s.id, s.cwd, s.title, s.created_at, s.updated_at,
+            "SELECT s.id, s.cwd, s.title, s.mode, s.created_at, s.updated_at,
                     r.id, r.status, r.phase
              FROM sessions s
              LEFT JOIN runs r ON r.id = (
@@ -967,14 +1022,15 @@ impl Db {
                 id: r.get(0)?,
                 cwd: r.get(1)?,
                 title: r.get(2)?,
-                created_at: r.get(3)?,
-                updated_at: r.get(4)?,
+                mode: r.get(3)?,
+                created_at: r.get(4)?,
+                updated_at: r.get(5)?,
             };
-            let brief = match r.get::<_, Option<String>>(5)? {
+            let brief = match r.get::<_, Option<String>>(6)? {
                 Some(id) => Some(RunBrief {
                     id,
-                    status: r.get(6)?,
-                    phase: r.get(7)?,
+                    status: r.get(7)?,
+                    phase: r.get(8)?,
                 }),
                 None => None,
             };
@@ -2484,6 +2540,8 @@ fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             id TEXT PRIMARY KEY,
             cwd TEXT NOT NULL,
             title TEXT NOT NULL DEFAULT '',
+            mode TEXT,
+            mode_locked INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -2676,6 +2734,14 @@ fn migrate_legacy_schema(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch("ALTER TABLE runs DROP COLUMN role;")?;
         tracing::info!("数据库迁移：已删除废弃列 runs.role（其值已回填到 runs.mode）");
     }
+
+    // — sessions：补会话级模式锁定列（`mode` 字面值 + `mode_locked` 是否已锁定）—
+    //
+    // 两列分开是刻意的：`mode = NULL` 既可能表示「未锁定」也可能表示「锁定为默认全能力」，
+    // 用一个 `mode` 列无法区分二者。老库补列后 `mode_locked` 默认 0 → 既有会话仍可自由选模式
+    // （与历史行为一致：老会话从未锁定过）。
+    add_column_if_missing(conn, "sessions", "mode TEXT")?;
+    add_column_if_missing(conn, "sessions", "mode_locked INTEGER NOT NULL DEFAULT 0")?;
 
     // — run_queue：补 `mode` 列（排队的任务也要带上运行模式）—
     // 队列行出队时会落成 runs 行；若队列不带 mode，用户以只读模式排队的任务会在真正

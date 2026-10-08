@@ -108,19 +108,40 @@ pub(super) async fn queue_run(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match state.db.get_session(&id) {
-        Ok(Some(_)) => {}
+    let session = match state.db.get_session(&id) {
+        Ok(Some(s)) => s,
         Ok(None) => return session_not_found(),
         Err(e) => return server_err(e),
-    }
-    let mode = match crate::run_mode::RunMode::parse_requested(req.mode.as_deref()) {
-        Ok(m) => m,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
     };
-    match state
-        .db
-        .enqueue_run(&id, &req.content, images_json.as_deref(), mode.as_db())
-    {
+    // 与 `POST /api/chat` 同口径：请求侧严格校验 → 会话级锁定 → 首次提交写锁。
+    // 排队行携带的是**本轮真正生效**的模式（而非请求原值），否则「锁定为编排者的会话」
+    // 出队后会被排队行里的空 mode 还原成默认全能力。
+    let requested =
+        match crate::run_mode::RunMode::parse_requested(&session.cwd, req.mode.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
+        };
+    let locked = match state.db.session_mode_lock(&id) {
+        Ok(Some((true, value))) => Some(value),
+        Ok(Some((false, _))) => None,
+        Ok(None) => None,
+        Err(e) => return server_err(e),
+    };
+    let resolved = match crate::modes::resolve_with_lock(requested.as_db(), locked) {
+        Ok(r) => r,
+        Err(e) => return error_response(StatusCode::CONFLICT, e),
+    };
+    if let Some(value) = &resolved.lock_to {
+        if let Err(e) = state.db.lock_session_mode(&id, value.as_deref()) {
+            return server_err(e);
+        }
+    }
+    match state.db.enqueue_run(
+        &id,
+        &req.content,
+        images_json.as_deref(),
+        resolved.effective.as_deref(),
+    ) {
         Ok(q) => {
             // 会话空闲（无活跃任务）时立刻出队执行，避免「排在队列里却没人推动」
             agent::promote_queued_now(&state, &id);

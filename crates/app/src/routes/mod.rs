@@ -95,7 +95,10 @@ pub fn router() -> Router<SharedState> {
                 .post(tool_registry::add_tool)
                 .delete(tool_registry::remove_tool),
         )
-        .route("/api/presets", get(list_presets))
+        // 模式系统（多模式 + 会话前选择 + 会话后锁定）。
+        // `/api/presets` 保留为兼容别名：老前端/外部调用方仍能拉到同一份清单。
+        .route("/api/modes", get(list_modes))
+        .route("/api/presets", get(list_modes))
         // 项目级工具开关：**单项目**读写（目标工作区由前端按当前会话给出，见 [`tool_switch`]）
         .route(
             "/api/tools/policy",
@@ -211,6 +214,9 @@ async fn list_sessions(
                         "cwd": s.cwd,
                         "cwd_exists": exists,
                         "title": s.title,
+                        // 模式锁定信息：前端据此在会话列表/聊天区标注「本会话已锁定为 X」。
+                        "mode": s.mode,
+                        "mode_selectable": !crate::modes::has_workspace_identity(&s.cwd),
                         "created_at": s.created_at,
                         "updated_at": s.updated_at,
                         "model": model,
@@ -262,6 +268,10 @@ pub(super) fn session_dto(s: &crate::db::Session, cwd_exists: bool) -> serde_jso
         "cwd": s.cwd,
         "cwd_exists": cwd_exists,
         "title": s.title,
+        // 模式锁定信息（会话级）：`mode = None` = 尚未提交过（仍可选）/ 锁定为默认全能力；
+        // `mode_selectable` 为 false 表示本工作区存在身份文件，模式系统已禁用。
+        "mode": s.mode,
+        "mode_selectable": !crate::modes::has_workspace_identity(&s.cwd),
         "created_at": s.created_at,
         "updated_at": s.updated_at,
     })
@@ -685,21 +695,58 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match state.db.get_session(&req.session_id) {
-        Ok(Some(_)) => {}
+    let session = match state.db.get_session(&req.session_id) {
+        Ok(Some(s)) => s,
         Ok(None) => return session_not_found(),
         Err(e) => return server_err(e),
-    }
-    let mode = match crate::run_mode::RunMode::parse_requested(req.mode.as_deref()) {
-        Ok(m) => m,
-        // 非法 mode 是**调用方的输入错误** → 400；绝不能静默按默认模式跑：
-        // 客户端以为要的是只读，实际却拿到一个能改文件的任务。
-        Err(e) => return bad_request(e),
     };
+    // 模式解析：**先过请求侧严格校验（含「工作区有身份文件即禁用」），再过会话级锁定**。
+    //
+    // 顺序不可颠倒：先看锁定会让「身份文件已禁用模式」的会话在提交时被会话锁定值静默接管，
+    // 而用户压根没选过模式。
+    let requested =
+        match crate::run_mode::RunMode::parse_requested(&session.cwd, req.mode.as_deref()) {
+            Ok(m) => m,
+            // 非法 mode / 模式系统被禁用 是**调用方的输入错误** → 400；绝不能静默按默认模式跑：
+            // 客户端以为要的是编排者，实际却拿到一个能直接改文件的全能力任务。
+            Err(e) => return bad_request(e),
+        };
+    // 会话级锁定：**首个任务定死模式**，此后所有轮次都用它。
+    // `locked=false` → 尚未锁定（`None`，本轮写入锁定值）；`locked=true` → 锁定为 `value`
+    //（`value=None` 表示锁定为默认全能力）。
+    //
+    // ⚠ 不能写成 `Some(if locked { value } else { None })`——那会把「未锁定」错当成
+    // 「已锁定为默认全能力」，于是任何带具体模式的**首个**任务都会被 409 拒。
+    let locked = match state.db.session_mode_lock(&req.session_id) {
+        Ok(Some((true, value))) => Some(value),
+        Ok(Some((false, _))) => None,
+        Ok(None) => None,
+        Err(e) => return server_err(e),
+    };
+    let resolved = match crate::modes::resolve_with_lock(requested.as_db(), locked) {
+        Ok(r) => r,
+        // 已锁定的会话收到不同的显式模式 → 409（不可在会话中途改模式）。
+        Err(e) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
+    };
+    // 首次提交：把会话锁定模式写库（原子，`mode_locked=0` 才写）。
+    if let Some(value) = &resolved.lock_to {
+        if let Err(e) = state
+            .db
+            .lock_session_mode(&req.session_id, value.as_deref())
+        {
+            return server_err(e);
+        }
+    }
     let run = match state.runs.create_with_mode(
         &req.session_id,
         &req.content,
-        mode.as_db(),
+        resolved.effective.as_deref(),
         images_json.as_deref(),
     ) {
         Ok(r) => r,
@@ -1199,29 +1246,47 @@ async fn list_agents(
 /// 与 `gated`（该工具是否受开关管辖）。**判据与真实下发同源**（`ToolPolicy::is_allowed`）：
 /// 弹窗里标着「可用」却调不动、或反过来，都会让人以为开关没生效。不带 cwd 时不标注
 /// （旧调用方仍可正常用）。
-/// 全部可用预设（模式系统）：名称 / 说明 / 是否只读 / roster（`tools=null` 表示全量）。
+/// 全部可用模式（模式系统）：名称 / 说明 / 是否只读 / 工具 roster（`tools=null` 表示全量）/
+/// 是否会话锁定 / 专属系统指令是否存在。
 ///
-/// 这是模式系统的**外部枚举面**：黑盒验收靠它确认 `minimal` 存在且 roster 与声明一致，
+/// 带 `?cwd=<工作区根>` 时额外返回 `disabled_reason`：工作区存在 `.coder/system.md`
+///（自定义身份）时模式系统整体禁用，界面据此把选择器置灰并给出原因。不带 cwd 时
+/// 按「可用」返回（旧调用方行为不变）。
+///
+/// 这是模式系统的**外部枚举面**：黑盒验收靠它确认各模式存在且 roster 与声明一致，
 /// 而不是去读内部结构体。
-async fn list_presets() -> Response {
-    let items: Vec<serde_json::Value> = crate::preset::builtin()
+///
+/// **不返回 `prompt` 正文**：专属系统指令是给模型的，界面只要知道「有没有」。
+async fn list_modes(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
+    let cwd = q.cwd;
+    let items: Vec<serde_json::Value> = crate::modes::collect(&cwd)
         .iter()
-        .map(|p| {
+        .map(|m| {
             serde_json::json!({
-                "name": p.name,
-                "description": p.description,
-                "read_only": p.read_only,
-                "tools": p.tools,
+                "name": m.name,
+                "description": m.description,
+                "read_only": m.read_only,
+                "tools": m.tools,
+                "lock": m.lock,
+                "builtin": m.builtin,
+                "has_prompt": !m.prompt.trim().is_empty(),
                 // 工具呈现方式（ToolPresentationMode）：已合法取值只有 native；ptc 已声明未实现，
-                // 提交 ptc 会被 400 拒绝而非静默降级（见 `run_mode::mode_reject_reason`）。
-                "presentation": p.presentation().label(),
-                "presentation_implemented": p.presentation().is_implemented(),
+                // 提交 ptc 会被 400 拒绝而非静默降级（见 `run_mode::parse_requested`）。
+                "presentation": crate::preset::presentation().label(),
+                "presentation_implemented": crate::preset::presentation().is_implemented(),
             })
         })
         .collect();
+    let disabled = crate::modes::disabled_reason(&cwd);
     Json(serde_json::json!({
         "default": crate::preset::DEFAULT,
-        "presets": items,
+        // 兜底默认模式名的模式名列表（省略 mode 时选它）。
+        "dir": crate::modes::MODES_DIR,
+        "modes": items,
+        // `disabled_reason` 为 `null` = 模式可用；非 null = 禁用及原因。
+        // 字段名保持与 `GET /api/tools/policy` 的 `problems` 同风格（人读原因，不是布尔）。
+        "disabled_reason": disabled,
+        "selectable": crate::modes::disabled_reason(&cwd).is_none(),
     }))
     .into_response()
 }

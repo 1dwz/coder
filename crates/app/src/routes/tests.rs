@@ -476,6 +476,139 @@ async fn 非法运行模式被拒而不是降级() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 会话级锁定：**首个任务定格模式**，此后同一会话的轮次一律用它；
+/// 带**不同**显式模式 → 409，带相同/省略 → 沿用锁定值。
+///
+/// 为什么单列：锁定错误不会报错，只会静默给出「用户以为切了、实际没切」的整轮行为。
+/// 另外它同时钉住路由层对 `session_mode_lock` 返回值的映射（`locked=false` 必须是
+/// 「未锁定」而不是「锁定为默认全能力」——写反时**首个**带模式的任务就会被 409 拒）。
+#[tokio::test]
+async fn 会话模式首个任务定格后续轮次沿用() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("chat-mode-lock");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let post = |mode: Option<&str>| {
+        chat(
+            State(state.clone()),
+            Json(ChatReq {
+                session_id: sid.clone(),
+                content: "x".into(),
+                images: Vec::new(),
+                mode: mode.map(str::to_string),
+            }),
+        )
+    };
+
+    // ① 首个任务带模式 → 受理，且模式落库并被会话锁定。
+    let resp = post(Some("plan")).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::ACCEPTED,
+        "首个带模式的任务必须受理"
+    );
+    let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    let run_id = v["id"].as_str().unwrap().to_string();
+    let (locked, value) = db.session_mode_lock(&sid).unwrap().unwrap();
+    assert!(locked, "首个任务后会话必须已锁定");
+    assert_eq!(value.as_deref(), Some("plan"));
+
+    // 让 run 终态化（否则同会话再提交会撞 `idx_runs_one_active` 的 409），
+    // 但**不动会话锁定值**——锁定与会话绑定，不随任务结束而释放。
+    db.finish_run_or_log(&run_id, "done", None);
+
+    // ② 同一会话再提交**不同**模式 → 409（模式已锁定）。
+    let resp = post(Some("minimal")).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "已锁定会话收到不同模式必须 409，而不是静默忽略"
+    );
+
+    // ③ 省略模式 → 沿用锁定值（plan），不是默认全能力。
+    let resp = post(None).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED, "省略模式应沿用锁定值");
+    let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["mode"], "plan", "已锁定时必须用锁定值: {v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 会话级锁定（模板：锁定为默认全能力）——首个任务**不带模式** ⇒ 锁定为默认，
+/// 之后带具体模式必须被 409 拒（否则「锁了个寂寞」）。
+#[tokio::test]
+async fn 会话锁定为默认后拒具体模式() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("chat-mode-lock-default");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let post = |mode: Option<&str>| {
+        chat(
+            State(state.clone()),
+            Json(ChatReq {
+                session_id: sid.clone(),
+                content: "x".into(),
+                images: Vec::new(),
+                mode: mode.map(str::to_string),
+            }),
+        )
+    };
+    let resp = post(None).await;
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    let run_id = v["id"].as_str().unwrap().to_string();
+    let (locked, value) = db.session_mode_lock(&sid).unwrap().unwrap();
+    assert!(locked, "首个任务后会话必须已锁定（即使不带模式）");
+    assert_eq!(value, None, "不带模式 = 锁定为默认全能力");
+    db.finish_run_or_log(&run_id, "done", None);
+
+    let resp = post(Some("plan")).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "锁定为默认的会话不得再切到具体模式"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 工作区存在身份文件时，**任何**模式请求（含省略）都被 400 拒（模式系统禁用）。
+#[tokio::test]
+async fn 有身份文件时会话拒绝任何模式请求() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("chat-mode-disabled");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    std::fs::create_dir_all(dir.join(".coder")).unwrap();
+    std::fs::write(dir.join(".coder/system.md"), "自定义身份").unwrap();
+
+    for mode in [Some("plan"), Some("orchestrator"), None] {
+        let resp = chat(
+            State(state.clone()),
+            Json(ChatReq {
+                session_id: sid.clone(),
+                content: "x".into(),
+                images: Vec::new(),
+                mode: mode.map(str::to_string),
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "有身份文件时 mode={mode:?} 应 400"
+        );
+        let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert!(
+            v["error"].as_str().unwrap().contains(".coder/system.md"),
+            "拒绝原因必须点名身份文件: {v}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 回归护栏：只读模式必须**穿过队列**活下来。
 ///
 /// 反例（很容易写成）：出队时 `create_with_mode(.., None, ..)` —— 用户以 `plan`
