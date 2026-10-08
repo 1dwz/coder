@@ -116,35 +116,12 @@ export const putSettings = (s) => api('/api/settings', { method: 'PUT', body: JS
 /**
  * 全部工具清单。
  *
- * 传 `cwd` 时后端按该工作区的白名单逐工具标注 `enabled` / `gated`，顶层带 `policy_source`；
- * 不传时**这些字段不存在**（旧调用方照常可用）。调用方不得把「字段缺失」当成「全部可用」，
- * 判据见 `toolPolicy.js::toolGateMark`。
+ * 传 `cwd` 时后端返回按 group 分组的内置工具清单；
+ * 去掉旧的 policy_source / enabled / gated 标注字段，只保留「存在什么工具」的只读清单。
+ * 内置 tools[] 每项新增 group 字段（值域：文件/命令/交互/扩展能力）。
+ * `mcp_tools`/`plugin_tools`/`dynamic_tools` 不变。
  */
 export const getTools = (cwd) => api(`/api/tools${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
-/**
- * 项目级工具开关（设置页「工具」分区）。
- *
- * 策略只有项目级一层：读与写都落在 `<工作区根>/.coder/tools.json`，所以 cwd 必带，
- * 缺失或目录不存在后端返回 400（`{ error }` 文案由 `api()` 转成抛出的 Error.message）。
- * `getToolWorkspaces` 是全局层的唯一职责——把各工作区的配置汇成一张表供挑选，它不存策略。
- */
-export const getToolPolicy = (cwd) => api(`/api/tools/policy?cwd=${encodeURIComponent(cwd || '')}`)
-/**
- * 整份覆盖白名单。空数组合法（= 只留协议工具），因此这里不能给 `tools` 兜成 `undefined`。
- *
- * `mcp` 是 MCP 轴（`{ mcp_static, mcp_tools }`，见 `toolPolicy.js::mcpPayload`）。
- * **省略它等于让后端按默认处理**（不收窄），而保存是**整份覆盖**——不传就等于把用户已有的
- * MCP 勾选改成「默认态」，所以调用方必须显式传（省略只用于「确实要恢复默认」的场景）。
- */
-export const putToolPolicy = (cwd, tools, mcp) =>
-  api('/api/tools/policy', {
-    method: 'PUT',
-    body: JSON.stringify({
-      cwd,
-      tools: Array.isArray(tools) ? tools : [],
-      ...(mcp || {}),
-    }),
-  })
 /**
  * 体检读数（容量 / 任务 / 外部工具）。判读规则都在 `storageStats.js`。
  *
@@ -250,9 +227,24 @@ export const startChat = (sessionId, content, images, mode) =>
     }),
   })
 /** 模式清单（模式系统）。只列对外提供的模式（内部回退 `plan` 不在其中）；
- *  每项带 `external`（false = 该模式不加载 MCP / 插件 / 技能）。 */
+ *  每项带 `external`（false = 该模式不加载 MCP / 插件 / 技能），
+ *  新增 source（"builtin"|"workspace"）与 file（工作区覆盖文件绝对路径，无则 null）字段。 */
 export const getModes = (cwd) =>
   api(`/api/modes${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
+/** 读取单个模式详情：返回完整字段 + internal + prompt 正文 + dir。 */
+export const getMode = (cwd, name) =>
+  api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}`)
+/** 新建/编辑模式：写 `<cwd>/.coder/modes/<name>.md`。
+ *  成功返回 { ok:true, name, file, source:"workspace", modes:[...] }，
+ *  modes 是更新后的完整对外清单，与 GET /api/modes 的 modes 数组同形。 */
+export const putMode = (cwd, name, payload) =>
+  api(`/api/modes/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ cwd, ...payload }),
+  })
+/** 删除模式：删该 .md 文件。成功返回 { ok:true, name, file, modes:[...] }。 */
+export const deleteMode = (cwd, name) =>
+  api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}`, { method: 'DELETE' })
 /** 兼容别名：`/api/modes` 与 `/api/presets` 是同一份清单。 */
 export const getPresets = () => api('/api/presets')
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)

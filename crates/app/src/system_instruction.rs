@@ -115,12 +115,17 @@ pub const FACTS: &str = r#"以下事实由代码固化，任何情况下都成�
 - MCP：工作区 `.coder/mcp.json`，兜底是数据目录 `mcp.json`（顶层键 `mcpServers`）
 - 插件：数据目录 `plugins.json`（仅全局级）
 - 工具开关：工作区 `.coder/tools.json`（仅项目级）
+- 模式：工作区 `.coder/modes/*.md`（仅项目级；frontmatter 声明 read_only / tools / external / lock，正文即该模式的专属系统指令；`tools` 是该模式的工具白名单）
 
 ### 配置生效方式（易错）
 - `mcp.json` 有热重载：每 5 秒比对文件指纹，改动无需重启；要立即生效调 `POST /api/mcp/reload`
 - `plugins.json` 有热重载：同上；要立即生效调 `POST /api/plugins/reload`
 - 规则、记忆、技能、子代理每轮组装上下文时重读，改动下一轮即生效
-- `.coder/tools.json` 无监测线程但**改动立即生效**：**每个工具轮**开头比对指纹（mtime+大小）重建下发集合。**默认不裁剪**（无该文件或未写 `tools` 字段即全开）；写了 `tools` 数组即**白名单**，未列入的内置工具不下发也不可执行；`update_plan` 与 `finish_task` **恒开**，插件工具不受约束；MCP 轴由 `mcp.static` 控制（默认 false）。两条轴**各自独立解析**，写错只影响自己，问题见 `GET /api/tools/policy` 的 `problems`
+- 运行模式：工作区 `.coder/modes/<名字>.md`（仅项目级，无文件即只用内置模式），frontmatter 可写 `read_only` / `tools` / `external` / `lock` / `subagent_mode`，**正文即该模式的专属指令**
+- 模式生效方式：`.md` 改动在下一轮解析时生效（`modes` 无监测线程也无 reload 端点）；模式在会话首次提交任务时定格，换模式要新建会话
+- **编排者的子代理跑默认全能力**（内置 `subagent_mode: default`）：编排者自己不写文件、不跑命令，唯一手段是派发，子代理再继承它那套 roster 就什么也落地不了；只读模式的子代理**一律继承只读**（不得经派发绕过）
+- **工具限制只有一个来源：运行模式自己的 `tools` 白名单**（`tools` 缺失 = 不裁剪全量；`[]` = 全拒）。**项目级工具开关（`.coder/tools.json`、`GET/PUT /api/tools/policy`）已整份删除**，不存在“再按工作区收窄一层”的第二道门禁；模式定义改动**下一轮任务**即生效（无监测线程也无 reload 端点）
+- 模式可在设置页「模式」分区增删改（`GET /api/modes/:name` 读全文、`PUT` 写 `<cwd>/.coder/modes/<name>.md`、`DELETE` 删覆盖文件；内置模式默认无文件）
 
 ### 规模上限
 - 规则：单条 64 KiB、50 条、总体积 256 KiB

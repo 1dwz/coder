@@ -971,7 +971,7 @@ const contextFiles = [ ...(systemPromptSource ? [systemPromptSource] : []),
 
 ## 5. 对本仓的启示（只列有证据支撑的）
 
-本仓现状依据：`.coder/rules/系统指令构建.md`（四类归属 + 段序）、`crates/app/src/identity.rs`（`.coder/system.md` → `.pi/system.md` → 全局三级回退 + `system_append.md` 追加段）、`docs/DESIGN-tool-registry-and-presets.md`（声明式 preset 含 `minimal`）、`.coder/memory/运行模式与只读门禁.md`、`工具开关子系统.md`。以下每条都给出处。
+本仓现状依据：`.coder/rules/系统指令构建.md`（四类归属 + 段序）、`crates/app/src/identity.rs`（`.coder/system.md` → `.pi/system.md` → 全局三级回退 + `system_append.md` 追加段）、`docs/DESIGN-tool-registry-and-presets.md`（声明式 preset 含 `minimal`）、`.coder/memory/运行模式与只读门禁.md`、`.coder/memory/模式设置与工具白名单.md`。（调研当时引用的 `.coder/memory/工具开关子系统.md` 已于 2026-10-08 随项目级工具开关一并删除。）以下每条都给出处。
 
 ### 建议 1：模式/预设只允许「替换身份段」，并在门禁里断言「行为内核不受影响」
 
@@ -983,7 +983,7 @@ const contextFiles = [ ...(systemPromptSource ? [systemPromptSource] : []),
 
 - **证据**：codex `openai/codex:codex-rs/tui/src/app/config_persistence.rs` `[读源码]` ——`apply_permission_profile_selection` 的顺序 + 两条注释：`Persist first so the live session does not diverge from disk if the config edit fails.` 和 `This uses OverrideTurnContext intentionally ... Without this runtime patch, the config edit would only affect future sessions or turns recreated from disk.`；并且要同步**五个内存副本**（`self.config`、`chat_widget` 的 config、`runtime_approval_policy_override`、`runtime_approvals_reviewer_override`、`runtime_permission_profile_override`）；同文件自带 TODO `don't use config as a state object`。
 - **反面证据**：claude-code 的 release note（`anthropics/claude-code:feed.xml`，`[片段]`）`Fixed a skill's or slash command's allowed-tools rule coming back in a later turn when you leave auto mode or plan mode partway through that turn` —— **「切模式时临时丢弃/恢复另一子系统规则」这件事，Anthropic 自己修过一轮 bug**。
-- **可执行动作**：本仓若加「会话中途切 profile/preset」，写清楚三件事并各自有测试：① 落盘与内存的顺序（失败时不得只改一半）；② 切换要作用到「当前在跑的 turn」，光改配置等于下一轮才生效；③ **切换前被压制的规则/门禁必须能在切回时精确恢复**（本仓只读门禁 + `.coder/tools.json` 白名单正是这种「压制型」配置，最容易被漏恢复）。第 ③ 条要做**反向对照**（AGENTS.md 的验证纪律）：先手动让恢复逻辑失效，确认检查会变红。
+- **可执行动作**：本仓若加「会话中途切 profile/preset」，写清楚三件事并各自有测试：① 落盘与内存的顺序（失败时不得只改一半）；② 切换要作用到「当前在跑的 turn」，光改配置等于下一轮才生效；③ **切换前被压制的规则/门禁必须能在切回时精确恢复**（本仓只读门禁与模式 `tools` 白名单正是这种「压制型」配置，最容易被漏恢复）。第 ③ 条要做**反向对照**（AGENTS.md 的验证纪律）：先手动让恢复逻辑失效，确认检查会变红。
 
 ### 建议 3：允许「工具集/只读性」进 profile，但**拒绝让 profile 携带 model 与思考等级**；改用独立的每模式覆盖字段
 
@@ -998,8 +998,8 @@ const contextFiles = [ ...(systemPromptSource ? [systemPromptSource] : []),
   - claude-code：项目层设 `auto` **既不生效，还会短路回退链**（`uses the built-in default rather than a defaultMode from ~/.claude/settings.json`）；`bypassPermissions` 在项目层则落 Manual；`disableAutoMode` 能把模式**从 `Shift+Tab` 循环里删掉，并强制退出正在运行该模式的会话**；另有 `Exceptions to managed settings precedence` 表 —— 对若干收紧型键，**低优先级的更严格值赢**（`crossSessionInbound` 按 `accept<hold<refuse` 阶梯取更严，`maxEffortLevel` 取最低上限）。`[文档]`
   - codex 还有一条：项目层配置**加载但标 `disabled_reason`（untrusted 时）**，UI 仍显示、计算 effective config 时忽略（`[读源码]` `codex-rs/config/src/loader/README.md` + `loader/mod.rs` 注释）；约束用 `Constrained::can_set` + `ConstraintError::InvalidValue{field_name, candidate, allowed, requirement_source}`，**错误里带「是哪一层/哪个文件禁止的」**；`allowed_sandbox_modes` 必须含 `read-only` 否则整份 requirements 非法。
   - gemini-cli：反向 —— `Workspace settings override user settings`，但用单键例外封堵（YOLO 只能命令行；`security.disableYoloMode` 压过旗标）。
-- **对本仓**：本仓已有「项目级优先于全局」（`AGENTS.md` / `.coder/rules/` / `.coder/mcp.json` / `.coder/tools.json` 都是项目级）与只读门禁。`.coder/tools.json` 是**白名单**语义 —— 写了 `tools` 就等于收窄，这与「工作区不能放宽」天然一致。
-- **可执行动作**：把这条写成规则 + 一条测试：**工作区内的任何配置文件/preset 都不得把只读门禁切到可写、也不得扩大 `tools` 白名单之外的工具集**；冲突时按 claude-code 的「取严」形态判定（而不是「静默忽略」——静默忽略会被用户当成不生效的 bug 来报，claude 为此专门写了一整页故障排查）。同时照 codex 的做法，**拒绝时给出「被哪一层/哪个来源禁止」的可读原因**，本仓已有的 `GET /api/tools/policy` 的 `problems` 字段正是这个位置。
+- **对本仓**：本仓已有「项目级优先于全局」（`AGENTS.md` / `.coder/rules/` / `.coder/mcp.json` / `.coder/modes/*.md` 都是项目级）与只读门禁。模式的 `tools` 是**白名单**语义 —— 写了数组就等于收窄，这与「工作区不能放宽」天然一致。（调研当时举的 `.coder/tools.json` 已于 2026-10-08 删除，白名单语义现由模式 `tools` 承担。）
+- **可执行动作**：把这条写成规则 + 一条测试：**工作区内的任何配置文件/模式定义都不得把只读门禁切到可写、也不得扩大模式 `tools` 白名单之外的工具集**；冲突时按 claude-code 的「取严」形态判定（而不是「静默忽略」——静默忽略会被用户当成不生效的 bug 来报，claude 为此专门写了一整页故障排查）。同时照 codex 的做法，**拒绝时给出「被哪一层/哪个来源禁止」的可读原因**（本仓当时由 `GET /api/tools/policy` 的 `problems` 字段承担，该端点已于 2026-10-08 删除）。
 
 ### 建议 5：模式的 prompt 片段用「定界标签 + 段级 diff 补丁 + 截断必须告知模型」三件套
 

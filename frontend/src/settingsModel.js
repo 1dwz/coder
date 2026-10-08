@@ -768,11 +768,11 @@ export const SETTINGS_GROUPS = [
         keywords: 'plugin 插件 http manifest 变量 vars 工具 tool',
       },
       {
-        key: 'tools',
-        ico: '🧰',
-        label: '项目工具开关',
-        desc: '本工作区下发的工具白名单与 MCP 轴（写入 .coder/tools.json）。',
-        keywords: '工具 tools policy 开关 白名单 只读 readonly 项目 工作区 内置 协议工具',
+        key: 'modes',
+        ico: '🎯',
+        label: '模式',
+        desc: '新建/编辑/删除自定义模式，配置专属系统指令与工具白名单（写入 .coder/modes/<name>.md）。',
+        keywords: '模式 modes 运行模式 自定义 系统指令 prompt 工具白名单 只读 readonly 外部 external 锁定 lock',
       },
       {
         key: 'catalog',

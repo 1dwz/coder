@@ -20,7 +20,7 @@
 ```
 内置（modes.rs::builtin，代码声明，唯一来源，不依赖配置文件）
   ↓ 被同名覆盖
-<工作区>/.coder/modes/*.md   # frontmatter(description/read_only/tools/external/lock) + 正文=专属指令
+<工作区>/.coder/modes/*.md   # frontmatter(description/read_only/tools/external/lock/subagent_mode) + 正文=专属指令
 ```
 
 - 内置与工作区**同名时工作区胜**（与子代理「内置不可覆盖」相反）：模式是**用户自己的工作方式**，
@@ -35,16 +35,21 @@
 
 ## 3. 内置模式
 
-| 模式 | read_only | roster | 外部扩展 | 会话锁定 | 专属指令要点 |
-|---|---|---|---|---|---|
-| `default` | false | 全量 | 加载 | 否 | 无（不向模型描述一个不存在的限制） |
-| `orchestrator` 编排者 | false | 只读侦察 + 派发/计划/提问/收尾 | 加载 | **是** | 先拆解、并行必派发、**自己不写文件** |
-| `minimal` 极简 | false | **只有** `read_file` / `write_file` / `edit_file` / `list_dir` + 协议工具 | **不加载** | **是** | 只用文件读写与列目录、轮次尽量少 |
-| `plan` 只读 | true | 全量但 deny 写类 | 加载 | 否 | 列名被禁工具 + 只给方案。**内部模式** |
+| 模式 | read_only | roster | 外部扩展 | 会话锁定 | 子代理模式 | 专属指令要点 |
+|---|---|---|---|---|---|---|
+| `default` | false | 全量 | 加载 | 否 | 继承 | 无（不向模型描述一个不存在的限制） |
+| `orchestrator` 编排者 | false | 只读侦察 + 派发/计划/提问/收尾 | 加载 | **是** | **`default`** | 先拆解、并行必派发、**自己不写文件** |
+| `minimal` 极简 | false | **只有** `read_file` / `write_file` / `edit_file` / `list_dir` + 协议工具 | **不加载** | **是** | 继承（派发不在 roster 里） | 只用文件读写与列目录、轮次尽量少 |
+| `plan` 只读 | true | 全量但 deny 写类 | 加载 | 否 | 继承（只读一律继承） | 列名被禁工具 + 只给方案。**内部模式** |
 
 **编排者模式**的价值不在提示词，而在**机械保证**——roster 白名单里**没有任何**写类 / 执行类工具
 （`modes.rs::ORCHESTRATOR_TOOLS`），因此「只调度不亲自动手」不是靠模型自觉，而是**没得选**。
 它同时保留只读侦察（`read_file` / `list_dir` / `search_code`），否则「凡可并行一律派发」会退化成瞎猜。
+
+**子代理必须拿到能动手的模式，否则上面那条机械保证会把最坏情况变成「谁也干不了」**：编排者的
+roster 同时约束不了子代理的 roster——两者是**分开的**。内置声明 `subagent_mode: default`
+（`ORCHESTRATOR_TOOLS[..]` 是「本任务由谁动手」的政策，不是能力上限）；只读性不参与该维度：
+`delegation_at` 对只读模式**一律返回继承**，因此「父任务不能写、让子任务替它写」的绕过口仍然封死。
 
 **极简模式的两个维度必须分开看**：
 
@@ -73,13 +78,17 @@
   （`Default` 除外——它是「无模式」语义，恒 open）。工作区自定义模式的 roster 只能靠 `cwd` 解析。
 - `RunMode::external_at(cwd)`：是否加载外部扩展。与 `restriction_at` 同源（都从模式定义读），
   因此「不下发外部工具」「不试着连外部服务」「不往上下文里写外部指令段」三件事永远同值。
-- `tools::pipeline::Pipeline::new(cwd, mode, policy)`：**下发期与执行期共用**，且**必须传 cwd**。
+- `RunMode::delegation_at(cwd) -> Delegation`：派出的子代理跑哪个模式。默认 `Inherit`；
+  模式声明了 `subagent_mode` 时 `Use(目标)`。**两条硬约束都是失败收敛为继承**：只读模式一律继承、
+  目标解析不到一律继承（写错名字不得变成提权）。唯一消费者 `subagent/mod.rs::child_mode_literal`。
+- `tools::pipeline::Pipeline::new(cwd, mode)`：**下发期与执行期共用**，且**必须传 cwd**。
   - `tool_catalog::apply_pipeline` 在装配期过滤下发集合；
   - `agent::execute_tool_round` 的 `verdict` 在执行期兜第二道。
 - 拒绝文案唯一实现在 `RunMode::deny_reason_at(cwd, tool)`。
 
-模式（任务级）与 `.coder/tools.json`（工作区级）是**两套正交门禁**，取交集。
-项目级那套不折进名字集合：它的 MCP 轴是「前缀 + 清单」语义（清单外的 `mcp__*` 无法枚举）。
+**工具限制只在模式这一处**：曾经的另一套「项目级工具开关」（`.coder/tools.json`：内置白名单 +
+MCP 静态白名单，按工作区裁剪）**已于 2026-10-08 整份删除**。想收窄某个项目的工具，就给它建一个
+`tools` 白名单的模式并选用它（见 §8 的设置页「模式」分区）——不用再记「项目级叠加任务级」两个概念。
 
 ## 5. 会话级锁定
 
@@ -124,11 +133,19 @@
 ## 8. API 与前端
 
 - `GET /api/modes?cwd=` —— **对外提供**的模式清单（`modes` / `default` / `dir`；每项含
-  `external`）。内部模式（`plan`）不在其中。`/api/presets` 保留为兼容别名。
-  **不返回 `prompt` 正文**（只给 `has_prompt`）。
+  `external` 与 `subagent_mode`（`null` = 子代理继承本模式），另有 `source`（`"builtin"` | `"workspace"`）
+  与 `file`（覆盖文件绝对路径，无则 `null`））。内部模式（`plan`）不在其中。
+  `/api/presets` 保留为兼容别名。**不返回 `prompt` 正文**（只给 `has_prompt`）。
+- `GET /api/modes/:name?cwd=` —— 单个模式的完整定义（额外 `internal` + `prompt` 正文 + `dir`）。未知 → 404。
+- `PUT /api/modes/:name` —— 写入 `<cwd>/.coder/modes/<name>.md`（frontmatter + 正文）；`tools` 三态、
+  `prompt` 超 32 KiB → 400 不截断；先写 `.tmp` 再 rename。
+- `DELETE /api/modes/:name?cwd=` —— 删掉工作区覆盖文件（无文件 → 404），回到内置定义。
 - 会话 DTO 只带 `mode`（锁定值）；**没有**「模式是否可选」这类开关字段——模式对任何工作区都可用。
 - 前端 `runModes.js` 的 `modeSelectorState` 给出选择器状态：判据只有「会话是否已开始」
   （`.coder/system.md` 不再参与）；**已锁定时展示锁定值**（不是用户上次的草稿）。
+- **设置页「模式」分区**（键 `modes`）：列出内置与工作区模式、查看/编辑专属系统指令正文、
+  新建 / 保存 / 删除（写 `PUT` / `DELETE /api/modes/:name`），与手写 `.coder/modes/*.md` 等价。
+  它取代了已被删除的「项目工具开关」分区（键 `tools`）。
 - `selectValueFor(modes, value)`：锁定值可能**已不在清单里**（内部模式 `plan`、被删掉的自定义模式），
   直接塞进 `<select value=…>` 会得到一个「与任何 option 都不匹配」的控件（React 静默显示第一项，
   界面与实际生效的模式不一致却无提示）。落在清单外时回落 `'default'`。
@@ -138,6 +155,7 @@
 ## 9. 测试锚点
 
 - `modes/tests.rs`：内置表契约、**各模式专属指令互不重复**、编排者 roster 无写类、
+  **编排者声明子代理模式且目标能写**、`subagent_mode` 解析与继承缺省（工作区覆盖不残留内置值）、
   `plan` 内部模式（不进对外清单 + 工作区覆盖可收回）、极简 `external = false`、
   工作区覆盖、`tools` / `external` 空与非空语义、坏文件隔离、身份文件不禁用模式、锁定合成。
 - `run_mode.rs`：`parse_requested` 严格 / `parse_stored` 宽松、内部模式不接受显式请求、
@@ -147,4 +165,4 @@
 - `routes/tests.rs`：会话模式首个任务定格、锁定为默认后拒具体模式、身份文件不禁用模式、
   内部只读模式不接受客户端提交。
 - 前端：`runModes.test.mjs`（选择器判据 + `selectValueFor` 回落 + 后缀文案）、
-  `runMode.test.mjs`（请求体）、`toolsTab.test.mjs`（无只读胶囊 + 工作区丢失告警条）。
+  `runMode.test.mjs`（请求体）、`modeEditor.test.mjs`（设置页「模式」分区的增删改）。

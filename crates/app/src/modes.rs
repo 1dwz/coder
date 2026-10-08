@@ -15,8 +15,8 @@
 //! <工作区>/.coder/modes/*.md      # 项目级：可新增自定义模式，也可覆盖同名内置模式
 //! ```
 //!
-//! 每个 `.md` 用 frontmatter 声明 `name` / `description` / `read_only` / `tools` / `lock`，
-//! **正文即专属系统指令**（`prompt`）。frontmatter 解析复用 [`crate::frontmatter`]
+//! 每个 `.md` 用 frontmatter 声明 `name` / `description` / `read_only` / `tools` / `lock` /
+//! `external` / `subagent_mode`，**正文即专属系统指令**（`prompt`）。frontmatter 解析复用 [`crate::frontmatter`]
 //! （与技能、子代理同一套，避免第三个解析器再次踩「行内 `---` 切在汉字中间」的线上事故）。
 //!
 //! # 与身份文件（`.coder/system.md`）的关系：互不冲突，可同时生效
@@ -49,6 +49,9 @@ pub const MODES_DIR: &str = ".coder/modes";
 /// 与身份文件同一量级：32 KiB 足够写清「怎么干活」，再长就该进 `.coder/rules/`。
 pub const PER_MODE_PROMPT_MAX_BYTES: usize = 32 * 1024;
 
+/// `subagent_mode` 的「继承本模式」取值（与不写该字段同义，供手写配置显式表达意图）。
+pub const SUBAGENT_INHERIT: &str = "inherit";
+
 /// 一个模式（内置声明 或 工作区 `.md` 定义）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mode {
@@ -72,6 +75,19 @@ pub struct Mode {
     pub external: bool,
     /// 专属系统指令（注入 context 段）。空 = 不注入。
     pub prompt: String,
+    /// 派出的子代理应当运行的模式名；`None` = **继承本模式**（默认）。
+    ///
+    /// 为什么需要它：有些模式的 roster 表达的是「**本次任务由谁动手**」，而不是能力政策。
+    /// 编排者正是这种——它自己不写文件、不跑命令（roster 里没有这些工具），唯一手段是
+    /// `spawn_subagent`；若子代理也继承它的 roster，「派发」这条**唯一路径**同样没有写类工具，
+    /// 任何需要落地的子任务都做不成，编排者模式价值归零。
+    ///
+    /// 取值：模式名字面值，或 [`SUBAGENT_INHERIT`]（= 继承，与不写同义）。
+    /// 两条硬约束（实现见 [`crate::run_mode::RunMode::delegation_at`]）：
+    /// - **只读模式一律继承**：`read_only` 是硬边界，只读模式即便声明了本字段也不放宽
+    ///   （否则「父任务不能写、却让子任务替它写」的绕过口又开了）；
+    /// - **目标解析不到一律继承**：失败收敛，绝不放宽。
+    pub subagent_mode: Option<String>,
     /// true = 该模式**会话级锁定**：会话首次提交后不可再改。
     pub lock: bool,
     /// true = **内部模式**：宿主自己会用，但**不对外提供**——
@@ -141,6 +157,8 @@ fn builtin() -> Vec<Mode> {
             tools: None,
             external: true,
             prompt: String::new(),
+            // 默认模式自己就能动手，子代理照旧继承它（继承 = 现状，最省心的默认）。
+            subagent_mode: None,
             lock: false,
             internal: false,
             builtin: true,
@@ -160,6 +178,12 @@ fn builtin() -> Vec<Mode> {
             ),
             external: true,
             prompt: ORCHESTRATOR_PROMPT.to_string(),
+            // **子代理按默认全能力运行**：编排者的 roster 去掉了全部写类/执行类工具，
+            // 而它干活的手段只有派发。若子代理也继承这套 roster，派出去的子代理同样不能写文件
+            // 也不能跑命令 —— 「只调度不亲自动手」就退化成「谁也不动手」，模式价值归零。
+            // 这不是放开门禁：只读性（`plan` / 工作区目录不存在）仍然照旧继承，
+            // 见 `RunMode::delegation_at` 的第一条硬约束。
+            subagent_mode: Some(preset::DEFAULT.to_string()),
             lock: true,
             internal: false,
             builtin: true,
@@ -179,6 +203,8 @@ fn builtin() -> Vec<Mode> {
             ),
             external: false,
             prompt: MINIMAL_PROMPT.to_string(),
+            // 极简的 roster 里**没有** `spawn_subagent`，派发根本不可用，无需声明子代理模式。
+            subagent_mode: None,
             lock: true,
             internal: false,
             builtin: true,
@@ -191,6 +217,8 @@ fn builtin() -> Vec<Mode> {
             tools: None,
             external: true,
             prompt: PLAN_PROMPT.to_string(),
+            // 只读模式一律按继承处理（硬边界）；写 None 让「没有例外」在数据上也看得见。
+            subagent_mode: None,
             lock: false,
             // 内部模式：不出现在选择器 / `GET /api/modes`，也不接受客户端显式请求。
             // 它由「工作区目录不存在 ⇒ 强制只读」使用（见 `RunMode::effective`）。
@@ -237,7 +265,9 @@ const ORCHESTRATOR_PROMPT: &str = "本次任务是**编排者模式（orchestrat
     必须遵守：\n\
     1. 收到任务后**先用 `update_plan` 拆解**成若干可独立执行的子任务，写清每个子任务的边界与验收标准。\n\
     2. 凡两个及以上**互不依赖**的子任务，必须用 `spawn_subagent` **在同一轮内并发派发**，不得串行一个个做。\n\
-    3. **你自己不写文件、不改文件、不执行命令**——这些工具没有下发给你。需要落地改动时，把改动内容写进子任务的描述里，由子代理执行。\n\
+    3. **你自己不写文件、不改文件、不执行命令**——这些工具没有下发给你。需要落地改动时，把改动内容写进子任务的描述里，由子代理执行。
+    子代理按**默认全能力**运行（它们的工具集不受本模式约束）：因此子任务里必须写清要改哪些文件、
+    要跑什么命令、验收标准是什么，否则子代理只能读到现状而无法落地。\n\
     4. 只读侦察（`read_file` / `list_dir` / `search_code`）是为了把子任务写准，不是为了自己动手：读到的结论要转成子任务的输入，而不是自己接着改。\n\
     5. 汇总时以**子代理返回的证据**为准（可验证句柄、文件路径、命令输出）；子代理的自述是未经核实的主张，涉及外部副作用时必须自己核对。\n\
     6. 收尾前逐条对照计划：哪个子任务未派发、哪个失败了，必须如实写进 `finish_task` 的 summary，不得只报成功项。";
@@ -400,6 +430,13 @@ fn parse_file(path: &Path) -> Result<Mode, String> {
     let external = crate::frontmatter::value(fm.head, "external")
         .map(|v| truthy(&v))
         .unwrap_or(true);
+    // `subagent_mode`：**缺省 = 继承本模式**（安全默认：不放宽）。`inherit` 与不写同义。
+    // 只做「去空白 + 空值/ inherit 归一」，**不校验目标是否存在**：目标集合只有把内置表与
+    // 整个工作区目录合起来才完整，而本函数只看见一个文件；解析处（`RunMode::delegation_at`）
+    // 判定未知目标并收敛为继承。大小写不归一：模式名区分大小写，归一反而会指向另一个模式。
+    let subagent_mode = crate::frontmatter::value(fm.head, "subagent_mode")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && v != SUBAGENT_INHERIT);
     let prompt = crate::text::truncate_bytes_with_note(
         fm.body.trim(),
         PER_MODE_PROMPT_MAX_BYTES,
@@ -412,6 +449,7 @@ fn parse_file(path: &Path) -> Result<Mode, String> {
         tools,
         external,
         prompt,
+        subagent_mode,
         lock,
         // 工作区定义一律**对外提供**：同名覆盖 `plan` 时以文件为准（`internal` 就此失效），
         // 想把这个能力拿回界面的人正是要用这种方式显式声明它。
@@ -421,7 +459,15 @@ fn parse_file(path: &Path) -> Result<Mode, String> {
 }
 
 /// 模式名合法性：与子代理/技能同一口径（便于当作文件名、URL 段与 DB 字面值）。
-fn valid_name(name: &str) -> bool {
+///
+/// `pub(crate)`：写端点（`routes::modes_admin`）必须在**做任何文件操作之前**用同一口径校验名字——
+/// 模式名会变成文件名，`../evil` 这类值必须被拒。两处各写一份校验必然漂移。
+///
+/// **必须校验的不只是 PUT**：读到本条的人很容易只给「写」加校验，而路由的 `:name` 是
+/// **百分号解码后**的原始字符串，`DELETE`/`GET` 同样会拿着 `../../x` 去拼路径——
+/// 实测过（审阅者红队）：`DELETE /api/modes/..%2F..%2Fx` 能删掉 `.coder/modes/` 之外的任意 `.md`。
+/// 凡把 name 拼进路径的入口都先过这里。
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name

@@ -109,6 +109,84 @@ fn 编排者不亲自动手() {
     assert!(m.lock, "编排者是会话级锁定模式");
 }
 
+/// 编排者的子代理必须拿到**能动手**的模式。
+///
+/// 编排者的 roster 里没有任何写类/执行类工具（它不亲自动手），唯一手段是派发；若子代理也继承
+/// 这套 roster，「只调度不亲自动手」就退化成「谁也不动手」——任何需要落地的子任务都做不成。
+/// 因此本模式必须声明 `subagent_mode`，且目标既要**解析得到**（写错名字会静默退回继承、
+/// 缺陷原样复现）又要**真的能写**。
+#[test]
+fn 编排者声明子代理模式且目标能写() {
+    let m = get(NO_WS, ORCHESTRATOR).expect("orchestrator 必须存在");
+    let target = m
+        .subagent_mode
+        .as_deref()
+        .expect("编排者必须声明 subagent_mode（否则派出去的子代理也只能读）");
+    let child = crate::run_mode::RunMode::parse_stored(NO_WS, Some(target));
+    assert!(
+        child.definition(NO_WS).is_some(),
+        "subagent_mode 指向了不存在的模式: {target}"
+    );
+    for must in ["write_file", "edit_file", "run_command"] {
+        assert!(
+            !child.blocked_at(NO_WS, must),
+            "编排者的子代理必须能 {must}（否则派发等于白派）"
+        );
+    }
+    // 两套 roster 确实是分开的：编排者自己仍然不亲自动手
+    let parent = crate::run_mode::RunMode::parse_stored(NO_WS, Some(ORCHESTRATOR));
+    assert!(parent.blocked_at(NO_WS, "write_file"), "编排者自己不写文件");
+    assert_eq!(
+        parent.delegation_at(NO_WS),
+        crate::run_mode::Delegation::Use(None),
+        "编排者必须把子代理改派到默认全能力"
+    );
+}
+
+/// `subagent_mode` 的解析：缺省与 `inherit` 都是继承；写名字则生效；工作区覆盖以文件为准。
+#[test]
+fn subagent_mode解析与继承缺省() {
+    let dir = tmp_dir("subagent-mode");
+    write_mode(&dir, "no-field.md", "---\ndescription: 普通\n---\n正文\n");
+    write_mode(
+        &dir,
+        "inherit.md",
+        "---\ndescription: 显式继承\nsubagent_mode: inherit\n---\n正文\n",
+    );
+    write_mode(
+        &dir,
+        "to-minimal.md",
+        "---\ndescription: 交给极简\nsubagent_mode: minimal\n---\n正文\n",
+    );
+    let cwd = dir.to_str().unwrap();
+    assert_eq!(
+        get(cwd, "no-field").unwrap().subagent_mode,
+        None,
+        "缺省 = 继承"
+    );
+    assert_eq!(
+        get(cwd, "inherit").unwrap().subagent_mode,
+        None,
+        "inherit 与不写同义"
+    );
+    assert_eq!(
+        get(cwd, "to-minimal").unwrap().subagent_mode.as_deref(),
+        Some("minimal")
+    );
+    // 工作区覆盖内置编排者时，**不写**该字段就退回继承（以文件为准，不得残留内置值）
+    write_mode(
+        &dir,
+        "orchestrator.md",
+        "---\ndescription: 我的编排者\n---\n正文\n",
+    );
+    assert_eq!(
+        get(cwd, ORCHESTRATOR).unwrap().subagent_mode,
+        None,
+        "工作区覆盖后不得残留内置的 subagent_mode"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// roster 里列的每个名字都必须是**真实存在**的工具，否则模型会看到一个永远调不动的名字。
 #[test]
 fn 内置roster只含真实工具() {

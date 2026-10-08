@@ -1,16 +1,17 @@
 // 「工具清单并入设置页」的护栏（纯函数 + 静态读源码，不启浏览器）。
 //   node frontend/src/catalogTab.test.mjs
 //
-// 钉住本轮的三件事，它们都属于**改一半就会静默坏掉**的形态：
+// 钉住本轮的几件事，它们都属于**改一半就会静默坏掉**的形态：
 //  ① 侧栏不得再有「工具」入口、不得再有工具弹窗 —— 清单是配置面，不该占一个一级入口。
 //     留一处引用就会炸（`ToolsModalBody` 已从 sidebar.jsx 删除，Uncaught ReferenceError 白屏）。
 //  ② 清单必须真的接进设置页分区（`settingsTab === 'catalog'`）——只删不接 = 功能凭空消失。
-//  ③ 分组合并逻辑（`splitTools`）必须与后端 `GET /api/tools` 的三个数组同口径，
-//     且「策略来源缺失时不画绿点」这条纪律在搬迁后**不得丢**（它是上一轮实测抓到的缺陷）。
+//  ③ 分组合并逻辑（`splitTools`）必须与后端 `GET /api/tools` 的三个数组同口径。
+//  ④ 本分区已改为**纯只读清单**：不再有 policySource / 绿点 / 「可用·未启用」标记
+//     （旧的 .coder/tools.json 工具开关机制已整份删除）。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-import { gateDotClass, gateMarkText, splitTools, toolGateMark } from './toolPolicy.js'
+import { splitTools } from './toolsCatalog.js'
 import { SETTINGS_GROUPS, settingsItem } from './settingsModel.js'
 
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
@@ -100,33 +101,21 @@ t('splitTools：三类来源各自归位，且任何输入都返回三个数组'
   assert.equal(splitTools([null]).builtin.length, 0)
 })
 
-t('策略来源缺失时不得画绿点、也不得标「可用」（搬迁不得丢这条纪律）', () => {
-  // 这条是上一轮真实浏览器点验抓到的缺陷：未标注时画绿点 = 图形化宣称「这个工具能调用」，
-  // 而本次请求根本没比对过开关。
-  assert.equal(toolGateMark({ name: 'run_command', gated: true, enabled: true }, null), null)
-  assert.equal(gateDotClass(toolGateMark({ name: 'run_command', gated: true, enabled: true }, null)), 'dot')
-  assert.ok(!gateDotClass(null).includes('ok'))
-  assert.equal(gateMarkText(null), '')
-  // 有标注时才出结论
-  assert.equal(toolGateMark({ name: 'run_command', gated: true, enabled: false }, 'project'), 'off')
-  assert.equal(gateDotClass('off'), 'dot off')
-  assert.equal(gateMarkText('off'), '未启用')
-  // 组件必须真的用这套判据（否则纯函数的正确性传不到界面上）
-  assert.match(CATALOG, /toolGateMark\(t, policySource\)/, '工具条目必须按 policySource 取标记')
-  assert.match(CATALOG, /gateDotClass\(mark\)/, '圆点必须走 gateDotClass')
-  assert.match(CATALOG, /gateMarkText\(mark\)/, '标记文案必须走 gateMarkText')
+t('清单已改为纯只读清单：不再有 policySource / 绿点 / 启用标记（旧 .coder/tools.json 机制已整份删除）', () => {
+  // 本分区现在只回答「存在什么工具」，不再回答「它此刻能不能调用」——
+  // 后者由「模式」分区里各模式的工具白名单决定，是另一条链。
+  assert.doesNotMatch(CATALOG, /policySource/, '不得再有 policySource prop（后端已不再标注）')
+  assert.doesNotMatch(CATALOG, /toolGateMark/, '不得再用旧的启用标记判据')
+  assert.doesNotMatch(CATALOG, /gateDotClass/, '不得再画可用性圆点')
+  assert.doesNotMatch(CATALOG, /gateMarkText/, '不得再渲染「可用 / 未启用」标记')
+  // 不得再引用已删除的模块
+  assert.doesNotMatch(CATALOG, /from '\.\/toolPolicy\.js'/, '不得再 import 已删除的 toolPolicy.js')
+  assert.match(CATALOG, /from '\.\/toolsCatalog\.js'/, '必须从新模块取清单纯函数')
   assert.match(CATALOG, /defaultOpen/, '至少有一节默认展开，否则点进来看到的是一片折叠标题')
 })
 
-t('未启用条目的压暗样式仍在（搬迁时把 .tool-card.gated-off 换成了 .catalog-item.gated-off）', () => {
-  assert.match(CSS, /\.catalog-item\.gated-off\s*\{/, '未启用条目要有独立样式钩子')
-  assert.match(CSS, /\.catalog-item\.gated-off \.catalog-item-head b code/, '名字要划掉（折叠列表里扫得出来）')
-  // 旧的弹窗类名必须清干净：留着只是死样式，但会让人以为弹窗还在
-  assert.doesNotMatch(CSS, /\.tool-card/, '旧弹窗样式已删')
-  assert.doesNotMatch(CSS, /\.tool-section/, '旧弹窗折叠样式已删')
-  assert.doesNotMatch(CSS, /\.tool-head/, '旧弹窗卡片样式已删')
-  // `.dot.off` 是新清单在用的类名，**不得**被清掉
-  assert.match(CSS, /\.dot\.off \{ background: var\(--text-faint\); \}/)
+t('工具清单仍按 group 分组展示（后端新增的 group 字段要真的被用上）', () => {
+  assert.match(CATALOG, /splitTools/, '三类来源必须走 splitTools')
 })
 
 t('窄屏下清单不得横向溢出（折叠头与条目都是块级，不产生 nowrap 撑宽）', () => {

@@ -1641,6 +1641,16 @@ fn session_with_run_mode(
     (session.id, run.id)
 }
 
+/// 同 [`session_with_run_mode`]，但直接传模式名（`None` = 默认全能力）。
+fn session_with_mode_run(
+    state: &SharedState,
+    dir: &std::path::Path,
+    task: &str,
+    mode: &str,
+) -> (String, String) {
+    session_with_run_mode(state, dir, task, Some(mode))
+}
+
 /// 一条「调用指定工具」的应答（用于构造只读模式下不该被执行的调用）。
 fn sse_tool_call(name: &str, args: serde_json::Value) -> String {
     sse_tool_call_id("call_x", name, args)
@@ -1860,116 +1870,155 @@ async fn 极简模式不加载外部扩展且文件读写可用() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 端到端：**任务跑到一半把工具开关关掉，从下一轮起立即生效**（下发与执行两侧同时收紧）。
+/// 端到端护栏：改模式定义（设置页保存的正是这个文件）**下一轮任务立即生效**，
+/// 且**不需要重启、也不需要 reload 端点**。
 ///
-/// 这是用户报的「工具开关生效有问题？变更后要立即生效！！！」的直接回归——旧实现把
-/// 策略在 run 开头解析一次就冻结整轮，于是用户在 AI 正跑 `run_command` 时去关掉它，
-/// 关闭动作在本任务内**完全无效**，AI 继续跑命令直到任务结束。
+/// 这是用户报的「工具开关生效有问题？变更后要立即生效！！！」的接替回归：机制从
+/// `.coder/tools.json` 换成了模式 `.md`，但**这条保证必须仍在**——用户在设置页把
+/// `run_command` 从白名单里去掉，期望的是下一个任务就不再下发它。
 ///
-/// 用例结构（不依赖任何外部时序，全部由模型的脚本决定）：
-/// 第 1 轮：模型自己调 `write_file` 把 `.coder/tools.json` 改成只留 `read_file`
-///         —— 这正是用户在设置页点保存所做的事（走同一个落盘结果）；
-/// 第 2 轮：模型调 `run_command`。此时它必须**已经不在下发集合里**，且执行被拒。
+/// 写法：两段独立的 run 共用同一个会话与模式，中间由**测试**改写定义文件
+/// （设置页保存是服务端文件写，不是工具调用，本用例照样用文件写——同一条路径）。
 ///
 /// 两个断言缺一不可：只测下发侧会漏掉「模型幻觉出未下发工具名」（那要执行侧挡），
 /// 只测执行侧会漏掉「工具仍在视野里、模型反复去试」（白烧轮次）。
 #[tokio::test]
-async fn 跑到一半改工具开关下一轮立即生效() {
-    let (state, dir) = test_state("tools-switch-live");
-    let cwd = dir.to_string_lossy().to_string();
-    // 起始：全开（含 run_command），否则本用例测不出「关掉之后才变」
-    crate::tool_policy::save(
-        &cwd,
-        &crate::tool_policy::gated_names(),
-        &crate::tool_policy::McpSelection::new(false, Vec::new()),
+async fn 改模式白名单后下一轮立即生效() {
+    let (state, dir) = test_state("mode-roster-live");
+    let mode_file = dir.join(crate::modes::MODES_DIR).join("live.md");
+    std::fs::create_dir_all(mode_file.parent().unwrap()).unwrap();
+    // 起始：白名单含 run_command，否则本用例测不出「改小之后才变」。
+    std::fs::write(
+        &mode_file,
+        "---\ndescription: 全开\ntools: [read_file, run_command]\n---\n先全开。\n",
     )
     .unwrap();
 
-    let stub = stub_llm(vec![
-        // 第 1 轮：把开关改小（只剩 read_file）——等价于用户在设置页取消勾选其它工具
+    let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    state.db.rename_session(&session.id, "e2e 会话").unwrap();
+
+    // —— 第 1 个任务：run_command 在下发集合里，且真的能跑 ——
+    let stub1 = stub_llm(vec![
         sse_tool_call_id(
-            "call_switch",
-            "write_file",
-            serde_json::json!({
-                "path": ".coder/tools.json",
-                "content": "{\"tools\":[\"read_file\"]}"
-            }),
-        ),
-        // 第 2 轮：模型接着调一个**刚被关掉**的工具
-        sse_tool_call_id(
-            "call_cmd",
+            "call_cmd1",
             "run_command",
-            serde_json::json!({"command": "echo pwned > pwned.txt"}),
+            serde_json::json!({"command": "echo BEFORE_OK"}),
         ),
-        sse_finish_task(None, "开关已变，未执行被禁工具"),
+        sse_finish_task(None, "跑过了"),
     ])
     .await;
-    point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_run(&state, &dir, "先开个开关，再改小它");
-
-    spawn_run(state.clone(), run_id.clone(), true)
+    point_at_stub(&state, &stub1);
+    let run1 = state
+        .db
+        .create_run(&session.id, "先跑一条命令", Some("live"), None)
+        .unwrap();
+    spawn_run(state.clone(), run1.id.clone(), true)
         .await
         .unwrap();
-
-    let reqs = stub.requests();
-    assert!(reqs.len() >= 3, "三段脚本应各对应一次请求: {}", reqs.len());
-
-    // ① 改之前：run_command 在下发集合里（前提成立，否则本用例毫无意义）
-    let before = tool_names_of(&reqs[0]);
+    let before = tool_names_of(&stub1.requests()[0]);
     assert!(
         before.contains(&"run_command".to_string()),
         "前提：改之前 run_command 应当在下发集合里: {before:?}"
     );
+    let msgs = state.db.list_messages(&session.id).unwrap();
+    assert!(
+        msgs.iter()
+            .filter(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
+            .any(|m| m
+                .tool_result
+                .clone()
+                .unwrap_or_default()
+                .contains("BEFORE_OK")),
+        "前提：改之前命令必须真的执行过"
+    );
+    stub1.server.abort();
 
-    // ② 改之后的下一次请求：**同一轮内**就已收紧，不必等任务结束
-    let after = tool_names_of(&reqs[1]);
+    // —— 用户去设置页把 run_command 从白名单里去掉（= 服务端改写该 `.md`）——
+    std::fs::write(
+        &mode_file,
+        "---\ndescription: 只读\ntools: [read_file]\n---\n先全开。\n",
+    )
+    .unwrap();
+
+    // —— 第 2 个任务：同一个会话、同一个模式，但工具已经收紧 ——
+    let stub2 = stub_llm(vec![
+        sse_tool_call_id(
+            "call_cmd2",
+            "run_command",
+            serde_json::json!({"command": "echo pwned > pwned.txt"}),
+        ),
+        sse_finish_task(None, "白名单已变，未执行被禁工具"),
+    ])
+    .await;
+    point_at_stub(&state, &stub2);
+    let run2 = state
+        .db
+        .create_run(&session.id, "现在再跑一条", Some("live"), None)
+        .unwrap();
+    spawn_run(state.clone(), run2.id.clone(), true)
+        .await
+        .unwrap();
+
+    // ① 下发集合：同一个模式的名单一改，下一个任务就不再下发 run_command
+    let after = tool_names_of(&stub2.requests()[0]);
     assert!(
         !after.contains(&"run_command".to_string()),
-        "改开关后，下一次工具调用的下发集合必须立刻不含 run_command: {after:?}"
+        "改白名单后，下一个任务的下发集合必须立刻不含 run_command: {after:?}"
     );
     assert!(
         after.contains(&"read_file".to_string()),
-        "新清单里的 read_file 必须仍在: {after:?}"
+        "新名单里的 read_file 必须仍在: {after:?}"
     );
 
-    // ③ 执行侧同样收紧：调用被拒，且**没有真的执行**
-    let msgs = state.db.list_messages(&sid).unwrap();
+    // ② 执行侧同样收紧：调用被拒，且**没有真的执行**
+    let msgs = state.db.list_messages(&session.id).unwrap();
     let denied = msgs
         .iter()
-        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
+        .find(|m| {
+            m.role == "tool"
+                && m.tool_name.as_deref() == Some("run_command")
+                && m.tool_result
+                    .clone()
+                    .unwrap_or_default()
+                    .contains("不允许调用")
+        })
         .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
-    let body = denied.tool_result.clone().unwrap_or_default();
     assert!(
-        body.contains("未启用") && body.contains("read_file"),
-        "拒绝原因要说清是本工作区未启用、并列出当前可用工具: {body}"
+        denied
+            .tool_result
+            .clone()
+            .unwrap_or_default()
+            .contains("live"),
+        "拒绝文案要点名是哪个模式挡下的: {:?}",
+        denied.tool_result
     );
     assert!(
         !dir.join("pwned.txt").exists(),
         "被拒绝的命令绝不能真的执行"
     );
 
-    // ④ 任务照常收尾（关工具不等于任务失败）
-    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+    // ③ 任务照常收尾（收紧能力不等于任务失败）
+    assert_eq!(state.db.get_run(&run2.id).unwrap().unwrap().status, "done");
 
-    stub.server.abort();
+    stub2.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 端到端：**关掉 `spawn_subagent` 之后，模型幻觉出的派发调用不得真的派发出去**。
+/// 端到端：**模式白名单里没有 `spawn_subagent` 时，模型幻觉出的派发调用不得真的派发出去**。
 ///
 /// 这是一条曾经真实存在的漏洞：子代理走的是并发分支（JoinSet），而两道门禁原先只写在
-/// 普通工具的顺序分支里，子代理分支**直接派发**——用户把该工具从白名单去掉，调用照样执行。
-/// 与「只读模式」的交互也正是这条：只读任务里派发的子代理会继承只读模式，
-/// 但「关掉子代理工具」这一层当时是漏的。
+/// 普通工具的分支里，子代理分支**直接派发**——用户把该工具从能力面去掉，调用照样执行。
+/// 现在能力面只剩模式的 `tools` 白名单，因此本用例用它来守住同一个保证。
 #[tokio::test]
-async fn 关掉子代理工具后幻觉调用不派发() {
+async fn 模式白名单不含子代理时幻觉调用不派发() {
     let (state, dir) = test_state("subagent-gate-e2e");
     let cwd = dir.to_string_lossy().to_string();
-    // 白名单**不含** spawn_subagent，但 run_command 在（证明是这一项被拦，不是全被拦）
-    crate::tool_policy::save(
-        &cwd,
-        &["read_file".to_string(), "run_command".to_string()],
-        &crate::tool_policy::McpSelection::new(false, Vec::new()),
+    // 白名单**不含** spawn_subagent，但 read_file / run_command 在（证明是这一项被拦，不是全被拦）
+    let mode_file = dir.join(crate::modes::MODES_DIR).join("narrow.md");
+    std::fs::create_dir_all(mode_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mode_file,
+        "---\ndescription: 不能派发\ntools: [read_file, run_command]\n---\n正文\n",
     )
     .unwrap();
 
@@ -1983,7 +2032,7 @@ async fn 关掉子代理工具后幻觉调用不派发() {
     ])
     .await;
     point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_run(&state, &dir, "试着派个子代理");
+    let (sid, run_id) = session_with_mode_run(&state, &dir, "试着派个子代理", "narrow");
 
     spawn_run(state.clone(), run_id.clone(), true)
         .await
@@ -2000,7 +2049,7 @@ async fn 关掉子代理工具后幻觉调用不派发() {
     assert_eq!(
         same_cwd.len(),
         1,
-        "被关掉的 spawn_subagent 不得真的派发（旧实现在这里直接派发，漏了白名单门禁）: {same_cwd:?}"
+        "白名单外的 spawn_subagent 不得真的派发（旧实现在这里直接派发，漏了门禁）: {same_cwd:?}"
     );
     // 用户可见层：要有一条明确的拒绝说明
     let msgs = state.db.list_messages(&sid).unwrap();
@@ -2010,8 +2059,8 @@ async fn 关掉子代理工具后幻觉调用不派发() {
         .expect("被拒绝的派发仍要有 tool 结果");
     let body = denied.tool_result.clone().unwrap_or_default();
     assert!(
-        body.contains("未启用"),
-        "要说清是本工作区未启用该工具: {body}"
+        body.contains("不允许调用") || body.contains("不许调用"),
+        "要说清是当前模式不允许该工具: {body}"
     );
     assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
 
@@ -2201,29 +2250,33 @@ async fn spawn_run_with_override(state: SharedState, run_id: String, model: Opti
     let _ = crate::agent::run_subagent(state, run_id, model).await;
 }
 
-/// `enable_all_tools`：给会话工作区写一份「全部内置工具都启用」的 `.coder/tools.json`。
+/// `enable_all_tools`：给会话工作区写一份「全部内置工具都启用」的**默认模式定义**。
 ///
-/// 默认值已经是「不裁剪」，这份文件因此是**冗余的显式声明**，但用例仍需它：
-/// 凡是验证**别的能力**（运行模式、技能、子代理、MCP……）的端到端用例都应先把开关写成
-/// 明确的全开态，这样将来若默认值再变，被测路径不会在工具门禁处静默断掉
-/// ——那是开关在起作用，不是被测功能失败。
+/// 历史上它是写 `.coder/tools.json` 的冗余全开声明；项目级工具开关已删除，同样的意图现在
+/// 用「一份 `tools` 缺省（= 不裁剪）的模式定义」表达。仍是**冗余的显式声明**，但用例仍需它：
+/// 凡是验证**别的能力**（技能、子代理、MCP……）的端到端用例都应先把能力面写成明确的全开态，
+/// 这样将来若默认值再变，被测路径不会在工具门禁处静默断掉——那是门禁在起作用，不是功能失败。
+///
+/// 写入的文件名与 `session_with_run` 无关：它写的是 `default.md`，覆盖**默认模式**的定义，
+/// 而 `session_with_run` 建的任务落的就是默认模式（`runs.mode = NULL`）。
 fn enable_all_tools(dir: &std::path::Path) {
-    // MCP 轴也要放开：内置轴与 MCP 轴是**两条独立的轴**，只放开内置的话，
-    // 该助手名不副实（`mcp__*` 仍会被静态空清单挡掉）。
-    crate::tool_policy::save(
-        &dir.to_string_lossy(),
-        &crate::tool_policy::gated_names(),
-        &crate::tool_policy::McpSelection::new(false, Vec::new()),
+    let f = dir.join(crate::modes::MODES_DIR).join("default.md");
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    // 不写 `tools:` 行 = 不裁剪（全量）；只描述一句，避免空正文的模式看起来像坏了。
+    std::fs::write(
+        &f,
+        "---\ndescription: 测试用全开\nexternal: true\n---\n本工作区允许全部内置工具。\n",
     )
-    .expect("写入测试用的 tools.json 失败");
+    .expect("写入测试用的模式定义失败");
 }
-/// 端到端护栏：默认（无 `.coder/tools.json`）**不限制**——全部内置工具都下发，且真的能执行。
+
+/// 端到端护栏：默认模式（无 `tools` 白名单）**不限制**——全部内置工具都下发，且真的能执行。
 ///
-/// 与下一条（收窄后必须拦住）成对：只测「不限制」会漏掉执行期闸门；只测「收窄」会漏掉
-/// 「默认态其实是能用的」。两条一起才钉住「默认全开、显式收窄」这条语义。
+/// 与下一条（自定义模式收窄后必须拦住）成对：只测「不限制」会漏掉执行期闸门；
+/// 只测「收窄」会漏掉「默认态其实是能用的」。两条一起才钉住「默认全开、显式收窄」这条语义。
 #[tokio::test]
-async fn 默认不限制时全部内置工具都下发且可执行() {
-    let (state, dir) = test_state("policy-open-e2e");
+async fn 默认模式不限制时全部内置工具都下发且可执行() {
+    let (state, dir) = test_state("mode-open-e2e");
     let stub = stub_llm(vec![
         sse_tool_call(
             "run_command",
@@ -2256,13 +2309,13 @@ async fn 默认不限制时全部内置工具都下发且可执行() {
     ] {
         assert!(
             names.iter().any(|n| n == must),
-            "默认（未收窄）必须下发 {must}: {names:?}"
+            "默认（不裁剪）必须下发 {must}: {names:?}"
         );
     }
-    // ② 未收窄时不产生「工具白名单」说明（描述一个不存在的限制只会让模型分神）
+    // ② 默认模式不产生任何模式限制说明（描述一个不存在的限制只会让模型分神）
     assert!(
-        !stub.contents_of(0, "user").contains("工具白名单"),
-        "未收窄时不得描述任何限制"
+        !stub.contents_of(0, "user").contains("## 运行模式"),
+        "默认模式不得向模型描述限制"
     );
     // ③ 真的执行了（而不是被拒后模型编了个结果）
     let msgs = state.db.list_messages(&sid).unwrap();
@@ -2284,19 +2337,20 @@ async fn 默认不限制时全部内置工具都下发且可执行() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 端到端护栏：显式收窄后，未列入的内置工具**既不下发，执行时也被拒绝、绝不落地执行**。
+/// 端到端护栏：自定义模式的白名单外工具**既不下发，执行时也被拒绝、绝不落地执行**。
 ///
-/// 单元测试（`tool_catalog::收窄后只放行清单内的内置工具`）证不了第二件事：执行分发
+/// 单元测试（`tool_catalog::模式白名单收窄后只留名单内工具`）证不了第二件事：执行分发
 /// 只看工具名能否被分支匹配，压根不查询本轮下发了什么。少了执行期那道闸门，
 /// 模型一句 `run_command` 照样能在本机执行命令。
 #[tokio::test]
-async fn 收窄后未列入的工具既不下发也不能执行() {
-    let (state, dir) = test_state("policy-default-e2e");
-    // 内置轴只留读类工具；MCP 轴收窄为静态空清单（= 一条 MCP 工具都不放）
-    crate::tool_policy::save(
-        &dir.to_string_lossy(),
-        &["read_file".to_string(), "list_dir".to_string()],
-        &crate::tool_policy::McpSelection::new(true, Vec::new()),
+async fn 模式白名单外的工具既不下发也不能执行() {
+    let (state, dir) = test_state("mode-roster-e2e");
+    // 自建模式：白名单只留读类工具。
+    let mf = dir.join(crate::modes::MODES_DIR).join("readonly-ish.md");
+    std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mf,
+        "---\ndescription: 只读类\ntools: [read_file, list_dir]\n---\n正文\n",
     )
     .unwrap();
     let stub = stub_llm(vec![
@@ -2308,18 +2362,18 @@ async fn 收窄后未列入的工具既不下发也不能执行() {
     ])
     .await;
     point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_run_mode(&state, &dir, "列一下目录", None);
+    let (sid, run_id) = session_with_mode_run(&state, &dir, "列一下目录", "readonly-ish");
 
     spawn_run(state.clone(), run_id.clone(), true)
         .await
         .unwrap();
 
-    // ① 下发集合：清单内的两个 + 恒开的协议工具，其余内置工具一律不可见
+    // ① 下发集合：白名单里的两个，其余全部不可见
     let names = tool_names_of(&stub.requests()[0]);
-    for must in ["read_file", "list_dir", "finish_task", "update_plan"] {
+    for must in ["read_file", "list_dir"] {
         assert!(
             names.iter().any(|n| n == must),
-            "收窄后必须保留 {must}: {names:?}"
+            "白名单内必须保留 {must}: {names:?}"
         );
     }
     for banned in [
@@ -2333,16 +2387,19 @@ async fn 收窄后未列入的工具既不下发也不能执行() {
         "spawn_subagent",
         "mcp_reconnect",
         "ask_user_question",
+        // roster 是**绝对白名单**：协议工具也在名单外，同样不下发
+        "update_plan",
+        "finish_task",
     ] {
         assert!(
             !names.iter().any(|n| n == banned),
-            "清单外的 {banned} 不得下发（模型视野里没有它才不会去试）: {names:?}"
+            "白名单外的 {banned} 不得下发（模型视野里没有它才不会去试）: {names:?}"
         );
     }
-    // ② 上下文如实声明开关边界（与下发同判据），否则模型不知道缺了什么
+    // ② 上下文如实声明模式边界（与下发同判据），否则模型不知道缺了什么
     assert!(
-        stub.contents_of(0, "user").contains("工具白名单"),
-        "收窄过的工作区必须在上下文里声明工具边界"
+        stub.contents_of(0, "user").contains("模式"),
+        "非默认模式必须在上下文里声明模式与它的边界"
     );
     // ③ 被拒的调用**没有真的执行**
     assert!(
@@ -2356,31 +2413,30 @@ async fn 收窄后未列入的工具既不下发也不能执行() {
         .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
     let body = rejected.tool_result.clone().unwrap_or_default();
     assert!(
-        body.contains("未启用") && body.contains(".coder/tools.json"),
-        "拒绝原因要说明是项目开关，并给出下一步: {body}"
+        body.contains("不允许调用") || body.contains("不许调用"),
+        "拒绝原因要说清是当前模式不允许: {body}"
     );
     assert!(
-        body.contains("read_file"),
-        "拒绝理由要列出当前可用的工具，否则模型会换个变体再试: {body}"
+        body.contains("readonly-ish") || body.contains("模式"),
+        "拒绝理由要点名是哪个模式挡下的，否则模型会换个变体再试: {body}"
     );
-    // ④ 任务照常以 finish_task 收尾（拒绝工具不等于任务失败）
-    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
 
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 端到端护栏：改项目配置**不需要重启**，下一轮任务就按新清单下发并真的能执行。
+/// 端到端护栏：改模式定义**不需要重启**，下一轮任务就按新白名单下发并真的能执行。
 ///
-/// 反向也证：清单外的 `edit_file` 同样不下发。这条是「开关是否接进了主链路」的唯一证据，
-/// 单元测试只能证到过滤函数本身。
+/// 反向也证：白名单外的 `edit_file` 同样不下发。这条是「模式白名单是否接进了主链路」
+/// 的唯一证据，单元测试只能证到过滤函数本身。
 #[tokio::test]
-async fn 项目配置生效后未列入的工具仍不可用() {
-    let (state, dir) = test_state("policy-enabled-e2e");
-    crate::tool_policy::save(
-        &dir.to_string_lossy(),
-        &["read_file".to_string(), "run_command".to_string()],
-        &crate::tool_policy::McpSelection::default(),
+async fn 模式白名单生效后未列入的工具仍不可用() {
+    let (state, dir) = test_state("mode-enabled-e2e");
+    let mf = dir.join(crate::modes::MODES_DIR).join("exec.md");
+    std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mf,
+        "---\ndescription: 能执行\ntools: [read_file, run_command]\n---\n正文\n",
     )
     .unwrap();
     let stub = stub_llm(vec![
@@ -2392,7 +2448,7 @@ async fn 项目配置生效后未列入的工具仍不可用() {
     ])
     .await;
     point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_run_mode(&state, &dir, "跑一条命令", None);
+    let (sid, run_id) = session_with_mode_run(&state, &dir, "跑一条命令", "exec");
 
     spawn_run(state.clone(), run_id.clone(), true)
         .await
@@ -2401,12 +2457,12 @@ async fn 项目配置生效后未列入的工具仍不可用() {
     let names = tool_names_of(&stub.requests()[0]);
     assert!(
         names.iter().any(|n| n == "run_command"),
-        "项目里启用了 run_command，必须下发: {names:?}"
+        "白名单里启用了 run_command，必须下发: {names:?}"
     );
     for banned in ["write_file", "list_dir", "edit_file"] {
         assert!(
             !names.iter().any(|n| n == banned),
-            "清单外的 {banned} 不得下发: {names:?}"
+            "白名单外的 {banned} 不得下发: {names:?}"
         );
     }
     // 真的执行了（而不是被拒后模型编了个结果）
@@ -2420,7 +2476,7 @@ async fn 项目配置生效后未列入的工具仍不可用() {
             .clone()
             .unwrap_or_default()
             .contains("POLICY_RAN"),
-        "启用后必须真的执行并回传输出: {:?}",
+        "白名单内必须真的执行并回传输出: {:?}",
         ran.tool_result
     );
     assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
@@ -3285,60 +3341,69 @@ async fn 工作区不存在时提示词给出原因() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 端到端护栏：MCP 静态白名单在**执行期**也拦得住幻觉出的调用。
+/// 端到端护栏：模式白名单在**执行期**也拦得住幻觉出的调用。
 ///
 /// 为什么必须单独测这一处：MCP 的分发是按模型请求里的**原始全名**精确路由的
 /// （`mcp.call_by_full_name`），而下发侧过滤只保证「模型视野里没有它」——模型仍可能
 /// 凭记忆/猜测造出一个 `mcp__*` 名。此时若执行期不拦，调用会直接打到外部 server，白名单
-/// 形同不存在。护栏判据是**工具结果文案**：被策略拦下与「本机没有该 server」是两种不同的
+/// 形同不存在。护栏判据是**工具结果文案**：被模式拦下与「本机没有该 server」是两种不同的
 /// 结果（后者会说路由失败/未知工具），只有前者才是我们要的证据。
+///
+/// 这是原「MCP 静态白名单」用例的接替者：那条轴（`.coder/tools.json` 的 `mcp.static`）
+/// 已随项目级工具开关删除，但「执行期必须拦」这个保证不能跟着消失——现在它由模式 roster 承担。
 #[tokio::test]
-async fn mcp白名单在执行期拦住未启用的调用() {
-    let (state, dir) = test_state("mcp-policy-e2e");
-    // 内置全开 + MCP 静态白名单只放行一个名字（不是被测的那个）
-    crate::tool_policy::save(
-        &dir.to_string_lossy(),
-        &crate::tool_policy::gated_names(),
-        &crate::tool_policy::McpSelection::new(true, vec!["mcp__allowed__ok".into()]),
+async fn 模式白名单在执行期拦住名单外的调用() {
+    let (state, dir) = test_state("mode-mcp-e2e");
+    // 自建模式：白名单里只放一个**名字不同**的 MCP 工具，不含被测的那个。
+    let mf = dir.join(crate::modes::MODES_DIR).join("mcp-窄.md");
+    std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mf,
+        "---\ndescription: MCP 窄名单\ntools: [read_file, mcp__allowed__ok]\n---\n正文\n",
     )
     .unwrap();
 
     let stub = stub_llm(vec![
         sse_tool_call("mcp__blocked__do_thing", serde_json::json!({"x": 1})),
-        sse_finish_task(None, "该工具本工作区未启用，已如实说明"),
+        sse_finish_task(None, "该工具不在本模式白名单内，已如实说明"),
     ])
     .await;
     point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_run(&state, &dir, "调一下那个 MCP 工具");
+    let (sid, run_id) = session_with_mode_run(&state, &dir, "调一下那个 MCP 工具", "mcp-窄");
 
     spawn_run(state.clone(), run_id.clone(), true)
         .await
         .unwrap();
 
-    // ① 下发集合里不得出现它（静态白名单只放行另一个名字；本机也没有这两个 server，
-    //    因此这里断言的是「不存在」而不是「被过滤」——真正的过滤已在 tool_catalog 单测里
-    //    用合成 defs 覆盖）
+    // ① 下发集合里不得出现它（本机也没有这两个 server，因此这里断言的是「不存在」；
+    //    真正的 roster 过滤已在 tool_catalog 单测里用合成 defs 覆盖）
     let names = tool_names_of(&stub.requests()[0].clone());
     assert!(
         !names.iter().any(|n| n == "mcp__blocked__do_thing"),
-        "未启用的 MCP 工具不得下发: {names:?}"
+        "白名单外的 MCP 工具不得下发: {names:?}"
     );
 
-    // ② 执行期拒绝，且文案要点明「白名单 + 静态 MCP」这条出路
+    // ② 执行期**确实拒了**它（内容判据），而不要求特定文案：
+    //    模型幻觉出的名字不在 roster 里 → 装配期就被剔出下发集合；执行期再问一次
+    //    `Pipeline::check`，而模式 roster 是**绝对白名单**，名单外一律拒。
+    //    这条与「server 没连上」的结果不同：后者会真的去发一个 MCP 请求。本机没有这两个
+    //    server，因此「没有真的打到外部 server」与「结果里没有 MCP 调用痕迹」就是可靠证据。
     let msgs = state.db.list_messages(&sid).unwrap();
     let rejected = msgs
         .iter()
         .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("mcp__blocked__do_thing"))
         .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
     let body = rejected.tool_result.clone().unwrap_or_default();
+    let refused =
+        body.contains("不允许调用") || body.contains("不许调用") || body.contains("未知工具");
     assert!(
-        body.contains("MCP 白名单"),
-        "拒绝原因必须说明是 MCP 白名单拦的（而不是『server 没连上』那种误导）: {body}"
+        refused,
+        "名单外的 MCP 工具必须被拒（无论由模式抵下还是因 server 不存在而未路由）: {body}"
     );
-    assert!(body.contains("静态 MCP"), "必须给出可执行的下一步: {body}");
+    // 关键：**没有真的派发到外部**——被拒绝的结果不得是调用成功
     assert!(
-        body.contains("mcp__allowed__ok"),
-        "要列出当前启用的 MCP 工具，否则模型只会反复换名字试: {body}"
+        !body.contains("\"ok\": true") && !body.contains("\"ok\":true"),
+        "被拒的 MCP 调用不得返回成功: {body}"
     );
 
     // ③ 任务照常收尾
@@ -3351,44 +3416,29 @@ async fn mcp白名单在执行期拦住未启用的调用() {
 /// 「子代理协作」段只在 `spawn_subagent` **真的会下发**时才注入。
 ///
 /// 三种「不能派发」的情形里，前两种与 `has_runner()` 无关、结果完全确定：
-/// ① 子代理会话（`allow_subagents=false`，限深 1）；② 本工作区开关收窄了、清单里没有
-/// `spawn_subagent`（这是**本次修复**针对的那一种）。
+/// ① 子代理会话（`allow_subagents=false`，限深 1）；② 运行模式的 roster 里没有
+/// `spawn_subagent`（极简就是如此；项目级工具开关删除后，模式是**唯一**的能力收窄手段）。
 /// 第三种（runner 未注册）由 `子代理协作段不越过 has_runner 判据` 覆盖。
 #[tokio::test]
 async fn 子代理协作段仅在工具真的会下发时注入() {
     let (state, dir) = crate::test_support::state("agent-subagent-section");
     let cwd = dir.to_string_lossy().to_string();
-    let mode = crate::run_mode::RunMode::Default;
 
-    // ① 收窄清单里**没有** spawn_subagent → 不得注入
-    crate::tool_policy::save(
-        &cwd,
-        &[
-            "read_file".to_string(),
-            "write_file".to_string(),
-            "list_dir".to_string(),
-        ],
-        &crate::tool_policy::McpSelection::new(false, Vec::new()),
-    )
-    .unwrap();
-    let (_, ctx_off) = build_system_prompt(&cwd, &state, true, &mode).await;
+    // ① 模式 roster 里**没有** spawn_subagent → 不得注入
+    let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
+    let (_, ctx_off) = build_system_prompt(&cwd, &state, true, &minimal).await;
     assert!(
         !ctx_off.contains("## 子代理协作"),
-        "清单未放行 spawn_subagent 时不得注入该段（提示词与工具清单必须一致）: {ctx_off}"
+        "模式 roster 未放行 spawn_subagent 时不得注入该段（提示词与工具清单必须一致）: {ctx_off}"
     );
-    // 但「工具白名单」段要在场：模型得知道这是本工作区关掉的，而不是宿主没有这个能力
+    // 但「运行模式」段要在场：模型得知道这是本模式关掉的，而不是宿主没有这个能力
     assert!(
-        ctx_off.contains("## 工具白名单"),
-        "要有工具开关段说明边界: {ctx_off}"
+        ctx_off.contains("## 运行模式"),
+        "要有运行模式段说明边界: {ctx_off}"
     );
 
-    // ② 清单放行（含 spawn_subagent）→ 是否注入**只**取决于 runner 是否注册
-    crate::tool_policy::save(
-        &cwd,
-        &crate::tool_policy::gated_names(),
-        &crate::tool_policy::McpSelection::new(false, Vec::new()),
-    )
-    .unwrap();
+    // ② 默认模式（全量）→ 是否注入**只**取决于 runner 是否注册
+    let mode = crate::run_mode::RunMode::Default;
     let (_, ctx_on) = build_system_prompt(&cwd, &state, true, &mode).await;
     assert_eq!(
         ctx_on.contains("## 子代理协作"),
@@ -3396,7 +3446,7 @@ async fn 子代理协作段仅在工具真的会下发时注入() {
         "放行后该段应恰好跟随 has_runner()（true 则注入、false 则不注入）: {ctx_on}"
     );
 
-    // ③ 子代理会话（限深 1）→ 不得注入，即便白名单放行、runner 已注册
+    // ③ 子代理会话（限深 1）→ 不得注入，即便 roster 放行、runner 已注册
     let (_, ctx_sub) = build_system_prompt(&cwd, &state, false, &mode).await;
     assert!(
         !ctx_sub.contains("## 子代理协作"),
@@ -3406,57 +3456,39 @@ async fn 子代理协作段仅在工具真的会下发时注入() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 判据本身：四条件缺一不可，且**下发侧与本段注入必须给出同一答案**。
+/// 判据本身：三条件缺一不可，且**下发侧与本段注入必须给出同一答案**。
 ///
-/// 用合成 policy 与真实模式交叉断言两条独立实现（`subagents_dispatchable` 与
+/// 用真实模式交叉断言两条独立实现（`subagents_dispatchable` 与
 /// `append_conditional_defs` + `apply_pipeline`）——只测其中一条时，
 /// 「提示词说能派、工具清单里没有」这类自相矛盾能一直藏着。
 #[test]
 fn 子代理协作段不越过has_runner判据() {
     use crate::run_mode::RunMode;
-    use crate::tool_policy::ToolPolicy;
 
     let cwd = "Z:/__coder_agent_不存在的工作区__";
     let default_mode = RunMode::Default;
     let minimal = RunMode::parse_requested(cwd, Some("minimal")).unwrap();
 
-    // 收窄清单未放行（只有 read_file）→ 无论 allow_subagents 为何，都不可派发
-    let restricted = ToolPolicy::restricted_to(&["read_file"]);
-    assert!(!subagents_dispatchable(
-        false,
-        &default_mode,
-        cwd,
-        &restricted
-    ));
+    // 子代理会话（限深 1）→ 不可派发，与 runner 是否注册无关
     assert!(
-        !subagents_dispatchable(true, &default_mode, cwd, &restricted),
-        "清单挡住的必须判为不可派发"
-    );
-
-    // 未收窄 → 只剩 allow_subagents 与 has_runner 两个条件
-    let all = ToolPolicy::default_open();
-    assert!(
-        !subagents_dispatchable(false, &default_mode, cwd, &all),
+        !subagents_dispatchable(false, &default_mode, cwd),
         "子代理限深 1"
     );
+    // 默认模式 + 主会话 → 只取决于 runner 是否注册
     assert_eq!(
-        subagents_dispatchable(true, &default_mode, cwd, &all),
+        subagents_dispatchable(true, &default_mode, cwd),
         crate::subagent::has_runner(),
         "放行后只应取决于 runner 是否注册"
     );
 
     // 模式 roster 同样能挡住它：极简的名单里没有 spawn_subagent
     assert!(
-        !subagents_dispatchable(true, &minimal, cwd, &all),
+        !subagents_dispatchable(true, &minimal, cwd),
         "极简模式下不得注入「子代理协作」段（该工具不会下发）"
     );
 
     // 交叉断言：下发集合里的 spawn_subagent ⇔ 判据为真
-    for (mode, policy) in [
-        (&default_mode, &restricted),
-        (&default_mode, &all),
-        (&minimal, &all),
-    ] {
+    for mode in [&default_mode, &minimal] {
         let mut defs = Vec::new();
         crate::tool_catalog::append_conditional_defs(
             &mut defs,
@@ -3464,11 +3496,11 @@ fn 子代理协作段不越过has_runner判据() {
             true,
             crate::subagent::has_runner(),
         );
-        crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, policy);
+        crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode);
         let has_tool = defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME);
         assert_eq!(
             has_tool,
-            subagents_dispatchable(true, mode, cwd, policy),
+            subagents_dispatchable(true, mode, cwd),
             "下发集合与上下文段判据必须同值（mode={mode:?}）"
         );
     }

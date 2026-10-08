@@ -93,12 +93,25 @@ t('modeLabel：已知模式给中文短标签，未知原样返回（不吞信�
   assert.equal(modeLabel('my-custom'), 'my-custom')
 })
 
-t('modeSuffix：只读与「不加载外部」各自可见，默认模式不加后缀', () => {
+t('modeSuffix：只读、不加载外部、子代理模式各自可见，默认模式不加后缀', () => {
   assert.equal(modeSuffix({ read_only: false, external: true }), '')
   assert.equal(modeSuffix({ read_only: true, external: true }), '（只读）')
   assert.equal(modeSuffix({ read_only: false, external: false }), '（不加载外部）')
   assert.equal(modeSuffix({ read_only: true, external: false }), '（只读、不加载外部）')
   assert.equal(modeSuffix(undefined), '')
+  // 子代理模式：编排者自己不写文件、不跑命令，而它的子代理跑默认全能力——
+  // 界面不提这件事会让人以为「选了编排者什么都改不了」，而事实恰好相反。
+  assert.equal(
+    modeSuffix({ read_only: false, external: true, subagent_mode: 'default' }),
+    '（子代理全能力）',
+  )
+  assert.equal(
+    modeSuffix({ read_only: false, external: false, subagent_mode: 'minimal' }),
+    '（不加载外部、子代理：极简）',
+  )
+  // 继承（null / 缺字段 / 空串）不加后缀：那是默认行为，不必占位置
+  assert.equal(modeSuffix({ read_only: false, external: true, subagent_mode: null }), '')
+  assert.equal(modeSuffix({ read_only: false, external: true, subagent_mode: '  ' }), '')
 })
 
 let failed = 0

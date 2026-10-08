@@ -141,21 +141,11 @@ impl BuiltinTools {
         &self.ask
     }
 
-    /// 全部内置工具定义（read_file / write_file / list_dir + edit_file + search_code +
-    /// shell 五件套 + ask_user_question）。
-    /// 注意：`edit_file` 由 [`edit::def`] 提供（增强编辑引擎），`search_code` 由
-    /// [`search::def`] 提供，`fs::defs()` 两者都不含。
-    ///
-    /// **不含电脑控制工具**：它们受能力门控（仅图像模型可见），由
-    /// [`crate::tool_catalog::append_conditional_defs`] 按当前模型能力追加。
-    pub fn all_defs(&self) -> Vec<common::ToolDef> {
-        Self::builtin_defs()
-    }
-
     /// 启动时装配的内置工具定义（**不含**动态注册工具）。
     ///
-    /// 与 [`Self::all_defs`] 分开：`all_defs` 是历史调用点的兼容名（只含内置）；
-    /// 需要「内置 + 动态」时用 [`Self::registered_defs`]。
+    /// 生产调用方：[`Self::new`]（建注册表）与 [`Self::builtin_tool_names`]（外部工具影子检测）。
+    /// 它曾另有一个 `pub` 的兼容名 `all_defs`，唯一的生产调用方是「导入 MCP 工具时取描述」，
+    /// 而那条路径已随项目级工具开关删除（测试改用本函数）。
     fn builtin_defs() -> Vec<common::ToolDef> {
         fs::defs()
             .into_iter()
@@ -200,8 +190,9 @@ impl BuiltinTools {
         Self::builtin_defs().into_iter().map(|d| d.name).collect()
     }
 
-    /// 工具状态（前端展示）：全部工具均为内置（无外部进程），但**是否可用由所在工作区的
-    /// `.coder/tools.json` 白名单决定**，见 [`crate::tool_policy`]。
+    /// 工具状态（前端展示）：全部工具均为内置（无外部进程）；
+    /// **是否可用由当前运行模式的 `tools` 白名单决定**，见 [`crate::run_mode::RunMode`] 与
+    /// `GET /api/modes`。
     pub fn status(&self) -> Vec<serde_json::Value> {
         self.registered_defs()
             .into_iter()
@@ -431,7 +422,7 @@ mod tests {
     /// 工具名与定义一一对应，分发表覆盖全部定义（漏注册会直接报「未知工具」）。
     #[test]
     fn dispatch_covers_all_defs() {
-        let defs = BuiltinTools::new().all_defs();
+        let defs = BuiltinTools::builtin_defs();
         let expected = [
             "read_file",
             "write_file",
@@ -452,7 +443,7 @@ mod tests {
     /// 工具专属规则已下沉到 `run_command` 的 description（原「### 工具调用纪律」）。
     #[test]
     fn run_command_描述含写脚本跑脚本规则() {
-        let defs = BuiltinTools::new().all_defs();
+        let defs = BuiltinTools::builtin_defs();
         let rc = defs
             .iter()
             .find(|d| d.name == "run_command")

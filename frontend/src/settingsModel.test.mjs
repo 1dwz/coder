@@ -436,7 +436,7 @@ t('设置页导航：分组与项目齐全，且每项都有说明（说明在�
   const flat = SETTINGS_GROUPS.flatMap((g) => g.items)
   assert.deepEqual(
     flat.map((i) => i.key),
-    ['model', 'general', 'mcp', 'plugin', 'tools', 'catalog', 'tasks', 'storage'],
+    ['model', 'general', 'mcp', 'plugin', 'modes', 'catalog', 'tasks', 'storage'],
     '八个分区一个都不能少（漏一个就等于那一页进不去）',
   )
   // key 必须唯一：侧栏按 key 高亮、`settingsTab` 按 key 分发内容，重复 key 会让两个分区

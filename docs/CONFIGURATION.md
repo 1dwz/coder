@@ -7,7 +7,7 @@
 | § | 主题 |
 | --- | --- |
 | 1 | LLM 配置（模型来源、用途绑定 §1.1.1、思考等级 §1.1.2、mock、系统提示词 §1.4、监听地址与局域网鉴权 §1.5） |
-| 2 | 上下文压缩（§2.1–2.3）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、运行模式（§2.9）、项目级工具开关（§2.9.5）、文件快照与撤销（§2.10）、会话与工作区命名（§2.11） |
+| 2 | 上下文压缩（§2.1–2.3）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、运行模式（§2.9）、文件快照与撤销（§2.10）、会话与工作区命名（§2.11） |
 | 3 | 无人值守（Autopilot）与 headless CLI |
 | 4 | 子代理（Sub-Agent） |
 | 5 | 规则系统（Rules），含工作区记忆与目录清单的采集口径（§5.4） |
@@ -17,19 +17,20 @@
 | 9 | 构建说明 |
 | 10 | 常用故障排查 |
 
-> 编号有缺口（§2.4、§2.8 没有对应小节）：那是被移除的功能留下的空号，**不要为了连续而重编号**——
+> 编号有缺口（§2.4、§2.8、§2.9.5 没有对应小节）：那是被移除的功能留下的空号，**不要为了连续而重编号**——
 > `.coder/memory/`、`AGENTS.md` 与源码注释都以字面 §号交叉引用本节（例如 §1.5 被
 > `frontend/src/uiCopy.test.mjs` 与 `routes/mod.rs` 的注释引用）。新增小节请**补一个未被占用的新号**
 > 并登记上面的导航表。
 
 **界面入口的统一口径**（本文各处只写分区名，不再重复描述形态）：设置页是**全屏页面**
 （不是弹窗，`position: fixed; inset: 0`），共八个分区，键 → 显示名依次为
-`model` 模型、`general` 常规、`mcp` MCP 服务器、`plugin` 工具插件、`tools` 项目工具开关、
+`model` 模型、`general` 常规、`mcp` MCP 服务器、`plugin` 工具插件、`modes` 模式、
 `catalog` 工具与能力、`tasks` 任务监控、`storage` 存储。权威清单在
 `frontend/src/settingsModel.js::SETTINGS_GROUPS`，布局契约与验收方法见
 `.coder/memory/设置页布局.md`。注意两处高频误写：局域网/技能目录在**「常规」**（不叫「通用」），
-任务面板的显示名是**「任务监控」**。历史上曾有「无人值守」分区与侧栏「🧰 工具」弹窗，
-两者都已删除，别再按旧名去找入口。
+任务面板的显示名是**「任务监控」**。历史上曾有「无人值守」分区、侧栏「🧰 工具」弹窗
+与「项目工具开关」分区，三者都已删除（`modes` 是**原位替换** `tools`，分区总数不变），
+别再按旧名去找入口。
 
 Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配置、上下文压缩、无人值守（Autopilot）、子代理（Sub-Agent）、工具系统、MCP 与 HTTP 插件、规则、环境变量与构建说明。
 
@@ -650,7 +651,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 每条任务运行在一个**模式**里。模式 = 工具 roster + 只读性 + **是否加载外部扩展** + **专属系统指令** + 是否会话锁定。
 用途：全能力日常干活；**极简**只用文件读写与列目录（且不加载 MCP / 插件 / 技能）；
-**编排者**只调度子代理不亲自动手。
+**编排者**只调度子代理不亲自动手（子代理按**默认全能力**运行，否则派发等于白派）。
 实现见 `crates/app/src/modes.rs`（模式定义）与 `crates/app/src/run_mode.rs`（解析与判定）。
 
 请求体中 `mode` 字段的取值：省略/空/`"default"` = 全能力；模式名（如 `"orchestrator"` /
@@ -659,12 +660,16 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 内置模式（`modes::builtin`）：
 
-| 模式 | read_only | roster（`tools=null` 为全量） | 外部扩展 | 会话锁定 | 专属指令要点 |
-|---|---|---|---|---|---|
-| `default` | false | `null`（全量） | 加载 | 否 | 无（不向模型描述不存在的限制） |
-| `orchestrator` 编排者 | false | 只读侦察 + 派发/计划/提问/收尾（**无任何写/执行类**） | 加载 | **是** | 先拆解、并行必派发、自己不写文件 |
-| `minimal` 极简 | false | `read_file` / `write_file` / `edit_file` / `list_dir` / `update_plan` / `finish_task` | **不加载** | **是** | 只用文件读写与列目录、轮次尽量少 |
-| `plan` 只读 | true | `null`（全量但拒写类） | 加载 | 否 | **内部模式**：宿主在工作区目录丢失时强制套用，不对外提供 |
+| 模式 | read_only | roster（`tools=null` 为全量） | 外部扩展 | 会话锁定 | 子代理模式 | 专属指令要点 |
+|---|---|---|---|---|---|---|
+| `default` | false | `null`（全量） | 加载 | 否 | 继承（= 本模式） | 无（不向模型描述不存在的限制） |
+| `orchestrator` 编排者 | false | 只读侦察 + 派发/计划/提问/收尾（**无任何写/执行类**） | 加载 | **是** | **`default`（全能力）** | 先拆解、并行必派发、自己不写文件 |
+| `minimal` 极简 | false | `read_file` / `write_file` / `edit_file` / `list_dir` / `update_plan` / `finish_task` | **不加载** | **是** | 继承（派发本身不在 roster 里） | 只用文件读写与列目录、轮次尽量少 |
+| `plan` 只读 | true | `null`（全量但拒写类） | 加载 | 否 | 继承（只读一律继承） | **内部模式**：宿主在工作区目录丢失时强制套用，不对外提供 |
+
+**编排者的子代理按默认全能力运行**（内置 `subagent_mode: default`）。理由：编排者的 roster 去掉了
+全部写类/执行类工具（「不亲自动手」），唯一手段是派发；子代理若也继承这套 roster，「只调度不亲自动手」
+就退化成「谁也不动手」——任何需要落地的子任务都做不成。改派**不放宽只读性**：只读模式一律按继承处理。
 
 **极简的 `read_only` 是 `false`**：它的能力边界完全由 roster 白名单给出，而名单里**含写类**
 （`write_file` / `edit_file`）——极简能改工作区里的文件，只是不能跑命令、检索、派子代理或碰外部工具。
@@ -691,12 +696,18 @@ read_only: false                      # true = 连 roster 内的写类也拒
 tools: [read_file, edit_file, run_command]   # 白名单；不写 = 全量；写 [] = 全拒
 external: true                        # false = 不加载 MCP / 插件 / 技能（不写 = true）
 lock: true                            # true = 会话级锁定
+subagent_mode: default                # 派出的子代理跑哪个模式；不写 = 继承本模式
 ---
 本项目一律先用 cargo fmt 再提交；改完必须跑 cargo clippy。   # 正文 = 专属系统指令
 ```
 
 - 不写 `name:` 时用文件名作模式名；名字只允许 `[A-Za-z0-9-_.]`。
 - 一个 `.md` 写坏只跳过它，不影响其余模式。
+- **除手写 `.coder/modes/*.md`，也可在设置页「模式」分区增删改**（见下面「### 前端」）：
+  在那里新建 / 编辑 / 删除的模式写的就是同一个文件，两条路等价。
+- `subagent_mode`：派出的子代理跑哪个模式（模式名，或 `inherit` = 继承，缺省即继承）。
+  **只读模式一律忽略本字段**（只读性不得经一次派发绕过）；目标名字在本工作区不存在时也
+  按继承处理（写错名字不会静默提权）。工作区覆盖内置模式时，不写该字段就是继承（以文件为准）。
 - 每个模式另带 `presentation`（`ToolPresentationMode`）：目前恒为 `"native"`。
   `"ptc"` 已声明但未实现，提交即 **400**（报错明说“未实现”），**不会静默降级**。
 
@@ -739,8 +750,10 @@ lock: true                            # true = 会话级锁定
    模型视野里没有它，才不会去试，也不会为它白烧一轮。
 2. **执行期兜第二道**：模型幻觉出同名调用时明确拒绝并回一段可读原因（`同轮工具执行模型`
    的两道门禁都过），绝不静默执行。
-3. **子代理继承**：`spawn_subagent` 派发的子任务沿用父任务的 `mode`。否则"父任务不能写、
-   但可以让子任务替它写"，一次派发即绕过门禁。
+3. **子代理继承（可按模式改派，只读除外）**：`spawn_subagent` 派发的子任务默认沿用父任务的 `mode`
+   （否则“父任务不能写、但可以让子任务替它写”，一次派发即绕过门禁）；父模式声明了 `subagent_mode` 时
+   改用那个模式（编排者据此让子代理拿到全能力——它自己不写文件，唯一手段是派发）。
+   两条硬约束：**只读模式一律继承**、**目标解析不到一律继承**。
 4. **排队不降级**：`run_queue.mode` 与 `runs.mode` 同义列，出队时用 `create_with_mode` 原样
    落成 run。少了这一列，"排队的只读任务"在真正开始跑时会悄悄变成全能力。
 5. **工作区目录不存在 ⇒ 无条件只读**：判据是 `workspaces::dir_exists`，用在**创建时**
@@ -771,10 +784,18 @@ lock: true                            # true = 会话级锁定
 
 | 端点 | 字段 | 说明 |
 | --- | --- | --- |
-| `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`lock`/`builtin`/`has_prompt`。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
+| `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`lock`/`builtin`/`has_prompt`/`subagent_mode`（`null` = 子代理继承本模式），另有 `source`（`"builtin"` \| `"workspace"`）与 `file`（覆盖文件绝对路径，无则 `null`）。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
+| `GET /api/modes/:name` | `?cwd=`（可选） | 单个模式的完整定义：在上表字段外另有 `internal: bool` + `prompt: String`（正文 = 专属系统指令）+ `dir`。未知模式名 → **404** |
+| `PUT /api/modes/:name` | 请求体 `{cwd, description?, read_only?, external?, lock?, tools?, prompt?}` | 写入 `<cwd>/.coder/modes/<name>.md`（frontmatter + 正文=专属指令），目录不存在则创建；先写 `<name>.md.tmp` 再 rename（原子）。`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
+| `DELETE /api/modes/:name` | `?cwd=`（可选） | 删除该工作区的模式覆盖文件，回到内置定义。**无文件 → 404**；成功返回 `{ok, name, file, modes}` |
 | `POST /api/chat` | `mode`（可选） | 模式名；省略/`"default"` = 全能力；其它 → 400。首个任务时锁定会话 |
 | `POST /api/sessions/:id/queue` | `mode`（可选） | 同上。入队即固化，出队时原样落成 run |
 | `POST /api/runs/:id/retry` | — | 复制原任务的 `mode` |
+
+`PUT` 的 `tools` 是**三态**：**缺省或 `null`** = 不裁剪（全量）、`[]` = 全拒（只留协议工具）、
+数组 = 白名单。三态与 `Mode::restriction()` 的 `None` / `Some(空集)` / `Some(集合)` 一一对应。
+校验集是全部受管辖内置名 ∪ 协议工具名（`update_plan` / `finish_task`），并放行 `mcp__` / `ex__`
+前缀的外部工具名（只校验前缀）。
 
 编辑**待执行**条目（尚未开始的任务）用 `PATCH /api/sessions/:id/queue/:qid`，请求体只有
 `content`：**不接受 `mode`** —— 编辑正文不得顺带改动模式，那等于「改一次错别字即静默扩权」。
@@ -783,6 +804,19 @@ lock: true                            # true = 会话级锁定
 ```bash
 # 列出本工作区可用模式（含自定义模式）
 curl 'http://127.0.0.1:7610/api/modes?cwd=D:/proj'
+
+# 读回单个模式的完整定义（含系统指令正文）
+curl 'http://127.0.0.1:7610/api/modes/rust-strict?cwd=D:/proj'
+
+# 新建 / 覆盖一个自定义模式（tools 三态：缺失/null=不裁剪、[]=全拒、数组=白名单）
+curl -X PUT http://127.0.0.1:7610/api/modes/rust-strict \
+  -H 'Content-Type: application/json' \
+  -d '{"cwd":"D:/proj","description":"Rust 项目专用","read_only":false,
+       "tools":["read_file","edit_file","run_command"],"lock":true,
+       "prompt":"本项目一律先用 cargo fmt 再提交；改完必须跑 cargo clippy。"}'
+
+# 删除工作区覆盖文件，回到内置定义（无文件时 404）
+curl -X DELETE 'http://127.0.0.1:7610/api/modes/rust-strict?cwd=D:/proj'
 
 # 极简：只用文件读写与列目录，不加载 MCP / 插件 / 技能
 curl -X POST http://127.0.0.1:7610/api/chat \
@@ -803,6 +837,20 @@ curl -X POST http://127.0.0.1:7610/api/chat \
 - 运行中的任务会额外显示常驻模式提示条（来源是 `run.mode`，刷新/重连后依然正确），
   队列条目上显示模式徽标。
 
+**设置页「模式」分区**（键 `modes`）是模式定义的编辑入口，与手写 `.coder/modes/*.md` 等价：
+
+- 列出内置与工作区模式（前者带「内置」标记）。选一个即能看它的完整定义：专属系统指令正文、
+  描述、`read_only` / `external` / `lock` / `subagent_mode`、白名单（三态）。
+- **新建 / 保存 / 删除**：保存调 `PUT /api/modes/:name` 写入 `<工作区>/.coder/modes/<name>.md`；
+  删除调 `DELETE /api/modes/:name`（删的是工作区覆盖文件，所以删完这个模式会回到内置定义）；
+  目标工作区恒为当前会话的 cwd。系统指令正文超过 **32 KiB 会报 400**（与手写时同样的上限）。
+- `tools` **三态**：不限制（键不写） / 全部拒绝（写 `[]`） / 白名单（写数组，含写类执行类工具）。
+- **项目级工具开关已删除**：`.coder/tools.json` 不再存在，工具限制只在**模式自己的 `tools` 白名单**里——
+  想“只让 AI 读写文件”，就建一个 `tools` 只列文件类工具的模式，并在聊天输入框选择它。
+
+> 运行中的会话模式是**锁定**的（见「### 会话级锁定」）：在这里改了模式定义，只影响**未开始**的会话。
+> 正在跑的任务从下一轮起按新模式定义裁剪工具（定义每轮重读），但它的模式名不会变。
+
 工作区目录已被删除时，聊天区常驻告警条说明物理事实（目录没了，相对路径基准与命令起始目录同时失效），
 并把「重新指定工作区」作为人的下一步——这是会话级事实（`GET /api/sessions` 行的 `cwd_exists`），
 不随回合开始/结束变化；侧栏对应会话行带 🗂 记号。
@@ -817,125 +865,6 @@ curl -X POST http://127.0.0.1:7610/api/chat \
 
 四列都由 `migrate_legacy_schema` 用 `add_column_if_missing` 补上，老库无需重建。
 `mode` 与 `mode_locked` **必须分两列**：`mode = NULL` 既可能是「未锁定」也可能是「锁定为默认全能力」。
-
----
-
-## 2.9.5 项目级工具开关（`.coder/tools.json`）
-
-每个工作区**自己**决定是否收窄内置工具与 MCP 工具。两条**独立的轴**，且**默认都不收窄**：
-没有该文件（或没写对应字段）时，全部内置工具与全部已连接的 MCP 工具都能下发与执行。
-想要更小的集合，写一份文件即可（下面这份就是「只让 AI 读写文件」的收窄示例）：
-
-```json
-{
-  "tools": [
-    "read_file", "write_file", "edit_file", "list_dir", "search_code",
-    "run_command", "run_background", "wait_task", "get_task_output", "kill_task",
-    "use_skill", "spawn_subagent", "mcp_reconnect", "ask_user_question"
-  ],
-  "mcp": { "static": true, "tools": ["mcp__github__list_issues"] }
-}
-```
-
-- `tools`：内置工具的**启用清单**。写了它才是「白名单」语义——数组里没写的内置工具既不下发也不能执行；
-  不写该字段（或整个文件不存在）＝**不收窄**，全部内置工具都可用。
-- `mcp.static`：**MCP 静态白名单开关**，默认 `false`（= 不收窄）；写成 `true` 才只放行 `mcp.tools`
-  里的 MCP 工具全名。`static` 为 `false` 时 `mcp.tools` 被忽略但**保留在文件里**，
-  这样临时关掉白名单再打开时勾选不丢。
-
-| 项 | 取值 |
-| --- | --- |
-| 位置 | `<工作区根>/.coder/tools.json`（**只有项目级**，全局数据目录不存策略）。这里的「工作区根」是**该会话自己的 cwd**（每条任务按 `sessions.cwd` 解析），不是进程启动目录——与 `mcp.json` 走 `CODER_PROJECT_DIR` 的口径**不同** |
-| 内置语义 | 写了 `tools` 数组 = 该项目启用的内置工具**全集**；未列出的内置工具既不下发给模型，执行时也被拒绝 |
-| 内置缺省 | 无文件 / 缺 `tools` 字段 → **不收窄**（全部内置工具都可用）。配置写坏时同样按「没读到收窄声明」处理，并记一条问题到界面上 |
-| **MCP 缺省** | 缺 `mcp` 段 → **不收窄**（全部已连接的 MCP 工具都可用） |
-| **MCP 语义** | `static` 为真时只有 `mcp.tools` 里的 MCP 工具下发与执行；为假（默认）时全部已连接 MCP 工具可用 |
-| 恒开 | `update_plan`、`finish_task`（协议动作，不表达对外部世界的能力，关掉只会让每次运行多一轮追问） |
-| 不受约束 | 插件工具（`ex__*`），开关在数据目录 `plugins.json` |
-| 生效 | **立即生效**：agent 在**每个工具轮**开头比对 `.coder/tools.json` 的指纹（mtime+大小），变了就重建下发集合——正在运行的任务从下一轮工具调用起就按新开关**下发与拒绝**，无需重启、也不必等任务结束。无热重载线程、无 reload 端点 |
-| 编码 | 推荐 UTF-8 无 BOM（`PUT /api/tools/policy` 就是这样写出的）。读取与 `mcp.json` 同口径走编码探测，带 BOM 的 UTF-8 / UTF-16 / GBK 都能读 |
-
-**为什么 MCP 是「可选静态白名单」而不是纯白名单**：MCP 的工具集合由外部 server **在运行时**
-决定（实测一个 server 能暴露 103 个工具），全量罗列既不现实也不稳定；而「有清单才收窄」
-既能精确收窄、又不必让用户维护一份随时会过期的全量名单。想收窄只需
-`"mcp": { "static": true, "tools": [...] }`。
-
-**两条轴互不影响**：内置白名单管不到 MCP 工具，MCP 白名单也管不到内置工具。任一条被裁剪，
-系统提示词里就会多一段说明（各说各自那一轴）；两条都不裁剪时**一个字都不加**。
-
-**两条轴各自独立解析**：一处写错只影响它自己，其余部分照常生效，问题会随
-`GET /api/tools/policy` 的 `problems` 数组报到设置页上。
-
-这条是踩坑换来的：旧实现把整个文件一次性反序列化，于是某个工作区把 MCP 段写成数组
-（`"mcp": []`）后，**连写对的 `tools` 也一起不生效**，而界面上只说「尚无配置，用内置最小默认」——
-用户看到的就是「工具开关生效有问题」。现在：
-
-- `tools` 与 `mcp` 分别解析；字段类型不符 → 该轴按「未收窄」处理并记一条问题；
-- 未知顶层字段（如 `builtin`）只记一条问题，不阻止任何字段生效；
-- 文件存在就报 `source: "project"`（不再谎称「没有配置文件」）；
-- 整份不是合法 JSON 时也记一条问题（并按「未收窄」处理，绝不静默）。
-
-落盘结构 `ConfigFile` / `McpSelection` **故意不实现 `Deserialize`**：读路径只有按轴解析，
-只要它们能反序列化，就一定有人回到「整份解析」的写法。
-
-**内置清单还会连带影响「子代理协作」上下文段**：清单里没有 `spawn_subagent` 时，该段**不再注入**。
-理由同上——提示词里整段教模型「默认优先派发子代理」，而这次请求的 `tools` 里根本没有它，
-模型要么反复试一个不存在的工具，要么怀疑自己读错了上下文。
-判据只有一处实现：`agent::subagents_dispatchable(allow_subagents, policy)` =
-`allow_subagents && has_runner() && policy.is_allowed(spawn_subagent)`；
-「工具白名单」段仍会注入，好让模型知道这是**本工作区关掉的**，而不是宿主没有这个能力。
-
-**MCP 的判定用模型请求里的原始全名**：分发（`mcp.call_by_full_name`）就是按这个名字精确路由的，
-所以下发侧过滤与执行期拒绝都以 `mcp__<server>__<tool>` 为键——写白名单时必须用**全名**，
-`PUT` 会拒绝非 `mcp__` 前缀的名字（400，并指出正确位置）。
-
-**为什么不做「项目覆盖全局」的合并**：若项目只写 `{"tools":["read_file"]}`，替换语义会得到
-一个只剩一个工具的空集，合并语义又让「关掉一个工具」变成要写全清单。单层白名单把两条都避开了：
-一份文件即完整答案。全局层**不参与任何决策**，也不再有聚合视图：曾经有一个
-「全局聚合 + 工作区选择器」（`GET /api/tools/workspaces`）让用户在设置页挑项目改，
-2026-10-04 已删除——选择器让「改哪个项目」变成一个可以忘记的状态，用户以为在改当前项目，
-实际写进了别人的配置文件。界面上的目标工作区**恒为当前会话的工作区**（要改另一个项目就切会话）。
-
-**为什么没有黑名单模式**：实测只禁 `run_command` 时，模型会改用 `run_background` + `wait_task`
-执行同一条命令；白名单下模型找不到可执行路径，会如实报告能力缺失。
-
-### 与只读模式（§2.9）的分工
-
-三套独立门禁：`mode` 按**任务**裁剪写类工具，`tools` 按**工作区**裁剪内置能力，
-`mcp` 按**工作区**裁剪外部 MCP 能力。互不看对方。
-
-### HTTP API
-
-| 端点 | 说明 |
-| --- | --- |
-| `GET /api/tools/policy?cwd=<工作区根>` | 该项目的开关视图。内置：`enabled` / `catalog` / `source`；MCP：`mcp_static` / `mcp_enabled` / `mcp_available`（当前已连接的工具，含所属 server） / `mcp_unavailable`（**已配置但当前不可用**，见下） |
-| `PUT /api/tools/policy` | 整份覆盖该项目文件。body `{"cwd":"...","tools":[...],"mcp_static":bool,"mcp_tools":[...]}`；未知内置名 / 插件名 / 非 `mcp__` 前缀的 MCP 名 → 400 且不落文件；目录不存在 → 400（拒绝凭空造出 `.coder/`）。省略 `mcp_static` 按默认（静态）处理——**不得**把缺字段当成「全放开」 |
-| `GET /api/tools?cwd=<工作区根>` | 工具清单逐项标注 `enabled` / `gated`（**含 MCP 工具**，判据与真实下发同源） |
-
-```bash
-# 只放开「读文件 + 跑命令」，并只允许一个 MCP 工具
-curl -X PUT http://127.0.0.1:7610/api/tools/policy \
-  -H 'Content-Type: application/json' \
-  -d '{"cwd":"D:/MyFiles/workspace/demo","tools":["read_file","run_command"],
-       "mcp_static":true,"mcp_tools":["mcp__github__list_issues"]}'
-```
-
-> **`mcp_unavailable` 是给界面用的护栏，不是装饰**：MCP 工具清单只能列出**当前已连接** server
-> 的工具，而保存是整份覆盖。若界面在这种状态下只用「当前可见」的勾选去写回，断连 server 的
-> 白名单条目就会被静默抹掉（`static:false` 时看不出来，切回静态才发现勾没了）。因此视图会把
-> 「已保存但当前不可用」的名字单独列出，界面把它们**并回草稿**再保存，只在用户显式点 × 时移除。
-
-> **这是行为护栏，不是权限沙箱**：内置工具一旦放行，模型仍可改工作区内任何文件；
-> 插件工具的副作用完全不受本清单约束。
-
-前端入口：「⚙ 设置 → 🧰 项目工具开关」分区。面板顶部只**显示**当前工作区（不可切换）；
-上半段是内置白名单，下半段是 MCP 白名单（开关 + 按 server 分组勾选 + per-server 全选/清空）。
-逐条的可用 / 未启用标注在**同一页的**「📋 工具与能力」分区里（判据与真实下发同源；
-未打开会话时不标注，也不画绿点）。两者同页是有意的：开关与它造成的后果必须在同一屏上互相印证。
-
-实现见 `crates/app/src/tool_policy.rs`（判据与读写）、`tool_catalog::apply_pipeline`（下发期过滤）、
-`tools::pipeline::Pipeline::check`（执行期第二道，与下发期共用；按规范名与**原始名**各判一次）。
-细节与不变量见 `.coder/memory/工具开关子系统.md`。
 
 ---
 
@@ -1188,7 +1117,7 @@ CLI 模式跳过 HTTP 服务启动，同步等待任务执行到终态：
 `research`（只读深度调研，带证据链）、`plan`（只读产出可执行方案），
 并支持 `.coder/agents/<类型名>.md`（工作区优先）与 `<数据目录>/agents/`（全局）自定义。文件用 frontmatter
 元数据 `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令。类型不存在时回落 `general` 并记 warn。
-只读类型的 `tools` 是**建议不是门禁**：真正的裁剪靠运行模式与 `.coder/tools.json`。
+只读类型的 `tools` 是**建议不是门禁**：真正的裁剪靠运行模式（§2.9）。
 清单 API：`GET /api/agents?cwd=|session_id=`。选型与四类分工详见 `docs/USAGE-agents.md`。
 
 ### 4.1 设计说明
@@ -1374,9 +1303,9 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 ## 6. 工具系统（Tools）
 
 文件与命令工具为**内置工具**（fs / shell 直接编译进主程序），无外部插件进程。
-「编译进来」不等于「随时可用」，但**默认是全部可用的**：只有所在工作区写了一份
-`.coder/tools.json` 并且列了 `tools` 数组，才会按那份清单收窄（MCP 轴同理：写
-`mcp.static: true` 才收窄，见 §2.9.5）。
+「编译进来」不等于「随时可用」：**默认是全部可用的**（默认模式不裁剪），
+只有任务跑在一个 `tools` 白名单的模式里（如极简 / 编排者，或自建的收窄模式）才会按那份清单收窄 ——
+工具限制**只在模式里**，已无项目级开关（见 §2.9）。
 
 ### 6.1 工具清单
 
@@ -1498,7 +1427,7 @@ coder 支持两类外部工具来源，**互相独立**：
 | 配置 | `<数据目录>/mcp.json` + `<工作区>/.coder/mcp.json` | `<数据目录>/plugins.json` |
 | 工具全名 | `mcp__<server>__<tool>` | `ex__<plugin>__<tool>` |
 | 语言限制 | 需 MCP SDK | **任何语言**（只要能起 HTTP 服务） |
-| **能否使用** | 连接由 `mcp.json` 决定，**但还受当前工作区 `.coder/tools.json` 的 `mcp` 段约束**（默认不收窄 = 全部可用；写 `static: true` 才收窄，见 §2.9.5） | 不受该清单约束，只由 `plugins.json` 的 `enabled` 决定 |
+| **能否使用** | 连接由 `mcp.json` 决定，**但还受运行模式的 `tools` 白名单约束**（默认模式不裁剪 = 全部可用；极简 / 编排者是绝对白名单，且极简更早一道 `external = false` 根本不接入外部扩展，见 §2.9） | 不受模式白名单约束，只由 `plugins.json` 的 `enabled` 决定 |
 
 ### 7.1 MCP server 配置
 
@@ -1661,7 +1590,7 @@ pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend
 | 日志出现「自动压缩失败，降级为硬裁剪」 | 摘要调用失败（网络/额度），已自动降级，无需处理但建议检查模型可用性 |
 | 日志出现「强制压缩后重试」 | 触发溢出自恢复（2.3），上下文超窗口 |
 | 任务一直 running | 先看 `GET /api/health` 的 `uptime_secs`：进程刚起说明发生过重启。**主会话任务重启后由 `recover_runs` 自动续跑**（不会停在 running）；只有**无人值守任务**重启后会被 `recover_stale` 标为 failed，子代理遗留记录同理。查日志与 `GET /api/autopilot/:id` |
-| 改了 `.coder/tools.json` / `mcp.json` / `plugins.json` 不生效 | 都是热重载（指纹周期任务，约 5 秒一轮；tools.json 在每个工具轮开头比对）。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃）；要立即生效用 `POST /api/mcp/reload` / `POST /api/plugins/reload` |
+| 改了 `.coder/modes/*.md` / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）；模式定义在**下一轮任务**重读即生效（无监测线程、也无 reload 端点）。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃）；要立即生效用 `POST /api/mcp/reload` / `POST /api/plugins/reload` |
 | 子代理任务 failed：「subagent runner 未注册」 | 启动流程被绕过（正常经 main 启动必然注册）；检查启动日志 |
 | 子代理运行记录查询 404 | run_id 是否正确；进程重启后遗留 running 记录会被标记 failed（非丢失） |
 

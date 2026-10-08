@@ -1,0 +1,246 @@
+// modeEditor.js 纯逻辑护栏（不启浏览器）。
+//   node frontend/src/modeEditor.test.mjs
+import assert from 'node:assert/strict'
+import {
+  validateModeName,
+  modeDraft,
+  modePayload,
+  modeDirty,
+  toolsSummary,
+  modePanelState,
+  canDelete,
+  PROMPT_MAX_BYTES,
+  promptBytes,
+  promptTooLong,
+} from './modeEditor.js'
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+// ---------------- validateModeName ----------------
+
+t('模式名校验：空/空白串不通过', () => {
+  assert.ok(validateModeName(''), '空串必须报错')
+  assert.ok(validateModeName('   '), '空白串必须报错')
+})
+
+t('模式名校验：点与点路径不通过', () => {
+  assert.match(validateModeName('.'), /不能是/)
+  assert.match(validateModeName('..'), /不能是/)
+})
+
+t('模式名校验：路径分隔符与特殊字符不通过', () => {
+  assert.ok(validateModeName('a/b'), '含 / 必须报错')
+  assert.ok(validateModeName('a\\b'), '含 \\ 必须报错')
+  assert.ok(validateModeName('a:b'), '含 : 必须报错')
+  assert.ok(validateModeName('a*b'), '含 * 必须报错')
+  assert.ok(validateModeName('a?b'), '含 ? 必须报错')
+  assert.ok(validateModeName('a"b'), '含 " 必须报错')
+  assert.ok(validateModeName('a<b'), '含 < 必须报错')
+  assert.ok(validateModeName('a>b'), '含 > 必须报错')
+  assert.ok(validateModeName('a|b'), '含 | 必须报错')
+  assert.ok(validateModeName('a\nb'), '含换行必须报错')
+})
+
+t('模式名校验：合法名字通过', () => {
+  assert.equal(validateModeName('default'), '')
+  assert.equal(validateModeName('minimal'), '')
+  assert.equal(validateModeName('编排者'), '')
+  assert.equal(validateModeName('my-mode_123'), '')
+})
+
+t('模式名校验：超长不通过', () => {
+  const long = 'a'.repeat(65)
+  assert.match(validateModeName(long), /不得超过 64/)
+})
+
+// ---------------- modeDraft ----------------
+
+t('modeDraft：tools 为 null → toolsMode 为 all', () => {
+  const d = modeDraft({ name: 'test', tools: null })
+  assert.equal(d.toolsMode, 'all')
+  assert.deepEqual(d.tools, [])
+})
+
+t('modeDraft：tools 为 [] → toolsMode 必须是 list，绝不能当成 all', () => {
+  const d = modeDraft({ name: 'test', tools: [] })
+  assert.equal(d.toolsMode, 'list', '空数组 tools 必须映射成 list 模式，不能当成不限制')
+  assert.deepEqual(d.tools, [])
+})
+
+t('modeDraft：tools 非空数组 → toolsMode 为 list，保留全部名字', () => {
+  const d = modeDraft({ name: 'test', tools: ['read_file', 'write_file'] })
+  assert.equal(d.toolsMode, 'list')
+  assert.deepEqual(d.tools, ['read_file', 'write_file'])
+})
+
+t('modeDraft：缺失字段补默认值', () => {
+  const d = modeDraft({})
+  assert.equal(d.name, '')
+  assert.equal(d.description, '')
+  assert.equal(d.read_only, false)
+  assert.equal(d.external, true, 'external 默认 true')
+  assert.equal(d.lock, false)
+  assert.equal(d.toolsMode, 'all')
+  assert.deepEqual(d.tools, [])
+  assert.equal(d.prompt, '')
+})
+
+// ---------------- modePayload ----------------
+
+t('modePayload：toolsMode all → tools 字段为 null', () => {
+  const p = modePayload({ toolsMode: 'all', tools: ['a', 'b'] })
+  assert.equal(p.tools, null, 'all 模式下 tools 必须是 null，不能是数组')
+})
+
+t('modePayload：toolsMode list → 数组，空数组原样保留', () => {
+  assert.deepEqual(modePayload({ toolsMode: 'list', tools: [] }).tools, [], '空数组必须原样发出去，不能变成 null')
+  assert.deepEqual(modePayload({ toolsMode: 'list', tools: ['b', 'a', '  c  '] }).tools, ['a', 'b', 'c'], '去重排序去空白')
+})
+
+// ---------------- modeDirty ----------------
+
+t('modeDirty：基线与草稿完全一致 → false', () => {
+  const baseline = { name: 'x', description: 'd', read_only: false, external: true, lock: false, tools: null, prompt: '' }
+  const draft = modeDraft(baseline)
+  assert.equal(modeDirty(baseline, draft), false)
+})
+
+t('modeDirty：tools: [] 与 tools: null 是不同的，必须返回 true', () => {
+  const baseline = { name: 'x', description: '', read_only: false, external: true, lock: false, tools: null, prompt: '' }
+  const draft = modeDraft({ name: 'x', tools: [] })
+  assert.equal(modeDirty(baseline, draft), true, '空数组白名单 ≠ 不限制，必须判定为有改动')
+})
+
+t('modeDirty：顺序不同不算改动', () => {
+  const baseline = { name: 'x', description: '', read_only: false, external: true, lock: false, tools: ['a', 'b'], prompt: '' }
+  const draft = modeDraft({ name: 'x', tools: ['b', 'a'] })
+  assert.equal(modeDirty(baseline, draft), false, '排序不同不算改动')
+})
+
+t('modeDirty：工具名增删算改动', () => {
+  const baseline = { name: 'x', description: '', read_only: false, external: true, lock: false, tools: ['a', 'b'], prompt: '' }
+  const draftAdd = modeDraft({ name: 'x', tools: ['a', 'b', 'c'] })
+  const draftDel = modeDraft({ name: 'x', tools: ['a'] })
+  assert.equal(modeDirty(baseline, draftAdd), true)
+  assert.equal(modeDirty(baseline, draftDel), true)
+})
+
+t('modeDirty：布尔字段变化算改动', () => {
+  const base = { name: 'x', description: '', read_only: false, external: true, lock: false, tools: null, prompt: '' }
+  assert.equal(modeDirty(base, { ...base, read_only: true }), true)
+  assert.equal(modeDirty(base, { ...base, external: false }), true)
+  assert.equal(modeDirty(base, { ...base, lock: true }), true)
+})
+
+t('modeDirty：description / prompt 变化算改动', () => {
+  const base = { name: 'x', description: 'old', read_only: false, external: true, lock: false, tools: null, prompt: 'old' }
+  assert.equal(modeDirty(base, { ...base, description: 'new' }), true)
+  assert.equal(modeDirty(base, { ...base, prompt: 'new' }), true)
+})
+
+t('modeDirty：无基线返回 false', () => {
+  assert.equal(modeDirty(null, {}), false)
+  assert.equal(modeDirty(undefined, {}), false)
+})
+
+// ---------------- 反向对照验证：已实测关键 bug 会被测试捕获 ----------------
+// 已验证：
+// 1. 若 modeDraft 把 [] 映射成 all，测试「空数组 tools 必须映射成 list」会红
+// 2. 若 modeDirty 把 [] 与 null 当成相等，测试「tools: [] 与 tools: null 是不同的」会红
+
+// ---------------- toolsSummary ----------------
+
+t('toolsSummary：null → 不限制', () => {
+  assert.match(toolsSummary({ tools: null }), /不限制/)
+})
+
+t('toolsSummary：空数组 → 仅保留协议工具', () => {
+  assert.match(toolsSummary({ tools: [] }), /白名单为空/)
+  assert.match(toolsSummary({ tools: [] }), /update_plan.*finish_task/)
+})
+
+t('toolsSummary：非空数组 → 白名单计数', () => {
+  assert.match(toolsSummary({ tools: ['a', 'b'] }), /启用 2 个/)
+})
+
+// ---------------- modePanelState ----------------
+
+t('modePanelState：三态正确', () => {
+  assert.equal(modePanelState(true, false), 'ok')
+  assert.equal(modePanelState(true, true), 'missing')
+  assert.equal(modePanelState(false, false), 'no-session')
+  assert.equal(modePanelState(false, true), 'no-session', '没有会话时即使目录不存在也返回 no-session')
+})
+
+// ---------------- canDelete ----------------
+
+t('canDelete：仅 source=workspace 返回 true', () => {
+  assert.equal(canDelete({ source: 'workspace' }), true)
+  assert.equal(canDelete({ source: 'builtin' }), false)
+  assert.equal(canDelete({ source: null }), false)
+  assert.equal(canDelete({}), false)
+})
+
+// ---------------- prompt 大小校验 ----------------
+
+t('promptBytes：UTF-8 字节数计算正确', () => {
+  assert.equal(promptBytes(''), 0)
+  assert.equal(promptBytes('hello'), 5)
+  assert.equal(promptBytes('你好'), 6, '两个中文字符 UTF-8 占 6 字节')
+})
+
+t('promptTooLong：超过 32KiB 返回 true', () => {
+  const okText = 'a'.repeat(PROMPT_MAX_BYTES)
+  const overText = 'a'.repeat(PROMPT_MAX_BYTES + 1)
+  assert.equal(promptTooLong(okText), false)
+  assert.equal(promptTooLong(overText), true)
+})
+
+// ---------------- subagent_mode：保存不得把它抹掉 ----------------
+//
+// 这是真实缺陷的回归：保存是**整份覆盖**，草稿里没带 `subagent_mode` 就等于每次保存都把该字段
+// 删掉。而编排者正是靠它「把能力交给子代理」（它自己的 roster 无任何写/执行工具）——
+// 抹掉即把编排者的只读侦察 roster 重新按到子代理头上，缺陷静默复现。
+
+t('modeDraft：subagent_mode 必须带进草稿（null/缺字段 = 继承 → 空串）', () => {
+  assert.equal(modeDraft({ name: 'x', subagent_mode: 'default' }).subagentMode, 'default')
+  assert.equal(modeDraft({ name: 'x', subagent_mode: null }).subagentMode, '')
+  assert.equal(modeDraft({ name: 'x' }).subagentMode, '')
+  assert.equal(modeDraft({ name: 'x', subagent_mode: '  ' }).subagentMode, '')
+})
+
+t('modePayload：subagent_mode 必须回传（编辑它不得被静默丢弃）', () => {
+  assert.equal(modePayload({ subagentMode: 'default' }).subagent_mode, 'default')
+  assert.equal(modePayload({ subagentMode: '' }).subagent_mode, null, '空串 = 继承 → 显式送 null')
+  assert.equal(modePayload({ subagentMode: 'inherit' }).subagent_mode, null, 'inherit 与不写同义')
+  assert.equal(modePayload({ subagentMode: undefined }).subagent_mode, null)
+  // 关键：字段必须**存在**（不是 undefined）——后端整份覆盖时不依赖它，但显式更好排错
+  assert.ok('subagent_mode' in modePayload({}), 'payload 必须总是带该键')
+})
+
+t('modeDirty：改 subagent_mode 算改动，且 inherit/空/缺字段三者等价', () => {
+  const base = { description: 'd', subagent_mode: 'default' }
+  const d = (sub) => ({ description: 'd', subagentMode: sub })
+  assert.equal(modeDirty(base, d('default')), false, '没改就不算改动')
+  assert.equal(modeDirty(base, d('')), true, '清掉 = 改动')
+  assert.equal(modeDirty(base, d('minimal')), true, '换成另一个 = 改动')
+  // 继承的三种写法必须等价（否则保存按钮会因一个无意义的写法差异常亮）
+  const baseInherit = { description: 'd', subagent_mode: null }
+  assert.equal(modeDirty(baseInherit, d('')), false)
+  assert.equal(modeDirty(baseInherit, d('inherit')), false)
+  assert.equal(modeDirty({ description: 'd' }, d('')), false)
+})
+
+let failed = 0
+for (const [name, fn] of cases) {
+  try {
+    fn()
+    console.log(`  ok  ${name}`)
+  } catch (e) {
+    failed++
+    console.error(`FAIL  ${name}\\n      ${e.message}`)
+  }
+}
+console.log(failed ? `\\n${failed} 个用例失败` : `\\n全部 ${cases.length} 个用例通过`)
+process.exit(failed ? 1 : 0)

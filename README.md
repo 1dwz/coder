@@ -56,8 +56,8 @@ crates/app/src/
   runs/ db/                    任务生命周期（RunManager / RunSink）与 SQLite 存储、恢复查询
   routes/                      HTTP 面（含 runs / sessions / settings / tools / health 等）
   health/                      /api/health 的真实读数（探针失败即 503，不硬编码）
-  tools/ tool_catalog.rs tool_policy.rs run_mode.rs   内置工具分发；schema 缓存与装配；
-                               进缓存前的两道闸门（只读模式、项目白名单）
+  tools/ tool_catalog.rs run_mode.rs modes.rs   内置工具分发；schema 缓存与装配；模式定义与
+                               进缓存前的门禁（roster 白名单 + 只读模式，下发/执行共用一处判据）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引
   agents.rs skills.rs subagent/   内置四类子代理（general/explore/research/plan）与自定义；技能；派发、记录与恢复
   mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）

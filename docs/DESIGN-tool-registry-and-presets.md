@@ -2,7 +2,7 @@
 
 **时效定位：历史记录。** 本文记录 2026-10-05 ~ 10-06 那次「工具注册表 + 声明式 preset」
 改造的施工流程与当时的验收依据（描述的是**当时的目标**，不是现状）。
-**现状以代码与 `.coder/memory/工具开关子系统.md` / `.coder/memory/运行模式与只读门禁.md` 为准**；
+**现状以代码与 `.coder/memory/运行模式与只读门禁.md` / `模式设置与工具白名单.md` 为准**；
 模式系统已于 2026-10-08 扩为**多模式 + 专属系统指令 + 会话级锁定**，其现状见
 `docs/DESIGN-modes.md`（现状描述）。下面 §3 里 `preset.rs::Preset` / `RunMode::Preset` 的
 形态已**被取代**（现存 `modes.rs::Mode` / `RunMode::Mode`），读时以现状文档为准。
@@ -28,6 +28,9 @@
 `apply_tool_policy` L115；执行期 `agent::execute_tool_round` 的 `verdict` 闭包
 L1214~1229），无注册表、无流水线、无 preset。本文件下方的组件契约已按 M1~M5
 **落地后的实际形态**修订（实现路径以代码为准）。
+
+> **再往后（2026-10-08）**：那两套里的 `apply_tool_policy` 一套已随项目级工具开关**整份删除**，
+> 今天只剩模式 roster 这一道（`apply_pipeline` / `Pipeline::check`）。
 
 ### 1.2 目标（可观测）
 
@@ -87,9 +90,11 @@ read_file, list_dir, search_code, ask_user_question, update_plan, finish_task
 
 `default` 的 `tools = None`（全量），`read_only = false`，与今天的省略 `mode` 等价。
 
-> **预设与项目白名单是两套正交门禁**（见 `.coder/memory/工具开关子系统.md`）：
-> preset 按**任务**裁剪，`.coder/tools.json` 按**工作区**裁剪；两者取交集，
-> 各自在下发侧与执行侧都有一道。
+> **预设与项目白名单曾经是两套正交门禁 —— 那已成为历史**：preset 按**任务**裁剪，
+> `.coder/tools.json` 按**工作区**裁剪，两者取交集，各自在下发侧与执行侧都有一道。
+> **该机制已于 2026-10-08 删除**（`ToolPolicy` / `.coder/tools.json` / `/api/tools/policy` /
+> `tool_policy.rs` / `routes/tool_switch.rs` 全部消失）；工具限制改由**运行模式自己的 `tools`
+> 白名单**承担，见 `docs/DESIGN-modes.md`。下文提及 `ToolPolicy` 之处均按此读。
 
 ### 3.2 `run_mode.rs` —— 承载预设（不破坏 `plan` 契约）
 
@@ -166,11 +171,15 @@ impl ToolRestriction {
 （`Default` = 不限；`Plan` = deny 写类；`Preset` = allow roster，`read_only` 时再 deny 写类；
 未知预设 = `allow(空集)` = **全拒**），`Pipeline::check` 在**下发期与执行期共用**它。
 
-**为什么项目级（`.coder/tools.json`）不折进这个名字集合**（实现中已踩过这个坑）：
+**为什么项目级（`.coder/tools.json`）当时没有折进这个名字集合**（实现中已踩过这个坑）：
 策略的内置轴是名字集合，但 MCP 轴是「前缀 + 清单」语义（`mcp__*` 里只有清单内的放行，
 而清单外的名字**无法枚举**），插件轴完全不受策略约束。把项目级强行折进名字集合会漏掉
 MCP / 插件，反而制造「下发集合与开关面各算一遍」的回归（实测：3 条既有测试变红）。
-因此 `Pipeline::check` 是两段：先任务级名字集合，再 [`ToolPolicy::deny_reason`]（已内置前缀分流）。
+因此当时的 `Pipeline::check` 是两段：先任务级名字集合，再 `ToolPolicy::deny_reason`。
+
+> **2026-10-08 更新**：`ToolPolicy` 整份已删除，`Pipeline::check` 如今**只剩任务级名字集合一段**
+> （即模式的 `ToolRestriction`）；MCP / 插件的裁剪改由模式的绝对白名单按名字剔除（`minimal` /
+> `orchestrator`）或 `external = false`（极简，装配阶段就不接入）。下文保留当时的事故记录。
 
 M1 范围外：M3 只把「模式 / 预设 → 名字集合」这一半收敛为唯一类型，
 **不做**「每个会话叠加自定义 allow/deny」——那需要会话级配置载体，列入后续目标。
@@ -201,14 +210,15 @@ resolve(raw) → 归一化规范名（resolve_builtin_tool → normalize_fs_tool
 
 现有两道判据迁为 gate（**同一份判据对象由装配期与执行期共用**）：
 
-| gate | 来源 | 现状位置 |
+| gate | 来源 | 当时的现状位置 |
 |---|---|---|
 | `RunModeGate`（含预设 roster） | `RunMode::restriction` + `deny_reason` | `tool_catalog::apply_pipeline`（下发）+ `Pipeline::check`（执行） |
-| `ToolPolicyGate` | `ToolPolicy::deny_reason`（前缀分流 MCP/插件） | 同上 |
+| ~~`ToolPolicyGate`~~ | ~~`ToolPolicy::deny_reason`（前缀分流 MCP/插件）~~ | **已于 2026-10-08 随 `ToolPolicy` 删除** |
 | 动态工具 | `ToolRegistry` 名字集合 | `BuiltinTools::dispatch`（stub 执行体） |
 
-**两道闸门必须成对**（下发侧 `apply_*` + 执行侧 gate），这是现有系统里已用血换来的
-不变量（`.coder/memory/工具开关子系统.md`「两道闸门必须成对」），本次改造**不得**退化为只有一侧。
+**两道闸门必须成对**（下发侧 `apply_*` + 执行侧 gate），这是当时用血换来的不变量。
+该不变量本身仍然成立且必须保持（今由 `apply_pipeline` + `Pipeline::check` 共同实现）；
+只是「两道闸门」里的项目级那一道已随 `ToolPolicy` 一并删除。
 
 ### 3.5 HTTP 契约
 
@@ -248,7 +258,7 @@ resolve(raw) → 归一化规范名（resolve_builtin_tool → normalize_fs_tool
 |---|---|---|
 | M1 | `tool_catalog::append_conditional_defs` + `BuiltinTools::all_defs` 的收集结果灌进 `ToolRegistry`；`/api/tools` 与 `run_exec` 装配读注册表；动态注册/注销 API | D1 |
 | M2 | `pipeline.rs` 的 `Pipeline::check` 成为下发/执行共用判据；补齐 `RunMode::deny_reason` | D2 |
-| M3 | `ToolRestriction` 成为模式/预设的唯一判据（`RunMode::restriction`）；项目级仍走前缀分流 | D3 |
+| M3 | `ToolRestriction` 成为模式/预设的唯一判据（`RunMode::restriction`）；当时项目级仍走前缀分流（**该分流已随 `ToolPolicy` 于 2026-10-08 删除**） | D3 |
 | M4 | `preset.rs` + `RunMode::Preset` + `GET /api/presets` + `mode=minimal` 全链路（DB/队列/子代理/重试透传） | D4/D5 |
 | M5 | 展示词汇后端投影 + `ToolPresentationMode` 声明切换点（`ptc` 提交即 400，不静默降级）+ 前端最小接线 | D6 |
 | M6 | 契约定稿、`.coder/memory/` 更新、黑盒脚本连续 2 次 PASS | D8 |
@@ -260,5 +270,6 @@ resolve(raw) → 归一化规范名（resolve_builtin_tool → normalize_fs_tool
   未知值仍 400。
 - `RunMode::parse`（宽松）：老库未知字符串仍 → `Default`。
 - 两道闸门成对：对 `minimal` 的每个 roster 外工具，装配期被剔除**且**执行期被拒绝。
+  （当时还包含项目级那一道；项目级删除后，此用例只剩模式这一侧。）
 - 注册表：注册/注销/重名拒绝/不得删内置；`/api/tools` 反映。
 - `内置工具全部被显式分类`（现有测试）继续通过（新工具必须补 `is_mutating` 分类）。

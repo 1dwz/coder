@@ -40,10 +40,10 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 层 | 目录/文件 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
 | 进程装配 | `main.rs`、`state.rs`、`paths.rs` | 启动顺序、常驻任务、共享状态、路径解析 | 不含业务判定 |
-| HTTP 面 | `routes/`（含 `runs` `files` `mcp_plugins` `tool_switch` `tool_registry` `tasks` `respond`） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| HTTP 面 | `routes/`（按关心点分：`runs`、`files`、`mcp_plugins`、模式定义读写、`tool_registry`、`tasks`、`respond`） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/` | 活跃注册表、事件出口、轮次循环、压缩 | 不解析 HTTP |
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`agents.rs` | 能做什么 | 不管权限（权限在 `pipeline`） |
-| 能力门禁 | `run_mode.rs`、`preset.rs`、`tool_policy.rs`、`tools/pipeline.rs` | **能不能做** | 不实现工具本身 |
+| 能力门禁 | `run_mode.rs`、`modes.rs`、`tools/pipeline.rs` | **能不能做** | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
 | 提示词 | `system_prompt.rs`、`system_instruction.rs`、`core_directives.rs`、`tool_instructions.rs`、`hard_facts.rs`、`identity.rs`、`rules/` | 模型看到什么 | 三层归属见 `.coder/rules/系统指令构建.md`；四节正文是 `system_instruction.rs` 的代码常量 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
@@ -81,7 +81,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
   消息 → 恢复「重启前未消费的补入输入」→ 调 `run_exec` → `finalize_run` 收尾。
 - **`run_exec`** 是轮次循环。每轮大致：自动压缩检查 → 取消检查 → 在**轮边界**注入运行中
   补入的输入（绝不插进工具轮中间，那会插进 assistant(tool_calls) 与 tool 结果之间、破坏
-  配对）→ 用 `CapabilitySnapshot` 重确认能力边界（工具开关/工作区变了就重建下发集合，
+  配对）→ 用 `CapabilitySnapshot` 重确认能力边界（模式定义/工作区变了就重建下发集合，
   见 §3.1）→ 调 LLM 流式 → 有工具调用则 `execute_tool_round`，否则走「空轮/正文收尾」判定。
 
 **结束条件是显式的**：只有成功调用 `finish_task` 才算 done；无工具调用但只吐正文时
@@ -102,7 +102,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 
 **门禁只有一处判据**：`tools/pipeline.rs::Pipeline::check`，装配期（决定下发哪些工具）
 与执行期（决定放不放行）**共用**它。历史事故是两处各写一份，留下「不下发但照样执行」
-的旁路且不报错。顺序是先任务级（模式/预设），再项目级（`.coder/tools.json`）。
+的旁路且不报错。判据只有一层：任务级（运行模式的 roster / 只读性）。
 
 ### 3.4 收尾（`finalize_run`）顺序是强制的
 
@@ -149,8 +149,8 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 
 反向的约定同样重要——**每请求/每任务**创建、不进 `AppState` 的东西：
 `RunSink`（每 run 一个事件出口）、`ToolContext`（每工具调用的带外上下文）、
-`messages`/`msg_ids`（每 run 的上下文序列）、`tool_policy`/`mode`（每工具轮重新解析，
-这样改开关立即生效）。
+`messages`/`msg_ids`（每 run 的上下文序列）、`mode`（每工具轮重新解析，
+模式的 `tools` 白名单变更立即生效）。
 
 `RunManager` 与三个取 sink 的函数语义不同，**不要混用**：
 
@@ -232,11 +232,11 @@ autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗�
 `system.md`、`system_append.md`、`snapshots/`（任务级文件镜像）、`autopilot/`（无人值守产物）。
 
 **项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`system.md`、
-`system_append.md`、`rules/`、`memory/`、`agents/`、`tools.json`。
+`system_append.md`、`rules/`、`memory/`、`agents/`、`modes/`。
 身份与追加段额外兼容 **pi 目录** `<工作区根>/.pi/` 下的 `system.md` / `system_append.md`
 （`.coder` 缺失时兜底，优先于全局）。
 
-**按会话 cwd 解析**是一条纪律：规则/记忆/子代理/MCP/身份/工具开关都以**当前会话的
+**按会话 cwd 解析**是一条纪律：规则/记忆/子代理/MCP/身份/模式都以**当前会话的
 cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `main.rs` 启动时加载成单例，
 它实际上就是全局级，换目录开会话时会被完全忽略。`CODER_PROJECT_DIR` 是显式覆盖，
 存在时上述解析对所有会话固定同一根（这是它的语义，不是 bug）。
@@ -247,7 +247,7 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 
 | 想做的事 | 落点 | 别忘了 |
 | --- | --- | --- |
-| 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `run_mode.rs::MUTATING_TOOLS` 分类（有测试守着）、`.coder/tools.json`、前端 `TOOL_META` |
+| 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `run_mode.rs::MUTATING_TOOLS` 分类（有测试守着）、前端 `TOOL_META` |
 | 加一种运行模式 | `modes.rs::builtin` 声明 + `RunMode` 解析（想只给宿主用就标 `internal`） | roster 是白名单，协议工具必须显式列入；每个模式都要有一段**专属**系统指令（有测试守着不重复） |
 | 加一种子代理类型 | 工作区 `.coder/agents/*.md` | 面向用户的做法见 [`USAGE-agents.md`](./USAGE-agents.md) |
 | 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |

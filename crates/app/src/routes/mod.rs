@@ -17,15 +17,12 @@ use crate::state::SharedState;
 
 /// MCP / 插件管理端点（从本文件抽出，见其模块文档）。
 mod mcp_plugins;
+/// 模式定义读写端点（列表 / 详情 / 新建与编辑 / 删除），从本文件抽出：
+/// 这组端点是**配置管理面**，与对话/任务主链路无关（同 [`mcp_plugins`] 的划分理由）。
+mod modes_admin;
 mod runs;
 mod tasks;
 mod tool_registry;
-/// 项目级工具开关端点（单项目读写 + 全局聚合），从本文件抽出：
-/// 这组端点是**配置管理面**，与对话/任务主链路无关（同 [`mcp_plugins`] 的划分理由）。
-///
-/// 文件名不叫 `tool_policy`：那样会让本文件里裸写的 `tool_policy::` 指向路由子模块，
-/// 而不是领域模型 `crate::tool_policy` —— 同名遮蔽是后续改错的温床。
-mod tool_switch;
 
 /// 终态事件 JSON 的唯一构造实现位于 [`runs`]（DB 终态摘要需与其同构，故对外重导出）。
 pub(crate) use runs::terminal_payload_json;
@@ -99,10 +96,12 @@ pub fn router() -> Router<SharedState> {
         // `/api/presets` 保留为兼容别名：老前端/外部调用方仍能拉到同一份清单。
         .route("/api/modes", get(list_modes))
         .route("/api/presets", get(list_modes))
-        // 项目级工具开关：**单项目**读写（目标工作区由前端按当前会话给出，见 [`tool_switch`]）
+        // 单个模式的完整定义 / 新建与编辑 / 删除（写 `<cwd>/.coder/modes/<name>.md`）。
         .route(
-            "/api/tools/policy",
-            get(tool_switch::get_tool_policy).put(tool_switch::put_tool_policy),
+            "/api/modes/:name",
+            get(modes_admin::get_mode)
+                .put(modes_admin::put_mode)
+                .delete(modes_admin::delete_mode),
         )
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
@@ -1237,18 +1236,9 @@ async fn list_agents(
     .into_response()
 }
 
-/// 全部工具清单（`GET /api/tools`）：内置 + MCP + 插件，供「工具查看」弹窗按来源分组展示。
-///
-/// 内置工具经 [`crate::tools::BuiltinTools::status`] 给出；条件性内置工具
-/// （use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）不在 `status()` 里，
-/// 单独补上——否则弹窗会出现「能调用但列表里找不到」的空白。
-///
-/// 带 `?cwd=<工作区根>` 时逐工具标注 `enabled`（该项目 `.coder/tools.json` 白名单是否放行）
-/// 与 `gated`（该工具是否受开关管辖）。**判据与真实下发同源**（`ToolPolicy::is_allowed`）：
-/// 弹窗里标着「可用」却调不动、或反过来，都会让人以为开关没生效。不带 cwd 时不标注
-/// （旧调用方仍可正常用）。
 /// 全部**对外提供**的模式（模式系统）：名称 / 说明 / 是否只读 / 工具 roster（`tools=null` 表示全量）/
-/// 是否会话锁定 / 是否加载外部扩展 / 专属系统指令是否存在。
+/// 是否会话锁定 / 是否加载外部扩展 / 专属系统指令是否存在 / 派出的子代理跑在哪个模式 /
+/// 定义来源（`source` / `file`）。
 ///
 /// 内部模式（`plan`，宿主的只读回退）**不在这里**（[`crate::modes::selectable`]）：
 /// 它由「工作区目录不存在 ⇒ 强制只读」使用，提交它会 400。
@@ -1257,43 +1247,30 @@ async fn list_agents(
 /// 而不是去读内部结构体。
 ///
 /// **不返回 `prompt` 正文**：专属系统指令是给模型的，界面只要知道「有没有」。
+/// 单个模式的完整定义（含正文）走 `GET /api/modes/:name`。
+///
+/// 响应体构造在 [`modes_admin::modes_payload`]：PUT / DELETE 的成功回执要把**同一份清单**
+/// 发回给前端，两处各拼一遍必然漂移（回执里的清单少了字段，前端保存后回填就会丢信息）。
 async fn list_modes(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
-    let cwd = q.cwd;
-    let items: Vec<serde_json::Value> = crate::modes::selectable(&cwd)
-        .iter()
-        .map(|m| {
-            serde_json::json!({
-                "name": m.name,
-                "description": m.description,
-                "read_only": m.read_only,
-                "tools": m.tools,
-                // `external = false`：该模式不加载 MCP / 插件 / 技能。
-                "external": m.external,
-                "lock": m.lock,
-                "builtin": m.builtin,
-                "has_prompt": !m.prompt.trim().is_empty(),
-                // 工具呈现方式（ToolPresentationMode）：已合法取值只有 native；ptc 已声明未实现，
-                // 提交 ptc 会被 400 拒绝而非静默降级（见 `run_mode::parse_requested`）。
-                "presentation": crate::preset::presentation().label(),
-                "presentation_implemented": crate::preset::presentation().is_implemented(),
-            })
-        })
-        .collect();
-    Json(serde_json::json!({
-        "default": crate::preset::DEFAULT,
-        // 兜底默认模式名的模式名列表（省略 mode 时选它）。
-        "dir": crate::modes::MODES_DIR,
-        "modes": items,
-    }))
-    .into_response()
+    Json(modes_admin::modes_payload(&q.cwd)).into_response()
 }
 
+/// 全部工具清单（`GET /api/tools`）：内置 + MCP + 插件，供「工具查看」弹窗按来源分组展示。
+///
+/// 内置工具经 [`crate::tools::BuiltinTools::status`] 给出；条件性内置工具
+/// （use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）不在 `status()` 里，
+/// 单独补上——否则弹窗会出现「能调用但列表里找不到」的空白。
+///
+/// 内置条目带 `group`（`tool_catalog::group_of`）：界面据此分组渲染。
+///
+/// **不再逐条标注 `enabled` / `gated`，也不再有 `policy_source`**：那是项目级工具开关
+/// （`.coder/tools.json`）的产物，该机制已整份删除——工具限制现在只在**每个运行模式自己的
+/// `tools` 白名单**里（见 `GET /api/modes`）。留着一个永远恒真的“可用”标记比删掉更糟：
+/// 它会让人以为还有一个全局开关在起作用。
 async fn list_tools(
     State(state): State<SharedState>,
-    AxumQuery(q): AxumQuery<tool_switch::PolicyQuery>,
+    AxumQuery(_q): AxumQuery<files::RulesQuery>,
 ) -> Response {
-    let cwd = q.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
-    let policy = cwd.map(crate::tool_policy::resolve);
     let (mcp, plugin_tools) = tokio::join!(state.mcp.tool_defs(), state.plugins.tool_defs());
     let mut builtin = state.tools.status();
     for d in [
@@ -1311,54 +1288,29 @@ async fn list_tools(
         }
         builtin.push(serde_json::json!({ "name": d.name, "description": d.description }));
     }
-    // 标注动态注册工具：前端/黑盒据此区分「内置工具」与「运行期注册」。
+    // 逐条补上：动态注册标记（前端/黑盒据此区分「内置」与「运行期注册」）与分组。
     for v in builtin.iter_mut() {
         let Some(name) = v.get("name").and_then(|n| n.as_str()).map(str::to_string) else {
             continue;
         };
-        if state.tools.is_dynamic_tool(&name) {
-            if let Some(obj) = v.as_object_mut() {
+        let dynamic = state.tools.is_dynamic_tool(&name);
+        if let Some(obj) = v.as_object_mut() {
+            if dynamic {
                 obj.insert("dynamic".into(), serde_json::json!(true));
             }
-        }
-    }
-    if let Some(policy) = &policy {
-        let gated = crate::tool_policy::gated_names();
-        for v in builtin.iter_mut() {
-            // 先取出名字的所有权：`v.get(..)` 的不可变借用与下面的 `as_object_mut()` 互斥
-            let Some(name) = v.get("name").and_then(|n| n.as_str()).map(str::to_string) else {
-                continue;
-            };
-            if let Some(obj) = v.as_object_mut() {
+            // 动态注册工具归「扩展能力」（`group_of` 的兜底分支）；`BuiltinTools::status`
+            // 已自带 `group` 的条目以它自己那份为准，避免两处取值打架。
+            if !obj.contains_key("group") {
                 obj.insert(
-                    "enabled".into(),
-                    serde_json::json!(policy.is_allowed(&name)),
-                );
-                obj.insert(
-                    "gated".into(),
-                    serde_json::json!(gated.iter().any(|g| g == &name)),
+                    "group".into(),
+                    serde_json::json!(crate::tool_catalog::group_of(&name)),
                 );
             }
         }
     }
     let mcp: Vec<serde_json::Value> = mcp
         .into_iter()
-        .map(|t| {
-            let mut v =
-                serde_json::json!({ "name": t.name, "description": t.description, "mcp": true });
-            // MCP 工具同样受开关管辖（`mcp.static` 白名单），因此也要标注 —— 不标的话
-            // 弹窗会按「不受开关管辖」渲染（无标记），而它其实可能已经被关掉了。
-            if let Some(policy) = &policy {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert(
-                        "enabled".into(),
-                        serde_json::json!(policy.is_allowed(&t.name)),
-                    );
-                    obj.insert("gated".into(), serde_json::json!(true));
-                }
-            }
-            v
-        })
+        .map(|t| serde_json::json!({ "name": t.name, "description": t.description, "mcp": true }))
         .collect();
     let plugin_tools: Vec<serde_json::Value> = plugin_tools
         .into_iter()
@@ -1373,12 +1325,6 @@ async fn list_tools(
         "plugin_tools": plugin_tools,
         // 动态注册工具名：与内置清单里的 `dynamic:true` 标记配合，便于黑盒/前端区分来源。
         "dynamic_tools": state.tools.dynamic_tool_names(),
-        // 标注来源：project = 该工作区的 tools.json；default = 无文件（不裁剪）；
-        // null = 本次请求没带 cwd，未做标注（前端不得把「没有该字段」当成「全部可用」）
-        "policy_source": policy.as_ref().map(|p| match p.source() {
-            crate::tool_policy::Source::Project(_) => "project",
-            crate::tool_policy::Source::Default => "default",
-        }),
     }))
     .into_response()
 }

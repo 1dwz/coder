@@ -4,7 +4,7 @@ import {
   getSessions, getMessages, createSession, deleteSession, renameSession, sessionExists, togglePin, getPins, getAgents, setSessionModel,
   getWorkspaceNames, renameWorkspace,
   getSettings, putSettings, getTools, getSkills, getFiles, getHealth,
-  getToolPolicy, putToolPolicy,
+  getMode, putMode, deleteMode,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
@@ -24,12 +24,8 @@ import {
 } from './compactContext.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import { modeSelectorState, selectValueFor, modePayload, modeLabel, modeSuffix } from './runModes.js'
-import {
-  buildPayload, briefDescription, checkedFromPolicy, groupCatalog, hasChanges, normalizeNames,
-  removalWarnings, sourceNote, errorMessage, toolPanelState, wsMissingNote,
-  mcpSectionModel, mcpPayload, mcpHasChanges, mcpUnavailableNote,
-  toggleServerChecked, configProblemLines, configProblemTitle,
-} from './toolPolicy.js'
+import { errorMessage, wsMissingNote } from './toolsCatalog.js'
+import { modePanelState } from './modeEditor.js'
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
 import { shouldProbe, probeAction } from './sessionGone.js'
@@ -66,6 +62,7 @@ import { storageRows, warnCount } from './storageStats.js'
 import { WsRow, SessionRow } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
 import { CatalogSection } from './settingsCatalog.jsx'
+import { ModesSection } from './settingsModes.jsx'
 
 // ---------------- 消息装饰 ----------------
 /// 渲染派生字段的补充逻辑（并行分组头、后台任务命令关联、追问复述折叠）在
@@ -114,10 +111,6 @@ export default function App() {
   const [editingSess, setEditingSess] = useState(null)      // {id, from} 正在重命名的会话与入口（'side' | 'head'）
   const [editingSessName, setEditingSessName] = useState('') // 会话标题输入框内容
   const [tools, setTools] = useState([])
-  // 工具清单的标注来源（`GET /api/tools?cwd=` 的 policy_source）：project / default / null。
-  // null 表示这次没带 cwd、后端没标注 —— 设置页「工具与能力」据此**不出**「可用/未启用」
-  // 标记，把缺失当成「全部可用」会让人以为已经比对过开关。
-  const [toolsPolicySource, setToolsPolicySource] = useState(null)
   const [skills, setSkills] = useState([])
   const [current, setCurrent] = useState(null)
   const [messages, setMessages] = useState([])
@@ -211,17 +204,14 @@ export default function App() {
   const [pluginServers, setPluginServers] = useState([])
   const [pluginBusy, setPluginBusy] = useState('')          // 正在操作的插件名
   const [pluginEditor, setPluginEditor] = useState(null)    // 插件编辑表单：null=关闭；{originalName?, name, url, enabled, vars:[{k,v}]}
-  // 「工具」分区：项目级白名单（`<工作区根>/.coder/tools.json`）。
-  // 策略只有项目级一层，所以这里必须记住**正在编辑哪个工作区**，而不是无条件跟着当前会话：
-  // 用户可能没开任何会话就进设置页，跟着会话走会让面板一片空白。
-  const [toolCwd, setToolCwd] = useState('')            // 正在编辑的工作区（= 打开面板时当前会话的 cwd）
-  const [toolPolicy, setToolPolicy] = useState(null)    // GET /api/tools/policy 的原始响应
-  const [toolChecked, setToolChecked] = useState([])    // 勾选集合（草稿；保存后由响应回填）
-  const [mcpStatic, setMcpStatic] = useState(false)     // MCP 静态白名单开关（草稿；后端默认不裁剪）
-  const [mcpChecked, setMcpChecked] = useState([])      // 启用的 MCP 工具全名（草稿；含当前不可用的）
-  const [toolBusy, setToolBusy] = useState(false)       // 该分区的读/写在途（禁用控件，防并发覆盖）
-  const [toolErr, setToolErr] = useState('')            // 错误条（加载或保存失败；保存失败时后端**未落文件**）
-  const [toolSaved, setToolSaved] = useState('')        // 保存成功的一行说明（改动立即生效，见下）
+  // 「模式」分区：新建/编辑/删除 `<工作区根>/.coder/modes/<name>.md`。
+  // 目标工作区恒为当前会话那个（与旧工具开关面板同守卫）；用户没开会话时面板给出提示。
+  // 注意：清单本身复用输入框模式选择器那份 `modes` 状态（同一份 GET /api/modes 读数，
+  // 两处各存一份必然漂移）。这里只新增编辑器需要的那几个。
+  const [modeCurrent, setModeCurrent] = useState(null)  // 当前选中模式的完整详情（含 prompt 正文）
+  const [modeBusy, setModeBusy] = useState('')          // 分区的读/写在途（'load'|'save'|'delete'|''）
+  const [modeErr, setModeErr] = useState('')            // 错误条
+  const [modeSaved, setModeSaved] = useState('')        // 保存/删除成功的一行说明
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
   // 网页内置文件夹选择器
   const [dirPicker, setDirPicker] = useState(null)        // { path, dirs, files, parent, is_root, base, drives, bookmarks, loading, error }
@@ -330,15 +320,8 @@ export default function App() {
   // 选择器的显示值：锁定值可能已不在清单里（内部模式 `plan`、被删掉的自定义模式），
   // 直接当 value 会得到一个「与任何 option 都不匹配」的控件（界面静默显示第一项）。
   const modeCur = selectValueFor(modes, effectiveMode)
-  // 工具开关的目标工作区恒为当前会话那个（没有选择器，见 loadToolPolicy 上方注释）。
-  const toolState = toolPanelState(!!current?.cwd, wsMissing)
-  // MCP 区块的展示模型与「有未保存改动」判定（都是纯函数，见 toolPolicy.js）。
-  // 依赖两个草稿（勾选清单 + 开关位置）：两者都随用户操作实时变，只传其一会让界面自相矛盾
-  // ——曾出现「勾选框已置灰、说明却仍写着『静态白名单已开启』」。
-  const mcpModel = mcpSectionModel(toolPolicy, mcpChecked, mcpStatic)
-  const toolDirty = !!toolPolicy && (
-    hasChanges(toolPolicy.enabled, toolChecked) || mcpHasChanges(toolPolicy, mcpStatic, mcpChecked)
-  )
+  // 模式分区的守卫状态（恒为当前会话的工作区；无会话 / 目录丢失各有文案）。
+  const modeStatePanel = modePanelState(!!current?.cwd, wsMissing)
 
   const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
@@ -562,14 +545,13 @@ export default function App() {
     if (showSettings && settingsTab === 'storage') refreshHealth()
   }, [showSettings, settingsTab])
 
-  // 进入「工具与能力」分区就取一次（工作区级数据：工具清单 / 项目规则 / 子代理类型）。
-  // 与「项目工具开关」分区同一理由：这三项都按 cwd 取值，而 cwd 可以随会话切换而变，
-  // 少这个依赖会出现「面板还列着上一个项目的规则」——它与开关分区是同一屏上的结论与依据，
-  // 两者对不上比不显示更容易误导。
+  // 进入「工具与能力」/「模式」分区就取一次（工作区级数据）。
+  // 两者都按 cwd 取值，而 cwd 可以随会话切换而变，少这个依赖会出现
+  // 「面板还列着上一个项目的数据」——它与当前会话的结论对不上比不显示更容易误导。
   useEffect(() => {
     if (!showSettings) return
     if (settingsTab === 'catalog') refreshCatalogScope()
-    else if (settingsTab === 'tools') loadToolPolicy(current?.cwd || '')
+    else if (settingsTab === 'modes') loadModes(current?.cwd || '')
   }, [showSettings, settingsTab, current?.cwd, wsMissing])
 
   // 标题徽标：baseTitle 先把上一次的徽标剥掉再重新派生，所以别的代码写 document.title
@@ -746,127 +728,95 @@ export default function App() {
   const refreshTools = () => getTools(currentCwdRef.current || '').then((r) => {
     // 内置工具 + MCP 外部工具（`mcp__<server>__<tool>`）+ 插件工具（`ex__<plugin>__<tool>`）合并展示
     setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
-    // 带 cwd 时后端逐工具标注 enabled/gated，并给出 policy_source；没带就是 null（弹窗不出标记）
-    setToolsPolicySource(r.policy_source || null)
   }).catch(() => {
-    // 拉不到就退回「未标注」而不是留着上一次的标注：挂着一个别的工作区（或已过期）的
-    // 「可用」标记，比什么都不标更容易让人做错判断。
-    setToolsPolicySource(null)
+    // 拉不到就清空而不是留着上一次的清单：挂着一个别的工作区的清单比什么都不显示更容易误导。
+    setTools([])
   })
   const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})
   const refreshMcp = () => getMcpServers().then((r) => setMcpServers(r.servers || [])).catch(() => {})
   const refreshPlugins = () => getPlugins().then((r) => setPluginServers(r.servers || [])).catch(() => {})
 
-  // ---------------- 设置页「工具」分区：项目级白名单 ----------------
-  // 一句话语义：`<工作区根>/.coder/tools.json` 里的数组 = 该项目启用的内置工具全集。
-  //
-  // 目标工作区**恒为当前会话的工作区**，没有选择器：开关回答的是「我**现在这个**项目能不能
-  // 跑命令」，而选择器让「改哪个项目」变成一个可以忘记的状态——实测把它留在别的项目上时，
-  // 用户以为在改当前项目，实际写进了别人的 `.coder/tools.json`。「选哪个项目」这件事现在由
-  // 切会话表达（那本来就是用户的动作），后端对应的聚合端点也已删除。
+  // ---------------- 设置页「模式」分区：自定义运行模式 ----------------
+  // 每个模式对应 `<工作区根>/.coder/modes/<name>.md`，整份覆盖写入。
+  // 目标工作区**恒为当前会话的工作区**（同旧工具开关面板的理由：让「改哪个项目」
+  // 变成一个可以忘记的状态会静默写错文件）；「选哪个项目」由切会话表达。
 
-  /// 读**该 cwd** 的白名单（内置 + MCP）。**切换会话时草稿作废**：勾选集合必须跟着正在
-  /// 编辑的项目走，残留上一个项目的勾选会把改动写进别人的 `.coder/tools.json`。
-  const loadToolPolicy = async (cwd) => {
-    if (!cwd) { setToolPolicy(null); setToolChecked([]); setMcpChecked([]); setToolCwd(''); return }
-    setToolBusy(true)
-    setToolErr('')
-    setToolCwd(cwd)
+  /// 拉该 cwd 的模式清单。**切换会话时选中态作废**：编辑器的 prompt/tools 必须跟着
+  /// 正在编辑的工作区走，残留上一个工作区的正文会把改动写进别人的 `.coder/modes/`。
+  const loadModes = async (cwd) => {
+    setModeCurrent(null)
+    setModeErr('')
+    setModeSaved('')
+    if (!cwd) { setModes([]); return }
+    setModeBusy('load')
     try {
-      const r = await getToolPolicy(cwd)
-      setToolPolicy(r)
-      setToolChecked(checkedFromPolicy(r))
-      // MCP 草稿 = 已启用清单（**含**当前不可用的名字）。少带它们，保存就会把
-      // 断连 server 的勾选抹掉——那是本功能最隐蔽的数据丢失路径。
-      setMcpChecked(normalizeNames(r?.mcp_enabled))
-      // 缺字段按**默认值（不裁剪）**处理：与后端 `DEFAULT_MCP_STATIC = false` 同口径。
-      // 反过来把缺失当成「静态」会造成自相矛盾的一屏：界面显示全禁，模型实际全可用。
-      setMcpStatic(r?.mcp_static === true)
-      setToolSaved('')
+      const r = await getModes(cwd)
+      setModes(Array.isArray(r?.modes) ? r.modes : [])
     } catch (e) {
-      // 读失败就清空：宁可面板空着，也不要把上一次的成功读数当成「这个项目的现状」。
-      // 最常见的一种失败正是工作区目录已被删除（后端 400），文案里会带上原因。
-      setToolPolicy(null)
-      setToolChecked([])
-      setMcpChecked([])
-      setToolErr(errorMessage(e, '工具开关读取失败'))
+      // 读失败就清空：宁可列表空着，也不要把上一次的成功读数当成「这个工作区的现状」。
+      setModes([])
+      setModeErr(errorMessage(e, '模式清单读取失败'))
     } finally {
-      setToolBusy(false)
+      setModeBusy('')
     }
   }
 
-  /// 进入分区 / 点「刷新」：重读当前会话那个项目的白名单。
-  /// 每次进入都重读 —— `tools.json` 是用户可以手改的文件，沿用上一次的读数会把手改后的
-  /// 真实状态显示成界面里那几个勾。
-  const reloadToolPanel = async () => { await loadToolPolicy(currentCwdRef.current || '') }
-
-  const toggleToolChecked = (name, on) => {
-    setToolChecked((cur) => (on ? [...new Set([...cur, name])] : cur.filter((n) => n !== name)))
-    setToolSaved('')
-  }
-
-  /// MCP 勾选：单个 / 整个 server / 全部可用。
-  /// `available` 为「当前已连接」的工具名——全选只覆盖它们，已在清单里但当前不可用的名字
-  /// 原样保留（它们只有用户显式点 × 才会消失）。
-  const toggleMcpChecked = (name, on) => {
-    setMcpChecked((cur) => (on ? [...new Set([...cur, name])] : cur.filter((n) => n !== name)))
-    setToolSaved('')
-  }
-  const toggleMcpServer = (names, on) => {
-    setMcpChecked((cur) => toggleServerChecked(cur, names, on))
-    setToolSaved('')
-  }
-  const setAllMcpChecked = (on) => {
-    const avail = (toolPolicy?.mcp_available || []).map((t) => t.name)
-    setMcpChecked((cur) => (on ? [...new Set([...cur, ...avail])] : []))
-    setToolSaved('')
-  }
-  const toggleMcpStatic = (on) => {
-    setMcpStatic(on)
-    setToolSaved('')
-  }
-
-  /// 快捷按钮：全部启用 / 全部取消。写的是**勾选集合**，仍需保存才落盘——
-  /// 一键改配置文件的语义要让「保存」这一步可见。
-  const applyToolPreset = (names) => {
-    setToolChecked(buildPayload(names))
-    setToolSaved('')
-  }
-
-  async function saveToolPolicy() {
-    if (!toolCwd) return
-    setToolBusy(true)
-    setToolErr('')
+  /// 读取单个模式的完整详情（含 prompt 正文）。编辑器初始化用。
+  const loadMode = async (name) => {
+    const cwd = currentCwdRef.current || ''
+    if (!cwd || !name) return
+    setModeErr('')
+    setModeSaved('')
     try {
-      const r = await putToolPolicy(
-        toolCwd,
-        buildPayload(toolChecked),
-        mcpPayload(mcpChecked, mcpStatic),
-      )
-      // 用**响应**回填而不是回显本地草稿：后端会去空白/去重/排序，界面显示的必须是落盘那一份
-      setToolChecked(Array.isArray(r?.enabled) ? r.enabled : [])
-      setMcpChecked(normalizeNames(r?.mcp_enabled))
-      setMcpStatic(r?.mcp_static === true)
-      setToolPolicy((p) => (p ? {
-        ...p,
-        source: 'project',
-        has_config: true,
-        config_path: r?.config_path || p.config_path,
-        enabled: Array.isArray(r?.enabled) ? r.enabled : [],
-        mcp_static: r?.mcp_static === true,
-        mcp_enabled: normalizeNames(r?.mcp_enabled),
-        // 「已保存但当前不可用」不必在这里重算：展示模型由**草稿** + 当前可用清单推导
-        // （草稿就是刚落盘那一份），多算一处就会多一处能对不上的地方。
-      } : p))
-      setToolSaved('已写入该项目的 .coder/tools.json，正在运行的任务从下一轮工具调用起立即生效（无需重启）')
-      // 弹窗里的「可用 / 未启用」标注跟着这次改动走，顺手重拉
+      const r = await getMode(cwd, name)
+      setModeCurrent(r)
+    } catch (e) {
+      setModeCurrent(null)
+      setModeErr(errorMessage(e, '模式详情读取失败'))
+    }
+  }
+
+  /// 保存模式（新建或编辑；后端整份覆盖该 .md）。
+  /// **用响应里的 modes 回填列表**，不只回显草稿——后端可能压缩 description、
+  /// 归一 tools 顺序，界面显示的必须是落盘那一份。
+  const saveMode = async (name, payload) => {
+    const cwd = currentCwdRef.current || ''
+    if (!cwd || !name) return
+    setModeBusy('save')
+    setModeErr('')
+    setModeSaved('')
+    try {
+      const r = await putMode(cwd, name, payload)
+      if (Array.isArray(r?.modes)) setModes(r.modes)
+      // 回填当前详情（保留服务端算出来的字段：file / source / 内部字段）
+      const fresh = await getMode(cwd, name)
+      setModeCurrent(fresh)
+      setModeSaved(`已写入 ${r?.file || `.coder/modes/${name}.md`}，改动从下一个任务起生效`)
+    } catch (e) {
+      setModeErr(errorMessage(e, '保存失败'))
+    } finally {
+      setModeBusy('')
+    }
+  }
+
+  /// 删除该模式的工作区文件（内置模式默认无文件，后端返回 404）。
+  const removeMode = async (name) => {
+    const cwd = currentCwdRef.current || ''
+    if (!cwd || !name) return
+    setModeBusy('delete')
+    setModeErr('')
+    setModeSaved('')
+    try {
+      const r = await deleteMode(cwd, name)
+      if (Array.isArray(r?.modes)) setModes(r.modes)
+      setModeCurrent(null)
+      setModeSaved(`已删除 ${r?.file || `.coder/modes/${name}.md`}`)
+      // 被删的可能正是当前会话用的模式，输入框选择器的清单要跟着更新
       refreshTools()
     } catch (e) {
-      // 后端在校验阶段就拒绝（未知/外部工具名/目录已不存在），**没有写坏文件**——这句话必须说清，
-      // 否则用户会以为清单被改成了一半的样子。
-      setToolErr(`${errorMessage(e, '保存失败')}（配置文件未被改动）`)
+      setModeErr(errorMessage(e, '删除失败'))
     } finally {
-      setToolBusy(false)
+      setModeBusy('')
     }
   }
   // 模型切换（评分会话级隔离）：有当前会话 → 只改该会话的模型（POST /api/sessions/:id/model）；
@@ -1636,20 +1586,18 @@ export default function App() {
       { since: 0, onClose: (reason) => { if (reason !== 'terminal') streamClosedRef.current = reason } })
   }
 
-  /// 按**目标会话**的 cwd 重刷工具清单与「可用 / 未启用」标注来源。
+  /// 按**目标会话**的 cwd 重刷工具清单与模式清单。
   ///
   /// 必须显式传 `session.cwd`，不能读 `currentCwdRef`：`setCurrent(s)` 要等一次渲染，
-  /// 此刻 ref 里还是上一个项目，标注就会挂错工作区（用户看到的「可用」是别的项目的白名单）。
-  /// 拉不到时**撤掉标注**（`policy_source = null`）而不是保留旧标注：宁可不标注，
-  /// 也不能把上一个项目的结论留在新会话里。
+  /// 此刻 ref 里还是上一个项目，清单就会挂错工作区。拉不到时**清空**而不是保留旧值：
+  /// 宁可不显示，也不能把上一个项目的结论留在新会话里。
   function refreshToolsForSession(session, epoch) {
     getTools(session.cwd).then((r) => {
-      // 切走两次以上（代际变了）时丢弃过期响应，否则上一个会话的标注会盖掉当前会话的
+      // 切走两次以上（代际变了）时丢弃过期响应，否则上一个会话的清单会盖掉当前会话的
       if (sessionEpochRef.current !== epoch) return
       setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
-      setToolsPolicySource(r.policy_source || null)
     }).catch(() => {
-      if (sessionEpochRef.current === epoch) setToolsPolicySource(null)
+      if (sessionEpochRef.current === epoch) setTools([])
     })
     // 模式清单：按 cwd 取值（工作区可新增自定义模式）。
     // 与工具清单同一个代际判据：过期响应必须丢弃，否则上一个工作区的模式会盖掉当前会话的。
@@ -1669,7 +1617,6 @@ export default function App() {
   /// 用户据此判断「这个项目能用什么」。置空是显式的「未知」，不是「没有」（分区文案已区分）。
   /// 它们会在进入该分区时重新拉取（见 `refreshCatalogScope`），所以这里只需置空。
   function resetWorkspaceScopedView() {
-    setToolsPolicySource(null)
     setWsRules(null)
     setWsAgents(null)
     // 模式选择复位到「未选」：新会话默认全能力；若已存在会话锁定值，
@@ -2803,7 +2750,7 @@ export default function App() {
     if (key === 'model') return (settings?.llm_models || []).length
     if (key === 'mcp') return mcpServers.length
     if (key === 'plugin') return pluginServers.length
-    if (key === 'tools') return toolPolicy ? (toolPolicy.enabled || []).length : null
+    if (key === 'modes') return modes.length > 0 ? modes.length : null
     if (key === 'storage') {
       const n = warnCount(storageRows(health))
       return n > 0 ? n : null
@@ -3770,15 +3717,10 @@ export default function App() {
               {settingsTab === 'mcp' && (
                 <button className="btn small" onClick={refreshMcp} title="重新读取连接状态">刷新</button>
               )}
-              {settingsTab === 'tools' && (
-                <>
-                  <button className="btn small" disabled={toolBusy || !current?.cwd} onClick={reloadToolPanel}
-                    title="重新读取该工作区的 .coder/tools.json（若目录已恢复，点这里可立刻读到）">重新加载</button>
-                  <button className="btn primary" disabled={toolBusy || !toolPolicy} onClick={saveToolPolicy}
-                    title={toolDirty
-                      ? '把当前勾选（内置 + MCP）写入该项目的 .coder/tools.json'
-                      : '写入当前勾选（与配置文件一致时内容不变）'}>保存工具开关</button>
-                </>
+              {settingsTab === 'modes' && (
+                <button className="btn small" disabled={modeBusy === 'load' || !current?.cwd}
+                  onClick={() => loadModes(current?.cwd || '')}
+                  title="重新读取该工作区的 .coder/modes/ 目录">刷新</button>
               )}
               {settingsTab === 'storage' && (
                 <button className="btn small" onClick={refreshHealth}>刷新</button>
@@ -3869,222 +3811,32 @@ export default function App() {
             </div>
             </>}
 
-            {/* ---- 工具分区：项目级工具白名单（<工作区根>/.coder/tools.json） ----
-                目标工作区**恒为当前会话的工作区**，没有选择器（见 loadToolPolicy 上方注释）。 */}
-            {settingsTab === 'tools' && (
-              <div className="settings-form tool-policy">
-                {/* 顶部两盏操作按钮（重新加载 / 保存工具开关）已提到外层 header ——
-                    那里是每个分区放主操作的地方，本分区不再自画一个标题栏。 */}
-
-                {/* 读/写失败的原始报错。工作区失踪时**不显示**：那条 400 说的就是下一段
-                    「工作区目录不存在」这同一件事，同一句话在一屏里说两遍会让人以为有两个问题
-                    （而这里只有一个，且下面那段还多给了「接下来怎么办」）。 */}
-                {toolErr && toolState !== 'missing' && <p className="hint tool-policy-err">⚠ {toolErr}</p>}
-                {toolSaved && !toolErr && <p className="hint tool-policy-ok">✓ {toolSaved}</p>}
-
-                {/* 目标工作区：只显示「是哪个项目」，不可切换 */}
-                <div className="tool-policy-head">
-                  <span className="tool-policy-ws-label">当前工作区</span>
-                  <span className="tool-policy-name">{current ? wsDisplayName(current.cwd) : '（未打开任务）'}</span>
-                  {/* 别名可能重名或取自目录名，真实路径要始终可见——改错项目的配置文件比改错工具更糟 */}
-                  <span className="tool-policy-path" title={toolCwd || current?.cwd || ''}>{current?.cwd || '未打开任务'}</span>
-                </div>
-
-                {toolState === 'no-session' && (
-                  <p className="hint">
-                    还没有打开任务：工具开关是<strong>按工作区</strong>的，先打开（或新建）一个任务，
-                    这里就会显示那个项目的开关。
-                  </p>
-                )}
-                {toolState === 'missing' && (
-                  <p className="hint tool-policy-err">
-                    ⚠ {wsMissingNote(current.cwd)}
-                  </p>
-                )}
-
-                {toolState === 'ok' && toolBusy && !toolPolicy && <p className="hint">读取该工作区的配置中…</p>}
-                {toolState === 'ok' && !toolPolicy && !toolBusy && (
-                  <p className="hint">
-                    没有读到该工作区的配置{toolErr ? '（原因见上方错误条）' : ''}。
-                  </p>
-                )}
-
-                {toolPolicy && (<>
-                  <p className="hint tool-policy-source">{sourceNote(toolPolicy)}</p>
-
-                  <div className="tool-policy-quick">
-                    <button className="btn small" disabled={toolBusy}
-                      onClick={() => applyToolPreset((toolPolicy.catalog || []).map((c) => c.name))}>全部启用</button>
-                    <button className="btn small" disabled={toolBusy}
-                      onClick={() => applyToolPreset([])}>全部取消</button>
-                    <span className="spacer" />
-                    <span className="tool-policy-count">
-                      已启用 {toolChecked.length} / {(toolPolicy.catalog || []).length}
-                      {toolDirty ? '（有未保存的改动）' : ''}
-                    </span>
-                  </div>
-
-                  {groupCatalog(toolPolicy.catalog || []).map((g) => (
-                    <div key={g.group} className="tool-policy-block">
-                      <div className="mf-title">{g.group}</div>
-                      <div className="tool-policy-list">
-                        {g.items.map((t) => {
-                          const on = toolChecked.includes(t.name)
-                          return (
-                            // 整行是 label：只有 12px 的方框可点时，长清单里每次点击都要瞄准。
-                            // title 放完整描述（界面只铺第一句，细节留给悬停）。
-                            <label key={t.name} className={`tool-policy-row ${on ? '' : 'off'}`}
-                              title={t.description || t.name}>
-                              <input type="checkbox" checked={on} disabled={toolBusy}
-                                onChange={(e) => toggleToolChecked(t.name, e.target.checked)} />
-                              <code>{t.name}</code>
-                              <span className="tool-policy-desc">{briefDescription(t.description)}</span>
-                              <span className={`tool-policy-flag ${on ? 'ok' : 'bad'}`}>{on ? '启用' : '未启用'}</span>
-                            </label>
-                          )
-                        })}
-                      </div>
-                    </div>
-                  ))}
-
-                  {/* 取消勾选的影响必须在勾的那一瞬间说清：改动从正在跑的任务的下一轮起生效，
-                      否则用户只能靠模型报「工具未启用」才知道自己关掉了什么。 */}
-                  {removalWarnings(toolPolicy.enabled, toolChecked).map((w) => (
-                    <p key={w} className="hint tool-policy-warn">{w}</p>
-                  ))}
-
-                  <p className="hint tool-policy-note">
-                    这是<strong>可选收窄</strong>：没有这个文件（或文件里没写 tools 字段）时本工作区<strong>不限制</strong>，
-                    全部内置工具都会下发；一旦保存，写出的就是一份<strong>显式清单</strong>——只有清单里的内置工具会下发，
-                    其余<strong>既不下发也不能执行</strong>（模型凭空造出名字也会被宿主拒绝），
-                    且将来新增的工具不会自动包含在内。
-                    {(toolPolicy.protocol_always_on || []).join(' / ')} 是协议工具，恒开、不可配置。
-                    {toolPolicy.external_note}
-                  </p>
-
-                  {/* 配置文件的问题：**必须显眼**。一个字段写错可能让整份清单或其中一条轴
-                      回落默认，而用户只会看到「我改了却没生效」——实测过（MCP 段写成数组
-                      `"mcp": []`，旧后端因此把写对的 tools 也一起丢掉）。这里原样列出后端
-                      读到的问题，并说清「能读的部分照常生效」，免得用户以为全都白改了。 */}
-                  {configProblemTitle(toolPolicy.problems) && (
-                    <div className="tool-policy-problems">
-                      <p className="hint tool-policy-warn">{configProblemTitle(toolPolicy.problems)}</p>
-                      <ul className="hint">
-                        {configProblemLines(toolPolicy.problems).map((line) => (
-                          <li key={line}>{line}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  {/* ---- MCP 轴：独立于上面的内置清单 ----
-                      为什么要单独一轴：MCP 工具由外部 server 实现，一个 server 能暴露上百个
-                      工具（实测 browser 有 103 个），其中不少会改本机或远端状态。
-                      默认**不裁剪**（已连接的 MCP 工具全部可用）；要收窄就勾上静态白名单。 */}
-                  <div className="mcp-policy">
-                    <label className="chk mcp-policy-toggle">
-                      <input type="checkbox" checked={mcpStatic} disabled={toolBusy}
-                        onChange={(e) => toggleMcpStatic(e.target.checked)} />
-                      <span>
-                        <b>静态 MCP 白名单</b>
-                        <small>
-                          勾选：只有下面勾上的 MCP 工具可用；
-                          取消勾选（默认）：已连接 server 的 MCP 工具<strong>全部可用</strong>。
-                        </small>
-                      </span>
-                    </label>
-
-                    <p className="hint mcp-policy-summary">{mcpModel.summary}</p>
-
-                    {mcpModel.availableCount === 0 && (
-                      <p className="hint">
-                        当前没有已连接的 MCP server，因此列不出可勾选的工具
-                        （连接状态见「MCP 服务器」分区；断开时它的工具不在列表里）。
-                      </p>
-                    )}
-
-                    {mcpModel.availableCount > 0 && (
-                      <div className="mcp-policy-tools">
-                        <div className="mcp-policy-bar">
-                          <span className="mcp-policy-count">
-                            已启用 {mcpModel.checkedCount} / 当前可用 {mcpModel.availableCount}
-                          </span>
-                          <span className="spacer" />
-                          <button className="btn small" disabled={toolBusy || !mcpStatic}
-                            onClick={() => setAllMcpChecked(true)}>全选可用</button>
-                          <button className="btn small" disabled={toolBusy || !mcpStatic}
-                            onClick={() => setAllMcpChecked(false)}>清空</button>
-                        </div>
-                        {mcpModel.groups.map((g) => {
-                          const names = g.items.map((t) => t.name)
-                          const onCount = g.items.filter((t) => t.enabled).length
-                          return (
-                            <div key={g.server} className="mcp-policy-group">
-                              <div className="mcp-policy-group-head">
-                                <code>{g.server}</code>
-                                <span className="mcp-policy-count">{onCount} / {g.items.length}</span>
-                                <span className="spacer" />
-                                <button className="btn small" disabled={toolBusy || !mcpStatic}
-                                  onClick={() => toggleMcpServer(names, true)}>全选</button>
-                                <button className="btn small" disabled={toolBusy || !mcpStatic}
-                                  onClick={() => toggleMcpServer(names, false)}>清空</button>
-                              </div>
-                              <div className="tool-policy-list">
-                                {g.items.map((t) => (
-                                  <label key={t.name}
-                                    className={`tool-policy-row ${t.enabled ? '' : 'off'}`}
-                                    title={`${t.name}${t.description ? `\n${t.description}` : ''}`}>
-                                    <input type="checkbox" checked={t.enabled} disabled={toolBusy || !mcpStatic}
-                                      onChange={(e) => toggleMcpChecked(t.name, e.target.checked)} />
-                                    <code>{t.tool}</code>
-                                    <span className="tool-policy-desc">{briefDescription(t.description)}</span>
-                                    <span className={`tool-policy-flag ${t.enabled ? 'ok' : 'bad'}`}>
-                                      {t.enabled ? '启用' : '未启用'}
-                                    </span>
-                                  </label>
-                                ))}
-                              </div>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    )}
-
-                    {/* 已配置但当前不可用：必须显示、且**只能显式移除**。
-                        保存是整份覆盖——若不把它们并回草稿，用户在这个状态下按一次保存
-                        就会把断连 server 的勾选全部抹掉。 */}
-                    {mcpModel.unavailable.length > 0 && (
-                      <>
-                        <p className="hint mcp-policy-warn">{mcpUnavailableNote(mcpModel.unavailable)}</p>
-                        <div className="mcp-policy-missing">
-                          {mcpModel.unavailable.map((u) => (
-                            <span key={u.name} className="mcp-policy-missing-item" title={u.name}>
-                              <code>{u.server ? `${u.server} / ${u.tool}` : u.name}</code>
-                              <button className="btn small danger" disabled={toolBusy}
-                                title="从白名单移除这个名字"
-                                onClick={() => toggleMcpChecked(u.name, false)}>×</button>
-                            </span>
-                          ))}
-                        </div>
-                      </>
-                    )}
-                  </div>
-
-                  <p className="hint tool-policy-note">
-                    改动写入 <code>{toolPolicy.config_path}</code>，<strong>立即生效</strong>：
-                    正在运行的任务从下一轮工具调用起就按新开关下发与拒绝，无需重启。
-                    它是行为护栏而不是权限限制：放行 <code>write_file</code> 之后模型仍能在该项目之外读写文件，
-                    真要限制范围得靠访问口令与部署边界。
-                  </p>
-                </>)}
-              </div>
+            {/* ---- 模式分区：自定义运行模式（<工作区根>/.coder/modes/<name>.md） ----
+                目标工作区**恒为当前会话的工作区**，没有选择器（见 loadModes 上方注释）。 */}
+            {settingsTab === 'modes' && (
+              <ModesSection
+                modes={modes}
+                currentMode={modeCurrent}
+                builtinTools={tools.filter((t) => !t.mcp && !t.plugin)}
+                hasSession={!!current}
+                cwdMissing={wsMissing}
+                onLoadMode={loadMode}
+                onSave={saveMode}
+                onDelete={removeMode}
+                saving={modeBusy === 'save'}
+                deleting={modeBusy === 'delete'}
+                error={modeErr}
+                success={modeSaved}
+              />
             )}
 
             {/* ---- 「工具与能力」分区：内置 / MCP / 插件工具、技能、子代理类型、项目规则的只读清单 ----
                 这块内容原先是一个独立弹窗（挂在侧栏底部、与「设置」并列）。搬进来的理由：
-                它展示的每一项都由本页管理（工具清单受左侧「项目工具开关」管辖、技能目录在
-                「常规」、子代理类型与项目规则来自工作区文件），放在同一页里「改完开关往下核对
-                清单」不必在两个界面之间来回；而一个只读清单本来也不该占一个一级入口。 */}
+                它展示的每一项都由本页管理（技能目录在「常规」、子代理类型与项目规则来自
+                工作区文件），放在同一页里「改完配置往下核对清单」不必在两个界面之间来回；
+                而一个只读清单本来也不该占一个一级入口。
+                本分区现在只回答「存在什么工具」——「模型此刻能用什么」由「模式」分区的
+                工具白名单决定（旧的 .coder/tools.json 项目开关机制已整份删除）。 */}
             {settingsTab === 'catalog' && (
               <CatalogSection
                 tools={tools}
@@ -4092,7 +3844,6 @@ export default function App() {
                 wsAgents={wsAgents}
                 wsRules={wsRules}
                 current={current}
-                policySource={toolsPolicySource}
               />
             )}
 

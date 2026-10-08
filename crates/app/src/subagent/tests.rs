@@ -29,6 +29,87 @@ fn 类型参数说明覆盖四个内置类型() {
     assert!(param.contains("留空默认 general"), "要说清缺省值");
 }
 
+/// **子代理真的拿到能动手的模式了吗**：编排者派出的子任务，runner 收到的第 4 参必须是
+/// 「默认全能力」而不是编排者那套只读侦察 roster。
+///
+/// 这是本缺陷的**唯一端到端证据**。只测 `modes::builtin` 里那个字段不够：注入链是
+/// `inherited_mode` → `child_mode_literal` → runner 第 4 参 → 子 run 的 `runs.mode`，
+/// 任何一环断了都表现为「子代理什么也改不了」，而那是个**不报错**的失败。
+/// 反向对照：同一批派发里，只读父任务的子代理必须仍然只读（不能因这次改动而放宽）。
+#[tokio::test]
+async fn 编排者派出的子代理拿到能动手的模式() {
+    let _guard = runner_test_guard().await;
+    let (state, dir) = test_state("orchestrator-child-mode");
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    set_runner_override(Arc::new(move |_state, _sid, _task, mode, _model| {
+        let seen = seen2.clone();
+        Box::pin(async move {
+            seen.lock().unwrap().push(mode);
+            Some("子代理做完了".to_string())
+        })
+    }));
+
+    let cwd = dir.to_string_lossy().to_string();
+    let tasks = || {
+        parse_args(&serde_json::json!({
+            "tasks": [{"name": "n", "description": "d", "task": "干活"}]
+        }))
+        .unwrap()
+    };
+
+    // ① 编排者父任务：子代理必须拿到默认全能力（`None`）
+    let parent = state.db.create_session(&cwd).unwrap();
+    let run = state
+        .runs
+        .create_with_mode(&parent.id, "拆解任务", Some("orchestrator"), None)
+        .unwrap();
+    let _ = execute(
+        state.clone(),
+        &parent.id,
+        &cwd,
+        tasks(),
+        Some(run.id.clone()),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[None],
+        "编排者的子代理必须跑默认全能力（否则写不了文件也跑不了命令）"
+    );
+
+    // ② 只读父任务（工作区目录不存在时宿主的强制回退）：子代理必须仍然只读
+    let parent2 = state.db.create_session(&cwd).unwrap();
+    let run2 = state
+        .runs
+        .create_with_mode(&parent2.id, "只看不改", Some("plan"), None)
+        .unwrap();
+    let _ = execute(
+        state.clone(),
+        &parent2.id,
+        &cwd,
+        tasks(),
+        Some(run2.id.clone()),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let got = seen.lock().unwrap().clone();
+    assert_eq!(got.len(), 2);
+    assert_eq!(
+        got[1].as_deref(),
+        Some("plan"),
+        "只读父任务的子代理必须继承只读（一次派发不得绕过门禁）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **专属指令真的注入了吗**：四个内置类型各派一次，断言子代理收到的正文里出现本类型特有的判据。
 ///
 /// 这是端到端的唯一证据：`builtins()` 里有指令 ≠ 子代理真收到它

@@ -136,8 +136,8 @@ pub fn resolve_model(db: &Db, purpose: Purpose<'_>) -> Resolution;
   `Resolution{model, source, problems}`，`ModelSource` 枚举（`settings/mod.rs`）：`SessionOverride` /
   `SubagentType` / `SubagentDefault` / `ParentSession`（子代理跟随父会话）/ `Default` / `FirstAvailable`。
 - **失效名字不静默**：名字已不存在时回落下一层并返回 `problems`（界面红字提示）。
-  不拒绝保存——模型可能临时改名，拒绝会让用户改个名字就存不进去（与 `tool_policy` 的
-  「宽容解析 + problems 上报」同口径）。
+  不拒绝保存——模型可能临时改名，拒绝会让用户改个名字就存不进去（与旧 `tool_policy` 的
+  「宽容解析 + problems 上报」同口径；该模块已于 2026-10-08 删除，此处仅作口径参照）。
 
 ### 3.2 存储契约
 
@@ -246,7 +246,7 @@ payload 组装）+ `frontend/src/settingsCardsModel.jsx`（组件；实际落地
 并随后被「设置改全屏页」那轮重排覆盖）。后端 `model_purposes`
 只做数据源，展示逻辑留在前端纯函数里便于单测。
 
-**不引入「可以忘记的状态」**（工具开关那条历史教训）：所有用途绑定的目标工作区无关，
+**不引入「可以忘记的状态」**（项目级工具开关那条历史教训，该机制已于 2026-10-08 删除）：所有用途绑定的目标工作区无关，
 是全局设置，因此不需要工作区选择器；下拉值全部来自当前 `llm_models`，没有「上一次的草稿」
 跨会话残留问题。
 

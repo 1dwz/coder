@@ -739,14 +739,41 @@ fn agent_instruction_prefix(cwd: &str, sub: &SubTask) -> String {
         .unwrap_or_default()
 }
 
-/// 子代理**继承父任务的运行模式**（只读模式不得经一次派发绕过：父任务不能写文件，
-/// 却能让子任务替它写）。父 run 读不到（并发删除等）时按默认模式，与
-/// [`crate::run_mode::RunMode::parse_stored`] 对未知取值的宽松口径一致。
+/// 子代理模式的解析结果（供日志如实区分「继承」与「父模式改派」）。
+struct ChildMode {
+    /// 子代理该用的模式字面值（`None` = 默认全能力）。
+    mode: Option<String>,
+    /// `true` = 父模式用 `subagent_mode` 声明了子代理该跑哪个模式（不是继承）。
+    delegated: bool,
+}
+
+/// 纯函数：由父任务的模式字面值算出子代理该用的模式。
 ///
-/// 必须用 `parse_stored(父会话 cwd, ..)` 而非 `parse`：后者只看内置模式，会把父任务的
-/// **工作区自定义模式**（`.coder/modes/*.md`）静默降级成默认——一次派发即绕过了该模式
-/// 的工具 roster（与「只读不得经派发绕过」是同一类漏洞）。
-fn inherited_mode(db: &crate::db::Db, parent_run_id: Option<&str>) -> Option<String> {
+/// 默认**继承父任务的运行模式**（只读模式不得经一次派发绕过：父任务不能写文件，
+/// 却能让子任务替它写）；父模式显式声明了 `subagent_mode` 时改用那个模式
+/// （见 [`crate::modes::Mode::subagent_mode`] 与 [`crate::run_mode::RunMode::delegation_at`]）。
+/// 必须用 `parse_stored(cwd, ..)` 而非 `parse`：后者只看内置模式，会把父任务的
+/// **工作区自定义模式**（`.coder/modes/*.md`）静默降级成默认——一次派发即绕过了该模式的
+/// 工具 roster（与「只读不得经派发绕过」是同一类漏洞）。
+fn child_mode_literal(cwd: &str, parent_mode: Option<&str>) -> ChildMode {
+    let parent = crate::run_mode::RunMode::parse_stored(cwd, parent_mode);
+    match parent.delegation_at(cwd) {
+        crate::run_mode::Delegation::Use(target) => ChildMode {
+            mode: target,
+            delegated: true,
+        },
+        // 继承：把父模式归一成落库字面值（未知值 ⇒ 默认 ⇒ `None`）。
+        crate::run_mode::Delegation::Inherit => ChildMode {
+            mode: parent.as_db().map(str::to_string),
+            delegated: false,
+        },
+    }
+}
+
+/// 取父任务的模式（读库）。父 run 读不到（并发删除等）时返回 `None`，
+/// 调用方按默认模式处理——与 [`crate::run_mode::RunMode::parse_stored`] 对未知取值的
+/// 宽松口径一致。
+fn inherited_mode(db: &crate::db::Db, parent_run_id: Option<&str>) -> Option<ChildMode> {
     let parent = parent_run_id.and_then(|pid| db.get_run(pid).ok().flatten())?;
     let cwd = db
         .get_session(&parent.session_id)
@@ -754,11 +781,7 @@ fn inherited_mode(db: &crate::db::Db, parent_run_id: Option<&str>) -> Option<Str
         .flatten()
         .map(|s| s.cwd)
         .unwrap_or_default();
-    parent.mode.and_then(|m| {
-        crate::run_mode::RunMode::parse_stored(&cwd, Some(m.as_str()))
-            .as_db()
-            .map(str::to_string)
-    })
+    Some(child_mode_literal(&cwd, parent.mode.as_deref()))
 }
 
 /// 单个子任务的执行闭环：建子会话 → 调 runner → 成功 done / 失败重试（退避 3s/9s）→ 终态落库。
@@ -877,15 +900,24 @@ async fn run_single(
     )
     .await;
 
-    // 子代理**继承父任务的运行模式**。这是只读模式能否成立的关键：父任务被限制成
-    // 「不能写文件、不能执行命令」时，若子任务拿默认模式，一次 `spawn_subagent` 就绕过了门禁。
-    // 读不到父 run（并发删除等）按默认模式 —— 与 `RunMode::parse` 对未知取值的宽松口径一致。
-    let sub_mode: Option<String> = inherited_mode(&state.db, run.parent_run_id.as_deref());
-    if sub_mode.is_some() {
-        tracing::info!(
-            "子代理任务 {} 继承父任务运行模式 {sub_mode:?}（只读模式不得经派发绕过）",
-            run.id
-        );
+    // 子代理的模式：默认**继承父任务**（只读模式不得经派发绕过）；父模式用 `subagent_mode`
+    // 声明了子代理该跑哪个模式时改用那个模式（编排者的 roster 里没有任何写类/执行类工具，
+    // 子代理若也继承它，「派发」这条唯一路径同样只能读 —— 什么也落地不了）。
+    // 读不到父 run（并发删除等）按默认模式 —— 与 `RunMode::parse_stored` 的宽松口径一致。
+    let child_mode = inherited_mode(&state.db, run.parent_run_id.as_deref());
+    let sub_mode: Option<String> = child_mode.as_ref().and_then(|c| c.mode.clone());
+    match &child_mode {
+        Some(c) if c.delegated => tracing::info!(
+            "子代理任务 {} 改用父模式声明的 subagent_mode {:?}（编排者自己不亲自动手，能力交给子代理）",
+            run.id,
+            c.mode
+        ),
+        Some(c) if c.mode.is_some() => tracing::info!(
+            "子代理任务 {} 继承父任务运行模式 {:?}（只读模式不得经派发绕过）",
+            run.id,
+            c.mode
+        ),
+        _ => {}
     }
     let agent_prefix = agent_instruction_prefix(cwd, &sub);
     // 子代理的模型覆盖：类型专属 → 子代理默认 → 父会话级指定（均未配置时为 None，

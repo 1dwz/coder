@@ -2,6 +2,54 @@ use std::sync::{Arc, Mutex};
 
 use crate::llm::ToolSchema;
 
+/// 「恒开、不可配置」的协议工具：它们不表达对外部世界的能力，只表达本轮的协议动作。
+///
+/// - `finish_task`：模型显式声明本轮可以收尾。关掉它任务不会更安全，只会让每次运行都
+///   多一轮追问后仍以正文结束（见 `agent::run_exec` 的 `finish_nudge_retried` 分支）。
+/// - `update_plan`：结构化任务计划，只写库不写盘。
+///
+/// 判据用**工具定义本身**而不是字面量，改名不会让这里失配。
+///
+/// 历史：本函数原先住在 `tool_policy`（项目级工具开关）。该子系统已整份删除，
+/// 但它表达的是「内置工具集合」这一事实，与开关无关，故迁到本模块——
+/// 它现在被两处共用：模式的 `tools` 白名单校验（`routes::modes_admin`）与前端目录分组。
+pub fn protocol_names() -> Vec<String> {
+    vec![
+        crate::plan::tool_def_def().name,
+        crate::finish::tool_def_def().name,
+    ]
+}
+
+/// 可被模式 `tools` 白名单列出的内置工具名（fs/shell 工具集 + 条件性内置）。
+///
+/// 同样从工具定义取，不写死清单：新增一个内置工具会自动进入名单，设置页与校验都会
+/// 认得它——避免「新工具因为没登记而写不进白名单」这种只有真正使用时才暴露的缺口。
+///
+/// 历史：原名 `tool_policy::gated_names`（当时含义是「受项目开关管辖」）。
+/// 项目级工具开关已删除，名单本身仍需要（写模式定义时要校验名字），故迁至此。
+pub fn catalog_names() -> Vec<String> {
+    let mut names = crate::tools::BuiltinTools::builtin_tool_names();
+    names.push(crate::skills::tool_def_def().name);
+    names.push(crate::subagent::tool_def_def().name);
+    names.push(crate::agent::mcp_reconnect_tool_def_def().name);
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// 工具所属类别（设置页分组展示用）。
+pub fn group_of(name: &str) -> &'static str {
+    match name {
+        "read_file" | "write_file" | "edit_file" | "list_dir" | "search_code" => "文件",
+        "run_command" | "run_background" | "wait_task" | "get_task_output" | "kill_task" => "命令",
+        // 与人交互的工具单独成组：它不改变本机任何状态，能力属性与「文件 / 命令」都不同，
+        // 混进「扩展能力」会让用户以为它和 MCP / 技能是一类东西（要不要让它提问，
+        // 是一个关于「我是否愿意被打断」的偏好决定）。
+        "ask_user_question" => "交互",
+        _ => "扩展能力",
+    }
+}
+
 /// 跨 run 复用最终 tools schema。
 ///
 /// MCP/插件工具只在工具定义、技能集合或主代理能力发生变化时重建；
@@ -75,12 +123,13 @@ impl ToolSchemaCache {
     }
 }
 
-/// 统一下发侧闸门：按**任务**（[`crate::run_mode::RunMode`]）与**项目**
-/// （[`crate::tool_policy::ToolPolicy`]）裁剪 `defs`。
+/// 统一下发侧闸门：按**任务的运行模式**（[`crate::run_mode::RunMode`]）裁剪 `defs`。
 ///
 /// 判据与执行期 [`crate::tools::pipeline::Pipeline`] 是**同一实现**：这里不再各写一份
-/// mode/policy 判定（旧版是 `apply_run_mode` + `apply_tool_policy` 两个函数，执行期再写
-/// 第三份）——只改一处不会漏另一处。
+/// mode 判定（旧版是 `apply_run_mode` + `apply_tool_policy` 两个函数，执行期再写第三份）。
+///
+/// 项目级工具开关（`.coder/tools.json`）已于 2026-10-08 整份删除，因此本函数**只剩一条轴**：
+/// 模式的 roster 与只读性。工具限制的唯一来源就是运行模式（见 `GET /api/modes`）。
 ///
 /// 必须在**追加条件项之后、进缓存之前**调用：此时 `defs` 才是完整集合（内置 + MCP +
 /// 插件 + 条件性内置），一处过滤就覆盖全部来源；放进 `get_or_build` 内部会让缓存键
@@ -88,19 +137,14 @@ impl ToolSchemaCache {
 ///
 /// 对模型而言被剔除的工具**完全不可见**：下发一个只会报错的工具，等于诱使模型反复试错、
 /// 白烧轮次与上下文。执行期由同一个 `Pipeline` 再拒一次，兜住模型幻觉出的同名调用。
-pub fn apply_pipeline(
-    defs: &mut Vec<common::ToolDef>,
-    cwd: &str,
-    mode: &crate::run_mode::RunMode,
-    policy: &crate::tool_policy::ToolPolicy,
-) {
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, policy);
+pub fn apply_pipeline(defs: &mut Vec<common::ToolDef>, cwd: &str, mode: &crate::run_mode::RunMode) {
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode);
     let before = defs.len();
     defs.retain(|d| pipeline.check(&d.name, &d.name).allowed());
     if defs.len() != before {
         tracing::debug!(
             removed = before - defs.len(),
-            restrictive = mode.readonly_at(cwd) || policy.is_restrictive(),
+            restrictive = mode.readonly_at(cwd),
             "下发闸门：已从下发集合中剔除不允许的工具"
         );
     }
@@ -305,21 +349,11 @@ mod tests {
         // 默认模式：集合必须逐字不变（不得因为新增门禁而少发任何一个工具）
         let mut base = defs();
         let expect = names(&base);
-        apply_pipeline(
-            &mut base,
-            "",
-            &RunMode::Default,
-            &crate::tool_policy::ToolPolicy::default_open(),
-        );
+        apply_pipeline(&mut base, "", &RunMode::Default);
         assert_eq!(names(&base), expect, "默认模式不得改动工具集合");
 
         let mut d = defs();
-        apply_pipeline(
-            &mut d,
-            "",
-            &RunMode::Plan,
-            &crate::tool_policy::ToolPolicy::default_open(),
-        );
+        apply_pipeline(&mut d, "", &RunMode::Plan);
         let kept = names(&d);
         for banned in [
             "write_file",
@@ -344,60 +378,50 @@ mod tests {
         }
     }
 
-    /// 项目工具开关（下发侧）：收窄后只留清单内的内置工具，
-    /// 协议工具与插件工具不受影响；**MCP 工具在静态空清单下同样被剔掉**。
+    /// 模式 roster（下发侧）：白名单外的一切被剔除（内置与外部一视同仁），
+    /// 名单内的保留。这是「工具限制只在模式下」这条新契约的唯一执行点。
     ///
-    /// 与只读模式分开测的理由同上：本函数负责「按项目收窄能力」，只读模式负责「按任务收窄」。
-    /// 两道闸门在 `build_tool_defs` 里串联，任一处写错都会让另一处看起来「没生效」。
+    /// 与只读模式分开测的理由：本函数负责「按模式 roster 收窄」，只读模式负责
+    /// 「在 roster 内再抽掉写类」。两种收窄在 `Pipeline` 里串联，任一处写错都会让另一处
+    /// 看起来「没生效」。
     #[test]
-    fn 收窄后只放行清单内的内置工具() {
-        let defs = || {
-            vec![
-                def("read_file"),
-                def("write_file"),
-                def("list_dir"),
-                def("edit_file"),
-                def("search_code"),
-                def("run_command"),
-                def("run_background"),
-                def("wait_task"),
-                def("get_task_output"),
-                def("kill_task"),
-                def("use_skill"),
-                def("spawn_subagent"),
-                def("mcp_reconnect"),
-                def("update_plan"),
-                def("finish_task"),
-                def("mcp__github__search_code"),
-                def("ex__plugin__do_it"),
-            ]
-        };
-        let names = |d: &Vec<common::ToolDef>| -> Vec<String> {
-            d.iter().map(|x| x.name.clone()).collect()
-        };
-        let mut d = defs();
-        apply_pipeline(
-            &mut d,
-            "",
-            &crate::run_mode::RunMode::Default,
-            &crate::tool_policy::ToolPolicy::restricted_to(&[
-                "read_file",
-                "write_file",
-                "list_dir",
-            ]),
-        );
-        let kept = names(&d);
+    fn 模式白名单收窄后只留名单内工具() {
+        use std::sync::Arc;
+        let dir = crate::test_support::fresh_temp_dir("catalog-ws-roster");
+        let cwd = dir.to_str().unwrap();
+        let p = dir.join(crate::modes::MODES_DIR).join("narrow.md");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &p,
+            "---\ndescription: 窄\ntools: [read_file, write_file, list_dir]\n---\n",
+        )
+        .unwrap();
+        let mode = crate::run_mode::RunMode::Mode(Arc::from("narrow"));
+        let mut d = vec![
+            def("read_file"),
+            def("write_file"),
+            def("list_dir"),
+            def("edit_file"),
+            def("search_code"),
+            def("run_command"),
+            def("run_background"),
+            def("wait_task"),
+            def("get_task_output"),
+            def("kill_task"),
+            def("use_skill"),
+            def("spawn_subagent"),
+            def("mcp_reconnect"),
+            def("update_plan"),
+            def("finish_task"),
+            def("mcp__github__search_code"),
+            def("ex__plugin__do_it"),
+        ];
+        apply_pipeline(&mut d, cwd, &mode);
+        let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         let has = |n: &str| kept.iter().any(|x| x == n);
-        // 清单里的三个内置工具 + 恒开的协议工具 + 不受约束的插件工具
-        for must in [
-            "read_file",
-            "write_file",
-            "list_dir",
-            "update_plan",
-            "finish_task",
-            "ex__plugin__do_it",
-        ] {
-            assert!(has(must), "收窄后必须保留 {must}: {kept:?}");
+        // roster 是**绝对白名单**：名单内保留，其余（含协议工具与外部工具）全剔
+        for must in ["read_file", "write_file", "list_dir"] {
+            assert!(has(must), "白名单内必须保留 {must}: {kept:?}");
         }
         for banned in [
             "edit_file",
@@ -410,84 +434,20 @@ mod tests {
             "use_skill",
             "spawn_subagent",
             "mcp_reconnect",
-            // MCP 收窄为静态 + 空清单：一条都不留
+            "update_plan",
+            "finish_task",
             "mcp__github__search_code",
-        ] {
-            assert!(!has(banned), "收窄后应剔除 {banned}: {kept:?}");
-        }
-        assert_eq!(kept.len(), 6, "留下的应当恰好是上面 6 个: {kept:?}");
-    }
-
-    /// 下发侧按 MCP 白名单过滤（静态模式的两种取值）。
-    ///
-    /// 这条把「MCP 轴的过滤是否真的接上了」收窄到本函数：漏接的症状是模型视野里**仍然有**
-    /// 未启用的 MCP 工具（它会去试、会被拒、白烧轮次），而不是任何报错。
-    #[test]
-    fn 白名单按mcp静态开关过滤mcp工具() {
-        let defs = || {
-            vec![
-                def("read_file"),
-                def("mcp__github__search_code"),
-                def("mcp__browser__navigate"),
-                def("ex__plugin__do_it"),
-            ]
-        };
-        let names = |d: &Vec<common::ToolDef>| -> Vec<String> {
-            d.iter().map(|x| x.name.clone()).collect()
-        };
-
-        // 静态 + 只勾一个 → 只留那一个（插件不受影响）
-        let dir = std::env::temp_dir().join(format!("coder-catalog-mcp-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::tool_policy::save(
-            dir.to_str().unwrap(),
-            &crate::tool_policy::gated_names(),
-            &crate::tool_policy::McpSelection::new(true, vec!["mcp__github__search_code".into()]),
-        )
-        .unwrap();
-        let policy = crate::tool_policy::resolve(dir.to_str().unwrap());
-        let mut d = defs();
-        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, &policy);
-        let kept = names(&d);
-        assert!(
-            kept.contains(&"mcp__github__search_code".to_string()),
-            "{kept:?}"
-        );
-        assert!(
-            !kept.contains(&"mcp__browser__navigate".to_string()),
-            "{kept:?}"
-        );
-        assert!(kept.contains(&"ex__plugin__do_it".to_string()), "{kept:?}");
-        assert!(kept.contains(&"read_file".to_string()), "{kept:?}");
-
-        // 静态关闭 → MCP 全留
-        crate::tool_policy::save(
-            dir.to_str().unwrap(),
-            &crate::tool_policy::gated_names(),
-            &crate::tool_policy::McpSelection::new(false, Vec::new()),
-        )
-        .unwrap();
-        let policy = crate::tool_policy::resolve(dir.to_str().unwrap());
-        let mut d = defs();
-        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, &policy);
-        let kept = names(&d);
-        for must in [
-            "mcp__github__search_code",
-            "mcp__browser__navigate",
             "ex__plugin__do_it",
         ] {
-            assert!(
-                kept.contains(&must.to_string()),
-                "静态关闭后必须保留 {must}: {kept:?}"
-            );
+            assert!(!has(banned), "白名单外应剔除 {banned}: {kept:?}");
         }
+        assert_eq!(kept.len(), 3, "留下的应当恰好是名单里那 3 个: {kept:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 未裁剪时**集合逐字不变**：不得因为新增门禁就少发工具（全量启用的项目不该感到存在过开关）。
+    /// 默认模式**集合逐字不变**：不得因为存在门禁就少发工具。
     #[test]
-    fn 白名单未裁剪时集合不变() {
+    fn 默认模式下集合不变() {
         let mut d = vec![
             def("read_file"),
             def("run_command"),
@@ -496,42 +456,68 @@ mod tests {
             def("mcp__github__search_code"),
         ];
         let expect: Vec<String> = d.iter().map(|x| x.name.clone()).collect();
-        apply_pipeline(
-            &mut d,
-            "",
-            &crate::run_mode::RunMode::Default,
-            &crate::tool_policy::ToolPolicy::default_open(),
-        );
+        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default);
         assert_eq!(d.into_iter().map(|x| x.name).collect::<Vec<_>>(), expect);
     }
 
-    /// 真实工具定义也要被开关面覆盖到：`gated_names()` 若漏登记某个内置工具，
-    /// 那个工具会在所有项目里被静默剔掉，而设置页上根本看不见它。
+    /// 工具目录名单必须覆盖每个内置工具：`catalog_names()` 若漏登记某个内置工具，
+    /// 它就无法被写进任何模式的 `tools` 白名单（用户想启用也存不下），
+    /// 而设置页上根本看不见它。
     #[test]
-    fn 开关面覆盖每个内置工具且默认不删任何一个() {
+    fn 工具目录覆盖每个内置工具() {
         for name in crate::tools::BuiltinTools::builtin_tool_names() {
             assert!(
-                crate::tool_policy::gated_names().contains(&name),
-                "内置工具 {name} 未登记进开关面，会被清单永久剔除"
+                crate::tool_catalog::catalog_names().contains(&name),
+                "内置工具 {name} 未登记进工具目录，将无法写进任何模式白名单"
             );
         }
-        // 未裁剪（默认）下必须**一个都不删**：登记漏项或名字打错时集合会变小，这里就红。
+        // 默认模式下一个都不删：登记漏项或名字打错时集合会变小，这里就红。
         let mut d: Vec<common::ToolDef> = crate::tools::BuiltinTools::builtin_tool_names()
             .into_iter()
             .map(|name| def(&name))
             .collect();
-        apply_pipeline(
-            &mut d,
-            "",
-            &crate::run_mode::RunMode::Default,
-            &crate::tool_policy::ToolPolicy::default_open(),
-        );
+        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default);
         let mut kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         kept.sort();
         let mut want = crate::tools::BuiltinTools::builtin_tool_names();
         want.sort();
         want.dedup();
-        assert_eq!(kept, want, "未裁剪时全部内置工具都应保留");
+        assert_eq!(kept, want, "默认模式不裁剪时全部内置工具都应保留");
+    }
+
+    /// 分组必须覆盖全部工具名（新增工具漏归类会落到兜底分组，而不是从界面消失）。
+    #[test]
+    fn 分组覆盖全部工具名() {
+        for name in crate::tool_catalog::catalog_names() {
+            assert!(
+                !crate::tool_catalog::group_of(&name).is_empty(),
+                "{name} 没有分组"
+            );
+        }
+        assert_eq!(crate::tool_catalog::group_of("read_file"), "文件");
+        assert_eq!(crate::tool_catalog::group_of("run_command"), "命令");
+        assert_eq!(crate::tool_catalog::group_of("ask_user_question"), "交互");
+        assert_eq!(crate::tool_catalog::group_of("use_skill"), "扩展能力");
+        // 动态注册的任意名字走兜底分组（不得空）
+        assert_eq!(crate::tool_catalog::group_of("my_dynamic_tool"), "扩展能力");
+    }
+
+    /// 协议工具名由工具定义推出，且不得与工具目录重叠（重叠会让白名单校验的并集失真）。
+    #[test]
+    fn 协议工具与工具目录不重叠() {
+        let proto = crate::tool_catalog::protocol_names();
+        assert_eq!(
+            proto.len(),
+            2,
+            "协议工具就是 update_plan / finish_task: {proto:?}"
+        );
+        let cat = crate::tool_catalog::catalog_names();
+        for p in &proto {
+            assert!(
+                !cat.iter().any(|c| c == p),
+                "{p} 同时在协议名单与工具目录里，两处含义会打架"
+            );
+        }
     }
 
     /// 追加项不得重复：某 MCP server 恰好注册了同名工具时，`defs` 里只能有一份，
