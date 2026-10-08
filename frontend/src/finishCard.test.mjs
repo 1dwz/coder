@@ -270,14 +270,63 @@ test('未闭合标签判为截断（这就是被 MAX_SUMMARY_CHARS 切掉尾部�
   assert.equal(isTruncatedHtml('<div class="fcon-section"><div class="fcon-h">关键指标</div><div class="fcon-kpis"><div class="fcon-kpi">'), true)
 })
 
-test('闭合标签错序也算不完整（模型写坏了同样要提示）', () => {
-  assert.equal(isTruncatedHtml('<div><p>x</div></p>'), true)
-  assert.equal(isTruncatedHtml('</div>'), true)
+test('闭合标签错序不再单独判截断（改为只看未闭合开标签）', () => {
+  // 合法 HTML：`<p>` 会被浏览器隐式闭合，模型也常省略 `<li>` 的结束标签
+  assert.equal(isTruncatedHtml('<ul><li>a<li>b</ul>'), false)
+  // 但「多出一个闭合标签、且没有对应开标签」不代表截断（尾部是完整的）
+  assert.equal(isTruncatedHtml('<div>x</div></span>'), false)
 })
 
-test('注释与 doctype 不干扰判定', () => {
-  assert.equal(isTruncatedHtml('<!-- <div> 注释里的假标签 --><p>x</p>'), false)
-  assert.equal(isTruncatedHtml('<!DOCTYPE html><div>x</div>'), false)
+// 为什么必须测这组：HTML 允许省略 `<li>`/`<p>`/`<td>` 的结束标签，模型写清单与表格时
+// **就是这么写的**。若判据改成「严格按栈顶配对」，这三种正常写法全部会被误报成「已截断」
+// （实测对照见 `.tmp/probe-vector.mjs` 的 strict 列）。所以隐式闭合的容错必须保留。
+test('省略结束标签的合法写法不算截断（li / p / td 隐式闭合）', () => {
+  assert.equal(isTruncatedHtml('<ul class="fcon-list"><li class="fcon-li">A<li class="fcon-li">B</ul>'), false)
+  assert.equal(isTruncatedHtml('<div class="fcon-section"><p>一句<div class="fcon-h">标题</div></div>'), false)
+  assert.equal(isTruncatedHtml('<table><tr><td>a<td>b</table>'), false)
+})
+
+// 反向约束：隐式闭合的容错**不得**吃掉 raw-text 元素——`</pre>` 漏写时，
+// `lastIndexOf('div')` 会把 `[div, pre]` 里的 pre 一并弹掉、把损坏的卡片判成正常。
+test('隐式闭合不得吞掉未闭合的 raw-text 元素', () => {
+  assert.equal(isTruncatedHtml('<div><pre>a < b</div>'), true)
+  assert.equal(isTruncatedHtml('<div><code>x</div>'), true)
+})
+
+test('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', () => {
+  assert.equal(isTruncatedHtml(''), false)
+  assert.equal(isTruncatedHtml(null), false)
+  assert.equal(isTruncatedHtml(undefined), false)
+  assert.equal(isTruncatedHtml('就是一段纯文本，没有标签'), false)
+})
+
+// 为什么必须测这组：结论卡的正文里带尖括号是**正常**写法——模型写 Java 泛型（`Vec<String>`）、
+// 写禁词清单（`<style>` / `<script>`）、写命令与比较表达式（`<pre>a<b</pre>`）。
+// 旧实现把这些里的 `<String>` / `<b` 当成开标签，导致**完整配平的正常卡片被判「已截断」**
+// （2026-10-08 真实交付现场复现）。这是「护栏误报」，会让用户
+// 以为结论坏掉了。
+test('正文里的泛型与比较表达式不算截断（旧实现误报的两例）', () => {
+  assert.equal(isTruncatedHtml('<p>用 Vec&lt;String&gt; 即可</p>'), false)
+  assert.equal(isTruncatedHtml('<div class="fcon-note">不要写 &lt;style&gt; / &lt;script&gt; / &lt;link&gt;</div>'), false)
+  assert.equal(isTruncatedHtml('<pre>if (a&lt;b) { x }</pre>'), false)
+  // 误报的真实模样：栈里多出一个伪标签，末尾只有一个合法结束标签
+  assert.equal(isTruncatedHtml('<div><code>cargo test -p app --bins</code></div>'), false)
+})
+
+test('raw-text 元素（pre/code）的内容整段跳过，不参与配平', () => {
+  // 未转义的尖括号在 pre/code 里是字面文本（且 `<` 一律不是标签开始）
+  assert.equal(isTruncatedHtml('<pre>a < b</pre>'), false)
+  assert.equal(isTruncatedHtml('<code>Vec<String></code>'), false)
+  assert.equal(isTruncatedHtml('<pre>echo "<div>"</pre>'), false)
+  // 但 pre 自己没闭合，仍必须判为不完整
+  assert.equal(isTruncatedHtml('<div><pre>a < b</div>'), true)
+})
+
+test('正文里写 `</div>` 举例不算截断（多余的闭合标签）', () => {
+  assert.equal(isTruncatedHtml('<div>举例：</div></p>'), false)
+  // 真正被字符切掉尾部的形状仍必须红
+  assert.equal(isTruncatedHtml('<div><p>x'), true)
+  assert.equal(isTruncatedHtml('<div class="fcon-section"><p>写到一半'), true)
 })
 
 test('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', () => {

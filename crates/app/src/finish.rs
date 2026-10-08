@@ -23,6 +23,19 @@ pub const TOOL_NAME: &str = "finish_task";
 /// 无上限会让长会话的上下文被一张卡顶穿。
 const MAX_SUMMARY_CHARS: usize = 8000;
 
+/// 超限截断时，允许从切点**向前回退**的最大字符数（只为了落在标签/元素边界上）。
+///
+/// 为什么需要（2026-10-08 实测）：`chars().take(MAX_SUMMARY_CHARS)` 的切点几乎必然落在标签
+/// 中间，截出的 HTML 末尾标签不闭合——浏览器会静默补全，用户看到「结论卡少了一截」而界面
+/// 上没有任何报错。改成**按边界截断**后，超限的卡片是一个完整 HTML 片段（少了尾部内容，
+/// 但结构合法），前端不会再报「已截断」。
+///
+/// 取 4096 的依据：结论卡的顶层是 `<div class="fcon-section">` 这类小标签，单个结构标签
+/// 与元素（含内容）几乎不会超过 4KiB；而超限场景下丢 4KiB 相对于 8KiB 上限是可接受的。
+/// 若正文里存在一个超过该长度的元素（例如一张几万字符的 `<pre>`），堆栈回退到不了边界，
+/// 此时**回退到硬切点**：内容有界优先，宁可截断也不让这条结果无限长大。
+const TRUNCATE_BACKTRACK_CHARS: usize = 4096;
+
 pub fn tool_def() -> common::ToolDef {
     use crate::tools::schema::{params_object, string};
     common::ToolDef {
@@ -82,8 +95,123 @@ pub fn parse_summary(args: &Value) -> Result<String, String> {
     if trimmed.chars().count() <= MAX_SUMMARY_CHARS {
         return Ok(trimmed.to_string());
     }
-    let cut: String = trimmed.chars().take(MAX_SUMMARY_CHARS).collect();
-    Ok(cut)
+    Ok(truncate_at_boundary(trimmed))
+}
+
+/// 把超长摘要截到**合法 HTML 前缀**。
+///
+/// 与 `chars().take(n)` 的区别：先按字符上限硬切，再向前回退到一个「可以把栈配平」的位置。
+/// 回退点必须**同时**是标签边界，否则截出的仍是半截标签：
+/// - 在 `>` 之后切：已开标签已完整，末尾补上未闭合标签的 `</…>` 即得合法片段；
+/// - 硬切点本身落在标签内部时继续向前找 `>`；
+/// - 一个 `>` 都没有（纯文本），按字符切即可（没有标签也就没有不闭合问题）。
+fn truncate_at_boundary(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let hard_cut = MAX_SUMMARY_CHARS.min(chars.len());
+    let floor = hard_cut.saturating_sub(TRUNCATE_BACKTRACK_CHARS);
+    let mut cut = boundary_at(&chars, hard_cut);
+    // 回退到能配平的位置；实在配不平（超长元素 / 结构错乱）就退回硬切点，保持有界。
+    while cut > floor {
+        let head: String = chars[..cut].iter().collect();
+        if let Some(closed) = balanced_prefix(&head) {
+            return closed;
+        }
+        cut = boundary_at(&chars, cut.saturating_sub(1));
+    }
+    chars[..hard_cut].iter().collect()
+}
+
+/// 找到「不切在标签内部」的最近切点：从 `end` 向前找最后一个 `>`，取它之后一位。
+/// 找不到 `>` 时返回 0（调用方据此退回硬切点）。
+fn boundary_at(chars: &[char], end: usize) -> usize {
+    let end = end.min(chars.len());
+    let mut i = end;
+    while i > 0 {
+        i -= 1;
+        if chars[i] == '>' {
+            return i + 1;
+        }
+    }
+    0
+}
+
+/// 判断 `head` 能否被补全成一个**结构合法**的片段；能则返回补全后的串。
+///
+/// 判据与前端 `finishCard.js::isTruncatedHtml` 同源（标签栈配平、忽略 void 与自闭合），
+/// 并额外做一次「加引号」的容错：回退点取在 `>` 之后，正常不会落在属性值中间。
+/// 返回 `None` 表示需要继续向前回退。
+fn balanced_prefix(head: &str) -> Option<String> {
+    let mut stack: Vec<String> = Vec::new();
+    let bytes: Vec<char> = head.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != '<' {
+            i += 1;
+            continue;
+        }
+        let Some(rel_end) = bytes[i..].iter().position(|c| *c == '>') else {
+            return None; // 有未闭合的 '<'，需要继续向前回退
+        };
+        let tag: String = bytes[i + 1..i + rel_end].iter().collect();
+        i += rel_end + 1;
+        let tag = tag.trim();
+        if tag.is_empty() || tag.starts_with('!') || tag.starts_with('?') {
+            continue; // `<!doctype>` / 注释开始 等，不参与配平
+        }
+        if let Some(name) = tag.strip_prefix('/') {
+            let name = name
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if stack.last().map(|t| t.as_str()) != Some(name.as_str()) {
+                return None; // 闭合标签错序：结构已坏，向前回退
+            }
+            stack.pop();
+        } else {
+            let remainder = tag.split_once(' ').map(|(_, r)| r).unwrap_or("");
+            if remainder.trim_end().ends_with('/') {
+                continue; // 自闭合 `<div />`
+            }
+            stack.push(
+                tag.split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase(),
+            );
+        }
+    }
+    // void 元素不会留在栈上（它们的结束标签按 HTML 规范是错的，但模型常写 `</br>`）；
+    // 这里把栈里的 void 名一并丢掉，避免为它们补出多余的结束标签。
+    stack.retain(|n| !is_void_element(n));
+    let mut out = head.to_string();
+    for name in stack.iter().rev() {
+        out.push_str(&format!("</{name}>"));
+    }
+    // 补出来的结束标签也必须留在上限内，否则「有界」这条被突破。
+    if out.chars().count() > MAX_SUMMARY_CHARS {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_void_element(name: &str) -> bool {
+    matches!(
+        name,
+        "br" | "img"
+            | "hr"
+            | "input"
+            | "meta"
+            | "link"
+            | "source"
+            | "area"
+            | "base"
+            | "col"
+            | "embed"
+            | "param"
+            | "track"
+            | "wbr"
+    )
 }
 
 #[cfg(test)]
@@ -109,6 +237,70 @@ mod tests {
         let out = parse_summary(&json!({"summary": huge})).unwrap();
         assert_eq!(out.chars().count(), MAX_SUMMARY_CHARS);
         assert!(!out.contains('\u{FFFD}'));
+    }
+
+    /// 超长摘要必须截成**结构合法**的 HTML 前缀。
+    ///
+    /// 为什么必须测：旧实现是 `chars().take(MAX_SUMMARY_CHARS)`，切点几乎必然落在标签中间，
+    /// 截出的片段末尾标签不闭合——浏览器会静默补全，用户看到「结论卡少了一截」而界面上
+    /// 没有任何报错（前端另有一条「已截断」徽标专门兜这个）。改成按边界截断后，
+    /// 超限的卡片是一个完整片段，缺的是尾部内容而不是结构。
+    ///
+    /// 反向对照：把 `truncate_at_boundary` 换回 `chars().take(..)` → 本用例变红。
+    #[test]
+    fn 超长摘要按标签边界截断() {
+        // 构造：一节内容很短，后面再来一节超长内容，硬切点必然落在第二节的标签/文本中间
+        let head = "<div class=\"fcon-section\"><div class=\"fcon-h\">标题</div>";
+        let filler = "<p>填充内容</p>".repeat(2000);
+        let tail = "</div><div class=\"fcon-section\"><div class=\"fcon-h\">尾部</div></div>";
+        let raw = format!("{head}{filler}{tail}");
+        assert!(
+            raw.chars().count() > MAX_SUMMARY_CHARS,
+            "构造的样本必须超限"
+        );
+
+        let out = parse_summary(&json!({ "summary": raw })).unwrap();
+        assert!(
+            out.chars().count() <= MAX_SUMMARY_CHARS,
+            "截断后仍必须在上限内，实际 {}",
+            out.chars().count()
+        );
+        // 关键断言：标签必须配平（把结果交给与前端同源的检查逻辑）
+        assert!(
+            balanced_prefix(&out).is_some(),
+            "截断结果必须是可配平的合法前缀，实际:\n{}",
+            &out[out.len().saturating_sub(120)..]
+        );
+        // 切断的是尾部（第二节的标记不该出现），而不是开头
+        assert!(out.starts_with("<div class=\"fcon-section\">"));
+    }
+
+    /// 回退不得突破上限：补出的结束标签也要算在预算内。
+    #[test]
+    fn 边界截断后仍不超上限() {
+        let deep = "<div>".repeat(4000); // 大量未闭合开标签，回退余地很小
+        let raw = format!("{deep}{}", "x".repeat(MAX_SUMMARY_CHARS));
+        let out = parse_summary(&json!({ "summary": raw })).unwrap();
+        assert!(
+            out.chars().count() <= MAX_SUMMARY_CHARS,
+            "上限被突破：{}",
+            out.chars().count()
+        );
+    }
+
+    /// 纯文本（无标签）超限时按字符截断即可——没有标签也就没有「不闭合」问题。
+    #[test]
+    fn 纯文本超限按字符截断() {
+        let raw = "中".repeat(MAX_SUMMARY_CHARS + 100);
+        let out = parse_summary(&json!({ "summary": raw })).unwrap();
+        assert_eq!(out.chars().count(), MAX_SUMMARY_CHARS);
+    }
+
+    /// 短于一行的 summary 一个字都不能动（截断逻辑不得误伤正常卡片）。
+    #[test]
+    fn 未超限的摘要原样返回() {
+        let raw = "<div class=\"fcon-section\"><p>正常规模</p></div>";
+        assert_eq!(parse_summary(&json!({ "summary": raw })).unwrap(), raw);
     }
 
     /// 工具专属规则（原「### 结束任务」）已下沉到本工具 description。

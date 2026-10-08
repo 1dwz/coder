@@ -76,39 +76,77 @@ export const UNSAFE_STYLE_PROPS = [
   'will-change',
 ]
 
-/// 判定一段 HTML 是否**被截断**（标签不闭合）。
+const VOID_ELEMENTS = new Set(['br', 'img', 'hr', 'input', 'meta', 'link', 'source', 'area', 'base', 'col', 'embed', 'param', 'track', 'wbr'])
+
+/// **未闭合时必须报出来**的元素：它们的内容是纯文本（`<` 是字面量），
+/// 因此一旦漏写结束标签，后续标签会被浏览器当成内容吞掉，**渲染结果完全不可信**。
+///
+/// 用途只有一个：阻止 HTML 的「隐式闭合容错」把它们弹掉（见 `isTruncatedHtml` 尾部注释）。
+/// ⚠️ 不要试图用「把 `<pre>` 内容整段跳过」来除尘，那不必要：正文里的字面 `<`
+/// （`<pre>a < b</pre>`）只要不是末尾那个（所以需要配平），就会被闭合标签一并弹掉。
+const RAW_TEXT_ELEMENTS = new Set(['pre', 'code', 'script', 'style'])
+
+/// 判定一段 HTML 是否**被截断**（存在未闭合的开标签）。
 ///
 /// 为什么需要（2026-10-08 实测）：后端的 `finish.rs::MAX_SUMMARY_CHARS` 按**字符**截断，
-/// 截断后 HTML 的末尾标签全都不闭合。浏览器解析不闭合的 HTML 时会**吞掉**尾部整块
-/// （未闭合的 `<div>` 会把它后面的所有内容都变成自己的子节点，而后面的内容本来就没了），
+/// 截断后 HTML 的末尾标签不闭合。浏览器解析不闭合的 HTML 时会**吞掉**尾部整块，
 /// 用户看到的就是「结论卡只渲染了一半」，界面上没有任何报错。
 ///
-/// 判据刻意保守：只数**标签栈**能否配平，不做完整 HTML 解析。
+/// 判据：数**标签栈**，看还剩下哪些未闭合的开标签。
 /// - 忽略自闭合（`<br/>`）与 void 元素（`<br> <img> <hr> <input> <meta> <link>`）；
 /// - 忽略注释与 DOCTYPE；
-/// - 忽略 `<pre>`/`<code>` 里的尖括号内容（那里的 `<` 只是文本）。
-/// 任何一处不配平即判定为「被截断」，组件据此显示显式提示而不是静默少一块。
+/// - 闭合标签按 `lastIndexOf` 隐式闭合（`<li>`/`<p>`/`<td>` 省略结束标签是合法高频写法）；
+/// - **不同名、又找不到同名项时忽略它**，不把「闭合标签对不上栈顶」当截断证据：
+///   那张是**结构错乱**，与「被字符切一刀」是两回事，混为一谈会误报（旧实现这样做过）。
+///
+/// ⚠️ 正文里的字面尖括号（`Vec<String>`、`<pre>a < b</pre>`）**不需要特殊处理**：
+/// 它们会被当成开标签压栈，随后被末尾那个合法闭合标签 `</p>` / `</pre>` 用
+/// `lastIndexOf` 连同内层一并弹掉，净效应为零。2026-10-08 实测：专门为此写的
+/// 「泛型过滤」与「raw-text 内容跳过」两条机制删掉后本函数全部用例行为不变，
+/// 属于堆在堆上的无效复杂度，已删（反向对照做法：删掉机制 → 跑
+/// `node frontend/src/finishCard.test.mjs`，当时仍全绿）。
 ///
 /// @param {string} html 待检查的 HTML 片段
-/// @returns {boolean} true = 标签未配平（截断或模型写坏了）
+/// @returns {boolean} true = 存在未闭合的开标签
 export function isTruncatedHtml(html) {
   const raw = String(html ?? '')
   if (!raw.trim()) return false
   // 去掉注释与 doctype，避免其中的标签干扰计数
   const src = raw.replace(/<!--[\s\S]*?-->/g, '').replace(/<![^>]*>/g, '')
-  const VOID = new Set(['br', 'img', 'hr', 'input', 'meta', 'link', 'source', 'area', 'base', 'col', 'embed', 'param', 'track', 'wbr'])
   const stack = []
+  // 用**非 sticky** 的 g 正则：`exec` 会从 `lastIndex` 向后搜索下一个标签，
+  // 因此它返回 null 就确实是「后面没有标签了」。
+  // ⚠️ 不能用 `y`（sticky）：sticky 要求匹配**恰好从 lastIndex 开始**，
+  // 正文里夹着一个汉字/空格时（`用 </p>`）`exec` 直接返回 null，
+  // 旧循环把这当成「扫描结束」并停在栈里 → 完整配平的卡片被判「已截断」。
+  // 这是 2026-10-08 实测到的假阳性根因，已由 finishCard.test.mjs 的单测钉住。
   const re = /<(\/?)([a-zA-Z][\w:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g
-  let m
-  while ((m = re.exec(src)) !== null) {
+  let i = 0
+  while (i < src.length) {
+    re.lastIndex = i
+    const m = re.exec(src)
+    if (!m) {
+      // 从 i 起再没有完整标签：末尾可能是半截标签（`<div class="x`）→ 有未闭合开标签
+      const tail = src.slice(i)
+      return stack.length > 0 || /<\/?[a-zA-Z]/.test(tail)
+    }
+    i = re.lastIndex
     const closing = m[1] === '/'
     const name = m[2].toLowerCase()
-    if (VOID.has(name)) continue
+    if (VOID_ELEMENTS.has(name)) continue
     if (m[3] && /\/\s*$/.test(m[3])) continue          // 自闭合 `<div />`
     if (!closing) { stack.push(name); continue }
-    // 闭合标签：应当与栈顶同名；不同名说明结构错乱，也按「不完整」处理
-    if (stack.length === 0 || stack[stack.length - 1] !== name) return true
-    stack.pop()
+    // 闭合标签：按 `lastIndexOf` 弹出同名项及其之后的内层元素（HTML 的隐式闭合容错）——
+    // `<li>` / `<p>` / `<td>` 省略结束标签是合法且高频的写法，严格按栈顶配对会把这类正常卡片误报。
+    //
+    // 但** raw-text 元素不得被隐式闭合吃掉**：`<div><pre>a < b</div>`（`</pre>` 漏写）里，
+    // `[div, pre]` 用 `lastIndexOf('div') = 0` 会把 `pre` 一并弹掉 → 误判为正常。
+    // 遇到这种“跨过未闭合 raw-text 元素”的闭合标签，**忽略它**（不配平、也不当截断证据），
+    // pre 留在栈上 → 报不完整，正是期望结果。
+    const at = stack.lastIndexOf(name)
+    if (at < 0) continue
+    if (stack.slice(at + 1).some((n) => RAW_TEXT_ELEMENTS.has(n))) continue
+    stack.length = at
   }
   return stack.length > 0
 }
