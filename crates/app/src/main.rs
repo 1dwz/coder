@@ -28,6 +28,7 @@ mod hot_reload;
 mod identity;
 mod llm;
 mod mcp;
+mod modes;
 mod paths;
 mod pins;
 mod plan;
