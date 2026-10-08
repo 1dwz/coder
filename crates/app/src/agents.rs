@@ -64,7 +64,8 @@ pub const BUILTIN_PLAN: &str = "plan";
 
 /// 只读子代理类型共用的工具建议（它们不得改文件、不得执行命令）。
 ///
-/// 注意它是**提示而非门禁**：真正的裁剪靠运行模式与 `.coder/tools.json`（见 `docs/USAGE-agents.md`）。
+/// 注意它是**提示而非门禁**：真正的裁剪靠运行模式（`.coder/modes/*.md` 的 `tools` 白名单与
+/// `read_only`，见 `docs/USAGE-agents.md`）。
 const READONLY_TOOLS: &[&str] = &["read_file", "list_dir", "search_code"];
 
 /// 一个子代理定义。
@@ -500,7 +501,7 @@ mod tests {
 
     /// 三个只读类型的工具建议必须**不含**写类与执行类工具，且 `general` 不受限。
     ///
-    /// 这是「只读」在提示词层面唯一能机械检查的部分（真门禁靠运行模式与 `.coder/tools.json`）——
+    /// 这是「只读」在提示词层面唯一能机械检查的部分（真门禁靠运行模式）——
     /// 若这里写了 `run_command`，模型会把它当成授权。
     #[test]
     fn 只读类型的工具建议不含写与执行类() {
