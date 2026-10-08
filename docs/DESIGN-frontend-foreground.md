@@ -325,13 +325,14 @@ status ∈ {pending, running}?
      （React 自己的、或外部脚本/扩展插入的）都随子树一起被摘掉；
    - 同一会话 ⇒ key 不变 ⇒ 流式重渲染不重建 DOM（否则滚动位置会跳、打字机被打断）。
    - 无会话时的键是 `no-session`（带 `session:` 前缀，故不与任何真实会话 id 相撞）。
-2. **状态残留**：工具白名单标注（`toolsPolicySource`）、项目规则（`wsRules`）、
+2. **状态残留**：项目规则（`wsRules`）、
    可用子代理（`wsAgents`）都按 **cwd** 取值，与会话是两码事。切/建会话必须
    `resetWorkspaceScopedView()` 置空，并用 `refreshToolsForSession(session, myEpoch)`
    按**目标会话的 cwd** 重拉（显式传 cwd，不读 `currentCwdRef`：它要等一次渲染，
-   读它会把标注挂到上一个项目上）。错误条一并清，但**失联横幅不能清**——
+   读它会把清单挂到上一个项目上）。错误条一并清，但**失联横幅不能清**——
    `connectivity.js::createBannerMachine` 只在首次失败时写文案，外部清空后
    「与服务器失联」永久消失；判据固化在 `sessionScope.js::shouldClearSessionError`。
+   （旧文里还列过一项工具白名单标注 `toolsPolicySource`，**已随项目级工具开关于 2026-10-08 删除**。）
 
 **切换在途闸门**（同类残留的另一条路径）：`currentIdRef` 在**渲染期**才更新，而切会话要
 `await createSession/openSession` 之后才提交渲染。这段窗口里 `sessionEpochRef` **已经**递增、

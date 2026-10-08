@@ -20,7 +20,8 @@
 正文是 `system_instruction.rs` 的 `pub const`。历史沿革与理由：
 
 - 最早是 XML + 两个 Rust 常量模块；
-- 2026-10-07 改为 `resources/system-instruction.md` + `tool-instructions.md`，经 `include_str!` 内嵌；
+- 2026-10-07 改为 `resources/system-instruction.md` + `tool-instructions.md`，经 `include_str!` 内嵌
+  （两个文件均**已删除**，现无同名文件）；
 - 2026-10-08 **改回代码常量**并删除 `crates/app/resources/` 目录。
 
 改回的理由（那次 md 设计的实际代价）：
@@ -65,6 +66,9 @@
 - `update_plan`：复杂任务先建 ≥2 步计划、每完成一步就更新、同一时刻只能一个 `in_progress`。
 - `finish_task`：只有调用才收尾、已交付或确实无法继续才调用、有未完成工作时禁止调用。
 - `spawn_subagent`：2 个及以上可并行的独立子任务才派发；一次命令能解决的并行用多条 `run_command`。
+  **完整的派发判据、参数形态与汇总纪律都在此 description**——子代理协作段不复述（只讲「为什么要派、
+  汇总时守什么」）。子代理协作段与 `spawn_subagent` 由**同一判据**决定是否下发与注入
+  （`agent/mod.rs::subagents_dispatchable`），所以段内可以直接引用该工具说明。
 - `run_command`：反复试错/多步/超过一行的命令，先 `write_file` 落临时脚本再**同轮**执行。
 
 ## 内置子代理（四类）
@@ -100,8 +104,7 @@
 - 工作区根目录一层清单
 - MCP 连接状态（**仅在有未连接 server 时**）
 - 插件指令片段
-- 运行模式（**仅非默认时**）、工作区目录不存在提示（**仅目录确实不在时**）、
-  项目工具白名单（**仅有裁剪时**）
+- 运行模式（**仅非默认时**）、工作区目录不存在提示（**仅目录确实不在时**）
 
 模式 `external = false`（极简）时，**前四类外部来源的段一律不注入**（技能 / 子代理协作 /
 MCP 状态 / 插件指令），与「外部工具不下发」同一判据。

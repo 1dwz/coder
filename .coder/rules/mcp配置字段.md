@@ -15,7 +15,7 @@
 - 顶层键 mcpServers(兼容 pi/Claude Desktop)
 
 约束:
-- UTF-8 无 BOM;BOM/UTF-16 使解析失败、整份配置静默丢弃(加载 encoding::decode_file_bytes)
+- 编码:统一经 encoding::decode_file_bytes 读取(UTF-8 无 BOM/UTF-8 BOM/带 BOM 的 UTF-16、UTF-32 都正确解码);旧的「BOM/UTF-16 使解析失败、整份静默丢弃」是 read_to_string 时代的缺陷,已修。但保存一律 UTF-8 无 BOM——**无 BOM 的 UTF-16** 会被当成含 NUL 的 UTF-8,JSON 解析失败后整份配置静默作废
 - 命名空间:MCP mcp__<server>__<tool>(TOOL_PREFIX="mcp__"、TOOL_SEPARATOR="__"),插件 ex__<plugin>__<tool>;同名即撞名,400 the tool name is invalid or duplicated 拒收(deepseek)
 - 单 server 连接失败只标 failed 记原因,不阻塞;每轮任务开始 ensure_all_connected 重试
 - 写回只写来源文件(项目/全局),仅当该来源有条目或文件已存在
@@ -26,4 +26,4 @@
 1. GET /api/mcp/servers 看 status/error
 2. 未生效:查实际端口、指纹周期任务或 /api/mcp/reload
 3. 项目级:.coder/mcp.json 存在,工作目录/CODER_PROJECT_DIR 指向工作区根
-4. 全消失:疑编码 BOM/UTF-16
+4. 全消失:疑 JSON 坏或**无 BOM 的 UTF-16**保存(见「约束」编码条);UTF-8 BOM 与带 BOM 的 UTF-16 不再是成因

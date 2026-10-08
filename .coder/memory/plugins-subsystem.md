@@ -1,6 +1,6 @@
 # 插件子系统（HTTP 插件）内部机制
 
-> 与 MCP 的分工见 `system-instruction.md` 的「工程事实」章节。此处只记**内部实现细节与易错点**。
+> 与 MCP 的分工见 system 段的「工程事实」章节（正文 = `crates/app/src/system_instruction.rs` 的 `FACTS` 常量，读取器 `hard_facts.rs`）。此处只记**内部实现细节与易错点**。
 
 ## 与 MCP 的关键差异
 

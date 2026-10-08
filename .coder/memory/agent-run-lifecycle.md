@@ -57,7 +57,7 @@
 1. `agent/mod.rs` 普通工具执行：`tokio::select! { biased; _ = sink.cancelled_changed() => …, r = <工具体> => r }`
    —— 取消即 drop 工具 future。`run_command` 有 `kill_on_drop(true)`，子进程随 drop 被杀。
 2. `agent/mod.rs` 子代理 `join_next` 回收循环：同样 `select!`，取消时 `join_set.shutdown().await`。
-3. `tools/tasks.rs::wait_task`：`sleep` 换成 `select! { sleep / ctx.cancelled() }`，返回「等待已中止」文案。
+3. `tools/tasks/mod.rs::wait_task`：`sleep` 换成 `select! { sleep / ctx.cancelled() }`，返回「等待已中止」文案。
 
 **取消信号如何进工具层**：`RunSink::cancel_receiver()` → `ToolContext::with_cancel(rx)` →
 `ToolContext::cancelled()`（`cancel == None` 时 `std::future::pending()`，即退化为只有另一分支有效）。

@@ -78,9 +78,8 @@
   或 `uv tool list` 看安装清单。不要凭猜写旧 venv 路径。
 - 修复后已实测：`connected`，注册 **66 个工具**（`decompile` / `disasm` / `patch` /
   `idb_open` / `survey_binary` 等）。曾为 65，随 server 版本增减——**以 `GET /api/mcp/servers` 为准**，不要据本文写死。
-- 该 server 的存在是 `system_instruction.rs` 的 `FACTS`（「完成态与交付物优先」小节里
-  「桌面装有 IDA Professional 9.3、MCP 已配置 ida-pro-mcp」这条**事实框定**的依据，
-  路径错了会让那条框定与实情不符，修好后勿再改回。
+- 该 server 的存在是 `system_instruction.rs` 的 `FACTS` 的历史依据（旧版曾有一条「桌面装有 IDA 9.x、MCP 已配置 ida-pro-mcp」的事实框定，**已随系统指令重写删除**，现行 FACTS 里搜不到 IDA）。
+  不要按旧记忆去 FACTS 里找这条文本框定；路径错了仍会让 `GET /api/mcp/servers` / `/api/health` 变红。
 
 ### web — Tavily 网络搜索
 
@@ -93,7 +92,7 @@
 
 ## 提示词里注入的是「运行状态」，不是配置
 
-- 注入点：`agent/mod.rs::build_system_prompt`（约 2591 行），段名 `## MCP 连接状态`，`Priority::Low`。
+- 注入点：`agent/mod.rs::build_system_prompt`（**函数体很长，勿记行号**；定位用 `push_context_section_priority("MCP 连接状态"`），段名 `## MCP 连接状态`，`Priority::Low`。
   它进的是 **context 段**（首轮 user 消息，落库 `kind='context'`），**不是 system 段**——system 段里没有任何 MCP 状态。
 - **只在存在未连接 server 时整段注入**（判据 `any_down`）。一旦注入，列出的是**全部** server（含已连接的）：
   所以段首文案「以下外部 MCP server 未连接」底下出现 `- xxx（eager）：已连接，N 个工具` 是**正常形态**，不是 bug。
@@ -103,5 +102,5 @@
 - **`mcp.json` 的配置内容（command / args / env / headers / url、API key）绝不进提示词**：
   实测对线上 `data.db` 的 `kind='context'` 消息做子串比对，配置值零命中。
   工具名也不进文字段，只经请求的 `tools` 字段下发。
-- system 段里与 MCP 有关的只有 `# 工程事实`（`system-instruction.md`）的**静态**条目（路径、顶层键 `mcpServers`、热重载语义、
-  命名空间前缀、`GET /api/mcp/servers` 端点）——逐字节稳定，不含任何动态状态。
+- system 段里与 MCP 有关的只有「工程事实」段——正文在 `crates/app/src/system_instruction.rs` 的 `FACTS` 常量里的**静态**条目（路径、顶层键 `mcpServers`、热重载语义、
+  命名空间前缀、`GET /api/mcp/servers` 端点）——逐字节稳定，不含任何动态状态。**不存在** `system-instruction.md` 这个文件（旧载体已删）。
