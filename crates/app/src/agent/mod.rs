@@ -1582,7 +1582,7 @@ async fn execute_tool_round(
                 tracing::info!(
                     run = %sink.run_id(),
                     tool = %tool_name,
-                    "本工作区未启用该工具（内置白名单或 MCP 白名单），拒绝执行"
+                    "该工具不在本次任务的运行模式允许范围内（模式白名单），拒绝执行"
                 );
             }
             results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
