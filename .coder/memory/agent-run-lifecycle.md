@@ -188,6 +188,45 @@
   4000 会把正常规模的卡片拦腰截断（标签不闭合 → 版式坏掉）。上界仍必须有（该结果会随每轮请求重复进上下文）。
 - 模型仍可能把 HTML 包进 ```html 围栏 → `unwrapCodeFence` 剥掉外壳，否则渲染成一整块源码。
 
+### 结论卡「渲染不完整」的三个真实成因（2026-10-08 修复，勿回退）
+
+用户报「HTML 渲染有问题、不完整」时按这三条查，**都不是 Markdown 管线的问题**：
+
+1. **`.conclusion-card` 曾是 `overflow: hidden`，静默裁掉超宽内容。**
+   模型写出长路径（不换行）/ 宽表 / `white-space: pre` 的长代码时，超出卡片右边界的部分
+   被直接裁掉，界面上**没有任何报错**——这正是「只渲染一半」的观感来源。
+   现行为：卡片**不设** `overflow: hidden`（`min-width: 0` 让它可收缩），横向溢出交给
+   `.conclusion-body` 的 `overflow-x: auto`，宽表另有 `.table-wrap` 的横向滚动。
+   实测：注入超长路径 + 宽表 + 300 字符 `<pre>` + 14 个分节后，卡片外溢元素数 = **0**，
+   宽表在 wrap 内滚动（720→770）、长代码在 pre 内滚动（718→1746），内容可滚到而非消失。
+   护栏：`finishCard.test.mjs` 的「结论卡不再裁掉内容」组（5 条，逐条反向对照已实测变红）。
+
+2. **摘要按字符截断后 HTML 标签不闭合，浏览器会静默补全 → 尾部整块消失。**
+   `finish.rs::MAX_SUMMARY_CHARS = 8000` 按**字符**切，切点几乎必然落在标签中间。
+   实测：把 `<div class="fcon-section"><p>…`（未闭合）写入 DOM，浏览器自动补 `</p></div>`，
+   **DOM 里完全看不出缺失**——所以这条靠肉眼与 DOM 检查都发现不了。
+   现行为：`finishCard.js::isTruncatedHtml`（标签栈配平，忽略 void/自闭合/注释/doctype）
+   在**渲染前**判定，命中时卡片头显示 `已截断` 徽标 + 正文顶部一条 `fcon-note fcon-warn`
+   说明「完整结论请分段输出或写入文件后 read_file」。
+   ⚠️ 判定必须容忍 `<br>` / `<img>` / `<hr>` / `<span />`，否则每张正常卡片都会被误报。
+
+3. **超长卡片吃掉整条会话流（主观上的「看不全」）。**
+   实测一张 6279 字符的卡渲染 3217px，视口仅 947px。现由
+   `.conclusion-card .conclusion-body { max-height: 70vh; overflow-y: auto }` 限高
+   （窄屏 @media 放宽到 80vh），卡片头固定可见、结论在卡内滚动。
+   折叠态显式 `max-height: none`。
+
+附带修复：`.conclusion-body .fcon-grid > * { min-width: 0 }`——网格子项默认 `min-width: auto`
+会把整列撑破，两栏里放长路径是「缺一块」的高发位置。
+
+**断言这类 CSS 的两个假绿陷阱（反向对照实测抓到，别再踩）**：
+- 用 `css.includes('.trunc-badge')` 之类**子串**判定「样式存在」会被
+  `-REMOVED` 改名 / 相邻兄弟选择器（`.trunc-badge + .meta`）骗过。必须定位**规则体**。
+- 只取同一选择器的**第一条**规则体会漏掉真正生效的那条（`.conclusion-body` 被声明两次）；
+  且 `max-height: <n>vh` 会被 `@media` 里的窄屏覆写满足——必须限定在基准规则块内取数。
+- 写反向对照脚本时先确认**文件行尾**：`styles.css` 是全仓唯一的 CRLF 文件，
+  用 `\n` 拼替换串会永远不命中，脚本以「未命中」静默跳过 → 门禁等于没验证。
+
 ## 用假 LLM 端到端驱动 `run_chat`（测试装配）
 
 `agent/tests.rs` 末尾的 `stub_llm(...)` 是**唯一**能在不依赖外部网关的情况下跑进主循环的装配
