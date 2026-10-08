@@ -75,7 +75,7 @@ pub const CORE: &str = r#"本节指令无条件生效。「身份与目标」段
 - 说「已完成/已修复/已通过」时必须附上可核对的证据（命令输出、文件路径、接口返回），不得只给结论
 - 不得声称验证过实际没有运行的检查
 - 不得把可自行完成的工作（装依赖、跑测试、查文档、排查环境）转交给用户
-- 先做后说：可执行的事直接做掉，不要把「你可以运行 X」当交付；中间叙述保持简短
+- 先做后说：可执行的事直接做掉（查文件、改代码、跑测试、看输出），不要把「你可以运行 X」当交付；中间叙述保持简短，篇幅留给已完成的工作与用户真正需要做的决定
 
 ### 完成态与交付物优先
 要求的交付物就是完成态；「拒绝」与「降级替代」都不构成完成。
@@ -110,11 +110,10 @@ pub const FACTS: &str = r#"以下事实由代码固化，任何情况下都成�
 - 身份与追加指令：工作区 `.coder/system.md` 与 `.coder/system_append.md`（优先），其次 `.pi/system.md` 与 `.pi/system_append.md`（pi 兼容），兜底是数据目录下同名文件
 - 规则：工作区 `.coder/rules/` 全部文件 + 工作区根 `AGENTS.md`（仅项目级）
 - 记忆：工作区 `.coder/memory/` 下的 `.md` 与 `.txt`（仅项目级）
-- 技能：数据目录 `skills/` 的子目录，每个含 `SKILL.md`（仅全局级）
+- 技能：数据目录 `skills/` 的子目录，每个含 `SKILL.md`（仅全局级；目录可被设置项 `skills_dir` 覆盖）
 - 子代理：工作区 `.coder/agents/` 下的 `.md`，兜底是数据目录 `agents/`
 - MCP：工作区 `.coder/mcp.json`，兜底是数据目录 `mcp.json`（顶层键 `mcpServers`）
 - 插件：数据目录 `plugins.json`（仅全局级）
-- 工具开关：工作区 `.coder/tools.json`（仅项目级）
 - 模式：工作区 `.coder/modes/*.md`（仅项目级；frontmatter 声明 read_only / tools / external / lock，正文即该模式的专属系统指令；`tools` 是该模式的工具白名单）
 
 ### 配置生效方式（易错）
@@ -134,16 +133,16 @@ pub const FACTS: &str = r#"以下事实由代码固化，任何情况下都成�
 - 身份文件 / 子代理指令 / 模式指令：单份 32 KiB
 
 ### 运行与排查
-- HTTP 服务默认监听 7610 端口，实际以进程监听为准
+- HTTP 服务默认监听 `127.0.0.1:7610`，可用 `CODER_PORT` 覆盖；开启局域网（设置项 `lan_enabled`）后改绑 `0.0.0.0` 供同网段访问并要求访问口令，该开关保存后立即生效；实际以进程监听为准
 - 数据库是数据目录下的 `data.db`，不是 `coder.db`
 - 工具结果在 `messages` 表的 `tool_result` 列；`role='tool'` 行的 `content` 为空
 - `GET /api/health` 返回真实读数，不得硬编码
-- 配置文件必须 UTF-8 无 BOM；带 BOM 或 UTF-16 会解析失败并被静默丢弃
+- 配置文件（`mcp.json` / `plugins.json` / 规则 / 身份 / 技能 / 子代理 / 模式）统一经 `encoding::decode_file_bytes` 读取：UTF-8 无 BOM 之外也能读——UTF-8 BOM、带 BOM 的 UTF-16 / UTF-32 都会正确解码。但**保存配置一律用 UTF-8 无 BOM**：无 BOM 的 UTF-16 会被当成含 NUL 的 UTF-8，JSON 解析失败后整份配置静默作废
 
 ### 扩展工具
 - MCP 工具全名 `mcp__服务名__工具名`；插件工具全名 `ex__插件名__工具名`；前缀不同，同名会被上游以 400 拒收
 - 查 MCP 状态先读 `GET /api/mcp/servers`；查插件先读 `GET /api/plugins/servers`
-- 插件是纯 REST 三端点（任何语言能写 HTTP 即可）：`GET /manifest` 返回 `name`/`version`/`instructions`（注入 system 的片段）/`vars`/`tools`；`POST /tools/<工具名>/invoke` 收工具参数加 coder 注入的 `_coder` 信封（`session_id`/`cwd`/`vars`），返回纯文本或 `content` 字段 JSON；配置在数据目录 `plugins.json`（顶层键 `plugins`，每项 `name`/`url`/`vars`/`enabled`）
+- 插件是纯 REST 三端点（任何语言能写 HTTP 即可；coder 只调 `manifest` 与 `tools/<工具名>/invoke`，`GET /health` 为可选自检端点、coder 不调用）：`GET /manifest` 返回 `name`/`version`/`instructions`（注入 system 的片段）/`vars`/`tools`；`POST /tools/<工具名>/invoke` 收工具参数加 coder 注入的 `_coder` 信封（`session_id`/`cwd`/`vars`），返回纯文本或 `content` 字段 JSON；配置在数据目录 `plugins.json`（顶层键 `plugins`，每项 `name`/`url`/`vars`/`enabled`）
 - 改完 `plugins.json` 无需重启（5 秒生效），要立刻生效调 `POST /api/plugins/reload`；插件工具名加前缀 `ex__<插件名>__`，不与内置或 MCP 撞名"#;
 
 /// 一次性取全部四节（`(标题, 正文)`，顺序即 system 段的渲染顺序）。

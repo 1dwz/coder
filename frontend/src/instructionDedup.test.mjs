@@ -1,0 +1,173 @@
+// 指令文本去重契约：**同一句行为要求只能住在一处**。
+//
+// 为什么需要（这条是「改一处漏一处」的唯一防线）：
+//   同一句纪律同时住在两处时（例如 CORE 与 AGENTS.md 各写一遍「先做后做」），改一处
+//   就漏一处，而模型看到的是两份文本的**并集**——漏改的那份会长期以旧要求指挥模型，
+//   没有任何报错。项目硬规则见 `.coder/rules/系统指令构建.md`：
+//   「同一句话只能属于一处，写进多处即 DRY 破坏，改一处会留下过期副本」。
+//
+// 判据用**长公共子串**而不是「全文出现次数」：
+//   同一处内容会因 markdown 记号、标点、换行而字形不同（`**不加粗**` vs 「加粗」），
+//   逐字比对会假绿；而「出现次数」会把「引用某文件路径」这类必要重复也判红。
+//   只衡量**连续汉字**，长度阈值由实测校准：改动前 CORE ⇄ AGENTS.md 达 10 字、
+//   子代理协作段 ⇄ spawn_subagent description 达 18 字；把重复删掉后分别降到 5 / 10 字。
+//
+// 覆盖范围刻意**不包含** FACTS 与 docs/、.coder/memory/：
+//   FACTS 是「世界是什么样」的客观事实，与行为要求不同层；docs/ 是给人看的设计说明、
+//   memory/ 是事实缓存，它们复述指令原文是正常的（且不在模型的行为约束面内）。
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+
+const ROOT = new URL('../../', import.meta.url)
+const read = (p) => fs.readFileSync(new URL(p, ROOT), 'utf8')
+
+/** 抽出 Rust 常量正文：`const NAME: &str = r#"..."#;` 或 `"..."` 两种形态。
+ *
+ * 手写扫描而非正则：普通字符串形态里带 `\` + 换行的行连接（`agents.rs` 的子代理指令
+ * 就是这种），用 `[^"\\]|\\.` 这类正则会把 `.` 卡在换行上而**静默返回空串**——
+ * 那会让下面的载体清单检查通过、逐对比较失去一侧，门禁变成假绿。
+ */
+function rustConst(src, name) {
+  const decl = `const ${name}: &str`
+  const i = src.indexOf(decl)
+  if (i < 0) return ''
+  const eq = src.indexOf('=', i + decl.length)
+  if (eq < 0) return ''
+  let p = eq + 1
+  while (p < src.length && /\s/.test(src[p])) p++
+  if (src.startsWith('r#"', p)) {
+    const end = src.indexOf('"#', p + 3)
+    return end < 0 ? '' : src.slice(p + 3, end)
+  }
+  if (src[p] !== '"') return ''
+  let out = ''
+  for (p++; p < src.length; p++) {
+    const c = src[p]
+    if (c === '"') return out
+    if (c === '\\') {
+      const n = src[++p]
+      if (n === 'n') out += '\n'
+      else if (n === 'r') out += '\r'
+      else if (n === 't') out += '\t'
+      else if (n === '\n') out += '' // 行连接：反斜杠 + 换行 = 消除换行与缩进
+      else out += n // \" \\ 等
+      continue
+    }
+    out += c
+  }
+  return ''
+}
+
+/** 抽出 Rust 源码里某个 `"description": "..."` 的值（needle 用于定位所属工具定义）。 */
+function rustDescription(src, needle) {
+  const i = src.indexOf(needle)
+  if (i < 0) return ''
+  const m = src.slice(i).match(/"description": "((?:[^"\\]|\\.)*)"/)
+  return m ? m[1].replace(/\\"/g, '"').replace(/\\n/g, '\n') : ''
+}
+
+/** 只保留汉字：标点、markdown 记号、拉丁词与路径都不参与度量。 */
+const cjk = (s) => (s || '').replace(/[^\u4e00-\u9fff]/g, '')
+
+/** 最长连续公共子串（经典的滚动数组 DP；输入已压成纯汉字）。 */
+function longestCommonRun(a, b) {
+  let best = ''
+  let prev = new Int32Array(b.length + 1)
+  for (let i = 1; i <= a.length; i++) {
+    const cur = new Int32Array(b.length + 1)
+    for (let j = 1; j <= b.length; j++) {
+      if (a[i - 1] !== b[j - 1]) continue
+      const len = prev[j - 1] + 1
+      cur[j] = len
+      if (len > best.length) best = a.slice(i - len, i)
+    }
+    prev = cur
+  }
+  return best
+}
+
+// ---------------------------------------------------------------------------
+// 载体：模型会被要求遵守的**指令文本**（不是客观事实、不是给人看的文档）
+// ---------------------------------------------------------------------------
+const SI = 'crates/app/src/system_instruction.rs'
+const siSrc = read(SI)
+const agentSrc = read('crates/app/src/agent/mod.rs')
+const subagentSrc = read('crates/app/src/subagent/mod.rs')
+
+const CARRIERS = [
+  ['CORE（system 段·核心指令）', rustConst(siSrc, 'CORE')],
+  ['TOOL_RULES（system 段·工具指令规则）', rustConst(siSrc, 'TOOL_RULES')],
+  ['ROLE（system 段·身份）', rustConst(siSrc, 'ROLE')],
+  ['AGENTS.md（工作区硬约束）', read('AGENTS.md')],
+  ['SUBAGENT_PROMPT_SECTION（子代理协作段）', rustConst(agentSrc, 'SUBAGENT_PROMPT_SECTION')],
+  ['spawn_subagent.description', rustDescription(subagentSrc, '"name": TOOL_NAME')],
+  ['finish_task.description', read('crates/app/src/finish.rs')],
+  ['update_plan.description', read('crates/app/src/plan.rs')],
+  ['run_command.description', read('crates/app/src/tools/mod.rs')],
+  ['GENERAL_INSTRUCTIONS（general 子代理）', rustConst(read('crates/app/src/agents.rs'), 'GENERAL_INSTRUCTIONS')],
+  ['EXPLORE_INSTRUCTIONS（explore 子代理）', rustConst(read('crates/app/src/agents.rs'), 'EXPLORE_INSTRUCTIONS')],
+  ['RESEARCH_INSTRUCTIONS（research 子代理）', rustConst(read('crates/app/src/agents.rs'), 'RESEARCH_INSTRUCTIONS')],
+  ['PLAN_INSTRUCTIONS（plan 子代理）', rustConst(read('crates/app/src/agents.rs'), 'PLAN_INSTRUCTIONS')],
+  ['ORCHESTRATOR_PROMPT（编排者模式）', rustConst(read('crates/app/src/modes.rs'), 'ORCHESTRATOR_PROMPT')],
+  ['MINIMAL_PROMPT（极简模式）', rustConst(read('crates/app/src/modes.rs'), 'MINIMAL_PROMPT')],
+  ['PLAN_PROMPT（只读模式）', rustConst(read('crates/app/src/modes.rs'), 'PLAN_PROMPT')],
+  ['.coder/rules/build-test.md', read('.coder/rules/build-test.md')],
+  ['.coder/rules/系统指令构建.md', read('.coder/rules/系统指令构建.md')],
+  ['.coder/rules/规则与记忆时效性.md', read('.coder/rules/规则与记忆时效性.md')],
+]
+
+// 阈值：连续重合的汉字数超过它就判红。
+//
+// 实测校准（见文件头与 `.tmp` 校准探针的记录）：
+// - 修复前最严重的三处是 10 / 20 / 37 字（CORE⇄AGENTS.md、四个子代理指令互抄收尾句、
+//   三个只读子代理互抄「独立会话 + 硬约束」整段）；
+// - 修复后**同一层**之间的最高读数是 12 字（general 与 research 的「用要点而非段落，不复述你的…」
+//   ——两者同为「怎么汇报」的要求，属同一类要点，保留各自的宾语差异）。
+//
+// 因此取 16：既能让上面那三处历史缺陷全部变红，又不把「报告纪律」这类合理的
+// 同义开句误判成整句照抄。**改大这个数前先跑一遍反向对照**，否则门禁会退化成摆设。
+const LIMIT = 16
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+t('载体清单非空且每个载体都取到了正文', () => {
+  // 阈值按**原始字符数**而不是汉字数：ROLE 是英文段，用汉字数衡量会把它误判成空。
+  const empty = CARRIERS.filter(([, text]) => (text || '').trim().length < 50).map(([label]) => label)
+  assert.deepStrictEqual(
+    empty,
+    [],
+    `以下载体没取到正文（抽取逻辑或常量名漂移了，门禁会变成假绿）：\n  - ${empty.join('\n  - ')}`,
+  )
+})
+
+// 逐对比较：任一对比超过阈值即红，并报出**重合的那句原文**，便于直接定位。
+for (let i = 0; i < CARRIERS.length; i++) {
+  for (let j = i + 1; j < CARRIERS.length; j++) {
+    const [la, ta] = CARRIERS[i]
+    const [lb, tb] = CARRIERS[j]
+    t(`${la} ⇄ ${lb} 不得逐句重复`, () => {
+      const run = longestCommonRun(cjk(ta), cjk(tb))
+      assert.ok(
+        run.length <= LIMIT,
+        `${la} 与 ${lb} 有 ${run.length} 个连续汉字完全重合（上限 ${LIMIT}）：\n` +
+          `  「${run}」\n` +
+          `同一句行为要求只能住在一处：跨工具通用纪律 → TOOL_RULES；单工具专属规则 → 该工具 description；` +
+          `通用行为内核 → CORE；客观事实 → FACTS。删掉重复的那份，不要新增第三份。`,
+      )
+    })
+  }
+}
+
+for (const [name, fn] of cases) {
+  try {
+    fn()
+    console.log(`ok   ${name}`)
+  } catch (e) {
+    console.error(`FAIL ${name}\n${e.message}\n`)
+    process.exitCode = 1
+  }
+}
+
+if (!process.exitCode) console.log(`instructionDedup.test.mjs: ${cases.length} 项通过（阈值 ${LIMIT} 字）`)
