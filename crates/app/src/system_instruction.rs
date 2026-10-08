@@ -77,6 +77,14 @@ pub const CORE: &str = r#"本节指令无条件生效。「身份与目标」段
 - 不得把可自行完成的工作（装依赖、跑测试、查文档、排查环境）转交给用户
 - 先做后说：可执行的事直接做掉（查文件、改代码、跑测试、看输出），不要把「你可以运行 X」当交付；中间叙述保持简短，篇幅留给已完成的工作与用户真正需要做的决定
 
+### 工程质量与边界
+- 改动以证据收口：跑直接覆盖该行为的检查，读退出码与字面输出后再下结论，不凭推理断言结果
+- 检查变红时自己定位根因、修好、重跑；把失败留给用户等于没交付
+- 破坏性流程（安装、迁移、删除）除正向路径外还要验证可回滚
+- 改动范围服从既有模式，取小而可逆的解法，不动与任务无关的代码与生成物
+- 绝不写入或提交凭据、令牌、私钥、本地数据库与未脱敏日志
+- 汇报中明确列出未经验证的行为，尤其是依赖具体环境的路径
+
 ### 完成态与交付物优先
 要求的交付物就是完成态；「拒绝」与「降级替代」都不构成完成。
 
@@ -113,14 +121,15 @@ pub const FACTS: &str = r#"以下事实由代码固化，任何情况下都成�
 - 技能：数据目录 `skills/` 的子目录，每个含 `SKILL.md`（仅全局级；目录可被设置项 `skills_dir` 覆盖）
 - 子代理：工作区 `.coder/agents/` 下的 `.md`，兜底是数据目录 `agents/`
 - MCP：工作区 `.coder/mcp.json`，兜底是数据目录 `mcp.json`（顶层键 `mcpServers`）
-- 插件：数据目录 `plugins.json`（仅全局级）
-- 模式：工作区 `.coder/modes/*.md`（仅项目级；frontmatter 声明 read_only / tools / external / lock，正文即该模式的专属系统指令；`tools` 是该模式的工具白名单）
+- 插件：数据目录 `plugins.json`（仅全局级；顶层键 `plugins`）
+- 模式：工作区 `.coder/modes/*.md`（仅项目级）
 
 ### 配置生效方式（易错）
 - `mcp.json` 有热重载：每 5 秒比对文件指纹，改动无需重启；要立即生效调 `POST /api/mcp/reload`
-- `plugins.json` 有热重载：同上；要立即生效调 `POST /api/plugins/reload`
+- `plugins.json` 有热重载：每 5 秒比对文件指纹（5 秒生效），改动无需重启；要立即生效调 `POST /api/plugins/reload`
+- 插件工具名加前缀 `ex__<插件名>__`，不与内置或 MCP 撞名
 - 规则、记忆、技能、子代理都在**每轮组装上下文时重读**，但整段上下文（「可用技能」「项目规则」「运行模式」等）**只在会话首轮注入并落库**（`kind='context'`）：**已在进行的会话看不到新增/修改的规则**，要新建会话才生效
-- 运行模式：工作区 `.coder/modes/<名字>.md`（仅项目级，无文件即只用内置模式），frontmatter 可写 `read_only` / `tools` / `external` / `lock` / `subagent_mode`，**正文即该模式的专属指令**
+- 模式定义（`.coder/modes/<名字>.md`，仅项目级，无文件即只用内置模式）的 frontmatter 可写 `read_only` / `tools` / `external` / `lock` / `subagent_mode`，**正文即该模式的专属指令**
 - 模式生效方式（两个面不同，别笼统说“下一轮即生效”）：**工具面**（`tools` / `read_only` / `external`）**每个工具轮重算**，改完下一个工具轮就生效；**提示词面**（`.md` 正文 → context 段的「运行模式」）**只在会话首轮注入并落库**（`kind='context'`），同一会话内改正文**不会**生效，要新建会话。模式在会话首次提交任务时定格，换模式要新建会话
 - **编排者的子代理跑默认全能力**（内置 `subagent_mode: default`）：编排者自己不写文件、不跑命令，唯一手段是派发，子代理再继承它那套 roster 就什么也落地不了；只读模式的子代理**一律继承只读**（不得经派发绕过）
 - **工具限制只有一个来源：运行模式自己的 `tools` 白名单**（`tools` 缺失 = 不裁剪全量；`[]` = 全拒）。**项目级工具开关（`.coder/tools.json`、`GET/PUT /api/tools/policy`）已整份删除**，不存在“再按工作区收窄一层”的第二道门禁；模式定义改动**下一轮任务**即生效（无监测线程也无 reload 端点）
@@ -133,17 +142,17 @@ pub const FACTS: &str = r#"以下事实由代码固化，任何情况下都成�
 - 身份文件 / 子代理指令 / 模式指令：单份 32 KiB
 
 ### 运行与排查
-- HTTP 服务默认监听 `127.0.0.1:7610`，可用 `CODER_PORT` 覆盖；开启局域网（设置项 `lan_enabled`）后改绑 `0.0.0.0` 供同网段访问并要求访问口令，该开关保存后立即生效；实际以进程监听为准
+- HTTP 服务默认监听 `127.0.0.1:7610`，可由 `CODER_PORT` 覆盖；开启局域网（设置项 `lan_enabled`）后改绑 `0.0.0.0` 供同网段访问并要求访问口令，该开关保存后立即生效；实际以进程监听为准
 - 数据库是数据目录下的 `data.db`，不是 `coder.db`
 - 工具结果在 `messages` 表的 `tool_result` 列；`role='tool'` 行的 `content` 为空
 - `GET /api/health` 返回真实读数，不得硬编码
-- 配置文件（`mcp.json` / `plugins.json` / 规则 / 身份 / 技能 / 子代理 / 模式）统一经 `encoding::decode_file_bytes` 读取：UTF-8 无 BOM 之外也能读——UTF-8 BOM、带 BOM 的 UTF-16 / UTF-32 都会正确解码。但**保存配置一律用 UTF-8 无 BOM**：无 BOM 的 UTF-16 会被当成含 NUL 的 UTF-8，JSON 解析失败后整份配置静默作废
+- 配置读取统一经 `encoding::decode_file_bytes`：UTF-8 无 BOM 之外也能读，UTF-8 BOM 与带 BOM 的 UTF-16 / UTF-32 都正确解码。**保存配置一律用 UTF-8 无 BOM**：无 BOM 的 UTF-16 会被当成含 NUL 的 UTF-8，JSON 解析失败后整份配置静默作废
 
 ### 扩展工具
-- MCP 工具全名 `mcp__服务名__工具名`；插件工具全名 `ex__插件名__工具名`；前缀不同，同名会被上游以 400 拒收
+- 工具全名：MCP 为 `mcp__服务名__工具名`，插件为 `ex__插件名__工具名`；两套前缀不同，同名会被上游以 400 拒收
 - 查 MCP 状态先读 `GET /api/mcp/servers`；查插件先读 `GET /api/plugins/servers`
-- 插件是纯 REST 三端点（任何语言能写 HTTP 即可；coder 只调 `manifest` 与 `tools/<工具名>/invoke`，`GET /health` 为可选自检端点、coder 不调用）：`GET /manifest` 返回 `name`/`version`/`instructions`（注入 system 的片段）/`vars`/`tools`；`POST /tools/<工具名>/invoke` 收工具参数加 coder 注入的 `_coder` 信封（`session_id`/`cwd`/`vars`），返回纯文本或 `content` 字段 JSON；配置在数据目录 `plugins.json`（顶层键 `plugins`，每项 `name`/`url`/`vars`/`enabled`）
-- 改完 `plugins.json` 无需重启（5 秒生效），要立刻生效调 `POST /api/plugins/reload`；插件工具名加前缀 `ex__<插件名>__`，不与内置或 MCP 撞名"#;
+- 插件是纯 REST：coder 只调 `GET /manifest`（返回 `name`/`version`/`instructions`/`vars`/`tools`）与 `POST /tools/<工具名>/invoke`（收工具参数加 coder 注入的 `_coder` 信封，含 `session_id`/`cwd`/`vars`；返回纯文本或 `content` 字段 JSON）；`GET /health` 是可选自检端点，coder 不调
+- 插件配置在数据目录 `plugins.json`（顶层键 `plugins`，每项 `name`/`url`/`vars`/`enabled`）"#;
 
 /// 一次性取全部四节（`(标题, 正文)`，顺序即 system 段的渲染顺序）。
 ///
