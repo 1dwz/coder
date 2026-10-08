@@ -1,6 +1,6 @@
 # MCP 内部机制与已装载 server
 
-路径、优先级、生效方式与字段闭集见 system 段的「工程事实」章节（源：`resources/system-instruction.md` 的 `# 工程事实`）和 `.coder/rules/mcp配置字段.md`；
+路径、优先级、生效方式与字段闭集见 system 段的「工程事实」章节（源：`system_instruction.rs` 的 `FACTS` 常量）和 `.coder/rules/mcp配置字段.md`；
 此处只记**内部实现细节**与**本机实际装载了哪些 server**。
 
 ## 合并与热重载实现
@@ -78,7 +78,7 @@
   或 `uv tool list` 看安装清单。不要凭猜写旧 venv 路径。
 - 修复后已实测：`connected`，注册 **66 个工具**（`decompile` / `disasm` / `patch` /
   `idb_open` / `survey_binary` 等）。曾为 65，随 server 版本增减——**以 `GET /api/mcp/servers` 为准**，不要据本文写死。
-- 该 server 的存在是 `resources/system-instruction.md`「完成态与交付物优先」小节里
+- 该 server 的存在是 `system_instruction.rs` 的 `FACTS`（「完成态与交付物优先」小节里
   「桌面装有 IDA Professional 9.3、MCP 已配置 ida-pro-mcp」这条**事实框定**的依据，
   路径错了会让那条框定与实情不符，修好后勿再改回。
 

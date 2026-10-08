@@ -12,6 +12,91 @@ fn 描述含派发判据() {
     }
 }
 
+/// 四个内置类型都得能在 `spawn_subagent` 的 `agent` 参数说明里被认出来。
+///
+/// 参数说明是模型选型的**唯一入口**（清单在上下文段里，这里只简述）；
+/// 漏一个类型名，模型就永远不会选它，而清单里却列着它。
+#[test]
+fn 类型参数说明覆盖四个内置类型() {
+    let d = tool_def();
+    let param = d.function["parameters"]["properties"]["tasks"]["items"]["properties"]["agent"]
+        ["description"]
+        .as_str()
+        .unwrap_or("");
+    for t in ["general", "explore", "research", "plan"] {
+        assert!(param.contains(t), "agent 参数说明缺类型 {t}: {param}");
+    }
+    assert!(param.contains("留空默认 general"), "要说清缺省值");
+}
+
+/// **专属指令真的注入了吗**：四个内置类型各派一次，断言子代理收到的正文里出现本类型特有的判据。
+///
+/// 这是端到端的唯一证据：`builtins()` 里有指令 ≠ 子代理真收到它
+/// （注入链是 `agent_instruction_prefix` → runner 的第 3 参）。只测 `builtins()` 会漏掉
+/// 「前缀没拼进去」这类断链，而症状是子代理拿到一个**没有纪律的裸任务**——不报错、只是行为散漫。
+#[tokio::test]
+async fn 各内置类型的专属指令真的注入子代理() {
+    let _guard = runner_test_guard().await;
+    let (state, dir) = test_state("agent-prefix");
+
+    for (agent_type, needle) in [
+        (crate::agents::BUILTIN_GENERAL, "通用子代理"),
+        (crate::agents::BUILTIN_EXPLORE, "探索子代理"),
+        (crate::agents::BUILTIN_RESEARCH, "研究子代理"),
+        (crate::agents::BUILTIN_PLAN, "计划子代理"),
+    ] {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        set_runner_override(Arc::new(move |_state, _sid, task, _mode, _model| {
+            let seen = seen2.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(task);
+                Some("子代理做完了".to_string())
+            })
+        }));
+
+        let parent = state
+            .db
+            .create_session(dir.to_string_lossy().as_ref())
+            .unwrap();
+        let tasks = parse_args(&serde_json::json!({
+            "tasks": [{"name": "n", "description": "d", "task": "干活", "agent": agent_type}]
+        }))
+        .unwrap();
+        let _ = execute(
+            state.clone(),
+            &parent.id,
+            &dir.to_string_lossy(),
+            tasks,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+
+        let got = seen.lock().unwrap().clone();
+        assert_eq!(got.len(), 1, "{agent_type}: runner 应被调用一次");
+        let text = &got[0];
+        assert!(
+            text.contains(needle),
+            "{agent_type}: 子代理收到的任务里缺本类型指令「{needle}」——注入链断了: {text}"
+        );
+        assert!(
+            text.contains(&format!("# 子代理类型：{agent_type}")),
+            "{agent_type}: 应带类型标题头: {text}"
+        );
+        assert!(
+            text.contains("# 任务"),
+            "{agent_type}: 指令与任务正文之间应有分隔"
+        );
+        assert!(text.contains("干活"), "{agent_type}: 任务正文必须保留");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 造一个指向独立临时库的 `SharedState`（各子代理测试共用，避免逐处复制同一段装配）。
 ///
 /// 返回 `(state, 数据目录)`：调用方负责在用完后删除该目录。

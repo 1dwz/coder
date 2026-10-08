@@ -45,7 +45,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`agents.rs` | 能做什么 | 不管权限（权限在 `pipeline`） |
 | 能力门禁 | `run_mode.rs`、`preset.rs`、`tool_policy.rs`、`tools/pipeline.rs` | **能不能做** | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `system_prompt.rs`、`system_instruction.rs`、`core_directives.rs`、`tool_instructions.rs`、`hard_facts.rs`、`identity.rs`、`rules/`、`resources/*.md` | 模型看到什么 | 三层归属见 `.coder/rules/系统指令构建.md` |
+| 提示词 | `system_prompt.rs`、`system_instruction.rs`、`core_directives.rs`、`tool_instructions.rs`、`hard_facts.rs`、`identity.rs`、`rules/` | 模型看到什么 | 三层归属见 `.coder/rules/系统指令构建.md`；四节正文是 `system_instruction.rs` 的代码常量 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
 

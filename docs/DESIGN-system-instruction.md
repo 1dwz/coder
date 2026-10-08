@@ -1,79 +1,110 @@
-# 设计：内置系统指令（resources/*.md）
+# 设计：内置系统指令（四节代码常量）
 
 > 时效定位：本文只解释**分层与段序为何这样定**，以及预算为何取 0。
 > 完整段序、新增/修改指令的步骤、测试护栏清单与「验证送达」的方法，权威在
-> `.coder/rules/系统指令构建.md`；正文本身在两份内置 markdown
-> （`resources/system-instruction.md` / `tool-instructions.md`）。两边不一致时以代码与该规则为准
+> `.coder/rules/系统指令构建.md`；正文本身在 `crates/app/src/system_instruction.rs`
+> 的四个常量（`ROLE` / `CORE` / `TOOL_RULES` / `FACTS`）。两边不一致时以代码与该规则为准
 > （本文不重复其内容，只引用）。
 
 ## 目标
 
-系统提示词固定部分保持三分层：内置 markdown 的 `# 身份与目标` 承载身份/人格/方法论
-（**可被外部文件整段替换**），行为指令在 `# 核心指令`、客观事实在 `# 工程事实`
-（两者**不可被替换**），跨工具通用纪律在另一份 markdown 的 `# 工具指令规则`；
+系统提示词固定部分保持三层：`ROLE` 承载身份/人格/方法论（**可被外部文件整段替换**），
+行为指令在 `CORE`、客观事实在 `FACTS`（两者**不可被替换**），跨工具通用纪律在 `TOOL_RULES`；
 动态信息由运行时按工作区组装。
 
-工具**专属**规则不写进指令文件，而是**下沉到各工具的 `description`**——它们随请求的 `tools`
+工具**专属**规则不写进这些常量，而是**下沉到各工具的 `description`**——它们随请求的 `tools`
 字段原生下发，只在模型真正看到该工具时出现，避免 system 文字里堆砌用不上的纪律。
 
-## 固定提示词
+## 载体：代码常量（不是随附 markdown）
 
-文件：`crates/app/resources/system-instruction.md`（身份 / 核心指令 / 工程事实）与
-`crates/app/resources/tool-instructions.md`（工具指令规则）。
+正文是 `system_instruction.rs` 的 `pub const`。历史沿革与理由：
 
-- 用行首 `# `（一级标题）分节；正文为两标题之间的文本（去首尾空白）。
-- `system-instruction.md` 必须含 `# 身份与目标` / `# 核心指令` / `# 工程事实` 三节且均非空；
-  `tool-instructions.md` 只含 `# 工具指令规则` 一节。未知一级标题、重复标题、空节 → 解析 `Err`。
-- 身份段承载身份、人格、工作风格与方法论；无长度上限，**不做内容校验**（仅要求非空）。
-- **行为指令不得写进身份段**：它可被 `.coder/system.md`（或 `.pi/system.md`）整段替换，写进去等于「一次替换即永久丢失」。
-  必须无条件生效的内容放 `# 核心指令` / `# 工程事实` / `# 工具指令规则`。
-- **改文案必须重新构建**：两份 md 经 `include_str!` 编译期内嵌，改文件本身不生效。
-- 硬红线（有测试断言）：正文不得出现反斜杠 `\` 与时间词。
-- 分节正文内不得出现行首 `# `（`### ` 子标题不受影响），否则会被当作未知一级标题拒绝。
+- 最早是 XML + 两个 Rust 常量模块；
+- 2026-10-07 改为 `resources/system-instruction.md` + `tool-instructions.md`，经 `include_str!` 内嵌；
+- 2026-10-08 **改回代码常量**并删除 `crates/app/resources/` 目录。
+
+改回的理由（那次 md 设计的实际代价）：
+
+- **两步操作容易漏**：改 md 不重建就静默不生效，而「md 是纯文本，不用构建吧」是很自然的误判；
+- **多一个解析器**：为从 md 里取节而写了手写分段器与一套契约校验（未知标题 / 重复标题 / 空节），
+  而这些错误在代码常量下**根本不可能发生**（常量名即节名，引用不存在的节编译不过）；
+- **「哪边是权威」的歧义**：md 与读取器注释两处都描述结构时，读的人得先判断谁说了算。
+
+现在：单一来源、无解析、无契约校验代码；硬红线（无反斜杠、无时间词、身份段不含行为要求）
+仍由测试守。
+
+- 四节均非空、标题互不重复：`system_instruction.rs::tests::四节均可取到且非空` / `节标题互不重复`。
+- 硬红线：`正文无反斜杠` / `正文无时间戳` / `身份段不含行为要求` / `工具规则不含专属小节`。
 - `.coder/system.md`（优先）、`.pi/system.md`（pi 兼容兜底）或全局 `system.md` 仍可替换身份段。
-- `.coder/system_append.md`（优先）、`.pi/system_append.md`（pi 兼容兜底）或全局追加文件仍作为「## 自定义指令」段紧跟身份段注入。
+- `.coder/system_append.md`（优先）、`.pi/system_append.md`（pi 兼容兜底）或全局追加文件仍作为
+  「## 自定义指令」段紧跟身份段注入。
 
 ## SystemPromptBuilder
 
 `system_prompt.rs::build_system` 按固定顺序放入 system：
 
-1. `## 身份与目标`（外部身份覆盖 > 内置 md 的身份段默认）
-2. `## 核心指令`（读 `system-instruction.md` 的 `# 核心指令`）
-3. `## 工具指令规则`（读 `tool-instructions.md` 的 `# 工具指令规则`）
+1. `## 身份与目标`（外部身份覆盖 > `system_instruction::ROLE`）
+2. `## 核心指令`（`CORE`）
+3. `## 工具指令规则`（`TOOL_RULES`）
 4. `## 自定义指令`（可选，`.coder/system_append.md` / `.pi/system_append.md`）
 5. `## 运行环境`（cwd / OS）
-6. `## 工程事实`（读 `system-instruction.md` 的 `# 工程事实`）
+6. `## 工程事实`（`FACTS`）
 7. 显式调用方追加的 system 段（`with_section`）
 
 顺序由编号注释与测试双重固化（`核心指令段位置` 断言 身份<核心<工具规则<运行环境；
 `工程事实段位于运行环境之后`），调整即破坏 KV cache 前缀复用。
-`with_identity` / `with_instruction` / `SystemInstruction` 保留为兼容接口。
+
+`with_identity` 保留（外部身份入口）。`with_instruction` / `SystemInstruction` **已删除**：
+它们是为「从文件加载的默认身份」准备的注入点，身份改为代码常量后没有消费者，
+留着只会让人以为还有一个外部指令入口。
 
 ## 工具专属规则下沉
 
-以下纪律写在各工具 `ToolDef.description`（不在指令文件里）：
+以下纪律写在各工具 `ToolDef.description`（不在四节常量里）：
 
 - `update_plan`：复杂任务先建 ≥2 步计划、每完成一步就更新、同一时刻只能一个 `in_progress`。
 - `finish_task`：只有调用才收尾、已交付或确实无法继续才调用、有未完成工作时禁止调用。
 - `spawn_subagent`：2 个及以上可并行的独立子任务才派发；一次命令能解决的并行用多条 `run_command`。
 - `run_command`：反复试错/多步/超过一行的命令，先 `write_file` 落临时脚本再**同轮**执行。
 
+## 内置子代理（四类）
+
+子代理的**专属指令**也是代码常量，在 `crates/app/src/agents.rs`：
+
+| 类型 | 只读 | 职责 | 与其它类型的区分点 |
+| --- | --- | --- | --- |
+| `general` | 否 | 通用执行者，能读写文件与执行命令 | **唯一能动手改东西**的类型 |
+| `explore` | 是 | 广度优先定位「东西在哪」 | 要答案（路径:行号），不要分析报告 |
+| `research` | 是 | 深度调研、多来源对比、根因定位 | 要证据链（区分事实与推断） |
+| `plan` | 是 | 产出可执行方案（步骤/依赖/验收判据/风险） | 交付物是计划本身，不动手实现 |
+
+- 四个类型**各有专属指令且互不重复**（`agents.rs::tests::内置四类各有专属指令且互不重复`）：
+  两段指令逐字相同意味着「两个类型其实是一个」，而清单里却让模型以为自己有得选。
+- 三个只读类型的 `tools` 建议只含 `read_file` / `list_dir` / `search_code`
+  （`只读类型的工具建议不含写与执行类`）。**它是提示不是门禁**：真正的裁剪靠运行模式与
+  `.coder/tools.json`，用户文档 `docs/USAGE-agents.md` 明确写着这一点，不得含糊。
+- `render_catalog` 开头给**选型指引**（「要改文件 → general / 只要知道在哪 → explore / …」）：
+  只列名字与描述时，模型倾向于全选 `general`（它看起来最通用），于是把「查个符号在哪」
+  也派成一次完整执行——多花时间还更容易改出意外。
+- `plan` 类型与运行模式的内部模式 `plan` **同名但不同轴**：前者是「用哪种子代理」，
+  后者是「本次任务的能力边界」。两者不会互相解析（子代理类型只在子代理表里查）。
+
 ## 动态上下文
 
 首轮 user context 继续保留并由 `agent/mod.rs::build_system_prompt` 组装，**按登记顺序**包括：
 
 - 可用 skills
-- 子代理协作（仅在 `spawn_subagent` 真的会下发时注入）+ 可用子代理类型清单
+- 子代理协作（仅在 `spawn_subagent` 真的会下发时注入）+ 四类内置与自定义类型清单
 - 项目规则（`AGENTS.md` + `.coder/rules/`）
 - 工作区记忆索引（只列文件名 + 修改时间，**不注入正文**）
 - 工作区根目录一层清单
 - MCP 连接状态（**仅在有未连接 server 时**）
 - 插件指令片段
-- 运行模式（**仅只读时**）、工作区目录不存在提示（**仅目录确实不在时**）、
+- 运行模式（**仅非默认时**）、工作区目录不存在提示（**仅目录确实不在时**）、
   项目工具白名单（**仅有裁剪时**）
 
-MCP、memory、plugin 功能和工具 schema 不删除。工具及其专属规则仍通过请求的 `tools` 字段传递，
-不重复写入 system。
+模式 `external = false`（极简）时，**前四类外部来源的段一律不注入**（技能 / 子代理协作 /
+MCP 状态 / 插件指令），与「外部工具不下发」同一判据。
 
 完整段序、各段优先级与新增指令的流程见 `.coder/rules/系统指令构建.md`（权威）；本节只保留
 「为什么分三层」的设计意图。
@@ -98,13 +129,14 @@ MCP、memory、plugin 功能和工具 schema 不删除。工具及其专属规�
 - 身份：`.coder/system.md` → `.pi/system.md` → 全局 `system.md`
 - 追加段：`.coder/system_append.md` → `.pi/system_append.md` → 全局 `system_append.md`
 
-项目规则、skills、agents、memory、MCP 和 plugin 的原有收集与工具链保持不变。
+项目规则、技能、子代理、记忆、MCP 和插件的收集与工具链保持不变。
 
 ## 验证
 
-保留 md 分段器的结构测试，更新 system prompt 测试以验证：
-
-- 身份段和运行环境仍存在；核心指令 / 工具指令规则 / 工程事实三段均送达；
-- 外部身份覆盖和追加位置不变；
+- `system_instruction.rs` / `core_directives.rs` / `tool_instructions.rs` / `hard_facts.rs` 的
+  结构测试：四节非空、标题不重复、无红字、身份段不含行为要求。
+- `system_prompt.rs`：身份段与运行环境仍在；三节（核心/工具规则/工程事实）均送达且不依赖身份段；
+  外部身份覆盖与追加位置不变；system 段不含工具清单与技能清单；逐字节稳定。
+- `agents.rs`：四类内置存在、各有专属指令且互不重复、只读类型不含写类工具、清单有选型指引。
 - 动态 context 默认不裁剪（预算取 0；预算为正时按优先级整段丢弃的行为仍有用例）；
-- skills、rules、memory、MCP、plugin、agents 链路仍可使用。
+  skills、rules、memory、MCP、plugin、agents 链路仍可使用。

@@ -36,7 +36,7 @@ cd frontend->npm test->npm run test:e2e->npm run build.
 # Pake 前端壳
 
 - 图标 assets\app-icon.ico(换图标重跑打包);dist\pake 只留 Coder.msi,删 Coder.exe;服务端 dist\coder\coder.exe.
-- 脚本 D:\MyFiles\workspace\skills\pake-webapp\scripts\build-pake.ps1(pi 技能库,非 coder 技能目录);coder 生效技能 0(skills_dir='' ,%APPDATA%\coder\skills 无,GET /api/skills).
+- 脚本 D:\MyFiles\workspace\skills\pake-webapp\scripts\build-pake.ps1(pi 技能库,非 coder 技能目录;coder 的实际技能目录与生效数以 .coder/memory/skills-subsystem.md 为准,勿在本文件复制其值).
 - 执行前存 dist\coder\coder.exe 哈希,构建后比对.
 - 冷编译约 3.3 分钟(用 run_background);Coder.msi 约 3.4 MB.
 - 先注入 MSVC 环境(`C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat`):`cmd /c call "C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && set` 逐行按首个 `=` 切分写入进程环境,再设 `$env:RUSTUP_TOOLCHAIN='stable-x86_64-pc-windows-msvc'` 与 `$env:PAKE_USE_CN_MIRROR='1'`。

@@ -1,6 +1,7 @@
 # MCP 配置字段
 
-位置/生效见 system 段工程事实(`resources/system-instruction.md` 的 `# 工程事实`，读取器 `hard_facts.rs`)
+位置/生效见 system 段工程事实（`crates/app/src/system_instruction.rs` 的 `FACTS` 常量，
+读取器 `hard_facts.rs`）
 
 字段(多写忽略; `mcp/mod.rs::McpServerConfig`):
 - `command`:stdio 子进程 / `url`:streamable HTTP,二选一

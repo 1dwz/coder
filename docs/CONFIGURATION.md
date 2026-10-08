@@ -244,47 +244,43 @@ system 段固定顺序：
 
 | 段 | 内容 | 来源 |
 | --- | --- | --- |
-| `## 身份与目标` | 你是谁、目标 | `resources/system-instruction.md` 的 `# 身份与目标`（或被 `.coder/system.md` / `.pi/system.md` 覆盖） |
-| `## 核心指令` | 行为内核：必须做什么、禁止什么 | `resources/system-instruction.md` 的 `# 核心指令`（**内置，不可被外部文件覆盖**） |
-| `## 工具指令规则` | 跨工具通用调用纪律（同轮批量 / 按序执行 / 真依赖分轮） | `resources/tool-instructions.md`（**内置，不可被外部文件覆盖**；工具专属规则见各工具 `description`） |
+| `## 身份与目标` | 你是谁、目标 | `system_instruction::ROLE`（**代码常量**；或被 `.coder/system.md` / `.pi/system.md` 覆盖） |
+| `## 核心指令` | 行为内核：必须做什么、禁止什么 | `system_instruction::CORE`（**内置，不可被外部文件覆盖**） |
+| `## 工具指令规则` | 跨工具通用调用纪律（同轮批量 / 按序执行 / 真依赖分步） | `system_instruction::TOOL_RULES`（**内置，不可覆盖**；工具专属规则见各工具 `description`） |
 | `## 自定义指令` | 项目/全局追加指令（可选） | `.coder/system_append.md` / `.pi/system_append.md` |
 | `## 运行环境` | 工作目录 / 操作系统 | 内置（动态但每会话稳定） |
-| `## 工程事实` | 路径、上限、生效方式 | `resources/system-instruction.md` 的 `# 工程事实`（**内置，不可被外部文件覆盖**） |
+| `## 工程事实` | 路径、上限、生效方式 | `system_instruction::FACTS`（**内置，不可被外部文件覆盖**） |
 | 额外 system 段 | 显式调用方追加内容 | `with_section` |
 
 段序由 `system_prompt.rs::build_system` 的编号注释固化，并有测试守着，调整即破坏 KV cache 前缀复用。
-三层职责互斥：身份/人格/方法论在身份段（可替换），行为指令在 `# 核心指令`（工具**专属**规则下沉到各工具
-`description`），客观事实在 `# 工程事实`；同一句话只能属于一层，不得重复书写。
+三层职责互斥：身份/人格/方法论在身份段（可替换），行为指令在 `CORE`（工具**专属**规则下沉到各工具
+`description`），客观事实在 `FACTS`；同一句话只能属于一层，不得重复书写。
 
 可编程覆盖（供以 coder 作内嵌助手的场景）：`with_identity`（身份正文）、
 `with_section`（追加系统段）、`with_context_section`（追加上下文段）、
 `push_context_section_priority`（指定优先级的上下文段）。覆盖只改动对应段，不破坏分段顺序与逐字节稳定性。
 
-#### 1.4.1 内置系统指令（resources/*.md）
+#### 1.4.1 内置系统指令（crates/app/src/system_instruction.rs）
 
-system 段的固定文案收敛到**两份内置 markdown**，编译期 `include_str!` 进 exe，是系统指令的**唯一来源**：
+system 段的固定文案是 `crates/app/src/system_instruction.rs` 里的**四个代码常量**，编译进 exe，
+是系统指令的**唯一来源**：
 
-- 文件：`crates/app/resources/system-instruction.md`（身份 / 核心指令 / 工程事实，按行首 `# ` 分节）与
-  `crates/app/resources/tool-instructions.md`（工具指令规则）。改文案无需动 Rust 代码，但**必须重新构建才生效**——见下条。
-- 结构：`system-instruction.md` 必须含 `# 身份与目标` / `# 核心指令` / `# 工程事实` 三节且均非空；
-  `tool-instructions.md` 只含 `# 工具指令规则` 一节。解析器拒绝未知一级标题、重复标题与空节。
+- 四节：`ROLE`（身份与目标，可被外部文件整段替换）/ `CORE`（核心指令）/ `TOOL_RULES`（工具指令规则）/
+  `FACTS`（工程事实）。三个读取器 `core_directives.rs` / `tool_instructions.rs` / `hard_facts.rs`
+  只提供 `body()` 与 `TITLE`。
+- **改文案 = 改 Rust 源码**（曾经是随附 markdown + `include_str!`，已于 2026-10-08 删除，
+  `crates/app/resources/` 目录一并移除）：不再有「改了 md 忘了重建」这个坑，也没有分段解析器。
 - **工具专属规则下沉到工具 `description`**：`update_plan` / `finish_task` / `spawn_subagent` / `run_command` 等
-  工具的专属纪律写在各自 `ToolDef.description`（随请求的 `tools` 字段原生下发）；`# 工具指令规则` 只保留
-  **跨工具通用纪律**（同轮批量调用、按序执行、真依赖分轮、参数完整）。
-- **生效方式（反直觉，最容易踩）**：两份 md 经 `include_str!`（`system_instruction.rs::BUILTIN_MD` / `TOOL_MD`）
-  **编译期内嵌**进 exe，**改文件本身不生效**，必须 `pwsh ./build.ps1 -SkipFrontend` 重建并等看门狗重启。
-  判据：`[Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes('dist/coder/coder.exe')).Contains('<本次写入的字面量>')`
-  必须为 `True`。
-- 身份段正文**不做内容校验**（仅要求非空）；核心指令 / 工程事实 / 工具规则的正文由契约校验存在性与非空。
-- 分节正文内不得出现行首 `# `（`### ` 子标题不受影响），否则会被当作未知一级标题拒绝。
-- 解析：`crates/app/src/system_instruction.rs` 提供手写分段器；三个读取器
-  `core_directives.rs` / `tool_instructions.rs` / `hard_facts.rs` 只提供 `body()`（内容单一来源是 md）。
-- **无运行时外部覆盖**：不再读取项目级/全局同名文件。
+  工具的专属纪律写在各自 `ToolDef.description`（随请求的 `tools` 字段原生下发）；`TOOL_RULES` 只保留
+  **跨工具通用纪律**（同轮批量调用、按序执行、真依赖分步、参数完整）。
+- 契约由测试守：四节非空、标题互不重复、正文**无反斜杠**、**无时间词**、身份段不含行为要求、
+  工具规则不含专属小节。硬红线不满足即测试红（无需运行时解析报错）。
+- **无运行时外部覆盖**：不读取任何同名文件。身份与追加段是仅有的两个外部入口（见下）。
 
 **身份与追加段**（保留/新增的少量外部入口）：
 
 - `.coder/system.md`：默认身份文件（**最高优先** → `.pi/system.md`（pi 兼容）→ 全局 `<数据目录>/system.md` 兜底），
-  整段正文覆盖内置 md 的 `# 身份与目标`，注入 system「## 身份与目标」段。
+  整段正文覆盖内置 `ROLE`，注入 system「## 身份与目标」段。
 - `.pi/system.md`：**pi 兼容**的项目级身份文件；`.coder/system.md` 缺失（或全为空白）时生效。
 - `.coder/system_append.md`：系统指令追加段（**最高优先** → `.pi/system_append.md`（pi 兼容）→ 全局
   `<数据目录>/system_append.md` 兜底），整段正文作为「## 自定义指令」段**紧跟角色段（身份与目标）之后**注入。
@@ -1188,10 +1184,12 @@ CLI 模式跳过 HTTP 服务启动，同步等待任务执行到终态：
 主 agent 通过内置工具 `spawn_subagent` 把**可并行的独立子任务**派发给独立子代理执行：每个子代理拥有独立子会话（标题为 `[子代理] {name}`）与全部工具集，与主会话共享同一工作目录，执行结果以 JSON 回填主会话，全程无人值守。
 
 子任务有字段 `agent`（**子代理类型**，决定「哪种子代理」）。
-类型注册表见 `crates/app/src/agents.rs`：内置 `general`（通用子代理）与 `research`（研究分析子代理，只读+证据链），
+类型注册表见 `crates/app/src/agents.rs`：内置四类——`general`（通用，能读写与跑命令）、`explore`（只读快速定位）、
+`research`（只读深度调研，带证据链）、`plan`（只读产出可执行方案），
 并支持 `.coder/agents/<类型名>.md`（工作区优先）与 `<数据目录>/agents/`（全局）自定义。文件用 frontmatter
 元数据 `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令。类型不存在时回落 `general` 并记 warn。
-清单 API：`GET /api/agents?cwd=|session_id=`。详见 `docs/USAGE-agents.md`。
+只读类型的 `tools` 是**建议不是门禁**：真正的裁剪靠运行模式与 `.coder/tools.json`。
+清单 API：`GET /api/agents?cwd=|session_id=`。选型与四类分工详见 `docs/USAGE-agents.md`。
 
 ### 4.1 设计说明
 
@@ -1607,7 +1605,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 > 默认身份按 `<工作区>/.coder/system.md`（优先）→ `<工作区>/.pi/system.md`（pi 兼容）→ `<数据目录>/system.md`（兜底）取首个非空，都无则内置身份。
 > 系统指令追加段按 `<工作区>/.coder/system_append.md`（优先）→ `<工作区>/.pi/system_append.md`（pi 兼容）→ `<数据目录>/system_append.md`（兜底）取首个非空。
-> 系统指令固定文案内置于 `crates/app/resources/system-instruction.md` 与 `tool-instructions.md`（无运行时外部覆盖，见 §1.4.1）。
+> 系统指令固定文案是 `crates/app/src/system_instruction.rs` 的四个代码常量（无运行时外部覆盖，见 §1.4.1）。
 > 技能（Skills）无工作区级目录，仅全局 + 可经 `skills_dir` 覆盖。
 
 示例：

@@ -1,38 +1,35 @@
-//! 系统段的**硬事实**：不可丢失、不可被外部覆盖的工程事实（读取自 `resources/system-instruction.md`）。
+//! 系统段的**硬事实**：不可丢失、不可被外部覆盖的工程事实。
 //!
 //! # 内容来源
 //!
-//! 正文单一来源是 `resources/system-instruction.md` 的 `# 工程事实` 一节（编译期
-//! `include_str!` 内嵌，改文件必须重建）。本模块只做**读取**（[`body`]），不持有正文。
+//! 正文单一来源是 [`crate::system_instruction::FACTS`]（代码常量）。本模块只做**读取**
+//! （[`body`]），不持有正文。
 //!
 //! # 为什么单独成模块
 //!
 //! 系统段的内容按**可变性**分两类，必须分开存放：
 //!
-//! - **软内容（可替换）**：身份与人格，来自 `# 身份与目标` 一节，
+//! - **软内容（可替换）**：身份与人格，来自 [`crate::system_instruction::ROLE`]，
 //!   并可被 `<工作区>/.coder/system.md`（优先）、`<工作区>/.pi/system.md`（pi 兼容）或
-//!   `<数据目录>/system.md` **整段覆盖**。
-//!   它表达「这个智能体是谁」，属可配置项。
+//!   `<数据目录>/system.md` **整段覆盖**。它表达「这个智能体是谁」，属可配置项。
 //! - **硬事实（不可丢）**：各级配置路径、生效方式差异、各项上限等**运行期客观事实**。
 //!   模型缺了它们就会凭猜测操作（例如误以为 `plugins.json` 也会自动热重载、把端口猜成 3000）。
-//!   这类内容与身份是不同章节，**不受外部身份覆盖**——因为 `.coder/system.md` / `.pi/system.md` 只能整段替换身份段。
-//!
-//! 因此本模块的正文**只增不改语义**：它是编译进 exe 的 markdown 切片，任何情况下都会出现在 system 段里。
+//!   这类内容与身份是不同章节，**不受外部身份覆盖**。
 //!
 //! # 维护约定
 //!
-//! - 改端口、路径、字段名、常量值、命令或 API 端点后，**必须同步改 `resources/system-instruction.md`**。
+//! - 改端口、路径、字段名、常量值、命令或 API 端点后，**必须同步改
+//!   [`crate::system_instruction::FACTS`]**（正文住在代码里，改完必须重建才生效）。
 //! - 这里只放「无论如何都要让模型知道」的事实；能由工具返回的动态信息（时间、目录列表）不放。
 //! - 不含反斜杠：`system_prompt.rs::tests::系统指令无反斜杠无时间戳` 断言整个 system 段零反斜杠，
 //!   Windows 路径一律写正斜杠。
 
-/// 工程事实段标题（渲染为 `## {TITLE}`；同时是 `system-instruction.md` 的一级标题锚点）。
+/// 工程事实段标题（渲染为 `## {TITLE}`）。
 pub use crate::system_instruction::FACTS_TITLE as TITLE;
 
-/// 工程事实段正文（读内置 markdown；缺失即工程 bug）。
+/// 工程事实段正文。
 pub fn body() -> &'static str {
-    crate::system_instruction::builtin_section(TITLE)
-        .unwrap_or_else(|| panic!("内置 system-instruction.md 缺少 # {TITLE}（工程 bug）"))
+    crate::system_instruction::FACTS
 }
 
 #[cfg(test)]
@@ -135,6 +132,14 @@ mod tests {
             body().contains("各自独立解析"),
             "要说清两条轴独立解析（一处写错只影响它自己），否则模型会重写整份文件"
         );
+    }
+
+    /// 规模上限必须给对：它们是模型判断「这份规则/技能还能不能加」的依据。
+    #[test]
+    fn 硬事实给出规模上限() {
+        for must in ["64 KiB", "256 KiB", "60 条", "32 KiB"] {
+            assert!(body().contains(must), "硬事实缺少上限: {must}");
+        }
     }
 
     /// system 段断言零反斜杠，硬事实里的 Windows 路径必须用正斜杠占位。
