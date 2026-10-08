@@ -293,6 +293,25 @@ test('隐式闭合不得吞掉未闭合的 raw-text 元素', () => {
   assert.equal(isTruncatedHtml('<div><code>x</div>'), true)
 })
 
+// 为什么必须测这条（2026-10-08 真实浏览器实测抓到，Node 单测当时漏了）：
+// 正文里**提及** `<style>` / `<script>` 是高频写法（禁词清单），它们会被当成开标签压栈，
+// 而紧接着的 `</p>` / `</div>` 的 `lastIndexOf` 之后恰好坐着这两项 —— 保护就把
+// **合法的闭合标签**也拦了，栈永远清不掉 → 一张完全配平的卡片被判「已截断」。
+// 修法：只有真的开了块级内容的 pre/code 才拦；script/style 若没有对应闭合标签（只是被提及）不拦。
+test('正文里提及 style / script 标签名不得拦下合法闭合（曾把它误报为截断）', () => {
+  assert.equal(isTruncatedHtml('<p>不要写 <style> / <script></p>'), false)
+  assert.equal(isTruncatedHtml('<div class="fcon-note">禁止 <style> 与 <script>，也不要用 position</div>'), false)
+  // 真的开了块级 style 仍须能正常闭合
+  assert.equal(isTruncatedHtml('<div><style>a{b:c}</style></div>'), false)
+  // 真块级 style 后面的 div 漏写时仍必须报
+  assert.equal(isTruncatedHtml('<div><style>a{b:c}</style>'), true)
+})
+
+// 注：`<div><style>a{b:c}</div>`（style 自身漏闭）与「正文里提及 <style>」在文本上无法区分，
+// 而 <style> 在本应用里是被禁用的标签（DOMPurify 会剥掉、description 明确禁止），
+// 实际出现的是「提及」而非「真开块」——因此判据选择不报后者。此处记下这个有意的取舍，
+// 避免后人把它当缺陷“修”成误报。
+
 test('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', () => {
   assert.equal(isTruncatedHtml(''), false)
   assert.equal(isTruncatedHtml(null), false)

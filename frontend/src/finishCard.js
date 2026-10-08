@@ -86,6 +86,32 @@ const VOID_ELEMENTS = new Set(['br', 'img', 'hr', 'input', 'meta', 'link', 'sour
 /// （`<pre>a < b</pre>`）只要不是末尾那个（所以需要配平），就会被闭合标签一并弹掉。
 const RAW_TEXT_ELEMENTS = new Set(['pre', 'code', 'script', 'style'])
 
+/// 判断某个闭合标签应不应该被「跨过未闭合 raw-text 元素」这条保护拦下。
+///
+/// 为什么需要单独一个函数（2026-10-08 浏览器实测踩到的假阳性）：正文里**提及**这些标签名
+/// 是高频写法——`<p>不要写 <style> / <script></p>`。`<style>` / `<script>` 会被当成开标签压栈，
+/// 然后 `</p>` 的 `lastIndexOf('p')` 之后恰好坐着这两项，保护就把 `</p>` 也拦了 → 接着 `</div>`
+/// 也拦 → 栈永远清不掉 → 一张**完全配平**的卡片被判「已截断」。
+///
+/// 区别在于被保护元素是否**真的开了块级内容**：
+/// - `pre` / `code` 在正文里出现就是真的代码块（`<pre>x</pre>`），必须保护；
+/// - `script` / `style` 若**没有**对应的闭合标签、且后面都是本行内的普通文字（只是被提及），
+///   不保护。一句「不要写 `<style>` / `<script>`」里两个标签都在同一行文本中，没有跨行内容。
+/// 判据取「本行内是否还有它自己的闭合标签」：有则说明是真元素（甚至可能就在本行
+/// `<style>a{b:c}</style>`）；没有则只是被提及。
+///
+/// @param {string} src 待扫描的 HTML
+/// @param {number} from 从哪个下标之后开始找（即被拦闭合标签同名项的后一位）
+/// @param {string} name 被拦的那个 raw-text 元素名
+/// @returns {boolean} true = 确实开了内容，应当拦下这个闭合标签
+function rawTextBlocksClose(src, from, name) {
+  if (name === 'pre' || name === 'code') return true
+  // 看 `from` 起、本行结束之前有没有它自己的闭合标签；有则它是真元素（或真块级）
+  const lineEnd = src.indexOf('\n', from)
+  const seg = src.slice(from, lineEnd < 0 ? src.length : lineEnd)
+  return new RegExp(`<\\/\\s*${name}\\s*>`, 'i').test(seg)
+}
+
 /// 判定一段 HTML 是否**被截断**（存在未闭合的开标签）。
 ///
 /// 为什么需要（2026-10-08 实测）：后端的 `finish.rs::MAX_SUMMARY_CHARS` 按**字符**截断，
@@ -145,7 +171,13 @@ export function isTruncatedHtml(html) {
     // pre 留在栈上 → 报不完整，正是期望结果。
     const at = stack.lastIndexOf(name)
     if (at < 0) continue
-    if (stack.slice(at + 1).some((n) => RAW_TEXT_ELEMENTS.has(n))) continue
+    if (
+      stack
+        .slice(at + 1)
+        .some((n) => RAW_TEXT_ELEMENTS.has(n) && rawTextBlocksClose(src, i, n))
+    ) {
+      continue
+    }
     stack.length = at
   }
   return stack.length > 0
