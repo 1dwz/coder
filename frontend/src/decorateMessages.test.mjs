@@ -17,7 +17,7 @@ function eq(name, a, b) { ok(`${name}（${JSON.stringify(a)} === ${JSON.stringif
 
 // ---- 测的是**线上那份实现**：`App.jsx` 与 `messages.jsx` 都从该模块导入 ----
 // （此前本文件抄了一份 `decorateMessages` 来测，抄的测试拦不住真实代码的回归。）
-import { decorateMessages } from './messageDecorate.js'
+import { decorateMessages, findConclusionEchoIndexes, classifyLiveTextBlock } from './messageDecorate.js'
 
 console.log('decorateMessages')
 
@@ -354,6 +354,253 @@ console.log('decorateMessages')
   // 幂等：装饰结果本身也带 tool_result，二次装饰语义不变
   const twice = decorateMessages(a)
   ok('二次装饰仍标记同一行', twice[1].process_text === true && twice.length === a.length)
+}
+
+// 17. 【关键】结论回声（`conclusion_echo`）：同一段结论被渲染两遍的收敛。
+//     背景（2026-10-08 真实会话实测，证据见下）：一次成功 `finish_task` 收尾的任务，
+//     `summary` 被两处独立产出——① `persist_finish_summary` 落库的 assistant 回声行
+//     （`crates/app/src/agent/mod.rs`，与 summary 逐字相同）；② 前端终态收尾把流式气泡
+//     覆盖为 `Done.text`（= summary，见 streamFinalize.js）。用户看到的就是「卡片一遍、
+//     后面又渲染一遍」。收敛方式：结论卡是权威载体，回声行**不渲染**（库里保留，审计事实）。
+//
+//     实证（同一会话 run-20261008-203754366-0004）：
+//       finish_task tool_result.summary.Length = 451
+//       assistant(id=75604).content.Length    = 451
+//       trim-equal = True / byte-equal(UTF8) = True
+//       DOM: .conclusion-card ×1 + .msg-assistant .assistant-body ×1（同一段 451 字）
+{
+  // 真实形状：模型把结论原文当正文说了一遍，再把它原样放进 finish_task.summary。
+  // 注意库里的顺序是「assistant(正文) → assistant(tool_calls) → tool(finish) → assistant(回声)」，
+  // 末尾那条回声由 `persist_finish_summary` 追加。
+  const S = '<div class="fcon-section"><h2 class="fcon-h">复现取证</h2></div>'
+  const okRes = JSON.stringify({ ok: true, finished: true, summary: S })
+
+  // ① 典型 DB 形态：**落库回声**（`persist_finish_summary` 追加在 finish 之后）必须被标记。
+  //    这条排在 `assistant(tool_calls)` 的**后一条 assistant** 位置——即「本轮正文之后的
+  //    下一条 assistant」。判据必须会**跨过空正文的工具调用行**去见到它（与实时形态同源）。
+  const dbShape = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: S },
+    { id: 3, role: 'assistant', content: '', tool_calls: '[{"id":"c1"}]' },
+    { id: 4, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+    { id: 5, role: 'assistant', content: S },
+  ])
+  eq('回声行被标记（落库回声，在空 tool_calls 行之后）', dbShape[4].conclusion_echo, true)
+  eq('同一轮里与 summary 全等的**本轮正文**也被标记', dbShape[1].conclusion_echo, true)
+  ok('两条回声都不同时被标成过程叙述（两者互斥）',
+    dbShape[1].process_text !== true && dbShape[4].process_text !== true)
+  eq('标记不删条目（必须与入参等长）', dbShape.length, 5)
+  eq('回声行的正文原样保留（库是审计事实）', dbShape[4].content, S)
+
+  // ② 实时形态：流式气泡内容被覆盖为 summary 后，回声在 finish **之前**
+  //    （工具行是流式期插进去的，气泡在它上方）。同一判据必须也命中它。
+  const liveShape = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: S },
+    { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+  ])
+  eq('实时形态（回声在 finish 之前）同样被标记', liveShape[1].conclusion_echo, true)
+  ok('实时形态下不被误标为过程叙述', liveShape[1].process_text !== true)
+
+  // ③ 兜底：summary 为空 → 不得隐藏（否则只藏不显，用户什么都看不到）
+  const emptySum = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: S },
+    { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: JSON.stringify({ ok: true, finished: true, summary: '' }) },
+  ])
+  ok('summary 为空时不标回声（兜底保住：正文还看得见）', emptySum[1].conclusion_echo !== true)
+
+  // ③b 兜底是**结构性质**而非额外守卫：`finishSummaryOf` 取值失败时返回空串，
+  //     空串与任何非空正文都不全等；而空正文在 `text === ''` 分支就被跳过。
+  //     故「摘要缺失 ⇒ 一条都不藏」由判据本身保证，这里从模块边界直接钉住它。
+  //     （实测：临时加一层 `if (!summary) return` 对本函数输出毫无影响——加不加都一样，
+  //     所以守卫若存在就是不可验证的死代码，已刻意不加。）
+  const echoIdxEmpty = findConclusionEchoIndexes([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: S },
+    { id: 3, role: 'assistant', content: '', tool_calls: '[{"id":"c1"}]' },
+    { id: 4, role: 'tool', tool_name: 'finish_task', tool_result: JSON.stringify({ ok: true, finished: true, summary: '   ' }) },
+    { id: 5, role: 'assistant', content: S },
+  ])
+  eq('summary 全空白时一条都不藏（空集合）', [...echoIdxEmpty].length, 0)
+  const echoIdxOk = findConclusionEchoIndexes([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: S },
+    { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+  ])
+  eq('同一形状下 summary 非空则正常给出回声下标（反向对照：不是恒返回空集）', [...echoIdxOk], [1])
+
+  // ④ 兜底：finish 失败（ok:false / finished:false）→ 结论卡不渲染，更不能藏正文
+  for (const bad of [
+    JSON.stringify({ ok: false, finished: true, error: '参数非法' }),
+    JSON.stringify({ ok: true, finished: false }),
+  ]) {
+    const out = decorateMessages([
+      { id: 1, role: 'user', content: '干活' },
+      { id: 2, role: 'assistant', content: S },
+      { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: bad },
+    ])
+    ok(`finish 未成功（${bad}）时不标回声`, out[1].conclusion_echo !== true)
+  }
+
+  // ⑤ 兜底：工具结果不可解析（旧记录 / 被截断）→ 不能藏
+  const broken = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: S },
+    { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: '{"ok":true,"finished"' },
+  ])
+  ok('工具结果截断（不可解析）时不标回声', broken[1].conclusion_echo !== true)
+
+  // ⑥ 正文与 summary 不同：正文仍走 `process_text`，绝不能把正文当回声一起藏掉。
+  //    这里刻意用**隔着空 tool_calls 行**的形状（与真实落库一致），确保两条判据在同一次遍历里分流。
+  const diff = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: '我先把过程讲一遍：六项都已修复。' },
+    { id: 3, role: 'assistant', content: '', tool_calls: '[{"id":"c1"}]' },
+    { id: 4, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+    { id: 5, role: 'assistant', content: S },
+  ])
+  eq('措辞不同的正文折成过程叙述', diff[1].process_text, true)
+  ok('措辞不同的正文不被标成回声', diff[1].conclusion_echo !== true)
+  eq('与 summary 全等的那条标回声', diff[4].conclusion_echo, true)
+
+  // ⑦ 围栏剥壳同口径：模型把结论包进 ```html 围栏时，卡片正文是剥壳后的，判等也必须剥壳。
+  //    （不做这层剥壳 → 判等失败 → 回声漏藏，用户看到「实时两遍、刷新一遍」。）
+  const fenced = '```html\n' + S + '\n```'
+  const fenceCase = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: S },
+    { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: JSON.stringify({ ok: true, finished: true, summary: fenced }) },
+  ])
+  eq('summary 带围栏时仍与卡片正文（剥壳后）判等', fenceCase[1].conclusion_echo, true)
+
+  // ⑧ 跨回合：每一轮的 finish 只收敛**自己那一轮**的正文，不得跨过 user 行。
+  //    注意第 1 轮那条正文由**第 1 轮自己的 finish** 承载（它就是该轮的回声），
+  //    而不是被第 2 轮的 finish 吃掉——这正是「遇 user 即停」要保住的性质：
+  //    若判据漏了回合边界，第 2 轮的 finish 会顺着往前一直扫到第 1 轮。
+  const crossTurn = decorateMessages([
+    { id: 1, role: 'user', content: '第一轮' },
+    { id: 2, role: 'assistant', content: S },
+    { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+    { id: 4, role: 'user', content: '第二轮' },
+    { id: 5, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+  ])
+  eq('第 1 轮正文由第 1 轮自己的 finish 收敛（跨不过 user 行）', crossTurn[1].conclusion_echo, true)
+  ok('第 2 轮（仅一条 finish、无正文）不误标任何一行',
+    crossTurn[2].conclusion_echo !== true && crossTurn[4].conclusion_echo !== true)
+
+  // ⑧b 反例：第 1 轮**没有** finish（因此那条正文没有任何卡片承载）时，
+  //     第 2 轮的 finish 绝不能把它吃掉——否则用户的第 1 轮回答直接消失。
+  const noFinishFirst = decorateMessages([
+    { id: 1, role: 'user', content: '第一轮' },
+    { id: 2, role: 'assistant', content: S },
+    { id: 3, role: 'user', content: '第二轮' },
+    { id: 4, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+  ])
+  ok('跨回合不误标：无卡片承载的早期正文绝不被藏', noFinishFirst[1].conclusion_echo !== true)
+
+  // ⑧c 【向前扫的全等条件】finish 之后模型又说了**别的内容**——那不是回声，必须停。
+  //     这条是 ⑧ 类反例里最容易被漏掉的一条：若把向前扫的判据写成「凡是 finish 之后的
+  //     assistant 正文都当回声」，模型收尾后的追问回答会被整条藏掉（用户以为没回应）。
+  //     反向对照：把 `if (text === summary) { hide.add(j); continue }` 改成 `if (true) { … }`
+  //     后本条立刻变红（实测，命令与输出见交付说明）。
+  const afterFinishSaidMore = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+    { id: 3, role: 'assistant', content: '补充一句：这条与结论无关。' },
+  ])
+  ok('finish 之后的**不同**正文不是回声，绝不被藏',
+    afterFinishSaidMore[2].conclusion_echo !== true)
+
+  // ⑧d 【向前扫的回合边界】finish 之后先来一条 user（新任务），其后的正文更不是回声。
+  const nextTurnAfterFinish = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+    { id: 3, role: 'user', content: '新任务' },
+    { id: 4, role: 'assistant', content: '这是新任务的过程。' },
+  ])
+  ok('finish 之后先落 user：其后的正文不被当成回声',
+    nextTurnAfterFinish.every((m) => m.conclusion_echo !== true))
+
+  // ⑧e 【回看侧的全等条件】本轮多条正文里，只有与 summary 全等的那条才是回声，
+  //     措辞不同的那条必须走 `process_text`（这条同时反向钉住向后扫的全等条件）。
+  const mixedInTurn = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: '措辞不同的过程叙述。' },
+    { id: 3, role: 'assistant', content: S },
+    { id: 4, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
+  ])
+  ok('向后扫：与 summary 不同的正文不被当成回声',
+    mixedInTurn[1].conclusion_echo !== true)
+  eq('向后扫：措辞不同的那条走过程叙述', mixedInTurn[1].process_text, true)
+  eq('向后扫：与 summary 全等的那条标回声', mixedInTurn[2].conclusion_echo, true)
+
+  // ⑨ 幂等 + 引用稳定：二次装饰语义不变，未命中行保持原引用
+  const twiceEcho = decorateMessages(dbShape)
+  ok('二次装饰仍标同一行',
+    twiceEcho[1].conclusion_echo === true && twiceEcho[4].conclusion_echo === true && twiceEcho.length === dbShape.length)
+  const plain = { id: 1, role: 'assistant', content: '普通回答' }
+  const plainOut = decorateMessages([plain, { id: 2, role: 'user', content: 'x' }])
+  ok('无 finish 时保持原引用', plainOut[0] === plain)
+}
+
+// 18. 【关键】实时路径（UI blocks）的文本块判据 `classifyLiveTextBlock`。
+//     为什么必须单测：这段判定原先内联在 `messages.jsx::BlockRenderer` 里，而 `BlockRenderer`
+//     是 JSX 组件、`.mjs` 单测导入不了 —— 实时路径**一行测试都没有**。
+//     实测反向对照：把 `messages.jsx` 里「回声 → return null」那一行删掉，整套前端测试
+//     照样 79 passed / 0 failed（那时本组用例还不存在）。抽成纯函数后才守得住。
+{
+  const S = '<div class="fcon-section"><h2 class="fcon-h">实时结论</h2></div>'
+  const okRes = JSON.stringify({ ok: true, finished: true, summary: S })
+  const textBlock = (content) => ({ type: 'text', data: { content } })
+  const finishBlock = (result) => ({ type: 'tool', data: { tool: 'finish_task', result } })
+
+  // ① 回声块（内容与 summary 全等）：必须判成 `echo`（调用方据此不渲染）
+  const live = [textBlock(S), finishBlock(okRes)]
+  eq('实时：与 summary 全等的文本块判成 echo', classifyLiveTextBlock(live, 0), 'echo')
+
+  // ② 回声块必须**优先于**过场叙述：若两个 if 对调，回声会被折成「过程叙述」条，
+  //    结论卡下面照样多一条重复的可展开内容（用户看到的重复没消掉）。
+  ok('实时：echo 优先于 process（回声不被折成过程叙述）',
+    classifyLiveTextBlock(live, 0) === 'echo' && classifyLiveTextBlock(live, 0) !== 'process')
+
+  // ③ 措辞不同的同轮正文 → `process`（折成过程叙述，不是藏掉）
+  const diffLive = [textBlock('我先把过程说一遍：都已修好。'), finishBlock(okRes)]
+  eq('实时：措辞不同的同轮正文判成 process', classifyLiveTextBlock(diffLive, 0), 'process')
+
+  // ④ 普通正文 → `body`
+  eq('实时：普通正文判成 body', classifyLiveTextBlock([textBlock('普通回答')], 0), 'body')
+
+  // ⑤ 空正文 → `none`（调用方直接 return null）
+  eq('实时：空/空白正文判成 none', classifyLiveTextBlock([textBlock('   ')], 0), 'none')
+  eq('实时：下标越界不抛异常（判成 none）', classifyLiveTextBlock([], 0), 'none')
+  eq('实时：blocks 非数组不抛异常（判成 none）', classifyLiveTextBlock(null, 0), 'none')
+
+  // ⑥ 兜底：finish 未成功 / 结果不可解析 → 一律不判 echo。
+  //    注意 summary 为**空串**时判成 `process` 而非 `body`：这是 `finishCard.js` 里
+  //    `findCollapsibleLiveTextIndexes` 的**既有**语义（改动前就如此，实测确认），
+  //    本组用例不重写它、只断言「绝不被判成 echo」（兜底铁律：不许只藏不显）。
+  for (const bad of [
+    JSON.stringify({ ok: false, finished: true }),
+    JSON.stringify({ ok: true, finished: false }),
+    '{"ok":true,"finished"',
+  ]) {
+    eq(`实时兜底：finish 结果「${bad.slice(0, 28)}」时不判 echo`,
+      classifyLiveTextBlock([textBlock(S), finishBlock(bad)], 0), 'body')
+  }
+  ok('实时兜底：summary 为空时不判 echo（既有语义是折成 process，总之不藏）',
+    classifyLiveTextBlock([textBlock(S), finishBlock(JSON.stringify({ ok: true, finished: true, summary: '' }))], 0) !== 'echo')
+
+  // ⑦ 回看边界只由 `crossedTool` 决定（与刷新侧同一条规则）：
+  //    顺着 finish 往回走，**遇到工具块**才算跨轮 → 更早的同文本属于更早的过程，不判 echo。
+  //    （上面的 `live` 形态里回声紧邻 finish，所以是 echo；这里插入一个工具块把它隔开。）
+  const crossed = [
+    textBlock(S),
+    { type: 'tool', data: { tool: 'run_command', result: '{"output":"x"}' } },
+    finishBlock(okRes),
+  ]
+  eq('实时：隔着工具块的回声不判 echo（crossedTool 截断回看）',
+    classifyLiveTextBlock(crossed, 0), 'body')
 }
 
 console.log(`\n${pass} passed, ${fail} failed`)
