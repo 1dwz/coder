@@ -350,7 +350,12 @@ body {
 .conclusion-card {
   margin: 10px 0 6px; border: 1px solid var(--border); border-radius: 12px;
   background: linear-gradient(180deg, rgba(79, 140, 255, .07), transparent 42%), var(--panel);
-  overflow: hidden;
+  /* 为什么不是 `overflow: hidden`（实测缺陷，2026-10-08）：卡片曾是 overflow:hidden，
+     模型写出的超宽内容（长路径 / 宽表 / `white-space: pre` 的长代码）会被**静默裁掉**，
+     用户看到「结论只渲染了一半」却没有任何提示。改为 min-width:0 让卡片可被收缩，
+     真实横向溢出交给 `.conclusion-body` 自己滚动（见其规则）。横向不裁、纵向不裁，
+     圆角由 border-radius 在无溢出时自然生效。 */
+  min-width: 0;
 }
 .conclusion-head {
   display: flex; align-items: center; gap: 9px; padding: 9px 13px;
@@ -361,22 +366,53 @@ body {
 .conclusion-head .label { color: var(--text); font-weight: 600; font-size: 13px; }
 .conclusion-head .meta { margin-left: auto; color: var(--text-faint); font-size: 11.5px; }
 .conclusion-head .chev { margin-left: 4px; transition: transform .18s; color: var(--text-faint); display: inline-flex; }
+/* 截断徽标：摘要超过后端上限时必须**看得见**。旧实现让尾部静默消失，
+   用户只能看到一张明显少了一截的卡却查不到原因。 */
+.conclusion-head .trunc-badge {
+  margin-left: auto; padding: 1px 8px; border-radius: 999px; font-size: 11px; line-height: 1.6;
+  background: rgba(224, 179, 65, .16); color: #e0b341; border: 1px solid rgba(224, 179, 65, .35);
+}
+/* 有截断徽标时，时长不再抢 auto 边距（否则两个元素互相挤） */
+.conclusion-head .meta { margin-left: auto; }
+.conclusion-head .trunc-badge + .meta { margin-left: 8px; }
 .conclusion-card.collapsed .conclusion-head { border-bottom: none; }
 .conclusion-card.collapsed .conclusion-head .chev { transform: rotate(-90deg); }
 /* 正文：模型 HTML 的落地容器。子元素样式全部走 .fcon-* 与内联 style，
    这里只给排版基线（字号/行高/首末元素贴边），避免与卡片自身的内边距叠加。 */
-.conclusion-body { padding: 12px 14px; font-size: 13.5px; line-height: 1.68; color: var(--text-dim); }
+.conclusion-body {
+  padding: 12px 14px; font-size: 13.5px; line-height: 1.68; color: var(--text-dim);
+  /* 模型产出的 HTML 里可能出现超宽内容（长路径、宽表、不换行代码）。
+     卡片本身不再 overflow:hidden，因此这里必须自己横向滚动，否则会顶破卡片边界。
+     纵向一律不裁：结论不能靠滚动才看得全（超长卡片的限高见 .conclusion-scroll）。 */
+  overflow-x: auto; overflow-y: visible;
+  min-width: 0;
+}
 .conclusion-card.collapsed .conclusion-body { display: none; }
 .conclusion-body > :first-child { margin-top: 0; }
 .conclusion-body > :last-child { margin-bottom: 0; }
 .conclusion-body p { margin: 0 0 8px; }
 .conclusion-body ul, .conclusion-body ol { margin: 0 0 8px; padding-left: 20px; }
+.conclusion-body li { margin-bottom: 4px; }
 .conclusion-body code {
   padding: 1px 6px; border-radius: 6px;
   background: rgba(79, 140, 255, .15); border: 1px solid rgba(79, 140, 255, .35);
   font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace; color: #b9caff;
+  word-break: break-word;
 }
+/* 结论卡内的代码块：与正文代码块同构，但不能继承 `.md-body pre { margin: 0 }`
+   之外的空档——模型常把长输出塞进 <pre>，没有横向滚动就会顶破卡片 */
+.conclusion-body .code-block { margin: 0 0 10px; }
+.conclusion-body pre {
+  margin: 0; padding: 10px 12px; border-radius: 10px; overflow-x: auto;
+  border: 1px solid var(--border); background: #101216;
+  font: 12.5px/1.65 Consolas, "Cascadia Mono", monospace; color: var(--text-dim);
+  white-space: pre; word-break: normal;
+}
+/* 表格：模型写标准 <table> 时不留固定布局——`table-layout: fixed` 会把长内容列压扁、
+   再被 overflow 裁掉（正是「表格看着缺一块」的成因）。改为按内容自适应 + 外层横向滚动。 */
+.conclusion-body .table-wrap { overflow-x: auto; margin: 0 0 10px; border: 1px solid var(--border); border-radius: 10px; }
 .conclusion-body table { border-collapse: collapse; width: 100%; font-size: 12.5px; margin: 0 0 10px; }
+.conclusion-body .table-wrap > table { margin: 0; }
 .conclusion-body th, .conclusion-body td {
   border-bottom: 1px solid var(--border-soft); padding: 6px 10px; text-align: left; vertical-align: top;
   word-break: break-word;
@@ -422,7 +458,10 @@ body {
   font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace; color: #b9caff;
   word-break: break-all;
 }
-.conclusion-body .fcon-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin: 0 0 10px; }
+.conclusion-body .fcon-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin: 0 0 10px; min-width: 0; }
+/* 网格单元格默认 min-width:auto → 长路径/宽内容会把整列撑破（实测：两栏网格是
+   「内容不完整」最常出现的位置）。加 min-width:0 让内容在自己的格子里换行。 */
+.conclusion-body .fcon-grid > * { min-width: 0; }
 .conclusion-body .fcon-mono { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12.5px; }
 .conclusion-body .fcon-ok { color: var(--ok); }
 .conclusion-body .fcon-warn { color: #e0b341; }
@@ -432,8 +471,28 @@ body {
 .conclusion-body .fcon-badge.fcon-ok { background: rgba(53, 196, 138, .16); color: var(--ok); }
 .conclusion-body .fcon-badge.fcon-warn { background: rgba(224, 179, 65, .16); color: #e0b341; }
 .conclusion-body .fcon-badge.fcon-err { background: rgba(255, 107, 107, .16); color: var(--err); }
+
+/* 超长结论卡：实测一张 4400 字符的卡高 1583px（视口 744px），会把整条会话流吃掉，
+   用户必须反复滚动才能看全——这正是「看着不完整」的主观来源之一。
+   超过视口 70% 时正文内部滚动，卡片头（含折叠按钮）固定可见。
+   用 vh 而非固定 px：不同窗口高度下都保持「最多占七成屏」。 */
+.conclusion-card .conclusion-body {
+  max-height: 70vh; overflow-y: auto;
+}
+/* 折叠态不应再撑高（display:none 已足够，这里只是把 max-height 一并归零，
+   避免某些浏览器对 display:none 元素仍保留滚动条占位）。 */
+.conclusion-card.collapsed .conclusion-body { max-height: none; }
+/* 横向滚动条出现时留一点底部呼吸，避免最后一行的下沿被滚动条压住 */
+.conclusion-card .conclusion-body::-webkit-scrollbar { width: 10px; height: 10px; }
+.conclusion-card .conclusion-body::-webkit-scrollbar-thumb {
+  background: var(--border); border-radius: 6px; border: 2px solid transparent; background-clip: padding-box;
+}
+.conclusion-card .conclusion-body::-webkit-scrollbar-thumb:hover { background: var(--text-faint); background-clip: padding-box; }
+
 @media (max-width: 700px) {
   .conclusion-body .fcon-grid { grid-template-columns: 1fr; }
+  /* 窄屏上 70vh 太矮（键盘弹出后更甚），放宽到 80vh */
+  .conclusion-card .conclusion-body { max-height: 80vh; }
 }
 
 /* 过程叙述折叠 + 结束任务工具行紧凑化 */

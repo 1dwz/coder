@@ -10,7 +10,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { parseChangeSets, summarize, diffLines, compactDiff } from './toolDiff.js'
 import { parseJson, fmtDuration } from './format.js'
-import { unwrapCodeFence, isSuccessfulFinish } from './finishCard.js'
+import { unwrapCodeFence, isSuccessfulFinish, isTruncatedHtml } from './finishCard.js'
 import { parseExternalToolName } from './blocks.js'
 import { CodeBlock, Markdown } from './markdown.jsx'
 import { answerAsk } from './api.js'
@@ -288,21 +288,38 @@ function PlanCard({ args, result, running }) {
 /// 而 `styleGuard` 让模型的内联 style 里「会脱离卡片布局」的声明被剥掉。
 ///
 /// 默认展开：它是任务的结果，折叠等于把答案藏起来（要折叠的是**过程**）。
+///
+/// 关于「渲染不完整」的三条已修缺陷（2026-10-08，浏览器实测）：
+///   1. `.conclusion-card` 的 `overflow: hidden` 会**裁掉**模型写出的超宽内容
+///      （长路径 / 宽表 / `white-space: pre` 的长代码），超出部分直接消失且没有任何提示。
+///      现在卡片只在**头部圆角**处收口，正文容器自己横向滚动（见 `styles.css`）。
+///   2. 摘要被后端按字符数截断（`finish.rs::MAX_SUMMARY_CHARS`）时 HTML 标签不闭合，
+///      渲染出的 DOM 会丢尾部整块。这里在**渲染前**检测未闭合/被截断的 HTML 并给出显式提示，
+///      而不是让用户对着一张「少了一截」的卡猜原因。
+///   3. 超长卡片（实测 1500+ px）会把整条会话流高度吃掉；超过视口 70% 时正文内部滚动，
+///      头部固定可见，结论不再因为「要一直往下翻」而显得不完整。
 function FinishCard({ summary, duration }) {
   const [open, setOpen] = useState(true)
   // 围栏剥壳只在渲染前做一次：模型把结论包进 ```html … ``` 时，
   // 不剥就会把源码当代码块渲染（与「观感更好」正好相反）。
   const body = unwrapCodeFence(summary || '')
   if (!body.trim()) return null
+  const clipped = isTruncatedHtml(body)
   return (
     <div className={`conclusion-card${open ? '' : ' collapsed'}`}>
       <div className="conclusion-head" onClick={() => setOpen((v) => !v)}>
         <span className="ico">✓</span>
         <span className="label">任务结论</span>
+        {clipped && <span className="trunc-badge" title="摘要超过后端上限，尾部已被截断">已截断</span>}
         {duration != null && <span className="meta">{fmtDuration(duration)}</span>}
         <span className="chev"><IcoChevron /></span>
       </div>
       <div className="conclusion-body">
+        {clipped && (
+          <div className="fcon-note fcon-warn">
+            摘要超过后端长度上限，尾部内容已被截断（末尾 HTML 标签不闭合）。完整结论请让模型分段输出，或写入文件后用 read_file 查看。
+          </div>
+        )}
         <Markdown text={body} styleGuard />
       </div>
     </div>

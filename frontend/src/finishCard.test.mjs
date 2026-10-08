@@ -12,6 +12,7 @@ import { readFileSync } from 'node:fs'
 import {
   CONCLUSION_CLASS_NAMES, UNSAFE_STYLE_PROPS, unwrapCodeFence,
   isSuccessfulFinish, stripUnsafeStyleProps, findCollapsibleLiveTextIndexes,
+  isTruncatedHtml,
 } from './finishCard.js'
 
 let passed = 0
@@ -67,6 +68,92 @@ test('类名清单自身无重复且都带 fcon- 前缀', () => {
     '清单内有重复项（CSS 会重复定义）')
   const bad = CONCLUSION_CLASS_NAMES.filter((c) => !c.startsWith('fcon-'))
   assert.deepStrictEqual(bad, [], `命名必须统一带 fcon- 前缀（避免与应用自身的类名互扰）：${bad.join(', ')}`)
+})
+
+/// 抽出某条选择器的**全部**规则体（用正则而非完整 CSS 解析——只需要能定位到那几条）。
+/// 必须返回所有匹配：同一条选择器在本文件里可能被声明多次（例如 `.conclusion-body`
+/// 先给内边距、后加横向滚动），只看第一条会漏掉真正生效的那条（反向对照实测）。
+/// 找不到返回空数组，让调用方的断言失败可见。
+function ruleBodies(css, selector) {
+  const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return [...css.matchAll(new RegExp(`${esc}\\s*\\{([^}]*)\\}`, 'g'))].map((m) => m[1])
+}
+/// 兼容旧用法：只要第一条（不存在时返回 null）。
+function ruleBody(css, selector) {
+  const all = ruleBodies(css, selector)
+  return all.length ? all[0] : null
+}
+
+/// 剥掉 CSS 注释再断言。
+/// 为什么必须剥（实测，2026-10-08）：本文件大量用注释解释「为什么不用某个属性」，
+/// 于是注释里的 `overflow: hidden` 会被子串判定命中，让**正确**的代码变红——
+/// 是典型的假红。断言只应针对真实声明。
+const stripCssComments = (css) => css.replace(/\/\*[\s\S]*?\*\//g, '')
+
+console.log('\nfinishCard: 结论卡不再「裁掉内容」（2026-10-08 实测缺陷的机械护栏）')
+
+// 为什么值得单独测：这三个属性漂移回旧值时的症状是**静默的**——
+// 卡片照常渲染、没有报错，只是模型写的宽表/长路径/长代码被裁掉一截。
+// 光看代码评审很容易放过，因此用机械断言钉住。
+test('.conclusion-card 不再 overflow:hidden（它会静默裁掉超宽内容）', () => {
+  const css = stripCssComments(STYLES)
+  const body = ruleBody(css, '.conclusion-card')
+  assert.ok(body, 'styles.css 必须定义 .conclusion-card')
+  assert.ok(!/overflow\s*:\s*(hidden|clip)/.test(body),
+    `.conclusion-card 不得用 overflow:hidden/clip：模型写出的超宽内容会被静默裁掉（实测缺陷）。当前规则：${body}`)
+})
+
+test('.conclusion-body 横向自动（超宽内容可滚动查看，而不是消失）', () => {
+  const bodies = ruleBodies(stripCssComments(STYLES), '.conclusion-body')
+  assert.ok(bodies.length > 0, 'styles.css 必须定义 .conclusion-body')
+  // 同一条选择器可被声明多次，因此逐条看，只要有一条给出横向滚动即算实现
+  assert.ok(bodies.some((b) => /overflow-x\s*:\s*(auto|scroll)/.test(b)),
+    `.conclusion-body 必须 overflow-x:auto/scroll，否则超宽内容顶破卡片或消失。实测规则：${bodies.join(' | ')}`)
+  assert.ok(bodies.some((b) => /min-width\s*:\s*0/.test(b)),
+    `.conclusion-body 必须 min-width:0（flex/grid 子项默认 auto，会拒绝收缩）。实测规则：${bodies.join(' | ')}`)
+})
+
+test('.fcon-grid 的子项必须可收缩（两栏里放长路径是「缺一块」高发位置）', () => {
+  const body = ruleBody(stripCssComments(STYLES), '.conclusion-body .fcon-grid')
+  assert.ok(body, 'styles.css 必须定义 .conclusion-body .fcon-grid')
+  assert.ok(/min-width\s*:\s*0/.test(body),
+    `网格必须 min-width:0，否则长内容把整列撑破。当前规则：${body}`)
+  const child = ruleBody(stripCssComments(STYLES), '.conclusion-body .fcon-grid > *')
+  assert.ok(child && /min-width\s*:\s*0/.test(child),
+    '网格子项必须 min-width:0（默认 auto 会撑破列宽）')
+})
+
+test('超长卡片限高，避免一张卡吃掉整条会话流', () => {
+  // 必须定位到**真正生效**的那条规则（`.conclusion-card .conclusion-body` 限高块），
+  // 不能只在整个 CSS 里搜 max-height ——那会被无关规则满足，是假绿（反向对照实测抓到）。
+  // 同时必须排除 `::-webkit-scrollbar*` 伪元素规则：它们也带这个选择器前缀。
+  const scroller = stripCssComments(STYLES)
+  const rules = [...scroller.matchAll(/(?:^|\n)\.conclusion-card\s+\.conclusion-body\s*\{([^}]*)\}/g)]
+    .map((m) => m[1])
+  assert.ok(rules.length > 0,
+    '必须存在 `.conclusion-card .conclusion-body { … }` 规则块（实测一张 1583px 的卡'
+    + '会把 744px 视口的会话流整条吃掉，用户必须反复滚动才看得全）')
+  // 基准限高：必须是 vh（随窗口自适应），且不得小于 50vh（太小则结论看不全）
+  const vh = rules.map((r) => /max-height\s*:\s*([\d.]+)vh/.exec(r)).filter(Boolean).map((m) => Number(m[1]))
+  assert.ok(vh.length > 0,
+    `基准规则必须给出 vh 限高。实测规则块：${rules.join(' | ')}`)
+  assert.ok(vh.some((v) => v >= 50), `限高过小会看不全结论：${vh.join(', ')}`)
+  assert.ok(rules.some((r) => /overflow-y\s*:\s*auto/.test(r)),
+    `限高必须配 overflow-y:auto，否则超出的结论被裁掉而不是可滚动。实测规则块：${rules.join(' | ')}`)
+  // 折叠态必须解除限高（display:none 之外再显式归零，避免占位）
+  const collapsed = ruleBodies(scroller, '.conclusion-card.collapsed .conclusion-body')
+  assert.ok(collapsed.some((c) => /max-height\s*:\s*none/.test(c)),
+    `折叠态必须显式 max-height:none，否则折叠后仍按限高占位。实测规则：${collapsed.join(' | ')}`)
+})
+
+test('截断徽标有实际样式（否则「已截断」提示等于没说）', () => {
+  // 必须定位到 `.trunc-badge` 的**规则体**，而不是「CSS 里出现过这个名字」：
+  // 该名字还出现在 `.conclusion-head .trunc-badge + .meta` 这类相邻兄弟选择器里，
+  // 用边界匹配的 definesClass 仍然会把「删掉样式、只剩兄弟选择器」判为通过（反向对照实测）。
+  const bodies = ruleBodies(stripCssComments(STYLES), '.conclusion-head .trunc-badge')
+  assert.ok(bodies.length > 0, 'styles.css 必须定义 .conclusion-head .trunc-badge 规则')
+  assert.ok(bodies.some((b) => /background\s*:/.test(b) && /padding\s*:/.test(b)),
+    `截断徽标必须有可见样式（背景 + 内边距）。实测规则：${bodies.join(' | ')}`)
 })
 
 console.log('\nfinishCard: 代码围栏剥壳')
@@ -155,6 +242,49 @@ test('缺失 / 非法 / 非对象一律按「非成功」处理（回落普通�
   for (const v of [null, undefined, '', 'not json', '123', '[1,2]', 'null']) {
     assert.equal(isSuccessfulFinish(v), false, `${JSON.stringify(v)} 不该被认作成功结束`)
   }
+})
+
+console.log('\nfinishCard: 截断检测（结论卡「只渲染一半」的根因）')
+
+// 为什么必须测：后端按**字符**截断 summary（finish.rs::MAX_SUMMARY_CHARS），
+// 截断后 HTML 末尾标签不闭合。浏览器会照常解析、只是尾部整块消失，界面上没有任何报错——
+// 用户看到的就是「结论卡渲染不完整」。组件据此显示显式提示，判据必须准。
+test('标签配平的 HTML 不算截断', () => {
+  assert.equal(isTruncatedHtml('<div><p>hi</p></div>'), false)
+  assert.equal(isTruncatedHtml('<section><div class="fcon-h">A</div><p>x</p></section>'), false)
+  assert.equal(isTruncatedHtml('<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>b</td></tr></tbody></table>'), false)
+})
+
+test('void 元素与自闭合标签不参与配平（否则每张正常卡片都会被误判）', () => {
+  assert.equal(isTruncatedHtml('<p>a<br>b</p>'), false)
+  assert.equal(isTruncatedHtml('<p><img src="x.png"></p>'), false)
+  assert.equal(isTruncatedHtml('<hr>'), false)
+  assert.equal(isTruncatedHtml('<div><br/></div>'), false)
+  assert.equal(isTruncatedHtml('<span />'), false)
+})
+
+test('未闭合标签判为截断（这就是被 MAX_SUMMARY_CHARS 切掉尾部时的形状）', () => {
+  assert.equal(isTruncatedHtml('<div><p>hi'), true)
+  assert.equal(isTruncatedHtml('<section><div class="fcon-h">A</div><p>截断在'), true)
+  // 被截断在最典型的位置：一张 fcon-section 里刚写到一半
+  assert.equal(isTruncatedHtml('<div class="fcon-section"><div class="fcon-h">关键指标</div><div class="fcon-kpis"><div class="fcon-kpi">'), true)
+})
+
+test('闭合标签错序也算不完整（模型写坏了同样要提示）', () => {
+  assert.equal(isTruncatedHtml('<div><p>x</div></p>'), true)
+  assert.equal(isTruncatedHtml('</div>'), true)
+})
+
+test('注释与 doctype 不干扰判定', () => {
+  assert.equal(isTruncatedHtml('<!-- <div> 注释里的假标签 --><p>x</p>'), false)
+  assert.equal(isTruncatedHtml('<!DOCTYPE html><div>x</div>'), false)
+})
+
+test('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', () => {
+  assert.equal(isTruncatedHtml(''), false)
+  assert.equal(isTruncatedHtml(null), false)
+  assert.equal(isTruncatedHtml(undefined), false)
+  assert.equal(isTruncatedHtml('就是一段纯文本，没有标签'), false)
 })
 
 console.log('\nfinishCard: 流式路径的折叠判据（必须与 messageDecorate 同一条边界）')

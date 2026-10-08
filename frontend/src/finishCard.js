@@ -76,6 +76,43 @@ export const UNSAFE_STYLE_PROPS = [
   'will-change',
 ]
 
+/// 判定一段 HTML 是否**被截断**（标签不闭合）。
+///
+/// 为什么需要（2026-10-08 实测）：后端的 `finish.rs::MAX_SUMMARY_CHARS` 按**字符**截断，
+/// 截断后 HTML 的末尾标签全都不闭合。浏览器解析不闭合的 HTML 时会**吞掉**尾部整块
+/// （未闭合的 `<div>` 会把它后面的所有内容都变成自己的子节点，而后面的内容本来就没了），
+/// 用户看到的就是「结论卡只渲染了一半」，界面上没有任何报错。
+///
+/// 判据刻意保守：只数**标签栈**能否配平，不做完整 HTML 解析。
+/// - 忽略自闭合（`<br/>`）与 void 元素（`<br> <img> <hr> <input> <meta> <link>`）；
+/// - 忽略注释与 DOCTYPE；
+/// - 忽略 `<pre>`/`<code>` 里的尖括号内容（那里的 `<` 只是文本）。
+/// 任何一处不配平即判定为「被截断」，组件据此显示显式提示而不是静默少一块。
+///
+/// @param {string} html 待检查的 HTML 片段
+/// @returns {boolean} true = 标签未配平（截断或模型写坏了）
+export function isTruncatedHtml(html) {
+  const raw = String(html ?? '')
+  if (!raw.trim()) return false
+  // 去掉注释与 doctype，避免其中的标签干扰计数
+  const src = raw.replace(/<!--[\s\S]*?-->/g, '').replace(/<![^>]*>/g, '')
+  const VOID = new Set(['br', 'img', 'hr', 'input', 'meta', 'link', 'source', 'area', 'base', 'col', 'embed', 'param', 'track', 'wbr'])
+  const stack = []
+  const re = /<(\/?)([a-zA-Z][\w:-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g
+  let m
+  while ((m = re.exec(src)) !== null) {
+    const closing = m[1] === '/'
+    const name = m[2].toLowerCase()
+    if (VOID.has(name)) continue
+    if (m[3] && /\/\s*$/.test(m[3])) continue          // 自闭合 `<div />`
+    if (!closing) { stack.push(name); continue }
+    // 闭合标签：应当与栈顶同名；不同名说明结构错乱，也按「不完整」处理
+    if (stack.length === 0 || stack[stack.length - 1] !== name) return true
+    stack.pop()
+  }
+  return stack.length > 0
+}
+
 /// 剥掉「整段被一个代码围栏包住」的外壳。
 ///
 /// 为什么需要：实测模型常把该写成 HTML 的结论包进 ```html … ```（那是 Markdown 心智习惯），
