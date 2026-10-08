@@ -978,6 +978,25 @@ body {
 .mode-chip.compact-chip:disabled { cursor: default; opacity: .55; }
 .mode-chip.compact-chip:disabled:hover { border-color: var(--border); color: var(--text-dim); }
 
+/* 模式选择器（模式系统）：与「只读」胶囊同款外形，但内置一个原生 <select>。
+   与 .mode-chip 一样是 flex:none（窄屏优先压缩输入框，不挤掉模式入口）。 */
+.mode-select {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  padding: 4px 8px; border-radius: 20px; font-size: 12px;
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--text-dim);
+  transition: .15s;
+}
+.mode-select:hover { border-color: var(--accent); color: var(--text); }
+.mode-select .ms-ico { font-size: 11px; opacity: .75; }
+.mode-select select {
+  background: transparent; border: none; color: inherit;
+  font-family: inherit; font-size: 12px; cursor: pointer; outline: none;
+  max-width: 132px;
+}
+.mode-select.locked { opacity: .7; }
+.mode-select.locked select { cursor: default; }
+.mode-select:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 /* 压缩的一行结果说明：复用 .undo-note 的外形（同为「会话级一次性事实」），
    只把颜色区分开——成功/未压成是中性信息，失败才是需要看见的坏消息。
    不跟随 busy 隐藏，理由写在 App.jsx 的渲染处注释里。 */

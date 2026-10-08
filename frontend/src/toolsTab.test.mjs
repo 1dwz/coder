@@ -43,7 +43,11 @@ t('只读开关在工作区目录丢失时必须禁用（后端此时无条件�
   const src = readFileSync(APP, 'utf8')
   assert.match(src, /wsMissing = /, '工作区丢失的判定必须来自会话列表的 cwd_exists')
   assert.match(src, /cwd_exists === false/, '判据是后端给的 cwd_exists')
-  assert.match(src, /disabled=\{wsMissing\}/, '丢失时开关必须禁用')
+  // 开关的 disabled 现在有两个来源：工作区丢失（后端无条件只读）与**会话已锁定模式**
+  // （模式已定死，不能绕过锁定切只读）。断言两者都在同一个 disabled 表达式里，
+  // 而非只钉字面量——只钉字面量会在加第二个判据时假红。
+  assert.match(src, /disabled=\{wsMissing \|\| !modeState\.selectable\}/, '丢失/锁定时开关必须禁用')
+  assert.match(src, /modeState\.selectable/, '会话锁定模式的判据必须参与禁用')
 })
 
 t('保存必须同时提交 MCP 轴（漏传等于让后端按默认处理 = 静默清空勾选）', () => {

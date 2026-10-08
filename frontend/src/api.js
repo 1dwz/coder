@@ -234,9 +234,10 @@ export const pluginDelete = (name) =>
  * @param {string} content
  * @param {Array<{mime:string,data:string}>} [images]
  * @param {string} [mode] 运行模式（模式系统）。取值与后端 `RunMode::parse_requested` 一致：
- *   `'plan'` = 只读；预设名（如 `'minimal'` 极简）= 该预设的 roster；省略 = 默认全能力。
- *   取值清单由 `GET /api/presets` 给出（不在此硬编码，否则新增预设要改两处）。
- *   非法值后端返回 400 而不是降级成默认模式——「以为只要方案，实际却改了文件」是最坏的失败。
+ *   模式名（如 `'orchestrator'` 编排者 / `'minimal'` 极简 / `'plan'` 只读）= 该模式的能力与专属指令；
+ *   省略 = 默认全能力。取值清单由 `GET /api/modes?cwd=` 给出（不在此硬编码，否则新增模式要改两处）。
+ *   非法值 / 模式系统被禁用（工作区有 `.coder/system.md`）后端返回 400 而不是降级成默认模式
+ *   ——「以为选了编排者，实际却直接改文件」是最坏的失败。
  */
 export const startChat = (sessionId, content, images, mode) =>
   api('/api/chat', {
@@ -248,6 +249,10 @@ export const startChat = (sessionId, content, images, mode) =>
       ...(mode ? { mode } : {}),
     }),
   })
+/** 模式清单（模式系统）。带 cwd 时返回 `disabled_reason`（工作区有身份文件时模式不可选）。 */
+export const getModes = (cwd) =>
+  api(`/api/modes${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
+/** 兼容别名：`/api/modes` 与 `/api/presets` 是同一份清单。 */
 export const getPresets = () => api('/api/presets')
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
