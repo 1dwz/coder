@@ -27,7 +27,7 @@ function NewModeForm({ existingNames, onSubmit, onCancel }) {
         <span>模式名 <b>*</b></span>
         <input
           value={name}
-          placeholder="例如：minimal / 编排者 / 只读复核"
+          placeholder="例如：rust / 只读复核 / 我的收窄模式"
           autoComplete="off"
           autoFocus
           onChange={(e) => setName(e.target.value)}
@@ -212,7 +212,7 @@ export function ModesSection({
     <div className="settings-form modes-section">
       <p className="hint" style={{ marginTop: 0 }}>
         自定义运行模式：配置专属系统指令与工具白名单，写入当前工作区的
-        <code> .coder/modes/&lt;模式名&gt;.md</code>。<strong>内置模式（default / orchestrator / minimal）
+        <code> .coder/modes/&lt;模式名&gt;.md</code>。<strong>内置模式（default / minimal）
         只读</strong>，不可在本页修改——需要变体请新建一个不重名的模式；
         模式的启用入口在输入框上方（每个任务开始时选一次）。
       </p>
@@ -298,8 +298,8 @@ export function ModesSection({
               </label>
 
               {/* 子代理模式：决定「这个模式派出去的子代理跑在哪套 roster 下」。
-                  遗漏它会在保存时静默抹掉该字段（保存是整份覆盖），而编排者正是靠它
-                  把能力交给子代理——抹掉就等于把编排者的只读侦察 roster 重新按到子代理头上。 */}
+                  遗漏它会在保存时静默抹掉该字段（保存是整份覆盖），而受限父模式正是靠它
+                  把能力交给子代理——抹掉就等于把父模式那套受限 roster 重新按到子代理头上。 */}
               <div className="modes-block">
                 <div className="mf-title">子代理模式</div>
                 <label className="modes-chk">
@@ -315,7 +315,7 @@ export function ModesSection({
                     onChange={() => patchDraft({ subagentMode: 'default' })} />
                   <span>
                     <b>指定模式</b>
-                    <small>子代理改用下面这个模式的能力（编排者用 default：它自己不写文件、只能靠子代理）</small>
+                    <small>子代理改用下面这个模式的能力（父模式自己不写文件时用它：靠 default 让子代理拿到全能力）</small>
                   </span>
                 </label>
                 {effectiveDraft.subagentMode && (

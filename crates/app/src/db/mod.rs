@@ -978,7 +978,7 @@ impl Db {
     ///
     /// 默认**排除子代理子会话**（`exclude_subagents=true`）：子代理为执行子任务会各建一个
     /// 真实 sessions 行，若不排除，它们会与用户主任务并列混入侧栏「任务」列表。
-    /// 判据 = 该会话已被某条 `subagent_runs.session_id` 引用（orchestrator 侧栏据此过滤）。
+    /// 判据 = 该会话已被某条 `subagent_runs.session_id` 引用（侧栏据此过滤）。
     /// 全部会话涉及的工作目录（**去重**，只取 cwd 列）。
     ///
     /// 专用查询而非复用 `list_sessions_with_runs`：维护任务只需要 cwd 集合，

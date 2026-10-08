@@ -489,6 +489,16 @@ async fn 会话模式首个任务定格后续轮次沿用() {
     use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("chat-mode-lock");
     let db = state.db.clone();
+    // 两个**都合法**的具名模式：`minimal` 是内置，`other` 是本工作区自定义模式。
+    // 「不同模式」必须用一个真实存在的模式名——否则请求会先被 `parse_requested` 以
+    // 400（未知模式）拒掉，测不到 409 这条锁定冲突路径。
+    let mdir = dir.join(".coder/modes");
+    std::fs::create_dir_all(&mdir).unwrap();
+    std::fs::write(
+        mdir.join("other.md"),
+        "---\ndescription: 另一个模式\n---\n正文\n",
+    )
+    .unwrap();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
     let post = |mode: Option<&str>| {
         chat(
@@ -521,7 +531,7 @@ async fn 会话模式首个任务定格后续轮次沿用() {
     db.finish_run_or_log(&run_id, "done", None);
 
     // ② 同一会话再提交**不同**模式 → 409（模式已锁定）。
-    let resp = post(Some("orchestrator")).await;
+    let resp = post(Some("other")).await;
     assert_eq!(
         resp.status(),
         StatusCode::CONFLICT,

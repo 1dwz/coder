@@ -6,7 +6,7 @@
 //! 专属系统指令与会话锁定都在那里声明（内置 `modes::builtin` + 工作区 `.coder/modes/*.md`）。
 //! 本模块只保留两类**被模式引用的原始常量**，避免把它们散落到多个文件：
 //!
-//! - 名字常量（[`DEFAULT`] / [`MINIMAL`] / [`PLAN`] / [`ORCHESTRATOR`]）：模式表与提示词共用，
+//! - 名字常量（[`DEFAULT`] / [`MINIMAL`] / [`PLAN`]）：模式表与提示词共用，
 //!   改一个名字只改一处；
 //! - [`MINIMAL_TOOLS`] / [`PLAN`]：内置模式的 roster 字面值。
 //!
@@ -23,24 +23,23 @@ pub const DEFAULT: &str = "default";
 pub const MINIMAL: &str = "minimal";
 /// 只读模式名。
 pub const PLAN: &str = "plan";
-/// 编排者模式名。
-pub const ORCHESTRATOR: &str = "orchestrator";
 
-/// 极简模式的工具 roster（冻结值）：只有文件读写、列目录与两个协议工具。
+/// 极简模式的工具 roster（冻结值）：文件读写、列目录、执行命令与两个协议工具。
 ///
-/// 语义（用户可见契约）：极简 = 只碰本工作区里的文件，**不加载** MCP、插件与技能
+/// 语义（用户可见契约）：极简 = 只碰本工作区里的文件与执行本地命令，**不加载** MCP、插件与技能
 /// （该「不加载」由模式的 `external = false` 表达，见 [`crate::modes::Mode::external`]）。
 ///
 /// 协议工具必须**显式列入**：roster 是白名单，不列即不可用，而 `finish_task` 不可用会让
 /// 任务永远无法正常收尾。
 ///
-/// 它**不是只读模式**（`read_only = false`）：名单里含 `write_file` / `edit_file`，
+/// 它**不是只读模式**（`read_only = false`）：名单里含 `write_file` / `edit_file` / `run_command`，
 /// 能力边界完全由这份白名单给出。
 pub const MINIMAL_TOOLS: &[&str] = &[
     "read_file",
     "write_file",
     "edit_file",
     "list_dir",
+    "run_command",
     "update_plan",
     "finish_task",
 ];
@@ -97,12 +96,7 @@ mod tests {
     #[test]
     fn 名字常量与模式表一致() {
         let names = modes::names("Z:/__无此工作区__");
-        for (c, label) in [
-            (DEFAULT, "default"),
-            (MINIMAL, "minimal"),
-            (PLAN, "plan"),
-            (ORCHESTRATOR, "orchestrator"),
-        ] {
+        for (c, label) in [(DEFAULT, "default"), (MINIMAL, "minimal"), (PLAN, "plan")] {
             assert_eq!(c, label);
             assert!(
                 names.iter().any(|n| n == c),

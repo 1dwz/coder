@@ -901,14 +901,14 @@ async fn run_single(
     .await;
 
     // 子代理的模式：默认**继承父任务**（只读模式不得经派发绕过）；父模式用 `subagent_mode`
-    // 声明了子代理该跑哪个模式时改用那个模式（编排者的 roster 里没有任何写类/执行类工具，
-    // 子代理若也继承它，「派发」这条唯一路径同样只能读 —— 什么也落地不了）。
+    // 声明了子代理该跑哪个模式时改用那个模式（父模式的 roster 里可能没有写类/执行类工具，
+    // 子代理若也继承它，「派发」这条路径同样只能读 —— 什么也落地不了）。
     // 读不到父 run（并发删除等）按默认模式 —— 与 `RunMode::parse_stored` 的宽松口径一致。
     let child_mode = inherited_mode(&state.db, run.parent_run_id.as_deref());
     let sub_mode: Option<String> = child_mode.as_ref().and_then(|c| c.mode.clone());
     match &child_mode {
         Some(c) if c.delegated => tracing::info!(
-            "子代理任务 {} 改用父模式声明的 subagent_mode {:?}（编排者自己不亲自动手，能力交给子代理）",
+            "子代理任务 {} 改用父模式声明的 subagent_mode {:?}（父模式把能力交给子代理）",
             run.id,
             c.mode
         ),

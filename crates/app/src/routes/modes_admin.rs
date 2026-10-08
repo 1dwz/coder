@@ -875,7 +875,7 @@ mod tests {
             crate::modes::get(cwd, crate::preset::MINIMAL)
                 .unwrap()
                 .description,
-            "极简：只用文件读写与列目录，不加载 MCP、插件与技能",
+            "极简：文件读写、列目录、执行命令，不加载 MCP、插件与技能",
             "删掉覆盖后必须回到内置定义"
         );
         let _ = std::fs::remove_dir_all(&dir);

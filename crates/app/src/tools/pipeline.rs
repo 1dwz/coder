@@ -96,8 +96,12 @@ mod tests {
         let m = RunMode::Mode(Arc::from(crate::preset::MINIMAL));
         let p = Pipeline::new("", &m);
         assert!(p.check("read_file", "read_file").allowed());
+        assert!(
+            p.check("run_command", "run_command").allowed(),
+            "极简 roster 含 run_command"
+        );
         assert!(!p.check("search_code", "search_code").allowed());
-        assert!(!p.check("run_command", "run_command").allowed());
+        assert!(!p.check("run_background", "run_background").allowed());
         // 外部工具同样按名字剔除（roster 是绝对白名单）
         assert!(!p.check("ex__plugin__do_it", "ex__plugin__do_it").allowed());
     }

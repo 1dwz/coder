@@ -68,8 +68,6 @@ export function modeLabel(name) {
     case '':
     case 'default':
       return '默认'
-    case 'orchestrator':
-      return '编排者'
     case 'minimal':
       return '极简'
     case 'plan':
@@ -84,8 +82,8 @@ export function modeLabel(name) {
 /// 三个维度都是用户能感到差别的：`read_only` → 「只读」；`external === false` → 「不加载外部」；
 /// `subagent_mode` → 派出的子代理跑在哪个模式。
 ///
-/// `subagent_mode` 必须显示：它决定了「这个模式能不能真的干活」。编排者自己不写文件、不跑命令
-/// （roster 里没有），而它的子代理跑默认全能力——界面若不提这件事，用户会以为选了编排者等于
+/// `subagent_mode` 必须显示：它决定了「这个模式能不能真的干活」。父模式的 roster 里若没有写类/
+/// 执行类工具，就得靠它把子代理改派到全能力——界面若不提这件事，用户会以为选了它等于
 /// 「什么都改不了」，而事实恰好相反；反过来，自定义模式把子代理指向 `minimal` 这类更弱的模式，
 /// 也该在选择器里就能看见。
 /// 目标为 `default` 时说人话（「子代理全能力」）而不是「子代理：默认」——后者含义模糊。

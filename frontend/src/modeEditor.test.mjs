@@ -46,7 +46,7 @@ t('模式名校验：路径分隔符与特殊字符不通过', () => {
 t('模式名校验：合法名字通过', () => {
   assert.equal(validateModeName('default'), '')
   assert.equal(validateModeName('minimal'), '')
-  assert.equal(validateModeName('编排者'), '')
+  assert.equal(validateModeName('我的模式'), '')
   assert.equal(validateModeName('my-mode_123'), '')
 })
 
@@ -219,8 +219,8 @@ t('promptTooLong：超过 32KiB 返回 true', () => {
 // ---------------- subagent_mode：保存不得把它抹掉 ----------------
 //
 // 这是真实缺陷的回归：保存是**整份覆盖**，草稿里没带 `subagent_mode` 就等于每次保存都把该字段
-// 删掉。而编排者正是靠它「把能力交给子代理」（它自己的 roster 无任何写/执行工具）——
-// 抹掉即把编排者的只读侦察 roster 重新按到子代理头上，缺陷静默复现。
+// 删掉。而声明改派的模式正是靠它「把能力交给子代理」（父模式 roster 可能无写/执行工具）——
+// 抹掉即把父模式那套受限 roster 重新按到子代理头上，缺陷静默复现。
 
 t('modeDraft：subagent_mode 必须带进草稿（null/缺字段 = 继承 → 空串）', () => {
   assert.equal(modeDraft({ name: 'x', subagent_mode: 'default' }).subagentMode, 'default')

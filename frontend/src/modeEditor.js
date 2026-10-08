@@ -22,7 +22,7 @@ export function validateModeName(name) {
 /// 服务端模式定义 → 可编辑草稿。
 /// 关键规则：`tools: []` 必须映成 'list'，绝不能当成「不限制」。
 /// `subagent_mode` 也必须带进草稿：设置页保存是**整份覆盖**，草稿里没有它就等于
-/// 每次保存都把该字段抹掉——而编排者的「子代理跑 default」正是靠它，抹掉即把那套只读
+/// 每次保存都把该字段抹掉——而「子代理跑 default」正是靠它，抹掉即把父模式那套受限
 /// roster 重新按到子代理头上（静默回归，见 `.coder/memory/模式设置与工具白名单.md`）。
 export function modeDraft(mode) {
   const tools = Array.isArray(mode?.tools) ? mode.tools : null

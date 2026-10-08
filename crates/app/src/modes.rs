@@ -3,8 +3,8 @@
 //! 与 [`crate::preset`] 的关系：`preset` 是**能力裁剪的判据表**（roster / read_only），
 //! 本章在此之上补两样东西，使「模式」成为完整的**工作方式定义**：
 //!
-//! 1. `prompt`：一段**专属系统指令**——决定这个模式「怎么干活」（编排者只调度不亲自动手、
-//!    某语言模式只讲该语言的纪律）。它注入到 context 段（[`Priority::High`]），与工具裁剪同源判定。
+//! 1. `prompt`：一段**专属系统指令**——决定这个模式「怎么干活」（某语言模式只讲该语言的纪律）。
+//!    它注入到 context 段（[`Priority::High`]），与工具裁剪同源判定。
 //! 2. `lock`：该模式是否**会话级锁定**——一旦会话首次提交任务，模式就定死，后续轮次不可改。
 //!
 //! # 载体（三层，先到先得）
@@ -33,7 +33,7 @@
 //! # 为什么禁止「静默降级」
 //!
 //! 模式决定工具集与行为纪律。一个被静默忽略的模式请求 = 用户拿到一个**与他所选不同**的任务
-//! （选了编排者却全能力直写文件、选了只读却改了文件）。因此本模块的解析分两口：
+//! （选了只读却改了文件）。因此本模块的解析分两口：
 //! - [`Mode::parse_stored`]：**读库**用，宽松（老库残留值按默认，免得历史任务半残）；
 //! - [`Mode::parse_requested`]：**请求**用，严格（未知值 / 被禁用时报错，绝不降级）。
 
@@ -87,9 +87,8 @@ pub struct Mode {
     /// 派出的子代理应当运行的模式名；`None` = **继承本模式**（默认）。
     ///
     /// 为什么需要它：有些模式的 roster 表达的是「**本次任务由谁动手**」，而不是能力政策。
-    /// 编排者正是这种——它自己不写文件、不跑命令（roster 里没有这些工具），唯一手段是
-    /// `spawn_subagent`；若子代理也继承它的 roster，「派发」这条**唯一路径**同样没有写类工具，
-    /// 任何需要落地的子任务都做不成，编排者模式价值归零。
+    /// 若子代理也继承父模式的 roster，「派发」这条路径可能没有写类工具，
+    /// 任何需要落地的子任务都做不成，模式价值归零。
     ///
     /// 取值：模式名字面值，或 [`SUBAGENT_INHERIT`]（= 继承，与不写同义）。
     /// 两条硬约束（实现见 [`crate::run_mode::RunMode::delegation_at`]）：
@@ -173,34 +172,9 @@ fn builtin() -> Vec<Mode> {
             builtin: true,
         },
         Mode {
-            name: ORCHESTRATOR.to_string(),
-            description: "编排者：先拆解任务，凡可并行的子任务一律派发，自己不亲自动手".to_string(),
-            read_only: false,
-            // 编排者**不亲自动手**：读写文件 / 执行命令 / 后台任务一律不下发。
-            // 保留派发（spawn_subagent）、计划（update_plan）、提问（ask_user_question）、
-            // 收尾（finish_task），以及 use_skill 与子代理结果回收所需的 get_task_output。
-            tools: Some(
-                ORCHESTRATOR_TOOLS
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect(),
-            ),
-            external: true,
-            prompt: ORCHESTRATOR_PROMPT.to_string(),
-            // **子代理按默认全能力运行**：编排者的 roster 去掉了全部写类/执行类工具，
-            // 而它干活的手段只有派发。若子代理也继承这套 roster，派出去的子代理同样不能写文件
-            // 也不能跑命令 —— 「只调度不亲自动手」就退化成「谁也不动手」，模式价值归零。
-            // 这不是放开门禁：只读性（`plan` / 工作区目录不存在）仍然照旧继承，
-            // 见 `RunMode::delegation_at` 的第一条硬约束。
-            subagent_mode: Some(preset::DEFAULT.to_string()),
-            lock: true,
-            internal: false,
-            builtin: true,
-        },
-        Mode {
             name: preset::MINIMAL.to_string(),
-            description: "极简：只用文件读写与列目录，不加载 MCP、插件与技能".to_string(),
-            // 能力边界由 roster 白名单给（它**含写类**：极简能读写工作区里的文件），
+            description: "极简：文件读写、列目录、执行命令，不加载 MCP、插件与技能".to_string(),
+            // 能力边界由 roster 白名单给（它**含写类与执行命令**：极简能读写工作区文件、跑本地命令），
             // 因此这里必须是 false —— `read_only = true` 会把 roster 内的 write_file / edit_file
             // 再 deny 掉，那就成了「又一个只读模式」，与极简的语义相反。
             read_only: false,
@@ -237,62 +211,18 @@ fn builtin() -> Vec<Mode> {
     ]
 }
 
-/// 编排者模式名（与 [`crate::preset::ORCHESTRATOR`] 同源，不另写字面值）。
-pub const ORCHESTRATOR: &str = crate::preset::ORCHESTRATOR;
-
-/// 编排者模式的工具 roster（白名单）：只保留「调度」相关工具，去掉一切「亲自动手」的工具。
-///
-/// - `spawn_subagent`：唯一的执行手段；
-/// - `update_plan` / `finish_task`：协议工具，不列即无法正常收尾；
-/// - `ask_user_question`：拆解遇到歧义时必须能问人；
-/// - `get_task_output` / `wait_task`：取回子代理与后台任务的结果（只读地看结果，不改本机）；
-/// - `use_skill`：加载技能以判断该派哪种子代理；
-/// - `read_file` / `list_dir` / `search_code`：**只读侦察**——拆解任务前必须能看清现状，
-///   否则「凡可并行一律派发」会退化成瞎猜。
-///
-/// **刻意不含**：`write_file` / `edit_file` / `run_command` / `run_background` / `kill_task` /
-/// `mcp_reconnect`。这就是「只调度不亲自动手」的机械保证——不是靠提示词求模型自觉。
-pub const ORCHESTRATOR_TOOLS: &[&str] = &[
-    "read_file",
-    "list_dir",
-    "search_code",
-    "spawn_subagent",
-    "update_plan",
-    "finish_task",
-    "ask_user_question",
-    "get_task_output",
-    "wait_task",
-    "use_skill",
-];
-
-/// 编排者模式的专属系统指令。
-///
-/// 关键纪律必须**可判定**（不含「尽量/适当」）：先拆解、可并行必派发、自己不写文件、
-/// 汇总各子代理结论、最后如实说明哪些子任务未完成。
-const ORCHESTRATOR_PROMPT: &str = "本次任务是**编排者模式（orchestrator）**：你的职责是**调度**，不是亲手干活。\n\
-    \n\
-    必须遵守：\n\
-    1. 收到任务后**先用 `update_plan` 拆解**成若干可独立执行的子任务，写清每个子任务的边界与验收标准。\n\
-    2. 凡两个及以上**互不依赖**的子任务，必须用 `spawn_subagent` **在同一轮内并发派发**，不得串行一个个做。\n\
-    3. **你自己不写文件、不改文件、不执行命令**——这些工具没有下发给你。需要落地改动时，把改动内容写进子任务的描述里，由子代理执行。
-    子代理按**默认全能力**运行（它们的工具集不受本模式约束）：因此子任务里必须写清要改哪些文件、
-    要跑什么命令、验收标准是什么，否则子代理只能读到现状而无法落地。\n\
-    4. 只读侦察（`read_file` / `list_dir` / `search_code`）是为了把子任务写准，不是为了自己动手：读到的结论要转成子任务的输入，而不是自己接着改。\n\
-    5. 汇总时以**子代理返回的证据**为准（可验证句柄、文件路径、命令输出）；子代理的自述是未经核实的主张，涉及外部副作用时必须自己核对。\n\
-    6. 收尾前逐条对照计划：哪个子任务未派发、哪个失败了，必须如实写进 `finish_task` 的 summary，不得只报成功项。";
-
 /// 极简模式的专属系统指令。
 ///
-/// 与其它模式**互不共享**（每个模式自己一段，见 `各模式专属指令互不重复`）：极简的纪律是
-/// 「只用文件读写与列目录、不加载外部扩展、轮次尽量少」，它不描述别的模式有什么限制。
+/// 与其它模式**互不共享**（每个模式自己一段）：极简的纪律是
+/// 「只用文件读写、列目录与执行命令、不加载外部扩展、轮次尽量少」，它不描述别的模式有什么限制。
 const MINIMAL_PROMPT: &str =
-    "本次任务是**极简模式（minimal）**：只用文件读写与列目录干活，不加载 MCP、插件与技能。\n\
+    "本次任务是**极简模式（minimal）**：只用文件读写、列目录与执行命令干活，不加载 MCP、插件与技能。\n\
     \n\
-    可用工具仅：`read_file` / `write_file` / `edit_file` / `list_dir` 与协议工具（`update_plan` / `finish_task`）。\n\
-    宿主**没有**给你 `run_command` / `search_code` / `spawn_subagent` / `use_skill`，也没有任何外部工具；\n\
+    可用工具仅：`read_file` / `write_file` / `edit_file` / `list_dir` / `run_command` 与协议工具（`update_plan` / `finish_task`）。\n\
+    宿主**没有**给你 `search_code` / `spawn_subagent` / `use_skill`，也没有任何外部工具；\n\
     要看清目录就用 `list_dir` 逐层看，不要靠试错去猜工具名。\n\
-    目标是以**最少的轮次**完成：先定准要动的文件，再直接读或改，不要为了「看全」反复列目录。\n\
-    任务收尾照常调用 `finish_task`，在 summary 里写清改了哪些文件。";
+    目标是以**最少的轮次**完成：先定准要动的文件与要跑的命令，再直接读/改/执行，不要为了「看全」反复列目录。\n\
+    任务收尾照常调用 `finish_task`，在 summary 里写清改了哪些文件、跑了哪些命令。";
 
 /// 只读模式的专属系统指令。
 ///
@@ -338,7 +268,7 @@ pub fn builtin_names() -> Vec<String> {
 ///
 /// 用途：**内置模式定义不可被改写**——设置页与 `PUT /api/modes/:name` 一律拒绝写入
 /// 同名 `.md`（见 `routes/modes_admin.rs::put_mode`）。内置模式是宿主的既定行为载体
-/// （`default` / `orchestrator` / `minimal` / `plan` 的 roster 与专属指令被代码与文档引用），
+/// （`default` / `minimal` / `plan` 的 roster 与专属指令被代码与文档引用），
 /// 让界面把它整份覆盖掉，等于把「内置模式表」这条唯一来源交给一次误点。
 ///
 /// 手写 `.coder/modes/<内置名>.md` 仍按覆盖生效（[`collect`] 的行为不变）：那是一份**显式**

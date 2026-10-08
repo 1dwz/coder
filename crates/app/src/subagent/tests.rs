@@ -29,17 +29,17 @@ fn 类型参数说明覆盖四个内置类型() {
     assert!(param.contains("留空默认 general"), "要说清缺省值");
 }
 
-/// **子代理真的拿到能动手的模式了吗**：编排者派出的子任务，runner 收到的第 4 参必须是
-/// 「默认全能力」而不是编排者那套只读侦察 roster。
+/// **子代理真的拿到能动手的模式了吗**：声明了 `subagent_mode: default` 的父模式派出的子任务，
+/// runner 收到的第 4 参必须是「默认全能力」而不是继承父模式那套 roster。
 ///
 /// 这是本缺陷的**唯一端到端证据**。只测 `modes::builtin` 里那个字段不够：注入链是
 /// `inherited_mode` → `child_mode_literal` → runner 第 4 参 → 子 run 的 `runs.mode`，
 /// 任何一环断了都表现为「子代理什么也改不了」，而那是个**不报错**的失败。
 /// 反向对照：同一批派发里，只读父任务的子代理必须仍然只读（不能因这次改动而放宽）。
 #[tokio::test]
-async fn 编排者派出的子代理拿到能动手的模式() {
+async fn 声明改派的父模式子代理拿到能动手的模式() {
     let _guard = runner_test_guard().await;
-    let (state, dir) = test_state("orchestrator-child-mode");
+    let (state, dir) = test_state("subagent-mode-child");
     let seen: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen2 = seen.clone();
@@ -52,6 +52,14 @@ async fn 编排者派出的子代理拿到能动手的模式() {
     }));
 
     let cwd = dir.to_string_lossy().to_string();
+    // 父模式：声明 `subagent_mode: default`，子代理必须被改派到默认全能力。
+    let modes_dir = dir.join(".coder/modes");
+    std::fs::create_dir_all(&modes_dir).unwrap();
+    std::fs::write(
+        modes_dir.join("dispatch.md"),
+        "---\ndescription: 靠派发干活\nsubagent_mode: default\n---\n自己不动手，交给子代理。\n",
+    )
+    .unwrap();
     let tasks = || {
         parse_args(&serde_json::json!({
             "tasks": [{"name": "n", "description": "d", "task": "干活"}]
@@ -59,11 +67,11 @@ async fn 编排者派出的子代理拿到能动手的模式() {
         .unwrap()
     };
 
-    // ① 编排者父任务：子代理必须拿到默认全能力（`None`）
+    // ① 声明改派的父任务：子代理必须拿到默认全能力（`None`）
     let parent = state.db.create_session(&cwd).unwrap();
     let run = state
         .runs
-        .create_with_mode(&parent.id, "拆解任务", Some("orchestrator"), None)
+        .create_with_mode(&parent.id, "拆解任务", Some("dispatch"), None)
         .unwrap();
     let _ = execute(
         state.clone(),
@@ -79,7 +87,7 @@ async fn 编排者派出的子代理拿到能动手的模式() {
     assert_eq!(
         seen.lock().unwrap().as_slice(),
         &[None],
-        "编排者的子代理必须跑默认全能力（否则写不了文件也跑不了命令）"
+        "声明 subagent_mode: default 的父模式，其子代理必须跑默认全能力（否则写不了文件也跑不了命令）"
     );
 
     // ② 只读父任务（工作区目录不存在时宿主的强制回退）：子代理必须仍然只读

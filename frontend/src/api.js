@@ -211,10 +211,10 @@ export const pluginDelete = (name) =>
  * @param {string} content
  * @param {Array<{mime:string,data:string}>} [images]
  * @param {string} [mode] 运行模式（模式系统）。取值与后端 `RunMode::parse_requested` 一致：
- *   模式名（如 `'orchestrator'` 编排者 / `'minimal'` 极简）= 该模式的能力与专属指令；
+ *   模式名（如 `'minimal'` 极简）= 该模式的能力与专属指令；
  *   省略 = 默认全能力。取值清单由 `GET /api/modes?cwd=` 给出（不在此硬编码，否则新增模式要改两处）。
  *   非法值与内部回退模式（`'plan'`，由宿主自动套用、不由人选）后端返回 400 而不是降级成默认模式
- *   ——「以为选了编排者，实际却直接改文件」是最坏的失败。
+ *   ——「以为选了受限模式，实际却直接改文件」是最坏的失败。
  */
 export const startChat = (sessionId, content, images, mode) =>
   api('/api/chat', {
@@ -248,6 +248,7 @@ export const deleteMode = (cwd, name) =>
 /** 兼容别名：`/api/modes` 与 `/api/presets` 是同一份清单。 */
 export const getPresets = () => api('/api/presets')
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
+
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
 
 /// 提交对 `ask_user_question` 的回答（唤醒那个正在阻塞的工具调用）。

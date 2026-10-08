@@ -1828,12 +1828,18 @@ async fn 极简模式不加载外部扩展且文件读写可用() {
         let ctx = stub.contents_of(0, "user");
         let has = |n: &str| names.iter().any(|x| x == n);
 
-        // ① 文件读写：两种模式下都必须可用（极简**不是**只读模式）
-        for must in ["read_file", "write_file", "edit_file", "list_dir"] {
+        // ① 文件读写与执行命令：两种模式下都必须可用（极简**不是**只读模式）
+        for must in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "list_dir",
+            "run_command",
+        ] {
             assert!(has(must), "mode={mode:?} 必须下发 {must}: {names:?}");
         }
-        // ② 极简之外的运行/检索/派发工具一概不下发（roster 是绝对白名单）
-        for banned in ["run_command", "search_code", "spawn_subagent"] {
+        // ② 极简 roster 之外的检索/后台/派发工具一概不下发（roster 是绝对白名单）
+        for banned in ["run_background", "search_code", "spawn_subagent"] {
             if mode.is_some() {
                 assert!(!has(banned), "极简不得下发 {banned}: {names:?}");
             }

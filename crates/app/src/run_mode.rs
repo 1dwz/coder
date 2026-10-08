@@ -19,7 +19,7 @@
 //! 内部模式只堵请求是因为「工作区目录不存在 ⇒ 只读」得靠它活着（见 [`RunMode::effective`]）。
 //!
 //! 请求路径必须走 [`parse_requested`]：静默降级会交付一个**能力与所选不同**的任务
-//! （以为是编排者 → 实际全能力直接改文件）。
+//! （以为是只读 → 实际全能力直接改文件）。
 //!
 //! # 会话级锁定
 //!
@@ -146,9 +146,9 @@ impl RunMode {
     /// 「不能写文件、不能执行命令」时，子代理若拿默认模式，一次 `spawn_subagent` 就绕过了门禁。
     ///
     /// 例外只有一个：本模式（或工作区里覆盖它的那份 `.md`）显式声明了
-    /// [`crate::modes::Mode::subagent_mode`]。那是「**本模式靠派发干活**」的声明——编排者的
-    /// roster 里没有任何写类/执行类工具（它不亲自动手），唯一手段就是派发；子代理若也继承
-    /// 那套 roster，派出去的子代理同样只能读，任何需要落地的子任务都做不成。
+    /// [`crate::modes::Mode::subagent_mode`]。那是「**本模式靠派发干活**」的声明——
+    /// 该模式的 roster 里可能没有任何写类/执行类工具，子代理若也继承那套 roster，
+    /// 派出去的子代理同样只能读，任何需要落地的子任务都做不成。
     ///
     /// 两条硬约束（都是**失败收敛为继承**，绝不放宽能力）：
     /// 1. **只读模式一律继承**：`read_only` 是硬边界（`plan` 与工作区目录不存在时的强制回退都在
@@ -444,7 +444,7 @@ mod tests {
         );
     }
 
-    /// 具名模式（极简 / 编排者）解析、落库往返一致、roster 外工具一律 blocked。
+    /// 具名模式（极简）解析、落库往返一致、roster 外工具一律 blocked。
     #[test]
     fn 具名模式解析与roster拦截() {
         let m = RunMode::parse_requested(NO_WS, Some("minimal")).unwrap();
@@ -457,15 +457,20 @@ mod tests {
         );
         assert!(m.notice().unwrap().contains("极简"));
 
-        // roster 内：文件读写与列目录（极简能改工作区里的文件）
-        for ok in ["read_file", "write_file", "edit_file", "list_dir"] {
+        // roster 内：文件读写、列目录与执行命令（极简能改工作区里的文件、跑本地命令）
+        for ok in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "list_dir",
+            "run_command",
+        ] {
             assert!(!m.blocked(ok), "极简必须放行 {ok}");
         }
         // roster 外（含读类的检索工具与其它一切）全部拒绝
         for banned in [
             "search_code",
             "ask_user_question",
-            "run_command",
             "run_background",
             "wait_task",
             "get_task_output",
@@ -481,43 +486,21 @@ mod tests {
         }
         assert!(
             !m.readonly(),
-            "极简不是只读：roster 里的 write_file / edit_file 必须真能用"
+            "极简不是只读：roster 里的 write_file / edit_file / run_command 必须真能用"
         );
         // 拒绝文案带模式名与工具名
-        let reason = m.deny_reason("run_command");
+        let reason = m.deny_reason("spawn_subagent");
         assert!(
-            reason.contains("minimal") && reason.contains("run_command"),
+            reason.contains("minimal") && reason.contains("spawn_subagent"),
             "{reason}"
         );
-    }
-
-    /// 编排者模式：**只调度不亲自动手**——写类 / 执行类必须被 blocked。
-    #[test]
-    fn 编排者模式拒写类工具() {
-        let m = RunMode::parse_requested(NO_WS, Some("orchestrator")).unwrap();
-        for banned in [
-            "write_file",
-            "edit_file",
-            "run_command",
-            "run_background",
-            "kill_task",
-            "mcp_reconnect",
-        ] {
-            assert!(m.blocked(banned), "编排者必须拒 {banned}（那是亲自动手）");
-        }
-        // 派发与只读侦察必须放行
-        for ok in ["spawn_subagent", "update_plan", "finish_task", "read_file"] {
-            assert!(!m.blocked(ok), "编排者必须放行 {ok}");
-        }
-        assert!(!m.readonly(), "编排者不是只读模式");
     }
 
     /// 子代理模式（[`RunMode::delegation_at`]）的完整判据表。
     ///
     /// 四条各自对应一种失效形态：
     /// - 缺省继承：默认模式与任何未声明的模式都不放宽；
-    /// - 声明生效：**编排者**把子代理改派到默认全能力（它的 roster 里没写类工具，
-    ///   子代理若也继承就什么也落地不了）；
+    /// - 声明生效：声明了 `subagent_mode: default` 的模式把子代理改派到默认全能力；
     /// - 只读压倒声明：只读模式即便声明了目标也不放宽（「父任务不能写、却让子任务替它写」）；
     /// - 目标不存在则收敛为继承：一个笔误不得变成提权。
     #[test]
@@ -527,13 +510,6 @@ mod tests {
             RunMode::parse_stored(NO_WS, None).delegation_at(NO_WS),
             Delegation::Inherit,
             "默认模式不做改派"
-        );
-        assert_eq!(
-            RunMode::parse_requested(NO_WS, Some("orchestrator"))
-                .unwrap()
-                .delegation_at(NO_WS),
-            Delegation::Use(None),
-            "编排者必须把子代理改派到默认全能力"
         );
         // 只读模式（含内部回退 plan）逐字不变：声明了也不放宽。
         assert_eq!(RunMode::Plan.delegation_at(NO_WS), Delegation::Inherit);
@@ -546,11 +522,16 @@ mod tests {
             );
         }
 
-        // 工作区声明：生效 / 显式 inherit / 目标不存在 / 只读模式声明
+        // 工作区声明：生效 / 显式继承 / 目标不存在 / 只读模式声明
         let dir = tmp_dir("delegation");
         let p = dir.join(crate::modes::MODES_DIR);
         std::fs::create_dir_all(&p).unwrap();
         let write = |file: &str, body: &str| std::fs::write(p.join(file), body).unwrap();
+        // 声明 `subagent_mode: default`：子代理必须被改派到默认全能力（`Use(None)`）。
+        write(
+            "to-default.md",
+            "---\ndescription: 交给默认全能力\nsubagent_mode: default\n---\n",
+        );
         write(
             "to-minimal.md",
             "---\ndescription: 交给极简\nsubagent_mode: minimal\n---\n",
@@ -568,6 +549,11 @@ mod tests {
             "---\ndescription: 只读却声明了目标\nread_only: true\nsubagent_mode: minimal\n---\n",
         );
         let cwd = dir.to_str().unwrap();
+        assert_eq!(
+            RunMode::parse_stored(cwd, Some("to-default")).delegation_at(cwd),
+            Delegation::Use(None),
+            "声明 subagent_mode: default 必须把子代理改派到默认全能力"
+        );
         assert_eq!(
             RunMode::parse_stored(cwd, Some("to-minimal")).delegation_at(cwd),
             Delegation::Use(Some("minimal".to_string()))
@@ -812,7 +798,7 @@ tools: [read_file]
         assert!(!modes::selectable_names(NO_WS).iter().any(|n| n == PLAN));
     }
 
-    /// 极简不加载外部扩展；默认模式与编排者照常加载；解析不到定义则不加载。
+    /// 极简不加载外部扩展；默认模式照常加载；解析不到定义则不加载。
     #[test]
     fn 外部扩展开关按模式判定() {
         assert!(
@@ -826,12 +812,6 @@ tools: [read_file]
                 .unwrap()
                 .external_at(NO_WS),
             "极简必须不加载 MCP / 插件 / 技能"
-        );
-        assert!(
-            RunMode::parse_requested(NO_WS, Some("orchestrator"))
-                .unwrap()
-                .external_at(NO_WS),
-            "编排者靠外部派发干活，必须加载"
         );
         assert!(
             !RunMode::Mode(Arc::from("ghost")).external_at(NO_WS),

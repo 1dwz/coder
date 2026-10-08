@@ -109,7 +109,6 @@ const CARRIERS = [
   ['EXPLORE_INSTRUCTIONS（explore 子代理）', rustConst(read('crates/app/src/agents.rs'), 'EXPLORE_INSTRUCTIONS')],
   ['RESEARCH_INSTRUCTIONS（research 子代理）', rustConst(read('crates/app/src/agents.rs'), 'RESEARCH_INSTRUCTIONS')],
   ['PLAN_INSTRUCTIONS（plan 子代理）', rustConst(read('crates/app/src/agents.rs'), 'PLAN_INSTRUCTIONS')],
-  ['ORCHESTRATOR_PROMPT（编排者模式）', rustConst(read('crates/app/src/modes.rs'), 'ORCHESTRATOR_PROMPT')],
   ['MINIMAL_PROMPT（极简模式）', rustConst(read('crates/app/src/modes.rs'), 'MINIMAL_PROMPT')],
   ['PLAN_PROMPT（只读模式）', rustConst(read('crates/app/src/modes.rs'), 'PLAN_PROMPT')],
   ['.coder/rules/build-test.md', read('.coder/rules/build-test.md')],

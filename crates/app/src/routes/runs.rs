@@ -114,7 +114,7 @@ pub(super) async fn queue_run(
         Err(e) => return server_err(e),
     };
     // 与 `POST /api/chat` 同口径：请求侧严格校验 → 会话级锁定 → 首次提交写锁。
-    // 排队行携带的是**本轮真正生效**的模式（而非请求原值），否则「锁定为编排者的会话」
+    // 排队行携带的是**本轮真正生效**的模式（而非请求原值），否则「锁定为具名模式的会话」
     // 出队后会被排队行里的空 mode 还原成默认全能力。
     let requested =
         match crate::run_mode::RunMode::parse_requested(&session.cwd, req.mode.as_deref()) {

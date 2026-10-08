@@ -15,8 +15,8 @@ const t = (name, fn) => cases.push([name, fn])
 
 const MODES = [
   { name: 'default', description: '全能力', read_only: false, external: true },
-  { name: 'orchestrator', description: '编排者', read_only: false, external: true },
   { name: 'minimal', description: '极简', read_only: false, external: false },
+  { name: 'dispatch', description: '靠派发干活', read_only: false, external: true, subagent_mode: 'default' },
 ]
 
 t('会话未开始 → 可选，未锁定', () => {
@@ -28,10 +28,10 @@ t('会话未开始 → 可选，未锁定', () => {
 })
 
 t('会话已开始（有消息）→ 不可选，且给出锁定原因', () => {
-  const s = modeSelectorState(MODES, { mode: 'orchestrator' }, true)
+  const s = modeSelectorState(MODES, { mode: 'minimal' }, true)
   assert.equal(s.selectable, false)
   assert.equal(s.locked, true)
-  assert.equal(s.value, 'orchestrator', '已锁定展示锁定值，而不是草稿')
+  assert.equal(s.value, 'minimal', '已锁定展示锁定值，而不是草稿')
   assert.ok(s.reason.includes('锁定'), s.reason)
   assert.ok(s.reason.includes('新建会话'), '要给出人的下一步: ' + s.reason)
 })
@@ -79,18 +79,19 @@ t('modePayload：空与 default 都不带 mode 字段（后端按默认解释）
   assert.equal(modePayload('default'), undefined)
   assert.equal(modePayload('  '), undefined)
   assert.equal(modePayload(undefined), undefined)
-  assert.equal(modePayload('orchestrator'), 'orchestrator')
+  assert.equal(modePayload('dispatch'), 'dispatch')
   assert.equal(modePayload('minimal'), 'minimal')
 })
 
 t('modeLabel：已知模式给中文短标签，未知原样返回（不吞信息）', () => {
   assert.equal(modeLabel(''), '默认')
   assert.equal(modeLabel('default'), '默认')
-  assert.equal(modeLabel('orchestrator'), '编排者')
   assert.equal(modeLabel('minimal'), '极简')
   // plan 不再是可选项，但老会话可能锁定在它上面，界面仍得把那个值说人话
   assert.equal(modeLabel('plan'), '只读')
   assert.equal(modeLabel('my-custom'), 'my-custom')
+  // 已删除的模式名不识别：原样返回（不吞信息，也不假装它是某个内置标签）
+  assert.equal(modeLabel('orchestrator'), 'orchestrator')
 })
 
 t('modeSuffix：只读、不加载外部、子代理模式各自可见，默认模式不加后缀', () => {
@@ -99,8 +100,8 @@ t('modeSuffix：只读、不加载外部、子代理模式各自可见，默认�
   assert.equal(modeSuffix({ read_only: false, external: false }), '（不加载外部）')
   assert.equal(modeSuffix({ read_only: true, external: false }), '（只读、不加载外部）')
   assert.equal(modeSuffix(undefined), '')
-  // 子代理模式：编排者自己不写文件、不跑命令，而它的子代理跑默认全能力——
-  // 界面不提这件事会让人以为「选了编排者什么都改不了」，而事实恰好相反。
+  // 子代理模式：父模式自己不写文件、不跑命令时靠它把子代理改派到全能力——
+  // 界面不提这件事会让人以为「选了它什么都改不了」，而事实恰好相反。
   assert.equal(
     modeSuffix({ read_only: false, external: true, subagent_mode: 'default' }),
     '（子代理全能力）',

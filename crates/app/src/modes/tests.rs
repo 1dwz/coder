@@ -26,7 +26,6 @@ const NO_WS: &str = "Z:/__coder_modes_不存在的工作区__";
 fn 内置含默认且排第一() {
     let names: Vec<String> = builtin().iter().map(|m| m.name.clone()).collect();
     assert_eq!(names.first().map(String::as_str), Some(preset::DEFAULT));
-    assert!(names.iter().any(|n| n == preset::ORCHESTRATOR));
     assert!(names.iter().any(|n| n == preset::MINIMAL));
     assert!(names.iter().any(|n| n == preset::PLAN));
 }
@@ -69,78 +68,35 @@ fn 各模式专属指令互不重复() {
         }
         seen.push((m.name.clone(), p));
     }
-    assert!(seen.len() >= 3, "至少要检查三个具名模式: {seen:?}");
+    assert!(seen.len() >= 2, "至少要检查两个具名模式: {seen:?}");
 }
 
-/// 编排者模式：**只调度不亲自动手**（机械保证，不靠提示词自律）。
+/// 极简模式是**白名单限定能力**：roster 内可用，roster 外一律拒绝。
 ///
-/// 这是本模式存在的全部理由，必须钉住：
-/// - roster 白名单内**不得**出现任何写类 / 执行类工具；
-/// - roster 必须含 `spawn_subagent`（唯一执行手段）与协议工具（否则无法收尾）。
+/// 它**不是只读模式**（`read_only = false`）：roster 里含写类与执行类工具，
+/// 能力边界完全由这份白名单给出。
 #[test]
-fn 编排者不亲自动手() {
-    let m = get(NO_WS, ORCHESTRATOR).expect("orchestrator 必须存在");
-    assert!(!m.read_only, "编排者不是只读：它能派发子代理替它动手");
-    let tools = m.tools.as_ref().expect("编排者必须是白名单");
-    // 写类 / 执行类一个都不许有
-    for banned in crate::run_mode::MUTATING_TOOLS {
-        assert!(
-            !tools.iter().any(|t| t == banned),
-            "编排者 roster 不得含 {banned}（那就是「亲自动手」）"
-        );
+fn 极简roster限定能力() {
+    let m = get(NO_WS, preset::MINIMAL).expect("minimal 必须存在");
+    assert!(!m.read_only, "极简不是只读：靠 roster 限定能力");
+    let tools = m.tools.as_ref().expect("极简必须是白名单");
+    for must in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "run_command",
+        "update_plan",
+        "finish_task",
+    ] {
+        assert!(tools.iter().any(|t| t == must), "极简 roster 必须含 {must}");
     }
-    // 唯一执行手段与协议工具必须在
-    for must in ["spawn_subagent", "update_plan", "finish_task"] {
-        assert!(
-            tools.iter().any(|t| t == must),
-            "编排者 roster 必须含 {must}"
-        );
-    }
-    // 只读侦察必须在：拆解任务前要能看清现状
-    for must in ["read_file", "list_dir", "search_code"] {
-        assert!(
-            tools.iter().any(|t| t == must),
-            "编排者 roster 必须含 {must}"
-        );
-    }
-    // 指令必须写明「不亲自动手」与「并行派发」两条可判定纪律
-    assert!(m.prompt.contains("不写文件"), "{}", m.prompt);
-    assert!(m.prompt.contains("spawn_subagent"), "{}", m.prompt);
-    assert!(m.lock, "编排者是会话级锁定模式");
-}
-
-/// 编排者的子代理必须拿到**能动手**的模式。
-///
-/// 编排者的 roster 里没有任何写类/执行类工具（它不亲自动手），唯一手段是派发；若子代理也继承
-/// 这套 roster，「只调度不亲自动手」就退化成「谁也不动手」——任何需要落地的子任务都做不成。
-/// 因此本模式必须声明 `subagent_mode`，且目标既要**解析得到**（写错名字会静默退回继承、
-/// 缺陷原样复现）又要**真的能写**。
-#[test]
-fn 编排者声明子代理模式且目标能写() {
-    let m = get(NO_WS, ORCHESTRATOR).expect("orchestrator 必须存在");
-    let target = m
-        .subagent_mode
-        .as_deref()
-        .expect("编排者必须声明 subagent_mode（否则派出去的子代理也只能读）");
-    let child = crate::run_mode::RunMode::parse_stored(NO_WS, Some(target));
+    // 派发不可用：极简 roster 里没有任何子代理工具
     assert!(
-        child.definition(NO_WS).is_some(),
-        "subagent_mode 指向了不存在的模式: {target}"
+        !tools.iter().any(|t| t == "spawn_subagent"),
+        "极简 roster 不得含 spawn_subagent（它不派发）"
     );
-    for must in ["write_file", "edit_file", "run_command"] {
-        assert!(
-            !child.blocked_at(NO_WS, must),
-            "编排者的子代理必须能 {must}（否则派发等于白派）"
-        );
-    }
-    // 两套 roster 确实是分开的：编排者自己仍然不亲自动手
-    let parent = crate::run_mode::RunMode::parse_stored(NO_WS, Some(ORCHESTRATOR));
-    assert!(parent.blocked_at(NO_WS, "write_file"), "编排者自己不写文件");
-    assert_eq!(
-        parent.delegation_at(NO_WS),
-        crate::run_mode::Delegation::Use(None),
-        "编排者必须把子代理改派到默认全能力"
-    );
+    assert!(m.lock, "极简是会话级锁定模式");
 }
 
 /// `subagent_mode` 的解析：缺省与 `inherit` 都是继承；写名字则生效；工作区覆盖以文件为准。
@@ -173,14 +129,14 @@ fn subagent_mode解析与继承缺省() {
         get(cwd, "to-minimal").unwrap().subagent_mode.as_deref(),
         Some("minimal")
     );
-    // 工作区覆盖内置编排者时，**不写**该字段就退回继承（以文件为准，不得残留内置值）
+    // 工作区覆盖内置 `minimal` 时，**不写**该字段就退回继承（以文件为准，不得残留内置值）
     write_mode(
         &dir,
-        "orchestrator.md",
-        "---\ndescription: 我的编排者\n---\n正文\n",
+        "minimal.md",
+        "---\ndescription: 我的极简\n---\n正文\n",
     );
     assert_eq!(
-        get(cwd, ORCHESTRATOR).unwrap().subagent_mode,
+        get(cwd, preset::MINIMAL).unwrap().subagent_mode,
         None,
         "工作区覆盖后不得残留内置的 subagent_mode"
     );
@@ -228,11 +184,16 @@ fn 只读模式拒写类而极简靠白名单() {
 
     let m = get(NO_WS, preset::MINIMAL).unwrap();
     assert!(!m.read_only, "极简不是只读模式");
-    for ok in ["read_file", "write_file", "edit_file", "list_dir"] {
+    for ok in [
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "run_command",
+    ] {
         assert!(!m.blocked(ok), "极简必须放行 {ok}");
     }
     for banned in [
-        "run_command",
         "run_background",
         "kill_task",
         "mcp_reconnect",
@@ -259,7 +220,7 @@ fn 内部模式不对外提供但可被工作区收回() {
         !shown.iter().any(|n| n == preset::PLAN),
         "对外清单不得含内部模式: {shown:?}"
     );
-    for must in [preset::DEFAULT, preset::MINIMAL, preset::ORCHESTRATOR] {
+    for must in [preset::DEFAULT, preset::MINIMAL] {
         assert!(shown.iter().any(|n| n == must), "对外清单必须含 {must}");
     }
 
@@ -285,7 +246,7 @@ fn 内部模式不对外提供但可被工作区收回() {
 fn 极简不加载外部扩展() {
     let m = get(NO_WS, preset::MINIMAL).unwrap();
     assert!(!m.external, "极简必须声明 external=false");
-    for name in [preset::DEFAULT, preset::ORCHESTRATOR, preset::PLAN] {
+    for name in [preset::DEFAULT, preset::PLAN] {
         assert!(
             get(NO_WS, name).unwrap().external,
             "{name} 必须加载外部扩展"
@@ -433,7 +394,7 @@ fn 身份文件不禁用模式() {
     std::fs::write(dir.join(".coder/system.md"), "我是自定义身份").unwrap();
     let cwd = dir.to_str().unwrap();
     let shown = selectable_names(cwd);
-    for must in [preset::DEFAULT, preset::MINIMAL, preset::ORCHESTRATOR] {
+    for must in [preset::DEFAULT, preset::MINIMAL] {
         assert!(
             shown.iter().any(|n| n == must),
             "身份文件存在时 {must} 仍必须可选: {shown:?}"
@@ -456,9 +417,9 @@ fn 身份文件不禁用模式() {
 /// 未锁定：取请求模式，并把它作为锁定值写回。
 #[test]
 fn 未锁定取请求并写锁() {
-    let r = resolve_with_lock(Some("orchestrator"), None).unwrap();
-    assert_eq!(r.effective.as_deref(), Some("orchestrator"));
-    assert_eq!(r.lock_to, Some(Some("orchestrator".to_string())));
+    let r = resolve_with_lock(Some("minimal"), None).unwrap();
+    assert_eq!(r.effective.as_deref(), Some("minimal"));
+    assert_eq!(r.lock_to, Some(Some("minimal".to_string())));
     // 省略模式 → 锁成默认全能力（None）
     let r = resolve_with_lock(None, None).unwrap();
     assert_eq!(r.effective, None);
@@ -468,18 +429,18 @@ fn 未锁定取请求并写锁() {
 /// 已锁定：一律以锁定值为准；带**相同**显式模式不报错，带**不同**的才报错。
 #[test]
 fn 已锁定以锁定值为准() {
-    let locked = Some(Some("orchestrator".to_string()));
+    let locked = Some(Some("minimal".to_string()));
     // 省略模式 → 用锁定值，不再写锁
     let r = resolve_with_lock(None, locked.clone()).unwrap();
-    assert_eq!(r.effective.as_deref(), Some("orchestrator"));
+    assert_eq!(r.effective.as_deref(), Some("minimal"));
     assert_eq!(r.lock_to, None, "已锁定不得重复写锁");
     // 显式相同 → 放行
-    let r = resolve_with_lock(Some("orchestrator"), locked.clone()).unwrap();
-    assert_eq!(r.effective.as_deref(), Some("orchestrator"));
-    // 显式不同 → 报错（绝不静默忽略）
-    let e = resolve_with_lock(Some("minimal"), locked).unwrap_err();
-    assert!(e.contains("minimal"), "报错必须回显收到的模式: {e}");
-    assert!(e.contains("orchestrator"), "并说明当前锁定值: {e}");
+    let r = resolve_with_lock(Some("minimal"), locked.clone()).unwrap();
+    assert_eq!(r.effective.as_deref(), Some("minimal"));
+    // 显式不同 → 报错（绝不静默忽略）。用 default 作为「不同」值：它是合法模式名。
+    let e = resolve_with_lock(Some("plan"), locked).unwrap_err();
+    assert!(e.contains("plan"), "报错必须回显收到的模式: {e}");
+    assert!(e.contains("minimal"), "并说明当前锁定值: {e}");
 }
 
 /// 锁定为「默认全能力」（`Some(None)`）时：请求带一个具体模式必须报错，

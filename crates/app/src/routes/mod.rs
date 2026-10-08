@@ -708,7 +708,7 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
         match crate::run_mode::RunMode::parse_requested(&session.cwd, req.mode.as_deref()) {
             Ok(m) => m,
             // 非法 mode / 模式系统被禁用 是**调用方的输入错误** → 400；绝不能静默按默认模式跑：
-            // 客户端以为要的是编排者，实际却拿到一个能直接改文件的全能力任务。
+            // 客户端以为要的是受限模式，实际却拿到一个能直接改文件的全能力任务。
             Err(e) => return bad_request(e),
         };
     // 会话级锁定：**首个任务定死模式**，此后所有轮次都用它。
