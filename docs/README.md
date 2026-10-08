@@ -31,10 +31,12 @@
 | `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置 + 设置页重构的决策过程 | **需求与决策有效**；文内的界面快照与逐项行号已过期 | 思考等级与用途解析链见 `CONFIGURATION.md` §1.1.1 / §1.1.2 与 `.coder/memory/模型配置与用途绑定.md` |
 | `DESIGN-dynamic-mcp-plugin-lifecycle.md` | 工具 schema 缓存与 MCP/插件运行期启停 | 缓存与生命周期语义有效；「整轮冻结」那条**已被推翻**，文内已就地标注现行做法 | 热重载与生效方式见 `.coder/rules/系统指令构建.md`、`mcp配置字段.md` |
 | `DESIGN-system-instruction.md` | 内置系统指令（两份 md）：三分层（可替换身份 / 行为内核 / 客观事实）与段序，工具专属规则下沉到工具 description | 有效 | 完整段序、新增指令流程与测试护栏见 `.coder/rules/系统指令构建.md` |
-| `DESIGN-tool-registry-and-presets.md` | 工具注册表 / 执行流水线 / 声明式 preset（含 `minimal` 极简模式）的目标契约与迁移步骤 | **施工图（进行中）**：描述目标而非现状；现状以 `.coder/memory/工具开关子系统.md` / `运行模式与只读门禁.md` 为准 | 落地后的可变值（端点、roster、常量）见 `.coder/memory/` 与本文件 §3 |
+| `DESIGN-tool-registry-and-presets.md` | 工具注册表 / 执行流水线 / 声明式 preset（含 `minimal` 极简模式）的目标契约与迁移步骤 | **历史记录**：那次施工的流程与当时的目标；`preset.rs::Preset` / `RunMode::Preset` 已被多模式系统取代 | 现状以 `docs/DESIGN-modes.md` 与 `.coder/memory/工具开关子系统.md` / `运行模式与只读门禁.md` 为准 |
+| `DESIGN-modes.md` | 模式系统：多模式（内置 + 工作区 `.coder/modes/*.md`）、专属系统指令注入段、编排者模式、会话级锁定、与 `.coder/system.md` 的互斥、三段边界 | **现状描述** | 可变值（模式表、roster、端点、常量）见代码与 `.coder/memory/运行模式与只读门禁.md`；调研出处见 `research/mode-system-survey.md` / `research/mode-systems-design-patterns.md` |
 
 `research/` 下的文件（`pi-reference.md`：pi 的分层提示词与压缩机制；`mode-system-survey.md`：
-codex / claude-code / gemini-cli / pi 四家的模式与 profile 系统对照）是**外部项目调研存档**
+codex / claude-code / gemini-cli / pi 四家的模式与 profile 系统对照；`mode-systems-design-patterns.md`：
+按设计问题横向对比的模式表组织 / 锁定语义 / prompt 合成与六条反模式）是**外部项目调研存档**
 （第三方实现的参考笔记），不是本仓现状说明：本仓若与之不同，以本仓代码为准。
 调研存档里对无法读到源码、只能据文档推断的条目按 `[读源码]` / `[片段]` / `[文档]` / `[未找到]`
 分级标注——引用这些文件时按同一分级决定可信度，不要把 `[文档]` 当实现事实读。

@@ -650,42 +650,74 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 
 
-## 2.9 运行模式：默认 / 只读（plan）/ 预设（模式系统）
+## 2.9 运行模式：多模式（模式系统）
 
-每条任务可以是**全能力**（默认）、**只读**或一个**预设**（如 `minimal` 极简）。
-用途有三：全能力日常干活；只读/预设先看现状拿方案、落地由人确认；以及让不受信任的输入源
-跑一遍分析而不担心本机被改。实现见 `crates/app/src/run_mode.rs` 与 `crates/app/src/preset.rs`。
+每条任务运行在一个**模式**里。模式 = 工具 roster + 只读性 + **专属系统指令** + 是否会话锁定。
+用途：全能力日常干活；只读/极简先看现状拿方案、落地由人确认；**编排者**只调度子代理不亲自动手。
+实现见 `crates/app/src/modes.rs`（模式定义）与 `crates/app/src/run_mode.rs`（解析与判定）。
 
-请求体中 `mode` 字段的取值：省略/空/`"default"` = 全能力；`"plan"` = 只读；
-预设名（如 `"minimal"`）= 该预设的 roster 白名单；其他 → 400。
-可用模式清单由 **`GET /api/presets`** 下发（前端不硬编码）：
+请求体中 `mode` 字段的取值：省略/空/`"default"` = 全能力；模式名（如 `"plan"` / `"orchestrator"` /
+`"minimal"`）= 该模式；其他 → 400。可用模式清单由 **`GET /api/modes?cwd=`** 下发
+（前端不硬编码；`/api/presets` 保留为兼容别名）。
 
-| 预设 | read_only | roster |
-|---|---|---|
-| `default` | false | `null`（全量） |
-| `minimal` | true | `read_file` / `list_dir` / `search_code` / `ask_user_question` / `update_plan` / `finish_task` |
+内置模式（`modes::builtin`）：
 
-每个预设另带 `presentation`（工具呈现方式，`ToolPresentationMode`）：目前恒为 `"native"`
-（工具各自作为 `tools[]` 条目下发）。`"ptc"`（只用 `run_code` 传输）**已声明但未实现**——
-提交它会得到 **400**（报错文案明说“未实现”），**不会静默降级成 native**。
+| 模式 | read_only | roster（`tools=null` 为全量） | 会话锁定 | 专属指令要点 |
+|---|---|---|---|---|
+| `default` | false | `null`（全量） | 否 | 无（不向模型描述不存在的限制） |
+| `orchestrator` 编排者 | false | 只读侦察 + 派发/计划/提问/收尾（**无任何写/执行类**） | **是** | 先拆解、并行必派发、自己不写文件 |
+| `minimal` 极简 | true | `read_file` / `list_dir` / `search_code` / `ask_user_question` / `update_plan` / `finish_task` | **是** | 最少轮次给答案 |
+| `plan` 只读 | true | `null`（全量但拒写类） | 否 | 列名被禁工具 + 只给方案 |
 
-模式落在 `runs.mode` 列（`NULL` / `"plan"` / `"minimal"`；无新增列、无 DB 迁移），
-因此排队、重试、子代理派发**天然继承**。判据唯一源：`RunMode::restriction()`，
-由 `tools::pipeline::Pipeline` 在**下发期与执行期共用**。
+**自定义模式**：在工作区放 `.coder/modes/<名字>.md` 即可新增或**覆盖同名内置模式**：
 
-### 只读模式禁止什么
+```markdown
+---
+description: Rust 项目专用           # 界面下拉的说明
+read_only: false                      # true = 连 roster 内的写类也拒
+tools: [read_file, edit_file, run_command]   # 白名单；不写 = 全量；写 [] = 全拒
+lock: true                            # true = 会话级锁定
+---
+本项目一律先用 cargo fmt 再提交；改完必须跑 cargo clippy。   # 正文 = 专属系统指令
+```
 
-被禁的是**内置**的写入类工具：`write_file`、`edit_file`、`run_command`、`run_background`、
-`kill_task`、`mcp_reconnect`。读类工具（`read_file`、`list_dir`、`wait_task`、
-`get_task_output`…）与 `update_plan` / `finish_task` / `spawn_subagent` / `ask_user_question`
-不受影响（提问只作用于人的注意力，不改本机任何状态——只读模式下恰恰最需要它）。
+- 不写 `name:` 时用文件名作模式名；名字只允许 `[A-Za-z0-9-_.]`。
+- 一个 `.md` 写坏只跳过它，不影响其余模式。
+- 每个模式另带 `presentation`（`ToolPresentationMode`）：目前恒为 `"native"`。
+  `"ptc"` 已声明但未实现，提交即 **400**（报错明说“未实现”），**不会静默降级**。
 
-> **边界（如实声明）**：**只读模式**不约束外部 MCP 与插件工具。宿主无从判断某个远端工具
-> 是否只读（一个叫 `search` 的工具完全可能去删数据），因此声称"只读模式什么都改不了"是假的。
-> 提示词里的说明段与本文都按这个口径写。
+### 会话级锁定（模式开始后不可改）
+
+模式在**会话首次提交任务时定格**（写入 `sessions.mode`），此后该会话所有轮次都用它。
+换模式需**新建会话**。带**不同**的模式提交已锁定的会话 → **409**（不静默忽略：
+静默忽略会让用户以为切了、实际没切）。省略模式的后续轮次沿用锁定值。
+
+### 与自定义身份（`.coder/system.md`）互斥
+
+工作区存在 `.coder/system.md`（或 `.pi/system.md`）时，**模式系统整体禁用**：`GET /api/modes`
+返回 `disabled_reason`，界面把选择器置灰并说明原因；带 `mode`（含省略）的提交一律 **400**。
+理由：身份段是可被外部文件整段替换的软内容，与模式专属指令会互相覆盖。
+全局 `<数据目录>/system.md` **不**禁用模式（否则用户在任意项目里都会失去模式选择）。
+
+### 模式落在哪里
+
+`runs.mode`（模式名）与 `sessions.mode` + `sessions.mode_locked`（会话锁定），
+均由 `migrate_legacy_schema` 用 `add_column_if_missing` 补上，老库无需重建。
+`runs.mode` 记的是该条任务创建时的模式；排队、重试、子代理派发**天然继承**。
+判据唯一源：`RunMode::restriction_at(cwd)`，由 `tools::pipeline::Pipeline` 在**下发期与执行期共用**。
+
+### 只读 / 白名单禁止什么
+
+- **`plan`（只读）**：禁**内置**写类工具 `write_file`、`edit_file`、`run_command`、
+  `run_background`、`kill_task`、`mcp_reconnect`。读类与 `update_plan` / `finish_task` /
+  `spawn_subagent` / `ask_user_question` 不受影响。
+- **`minimal` / `orchestrator` 的 roster 是绝对白名单**：`mcp__*` / `ex__*` 也按名字被剔除。
+
+> **边界（如实声明）**：**`plan` 模式不约束外部 MCP 与插件工具**。宿主无从判断某个远端工具
+> 是否只读（一个叫 `search` 的工具完全可能去删数据），因此声称“只读模式什么都改不了”是假的。
 >
-> **预设不一样**：预设的 roster 是**绝对白名单**，`mcp__*` / `ex__*` 也按名字被剔除——
-> `minimal` 不写「外部工具不受限」那句，否则与执行不一致。
+> **具名模式不一样**：`minimal` / `orchestrator` 是绝对白名单，外部工具同样被剔除，
+> 不写「外部工具不受限」那句。
 
 ### 五条保证，缺一条就是假保证
 
@@ -711,12 +743,13 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
    > 提示词同时追加「工作区」段说明物理事实与人的下一步（只说「不许写」时模型会当成用户偏好，
    > 换个工具继续试）。
 
-### 取值的两套口径（刻意不同）
+### 取值的三套口径（刻意不同）
 
 | 入口 | 口径 | 理由 |
 | --- | --- | --- |
-| 客户端请求 `mode` | **严格**：`plan` / `default` / 省略，其它 → **400** | 静默降级等于交付一个能改文件的任务，而客户端以为要的是只读 |
+| 客户端请求 `mode` | **严格**：`plan` / `default` / 省略 / 已知模式名，其它 → **400**；被禁用时一律 400 | 静默降级等于交付一个能力与所选不同的任务 |
 | 读库 `runs.mode` | **宽松**：未知值按默认 | 那是历史数据（该列长期无人写入也无人读取），不该让任务变半残 |
+| 已锁定会话的后续轮次 | **沿用锁定值**；带不同模式 → **409** | 中途切模式会让工具集、历史调用与提示词不同步 |
 
 默认模式在库里存 `NULL`，不写没有信息量的 `"default"`。
 
@@ -724,15 +757,19 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 | 端点 | 字段 | 说明 |
 | --- | --- | --- |
-| `POST /api/chat` | `mode`（可选） | `"plan"` = 只读；省略/`"default"` = 全能力；其它 → 400 `{"error":"mode 只支持 plan…"}` |
+| `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, disabled_reason, selectable, default, dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`lock`/`builtin`/`has_prompt` |
+| `POST /api/chat` | `mode`（可选） | 模式名；省略/`"default"` = 全能力；其它 → 400。首个任务时锁定会话 |
 | `POST /api/sessions/:id/queue` | `mode`（可选） | 同上。入队即固化，出队时原样落成 run |
-| `POST /api/runs/:id/retry` | — | 复制原任务的 `mode`（只读任务重试后仍是只读） |
+| `POST /api/runs/:id/retry` | — | 复制原任务的 `mode` |
 
 编辑**待执行**条目（尚未开始的任务）用 `PATCH /api/sessions/:id/queue/:qid`，请求体只有
-`content`：**不接受 `mode`** —— 编辑正文不得顺带改动只读标记，那等于「改一次错别字即静默扩权」。
+`content`：**不接受 `mode`** —— 编辑正文不得顺带改动模式，那等于「改一次错别字即静默扩权」。
 条目已被出队 / 不存在 / 不属于该会话 → 404。
 
 ```bash
+# 列出本工作区可用模式（含自定义模式与禁用原因）
+curl 'http://127.0.0.1:7610/api/modes?cwd=D:/proj'
+
 # 只读：让 AI 先摸清代码给方案，不动任何文件
 curl -X POST http://127.0.0.1:7610/api/chat \
   -H 'Content-Type: application/json' \
@@ -741,20 +778,28 @@ curl -X POST http://127.0.0.1:7610/api/chat \
 
 ### 前端
 
-输入框右下角的 `🔒 只读` 胶囊开关。打开后**下一条**发送/排队的任务带 `mode:"plan"`。
-运行中的只读任务会额外显示一条常驻提示条（来源是 `run.mode`，刷新/重连后依然正确），
-队列条目上显示 `只读` 徽标。开关本身只是"将要提交什么"，标记才是"正在跑什么"。
+输入框右下角的**模式选择器**（下拉，选项来自 `GET /api/modes`）与 `🔒 只读` 快捷胶囊。
+两者等价（只读就是选到 `plan`），只读胶囊是最常用的一种模式，一键切换比下拉快。
 
-工作区目录已被删除时，开关**常亮且禁用**（后端此时无条件只读，开关还能显示"关"就是在骗人），
+- **会话开始前可选，开始后锁定**：会话一旦有消息、或后端 `session.mode` 已定格，
+  选择器与被禁用的只读胶囊都置灰，标题写明原因（换模式需新建会话）。
+- **工作区有 `.coder/system.md`** 时选择器置灰，提示点名该文件。
+- 运行中的任务会额外显示常驻模式提示条（来源是 `run.mode`，刷新/重连后依然正确），
+  队列条目上显示模式徽标。
+
+工作区目录已被删除时，只读胶囊**常亮且禁用**（后端此时无条件只读，开关还能显示"关"就是在骗人），
 聊天区另有一条常驻告警条说明「目录不存在 → 本会话只读 → 该怎么办」，侧栏对应会话行带 🗂 记号。
 判据来自 `GET /api/sessions` 行的 `cwd_exists`（**服务器**上的路径，浏览器无从 stat）。
 
 ### 数据库
 
-- `runs.mode`（`TEXT`，`NULL` = 默认）
+- `runs.mode`（`TEXT`，`NULL` = 默认）——单条任务的模式快照
 - `run_queue.mode`（`TEXT`，同上）
+- `sessions.mode`（`TEXT`，`NULL` = 未锁定 / 锁定为默认全能力）——会话锁定值
+- `sessions.mode_locked`（`INTEGER`，`0` = 尚未锁定）——是否已锁定
 
-两列都由 `migrate_legacy_schema` 用 `add_column_if_missing` 补上，老库无需重建。
+四列都由 `migrate_legacy_schema` 用 `add_column_if_missing` 补上，老库无需重建。
+`mode` 与 `mode_locked` **必须分两列**：`mode = NULL` 既可能是「未锁定」也可能是「锁定为默认全能力」。
 
 ---
 

@@ -1,10 +1,14 @@
 # 工具注册表 / 执行流水线 / 模式系统（preset）设计契约
 
-> M0 交付物（`.pi/goal.md` §9）。上游参照 deepseek-harness
-> `packages/core/tools` + `docs/subsystems/tools.zh.md`（工具系统）、
-> declarative agent presets + `sdk-minimal`（模式系统）。本文件是 M1~M5 的施工图与
-> 验收依据，与 `docs/CONFIGURATION.md` / `.coder/memory/工具开关子系统.md` /
-> `.coder/memory/运行模式与只读门禁.md` 互补（那三份描述**现状**，本文件描述**目标**）。
+**时效定位：历史记录。** 本文记录 2026-10-05 ~ 10-06 那次「工具注册表 + 声明式 preset」
+改造的施工流程与当时的验收依据（描述的是**当时的目标**，不是现状）。
+**现状以代码与 `.coder/memory/工具开关子系统.md` / `.coder/memory/运行模式与只读门禁.md` 为准**；
+模式系统已于 2026-10-08 扩为**多模式 + 专属系统指令 + 会话级锁定**，其现状见
+`docs/DESIGN-modes.md`（现状描述）。下面 §3 里 `preset.rs::Preset` / `RunMode::Preset` 的
+形态已**被取代**（现存 `modes.rs::Mode` / `RunMode::Mode`），读时以现状文档为准。
+
+> 上游参照 deepseek-harness `packages/core/tools` + `docs/subsystems/tools.zh.md`（工具系统）、
+> declarative agent presets + `sdk-minimal`（模式系统）。
 
 ## 1. 基线与目标
 
