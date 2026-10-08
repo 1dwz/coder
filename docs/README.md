@@ -33,8 +33,11 @@
 | `DESIGN-system-instruction.md` | 内置系统指令（两份 md）：三分层（可替换身份 / 行为内核 / 客观事实）与段序，工具专属规则下沉到工具 description | 有效 | 完整段序、新增指令流程与测试护栏见 `.coder/rules/系统指令构建.md` |
 | `DESIGN-tool-registry-and-presets.md` | 工具注册表 / 执行流水线 / 声明式 preset（含 `minimal` 极简模式）的目标契约与迁移步骤 | **施工图（进行中）**：描述目标而非现状；现状以 `.coder/memory/工具开关子系统.md` / `运行模式与只读门禁.md` 为准 | 落地后的可变值（端点、roster、常量）见 `.coder/memory/` 与本文件 §3 |
 
-`research/pi-reference.md` 是**外部项目调研存档**（第三方实现的参考笔记），不是本仓现状说明：
-本仓若与之不同，以本仓代码为准。
+`research/` 下的文件（`pi-reference.md`：pi 的分层提示词与压缩机制；`mode-system-survey.md`：
+codex / claude-code / gemini-cli / pi 四家的模式与 profile 系统对照）是**外部项目调研存档**
+（第三方实现的参考笔记），不是本仓现状说明：本仓若与之不同，以本仓代码为准。
+调研存档里对无法读到源码、只能据文档推断的条目按 `[读源码]` / `[片段]` / `[文档]` / `[未找到]`
+分级标注——引用这些文件时按同一分级决定可信度，不要把 `[文档]` 当实现事实读。
 
 ## 命名约定
 
