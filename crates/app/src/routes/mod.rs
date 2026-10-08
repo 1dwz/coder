@@ -215,8 +215,9 @@ async fn list_sessions(
                         "cwd_exists": exists,
                         "title": s.title,
                         // 模式锁定信息：前端据此在会话列表/聊天区标注「本会话已锁定为 X」。
+                        // `mode = null` 既可能是「尚未提交过」，也可能是「锁定为默认全能力」——
+                        // 区分二者的判据是「该会话有没有消息」。
                         "mode": s.mode,
-                        "mode_selectable": !crate::modes::has_workspace_identity(&s.cwd),
                         "created_at": s.created_at,
                         "updated_at": s.updated_at,
                         "model": model,
@@ -268,10 +269,10 @@ pub(super) fn session_dto(s: &crate::db::Session, cwd_exists: bool) -> serde_jso
         "cwd": s.cwd,
         "cwd_exists": cwd_exists,
         "title": s.title,
-        // 模式锁定信息（会话级）：`mode = None` = 尚未提交过（仍可选）/ 锁定为默认全能力；
-        // `mode_selectable` 为 false 表示本工作区存在身份文件，模式系统已禁用。
+        // 模式锁定信息（会话级）：`mode = None` = 尚未提交过（仍可选）/ 锁定为默认全能力。
+        // 两义靠「本会话有没有消息」区分，故不下发额外的可选项开关字段：
+        // 模式系统对任何工作区都可用（身份文件不再禁用模式，见 `crate::modes` 模块文档）。
         "mode": s.mode,
-        "mode_selectable": !crate::modes::has_workspace_identity(&s.cwd),
         "created_at": s.created_at,
         "updated_at": s.updated_at,
     })
@@ -1246,12 +1247,11 @@ async fn list_agents(
 /// 与 `gated`（该工具是否受开关管辖）。**判据与真实下发同源**（`ToolPolicy::is_allowed`）：
 /// 弹窗里标着「可用」却调不动、或反过来，都会让人以为开关没生效。不带 cwd 时不标注
 /// （旧调用方仍可正常用）。
-/// 全部可用模式（模式系统）：名称 / 说明 / 是否只读 / 工具 roster（`tools=null` 表示全量）/
-/// 是否会话锁定 / 专属系统指令是否存在。
+/// 全部**对外提供**的模式（模式系统）：名称 / 说明 / 是否只读 / 工具 roster（`tools=null` 表示全量）/
+/// 是否会话锁定 / 是否加载外部扩展 / 专属系统指令是否存在。
 ///
-/// 带 `?cwd=<工作区根>` 时额外返回 `disabled_reason`：工作区存在 `.coder/system.md`
-///（自定义身份）时模式系统整体禁用，界面据此把选择器置灰并给出原因。不带 cwd 时
-/// 按「可用」返回（旧调用方行为不变）。
+/// 内部模式（`plan`，宿主的只读回退）**不在这里**（[`crate::modes::selectable`]）：
+/// 它由「工作区目录不存在 ⇒ 强制只读」使用，提交它会 400。
 ///
 /// 这是模式系统的**外部枚举面**：黑盒验收靠它确认各模式存在且 roster 与声明一致，
 /// 而不是去读内部结构体。
@@ -1259,7 +1259,7 @@ async fn list_agents(
 /// **不返回 `prompt` 正文**：专属系统指令是给模型的，界面只要知道「有没有」。
 async fn list_modes(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
     let cwd = q.cwd;
-    let items: Vec<serde_json::Value> = crate::modes::collect(&cwd)
+    let items: Vec<serde_json::Value> = crate::modes::selectable(&cwd)
         .iter()
         .map(|m| {
             serde_json::json!({
@@ -1267,6 +1267,8 @@ async fn list_modes(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
                 "description": m.description,
                 "read_only": m.read_only,
                 "tools": m.tools,
+                // `external = false`：该模式不加载 MCP / 插件 / 技能。
+                "external": m.external,
                 "lock": m.lock,
                 "builtin": m.builtin,
                 "has_prompt": !m.prompt.trim().is_empty(),
@@ -1277,16 +1279,11 @@ async fn list_modes(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
             })
         })
         .collect();
-    let disabled = crate::modes::disabled_reason(&cwd);
     Json(serde_json::json!({
         "default": crate::preset::DEFAULT,
         // 兜底默认模式名的模式名列表（省略 mode 时选它）。
         "dir": crate::modes::MODES_DIR,
         "modes": items,
-        // `disabled_reason` 为 `null` = 模式可用；非 null = 禁用及原因。
-        // 字段名保持与 `GET /api/tools/policy` 的 `problems` 同风格（人读原因，不是布尔）。
-        "disabled_reason": disabled,
-        "selectable": crate::modes::disabled_reason(&cwd).is_none(),
     }))
     .into_response()
 }

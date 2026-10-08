@@ -515,6 +515,15 @@ async fn build_round_tools(
     )
 }
 
+/// 本轮是否接入**外部扩展**（MCP 工具 / 插件工具与指令 / 技能清单与 `use_skill`）。
+///
+/// 判据是任务的运行模式（`RunMode::external_at`）：极简模式据此做到「不加载 MCP、插件、技能」。
+/// 与 [`build_tool_defs`] 共用同一判据，因此**下发、上下文段注入、连接尝试**三者永远同值——
+/// 只改其中一处会得到「提示词里没有 MCP、请求的 tools 里却有」这类自相矛盾的组合。
+fn external_enabled(cwd: &str, mode: &crate::run_mode::RunMode) -> bool {
+    mode.external_at(cwd)
+}
+
 /// 装配本轮的完整工具定义（内置 + MCP + 插件 + 条件性内置），并返回技能名清单。
 ///
 /// 为什么必须只有一处：工具集合有**两个消费者**——真实下发给模型（`run_exec`）与
@@ -539,19 +548,31 @@ pub(crate) async fn build_tool_defs(
     mode: &crate::run_mode::RunMode,
     policy: &crate::tool_policy::ToolPolicy,
 ) -> (Vec<common::ToolDef>, Vec<String>) {
+    // 外部扩展：模式说不加载时，连技能清单都不读（技能名参与 `use_skill` 的追加判据），
+    // MCP / 插件的工具定义也一并跳过——它们的 `tool_defs()` 会遍历已连接 server，
+    // 把工具塞进 defs 再靠 roster 筛掉会让「都不加载」变成「加载了但不给用」。
+    let external = external_enabled(cwd, mode);
     let skills_dir = crate::skills::resolve_dir(&state.db);
-    let skill_names: Vec<String> = crate::skills::list(&skills_dir)
-        .into_iter()
-        .map(|s| s.name)
-        .collect();
+    let skill_names: Vec<String> = if external {
+        crate::skills::list(&skills_dir)
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut defs = state.tools.registered_defs();
-    defs.extend(state.mcp.tool_defs().await);
-    defs.extend(state.plugins.tool_defs().await);
+    if external {
+        defs.extend(state.mcp.tool_defs().await);
+        defs.extend(state.plugins.tool_defs().await);
+    }
     // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）
     // 也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
+    // `use_skill` 的追加判据是「技能清单非空」——不加载外部扩展时清单已为空，自动不追加；
+    // 再叠一道 `external` 只是把话说死（万一将来清单另有来源，这里也不会漏）。
     crate::tool_catalog::append_conditional_defs(
         &mut defs,
-        &skill_names,
+        if external { &skill_names } else { &[] },
         allow_subagents,
         crate::subagent::has_runner(),
     );
@@ -795,10 +816,20 @@ async fn run_exec(
         tracing::warn!(session = %session_id, "中断缺口落盘失败（本轮仍由内存自愈兜底）: {e:#}");
     }
 
-    // MCP：任务开始时确保 lazy / 此前失败的 server 已连接（本轮才能注入其工具）
-    state.mcp.ensure_all_connected().await;
-    // 插件：任务开始时重试未连接的插件（连接失败不阻塞本轮，只是该插件工具缺席）
-    state.plugins.ensure_all_connected().await;
+    // MCP / 插件：任务开始时确保 lazy / 此前失败的 server 已连接（本轮才能注入其工具）。
+    //
+    // **模式说不加载外部扩展时连这一步都跳过**：去连一个注定不会下发给模型的 MCP server
+    // 不只是白花时间——它会拉起外部进程、写入连接状态，而用户在极简模式里的预期是
+    // 「这个任务不碰外部服务」。连接失败还会在日志与 MCP 状态里留下与本轮无关的告警。
+    if external_enabled(&cwd, &mode) {
+        state.mcp.ensure_all_connected().await;
+        state.plugins.ensure_all_connected().await;
+    } else {
+        tracing::debug!(
+            session = %session_id,
+            "本模式的 external=false：不接入 MCP / 插件，跳过连接尝试"
+        );
+    }
 
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(state, session_id, model_override).await;
@@ -2723,10 +2754,11 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 
 /// 「子代理协作」上下文段是否注入的**唯一判据**。
 ///
-/// 三个条件缺一不可，且各有各的失效方式：
+/// 四个条件缺一不可，且各有各的失效方式：
 /// - `allow_subagents`：主会话才允许派发（子代理限深 1）；
 /// - `has_runner()`：runner 未注册时该工具即使下发也只会失败；
-/// - `policy.is_allowed(TOOL_NAME)`：本工作区的 `.coder/tools.json` 可能把它收窄掉了。
+/// - `policy.is_allowed(TOOL_NAME)`：本工作区 `.coder/tools.json` 可能把它收窄掉了；
+/// - `!mode.blocked_at(cwd, TOOL_NAME)`：模式 roster 也可能把它挡掉（极简就是如此）。
 ///
 /// 只判前两条（历史实现）会让提示词与请求的 `tools` 清单**自相矛盾**：教模型用
 /// `spawn_subagent`，而这次请求里根本没有它。
@@ -2734,10 +2766,18 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 /// 下发侧（[`build_tool_defs`] → `append_conditional_defs` + `apply_pipeline`）走的是
 /// 「先无条件追加、再按白名单过滤」，与本判据同值——`子代理协作段仅在工具真的会下发时注入`
 /// 用合成 policy 交叉断言这两条路径必须给出同一答案。
-fn subagents_dispatchable(allow_subagents: bool, policy: &crate::tool_policy::ToolPolicy) -> bool {
+fn subagents_dispatchable(
+    allow_subagents: bool,
+    mode: &crate::run_mode::RunMode,
+    cwd: &str,
+    policy: &crate::tool_policy::ToolPolicy,
+) -> bool {
     allow_subagents
         && crate::subagent::has_runner()
         && policy.is_allowed(crate::subagent::TOOL_NAME)
+        // 模式 roster：极简的名单里没有 `spawn_subagent`，该工具因此不会下发。
+        // 与「工具白名单」是同一种失效——提示词教模型派子代理，而请求的 tools 里没有它。
+        && !mode.blocked_at(cwd, crate::subagent::TOOL_NAME)
 }
 
 /// 结构化提示词：SystemPromptBuilder 分两层组装。
@@ -2762,10 +2802,18 @@ pub async fn build_system_prompt(
     allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
 ) -> (String, String) {
+    // 外部扩展开关：与 `build_tool_defs` 同一判据（`RunMode::external_at`）。
+    // 它同时决定三件事：技能清单段、MCP 连接状态段、插件指令段——三者都是「外部来源的
+    // 能力说明」，while 本轮不下发那些工具时留在上下文里只会让模型去试不存在的工具。
+    let external = external_enabled(cwd, mode);
     let skills_dir = crate::skills::resolve_dir(&state.db);
-    let skills = crate::skills::list(&skills_dir); // 默认身份：`.coder/system.md`（优先）→ `.pi/system.md`（pi 兼容）
-                                                   // → 全局 `<数据目录>/system.md`（最后兜底）；
-                                                   // 都缺失则 None（回退内置 md 身份段）。逐字节稳定，可安全进 system。
+    let skills = if external {
+        crate::skills::list(&skills_dir) // 默认身份：`.coder/system.md`（优先）→ `.pi/system.md`（pi 兼容）
+                                         // → 全局 `<数据目录>/system.md`（最后兜底）；
+                                         // 都缺失则 None（回退内置 md 身份段）。逐字节稳定，可安全进 system。
+    } else {
+        Vec::new()
+    };
     let identity = crate::identity::load(cwd);
     // 项目级工具白名单**本轮解析一次**，供下面两处共用：是否注入「子代理协作」段、
     // 以及「工具白名单」提示段。三者（含 `run_exec` 那两处）必须同值，否则会出现
@@ -2787,13 +2835,14 @@ pub async fn build_system_prompt(
 
     // 「子代理协作」段只在**真的能派发**时才注入。
     //
-    // 判据必须含 `tool_policy.is_allowed(TOOL_NAME)`：`allow_subagents` 只说明「这是主会话」，
-    // `has_runner()` 只说明「runner 已注册」，都不代表该工具会出现在本次请求的 tools 里——
-    // 本工作区的 `.coder/tools.json`（写了 `tools` 数组就是白名单）同样能把它挡掉。
+    // 判据必须含 `tool_policy.is_allowed(TOOL_NAME)` 与模式的 roster（见
+    // [`subagents_dispatchable`]）：`allow_subagents` 只说明「这是主会话」，`has_runner()` 只说明
+    // 「runner 已注册」，都不代表该工具会出现在本次请求的 tools 里——本工作区的
+    // `.coder/tools.json` 与运行模式（极简的 roster）同样能把它挡掉。
     // 少了这条判据的症状很隐蔽：提示词用一整段教模型「默认优先派发子代理」，
     // 而工具清单里根本没有 `spawn_subagent`，模型要么反复试一个不存在的工具、要么
     // 反过来怀疑自己读错了上下文。
-    let builder = if subagents_dispatchable(allow_subagents, &tool_policy) {
+    let builder = if subagents_dispatchable(allow_subagents, mode, cwd, &tool_policy) {
         // 子代理协作准则 + 可用子代理类型清单（仅元数据）；核心协作机制 → High（不因预算丢弃）
         let catalog = crate::agents::render_catalog(&crate::agents::collect(cwd));
         let body = format!("{SUBAGENT_PROMPT_SECTION}\n\n{catalog}");
@@ -2853,7 +2902,14 @@ pub async fn build_system_prompt(
     // 目的：工具清单已移出 system、仅靠请求的 tools 字段传递——若某 server 未连接，其工具在
     // tools 字段里就是「不存在」。此段如实告知「哪些 server 未连接及原因」，模型据此判断该工具
     // 是「没连上」而非「不存在」，可主动调用 mcp_reconnect 自救（开发/调试 MCP 时尤其有用）。
-    let mcp_status = state.mcp.status().await;
+    //
+    // 模式不加载外部扩展时**整段省略**（并用词避开 MCP 字样）：那种模式下没有 mcp_reconnect，
+    // 也没有任何外部工具，一段「哪些 server 未连上」只会把注意力引向本轮不存在的东西。
+    let mcp_status = if external {
+        state.mcp.status().await
+    } else {
+        Vec::new()
+    };
     if !mcp_status.is_empty() {
         let mut lines: Vec<String> = Vec::new();
         let shown = mcp_status.len().min(MAX_MCP_STATUS_ROWS);
@@ -2910,7 +2966,12 @@ pub async fn build_system_prompt(
     // 与工具的 description（描述「做什么」，随 tools 字段下发）分开：
     // 插件级一份 instructions 是行为规范，工具级 description 是能力说明。
     // 与 MCP 连接状态同样按 Low 处理（超预算整段丢弃，不挤占其它段）。
-    let plugin_instructions = state.plugins.instruction_snippets().await;
+    // 模式不加载外部扩展时连拉都不拉（那句「工具名前缀是 ex__…」会把模型引向不存在的工具）。
+    let plugin_instructions = if external {
+        state.plugins.instruction_snippets().await
+    } else {
+        Vec::new()
+    };
     if !plugin_instructions.is_empty() {
         let mut lines: Vec<String> = Vec::new();
         for (name, text) in &plugin_instructions {
@@ -2963,6 +3024,9 @@ pub async fn build_system_prompt(
     // 模型若不知道边界是「本工作区关掉的」而不是「宿主没有这个能力」，会去编造替代方案
     // 或反复试探同名变体。全量启用时一个字都不加。
     // 复用上面那份 `tool_policy`（同一轮内不重复读文件，值与 `run_exec` 的解析结果同源）。
+    //
+    // 注意：模式 roster 造成的收窄**不走这里**——那是「模式」段自己的职责（且 roster 内的名字
+    // 以模式描述为准）。本段只讲 `.coder/tools.json` 那一轴。
     if let Some(notice) = tool_policy.notice() {
         builder.push_context_section_priority("工具白名单", &notice, Priority::High);
     }

@@ -16,7 +16,7 @@
 
 - 想知道**能配什么、怎么配** → [`CONFIGURATION.md`](./CONFIGURATION.md)（唯一入口，按 § 分主题）
 - 想知道**代码怎么分层、一次任务怎么跑完、该往哪改** → [`DESIGN-architecture.md`](./DESIGN-architecture.md)（架构总览，**改代码前先读这篇**）
-- 想知道**有哪些运行模式 / 预设（极简模式）** → `CONFIGURATION.md` 的「运行模式与预设」一节，或 `GET /api/presets`
+- 想知道**有哪些运行模式** → `CONFIGURATION.md` 的「运行模式：多模式」一节（§2.9），或 `GET /api/modes`
 - 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
 - 想给 agent **加一种子代理类型** → [`USAGE-agents.md`](./USAGE-agents.md)
 - 想看某块**为什么这么设计 / 当时否掉了什么** → `DESIGN-*.md`（见下表，注意各自的时效定位）

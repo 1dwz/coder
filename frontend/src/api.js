@@ -234,9 +234,9 @@ export const pluginDelete = (name) =>
  * @param {string} content
  * @param {Array<{mime:string,data:string}>} [images]
  * @param {string} [mode] 运行模式（模式系统）。取值与后端 `RunMode::parse_requested` 一致：
- *   模式名（如 `'orchestrator'` 编排者 / `'minimal'` 极简 / `'plan'` 只读）= 该模式的能力与专属指令；
+ *   模式名（如 `'orchestrator'` 编排者 / `'minimal'` 极简）= 该模式的能力与专属指令；
  *   省略 = 默认全能力。取值清单由 `GET /api/modes?cwd=` 给出（不在此硬编码，否则新增模式要改两处）。
- *   非法值 / 模式系统被禁用（工作区有 `.coder/system.md`）后端返回 400 而不是降级成默认模式
+ *   非法值与内部回退模式（`'plan'`，由宿主自动套用、不由人选）后端返回 400 而不是降级成默认模式
  *   ——「以为选了编排者，实际却直接改文件」是最坏的失败。
  */
 export const startChat = (sessionId, content, images, mode) =>
@@ -249,7 +249,8 @@ export const startChat = (sessionId, content, images, mode) =>
       ...(mode ? { mode } : {}),
     }),
   })
-/** 模式清单（模式系统）。带 cwd 时返回 `disabled_reason`（工作区有身份文件时模式不可选）。 */
+/** 模式清单（模式系统）。只列对外提供的模式（内部回退 `plan` 不在其中）；
+ *  每项带 `external`（false = 该模式不加载 MCP / 插件 / 技能）。 */
 export const getModes = (cwd) =>
   api(`/api/modes${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
 /** 兼容别名：`/api/modes` 与 `/api/presets` 是同一份清单。 */

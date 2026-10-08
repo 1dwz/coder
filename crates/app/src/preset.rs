@@ -24,15 +24,21 @@ pub const PLAN: &str = "plan";
 /// 编排者模式名。
 pub const ORCHESTRATOR: &str = "orchestrator";
 
-/// 极简模式的工具 roster（冻结值）：只读检索 + 提问 + 协议工具。
+/// 极简模式的工具 roster（冻结值）：只有文件读写、列目录与两个协议工具。
+///
+/// 语义（用户可见契约）：极简 = 只碰本工作区里的文件，**不加载** MCP、插件与技能
+/// （该「不加载」由模式的 `external = false` 表达，见 [`crate::modes::Mode::external`]）。
 ///
 /// 协议工具必须**显式列入**：roster 是白名单，不列即不可用，而 `finish_task` 不可用会让
 /// 任务永远无法正常收尾。
+///
+/// 它**不是只读模式**（`read_only = false`）：名单里含 `write_file` / `edit_file`，
+/// 能力边界完全由这份白名单给出。
 pub const MINIMAL_TOOLS: &[&str] = &[
     "read_file",
+    "write_file",
+    "edit_file",
     "list_dir",
-    "search_code",
-    "ask_user_question",
     "update_plan",
     "finish_task",
 ];
@@ -109,7 +115,11 @@ mod tests {
         let m = modes::get("Z:/__无此工作区__", MINIMAL).expect("minimal 必须存在");
         let tools = m.tools.as_ref().expect("minimal 必须是白名单");
         assert_eq!(tools, MINIMAL_TOOLS, "常量与模式表漂移");
-        assert!(m.read_only, "极简必须是只读");
+        assert!(
+            !m.read_only,
+            "极简靠 roster 限定能力（名单里含写类工具），不是只读模式"
+        );
+        assert!(!m.external, "极简不加载 MCP / 插件 / 技能");
     }
 
     #[test]

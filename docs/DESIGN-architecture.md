@@ -248,7 +248,7 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 | 想做的事 | 落点 | 别忘了 |
 | --- | --- | --- |
 | 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `run_mode.rs::MUTATING_TOOLS` 分类（有测试守着）、`.coder/tools.json`、前端 `TOOL_META` |
-| 加一种运行模式/预设 | `preset.rs` 声明 + `RunMode` 解析 | roster 是白名单，协议工具必须显式列入 |
+| 加一种运行模式 | `modes.rs::builtin` 声明 + `RunMode` 解析（想只给宿主用就标 `internal`） | roster 是白名单，协议工具必须显式列入；每个模式都要有一段**专属**系统指令（有测试守着不重复） |
 | 加一种子代理类型 | 工作区 `.coder/agents/*.md` | 面向用户的做法见 [`USAGE-agents.md`](./USAGE-agents.md) |
 | 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |
 | 加一个 MCP server / 插件 | 配置文件，热重载自动接管 | 两条轴各自独立解析，写错一条不影响另一条 |

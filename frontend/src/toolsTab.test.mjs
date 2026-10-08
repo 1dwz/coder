@@ -39,14 +39,20 @@ t('工具分区必须正面说明目标是当前工作区（且路径可见）',
   assert.match(src, /tool-policy-path/, '别名会重名，真实路径必须始终可见')
 })
 
-t('只读开关在工作区目录丢失时必须禁用（后端此时无条件只读，开关不能显示「关」）', () => {
+t('工作区目录丢失时不得留下可拨的「只读」开关（后端此时无条件只读）', () => {
   const src = readFileSync(APP, 'utf8')
   assert.match(src, /wsMissing = /, '工作区丢失的判定必须来自会话列表的 cwd_exists')
   assert.match(src, /cwd_exists === false/, '判据是后端给的 cwd_exists')
-  // 开关的 disabled 现在有两个来源：工作区丢失（后端无条件只读）与**会话已锁定模式**
-  // （模式已定死，不能绕过锁定切只读）。断言两者都在同一个 disabled 表达式里，
-  // 而非只钉字面量——只钉字面量会在加第二个判据时假红。
-  assert.match(src, /disabled=\{wsMissing \|\| !modeState\.selectable\}/, '丢失/锁定时开关必须禁用')
+  // 只读胶囊已删除：后端此时会无条件把任务判成只读（`RunMode::effective`），
+  // 但那个状态**不是用户可选项**（`plan` 已转为内部模式，不在选择器里）。
+  // 界面只负责如实告知（`ws-missing-flag`），不再提供一个按不动的开关。
+  assert.ok(
+    !/planMode|aria-pressed=\{planMode/.test(src),
+    '只读快捷开关已删除（plan 是内部模式，不由用户选）；若它回来了，必须同时解释它为何在强制只读时不会骗人',
+  )
+  assert.match(src, /ws-missing-flag/, '丢失工作区必须有常驻告警条（不能只靠一个按不动的开关）')
+  // 模式选择器的禁用只由「会话已锁定」驱动（身份文件不再禁用模式）。
+  assert.match(src, /disabled=\{!modeState\.selectable\}/, '锁定后选择器必须禁用')
   assert.match(src, /modeState\.selectable/, '会话锁定模式的判据必须参与禁用')
 })
 

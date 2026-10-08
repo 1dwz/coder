@@ -19,13 +19,16 @@
 //! **正文即专属系统指令**（`prompt`）。frontmatter 解析复用 [`crate::frontmatter`]
 //! （与技能、子代理同一套，避免第三个解析器再次踩「行内 `---` 切在汉字中间」的线上事故）。
 //!
-//! # 与身份文件（`.coder/system.md`）的冲突（硬约束）
+//! # 与身份文件（`.coder/system.md`）的关系：互不冲突，可同时生效
 //!
-//! 工作区存在 `.coder/system.md`（或 `.pi/system.md`）时，**模式系统整体禁用**：
-//! 身份段是可被外部文件**整段替换**的软内容，而模式的专属指令也往同一段位注入"工作方式"，
-//! 两者会互相打架（用户写了身份却仍被模式指令改行为，或反过来模式被身份段顶掉却显示已选中）。
-//! 唯一判据见 [`disabled_reason`]：**身份文件存在 ⇒ 禁用**，后端拒绝带 mode 的请求，
-//! 前端把选择器置灰并给出原因（不得静默降级成默认模式——用户以为选了编排者实际不是）。
+//! 工作区存在 `.coder/system.md`（或 `.pi/system.md`）时，**模式系统照常可用**：
+//! 身份文件只替换 **system 段的「身份与目标」**（软内容，见 [`crate::identity::load`]），
+//! 而模式的专属指令注入 **context 段的「运行模式」**（见 [`crate::run_mode::RunMode::notice_at`]）——
+//! 两者落点不同，因此「默认模式 + 自定义身份」= 用自己的身份干活；
+//! 「极简 + 自定义身份」= 用自己的身份、但只用极简那套工具与纪律。
+//!
+//! 曾有过「工作区有身份文件 ⇒ 模式系统整体禁用」的设计，**已删除**：它把「身份怎么写」与
+//! 「任务怎么干」两件正交的事绑在了一起，用户被迫二选一（写了自己的身份就再也选不了模式）。
 //!
 //! # 为什么禁止「静默降级」
 //!
@@ -54,13 +57,34 @@ pub struct Mode {
     /// 一行说明（界面下拉展示）。
     pub description: String,
     /// 是否只读：即便工具在 roster 内，写类工具也一律禁止。
+    ///
+    /// **与 roster 不是一回事**：roster 是「只许用这几个」，`read_only` 是「在这几个里
+    /// 再拿掉写类」。极简模式靠 roster 限定能力（它**含** `write_file` / `edit_file`），
+    /// 因此它 `read_only = false`；若两者同时开，写类会被 `deny` 掉，只剩读——那不是极简的语义。
     pub read_only: bool,
     /// `None` = 不裁剪（全量）；`Some` = 白名单，名单外不下发也不执行。
     pub tools: Option<Vec<String>>,
+    /// 是否加载**外部扩展**：MCP server 工具、插件工具与插件指令、技能清单与 `use_skill`。
+    ///
+    /// `false` = 本模式只用内置 roster 里的工具，外部来源一概**不接入**（不下发、不注入
+    /// 相关上下文段、连「试着连一下」都不做）。极简模式据此表达「不加载 MCP / 插件 / 技能」。
+    /// 工作区 `.md` 用 `external: false` 声明；缺省 `true`。
+    pub external: bool,
     /// 专属系统指令（注入 context 段）。空 = 不注入。
     pub prompt: String,
     /// true = 该模式**会话级锁定**：会话首次提交后不可再改。
     pub lock: bool,
+    /// true = **内部模式**：宿主自己会用，但**不对外提供**——
+    /// 不出现在 `GET /api/modes`、不可被客户端显式请求、不进错误文案的模式枚举。
+    ///
+    /// 唯一内置的内部模式是 `plan`（只读）：它由 [`crate::run_mode::RunMode::effective`]
+    /// 在工作区目录不存在时强制套用。读库路径（[`crate::run_mode::RunMode::parse_stored`]）
+    /// **仍然解析得到它**，使排队 / 重试 / 重启恢复的历史任务保持原语义（否则一个排队的
+    /// 只读任务会在出队时悄悄变成全能力）。
+    ///
+    /// 工作区 `.coder/modes/plan.md` 同名覆盖后 `internal = false`（以文件为准）——
+    /// 想把这个能力拿回界面的人可以用这种方式显式声明。
+    pub internal: bool,
     /// 是否内置（界面据此区分「内置」与「自定义」；自定义可被工作区文件覆盖）。
     pub builtin: bool,
 }
@@ -115,8 +139,10 @@ fn builtin() -> Vec<Mode> {
             description: "全能力：读写文件、执行命令、派发子代理".to_string(),
             read_only: false,
             tools: None,
+            external: true,
             prompt: String::new(),
             lock: false,
+            internal: false,
             builtin: true,
         },
         Mode {
@@ -132,31 +158,43 @@ fn builtin() -> Vec<Mode> {
                     .map(|s| (*s).to_string())
                     .collect(),
             ),
+            external: true,
             prompt: ORCHESTRATOR_PROMPT.to_string(),
             lock: true,
+            internal: false,
             builtin: true,
         },
         Mode {
             name: preset::MINIMAL.to_string(),
-            description: "极简：只读检索与提问，不写文件、不跑命令、不派子代理".to_string(),
-            read_only: true,
+            description: "极简：只用文件读写与列目录，不加载 MCP、插件与技能".to_string(),
+            // 能力边界由 roster 白名单给（它**含写类**：极简能读写工作区里的文件），
+            // 因此这里必须是 false —— `read_only = true` 会把 roster 内的 write_file / edit_file
+            // 再 deny 掉，那就成了「又一个只读模式」，与极简的语义相反。
+            read_only: false,
             tools: Some(
                 preset::MINIMAL_TOOLS
                     .iter()
                     .map(|s| (*s).to_string())
                     .collect(),
             ),
+            external: false,
             prompt: MINIMAL_PROMPT.to_string(),
             lock: true,
+            internal: false,
             builtin: true,
         },
         Mode {
             name: preset::PLAN.to_string(),
-            description: "只读：先摸清现状给出方案，落地由人确认".to_string(),
+            description: "只读：先摸清现状给出方案，落地由人确认（宿主的强制回退，不对外提供）"
+                .to_string(),
             read_only: true,
             tools: None,
+            external: true,
             prompt: PLAN_PROMPT.to_string(),
             lock: false,
+            // 内部模式：不出现在选择器 / `GET /api/modes`，也不接受客户端显式请求。
+            // 它由「工作区目录不存在 ⇒ 强制只读」使用（见 `RunMode::effective`）。
+            internal: true,
             builtin: true,
         },
     ]
@@ -205,12 +243,17 @@ const ORCHESTRATOR_PROMPT: &str = "本次任务是**编排者模式（orchestrat
     6. 收尾前逐条对照计划：哪个子任务未派发、哪个失败了，必须如实写进 `finish_task` 的 summary，不得只报成功项。";
 
 /// 极简模式的专属系统指令。
+///
+/// 与其它模式**互不共享**（每个模式自己一段，见 `各模式专属指令互不重复`）：极简的纪律是
+/// 「只用文件读写与列目录、不加载外部扩展、轮次尽量少」，它不描述别的模式有什么限制。
 const MINIMAL_PROMPT: &str =
-    "本次任务是**极简模式（minimal）**：只用最少的工具回答，不写文件、不跑命令、不派子代理。\n\
+    "本次任务是**极简模式（minimal）**：只用文件读写与列目录干活，不加载 MCP、插件与技能。\n\
     \n\
-    可用工具仅：`read_file` / `list_dir` / `search_code` / `ask_user_question` 与协议工具。\n\
-    目标是以**最少的轮次**给出答案：先精准定位再读，不要为了「看全」而反复列目录。\n\
-    需要落地改动时，把方案写进正文与 `finish_task` 的 summary，由用户切换模式后执行。";
+    可用工具仅：`read_file` / `write_file` / `edit_file` / `list_dir` 与协议工具（`update_plan` / `finish_task`）。\n\
+    宿主**没有**给你 `run_command` / `search_code` / `spawn_subagent` / `use_skill`，也没有任何外部工具；\n\
+    要看清目录就用 `list_dir` 逐层看，不要靠试错去猜工具名。\n\
+    目标是以**最少的轮次**完成：先定准要动的文件，再直接读或改，不要为了「看全」反复列目录。\n\
+    任务收尾照常调用 `finish_task`，在 summary 里写清改了哪些文件。";
 
 /// 只读模式的专属系统指令。
 ///
@@ -222,6 +265,21 @@ const PLAN_PROMPT: &str = "本次任务是**只读模式（plan）**：`write_fi
      其副作用由各自提供方决定。\
      只查证、给方案，不改动本机任何状态——把结论与建议写进正文与 `finish_task` 的 summary，\
      需要落地时由用户以默认模式重新提交。";
+
+/// **对外提供**的模式（`GET /api/modes` 的清单、错误文案里的模式枚举）：
+/// 全部模式减去 [`Mode::internal`] 那些。
+///
+/// 为什么要一个专门的函数而不是在路由里 `filter`：可选项清单有**三个**消费者
+/// （路由下发、`parse_requested` 的报错枚举、界面），三处各过滤一次就一定会漂移——
+/// 而漂移的症状是「报错里列着一个下拉里没有的名字」，用户照着试还是 400。
+pub fn selectable(cwd: &str) -> Vec<Mode> {
+    collect(cwd).into_iter().filter(|m| !m.internal).collect()
+}
+
+/// 对外提供的模式名（按 [`selectable`] 顺序）。
+pub fn selectable_names(cwd: &str) -> Vec<String> {
+    selectable(cwd).into_iter().map(|m| m.name).collect()
+}
 
 /// 收集全部模式：内置（可被工作区同名 `.md` 覆盖）+ 工作区新增。
 ///
@@ -255,7 +313,13 @@ pub fn get(cwd: &str, name: &str) -> Option<Mode> {
     collect(cwd).into_iter().find(|m| m.name == name)
 }
 
-/// 全部模式名（按 [`collect`] 顺序）。
+/// 全部模式名（按 [`collect`] 顺序，**含内部模式**）。
+///
+/// 判据面（「这个名字认不认识」）用它；给用户看的可选项用 [`selectable_names`]。
+///
+/// 非测试构建下当前无调用方（生产路径判存在性一律走 [`get`]），但它是该模块
+/// 「判据面 vs 对外面」这条区分的一半，删掉会让后者失去参照。
+#[allow(dead_code)]
 pub fn names(cwd: &str) -> Vec<String> {
     collect(cwd).into_iter().map(|m| m.name).collect()
 }
@@ -331,6 +395,11 @@ fn parse_file(path: &Path) -> Result<Mode, String> {
     let lock = crate::frontmatter::value(fm.head, "lock")
         .map(|v| truthy(&v))
         .unwrap_or(false);
+    // `external`：**缺省 true**（不写 = 照常加载外部扩展）。与 `tools` 的「没写 ≠ 写了空」
+    // 同一取舍：默认值要让「什么都没写的模式」与内置默认模式行为一致。
+    let external = crate::frontmatter::value(fm.head, "external")
+        .map(|v| truthy(&v))
+        .unwrap_or(true);
     let prompt = crate::text::truncate_bytes_with_note(
         fm.body.trim(),
         PER_MODE_PROMPT_MAX_BYTES,
@@ -341,8 +410,12 @@ fn parse_file(path: &Path) -> Result<Mode, String> {
         description,
         read_only,
         tools,
+        external,
         prompt,
         lock,
+        // 工作区定义一律**对外提供**：同名覆盖 `plan` 时以文件为准（`internal` 就此失效），
+        // 想把这个能力拿回界面的人正是要用这种方式显式声明它。
+        internal: false,
         builtin: false,
     })
 }
@@ -362,39 +435,6 @@ fn truthy(v: &str) -> bool {
         v.trim().to_ascii_lowercase().as_str(),
         "true" | "1" | "yes" | "on"
     )
-}
-
-// ---------------------------------------------------------------------------
-// 禁用判据：工作区有身份文件 ⇒ 模式系统整体禁用
-// ---------------------------------------------------------------------------
-
-/// 工作区是否存在身份文件（`.coder/system.md` 优先，其次 `.pi/system.md`）。
-///
-/// 与 [`crate::identity::load`] 的**候选顺序一致**（项目级两个），但**不看全局兜底**：
-/// 全局 `system.md` 是所有工作区共享的，若它也能禁用模式，用户在任意项目里都会失去模式选择，
-/// 且找不到原因。禁用只由**本工作区自己写的**身份文件触发。
-pub fn has_workspace_identity(cwd: &str) -> bool {
-    let ws = Path::new(cwd);
-    [
-        crate::identity::PROJECT_IDENTITY_FILE,
-        crate::identity::PI_IDENTITY_FILE,
-    ]
-    .iter()
-    .any(|rel| ws.join(rel).is_file())
-}
-
-/// 模式系统被禁用的原因（`None` = 可用）。
-///
-/// **唯一判据源**：路由、提示词、前端都从它派生，避免三处各写一套判定而分叉。
-pub fn disabled_reason(cwd: &str) -> Option<String> {
-    if has_workspace_identity(cwd) {
-        return Some(format!(
-            "本工作区存在 `{}`（自定义身份），身份与模式的专属指令会互相覆盖，\
-             因此模式系统已禁用；请删除该文件后重试，或直接使用默认模式",
-            crate::identity::PROJECT_IDENTITY_FILE
-        ));
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------

@@ -31,7 +31,15 @@ t('startChat：未指定模式时请求体不含 mode 键（后端按默认全�
   assert.ok(!('mode' in b), `不该出现 mode：${JSON.stringify(b)}`)
 })
 
-t('startChat：plan 模式原样送出，拼写与后端 RunMode::parse 一致', async () => {
+t('startChat：预设名（minimal）同样原样送出，前端不硬编码模式清单', async () => {
+  const seen = capture()
+  await startChat('s1', 'hi', [], 'minimal')
+  assert.equal(bodyOf(seen).mode, 'minimal')
+})
+
+t('startChat：内部回退模式（plan）也原样送——能不能用由后端判，前端不替它过滤', async () => {
+  // 前端**故意不**维护「哪些模式名合法」的副本：那份副本一定会与后端 `GET /api/modes` 漂移，
+  // 而漂移的症状是「前端放行一个后端会 400 的值」或反过来（静默改掉用户的意图）。
   const seen = capture()
   await startChat('s1', 'hi', [], 'plan')
   assert.equal(bodyOf(seen).mode, 'plan')
@@ -57,9 +65,9 @@ t('getPresets：命中 /api/presets（模式清单由后端下发，不写死在
 
 t('queueChat：排队任务同样带 mode（出队时落成 run，漏送等于静默扩权）', async () => {
   const seen = capture()
-  await queueChat('s1', 'hi', [], 'plan')
+  await queueChat('s1', 'hi', [], 'minimal')
   const b = bodyOf(seen)
-  assert.equal(b.mode, 'plan')
+  assert.equal(b.mode, 'minimal')
   assert.equal(seen[0].path, '/api/sessions/s1/queue')
 })
 

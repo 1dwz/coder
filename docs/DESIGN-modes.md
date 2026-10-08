@@ -5,23 +5,22 @@
 
 ## 1. 要解决的问题
 
-`plan`（只读）与 `minimal`（极简）此前只做**能力裁剪**：裁剪工具集、拒写类。
-但「模式」的完整语义应包含**工作方式**——同一个模型在不同模式下该怎么干活。
-缺了这半截，用户只能在「全能力」与「只读」之间二选一，没有「只调度不亲自动手」
-（编排者）这类中间形态，也无法给某语言/某项目配一套专属纪律。
+`minimal`（极简）此前只做**能力裁剪**：裁工具集、拒写类。但「模式」的完整语义应包含
+**工作方式**——同一个模型在不同模式下该怎么干活。缺了这半截，用户只能在「全能力」与「只读」
+之间二选一，没有「只调度不亲自动手」（编排者）这类中间形态，也无法给某语言/某项目配一套专属纪律。
 
 本设计交付三件事：
 
-1. **多模式**：一张模式表，每个模式 = 工具 roster + 只读性 + **专属系统指令**；
+1. **多模式**：一张模式表，每个模式 = 工具 roster + 只读性 + 外部扩展开关 + **专属系统指令**；
 2. **会话开始前可选、开始后锁定**：模式在会话首次提交任务时定格，此后不可改；
-3. **与自定义身份互斥**：工作区存在 `.coder/system.md` 时模式系统整体禁用。
+3. **与自定义身份共存**：`.coder/system.md` 只替换身份段，不禁用模式（两者落在不同段位）。
 
 ## 2. 定义载体（三层，先到先得）
 
 ```
 内置（modes.rs::builtin，代码声明，唯一来源，不依赖配置文件）
   ↓ 被同名覆盖
-<工作区>/.coder/modes/*.md   # frontmatter(description/read_only/tools/lock) + 正文=专属指令
+<工作区>/.coder/modes/*.md   # frontmatter(description/read_only/tools/external/lock) + 正文=专属指令
 ```
 
 - 内置与工作区**同名时工作区胜**（与子代理「内置不可覆盖」相反）：模式是**用户自己的工作方式**，
@@ -29,30 +28,51 @@
 - 每个 `.md` 用 `crate::frontmatter::split` 解析（与技能、子代理同一套，避免第三个解析器
   再次踩「行内 `---` 切在汉字中间」的线上事故）。
 - `tools` 键**区分「没写」与「写了空」**：没写 = 不裁剪（全量）；写了 `[]` = 全拒。
-  （与 `ToolRestriction::allow` 的 `None` / `Some(空集)` 同语义。）
+  （与 `ToolRestriction::allow` 的 `None` / `Some(空集)` 同语义。）`external` 同理**缺省为 true**。
 - 坏文件逐项跳过并告警，**不影响其余模式**（否则一个写坏的 `.md` 会让「所有模式突然没了」）。
 - 模式名做合法性校验（`[A-Za-z0-9-_.]`，≤64）：模式名是**文件名与 URL 段的攻击面**
   （外部调研结论：codex `ProfileV2Name::from_str` 禁止 `.` 与 `/` 正是为此）。
 
 ## 3. 内置模式
 
-| 模式 | read_only | roster | 会话锁定 | 专属指令要点 |
-|---|---|---|---|---|
-| `default` | false | 全量 | 否 | 无（不向模型描述一个不存在的限制） |
-| `orchestrator` 编排者 | false | 只读侦察 + 派发/计划/提问/收尾 | **是** | 先拆解、并行必派发、**自己不写文件** |
-| `minimal` 极简 | true | 只读检索 + 提问 + 协议工具 | **是** | 最少轮次给答案 |
-| `plan` 只读 | true | 全量但 deny 写类 | 否 | 列名被禁工具 + 只给方案 |
+| 模式 | read_only | roster | 外部扩展 | 会话锁定 | 专属指令要点 |
+|---|---|---|---|---|---|
+| `default` | false | 全量 | 加载 | 否 | 无（不向模型描述一个不存在的限制） |
+| `orchestrator` 编排者 | false | 只读侦察 + 派发/计划/提问/收尾 | 加载 | **是** | 先拆解、并行必派发、**自己不写文件** |
+| `minimal` 极简 | false | **只有** `read_file` / `write_file` / `edit_file` / `list_dir` + 协议工具 | **不加载** | **是** | 只用文件读写与列目录、轮次尽量少 |
+| `plan` 只读 | true | 全量但 deny 写类 | 加载 | 否 | 列名被禁工具 + 只给方案。**内部模式** |
 
-**编排者模式是本设计的核心新增**：它的价值不在提示词，而在**机械保证**——
-roster 白名单里**没有任何**写类 / 执行类工具（`modes.rs::ORCHESTRATOR_TOOLS`），
-因此「只调度不亲自动手」不是靠模型自觉，而是**没得选**。它同时保留只读侦察
-（`read_file` / `list_dir` / `search_code`），否则「凡可并行一律派发」会退化成瞎猜。
+**编排者模式**的价值不在提示词，而在**机械保证**——roster 白名单里**没有任何**写类 / 执行类工具
+（`modes.rs::ORCHESTRATOR_TOOLS`），因此「只调度不亲自动手」不是靠模型自觉，而是**没得选**。
+它同时保留只读侦察（`read_file` / `list_dir` / `search_code`），否则「凡可并行一律派发」会退化成瞎猜。
+
+**极简模式的两个维度必须分开看**：
+
+- **能力**由 roster 白名单给出，且名单里**含写类**（极简能改工作区里的文件）。因此它
+  `read_only = false` —— `read_only` 是「在 roster 内再抽掉写类」，两者同时开会把名单里的
+  写类工具 `deny` 掉，退化成「又一个只读模式」，与用户可见契约相反。
+- **不加载外部扩展**由 `external = false` 表达，落地为四件**同一判据**的事（`RunMode::external_at`）：
+  MCP 工具不进下发集合、插件工具不进、技能清单与 `use_skill` 不接入、
+  「MCP 连接状态」与「工具插件」两个上下文段不注入，连 `ensure_all_connected` 都跳过。
+  为什么连连接也跳过：去连一个注定不下发的 server 不只白花时间，还会拉起外部进程、
+  写入连接状态并留下与本轮无关的失败告警。
+
+**`plan` 是内部模式**（`Mode::internal`）：它的能力（写类全禁）是**宿主自己的回退态**，
+不是一种「工作方式」——由 `RunMode::effective` 在工作区目录不存在时强制套用。
+此前它在下拉里可选，用户选了却不知道真正的起因是目录没了，也无法通过改模式解决。
+现在：`GET /api/modes` 不列它（`modes::selectable` 是**唯一**的过滤点，路由与错误文案都从它派生）、
+提交它 400；而读库路径（`parse_stored`）**仍解析得到它**，使排队 / 重试 / 重启恢复的
+历史只读任务保持原语义（否则一个排队的只读任务会在出队时悄悄变成全能力）。
+工作区 `.coder/modes/plan.md` 同名覆盖后 `internal = false`（以文件为准）——想把它拿回界面的人
+用这种方式显式声明。
 
 ## 4. 判定链（唯一判据源）
 
 - `Mode::restriction()`：模式 → `ToolRestriction`（`tools: None` 不限；`read_only` 再 deny 写类）。
 - `RunMode::restriction_at(cwd)`：解析到定义则用它的；**解析不到 = 全拒**
   （`Default` 除外——它是「无模式」语义，恒 open）。工作区自定义模式的 roster 只能靠 `cwd` 解析。
+- `RunMode::external_at(cwd)`：是否加载外部扩展。与 `restriction_at` 同源（都从模式定义读），
+  因此「不下发外部工具」「不试着连外部服务」「不往上下文里写外部指令段」三件事永远同值。
 - `tools::pipeline::Pipeline::new(cwd, mode, policy)`：**下发期与执行期共用**，且**必须传 cwd**。
   - `tool_catalog::apply_pipeline` 在装配期过滤下发集合；
   - `agent::execute_tool_round` 的 `verdict` 在执行期兜第二道。
@@ -76,16 +96,17 @@ roster 白名单里**没有任何**写类 / 执行类工具（`modes.rs::ORCHEST
   （外部调研结论：codex / claude-code / gemini-cli 的实际故障集中于此）。会话级锁定是
   更保守、更少坑的选择，代价是灵活性。
 
-## 6. 与自定义身份的互斥
+## 6. 与自定义身份的关系：共存（不禁用）
 
-`modes::disabled_reason(cwd)`：工作区存在 `.coder/system.md`（或 `.pi/system.md`）时返回人读原因。
+`.coder/system.md`（或 `.pi/system.md`、全局 `<数据目录>/system.md`）**不禁用模式系统**。
 
-- 身份段是可被外部文件**整段替换**的软内容；模式专属指令也往同一段位注入「工作方式」，
-  两者会互相打架（用户写了身份却仍被模式指令改行为，或反之）。
-- 禁用只由**本工作区自己写的**身份文件触发；全局 `<数据目录>/system.md` 不禁用
-  （否则用户在任意项目里都会失去模式选择且找不到原因）。
-- 被禁用时 `RunMode::parse_requested` **连省略模式的默认请求也拒**，
-  且原因必须点名那个文件——不得静默降级成默认模式。
+- 身份文件替换的是 **system 段**的「身份与目标」（软内容，`identity::load`）；
+  模式的专属指令注入 **context 段**的「运行模式」（`RunMode::notice_at`）。两者落点不同，
+  因此可以同时生效：「默认 + 自定义身份」= 用自己的身份干活；「极简 + 自定义身份」=
+  用自己的身份、但只用极简那套工具与纪律。
+- 曾经有过「有身份文件 ⇒ 模式系统整体禁用」的设计，**已删除**：它把「身份怎么写」与
+  「任务怎么干」两件正交的事绑成人择其一（用户写了自己的身份就再也选不了模式），
+  而二者本就住在不同段位。回归护栏见 `modes/tests.rs::身份文件不禁用模式`。
 
 ## 7. 三段边界（不碰行为内核）
 
@@ -102,19 +123,28 @@ roster 白名单里**没有任何**写类 / 执行类工具（`modes.rs::ORCHEST
 
 ## 8. API 与前端
 
-- `GET /api/modes?cwd=` —— 模式清单（`modes` / `disabled_reason` / `selectable` / `default` / `dir`）。
-  `/api/presets` 保留为兼容别名。**不返回 `prompt` 正文**（只给 `has_prompt`）。
-- 会话 DTO 带 `mode`（锁定值）与 `mode_selectable`（false = 有身份文件）。
-- 前端 `runModes.js` 的 `modeSelectorState` 给出选择器状态：三条判据
-  （工作区有身份文件 / 会话已开始 / 未锁定）；**已锁定时展示锁定值**（不是用户上次的草稿）。
+- `GET /api/modes?cwd=` —— **对外提供**的模式清单（`modes` / `default` / `dir`；每项含
+  `external`）。内部模式（`plan`）不在其中。`/api/presets` 保留为兼容别名。
+  **不返回 `prompt` 正文**（只给 `has_prompt`）。
+- 会话 DTO 只带 `mode`（锁定值）；**没有**「模式是否可选」这类开关字段——模式对任何工作区都可用。
+- 前端 `runModes.js` 的 `modeSelectorState` 给出选择器状态：判据只有「会话是否已开始」
+  （`.coder/system.md` 不再参与）；**已锁定时展示锁定值**（不是用户上次的草稿）。
+- `selectValueFor(modes, value)`：锁定值可能**已不在清单里**（内部模式 `plan`、被删掉的自定义模式），
+  直接塞进 `<select value=…>` 会得到一个「与任何 option 都不匹配」的控件（React 静默显示第一项，
+  界面与实际生效的模式不一致却无提示）。落在清单外时回落 `'default'`。
 - 提交参数由 `modePayload` 生成：`''`/`'default'` → `undefined`（整个 `mode` 键不出现）。
+- 界面上**没有**只读快捷胶囊：只读回退不是可选项，只在真的触发时由 `plan-flag` 常驻条说明。
 
 ## 9. 测试锚点
 
-- `modes/tests.rs`：内置表契约、编排者 roster 无写类、工作区覆盖、`tools` 空与非空语义、
-  坏文件隔离、身份文件禁用 + **删掉后恢复（反向对照）**、锁定合成。
-- `run_mode.rs`：`parse_requested` 严格 / `parse_stored` 宽松、编排者拒写类、
-  自定义模式按 cwd 解析（反向对照：无 cwd 解析不到）、身份文件禁用。
-- `routes/tests.rs`：会话模式首个任务定格、锁定为默认后拒具体模式、有身份文件时拒绝任何模式请求。
-- 前端：`runModes.test.mjs`（选择器三判据）、`runMode.test.mjs`（请求体）、
-  `toolsTab.test.mjs`（只读开关在丢失/锁定时禁用）。
+- `modes/tests.rs`：内置表契约、**各模式专属指令互不重复**、编排者 roster 无写类、
+  `plan` 内部模式（不进对外清单 + 工作区覆盖可收回）、极简 `external = false`、
+  工作区覆盖、`tools` / `external` 空与非空语义、坏文件隔离、身份文件不禁用模式、锁定合成。
+- `run_mode.rs`：`parse_requested` 严格 / `parse_stored` 宽松、内部模式不接受显式请求、
+  极简 roster 白名单（含写类放行）、`external_at` 判定、编排者拒写类、
+  自定义模式按 cwd 解析（反向对照：无 cwd 解析不到）。
+- `agent/tests.rs`：`子代理协作段不越过has_runner判据`（四条件交叉断言下发侧与上下文段同值）。
+- `routes/tests.rs`：会话模式首个任务定格、锁定为默认后拒具体模式、身份文件不禁用模式、
+  内部只读模式不接受客户端提交。
+- 前端：`runModes.test.mjs`（选择器判据 + `selectValueFor` 回落 + 后缀文案）、
+  `runMode.test.mjs`（请求体）、`toolsTab.test.mjs`（无只读胶囊 + 工作区丢失告警条）。

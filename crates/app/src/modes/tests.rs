@@ -1,4 +1,5 @@
-//! 模式系统测试：内置表契约、工作区覆盖、解析三口（读库宽松 / 请求严格 / 锁定）、禁用判据。
+//! 模式系统测试：内置表契约、工作区覆盖、解析三口（读库宽松 / 请求严格 / 锁定）、
+//! 身份文件与模式的关系、内部模式（`plan`）的对外可见性。
 
 use super::*;
 use std::path::Path;
@@ -45,6 +46,30 @@ fn 每个具名内置模式都有专属指令() {
             m.name
         );
     }
+}
+
+/// 每个模式的专属指令**各自独立**：不得出现「两段文案逐字相同」。
+///
+/// 同一句话属于两个模式时，改一段就漏一段，而模型只看得见本次生效的那一段——
+/// 漏改的那段会长期以旧纪律指挥模型，没有任何报错。
+#[test]
+fn 各模式专属指令互不重复() {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for m in builtin() {
+        let p = m.prompt.trim().to_string();
+        if p.is_empty() {
+            continue;
+        }
+        for (other, prev) in &seen {
+            assert_ne!(
+                &p, prev,
+                "模式 {} 与 {} 的专属指令逐字相同（应各写各的）",
+                m.name, other
+            );
+        }
+        seen.push((m.name.clone(), p));
+    }
+    assert!(seen.len() >= 3, "至少要检查三个具名模式: {seen:?}");
 }
 
 /// 编排者模式：**只调度不亲自动手**（机械保证，不靠提示词自律）。
@@ -109,17 +134,99 @@ fn 内置roster只含真实工具() {
     }
 }
 
-/// 只读模式必须真的拒写类（restriction 生效）。
+/// 只读模式（内部 `plan`）必须真的拒写类；极简**不**是只读模式。
+///
+/// 两者的分工：`plan` 靠 `read_only` 抽掉写类（roster 是全量）；极简靠 **roster 白名单**
+/// 限定能力（它名单里就有 `write_file` / `edit_file`）。把极简也标成 `read_only` 会让
+/// 「极简能改文件」这个用户可见契约失效（名单里的写类工具会被 deny 掉）。
 #[test]
-fn 只读模式拒写类() {
-    for name in [preset::PLAN, preset::MINIMAL] {
-        let m = get(NO_WS, name).unwrap();
-        assert!(m.read_only, "{name} 必须只读");
-        for banned in crate::run_mode::MUTATING_TOOLS {
-            assert!(m.blocked(banned), "{name} 必须拒 {banned}");
-        }
-        assert!(!m.blocked("read_file"), "{name} 不该误伤读类");
+fn 只读模式拒写类而极简靠白名单() {
+    let p = get(NO_WS, preset::PLAN).unwrap();
+    assert!(p.read_only, "plan 必须只读");
+    for banned in crate::run_mode::MUTATING_TOOLS {
+        assert!(p.blocked(banned), "plan 必须拒 {banned}");
     }
+    assert!(!p.blocked("read_file"), "plan 不该误伤读类");
+
+    let m = get(NO_WS, preset::MINIMAL).unwrap();
+    assert!(!m.read_only, "极简不是只读模式");
+    for ok in ["read_file", "write_file", "edit_file", "list_dir"] {
+        assert!(!m.blocked(ok), "极简必须放行 {ok}");
+    }
+    for banned in [
+        "run_command",
+        "run_background",
+        "kill_task",
+        "mcp_reconnect",
+        "search_code",
+        "ask_user_question",
+        "spawn_subagent",
+        "use_skill",
+        // roster 是绝对白名单：外部工具也按名字剔除
+        "mcp__github__create_issue",
+        "ex__plugin__do_it",
+    ] {
+        assert!(m.blocked(banned), "极简必须拒 {banned}（roster 是白名单）");
+    }
+}
+
+/// `plan` 是**内部模式**：不出现在对外清单，但判据面（`names`）仍认得它。
+/// 自定义 `.coder/modes/plan.md` 同名覆盖后它转为对外提供（`internal = false`）。
+#[test]
+fn 内部模式不对外提供但可被工作区收回() {
+    let all = names(NO_WS);
+    assert!(all.iter().any(|n| n == preset::PLAN), "判据面必须认得 plan");
+    let shown = selectable_names(NO_WS);
+    assert!(
+        !shown.iter().any(|n| n == preset::PLAN),
+        "对外清单不得含内部模式: {shown:?}"
+    );
+    for must in [preset::DEFAULT, preset::MINIMAL, preset::ORCHESTRATOR] {
+        assert!(shown.iter().any(|n| n == must), "对外清单必须含 {must}");
+    }
+
+    // 反向对照：工作区写一份 plan.md 就把它拿回界面（覆盖后以文件为准）
+    let dir = tmp_dir("plan-unlock");
+    write_mode(
+        &dir,
+        "plan.md",
+        "---\ndescription: 我的只读\nread_only: true\n---\n先看再说。\n",
+    );
+    let cwd = dir.to_str().unwrap();
+    let shown = selectable_names(cwd);
+    assert!(
+        shown.iter().any(|n| n == preset::PLAN),
+        "工作区覆盖后 plan 应转为对外提供: {shown:?}"
+    );
+    assert_eq!(get(cwd, preset::PLAN).unwrap().prompt, "先看再说。");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 极简不加载外部扩展（MCP / 插件 / 技能）；其余内置模式照常加载。
+#[test]
+fn 极简不加载外部扩展() {
+    let m = get(NO_WS, preset::MINIMAL).unwrap();
+    assert!(!m.external, "极简必须声明 external=false");
+    for name in [preset::DEFAULT, preset::ORCHESTRATOR, preset::PLAN] {
+        assert!(
+            get(NO_WS, name).unwrap().external,
+            "{name} 必须加载外部扩展"
+        );
+    }
+    // 工作区 `.md` **缺省**加载：不写 external 的模式与内置默认行为一致
+    let dir = tmp_dir("external-default");
+    write_mode(&dir, "plain.md", "---\ndescription: 普通\n---\n正文\n");
+    assert!(
+        get(dir.to_str().unwrap(), "plain").unwrap().external,
+        "external 缺省为 true"
+    );
+    write_mode(
+        &dir,
+        "bare.md",
+        "---\ndescription: 不加载\nexternal: false\ntools: [read_file]\n---\n正文\n",
+    );
+    assert!(!get(dir.to_str().unwrap(), "bare").unwrap().external);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -233,72 +340,35 @@ fn 无工作区只用内置() {
 }
 
 // ---------------------------------------------------------------------------
-// 禁用判据：工作区有身份文件 ⇒ 模式系统禁用
+// 身份文件：**不禁用**模式系统（身份段与模式指令住在不同段位）
 // ---------------------------------------------------------------------------
 
-/// 存在 `.coder/system.md`（或 `.pi/system.md`）⇒ 禁用，且原因里必须点名该文件。
+/// 工作区有 `.coder/system.md`（或 `.pi/system.md`）时，模式清单与解析照常工作。
+///
+/// 这是一条**反向**守卫：曾有过「有身份文件 ⇒ 模式系统整体禁用」的设计，它把
+/// 「身份怎么写」与「任务怎么干」两件正交的事绑成人择其一。若谁把那条支路加回来，
+/// 这里的断言会红。
 #[test]
-fn 身份文件存在则禁用模式() {
-    let dir = tmp_dir("identity-off");
-    assert!(
-        disabled_reason(dir.to_str().unwrap()).is_none(),
-        "无身份文件应为可用"
-    );
+fn 身份文件不禁用模式() {
+    let dir = tmp_dir("identity-ok");
     std::fs::create_dir_all(dir.join(".coder")).unwrap();
     std::fs::write(dir.join(".coder/system.md"), "我是自定义身份").unwrap();
-    let reason = disabled_reason(dir.to_str().unwrap()).expect("有身份文件必须禁用");
-    assert!(
-        reason.contains(".coder/system.md"),
-        "原因必须点名文件: {reason}"
-    );
-    // `.pi/system.md` 同样触发
-    let dir2 = tmp_dir("identity-off-pi");
+    let cwd = dir.to_str().unwrap();
+    let shown = selectable_names(cwd);
+    for must in [preset::DEFAULT, preset::MINIMAL, preset::ORCHESTRATOR] {
+        assert!(
+            shown.iter().any(|n| n == must),
+            "身份文件存在时 {must} 仍必须可选: {shown:?}"
+        );
+    }
+    assert!(get(cwd, preset::MINIMAL).is_some());
+    // `.pi/system.md` 同理
+    let dir2 = tmp_dir("identity-ok-pi");
     std::fs::create_dir_all(dir2.join(".pi")).unwrap();
     std::fs::write(dir2.join(".pi/system.md"), "pi 身份").unwrap();
-    assert!(disabled_reason(dir2.to_str().unwrap()).is_some());
+    assert!(!selectable_names(dir2.to_str().unwrap()).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
-}
-
-/// **反向对照**：只删掉身份文件，禁用必须消失（证明判据真的读的是那个文件，
-/// 而不是恒真/恒假）。
-#[test]
-fn 删掉身份文件后恢复可用() {
-    let dir = tmp_dir("identity-recover");
-    std::fs::create_dir_all(dir.join(".coder")).unwrap();
-    std::fs::write(dir.join(".coder/system.md"), "身份").unwrap();
-    assert!(disabled_reason(dir.to_str().unwrap()).is_some());
-    std::fs::remove_file(dir.join(".coder/system.md")).unwrap();
-    assert!(
-        disabled_reason(dir.to_str().unwrap()).is_none(),
-        "删掉身份文件后必须恢复可用"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 全局身份文件（`<数据目录>/system.md`）**不**禁用模式：禁用只由本工作区自己写的身份文件触发。
-#[test]
-fn 全局身份不禁用模式() {
-    let dir = tmp_dir("global-identity");
-    let data = tmp_dir("global-identity-data");
-    std::fs::create_dir_all(&data).unwrap();
-    std::fs::write(data.join("system.md"), "全局身份").unwrap();
-    let _guard = crate::paths::ENV_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let prev = std::env::var("CODER_DATA_DIR").ok();
-    std::env::set_var("CODER_DATA_DIR", &data);
-    let reason = disabled_reason(dir.to_str().unwrap());
-    match prev {
-        Some(v) => std::env::set_var("CODER_DATA_DIR", v),
-        None => std::env::remove_var("CODER_DATA_DIR"),
-    }
-    assert!(
-        reason.is_none(),
-        "全局身份不该禁用本工作区的模式: {reason:?}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&data);
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +411,6 @@ fn 锁定为默认时拒具体模式() {
     let locked = Some(None);
     assert!(resolve_with_lock(None, locked.clone()).is_ok());
     assert!(resolve_with_lock(Some("default"), locked.clone()).is_ok());
-    let e = resolve_with_lock(Some("plan"), locked).unwrap_err();
-    assert!(e.contains("plan"), "{e}");
+    let e = resolve_with_lock(Some("minimal"), locked).unwrap_err();
+    assert!(e.contains("minimal"), "{e}");
 }

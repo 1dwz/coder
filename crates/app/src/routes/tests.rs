@@ -396,9 +396,11 @@ fn 盘根判定与相对路径() {
 
 /// 回归护栏：非法 `mode` 必须 **400 拒绝**，而不是静默按默认模式受理。
 ///
-/// 为什么这条值得单列：`RunMode::parse`（读库用）刻意宽松——未知值按默认，免得老库
+/// 为什么这条值得单列：`RunMode::parse_stored`（读库用）刻意宽松——未知值按默认，免得老库
 /// 残留让任务半残。若请求路径复用同一宽松口径，客户端写错 `"readonly"` / `"Plan"`
 /// 时会拿到一个**能改文件**的任务，而它以为要的是只读。降级方向必须是拒绝而不是放行。
+///
+/// 内部模式 `plan` 也归这条：它的能力由「工作区目录不存在」触发，不由客户端选。
 #[tokio::test]
 async fn 非法运行模式被拒而不是降级() {
     use axum::body::to_bytes;
@@ -406,7 +408,7 @@ async fn 非法运行模式被拒而不是降级() {
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
 
-    for bad in ["PLAN", "Plan", "readonly", "read-only", "任意值"] {
+    for bad in ["PLAN", "Plan", "readonly", "read-only", "任意值", "plan"] {
         let resp = chat(
             State(state.clone()),
             Json(ChatReq {
@@ -440,18 +442,18 @@ async fn 非法运行模式被拒而不是降级() {
         State(state.clone()),
         Json(ChatReq {
             session_id: sid.clone(),
-            content: "只读查一下".into(),
+            content: "极简改个错别字".into(),
             images: Vec::new(),
-            mode: Some("plan".into()),
+            mode: Some("minimal".into()),
         }),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["mode"], "plan", "模式必须随 run 落库并回显: {v}");
+    assert_eq!(v["mode"], "minimal", "模式必须随 run 落库并回显: {v}");
     let stored = db.get_run(v["id"].as_str().unwrap()).unwrap().unwrap();
-    assert_eq!(stored.mode.as_deref(), Some("plan"));
+    assert_eq!(stored.mode.as_deref(), Some("minimal"));
 
     // 省略 mode = 默认全能力，存 NULL（不写没有信息量的 "default"）。
     // 用**另一个会话**：上一请求的 run 还在活跃位，同会话再提交会撞 409。
@@ -501,7 +503,7 @@ async fn 会话模式首个任务定格后续轮次沿用() {
     };
 
     // ① 首个任务带模式 → 受理，且模式落库并被会话锁定。
-    let resp = post(Some("plan")).await;
+    let resp = post(Some("minimal")).await;
     assert_eq!(
         resp.status(),
         StatusCode::ACCEPTED,
@@ -512,26 +514,26 @@ async fn 会话模式首个任务定格后续轮次沿用() {
     let run_id = v["id"].as_str().unwrap().to_string();
     let (locked, value) = db.session_mode_lock(&sid).unwrap().unwrap();
     assert!(locked, "首个任务后会话必须已锁定");
-    assert_eq!(value.as_deref(), Some("plan"));
+    assert_eq!(value.as_deref(), Some("minimal"));
 
     // 让 run 终态化（否则同会话再提交会撞 `idx_runs_one_active` 的 409），
     // 但**不动会话锁定值**——锁定与会话绑定，不随任务结束而释放。
     db.finish_run_or_log(&run_id, "done", None);
 
     // ② 同一会话再提交**不同**模式 → 409（模式已锁定）。
-    let resp = post(Some("minimal")).await;
+    let resp = post(Some("orchestrator")).await;
     assert_eq!(
         resp.status(),
         StatusCode::CONFLICT,
         "已锁定会话收到不同模式必须 409，而不是静默忽略"
     );
 
-    // ③ 省略模式 → 沿用锁定值（plan），不是默认全能力。
+    // ③ 省略模式 → 沿用锁定值（minimal），不是默认全能力。
     let resp = post(None).await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED, "省略模式应沿用锁定值");
     let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-    assert_eq!(v["mode"], "plan", "已锁定时必须用锁定值: {v}");
+    assert_eq!(v["mode"], "minimal", "已锁定时必须用锁定值: {v}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -564,7 +566,7 @@ async fn 会话锁定为默认后拒具体模式() {
     assert_eq!(value, None, "不带模式 = 锁定为默认全能力");
     db.finish_run_or_log(&run_id, "done", None);
 
-    let resp = post(Some("plan")).await;
+    let resp = post(Some("minimal")).await;
     assert_eq!(
         resp.status(),
         StatusCode::CONFLICT,
@@ -573,39 +575,59 @@ async fn 会话锁定为默认后拒具体模式() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 工作区存在身份文件时，**任何**模式请求（含省略）都被 400 拒（模式系统禁用）。
+/// 模式系统对**任何**工作区都可用（存在 `.coder/system.md` 也不禁用：身份段与模式指令落在
+/// 不同段位，见 `crate::modes` 模块文档）。这里保留一条回归：身份文件不得让请求路径变质。
 #[tokio::test]
-async fn 有身份文件时会话拒绝任何模式请求() {
-    use axum::body::to_bytes;
-    let (state, dir) = crate::test_support::state("chat-mode-disabled");
+async fn 有身份文件时模式照常可用() {
+    let (state, dir) = crate::test_support::state("chat-mode-identity");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
     std::fs::create_dir_all(dir.join(".coder")).unwrap();
     std::fs::write(dir.join(".coder/system.md"), "自定义身份").unwrap();
 
-    for mode in [Some("plan"), Some("orchestrator"), None] {
-        let resp = chat(
-            State(state.clone()),
-            Json(ChatReq {
-                session_id: sid.clone(),
-                content: "x".into(),
-                images: Vec::new(),
-                mode: mode.map(str::to_string),
-            }),
-        )
-        .await;
-        assert_eq!(
-            resp.status(),
-            StatusCode::BAD_REQUEST,
-            "有身份文件时 mode={mode:?} 应 400"
-        );
-        let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
-        assert!(
-            v["error"].as_str().unwrap().contains(".coder/system.md"),
-            "拒绝原因必须点名身份文件: {v}"
-        );
-    }
+    // 显式模式：受理并落库
+    let resp = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: sid.clone(),
+            content: "x".into(),
+            images: Vec::new(),
+            mode: Some("minimal".into()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::ACCEPTED,
+        "身份文件不得禁用模式（它只替换 system 段的身份）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 内部模式 `plan` 不接受客户端提交：400 且原因里列出真正可用的模式名。
+#[tokio::test]
+async fn 内部只读模式不接受客户端提交() {
+    use axum::body::to_bytes;
+    let (state, dir) = crate::test_support::state("chat-mode-internal");
+    let db = state.db.clone();
+    let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
+    let resp = chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: sid.clone(),
+            content: "x".into(),
+            images: Vec::new(),
+            mode: Some("plan".into()),
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "plan 是内部模式");
+    let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+    let err = v["error"].as_str().unwrap();
+    assert!(err.contains("minimal"), "要列出可用模式: {err}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

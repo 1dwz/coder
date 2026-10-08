@@ -23,7 +23,7 @@ import {
   isCompactNoteForSession, compactNoteText,
 } from './compactContext.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
-import { modeSelectorState, modePayload, modeLabel } from './runModes.js'
+import { modeSelectorState, selectValueFor, modePayload, modeLabel, modeSuffix } from './runModes.js'
 import {
   buildPayload, briefDescription, checkedFromPolicy, groupCatalog, hasChanges, normalizeNames,
   removalWarnings, sourceNote, errorMessage, toolPanelState, wsMissingNote,
@@ -144,22 +144,16 @@ export default function App() {
   // 只靠「切换时清空」挡不住（清空发生在请求之前）。渲染处据此强制只在本会话显示，
   // 与撤销条（`isUndoForSession`）同一手法：归属判据由渲染处自己验，而不是
   // 依赖「每个切换路径都记得清」——那种约定每多一条路径就会漏一次（新建会话漏过、切会话也漏过）。
-  // 只读（plan）模式：本回合不下发、也不可执行写类工具（write/edit/run_command…）。
-  // `planMode` 是**提交前**的开关（下一次发送/排队带上 mode:'plan'）；
-  // `activePlan` 是**提交后**的回显（这一条在跑的确实是只读任务）——两者分开是因为
-  // 发送期间用户可能立刻把开关拨回默认，标记却必须跟到该回合结束。
-  const [planMode, setPlanMode] = useState(false)
+  // 只读回合标记：`run.mode === 'plan'` 的回合（工作区目录不存在时后端会强制套用该模式）。
+  // 它是**提交后的回显**，唯一来源是后端返回的 `run.mode`——那里已经不提供「只读」这个可选项。
   const [activePlan, setActivePlan] = useState(false)
   // 模式系统（多模式）：模式清单 + 当前选中的模式名（'' = 默认全能力）。
   //
-  // 与 `planMode` 的关系：`planMode` 是只读开关的快捷入口，模式选择器是它的超集。
-  // 两者共用同一个提交参数（模式名）；`planMode` 被保留是因为只读是最常用的一种模式
-  // （一键切换比下拉快），且既有测试与标记逻辑都依赖它。
   // `modeSel` 只在**会话未锁定**时可改；锁定后恒等于会话记录的模式（作者：后端）。
+  // 可选清单由 `GET /api/modes` 下发（不在此硬编码）；`.coder/system.md` 不影响它——
+  // 身份文件只替换 system 段的身份，与模式的专属指令互不冲突。
   const [modes, setModes] = useState([])
   const [modeSel, setModeSel] = useState('')
-  // 模式系统被禁用的原因（非 null = 本工作区有 `.coder/system.md`）。由 `GET /api/modes` 下发。
-  const [modesDisabled, setModesDisabled] = useState(null)
   // 上一条已结束任务的文件改动（快照）：{ runId, files[], mirrored, unmirrored }。
   // 只在终态后拉一次，且**失败时静默清空**——撤销入口没取到数据就不出现，
   // 绝不能出现一个不知道会做什么的按钮。
@@ -323,21 +317,19 @@ export default function App() {
   // 模式选择器状态（纯函数，见 runModes.js）。
   // `hasMessages` 传的是当前会话是否已有消息：后端在**首个任务**时写会话模式锁，
   // 因此「有消息」就是「已锁定」的可靠前端判据（无需额外开端口）。
-  // `modeLockedOf(session)` 从会话 DTO 读：DTO 带 `mode` 与 `mode_selectable`。
   const modeState = modeSelectorState(
     modes,
-    { mode: (wsRow?.mode ?? null), mode_selectable: wsRow?.mode_selectable },
+    { mode: (wsRow?.mode ?? null) },
     !!(current && messages.length > 0),
   )
-  // 冲突时以后端禁用原因为准（它比前端的两条推断更准确）。
-  const modeReason = modesDisabled || modeState.reason
+  const modeReason = modeState.reason
   // 本轮**真正要提交**的模式（'' = 默认）。已锁定时以锁定值为准（选择器不可改）；
-  // 未锁定时以用户选择为准。`planMode` 快捷开关与之同步：切到只读时把选择器也置为 'plan'。
-  const effectiveMode = modeState.selectable
-    ? (modeSel || '')
-    : (modeState.value || '')
+  // 未锁定时以用户选择为准。
+  const effectiveMode = modeState.selectable ? (modeSel || '') : (modeState.value || '')
   const modePayloadValue = modePayload(effectiveMode)
-  const modeCur = effectiveMode || 'default'
+  // 选择器的显示值：锁定值可能已不在清单里（内部模式 `plan`、被删掉的自定义模式），
+  // 直接当 value 会得到一个「与任何 option 都不匹配」的控件（界面静默显示第一项）。
+  const modeCur = selectValueFor(modes, effectiveMode)
   // 工具开关的目标工作区恒为当前会话那个（没有选择器，见 loadToolPolicy 上方注释）。
   const toolState = toolPanelState(!!current?.cwd, wsMissing)
   // MCP 区块的展示模型与「有未保存改动」判定（都是纯函数，见 toolPolicy.js）。
@@ -1659,14 +1651,13 @@ export default function App() {
     }).catch(() => {
       if (sessionEpochRef.current === epoch) setToolsPolicySource(null)
     })
-    // 模式清单：按 cwd 取值（工作区可自定义模式、也可用 `.coder/system.md` 禁用模式系统）。
+    // 模式清单：按 cwd 取值（工作区可新增自定义模式）。
     // 与工具清单同一个代际判据：过期响应必须丢弃，否则上一个工作区的模式会盖掉当前会话的。
     getModes(session.cwd).then((r) => {
       if (sessionEpochRef.current !== epoch) return
       setModes(Array.isArray(r?.modes) ? r.modes : [])
-      setModesDisabled(r?.disabled_reason || null)
     }).catch(() => {
-      if (sessionEpochRef.current === epoch) { setModes([]); setModesDisabled(null) }
+      if (sessionEpochRef.current === epoch) setModes([])
     })
   }
 
@@ -2280,8 +2271,7 @@ export default function App() {
     finalTextRef.current = null   // 新回合：清掉上一轮遗留的权威全文，避免误用
     turnKeySeqRef.current = 0     // 新回合：key 序号归零（本回合内唯一即可）
     setRunPhase('thinking')
-    // 标记先按开关点亮，run 到手后用 `run.mode` 校正（权威来源始终是后端）。
-    setActivePlan(planMode)
+    // 标记等 `run.mode` 到手后再点亮（权威来源始终是后端，见下方 `setActivePlan(run.mode === 'plan')`）。
     setUndoInfo(null)
     setUndoNote('')
     setUndoOpen(false)
@@ -2334,7 +2324,7 @@ export default function App() {
     if (sessionEpochRef.current !== myEpoch) { refreshSessions(); return }
     activeRunRef.current = run.id
     // run.mode 是**后端**认定的模式（400 已在 `startChat` 的 catch 里走统一错误路径）。
-    // 用它而不是 `planMode` 来点亮标记：开关只代表「我提交了什么」，标记要代表「正在跑什么」。
+    // 只读回退（`plan`）不在选择器里，只能从 run 上读——这就是它唯一的发现处。
     setActivePlan(run.mode === 'plan')
     const sid = current.id
     // 停止按钮可能在 POST /api/chat 返回前被点击；run id 到手后补发取消，避免竞态漏取消。
@@ -3177,7 +3167,7 @@ export default function App() {
             {/* 只读回合的常驻标记：与 WorkChip 不同，它在整段回合里都在（文字流出后仍需
                 让人确认「这一条不会改我的文件」）。来源是 run.mode，不是输入框开关。 */}
             {planActive && (
-              <div className="plan-flag">🔒 只读模式 — 本任务只查证、给方案，不写文件也不执行命令</div>
+              <div className="plan-flag">🔒 只读回退 — 本任务只查证、给方案，不写文件也不执行命令</div>
             )}
             {/* 工作区目录已不存在：这条比只读标记更基础——它解释**为什么**只读，
                 并且是会话级事实（不随回合开始/结束变化），所以放在只读标记之外单独常驻。
@@ -3479,9 +3469,9 @@ export default function App() {
                       它与撤销说明同类，渲染在消息区下方那一行（见 `compact-note`）。 */}
                   {/* 模式选择器（模式系统）——影响**下一条**提交/排队的任务。
 
-                      语义（与后端一致）：
-                      - **会话开始前**可选，**开始后锁定**（`modeState.selectable`）；
-                      - 工作区存在 `.coder/system.md` 时**禁用并说明原因**（`modesDisabled`）。
+                      语义（与后端一致）：**会话开始前**可选，**开始后锁定**（`modeState.selectable`）。
+                      模式在任何工作区都可用：`.coder/system.md` 只替换 system 段的身份，
+                      模式的专属指令住在 context 段，两者互不冲突。
 
                       为什么用原生 <select> 而不是自画下拉：选项由后端下发（`GET /api/modes`），
                       个数与文案会随工作区自定义模式变；原生控件在窄屏与键盘可达性上都不用另写。 */}
@@ -3497,48 +3487,16 @@ export default function App() {
                         onChange={(e) => {
                           const v = e.target.value === 'default' ? '' : e.target.value
                           setModeSel(v)
-                          // 同步只读快捷开关：选到 plan 就点亮，选别的就熄灭。
-                          setPlanMode(v === 'plan')
                         }}
                       >
                         {modeState.options.map((m) => (
                           <option key={m.name} value={m.name}>
-                            {modeLabel(m.name)}{m.read_only ? '（只读）' : ''}
+                            {modeLabel(m.name)}{modeSuffix(m)}
                           </option>
                         ))}
                       </select>
                     </label>
                   )}
-                  {/* 只读（plan）模式快捷开关 —— 影响**下一条**提交/排队的任务。
-                      与后端 `RunMode::Plan` 一一对应：写类工具既不下发给模型，
-                      执行处还有一道兜底，所以「勾了就绝不会改文件」这句话是成立的。
-                      运行中的任务另有 `activePlan` 标记（本开关随时可能被拨走，不能拿来当回显）。
-
-                      工作区目录不存在时**常亮并禁用**：后端此时会无条件把任务判成只读
-                      （见 `RunMode::effective`），开关若还能显示「关」就是在骗人。
-                      会话已锁定时同样禁用：只读是最常切的一种模式，但不能绕过会话级锁定。 */}
-                  <button
-                    type="button"
-                    className={`mode-chip ${planMode || wsMissing ? 'on' : ''}`}
-                    aria-pressed={planMode || wsMissing}
-                    disabled={wsMissing || !modeState.selectable}
-                    title={wsMissing
-                      ? '工作区目录不存在：本会话已被强制为只读，无法在此关闭'
-                      : !modeState.selectable
-                        ? modeReason
-                        : planMode
-                          ? '只读模式：只查不改（不写文件、不执行命令）。点击切回正常模式'
-                          : '切为只读模式：让 AI 先读代码给方案，不改动本机任何文件'}
-                    onClick={() => {
-                      const next = !planMode
-                      setPlanMode(next)
-                      // 与模式选择器同步：只读开关就是选到/离开 'plan'。
-                      setModeSel(next ? 'plan' : '')
-                    }}
-                  >
-                    <span className="mc-ico">🔒</span>
-                    <span>只读</span>
-                  </button>
                   {/* 模型切换：独立下拉，直接切换并持久化，不打开设置页 */}
                   <div className="picker" ref={pickerRef}>
                     <button

@@ -8,13 +8,15 @@
 //! 模式的**定义**在 [`crate::modes`]（内置表 + 工作区 `.coder/modes/*.md`）；
 //! 本章只负责**解析、持久化字面值与能力判定**。
 //!
-//! # 三层解析口径（各不相同，不可混用）
+//! # 解析口径（各不相同，不可混用）
 //!
-//! | 入口 | 用途 | 未知名 | 被禁用（工作区有身份文件） |
+//! | 入口 | 用途 | 未知名 | 内部模式（`plan`） |
 //! |---|---|---|---|
-//! | [`RunMode::parse`] | **读库**（历史行） | 按默认（老库残留不该让任务半残） | 按默认 |
-//! | [`RunMode::parse_requested`] | **请求**（客户端提交） | 报错 | 报错 |
-//! | [`RunMode::parse_locked`] | **会话锁定后**的后续轮次 | 按默认 | 按默认 |
+//! | [`RunMode::parse_stored`] | **读库**（历史行） | 按默认（老库残留不该让任务半残） | 正常解析（排队/重试/恢复保持原语义） |
+//! | [`RunMode::parse_requested`] | **请求**（客户端提交） | 报错 | 报错（不对外提供） |
+//!
+//! 三条口径各自解决一类问题：读库宽松是为了历史数据，请求严格是为了不静默降级，
+//! 内部模式只堵请求是因为「工作区目录不存在 ⇒ 只读」得靠它活着（见 [`RunMode::effective`]）。
 //!
 //! 请求路径必须走 [`parse_requested`]：静默降级会交付一个**能力与所选不同**的任务
 //! （以为是编排者 → 实际全能力直接改文件）。
@@ -27,8 +29,10 @@
 //!
 //! # 边界（不得过度声称）
 //!
-//! 外部 MCP / 插件工具**不在 plan 模式的约束内**（宿主无从判断远端工具是否只读），
-//! 提示词与文档都必须这样写。但**具名模式的 roster 是绝对白名单**（含外部工具按名字剔除）。
+//! 外部 MCP / 插件工具**不在 plan 模式的约束内**（宿主无从判断远端工具是否只读）。
+//! 但具名模式的 roster 是**绝对白名单**（含外部工具按名字剔除）；而「根本不该有外部工具」
+//! 的模式（极简）另有一条更早的闸：`Mode::external = false` 让外部工具**连装配阶段**
+//! 都不参与（见 [`RunMode::external_at`]）。
 
 use std::sync::Arc;
 
@@ -95,30 +99,34 @@ impl RunMode {
         Self::parse_stored("", raw)
     }
 
-    /// 校验**客户端请求**里的模式值（严格）：命中返回该模式，未命中 / 被禁用返回人读原因。
+    /// 校验**客户端请求**里的模式值（严格）：命中返回该模式，未命中 / 是内部模式返回人读原因。
     ///
-    /// 省略（`None` / 空）等于默认模式；但工作区**禁用模式系统**时（存在 `.coder/system.md`），
-    /// 连省略也一并拒绝——避免出现「界面显示默认、实际身份段已覆盖」的静默错配。
+    /// 省略（`None` / 空）等于默认模式。
+    ///
+    /// **内部模式（`plan`）不接受显式请求**：它的能力（写类工具全禁）由「工作区目录不存在 ⇒
+    /// 强制只读」这一宿主判定使用，不提供给人选。提交它会得到 400 并列出真正可用的模式——
+    /// 若静默把它当普通模式受理，界面上就会出现一个不由界面提供的模式值。
     pub fn parse_requested(cwd: &str, raw: Option<&str>) -> Result<Self, String> {
         let trimmed = raw.map(str::trim).unwrap_or("");
-        if let Some(reason) = modes::disabled_reason(cwd) {
-            return Err(if trimmed.is_empty() {
-                reason
-            } else {
-                format!("{reason}（收到模式 {trimmed:?}）")
-            });
-        }
         if trimmed.is_empty() || trimmed == crate::preset::DEFAULT {
             return Ok(Self::Default);
         }
         match modes::get(cwd, trimmed) {
             // `plan` 有专属变体（`RunMode::Plan`）：它的判定与提示词文案是独立一条，
-            // 不随模式表变化。其余具名模式走 `Mode(name)`。
-            Some(m) if m.name == PLAN => Ok(Self::Plan),
+            // 不随模式表变化。但它已转为**内部模式**，不对客户端开放。
+            Some(m) if m.name == PLAN => Err(format!(
+                "模式 {trimmed:?} 是宿主内部使用的只读回退（工作区目录不存在时自动套用），\
+                 不对客户端提供：mode 只支持省略或 {} 中的名字",
+                modes::selectable_names(cwd).join(" / ")
+            )),
+            Some(m) if m.internal => Err(format!(
+                "模式 {trimmed:?} 不对外提供（宿主内部使用）：mode 只支持省略或 {}",
+                modes::selectable_names(cwd).join(" / ")
+            )),
             Some(m) => Ok(Self::Mode(Arc::from(m.name.as_str()))),
             None => Err(format!(
                 "未知模式 {trimmed:?}（mode 取值不合法）：可用模式为 {}",
-                modes::names(cwd).join(" / ")
+                modes::selectable_names(cwd).join(" / ")
             )),
         }
     }
@@ -166,6 +174,19 @@ impl RunMode {
                 Self::Default => crate::tools::restriction::ToolRestriction::open(),
                 _ => crate::tools::restriction::ToolRestriction::allow_only(Vec::<String>::new()),
             },
+        }
+    }
+
+    /// 本模式是否加载**外部扩展**（MCP 工具、插件工具与指令、技能清单与 `use_skill`）。
+    ///
+    /// 判据与 [`RunMode::restriction_at`] 同源（都从模式定义读），因此「不下发外部工具」
+    /// 与「不试着连外部服务」「不往上下文里写外部指令段」三件事永远同值。
+    ///
+    /// 解析不到定义 → `false`（宁可少给能力，也不静默接入外部工具）。
+    pub fn external_at(&self, cwd: &str) -> bool {
+        match self.definition(cwd) {
+            Some(m) => m.external,
+            None => false,
         }
     }
 
@@ -344,23 +365,21 @@ mod tests {
             RunMode::parse_requested(NO_WS, Some("default")).unwrap(),
             RunMode::Default
         );
-        assert_eq!(
-            RunMode::parse_requested(NO_WS, Some("plan")).unwrap(),
-            RunMode::Plan
-        );
+        // 内部模式 plan：不对外提供 → 报错（并给出真正可用的模式清单）
+        assert!(RunMode::parse_requested(NO_WS, Some("plan")).is_err());
+        // ptc 是已声明但未实现：报错必须说「未实现」而不是让人去查拼写。
+        // ptc 不是模式名，因此这里就是普通的未知模式报错（与模式系统一致）。
+        let e = RunMode::parse_requested(NO_WS, Some("ptc")).unwrap_err();
+        assert!(e.contains("ptc"), "{e}");
         // 静默降级 = 交付一个能改文件的任务，而客户端以为要的是只读
         for bad in ["PLAN", "Plan", "readonly", "read-only", "随便"] {
             let e = RunMode::parse_requested(NO_WS, Some(bad)).unwrap_err();
             assert!(e.contains(bad), "报错必须回显收到的值: {e}");
         }
-        // ptc 是已声明但未实现：报错必须说「未实现」而不是让人去查拼写。
-        // ptc 不是模式名，因此这里就是普通的未知模式报错（与模式系统一致）。
-        let e = RunMode::parse_requested(NO_WS, Some("ptc")).unwrap_err();
-        assert!(e.contains("ptc"), "{e}");
         // 首尾空白是传输噪音，不是非法值
         assert_eq!(
-            RunMode::parse_requested(NO_WS, Some("  plan  ")).unwrap(),
-            RunMode::Plan
+            RunMode::parse_requested(NO_WS, Some("  minimal  ")).unwrap(),
+            RunMode::Mode(Arc::from("minimal"))
         );
     }
 
@@ -375,13 +394,16 @@ mod tests {
             m,
             "落库再读回必须一致"
         );
-        assert!(m.readonly(), "极简是只读模式");
         assert!(m.notice().unwrap().contains("极简"));
 
-        // roster 外（含读类之外的写/执行/子代理/后台）全部拒绝
+        // roster 内：文件读写与列目录（极简能改工作区里的文件）
+        for ok in ["read_file", "write_file", "edit_file", "list_dir"] {
+            assert!(!m.blocked(ok), "极简必须放行 {ok}");
+        }
+        // roster 外（含读类的检索工具与其它一切）全部拒绝
         for banned in [
-            "write_file",
-            "edit_file",
+            "search_code",
+            "ask_user_question",
             "run_command",
             "run_background",
             "wait_task",
@@ -390,13 +412,20 @@ mod tests {
             "spawn_subagent",
             "use_skill",
             "mcp_reconnect",
+            // 外部工具：roster 是绝对白名单，按名字剔除
+            "mcp__github__create_issue",
+            "ex__plugin__do_it",
         ] {
             assert!(m.blocked(banned), "极简模式必须拒绝 {banned}");
         }
-        // 拒绝文案带模式名与工具名
-        let reason = m.deny_reason("write_file");
         assert!(
-            reason.contains("minimal") && reason.contains("write_file"),
+            !m.readonly(),
+            "极简不是只读：roster 里的 write_file / edit_file 必须真能用"
+        );
+        // 拒绝文案带模式名与工具名
+        let reason = m.deny_reason("run_command");
+        assert!(
+            reason.contains("minimal") && reason.contains("run_command"),
             "{reason}"
         );
     }
@@ -605,17 +634,68 @@ tools: [read_file]
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 身份文件存在 ⇒ 请求路径（含省略模式）一律拒绝。
+    /// 身份文件**不禁用模式**（见模块文档）：`.coder/system.md` 只替换 system 段的身份，
+    /// 模式的专属指令住在 context 段，两者可同时生效。此处保留一条回归：
+    /// 工作区有身份文件时，请求路径与读库路径都必须照常工作。
     #[test]
-    fn 身份文件存在则模式请求被拒() {
-        let dir = tmp_dir("identity-reject");
+    fn 身份文件不禁用模式() {
+        let dir = tmp_dir("identity-ok");
         std::fs::create_dir_all(dir.join(".coder")).unwrap();
         std::fs::write(dir.join(".coder/system.md"), "身份").unwrap();
         let cwd = dir.to_str().unwrap();
-        assert!(RunMode::parse_requested(cwd, None).is_err());
-        assert!(RunMode::parse_requested(cwd, Some("plan")).is_err());
-        // 读库路径仍宽容（老库残留不该半残）
+        assert_eq!(
+            RunMode::parse_requested(cwd, None).unwrap(),
+            RunMode::Default
+        );
+        assert_eq!(
+            RunMode::parse_requested(cwd, Some("minimal")).unwrap(),
+            RunMode::Mode(Arc::from("minimal"))
+        );
         assert_eq!(RunMode::parse_stored(cwd, Some("plan")), RunMode::Plan);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 内部模式（`plan`）不对外提供：请求路径必须 400 并列出真正可用的模式，
+    /// 而读库路径照旧解析得到（否则排队 / 重试 / 恢复的只读任务会静默变成全能力）。
+    #[test]
+    fn 内部模式不接受显式请求() {
+        let e = RunMode::parse_requested(NO_WS, Some("plan")).unwrap_err();
+        assert!(e.contains("plan"), "报错要回显收到的值: {e}");
+        assert!(
+            e.contains("minimal") && !e.contains("plan / "),
+            "报错只能列出对外提供的模式: {e}"
+        );
+        // 读库不堵：历史/排队/恢复的 plan 任务保持原语义
+        assert_eq!(RunMode::parse_stored(NO_WS, Some("plan")), RunMode::Plan);
+        assert_eq!(RunMode::Plan.as_db(), Some("plan"));
+        // 对外清单里也不得有它
+        assert!(!modes::selectable_names(NO_WS).iter().any(|n| n == PLAN));
+    }
+
+    /// 极简不加载外部扩展；默认模式与编排者照常加载；解析不到定义则不加载。
+    #[test]
+    fn 外部扩展开关按模式判定() {
+        assert!(
+            RunMode::parse_requested(NO_WS, None)
+                .unwrap()
+                .external_at(NO_WS),
+            "默认模式必须加载外部扩展"
+        );
+        assert!(
+            !RunMode::parse_requested(NO_WS, Some("minimal"))
+                .unwrap()
+                .external_at(NO_WS),
+            "极简必须不加载 MCP / 插件 / 技能"
+        );
+        assert!(
+            RunMode::parse_requested(NO_WS, Some("orchestrator"))
+                .unwrap()
+                .external_at(NO_WS),
+            "编排者靠外部派发干活，必须加载"
+        );
+        assert!(
+            !RunMode::Mode(Arc::from("ghost")).external_at(NO_WS),
+            "未知模式不接入外部工具"
+        );
     }
 }

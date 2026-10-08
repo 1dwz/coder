@@ -1770,6 +1770,96 @@ async fn 只读模式不下发也不可执行写类工具() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 端到端护栏：极简模式**不加载外部扩展**（MCP / 插件 / 技能），且**文件读写真的能用**。
+///
+/// 为什么必须是端到端：`build_tool_defs` 与 `build_system_prompt` 是两条独立实现（一个装配
+/// 工具、一个拼上下文），单元测试只能各测一半。「极简不加载 MCP」不是一个过滤条件，而是
+/// **四处同一判据**：工具不下发、技能清单不注入、插件指令段不注入、上下文里不得出现
+/// 任何外部工具名。少了任一处，模型会去试一个不存在的工具。
+///
+/// 反向对照：同一用例里的默认模式必须**有**这些（下方第二个 case），否则「少了就是对的」
+/// 可能只是因为本测试环境根本没有技能/MCP，而不是闸门生效。
+#[tokio::test]
+async fn 极简模式不加载外部扩展且文件读写可用() {
+    let (state, dir) = test_state("minimal-external");
+    // 装一个技能 + 放开全部内置工具：技能非空时才可能追加 `use_skill`，
+    // 而「极简不得出现 use_skill」才有意义。
+    let skills = dir.join("skills");
+    std::fs::create_dir_all(skills.join("demo")).unwrap();
+    std::fs::write(
+        skills.join("demo/SKILL.md"),
+        "---\nname: demo\ndescription: 示例技能\n---\n流程。\n",
+    )
+    .unwrap();
+    state
+        .db
+        .set_setting("skills_dir", skills.to_string_lossy().as_ref())
+        .unwrap();
+    enable_all_tools(&dir);
+
+    // 模型第一轮就想写文件（极简允许），随后收尾
+    for (mode, expect_external) in [(Some("minimal"), false), (None, true)] {
+        let stub = stub_llm(vec![
+            sse_tool_call(
+                "write_file",
+                serde_json::json!({"path": "note.txt", "content": "极简写的"}),
+            ),
+            sse_finish_task(None, "写完了"),
+        ])
+        .await;
+        point_at_stub(&state, &stub);
+        let (sid, run_id) = session_with_run_mode(&state, &dir, "写个说明", mode);
+
+        spawn_run(state.clone(), run_id.clone(), true)
+            .await
+            .unwrap();
+
+        let names = tool_names_of(&stub.requests()[0].clone());
+        let ctx = stub.contents_of(0, "user");
+        let has = |n: &str| names.iter().any(|x| x == n);
+
+        // ① 文件读写：两种模式下都必须可用（极简**不是**只读模式）
+        for must in ["read_file", "write_file", "edit_file", "list_dir"] {
+            assert!(has(must), "mode={mode:?} 必须下发 {must}: {names:?}");
+        }
+        // ② 极简之外的运行/检索/派发工具一概不下发（roster 是绝对白名单）
+        for banned in ["run_command", "search_code", "spawn_subagent"] {
+            if mode.is_some() {
+                assert!(!has(banned), "极简不得下发 {banned}: {names:?}");
+            }
+        }
+        // ③ 技能：极简不接入（清单为空 → 不追加 use_skill；上下文也不得出现技能段），
+        //    默认模式则有（这就是反向对照）
+        assert_eq!(
+            has("use_skill"),
+            expect_external,
+            "mode={mode:?} 的 use_skill 是否下发与 external 开关不一致: {names:?}"
+        );
+        assert_eq!(
+            ctx.contains("## 可用技能"),
+            expect_external,
+            "mode={mode:?} 的「可用技能」段与 external 开关不一致: {ctx}"
+        );
+        // ④ 上下文不得出现任何外部工具段落名
+        for seg in ["## MCP 连接状态", "## 工具插件"] {
+            if mode.is_some() {
+                assert!(!ctx.contains(seg), "极简不得注入 {seg}: {ctx}");
+            }
+        }
+        // ⑤ 写文件的调用真的执行了（拒绝工具 ≠ 拒绝写文件）
+        assert!(
+            dir.join("note.txt").is_file(),
+            "mode={mode:?} 下 write_file 必须真的生效"
+        );
+        assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+        let _ = state.db.list_messages(&sid).unwrap();
+        std::fs::remove_file(dir.join("note.txt")).ok();
+
+        stub.server.abort();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 端到端：**任务跑到一半把工具开关关掉，从下一轮起立即生效**（下发与执行两侧同时收紧）。
 ///
 /// 这是用户报的「工具开关生效有问题？变更后要立即生效！！！」的直接回归——旧实现把
@@ -3316,66 +3406,72 @@ async fn 子代理协作段仅在工具真的会下发时注入() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 判据本身：三条件缺一不可，且**下发侧与本段注入必须给出同一答案**。
+/// 判据本身：四条件缺一不可，且**下发侧与本段注入必须给出同一答案**。
 ///
-/// 用合成 policy 交叉断言两条独立实现（`subagents_dispatchable` 与
+/// 用合成 policy 与真实模式交叉断言两条独立实现（`subagents_dispatchable` 与
 /// `append_conditional_defs` + `apply_pipeline`）——只测其中一条时，
 /// 「提示词说能派、工具清单里没有」这类自相矛盾能一直藏着。
 #[test]
 fn 子代理协作段不越过has_runner判据() {
+    use crate::run_mode::RunMode;
     use crate::tool_policy::ToolPolicy;
+
+    let cwd = "Z:/__coder_agent_不存在的工作区__";
+    let default_mode = RunMode::Default;
+    let minimal = RunMode::parse_requested(cwd, Some("minimal")).unwrap();
 
     // 收窄清单未放行（只有 read_file）→ 无论 allow_subagents 为何，都不可派发
     let restricted = ToolPolicy::restricted_to(&["read_file"]);
-    assert!(!subagents_dispatchable(false, &restricted));
+    assert!(!subagents_dispatchable(
+        false,
+        &default_mode,
+        cwd,
+        &restricted
+    ));
     assert!(
-        !subagents_dispatchable(true, &restricted),
+        !subagents_dispatchable(true, &default_mode, cwd, &restricted),
         "清单挡住的必须判为不可派发"
     );
 
     // 未收窄 → 只剩 allow_subagents 与 has_runner 两个条件
     let all = ToolPolicy::default_open();
-    assert!(!subagents_dispatchable(false, &all), "子代理限深 1");
+    assert!(
+        !subagents_dispatchable(false, &default_mode, cwd, &all),
+        "子代理限深 1"
+    );
     assert_eq!(
-        subagents_dispatchable(true, &all),
+        subagents_dispatchable(true, &default_mode, cwd, &all),
         crate::subagent::has_runner(),
         "放行后只应取决于 runner 是否注册"
     );
 
-    // 交叉断言：下发集合里的 spawn_subagent ⇔ 判据为真
-    let mut defs = Vec::new();
-    crate::tool_catalog::append_conditional_defs(
-        &mut defs,
-        &[],
-        true,
-        crate::subagent::has_runner(),
-    );
-    crate::tool_catalog::apply_pipeline(
-        &mut defs,
-        "",
-        &crate::run_mode::RunMode::Default,
-        &restricted,
-    );
+    // 模式 roster 同样能挡住它：极简的名单里没有 spawn_subagent
     assert!(
-        !defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME),
-        "清单未放行时下发集合里不得有 spawn_subagent"
+        !subagents_dispatchable(true, &minimal, cwd, &all),
+        "极简模式下不得注入「子代理协作」段（该工具不会下发）"
     );
-    assert!(!subagents_dispatchable(true, &restricted));
 
-    let mut defs = Vec::new();
-    crate::tool_catalog::append_conditional_defs(
-        &mut defs,
-        &[],
-        true,
-        crate::subagent::has_runner(),
-    );
-    crate::tool_catalog::apply_pipeline(&mut defs, "", &crate::run_mode::RunMode::Default, &all);
-    let has_tool = defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME);
-    assert_eq!(
-        has_tool,
-        subagents_dispatchable(true, &all),
-        "下发集合与上下文段判据必须同值"
-    );
+    // 交叉断言：下发集合里的 spawn_subagent ⇔ 判据为真
+    for (mode, policy) in [
+        (&default_mode, &restricted),
+        (&default_mode, &all),
+        (&minimal, &all),
+    ] {
+        let mut defs = Vec::new();
+        crate::tool_catalog::append_conditional_defs(
+            &mut defs,
+            &[],
+            true,
+            crate::subagent::has_runner(),
+        );
+        crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, policy);
+        let has_tool = defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME);
+        assert_eq!(
+            has_tool,
+            subagents_dispatchable(true, mode, cwd, policy),
+            "下发集合与上下文段判据必须同值（mode={mode:?}）"
+        );
+    }
 }
 
 /// 端到端：`ask_user_question` 必须**真的阻塞**，并把用户的回答作为工具结果交给模型。

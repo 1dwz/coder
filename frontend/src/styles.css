@@ -663,7 +663,8 @@ body {
   color: var(--text-faint); font-size: 12.5px; user-select: none;
 }
 /* 只读回合的常驻提示条：整段任务期间都在（文字流出后仍需确认「这条不会改文件」）。
-   与输入框开关无关 —— 文案出自后端 run.mode，恢复/重连后依然正确。 */
+   它不是可选项（没有对应的输入框开关）：`run.mode === 'plan'` 由宿主机动套用
+   （工作区目录不存在），恢复/重连后依然正确。 */
 /* width 与 .undo-bar / .queue-bar 同理：`margin: 0 auto` 会顶掉 flex 子项的 stretch，
    不写死宽度就会按内容定宽 → 窄屏上溢出被裁（提示条被裁就等于没提示）。 */
 .plan-flag {
