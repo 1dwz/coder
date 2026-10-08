@@ -1595,7 +1595,7 @@ pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend
 | 日志出现「自动压缩失败，降级为硬裁剪」 | 摘要调用失败（网络/额度），已自动降级，无需处理但建议检查模型可用性 |
 | 日志出现「强制压缩后重试」 | 触发溢出自恢复（2.3），上下文超窗口 |
 | 任务一直 running | 先看 `GET /api/health` 的 `uptime_secs`：进程刚起说明发生过重启。**主会话任务重启后由 `recover_runs` 自动续跑**（不会停在 running）；只有**无人值守任务**重启后会被 `recover_stale` 标为 failed，子代理遗留记录同理。查日志与 `GET /api/autopilot/:id` |
-| 改了 `.coder/modes/*.md` / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）；模式定义在**下一轮任务**重读即生效（无监测线程、也无 reload 端点）。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃）；要立即生效用 `POST /api/mcp/reload` / `POST /api/plugins/reload` |
+| 改了 `.coder/modes/*.md` / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）。模式定义要**分面看**：工具面（`tools`/`read_only`/`external`）每个工具轮重算、下一轮即生效（无监测线程、也无 reload 端点）；**提示词面（`.md` 正文）只在会话首轮注入并落库**，同一会话里改正文需**新建会话**才看得到。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃）；要立即生效用 `POST /api/mcp/reload` / `POST /api/plugins/reload` |
 | 子代理任务 failed：「subagent runner 未注册」 | 启动流程被绕过（正常经 main 启动必然注册）；检查启动日志 |
 | 子代理运行记录查询 404 | run_id 是否正确；进程重启后遗留 running 记录会被标记 failed（非丢失） |
 
