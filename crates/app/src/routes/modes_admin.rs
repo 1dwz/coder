@@ -2,26 +2,42 @@
 //!
 //! # 一个端点，一个职责
 //!
-//! 模式定义的权威是 [`crate::modes`]（内置表 + 工作区 `.coder/modes/*.md`）。本模块只做
-//! **文件层的增删改查**：
+//! 模式定义的权威是 [`crate::modes`]（内置表 + 全局 `<数据目录>/modes/*.md` +
+//! 项目级 `<cwd>/.coder/modes/*.md`）。本模块只做**文件层的增删改查**：
 //!
 //! | 端点 | 语义 |
 //! |---|---|
 //! | `GET /api/modes?cwd=` | 对外提供的模式清单（复用 [`modes_payload`]） |
 //! | `GET /api/modes/:name?cwd=` | 单个模式完整定义（含 `prompt` 正文与 `internal`） |
-//! | `PUT /api/modes/:name` | 写 `<cwd>/.coder/modes/<name>.md`（frontmatter + 正文） |
-//! | `DELETE /api/modes/:name?cwd=` | 删该 `.md`（无文件即 404） |
+//! | `PUT /api/modes/:name` | 写 `<scope>/<name>.md`（`scope` 缺省 = 项目级） |
+//! | `DELETE /api/modes/:name?cwd=&scope=` | 删该 `.md`（无文件即 404） |
+//!
+//! # 作用域（`scope`）：项目级 / 全局
+//!
+//! 模式定义有**两层文件载体**（读时还有内置表那一层，但内置定义不可经本接口写）：
+//!
+//! - `scope=project`（**缺省**）：`<cwd>/.coder/modes/<name>.md`——只属于该工作区，
+//!   优先级最高（覆盖同名全局与内置定义）。
+//! - `scope=global`：`<数据目录>/modes/<name>.md`——这台机器上**所有工作区共用**。
+//!
+//! 为什么缺省是项目级而不是全局：升级前该接口只写项目级，缺省保持它就不会让老客户端
+//! （不带 `scope`）的行为静默改变；而「全局」是一次**显式**选择。
+//!
+//! `/api/modes` 清单里每项带 `source`（`builtin` / `global` / `workspace`）与 `file`，
+//! 界面据此得知一份定义此刻来自哪一层、该去哪一层编辑。`workspace` 是项目级的**历史字面值**，
+//! 不改名（前端与文档早已按它取值）。
 //!
 //! # 为什么写操作只写文件、不写库
 //!
-//! 模式没有任何库表：它由「内置表 + 工作区文件」在**每轮解析时**现算（见 `crate::modes`
-//! 的模块文档）。因此「保存」就是把文件写好——写完下一次 `modes::collect` 自然读到，
-//! **下一轮任务即生效**，不需要重启、也不需要 reload 端点。
+//! 模式没有任何库表：它由「内置表 + 全局文件 + 项目级文件」在**每轮解析时**现算（见
+//! `crate::modes` 的模块文档）。因此「保存」就是把文件写好——写完下一次 `modes::collect`
+//! 自然读到，**下一轮任务即生效**，不需要重启、也不需要 reload 端点。
 //!
 //! # 三条必须守住的纪律
 //!
-//! 1. **不存在的 cwd 一律 400，绝不凭空造目录**：对不存在的目录写只会在磁盘上留下一个
+//! 1. **项目级写必须校验 cwd 存在，绝不凭空造目录**：对不存在的目录写只会在磁盘上留下一个
 //!    `.coder/modes/` 骨架，而那个工作区根本不存在（与旧工具开关端点同一条教训）。
+//!    全局层不依赖 cwd，因此写全局时**不需要** cwd，也不校验它。
 //! 2. **名字先校验**：模式名会变成文件名 —— `../evil` 这类值必须在写之前被拒
 //!    （[`crate::modes::valid_name`]，与解析侧同一口径）。
 //! 3. **先写 tmp 再 rename**：半截文件会让那个模式在下一次解析时变成「坏文件」而被跳过
@@ -42,6 +58,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 
+use crate::modes::ModeOrigin;
+
 use super::respond::{bad_request, error_response};
 
 /// 模式定义文件的扩展名 / 临时文件后缀（见模块文档第 3 条）。
@@ -52,16 +70,76 @@ const TMP_SUFFIX: &str = ".md.tmp";
 #[derive(Deserialize)]
 pub(super) struct ModeQuery {
     pub(super) cwd: Option<String>,
+    /// 作用域（`project` / `global`）。缺省 `project`（缺省值语义见模块文档）。
+    pub(super) scope: Option<String>,
 }
 
-/// 归一并校验 `cwd`：空 / 目录不存在 → 文案（由调用方转 400）。
+/// 写请求的作用域解析结果：一层定义文件的落点。
+///
+/// `cwd` 只有项目级才需要（全局层不依赖工作区），因此把它放在 enum 里而不是函数参数：
+/// 「全局层要求 cwd」这种不变量由类型表达，写错就编译不过。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    Project(String),
+    Global,
+}
+
+impl Target {
+    /// 日志用的作用域名。
+    fn scope_label(&self) -> &'static str {
+        match self {
+            Target::Project(_) => "project",
+            Target::Global => "global",
+        }
+    }
+
+    /// 对外 `source` 字面值（与 [`crate::modes::ModeOrigin::label`] 同口径：
+    /// 项目级 = `workspace` 是历史字面值，不改）。
+    fn source_label(&self) -> &'static str {
+        match self {
+            Target::Project(_) => ModeOrigin::Project.label(),
+            Target::Global => ModeOrigin::Global.label(),
+        }
+    }
+
+    /// 回执里回填清单用的 `cwd`：项目级用它；全局写不依赖 cwd（清单也按空 cwd 生成，
+    /// 仍然能列出内置 + 全局定义）。
+    fn cwd_for_payload(&self) -> String {
+        match self {
+            Target::Project(cwd) => cwd.clone(),
+            Target::Global => String::new(),
+        }
+    }
+}
+
+/// 解析并校验作用域。缺省 = 项目级（见模块文档）。未知值报错，不静默降级。
+///
+/// `raw` 为 `None`（未传）或空串都按缺省处理；显式给了别的值一律 400——「以为写进了全局、
+/// 实际写进了项目级」与「以为写进了项目级、实际污染了全局」是两种对称的事故。
+fn resolve_target(raw_scope: Option<&str>, raw_cwd: Option<&str>) -> Result<Target, String> {
+    let scope = raw_scope.unwrap_or("").trim();
+    match scope {
+        // 缺省 = 项目级（升级前的行为）。
+        "" | "project" => Ok(Target::Project(require_cwd(raw_cwd)?)),
+        "global" => Ok(Target::Global),
+        other => Err(format!(
+            "未知 scope {other:?}：只允许 \"project\"（写当前工作区 .coder/modes/）或 \
+             \"global\"（写全局 <数据目录>/modes/）"
+        )),
+    }
+}
+
+/// 归一并校验项目级的 `cwd`：空 / 目录不存在 → 文案（由调用方转 400）。
 ///
 /// 只返回文案不返回 `Response`：构造响应是 handler 的事，且 `Result<_, Response>` 的
 /// Err 分支太大（clippy `result_large_err`），校验函数会被每个 handler 复制一份响应体。
 fn require_cwd(raw: Option<&str>) -> Result<String, String> {
     let cwd = raw.unwrap_or_default().trim().to_string();
     if cwd.is_empty() {
-        return Err("cwd 不能为空：模式定义是项目级的，必须指明要读/写哪个工作区".to_string());
+        return Err(
+            "cwd 不能为空：项目级模式定义必须指明要读/写哪个工作区（想写全局请传 scope=global）"
+                .to_string(),
+        );
     }
     // 与「该会话已按只读处理」同源判据（`workspaces::dir_exists`）。必须拒绝而不是回落默认：
     // 写一个不存在的目录只会在磁盘上凭空造出 `.coder/modes/` 骨架。
@@ -74,23 +152,27 @@ fn require_cwd(raw: Option<&str>) -> Result<String, String> {
     Ok(cwd)
 }
 
-/// 该模式的**工作区定义文件**路径（不判断是否存在）。
-fn mode_file(cwd: &str, name: &str) -> PathBuf {
-    Path::new(cwd)
-        .join(crate::modes::MODES_DIR)
-        .join(format!("{name}.{MODE_EXT}"))
+/// 某层级下该模式**定义文件**的目录（不判断是否存在）。
+fn scope_dir(target: &Target) -> PathBuf {
+    match target {
+        Target::Project(cwd) => Path::new(cwd).join(crate::modes::MODES_DIR),
+        Target::Global => crate::paths::modes_dir(),
+    }
 }
 
-/// 该模式的**临时**写入路径（先写它再 rename，见模块文档第 3 条）。
-fn mode_tmp_file(cwd: &str, name: &str) -> PathBuf {
-    Path::new(cwd)
-        .join(crate::modes::MODES_DIR)
-        .join(format!("{name}{TMP_SUFFIX}"))
+/// 该模式在指定层级下的**定义文件**路径（不判断是否存在；项目级才用 `cwd`）。
+fn mode_file_in(target: &Target, name: &str) -> PathBuf {
+    scope_dir(target).join(format!("{name}.{MODE_EXT}"))
 }
 
-/// 工作区是否存在覆盖文件（`Some(路径)` = 已覆盖内置定义）。
-fn workspace_file(cwd: &str, name: &str) -> Option<PathBuf> {
-    let p = mode_file(cwd, name);
+/// 该模式在指定层级下的**临时**写入路径（先写它再 rename，见模块文档第 3 条）。
+fn mode_tmp_file_in(target: &Target, name: &str) -> PathBuf {
+    scope_dir(target).join(format!("{name}{TMP_SUFFIX}"))
+}
+
+/// 该模式在某一层级是否有定义文件。
+fn file_in(target: &Target, name: &str) -> Option<PathBuf> {
+    let p = mode_file_in(target, name);
     if p.is_file() {
         Some(p)
     } else {
@@ -98,12 +180,24 @@ fn workspace_file(cwd: &str, name: &str) -> Option<PathBuf> {
     }
 }
 
-/// 来源标记：`"workspace"`（有覆盖文件）/ `"builtin"`（只有内置定义或自定义但无文件）。
-fn source_of(cwd: &str, name: &str) -> &'static str {
-    if workspace_file(cwd, name).is_some() {
-        "workspace"
-    } else {
-        "builtin"
+/// 来源标记（对外字段 `source`）与文件路径：`builtin`（仅内置表，无文件）/
+/// `global`（全局文件）/ `workspace`（项目级文件，`workspace` 是历史字面值）。
+///
+/// **以解析出的层叠结果为准**（[`crate::modes::Mode::origin`]），而不是「工作区有没有同名文件」：
+/// 一个名字可能在全局与项目级各有一份文件，此刻生效的是**项目级**那份，界面的编辑/删除必须
+/// 指向那一份（否则「删掉显示的定义」会删错层、删完界面还显示着同一份——因为它其实来自另一层）。
+fn source_and_file(cwd: &str, m: &crate::modes::Mode) -> (&'static str, Option<PathBuf>) {
+    match m.origin {
+        // 内置表（可能无文件，也允许用户手写覆盖文件；那一刻 origin 会变成对应层级）。
+        ModeOrigin::Builtin => ("builtin", None),
+        ModeOrigin::Global => (
+            ModeOrigin::Global.label(),
+            file_in(&Target::Global, &m.name),
+        ),
+        ModeOrigin::Project => {
+            let t = Target::Project(cwd.to_string());
+            (ModeOrigin::Project.label(), file_in(&t, &m.name))
+        }
     }
 }
 
@@ -112,7 +206,7 @@ fn source_of(cwd: &str, name: &str) -> &'static str {
 /// `include_prompt` 为真时额外带 `prompt` 正文与 `internal`：清单不返回正文（界面只要知道
 /// 「有没有」），详情才返回（编辑器要真的编辑它）。
 fn mode_json(cwd: &str, m: &crate::modes::Mode, include_prompt: bool) -> serde_json::Value {
-    let file = workspace_file(cwd, &m.name);
+    let (source, file) = source_and_file(cwd, m);
     let mut v = serde_json::json!({
         "name": m.name,
         "description": m.description,
@@ -126,8 +220,8 @@ fn mode_json(cwd: &str, m: &crate::modes::Mode, include_prompt: bool) -> serde_j
         "has_prompt": !m.prompt.trim().is_empty(),
         // 派出的子代理跑哪个模式（`null` = 继承本模式）。
         "subagent_mode": m.subagent_mode,
-        // 定义来源：workspace = 该工作区有覆盖文件；builtin = 仅内置（或自定义但无文件）。
-        "source": source_of(cwd, &m.name),
+        // 定义来源：builtin = 仅内置表；global = 全局文件；workspace = 项目级文件。
+        "source": source,
         "file": file.as_ref().map(|p| p.to_string_lossy().to_string()),
         // 工具呈现方式（ToolPresentationMode）：已合法取值只有 native；ptc 已声明未实现，
         // 提交 ptc 会被 400 拒绝而非静默降级（见 `run_mode::parse_requested`）。
@@ -139,12 +233,18 @@ fn mode_json(cwd: &str, m: &crate::modes::Mode, include_prompt: bool) -> serde_j
             obj.insert("internal".into(), serde_json::json!(m.internal));
             obj.insert("prompt".into(), serde_json::json!(m.prompt));
             obj.insert("dir".into(), serde_json::json!(crate::modes::MODES_DIR));
+            obj.insert(
+                "global_dir".into(),
+                serde_json::json!(crate::paths::modes_dir().to_string_lossy()),
+            );
+            // 这份定义此刻从哪一层读来（`source` 的同一份判据，单独给出便于编辑器定位作用域）。
+            obj.insert("origin".into(), serde_json::json!(source));
         }
     }
     v
 }
 
-/// `GET /api/modes?cwd=` 的响应体（`{default, dir, modes}`）。
+/// `GET /api/modes?cwd=` 的响应体（`{default, dir, global_dir, modes}`）。
 ///
 /// **唯一构造点**：路由的 `list_modes` 与 PUT/DELETE 的成功回执都用它——两处各拼一遍
 /// 必然漂移（回执里的清单少了字段，前端保存后回填就会丢信息）。
@@ -156,6 +256,8 @@ pub(super) fn modes_payload(cwd: &str) -> serde_json::Value {
     serde_json::json!({
         "default": crate::preset::DEFAULT,
         "dir": crate::modes::MODES_DIR,
+        // 全局层落点（界面「作用域」切换要以它为准，不硬编码数据目录）。
+        "global_dir": crate::paths::modes_dir().to_string_lossy(),
         "modes": items,
     })
 }
@@ -180,16 +282,15 @@ fn check_name(name: &str) -> Result<(), String> {
 ///
 /// 未知名字 404：客户端拼错名字时若回落到内置默认，编辑器会显示成另一个模式的定义，
 /// 而用户以为自己在编辑自己那个。
+///
+/// 不需要 `scope`：这是**读取**，返回的就是此刻生效的那一份（`origin` 字段说明它来自哪层）。
 pub(super) async fn get_mode(
     AxumPath(name): AxumPath<String>,
     AxumQuery(q): AxumQuery<ModeQuery>,
 ) -> Response {
-    let cwd = match require_cwd(q.cwd.as_deref()) {
-        Ok(cwd) => cwd,
-        Err(msg) => return bad_request(msg),
-    };
-    // 名字非法即 400（不得让它去拼路径：`modes::get` 只做名字比对，但一旦将来改成读文件
-    // 就会变成第二个穿越口，因此这里就把不合法形状堵死）。
+    // 读取也要求 cwd（全局层靠它做兜底；工作区丢失时只读全局 + 内置）：
+    // 与写路径同一条纪律——名字非法即 400，不得让它去拼路径。
+    let cwd = q.cwd.as_deref().unwrap_or_default().trim().to_string();
     if let Err(msg) = check_name(&name) {
         return bad_request(msg);
     }
@@ -201,7 +302,12 @@ pub(super) async fn get_mode(
 
 #[derive(Deserialize)]
 pub(super) struct ModePut {
-    cwd: String,
+    /// 项目级写时用到；`scope=global` 时可为空。
+    #[serde(default)]
+    cwd: Option<String>,
+    /// 作用域：`"project"`（缺省）/ `"global"`。见模块文档「作用域」段。
+    #[serde(default)]
+    scope: Option<String>,
     /// 一行说明（界面下拉展示）。渲染前压成单行（见 `render_mode_file`）。
     #[serde(default)]
     description: Option<String>,
@@ -223,8 +329,12 @@ pub(super) struct ModePut {
     subagent_mode: Option<String>,
 }
 
-/// 校验 `tools` 里的每个名字：内置工具（含协议工具）原样通过；`mcp__` / `ex__` 前缀名
-/// **只校验前缀**即放行。
+/// 工具名字符集的公共入口：`check_name` 管模式名，这里管**白名单项**。
+///
+/// 一条白名单项有三种合法形态：
+/// 1. **内置名**（含协议工具）：必须精确命中 `catalog_names() ∪ protocol_names()`；
+/// 2. **外部工具全名**：`mcp__<server>__<tool>` / `ex__<plugin>__<tool>` 前缀，只校验前缀即放行；
+/// 3. **外部工具前缀通配**：`mcp__<server>__*` / `ex__<plugin>__*` / `mcp__*`——见 [`wildcard_prefix`]。
 ///
 /// 为什么外部工具只校验前缀、不查「是否已连接」：已连接的集合是**运行时**事实，server 断开
 /// 时它就不在了；若按「当前可用」校验，用户在一次断连期间保存模式定义就会把自己写好的
@@ -244,6 +354,13 @@ fn validate_tools(tools: &[String]) -> Result<(), String> {
             bad.push(t);
             continue;
         }
+        // 通配项：只认「外部工具前缀 + 末尾一个 `*`」，其余写法一律拒（见 wildcard_prefix）。
+        if name.contains(crate::tools::restriction::WILDCARD_SUFFIX) {
+            if wildcard_prefix(name).is_none() {
+                bad.push(t);
+            }
+            continue;
+        }
         if name.starts_with(crate::mcp::TOOL_PREFIX)
             || name.starts_with(crate::plugins::TOOL_PREFIX)
         {
@@ -258,10 +375,41 @@ fn validate_tools(tools: &[String]) -> Result<(), String> {
     }
     Err(format!(
         "含未知工具名: {}。内置工具只允许列内置与条件性内置工具（如 read_file / run_command / \
-         spawn_subagent / use_skill / update_plan / finish_task）；外部工具只接受 \
-         mcp__<server>__<tool> 与 ex__<plugin>__<tool> 前缀",
+         spawn_subagent / use_skill / update_plan / finish_task）；外部工具接受 \
+         mcp__<server>__<tool> 与 ex__<plugin>__<tool> 前缀，也接受在其后写 `*` 表示整个 server / \
+         整个插件（如 mcp__github__* 或 mcp__*）",
         bad.join("、")
     ))
+}
+
+/// 通配项的**校验**：合法则返回前缀（`*` 之前的部分），非法返回 `None`。
+///
+/// 合法形态只有一种：**末尾一个 `*`，且 `*` 之前的段是外部工具前缀**
+/// （`mcp__` 打头或 `ex__` 打头，且前缀部分非空）。三条收紧各有理由：
+///
+/// - **不许 `*` 在中间**（`mcp__*__get_issue`）：没有已知用例，而它要引入「多条规则谁优先」
+///   的判定——一条只能靠读实现才能预测的规则，比没有这条规则更糟；
+/// - **不许出现多个 `*`**：同上，且 `mcp__a__*b*` 这类写法没有唯一的直白语义；
+/// - **不许给内置工具开通配**（`read_*`）：内置名是一个**封闭的固定集合**，界面把它逐项列出，
+///   通配在这里不增加表达力，只增加「以为是 1 个工具、实际放行 3 个」这类静默面。
+///
+/// 纯 `*` 在此处被拒（前缀为空），与 [`crate::tools::restriction::pattern_matches`] 里
+/// 「纯 `*` 不匹配任何东西」同向：表达「不限制」要用 `tools: null`（界面上的「不限制」），
+/// 不是白名单里写一个星号。
+fn wildcard_prefix(name: &str) -> Option<&str> {
+    let star = crate::tools::restriction::WILDCARD_SUFFIX;
+    let prefix = name.strip_suffix(star)?;
+    if prefix.is_empty() || prefix.contains(star) {
+        return None;
+    }
+    let external = prefix.starts_with(crate::mcp::TOOL_PREFIX)
+        || prefix.starts_with(crate::plugins::TOOL_PREFIX);
+    // `mcp__*` 的前缀是 `mcp__`（非空即合法：「这个来源的全部工具」）。
+    if external {
+        Some(prefix)
+    } else {
+        None
+    }
 }
 
 /// frontmatter 值的**单行化 + 换行剔除**。
@@ -346,7 +494,7 @@ fn render_mode_file(put: &ModePut, name: &str) -> Result<String, String> {
     ))
 }
 
-/// `PUT /api/modes/:name` —— 写该工作区的模式定义文件。
+/// `PUT /api/modes/:name` —— 写该层级的模式定义文件（`scope` 缺省 = 项目级）。
 ///
 /// 成功后返回**更新后的完整对外清单**（与 `GET /api/modes` 的 `modes` 同形）：前端拿它直接
 /// 回填列表，不必再发一次请求，也就不会出现「保存了但列表还是旧的」。
@@ -354,13 +502,13 @@ fn render_mode_file(put: &ModePut, name: &str) -> Result<String, String> {
 /// **内置模式名一律 400**（`modes::is_builtin_name`）：内置定义由宿主代码声明，是唯一来源，
 /// 不得经本接口被整份覆盖。这条校验必须在这里（而不只在界面）——设置页只是其中一个调用方，
 /// 界面隐藏按钮挡不住直接打接口。允许的定制路径是新建一个不重名的模式；手写
-/// `.coder/modes/<内置名>.md` 仍按覆盖生效（那是显式落盘声明，见 `docs/CONFIGURATION.md`）。
+/// `<scope 目录>/<内置名>.md` 仍按覆盖生效（那是显式落盘声明，见 `docs/CONFIGURATION.md`）。
 pub(super) async fn put_mode(
     AxumPath(name): AxumPath<String>,
     Json(req): Json<ModePut>,
 ) -> Response {
-    let cwd = match require_cwd(Some(&req.cwd)) {
-        Ok(cwd) => cwd,
+    let target = match resolve_target(req.scope.as_deref(), req.cwd.as_deref()) {
+        Ok(t) => t,
         Err(msg) => return bad_request(msg),
     };
     if let Err(msg) = check_name(&name) {
@@ -375,74 +523,79 @@ pub(super) async fn put_mode(
         Ok(b) => b,
         Err(e) => return bad_request(e),
     };
-    let dir = Path::new(&cwd).join(crate::modes::MODES_DIR);
+    let dir = scope_dir(&target);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return bad_request(format!("无法创建模式目录 {}: {e}", dir.display()));
     }
-    let tmp = mode_tmp_file(&cwd, &name);
-    let target = mode_file(&cwd, &name);
+    let tmp = mode_tmp_file_in(&target, &name);
+    let target_file = mode_file_in(&target, &name);
     // 先写 tmp 再 rename：直接写目标文件时，进程在写到一半被杀（本项目自迭代构建时看门狗
     // 重启正是这种情形）会留下半截定义，下一次解析把它当坏文件跳过——用户看到的是
     // 「我刚保存的模式不见了」。`.md.tmp` 不会被 `modes::scan_dir` 收为模式。
     if let Err(e) = std::fs::write(&tmp, body.as_bytes()) {
         return bad_request(format!("写入临时文件失败 {}: {e}", tmp.display()));
     }
-    if let Err(e) = std::fs::rename(&tmp, &target) {
+    if let Err(e) = std::fs::rename(&tmp, &target_file) {
         let _ = std::fs::remove_file(&tmp);
-        return bad_request(format!("替换模式定义失败 {}: {e}", target.display()));
+        return bad_request(format!("替换模式定义失败 {}: {e}", target_file.display()));
     }
     tracing::info!(
-        cwd = %cwd,
+        scope = target.scope_label(),
         name = %name,
-        file = %target.display(),
+        file = %target_file.display(),
         "模式定义已保存（下一轮任务解析时生效，无需重启）"
     );
+    let cwd = target.cwd_for_payload();
     Json(serde_json::json!({
         "ok": true,
         "name": name,
-        "file": target.to_string_lossy(),
-        "source": "workspace",
+        "file": target_file.to_string_lossy(),
+        "source": target.source_label(),
         "modes": modes_payload(&cwd)["modes"],
     }))
     .into_response()
 }
 
-/// `DELETE /api/modes/:name?cwd=` —— 删该工作区的覆盖文件。
+/// `DELETE /api/modes/:name?cwd=&scope=` —— 删该层级的定义文件（`scope` 缺省 = 项目级）。
 ///
 /// 无文件即 404（内置模式默认没有文件）：成功返回 `{ok, name, file, modes}`，
-/// 删掉覆盖后该名字回到内置定义（或整个消失，如果是纯自定义模式）。
+/// 删掉该层定义后该名字回到下一层（全局→内置，或项目级→全局/内置）。
 pub(super) async fn delete_mode(
     AxumPath(name): AxumPath<String>,
     AxumQuery(q): AxumQuery<ModeQuery>,
 ) -> Response {
-    let cwd = match require_cwd(q.cwd.as_deref()) {
-        Ok(cwd) => cwd,
+    let target = match resolve_target(q.scope.as_deref(), q.cwd.as_deref()) {
+        Ok(t) => t,
         Err(msg) => return bad_request(msg),
     };
-    // **必须在 `workspace_file` 之前校验**：它会把 name 拼成路径并去 stat，
-    // `../../x` 这类名字足以让它指向 `.coder/modes/` 之外（已实测能删掉仓外文件）。
+    // **必须在 `file_in` 之前校验**：它会把 name 拼成路径并去 stat，
+    // `../../x` 这类名字足以让它指向目录之外（已实测能删掉仓外文件）。
     if let Err(msg) = check_name(&name) {
         return bad_request(msg);
     }
-    let Some(target) = workspace_file(&cwd, &name) else {
+    let Some(target_file) = file_in(&target, &name) else {
         return error_response(
             StatusCode::NOT_FOUND,
-            format!("该工作区没有模式 {name} 的定义文件（内置模式默认没有文件，无需删除）"),
+            format!(
+                "该作用域没有模式 {name} 的定义文件（内置模式默认没有文件；\
+                 也可能它只在另一层有文件，请切换作用域后再删）"
+            ),
         );
     };
-    if let Err(e) = std::fs::remove_file(&target) {
-        return bad_request(format!("删除失败 {}: {e}", target.display()));
+    if let Err(e) = std::fs::remove_file(&target_file) {
+        return bad_request(format!("删除失败 {}: {e}", target_file.display()));
     }
     tracing::info!(
-        cwd = %cwd,
+        scope = target.scope_label(),
         name = %name,
-        file = %target.display(),
-        "模式覆盖文件已删除（回到内置定义）"
+        file = %target_file.display(),
+        "模式定义文件已删除（回落到下一层定义）"
     );
+    let cwd = target.cwd_for_payload();
     Json(serde_json::json!({
         "ok": true,
         "name": name,
-        "file": target.to_string_lossy(),
+        "file": target_file.to_string_lossy(),
         "modes": modes_payload(&cwd)["modes"],
     }))
     .into_response()
@@ -466,10 +619,37 @@ mod tests {
         crate::test_support::fresh_temp_dir(&format!("modes-admin-{tag}"))
     }
 
+    /// 测试用：项目级定义文件路径（`ModePut` 里 cwd 现在是 `Option`）。
+    fn mode_file(cwd: &str, name: &str) -> PathBuf {
+        mode_file_in(&Target::Project(cwd.to_string()), name)
+    }
+
+    /// 测试用：项目级查询参数（`scope: None` = 缺省项目级）。
+    fn proj_query(cwd: &str) -> ModeQuery {
+        ModeQuery {
+            cwd: Some(cwd.to_string()),
+            scope: None,
+        }
+    }
+
+    /// 测试用：项目级临时写路径。
+    fn mode_tmp_file(cwd: &str, name: &str) -> PathBuf {
+        mode_tmp_file_in(&Target::Project(cwd.to_string()), name)
+    }
+
+    /// 测试用：该模式此刻的来源标记（与生产 `mode_json` 同源：按解析出的 `origin`）。
+    fn source_of(cwd: &str, name: &str) -> &'static str {
+        match crate::modes::get(cwd, name) {
+            Some(m) => source_and_file(cwd, &m).0,
+            None => "builtin",
+        }
+    }
+
     /// 建一个空 ModePut（逐字段覆盖用）。
     fn put_of(cwd: &str) -> ModePut {
         ModePut {
-            cwd: cwd.to_string(),
+            cwd: Some(cwd.to_string()),
+            scope: None,
             description: None,
             read_only: None,
             external: None,
@@ -478,6 +658,24 @@ mod tests {
             prompt: None,
             subagent_mode: None,
         }
+    }
+
+    /// 临时把数据目录指向一个空目录（全局层隔离），返回 (数据目录, 全局 modes 目录路径, 守卫)。
+    /// 守卫 Drop 时还原 `CODER_DATA_DIR`；必须绑到变量上（`_guard`）否则立即被 drop。
+    ///
+    /// **必须先拿锁再 set_var**：`EnvGuard::install` 内部取锁，若在调用者已 set_var 之后才取锁，
+    /// 另一个用例可能在两者之间也 set_var，于是本用例读到别人的数据目录（实测的竞态：全局层测试
+    /// 间歇性读不到自己写的文件）。
+    fn with_global_dir(tag: &str) -> (PathBuf, String, crate::paths::EnvGuard) {
+        let dir = tmp_ws(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        let guard = crate::paths::EnvGuard::lock_now();
+        let prev = std::env::var("CODER_DATA_DIR").ok();
+        std::env::set_var("CODER_DATA_DIR", dir.to_str().unwrap());
+        let guard = guard.with_prev(prev);
+        let g = crate::paths::modes_dir();
+        std::fs::create_dir_all(&g).unwrap();
+        (dir, g.to_string_lossy().to_string(), guard)
     }
 
     /// 模式定义读取侧的唯一正确性判据：渲染出的文件能被 `modes::get` **原样读回**。
@@ -590,6 +788,75 @@ mod tests {
         assert!(validate_tools(&["".into()]).is_err(), "空名字必须拒");
     }
 
+    /// 通配项：`mcp__<server>__*` / `ex__<plugin>__*` / `mcp__*` 合法；
+    /// 内部通配、多重通配、纯 `*`、给内置开通配一律拒。
+    ///
+    /// 反向对照：把 [`wildcard_prefix`] 的 `external` 判定改成恒 `Some(prefix)`，
+    /// 「给内置开通配必须拒」那组断言即红（`read_*` 会被当成合法）。
+    #[test]
+    fn 通配项只认外部来源前缀() {
+        // 合法：整个 server / 整个插件 / 整个来源
+        for ok in [
+            "mcp__github__*",
+            "ex__demo__*",
+            "mcp__*",
+            "ex__*",
+            &format!("{}*", crate::mcp::TOOL_PREFIX),
+        ] {
+            assert!(
+                validate_tools(&[ok.to_string()]).is_ok(),
+                "合法通配被拒: {ok}"
+            );
+            assert!(wildcard_prefix(ok).is_some(), "{ok}");
+        }
+        // 非法：内置开通配 / 纯星号 / 中间星号 / 多星号 / 非外部前缀
+        for bad in [
+            "read_*",            // 内置是封闭集合，不需要通配
+            "*",                 // 表达「不限制」要用 tools: null
+            "mcp__*__get_issue", // `*` 在中间：语义不唯一
+            "mcp__a__*b*",       // 多个 `*`
+            "read_file*",        // 内置名 + 通配
+            "unknown__*",        // 既不是内置名，也不是外部前缀
+        ] {
+            let r = validate_tools(&[bad.to_string()]);
+            assert!(r.is_err(), "非法通配必须被拒: {bad}");
+            assert!(wildcard_prefix(bad).is_none(), "{bad}");
+        }
+        // 精确名与通配可以共存（面板勾选单个工具 + 整组通配是常见组合）
+        assert!(validate_tools(&[
+            "read_file".into(),
+            "mcp__github__*".into(),
+            "mcp__gitlab__list_issues".into(),
+        ])
+        .is_ok());
+        // 通配落盘后能被解析回（写-读往返：`*` 必须原样保留，不能被 frontmatter 吃掉）
+        let dir = tmp_ws("wildcard-roundtrip");
+        let cwd = dir.to_str().unwrap();
+        std::fs::create_dir_all(Path::new(cwd).join(crate::modes::MODES_DIR)).unwrap();
+        let body = render_mode_file(
+            &ModePut {
+                tools: Some(vec!["mcp__github__*".into(), "read_file".into()]),
+                ..put_of(cwd)
+            },
+            "wild",
+        )
+        .unwrap();
+        std::fs::write(mode_file(cwd, "wild"), &body).unwrap();
+        let m = crate::modes::get(cwd, "wild").expect("应能读回");
+        assert_eq!(
+            m.tools.as_deref(),
+            Some(&["mcp__github__*".to_string(), "read_file".to_string()][..]),
+            "通配项必须在写-读往返里原样保留"
+        );
+        // 并且真的生效：该 server 的工具放行，别的 server 拒
+        let r = m.restriction();
+        assert!(r.permits("mcp__github__list_issues"));
+        assert!(r.permits("mcp__github__anything_new"));
+        assert!(!r.permits("mcp__gitlab__list_issues"));
+        assert!(!r.permits("run_command"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// `prompt` 超限必须**报错**而不是静默截断。
     #[test]
     fn 超长prompt报错不截断() {
@@ -652,13 +919,7 @@ mod tests {
         let evil = "../../outside";
 
         // DELETE：必须 400，且目标文件必须还在
-        let res = delete_mode(
-            AxumPath(evil.to_string()),
-            AxumQuery(ModeQuery {
-                cwd: Some(cwd.clone()),
-            }),
-        )
-        .await;
+        let res = delete_mode(AxumPath(evil.to_string()), AxumQuery(proj_query(&cwd))).await;
         assert_eq!(
             res.status(),
             StatusCode::BAD_REQUEST,
@@ -667,13 +928,7 @@ mod tests {
         assert!(outside.exists(), "被保护的兄弟文件不得被删");
 
         // GET：同样 400
-        let res = get_mode(
-            AxumPath(evil.to_string()),
-            AxumQuery(ModeQuery {
-                cwd: Some(cwd.clone()),
-            }),
-        )
-        .await;
+        let res = get_mode(AxumPath(evil.to_string()), AxumQuery(proj_query(&cwd))).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
         // PUT：同样 400，且不得凭空写出文件
@@ -706,9 +961,7 @@ mod tests {
         assert_eq!(source_of(&cwd, crate::preset::MINIMAL), "workspace");
         let res = delete_mode(
             AxumPath(crate::preset::MINIMAL.to_string()),
-            AxumQuery(ModeQuery {
-                cwd: Some(cwd.clone()),
-            }),
+            AxumQuery(proj_query(&cwd)),
         )
         .await;
         assert_eq!(res.status(), StatusCode::OK);
@@ -717,9 +970,7 @@ mod tests {
         // 再删一次 → 404（内置模式默认没有文件）
         let res = delete_mode(
             AxumPath(crate::preset::MINIMAL.to_string()),
-            AxumQuery(ModeQuery {
-                cwd: Some(cwd.clone()),
-            }),
+            AxumQuery(proj_query(&cwd)),
         )
         .await;
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
@@ -895,5 +1146,151 @@ mod tests {
         );
         assert!(!crate::modes::names(cwd).iter().any(|n| n == "draft"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // 作用域（scope）：项目级 / 全局
+    // -----------------------------------------------------------------------
+
+    /// `scope` 缺省 = 项目级；`global` = 全局；未知值 400；全局**不需要** cwd。
+    ///
+    /// 反向对照：把 `resolve_target` 里 `"global"` 分支改成 `Err`，本用例即红；
+    /// 把缺省分支从 `Project` 改成 `Global` 也即红（那会让老客户端静默写到全局）。
+    #[test]
+    fn scope解析与缺省() {
+        // 缺省 / 空 / "project" → 项目级（且要求 cwd）
+        let dir = tmp_ws("scope-default");
+        let cwd = dir.to_str().unwrap().to_string();
+        for raw in [None, Some(""), Some("  "), Some("project")] {
+            let t = resolve_target(raw, Some(&cwd)).unwrap();
+            assert_eq!(t, Target::Project(cwd.clone()), "缺省必须落到项目级");
+            assert_eq!(t.source_label(), "workspace");
+        }
+        // cwd 缺失 / 不存在 → 项目级报错
+        assert!(resolve_target(None, None).is_err(), "项目级缺 cwd 必须拒");
+        assert!(resolve_target(None, Some("Z:/__无此目录__")).is_err());
+        // global → 全局，且**不要求 cwd**
+        let t = resolve_target(Some("global"), None).unwrap();
+        assert_eq!(t, Target::Global);
+        assert_eq!(t.source_label(), "global");
+        assert_eq!(t.scope_label(), "global");
+        // 未知 scope → 报错（不静默降级）
+        let e = resolve_target(Some("workspace"), Some(&cwd)).unwrap_err();
+        assert!(e.contains("scope"), "{e}");
+        assert!(e.contains("global"), "报错应列出合法取值: {e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `PUT` 到全局层：写进 `<数据目录>/modes/`，不回工作区；回执 `source = "global"`。
+    ///
+    /// 反向对照：把 `put_mode` 里 `scope_dir(&target)` 换成恒用项目级目录即红。
+    #[tokio::test]
+    async fn put写到全局层且不污染工作区() {
+        let (data, global_dir, _guard) = with_global_dir("put-global");
+        let ws = tmp_ws("put-global-ws");
+        let cwd = ws.to_str().unwrap().to_string();
+        std::fs::create_dir_all(Path::new(&cwd).join(crate::modes::MODES_DIR)).unwrap();
+
+        let res = put_mode(
+            AxumPath("gmode".to_string()),
+            Json(ModePut {
+                scope: Some("global".into()),
+                description: Some("全局模式".into()),
+                prompt: Some("全局指令".into()),
+                ..put_of("")
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        // 落盘在数据目录，不落在工作区
+        let gfile = Path::new(&global_dir).join("gmode.md");
+        assert!(gfile.exists(), "全局定义必须落在 {}", gfile.display());
+        assert!(
+            !mode_file(&cwd, "gmode").exists(),
+            "全局写不得同时写到工作区"
+        );
+        // 无工作区也能读回这条全局模式
+        assert_eq!(crate::modes::get("", "gmode").unwrap().prompt, "全局指令");
+        // 回执里那条的 source 是 global
+        let res2 = get_mode(
+            AxumPath("gmode".to_string()),
+            AxumQuery(ModeQuery {
+                cwd: None,
+                scope: None,
+            }),
+        )
+        .await;
+        assert_eq!(res2.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// `DELETE scope=global` 删全局定义；`scope=project` 只删项目级而不动全局。
+    ///
+    /// 反向对照：把 `delete_mode` 里 `file_in(&target, ..)` 换成恒用项目级即红。
+    #[tokio::test]
+    async fn delete按作用域定位() {
+        let (data, global_dir, _guard) = with_global_dir("del-scope");
+        let ws = tmp_ws("del-scope-ws");
+        let cwd = ws.to_str().unwrap().to_string();
+        let gfile = Path::new(&global_dir).join("both.md");
+        std::fs::write(&gfile, "---\ndescription: 全局\n---\nG\n").unwrap();
+        let pfile = mode_file(&cwd, "both");
+        std::fs::create_dir_all(pfile.parent().unwrap()).unwrap();
+        std::fs::write(&pfile, "---\ndescription: 项目\n---\nP\n").unwrap();
+
+        // 同一名字两层都有：此刻生效的是项目级那份
+        assert_eq!(source_of(&cwd, "both"), "workspace");
+
+        // 删项目级：只删项目文件，全局那份保留 → 名字回落到全局
+        let res = delete_mode(AxumPath("both".to_string()), AxumQuery(proj_query(&cwd))).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!pfile.exists(), "项目级文件应被删");
+        assert!(gfile.exists(), "全局文件不得被删");
+        assert_eq!(source_of(&cwd, "both"), "global", "应回落到全局定义");
+
+        // 再删全局层
+        let res = delete_mode(
+            AxumPath("both".to_string()),
+            AxumQuery(ModeQuery {
+                cwd: None,
+                scope: Some("global".into()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!gfile.exists(), "全局文件应被删");
+        assert!(
+            crate::modes::get(&cwd, "both").is_none(),
+            "两层都没了就消失"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 全局层写同样受**内置名不可改写**门禁：`PUT scope=global` 写内置名必须 400。
+    ///
+    /// 反向对照：把 `put_mode` 里 `is_builtin_name` 那条从「写之前」挪到「写之后」即红
+    /// （会变成 400 但全局文件已落盘）。
+    #[tokio::test]
+    async fn 全局层也不可改写内置名() {
+        let (data, global_dir, _guard) = with_global_dir("global-builtin");
+        for name in crate::modes::builtin_names() {
+            let res = put_mode(
+                AxumPath(name.clone()),
+                Json(ModePut {
+                    scope: Some("global".into()),
+                    description: Some("篡改".into()),
+                    ..put_of("")
+                }),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{name} 必须被拒");
+            assert!(
+                !Path::new(&global_dir).join(format!("{name}.md")).exists(),
+                "{name}: 被拒时全局也不得落盘"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

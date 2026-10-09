@@ -32,6 +32,7 @@ pub fn catalog_names() -> Vec<String> {
     names.push(crate::skills::tool_def_def().name);
     names.push(crate::subagent::tool_def_def().name);
     names.push(crate::agent::mcp_reconnect_tool_def_def().name);
+    names.push(crate::goal::tool_def_def().name);
     names.sort();
     names.dedup();
     names
@@ -161,11 +162,14 @@ pub fn apply_pipeline(defs: &mut Vec<common::ToolDef>, cwd: &str, mode: &crate::
 /// - `mcp_reconnect`：恒追加（用于开发/调试 MCP 时自救）。
 /// - `update_plan`：恒追加，负责结构化任务计划。
 /// - `finish_task`：恒追加，模型必须显式调用才能结束任务。
+/// - `finish_goal`：**仅当本 run 是某个活跃目标的当前轮时追加**（`goal_active`）。
+///   普通对话里出现它只会诱导模型调用一个注定失败的协议工具。
 pub fn append_conditional_defs(
     defs: &mut Vec<common::ToolDef>,
     skills: &[String],
     allow_subagents: bool,
     subagents_available: bool,
+    goal_active: bool,
 ) {
     let has = |defs: &Vec<common::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
     // 追加项也可能已被前面的 defs 占用（某 MCP server 或插件恰好注册了同名工具），
@@ -184,6 +188,9 @@ pub fn append_conditional_defs(
     }
     if !has(defs, crate::finish::TOOL_NAME) {
         defs.push(crate::finish::tool_def_def());
+    }
+    if goal_active && !has(defs, crate::goal::TOOL_NAME) {
+        defs.push(crate::goal::tool_def_def());
     }
 }
 
@@ -445,6 +452,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 通配白名单的下发侧闸门：`mcp__github__*` 必须放行该 server 的**全部**工具（含合成出的
+    /// 「对端将来新增」那些），同时不越界到别的 server / 插件 / 内置。
+    ///
+    /// 为什么这条必须存在（它是本特性的**唯一功能证据**）：`restriction.rs` 里的用例只证明
+    /// `permits` 的判定对，`modes_admin` 的用例只证明**写入**收下了这条规则——两者都通的情况下，
+    /// 仍可能因为 `apply_pipeline` 走了另一条判据（或上游把名字改成了未归一形态）而让工具
+    /// **实际不被放行**，症状是「配置写了、界面显示已放行、模型却说没有那个工具」。
+    ///
+    /// 反向对照：把 `ToolRestriction::permits` 里的 `pattern_matches` 换回 `contains` 即红。
+    #[test]
+    fn 通配白名单在下发侧放行整组且不越界() {
+        use std::sync::Arc;
+        let dir = crate::test_support::fresh_temp_dir("catalog-wildcard");
+        let cwd = dir.to_str().unwrap();
+        let p = dir.join(crate::modes::MODES_DIR).join("gh.md");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &p,
+            "---\ndescription: 只放 github\ntools: [read_file, mcp__github__*, ex__*\n---\n",
+        )
+        .unwrap();
+        let mode = crate::run_mode::RunMode::Mode(Arc::from("gh"));
+        let mut d = vec![
+            def("read_file"),
+            def("write_file"),
+            def("mcp__github__list_issues"),
+            def("mcp__github__create_issue"),
+            // 合成一条「对端以后新增」的工具：通配必须自动覆盖它，这才是静态配置的意义
+            def("mcp__github__brand_new_tool"),
+            def("mcp__gitlab__list_issues"),
+            def("ex__demo__echo"),
+            def("finish_task"),
+        ];
+        apply_pipeline(&mut d, cwd, &mode);
+        let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
+        let has = |n: &str| kept.iter().any(|x| x == n);
+
+        assert!(has("read_file"), "白名单内的内置工具必须保留: {kept:?}");
+        assert!(
+            has("mcp__github__list_issues") && has("mcp__github__create_issue"),
+            "`mcp__github__*` 必须放行该 server 的现有工具: {kept:?}"
+        );
+        assert!(
+            has("mcp__github__brand_new_tool"),
+            "`mcp__github__*` 必须覆盖对端将来新增的工具（静态配置的核心价值）: {kept:?}"
+        );
+        assert!(has("ex__demo__echo"), "`ex__*` 必须放行插件工具: {kept:?}");
+        for banned in [
+            "write_file",               // 白名单外的内置
+            "mcp__gitlab__list_issues", // 别的 server
+            "finish_task",              // 协议工具也是名单的普通成员
+        ] {
+            assert!(!has(banned), "应当剔除 {banned}: {kept:?}");
+        }
+        assert_eq!(kept.len(), 5, "留下的应当恰好是这 5 个: {kept:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 默认模式**集合逐字不变**：不得因为存在门禁就少发工具。
     #[test]
     fn 默认模式下集合不变() {
@@ -529,7 +594,7 @@ mod tests {
             def("spawn_subagent"),
             def("mcp_reconnect"),
         ];
-        append_conditional_defs(&mut defs, &["s1".to_string()], true, true);
+        append_conditional_defs(&mut defs, &["s1".to_string()], true, true, false);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(
             names.contains(&"update_plan") && names.contains(&"finish_task"),
@@ -545,6 +610,31 @@ mod tests {
             5,
             "三项已有 + update_plan + finish_task: {names:?}"
         );
+    }
+
+    /// `finish_goal` 只在 goal 轮追加（`goal_active=true`），普通对话不下发——
+    /// 一个注定失败的协议工具只会诱导模型误用。
+    #[test]
+    fn finish_goal仅在目标轮追加() {
+        let mut plain = vec![def("read_file")];
+        append_conditional_defs(&mut plain, &[], false, false, false);
+        assert!(
+            !plain.iter().any(|d| d.name == "finish_goal"),
+            "普通对话不得下发 finish_goal"
+        );
+        let mut goal_round = vec![def("read_file")];
+        append_conditional_defs(&mut goal_round, &[], false, false, true);
+        assert_eq!(
+            goal_round
+                .iter()
+                .filter(|d| d.name == "finish_goal")
+                .count(),
+            1
+        );
+        // 已被外部工具占用同名时同样不重复追加。
+        let mut dup = vec![def("finish_goal")];
+        append_conditional_defs(&mut dup, &[], false, false, true);
+        assert_eq!(dup.iter().filter(|d| d.name == "finish_goal").count(), 1);
     }
     /// 契约护栏：`get_or_build` **不得**自行追加条件性工具。
     ///
