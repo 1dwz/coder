@@ -1,12 +1,16 @@
 // 设置页「模式 / 子代理」分层呈现的护栏（纯逻辑 + 静态读源，不启浏览器）。
 //   node frontend/src/scopeGroups.test.mjs
 //
-// 钉住两件已经真实发生过的事故形态：
+// 钉住三件已经真实发生过的事故形态：
 //   ① 两层条目混在一起平铺、来源徽标又同色（`.badge ok` → `.badge.ok` 在 styles.css 里
-//      没有规则），用户看不出某条属于哪一层 —— 静态断言「项目级 / 全局」两个徽标类的
+//      **没有规则**），用户看不出某条属于哪一层 —— 静态断言「项目级 / 全局」两个徽标类的
 //      color 值必须不同，且分组标题必须存在；
-//   ② 两个分区各写一份作用域切换，随后文案与形态漂移 —— 断言两处都 import 共用组件
-//      `settingsScope.jsx`，且不再自己拼 `.modes-scope-switch` 按钮。
+//   ② 两个分区各写一份作用域切换 / 一份可编辑判据，随后文案与形态漂移 —— 断言两处都 import
+//      共用件 `settingsScope.jsx`，且 `editableInScope` 两个转发层与唯一实现**同引用**；
+//   ③ 清单为空时把三个空组连同三句「本层还没有条目」一起渲染 —— 断言空清单先被接住。
+//
+// 反向对照（已实测会红，改坏后还原字节一致）：删 `.badge.scope-global` 规则；
+// 把共享组件换回各分区自己拼的按钮；删掉选中态 `border-color`。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
