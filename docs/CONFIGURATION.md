@@ -1237,10 +1237,16 @@ curl -X POST "http://127.0.0.1:7610/api/goals/<goalId>/cancel"
 
 | 端点 | 说明 |
 | --- | --- |
-| `GET /api/agents?cwd=\|session_id=` | 全部类型（内置 + 全局 + 项目级）。每项含 `name`/`description`/`when_to_use`/`tools`/`builtin`/`source`/`file`/`origin`/`has_instructions` **与 `instructions` 正文** |
+| `GET /api/agents?cwd=\|session_id=` | 全部类型（内置 + 全局 + 项目级）。每项含 `name`/`description`/`when_to_use`/`tools`/`builtin`/`source`/`file`/`origin`/`has_instructions` **与 `instructions` 正文**。另带 `shadowed` 数组（**被忽略的定义文件**，见下） |
 | `GET /api/agents/:name?cwd=` | 单个类型完整定义。未知 → **404** |
 | `PUT /api/agents/:name` | `{cwd?, scope?, description?, when_to_use?, tools?, instructions?}` → 写 `<scope 目录>/<name>.md`（`scope` 缺省 `project`；`"global"` = 数据目录 `agents/`，不要求 cwd）。先写 `.md.tmp` 再 rename（原子）。正文超 **32 KiB → 400 且不截断**；**正文为空 → 400**（空正文的定义读回时会被解析侧跳过）；**内置名 → 400 且不落盘** |
 | `DELETE /api/agents/:name?cwd=&scope=` | 删**该层**文件（无文件 → 404）。子代理的内置类型**不可被文件覆盖**（`scan_dir` 先去重），因此**没有**「回落到下一层」 |
+
+**`shadowed`（被忽略的定义文件）**：因与更高优先级的同名类型冲突而没有生效的文件，
+每项含 `file` / `name` / `winner`（`builtin` 或赢家层级）/ `reason`（人读原因，**界面直接用它**）。
+典型情形是手写一份 `.coder/agents/general.md`——子代理的内置四类不可被覆盖，
+那个文件会被完全忽略。**必须如实下发**：不报的话用户改了文件只看到「一点变化都没有」，
+既不知道原因也不知道该删它（日志里的 warn 用户看不到）。设置页「子代理」分区把它渲染成告警块。
 
 - `tools` **两态**：不写（不限制）与写数组。**没有 `[]` = 全拒**这一档（与模式的 `tools` 三态不同）——
   它是给子代理看的**建议**，不是门禁；写空数组与不写效果相同，多一种状态只会让
