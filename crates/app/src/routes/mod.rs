@@ -15,6 +15,9 @@ use crate::agent;
 use crate::db::INPUT_MESSAGE_KIND;
 use crate::state::SharedState;
 
+/// 子代理类型定义读写端点（列表 / 详情 / 新建与编辑 / 删除），从本文件抽出：
+/// 与 [`modes_admin`] 同构的**配置管理面**（用户此前只能手写 `.coder/agents/*.md`）。
+mod agents_admin;
 /// MCP / 插件管理端点（从本文件抽出，见其模块文档）。
 mod mcp_plugins;
 /// 模式定义读写端点（列表 / 详情 / 新建与编辑 / 删除），从本文件抽出：
@@ -138,7 +141,16 @@ pub fn router() -> Router<SharedState> {
         .route("/api/skills", get(list_skills))
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
-        .route("/api/agents", get(list_agents))
+        // 子代理类型：清单（含指令正文）+ 单类型详情 + 增删改。
+        // 清单从此由 `agents_admin` 提供（字段是原 `list_agents` 的**超集**，
+        // 只读消费点不受影响，另加了 `origin` / `instructions` / `file`）。
+        .route("/api/agents", get(agents_admin::list_agents))
+        .route(
+            "/api/agents/:name",
+            get(agents_admin::get_agent)
+                .put(agents_admin::put_agent)
+                .delete(agents_admin::delete_agent),
+        )
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/api/dirs", get(list_dirs))
@@ -796,6 +808,15 @@ struct SettingsDto {
     /// 因此回显它是安全的——设置页需要把它显示出来才能复制给其它设备。
     #[serde(default)]
     lan_token: String,
+    /// 普通对话里 `ask_user_question` 的等待上限（秒）。超时即作废本次提问、由模型自行决策。
+    #[serde(default)]
+    ask_timeout_secs: u64,
+    /// 长期目标（goal）轮的轮数上限。
+    #[serde(default)]
+    goal_max_turns: u32,
+    /// 长期目标轮里 `ask_user_question` 的等待上限（秒，无人值守应远小于普通对话）。
+    #[serde(default)]
+    goal_ask_timeout_secs: u64,
 }
 
 /// 一个「模型用途」的视图行。
@@ -983,6 +1004,9 @@ async fn get_settings(
         lan_enabled,
         lan_urls,
         lan_token,
+        ask_timeout_secs: crate::goal::setting_ask_timeout(&state.db),
+        goal_max_turns: crate::goal::max_turns_setting(&state.db),
+        goal_ask_timeout_secs: crate::goal::setting_goal_ask_timeout(&state.db),
     })
     .into_response()
 }
@@ -1142,6 +1166,15 @@ struct SettingsPut {
     /// 局域网监听开关（保存后立即生效，无需重启）
     #[serde(default)]
     lan_enabled: Option<bool>,
+    /// 普通对话提问超时（秒，1..；范围钳制在 `goal::ASK_TIMEOUT_MIN_SECS..=MAX`）。
+    #[serde(default)]
+    ask_timeout_secs: Option<u64>,
+    /// 长期目标轮数上限（1..；钳制在 `1..=goal::MAX_TURNS_LIMIT`）。
+    #[serde(default)]
+    goal_max_turns: Option<u32>,
+    /// 长期目标轮提问超时（秒）。
+    #[serde(default)]
+    goal_ask_timeout_secs: Option<u64>,
 }
 
 async fn put_settings(State(state): State<SharedState>, Json(req): Json<SettingsPut>) -> Response {
@@ -1186,6 +1219,32 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
         if let Some(sub) = &req.subagent_models {
             crate::subagent_models::save(&state.db, sub)?;
         }
+        // 提问 / 长期目标设置：全部钳制到合法范围后写库。钳制（而不是 400 拒绝）
+        // 与其它设置的宽容口径一致：写错一个数字不该让整份设置存不进去。
+        if let Some(secs) = req.ask_timeout_secs {
+            let clamped = secs.clamp(
+                crate::goal::ASK_TIMEOUT_MIN_SECS,
+                crate::goal::ASK_TIMEOUT_MAX_SECS,
+            );
+            state
+                .db
+                .set_setting(crate::goal::SETTING_ASK_TIMEOUT, &clamped.to_string())?;
+        }
+        if let Some(turns) = req.goal_max_turns {
+            let clamped = turns.clamp(1, crate::goal::MAX_TURNS_LIMIT);
+            state
+                .db
+                .set_setting(crate::goal::SETTING_MAX_TURNS, &clamped.to_string())?;
+        }
+        if let Some(secs) = req.goal_ask_timeout_secs {
+            let clamped = secs.clamp(
+                crate::goal::ASK_TIMEOUT_MIN_SECS,
+                crate::goal::ASK_TIMEOUT_MAX_SECS,
+            );
+            state
+                .db
+                .set_setting(crate::goal::SETTING_GOAL_ASK_TIMEOUT, &clamped.to_string())?;
+        }
         Ok(())
     })();
     if let Err(e) = result {
@@ -1199,39 +1258,6 @@ async fn list_skills(State(state): State<SharedState>) -> Response {
     Json(serde_json::json!({
         "dir": dir.to_string_lossy(),
         "skills": crate::skills::list(&dir),
-    }))
-    .into_response()
-}
-
-/// 子代理类型清单：内置两类 + `.coder/agents/` 与全局自定义。
-/// 返回每类的 `name` / `description` / `when_to_use` / `tools` / `builtin`，
-/// **不返回指令正文**（正文只在子代理运行时注入）。
-async fn list_agents(
-    State(state): State<SharedState>,
-    AxumQuery(q): AxumQuery<RulesQuery>,
-) -> Response {
-    let cwd = match resolve_query_cwd(&state, &q) {
-        Ok(cwd) => cwd,
-        Err(resp) => return *resp,
-    };
-    let agents = crate::agents::collect(&cwd);
-    let items: Vec<serde_json::Value> = agents
-        .iter()
-        .map(|a| {
-            serde_json::json!({
-                "name": a.name,
-                "description": a.description,
-                "when_to_use": a.when_to_use,
-                "tools": a.tools,
-                "builtin": a.builtin,
-                "source": a.source,
-            })
-        })
-        .collect();
-    Json(serde_json::json!({
-        "dir": crate::agents::AGENTS_DIR,
-        "global_dir": crate::paths::agents_dir().to_string_lossy(),
-        "agents": items,
     }))
     .into_response()
 }
@@ -1350,7 +1376,9 @@ use files::{is_drive_root, next_available_dir, PasteReq};
 
 mod respond;
 pub(crate) use respond::server_err;
-use respond::{bad_request, error_response, resolve_query_cwd, session_not_found};
+// goal 等独立路由模块（merge 进主路由）共用同一响应出口：状态码口径必须唯一。
+use respond::session_not_found;
+pub(crate) use respond::{bad_request, error_response};
 
 // ---------- 内嵌前端静态资源 ----------
 

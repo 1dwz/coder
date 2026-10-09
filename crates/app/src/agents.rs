@@ -68,6 +68,37 @@ pub const BUILTIN_PLAN: &str = "plan";
 /// `read_only`，见 `docs/USAGE-agents.md`）。
 const READONLY_TOOLS: &[&str] = &["read_file", "list_dir", "search_code"];
 
+/// 子代理定义的来源层级。顺序即优先级（内置 < 全局 < 项目级）。
+///
+/// **与 `builtin` 是两件事**：`builtin` 回答「这个名字是不是宿主代码里的保留名」，
+/// `origin` 回答「这份定义此刻从哪个 `.md` 读来」（或没有文件 = 内置表）。
+/// 与模式不同，子代理的**内置类型不可被文件覆盖**（`scan_dir` 先去重，内置永远在前），
+/// 因此这里不会出现「内置名 + 项目级文件」的组合；保留三层枚举是为了与模式同一套读写口径，
+/// 界面据此知道该去哪一层编辑/删除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum AgentOrigin {
+    /// 内置表（代码声明，无文件）。
+    Builtin,
+    /// 全局：`<数据目录>/agents/*.md`。
+    Global,
+    /// 项目级：`<工作区>/.coder/agents/*.md`。
+    Project,
+}
+
+impl AgentOrigin {
+    /// 对外字段值（API 的 `source`）——`builtin` / `global` / `workspace`。
+    ///
+    /// `workspace` 是**项目级的历史字面值**，与 `modes::ModeOrigin` 完全一致，不改名：
+    /// 前端两处按同一套取值判断，一边改名会让同一份响应在两处各判一半。
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentOrigin::Builtin => "builtin",
+            AgentOrigin::Global => "global",
+            AgentOrigin::Project => "workspace",
+        }
+    }
+}
+
 /// 一个子代理定义。
 #[derive(Debug, Clone, Serialize)]
 pub struct Agent {
@@ -88,6 +119,8 @@ pub struct Agent {
     pub builtin: bool,
     /// 来源（内置标记 / 文件绝对路径，便于排查）
     pub source: String,
+    /// 定义来源层级（界面据此区分「内置 / 全局 / 项目级」并决定去哪一层编辑）。
+    pub origin: AgentOrigin,
 }
 
 /// 内置「通用子代理」：通用执行者，能读能写能跑命令。
@@ -193,6 +226,7 @@ pub fn builtins() -> Vec<Agent> {
             instructions: GENERAL_INSTRUCTIONS.into(),
             builtin: true,
             source: "<builtin>".into(),
+            origin: AgentOrigin::Builtin,
         },
         Agent {
             name: BUILTIN_EXPLORE.into(),
@@ -203,6 +237,7 @@ pub fn builtins() -> Vec<Agent> {
             instructions: EXPLORE_INSTRUCTIONS.into(),
             builtin: true,
             source: "<builtin>".into(),
+            origin: AgentOrigin::Builtin,
         },
         Agent {
             name: BUILTIN_RESEARCH.into(),
@@ -214,6 +249,7 @@ pub fn builtins() -> Vec<Agent> {
             instructions: RESEARCH_INSTRUCTIONS.into(),
             builtin: true,
             source: "<builtin>".into(),
+            origin: AgentOrigin::Builtin,
         },
         Agent {
             name: BUILTIN_PLAN.into(),
@@ -224,6 +260,7 @@ pub fn builtins() -> Vec<Agent> {
             instructions: PLAN_INSTRUCTIONS.into(),
             builtin: true,
             source: "<builtin>".into(),
+            origin: AgentOrigin::Builtin,
         },
     ]
 }
@@ -241,8 +278,8 @@ fn parse_frontmatter(text: &str) -> (String, String, String, Vec<String>, &str) 
     (name, desc, when, tools, fm.body)
 }
 
-/// 解析单个子代理定义文件。文件名用于回退类型名。
-fn read_agent(path: &Path, file_name: &str) -> Option<Agent> {
+/// 解析单个子代理定义文件。文件名用于回退类型名。`origin` 是该文件所属层级。
+fn read_agent(path: &Path, file_name: &str, origin: AgentOrigin) -> Option<Agent> {
     // 与 rules.rs / identity.rs 同一解码口径：GBK 等非 UTF-8 定义文件（中文 Windows
     // 常见）必须正确转码，否则会被整体丢弃且用户无从得知。
     let bytes = match std::fs::read(path) {
@@ -292,11 +329,38 @@ fn read_agent(path: &Path, file_name: &str) -> Option<Agent> {
         instructions,
         builtin: false,
         source: path.to_string_lossy().into_owned(),
+        origin,
     })
 }
 
+/// 子代理类型名的合法性：与模式名同一口径（会变成文件名，必须拒绝路径分隔符这类值）。
+///
+/// 为什么单独一个函数而不是复用 `modes::valid_name`：两者的**上限语义不同来源**
+/// （模式名上限 64 是模式侧定的，子代理历史上没有上限），将来任一侧调整都不该牵动另一侧。
+/// 但**字符集必须一致**：两处都要把它拼进文件路径与 URL 段，字符集不同就会出现
+/// 「一个入口收、另一个入口拒」的错位。
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// 内置类型名（**不可经界面/API 改写**）。
+///
+/// 与模式同一条理由：内置四类的指令与工具建议是宿主代码声明的既定行为
+/// （`docs/USAGE-agents.md` 与系统的「子代理协作」段都按它们讲选型），
+/// 让界面整份覆盖掉，等于把「内置类型表」这条唯一来源交给一次误点。
+///
+/// 手写 `.coder/agents/<内置名>.md` 仍被忽略（`scan_dir` 先去重，内置永远在前），
+/// 因此禁用界面入口不会改变既有的文件侧行为。
+pub fn is_builtin_name(name: &str) -> bool {
+    builtins().iter().any(|a| a.name == name)
+}
+
 /// 扫描单个目录，把解析成功的定义追加到 `out`（与已有同名去重，先扫者优先）。
-fn scan_dir(dir: &Path, label: &str, out: &mut Vec<Agent>) {
+fn scan_dir(dir: &Path, label: &str, origin: AgentOrigin, out: &mut Vec<Agent>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return; // 目录不存在 = 无自定义定义，正常
     };
@@ -321,7 +385,7 @@ fn scan_dir(dir: &Path, label: &str, out: &mut Vec<Agent>) {
         let Some(fname) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        if let Some(agent) = read_agent(&p, &fname) {
+        if let Some(agent) = read_agent(&p, &fname, origin) {
             if out.iter().any(|a| a.name.eq_ignore_ascii_case(&agent.name)) {
                 tracing::warn!(
                     "子代理类型名重复，已忽略后者: {} ({})",
@@ -343,11 +407,16 @@ pub fn collect(cwd: &str) -> Vec<Agent> {
     let mut out: Vec<Agent> = builtins();
     // 工作区自定义（优先于全局）
     let ws_dir = Path::new(cwd).join(AGENTS_DIR);
-    scan_dir(&ws_dir, AGENTS_DIR, &mut out);
+    scan_dir(&ws_dir, AGENTS_DIR, AgentOrigin::Project, &mut out);
     let ws_count = out.len();
     // 全局自定义（默认 <数据目录>/agents）
     let global_dir = crate::paths::agents_dir();
-    scan_dir(&global_dir, &global_dir.to_string_lossy(), &mut out);
+    scan_dir(
+        &global_dir,
+        &global_dir.to_string_lossy(),
+        AgentOrigin::Global,
+        &mut out,
+    );
     let global_count = out.len();
 
     // 内置保持最前且固定顺序；自定义部分按名称排序
@@ -374,6 +443,71 @@ pub fn find(cwd: &str, name: &str) -> Option<Agent> {
     collect(cwd)
         .into_iter()
         .find(|a| a.name.eq_ignore_ascii_case(want) || a.name == want)
+}
+
+/// 单条子代理定义正文（指令）的截断字节上限——与解析侧同一常量，供写端点预校验。
+pub const PER_AGENT_PROMPT_MAX_BYTES: usize = PER_AGENT_MAX_BYTES;
+
+/// frontmatter 值的**单行化 + 换行剔除**。
+///
+/// 与 `routes::modes_admin::flat_value` 同一条理由（那边已实测过事故形态）：frontmatter
+/// 是**按行解析**的，任何含换行的值都会顶出**新的键**、甚至伪造一个 `---` 结束行。
+/// 实测：`description: "第一行\n第二行"` 会多出一行 `第二行:`，读回时哪个生效取决于解析顺序。
+/// 凡拼进 frontmatter 的值一律先过它。
+pub(crate) fn flat_value(v: &str) -> String {
+    v.replace(['\r', '\n'], " ").trim().to_string()
+}
+
+/// 把一组字段渲染成子代理定义文件的全文（frontmatter + 正文）。`name` 由调用方保证已过校验。
+///
+/// 与 `modes_admin::render_mode_file` 的差别（**不要照搬那边的字段**）：
+/// - 子代理用 `when_to_use` 而非 `read_only` / `external` / `lock`——选型提示是它独有的维度；
+/// - `tools` 只有「不限制（不写该键）」与「白名单（写数组）」两态，**没有 `[]`=全拒的语义**：
+///   它是给子代理看的**建议**（真正的裁剪靠运行模式），写一个空数组与不写的效果完全相同，
+///   多一种状态只会让「为什么这个类型没有工具建议」变成一个查不出来的问题。
+pub(crate) fn render_agent_file(
+    name: &str,
+    description: &str,
+    when_to_use: &str,
+    tools: &[String],
+    instructions: &str,
+    max_prompt_bytes: usize,
+) -> Result<String, String> {
+    if instructions.len() > max_prompt_bytes {
+        return Err(format!(
+            "子代理指令正文过长：{} 字节，上限 {} 字节（{} KiB）。请精简后重试——\
+             不会截断保存，以免你以为保存成功而实际生效的是被砍掉的一段",
+            instructions.len(),
+            max_prompt_bytes,
+            max_prompt_bytes / 1024
+        ));
+    }
+    let description = flat_value(description);
+    let description = if description.is_empty() {
+        format!("自定义子代理 {name}")
+    } else {
+        description
+    };
+    let when = flat_value(when_to_use);
+    let when_line = if when.is_empty() {
+        String::new()
+    } else {
+        format!("when_to_use: {when}\n")
+    };
+    let cleaned: Vec<String> = tools
+        .iter()
+        .map(|s| flat_value(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let tools_line = if cleaned.is_empty() {
+        String::new()
+    } else {
+        format!("tools: [{}]\n", cleaned.join(", "))
+    };
+    Ok(format!(
+        "---\nname: {name}\ndescription: {description}\n{when_line}{tools_line}---\n\n{}\n",
+        instructions.trim()
+    ))
 }
 
 /// 渲染「可用子代理类型」清单（名称 + 描述 + 何时用）——注入主 agent 上下文，
