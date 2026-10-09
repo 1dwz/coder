@@ -419,6 +419,73 @@ async fn 结果json携带参数字段供前端渲染() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **白名单不含 `finish_task` 时子代理仍能正常收尾**（这条是实测，不是推理）。
+///
+/// 为什么要测：`Agent::tools` 变成真门禁后，白名单里没写的工具就**真的不可调用**——
+/// 包括 `finish_task`。三个内置只读类型的白名单都没列它。若「没有 finish_task ⇒ 任务永不结束」，
+/// 那所有只读子代理都会挂死，而这是个**不报错**的失败。
+///
+/// 实际行为（`agent/mod.rs` 的 `finish_nudge_retried` 分支）：无工具调用 → 追问一次 →
+/// 模型仍只吐正文 → **按完成收尾**（`Code 0`，不记 error）。本用例用 stub LLM
+/// （只吐正文、从不调用工具）跑真实子代理 run 来验证这一点。
+///
+/// 反向对照：把 `child_tools` 改成返回一个**全拒**的白名单（`Some(空集)`），本用例仍应通过
+/// ——因为收尾不依赖工具；但把它改成让 `run_exec` 在无 finish_task 时报错，则本用例红。
+#[tokio::test]
+async fn 白名单不含finish_task时子代理仍能收尾() {
+    let _guard = runner_test_guard().await;
+    let (state, dir) = test_state("subagent-no-finish");
+    let cwd = dir.to_string_lossy().to_string();
+    // 只许读的类型：白名单里**没有** finish_task
+    let agents_dir = dir.join(".coder/agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(
+        agents_dir.join("reader.md"),
+        "---\nname: reader\ndescription: 只读\ntools: [read_file, list_dir]\n---\n你只读。\n",
+    )
+    .unwrap();
+    // runner 原样转发 tools，并返回正文（模拟「子代理只说话、不调工具」）
+    set_runner_override(Arc::new(|_state, _sid, _task, _tools, _model| {
+        Box::pin(async move { Some("我查完了，结论是 X".to_string()) })
+    }));
+
+    let parent = state.db.create_session(&cwd).unwrap();
+    let run = state
+        .runs
+        .create_with_mode(&parent.id, "派一个只读子代理", None, None)
+        .unwrap();
+    let tasks = parse_args(&serde_json::json!({
+        "tasks": [{"name": "n", "description": "d", "task": "看看", "agent": "reader"}]
+    }))
+    .unwrap();
+    let out = execute(
+        state.clone(),
+        &parent.id,
+        &cwd,
+        tasks,
+        Some(run.id.clone()),
+        None,
+        None,
+        None,
+    )
+    .await;
+    // 子任务必须到达终态且成功（不是挂住、不是 failed）
+    assert_eq!(
+        out["ok"], true,
+        "白名单没有 finish_task 不该让子代理失败: {out}"
+    );
+    let status = out["results"][0]["status"].as_str().unwrap_or("");
+    assert_eq!(status, "done", "子代理必须正常收尾: {out}");
+    assert!(
+        out["results"][0]["result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("结论是 X"),
+        "返回的正文必须回填: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `SubagentEvent::Start` 必须带 description / agent / agent_explicit / warnings，
 /// 否则实时卡片与历史卡片会出现两套不同信息（实时路径看不到职责与参数问题）。
 #[tokio::test]
