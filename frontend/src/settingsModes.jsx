@@ -388,27 +388,30 @@ export function ModesSection({
           )}
           {createNote && <p className="hint modes-warn">{createNote}</p>}
           <div className="modes-list">
-            {modes.length === 0 && <p className="hint">（没有对外模式）</p>}
-            {modeGroups.map((g) => (
-              <div key={g.key} className="modes-group" data-scope={g.key}>
-                <div className="modes-group-head">
-                  <span>{SCOPE_GROUP_LABEL[g.key]}</span>
-                  <span className="mg-count">{g.items.length}</span>
-                  {g.key === scope && <span className="mg-write">写入此层</span>}
+            {/* 清单为空是**异常态**（后端至少会返回内置模式），此时只给一句总说明：
+                再把三个空组都渲染出来等于同一件事说四遍。 */}
+            {modes.length === 0
+              ? <p className="hint">（没有对外模式）</p>
+              : modeGroups.map((g) => (
+                <div key={g.key} className="modes-group" data-scope={g.key}>
+                  <div className="modes-group-head">
+                    <span>{SCOPE_GROUP_LABEL[g.key]}</span>
+                    <span className="mg-count">{g.items.length}</span>
+                    {g.key === scope && <span className="mg-write">写入此层</span>}
+                  </div>
+                  {g.items.length === 0
+                    ? <p className="hint modes-group-empty">（本层还没有条目）</p>
+                    : g.items.map((m) => (
+                      <ModeListItem
+                        key={`${g.key}:${m.name}`}
+                        mode={m}
+                        selected={selectedName === m.name}
+                        currentScope={scope}
+                        onClick={() => onSelect(m)}
+                      />
+                    ))}
                 </div>
-                {g.items.length === 0
-                  ? <p className="hint modes-group-empty">（本层还没有条目）</p>
-                  : g.items.map((m) => (
-                    <ModeListItem
-                      key={`${g.key}:${m.name}`}
-                      mode={m}
-                      selected={selectedName === m.name}
-                      currentScope={scope}
-                      onClick={() => onSelect(m)}
-                    />
-                  ))}
-              </div>
-            ))}
+              ))}
           </div>
         </div>
 

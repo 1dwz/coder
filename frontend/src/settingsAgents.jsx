@@ -368,27 +368,30 @@ export function AgentsSection({
             />
           )}
           <div className="modes-list">
-            {(agents || []).length === 0 && <p className="hint">（读不到类型清单）</p>}
-            {agentGroups.map((g) => (
-              <div key={g.key} className="modes-group" data-scope={g.key}>
-                <div className="modes-group-head">
-                  <span>{SCOPE_GROUP_LABEL[g.key]}</span>
-                  <span className="mg-count">{g.items.length}</span>
-                  {g.key === scope && <span className="mg-write">写入此层</span>}
+            {/* 读不到清单是异常态（后端至少会给内置类型），此时只给一句总说明：
+                再把三个空组都渲染出来等于同一件事说四遍。 */}
+            {(agents || []).length === 0
+              ? <p className="hint">（读不到类型清单）</p>
+              : agentGroups.map((g) => (
+                <div key={g.key} className="modes-group" data-scope={g.key}>
+                  <div className="modes-group-head">
+                    <span>{SCOPE_GROUP_LABEL[g.key]}</span>
+                    <span className="mg-count">{g.items.length}</span>
+                    {g.key === scope && <span className="mg-write">写入此层</span>}
+                  </div>
+                  {g.items.length === 0
+                    ? <p className="hint modes-group-empty">（本层还没有条目）</p>
+                    : g.items.map((a) => (
+                      <AgentListItem
+                        key={`${g.key}:${a.name}`}
+                        agent={a}
+                        selected={selectedName === a.name}
+                        currentScope={scope}
+                        onClick={() => onSelect(a)}
+                      />
+                    ))}
                 </div>
-                {g.items.length === 0
-                  ? <p className="hint modes-group-empty">（本层还没有条目）</p>
-                  : g.items.map((a) => (
-                    <AgentListItem
-                      key={`${g.key}:${a.name}`}
-                      agent={a}
-                      selected={selectedName === a.name}
-                      currentScope={scope}
-                      onClick={() => onSelect(a)}
-                    />
-                  ))}
-              </div>
-            ))}
+              ))}
           </div>
         </div>
 

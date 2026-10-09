@@ -115,6 +115,23 @@ t('scopeViewState：新建草稿恒算在当前层；另一层定义给出 offSc
   assert.equal(s4.layerName, '')
 })
 
+t('settingsModes.jsx / settingsAgents.jsx：清单为空时只给一句总说明，不渲染三个空组', () => {
+  // 空清单是异常态（后端至少会返回内置模式 / 两个内置类型）。把三个空组都渲染出来
+  // 等于同一件事说四遍，而真正的原因（读不到清单）反而看不出来。
+  for (const f of ['./settingsModes.jsx', './settingsAgents.jsx']) {
+    const src = read(f)
+    assert.match(
+      src,
+      /length === 0\s*\n?\s*\?\s*<p className="hint">/,
+      `${f} 必须在分组之前先接住空清单（先判 length === 0 给一句总说明，否则再渲染分组）`,
+    )
+    assert.ok(
+      !/<p className="hint">（[^）]*）<\/p>\}\s*\n\s*\{[a-zA-Z]+Groups\.map/.test(src),
+      `${f} 不得退回「先渲染一句说明、再照样分组」的旧写法`,
+    )
+  }
+})
+
 t('styles.css：项目级 / 全局 / 非当前层 三个徽标类都有规则，且项目级与全局的颜色不同', () => {
   const css = read('./styles.css')
   const proj = cssBlock(css, '.badge.scope-project')
