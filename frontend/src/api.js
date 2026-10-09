@@ -159,6 +159,25 @@ export const getAgentsByCwd = (cwd) =>
 /** 读单个类型的完整定义（含 instructions 正文）。 */
 export const getAgent = (cwd, name) =>
   api(`/api/agents/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}`)
+
+/**
+ * 子代理类型的**生效工具预览**（只读）：派给它一个任务时它实际能调用哪些工具。
+ *
+ * 与 `/api/modes/:name/effective` **响应同形**（`allowed` / `blocked` / `external_sources` /
+ * `counts`），但**入参判据不同**——这正是它单独存在的原因：
+ * 子代理跑在 `default` 模式（**父模式不传染**）、限深 1（不再派生子代理），
+ * 因此它看到的清单可能比父任务更宽或更窄。额外的字段：
+ * - `declared_tools`：该类型自己声明的白名单；`unrestricted: true` 表示空 = **不限制**
+ *   （与模式的三态不同，见 `Agent::tools`）；
+ * - `agent` / `builtin` / `source` / `mode` / `read_only`。
+ */
+export const getAgentEffective = (cwd, name, opts = {}) => {
+  const q = new URLSearchParams()
+  if (cwd) q.set('cwd', cwd)
+  else if (opts.sessionId) q.set('session_id', opts.sessionId)
+  const qs = q.toString()
+  return api(`/api/agents/${encodeURIComponent(name)}/effective${qs ? `?${qs}` : ''}`)
+}
 /** 新建/编辑子代理类型：写 `<scope>/<name>.md`（`scope` 缺省 `project`）。
  *  成功返回 `{ ok, name, file, source, agents:[...] }`。 */
 export const putAgent = (cwd, name, payload, scope) =>

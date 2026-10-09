@@ -36,8 +36,12 @@ t('类型名校验：路径分隔符与特殊字符不通过（名字会变成�
   for (const bad of ['a/b', 'a\\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', 'a\nb']) {
     assert.ok(validateAgentName(bad), `必须报错: ${bad}`)
   }
-  assert.match(validateAgentName('.'), /不能是/)
-  assert.match(validateAgentName('..'), /不能是/)
+  // 点开头的名字必须在**前端**就拦（与后端 `agents::valid_name` 同口径）：
+  // `scan_dir` 跳过点开头的文件，因此这类名字存下去也永远不会被加载。后端已 400，
+  // 前端不拦就只是让用户填完整张表、点保存才拿到 400。
+  for (const dotted of ['.', '..', '.hidden', '.a.b']) {
+    assert.match(validateAgentName(dotted), /不能以 \. 开头/, `必须报错: ${dotted}`)
+  }
 })
 
 t('类型名校验：合法名字通过，超长不通过', () => {

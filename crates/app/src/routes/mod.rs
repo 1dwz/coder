@@ -160,6 +160,13 @@ pub fn router() -> Router<SharedState> {
                 .put(agents_admin::put_agent)
                 .delete(agents_admin::delete_agent),
         )
+        // 子代理类型的生效预览（只读）：派给它一个任务时它实际能调用哪些工具。
+        // 与模式预览分开是因为**入参不同**——子代理跑在 `default`（父模式不传染）、
+        // 限深 1（不派生子代理），见 `agents_admin::agent_effective`。
+        .route(
+            "/api/agents/:name/effective",
+            get(agents_admin::agent_effective),
+        )
         .route("/api/pick-workspace", post(pick_workspace))
         .route("/api/new-workspace", post(new_workspace))
         .route("/api/dirs", get(list_dirs))

@@ -56,6 +56,7 @@ mod thinking;
 mod title;
 mod tool_catalog;
 mod tool_instructions;
+mod tool_preview;
 mod tools;
 mod win_dialog;
 mod workspaces;

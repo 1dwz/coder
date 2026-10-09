@@ -94,8 +94,12 @@ Coder 的「子代理类型」机制：主 agent 派发子任务时，通过 `sp
   因此自定义**不能覆盖内置类型名**（`general`/`explore`/`research`/`plan` 写了会被忽略），
   但工作区可覆盖全局同名。
 - 一类型一文件：`<类型名>.md`；读取时机为每次派发时扫描，增删文件即时生效。
-- **类型名会变成文件名**，因此只允许字母数字与 `-` `_` `.`（≤64 字节）。
+- **类型名会变成文件名**，因此只允许字母数字与 `-` `_` `.`（≤64 字节），且**不得以 `.` 开头**。
   `GET` / `PUT` / `DELETE` 三个入口都校验——名字会被拼进路径，`../x` 这类值必须被拒。
+  点开头的名字额外被拒的理由：`agents::scan_dir` **跳过点开头的文件**（那是编辑器与系统留下的
+  `.foo.md` 一类），允许它保存就等于允许一次「保存成功、清单里没有、文件却躺在磁盘上」的静默失败。
+  写入侧与读取侧的口径必须一致，由 `agents_admin/tests.rs::写入的名字必须能被读回` 钉住
+  （它遍历若干名字，逐个断言「PUT 成功 ⇒ collect 读得到」）。
 
 ### 3.2 文件格式（元数据 / frontmatter）
 
@@ -168,6 +172,40 @@ ANSI/GBK 的定义文件不会被整体丢弃。
   帮助其决定 `agent` 选型；**指令正文不进主 agent 上下文**。
 - 子代理运行时：其**类型系统指令**置于任务前，在独立子会话中执行。
 
+### 4.0 生效工具预览（「这个类型实际能调用什么」）
+
+设置页「子代理」分区的编辑器底部有一个**「生效工具预览」**块（内置类型也能看），
+也可以直接调 `GET /api/agents/:name/effective?cwd=`。
+
+与模式侧那个预览（`GET /api/modes/:name/effective`）**响应同形、判据同源**，
+但**入参不同**——这是它必须单独存在的原因，也是它最容易被误判的一点：
+
+| 前提 | 子代理 | 主任务 |
+| --- | --- | --- |
+| 运行模式 | **`default`**（子 run 的 `mode` 列恒为 `NULL`，**父模式不传染**） | 会话锁定的那个模式 |
+| 能否派生子代理 | **否**（限深 1，候选集里没有 `spawn_subagent`） | 是 |
+| 长期目标 | 否（子代理跑在自己的新会话里） | 是活跃目标的当前轮时为是 |
+| 工具白名单 | **该类型自己的 `tools`** | 模式自己的 `tools` |
+
+响应里这些前提**如实回显**（`mode` / `allow_subagents` / `goal_active`）：它们是两个预览的
+全部差异来源，而差异本身在离线测试里可能不可观测（`spawn_subagent` 只在子代理 runner 已注册时
+才进候选集，而那是进程级单例）——**不自报前提的话，「限深 1 被误传成 true」这类改动会一直绿灯**
+（本轮实测踩到过这个假绿）。
+
+前端还会顺手算出**「名单里哪些项命中不了任何工具」**——那是配置唯一的静默失效形态
+（写错一项，工具只是静默消失，不报错）。它把「名字写错」与「来源没接上」分开：
+`mcp__github__nope`（server 已连接、确凿不存在）与 `mcp__gitlab__x`（server 未连接、
+此刻无从核对）的下一步动作完全不同。
+
+预览**只读且不连接外部服务**：未连接的 MCP server / 插件状态如实列出，但不会被它顺手拉起来。
+
+### 4.1 被忽略的定义文件可以直接删
+
+`GET /api/agents` 的 `shadowed[]` 每项带 `file` / `name` / `winner` / `reason` / **`scope`**。
+`scope` 由后台给出（它知道文件在哪一层），界面**不按路径反推**——反推的后果是删错层。
+设置页据此在告警块里给一个「删除这份文件」按钮：说清「这份文件不生效，不需要就删掉」却不给删的
+入口，等于让用户自己去文件管理器找路径，而「改了个没反应的文件」最想做的正是删掉它。
+
 | 内容 | 主 agent | 子代理 |
 | --- | --- | --- |
 | 类型清单（名称+描述+何时用） | ✅ 注入 | ❌ |
@@ -194,6 +232,15 @@ curl "http://127.0.0.1:7610/api/agents?cwd=D:/proj"
 
 # 单个类型的完整定义（未知 → 404）
 curl "http://127.0.0.1:7610/api/agents/reviewer?cwd=D:/proj"
+
+# 生效工具预览（只读）：派给它一个任务时它实际能调用哪些工具、被哪一层拦下
+# → {"subject":"agent","agent":"explore","declared_tools":["read_file","list_dir","search_code"],
+#    "unrestricted":false,"mode":"default","allow_subagents":false,"goal_active":false,
+#    "allowed":[{"name":"read_file","group":"文件","source":"builtin"}, ...],
+#    "blocked":[{"name":"write_file","layer":"agent_type","reason":"..."}, ...],
+#    "external_sources":{"mcp":[...],"plugins":[...]},
+#    "counts":{"candidates":N,"allowed":M,"blocked":K}}
+curl "http://127.0.0.1:7610/api/agents/explore/effective?cwd=D:/proj"
 ```
 
 前端入口：**「⚙ 设置 → 🤖 子代理」分区**（新建/编辑/删除，见 §3.0 与 `CONFIGURATION.md` §4）；
@@ -227,11 +274,14 @@ curl "http://127.0.0.1:7610/api/agents/reviewer?cwd=D:/proj"
 | 模块 | 职责 |
 | --- | --- |
 | `crates/app/src/agents.rs` | 子代理类型解析（**内置四类指令** + frontmatter/正文/上限容错）、`render_catalog`、`render_agent_file`（写侧渲染） |
-| `crates/app/src/routes/agents_admin.rs` | 类型定义的读写端点（清单 / 详情 / PUT / DELETE，含作用域、名字校验、内置名保护） |
+| `crates/app/src/tool_preview.rs` | **生效预览的唯一实现**（两个端点共用）：候选集装配 + 逐名裁定 + 归因 + 外部来源状态 |
+| `crates/app/src/routes/agents_admin.rs` | 类型定义的读写端点（清单 / 详情 / PUT / DELETE，含作用域、名字校验、内置名保护）与**生效预览** `GET /api/agents/:name/effective` |
 | `subagent/mod.rs` | `SubTask.agent`（类型）；派发时拼装类型系统指令到任务前；按类型解析模型覆盖（`subagent_model_override`）并经 `SubagentRunner` 第 5 参传入 |
 | `agent/mod.rs` | `build_system_prompt` 注入「可用子代理类型」清单 |
 | `routes/mod.rs` | `/api/agents` 路由注册（处理体在 `agents_admin.rs`） |
 | `crates/app/src/paths.rs` | `agents_dir()`（全局目录） |
-| `frontend/src/settingsAgents.jsx` | 设置页「子代理」分区（可写编辑器） |
+| `frontend/src/settingsAgents.jsx` | 设置页「子代理」分区（可写编辑器 + 生效预览 + 被忽略文件的删除入口） |
+| `frontend/src/settingsEffective.jsx` | **共享的生效预览面板**（「模式」与「子代理」两个分区同一个组件） |
+| `frontend/src/toolPreview.js` | 预览的共享纯逻辑（命中判定 / 未命中项 / 结论文案），单测 `toolPreview.test.mjs` |
 | `frontend/src/agentEditor.js` | 该分区的纯逻辑（校验 / 草稿 / 脏判定 / 作用域），单测 `agentEditor.test.mjs` |
 | `frontend/src/settingsCatalog.jsx` | 设置页「工具与能力」分区的「子代理类型」只读总览 |

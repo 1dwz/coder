@@ -9,131 +9,13 @@ import {
   modePanelState, canDelete, canEdit, editableInScope, scopeOfSource,
   PROMPT_MAX_BYTES, promptBytes, promptTooLong,
   entryCovers, toggleAll, wildcardEntries, isWildcardEntry,
-  toolsSummary, flattenSources, unreachableEntries, effectiveSummary,
+  toolsSummary,
 } from './modeEditor.js'
 import { groupCatalog, normalizeNames, errorMessage, briefDescription, groupExternalTools, wildcardForGroup, groupToolNames } from './toolsCatalog.js'
+// 生效预览面板是**共享组件**（「子代理」分区用的是同一个）：两处回答的是同一个问题，
+// 各写一份必然漂移，而漂移的症状是「同一件事在两页给出不同答案」。
+import { EffectivePanel } from './settingsEffective.jsx'
 
-/// 生效预览面板：这个模式下**实际会下发**哪些工具、被哪一层拦下、白名单里哪些项命中不了。
-///
-/// 它是「配完不知道对不对」的直接答案。此前用户只能靠试：白名单里写错一项的后果是那个工具
-/// **静默消失**（模型只是说「我没有那个工具」），而这几种写法都不可见——外部工具名拼错、
-/// 来源当前未连接、`external: false` 与名单里的 `mcp__*` 互相矛盾、工作区目录不存在导致整体只读。
-///
-/// 三条纪律：
-/// 1. **必须说清「按已保存的定义计算」**：草稿未保存时预览仍是旧定义，不说就会出现
-///    「我改了但预览没变」这类误判（用户会据此认为改动没生效）。
-/// 2. **拦截项逐条给后端的原因**（`reason` 由后端生成，界面不另写一版）。
-/// 3. **空白名单 ≠ 没有拦截**：`roster` 为空数组时白名单里一个项都没有，此时
-///    「未命中」应为空（没有项可命中），而不是把「全部内置工具都被拦」说成配置错误。
-function ModeEffectivePanel({ name, effective, busy, dirty, onPreview }) {
-  const [open, setOpen] = useState(true)
-  const allowed = Array.isArray(effective?.allowed) ? effective.allowed : []
-  const blocked = Array.isArray(effective?.blocked) ? effective.blocked : []
-  // 全集 = 放行 ∪ 拦截（后端把候选集恰好分成这两半，`counts` 也守着这条不变量）
-  const universe = useMemo(
-    () => [...allowed.map((a) => a.name), ...blocked.map((b) => b.name)],
-    [allowed, blocked],
-  )
-  const sources = useMemo(() => flattenSources(effective), [effective])
-  const unmatched = useMemo(
-    () => unreachableEntries(effective?.roster, universe, sources),
-    [effective, universe, sources],
-  )
-  const groups = useMemo(
-    () => groupCatalog(allowed.map((a) => ({ name: a.name, group: a.group, source: a.source }))),
-    [allowed],
-  )
-  const layerLabel = (layer) => (layer === 'agent_type' ? '子代理类型' : '模式')
-  const sourceLabel = (src) => {
-    if (src === 'mcp') return 'MCP'
-    if (src === 'plugin') return '插件'
-    if (src === 'dynamic') return '运行期注册'
-    return '内置'
-  }
-  const offline = sources.filter((s) => s.status !== 'connected')
-
-  return (
-    <div className="modes-block modes-effective">
-      <div className="mf-title">
-        <button type="button" className="modes-effective-toggle" aria-expanded={open}
-          onClick={() => setOpen((v) => !v)}>
-          {open ? '▾' : '▸'} 生效预览
-        </button>
-        <button type="button" className="btn small" disabled={busy}
-          onClick={() => onPreview(name)}>{busy ? '读取中…' : '刷新'}</button>
-      </div>
-      {!open ? null : !effective ? (
-        <p className="hint">尚未读取。点「刷新」按<strong>已保存的</strong>定义算一遍实际会下发哪些工具。</p>
-      ) : (
-        <>
-          <p className="hint" style={{ marginTop: 0 }}>{effectiveSummary(effective)}</p>
-          {dirty && (
-            <p className="hint modes-warn">
-              这里有未保存的改动，预览仍是<strong>已保存</strong>的那份定义：先保存再看预览。
-            </p>
-          )}
-          <p className="hint">
-            放行 {allowed.length} 项 · 拦截 {blocked.length} 项
-            {effective.external ? '' : ' · 不加载外部资源'}
-            {effective.read_only ? ' · 只读' : ''}
-            {effective.workspace_missing ? ' · 工作区目录不存在（宿主强制只读）' : ''}
-          </p>
-          {unmatched.length > 0 && (
-            <div className="modes-warn modes-unmatched">
-              <div className="mf-title">白名单里有 {unmatched.length} 项命中不了任何工具</div>
-              <p className="hint" style={{ marginTop: 0 }}>
-                这些项此刻<strong>不会放行任何东西</strong>（写错的工具名会静默消失，不会报错）。逐条看原因：
-              </p>
-              <ul className="modes-unmatched-list">
-                {unmatched.map((u) => (
-                  <li key={u.entry}>
-                    <code>{u.entry}</code> — {u.reason}
-                    {u.unresolved ? '（核对不了，不代表写错）' : ''}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-          {offline.length > 0 && (
-            <p className="hint">
-              未连接的外部来源：{offline.map((s) => `${s.name}（${s.status}）`).join('、')}
-              —— 未连接的来源列不出具体工具名，因此上表里不会有它们的工具。
-              {" "}<strong>预览不会去连接它们</strong>（只读，不拉起任何外部进程）。
-            </p>
-          )}
-          {groups.length > 0 && (
-            <div className="modes-effective-groups">
-              {groups.map((g) => (
-                <div key={g.group} className="modes-effective-group">
-                  <div className="mf-title">{g.group}（{g.items.length}）</div>
-                  <div className="tool-policy-list">
-                    {g.items.map((t) => (
-                      <span key={t.name} className="modes-effective-chip" title={sourceLabel(t.source)}>
-                        {t.name}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-          {blocked.length > 0 && (
-            <details className="modes-effective-blocked">
-              <summary className="hint">被拦下的 {blocked.length} 项（含原因）</summary>
-              <ul className="modes-unmatched-list">
-                {blocked.map((b) => (
-                  <li key={b.name}>
-                    <code>{b.name}</code> — <b>{layerLabel(b.layer)}</b> 拦下：{b.reason}
-                  </li>
-                ))}
-              </ul>
-            </details>
-          )}
-        </>
-      )}
-    </div>
-  )
-}
 
 /// 新建模式表单：输入模式名 + 实时校验 + 重名拦截。
 /// 用内联展开块而不是弹窗：它是本分区内的一次输入，不需要遮罩层与关闭逻辑。
@@ -560,8 +442,8 @@ export function ModesSection({
             <>
               <ModeReadOnlyView mode={detailFor} />
               {/* 内置模式只读，但「它实际下发什么」仍要能看——这是配置前该知道的事。 */}
-              <ModeEffectivePanel name={selectedName} effective={effective}
-                busy={previewBusy} dirty={false} onPreview={onPreview} />
+              <EffectivePanel effective={effective} busy={previewBusy}
+                onRefresh={() => onPreview(selectedName)} />
             </>
           ) : (
             <>
@@ -721,8 +603,8 @@ export function ModesSection({
               </div>
 
               {/* 生效预览：按**已保存**的定义算——草稿未保存时预览仍是旧定义，面板里会如实说明 */}
-              <ModeEffectivePanel name={selectedName} effective={effective}
-                busy={previewBusy} dirty={dirty} onPreview={onPreview} />
+              <EffectivePanel effective={effective} busy={previewBusy} dirty={dirty}
+                onRefresh={() => onPreview(selectedName)} />
             </>
           )}
         </div>

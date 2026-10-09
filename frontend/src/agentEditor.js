@@ -11,15 +11,21 @@
 //     多一种状态只会让「为什么这个类型没有工具建议」变成一个查不出来的问题。
 //   - 内置四类**不可经界面/API 改写**（后端 400），判据是 `builtin` 标记。
 
-/// 子代理类型名校验：后端文件名约束（`agents::valid_name`：字母数字与 - _ . ，≤64 字节）。
+/// 子代理类型名校验：后端文件名约束（`agents::valid_name`：字母数字与 - _ . ，≤64 字节，**不得点开头**）。
 ///
 /// 与模式名同口径（`modeEditor.js::validateModeName`）——两处都把它拼进文件路径，
 /// 字符集不同就会出现「一个入口收、另一个入口拒」的错位。
+///
+/// **点开头的名字必须在前端也拦**：后端 `scan_dir` 跳过点开头的文件，因此 `.foo` 存下去
+/// 也永远不会被加载（「保存成功但类型不见了」）。后端已经 400；前端不拦就会让用户先填完
+/// 整个表单、点保存才拿到一个 400——而正确的时机是他在输入框里打字的时候。
 export function validateAgentName(name) {
   const s = String(name || '').trim()
   if (!s) return '类型名不能为空'
   if (s.length > 64) return '类型名不得超过 64 字符'
-  if (s === '.' || s === '..') return '类型名不能是 . 或 ..'
+  // `.` 与 `..` 也落在这里：它们同样以点开头，而这条文案说明了「为什么不能」
+  // （旧文案只写「不能是 . 或 ..」，既没覆盖 `.foo`，也没给出理由）。
+  if (s.startsWith('.')) return '类型名不能以 . 开头（这类文件会被扫描跳过，保存了也不会生效）'
   if (s.includes('/') || s.includes('\\') || s.includes(':') || s.includes('*') ||
       s.includes('?') || s.includes('"') || s.includes('<') || s.includes('>') ||
       s.includes('|') || s.includes('\n') || s.includes('\r')) {

@@ -288,6 +288,100 @@ fn is_external_wildcard(name: &str) -> bool {
     prefix.starts_with(crate::mcp::TOOL_PREFIX) || prefix.starts_with(crate::plugins::TOOL_PREFIX)
 }
 
+/// `GET /api/agents/:name/effective?cwd=|session_id=` —— **子代理类型生效预览**。
+///
+/// 回答：「派给这个类型一个任务时，它实际能调用哪些工具？」
+///
+/// # 为什么它与模式预览是两个端点（而不是同一个）
+///
+/// 因为**判据的入参不同**，且这正是最容易被误判的一点：
+/// 子代理的工具集**不由父模式决定**——`main.rs::make_subagent_runner` 建子 run 时
+/// `mode` 列写 `None`，因此子代理运行在 `default` 模式（父模式不传染），
+/// 它的能力边界**完全**来自这个类型自己的 `tools`。
+/// 若复用模式预览端点，用户会看到一份被父模式裁剪过的清单——而子代理实际拿到的是另一份。
+///
+/// 三个入参必须与真实派发链一致，否则预览描述的是另一件事：
+/// - `mode = default.effective(cwd)`：子 run 的模式列恒为 `NULL`（见上）；
+///   工作区目录不存在时仍会被 `effective` 收成 `plan`（这一条对子代理同样成立）。
+/// - `allow_subagents = false`：限深 1，子代理**不再派生子代理**，
+///   因此它的候选集里没有 `spawn_subagent`。传 `true` 会显示一个它根本拿不到的工具。
+/// - `goal_active = false`：子代理跑在自己的新会话里，那里没有长期目标。
+///
+/// 裁定与装配 [同源](crate::tool_preview)，不重写任何一条判定。
+pub(super) async fn agent_effective(
+    axum::extract::State(state): axum::extract::State<crate::state::SharedState>,
+    AxumPath(name): AxumPath<String>,
+    AxumQuery(q): AxumQuery<RulesQuery>,
+) -> Response {
+    // 名字先校验：它会进 `agents::find` 的逐名字比对与 404 文案（与另外三个入口同一条纪律）。
+    if let Err(msg) = check_name(&name) {
+        return bad_request(msg);
+    }
+    let cwd = match super::respond::resolve_query_cwd(&state, &q) {
+        Ok(cwd) => cwd,
+        Err(resp) => return *resp,
+    };
+    // 走真实链路同一个入口 `agents::find`（它多做一层「忽略大小写与首尾空白」的归一，
+    // 与派发侧一致）——预览必须回答「派发时会不会找到这个名字」。
+    let Some(agent) = crate::agents::find(&cwd, &name) else {
+        return error_response(StatusCode::NOT_FOUND, format!("未知子代理类型: {name}"));
+    };
+    // 子代理自己的 run 模式列恒为 NULL ⇒ `default`；再按工作区可用来判定是否被收成只读。
+    let mode = crate::run_mode::RunMode::parse_stored(&cwd, None).effective(&cwd);
+    let tool_limit: Option<Vec<String>> = agent
+        .restriction()
+        .allow
+        .map(|s| s.into_iter().collect::<Vec<String>>());
+    // 两个前提既**参与计算**、又**如实回显**，因此必须是同一份值：写成两个字面量会各自漂移，
+    // 而回显的是一个、计算用的是另一个 —— 那正是本仓反复踩过的「说一套做一套」。
+    // 它们还是子代理预览与模式预览的**全部差异来源**，而差异本身在测试环境里可能是不可观测的
+    // （`spawn_subagent` 只在子代理 runner 已注册时才进候选集，而那是进程级单例）：
+    // 不自报前提的话，「限深 1 被误传成 true」这类改动在离线测试里**永远绿**（实测过）。
+    let allow_subagents = false;
+    let goal_active = false;
+    let preview = crate::tool_preview::preview(
+        &state,
+        &cwd,
+        allow_subagents,
+        &mode,
+        goal_active,
+        tool_limit.as_deref(),
+    )
+    .await;
+    let counts = crate::tool_preview::counts(&preview);
+    Json(serde_json::json!({
+        // 这份读数**在描述谁**（`agent` = 这个类型本身，与模式端点的「可选叠加类型」不同名同义）。
+        // 界面靠它选文案，**不靠猜字段在不在**——猜的判据改名后静默走错分支。
+        "subject": "agent",
+        "agent": agent.name,
+        "allow_subagents": allow_subagents,
+        "goal_active": goal_active,
+        "builtin": agent.builtin,
+        "source": agent_source_label(&agent),
+        // 类型自己声明的白名单：**空数组 = 不限制**（与模式的三态不同，见 `Agent::tools`）。
+        "declared_tools": agent.tools,
+        "unrestricted": agent.tools.is_empty(),
+        // 子代理运行在 `default`（父模式不传染）；工作区目录不存在时这里是 `plan`。
+        "mode": mode.name().unwrap_or(crate::preset::DEFAULT),
+        "workspace_missing": !crate::workspaces::dir_exists(&cwd),
+        "read_only": mode.readonly_at(&cwd),
+        "allowed": preview.allowed,
+        "blocked": preview.blocked,
+        "external_sources": crate::tool_preview::external_sources(&state).await,
+        "counts": counts,
+    }))
+    .into_response()
+}
+
+/// 类型的来源标记（与 `agent_json` 的 `source` 同口径，取自 `source_and_file`）。
+fn agent_source_label(a: &crate::agents::Agent) -> &'static str {
+    match a.origin {
+        AgentOrigin::Builtin => "builtin",
+        AgentOrigin::Global => AgentOrigin::Global.label(),
+        AgentOrigin::Project => AgentOrigin::Project.label(),
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct AgentPut {
     /// 项目级写时用到；`scope=global` 时可为空。

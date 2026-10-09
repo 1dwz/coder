@@ -324,23 +324,9 @@ pub(super) struct ModeEffectiveQuery {
     pub(super) goal: Option<bool>,
 }
 
-/// 一个工具全名属于哪条来源（`allowed` 每项的 `source` 字段）。
+/// 工具来源分类 / 归因 / `counts` 都由 [`crate::tool_preview`] 提供——**两个预览端点共用
+/// 同一实现**，见该模块文档（两份判定必然漂移，而症状是「预览说能用、实际不行」）。
 ///
-/// 判据与装配顺序同源：外部来源按**命名空间前缀**认（MCP 与插件的前缀不同，见
-/// `mcp::TOOL_PREFIX` / `plugins::TOOL_PREFIX`），运行期注册的算 `dynamic`，
-/// 其余（含条件性内置）一律 `builtin`。
-fn tool_source(state: &crate::state::AppState, name: &str) -> &'static str {
-    if name.starts_with(crate::mcp::TOOL_PREFIX) {
-        "mcp"
-    } else if name.starts_with(crate::plugins::TOOL_PREFIX) {
-        "plugin"
-    } else if state.tools.is_dynamic_tool(name) {
-        "dynamic"
-    } else {
-        "builtin"
-    }
-}
-
 /// `GET /api/modes/:name/effective?cwd=|session_id=&agent=&goal=` —— **生效工具预览**。
 ///
 /// 回答一个此前只能靠试出来的问题：「这个模式下，实际会下发哪些工具？」
@@ -354,18 +340,11 @@ fn tool_source(state: &crate::state::AppState, name: &str) -> &'static str {
 ///
 /// # 判据与真实运行**同源**（这是本端点的全部价值）
 ///
-/// 候选集 = [`crate::agent::assemble_tool_defs`]（真实下发的**过滤前**全集）；
-/// 裁定 = `crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit)`——与
-/// `tool_catalog::apply_pipeline`（下发侧）和 `agent::execute_tool_round`（执行侧）是同一个实现。
-/// 因此本端点**不可能**与真实行为分叉：它不重写任何一条判定。
+/// 装配与裁定都在 [`crate::tool_preview`] 里，本函数只做「解析入参 + 拼响应」。
 ///
 /// 三件必须守住的纪律：
-/// 1. **绝不调用 `ensure_all_connected`**：它是只读预览，连一个外部进程都不该拉起
-///    （`mcp::status()` / `plugins::status()` 只读已有状态；未连接的来源在
-///    `external_sources` 里如实标出来，而不是顺手把它连上）。
-/// 2. **未连接的来源列不出具体工具名**：工具名只在握手之后的 `tools/list` 里存在。
-///    因此响应里给的是**来源级**事实（名字 / 状态 / 已连接时的工具名），
-///    前端据此把「名单里那一项命中不了」区分为「拼错」与「来源没连上」——两者下一步动作不同。
+/// 1. **绝不调用 `ensure_all_connected`**：它是只读预览，连一个外部进程都不该拉起。
+/// 2. **未连接的来源列不出具体工具名**：见 [`crate::tool_preview`] 的模块文档。
 /// 3. **名字先校验**（`check_name`）：它会被拼进 `modes::get` 的路径查找与 404 文案。
 ///
 /// 预览按**已保存的**定义计算：草稿改动要先保存（界面必须如实说明，否则会显示一份
@@ -406,69 +385,32 @@ pub(super) async fn mode_effective(
                     .allow
                     .map(|s| s.into_iter().collect::<Vec<String>>()),
             ),
-            None => {
-                let known: Vec<String> = crate::agents::collect(&cwd)
-                    .iter()
-                    .map(|a| a.name.clone())
-                    .collect();
-                return bad_request(format!(
-                    "未知子代理类型 {want:?}：可用类型为 {}",
-                    known.join(" / ")
-                ));
-            }
+            None => return unknown_agent_response(&cwd, want),
         },
     };
-    let (candidates, _skills) =
-        crate::agent::assemble_tool_defs(&state, &cwd, true, &mode, goal_active).await;
-    let pipeline = crate::tools::pipeline::Pipeline::new(&cwd, &mode, tool_limit.as_deref());
-    let mode_restriction = mode.restriction_at(&cwd);
-    let mut allowed: Vec<serde_json::Value> = Vec::new();
-    let mut blocked: Vec<serde_json::Value> = Vec::new();
-    for d in &candidates {
-        let decision = pipeline.check(&d.name, &d.name);
-        if decision.allowed() {
-            allowed.push(serde_json::json!({
-                "name": d.name,
-                "group": crate::tool_catalog::group_of(&d.name),
-                "source": tool_source(&state, &d.name),
-            }));
-        } else {
-            // 归因：`Pipeline::check` 先判模式、再判类型白名单，因此「两层都拦」时归给**模式**
-            // （先撞的那一层）。`layer` 的取值域只有 `mode` / `agent_type` 两个——它们是
-            // 用户下一步要改的那个东西（换模式 vs 改类型的 tools）。
-            let layer = if mode_restriction.permits(&d.name) {
-                "agent_type"
-            } else {
-                "mode"
-            };
-            blocked.push(serde_json::json!({
-                "name": d.name,
-                "layer": layer,
-                "reason": decision.reason.unwrap_or_default(),
-            }));
-        }
-    }
-    // 确定性输出：候选集来自多个来源（内置注册表 / MCP / 插件 / 条件性内置），顺序不稳定。
-    let by_name = |a: &serde_json::Value, b: &serde_json::Value| {
-        a["name"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["name"].as_str().unwrap_or(""))
-    };
-    allowed.sort_by(by_name);
-    blocked.sort_by(by_name);
-    let counts = serde_json::json!({
-        "candidates": candidates.len(),
-        "allowed": allowed.len(),
-        "blocked": blocked.len(),
-    });
-    // 外部来源状态（**只读**，不连接）。未连接的来源列不出具体工具名——见本函数文档第 2 条。
-    let external_sources = serde_json::json!({
-        "mcp": state.mcp.status().await,
-        "plugins": state.plugins.status().await,
-    });
+    // 主任务：`allow_subagents = true`（主代理可以派子代理）。
+    // 两个前提既**参与计算**、又**如实回显**，因此必须是同一份值：
+    // 写成两个字面量会各自漂移，而回显的是一个、计算用的是另一个——那正是本仓反复踩过的
+    // 「说一套做一套」形态（预览说「限深 1」，实际按可派子代理算）。
+    let allow_subagents = true;
+    let preview = crate::tool_preview::preview(
+        &state,
+        &cwd,
+        allow_subagents,
+        &mode,
+        goal_active,
+        tool_limit.as_deref(),
+    )
+    .await;
+    let counts = crate::tool_preview::counts(&preview);
     Json(serde_json::json!({
+        // 这份读数**在描述谁**：`mode` = 某个运行模式（`agent` 字段是它可选叠加的类型），
+        // `agent` = 某个子代理类型本身。界面靠它选文案，**不靠猜字段在不在**。
+        "subject": "mode",
         "mode": name,
+        // 主任务可以派子代理，因此候选集里可能有 `spawn_subagent`。
+        // 显式回显而不是让界面/测试去猜——「预览没告诉你的那个前提」正是它最该说清的东西。
+        "allow_subagents": allow_subagents,
         // 真正生效的那个模式：工作区目录不存在时会被强制成 `plan`（与运行期同判据）。
         "effective_mode": mode.name().unwrap_or(crate::preset::DEFAULT),
         "workspace_missing": workspace_missing,
@@ -478,12 +420,28 @@ pub(super) async fn mode_effective(
         "roster": mode.definition(&cwd).and_then(|m| m.tools),
         "goal_active": goal_active,
         "agent": agent_name,
-        "allowed": allowed,
-        "blocked": blocked,
-        "external_sources": external_sources,
+        "allowed": preview.allowed,
+        "blocked": preview.blocked,
+        // 外部来源状态（**只读**，不连接）。未连接的来源列不出具体工具名。
+        "external_sources": crate::tool_preview::external_sources(&state).await,
         "counts": counts,
     }))
     .into_response()
+}
+
+/// 未知子代理类型 → 400 并列出可用类型。
+///
+/// **不静默回落 `general`**（真实派发路径会回落）：预览的用途之一正是回答「这个名字对不对」，
+/// 悄悄换成 `general` 会让一个拼错的类型名在界面上显示成「一切正常」。
+pub(super) fn unknown_agent_response(cwd: &str, want: &str) -> Response {
+    let known: Vec<String> = crate::agents::collect(cwd)
+        .iter()
+        .map(|a| a.name.clone())
+        .collect();
+    bad_request(format!(
+        "未知子代理类型 {want:?}：可用类型为 {}",
+        known.join(" / ")
+    ))
 }
 
 #[derive(Deserialize)]

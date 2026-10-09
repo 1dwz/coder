@@ -20,6 +20,9 @@ import {
 // 工具行的两个状态（字面写入 vs 被通配覆盖）与「模式」分区共用同一实现——
 // 两处各写一份必然分叉，而分叉的症状是「勾了没反应」这类不报错的失效。
 import { entryCovers, toggleAll, wildcardEntries, isWildcardEntry } from './modeEditor.js'
+// 生效预览面板与「模式」分区**共用同一个组件**（两处回答的是同一个问题：实际会下发哪些工具、
+// 被哪一层拦下、白名单里哪些项命中不了）。
+import { EffectivePanel } from './settingsEffective.jsx'
 
 /// 白名单里的一行工具。与 `settingsModes.jsx::ToolRow` 同形同义（见那边的文档：
 /// 复选框只绑「字面写入」，覆盖态用只读标记——否则是一个按了没反应的控件）。
@@ -248,6 +251,10 @@ export function AgentsSection({
   onLoadAgent,
   onSave,
   onDelete,
+  effective,
+  previewBusy,
+  onPreview,
+  onDeleteShadowed,
   saving,
   deleting,
   error,
@@ -355,15 +362,25 @@ export function AgentsSection({
 
       {/* 被忽略的定义文件（同名冲突）。**必须显示**：子代理的内置类型不可被文件覆盖，
           被挡掉的文件若不说出来，用户看到的就是「我改了那个文件，一点变化都没有」。
-          原因文案由后端给（唯一出处），前端不再另写一版——两版必然漂移。 */}
+          原因文案由后端给（唯一出处），前端不再另写一版——两版必然漂移。
+          这里还给出**删除入口**：说清「这份文件不生效，不需要就删掉」而不给删的按钮，
+          等于让用户自己去文件管理器找路径——而「改了个没反应的文件」最想做的正是删掉它。
+          `scope` 由后端下发（它知道文件在哪一层），前端**不从路径反推**：反推的后果是删错层。 */}
       {Array.isArray(shadowed) && shadowed.length > 0 && (
         <div className="modes-shadowed">
           <div className="mf-title">⚠ 有 {shadowed.length} 份定义文件不会生效</div>
           {shadowed.map((s) => (
-            <p key={s.file} className="hint modes-warn">
-              <code>{s.file}</code>
-              <br />{s.reason}
-            </p>
+            <div key={s.file} className="modes-shadowed-item">
+              <p className="hint modes-warn" style={{ margin: 0 }}>
+                <code>{s.file}</code>
+                <br />{s.reason}
+              </p>
+              <button type="button" className="btn small danger"
+                disabled={deleting || !s.scope}
+                onClick={() => onDeleteShadowed(s)}>
+                删除这份文件
+              </button>
+            </div>
           ))}
         </div>
       )}
@@ -415,7 +432,12 @@ export function AgentsSection({
           ) : !effectiveDraft ? (
             <p className="hint">正在读取该类型的详情…</p>
           ) : readOnlyBuiltin ? (
-            <AgentReadOnlyView agent={detailFor} />
+            <>
+              <AgentReadOnlyView agent={detailFor} />
+              {/* 内置四类只读，但「它实际能调用哪些工具」仍要能看——这是选用/照它建变体前该知道的事。 */}
+              <EffectivePanel title="生效工具预览" effective={effective} busy={previewBusy}
+                onRefresh={() => onPreview(selectedName)} />
+            </>
           ) : (
             <>
               <div className="modes-editor-head">
@@ -572,6 +594,11 @@ export function AgentsSection({
                   <span className="hint">这个类型没有定义文件（内置定义），不可删除。</span>
                 )}
               </div>
+
+              {/* 生效预览（共享组件）：把这个类型的 `tools`（**真门禁**）实际放行/拦下什么摆出来。
+                  它按**已保存**的定义算，草稿未保存时面板会如实说明。 */}
+              <EffectivePanel title="生效工具预览" effective={effective} busy={previewBusy}
+                dirty={dirty} onRefresh={() => onPreview(selectedName)} />
             </>
           )}
         </div>

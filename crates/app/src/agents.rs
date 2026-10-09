@@ -373,9 +373,18 @@ fn read_agent(path: &Path, file_name: &str, origin: AgentOrigin) -> Option<Agent
 /// （模式名上限 64 是模式侧定的，子代理历史上没有上限），将来任一侧调整都不该牵动另一侧。
 /// 但**字符集必须一致**：两处都要把它拼进文件路径与 URL 段，字符集不同就会出现
 /// 「一个入口收、另一个入口拒」的错位。
+///
+/// # 为什么额外禁掉点开头的名字（与 `modes::valid_name` 的**有意差异**）
+///
+/// **写入必须等价于可加载**：`scan_dir` 跳过点开头的文件（那是编辑器与系统留下的
+/// `.foo.md` / 临时产物所在的一类），因此 `.foo` 经 `PUT` 写出的 `.foo.md` **永远不会被读回**。
+/// 允许它就会得到一个不报错的静默失败：保存成功、清单里没有、文件却躺在磁盘上。
+/// 模式侧不存在这个不对称（`modes::scan_dir` 不跳点开头的文件，`.foo.md` 照常加载），
+/// 所以那里不跟着改——两边的差异来自**各自的扫描器**，不是口径分歧。
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
+        && !name.starts_with('.')
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -412,12 +421,31 @@ pub struct ShadowedAgent {
     pub winner: String,
     /// 人读原因（直接展示给用户，不要在界面层另写一版）。
     pub reason: String,
+    /// **该文件所在的作用域**（`project` / `global`）。
+    ///
+    /// 为什么必须由后台给出、而不是让界面从路径反推：删除这份文件要调
+    /// `DELETE /api/agents/:name?scope=…`，而 scope 决定删哪一层。从路径反推需要界面知道
+    /// 数据目录的绝对位置并自己做前缀匹配——两处判据必然漂移，而漂移的后果是**删错层**
+    /// （把另一层的有效定义删掉，或用错层导致 404 而用户以为「删不掉」）。
+    pub scope: String,
 }
 
 /// 扫描单个目录，把解析成功的定义追加到 `out`（与已有同名去重，先扫者优先）。
 ///
 /// 被同名的先到者挡掉的文件**逐条记进 `shadowed`**（不是只打日志）——
 /// 见 [`ShadowedAgent`] 的理由：静默忽略是本模块唯一「改了没反应」的失败形态。
+///
+/// `origin` 只描述**这个目录属于哪一层**，与 `read_agent` 解析出的那份文件内容无关，
+/// 因此 [`scope_of`] 直接由它得出该文件的作用域（供界面精确删除，见 [`ShadowedAgent::scope`]）。
+fn scope_of(origin: AgentOrigin) -> &'static str {
+    match origin {
+        // 内置不是文件、永远不会是 shadowed 的那一方；给一个安全的兜底值而不是 panic。
+        AgentOrigin::Builtin => "project",
+        AgentOrigin::Project => "project",
+        AgentOrigin::Global => "global",
+    }
+}
+
 fn scan_dir(
     dir: &Path,
     label: &str,
@@ -461,11 +489,15 @@ fn scan_dir(
                 );
                 // 「内置」与「另一层」两种被挡原因的**下一步动作不同**（一个是无解、
                 // 一个是删掉上层那份），因此文案必须分开，不能合并成一句「名字冲突」。
+                //
+                // 括注里写的是**被忽略的那个文件路径**（`agent.source`），不是类型名：
+                // 类型名就在句首，重复一遍等于没告诉用户该动哪个文件（实测过：原实现
+                // 写成「这份文件（general）」，而 `general` 是类型名、不是路径）。
                 let reason = if winner.builtin {
                     format!(
                         "{} 是内置类型名，不可被文件覆盖：这份文件（{}）不会生效。\
                          如需定制，请改个不重名的名字；不需要就删掉这个文件",
-                        agent.name, winner.name
+                        agent.name, agent.source
                     )
                 } else {
                     format!(
@@ -473,7 +505,7 @@ fn scan_dir(
                          想用它请先删掉更高优先级那一份",
                         winner.name,
                         winner.origin.label(),
-                        agent.name
+                        agent.source
                     )
                 };
                 shadowed.push(ShadowedAgent {
@@ -485,6 +517,7 @@ fn scan_dir(
                         winner.origin.label().to_string()
                     },
                     reason,
+                    scope: scope_of(origin).to_string(),
                 });
                 continue;
             }
