@@ -6,7 +6,7 @@
 import React, { useState, useMemo, useEffect } from 'react'
 import {
   validateModeName, modeDraft, modeDraftFrom, modePayload, modeDirty,
-  modePanelState, canDelete, canEdit, editableInScope, scopeOfSource,
+  modePanelState, canDelete, canEdit, scopeOfSource,
   PROMPT_MAX_BYTES, promptBytes, promptTooLong,
   wildcardEntries,
   toolsSummary,
@@ -15,6 +15,11 @@ import { groupCatalog, errorMessage, groupExternalTools } from './toolsCatalog.j
 // 工具白名单选择器是**共享组件**（「子代理」分区用的是同一份）：两处各写一份已实测漂移，
 // 成因与不可再分开的理由见 settingsToolPicker.jsx 头部。
 import { ToolPickerBody } from './settingsToolPicker.jsx'
+// 作用域切换是**共享组件**（「子代理」分区用的是同一个）：两处各写一份已实测漂移
+// （按钮文案与提示行不一致），而漂移的症状是「同一件事在两个分区长得不一样」。
+import { ScopeSwitch, ScopeMismatchNotice } from './settingsScope.jsx'
+// 清单按「定义所在层」分组的判据也与「子代理」分区共用（`scopeGroups.js`）。
+import { groupItemsByScope, SCOPE_GROUP_LABEL, scopeNameOfItem, scopeViewState } from './scopeGroups.js'
 // 生效预览面板是**共享组件**（「子代理」分区用的是同一个）：两处回答的是同一个问题，
 // 各写一份必然漂移，而漂移的症状是「同一件事在两页给出不同答案」。
 import { EffectivePanel } from './settingsEffective.jsx'
@@ -96,15 +101,18 @@ function NewModeForm({ modes, scope, globalDir, onSubmit, onCancel, busy }) {
   )
 }
 
-/// 模式列表项：标「内置 / 项目 / 全局」「只读」「不加载外部」「会话锁定」徽章。
-/// **来源徽标分三种**：内置（无文件）、项目级（`.coder/modes/`）、全局（`<数据目录>/modes/`）——
-/// 把手写覆盖文件当自定义会误导用户，把两个层级混成一个会让用户不知道删的/改的是哪一层。
+/// 模式列表项：标「内置 / 项目级 / 全局」「只读」「不加载外部」「会话锁定」徽章。
+/// **来源徽标分三种颜色**：内置（中性灰）、项目级（`.coder/modes/`，蓝）、全局
+/// （`<数据目录>/modes/`，紫）——三者此前都写成 `.badge ok`，而 `.badge.ok` 在样式表里
+/// 没有规则，项目级与全局因此完全同色：用户看不出这条属于哪一层（也就不知道删的/改的是哪层）。
+/// 颜色与作用域切换里的两个选项一一对应。
 function ModeListItem({ mode, selected, currentScope, onClick }) {
   const badges = []
-  if (mode.source === 'workspace') badges.push(<span key="ws" className="badge ok">项目</span>)
-  if (mode.source === 'global') badges.push(<span key="gl" className="badge ok">全局</span>)
-  if (mode.source === 'builtin' && !mode.file) badges.push(<span key="bi" className="badge">内置</span>)
-  if (mode.source === 'builtin' && mode.file) badges.push(<span key="ov" className="badge">内置·已覆盖</span>)
+  if (mode.source === 'workspace') badges.push(<span key="ws" className="badge scope-project">项目级</span>)
+  if (mode.source === 'global') badges.push(<span key="gl" className="badge scope-global">全局</span>)
+  // 内置名被手写文件覆盖时，「内置」与层徽标**同时**出现：只显示层会让用户以为
+  // 这是一份可以随便改的普通自定义定义（它仍是内置名，界面不提供改写入口）。
+  if (mode.builtin) badges.push(<span key="bi" className="badge">{mode.file ? '内置·已覆盖' : '内置'}</span>)
   if (mode.read_only) badges.push(<span key="ro" className="badge">只读</span>)
   if (mode.external === false) badges.push(<span key="nx" className="badge">不加载外部</span>)
   if (mode.lock) badges.push(<span key="lk" className="badge">会话锁定</span>)
@@ -114,12 +122,15 @@ function ModeListItem({ mode, selected, currentScope, onClick }) {
   return (
     <button
       type="button"
-      className={`modes-list-item ${selected ? 'selected' : ''}`}
+      className={`modes-list-item ${selected ? 'selected' : ''} ${offScope ? 'off-scope' : ''}`}
       onClick={onClick}
       title={mode.description || mode.name}
     >
       <span className="modes-list-name">{mode.name}</span>
-      <span className="modes-list-badges">{badges}{offScope && <span className="badge">其他层</span>}</span>
+      <span className="modes-list-badges">
+        {badges}
+        {offScope && <span className="badge scope-other">非当前层</span>}
+      </span>
     </button>
   )
 }
@@ -215,6 +226,11 @@ export function ModesSection({
   // 外部来源（MCP / 插件）工具按提供方分组：白名单勾选的单位是「一个 server」，不是一条工具全名。
   // **必须在提前 return 之前调用**：hook 的调用次数不能随 `panelState` 变化。
   const extGroups = useMemo(() => groupExternalTools(externalTools), [externalTools])
+  // 清单按「定义所在层」分组：两层条目混在一起平铺时，用户看不出哪条属于哪层、
+  // 也看不出当前作用域会写到哪一层。判据与「同层同名」查重同源（`scopeKeyOfItem`），
+  // 且与「子代理」分区**共用同一份组头文案**（否则同一层在两边会叫不同名字）。
+  // **同样必须在提前 return 之前调用**。
+  const modeGroups = useMemo(() => groupItemsByScope(modes), [modes])
 
   // 切换作用域：作废当前选中与草稿（它们的归属可能属于另一层，留着会把改动写错层）。
   const onSwitchScope = (next) => {
@@ -245,6 +261,17 @@ export function ModesSection({
     setDraft(null)
     setConfirmDelete(false)
   }, [currentMode])
+
+  // 详情所在层（`project` / `global`）与「一键切到它那一层」。
+  // 旧实现只给一句「请先切到它所在的作用域」，而切作用域会清空选中——用户得先记住模式名、
+  // 切层、再从列表里把它找回来。切到的恒是它自己所在的那一层，因此不会把定义写到别处。
+  const detailLayerName = detailFor ? scopeNameOfItem(detailFor) : ''
+  // 「切层」不清空选中：切到的恒是定义自己那一层，草稿本来就没变（只是之前存不下去）。
+  const jumpToDetailScope = () => {
+    if (!detailFor) return
+    setScope(scopeOfSource(detailFor.source))
+    setConfirmDelete(false)
+  }
 
   const patchDraft = (patch) => {
     if (!effectiveDraft) return
@@ -312,20 +339,26 @@ export function ModesSection({
   // 内置模式只读：不渲染任何可改控件，也不给保存/删除入口（后端 PUT 同样 400）。
   // 新建草稿（isNew）永远可编辑——它还未落盘，不可能是内置定义。
   const readOnlyBuiltin = !isNew && !canEdit(detailFor)
-  // 这条模式的**文件载体是否在当前作用域那一层**：新建草稿永远算「在当前层」（尚未落盘）。
-  // 旧定义若在另一层，保存按钮禁用并提示切换作用域（否则会把定义复制到另一层而不自知）。
-  const fileInScope = isNew || editableInScope(detailFor, scope)
-  const scopeHint = scope === 'global'
-    ? (globalDir ? `全部工作区共用（${globalDir}/）` : '全部工作区共用（<数据目录>/modes/）')
-    : '只属于当前工作区（.coder/modes/）'
+  // 作用域视图状态（与「子代理」分区共用同一份判据，避免两处分叉）。
+  // `fileInScope`：这条模式的文件载体是否在当前作用域那一层（新建草稿恒算在当前层）。
+  const { fileInScope } = scopeViewState(detailFor, scope, isNew)
+  // 写侧的**真实落点**（与后端 `scope_dir` 同口径）：全局层目录由服务端下发 `globalDir`，
+  // 前端不硬编码数据目录（数据目录可被 `CODER_DATA_DIR` 覆盖）。
+  const scopeDir = scope === 'global' ? (globalDir || '<数据目录>/modes') : '.coder/modes'
+  const scopeWriteHint = (
+    <>
+      写入 <code>{scopeDir}/&lt;模式名&gt;.md</code>
+      （{scope === 'global' ? '所有工作区共用' : '只属于当前工作区'}）
+    </>
+  )
 
   return (
     <div className="settings-form modes-section">
       <p className="hint" style={{ marginTop: 0 }}>
-        自定义运行模式：配置专属系统指令与工具白名单。<strong>项目级</strong>写在当前工作区的
-        <code> .coder/modes/&lt;模式名&gt;.md</code>（只属于本工作区，优先级最高）；
-        <strong>全局</strong>写在数据目录的 <code>modes/</code> 下（所有工作区共用）。
-        <strong>内置模式（default / minimal）只读</strong>，不可在本页修改——需要变体请新建一个不重名的模式；
+        自定义运行模式 = <strong>专属系统指令</strong> + <strong>工具白名单</strong>。
+        同一份模式名可以在<strong>两层</strong>各存一份（项目级优先于全局，两者都优先于内置），
+        左侧先选作用域，分组标题标明每条属于哪一层。
+        <strong>内置模式（default / minimal）只读</strong>：定义由宿主代码声明，需要变体请新建一个不重名的模式；
         模式的启用入口在输入框上方（每个任务开始时选一次）。
       </p>
 
@@ -335,17 +368,9 @@ export function ModesSection({
       <div className="modes-layout">
         {/* 左侧模式列表 */}
         <div className="modes-sidebar">
-          {/* 作用域切换：决定新建/保存/删除作用到哪一层。**两层文件互不自动迁移**，
+          {/* 作用域切换（共享组件）：决定新建/保存/删除作用到哪一层。**两层文件互不自动迁移**，
               所以必须让用户显式选择，不得静默假定。 */}
-          <div className="modes-scope-switch">
-            <button type="button"
-              className={`btn small ${scope === 'project' ? 'primary' : ''}`}
-              onClick={() => onSwitchScope('project')}>项目级</button>
-            <button type="button"
-              className={`btn small ${scope === 'global' ? 'primary' : ''}`}
-              onClick={() => onSwitchScope('global')}>全局</button>
-          </div>
-          <p className="hint modes-scope-hint">{scopeHint}</p>
+          <ScopeSwitch scope={scope} onChange={onSwitchScope} hint={scopeWriteHint} />
           <div className="modes-sidebar-head">
             <span className="mf-title">模式（{modes.length}）</span>
             <button type="button" className="btn small" disabled={!!showNew}
@@ -364,14 +389,25 @@ export function ModesSection({
           {createNote && <p className="hint modes-warn">{createNote}</p>}
           <div className="modes-list">
             {modes.length === 0 && <p className="hint">（没有对外模式）</p>}
-            {modes.map((m) => (
-              <ModeListItem
-                key={m.name}
-                mode={m}
-                selected={selectedName === m.name}
-                currentScope={scope}
-                onClick={() => onSelect(m)}
-              />
+            {modeGroups.map((g) => (
+              <div key={g.key} className="modes-group" data-scope={g.key}>
+                <div className="modes-group-head">
+                  <span>{SCOPE_GROUP_LABEL[g.key]}</span>
+                  <span className="mg-count">{g.items.length}</span>
+                  {g.key === scope && <span className="mg-write">写入此层</span>}
+                </div>
+                {g.items.length === 0
+                  ? <p className="hint modes-group-empty">（本层还没有条目）</p>
+                  : g.items.map((m) => (
+                    <ModeListItem
+                      key={`${g.key}:${m.name}`}
+                      mode={m}
+                      selected={selectedName === m.name}
+                      currentScope={scope}
+                      onClick={() => onSelect(m)}
+                    />
+                  ))}
+              </div>
             ))}
           </div>
         </div>
@@ -394,11 +430,11 @@ export function ModesSection({
               <div className="modes-editor-head">
                 <span className="mf-title">{selectedName}{isNew ? '（新建，保存后生效）' : ''}</span>
                 {isNew && <span className="badge">未保存</span>}
-                {!isNew && detailFor?.source && (
-                  <span className="badge">
-                    {detailFor.source === 'global' ? `全局 · ${scopeHint}`
-                      : detailFor.source === 'workspace' ? '项目级'
-                      : '内置'}
+                {!isNew && detailFor && (
+                  <span className={`badge ${detailFor.source === 'global' ? 'scope-global' : detailFor.source === 'workspace' ? 'scope-project' : ''}`}>
+                    {detailFor.source === 'global' ? '全局层定义'
+                      : detailFor.source === 'workspace' ? '项目级定义'
+                      : '内置定义（无文件）'}
                   </span>
                 )}
               </div>
@@ -497,11 +533,8 @@ export function ModesSection({
                   {saving ? '保存中…' : (isNew ? '新建模式' : '保存模式')}
                 </button>
                 {!isNew && !fileInScope && (
-                  <span className="hint modes-warn">
-                    这条定义在{scope === 'global' ? '项目级' : '全局'}层，当前作用域是
-                    {scope === 'global' ? '全局' : '项目级'}：请先切到它所在的作用域再保存/删除
-                    （不会替你把定义搬到另一层）。
-                  </span>
+                  <ScopeMismatchNotice layerName={detailLayerName} scope={scope}
+                    onJump={jumpToDetailScope} />
                 )}
                 {!isNew && fileInScope && canDelete(detailFor) && (
                   confirmDelete ? (

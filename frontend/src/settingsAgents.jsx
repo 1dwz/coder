@@ -9,13 +9,18 @@
 import React, { useState, useEffect, useMemo } from 'react'
 import {
   validateAgentName, agentDraft, agentDraftFrom, agentPayload, agentDirty, agentToolsMode,
-  canEditAgent, canDeleteAgent, agentEditableInScope, scopeOfAgentSource,
+  canEditAgent, canDeleteAgent, scopeOfAgentSource,
   agentPanelState, instructionsBytes, instructionsTooLong, instructionsEmpty,
   agentSourceLabel, INSTRUCTIONS_MAX_BYTES,
 } from './agentEditor.js'
 import { errorMessage, groupCatalog, groupExternalTools } from './toolsCatalog.js'
 // 工具白名单选择器与「模式」分区**共用同一个组件**（各写一份已实测漂移，见 settingsToolPicker.jsx）。
 import { ToolPickerBody } from './settingsToolPicker.jsx'
+// 作用域切换是**共享组件**（「模式」分区用的是同一个）：两处各写一份已实测漂移
+// （按钮文案与提示行不一致），而漂移的症状是「同一件事在两个分区长得不一样」。
+import { ScopeSwitch, ScopeMismatchNotice } from './settingsScope.jsx'
+// 清单按「定义所在层」分组的判据也与「模式」分区共用（`scopeGroups.js`）。
+import { groupItemsByScope, SCOPE_GROUP_LABEL, scopeNameOfItem, scopeViewState } from './scopeGroups.js'
 // 生效预览面板与「模式」分区**共用同一个组件**（两处回答的是同一个问题：实际会下发哪些工具、
 // 被哪一层拦下、白名单里哪些项命中不了）。
 import { EffectivePanel } from './settingsEffective.jsx'
@@ -102,12 +107,14 @@ function NewAgentForm({ agents, scope, globalDir, onSubmit, onCancel, busy }) {
   )
 }
 
-/// 清单项：标「内置 / 项目 / 全局」与工具建议条数。
+/// 清单项：标「内置 / 项目级 / 全局」与工具条数。
+/// **来源徽标分色**（与「模式」分区同一套类名）：都写成 `.badge ok` 时项目级与全局同色，
+/// 用户看不出这条类型属于哪一层。
 function AgentListItem({ agent, selected, currentScope, onClick }) {
   const badges = []
   const label = agentSourceLabel(agent)
-  if (label.includes('项目')) badges.push(<span key="ws" className="badge ok">项目</span>)
-  if (label.includes('全局')) badges.push(<span key="gl" className="badge ok">全局</span>)
+  if (label.includes('项目')) badges.push(<span key="ws" className="badge scope-project">项目级</span>)
+  if (label.includes('全局')) badges.push(<span key="gl" className="badge scope-global">全局</span>)
   if (label.includes('内置')) badges.push(<span key="bi" className="badge">{label}</span>)
   const toolCount = Array.isArray(agent.tools) ? agent.tools.length : 0
   if (toolCount > 0) badges.push(<span key="tt" className="badge">{toolCount} 工具</span>)
@@ -116,14 +123,14 @@ function AgentListItem({ agent, selected, currentScope, onClick }) {
   return (
     <button
       type="button"
-      className={`modes-list-item ${selected ? 'selected' : ''}`}
+      className={`modes-list-item ${selected ? 'selected' : ''} ${offScope ? 'off-scope' : ''}`}
       onClick={onClick}
       title={agent.description || agent.name}
     >
       <span className="modes-list-name">{agent.name}</span>
       <span className="modes-list-badges">
         {badges}
-        {offScope && <span className="badge">其他层</span>}
+        {offScope && <span className="badge scope-other">非当前层</span>}
       </span>
     </button>
   )
@@ -202,6 +209,9 @@ export function AgentsSection({
   // **必须在提前 return 之前调用**（hook 调用次数不得随 `panelState` 变化）。
   const groups = useMemo(() => groupCatalog(builtinTools), [builtinTools])
   const extGroups = useMemo(() => groupExternalTools(externalTools), [externalTools])
+  // 清单按「定义所在层」分组（与「模式」分区同一份判据与组头文案）。
+  // **必须在提前 return 之前调用**。
+  const agentGroups = useMemo(() => groupItemsByScope(agents), [agents])
 
   // 切换作用域：作废当前选中与草稿（它们的归属可能属于另一层，留着会把改动写错层）。
   const onSwitchScope = (next) => {
@@ -229,6 +239,17 @@ export function AgentsSection({
     setDraft(null)
     setConfirmDelete(false)
   }, [currentAgent])
+
+  // 详情所在层与「一键切到它那一层」：旧实现只给一句「请先切到它所在的作用域」，
+  // 而切作用域会清空选中 —— 用户得先记住类型名、切层、再从列表里找回来。
+  // 切到的恒是它自己所在的那一层，因此不会把定义写到别处。
+  const detailLayerName = detailFor ? scopeNameOfItem(detailFor) : ''
+  // 「切层」不清空选中：切到的恒是定义自己那一层，草稿本来就没变（只是之前存不下去）。
+  const jumpToDetailScope = () => {
+    if (!detailFor) return
+    setScope(scopeOfAgentSource(detailFor.source))
+    setConfirmDelete(false)
+  }
 
   const patchDraft = (patch) => {
     if (!effectiveDraft) return
@@ -277,18 +298,25 @@ export function AgentsSection({
   // 内置只读：不渲染任何可改控件，也不给保存/删除入口（后端 PUT 同样 400）。
   // 新建草稿（isNew）永远可编辑——它还未落盘，不可能是内置定义。
   const readOnlyBuiltin = !isNew && !canEditAgent(detailFor)
-  const fileInScope = isNew || agentEditableInScope(detailFor, scope)
-  const scopeHint = scope === 'global'
-    ? (globalDir ? `全部工作区共用（${globalDir}/）` : '全部工作区共用（<数据目录>/agents/）')
-    : '只属于当前工作区（.coder/agents/）'
+  // 作用域视图状态（与「模式」分区共用同一份判据，避免两处分叉）。
+  const { fileInScope } = scopeViewState(detailFor, scope, isNew)
+  // 写侧的**真实落点**（与后端同口径）：全局层目录由服务端下发 `globalDir`，
+  // 前端不硬编码数据目录（数据目录可被 `CODER_DATA_DIR` 覆盖）。
+  const scopeDir = scope === 'global' ? (globalDir || '<数据目录>/agents') : '.coder/agents'
+  const scopeWriteHint = (
+    <>
+      写入 <code>{scopeDir}/&lt;类型名&gt;.md</code>
+      （{scope === 'global' ? '所有工作区共用' : '只属于当前工作区'}）
+    </>
+  )
 
   return (
     <div className="settings-form modes-section">
       <p className="hint" style={{ marginTop: 0 }}>
-        自定义子代理类型：配置该类型子代理的<strong>专属指令</strong>与工具建议。
-        <strong>项目级</strong>写在当前工作区的 <code>.coder/agents/&lt;类型名&gt;.md</code>（只属本工作区，优先级最高）；
-        <strong>全局</strong>写在数据目录的 <code>agents/</code> 下（所有工作区共用）。
-        <strong>内置类型（general / explore）只读</strong>，不可在本页修改——需要变体请新建一个不重名的类型；
+        自定义子代理类型 = <strong>专属指令</strong> + <strong>工具白名单</strong>（后者是真门禁：
+        子代理只能用名单内工具）。同一份类型名可以在<strong>两层</strong>各存一份（项目级优先于全局），
+        左侧先选作用域，分组标题标明每条属于哪一层。
+        <strong>内置类型（general / explore）只读</strong>：定义由宿主代码声明，需要变体请新建一个不重名的类型；
         类型由主代理在 <code>spawn_subagent</code> 的 <code>agent</code> 字段选用。
       </p>
 
@@ -323,15 +351,8 @@ export function AgentsSection({
       <div className="modes-layout">
         {/* 左侧类型列表 */}
         <div className="modes-sidebar">
-          <div className="modes-scope-switch">
-            <button type="button"
-              className={`btn small ${scope === 'project' ? 'primary' : ''}`}
-              onClick={() => onSwitchScope('project')}>项目级</button>
-            <button type="button"
-              className={`btn small ${scope === 'global' ? 'primary' : ''}`}
-              onClick={() => onSwitchScope('global')}>全局</button>
-          </div>
-          <p className="hint modes-scope-hint">{scopeHint}</p>
+          {/* 作用域切换（共享组件）：决定新建/保存/删除作用到哪一层。**两层文件互不自动迁移**。 */}
+          <ScopeSwitch scope={scope} onChange={onSwitchScope} hint={scopeWriteHint} />
           <div className="modes-sidebar-head">
             <span className="mf-title">类型（{(agents || []).length}）</span>
             <button type="button" className="btn small" disabled={!!showNew}
@@ -348,14 +369,25 @@ export function AgentsSection({
           )}
           <div className="modes-list">
             {(agents || []).length === 0 && <p className="hint">（读不到类型清单）</p>}
-            {(agents || []).map((a) => (
-              <AgentListItem
-                key={a.name}
-                agent={a}
-                selected={selectedName === a.name}
-                currentScope={scope}
-                onClick={() => onSelect(a)}
-              />
+            {agentGroups.map((g) => (
+              <div key={g.key} className="modes-group" data-scope={g.key}>
+                <div className="modes-group-head">
+                  <span>{SCOPE_GROUP_LABEL[g.key]}</span>
+                  <span className="mg-count">{g.items.length}</span>
+                  {g.key === scope && <span className="mg-write">写入此层</span>}
+                </div>
+                {g.items.length === 0
+                  ? <p className="hint modes-group-empty">（本层还没有条目）</p>
+                  : g.items.map((a) => (
+                    <AgentListItem
+                      key={`${g.key}:${a.name}`}
+                      agent={a}
+                      selected={selectedName === a.name}
+                      currentScope={scope}
+                      onClick={() => onSelect(a)}
+                    />
+                  ))}
+              </div>
             ))}
           </div>
         </div>
@@ -379,10 +411,10 @@ export function AgentsSection({
                 <span className="mf-title">{selectedName}{isNew ? '（新建，保存后生效）' : ''}</span>
                 {isNew && <span className="badge">未保存</span>}
                 {!isNew && detailFor?.source && (
-                  <span className="badge">
-                    {detailFor.source === 'global' ? `全局 · ${scopeHint}`
-                      : detailFor.source === 'workspace' ? '项目级'
-                      : '内置'}
+                  <span className={`badge ${detailFor.source === 'global' ? 'scope-global' : detailFor.source === 'workspace' ? 'scope-project' : ''}`}>
+                    {detailFor.source === 'global' ? '全局层定义'
+                      : detailFor.source === 'workspace' ? '项目级定义'
+                      : '内置定义（无文件）'}
                   </span>
                 )}
               </div>
@@ -481,11 +513,8 @@ export function AgentsSection({
                   {saving ? '保存中…' : (isNew ? '新建类型' : '保存类型')}
                 </button>
                 {!isNew && !fileInScope && (
-                  <span className="hint modes-warn">
-                    这条定义在{scope === 'global' ? '项目级' : '全局'}层，当前作用域是
-                    {scope === 'global' ? '全局' : '项目级'}：请先切到它所在的作用域再保存/删除
-                    （不会替你把定义搬到另一层）。
-                  </span>
+                  <ScopeMismatchNotice layerName={detailLayerName} scope={scope}
+                    onJump={jumpToDetailScope} />
                 )}
                 {!isNew && fileInScope && canDeleteAgent(detailFor) && (
                   confirmDelete ? (

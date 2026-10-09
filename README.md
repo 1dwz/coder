@@ -72,6 +72,8 @@ crates/app/src/
 
 frontend/                      React 前端（JS/JSX，**没有编译期标识符检查**）
   src/                         界面与纯逻辑，同名 *.test.mjs / *.e2e.mjs 与之并排
+                               （设置页两个分区共用的作用域件：settingsScope.jsx 控件 +
+                                 scopeGroups.js 分层/可编辑判据，各分区不得再抄一份）
   scripts/                     静态检查：check-imports / check-unused-imports /
                                check-undefined / check-tdz（由 npm test 串联执行）
   dist/                        vite 产物，经 rust-embed 编进 exe（故已 gitignore）

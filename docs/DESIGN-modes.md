@@ -166,6 +166,23 @@ MCP 静态白名单，按工作区裁剪）**已于 2026-10-08 整份删除**。
 - **设置页「模式」分区**（键 `modes`）：列出内置与工作区模式、查看/编辑专属系统指令正文、
   新建 / 保存 / 删除（写 `PUT` / `DELETE /api/modes/:name`），与手写 `.coder/modes/*.md` 等价。
   它取代了已被删除的「项目工具开关」分区（键 `tools`）。
+- **分层呈现（2026-10-09 重做）**：分区里「项目级 / 全局」两个概念此前只靠两个同色徽标
+  与一句提示，用户看不出某条定义属于哪层、也看不出当前作用域写到哪层。现在：
+  - 清单按层**分组**（`项目级 · 本工作区` / `全局 · 所有工作区` / `内置 · 不可改`，空组也显示），
+    当前作用域那一组标「写入此层」；
+  - 层徽标**三色**（项目级蓝 / 全局紫 / 非当前层琥珀）。分色不是装饰：旧实现三个徽标都写
+    `.badge ok`，而 `.badge.ok` 在 `styles.css` 里**没有规则**，两个层级肉眼完全同色；
+  - 作用域控件写明「新建 / 保存 / 删除都作用在：X」+ 真实落点目录（全局目录由服务端下发
+    `global_dir`，前端不硬编码数据目录）；
+  - 详情与当前作用域不在同一层时，除提示外给一个**一键切到它那一层**的按钮（切到的恒是定义
+    自己那一层，不会把定义写到别处）。
+  - **作用域是跨分区的概念**，因此这三件东西是共享件，不得在分区分头各写一份：
+    控件 `frontend/src/settingsScope.jsx`（`ScopeSwitch` / `ScopeMismatchNotice`）、
+    分组与可编辑判据 `frontend/src/scopeGroups.js`（`groupItemsByScope` / `isEditableInScope` /
+    `scopeViewState`）。`modeEditor.js::editableInScope` 与 `agentEditor.js::agentEditableInScope`
+    已改为**转发**同一份实现（旧状态是两份逐字相同的副本，改一处漏一处就会让两个分区可用性不一致）。
+    回归用例 `frontend/src/scopeGroups.test.mjs`（含反向对照：删掉 `.badge.scope-global` 规则、
+    换回各分区自拼的按钮、删掉选中态边框，三者都必须变红）。
 - `selectValueFor(modes, value)`：锁定值可能**已不在清单里**（内部模式 `plan`、被删掉的自定义模式），
   直接塞进 `<select value=…>` 会得到一个「与任何 option 都不匹配」的控件（React 静默显示第一项，
   界面与实际生效的模式不一致却无提示）。落在清单外时回落 `'default'`。
@@ -187,7 +204,8 @@ MCP 静态白名单，按工作区裁剪）**已于 2026-10-08 整份删除**。
   内部只读模式不接受客户端提交。
 - 前端：`runModes.test.mjs`（选择器判据 + `selectValueFor` 回落 + 后缀文案）、
   `runMode.test.mjs`（请求体）、`modeEditor.test.mjs`（设置页「模式」分区的增删改 +
-  生效预览的纯逻辑：`entryReachability` / `unreachableEntries` / `effectiveSummary`）。
+  生效预览的纯逻辑：`entryReachability` / `unreachableEntries` / `effectiveSummary`）、
+  `scopeGroups.test.mjs`（分层判据 + 两个分区的共享件接线 + 徽标分色，见 §8 末条）。
 - `routes/modes_admin.rs::tests`：`预览的放行集与真实下发集合同源`（逐模式比对
   `build_tool_defs` 的结果，反向对照：候选取 `registered_defs()` 即红）、
   `拦截项说清是哪一层拦的`、`子代理类型的白名单在预览里归到类型那一层`

@@ -2121,15 +2121,63 @@ button.pk-foot:hover { color: var(--accent); }
 .modes-section { display: block; }
 .modes-layout { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
 .modes-sidebar { flex: 0 0 220px; min-width: 180px; }
-/* 作用域切换（项目级 / 全局）：两个按钮一排，说明文字在下方一行。
+/* 「模式 / 子代理」两分区共用的作用域切换（组件在 settingsScope.jsx）。
+   旧形态是两个同色 .btn 并排，选中态只差一层渐变背景（.btn.primary），实测用户看不出
+   当前是哪个作用域 —— 因此这里给每个选项加一行「它是哪一层」，选中态同时改边框、底色与标题色。
    窄屏下允许换行（遵循窄屏布局守卫：不写死宽度）。 */
-.modes-scope-switch { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
-.modes-scope-hint { margin: 0 0 8px; font-size: 12px; }
+.modes-scope { margin-bottom: 8px; }
+.modes-scope-cap {
+  display: flex; flex-direction: column; gap: 1px;
+  color: var(--text-dim); font-size: 12px; font-weight: 600; margin-bottom: 4px;
+}
+.modes-scope-now { color: var(--text-faint); font-size: 11px; font-weight: 400; }
+.modes-scope-switch { display: flex; gap: 6px; flex-wrap: wrap; }
+.modes-scope-btn {
+  flex: 1 1 88px; min-width: 0; display: flex; flex-direction: column; gap: 1px;
+  padding: 6px 9px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel-2); color: var(--text-dim); cursor: pointer; text-align: left;
+}
+.modes-scope-btn b { font-size: 12.5px; font-weight: 600; }
+.modes-scope-btn small { font-size: 10.5px; color: var(--text-faint); white-space: nowrap; }
+.modes-scope-btn:hover { border-color: var(--accent); color: var(--text); }
+.modes-scope-btn.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text);
+}
+.modes-scope-btn.on b { color: var(--accent); }
+.modes-scope-btn.on small { color: var(--text-dim); }
+.modes-scope-hint { margin: 6px 0 8px; font-size: 11px; overflow-wrap: anywhere; }
+/* 层徽标三色：项目级（蓝）/ 全局（紫）/ 非当前层（琥珀），内置保持中性灰。
+   三者此前都是 `.badge ok`，而 `.badge.ok` 在样式表里没有规则 —— 项目级与全局因此
+   完全同色，用户看不出某条定义属于哪一层。 */
+.badge.scope-project {
+  background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent);
+}
+.badge.scope-global {
+  background: color-mix(in srgb, var(--accent-2) 22%, transparent); color: var(--accent-2);
+}
+.badge.scope-other {
+  background: color-mix(in srgb, #e0b341 20%, transparent); color: #e0b341;
+}
 .modes-sidebar-head {
   display: flex; align-items: center; justify-content: space-between;
   gap: 8px; margin-bottom: 8px;
 }
 .modes-list { display: flex; flex-direction: column; gap: 3px; }
+/* 清单按层分组：组头写明这一组是哪一层，当前作用域那一组标「写入此层」。
+   只在行末挂徽标是不够的——220px 宽的侧栏里徽标会被挤到省略，扫一眼看到的仍是一串模式名。 */
+.modes-group { display: flex; flex-direction: column; gap: 3px; }
+.modes-group-head {
+  display: flex; align-items: center; gap: 5px;
+  margin: 6px 0 2px; color: var(--text-dim); font-size: 11px; font-weight: 600;
+}
+.modes-group-head .mg-count {
+  font-weight: 400; color: var(--text-faint); background: var(--panel-3);
+  border-radius: 20px; padding: 0 6px; font-size: 10px;
+}
+.modes-group-head .mg-write { margin-left: auto; font-weight: 400; font-size: 10px; color: var(--accent); }
+.modes-group-empty { margin: 0; font-size: 11px; }
 .modes-list-item {
   display: flex; align-items: center; gap: 6px;
   padding: 6px 9px; border-radius: 8px; cursor: pointer; text-align: left;
@@ -2137,6 +2185,7 @@ button.pk-foot:hover { color: var(--accent); }
   background: var(--panel-2); color: var(--text-dim); transition: .15s;
 }
 .modes-list-item:hover { background: var(--panel-3); color: var(--text); }
+.modes-list-item.off-scope { opacity: .6; }
 .modes-list-item.selected { border-color: var(--accent); color: var(--text); background: var(--panel-3); }
 .modes-list-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .modes-list-badges { display: inline-flex; gap: 3px; flex: none; }

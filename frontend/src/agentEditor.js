@@ -13,6 +13,8 @@
 //
 // `normalizeNames` 从 `toolsCatalog.js` 导入再转出（本文件不再自带一份实现，理由见下方注释）。
 import { normalizeNames } from './toolsCatalog.js'
+// 作用域可编辑判据的唯一实现在 `scopeGroups.js`（子代理与模式两侧共用一份），这里只转出。
+import { isEditableInScope } from './scopeGroups.js'
 
 export { normalizeNames }
 
@@ -143,15 +145,14 @@ export function scopeOfAgentSource(source) {
   return source === 'global' ? 'global' : 'project'
 }
 
-/// 某条定义是否可在**某一作用域**下编辑/删除（即该层是否有文件）。
+/// 某条类型是否可在**某一作用域**下编辑/删除（即该层是否有文件）。
 ///
 /// 只看「此刻生效的定义来自哪一层」：`source` 是 `global` 就只能在全局层删/改
 /// （项目级那条文件根本不存在），反之亦然。内置（无文件）哪一层都不能改。
-export function agentEditableInScope(agent, scope) {
-  if (!agent) return false
-  if (agent.builtin === true && !agent.file) return false
-  return scopeOfAgentSource(agent?.source) === scope
-}
+///
+/// **唯一实现在 `scopeGroups.js::isEditableInScope`**（与模式侧共用）：两份逐字相同的实现
+/// 曾同时存在，改一处漏一处就会让两个分区的可用性不一致。
+export const agentEditableInScope = isEditableInScope
 
 /// 面板三态：ok / no-session / missing（与模式分区同守卫文案）。
 export function agentPanelState(hasSession, cwdMissing) {

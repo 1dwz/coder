@@ -6,7 +6,9 @@
 // 非空数组 = 显式勾选的白名单。
 //
 // `normalizeNames` 从 `toolsCatalog.js` 导入再转出（本文件不再自带一份实现，理由见下方注释）。
+// 作用域可编辑判据的唯一实现在 `scopeGroups.js`（模式与子代理两侧共用一份），这里只转出。
 import { normalizeNames } from './toolsCatalog.js'
+import { isEditableInScope } from './scopeGroups.js'
 
 export { normalizeNames }
 
@@ -232,11 +234,10 @@ export function scopeOfSource(source) {
 ///
 /// 判据只看「这条此刻生效的定义来自哪一层」：`source` 是 `global` 就只能在全局层删/改
 /// （项目级那条文件根本不存在），反之亦然。内置（无文件）哪一层都不能改。
-export function editableInScope(mode, scope) {
-  if (!mode) return false
-  if (mode.builtin === true && !mode.file) return false
-  return scopeOfSource(mode?.source) === scope
-}
+///
+/// **唯一实现在 `scopeGroups.js::isEditableInScope`**（与子代理侧共用）：两份逐字相同的实现
+/// 曾同时住在两处，改一处漏一处就会出现「同一件事在一个分区能存、在另一个分区按钮是灰的」。
+export const editableInScope = isEditableInScope
 
 /// 该模式是否**可编辑/可保存**：内置模式只读（定义由宿主代码声明，不得从界面改写）。
 ///
