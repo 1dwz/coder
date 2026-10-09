@@ -47,3 +47,13 @@
   **约 2 秒即返回**——快返回说明 TCP 与协议握手正常，卡点是「本机密钥未被账号授权」，不是网络不通。
 - 因此 `git commit` 只落本地库即可；领先量用 `git rev-list --count origin/main..HEAD` 现查
   （**不要记具体数字**，它每提交一次就变）。推送需先恢复上述任一通道。
+
+## 2026-10-09 复测：HTTPS 是**间歇可用**，不是彻底不通
+
+- `git ls-remote --heads origin` **第一次成功**（返回 `refs/heads/main` 的 sha，耗时约 2 秒），
+  紧接的 `git fetch origin` 与随后三次 `ls-remote` 全部失败：
+  `Failed to connect to github.com:443 after ~21000 ms: Could not connect to server`。
+- 结论口径改为「**同一命令重试可能一次成功**」：判据要跑 2-3 次再定论，单次失败不足以断定通道死了；
+  也别把某次成功当成「通道恢复了」。21 秒是连接阶段就超时（不是传输中断）。
+- 想推成功就用带重试的循环（`while` + 退出码判定 + 间隔），失败原因写「连接github.com:443 超时」即可，
+  不必逐次贴全 stderr。
