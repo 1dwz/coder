@@ -18,6 +18,11 @@
 }
 
 html, body, #root { height: 100%; }
+/* 最低宽度兜底：360px 是手机端（1080×2420 物理像素 @DPR3）的 CSS 宽度，
+   也是整套窄屏布局（抽屉侧栏、单栏设置、换行按钮行）实际可用下限。
+   窗口/浏览器缩到更窄时，页面不再继续被压缩变形，而是整页横向滚动——
+   比「挤成一列不可读的碎片」可逆得多。桌面壳另有 Pake 的 --min-width 强制窗口。 */
+html, body { min-width: 360px; }
 body {
   background: var(--bg); color: var(--text);
   font: 14px/1.7 "Segoe UI Variable Display", "Segoe UI", "HarmonyOS Sans SC",
@@ -873,7 +878,12 @@ body {
   font: 14.5px/1.7 inherit; min-height: 52px; max-height: 168px;
 }
 .composer textarea::placeholder { color: var(--text-faint); }
-.composer-bar { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+/* 底部按钮行：**任何宽度都允许换行**。
+   桌面窄屏（901–1250px）与移动端一样会挤：`.bar-hint`（@ 引用文件 · / 调用技能）
+   是这一行里唯一「无 flex 约束」的可收缩项，它没有 flex:none/nowrap 时会被压成
+   12px 宽、文字逐字竖排（实测 901px 屏整条溢出 118px，被 .main 的 overflow:hidden 裁掉）。
+   允许换行后，一行放不下时后面的按钮整组落到下一行，而不是把提示压成一根竖条。 */
+.composer-bar { display: flex; align-items: center; gap: 10px; margin-top: 8px; flex-wrap: wrap; }
 /* 发送区的按钮组（插入 / 排队 / 停止 / 发送）：包成**一项**，窄屏才能整组换到下一行，
    而不是被逐个拆散（拆散后「停止」这种关键按钮会落在看不见的位置）。 */
 .cb-actions { display: inline-flex; align-items: center; gap: 10px; flex: none; }
@@ -882,7 +892,11 @@ body {
   background: var(--panel-2); border: 1px solid var(--border); color: var(--text-dim); transition: .15s;
 }
 .icon-btn:hover { color: var(--text); border-color: var(--accent); }
-.bar-hint { color: var(--text-faint); font-size: 12px; }
+/* 提示条：**不可收缩、不换行**。
+   它是 flex 行里唯一没有 flex:none 的文本项，缺这两条时窄屏会被压成 12px 宽、
+   「@ 引用文件 · / 调用技能」逐字竖排（用户截图里的那根竖条）。
+   要隐藏就整条隐藏（≤900px 已有该规则），不能在窄屏把它挤成不可读的碎片。 */
+.bar-hint { color: var(--text-faint); font-size: 12px; flex: none; white-space: nowrap; }
 .hint-key { cursor: pointer; }
 .hint-key:hover { color: var(--accent); }
 /* 附件按钮（“+”）：隐藏的原生 file input + 显式点按入口。
@@ -2214,8 +2228,13 @@ button.pk-foot:hover { color: var(--accent); }
   }
   .chat-cwd-label { display: none; }   /* “工作目录”标签省空间（按类名，不再靠 first-child 位置） */
   .chip { max-width: 100%; flex: 1; min-width: 0; }
-  .tokens-chip { gap: 6px; padding: 3px 8px; font-size: 10.5px; }
+  /* Token 面板在窄屏：**允许收缩**并让低优先级段（缓存命中率、子代理标记）隐藏。
+     旧规则把它设成 flex:none（202px 固定宽），而 .chat-title 是 0 1 auto，
+     于是 360px 顶栏上标题被压到 64px（约 4 个字）、tokens-chip 占掉 202px。
+     现在标题优先：chip 收缩 + 隐藏非关键段，标题能回到一百多像素。 */
+  .tokens-chip { gap: 6px; padding: 3px 8px; font-size: 10.5px; flex: 0 1 auto; min-width: 0; overflow: hidden; }
   .tokens-chip .tk { gap: 2px; }
+  .tokens-chip .tk.cache, .tokens-chip .tk.sub { display: none; }
   .messages { padding: 12px 0 8px; }
   .messages-inner { padding-inline: 10px; gap: 3px; }
   .msg-user .bubble { max-width: 92%; padding: 9px 12px; font-size: 14px; }

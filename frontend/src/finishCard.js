@@ -18,6 +18,46 @@
 // `sanitizeConclusionRoot` 只做一次 DOM 遍历，由 `markdown.jsx::MarkdownBody` 的 effect 调用。
 
 import { parseJson } from './format.js'
+import { GOAL_TOOL } from './goalCard.js'
+
+/// **结论卡工具表**：哪些工具的成功调用会渲染成一张结论卡，以及该卡正文住在结果的哪个字段。
+///
+/// 为什么必须是一张表（真实缺陷，见 `messageDecorate.js` 的「结论回声」）：`finish_task` 与
+/// `finish_goal` 都会在收尾时把卡正文（`summary` / `report`）**另行落库成一条 assistant 消息**
+/// （后端 `agent::persist_finish_summary`），前端因此会「卡片一遍 + 正文气泡一遍」。收敛判据
+/// 必须对两个工具同源——只认 `finish_task` 时，`finish_goal` 的报告会被重复渲染（实测：
+/// 一次目标收尾的 7538 字报告在 DOM 里出现两遍，卡一次、气泡一次）。
+///
+/// 「卡片正文住在哪个字段」是工具契约的一部分（后端 `finish.rs::summary` /
+/// `goal::execute_finish` 的 `report`），因此这张表就是前端侧的唯一取值处：判据、渲染、
+/// 测试三处都从这里取，不得各写一份 `tool_name === 'finish_task'`。
+export const CONCLUSION_TOOLS = {
+  finish_task: 'summary',
+  [GOAL_TOOL]: 'report',
+}
+
+/// 该工具名是否为「结论卡工具」（成功时渲染成卡片、且卡正文会被另行落库）。
+export function isConclusionTool(toolName) {
+  return Object.prototype.hasOwnProperty.call(CONCLUSION_TOOLS, toolName)
+}
+
+/// 取结论卡的**判等形态正文**：结果里的正文字段 → `unwrapCodeFence` 剥壳 → `trim`。
+///
+/// 返回空串表示「没有可承载的正文」（工具名不符 / 结果不可解析 / 结果非成功 / 字段为空），
+/// 调用方据此**一条都不藏**。剥壳与渲染侧同口径：结论卡渲染的就是剥壳后那一段，不做这层
+/// 会让「模型把结论包进 ```html 围栏」的常见形态判等失败、回声漏藏。
+///
+/// @param {string} toolName 工具名
+/// @param {string|object|null|undefined} result 工具结果（JSON 文本或对象）
+/// @returns {string} 剥壳并 trim 后的正文（空串 = 无）
+export function conclusionBodyOf(toolName, result) {
+  const field = CONCLUSION_TOOLS[toolName]
+  if (!field) return ''
+  const v = typeof result === 'string' ? parseJson(result) : result
+  if (!v || typeof v !== 'object') return ''
+  const raw = typeof v[field] === 'string' ? v[field] : ''
+  return unwrapCodeFence(raw).trim()
+}
 
 /// 结论卡的**预定义类名词表**（前端侧清单）。
 ///
@@ -197,11 +237,15 @@ export function unwrapCodeFence(text) {
   return m ? m[1] : raw
 }
 
-/// 判定一次 `finish_task` 调用是否**成功结束**（工具结果 `ok:true` 且 `finished:true`）。
+/// 判定一次**结论卡调用**（`finish_task` / `finish_goal`）是否**成功结束**
+/// （工具结果 `ok:true` 且 `finished:true`）。
 ///
 /// 判据必须与后端一致（`crates/app/src/agent/mod.rs::last_finish_summary`）：那里同样要求
 /// 两个字段同时为真才认作「显式结束」。前端若只认 `ok`，参数校验失败（`ok:false`）时
 /// 会渲染一张空结论卡，把一次**没有收尾**的调用装成结论。
+///
+/// 两个工具的结果形状相同（`ok` / `finished`），`goal:true` 只是标记而非判据
+/// （后端 `goal::execute_finish` 与 `finish.rs` 共用同一形状），故本判据对两者通用。
 ///
 /// 结果文本由 `persist_tool_results` 做 `to_string_pretty`，解析必须吃得下带换行的 JSON；
 /// 解析不出来（旧记录/被截断）一律按「非成功」处理，回落普通工具行。
@@ -222,8 +266,12 @@ export function isSuccessfulFinish(result) {
  * 「实时看到的与刷新后不一致」——用户会以为折叠是刷新才生效的随机行为。
  *
  * 判据必须与 `messageDecorate.js::findProcessTextIndexes` **逐条对齐**（同一套边界）：
- * 从每个成功的 `finish_task` 往回走，收下有正文的文本块，途中标记 `crossedTool`；
- * 跨过工具块之后遇到的正文属于更早的过程，停。
+ * 从每个成功的**结论卡调用**（`finish_task` / `finish_goal`，判据取 `isConclusionTool`）往回走，
+ * 收下有正文的文本块，途中标记 `crossedTool`；跨过工具块之后遇到的正文属于更早的过程，停。
+ *
+ * 「本轮终点」为何是两个工具：`finish_task` 结束本轮 run，`finish_goal` 结束整个目标；
+ * 从「同轮正文是否已被卡片承载」的角度看，两者完全同构（都渲染结论卡 + 都落库一条回声），
+ * 因此必须同判据处理——只认 `finish_task` 时，goal 收尾轮的过场正文不会被折叠。
  *
  * @param {Array} blocks 本轮全量 UI blocks
  * @returns {Set<number>} 需要折叠的文本块下标集合（空集合 = 无）
@@ -233,7 +281,7 @@ export function findCollapsibleLiveTextIndexes(blocks) {
   if (!Array.isArray(blocks)) return out
   for (let i = blocks.length - 1; i >= 0; i--) {
     const b = blocks[i]
-    if (b?.type !== 'tool' || b.data?.tool !== 'finish_task') continue
+    if (b?.type !== 'tool' || !isConclusionTool(b.data?.tool)) continue
     // 结果可能是字符串（`persist_tool_results` 已序列化）或对象（子代理进度块）——两种都吃。
     if (!isSuccessfulFinish(b.data?.result)) continue
     // `crossedTool` 与 DB 路径同义：途中跨过工具块后，再往前的文本属于更早的过程。

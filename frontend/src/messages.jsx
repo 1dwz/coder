@@ -188,8 +188,9 @@ export function BlockRenderer({ block, blocks }) {
   if (block.type === 'text') {
     const content = block.data?.content || ''
     if (kind === 'none') return null
-    // 与结论卡逐字相同的正文：结论卡就在同一轮里承载了它，不再重复渲染。
-    // 不隐藏就会看到「实时两遍、刷新一遍」——正是本仓最忌讳的刷新才一致。
+    // 与结论卡逐字相同的正文（`finish_task.summary` / `finish_goal.report` 的回声）：结论卡
+    // 就在同一轮里承载了它，不再重复渲染。不隐藏就会看到「实时两遍、刷新一遍」——正是本仓
+    // 最忌讳的刷新才一致。
     if (kind === 'echo') return null
     // 同轮的过场正文（结论已在结论卡里）：与刷新后的 `process_text` 同一形态、同一判据。
     if (kind === 'process') {
@@ -284,8 +285,9 @@ export const MessageView = React.memo(function MessageView({ msg }) {
     // finish_task 追问造成的逐字复述：库里两行都在（审计事实），但同一段话只渲染一次。
     // 标记出自 `messageDecorate.js`，实时与刷新两条路径都过它，所以两种视图不会分叉。
     if (msg.dup_text) return null
-    // 结论回声：本轮正文与 `finish_task.summary` 逐字相同，结论卡已经承载了这段内容——
-    // 再渲染一遍就是用户报的「卡片一遍、后面又渲染一遍」。（同上：库里保留、只是不渲染。）
+    // 结论回声：本轮正文与结论卡正文（`finish_task.summary` / `finish_goal.report`）逐字相同，
+    // 结论卡已经承载了这段内容——再渲染一遍就是用户报的「卡片一遍、后面又渲染一遍」。
+    // （同上：库里保留、只是不渲染。）判据见 `messageDecorate.js` 的 `conclusion_echo`。
     if (msg.conclusion_echo) return null
     // 同轮的过场正文（结论已在结论卡里）：折叠成一行，避免与结论卡内容重复。
     if (msg.process_text) return <div className="msg-assistant"><ProcessNote msg={msg} /></div>

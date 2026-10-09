@@ -603,5 +603,82 @@ console.log('decorateMessages')
     classifyLiveTextBlock(crossed, 0), 'body')
 }
 
+// 19. 【关键】`finish_goal` 报告的回声收敛：与 `finish_task` **同一套逻辑**。
+//     背景（实测取证，2026-10-09）：目标收尾轮模型调 `finish_goal(report)`，后端
+//     `persist_finish_summary` 把 report 另落一条 assistant 消息。修复前前端只认
+//     `finish_task`，report 因此既渲染成 GoalConclusionCard、又渲染成一个正文气泡：
+//       实测 DB messages.id=79605 tool/finish_goal，id=79606 assistant，长度均 7538，
+//       `json_extract(tool_result,'$.report') = content` → 1（byte-equal）。
+//     修复后 `finish_goal` 与 `finish_task` 走同一判据（`finishCard.js::CONCLUSION_TOOLS`
+//     给出「工具 → 正文字段」，`report` 对应 `finish_goal`）。
+//     反向对照：把 `messageDecorate.js::finishRounds` 的 `isConclusionTool(...)` 改回
+//     `m.tool_name !== 'finish_task'`，本组用例立刻变红。
+{
+  const R = '<div class="fcon-section"><h3 class="fcon-h">目标达成报告</h3></div>'
+  const goalRes = JSON.stringify({ ok: true, finished: true, goal: true, report: R })
+
+  // ① 典型 DB 形态：target 卡正文落库回声（在空 tool_calls 行之后）
+  const goalDb = decorateMessages([
+    { id: 1, role: 'user', content: '跑目标' },
+    { id: 2, role: 'assistant', content: 'Goal achieved. Let me record the final state.' },
+    { id: 3, role: 'assistant', content: '', tool_calls: '[{"id":"c1"}]' },
+    { id: 4, role: 'tool', tool_name: 'finish_goal', tool_result: goalRes },
+    { id: 5, role: 'assistant', content: R },
+  ])
+  eq('目标报告：落库回声被标 conclusion_echo（不重复渲染）', goalDb[4].conclusion_echo, true)
+  eq('目标报告：同轮与 report 全等的正文也被标', goalDb[1].conclusion_echo !== true, true)
+  eq('目标报告：措辞不同的过场正文折成过程叙述', goalDb[1].process_text, true)
+  eq('目标报告：标记不删条目（等长）', goalDb.length, 5)
+  eq('目标报告：回声正文原样保留（库是审计事实）', goalDb[4].content, R)
+
+  // ② 实时形态：回声在 finish_goal 之前（工具行是流式期插进去的）
+  const goalLive = decorateMessages([
+    { id: 1, role: 'user', content: '跑目标' },
+    { id: 2, role: 'assistant', content: R },
+    { id: 3, role: 'tool', tool_name: 'finish_goal', tool_result: goalRes },
+  ])
+  eq('目标报告：实时形态（回声在 finish_goal 之前）同样被标', goalLive[1].conclusion_echo, true)
+
+  // ③ 实时 blocks 路径（UI blocks）必须与刷新侧同源
+  const textBlock = (content) => ({ type: 'text', data: { content } })
+  const goalBlock = (result) => ({ type: 'tool', data: { tool: 'finish_goal', result } })
+  const blocks = [textBlock(R), goalBlock(goalRes)]
+  eq('目标报告：实时 blocks 路径判成 echo', classifyLiveTextBlock(blocks, 0), 'echo')
+  const diffBlocks = [textBlock('目标已达成，我来记录最终状态。'), goalBlock(goalRes)]
+  eq('目标报告：措辞不同的同轮正文判成 process', classifyLiveTextBlock(diffBlocks, 0), 'process')
+
+  // ④ 兜底铁律：结果非成功 / 不可解析 / report 为空 → 一条都不藏
+  for (const bad of [
+    JSON.stringify({ ok: false, finished: true, report: R }),
+    JSON.stringify({ ok: true, finished: false, report: R }),
+    '{"ok":true,"finished"',
+    JSON.stringify({ ok: true, finished: true, goal: true, report: '' }),
+  ]) {
+    const out = decorateMessages([
+      { id: 1, role: 'user', content: '跑目标' },
+      { id: 2, role: 'assistant', content: R },
+      { id: 3, role: 'tool', tool_name: 'finish_goal', tool_result: bad },
+    ])
+    ok(`目标报告：结果异常「${bad.slice(0, 26)}」时不标回声（不藏内容）`, out[1].conclusion_echo !== true)
+  }
+
+  // ⑤ 字段映射不得串台：`finish_task` 只认 `summary`、`finish_goal` 只认 `report`。
+  //    若把 `report` 也喂给 finish_task（或反之），「卡片承载的是哪段正文」就判错了。
+  const cross = decorateMessages([
+    { id: 1, role: 'user', content: '干活' },
+    { id: 2, role: 'assistant', content: R },
+    { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: JSON.stringify({ ok: true, finished: true, report: R }) },
+  ])
+  ok('字段不串台：finish_task 不因结果里带 report 就把正文判成回声', cross[1].conclusion_echo !== true)
+
+  // ⑥ 围栏剥壳同口径：report 带 ```html 围栏时仍与卡片正文（剥壳后）判等
+  const fencedGoal = decorateMessages([
+    { id: 1, role: 'user', content: '跑目标' },
+    { id: 2, role: 'assistant', content: R },
+    { id: 3, role: 'tool', tool_name: 'finish_goal', tool_result: JSON.stringify({ ok: true, finished: true, goal: true, report: '```html\n' + R + '\n```' }) },
+  ])
+  eq('目标报告：report 带围栏时仍与卡片正文判等', fencedGoal[1].conclusion_echo, true)
+}
+
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

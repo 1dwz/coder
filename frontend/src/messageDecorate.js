@@ -11,7 +11,10 @@
 // 绝不从这里删元素。
 
 import { parseJson } from './format.js'
-import { isSuccessfulFinish, unwrapCodeFence, findCollapsibleLiveTextIndexes } from './finishCard.js'
+import {
+  isSuccessfulFinish, findCollapsibleLiveTextIndexes,
+  isConclusionTool, conclusionBodyOf,
+} from './finishCard.js'
 
 /**
  * 逐字复述的折叠判据（实测形状，见下）。
@@ -74,8 +77,9 @@ function findVerbatimRepeats(msgs) {
  * `crossedTool` 这一条不能放宽成「上一条 user 为止」：会在一个真实会话里误标 38 行。
  *
  * **② 向前（`j > i`，即「落库回声」）—— 判据：仅空正文的 assistant 行**
- * `persist_finish_summary`（`crates/app/src/agent/mod.rs`）在「本轮正文与 summary 不同」
- * 时，把 summary 作为**一条新的 assistant 消息追加在 finish 之后**。实测形状：
+ * `persist_finish_summary`（`crates/app/src/agent/mod.rs`）在「本轮正文与卡正文不同」
+ * 时，把卡正文作为**一条新的 assistant 消息追加在 finish 之后**（`finish_task` 传
+ * `summary`、`finish_goal` 传 `report`，见 1160-1182 行）。实测形状：
  * `assistant(正文) → assistant(空 tool_calls 行) → tool(finish) → assistant(summary 原文)`。
  * 这条回声与 summary **逐字相同**（实测 451 === 451、trim-equal、byte-equal），
  * 而结论卡已经承载了同一段内容 —— 用户看到的就是「卡片一遍、后面又渲染一遍」。
@@ -128,14 +132,15 @@ function finishRoundAt(msgs, i) {
 /**
  * 汇总本次消息列表里**所有**成功收尾轮的收敛结果。
  *
- * **必须遍历每一次成功的 `finish_task`**：一个会话可以有多轮收尾（实测 1~3 次），
+ * **必须遍历每一次成功的结论卡调用**（`finish_task` / `finish_goal`）：一个会话可以有多轮收尾
+ * （实测 1~3 次；目标会话里 6 次 `finish_task` + 2 次 `finish_goal`），
  * 只处理最后一次会让更早那几轮的长正文原样铺开，重复一点都没少。
  */
 function finishRounds(msgs) {
   const rounds = []
   for (let i = 0; i < msgs.length; i++) {
     const m = msgs[i]
-    if (!m || m.role !== 'tool' || m.tool_name !== 'finish_task') continue
+    if (!m || m.role !== 'tool' || !isConclusionTool(m.tool_name)) continue
     if (!isSuccessfulFinish(m.tool_result)) continue
     rounds.push(finishRoundAt(msgs, i))
   }
@@ -171,12 +176,11 @@ export function findConclusionEchoBlockIndexes(blocks) {
   if (!Array.isArray(blocks)) return out
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i]
-    if (b?.type !== 'tool' || b.data?.tool !== 'finish_task') continue
+    if (b?.type !== 'tool' || !isConclusionTool(b.data?.tool)) continue
     if (!isSuccessfulFinish(b.data?.result)) continue
     // 结果可能是字符串（`persist_tool_results` 已序列化）或对象（子代理进度块）——两种都吃。
-    const res = typeof b.data.result === 'string' ? parseJson(b.data.result) : b.data.result
-    const raw = res && typeof res.summary === 'string' ? res.summary : ''
-    const summary = unwrapCodeFence(raw).trim()
+    // 正文取哪个字段由工具决定（`summary` / `report`），与 `finishSummaryOf` 同一处取值。
+    const summary = conclusionBodyOf(b.data?.tool, b.data?.result)
     if (!summary) continue
     let crossedTool = false
     for (let j = i - 1; j >= 0; j--) {
@@ -225,14 +229,18 @@ export function classifyLiveTextBlock(blocks, index) {
 }
 
 /**
- * 从一次成功的 finish 的 tool 结果里取 summary 的**判等形态**（空串 = 无结论，不隐藏）。
- * 与渲染侧同口径：先 `unwrapCodeFence`（结论卡正文就是剥壳后的那一段），再 trim。
- * 不做这层剥壳会让「模型把结论包进 ```html 围栏」的常见形态判等失败、回声漏藏。
+ * 从一次结论卡调用（`finish_task` / `finish_goal`）的 tool 结果里取卡正文的**判等形态**
+ * （空串 = 无结论，不隐藏）。
+ *
+ * 与渲染侧同口径：先按工具取字段（`summary` / `report`，见 `finishCard.js::CONCLUSION_TOOLS`），
+ * 再 `unwrapCodeFence`（结论卡正文就是剥壳后的那一段），最后 trim。不做这层剥壳会让
+ * 「模型把结论包进 ```html 围栏」的常见形态判等失败、回声漏藏。
+ *
+ * 取字段这一步必须经 `conclusionBodyOf`：`finish_task` 的正文在 `summary`、`finish_goal`
+ * 的在 `report`——写死 `summary` 时目标报告的回声判等恒失败，用户看到「卡片一遍、气泡又一遍」。
  */
 function finishSummaryOf(msg) {
-  const res = parseJson(msg.tool_result)
-  const raw = res && typeof res.summary === 'string' ? res.summary : ''
-  return unwrapCodeFence(raw).trim()
+  return conclusionBodyOf(msg.tool_name, msg.tool_result)
 }
 
 /**

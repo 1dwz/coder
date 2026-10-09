@@ -12,8 +12,9 @@ import { readFileSync } from 'node:fs'
 import {
   CONCLUSION_CLASS_NAMES, UNSAFE_STYLE_PROPS, unwrapCodeFence,
   isSuccessfulFinish, stripUnsafeStyleProps, findCollapsibleLiveTextIndexes,
-  isTruncatedHtml,
+  isTruncatedHtml, CONCLUSION_TOOLS, isConclusionTool, conclusionBodyOf,
 } from './finishCard.js'
+import { GOAL_TOOL } from './goalCard.js'
 
 let passed = 0
 let failed = 0
@@ -417,6 +418,47 @@ test('空文本块与非 text 块安全', () => {
   // 空正文的 text 块不计入
   const s = findCollapsibleLiveTextIndexes([tblock('   '), toolblock('finish_task', OK_RESULT)])
   assert.equal(s.size, 0)
+})
+
+// ── 结论卡工具表（`finish_task` 与 `finish_goal` 走同一套逻辑）───────────────────
+// 背景（实测取证，2026-10-09）：目标收尾调 `finish_goal(report)`，后端把 report 另落一条
+// assistant 消息；前端若只认 `finish_task`，report 就「卡片 + 气泡」渲染两遍
+// （实测 7538 字报告两遍）。本组用例钉住「工具 → 正文字段」这张唯一取值表。
+test('结论卡工具表：finish_task→summary、finish_goal→report', () => {
+  assert.deepEqual(CONCLUSION_TOOLS, { finish_task: 'summary', [GOAL_TOOL]: 'report' })
+  assert.equal(isConclusionTool('finish_task'), true)
+  assert.equal(isConclusionTool('finish_goal'), true)
+  // 非结论卡工具不得被当成结论卡（否则普通工具行会被误折叠/误藏）
+  for (const t of ['run_command', 'read_file', 'finish', 'finishGoal', '', null, undefined]) {
+    assert.equal(isConclusionTool(t), false)
+  }
+})
+
+test('conclusionBodyOf：按工具取正文字段并剥壳 trim，字段不得串台', () => {
+  const S = '<div class="fcon-section"><h3 class="fcon-h">结论</h3></div>'
+  // finish_task 只认 summary
+  assert.equal(conclusionBodyOf('finish_task', JSON.stringify({ ok: true, summary: S })), S)
+  // finish_goal 只认 report
+  assert.equal(conclusionBodyOf(GOAL_TOOL, JSON.stringify({ ok: true, report: S })), S)
+  // 串台保护：finish_task 带 report 不算正文、finish_goal 带 summary 不算正文
+  assert.equal(conclusionBodyOf('finish_task', JSON.stringify({ ok: true, report: S })), '')
+  assert.equal(conclusionBodyOf(GOAL_TOOL, JSON.stringify({ ok: true, summary: S })), '')
+  // 围栏剥壳同口径（结论卡渲染的就是剥壳后那一段）
+  assert.equal(conclusionBodyOf('finish_task', JSON.stringify({ summary: '```html\n' + S + '\n```' })), S)
+  // 非结论卡工具 / 结果不可解析 / 无正文字段 → 空串（调用方据此「一条都不藏」）
+  assert.equal(conclusionBodyOf('run_command', JSON.stringify({ report: S })), '')
+  assert.equal(conclusionBodyOf('finish_task', '{"ok":true'), '')
+  assert.equal(conclusionBodyOf('finish_task', null), '')
+  assert.equal(conclusionBodyOf('finish_task', JSON.stringify({ ok: true })), '')
+  assert.equal(conclusionBodyOf('finish_task', JSON.stringify({ ok: true, summary: '' })), '')
+})
+
+test('finish_goal 的收尾文本块同样折叠（与 finish_task 同一判据）', () => {
+  const goalRes = JSON.stringify({ ok: true, finished: true, goal: true, report: '<div>x</div>' })
+  // 反向对照：把 `findCollapsibleLiveTextIndexes` 的 `isConclusionTool(...)` 改回
+  // `!== 'finish_task'`，本用例立刻红（目标轮的过场正文不再折叠）。
+  const s = findCollapsibleLiveTextIndexes([tblock('目标过程叙述'), toolblock(GOAL_TOOL, goalRes)])
+  assert.deepStrictEqual([...s], [0])
 })
 
 console.log(`\n${passed} passed, ${failed} failed`)
