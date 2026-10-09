@@ -6,14 +6,128 @@
 // 为什么与「模式」分区并列而不是塞进「工具与能力」的只读清单：子代理类型现在**可写**
 // （`PUT/DELETE /api/agents`），而那个分区刻意保持只读（它的价值是「一眼核对现状」）。
 // 一个既能改又只能看的分区会让人不知道该期待什么。
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useMemo } from 'react'
 import {
-  validateAgentName, agentDraft, agentPayload, agentDirty,
+  validateAgentName, agentDraft, agentPayload, agentDirty, agentToolsMode,
   canEditAgent, canDeleteAgent, agentEditableInScope, scopeOfAgentSource,
   agentPanelState, instructionsBytes, instructionsTooLong, instructionsEmpty,
   agentSourceLabel, INSTRUCTIONS_MAX_BYTES,
 } from './agentEditor.js'
-import { normalizeNames, errorMessage } from './toolsCatalog.js'
+import {
+  normalizeNames, errorMessage, briefDescription,
+  groupCatalog, groupExternalTools, wildcardForGroup, groupToolNames,
+} from './toolsCatalog.js'
+// 工具行的两个状态（字面写入 vs 被通配覆盖）与「模式」分区共用同一实现——
+// 两处各写一份必然分叉，而分叉的症状是「勾了没反应」这类不报错的失效。
+import { entryCovers, toggleAll, wildcardEntries, isWildcardEntry } from './modeEditor.js'
+
+/// 白名单里的一行工具。与 `settingsModes.jsx::ToolRow` 同形同义（见那边的文档：
+/// 复选框只绑「字面写入」，覆盖态用只读标记——否则是一个按了没反应的控件）。
+function ToolRow({ name, description, listed, covered, onToggle }) {
+  const on = listed || covered
+  return (
+    <label className={`tool-policy-row ${on ? '' : 'off'}`} title={description || name}>
+      <input type="checkbox" checked={listed} onChange={(e) => onToggle(e.target.checked)} />
+      <code>{name}</code>
+      <span className="tool-policy-desc">{briefDescription(description)}</span>
+      {covered
+        ? <span className="tool-policy-flag ok" title="由白名单里的通配规则覆盖（要关掉请移除那条通配）">通配</span>
+        : <span className={`tool-policy-flag ${listed ? 'ok' : 'bad'}`}>{listed ? '启用' : '未启用'}</span>}
+    </label>
+  )
+}
+
+/// 外部来源（MCP server / 插件）的工具分组。与 `settingsModes.jsx::ExternalGroup` 同形同义。
+function ExternalGroup({ group, draft, onPatch }) {
+  const names = groupToolNames(group)
+  const entries = draft.tools
+  const allOn = names.length > 0 && names.every((n) => entries.includes(n))
+  const wild = wildcardForGroup(group)
+  const wildOn = !!wild && entries.includes(wild)
+  return (
+    <div className="modes-tools-group">
+      <div className="modes-tools-group-head">
+        <div className="mf-title">
+          {group.kind === 'mcp' ? 'MCP' : '插件'}：{group.provider}
+          <span className="hint"> （{names.length}）</span>
+        </div>
+        <div className="modes-tools-group-actions">
+          <button type="button" className="btn small"
+            onClick={() => onPatch({ tools: toggleAll(entries, names, !allOn) })}>
+            {allOn ? '整组取消' : '整组启用'}
+          </button>
+          {wild && (
+            <button type="button" className={`btn small ${wildOn ? 'primary' : ''}`}
+              title={`写入一条 ${wild} 前缀规则：本 server 以后新增的工具也自动放行`}
+              onClick={() => onPatch({
+                tools: wildOn
+                  ? normalizeNames(entries.filter((n) => n !== wild))
+                  : normalizeNames([...entries, wild]),
+              })}>
+              {wildOn ? '取消通配' : '整组通配'}
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="tool-policy-list">
+        {group.items.map((t) => (
+          <ToolRow key={t.name} name={t.name} description={t.description}
+            listed={entries.includes(t.name)}
+            covered={entryCovers(t.name, entries) && !entries.includes(t.name)}
+            onToggle={(checked) => onPatch({
+              tools: checked
+                ? normalizeNames([...entries, t.name])
+                : normalizeNames(entries.filter((n) => n !== t.name)),
+            })} />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+/// 白名单里**通配项**的清单与手工添加。与 `settingsModes.jsx::WildcardList` 同形同义。
+function WildcardList({ draft, onPatch }) {
+  const wild = wildcardEntries(draft.tools)
+  const [manual, setManual] = useState('')
+  const add = () => {
+    const v = manual.trim()
+    if (!isWildcardEntry(v)) return
+    onPatch({ tools: normalizeNames([...draft.tools, v]) })
+    setManual('')
+  }
+  return (
+    <div className="modes-wildcards">
+      <div className="mf-title">外部来源通配</div>
+      <p className="hint">
+        一条通配覆盖整个 MCP server 或插件的**全部工具**（含对端以后新增的），
+        写法为 <code>mcp__&lt;server&gt;__*</code> 或 <code>ex__&lt;插件&gt;__*</code>。
+      </p>
+      {wild.length === 0 && <p className="hint">（没有通配项）</p>}
+      {wild.map((w) => (
+        <div key={w} className="modes-wildcard-row">
+          <code>{w}</code>
+          <button type="button" className="btn small"
+            onClick={() => onPatch({ tools: normalizeNames(draft.tools.filter((n) => n !== w)) })}>
+            移除
+          </button>
+        </div>
+      ))}
+      <div className="modes-wildcard-add">
+        <input value={manual} placeholder="mcp__github__*"
+          onChange={(e) => setManual(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add() } }} />
+        <button type="button" className="btn small"
+          disabled={!isWildcardEntry(manual)} onClick={add}>添加通配</button>
+      </div>
+      {!!manual.trim() && !isWildcardEntry(manual) && (
+        <p className="hint modes-err">
+          只接受外部来源前缀通配（末尾一个 <code>*</code>，前缀以 <code>mcp__</code> 或
+          <code>ex__</code> 开头）。
+        </p>
+      )}
+    </div>
+  )
+}
 
 /// 新建类型表单：输入类型名 + 实时校验 + 重名拦截。
 /// 用内联展开块而不是弹窗：它是本分区内的一次输入，不需要遮罩层与关闭逻辑。
@@ -103,11 +217,11 @@ function AgentReadOnlyView({ agent }) {
         <div className="modes-ro-value">{agent.when_to_use || '（未声明）'}</div>
       </label>
       <label>
-        <span>工具建议</span>
+        <span>工具白名单</span>
         <div className="modes-ro-value">
           {Array.isArray(agent.tools) && agent.tools.length
-            ? agent.tools.join(' / ')
-            : '不限制（建议中未限定工具）'}
+            ? `${agent.tools.length} 项：${agent.tools.join(' / ')}`
+            : '不限制（该类型的子代理可用全部工具）'}
         </div>
       </label>
       <label>
@@ -126,6 +240,8 @@ export function AgentsSection({
   agents,
   shadowed,
   currentAgent,
+  builtinTools,
+  externalTools,
   globalDir,
   hasSession,
   cwdMissing,
@@ -145,6 +261,10 @@ export function AgentsSection({
 
   const panelState = agentPanelState(hasSession, cwdMissing)
   const existingNames = (agents || []).map((a) => a.name)
+  // 工具清单与「模式」分区同源同形：内置按 group 分组，外部按提供方分组。
+  // **必须在提前 return 之前调用**（hook 调用次数不得随 `panelState` 变化）。
+  const groups = useMemo(() => groupCatalog(builtinTools), [builtinTools])
+  const extGroups = useMemo(() => groupExternalTools(externalTools), [externalTools])
 
   // 切换作用域：作废当前选中与草稿（它们的归属可能属于另一层，留着会把改动写错层）。
   const onSwitchScope = (next) => {
@@ -328,25 +448,82 @@ export function AgentsSection({
                 />
               </label>
 
-              {/* 工具建议：与模式白名单是同一个控件形态（同一份工具清单），
-                  但语义不同——这里是**建议**，真门禁在运行模式。 */}
+              {/* 工具白名单：**真门禁**（子代理的 run_exec 按它裁剪）。
+                  与「模式」分区的工具权限同一个控件形态与同一份工具清单——
+                  两处语法不同会让用户写出「在模式里合法、在子代理里 400」的同一串字符。 */}
               <div className="modes-block">
-                <div className="mf-title">工具建议</div>
+                <div className="mf-title">工具白名单</div>
                 <p className="hint" style={{ marginTop: 0 }}>
-                  这是给子代理看的<strong>建议</strong>（会拼进它的指令正文），不是门禁：
-                  真正的工具裁剪由子代理跑的那个**运行模式**决定。留空 = 不限定。
+                  这是该类型子代理<strong>实际能用</strong>的工具（宿主强制，不是靠提示词自律）：
+                  名单外的工具既不下发也不可执行。留空 = 不限制。
+                  <br />
+                  <strong>它与运行模式无关</strong>：父任务选了什么模式都不会改变这里的边界；
+                  想让某种子代理写不了文件，就把写类工具从它的名单里去掉。
                 </p>
-                <input
-                  className="modes-input modes-subagent"
-                  value={effectiveDraft.tools.join(', ')}
-                  placeholder="逗号分隔，如 read_file, list_dir, search_code（留空 = 不限定）"
-                  onChange={(e) => patchDraft({ tools: normalizeNames(e.target.value.split(',')) })}
-                />
-                <p className="hint">
-                  可写内置工具名、协议工具名，以及外部来源（<code>mcp__&lt;server&gt;__&lt;tool&gt;</code> 或
-                  <code>ex__&lt;插件&gt;__&lt;tool&gt;</code>），也接受一条通配
-                  <code>mcp__&lt;server&gt;__*</code>（整个 server）。写法与模式白名单同口径。
-                </p>
+                <label className="modes-chk">
+                  <input type="radio" name="agent-tools-mode"
+                    checked={agentToolsMode(effectiveDraft) === 'all'}
+                    onChange={() => patchDraft({ tools: [] })} />
+                  <span>
+                    <b>不限制</b>
+                    <small>该类型的子代理可用全部工具（含写文件、执行命令、派发等）</small>
+                  </span>
+                </label>
+                <label className="modes-chk">
+                  <input type="radio" name="agent-tools-mode"
+                    checked={agentToolsMode(effectiveDraft) === 'list'}
+                    onChange={() => patchDraft({
+                      // 从「不限制」切到白名单时给一个**可用的起点**：全空名单会让子代理
+                      // 一个工具都没有（下发出去它什么也做不了，且没有任何报错）。
+                      // 起始值取「收起写类与执行类之外的全部常用只读工具」——最保守又可用。
+                      tools: effectiveDraft.tools.length ? effectiveDraft.tools : ['read_file', 'list_dir', 'search_code'],
+                    })} />
+                  <span>
+                    <b>白名单</b>
+                    <small>只放行下面勾选的工具</small>
+                  </span>
+                </label>
+
+                {agentToolsMode(effectiveDraft) === 'list' && (
+                  <div className="modes-tools">
+                    {groups.length === 0 && (
+                      <p className="hint">读不到工具清单（见浏览器控制台），并非「没有工具」。</p>
+                    )}
+                    {groups.map((g) => (
+                      <div key={g.group} className="modes-tools-group">
+                        <div className="mf-title">{g.group}</div>
+                        <div className="tool-policy-list">
+                          {g.items.map((t) => (
+                            <ToolRow key={t.name} name={t.name} description={t.description}
+                              listed={effectiveDraft.tools.includes(t.name)}
+                              covered={entryCovers(t.name, effectiveDraft.tools)
+                                && !effectiveDraft.tools.includes(t.name)}
+                              onToggle={(checked) => patchDraft({
+                                tools: checked
+                                  ? normalizeNames([...effectiveDraft.tools, t.name])
+                                  : effectiveDraft.tools.filter((n) => n !== t.name),
+                              })} />
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    {extGroups.length === 0 && (
+                      <p className="hint">
+                        （当前没有已连接的 MCP / 插件工具可勾；白名单里仍可手工写通配项——
+                        在下方「外部来源通配」里添加，或先到「MCP 服务器 / 工具插件」分区把服务接上。）
+                      </p>
+                    )}
+                    {extGroups.map((g) => (
+                      <ExternalGroup key={`${g.kind}:${g.provider}`} group={g}
+                        draft={effectiveDraft} onPatch={patchDraft} />
+                    ))}
+                    <WildcardList draft={effectiveDraft} onPatch={patchDraft} />
+                    <p className="hint">
+                      MCP 与插件工具同样受这份名单管辖（绝对白名单，名单外不下发）；
+                      写法与「模式」分区一致，含 <code>mcp__&lt;server&gt;__*</code> 通配。
+                    </p>
+                  </div>
+                )}
               </div>
 
               {/* 指令正文 */}

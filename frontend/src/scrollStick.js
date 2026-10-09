@@ -50,3 +50,25 @@ export function shouldFollow(wasAtBottom) {
 export function shouldJumpOnReplace() {
   return true
 }
+
+/// 一次 scroll 事件后，新的「是否贴底」状态；`null` = **不改判**（保持原状态）。
+///
+/// 这是「在底部却不再自动滚动」这条缺陷的判据（纯函数，有单测）。
+///
+/// 为什么不能简单用 `isAtBottom(metrics)` 覆盖原状态：**程序性贴底自己就会触发 scroll 事件**，
+/// 而那一刻内容可能又长了（流式 delta）——量出的距离 > 阈值，于是「我们刚滚到底」被误判成
+/// 「用户在看历史」，`atBottom` 被打成 false，之后所有增长都不再跟随。实测连续追加 12 帧时，
+/// 从第 3 帧起距离一路涨到 1184px 再也没回来。
+///
+/// 判据：**只有用户往上翻才会让 `scrollTop` 变小**（程序性贴底只会让它变大）。
+/// 因此：
+/// - 贴底（距离 ≤ 阈值）→ `true`（无论如何都算贴底）；
+/// - 不贴底 **且** `scrollTop` 比上一次记录小了（用户往回翻了）→ `false`；
+/// - 不贴底 **但** `scrollTop` 没变小（是我们自己滚的 / 内容长的）→ `null`（不改判）。
+///
+/// `prevTop` 缺失（首次测量）时按「不改判」处理：宁可保持当前状态，也不凭一次测量乱改。
+export function nextAtBottom(metrics, prevTop, threshold = STICK_THRESHOLD_PX) {
+  if (isAtBottom(metrics, threshold)) return true
+  if (typeof prevTop === 'number' && metrics.scrollTop < prevTop - 1) return false
+  return null
+}

@@ -48,17 +48,20 @@ t('短文案保留可执行的操作键名（只砍解释，不砍怎么用）',
   assert.match(HINT_IDLE.long, /大段文本自动存为附件/)
 })
 
-t('App.jsx 的占位符必须走 composerHint（不许写死长句）', () => {
-  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+t('输入区的占位符必须走 composerHint（不许写死长句）', () => {
+  // 输入区已搬到 `composer.jsx`（自 App.jsx 抽出）：守卫必须跟着文案走，
+  // 否则拆分当轮它会静默失效（实测：按 App.jsx 写死的旧断言直接变红就是靠这个）。
+  const comp = readFileSync(new URL('./composer.jsx', import.meta.url), 'utf8')
   assert.match(
-    app,
+    comp,
     /placeholder=\{composerHint\(/,
-    '输入框占位符必须按屏选词：placeholder={composerHint({ busy, narrow: … })}',
+    '输入框占位符必须按屏选词：placeholder={composerHint({ busy, narrow })}',
   )
   assert.ok(
-    !/placeholder=\{busy\s*\n?\s*\?/.test(app),
-    'App.jsx 里还有内联的「busy ? 长文案 : 长文案」，应改用 composerHint',
+    !/placeholder=\{busy\s*\n?\s*\?/.test(comp),
+    'composer.jsx 里还有内联的「busy ? 长文案 : 长文案」，应改用 composerHint',
   )
+  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
   // 窄屏判据必须与移动端样式断点一致（700px），否则会出现「样式已按手机排版、
   // 文案还是长句」的错配。
   assert.match(app, /matchMedia\([`']\(max-width: 700px\)[`']\)|max-width: \$\{maxWidth\}px/, 

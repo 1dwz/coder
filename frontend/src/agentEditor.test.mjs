@@ -75,7 +75,7 @@ t('agentPayload：空 tools 原样送（= 不限制），不送 null', () => {
   assert.deepEqual(p.tools, [], '子代理侧没有「全拒」语义，空数组就是不限制')
   assert.equal('read_only' in p, false, '不得把模式的字段混进子代理 payload')
   assert.equal('lock' in p, false)
-  assert.equal('subagent_mode' in p, false)
+  assert.equal('subagent_mode' in p, false, 'subagent_mode 已删除，不得出现在任何 payload 里')
   const p2 = agentPayload({ tools: ['b', 'a', 'a'] })
   assert.deepEqual(p2.tools, ['a', 'b'], '必须归一排序（与后端落盘顺序一致）')
 })

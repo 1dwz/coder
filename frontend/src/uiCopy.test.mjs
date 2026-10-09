@@ -6,10 +6,15 @@
 // 文案承诺了一个代码里不存在的安全属性，比少写一句话严重得多。
 // 这类漂移不会有任何测试变红（文案不是逻辑），所以只能这样钉。
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 
-const APP_JSX = new URL('./App.jsx', import.meta.url)
+const SRC = new URL('./', import.meta.url)
 const DOC = new URL('../../docs/CONFIGURATION.md', import.meta.url)
+
+// 扫**全部** .jsx（不只是 App.jsx）：这些文案会随着组件拆分在文件间搬家，
+// 而按文件名写死路径的守卫会在搬家当轮静默失效（实测：新建任务弹窗搬到
+// `dialogs.jsx` 后，只读 App.jsx 的旧守卫直接找不到那两句话）。
+const JSX_FILES = readdirSync(SRC).filter((f) => f.endsWith('.jsx'))
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -27,8 +32,13 @@ function copyText(src) {
     .replace(/(^|[^:'"`\\])\/\/[^\n]*$/gm, '$1 ') // 行注释（不碰 `://` 与字符串里的 //）
 }
 
+/// 全部界面文件的「给人看的文案」（逐文件剥注释后拼接）。
+function shellCopy() {
+  return JSX_FILES.map((f) => copyText(readFileSync(new URL(f, SRC), 'utf8'))).join('\n')
+}
+
 t('界面不得声称工作目录是隔离边界 / 沙箱', () => {
-  const src = copyText(readFileSync(APP_JSX, 'utf8'))
+  const src = shellCopy()
   assert.doesNotMatch(src, /隔离边界/, '工作目录不是沙箱，见 docs/CONFIGURATION.md §1.5')
   // 允许出现「不是沙箱」这类否定式说明，禁止把沙箱当成已有能力
   for (const m of src.matchAll(/[^\n《【]{0,24}沙箱[^\n]{0,40}/g)) {
@@ -42,7 +52,7 @@ t('界面不得声称工作目录是隔离边界 / 沙箱', () => {
 })
 
 t('新建任务处必须正面说明工作区的实际作用', () => {
-  const src = copyText(readFileSync(APP_JSX, 'utf8'))
+  const src = shellCopy()
   assert.match(src, /相对路径的基准/, '要说清工作区管的是相对路径基准')
   assert.match(src, /命令的起始目/, '要说清工作区也是命令的起始目录')
 })

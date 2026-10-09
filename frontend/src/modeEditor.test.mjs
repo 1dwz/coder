@@ -319,39 +319,26 @@ t('promptTooLong：超过 32KiB 返回 true', () => {
   assert.equal(promptTooLong(overText), true)
 })
 
-// ---------------- subagent_mode：保存不得把它抹掉 ----------------
+// ---------------- subagent_mode 已删除：草稿/payload 不得再带它 ----------------
 //
-// 这是真实缺陷的回归：保存是**整份覆盖**，草稿里没带 `subagent_mode` 就等于每次保存都把该字段
-// 删掉。而声明改派的模式正是靠它「把能力交给子代理」（父模式 roster 可能无写/执行工具）——
-// 抹掉即把父模式那套受限 roster 重新按到子代理头上，缺陷静默复现。
+// 这条是**反向守卫**：那个字段（连同「父模式决定子代理能力」的整条链路）已于 2026-10-09 删除。
+// 若它从草稿或 payload 里悄悄回来，后端会**安静忽略**它——用户以为配了、实际没生效，
+// 而这正是它被删掉的原因（同一个效果曾有两个来源，只有一个真的生效）。
 
-t('modeDraft：subagent_mode 必须带进草稿（null/缺字段 = 继承 → 空串）', () => {
-  assert.equal(modeDraft({ name: 'x', subagent_mode: 'default' }).subagentMode, 'default')
-  assert.equal(modeDraft({ name: 'x', subagent_mode: null }).subagentMode, '')
-  assert.equal(modeDraft({ name: 'x' }).subagentMode, '')
-  assert.equal(modeDraft({ name: 'x', subagent_mode: '  ' }).subagentMode, '')
-})
-
-t('modePayload：subagent_mode 必须回传（编辑它不得被静默丢弃）', () => {
-  assert.equal(modePayload({ subagentMode: 'default' }).subagent_mode, 'default')
-  assert.equal(modePayload({ subagentMode: '' }).subagent_mode, null, '空串 = 继承 → 显式送 null')
-  assert.equal(modePayload({ subagentMode: 'inherit' }).subagent_mode, null, 'inherit 与不写同义')
-  assert.equal(modePayload({ subagentMode: undefined }).subagent_mode, null)
-  // 关键：字段必须**存在**（不是 undefined）——后端整份覆盖时不依赖它，但显式更好排错
-  assert.ok('subagent_mode' in modePayload({}), 'payload 必须总是带该键')
-})
-
-t('modeDirty：改 subagent_mode 算改动，且 inherit/空/缺字段三者等价', () => {
-  const base = { description: 'd', subagent_mode: 'default' }
-  const d = (sub) => ({ description: 'd', subagentMode: sub })
-  assert.equal(modeDirty(base, d('default')), false, '没改就不算改动')
-  assert.equal(modeDirty(base, d('')), true, '清掉 = 改动')
-  assert.equal(modeDirty(base, d('minimal')), true, '换成另一个 = 改动')
-  // 继承的三种写法必须等价（否则保存按钮会因一个无意义的写法差异常亮）
-  const baseInherit = { description: 'd', subagent_mode: null }
-  assert.equal(modeDirty(baseInherit, d('')), false)
-  assert.equal(modeDirty(baseInherit, d('inherit')), false)
-  assert.equal(modeDirty({ description: 'd' }, d('')), false)
+t('模式草稿与 payload 不得再带 subagent_mode', () => {
+  const d = modeDraft({ name: 'x', subagent_mode: 'default' })
+  assert.equal('subagentMode' in d, false, '草稿不得再有 subagentMode')
+  const p = modePayload({ subagentMode: 'default' })
+  assert.equal(
+    'subagent_mode' in p,
+    false,
+    'payload 不得再把 subagent_mode 送给后端（会被安静忽略，用户以为生效了）',
+  )
+  // 回归：模式草稿的字段集固定，多一个字段就是有人加回来了
+  assert.deepEqual(
+    Object.keys(modeDraft({})).sort(),
+    ['description', 'external', 'lock', 'name', 'prompt', 'read_only', 'tools', 'toolsMode'],
+  )
 })
 
 let failed = 0

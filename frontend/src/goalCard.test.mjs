@@ -1,0 +1,196 @@
+// 长期目标卡片数据层（纯函数 + 静态读源码，不启浏览器）。
+//   node frontend/src/goalCard.test.mjs
+//
+// 为什么值得钉住：
+//   1. 状态字面量是**前后端契约**（后端 `goal::Goal.status`）：写错一个值，目标条会
+//      永远显示「未知」或永远不出现「停止」按钮，且没有任何报错。
+//   2. 进度文案不能编造数字：拿不到 turns/max_turns 时必须给出保守说明，而不是显示
+//      「第 undefined 轮」。
+//   3. 输入校验的字符上限与后端（8000）同口径，否则前端放行、后端 400，用户只看到报错。
+//   4. 卡片组件必须真的接上 API 封装（否则目标永远显示不出来）。
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+import {
+  GOAL_TOOL, GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalTerminal, goalStatusLabel,
+  goalProgressText, goalTitle, goalStopReason, validateGoalInput,
+} from './goalCard.js'
+
+/// 去掉注释后再断言：否则注释里提到的字样会让断言假绿（实测过：
+/// `toolCards.jsx` 的注释里就写着 `finish_goal`）。
+function stripComments(src) {
+  return src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/.*$/gm, '')
+}
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+const active = { status: GOAL_STATUS.active, turns: 3, max_turns: 10, objective: '把功能做完' }
+
+t('工具名与状态字面量是前后端契约', () => {
+  assert.equal(GOAL_TOOL, 'finish_goal')
+  // 字面量必须逐字等于后端 `goals.status` 的取值
+  assert.deepEqual(GOAL_STATUS, {
+    active: 'active', completed: 'completed', failed: 'failed', cancelled: 'cancelled',
+  })
+})
+
+t('活跃/终态判定', () => {
+  assert.equal(isGoalActive(active), true)
+  assert.equal(isGoalTerminal(active), false)
+  for (const st of ['completed', 'failed', 'cancelled']) {
+    assert.equal(isGoalActive({ status: st }), false)
+    assert.equal(isGoalTerminal({ status: st }), true)
+  }
+  assert.equal(isGoalActive(null), false)
+  assert.equal(isGoalTerminal(null), false)
+})
+
+t('状态标签覆盖四种取值', () => {
+  assert.equal(goalStatusLabel('active'), '进行中')
+  assert.equal(goalStatusLabel('completed'), '已达成')
+  assert.equal(goalStatusLabel('failed'), '失败')
+  assert.equal(goalStatusLabel('cancelled'), '已停止')
+})
+
+t('进度文案：有/缺字段都不编造数字', () => {
+  assert.equal(goalProgressText({ turns: 3, max_turns: 10 }), '第 3/10 轮')
+  assert.equal(goalProgressText({ turns: 3 }), '第 3 轮')
+  assert.equal(goalProgressText({ max_turns: 10 }), '最多 10 轮')
+  assert.equal(goalProgressText({}), '')
+  assert.equal(goalProgressText(null), '')
+  // 关键：绝不能出现 undefined/NaN 这类假读数
+  assert.doesNotMatch(goalProgressText({ turns: 1 }), /undefined|NaN/)
+})
+
+t('标题空目标有占位，不返回空串', () => {
+  assert.equal(goalTitle({ objective: '  做事  ' }), '做事')
+  assert.equal(goalTitle({}), '（未命名目标）')
+  assert.equal(goalTitle(null), '（未命名目标）')
+})
+
+t('停止原因：达成时不显示，失败/停止时显示', () => {
+  assert.equal(goalStopReason({ status: 'completed', stop_reason: 'x' }), '')
+  assert.equal(goalStopReason({ status: 'failed', stop_reason: '连续失败' }), '连续失败')
+  assert.equal(goalStopReason({ status: 'cancelled', stop_reason: ' 用户停止 ' }), '用户停止')
+  assert.equal(goalStopReason({ status: 'active' }), '')
+})
+
+t('输入校验：非空 + 8000 字符上限（与后端同口径）', () => {
+  assert.equal(validateGoalInput('', '').ok, false)
+  assert.equal(validateGoalInput('   ', '').ok, false)
+  const ok = validateGoalInput('  修好登录  ', '  测试全绿  ')
+  assert.equal(ok.ok, true)
+  assert.equal(ok.objective, '修好登录')
+  assert.equal(ok.doneWhen, '测试全绿')
+  // 不填完成标准 → null（后端按「未给出」处理）
+  assert.equal(validateGoalInput('做事', '').doneWhen, null)
+  // 超长（按字符，中文按 1 计）
+  assert.equal(validateGoalInput('字'.repeat(8001), '').ok, false)
+  assert.equal(validateGoalInput('做事', '字'.repeat(8001)).ok, false)
+  assert.equal(validateGoalInput('字'.repeat(8000), '').ok, true)
+})
+
+t('卡片组件真的接上 API 与数据层（否则目标永远显示不出来）', () => {
+  const card = readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8')
+  assert.match(card, /from '\.\/goalCard\.js'/, 'goalCard.jsx 必须引用数据层')
+  assert.match(card, /export function GoalBar/, '必须导出 GoalBar')
+  assert.match(card, /export function GoalStartPanel/, '必须导出 GoalStartPanel')
+  assert.match(card, /export function GoalSection/, '必须有 GoalSection（目标条 + 面板的唯一装配处）')
+  const api = readFileSync(new URL('./api.js', import.meta.url), 'utf8')
+  assert.match(api, /export const startGoal/, 'api.js 必须有 startGoal 封装')
+  assert.match(api, /export const getGoal/, 'api.js 必须有 getGoal 封装')
+  assert.match(api, /export const cancelGoal/, 'api.js 必须有 cancelGoal 封装')
+  assert.match(api, /\/goal`/, 'api.js 必须打 /goal 端点')
+  // 状态机在 useGoal.js（自 App.jsx 抽出）；App 只负责把它接到会话语境上。
+  const hook = readFileSync(new URL('./useGoal.js', import.meta.url), 'utf8')
+  assert.match(hook, /import \{ startGoal, getGoal, cancelGoal \} from '\.\/api\.js'/, '状态机必须走 api.js 封装')
+  assert.match(hook, /validateGoalInput/, '开启前必须过校验（上限同源）')
+  assert.match(hook, /sessionEpochRef/, '拉取/开启必须带会话代际守卫，否则旧会话响应会盖到新会话上')
+  // App 必须真的渲染线程区并把状态机接上；目标条与面板的装配在 threadPane.jsx 里
+  // （拆分后目标区属于会话线程，不再是 App 的直属 JSX）。
+  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  assert.match(app, /<ThreadPane/, 'App.jsx 必须渲染 ThreadPane（目标区就在它里面）')
+  assert.match(app, /useGoal\(\{/, 'App.jsx 必须调用 useGoal 状态机')
+  assert.match(app, /goalCtl=\{goalCtl\}/, 'App.jsx 必须把目标状态机传给线程区')
+  const thread = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
+  assert.match(thread, /<GoalSection/, 'threadPane.jsx 必须渲染 GoalSection')
+  assert.match(thread, /onStart=\{goalCtl\.start\}/, '线程区必须把开启动作接到状态机上')
+})
+
+t('目标工具卡接入 toolCards（成功 finish_goal 渲染目标结论卡）', () => {
+  const cards = readFileSync(new URL('./toolCards.jsx', import.meta.url), 'utf8')
+  assert.match(cards, /GoalConclusionCard/, '必须有目标结论卡组件')
+  // 工具名只允许来自 goalCard.js（**唯一来源**）。反向对照：把 toolCards 里的
+  // GOAL_TOOL 改回字面量 'finish_goal'，本条即红（防的是「后端改名 → 目标卡静默
+  // 退回通用工具行」这类没有报错的漂移；而注释里的字样不应该让断言变绿）。
+  assert.match(cards, /import \{ GOAL_TOOL \} from '\.\/goalCard\.js'/, 'toolCards 必须从 goalCard.js 取工具名')
+  const code = stripComments(cards)
+  assert.ok(!/['"]finish_goal['"]/.test(code), 'toolCards 不得再写字面量 finish_goal（用 GOAL_TOOL）')
+  assert.match(code, /\[GOAL_TOOL\]:/, 'TOOL_META 的键必须取自 GOAL_TOOL')
+  assert.match(code, /msg\.tool_name === GOAL_TOOL/, '结论卡分派必须用 GOAL_TOOL')
+})
+
+t('开启面板：会话忙时必须给出原因，不能只把按钮置灰', () => {
+  // 防的漂移：后端对忙碌会话回 409「会话忙」，而界面只提供一个永久置灰的按钮——
+  // 用户只能理解为「面板坏了」。反向对照：删掉 .gsp-blocked 那段 JSX，本条即红。
+  const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
+  assert.match(card, /className="gsp-blocked"/, '忙态必须渲染原因块')
+  assert.match(card, /\{busy && \(/, '忙态原因要与 busy 同源')
+  assert.match(card, /const canStart = [^\n]*!busy/, '开启按钮必须以 busy 为禁止条件（与后端 409 同口径）')
+})
+
+t('开启面板：字符上限与后端同源，超限即时可见', () => {
+  // 防的漂移：面板里另写一份 8000 或干脆不显示计数——前端放行、后端 400，
+  // 用户只看到一条迟到的报错。反向对照：把 GOAL_TEXT_LIMIT 换成字面量 9999，本条即红。
+  assert.equal(GOAL_TEXT_LIMIT, 8000, '上限字面值必须与后端 goal::start_handler 的 8000 一致')
+  const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
+  assert.match(card, /GOAL_TEXT_LIMIT/, '面板必须用同一个常量算计数与校验')
+  assert.doesNotMatch(card, /\b8000\b/, '面板不得再写死 8000（上限只有 GOAL_TEXT_LIMIT 一处）')
+  assert.match(card, /function Counter/, '必须有计数器组件')
+  assert.match(card, /onKeyDown=\{onKeyDown\}/, '面板输入框必须接键盘处理（Esc 取消 / Ctrl+Enter 开启）')
+})
+
+t('目标条：「本轮进行中」的活性标记由 busy 驱动，且目标全文可展开', () => {
+  // 防的漂移：① 目标可跑几十轮，没有活性标记时用户分不清「在跑」与「卡死」；
+  // ② 目标描述在标题处是单行省略，窄屏无 hover 提示，必须能展开看全文。
+  // 反向对照：删掉 gb-live 那段 JSX 或 gb-full 块，本条即红。
+  const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
+  assert.match(card, /className="gb-live"/, '必须有本轮活性标记')
+  assert.match(card, /active && busy &&/, '活性标记必须以 active && busy 为条件（不猜、不谎报）')
+  assert.match(card, /className="gb-full"/, '必须能展开目标全文')
+  assert.match(card, /gb-expand/, '必须有全文开关')
+  assert.match(card, /setShowFull/, '全文开关必须真的切换展开态')
+  // busy 必须从 App 一路传到目标条（中途断了＝活性标记永远不出现）
+  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  assert.match(app, /<ThreadPane[\s\S]{0,600}?busy=\{busy\}/, 'App 必须把 busy 传给线程区')
+  const thread = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
+  assert.match(thread, /<GoalSection[\s\S]{0,400}?busy=\{busy\}/, '线程区必须把 busy 传给 GoalSection')
+})
+
+t('设置页「提问与目标」的提示不得把 markdown 记号当正文', () => {
+  // 实测过的真实缺陷：`**开启目标时快照**` 与反引号包含的标识符在 JSX 文本里
+  // 是**字面字符**，用户看到的是满屏星号与反引号。反向对照：把加粗记号写回去，本条即红。
+  const src = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  const i = src.indexOf("settingsTab === 'goal' &&")
+  assert.ok(i > 0, 'App.jsx 里找不到「提问与目标」分区（分区改名时请同步本条）')
+  const j = src.indexOf('\n            )}', i)
+  assert.ok(j > i, '「提问与目标」分区的结束位置找不到')
+  const block = stripComments(src.slice(i, j))
+  assert.ok(block.length > 400, `分区片段取得过短（${block.length} 字符），断言会变成假绿`)
+  assert.doesNotMatch(block, /\*\*/, '提示里出现字面星号加粗：JSX 文本不解析 markdown')
+  assert.doesNotMatch(block, /`/, '提示里出现反引号：换成 <code> 标签')
+})
+
+let failed = 0
+for (const [name, fn] of cases) {
+  try {
+    fn()
+    console.log(`  ok  ${name}`)
+  } catch (e) {
+    failed++
+    console.error(`  FAIL ${name}\n      ${e.message}`)
+  }
+}
+console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
+process.exit(failed ? 1 : 0)

@@ -21,9 +21,6 @@ export function validateModeName(name) {
 
 /// 服务端模式定义 → 可编辑草稿。
 /// 关键规则：`tools: []` 必须映成 'list'，绝不能当成「不限制」。
-/// `subagent_mode` 也必须带进草稿：设置页保存是**整份覆盖**，草稿里没有它就等于
-/// 每次保存都把该字段抹掉——而「子代理跑 default」正是靠它，抹掉即把父模式那套受限
-/// roster 重新按到子代理头上（静默回归，见 `.coder/memory/模式设置与工具白名单.md`）。
 export function modeDraft(mode) {
   const tools = Array.isArray(mode?.tools) ? mode.tools : null
   return {
@@ -35,18 +32,13 @@ export function modeDraft(mode) {
     toolsMode: tools === null ? 'all' : 'list',
     tools: Array.isArray(tools) ? [...tools] : [],
     prompt: String(mode?.prompt || ''),
-    // `null` / 缺字段 = 继承（不写该行）；空串归一成 `''` 也当作继承。
-    subagentMode: typeof mode?.subagent_mode === 'string' ? mode.subagent_mode.trim() : '',
   }
 }
 
 /// 草稿 → PUT payload。
 /// 规则：all → tools: null；list → 数组（含空数组）。
-/// `subagentMode` 为空串时送 `null`（= 继承），不得漏送整个字段：后端把「字段缺失」与「null」
-/// 都当继承处理，但显式送出能防住「将来后端给二者分道」这种改动。
 export function modePayload(draft) {
   const toolsMode = draft?.toolsMode === 'list' ? 'list' : 'all'
-  const sub = String(draft?.subagentMode || '').trim()
   return {
     description: String(draft?.description || ''),
     read_only: !!draft?.read_only,
@@ -54,7 +46,6 @@ export function modePayload(draft) {
     lock: !!draft?.lock,
     tools: toolsMode === 'all' ? null : normalizeNames(draft?.tools),
     prompt: String(draft?.prompt || ''),
-    subagent_mode: sub && sub !== 'inherit' ? sub : null,
   }
 }
 
@@ -111,13 +102,6 @@ export function modeDirty(baseline, draft) {
     }
   }
   if (String(baseline.prompt || '') !== String(draft.prompt || '')) return true
-  // `subagent_mode`：编辑它必须算改动，否则「改了子代理模式」的保存按钮不亮。
-  // 归一化：`inherit` / 缺字段 / 空串 都是「继承」，三者等价（后端也这么看）。
-  const normSub = (v) => {
-    const s = String(v || '').trim()
-    return !s || s === 'inherit' ? '' : s
-  }
-  if (normSub(baseline.subagent_mode) !== normSub(draft.subagentMode)) return true
   return false
 }
 

@@ -194,6 +194,27 @@ t('目标条 .gb-row 必须允许换行（固定项之和在窄屏上超过整�
   )
 })
 
+t('目标条标题必须是唯一可伸缩项（flex-basis:0 + min-width:0），否则卡片会被撑成多行', () => {
+  // 实测根因（1466px 窗口）：`.gb-title` 只有 `nowrap` 而无 `flex-basis:0` 时，它的**假想主尺寸**
+  // 等于整段目标的文字宽度（一两千 px），放不进徽标那一行 → 被 `flex-wrap` 甩到自己一行，
+  // 徽标 / 标题 / 轮数 / 按钮各占一行，卡片高 86px（4 行）。改成 `flex: 1 1 0` + `min-width: 0`
+  // 后标题按「零宽 + 可增长」参与排版，正常宽度下整条只占一行（行高 24px），超出用省略号。
+  // 反向对照：把 `flex: 1 1 0` 改回不写 flex（或 `flex: 0 1 auto`），本条即红。
+  const b = block('.gb-title')
+  assert.ok(
+    /flex:\s*1\s+1\s+0/.test(b),
+    '.gb-title 必须是唯一可伸缩项（flex: 1 1 0）：只有 nowrap 而无 flex-basis:0 会把卡片撑成多行。',
+  )
+  assert.ok(
+    /min-width:\s*0/.test(b),
+    '.gb-title 需要 min-width:0 才能收缩到省略号（否则 min-content 兜住整段文字）。',
+  )
+  assert.ok(
+    /white-space:\s*nowrap/.test(b),
+    '.gb-title 必须 nowrap（单行省略），换行会让卡片变高。',
+  )
+})
+
 t('目标条与开启面板的宽度口径必须与输入区一致（否则目标 UI 比输入框宽出一大截）', () => {
   // 实测（1920px 窗口）：两条规则只写了 `margin: 0 0 8px`，目标条与开启面板宽 1662px
   // 铺满主区，而 `.composer` 是 900px 居中 —— 目标 UI 比输入框宽 762px，左右两端都

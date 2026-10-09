@@ -18,6 +18,10 @@ import { EMPTY_QUEUE, queueFor, isQueueForSession } from './queueState.js'
 import { updateQueuedChat } from './api.js'
 
 const APP_RAW = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+// 队列条的**渲染**已搬到线程区组件（自 App.jsx 抽出）；状态、拉取与提交仍在 App。
+// 渲染侧的断言改读 threadPane.jsx —— 按文件名写死 App.jsx 的守卫在拆分当轮会整片变红。
+const THREAD_RAW = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
+const THREAD = stripNoise(THREAD_RAW)
 // 判据用剥壳后的代码（注释/文案里的词不算），但**字符串字面量要另用原文**：
 // stripNoise 会把 `className="queue-bar"` 变成 `className=""`，注释则整句消失。
 const APP = stripNoise(APP_RAW)
@@ -41,8 +45,8 @@ t('只有 sessionId 与会话一致时才显示，缺失一律不显示', () => 
 t('队列条上的条数取自**已验归属**的那份数组', () => {
   // 计数与显示必须是同一条判据的产物：本用例钉「计数直接读 queue.items」，
   // 归属判据由上面那条用例与下面的渲染门禁一起保证。
-  const m = /isQueueForSession\(queue,\s*current\?\.id\)\s*&&\s*queue\.items\.length\s*>\s*0/.exec(APP)
-  assert.ok(m, '门禁必须先验归属再读 queue.items.length')
+  const m = /isQueueForSession\(queue,\s*current\?\.id\)\s*&&\s*queue\.items\.length\s*>\s*0/.exec(THREAD)
+  assert.ok(m, '门禁必须先验归属再读 queue.items.length（在 threadPane.jsx）')
 })
 
 t('queueFor 对缺字段/非数组保持健壮（后端字段缺失不该让界面崩）', () => {
@@ -55,14 +59,14 @@ t('queueFor 对缺字段/非数组保持健壮（后端字段缺失不该让界�
 // ---------------- 静态不变量 ----------------
 
 t('渲染条件必须验会话归属', () => {
-  const m = /isQueueForSession\(queue,\s*current\?\.id\)\s*&&\s*queue\.items\.length\s*>\s*0/.exec(APP)
+  const m = /isQueueForSession\(queue,\s*current\?\.id\)\s*&&\s*queue\.items\.length\s*>\s*0/.exec(THREAD)
   assert.ok(m, '队列条必须写成 isQueueForSession(queue, current?.id) && queue.items.length > 0 && (…)')
-  const bar = APP_RAW.indexOf('className="queue-bar"')
-  assert.ok(bar >= 0, 'App.jsx 里找不到 .queue-bar 渲染')
+  const bar = THREAD_RAW.indexOf('className="queue-bar"')
+  assert.ok(bar >= 0, 'threadPane.jsx 里找不到 .queue-bar 渲染')
   // 判据必须在 .queue-bar **之前**且相邻（同一处分支）——换成一屏之外的另一处条件
   // 就会变成「门禁与渲染各自为政」，那正是这个 bug 的成因。
   // 门禁必须紧贴在 .queue-bar 那条分支上（原文里量距离：剥壳后类名已变成 ""，量不到）。
-  const near = APP_RAW.slice(Math.max(0, bar - 600), bar)
+  const near = THREAD_RAW.slice(Math.max(0, bar - 600), bar)
   assert.ok(
     near.includes('isQueueForSession(queue, current?.id)') && near.includes('queue.items.length > 0'),
     'isQueueForSession 门禁必须与 .queue-bar 渲染同处、且就在它前面 600 字符内',
@@ -126,7 +130,7 @@ t('待执行条目的编辑提交必须带会话归属（与撤销同一条纪�
   const edits = [...APP.matchAll(/setQueueEdit\(\{\s*id:/g)]
   assert.ok(edits.length >= 1, '找不到打开编辑态的入口')
   assert.ok(
-    /queueEdit\?\.id === q\.id/.test(APP),
+    /queueEdit\?\.id === q\.id/.test(THREAD),
     '渲染必须按 queueEdit.id === q.id 判定是哪一条在编辑（否则会同时打开多行编辑框）',
   )
   // 编辑只能改正文：请求里不得携带 mode（那是权限语义，改它等于静默扩权）。

@@ -1,0 +1,333 @@
+// 输入区（composer）：待发送附件 + 输入框 + 底部按钮行。
+//
+// 为什么从 App.jsx 抽出（自 App 抽出，DOM/文案/交互逐条保持）：
+// 这是主界面里最大的一块**视图**——附件缩略图、文本附件、@/斜杠补全弹层、输入框、
+// 以及「压缩 / 长期目标 / 模式 / 模型 / 插入 / 排队 / 停止 / 发送」一整行按钮。
+// 它与「一个任务怎么跑」的状态机无关，只依赖宿主传进来的数据与回调；
+// 抽出后这一块的回归面从 4000 行缩到 300 行，且输入区自身的状态（拖拽高亮）就地收拢。
+//
+// 唯一的例外是 `dragOver`：它纯属输入区的视觉状态，没有任何宿主逻辑读它，
+// 因此状态直接住在本组件里（多传一个 state + setter 只会增加两处漂移点）。
+
+import React, { useState } from 'react'
+import { IcoChevron, IcoPlus, IcoUp } from './icons.jsx'
+import { Fuzzy } from './fuzzy.jsx'
+import { ACCEPT_IMAGE_ATTR, pickImageFiles } from './images.js'
+import { composerHint } from './composerHint.js'
+import { compactButtonState, compactTooltip } from './compactContext.js'
+import { modeLabel, modeSuffix } from './runModes.js'
+import { detectMention } from './mention.js'
+
+/// 剪贴板大文本落盘阈值（字符数）：超过则写入 .coder/tmp 临时文件并显示为「文本附件」，
+/// 避免长文本（日志/代码/文档）把输入框撑满。落盘动作由宿主实现（`onSaveLargePaste`）。
+export const PASTE_TO_FILE_CHARS = 1200
+
+export function Composer({
+  // --- 会话与运行态 ---
+  current, busy, narrow, hasInput,
+  // --- 输入与附件（状态住在宿主：切会话要按会话恢复草稿 / 在飞回合要用到同一份） ---
+  input, images, pastes, mention, mentionItems, mentionIdx,
+  taRef, fileRef, pickerRef,
+  setInput, setMention, setMentionIdx,
+  removeImage, removePaste, applyMention, addImageFiles, saveLargePaste, insertTrigger,
+  // --- 提交动作 ---
+  onSend, onQueue, onInsert, onStop,
+  // --- 上下文压缩 ---
+  compact, onCompact,
+  // --- 长期目标 ---
+  goalActive, goalPanelOpen, onToggleGoal,
+  // --- 模式选择 ---
+  modes, modeState, modeReason, modeCur, setModeSel,
+  // --- 模型切换 ---
+  settings, activeModel, modelLabel, sessionModelOverride, effectiveModelName,
+  modelPickerOpen, setModelPickerOpen, switchModel, openSettings,
+}) {
+  // 拖拽高亮：只有本组件读它（见文件头注释）。
+  const [dragOver, setDragOver] = useState(false)
+  return (
+    <div className="composer-wrap">
+      <div
+        className={`composer ${dragOver ? 'drag-over' : ''}`}
+        onDragOver={(e) => { e.preventDefault(); if (!dragOver) setDragOver(true) }}
+        onDragLeave={(e) => {
+          // 仅当真正离开 composer（而非内部子元素间移动）时清除高亮
+          if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(false)
+        }}
+        onDrop={(e) => {
+          e.preventDefault(); setDragOver(false)
+          addImageFiles(pickImageFiles(e.dataTransfer))
+        }}
+      >
+        {images.length > 0 && (
+          <div className="composer-images">
+            {images.map((im, i) => (
+              <div key={i} className="ci-thumb" title="点击图片可放大预览">
+                <img src={im.url} alt="待发送图片" onClick={() => window.open(im.url, '_blank')} />
+                <span className="ci-del" title="移除" onClick={() => removeImage(i)}>×</span>
+              </div>
+            ))}
+          </div>
+        )}
+        {pastes.length > 0 && (
+          <div className="composer-pastes">
+            {pastes.map((p, i) => (
+              <div key={p.path + i} className="cp-chip" title={`${p.path}（${p.bytes} 字节）`}>
+                <span className="cp-ico">📄</span>
+                <span className="cp-name">{p.path.split('/').pop()}</span>
+                <span className="cp-size">{p.bytes > 1024 ? `${(p.bytes / 1024).toFixed(1)}KB` : `${p.bytes}B`}</span>
+                <span className="cp-del" title="移除" onClick={() => removePaste(i)}>×</span>
+              </div>
+            ))}
+          </div>
+        )}
+        {mention && mentionItems.length > 0 && (
+          <div className="mention-pop">
+            {mentionItems.map((it, i) => (
+              <div
+                key={it.key}
+                className={`mention-item ${i === mentionIdx ? 'active' : ''}`}
+                onMouseDown={(e) => { e.preventDefault(); applyMention(it) }}
+                onMouseEnter={() => setMentionIdx(i)}
+              >
+                <span className="mi-kind">{it.kind}</span>
+                <span className="mi-title">{it.hl && it.hl.length ? <Fuzzy text={it.title} idx={it.hl} /> : it.title}</span>
+                {it.sub && <span className="mi-sub">{it.sub}</span>}
+              </div>
+            ))}
+          </div>
+        )}
+        <textarea
+          ref={taRef}
+          value={input}
+          rows={2}
+          placeholder={composerHint({ busy, narrow })}
+          onChange={(e) => {
+            setInput(e.target.value)
+            setMention(detectMention(e.target.value, e.target.selectionStart))
+            setMentionIdx(0)
+          }}
+          onKeyDown={(e) => {
+            if (mention && mentionItems.length > 0) {
+              if (e.key === 'ArrowDown') { e.preventDefault(); setMentionIdx((i) => (i + 1) % mentionItems.length); return }
+              if (e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i - 1 + mentionItems.length) % mentionItems.length); return }
+              if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); applyMention(mentionItems[mentionIdx]); return }
+              if (e.key === 'Escape') { setMention(null); return }
+            }
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault()
+              // 运行中：Enter = 排队（当前任务完成后自动开始下一个）；
+              //         Ctrl+Enter = 插入（把内容并入当前任务，纠偏/补充）。
+              // 空闲：Enter = 发送。
+              if (busy) {
+                if (e.ctrlKey || e.metaKey) onInsert()
+                else onQueue()
+              } else {
+                onSend()
+              }
+            }
+          }}
+          onBlur={() => setTimeout(() => setMention(null), 150)}
+          onPaste={(e) => {
+            // 粘贴图片：剪贴板中截取的图/复制来的图片文件（PNG 等）。
+            // 用 pickImageFiles 兼容 File.type 为空（截图工具/Office 等来源）的形态。
+            const files = pickImageFiles(e.clipboardData)
+            if (files.length) {
+              e.preventDefault()   // 仅拦截图片粘贴；纯文本粘贴仍走默认行为
+              addImageFiles(files)
+              return
+            }
+            // 大文本粘贴：超过阈值 → 落盘为 .coder/tmp 临时文件并显示为文本附件，
+            // 不让长文本塞满输入框。落盘成功则阻止默认粘贴；失败回退默认行为。
+            const text = e.clipboardData?.getData('text/plain') || ''
+            if (text.length > PASTE_TO_FILE_CHARS) {
+              e.preventDefault()
+              saveLargePaste(text)
+            }
+          }}
+        />
+        <div className="composer-bar">
+          {/* 附件按钮（“+”）：移动端无法粘贴/拖拽图片，必须提供显式的点按入口。
+              桌面端同样可用（等价于「粘贴/拖拽图片」这条既有链路）。 */}
+          <input
+            ref={fileRef}
+            type="file"
+            accept={ACCEPT_IMAGE_ATTR}
+            multiple
+            className="attach-input"
+            onChange={(e) => {
+              addImageFiles(e.target.files)
+              e.target.value = ''   // 复位：同一文件可再次选择
+            }}
+          />
+          <button
+            type="button"
+            className="icon-btn attach-btn"
+            title="添加图片（从相册/文件选择）"
+            aria-label="添加图片"
+            onClick={() => fileRef.current?.click()}
+          >
+            <IcoPlus size={16} />
+          </button>
+          <span className="bar-hint">
+            <span className="hint-key" title="引用工作目录中的文件" onClick={() => insertTrigger('@')}>@ 引用文件</span>
+            {' · '}
+            <span className="hint-key" title="调用技能" onClick={() => insertTrigger('/')}>/ 调用技能</span>
+          </span>
+          <span className="spacer" />
+          {/* 手动压缩上下文：把早期对话折叠成摘要，腾出上下文。
+              与自动压缩同一条后端链路（同一摘要提示词、同一落库入口），
+              所以检查点形状与自动产生的逐字节同构，不额外发明第二套压缩。
+
+              运行中禁用不是「保守」，而是如实反映后端约束：agent 手里握着
+              一份内存消息表，此刻改库会让它和 DB 分叉（下一轮把已取代的行又发一遍）。
+              判据与文案的唯一实现见 `compactContext.js`。 */}
+          {(() => {
+            const cs = compactButtonState(compact, {
+              busy,
+              hasSession: !!current?.id,
+            })
+            return (
+              <button
+                type="button"
+                className={`mode-chip compact-chip ${compact.phase === 'running' ? 'on' : ''}`}
+                disabled={!cs.enabled}
+                title={compactTooltip(compact, { busy, hasSession: !!current?.id })}
+                onClick={() => { onCompact() }}
+              >
+                <span className="mc-ico">{compact.phase === 'running' ? '⏳' : '🗜'}</span>
+                <span>{compact.phase === 'running' ? '压缩中' : '压缩上下文'}</span>
+              </button>
+            )
+          })()}
+          {/* 压缩结果的一行说明不放在这里（composer-bar 窄屏已经很挤），
+              它与撤销说明同类，渲染在消息区下方那一行（见 `compact-note`）。 */}
+          {/* 开启长期目标：把「一个目标」与「一条消息」区分开——目标会跨多轮自动推进、
+              以报告收尾，需要一个显式入口。目标进行中时按钮隐藏（由目标条接管，避免重复入口）。 */}
+          {current?.id && !goalActive && (
+            <button
+              type="button"
+              className={`mode-chip goal-chip ${goalPanelOpen ? 'on' : ''}`}
+              title="开启长期目标：代理跨多轮自动推进，直到达成并提交报告"
+              onClick={onToggleGoal}
+            >
+              <span className="mc-ico">★</span>
+              <span>长期目标</span>
+            </button>
+          )}
+          {/* 模式选择器（模式系统）——影响**下一条**提交/排队的任务。
+
+              语义（与后端一致）：**会话开始前**可选，**开始后锁定**（`modeState.selectable`）。
+              模式在任何工作区都可用：`.coder/system.md` 只替换 system 段的身份，
+              模式的专属指令住在 context 段，两者互不冲突。
+
+              为什么用原生 <select> 而不是自画下拉：选项由后端下发（`GET /api/modes`），
+              个数与文案会随工作区自定义模式变；原生控件在窄屏与键盘可达性上都不用另写。 */}
+          {modes.length > 0 && (
+            <label
+              className={`mode-select ${modeState.selectable ? '' : 'locked'}`}
+              title={modeState.selectable ? '选择本会话的工作模式（开始后锁定）' : modeReason}
+            >
+              <span className="ms-ico">{modeState.locked ? '🔒' : '⚙'}</span>
+              <select
+                value={modeCur}
+                disabled={!modeState.selectable}
+                onChange={(e) => {
+                  const v = e.target.value === 'default' ? '' : e.target.value
+                  setModeSel(v)
+                }}
+              >
+                {modeState.options.map((m) => (
+                  <option key={m.name} value={m.name}>
+                    {modeLabel(m.name)}{modeSuffix(m)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {/* 模型切换：独立下拉，直接切换并持久化，不打开设置页 */}
+          <div className="picker" ref={pickerRef}>
+            <button
+              type="button"
+              className={`picker-btn model ${modelPickerOpen ? 'open' : ''}`}
+              title={activeModel?.base_url || '切换模型'}
+              onClick={() => setModelPickerOpen((v) => !v)}
+            >
+              <span className="pk-ico">✦</span>
+              <span className="pk-text">{modelLabel}{sessionModelOverride ? ' *' : ''}</span>
+              <IcoChevron size={11} />
+            </button>
+            {modelPickerOpen && (
+              <div className="picker-pop model-pop">
+                <div className="pk-head">
+                  <span className="pk-head-title">切换模型</span>
+                  <span className="pk-count">{(settings?.llm_models || []).length}</span>
+                </div>
+                <div className="pk-sub" title="模型选择按会话隔离：此处只影响当前会话">
+                  {current ? `仅作用于当前会话（${sessionModelOverride ? '已独立指定' : '跟随全局'}）` : '未进入会话：设置为全局默认'}
+                </div>
+                <div className="pk-list">
+                  {(settings?.llm_models || []).map((m) => {
+                    const enabled = !!m.base_url?.trim()
+                    return (
+                      <button
+                        type="button"
+                        key={m.name || m.model || m.base_url}
+                        className={`pk-item ${effectiveModelName === m.name ? 'active' : ''}`}
+                        title={m.base_url || ''}
+                        onClick={() => switchModel(m.name)}
+                      >
+                        <span className={`pk-dot ${enabled ? 'ok' : ''}`}
+                          title={enabled ? '已启用' : '未启用（Base URL 为空）'} />
+                        <span className="pk-item-main">
+                          <span className="pk-item-name">{m.name || '未命名模型'}</span>
+                          <span className="pk-item-desc">{m.model || m.base_url || '未配置模型 ID'}</span>
+                        </span>
+                        {effectiveModelName === m.name && <span className="active-tag">当前</span>}
+                      </button>
+                    )
+                  })}
+                  {(settings?.llm_models || []).length === 0 && (
+                    <div className="pk-empty">未配置模型（当前为内置 mock，仅演示流程）</div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="pk-foot"
+                  onClick={() => { setModelPickerOpen(false); openSettings() }}
+                >
+                  ⚙ 管理模型…
+                </button>
+              </div>
+            )}
+          </div>
+          {/* 按钮组：窄屏上它与「附件 / 只读 / 模型」不在同一行（.composer-bar 换行 +
+              margin-left:auto 靠右）。原先它们抢一行，360px 屏上最后一个按钮
+              （停止 / 发送）会被挤出屏幕 —— 看得见样式、点不到按钮。 */}
+          <div className="cb-actions">
+          {busy ? (
+            <>
+              <button className="send insert" title="插入到当前任务（Ctrl+Enter，下一轮生效）"
+                disabled={!hasInput} onClick={onInsert}>
+                <span className="insert-ico">↩</span>
+              </button>
+              <button className="send queue" title="排队执行（Enter）：当前任务完成后自动开始"
+                disabled={!hasInput} onClick={onQueue}>
+                <span className="queue-ico">≡</span>
+              </button>
+              <button className="send stop" title="停止" onClick={onStop}><span className="stop-sq" /></button>
+            </>
+          ) : (
+            <>
+              <button className="send queue" title="排队执行：当前任务完成后自动开始"
+                disabled={!hasInput} onClick={onQueue}>
+                <span className="queue-ico">≡</span>
+              </button>
+              <button className="send" title="发送" disabled={!hasInput} onClick={onSend}><IcoUp /></button>
+            </>
+          )}
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}

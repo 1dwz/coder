@@ -1,0 +1,89 @@
+// 长期目标（goal）卡片的数据层：状态判定、进度文案、纯函数（可直接 node 单测）。
+//
+// 契约来源是后端 `crates/app/src/goal/mod.rs`：
+//   - 状态字面量：`active` / `completed` / `failed` / `cancelled`
+//   - 记录字段：`id` / `session_id` / `objective` / `done_when` / `status` / `turns` /
+//     `max_turns` / `current_run_id` / `report` / `stop_reason` / `finished_at`
+// 双方各有测试钉住这些字面量（后端 `工具定义声明完成语义与HTML契约` / 前端 `goalCard.test.mjs`）。
+
+/// 工具名（成功调用由 GoalConclusionCard 接管；与后端 `goal::TOOL_NAME` 同值）。
+/// **唯一来源**：渲染层判据（`toolCards.jsx`）必须引用它，不得再写一遍字面量。
+export const GOAL_TOOL = 'finish_goal'
+
+/// 目标描述 / 完成标准的字符上限，与后端 `goal::start_handler` 的 8000 同口径。
+/// 面板的实时计数、提交前校验、错误文案三处共用它——写死三份必然漂移。
+export const GOAL_TEXT_LIMIT = 8000
+
+/// 目标状态字面量（后端 `goals.status`）。**唯一来源**，UI 判据不散落字符串。
+export const GOAL_STATUS = {
+  active: 'active',
+  completed: 'completed',
+  failed: 'failed',
+  cancelled: 'cancelled',
+}
+
+/// 是否为进行中的目标（决定是否有「停止目标」按钮 / 是否显示进度）。
+export function isGoalActive(goal) {
+  return !!goal && goal.status === GOAL_STATUS.active
+}
+
+/// 是否到达终态（终态才显示报告 / 停止原因）。
+export function isGoalTerminal(goal) {
+  return !!goal && [
+    GOAL_STATUS.completed,
+    GOAL_STATUS.failed,
+    GOAL_STATUS.cancelled,
+  ].includes(goal.status)
+}
+
+/// 状态 → 中文短标签（卡片头部徽标）。
+export function goalStatusLabel(status) {
+  switch (status) {
+    case GOAL_STATUS.active: return '进行中'
+    case GOAL_STATUS.completed: return '已达成'
+    case GOAL_STATUS.failed: return '失败'
+    case GOAL_STATUS.cancelled: return '已停止'
+    default: return '未知'
+  }
+}
+
+/// 进度文案：`第 N/M 轮`。拿不到 `turns`/`max_turns` 时给出更保守的说明，而不是编造数字。
+export function goalProgressText(goal) {
+  if (!goal) return ''
+  const turns = Number.isFinite(goal.turns) ? goal.turns : null
+  const max = Number.isFinite(goal.max_turns) ? goal.max_turns : null
+  if (turns == null && max == null) return ''
+  if (turns == null) return `最多 ${max} 轮`
+  if (max == null) return `第 ${turns} 轮`
+  return `第 ${turns}/${max} 轮`
+}
+
+/// 目标卡片的标题：优先用户目标（可能很长，调用方自行截断），无则给出占位。
+export function goalTitle(goal) {
+  const obj = goal && typeof goal.objective === 'string' ? goal.objective.trim() : ''
+  return obj || '（未命名目标）'
+}
+
+/// 终态说明：失败/停止显示 `stop_reason`；达成显示空串（报告本身就是交付物）。
+/// 进行中显示空串（进度由 `goalProgressText` 提供）。
+export function goalStopReason(goal) {
+  if (!goal) return ''
+  if (goal.status === GOAL_STATUS.completed) return ''
+  const r = typeof goal.stop_reason === 'string' ? goal.stop_reason.trim() : ''
+  return r
+}
+
+/// 开启目标的输入校验（与后端 8000 字符上限同口径，且非空）。
+/// 返回 `{ ok, objective, doneWhen, error }`；`error` 为可直接显示的中文说明。
+export function validateGoalInput(objective, doneWhen) {
+  const obj = String(objective ?? '').trim()
+  const dw = String(doneWhen ?? '').trim()
+  if (!obj) return { ok: false, error: '请填写目标描述（要达成什么）' }
+  if (obj.length > GOAL_TEXT_LIMIT) {
+    return { ok: false, error: `目标描述超长（${obj.length} > ${GOAL_TEXT_LIMIT} 字符）` }
+  }
+  if (dw.length > GOAL_TEXT_LIMIT) {
+    return { ok: false, error: `完成标准超长（${dw.length} > ${GOAL_TEXT_LIMIT} 字符）` }
+  }
+  return { ok: true, objective: obj, doneWhen: dw || null, error: '' }
+}

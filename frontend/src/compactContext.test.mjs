@@ -178,12 +178,21 @@ t('提示里同时给出禁用理由、估算占用与上一条结果', () => {
   assert.match(compactTooltip(noWin, { hasSession: true }), /未配置上下文窗口/)
 })
 
-// ---------------- 静态契约：App.jsx 真的用了这套判据 ----------------
+// ---------------- 静态契约：界面真的用了这套判据 ----------------
 
-t('App.jsx 用状态机函数而不是自拼文案，并按会话验归属', () => {
-  const src = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+// 界面已拆成多份（App + 输入区 + 线程区）：按键判据（compactButtonState /
+// compactTooltip）住在输入区，说明文案与归属判据（isCompactNoteForSession / compactNoteText）
+// 住在线程区。守卫扫这几份的**并集**，这样再搬一次也不会静默失效，而每一条仍钉在
+// 「至少有一处在用」上。
+const UI_SOURCES = ['App.jsx', 'composer.jsx', 'threadPane.jsx']
+const uiSourceText = () => UI_SOURCES
+  .map((f) => readFileSync(new URL(`./${f}`, import.meta.url), 'utf8'))
+  .join('\n')
+
+t('界面用状态机函数而不是自拼文案，并按会话验归属', () => {
+  const src = uiSourceText()
   for (const fn of ['compactBegin', 'compactSettled', 'compactRejected', 'compactButtonState', 'compactTooltip', 'isCompactNoteForSession', 'compactNoteText']) {
-    assert.match(src, new RegExp(`\\b${fn}\\(`), `App.jsx 没在用 ${fn}（文案与归属判据漏了一处）`)
+    assert.match(src, new RegExp(`\\b${fn}\\(`), `界面没在用 ${fn}（文案与归属判据漏了一处）`)
   }
   // 结果说明不许按 busy 隐藏：它是会话级事实，新任务开始不会让它变成假话
   assert.match(

@@ -20,7 +20,7 @@
 ```
 内置（modes.rs::builtin，代码声明，唯一来源，不依赖配置文件）
   ↓ 被同名覆盖
-<工作区>/.coder/modes/*.md   # frontmatter(description/read_only/tools/external/lock/subagent_mode) + 正文=专属指令
+<工作区>/.coder/modes/*.md   # frontmatter(description/read_only/tools/external/lock) + 正文=专属指令
 ```
 
 - 内置与工作区**同名时工作区胜**（与子代理「内置不可覆盖」相反）：模式是**用户自己的工作方式**，
@@ -40,17 +40,22 @@
 
 ## 3. 内置模式
 
-| 模式 | read_only | roster | 外部扩展 | 会话锁定 | 子代理模式 | 专属指令要点 |
-|---|---|---|---|---|---|---|
-| `default` | false | 全量 | 加载 | 否 | 继承 | 无（不向模型描述一个不存在的限制） |
-| `minimal` 极简 | false | **只有** `read_file` / `write_file` / `edit_file` / `list_dir` / `run_command` + 协议工具 | **不加载** | **是** | 继承（派发不在 roster 里） | 只用文件读写、列目录与执行命令、轮次尽量少 |
-| `plan` 只读 | true | 全量但 deny 写类 | 加载 | 否 | 继承（只读一律继承） | 列名被禁工具 + 只给方案。**内部模式** |
+| 模式 | read_only | roster | 外部扩展 | 会话锁定 | 专属指令要点 |
+|---|---|---|---|---|---|
+| `default` | false | 全量 | 加载 | 否 | 无（不向模型描述一个不存在的限制） |
+| `minimal` 极简 | false | **只有** `read_file` / `write_file` / `edit_file` / `list_dir` / `run_command` + 协议工具 | **不加载** | **是** | 只用文件读写、列目录与执行命令、轮次尽量少 |
+| `plan` 只读 | true | 全量但 deny 写类 | 加载 | 否 | 列名被禁工具 + 只给方案。**内部模式** |
 
-**子代理模式（`subagent_mode`）是一维独立政策**：父模式的 roster 与子代理的 roster 是**分开的**。
-当父模式 roster 里没有写类/执行类工具（例如自建一个「只侦察 + 只派发」的收窄模式）时，子代理若也
-继承那套 roster，「派发」这条唯一路径同样只能读——什么也落地不了。此时父模式须显式声明
-`subagent_mode: default`，把子代理改派到全能力。只读性不参与该维度：`delegation_at` 对只读模式
-**一律返回继承**，因此「父任务不能写、让子任务替它写」的绕过口仍然封死。
+**子代理能力不在模式这一维**（2026-10-09 变更）：曾有一维独立政策 `subagent_mode`
+（父模式声明子代理跑哪个模式），**已整份删除**。理由是同一个效果有两个来源、而只有一个真的生效：
+
+- 模式的 roster 表达「**主任务**能用什么」；
+- 子代理能用什么由**它自己的类型**（`.coder/agents/<名>.md` 的 `tools`）决定。
+
+两者**没有交集**：父任务只读时，它派出的子代理仍按自己类型里的白名单动手；
+父任务全能力也不会让一个只读类型拿到写类工具。「父任务不能写、让子任务替它写」
+因此不再是绕过口——它不是「同一能力的转交」，而是两个独立执行单元各自的边界。
+想让某种子代理写不了文件，就改**它的类型**。
 
 **极简模式的两个维度必须分开看**：
 
@@ -79,12 +84,12 @@
   （`Default` 除外——它是「无模式」语义，恒 open）。工作区自定义模式的 roster 只能靠 `cwd` 解析。
 - `RunMode::external_at(cwd)`：是否加载外部扩展。与 `restriction_at` 同源（都从模式定义读），
   因此「不下发外部工具」「不试着连外部服务」「不往上下文里写外部指令段」三件事永远同值。
-- `RunMode::delegation_at(cwd) -> Delegation`：派出的子代理跑哪个模式。默认 `Inherit`；
-  模式声明了 `subagent_mode` 时 `Use(目标)`。**两条硬约束都是失败收敛为继承**：只读模式一律继承、
-  目标解析不到一律继承（写错名字不得变成提权）。唯一消费者 `subagent/mod.rs::child_mode_literal`。
-- `tools::pipeline::Pipeline::new(cwd, mode)`：**下发期与执行期共用**，且**必须传 cwd**。
+- `tools::pipeline::Pipeline::new(cwd, mode, tool_limit)`：**下发期与执行期共用**，且**必须传 cwd**。
   - `tool_catalog::apply_pipeline` 在装配期过滤下发集合；
   - `agent::execute_tool_round` 的 `verdict` 在执行期兜第二道。
+  - `tool_limit` 是**第二条白名单轴**（子代理类型的 `tools`，`None` = 不额外限制），与模式层**求交**。
+    它与模式层共用同一个 `check`，因此不会出现「一层放行、一层拦住」的分裂判据；
+    拒绝文案**说清是哪一层拦的**（这是它与被删除的项目级工具开关的关键差别）。
 - 拒绝文案唯一实现在 `RunMode::deny_reason_at(cwd, tool)`。
 
 **工具限制只在模式这一处**：曾经的另一套「项目级工具开关」（`.coder/tools.json`：内置白名单 +
@@ -134,7 +139,7 @@ MCP 静态白名单，按工作区裁剪）**已于 2026-10-08 整份删除**。
 ## 8. API 与前端
 
 - `GET /api/modes?cwd=` —— **对外提供**的模式清单（`modes` / `default` / `dir`；每项含
-  `external` 与 `subagent_mode`（`null` = 子代理继承本模式），另有 `source`（`"builtin"` | `"workspace"`）
+  `external`，另有 `source`（`"builtin"` | `"workspace"`）
   与 `file`（覆盖文件绝对路径，无则 `null`））。内部模式（`plan`）不在其中。
   `/api/presets` 保留为兼容别名。**不返回 `prompt` 正文**（只给 `has_prompt`）。
 - `GET /api/modes/:name?cwd=` —— 单个模式的完整定义（额外 `internal` + `prompt` 正文 + `dir`）。未知 → 404。
@@ -156,12 +161,12 @@ MCP 静态白名单，按工作区裁剪）**已于 2026-10-08 整份删除**。
 ## 9. 测试锚点
 
 - `modes/tests.rs`：内置表契约、**各模式专属指令互不重复**、极简 roster 白名单（含写类与执行放行）、
-  `subagent_mode` 解析与继承缺省（工作区覆盖不残留内置值）、
+  **已删除的 `subagent_mode` 键被安静忽略**（其余键照常生效 + 对外形状无该字段）、
   `plan` 内部模式（不进对外清单 + 工作区覆盖可收回）、极简 `external = false`、
   工作区覆盖、`tools` / `external` 空与非空语义、坏文件隔离、身份文件不禁用模式、锁定合成。
 - `run_mode.rs`：`parse_requested` 严格 / `parse_stored` 宽松、内部模式不接受显式请求、
   极简 roster 白名单（含写类与执行命令放行）、`external_at` 判定、
-  子代理模式继承与改派（只读压倒声明、目标不存在收敛为继承）、
+  **父模式的子代理改派链路已删除**（反向守卫：旧键不起作用）、
   自定义模式按 cwd 解析（反向对照：无 cwd 解析不到）。
 - `agent/tests.rs`：`子代理协作段不越过has_runner判据`（四条件交叉断言下发侧与上下文段同值）。
 - `routes/tests.rs`：会话模式首个任务定格、锁定为默认后拒具体模式、身份文件不禁用模式、

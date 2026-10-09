@@ -3459,6 +3459,8 @@ export default function App() {
                 agents={agentList}
                 shadowed={agentShadowed}
                 currentAgent={agentCurrent}
+                builtinTools={tools.filter((t) => !t.mcp && !t.plugin)}
+                externalTools={tools.filter((t) => t.mcp || t.plugin)}
                 globalDir={agentGlobalDir}
                 hasSession={!!current}
                 cwdMissing={wsMissing}

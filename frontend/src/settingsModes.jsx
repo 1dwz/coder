@@ -112,7 +112,10 @@ function ModeReadOnlyView({ mode }) {
       </label>
       <label>
         <span>子代理模式</span>
-        <div className="modes-ro-value">{mode.subagent_mode ? mode.subagent_mode : '继承本模式'}</div>
+        <div className="modes-ro-value">
+          不适用：子代理的能力边界由它**自己的类型**决定（见「子代理」分区的「工具白名单」），
+          与本次任务的模式无关。
+        </div>
       </label>
       <label>
         <span>专属系统指令正文</span>
@@ -477,48 +480,6 @@ export function ModesSection({
                   <small>该模式一旦被任务使用，本会话后续任务都只能用它（不可再切换）</small>
                 </span>
               </label>
-
-              {/* 子代理模式：决定「这个模式派出去的子代理跑在哪套 roster 下」。
-                  遗漏它会在保存时静默抹掉该字段（保存是整份覆盖），而受限父模式正是靠它
-                  把能力交给子代理——抹掉就等于把父模式那套受限 roster 重新按到子代理头上。 */}
-              <div className="modes-block">
-                <div className="mf-title">子代理模式</div>
-                <label className="modes-chk">
-                  <input type="radio" name="modes-subagent" checked={!effectiveDraft.subagentMode}
-                    onChange={() => patchDraft({ subagentMode: '' })} />
-                  <span>
-                    <b>继承本模式</b>
-                    <small>默认：派出的子代理与本模式用同一套工具与限制</small>
-                  </span>
-                </label>
-                <label className="modes-chk">
-                  <input type="radio" name="modes-subagent" checked={!!effectiveDraft.subagentMode}
-                    onChange={() => patchDraft({ subagentMode: 'default' })} />
-                  <span>
-                    <b>指定模式</b>
-                    <small>子代理改用下面这个模式的能力（父模式自己不写文件时用它：靠 default 让子代理拿到全能力）</small>
-                  </span>
-                </label>
-                {effectiveDraft.subagentMode && (
-                  <>
-                    <input className="modes-input modes-subagent" list="modes-subagent-options"
-                      value={effectiveDraft.subagentMode}
-                      placeholder="模式名（如 default）"
-                      onChange={(e) => patchDraft({ subagentMode: e.target.value })} />
-                    {/* 候选项用 datalist 而不是下拉：允许填一个当前清单里还没有的名字（例如
-                        正在新建那个模式），但常见选择得能一点就到。 */}
-                    <datalist id="modes-subagent-options">
-                      {(modes || []).filter((m) => m.name !== effectiveDraft.name)
-                        .map((m) => <option key={m.name} value={m.name} />)}
-                    </datalist>
-                  </>
-                )}
-                {!effectiveDraft.read_only && (
-                  <p className="hint">
-                    只读模式的子代理一律继承只读：本模式勾了「只读」时，这里设的值不生效。
-                  </p>
-                )}
-              </div>
 
               {/* 工具白名单三态 */}
               <div className="modes-block">

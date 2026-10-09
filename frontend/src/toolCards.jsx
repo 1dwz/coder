@@ -13,11 +13,18 @@ import { parseJson, fmtDuration } from './format.js'
 import { unwrapCodeFence, isSuccessfulFinish, isTruncatedHtml } from './finishCard.js'
 import { parseExternalToolName } from './blocks.js'
 import { CodeBlock, Markdown } from './markdown.jsx'
-import { answerAsk } from './api.js'
+import { answerAsk, getActiveRun, subscribeRun } from './api.js'
+import {
+  EMPTY_ACTIVITY, ACTIVITY_PREVIEW_CHARS, isActivityEvent,
+  reduceActivity, activityToolLabel, activityResultText, activityFailed,
+} from './subagentActivity.js'
 import {
   TOOL_NAME as ASK_TOOL, CUSTOM_LABEL as ASK_CUSTOM_LABEL, parseAsk, createDraft,
   toggleOption, setCustom, setNote, hasAnswer, buildSubmission, buildDecline, summarizeAnswers,
 } from './askCard.js'
+// 目标工具名与状态字面量都从 `goalCard.js` 取（**唯一来源**）：写死字面量时后端改名
+// 只会让「目标达成」卡静默退回通用工具行，没有任何报错。
+import { GOAL_TOOL } from './goalCard.js'
 import {
   IcoTerminal, IcoFile, IcoEdit, IcoFolder, IcoWrench, IcoClock, IcoChevron, IcoQuestion,
 } from './icons.jsx'
@@ -39,6 +46,10 @@ const TOOL_META = {
   // 塞进行内 `meta`（等宽小字 + 省略号）只会显示成一串标签源码。
   // 成功的结束任务由 `FinishCard` 接管渲染（见下）；这里只服务失败/异常的那条回退路径。
   finish_task: { label: '结束任务', icon: 'tool', kind: 'finish' },
+  // `finish_goal`：提交长期目标的最终报告并结束整个目标（仅 goal 轮出现）。
+  // 与 finish_task 同用 `kind: 'finish'`——成功的调用由 GoalConclusionCard 接管，
+  // 失败/异常仍回落通用工具行（与 finish_task 一致）。键取自 `GOAL_TOOL`（唯一来源）。
+  [GOAL_TOOL]: { label: '结束目标', icon: 'tool', kind: 'finish' },
   ask_user_question: { label: '询问用户', icon: 'question', kind: 'ask' },
 }
 
@@ -99,7 +110,78 @@ function describeTaskCard(msg, args, meta) {
   return cmd ? `#${id.slice(-4)} ${cmd}` : id
 }
 
-/// 子代理任务卡：如实展示「派发了什么」与「模型漏写了什么」。
+/// 订阅子代理**子会话**的活跃 run 事件，把 `tool_start` / `tool_result` / `delta`
+/// 折成「工具调用清单 + 实时正文」（归约逻辑见 `subagentActivity.js`）。
+///
+/// 为什么要订阅子会话而不是等整批 result：
+/// 子任务卡此前在运行期间只有一个静态提示（「Task is running」），用户看不到子代理
+/// 正在做什么；一批子代理跑几分钟时，界面上毫无进展可言。子代理在独立子会话里跑真实任务，
+/// 其事件流与主 agent **完全同形**，因此复用现有订阅口即可——不需要后端新增事件，
+/// 也不把子代理的中间过程写进主会话（那会污染主对话历史）。
+///
+/// 生命周期（有界，符合 7x24 约定）：
+/// - `sessionId` 变化（子任务重建）→ 重订阅；
+/// - 到达终态 / 组件卸载 → 关闭 EventSource 并清掉心跳定时器；
+/// - 拿不到活跃 run（尚未开始 / 已结束）→ 按上限重试，超出后如实标注并停止轮询。
+///
+/// 失败**静默**（不弹横幅）：活动展示是锦上添花，拉不到工具流不该让整张卡变成错误；
+/// 但界面上会明确说明「未取到实时进展」，而不是假装子代理什么都没做。
+function useSubagentActivity(sessionId, enabled) {
+  const [activity, setActivity] = useState(EMPTY_ACTIVITY)
+  const [unavailable, setUnavailable] = useState(false)
+  useEffect(() => {
+    setActivity(EMPTY_ACTIVITY)
+    setUnavailable(false)
+    if (!enabled || !sessionId) return undefined
+    let closed = false
+    let es = null
+    let poll = null
+    // 重试次数上界：子代理可能尚未走到第一轮 LLM 调用（活跃 run 还没落库），
+    // 但也可能整段任务里都取不到（后端版本差异）。无限重试就是一次永不停止的轮询，
+    // 违反 7x24 的有界约定——到点后如实标注「未取到实时进展」并停止。
+    let attempts = 0
+    const MAX_ATTACH_ATTEMPTS = 40
+    const stopAll = () => {
+      if (es) { es.close(); es = null }
+      if (poll) { clearTimeout(poll); poll = null }
+    }
+    const onEvent = (ev) => {
+      if (closed) return
+      if (!isActivityEvent(ev)) return
+      // 无变化返回原引用 → 跳过 setState（长任务每帧都有事件，无谓渲染会拖慢界面）。
+      setActivity((prev) => {
+        const next = reduceActivity(prev, ev)
+        return next === prev ? prev : next
+      })
+    }
+    const attach = () => {
+      if (closed) return
+      attempts += 1
+      getActiveRun(sessionId)
+        .then((ar) => {
+          if (closed) return
+          const rid = ar?.run?.id
+          const st = ar?.run?.status
+          if (!rid || (st !== 'pending' && st !== 'running')) {
+            // 子代理还没走到第一轮（活跃 run 未落库）或已结束（结果走整批 result 路径）。
+            if (attempts >= MAX_ATTACH_ATTEMPTS) { setUnavailable(true); return }
+            poll = setTimeout(attach, 3000)
+            return
+          }
+          es = subscribeRun(rid, onEvent, () => { if (es) { es.close(); es = null } }, { since: 0 })
+          // 心跳：run 结束（或子代理换到下一轮 run）后重取，保证长任务里始终跟着当前 run。
+          poll = setTimeout(attach, 3000)
+        })
+        .catch(() => { if (!closed) setUnavailable(true) })
+    }
+    attach()
+    return () => { closed = true; stopAll() }
+  }, [sessionId, enabled])
+  return { activity, unavailable }
+}
+
+/// 子代理任务卡：如实展示「派发了什么」与「模型漏写了什么」，运行中展示它调用了哪些工具，
+/// 完成后展示输出结果。
 ///
 /// 参数有两个来源，**必须合并**（缺一都会说谎）：
 /// - `task`  = 模型原始入参 `args.tasks[i]`（`agent` 可能是 `undefined`，这正是要展示的事实）；
@@ -109,13 +191,22 @@ function describeTaskCard(msg, args, meta) {
 /// 反例（旧实现）：标题写 `task.agent || 'general-subagent'`——`agent` 缺失时凭空捏造
 /// 一个不存在的类型名，用户完全看不出模型漏传了参数；`description`（Schema 必填）
 /// 也被采集、被校验，却从不渲染，卡片标题退化成英文 slug 形式的 `name`。
+///
+/// 运行中的工具调用来自子会话事件流（见 `useSubagentActivity`），**不是**主会话的
+/// `spawn_subagent` 工具行——子代理在自己的子会话里跑真实任务，它的 `tool_start` /
+/// `tool_result` 只有从那条流里才拿得到。
 function SubagentTaskCard({ task, result, progress, running, index }) {
   const [open, setOpen] = useState(true)
   // 结果只在整批子任务结束后一次性返回；运行期间以 SSE 的 subagent block 为准。
   // 未知状态不能伪装成 pending，否则工具已成功而卡片会显示「等待执行」。
   const progressStatus = progress?.status === 'error' ? 'failed' : progress?.status
   const status = result?.status || progressStatus || (running ? 'running' : '')
-  const statusLabel = status === 'done' ? '已完成' : status === 'failed' ? '执行失败' : status === 'running' ? 'Task is running' : ''
+  const isRunning = status === 'running'
+  // 子代理的子会话（进度块随 Start 事件下发）：据此订阅它的实时工具调用。
+  // 取不到（如重启后恢复路径）时不订阅，卡片回落「无实时进展」的静态形态——
+  // **不**伪造一个 session_id 去请求，那只会反复 404。
+  const childSession = typeof progress?.data?.session_id === 'string' ? progress.data.session_id : ''
+  const { activity, unavailable } = useSubagentActivity(childSession, isRunning)
   // 参数字段：结果条目优先（后端权威），缺失时回落原始入参。
   const description = (typeof result?.description === 'string' && result.description)
     || (typeof task?.description === 'string' ? task.description : '')
@@ -129,11 +220,27 @@ function SubagentTaskCard({ task, result, progress, running, index }) {
   const body = task?.task || ''
   const resultText = typeof result?.result === 'string' ? result.result : ''
   const errorText = typeof result?.error === 'string' ? result.error : ''
+  const items = Array.isArray(activity?.items) ? activity.items : []
+  const runningCount = items.filter((it) => it && it.running).length
+  // 该子任务整段生命周期耗时：终态事件（`subagent_done`）带 `elapsed_ms`，随进度块下发；
+  // 未收到时回落到整批结果无——不显示，而不是编一个 0。
+  const elapsed = Number.isFinite(progress?.data?.elapsed_ms)
+    ? progress.data.elapsed_ms
+    : (Number.isFinite(progress?.elapsed_ms) ? progress.elapsed_ms : null)
+  const statusLabel = isRunning
+    ? (items.length ? `执行中 · 已调用 ${items.length} 个工具${runningCount ? `（${runningCount} 个进行中）` : ''}` : '已派发，等待执行')
+    : ''
   return (
     <div className={`subagent-task-card ${status}`}>
       <div className="subagent-task-head" onClick={() => setOpen((v) => !v)}>
         <span className="subagent-task-person">♙</span>
         <span className="subagent-task-title">{title}</span>
+        {isRunning && items.length > 0 && <span className="subagent-task-count">{items.length}</span>}
+        {!isRunning && elapsed != null && (
+          <span className="subagent-task-elapsed" title="该子任务整段耗时（含重试）">
+            {fmtDuration(elapsed)}
+          </span>
+        )}
         <span className="subagent-task-chevron">{open ? '⌃' : '⌄'}</span>
       </div>
       {open && <div className="subagent-task-body">
@@ -152,25 +259,115 @@ function SubagentTaskCard({ task, result, progress, running, index }) {
           </span>
         </div>}
         {body && <div className="subagent-task-copy">{body}</div>}
-        {status === 'running' && <div className="subagent-task-status running"><span className="spinner" />{statusLabel}</div>}
-        {status === 'pending' && <div className="subagent-task-status">{statusLabel || '等待执行'}</div>}
-        {status === 'done' && <div className="subagent-task-summary">Execution Summary{resultText ? `: ${resultText}` : ''}</div>}
-        {status === 'failed' && <div className="subagent-task-summary failed">Execution failed{errorText ? `: ${errorText}` : ''}</div>}
+        {/* 运行中：实时展示子代理调用的工具（数据来自子会话事件流，见 useSubagentActivity）。 */}
+        {isRunning && (
+          <div className="subagent-task-status running">
+            <span className="spinner" />{statusLabel}
+          </div>
+        )}
+        {isRunning && items.length > 0 && <SubagentActivity activity={activity} />}
+        {isRunning && unavailable && items.length === 0 && (
+          <div className="subagent-task-status notice">未取到实时进展（子会话事件流不可用），完成后将显示输出结果</div>
+        )}
+        {status === 'pending' && <div className="subagent-task-status">{'等待执行'}</div>}
+        {status === 'done' && (
+          <div className="subagent-task-summary">
+            <div className="subagent-task-summary-head">输出结果</div>
+            {resultText
+              ? <pre className="subagent-task-output">{truncateForCard(resultText)}</pre>
+              : <div className="subagent-task-output empty">（子代理未返回正文输出）</div>}
+          </div>
+        )}
+        {status === 'failed' && (
+          <div className="subagent-task-summary failed">
+            <div className="subagent-task-summary-head">执行失败</div>
+            <pre className="subagent-task-output">{errorText || '（未返回错误说明）'}</pre>
+          </div>
+        )}
       </div>}
     </div>
   )
+}
+
+/// 活动清单：每条工具调用一行（工具名 + 参数摘要 + 运行态），结果可展开看原文。
+///
+/// 与主对话的工具卡**同一套判据**（`toolCards` 的 `ToolRow` 口径）：轻量、可折叠、
+/// 结果截断并显式标注——子代理的活动是「概览」，不该比主对话的工具卡更铺张。
+function SubagentActivity({ activity }) {
+  const [openIdx, setOpenIdx] = useState(null)
+  const items = Array.isArray(activity?.items) ? activity.items : []
+  const dropped = Number.isFinite(activity?.dropped) ? activity.dropped : 0
+  if (!items.length) return null
+  return (
+    <div className="subagent-activity">
+      {dropped > 0 && <div className="sa-dropped">已省略更早的 {dropped} 条工具调用</div>}
+      {items.map((it, i) => {
+        const text = activityResultText(it)
+        const failed = activityFailed(it)
+        const open = openIdx === i
+        return (
+          <div key={`${it.call_id || i}`} className={`sa-item${it.running ? ' running' : ''}${failed ? ' failed' : ''}`}>
+            <div className="sa-row" onClick={() => (text ? setOpenIdx(open ? null : i) : undefined)}>
+              <span className={`sa-dot${it.running ? ' running' : failed ? ' failed' : ''}`} />
+              <span className="sa-tool">{activityToolLabel(it)}</span>
+              <span className="sa-args" title={summarizeArgs(it.args)}>{summarizeArgs(it.args)}</span>
+              {it.running
+                ? <span className="sa-state running"><span className="spinner" />运行中</span>
+                : <span className={`sa-state${failed ? ' failed' : ''}`}>{failed ? '✗ 失败' : '✓'}{it.elapsed_ms != null ? ` ${fmtDuration(it.elapsed_ms)}` : ''}</span>}
+              {text && <span className="sa-chev">{open ? '⌃' : '⌄'}</span>}
+            </div>
+            {open && text && <pre className="sa-result">{truncateForCard(text)}</pre>}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+/// 工具参数的一行摘要（够判断「它在对什么动手」即可）。
+/// 无参数时返回空串而不是 `{}`——空对象对用户没有信息量，只会占位。
+function summarizeArgs(args) {
+  if (args == null) return ''
+  if (typeof args === 'string') return args
+  if (typeof args !== 'object') return String(args)
+  for (const key of ['command', 'path', 'pattern', 'name', 'task_id']) {
+    const v = args[key]
+    if (typeof v === 'string' && v.trim()) return v.trim()
+  }
+  try {
+    const s = JSON.stringify(args)
+    return s === '{}' ? '' : s
+  } catch { return '' }
+}
+
+/// 卡片内文本截断（超限显式标注，不让用户以为这就是全部；完整内容仍在数据库与事件日志里）。
+function truncateForCard(text) {
+  const s = String(text || '')
+  return s.length > ACTIVITY_PREVIEW_CHARS
+    ? `${s.slice(0, ACTIVITY_PREVIEW_CHARS)}…（已截断）`
+    : s
 }
 
 export function SubagentTasks({ msg, args, res, progress = [] }) {
   const tasks = Array.isArray(args.tasks) ? args.tasks : []
   const results = Array.isArray(res?.results) ? res.results : []
   const resultsByIndex = new Map(results.map((r, i) => [Number.isInteger(r?.task_index) ? r.task_index : i, r]))
-  const progressByName = new Map(progress
-    .map((p) => [p?.data?.name || p?.name, p])
-    .filter(([name]) => name))
+  // 进度块按 `task_index` 配对（后端随 Start/Done 事件下发）：`name` 可能重复
+  // （模型常给两个子任务起同名），按名字配对会把两张卡串成一张——同一个进度块
+  // 被两条 `tasks` 命中，其中一条永远拿不到实时进展、另一条显示别人的工具调用。
+  // 旧数据没有 `task_index`（历史事件）时回落到按 name 配对，不丢卡片。
+  const progressByIndex = new Map()
+  const progressByName = new Map()
+  progress.forEach((p) => {
+    const idx = Number.isInteger(p?.data?.task_index) ? p.data.task_index
+      : (Number.isInteger(p?.task_index) ? p.task_index : null)
+    if (idx != null && !progressByIndex.has(idx)) { progressByIndex.set(idx, p); return }
+    const name = p?.data?.name || p?.name
+    if (name && !progressByName.has(name)) progressByName.set(name, p)
+  })
   return <div className="subagent-task-list">
     {tasks.map((task, i) => {
-      const progressItem = progressByName.get(task?.name)
+      const progressItem = progressByIndex.get(i) || progressByName.get(task?.name)
       return <SubagentTaskCard
         key={i}
         task={task}
@@ -318,6 +515,38 @@ function FinishCard({ summary, duration }) {
         {clipped && (
           <div className="fcon-note fcon-warn">
             摘要超过后端长度上限，尾部内容已被截断（末尾 HTML 标签不闭合）。完整结论请让模型分段输出，或写入文件后用 read_file 查看。
+          </div>
+        )}
+        <Markdown text={body} styleGuard />
+      </div>
+    </div>
+  )
+}
+
+/// 目标结论卡（`finish_goal`）：长期目标的**唯一**交付结论。
+///
+/// 与 FinishCard 的差别只在头部语义与配色：FinishCard 讲「本次任务结论」，
+/// 这里讲「长期目标达成」。正文同为 HTML（后端 `goal::report_format_contract` 的契约），
+/// 因此复用同一套 `unwrapCodeFence` + `isTruncatedHtml` + `Markdown styleGuard` 渲染与
+/// 截断提示——两份报告格式契约相同，渲染逻辑必须同源，否则「一处支持、另一处丢样式」。
+function GoalConclusionCard({ report, duration }) {
+  const [open, setOpen] = useState(true)
+  const body = unwrapCodeFence(report || '')
+  if (!body.trim()) return null
+  const clipped = isTruncatedHtml(body)
+  return (
+    <div className={`conclusion-card goal-conclusion${open ? '' : ' collapsed'}`}>
+      <div className="conclusion-head" onClick={() => setOpen((v) => !v)}>
+        <span className="ico">★</span>
+        <span className="label">目标达成</span>
+        {clipped && <span className="trunc-badge" title="报告超过后端上限，尾部已被截断">已截断</span>}
+        {duration != null && <span className="meta">{fmtDuration(duration)}</span>}
+        <span className="chev"><IcoChevron /></span>
+      </div>
+      <div className="conclusion-body">
+        {clipped && (
+          <div className="fcon-note fcon-warn">
+            报告超过后端长度上限，尾部内容已被截断（末尾 HTML 标签不闭合）。完整报告请让模型分段输出，或写入文件后用 read_file 查看。
           </div>
         )}
         <Markdown text={body} styleGuard />
@@ -604,6 +833,16 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
     return (
       <div className="tool finish-tool">
         <FinishCard summary={summary} duration={duration} />
+      </div>
+    )
+  }
+  // 目标结论卡：成功的 finish_goal 渲染成「目标达成」结论卡（report 与 finish_task 的
+  // summary 同为 HTML，复用 FinishCard 的渲染与截断提示）。
+  if (msg.tool_name === GOAL_TOOL && isSuccessfulFinish(msg.tool_result)) {
+    const report = typeof args.report === 'string' ? args.report : ''
+    return (
+      <div className="tool finish-tool">
+        <GoalConclusionCard report={report} duration={duration} />
       </div>
     )
   }

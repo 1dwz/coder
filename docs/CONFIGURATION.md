@@ -654,9 +654,13 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 每条任务运行在一个**模式**里。模式 = 工具 roster + 只读性 + **是否加载外部扩展** + **专属系统指令** + 是否会话锁定。
 用途：全能力日常干活；**极简**只用文件读写、列目录与执行命令（且不加载 MCP / 插件 / 技能）。
-自定义模式可用 `subagent_mode` 把子代理改派到别的模式（父模式 roster 里没有写类/执行类工具时，
-靠它让子代理拿到全能力，否则派发等于白派）。
 实现见 `crates/app/src/modes.rs`（模式定义）与 `crates/app/src/run_mode.rs`（解析与判定）。
+
+> **模式只约束主任务，不约束子代理**：子代理的能力边界由**它自己的类型**决定
+> （`.coder/agents/<类型名>.md` 的 `tools`，见 §4）。曾有 `subagent_mode` 字段让父模式改派
+> 子代理跑哪个模式，**已于 2026-10-09 整份删除**——同一个效果有两个来源时，只有一个真的生效。
+> 现在语义是：**父只读时子代理仍能按自己类型里的白名单动手；父全能力也不会让一个只读类型的
+> 子代理拿到写类工具**。
 
 请求体中 `mode` 字段的取值：省略/空/`"default"` = 全能力；模式名（如 `"minimal"`）=
 该模式；其他（含内部回退 `"plan"`）→ 400。可用模式清单由 **`GET /api/modes?cwd=`**
@@ -664,15 +668,11 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 内置模式（`modes::builtin`）：
 
-| 模式 | read_only | roster（`tools=null` 为全量） | 外部扩展 | 会话锁定 | 子代理模式 | 专属指令要点 |
-|---|---|---|---|---|---|---|
-| `default` | false | `null`（全量） | 加载 | 否 | 继承（= 本模式） | 无（不向模型描述不存在的限制） |
-| `minimal` 极简 | false | `read_file` / `write_file` / `edit_file` / `list_dir` / `run_command` / `update_plan` / `finish_task` | **不加载** | **是** | 继承（派发本身不在 roster 里） | 只用文件读写、列目录与执行命令、轮次尽量少 |
-| `plan` 只读 | true | `null`（全量但拒写类） | 加载 | 否 | 继承（只读一律继承） | **内部模式**：宿主在工作区目录丢失时强制套用，不对外提供 |
-
-**子代理模式（`subagent_mode`）**：父模式 roster 里若没有写类/执行类工具，子代理若也继承那套
-roster 就什么也落地不了；此时父模式须显式声明 `subagent_mode: default` 把子代理改派到全能力。
-改派**不放宽只读性**：只读模式一律按继承处理。
+| 模式 | read_only | roster（`tools=null` 为全量） | 外部扩展 | 会话锁定 | 专属指令要点 |
+|---|---|---|---|---|---|
+| `default` | false | `null`（全量） | 加载 | 否 | 无（不向模型描述不存在的限制） |
+| `minimal` 极简 | false | `read_file` / `write_file` / `edit_file` / `list_dir` / `run_command` / `update_plan` / `finish_task` | **不加载** | **是** | 只用文件读写、列目录与执行命令、轮次尽量少 |
+| `plan` 只读 | true | `null`（全量但拒写类） | 加载 | 否 | **内部模式**：宿主在工作区目录丢失时强制套用，不对外提供 |
 
 **极简的 `read_only` 是 `false`**：它的能力边界完全由 roster 白名单给出，而名单里**含写类与
 执行命令**（`write_file` / `edit_file` / `run_command`）——极简能改工作区里的文件、跑本地命令，
@@ -701,7 +701,6 @@ read_only: false                      # true = 连 roster 内的写类也拒
 tools: [read_file, edit_file, run_command]   # 白名单；不写 = 全量；写 [] = 全拒
 external: true                        # false = 不加载 MCP / 插件 / 技能（不写 = true）
 lock: true                            # true = 会话级锁定
-subagent_mode: default                # 派出的子代理跑哪个模式；不写 = 继承本模式
 ---
 本项目一律先用 cargo fmt 再提交；改完必须跑 cargo clippy。   # 正文 = 专属系统指令
 ```
@@ -718,9 +717,9 @@ subagent_mode: default                # 派出的子代理跑哪个模式；不�
   界面与 API 写入。
 - **除手写 `*.md`，也可在设置页「模式」分区新建 / 编辑 / 删除自定义模式**（见下面「### 前端」）：
   在那里改的模式写的就是同一个文件，两条路等价（内置模式除外，见上一条）。
-- `subagent_mode`：派出的子代理跑哪个模式（模式名，或 `inherit` = 继承，缺省即继承）。
-  **只读模式一律忽略本字段**（只读性不得经一次派发绕过）；目标名字在本工作区不存在时也
-  按继承处理（写错名字不会静默提权）。工作区覆盖内置模式时，不写该字段就是继承（以文件为准）。
+- **`subagent_mode` 已删除**（2026-10-09）：写它的旧文件仍能解析，**那个键被安静忽略**。
+  子代理的能力边界改由**子代理类型自己的 `tools`** 决定（§4），与模式无关。
+  想「本模式派出去的子代理要能动手」，做法是给子代理类型配上写类工具，而不是改模式。
 - 每个模式另带 `presentation`（`ToolPresentationMode`）：目前恒为 `"native"`。
   `"ptc"` 已声明但未实现，提交即 **400**（报错明说“未实现”），**不会静默降级**。
 
@@ -763,10 +762,12 @@ subagent_mode: default                # 派出的子代理跑哪个模式；不�
    模型视野里没有它，才不会去试，也不会为它白烧一轮。
 2. **执行期兜第二道**：模型幻觉出同名调用时明确拒绝并回一段可读原因（`同轮工具执行模型`
    的两道门禁都过），绝不静默执行。
-3. **子代理继承（可按模式改派，只读除外）**：`spawn_subagent` 派发的子任务默认沿用父任务的 `mode`
-   （否则“父任务不能写、但可以让子任务替它写”，一次派发即绕过门禁）；父模式声明了 `subagent_mode` 时
-   改用那个模式（父模式 roster 里没有写类/执行类工具时，靠它让子代理拿到全能力）。
-   两条硬约束：**只读模式一律继承**、**目标解析不到一律继承**。
+3. **子代理由自己的类型决定能力**（不经父模式）：`spawn_subagent` 派发的子任务，
+   其工具边界来自 `agent` 字段所指类型的 `tools`（空 = 不限制），**与父任务的模式无关**。
+   一次派发**不构成**绕过门禁：父任务的模式本来就不约束子代理（子代理不是「父任务的延伸」，
+   而是一个独立的执行单元）；要限制子代理，就限制它的**类型**。
+   这条保证的实现是单一判据 `subagent::child_tools` → runner 第 4 参 → `run_exec` 的
+   `tool_limit` → 与模式层**求交**（同一个 `Pipeline::check`，下发与执行共用）。
 4. **排队不降级**：`run_queue.mode` 与 `runs.mode` 同义列，出队时用 `create_with_mode` 原样
    落成 run。少了这一列，"排队的只读任务"在真正开始跑时会悄悄变成全能力。
 5. **工作区目录不存在 ⇒ 无条件只读**：判据是 `workspaces::dir_exists`，用在**创建时**
@@ -797,9 +798,9 @@ subagent_mode: default                # 派出的子代理跑哪个模式；不�
 
 | 端点 | 字段 | 说明 |
 | --- | --- | --- |
-| `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir, global_dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`lock`/`builtin`/`has_prompt`/`subagent_mode`（`null` = 子代理继承本模式），另有 `source`（`"builtin"` \| `"global"` \| `"workspace"`）与 `file`（生效层定义文件绝对路径，无则 `null`）。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
+| `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir, global_dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`lock`/`builtin`/`has_prompt`，另有 `source`（`"builtin"` \| `"global"` \| `"workspace"`）与 `file`（生效层定义文件绝对路径，无则 `null`）。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
 | `GET /api/modes/:name` | `?cwd=`（可选） | 单个模式的完整定义：在上表字段外另有 `internal: bool` + `prompt: String`（正文 = 专属系统指令）+ `dir` + `global_dir` + `origin`。未知模式名 → **404** |
-| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, lock?, tools?, prompt?, subagent_mode?}` | 写入 `<scope 目录>/<name>.md`（frontmatter + 正文=专属指令）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。目录不存在则创建；先写 `<name>.md.tmp` 再 rename（原子）。`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
+| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<name>.md`（frontmatter + 正文=专属指令）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。目录不存在则创建；先写 `<name>.md.tmp` 再 rename（原子）。`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
 | `DELETE /api/modes/:name` | `?cwd=`（可选）+ `?scope=`（可选，缺省 `project`） | 删除该层级的模式定义文件，回落到下一层（全局→内置，或项目级→全局/内置）。**该层无文件 → 404**；成功返回 `{ok, name, file, modes}` |
 | `POST /api/chat` | `mode`（可选） | 模式名；省略/`"default"` = 全能力；其它 → 400。首个任务时锁定会话 |
 | `POST /api/sessions/:id/queue` | `mode`（可选） | 同上。入队即固化，出队时原样落成 run |
@@ -887,7 +888,7 @@ curl -X POST http://127.0.0.1:7610/api/chat \
   列表里每条标出它此刻的来源（`项目` / `全局` / `内置`）；与当前作用域不同层的模式标「其他层」，
   选中后保存/删除入口禁用并提示先切换作用域（**不会把定义静默搬到另一层**）。
 - 列出内置与自定义模式。选一个即能看它的完整定义：专属系统指令正文、
-  描述、`read_only` / `external` / `lock` / `subagent_mode`、白名单（三态）。
+  描述、`read_only` / `external` / `lock`、白名单（三态）。
 - **新建 / 保存 / 删除**：保存调 `PUT /api/modes/:name` 写入 `<作用域目录>/<name>.md`
   （`scope=global` 时写数据目录 `modes/`）；删除调 `DELETE /api/modes/:name?scope=…`
   （删的是该层文件，所以删完这个模式会回落到下一层）；目标工作区恒为当前会话的 cwd。

@@ -14,6 +14,9 @@ import { readFileSync } from 'node:fs'
 import { isUndoForSession } from './runChanges.js'
 
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+// 撤销条的**渲染**已搬到线程区组件（自 App.jsx 抽出）；状态与入口仍在 App。
+// 守卫跟到文案/JSX 真正所在的那个文件：搬家当轮它会红一下，正好提醒改成新位置。
+const THREAD = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -49,10 +52,10 @@ function blockFrom(src, marker) {
 }
 
 t('撤销条的渲染条件必须验会话归属（不能只靠切换时清空）', () => {
-  const m = /isUndoForSession\(undoInfo,\s*current\?\.id\)\s*&&\s*!busy\s*&&/.exec(APP)
-  assert.ok(m, '撤销条必须写成 isUndoForSession(undoInfo, current?.id) && !busy && (…)')
-  const bar = APP.indexOf('className="undo-bar"')
-  assert.ok(bar >= 0, 'App.jsx 里找不到 .undo-bar 渲染')
+  const m = /isUndoForSession\(undoInfo,\s*current\?\.id\)\s*&&\s*!busy\s*&&/.exec(THREAD)
+  assert.ok(m, '撤销条必须写成 isUndoForSession(undoInfo, current?.id) && !busy && (…)（在 threadPane.jsx）')
+  const bar = THREAD.indexOf('className="undo-bar"')
+  assert.ok(bar >= 0, 'threadPane.jsx 里找不到 .undo-bar 渲染')
   assert.ok(bar > m.index && bar - m.index < 400, '判据必须与 .undo-bar 渲染在同一处分支里相邻')
 })
 

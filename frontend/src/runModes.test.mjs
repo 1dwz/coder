@@ -16,7 +16,7 @@ const t = (name, fn) => cases.push([name, fn])
 const MODES = [
   { name: 'default', description: '全能力', read_only: false, external: true },
   { name: 'minimal', description: '极简', read_only: false, external: false },
-  { name: 'dispatch', description: '靠派发干活', read_only: false, external: true, subagent_mode: 'default' },
+  { name: 'locked', description: '收窄模式', read_only: false, external: true },
 ]
 
 t('会话未开始 → 可选，未锁定', () => {
@@ -79,7 +79,7 @@ t('modePayload：空与 default 都不带 mode 字段（后端按默认解释）
   assert.equal(modePayload('default'), undefined)
   assert.equal(modePayload('  '), undefined)
   assert.equal(modePayload(undefined), undefined)
-  assert.equal(modePayload('dispatch'), 'dispatch')
+  assert.equal(modePayload('locked'), 'locked')
   assert.equal(modePayload('minimal'), 'minimal')
 })
 
@@ -94,25 +94,24 @@ t('modeLabel：已知模式给中文短标签，未知原样返回（不吞信�
   assert.equal(modeLabel('orchestrator'), 'orchestrator')
 })
 
-t('modeSuffix：只读、不加载外部、子代理模式各自可见，默认模式不加后缀', () => {
+t('modeSuffix：只读与不加载外部可见，默认模式不加后缀，且不再提子代理', () => {
   assert.equal(modeSuffix({ read_only: false, external: true }), '')
   assert.equal(modeSuffix({ read_only: true, external: true }), '（只读）')
   assert.equal(modeSuffix({ read_only: false, external: false }), '（不加载外部）')
   assert.equal(modeSuffix({ read_only: true, external: false }), '（只读、不加载外部）')
   assert.equal(modeSuffix(undefined), '')
-  // 子代理模式：父模式自己不写文件、不跑命令时靠它把子代理改派到全能力——
-  // 界面不提这件事会让人以为「选了它什么都改不了」，而事实恰好相反。
+  // **不再有子代理后缀**：子代理的能力边界由它自己的类型决定，与父模式无关
+  // （`subagent_mode` 已删除）。界面上若还标「子代理全能力」，用户会以为这个模式影响子代理。
   assert.equal(
     modeSuffix({ read_only: false, external: true, subagent_mode: 'default' }),
-    '（子代理全能力）',
+    '',
+    '模式后缀不得再提子代理（那条链路已删除）',
   )
   assert.equal(
     modeSuffix({ read_only: false, external: false, subagent_mode: 'minimal' }),
-    '（不加载外部、子代理：极简）',
+    '（不加载外部）',
+    '未知字段不得影响后缀',
   )
-  // 继承（null / 缺字段 / 空串）不加后缀：那是默认行为，不必占位置
-  assert.equal(modeSuffix({ read_only: false, external: true, subagent_mode: null }), '')
-  assert.equal(modeSuffix({ read_only: false, external: true, subagent_mode: '  ' }), '')
 })
 
 let failed = 0

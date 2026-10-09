@@ -1,6 +1,6 @@
 // scrollStick 的不变式与边界单测。运行：node src/scrollStick.test.mjs
 import {
-  STICK_THRESHOLD_PX, distanceFromBottom, isAtBottom, shouldFollow, shouldJumpOnReplace,
+  STICK_THRESHOLD_PX, distanceFromBottom, isAtBottom, shouldFollow, shouldJumpOnReplace, nextAtBottom,
 } from './scrollStick.js'
 
 let passed = 0
@@ -86,6 +86,39 @@ ok('整体替换恒为强制贴底（换列表后旧滚动位置无意义）', s
   ok('增长前测量：判定贴底（正确次序）', isAtBottom(beforeGrowth))
   ok('增长后测量：被误判为「不贴底」（错误次序的反例，必须避免）', !isAtBottom(afterGrowth))
   ok('因此 shouldFollow 必须基于「增长前」的测量结果', shouldFollow(isAtBottom(beforeGrowth)) === true)
+}
+
+// ---- nextAtBottom：程序性滚动不得把「贴底」误判成「用户在看历史」----
+//
+// 这是「在底部却不再自动滚动」的根因回归用例：`scrollToBottom` 触发的 scroll 事件
+// 会在内容又长了之后被测量；若据此覆盖状态，就会把贴底打成 false，之后所有增长都不再跟随。
+// 反向对照：把 `nextAtBottom` 改回「无条件 isAtBottom 覆盖」，下面第 2、3 条即红。
+ok('nextAtBottom：贴底 → true', nextAtBottom({ scrollTop: 500, scrollHeight: 1000, clientHeight: 500 }, 480) === true)
+ok('nextAtBottom：程序性贴底后内容增长（scrollTop 不掉）→ 不改判（null，保持贴底）',
+  nextAtBottom({ scrollTop: 500, scrollHeight: 1600, clientHeight: 500 }, 500) === null)
+ok('nextAtBottom：用户往回翻（scrollTop 变小）→ false',
+  nextAtBottom({ scrollTop: 300, scrollHeight: 1000, clientHeight: 500 }, 500) === false)
+ok('nextAtBottom：prevTop 缺失（首次测量）→ 不贴底时也不改判（不猜）',
+  nextAtBottom({ scrollTop: 300, scrollHeight: 1000, clientHeight: 500 }, undefined) === null)
+ok('nextAtBottom：1px 级抖动不算「往回翻」（亚像素）',
+  nextAtBottom({ scrollTop: 500, scrollHeight: 1000, clientHeight: 500 }, 500.5) === true)
+
+// 组合：模拟连续流式追加 12 帧（每帧内容长高），全程贴底 → 状态必须一直是贴底。
+{
+  let atBottom = true
+  let prevTop = 500
+  const states = []
+  for (let i = 0; i < 12; i++) {
+    // 程序性贴底：滚到新的底部（scrollTop 变大）
+    const scrollHeight = 1000 + 120 * (i + 1)
+    const scrollTop = scrollHeight - 500
+    const next = nextAtBottom({ scrollTop, scrollHeight, clientHeight: 500 }, prevTop)
+    if (next !== null) atBottom = next
+    prevTop = scrollTop
+    states.push(atBottom)
+  }
+  ok('连续 12 帧流式追加：全程保持贴底（不被自己的滚动事件打成 false）',
+    states.every(Boolean))
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)

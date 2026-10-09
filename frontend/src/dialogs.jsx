@@ -1,0 +1,129 @@
+// 两个模态对话框：新建任务（选工作区）+ 网页内置文件夹选择器。
+//
+// 为什么从 App.jsx 抽出（自 App 抽出，DOM 与文案逐字保持）：两者都是**纯展示层**——
+// 数据与动作全部由 `useDirPicker`（选择器状态机）与宿主回调提供，组件本身不持有状态。
+// 它们渲染在最外层（`<main>` 之外），与消息区/输入区互不影响，正是最适合抽出的边界。
+
+import React from 'react'
+import { samePath } from './wsName.js'
+
+/// 本地时区日期（toISOString 是 UTC，UTC+8 早上 8 点前会显示前一天）
+const fmtLocalDate = (d) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+/// 本地时区时间（目录名用；Windows 目录名不允许冒号 → 用短横线分隔）
+const fmtLocalTime = (d) =>
+  [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join('-')
+
+/// 新建任务：选工作区（打开已有目录 / 新建工作区）。
+export function NewSessionModal({ open, onClose, onOpenDirPicker, onNewWorkspace }) {
+  if (!open) return null
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <h3>新建任务</h3>
+        {/* 这里必须说清工作区**不管什么**：界面原先写「即执行隔离边界」，
+            而 `tools/fs` 明确「不做路径沙箱限制」、`run_command` 以服务器进程身份执行任意命令
+            （文档 §1.5）。这句话会让人放心把服务开到局域网，所以按实际语义写。 */}
+        <p className="hint" style={{ marginTop: 0 }}>
+          选择任务的工作区：它是相对路径的基准与命令的起始目录，
+          <strong>不是沙箱</strong> —— 绝对路径和 run_command 仍能读写该进程有权访问的任何位置。
+        </p>
+        <div className="new-actions">
+          <button className="btn primary full" onClick={onOpenDirPicker}>📂 打开已有工作区…</button>
+          <button className="btn full" onClick={onNewWorkspace}>
+            ✨ 新建工作区
+            <div className="sub">~/.coder/workspace/{fmtLocalDate(new Date())}/{fmtLocalTime(new Date())}</div>
+          </button>
+        </div>
+        <div className="modal-actions">
+          <button className="btn" onClick={onClose}>取消</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+/// 文件夹选择器：盘符快捷条 + 书签 + 目录树逐层浏览，选中目录后交给宿主建会话。
+/// `picker` 是 `useDirPicker` 的返回值（状态 + 动作），本组件只负责画出来。
+export function DirPickerModal({ picker }) {
+  const st = picker.state
+  if (!st) return null
+  return (
+    <div className="modal-mask" onClick={picker.close}>
+      <div className="modal dir-picker" onClick={(e) => e.stopPropagation()}>
+        <h3>选择工作区目录</h3>
+
+        {/* 常用位置：盘符 + 默认基础路径（文档目录） */}
+        <div className="dp-quick">
+          <button className="dp-chip" onClick={() => picker.navigate(st.base)}
+            title={st.base || ''}>📄 文档</button>
+          {(st.drives || []).map((d) => (
+            <button key={d.path} className="dp-chip" onClick={() => picker.navigate(d.path)} title={d.path}>
+              💾 {d.label}
+            </button>
+          ))}
+        </div>
+
+        {/* 书签：点击跳转，⭐ 收藏当前目录，× 删除 */}
+        <div className="dp-bm-head">
+          <span>书签</span>
+          <span className="spacer" />
+          {st.bookmarks.some((b) => samePath(b.path, st.path))
+            ? <button className="btn small" title="取消收藏当前目录" onClick={picker.toggleBookmark}>
+                ★ 已收藏
+              </button>
+            : <button className="btn small" title="收藏当前目录" onClick={picker.toggleBookmark}>
+                ☆ 收藏当前目录
+              </button>}
+        </div>
+        <div className="dp-bookmarks">
+          {st.bookmarks.length === 0 && <span className="dp-bm-empty">（点击「☆ 收藏当前目录」把常用工作区钉在这里）</span>}
+          {st.bookmarks.map((b) => (
+            <span key={b.path} className="dp-bm">
+              <button className="dp-bm-name" title={b.path} onClick={() => picker.navigate(b.path)}>⭐ {b.name}</button>
+              <button className="dp-bm-del" title="删除书签" onClick={() => picker.removeBookmarkAt(b.path)}>×</button>
+            </span>
+          ))}
+        </div>
+
+        <div className="dp-pathbar">
+          <button className="btn small" disabled={st.is_root} onClick={() => st.parent && picker.navigate(st.parent)}
+            title="上级目录">↑ 上级</button>
+          <input
+            value={st.path}
+            placeholder="输入路径后回车（如 D:\workspace）"
+            onChange={(e) => picker.setPath(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') picker.navigate(st.path) }}
+          />
+          <button className="btn small" disabled={st.loading} onClick={() => picker.navigate(st.path)}>跳转</button>
+        </div>
+        {st.error && <p className="dp-error">{st.error}</p>}
+        <div className="dp-list">
+          {st.loading && <div className="dp-empty">加载中…</div>}
+          {!st.loading && st.dirs.length === 0 && st.files.length === 0 && (
+            <div className="dp-empty">（空目录，可直接选择）</div>
+          )}
+          {!st.loading && st.dirs.map((d) => (
+            <div key={d} className="dp-row dir" title="进入此目录" onClick={() => picker.navigate(picker.joinPath(st.path, d))}>
+              <span className="dp-ico">📁</span><span className="dp-name">{d}</span>
+            </div>
+          ))}
+          {!st.loading && st.files.slice(0, 8).map((f) => (
+            <div key={f} className="dp-row file" title="文件（不可选为工作区）">
+              <span className="dp-ico">📄</span><span className="dp-name">{f}</span>
+            </div>
+          ))}
+          {!st.loading && st.files.length > 8 && (
+            <div className="dp-empty">… 及另外 {st.files.length - 8} 个文件</div>
+          )}
+        </div>
+        <div className="modal-actions">
+          <button className="btn" onClick={picker.close}>取消</button>
+          <button className="btn primary" disabled={st.loading || !st.path} onClick={picker.pick}>
+            选择此目录
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}

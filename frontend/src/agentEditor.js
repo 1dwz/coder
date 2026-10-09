@@ -30,8 +30,9 @@ export function validateAgentName(name) {
 
 /// 服务端定义 → 可编辑草稿。
 ///
-/// `tools` 为空 = 「不限制」（与 `modePayload` 的 null 不同：子代理侧没有三态语法，
-/// 空数组与不写等价，因此草稿只用 `tools: []` 表示「不限制」）。
+/// `tools` **两态**（与模式的三态不同）：空 = 不限制；非空 = 白名单。
+/// 它是**真门禁**（子代理的 `run_exec` 按它裁剪），因此草稿必须原样保留它——
+/// 漏掉就等于每次保存都把白名单清空，静默把子代理放开成「什么都能调」。
 export function agentDraft(agent) {
   const tools = Array.isArray(agent?.tools) ? agent.tools : []
   return {
@@ -46,8 +47,7 @@ export function agentDraft(agent) {
 /// 草稿 → PUT payload。
 ///
 /// `tools` 空数组原样送出（后端把空数组渲染成「不写 tools 行」= 不限制）；
-/// 不送 `null`：子代理侧没有「全拒」语义，`null` 与 `[]` 在这里是同一件事，
-/// 多一种取值只会让后端多一条要处理的等价分支。
+/// 不送 `null`：子代理侧没有「全拒」语义，`null` 与 `[]` 在这里是同一件事。
 export function agentPayload(draft) {
   return {
     description: String(draft?.description || ''),
@@ -55,6 +55,12 @@ export function agentPayload(draft) {
     tools: normalizeNames(draft?.tools),
     instructions: String(draft?.instructions || ''),
   }
+}
+
+/// 工具白名单的**两态**（与 `modeEditor.js` 的三态区分开：这里没有「全拒」）。
+/// `'all'` = 不限制；`'list'` = 按勾选收窄。
+export function agentToolsMode(draft) {
+  return Array.isArray(draft?.tools) && draft.tools.length > 0 ? 'list' : 'all'
 }
 
 /// 名字数组归一：去空白、丢空项、去重、排序（与后端落盘顺序一致，便于比较）。
@@ -144,10 +150,14 @@ export function instructionsEmpty(text) {
 }
 
 /// 工具建议摘要：一句话说明该类型的工具范围。
+///
+/// 措辞必须是「白名单」而不是「建议」：它现在是**真门禁**（子代理实际能用哪些工具由它裁剪）。
+/// 说成「建议」会让用户以为「不写 = 全开放」是安全的默认，而事实是
+/// 「不写 = 不限制」——两者的区别正是这个字段值不值得配的原因。
 export function agentToolsSummary(agent) {
   const tools = Array.isArray(agent?.tools) ? agent.tools : []
-  if (tools.length === 0) return '不限制（建议中未限定工具）'
-  return `建议使用：${tools.join(' / ')}`
+  if (tools.length === 0) return '不限制（该类型的子代理可用全部工具）'
+  return `白名单（${tools.length} 项）：${tools.join(' / ')}`
 }
 
 /// 某条类型在界面上的来源徽标文案（与模式清单同三态）。
