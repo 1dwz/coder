@@ -293,6 +293,7 @@ curl "http://127.0.0.1:7610/api/agents/explore/effective?cwd=D:/proj"
 | `routes/mod.rs` | `/api/agents` 路由注册（处理体在 `agents_admin.rs`） |
 | `crates/app/src/paths.rs` | `agents_dir()`（全局目录） |
 | `frontend/src/settingsAgents.jsx` | 设置页「子代理」分区（可写编辑器 + 生效预览 + 被忽略文件的删除入口） |
+| `frontend/src/settingsToolPicker.jsx` | **共享的工具白名单选择器**（「模式」与「子代理」两个分区同一个组件；差异只走 `intro` / `outro` 插槽） |
 | `frontend/src/settingsEffective.jsx` | **共享的生效预览面板**（「模式」与「子代理」两个分区同一个组件） |
 | `frontend/src/toolPreview.js` | 预览的共享纯逻辑（命中判定 / 未命中项 / 结论文案），单测 `toolPreview.test.mjs` |
 | `frontend/src/agentEditor.js` | 该分区的纯逻辑（校验 / 草稿 / 脏判定 / 作用域），单测 `agentEditor.test.mjs` |
