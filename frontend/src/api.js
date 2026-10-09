@@ -515,7 +515,6 @@ export const updateQueuedChat = (sessionId, queueId, content) =>
  * @returns {EventSource} 调用方负责 close 的订阅句柄
  */
 export function subscribeRun(runId, onEvent, onEnd, options = {}) {
-  const since = Number.isFinite(options.since) ? options.since : 0
   // 首次连接的重放起点：调用方已知「我的 last-event-id 已被浏览器丢掉」时（重订阅、
   // 从后台回来重建流），从最初开始重放整个事件日志，保证界面能完整重建；
   // 否则服务端会补发一条终态摘要，前端会据此误判「任务已结束」。
@@ -527,7 +526,14 @@ export function subscribeRun(runId, onEvent, onEnd, options = {}) {
     ended = true
     options.onClose?.(reason)
   }
-  // 事件必须按到达顺序串行处理（打字机队列排空等语义依赖顺序），用 promise 链模拟背压
+  const finishOnce = () => {
+    if (!onEnd) return
+    const finish = onEnd
+    onEnd = null
+    finish()
+  }
+  // 事件必须按到达顺序串行处理（打字机队列排空等语义依赖顺序），用 promise 链模拟背压。
+  // 终态事件排到链尾收尾；source-closed 则立即收尾，保留原有时序。
   let chain = Promise.resolve()
   es.onmessage = (ev) => {
     let event
@@ -546,15 +552,7 @@ export function subscribeRun(runId, onEvent, onEnd, options = {}) {
     if (terminal) {
       closeOnce('terminal')
       es.close()
-      if (onEnd) {
-        chain = chain.then(() => {
-          if (onEnd) {
-            const finish = onEnd
-            onEnd = null
-            finish()
-          }
-        })
-      }
+      chain = chain.then(finishOnce)
     }
   }
   es.onerror = () => {
@@ -563,11 +561,7 @@ export function subscribeRun(runId, onEvent, onEnd, options = {}) {
     // 因此 CLOSED 仅作为没有任何可重放终态事件时的最后兜底。
     if (es.readyState === EventSource.CLOSED && !ended) {
       closeOnce('source-closed')
-      if (onEnd) {
-        const finish = onEnd
-        onEnd = null
-        finish()
-      }
+      finishOnce()
     }
   }
   return es
