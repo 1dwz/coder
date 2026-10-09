@@ -143,4 +143,125 @@ t('窄屏下待执行条与发送区的按钮必须够大、且整组不越出�
   )
 })
 
+// ---------------------------------------------------------------------------
+// 底部按钮行在「桌面窄屏」下的不变量（用户实测踩过的一根竖条）
+//
+// 事故形状：901–1250px 视口上 `.composer-bar` 是 display:flex **且不换行**，
+// 行内 `attach / 提示 / 压缩 / 长期目标 / 模式 / 模型 / 按钮组` 挤在一行放不下，
+// 浏览器就把唯一没有 flex 约束的可收缩项 —— `.bar-hint`（@ 引用文件 · / 调用技能）
+// —— 压成了 12px 宽，文字逐字竖排。实测：901px 屏整个 .composer-bar 溢出 118px，
+// 被 .main 的 overflow:hidden 裁掉（右端按钮落在屏外）。
+//
+// 两条互相依赖的声明：
+//   1. `.bar-hint` 必须 `flex: none` + `white-space: nowrap`（不可收缩、不换行）；
+//   2. `.composer-bar` 必须允许 `flex-wrap: wrap`（放不下就整组落到下一行，而不是压碎片）。
+// 缺任一条都会退化：缺 1 → 提示仍是竖条；缺 2 → 溢出被裁。
+// ---------------------------------------------------------------------------
+
+t('提示条 .bar-hint 必须不可收缩且不换行（否则被压成竖排）', () => {
+  const b = block('.bar-hint')
+  assert.ok(
+    /flex:\s*none/.test(b),
+    '.bar-hint 是 flex 行里唯一可收缩的文本项，没有 flex:none 时会被压成 12px 宽、文字逐字竖排。',
+  )
+  assert.ok(
+    /white-space:\s*nowrap/.test(b),
+    '.bar-hint 必须 nowrap：它是要读的一句提示，不允许折行成竖条。',
+  )
+})
+
+t('底部按钮行 .composer-bar 必须允许换行（否则整条溢出被 .main 裁掉）', () => {
+  const b = block('.composer-bar')
+  assert.ok(/display:\s*flex/.test(b), '前提变了：.composer-bar 不再是 flex 行，此守卫要重新评估')
+  assert.ok(
+    /flex-wrap:\s*wrap/.test(b),
+    '.composer-bar 在**所有宽度**都要 flex-wrap:wrap：桌面窄屏（901–1250px）一行放不下时，' +
+      '需要换行而不是把提示压成竖条、让整条溢出被 .main 的 overflow:hidden 裁掉。',
+  )
+})
+
+t('目标条 .gb-row 必须允许换行（固定项之和在窄屏上超过整行）', () => {
+  // 实测：行内有 6 个不可收缩项（状态徽标 51 / 轮数 57 / 本轮活性 79 / 全文 60 /
+  // 停止 68 / ★ 11），加上 5 个 9px 间隙已超过 360px 的整行宽度 —— 只靠收缩
+  // `.gb-title` 也放不下，不换行就只能溢出，被 `.main` 的 `overflow:hidden` 裁掉
+  // （右端的「停止目标」落在屏外点不到，与 `.composer-bar` 同一处事故）。
+  // 反向对照：注掉 `.gb-row` 的 `flex-wrap: wrap`，本条即红。
+  const b = block('.gb-row')
+  assert.ok(/display:\s*flex/.test(b), '前提变了：.gb-row 不再是 flex 行，此守卫要重新评估')
+  assert.ok(
+    /flex-wrap:\s*wrap/.test(b),
+    '.gb-row 在**所有宽度**都要 flex-wrap:wrap：窄屏上固定项之和超过整行，不换行会被裁掉。',
+  )
+})
+
+t('目标条与开启面板的宽度口径必须与输入区一致（否则目标 UI 比输入框宽出一大截）', () => {
+  // 实测（1920px 窗口）：两条规则只写了 `margin: 0 0 8px`，目标条与开启面板宽 1662px
+  // 铺满主区，而 `.composer` 是 900px 居中 —— 目标 UI 比输入框宽 762px，左右两端都
+  // 对不齐（用户报的「goal 相关 UI 宽度与界面不一致」）。
+  // 反向对照：注掉任一处的 `width: 100%` 或改成别的 max-width，本条即红。
+  const cw = /max-width:\s*(\d+)px/.exec(block('.composer'))
+  assert.ok(cw, '前提变了：.composer 不再写 max-width，限宽基准没了，此守卫要重新评估')
+  // `.notice-bar`（失联横幅/错误/状态提示）同样是输入区正上方的常驻条子，同一口径。
+  for (const sel of ['.goal-bar', '.goal-start-panel', '.notice-bar']) {
+    const b = block(sel)
+    assert.ok(
+      hasWidth(b),
+      `${sel} 必须写死 width：.main 是 flex 列，单写 \`margin: 0 auto\` 会顶掉子项的 stretch，` +
+        '条子按内容定宽，窄屏会撑出屏幕（与 .undo-bar / .queue-bar 同一处事故）。',
+    )
+    const mw = /max-width:\s*(\d+)px/.exec(b)
+    assert.ok(mw, `${sel} 缺 max-width：宽屏上会拉满主区，比输入框宽出几百像素。`)
+    assert.equal(
+      mw[1], cw[1],
+      `${sel} 的 max-width 必须与 .composer 一致（${cw[1]}px），否则它与输入区两端对不齐。`,
+    )
+  }
+})
+
+t('html/body 必须给最低宽度兜底（窗口再窄就整页横向滚动，而不是继续压碎布局）', () => {
+  const htmlBody = block('html, body')
+  assert.ok(
+    /min-width:\s*\d+px/.test(htmlBody),
+    '缺 min-width 兜底：窗口可以一直被压缩，窄到一定程度所有布局都退化成不可读的碎片。' +
+      '360px 是手机端（1080×2420 @DPR3）的 CSS 宽度，也是窄屏布局的可用下限。',
+  )
+})
+
+t('窄屏 token 面板不得是固定宽（否则会挤掉会话标题）', () => {
+  const hit = narrow700().some((b) => /\.tokens-chip\s*\{[^}]*flex:\s*0\s+1/.test(b.body))
+  assert.ok(
+    hit,
+    '在 ≤700px，.tokens-chip 必须允许收缩（flex: 0 1 auto + min-width:0）：它是 flex:none 时' +
+      '固定占 202px，而 .chat-title 是 0 1 auto，360px 顶栏上标题被压到 64px（约 4 个字）。',
+  )
+})
+
+t('目标报告 .gb-report 必须有界且可滚动（否则展开的报告下半截够不到）', () => {
+  // 实测缺陷（2026-10-09，1920×947 窗口）：展开的 `.gb-report` 高 1333px、目标条整卡 1445px，
+  // 而 `.goal-bar` 位于 `.main`（`overflow:hidden`）内的输入区之上 —— 超出的 624px 被直接裁掉；
+  // 且 `.gb-report` / `.goal-bar` 都没有滚动容器 → 报告下半截**滚不到**（不是不好滚，是滚不了）。
+  // 修法：与 `.conclusion-card .conclusion-body` 同口径限高 + 内部滚动。
+  // 反向对照：注掉主规则里 `.gb-report` 的 `max-height`/`overflow-y`，本条即红。
+  //
+  // ⚠ 不能用 `block('.gb-report')`：该 helper 取**第一个**匹配，而窄屏媒体查询里也有
+  // 一条 `.gb-report { max-height: 80vh }`（它在文件里更靠前），拿到的会是那一条。
+  // 因此这里在**全量 CSS** 上找一个同时含 `max-height:Nvh` 与 `overflow-y:auto|scroll` 的
+  // `.gb-report` 主规则块。
+  const rule = [...css.matchAll(/\.gb-report\s*\{([^}]*)\}/g)].map((m) => m[1])
+  const main = rule.find((b) => /max-height:\s*\d+vh/.test(b) && /overflow-y:\s*(auto|scroll)/.test(b))
+  assert.ok(
+    main,
+    '.gb-report 缺「限高 + 纵向滚动」的主规则：不限高时报告按内容撑高被 .main 的 overflow:hidden 裁掉，' +
+      '而它又是唯一能滚的容器 —— 展开的报告下半截够不到。',
+  )
+  // 限高口径必须与结论卡正文一致（同一类「模型 HTML 长文」容器，两处限高不同会显得行为随机）
+  const cb = block('.conclusion-card .conclusion-body')
+  const mCb = /max-height:\s*(\d+)vh/.exec(cb)
+  assert.ok(mCb, '前提变了：.conclusion-card .conclusion-body 不再限高，此守卫要重新评估')
+  assert.equal(
+    /max-height:\s*(\d+)vh/.exec(main)[1], mCb[1],
+    '.gb-report 的限高必须与结论卡正文一致（同一类长文容器）。',
+  )
+})
+
 console.log(`\n全部 ${n} 个用例通过`)
