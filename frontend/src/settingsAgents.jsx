@@ -124,6 +124,7 @@ function AgentReadOnlyView({ agent }) {
 /// 分区正文。
 export function AgentsSection({
   agents,
+  shadowed,
   currentAgent,
   globalDir,
   hasSession,
@@ -231,6 +232,21 @@ export function AgentsSection({
 
       {error && <p className="hint modes-err">⚠ {errorMessage(error)}</p>}
       {success && <p className="hint modes-ok">✓ {success}</p>}
+
+      {/* 被忽略的定义文件（同名冲突）。**必须显示**：子代理的内置类型不可被文件覆盖，
+          被挡掉的文件若不说出来，用户看到的就是「我改了那个文件，一点变化都没有」。
+          原因文案由后端给（唯一出处），前端不再另写一版——两版必然漂移。 */}
+      {Array.isArray(shadowed) && shadowed.length > 0 && (
+        <div className="modes-shadowed">
+          <div className="mf-title">⚠ 有 {shadowed.length} 份定义文件不会生效</div>
+          {shadowed.map((s) => (
+            <p key={s.file} className="hint modes-warn">
+              <code>{s.file}</code>
+              <br />{s.reason}
+            </p>
+          ))}
+        </div>
+      )}
 
       <div className="modes-layout">
         {/* 左侧类型列表 */}

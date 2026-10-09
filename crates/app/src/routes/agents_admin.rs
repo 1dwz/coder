@@ -198,7 +198,8 @@ fn agent_json(
 /// **唯一构造点**：清单路由与 PUT/DELETE 的成功回执都用它——回执里的清单少了字段，
 /// 前端保存后回填就会丢信息。
 pub(super) fn agents_payload(cwd: &str, include_instructions: bool) -> serde_json::Value {
-    let items: Vec<serde_json::Value> = crate::agents::collect(cwd)
+    let (agents, shadowed) = crate::agents::collect_with_shadowed(cwd);
+    let items: Vec<serde_json::Value> = agents
         .iter()
         .map(|a| agent_json(cwd, a, include_instructions))
         .collect();
@@ -206,6 +207,10 @@ pub(super) fn agents_payload(cwd: &str, include_instructions: bool) -> serde_jso
         "dir": AGENTS_DIR,
         "global_dir": crate::paths::agents_dir().to_string_lossy(),
         "agents": items,
+        // 被忽略的定义文件（同名冲突）。**必须如实下发**：子代理的内置类型不可被文件覆盖，
+        // 手写一份 `general.md` 会被完全忽略——用户看到的现象是「改了没反应」，
+        // 而日志里的 warn 他看不到。界面据此告诉用户「这份文件不会生效 + 该怎么改」。
+        "shadowed": shadowed,
     })
 }
 

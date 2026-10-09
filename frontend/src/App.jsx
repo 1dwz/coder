@@ -220,6 +220,10 @@ export default function App() {
   const [modeGlobalDir, setModeGlobalDir] = useState('') // 全局层落点（后端下发，供提示/新建路径展示）
   // 「子代理」分区：与「模式」分区同构（自定义类型定义文件的读写）。
   const [agentList, setAgentList] = useState([])         // 全部类型（内置 + 全局 + 项目级）
+  // 被忽略的定义文件（同名冲突，如手写的 general.md）。**不是可选装饰**：
+  // 子代理的内置类型不可被文件覆盖，被挡掉的文件若不在界面上说出来，
+  // 用户看到的就是「我改了那个文件，一点变化都没有」。
+  const [agentShadowed, setAgentShadowed] = useState([])
   const [agentCurrent, setAgentCurrent] = useState(null) // 当前选中类型的完整详情（含 instructions 正文）
   const [agentBusy, setAgentBusy] = useState('')          // 分区的读/写在途（'load'|'save'|'delete'|''）
   const [agentErr, setAgentErr] = useState('')            // 错误条
@@ -858,15 +862,17 @@ export default function App() {
     setAgentCurrent(null)
     setAgentErr('')
     setAgentSaved('')
-    if (!cwd) { setAgentList([]); setAgentGlobalDir(''); return }
+    if (!cwd) { setAgentList([]); setAgentGlobalDir(''); setAgentShadowed([]); return }
     setAgentBusy('load')
     try {
       const r = await getAgentsByCwd(cwd)
       setAgentList(Array.isArray(r?.agents) ? r.agents : [])
+      setAgentShadowed(Array.isArray(r?.shadowed) ? r.shadowed : [])
       setAgentGlobalDir(typeof r?.global_dir === 'string' ? r.global_dir : '')
     } catch (e) {
       // 读失败就清空：宁可列表空着，也不要把上一次的成功读数当成「这个工作区的现状」。
       setAgentList([])
+      setAgentShadowed([])
       setAgentGlobalDir('')
       setAgentErr(errorMessage(e, '子代理清单读取失败'))
     } finally {
@@ -901,6 +907,7 @@ export default function App() {
     try {
       const r = await putAgent(cwd, name, payload, scope)
       if (Array.isArray(r?.agents)) setAgentList(r.agents)
+      if (Array.isArray(r?.shadowed)) setAgentShadowed(r.shadowed)
       const fresh = await getAgent(cwd, name)
       setAgentCurrent(fresh)
       const where = r?.file || (scope === 'global' ? `<数据目录>/agents/${name}.md` : `.coder/agents/${name}.md`)
@@ -922,6 +929,7 @@ export default function App() {
     try {
       const r = await deleteAgent(cwd, name, scope)
       if (Array.isArray(r?.agents)) setAgentList(r.agents)
+      if (Array.isArray(r?.shadowed)) setAgentShadowed(r.shadowed)
       setAgentCurrent(null)
       const where = r?.file || (scope === 'global' ? `<数据目录>/agents/${name}.md` : `.coder/agents/${name}.md`)
       setAgentSaved(`已删除 ${where}`)
@@ -3449,6 +3457,7 @@ export default function App() {
             {settingsTab === 'agents' && (
               <AgentsSection
                 agents={agentList}
+                shadowed={agentShadowed}
                 currentAgent={agentCurrent}
                 globalDir={agentGlobalDir}
                 hasSession={!!current}

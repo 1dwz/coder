@@ -2173,8 +2173,7 @@ button.pk-foot:hover { color: var(--accent); }
 .modes-tools-group-head .mf-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modes-tools-group-actions { display: flex; gap: 6px; flex-wrap: wrap; flex: none; }
 /* 通配项清单：它在工具清单里没有对应条目（`mcp__github__*` 不是一个工具），
-   必须单独可见可删——「看不见的权限」是最该避免的一类界面。 */
-.modes-wildcards { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
+   必须单独可见可删——「看不见的权限」是最该避免的一类界面。 */.modes-wildcards { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border); }
 .modes-wildcard-row {
   display: flex; align-items: center; justify-content: space-between;
   gap: 8px; flex-wrap: wrap; padding: 4px 0;
@@ -2192,6 +2191,16 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .modes-wildcard-add input:focus { border-color: var(--accent); }
 .modes-wildcard-add .btn { flex: none; }
+/* 「有 N 份定义文件不会生效」告警块（子代理分区）：被挡掉的文件必须说得出来，
+   否则用户看到的是「我改了那个文件，一点变化都没有」。 */
+.modes-shadowed {
+  margin: 8px 0; padding: 10px 12px; border: 1px solid var(--border);
+  border-left: 3px solid var(--accent-2); border-radius: 8px; background: var(--panel-2);
+}
+.modes-shadowed .mf-title { margin-bottom: 4px; }
+.modes-shadowed code {
+  overflow-wrap: anywhere; font-size: 11.5px; color: var(--text-dim);
+}
 .modes-prompt {
   width: 100%; box-sizing: border-box; min-height: 220px; resize: vertical;
   background: var(--panel); border: 1px solid var(--border); color: var(--text);

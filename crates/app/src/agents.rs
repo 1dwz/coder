@@ -359,8 +359,38 @@ pub fn is_builtin_name(name: &str) -> bool {
     builtins().iter().any(|a| a.name == name)
 }
 
+/// 一条**被忽略的定义文件**：解析成功，但因与已加载的同名类型冲突而没有生效。
+///
+/// 为什么需要把它带出来（而不是只 `tracing::warn!`）：子代理的内置四类**不可被文件覆盖**
+/// （`collect` 先去重、内置永远在前），因此手写一份 `.coder/agents/general.md` 会被
+/// **完全忽略且界面上没有任何痕迹**——用户改完那个文件，看到的现象是「一点变化都没有」，
+/// 既不知道原因，也不知道该删掉它。日志只在排查时看得到，而用户不会去翻日志。
+///
+/// 与模式**刻意相反**：模式的同名 `.md` 是**覆盖**（`modes::collect` 用文件替换内置定义）。
+/// 两者语义不同是有意的（见 `docs/USAGE-agents.md` §3.4），但「忽略」必须**可见**。
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ShadowedAgent {
+    /// 被忽略的文件绝对路径（用户据此知道该删哪一个）。
+    pub file: String,
+    /// 文件里声明的类型名。
+    pub name: String,
+    /// 占了那个名字的类型是内置还是来自另一层（`builtin` / `workspace` / `global`）。
+    pub winner: String,
+    /// 人读原因（直接展示给用户，不要在界面层另写一版）。
+    pub reason: String,
+}
+
 /// 扫描单个目录，把解析成功的定义追加到 `out`（与已有同名去重，先扫者优先）。
-fn scan_dir(dir: &Path, label: &str, origin: AgentOrigin, out: &mut Vec<Agent>) {
+///
+/// 被同名的先到者挡掉的文件**逐条记进 `shadowed`**（不是只打日志）——
+/// 见 [`ShadowedAgent`] 的理由：静默忽略是本模块唯一「改了没反应」的失败形态。
+fn scan_dir(
+    dir: &Path,
+    label: &str,
+    origin: AgentOrigin,
+    out: &mut Vec<Agent>,
+    shadowed: &mut Vec<ShadowedAgent>,
+) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return; // 目录不存在 = 无自定义定义，正常
     };
@@ -386,12 +416,42 @@ fn scan_dir(dir: &Path, label: &str, origin: AgentOrigin, out: &mut Vec<Agent>) 
             continue;
         };
         if let Some(agent) = read_agent(&p, &fname, origin) {
-            if out.iter().any(|a| a.name.eq_ignore_ascii_case(&agent.name)) {
+            if let Some(winner) = out
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&agent.name))
+            {
                 tracing::warn!(
                     "子代理类型名重复，已忽略后者: {} ({})",
                     agent.name,
                     agent.source
                 );
+                // 「内置」与「另一层」两种被挡原因的**下一步动作不同**（一个是无解、
+                // 一个是删掉上层那份），因此文案必须分开，不能合并成一句「名字冲突」。
+                let reason = if winner.builtin {
+                    format!(
+                        "{} 是内置类型名，不可被文件覆盖：这份文件（{}）不会生效。\
+                         如需定制，请改个不重名的名字；不需要就删掉这个文件",
+                        agent.name, winner.name
+                    )
+                } else {
+                    format!(
+                        "同名类型已由更高优先级的定义提供（{}，{}）：这份文件（{}）不会生效。\
+                         想用它请先删掉更高优先级那一份",
+                        winner.name,
+                        winner.origin.label(),
+                        agent.name
+                    )
+                };
+                shadowed.push(ShadowedAgent {
+                    file: agent.source.clone(),
+                    name: agent.name.clone(),
+                    winner: if winner.builtin {
+                        "builtin".to_string()
+                    } else {
+                        winner.origin.label().to_string()
+                    },
+                    reason,
+                });
                 continue;
             }
             out.push(agent);
@@ -404,10 +464,26 @@ fn scan_dir(dir: &Path, label: &str, origin: AgentOrigin, out: &mut Vec<Agent>) 
 /// 顺序即清单展示顺序：内置在前，自定义按名称排序追加。
 /// 同名以先出现者为准（内置 > 工作区 > 全局），避免自定义覆盖内置类型语义。
 pub fn collect(cwd: &str) -> Vec<Agent> {
+    collect_with_shadowed(cwd).0
+}
+
+/// 同 [`collect`]，但**一并返回被忽略的定义文件**（见 [`ShadowedAgent`]）。
+///
+/// 为什么不让 `collect` 自己返回元组：`collect` 有十来个调用点（派发、清单、测试），
+/// 它们都不关心「有哪些文件被忽略了」，让它们全部改签名只为少数几个消费者服务，
+/// 是让多数代码为少数需求买单。需要那份诊断信息的只有 `GET /api/agents` 一处。
+pub fn collect_with_shadowed(cwd: &str) -> (Vec<Agent>, Vec<ShadowedAgent>) {
+    let mut shadowed: Vec<ShadowedAgent> = Vec::new();
     let mut out: Vec<Agent> = builtins();
     // 工作区自定义（优先于全局）
     let ws_dir = Path::new(cwd).join(AGENTS_DIR);
-    scan_dir(&ws_dir, AGENTS_DIR, AgentOrigin::Project, &mut out);
+    scan_dir(
+        &ws_dir,
+        AGENTS_DIR,
+        AgentOrigin::Project,
+        &mut out,
+        &mut shadowed,
+    );
     let ws_count = out.len();
     // 全局自定义（默认 <数据目录>/agents）
     let global_dir = crate::paths::agents_dir();
@@ -416,6 +492,7 @@ pub fn collect(cwd: &str) -> Vec<Agent> {
         &global_dir.to_string_lossy(),
         AgentOrigin::Global,
         &mut out,
+        &mut shadowed,
     );
     let global_count = out.len();
 
@@ -431,7 +508,7 @@ pub fn collect(cwd: &str) -> Vec<Agent> {
             global_count.saturating_sub(ws_count)
         );
     }
-    out
+    (out, shadowed)
 }
 
 /// 按类型名查子代理定义（忽略大小写与首尾空白）。

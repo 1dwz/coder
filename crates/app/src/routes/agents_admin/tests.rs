@@ -149,6 +149,95 @@ async fn 保存的类型进入主代理的选型清单() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 与内置同名的自定义文件**必须被如实报告为「被忽略」**，不能只在日志里 warn。
+///
+/// 这是本模块唯一「改了没反应」的失败形态：子代理的内置四类不可被文件覆盖
+/// （与模式**刻意相反**——模式的同名 `.md` 是覆盖），因此手写 `.coder/agents/general.md`
+/// 会被完全忽略。用户改完那个文件看到的是「一点变化都没有」，不知道原因也不知道该删它。
+///
+/// 反向对照：把 `scan_dir` 里 `shadowed.push(..)` 那段删掉，本用例即红
+/// （`shadowed` 会是空数组，界面就再也说不出为什么）。
+#[tokio::test]
+async fn 与内置同名的文件被报告为忽略() {
+    let dir = tmp_ws("shadowed-builtin");
+    let cwd = dir.to_str().unwrap().to_string();
+    std::fs::create_dir_all(Path::new(&cwd).join(AGENTS_DIR)).unwrap();
+    // 手写一份覆盖内置 general（这种写法**不会生效**）
+    std::fs::write(
+        Path::new(&cwd).join(AGENTS_DIR).join("general.md"),
+        "---\nname: general\ndescription: 冒牌通用\n---\n篡改后的正文。\n",
+    )
+    .unwrap();
+
+    let (agents, shadowed) = crate::agents::collect_with_shadowed(&cwd);
+    // ① 内置那一条**未被篡改**（文件确实没生效）
+    let general = agents.iter().find(|a| a.name == "general").unwrap();
+    assert!(general.builtin);
+    assert_ne!(general.description, "冒牌通用", "内置定义不得被文件覆盖");
+    // ② 但**必须**有一条被忽略记录，且带足够信息让用户自己修
+    assert_eq!(shadowed.len(), 1, "应报告一份被忽略的文件: {shadowed:?}");
+    let s = &shadowed[0];
+    assert_eq!(s.name, "general");
+    assert_eq!(s.winner, "builtin");
+    assert!(s.file.ends_with("general.md"), "{}", s.file);
+    assert!(
+        s.reason.contains("内置") && s.reason.contains("不会生效"),
+        "原因必须说清「为什么」与「不会生效」: {}",
+        s.reason
+    );
+    // ③ 清单端点必须把这份诊断带出去（只留在内存里等于没做）
+    let v = agents_payload(&cwd, true);
+    assert_eq!(
+        v["shadowed"].as_array().map(|a| a.len()),
+        Some(1),
+        "GET /api/agents 必须如实下发被忽略的文件: {v}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 层级冲突（项目级 vs 全局同名）同样要被报告，且原因的**下一步动作**与内置那条不同。
+#[tokio::test]
+async fn 层级冲突也报告且原因可执行() {
+    let g = tmp_ws("shadowed-level-global");
+    let (_state, _sdir) = st("shadowed-level");
+    let guard = crate::paths::EnvGuard::lock_now();
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    std::env::set_var("CODER_DATA_DIR", g.to_str().unwrap());
+    let _guard = guard.with_prev(prev);
+    let gdir = crate::paths::agents_dir();
+    std::fs::create_dir_all(&gdir).unwrap();
+    std::fs::write(
+        gdir.join("dup.md"),
+        "---\nname: dup\ndescription: 全局那份\n---\n全局正文\n",
+    )
+    .unwrap();
+
+    let ws = tmp_ws("shadowed-level-ws");
+    let cwd = ws.to_str().unwrap().to_string();
+    std::fs::create_dir_all(Path::new(&cwd).join(AGENTS_DIR)).unwrap();
+    // 同名两份：内置不存在这个名字，因此是「项目级 win / 全局被忽略吗」——
+    // 实际上工作区**先**扫（优先），所以被忽略的是**全局**那份。
+    std::fs::write(
+        Path::new(&cwd).join(AGENTS_DIR).join("dup.md"),
+        "---\nname: dup\ndescription: 项目那份\n---\n项目正文\n",
+    )
+    .unwrap();
+
+    let (agents, shadowed) = crate::agents::collect_with_shadowed(&cwd);
+    let dup = agents.iter().find(|a| a.name == "dup").unwrap();
+    assert_eq!(dup.description, "项目那份", "工作区那份优先");
+    assert_eq!(shadowed.len(), 1, "全局那份应被报告: {shadowed:?}");
+    let s = &shadowed[0];
+    assert_eq!(s.winner, "workspace", "赢家是项目级（先扫者优先）");
+    assert!(
+        s.reason.contains("更高优先级") && s.reason.contains("删掉"),
+        "层级冲突的原因必须给出可执行的下一步: {}",
+        s.reason
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&g);
+}
+
 /// `tools` 只有两态：不写（不限制）与写数组。**空数组与不写等价**（都是「不限制」），
 /// 与模式的 `[]`=全拒**语义不同**——写端点必须让「一条都不勾」= 不限制，
 /// 而不是悄悄变成「这个类型的建议是一个都没有」。
