@@ -1,0 +1,187 @@
+// agentEditor.js 纯逻辑护栏（不启浏览器）。
+//   node frontend/src/agentEditor.test.mjs
+//
+// 这些判据错了**不会报错**，只会静默给出一个与后端不一致的界面：
+// 「按钮亮着、一点 400」或反过来「明明能改却置灰」。两种都是最难发现的失效。
+import assert from 'node:assert/strict'
+import {
+  validateAgentName,
+  agentDraft,
+  agentPayload,
+  agentDirty,
+  canEditAgent,
+  canDeleteAgent,
+  scopeOfAgentSource,
+  agentEditableInScope,
+  agentPanelState,
+  instructionsBytes,
+  instructionsTooLong,
+  instructionsEmpty,
+  agentToolsSummary,
+  agentSourceLabel,
+  INSTRUCTIONS_MAX_BYTES,
+} from './agentEditor.js'
+
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+// ---------------- validateAgentName ----------------
+
+t('类型名校验：空/空白串不通过', () => {
+  assert.ok(validateAgentName(''))
+  assert.ok(validateAgentName('   '))
+})
+
+t('类型名校验：路径分隔符与特殊字符不通过（名字会变成文件名）', () => {
+  for (const bad of ['a/b', 'a\\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', 'a\nb']) {
+    assert.ok(validateAgentName(bad), `必须报错: ${bad}`)
+  }
+  assert.match(validateAgentName('.'), /不能是/)
+  assert.match(validateAgentName('..'), /不能是/)
+})
+
+t('类型名校验：合法名字通过，超长不通过', () => {
+  for (const ok of ['db-migrator', 'my_agent.v2', '分析员']) {
+    assert.equal(validateAgentName(ok), '', ok)
+  }
+  assert.match(validateAgentName('a'.repeat(65)), /不得超过 64/)
+})
+
+// ---------------- agentDraft 与双态 tools ----------------
+
+t('agentDraft：字段映射正确，tools 缺失按「不限制」', () => {
+  const d = agentDraft({
+    name: 'x',
+    description: 'd',
+    when_to_use: 'w',
+    tools: ['read_file'],
+    instructions: '正文',
+  })
+  assert.deepEqual(d, {
+    name: 'x',
+    description: 'd',
+    whenToUse: 'w',
+    tools: ['read_file'],
+    instructions: '正文',
+  })
+  // 缺字段 / 非数组 → 空数组（= 不限制），不得抛
+  for (const bad of [undefined, null, {}, { tools: 'read_file' }]) {
+    assert.deepEqual(agentDraft(bad).tools, [])
+  }
+})
+
+t('agentPayload：空 tools 原样送（= 不限制），不送 null', () => {
+  const p = agentPayload({ description: 'd', whenToUse: 'w', tools: [], instructions: '正文' })
+  assert.deepEqual(p.tools, [], '子代理侧没有「全拒」语义，空数组就是不限制')
+  assert.equal('read_only' in p, false, '不得把模式的字段混进子代理 payload')
+  assert.equal('lock' in p, false)
+  assert.equal('subagent_mode' in p, false)
+  const p2 = agentPayload({ tools: ['b', 'a', 'a'] })
+  assert.deepEqual(p2.tools, ['a', 'b'], '必须归一排序（与后端落盘顺序一致）')
+})
+
+t('agentDirty：字段变化与工具增删都算改动，顺序不算', () => {
+  const base = {
+    description: 'd',
+    when_to_use: 'w',
+    tools: ['a', 'b'],
+    instructions: '正文',
+  }
+  const mk = (patch) => ({ ...agentDraft(base), ...patch })
+  assert.equal(agentDirty(base, mk({})), false, '无改动')
+  assert.equal(agentDirty(base, mk({ description: 'd2' })), true)
+  assert.equal(agentDirty(base, mk({ whenToUse: 'w2' })), true)
+  assert.equal(agentDirty(base, mk({ instructions: '正文2' })), true)
+  assert.equal(agentDirty(base, mk({ tools: ['a'] })), true, '删一个工具算改动')
+  assert.equal(agentDirty(base, mk({ tools: ['b', 'a'] })), false, '顺序不算改动')
+  assert.equal(agentDirty(null, mk({})), false, '无基线返回 false')
+})
+
+// ---------------- 可编辑 / 可删除 / 作用域 ----------------
+
+t('canEditAgent：内置只读，自定义可编辑；判据是 builtin 不是 source', () => {
+  assert.equal(canEditAgent({ name: 'general', builtin: true }), false)
+  assert.equal(canEditAgent({ name: 'mine', builtin: false }), true)
+  // 手写一份 <内置名>.md 后 source 变了，但内置标记仍在 → 仍不可编辑（后端也 400）
+  assert.equal(
+    canEditAgent({ name: 'general', builtin: true, source: 'workspace', file: '/x/general.md' }),
+    false,
+    '判据必须是 builtin：按 source 判会给一个点下去 400 的按钮',
+  )
+  // 缺 builtin 字段（老服务端/测试对象）按可编辑处理，避免整块界面突然只读
+  assert.equal(canEditAgent({ name: 'x' }), true)
+  assert.equal(canEditAgent(null), false)
+})
+
+t('canDeleteAgent：有文件载体的可删，内置无文件不可删', () => {
+  assert.equal(canDeleteAgent({ builtin: true, source: 'builtin' }), false)
+  assert.equal(canDeleteAgent({ builtin: false, source: 'workspace', file: '/x/a.md' }), true)
+  assert.equal(canDeleteAgent({ builtin: false, source: 'global', file: '/x/a.md' }), true)
+  // 内置名 + 覆盖文件：有文件载体。但子代理侧内置名不可被文件覆盖（scan_dir 先去重），
+  // 因此这种组合实际不出现；这里断言的是「判据按 file 走」这一不变量本身。
+  assert.equal(canDeleteAgent({ builtin: true, source: 'workspace', file: '/x/g.md' }), true)
+  assert.equal(canDeleteAgent(null), false)
+})
+
+t('scopeOfAgentSource / agentEditableInScope：按定义所在层判定', () => {
+  assert.equal(scopeOfAgentSource('workspace'), 'project')
+  assert.equal(scopeOfAgentSource('global'), 'global')
+  assert.equal(scopeOfAgentSource(undefined), 'project')
+  // 只在它所在层可编辑/删除，防止把定义静默搬到另一层
+  assert.equal(agentEditableInScope({ source: 'workspace', file: '/x/a.md' }, 'project'), true)
+  assert.equal(agentEditableInScope({ source: 'workspace', file: '/x/a.md' }, 'global'), false)
+  assert.equal(agentEditableInScope({ source: 'global', file: '/x/a.md' }, 'global'), true)
+  assert.equal(agentEditableInScope({ source: 'global', file: '/x/a.md' }, 'project'), false)
+  assert.equal(agentEditableInScope({ builtin: true, source: 'builtin' }, 'project'), false)
+  assert.equal(agentEditableInScope(null, 'project'), false)
+})
+
+t('agentPanelState：三态（没有会话优先于目录缺失）', () => {
+  assert.equal(agentPanelState(true, false), 'ok')
+  assert.equal(agentPanelState(true, true), 'missing')
+  assert.equal(agentPanelState(false, false), 'no-session')
+  assert.equal(agentPanelState(false, true), 'no-session')
+})
+
+// ---------------- 指令正文边界 ----------------
+
+t('instructionsBytes / TooLong / Empty：UTF-8 字节口径与后端一致', () => {
+  assert.equal(instructionsBytes('abc'), 3)
+  assert.equal(instructionsBytes('中'), 3, 'UTF-8 中文 3 字节')
+  assert.equal(instructionsBytes(''), 0)
+  assert.equal(instructionsBytes(undefined), 0)
+  assert.equal(instructionsTooLong('x'.repeat(INSTRUCTIONS_MAX_BYTES)), false, '恰好等于上限不算超')
+  assert.equal(instructionsTooLong('x'.repeat(INSTRUCTIONS_MAX_BYTES + 1)), true)
+  assert.equal(instructionsEmpty('   \n '), true)
+  assert.equal(instructionsEmpty('正文'), false)
+  assert.equal(instructionsEmpty(undefined), true)
+})
+
+// ---------------- 摘要与徽标 ----------------
+
+t('agentToolsSummary：空 = 不限制，非空 = 列出建议', () => {
+  assert.match(agentToolsSummary({ tools: [] }), /不限制/)
+  assert.match(agentToolsSummary({}), /不限制/)
+  assert.match(agentToolsSummary({ tools: ['read_file', 'list_dir'] }), /read_file \/ list_dir/)
+})
+
+t('agentSourceLabel：内置 / 项目 / 全局 / 已覆盖四态分明', () => {
+  assert.equal(agentSourceLabel({ builtin: true, source: 'builtin' }), '内置')
+  assert.equal(agentSourceLabel({ builtin: false, source: 'workspace', file: '/x/a.md' }), '项目')
+  assert.equal(agentSourceLabel({ builtin: false, source: 'global', file: '/x/a.md' }), '全局')
+  assert.equal(agentSourceLabel({ builtin: true, source: 'builtin', file: '/x/g.md' }), '内置·已覆盖')
+  assert.equal(agentSourceLabel(null), '')
+})
+
+let failed = 0
+for (const [name, fn] of cases) {
+  try {
+    fn()
+    console.log(`  ok  ${name}`)
+  } catch (e) {
+    failed++
+    console.error(`FAIL  ${name}\n      ${e.message}`)
+  }
+}
+console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
+process.exit(failed ? 1 : 0)

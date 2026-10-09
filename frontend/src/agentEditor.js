@@ -1,0 +1,160 @@
+// 设置页「子代理」分区的纯逻辑（与渲染分离，便于单测）。
+//
+// 语义：每个类型对应 `<工作区>/.coder/agents/<name>.md`（项目级）或
+// `<数据目录>/agents/<name>.md`（全局），整份覆盖写入。
+// 字段：name / description / when_to_use / tools / instructions(正文)。
+//
+// **与 modeEditor.js 的差别（不要照搬那边的字段集）**：
+//   - 子代理没有 read_only / external / lock / subagent_mode——那些是**运行模式**的维度；
+//   - `tools` 只有两态：不限制（不写该键）与白名单（数组）。**没有 `[]`=全拒**：
+//     它是给子代理看的**建议**，真门禁在运行模式；写空数组与不写效果相同，
+//     多一种状态只会让「为什么这个类型没有工具建议」变成一个查不出来的问题。
+//   - 内置四类**不可经界面/API 改写**（后端 400），判据是 `builtin` 标记。
+
+/// 子代理类型名校验：后端文件名约束（`agents::valid_name`：字母数字与 - _ . ，≤64 字节）。
+///
+/// 与模式名同口径（`modeEditor.js::validateModeName`）——两处都把它拼进文件路径，
+/// 字符集不同就会出现「一个入口收、另一个入口拒」的错位。
+export function validateAgentName(name) {
+  const s = String(name || '').trim()
+  if (!s) return '类型名不能为空'
+  if (s.length > 64) return '类型名不得超过 64 字符'
+  if (s === '.' || s === '..') return '类型名不能是 . 或 ..'
+  if (s.includes('/') || s.includes('\\') || s.includes(':') || s.includes('*') ||
+      s.includes('?') || s.includes('"') || s.includes('<') || s.includes('>') ||
+      s.includes('|') || s.includes('\n') || s.includes('\r')) {
+    return '类型名不得包含路径分隔符或特殊字符（/ \\ : * ? " < > |）'
+  }
+  return ''
+}
+
+/// 服务端定义 → 可编辑草稿。
+///
+/// `tools` 为空 = 「不限制」（与 `modePayload` 的 null 不同：子代理侧没有三态语法，
+/// 空数组与不写等价，因此草稿只用 `tools: []` 表示「不限制」）。
+export function agentDraft(agent) {
+  const tools = Array.isArray(agent?.tools) ? agent.tools : []
+  return {
+    name: String(agent?.name || ''),
+    description: String(agent?.description || ''),
+    whenToUse: String(agent?.when_to_use || ''),
+    tools: [...tools],
+    instructions: String(agent?.instructions || ''),
+  }
+}
+
+/// 草稿 → PUT payload。
+///
+/// `tools` 空数组原样送出（后端把空数组渲染成「不写 tools 行」= 不限制）；
+/// 不送 `null`：子代理侧没有「全拒」语义，`null` 与 `[]` 在这里是同一件事，
+/// 多一种取值只会让后端多一条要处理的等价分支。
+export function agentPayload(draft) {
+  return {
+    description: String(draft?.description || ''),
+    when_to_use: String(draft?.whenToUse || ''),
+    tools: normalizeNames(draft?.tools),
+    instructions: String(draft?.instructions || ''),
+  }
+}
+
+/// 名字数组归一：去空白、丢空项、去重、排序（与后端落盘顺序一致，便于比较）。
+export function normalizeNames(list) {
+  const arr = Array.isArray(list) ? list : []
+  const seen = new Set()
+  for (const raw of arr) {
+    const n = typeof raw === 'string' ? raw.trim() : ''
+    if (n) seen.add(n)
+  }
+  return [...seen].sort()
+}
+
+/// 基线 vs 草稿 是否有改动。无基线返回 false（与 `modeDirty` 同约定）。
+export function agentDirty(baseline, draft) {
+  if (!baseline) return false
+  if (String(baseline.description || '') !== String(draft?.description || '')) return true
+  if (String(baseline.when_to_use || '') !== String(draft?.whenToUse || '')) return true
+  if (String(baseline.instructions || '') !== String(draft?.instructions || '')) return true
+  const a = normalizeNames(baseline.tools)
+  const b = normalizeNames(draft?.tools)
+  if (a.length !== b.length) return true
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return true
+  }
+  return false
+}
+
+/// 该类型是否**可编辑/可保存**：内置四类只读（定义由宿主代码声明，不得从界面改写）。
+///
+/// 判据是 `builtin` 标记（**不是** `source`）：与模式侧同一条理由——手写一份
+/// `<内置名>.md` 后 `source` 会变，但那条类型**依然是内置类型**，界面仍不得给编辑入口
+/// （后端 PUT 也会 400，否则界面亮着按钮、一点就报错）。
+/// 缺 `builtin` 字段（老服务端 / 测试对象）时按「可编辑」处理，避免整块界面突然只读。
+export function canEditAgent(agent) {
+  if (!agent) return false
+  return agent.builtin !== true
+}
+
+/// 该类型是否允许删除：有**文件载体**的都能删（项目级或全局）。
+/// 内置四类无文件不能删；`file` 由服务端按生效层给出，因此以它为准。
+export function canDeleteAgent(agent) {
+  if (!agent) return false
+  if (agent.builtin === true && !agent.file) return false
+  return agent.source === 'workspace' || agent.source === 'global'
+}
+
+/// 定义来源层级 → 其所在作用域（与模式侧 `scopeOfSource` 同一映射）。
+/// 后端 `workspace` 是项目级的历史字面值，这里收敛到一处。
+export function scopeOfAgentSource(source) {
+  return source === 'global' ? 'global' : 'project'
+}
+
+/// 某条定义是否可在**某一作用域**下编辑/删除（即该层是否有文件）。
+///
+/// 只看「此刻生效的定义来自哪一层」：`source` 是 `global` 就只能在全局层删/改
+/// （项目级那条文件根本不存在），反之亦然。内置（无文件）哪一层都不能改。
+export function agentEditableInScope(agent, scope) {
+  if (!agent) return false
+  if (agent.builtin === true && !agent.file) return false
+  return scopeOfAgentSource(agent?.source) === scope
+}
+
+/// 面板三态：ok / no-session / missing（与模式分区同守卫文案）。
+export function agentPanelState(hasSession, cwdMissing) {
+  if (!hasSession) return 'no-session'
+  return cwdMissing ? 'missing' : 'ok'
+}
+
+/// 指令正文最大字节数：后端校验 32 KiB（`agents::PER_AGENT_PROMPT_MAX_BYTES`），前端先拦。
+export const INSTRUCTIONS_MAX_BYTES = 32 * 1024
+
+/// 计算文本的 UTF-8 字节数。
+export function instructionsBytes(text) {
+  return new Blob([String(text || '')]).size
+}
+
+/// 指令正文是否超长。
+export function instructionsTooLong(text) {
+  return instructionsBytes(text) > INSTRUCTIONS_MAX_BYTES
+}
+
+/// 指令正文是否为空（trim 后）：后端会 400——空正文的定义读回时会被解析侧跳过，
+/// 存下去等于「存了个看不见的类型」。
+export function instructionsEmpty(text) {
+  return !String(text || '').trim()
+}
+
+/// 工具建议摘要：一句话说明该类型的工具范围。
+export function agentToolsSummary(agent) {
+  const tools = Array.isArray(agent?.tools) ? agent.tools : []
+  if (tools.length === 0) return '不限制（建议中未限定工具）'
+  return `建议使用：${tools.join(' / ')}`
+}
+
+/// 某条类型在界面上的来源徽标文案（与模式清单同三态）。
+export function agentSourceLabel(agent) {
+  if (!agent) return ''
+  if (agent.source === 'workspace') return '项目'
+  if (agent.source === 'global') return '全局'
+  if (agent.builtin === true && !agent.file) return '内置'
+  return '内置·已覆盖'
+}

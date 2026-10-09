@@ -5,6 +5,7 @@ import {
   getWorkspaceNames, renameWorkspace,
   getSettings, putSettings, getTools, getSkills, getFiles, getHealth,
   getMode, putMode, deleteMode,
+  getAgentsByCwd, getAgent, putAgent, deleteAgent,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
@@ -68,6 +69,7 @@ import { WsRow, SessionRow } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
 import { CatalogSection } from './settingsCatalog.jsx'
 import { ModesSection } from './settingsModes.jsx'
+import { AgentsSection } from './settingsAgents.jsx'
 
 // ---------------- 消息装饰 ----------------
 /// 渲染派生字段的补充逻辑（并行分组头、后台任务命令关联、追问复述折叠）在
@@ -216,6 +218,13 @@ export default function App() {
   const [modeErr, setModeErr] = useState('')            // 错误条
   const [modeSaved, setModeSaved] = useState('')        // 保存/删除成功的一行说明
   const [modeGlobalDir, setModeGlobalDir] = useState('') // 全局层落点（后端下发，供提示/新建路径展示）
+  // 「子代理」分区：与「模式」分区同构（自定义类型定义文件的读写）。
+  const [agentList, setAgentList] = useState([])         // 全部类型（内置 + 全局 + 项目级）
+  const [agentCurrent, setAgentCurrent] = useState(null) // 当前选中类型的完整详情（含 instructions 正文）
+  const [agentBusy, setAgentBusy] = useState('')          // 分区的读/写在途（'load'|'save'|'delete'|''）
+  const [agentErr, setAgentErr] = useState('')            // 错误条
+  const [agentSaved, setAgentSaved] = useState('')        // 保存/删除成功的一行说明
+  const [agentGlobalDir, setAgentGlobalDir] = useState('') // 全局层落点（后端下发）
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
   const [expandedModels, setExpandedModels] = useState({})  // 设置页：各模型卡展开状态（默认全部折叠）
   // 模型用途绑定的**草稿**（与 `settings` 里的 llm_models 分开，因为后端下发的是「已保存值 +
@@ -553,13 +562,14 @@ export default function App() {
     if (showSettings && settingsTab === 'storage') refreshHealth()
   }, [showSettings, settingsTab])
 
-  // 进入「工具与能力」/「模式」分区就取一次（工作区级数据）。
-  // 两者都按 cwd 取值，而 cwd 可以随会话切换而变，少这个依赖会出现
+  // 进入「工具与能力」/「模式」/「子代理」分区就取一次（工作区级数据）。
+  // 三者都按 cwd 取值，而 cwd 可以随会话切换而变，少这个依赖会出现
   // 「面板还列着上一个项目的数据」——它与当前会话的结论对不上比不显示更容易误导。
   useEffect(() => {
     if (!showSettings) return
     if (settingsTab === 'catalog') refreshCatalogScope()
     else if (settingsTab === 'modes') loadModes(current?.cwd || '')
+    else if (settingsTab === 'agents') loadAgents(current?.cwd || '')
   }, [showSettings, settingsTab, current?.cwd, wsMissing])
 
   // 标题徽标：baseTitle 先把上一次的徽标剥掉再重新派生，所以别的代码写 document.title
@@ -834,6 +844,91 @@ export default function App() {
       setModeErr(errorMessage(e, '删除失败'))
     } finally {
       setModeBusy('')
+    }
+  }
+
+  // ---------------- 设置页「子代理」分区：自定义子代理类型 ----------------
+  //
+  // 与「模式」分区**同构**（同一套作用域/选中/保存/删除语义），因为两者回答的是同一类问题：
+  // 一份文件式定义的增删改查。差别只在字段集与保留名（内置四类不可改写）。
+
+  /// 拉该 cwd 的子代理类型清单。**切换会话时选中态作废**（同模式分区的理由：
+  /// 残留上一个工作区的正文会把改动写进别人的 `.coder/agents/`）。
+  const loadAgents = async (cwd) => {
+    setAgentCurrent(null)
+    setAgentErr('')
+    setAgentSaved('')
+    if (!cwd) { setAgentList([]); setAgentGlobalDir(''); return }
+    setAgentBusy('load')
+    try {
+      const r = await getAgentsByCwd(cwd)
+      setAgentList(Array.isArray(r?.agents) ? r.agents : [])
+      setAgentGlobalDir(typeof r?.global_dir === 'string' ? r.global_dir : '')
+    } catch (e) {
+      // 读失败就清空：宁可列表空着，也不要把上一次的成功读数当成「这个工作区的现状」。
+      setAgentList([])
+      setAgentGlobalDir('')
+      setAgentErr(errorMessage(e, '子代理清单读取失败'))
+    } finally {
+      setAgentBusy('')
+    }
+  }
+
+  /// 读取单个类型的完整详情（含 instructions 正文）。编辑器初始化用。
+  const loadAgent = async (name) => {
+    const cwd = currentCwdRef.current || ''
+    if (!cwd || !name) return
+    setAgentErr('')
+    setAgentSaved('')
+    try {
+      const r = await getAgent(cwd, name)
+      setAgentCurrent(r)
+    } catch (e) {
+      setAgentCurrent(null)
+      setAgentErr(errorMessage(e, '子代理详情读取失败'))
+    }
+  }
+
+  /// 保存子代理类型（新建或编辑；后端整份覆盖该层级的 .md）。`scope` 决定写哪一层。
+  /// **用响应里的 agents 回填列表**，不只回显草稿——后端会压平 description、
+  /// 归一 tools 顺序，界面显示的必须是落盘那一份。
+  const saveAgentDef = async (name, payload, scope) => {
+    const cwd = currentCwdRef.current || ''
+    if ((!cwd && scope !== 'global') || !name) return
+    setAgentBusy('save')
+    setAgentErr('')
+    setAgentSaved('')
+    try {
+      const r = await putAgent(cwd, name, payload, scope)
+      if (Array.isArray(r?.agents)) setAgentList(r.agents)
+      const fresh = await getAgent(cwd, name)
+      setAgentCurrent(fresh)
+      const where = r?.file || (scope === 'global' ? `<数据目录>/agents/${name}.md` : `.coder/agents/${name}.md`)
+      setAgentSaved(`已写入 ${where}，改动从下一个任务起生效`)
+    } catch (e) {
+      setAgentErr(errorMessage(e, '保存失败'))
+    } finally {
+      setAgentBusy('')
+    }
+  }
+
+  /// 删除该类型在指定作用域层的定义文件（内置四类无文件时后端返回 404）。
+  const removeAgentDef = async (name, scope) => {
+    const cwd = currentCwdRef.current || ''
+    if ((!cwd && scope !== 'global') || !name) return
+    setAgentBusy('delete')
+    setAgentErr('')
+    setAgentSaved('')
+    try {
+      const r = await deleteAgent(cwd, name, scope)
+      if (Array.isArray(r?.agents)) setAgentList(r.agents)
+      setAgentCurrent(null)
+      const where = r?.file || (scope === 'global' ? `<数据目录>/agents/${name}.md` : `.coder/agents/${name}.md`)
+      setAgentSaved(`已删除 ${where}`)
+    } catch (e) {
+      setAgentErr(errorMessage(e, '删除失败'))
+    } finally {
+      setAgentBusy('')
     }
   }
   // 模型切换（评分会话级隔离）：有当前会话 → 只改该会话的模型（POST /api/sessions/:id/model）；
@@ -2773,6 +2868,7 @@ export default function App() {
     if (key === 'mcp') return mcpServers.length
     if (key === 'plugin') return pluginServers.length
     if (key === 'modes') return modes.length > 0 ? modes.length : null
+    if (key === 'agents') return agentList.length > 0 ? agentList.length : null
     if (key === 'storage') {
       const n = warnCount(storageRows(health))
       return n > 0 ? n : null
@@ -3348,6 +3444,24 @@ export default function App() {
               ))}
             </div>
             </>}
+
+            {/* ---- 子代理分区：自定义子代理类型（与「模式」分区同构） ---- */}
+            {settingsTab === 'agents' && (
+              <AgentsSection
+                agents={agentList}
+                currentAgent={agentCurrent}
+                globalDir={agentGlobalDir}
+                hasSession={!!current}
+                cwdMissing={wsMissing}
+                onLoadAgent={loadAgent}
+                onSave={saveAgentDef}
+                onDelete={removeAgentDef}
+                saving={agentBusy === 'save'}
+                deleting={agentBusy === 'delete'}
+                error={agentErr}
+                success={agentSaved}
+              />
+            )}
 
             {/* ---- 模式分区：自定义运行模式（项目级 <工作区根>/.coder/modes/<name>.md 与
                 全局 <数据目录>/modes/<name>.md 两层） ----

@@ -148,9 +148,27 @@ export const listDirs = (path) => api(`/api/dirs?path=${encodeURIComponent(path 
 export const addBookmark = (path, name) => api('/api/bookmarks', { method: 'POST', body: JSON.stringify({ path, name: name || '' }) })
 export const removeBookmark = (path) => api('/api/bookmarks/remove', { method: 'POST', body: JSON.stringify({ path }) })
 export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd || '')}`)
-// 子代理类型清单（内置 general/explore/research/plan + .coder/agents/ 自定义）；返回元数据，无指令正文
-export const getAgents = (sessionId) =>
-  api(`/api/agents?session_id=${encodeURIComponent(sessionId || '')}`)
+// 子代理类型清单 + 增删改（`GET/PUT/DELETE /api/agents`）。
+// 与 `/api/modes` 同一套契约：`source` 为 `"builtin"` | `"global"` | `"workspace"`，
+// `file` 是该层定义文件绝对路径（内置无文件 = null）；PUT/DELETE 的成功回执带最新清单。
+export const getAgents = (cwdOrSessionId) =>
+  api(`/api/agents?session_id=${encodeURIComponent(cwdOrSessionId || '')}`)
+/** 按工作目录读子代理清单（设置页「子代理」分区用；与按会话读等价，只是寻址方式不同）。 */
+export const getAgentsByCwd = (cwd) =>
+  api(`/api/agents?cwd=${encodeURIComponent(cwd || '')}`)
+/** 读单个类型的完整定义（含 instructions 正文）。 */
+export const getAgent = (cwd, name) =>
+  api(`/api/agents/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}`)
+/** 新建/编辑子代理类型：写 `<scope>/<name>.md`（`scope` 缺省 `project`）。
+ *  成功返回 `{ ok, name, file, source, agents:[...] }`。 */
+export const putAgent = (cwd, name, payload, scope) =>
+  api(`/api/agents/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ cwd: cwd || '', scope: scope || 'project', ...payload }),
+  })
+/** 删除子代理类型：删该层级 `.md`（`scope` 缺省 `project`）。 */
+export const deleteAgent = (cwd, name, scope) =>
+  api(`/api/agents/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`, { method: 'DELETE' })
 export const getSessionTokens = (id) => api(`/api/sessions/${id}/tokens`)
 /**
  * 上下文压缩预览（`GET /api/sessions/:id/compact`）：只估算、不写库。
@@ -228,26 +246,46 @@ export const startChat = (sessionId, content, images, mode) =>
   })
 /** 模式清单（模式系统）。只列对外提供的模式（内部回退 `plan` 不在其中）；
  *  每项带 `external`（false = 该模式不加载 MCP / 插件 / 技能），
- *  新增 source（"builtin"|"workspace"）与 file（工作区覆盖文件绝对路径，无则 null）字段。 */
+ *  新增 source（"builtin" | "global" | "workspace"）与 file（该层定义文件绝对路径，无则 null）字段。
+ *  响应另带 `dir`（项目级相对目录）与 `global_dir`（全局层绝对目录）。 */
 export const getModes = (cwd) =>
   api(`/api/modes${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
-/** 读取单个模式详情：返回完整字段 + internal + prompt 正文 + dir。 */
+/** 读取单个模式详情：返回完整字段 + internal + prompt 正文 + dir + global_dir + origin。 */
 export const getMode = (cwd, name) =>
   api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}`)
-/** 新建/编辑模式：写 `<cwd>/.coder/modes/<name>.md`。
- *  成功返回 { ok:true, name, file, source:"workspace", modes:[...] }，
- *  modes 是更新后的完整对外清单，与 GET /api/modes 的 modes 数组同形。 */
-export const putMode = (cwd, name, payload) =>
+/** 新建/编辑模式：写 `<scope>/<name>.md`（`scope` 缺省 `project`）。
+ *  成功返回 { ok:true, name, file, source, modes:[...] }，
+ *  modes 是更新后的完整对外清单，与 GET /api/modes 的 modes 数组同形。
+ *  `scope='global'` 时后端的 cwd 可空（全局层不依赖工作区）。 */
+export const putMode = (cwd, name, payload, scope) =>
   api(`/api/modes/${encodeURIComponent(name)}`, {
     method: 'PUT',
-    body: JSON.stringify({ cwd, ...payload }),
+    body: JSON.stringify({ cwd: cwd || '', scope: scope || 'project', ...payload }),
   })
-/** 删除模式：删该 .md 文件。成功返回 { ok:true, name, file, modes:[...] }。 */
-export const deleteMode = (cwd, name) =>
-  api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}`, { method: 'DELETE' })
+/** 删除模式：删该层级的 `.md` 文件（`scope` 缺省 `project`）。
+ *  成功返回 { ok:true, name, file, modes:[...] }。 */
+export const deleteMode = (cwd, name, scope) =>
+  api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`, { method: 'DELETE' })
 /** 兼容别名：`/api/modes` 与 `/api/presets` 是同一份清单。 */
 export const getPresets = () => api('/api/presets')
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
+
+/// 开启长期目标（goal）：后端创建 goal + 首轮 run 并立即后台执行。
+/// `{ objective, done_when? }`；返回 goal 记录（含 id / status / turns / max_turns）。
+/// 会话已有进行中的目标 / 会话忙 / 会话不存在 → 抛错（原文可显示）。
+export const startGoal = (sessionId, objective, doneWhen) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`, {
+    method: 'POST',
+    body: JSON.stringify({ objective, done_when: doneWhen || null }),
+  })
+
+/// 会话最近一条长期目标（任意状态）；无则 null。前端卡片据此显示进度/报告。
+export const getGoal = (sessionId) =>
+  api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`)
+
+/// 停止长期目标：goal → cancelled 并取消当前轮 run。返回更新后的 goal。
+export const cancelGoal = (goalId) =>
+  api(`/api/goals/${encodeURIComponent(goalId)}/cancel`, { method: 'POST', body: '{}' })
 
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
 

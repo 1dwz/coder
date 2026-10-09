@@ -587,6 +587,10 @@ export function modelsChanged(saved, draft) {
 /// 不列入的字段：`lan_token`（服务端凭据，只读展示）、`model_purposes` /
 /// `model_references` / `thinking`（后端算出来的派生视图，前端不回传）。
 export const SETTINGS_DRAFT_FIELDS = ['skills_dir', 'lan_enabled']
+/// 「提问与目标」分区的可写字段（后端 `routes::SettingsPut` 同名字段）。
+/// 与 `SETTINGS_DRAFT_FIELDS` 分开：底部的「哪里改了」要指向**正确的分区**——
+/// 把目标设置算进 'general' 会让用户跑去「常规」找一个不在那里的选项。
+export const SETTINGS_GOAL_FIELDS = ['ask_timeout_secs', 'goal_max_turns', 'goal_ask_timeout_secs']
 
 /// 单值比较：布尔归一成 '1'/'0'，其余去空白。
 ///
@@ -607,6 +611,7 @@ export function settingsDirtyScopes(saved, draft, subDraft) {
   if (!saved || !draft) return out
   if (modelsChanged(saved, draft) || bindingsChanged(saved, subDraft)) out.push('model')
   if (SETTINGS_DRAFT_FIELDS.some((f) => !sameScalar(saved[f], draft[f]))) out.push('general')
+  if (SETTINGS_GOAL_FIELDS.some((f) => !sameScalar(saved[f], draft[f]))) out.push('goal')
   return out
 }
 
@@ -748,6 +753,14 @@ export const SETTINGS_GROUPS = [
         desc: '技能目录与局域网访问口令。',
         keywords: 'general 常规 技能 skills 目录 dir 局域网 lan 口令 token 访问 手机',
       },
+      {
+        key: 'goal',
+        ico: '★',
+        label: '提问与目标',
+        desc: '提问工具的超时自动回应，以及长期目标（goal）的轮数上限与目标内提问时限。',
+        keywords:
+          'goal 目标 长期目标 提问 ask question 超时 timeout 自动回应 auto answer 秒 seconds 轮数 turns 上限 max 无人值守 unattended',
+      },
     ],
   },
   {
@@ -773,6 +786,13 @@ export const SETTINGS_GROUPS = [
         label: '模式',
         desc: '新建/编辑/删除自定义模式，配置专属系统指令与工具白名单（写入 .coder/modes/<name>.md）。',
         keywords: '模式 modes 运行模式 自定义 系统指令 prompt 工具白名单 只读 readonly 外部 external 锁定 lock',
+      },
+      {
+        key: 'agents',
+        ico: '🤖',
+        label: '子代理',
+        desc: '新建/编辑/删除自定义子代理类型，配置其专属指令与工具建议（写入 .coder/agents/<name>.md）。',
+        keywords: '子代理 智能体 agents subagent 类型 自定义 系统指令 instructions 何时用 when_to_use 工具建议 并行 派发',
       },
       {
         key: 'catalog',

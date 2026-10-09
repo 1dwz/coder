@@ -436,8 +436,8 @@ t('设置页导航：分组与项目齐全，且每项都有说明（说明在�
   const flat = SETTINGS_GROUPS.flatMap((g) => g.items)
   assert.deepEqual(
     flat.map((i) => i.key),
-    ['model', 'general', 'mcp', 'plugin', 'modes', 'catalog', 'tasks', 'storage'],
-    '八个分区一个都不能少（漏一个就等于那一页进不去）',
+    ['model', 'general', 'goal', 'mcp', 'plugin', 'modes', 'agents', 'catalog', 'tasks', 'storage'],
+    '十个分区一个都不能少（漏一个就等于那一页进不去）',
   )
   // key 必须唯一：侧栏按 key 高亮、`settingsTab` 按 key 分发内容，重复 key 会让两个分区
   // 同时高亮、或点一个进到另一个。
@@ -467,11 +467,22 @@ t('设置搜索：按标签/英文别名/说明匹配，空组去掉', () => {
   assert.ok(filterSettingsGroups('快照').flatMap((g) => g.items).some((i) => i.key === 'storage'))
   assert.ok(filterSettingsGroups('技能').flatMap((g) => g.items).some((i) => i.key === 'catalog'),
     '「技能」清单现在住在工具与能力分区里，搜它必须能找到那一页')
+  // 「子代理」现在**两个**分区都沾边：可写的那份在 `agents`（新建/编辑类型），
+  // 只读的总览在 `catalog`。两条都必须命中——只留一条会让用户搜到「只读清单」
+  // 却找不到能改的地方，或反过来。
+  assert.ok(filterSettingsGroups('子代理').flatMap((g) => g.items).some((i) => i.key === 'agents'),
+    '搜「子代理」必须能找到可编辑的那个分区')
   assert.ok(filterSettingsGroups('子代理').flatMap((g) => g.items).some((i) => i.key === 'catalog'))
+  // 更具体的词要能区分两者（否则两个分区永远一起出现，等于没分）
+  assert.ok(filterSettingsGroups('type').concat(filterSettingsGroups('类型')).flatMap((g) => g.items).some((i) => i.key === 'agents'))
   // 大小写与空白
   assert.deepEqual(filterSettingsGroups('  MCP  '), filterSettingsGroups('mcp'))
   // 说明文字也算命中
   assert.ok(filterSettingsGroups('局域网').flatMap((g) => g.items).some((i) => i.key === 'general'))
+  // 「提问与目标」分区：搜目标/超时都必须能找到它（否则用户以为没有这项设置）
+  assert.ok(filterSettingsGroups('目标').flatMap((g) => g.items).some((i) => i.key === 'goal'))
+  assert.ok(filterSettingsGroups('超时').flatMap((g) => g.items).some((i) => i.key === 'goal'))
+  assert.ok(filterSettingsGroups('unattended').flatMap((g) => g.items).some((i) => i.key === 'goal'))
   // 空查询 = 全部
   assert.deepEqual(filterSettingsGroups(''), SETTINGS_GROUPS)
   assert.deepEqual(filterSettingsGroups(undefined), SETTINGS_GROUPS)
@@ -555,6 +566,21 @@ t('未保存判定：通用分区字段变化 → 归入「通用」；两处都
   assert.deepEqual(settingsDirtyScopes(saved, { ...saved, lan_enabled: true }, sub), ['general'])
   const both = { ...saved, skills_dir: 'D:/s', llm_models: [] }
   assert.deepEqual(settingsDirtyScopes(saved, both, sub), ['model', 'general'], '顺序固定：先模型后通用')
+})
+
+t('未保存判定：提问与目标字段变化 → 归入「提问与目标」分区', () => {
+  const saved = savedSettings({ ask_timeout_secs: 1800, goal_max_turns: 50, goal_ask_timeout_secs: 120 })
+  const sub = subOf(saved)
+  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, ask_timeout_secs: 60 }, sub), ['goal'])
+  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, goal_max_turns: 10 }, sub), ['goal'])
+  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, goal_ask_timeout_secs: 30 }, sub), ['goal'])
+  // 数字与字符串同值不算改动（输入框回字符串）
+  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, goal_max_turns: '50' }, sub), [])
+  // 与通用分区同改 → 两者都报，顺序固定（通用在前、目标在后）
+  assert.deepEqual(
+    settingsDirtyScopes(saved, { ...saved, skills_dir: 'D:/s', goal_max_turns: 9 }, sub),
+    ['general', 'goal'],
+  )
 })
 
 t('未保存判定：与保存无关的字段变化不算改动', () => {
