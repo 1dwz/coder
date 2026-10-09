@@ -80,6 +80,60 @@ export function splitTools(tools) {
   }
 }
 
+/// 外部工具（MCP / 插件）按**提供方**分组：一个 server / 插件一组。
+///
+/// 为什么要按提供方分组而不是平铺：模式白名单里勾外部工具时，用户的意图单位是
+/// 「允许用 github 这个 server」，不是「允许 `mcp__github__list_issues` 这一个函数」。
+/// 平铺几十条会让「这个 server 的工具我都放行」变成逐个点选；分组后可以整组勾。
+///
+/// 组名从**工具全名**里剥命名空间前缀（`mcp__<server>__<tool>` → `<server>`），
+/// 因为后端 `GET /api/tools` 的 mcp_tools 条目只带 `name`/`description`/`mcp`，
+/// 不带 server 字段——按前缀剥是唯一可行且与 `mcp::split_full_name` 同口径的做法。
+/// 前缀不匹配的条目回落组名「（未知来源）」，**不得丢弃**：丢掉会让一个已存在的工具
+/// 在界面上凭空消失，用户无从得知它为什么不在（这与「已连接但列不出来」是同一类静默失效）。
+export function groupExternalTools(tools) {
+  const list = (Array.isArray(tools) ? tools : []).filter((t) => t && typeof t === 'object')
+  /// 剥命名空间前缀与结尾的 `__<tool>`：只保留提供方那一段。
+  const providerOf = (name, prefix) => {
+    const rest = typeof name === 'string' && name.startsWith(prefix) ? name.slice(prefix.length) : ''
+    const cut = rest.indexOf('__')
+    return cut > 0 ? rest.slice(0, cut) : ''
+  }
+  const buckets = new Map()
+  for (const t of list) {
+    const kind = t.plugin ? 'plugin' : t.mcp ? 'mcp' : ''
+    if (!kind) continue
+    const provider = providerOf(t.name, kind === 'mcp' ? 'mcp__' : 'ex__') || '（未知来源）'
+    const key = `${kind}:${provider}`
+    if (!buckets.has(key)) buckets.set(key, { kind, provider, items: [] })
+    buckets.get(key).items.push(t)
+  }
+  const groups = [...buckets.values()]
+  for (const g of groups) {
+    g.items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  }
+  // 稳定顺序：同一 kind 内按提供方名排序（不依赖工具清单的到达顺序）。
+  groups.sort((a, b) => (a.kind === b.kind
+    ? a.provider.localeCompare(b.provider, 'zh')
+    : a.kind.localeCompare(b.kind)))
+  return groups
+}
+
+/// 该组对应的**通配项**：`mcp__github__*` / `ex__demo__*`（模式白名单里可直接写的一条规则）。
+/// 「未知来源」组没有可靠前缀，返回空串（调用方不提供通配按钮）。
+export function wildcardForGroup(group) {
+  const provider = String(group?.provider || '')
+  if (!provider || provider === '（未知来源）') return ''
+  return group?.kind === 'mcp' ? `mcp__${provider}__*` : `ex__${provider}__*`
+}
+
+/// 该组工具的全名清单（整组勾选 / 判断组状态用）。
+export function groupToolNames(group) {
+  return (Array.isArray(group?.items) ? group.items : [])
+    .map((t) => t?.name)
+    .filter((n) => typeof n === 'string' && n)
+}
+
 /// 会话行/聊天区通用的「工作区已被删」说明。
 ///
 /// 这句话要同时交代**事实**与**人的下一步**，因为「目录不存在」本身不足以让人知道

@@ -10,6 +10,15 @@ import {
   modePanelState,
   canDelete,
   canEdit,
+  scopeOfSource,
+  editableInScope,
+  classifyEntry,
+  isWildcardEntry,
+  wildcardPrefix,
+  entryCovers,
+  toggleAll,
+  concreteEntries,
+  wildcardEntries,
   PROMPT_MAX_BYTES,
   promptBytes,
   promptTooLong,
@@ -161,8 +170,68 @@ t('toolsSummary：空数组 → 仅保留协议工具', () => {
   assert.match(toolsSummary({ tools: [] }), /update_plan.*finish_task/)
 })
 
-t('toolsSummary：非空数组 → 白名单计数', () => {
-  assert.match(toolsSummary({ tools: ['a', 'b'] }), /启用 2 个/)
+t('toolsSummary：非空数组 → 计数', () => {
+  assert.match(toolsSummary({ tools: ['a', 'b'] }), /列出 2 项/)
+})
+
+// 通配项必须单独计数：「已列出 3 项」在写着 mcp__* 的模式上会让人以为外部工具全被挡住了。
+t('toolsSummary：通配项单独追加一句，不得被并进条数', () => {
+  const s = toolsSummary({ tools: ['read_file', 'mcp__github__*'] }, ['mcp__github__*'])
+  assert.match(s, /列出 2 项/, s)
+  assert.match(s, /外部来源通配：mcp__github__\*/, s)
+  // 无通配时不出现那句（不制造恒亮的噪音）
+  assert.doesNotMatch(toolsSummary({ tools: ['read_file'] }), /通配/)
+})
+
+// ---------------- 白名单项分类与覆盖（与后端 validate_tools / pattern_matches 同口径） ----------------
+
+t('classifyEntry：内置 / 外部全名 / 通配三态', () => {
+  assert.equal(classifyEntry('read_file'), 'builtin')
+  assert.equal(classifyEntry('mcp__github__list_issues'), 'external')
+  assert.equal(classifyEntry('ex__demo__echo'), 'external')
+  assert.equal(classifyEntry('mcp__github__*'), 'wildcard')
+  assert.equal(classifyEntry('mcp__*'), 'wildcard')
+  assert.equal(classifyEntry('ex__*'), 'wildcard')
+})
+
+t('isWildcardEntry：只认外部来源前缀 + 末尾单星', () => {
+  for (const ok of ['mcp__github__*', 'mcp__*', 'ex__demo__*', 'ex__*']) {
+    assert.equal(isWildcardEntry(ok), true, ok)
+    assert.equal(wildcardPrefix(ok), ok.slice(0, -1), ok)
+  }
+  // 与后端同样收紧的四类：内置开通配 / 纯星号 / 中间星号 / 多星号
+  for (const bad of ['read_*', '*', 'mcp__*__get_issue', 'mcp__a__*b*', '', null, undefined]) {
+    assert.equal(isWildcardEntry(bad), false, String(bad))
+    assert.equal(wildcardPrefix(bad), '', String(bad))
+  }
+})
+
+t('entryCovers：通配项覆盖同 server 全部工具，不越界', () => {
+  const list = ['read_file', 'mcp__github__*']
+  assert.equal(entryCovers('read_file', list), true)
+  assert.equal(entryCovers('mcp__github__list_issues', list), true)
+  assert.equal(entryCovers('mcp__github__brand_new', list), true, '对端新增的工具也要算已放行')
+  assert.equal(entryCovers('mcp__gitlab__list_issues', list), false)
+  assert.equal(entryCovers('run_command', list), false)
+  // 精确项仍精确匹配
+  assert.equal(entryCovers('read_file', ['read_file']), true)
+  assert.equal(entryCovers('read_file_extra', ['read_file']), false)
+  assert.equal(entryCovers('anything', []), false)
+})
+
+t('toggleAll：整组加入 / 移出，且不动其它项', () => {
+  const group = ['mcp__github__a', 'mcp__github__b']
+  assert.deepEqual(toggleAll(['read_file'], group, true), ['mcp__github__a', 'mcp__github__b', 'read_file'])
+  assert.deepEqual(toggleAll(['read_file', ...group], group, false), ['read_file'])
+  // 通配项不受整组切换影响（它是用户显式写的策略，不是清单项的勾选）
+  assert.deepEqual(toggleAll(['mcp__github__*', ...group], group, false), ['mcp__github__*'])
+  assert.deepEqual(toggleAll([], group, true), group)
+})
+
+t('concreteEntries / wildcardEntries：按形态拆分', () => {
+  const list = ['read_file', 'mcp__github__*', 'mcp__github__a', 'ex__*']
+  assert.deepEqual(concreteEntries(list), ['mcp__github__a', 'read_file'])
+  assert.deepEqual(wildcardEntries(list), ['ex__*', 'mcp__github__*'])
 })
 
 // ---------------- modePanelState ----------------
@@ -176,11 +245,45 @@ t('modePanelState：三态正确', () => {
 
 // ---------------- canDelete ----------------
 
-t('canDelete：仅 source=workspace 返回 true', () => {
+t('canDelete：有文件载体的模式（项目级/全局）返回 true，内置无文件返回 false', () => {
   assert.equal(canDelete({ source: 'workspace' }), true)
+  assert.equal(canDelete({ source: 'global' }), true, '全局层有文件，可删')
   assert.equal(canDelete({ source: 'builtin' }), false)
   assert.equal(canDelete({ source: null }), false)
   assert.equal(canDelete({}), false)
+})
+
+// ---------------- 作用域（scope）----------------
+
+t('scopeOfSource：workspace/global 映射到 project/global，其余一律 project', () => {
+  assert.equal(scopeOfSource('workspace'), 'project')
+  assert.equal(scopeOfSource('global'), 'global')
+  assert.equal(scopeOfSource('builtin'), 'project')
+  assert.equal(scopeOfSource(undefined), 'project')
+  assert.equal(scopeOfSource(null), 'project')
+})
+
+t('editableInScope：只有定义所在层才可编辑/删除，防止把定义静默搬到另一层', () => {
+  const proj = { source: 'workspace', file: 'D:/ws/.coder/modes/x.md', builtin: false }
+  const glob = { source: 'global', file: 'C:/data/modes/x.md', builtin: false }
+  const builtin = { source: 'builtin', file: null, builtin: true }
+  // 项目级定义只能在 project 层改
+  assert.equal(editableInScope(proj, 'project'), true)
+  assert.equal(editableInScope(proj, 'global'), false)
+  // 全局定义只能在 global 层改
+  assert.equal(editableInScope(glob, 'global'), true)
+  assert.equal(editableInScope(glob, 'project'), false)
+  // 内置无文件：哪一层都不能改
+  assert.equal(editableInScope(builtin, 'project'), false)
+  assert.equal(editableInScope(builtin, 'global'), false)
+  assert.equal(editableInScope(null, 'project'), false)
+})
+
+t('editableInScope：手写覆盖内置的层，仍按它所在层判定（builtin 标记不阻断）', () => {
+  // 手写 `<内置名>.md` 后 source 变成该层，但 builtin 仍为 true；此时应能删（后端会允许）。
+  const overridden = { source: 'global', file: 'C:/data/modes/minimal.md', builtin: true }
+  assert.equal(editableInScope(overridden, 'global'), true)
+  assert.equal(editableInScope(overridden, 'project'), false)
 })
 
 // ---------------- canEdit ----------------

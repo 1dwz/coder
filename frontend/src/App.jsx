@@ -9,7 +9,6 @@ import {
   pickWorkspace, newWorkspace,
   getMcpServers, mcpAction, mcpSetEnabled,
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
-  listDirs, addBookmark, removeBookmark,
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste, getModes,
   insertRunInput, queueChat, getQueue, removeQueuedChat, updateQueuedChat, getRuns, retryRun,
   getRunChanges, undoRun, getSessionLastChanges,
@@ -19,12 +18,11 @@ import {
 } from './api.js'
 import {
   compactIdle, compactBegin, compactSettled, compactRejected,
-  compactPreviewSet, compactResetForTurn, compactButtonState, compactTooltip,
-  isCompactNoteForSession, compactNoteText,
+  compactPreviewSet, compactResetForTurn,
 } from './compactContext.js'
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
-import { modeSelectorState, selectValueFor, modePayload, modeLabel, modeSuffix } from './runModes.js'
-import { errorMessage, wsMissingNote } from './toolsCatalog.js'
+import { modeSelectorState, selectValueFor, modePayload } from './runModes.js'
+import { errorMessage } from './toolsCatalog.js'
 import { modePanelState } from './modeEditor.js'
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
@@ -32,17 +30,16 @@ import { shouldProbe, probeAction } from './sessionGone.js'
 import { classifyRunStatus, createBannerMachine, isViewStale, isRunActive } from './connectivity.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize, appendAssistantNotice, withFailureNotice, needsAuthoritativeReload } from './streamFinalize.js'
 import { mergeServerHistoryWithInflight } from './contextHistory.js'
-import { isAtBottom, shouldFollow } from './scrollStick.js'
+import { isAtBottom, shouldFollow, nextAtBottom } from './scrollStick.js'
 import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
-import { fileToImage, pickImageFiles, ACCEPT_IMAGE_ATTR } from './images.js'
-import { Fuzzy } from './fuzzy.jsx'
+import { fileToImage } from './images.js'
 import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } from './mention.js'
-import { IcoChevron, IcoChevronRight, IcoEdit, IcoPlus, IcoSearch, IcoSidebar, IcoUp } from './icons.jsx'
+import { IcoChevronRight, IcoEdit, IcoPlus, IcoSearch, IcoSidebar } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
-import { messagesPaneKey, shouldClearSessionError } from './sessionScope.js'
-import { WorkChip, McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
+import { shouldClearSessionError } from './sessionScope.js'
+import { McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
 import { PurposeSection, DanglingSection, ModelLibraryList, ModelWizard } from './settingsCardsModel.jsx'
 import {
   purposeRows, bindingsPayload, thinkingPayload, draftFromSettings, settingsDirtyScopes,
@@ -50,15 +47,23 @@ import {
 } from './settingsModel.js'
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
-import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
 import { decorateMessages } from './messageDecorate.js'
-import { summarizeChanges, splitByDrift, undoSummaryText, isUndoForSession } from './runChanges.js'
-import { EMPTY_QUEUE, queueFor, isQueueForSession } from './queueState.js'
-import { composerHint } from './composerHint.js'
+import { summarizeChanges, splitByDrift } from './runChanges.js'
+import { EMPTY_QUEUE, queueFor } from './queueState.js'
+import { PASTE_TO_FILE_CHARS } from './composer.jsx'
 import {
   baseTitle, canNotify, notificationBody, permissionText, shouldCountUnseen, titleWithBadge,
 } from './unseen.js'
 import { storageRows, warnCount } from './storageStats.js'
+import { isGoalActive } from './goalCard.js'
+import { useGoal } from './useGoal.js'
+import { NOTICE_KIND } from './notice.js'
+import { useNotice } from './useNotice.js'
+import { NoticeBar } from './noticeBar.jsx'
+import { Composer } from './composer.jsx'
+import { ThreadPane } from './threadPane.jsx'
+import { useDirPicker } from './useDirPicker.js'
+import { NewSessionModal, DirPickerModal } from './dialogs.jsx'
 import { WsRow, SessionRow } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
 import { CatalogSection } from './settingsCatalog.jsx'
@@ -71,12 +76,6 @@ import { ModesSection } from './settingsModes.jsx'
 // ---------------- 主界面 ----------------
 
 // ---------------- 工具调用：紧凑可折叠行 ----------------
-/// 本地时区日期（toISOString 是 UTC，UTC+8 早上 8 点前会显示前一天）
-const fmtLocalDate = (d) =>
-  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-/// 本地时区时间（目录名用；Windows 目录名不允许冒号 → 用短横线分隔）
-const fmtLocalTime = (d) =>
-  [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join('-')
 /// 工作目录显示名：目录名消歧与别名优先的实现见 `wsName.js`（纯函数、有单测）。
 /// 这里仅保留侧栏表格行组件所需的少量视图逻辑。
 
@@ -177,6 +176,9 @@ export default function App() {
   // Typed UI Block：实时运行期间的统一渲染投影；历史 messages 仍作为 LLM/兼容事实源。
   const [blocks, setBlocks] = useState([])
   const blockSeqRef = useRef(0)
+  // 长期目标（goal）的状态机与拉取/开启/停止都在 `useGoal.js`（会话级，含归属判据）。
+  // 这里**不再**平铺六个 useState：它们必须在切会话/新建会话/回合结束三处都复位，
+  // 平铺时漏一处就留下「上一个会话的目标条」（前端没有编译期检查能发现）。
   const [showNew, setShowNew] = useState(false)
   const [showTasks, setShowTasks] = useState(true)     // 侧栏「任务」列表折叠
   const [wsOpen, setWsOpen] = useState({})             // 各工作区分组折叠（默认展开）
@@ -204,17 +206,17 @@ export default function App() {
   const [pluginServers, setPluginServers] = useState([])
   const [pluginBusy, setPluginBusy] = useState('')          // 正在操作的插件名
   const [pluginEditor, setPluginEditor] = useState(null)    // 插件编辑表单：null=关闭；{originalName?, name, url, enabled, vars:[{k,v}]}
-  // 「模式」分区：新建/编辑/删除 `<工作区根>/.coder/modes/<name>.md`。
-  // 目标工作区恒为当前会话那个（与旧工具开关面板同守卫）；用户没开会话时面板给出提示。
+  // 「模式」分区：新建/编辑/删除模式定义文件。**两层载体**：项目级
+  // `<工作区根>/.coder/modes/<name>.md`（只属本工作区）与全局 `<数据目录>/modes/<name>.md`
+  // （所有工作区共用）。目标工作区恒为当前会话那个；全局层不依赖工作区。
   // 注意：清单本身复用输入框模式选择器那份 `modes` 状态（同一份 GET /api/modes 读数，
   // 两处各存一份必然漂移）。这里只新增编辑器需要的那几个。
   const [modeCurrent, setModeCurrent] = useState(null)  // 当前选中模式的完整详情（含 prompt 正文）
   const [modeBusy, setModeBusy] = useState('')          // 分区的读/写在途（'load'|'save'|'delete'|''）
   const [modeErr, setModeErr] = useState('')            // 错误条
   const [modeSaved, setModeSaved] = useState('')        // 保存/删除成功的一行说明
+  const [modeGlobalDir, setModeGlobalDir] = useState('') // 全局层落点（后端下发，供提示/新建路径展示）
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
-  // 网页内置文件夹选择器
-  const [dirPicker, setDirPicker] = useState(null)        // { path, dirs, files, parent, is_root, base, drives, bookmarks, loading, error }
   const [expandedModels, setExpandedModels] = useState({})  // 设置页：各模型卡展开状态（默认全部折叠）
   // 模型用途绑定的**草稿**（与 `settings` 里的 llm_models 分开，因为后端下发的是「已保存值 +
   // 解析视图」，而用户改完未保存时界面必须显示「保存后会怎样」，不能照抄已保存值）。
@@ -224,7 +226,9 @@ export default function App() {
   // 之前 /api/rules 恒 400 时正是这样把缺陷藏了好一阵（见 routes/files.rs::RulesQuery）。
   const [wsRules, setWsRules] = useState(null)              // 设置页「工具与能力」：当前工作区规则列表
   const [wsAgents, setWsAgents] = useState(null)            // 设置页「工具与能力」：当前工作区可用子代理类型
-  const [error, setError] = useState('')
+  // 会话级提示/错误条：数据模型在 `notice.js`，状态与自动消失定时器在 `useNotice.js`，
+  // 展示在 `noticeBar.jsx`。两级语义（提示自动消失 / 错误常驻到手动关闭）见那两个文件。
+  const { notice, setNotice, clearNotice } = useNotice()
   // 局域网鉴权门：任何 API 返回 401 就置位（判定在 api.js，事件名 AUTH_REQUIRED_EVENT）。
   // 之所以不在各调用点分别处理：首屏是并行拉 会话/设置/工具 三批，逐处分支必漏，
   // 漏掉的那处只会显示「加载失败」，而真相只是没输口令。
@@ -364,8 +368,12 @@ export default function App() {
   // 窗口内一律不动作即可根治（窗口通常只有几十毫秒，等下一轮轮询就补上了）。
   const sessionSwitchRef = useRef(false)
   // 失联横幅的转移规则只有一份实现（`connectivity.js`），端到端测试 import 的是同一个它。
-  // `setError` 是 React 状态 setter，跨渲染稳定，故依赖数组留空。
-  const bannerMachine = useMemo(() => createBannerMachine(setError), [])
+  // `setNotice` 由 `useCallback` 固定（跨渲染稳定），失联横幅一律写 error 级：
+  // 它是「后端此刻不可达」的真故障，只是会自愈（`onRecover` 把它主动销毁）。
+  const bannerMachine = useMemo(
+    () => createBannerMachine((v) => setNotice(v, NOTICE_KIND.ERROR)),
+    [setNotice],
+  )
   const everConnectedRef = useRef(false)               // 是否成功访问过后端：用于区分「首次进不去」与「重启后回来」
 
   // ---- 共享打字机队列（提交/恢复共用；tool_start/done 边界等队列排空保持事件顺序） ----
@@ -659,7 +667,8 @@ export default function App() {
       if (r !== false) { probedSessionRef.current = null; return }
       if (probeAction({ probe: r, stillCurrent: currentIdRef.current === sid }) !== 'drop') return
       dropCurrentView(sid)
-      setError('当前会话已在其它设备或标签页中被删除')
+      // 视图已复位，告知即可、不需要用户处理 → 提示级（自动消失）。
+      setNotice('当前会话已在其它设备或标签页中被删除', NOTICE_KIND.INFO)
     })
   }
 
@@ -747,14 +756,17 @@ export default function App() {
     setModeCurrent(null)
     setModeErr('')
     setModeSaved('')
-    if (!cwd) { setModes([]); return }
+    if (!cwd) { setModes([]); setModeGlobalDir(''); return }
     setModeBusy('load')
     try {
       const r = await getModes(cwd)
       setModes(Array.isArray(r?.modes) ? r.modes : [])
+      // 全局层落点由后端下发（不硬编码数据目录），供作用域提示与新建路径展示用。
+      setModeGlobalDir(typeof r?.global_dir === 'string' ? r.global_dir : '')
     } catch (e) {
       // 读失败就清空：宁可列表空着，也不要把上一次的成功读数当成「这个工作区的现状」。
       setModes([])
+      setModeGlobalDir('')
       setModeErr(errorMessage(e, '模式清单读取失败'))
     } finally {
       setModeBusy('')
@@ -776,22 +788,26 @@ export default function App() {
     }
   }
 
-  /// 保存模式（新建或编辑；后端整份覆盖该 .md）。
+  /// 保存模式（新建或编辑；后端整份覆盖该层级的 .md）。`scope` 决定写哪一层（缺省项目级）。
   /// **用响应里的 modes 回填列表**，不只回显草稿——后端可能压缩 description、
   /// 归一 tools 顺序，界面显示的必须是落盘那一份。
-  const saveMode = async (name, payload) => {
+  const saveMode = async (name, payload, scope) => {
     const cwd = currentCwdRef.current || ''
-    if (!cwd || !name) return
+    // 全局层不依赖工作区（cwd 可空）；项目级必须有工作区。
+    if ((!cwd && scope !== 'global') || !name) return
     setModeBusy('save')
     setModeErr('')
     setModeSaved('')
     try {
-      const r = await putMode(cwd, name, payload)
+      const r = await putMode(cwd, name, payload, scope)
       if (Array.isArray(r?.modes)) setModes(r.modes)
       // 回填当前详情（保留服务端算出来的字段：file / source / 内部字段）
       const fresh = await getMode(cwd, name)
       setModeCurrent(fresh)
-      setModeSaved(`已写入 ${r?.file || `.coder/modes/${name}.md`}，改动从下一个任务起生效`)
+      const where = r?.file || (scope === 'global' ? `<数据目录>/modes/${name}.md` : `.coder/modes/${name}.md`)
+      setModeSaved(`已写入 ${where}，改动从下一个任务起生效`)
+      // 作用域变了（全局写会改变输入框选择器的清单无关，但刷新一次更稳）
+      refreshTools()
     } catch (e) {
       setModeErr(errorMessage(e, '保存失败'))
     } finally {
@@ -799,18 +815,19 @@ export default function App() {
     }
   }
 
-  /// 删除该模式的工作区文件（内置模式默认无文件，后端返回 404）。
-  const removeMode = async (name) => {
+  /// 删除该模式在指定作用域层的定义文件（`scope` 缺省项目级；内置无文件时后端返回 404）。
+  const removeMode = async (name, scope) => {
     const cwd = currentCwdRef.current || ''
-    if (!cwd || !name) return
+    if ((!cwd && scope !== 'global') || !name) return
     setModeBusy('delete')
     setModeErr('')
     setModeSaved('')
     try {
-      const r = await deleteMode(cwd, name)
+      const r = await deleteMode(cwd, name, scope)
       if (Array.isArray(r?.modes)) setModes(r.modes)
       setModeCurrent(null)
-      setModeSaved(`已删除 ${r?.file || `.coder/modes/${name}.md`}`)
+      const where = r?.file || (scope === 'global' ? `<数据目录>/modes/${name}.md` : `.coder/modes/${name}.md`)
+      setModeSaved(`已删除 ${where}`)
       // 被删的可能正是当前会话用的模式，输入框选择器的清单要跟着更新
       refreshTools()
     } catch (e) {
@@ -959,38 +976,10 @@ export default function App() {
     blockSeqRef.current = 0
   }
 
-  /// 是否为服务端注入的「非用户主动输入」的 user 消息（⟦ctx⟧ 工作区上下文）。
-  /// 这类消息在 messages 中 role 也是 "user"，定位「本轮用户输入」时必须跳过它们。
-  function isInjectedUserMessage(m) {
-    if (!m || m.role !== 'user') return false
-    return parseContextNotice(m.content) != null
-  }
-
-  // ---------------- 网页内置文件夹选择器（替换系统对话框） ----------------
-  // 路径归一比较 samePath 与工作区显示名逻辑统一在 `wsName.js`（同一份实现，避免规则漂移）。
-  /** 拼接当前目录与子目录名（兼容 Windows 反斜杠与已带尾斜杠的路径） */
-  function joinPath(base, name) {
-    const b = String(base || '').replace(/[\\/]+$/, '')
-    return b ? `${b}\\${name}` : name
-  }
-  async function loadDirs(path) {
-    setDirPicker((d) => ({ ...d, loading: true, error: '' }))
-    try {
-      const r = await listDirs(path)
-      setDirPicker({
-        path: r.path, dirs: r.dirs || [], files: r.files || [], parent: r.parent, is_root: r.is_root,
-        base: r.base || '', drives: r.drives || [], bookmarks: r.bookmarks || [],
-        loading: false, error: '',
-      })
-    } catch (e) {
-      setDirPicker((d) => ({ ...d, loading: false, error: String(e.message || e) }))
-    }
-  }
-  function openDirPicker() {
-    // 空路径交给后端解析为默认基础路径（文档目录）
-    setDirPicker({ path: '', dirs: [], files: [], parent: null, is_root: false, base: '', drives: [], bookmarks: [], loading: true, error: '' })
-    loadDirs('')
-  }
+    // ---------------- 网页内置文件夹选择器（状态机在 useDirPicker.js，对话框在 dialogs.jsx）---------------- // 选定目录 = 建一个新会话（关掉「新建任务」弹窗：它是上一个入口的残留）。
+  const picker = useDirPicker({
+    onPick: (path) => { setShowNew(false); startSession(path) },
+  })
 
   /// 首屏基础数据（工具/技能/MCP/插件/设置/工作区名）。
   ///
@@ -1107,6 +1096,17 @@ export default function App() {
   const jumpToBottomRef = useRef(false)   // 下一次 messages 变化是否为「整体替换」（切换会话/首屏恢复）→ 需多次校正
   // 用户是否贴底。初值 true：会话刚打开时总是贴底（随后 openSession 会强制到底）。
   const atBottomRef = useRef(true)
+  // 上一次看到的 scrollTop：用来判定这次 scroll 事件是**用户往上翻**还是**我们程序性贴底**。
+  //
+  // 为什么需要它（这是「在底部却不再自动滚动」的根因）：
+  // `scrollToBottom` 里的 `scrollTo` 会触发**异步** scroll 事件；其 rAF 回调执行
+  // `refreshAtBottom` 时内容可能又长了（流式 delta），量出的距离 > 阈值 → 把 `atBottomRef`
+  // 打成 false → 之后所有增长都不再跟随。实测连续追加 12 帧时，从第 3 帧起距离一路涨到
+  // 1184px 再也没回来。
+  // 判据：**程序性贴底只会让 scrollTop 变大**（滚到新的 scrollHeight），**只有用户往上翻才会让
+  // scrollTop 变小**。因此「scrollTop 未变小」一律不改判贴底状态——既不误伤程序性滚动，
+  // 又能在用户真的往回翻时正确停止跟随。
+  const lastScrollTopRef = useRef(0)
   /// 读取 .messages 容器的滚动度量（无容器时返回 null）。
   const readScrollMetrics = () => {
     const container = bottomRef.current?.closest('.messages')
@@ -1117,10 +1117,14 @@ export default function App() {
       clientHeight: container.clientHeight,
     }
   }
-  /// 重新测量并更新「是否贴底」。任何滚动（用户滚动 / 程序性滚动）后都应调用。
-  const refreshAtBottom = () => {
+  /// 重新测量并按**用户是否往回翻**更新贴底状态。见 `scrollStick.js::nextAtBottom`。
+  const refreshAtBottom = (prevTop) => {
     const m = readScrollMetrics()
-    if (m) atBottomRef.current = isAtBottom(m)
+    if (!m) return
+    const next = nextAtBottom(m, prevTop)
+    // `null` = 不改判（程序性滚动 / 内容增长，保持原状态）。
+    if (next !== null) atBottomRef.current = next
+    lastScrollTopRef.current = m.scrollTop
   }
   const scrollToBottom = (instant) => {
     const el = bottomRef.current
@@ -1134,6 +1138,7 @@ export default function App() {
       container.scrollTo({ top: container.scrollHeight, behavior: 'auto' })
       // 程序性贴底后，用户显然处于「贴底」状态：立刻固化，供下一次追加判断使用。
       atBottomRef.current = true
+      lastScrollTopRef.current = container.scrollTop
     }
     run()
     if (instant) {
@@ -1152,26 +1157,27 @@ export default function App() {
   }
   // 监听消息区滚动：持续维护 atBottomRef。
   //
-  // 处理分两条**不同时机**的路径（这是本 effect 的关键设计，勿合并成一条）：
-  // 1) **同步**判定「用户已经贴底」→ 立刻置 `atBottomRef = true`。
-  //    必须同步：内容随时可能在下一帧增长（流式 delta），若把这一步也丢进 rAF，
-  //    就会出现「用户刚滚到底、新内容就到了」时读到**过期**的 false → 不跟随（主路径坏掉）。
-  //    已实测：把置位放到 rAF 里，会让「滚到底后立刻增长」被判定为不跟随。
-  // 2) **异步**（rAF 合并）判定「用户离开底部」→ 置 false。
-  //    这一步只依赖用户主动滚动，晚一帧无害，且能避免每帧多次读 scrollHeight 触发重排。
-  // 注意异步那条必须重新测量而不是无条件置 false：同步那条已把「仍贴底」置为 true，
-  // 异步回调若无条件覆盖，就会把合法贴底状态又打回 false。
+  // **同步**判定「用户已经贴底」→ 立刻置 `atBottomRef = true`（保证「滚到底 + 紧接内容增长」
+  // 能正确跟随；丢进 rAF 会读到过期值）。
+  // **异步**（rAF 合并）判定「用户离开底部」→ 交给 `refreshAtBottom`，且它只在
+  // 「scrollTop 真的变小」时才改判 false（见其文档：程序性贴底/内容增长都会让 scrollTop 变大，
+  // 若据此判成「用户在看历史」就会关掉自动滚动）。
   useEffect(() => {
     const container = bottomRef.current?.closest('.messages')
     if (!container) return undefined
     let raf = 0
+    lastScrollTopRef.current = container.scrollTop
     const onScroll = () => {
-      // ① 同步：贴底即刻生效（保证「滚到底 + 紧接内容增长」能正确跟随）
+      // ① 同步：贴底即刻生效
       const m = readScrollMetrics()
-      if (m && isAtBottom(m)) atBottomRef.current = true
-      // ② 异步：离开底部延后确认
+      if (m && isAtBottom(m)) {
+        atBottomRef.current = true
+        lastScrollTopRef.current = m.scrollTop
+      }
+      // ② 异步：离开底部延后确认（refreshAtBottom 内部按 scrollTop 是否变小判定）
       if (raf) return
-      raf = requestAnimationFrame(() => { raf = 0; refreshAtBottom() })
+      const prevTop = lastScrollTopRef.current
+      raf = requestAnimationFrame(() => { raf = 0; refreshAtBottom(prevTop) })
     }
     container.addEventListener('scroll', onScroll, { passive: true })
     // 容器尺寸变化（窗口缩放/侧栏折叠/输入框变高）会改变 clientHeight，
@@ -1281,12 +1287,8 @@ export default function App() {
     setPastes((prev) => prev.filter((_, j) => j !== i))
   }
 
-  /// 剪贴板大文本落盘阈值（字符数）：超过则写入 .coder/tmp 临时文件并显示为「文本附件」，
-  /// 避免长文本（日志/代码/文档）把输入框撑满。
-  const PASTE_TO_FILE_CHARS = 1200
-
   /// 把超长粘贴文本写入工作区临时文件（后端 /api/paste），成功后作为附件显示在输入框上方。
-  /// 返回是否有内容被落盘（true 时调用方应阻止默认粘贴）。
+  /// 返回是否有内容被落盘（true 时调用方应阻止默认粘贴）。阈值 `PASTE_TO_FILE_CHARS` 与输入区同源。
   async function maybeSaveLargePaste(text) {
     if (!current || !text || text.length <= PASTE_TO_FILE_CHARS) return false
     try {
@@ -1305,7 +1307,7 @@ export default function App() {
     if (!list.length) return
     const results = await Promise.all(list.map(fileToImage))
     const err = results.find((r) => r && r.error)
-    if (err) setError(err.error)
+    if (err) setNotice(err.error)
     const ok = results.filter((r) => r && r.data)
     if (ok.length) setImages((prev) => [...prev, ...ok])
   }
@@ -1482,7 +1484,7 @@ export default function App() {
           // 强调：这是**业务状态**（任务真的没做完），不是失联，不自动消失
           terminalStatusRef.current = latest.status || 'interrupted'
           handleRunEnd(turnNo, turnId, sid, epoch)
-          setError(latest.error
+          setNotice(latest.error
             ? `上次任务已中断：${latest.error}`
             : '上次任务已中断（可能因进程重启或长时间无进展被回收）；可直接重新发送该消息继续')
           break
@@ -1626,7 +1628,7 @@ export default function App() {
     setMentionItems([])
     // 错误条：上一个会话的业务错误（如「上次任务已中断」）不属于新会话；
     // 但**失联横幅不能清**（状态机只在首次失败时写文案，外部清掉就再也不会回来）。
-    if (shouldClearSessionError({ offline: bannerMachine.isOffline() })) setError('')
+    if (shouldClearSessionError({ offline: bannerMachine.isOffline() })) clearNotice()
   }
 
   async function openSession(s) {
@@ -1659,6 +1661,9 @@ export default function App() {
     setQueue(EMPTY_QUEUE)   // 切会话先清空队列面板，随后按**目标会话**拉取
     setQueueEdit(null)      // 行内编辑态属于刚离开的那条条目，随队列一并收起
     refreshQueue(s.id)   // 必须显式传 s.id：此刻 currentIdRef 还是上一个会话的 id
+    // 长期目标同理：先清空（不跨会话残留），再按**目标会话**拉取。
+    goalCtl.reset()
+    goalCtl.refresh(s.id)
     // 撤销入口必须能跨刷新/重开会话恢复：任务结束那一刻没盯着看的人，回来也该能撤销
     // 上一条改动（后端只挑「已结束」的最近一次改动，运行中的任务不会从这里冒出来）。
     getSessionLastChanges(s.id)
@@ -1696,7 +1701,7 @@ export default function App() {
         // 最近一次任务被中断：历史里不会带任何提示（事件已回收），会话看上去只是
         // 「说到一半就没了」。这里显式告知，让用户知道该重发而不是以为模型就答完了。
         if (ar?.run?.status === 'interrupted') {
-          setError(`上次任务已中断：${ar.run.error || '可能因进程重启或长时间无进展被回收'}；可直接重新发送该消息继续`)
+          setNotice(`上次任务已中断：${ar.run.error || '可能因进程重启或长时间无进展被回收'}；可直接重新发送该消息继续`)
         }
       }
     } catch (e) { if (sessionEpochRef.current === myEpoch) handleErr(e) }
@@ -1743,6 +1748,8 @@ export default function App() {
       setUndoInfo(null); setUndoNote(''); setUndoOpen(false)
       setQueue(EMPTY_QUEUE)
       setQueueEdit(null)
+      // 长期目标同理：新会话不得挂着上一个会话的目标条（那个目标属于它自己的会话）。
+      goalCtl.reset()
     } catch (e) { handleErr(e) }
   }
 
@@ -2168,6 +2175,9 @@ export default function App() {
       // 回合结束 → 队列可能已被后端自动推进（下一个任务开始 / 剩余数变化），刷新队列面板。
       // 显式传 sid：不读此刻可能已被切走的 currentIdRef。
       refreshQueue(sid)
+      // 回合结束 → 目标可能已推进（轮数 +1 / 归档为 completed / failed）。
+      // 刷新目标条，让「第 N/M 轮」「已达成」与后端一致；显式传 sid。
+      goalCtl.refresh(sid)
       if (sid) {
         // 回合结束 → 重新拉取权威汇总（含子代理子会话消耗，流式期间不可见）
         getSessionTokens(sid).then((t) => {
@@ -2203,7 +2213,7 @@ export default function App() {
     cancelRequestedRef.current = false
     replayingRunRef.current = false
     const { contentWithRefs, images: pendingImages } = composeContent()
-    setInput(''); setImages([]); setPastes([]); setBusy(true); setError(''); setMention(null)
+    setInput(''); setImages([]); setPastes([]); setBusy(true); clearNotice(); setMention(null)
     // 同步清空当前会话草稿（发送后输入区状态即草稿状态，避免切走再回来又冒出已发送内容）
     if (current.id) delete draftsRef.current[current.id]
     lastEventAtRef.current = Date.now()
@@ -2331,9 +2341,9 @@ export default function App() {
         : ''
       setUndoNote(parts.length ? `已撤销：${parts.join('、')}${keptNote}` : '本次任务没有可撤销的改动')
       const failed = rows.filter((x) => x.status === 'errored')
-      if (failed.length) setError(`撤销未全部完成：${failed[0].error || ''}（点击关闭）`)
+      if (failed.length) setNotice(`撤销未全部完成：${failed[0].error || ''}`)
     } catch (e) {
-      setError(`撤销失败：${String(e.message || e)}`)
+      setNotice(`撤销失败：${String(e.message || e)}`)
     }
   }
 
@@ -2397,17 +2407,19 @@ export default function App() {
     }
     if (!runId) {
       // 后端确认没有活跃 run：本端 busy 是陈旧状态 → 立刻按终态收尾，并如实告知。
+      // 这是「状态已刷新」的通知，不是故障 → 提示级（自动消失）。
       handleRunEnd(turnNoRef.current, Date.now(), sid, sessionEpochRef.current)
-      setError('当前没有正在运行的任务（状态已刷新）')
+      setNotice('当前没有正在运行的任务（状态已刷新）', NOTICE_KIND.INFO)
       return
     }
     try {
+      // 停止成功**不弹提示**（用户自己按的按钮，不必再告诉他一次）：
+      // 反馈在按钮本身与终态上——`busy` 复位、发送按钮回来、消息流收到终态事件。
       await cancelRun(runId)
-      setError('已发送停止请求，正在终止任务…')
     } catch (e) {
       // 取消请求失败：不得乐观复位（否则用户以为停了、实际还在跑）。如实报错并保留停止按钮。
       cancelRequestedRef.current = false
-      setError(`停止请求发送失败：${String(e.message || e)}`)
+      setNotice(`停止请求发送失败：${String(e.message || e)}`)
       return
     }
     setBusy(false) // 协作式取消已送达；最终由 handleRunEnd 确认
@@ -2435,7 +2447,7 @@ export default function App() {
       insertAnchor: anchor,
       images: pendingImages.length ? JSON.stringify(pendingImages) : undefined,
     }])
-    setInput(''); setImages([]); setPastes([]); setMention(null); setError('')
+    setInput(''); setImages([]); setPastes([]); setMention(null); clearNotice()
     if (current.id) delete draftsRef.current[current.id]
     jumpToBottomRef.current = true
     try {
@@ -2447,7 +2459,7 @@ export default function App() {
       // 失败（如任务刚结束 → 409）：撤回乐观气泡并提示改用普通发送
       setMessages((m) => m.filter((x) => x.id !== localId))
       setInput(contentWithRefs)
-      setError(`${String(e.message || e)}（任务可能已结束，请用发送按钮提交）`)
+      setNotice(`${String(e.message || e)}（任务可能已结束，请用发送按钮提交）`)
     }
   }
 
@@ -2455,7 +2467,7 @@ export default function App() {
   async function handleQueue() {
     if (!current || !hasInput) return
     const { contentWithRefs, images: pendingImages } = composeContent()
-    setInput(''); setImages([]); setPastes([]); setMention(null); setError('')
+    setInput(''); setImages([]); setPastes([]); setMention(null); clearNotice()
     if (current.id) delete draftsRef.current[current.id]
     try {
       await queueChat(current.id, contentWithRefs, pendingImages, modePayloadValue)
@@ -2528,6 +2540,16 @@ export default function App() {
       setQueue(queueFor(target, r.queue))
     } catch { /* 忽略：队列面板非关键路径 */ }
   }
+
+  // ---- 长期目标（goal）：状态机在 `useGoal.js`，本条只是把它接到本组件的会话语境上 ----
+  // 传 ref 而不是具体值：刷新/开启都需要「此刻的会话 id」与「发起时的代际」，
+  // 而这两个都是会变的（闭包里拿到的是渲染那一刻的快照）。
+  const goalCtl = useGoal({
+    currentIdRef,
+    sessionEpochRef,
+    onSessionsChanged: refreshSessions,
+    onError: handleErr,
+  })
 
   async function openSettings() {
     // 带上当前工作区：后端才能列出该工作区的**自定义**子代理类型供绑定模型
@@ -2765,7 +2787,7 @@ export default function App() {
   // 带上分区名：草稿是整页共用的，站在别的分区时看不见模型分区里改了什么。
   const dirtyText = dirtyScopes.map((k) => (settingsItem(k) || {}).label).filter(Boolean).join('、')
   // 只有这两个分区的字段是「改完要点保存」的（其余分区改一下即时生效）。
-  const draftTab = settingsTab === 'model' || settingsTab === 'general'
+  const draftTab = settingsTab === 'model' || settingsTab === 'general' || settingsTab === 'goal'
   // 保存条的左半边文案：全页唯一一处回答「现在到底有没有没保存的东西」。
   // 分支顺序就是优先级——读不到基线时**不能说「没有改动」**，那是在拿猜测报告事实。
   const draftStatus = !settingsSaved
@@ -2876,6 +2898,15 @@ export default function App() {
   // 依赖 `messages`（而非 `messages.length`）：`setMessages` 在真正变更时会换数组引用，
   // 未变更时保持原引用，因此缓存既不会漏更新，也不会在无关 state 变化时失效。
   const decorated = useMemo(() => decorateMessages(messages), [messages])
+
+  // 提示/错误条（失联横幅 / 业务错误 / 状态提示）：贴在**输入区正上方**，与撤销条、
+  // 队列条同列同宽 —— 不再用 `position:absolute` 盖在输入区上（旧实现铺满底部、
+  // 长错误文案能吃掉半个屏幕）。
+  //
+  // 为什么两个分支各渲染一次而不是只写在 `</main>` 前：写在那里会落到**输入区之下**
+  // （同级的下一个兄弟是 `.composer-wrap`）。无会话的空状态页同样会出失联横幅，所以
+  // 那个分支也需要它 —— 元素只定义一次，两个位置引用同一个变量。
+  const noticeBar = <NoticeBar notice={notice} onClose={clearNotice} />
 
   return (
     <div className="layout">
@@ -3056,479 +3087,84 @@ export default function App() {
                 这是「新会话里不能出现上一个会话的残留内容」的结构保证：残留节点无论什么
                 来历（React 自己的、或外部脚本/浏览器扩展插进去的），都随子树一起被摘掉。
                 key 只在会话 id 变化时变，所以同一会话内的流式重渲染不受影响。 */}
-            <div className="messages" key={messagesPaneKey(current?.id)}>
-              <div className="messages-inner">
-                {busy && blocks.length > 0 ? (() => {
-                  // 只保留到「本轮用户输入」为止的历史，其后由 blocks（本轮实时渲染）接续。
-                  // 关键：必须跳过服务端注入的 ⟦ctx⟧ / ⟦mode:…⟧ 等 user 角色的通知消息，
-                  // 否则「最后一条 user」会落在通知上，导致真正的用户输入被截断在视图之外（任务结束后才出现）。
-                  // 同样跳过「本轮中途插入」的消息（mid_turn）：它属于**本轮之后**的上下文，
-                  // 若被当成 lastUser，插入的气泡会出现在本轮输出之前，看起来像是它的结果。
-                  let lastUser = -1
-                  for (let i = messages.length - 1; i >= 0; i--) {
-                    const m = messages[i]
-                    if (m.role === 'user' && !isInjectedUserMessage(m) && !m.mid_turn) { lastUser = i; break }
-                  }
-                  let end = lastUser >= 0 ? lastUser + 1 : messages.length
-                  // 顺带带上紧随本轮用户输入之后、首条 assistant/tool 之前注入的通知消息（保持卡片可见）
-                  while (end < messages.length) {
-                    const m = messages[end]
-                    if (m.role === 'user' && isInjectedUserMessage(m)) { end++; continue }
-                    break
-                  }
-                  // 直接用 `decorated`（= decorateMessages(messages) 的缓存结果）切片，
-                  // 不再重新跑一次 decorateMessages，去掉每次重渲染的重复解析。
-                  // 本轮中途插入的消息：按 insertAnchor（插入时刻已产生的 block 数）钉在对应
-                  // block 之后渲染 —— 这样它像普通历史消息一样落位在对话流里，本轮其后新产生的
-                  // block 接在它下面，不再一直挂在底部。anchor 缺失（旧记录/恢复重放）回退到末尾。
-                  const mids = messages.filter((m) => m.mid_turn)
-                  // 锚点有效区间 [0, blocks.length]：超界（恢复重放后 block 变少）或无锚点的
-                  // 消息归入 tail 兜底渲染，避免因 clamp 导致重复或丢失。
-                  const anchorValid = (m) => typeof m.insertAnchor === 'number'
-                    && m.insertAnchor >= 0 && m.insertAnchor <= blocks.length
-                  const midsAfter = (n) => mids.filter((m) => anchorValid(m) && m.insertAnchor === n)
-                  const midsTail = mids.filter((m) => !anchorValid(m))
-                  const renderMid = (m) => <MessageView key={m.id} msg={m} />
-                  return <>
-                    {decorated.slice(0, end).map((m) => <MessageView key={m.id} msg={m} />)}
-                    {midsAfter(0).map(renderMid)}
-                    {blocks.map((block, i) => (
-                      <React.Fragment key={block.id}>
-                        <BlockRenderer block={block} blocks={blocks} />
-                        {midsAfter(i + 1).map(renderMid)}
-                      </React.Fragment>
-                    ))}
-                    {/* 无法定位锚点的插入消息：兜底排在实时 blocks 之后 */}
-                    {midsTail.map(renderMid)}
-                  </>
-                })() : decorated.map((m) => (
-                  <MessageView key={m.id} msg={m} />
-                ))}
-                {messages.length === 0 && blocks.length === 0 && <div className="empty">开始你的第一个任务 →</div>}
-                <div ref={bottomRef} />
-              </div>
-
-            </div>
-            {/* 底部固定阶段状态条：仅当活跃气泡为空时显示（有文字流出自动隐去） */}
-            <WorkChip phase={phaseActive} visible={activeEmpty} />
-            {/* 只读回合的常驻标记：与 WorkChip 不同，它在整段回合里都在（文字流出后仍需
-                让人确认「这一条不会改我的文件」）。来源是 run.mode，不是输入框开关。 */}
-            {planActive && (
-              <div className="plan-flag">🔒 只读回退 — 本任务只查证、给方案，不写文件也不执行命令</div>
-            )}
-            {/* 工作区目录已不存在：这条比只读标记更基础——它解释**为什么**只读，
-                并且是会话级事实（不随回合开始/结束变化），所以放在只读标记之外单独常驻。
-                单独说一句「只读」不够：用户会去设置里找那个开关，而这件事他关不掉。 */}
-            {wsMissing && (
-              <div className="ws-missing-flag" title={current?.cwd}>
-                <span className="wm-ico">🗂</span>
-                <span>{wsMissingNote(current.cwd)}</span>
-              </div>
-            )}
-            {/* 上一条任务的文件改动 → 撤销入口。只有后端确认「有可恢复项」时才出现，
-                并且只属于刚刚那一条 run（切会话 / 开新回合即清空）。 */}
-            {isUndoForSession(undoInfo, current?.id) && !busy && (
-              <div className="undo-bar">
-                <div className="ub-row">
-                  <span className="ub-text">
-                    {undoSummaryText(undoInfo)}
-                  </span>
-                  <button
-                    type="button"
-                    className="ub-toggle"
-                    onClick={() => setUndoOpen((v) => !v)}
-                  >
-                    {undoOpen ? '收起' : '查看文件'}
-                  </button>
-                  <button type="button" className="ub-btn" onClick={() => handleUndoChanges()}>
-                    ↩ 撤销改动
-                  </button>
-                  {/* 有文件此后又被改过时，必须给一条「不吃掉那些改动」的出路；
-                      只报后果而不给选项，等于把人逼回「要么全撤、要么手工拷」。 */}
-                  {undoInfo.drifted > 0 && undoInfo.unchanged > 0 && (
-                    <button
-                      type="button"
-                      className="ub-btn alt"
-                      title={`只撤销这 ${undoInfo.unchanged} 个此后没被人改过的文件，另外 ${undoInfo.drifted} 个原样保留`}
-                      onClick={() => handleUndoChanges(true)}
-                    >
-                      ↩ 只撤未变的 {undoInfo.unchanged} 个
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="ub-dismiss"
-                    title="留着改动，关闭这条提示"
-                    onClick={() => setUndoInfo(null)}
-                  >
-                    ✕
-                  </button>
-                </div>
-                {/* 点撤销=覆盖磁盘，所以清单必须在**按下之前**就能看到，而不是事后解释。 */}
-                {undoOpen && (
-                  <ul className="ub-files">
-                    {undoInfo.files.map((f) => (
-                      <li key={f.path} className={f.recoverable ? '' : 'skip'} title={f.path}>
-                        <span className="uf-name">{f.name || f.path}</span>
-                        {!!f.dir && <span className="uf-dir">{f.dir}</span>}
-                        {/* 三态各有说法：`被改过` 是必须按下之前就看到的后果，`未变` 说明撤销
-                            对它无效（空操作），而 null（后端判不了/没镜像）什么都不标——不猜。 */}
-                        {f.willChange === true && (
-                          <span className="uf-drift" title="任务之后这个文件又被改过，撤销会覆盖掉那些改动">被改过</span>
-                        )}
-                        {f.willChange === false && (
-                          <span className="uf-same" title="当前内容与任务开始前一致，撤销对它是什么都不会做的事">未变</span>
-                        )}
-                        <span className="uf-kind">{f.label}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-            {undoNote && !busy && (
-              <div className="undo-note">{undoNote}</div>
-            )}
-            {/* 上下文压缩的一行说明：折叠了几条 / 为什么没压成 / 为什么失败。
-                **不按 busy 隐藏**（与撤销说明相反）：压缩是会话级的一次性事实，
-                新任务开始不会让它变成假话——上下文确实已经变小了；而失败原因更该一直
-                留到用户看见为止（他得据此判断「是有任务在跑」还是「模型没配好」）。
-                文字走 `compactNoteText`：失败信息住在 `error` 字段里，只读 `note`
-                就会让失败变成静默失败（点完按钮界面毫无反应，只有 title 里有原因）。
-                可点掉。归属仍按会话判定，不跨会话残留。 */}
-            {isCompactNoteForSession(compact, current?.id) && (
-              <div
-                className={`undo-note compact-note ${compact.error ? 'is-error' : ''}`}
-                title="点击关闭这条说明"
-                onClick={() => setCompact((st) => ({ ...st, note: '', error: '' }))}
-              >
-                {compactNoteText(compact)}
-              </div>
-            )}
-            {/* 待执行队列：当前任务完成后自动依次执行（FIFO）。可撤销尚未开始的任务。
-                **只在它自己那条会话里显示**：队列是会话级的，而拉取是异步的，旧会话的响应
-                可能晚于切会话那一刻到达（切换时清空发生在请求之前，挡不住）。归属判据由渲染处
-                自己验，与撤销条（isUndoForSession）同一手法。 */}
-            {isQueueForSession(queue, current?.id) && queue.items.length > 0 && (
-              <div className="queue-bar">
-                <span className="qb-label">待执行 {queue.items.length}</span>
-                <div className="qb-list">
-                  {queue.items.map((q, i) => (
-                    <div className="qb-item" key={q.id}>
-                      <span className="qb-idx">{i + 1}</span>
-                      {q.mode === 'plan' && (
-                        <span className="qb-mode" title="该任务以只读模式执行：只查不改">只读</span>
-                      )}
-                      {queueEdit?.id === q.id ? (
-                        /* 行内编辑：Enter 保存 · Shift+Enter 换行 · Esc 取消。
-                           用 textarea 而不是 input —— 任务正文常常是多行的（列表、代码片段），
-                           单行框会把换行悄悄吃掉，而换行对模型是有意义的。
-                           编辑期间不渲染 ✎/✕：同一行里三个按钮在手机上必然点错。 */
-                        <>
-                          <textarea
-                            className="qb-edit"
-                            autoFocus
-                            rows={2}
-                            value={queueEdit.text}
-                            placeholder="修改这条待执行任务（Enter 保存 · Shift+Enter 换行）"
-                            onChange={(e) => setQueueEdit({ id: q.id, text: e.target.value })}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveQueueEdit() }
-                              else if (e.key === 'Escape') { e.preventDefault(); setQueueEdit(null) }
-                            }}
-                          />
-                          <button type="button" className="qb-act edit" title="保存修改（Enter）"
-                            aria-label="保存待执行任务的修改"
-                            disabled={!queueEdit.text.trim()} onClick={saveQueueEdit}>✓</button>
-                          <button type="button" className="qb-act" title="取消修改（Esc）"
-                            aria-label="取消修改待执行任务"
-                            onClick={() => setQueueEdit(null)}>✕</button>
-                        </>
-                      ) : (
-                        <>
-                          <span className="qb-text" title={q.content}>{q.content}</span>
-                          <button type="button" className="qb-act edit" title="修改这条待执行任务的内容"
-                            aria-label="修改待执行任务" onClick={() => beginQueueEdit(q)}>✎</button>
-                          <button type="button" className="qb-act del" title="撤销该任务"
-                            aria-label="撤销待执行任务" onClick={() => handleUnqueue(q.id)}>✕</button>
-                        </>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-            <div className="composer-wrap">
-              <div
-                className={`composer ${dragOver ? 'drag-over' : ''}`}
-                onDragOver={(e) => { e.preventDefault(); if (!dragOver) setDragOver(true) }}
-                onDragLeave={(e) => {
-                  // 仅当真正离开 composer（而非内部子元素间移动）时清除高亮
-                  if (!e.currentTarget.contains(e.relatedTarget)) setDragOver(false)
-                }}
-                onDrop={(e) => {
-                  e.preventDefault(); setDragOver(false)
-                  addImageFiles(pickImageFiles(e.dataTransfer))
-                }}
-              >
-                {images.length > 0 && (
-                  <div className="composer-images">
-                    {images.map((im, i) => (
-                      <div key={i} className="ci-thumb" title="点击图片可放大预览">
-                        <img src={im.url} alt="待发送图片" onClick={() => window.open(im.url, '_blank')} />
-                        <span className="ci-del" title="移除" onClick={() => removeImage(i)}>×</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {pastes.length > 0 && (
-                  <div className="composer-pastes">
-                    {pastes.map((p, i) => (
-                      <div key={p.path + i} className="cp-chip" title={`${p.path}（${p.bytes} 字节）`}>
-                        <span className="cp-ico">📄</span>
-                        <span className="cp-name">{p.path.split('/').pop()}</span>
-                        <span className="cp-size">{p.bytes > 1024 ? `${(p.bytes / 1024).toFixed(1)}KB` : `${p.bytes}B`}</span>
-                        <span className="cp-del" title="移除" onClick={() => removePaste(i)}>×</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {mention && mentionItems.length > 0 && (
-                  <div className="mention-pop">
-                    {mentionItems.map((it, i) => (
-                      <div
-                        key={it.key}
-                        className={`mention-item ${i === mentionIdx ? 'active' : ''}`}
-                        onMouseDown={(e) => { e.preventDefault(); applyMention(it) }}
-                        onMouseEnter={() => setMentionIdx(i)}
-                      >
-                        <span className="mi-kind">{it.kind}</span>
-                        <span className="mi-title">{it.hl && it.hl.length ? <Fuzzy text={it.title} idx={it.hl} /> : it.title}</span>
-                        {it.sub && <span className="mi-sub">{it.sub}</span>}
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <textarea
-                  ref={taRef}
-                  value={input}
-                  rows={2}
-                  placeholder={composerHint({ busy, narrow: narrowScreen })}
-                  onChange={(e) => {
-                    setInput(e.target.value)
-                    setMention(detectMention(e.target.value, e.target.selectionStart))
-                    setMentionIdx(0)
-                  }}
-                  onKeyDown={(e) => {
-                    if (mention && mentionItems.length > 0) {
-                      if (e.key === 'ArrowDown') { e.preventDefault(); setMentionIdx((i) => (i + 1) % mentionItems.length); return }
-                      if (e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i - 1 + mentionItems.length) % mentionItems.length); return }
-                      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); applyMention(mentionItems[mentionIdx]); return }
-                      if (e.key === 'Escape') { setMention(null); return }
-                    }
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault()
-                      // 运行中：Enter = 排队（当前任务完成后自动开始下一个）；
-                      //         Ctrl+Enter = 插入（把内容并入当前任务，纠偏/补充）。
-                      // 空闲：Enter = 发送。
-                      if (busy) {
-                        if (e.ctrlKey || e.metaKey) handleInsert()
-                        else handleQueue()
-                      } else {
-                        handleSend()
-                      }
-                    }
-                  }}
-                  onBlur={() => setTimeout(() => setMention(null), 150)}
-                  onPaste={(e) => {
-                    // 粘贴图片：剪贴板中截取的图/复制来的图片文件（PNG 等）。
-                    // 用 pickImageFiles 兼容 File.type 为空（截图工具/Office 等来源）的形态。
-                    const files = pickImageFiles(e.clipboardData)
-                    if (files.length) {
-                      e.preventDefault()   // 仅拦截图片粘贴；纯文本粘贴仍走默认行为
-                      addImageFiles(files)
-                      return
-                    }
-                    // 大文本粘贴：超过阈值 → 落盘为 .coder/tmp 临时文件并显示为文本附件，
-                    // 不让长文本塞满输入框。落盘成功则阻止默认粘贴；失败回退默认行为。
-                    const text = e.clipboardData?.getData('text/plain') || ''
-                    if (text.length > PASTE_TO_FILE_CHARS) {
-                      e.preventDefault()
-                      maybeSaveLargePaste(text)
-                    }
-                  }}
-                />
-                <div className="composer-bar">
-                  {/* 附件按钮（“+”）：移动端无法粘贴/拖拽图片，必须提供显式的点按入口。
-                      桌面端同样可用（等价于「粘贴/拖拽图片」这条既有链路）。 */}
-                  <input
-                    ref={fileRef}
-                    type="file"
-                    accept={ACCEPT_IMAGE_ATTR}
-                    multiple
-                    className="attach-input"
-                    onChange={(e) => {
-                      addImageFiles(e.target.files)
-                      e.target.value = ''   // 复位：同一文件可再次选择
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="icon-btn attach-btn"
-                    title="添加图片（从相册/文件选择）"
-                    aria-label="添加图片"
-                    onClick={() => fileRef.current?.click()}
-                  >
-                    <IcoPlus size={16} />
-                  </button>
-                  <span className="bar-hint">
-                    <span className="hint-key" title="引用工作目录中的文件" onClick={() => insertTrigger('@')}>@ 引用文件</span>
-                    {' · '}
-                    <span className="hint-key" title="调用技能" onClick={() => insertTrigger('/')}>/ 调用技能</span>
-                  </span>
-                  <span className="spacer" />
-                  {/* 手动压缩上下文：把早期对话折叠成摘要，腾出上下文。
-                      与自动压缩同一条后端链路（同一摘要提示词、同一落库入口），
-                      所以检查点形状与自动产生的逐字节同构，不额外发明第二套压缩。
-
-                      运行中禁用不是「保守」，而是如实反映后端约束：agent 手里握着
-                      一份内存消息表，此刻改库会让它和 DB 分叉（下一轮把已取代的行又发一遍）。
-                      判据与文案的唯一实现见 `compactContext.js`。 */}
-                  {(() => {
-                    const cs = compactButtonState(compact, {
-                      busy,
-                      hasSession: !!current?.id,
-                    })
-                    return (
-                      <button
-                        type="button"
-                        className={`mode-chip compact-chip ${compact.phase === 'running' ? 'on' : ''}`}
-                        disabled={!cs.enabled}
-                        title={compactTooltip(compact, { busy, hasSession: !!current?.id })}
-                        onClick={() => { handleCompact() }}
-                      >
-                        <span className="mc-ico">{compact.phase === 'running' ? '⏳' : '🗜'}</span>
-                        <span>{compact.phase === 'running' ? '压缩中' : '压缩上下文'}</span>
-                      </button>
-                    )
-                  })()}
-                  {/* 压缩结果的一行说明不放在这里（composer-bar 窄屏已经很挤），
-                      它与撤销说明同类，渲染在消息区下方那一行（见 `compact-note`）。 */}
-                  {/* 模式选择器（模式系统）——影响**下一条**提交/排队的任务。
-
-                      语义（与后端一致）：**会话开始前**可选，**开始后锁定**（`modeState.selectable`）。
-                      模式在任何工作区都可用：`.coder/system.md` 只替换 system 段的身份，
-                      模式的专属指令住在 context 段，两者互不冲突。
-
-                      为什么用原生 <select> 而不是自画下拉：选项由后端下发（`GET /api/modes`），
-                      个数与文案会随工作区自定义模式变；原生控件在窄屏与键盘可达性上都不用另写。 */}
-                  {modes.length > 0 && (
-                    <label
-                      className={`mode-select ${modeState.selectable ? '' : 'locked'}`}
-                      title={modeState.selectable ? '选择本会话的工作模式（开始后锁定）' : modeReason}
-                    >
-                      <span className="ms-ico">{modeState.locked ? '🔒' : '⚙'}</span>
-                      <select
-                        value={modeCur}
-                        disabled={!modeState.selectable}
-                        onChange={(e) => {
-                          const v = e.target.value === 'default' ? '' : e.target.value
-                          setModeSel(v)
-                        }}
-                      >
-                        {modeState.options.map((m) => (
-                          <option key={m.name} value={m.name}>
-                            {modeLabel(m.name)}{modeSuffix(m)}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  )}
-                  {/* 模型切换：独立下拉，直接切换并持久化，不打开设置页 */}
-                  <div className="picker" ref={pickerRef}>
-                    <button
-                      type="button"
-                      className={`picker-btn model ${modelPickerOpen ? 'open' : ''}`}
-                      title={activeModel?.base_url || '切换模型'}
-                      onClick={() => setModelPickerOpen((v) => !v)}
-                    >
-                      <span className="pk-ico">✦</span>
-                      <span className="pk-text">{modelLabel}{sessionModelOverride ? ' *' : ''}</span>
-                      <IcoChevron size={11} />
-                    </button>
-                    {modelPickerOpen && (
-                      <div className="picker-pop model-pop">
-                        <div className="pk-head">
-                          <span className="pk-head-title">切换模型</span>
-                          <span className="pk-count">{(settings?.llm_models || []).length}</span>
-                        </div>
-                        <div className="pk-sub" title="模型选择按会话隔离：此处只影响当前会话">
-                          {current ? `仅作用于当前会话（${sessionModelOverride ? '已独立指定' : '跟随全局'}）` : '未进入会话：设置为全局默认'}
-                        </div>
-                        <div className="pk-list">
-                          {(settings?.llm_models || []).map((m) => {
-                            const enabled = !!m.base_url?.trim()
-                            return (
-                              <button
-                                type="button"
-                                key={m.name || m.model || m.base_url}
-                                className={`pk-item ${effectiveModelName === m.name ? 'active' : ''}`}
-                                title={m.base_url || ''}
-                                onClick={() => switchModel(m.name)}
-                              >
-                                <span className={`pk-dot ${enabled ? 'ok' : ''}`}
-                                  title={enabled ? '已启用' : '未启用（Base URL 为空）'} />
-                                <span className="pk-item-main">
-                                  <span className="pk-item-name">{m.name || '未命名模型'}</span>
-                                  <span className="pk-item-desc">{m.model || m.base_url || '未配置模型 ID'}</span>
-                                </span>
-                                {effectiveModelName === m.name && <span className="active-tag">当前</span>}
-                              </button>
-                            )
-                          })}
-                          {(settings?.llm_models || []).length === 0 && (
-                            <div className="pk-empty">未配置模型（当前为内置 mock，仅演示流程）</div>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          className="pk-foot"
-                          onClick={() => { setModelPickerOpen(false); openSettings() }}
-                        >
-                          ⚙ 管理模型…
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                  {/* 按钮组：窄屏上它与「附件 / 只读 / 模型」不在同一行（.composer-bar 换行 +
-                      margin-left:auto 靠右）。原先它们抢一行，360px 屏上最后一个按钮
-                      （停止 / 发送）会被挤出屏幕 —— 看得见样式、点不到按钮。 */}
-                  <div className="cb-actions">
-                  {busy ? (
-                    <>
-                      <button className="send insert" title="插入到当前任务（Ctrl+Enter，下一轮生效）"
-                        disabled={!hasInput} onClick={handleInsert}>
-                        <span className="insert-ico">↩</span>
-                      </button>
-                      <button className="send queue" title="排队执行（Enter）：当前任务完成后自动开始"
-                        disabled={!hasInput} onClick={handleQueue}>
-                        <span className="queue-ico">≡</span>
-                      </button>
-                      <button className="send stop" title="停止" onClick={handleStop}><span className="stop-sq" /></button>
-                    </>
-                  ) : (
-                    <>
-                      <button className="send queue" title="排队执行：当前任务完成后自动开始"
-                        disabled={!hasInput} onClick={handleQueue}>
-                        <span className="queue-ico">≡</span>
-                      </button>
-                      <button className="send" title="发送" disabled={!hasInput} onClick={handleSend}><IcoUp /></button>
-                    </>
-                  )}
-                  </div>
-                </div>
-              </div>
-            </div>
+            {/* 会话线程区（消息流 / 状态标记 / 撤销条 / 目标条 / 压缩说明 / 队列）：整块在
+                `threadPane.jsx`。 */}
+            <ThreadPane
+              current={current}
+              busy={busy}
+              messages={messages}
+              decorated={decorated}
+              blocks={blocks}
+              bottomRef={bottomRef}
+              phaseActive={phaseActive}
+              activeEmpty={activeEmpty}
+              planActive={planActive}
+              wsMissing={wsMissing}
+              undoInfo={undoInfo}
+              undoOpen={undoOpen}
+              setUndoOpen={setUndoOpen}
+              setUndoInfo={setUndoInfo}
+              undoNote={undoNote}
+              handleUndoChanges={handleUndoChanges}
+              goalCtl={goalCtl}
+              compact={compact}
+              setCompact={setCompact}
+              queue={queue}
+              queueEdit={queueEdit}
+              setQueueEdit={setQueueEdit}
+              saveQueueEdit={saveQueueEdit}
+              beginQueueEdit={beginQueueEdit}
+              handleUnqueue={handleUnqueue}
+            />
+            {noticeBar}
+            {/* 输入区（附件 / 补全 / 输入框 / 按钮行）：整块在 `composer.jsx`。 */}
+            <Composer
+              current={current}
+              busy={busy}
+              narrow={narrowScreen}
+              hasInput={hasInput}
+              input={input}
+              images={images}
+              pastes={pastes}
+              mention={mention}
+              mentionItems={mentionItems}
+              mentionIdx={mentionIdx}
+              taRef={taRef}
+              fileRef={fileRef}
+              pickerRef={pickerRef}
+              setInput={setInput}
+              setMention={setMention}
+              setMentionIdx={setMentionIdx}
+              removeImage={removeImage}
+              removePaste={removePaste}
+              applyMention={applyMention}
+              addImageFiles={addImageFiles}
+              saveLargePaste={maybeSaveLargePaste}
+              insertTrigger={insertTrigger}
+              onSend={handleSend}
+              onQueue={handleQueue}
+              onInsert={handleInsert}
+              onStop={handleStop}
+              compact={compact}
+              onCompact={handleCompact}
+              goalActive={isGoalActive(goalCtl.goal)}
+              goalPanelOpen={goalCtl.panelOpen}
+              onToggleGoal={() => { goalCtl.setPanelOpen((v) => !v); goalCtl.setError('') }}
+              modes={modes}
+              modeState={modeState}
+              modeReason={modeReason}
+              modeCur={modeCur}
+              setModeSel={setModeSel}
+              settings={settings}
+              activeModel={activeModel}
+              modelLabel={modelLabel}
+              sessionModelOverride={sessionModelOverride}
+              effectiveModelName={effectiveModelName}
+              modelPickerOpen={modelPickerOpen}
+              setModelPickerOpen={setModelPickerOpen}
+              switchModel={switchModel}
+              openSettings={openSettings}
+            />
           </>
         ) : (
           <div className="empty big">
@@ -3537,117 +3173,19 @@ export default function App() {
             <button className="btn primary" onClick={() => setShowNew(true)}>＋ 新建任务</button>
           </div>
         )}
-        {error && <div className="error-bar" onClick={() => setError('')}>{error}（点击关闭）</div>}
+        {/* 无会话时也要能看见提示（如启动时与服务器失联、口令过期）——见上方 `noticeBar`。 */}
+        {!current && noticeBar}
       </main>
 
-      {showNew && (
-        <div className="modal-mask" onClick={() => setShowNew(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <h3>新建任务</h3>
-            {/* 这里必须说清工作区**不管什么**：界面原先写「即执行隔离边界」，
-                而 `tools/fs` 明确「不做路径沙箱限制」、`run_command` 以服务器进程身份执行任意命令
-                （文档 §1.5）。这句话会让人放心把服务开到局域网，所以按实际语义写。 */}
-            <p className="hint" style={{ marginTop: 0 }}>
-              选择任务的工作区：它是相对路径的基准与命令的起始目录，
-              <strong>不是沙箱</strong> —— 绝对路径和 run_command 仍能读写该进程有权访问的任何位置。
-            </p>
-            <div className="new-actions">
-              <button className="btn primary full" onClick={openDirPicker}>📂 打开已有工作区…</button>
-              <button className="btn full" onClick={handleNewWorkspace}>
-                ✨ 新建工作区
-                <div className="sub">~/.coder/workspace/{fmtLocalDate(new Date())}/{fmtLocalTime(new Date())}</div>
-              </button>
-            </div>
-            <div className="modal-actions">
-              <button className="btn" onClick={() => setShowNew(false)}>取消</button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 网页内置文件夹选择器：盘符快捷条 + 书签 + 目录树逐层浏览，选中目录后创建会话 */}
-      {dirPicker && (
-        <div className="modal-mask" onClick={() => setDirPicker(null)}>
-          <div className="modal dir-picker" onClick={(e) => e.stopPropagation()}>
-            <h3>选择工作区目录</h3>
-
-            {/* 常用位置：盘符 + 默认基础路径（文档目录） */}
-            <div className="dp-quick">
-              <button className="dp-chip" onClick={() => loadDirs(dirPicker.base)}
-                title={dirPicker.base || ''}>📄 文档</button>
-              {(dirPicker.drives || []).map((d) => (
-                <button key={d.path} className="dp-chip" onClick={() => loadDirs(d.path)} title={d.path}>
-                  💾 {d.label}
-                </button>
-              ))}
-            </div>
-
-            {/* 书签：点击跳转，⭐ 收藏当前目录，× 删除 */}
-            <div className="dp-bm-head">
-              <span>书签</span>
-              <span className="spacer" />
-              {dirPicker.bookmarks.some((b) => samePath(b.path, dirPicker.path))
-                ? <button className="btn small" title="取消收藏当前目录"
-                    onClick={() => removeBookmark(dirPicker.path).then((r) => setDirPicker((d) => ({ ...d, bookmarks: r.bookmarks || [] }))).catch((e) => setDirPicker((d) => ({ ...d, error: String(e.message || e) })))}>
-                    ★ 已收藏
-                  </button>
-                : <button className="btn small" title="收藏当前目录"
-                    onClick={() => addBookmark(dirPicker.path, '').then((r) => setDirPicker((d) => ({ ...d, bookmarks: r.bookmarks || [] }))).catch((e) => setDirPicker((d) => ({ ...d, error: String(e.message || e) })))}>
-                    ☆ 收藏当前目录
-                  </button>}
-            </div>
-            <div className="dp-bookmarks">
-              {dirPicker.bookmarks.length === 0 && <span className="dp-bm-empty">（点击「☆ 收藏当前目录」把常用工作区钉在这里）</span>}
-              {dirPicker.bookmarks.map((b) => (
-                <span key={b.path} className="dp-bm">
-                  <button className="dp-bm-name" title={b.path} onClick={() => loadDirs(b.path)}>⭐ {b.name}</button>
-                  <button className="dp-bm-del" title="删除书签"
-                    onClick={() => removeBookmark(b.path).then((r) => setDirPicker((d) => ({ ...d, bookmarks: r.bookmarks || [] }))).catch((e) => setDirPicker((d) => ({ ...d, error: String(e.message || e) })))}>×</button>
-                </span>
-              ))}
-            </div>
-
-            <div className="dp-pathbar">
-              <button className="btn small" disabled={dirPicker.is_root} onClick={() => dirPicker.parent && loadDirs(dirPicker.parent)}
-                title="上级目录">↑ 上级</button>
-              <input
-                value={dirPicker.path}
-                placeholder="输入路径后回车（如 D:\workspace）"
-                onChange={(e) => setDirPicker((d) => ({ ...d, path: e.target.value }))}
-                onKeyDown={(e) => { if (e.key === 'Enter') loadDirs(dirPicker.path) }}
-              />
-              <button className="btn small" disabled={dirPicker.loading} onClick={() => loadDirs(dirPicker.path)}>跳转</button>
-            </div>
-            {dirPicker.error && <p className="dp-error">{dirPicker.error}</p>}
-            <div className="dp-list">
-              {dirPicker.loading && <div className="dp-empty">加载中…</div>}
-              {!dirPicker.loading && dirPicker.dirs.length === 0 && dirPicker.files.length === 0 && (
-                <div className="dp-empty">（空目录，可直接选择）</div>
-              )}
-              {!dirPicker.loading && dirPicker.dirs.map((d) => (
-                <div key={d} className="dp-row dir" title="进入此目录" onClick={() => loadDirs(joinPath(dirPicker.path, d))}>
-                  <span className="dp-ico">📁</span><span className="dp-name">{d}</span>
-                </div>
-              ))}
-              {!dirPicker.loading && dirPicker.files.slice(0, 8).map((f) => (
-                <div key={f} className="dp-row file" title="文件（不可选为工作区）">
-                  <span className="dp-ico">📄</span><span className="dp-name">{f}</span>
-                </div>
-              ))}
-              {!dirPicker.loading && dirPicker.files.length > 8 && (
-                <div className="dp-empty">… 及另外 {dirPicker.files.length - 8} 个文件</div>
-              )}
-            </div>
-            <div className="modal-actions">
-              <button className="btn" onClick={() => setDirPicker(null)}>取消</button>
-              <button className="btn primary" disabled={dirPicker.loading || !dirPicker.path}
-                onClick={() => { const p = dirPicker.path; setDirPicker(null); setShowNew(false); startSession(p) }}>
-                选择此目录
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* 新建任务与工作区选择：两个对话框都在 `dialogs.jsx`（纯展示层，数据/动作由宿主与
+          `useDirPicker` 提供）。渲染在最外层，与消息区/输入区互不影响。 */}
+      <NewSessionModal
+        open={showNew}
+        onClose={() => setShowNew(false)}
+        onOpenDirPicker={picker.open}
+        onNewWorkspace={handleNewWorkspace}
+      />
+      <DirPickerModal picker={picker} />
 
       {showSettings && settings && (
         <div className="settings-page">
@@ -3811,13 +3349,16 @@ export default function App() {
             </div>
             </>}
 
-            {/* ---- 模式分区：自定义运行模式（<工作区根>/.coder/modes/<name>.md） ----
-                目标工作区**恒为当前会话的工作区**，没有选择器（见 loadModes 上方注释）。 */}
+            {/* ---- 模式分区：自定义运行模式（项目级 <工作区根>/.coder/modes/<name>.md 与
+                全局 <数据目录>/modes/<name>.md 两层） ----
+                目标工作区**恒为当前会话的工作区**，但作用域（项目级/全局）可在分区内切换。 */}
             {settingsTab === 'modes' && (
               <ModesSection
                 modes={modes}
                 currentMode={modeCurrent}
                 builtinTools={tools.filter((t) => !t.mcp && !t.plugin)}
+                externalTools={tools.filter((t) => t.mcp || t.plugin)}
+                globalDir={modeGlobalDir}
                 hasSession={!!current}
                 cwdMissing={wsMissing}
                 onLoadMode={loadMode}
@@ -3902,6 +3443,53 @@ export default function App() {
                   onPatch={(p) => setSettings({ ...settings, ...p })}
                   onRotate={rotateLanTokenAndShow}
                 />
+              </div>
+            )}
+
+            {/* ---- 提问与目标分区：提问超时自动回应 + 长期目标轮数/提问时限 ----
+                三个数字都走草稿型保存（与「常规」同一底部保存条）。保存后立即生效：
+                提问超时在**下一次**提问的工具轮读取；目标轮数上限在**开启新目标**时快照；
+                目标内提问时限在目标轮的每次工具轮读取。 */}
+            {settingsTab === 'goal' && (
+              <div className="settings-form">
+                <label>普通对话：提问超时（秒）</label>
+                <input
+                  type="number"
+                  min={10}
+                  max={86400}
+                  value={settings.ask_timeout_secs ?? 1800}
+                  onChange={(e) => setSettings({ ...settings, ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
+                />
+                <p className="hint">
+                  <code>ask_user_question</code> 等待用户作答的上限。超时即作废本次提问、由模型按自己的判断继续
+                  （并在交付说明里写明假设）。范围 10–86400 秒，默认 1800（30 分钟）。
+                </p>
+
+                <label>长期目标：轮数上限</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={settings.goal_max_turns ?? 50}
+                  onChange={(e) => setSettings({ ...settings, goal_max_turns: e.target.value === '' ? '' : Number(e.target.value) })}
+                />
+                <p className="hint">
+                  一个目标最多自动推进多少轮；达到上限仍未完成即判失败（可在报告里看到原因）。
+                  范围 1–500，默认 50。<b>开启目标时快照</b>，改这里不影响进行中的目标。
+                </p>
+
+                <label>长期目标：提问超时（秒）</label>
+                <input
+                  type="number"
+                  min={10}
+                  max={86400}
+                  value={settings.goal_ask_timeout_secs ?? 120}
+                  onChange={(e) => setSettings({ ...settings, goal_ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
+                />
+                <p className="hint">
+                  目标轮是无人值守场景：目标是「开启后不管、等报告」。因此目标内提问用<b>更短</b>的超时，
+                  避免一个提问把整个目标卡住半小时。范围 10–86400 秒，默认 120（2 分钟）。
+                </p>
               </div>
             )}
             </div>

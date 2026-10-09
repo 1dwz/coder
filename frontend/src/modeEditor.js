@@ -121,17 +121,104 @@ export function modeDirty(baseline, draft) {
   return false
 }
 
+/// 工具白名单项的三种形态（**与后端 `routes/modes_admin::validate_tools` 同口径**）。
+///
+/// - `external`：完整的外部工具全名（`mcp__github__list_issues`）；
+/// - `wildcard`：外部来源前缀通配（`mcp__github__*` / `mcp__*`）——见 `isWildcardEntry`；
+/// - `builtin`：内置 / 协议工具名（其余一切，由后端精确校验）。
+export function classifyEntry(name) {
+  const n = String(name || '').trim()
+  if (isWildcardEntry(n)) return 'wildcard'
+  if (n.startsWith('mcp__') || n.startsWith('ex__')) return 'external'
+  return 'builtin'
+}
+
+/// 通配后缀（与后端 `tools::restriction::WILDCARD_SUFFIX` 同一字符）。
+export const WILDCARD_SUFFIX = '*'
+
+/// 是否为「外部来源前缀通配」项：末尾一个 `*`，前缀是 `mcp__` / `ex__` 打头且非空。
+///
+/// **必须与后端 `wildcard_prefix` 判据一致**：前端放行而后端 400，用户会拿到一个
+/// 「按钮亮着、一点就报错」的界面；反过来（后端收下、前端不认）会让读回的定义在编辑器里
+/// 显示成一条看不懂的普通工具名，用户一保存就把它当内置名送回去 → 400。
+///
+/// 收紧点（与后端一一对应）：不给内置工具开通配（`read_*` 无表达力增益）、
+/// 不许 `*` 在中间（语义不唯一）、不许纯 `*`（表达「不限制」要用 `tools: null`）。
+export function isWildcardEntry(name) {
+  const n = String(name || '').trim()
+  if (!n.endsWith(WILDCARD_SUFFIX)) return false
+  const prefix = n.slice(0, -1)
+  if (!prefix || prefix.includes(WILDCARD_SUFFIX)) return false
+  return prefix.startsWith('mcp__') || prefix.startsWith('ex__')
+}
+
+/// 通配项的前缀（无 `*`）；非通配项返回 `''`。
+export function wildcardPrefix(name) {
+  return isWildcardEntry(name) ? String(name).trim().slice(0, -1) : ''
+}
+
+/// 某个工具全名是否被「精确项 + 通配项」这条白名单覆盖。
+///
+/// 与后端 `ToolRestriction::permits` 的 allow 侧同一语义（`*` 只做前缀匹配）。
+/// 前端用它给清单项打「已放行」标记——**不能**简化成 `list.includes(name)`：
+/// 那样在写着 `mcp__*` 的模式里，整个清单都会显示成「未启用」，而它们实际全部可用。
+export function entryCovers(name, list) {
+  const n = String(name || '').trim()
+  const arr = Array.isArray(list) ? list : []
+  for (const raw of arr) {
+    const p = String(raw || '').trim()
+    if (!p) continue
+    if (isWildcardEntry(p)) {
+      if (n.startsWith(wildcardPrefix(p))) return true
+    } else if (p === n) {
+      return true
+    }
+  }
+  return false
+}
+
+/// 清单一组条目的**整组切换值**：把 `names` 全部加入 / 全部移出 `list`。
+///
+/// 供「勾选整个 MCP server」使用：把该 server 下**当前清单里的工具逐条列出**，
+/// 而不是写一条 `mcp__server__*`——前者用户在编辑器里看得见每一条，后者是一个需要
+/// 记住语法的抽象。通配留给「这个 server 的工具以后还会增删」的场景，由用户显式选择。
+export function toggleAll(list, names, on) {
+  const next = new Set(normalizeNames(Array.isArray(list) ? list : []))
+  for (const raw of Array.isArray(names) ? names : []) {
+    const n = String(raw || '').trim()
+    if (!n) continue
+    if (on) next.add(n)
+    else next.delete(n)
+  }
+  return [...next].sort()
+}
+
+/// 白名单里被勾选的**具体工具名**（去掉通配项）。
+export function concreteEntries(list) {
+  return normalizeNames(Array.isArray(list) ? list : []).filter((n) => !isWildcardEntry(n))
+}
+
+/// 白名单里的通配项（去重排序）。
+export function wildcardEntries(list) {
+  return normalizeNames(Array.isArray(list) ? list : []).filter(isWildcardEntry)
+}
+
 /// 模式摘要文案：一句话说明该模式的工具裁剪状态。
-export function toolsSummary(mode) {
+///
+/// 通配项**单独计数**：「白名单：已启用 3 项」在一个还写着 `mcp__*` 的模式上是**误导**——
+/// 用户会以为外部工具全被挡住了，而实际整个来源都放行。故 `wildcards` 非空时如实追加一句。
+export function toolsSummary(mode, wildcards = []) {
   const tools = mode?.tools
+  const wild = (Array.isArray(wildcards) ? wildcards : []).filter(Boolean)
+  const tail = wild.length ? `；另有 ${wild.length} 条外部来源通配：${wild.join('、')}` : ''
   if (tools === null || tools === undefined) {
-    return '不限制：全部内置工具可用'
+    return `不限制：全部内置工具可用${tail}`
   }
   if (Array.isArray(tools)) {
     if (tools.length === 0) {
-      return '白名单为空：仅保留 update_plan / finish_task 两个协议工具，无任何实操能力'
+      return `白名单为空：仅保留 update_plan / finish_task 两个协议工具，无任何实操能力${tail}`
     }
-    return `白名单：已启用 ${tools.length} 个内置工具`
+    return `白名单：已列出 ${tools.length} 项${tail}`
   }
   return ''
 }
@@ -143,15 +230,35 @@ export function modePanelState(hasSession, cwdMissing) {
   return cwdMissing ? 'missing' : 'ok'
 }
 
-/// 该模式是否允许删除：仅 source === 'workspace' 的自定义模式可删，内置模式无文件不能删。
+/// 该模式是否允许删除：有**文件载体**的模式均可删——项目级（`workspace`）或全局（`global`）。
+/// 内置模式无文件不能删（`builtin` 且无 file）。`file` 字段由服务端按生效层给出，故以它为准。
 export function canDelete(mode) {
-  return mode?.source === 'workspace'
+  return mode?.source === 'workspace' || mode?.source === 'global'
+}
+
+/// 模式定义的作用域（层级）：`'project'`（项目级，写 `<cwd>/.coder/modes/`）或
+/// `'global'`（全局，写 `<数据目录>/modes/`，所有工作区共用）。
+///
+/// 与后端 `source` 字面值的映射：后端用 `workspace` 表示项目级（历史字面值），本函数把两套
+/// 口径收敛到一处，避免「前端一个词、后端另一个词」各自判一半。
+export function scopeOfSource(source) {
+  return source === 'global' ? 'global' : 'project'
+}
+
+/// 某条模式是否可在**某一作用域**下编辑/删除（即该层是否有文件）。
+///
+/// 判据只看「这条此刻生效的定义来自哪一层」：`source` 是 `global` 就只能在全局层删/改
+/// （项目级那条文件根本不存在），反之亦然。内置（无文件）哪一层都不能改。
+export function editableInScope(mode, scope) {
+  if (!mode) return false
+  if (mode.builtin === true && !mode.file) return false
+  return scopeOfSource(mode?.source) === scope
 }
 
 /// 该模式是否**可编辑/可保存**：内置模式只读（定义由宿主代码声明，不得从界面改写）。
 ///
-/// 判据是 `builtin` 标记（服务端下发，与「当前来源是 workspace 还是 builtin」无关）：
-/// 工作区手写一份 `<内置名>.md` 后 `source` 变成 `workspace`，但那条模式**依然是内置模式**，
+/// 判据是 `builtin` 标记（服务端下发，与「当前来源是 workspace/global 还是 builtin」无关）：
+/// 手写一份 `<内置名>.md` 后 `source` 变成对应层级，但那条模式**依然是内置模式**，
 /// 界面仍不得提供编辑入口（后端 `PUT` 也会 400）。
 /// 缺 `builtin` 字段（老服务端 / 造出来的测试对象）时按「可编辑」处理，
 /// 避免整块界面突然变成只读。

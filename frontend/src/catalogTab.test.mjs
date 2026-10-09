@@ -11,12 +11,14 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-import { splitTools } from './toolsCatalog.js'
+import { splitTools, groupExternalTools, wildcardForGroup, groupToolNames } from './toolsCatalog.js'
+import { isWildcardEntry } from './modeEditor.js'
 import { SETTINGS_GROUPS, settingsItem } from './settingsModel.js'
 
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 const SIDEBAR = readFileSync(new URL('./sidebar.jsx', import.meta.url), 'utf8')
 const CATALOG = readFileSync(new URL('./settingsCatalog.jsx', import.meta.url), 'utf8')
+const MODES = readFileSync(new URL('./settingsModes.jsx', import.meta.url), 'utf8')
 const CSS = readFileSync(new URL('./styles.css', import.meta.url), 'utf8')
 
 const cases = []
@@ -116,6 +118,111 @@ t('清单已改为纯只读清单：不再有 policySource / 绿点 / 启用标�
 
 t('工具清单仍按 group 分组展示（后端新增的 group 字段要真的被用上）', () => {
   assert.match(CATALOG, /splitTools/, '三类来源必须走 splitTools')
+})
+
+// ---------------- ④ 外部工具按提供方分组（模式白名单整组勾选用） ----------------
+
+t('groupExternalTools：按 server / 插件分组，组名从前缀剥出', () => {
+  const g = groupExternalTools([
+    { name: 'mcp__github__list_issues', mcp: true },
+    { name: 'mcp__github__create_issue', mcp: true },
+    { name: 'mcp__web__search', mcp: true },
+    { name: 'ex__demo__ping', plugin: true },
+    { name: 'read_file' },
+  ])
+  // 内置条目不进组（它由另一条链渲染）
+  assert.equal(g.length, 3, JSON.stringify(g.map((x) => x.provider)))
+  const github = g.find((x) => x.provider === 'github')
+  assert.equal(github.kind, 'mcp')
+  assert.deepEqual(groupToolNames(github), ['mcp__github__create_issue', 'mcp__github__list_issues'])
+  // 不同 kind 同名提供方必须分开（github 的 MCP 与 github 插件是两回事）
+  const demo = g.find((x) => x.provider === 'demo')
+  assert.equal(demo.kind, 'plugin')
+  assert.deepEqual(groupToolNames(demo), ['ex__demo__ping'])
+})
+
+t('groupExternalTools：前缀不匹配的条目回落「未知来源」而不是被丢掉', () => {
+  // 丢掉会让一个已存在的工具在界面上凭空消失，用户无从得知原因。
+  const g = groupExternalTools([{ name: 'not_prefixed', mcp: true }])
+  assert.equal(g.length, 1)
+  assert.equal(g[0].provider, '（未知来源）')
+  assert.deepEqual(groupToolNames(g[0]), ['not_prefixed'])
+  // 且它没有可靠前缀 → 不给通配按钮
+  assert.equal(wildcardForGroup(g[0]), '')
+})
+
+t('groupExternalTools：任何输入都返回数组（调用方直接 .map）', () => {
+  for (const bad of [undefined, null, 'x', 0, {}]) {
+    assert.deepEqual(groupExternalTools(bad), [], `输入 ${JSON.stringify(bad)}`)
+  }
+  assert.deepEqual(groupExternalTools([null, {}, { name: 'read_file' }]), [])
+})
+
+t('wildcardForGroup：组 → 白名单通配项，形态与后端 validate_tools 一致', () => {
+  assert.equal(wildcardForGroup({ kind: 'mcp', provider: 'github' }), 'mcp__github__*')
+  assert.equal(wildcardForGroup({ kind: 'plugin', provider: 'demo' }), 'ex__demo__*')
+  // 生成的值必须是前端自己也认可的通配项（前后端判据同口径，否则会出现
+  // 「界面写进去、后端 400」这类按钮亮着却存不下的界面）
+  assert.equal(isWildcardEntry(wildcardForGroup({ kind: 'mcp', provider: 'github' })), true)
+  assert.equal(wildcardForGroup({ kind: 'mcp', provider: '' }), '')
+})
+
+// ---------------- ⑤ 模式编辑器里的外部工具接线（静态护栏） ----------------
+
+t('模式编辑器必须真的渲染外部来源分组与通配清单', () => {
+  // 纯函数测通 ≠ 界面接上了：漏掉接线时工具不显示、通配无从添加，而所有单测照绿。
+  assert.match(MODES, /groupExternalTools\(externalTools\)/, '必须按提供方分组渲染外部工具')
+  assert.match(MODES, /wildcardForGroup/, '组头必须能写通配规则')
+  assert.match(MODES, /ExternalGroup/, '外部来源要有独立的分组组件（含整组动作）')
+  assert.match(MODES, /WildcardList/, '通配项要有独立的可见/可删清单')
+  assert.match(APP, /externalTools=/, 'App 必须把 MCP / 插件工具传给模式分区')
+})
+
+// ---------------- ⑥ 编辑器控件的可操作性（静态护栏） ----------------
+//
+// 这一类缺陷不报错、也不改坏任何数据，症状只是「按了没反应」——最难被发现的一种。
+// 实测形态：工具行的复选框曾绑在「是否被通配覆盖」上，写着 `mcp__github__*` 时整列都是勾的，
+// 用户点一下取消，名字被移除而通配仍在 → 该工具**依然可用** → 界面毫无变化。
+// 因此：复选框必须只绑「名字被字面写进白名单」，覆盖态用**只读**标记（`通配`）表达。
+
+t('工具行：复选框只绑「字面写入」，覆盖态用只读标记', () => {
+  assert.match(MODES, /checked=\{listed\}/, '复选框必须绑 listed（字面写入），不得绑「是否被覆盖」')
+  assert.doesNotMatch(
+    MODES,
+    /checked=\{on\}/,
+    '不得再把复选框绑在合并后的 `on`（covered 时点取消不会有任何效果）',
+  )
+  assert.match(MODES, /covered=\{/, '覆盖态必须单独传给行组件')
+  assert.match(
+    MODES,
+    /tool-policy-flag ok"[^>]*>通配</,
+    '覆盖态要有「通配」标记（纯文本 span，不是又一个关不掉的控件）',
+  )
+})
+
+t('工具权限区：三个入口齐备，且「不加载外部」是另一条轴', () => {
+  assert.match(MODES, /ToolRow/, '逐条勾选')
+  assert.match(MODES, /ExternalGroup/, '外部来源按提供方分组（整组启用 / 整组通配）')
+  assert.match(MODES, /WildcardList/, '通配项必须单独可见可删（看不见的权限最危险）')
+  // 旧文案说「MCP 与插件工具不受本白名单管辖」，与后端契约相反：
+  // 白名单是绝对名单，外部工具同样要显式放行（`apply_pipeline` 对 defs 一视同仁）。
+  assert.doesNotMatch(
+    MODES,
+    /不受本白名单管辖/,
+    '过时文案：外部工具**受**白名单管辖，必须显式放行',
+  )
+})
+
+t('模式编辑器的外部工具分组 CSS 必须允许换行（781–1250px 档曾静默溢出）', () => {
+  const head = /\.modes-tools-group-head \{([^}]*)\}/.exec(CSS)
+  assert.ok(head, '组头样式必须存在')
+  assert.match(head[1], /flex-wrap: wrap/, '组头必须在所有宽度可换行')
+  const actions = /\.modes-tools-group-actions \{([^}]*)\}/.exec(CSS)
+  assert.ok(actions, '动作条样式必须存在')
+  assert.match(actions[1], /flex-wrap: wrap/)
+  const row = /\.modes-wildcard-row code \{([^}]*)\}/.exec(CSS)
+  assert.ok(row, '通配行的名字样式必须存在')
+  assert.match(row[1], /text-overflow: ellipsis/, '长规则名不得把行顶宽')
 })
 
 t('窄屏下清单不得横向溢出（折叠头与条目都是块级，不产生 nowrap 撑宽）', () => {
