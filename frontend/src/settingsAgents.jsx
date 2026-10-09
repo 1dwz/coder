@@ -13,126 +13,14 @@ import {
   agentPanelState, instructionsBytes, instructionsTooLong, instructionsEmpty,
   agentSourceLabel, INSTRUCTIONS_MAX_BYTES,
 } from './agentEditor.js'
-import {
-  normalizeNames, errorMessage, briefDescription,
-  groupCatalog, groupExternalTools, wildcardForGroup, groupToolNames,
-} from './toolsCatalog.js'
-// 工具行的两个状态（字面写入 vs 被通配覆盖）与「模式」分区共用同一实现——
-// 两处各写一份必然分叉，而分叉的症状是「勾了没反应」这类不报错的失效。
-import { entryCovers, toggleAll, wildcardEntries, isWildcardEntry } from './modeEditor.js'
+import { errorMessage, groupCatalog, groupExternalTools } from './toolsCatalog.js'
+// 工具白名单选择器与「模式」分区**共用同一个组件**（各写一份已实测漂移，见 settingsToolPicker.jsx）。
+import { ToolPickerBody } from './settingsToolPicker.jsx'
 // 生效预览面板与「模式」分区**共用同一个组件**（两处回答的是同一个问题：实际会下发哪些工具、
 // 被哪一层拦下、白名单里哪些项命中不了）。
 import { EffectivePanel } from './settingsEffective.jsx'
 // 「新建」时的名字判据与「模式」分区共用同一份实现（同层同名才是覆盖，另一层同名是合法新建）。
 import { definitionNameConflict } from './definitionNames.js'
-
-/// 白名单里的一行工具。与 `settingsModes.jsx::ToolRow` 同形同义（见那边的文档：
-/// 复选框只绑「字面写入」，覆盖态用只读标记——否则是一个按了没反应的控件）。
-function ToolRow({ name, description, listed, covered, onToggle }) {
-  const on = listed || covered
-  return (
-    <label className={`tool-policy-row ${on ? '' : 'off'}`} title={description || name}>
-      <input type="checkbox" checked={listed} onChange={(e) => onToggle(e.target.checked)} />
-      <code>{name}</code>
-      <span className="tool-policy-desc">{briefDescription(description)}</span>
-      {covered
-        ? <span className="tool-policy-flag ok" title="由白名单里的通配规则覆盖（要关掉请移除那条通配）">通配</span>
-        : <span className={`tool-policy-flag ${listed ? 'ok' : 'bad'}`}>{listed ? '启用' : '未启用'}</span>}
-    </label>
-  )
-}
-
-/// 外部来源（MCP server / 插件）的工具分组。与 `settingsModes.jsx::ExternalGroup` 同形同义。
-function ExternalGroup({ group, draft, onPatch }) {
-  const names = groupToolNames(group)
-  const entries = draft.tools
-  const allOn = names.length > 0 && names.every((n) => entries.includes(n))
-  const wild = wildcardForGroup(group)
-  const wildOn = !!wild && entries.includes(wild)
-  return (
-    <div className="modes-tools-group">
-      <div className="modes-tools-group-head">
-        <div className="mf-title">
-          {group.kind === 'mcp' ? 'MCP' : '插件'}：{group.provider}
-          <span className="hint"> （{names.length}）</span>
-        </div>
-        <div className="modes-tools-group-actions">
-          <button type="button" className="btn small"
-            onClick={() => onPatch({ tools: toggleAll(entries, names, !allOn) })}>
-            {allOn ? '整组取消' : '整组启用'}
-          </button>
-          {wild && (
-            <button type="button" className={`btn small ${wildOn ? 'primary' : ''}`}
-              title={`写入一条 ${wild} 前缀规则：本 server 以后新增的工具也自动放行`}
-              onClick={() => onPatch({
-                tools: wildOn
-                  ? normalizeNames(entries.filter((n) => n !== wild))
-                  : normalizeNames([...entries, wild]),
-              })}>
-              {wildOn ? '取消通配' : '整组通配'}
-            </button>
-          )}
-        </div>
-      </div>
-      <div className="tool-policy-list">
-        {group.items.map((t) => (
-          <ToolRow key={t.name} name={t.name} description={t.description}
-            listed={entries.includes(t.name)}
-            covered={entryCovers(t.name, entries) && !entries.includes(t.name)}
-            onToggle={(checked) => onPatch({
-              tools: checked
-                ? normalizeNames([...entries, t.name])
-                : normalizeNames(entries.filter((n) => n !== t.name)),
-            })} />
-        ))}
-      </div>
-    </div>
-  )
-}
-
-/// 白名单里**通配项**的清单与手工添加。与 `settingsModes.jsx::WildcardList` 同形同义。
-function WildcardList({ draft, onPatch }) {
-  const wild = wildcardEntries(draft.tools)
-  const [manual, setManual] = useState('')
-  const add = () => {
-    const v = manual.trim()
-    if (!isWildcardEntry(v)) return
-    onPatch({ tools: normalizeNames([...draft.tools, v]) })
-    setManual('')
-  }
-  return (
-    <div className="modes-wildcards">
-      <div className="mf-title">外部来源通配</div>
-      <p className="hint">
-        一条通配覆盖整个 MCP server 或插件的**全部工具**（含对端以后新增的），
-        写法为 <code>mcp__&lt;server&gt;__*</code> 或 <code>ex__&lt;插件&gt;__*</code>。
-      </p>
-      {wild.length === 0 && <p className="hint">（没有通配项）</p>}
-      {wild.map((w) => (
-        <div key={w} className="modes-wildcard-row">
-          <code>{w}</code>
-          <button type="button" className="btn small"
-            onClick={() => onPatch({ tools: normalizeNames(draft.tools.filter((n) => n !== w)) })}>
-            移除
-          </button>
-        </div>
-      ))}
-      <div className="modes-wildcard-add">
-        <input value={manual} placeholder="mcp__github__*"
-          onChange={(e) => setManual(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); add() } }} />
-        <button type="button" className="btn small"
-          disabled={!isWildcardEntry(manual)} onClick={add}>添加通配</button>
-      </div>
-      {!!manual.trim() && !isWildcardEntry(manual) && (
-        <p className="hint modes-err">
-          只接受外部来源前缀通配（末尾一个 <code>*</code>，前缀以 <code>mcp__</code> 或
-          <code>ex__</code> 开头）。
-        </p>
-      )}
-    </div>
-  )
-}
 
 /// 新建类型表单：**可从零开始，也可以以现有类型为模板**（含内置类型——它们只读但可复制，
 /// 而它们恰好是最有参考价值的样板）。用内联展开块而不是弹窗：它是本分区内的一次输入。
@@ -554,44 +442,19 @@ export function AgentsSection({
                 </label>
 
                 {agentToolsMode(effectiveDraft) === 'list' && (
-                  <div className="modes-tools">
-                    {groups.length === 0 && (
-                      <p className="hint">读不到工具清单（见浏览器控制台），并非「没有工具」。</p>
-                    )}
-                    {groups.map((g) => (
-                      <div key={g.group} className="modes-tools-group">
-                        <div className="mf-title">{g.group}</div>
-                        <div className="tool-policy-list">
-                          {g.items.map((t) => (
-                            <ToolRow key={t.name} name={t.name} description={t.description}
-                              listed={effectiveDraft.tools.includes(t.name)}
-                              covered={entryCovers(t.name, effectiveDraft.tools)
-                                && !effectiveDraft.tools.includes(t.name)}
-                              onToggle={(checked) => patchDraft({
-                                tools: checked
-                                  ? normalizeNames([...effectiveDraft.tools, t.name])
-                                  : effectiveDraft.tools.filter((n) => n !== t.name),
-                              })} />
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                    {extGroups.length === 0 && (
+                  <ToolPickerBody
+                    draft={effectiveDraft}
+                    onPatch={patchDraft}
+                    groups={groups}
+                    extGroups={extGroups}
+                    emptyBuiltinHint="读不到工具清单（见浏览器控制台），并非「没有工具」。"
+                    outro={(
                       <p className="hint">
-                        （当前没有已连接的 MCP / 插件工具可勾；白名单里仍可手工写通配项——
-                        在下方「外部来源通配」里添加，或先到「MCP 服务器 / 工具插件」分区把服务接上。）
+                        MCP 与插件工具同样受这份名单管辖（绝对白名单，名单外不下发）；
+                        写法与「模式」分区一致，含 <code>mcp__&lt;server&gt;__*</code> 通配。
                       </p>
                     )}
-                    {extGroups.map((g) => (
-                      <ExternalGroup key={`${g.kind}:${g.provider}`} group={g}
-                        draft={effectiveDraft} onPatch={patchDraft} />
-                    ))}
-                    <WildcardList draft={effectiveDraft} onPatch={patchDraft} />
-                    <p className="hint">
-                      MCP 与插件工具同样受这份名单管辖（绝对白名单，名单外不下发）；
-                      写法与「模式」分区一致，含 <code>mcp__&lt;server&gt;__*</code> 通配。
-                    </p>
-                  </div>
+                  />
                 )}
               </div>
 

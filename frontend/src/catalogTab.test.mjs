@@ -19,6 +19,11 @@ const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 const SIDEBAR = readFileSync(new URL('./sidebar.jsx', import.meta.url), 'utf8')
 const CATALOG = readFileSync(new URL('./settingsCatalog.jsx', import.meta.url), 'utf8')
 const MODES = readFileSync(new URL('./settingsModes.jsx', import.meta.url), 'utf8')
+const AGENTS = readFileSync(new URL('./settingsAgents.jsx', import.meta.url), 'utf8')
+// 选择器本体住在共享模块（两个分区各写一份已实测漂移）。
+// 断言因此分两层写：**属性**扫 PICKER（唯一实现），**接线**扫两个分区——
+// 只扫其中一个会让「另一个分区悄悄换回自带副本」永久静默。
+const PICKER = readFileSync(new URL('./settingsToolPicker.jsx', import.meta.url), 'utf8')
 const CSS = readFileSync(new URL('./styles.css', import.meta.url), 'utf8')
 
 const cases = []
@@ -172,10 +177,56 @@ t('wildcardForGroup：组 → 白名单通配项，形态与后端 validate_tool
 t('模式编辑器必须真的渲染外部来源分组与通配清单', () => {
   // 纯函数测通 ≠ 界面接上了：漏掉接线时工具不显示、通配无从添加，而所有单测照绿。
   assert.match(MODES, /groupExternalTools\(externalTools\)/, '必须按提供方分组渲染外部工具')
-  assert.match(MODES, /wildcardForGroup/, '组头必须能写通配规则')
-  assert.match(MODES, /ExternalGroup/, '外部来源要有独立的分组组件（含整组动作）')
-  assert.match(MODES, /WildcardList/, '通配项要有独立的可见/可删清单')
+  assert.match(PICKER, /wildcardForGroup/, '组头必须能写通配规则')
+  assert.match(PICKER, /ExternalGroup/, '外部来源要有独立的分组组件（含整组动作）')
+  assert.match(PICKER, /WildcardList/, '通配项要有独立的可见/可删清单')
   assert.match(APP, /externalTools=/, 'App 必须把 MCP / 插件工具传给模式分区')
+  // 两个分区都必须把「内置分组 + 外部来源分组」交给共享选择器：
+  // 漏传 extGroups 时外部工具整块不显示，而所有单测照绿（它们只测纯函数）。
+  for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区']]) {
+    assert.match(src, /groups=\{groups\}/, `${why}必须把内置分组传进选择器`)
+    assert.match(src, /extGroups=\{extGroups\}/, `${why}必须把外部来源分组传进选择器（漏传 = 那一整块不显示）`)
+  }
+})
+
+// ---------------- ⑤′ 共享选择器：属性在唯一实现里，两个分区都必须接线 ----------------
+//
+// 两个分区的工具白名单控件曾各写一份（`ToolRow` / `ExternalGroup` / `WildcardList` 各两套），
+// 漂移已实测发生：模式侧后来补的两句说明没同步到子代理侧，同一串非法输入因此在两个分区
+// 得到不同提示。现在主体住在 `settingsToolPicker.jsx`，本组用例分两层把守：
+//   ① 属性（复选框绑哪个状态、通配怎么写）扫唯一实现；
+//   ② 接线（导入 + 渲染）扫**两个**分区，且断言它们不得再自带一份实现。
+
+t('共享选择器：两个分区都导入并渲染它，且都不再自带一份实现', () => {
+  assert.match(PICKER, /export function ToolPickerBody\(/, '共享入口组件必须存在且具名导出')
+  for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区']]) {
+    assert.match(
+      src, /import \{ ToolPickerBody \} from '\.\/settingsToolPicker\.jsx'/,
+      `${why}必须导入共享选择器（各写一份必然漂移）`,
+    )
+    // 边界匹配：`<ToolPickerBodyX` 这种改名/占位必须也算「没渲染」——
+    // 用裸子串判定时它照样通过，是一条实测出来的假绿（反向对照 ⑥ 抓到的）。
+    assert.match(
+      src, /<ToolPickerBody(?![A-Za-z0-9_])/,
+      `${why}必须真的渲染它（只导入不渲染 = 控件凭空消失）`,
+    )
+    // 「搬走的那份不得复活」：残留副本会让两处再次分叉，而界面照常工作、不报任何错。
+    for (const fn of ['ToolRow', 'ExternalGroup', 'WildcardList']) {
+      assert.doesNotMatch(
+        src, new RegExp(`function ${fn}\\(`),
+        `${why}不得再自带 ${fn}（已迁到 settingsToolPicker.jsx）`,
+      )
+    }
+  }
+})
+
+t('共享选择器：`intro` / `outro` 由调用方给，两分区各自保留自己的补充说明', () => {
+  // 两个分区在这段之外要说的话不同（模式侧提醒「不加载外部资源是另一条开关」、
+  // 子代理侧提醒「这份名单与运行模式无关」），因此它们只能是插槽，不能并进共享正文。
+  assert.match(PICKER, /\{intro\}/, '共享正文必须留出 intro 插槽')
+  assert.match(PICKER, /\{outro\}/, '共享正文必须留出 outro 插槽')
+  assert.match(MODES, /intro=\{\(/, '模式分区必须通过 intro 传它那段「绝对名单 / 另一条开关」说明')
+  assert.match(AGENTS, /outro=\{\(/, '子代理分区必须通过 outro 传它那段「与运行模式无关」说明')
 })
 
 // ---------------- ⑥ 编辑器控件的可操作性（静态护栏） ----------------
@@ -186,31 +237,34 @@ t('模式编辑器必须真的渲染外部来源分组与通配清单', () => {
 // 因此：复选框必须只绑「名字被字面写进白名单」，覆盖态用**只读**标记（`通配`）表达。
 
 t('工具行：复选框只绑「字面写入」，覆盖态用只读标记', () => {
-  assert.match(MODES, /checked=\{listed\}/, '复选框必须绑 listed（字面写入），不得绑「是否被覆盖」')
+  assert.match(PICKER, /checked=\{listed\}/, '复选框必须绑 listed（字面写入），不得绑「是否被覆盖」')
   assert.doesNotMatch(
-    MODES,
+    PICKER,
     /checked=\{on\}/,
     '不得再把复选框绑在合并后的 `on`（covered 时点取消不会有任何效果）',
   )
-  assert.match(MODES, /covered=\{/, '覆盖态必须单独传给行组件')
+  assert.match(PICKER, /covered=\{/, '覆盖态必须单独传给行组件')
   assert.match(
-    MODES,
+    PICKER,
     /tool-policy-flag ok"[^>]*>通配</,
     '覆盖态要有「通配」标记（纯文本 span，不是又一个关不掉的控件）',
   )
 })
 
 t('工具权限区：三个入口齐备，且「不加载外部」是另一条轴', () => {
-  assert.match(MODES, /ToolRow/, '逐条勾选')
-  assert.match(MODES, /ExternalGroup/, '外部来源按提供方分组（整组启用 / 整组通配）')
-  assert.match(MODES, /WildcardList/, '通配项必须单独可见可删（看不见的权限最危险）')
+  assert.match(PICKER, /ToolRow/, '逐条勾选')
+  assert.match(PICKER, /ExternalGroup/, '外部来源按提供方分组（整组启用 / 整组通配）')
+  assert.match(PICKER, /WildcardList/, '通配项必须单独可见可删（看不见的权限最危险）')
   // 旧文案说「MCP 与插件工具不受本白名单管辖」，与后端契约相反：
   // 白名单是绝对名单，外部工具同样要显式放行（`apply_pipeline` 对 defs 一视同仁）。
-  assert.doesNotMatch(
-    MODES,
-    /不受本白名单管辖/,
-    '过时文案：外部工具**受**白名单管辖，必须显式放行',
-  )
+  // 两个分区与共享模块都不得出现这句过时文案。
+  for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区'], [PICKER, '共享选择器']]) {
+    assert.doesNotMatch(
+      src,
+      /不受本白名单管辖/,
+      `${why}：外部工具**受**白名单管辖，必须显式放行`,
+    )
+  }
 })
 
 t('模式编辑器的外部工具分组 CSS 必须允许换行（781–1250px 档曾静默溢出）', () => {
