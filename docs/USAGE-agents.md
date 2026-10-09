@@ -71,6 +71,14 @@ Coder 的「子代理类型」机制：主 agent 派发子任务时，通过 `sp
 
 ## 3. 自定义子代理类型
 
+### 3.0 两条等价入口
+
+1. **手写** `<工作区>/.coder/agents/<类型名>.md` 或 `<数据目录>/agents/<类型名>.md`（格式见 §3.1–3.2）；
+2. **设置页「子代理」分区**（或 `PUT /api/agents/:name`）：与手写写的是**同一个文件**，两条路等价。
+
+界面上能做的事与手写一一对应：新建/编辑（`description` / `when_to_use` / `tools` / 指令正文）、
+切作用域（项目级 / 全局）、删除该层文件；**内置四类只读**（后端 `PUT` 也 400，见 §3.4）。
+
 ### 3.1 位置与命名
 
 ```text
@@ -82,6 +90,8 @@ Coder 的「子代理类型」机制：主 agent 派发子任务时，通过 `sp
   因此自定义**不能覆盖内置类型名**（`general`/`explore`/`research`/`plan` 写了会被忽略），
   但工作区可覆盖全局同名。
 - 一类型一文件：`<类型名>.md`；读取时机为每次派发时扫描，增删文件即时生效。
+- **类型名会变成文件名**，因此只允许字母数字与 `-` `_` `.`（≤64 字节）。
+  `GET` / `PUT` / `DELETE` 三个入口都校验——名字会被拼进路径，`../x` 这类值必须被拒。
 
 ### 3.2 文件格式（元数据 / frontmatter）
 
@@ -116,12 +126,30 @@ tools: read_file, write_file, run_command
 
 | 项 | 值 |
 | --- | --- |
-| 单条正文 | ≤ 32 KB（超出截断） |
+| 单条正文 | ≤ 32 KB |
 | 类型总数 | ≤ 60（`MAX_AGENT_COUNT`，超出则忽略剩余文件并记 warn；内置 4 个恒存在且计入该上限） |
 | 描述/何时用 | ≤ 200 字符（`DESC_MAX_CHARS`，超出截断） |
 | 单批次任务数 | ≤ 25（`subagent::MAX_TASKS`，超出直接报参数错误，不静默截断） |
 
 空定义（无正文）跳过；重名跳过后者；目录不存在返回仅内置四类——均不报错、不阻塞 agent 循环。
+
+**「截断」与「报错」的分别（改类型时最该知道的一条）**：手写文件的正文超过 32 KB 时是
+**截断 + 附注**（读别人的文件，宽容）；而经设置页/API 保存时超过 32 KB 是 **400 且不落盘**
+（用户此刻正在编辑的内容，必须让他知道没保存成功，不能以为生效的是自己写的那份）。
+同理，**空正文经 API 保存会被 400 拒**——手写一个空正文文件则会被解析侧静默跳过
+（用户看到的现象是「我刚建的类型不见了」）。
+
+### 3.4 内置四类不可改写（但可以另建一个变体）
+
+正确值：`PUT /api/agents/<内置名>` → **400**，且**不落盘**；设置页也不给编辑/保存/删除入口。
+
+- 判定用 `agents::is_builtin_name(name)`（内置表逐名字比对），**不是**看当前解析结果里那条的
+  `builtin` 标记——手写一份覆盖文件后仍要认得出它是保留名。
+- 手写 `<内置名>.md` **不会生效**（`agents::collect` 先去重，内置永远在前）。这与模式不同：
+  模式的同名 `.md` 是**覆盖**，子代理的是**被忽略**。因此子代理侧没有「回落到下一层」这回事，
+  删掉一个自定义类型它就是消失了，不会回到某个内置定义。
+- 定制变体的正路：新建一个不重名的类型（名字任意，由模型在 `agent` 字段里选用）。
+
 解码口径与规则/身份文件一致（支持 BOM / UTF-16 / GBK），因此中文 Windows 上用编辑器另存成
 ANSI/GBK 的定义文件不会被整体丢弃。
 
@@ -143,19 +171,30 @@ ANSI/GBK 的定义文件不会被整体丢弃。
 ## 5. 查询 API
 
 ```bash
-# 列出工作区可用子代理类型（元数据，无指令正文）
+# 列出工作区可用子代理类型（含指令正文）
 curl "http://127.0.0.1:7610/api/agents?session_id=<sid>"
 # 或直接指定工作目录
 curl "http://127.0.0.1:7610/api/agents?cwd=D:/proj"
 # → {"dir":".coder/agents","global_dir":"C:\\Users\\<用户>\\AppData\\Roaming\\coder\\agents",
-#    "agents":[{"name":"general","description":"...","when_to_use":"...","tools":[],"builtin":true,"source":"<builtin>"}, ...]}
+#    "agents":[{"name":"general","description":"...","when_to_use":"...","tools":[],
+#               "builtin":true,"source":"builtin","file":null,"origin":"builtin",
+#               "has_instructions":true,"instructions":"..."}, ...]}
+
+# 单个类型的完整定义（未知 → 404）
+curl "http://127.0.0.1:7610/api/agents/reviewer?cwd=D:/proj"
 ```
 
-前端入口：「⚙ 设置 → 📋 工具与能力」分区的「子代理类型」一节（与工具清单 / 技能 / 项目规则同页）。
+前端入口：**「⚙ 设置 → 🤖 子代理」分区**（新建/编辑/删除，见 §3.0 与 `CONFIGURATION.md` §4）；
+另有「📋 工具与能力」分区的「子代理类型」一节是**只读总览**（与工具清单 / 技能 / 项目规则同页）。
+两处并列而不是合并：那个分区刻意保持只读（价值是「一眼核对现状」），
+而一个既能改又只能看的分区会让人不知道该期待什么。
 
 响应字段：`dir`（固定为常量 `.coder/agents`）、`global_dir`（展开后的全局目录）、
-`agents[]` 每项含 `name` / `description` / `when_to_use` / `tools` / `builtin` / `source`。
-**不返回指令正文。**`cwd` 与 `session_id` 二选一（都不传给默认工作区；两者都给时 `cwd` 优先）。
+`agents[]` 每项含 `name` / `description` / `when_to_use` / `tools` / `builtin` / `source` /
+`file`（该层定义文件绝对路径，内置为 `null`）/ `origin`（同 `source`）/ `has_instructions` /
+`instructions`（**指令正文，清单里也给**——编辑器的核心内容就是它，让界面再发一次详情请求
+只是多一次往返；类型总数上限 60，体积可控）。
+`cwd` 与 `session_id` 二选一（都不传给默认工作区；两者都给时 `cwd` 优先）。
 
 ---
 
@@ -175,9 +214,12 @@ curl "http://127.0.0.1:7610/api/agents?cwd=D:/proj"
 
 | 模块 | 职责 |
 | --- | --- |
-| `crates/app/src/agents.rs` | 子代理类型解析（**内置四类指令** + frontmatter/正文/上限容错）、`render_catalog` |
+| `crates/app/src/agents.rs` | 子代理类型解析（**内置四类指令** + frontmatter/正文/上限容错）、`render_catalog`、`render_agent_file`（写侧渲染） |
+| `crates/app/src/routes/agents_admin.rs` | 类型定义的读写端点（清单 / 详情 / PUT / DELETE，含作用域、名字校验、内置名保护） |
 | `subagent/mod.rs` | `SubTask.agent`（类型）；派发时拼装类型系统指令到任务前；按类型解析模型覆盖（`subagent_model_override`）并经 `SubagentRunner` 第 5 参传入 |
 | `agent/mod.rs` | `build_system_prompt` 注入「可用子代理类型」清单 |
-| `routes/mod.rs` | `GET /api/agents`（元数据） |
+| `routes/mod.rs` | `/api/agents` 路由注册（处理体在 `agents_admin.rs`） |
 | `crates/app/src/paths.rs` | `agents_dir()`（全局目录） |
-| `frontend/src/settingsCatalog.jsx` | 设置页「工具与能力」分区的「子代理类型」一节 |
+| `frontend/src/settingsAgents.jsx` | 设置页「子代理」分区（可写编辑器） |
+| `frontend/src/agentEditor.js` | 该分区的纯逻辑（校验 / 草稿 / 脏判定 / 作用域），单测 `agentEditor.test.mjs` |
+| `frontend/src/settingsCatalog.jsx` | 设置页「工具与能力」分区的「子代理类型」只读总览 |

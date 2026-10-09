@@ -1231,7 +1231,26 @@ curl -X POST "http://127.0.0.1:7610/api/goals/<goalId>/cancel"
 并支持 `.coder/agents/<类型名>.md`（工作区优先）与 `<数据目录>/agents/`（全局）自定义。文件用 frontmatter
 元数据 `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令。类型不存在时回落 `general` 并记 warn。
 只读类型的 `tools` 是**建议不是门禁**：真正的裁剪靠运行模式（§2.9）。
-清单 API：`GET /api/agents?cwd=|session_id=`。选型与四类分工详见 `docs/USAGE-agents.md`。
+选型与四类分工详见 `docs/USAGE-agents.md`。
+
+**类型定义可增删改**（设置页「子代理」分区，与手写 `*.md` 等价）：
+
+| 端点 | 说明 |
+| --- | --- |
+| `GET /api/agents?cwd=\|session_id=` | 全部类型（内置 + 全局 + 项目级）。每项含 `name`/`description`/`when_to_use`/`tools`/`builtin`/`source`/`file`/`origin`/`has_instructions` **与 `instructions` 正文** |
+| `GET /api/agents/:name?cwd=` | 单个类型完整定义。未知 → **404** |
+| `PUT /api/agents/:name` | `{cwd?, scope?, description?, when_to_use?, tools?, instructions?}` → 写 `<scope 目录>/<name>.md`（`scope` 缺省 `project`；`"global"` = 数据目录 `agents/`，不要求 cwd）。先写 `.md.tmp` 再 rename（原子）。正文超 **32 KiB → 400 且不截断**；**正文为空 → 400**（空正文的定义读回时会被解析侧跳过）；**内置名 → 400 且不落盘** |
+| `DELETE /api/agents/:name?cwd=&scope=` | 删**该层**文件（无文件 → 404）。子代理的内置类型**不可被文件覆盖**（`scan_dir` 先去重），因此**没有**「回落到下一层」 |
+
+- `tools` **两态**：不写（不限制）与写数组。**没有 `[]` = 全拒**这一档（与模式的 `tools` 三态不同）——
+  它是给子代理看的**建议**，不是门禁；写空数组与不写效果相同，多一种状态只会让
+  「为什么这个类型没有工具建议」变成查不出来的问题。
+- `tools` 的**写法与模式白名单同口径**（含 `mcp__<server>__*` 通配，见 §2.9），
+  免得同一串字符在一个分区里能存、在另一个分区里 400。
+- **内置四类只读**：`PUT /api/agents/general`（及其余三个）→ 400。手写 `<内置名>.md` 也**不会**生效
+  （内置永远排在扫描结果之前）。
+- 类型名会变成文件名，因此只允许字母数字与 `-` `_` `.`（≤64 字节）；**三个入口都校验**
+  （`GET`/`PUT`/`DELETE` 同样会拿名字去拼路径）。
 
 ### 4.1 设计说明
 

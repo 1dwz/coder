@@ -107,14 +107,25 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 ### 3.4 收尾（`finalize_run`）顺序是强制的
 
 ```
-db.finish_run_or_log(...)   →   runs.finish(run_id)   →   promote_queued_run(...)
+db.finish_run_or_log(...) → runs.finish(run_id) → goal::supervise(...) → promote_queued_run(...)
 ```
 
 `runs.finish` 必须早于队列推进：后者第一道守卫读的是**内存 entry**（«本会话已有活跃
 run 就让位»），提前推进会让新任务被静默跳过，表现是「队列永不动、侧栏标记常亮」。
 
+`goal::supervise` 必须早于 `promote_queued_run`：长期目标活跃期间它**拥有**会话的活跃位
+（`advance` 先建下一轮 run）。顺序反了排队任务会抢占活跃位，目标续跑永远建不出来。
+`supervise` 只处理「活跃 goal 且 `current_run_id` 正是刚结束的 run」，其余一律不动。
+
 `finalize_run` 同时用 `sink.last_error()` 落 `runs.error`，所以**任何**终止路径都必须
 先 emit 一条带原因的 error 事件，否则用户看到的是「任务莫名中断、没有原因」。
+
+### 3.5 长期目标（`goal`）：一个 goal 轮 = 一个普通 run
+
+见 `docs/DESIGN-goal.md`。要点：目标状态落 `goals` 表（每会话至多一个活跃目标，由部分
+唯一索引 `idx_goals_one_active` 兜底）；`finish_goal` 是**整个目标**的完成出口
+（`finish_task` 只结束本轮，supervise 会再开下一轮）；提问超时按上下文分流
+（`goal::ask_timeout_secs`）。
 
 ---
 
@@ -263,8 +274,22 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 `#[folder = "../../frontend/dist"]` 编进 exe，所以**改前端必须重跑 `build.ps1`（不带
 `-SkipFrontend`）**，否则服务端仍伺服旧 bundle。
 
-`App.jsx` 是主界面的单文件组件（体量很大，具体行数以文件为准），承担会话/消息/侧栏/
-设置入口的编排；纯逻辑尽量抽成同级模块并有同名 `*.test.mjs`（零依赖、`node` 直接跑）。
+`App.jsx` 是主界面的**编排**组件：会话打开/切换、事件流订阅与打字机、队列推进、撤销、
+设置页的状态与副作用都在它里面。**视图按区域拆到同级模块**（搬家时只搬原文、不改行为）：
+
+| 模块 | 承担 |
+| --- | --- |
+| `composer.jsx` | 输入区：待发送附件、@/斜杠补全弹层、输入框、底部按钮行（压缩/目标/模式/模型/插入/排队/停止/发送） |
+| `threadPane.jsx` | 消息流（历史 + 本轮实时 blocks 的接续）、只读/工作区缺失标记、撤销条、目标条、压缩说明、待执行队列 |
+| `dialogs.jsx` | 新建任务与内置文件夹选择器两个对话框（纯展示层） |
+| `goalCard.jsx` | 目标条 / 开启面板 / 目标报告，以及 `goalCard.jsx::GoalSection` 这个唯一装配处 |
+
+配套状态机抽成 hook（与视图同层）：`useGoal.js`（目标拉取/开启/停止/复位）、
+`useDirPicker.js`（目录浏览与书签）。纯逻辑一律抽成同级模块并有同名 `*.test.mjs`
+（零依赖、`node` 直接跑）。**拆分后要注意**：静态守卫（`undoScope` / `queueScope` /
+`compactContext` / `uiCopy` / `composerHint` 里读源码的那几条）是按文件路径写的，
+搬视图时必须**同步把守卫指向新文件**，否则门禁会以「找不到渲染处」变红——这是有意为之，
+它把「文案/判据搬到哪」变成一次显式决定。
 
 **`frontend/scripts/` 下的静态检查**（由 `npm test` 串联，以下为现有几道）各自守一类
 「构建阶段拦不住、只在浏览器里炸」的缺陷——**新增这类检查时同步本表**：
