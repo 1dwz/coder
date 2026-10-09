@@ -309,6 +309,184 @@ pub(super) async fn get_mode(
 }
 
 #[derive(Deserialize)]
+pub(super) struct ModeEffectiveQuery {
+    /// 工作区（与 `session_id` 二选一，`cwd` 优先）。见 `respond::resolve_query_cwd`。
+    #[serde(default)]
+    pub(super) cwd: String,
+    #[serde(default)]
+    pub(super) session_id: String,
+    /// 可选：把某个子代理类型自己的 `tools` 也叠上（第二条轴），看子代理实际能拿到什么。
+    /// 未知名 → 400（不静默回落 general：预览要能回答「这个名字对不对」）。
+    #[serde(default)]
+    pub(super) agent: Option<String>,
+    /// 是否按「某个活跃长期目标的当前轮」计算（决定 `finish_goal` 是否进候选集）。缺省 false。
+    #[serde(default)]
+    pub(super) goal: Option<bool>,
+}
+
+/// 一个工具全名属于哪条来源（`allowed` 每项的 `source` 字段）。
+///
+/// 判据与装配顺序同源：外部来源按**命名空间前缀**认（MCP 与插件的前缀不同，见
+/// `mcp::TOOL_PREFIX` / `plugins::TOOL_PREFIX`），运行期注册的算 `dynamic`，
+/// 其余（含条件性内置）一律 `builtin`。
+fn tool_source(state: &crate::state::AppState, name: &str) -> &'static str {
+    if name.starts_with(crate::mcp::TOOL_PREFIX) {
+        "mcp"
+    } else if name.starts_with(crate::plugins::TOOL_PREFIX) {
+        "plugin"
+    } else if state.tools.is_dynamic_tool(name) {
+        "dynamic"
+    } else {
+        "builtin"
+    }
+}
+
+/// `GET /api/modes/:name/effective?cwd=|session_id=&agent=&goal=` —— **生效工具预览**。
+///
+/// 回答一个此前只能靠试出来的问题：「这个模式下，实际会下发哪些工具？」
+///
+/// # 为什么必须有这个端点（它解决的是「配完不知道对不对」）
+///
+/// 模式的 `tools` 是**绝对白名单**，写错一项的后果是那个工具**静默消失**：模型只是说
+/// 「我没有那个工具」，用户看不到任何报错。写错的形态有好几种，且都不可见：
+/// 外部工具名拼错、MCP server 当前未连接因此名单里那一项命中不了、
+/// `external: false` 与名单里的 `mcp__*` 互相矛盾、工作区目录不存在导致整体强制只读。
+///
+/// # 判据与真实运行**同源**（这是本端点的全部价值）
+///
+/// 候选集 = [`crate::agent::assemble_tool_defs`]（真实下发的**过滤前**全集）；
+/// 裁定 = `crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit)`——与
+/// `tool_catalog::apply_pipeline`（下发侧）和 `agent::execute_tool_round`（执行侧）是同一个实现。
+/// 因此本端点**不可能**与真实行为分叉：它不重写任何一条判定。
+///
+/// 三件必须守住的纪律：
+/// 1. **绝不调用 `ensure_all_connected`**：它是只读预览，连一个外部进程都不该拉起
+///    （`mcp::status()` / `plugins::status()` 只读已有状态；未连接的来源在
+///    `external_sources` 里如实标出来，而不是顺手把它连上）。
+/// 2. **未连接的来源列不出具体工具名**：工具名只在握手之后的 `tools/list` 里存在。
+///    因此响应里给的是**来源级**事实（名字 / 状态 / 已连接时的工具名），
+///    前端据此把「名单里那一项命中不了」区分为「拼错」与「来源没连上」——两者下一步动作不同。
+/// 3. **名字先校验**（`check_name`）：它会被拼进 `modes::get` 的路径查找与 404 文案。
+///
+/// 预览按**已保存的**定义计算：草稿改动要先保存（界面必须如实说明，否则会显示一份
+/// 与实际生效不同的清单）。
+pub(super) async fn mode_effective(
+    axum::extract::State(state): axum::extract::State<crate::state::SharedState>,
+    AxumPath(name): AxumPath<String>,
+    AxumQuery(q): AxumQuery<ModeEffectiveQuery>,
+) -> Response {
+    if let Err(msg) = check_name(&name) {
+        return bad_request(msg);
+    }
+    let as_rules = super::RulesQuery {
+        cwd: q.cwd.clone(),
+        session_id: q.session_id.clone(),
+    };
+    let cwd = match super::respond::resolve_query_cwd(&state, &as_rules) {
+        Ok(cwd) => cwd,
+        Err(resp) => return *resp,
+    };
+    if crate::modes::get(&cwd, &name).is_none() {
+        return error_response(StatusCode::NOT_FOUND, format!("未知模式: {name}"));
+    }
+    // 与真实运行同一条解析链：`parse_stored`（名字已确认存在，因此只会给出该模式 / `plan` /
+    // 默认三者之一）+ `effective`（工作区目录不存在 ⇒ 强制只读）。
+    let mode = crate::run_mode::RunMode::parse_stored(&cwd, Some(&name)).effective(&cwd);
+    let workspace_missing = !crate::workspaces::dir_exists(&cwd);
+    let goal_active = q.goal.unwrap_or(false);
+    // 第二条轴（子代理类型的 `tools`）：走真实链路同一个入口 `agents::find` + `Agent::restriction`，
+    // 不另写一份「空 tools 是什么意思」。
+    let (agent_name, tool_limit) = match q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        None => (None, None),
+        Some(want) => match crate::agents::find(&cwd, want) {
+            Some(a) => (
+                Some(a.name.clone()),
+                a.restriction()
+                    .allow
+                    .map(|s| s.into_iter().collect::<Vec<String>>()),
+            ),
+            None => {
+                let known: Vec<String> = crate::agents::collect(&cwd)
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect();
+                return bad_request(format!(
+                    "未知子代理类型 {want:?}：可用类型为 {}",
+                    known.join(" / ")
+                ));
+            }
+        },
+    };
+    let (candidates, _skills) =
+        crate::agent::assemble_tool_defs(&state, &cwd, true, &mode, goal_active).await;
+    let pipeline = crate::tools::pipeline::Pipeline::new(&cwd, &mode, tool_limit.as_deref());
+    let mode_restriction = mode.restriction_at(&cwd);
+    let mut allowed: Vec<serde_json::Value> = Vec::new();
+    let mut blocked: Vec<serde_json::Value> = Vec::new();
+    for d in &candidates {
+        let decision = pipeline.check(&d.name, &d.name);
+        if decision.allowed() {
+            allowed.push(serde_json::json!({
+                "name": d.name,
+                "group": crate::tool_catalog::group_of(&d.name),
+                "source": tool_source(&state, &d.name),
+            }));
+        } else {
+            // 归因：`Pipeline::check` 先判模式、再判类型白名单，因此「两层都拦」时归给**模式**
+            // （先撞的那一层）。`layer` 的取值域只有 `mode` / `agent_type` 两个——它们是
+            // 用户下一步要改的那个东西（换模式 vs 改类型的 tools）。
+            let layer = if mode_restriction.permits(&d.name) {
+                "agent_type"
+            } else {
+                "mode"
+            };
+            blocked.push(serde_json::json!({
+                "name": d.name,
+                "layer": layer,
+                "reason": decision.reason.unwrap_or_default(),
+            }));
+        }
+    }
+    // 确定性输出：候选集来自多个来源（内置注册表 / MCP / 插件 / 条件性内置），顺序不稳定。
+    let by_name = |a: &serde_json::Value, b: &serde_json::Value| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    };
+    allowed.sort_by(by_name);
+    blocked.sort_by(by_name);
+    let counts = serde_json::json!({
+        "candidates": candidates.len(),
+        "allowed": allowed.len(),
+        "blocked": blocked.len(),
+    });
+    // 外部来源状态（**只读**，不连接）。未连接的来源列不出具体工具名——见本函数文档第 2 条。
+    let external_sources = serde_json::json!({
+        "mcp": state.mcp.status().await,
+        "plugins": state.plugins.status().await,
+    });
+    Json(serde_json::json!({
+        "mode": name,
+        // 真正生效的那个模式：工作区目录不存在时会被强制成 `plan`（与运行期同判据）。
+        "effective_mode": mode.name().unwrap_or(crate::preset::DEFAULT),
+        "workspace_missing": workspace_missing,
+        "read_only": mode.readonly_at(&cwd),
+        "external": mode.external_at(&cwd),
+        // `null` = 不裁剪；数组 = 白名单（可能是空数组 = 全拒）。与 `GET /api/modes/:name` 同形。
+        "roster": mode.definition(&cwd).and_then(|m| m.tools),
+        "goal_active": goal_active,
+        "agent": agent_name,
+        "allowed": allowed,
+        "blocked": blocked,
+        "external_sources": external_sources,
+        "counts": counts,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
 pub(super) struct ModePut {
     /// 项目级写时用到；`scope=global` 时可为空。
     #[serde(default)]
@@ -1267,5 +1445,282 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    // ——— 生效预览端点（`GET /api/modes/:name/effective`）———
+
+    /// 调一次预览端点（直调 handler，不经 HTTP）。
+    ///
+    /// 为什么不经 router：本组用例要断言的都在响应体里，而 `router()` 的注册由下面
+    /// `预览端点已注册且不与方法冲突` 单独钉住——两件事各自有用例，不必每个都走一遍 HTTP。
+    async fn effective(
+        state: &crate::state::SharedState,
+        cwd: &str,
+        name: &str,
+        agent: Option<&str>,
+    ) -> Response {
+        mode_effective(
+            axum::extract::State(state.clone()),
+            AxumPath(name.to_string()),
+            AxumQuery(ModeEffectiveQuery {
+                cwd: cwd.to_string(),
+                session_id: String::new(),
+                agent: agent.map(str::to_string),
+                goal: None,
+            }),
+        )
+        .await
+    }
+
+    /// 响应里 `allowed` / `blocked` 的工具名（排序后），供集合比较。
+    fn names_of(v: &serde_json::Value, key: &str) -> Vec<String> {
+        let mut out: Vec<String> = v[key]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    }
+
+    /// 建一份**项目级**自定义模式定义（不碰全局层，因此本组用例与 `%APPDATA%` 内容无关）。
+    fn write_mode(cwd: &str, name: &str, body: &str) -> PathBuf {
+        let p = mode_file(cwd, name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    /// **本端点存在的全部理由**：`allowed` 必须与真实下发集合**逐字同源**。
+    ///
+    /// 真实下发集合由 `agent::build_tool_defs`（下发侧的唯一装配入口，内部 = 装配 + `apply_pipeline`）
+    /// 给出。若预览自己拼一份候选集或自己写一条判定，两边就会在「少列一类来源」
+    /// 「漏掉条件性内置」这类地方静默分叉，而症状是「预览说能用、实际不行」。
+    ///
+    /// 三个模式各测一遍：默认（不裁剪）、极简（内置 roster）、自定义（项目级 roster）。
+    ///
+    /// 反向对照：把 handler 里的 `assemble_tool_defs` 换成只取
+    /// `state.tools.registered_defs()`（丢掉条件性内置），极简一例即红。
+    #[tokio::test]
+    async fn 预览的放行集与真实下发集合同源() {
+        let (state, data) = crate::test_support::state("modes-effective-same-source");
+        let dir = tmp_ws("effective-same-source");
+        let cwd = dir.to_str().unwrap();
+        // 自定义模式：只列 read_file 与一个外部来源通配
+        write_mode(
+            cwd,
+            "only-read",
+            "---\ndescription: 只读名单\nread_only: false\nexternal: false\ntools: [read_file, mcp__ghost__*]\n---\n\n看\n",
+        );
+        for name in [crate::preset::DEFAULT, crate::preset::MINIMAL, "only-read"] {
+            let mode = crate::run_mode::RunMode::parse_stored(cwd, Some(name)).effective(cwd);
+            let (real, _skills) =
+                crate::agent::build_tool_defs(&state, cwd, true, &mode, false, None).await;
+            let mut real_names: Vec<String> = real.into_iter().map(|d| d.name).collect();
+            real_names.sort();
+            let resp = effective(&state, cwd, name, None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{name}: 预览应成功");
+            let v = crate::test_support::json_body(resp).await;
+            assert_eq!(
+                names_of(&v, "allowed"),
+                real_names,
+                "{name}: 预览的放行集必须与真实下发集合逐字相同: {v}"
+            );
+            // 分类守恒：候选集被恰好分成放行与拦截两半（不丢项、不重复）
+            assert_eq!(
+                v["counts"]["allowed"].as_u64().unwrap() + v["counts"]["blocked"].as_u64().unwrap(),
+                v["counts"]["candidates"].as_u64().unwrap(),
+                "{name}: 放行 + 拦截 必须等于候选总数: {v}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 拦截项必须**说清是哪一层拦的**，并给出人读原因。
+    ///
+    /// 这是本端点与已被删除的「项目级工具开关」的关键差别：那个机制失效的核心原因正是
+    /// 「四个可能原因都不说清来源」，用户只能靠试。
+    ///
+    /// 同一条用例顺手钉住一座**静默面**：白名单里写错的外部名（`mcp__ghost__x`，
+    /// 没有任何 server 叫 ghost）既不在放行集里、也不在拦截集里——它不是「被拦」而是
+    /// 「根本不存在」。界面据此把它标成「未命中」；后端如实不编造（不得给它一个假的 reason）。
+    #[tokio::test]
+    async fn 拦截项说清是哪一层拦的() {
+        let (state, data) = crate::test_support::state("modes-effective-layer");
+        let dir = tmp_ws("effective-layer");
+        let cwd = dir.to_str().unwrap();
+        write_mode(
+            cwd,
+            "locked",
+            "---\ndescription: 只给读\nread_only: false\nexternal: false\ntools: [read_file, mcp__ghost__nope]\n---\n\n看\n",
+        );
+        let resp = effective(&state, cwd, "locked", None).await;
+        let v = crate::test_support::json_body(resp).await;
+
+        assert!(
+            names_of(&v, "allowed").contains(&"read_file".to_string()),
+            "白名单内的工具必须放行: {v}"
+        );
+        // write_file 在候选集里（内置工具），但不在白名单里 → 被模式那一层拦下
+        let wf = v["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "write_file")
+            .unwrap_or_else(|| panic!("write_file 应被拦下: {v}"));
+        assert_eq!(
+            wf["layer"], "mode",
+            "内置 roster 拦下的必须归到模式层: {wf}"
+        );
+        assert!(
+            wf["reason"].as_str().unwrap_or("").contains("write_file"),
+            "拒绝原因必须含工具名（人读）: {wf}"
+        );
+        // 名单里写错的外部名：两个集合都不含它（它是「不存在」，不是「被拦」）
+        assert!(
+            !names_of(&v, "allowed").contains(&"mcp__ghost__nope".to_string()),
+            "写错的外部名不得出现在放行集里: {v}"
+        );
+        assert!(
+            !names_of(&v, "blocked").contains(&"mcp__ghost__nope".to_string()),
+            "它不在候选集里，因此也不该出现在拦截集里（后端不编造一项）: {v}"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 第二条轴（子代理类型的 `tools`）也进预览，且归因到 `agent_type` 那一层。
+    ///
+    /// 反向对照：把 `?agent=` 去掉（同一个模式、同一个工作区）→ `write_file` 必须变成放行。
+    /// 少了这一半，用例在「`agent` 参数被忽略」时照样绿。
+    #[tokio::test]
+    async fn 子代理类型的白名单在预览里归到类型那一层() {
+        let (state, data) = crate::test_support::state("modes-effective-agent");
+        let dir = tmp_ws("effective-agent");
+        let cwd = dir.to_str().unwrap();
+
+        // 同一个模式：带 agent=explore 时 write_file 被类型白名单拦；不带时应放行。
+        let with_agent = crate::test_support::json_body(
+            effective(&state, cwd, "default", Some("explore")).await,
+        )
+        .await;
+        assert!(
+            names_of(&with_agent, "allowed").contains(&"read_file".to_string()),
+            "只读类型仍应放行读类工具: {with_agent}"
+        );
+        let wf = with_agent["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "write_file")
+            .unwrap_or_else(|| panic!("explore 类型必须拦住 write_file: {with_agent}"));
+        assert_eq!(
+            wf["layer"], "agent_type",
+            "必须归到类型那一层（下一步动作是改类型的 tools）: {wf}"
+        );
+        assert_eq!(
+            with_agent["agent"], "explore",
+            "响应要回显生效的类型名: {with_agent}"
+        );
+
+        let no_agent =
+            crate::test_support::json_body(effective(&state, cwd, "default", None).await).await;
+        assert!(
+            names_of(&no_agent, "allowed").contains(&"write_file".to_string()),
+            "不带 agent 时 write_file 必须放行（证明上面那条真的是第二轴拦的）: {no_agent}"
+        );
+        assert!(
+            no_agent["agent"].is_null(),
+            "未指定类型时应为 null: {no_agent}"
+        );
+
+        // 未知类型 → 400（不静默回落 general：预览要能回答「这个名字对不对」）
+        let bad = effective(&state, cwd, "default", Some("no-such-type")).await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 未知模式 404、非法名 400；工作区目录不存在时如实标记并走只读。
+    #[tokio::test]
+    async fn 预览的边界与工作区缺失() {
+        let (state, data) = crate::test_support::state("modes-effective-edge");
+        let dir = tmp_ws("effective-edge");
+        let cwd = dir.to_str().unwrap();
+
+        assert_eq!(
+            effective(&state, cwd, "no-such-mode", None).await.status(),
+            StatusCode::NOT_FOUND,
+            "未知模式必须是 404（与 GET /api/modes/:name 同口径）"
+        );
+        assert_eq!(
+            effective(&state, cwd, "../evil", None).await.status(),
+            StatusCode::BAD_REQUEST,
+            "名字会进路径查找，必须在校验处被拒"
+        );
+
+        // 工作区目录不存在 → 与运行期同判据：强制只读，并把「为什么」写进响应
+        let gone = dir.join("gone");
+        let gone_cwd = gone.to_str().unwrap().to_string();
+        let v = crate::test_support::json_body(effective(&state, &gone_cwd, "default", None).await)
+            .await;
+        assert_eq!(v["workspace_missing"], true, "{v}");
+        assert_eq!(v["read_only"], true, "工作区缺失必须按只读预览: {v}");
+        assert_eq!(v["effective_mode"], crate::run_mode::PLAN, "{v}");
+        let wf = v["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "write_file")
+            .unwrap_or_else(|| panic!("只读回退必须拦住 write_file: {v}"));
+        assert_eq!(wf["layer"], "mode", "{wf}");
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 路由已注册，且与 `/api/modes/:name` 不冲突（段数不同）。
+    ///
+    /// 走真 HTTP：`Query` 的 `#[serde(default)]` 只有经 serde 才被验证（直调 handler 时
+    /// 字段是我在 Rust 里填的，摘掉 `default` 也照样过）。
+    #[tokio::test]
+    async fn 预览端点已注册且查询参数可省略() {
+        use tower::ServiceExt;
+        let (state, data) = crate::test_support::state("modes-effective-route");
+        let dir = tmp_ws("effective-route");
+        let cwd = dir.to_str().unwrap();
+        let app = crate::routes::router().with_state(state.clone());
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!(
+                "/api/modes/default/effective?cwd={}",
+                urlencoding_cwd(cwd)
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        // 只带 cwd：`agent` / `goal` / `session_id` 全部省略也必须能解析
+        let v = crate::test_support::json_body(resp).await;
+        assert_eq!(v["mode"], "default", "{v}");
+        assert!(v["goal_active"].as_bool() == Some(false), "{v}");
+        assert!(v["agent"].is_null(), "{v}");
+        assert!(v["external_sources"]["mcp"].is_array(), "{v}");
+        assert!(
+            !names_of(&v, "allowed").is_empty(),
+            "默认模式必须有放行项: {v}"
+        );
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 查询参数里的 cwd 需要 URL 编码（Windows 路径含 `:` 与 `\`）。
+    fn urlencoding_cwd(cwd: &str) -> String {
+        format!("/api/modes/default/effective?cwd={cwd}")
+            .replace('\\', "%5C")
+            .replace(':', "%3A")
     }
 }

@@ -11,6 +11,7 @@ import {
   getMcpServers, mcpAction, mcpSetEnabled,
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste, getModes,
+  getModeEffective,
   insertRunInput, queueChat, getQueue, removeQueuedChat, updateQueuedChat, getRuns, retryRun,
   getRunChanges, undoRun, getSessionLastChanges,
   getCompactPreview, compactSession,
@@ -218,6 +219,11 @@ export default function App() {
   const [modeErr, setModeErr] = useState('')            // 错误条
   const [modeSaved, setModeSaved] = useState('')        // 保存/删除成功的一行说明
   const [modeGlobalDir, setModeGlobalDir] = useState('') // 全局层落点（后端下发，供提示/新建路径展示）
+  // 生效预览（只读端点）：该模式下**实际会下发**哪些工具、被哪一层拦下。
+  // 与 `modeCurrent` 分开：详情是「定义长什么样」，预览是「按它实际会发生什么」，
+  // 两者按同一次读取同步刷新，但任一失败都不该让另一个消失。
+  const [modeEffective, setModeEffective] = useState(null)
+  const [modePreviewBusy, setModePreviewBusy] = useState(false)
   // 「子代理」分区：与「模式」分区同构（自定义类型定义文件的读写）。
   const [agentList, setAgentList] = useState([])         // 全部类型（内置 + 全局 + 项目级）
   // 被忽略的定义文件（同名冲突，如手写的 general.md）。**不是可选装饰**：
@@ -768,6 +774,8 @@ export default function App() {
   /// 正在编辑的工作区走，残留上一个工作区的正文会把改动写进别人的 `.coder/modes/`。
   const loadModes = async (cwd) => {
     setModeCurrent(null)
+    // 预览与详情同生命周期：切会话/切工作区时一并作废，避免显示上一个工作区的读数。
+    setModeEffective(null)
     setModeErr('')
     setModeSaved('')
     if (!cwd) { setModes([]); setModeGlobalDir(''); return }
@@ -796,9 +804,33 @@ export default function App() {
     try {
       const r = await getMode(cwd, name)
       setModeCurrent(r)
+      // 顺带算一遍生效预览：它按**已保存的**定义计算，与详情同一个来源，因此不会出现
+      // 「编辑器显示 A、预览算的是 B」。失败不阻断详情（预览是辅助信息，不是编辑的前提）。
+      loadModeEffective(name)
     } catch (e) {
       setModeCurrent(null)
       setModeErr(errorMessage(e, '模式详情读取失败'))
+    }
+  }
+
+  /// 生效预览（**只读**端点）：该模式下实际会下发哪些工具、被哪一层拦下。
+  ///
+  /// 有意**不**在草稿变化时自动重算：端点算的是**已保存**的定义，草稿未保存时重算只会
+  /// 得到同一份旧读数，却让人以为「我改了它没反应」。因此只在选中 / 保存后拉取，
+  /// 面板里另有「刷新」按钮与「草稿未保存」提示。
+  const loadModeEffective = async (name) => {
+    const cwd = currentCwdRef.current || ''
+    if (!name) { setModeEffective(null); return }
+    setModePreviewBusy(true)
+    try {
+      const r = await getModeEffective(cwd, name)
+      setModeEffective(r)
+    } catch (e) {
+      // 预览失败不写全局错误条（会与保存/删除的错误混在一起）：清空并让面板显示「尚未读取」。
+      setModeEffective(null)
+      setModeErr(errorMessage(e, '生效预览读取失败'))
+    } finally {
+      setModePreviewBusy(false)
     }
   }
 
@@ -818,6 +850,9 @@ export default function App() {
       // 回填当前详情（保留服务端算出来的字段：file / source / 内部字段）
       const fresh = await getMode(cwd, name)
       setModeCurrent(fresh)
+      // 保存后立即重算预览：面板显示的必须是**刚落盘**那一份定义算出来的结果
+      // （否则用户改完白名单看不到效果变化，只能靠猜）。
+      loadModeEffective(name)
       const where = r?.file || (scope === 'global' ? `<数据目录>/modes/${name}.md` : `.coder/modes/${name}.md`)
       setModeSaved(`已写入 ${where}，改动从下一个任务起生效`)
       // 作用域变了（全局写会改变输入框选择器的清单无关，但刷新一次更稳）
@@ -840,6 +875,8 @@ export default function App() {
       const r = await deleteMode(cwd, name, scope)
       if (Array.isArray(r?.modes)) setModes(r.modes)
       setModeCurrent(null)
+      // 定义没了，预览也要跟着消失（留着会显示一份已不存在的定义的读数）
+      setModeEffective(null)
       const where = r?.file || (scope === 'global' ? `<数据目录>/modes/${name}.md` : `.coder/modes/${name}.md`)
       setModeSaved(`已删除 ${where}`)
       // 被删的可能正是当前会话用的模式，输入框选择器的清单要跟着更新
@@ -3489,6 +3526,9 @@ export default function App() {
                 onLoadMode={loadMode}
                 onSave={saveMode}
                 onDelete={removeMode}
+                effective={modeEffective}
+                previewBusy={modePreviewBusy}
+                onPreview={loadModeEffective}
                 saving={modeBusy === 'save'}
                 deleting={modeBusy === 'delete'}
                 error={modeErr}

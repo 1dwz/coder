@@ -800,6 +800,7 @@ lock: true                            # true = 会话级锁定
 | --- | --- | --- |
 | `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir, global_dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`lock`/`builtin`/`has_prompt`，另有 `source`（`"builtin"` \| `"global"` \| `"workspace"`）与 `file`（生效层定义文件绝对路径，无则 `null`）。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
 | `GET /api/modes/:name` | `?cwd=`（可选） | 单个模式的完整定义：在上表字段外另有 `internal: bool` + `prompt: String`（正文 = 专属系统指令）+ `dir` + `global_dir` + `origin`。未知模式名 → **404** |
+| `GET /api/modes/:name/effective` | `?cwd=` 或 `?session_id=`，另可带 `?agent=` / `?goal=true` | **生效工具预览（只读）**：该模式下**实际会下发**哪些工具、被哪一层拦下。返回 `allowed[{name,group,source}]` / `blocked[{name,layer,reason}]`（`layer` ∈ `mode`\|`agent_type`）/ `external_sources{mcp,plugins}` / `counts{candidates,allowed,blocked}`，另带 `mode`/`effective_mode`/`workspace_missing`/`read_only`/`external`/`roster`。未知模式 **404**、未知 `agent` **400**。判据与真实下发**同源**（`agent::assemble_tool_defs` + `tools::pipeline::Pipeline::check`），不另写一份判定 |
 | `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<name>.md`（frontmatter + 正文=专属指令）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。目录不存在则创建；先写 `<name>.md.tmp` 再 rename（原子）。`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
 | `DELETE /api/modes/:name` | `?cwd=`（可选）+ `?scope=`（可选，缺省 `project`） | 删除该层级的模式定义文件，回落到下一层（全局→内置，或项目级→全局/内置）。**该层无文件 → 404**；成功返回 `{ok, name, file, modes}` |
 | `POST /api/chat` | `mode`（可选） | 模式名；省略/`"default"` = 全能力；其它 → 400。首个任务时锁定会话 |
@@ -867,6 +868,12 @@ curl -X DELETE 'http://127.0.0.1:7610/api/modes/global-strict?scope=global'
 curl -X POST http://127.0.0.1:7610/api/chat \
   -H 'Content-Type: application/json' \
   -d '{"session_id":"<sid>","content":"把 README 的错别字改掉","mode":"minimal"}'
+
+# 生效预览：这个模式下实际会下发哪些工具、被哪一层拦下（只读，不连接任何外部服务）
+curl 'http://127.0.0.1:7610/api/modes/minimal/effective?cwd=D:/proj'
+
+# 看某个子代理类型（第二条轴）实际能拿到什么：叠上它的 tools 白名单
+curl 'http://127.0.0.1:7610/api/modes/default/effective?cwd=D:/proj&agent=explore'
 ```
 
 ### 前端
@@ -906,6 +913,18 @@ curl -X POST http://127.0.0.1:7610/api/chat \
 - **`external` 与白名单是两条轴，别混**：`external = false`（「不加载外部资源」）是**更早一道**——
   MCP / 插件 / 技能连装配阶段都不参与；白名单是「加载了，但只放行这几条」。反过来，
   勾了 `external` 却把白名单写成 `mcp__*` 就等于全放行该来源。
+- **生效预览**（编辑器底部的「▾ 生效预览」块）：点开/刷新即调 `GET /api/modes/:name/effective`，
+  列出该模式下**实际会下发**的工具（按分组 + 标出来源）、被拦下的项**及其原因与是哪一层拦的**，
+  以及**白名单里哪些项命中不了任何工具**。后者是模式配置唯一的静默失效形态：名单里写错一项，
+  那个工具只是静默消失，不报错也不提示。
+  - 它**按已保存的定义**计算：有未保存的草稿时块内会明说「预览仍是已保存的那份定义」，
+    不会用草稿重算一遍（否则同一份读数配上不同文案更容易误判）。
+  - 未命中项的原因由后端/纯逻辑给出，并把「写错了」与「来源没接上」分开：
+    `mcp__github__nope`（server 已连接、名字不存在）与 `mcp__gitlab__x`（server 未连接、
+    此刻无从核对）的下一步动作完全不同。
+  - 预览**只读且不连接外部服务**：未连接的 MCP server / 插件状态如实列出，但不会被它顺手拉起来
+    （工具名只在握手之后存在，所以未连接时列不出具体工具名）。
+  - 内置模式（default / minimal）虽然不可编辑，同样能看预览——「它到底下发什么」是配置前该知道的事。
 - **项目级工具开关已删除**：`.coder/tools.json` 不再存在，工具限制只在**模式自己的 `tools` 白名单**里——
   想“只让 AI 读写文件”，就建一个 `tools` 只列文件类工具的模式，并在聊天输入框选择它。
 

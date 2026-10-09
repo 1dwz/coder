@@ -617,6 +617,28 @@ pub(crate) async fn build_tool_defs(
     goal_active: bool,
     tool_limit: Option<&[String]>,
 ) -> (Vec<common::ToolDef>, Vec<String>) {
+    let (mut defs, skill_names) =
+        assemble_tool_defs(state, cwd, allow_subagents, mode, goal_active).await;
+    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, tool_limit);
+    (defs, skill_names)
+}
+
+/// **装配**本轮的工具定义全集（内置 + MCP + 插件 + 条件性内置），**未过任何闸门**。
+///
+/// 与 [`build_tool_defs`] 的关系：后者 = 本函数 + [`tool_catalog::apply_pipeline`]。
+/// 拆出来只有一个理由——「生效预览」端点（`routes::modes_admin::mode_effective`）要拿到
+/// **过滤前**的候选集合，再用**同一个** `Pipeline` 逐名归因出「放行 / 被模式拦 / 被子代理类型拦」。
+/// 预览若自己拼一份候选集，它与真实下发集合的差异（少列一类来源、漏掉条件性内置）会在
+/// 用户看不见的地方累积，而症状恰好是「预览说能用、实际不行」这种最难归因的一类。
+///
+/// 调用方**必须**在拿到结果后自行过滤：本函数不做任何裁剪，直接把全集交给模型等于取消所有门禁。
+pub(crate) async fn assemble_tool_defs(
+    state: &AppState,
+    cwd: &str,
+    allow_subagents: bool,
+    mode: &crate::run_mode::RunMode,
+    goal_active: bool,
+) -> (Vec<common::ToolDef>, Vec<String>) {
     // 外部扩展：模式说不加载时，连技能清单都不读（技能名参与 `use_skill` 的追加判据），
     // MCP / 插件的工具定义也一并跳过——它们的 `tool_defs()` 会遍历已连接 server，
     // 把工具塞进 defs 再靠 roster 筛掉会让「都不加载」变成「加载了但不给用」。
@@ -646,7 +668,8 @@ pub(crate) async fn build_tool_defs(
         crate::subagent::has_runner(),
         goal_active,
     );
-    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, tool_limit);
+    // **不做任何裁剪**：`apply_pipeline` 由调用方（[`build_tool_defs`]）执行——预览端点要用
+    // 过滤前的全集做归因，见本函数文档。
     (defs, skill_names)
 }
 

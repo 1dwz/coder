@@ -1802,6 +1802,50 @@ fn urlencoding(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// 工具清单与模式白名单的**同源门禁**
+//
+// 白名单校验放行的合法名（`tool_catalog::catalog_names() ∪ protocol_names()`）与
+// `/api/tools` 列出的内置清单必须**互相覆盖**：清单是用户「能看见什么」的唯一出处，
+// 而白名单的本职就是从看得见的清单里挑。少列一项 = 「能写进去、却看不到它存在」。
+// ---------------------------------------------------------------------------
+
+/// `GET /api/tools` 的清单必须覆盖白名单可列出的每一个名字（含协议工具）。
+///
+/// 反向对照：把 `list_tools` 里那组条件性内置改回 5 项（去掉 `goal::tool_def_def()`），
+/// 本用例即红——`finish_goal` 曾长期处于「白名单校验收它、清单不列它」的状态。
+#[tokio::test]
+async fn 工具清单覆盖白名单可列出的全部内置名() {
+    use tower::ServiceExt;
+    let (state, dir) = crate::test_support::state("tools-catalog-same-source");
+    let app = super::router().with_state(state.clone());
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/api/tools")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = crate::test_support::json_body(resp).await;
+    let listed: Vec<String> = v["tools"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut expected = crate::tool_catalog::catalog_names();
+    expected.extend(crate::tool_catalog::protocol_names());
+    for name in expected {
+        assert!(
+            listed.contains(&name),
+            "白名单可列出 {name}，清单却没列它（用户会看不到自己刚写进去的工具）: {listed:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
 // 模型用途视图（`GET /api/settings` 的 `model_purposes` / `model_references`）
 //
 // 这三条钉住的是「界面看到的生效模型必须与执行期用到的模型同源」：

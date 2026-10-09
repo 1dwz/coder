@@ -2159,6 +2159,38 @@ button.pk-foot:hover { color: var(--accent); }
 .modes-chk input { width: auto !important; margin: 2px 0 0 !important; accent-color: var(--accent); flex: none; }
 .modes-chk small { display: block; color: var(--text-faint); font-size: 11px; line-height: 1.45; margin-top: 2px; }
 .modes-block { margin-top: 14px; }
+/* 生效预览：它是**只读读数**，与可编辑控件在视觉上分开（左侧竖线 + 次级背景），
+   否则用户会以为那几个数字/清单也能点。 */
+.modes-effective {
+  padding: 10px 12px; border: 1px solid var(--border); border-left: 3px solid var(--accent);
+  border-radius: 11px; background: var(--panel-2);
+}
+.modes-effective .mf-title {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-wrap: wrap; /* 窄屏必须可换行：这一行同时有标题与「刷新」按钮 */
+}
+.modes-effective-toggle {
+  background: none; border: 0; padding: 0; cursor: pointer;
+  color: var(--text); font: inherit; font-weight: 600;
+}
+.modes-effective-toggle:hover { color: var(--accent); }
+.modes-effective-groups { margin-top: 8px; }
+.modes-effective-group { margin-bottom: 8px; }
+.modes-effective-chip {
+  display: inline-block; margin: 0 6px 4px 0; padding: 1px 7px;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--panel-3); color: var(--text-dim);
+  font: 11.5px/1.7 Consolas, "Cascadia Mono", monospace;
+  white-space: nowrap; /* 工具名不得被折行拆成两半 */
+}
+.modes-unmatched { margin-top: 8px; }
+.modes-unmatched-list {
+  margin: 4px 0 0; padding-left: 18px; color: var(--text-dim); font-size: 12px; line-height: 1.6;
+  word-break: break-all; /* 长工具全名（mcp__server__tool）必须能在窄屏换行 */
+}
+.modes-unmatched-list code { color: var(--text); }
+.modes-effective-blocked { margin-top: 8px; }
+.modes-effective-blocked summary { cursor: pointer; }
 .modes-tools {
   margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border);
   border-radius: 11px; background: var(--panel-2);

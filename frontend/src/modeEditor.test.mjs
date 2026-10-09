@@ -22,7 +22,13 @@ import {
   PROMPT_MAX_BYTES,
   promptBytes,
   promptTooLong,
+  flattenSources,
+  entryReachability,
+  unreachableEntries,
+  effectiveSummary,
+  EXTERNAL_SOURCE_PREFIXES,
 } from './modeEditor.js'
+import fs from 'node:fs'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -339,6 +345,136 @@ t('模式草稿与 payload 不得再带 subagent_mode', () => {
     Object.keys(modeDraft({})).sort(),
     ['description', 'external', 'lock', 'name', 'prompt', 'read_only', 'tools', 'toolsMode'],
   )
+})
+
+// ---------------- 生效预览（entryReachability / unreachableEntries） ----------------
+//
+// 这组用例守的是模式配置**唯一的静默失效形态**：名单里写错一项 → 那个工具静默消失，
+// 用户看不到任何报错。判据必须把「写错」与「来源没接上」分开——两者下一步动作不同。
+
+const EFFECTIVE_SAMPLE = {
+  mode: 'default',
+  effective_mode: 'default',
+  workspace_missing: false,
+  read_only: false,
+  external: true,
+  roster: null,
+  goal_active: false,
+  agent: null,
+  counts: { candidates: 4, allowed: 3, blocked: 1 },
+  allowed: [
+    { name: 'read_file', group: '文件', source: 'builtin' },
+    { name: 'write_file', group: '文件', source: 'builtin' },
+    { name: 'mcp__github__list_issues', group: '扩展能力', source: 'mcp' },
+  ],
+  blocked: [{ name: 'run_command', layer: 'mode', reason: '本次任务是模式（x）：…' }],
+  external_sources: {
+    mcp: [
+      { name: 'github', status: 'connected', enabled: true, tools: ['mcp__github__list_issues'] },
+      { name: 'gitlab', status: 'idle', enabled: true, tools: [] },
+    ],
+    plugins: [],
+  },
+}
+
+t('flattenSources：把 {mcp,plugins} 摊平成带状态的来源清单', () => {
+  const src = flattenSources(EFFECTIVE_SAMPLE)
+  assert.deepEqual(src.map((s) => `${s.kind}:${s.name}:${s.status}`), [
+    'mcp:github:connected',
+    'mcp:gitlab:idle',
+  ])
+  assert.equal(src[0].toolCount, 1)
+  assert.deepEqual(flattenSources(null), [], '没有读数时不得抛错')
+  assert.deepEqual(flattenSources({ external_sources: { mcp: [null, {}] } }), [])
+})
+
+t('entryReachability：精确名与通配都按「是否覆盖到真实工具」判定', () => {
+  const universe = ['read_file', 'mcp__github__list_issues']
+  assert.equal(entryReachability('read_file', universe).matched, true)
+  assert.equal(entryReachability('mcp__github__list_issues', universe).matched, true)
+  const w = entryReachability('mcp__github__*', universe)
+  assert.equal(w.matched, true)
+  assert.equal(w.kind, 'wildcard')
+  assert.deepEqual(w.hits, ['mcp__github__list_issues'])
+  // `mcp__*` 匹配全部 MCP 工具（前缀 `mcp__`）
+  assert.equal(entryReachability('mcp__*', universe).matched, true)
+})
+
+t('entryReachability：拼错的名字是「未命中」，不是「核对不了」', () => {
+  const r = entryReachability('mcp__github__list_issuez', ['read_file'], flattenSources(EFFECTIVE_SAMPLE))
+  assert.equal(r.matched, false)
+  assert.equal(r.unresolved, false, '来源已连接时这是确凿的「这个名字不存在」')
+  assert.match(r.reason, /拼错|没有叫这个名字/)
+})
+
+t('entryReachability：来源未连接时标记为「核对不了」，不误报写错', () => {
+  const sources = flattenSources(EFFECTIVE_SAMPLE)
+  const r = entryReachability('mcp__gitlab__list_issues', ['read_file'], sources)
+  assert.equal(r.matched, false)
+  assert.equal(r.unresolved, true, '来源 idle 时判不了，必须与「写错」分开')
+  assert.match(r.reason, /未连接/)
+  const w = entryReachability('mcp__gitlab__*', ['read_file'], sources)
+  assert.equal(w.unresolved, true)
+})
+
+t('unreachableEntries：全集必须含「被拦下但真实存在」的工具', () => {
+  const universe = [
+    ...EFFECTIVE_SAMPLE.allowed.map((a) => a.name),
+    ...EFFECTIVE_SAMPLE.blocked.map((b) => b.name),
+  ]
+  const sources = flattenSources(EFFECTIVE_SAMPLE)
+  // run_command 被模式拦下了，但它是真实工具 → 不得被标成「未命中」
+  assert.deepEqual(
+    unreachableEntries(['run_command', 'read_file'], universe, sources).map((r) => r.entry),
+    [],
+    '只用 allowed 当全集会把每个被拦的工具误标成未命中',
+  )
+  // 反面：拼错的那条必须被列出来
+  assert.deepEqual(
+    unreachableEntries(['read_file', 'mcp__github__nope'], universe, sources)
+      .map((r) => r.entry),
+    ['mcp__github__nope'],
+  )
+  // 名单为空 / 缺失时不得凭空报错（空白名单 ≠ 配置错误）
+  assert.deepEqual(unreachableEntries([], universe, sources), [])
+  assert.deepEqual(unreachableEntries(null, universe, sources), [])
+})
+
+t('effectiveSummary：数字取端点读数，并如实说明外部来源与工作区缺失', () => {
+  const s = effectiveSummary(EFFECTIVE_SAMPLE)
+  assert.match(s, /候选 4 项：放行 3 项，拦截 1 项/)
+  const noExt = effectiveSummary({ ...EFFECTIVE_SAMPLE, external: false })
+  assert.match(noExt, /不加载外部资源/)
+  const missing = effectiveSummary({
+    ...EFFECTIVE_SAMPLE,
+    workspace_missing: true,
+    agent: 'explore',
+    blocked: [
+      { name: 'write_file', layer: 'agent_type', reason: 'x' },
+      { name: 'run_command', layer: 'mode', reason: 'y' },
+    ],
+  })
+  assert.match(missing, /工作区目录不存在/)
+  assert.match(missing, /其中 1 项是被子代理类型「explore」的白名单拦的/)
+  assert.equal(effectiveSummary(null), '')
+})
+
+t('外部来源前缀与后端 mcp::TOOL_PREFIX / plugins::TOOL_PREFIX 同值', () => {
+  assert.deepEqual(EXTERNAL_SOURCE_PREFIXES, [['mcp__', 'mcp'], ['ex__', 'plugin']])
+  assert.equal(entryReachability('ex__demo__do_it', ['ex__demo__do_it']).matched, true)
+})
+
+t('生效预览面板：渲染的是端点读数，且必须说明「按已保存的定义算」', () => {
+  const src = fs.readFileSync(new URL('./settingsModes.jsx', import.meta.url), 'utf8')
+  assert.match(src, /function ModeEffectivePanel\(/, '面板组件必须存在')
+  // 数字与清单来自 effective（端点），不得在界面里重算「哪些工具可用」
+  assert.match(src, /effectiveSummary\(effective\)/, '结论文案必须由纯逻辑给出（界面不另写一版）')
+  assert.match(src, /unreachableEntries\(/, '未命中项必须由纯逻辑算出')
+  // 草稿未保存时预览算的是旧定义，必须说出来（否则用户会认为改动没生效）
+  assert.match(src, /预览仍是<strong>已保存<\/strong>的那份定义/)
+  assert.match(src, /onPreview\(name\)/, '面板的「刷新」必须回调 App 的加载器')
+  // 未命中的原因由后端给（本文件不得再写一版原因文案）
+  assert.match(src, /u\.reason/, '未命中原因直接渲染后端给的 reason')
 })
 
 let failed = 0

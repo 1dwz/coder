@@ -146,6 +146,20 @@ MCP 静态白名单，按工作区裁剪）**已于 2026-10-08 整份删除**。
 - `PUT /api/modes/:name` —— 写入 `<cwd>/.coder/modes/<name>.md`（frontmatter + 正文）；`tools` 三态、
   `prompt` 超 32 KiB → 400 不截断；先写 `.tmp` 再 rename。
 - `DELETE /api/modes/:name?cwd=` —— 删掉工作区覆盖文件（无文件 → 404），回到内置定义。
+- `GET /api/modes/:name/effective?cwd=|session_id=&agent=&goal=` —— **生效工具预览**（只读）。
+  回答「这个模式实际会下发哪些工具、被哪一层拦下」。设计要点：
+  - **判据与真实下发同源**，不是另写一份「预览逻辑」：候选集取 `agent::assemble_tool_defs`
+    （真实下发的**过滤前**全集，为此把它从 `build_tool_defs` 里抽出来），逐名过
+    `tools::pipeline::Pipeline::check`——与下发侧 `apply_pipeline`、执行侧
+    `execute_tool_round` 是同一个实现。预览若自己拼一份候选集，「少列一类来源」这类漂移
+    会静默累积，而症状恰好是「预览说能用、实际不行」。
+  - **拦截项按层归因**（`layer` ∈ `mode` / `agent_type`）：两层都拦时归给**先撞的那一层**
+    （`Pipeline::check` 的判定顺序）。用户据此知道下一步该改什么（换模式 vs 改类型的 `tools`）。
+  - **纯读、不连接外部服务**：绝不调 `ensure_all_connected`。未连接的来源在
+    `external_sources` 里如实标出，但**列不出具体工具名**——工具名只在 `tools/list` 握手之后
+    存在。这正好是前端把「名单里那一项命中不了」分成「拼错」与「来源没接上」的依据。
+  - 它**按已保存的定义**计算：草稿未保存时前端会明说这一点，不用草稿重算
+    （否则「我改了它没反应」会被误读成改动没生效）。
 - 会话 DTO 只带 `mode`（锁定值）；**没有**「模式是否可选」这类开关字段——模式对任何工作区都可用。
 - 前端 `runModes.js` 的 `modeSelectorState` 给出选择器状态：判据只有「会话是否已开始」
   （`.coder/system.md` 不再参与）；**已锁定时展示锁定值**（不是用户上次的草稿）。
@@ -172,4 +186,12 @@ MCP 静态白名单，按工作区裁剪）**已于 2026-10-08 整份删除**。
 - `routes/tests.rs`：会话模式首个任务定格、锁定为默认后拒具体模式、身份文件不禁用模式、
   内部只读模式不接受客户端提交。
 - 前端：`runModes.test.mjs`（选择器判据 + `selectValueFor` 回落 + 后缀文案）、
-  `runMode.test.mjs`（请求体）、`modeEditor.test.mjs`（设置页「模式」分区的增删改）。
+  `runMode.test.mjs`（请求体）、`modeEditor.test.mjs`（设置页「模式」分区的增删改 +
+  生效预览的纯逻辑：`entryReachability` / `unreachableEntries` / `effectiveSummary`）。
+- `routes/modes_admin.rs::tests`：`预览的放行集与真实下发集合同源`（逐模式比对
+  `build_tool_defs` 的结果，反向对照：候选取 `registered_defs()` 即红）、
+  `拦截项说清是哪一层拦的`、`子代理类型的白名单在预览里归到类型那一层`
+  （反向对照：`Pipeline::new(..., None)` 即红）、`预览的边界与工作区缺失`、
+  `预览端点已注册且查询参数可省略`（走真 HTTP，验 serde 默认值）。
+- `routes/tests.rs::工具清单覆盖白名单可列出的全部内置名`：`GET /api/tools` 必须覆盖
+  `catalog_names() ∪ protocol_names()`（反向对照：去掉清单里的 `finish_goal` 即红）。

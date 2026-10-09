@@ -268,6 +268,31 @@ export const deleteMode = (cwd, name, scope) =>
   api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`, { method: 'DELETE' })
 /** 兼容别名：`/api/modes` 与 `/api/presets` 是同一份清单。 */
 export const getPresets = () => api('/api/presets')
+
+/**
+ * 生效工具预览（**只读**）：该模式下实际会下发哪些工具、被哪一层拦下。
+ *
+ * 判据与真实下发完全同源（后端 `agent::assemble_tool_defs` + `Pipeline::check`），
+ * 因此它不会与真实行为分叉。响应字段：
+ * - `mode`（请求的名字）/ `effective_mode`（真正生效的；工作区目录不存在时是 `plan`）
+ * - `workspace_missing` / `read_only` / `external` / `roster`（null = 不裁剪）
+ * - `allowed[{name,group,source}]` / `blocked[{name,layer,reason}]`，`layer` ∈ `mode`|`agent_type`
+ * - `external_sources{mcp[],plugins[]}`：**只读**状态，未连接的来源列不出具体工具名
+ * - `counts{candidates,allowed,blocked}`
+ *
+ * @param {object} [opts] `{ sessionId, agent, goal }`：
+ *   `agent` 叠上某个子代理类型的 `tools`（第二条轴，看子代理实际能拿到什么）；
+ *   `goal` 按「活跃长期目标的当前轮」算（决定 `finish_goal` 是否进候选集）。
+ */
+export const getModeEffective = (cwd, name, opts = {}) => {
+  const q = new URLSearchParams()
+  if (cwd) q.set('cwd', cwd)
+  else if (opts.sessionId) q.set('session_id', opts.sessionId)
+  if (opts.agent) q.set('agent', opts.agent)
+  if (opts.goal) q.set('goal', 'true')
+  const qs = q.toString()
+  return api(`/api/modes/${encodeURIComponent(name)}/effective${qs ? `?${qs}` : ''}`)
+}
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
 
 /// 开启长期目标（goal）：后端创建 goal + 首轮 run 并立即后台执行。

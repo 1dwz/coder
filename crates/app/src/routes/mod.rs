@@ -108,6 +108,13 @@ pub fn router() -> Router<SharedState> {
                 .put(modes_admin::put_mode)
                 .delete(modes_admin::delete_mode),
         )
+        // 生效工具预览（只读）：该模式下**实际会下发**哪些工具、被哪一层拦下。
+        // 判据与真实下发完全同源（`agent::assemble_tool_defs` + `Pipeline::check`），
+        // 因此它不会与真实行为分叉；`cwd` / `session_id` 二选一。
+        .route(
+            "/api/modes/:name/effective",
+            get(modes_admin::mode_effective),
+        )
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
         .route(
@@ -1301,12 +1308,21 @@ async fn list_tools(
 ) -> Response {
     let (mcp, plugin_tools) = tokio::join!(state.mcp.tool_defs(), state.plugins.tool_defs());
     let mut builtin = state.tools.status();
+    // 条件性内置工具也补进清单：它们由 `tool_catalog::append_conditional_defs` 追加，
+    // 而 `state.tools.status()` 只含内置注册表里的那些，不补会出现「能写进模式白名单、
+    // 清单里却找不到」的空白。
+    //
+    // **清单必须覆盖 `catalog_names() ∪ protocol_names()`**（白名单校验的合法名集合）：
+    // 少一项就意味着「用户可以把它写进白名单，但界面上看不到它存在」。`finish_goal` 曾长期
+    // 漏在这里（白名单校验收它、清单不列它），由
+    // `routes::tests::工具清单覆盖白名单可列出的全部内置名` 钉住。
     for d in [
         crate::skills::tool_def_def(),
         crate::subagent::tool_def_def(),
         crate::agent::mcp_reconnect_tool_def_def(),
         crate::plan::tool_def_def(),
         crate::finish::tool_def_def(),
+        crate::goal::tool_def_def(),
     ] {
         if builtin
             .iter()
