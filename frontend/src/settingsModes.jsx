@@ -5,7 +5,7 @@
 // 不持有全局状态，不直接调用 API。
 import React, { useState, useMemo, useEffect } from 'react'
 import {
-  validateModeName, modeDraft, modePayload, modeDirty,
+  validateModeName, modeDraft, modeDraftFrom, modePayload, modeDirty,
   modePanelState, canDelete, canEdit, editableInScope, scopeOfSource,
   PROMPT_MAX_BYTES, promptBytes, promptTooLong,
   entryCovers, toggleAll, wildcardEntries, isWildcardEntry,
@@ -15,20 +15,38 @@ import { groupCatalog, normalizeNames, errorMessage, briefDescription, groupExte
 // 生效预览面板是**共享组件**（「子代理」分区用的是同一个）：两处回答的是同一个问题，
 // 各写一份必然漂移，而漂移的症状是「同一件事在两页给出不同答案」。
 import { EffectivePanel } from './settingsEffective.jsx'
+// 「新建」时的名字判据与「子代理」分区共用同一份实现。
+import { definitionNameConflict } from './definitionNames.js'
 
 
-/// 新建模式表单：输入模式名 + 实时校验 + 重名拦截。
-/// 用内联展开块而不是弹窗：它是本分区内的一次输入，不需要遮罩层与关闭逻辑。
-function NewModeForm({ existingNames, scope, globalDir, onSubmit, onCancel }) {
+/// 新建模式表单：**可从零开始，也可以以现有模式为模板**（含内置模式——它们只读但可复制，
+/// 而「照极简改一个」正是最常见的变体需求）。用内联展开块而不是弹窗。
+///
+/// 与「子代理」分区共用同一份名字判据（`definitionNames.js`）。后端的写侧事实：落点是
+/// **目标作用域**那一层，因此「另一层已有同名」是合法的本层新建（项目级覆盖全局），
+/// 只有**同层同名**才是覆盖、只有**内置名**才是硬拒（`PUT /api/modes/<内置名>` → 400）。
+function NewModeForm({ modes, scope, globalDir, onSubmit, onCancel, busy }) {
   const [name, setName] = useState('')
+  const [template, setTemplate] = useState('')
   const trimmed = String(name || '').trim()
   const validateErr = validateModeName(trimmed)
-  const dupErr = existingNames.includes(trimmed) ? '该模式名已存在（会覆盖同层同名文件）' : ''
-  const err = trimmed ? (validateErr || dupErr) : ''
-  const canSubmit = !!trimmed && !validateErr && !dupErr
+  const templateOptions = Array.isArray(modes) ? modes : []
+  // 保留名由清单自己带出来（`builtin: true`），不硬编码——后端新增内置模式时不会静默失效。
+  const reservedNames = templateOptions.filter((m) => m.builtin).map((m) => m.name)
+  const conflict = definitionNameConflict(trimmed, {
+    items: templateOptions,
+    scope,
+    reservedNames,
+    reservedMessage:
+      '内置模式（default / minimal）的定义由宿主代码声明，界面与接口都不可改写；' +
+      '想定制请换一个不重名的名字新建一份（也可以先把它作为模板）',
+  })
+  const err = trimmed ? (validateErr || (conflict?.blocking ? conflict.message : '')) : ''
+  const canSubmit = !!trimmed && !validateErr && !conflict?.blocking && !busy
   const target = scope === 'global'
     ? (globalDir ? `${globalDir}/<模式名>.md` : '<数据目录>/modes/<模式名>.md')
     : '.coder/modes/<模式名>.md'
+  const picked = templateOptions.find((m) => m.name === template) || null
 
   return (
     <div className="modes-new-form">
@@ -43,11 +61,33 @@ function NewModeForm({ existingNames, scope, globalDir, onSubmit, onCancel }) {
         />
         <small>写入 <code>{target}</code>（{scope === 'global' ? '全局层，所有工作区共用' : '项目级，只属于本工作区'}）；不得含路径分隔符或特殊字符。</small>
       </label>
+      <label>
+        <span>复制自</span>
+        <select value={template} onChange={(e) => setTemplate(e.target.value)}>
+          <option value="">（从零开始：不限制工具 + 空指令）</option>
+          {templateOptions.map((m) => (
+            <option key={m.name} value={m.name}>
+              {m.name}{m.read_only ? '（只读）' : ''}{m.external === false ? '（不加载外部）' : ''}
+            </option>
+          ))}
+        </select>
+        <small>
+          {picked
+            ? '会照抄它的工具权限（含通配项）、只读 / 外部资源 / 会话锁定开关与专属指令正文；' +
+              '「描述」**不复制**——它显示在模式清单里，照抄会让两个模式难以区分。'
+            : '模板只影响复制过去的字段：工具权限 + 三个开关 + 专属指令正文。'}
+        </small>
+      </label>
       {err && <p className="hint modes-err">{err}</p>}
+      {conflict && !conflict.blocking && (
+        <p className="hint modes-warn">{conflict.message}</p>
+      )}
       <div className="modes-new-actions">
         <button type="button" className="btn small" onClick={onCancel}>取消</button>
         <button type="button" className="btn small primary" disabled={!canSubmit}
-          onClick={() => { if (canSubmit) onSubmit(trimmed) }}>新建</button>
+          onClick={() => { if (canSubmit) onSubmit(trimmed, template || '') }}>
+          {busy ? '读取模板…' : '新建'}
+        </button>
       </div>
     </div>
   )
@@ -273,6 +313,7 @@ export function ModesSection({
   hasSession,
   cwdMissing,
   onLoadMode,
+  onLoadTemplate,
   onSave,
   onDelete,
   effective,
@@ -289,9 +330,11 @@ export function ModesSection({
   const [confirmDelete, setConfirmDelete] = useState(false)
   // 作用域：决定「新建写哪层」与「保存/删除作用到哪层」。缺省项目级（与后端缺省一致）。
   const [scope, setScope] = useState('project')
+  // 「以模板新建」在途 + 取模板详情失败的本地说明（都是本分区的一次性 UI 状态）。
+  const [creating, setCreating] = useState(false)
+  const [createNote, setCreateNote] = useState('')
 
   const panelState = modePanelState(hasSession, cwdMissing)
-  const existingNames = modes.map((m) => m.name)
   const groups = useMemo(() => groupCatalog(builtinTools), [builtinTools])
   // 外部来源（MCP / 插件）工具按提供方分组：白名单勾选的单位是「一个 server」，不是一条工具全名。
   // **必须在提前 return 之前调用**：hook 的调用次数不能随 `panelState` 变化。
@@ -332,12 +375,35 @@ export function ModesSection({
     setDraft({ ...effectiveDraft, ...patch })
   }
 
-  // 新建：直接建一份空草稿，保存时才落盘
-  const onCreate = (name) => {
+  // 新建：从零开始，或以某个现有模式为模板。保存时才落盘。
+  //
+  // **模板正文必须再取一次详情**：`GET /api/modes` 清单刻意不返回 `prompt`（只给 `has_prompt`），
+  // 拿清单行当模板会得到一个「正文被静默清空」的副本——用户以为复制了，实际是空的。
+  // 取不到详情时**如实提示并回落从零开始**，而不是安静地建一份空正文的模式。
+  const onCreate = async (name, templateName) => {
     setSelectedName(name)
-    setDraft(modeDraft({ name, description: '', external: true, tools: null }))
     setShowNew(false)
     setConfirmDelete(false)
+    setCreateNote('')
+    if (!templateName) {
+      setDraft(modeDraft({ name, description: '', external: true, tools: null }))
+      return
+    }
+    setCreating(true)
+    try {
+      const detail = await onLoadTemplate(templateName)
+      if (!detail) throw new Error('详情为空')
+      setDraft(modeDraftFrom(detail, name))
+    } catch (e) {
+      // 回落从零开始 + 明说：静默生成一个「空正文副本」比直接报错更难发现
+      setDraft(modeDraft({ name, description: '', external: true, tools: null }))
+      setCreateNote(
+        `读取模板「${templateName}」失败，已改为从零开始新建（工具权限与指令正文都没复制）：` +
+        `${errorMessage(e, '未知错误')}`,
+      )
+    } finally {
+      setCreating(false)
+    }
   }
 
   // 守卫文案（与旧工具开关面板同口径：三态必须分开，下一步动作各不相同）
@@ -411,13 +477,15 @@ export function ModesSection({
           </div>
           {showNew && (
             <NewModeForm
-              existingNames={existingNames}
+              modes={modes}
               scope={scope}
               globalDir={globalDir}
               onSubmit={onCreate}
-              onCancel={() => setShowNew(false)}
+              busy={creating}
+              onCancel={() => { setShowNew(false); setCreateNote('') }}
             />
           )}
+          {createNote && <p className="hint modes-warn">{createNote}</p>}
           <div className="modes-list">
             {modes.length === 0 && <p className="hint">（没有对外模式）</p>}
             {modes.map((m) => (

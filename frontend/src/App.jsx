@@ -838,6 +838,17 @@ export default function App() {
     }
   }
 
+  /// 取一份模式详情**但不改动任何界面状态**——供「新建时以某个模式为模板」用。
+  ///
+  /// 为什么不能复用 `loadMode`：那个会把详情写进 `modeCurrent`，于是「正在编辑的那个模式」
+  /// 会被模板的内容顶掉。列表行也不能替代它：`GET /api/modes` 刻意不返回 `prompt` 正文
+  /// （只给 `has_prompt`），拿列表行当模板会得到一个正文被静默清空的副本。
+  const fetchModeTemplate = async (name) => {
+    const cwd = currentCwdRef.current || ''
+    if (!cwd || !name) return null
+    return getMode(cwd, name)
+  }
+
   /// 保存模式（新建或编辑；后端整份覆盖该层级的 .md）。`scope` 决定写哪一层（缺省项目级）。
   /// **用响应里的 modes 回填列表**，不只回显草稿——后端可能压缩 description、
   /// 归一 tools 顺序，界面显示的必须是落盘那一份。
@@ -3576,6 +3587,7 @@ export default function App() {
                 hasSession={!!current}
                 cwdMissing={wsMissing}
                 onLoadMode={loadMode}
+                onLoadTemplate={fetchModeTemplate}
                 onSave={saveMode}
                 onDelete={removeMode}
                 effective={modeEffective}

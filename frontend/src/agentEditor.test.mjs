@@ -19,6 +19,8 @@ import {
   instructionsEmpty,
   agentToolsSummary,
   agentSourceLabel,
+  agentDraftFrom,
+  agentToolsMode,
   INSTRUCTIONS_MAX_BYTES,
 } from './agentEditor.js'
 
@@ -175,6 +177,34 @@ t('agentSourceLabel：内置 / 项目 / 全局 / 已覆盖四态分明', () => {
   assert.equal(agentSourceLabel({ builtin: false, source: 'global', file: '/x/a.md' }), '全局')
   assert.equal(agentSourceLabel({ builtin: true, source: 'builtin', file: '/x/g.md' }), '内置·已覆盖')
   assert.equal(agentSourceLabel(null), '')
+})
+
+t('agentDraftFrom：复制指令与白名单、不复制选型字段', () => {
+  const d = agentDraftFrom(
+    {
+      name: 'explore',
+      description: '只读定位',
+      when_to_use: '想知道东西在哪',
+      tools: ['read_file', 'list_dir', 'search_code'],
+      instructions: '广度优先，只给路径清单。',
+    },
+    'my-explorer',
+  )
+  assert.equal(d.name, 'my-explorer')
+  assert.deepEqual(d.tools, ['read_file', 'list_dir', 'search_code'], '工具白名单必须复制（真门禁）')
+  assert.equal(d.instructions, '广度优先，只给路径清单。', '指令正文必须复制')
+  // 这两个字段是**模型选型依据**，照抄会让两个类型在清单里长得一模一样
+  assert.equal(d.description, '', 'description 不复制')
+  assert.equal(d.whenToUse, '', 'when_to_use 不复制')
+  // 不共享数组引用
+  const src = ['read_file']
+  const d2 = agentDraftFrom({ tools: src }, 'x')
+  d2.tools.push('write_file')
+  assert.deepEqual(src, ['read_file'])
+  // 内置类型「不限制」的情形：空数组必须保真（= 不限制，不是全拒）
+  const un = agentDraftFrom({ tools: [] }, 'x')
+  assert.deepEqual(un.tools, [])
+  assert.equal(agentToolsMode(un), 'all')
 })
 
 let failed = 0

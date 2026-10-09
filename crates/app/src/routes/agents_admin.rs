@@ -97,6 +97,22 @@ fn resolve_target(raw_scope: Option<&str>, raw_cwd: Option<&str>) -> Result<Targ
     }
 }
 
+/// 从查询参数解析出**要操作哪一层**——`scope=global` 时**不要 cwd**。
+///
+/// 为什么必须与 [`resolve_target`] 分开、而不能先无条件 `cwd_of`：`cwd_of` 要求
+/// `cwd` 或 `session_id` 至少有一个，而**全局层完全不依赖工作区**。
+/// 先要 cwd 的写法（本模块 DELETE 曾经如此）会造成两个问题：
+/// ① 与 `PUT` 自相矛盾——同一个资源，「写全局」不需要 cwd，「删全局」却需要；
+/// ② 删一份全局定义会被一个与它无关的 cwd 卡住（cwd 已被删/不可用时，全局定义反而删不掉）。
+/// `modes_admin::delete_mode` 从第一天起就是「先解析 scope、再校验 cwd」，本函数与它同口径。
+fn target_of(state: &crate::state::SharedState, q: &AgentQuery) -> Result<Target, Box<Response>> {
+    if q.scope.as_deref().map(str::trim) == Some("global") {
+        return Ok(Target::Global);
+    }
+    let cwd = cwd_of(state, q)?;
+    resolve_target(q.scope.as_deref(), Some(cwd.as_str())).map_err(|m| Box::new(bad_request(m)))
+}
+
 /// 归一并校验项目级的 `cwd`：空 / 目录不存在 → 文案（由调用方转 400）。
 ///
 /// 拒绝而不是回落默认：写一个不存在的目录只会在磁盘上凭空造出 `.coder/agents/` 骨架。
@@ -557,13 +573,10 @@ pub(super) async fn delete_agent(
     AxumPath(name): AxumPath<String>,
     AxumQuery(q): AxumQuery<AgentQuery>,
 ) -> Response {
-    let cwd = match cwd_of(&state, &q) {
-        Ok(cwd) => cwd,
-        Err(resp) => return *resp,
-    };
-    let target = match resolve_target(q.scope.as_deref(), Some(cwd.as_str())) {
+    // **先解析作用域**：`scope=global` 不需要 cwd（见 `target_of` 的文档）。
+    let target = match target_of(&state, &q) {
         Ok(t) => t,
-        Err(msg) => return bad_request(msg),
+        Err(resp) => return *resp,
     };
     // **必须在 `file_in` 之前校验**：它会把 name 拼成路径并去 stat，
     // `../../x` 这类名字足以让它指向目录之外（模式侧已实测能删掉仓外文件）。

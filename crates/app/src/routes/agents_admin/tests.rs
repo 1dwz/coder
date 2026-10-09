@@ -816,6 +816,69 @@ fn 超长指令报错不截断() {
     .is_ok());
 }
 
+/// 删**全局层**定义不需要 cwd —— 与 `PUT` 自相矛盾是不允许的。
+///
+/// 反面形态（本用例修掉的）：`delete_agent` 曾经先无条件 `cwd_of`，于是
+/// `DELETE /api/agents/x?scope=global`（不带 cwd）被 400「需要 cwd 或 session_id 参数」拒，
+/// 而同一份资源用 `PUT ... ?scope=global`（也不带 cwd）却写得进去。
+/// 更实际的后果：cwd 被删/不可用时，全局定义反而删不掉——用一个与它无关的参数卡住它。
+///
+/// 反向对照：把 `delete_agent` 里的 `target_of` 换回「先 `cwd_of` 再 `resolve_target`」，即红。
+#[tokio::test]
+async fn 删全局定义不需要cwd() {
+    let (state, data) = st("delete-global-no-cwd");
+    let dir = tmp_ws("delete-global-no-cwd");
+    // 全局层隔离（数据目录指向临时目录），避免动到真实 %APPDATA%
+    let guard = crate::paths::EnvGuard::lock_now();
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    std::env::set_var("CODER_DATA_DIR", dir.to_str().unwrap());
+    let _guard = guard.with_prev(prev);
+    let global = crate::paths::agents_dir();
+    std::fs::create_dir_all(&global).unwrap();
+    std::fs::write(
+        global.join("g-tmp.md"),
+        "---\ndescription: 全局\n---\n\n正文\n",
+    )
+    .unwrap();
+
+    // 只带 scope，**不带 cwd 也不带 session_id**
+    let resp = delete_agent(
+        axum::extract::State(state.clone()),
+        AxumPath("g-tmp".to_string()),
+        AxumQuery(AgentQuery {
+            cwd: String::new(),
+            session_id: String::new(),
+            scope: Some("global".to_string()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "删全局定义不该要 cwd（PUT 全局也不要求它）"
+    );
+    assert!(!global.join("g-tmp.md").exists(), "文件必须真的被删掉");
+
+    // 反面对照：**项目级**仍然必须给 cwd（它是「哪一层」的唯一来源）
+    let proj = delete_agent(
+        axum::extract::State(state.clone()),
+        AxumPath("whatever".to_string()),
+        AxumQuery(AgentQuery {
+            cwd: String::new(),
+            session_id: String::new(),
+            scope: None,
+        }),
+    )
+    .await;
+    assert_eq!(
+        proj.status(),
+        StatusCode::BAD_REQUEST,
+        "项目级没有 cwd 就无从定位，必须 400"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 /// 非法类型名与不存在的 cwd 必须在**做任何文件操作之前**被拒。
 #[test]
 fn 非法名与不存在的目录被拒且不落盘() {

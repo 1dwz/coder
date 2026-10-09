@@ -63,6 +63,31 @@ export function agentPayload(draft) {
   }
 }
 
+/// 以**现有类型为模板**建一份新草稿（「照 `explore` 改个只读变体」）。
+///
+/// 内置四类**只读但可复制**——这正是这条入口最主要的用途：它们是最有参考价值的样板
+/// （三个只读类型的 `tools` 恰好就是「只读」该怎么写），而此前想基于它们改一份，
+/// 只能手抄指令正文与工具名单。
+///
+/// 复制什么、不复制什么：
+/// - **复制行为字段**：`instructions`（该类型的系统指令主体）与 `tools`（真门禁的名单）；
+/// - **不复制 `description` 与 `when_to_use`**：它们是**选型依据**（注入主代理的类型清单里，
+///   是模型决定「用哪个类型」的全部信息）。照抄会让两个类型在清单里长得一模一样，
+///   模型无从区分，而用户也看不出哪个才是变体。
+///
+/// 子代理的清单（`GET /api/agents`）**本身就带 `instructions`**，因此这里不需要再取详情
+/// ——与模式侧不同（模式的清单刻意不含正文，见 `modeDraftFrom`）。
+export function agentDraftFrom(template, name) {
+  const base = agentDraft(template || {})
+  return {
+    ...base,
+    name: String(name || ''),
+    description: '',
+    whenToUse: '',
+    tools: [...base.tools],
+  }
+}
+
 /// 工具白名单的**两态**（与 `modeEditor.js` 的三态区分开：这里没有「全拒」）。
 /// `'all'` = 不限制；`'list'` = 按勾选收窄。
 export function agentToolsMode(draft) {

@@ -22,6 +22,7 @@ import {
   PROMPT_MAX_BYTES,
   promptBytes,
   promptTooLong,
+  modeDraftFrom,
 } from './modeEditor.js'
 
 const cases = []
@@ -339,6 +340,42 @@ t('模式草稿与 payload 不得再带 subagent_mode', () => {
     Object.keys(modeDraft({})).sort(),
     ['description', 'external', 'lock', 'name', 'prompt', 'read_only', 'tools', 'toolsMode'],
   )
+})
+
+t('modeDraftFrom：复制行为字段、不复制描述，且不共享数组引用', () => {
+  const d = modeDraftFrom(
+    {
+      name: 'minimal',
+      description: '极简',
+      read_only: false,
+      external: false,
+      lock: true,
+      tools: ['read_file', 'run_command'],
+      prompt: '只用文件与命令。',
+    },
+    'my-variant',
+  )
+  assert.equal(d.name, 'my-variant', '模式名必须换成新的')
+  assert.equal(d.description, '', '描述不复制（它显示在清单里，照抄会让两个模式难以区分）')
+  assert.equal(d.prompt, '只用文件与命令。', '指令正文必须复制')
+  assert.deepEqual(d.tools, ['read_file', 'run_command'], '工具白名单必须复制')
+  assert.equal(d.toolsMode, 'list')
+  assert.equal(d.external, false, 'external 必须复制')
+  assert.equal(d.lock, true, 'lock 必须复制')
+  // 数组不得与原对象共享引用（否则改副本会连带改到模板对象）
+  const src = ['read_file']
+  const d2 = modeDraftFrom({ tools: src }, 'x')
+  d2.tools.push('edit_file')
+  assert.deepEqual(src, ['read_file'], '模板的 tools 数组不得被副本改动')
+  // null（不裁剪）与 []（全拒）必须各自保真——它们是不同的模式语义
+  assert.equal(modeDraftFrom({ tools: null }, 'x').toolsMode, 'all')
+  assert.equal(modeDraftFrom({ tools: [] }, 'x').toolsMode, 'list')
+  assert.equal(modeDraftFrom({ tools: [] }, 'x').tools.length, 0)
+  // 无模板 = 从零开始
+  const zero = modeDraftFrom(null, 'brand-new')
+  assert.equal(zero.name, 'brand-new')
+  assert.equal(zero.prompt, '')
+  assert.equal(zero.toolsMode, 'all')
 })
 
 let failed = 0

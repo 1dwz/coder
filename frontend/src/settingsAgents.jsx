@@ -8,7 +8,7 @@
 // 一个既能改又只能看的分区会让人不知道该期待什么。
 import React, { useState, useEffect, useMemo } from 'react'
 import {
-  validateAgentName, agentDraft, agentPayload, agentDirty, agentToolsMode,
+  validateAgentName, agentDraft, agentDraftFrom, agentPayload, agentDirty, agentToolsMode,
   canEditAgent, canDeleteAgent, agentEditableInScope, scopeOfAgentSource,
   agentPanelState, instructionsBytes, instructionsTooLong, instructionsEmpty,
   agentSourceLabel, INSTRUCTIONS_MAX_BYTES,
@@ -23,6 +23,8 @@ import { entryCovers, toggleAll, wildcardEntries, isWildcardEntry } from './mode
 // 生效预览面板与「模式」分区**共用同一个组件**（两处回答的是同一个问题：实际会下发哪些工具、
 // 被哪一层拦下、白名单里哪些项命中不了）。
 import { EffectivePanel } from './settingsEffective.jsx'
+// 「新建」时的名字判据与「模式」分区共用同一份实现（同层同名才是覆盖，另一层同名是合法新建）。
+import { definitionNameConflict } from './definitionNames.js'
 
 /// 白名单里的一行工具。与 `settingsModes.jsx::ToolRow` 同形同义（见那边的文档：
 /// 复选框只绑「字面写入」，覆盖态用只读标记——否则是一个按了没反应的控件）。
@@ -132,18 +134,37 @@ function WildcardList({ draft, onPatch }) {
   )
 }
 
-/// 新建类型表单：输入类型名 + 实时校验 + 重名拦截。
-/// 用内联展开块而不是弹窗：它是本分区内的一次输入，不需要遮罩层与关闭逻辑。
-function NewAgentForm({ existingNames, scope, globalDir, onSubmit, onCancel }) {
+/// 新建类型表单：**可从零开始，也可以以现有类型为模板**（含内置四类——它们只读但可复制，
+/// 而它们恰好是最有参考价值的样板）。用内联展开块而不是弹窗：它是本分区内的一次输入。
+///
+/// 名字判据走**共享实现** `definitionNameConflict`（与「模式」分区同一份）：两处各写一份
+/// 必然分叉，而分叉的症状是「同一个名字在一个分区能建、在另一个分区被拦」。
+/// 后端的写侧事实：落点是**目标作用域**那一层，因此「另一层已有同名」是合法的本层新建
+/// （项目级覆盖全局），只有**同层同名**才是覆盖、只有**内置名**才是硬拒。
+function NewAgentForm({ agents, scope, globalDir, onSubmit, onCancel, busy }) {
   const [name, setName] = useState('')
+  // 模板名（'' = 从零开始）。拷贝在提交时做，这样用户改了名字才发现冲突也不必重选模板。
+  const [template, setTemplate] = useState('')
   const trimmed = String(name || '').trim()
   const validateErr = validateAgentName(trimmed)
-  const dupErr = existingNames.includes(trimmed) ? '该类型名已存在（会覆盖同层同名文件）' : ''
-  const err = trimmed ? (validateErr || dupErr) : ''
-  const canSubmit = !!trimmed && !validateErr && !dupErr
+  const templateOptions = Array.isArray(agents) ? agents : []
+  // 保留名**由清单自己带出来**（`builtin: true`），不在这里硬编码四类名字：
+  // 硬编码会在后端新增内置类型时静默失效（界面允许输入 → 保存 400）。
+  const reservedNames = templateOptions.filter((a) => a.builtin).map((a) => a.name)
+  const conflict = definitionNameConflict(trimmed, {
+    items: templateOptions,
+    scope,
+    reservedNames,
+    reservedMessage:
+      '内置四类（general / explore / research / plan）的定义由宿主代码声明，不可改写；' +
+      '想定制请换一个不重名的名字新建一份（也可以先把它作为模板）',
+  })
+  const err = trimmed ? (validateErr || (conflict?.blocking ? conflict.message : '')) : ''
+  const canSubmit = !!trimmed && !validateErr && !conflict?.blocking && !busy
   const target = scope === 'global'
     ? (globalDir ? `${globalDir}/<类型名>.md` : '<数据目录>/agents/<类型名>.md')
     : '.coder/agents/<类型名>.md'
+  const picked = templateOptions.find((a) => a.name === template) || null
 
   return (
     <div className="modes-new-form">
@@ -161,11 +182,33 @@ function NewAgentForm({ existingNames, scope, globalDir, onSubmit, onCancel }) {
           不得含路径分隔符或特殊字符。内置四类（general / explore / research / plan）是保留名，不可重名。
         </small>
       </label>
+      <label>
+        <span>复制自</span>
+        <select value={template} onChange={(e) => setTemplate(e.target.value)}>
+          <option value="">（从零开始：空指令 + 不限制工具）</option>
+          {templateOptions.map((a) => (
+            <option key={a.name} value={a.name}>
+              {a.name}{agentSourceLabel(a) ? `（${agentSourceLabel(a)}）` : ''}
+            </option>
+          ))}
+        </select>
+        <small>
+          {picked
+            ? `会照抄它的指令正文与工具白名单（${picked.tools?.length || 0} 项）；` +
+              '「一句话职责」与「何时选用」**不复制**——它们是模型选型的依据，照抄会让两个类型难以区分。'
+            : '模板只影响复制过去的字段：指令正文 + 工具白名单。'}
+        </small>
+      </label>
       {err && <p className="hint modes-err">{err}</p>}
+      {conflict && !conflict.blocking && (
+        <p className="hint modes-warn">{conflict.message}</p>
+      )}
       <div className="modes-new-actions">
         <button type="button" className="btn small" onClick={onCancel}>取消</button>
         <button type="button" className="btn small primary" disabled={!canSubmit}
-          onClick={() => { if (canSubmit) onSubmit(trimmed) }}>新建</button>
+          onClick={() => { if (canSubmit) onSubmit(trimmed, template || '') }}>
+          {busy ? '读取模板…' : '新建'}
+        </button>
       </div>
     </div>
   )
@@ -267,7 +310,6 @@ export function AgentsSection({
   const [scope, setScope] = useState('project')
 
   const panelState = agentPanelState(hasSession, cwdMissing)
-  const existingNames = (agents || []).map((a) => a.name)
   // 工具清单与「模式」分区同源同形：内置按 group 分组，外部按提供方分组。
   // **必须在提前 return 之前调用**（hook 调用次数不得随 `panelState` 变化）。
   const groups = useMemo(() => groupCatalog(builtinTools), [builtinTools])
@@ -305,9 +347,14 @@ export function AgentsSection({
     setDraft({ ...effectiveDraft, ...patch })
   }
 
-  const onCreate = (name) => {
+  // 新建：从零开始，或以某个现有类型为模板（含内置四类——只读但可复制）。
+  //
+  // 与模式侧不同，这里**不需要再取一次详情**：子代理清单本身就带 `instructions` 与 `tools`
+  // （见 `agents_admin::agents_payload`），清单行就是完整的可复制源。所以是同步的。
+  const onCreate = (name, templateName) => {
+    const template = (agents || []).find((a) => a.name === templateName) || null
     setSelectedName(name)
-    setDraft(agentDraft({ name, description: '', when_to_use: '', tools: [], instructions: '' }))
+    setDraft(agentDraftFrom(template, name))
     setShowNew(false)
     setConfirmDelete(false)
   }
@@ -404,7 +451,7 @@ export function AgentsSection({
           </div>
           {showNew && (
             <NewAgentForm
-              existingNames={existingNames}
+              agents={agents}
               scope={scope}
               globalDir={globalDir}
               onSubmit={onCreate}

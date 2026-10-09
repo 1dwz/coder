@@ -900,6 +900,15 @@ curl 'http://127.0.0.1:7610/api/modes/default/effective?cwd=D:/proj&agent=explor
   （`scope=global` 时写数据目录 `modes/`）；删除调 `DELETE /api/modes/:name?scope=…`
   （删的是该层文件，所以删完这个模式会回落到下一层）；目标工作区恒为当前会话的 cwd。
   系统指令正文超过 **32 KiB 会报 400**（与手写时同样的上限）。
+- **新建时可「复制自」一个现有模式**（含内置模式：只读但可复制，「照极简改一个」是最常见的变体需求）：
+  复制工具权限（含通配项）、`read_only` / `external` / `lock` 与专属指令正文；
+  **不复制 `description`**（它显示在模式清单里，照抄会让两个模式难以区分）。
+  正文只在详情接口里（`GET /api/modes` 清单刻意不含 `prompt`），因此新建时后端会再取一次详情；
+  **取不到就如实提示并回落从零开始**，不会静默生成一份「正文是空的」副本。
+- **新建时的名字判据**（与「子代理」分区共用 `frontend/src/definitionNames.js`）：
+  内置名（default / minimal）→ 拦，文案说「不可改写」（后端 `PUT` 就是 400）；
+  **目标作用域**已有同名 → 拦（保存会整份覆盖它）；**另一层**已有同名 → 不拦，只提示
+  （那是合法的本层新建，项目级优先）。旧实现对内置名显示「会覆盖同层同名文件」，是假的。
 - `tools` **三态**：不限制（键不写） / 全部拒绝（写 `[]`） / 白名单（写数组，含写类执行类工具）。
 - **白名单里能列 MCP 与插件工具**（2026-10 起）：白名单是**绝对名单**，外部工具同样要在这里
   显式放行才下发。编辑器把它们**按提供方（server / 插件）分组**列出，每组两个动作：
@@ -1260,7 +1269,7 @@ curl -X POST "http://127.0.0.1:7610/api/goals/<goalId>/cancel"
 | `GET /api/agents?cwd=\|session_id=` | 全部类型（内置 + 全局 + 项目级）。每项含 `name`/`description`/`when_to_use`/`tools`/`builtin`/`source`/`file`/`origin`/`has_instructions` **与 `instructions` 正文**。另带 `shadowed` 数组（**被忽略的定义文件**，见下） |
 | `GET /api/agents/:name?cwd=` | 单个类型完整定义。未知 → **404** |
 | `PUT /api/agents/:name` | `{cwd?, scope?, description?, when_to_use?, tools?, instructions?}` → 写 `<scope 目录>/<name>.md`（`scope` 缺省 `project`；`"global"` = 数据目录 `agents/`，不要求 cwd）。先写 `.md.tmp` 再 rename（原子）。正文超 **32 KiB → 400 且不截断**；**正文为空 → 400**（空正文的定义读回时会被解析侧跳过）；**内置名 → 400 且不落盘** |
-| `DELETE /api/agents/:name?cwd=&scope=` | 删**该层**文件（无文件 → 404）。子代理的内置类型**不可被文件覆盖**（`scan_dir` 先去重），因此**没有**「回落到下一层」 |
+| `DELETE /api/agents/:name?cwd=&scope=` | 删**该层**文件（无文件 → 404）。`scope=global` **不需要 cwd**（全局层不依赖工作区；项目级才需要 cwd 或 session_id）。子代理的内置类型**不可被文件覆盖**（`scan_dir` 先去重），因此**没有**「回落到下一层」 |
 | `GET /api/agents/:name/effective?cwd=\|session_id=` | **生效工具预览（只读）**：派给它一个任务时它实际能调用哪些工具、被哪一层拦下。与模式预览**同形**（§2.9），另有 `subject:"agent"`、`declared_tools`、`unrestricted`，并如实回显前提 `mode` / `allow_subagents:false`（限深 1）/ `goal_active:false`。未知类型 → **404** |
 
 **`shadowed`（被忽略的定义文件）**：因与更高优先级的同名类型冲突而没有生效的文件，
@@ -1282,6 +1291,12 @@ curl -X POST "http://127.0.0.1:7610/api/goals/<goalId>/cancel"
 - 类型名会变成文件名，因此只允许字母数字与 `-` `_` `.`（≤64 字节），且**不得以 `.` 开头**
   （`scan_dir` 跳过点开头的文件，允许保存就等于允许一次「保存成功但清单里没有」的静默失败）；
   **三个入口都校验**（`GET`/`PUT`/`DELETE` 同样会拿名字去拼路径）。
+- **新建时可「复制自」一个现有类型**（含内置四类：只读但可复制）：复制指令正文与 `tools`，
+  **不复制** `description` / `when_to_use`——它们是模型选型依据，照抄会让两个类型难以区分。
+- **新建时的名字判据**（与「模式」分区共用 `frontend/src/definitionNames.js`）：
+  内置名 → 拦（后端 400，不可改写）；**目标作用域**已有同名 → 拦（保存会整份覆盖它）；
+  **另一层**已有同名 → 不拦，只提示（那是合法的本层新建：项目级优先）。
+  旧实现拿全量清单查重、把跨层同名也拦了，并且对内置名给了「会覆盖同层同名文件」的错误说法。
 
 ### 4.1 设计说明
 

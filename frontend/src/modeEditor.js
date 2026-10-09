@@ -264,6 +264,27 @@ export function promptTooLong(text) {
   return promptBytes(text) > PROMPT_MAX_BYTES
 }
 
+/// 以**现有模式为模板**建一份新草稿（「照 X 改个变体」）。
+///
+/// 复制什么、不复制什么，是这条用途的关键：
+/// - **复制行为字段**：`tools`（三态，含通配项）、`prompt`、`read_only`、`external`、`lock`
+///   —— 「照它改个变体」想复用的正是这些；
+/// - **不复制 `description`**：它决定这个模式在清单与选择器里长什么样。照抄会让两个模式
+///   互相难以区分（用户自己也分不清哪个是变体），必须重写。
+///
+/// `template` 必须是**详情**（含 `prompt` 正文）：清单（`GET /api/modes`）刻意不返回正文，
+/// 只给 `has_prompt`，拿清单当模板会得到一个「正文被静默清空」的副本。
+/// 传入 `null` 相当于从零新建（与 `modeDraft({name})` 同结果）。
+export function modeDraftFrom(template, name) {
+  const base = modeDraft(template || {})
+  return {
+    ...base,
+    name: String(name || ''),
+    description: '',
+    tools: [...base.tools],
+  }
+}
+
 // 生效预览的消费侧纯逻辑（`flattenSources` / `entryReachability` / `unreachableEntries` /
 // `effectiveSummary` / `universeOf`）已迁到 **`toolPreview.js`**：模式与子代理类型两个端点
 // 共用同一份判据，两份必然漂移。这里不再转发它们——转发层会让 `import` 来源出现两个入口，
