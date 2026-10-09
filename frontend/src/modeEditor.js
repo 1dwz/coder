@@ -4,6 +4,11 @@
 // 字段：description / read_only / external / lock / tools / prompt。
 // tools 三态：null = 不限制（全部内置工具可用）；[] = 白名单为空（全拒，只剩协议工具）；
 // 非空数组 = 显式勾选的白名单。
+//
+// `normalizeNames` 从 `toolsCatalog.js` 导入再转出（本文件不再自带一份实现，理由见下方注释）。
+import { normalizeNames } from './toolsCatalog.js'
+
+export { normalizeNames }
 
 /// 模式名校验：后端文件名约束，不得为空、含路径分隔符/点前缀/特殊字符。
 export function validateModeName(name) {
@@ -49,17 +54,11 @@ export function modePayload(draft) {
   }
 }
 
-/// 名字数组归一：去空白、丢空项、去重、排序。
-/// 排序是为了让「勾选集合」成为可直接比较的值，后端落盘也按排序写。
-export function normalizeNames(list) {
-  const arr = Array.isArray(list) ? list : []
-  const seen = new Set()
-  for (const raw of arr) {
-    const n = typeof raw === 'string' ? raw.trim() : ''
-    if (n) seen.add(n)
-  }
-  return [...seen].sort()
-}
+/// 名字数组归一。
+///
+/// 同一段 10 行的实现曾在 `toolsCatalog.js` / 本文件 / `agentEditor.js` 各存一份且逐字节相同。
+/// 10 行**短于** `dupfind.ps1` 的默认窗口（12 行），所以「跨位置重复块」扫描看不见它——
+/// 唯一能拦住这种多份副本的是同源导入。改这里之前先看 `toolsCatalog.js` 那一份。
 
 /// 基线 vs 草稿 是否有改动。
 /// 关键规则：`[]` ≠ `null`；顺序不算改动；无基线返回 false。

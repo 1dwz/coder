@@ -10,6 +10,11 @@
 //     它是给子代理看的**建议**，真门禁在运行模式；写空数组与不写效果相同，
 //     多一种状态只会让「为什么这个类型没有工具建议」变成一个查不出来的问题。
 //   - 内置类型**不可经界面/API 改写**（后端 400），判据是 `builtin` 标记。
+//
+// `normalizeNames` 从 `toolsCatalog.js` 导入再转出（本文件不再自带一份实现，理由见下方注释）。
+import { normalizeNames } from './toolsCatalog.js'
+
+export { normalizeNames }
 
 /// 子代理类型名校验：后端文件名约束（`agents::valid_name`：字母数字与 - _ . ，≤64 字节，**不得点开头**）。
 ///
@@ -94,16 +99,9 @@ export function agentToolsMode(draft) {
   return Array.isArray(draft?.tools) && draft.tools.length > 0 ? 'list' : 'all'
 }
 
-/// 名字数组归一：去空白、丢空项、去重、排序（与后端落盘顺序一致，便于比较）。
-export function normalizeNames(list) {
-  const arr = Array.isArray(list) ? list : []
-  const seen = new Set()
-  for (const raw of arr) {
-    const n = typeof raw === 'string' ? raw.trim() : ''
-    if (n) seen.add(n)
-  }
-  return [...seen].sort()
-}
+/// 名字数组归一的唯一实现在 `toolsCatalog.js`（本文件只转出，不再自带副本）。
+/// 三份逐字节相同的副本曾同时存在于 `toolsCatalog.js` / `modeEditor.js` / 本文件，
+/// 而 10 行**短于** `dupfind.ps1` 的默认窗口（12 行），扫描看不见。
 
 /// 基线 vs 草稿 是否有改动。无基线返回 false（与 `modeDirty` 同约定）。
 export function agentDirty(baseline, draft) {

@@ -125,6 +125,33 @@ t('工具清单仍按 group 分组展示（后端新增的 group 字段要真的
   assert.match(CATALOG, /splitTools/, '三类来源必须走 splitTools')
 })
 
+// ---------------- ③′ 共享纯逻辑不得再长出副本 ----------------
+//
+// `normalizeNames` 曾在 `toolsCatalog.js` / `modeEditor.js` / `agentEditor.js` 各存一份、
+// **逐字节相同**。它与 `dupfind.ps1` 的默认窗口擦肩而过：那个实现是 10 行，而扫描窗口是 12 行
+// ——「跨位置重复块」检查看不见它，所以这类副本能长期存在且无人发觉。
+// 判据只能是「实现只许有一处」，不能指望体积扫描。
+
+t('normalizeNames 只有一份实现，另外两处必须是转出', () => {
+  const def = /export function normalizeNames\(/
+  const reexport = /export \{ normalizeNames \}/
+  const cat = readFileSync(new URL('./toolsCatalog.js', import.meta.url), 'utf8')
+  const modes = readFileSync(new URL('./modeEditor.js', import.meta.url), 'utf8')
+  const agents = readFileSync(new URL('./agentEditor.js', import.meta.url), 'utf8')
+  assert.match(cat, def, '唯一实现必须留在 toolsCatalog.js（它是零 import 的叶子模块）')
+  assert.doesNotMatch(cat, reexport, 'toolsCatalog.js 不该转出（它就是实现那一处）')
+  for (const [src, why] of [[modes, 'modeEditor.js'], [agents, 'agentEditor.js']]) {
+    assert.doesNotMatch(src, def, `${why}不得再自带一份实现（三份副本已实测存在过）`)
+    assert.match(src, reexport, `${why}必须转出共享实现，否则调用方拿不到这个符号`)
+    // 转出之外还得**本地导入**：只写 `export { x } from` 时文件内部用不了它，
+    // 而内部调用点（modePayload / agentDirty 等）是真实存在的。
+    assert.match(
+      src, /import \{ normalizeNames \} from '\.\/toolsCatalog\.js'/,
+      `${why}必须 import 后再 export（内部调用点仍按原名用它）`,
+    )
+  }
+})
+
 // ---------------- ④ 外部工具按提供方分组（模式白名单整组勾选用） ----------------
 
 t('groupExternalTools：按 server / 插件分组，组名从前缀剥出', () => {
