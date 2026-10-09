@@ -29,90 +29,127 @@ fn 类型参数说明覆盖四个内置类型() {
     assert!(param.contains("留空默认 general"), "要说清缺省值");
 }
 
-/// **子代理真的拿到能动手的模式了吗**：声明了 `subagent_mode: default` 的父模式派出的子任务，
-/// runner 收到的第 4 参必须是「默认全能力」而不是继承父模式那套 roster。
+/// **子代理真的拿到它类型声明的工具白名单了吗**：runner 收到的第 4 参必须是
+/// 「该子代理类型的 `tools`」，**与父任务的运行模式无关**。
 ///
-/// 这是本缺陷的**唯一端到端证据**。只测 `modes::builtin` 里那个字段不够：注入链是
-/// `inherited_mode` → `child_mode_literal` → runner 第 4 参 → 子 run 的 `runs.mode`，
-/// 任何一环断了都表现为「子代理什么也改不了」，而那是个**不报错**的失败。
-/// 反向对照：同一批派发里，只读父任务的子代理必须仍然只读（不能因这次改动而放宽）。
+/// 这是本特性的**唯一端到端证据**。注入链是
+/// `child_tools` → runner 第 4 参 →（`run_subagent` → `run_exec` 的 `tool_limit`）→ 裁剪，
+/// 任何一环断了都表现为「类型里写了白名单，子代理照样能调别的工具」——**不报错的失败**。
+///
+/// 反向对照（两条，缺任一条这个用例都可能是假绿）：
+/// - 把 `child_tools` 改成恒返 `None` → ① 的断言即红（拿到的是「不限制」而非白名单）；
+/// - 把父模式重新接回子代理（复活 `subagent_mode` 那类链路）→ ② 的断言即红
+///   （**同一类型在两个不同父模式下必须拿到同一份白名单**）。
 #[tokio::test]
-async fn 声明改派的父模式子代理拿到能动手的模式() {
+async fn 子代理按自己的类型拿工具白名单而非父模式() {
     let _guard = runner_test_guard().await;
-    let (state, dir) = test_state("subagent-mode-child");
-    let seen: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>> =
+    let (state, dir) = test_state("subagent-tools-child");
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen2 = seen.clone();
-    set_runner_override(Arc::new(move |_state, _sid, _task, mode, _model| {
+    set_runner_override(Arc::new(move |_state, _sid, _task, tools, _model| {
         let seen = seen2.clone();
         Box::pin(async move {
-            seen.lock().unwrap().push(mode);
+            seen.lock().unwrap().push(tools);
             Some("子代理做完了".to_string())
         })
     }));
 
     let cwd = dir.to_string_lossy().to_string();
-    // 父模式：声明 `subagent_mode: default`，子代理必须被改派到默认全能力。
-    let modes_dir = dir.join(".coder/modes");
-    std::fs::create_dir_all(&modes_dir).unwrap();
+    // 自定义类型：白名单只列只读工具（**声明 = 真实边界**）。
+    let agents_dir = dir.join(".coder/agents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
     std::fs::write(
-        modes_dir.join("dispatch.md"),
-        "---\ndescription: 靠派发干活\nsubagent_mode: default\n---\n自己不动手，交给子代理。\n",
+        agents_dir.join("reader.md"),
+        "---\nname: reader\ndescription: 只读阅读\ntools: [read_file, list_dir]\n---\n你只读。\n",
     )
     .unwrap();
-    let tasks = || {
+    // 一个「什么都不限制」的类型做对照
+    std::fs::write(
+        agents_dir.join("free.md"),
+        "---\nname: free\ndescription: 不受限\ntools: []\n---\n你随意。\n",
+    )
+    .unwrap();
+
+    let tasks = |agent: &str| {
         parse_args(&serde_json::json!({
-            "tasks": [{"name": "n", "description": "d", "task": "干活"}]
+            "tasks": [{"name": "n", "description": "d", "task": "干活", "agent": agent}]
         }))
         .unwrap()
     };
+    let run_with = async |mode: Option<&str>, parent_tag: &str| {
+        let parent = state.db.create_session(&cwd).unwrap();
+        let run = state
+            .runs
+            .create_with_mode(&parent.id, parent_tag, mode, None)
+            .unwrap();
+        (parent.id.clone(), run.id.clone())
+    };
 
-    // ① 声明改派的父任务：子代理必须拿到默认全能力（`None`）
-    let parent = state.db.create_session(&cwd).unwrap();
-    let run = state
-        .runs
-        .create_with_mode(&parent.id, "拆解任务", Some("dispatch"), None)
-        .unwrap();
+    // ① 自定义类型（白名单 2 项），父模式 = 默认
+    let (p1, r1) = run_with(None, "用 reader").await;
     let _ = execute(
         state.clone(),
-        &parent.id,
+        &p1,
         &cwd,
-        tasks(),
-        Some(run.id.clone()),
+        tasks("reader"),
+        Some(r1),
         None,
         None,
         None,
     )
     .await;
+    let t = seen.lock().unwrap()[0].clone();
+    let mut got = t.expect("reader 类型必须解析出白名单（不是「不限制」）");
+    got.sort();
     assert_eq!(
-        seen.lock().unwrap().as_slice(),
-        &[None],
-        "声明 subagent_mode: default 的父模式，其子代理必须跑默认全能力（否则写不了文件也跑不了命令）"
+        got,
+        vec!["list_dir".to_string(), "read_file".to_string()],
+        "子代理必须拿到它类型声明的白名单（而不是「不限制」，也不是父模式的 roster）。\
+         顺带钉住：判据经 `ToolRestriction`（BTreeSet），因此顺序是**排序后**的，不是声明顺序"
     );
 
-    // ② 只读父任务（工作区目录不存在时宿主的强制回退）：子代理必须仍然只读
-    let parent2 = state.db.create_session(&cwd).unwrap();
-    let run2 = state
-        .runs
-        .create_with_mode(&parent2.id, "只看不改", Some("plan"), None)
-        .unwrap();
+    // ② **同一个类型、不同的父模式** → 白名单必须完全一样。
+    //    这是「能力边界不由父模式决定」的核心断言：只要还留着任何一条
+    //    「父模式影响子代理」的链路，两次结果就会分叉。
+    let (p2, r2) = run_with(Some("plan"), "用 reader（只读父模式）").await;
     let _ = execute(
         state.clone(),
-        &parent2.id,
+        &p2,
         &cwd,
-        tasks(),
-        Some(run2.id.clone()),
+        tasks("reader"),
+        Some(r2),
         None,
         None,
         None,
     )
     .await;
-    let got = seen.lock().unwrap().clone();
-    assert_eq!(got.len(), 2);
+    {
+        let got = seen.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            got[0], got[1],
+            "同一类型在不同父模式下必须拿到同一份白名单（父模式不得影响子代理能力）"
+        );
+    }
+
+    // ③ 空 tools = 不限制（`None`）：与「白名单一项都没有」是两回事
+    let (p3, r3) = run_with(None, "用 free").await;
+    let _ = execute(
+        state.clone(),
+        &p3,
+        &cwd,
+        tasks("free"),
+        Some(r3),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert_eq!(
-        got[1].as_deref(),
-        Some("plan"),
-        "只读父任务的子代理必须继承只读（一次派发不得绕过门禁）"
+        seen.lock().unwrap()[2],
+        None,
+        "空 tools 必须解析成「不限制」（None），不得变成空白名单（那会让子代理一个工具都没有）"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

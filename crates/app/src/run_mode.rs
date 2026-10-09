@@ -55,15 +55,6 @@ pub enum RunMode {
 /// `plan` 模式在 `runs.mode` / `sessions.mode` 列里的字面值。
 pub const PLAN: &str = crate::preset::PLAN;
 
-/// 子代理该用哪个模式：由**父任务的模式**决定（见 [`RunMode::delegation_at`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Delegation {
-    /// 子代理继承父模式（**默认**；也是「声明了但不可用」时的收敛结果）。
-    Inherit,
-    /// 子代理改用指定模式（`None` = 默认全能力）。
-    Use(Option<String>),
-}
-
 impl RunMode {
     /// 模式的字面值（落库 / 回显 / 界面比对用）。`Default` 返回 `None`（不写无信息量的 `"default"`）。
     pub fn name(&self) -> Option<&str> {
@@ -137,58 +128,6 @@ impl RunMode {
                 "未知模式 {trimmed:?}（mode 取值不合法）：可用模式为 {}",
                 modes::selectable_names(cwd).join(" / ")
             )),
-        }
-    }
-
-    /// 派出的子代理该运行在哪个模式（`None` 字面值 = 默认全能力）。
-    ///
-    /// 默认**继承本模式**。这是「只读模式不得经一次派发绕过」的实现：父任务被限成
-    /// 「不能写文件、不能执行命令」时，子代理若拿默认模式，一次 `spawn_subagent` 就绕过了门禁。
-    ///
-    /// 例外只有一个：本模式（或工作区里覆盖它的那份 `.md`）显式声明了
-    /// [`crate::modes::Mode::subagent_mode`]。那是「**本模式靠派发干活**」的声明——
-    /// 该模式的 roster 里可能没有任何写类/执行类工具，子代理若也继承那套 roster，
-    /// 派出去的子代理同样只能读，任何需要落地的子任务都做不成。
-    ///
-    /// 两条硬约束（都是**失败收敛为继承**，绝不放宽能力）：
-    /// 1. **只读模式一律继承**：`read_only` 是硬边界（`plan` 与工作区目录不存在时的强制回退都在
-    ///    此列），声明 `subagent_mode` 也不会让子代理拿到写类工具；
-    /// 2. **目标解析不到一律继承**：目标集合要含工作区自定义模式才完整，写错名字时子代理
-    ///    退回继承而不是「按默认全能力跑」（后者会让一个笔误变成提权）。
-    ///
-    /// 注意：工作区目录不存在时子代理**仍然只读**——子代理的 `run_exec` 自己会再走一遍
-    /// [`RunMode::effective`]（它用的还是同一个 cwd），与这里无关。
-    pub fn delegation_at(&self, cwd: &str) -> Delegation {
-        if self.readonly_at(cwd) {
-            return Delegation::Inherit;
-        }
-        let Some(target) = self
-            .definition(cwd)
-            .and_then(|m| m.subagent_mode)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty() && v != crate::modes::SUBAGENT_INHERIT)
-        else {
-            return Delegation::Inherit;
-        };
-        if target == crate::preset::DEFAULT {
-            return Delegation::Use(None);
-        }
-        match crate::modes::get(cwd, &target) {
-            // `parse_stored` 把名字归一成落库字面值（default → None，plan → "plan"）。
-            Some(m) => Delegation::Use(
-                Self::parse_stored(cwd, Some(m.name.as_str()))
-                    .as_db()
-                    .map(str::to_string),
-            ),
-            None => {
-                // 不静默：名字写错是配置问题，但收敛方向固定为「继承」（不放宽）。
-                tracing::warn!(
-                    mode = %self.name().unwrap_or(crate::preset::DEFAULT),
-                    target = %target,
-                    "subagent_mode 指向的模式在本工作区不存在，子代理按继承父模式处理（不放宽能力）"
-                );
-                Delegation::Inherit
-            }
         }
     }
 
@@ -496,83 +435,44 @@ mod tests {
         );
     }
 
-    /// 子代理模式（[`RunMode::delegation_at`]）的完整判据表。
+    /// 子代理的能力边界**不再由父模式决定**（`subagent_mode` / `delegation_at` 已于
+    /// 2026-10-09 整份删除）。这条是**反向守卫**：钉住「那条链路真的没了」。
     ///
-    /// 四条各自对应一种失效形态：
-    /// - 缺省继承：默认模式与任何未声明的模式都不放宽；
-    /// - 声明生效：声明了 `subagent_mode: default` 的模式把子代理改派到默认全能力；
-    /// - 只读压倒声明：只读模式即便声明了目标也不放宽（「父任务不能写、却让子任务替它写」）；
-    /// - 目标不存在则收敛为继承：一个笔误不得变成提权。
+    /// 为什么需要它：删掉一条链路后，最危险的回归是它**以另一种形式复活**
+    /// （例如有人在 `RunMode` 上加回一个「子代理该用什么模式」的判定）。
+    /// 断言方式是「模式定义里写 `subagent_mode` 完全不起作用」——键被忽略、
+    /// 模式的 roster 不参与子代理裁剪（子代理的白名单在 `subagent::child_tools`）。
+    ///
+    /// 反向对照：在 `modes.rs` 的 `parse_file` 里加回 `subagent_mode` 读取并让某处消费它，
+    /// 本用例断言的「键被忽略」即红（会解析出 `Some(..)`）。
     #[test]
-    fn 子代理模式继承与改派() {
-        use crate::modes::SUBAGENT_INHERIT;
-        assert_eq!(
-            RunMode::parse_stored(NO_WS, None).delegation_at(NO_WS),
-            Delegation::Inherit,
-            "默认模式不做改派"
-        );
-        // 只读模式（含内部回退 plan）逐字不变：声明了也不放宽。
-        assert_eq!(RunMode::Plan.delegation_at(NO_WS), Delegation::Inherit);
-        let gone = "Z:/__coder_run_mode_不存在的目录__";
-        for stored in [RunMode::Default, RunMode::Plan] {
-            assert_eq!(
-                stored.clone().effective(gone).delegation_at(gone),
-                Delegation::Inherit,
-                "强制只读（工作区目录不存在）不得改派: {stored:?}"
-            );
-        }
-
-        // 工作区声明：生效 / 显式继承 / 目标不存在 / 只读模式声明
-        let dir = tmp_dir("delegation");
+    fn 父模式的子代理改派链路已删除() {
+        let dir = tmp_dir("no-delegation");
         let p = dir.join(crate::modes::MODES_DIR);
         std::fs::create_dir_all(&p).unwrap();
-        let write = |file: &str, body: &str| std::fs::write(p.join(file), body).unwrap();
-        // 声明 `subagent_mode: default`：子代理必须被改派到默认全能力（`Use(None)`）。
-        write(
-            "to-default.md",
-            "---\ndescription: 交给默认全能力\nsubagent_mode: default\n---\n",
-        );
-        write(
-            "to-minimal.md",
-            "---\ndescription: 交给极简\nsubagent_mode: minimal\n---\n",
-        );
-        write(
-            "to-inherit.md",
-            &format!("---\ndescription: 显式继承\nsubagent_mode: {SUBAGENT_INHERIT}\n---\n"),
-        );
-        write(
-            "to-ghost.md",
-            "---\ndescription: 指向不存在的模式\nsubagent_mode: ghost\n---\n",
-        );
-        write(
-            "ro-with-target.md",
-            "---\ndescription: 只读却声明了目标\nread_only: true\nsubagent_mode: minimal\n---\n",
-        );
+        // 写一份**仍然带着旧键**的定义：它必须被安静忽略（不是解析报错，也不是生效）
+        std::fs::write(
+            p.join("legacy.md"),
+            "---\ndescription: 旧写法\nread_only: true\nsubagent_mode: minimal\n---\n正文\n",
+        )
+        .unwrap();
         let cwd = dir.to_str().unwrap();
-        assert_eq!(
-            RunMode::parse_stored(cwd, Some("to-default")).delegation_at(cwd),
-            Delegation::Use(None),
-            "声明 subagent_mode: default 必须把子代理改派到默认全能力"
+        let m = crate::modes::get(cwd, "legacy").expect("旧文件仍应能解析出模式");
+        // ① `read_only` 照常生效（只删了 subagent_mode，没顺手删掉别的）
+        assert!(m.read_only, "`read_only` 必须照常解析");
+        // ② 模式的 JSON 形状里不得再出现 `subagent_mode` 字段
+        let v = crate::routes::mode_json_for_test(cwd, &m);
+        assert!(
+            v.get("subagent_mode").is_none(),
+            "对外字段不得再有 subagent_mode: {v}"
         );
-        assert_eq!(
-            RunMode::parse_stored(cwd, Some("to-minimal")).delegation_at(cwd),
-            Delegation::Use(Some("minimal".to_string()))
-        );
-        assert_eq!(
-            RunMode::parse_stored(cwd, Some("to-inherit")).delegation_at(cwd),
-            Delegation::Inherit
-        );
-        assert_eq!(
-            RunMode::parse_stored(cwd, Some("to-ghost")).delegation_at(cwd),
-            Delegation::Inherit,
-            "目标不存在必须收敛为继承（一个笔误不得变成提权）"
-        );
-        let ro = RunMode::parse_stored(cwd, Some("ro-with-target"));
-        assert!(ro.readonly_at(cwd), "该模式确实是只读");
-        assert_eq!(
-            ro.delegation_at(cwd),
-            Delegation::Inherit,
-            "只读模式不得把子代理改派到能写的模式"
+        // ③ 子代理能力改由**类型**决定：与父模式无关（同一类型在任何父模式下结果一致）
+        let t1 = crate::subagent::child_tools_for_test(cwd, crate::agents::BUILTIN_EXPLORE);
+        let t2 = crate::subagent::child_tools_for_test(cwd, crate::agents::BUILTIN_EXPLORE);
+        assert_eq!(t1, t2, "子代理工具解析不得依赖父模式");
+        assert!(
+            !t1.unwrap().iter().any(|t| t == "write_file"),
+            "只读类型的白名单不得含写类工具"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

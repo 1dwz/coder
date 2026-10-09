@@ -99,47 +99,40 @@ fn 极简roster限定能力() {
     assert!(m.lock, "极简是会话级锁定模式");
 }
 
-/// `subagent_mode` 的解析：缺省与 `inherit` 都是继承；写名字则生效；工作区覆盖以文件为准。
+/// 已删除的 `subagent_mode` 键**必须被安静忽略**（不是解析报错，也不是生效）。
+///
+/// 这条守的是「删字段」的**兼容面**：线上已有用户按老写法写了这个键，升级后那些文件
+/// 必须照常可用（其余键照常生效），只是那个键不再有任何作用。
+///
+/// 反向对照：在 `modes::parse_file` 里加回对它的读取，本用例的「对外形状无该字段」即红。
 #[test]
-fn subagent_mode解析与继承缺省() {
-    let dir = tmp_dir("subagent-mode");
-    write_mode(&dir, "no-field.md", "---\ndescription: 普通\n---\n正文\n");
+fn 旧的subagent_mode键被安静忽略() {
+    let dir = tmp_dir("subagent-mode-gone");
     write_mode(
         &dir,
-        "inherit.md",
-        "---\ndescription: 显式继承\nsubagent_mode: inherit\n---\n正文\n",
-    );
-    write_mode(
-        &dir,
-        "to-minimal.md",
-        "---\ndescription: 交给极简\nsubagent_mode: minimal\n---\n正文\n",
+        "legacy.md",
+        "---\ndescription: 旧写法\nread_only: true\nsubagent_mode: minimal\n---\n正文\n",
     );
     let cwd = dir.to_str().unwrap();
-    assert_eq!(
-        get(cwd, "no-field").unwrap().subagent_mode,
-        None,
-        "缺省 = 继承"
+    let m = get(cwd, "legacy").expect("带旧键的定义仍应能解析出来");
+    // 其余键照常生效（不是整份被跳过）
+    assert!(m.read_only, "同文件里的其它键必须照常解析");
+    assert_eq!(m.prompt.trim(), "正文");
+    // 对外形状里不得再出现那个键——留着会让界面以为它还有用
+    let v = crate::routes::mode_json_for_test(cwd, &m);
+    assert!(
+        v.get("subagent_mode").is_none(),
+        "对外 JSON 不得再有 subagent_mode 字段: {v}"
     );
-    assert_eq!(
-        get(cwd, "inherit").unwrap().subagent_mode,
-        None,
-        "inherit 与不写同义"
-    );
-    assert_eq!(
-        get(cwd, "to-minimal").unwrap().subagent_mode.as_deref(),
-        Some("minimal")
-    );
-    // 工作区覆盖内置 `minimal` 时，**不写**该字段就退回继承（以文件为准，不得残留内置值）
-    write_mode(
-        &dir,
-        "minimal.md",
-        "---\ndescription: 我的极简\n---\n正文\n",
-    );
-    assert_eq!(
-        get(cwd, preset::MINIMAL).unwrap().subagent_mode,
-        None,
-        "工作区覆盖后不得残留内置的 subagent_mode"
-    );
+    // 内置表里也不得再有（逐个人肉检查是脆的，这里按 JSON 形状统一断言）
+    for name in [preset::DEFAULT, preset::MINIMAL, preset::PLAN] {
+        let b = get(cwd, name).expect("内置模式必须在");
+        let bv = crate::routes::mode_json_for_test(cwd, &b);
+        assert!(
+            bv.get("subagent_mode").is_none(),
+            "内置模式 {name} 的 JSON 里不得再有 subagent_mode"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -376,6 +369,122 @@ fn 无工作区只用内置() {
     let listed = names(NO_WS);
     assert!(listed.contains(&preset::DEFAULT.to_string()));
     assert!(get(NO_WS, "ghost").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 全局层（数据目录 `<数据目录>/modes/*.md`）：优先级 内置 < 全局 < 项目级
+// ---------------------------------------------------------------------------
+
+/// 把 `CODER_DATA_DIR` 指向一个临时目录并建出 `modes/`，返回 (数据目录, 守卫)。
+/// 守卫必须绑到变量上（`_guard`），否则立即 drop 会把环境变量还原。
+///
+/// **必须先拿锁再 set_var**（见 `modes_admin` 里同名 helper 的说明）。
+fn with_global_modes(tag: &str) -> (std::path::PathBuf, crate::paths::EnvGuard) {
+    let dir = tmp_dir(tag);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::paths::EnvGuard::lock_now();
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    std::env::set_var("CODER_DATA_DIR", dir.to_str().unwrap());
+    let guard = guard.with_prev(prev);
+    std::fs::create_dir_all(crate::paths::modes_dir()).unwrap();
+    (dir, guard)
+}
+
+/// 写一个全局模式文件（`<数据目录>/modes/<file>`）。
+fn write_global(file: &str, content: &str) {
+    let p = crate::paths::modes_dir().join(file);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, content).unwrap();
+}
+
+/// 全局层能被加载出来，且**标记来源为 Global**（界面据此把它标为「全局」并允许在全局层编辑）。
+///
+/// 反向对照：把 `collect` 里那行 `scan_dir(&crate::paths::modes_dir(), ModeOrigin::Global, ..)` 删掉，
+/// 本用例即红（全局模式消失）。
+#[test]
+fn 全局层可加载且来源标记为全局() {
+    let (_data, _guard) = with_global_modes("global-load");
+    write_global(
+        "g1.md",
+        "---\ndescription: 全局模式\ntools: [read_file]\n---\n全局专属指令。\n",
+    );
+    // 无工作区也要能读到全局层
+    let m = get(NO_WS, "g1").expect("全局模式必须被加载");
+    assert_eq!(m.description, "全局模式");
+    assert_eq!(m.prompt, "全局专属指令。");
+    assert!(!m.builtin, "全局层是自定义定义，不是内置");
+    assert_eq!(m.origin, ModeOrigin::Global, "来源必须是 Global");
+    assert_eq!(m.origin.label(), "global");
+    let _ = std::fs::remove_dir_all(&_data);
+}
+
+/// **项目级覆盖全局**（同名时后者生效，且来源标记跟着变成 Project）。
+///
+/// 这条是本次改动的核心语义。反向对照：把 `collect` 里项目级那次 `scan_dir` 挪到全局之前，
+/// 或把 `scan_dir` 的同名覆盖改成「先到先得」，本用例即红。
+#[test]
+fn 项目级覆盖全局同名模式() {
+    let (data, _guard) = with_global_modes("global-vs-project");
+    write_global(
+        "shared.md",
+        "---\ndescription: 来自全局\ntools: [read_file]\n---\n全局正文。\n",
+    );
+    let dir = tmp_dir("global-vs-project-ws");
+    write_mode(
+        &dir,
+        "shared.md",
+        "---\ndescription: 来自项目\ntools: [read_file, edit_file]\n---\n项目正文。\n",
+    );
+    let cwd = dir.to_str().unwrap();
+    let m = get(cwd, "shared").expect("同名模式必须存在");
+    assert_eq!(m.description, "来自项目", "项目级必须覆盖全局");
+    assert_eq!(m.prompt, "项目正文。");
+    assert_eq!(m.origin, ModeOrigin::Project, "覆盖后来源为 Project");
+    // 无工作区时看到的仍是全局那份
+    assert_eq!(get(NO_WS, "shared").unwrap().description, "来自全局");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// **全局覆盖内置**：全局层放一份 `minimal.md` 即覆盖内置定义（与项目级覆盖内置同一语义）。
+#[test]
+fn 全局层覆盖内置模式() {
+    let (data, _guard) = with_global_modes("global-vs-builtin");
+    write_global(
+        "minimal.md",
+        "---\ndescription: 全局的极简\ntools: [read_file]\n---\n全局极简。\n",
+    );
+    let m = get(NO_WS, preset::MINIMAL).unwrap();
+    assert_eq!(m.description, "全局的极简");
+    assert_eq!(m.tools.as_deref(), Some(&["read_file".to_string()][..]));
+    assert_eq!(m.origin, ModeOrigin::Global);
+    assert!(
+        m.builtin,
+        "覆盖的是内置位置：builtin 标记必须保留（该名字仍是保留名）"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// 全局层与项目层**各写各的**互不影响：不同名的两个自定义模式都出现，顺序按名称。
+#[test]
+fn 全局与项目层不同名模式并存() {
+    let (data, _guard) = with_global_modes("global-coexist");
+    write_global("g-only.md", "---\ndescription: 只有全局有\n---\nG\n");
+    let dir = tmp_dir("global-coexist-ws");
+    write_mode(&dir, "p-only.md", "---\ndescription: 只有项目有\n---\nP\n");
+    let listed = names(dir.to_str().unwrap());
+    assert!(listed.contains(&"g-only".to_string()), "{listed:?}");
+    assert!(listed.contains(&"p-only".to_string()), "{listed:?}");
+    assert_eq!(
+        get(dir.to_str().unwrap(), "g-only").unwrap().origin,
+        ModeOrigin::Global
+    );
+    assert_eq!(
+        get(dir.to_str().unwrap(), "p-only").unwrap().origin,
+        ModeOrigin::Project
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&data);
 }
 
 // ---------------------------------------------------------------------------

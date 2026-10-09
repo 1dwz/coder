@@ -76,26 +76,32 @@ mod tests {
         );
     }
 
-    /// 模式定义位置与生效方式，加上**子代理模式的改派规则**与**工具限制的单轴事实**。
+    /// 模式定义位置与生效方式，加上**子代理能力的归属**与**工具限制的两条轴**。
     ///
     /// 四条都是模型会直接踩的事实：
-    /// - 模式正文住在 `.coder/modes/*.md`，改它**不需重启也不需要 reload 端点**（无监测线程）；
+    /// - 模式正文住在 `.coder/modes/*.md`（项目级）/ 数据目录 `modes/*.md`（全局级），改它
+    ///   **不需重启也不需要 reload 端点**（无监测线程）；
     /// - 模式**会话级锁定**（换模式要新建会话）——不知道就会建议用户改选项然后失效；
-    /// - **子代理模式由父模式声明**：不知道这条的模型会以为子任务恒受父模式 roster 约束，
-    ///   从而把「需要写文件」的子任务降级成纯调研。反例：若只写「子代理继承父模式」，
-    ///   它会把 `subagent_mode: default` 的派发当成什么都干不了，而事实恰好相反。
-    /// - **工具限制只有模式这一条轴**：项目级工具开关已整份删除；留着旧印象会让模型去写一份
-    ///   已不存在的 `.coder/tools.json`（写完没有任何效果，而它不知道）。
+    /// - **子代理的能力边界由它的类型决定，不由父模式决定**：不知道这条的模型会以为
+    ///   「父模式是只读 ⇒ 子任务也写不了」而把需要落地的子任务降级成纯调研，或反过来
+    ///   以为「父模式全能力 ⇒ 子代理什么都能干」而给一个只读类型派写文件的活。
+    ///   旧事实「子代理模式由父模式声明」已随 `subagent_mode` 删除，**不得复活**
+    ///   （`subagent_mode` 已被安静忽略，照它配的模型会以为自己生效了）。
+    /// - **工具限制有两条轴**：运行模式的 `tools` + 子代理类型的 `tools`（求交）。
+    ///   项目级工具开关已整份删除；留着旧印象会让模型去写一份已不存在的 `.coder/tools.json`。
     #[test]
     fn 硬事实写明模式定义位置与生效方式() {
         for must in [
             ".coder/modes/",
-            "subagent_mode",
             "新建会话",
-            "子代理模式由父模式声明",
-            "只读模式的子代理",
+            "子代理的能力边界由它的类型决定",
+            "不由父模式决定",
+            "内置四类",
             "不裁剪",
             "GET /api/modes/:name",
+            // 全局层（2026-10-09 新增）：模型须知道模式不是「只有项目级」，
+            // 否则会以为全局模式不存在、把「项目级优先」当成单向而非覆盖两层。
+            "数据目录 `modes/`",
         ] {
             assert!(body().contains(must), "硬事实缺少模式相关要点: {must}");
         }
@@ -108,6 +114,12 @@ mod tests {
         for stale in ["POST /api/tools/reload", "scope: global"] {
             assert!(!body().contains(stale), "已删除的旧机制不得残留: {stale}");
         }
+        // 已删除的字段不得残留：它现在会被**安静忽略**，模型照它配会以为生效了。
+        // 反向对照：在 FACTS 里加回一句 `subagent_mode: default`，本断言即红。
+        assert!(
+            !body().contains("subagent_mode"),
+            "FACTS 仍在提已删除的 `subagent_mode`（会被安静忽略，模型以为生效了）"
+        );
     }
 
     /// 规模上限必须给对：它们是模型判断「这份规则/技能还能不能加」的依据。
@@ -494,6 +506,12 @@ mod tests {
         assert!(
             body().contains(format!("{agents_seg}/").as_str()),
             "硬事实缺少数据目录侧子代理目录 `{agents_seg}/`"
+        );
+        // 全局模式目录（数据目录侧）：与 skills/agents 同源取值，防「FACTS 写了但路径函数改名」。
+        let modes_seg = seg(crate::paths::modes_dir());
+        assert!(
+            body().contains(format!("{modes_seg}/").as_str()),
+            "硬事实缺少数据目录侧全局模式目录 `{modes_seg}/`"
         );
         // ③ 数据目录默认位置：改了应用名（`APP_DIR_NAME`），这一行必须跟着改
         let default_dir = format!("%APPDATA%/{}", crate::paths::APP_DIR_NAME);
@@ -905,13 +923,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 防的漂移：模式 frontmatter 的字段名被改（`read_only` / `tools` / `external` /
-    /// `lock` / `subagent_mode`），FACTS 仍列旧键名 —— 用户照 FACTS 写的模式定义会静默失效
+    /// 防的漂移：模式 frontmatter 的字段名被改（`read_only` / `tools` / `external` / `lock`），
+    /// FACTS 仍列旧键名 —— 用户照 FACTS 写的模式定义会静默失效
     /// （解析器只 warn 并跳过，模块却照常启动，看不出是「键名写错了」）。
     ///
-    /// 同源方式是**真写一个 .md 再读回来**：拿解析器自己的输出反证这五个键真的被认。
+    /// 同源方式是**真写一个 .md 再读回来**：拿解析器自己的输出反证这四个键真的被认。
     /// 反向对照：把 `modes::parse_file` 里 `frontmatter::value(fm.head, "read_only")`
     /// 临时改成 `"readonly"`，本用例必须变红（`read_only` 会回落成 false）。
+    ///
+    /// **`subagent_mode` 已于 2026-10-09 删除**，因此不在这里断言它被认得——
+    /// 「删掉的键不该出现在 FACTS 里」由下面的反向断言守（FACTS 不得再提它）。
     #[test]
     fn 事实_模式字段名与解析器同源() {
         let dir = crate::test_support::fresh_temp_dir("facts-mode-keys");
@@ -919,7 +940,7 @@ mod tests {
         std::fs::create_dir_all(&modes_dir).expect("建模式目录失败");
         std::fs::write(
             modes_dir.join("probe.md"),
-            "---\nname: probe\ndescription: 探针\nread_only: true\ntools: [read_file]\nexternal: false\nlock: true\nsubagent_mode: minimal\n---\n正文即专属指令\n",
+            "---\nname: probe\ndescription: 探针\nread_only: true\ntools: [read_file]\nexternal: false\nlock: true\n---\n正文即专属指令\n",
         )
         .expect("写模式定义失败");
 
@@ -932,15 +953,10 @@ mod tests {
         );
         assert!(!m.external, "`external` 键名漂了（回落成 true）");
         assert!(m.lock, "`lock` 键名漂了");
-        assert_eq!(
-            m.subagent_mode.as_deref(),
-            Some("minimal"),
-            "`subagent_mode` 键名漂了"
-        );
         assert_eq!(m.prompt.trim(), "正文即专属指令", "正文应原样作为专属指令");
 
         // FACTS 必须列出同一批键名
-        for key in ["read_only", "tools", "external", "lock", "subagent_mode"] {
+        for key in ["read_only", "tools", "external", "lock"] {
             assert!(
                 body().contains(key),
                 "硬事实缺少模式 frontmatter 字段 `{key}`"
@@ -949,6 +965,11 @@ mod tests {
         assert!(
             body().contains(".coder/modes/*.md"),
             "硬事实必须写明模式定义位置"
+        );
+        // 已删除的键不得留在 FACTS 里：模型照它写会被安静忽略，然后它以为「配置生效了」
+        assert!(
+            !body().contains("subagent_mode"),
+            "FACTS 仍在提已删除的 `subagent_mode`（会被安静忽略，模型以为生效了）"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

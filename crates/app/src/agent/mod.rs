@@ -30,11 +30,15 @@ use crate::text::truncate_chars;
 /// 执行完成后 run 终态落库（done/error/cancelled）并通过事件日志广播终态事件。
 /// 返回最终文本（None 表示失败/取消/客户端中断以外的终止，错误已写入 run.error）。
 pub async fn run_chat(state: SharedState, run_id: String) -> Option<String> {
-    run_dispatch(state, run_id, true, None).await
+    run_dispatch(state, run_id, true, None, None).await
 }
 
 /// 子代理入口：由 `subagent::SubagentRunner` 包装调用。
 /// `allow_subagents = false` → 不注册 spawn_subagent 工具，子代理不能再派生子代理（限深 1）。
+///
+/// `tool_limit` 是该**子代理类型**的 `tools` 白名单（`None` = 不限制）——它是真门禁：
+/// 白名单外的工具既不下发也不可执行。**注意它与父任务的运行模式无关**：父模式只约束主任务，
+/// 子代理的能力边界由它自己的类型决定（用户明确要求「父只读、子代理由类型决定」）。
 ///
 /// `model_override` 为**执行期**的模型覆盖（子代理类型专属 / 子代理默认 / 父会话级指定，
 /// 由 `settings::subagent_model_override` 一次性解析）：`None` = 无覆盖，走默认链条。
@@ -44,9 +48,10 @@ pub async fn run_chat(state: SharedState, run_id: String) -> Option<String> {
 pub async fn run_subagent(
     state: SharedState,
     run_id: String,
+    tool_limit: Option<Vec<String>>,
     model_override: Option<String>,
 ) -> Option<String> {
-    run_dispatch(state, run_id, false, model_override).await
+    run_dispatch(state, run_id, false, tool_limit, model_override).await
 }
 
 /// 后台派发一次任务执行，并**兜住任何 panic**。
@@ -83,7 +88,7 @@ pub fn spawn_run(
             } else {
                 // `spawn_run` 只给非子代理路径用（子代理走 `SubagentRunner`），
                 // 因此这里不需要模型覆盖。
-                run_subagent(st, rid, None).await;
+                run_subagent(st, rid, None, None).await;
             }
         };
         // `AssertUnwindSafe`：future 内部状态（sink / messages）在 panic 后不再被使用，
@@ -168,10 +173,15 @@ pub fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// 统一执行入口：加载 run → 注册活跃 entry → 幂等插入 user 消息 → 执行 → 终态落库。
+///
+/// `tool_limit` 是**本轮额外的工具白名单**（`None` = 无额外限制），当前唯一来源是
+/// 「子代理类型的 `tools`」（见 `subagent::child_tools`）。它叠在运行模式的 roster 之上，
+/// 与执行期 `Pipeline` 共用同一条判定链。
 async fn run_dispatch(
     state: SharedState,
     run_id: String,
     allow_subagents: bool,
+    tool_limit: Option<Vec<String>>,
     model_override: Option<String>,
 ) -> Option<String> {
     let Ok(Some(run)) = state.db.get_run(&run_id) else {
@@ -315,6 +325,7 @@ async fn run_dispatch(
                 .unwrap_or_default(),
             run.mode.as_deref(),
         ),
+        tool_limit,
         model_override.as_deref(),
     )
     .await;
@@ -406,7 +417,8 @@ fn promote_queued_run(state: &SharedState, session_id: &str, allow_subagents: bo
     spawn_run(st, rid, allow_subagents);
 }
 
-/// 任务终态收尾：广播终态事件（done/cancelled）→ DB 终态落库 → **推进会话队列** → 释放活跃 entry。
+/// 任务终态收尾：广播终态事件（done/cancelled）→ DB 终态落库 → **长期目标推进** →
+/// **推进会话队列** → 释放活跃 entry。
 ///
 /// `allow_subagents` 透传给队列推进（下一条任务沿用本会话的派生子代理权限）；
 /// `session_id` 用于推进队列（队列是**按会话**的）。
@@ -440,7 +452,19 @@ async fn finalize_run(
     // 「本会话已有活跃 run 则让位」（`active_run_for_session` 读的是**内存 entry**），
     // 若 entry 未释放就推进，新任务会被这道守卫静默跳过——队列永远不动、标记一直亮着。
     state.runs.finish(run_id);
+    // 长期目标推进：goal 活跃期间它**拥有**会话的活跃位（续跑 run 先建），因此必须
+    // 先于队列推进调用——顺序反了会让队列任务抢占活跃位，goal 的下一轮永远建不出来。
+    // 同步调用（与 promote_queued_run 同理：互相调用链上有类型循环风险，且只有 DB 读写）。
+    crate::goal::supervise(
+        state,
+        session_id,
+        run_id,
+        status,
+        text.as_deref(),
+        error.as_deref(),
+    );
     // 任务终态后：若该会话队列还有待执行任务，自动提交下一个（FIFO）。
+    // goal 续跑已建 run 时这里的第一道守卫会让位（排队任务顺延到目标结束后执行）。
     promote_queued_run(state, session_id, allow_subagents);
     text
 }
@@ -528,17 +552,24 @@ fn capability_now(cwd: &str, stored_mode: crate::run_mode::RunMode) -> crate::ru
     stored_mode.effective(cwd)
 }
 
-/// 组装本次请求真正下发的 tools schema（已过运行模式与项目开关两道闸门）。
+/// 组装本次请求真正下发的 tools schema（已过运行模式与子代理类型白名单两道闸门）。
 ///
 /// 与 [`build_tool_defs`] 拆开只为去掉调用点重复的缓存调用样板：装配与缓存键的
-/// 四个入参（defs / skills / allow_subagents / runner 可用性）必须处处一致。
+/// 入参（defs / skills / allow_subagents / runner 可用性 / goal 活跃 / tool_limit）必须处处一致。
+///
+/// `tool_limit` 参与**缓存键**（经 `defs` 传递：它把被剔除的项从 `defs` 里去掉，
+/// 因此不同白名单天然产生不同的键）。这一点必须成立——否则一个子代理类型裁剪过的 schema
+/// 会被另一个类型的请求复用（`ToolSchemaCache` 以 defs 为键）。
 async fn build_round_tools(
     state: &AppState,
     cwd: &str,
     allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
+    goal_active: bool,
+    tool_limit: Option<&[String]>,
 ) -> std::sync::Arc<Vec<crate::llm::ToolSchema>> {
-    let (defs, skill_names) = build_tool_defs(state, cwd, allow_subagents, mode).await;
+    let (defs, skill_names) =
+        build_tool_defs(state, cwd, allow_subagents, mode, goal_active, tool_limit).await;
     state.tool_schema_cache.get_or_build(
         defs,
         &skill_names,
@@ -566,8 +597,16 @@ fn external_enabled(cwd: &str, mode: &crate::run_mode::RunMode) -> bool {
 /// `mode` 决定最终集合：只读模式下写类工具被整体剔除，模式的 `tools` 白名单剔除名单外的一切
 /// （见 [`tool_catalog::apply_pipeline`]），与系统提示词里「本次任务是…模式」那段同一判据。
 ///
-/// 工具限制**只有这一条轴**（任务级 = 运行模式）：项目级工具开关（`.coder/tools.json`）
-/// 已于 2026-10-08 整份删除。
+/// 工具限制的**两条轴**：① 任务级 = 运行模式（项目级工具开关 `.coder/tools.json` 已于
+/// 2026-10-08 整份删除）；② `tool_limit` = **子代理类型自己的 `tools`**（仅子代理非空，
+/// 主任务恒为 `None`）。两层都是白名单求交，共用 `apply_pipeline` 的同一判定链。
+///
+/// `tool_limit` 是**叠加在其上的第二层**（子代理类型自己的 `tools`）：非 `None` 时取两者交集。
+/// 它只对子代理非空——主任务的 `tool_limit` 恒为 `None`。两层都是「先追加再过滤」的同一实现
+/// （`apply_pipeline`），因此不会出现「一层说能、一层说不能」的分裂判据。
+///
+/// `goal_active` = 本 run 是某个活跃目标的当前轮：追加 `finish_goal`
+/// （普通对话不下发，见 [`tool_catalog::append_conditional_defs`]）。
 ///
 /// `cwd` 必须传入：工作区自定义模式（`.coder/modes/*.md`）的 roster 只能靠 cwd 解析。
 pub(crate) async fn build_tool_defs(
@@ -575,6 +614,8 @@ pub(crate) async fn build_tool_defs(
     cwd: &str,
     allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
+    goal_active: bool,
+    tool_limit: Option<&[String]>,
 ) -> (Vec<common::ToolDef>, Vec<String>) {
     // 外部扩展：模式说不加载时，连技能清单都不读（技能名参与 `use_skill` 的追加判据），
     // MCP / 插件的工具定义也一并跳过——它们的 `tool_defs()` 会遍历已连接 server，
@@ -594,8 +635,8 @@ pub(crate) async fn build_tool_defs(
         defs.extend(state.mcp.tool_defs().await);
         defs.extend(state.plugins.tool_defs().await);
     }
-    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）
-    // 也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
+    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task /
+    // finish_goal）也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
     // `use_skill` 的追加判据是「技能清单非空」——不加载外部扩展时清单已为空，自动不追加；
     // 再叠一道 `external` 只是把话说死（万一将来清单另有来源，这里也不会漏）。
     crate::tool_catalog::append_conditional_defs(
@@ -603,21 +644,27 @@ pub(crate) async fn build_tool_defs(
         if external { &skill_names } else { &[] },
         allow_subagents,
         crate::subagent::has_runner(),
+        goal_active,
     );
-    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode);
+    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, tool_limit);
     (defs, skill_names)
 }
 
 /// 本轮**可用**的工具名清单（去重排序，确定性输出）。
 ///
-/// 与[`build_tool_defs`]同源，只取名字。
+/// 与[`build_tool_defs`]同源，只取名字。`tool_limit` 必须一起传：
+/// mock 回复 / 工具弹窗列出的清单若忽略子代理白名单，会出现「模型被告知有这个工具、
+/// 实际调用被拦」这种自相矛盾（那正是本函数与 `build_tool_defs` 必须同源的理由）。
 async fn collect_available_tool_names(
     state: &AppState,
     cwd: &str,
     allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
+    goal_active: bool,
+    tool_limit: Option<&[String]>,
 ) -> Vec<String> {
-    let (defs, _skills) = build_tool_defs(state, cwd, allow_subagents, mode).await;
+    let (defs, _skills) =
+        build_tool_defs(state, cwd, allow_subagents, mode, goal_active, tool_limit).await;
     let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
     names.sort();
@@ -780,6 +827,8 @@ fn inject_context_segment(
     id
 }
 
+// 参数是「一轮执行所需的全部上下文」；抽成结构体只会把同一批借用再包一层，调用点更冗长。
+#[allow(clippy::too_many_arguments)]
 async fn run_exec(
     state: &SharedState,
     session_id: &str,
@@ -787,6 +836,9 @@ async fn run_exec(
     sink: &RunSink,
     allow_subagents: bool,
     mode: crate::run_mode::RunMode,
+    // 见 `execute_tool_round` 的同名参数：子代理类型自己的工具白名单（`None` = 不限制）。
+    // 它由 `run_dispatch` 从 runner 透传过来，与模式层求交。
+    tool_limit: Option<Vec<String>>,
     model_override: Option<&str>,
 ) -> Option<String> {
     let session = match state.db.get_session(session_id) {
@@ -864,7 +916,16 @@ async fn run_exec(
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
-        let tools = collect_available_tool_names(state, &cwd, allow_subagents, &mode).await;
+        let goal_active = crate::goal::active_for_session(&state.db, session_id).is_some();
+        let tools = collect_available_tool_names(
+            state,
+            &cwd,
+            allow_subagents,
+            &mode,
+            goal_active,
+            tool_limit.as_deref(),
+        )
+        .await;
         let reply = format!(
             "[mock 模式] 未配置 LLM。会话工作目录: {cwd}\n已注册工具: {}",
             if tools.is_empty() {
@@ -883,7 +944,24 @@ async fn run_exec(
     // 恒定，写入一次即可覆盖本轮全部子调用（主轮 / 强制压缩摘要 / 降级重试）。
     cfg.session_id = session_id.to_string();
 
-    let mut schemas = build_round_tools(state, &cwd, allow_subagents, &mode).await;
+    // 本 run 是否为某个活跃目标的当前轮：goal 状态只在 run 之间变化（supervise 在
+    // finalize 推进），run 生命周期内读一次即为恒定值；据此决定是否下发 finish_goal。
+    let goal_active = crate::goal::active_for_session(&state.db, session_id).is_some();
+    if goal_active {
+        tracing::info!(
+            run = %sink.run_id(),
+            "长期目标轮：工具集追加 finish_goal，提问超时改用 goal 短时限"
+        );
+    }
+    let mut schemas = build_round_tools(
+        state,
+        &cwd,
+        allow_subagents,
+        &mode,
+        goal_active,
+        tool_limit.as_deref(),
+    )
+    .await;
 
     // 组装会话历史：[system, 历史压缩检查点(role=summary), 其余未被取代的消息]
     //
@@ -998,7 +1076,15 @@ async fn run_exec(
         if now != caps {
             caps = now;
             mode = capability_now(&cwd, stored_mode.clone());
-            schemas = build_round_tools(state, &cwd, allow_subagents, &mode).await;
+            schemas = build_round_tools(
+                state,
+                &cwd,
+                allow_subagents,
+                &mode,
+                goal_active,
+                tool_limit.as_deref(),
+            )
+            .await;
             tracing::info!(
                 run = %sink.run_id(),
                 cwd = %cwd,
@@ -1119,12 +1205,26 @@ async fn run_exec(
                     calls,
                     cfg.vision,
                     &mode,
+                    tool_limit.as_deref(),
                     &mut messages,
                     &mut msg_ids,
                 )
                 .await
                 {
                     return None; // DB 故障：以 error 收尾
+                }
+                // finish_goal 优先于 finish_task：模型同轮两者都调时，「整个目标完成」
+                // 是更强的信号（finish_task 只结束本轮，supervise 会再开下一轮——
+                // 而 finish_claimed 已写入，下一轮的 supervise 会直接归档）。
+                if let Some(report) = last_goal_report(&messages) {
+                    let body = message.content.clone().unwrap_or_default();
+                    let text = if report.trim().is_empty() {
+                        body.clone()
+                    } else {
+                        report
+                    };
+                    persist_finish_summary(state, session_id, &text, &body);
+                    return Some(text);
                 }
                 if let Some(summary) = last_finish_summary(&messages) {
                     // 显式且成功的 finish_task：非空 summary 优先，否则回落到本轮正文。
@@ -1336,6 +1436,10 @@ async fn execute_tool_round(
     calls: &[crate::llm::ToolCall],
     vision: bool,
     mode: &crate::run_mode::RunMode,
+    // 子代理类型自己的工具白名单（`None` = 不限制）。与下发侧 `apply_pipeline` 同一条判据链，
+    // 执行期必须再问一次同一个 `Pipeline`——否则「下发侧拦了但执行侧没拦」就是一个旁路
+    // （模型幻觉出一个未下发的工具名即可打到远端）。
+    tool_limit: Option<&[String]>,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
@@ -1395,7 +1499,7 @@ async fn execute_tool_round(
     // 两个名字都问一次：
     // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
     // - 原始名：MCP 的分发按原始全名精确路由。
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit);
     let verdict = |tool_name: &str| -> Option<(String, String)> {
         let canonical = resolve_builtin_tool(tool_name)
             .map(str::to_string)
@@ -1462,9 +1566,10 @@ async fn execute_tool_round(
                             let sink2 = sink_for_forward;
                             while let Some(ev) = ev_rx.recv().await {
                                 let ce = match ev {
-                                    crate::subagent::SubagentEvent::Start { run_id, name, description, agent, agent_explicit, warnings, task, session_id } => {
+                                    crate::subagent::SubagentEvent::Start { run_id, task_index, name, description, agent, agent_explicit, warnings, task, session_id } => {
                                         let legacy = ChatEvent::SubagentStart {
                                             run_id: run_id.clone(),
+                                            task_index,
                                             name: name.clone(),
                                             description: description.clone(),
                                             agent: agent.clone(),
@@ -1477,7 +1582,7 @@ async fn execute_tool_round(
                                             block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
                                             block_type: "subagent".into(), parent_id: None, status: "running".into(),
                                             data: serde_json::json!({
-                                                "run_id": run_id, "name": name, "task": task,
+                                                "run_id": run_id, "task_index": task_index, "name": name, "task": task,
                                                 "description": description, "agent": agent,
                                                 "agent_explicit": agent_explicit, "warnings": warnings,
                                                 "session_id": session_id,
@@ -1485,8 +1590,8 @@ async fn execute_tool_round(
                                         }) { break; }
                                         legacy
                                     }
-                                    crate::subagent::SubagentEvent::Done { run_id, name, status, summary } => {
-                                        let legacy = ChatEvent::SubagentDone { run_id: run_id.clone(), name: name.clone(), status: status.clone(), summary: summary.clone() };
+                                    crate::subagent::SubagentEvent::Done { run_id, task_index, name, status, summary, elapsed_ms } => {
+                                        let legacy = ChatEvent::SubagentDone { run_id: run_id.clone(), task_index, name: name.clone(), status: status.clone(), summary: summary.clone(), elapsed_ms };
                                         // cancelled 不是 error：主任务停止时子代理随父取消，
                                         // 前端卡片应显示「已取消」而不是假失败。
                                         let block_status = match status.as_str() {
@@ -1497,7 +1602,7 @@ async fn execute_tool_round(
                                         if !sink2.emit(&ChatEvent::BlockDone {
                                             block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
                                             block_type: "subagent".into(), status: block_status.into(),
-                                            data: serde_json::json!({"run_id": run_id, "name": name, "summary": summary}), error: None,
+                                            data: serde_json::json!({"run_id": run_id, "task_index": task_index, "name": name, "summary": summary, "elapsed_ms": elapsed_ms}), error: None,
                                         }) { break; }
                                         legacy
                                     },
@@ -1630,14 +1735,19 @@ async fn execute_tool_round(
         // 只在主会话挂上通道（`allow_subagents`）：子代理 run 没有独立的交互界面
         // （前端只订阅主会话的事件流，见 `crate::ask` 的模块文档），给它通道只会白等到
         // 超时——不挂时工具会立刻如实拒绝并给出替代做法。
-        let call_ctx = if allow_subagents {
-            tool_ctx.clone().with_ask(crate::ask::AskHandle {
-                registry: std::sync::Arc::clone(state.tools.ask_registry()),
-                run_id: sink.run_id().to_string(),
-                call_id: call.id.clone(),
-            })
-        } else {
-            tool_ctx.clone()
+        let call_ctx = {
+            let base = if allow_subagents {
+                tool_ctx.clone().with_ask(crate::ask::AskHandle {
+                    registry: std::sync::Arc::clone(state.tools.ask_registry()),
+                    run_id: sink.run_id().to_string(),
+                    call_id: call.id.clone(),
+                })
+            } else {
+                tool_ctx.clone()
+            };
+            // 提问时限按当前上下文取（普通对话 / goal 轮的短时限），解析唯一实现在
+            // `goal::ask_timeout_secs`。放在这里写一次，`ask::execute` 只读 `ctx` 里的值。
+            base.with_ask_timeout(crate::goal::ask_timeout_secs(&state.db, session_id))
         };
         let result = tokio::select! {
             biased;
@@ -1661,6 +1771,9 @@ async fn execute_tool_round(
                     Some(name) if name == crate::finish::TOOL_NAME => {
                         Ok(crate::finish::execute(&args))
                     }
+                    Some(name) if name == crate::goal::TOOL_NAME => Ok(
+                        crate::goal::execute_finish(&state.db, session_id, &args),
+                    ),
                     Some(name) if name == crate::subagent::TOOL_NAME => {
                         // 由下方 JoinSet 并发执行，这里不会走到
                         Err(format!("内部错误：子代理工具应走并发路径: {name}"))
@@ -2346,6 +2459,10 @@ fn reasoning_only_finish(reason: Option<&str>, reasoning_seen: bool, has_content
 ///
 /// 调用点在 `execute_tool_round` 之后，messages 末尾已是本轮全部 tool 结果。
 /// 同轮多个 finish_task（模型幻觉）取最后一个成功结果。
+///
+/// `goal: true` 的结果（finish_goal）在这里被**跳过**：它不是「本轮结束」而是
+/// 「整个目标结束」，由 [`last_goal_report`] 单独识别——两套语义混在一份抽取里，
+/// goal 轮的 finish_goal 会被误当成 finish_task 提前收掉本轮。
 fn last_finish_summary(messages: &[ChatMessage]) -> Option<String> {
     for m in messages.iter().rev() {
         if m.role != "tool" {
@@ -2360,6 +2477,9 @@ fn last_finish_summary(messages: &[ChatMessage]) -> Option<String> {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
             continue;
         };
+        if v.get("goal").and_then(|x| x.as_bool()) == Some(true) {
+            continue; // finish_goal 的结果，走 last_goal_report
+        }
         if v.get("finished").and_then(|x| x.as_bool()) != Some(true) {
             continue;
         }
@@ -2368,6 +2488,42 @@ fn last_finish_summary(messages: &[ChatMessage]) -> Option<String> {
         }
         return Some(
             v.get("summary")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// 从本轮 tool 结果里抽出 `finish_goal` 的 report（可空）。
+///
+/// 与 [`last_finish_summary`] 的分工：goal 结果带 `goal: true` 标记
+/// （[`crate::goal::execute_finish`] 写入），本函数只认这个标记——
+/// finish_task 与 finish_goal 的结果形状几乎相同（ok/finished），靠标记而不是
+/// 字段组合区分，将来任一侧改字段都不会误判。
+fn last_goal_report(messages: &[ChatMessage]) -> Option<String> {
+    for m in messages.iter().rev() {
+        if m.role != "tool" {
+            if m.role == "assistant" {
+                break;
+            }
+            continue;
+        }
+        let Some(raw) = m.content.as_deref() else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        if v.get("goal").and_then(|x| x.as_bool()) != Some(true) {
+            continue;
+        }
+        if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+            continue;
+        }
+        return Some(
+            v.get("report")
                 .and_then(|s| s.as_str())
                 .unwrap_or("")
                 .to_string(),

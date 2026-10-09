@@ -59,6 +59,13 @@ pub struct ToolContext {
     /// 用 `None` 而不是「等超时」表达「没有界面」：让工具**立刻**如实拒绝并给出替代做法，
     /// 而不是让 agent 空等到超时。判据在 `agent::execute_tool_round`（唯一构造点）。
     pub ask: Option<crate::ask::AskHandle>,
+    /// `ask_user_question` 的等待上限（秒）。
+    ///
+    /// 取值来自设置（普通对话 `ask_timeout_secs` / goal 轮 `goal_ask_timeout_secs`），
+    /// 由唯一构造点 `agent::execute_tool_round` 每工具轮写一次（解析唯一实现在
+    /// [`crate::goal::ask_timeout_secs`]）。默认 [`crate::ask::ANSWER_TIMEOUT_SECS`]：
+    /// 测试与无 run 上下文直接拿到的行为与历史一致。
+    pub ask_timeout_secs: u64,
 }
 
 impl ToolContext {
@@ -68,6 +75,7 @@ impl ToolContext {
             vision,
             cancel: None,
             ask: None,
+            ask_timeout_secs: crate::ask::ANSWER_TIMEOUT_SECS,
         }
     }
 
@@ -81,6 +89,12 @@ impl ToolContext {
     /// 语义与调用点见字段文档；子代理 / 无 run 上下文不得调用它。
     pub fn with_ask(mut self, ask: crate::ask::AskHandle) -> Self {
         self.ask = Some(ask);
+        self
+    }
+
+    /// 写入 `ask_user_question` 的等待上限（链式，唯一构造点每工具轮调用一次）。
+    pub fn with_ask_timeout(mut self, secs: u64) -> Self {
+        self.ask_timeout_secs = secs;
         self
     }
 
@@ -286,12 +300,16 @@ impl BuiltinTools {
             "wait_task" => tasks::wait_task(&self.tm, &args, ctx).await,
             "get_task_output" => tasks::get_task_output(&self.tm, &args).await,
             "kill_task" => tasks::kill_task(&self.tm, &args).await,
-            // 交互式工具：会一直等到用户作答（或超时/取消），时限取自 ask 模块的唯一常量。
+            // 交互式工具：会一直等到用户作答（或超时/取消）。
+            // 时限取自 `ctx.ask_timeout_secs`——由唯一构造点按设置写入（普通对话
+            // `ask_timeout_secs` / goal 轮 `goal_ask_timeout_secs`，见 `goal::ask_timeout_secs`）。
+            // 这里读 ctx 而不是直接读常量：同一个工具在不同上下文里必须用不同时限，
+            // 而「当前是哪种上下文」只有构造 ToolContext 的 agent 循环知道。
             crate::ask::TOOL_NAME => {
                 crate::ask::execute(
                     ctx,
                     &args,
-                    std::time::Duration::from_secs(crate::ask::ANSWER_TIMEOUT_SECS),
+                    std::time::Duration::from_secs(ctx.ask_timeout_secs),
                 )
                 .await
             }

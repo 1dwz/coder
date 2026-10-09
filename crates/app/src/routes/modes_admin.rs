@@ -218,8 +218,6 @@ fn mode_json(cwd: &str, m: &crate::modes::Mode, include_prompt: bool) -> serde_j
         "lock": m.lock,
         "builtin": m.builtin,
         "has_prompt": !m.prompt.trim().is_empty(),
-        // 派出的子代理跑哪个模式（`null` = 继承本模式）。
-        "subagent_mode": m.subagent_mode,
         // 定义来源：builtin = 仅内置表；global = 全局文件；workspace = 项目级文件。
         "source": source,
         "file": file.as_ref().map(|p| p.to_string_lossy().to_string()),
@@ -242,6 +240,16 @@ fn mode_json(cwd: &str, m: &crate::modes::Mode, include_prompt: bool) -> serde_j
         }
     }
     v
+}
+
+/// `GET /api/modes` 单条 JSON 形状的**测试可见包装**。
+///
+/// 存在理由：测试要断言「对外字段里没有某个键」（例如已删除的 `subagent_mode`），
+/// 而那个形状由本模块的私有 `mode_json` 构造。把形状复制一份进测试是**必然漂移**的做法
+/// （改了下游、测试还绿），所以开一个只对 `cfg(test)` 可见的转发口。
+#[cfg(test)]
+pub(crate) fn mode_json_for_test(cwd: &str, m: &crate::modes::Mode) -> serde_json::Value {
+    mode_json(cwd, m, false)
 }
 
 /// `GET /api/modes?cwd=` 的响应体（`{default, dir, global_dir, modes}`）。
@@ -324,9 +332,6 @@ pub(super) struct ModePut {
     /// 专属系统指令正文。
     #[serde(default)]
     prompt: Option<String>,
-    /// 派出的子代理跑哪个模式（`null` = 继承本模式）。与其它字段同样「缺省 = 继承」。
-    #[serde(default)]
-    subagent_mode: Option<String>,
 }
 
 /// 工具名字符集的公共入口：`check_name` 管模式名，这里管**白名单项**。
@@ -416,8 +421,8 @@ fn wildcard_prefix(name: &str) -> Option<&str> {
 ///
 /// 为什么必须封在**每个**值上：frontmatter 是**按行解析**的（`frontmatter::split` 按行找 `---`
 /// 与 `key: value`），因此任何含换行的值都会顶出**新的键**、甚至伪造一个 `---` 结束行。
-/// 实测（审阅者红队）：`subagent_mode: "minimal\nexternal: true"` 会在落盘文件里多出一行
-/// `external:`，把后面本来写好的 `external` 顶成重复键——读回时哪个生效取决于解析顺序。
+/// 实测（审阅者红队）：一个含换行的值会在落盘文件里多出一行 `external:`，
+/// 把后面本来写好的 `external` 顶成重复键——读回时哪个生效取决于解析顺序。
 /// `description` 曾单独压过一行，那是**打地鼠**：新增一个 frontmatter 字段就多一个口子。
 /// 因此收敛为本函数，凡拼进 frontmatter 的值一律先过它。
 fn flat_value(v: &str) -> String {
@@ -466,28 +471,8 @@ fn render_mode_file(put: &ModePut, name: &str) -> Result<String, String> {
             format!("tools: [{}]\n", cleaned.join(", "))
         }
     };
-    // `subagent_mode`：既压单行又校验形状（它最终会变成 `runs.mode` 里的模式名，
-    // 非法形状就算不顶出键也只会是一个永远解析不到的名字——不如当场拒掉）。
-    let subagent_line = match put
-        .subagent_mode
-        .as_deref()
-        .map(flat_value)
-        .filter(|s| !s.is_empty() && s != crate::modes::SUBAGENT_INHERIT)
-    {
-        Some(target) if crate::modes::valid_name(&target) => {
-            format!("subagent_mode: {target}\n")
-        }
-        Some(target) => {
-            return Err(format!(
-                "非法 subagent_mode {target:?}：只允许字母数字与 - _ .（不超过 64 字节），\
-                 或写 {}\" 表示继承本模式",
-                crate::modes::SUBAGENT_INHERIT
-            ));
-        }
-        None => String::new(),
-    };
     Ok(format!(
-        "---\nname: {name}\ndescription: {description}\nread_only: {}\nexternal: {}\nlock: {}\n{tools_line}{subagent_line}---\n\n{prompt}\n",
+        "---\nname: {name}\ndescription: {description}\nread_only: {}\nexternal: {}\nlock: {}\n{tools_line}---\n\n{prompt}\n",
         put.read_only.unwrap_or(false),
         put.external.unwrap_or(true),
         put.lock.unwrap_or(false),
@@ -656,7 +641,6 @@ mod tests {
             lock: None,
             tools: None,
             prompt: None,
-            subagent_mode: None,
         }
     }
 
@@ -1048,8 +1032,9 @@ mod tests {
 
     /// frontmatter 注入面：含换行的值不得顶出新键。
     ///
-    /// 实测过的形态：`subagent_mode: "minimal\nexternal: true"` 会在落盘文件里多出一行
-    /// `external:`，把原本的 `external` 顶成重复键——读回时哪个生效取决于解析顺序。
+    /// 实测过的形态：一个含换行的 frontmatter 值（当年是 `subagent_mode`，现在是 `tools` 里的
+    /// 名字）会在落盘文件里多出一行 `external:`，把原本的 `external` 顶成重复键——
+    /// 读回时哪个生效取决于解析顺序。因此**每个值都必须先过 `flat_value`**。
     #[test]
     fn 含换行的值不得顶出新键() {
         let dir = tmp_ws("inject");
@@ -1077,17 +1062,7 @@ mod tests {
             "读回的 description 不得含换行: {:?}",
             m.description
         );
-        // subagent_mode 含换行 → **报错**（它必须是合法模式名，不能默默净化成一个假名字）
-        let e = render_mode_file(
-            &ModePut {
-                subagent_mode: Some("minimal\nexternal: true".to_string()),
-                ..put_of(cwd)
-            },
-            "inj2",
-        )
-        .unwrap_err();
-        assert!(e.contains("subagent_mode"), "{e}");
-        // tools 里的名字含换行 → 压平后不会顶出键（非法名由 validate_tools 另管）
+        // 含换行的工具名：**报错**（它不是合法工具名，不能默默净化成一个假名字）
         let body = render_mode_file(
             &ModePut {
                 tools: Some(vec!["read_file\nexternal: false".to_string()]),

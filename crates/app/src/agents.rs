@@ -62,10 +62,15 @@ pub const BUILTIN_RESEARCH: &str = "research";
 /// 后者是「本次任务的能力边界」。两者不会互相解析（子代理类型只经 [`find`] 在子代理表里查）。
 pub const BUILTIN_PLAN: &str = "plan";
 
-/// 只读子代理类型共用的工具建议（它们不得改文件、不得执行命令）。
+/// 只读子代理类型共用的工具白名单（它们不得改文件、不得执行命令）。
 ///
-/// 注意它是**提示而非门禁**：真正的裁剪靠运行模式（`.coder/modes/*.md` 的 `tools` 白名单与
-/// `read_only`，见 `docs/USAGE-agents.md`）。
+/// **这是真门禁**（2026-10-09 起）：子代理的 `run_exec` 直接按它裁剪下发集合，
+/// 名单外的工具**既不下发也不可执行**（执行期由同一个 `Pipeline::check` 再拒一次）。
+/// 在此之前它只是拼进指令正文的一句提示，而「提示」与「实际能调什么」是两件事。
+///
+/// 三个工具的选取是「查证所需的最小集」：`read_file`（看内容）、`list_dir`（看结构）、
+/// `search_code`（定位）。**不含 `ask_user_question`**：子代理是无人值守的执行单元，
+/// 卡在等人的提问上会让整批派发挂住；要问就写进返回值让主 agent 去问。
 const READONLY_TOOLS: &[&str] = &["read_file", "list_dir", "search_code"];
 
 /// 子代理定义的来源层级。顺序即优先级（内置 < 全局 < 项目级）。
@@ -110,7 +115,17 @@ pub struct Agent {
     /// 何时选用（可选，清单中辅助模型选型）
     #[serde(skip_serializing_if = "String::is_empty")]
     pub when_to_use: String,
-    /// 可选工具白名单（缺省空 = 不限制）
+    /// 该类型允许使用的工具白名单；**空 = 不限制**。
+    ///
+    /// **这是真门禁，不是建议**（2026-10-09 起）：子代理的 `run_exec` 按它裁剪下发集合，
+    /// 执行期由同一个 `Pipeline::check` 再拒一次。在此之前它只被拼进指令正文当提示，
+    /// 于是「类型里写了只读工具」与「子代理实际能调什么」是两件事——用户按前者理解、
+    /// 按后者发生，而两者不一致时没有任何报错。
+    ///
+    /// 与模式的 `tools` 同一条判据（`ToolRestriction`），因此语法也相同：
+    /// 精确名 + `mcp__<server>__*` 这类外部来源前缀通配。
+    /// **没有 `[]` = 全拒这一档**（与模式的三态不同）：空数组与不写等价，都是「不限制」。
+    /// 真要不给任何工具，做法是不给它派任务——一个「什么都不许做」的子代理类型没有意义。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
     /// 子代理系统指令正文（内置为内建文案；自定义为文件正文）
@@ -123,8 +138,27 @@ pub struct Agent {
     pub origin: AgentOrigin,
 }
 
+impl Agent {
+    /// 本类型对应的工具限制（**真门禁**：子代理的 `run_exec` 按它裁剪）。
+    ///
+    /// `tools` 为空 = 不限制（`ToolRestriction::open()`），非空 = 白名单。
+    /// 与 [`crate::modes::Mode::restriction`] 的差别只有一处：这里**不叠加 `read_only` 的 deny**
+    /// ——子代理类型没有「只读」这个字段，它的能力边界**完全**由 `tools` 表达
+    /// （要只读就在白名单里只列读类工具，三个内置只读类型正是这么声明的）。
+    ///
+    /// 为什么不像模式那样再给一个 `read_only` 开关：两个都能表达「只读」的字段必然分叉
+    /// （改了一个忘了另一个），而子代理的语义比模式窄得多——它不需要「在 roster 内再抽掉写类」
+    /// 这层间接性，因为它的 roster 本来就是直接列的。
+    pub fn restriction(&self) -> crate::tools::restriction::ToolRestriction {
+        if self.tools.is_empty() {
+            crate::tools::restriction::ToolRestriction::open()
+        } else {
+            crate::tools::restriction::ToolRestriction::allow_only(self.tools.iter().cloned())
+        }
+    }
+}
+
 /// 内置「通用子代理」：通用执行者，能读能写能跑命令。
-///
 /// 与其余三个内置类型的分工：**只有它动手改东西**。探索/研究/计划三个只读类型干不了落地改动，
 /// 需要真改文件时要么选 general，要么由主 agent 自己改。
 const GENERAL_INSTRUCTIONS: &str = "\

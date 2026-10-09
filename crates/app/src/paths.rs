@@ -10,6 +10,7 @@
 //! <数据目录>/mcp.json     MCP server 全局配置
 //! <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
 //! <数据目录>/agents/      子代理类型目录（每个类型一个 .md）
+//! <数据目录>/modes/       运行模式定义目录（每个模式一个 .md；项目级 .coder/modes/ 覆盖同名）
 //! <数据目录>/system.md        全局默认身份文件
 //! <数据目录>/system_append.md 全局追加指令文件
 //! <数据目录>/autopilot/   无人值守产物
@@ -157,6 +158,14 @@ pub fn agents_dir() -> PathBuf {
     data_dir().join("agents")
 }
 
+/// 全局模式定义目录（`<数据目录>/modes`）。
+///
+/// 与 [`agents_dir`] 同构：数据目录下的独立子目录，使「这台机器上所有工作区共用」的
+/// 运行模式有一处固定落点。项目级 `<工作区>/.coder/modes/` 优先级更高（覆盖同名全局模式）。
+pub fn modes_dir() -> PathBuf {
+    data_dir().join("modes")
+}
+
 /// 工作区路径归一：统一分隔符、去掉尾部斜杠、统一小写。
 ///
 /// Windows 下 `D:\a` 与 `d:\a/` 必须视为同一处。置顶（[`crate::pins`]）与
@@ -176,6 +185,53 @@ pub fn normalize_workspace_path(p: &str) -> String {
 /// 跨模块共享的测试夹具：非测试构建下无引用，故显式允许 dead_code。
 #[allow(dead_code)]
 pub(crate) static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII 环境变量守卫：持有 [`ENV_LOCK`] 并记录旧值，Drop 时还原。
+///
+/// 为什么需要它（而不是各用例手写 set/remove）：`CODER_DATA_DIR` 是进程级共享状态，
+/// 用例中途 panic 会让手写的 `remove_var` **不执行**，残留值污染后续所有用例
+/// （症状是「单独跑绿、全量跑红」这类最难查的失败）。Drop 在 panic 展开时仍会运行。
+///
+/// **取锁必须在 set_var 之前**：另一个用例若在「本用例 set_var」与「本用例取锁」之间也 set_var，
+/// 本用例随后读到的就是别人的值。因此用法是两步——先 [`EnvGuard::lock_now`] 拿锁，
+/// 再 set_var，最后 [`EnvGuardState::with_prev`] 记下旧值。
+#[allow(dead_code)]
+pub(crate) struct EnvGuard {
+    prev: Option<String>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+/// 已持锁、尚未记录旧值的中间态（见 [`EnvGuard`] 文档的取锁顺序）。
+#[allow(dead_code)]
+pub(crate) struct EnvGuardState(std::sync::MutexGuard<'static, ()>);
+
+#[allow(dead_code)]
+impl EnvGuard {
+    /// 第一步：抢到 `ENV_LOCK`（**必须在任何 set_var 之前调用**）。
+    pub(crate) fn lock_now() -> EnvGuardState {
+        EnvGuardState(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[allow(dead_code)]
+impl EnvGuardState {
+    /// 第二步：set_var 已完成，记下旧值以便 Drop 还原。
+    pub(crate) fn with_prev(self, prev: Option<String>) -> EnvGuard {
+        EnvGuard {
+            prev,
+            _lock: self.0,
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var("CODER_DATA_DIR", v),
+            None => std::env::remove_var("CODER_DATA_DIR"),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

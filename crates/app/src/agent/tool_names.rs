@@ -67,6 +67,7 @@ pub(super) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "mcp_reconnect" => Some("mcp_reconnect"),
         "update_plan" => Some(crate::plan::TOOL_NAME),
         "finish_task" => Some(crate::finish::TOOL_NAME),
+        "finish_goal" => Some(crate::goal::TOOL_NAME),
         _ => None,
     }
 }

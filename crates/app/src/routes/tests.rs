@@ -1904,6 +1904,9 @@ async fn 设置写入支持子代理模型且省略即不动() {
                 types: Default::default(),
             }),
             lan_enabled: None,
+            ask_timeout_secs: None,
+            goal_max_turns: None,
+            goal_ask_timeout_secs: None,
         }),
     )
     .await;
@@ -1919,6 +1922,9 @@ async fn 设置写入支持子代理模型且省略即不动() {
             llm_active: Some("A".into()),
             subagent_models: None,
             lan_enabled: None,
+            ask_timeout_secs: None,
+            goal_max_turns: None,
+            goal_ask_timeout_secs: None,
         }),
     )
     .await;
@@ -1938,6 +1944,9 @@ async fn 设置写入支持子代理模型且省略即不动() {
             llm_active: None,
             subagent_models: Some(crate::subagent_models::SubagentModels::default()),
             lan_enabled: None,
+            ask_timeout_secs: None,
+            goal_max_turns: None,
+            goal_ask_timeout_secs: None,
         }),
     )
     .await;

@@ -2253,7 +2253,7 @@ async fn 思考等级真的进了请求体且不发预算() {
 /// 生产路径上这份覆盖由 `subagent::run_single` 算出后经 `SubagentRunner` 传入，
 /// 测试里直接构造以免连带拉起整个子代理批次（那需要先注册 runner，与用例目标无关）。
 async fn spawn_run_with_override(state: SharedState, run_id: String, model: Option<String>) {
-    let _ = crate::agent::run_subagent(state, run_id, model).await;
+    let _ = crate::agent::run_subagent(state, run_id, None, model).await;
 }
 
 /// `enable_all_tools`：给会话工作区写一份「全部内置工具都启用」的**默认模式定义**。
@@ -3501,8 +3501,9 @@ fn 子代理协作段不越过has_runner判据() {
             &[],
             true,
             crate::subagent::has_runner(),
+            false,
         );
-        crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode);
+        crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, None);
         let has_tool = defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME);
         assert_eq!(
             has_tool,

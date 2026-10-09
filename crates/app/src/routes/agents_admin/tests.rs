@@ -238,6 +238,105 @@ async fn 层级冲突也报告且原因可执行() {
     let _ = std::fs::remove_dir_all(&g);
 }
 
+/// **子代理类型的白名单是真门禁**：名单外的工具既不下发也不可执行。
+///
+/// 这是本特性的核心断言。它跨了整条链路：
+/// `agents::Agent::restriction` → `subagent::child_tools` → runner 第 4 参 →
+/// `run_exec` 的 `tool_limit` → `apply_pipeline`（下发）/ `Pipeline::check`（执行）。
+/// 任何一环断了都表现为「类型里写了白名单，子代理照样能调」——**不报错的失败**。
+///
+/// 用合成 defs 走 `apply_pipeline` 而不是跑真实 agent 循环：这里要证明的是**判据链本身**
+/// （下发与执行共用同一个 `Pipeline`），真实派发的链路已由
+/// `subagent::tests::子代理按自己的类型拿工具白名单而非父模式` 钉住。
+///
+/// 反向对照：把 `tool_catalog::apply_pipeline` 里的 `tool_limit` 参数忽略（传 `None`），
+/// 本用例的「名单外必须被剔除」即红。
+#[tokio::test]
+async fn 子代理白名单在下发与执行两侧都生效() {
+    use crate::tool_catalog::apply_pipeline;
+    let dir = tmp_ws("agent-tools-gate");
+    let cwd = dir.to_str().unwrap().to_string();
+    std::fs::create_dir_all(Path::new(&cwd).join(AGENTS_DIR)).unwrap();
+    // 一个只许读的类型
+    let res = put_agent(
+        AxumPath("reader".to_string()),
+        Json(AgentPut {
+            description: Some("只读".into()),
+            instructions: Some("你只读。".into()),
+            tools: Some(vec!["read_file".into(), "list_dir".into()]),
+            ..put_of(&cwd)
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let limit =
+        crate::subagent::child_tools_for_test(&cwd, "reader").expect("reader 类型应解析出白名单");
+
+    // ① 下发侧：名单外的写类工具必须被剔除
+    let mut defs: Vec<common::ToolDef> = [
+        "read_file",
+        "list_dir",
+        "write_file",
+        "edit_file",
+        "run_command",
+        "search_code",
+        "finish_task",
+    ]
+    .iter()
+    .map(|n| common::ToolDef {
+        name: (*n).to_string(),
+        description: "d".into(),
+        parameters: serde_json::json!({"type": "object"}),
+    })
+    .collect();
+    apply_pipeline(
+        &mut defs,
+        &cwd,
+        &crate::run_mode::RunMode::Default,
+        Some(&limit),
+    );
+    let kept: Vec<String> = defs.into_iter().map(|d| d.name).collect();
+    assert!(kept.contains(&"read_file".to_string()), "{kept:?}");
+    assert!(kept.contains(&"list_dir".to_string()), "{kept:?}");
+    for banned in [
+        "write_file",
+        "edit_file",
+        "run_command",
+        "search_code",
+        "finish_task",
+    ] {
+        assert!(
+            !kept.contains(&banned.to_string()),
+            "白名单外的 {banned} 必须不下发: {kept:?}"
+        );
+    }
+
+    // ② 执行侧：同一个判据必须拒绝名单外的调用，且**说清是哪一层拦的**
+    //    （「模式不让用」与「你这种子代理类型不让用」的下一步动作完全不同）
+    let p = crate::tools::pipeline::Pipeline::new(
+        &cwd,
+        &crate::run_mode::RunMode::Default,
+        Some(&limit),
+    );
+    let denied = p.check("write_file", "write_file");
+    assert!(!denied.allowed(), "执行期必须拦住名单外的工具");
+    let reason = denied.reason.unwrap();
+    assert!(
+        reason.contains("子代理类型") && reason.contains("write_file"),
+        "拒绝文案必须点明是「类型的白名单」拦的、并含工具名: {reason}"
+    );
+    // 名单内的照常放行
+    assert!(p.check("read_file", "read_file").allowed());
+
+    // ③ 与模式层求交：模式也拦时，两层各自都能拒（谁先拒不影响结论）
+    let plan =
+        crate::tools::pipeline::Pipeline::new(&cwd, &crate::run_mode::RunMode::Plan, Some(&limit));
+    assert!(!plan.check("write_file", "write_file").allowed());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `tools` 只有两态：不写（不限制）与写数组。**空数组与不写等价**（都是「不限制」），
 /// 与模式的 `[]`=全拒**语义不同**——写端点必须让「一条都不勾」= 不限制，
 /// 而不是悄悄变成「这个类型的建议是一个都没有」。

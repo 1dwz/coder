@@ -12,7 +12,8 @@ use crate::state::SharedState;
 
 use super::RulesQuery;
 /// 带 JSON 错误体的响应（统一构造入口）。
-pub(super) fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+/// `pub(crate)`：goal 等独立路由模块（merge 进主路由）也用同一出口，保持状态码口径唯一。
+pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(serde_json::json!({ "error": message.into() }))).into_response()
 }
 
@@ -22,8 +23,8 @@ pub(super) fn session_not_found() -> Response {
 }
 
 /// 400 + 自定义文案。
-pub(super) fn bad_request(message: impl Into<String>) -> Response {
-    error_response(StatusCode::BAD_REQUEST, message)
+pub(crate) fn bad_request(message: impl Into<String>) -> Response {
+    error_response(StatusCode::BAD_REQUEST, message.into())
 }
 
 /// 解析 `cwd`/`session_id` 双源查询参数（`RulesQuery`）为工作目录。

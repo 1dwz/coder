@@ -74,9 +74,17 @@ use crate::state::SharedState;
 // Agent runner 解耦
 // ---------------------------------------------------------------------------
 
-/// 子代理执行器签名：入参 (state, 子会话id, task 任务全文, 运行模式, 模型覆盖)，
+/// 子代理执行器签名：入参 (state, 子会话id, task 任务全文, 工具白名单, 模型覆盖)，
 /// 返回最终文本（None 视为失败）。
 /// 由集成者包装 agent 循环（如 `agent::run_chat` + 丢弃型 SSE 通道）后注册。
+///
+/// `tools` 是**该子代理类型自己的工具白名单**（`None` = 不限制）——它现在是**真门禁**，
+/// 由子代理的 `run_exec` 按它裁剪下发集合与执行期判定。
+///
+/// 历史（2026-10-09 前）：这个位置传的是「子代理该用哪个**运行模式**」，默认继承父任务模式，
+/// 由父模式的 `subagent_mode` 声明改派。那条链路导致同一个效果有两个来源（父模式的 roster
+/// 与类型自己的 tools），而**只有其中一个真的生效**。现在收敛为一条：**子代理的能力边界
+/// 完全由它的类型决定**，模式只约束主任务。
 ///
 /// `model_override` 是子代理的**模型覆盖**（类型专属 / 子代理默认 / 父会话级指定三层之一，
 /// 见 `settings::subagent_model_override`）；`None` = 用默认链条。
@@ -87,7 +95,7 @@ pub type SubagentRunner = Arc<
             SharedState,
             String,
             String,
-            Option<String>,
+            Option<Vec<String>>,
             Option<String>,
         ) -> BoxFuture<'static, Option<String>>
         + Send
@@ -267,6 +275,11 @@ pub enum SubagentEvent {
     /// 子代理开始执行（session_id 为该子代理的子会话，前端据此订阅其工具调用事件流）
     Start {
         run_id: String,
+        /// 该子任务在 `tasks[]` 入参里的稳定下标。
+        ///
+        /// 前端据此把进度块与入参/结果**按下标**配对，而不是按 `name` 猜——`name`
+        /// 可能重复（模型常给两个子任务起同名），按名字配对会把两张卡串成一张。
+        task_index: usize,
         name: String,
         /// 一句话职责（`tasks[].description`）。前端卡片据此展示「这个子任务要做什么」，
         /// 而不是只显示英文 slug 形式的 `name`。
@@ -284,9 +297,14 @@ pub enum SubagentEvent {
     /// 子代理到达终态（done / failed）
     Done {
         run_id: String,
+        /// 该子任务在 `tasks[]` 入参里的稳定下标（与 Start 同一取值）。
+        task_index: usize,
         name: String,
         status: String,
         summary: String,
+        /// 从 Start 到本终态的墙钟耗时（毫秒）。前端卡片据此展示「这个子任务跑了多久」——
+        /// 只靠整批返回时算时间差会把「先完成的短任务」记成最久的那个。
+        elapsed_ms: u64,
     },
 }
 
@@ -739,49 +757,61 @@ fn agent_instruction_prefix(cwd: &str, sub: &SubTask) -> String {
         .unwrap_or_default()
 }
 
-/// 子代理模式的解析结果（供日志如实区分「继承」与「父模式改派」）。
-struct ChildMode {
-    /// 子代理该用的模式字面值（`None` = 默认全能力）。
-    mode: Option<String>,
-    /// `true` = 父模式用 `subagent_mode` 声明了子代理该跑哪个模式（不是继承）。
-    delegated: bool,
+/// 子代理的工具白名单解析结果（供日志如实区分「类型声明了白名单」与「不限制」）。
+struct ChildTools {
+    /// 该类型允许的工具（`None` = 不限制）。
+    tools: Option<Vec<String>>,
+    /// 生效的子代理类型名（供日志；类型不存在时回落内置 general）。
+    agent_type: String,
 }
 
-/// 纯函数：由父任务的模式字面值算出子代理该用的模式。
+/// 纯函数：由**子代理类型名**算出它该用哪些工具。
 ///
-/// 默认**继承父任务的运行模式**（只读模式不得经一次派发绕过：父任务不能写文件，
-/// 却能让子任务替它写）；父模式显式声明了 `subagent_mode` 时改用那个模式
-/// （见 [`crate::modes::Mode::subagent_mode`] 与 [`crate::run_mode::RunMode::delegation_at`]）。
-/// 必须用 `parse_stored(cwd, ..)` 而非 `parse`：后者只看内置模式，会把父任务的
-/// **工作区自定义模式**（`.coder/modes/*.md`）静默降级成默认——一次派发即绕过了该模式的
-/// 工具 roster（与「只读不得经派发绕过」是同一类漏洞）。
-fn child_mode_literal(cwd: &str, parent_mode: Option<&str>) -> ChildMode {
-    let parent = crate::run_mode::RunMode::parse_stored(cwd, parent_mode);
-    match parent.delegation_at(cwd) {
-        crate::run_mode::Delegation::Use(target) => ChildMode {
-            mode: target,
-            delegated: true,
-        },
-        // 继承：把父模式归一成落库字面值（未知值 ⇒ 默认 ⇒ `None`）。
-        crate::run_mode::Delegation::Inherit => ChildMode {
-            mode: parent.as_db().map(str::to_string),
-            delegated: false,
-        },
+/// 这是「子代理定制工具权限」的唯一判据入口：能力边界来自**类型自己**，
+/// 与父任务的运行模式无关（父模式只约束主任务）。
+///
+/// 判定本身走 [`crate::agents::Agent::restriction`]（与执行期 `Pipeline` 消费的是同一个
+/// `ToolRestriction`），这里只把它**展开成 runner 要的那份名单**——两处各写一份
+/// 「空 tools 是什么意思」必然分叉，而分叉的症状是「界面上写着不限制、子代理却一个工具都没有」。
+///
+/// 类型名解析不到时回落内置 `general`（**不限制**）：与 `agent_instruction_prefix` 同一收敛方向
+/// ——派发时类型写错名字，按现状是跑通用子代理并记 warn，不该顺带把它变成「一个工具都不给」。
+/// 注意这不构成提权：父任务的能力上限由父模式约束，而**子代理从设计上就不受父模式约束**
+/// （用户明确要求「父只读、子代理由类型决定」）。父任务想让子代理别动手，正确做法是
+/// 挑一个白名单里没有写类工具的类型（或用内置的 explore/research/plan）。
+fn child_tools(cwd: &str, agent_type: &str) -> ChildTools {
+    let want = agent_type.trim();
+    let found = crate::agents::find(cwd, want).or_else(|| {
+        tracing::warn!("子代理类型不存在: {want}（回落内置 general），按「不限制工具」处理");
+        crate::agents::find(cwd, crate::agents::BUILTIN_GENERAL)
+    });
+    let Some(agent) = found else {
+        // 内置表恒存在，这里只在「连内置都读不到」的极端情况下命中。
+        return ChildTools {
+            tools: None,
+            agent_type: crate::agents::BUILTIN_GENERAL.to_string(),
+        };
+    };
+    // `allow == None` = 不限制；`Some(集)` = 白名单（`Agent::restriction` 只在 `tools`
+    // 非空时才给 `Some`，因此这里不会产生「空集 = 全拒」那一档）。
+    let tools = agent
+        .restriction()
+        .allow
+        .as_ref()
+        .map(|set| set.iter().cloned().collect::<Vec<String>>());
+    ChildTools {
+        tools,
+        agent_type: agent.name,
     }
 }
 
-/// 取父任务的模式（读库）。父 run 读不到（并发删除等）时返回 `None`，
-/// 调用方按默认模式处理——与 [`crate::run_mode::RunMode::parse_stored`] 对未知取值的
-/// 宽松口径一致。
-fn inherited_mode(db: &crate::db::Db, parent_run_id: Option<&str>) -> Option<ChildMode> {
-    let parent = parent_run_id.and_then(|pid| db.get_run(pid).ok().flatten())?;
-    let cwd = db
-        .get_session(&parent.session_id)
-        .ok()
-        .flatten()
-        .map(|s| s.cwd)
-        .unwrap_or_default();
-    Some(child_mode_literal(&cwd, parent.mode.as_deref()))
+/// **测试可见入口**：让测试断言「子代理的工具白名单只由类型决定」。
+///
+/// 存在理由：`child_tools` 是私有函数，而它承载的正是本特性最核心的不变量
+/// （能力边界来自类型，不来自父模式）。测试绕不过它就不能钉住这条。
+#[cfg(test)]
+pub(crate) fn child_tools_for_test(cwd: &str, agent_type: &str) -> Option<Vec<String>> {
+    child_tools(cwd, agent_type).tools
 }
 
 /// 单个子任务的执行闭环：建子会话 → 调 runner → 成功 done / 失败重试（退避 3s/9s）→ 终态落库。
@@ -805,6 +835,10 @@ async fn run_single(
     task_index: usize,
 ) -> SubagentRun {
     let ts = now();
+    // 事件耗时基准：Start 事件发出的时刻。Done 事件带的 `elapsed_ms` 就是从它算起的
+    // 墙钟时间。放在最外层（不是每次 attempt 内）：「这个子任务跑了多久」问的是整段
+    // 生命周期（含重试退避），而不是最后一次尝试的那几秒。
+    let started = std::time::Instant::now();
     let mut run = SubagentRun {
         id: new_run_id(),
         parent_session_id: parent_session_id.to_string(),
@@ -831,9 +865,11 @@ async fn run_single(
             &on_event,
             SubagentEvent::Done {
                 run_id: run.id.clone(),
+                task_index,
                 name: run.name.clone(),
                 status: run.status.as_str().into(),
                 summary: run.error.clone().unwrap_or_default(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
             },
         )
         .await;
@@ -857,7 +893,15 @@ async fn run_single(
         Some(r) => r,
         None => {
             let msg = "subagent runner 未注册：请由集成者在启动时调用 subagent::set_runner(...) 注册子代理执行器";
-            return finish_failed(&state, &mut run, msg, &on_event).await;
+            return finish_failed(
+                &state,
+                &mut run,
+                msg,
+                task_index,
+                started.elapsed().as_millis() as u64,
+                &on_event,
+            )
+            .await;
         }
     };
 
@@ -874,12 +918,27 @@ async fn run_single(
         }
         Err(e) => {
             let msg = format!("创建子会话失败: {e}");
-            return finish_failed(&state, &mut run, &msg, &on_event).await;
+            return finish_failed(
+                &state,
+                &mut run,
+                &msg,
+                task_index,
+                started.elapsed().as_millis() as u64,
+                &on_event,
+            )
+            .await;
         }
     }
     let session_id = run.session_id.clone().unwrap_or_default();
     if parent_sink.as_ref().is_some_and(|sink| sink.cancelled()) {
-        return finish_cancelled(&state, &mut run, &on_event).await;
+        return finish_cancelled(
+            &state,
+            &mut run,
+            task_index,
+            started.elapsed().as_millis() as u64,
+            &on_event,
+        )
+        .await;
     }
     // 子会话就绪后才广播 Start（带 session_id，前端据此订阅其工具调用事件流）。
     // 同时带上 description / 生效类型 / 是否显式指定 / 参数问题：前端卡片据此如实展示
@@ -889,6 +948,7 @@ async fn run_single(
         &on_event,
         SubagentEvent::Start {
             run_id: run.id.clone(),
+            task_index,
             name: run.name.clone(),
             description: sub.description.clone(),
             agent: sub.effective_agent().to_string(),
@@ -900,24 +960,24 @@ async fn run_single(
     )
     .await;
 
-    // 子代理的模式：默认**继承父任务**（只读模式不得经派发绕过）；父模式用 `subagent_mode`
-    // 声明了子代理该跑哪个模式时改用那个模式（父模式的 roster 里可能没有写类/执行类工具，
-    // 子代理若也继承它，「派发」这条路径同样只能读 —— 什么也落地不了）。
-    // 读不到父 run（并发删除等）按默认模式 —— 与 `RunMode::parse_stored` 的宽松口径一致。
-    let child_mode = inherited_mode(&state.db, run.parent_run_id.as_deref());
-    let sub_mode: Option<String> = child_mode.as_ref().and_then(|c| c.mode.clone());
-    match &child_mode {
-        Some(c) if c.delegated => tracing::info!(
-            "子代理任务 {} 改用父模式声明的 subagent_mode {:?}（父模式把能力交给子代理）",
+    // 子代理的能力边界：**由它自己的类型决定**（类型 `tools` = 真门禁），
+    // 与父任务的运行模式无关。父模式只约束主任务本身。
+    // 类型解析不到时回落内置 general（不限制）并记 warn —— 与「指令前缀回落」同一收敛方向，
+    // 不把「名字写错」顺带变成「一个工具都不给」。
+    let child_caps = child_tools(cwd, sub.effective_agent());
+    let sub_tools = child_caps.tools.clone();
+    match &sub_tools {
+        Some(t) => tracing::info!(
+            "子代理任务 {} 按类型 {} 的工具白名单裁剪（{} 项）",
             run.id,
-            c.mode
+            child_caps.agent_type,
+            t.len()
         ),
-        Some(c) if c.mode.is_some() => tracing::info!(
-            "子代理任务 {} 继承父任务运行模式 {:?}（只读模式不得经派发绕过）",
+        None => tracing::debug!(
+            "子代理任务 {} 的类型 {} 未声明工具白名单 → 不限制",
             run.id,
-            c.mode
+            child_caps.agent_type
         ),
-        _ => {}
     }
     let agent_prefix = agent_instruction_prefix(cwd, &sub);
     // 子代理的模型覆盖：类型专属 → 子代理默认 → 父会话级指定（均未配置时为 None，
@@ -969,7 +1029,7 @@ async fn run_single(
                 state.clone(),
                 session_id.clone(),
                 task_text,
-                sub_mode.clone(),
+                sub_tools.clone(),
                 sub_model.clone(),
             );
             if let Some(parent_sink) = &parent_sink {
@@ -979,7 +1039,7 @@ async fn run_single(
                         // 先唤醒子 agent 的取消协作点，再立即收拢其活跃 run；
                         // 当前 future 随后会被丢弃，因此不能依赖子 agent 自己执行 finalize。
                         state.runs.cancel_and_finish_session_runs(&session_id);
-                        return finish_cancelled(&state, &mut run, &on_event).await;
+                        return finish_cancelled(&state, &mut run, task_index, started.elapsed().as_millis() as u64, &on_event).await;
                     }
                 }
             } else {
@@ -1014,9 +1074,11 @@ async fn run_single(
                     &on_event,
                     SubagentEvent::Done {
                         run_id: run.id.clone(),
+                        task_index,
                         name: run.name.clone(),
                         status: run.status.as_str().into(),
                         summary: run.result.clone().unwrap_or_default(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
                     },
                 )
                 .await;
@@ -1051,7 +1113,15 @@ async fn run_single(
     }
 
     let msg = format!("全部 {MAX_ATTEMPTS} 次尝试均失败，最后错误: {last_err}");
-    finish_failed(&state, &mut run, &msg, &on_event).await
+    finish_failed(
+        &state,
+        &mut run,
+        &msg,
+        task_index,
+        started.elapsed().as_millis() as u64,
+        &on_event,
+    )
+    .await
 }
 
 /// 终态收尾的**统一实现**：写状态/错误 → 落库 → 日志 → 发 Done 事件。
@@ -1064,6 +1134,8 @@ async fn finish_terminal(
     run: &mut SubagentRun,
     status: RunStatus,
     error: &str,
+    task_index: usize,
+    elapsed_ms: u64,
     on_event: &Option<SubagentEventTx>,
 ) -> SubagentRun {
     run.status = status;
@@ -1085,9 +1157,11 @@ async fn finish_terminal(
         on_event,
         SubagentEvent::Done {
             run_id: run.id.clone(),
+            task_index,
             name: run.name.clone(),
             status: run.status.as_str().into(),
             summary: error.to_string(),
+            elapsed_ms,
         },
     )
     .await;
@@ -1098,9 +1172,20 @@ async fn finish_terminal(
 async fn finish_cancelled(
     state: &SharedState,
     run: &mut SubagentRun,
+    task_index: usize,
+    elapsed_ms: u64,
     on_event: &Option<SubagentEventTx>,
 ) -> SubagentRun {
-    finish_terminal(state, run, RunStatus::Cancelled, "主任务已取消", on_event).await
+    finish_terminal(
+        state,
+        run,
+        RunStatus::Cancelled,
+        "主任务已取消",
+        task_index,
+        elapsed_ms,
+        on_event,
+    )
+    .await
 }
 
 /// 终态失败：落库 + 事件 + 日志，返回最终记录。
@@ -1108,9 +1193,20 @@ async fn finish_failed(
     state: &SharedState,
     run: &mut SubagentRun,
     msg: &str,
+    task_index: usize,
+    elapsed_ms: u64,
     on_event: &Option<SubagentEventTx>,
 ) -> SubagentRun {
-    finish_terminal(state, run, RunStatus::Failed, msg, on_event).await
+    finish_terminal(
+        state,
+        run,
+        RunStatus::Failed,
+        msg,
+        task_index,
+        elapsed_ms,
+        on_event,
+    )
+    .await
 }
 
 /// 非阻塞发送事件：通道满/关闭则忽略（进度事件是尽力而为，不阻塞主流程）。

@@ -124,13 +124,16 @@ impl ToolSchemaCache {
     }
 }
 
-/// 统一下发侧闸门：按**任务的运行模式**（[`crate::run_mode::RunMode`]）裁剪 `defs`。
+/// 统一下发侧闸门：按**任务的运行模式**（[`crate::run_mode::RunMode`]）与**额外的工具白名单**
+/// 裁剪 `defs`。
 ///
 /// 判据与执行期 [`crate::tools::pipeline::Pipeline`] 是**同一实现**：这里不再各写一份
 /// mode 判定（旧版是 `apply_run_mode` + `apply_tool_policy` 两个函数，执行期再写第三份）。
 ///
-/// 项目级工具开关（`.coder/tools.json`）已于 2026-10-08 整份删除，因此本函数**只剩一条轴**：
-/// 模式的 roster 与只读性。工具限制的唯一来源就是运行模式（见 `GET /api/modes`）。
+/// 项目级工具开关（`.coder/tools.json`）已于 2026-10-08 整份删除，因此本函数**只剩两条轴**：
+/// ① 模式的 roster 与只读性；② `tool_limit`（可选，**子代理类型自己的 `tools`**）。
+/// 两条轴都是**白名单求交**语义，且共用 `Pipeline::check`，所以不会出现「一层放行、一层拦住」
+/// 的分裂判据。
 ///
 /// 必须在**追加条件项之后、进缓存之前**调用：此时 `defs` 才是完整集合（内置 + MCP +
 /// 插件 + 条件性内置），一处过滤就覆盖全部来源；放进 `get_or_build` 内部会让缓存键
@@ -138,14 +141,20 @@ impl ToolSchemaCache {
 ///
 /// 对模型而言被剔除的工具**完全不可见**：下发一个只会报错的工具，等于诱使模型反复试错、
 /// 白烧轮次与上下文。执行期由同一个 `Pipeline` 再拒一次，兜住模型幻觉出的同名调用。
-pub fn apply_pipeline(defs: &mut Vec<common::ToolDef>, cwd: &str, mode: &crate::run_mode::RunMode) {
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode);
+pub fn apply_pipeline(
+    defs: &mut Vec<common::ToolDef>,
+    cwd: &str,
+    mode: &crate::run_mode::RunMode,
+    tool_limit: Option<&[String]>,
+) {
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit);
     let before = defs.len();
     defs.retain(|d| pipeline.check(&d.name, &d.name).allowed());
     if defs.len() != before {
         tracing::debug!(
             removed = before - defs.len(),
             restrictive = mode.readonly_at(cwd),
+            limited = tool_limit.is_some(),
             "下发闸门：已从下发集合中剔除不允许的工具"
         );
     }
@@ -356,11 +365,11 @@ mod tests {
         // 默认模式：集合必须逐字不变（不得因为新增门禁而少发任何一个工具）
         let mut base = defs();
         let expect = names(&base);
-        apply_pipeline(&mut base, "", &RunMode::Default);
+        apply_pipeline(&mut base, "", &RunMode::Default, None);
         assert_eq!(names(&base), expect, "默认模式不得改动工具集合");
 
         let mut d = defs();
-        apply_pipeline(&mut d, "", &RunMode::Plan);
+        apply_pipeline(&mut d, "", &RunMode::Plan, None);
         let kept = names(&d);
         for banned in [
             "write_file",
@@ -423,7 +432,7 @@ mod tests {
             def("mcp__github__search_code"),
             def("ex__plugin__do_it"),
         ];
-        apply_pipeline(&mut d, cwd, &mode);
+        apply_pipeline(&mut d, cwd, &mode, None);
         let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         let has = |n: &str| kept.iter().any(|x| x == n);
         // roster 是**绝对白名单**：名单内保留，其余（含协议工具与外部工具）全剔
@@ -485,7 +494,7 @@ mod tests {
             def("ex__demo__echo"),
             def("finish_task"),
         ];
-        apply_pipeline(&mut d, cwd, &mode);
+        apply_pipeline(&mut d, cwd, &mode, None);
         let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         let has = |n: &str| kept.iter().any(|x| x == n);
 
@@ -521,7 +530,7 @@ mod tests {
             def("mcp__github__search_code"),
         ];
         let expect: Vec<String> = d.iter().map(|x| x.name.clone()).collect();
-        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default);
+        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, None);
         assert_eq!(d.into_iter().map(|x| x.name).collect::<Vec<_>>(), expect);
     }
 
@@ -541,7 +550,7 @@ mod tests {
             .into_iter()
             .map(|name| def(&name))
             .collect();
-        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default);
+        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, None);
         let mut kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         kept.sort();
         let mut want = crate::tools::BuiltinTools::builtin_tool_names();

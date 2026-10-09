@@ -22,6 +22,7 @@ mod db;
 mod finish;
 mod folders;
 mod frontmatter;
+mod goal;
 mod hard_facts;
 mod health;
 mod hot_reload;
@@ -155,6 +156,7 @@ fn http_app(state: SharedState) -> axum::Router {
     routes::router()
         .merge(autopilot::router())
         .merge(subagent::router())
+        .merge(goal::router())
         // gate 必须是**最后一道**（挂到合并后的整体上，且在 with_state 之前）：
         // 挂在单个子路由上会留下「另一个子路由忘了挂」的缺口。
         .layer(axum::middleware::from_fn_with_state(
@@ -367,6 +369,11 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     subagent::set_runner(make_subagent_runner());
     subagent::ensure_schema(&state.db)?;
     subagent::recover_stale(state.clone()).await;
+
+    // 长期目标：建表 + 恢复（活跃目标的当前轮若已终态，就地推进；仍挂起的轮由
+    // recover_runs 重新调度，其 finalize 会正常触发 goal::supervise）。
+    goal::ensure_schema(&state.db)?;
+    goal::recover_stale(state.clone()).await;
 
     // 周期性维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
     // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
@@ -761,14 +768,13 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
 /// `idx_runs_one_active` 锁死该子会话（子会话是真实会话，用户可打开并要求重跑）。
 /// 这里捕获 panic 后补一次终态收尾（error + 释放活跃 entry），让子会话可再次使用。
 fn make_subagent_runner() -> subagent::SubagentRunner {
-    Arc::new(|state, session_id, task, mode, model_override| {
+    Arc::new(|state, session_id, task, tools, model_override| {
         Box::pin(async move {
-            // mode 由 `subagent::run_single` 从**父任务**继承而来（只读模式不得经派发绕过）。
-            // 落进子 run 行后，子代理自己的 `run_exec` 会按它裁剪工具集合。
-            let run = match state
-                .runs
-                .create_with_mode(&session_id, &task, mode.as_deref(), None)
-            {
+            // 子代理的能力边界由**它自己的类型**决定（`subagent::child_tools` 解析）。
+            // 这里不再传「继承父模式」：父模式只约束主任务，子代理按类型白名单裁剪。
+            // 子 run 落库时不写 mode（`None`）——那是「主任务运行模式」这一列，
+            // 子代理的工具限制不在它里面（见 `agent::run_subagent` 的 tools 参数）。
+            let run = match state.runs.create_with_mode(&session_id, &task, None, None) {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::warn!("子代理创建任务失败（同会话可能已有任务在运行）: {e:#}");
@@ -781,7 +787,7 @@ fn make_subagent_runner() -> subagent::SubagentRunner {
             use futures_util::FutureExt as _;
             // `model_override` 由 `subagent::run_single` 按「类型专属 / 子代理默认 / 父会话级指定」
             // 三层解析后传入，随 run 一起传给 `run_subagent`（执行期参数，不落库）。
-            match std::panic::AssertUnwindSafe(agent::run_subagent(st, rid, model_override))
+            match std::panic::AssertUnwindSafe(agent::run_subagent(st, rid, tools, model_override))
                 .catch_unwind()
                 .await
             {

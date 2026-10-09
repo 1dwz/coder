@@ -42,6 +42,9 @@ pub enum ChatEvent {
     /// 子代理开始执行（spawn_subagent 进度事件；session_id 供前端订阅子代理工具调用）
     SubagentStart {
         run_id: String,
+        /// `tasks[]` 里的稳定下标：前端按下标而非 `name` 配对进度与结果
+        /// （`name` 可能重复，按名字配对会把两张卡串成一张）。
+        task_index: usize,
         name: String,
         /// 一句话职责（`tasks[].description`）；前端卡片标题优先展示它
         description: String,
@@ -57,9 +60,13 @@ pub enum ChatEvent {
     /// 子代理到达终态 done/failed（spawn_subagent 进度事件）
     SubagentDone {
         run_id: String,
+        /// 与 `SubagentStart` 同一取值的 `tasks[]` 下标。
+        task_index: usize,
         name: String,
         status: String,
         summary: String,
+        /// 该子任务整段生命周期（含重试退避）的墙钟耗时（毫秒）。
+        elapsed_ms: u64,
     },
     /// 上下文压缩（自动 / 强制 / 降级硬裁剪）已落地：被压缩的历史行已在 DB 标记 superseded，
     /// 前端应重新拉取消息列表，否则界面仍显示已被替换掉的历史。

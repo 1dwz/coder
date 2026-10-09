@@ -234,8 +234,8 @@ fn check_name(name: &str) -> Result<(), String> {
 /// 与模式侧（`modes_admin::validate_tools`）**同口径**：内置名必须命中工具目录 ∪ 协议名，
 /// 外部工具放行 `mcp__` / `ex__` 前缀，并支持**外部来源前缀通配**（`mcp__github__*`）。
 ///
-/// 为什么这里也支持通配：子代理的 `tools` 是**给子代理看的建议**（真门禁在运行模式），
-/// 但它与模式白名单在界面上是同一个控件形态（同一份工具清单、同一组复选框）。
+/// 为什么这里也支持通配：子代理的 `tools` 是**真门禁**（子代理的 `run_exec` 按它裁剪），
+/// 而它与模式白名单在界面上是同一个控件形态（同一份工具清单、同一组复选框）。
 /// 两处语法不同会让用户写出「在模式里合法、在子代理里 400」的同一串字符。
 fn validate_tools(tools: &[String]) -> Result<(), String> {
     let mut known = crate::tool_catalog::catalog_names();

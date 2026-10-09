@@ -1,0 +1,854 @@
+//! 长期目标（Goal）：用户给一个目标，代理跨多轮自动持续推进直到完成并交付报告。
+//!
+//! 参考 pi-goal-list-loop-audit（GLLA）的 supervisor 概念，落在 coder 的任务模型上：
+//! **一个 goal 轮 = 一个普通 run**。run 结束时（`agent::finalize_run`）若该会话有活跃
+//! goal 且这个 run 是它的当前轮，就由 [`supervise`] 决定：完成归档、失败终止、
+//! 取消终止，或注入续跑提示创建下一轮 run。目标状态全程落库（`goals` 表），
+//! 进程重启后由 [`recover_stale`] + `recover_runs` 自然续上。
+//!
+//! # 生命周期
+//!
+//! ```text
+//! POST /api/sessions/:id/goal ──► active(turns=1, current_run_id=r1)
+//!      r1 done（未调 finish_goal）──► supervise ──► active(turns=2, r2) …
+//!      rN 内模型调用 finish_goal(report) ──► finish_claimed=1 ──► run done
+//!      ──► supervise ──► completed（report 即最终报告）
+//!      任一轮被取消 ──► supervise ──► cancelled
+//!      连续 error 超限 / 轮数超限 / 续跑创建失败 ──► failed
+//! ```
+//!
+//! # 与既有机制的关系
+//!
+//! - **finish_task vs finish_goal**：`finish_task` 结束的是「本轮 run」（goal 模式下等于
+//!   结束这一轮，supervisor 会开下一轮）；`finish_goal` 结束的是「整个目标」，report 是
+//!   目标的最终交付结论（HTML 结论卡，格式契约与 finish_task 的 summary 相同）。
+//!   两者同时存在于 goal 轮的工具集里，语义由描述讲清。
+//! - **队列**：finalize 里 supervise 先于 `promote_queued_run` 执行——goal 活跃期间它
+//!   拥有会话的活跃位（续跑 run 先建，队列自然让位）；goal 终态后队列照常推进。
+//! - **提问（ask_user_question）**：goal 轮是无人值守场景，续跑提示明确要求不要提问；
+//!   真问了也只用短超时（`goal_ask_timeout_secs`，默认 120s）——见 [`ask_timeout_secs`]。
+//! - **取消**：取消 goal 当前轮的 run（停止按钮）= 停止整个 goal（用户意图是停下来，
+//!   而不是「跳过这一轮」——goal 模式下单轮没有独立意义）。补指令走运行中插入输入
+//!   （`POST /api/runs/:id/input`），不必打断。
+//!
+//! # 状态口径
+//!
+//! `status`：`active`（推进中）/ `completed`（模型已交付报告）/ `failed`（连续失败、
+//! 超轮数上限或续跑创建失败）/ `cancelled`（用户停止）。终态均写 `finished_at` 与
+//! `stop_reason`（completed 除外——它的「原因」就是 report 本身）。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::Context;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+
+use crate::db::Db;
+use crate::state::SharedState;
+
+#[cfg(test)]
+mod tests;
+
+/// 内置工具名：模型用它提交目标的最终报告（仅 goal 轮的工具集里出现）。
+pub const TOOL_NAME: &str = "finish_goal";
+
+/// goal 轮默认的轮数上限。
+pub const DEFAULT_MAX_TURNS: u32 = 50;
+/// goal 轮数上限的设置键与取值范围。
+pub const SETTING_MAX_TURNS: &str = "goal_max_turns";
+pub const MAX_TURNS_LIMIT: u32 = 500;
+/// goal 轮内提问的默认超时（秒）。
+pub const DEFAULT_GOAL_ASK_TIMEOUT_SECS: u64 = 120;
+pub const SETTING_GOAL_ASK_TIMEOUT: &str = "goal_ask_timeout_secs";
+/// 普通对话提问的默认超时（秒），与 `ask::ANSWER_TIMEOUT_SECS` 同值。
+pub const SETTING_ASK_TIMEOUT: &str = "ask_timeout_secs";
+/// 提问超时的允许范围（秒）：下限避免「卡片刚出现就作废」，上限保证有界。
+pub const ASK_TIMEOUT_MIN_SECS: u64 = 10;
+pub const ASK_TIMEOUT_MAX_SECS: u64 = 24 * 3600;
+
+/// 连续失败容忍度：连续 N 轮 run 以 error 收尾即判 failed（首轮 error 会带着失败原因
+/// 续跑一次，让模型自己恢复——GLLA 的 bounded recovery 思路）。
+pub const MAX_CONSECUTIVE_ERRORS: u32 = 2;
+
+/// 续跑提示里「上一轮结果」的截断上限（字符）：上一轮的完整结论已在会话历史里，
+/// 提示只需要让模型接得上。
+const LAST_ROUND_EXCERPT_CHARS: usize = 2000;
+
+// ---------------------------------------------------------------------------
+// 数据模型与持久层（自建 goals 表）
+// ---------------------------------------------------------------------------
+
+/// 一条目标记录（goals 表一行）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Goal {
+    pub id: String,
+    pub session_id: String,
+    /// 用户给的目标描述。
+    pub objective: String,
+    /// 可选的「完成标准」（Done when）。为空时按目标语义自行判断。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_when: Option<String>,
+    /// active / completed / failed / cancelled。
+    pub status: String,
+    /// 已开始的轮数（首轮 = 1）。
+    pub turns: u32,
+    /// 轮数上限（开启时刻的设置快照，之后改设置不影响进行中的 goal）。
+    pub max_turns: u32,
+    /// 连续 error 轮计数（done 轮清零）。
+    pub consecutive_errors: u32,
+    /// 当前轮的 run id（终态后保留最后一轮的值）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_run_id: Option<String>,
+    /// 模型已调用 finish_goal（=1）：下一轮 run 收尾时归档为 completed。
+    pub finish_claimed: i64,
+    /// 最终报告（finish_goal 的 report，HTML 结论卡）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// 终态原因（completed 时为 None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+static GOAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn now() -> String {
+    crate::clock::now_rfc3339()
+}
+
+fn new_goal_id() -> String {
+    let seq = GOAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("goal-{}-{seq:04}", crate::clock::stamp_millis())
+}
+
+/// 建 goals 表（幂等）。部分唯一索引保证每会话至多一个活跃 goal——
+/// 与 runs 的 `idx_runs_one_active` 同一手法，把「单活跃」从约定升级为库级事实。
+pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
+    db.lock()?.execute_batch(
+        "CREATE TABLE IF NOT EXISTS goals(
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            objective TEXT NOT NULL,
+            done_when TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            turns INTEGER NOT NULL DEFAULT 1,
+            max_turns INTEGER NOT NULL,
+            consecutive_errors INTEGER NOT NULL DEFAULT 0,
+            current_run_id TEXT,
+            finish_claimed INTEGER NOT NULL DEFAULT 0,
+            report TEXT,
+            stop_reason TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            finished_at TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_one_active
+            ON goals(session_id) WHERE status='active';",
+    )?;
+    Ok(())
+}
+
+const GOAL_COLS: &str = "id, session_id, objective, done_when, status, turns, max_turns, \
+                         consecutive_errors, current_run_id, finish_claimed, report, stop_reason, \
+                         created_at, updated_at, finished_at";
+
+fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
+    Ok(Goal {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        objective: r.get(2)?,
+        done_when: r.get(3)?,
+        status: r.get(4)?,
+        turns: r.get::<_, i64>(5)? as u32,
+        max_turns: r.get::<_, i64>(6)? as u32,
+        consecutive_errors: r.get::<_, i64>(7)? as u32,
+        current_run_id: r.get(8)?,
+        finish_claimed: r.get(9)?,
+        report: r.get(10)?,
+        stop_reason: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
+        finished_at: r.get(14)?,
+    })
+}
+
+fn db_get_goal(db: &Db, id: &str) -> anyhow::Result<Option<Goal>> {
+    let conn = db.lock()?;
+    let mut stmt = conn.prepare(&format!("SELECT {GOAL_COLS} FROM goals WHERE id=?1"))?;
+    let mut rows = stmt.query_map([id], row_to_goal)?;
+    Ok(rows.next().transpose()?)
+}
+
+/// 会话当前活跃的 goal（无则 None）。
+pub fn active_for_session(db: &Db, session_id: &str) -> Option<Goal> {
+    let conn = db.lock().ok()?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {GOAL_COLS} FROM goals WHERE session_id=?1 AND status='active' \
+             ORDER BY created_at DESC LIMIT 1"
+        ))
+        .ok()?;
+    let mut rows = stmt.query_map([session_id], row_to_goal).ok()?;
+    rows.next().transpose().ok().flatten()
+}
+
+/// 会话最近一条 goal（任意状态；前端卡片用）。
+pub fn latest_for_session(db: &Db, session_id: &str) -> anyhow::Result<Option<Goal>> {
+    let conn = db.lock()?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {GOAL_COLS} FROM goals WHERE session_id=?1 ORDER BY created_at DESC LIMIT 1"
+    ))?;
+    let mut rows = stmt.query_map([session_id], row_to_goal)?;
+    Ok(rows.next().transpose()?)
+}
+
+fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
+    db.lock()?.execute(
+        "INSERT INTO goals(id, session_id, objective, done_when, status, turns, max_turns, \
+         consecutive_errors, current_run_id, finish_claimed, report, stop_reason, \
+         created_at, updated_at, finished_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        rusqlite::params![
+            g.id,
+            g.session_id,
+            g.objective,
+            g.done_when,
+            g.status,
+            g.turns as i64,
+            g.max_turns as i64,
+            g.consecutive_errors as i64,
+            g.current_run_id,
+            g.finish_claimed,
+            g.report,
+            g.stop_reason,
+            g.created_at,
+            g.updated_at,
+            g.finished_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// 全量回写可变字段。终态/推进共用一条 UPDATE（列多但都是小字段，goal 行数远小于 run）。
+fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
+    db.lock()?.execute(
+        "UPDATE goals SET status=?2, turns=?3, max_turns=?4, consecutive_errors=?5, \
+         current_run_id=?6, finish_claimed=?7, report=?8, stop_reason=?9, updated_at=?10, \
+         finished_at=?11 WHERE id=?1",
+        rusqlite::params![
+            g.id,
+            g.status,
+            g.turns as i64,
+            g.max_turns as i64,
+            g.consecutive_errors as i64,
+            g.current_run_id,
+            g.finish_claimed,
+            g.report,
+            g.stop_reason,
+            g.updated_at,
+            g.finished_at
+        ],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 设置读取
+// ---------------------------------------------------------------------------
+
+/// 读一个数字设置；缺失或非法时返回 `default`（宽容：设置坏值不该让 goal 功能整体失效）。
+fn setting_u64(db: &Db, key: &str, default: u64) -> u64 {
+    let raw = db.get_setting(key).ok().flatten().unwrap_or_default();
+    raw.trim().parse::<u64>().unwrap_or(default).max(1)
+}
+
+/// 轮数上限（开启时刻读取；范围钳制在 1..=MAX_TURNS_LIMIT）。
+pub fn max_turns_setting(db: &Db) -> u32 {
+    setting_u64(db, SETTING_MAX_TURNS, DEFAULT_MAX_TURNS as u64).min(MAX_TURNS_LIMIT as u64) as u32
+}
+
+/// 普通对话提问超时（秒），已钳制到允许范围（设置页展示与保存共用同一口径）。
+pub fn setting_ask_timeout(db: &Db) -> u64 {
+    setting_u64(db, SETTING_ASK_TIMEOUT, crate::ask::ANSWER_TIMEOUT_SECS)
+        .clamp(ASK_TIMEOUT_MIN_SECS, ASK_TIMEOUT_MAX_SECS)
+}
+
+/// goal 轮提问超时（秒），已钳制到允许范围。
+pub fn setting_goal_ask_timeout(db: &Db) -> u64 {
+    setting_u64(db, SETTING_GOAL_ASK_TIMEOUT, DEFAULT_GOAL_ASK_TIMEOUT_SECS)
+        .clamp(ASK_TIMEOUT_MIN_SECS, ASK_TIMEOUT_MAX_SECS)
+}
+
+/// 某会话当前应使用的提问超时（秒）：goal 活跃时用短时限（无人值守，不该白等半小时），
+/// 否则用普通时限。**唯一实现**，agent 工具轮每轮经 `ToolContext` 取一次。
+pub fn ask_timeout_secs(db: &Db, session_id: &str) -> u64 {
+    if active_for_session(db, session_id).is_some() {
+        setting_goal_ask_timeout(db)
+    } else {
+        setting_ask_timeout(db)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 提示词
+// ---------------------------------------------------------------------------
+
+/// 完成标准段的展示文案（空时如实说明，而不是凭空捏造一条标准）。
+fn done_when_text(done_when: Option<&str>) -> String {
+    match done_when.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => d.to_string(),
+        None => "（用户未显式给出完成标准。按目标语义自行判断并**从严**把握：\
+                 只有目标真正达成时才调用 finish_goal。）"
+            .into(),
+    }
+}
+
+/// finish_goal 报告的格式契约（与 finish_task 的 summary 同源，写在两处描述里）。
+/// 收敛为一个函数：两份描述必须讲同一套规则，各写一份必然漂移。
+fn report_format_contract() -> String {
+    "report 是目标的最终交付结论，用 **HTML** 写（不是 Markdown）。\
+     可用内联 style 配主题变量（var(--text)/var(--text-dim)/var(--accent)/var(--ok)/\
+     var(--err)/var(--panel)/var(--border) 等）；另有一套预定义类名：fcon-section 配 \
+     fcon-h 分节、fcon-kpis 配 fcon-kpi、fcon-badge 徽标、fcon-note 提示块、fcon-list \
+     紧凑清单、fcon-file 文件路径、fcon-grid 两栏、fcon-mono 等宽。\
+     不要写 <style>/<script>/<link>/<iframe>，不要用 position/float/transform 等\
+     脱离卡片布局的属性。结构建议：一句话结论 → 交付了什么（关键指标与证据）→ \
+     未验证项与假设 → 后续建议。"
+        .into()
+}
+
+/// 首轮提示（POST goal 时作为 run 的 user 消息）。
+fn first_round_prompt(objective: &str, done_when: Option<&str>, max_turns: u32) -> String {
+    format!(
+        "【长期目标 · 第 1 轮】（最多 {max_turns} 轮）\n\
+         \n\
+         # 目标\n{objective}\n\
+         \n\
+         # 完成标准\n{dw}\n\
+         \n\
+         # 运行方式\n\
+         这是无人值守的长期目标模式：本轮结束后，若目标尚未完成，宿主会自动开启下一轮，\
+         直到你调用 finish_goal 或达到轮数上限。\n\
+         - 先评估目标与现状，列出要做的增量，再逐项实现并验证（跑测试 / 构建 / 实际调用）；\
+         每轮做**实际推进**。\n\
+         - 本轮结束时正常收尾即可（调用 finish_task 或给出阶段性总结）；下一轮会自动开始。\n\
+         - **目标已达成时调用 `finish_goal` 提交最终报告**——它是目标完成与交付的唯一出口。\
+         {contract}\n\
+         - 确认无法推进（被阻塞 / 需求矛盾 / 外部依赖缺失）时也调用 finish_goal，\
+         在报告中说明阻塞原因与已尝试的办法——这比空转更接近目标。\n\
+         - 无人值守：**不要调用 ask_user_question**（用户不在场，提问只会白等超时）。\
+         需要人拍板的事项按合理默认自行决策，并在 finish_goal 报告的「未验证项与假设」里如实列出。",
+        objective = objective.trim(),
+        dw = done_when_text(done_when),
+        contract = report_format_contract(),
+    )
+}
+
+/// 续跑提示（supervise 创建下一轮时）。
+fn continuation_prompt(
+    goal: &Goal,
+    last_status: &str,
+    last_output: Option<&str>,
+    last_error: Option<&str>,
+) -> String {
+    let last = match last_status {
+        "error" => {
+            let reason = last_error.unwrap_or("（未记录失败原因）");
+            format!(
+                "上一轮以**失败**收尾：{reason}。请分析原因并换一种做法继续；\
+                 同样的做法再失败一次将终止整个目标。"
+            )
+        }
+        _ => {
+            let out = last_output.unwrap_or("").trim();
+            if out.is_empty() {
+                "上一轮正常结束但未给出文字总结。请从会话历史里确认已完成的进度，接着做下一步。"
+                    .to_string()
+            } else {
+                format!(
+                    "上一轮的收尾总结（截断）：\n{}",
+                    crate::text::truncate_chars(out, LAST_ROUND_EXCERPT_CHARS)
+                )
+            }
+        }
+    };
+    format!(
+        "【长期目标 · 第 {turns} 轮】（最多 {max_turns} 轮）\n\
+         \n\
+         # 目标\n{objective}\n\
+         \n\
+         # 完成标准\n{dw}\n\
+         \n\
+         # 上一轮结果\n{last}\n\
+         \n\
+         # 指令\n\
+         目标尚未完成（上一轮没有调用 finish_goal）。继续推进：接着上一轮的结果做下一步\
+         实际工作，**不要重复已完成的部分**。\n\
+         - 目标已达成时调用 `finish_goal` 提交最终报告（唯一完成出口）。{contract}\n\
+         - 无法推进时也调用 finish_goal，在报告中说明阻塞原因与已尝试的办法。\n\
+         - 无人值守：不要调用 ask_user_question；需要拍板的事项自行决策并写进报告的\
+         「未验证项与假设」。",
+        turns = goal.turns,
+        max_turns = goal.max_turns,
+        objective = goal.objective.trim(),
+        dw = done_when_text(goal.done_when.as_deref()),
+        last = last,
+        contract = report_format_contract(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 开启 / 推进 / 终止
+// ---------------------------------------------------------------------------
+
+/// 开启目标：建 goal 行 + 首轮 run（`agent::spawn_run` 执行）。
+///
+/// 模式与会话锁定同 `POST /api/chat` 的口径：goal 首轮也是一次任务提交，
+/// 未锁定的会话在此时锁定为默认全能力（此后普通任务与 goal 轮都用同一锁定值）。
+pub fn start(
+    state: &SharedState,
+    session_id: &str,
+    objective: &str,
+    done_when: Option<&str>,
+) -> anyhow::Result<Goal> {
+    ensure_schema(&state.db)?;
+    if active_for_session(&state.db, session_id).is_some() {
+        anyhow::bail!("该会话已有进行中的长期目标；请先等待完成或停止它");
+    }
+    let _session = state.db.get_session(session_id)?.context("会话不存在")?;
+    // 会话级锁定：与 `routes::chat` 同一口径——已锁定则沿用锁定值（goal 首轮不能改模式），
+    // 未锁定则锁为默认全能力。`session_mode_lock` 返回 `(locked, value)`，`resolve_with_lock`
+    // 要的是「锁定的值」，故取 `Some(value)`；未锁定传 `None`（它会返回 `lock_to` 要写）。
+    let locked = match state.db.session_mode_lock(session_id)? {
+        Some((true, value)) => Some(value),
+        _ => None,
+    };
+    let resolved = crate::modes::resolve_with_lock(None, locked).map_err(anyhow::Error::msg)?;
+    if let Some(value) = &resolved.lock_to {
+        state.db.lock_session_mode(session_id, value.as_deref())?;
+    }
+    // 先建 run（占用活跃位；会话忙或库故障在此暴露），成功后才建 goal——
+    // 反过来会出现「goal 已 active 但没有首轮 run」的死状态。
+    let prompt = first_round_prompt(objective, done_when, max_turns_setting(&state.db));
+    let run =
+        state
+            .runs
+            .create_with_mode(session_id, &prompt, resolved.effective.as_deref(), None)?;
+    let ts = now();
+    let goal = Goal {
+        id: new_goal_id(),
+        session_id: session_id.to_string(),
+        objective: objective.trim().to_string(),
+        done_when: done_when
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        status: "active".into(),
+        turns: 1,
+        max_turns: max_turns_setting(&state.db),
+        consecutive_errors: 0,
+        current_run_id: Some(run.id.clone()),
+        finish_claimed: 0,
+        report: None,
+        stop_reason: None,
+        created_at: ts.clone(),
+        updated_at: ts,
+        finished_at: None,
+    };
+    if let Err(e) = db_insert_goal(&state.db, &goal) {
+        // goal 行写不进去：把刚建的 run 收掉，别留一个没有 goal 的幽灵任务。
+        state
+            .db
+            .finish_run_or_log(&run.id, "cancelled", Some("目标记录创建失败"));
+        return Err(e.context("目标记录创建失败"));
+    }
+    tracing::info!(
+        goal = %goal.id,
+        session = %session_id,
+        run = %run.id,
+        max_turns = goal.max_turns,
+        "长期目标已开启"
+    );
+    crate::agent::spawn_run(state.clone(), run.id.clone(), true);
+    Ok(goal)
+}
+
+/// 终态写入的统一出口：设置 status/stop_reason/finished_at → 落库 → 日志。
+fn finish_goal_state(state: &SharedState, goal: &mut Goal, status: &str, reason: Option<&str>) {
+    goal.status = status.to_string();
+    goal.stop_reason = reason.map(str::to_string);
+    goal.finished_at = Some(now());
+    goal.updated_at = now();
+    if let Err(e) = db_save_goal(&state.db, goal) {
+        tracing::error!(goal = %goal.id, "goal 终态落库失败: {e:#}");
+    }
+    tracing::info!(goal = %goal.id, status, "长期目标到达终态");
+}
+
+/// run 收尾后的 supervisor：由 `agent::finalize_run` 在释放活跃 entry 之后、
+/// 队列推进之前调用（goal 活跃期间拥有会话的活跃位）。
+///
+/// 只处理「活跃 goal 且 current_run_id 正是刚结束的 run」——其余情况（普通对话、
+/// 已终态 goal、goal 的历史轮）一律不动。同步函数（与 `promote_queued_run` 同理：
+/// 两者互相调用链上有类型循环风险，且这里只有 DB 读写与 spawn）。
+pub fn supervise(
+    state: &SharedState,
+    session_id: &str,
+    finished_run_id: &str,
+    run_status: &str,
+    last_output: Option<&str>,
+    last_error: Option<&str>,
+) {
+    let Some(mut goal) = (|| {
+        let conn = state.db.lock().ok()?;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {GOAL_COLS} FROM goals WHERE session_id=?1 AND status='active' \
+                 AND current_run_id=?2 LIMIT 1"
+            ))
+            .ok()?;
+        let mut rows = stmt
+            .query_map(rusqlite::params![session_id, finished_run_id], row_to_goal)
+            .ok()?;
+        rows.next().transpose().ok().flatten()
+    })() else {
+        return;
+    };
+    // 模型已提交完成报告：归档（即使这一轮随后被取消，report 已是既成交付物）。
+    if goal.finish_claimed == 1 {
+        finish_goal_state(state, &mut goal, "completed", None);
+        return;
+    }
+    match run_status {
+        "cancelled" => {
+            finish_goal_state(
+                state,
+                &mut goal,
+                "cancelled",
+                Some("用户在目标执行期间停止了任务"),
+            );
+        }
+        "error" => {
+            goal.consecutive_errors += 1;
+            if goal.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                let reason = format!(
+                    "连续 {} 轮执行失败，最后错误: {}",
+                    goal.consecutive_errors,
+                    last_error.unwrap_or("（未记录）")
+                );
+                finish_goal_state(state, &mut goal, "failed", Some(&reason));
+                return;
+            }
+            tracing::warn!(
+                goal = %goal.id,
+                errors = goal.consecutive_errors,
+                "目标上一轮失败，带着失败原因续跑一次"
+            );
+            advance(state, &mut goal, "error", last_output, last_error);
+        }
+        _ => {
+            goal.consecutive_errors = 0;
+            advance(state, &mut goal, "done", last_output, last_error);
+        }
+    }
+}
+
+/// 推进到下一轮：轮数 +1 → 超限判 failed → 建续跑 run → 更新 goal。
+/// 续跑 run 创建失败（DB 故障）时目标只能判 failed——没有可恢复的执行载体。
+fn advance(
+    state: &SharedState,
+    goal: &mut Goal,
+    last_status: &str,
+    last_output: Option<&str>,
+    last_error: Option<&str>,
+) {
+    goal.turns += 1;
+    if goal.turns > goal.max_turns {
+        let reason = format!(
+            "已达到轮数上限（{max} 轮）仍未完成目标。可提高设置中的上限后重新开启",
+            max = goal.max_turns
+        );
+        finish_goal_state(state, goal, "failed", Some(&reason));
+        return;
+    }
+    let prompt = continuation_prompt(goal, last_status, last_output, last_error);
+    let mode = state
+        .db
+        .session_mode_lock(&goal.session_id)
+        .ok()
+        .flatten()
+        .and_then(|(locked, v)| if locked { v } else { None });
+    let run = match state
+        .runs
+        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let reason = format!("续跑任务创建失败: {e:#}");
+            tracing::error!(goal = %goal.id, "{reason}");
+            finish_goal_state(state, goal, "failed", Some(&reason));
+            return;
+        }
+    };
+    goal.current_run_id = Some(run.id.clone());
+    goal.updated_at = now();
+    if let Err(e) = db_save_goal(&state.db, goal) {
+        // run 已创建并即将执行，goal 行没写进去：日志必须留痕，否则下一轮 supervise
+        // 会拿旧的 current_run_id，goal 停在旧轮上永不再推进（静默卡死）。
+        tracing::error!(goal = %goal.id, run = %run.id, "goal 推进落库失败: {e:#}");
+    }
+    tracing::info!(
+        goal = %goal.id,
+        run = %run.id,
+        turns = goal.turns,
+        max = goal.max_turns,
+        "目标进入下一轮"
+    );
+    crate::agent::spawn_run(state.clone(), run.id, true);
+}
+
+/// 停止目标：goal → cancelled + 取消当前轮 run（若有且仍在跑）。
+fn cancel(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
+    let mut goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
+    if goal.status != "active" {
+        anyhow::bail!("目标已处于终态 {}，无法停止", goal.status);
+    }
+    if let Some(run_id) = goal.current_run_id.clone() {
+        state.runs.request_cancel(&run_id);
+    }
+    finish_goal_state(state, &mut goal, "cancelled", Some("用户停止了目标"));
+    Ok(goal)
+}
+
+/// 启动恢复：进程重启后把「活跃但当前轮已终态且 supervise 没来得及跑」的 goal 推到
+/// 正确位置。仍在 pending/running 的当前轮由 `recover_runs` 重新调度，其 finalize 会
+/// 正常触发 supervise，这里不动它们。
+pub async fn recover_stale(state: SharedState) {
+    let stale = state
+        .db
+        .lock()
+        .and_then(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {GOAL_COLS} FROM goals WHERE status='active'"
+            ))?;
+            let rows = stmt.query_map([], row_to_goal)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(anyhow::Error::from)
+        })
+        .unwrap_or_default();
+    for mut goal in stale {
+        let run_status = goal
+            .current_run_id
+            .as_deref()
+            .and_then(|rid| state.db.get_run(rid).ok().flatten())
+            .map(|r| r.status);
+        let busy = matches!(run_status.as_deref(), Some("pending") | Some("running"));
+        if goal.finish_claimed == 1 {
+            // 模型已交付报告：无论 run 停在什么状态，报告就是既成结论。
+            finish_goal_state(&state, &mut goal, "completed", None);
+            continue;
+        }
+        if busy {
+            continue; // recover_runs 会重新调度这一轮
+        }
+        match run_status.as_deref() {
+            Some("cancelled") => finish_goal_state(
+                &state,
+                &mut goal,
+                "cancelled",
+                Some("用户在目标执行期间停止了任务"),
+            ),
+            // run 已终态（done/error/interrupted）但 supervise 没跑过（进程在两者之间被杀）：
+            // 就地补一次推进。interrupted 视同 error（带原因续跑）。
+            Some(s) => {
+                let is_err = s != "done";
+                if is_err {
+                    goal.consecutive_errors += 1;
+                } else {
+                    goal.consecutive_errors = 0;
+                }
+                if goal.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                    let reason = format!(
+                        "连续 {} 轮执行失败（含进程重启中断）",
+                        goal.consecutive_errors
+                    );
+                    finish_goal_state(&state, &mut goal, "failed", Some(&reason));
+                    continue;
+                }
+                let err_text = if is_err {
+                    Some("进程重启中断")
+                } else {
+                    None
+                };
+                advance(
+                    &state,
+                    &mut goal,
+                    if is_err { "error" } else { "done" },
+                    None,
+                    err_text,
+                );
+            }
+            None => {
+                // current_run_id 为空（异常早期）：直接推进一轮。
+                advance(&state, &mut goal, "done", None, None);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// finish_goal 工具（定义 + 执行）
+// ---------------------------------------------------------------------------
+
+/// `finish_goal` 的工具定义。**只在 goal 轮的工具集里追加**（`append_conditional_defs`），
+/// 普通对话不出现——模型永远看不到一个用不上的「结束目标」。
+pub fn tool_def_def() -> common::ToolDef {
+    common::ToolDef {
+        name: TOOL_NAME.into(),
+        description: format!(
+            "提交长期目标的最终报告并结束整个目标（仅长期目标模式可用，工具名 finish_goal）。\
+             目标已达成、或确认无法继续推进时调用。{contract}\
+             调用后宿主停止自动续跑，report 会渲染成目标结论卡展示给用户。\
+             目标还有明确的未完成工作时禁止调用——先继续推进（本轮结束会自动开启下一轮）。",
+            contract = report_format_contract(),
+        ),
+        parameters: crate::tools::schema::params_object(&[(
+            "report",
+            crate::tools::schema::string().desc(
+                "给用户看的目标最终交付结论，HTML 全文（含结论、交付内容、证据、未验证项与假设）",
+            ),
+            false,
+        )]),
+    }
+}
+
+/// 抽出 `report`：缺省 / null / 非字符串都视为空串；超长按**合法 HTML 前缀**截断。
+///
+/// 不直接复用 [`crate::finish::parse_summary`]：后者读的是 `summary` 字段名，
+/// 而 finish_goal 的参数是 `report`——字段名是工具契约的一部分（模型按 schema 传参），
+/// 读错字段会把整篇报告当成空串（正是本条测试钉住的缺陷）。截断逻辑则共用
+/// finish 模块的实现：两份报告同为 HTML 结论卡，配额与边界处理必须同源。
+fn parse_report(args: &serde_json::Value) -> Result<String, String> {
+    let raw = match args.get("report") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(serde_json::Value::String(s)) => s.as_str(),
+        Some(_) => return Err("report 必须是字符串".into()),
+    };
+    // 借用 finish 的末尾截断：把 report 装进 `summary` 字段喂给它，拿到同一套
+    // 「按标签边界截到上限」的行为（避免在 goal 里再写一份等价的 HTML 配平逻辑）。
+    crate::finish::parse_summary(&serde_json::json!({ "summary": raw }))
+}
+
+/// 执行 `finish_goal`：解析并截断 report → 写 goal 的 finish_claimed/report。
+/// 「结束整个目标」发生在 run 收尾时的 supervise（finish_claimed → completed），
+/// 与 finish_task 的「结束动作在 run_exec」同一分工：工具只写事实，生命周期归循环。
+pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> serde_json::Value {
+    let Some(goal) = active_for_session(db, session_id) else {
+        return serde_json::json!({
+            "ok": false,
+            "error": "当前会话没有进行中的长期目标，finish_goal 不可用；\
+                      本轮任务请用 finish_task 收尾"
+        });
+    };
+    let report = match parse_report(args) {
+        Ok(r) => r,
+        Err(e) => return serde_json::json!({"ok": false, "error": e}),
+    };
+    let mut goal = goal;
+    goal.finish_claimed = 1;
+    goal.report = Some(report.clone());
+    goal.updated_at = now();
+    if let Err(e) = db_save_goal(db, &goal) {
+        tracing::error!(goal = %goal.id, "finish_goal 落库失败: {e:#}");
+        return serde_json::json!({
+            "ok": false,
+            "error": "目标状态写入失败，请重试一次 finish_goal"
+        });
+    }
+    tracing::info!(goal = %goal.id, "模型已提交目标完成报告，等待本轮收尾归档");
+    // `goal: true` 是与 finish_task 结果的区分标记（agent 循环据此走目标收尾路径）。
+    serde_json::json!({"ok": true, "finished": true, "goal": true, "report": report})
+}
+
+// ---------------------------------------------------------------------------
+// HTTP API
+// ---------------------------------------------------------------------------
+
+pub fn router() -> Router<SharedState> {
+    Router::new()
+        .route(
+            "/api/sessions/:id/goal",
+            post(start_handler).get(get_handler),
+        )
+        .route("/api/goals/:id/cancel", post(cancel_handler))
+}
+
+#[derive(Deserialize)]
+struct StartGoalReq {
+    objective: String,
+    #[serde(default)]
+    done_when: Option<String>,
+}
+
+async fn start_handler(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<StartGoalReq>,
+) -> Response {
+    let objective = req.objective.trim();
+    if objective.is_empty() {
+        return crate::routes::bad_request("objective 不能为空");
+    }
+    if objective.chars().count() > 8000 {
+        return crate::routes::bad_request("objective 超长（上限 8000 字符）");
+    }
+    if let Some(dw) = req.done_when.as_deref() {
+        if dw.trim().chars().count() > 8000 {
+            return crate::routes::bad_request("done_when 超长（上限 8000 字符）");
+        }
+    }
+    match start(&state, &id, objective, req.done_when.as_deref()) {
+        Ok(goal) => (StatusCode::CREATED, Json(goal)).into_response(),
+        // 「会话不存在 / 已有目标 / 会话忙」都是可解释的用户态错误，原文回给客户端。
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("会话不存在") {
+                crate::routes::error_response(StatusCode::NOT_FOUND, msg)
+            } else {
+                crate::routes::error_response(StatusCode::CONFLICT, msg)
+            }
+        }
+    }
+}
+
+async fn get_handler(State(state): State<SharedState>, AxumPath(id): AxumPath<String>) -> Response {
+    match latest_for_session(&state.db, &id) {
+        Ok(Some(goal)) => Json(goal).into_response(),
+        Ok(None) => Json(serde_json::Value::Null).into_response(),
+        Err(e) => crate::routes::server_err(e),
+    }
+}
+
+async fn cancel_handler(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match cancel(&state, &id) {
+        Ok(goal) => Json(goal).into_response(),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("目标不存在") {
+                crate::routes::error_response(StatusCode::NOT_FOUND, msg)
+            } else {
+                crate::routes::error_response(StatusCode::CONFLICT, msg)
+            }
+        }
+    }
+}

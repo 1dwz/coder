@@ -12,11 +12,16 @@
 //! ```text
 //! 内置（代码声明，唯一来源，不依赖配置文件）
 //!   ↓ 被覆盖
-//! <工作区>/.coder/modes/*.md      # 项目级：可新增自定义模式，也可覆盖同名内置模式
+//! <数据目录>/modes/*.md          # 全局：可新增自定义模式，也可覆盖同名内置模式
+//!   ↓ 被覆盖
+//! <工作区>/.coder/modes/*.md     # 项目级（最高优先）：可新增自定义模式，也可覆盖同名内置/全局模式
 //! ```
 //!
+//! 优先级方向与 [`crate::agents`] 一致：**项目级覆盖全局**（工作区那一份最贴近「此刻这个
+//! 项目该怎么干活」）。同名以先出现者为准（内置 > 全局 > 项目），实现见 [`collect`]。
+//!
 //! 每个 `.md` 用 frontmatter 声明 `name` / `description` / `read_only` / `tools` / `lock` /
-//! `external` / `subagent_mode`，**正文即专属系统指令**（`prompt`）。frontmatter 解析复用 [`crate::frontmatter`]
+//! `external`，**正文即专属系统指令**（`prompt`）。frontmatter 解析复用 [`crate::frontmatter`]
 //! （与技能、子代理同一套，避免第三个解析器再次踩「行内 `---` 切在汉字中间」的线上事故）。
 //!
 //! # 与身份文件（`.coder/system.md`）的关系：互不冲突，可同时生效
@@ -42,15 +47,12 @@ use std::path::Path;
 use crate::preset;
 use crate::tools::restriction::ToolRestriction;
 
-/// 项目级模式定义目录（相对工作区根）。
+/// 项目级模式定义目录（相对工作区根）。全局层的落点见 [`crate::paths::modes_dir`]。
 pub const MODES_DIR: &str = ".coder/modes";
 
 /// 单份模式定义正文（专属系统指令）的截断字节（UTF-8 边界安全）。
 /// 与身份文件同一量级：32 KiB 足够写清「怎么干活」，再长就该进 `.coder/rules/`。
 pub const PER_MODE_PROMPT_MAX_BYTES: usize = 32 * 1024;
-
-/// `subagent_mode` 的「继承本模式」取值（与不写该字段同义，供手写配置显式表达意图）。
-pub const SUBAGENT_INHERIT: &str = "inherit";
 
 /// 拒绝改写内置模式定义时的统一文案（界面与 API 共用同一句话，避免两处各写一版）。
 pub fn builtin_readonly_message(name: &str) -> String {
@@ -84,18 +86,6 @@ pub struct Mode {
     pub external: bool,
     /// 专属系统指令（注入 context 段）。空 = 不注入。
     pub prompt: String,
-    /// 派出的子代理应当运行的模式名；`None` = **继承本模式**（默认）。
-    ///
-    /// 为什么需要它：有些模式的 roster 表达的是「**本次任务由谁动手**」，而不是能力政策。
-    /// 若子代理也继承父模式的 roster，「派发」这条路径可能没有写类工具，
-    /// 任何需要落地的子任务都做不成，模式价值归零。
-    ///
-    /// 取值：模式名字面值，或 [`SUBAGENT_INHERIT`]（= 继承，与不写同义）。
-    /// 两条硬约束（实现见 [`crate::run_mode::RunMode::delegation_at`]）：
-    /// - **只读模式一律继承**：`read_only` 是硬边界，只读模式即便声明了本字段也不放宽
-    ///   （否则「父任务不能写、却让子任务替它写」的绕过口又开了）；
-    /// - **目标解析不到一律继承**：失败收敛，绝不放宽。
-    pub subagent_mode: Option<String>,
     /// true = 该模式**会话级锁定**：会话首次提交后不可再改。
     pub lock: bool,
     /// true = **内部模式**：宿主自己会用，但**不对外提供**——
@@ -111,6 +101,37 @@ pub struct Mode {
     pub internal: bool,
     /// 是否内置（界面据此区分「内置」与「自定义」；自定义可被工作区文件覆盖）。
     pub builtin: bool,
+    /// 定义来源层级：内置 / 全局（数据目录）/ 项目级（工作区 `.coder/modes/`）。
+    ///
+    /// **与 `builtin` 是两件事**：`builtin` 回答「这个名字是不是宿主代码里的保留名」，
+    /// `source` 回答「这份定义此刻从哪个 `.md` 读来」（或没有文件 = 内置表）。
+    /// 工作区写一份 `minimal.md` 覆盖后 `source = Project` 而 `builtin` 仍为 true。
+    pub origin: ModeOrigin,
+}
+
+/// 模式定义的来源层级。顺序即优先级（内置 < 全局 < 项目级，后者覆盖前者）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeOrigin {
+    /// 内置表（代码声明，无文件）。
+    Builtin,
+    /// 全局：`<数据目录>/modes/*.md`。
+    Global,
+    /// 项目级：`<工作区>/.coder/modes/*.md`。
+    Project,
+}
+
+impl ModeOrigin {
+    /// 对外字段值（API 的 `source`）——`builtin` / `global` / `workspace`。
+    ///
+    /// `workspace` 是**项目级的历史字面值**，不改：前端与文档早已按它取值，
+    /// 改名会让旧界面与新界面在同一份响应上各判一半。新增的全局层用 `global`。
+    pub fn label(self) -> &'static str {
+        match self {
+            ModeOrigin::Builtin => "builtin",
+            ModeOrigin::Global => "global",
+            ModeOrigin::Project => "workspace",
+        }
+    }
 }
 
 impl Mode {
@@ -165,11 +186,10 @@ fn builtin() -> Vec<Mode> {
             tools: None,
             external: true,
             prompt: String::new(),
-            // 默认模式自己就能动手，子代理照旧继承它（继承 = 现状，最省心的默认）。
-            subagent_mode: None,
             lock: false,
             internal: false,
             builtin: true,
+            origin: ModeOrigin::Builtin,
         },
         Mode {
             name: preset::MINIMAL.to_string(),
@@ -186,11 +206,10 @@ fn builtin() -> Vec<Mode> {
             ),
             external: false,
             prompt: MINIMAL_PROMPT.to_string(),
-            // 极简的 roster 里**没有** `spawn_subagent`，派发根本不可用，无需声明子代理模式。
-            subagent_mode: None,
             lock: true,
             internal: false,
             builtin: true,
+            origin: ModeOrigin::Builtin,
         },
         Mode {
             name: preset::PLAN.to_string(),
@@ -200,13 +219,12 @@ fn builtin() -> Vec<Mode> {
             tools: None,
             external: true,
             prompt: PLAN_PROMPT.to_string(),
-            // 只读模式一律按继承处理（硬边界）；写 None 让「没有例外」在数据上也看得见。
-            subagent_mode: None,
             lock: false,
             // 内部模式：不出现在选择器 / `GET /api/modes`，也不接受客户端显式请求。
             // 它由「工作区目录不存在 ⇒ 强制只读」使用（见 `RunMode::effective`）。
             internal: true,
             builtin: true,
+            origin: ModeOrigin::Builtin,
         },
     ]
 }
@@ -278,29 +296,23 @@ pub fn is_builtin_name(name: &str) -> bool {
     builtin().iter().any(|m| m.name == name)
 }
 
-/// 收集全部模式：内置（可被工作区同名 `.md` 覆盖）+ 工作区新增。
+/// 收集全部模式：内置（可被同名 `.md` 覆盖）+ 全局（数据目录）+ 项目级（工作区）。
 ///
-/// 顺序：内置顺序在前（同名保留内置位置），工作区新增按名称排序追加。
-/// 同名以**工作区定义为准**（覆盖内置语义），这与子代理「内置不可覆盖」相反——
-/// 模式是**用户自己的工作方式**，覆盖内置比新增一个近似的自定义模式更好用。
+/// 顺序：内置顺序在前（同名保留内置位置），自定义新增按名称排序追加。
+/// 同名以**后加载者为准**，加载序为 **全局 → 项目级**，因此项目级覆盖全局、
+/// 二者都覆盖内置（这与子代理「内置不可覆盖」相反——模式是**用户自己的工作方式**，
+/// 覆盖内置比新增一个近似的自定义模式更好用）。
+///
+/// `cwd` 为空时只加载内置 + 全局（没有工作区就没有项目级那一层）。
 pub fn collect(cwd: &str) -> Vec<Mode> {
     let mut out = builtin();
-    let dir = Path::new(cwd).join(MODES_DIR);
-    for m in scan_dir(&dir) {
-        match out.iter_mut().find(|x| x.name == m.name) {
-            Some(slot) => {
-                // 工作区覆盖：保留 `builtin` 标记反映「这个位置来自内置表」，
-                // 但描述/工具/prompt 全部以文件为准。名字非法（与内置冲突且空正文）时也覆盖，
-                // 让用户能用空文件表达「禁用这个内置模式」——但正文为空时 prompt 为空，
-                // notice() 返回 None，不会向模型注入空段。
-                let was_builtin = slot.builtin;
-                *slot = Mode {
-                    builtin: was_builtin,
-                    ..m
-                };
-            }
-            None => out.push(m),
-        }
+    // 全局层（数据目录）先加载：可被项目级同名覆盖。
+    let global_dir = crate::paths::modes_dir();
+    scan_dir(&global_dir, ModeOrigin::Global, &mut out);
+    // 项目级层（工作区，最高优先）。
+    if !cwd.trim().is_empty() {
+        let dir = Path::new(cwd).join(MODES_DIR);
+        scan_dir(&dir, ModeOrigin::Project, &mut out);
     }
     out
 }
@@ -325,11 +337,12 @@ pub fn names(cwd: &str) -> Vec<String> {
 ///
 /// 逐项独立成败：一个坏文件不得让整个模式清单消失（那会让用户「所有模式突然没了」，
 /// 且找不到原因）。
-fn scan_dir(dir: &Path) -> Vec<Mode> {
-    let mut out = Vec::new();
+///
+/// `origin` 是本目录所属层级，写进每个解析出的 [`Mode::origin`]（同名覆盖时后者赢，见 [`collect`]）。
+fn scan_dir(dir: &Path, origin: ModeOrigin, out: &mut Vec<Mode>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return out,
+        Err(_) => return,
     };
     // 目录项顺序不保证稳定（不同文件系统/并发写）；排序后再解析，保证 `collect` 结果确定。
     let mut paths: Vec<std::path::PathBuf> = entries
@@ -344,19 +357,30 @@ fn scan_dir(dir: &Path) -> Vec<Mode> {
         .collect();
     paths.sort();
     for path in paths {
-        match parse_file(&path) {
-            Ok(m) => out.push(m),
+        match parse_file(&path, origin) {
+            Ok(m) => match out.iter_mut().find(|x| x.name == m.name) {
+                Some(slot) => {
+                    // 同名覆盖（同一层内也有重名可能：`name:` 与文件名不一致时）。
+                    // 保留 `builtin` 标记反映「这个位置来自内置表」，描述/工具/prompt 全部以文件为准。
+                    // 正文为空时 prompt 为空，`notice()` 返回 None，不会向模型注入空段。
+                    let was_builtin = slot.builtin;
+                    *slot = Mode {
+                        builtin: was_builtin,
+                        ..m
+                    };
+                }
+                None => out.push(m),
+            },
             Err(e) => tracing::warn!(path = %path.display(), "模式定义解析失败，已跳过: {e}"),
         }
     }
-    out
 }
 
 /// 解析单个模式定义文件。
 ///
 /// `name` 缺省时用文件名（去扩展名）——这样 `.coder/modes/rust.md` 不写 `name:` 也能用，
-/// 少一处必填就少一处写错。
-fn parse_file(path: &Path) -> Result<Mode, String> {
+/// 少一处必填就少一处写错。`origin` 是该文件所属层级，原样写进返回值。
+fn parse_file(path: &Path, origin: ModeOrigin) -> Result<Mode, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return Err("疑似二进制".to_string());
@@ -397,13 +421,6 @@ fn parse_file(path: &Path) -> Result<Mode, String> {
     let external = crate::frontmatter::value(fm.head, "external")
         .map(|v| truthy(&v))
         .unwrap_or(true);
-    // `subagent_mode`：**缺省 = 继承本模式**（安全默认：不放宽）。`inherit` 与不写同义。
-    // 只做「去空白 + 空值/ inherit 归一」，**不校验目标是否存在**：目标集合只有把内置表与
-    // 整个工作区目录合起来才完整，而本函数只看见一个文件；解析处（`RunMode::delegation_at`）
-    // 判定未知目标并收敛为继承。大小写不归一：模式名区分大小写，归一反而会指向另一个模式。
-    let subagent_mode = crate::frontmatter::value(fm.head, "subagent_mode")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty() && v != SUBAGENT_INHERIT);
     let prompt = crate::text::truncate_bytes_with_note(
         fm.body.trim(),
         PER_MODE_PROMPT_MAX_BYTES,
@@ -416,12 +433,12 @@ fn parse_file(path: &Path) -> Result<Mode, String> {
         tools,
         external,
         prompt,
-        subagent_mode,
         lock,
-        // 工作区定义一律**对外提供**：同名覆盖 `plan` 时以文件为准（`internal` 就此失效），
+        // 文件定义一律**对外提供**：同名覆盖 `plan` 时以文件为准（`internal` 就此失效），
         // 想把这个能力拿回界面的人正是要用这种方式显式声明它。
         internal: false,
         builtin: false,
+        origin,
     })
 }
 

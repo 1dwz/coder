@@ -23,6 +23,8 @@ mod mcp_plugins;
 /// 模式定义读写端点（列表 / 详情 / 新建与编辑 / 删除），从本文件抽出：
 /// 这组端点是**配置管理面**，与对话/任务主链路无关（同 [`mcp_plugins`] 的划分理由）。
 mod modes_admin;
+#[cfg(test)]
+pub(crate) use modes_admin::mode_json_for_test;
 mod runs;
 mod tasks;
 mod tool_registry;
