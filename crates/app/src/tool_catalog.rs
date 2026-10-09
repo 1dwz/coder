@@ -405,7 +405,10 @@ mod tests {
         use std::sync::Arc;
         let dir = crate::test_support::fresh_temp_dir("catalog-ws-roster");
         let cwd = dir.to_str().unwrap();
-        let p = dir.join(crate::modes::MODES_DIR).join("narrow.md");
+        let p = dir
+            .join(crate::modes::MODES_DIR)
+            .join("narrow")
+            .join(crate::modes::MODE_FILE);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(
             &p,
@@ -475,7 +478,10 @@ mod tests {
         use std::sync::Arc;
         let dir = crate::test_support::fresh_temp_dir("catalog-wildcard");
         let cwd = dir.to_str().unwrap();
-        let p = dir.join(crate::modes::MODES_DIR).join("gh.md");
+        let p = dir
+            .join(crate::modes::MODES_DIR)
+            .join("gh")
+            .join(crate::modes::MODE_FILE);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(
             &p,

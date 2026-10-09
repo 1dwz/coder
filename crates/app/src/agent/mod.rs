@@ -495,17 +495,21 @@ async fn finalize_run(
 struct CapabilitySnapshot {
     /// 工作区目录是否存在（不存在 ⇒ 强制只读，见 [`crate::run_mode::RunMode::effective`]）。
     workspace_exists: bool,
-    /// `.coder/modes/` 目录下**全量定义文件的指纹**（存在性 + mtime + 大小）。
+    /// `.coder/modes/` 下**每个模式容器内定义文件的指纹**（存在性 + mtime + 大小）。
     ///
     /// 为什么不是「目录的指纹」：目录的 `mtime` 只在**增删条目**时变，**改写现有文件内容
-    /// 不动它**——而设置页保存走的正是「改写 `<name>.md`」。用目录指纹会让「改完模式定义
-    /// 下一轮立即生效」这个保证在实际使用中失效（只有新建/删除模式才生效），而症状是
+    /// 不动它**——而设置页保存走的正是「改写 `<模式名>/mode.md`」。用目录指纹会让「改完模式
+    /// 定义下一轮立即生效」这个保证在实际使用中失效（只有新建/删除模式才生效），而症状是
     /// 「我改了但工具没变」，不报错。因此指纹必须覆盖每个文件本身。
+    ///
+    /// 为什么指纹的是**容器内文件**而不是容器目录：容器目录同样是目录，同样的 mtime 陷阱
+    /// 存在（改写 `mode.md` 不动容器目录的 mtime）。名字带容器名前缀，使两个容器里的同名
+    /// 文件不会撞成同一条记录（那会让「A 改名成 B 用的同一文件」被误判为无变化）。
     ///
     /// 存在性也要入指纹：`.coder/modes` 从无到有（第一次建自定义模式）时必须在同一轮内被发现。
     ///
-    /// 定长：`Vec` 形状只取决于该目录下的文件个数，与文件内容无关（内容变化体现在 mtime/大小上），
-    /// 因此不会把模式正文带进每个工具轮的比较里。
+    /// 定长：`Vec` 形状只取决于该目录下的容器个数与名字，与文件内容无关（内容变化体现在
+    /// mtime/大小上），因此不会把模式正文带进每个工具轮的比较里。
     modes: Vec<(String, crate::hot_reload::FileFingerprint)>,
 }
 
@@ -518,9 +522,12 @@ impl CapabilitySnapshot {
     }
 }
 
-/// 列出 `.coder/modes/` 下每个文件的（名字, 指纹），按名字排序（顺序稳定才能做相等比较）。
+/// 列出 `.coder/modes/` 下每个模式**容器内定义文件**的（名字, 指纹），按名字排序
+/// （顺序稳定才能做相等比较）。
 ///
 /// 逐项独立：读目录失败（目录不存在）返回空表——那是正常状态（本工作区没有自定义模式）。
+/// 容器内没有 `mode.md`（用户手工建的半成品目录）时跳过：它不会被解析成模式，
+/// 也就不该参与边界变化的判定。
 fn modes_snapshot(cwd: &str) -> Vec<(String, crate::hot_reload::FileFingerprint)> {
     let dir = std::path::Path::new(cwd).join(crate::modes::MODES_DIR);
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -528,19 +535,31 @@ fn modes_snapshot(cwd: &str) -> Vec<(String, crate::hot_reload::FileFingerprint)
     };
     let mut out: Vec<(String, crate::hot_reload::FileFingerprint)> = entries
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_file())
-        .map(|e| {
-            let p = e.path();
-            let name = p
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            (name, crate::hot_reload::fingerprint_of(&p))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .filter_map(|container| {
+            let name = container.file_name()?.to_string_lossy().to_string();
+            let mode_file = container.join(crate::modes::MODE_FILE);
+            // 只收录容器内的定义文件；无 mode.md 的目录不是模式。
+            mode_file
+                .is_file()
+                .then(|| (name, crate::hot_reload::fingerprint_of(&mode_file)))
         })
         .collect();
     out.sort();
     out
+}
+
+/// 迁移本会话工作区的模式布局（旧扁平 → 容器）。幂等；两层都由 `modes::migrate_all` 处理。
+///
+/// 为什么每个 run 都要调一次而不是只在启动时调：启动那一刻只知道**进程的工作目录**，
+/// 而会话按目录划分——另一个目录的会话不会被启动迁移覆盖。放在 run 开头（且在任何
+/// `modes::collect` 之前）是唯一能保证「本轮读到的就是新布局」的时机。
+fn migrate_workspace_modes(cwd: &str) {
+    if cwd.trim().is_empty() {
+        return; // 无工作区：该项目层不存在，也没有可迁的东西
+    }
+    crate::modes::migrate_all(std::path::Path::new(cwd));
 }
 
 /// 重新解析本轮真正生效的运行模式（含「工作区目录不存在 ⇒ 只读」）。
@@ -583,7 +602,10 @@ async fn build_round_tools(
 /// 判据是任务的运行模式（`RunMode::external_at`）：极简模式据此做到「不加载 MCP、插件、技能」。
 /// 与 [`build_tool_defs`] 共用同一判据，因此**下发、上下文段注入、连接尝试**三者永远同值——
 /// 只改其中一处会得到「提示词里没有 MCP、请求的 tools 里却有」这类自相矛盾的组合。
-fn external_enabled(cwd: &str, mode: &crate::run_mode::RunMode) -> bool {
+///
+/// **这是比 `skills` 更早的一道闸**：`false` 时技能连目录都不扫（[`crate::skills::resolve_scope`]
+/// 直接返回空作用域），`skills` 的三态在它之上才起作用。
+pub(crate) fn external_enabled(cwd: &str, mode: &crate::run_mode::RunMode) -> bool {
     mode.external_at(cwd)
 }
 
@@ -639,19 +661,16 @@ pub(crate) async fn assemble_tool_defs(
     mode: &crate::run_mode::RunMode,
     goal_active: bool,
 ) -> (Vec<common::ToolDef>, Vec<String>) {
-    // 外部扩展：模式说不加载时，连技能清单都不读（技能名参与 `use_skill` 的追加判据），
-    // MCP / 插件的工具定义也一并跳过——它们的 `tool_defs()` 会遍历已连接 server，
-    // 把工具塞进 defs 再靠 roster 筛掉会让「都不加载」变成「加载了但不给用」。
+    // 技能作用域：由模式的 `skills` frontmatter 决定（全局目录 + 模式专属目录，或只留几个名字）。
+    // 判据唯一实现在 `skills::resolve_scope`——它同时管住「极简不加载外部」「skills: none」
+    // 「skills: [a,b]」三种收窄，且必须与本函数下发给模型的清单、`execute_use_skill` 的执行
+    // 集合三者同源。三处各判一次必然漂移，症状是「清单里列着但调用被拒」。
+    let scope = crate::skills::resolve_scope(&state.db, cwd, mode);
+    let skill_names: Vec<String> = crate::skills::list_in_dirs(&scope)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     let external = external_enabled(cwd, mode);
-    let skills_dir = crate::skills::resolve_dir(&state.db);
-    let skill_names: Vec<String> = if external {
-        crate::skills::list(&skills_dir)
-            .into_iter()
-            .map(|s| s.name)
-            .collect()
-    } else {
-        Vec::new()
-    };
     let mut defs = state.tools.registered_defs();
     if external {
         defs.extend(state.mcp.tool_defs().await);
@@ -659,11 +678,11 @@ pub(crate) async fn assemble_tool_defs(
     }
     // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task /
     // finish_goal）也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
-    // `use_skill` 的追加判据是「技能清单非空」——不加载外部扩展时清单已为空，自动不追加；
-    // 再叠一道 `external` 只是把话说死（万一将来清单另有来源，这里也不会漏）。
+    // `use_skill` 的追加判据是「技能清单非空」——`skills: none` 或外部扩展关闭时清单已为空，
+    // 自动不追加（模型看不到 `use_skill`，也就不会去试一个注定失败的调用）。
     crate::tool_catalog::append_conditional_defs(
         &mut defs,
-        if external { &skill_names } else { &[] },
+        &skill_names,
         allow_subagents,
         crate::subagent::has_runner(),
         goal_active,
@@ -882,6 +901,11 @@ async fn run_exec(
     // 又要被 `recover_runs` 续跑的旧 run。只判一处时，这些任务的相对路径基准已经失效，
     // 却仍握着写类工具——`write_file` 的 `create_dir_all(parent)` 会把目录骨架静默重建出来。
     let stored_mode = mode;
+    // 模式磁盘布局迁移：本会话的工作区可能不是进程启动时的那个（会话按目录划分），
+    // 因此在这里再跑一次**项目级**迁移——幂等，已迁过的层不做任何事。
+    // 必须在下面任何 `modes::collect`（`CapabilitySnapshot` / `capability_now`）之前：
+    // 否则本轮的边界判定会读到尚未迁移的旧布局（模式看起来「不存在」而回落内置表）。
+    migrate_workspace_modes(&cwd);
     // 能力边界（真正生效的运行模式 + 工作区目录存在性）：**每个工具轮重新确认**，改完立即生效。
     //
     // 曾经的实现是「run 开始时解析一次、整轮冻结」，理由写在 `build_tool_defs` 的文档里：
@@ -1020,7 +1044,8 @@ async fn run_exec(
     // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能 上下文的增强版
     if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
         if m.content.as_deref() == Some(user_content) {
-            m.content = Some(augment_user_content(state, &cwd, user_content));
+            let scope = crate::skills::resolve_scope(&state.db, &cwd, &mode);
+            m.content = Some(augment_user_content(&scope, &cwd, user_content));
         }
     }
 
@@ -1089,7 +1114,15 @@ async fn run_exec(
         // 运行中补入的用户消息：在**轮边界**注入（上一轮 assistant 已完成、工具结果已全部
         // 入库并 push 进 messages/msg_ids，此刻追加 user 消息不会破坏配对与位置对齐）。
         // 绝不插在工具轮中间——那会插进 assistant(tool_calls) 与 tool 结果之间，破坏配对。
-        if !inject_pending_inputs(state, session_id, &cwd, sink, &mut messages, &mut msg_ids) {
+        if !inject_pending_inputs(
+            state,
+            session_id,
+            &cwd,
+            &mode,
+            sink,
+            &mut messages,
+            &mut msg_ids,
+        ) {
             return None; // DB 故障：以 error 收尾
         }
         // 能力边界**每个工具轮重新确认**：改了模式（设置页「模式」分区保存也算）、工作区被删，
@@ -1467,6 +1500,11 @@ async fn execute_tool_round(
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
     let tool_ctx = crate::tools::ToolContext::new(cwd, vision).with_cancel(sink.cancel_receiver());
+    // 技能作用域：与下发侧、上下文段**同一个判据**（`skills::resolve_scope`）。
+    // 执行期必须再算一次而不是信任下发侧：`use_skill` 的名字由模型给出，而作用域可能在
+    // 任务中途被用户改（换了模式定义）。这里算出的集合既是「能读到的技能」也是拒绝文案
+    // 里列出的「可用技能」——两处同源，才不会出现「提示里列了它、调用却说没有」。
+    let skill_scope = crate::skills::resolve_scope(&state.db, cwd, mode);
     let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
     for call in calls {
         let args: serde_json::Value =
@@ -1786,7 +1824,7 @@ async fn execute_tool_round(
             r = async {
                 match resolve_builtin_tool(&tool_name) {
                     Some("use_skill") => Ok(serde_json::to_value(
-                        crate::skills::execute_use_skill(&state.db, &args),
+                        crate::skills::execute_use_skill(&skill_scope, &args),
                     )
                     .unwrap_or_default()),
                     Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
@@ -2199,6 +2237,7 @@ fn inject_pending_inputs(
     state: &AppState,
     session_id: &str,
     cwd: &str,
+    mode: &crate::run_mode::RunMode,
     sink: &RunSink,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
@@ -2233,8 +2272,10 @@ fn inject_pending_inputs(
                 tracing::warn!(run = %sink.run_id(), "回填补入输入关联失败: {e:#}");
             }
         }
-        // 发给模型的是增强版（@文件 / /技能），DB 存原文——与首轮 user 消息的处理一致
-        let enhanced = augment_user_content(state, cwd, &input.content);
+        // 发给模型的是增强版（@文件 / /技能），DB 存原文——与首轮 user 消息的处理一致。
+        // `/技能名` 只能命中本轮作用域内的技能（判据与下发侧同源）。
+        let scope = crate::skills::resolve_scope(&state.db, cwd, mode);
+        let enhanced = augment_user_content(&scope, cwd, &input.content);
         messages.push(ChatMessage {
             role: "user".into(),
             content: Some(enhanced),
@@ -3008,14 +3049,10 @@ pub async fn build_system_prompt(
     // 它同时决定三件事：技能清单段、MCP 连接状态段、插件指令段——三者都是「外部来源的
     // 能力说明」，while 本轮不下发那些工具时留在上下文里只会让模型去试不存在的工具。
     let external = external_enabled(cwd, mode);
-    let skills_dir = crate::skills::resolve_dir(&state.db);
-    let skills = if external {
-        crate::skills::list(&skills_dir) // 默认身份：`.coder/system.md`（优先）→ `.pi/system.md`（pi 兼容）
-                                         // → 全局 `<数据目录>/system.md`（最后兜底）；
-                                         // 都缺失则 None（回退内置 md 身份段）。逐字节稳定，可安全进 system。
-    } else {
-        Vec::new()
-    };
+    // 技能清单：**与工具装配同一个作用域**（`skills::resolve_scope`）。这里若另判一次
+    // （例如只读全局目录），模式专属技能会被列出却不被 `use_skill` 放行——本节与
+    // `assemble_tool_defs` 必须算同一个集合。
+    let skills = crate::skills::list_in_dirs(&crate::skills::resolve_scope(&state.db, cwd, mode));
     let identity = crate::identity::load(cwd);
     // 追加指令：`.coder/system_append.md`（优先）→ `.pi/system_append.md`（pi 兼容）→ 全局
     // `<数据目录>/system_append.md`（最后兜底）；紧跟在「## 身份与目标」段**之后**注入（「## 自定义指令」段）。

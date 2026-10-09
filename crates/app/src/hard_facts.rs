@@ -361,7 +361,7 @@ mod tests {
 
         let skills = crate::skills::list(&dir);
         assert_eq!(skills.len(), 1, "探针技能应被列出");
-        let r = crate::skills::execute_use_skill(&db, &serde_json::json!({ "name": "cap" }));
+        let r = crate::skills::execute_use_skill_global(&db, &serde_json::json!({ "name": "cap" }));
         assert!(r.ok, "探针技能应能加载: {:?}", r.error);
         let out = r.output.expect("use_skill 应返回正文");
 
@@ -512,6 +512,28 @@ mod tests {
         assert!(
             body().contains(format!("{modes_seg}/").as_str()),
             "硬事实缺少数据目录侧全局模式目录 `{modes_seg}/`"
+        );
+        // 模式**容器**的完整形态（`<模式名>/mode.md`）必须是常量而非手抄：
+        // 它是「模式定义在哪」这个事实的全部内容，改了常量而 FACTS 不动会让模型照旧结构
+        // 去找文件（症状是「模型说找不到那个模式」）。
+        //
+        // **必须在「模式：」那一行里断言，且带上前后文**：`mode.md` / `skills` 这两个词
+        // 单独看都会因别处出现而恒真（实测过两轮：把模式容器内那条的 `skills/` 改成 `skillz/`，
+        // 只断言 `` `skills/` `` 仍照绿——FACTS 的「技能：数据目录 `skills/`」一行替它满足了）。
+        // 因此按**整行**判定：取出以「- 模式：」开头的那一行，它必须同时含容器定义文件与专属技能目录。
+        let mode_line = body()
+            .lines()
+            .find(|l| l.starts_with("- 模式："))
+            .unwrap_or_else(|| panic!("FACTS 里找不到以「- 模式：」开头的行"));
+        assert!(
+            mode_line.contains(&format!("<模式名>/{}", crate::modes::MODE_FILE)),
+            "模式那一行必须写明容器内的定义文件 `<模式名>/{}`：{mode_line}",
+            crate::modes::MODE_FILE
+        );
+        assert!(
+            mode_line.contains(&format!("`{}/`", crate::modes::MODE_SKILLS_DIR)),
+            "模式那一行必须写明专属技能目录 `{}/`：{mode_line}",
+            crate::modes::MODE_SKILLS_DIR
         );
         // ③ 数据目录默认位置：改了应用名（`APP_DIR_NAME`），这一行必须跟着改
         let default_dir = format!("%APPDATA%/{}", crate::paths::APP_DIR_NAME);
@@ -923,11 +945,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 防的漂移：模式 frontmatter 的字段名被改（`read_only` / `tools` / `external` / `lock`），
-    /// FACTS 仍列旧键名 —— 用户照 FACTS 写的模式定义会静默失效
+    /// 防的漂移：模式 frontmatter 的字段名被改（`read_only` / `tools` / `external` / `skills` /
+    /// `lock`），FACTS 仍列旧键名 —— 用户照 FACTS 写的模式定义会静默失效
     /// （解析器只 warn 并跳过，模块却照常启动，看不出是「键名写错了」）。
     ///
-    /// 同源方式是**真写一个 .md 再读回来**：拿解析器自己的输出反证这四个键真的被认。
+    /// 同源方式是**真写一个容器再读回来**：拿解析器自己的输出反证这些键真的被认。
     /// 反向对照：把 `modes::parse_file` 里 `frontmatter::value(fm.head, "read_only")`
     /// 临时改成 `"readonly"`，本用例必须变红（`read_only` 会回落成 false）。
     ///
@@ -936,11 +958,12 @@ mod tests {
     #[test]
     fn 事实_模式字段名与解析器同源() {
         let dir = crate::test_support::fresh_temp_dir("facts-mode-keys");
-        let modes_dir = dir.join(crate::modes::MODES_DIR);
-        std::fs::create_dir_all(&modes_dir).expect("建模式目录失败");
+        // 容器布局：`<工作区>/.coder/modes/<模式名>/mode.md`
+        let container = dir.join(crate::modes::MODES_DIR).join("probe");
+        std::fs::create_dir_all(&container).expect("建模式容器失败");
         std::fs::write(
-            modes_dir.join("probe.md"),
-            "---\nname: probe\ndescription: 探针\nread_only: true\ntools: [read_file]\nexternal: false\nlock: true\n---\n正文即专属指令\n",
+            container.join(crate::modes::MODE_FILE),
+            "---\nname: probe\ndescription: 探针\nread_only: true\ntools: [read_file]\nexternal: false\nskills: none\nlock: true\n---\n正文即专属指令\n",
         )
         .expect("写模式定义失败");
 
@@ -952,18 +975,23 @@ mod tests {
             "`tools` 键名漂了"
         );
         assert!(!m.external, "`external` 键名漂了（回落成 true）");
+        assert_eq!(
+            m.skills,
+            crate::modes::ModeSkills::None,
+            "`skills` 键名漂了（回落成 all）"
+        );
         assert!(m.lock, "`lock` 键名漂了");
         assert_eq!(m.prompt.trim(), "正文即专属指令", "正文应原样作为专属指令");
 
         // FACTS 必须列出同一批键名
-        for key in ["read_only", "tools", "external", "lock"] {
+        for key in ["read_only", "tools", "external", "skills", "lock"] {
             assert!(
                 body().contains(key),
                 "硬事实缺少模式 frontmatter 字段 `{key}`"
             );
         }
         assert!(
-            body().contains(".coder/modes/*.md"),
+            body().contains(".coder/modes/"),
             "硬事实必须写明模式定义位置"
         );
         // 已删除的键不得留在 FACTS 里：模型照它写会被安静忽略，然后它以为「配置生效了」
@@ -1116,7 +1144,7 @@ mod tests {
     /// 限制构造把两种情形合并（把「没写」也当成空名单，或反之）—— 后果是所有没声明 `tools`
     /// 的模式突然什么工具都用不了（或一个本该全拒的模式变成全放开）。
     ///
-    /// 同源方式：真写两个 `.md`（一个不写 `tools`、一个写 `tools: []`），
+    /// 同源方式：真写两个**容器**（一个不写 `tools`、一个写 `tools: []`），
     /// 拿解析器输出 + `Mode::restriction()` 的实际判定去要求 FACTS 的同一句话。
     /// 反向对照：把 `modes::parse_file` 里 `frontmatter::value(fm.head, "tools").map(...)`
     /// 改成 `.unwrap_or_default()`（使缺失不再表达 `None`），本用例必须变红。
@@ -1124,17 +1152,16 @@ mod tests {
     fn 事实_模式tools语义与限制构造同源() {
         let dir = crate::test_support::fresh_temp_dir("facts-mode-tools");
         let modes_dir = dir.join(crate::modes::MODES_DIR);
-        std::fs::create_dir_all(&modes_dir).expect("建模式目录失败");
-        std::fs::write(
-            modes_dir.join("omitted.md"),
-            "---\nname: omitted\n---\n正文\n",
-        )
-        .expect("写模式定义失败");
-        std::fs::write(
-            modes_dir.join("empty.md"),
-            "---\nname: empty\ntools: []\n---\n正文\n",
-        )
-        .expect("写模式定义失败");
+        // 容器布局：每个模式一个目录 + `mode.md`
+        for (name, frontmatter) in [("omitted", ""), ("empty", "tools: []\n")] {
+            let container = modes_dir.join(name);
+            std::fs::create_dir_all(&container).expect("建模式容器失败");
+            std::fs::write(
+                container.join(crate::modes::MODE_FILE),
+                format!("---\nname: {name}\n{frontmatter}---\n正文\n"),
+            )
+            .expect("写模式定义失败");
+        }
         let cwd = dir.to_string_lossy().into_owned();
 
         // ① 没写 `tools` → `None` → 不裁剪（任意工具都放行）

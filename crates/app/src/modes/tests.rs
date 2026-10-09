@@ -8,8 +8,12 @@ fn tmp_dir(tag: &str) -> std::path::PathBuf {
     crate::test_support::fresh_temp_dir(&format!("modes-{tag}"))
 }
 
+/// 写一份模式定义。**参数是容器目录名**（= 模式名），传 `<名字>.md` 也接受（自动去后缀）。
+///
+/// 去后缀是为了让上百处历史调用点不必逐个改写；**新写的测试请直接传模式名**。
 fn write_mode(dir: &Path, file: &str, content: &str) {
-    let p = dir.join(MODES_DIR).join(file);
+    let name = file.strip_suffix(".md").unwrap_or(file);
+    let p = dir.join(MODES_DIR).join(name).join(MODE_FILE);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, content).unwrap();
 }
@@ -75,8 +79,12 @@ fn 各模式专属指令互不重复() {
 ///
 /// 它**不是只读模式**（`read_only = false`）：roster 里含写类与执行类工具，
 /// 能力边界完全由这份白名单给出。
+///
+/// 持 `ENV_LOCK`：`get(NO_WS, ..)` 会读进程级的 `CODER_DATA_DIR`（见
+/// `只读模式拒写类而极简靠白名单` 的同类说明——不持锁会读到别的用例临时指向的数据目录）。
 #[test]
 fn 极简roster限定能力() {
+    let _env = crate::paths::EnvGuard::lock_now();
     let m = get(NO_WS, preset::MINIMAL).expect("minimal 必须存在");
     assert!(!m.read_only, "极简不是只读：靠 roster 限定能力");
     let tools = m.tools.as_ref().expect("极简必须是白名单");
@@ -166,8 +174,15 @@ fn 内置roster只含真实工具() {
 /// 两者的分工：`plan` 靠 `read_only` 抽掉写类（roster 是全量）；极简靠 **roster 白名单**
 /// 限定能力（它名单里就有 `write_file` / `edit_file`）。把极简也标成 `read_only` 会让
 /// 「极简能改文件」这个用户可见契约失效（名单里的写类工具会被 deny 掉）。
+///
+/// **必须持 `ENV_LOCK`**：本用例经 `get(NO_WS, ..)` → `paths::modes_dir()` 读**进程级**的
+/// `CODER_DATA_DIR`。不持锁时，并行的 `with_global_modes` 用例可以在中途把该变量指向自己的
+/// 临时数据目录，而那个目录里可能正好有一份全局 `minimal` 覆盖（`全局层覆盖内置模式` 就写它）
+/// —— 于是本用例会读到**别人的**模式定义并失败。实测过这个失败（「极简必须放行 write_file」），
+/// 症状正是「单独跑绿、全量跑红」。持锁后本用例与那些用例互斥，读到的一定是自己的环境。
 #[test]
 fn 只读模式拒写类而极简靠白名单() {
+    let _env = crate::paths::EnvGuard::lock_now();
     let p = get(NO_WS, preset::PLAN).unwrap();
     assert!(p.read_only, "plan 必须只读");
     for banned in crate::run_mode::MUTATING_TOOLS {
@@ -206,6 +221,7 @@ fn 只读模式拒写类而极简靠白名单() {
 /// 自定义 `.coder/modes/plan.md` 同名覆盖后它转为对外提供（`internal = false`）。
 #[test]
 fn 内部模式不对外提供但可被工作区收回() {
+    let _env = crate::paths::EnvGuard::lock_now();
     let all = names(NO_WS);
     assert!(all.iter().any(|n| n == preset::PLAN), "判据面必须认得 plan");
     let shown = selectable_names(NO_WS);
@@ -237,6 +253,7 @@ fn 内部模式不对外提供但可被工作区收回() {
 /// 极简不加载外部扩展（MCP / 插件 / 技能）；其余内置模式照常加载。
 #[test]
 fn 极简不加载外部扩展() {
+    let _env = crate::paths::EnvGuard::lock_now();
     let m = get(NO_WS, preset::MINIMAL).unwrap();
     assert!(!m.external, "极简必须声明 external=false");
     for name in [preset::DEFAULT, preset::PLAN] {
@@ -293,6 +310,54 @@ fn 显式name优先于文件名() {
     write_mode(&dir, "file-name.md", "---\nname: real-name\n---\n正文。\n");
     assert!(get(dir.to_str().unwrap(), "real-name").is_some());
     assert!(get(dir.to_str().unwrap(), "file-name").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 容器布局的不变量：**模式名取自容器目录名**（文件恒为 `mode.md`），
+/// `Mode::file` 指向容器内的定义文件，专属技能目录由它推导出来。
+///
+/// 反向对照：把 `parse_container` 里的 `parse_file(&path, origin, &fallback_name)` 换成
+/// 传 `""`（或改回从文件名取名字），本用例的模式名与 `file` 断言即变红。
+#[test]
+fn 模式名取自容器目录名且专属技能目录可推导() {
+    let dir = tmp_dir("container");
+    // 目录名 = 模式名，定义文件恒为 mode.md；目录名不合法则整个容器被跳过
+    write_mode(&dir, "my-mode", "---\ndescription: 容器模式\n---\n正文。\n");
+    let cwd = dir.to_str().unwrap();
+    let m = get(cwd, "my-mode").expect("容器目录名即模式名");
+
+    let file = m.file.as_deref().expect("文件定义必须带 file");
+    assert!(
+        file.ends_with("mode.md"),
+        "定义文件必须是容器内的 mode.md: {file}"
+    );
+    assert!(
+        file.replace('\\', "/").ends_with("my-mode/mode.md"),
+        "容器路径必须含模式名目录: {file}"
+    );
+    assert_eq!(
+        crate::skills::mode_skills_dir_of(m.file.as_deref().map(std::path::Path::new)),
+        Some(dir.join(MODES_DIR).join("my-mode").join("skills")),
+        "专属技能目录必须落在同一容器内"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 容器里没有 `mode.md`（用户手工建的半成品目录）→ 整体跳过，不影响其余模式。
+///
+/// 反向对照：把 `parse_container` 里那条 `if !path.is_file() { return Err(..) }` 去掉，
+/// 本用例会因为「空目录被当成模式」而拿到一个名字来自目录、内容全默认的假模式。
+#[test]
+fn 容器缺mode文件时被跳过() {
+    let dir = tmp_dir("container-empty");
+    std::fs::create_dir_all(dir.join(MODES_DIR).join("halfbaked")).unwrap();
+    write_mode(&dir, "good", "---\ndescription: 好的\n---\n正文。\n");
+    let cwd = dir.to_str().unwrap();
+    assert!(get(cwd, "good").is_some(), "其余模式不受影响");
+    assert!(
+        get(cwd, "halfbaked").is_none(),
+        "缺 mode.md 的目录不得被当成模式"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -390,9 +455,10 @@ fn with_global_modes(tag: &str) -> (std::path::PathBuf, crate::paths::EnvGuard) 
     (dir, guard)
 }
 
-/// 写一个全局模式文件（`<数据目录>/modes/<file>`）。
+/// 写一份**全局层**模式定义。参数是容器目录名（= 模式名），传 `<名字>.md` 也接受（自动去后缀）。
 fn write_global(file: &str, content: &str) {
-    let p = crate::paths::modes_dir().join(file);
+    let name = file.strip_suffix(".md").unwrap_or(file);
+    let p = crate::paths::modes_dir().join(name).join(MODE_FILE);
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, content).unwrap();
 }

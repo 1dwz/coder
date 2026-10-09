@@ -62,8 +62,7 @@ use crate::modes::ModeOrigin;
 
 use super::respond::{bad_request, error_response};
 
-/// 模式定义文件的扩展名 / 临时文件后缀（见模块文档第 3 条）。
-const MODE_EXT: &str = "md";
+/// 临时文件后缀（见模块文档第 3 条）：`mode.md.tmp`。
 const TMP_SUFFIX: &str = ".md.tmp";
 
 /// 查询参数（`GET` 与 `DELETE` 共用）。
@@ -160,14 +159,36 @@ fn scope_dir(target: &Target) -> PathBuf {
     }
 }
 
+/// 该模式的**容器目录**（`<层>/modes/<模式名>/`）：定义文件与专属技能都住在它里面。
+///
+/// 容器是模式在磁盘上的完整单元——`mode.md`（定义）+ `skills/`（专属技能，可选）。
+/// 两处都从本函数派生，因此「定义在哪」与「专属技能在哪」永远不会分叉。
+fn mode_container_in(target: &Target, name: &str) -> PathBuf {
+    scope_dir(target).join(name)
+}
+
 /// 该模式在指定层级下的**定义文件**路径（不判断是否存在；项目级才用 `cwd`）。
 fn mode_file_in(target: &Target, name: &str) -> PathBuf {
-    scope_dir(target).join(format!("{name}.{MODE_EXT}"))
+    mode_container_in(target, name).join(crate::modes::MODE_FILE)
 }
 
 /// 该模式在指定层级下的**临时**写入路径（先写它再 rename，见模块文档第 3 条）。
+///
+/// 落在**容器内**而不是 `.coder/modes/` 根：与目标同目录才能保证 rename 是同一文件系统上的
+/// 原子替换（跨卷 rename 会失败），也避免根目录里出现以 `.tmp` 结尾的散落文件。
+/// 名字以 `.md.tmp` 结尾，而 `modes::scan_dir` 只收**目录**并只认容器内的 `mode.md`，
+/// 因此残留的 tmp 不会变成幽灵模式。
 fn mode_tmp_file_in(target: &Target, name: &str) -> PathBuf {
-    scope_dir(target).join(format!("{name}{TMP_SUFFIX}"))
+    mode_container_in(target, name).join(format!("{}{TMP_SUFFIX}", crate::modes::MODE_FILE))
+}
+
+/// 该模式的**专属技能目录**（`<层>/modes/<模式名>/skills/`）。
+///
+/// 与 `crate::skills::mode_skills_dir_of` 同源关系：那边按**定义文件路径**推目录（读侧，
+/// 因为定义来自 `modes::collect` 的解析结果），这边按**层级 + 名字**推（写侧，此刻可能
+/// 还没有文件）。两条都落在容器内，因此**定义的落点与专属技能的落点永不分离**。
+fn mode_skills_dir_in(target: &Target, name: &str) -> PathBuf {
+    mode_container_in(target, name).join(crate::modes::MODE_SKILLS_DIR)
 }
 
 /// 该模式在某一层级是否有定义文件。
@@ -215,6 +236,9 @@ fn mode_json(cwd: &str, m: &crate::modes::Mode, include_prompt: bool) -> serde_j
         "tools": m.tools,
         // `external = false`：该模式不加载 MCP / 插件 / 技能。
         "external": m.external,
+        // 技能加载策略：`"all"` / `"none"` / 名字数组（三态各自可辨）。
+        // 走 `ModeSkills::to_json` 单点转换——手写一遍 match 必然与解析侧漂移。
+        "skills": m.skills.to_json(),
         "lock": m.lock,
         "builtin": m.builtin,
         "has_prompt": !m.prompt.trim().is_empty(),
@@ -460,6 +484,14 @@ pub(super) struct ModePut {
     /// 缺省 `true`（不写 = 照常加载外部扩展），与解析侧同口径。
     #[serde(default)]
     external: Option<bool>,
+    /// 技能加载策略（`skills:` 行）：**三态**——缺字段 = 不写该行（= `all`，全局 + 模式专属）；
+    /// `"none"` = 一个都不加载；数组 = 只加载这些名字。
+    ///
+    /// 用 `serde_json::Value` 而非枚举：`null` 与缺字段必须**同义**（都表示「保持缺省的 all」），
+    /// 而派生反序列化会把 `null` 交给枚举去解析并失败——前端把未选择的状态序列化成 `null`
+    /// 是常见写法，那会让「清空技能设置」变成一个 400。
+    #[serde(default)]
+    skills: Option<serde_json::Value>,
     #[serde(default)]
     lock: Option<bool>,
     /// **三态**：缺字段 / `null` = 不写 `tools:` 行（不裁剪）；`[]` = 白名单为空；数组 = 白名单。
@@ -468,6 +500,56 @@ pub(super) struct ModePut {
     /// 专属系统指令正文。
     #[serde(default)]
     prompt: Option<String>,
+}
+
+/// 把 `skills` 入参归一成**要写进文件的字面值**（`None` = 不写该行 = 缺省 `all`）。
+///
+/// 三种入参形态都收：`"all"` / `"none"` / 名字数组；`null` 与缺字段都是「不写该行」。
+/// 非法形态（数字、对象、空串）一律报错而**不静默降级**——静默降级会让用户在界面上
+/// 选了一项、保存成功，而实际生效的是另一项（正是本仓反复出现的失效形态）。
+pub(super) fn skills_line_value(raw: Option<&serde_json::Value>) -> Result<Option<String>, String> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("all") {
+            return Ok(None); // `all` 是缺省值 → 不写该行，文件与老定义逐字一致
+        }
+        if t.eq_ignore_ascii_case("none") {
+            return Ok(Some("none".to_string()));
+        }
+        // 单个名字也接受（界面若把「只有一项」序列化成字符串，不该 400）
+        if !t.is_empty() && !t.contains(['\n', '\r', ',']) {
+            return Ok(Some(flat_value(t)));
+        }
+        return Err(format!(
+            "skills 取值不合法：{t:?}（只支持 \"all\" / \"none\" / 名字数组）"
+        ));
+    }
+    let Some(arr) = v.as_array() else {
+        return Err("skills 只能是 \"all\" / \"none\" / 名字数组".to_string());
+    };
+    let names: Vec<String> = arr
+        .iter()
+        .map(|x| {
+            x.as_str()
+                .map(flat_value)
+                .ok_or_else(|| "skills 数组项必须是字符串（技能名）".to_string())
+        })
+        .collect::<Result<Vec<String>, String>>()?
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        // 空数组 = 「一个都不要」→ 写成 `none`（两者同义，但只留一种字面值，
+        // 免得读回时 `[]` 与 `none` 两条路径各判一次）。
+        return Ok(Some("none".to_string()));
+    }
+    Ok(Some(format!("[{}]", names.join(", "))))
 }
 
 /// 工具名字符集的公共入口：`check_name` 管模式名，这里管**白名单项**。
@@ -595,6 +677,8 @@ fn render_mode_file(put: &ModePut, name: &str) -> Result<String, String> {
     if let Some(tools) = &put.tools {
         validate_tools(tools)?;
     }
+    // `skills` 行：三态归一后单点渲染（同一函数也负责拒绝非法形态）。
+    let skills_value = skills_line_value(put.skills.as_ref())?;
     // `tools` 行：值与分隔符都要过 `flat_value`（名字里的换行同样会顶出键）。
     let tools_line = match &put.tools {
         None => String::new(),
@@ -607,8 +691,12 @@ fn render_mode_file(put: &ModePut, name: &str) -> Result<String, String> {
             format!("tools: [{}]\n", cleaned.join(", "))
         }
     };
+    let skills_line = match &skills_value {
+        None => String::new(),
+        Some(v) => format!("skills: {v}\n"),
+    };
     Ok(format!(
-        "---\nname: {name}\ndescription: {description}\nread_only: {}\nexternal: {}\nlock: {}\n{tools_line}---\n\n{prompt}\n",
+        "---\nname: {name}\ndescription: {description}\nread_only: {}\nexternal: {}\nlock: {}\n{skills_line}{tools_line}---\n\n{prompt}\n",
         put.read_only.unwrap_or(false),
         put.external.unwrap_or(true),
         put.lock.unwrap_or(false),
@@ -644,9 +732,10 @@ pub(super) async fn put_mode(
         Ok(b) => b,
         Err(e) => return bad_request(e),
     };
-    let dir = scope_dir(&target);
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return bad_request(format!("无法创建模式目录 {}: {e}", dir.display()));
+    // 建的是**容器目录**（不是层目录）：容器里放定义文件与专属技能，层目录本身可能还不存在。
+    let container = mode_container_in(&target, &name);
+    if let Err(e) = std::fs::create_dir_all(&container) {
+        return bad_request(format!("无法创建模式目录 {}: {e}", container.display()));
     }
     let tmp = mode_tmp_file_in(&target, &name);
     let target_file = mode_file_in(&target, &name);
@@ -706,6 +795,28 @@ pub(super) async fn delete_mode(
     if let Err(e) = std::fs::remove_file(&target_file) {
         return bad_request(format!("删除失败 {}: {e}", target_file.display()));
     }
+    // 定义文件已删 → 该模式在本层消失，**其专属技能目录一并移除**。
+    //
+    // 为什么连带删：专属技能只对这一个模式生效（读侧按容器定位，见
+    // `skills::mode_skills_dir_of`）。留下它就是一个**没有任何模式能读到**的孤儿目录——
+    // 用户删掉模式后，磁盘上仍留着一堆他看不到、也想不起来源的技能。
+    // 只删空目录（`remove_dir`）而不是递归删：容器里若还有用户自己放的东西（例如他手写的
+    // 其他文件），删空失败就保留，宁可留一个空壳也不静默删掉用户没让我们删的内容。
+    let skills_dir = mode_skills_dir_in(&target, &name);
+    if skills_dir.is_dir() {
+        match std::fs::remove_dir(&skills_dir) {
+            Ok(()) => tracing::info!(
+                dir = %skills_dir.display(),
+                "模式专属技能目录为空，已随定义一并删除"
+            ),
+            Err(e) => tracing::info!(
+                dir = %skills_dir.display(),
+                "模式专属技能目录非空或无法删除，已保留: {e}"
+            ),
+        }
+    }
+    // 容器目录本身也只在空了才移除（否则会连带删掉刚保留下来的内容）。
+    let _ = std::fs::remove_dir(mode_container_in(&target, &name));
     tracing::info!(
         scope = target.scope_label(),
         name = %name,
@@ -745,6 +856,16 @@ mod tests {
         mode_file_in(&Target::Project(cwd.to_string()), name)
     }
 
+    /// 把渲染出的定义写进该容器（**建父目录**：容器布局下 `mode.md` 的父目录可能还不存在）。
+    ///
+    /// 测试里直接 `std::fs::write(mode_file(..))` 会因父目录缺失而 `NotFound`——
+    /// 那是容器布局带来的新前置条件，不是被测逻辑的问题。
+    fn write_rendered(cwd: &str, name: &str, body: &str) {
+        let f = mode_file(cwd, name);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, body).unwrap();
+    }
+
     /// 测试用：项目级查询参数（`scope: None` = 缺省项目级）。
     fn proj_query(cwd: &str) -> ModeQuery {
         ModeQuery {
@@ -774,6 +895,7 @@ mod tests {
             description: None,
             read_only: None,
             external: None,
+            skills: None,
             lock: None,
             tools: None,
             prompt: None,
@@ -819,8 +941,7 @@ mod tests {
             "rust",
         )
         .unwrap();
-        let file = mode_file(cwd, "rust");
-        std::fs::write(&file, &body).unwrap();
+        write_rendered(cwd, "rust", &body);
 
         let m = crate::modes::get(cwd, "rust").expect("应能读回");
         assert_eq!(
@@ -853,7 +974,7 @@ mod tests {
         for (name, tools) in [("omit", None), ("nullish", None)] {
             let body = render_mode_file(&mk(tools), name).unwrap();
             assert!(!body.contains("tools:"), "不裁剪时不得写 tools 行: {body}");
-            std::fs::write(mode_file(cwd, name), &body).unwrap();
+            write_rendered(cwd, name, &body);
             assert!(
                 crate::modes::get(cwd, name).unwrap().tools.is_none(),
                 "{name}: 应读回「不裁剪」"
@@ -861,7 +982,7 @@ mod tests {
         }
         // `[]` → 白名单为空 → 全拒（**不等于**不裁剪）
         let body = render_mode_file(&mk(Some(Vec::new())), "empty").unwrap();
-        std::fs::write(mode_file(cwd, "empty"), &body).unwrap();
+        write_rendered(cwd, "empty", &body);
         let m = crate::modes::get(cwd, "empty").unwrap();
         assert_eq!(m.tools.as_deref(), Some(&[][..]), "空数组必须读回空白名单");
         assert!(m.blocked("read_file"), "空白名单必须全拒");
@@ -871,7 +992,7 @@ mod tests {
             "some",
         )
         .unwrap();
-        std::fs::write(mode_file(cwd, "some"), &body).unwrap();
+        write_rendered(cwd, "some", &body);
         assert_eq!(
             crate::modes::get(cwd, "some").unwrap().tools.as_deref(),
             Some(&["read_file".to_string(), "list_dir".to_string()][..])
@@ -961,7 +1082,7 @@ mod tests {
             "wild",
         )
         .unwrap();
-        std::fs::write(mode_file(cwd, "wild"), &body).unwrap();
+        write_rendered(cwd, "wild", &body);
         let m = crate::modes::get(cwd, "wild").expect("应能读回");
         assert_eq!(
             m.tools.as_deref(),
@@ -1185,7 +1306,7 @@ mod tests {
             "inj1",
         )
         .unwrap();
-        std::fs::write(mode_file(cwd, "inj1"), &body).unwrap();
+        write_rendered(cwd, "inj1", &body);
         let m = crate::modes::get(cwd, "inj1").expect("应能读回");
         assert_eq!(m.name, "inj1", "name 不得被 description 里的内容篡改");
         assert!(
@@ -1314,7 +1435,9 @@ mod tests {
         .await;
         assert_eq!(res.status(), StatusCode::OK);
         // 落盘在数据目录，不落在工作区
-        let gfile = Path::new(&global_dir).join("gmode.md");
+        let gfile = Path::new(&global_dir)
+            .join("gmode")
+            .join(crate::modes::MODE_FILE);
         assert!(gfile.exists(), "全局定义必须落在 {}", gfile.display());
         assert!(
             !mode_file(&cwd, "gmode").exists(),
@@ -1344,7 +1467,10 @@ mod tests {
         let (data, global_dir, _guard) = with_global_dir("del-scope");
         let ws = tmp_ws("del-scope-ws");
         let cwd = ws.to_str().unwrap().to_string();
-        let gfile = Path::new(&global_dir).join("both.md");
+        let gfile = Path::new(&global_dir)
+            .join("both")
+            .join(crate::modes::MODE_FILE);
+        std::fs::create_dir_all(gfile.parent().unwrap()).unwrap();
         std::fs::write(&gfile, "---\ndescription: 全局\n---\nG\n").unwrap();
         let pfile = mode_file(&cwd, "both");
         std::fs::create_dir_all(pfile.parent().unwrap()).unwrap();
@@ -1445,6 +1571,8 @@ mod tests {
     }
 
     /// 建一份**项目级**自定义模式定义（不碰全局层，因此本组用例与 `%APPDATA%` 内容无关）。
+    ///
+    /// `name` 是模式名（= 容器目录名）；定义落在 `<cwd>/.coder/modes/<name>/mode.md`。
     fn write_mode(cwd: &str, name: &str, body: &str) -> PathBuf {
         let p = mode_file(cwd, name);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();

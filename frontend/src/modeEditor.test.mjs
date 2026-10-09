@@ -11,6 +11,8 @@ import {
   canDelete,
   canEdit,
   scopeOfSource,
+  skillsDraft,
+  modeDraftFrom,
   editableInScope,
   classifyEntry,
   isWildcardEntry,
@@ -22,7 +24,6 @@ import {
   PROMPT_MAX_BYTES,
   promptBytes,
   promptTooLong,
-  modeDraftFrom,
 } from './modeEditor.js'
 
 const cases = []
@@ -338,8 +339,63 @@ t('模式草稿与 payload 不得再带 subagent_mode', () => {
   // 回归：模式草稿的字段集固定，多一个字段就是有人加回来了
   assert.deepEqual(
     Object.keys(modeDraft({})).sort(),
-    ['description', 'external', 'lock', 'name', 'prompt', 'read_only', 'tools', 'toolsMode'],
+    ['description', 'external', 'lock', 'name', 'prompt', 'read_only', 'skills', 'skillsMode', 'tools', 'toolsMode'],
   )
+})
+
+// ---------------- 技能三态（skills） ----------------
+//
+// 背景：模式可以「不加载技能」或「只要指定的几个技能」，另外还有一个**模式专属技能目录**
+// （磁盘上的容器内 `skills/`，由后端按定义文件位置推导，不在定义文件里）。
+// 这三态必须端到端保真：映错一态的症状是「界面上选了一项、保存成功，而实际生效的是另一项」。
+
+t('skillsDraft：三态解析，未知取值一律按「全部」', () => {
+  assert.deepEqual(skillsDraft('all'), { skillsMode: 'all', skills: [] })
+  assert.deepEqual(skillsDraft(undefined), { skillsMode: 'all', skills: [] })
+  assert.deepEqual(skillsDraft(null), { skillsMode: 'all', skills: [] })
+  assert.deepEqual(skillsDraft('none'), { skillsMode: 'none', skills: [] })
+  assert.deepEqual(skillsDraft(['git', 'deploy']), { skillsMode: 'only', skills: ['deploy', 'git'] })
+  // 无法识别的取值必须按 all（缺省语义）：显示成「不加载」会让用户以为技能被关掉了，
+  // 而实际它们仍会被加载——与后端「写坏的 skills 键按 all 处理」同向。
+  assert.deepEqual(skillsDraft('不是合法值'), { skillsMode: 'all', skills: [] })
+  assert.deepEqual(skillsDraft(42), { skillsMode: 'all', skills: [] })
+})
+
+t('modeDraft：skills 三态各自保真（不得把 none / 数组压成 all）', () => {
+  assert.equal(modeDraft({ name: 'x', skills: 'all' }).skillsMode, 'all')
+  assert.equal(modeDraft({ name: 'x', skills: 'none' }).skillsMode, 'none')
+  const only = modeDraft({ name: 'x', skills: ['b', 'a'] })
+  assert.equal(only.skillsMode, 'only')
+  assert.deepEqual(only.skills, ['a', 'b'], '名字应归一排序（与 tools 同口径）')
+})
+
+t('modePayload：skills 三态各自送对形态', () => {
+  assert.equal(modePayload({ skillsMode: 'all' }).skills, 'all')
+  assert.equal(modePayload({ skillsMode: 'none' }).skills, 'none')
+  assert.deepEqual(modePayload({ skillsMode: 'only', skills: ['b', 'a'] }).skills, ['a', 'b'])
+  // 缺 skillsMode 时按 all（默认值本身），不得送一个会被后端拒绝的空数组
+  assert.equal(modePayload({}).skills, 'all')
+})
+
+t('modeDirty：skills 三态变化算改动，顺序不算', () => {
+  const base = { description: 'd', skills: 'none' }
+  assert.equal(modeDirty(base, { description: 'd', skillsMode: 'none' }), false)
+  assert.equal(modeDirty(base, { description: 'd', skillsMode: 'all' }), true, 'none → all 是改动')
+  assert.equal(modeDirty({ description: 'd', skills: ['a', 'b'] }, { description: 'd', skillsMode: 'only', skills: ['b', 'a'] }), false, '顺序不算改动')
+  assert.equal(modeDirty({ description: 'd', skills: ['a'] }, { description: 'd', skillsMode: 'only', skills: ['a', 'b'] }), true, '增删算改动')
+  // skillsMode 未定义 = 跟随基线（与 toolsMode 同一取舍：缺键不得被当成有改动）
+  assert.equal(modeDirty(base, { description: 'd' }), false)
+})
+
+t('modeDraftFrom：技能字段被复制，且不共享数组引用', () => {
+  const src = { name: 'a', skills: ['x', 'y'], tools: ['read_file'] }
+  const d = modeDraftFrom(src, 'b')
+  assert.equal(d.skillsMode, 'only')
+  assert.deepEqual(d.skills, ['x', 'y'])
+  d.skills.push('z')
+  d.tools.push('write_file')
+  assert.deepEqual(src.skills, ['x', 'y'], '技能数组不得与模板共享引用')
+  assert.deepEqual(src.tools, ['read_file'], '工具数组不得与模板共享引用')
 })
 
 t('modeDraftFrom：复制行为字段、不复制描述，且不共享数组引用', () => {

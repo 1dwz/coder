@@ -50,9 +50,102 @@ use crate::tools::restriction::ToolRestriction;
 /// 项目级模式定义目录（相对工作区根）。全局层的落点见 [`crate::paths::modes_dir`]。
 pub const MODES_DIR: &str = ".coder/modes";
 
+mod migrate;
+
+pub use migrate::migrate_all;
+
+/// 容器内模式定义的文件名（`<层>/modes/<模式名>/mode.md`）。
+///
+/// **为什么是固定名而不是 `<模式名>.md`**：目录名已经是模式名，文件再叫一遍毫无信息量；
+/// 固定名让「容器」这个概念在磁盘上可见（`modes/rust/` 里一眼就是 `mode.md` + `skills/`），
+/// 也让目录改名不会导致「定义还在、解析不到」（定义名从**目录名**取，见 [`parse_file`]）。
+pub const MODE_FILE: &str = "mode.md";
+
+/// 容器内模式专属技能目录名（`<层>/modes/<模式名>/skills/`）。
+///
+/// 每个子目录 = 一个技能，内含 `SKILL.md`，格式与全局技能目录**完全一致**
+/// （`<数据目录>/skills/<技能名>/SKILL.md`）——同一个解析器，不引入第二种技能形态。
+pub const MODE_SKILLS_DIR: &str = "skills";
+
 /// 单份模式定义正文（专属系统指令）的截断字节（UTF-8 边界安全）。
 /// 与身份文件同一量级：32 KiB 足够写清「怎么干活」，再长就该进 `.coder/rules/`。
 pub const PER_MODE_PROMPT_MAX_BYTES: usize = 32 * 1024;
+
+/// 模式的技能加载策略（frontmatter 键 `skills`）。
+///
+/// 与 `tools` 的三态**刻意不同**：`tools` 是「名单外一律不许用」的绝对白名单，
+/// 而技能的常见需求是「在全局技能之上再挂一份本模式专用的」——所以缺省是
+/// **全都要**（全局 + 模式专属），只有显式写 `none` 或写了数组才收窄。
+///
+/// | frontmatter | 取值 | 加载 |
+/// |---|---|---|
+/// | 缺失 / `all` / `true` / `yes` / `on` | [`ModeSkills::All`] | 全局目录 + 模式专属目录 |
+/// | `none` / `false` / `no` / `off` | [`ModeSkills::None`] | 一个都不加载 |
+/// | 数组，如 `[git, deploy]` | [`ModeSkills::Only`] | 只加载这些名字（来源不限） |
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ModeSkills {
+    /// 全局 + 模式专属目录里的全部技能。**这是缺省**（`#[default]`）：老定义没有这个键，
+    /// 升级后行为必须一字不变。
+    #[default]
+    All,
+    /// 一个都不加载（技能清单段与 `use_skill` 都不出现）。
+    None,
+    /// 只加载这些名字的技能。
+    Only(Vec<String>),
+}
+
+impl ModeSkills {
+    /// 对外 JSON 形态（API 的 `skills` 字段）：`"all"` / `"none"` / 名字数组。
+    ///
+    /// 数组用 `Vec<String>` 而非 `serde_json::Value`——前端要按「三种取值分别渲染」
+    /// 判断（`Array.isArray`），返回 `null` 或字符串都会让它走进错误分支。
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            ModeSkills::All => serde_json::Value::String("all".into()),
+            ModeSkills::None => serde_json::Value::String("none".into()),
+            ModeSkills::Only(v) => serde_json::Value::Array(
+                v.iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// 是否与 `all`（缺省）等价——界面据此把「什么都没写」显示成「全部」。
+    #[allow(dead_code)] // 文档化的判定口，当前调用方只有测试与界面语义对照
+    pub fn is_all(&self) -> bool {
+        matches!(self, ModeSkills::All)
+    }
+}
+
+/// frontmatter 的 `skills` 键解析（唯一实现，设置页与手写文件同口径）。
+///
+/// 判定顺序很重要：**先看是不是布尔字面值**（`none`/`false` 要当「不加载」而不是
+/// 当成一个名叫 `none` 的技能名），再看是不是列表。两者都不像时按 [`ModeSkills::All`]
+/// 处理并告警——与 `modes::scan_dir` 的「坏文件逐项跳过而非整体消失」同一取向：
+/// 一个写坏的键不该让整个模式定义作废。
+pub fn parse_skills(head: &str) -> ModeSkills {
+    let Some(raw) = crate::frontmatter::value(head, "skills") else {
+        return ModeSkills::All;
+    };
+    let v = raw.trim();
+    if v.eq_ignore_ascii_case("all") || truthy(v) {
+        return ModeSkills::All;
+    }
+    if v.eq_ignore_ascii_case("none") || falsy(v) {
+        return ModeSkills::None;
+    }
+    // 列表形态：`[a, b]` 与 `a, b` 都支持（frontmatter::list 已统一）。
+    let names: Vec<String> = crate::frontmatter::list(head, "skills")
+        .into_iter()
+        .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return ModeSkills::All;
+    }
+    ModeSkills::Only(names)
+}
 
 /// 拒绝改写内置模式定义时的统一文案（界面与 API 共用同一句话，避免两处各写一版）。
 pub fn builtin_readonly_message(name: &str) -> String {
@@ -83,7 +176,15 @@ pub struct Mode {
     /// `false` = 本模式只用内置 roster 里的工具，外部来源一概**不接入**（不下发、不注入
     /// 相关上下文段、连「试着连一下」都不做）。极简模式据此表达「不加载 MCP / 插件 / 技能」。
     /// 工作区 `.md` 用 `external: false` 声明；缺省 `true`。
+    ///
+    /// **与 `skills` 是两条轴、且有先后**：`external = false` 更早——技能连目录都不扫；
+    /// `skills` 只在 `external = true` 时起作用，收窄「扫哪些目录、留哪些名字」。
     pub external: bool,
+    /// 技能的加载策略（frontmatter 键 `skills`）：全部 / 不加载 / 只要这几个名字。
+    ///
+    /// 缺省 [`ModeSkills::All`]（全局 + 模式专属目录）。见 [`ModeSkills`] 与
+    /// [`crate::skills::resolve_scope`]。
+    pub skills: ModeSkills,
     /// 专属系统指令（注入 context 段）。空 = 不注入。
     pub prompt: String,
     /// true = 该模式**会话级锁定**：会话首次提交后不可再改。
@@ -107,6 +208,13 @@ pub struct Mode {
     /// `source` 回答「这份定义此刻从哪个 `.md` 读来」（或没有文件 = 内置表）。
     /// 工作区写一份 `minimal.md` 覆盖后 `source = Project` 而 `builtin` 仍为 true。
     pub origin: ModeOrigin,
+    /// 该定义所在的**文件**绝对路径（`None` = 内置表，无文件）。
+    ///
+    /// 用途：算出**模式专属技能目录**（与定义同层的 `<模式名>/skills/`，见
+    /// [`crate::skills::mode_skills_dir_of`]）。这是 `origin` 的补充而非替代：`origin` 只说
+    /// 层级（全局 / 项目级），而专属目录必须落在**该层到底面的哪个目录**上——
+    /// `CODER_DATA_DIR` 可覆盖数据目录，用 `origin` 去猜路径会猜错。
+    pub file: Option<String>,
 }
 
 /// 模式定义的来源层级。顺序即优先级（内置 < 全局 < 项目级，后者覆盖前者）。
@@ -185,11 +293,13 @@ fn builtin() -> Vec<Mode> {
             read_only: false,
             tools: None,
             external: true,
+            skills: ModeSkills::All,
             prompt: String::new(),
             lock: false,
             internal: false,
             builtin: true,
             origin: ModeOrigin::Builtin,
+            file: None,
         },
         Mode {
             name: preset::MINIMAL.to_string(),
@@ -205,11 +315,15 @@ fn builtin() -> Vec<Mode> {
                     .collect(),
             ),
             external: false,
+            // `external = false` 已经让技能连目录都不扫；这里再写死 `None` 只是把话说死，
+            // 使「极简不加载技能」在 `skills` 这条轴上也是显式的（两条轴都指向同一边）。
+            skills: ModeSkills::None,
             prompt: MINIMAL_PROMPT.to_string(),
             lock: true,
             internal: false,
             builtin: true,
             origin: ModeOrigin::Builtin,
+            file: None,
         },
         Mode {
             name: preset::PLAN.to_string(),
@@ -218,6 +332,7 @@ fn builtin() -> Vec<Mode> {
             read_only: true,
             tools: None,
             external: true,
+            skills: ModeSkills::All,
             prompt: PLAN_PROMPT.to_string(),
             lock: false,
             // 内部模式：不出现在选择器 / `GET /api/modes`，也不接受客户端显式请求。
@@ -225,6 +340,7 @@ fn builtin() -> Vec<Mode> {
             internal: true,
             builtin: true,
             origin: ModeOrigin::Builtin,
+            file: None,
         },
     ]
 }
@@ -333,9 +449,17 @@ pub fn names(cwd: &str) -> Vec<String> {
     collect(cwd).into_iter().map(|m| m.name).collect()
 }
 
-/// 扫描一个目录下的 `*.md` 模式定义。解析失败（无 name / 非法）逐项跳过并告警，不影响其余。
+/// 扫描一个模式层目录下的**模式容器**：每个子目录 = 一个模式。
 ///
-/// 逐项独立成败：一个坏文件不得让整个模式清单消失（那会让用户「所有模式突然没了」，
+/// 布局（两层同形）：
+///
+/// ```text
+/// <层>/modes/<模式名>/mode.md        # 定义（frontmatter + 专属系统指令正文）
+/// <层>/modes/<模式名>/skills/<技能>/SKILL.md   # （可选）该模式专属技能
+/// ```
+///
+/// 解析失败（无 `mode.md` / 名字非法 / 疑似二进制）逐个跳过并告警，不影响其余——
+/// 逐项独立成败：一个坏容器不得让整个模式清单消失（那会让用户「所有模式突然没了」，
 /// 且找不到原因）。
 ///
 /// `origin` 是本目录所属层级，写进每个解析出的 [`Mode::origin`]（同名覆盖时后者赢，见 [`collect`]）。
@@ -345,23 +469,18 @@ fn scan_dir(dir: &Path, origin: ModeOrigin, out: &mut Vec<Mode>) {
         Err(_) => return,
     };
     // 目录项顺序不保证稳定（不同文件系统/并发写）；排序后再解析，保证 `collect` 结果确定。
-    let mut paths: Vec<std::path::PathBuf> = entries
+    let mut dirs: Vec<std::path::PathBuf> = entries
         .filter_map(|e| e.ok())
         .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-        })
+        .filter(|p| p.is_dir())
         .collect();
-    paths.sort();
-    for path in paths {
-        match parse_file(&path, origin) {
+    dirs.sort();
+    for container in dirs {
+        match parse_container(&container, origin) {
             Ok(m) => match out.iter_mut().find(|x| x.name == m.name) {
                 Some(slot) => {
-                    // 同名覆盖（同一层内也有重名可能：`name:` 与文件名不一致时）。
-                    // 保留 `builtin` 标记反映「这个位置来自内置表」，描述/工具/prompt 全部以文件为准。
+                    // 同名覆盖（两层都有同名容器，或容器名与 `name:` 不一致时的偶然重名）。
+                    // 保留 `builtin` 标记反映「这个位置来自内置表」，其余字段全部以文件为准。
                     // 正文为空时 prompt 为空，`notice()` 返回 None，不会向模型注入空段。
                     let was_builtin = slot.builtin;
                     *slot = Mode {
@@ -371,31 +490,44 @@ fn scan_dir(dir: &Path, origin: ModeOrigin, out: &mut Vec<Mode>) {
                 }
                 None => out.push(m),
             },
-            Err(e) => tracing::warn!(path = %path.display(), "模式定义解析失败，已跳过: {e}"),
+            Err(e) => tracing::warn!(
+                dir = %container.display(),
+                "模式定义解析失败，已跳过: {e}"
+            ),
         }
     }
 }
 
-/// 解析单个模式定义文件。
+/// 解析一个模式容器目录（`<模式名>/mode.md`）。
 ///
-/// `name` 缺省时用文件名（去扩展名）——这样 `.coder/modes/rust.md` 不写 `name:` 也能用，
-/// 少一处必填就少一处写错。`origin` 是该文件所属层级，原样写进返回值。
-fn parse_file(path: &Path, origin: ModeOrigin) -> Result<Mode, String> {
+/// `name` 缺省时用**目录名**——目录名就是模式名，容器的身份来自它（文件恒为 `MODE_FILE`）。
+/// `origin` 是该容器所属层级，原样写进返回值。
+fn parse_container(container: &Path, origin: ModeOrigin) -> Result<Mode, String> {
+    let fallback_name = container
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let path = container.join(MODE_FILE);
+    if !path.is_file() {
+        return Err(format!("容器内缺少 {MODE_FILE}"));
+    }
+    parse_file(&path, origin, &fallback_name)
+}
+
+/// 解析单个模式定义文件。`fallback_name` = 容器目录名（`name:` 缺省时用它）。
+fn parse_file(path: &Path, origin: ModeOrigin, fallback_name: &str) -> Result<Mode, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return Err("疑似二进制".to_string());
     }
     let decoded = crate::tools::encoding::decode_file_bytes(&bytes);
     let fm = crate::frontmatter::split(&decoded.text);
-    let fallback_name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_string();
-    let name = crate::frontmatter::value(fm.head, "name").unwrap_or(fallback_name);
+    let name =
+        crate::frontmatter::value(fm.head, "name").unwrap_or_else(|| fallback_name.to_string());
     let name = name.trim().to_string();
     if name.is_empty() {
-        return Err("缺少 name（且文件名也无法作为名字）".to_string());
+        return Err("缺少 name（且目录名也无法作为名字）".to_string());
     }
     if !valid_name(&name) {
         return Err(format!("非法模式名 {name:?}：只允许字母数字与 - _ ."));
@@ -421,6 +553,9 @@ fn parse_file(path: &Path, origin: ModeOrigin) -> Result<Mode, String> {
     let external = crate::frontmatter::value(fm.head, "external")
         .map(|v| truthy(&v))
         .unwrap_or(true);
+    // `skills`：**缺省 all**（全局 + 模式专属目录）。与 `external` 同为「默认沿用既有行为」
+    // 的取舍——老模式定义里没有这个键，升级后技能清单必须一字不变。
+    let skills = parse_skills(fm.head);
     let prompt = crate::text::truncate_bytes_with_note(
         fm.body.trim(),
         PER_MODE_PROMPT_MAX_BYTES,
@@ -432,6 +567,7 @@ fn parse_file(path: &Path, origin: ModeOrigin) -> Result<Mode, String> {
         read_only,
         tools,
         external,
+        skills,
         prompt,
         lock,
         // 文件定义一律**对外提供**：同名覆盖 `plan` 时以文件为准（`internal` 就此失效），
@@ -439,6 +575,7 @@ fn parse_file(path: &Path, origin: ModeOrigin) -> Result<Mode, String> {
         internal: false,
         builtin: false,
         origin,
+        file: Some(path.to_string_lossy().into_owned()),
     })
 }
 
@@ -464,6 +601,15 @@ fn truthy(v: &str) -> bool {
     matches!(
         v.trim().to_ascii_lowercase().as_str(),
         "true" | "1" | "yes" | "on"
+    )
+}
+
+/// 与 [`truthy`] 对称：`false` / `0` / `no` / `off`。仅 `skills` 键需要它
+/// （其余键的语义是「写了 true 才开」，缺省即关，不需要显式的假值）。
+fn falsy(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "false" | "0" | "no" | "off"
     )
 }
 

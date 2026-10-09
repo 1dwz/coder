@@ -5,8 +5,6 @@
 //! `is_skill_token` 必须把 Unix 绝对路径排除在「技能名」之外（否则 `/etc/hosts`
 //! 会被当成技能、向模型注入「技能不存在」的误导提示）。独立成模块便于对照该契约。
 
-use crate::state::AppState;
-
 /// `@文件` 引用注入时单文件内容的字节上限（超出截断并注明）。
 const MAX_FILE_REF_BYTES: usize = 100 * 1024;
 
@@ -31,7 +29,15 @@ pub(crate) fn is_skill_token(name: &str) -> bool {
 
 /// 解析用户输入中的 @文件引用 与开头 /技能调用，为发给 LLM 的消息附加对应上下文。
 /// 数据库仍存用户原文，保持界面与历史干净。
-pub(super) fn augment_user_content(state: &AppState, cwd: &str, content: &str) -> String {
+///
+/// `scope` 是本轮生效的技能作用域：`/技能名` 只能命中**本轮真正可用的**技能。
+/// 不传它（只看全局目录）会让 `skills: [a]` 这种白名单模式被 `/b` 直接绕过——
+/// 用户看到的清单里没有 `b`，却能通过斜杠命令把它整篇注入提示词。
+pub(super) fn augment_user_content(
+    scope: &crate::skills::Scope,
+    cwd: &str,
+    content: &str,
+) -> String {
     let mut extra = String::new();
     let mut rest = content;
 
@@ -44,7 +50,7 @@ pub(super) fn augment_user_content(state: &AppState, cwd: &str, content: &str) -
         let (name, tail) = after.split_once([' ', '\n']).unwrap_or((after, ""));
         let name = name.trim();
         if is_skill_token(name) {
-            match crate::skills::load_body(&state.db, name) {
+            match crate::skills::load_body_in_scope(scope, name) {
                 Some(body) => {
                     extra.push_str(&format!(
                         "\n\n[技能调用 /{name}] 用户显式调用该技能，以下是技能完整说明，请严格按其流程执行任务：\n\n{body}"

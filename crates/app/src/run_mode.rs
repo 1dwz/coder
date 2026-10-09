@@ -448,11 +448,11 @@ mod tests {
     #[test]
     fn 父模式的子代理改派链路已删除() {
         let dir = tmp_dir("no-delegation");
-        let p = dir.join(crate::modes::MODES_DIR);
+        let p = dir.join(crate::modes::MODES_DIR).join("legacy");
         std::fs::create_dir_all(&p).unwrap();
         // 写一份**仍然带着旧键**的定义：它必须被安静忽略（不是解析报错，也不是生效）
         std::fs::write(
-            p.join("legacy.md"),
+            p.join(crate::modes::MODE_FILE),
             "---\ndescription: 旧写法\nread_only: true\nsubagent_mode: minimal\n---\n正文\n",
         )
         .unwrap();
@@ -634,7 +634,10 @@ mod tests {
     #[test]
     fn 工作区自定义模式按cwd解析() {
         let dir = tmp_dir("ws-mode");
-        let p = dir.join(crate::modes::MODES_DIR).join("mine.md");
+        let p = dir
+            .join(crate::modes::MODES_DIR)
+            .join("mine")
+            .join(crate::modes::MODE_FILE);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(
             &p,

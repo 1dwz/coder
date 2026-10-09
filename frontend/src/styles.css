@@ -2297,6 +2297,14 @@ button.pk-foot:hover { color: var(--accent); }
   font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace;
 }
 .modes-prompt:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent); }
+/* 技能白名单输入框（`skills: [名字…]` 那一态）：比 prompt 矮，只要装几个技能名。 */
+.modes-skills-names {
+  width: 100%; box-sizing: border-box; min-height: 72px; resize: vertical;
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  border-radius: 8px; padding: 8px; outline: none;
+  font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace;
+}
+.modes-skills-names:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent); }
 /* 内置模式只读视图：定义值用文本展示（不渲染灰掉的控件——那仍会被当成「可以改只是暂时改不了」） */
 .modes-readonly label { display: block; margin-top: 12px; }
 .modes-readonly label > span { display: block; color: var(--text-dim); font-size: 11.5px; margin-bottom: 4px; }

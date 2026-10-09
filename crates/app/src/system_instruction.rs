@@ -119,23 +119,23 @@ pub const FACTS: &str = r#"以下事实由代码固化，任何情况下都成�
 - 身份与追加指令：工作区 `.coder/system.md` 与 `.coder/system_append.md`（优先），其次 `.pi/system.md` 与 `.pi/system_append.md`（pi 兼容），兜底是数据目录下同名文件
 - 规则：工作区 `.coder/rules/` 全部文件 + 工作区根 `AGENTS.md`（仅项目级）
 - 记忆：工作区 `.coder/memory/` 下的 `.md` 与 `.txt`（仅项目级）
-- 技能：数据目录 `skills/` 的子目录，每个含 `SKILL.md`（仅全局级；目录可被设置项 `skills_dir` 覆盖）
+- 技能：数据目录 `skills/` 的子目录，每个含 `SKILL.md`（仅全局级；目录可被设置项 `skills_dir` 覆盖）；模式专属技能在模式容器内的 `skills/`
 - 子代理：工作区 `.coder/agents/` 下的 `.md`，兜底是数据目录 `agents/`
 - MCP：工作区 `.coder/mcp.json`，兜底是数据目录 `mcp.json`（顶层键 `mcpServers`）
 - 插件：数据目录 `plugins.json`（仅全局级；顶层键 `plugins`）
-- 模式：工作区 `.coder/modes/*.md`（项目级，优先），兜底是数据目录 `modes/`（全局级，所有工作区共用）
+- 模式：工作区 `.coder/modes/<模式名>/mode.md`（项目级，优先），兜底是数据目录 `modes/<模式名>/mode.md`（全局级，所有工作区共用）；同一容器内 `skills/` 是该模式专属技能
 
 ### 配置生效方式（易错）
 - `mcp.json` 有热重载：每 5 秒比对文件指纹，改动无需重启；要立即生效调 `POST /api/mcp/reload`
 - `plugins.json` 有热重载：每 5 秒比对文件指纹（5 秒生效），改动无需重启；要立即生效调 `POST /api/plugins/reload`
 - 插件工具名加前缀 `ex__<插件名>__`，不与内置或 MCP 撞名
 - 规则、记忆、技能、子代理都在**每轮组装上下文时重读**，但整段上下文（「可用技能」「项目规则」「运行模式」等）**只在会话首轮注入并落库**（`kind='context'`）：**已在进行的会话看不到新增/修改的规则**，要新建会话才生效
-- 模式定义（`.coder/modes/<名字>.md` 项目级优先，其次数据目录 `modes/<名字>.md` 全局级，两层都无文件则只用内置模式）的 frontmatter 可写 `read_only` / `tools` / `external` / `lock`，**正文即该模式的专属指令**
+- 模式定义（`.coder/modes/<模式名>/mode.md` 项目级优先，其次数据目录 `modes/<模式名>/mode.md` 全局级，两层都无文件则只用内置模式）的 frontmatter 可写 `read_only` / `tools` / `external` / `skills` / `lock`，**正文即该模式的专属指令**；`skills` 取值 `all`（缺省）/ `none` / 名字数组
 - 模式生效方式（两个面不同，别笼统说“下一轮即生效”）：**工具面**（`tools` / `read_only` / `external`）**每个工具轮重算**，改完下一个工具轮就生效；**提示词面**（`.md` 正文 → context 段的「运行模式」）**只在会话首轮注入并落库**（`kind='context'`），同一会话内改正文**不会**生效，要新建会话。模式在会话首次提交任务时定格，换模式要新建会话
 - **子代理的能力边界由它的类型决定**（`.coder/agents/<类型名>.md` 的 `tools`，空 = 不限制），**不由父模式决定**：模式只约束主任务；父任务只读时子代理仍能按自己类型里的白名单动手，反之收紧父模式也不会连带收紧子代理
 - 子代理类型可在设置页「子代理」分区增删改（`GET /api/agents` 读清单含指令正文；`PUT`/`DELETE /api/agents/:name` 带 `scope`）；**内置两类（general/explore）不可改写**（400），它们的 `tools` 就是真门禁
 - **工具限制有两个来源**：① 运行模式自己的 `tools` 白名单（`tools` 缺失 = 不裁剪全量；`[]` = 全拒）；② 子代理类型自己的 `tools`（仅子代理非空）。两者**求交**，执行期与下发期共用同一判据。**项目级工具开关（`.coder/tools.json`、`GET/PUT /api/tools/policy`）已整份删除**，不存在“再按工作区收窄一层”的第二道门禁；模式定义改动**下一轮任务**即生效（无监测线程也无 reload 端点）
-- 模式可在设置页「模式」分区增删改（`GET /api/modes/:name` 读全文；`PUT` 写 `<cwd>/.coder/modes/<name>.md`，`scope=global` 时写数据目录 `modes/`；`DELETE` 同带 `scope` 删对应层文件；内置模式默认无文件）
+- 模式可在设置页「模式」分区增删改（`GET /api/modes/:name` 读全文；`PUT` 写 `<cwd>/.coder/modes/<模式名>/mode.md`，`scope=global` 时写数据目录 `modes/`；`DELETE` 同带 `scope` 删该层容器内定义；内置模式默认无文件）
 
 ### 规模上限
 - 规则：单条 64 KiB、50 条、总体积 256 KiB

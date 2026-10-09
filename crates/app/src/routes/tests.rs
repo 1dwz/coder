@@ -492,10 +492,10 @@ async fn 会话模式首个任务定格后续轮次沿用() {
     // 两个**都合法**的具名模式：`minimal` 是内置，`other` 是本工作区自定义模式。
     // 「不同模式」必须用一个真实存在的模式名——否则请求会先被 `parse_requested` 以
     // 400（未知模式）拒掉，测不到 409 这条锁定冲突路径。
-    let mdir = dir.join(".coder/modes");
+    let mdir = dir.join(".coder/modes").join("other");
     std::fs::create_dir_all(&mdir).unwrap();
     std::fs::write(
-        mdir.join("other.md"),
+        mdir.join(crate::modes::MODE_FILE),
         "---\ndescription: 另一个模式\n---\n正文\n",
     )
     .unwrap();

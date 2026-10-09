@@ -1033,19 +1033,101 @@ fn 斜杠前缀路径不当作技能调用() {
     assert!(is_skill_token("代码审查"));
 }
 
+/// 端到端：**模式专属技能进入实际链路的三个面**——工具装配（`use_skill` 是否下发）、
+/// 上下文段（技能清单）、执行（`use_skill` 能否取到正文）。
+///
+/// 为什么必须端到端：这三个面各有自己的调用点，只测 `skills::resolve_scope` 本身
+/// 证不了它们真的接上了同一个作用域。漏接任一处都不报错，症状是
+/// 「清单里列着但调用被拒」（漏接执行侧）或「模型看不到技能却仍能加载」（漏接装配侧）。
+#[tokio::test]
+async fn 模式专属技能接进装配与执行三个面() {
+    let (state, dir) = crate::test_support::state("mode-skills-e2e");
+    let cwd = dir.to_string_lossy().to_string();
+    // 模式容器：定义 + 专属技能目录（`<模式名>/skills/<技能名>/SKILL.md`）
+    let container = dir.join(crate::modes::MODES_DIR).join("with-skills");
+    std::fs::create_dir_all(&container).unwrap();
+    std::fs::write(
+        container.join(crate::modes::MODE_FILE),
+        "---\ndescription: 带专属技能\n---\n正文\n",
+    )
+    .unwrap();
+    let skill_dir = container
+        .join(crate::modes::MODE_SKILLS_DIR)
+        .join("own-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: own-skill\ndescription: 专属技能的说明\n---\n专属流程正文。\n",
+    )
+    .unwrap();
+
+    let mode = crate::run_mode::RunMode::parse_stored(&cwd, Some("with-skills"));
+
+    // ① 装配面：专属技能进清单 → `use_skill` 被下发
+    let (_defs, names) =
+        crate::agent::build_tool_defs(&state, &cwd, true, &mode, false, None).await;
+    assert!(
+        names.contains(&"own-skill".to_string()),
+        "专属技能必须进 `use_skill` 的追加判据（清单）: {names:?}"
+    );
+    let (_s, ctx) = crate::agent::build_system_prompt(&cwd, &state, true, &mode).await;
+    assert!(
+        ctx.contains("own-skill"),
+        "专属技能必须出现在 context 段的技能清单里: {ctx}"
+    );
+
+    // ② 执行面：本轮作用域内可读到正文
+    let scope = crate::skills::resolve_scope(&state.db, &cwd, &mode);
+    let r = crate::skills::execute_use_skill(&scope, &serde_json::json!({ "name": "own-skill" }));
+    assert!(r.ok, "专属技能正文应能读出: {:?}", r.error);
+    assert!(
+        r.output.unwrap().contains("专属流程正文。"),
+        "读出的应是专属技能自己的正文"
+    );
+
+    // ③ `/技能名` 注入也走同一作用域
+    let injected = augment_user_content(&scope, &cwd, "/own-skill 干活");
+    assert!(
+        injected.contains("专属流程正文。"),
+        "斜杠调用必须命中专属技能: {injected}"
+    );
+
+    // 反向对照：`skills: none` 的模式下三面同时收窄（装配不下发、清单不列、执行取不到）
+    std::fs::write(
+        container.join(crate::modes::MODE_FILE),
+        "---\ndescription: 关掉技能\nskills: none\n---\n正文\n",
+    )
+    .unwrap();
+    let off = crate::run_mode::RunMode::parse_stored(&cwd, Some("with-skills"));
+    let (_d2, names2) = crate::agent::build_tool_defs(&state, &cwd, true, &off, false, None).await;
+    assert!(
+        !names2.contains(&"own-skill".to_string()),
+        "skills: none 时专属技能不得进清单: {names2:?}"
+    );
+    let scope2 = crate::skills::resolve_scope(&state.db, &cwd, &off);
+    assert!(
+        !crate::skills::execute_use_skill(&scope2, &serde_json::json!({ "name": "own-skill" })).ok,
+        "skills: none 时 use_skill 必须取不到正文"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 端到端（不依赖磁盘技能）：`/路径` 消息不得注入「技能不存在」提示，
 /// 而 `/不存在的技能名` 的这一提示必须保留（提示本身是有用的）。
 #[tokio::test]
 async fn 斜杠路径消息不注入误导提示_技能名缺失仍提示() {
     let (state, dir) = crate::test_support::state("agent-slash");
+    // 作用域取默认全局目录（本用例只验证 `/路径` 与技能名的判别，不依赖磁盘上有什么技能）
+    let scope = crate::skills::resolve_scope(&state.db, "", &crate::run_mode::RunMode::Default);
 
     // ① 绝对路径：原文完整保留，且不带任何「技能」提示
-    let out = augment_user_content(&state, &dir.to_string_lossy(), "/etc/hosts 看一下内容");
+    let out = augment_user_content(&scope, &dir.to_string_lossy(), "/etc/hosts 看一下内容");
     assert_eq!(out, "/etc/hosts 看一下内容", "路径消息应原样保留: {out}");
     assert!(!out.contains("技能"), "路径消息不应注入技能提示: {out}");
 
     // ② 形似技能名但不存在：保留「不存在」提示（帮助用户发现拼写错误）
-    let out2 = augment_user_content(&state, &dir.to_string_lossy(), "/no-such-skill 干活");
+    let out2 = augment_user_content(&scope, &dir.to_string_lossy(), "/no-such-skill 干活");
     assert!(
         out2.contains("该技能不存在"),
         "不存在的技能名应给出提示: {out2}"
@@ -1372,6 +1454,7 @@ async fn 补入消息注入后消息与id表仍等长() {
         &state,
         &sid,
         &dir.to_string_lossy(),
+        &crate::run_mode::RunMode::Default,
         &sink,
         &mut messages,
         &mut msg_ids,
@@ -1452,6 +1535,7 @@ async fn 补入消息不插在工具调用与结果之间() {
         &state,
         &sid,
         &dir.to_string_lossy(),
+        &crate::run_mode::RunMode::Default,
         &sink,
         &mut messages,
         &mut msg_ids
@@ -1891,7 +1975,10 @@ async fn 极简模式不加载外部扩展且文件读写可用() {
 #[tokio::test]
 async fn 改模式白名单后下一轮立即生效() {
     let (state, dir) = test_state("mode-roster-live");
-    let mode_file = dir.join(crate::modes::MODES_DIR).join("live.md");
+    let mode_file = dir
+        .join(crate::modes::MODES_DIR)
+        .join("live")
+        .join(crate::modes::MODE_FILE);
     std::fs::create_dir_all(mode_file.parent().unwrap()).unwrap();
     // 起始：白名单含 run_command，否则本用例测不出「改小之后才变」。
     std::fs::write(
@@ -2020,7 +2107,10 @@ async fn 模式白名单不含子代理时幻觉调用不派发() {
     let (state, dir) = test_state("subagent-gate-e2e");
     let cwd = dir.to_string_lossy().to_string();
     // 白名单**不含** spawn_subagent，但 read_file / run_command 在（证明是这一项被拦，不是全被拦）
-    let mode_file = dir.join(crate::modes::MODES_DIR).join("narrow.md");
+    let mode_file = dir
+        .join(crate::modes::MODES_DIR)
+        .join("narrow")
+        .join(crate::modes::MODE_FILE);
     std::fs::create_dir_all(mode_file.parent().unwrap()).unwrap();
     std::fs::write(
         &mode_file,
@@ -2266,7 +2356,10 @@ async fn spawn_run_with_override(state: SharedState, run_id: String, model: Opti
 /// 写入的文件名与 `session_with_run` 无关：它写的是 `default.md`，覆盖**默认模式**的定义，
 /// 而 `session_with_run` 建的任务落的就是默认模式（`runs.mode = NULL`）。
 fn enable_all_tools(dir: &std::path::Path) {
-    let f = dir.join(crate::modes::MODES_DIR).join("default.md");
+    let f = dir
+        .join(crate::modes::MODES_DIR)
+        .join(crate::preset::DEFAULT)
+        .join(crate::modes::MODE_FILE);
     std::fs::create_dir_all(f.parent().unwrap()).unwrap();
     // 不写 `tools:` 行 = 不裁剪（全量）；只描述一句，避免空正文的模式看起来像坏了。
     std::fs::write(
@@ -2352,7 +2445,10 @@ async fn 默认模式不限制时全部内置工具都下发且可执行() {
 async fn 模式白名单外的工具既不下发也不能执行() {
     let (state, dir) = test_state("mode-roster-e2e");
     // 自建模式：白名单只留读类工具。
-    let mf = dir.join(crate::modes::MODES_DIR).join("readonly-ish.md");
+    let mf = dir
+        .join(crate::modes::MODES_DIR)
+        .join("readonly-ish")
+        .join(crate::modes::MODE_FILE);
     std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
     std::fs::write(
         &mf,
@@ -2438,7 +2534,10 @@ async fn 模式白名单外的工具既不下发也不能执行() {
 #[tokio::test]
 async fn 模式白名单生效后未列入的工具仍不可用() {
     let (state, dir) = test_state("mode-enabled-e2e");
-    let mf = dir.join(crate::modes::MODES_DIR).join("exec.md");
+    let mf = dir
+        .join(crate::modes::MODES_DIR)
+        .join("exec")
+        .join(crate::modes::MODE_FILE);
     std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
     std::fs::write(
         &mf,
@@ -3361,7 +3460,10 @@ async fn 工作区不存在时提示词给出原因() {
 async fn 模式白名单在执行期拦住名单外的调用() {
     let (state, dir) = test_state("mode-mcp-e2e");
     // 自建模式：白名单里只放一个**名字不同**的 MCP 工具，不含被测的那个。
-    let mf = dir.join(crate::modes::MODES_DIR).join("mcp-窄.md");
+    let mf = dir
+        .join(crate::modes::MODES_DIR)
+        .join("mcp-窄")
+        .join(crate::modes::MODE_FILE);
     std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
     std::fs::write(
         &mf,

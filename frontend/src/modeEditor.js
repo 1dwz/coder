@@ -1,9 +1,11 @@
 // 设置页「模式」分区的纯逻辑（与渲染分离，便于单测）。
 //
-// 语义：每个模式对应 <工作区>/.coder/modes/<name>.md，整份覆盖写入。
-// 字段：description / read_only / external / lock / tools / prompt。
+// 语义：每个模式对应一个**容器目录** `<层>/modes/<模式名>/`，里面放
+// `mode.md`（定义）与 `skills/`（专属技能，可选）。整份覆盖写入。
+// 字段：description / read_only / external / skills / lock / tools / prompt。
 // tools 三态：null = 不限制（全部内置工具可用）；[] = 白名单为空（全拒，只剩协议工具）；
 // 非空数组 = 显式勾选的白名单。
+// skills 三态：'all'（缺省，全局 + 模式专属）/ 'none'（一个都不加载）/ 名字数组（只这些）。
 //
 // `normalizeNames` 从 `toolsCatalog.js` 导入再转出（本文件不再自带一份实现，理由见下方注释）。
 // 作用域可编辑判据的唯一实现在 `scopeGroups.js`（模式与子代理两侧共用一份），这里只转出。
@@ -12,7 +14,10 @@ import { isEditableInScope } from './scopeGroups.js'
 
 export { normalizeNames }
 
-/// 模式名校验：后端文件名约束，不得为空、含路径分隔符/点前缀/特殊字符。
+/// 模式名校验：后端**容器目录名**约束，不得为空、含路径分隔符/点前缀/特殊字符。
+///
+/// 模式名现在是磁盘上的目录名（容器布局），因此这里的约束比「只是文件名」更严：
+/// 一个非法名不只会写出坏文件，还会让整个容器建不出来。
 export function validateModeName(name) {
   const s = String(name || '').trim()
   if (!s) return '模式名不能为空'
@@ -26,10 +31,23 @@ export function validateModeName(name) {
   return ''
 }
 
+/// 服务端 `skills` 字段 → 草稿三态。
+///
+/// 服务端口径：`'all'` / `'none'` / 名字数组（见后端 `ModeSkills::to_json`）。
+/// **无法识别的取值一律按 `'all'`**（缺省语义）——与后端「写坏的 `skills` 键按 all 处理」同向：
+/// 界面把一份写坏的定义显示成「全部」比显示成「不加载」安全得多（后者会让用户以为
+/// 技能被关掉了，而实际它们仍会被加载）。
+export function skillsDraft(raw) {
+  if (Array.isArray(raw)) return { skillsMode: 'only', skills: normalizeNames(raw) }
+  if (String(raw) === 'none') return { skillsMode: 'none', skills: [] }
+  return { skillsMode: 'all', skills: [] }
+}
+
 /// 服务端模式定义 → 可编辑草稿。
 /// 关键规则：`tools: []` 必须映成 'list'，绝不能当成「不限制」。
 export function modeDraft(mode) {
   const tools = Array.isArray(mode?.tools) ? mode.tools : null
+  const sk = skillsDraft(mode?.skills)
   return {
     name: String(mode?.name || ''),
     description: String(mode?.description || ''),
@@ -38,20 +56,31 @@ export function modeDraft(mode) {
     lock: !!mode?.lock,
     toolsMode: tools === null ? 'all' : 'list',
     tools: Array.isArray(tools) ? [...tools] : [],
+    skillsMode: sk.skillsMode,
+    skills: [...sk.skills],
     prompt: String(mode?.prompt || ''),
   }
 }
 
 /// 草稿 → PUT payload。
-/// 规则：all → tools: null；list → 数组（含空数组）。
+///
+/// 规则：`all` → `skills: 'all'`；`none` → `'none'`；`only` → 数组。
+/// 后端把 `all`（以及 `null`）都当成「不写 `skills:` 行」，因此显式送 `'all'` 是安全的：
+/// 它是**缺省值本身**，不是一种会被写进文件的状态。
 export function modePayload(draft) {
   const toolsMode = draft?.toolsMode === 'list' ? 'list' : 'all'
+  const mode = draft?.skillsMode === 'none'
+    ? 'none'
+    : draft?.skillsMode === 'only'
+      ? 'only'
+      : 'all'
   return {
     description: String(draft?.description || ''),
     read_only: !!draft?.read_only,
     external: !!draft?.external,
     lock: !!draft?.lock,
     tools: toolsMode === 'all' ? null : normalizeNames(draft?.tools),
+    skills: mode === 'all' ? 'all' : mode === 'none' ? 'none' : normalizeNames(draft?.skills),
     prompt: String(draft?.prompt || ''),
   }
 }
@@ -87,6 +116,23 @@ export function modeDirty(baseline, draft) {
   if (!!baseline.read_only !== !!draft.read_only) return true
   if (!!baseline.external !== !!draft.external) return true
   if (!!baseline.lock !== !!draft.lock) return true
+  // skills 三态比较：`'all'` / `'none'` / 名字数组（顺序不算改动，与 tools 同口径）。
+  // `skillsMode` 未定义时按「跟随基线」处理——理由与下面 `toolsMode` 那段完全相同。
+  const aSkills = skillsDraft(baseline?.skills)
+  const bSkills = draft?.skillsMode === undefined
+    ? aSkills
+    : skillsDraft(
+        draft.skillsMode === 'none'
+          ? 'none'
+          : draft.skillsMode === 'only'
+            ? normalizeNames(Array.isArray(draft?.skills) ? draft.skills : [])
+            : 'all'
+      )
+  if (aSkills.skillsMode !== bSkills.skillsMode) return true
+  if (aSkills.skills.length !== bSkills.skills.length) return true
+  for (let i = 0; i < aSkills.skills.length; i++) {
+    if (aSkills.skills[i] !== bSkills.skills[i]) return true
+  }
   // tools 字段比较：null vs 空数组 是不同的
   if (aTools === null && bTools === null) {
     // 都为 null，相等
@@ -267,10 +313,13 @@ export function promptTooLong(text) {
 /// 以**现有模式为模板**建一份新草稿（「照 X 改个变体」）。
 ///
 /// 复制什么、不复制什么，是这条用途的关键：
-/// - **复制行为字段**：`tools`（三态，含通配项）、`prompt`、`read_only`、`external`、`lock`
-///   —— 「照它改个变体」想复用的正是这些；
+/// - **复制行为字段**：`tools`（三态，含通配项）、`skills`（三态）、`prompt`、`read_only`、
+///   `external`、`lock` —— 「照它改个变体」想复用的正是这些；
 /// - **不复制 `description`**：它决定这个模式在清单与选择器里长什么样。照抄会让两个模式
 ///   互相难以区分（用户自己也分不清哪个是变体），必须重写。
+///
+/// 专属技能**不在复制范围内**（它们是磁盘上的目录，不在定义文件里）：变体开局只有自己的
+/// 容器，`skills/` 需要用户自己建。界面必须如实说明这一点，否则用户会以为技能被复制过来了。
 ///
 /// `template` 必须是**详情**（含 `prompt` 正文）：清单（`GET /api/modes`）刻意不返回正文，
 /// 只给 `has_prompt`，拿清单当模板会得到一个「正文被静默清空」的副本。
@@ -282,6 +331,7 @@ export function modeDraftFrom(template, name) {
     name: String(name || ''),
     description: '',
     tools: [...base.tools],
+    skills: [...base.skills],
   }
 }
 

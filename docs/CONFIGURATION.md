@@ -689,10 +689,18 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 真正的起因是目录没了，也无法通过改模式解决。现在：`GET /api/modes` 不列它、提交它 400、
 选择器里没有它；只在工作区丢失时由界面常驻提示条说明（`ws-missing-flag`）。
 读库路径（`parse_stored`）**仍解析得到它**，使排队 / 重试 / 重启恢复的历史只读任务保持原语义。
-想把它拿回界面，在工作区放一份 `.coder/modes/plan.md` 即可（工作区定义覆盖后 `internal = false`）。
+想把它拿回界面，在工作区放一份 `.coder/modes/plan/mode.md` 即可（工作区定义覆盖后 `internal = false`）。
 
-**自定义模式**：在工作区放 `.coder/modes/<名字>.md`（项目级）或在数据目录放 `modes/<名字>.md`（全局）
-即可新增或**覆盖同名内置模式**。两层同时存在同名时**项目级覆盖全局**，两者都覆盖内置：
+**自定义模式（容器布局）**：每个模式是**一个容器目录**，定义与专属技能都住在它里面：
+
+```text
+<层>/modes/<模式名>/
+  mode.md                    # 定义（frontmatter + 正文=专属系统指令）
+  skills/<技能名>/SKILL.md   # （可选）该模式专属技能，格式与全局技能目录一致
+```
+
+项目级容器放 `<工作区>/.coder/modes/<模式名>/`，全局容器放 `<数据目录>/modes/<模式名>/`
+（数据目录默认 `%APPDATA%/coder`）。两层同时存在同名时**项目级覆盖全局**，两者都覆盖内置：
 
 ```markdown
 ---
@@ -700,23 +708,34 @@ description: Rust 项目专用           # 界面下拉的说明
 read_only: false                      # true = 连 roster 内的写类也拒
 tools: [read_file, edit_file, run_command]   # 白名单；不写 = 全量；写 [] = 全拒
 external: true                        # false = 不加载 MCP / 插件 / 技能（不写 = true）
+skills: all                           # all（缺省）/ none / [名字, …]；见下
 lock: true                            # true = 会话级锁定
 ---
 本项目一律先用 cargo fmt 再提交；改完必须跑 cargo clippy。   # 正文 = 专属系统指令
 ```
 
-- 不写 `name:` 时用文件名作模式名；名字只允许 `[A-Za-z0-9-_.]`。
-- 一个 `.md` 写坏只跳过它，不影响其余模式。
-- **两层载体**：项目级 `<工作区>/.coder/modes/<名字>.md`（只属本工作区，优先级最高）与
-  全局 `<数据目录>/modes/<名字>.md`（所有工作区共用，数据目录默认 `%APPDATA%/coder`）。
-  同名时**项目级覆盖全局**（方向与子代理一致：越贴近当前项目的越优先）。
+- 不写 `name:` 时用**目录名**作模式名；名字只允许 `[A-Za-z0-9-_.]`。
+- 一个容器写坏（缺 `mode.md`、名字非法）只跳过它，不影响其余模式。
+- **两层载体**：项目级 `<工作区>/.coder/modes/<模式名>/mode.md`（只属本工作区，优先级最高）与
+  全局 `<数据目录>/modes/<模式名>/mode.md`（所有工作区共用）。同名时**项目级覆盖全局**
+  （方向与子代理一致：越贴近当前项目的越优先）。
+- **`skills` 三态**（技能加载策略）：
+  - 不写 / `all` → 全局技能目录 + 本模式的 `skills/`；
+  - `none` → 一个技能都不加载（技能清单段与 `use_skill` 都不出现）；
+  - `[名字, …]` → **只**加载这些名字（来源不限），名单外的技能连正文都取不到。
+  - 两个目录里的**同名技能以模式专属那份为准**（模式自带一份改造过的技能由此生效）。
+  - 与 `external` 的先后：`external: false` **更早**——技能连目录都不扫，`skills` 不再起作用。
+  - `skills` 只是**加载策略**；专属技能的**文件**不在定义里，放不放、放什么由磁盘决定（见上容器布局）。
 - **内置模式定义不可经界面 / API 修改**：`PUT /api/modes/<内置名>` 返回 **400**（内置名 = `default` /
   `minimal` / `plan`），设置页里选中内置模式只展示定义、不提供保存与删除。
   需要变体时**新建一个不重名的模式**（`default` / `minimal` 由代码声明 roster 与
-  专属指令，是唯一来源）。**手写** `<scope 目录>/<内置名>.md` 仍按覆盖生效（见上一条），那条路径不由
-  界面与 API 写入。
-- **除手写 `*.md`，也可在设置页「模式」分区新建 / 编辑 / 删除自定义模式**（见下面「### 前端」）：
+  专属指令，是唯一来源）。**手写** `<scope 目录>/<内置名>/mode.md` 仍按覆盖生效（见上一条），
+  那条路径不由界面与 API 写入。
+- **除手写容器，也可在设置页「模式」分区新建 / 编辑 / 删除自定义模式**（见下面「### 前端」）：
   在那里改的模式写的就是同一个文件，两条路等价（内置模式除外，见上一条）。
+- **旧扁平布局已迁移**：升级后首次启动（以及每个工作区首次跑任务时）会把
+  `<模式名>.md` / `<模式名>-skills/` 自动搬进容器，见 `crates/app/src/modes/migrate.rs`。
+  目标容器已存在同名 `mode.md` 时**不动**旧文件（只在日志里点名），避免覆盖用户已按新布局写好的定义。
 - **`subagent_mode` 已删除**（2026-10-09）：写它的旧文件仍能解析，**那个键被安静忽略**。
   子代理的能力边界改由**子代理类型自己的 `tools`** 决定（§4），与模式无关。
   想「本模式派出去的子代理要能动手」，做法是给子代理类型配上写类工具，而不是改模式。
@@ -798,11 +817,11 @@ lock: true                            # true = 会话级锁定
 
 | 端点 | 字段 | 说明 |
 | --- | --- | --- |
-| `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir, global_dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`lock`/`builtin`/`has_prompt`，另有 `source`（`"builtin"` \| `"global"` \| `"workspace"`）与 `file`（生效层定义文件绝对路径，无则 `null`）。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
+| `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir, global_dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`skills`/`lock`/`builtin`/`has_prompt`，另有 `source`（`"builtin"` \| `"global"` \| `"workspace"`）与 `file`（生效层定义文件绝对路径，无则 `null`）。`skills` 三态：`"all"` / `"none"` / 名字数组。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
 | `GET /api/modes/:name` | `?cwd=`（可选） | 单个模式的完整定义：在上表字段外另有 `internal: bool` + `prompt: String`（正文 = 专属系统指令）+ `dir` + `global_dir` + `origin`。未知模式名 → **404** |
 | `GET /api/modes/:name/effective` | `?cwd=` 或 `?session_id=`，另可带 `?agent=` / `?goal=true` | **生效工具预览（只读）**：该模式下**实际会下发**哪些工具、被哪一层拦下。返回 `allowed[{name,group,source}]` / `blocked[{name,layer,reason}]`（`layer` ∈ `mode`\|`agent_type`）/ `external_sources{mcp,plugins}` / `counts{candidates,allowed,blocked}`，另带 `mode`/`effective_mode`/`workspace_missing`/`read_only`/`external`/`roster`。未知模式 **404**、未知 `agent` **400**。判据与真实下发**同源**（`agent::assemble_tool_defs` + `tools::pipeline::Pipeline::check`），不另写一份判定 |
-| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<name>.md`（frontmatter + 正文=专属指令）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。目录不存在则创建；先写 `<name>.md.tmp` 再 rename（原子）。`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
-| `DELETE /api/modes/:name` | `?cwd=`（可选）+ `?scope=`（可选，缺省 `project`） | 删除该层级的模式定义文件，回落到下一层（全局→内置，或项目级→全局/内置）。**该层无文件 → 404**；成功返回 `{ok, name, file, modes}` |
+| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, skills?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<模式名>/mode.md`（frontmatter + 正文=专属指令）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。容器目录不存在则创建；先写 `mode.md.tmp` 再 rename（原子，同目录内）。`skills` 收 `"all"` / `"none"` / 名字数组（`null` 与缺字段都表示缺省的 `all`，写成不写 `skills:` 行）；`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
+| `DELETE /api/modes/:name` | `?cwd=`（可选）+ `?scope=`（可选，缺省 `project`） | 删除该层容器内的 `mode.md`，回落到下一层（全局→内置，或项目级→全局/内置）。**该层无文件 → 404**；成功返回 `{ok, name, file, modes}`。容器内的 `skills/` 若为空会一并移除（非空则原样保留），容器目录只在空了才移除 |
 | `POST /api/chat` | `mode`（可选） | 模式名；省略/`"default"` = 全能力；其它 → 400。首个任务时锁定会话 |
 | `POST /api/sessions/:id/queue` | `mode`（可选） | 同上。入队即固化，出队时原样落成 run |
 | `POST /api/runs/:id/retry` | — | 复制原任务的 `mode` |
@@ -902,14 +921,19 @@ curl 'http://127.0.0.1:7610/api/modes/default/effective?cwd=D:/proj&agent=explor
   选中后保存/删除入口禁用、提示它属于哪一层，并给一个**一键切到它那一层**的按钮
   （切层只改作用域、保留选中；**不会把定义静默搬到另一层**）。
 - 列出内置与自定义模式。选一个即能看它的完整定义：专属系统指令正文、
-  描述、`read_only` / `external` / `lock`、白名单（三态）。
-- **新建 / 保存 / 删除**：保存调 `PUT /api/modes/:name` 写入 `<作用域目录>/<name>.md`
+  描述、`read_only` / `external` / `lock`、技能策略（三态）、白名单（三态）。
+- **新建 / 保存 / 删除**：保存调 `PUT /api/modes/:name` 写入 `<作用域目录>/<模式名>/mode.md`
   （`scope=global` 时写数据目录 `modes/`）；删除调 `DELETE /api/modes/:name?scope=…`
-  （删的是该层文件，所以删完这个模式会回落到下一层）；目标工作区恒为当前会话的 cwd。
+  （删的是该层定义，所以删完这个模式会回落到下一层）；目标工作区恒为当前会话的 cwd。
   系统指令正文超过 **32 KiB 会报 400**（与手写时同样的上限）。
+- **技能策略（`skills`）三态**：全部（缺省）/ 不加载任何技能 / 只要指定的几个。
+  编辑器三态各一个单选；选「只要指定的几个」时逐个填技能名。
+  面板里另有一行**如实写出专属技能的真实落点** `<作用域目录>/<模式名>/skills/`——
+  专属技能是**磁盘上的目录**，不在定义文件里，因此「保存」不会把它写进去，也不会跟着「复制自」一起复制。
 - **新建时可「复制自」一个现有模式**（含内置模式：只读但可复制，「照极简改一个」是最常见的变体需求）：
-  复制工具权限（含通配项）、`read_only` / `external` / `lock` 与专属指令正文；
-  **不复制 `description`**（它显示在模式清单里，照抄会让两个模式难以区分）。
+  复制工具权限（含通配项）、技能策略、`read_only` / `external` / `lock` 与专属指令正文；
+  **不复制 `description`**（它显示在模式清单里，照抄会让两个模式难以区分），
+  也**不复制专属技能的目录**（见上一条）。
   正文只在详情接口里（`GET /api/modes` 清单刻意不含 `prompt`），因此新建时后端会再取一次详情；
   **取不到就如实提示并回落从零开始**，不会静默生成一份「正文是空的」副本。
 - **新建时的名字判据**（与「子代理」分区共用 `frontend/src/definitionNames.js`）：
@@ -1793,7 +1817,7 @@ pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend
 | 日志出现「自动压缩失败，降级为硬裁剪」 | 摘要调用失败（网络/额度），已自动降级，无需处理但建议检查模型可用性 |
 | 日志出现「强制压缩后重试」 | 触发溢出自恢复（2.3），上下文超窗口 |
 | 任务一直 running | 先看 `GET /api/health` 的 `uptime_secs`：进程刚起说明发生过重启。**主会话任务重启后由 `recover_runs` 自动续跑**（不会停在 running）；只有**无人值守任务**重启后会被 `recover_stale` 标为 failed，子代理遗留记录同理。查日志与 `GET /api/autopilot/:id` |
-| 改了 `.coder/modes/*.md` / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）。模式定义要**分面看**：工具面（`tools`/`read_only`/`external`）每个工具轮重算、下一轮即生效（无监测线程、也无 reload 端点）；**提示词面（`.md` 正文）只在会话首轮注入并落库**，同一会话里改正文需**新建会话**才看得到。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃）；要立即生效用 `POST /api/mcp/reload` / `POST /api/plugins/reload` |
+| 改了 `.coder/modes/**/mode.md` / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）。模式定义要**分面看**：工具面（`tools`/`read_only`/`external`/`skills`）每个工具轮重算、下一轮即生效（无监测线程、也无 reload 端点）；**提示词面（`mode.md` 正文）与技能清单段只在会话首轮注入并落库**，同一会话里改正文需**新建会话**才看得到。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃）；要立即生效用 `POST /api/mcp/reload` / `POST /api/plugins/reload` |
 | 子代理任务 failed：「subagent runner 未注册」 | 启动流程被绕过（正常经 main 启动必然注册）；检查启动日志 |
 | 子代理运行记录查询 404 | run_id 是否正确；进程重启后遗留 running 记录会被标记 failed（非丢失） |
 

@@ -6,7 +6,7 @@
 import React, { useState, useMemo, useEffect } from 'react'
 import {
   validateModeName, modeDraft, modeDraftFrom, modePayload, modeDirty,
-  modePanelState, canDelete, canEdit, scopeOfSource,
+  modePanelState, canDelete, canEdit, scopeOfSource, skillsDraft,
   PROMPT_MAX_BYTES, promptBytes, promptTooLong,
   wildcardEntries,
   toolsSummary,
@@ -81,9 +81,10 @@ function NewModeForm({ modes, scope, globalDir, onSubmit, onCancel, busy }) {
         </select>
         <small>
           {picked
-            ? '会照抄它的工具权限（含通配项）、只读 / 外部资源 / 会话锁定开关与专属指令正文；' +
-              '「描述」**不复制**——它显示在模式清单里，照抄会让两个模式难以区分。'
-            : '模板只影响复制过去的字段：工具权限 + 三个开关 + 专属指令正文。'}
+            ? '会照抄它的工具权限（含通配项）、技能加载策略、只读 / 外部资源 / 会话锁定开关与专属指令正文；' +
+              '「描述」**不复制**——它显示在模式清单里，照抄会让两个模式难以区分。' +
+              '专属技能的**文件**不在定义里，因此不会跟着复制，需要自己在新模式的容器里建 skills/。'
+            : '模板只影响复制过去的字段：工具权限 + 技能策略 + 三个开关 + 专属指令正文。'}
         </small>
       </label>
       {err && <p className="hint modes-err">{err}</p>}
@@ -138,9 +139,15 @@ function ModeListItem({ mode, selected, currentScope, onClick }) {
 /// 模式详情字段的**只读快照**：内置模式用格式展示定义，不渲染任何可改控件。
 /// 为什么要单一个组件而不是给 input 加 `disabled`：一屏灰蒙蒙的控件仍会被当成
 /// 「可以改只是暂时改不了」，而这里的语义是「这些值属于宿主代码，从来就不归你改」。
-function ModeReadOnlyView({ mode }) {
+function ModeReadOnlyView({ mode, globalDir }) {
   const wild = wildcardEntries(mode?.tools)
   const toolsText = toolsSummary(mode, wild)
+  const sk = skillsDraft(mode?.skills)
+  const skillsText = sk.skillsMode === 'none'
+    ? '不加载任何技能'
+    : sk.skillsMode === 'only'
+      ? `只加载：${sk.skills.join('、') || '（名单为空）'}`
+      : '全部（全局技能目录 + 本模式专属技能目录）'
   return (
     <div className="modes-readonly" data-testid="mode-readonly">
       <p className="hint modes-info">
@@ -159,6 +166,10 @@ function ModeReadOnlyView({ mode }) {
       <label>
         <span>加载外部资源</span>
         <div className="modes-ro-value">{mode.external === false ? '否（不加载 MCP / 插件 / 技能）' : '是'}</div>
+      </label>
+      <label>
+        <span>技能</span>
+        <div className="modes-ro-value">{skillsText}</div>
       </label>
       <label>
         <span>会话锁定</span>
@@ -180,11 +191,34 @@ function ModeReadOnlyView({ mode }) {
         <pre className="modes-ro-prompt">{mode.prompt || '（无）'}</pre>
       </label>
       <p className="hint">
-        手写 <code>.coder/modes/{mode.name}.md</code>（项目级）或数据目录 <code>modes/{mode.name}.md</code>
-        （全局）仍会覆盖这份内置定义（那条路径不由本页写入）。
+        手写容器 <code>{`<工作区>/.coder/modes/${mode.name}/${'mode.md'}`}</code>（项目级）或
+        <code>{`${String(globalDir || '<数据目录>/modes')}/${mode.name}/mode.md`}</code>（全局）
+        仍会覆盖这份内置定义（那条路径不由本页写入）；专属技能放在同一容器内的 <code>skills/</code>。
       </p>
     </div>
   )
+}
+
+/// 右侧编辑器的「技能」块所需的两处**如实说明**（都从当前作用域与已保存定义推出）。
+///
+/// 为什么要单独抽出来：这两句都必须随作用域与目录实况变化，而它们属于「界面对用户解释
+/// 实际会发生什么」的那一类文案——写死或漏写会让用户按错误的心智模型去配。
+/// - `skillsDirHint`：专属技能的真实落点（`<层>/modes/<模式名>/skills/`）。**草稿的
+///   `skillsMode` 不影响它**（专属目录与「加载哪些技能」无关，它是磁盘位置）。
+/// - `skillsNote`：只在「不加载任何技能」与「加载外部资源已关」两种情形下给出提醒，
+///   其余情况返回空串（不产生噪音行）。
+function skillsHints(draft, scope, modeName, globalDir) {
+  const base = scope === 'global'
+    ? String(globalDir || '<数据目录>/modes')
+    : '<工作区>/.coder/modes'
+  const dir = `${base}/${modeName || '<模式名>'}/skills/`
+  let note = ''
+  if (draft && draft.external === false && draft.skillsMode !== 'none') {
+    note = '「加载外部资源」已关闭：技能连目录都不会被扫描，此处的选择当前不产生效果。'
+  } else if (draft && draft.skillsMode === 'none') {
+    note = '技能清单段与 use_skill 都不出现：模型既看不到技能，也无法加载任何技能正文。'
+  }
+  return { dir, note }
 }
 
 /// 分区正文。
@@ -335,6 +369,8 @@ export function ModesSection({
   const dirty = detailFor ? modeDirty(detailFor, effectiveDraft || {}) : !!draft
   const bytes = effectiveDraft ? promptBytes(effectiveDraft.prompt) : 0
   const oversize = effectiveDraft ? promptTooLong(effectiveDraft.prompt) : false
+  // 技能块的两处如实说明（专属技能真实落点 + 收窄时的提醒）。
+  const skillsHint = skillsHints(effectiveDraft, scope, selectedName, globalDir)
   const isNew = !!draft && !detailFor
   // 内置模式只读：不渲染任何可改控件，也不给保存/删除入口（后端 PUT 同样 400）。
   // 新建草稿（isNew）永远可编辑——它还未落盘，不可能是内置定义。
@@ -423,7 +459,7 @@ export function ModesSection({
             <p className="hint">正在读取该模式的详情…</p>
           ) : readOnlyBuiltin ? (
             <>
-              <ModeReadOnlyView mode={detailFor} />
+              <ModeReadOnlyView mode={detailFor} globalDir={globalDir} />
               {/* 内置模式只读，但「它实际下发什么」仍要能看——这是配置前该知道的事。 */}
               <EffectivePanel effective={effective} busy={previewBusy}
                 onRefresh={() => onPreview(selectedName)} />
@@ -475,6 +511,57 @@ export function ModesSection({
                   <small>该模式一旦被任务使用，本会话后续任务都只能用它（不可再切换）</small>
                 </span>
               </label>
+
+              {/* 技能加载策略三态：与「加载外部资源」是**两条轴**（后者更早，关掉后连目录都不扫） */}
+              <div className="modes-block">
+                <div className="mf-title">技能</div>
+                <label className="modes-chk">
+                  <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'all'}
+                    onChange={() => patchDraft({ skillsMode: 'all' })} />
+                  <span>
+                    <b>全部</b>
+                    <small>全局技能目录 + 本模式专属技能目录（默认）</small>
+                  </span>
+                </label>
+                <label className="modes-chk">
+                  <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'none'}
+                    onChange={() => patchDraft({ skillsMode: 'none' })} />
+                  <span>
+                    <b>不加载任何技能</b>
+                    <small>技能清单段与 use_skill 都不出现（上面的「加载外部资源」关掉时结果相同，但那条更早）</small>
+                  </span>
+                </label>
+                <label className="modes-chk">
+                  <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'only'}
+                    onChange={() => patchDraft({ skillsMode: 'only' })} />
+                  <span>
+                    <b>只要指定的几个</b>
+                    <small>逐个填技能名（与技能目录名或 SKILL.md 的 name 一致）；名单外的技能连正文都取不到</small>
+                  </span>
+                </label>
+
+                {effectiveDraft.skillsMode === 'only' && (
+                  <label>
+                    <span>技能名（逗号或换行分隔）</span>
+                    <textarea
+                      className="modes-skills-names"
+                      value={effectiveDraft.skills.join('\n')}
+                      placeholder={'git-commit\nmobile-frida'}
+                      onChange={(e) => patchDraft({
+                        skills: e.target.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+                      })}
+                    />
+                  </label>
+                )}
+
+                {skillsHint.note && <p className="hint modes-warn" style={{ marginTop: 4 }}>{skillsHint.note}</p>}
+                {/* 专属技能是磁盘上的目录，不在定义文件里 —— 界面必须如实说明这一点，
+                    否则用户会以为「保存」把技能一起写进去了。 */}
+                <p className="hint" style={{ marginTop: 4 }}>
+                  本模式专属技能放在容器目录 <code>{skillsHint.dir}</code> 下（每个技能一个子目录 + <code>SKILL.md</code>，
+                  与全局技能目录同格式）。改动磁盘后需新建会话才生效——上下文段只在会话首轮注入。
+                </p>
+              </div>
 
               {/* 工具白名单三态 */}
               <div className="modes-block">
