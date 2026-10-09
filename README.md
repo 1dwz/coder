@@ -59,9 +59,10 @@ crates/app/src/
   tools/ tool_catalog.rs run_mode.rs modes.rs   内置工具分发；schema 缓存与装配；模式定义与
                                进缓存前的门禁（roster 白名单 + 只读模式，下发/执行共用一处判据）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引
-  agents.rs skills.rs subagent/   内置四类子代理（general/explore/research/plan）与自定义；技能；派发、记录与恢复
+  agents.rs skills.rs subagent/   内置两类子代理（general/explore）与自定义；技能；派发、记录与恢复
   mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）
   snapshots/ ask/ plan/ finish/   任务级文件快照与撤销；阻塞式提问；计划；结束任务
+  goal/                        长期目标：跨多轮自动推进、finish_goal 完成出口、目标内提问短超时
   autopilot/                   无人值守任务与结果落盘、遗留任务回收
   workspaces.rs folders.rs pins.rs title.rs   工作区、目录、置顶别名、会话标题生成
   hot_reload.rs paths.rs state.rs text.rs frontmatter.rs auth.rs clock.rs win_dialog.rs
@@ -79,6 +80,7 @@ docs/                          面向人的文档；索引与分层职责见 doc
 .coder/rules/                  规则（祈使句，每轮注入）
 .coder/memory/                 跨会话事实缓存（只注入文件名）；archive/ 存历史转录
 .coder/agents/                 本仓自定义子代理类型（如 reviewer）
+.coder/modes/                  本仓自定义运行模式（项目级；全局层在数据目录 modes/）
 ```
 
 `target/`、`dist/`、`.tmp/`、`node_modules/`、`*.db` 均由 `.gitignore` 排除，不要提交。

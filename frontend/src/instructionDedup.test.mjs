@@ -107,8 +107,6 @@ const CARRIERS = [
   ['run_command.description', read('crates/app/src/tools/mod.rs')],
   ['GENERAL_INSTRUCTIONS（general 子代理）', rustConst(read('crates/app/src/agents.rs'), 'GENERAL_INSTRUCTIONS')],
   ['EXPLORE_INSTRUCTIONS（explore 子代理）', rustConst(read('crates/app/src/agents.rs'), 'EXPLORE_INSTRUCTIONS')],
-  ['RESEARCH_INSTRUCTIONS（research 子代理）', rustConst(read('crates/app/src/agents.rs'), 'RESEARCH_INSTRUCTIONS')],
-  ['PLAN_INSTRUCTIONS（plan 子代理）', rustConst(read('crates/app/src/agents.rs'), 'PLAN_INSTRUCTIONS')],
   ['MINIMAL_PROMPT（极简模式）', rustConst(read('crates/app/src/modes.rs'), 'MINIMAL_PROMPT')],
   ['PLAN_PROMPT（只读模式）', rustConst(read('crates/app/src/modes.rs'), 'PLAN_PROMPT')],
   ['.coder/rules/build-test.md', read('.coder/rules/build-test.md')],
@@ -119,9 +117,9 @@ const CARRIERS = [
 // 阈值：连续重合的汉字数超过它就判红。
 //
 // 实测校准（见文件头与 `.tmp` 校准探针的记录）：
-// - 修复前最严重的三处是 10 / 20 / 37 字（CORE⇄AGENTS.md、四个子代理指令互抄收尾句、
-//   三个只读子代理互抄「独立会话 + 硬约束」整段）；
-// - 修复后**同一层**之间的最高读数是 12 字（general 与 research 的「用要点而非段落，不复述你的…」
+// - 修复前最严重的三处是 10 / 20 / 37 字（CORE⇄AGENTS.md、子代理指令互抄收尾句、
+//   内置只读子代理互抄「独立会话 + 硬约束」整段）；
+// - 修复后**同一层**之间的最高读数是 12 字（general 与 explore 的「用要点而非段落，不复述你的…」
 //   ——两者同为「怎么汇报」的要求，属同一类要点，保留各自的宾语差异）。
 //
 // 因此取 16：既能让上面那三处历史缺陷全部变红，又不把「报告纪律」这类合理的

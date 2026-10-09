@@ -168,10 +168,10 @@ curl -X PUT http://127.0.0.1:7610/api/settings \
   -H "Content-Type: application/json" \
   -d '{"llm_active": "deepseek-v3"}'
 
-# 子代理模型：默认用便宜的，研究类用强的；类型值留空 = 不覆盖
+# 子代理模型：默认用便宜的，探索类用强的；类型值留空 = 不覆盖
 curl -X PUT http://127.0.0.1:7610/api/settings \
   -H "Content-Type: application/json" \
-  -d '{"subagent_models": {"default": "deepseek-v3", "types": {"research": "claude-sonnet"}}}'
+  -d '{"subagent_models": {"default": "deepseek-v3", "types": {"explore": "claude-sonnet"}}}'
 
 # 查看当前配置（带 ?cwd= 时会额外列出该工作区的自定义子代理类型）
 # 响应含 model_purposes（各用途的生效模型与来源）/ model_references（谁引用了哪个模型）
@@ -1255,12 +1255,11 @@ curl -X POST "http://127.0.0.1:7610/api/goals/<goalId>/cancel"
 主 agent 通过内置工具 `spawn_subagent` 把**可并行的独立子任务**派发给独立子代理执行：每个子代理拥有独立子会话（标题为 `[子代理] {name}`）与全部工具集，与主会话共享同一工作目录，执行结果以 JSON 回填主会话，全程无人值守。
 
 子任务有字段 `agent`（**子代理类型**，决定「哪种子代理」）。
-类型注册表见 `crates/app/src/agents.rs`：内置四类——`general`（通用，能读写与跑命令）、`explore`（只读快速定位）、
-`research`（只读深度调研，带证据链）、`plan`（只读产出可执行方案），
+类型注册表见 `crates/app/src/agents.rs`：内置两类——`general`（通用，能读写与跑命令）、`explore`（只读快速定位），
 并支持 `.coder/agents/<类型名>.md`（工作区优先）与 `<数据目录>/agents/`（全局）自定义。文件用 frontmatter
 元数据 `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令。类型不存在时回落 `general` 并记 warn。
 类型的 `tools` 是**真门禁**：宿主按它裁剪该子代理的下发与执行集合（与运行模式**求交**，见 §2.9）。
-选型与四类分工详见 `docs/USAGE-agents.md`。
+选型与两类分工详见 `docs/USAGE-agents.md`。
 
 **类型定义可增删改**（设置页「子代理」分区，与手写 `*.md` 等价）：
 
@@ -1276,7 +1275,7 @@ curl -X POST "http://127.0.0.1:7610/api/goals/<goalId>/cancel"
 每项含 `file` / `name` / `winner`（`builtin` 或赢家层级）/ `reason`（人读原因，**界面直接用它**）
 / `scope`（`project` \| `global`，**由后台给出**，界面据此精确删除那一层的文件、**不按路径反推**，
 反推的后果是删错层）。
-典型情形是手写一份 `.coder/agents/general.md`——子代理的内置四类不可被覆盖，
+典型情形是手写一份 `.coder/agents/general.md`——子代理的内置类型不可被覆盖，
 那个文件会被完全忽略。**必须如实下发**：不报的话用户改了文件只看到「一点变化都没有」，
 既不知道原因也不知道该删它（日志里的 warn 用户看不到）。设置页「子代理」分区把它渲染成告警块。
 
@@ -1286,12 +1285,12 @@ curl -X POST "http://127.0.0.1:7610/api/goals/<goalId>/cancel"
   写成什么样、实际拦住了什么，用 `GET /api/agents/:name/effective` 或设置页的「生效工具预览」核对。
 - `tools` 的**写法与模式白名单同口径**（含 `mcp__<server>__*` 通配，见 §2.9），
   免得同一串字符在一个分区里能存、在另一个分区里 400。
-- **内置四类只读**：`PUT /api/agents/general`（及其余三个）→ 400。手写 `<内置名>.md` 也**不会**生效
+- **内置类型只读**：`PUT /api/agents/general`（`explore` 同样）→ 400。手写 `<内置名>.md` 也**不会**生效
   （内置永远排在扫描结果之前）。
 - 类型名会变成文件名，因此只允许字母数字与 `-` `_` `.`（≤64 字节），且**不得以 `.` 开头**
   （`scan_dir` 跳过点开头的文件，允许保存就等于允许一次「保存成功但清单里没有」的静默失败）；
   **三个入口都校验**（`GET`/`PUT`/`DELETE` 同样会拿名字去拼路径）。
-- **新建时可「复制自」一个现有类型**（含内置四类：只读但可复制）：复制指令正文与 `tools`，
+- **新建时可「复制自」一个现有类型**（含内置类型：只读但可复制）：复制指令正文与 `tools`，
   **不复制** `description` / `when_to_use`——它们是模型选型依据，照抄会让两个类型难以区分。
 - **新建时的名字判据**（与「模式」分区共用 `frontend/src/definitionNames.js`）：
   内置名 → 拦（后端 400，不可改写）；**目标作用域**已有同名 → 拦（保存会整份覆盖它）；

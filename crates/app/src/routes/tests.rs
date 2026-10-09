@@ -1870,7 +1870,7 @@ async fn 设置视图带出各用途的生效模型与来源() {
         &state.db,
         &crate::subagent_models::SubagentModels {
             default: "便宜".into(),
-            types: [("research".to_string(), "默认".to_string())].into(),
+            types: [("explore".to_string(), "默认".to_string())].into(),
         },
     )
     .unwrap();
@@ -1902,15 +1902,15 @@ async fn 设置视图带出各用途的生效模型与来源() {
     assert_eq!(sub["effective"], "便宜");
     assert_eq!(sub["source"], "subagent_default");
 
-    // 类型行：research 有专属 → 来源是类型；general 没绑定 → 落到子代理默认
+    // 类型行：explore 有专属 → 来源是类型；general 没绑定 → 落到子代理默认
     let rows = body["model_purposes"].as_array().unwrap();
-    let research = rows
+    let explore = rows
         .iter()
-        .find(|p| p["kind"] == "subagent_type" && p["agent_type"] == "research")
+        .find(|p| p["kind"] == "subagent_type" && p["agent_type"] == "explore")
         .expect("类型行必须出现（否则界面无法按类型绑定）");
-    assert_eq!(research["bound"], "默认");
-    assert_eq!(research["effective"], "默认");
-    assert_eq!(research["source"], "subagent_type");
+    assert_eq!(explore["bound"], "默认");
+    assert_eq!(explore["effective"], "默认");
+    assert_eq!(explore["source"], "subagent_type");
     let general = rows
         .iter()
         .find(|p| p["kind"] == "subagent_type" && p["agent_type"] == "general")
@@ -1920,7 +1920,7 @@ async fn 设置视图带出各用途的生效模型与来源() {
 
     // 引用表：删除提示据此生成（少一项就会出现「删了才发现某用途指向它」）
     assert_eq!(body["model_references"]["便宜"][0], "子代理默认");
-    assert_eq!(body["model_references"]["默认"][0], "子代理：research");
+    assert_eq!(body["model_references"]["默认"][0], "子代理：explore");
 
     // 思考可选项与降级状态由后端下发（前端不硬编码等级表/格式表）
     assert_eq!(body["thinking"]["levels"][0], "off");

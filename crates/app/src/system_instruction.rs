@@ -133,7 +133,7 @@ pub const FACTS: &str = r#"以下事实由代码固化，任何情况下都成�
 - 模式定义（`.coder/modes/<名字>.md` 项目级优先，其次数据目录 `modes/<名字>.md` 全局级，两层都无文件则只用内置模式）的 frontmatter 可写 `read_only` / `tools` / `external` / `lock`，**正文即该模式的专属指令**
 - 模式生效方式（两个面不同，别笼统说“下一轮即生效”）：**工具面**（`tools` / `read_only` / `external`）**每个工具轮重算**，改完下一个工具轮就生效；**提示词面**（`.md` 正文 → context 段的「运行模式」）**只在会话首轮注入并落库**（`kind='context'`），同一会话内改正文**不会**生效，要新建会话。模式在会话首次提交任务时定格，换模式要新建会话
 - **子代理的能力边界由它的类型决定**（`.coder/agents/<类型名>.md` 的 `tools`，空 = 不限制），**不由父模式决定**：模式只约束主任务；父任务只读时子代理仍能按自己类型里的白名单动手，反之收紧父模式也不会连带收紧子代理
-- 子代理类型可在设置页「子代理」分区增删改（`GET /api/agents` 读清单含指令正文；`PUT`/`DELETE /api/agents/:name` 带 `scope`）；**内置四类（general/explore/research/plan）不可改写**（400），它们的 `tools` 就是真门禁
+- 子代理类型可在设置页「子代理」分区增删改（`GET /api/agents` 读清单含指令正文；`PUT`/`DELETE /api/agents/:name` 带 `scope`）；**内置两类（general/explore）不可改写**（400），它们的 `tools` 就是真门禁
 - **工具限制有两个来源**：① 运行模式自己的 `tools` 白名单（`tools` 缺失 = 不裁剪全量；`[]` = 全拒）；② 子代理类型自己的 `tools`（仅子代理非空）。两者**求交**，执行期与下发期共用同一判据。**项目级工具开关（`.coder/tools.json`、`GET/PUT /api/tools/policy`）已整份删除**，不存在“再按工作区收窄一层”的第二道门禁；模式定义改动**下一轮任务**即生效（无监测线程也无 reload 端点）
 - 模式可在设置页「模式」分区增删改（`GET /api/modes/:name` 读全文；`PUT` 写 `<cwd>/.coder/modes/<name>.md`，`scope=global` 时写数据目录 `modes/`；`DELETE` 同带 `scope` 删对应层文件；内置模式默认无文件）
 

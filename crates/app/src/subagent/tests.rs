@@ -12,18 +12,18 @@ fn 描述含派发判据() {
     }
 }
 
-/// 四个内置类型都得能在 `spawn_subagent` 的 `agent` 参数说明里被认出来。
+/// 内置类型都得能在 `spawn_subagent` 的 `agent` 参数说明里被认出来。
 ///
 /// 参数说明是模型选型的**唯一入口**（清单在上下文段里，这里只简述）；
 /// 漏一个类型名，模型就永远不会选它，而清单里却列着它。
 #[test]
-fn 类型参数说明覆盖四个内置类型() {
+fn 类型参数说明覆盖内置类型() {
     let d = tool_def();
     let param = d.function["parameters"]["properties"]["tasks"]["items"]["properties"]["agent"]
         ["description"]
         .as_str()
         .unwrap_or("");
-    for t in ["general", "explore", "research", "plan"] {
+    for t in ["general", "explore"] {
         assert!(param.contains(t), "agent 参数说明缺类型 {t}: {param}");
     }
     assert!(param.contains("留空默认 general"), "要说清缺省值");
@@ -155,7 +155,7 @@ async fn 子代理按自己的类型拿工具白名单而非父模式() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **专属指令真的注入了吗**：四个内置类型各派一次，断言子代理收到的正文里出现本类型特有的判据。
+/// **专属指令真的注入了吗**：两个内置类型各派一次，断言子代理收到的正文里出现本类型特有的判据。
 ///
 /// 这是端到端的唯一证据：`builtins()` 里有指令 ≠ 子代理真收到它
 /// （注入链是 `agent_instruction_prefix` → runner 的第 3 参）。只测 `builtins()` 会漏掉
@@ -168,8 +168,6 @@ async fn 各内置类型的专属指令真的注入子代理() {
     for (agent_type, needle) in [
         (crate::agents::BUILTIN_GENERAL, "通用子代理"),
         (crate::agents::BUILTIN_EXPLORE, "探索子代理"),
-        (crate::agents::BUILTIN_RESEARCH, "研究子代理"),
-        (crate::agents::BUILTIN_PLAN, "计划子代理"),
     ] {
         let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -30,7 +30,7 @@
 | `DESIGN-frontend-foreground.md` | 页面可见性判定、事件流自愈、后台完成提醒 | 主体仍有效 | 可变契约（端点键名、用例数）见 `.coder/memory/前端前台后台同步.md` |
 | `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置 + 设置页重构的决策过程 | **需求与决策有效**；文内的界面快照与逐项行号已过期 | 思考等级与用途解析链见 `CONFIGURATION.md` §1.1.1 / §1.1.2 与 `.coder/memory/模型配置与用途绑定.md` |
 | `DESIGN-dynamic-mcp-plugin-lifecycle.md` | 工具 schema 缓存与 MCP/插件运行期启停 | 缓存与生命周期语义有效；「整轮冻结」那条**已被推翻**，文内已就地标注现行做法 | 热重载与生效方式见 `.coder/rules/系统指令构建.md`、`mcp配置字段.md` |
-| `DESIGN-system-instruction.md` | 内置系统指令（四节代码常量 `ROLE`/`CORE`/`TOOL_RULES`/`FACTS`）：三分层（可替换身份 / 行为内核 / 客观事实）与段序，工具专属规则下沉到工具 description；内置四类子代理 | 有效 | 完整段序、新增指令流程与测试护栏见 `.coder/rules/系统指令构建.md` |
+| `DESIGN-system-instruction.md` | 内置系统指令（四节代码常量 `ROLE`/`CORE`/`TOOL_RULES`/`FACTS`）：三分层（可替换身份 / 行为内核 / 客观事实）与段序，工具专属规则下沉到工具 description；内置两类子代理 | 有效 | 完整段序、新增指令流程与测试护栏见 `.coder/rules/系统指令构建.md` |
 | `DESIGN-tool-registry-and-presets.md` | 工具注册表 / 执行流水线 / 声明式 preset（含 `minimal` 极简模式）的目标契约与迁移步骤 | **历史记录**：那次施工的流程与当时的目标；`preset.rs::Preset` / `RunMode::Preset` 已被多模式系统取代；**项目级工具开关（`.coder/tools.json`）也已被删除** | 现状以 `docs/DESIGN-modes.md` 与 `.coder/memory/运行模式与只读门禁.md` / `模式设置与工具白名单.md` 为准 |
 | `DESIGN-modes.md` | 模式系统：多模式（内置 + 工作区 `.coder/modes/*.md` + **设置页编辑**）、专属系统指令注入段、子代理模式改派、极简的 `external = false`、会话级锁定、与 `.coder/system.md` 的**共存**关系、三段边界 | **现状描述** | 可变值（模式表、roster、端点、常量）见代码与 `.coder/memory/运行模式与只读门禁.md` / `模式设置与工具白名单.md`；调研出处见 `research/mode-system-survey.md` / `research/mode-systems-design-patterns.md` |
 | `DESIGN-goal.md` | 长期目标（goal）：一个 goal 轮 = 一个普通 run、`goals` 表与单活索引、`supervise` 续跑/终止决策与在 `finalize_run` 里的顺序、`finish_goal` vs `finish_task`、提问短超时、重启恢复、前端目标条/结论卡 | **现状描述** | 可变值（设置键名、常量、端点、界面入口）见代码与 `.coder/memory/`；架构链路见 `DESIGN-architecture.md` §3.4 / §3.5 |

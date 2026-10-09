@@ -134,7 +134,7 @@ function WildcardList({ draft, onPatch }) {
   )
 }
 
-/// 新建类型表单：**可从零开始，也可以以现有类型为模板**（含内置四类——它们只读但可复制，
+/// 新建类型表单：**可从零开始，也可以以现有类型为模板**（含内置类型——它们只读但可复制，
 /// 而它们恰好是最有参考价值的样板）。用内联展开块而不是弹窗：它是本分区内的一次输入。
 ///
 /// 名字判据走**共享实现** `definitionNameConflict`（与「模式」分区同一份）：两处各写一份
@@ -156,7 +156,7 @@ function NewAgentForm({ agents, scope, globalDir, onSubmit, onCancel, busy }) {
     scope,
     reservedNames,
     reservedMessage:
-      '内置四类（general / explore / research / plan）的定义由宿主代码声明，不可改写；' +
+      '内置类型（general / explore）的定义由宿主代码声明，不可改写；' +
       '想定制请换一个不重名的名字新建一份（也可以先把它作为模板）',
   })
   const err = trimmed ? (validateErr || (conflict?.blocking ? conflict.message : '')) : ''
@@ -179,7 +179,7 @@ function NewAgentForm({ agents, scope, globalDir, onSubmit, onCancel, busy }) {
         />
         <small>
           写入 <code>{target}</code>（{scope === 'global' ? '全局层，所有工作区共用' : '项目级，只属于本工作区'}）；
-          不得含路径分隔符或特殊字符。内置四类（general / explore / research / plan）是保留名，不可重名。
+          不得含路径分隔符或特殊字符。内置类型（general / explore）是保留名，不可重名。
         </small>
       </label>
       <label>
@@ -252,7 +252,7 @@ function AgentReadOnlyView({ agent }) {
         <b>内置子代理类型，定义不可修改。</b>
         它的指令与工具建议由宿主代码声明，是唯一来源（系统的「可用子代理类型」清单也按它讲选型），
         因此本页不提供编辑与保存。需要不同配置时，请点左侧「＋ 新建」建一个自定义类型
-        （名字不要与内置四类重名）。
+        （名字不要与内置类型重名）。
       </p>
       <label>
         <span>一句话职责</span>
@@ -347,7 +347,7 @@ export function AgentsSection({
     setDraft({ ...effectiveDraft, ...patch })
   }
 
-  // 新建：从零开始，或以某个现有类型为模板（含内置四类——只读但可复制）。
+  // 新建：从零开始，或以某个现有类型为模板（含内置类型——只读但可复制）。
   //
   // 与模式侧不同，这里**不需要再取一次详情**：子代理清单本身就带 `instructions` 与 `tools`
   // （见 `agents_admin::agents_payload`），清单行就是完整的可复制源。所以是同步的。
@@ -400,7 +400,7 @@ export function AgentsSection({
         自定义子代理类型：配置该类型子代理的<strong>专属指令</strong>与工具建议。
         <strong>项目级</strong>写在当前工作区的 <code>.coder/agents/&lt;类型名&gt;.md</code>（只属本工作区，优先级最高）；
         <strong>全局</strong>写在数据目录的 <code>agents/</code> 下（所有工作区共用）。
-        <strong>内置四类（general / explore / research / plan）只读</strong>，不可在本页修改——需要变体请新建一个不重名的类型；
+        <strong>内置类型（general / explore）只读</strong>，不可在本页修改——需要变体请新建一个不重名的类型；
         类型由主代理在 <code>spawn_subagent</code> 的 <code>agent</code> 字段选用。
       </p>
 
@@ -481,7 +481,7 @@ export function AgentsSection({
           ) : readOnlyBuiltin ? (
             <>
               <AgentReadOnlyView agent={detailFor} />
-              {/* 内置四类只读，但「它实际能调用哪些工具」仍要能看——这是选用/照它建变体前该知道的事。 */}
+              {/* 内置类型只读，但「它实际能调用哪些工具」仍要能看——这是选用/照它建变体前该知道的事。 */}
               <EffectivePanel title="生效工具预览" effective={effective} busy={previewBusy}
                 onRefresh={() => onPreview(selectedName)} />
             </>

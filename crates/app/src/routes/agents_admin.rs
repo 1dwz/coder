@@ -486,7 +486,7 @@ pub(super) async fn get_agent(
 /// 成功后返回**更新后的完整清单**（与 `GET /api/agents` 同形）：前端拿它直接回填，
 /// 不必再发一次请求，也就不会出现「保存了但列表还是旧的」。
 ///
-/// **内置类型名一律 400**（`agents::is_builtin_name`）：内置四类的指令与工具建议由宿主代码
+/// **内置类型名一律 400**（`agents::is_builtin_name`）：内置类型的指令与工具建议由宿主代码
 /// 声明，被整份覆盖等于把「内置类型表」这条唯一来源交给一次误点。这条校验必须在这里
 /// （而不只在界面）——设置页只是其中一个调用方，界面隐藏按钮挡不住直接打接口。
 pub(super) async fn put_agent(
@@ -505,7 +505,7 @@ pub(super) async fn put_agent(
     if crate::agents::is_builtin_name(&name) {
         return bad_request(format!(
             "{name} 是内置子代理类型，其定义不可修改（由宿主代码声明，是唯一来源）；\
-             如需定制，请新建一个类型（名字不与内置四类重名）"
+             如需定制，请新建一个类型（名字不与内置类型重名）"
         ));
     }
     // ↑ 反向对照：把这整段删掉，「内置类型不可通过接口改写」即红。
@@ -587,7 +587,7 @@ pub(super) async fn delete_agent(
         return error_response(
             StatusCode::NOT_FOUND,
             format!(
-                "该作用域没有子代理类型 {name} 的定义文件（内置四类没有文件；\
+                "该作用域没有子代理类型 {name} 的定义文件（内置类型没有文件；\
                  也可能它只在另一层有文件，请切换作用域后再删）"
             ),
         );

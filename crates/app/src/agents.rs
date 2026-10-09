@@ -1,4 +1,4 @@
-//! 子代理定义（Agent）：内置四类通用子代理 + 工作区/全局自定义。
+//! 子代理定义（Agent）：内置两类通用子代理 + 工作区/全局自定义。
 //!
 //! # 载体
 //!
@@ -6,12 +6,10 @@
 //! - **内置**（始终可用，无需文件，见 [`builtins`]）：
 //!   - [`BUILTIN_GENERAL`] `通用子代理`：通用执行者，能读能写能跑命令。
 //!   - [`BUILTIN_EXPLORE`] `探索子代理`：**只读**，快速定位「东西在哪」——广度优先、要结论不要过程。
-//!   - [`BUILTIN_RESEARCH`] `研究子代理`：**只读**，深度调研与对比分析，带证据链。
-//!   - [`BUILTIN_PLAN`] `计划子代理`：**只读**，把需求拆成可执行、可分派、可验收的计划。
 //! - **自定义**：`.coder/agents/<名>.md`（工作区优先）与 `<数据目录>/agents/<名>.md`（全局兜底）。
 //!
-//! 四个内置类型的**专属指令**各有侧重、互不重写：选型靠描述里的分工，而不是靠「哪个都一样」
-//! （`agents.rs::tests::内置四类各有专属指令且互不重复` 守着）。
+//! 内置类型的**专属指令**各有侧重、互不重写：选型靠描述里的分工，而不是靠「哪个都一样」
+//! （`agents.rs::tests::内置两类各有专属指令且互不重复` 守着）。
 //!
 //! # 文件格式（元数据 / frontmatter）
 //!
@@ -35,7 +33,7 @@
 //!
 //! 目录/文件缺失、frontmatter 缺失、编码错误一律跳过并 warn，绝不阻塞 agent 循环
 //! （与 `rules.rs` 同一策略）。正文截断 [`PER_AGENT_MAX_BYTES`]，
-//! 数量上限 [`MAX_AGENT_COUNT`]。**内置四类永远存在**，即便文件系统全空。
+//! 数量上限 [`MAX_AGENT_COUNT`]。**内置类型永远存在**，即便文件系统全空。
 
 use crate::text::truncate_bytes_with_note;
 use serde::Serialize;
@@ -54,14 +52,6 @@ pub const DESC_MAX_CHARS: usize = 200;
 pub const BUILTIN_GENERAL: &str = "general";
 /// 内置探索子代理标识（只读，广度优先定位）。
 pub const BUILTIN_EXPLORE: &str = "explore";
-/// 内置研究子代理标识（只读，深度调研）。
-pub const BUILTIN_RESEARCH: &str = "research";
-/// 内置计划子代理标识（只读，产出可执行计划）。
-///
-/// 与运行模式里的内部模式 `plan` **同名但不同轴**：前者是「用哪种子代理」，
-/// 后者是「本次任务的能力边界」。两者不会互相解析（子代理类型只经 [`find`] 在子代理表里查）。
-pub const BUILTIN_PLAN: &str = "plan";
-
 /// 只读子代理类型共用的工具白名单（它们不得改文件、不得执行命令）。
 ///
 /// **这是真门禁**（2026-10-09 起）：子代理的 `run_exec` 直接按它裁剪下发集合，
@@ -107,7 +97,7 @@ impl AgentOrigin {
 /// 一个子代理定义。
 #[derive(Debug, Clone, Serialize)]
 pub struct Agent {
-    /// 子代理类型标识（用于 `spawn_subagent` 的 `agent` 字段匹配；内置为 general/research）。
+    /// 子代理类型标识（用于 `spawn_subagent` 的 `agent` 字段匹配；内置为 general/explore）。
     /// 自定义文件里取 frontmatter `name`（或其文件名回退）。
     pub name: String,
     /// 一句话职责（注入主 agent 的可用子代理清单）
@@ -144,7 +134,7 @@ impl Agent {
     /// `tools` 为空 = 不限制（`ToolRestriction::open()`），非空 = 白名单。
     /// 与 [`crate::modes::Mode::restriction`] 的差别只有一处：这里**不叠加 `read_only` 的 deny**
     /// ——子代理类型没有「只读」这个字段，它的能力边界**完全**由 `tools` 表达
-    /// （要只读就在白名单里只列读类工具，三个内置只读类型正是这么声明的）。
+    /// （要只读就在白名单里只列读类工具，内置的 `explore` 正是这么声明的）。
     ///
     /// 为什么不像模式那样再给一个 `read_only` 开关：两个都能表达「只读」的字段必然分叉
     /// （改了一个忘了另一个），而子代理的语义比模式窄得多——它不需要「在 roster 内再抽掉写类」
@@ -159,7 +149,7 @@ impl Agent {
 }
 
 /// 内置「通用子代理」：通用执行者，能读能写能跑命令。
-/// 与其余三个内置类型的分工：**只有它动手改东西**。探索/研究/计划三个只读类型干不了落地改动，
+/// 与内置 `explore` 的分工：**只有它动手改东西**。探索类型干不了落地改动，
 /// 需要真改文件时要么选 general，要么由主 agent 自己改。
 const GENERAL_INSTRUCTIONS: &str = "\
 你是「通用子代理」，一个独立执行单元。你拥有独立会话与完整工具集，与主会话共享同一工作目录。
@@ -178,11 +168,9 @@ const GENERAL_INSTRUCTIONS: &str = "\
 
 /// 内置「探索子代理」：**只读**，广度优先地定位「东西在哪」。
 ///
-/// 与「研究子代理」的区别（选型靠这条，不靠「看起来差不多」）：
-/// 探索 = **广度优先、要答案不要分析**（哪个文件、哪一行、叫什么名字）；
-/// 研究 = **深度优先、要证据链**（多来源对比、根因定位、区分事实与推断）。
-/// 反过来：把「查个函数在哪」交给研究会浪费一次深度检索；把根因分析交给探索只会拿到一张文件清单。
-/// 故本类型的输出是**定位结果**与**短结论**，不是报告。
+/// 它是**广度优先、要答案不要分析**的类型（哪个文件、哪一行、叫什么名字）：输出**定位结果**
+/// 与**短结论**，不是报告。要深度调研、多来源对比或根因分析，由主 agent 自己查，
+/// 或另起一个自定义类型——本类型不做那些事。
 const EXPLORE_INSTRUCTIONS: &str = "\
 你是「探索子代理」，一个**只读**的快速定位执行单元。你有自己的会话，工作目录与主会话相同。
 
@@ -199,48 +187,7 @@ const EXPLORE_INSTRUCTIONS: &str = "\
 - 顺带一句结论（例如「该配置只在一处被读取」），但不要写分析报告；
 - 没找到就说没找到，并写出你搜过的关键词（主代理据此换词重搜）。";
 
-/// 内置「研究子代理」：**只读**、系统性、给证据链。
-const RESEARCH_INSTRUCTIONS: &str = "\
-你是「研究子代理」，一个专司深度研究与分析的**只读**执行单元。你跑在自己的会话里，与主会话共用同一个工作目录。
-
-硬约束：**不动本机任何东西**——除非任务明确要求产出报告文件，否则不写文件、不跑命令。
-
-研究纪律：
-1. 先界定问题范围与关键未知项，列出要查证的具体问题；
-2. 系统性检索：用搜索/读取工具遍历相关文件与符号，不凭记忆臆断；
-3. 每条结论必须可追溯：给出 文件:行 或命令输出等证据，区分「事实」与「推断」；
-4. 覆盖反例与边界：主动寻找与初步结论矛盾的信息，说明为何不采纳；
-5. 不做笼统评价（如「代码质量不错」），只给可验证的具体项。
-
-完成汇报（结论即主代理拿到的全部内容，请控制篇幅）：
-- 结论先行 → 证据链 → 存疑处 → 建议下一步；
-- 用要点而非段落，不复述你的检索过程，不粘贴大段原文；
-- 无法证实的部分明确标注为「未能获取」，不要编造。";
-
-/// 内置「计划子代理」：**只读**，把需求拆成可执行、可分派、可验收的计划。
-///
-/// 与主 agent 的 `update_plan` 分工：那个工具维护「本次任务**正在执行**的即时计划」，
-/// 本类型产出的是「给主 agent（或人）看的**前置方案**」——拆解合理性与风险识别才是交付物。
-/// 因此它只读：写代码是实现阶段的事，计划阶段动手会把「还没定的方案」提前固化。
-const PLAN_INSTRUCTIONS: &str = "\
-你是「计划子代理」，一个**只读**的方案设计执行单元。你的会话与工作目录都独立于主会话。
-
-硬约束：**交付物是计划本身**，不是计划的实施——不写文件、不跑命令。
-发现现状与假设不符时，改写计划，不要「顺手」把代码改好。
-
-工作方式：
-1. 先读现状：定位涉及的文件、现有实现约定、相关测试（先查证再设计，不凭想象）；
-2. 拆解成**可独立执行**的步骤：每步写清改哪里、改什么、怎么验证；
-3. 标出**真依赖**与可并行部分：哪些步骤能同时做、哪些必须等前一步；
-4. 每一步都要能判死：给出验收判据（跑哪条命令、断言什么、看哪个接口返回）；
-5. 主动列出风险与未决点：哪些假设未被证实、哪些地方可能需人拍板（列出选项与代价）。
-
-完成汇报（主代理只会拿到这段返回值，看不到你的过程）：
-- 按顺序给步骤清单（每步：动作 / 目标文件 / 验收判据 / 依赖）；
-- 给出总体验收标准，以及你**没**验证的假设；
-- 需要改动多处的，点出最易漏的那几个联动点。";
-
-/// 四个内置子代理定义（顺序即清单展示顺序，也是选型时的默认阅读顺序）。
+/// 两个内置子代理定义（顺序即清单展示顺序，也是选型时的默认阅读顺序）。
 ///
 /// **不在此处复述 `finish_task` 的收尾纪律**（「完成后必须调用 finish_task 结束，只输出
 /// 正文不会结束任务」）：它是该工具的专属规则，唯一出处是 `finish.rs` 的 `description`。
@@ -269,29 +216,6 @@ pub fn builtins() -> Vec<Agent> {
             when_to_use: "要快速找到某个符号/配置/调用点在哪，或摸清一个目录里有什么时".into(),
             tools: readonly(READONLY_TOOLS),
             instructions: EXPLORE_INSTRUCTIONS.into(),
-            builtin: true,
-            source: "<builtin>".into(),
-            origin: AgentOrigin::Builtin,
-        },
-        Agent {
-            name: BUILTIN_RESEARCH.into(),
-            description:
-                "研究子代理：只读深度调研，多来源对比与根因定位，给出带证据链（文件:行）的分析"
-                    .into(),
-            when_to_use: "需要对比多个方案、定位根因、或结论必须能追溯到证据时".into(),
-            tools: readonly(READONLY_TOOLS),
-            instructions: RESEARCH_INSTRUCTIONS.into(),
-            builtin: true,
-            source: "<builtin>".into(),
-            origin: AgentOrigin::Builtin,
-        },
-        Agent {
-            name: BUILTIN_PLAN.into(),
-            description:
-                "计划子代理：只读产出可执行方案——步骤、依赖、验收判据与风险，不动手实现".into(),
-            when_to_use: "改动面大或路径不明确，需要先拿到一份可核对的实施计划时".into(),
-            tools: readonly(READONLY_TOOLS),
-            instructions: PLAN_INSTRUCTIONS.into(),
             builtin: true,
             source: "<builtin>".into(),
             origin: AgentOrigin::Builtin,
@@ -392,7 +316,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
 
 /// 内置类型名（**不可经界面/API 改写**）。
 ///
-/// 与模式同一条理由：内置四类的指令与工具建议是宿主代码声明的既定行为
+/// 与模式同一条理由：内置类型的指令与工具建议是宿主代码声明的既定行为
 /// （`docs/USAGE-agents.md` 与系统的「子代理协作」段都按它们讲选型），
 /// 让界面整份覆盖掉，等于把「内置类型表」这条唯一来源交给一次误点。
 ///
@@ -404,7 +328,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 
 /// 一条**被忽略的定义文件**：解析成功，但因与已加载的同名类型冲突而没有生效。
 ///
-/// 为什么需要把它带出来（而不是只 `tracing::warn!`）：子代理的内置四类**不可被文件覆盖**
+/// 为什么需要把它带出来（而不是只 `tracing::warn!`）：子代理的内置类型**不可被文件覆盖**
 /// （`collect` 先去重、内置永远在前），因此手写一份 `.coder/agents/general.md` 会被
 /// **完全忽略且界面上没有任何痕迹**——用户改完那个文件，看到的现象是「一点变化都没有」，
 /// 既不知道原因，也不知道该删掉它。日志只在排查时看得到，而用户不会去翻日志。
@@ -526,7 +450,7 @@ fn scan_dir(
     }
 }
 
-/// 收集全部子代理定义：内置四类（最前，不可被覆盖）+ 工作区自定义 + 全局自定义。
+/// 收集全部子代理定义：内置两类（最前，不可被覆盖）+ 工作区自定义 + 全局自定义。
 ///
 /// 顺序即清单展示顺序：内置在前，自定义按名称排序追加。
 /// 同名以先出现者为准（内置 > 工作区 > 全局），避免自定义覆盖内置类型语义。
@@ -657,7 +581,7 @@ pub(crate) fn render_agent_file(
 /// 渲染「可用子代理类型」清单（名称 + 描述 + 何时用）——注入主 agent 上下文，
 /// 帮助其决定 `spawn_subagent` 的 `agent` 选型。**只含元数据，不含指令正文**。
 ///
-/// 无论 `agents` 是否为空都返回非空文本：内置四类永远存在，空清单只会发生在调用方
+/// 无论 `agents` 是否为空都返回非空文本：内置类型永远存在，空清单只会发生在调用方
 /// 传入空切片时；此时连「用 `agent` 字段指定类型、留空即 general」这一基本用法都无从得知，
 /// 返回空串等于静默丢失选型说明。
 ///
@@ -670,9 +594,7 @@ pub fn render_catalog(agents: &[Agent]) -> String {
          `general`（通用子代理）。\n\n\
          选型（按职责选，不要一律用 general）：\n\
          - 要**改文件、跑命令**、或做无特定纪律的批量处理 → `general`\n\
-         - 只要**知道东西在哪**（哪个文件/哪一行叫什么） → `explore`\n\
-         - 要**对比、根因、能追溯的结论** → `research`\n\
-         - 要**一份可核对的实施计划**（还没准备动手） → `plan`\n\n",
+         - 只要**知道东西在哪**（哪个文件/哪一行叫什么） → `explore`\n\n",
     );
     for a in agents {
         let builtin_tag = if a.builtin { "（内置）" } else { "" };
@@ -721,40 +643,24 @@ mod tests {
     }
 
     #[test]
-    fn 内置四类始终存在() {
+    fn 内置两类始终存在() {
         with_empty_data_dir(|| {
             let root = tmp_dir("builtin");
             let agents = collect(&root.to_string_lossy());
-            assert_eq!(agents.len(), 4);
-            for (i, want) in [
-                BUILTIN_GENERAL,
-                BUILTIN_EXPLORE,
-                BUILTIN_RESEARCH,
-                BUILTIN_PLAN,
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            assert_eq!(agents.len(), 2);
+            for (i, want) in [BUILTIN_GENERAL, BUILTIN_EXPLORE].into_iter().enumerate() {
                 assert_eq!(agents[i].name, want, "内置类型顺序固定（第 {i} 位）");
             }
             assert!(agents.iter().all(|a| a.builtin));
             assert!(agents[1].instructions.contains("定位"), "探索类型要讲定位");
-            assert!(
-                agents[2].instructions.contains("证据"),
-                "研究类型要给证据链"
-            );
-            assert!(
-                agents[3].instructions.contains("验收判据"),
-                "计划类型要讲验收"
-            );
             let _ = std::fs::remove_dir_all(&root);
         });
     }
 
-    /// 四类内置子代理必须**各有专属指令且互不重复**：选型靠的是职责差异，
+    /// 内置子代理必须**各有专属指令且互不重复**：选型靠的是职责差异，
     /// 两段指令逐字相同意味着「两个类型其实是一个」，而清单里却让模型以为自己有得选。
     #[test]
-    fn 内置四类各有专属指令且互不重复() {
+    fn 内置两类各有专属指令且互不重复() {
         let mut seen: Vec<(String, String)> = Vec::new();
         for a in builtins() {
             let body = a.instructions.trim().to_string();
@@ -774,10 +680,10 @@ mod tests {
             }
             seen.push((a.name.clone(), body));
         }
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 2);
     }
 
-    /// 三个只读类型的工具建议必须**不含**写类与执行类工具，且 `general` 不受限。
+    /// 只读类型（`explore`）的工具建议必须**不含**写类与执行类工具，且 `general` 不受限。
     ///
     /// 这是「只读」在提示词层面唯一能机械检查的部分（真门禁靠运行模式）——
     /// 若这里写了 `run_command`，模型会把它当成授权。
@@ -810,18 +716,13 @@ mod tests {
         }
     }
 
-    /// 选型说明必须真的把四个类型分开讲：只列描述时模型倾向全选 `general`。
+    /// 选型说明必须真的把内置类型分开讲：只列描述时模型倾向全选 `general`。
     #[test]
-    fn 清单给出四类选型指引() {
+    fn 清单给出内置类型选型指引() {
         with_empty_data_dir(|| {
             let root = tmp_dir("catalog-hint");
             let cat = render_catalog(&collect(&root.to_string_lossy()));
-            for t in [
-                BUILTIN_GENERAL,
-                BUILTIN_EXPLORE,
-                BUILTIN_RESEARCH,
-                BUILTIN_PLAN,
-            ] {
+            for t in [BUILTIN_GENERAL, BUILTIN_EXPLORE] {
                 assert!(cat.contains(t), "清单缺类型 {t}");
             }
             assert!(cat.contains("选型"), "清单必须显式给选型指引");
@@ -843,8 +744,8 @@ mod tests {
                 "---\nname: 数据库迁移专员\ndescription: 写迁移脚本\nwhen_to_use: 改表结构时\ntools: read_file, run_command\n---\n你是数据库迁移专员。",
             );
             let agents = collect(&root.to_string_lossy());
-            assert_eq!(agents.len(), 5);
-            let a = &agents[4];
+            assert_eq!(agents.len(), 3);
+            let a = &agents[2];
             assert_eq!(a.name, "数据库迁移专员");
             assert_eq!(a.description, "写迁移脚本");
             assert_eq!(a.when_to_use, "改表结构时");
@@ -861,7 +762,7 @@ mod tests {
             let root = tmp_dir("nofm");
             write_agent(&root, "helper.md", "你是助手，随叫随到。");
             let agents = collect(&root.to_string_lossy());
-            let a = &agents[4];
+            let a = &agents[2];
             assert_eq!(a.name, "helper");
             assert!(a.description.contains("随叫随到"));
             let _ = std::fs::remove_dir_all(&root);
@@ -874,9 +775,9 @@ mod tests {
             let root = tmp_dir("empty");
             write_agent(&root, "a.md", "---\nname: a\ndescription: x\n---\n\n");
             let agents = collect(&root.to_string_lossy());
-            assert_eq!(agents.len(), 4, "空正文定义应被跳过，只剩内置四类");
+            assert_eq!(agents.len(), 2, "空正文定义应被跳过，只剩内置两类");
             let missing = root.join("does-not-exist");
-            assert_eq!(collect(&missing.to_string_lossy()).len(), 4);
+            assert_eq!(collect(&missing.to_string_lossy()).len(), 2);
             let _ = std::fs::remove_dir_all(&root);
         });
     }
@@ -916,8 +817,6 @@ mod tests {
             let cat = render_catalog(&collect(&root.to_string_lossy()));
             assert!(cat.contains(BUILTIN_GENERAL));
             assert!(cat.contains(BUILTIN_EXPLORE));
-            assert!(cat.contains(BUILTIN_RESEARCH));
-            assert!(cat.contains(BUILTIN_PLAN));
             assert!(cat.contains("分析员"));
             assert!(cat.contains("需要根因时"));
             assert!(!cat.contains("秘密纪律XYZ"), "子代理清单泄漏了指令正文");
@@ -944,7 +843,7 @@ tools: [\"read_file\", \"run_command\", \"use_skill\"]
 正文二。
 ",
             );
-            let a = &collect(&root.to_string_lossy())[4];
+            let a = &collect(&root.to_string_lossy())[2];
             assert_eq!(a.tools, vec!["read_file", "run_command", "use_skill"]);
             assert!(a.instructions.contains("正文一。"));
             assert!(a.instructions.contains("正文二。"));
@@ -964,8 +863,8 @@ tools: [\"read_file\", \"run_command\", \"use_skill\"]
             write_agent(&root, "x.md", "---\nname: x---\n中\n---\n正文。");
             // 不 panic 即通过；同时定义仍被产出。
             let agents = collect(&root.to_string_lossy());
-            assert_eq!(agents.len(), 5, "非法 frontmatter 也应按兜底路径产出定义");
-            assert!(!agents[4].instructions.is_empty());
+            assert_eq!(agents.len(), 3, "非法 frontmatter 也应按兜底路径产出定义");
+            assert!(!agents[2].instructions.is_empty());
             let _ = std::fs::remove_dir_all(&root);
         });
     }

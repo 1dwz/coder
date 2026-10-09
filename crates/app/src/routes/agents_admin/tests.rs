@@ -170,8 +170,6 @@ async fn 子代理预览的放行集与真实派发链同源() {
     for name in [
         crate::agents::BUILTIN_GENERAL,
         crate::agents::BUILTIN_EXPLORE,
-        crate::agents::BUILTIN_RESEARCH,
-        crate::agents::BUILTIN_PLAN,
         "reader",
     ] {
         // 真实派发链：`subagent::child_tools` → runner 第 4 参 → `run_exec` 的 tool_limit；
@@ -544,7 +542,7 @@ async fn 保存的类型进入主代理的选型清单() {
 
 /// 与内置同名的自定义文件**必须被如实报告为「被忽略」**，不能只在日志里 warn。
 ///
-/// 这是本模块唯一「改了没反应」的失败形态：子代理的内置四类不可被文件覆盖
+/// 这是本模块唯一「改了没反应」的失败形态：子代理的内置类型不可被文件覆盖
 /// （与模式**刻意相反**——模式的同名 `.md` 是覆盖），因此手写 `.coder/agents/general.md`
 /// 会被完全忽略。用户改完那个文件看到的是「一点变化都没有」，不知道原因也不知道该删它。
 ///
@@ -960,7 +958,7 @@ async fn 三入口都拦住穿越名() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 内置四类**不得经 API 被改写**：`PUT /api/agents/<内置名>` 必须 400，且**不得落盘**。
+/// 内置类型名**不得经 API 被改写**：`PUT /api/agents/<内置名>` 必须 400，且**不得落盘**。
 ///
 /// 反向对照：把 `put_agent` 里的 `is_builtin_name` 那条去掉即红（会变成 200 并写出文件）。
 /// 同时验证**不误伤**：同名自定义类型（非内置名）仍能正常保存。
@@ -973,8 +971,6 @@ async fn 内置类型不可通过接口改写() {
     for name in [
         crate::agents::BUILTIN_GENERAL,
         crate::agents::BUILTIN_EXPLORE,
-        crate::agents::BUILTIN_RESEARCH,
-        crate::agents::BUILTIN_PLAN,
     ] {
         let target = agent_file_in(&Target::Project(cwd.clone()), name);
         let res = put_agent(

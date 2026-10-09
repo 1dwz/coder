@@ -131,9 +131,8 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, current }) {
 
       <CatalogGroup title="子代理类型" count={(wsAgents || []).length}>
         <p className="hint" style={{ marginTop: 0 }}>
-          主 agent 用 <code>spawn_subagent</code> 派发子任务时的可选类型：内置四类——<code>general</code>
-          （通用，能读写与跑命令）、<code>explore</code>（只读快速定位）、<code>research</code>（只读深度调研，
-          带证据链）、<code>plan</code>（只读产出可执行方案）——或工作区 <code>.coder/agents/*.md</code> / 全局
+          主 agent 用 <code>spawn_subagent</code> 派发子任务时的可选类型：内置两类——<code>general</code>
+          （通用，能读写与跑命令）、<code>explore</code>（只读快速定位）——或工作区 <code>.coder/agents/*.md</code> / 全局
           <code>%APPDATA%/coder/agents/*.md</code> 自定义。文件用 frontmatter 写
           <code>name</code> / <code>description</code> / <code>when_to_use</code> / <code>tools</code>，
           正文即子代理系统指令；每个类型用哪个模型见「模型 → 用途绑定」。
