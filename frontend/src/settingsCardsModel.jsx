@@ -45,7 +45,7 @@ import {
 ///
 /// 「实际生效」必须显示——这是本区最核心的信息。没有它，用户看到四个下拉
 /// 却不知道改完到底谁在用哪个模型，只能靠保存后跑一次任务去试。
-export function PurposeRow({ row, models, onChange }) {
+function PurposeRow({ row, models, onChange }) {
   const opts = modelOptions(models)
   const known = opts.some((o) => o.value === row.bound)
   return (
@@ -141,7 +141,7 @@ export function DanglingSection({ rows, models, onClear }) {
 /// 灰显的是「该模型未声明支持这一档」。它**仍然可点**：点了就把这一档加进声明
 /// （见 `applyStrength`）——用户点「极高」的意思就是「我要用极高」，让他先去别的
 /// 输入框里改一行字再回来点，属于把内部模型漏到界面上。
-export function StrengthButtons({ model, options, onChange }) {
+function StrengthButtons({ model, options, onChange }) {
   const th = thinkingModel(model, options)
   const btns = strengthButtons(model, options)
   return (
@@ -170,7 +170,7 @@ export function StrengthButtons({ model, options, onChange }) {
 /// 「思考模式」只表达**能力**（这个模型是不是推理模型），不表达「这一轮想不想思考」：
 /// 关掉只是声明「不需要思考」，因此不发送任何思考参数。想让一个会思考的模型这一轮不思考，
 /// 用强度里的「关闭」——两个控件各只有一个含义，不会出现「两处都关才真的关掉」。
-export function CapabilityToggles({ model, onChange }) {
+function CapabilityToggles({ model, onChange }) {
   const st = capabilityState(model)
   return (
     <div className="mf-group">
@@ -200,7 +200,7 @@ export function CapabilityToggles({ model, onChange }) {
 ///
 /// 为什么收进折叠区：这三项都是「上游选错了才需要动」的细节，日常配置不该看见它们
 /// ——但**必须有**，因为它们是「字段名发错被静默忽略」这类问题的唯一出口。
-export function AdvancedFields({ model, options, onChange }) {
+function AdvancedFields({ model, options, onChange }) {
   return (
     <details className="adv">
       <summary>高级（发送格式与支持的强度）</summary>
@@ -252,7 +252,7 @@ export function AdvancedFields({ model, options, onChange }) {
 ///
 /// 下拉只是**快捷填入**，所以在它下面同时保留数字框：改完下拉能立刻看到写进去的数字，
 /// 想填 150K 这种非标准值也能直接改。这样不会出现「选了自定义之后值存在哪」的问题。
-export function ContextWindowField({ model, onChange }) {
+function ContextWindowField({ model, onChange }) {
   const ctx = contextWindowChoice(model.context_window)
   return (
     <div className="mf-group">
@@ -296,7 +296,7 @@ export function ContextWindowField({ model, onChange }) {
 /// 为什么值得单独一个字段：`max_tokens` 直接决定「一次回答能有多长」，而它此前**只在
 /// JSON 里可改**——界面上完全没有入口，用户只能看到「最大输出为 0 时使用上游默认」这句
 /// 说明却无处设置。目录自动填充也会写它（`output`），因此这里必须有一个可见的落点。
-export function MaxOutputField({ model, onChange }) {
+function MaxOutputField({ model, onChange }) {
   const mo = maxOutputChoice(model.max_tokens)
   return (
     <div className="mf-group">
@@ -344,7 +344,7 @@ export function MaxOutputField({ model, onChange }) {
 ///   填过就不动」是需求原话；
 /// - **`ready=false` 与「查不到」分开说**：目录还没就绪时说「还没就绪」，而不是让用户
 ///   以为上游没有这个模型。
-export function ModelIdField({
+function ModelIdField({
   model,
   catalog,
   onCatalogQuery,
@@ -414,7 +414,7 @@ export function ModelIdField({
 /// 卡里**不再有可展开的表单**：编辑与新建共用同一个弹窗（见 `ModelDialog`）。
 /// 一屏里同时存在「内联展开的编辑表单」与「弹窗里的新建向导」时，同一个字段
 /// 在两处排布不同、按钮位置也不同 —— 用户得记住两套。
-export function ModelCard({
+function ModelCard({
   model,
   index,
   isDefault,

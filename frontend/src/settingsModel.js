@@ -211,7 +211,7 @@ export function danglingBindings(rows, models) {
 // （把不支持的强度挪到最近的可用档位），用户看不出「到底会发什么」。现在一律用白话直接说清。
 
 /// 强度按钮（顺序从低到高；`value` 必须与后端 `thinking::Level` 逐字一致）。
-export const STRENGTHS = [
+const STRENGTHS = [
   { value: '', label: '不指定' },
   { value: 'off', label: '关闭' },
   { value: 'minimal', label: '最小' },
@@ -223,7 +223,7 @@ export const STRENGTHS = [
 ]
 
 /// 强度值 → 按钮文案（未知值原样返回，便于如实显示手改库里的怪值）。
-export function strengthLabel(value) {
+function strengthLabel(value) {
   const v = String(value ?? '')
   return STRENGTHS.find((s) => s.value === v)?.label || v
 }

@@ -170,7 +170,7 @@ body {
 /* 会话行右侧动作：置顶 + 删除，hover 才出现（保持列表清爽） */
 .s-actions { flex: none; display: inline-flex; align-items: center; gap: 2px; opacity: 0; transition: .15s; }
 .session:hover .s-actions { opacity: 1; }
-.s-pin, .s-del {
+.s-del {
   width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center;
   color: var(--text-faint); transition: .13s;
 }
@@ -549,10 +549,6 @@ body {
 .assistant-body tbody tr:hover { background: var(--panel-2); }
 .assistant-body h1, .assistant-body h2, .assistant-body h3, .assistant-body h4 {
   margin: 16px 0 8px; font-size: 15.5px; font-weight: 650;
-}
-.assistant-body .ic {
-  padding: 1px 6px; border-radius: 6px; background: var(--panel-2); border: 1px solid var(--border);
-  font: 12.5px/1.6 Consolas, "Cascadia Mono", monospace; color: var(--accent);
 }
 .assistant-body .md-body > :first-child { margin-top: 0; } /* 消息首块(标题16px/代码块10px)不残留顶部 margin，与上方工具卡贴紧 */
 .assistant-body .md-body > :last-child { margin-bottom: 0; } /* 消息末块不残留 10px，收紧与下方工具卡的间隔 */
@@ -1053,15 +1049,7 @@ body {
 }
 .pk-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--text-faint); }
 .pk-dot.ok { background: var(--ok); }
-.pk-empty, .pk-tip { padding: 12px 10px; color: var(--text-faint); font-size: 12px; text-align: center; }
-.pk-tip { text-align: left; background: var(--panel-2); border-radius: 9px; }
-.pk-tip-title { color: var(--text-dim); font-weight: 600; margin-bottom: 4px; }
-.pk-tip-body { font-size: 11.5px; line-height: 1.7; color: var(--text-faint); }
-.pk-tip-body code {
-  padding: 1px 5px; border-radius: 5px; margin: 0 1px;
-  background: rgba(79, 140, 255, .15); border: 1px solid rgba(79, 140, 255, .3);
-  font: 11px/1.5 Consolas, "Cascadia Mono", monospace; color: #b9caff;
-}
+.pk-empty { padding: 12px 10px; color: var(--text-faint); font-size: 12px; text-align: center; }
 .pk-foot {
   display: flex; align-items: center; gap: 6px; margin-top: 5px; padding: 8px 9px 4px;
   border-top: 1px solid var(--border-soft); color: var(--text-faint); font-size: 11.5px;
@@ -1228,7 +1216,6 @@ button.pk-foot:hover { color: var(--accent); }
   border: 1px solid var(--accent); border-radius: 8px; background: var(--panel);
   color: var(--text); font: 12px/1.6 inherit; outline: none;
 }
-.foot-note { max-width: 900px; margin: 8px auto 0; text-align: center; color: var(--text-faint); font-size: 11.5px; }
 
 /* ---------- 任务面板（设置页「任务」分区）：任务历史 + 后台任务 ---------- */
 /* 行式布局：状态徽标 + 单行摘要 + 元信息 + 操作按钮；窄屏下摘要自动截断 */
@@ -1364,8 +1351,6 @@ button.pk-foot:hover { color: var(--accent); }
   .chip { max-width: 76%; }
   .sidebar-show { display: none; }
 }
-.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-.dot.ok { background: var(--ok); }
 
 /* ---------- 弹窗 ---------- */
 .modal-mask {
@@ -1388,10 +1373,6 @@ button.pk-foot:hover { color: var(--accent); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 
 /* ---------- 设置弹窗：多模型编辑 ---------- */
-.section-title {
-  display: flex; align-items: center; justify-content: space-between;
-  color: var(--text-dim); font-size: 13px; font-weight: 600; margin: 6px 0 10px;
-}
 .model-card {
   border: 1px solid var(--border-soft); border-radius: 11px; background: var(--panel-2);
   padding: 10px 12px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 8px;
@@ -1417,17 +1398,6 @@ button.pk-foot:hover { color: var(--accent); }
 .new-actions .sub { font-size: 11px; color: rgba(255, 255, 255, .75); font-weight: 400; margin-top: 2px; }
 .modal .new-actions .btn { padding: 12px 14px; text-align: center; }
 
-/* ---------- 设置页：分区折叠（旧版折叠头，部分弹窗仍复用） ---------- */
-.settings-sec {
-  display: flex; align-items: center; gap: 7px; margin: 18px 0 10px;
-  color: var(--text-dim); font-size: 13px; font-weight: 600;
-  cursor: pointer; user-select: none;
-}
-.settings-sec:first-of-type { margin-top: 6px; }
-.settings-sec .chev { display: inline-flex; color: var(--text-faint); transition: transform .18s; flex: none; }
-.settings-sec .chev.open { transform: rotate(180deg); }
-.settings-sec .sec-extra { margin-left: auto; font-weight: 400; }
-.settings-sec .sec-extra .btn { font-weight: 400; }
 
 /* ---------- 设置页：模型卡 ---------- */
 /* 卡头是一行摘要，**不可点**（改/删各有显式按钮）——因此不能给 pointer 光标：
@@ -1485,7 +1455,6 @@ button.pk-foot:hover { color: var(--accent); }
 /* 思考等级在「已关思考」时必须一眼看出不可用 */
 .mf-group label.dim { opacity: .55; }
 .thinking-note { margin-top: 4px; }
-.thinking-caveat { margin-top: 2px; color: var(--text-faint); font-size: 11px; }
 /* ---------- Token 面板：输入/输出上下箭头区分 ---------- */
 .tokens-chip .tk.up b { color: var(--accent); }
 .tokens-chip .tk.down b { color: #b48cff; }
@@ -1771,39 +1740,6 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .ws-missing-flag .wm-ico { flex: none; line-height: 1.5; }
 
-/* MCP 白名单（工具分区内的第二轴）。与上方内置白名单视觉上分段——两块分别是独立的开关，
-   混成一段会让人以为「勾了 MCP 就等于勾了内置」。 */
-.mcp-policy {
-  margin-top: 16px; padding: 12px 13px; border: 1px solid var(--border);
-  border-radius: 12px; background: var(--panel-2);
-}
-.mcp-policy-toggle { display: flex !important; align-items: flex-start !important; gap: 10px; margin: 0 !important; cursor: pointer; }
-.mcp-policy-toggle input { width: auto; margin-top: 3px; accent-color: var(--accent); }
-.mcp-policy-toggle b { display: block; color: var(--text); font-size: 13px; font-weight: 600; }
-.mcp-policy-toggle small { display: block; color: var(--text-faint); font-size: 12px; line-height: 1.5; margin-top: 2px; }
-.mcp-policy-summary { margin: 10px 0 0 !important; color: var(--text-dim); line-height: 1.6; }
-.mcp-policy-tools { margin-top: 10px; }
-.mcp-policy-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-.mcp-policy-count { color: var(--text-faint); font-size: 11.5px; font-variant-numeric: tabular-nums; }
-.mcp-policy-group + .mcp-policy-group { margin-top: 10px; }
-.mcp-policy-group-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
-.mcp-policy-group-head code {
-  color: var(--accent); font: 12px/1.6 Consolas, "Cascadia Mono", monospace; font-weight: 600;
-}
-/* 已启用但当前不可用：琥珀色警示而不是红色——它不是错误，是「server 没连上」这个常态。
-   逐项可移除，因为保存会整份覆盖，留着它们才是正确行为。 */
-.mcp-policy-warn { margin: 10px 0 0 !important; color: #e8c07a !important; line-height: 1.6; }
-.mcp-policy-missing { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.mcp-policy-missing-item {
-  display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
-  padding: 3px 4px 3px 8px; border-radius: 8px;
-  border: 1px solid rgba(208, 138, 26, .45); background: rgba(208, 138, 26, .1);
-}
-.mcp-policy-missing-item code {
-  color: #e8c07a; font: 11.5px/1.6 Consolas, "Cascadia Mono", monospace;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.mcp-policy-missing-item .btn { padding: 1px 7px; }
 
 /* 局域网访问口令：设置页展示 + 未鉴权时的整屏门 */
 .lan-token { margin-top: 12px; }
@@ -1849,32 +1785,6 @@ button.pk-foot:hover { color: var(--accent); }
 .token-card button { align-self: flex-start; }
 
 /* 项目级工具白名单（设置页「工具」分区 + 工具弹窗的启用标注） */
-.tool-policy-err {
-  margin: 0 0 12px !important; padding: 8px 11px; border-radius: 9px; color: #ffd7d7 !important;
-  background: rgba(255, 107, 107, .12); border: 1px solid rgba(255, 107, 107, .35);
-}
-/* 保存成功：与错误条同一视觉层级，但用绿色——用户需要确认「已经落盘」而不是「点了没反应」 */
-.tool-policy-ok {
-  margin: 0 0 12px !important; padding: 8px 11px; border-radius: 9px; color: #b9f0c8 !important;
-  background: rgba(74, 222, 128, .1); border: 1px solid rgba(74, 222, 128, .3);
-}
-.tool-policy-head {
-  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-  margin: 4px 0 6px; padding: 10px 12px; border: 1px solid var(--border);
-  border-radius: 11px; background: var(--panel-2);
-}
-.tool-policy-ws-label { color: var(--text-faint); font-size: 12px; white-space: nowrap; }
-/* 当前工作区：显示名 + 真实路径。**不可切换**——目标就是当前会话那个项目。 */
-.tool-policy-name { color: var(--text); font-size: 13px; font-weight: 600; white-space: nowrap; }
-.tool-policy-path {
-  flex: 1; min-width: 0; color: var(--text-faint); font: 11px/1.6 Consolas, "Cascadia Mono", monospace;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.tool-policy-source { margin: 2px 0 0 !important; }
-.tool-policy-quick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0 2px; }
-.tool-policy-quick .spacer { flex: 1; }
-.tool-policy-count { color: var(--text-faint); font-size: 11.5px; }
-.tool-policy-block { margin-top: 10px; }
 .tool-policy-list { display: flex; flex-direction: column; gap: 3px; }
 .tool-policy-row {
   display: flex !important; align-items: center; gap: 9px; margin: 0 !important;
@@ -1900,30 +1810,6 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .tool-policy-flag.ok { background: rgba(74, 222, 128, .14); color: #9ae6b4; }
 .tool-policy-flag.bad { background: rgba(255, 107, 107, .14); color: #ffb4b4; }
-.tool-policy-note { margin-top: 14px !important; line-height: 1.6; }
-/* 取消勾选的即时影响：改动从正在跑的任务的下一轮起生效，后果必须在这一刻显著可见 */
-.tool-policy-warn {
-  margin-top: 8px !important; padding: 8px 11px; border-radius: 9px; line-height: 1.65;
-  background: rgba(255, 200, 87, .1); border: 1px solid rgba(255, 200, 87, .32);
-  color: #ffe0a3 !important;
-}
-
-/* 配置文件读出来的问题（一个字段写错就可能让整份清单或某一条轴回落默认）。
-   这是**失效时的唯一线索**，必须比普通提示更显眼，所以用警告色边框把它围成一块；
-   列表里每条一个字段，窄屏用 pre-wrap 让长说明能折行而不被裁掉。 */
-.tool-policy-problems { margin-top: 10px; }
-.tool-policy-problems .tool-policy-warn { margin-top: 0 !important; }
-.tool-policy-problems ul {
-  margin: 6px 0 0; padding-left: 18px;
-  color: var(--text-faint) !important; line-height: 1.6;
-}
-.tool-policy-problems li { white-space: pre-wrap; overflow-wrap: anywhere; }
-.tool-policy-warn strong { color: #fff; }
-.tool-policy-warn code {
-  padding: 0 4px; border-radius: 4px; background: rgba(0, 0, 0, .25);
-  font: 11px/1.6 Consolas, "Cascadia Mono", monospace;
-}
-.dot.off { background: var(--text-faint); }
 
 /* ---------- 模型卡：强度按钮组 / 能力开关 / 高级折叠 ---------- */
 /* 强度是一排按钮（对齐参考实现）：一次点击就是一次选择，不用先展开下拉再找。 */
@@ -2080,7 +1966,7 @@ button.pk-foot:hover { color: var(--accent); }
 
 /* ---------- 设置页「工具与能力」分区：按来源分组的折叠清单（原「🧰 工具」弹窗） ----------
    这份清单是只读的：分组默认折叠（五节全铺开超过十屏），选中态与可用标注都由
-   「项目工具开关」分区的同一套判据给出，因此沿用 `.tool-policy-flag` / `.dot` 那几个类，
+   「项目工具开关」分区的同一套判据给出，因此沿用 `.tool-policy-flag` 这类标记，
    视觉上两处分区一眼能看出是同一件事。 */
 .catalog-group { margin-bottom: 10px; border: 1px solid var(--border-soft); border-radius: 11px; overflow: hidden; }
 /* 折叠头是 <button>（键盘可达 + aria-expanded），所以要把浏览器默认样式整套抹掉 */
@@ -2117,10 +2003,6 @@ button.pk-foot:hover { color: var(--accent); }
 /* 规则预览与工具白名单这类内容是**整段就是全部信息**，省略号会让它几乎无用：换行铺开 */
 .catalog-item-desc.spread { white-space: pre-wrap; overflow-wrap: anywhere; }
 .catalog-item-meta { margin-top: 4px; color: var(--text-faint); font-size: 11.5px; }
-/* 未启用（受工作区开关管辖且被关掉）：整条压暗 + 名字划掉，折叠列表里也能扫出来 */
-.catalog-item.gated-off { opacity: .72; }
-.catalog-item.gated-off .catalog-item-head b code { color: var(--text-faint); text-decoration: line-through; }
-.catalog-item .dot { flex: none; }
 
 /* 模式 / 子代理分区（「设置 → 模式」「设置 → 子代理」）：
    列表 = 「自定义 / 内置·只读」两节（层降级为行内小徽标）+ 编辑页（单栏紧凑，左上角返回）两级。
@@ -2151,16 +2033,13 @@ button.pk-foot:hover { color: var(--accent); }
 .modes-scope-btn:hover:not(:disabled) { background: var(--panel-2); color: var(--text-dim); }
 .modes-scope-btn.on { background: color-mix(in srgb, var(--accent) 16%, var(--panel-2)); color: var(--accent); }
 .modes-scope-btn:disabled { cursor: not-allowed; opacity: .48; }
-/* 层徽标三色（编辑页顶栏用）：项目级（蓝）/ 全局（紫）。列表行内的小层标记用更轻的
+/* 层徽标两色（编辑页顶栏用）：项目级（蓝）/ 全局（紫）。列表行内的小层标记用更轻的
    `.modes-tier`（见上）；这两个带色徽标只出现在「这条定义属于哪一层」的强结论处。 */
 .badge.scope-project {
   background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent);
 }
 .badge.scope-global {
   background: color-mix(in srgb, var(--accent-2) 22%, transparent); color: var(--accent-2);
-}
-.badge.scope-other {
-  background: color-mix(in srgb, #e0b341 20%, transparent); color: #e0b341;
 }
 /* 列表工具条：筛选框 + 新建按钮。 */
 .modes-listbar { margin: 10px 0 8px; display: flex; align-items: center; gap: 6px; }

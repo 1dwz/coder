@@ -178,9 +178,3 @@ export function playCue(cue, { enabled = true, now = Date.now() } = {}) {
     return false
   }
 }
-
-/// 重置内部状态（仅供单测：清节流计时与 AudioContext 单例）。
-export function __resetSoundForTest() {
-  lastPlayedAt = 0
-  ctx = null
-}

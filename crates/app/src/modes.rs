@@ -110,12 +110,6 @@ impl ModeSkills {
             ),
         }
     }
-
-    /// 是否与 `all`（缺省）等价——界面据此把「什么都没写」显示成「全部」。
-    #[allow(dead_code)] // 文档化的判定口，当前调用方只有测试与界面语义对照
-    pub fn is_all(&self) -> bool {
-        matches!(self, ModeSkills::All)
-    }
 }
 
 /// frontmatter 的 `skills` 键解析（唯一实现，设置页与手写文件同口径）。

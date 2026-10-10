@@ -29,8 +29,9 @@ pub fn protocol_names() -> Vec<String> {
 /// 「追问一次 → 以正文收尾」那条降级路径，而子代理的指令又要求它用 `finish_task` 交付
 /// ——提示词与下发的 `tools` 自相矛盾。
 ///
-/// 与 `tools/registry.rs` 的 `PROTOCOL` 常量同口径（那一条是「动态注册不得顶掉它们」，
-/// 本函数是「类型白名单不得裁掉它们」，两处都必须恒开才自洽）。
+/// 名单唯一来源（[`protocol_names`]）：动态注册不得顶掉它们（`tools::registry::validate_name`）
+/// 与类型白名单不得裁掉它们（`tools::pipeline::Pipeline::check`）都问本函数，
+/// 两处各自写一份字面量迟早只改一处。
 pub fn is_protocol(name: &str) -> bool {
     protocol_names().iter().any(|p| p == name)
 }

@@ -18,8 +18,6 @@ use common::ToolDef;
 pub const RESERVED_MCP_PREFIX: &str = "mcp__";
 /// 插件工具的保留前缀（`ex__plugin__tool`）。
 pub const RESERVED_PLUGIN_PREFIX: &str = "ex__";
-/// 协议工具名（恒开，不允许被动态注册顶掉）。
-const PROTOCOL: &[&str] = &["update_plan", "finish_task"];
 /// 动态工具数量上限：注册表是进程级共享状态，管理端点又是无鉴权的本机端点，
 /// 不设上限时一个脚本循环注册即可把每个请求的 `tools` 数组撑爆。
 pub const MAX_DYNAMIC_TOOLS: usize = 64;
@@ -163,7 +161,7 @@ fn validate_name(name: &str) -> Result<(), String> {
             "工具名不得使用保留前缀 {RESERVED_MCP_PREFIX} / {RESERVED_PLUGIN_PREFIX}（外部工具命名空间）"
         ));
     }
-    if PROTOCOL.contains(&name) {
+    if crate::tool_catalog::is_protocol(name) {
         return Err(format!("{name} 是协议工具，不允许被动态注册覆盖"));
     }
     Ok(())

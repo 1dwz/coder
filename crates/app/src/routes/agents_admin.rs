@@ -373,7 +373,7 @@ pub(super) async fn agent_effective(
         "allow_subagents": allow_subagents,
         "goal_active": goal_active,
         "builtin": agent.builtin,
-        "source": agent_source_label(&agent),
+        "source": agent.origin.label(),
         // 类型自己声明的白名单：**空数组 = 不限制**（与模式的三态不同，见 `Agent::tools`）。
         "declared_tools": agent.tools,
         "unrestricted": agent.tools.is_empty(),
@@ -387,15 +387,6 @@ pub(super) async fn agent_effective(
         "counts": counts,
     }))
     .into_response()
-}
-
-/// 类型的来源标记（与 `agent_json` 的 `source` 同口径，取自 `source_and_file`）。
-fn agent_source_label(a: &crate::agents::Agent) -> &'static str {
-    match a.origin {
-        AgentOrigin::Builtin => "builtin",
-        AgentOrigin::Global => AgentOrigin::Global.label(),
-        AgentOrigin::Project => AgentOrigin::Project.label(),
-    }
 }
 
 #[derive(Deserialize)]

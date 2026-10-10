@@ -59,9 +59,38 @@ pub fn db(tag: &str) -> (Db, PathBuf) {
 }
 
 /// `(SharedState, 临时目录)`：状态挂在全新临时目录上。
+///
+/// **注意**：本函数只把数据目录注入 `AppState.data_dir`，**不碰进程级的 `CODER_DATA_DIR`**。
+/// 若被测代码会通过 `paths::data_dir()` 读那个环境变量（典型：技能目录
+/// `skills::resolve_dir` → `paths::skills_dir`），必须再持 [`pin_data_dir`]。
+/// 不持的后果是间歇性红：并行用例里改了该变量的那个恰好把守卫 Drop 掉，
+/// 本用例就读到**真实**的 `%APPDATA%/coder`（机器上有多少技能、多少全局定义全凭运气）。
 pub fn state(tag: &str) -> (SharedState, PathBuf) {
     let dir = fresh_temp_dir(tag);
     (state_with_dir(&dir), dir)
+}
+
+/// 把进程级 `CODER_DATA_DIR` 钉到一个**空**临时目录，返回 [`EnvGuard`]（Drop 时还原）。
+///
+/// 什么时候需要它：被测代码会经 `paths::data_dir()` 读进程级环境变量时。已知的唯一
+/// 路径是技能目录（`skills::resolve_dir` → `paths::skills_dir` → `<数据目录>/skills`），
+/// 而它直接决定 `use_skill` 是否被追加进下发集合——所以**任何断言工具集合的用例**
+/// 都受它影响。
+///
+/// 为什么这条重要（2026-10-11 实测）：`routes::modes_admin::tests::预览的放行集与真实下发集合同源`
+/// 会先跑 `build_tool_defs`（此刻读环境变量）再跑一次预览端点（再读一次）。两者**之间**若另一个
+/// 用例的 `EnvGuard` 被 Drop，环境变量就还原成真实数据目录（本机 9 个技能）→ 第二次读到
+/// `use_skill`、第一次没有 → 断言报「预览与真实下发不一致」，而两边代码完全正确。
+/// 症状是「过滤跑约一半失败、全量跑稳定通过」（因为全量时并行竞争窗口不同）。
+///
+/// ⚠️ **必须绑到变量上**（如 `let _pin = pin_data_dir("tag");`）：写成 `let _ =` 会立刻 Drop。
+/// 且本守卫会**阻塞其他持 `ENV_LOCK` 的用例**（互相串行），因此不要把它包住耗时很长的范围。
+pub fn pin_data_dir(tag: &str) -> crate::paths::EnvGuard {
+    let dir = fresh_temp_dir(&format!("data-pin-{tag}"));
+    let guard = crate::paths::EnvGuard::lock_now();
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    std::env::set_var("CODER_DATA_DIR", &dir);
+    guard.with_prev(prev)
 }
 
 /// 把响应当成 JSON 读出来（端点测试里重复了十来次的 `to_bytes` + `from_slice`）。

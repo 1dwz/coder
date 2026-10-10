@@ -1097,7 +1097,7 @@ async fn get_settings(
 /// 兜底：netstat 解析失败时枚举全部 IPv4，按名称/网段特征剔除虚拟网卡。
 /// 返回形如 `http://192.168.1.5:7610`。无候选时返回空 Vec。
 fn lan_urls() -> Vec<String> {
-    let port = server_port();
+    let port = crate::server_port();
     let mut ips = default_route_ips();
     if ips.is_empty() {
         ips = fallback_physical_ips();
@@ -1117,10 +1117,6 @@ fn lan_urls() -> Vec<String> {
 fn is_clash_fake_ip(ip: std::net::Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 198 && o[1] & 0xFE == 18
-}
-
-fn server_port() -> u16 {
-    crate::server_port()
 }
 
 /// 解析 `netstat -rn` 中默认路由（`0.0.0.0  0.0.0.0  <网关>  <接口IP>`）的接口 IP。

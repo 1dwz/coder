@@ -912,16 +912,6 @@ pub(super) async fn delete_mode(
     .into_response()
 }
 
-/// 路由用：把 `require_cwd` 的文案转成 400（测试与 handler 共用的薄封装）。
-///
-/// 返回 `Box<Response>` 而不是 `Response`：axum 的 `Response` 较大，直接放进 `Err` 会触发
-/// clippy 的 `result_large_err`（项目要求 clippy 零警告）——与 `respond::resolve_query_cwd`
-/// 同一手法。
-#[cfg(test)]
-fn require_cwd_response(raw: Option<&str>) -> Result<String, Box<Response>> {
-    require_cwd(raw).map_err(|m| Box::new(bad_request(m)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,7 +1209,6 @@ mod tests {
         assert!(err.contains("工作区目录不存在"), "{err}");
         assert!(!Path::new(gone).exists(), "拒绝时不得凭空创建目录");
         assert!(require_cwd(None).is_err(), "缺 cwd 必须拒");
-        let _ = require_cwd_response(None);
     }
 
     /// 三个入口（GET / PUT / DELETE）**都**必须拦住穿越名。
@@ -1672,6 +1661,11 @@ mod tests {
     #[tokio::test]
     async fn 预览的放行集与真实下发集合同源() {
         let (state, data) = crate::test_support::state("modes-effective-same-source");
+        // 钉住进程级数据目录：`build_tool_defs` 会读 `paths::data_dir()` 决定技能清单
+        // （→ `use_skill` 是否被追加），而环境变量是进程共享的（详见 `test_support::pin_data_dir`）。
+        // 不钉的后果：本用例两次读之间被别人的守卫 Drop 打断，两侧工具集合不一致。
+        // 必须同时保活 state 与 data（它们在后续断言里被用），否则编译器会提示未使用。
+        let _pin = crate::test_support::pin_data_dir("modes-effective-same-source");
         let dir = tmp_ws("effective-same-source");
         let cwd = dir.to_str().unwrap();
         // 自定义模式：只列 read_file 与一个外部来源通配
@@ -1716,6 +1710,7 @@ mod tests {
     #[tokio::test]
     async fn 拦截项说清是哪一层拦的() {
         let (state, data) = crate::test_support::state("modes-effective-layer");
+        let _pin = crate::test_support::pin_data_dir("modes-effective-layer");
         let dir = tmp_ws("effective-layer");
         let cwd = dir.to_str().unwrap();
         write_mode(

@@ -1771,17 +1771,6 @@ async fn 真实重试循环里纯文本直接当正文() {
 // 流式不完整（用户报的第 2 类故障）
 // ---------------------------------------------------------------------------
 
-/// SSE 流回复体（可指定是否带结束信号）。
-#[allow(dead_code)]
-fn sse_response(body: &str) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    (
-        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
-        body.to_string(),
-    )
-        .into_response()
-}
-
 /// 起一个只回**同一段 SSE 正文**的假上游，返回其 base_url 与请求计数。
 /// 用正文而非 `Response`（后者持有 `Body`，不可 Clone，装不进闭包状态）。
 async fn stub_upstream(body: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {

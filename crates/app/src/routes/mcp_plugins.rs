@@ -14,7 +14,6 @@ use super::{bad_request, error_response, server_err};
 
 use axum::http::StatusCode;
 /// MCP server 列表与连接状态（前端 MCP 面板 / 调试用）。
-/// 同时返回全局与项目级配置路径，以及两张文件的监测状态。MCP 面板 / 调试用）。
 /// 同时返回全局与项目级配置路径，以及两张文件的监测状态。
 pub(super) async fn list_mcp_servers(State(state): State<SharedState>) -> Response {
     let (global, project) = state.mcp.config_paths();

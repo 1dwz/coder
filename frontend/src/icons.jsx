@@ -4,7 +4,7 @@
 // 却占了主文件开头 25 行。抽出的另一收益是图标可以被其它模块复用而不必
 // 从 App.jsx 里 import（那会形成循环依赖）。
 
-export const Svg = ({ children, size = 15, ...rest }) => (
+const Svg = ({ children, size = 15, ...rest }) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
     strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" {...rest}>{children}</svg>
 )

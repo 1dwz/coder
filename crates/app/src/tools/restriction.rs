@@ -3,7 +3,7 @@
 //!
 //! 与「全局工具表」的分工：注册表回答「进程里有哪些工具」，本类型回答「**这个作用域**
 //! 看得见其中哪些」。coder 的作用域是**一次任务/会话**（`runs.mode` 一整列），
-//! 因此它由 [`crate::run_mode::RunMode::restriction`] 构造，被
+//! 因此它由 [`crate::run_mode::RunMode::restriction_at`] 构造，被
 //! [`crate::tools::pipeline::Pipeline`] 在**下发期与执行期共用**。
 //!
 //! 为什么要有它（而不是继续用 `matches!(name, "write_file" | ...)`）：
@@ -72,19 +72,6 @@ impl ToolRestriction {
         }
     }
 
-    /// 黑名单：移除 `names`，其余放行。
-    #[allow(dead_code)] // 类型 API：当前由 `and_deny` 覆盖，保留为完整的两轴构造口
-    pub fn deny_only<I, S>(names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self {
-            allow: None,
-            deny: Some(names.into_iter().map(Into::into).collect()),
-        }
-    }
-
     /// 该名字是否被本限制放行。
     ///
     /// 两侧都按 [`pattern_matches`] 判定：`allow` 里任一项覆盖即通过，`deny` 里任一项覆盖即拒绝
@@ -140,13 +127,6 @@ mod tests {
         let none = ToolRestriction::allow_only(Vec::<String>::new());
         assert!(!none.permits("read_file"), "空白名单必须全拒");
         assert!(ToolRestriction::open().permits("read_file"));
-    }
-
-    #[test]
-    fn 黑名单移除指定名字其余放行() {
-        let r = ToolRestriction::deny_only(["write_file"]);
-        assert!(!r.permits("write_file"));
-        assert!(r.permits("read_file"));
     }
 
     #[test]

@@ -89,16 +89,6 @@ impl RunMode {
         }
     }
 
-    /// 兼容旧调用点（无 cwd 场景，如子代理继承父 run 的 mode 字面值）：
-    /// 等价于 [`RunMode::parse_stored`] 但只看内置模式。
-    ///
-    /// **不要**在请求路径用它——那会漏掉工作区自定义模式并把它们静默降级成默认。
-    /// 当前只有测试与「无 cwd 的遗留调用点」用它，故在非测试构建下不报 unused。
-    #[allow(dead_code)]
-    pub fn parse(raw: Option<&str>) -> Self {
-        Self::parse_stored("", raw)
-    }
-
     /// 校验**客户端请求**里的模式值（严格）：命中返回该模式，未命中 / 是内部模式返回人读原因。
     ///
     /// 省略（`None` / 空）等于默认模式。
@@ -251,9 +241,10 @@ impl RunMode {
 
     // ——— 无 cwd 的便捷包装（只看内置模式）———
     //
-    // 这些方法只为兼容不关心工作区自定义模式的调用点（单元测试）。**任何能拿到 cwd 的
+    // 这些方法只为兼容不关心工作区自定义模式的调用点。**任何能拿到 cwd 的
     // 生产路径都应走 `*_at` 版本**——否则工作区自定义模式会被静默当成「不认识」而全拒。
-    // 当前仅测试使用，故在非测试构建下不报 unused。
+    // `blocked` 有生产调用点（`agent::execute_tool_round` 的执行期拒绝）；其余三个仅测试使用，
+    // 故在非测试构建下不报 unused。
 
     /// 见 [`RunMode::readonly_at`]（cwd = 空，只看内置）。
     #[allow(dead_code)]
@@ -261,13 +252,12 @@ impl RunMode {
         self.readonly_at("")
     }
 
-    /// 见 [`RunMode::restriction_at`]（cwd = 空，只看内置）。
-    #[allow(dead_code)]
-    pub fn restriction(&self) -> crate::tools::restriction::ToolRestriction {
-        self.restriction_at("")
-    }
-
     /// 见 [`RunMode::blocked_at`]（cwd = 空，只看内置）。
+    ///
+    /// **只在测试里用**：生产路径必须传 cwd（工作区自定义模式的 roster 只能靠它解析），
+    /// 否则自定义模式会被当成「不认识」而全拒——见 `agent::execute_tool_round` 的日志分流，
+    /// 它曾因此把自定义模式拦下的调用错报成「只读模式拒绝」。「用错会把结论搞反」
+    /// 正是这个包装必须以 `dead_code` + 本条说明挂在测试侧的理由。
     #[allow(dead_code)]
     pub fn blocked(&self, tool: &str) -> bool {
         self.blocked_at("", tool)

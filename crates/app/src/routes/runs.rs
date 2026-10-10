@@ -21,6 +21,14 @@ use crate::state::SharedState;
 use super::{bad_request, error_response, server_err, session_not_found, validate_input};
 
 use axum::http::StatusCode;
+
+/// 终态 run 的**唯一判据**：`retry_run` / `run_status` / SSE 侧 `is_terminal` / `undo_run`
+/// 四处共用。此前四处各写一份字面量列表，新增一个终态名就要改四处，漏一处即静默分叉
+/// （「能重试但不能撤销」这类不一致从代码上无从看出）。
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "done" | "error" | "cancelled" | "interrupted")
+}
+
 #[derive(Deserialize)]
 pub(super) struct InputReq {
     /// 补入消息正文
@@ -337,10 +345,7 @@ pub(super) async fn retry_run(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "任务不存在"),
         Err(e) => return server_err(e),
     };
-    if !matches!(
-        old.status.as_str(),
-        "done" | "error" | "cancelled" | "interrupted"
-    ) {
+    if !is_terminal_status(&old.status) {
         return error_response(
             StatusCode::CONFLICT,
             format!(
@@ -395,10 +400,7 @@ pub(super) async fn run_status(
         Ok(Some(run)) => {
             let seq = state.db.run_event_max_seq(&run_id).unwrap_or(0);
             // 终态判据与 SSE 侧 is_terminal 一致，避免两处漂移
-            let terminal = matches!(
-                run.status.as_str(),
-                "done" | "error" | "cancelled" | "interrupted"
-            );
+            let terminal = is_terminal_status(&run.status);
             Json(serde_json::json!({
                 "id": run.id,
                 "status": run.status,
@@ -464,12 +466,12 @@ pub(super) async fn run_events(
     tokio::spawn(async move {
         let mut last = since;
         let is_terminal = |state: &SharedState| -> bool {
-            state.db.get_run(&run_id).ok().flatten().is_some_and(|r| {
-                matches!(
-                    r.status.as_str(),
-                    "done" | "error" | "cancelled" | "interrupted"
-                )
-            })
+            state
+                .db
+                .get_run(&run_id)
+                .ok()
+                .flatten()
+                .is_some_and(|r| is_terminal_status(&r.status))
         };
 
         // ① DB 重放（起点之后全部历史，无容量问题）
@@ -868,10 +870,7 @@ pub(super) async fn undo_run(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "任务不存在"),
         Err(e) => return server_err(e),
     };
-    if !matches!(
-        run.status.as_str(),
-        "done" | "error" | "cancelled" | "interrupted"
-    ) {
+    if !is_terminal_status(&run.status) {
         return error_response(
             StatusCode::CONFLICT,
             format!("任务仍在执行中（{}），请先停止再撤销", run.status),

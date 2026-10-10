@@ -46,12 +46,6 @@ fn st(tag: &str) -> (crate::state::SharedState, PathBuf) {
     crate::test_support::state(&format!("agents-admin-st-{tag}"))
 }
 
-/// 未使用的 scope 变体（保留给将来「按层查询」用例；当前 DELETE 已覆盖）。
-#[allow(dead_code)]
-fn _scope_helper_used() {
-    let _ = scoped_query("", Some("global"));
-}
-
 /// 该类型此刻的来源标记（与生产 `agent_json` 同源：按解析出的 `origin`）。
 fn source_of(cwd: &str, name: &str) -> &'static str {
     match crate::agents::collect(cwd).iter().find(|a| a.name == name) {
@@ -157,6 +151,9 @@ fn allowed_names(v: &serde_json::Value) -> Vec<String> {
 #[tokio::test]
 async fn 子代理预览的放行集与真实派发链同源() {
     let (state, data) = st("effective-same-source");
+    // 钉住进程级数据目录：真实派发链会读 `paths::data_dir()` 决定技能清单（→ `use_skill`），
+    // 而环境变量是进程共享的（详见 `test_support::pin_data_dir`）。
+    let _pin = crate::test_support::pin_data_dir("agents-effective-same-source");
     let dir = tmp_ws("effective-same-source");
     let cwd = dir.to_str().unwrap();
     std::fs::create_dir_all(Path::new(cwd).join(AGENTS_DIR)).unwrap();
@@ -399,6 +396,7 @@ async fn 被忽略的定义文件带出所在作用域() {
 #[tokio::test]
 async fn 两个预览端点共用同一份判据() {
     let (state, data) = st("effective-two-subjects");
+    let _pin = crate::test_support::pin_data_dir("agents-two-subjects");
     let dir = tmp_ws("effective-two-subjects");
     let cwd = dir.to_str().unwrap();
 

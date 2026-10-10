@@ -1829,7 +1829,10 @@ async fn execute_tool_round(
         // 如 `write-file`）。这里必须显式拒绝——否则会落到下面的正常分发路径去改本机文件 /
         // 执行命令 / 真派发子代理，那正是这两道门禁要挡掉的东西。
         if let Some((canonical, reason)) = verdict(&tool_name) {
-            if mode.blocked(&canonical) {
+            // `cwd` 必须传：工作区自定义模式的 roster 只能靠它解析。用无 cwd 的 `blocked()`
+            // 会走「模式解析不到 → 全拒」那一支，于是**自定义模式拦下的调用被一律录成
+            // 「只读模式拒绝」**——日志说了个不存在的成因，排查时被带偏。
+            if mode.blocked_at(cwd, &canonical) {
                 tracing::info!(
                     run = %sink.run_id(),
                     tool = %tool_name,
