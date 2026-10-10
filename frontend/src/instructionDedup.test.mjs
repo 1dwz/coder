@@ -130,7 +130,9 @@ const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
 t('载体清单非空且每个载体都取到了正文', () => {
-  // 阈值按**原始字符数**而不是汉字数：ROLE 是英文段，用汉字数衡量会把它误判成空。
+  // 阈值按**原始字符数**而不是汉字数：`cjk()` 会把拉丁词、路径、代码标识符全部抹掉，
+  // 若拿汉字数当判据，任何含大量代码片段的载体（工具 description 尤其明显）都会被误判成空，
+  // 于是「抽取失效」这一类假绿就再也报不出来。
   const empty = CARRIERS.filter(([, text]) => (text || '').trim().length < 50).map(([label]) => label)
   assert.deepStrictEqual(
     empty,
