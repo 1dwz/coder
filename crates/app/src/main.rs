@@ -29,6 +29,7 @@ mod hot_reload;
 mod identity;
 mod llm;
 mod mcp;
+mod model_catalog;
 mod modes;
 mod paths;
 mod pins;
@@ -359,7 +360,13 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
         tool_schema_cache: tool_catalog::ToolSchemaCache::new(),
         data_dir: data_dir.clone(),
         residents: Arc::new(resident::ResidentRegistry::new()),
+        catalog: Arc::new(model_catalog::ModelCatalog::new()),
     });
+
+    // 模型目录缓存（models.dev）：只在启动时读盘一次，缺了不影响任何既有功能，
+    // 首轮维护会重新拉取。因此这里**不阻塞启动**（不在这里发网络请求）。
+    let catalog_loaded = state.catalog.load_from_disk(&state.data_dir);
+    tracing::info!(models = catalog_loaded, "模型目录缓存就绪");
 
     // 无人值守执行器：包装 agent::run_chat（内部开 mpsc 通道丢弃事件）
     autopilot::set_runner(make_autopilot_runner());
@@ -396,9 +403,13 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     Ok(state)
 }
 
-/// 维护周期（秒）：每小时回收一次落盘文件。远大于单轮任务时长，
-/// 不会误删仍可能被 read_file 读取的新文件；又足够频繁以约束增长。
-const MAINTENANCE_INTERVAL_SECS: u64 = 3600;
+/// 维护周期（秒）：回收过期落盘文件、按判据刷新模型目录。
+///
+/// 取 300（5 分钟）而非小时级：回收侧的成本很低（一次目录枚举 + 按 mtime 删除，
+/// 加一条主键查询），而模型目录在**首次拉取失败**时需要按 `model_catalog::RETRY_SECS`
+/// 重试——维护轮若是一小时一次，那条重试节流就永远轮不到，用户要等一小时才有候选。
+/// 保留窗口（`MAINTENANCE_KEEP_SECS` = 24h）远大于本周期，不会误删新文件。
+const MAINTENANCE_INTERVAL_SECS: u64 = 300;
 /// 落盘文件保留窗口：超过即回收。与启动维护一致（24h）。
 const MAINTENANCE_KEEP_SECS: u64 = 24 * 3600;
 
@@ -496,6 +507,16 @@ async fn maintenance_round(state: &SharedState) {
     let stale = state.runs.prune_stale_entries();
     if stale > 0 {
         tracing::warn!("周期维护：回收孤儿活跃 entry {stale} 个");
+    }
+    // 模型目录（models.dev）：按 REFRESH_SECS 判据跳过未过期的轮次，因此实际是
+    // 「每小时检查一次、每天真下载一次」。失败只记日志，下一轮维护自然重试；
+    // 已有快照在失败时**保留**（见 model_catalog 模块文档）。
+    match model_catalog::refresh_if_stale(state).await {
+        Some(Ok(n)) => tracing::info!(models = n, "周期维护：模型目录已刷新"),
+        Some(Err(e)) => {
+            tracing::warn!("周期维护：模型目录刷新失败（保留现有缓存，下轮重试）: {e:#}")
+        }
+        None => {}
     }
     // 数据库空间维护：回收空闲页 + 截断 WAL。
     // VACUUM 会重写整库并长时间持写锁，故放到阻塞线程池，避免堵住异步 runtime

@@ -30,6 +30,9 @@ import {
   thinkingModel,
   CONTEXT_PRESETS,
   contextWindowChoice,
+  MAX_OUTPUT_PRESETS,
+  maxOutputChoice,
+  catalogSummary,
   httpWarning,
   wizardProblems,
   stepProblems,
@@ -288,6 +291,124 @@ export function ContextWindowField({ model, onChange }) {
   )
 }
 
+/// 最大输出：常用档位下拉 + 数字输入（与 [`ContextWindowField`] 同一形态与理由）。
+///
+/// 为什么值得单独一个字段：`max_tokens` 直接决定「一次回答能有多长」，而它此前**只在
+/// JSON 里可改**——界面上完全没有入口，用户只能看到「最大输出为 0 时使用上游默认」这句
+/// 说明却无处设置。目录自动填充也会写它（`output`），因此这里必须有一个可见的落点。
+export function MaxOutputField({ model, onChange }) {
+  const mo = maxOutputChoice(model.max_tokens)
+  return (
+    <div className="mf-group">
+      <div className="mf-title">最大输出</div>
+      <div className="model-row">
+        <label className="num">
+          常用档位
+          <select
+            value={mo.preset}
+            onChange={(e) =>
+              e.target.value !== 'custom' && onChange({ max_tokens: Number(e.target.value) })
+            }
+          >
+            {MAX_OUTPUT_PRESETS.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+            {mo.custom && <option value="custom">自定义（{mo.value || 0}）</option>}
+          </select>
+        </label>
+        <label className="num">
+          实际值（tokens）
+          <input
+            type="number"
+            min="0"
+            step="1000"
+            value={model.max_tokens || ''}
+            placeholder="0 = 上游默认"
+            onChange={(e) => onChange({ max_tokens: Number(e.target.value) || 0 })}
+          />
+        </label>
+      </div>
+      <p className="hint">0 = 不发送该字段，由上游决定（多数上游有自己的默认上限）。</p>
+    </div>
+  )
+}
+
+/// Model ID 输入框 + 模型目录候选列表（自动填充的唯一入口）。
+///
+/// 三条硬约定：
+/// - **候选列表只是建议，不自动改草稿**：点一条才写入。目录里同一模型有 103 家供应商、
+///   参数并不一致，自动挑一条等于替用户做了他不知道的选择；
+/// - **只填空字段**（`catalogFill` 的判据）：用户手改过的值不被覆盖——「为空自动填、
+///   填过就不动」是需求原话；
+/// - **`ready=false` 与「查不到」分开说**：目录还没就绪时说「还没就绪」，而不是让用户
+///   以为上游没有这个模型。
+export function ModelIdField({
+  model,
+  catalog,
+  onCatalogQuery,
+  onCatalogPick,
+  onCatalogReload,
+}) {
+  const c = catalog || {}
+  const results = Array.isArray(c.results) ? c.results : []
+  const q = String(model.model || '').trim()
+  return (
+    <div className="mf-group">
+      <label>
+        Model ID
+        <input
+          className="model-id"
+          value={model.model}
+          placeholder="如 glm-5.3 / deepseek-v4.1-flash（可从目录选）"
+          onChange={(e) => {
+            onCatalogQuery(e.target.value)
+          }}
+        />
+      </label>
+      <div className="cat-head">
+        <span className="cat-title">模型目录</span>
+        {c.loading && <span className="cat-note">查询中…</span>}
+        {!c.loading && c.error && <span className="cat-note err">读取失败：{c.error}</span>}
+        {!c.loading && !c.error && c.ready === false && (
+          <span className="cat-note">还没就绪（首次拉取未完成）</span>
+        )}
+        {!c.loading && !c.error && c.ready !== false && c.updatedAt && (
+          <span className="cat-note">更新于 {c.updatedAt}</span>
+        )}
+        <span className="spacer" />
+        <button type="button" className="btn small" onClick={onCatalogReload} disabled={!!c.loading}>
+          刷新目录
+        </button>
+      </div>
+      {q.length >= 2 && !c.loading && c.ready !== false && results.length === 0 && (
+        <p className="hint">
+          目录里没有与「{q}」匹配的条目。可以照原样手填（目录只覆盖常见模型，自建/中转
+          网关的私有 id 不在其中）。
+        </p>
+      )}
+      {results.length > 0 && (
+        <div className="cat-list">
+          {results.map((e) => (
+            <button
+              key={`${e.provider}:${e.id}`}
+              type="button"
+              className="cat-row"
+              title={`点它填入：${e.id}${e.api ? `（官方地址 ${e.api}）` : ''}`}
+              onClick={() => onCatalogPick(e)}
+            >
+              <span className="cat-id">{e.id}</span>
+              {e.name && e.name !== e.id && <span className="cat-name">{e.name}</span>}
+              <span className="cat-sum">{catalogSummary(e)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 /// 一个模型卡（折叠时一行摘要；点它打开编辑弹窗）。
 ///
 /// 卡里**不再有可展开的表单**：编辑与新建共用同一个弹窗（见 `ModelDialog`）。
@@ -362,7 +483,11 @@ export function ModelDialog({
   options,
   isDefault,
   refs,
+  catalog,
   onChange,
+  onCatalogQuery,
+  onCatalogPick,
+  onCatalogReload,
   onCancel,
   onSave,
   onSetDefault,
@@ -418,18 +543,18 @@ export function ModelDialog({
               />
             </label>
             {issue('name') && <p className="wizard-problem">⚠ {issue('name').message}</p>}
-            <label>
-              Model ID
-              <input
-                value={draft.model}
-                placeholder="如 deepseek-v4.1-flash / gpt-5.2-codex"
-                onChange={(e) => patch({ model: e.target.value })}
-              />
-            </label>
+            <ModelIdField
+              model={draft}
+              catalog={catalog}
+              onCatalogQuery={onCatalogQuery}
+              onCatalogPick={onCatalogPick}
+              onCatalogReload={onCatalogReload}
+            />
             {issue('model') && <p className="wizard-problem">⚠ {issue('model').message}</p>}
           </div>
 
           <ContextWindowField model={draft} onChange={patch} />
+          <MaxOutputField model={draft} onChange={patch} />
           <CapabilityToggles model={draft} onChange={patch} />
           <StrengthButtons model={draft} options={options} onChange={patch} />
           <AdvancedFields model={draft} options={options} onChange={patch} />
@@ -473,7 +598,21 @@ export function ModelDialog({
 /// 名称、上下文窗口、能力、强度。为什么分两步而不是一张长表单：模型列表的新增卡
 /// 一旦把所有字段铺开，用户在一屏里面对 11 个输入框，其中「思考强度」「发送格式」
 /// 这两项在填完 Model ID 之前根本没有意义（还被能力开关决定可不可用）。
-export function ModelWizard({ draft, step, index, models, options, onChange, onStep, onCancel, onSubmit }) {
+export function ModelWizard({
+  draft,
+  step,
+  index,
+  models,
+  options,
+  catalog,
+  onChange,
+  onCatalogQuery,
+  onCatalogPick,
+  onCatalogReload,
+  onStep,
+  onCancel,
+  onSubmit,
+}) {
   const problems = wizardProblems(draft, models, index)
   const shown = stepProblems(problems, step)
   const blocking = shown.length > 0
@@ -529,14 +668,13 @@ export function ModelWizard({ draft, step, index, models, options, onChange, onS
               />
             </label>
 
-            <label>
-              Model ID
-              <input
-                value={draft.model}
-                placeholder="如 deepseek-v4.1-flash"
-                onChange={(e) => patch({ model: e.target.value })}
-              />
-            </label>
+            <ModelIdField
+              model={draft}
+              catalog={catalog}
+              onCatalogQuery={onCatalogQuery}
+              onCatalogPick={onCatalogPick}
+              onCatalogReload={onCatalogReload}
+            />
             {issue('model') && <p className="wizard-problem">⚠ {issue('model').message}</p>}
           </div>
         ) : (
@@ -562,6 +700,7 @@ export function ModelWizard({ draft, step, index, models, options, onChange, onS
             </label>
 
             <ContextWindowField model={draft} onChange={patch} />
+            <MaxOutputField model={draft} onChange={patch} />
             <CapabilityToggles model={draft} onChange={patch} />
             <StrengthButtons model={draft} options={options} onChange={patch} />
             <AdvancedFields model={draft} options={options} onChange={patch} />

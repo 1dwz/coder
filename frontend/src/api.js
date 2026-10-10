@@ -114,6 +114,22 @@ export const getSettings = (cwd) =>
   api(`/api/settings${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
 export const putSettings = (s) => api('/api/settings', { method: 'PUT', body: JSON.stringify(s) })
 /**
+ * 模型目录候选查询（models.dev 的本地缓存）。
+ *
+ * 返回 `{ ready, updated_at, age_secs, results[] }`。`ready: false` = 缓存还没就绪
+ * （首次启动且尚未拉取成功），调用方**必须**与「查不到这个模型」区分开：
+ * 前者该显示「目录还没就绪，可手动刷新」，后者才是「目录里没有它」。
+ * 空 `q` 返回空表（不是全量）。
+ */
+export const getModelCatalog = (q, limit) => {
+  const params = new URLSearchParams()
+  params.set('q', String(q || ''))
+  if (limit) params.set('limit', String(limit))
+  return api(`/api/model-catalog?${params.toString()}`)
+}
+/** 手动刷新模型目录（不必等下一轮维护）；失败时后端保留现有缓存。 */
+export const reloadModelCatalog = () => api('/api/model-catalog/reload', { method: 'POST' })
+/**
  * 全部工具清单。
  *
  * 传 `cwd` 时后端返回按 group 分组的内置工具清单；

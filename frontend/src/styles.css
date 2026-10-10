@@ -2004,6 +2004,31 @@ button.pk-foot:hover { color: var(--accent); }
 .model-card .mf-group label > input { margin-top: 3px; }
 .model-card .mf-group .model-row .num { margin: 0; }
 
+/* ---------- 模型目录候选列表（Model ID 输入框下方） ---------- */
+/* 目录查询状态行：左侧一句说明 + 右侧「刷新目录」按钮 */
+.cat-head { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.cat-title { color: var(--text-dim); font-size: 12px; font-weight: 600; flex: none; }
+.cat-note { color: var(--text-faint); font-size: 11px; flex: none; white-space: nowrap; }
+.cat-note.err { color: var(--err); }
+/* 候选行是**按钮**：整行可点即「点它填入」，因此必须自己说明这一点（title + 悬停高亮）。
+   不用 <div onClick>：键盘走不到，与 catalog 分区折叠头同一条纪律。 */
+.cat-list {
+  margin-top: 6px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--panel-2); max-height: 220px; overflow-y: auto;
+}
+.cat-row {
+  display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left;
+  padding: 7px 10px; background: transparent; border: 0; border-bottom: 1px solid var(--border-soft);
+  color: var(--text); font: inherit; font-size: 12px; cursor: pointer;
+}
+.cat-row:last-child { border-bottom: 0; }
+.cat-row:hover { background: var(--panel-3); }
+.cat-id { flex: none; font-weight: 600; }
+/* 名称与摘要是长文本，允许收缩并省略号截断；`flex:none` 的 id 不可收缩，
+   否则长摘要会把 id 挤成竖排（与 .bar-hint 同一处教训）。 */
+.cat-name { flex: 0 1 auto; min-width: 0; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cat-sum { flex: 1 1 auto; min-width: 0; color: var(--text-faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* ---------- 网页内置文件夹选择器 ---------- */
 .dir-picker { width: 520px; }
 /* 常用位置快捷条：文档目录 + 各盘符 */

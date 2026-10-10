@@ -141,6 +141,8 @@ pub const FACTS: &str = r#"以下事实由代码固化，任何情况下都成�
 - 子代理：工作区 `.coder/agents/` 下的 `.md`，兜底是数据目录 `agents/`
 - MCP：工作区 `.coder/mcp.json`，兜底是数据目录 `mcp.json`（顶层键 `mcpServers`）
 - 插件：数据目录 `plugins.json`（仅全局级；顶层键 `plugins`）
+- 模型目录：上游模型参数缓存在数据目录 `model_catalog.json`，来源 `https://models.dev/api.json`
+- 模型目录查询用 `GET /api/model-catalog?q=`（设置页据此自动填充上下文/最大输出/图片/思考强度），不要自己拉上游
 - 模式：工作区 `.coder/modes/<模式名>/mode.md`（项目级，优先），兜底是数据目录 `modes/<模式名>/mode.md`（全局级，所有工作区共用）；同一容器内 `skills/` 是该模式专属技能
 
 ### 配置生效方式（易错）

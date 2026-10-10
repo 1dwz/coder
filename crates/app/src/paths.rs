@@ -14,6 +14,7 @@
 //! <数据目录>/system.md        全局默认身份文件
 //! <数据目录>/system_append.md 全局追加指令文件
 //! <数据目录>/autopilot/   无人值守产物
+//! <数据目录>/model_catalog.json  models.dev 模型目录缓存（整体覆盖写）
 //! ```
 //!
 //! 项目级配置（相对于项目根目录，即 `CODER_PROJECT_DIR` 或进程工作目录）

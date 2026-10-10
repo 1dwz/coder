@@ -19,6 +19,8 @@ import {
   thinkingFormats, thinkingEffortModes, thinkingModel, thinkingPayload, modelBadges,
   CAPABILITIES, capabilityState, applyCapability,
   CONTEXT_PRESETS, contextWindowChoice, emptyModel, httpWarning,
+  MAX_OUTPUT_PRESETS, maxOutputChoice,
+  DEFAULT_BASE_URL, blankField, catalogFill, catalogPick, catalogExact, catalogSummary, fmtCatalogTime,
   advanceFromStep1, wizardProblems, stepProblems,
   draftFromSettings,
   SETTINGS_GROUPS, settingsItem, filterSettingsGroups,
@@ -349,7 +351,130 @@ t('新建模型默认值：不发送任何思考参数（与历史配置逐字�
   assert.equal(m.thinking_format, 'auto')
   assert.equal(m.effort_mode, 'auto')
   assert.equal(m.context_window, 0)
+  assert.equal(m.max_tokens, 0)
   assert.deepEqual(Object.keys(m).sort(), Object.keys(model('x')).sort(), '字段表必须与既有模型一致')
+})
+
+// ---------------- ⑥.1 最大输出（本轮新增的界面入口） ----------------
+
+t('最大输出：0 是「上游默认」档位，不是「自定义」', () => {
+  // 0 必须是**列在档位里的一个选项**：它是默认行为（后端一个字段都不发），
+  // 若判成「自定义」，用户看到的下拉会永远停在「自定义（0）」。
+  assert.equal(maxOutputChoice(0).preset, '0')
+  assert.equal(maxOutputChoice(0).custom, false)
+  assert.equal(maxOutputChoice(0).label, '上游默认')
+  assert.equal(maxOutputChoice(8192).preset, '8192')
+  assert.equal(maxOutputChoice(8192).custom, false)
+  assert.equal(maxOutputChoice(12345).preset, 'custom')
+  assert.equal(maxOutputChoice(12345).custom, true)
+  assert.equal(maxOutputChoice(undefined).value, 0, '缺字段回落 0（= 上游默认）')
+  assert.equal(maxOutputChoice('32768').preset, '32768', '字符串数字也要命中')
+  for (const p of MAX_OUTPUT_PRESETS) assert.ok(p.label, `${p.value} 必须有文案`)
+  // 档位值必须都是数字字符串（下拉的 value 直接进 Number()）
+  for (const p of MAX_OUTPUT_PRESETS) assert.ok(/^\d+$/.test(p.value), `${p.value} 不是数字字符串`)
+})
+
+// ---------------- ⑥.2 模型目录自动填充（本轮新增） ----------------
+
+/// 目录条目夹具（字段与后端 `model_catalog::CatalogEntry` 一致）。
+/// 刻意不带 `api`（官方地址）：候选摘要与自动填充都不用它，而对象键 `api` 会被
+/// `check-imports.mjs` 的标识符扫描误判成「用了 `api.js` 的 `api` 但没导入」。
+const cat = (id, extra = {}) => ({
+  id, name: id, provider: 'zai', provider_name: 'Z.AI',
+  canonical: '', context: 1000000, output: 131072, vision: false, reasoning: true,
+  effort: ['low', 'high', 'max'], providers: 1, ...extra,
+})
+
+t('自动填充只写空字段：用户填过的值不被覆盖', () => {
+  const e = cat('glm-5.3', { vision: true })
+  // 全空的草稿：四项都该被填
+  const empty = catalogFill(emptyModel(), e)
+  assert.equal(empty.base_url, DEFAULT_BASE_URL, '留空时填默认网关（不是供应商官方地址）')
+  assert.equal(empty.context_window, 1000000)
+  assert.equal(empty.max_tokens, 131072)
+  assert.equal(empty.vision, true)
+  assert.equal(empty.thinking_map, 'low,high,max')
+
+  // 用户已经手改过的字段：一个都不许动
+  const custom = {
+    ...emptyModel(),
+    base_url: 'http://127.0.0.1:3099/v1/custom', context_window: 4096, max_tokens: 512,
+    vision: true, thinking_map: 'off',
+  }
+  assert.deepEqual(catalogFill(custom, e), {}, '用户填过的值不得被覆盖')
+
+  // 部分填：只补剩下的
+  const half = { ...emptyModel(), context_window: 4096 }
+  const patch = catalogFill(half, e)
+  assert.equal(patch.context_window, undefined, '已填的上下文窗口不得被覆盖')
+  assert.equal(patch.max_tokens, 131072)
+})
+
+t('自动填充不写 name 与 model（那是用户自己的字段）', () => {
+  const patch = catalogFill(emptyModel(), cat('glm-5.3'))
+  assert.equal(patch.model, undefined, 'model 由调用方显式写入（候选点击 / 用户输入）')
+  assert.equal(patch.name, undefined, '显示名称是本地引用键，不由目录决定')
+})
+
+t('目录说「不做推理」时填成关闭思考，而不是留空', () => {
+  const off = catalogFill(emptyModel(), cat('llama', { reasoning: false, effort: [] }))
+  assert.equal(off.thinking_map, 'off', '一个档位都不支持 = 关掉思考能力开关')
+  // 可思考但目录没给档位：留空（= 默认集合），不凭空写成 off
+  const plain = catalogFill(emptyModel(), cat('m', { reasoning: true, effort: [] }))
+  assert.equal(plain.thinking_map, undefined)
+  // 目录条目为空：什么都不填
+  assert.deepEqual(catalogFill(emptyModel(), null), {})
+})
+
+t('目录参数缺失（0）时不得写进草稿：0 会变成「不限制」这种有语义的值', () => {
+  const e = cat('m', { context: 0, output: 0 })
+  const patch = catalogFill(emptyModel(), e)
+  assert.equal(patch.context_window, undefined, '0 上下文不得写入')
+  assert.equal(patch.max_tokens, undefined, '0 输出不得写入')
+  assert.equal(patch.base_url, DEFAULT_BASE_URL, '地址仍可填（与这两个数字无关）')
+})
+
+t('点击候选行：Model ID 一定写入，其余只补空字段', () => {
+  const e = cat('glm-5.3', { name: 'GLM-5.3', vision: true })
+  const picked = catalogPick({ ...emptyModel(), name: '我的模型', context_window: 4096 }, e)
+  assert.equal(picked.model, 'glm-5.3', '点它的意图就是选这个 id')
+  assert.equal(picked.name, undefined, '已填的显示名称不动')
+  assert.equal(picked.context_window, undefined, '已填的上下文窗口不动')
+  assert.equal(picked.max_tokens, 131072, '空的输出要补上')
+  // 名称为空时才用目录名兜底
+  assert.equal(catalogPick(emptyModel(), e).name, 'GLM-5.3')
+  assert.deepEqual(catalogPick(emptyModel(), null), {})
+})
+
+t('逐字相等才自动填：输入到一半不触发', () => {
+  const list = [cat('glm-5.3'), cat('z-ai/glm-5.3-prime'), cat('glm-5.3-flash')]
+  assert.equal(catalogExact(list, 'glm-5.3').id, 'glm-5.3')
+  assert.equal(catalogExact(list, '  GLM-5.3  ').id, 'glm-5.3', '大小写与空白不敏感')
+  assert.equal(catalogExact(list, 'glm-5'), null, '半截输入不得触发自动填')
+  assert.equal(catalogExact(list, ''), null)
+  assert.equal(catalogExact([], 'glm-5.3'), null)
+  assert.equal(catalogExact(null, 'glm-5.3'), null, '没有候选表时不得抛错')
+})
+
+t('候选摘要把「选哪一条」需要的信息都说出来', () => {
+  const s = catalogSummary(cat('glm-5.3', { context: 1000000, output: 131072, providers: 103 }))
+  assert.ok(s.includes('Z.AI'), s)
+  assert.ok(s.includes('上下文 1,000,000'), s)
+  assert.ok(s.includes('输出 131,072'), s)
+  assert.ok(s.includes('无图片'), s)
+  assert.ok(s.includes('思考 low/high/max'), s)
+  assert.ok(s.includes('103 家供应商'), s)
+  // 不做推理的模型要说「不思考」，不能只说「无思考档位」（后者读不出是能力问题）
+  assert.ok(catalogSummary(cat('m', { reasoning: false, effort: [] })).includes('不思考'))
+  assert.equal(catalogSummary(null), '')
+})
+
+t('目录时间戳格式固定（不随运行环境的语言/时区名变化）', () => {
+  const s = fmtCatalogTime(1_700_000_000)
+  assert.match(s, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/, s)
+  assert.equal(fmtCatalogTime(0), '', '0 = 没有时间戳，显示空而不是 1970')
+  assert.equal(fmtCatalogTime(null), '')
+  assert.equal(fmtCatalogTime('abc'), '')
 })
 
 t('HTTP 明文地址必须给警告（含本机地址：Key 与对话确实以明文经过该连接）', () => {

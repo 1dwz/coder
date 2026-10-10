@@ -555,6 +555,17 @@ mod tests {
             body().contains(project_rel.as_str()),
             "硬事实缺少项目级 MCP 路径 `{project_rel}`"
         );
+        // ⑤ 模型目录缓存文件名：取常量而非手抄（改名而 FACTS 不动时，模型会去错的路径找缓存）
+        assert!(
+            body().contains(crate::model_catalog::CACHE_FILE),
+            "硬事实缺少模型目录缓存文件名 `{}`",
+            crate::model_catalog::CACHE_FILE
+        );
+        assert!(
+            body().contains(crate::model_catalog::SOURCE_URL),
+            "硬事实缺少模型目录的来源地址 `{}`",
+            crate::model_catalog::SOURCE_URL
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -612,6 +623,11 @@ mod tests {
             ("POST", "/api/mcp/reload", "POST /api/mcp/reload"),
             ("GET", "/api/plugins/servers", "GET /api/plugins/servers"),
             ("POST", "/api/plugins/reload", "POST /api/plugins/reload"),
+            (
+                "GET",
+                "/api/model-catalog?q=glm",
+                "GET /api/model-catalog?q=",
+            ),
         ];
         for (method, path, documented) in cases {
             assert!(

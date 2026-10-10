@@ -91,6 +91,10 @@ pub fn router() -> Router<SharedState> {
         .route("/api/tasks", get(tasks::list_tasks))
         .route("/api/tasks/:id/cancel", post(tasks::cancel_task))
         .route("/api/settings", get(get_settings).put(put_settings))
+        // 模型目录（models.dev）：候选查询 + 手动刷新。缓存与刷新由
+        // `main.rs::spawn_maintenance` 维护，这两个端点只读/触发一次拉取。
+        .route("/api/model-catalog", get(model_catalog_search))
+        .route("/api/model-catalog/reload", post(model_catalog_reload))
         .route(
             "/api/tools",
             get(list_tools)
@@ -972,6 +976,62 @@ fn purpose_views(state: &SharedState, cwd: Option<&str>) -> Vec<PurposeView> {
 pub(super) struct SettingsQuery {
     /// 可选工作区：给出时才能列出该工作区的**自定义**子代理类型。
     cwd: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CatalogQuery {
+    /// 查询词（模型 id 或它的一部分）。空 = 返回空表（不返回全量）。
+    q: Option<String>,
+    /// 返回条数（缺省 20，上限 `model_catalog::MAX_SEARCH_LIMIT`）。
+    limit: Option<usize>,
+}
+
+/// 模型目录候选查询（`GET /api/model-catalog?q=glm-5.3`）。
+///
+/// 供设置页「自动填充」使用：用户输入 Model ID 时列出目录里的匹配项及其参数。
+/// **只读**，不触发任何网络请求——数据来自常驻维护任务维护的本地缓存。
+async fn model_catalog_search(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<CatalogQuery>,
+) -> Response {
+    let query = q.q.unwrap_or_default();
+    let limit = q
+        .limit
+        .unwrap_or(crate::model_catalog::DEFAULT_SEARCH_LIMIT);
+    let Some(snap) = state.catalog.snapshot() else {
+        // 还没有任何目录（首次启动且尚未拉取成功）。**如实报出**而不是空表：
+        // 前端据此显示「目录还没就绪」，而不是让用户以为「上游没有这个模型」。
+        return Json(serde_json::json!({
+            "ready": false,
+            "updated_at": serde_json::Value::Null,
+            "age_secs": serde_json::Value::Null,
+            "results": [],
+        }))
+        .into_response();
+    };
+    let results = crate::model_catalog::search(&snap, &query, limit);
+    Json(serde_json::json!({
+        "ready": true,
+        "updated_at": snap.updated_at,
+        "age_secs": snap.age_secs(),
+        "results": results,
+    }))
+    .into_response()
+}
+
+/// 手动刷新模型目录（`POST /api/model-catalog/reload`）。
+///
+/// 与 `POST /api/mcp/reload` 同口径：不必等下一轮维护。失败返回 500 并保留现有缓存。
+async fn model_catalog_reload(State(state): State<SharedState>) -> Response {
+    match crate::model_catalog::refresh(&state).await {
+        Ok(n) => Json(serde_json::json!({
+            "ok": true,
+            "models": n,
+            "updated_at": state.catalog.snapshot().map(|s| s.updated_at),
+        }))
+        .into_response(),
+        Err(e) => server_err(e.context("刷新模型目录失败（已保留现有缓存）")),
+    }
 }
 
 async fn get_settings(

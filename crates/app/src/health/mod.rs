@@ -284,6 +284,10 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "last_call": last_llm,
             "age_secs": llm_age_secs,
         },
+        // models.dev 模型目录缓存（设置页自动填充的上游事实源）。
+        // 不参与 `status` 判定：它只是一份**可选**的便利数据 —— 拉不到时用户手填
+        // 一样能配好模型，把它接进降级判据会让离线环境永远报红。
+        "catalog": state.catalog.health_json(),
     })
 }
 

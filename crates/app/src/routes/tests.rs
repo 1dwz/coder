@@ -2052,6 +2052,155 @@ fn settings_model(name: &str, base: &str) -> crate::settings::ModelCfg {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 模型目录端点（`GET /api/model-catalog` / `POST /api/model-catalog/reload`）
+//
+// 这两条钉住的是「设置页的候选列表与后端缓存同源」：端点若自己解析上游 JSON，
+// 就会与常驻维护任务写进缓存的口径分叉（同一个 id 在两处得到不同的上下文窗口）。
+// ---------------------------------------------------------------------------
+
+/// 没有缓存时端点必须**如实报 `ready:false`**，而不是返回空表。
+///
+/// 这两者要做的事不同：前者是「目录还没就绪（首次拉取未完成）」，后者是「目录里没有
+/// 这个模型」。把前者渲染成后者，用户会以为上游没有那个模型而去手填一堆参数。
+#[tokio::test]
+async fn 模型目录端点未就绪时如实报ready为假() {
+    let (state, dir) = crate::test_support::state("catalog-not-ready");
+    assert!(state.catalog.snapshot().is_none(), "测试夹具不该预置目录");
+
+    let body = crate::test_support::json_body(
+        model_catalog_search(
+            State(state.clone()),
+            Query(CatalogQuery {
+                q: Some("glm-5.3".into()),
+                limit: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(body["ready"], false);
+    assert_eq!(body["results"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        body["updated_at"],
+        serde_json::Value::Null,
+        "读不到就是 null"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 有缓存时按查询返回候选，且 `ready:true` 与真实读数（更新时间/条数）一致。
+#[tokio::test]
+async fn 模型目录端点按缓存返回候选() {
+    let (state, dir) = crate::test_support::state("catalog-ready");
+    // 直接放一份快照进内存：端点是纯读侧，不需要真去下载上游。
+    let entries = vec![
+        crate::model_catalog::CatalogEntry {
+            id: "glm-5.3".into(),
+            name: "GLM-5.3".into(),
+            provider: "zai".into(),
+            provider_name: "Z.AI".into(),
+            context: 1_000_000,
+            output: 131_072,
+            reasoning: true,
+            effort: vec!["low".into(), "high".into(), "max".into()],
+            providers: 2,
+            ..crate::model_catalog::CatalogEntry::default()
+        },
+        crate::model_catalog::CatalogEntry {
+            id: "glm-5.3-flash".into(),
+            name: "GLM-5.3-Flash".into(),
+            provider: "zai".into(),
+            context: 200_000,
+            ..crate::model_catalog::CatalogEntry::default()
+        },
+    ];
+    state
+        .catalog
+        .store_for_test(crate::model_catalog::CatalogSnapshot {
+            updated_at: 1_700_000_000,
+            raw_total: 5,
+            entries,
+        });
+
+    let body = crate::test_support::json_body(
+        model_catalog_search(
+            State(state.clone()),
+            Query(CatalogQuery {
+                q: Some("glm-5.3".into()),
+                limit: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(body["ready"], true);
+    assert_eq!(body["updated_at"], 1_700_000_000u64);
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "两条都命中（逐字相等 + 前缀）");
+    // 逐字相等必须排第一（排序判据在 model_catalog::search，端点是纯投影）
+    assert_eq!(results[0]["id"], "glm-5.3");
+    assert_eq!(results[0]["context"], 1_000_000u64);
+    assert_eq!(results[0]["output"], 131_072u64);
+    assert_eq!(results[0]["providers"], 2);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 查询参数 `limit` 生效，且空 `q` 返回空表（不是全量）。
+#[tokio::test]
+async fn 模型目录端点尊重limit且空查询不返回全量() {
+    let (state, dir) = crate::test_support::state("catalog-limit");
+    let entries: Vec<crate::model_catalog::CatalogEntry> = (0..30)
+        .map(|i| crate::model_catalog::CatalogEntry {
+            id: format!("glm-{i:02}"),
+            ..crate::model_catalog::CatalogEntry::default()
+        })
+        .collect();
+    state
+        .catalog
+        .store_for_test(crate::model_catalog::CatalogSnapshot {
+            updated_at: 1_700_000_000,
+            raw_total: 30,
+            entries,
+        });
+
+    let body = crate::test_support::json_body(
+        model_catalog_search(
+            State(state.clone()),
+            Query(CatalogQuery {
+                q: Some("glm".into()),
+                limit: Some(3),
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(body["results"].as_array().unwrap().len(), 3);
+
+    let body = crate::test_support::json_body(
+        model_catalog_search(
+            State(state.clone()),
+            Query(CatalogQuery {
+                q: Some(String::new()),
+                limit: None,
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        body["results"].as_array().unwrap().len(),
+        0,
+        "空查询不得把整个目录倒给前端"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ------------------------------------------------------------------
 // ask_user_question：回答端点（唤醒阻塞中的工具调用）
 // ------------------------------------------------------------------

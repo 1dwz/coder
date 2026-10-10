@@ -460,6 +460,147 @@ export function contextWindowChoice(value) {
   return { value: n, preset: hit ? hit.value : 'custom', custom: !hit, label: hit ? hit.label : '自定义' }
 }
 
+/// 最大输出的常用档位（对齐参考实现的「默认最大输出」）。
+///
+/// `0` 排第一并写作「上游默认」：**这是默认行为**（`max_tokens = 0` 时后端一个字段都不发，
+/// 由上游自己决定能出多长）。把它列在档位里而不是藏起来，用户才能一眼看到「现在没限制」。
+export const MAX_OUTPUT_PRESETS = [
+  { value: '0', label: '上游默认' },
+  { value: '4096', label: '4K' },
+  { value: '8192', label: '8K' },
+  { value: '16384', label: '16K' },
+  { value: '32768', label: '32K' },
+  { value: '65536', label: '64K' },
+  { value: '131072', label: '128K' },
+]
+
+/// 最大输出的展示模型（与 [`contextWindowChoice`] 同构：真值始终是那一个数字）。
+export function maxOutputChoice(value) {
+  const n = Number(value) || 0
+  const hit = MAX_OUTPUT_PRESETS.find((p) => Number(p.value) === n)
+  return { value: n, preset: hit ? hit.value : 'custom', custom: !hit, label: hit ? hit.label : '自定义' }
+}
+
+// ---------------- 模型目录自动填充 ----------------
+
+/// 自动填充时给「接口地址」填的默认值。
+///
+/// 目录里的 `api` 是**供应商官方地址**，而本机用法是走本地网关中转，填官方地址反而会把
+/// 请求打到需要另一套 Key 的地方。因此留空时填这个默认网关；候选行上仍显示官方地址
+/// 供用户自己判断要不要直连。
+export const DEFAULT_BASE_URL = 'http://127.0.0.1:3099/v1'
+
+/// 该字段是否还是「空的」——**只有空字段才被自动填充覆盖**。
+///
+/// 判据必须与 `emptyModel()` 的默认值逐字段对齐：把「默认值」当成「用户没填」，
+/// 自动填充才敢写；一旦用户动过（哪怕改成 0 以外的任何值）就不再碰。
+/// 这条是「为空自动智能参数、输入覆盖自定义参数」的**唯一实现**。
+export function blankField(model, field) {
+  const m = model || {}
+  switch (field) {
+    case 'base_url':
+      return !String(m.base_url || '').trim()
+    case 'context_window':
+      return !(Number(m.context_window) > 0)
+    case 'max_tokens':
+      return !(Number(m.max_tokens) > 0)
+    case 'vision':
+      // 布尔字段的「空」= 还是默认的 false（能力开关是二值的，没有第三种「未填」）
+      return m.vision !== true
+    case 'thinking_map':
+      return !String(m.thinking_map || '').trim()
+    default:
+      return false
+  }
+}
+
+/// 由目录条目算出**要填进草稿的字段**（只含空字段；没有可填的返回 `{}`）。
+///
+/// 刻意不填 `name` / `model`：名称是用户的本地引用键（自动填会在用户改过之后又被他覆盖），
+/// `model` 是用户正在输入的那一项本身——候选行点击时才由调用方显式写入。
+export function catalogFill(model, entry) {
+  if (!entry) return {}
+  const out = {}
+  if (blankField(model, 'base_url')) out.base_url = DEFAULT_BASE_URL
+  if (blankField(model, 'context_window') && Number(entry.context) > 0) {
+    out.context_window = Number(entry.context)
+  }
+  if (blankField(model, 'max_tokens') && Number(entry.output) > 0) {
+    out.max_tokens = Number(entry.output)
+  }
+  if (blankField(model, 'vision') && entry.vision === true) out.vision = true
+  if (blankField(model, 'thinking_map')) {
+    // 目录说「不做推理」→ 声明一个档位都不支持（等于关掉思考能力开关）；
+    // 目录给了具体档位 → 写成白名单；只说支持思考但没给档位 → 留空（= 默认集合）。
+    const levels = Array.isArray(entry.effort) ? entry.effort.filter(Boolean) : []
+    if (levels.length) out.thinking_map = levelsToSpec(levels)
+    else if (entry.reasoning !== true) out.thinking_map = 'off'
+  }
+  return out
+}
+
+/// 目录条目 → 候选行上的一句摘要（用户据此判断选哪一条）。
+export function catalogSummary(entry) {
+  if (!entry) return ''
+  const parts = []
+  if (entry.provider_name || entry.provider) parts.push(entry.provider_name || entry.provider)
+  if (Number(entry.context) > 0) parts.push(`上下文 ${fmtCount(entry.context)}`)
+  if (Number(entry.output) > 0) parts.push(`输出 ${fmtCount(entry.output)}`)
+  parts.push(entry.vision ? '图片' : '无图片')
+  if (Array.isArray(entry.effort) && entry.effort.length) {
+    parts.push(`思考 ${entry.effort.join('/')}`)
+  } else {
+    parts.push(entry.reasoning ? '可思考' : '不思考')
+  }
+  if (Number(entry.providers) > 1) parts.push(`${entry.providers} 家供应商`)
+  return parts.join(' · ')
+}
+
+/// 目录条目的数字展示：**按千分位原样显示**（`1000000` → `1,000,000`）。
+///
+/// 为什么不做 `1M` / `131K` 这类压缩：这些数字要拿去与档位下拉里的 `128K` / `1M` 对照，
+/// 而目录里的 131072 与 128000 都会被压成「131K」「128K」——同一个量级的两种口径长得
+/// 几乎一样，用户据此判断「该选哪一档」时会选错。精确显示没有这个问题。
+function fmtCount(n) {
+  const s = String(Math.max(0, Math.round(Number(n) || 0)))
+  return s.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+/// 点击候选行要写进草稿的字段：**Model ID 一定写**（那是用户点它的意图），
+/// 其余只填还空着的（[`catalogFill`]），显示名称也只在空着时用目录名兜底。
+///
+/// 顺序有意为之：`model` 放最后展开，保证它不会被目录数据里的同名字段覆盖。
+export function catalogPick(draft, entry) {
+  if (!entry) return {}
+  const out = { ...catalogFill(draft, entry) }
+  if (!String(draft?.name || '').trim() && entry.name) out.name = String(entry.name)
+  out.model = String(entry.id || '').trim()
+  return out
+}
+
+/// 候选表里是否存在与 `model` 逐字相等的条目（**为空自动填**的触发判据）。
+///
+/// 只认精确相等：输入到一半（`glm-5`）就自动填会让人以为「这个模型就叫 glm-5」，
+/// 而它是另一条目录数据；等用户敲完或点了候选再填才符合「输入覆盖自定义」的预期。
+export function catalogExact(entries, model) {
+  const want = String(model || '').trim().toLowerCase()
+  if (!want) return null
+  const list = Array.isArray(entries) ? entries : []
+  return list.find((e) => String(e?.id || '').trim().toLowerCase() === want) || null
+}
+
+/// 目录时间戳（Unix 秒）→ `YYYY-MM-DD HH:MM`（本地时区）。
+///
+/// 不用 `toLocaleString`：它的输出随运行环境变化（语言、时区名），
+/// 而这条文案只回答「目录多久没更新了」，固定格式更利于人眼比对与测试断言。
+export function fmtCatalogTime(secs) {
+  const n = Number(secs)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  const d = new Date(n * 1000)
+  const p = (v) => String(v).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
 // ---------------- 新建 / 校验 ----------------
 
 /// 新建模型的默认值（与后端 `ModelCfg::default()` 同形）。

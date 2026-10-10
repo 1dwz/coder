@@ -16,6 +16,7 @@ import {
   getRunChanges, undoRun, getSessionLastChanges,
   getCompactPreview, compactSession,
   getBackgroundTasks, cancelBackgroundTask,
+  getModelCatalog, reloadModelCatalog,
   AUTH_REQUIRED_EVENT, rotateLanToken, submitLanToken,
 } from './api.js'
 import {
@@ -46,6 +47,7 @@ import { PurposeSection, DanglingSection, ModelLibraryList, ModelWizard, ModelDi
 import {
   purposeRows, bindingsPayload, thinkingPayload, draftFromSettings, usageByModel,
   filterSettingsGroups, settingsItem, emptyModel, advanceFromStep1,
+  catalogPick, catalogExact, catalogFill, fmtCatalogTime,
 } from './settingsModel.js'
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
@@ -216,6 +218,15 @@ export default function App() {
   // **草稿只活在这个 state 里**：所有输入都不直接改 `settings.llm_models`，
   // 点「保存修改」才写回（中途点遮罩/✕ 等于没发生）。
   const [modelDialog, setModelDialog] = useState(null)
+  // 模型目录（models.dev）查询状态：两个模型弹窗**共用一份**。
+  //
+  // 共用的理由：同一时刻只会开一个弹窗，而两个弹窗问的是同一件事（「这个 id 在目录里
+  // 是什么参数」）。各存一份必然出现「向导里查过、编辑弹窗里还显示旧结果」。
+  // `ready=false` 与「查到 0 条」必须分开：前者是「目录还没就绪」，后者才是「没有这个模型」。
+  const [catalogQuery, setCatalogQuery] = useState({ loading: false, error: '', ready: true, updatedAt: '', results: [] })
+  // 目录查询的**请求序号**：输入框逐字符触发查询时，先发的可能后到；
+  // 只认最后一次发出的那个响应，否则列表会闪回上一个关键词的结果。
+  const catalogSeqRef = useRef(0)
   const [mcpServers, setMcpServers] = useState([])
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
   const [pluginServers, setPluginServers] = useState([])
@@ -2988,9 +2999,90 @@ export default function App() {
     const m = (settings?.llm_models || [])[i]
     if (!m) return
     setModelDialog({ index: i, draft: { ...m } })
+    // 打开时按已有 Model ID 预查一次目录：用户想看「这个模型目录里是怎么写的」时
+    // 不必先改一下输入框才触发查询。
+    queryCatalog(m.model || '')
   }
   function patchModelDialog(p) {
     setModelDialog((d) => (d ? { ...d, draft: { ...d.draft, ...p } } : d))
+  }
+
+  // ---- 模型目录（models.dev）查询与自动填充 ----
+  //
+  // 两个弹窗共用这一组函数：同一时刻只会开一个弹窗，而两边问的是同一件事。
+  //
+  // 三条纪律：
+  // ① **只填空字段**（判据在 `settingsModel::catalogFill`）——用户手改过的值不被覆盖；
+  // ② **候选列表只是建议**，点一条才写入草稿（目录里同一 id 有多家供应商、参数并不一致，
+  //    自动挑一条等于替用户做了他不知道的选择）；
+  // ③ **`ready=false`（目录还没就绪）与「查到 0 条」分开报**，两者要做的事不同。
+  const applyCatalog = (draftPatch) => {
+    if (addWizard) setAddWizard((w) => (w ? { ...w, draft: { ...w.draft, ...draftPatch } } : w))
+    else if (modelDialog) setModelDialog((d) => (d ? { ...d, draft: { ...d.draft, ...draftPatch } } : d))
+  }
+
+  /// 当前弹窗的草稿（目录查询要用它判断哪些字段还是空的）。
+  const activeDraft = () => addWizard?.draft || modelDialog?.draft || null
+
+  /// 输入 Model ID 时查目录。逐字符触发，因此用序号丢弃过期响应。
+  async function queryCatalog(value) {
+    applyCatalog({ model: value })
+    const q = String(value || '').trim()
+    const seq = ++catalogSeqRef.current
+    if (q.length < 2) {
+      // 太短的词会命中一大片（`g` / `gl` 在 3968 条里各命中几百条），
+      // 既没信息量又白跑一次请求。清空列表即可。
+      setCatalogQuery({ loading: false, error: '', ready: true, updatedAt: '', results: [] })
+      return
+    }
+    setCatalogQuery((c) => ({ ...c, loading: true, error: '' }))
+    try {
+      const r = await getModelCatalog(q)
+      if (seq !== catalogSeqRef.current) return   // 已有更新的查询在飞，丢弃本次
+      const results = Array.isArray(r?.results) ? r.results : []
+      setCatalogQuery({
+        loading: false,
+        error: '',
+        ready: r?.ready !== false,
+        updatedAt: fmtCatalogTime(r?.updated_at),
+        results,
+      })
+      // **为空自动填参数**：输入到与目录条目**逐字相等**时，把还空着的字段补上
+      // （上下文 / 最大输出 / 图片 / 思考强度）。只补空字段，因此用户手改过的值不会被
+      // 覆盖——「为空自动智能参数、输入覆盖自定义参数」就是这一条 + `catalogFill` 的判据。
+      //
+      // 只认逐字相等：输入到一半（`glm-5`）就填会让人以为「这个模型就叫 glm-5」。
+      const exact = catalogExact(results, q)
+      if (exact) {
+        const draft = activeDraft()
+        if (draft) {
+          const patch = catalogFill(draft, exact)
+          if (Object.keys(patch).length) applyCatalog(patch)
+        }
+      }
+    } catch (e) {
+      if (seq !== catalogSeqRef.current) return
+      setCatalogQuery({ loading: false, error: errorMessage(e), ready: true, updatedAt: '', results: [] })
+    }
+  }
+
+  /// 手动刷新目录（不必等下一轮维护）。刷新后按当前草稿的 Model ID 重查一次。
+  async function reloadCatalog() {
+    setCatalogQuery((c) => ({ ...c, loading: true, error: '' }))
+    try {
+      await reloadModelCatalog()
+    } catch (e) {
+      setCatalogQuery((c) => ({ ...c, loading: false, error: errorMessage(e) }))
+      return
+    }
+    await queryCatalog(activeDraft()?.model || '')
+  }
+
+  /// 点候选行：写入 Model ID（用户的明确意图）+ 只补空字段。见 `settingsModel::catalogPick`。
+  function pickCatalogEntry(entry) {
+    const draft = activeDraft()
+    if (!draft) return
+    applyCatalog(catalogPick(draft, entry))
   }
   /// 保存弹窗草稿：把**整个** `llm_models` 写回（后端 PUT 是整份覆盖）。
   /// 思考四字段必须显式带上（缺字段会被后端按默认处理 = 静默重置用户的配置）。
@@ -3030,6 +3122,8 @@ export default function App() {
   // 两步把「连哪个上游」与「这个模型能做什么」分开，第二步才需要做判断。
   function startAddModel() {
     setAddWizard({ step: 1, draft: emptyModel() })
+    // 新模型还没有 Model ID：清掉上一次弹窗留下的候选，避免「打开就看到别人的结果」。
+    queryCatalog('')
   }
   function patchWizardDraft(p) {
     setAddWizard((w) => (w ? { ...w, draft: { ...w.draft, ...p } } : w))
@@ -3784,7 +3878,11 @@ export default function App() {
           index={-1}
           models={settings?.llm_models || []}
           options={settings?.thinking}
+          catalog={catalogQuery}
           onChange={patchWizardDraft}
+          onCatalogQuery={queryCatalog}
+          onCatalogPick={pickCatalogEntry}
+          onCatalogReload={reloadCatalog}
           onStep={goWizardStep}
           onCancel={() => setAddWizard(null)}
           onSubmit={submitWizard}
@@ -3801,7 +3899,11 @@ export default function App() {
           options={settings.thinking}
           isDefault={modelDialog.draft.name === defaultModelName}
           refs={refsOfModel(modelDialog.draft.name)}
+          catalog={catalogQuery}
           onChange={patchModelDialog}
+          onCatalogQuery={queryCatalog}
+          onCatalogPick={pickCatalogEntry}
+          onCatalogReload={reloadCatalog}
           onCancel={() => setModelDialog(null)}
           onSave={saveModelDialog}
           onSetDefault={setActiveModel}
