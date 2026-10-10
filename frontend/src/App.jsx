@@ -57,6 +57,7 @@ import {
   baseTitle, canNotify, notificationBody, permissionText, shouldCountUnseen, titleWithBadge,
 } from './unseen.js'
 import { storageRows, warnCount } from './storageStats.js'
+import { CUE, SOUND_STORAGE_KEY, playCue, soundEnabled, unlockAudio } from './sound.js'
 import { isGoalActive } from './goalCard.js'
 import { useGoal } from './useGoal.js'
 import { NOTICE_KIND } from './notice.js'
@@ -176,6 +177,17 @@ export default function App() {
   const [desktopNotify, setDesktopNotify] = useState(() => localStorage.getItem('coder:notifyDesktop') === '1')
   const [notifyPerm, setNotifyPerm] = useState(() => (
     typeof Notification === 'undefined' ? 'unsupported' : Notification.permission))
+  // 提示音（任务完成 / 需要作答）**默认开**：`AudioContext` 不需要任何授权，
+  // 而「跑完了能听见」正是这个开关存在的理由，默认关等于没做。
+  // 取值方向与 `desktopNotify` 相反，两者是**独立开关**，不是替代关系（见 sound.js 顶部）。
+  const [soundOn, setSoundOn] = useState(() => soundEnabled(localStorage.getItem(SOUND_STORAGE_KEY)))
+  // `handleRunEvent` 是普通函数（不是 useCallback），它在 SSE 回调里被调用，闭包捕获的是
+  // **订阅那一刻**的 state。用户中途改开关时，重放/重连路径仍会读到旧值。用 ref 兜住「最新值」。
+  const soundOnRef = useRef(soundOn)
+  soundOnRef.current = soundOn
+  // 已播放过「提问」提示音的 call_id 集合：**只增不删会无界**，故按「同一会话同一回合的
+  // call_id 天然有限」收敛——每次新回合开始时清空（见 handleSend 的 turnKeySeqRef 复位处附近）。
+  const seenAskCallsRef = useRef(new Set())
   // Typed UI Block：实时运行期间的统一渲染投影；历史 messages 仍作为 LLM/兼容事实源。
   const [blocks, setBlocks] = useState([])
   const blockSeqRef = useRef(0)
@@ -632,6 +644,32 @@ export default function App() {
     if (on) localStorage.setItem('coder:notifyDesktop', '1')
     else localStorage.removeItem('coder:notifyDesktop')
   }
+
+  /// 开关提示音。持久化取值是「显式关闭」标记：开着时**移除**键（`soundEnabled` 把
+  /// 缺省当开启），与 `desktopNotify` 写 '1' 的方向相反——两边的默认值本来就相反。
+  function toggleSound(e) {
+    const on = e.target.checked
+    setSoundOn(on)
+    if (on) localStorage.removeItem(SOUND_STORAGE_KEY)
+    else localStorage.setItem(SOUND_STORAGE_KEY, '0')
+  }
+
+  /// 首次用户手势解锁音频上下文（浏览器自动播放策略，见 `sound.js` 顶部注释）。
+  ///
+  /// **必须挂在手势事件上**：任务完成常常发生在用户很久没交互之后，那时若 AudioContext
+  /// 仍是 `suspended`，`playCue` 会被浏览器静默丢弃。在这里补一次 `resume()` 把这层解锁
+  /// 提前做掉。用 `once` 语义（两个监听各自只做一次）避免每次点击都跑一遍。
+  useEffect(() => {
+    if (typeof window === 'undefined' || !soundOn) return undefined
+    const unlock = () => unlockAudio()
+    // pointerdown / keydown 覆盖鼠标、触摸与键盘三类「用户手势」。
+    window.addEventListener('pointerdown', unlock, { once: true })
+    window.addEventListener('keydown', unlock, { once: true })
+    return () => {
+      window.removeEventListener('pointerdown', unlock)
+      window.removeEventListener('keydown', unlock)
+    }
+  }, [soundOn])
 
   // 侧栏会话列表刷新：运行标记（s-run）与「运行中」分组由后端 active_run 提供权威事实，
   // 但列表不会自己更新 —— 必须由「发送时立即刷 + 后台轮询」两条路径驱动，否则标记滞后。
@@ -2212,6 +2250,15 @@ export default function App() {
       runningToolsRef.current += 1
       lastEventAtRef.current = Date.now()
       setRunPhase(ev.tool === 'spawn_subagent' ? 'subagent' : 'tool')
+      // 提问卡出现 = 任务在等用户作答，此刻必须把人叫回来（卡片一直阻塞到用户回应）。
+      // 只在这一处触发：`tool_start` 是卡片出现的唯一时机，且重放（F5 / 重连）也会经过
+      // 这里——但重放的 `tool_start` 往往对应一件**早已回答过**的旧提问，重复响是噪声。
+      // 判据用「本端是否曾见过这个 call_id」而不是「是否在重放」：
+      // 后者在「断线重连后重放当前仍在等待的提问」时会把该响的那次也吞掉。
+      if (ev.tool === 'ask_user_question' && ev.call_id && !seenAskCallsRef.current.has(ev.call_id)) {
+        seenAskCallsRef.current.add(ev.call_id)
+        playCue(CUE.ASK, { enabled: soundOnRef.current })
+      }
     } else if (ev.type === 'tool_result') {
       runningToolsRef.current = Math.max(0, runningToolsRef.current - 1)
       lastEventAtRef.current = Date.now()
@@ -2306,6 +2353,11 @@ export default function App() {
       // 而这里是全流程里唯一同时知道「哪条 run 刚结束」与「视图属于哪个会话」的地方。
       const endedStatus = terminalStatusRef.current
       terminalStatusRef.current = null
+      // 任务结束提示音：与桌面通知**判据不同**——音效不看前台/后台（用户戴着耳机在别的
+      // 窗口工作时，听觉正是最快的信号），也不看 `isForeground`。节流与开关判定在
+      // `sound.js::shouldPlay` 内，这里只管「这是一次真实终态」。
+      // 放在 endedStatus 读完处：晚于此处的 return 分支（撤销入口的异步回调）不该再响。
+      playCue(CUE.DONE, { enabled: soundOnRef.current })
       // 判据是 isForeground（没在看）而不是 isPageHidden（会被节流）：
       // 用户在另一个窗口操作时确实没看到我们，但页面并没有被节流，两件事不能混。
       if (shouldCountUnseen({ foreground: isForeground(), ended: true })) {
@@ -2426,6 +2478,8 @@ export default function App() {
     turnRef.current = { assistantId: initialAssistantId }
     finalTextRef.current = null   // 新回合：清掉上一轮遗留的权威全文，避免误用
     turnKeySeqRef.current = 0     // 新回合：key 序号归零（本回合内唯一即可）
+    // 新回合：清掉上一回合的「提问提示音已响过」记录（长跑下它是长期存活集合，必须有清理路径）。
+    seenAskCallsRef.current.clear()
     setRunPhase('thinking')
     // 标记等 `run.mode` 到手后再点亮（权威来源始终是后端，见下方 `setActivePlan(run.mode === 'plan')`）。
     setUndoInfo(null)
@@ -3666,6 +3720,19 @@ export default function App() {
                   </span>
                 </label>
                 <p className="hint">通知权限：{permissionText(notifyPerm)}</p>
+
+                {/* 提示音：默认开、无需授权，与桌面通知是两个独立开关（见 sound.js 顶部）。 */}
+                <label className="chk">
+                  <input type="checkbox" checked={soundOn} onChange={toggleSound} />
+                  <span>
+                    <b>任务完成与需要作答时发出提示音</b>
+                    <small>
+                      默认开启，不需要任何浏览器授权。任务结束时响一次上行提示音，
+                      模型提问（等你作答）时响一次提示音；两种声音刻意不同，便于区分。
+                      浏览器要求页面被交互过才能出声，因此刚打开页面就切走时可能听不到。
+                    </small>
+                  </span>
+                </label>
 
                 <LanCard
                   settings={settings}
