@@ -580,6 +580,21 @@ run 不存在、查询 run 失败、重放事件失败。它们由 `stream_error
 数的是全量（含 `superseded_by` 非空的行）而不只可见行——一个会话一辈子只注入一条上下文段，
 只数可见行的话，压缩把那条取代掉之后就会「再注入一次」，用户在历史里看到两遍工作区上下文。
 
+**工作区根目录清单注入为「一次 `list_dir` 工具调用 + 结果」，不是上下文文字段**
+（`agent/mod.rs::inject_workspace_files`，本轮改动）：
+- 落库两行：`assistant`（带 `tool_calls`，`function.name="list_dir"`、`arguments='{"path":"."}'`，
+  该行 `kind='workspace_files'`）+ `tool`（清单正文，`tool_call_id` 配对，用固定 id `ws-files-list-dir`）。
+- 注入位置：与上下文段一样在 `rebuild_messages_from_history` 里、**`replay_history` 之前**
+  （即紧跟 system），因此同样带有上面那条「已知缺口」的排序特征（历史之后/`surface_seq` 问题）。
+- 幂等判据同源：查 `kind='workspace_files'`（`Db::has_kind_message`），**不做正文嗅探**；
+  只看全量（含被压缩取代的行），理由与上下文段逐字相同。
+- 目录不存在/不可读 → `collect_root_files` 返回空 → 不注入（该场景另有「工作区目录不存在」段）。
+- 新增 `Db::has_kind_message(session_id, kind)`：`has_context_message` 现在转发它，
+  新的一次性注入段各用自己的 `kind` 常量。
+- 护栏：`agent::tests::工作区文件清单_注入为工具调用与结果`（断言 assistant+tool 相邻配对、
+  两端落库、二次重建只注入一次）；反向对照=把注入幂等判据写成恒 false，该用例即红（已实测）。
+  另一条 `重建_夹层历史归位且不丢真实结果` 传空 cwd 以隔离注入，避免角色序列断言被额外一对消息打乱。
+
 护栏（`agent::tests` 共 9 条，走真 stub LLM + 真落库，不只测纯函数）：
 `手动压缩真的落库_可见历史变短而原文仍在库里`、`有任务在跑时拒绝压缩且一条都不改库`、
 `摘要不缩小时报错且历史完好`、`压不动时如实返回未压缩且不烧摘要调用`、

@@ -828,8 +828,12 @@ fn 重建_夹层历史归位且不丢真实结果() {
         .unwrap();
 
     let history = state.db.load_history(&sid).unwrap();
+    // cwd 传空串：本用例专测「夹层历史归位」，工作区文件清单的注入会额外插入一对
+    // assistant/tool，干扰这里的角色序列断言。传一个不存在的目录即让
+    // `collect_root_files` 返回空 → 不注入，从而隔离被测行为（注入本身另有
+    // `工作区文件清单_注入为工具调用与结果` 覆盖）。
     let (messages, ids, injected) =
-        rebuild_messages_from_history(&state, &sid, "run-x", &history, "系统提示".into(), "");
+        rebuild_messages_from_history(&state, &sid, "run-x", &history, "", "系统提示".into(), "");
     assert_eq!(messages.len(), ids.len(), "messages 与 msg_ids 必须等长");
     // 第三个返回值是「本次新注入的上下文段行 id」。这里 context_text 为空 → 不该注入，
     // 也就不该发 ContextInjected 事件：写成 `let _` 会让「空上下文仍落一行」这种
@@ -1159,9 +1163,12 @@ fn mcp_reconnect工具定义完整() {
     assert!(required.iter().any(|v| v.as_str() == Some("server")));
 }
 
-/// 工作区记忆索引 + 目录清单：`.coder/memory/*.md|*.txt` 存在时注入上下文段（仅清单，无正文）；
-/// 非 md/txt 条目（工具产物/子目录）如实列入记忆段；工作区根目录一层条目单独成「工作区文件」段，
-/// 目录带尾随 `/` 标记。三段都只进上下文，system 段逐字节不变。
+/// 工作区记忆索引：`.coder/memory/*.md|*.txt` 存在时注入上下文段（仅清单，无正文）；
+/// 非 md/txt 条目（工具产物/子目录）如实列入记忆段。三段都只进上下文，system 段逐字节不变。
+///
+/// 工作区根目录清单**已不再是上下文文字段**：它现在注入为一次 `list_dir` 工具调用 + 结果
+/// （见 `inject_workspace_files`），因此这里只断言记忆段，根目录清单的形态由
+/// `工作区文件清单_注入为工具调用与结果` 覆盖。
 #[tokio::test]
 async fn 工作区记忆_有md与txt时注入且不进system() {
     let (state, dir) = crate::test_support::state("agent-mem");
@@ -1175,8 +1182,8 @@ async fn 工作区记忆_有md与txt时注入且不进system() {
     assert!(!ctx0.contains("## 工作区记忆"), "无记忆目录不应注入 {ctx0}");
     assert!(!sys0.contains("## 工作区记忆"), "system 段永不含工作区记忆");
     assert!(
-        ctx0.find("## 工作区文件").unwrap() < ctx0.find("## 工作区记忆").unwrap_or(usize::MAX),
-        "新增段应追加在既有上下文段之后"
+        !ctx0.contains("## 工作区文件"),
+        "工作区文件不再是上下文文字段（已改为工具调用注入）: {ctx0}"
     );
 
     // 建 .coder/memory + md/txt + 非记忆条目 → 记忆段注入清单（仅文件名+时间）
@@ -1195,21 +1202,86 @@ async fn 工作区记忆_有md与txt时注入且不进system() {
     );
     assert_eq!(sys0, sys1, "工作区记忆只进上下文，system 段必须逐字节不变");
 
-    // 根目录放一个普通文件 → 新增「工作区文件」段（一层条目：文件 + 目录）
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 工作区根目录一层清单**注入为一次 `list_dir` 工具调用 + 结果**（不是上下文文字段）：
+/// assistant 行带 `tool_calls`（`list_dir`，args `{"path":"."}`），紧随一条 tool 行承载清单正文；
+/// 两行都落库、且各带配对用的 call_id。第二次重建**不再重复注入**（`kind` 结构化判据幂等）。
+///
+/// 反向对照（已实测会红）：把 `inject_workspace_files` 的落库 `kind` 去掉，或把幂等判据
+/// 改回「一律注入」，本用例的「只注入一次」断言即红。
+#[tokio::test]
+async fn 工作区文件清单_注入为工具调用与结果() {
+    let (state, dir) = crate::test_support::state("agent-ws-files");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
     std::fs::write(dir.join("README.md"), "# 临时工作区").unwrap();
-    let (sys2, ctx2) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
-    assert!(ctx2.contains("## 工作区文件"), "有根条目应注入: {ctx2}");
-    assert!(ctx2.contains("- README.md"), "清单应含 README.md: {ctx2}");
-    assert!(ctx2.contains("- .coder/"), "目录应带尾随 / 列出: {ctx2}");
-    assert_eq!(
-        sys1, sys2,
-        "工作区文件段只进上下文，system 段必须逐字节不变"
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+
+    let history = state.db.load_history(&sid).unwrap();
+    let (messages, ids, _) = rebuild_messages_from_history(
+        &state,
+        &sid,
+        "run-ws",
+        &history,
+        &cwd,
+        "系统提示".into(),
+        "",
     );
-    // 段间顺序：记忆清单在前、根目录文件在后（新段追加在既有段之后）
+    assert_eq!(messages.len(), ids.len(), "messages 与 msg_ids 必须等长");
+
+    // assistant(tool_calls) + tool(result) 紧跟在 system 之后，且严格相邻
+    let ai = messages
+        .iter()
+        .position(|m| {
+            m.tool_calls
+                .as_ref()
+                .is_some_and(|c| c.iter().any(|t| t.function.name == "list_dir"))
+        })
+        .expect("必须注入 list_dir 工具调用");
+    assert_eq!(messages[ai].role, "assistant");
     assert!(
-        ctx2.find("## 工作区记忆").unwrap() < ctx2.find("## 工作区文件").unwrap(),
-        "新段应追加在上下文段末尾，不改动既有段顺序: {ctx2}"
+        messages[ai].content.is_none(),
+        "注入的 assistant 行只带工具调用，不带正文"
+    );
+    let call_id = messages[ai].tool_calls.as_ref().unwrap()[0].id.clone();
+    assert_eq!(messages[ai + 1].role, "tool", "工具结果必须紧随其后");
+    assert_eq!(
+        messages[ai + 1].tool_call_id.as_deref(),
+        Some(call_id.as_str()),
+        "tool 行必须与 assistant 行按 call_id 配对"
+    );
+    let body = messages[ai + 1].content.as_deref().unwrap_or("");
+    assert!(body.contains("README.md"), "清单应含 README.md: {body}");
+    assert!(body.contains("src/"), "目录应带尾随 / 列出: {body}");
+    assert!(
+        ids[ai].is_some() && ids[ai + 1].is_some(),
+        "两行都必须落库（重新打开会话时要能回放）"
+    );
+
+    // 落库后再查：判据（kind 标记 + 查库）认定已注入，第二次重建不再重复
+    let history2 = state.db.load_history(&sid).unwrap();
+    let (messages2, _, _) = rebuild_messages_from_history(
+        &state,
+        &sid,
+        "run-ws-2",
+        &history2,
+        &cwd,
+        "系统提示".into(),
+        "",
+    );
+    let injected_calls = messages2
+        .iter()
+        .filter(|m| {
+            m.tool_calls
+                .as_ref()
+                .is_some_and(|c| c.iter().any(|t| t.function.name == "list_dir"))
+        })
+        .count();
+    assert_eq!(
+        injected_calls, 1,
+        "工作区文件清单只能注入一次（重复注入会在历史里出现两遍）"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -735,6 +735,7 @@ fn rebuild_messages_from_history(
     session_id: &str,
     run_id: &str,
     history: &[crate::db::Message],
+    cwd: &str,
     system_text: String,
     context_text: &str,
 ) -> (Vec<ChatMessage>, Vec<Option<i64>>, Option<i64>) {
@@ -761,6 +762,18 @@ fn rebuild_messages_from_history(
     if !context_text.is_empty() && !already_injected {
         injected_id =
             inject_context_segment(state, session_id, context_text, &mut messages, &mut msg_ids);
+    }
+    // 工作区根目录清单：**一次性注入为一次 `list_dir` 工具调用 + 结果**（不是文字段）。
+    // 判据与上下文段同源（`kind` 结构化标记，不做正文嗅探）。
+    let ws_files_injected = history
+        .iter()
+        .any(|m| m.kind.as_deref() == Some(WORKSPACE_FILES_KIND))
+        || state
+            .db
+            .has_kind_message(session_id, WORKSPACE_FILES_KIND)
+            .unwrap_or(false);
+    if !ws_files_injected {
+        inject_workspace_files(state, session_id, cwd, &mut messages, &mut msg_ids);
     }
     replay_history(history, &mut messages, &mut msg_ids);
     hoist_tool_block_interlopers(&mut messages, &mut msg_ids);
@@ -867,6 +880,83 @@ fn inject_context_segment(
     });
     msg_ids.push(id);
     id
+}
+
+/// 工作区根目录一层清单：**一次性注入为一次 `list_dir` 工具调用 + 结果**并落库。
+///
+/// 为什么是工具对而不是文字段：这段内容的用途就是「省掉模型先 `list_dir` 摸清结构的第一步」，
+/// 而模型自己调 `list_dir` 时拿到的是**工具结果**。把它写成一段散文会让模型面对两种形态的同源
+/// 信息（自己调一次得到的 JSON 行 vs. 上下文里的一段 markdown 列表），既占上下文又容易被忽略；
+/// 注入成工具对后，模型看到的与它亲自调用的结果**逐字同形**，且天然带 `tool_call_id` 配对。
+///
+/// 落库成 `assistant(tool_calls) + tool(result)` 两行：历史重建时按真实工具调用回放，
+/// 与 `heal_orphan_tool_calls` / 压缩逻辑的既有配对假设一致（见 [`build_placeholders`]）。
+/// `kind` 标记写在 assistant 那一行上（判据只需查一次）。
+///
+/// 目录不存在/不可读 → `collect_root_files` 返回空 → **不注入**（工作区目录不存在的场景
+/// 另有专门的「工作区」段说明，不在这里重复）。
+fn inject_workspace_files(
+    state: &AppState,
+    session_id: &str,
+    cwd: &str,
+    messages: &mut Vec<ChatMessage>,
+    msg_ids: &mut Vec<Option<i64>>,
+) {
+    let names = crate::rules::collect_root_files(cwd);
+    if names.is_empty() {
+        return;
+    }
+    let args = serde_json::json!({ "path": "." });
+    let tool_calls = serde_json::json!([{
+        "id": WORKSPACE_FILES_CALL_ID,
+        "type": "function",
+        "function": { "name": WORKSPACE_FILES_TOOL, "arguments": args.to_string() }
+    }])
+    .to_string();
+    let result = crate::rules::render_root_files(&names);
+    // 与两侧内存消息同源的落库：assistant 行带 kind 标记（判据只需查一次），tool 行不带。
+    let assistant_id = state
+        .db
+        .insert_message(
+            session_id,
+            crate::db::NewMessage {
+                kind: Some(WORKSPACE_FILES_KIND),
+                ..crate::db::NewMessage::assistant_calls(None, &tool_calls)
+            },
+        )
+        .map(|m| m.id)
+        .map_err(|e| tracing::warn!("工作区文件清单落库失败（本轮仅内存生效）: {e:#}"))
+        .ok();
+    let tool_id = state
+        .db
+        .insert_message(
+            session_id,
+            crate::db::NewMessage::tool_result(
+                WORKSPACE_FILES_CALL_ID,
+                WORKSPACE_FILES_TOOL,
+                &args.to_string(),
+                &result,
+            ),
+        )
+        .map(|m| m.id)
+        .map_err(|e| tracing::warn!("工作区文件清单落库失败（本轮仅内存生效）: {e:#}"))
+        .ok();
+    messages.push(ChatMessage {
+        role: "assistant".into(),
+        content: None,
+        tool_calls: serde_json::from_str(&tool_calls).ok(),
+        tool_call_id: None,
+        images: Vec::new(),
+    });
+    msg_ids.push(assistant_id);
+    messages.push(ChatMessage {
+        role: "tool".into(),
+        content: Some(result),
+        tool_calls: None,
+        tool_call_id: Some(WORKSPACE_FILES_CALL_ID.into()),
+        images: Vec::new(),
+    });
+    msg_ids.push(tool_id);
 }
 
 // 参数是「一轮执行所需的全部上下文」；抽成结构体只会把同一批借用再包一层，调用点更冗长。
@@ -1028,6 +1118,7 @@ async fn run_exec(
         session_id,
         sink.run_id(),
         &history,
+        &cwd,
         system_text,
         &context_text,
     );
@@ -2851,6 +2942,20 @@ const CONTEXT_MARK_PREFIX: &str = "⟦ctx⟧";
 /// `messages.kind` 的上下文段取值：首轮注入的上下文段 user 消息。
 const CONTEXT_KIND: &str = "context";
 
+/// `messages.kind` 的工作区文件清单取值：首轮注入的 `list_dir` 工具调用 + 结果。
+///
+/// 与 [`CONTEXT_KIND`] 同为**结构化标记**：它让「这份清单是否已注入」可查库判定，
+/// 而不是靠「历史里有没有一条 list_dir 调用」这种会被模型真实调用误伤的内容嗅探。
+const WORKSPACE_FILES_KIND: &str = "workspace_files";
+
+/// 注入工作区文件清单所用的工具名与调用 id。
+///
+/// 用一个**固定且不与模型生成 id 撞车**的 call_id：模型生成的 id 形如 `call_xxx`，
+/// 这里加 `ws-` 前缀即可保证唯一；`recover_subagent_results` / `heal_orphan_tool_calls`
+/// 都按 call_id 配对，固定的 id 让这一对在历史里天然是合法的「调用 + 结果」。
+const WORKSPACE_FILES_TOOL: &str = "list_dir";
+const WORKSPACE_FILES_CALL_ID: &str = "ws-files-list-dir";
+
 /// MCP 连接状态段中单条 error 文本的字符上限（去换行后截断，防整段日志进上下文）。
 const MAX_MCP_ERROR_CHARS: usize = 200;
 
@@ -3122,15 +3227,9 @@ pub async fn build_system_prompt(
         builder.push_context_section_priority("工作区记忆", &memory_body, Priority::Low);
     }
 
-    // 工作区根目录一层清单（Normal）：只给一层条目名（目录带尾随 `/`），
-    // 省掉模型「先 list_dir 摸清结构」的第一步。段体积随条目数线性增长
-    // （本项目根目录约 14 个条目），故按 Normal 处理——超预算时丢弃，
-    // 不挤占项目规则等核心段；目录不存在/IO 失败 → 空串 → 自动跳过该段。
-    let root_files = crate::rules::collect_root_files(cwd);
-    if !root_files.is_empty() {
-        builder = builder
-            .with_context_section("工作区文件", &crate::rules::render_root_files(&root_files));
-    }
+    // 工作区根目录一层清单**不再进上下文文字段**：它现在以一次 `list_dir` 的
+    // **工具调用 + 结果**注入（见 `inject_workspace_files`）。这样模型看到的是一份
+    // 与它自己调 list_dir 得到的结果**同形同源**的目录清单，而不是一段需要另作理解的散文。
 
     // MCP 连接状态：**只在存在未连接 server 时注入**（全连接时省略，避免噪音与无谓的动态内容）。
     // 目的：工具清单已移出 system、仅靠请求的 tools 字段传递——若某 server 未连接，其工具在

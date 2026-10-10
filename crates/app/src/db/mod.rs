@@ -1860,10 +1860,20 @@ impl Db {
     /// （`rebuild_messages_from_history` 用它做幂等），若只数可见行，压缩把那条
     /// 取代掉之后就会「再注入一次」，用户在历史里看到两遍工作区上下文。
     pub fn has_context_message(&self, session_id: &str) -> anyhow::Result<bool> {
+        self.has_kind_message(session_id, CONTEXT_MESSAGE_KIND)
+    }
+
+    /// 会话内是否存在指定 `kind` 的消息（**含已被压缩取代的行**）。
+    ///
+    /// 通用化的注入判据：每种一次性注入的段落/工具对有自己的 `kind` 标记，
+    /// 首轮注入前查一次即可保证幂等（重启 / 多轮 / 续跑一致）。
+    /// 与 [`Db::has_context_message`] 同样看全量而不只看可见行——被压缩取代的行不再可见，
+    /// 若只数可见行，压缩之后就会「再注入一次」，用户在历史里看到两遍。
+    pub fn has_kind_message(&self, session_id: &str, kind: &str) -> anyhow::Result<bool> {
         let conn = self.lock()?;
         let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE session_id=?1 AND kind='context'",
-            [session_id],
+            "SELECT COUNT(*) FROM messages WHERE session_id=?1 AND kind=?2",
+            rusqlite::params![session_id, kind],
             |r| r.get(0),
         )?;
         Ok(n > 0)

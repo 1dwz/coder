@@ -224,6 +224,7 @@ impl SystemPromptBuilder {
     }
 
     /// 追加一个**上下文段**（user 消息）自定义分段（默认 [`Priority::Normal`]）；空正文自动跳过。
+    #[allow(dead_code)] // 文档化的扩展点：当前唯一调用方是测试
     pub fn with_context_section(mut self, title: &str, body: &str) -> Self {
         self.push_context_section(title, body);
         self
