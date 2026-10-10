@@ -47,6 +47,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
 | 提示词 | `system_prompt.rs`、`system_instruction.rs`、`core_directives.rs`、`tool_instructions.rs`、`hard_facts.rs`、`identity.rs`、`rules/` | 模型看到什么 | 三层归属见 `.coder/rules/系统指令构建.md`；四节正文是 `system_instruction.rs` 的代码常量 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
+| 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
 
 **判据**：如果一段逻辑同时需要 HTTP 类型和 agent 类型，那它多半放错了——本仓
@@ -183,9 +184,9 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 ### 6.1 启动顺序（`main` → `bootstrap`）
 
 `bootstrap()` 依次：打开 DB → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP
-client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` → 注册
-autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 → 拉起三个常驻
-任务（维护 / MCP watch / 插件 watch）。
+client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` → 读盘载入模型目录缓存
+（不联网）→ 注册 autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 →
+拉起三个常驻任务（维护 / MCP watch / 插件 watch）。
 
 回到 `main` 后：`recover_runs`（续跑重启前未完成的任务）→ `--unattended` 则跑完即退
 → 否则绑监听 → `ensure_token`（口令）→ 合并路由并挂鉴权门 → `spawn_lan_supervisor`
@@ -211,7 +212,7 @@ autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗�
 
 | 任务 | 职责 | 间隔 |
 | --- | --- | --- |
-| maintenance | 回收过期落盘文件（命令输出、粘贴）、autopilot 终态、孤儿活跃 entry、DB 空间与 WAL、孤儿快照目录 | 小时级 |
+| maintenance | 回收过期落盘文件（命令输出、粘贴）、autopilot 终态、孤儿活跃 entry、DB 空间与 WAL、孤儿快照目录；按 `REFRESH_SECS` / `RETRY_SECS` 判据刷新 models.dev 模型目录缓存 | 分钟级 |
 | mcp_watch | `mcp.json` 指纹热重载（差量对账） | 秒级 |
 | plugin_watch | `plugins.json` 指纹热重载 | 秒级 |
 | lan_supervisor | 读 `lan_enabled` 并就地切换监听器 | 秒级 |
@@ -240,7 +241,8 @@ autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗�
 
 **数据目录**（默认 `%APPDATA%\coder`，`CODER_DATA_DIR` 覆盖）：
 `data.db`（SQLite，含 `-wal`/`-shm`）、`mcp.json`、`plugins.json`、`skills/`、`agents/`、
-`system.md`、`system_append.md`、`snapshots/`（任务级文件镜像）、`autopilot/`（无人值守产物）。
+`system.md`、`system_append.md`、`snapshots/`（任务级文件镜像）、`autopilot/`（无人值守产物）、
+`model_catalog.json`（models.dev 模型目录缓存，整体覆盖写）。
 
 **项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`system.md`、
 `system_append.md`、`rules/`、`memory/`、`agents/`、`modes/`。

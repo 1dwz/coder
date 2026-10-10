@@ -53,6 +53,7 @@ crates/app/src/
   identity.rs                  外部身份与追加指令的加载（项目优先、全局兜底）
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
   settings/ session_models.rs subagent_models.rs   模型配置与用途解析链、按会话/按类型选模型
+  model_catalog.rs             models.dev 模型目录缓存（设置页自动填充的上游事实源）
   runs/ db/                    任务生命周期（RunManager / RunSink）与 SQLite 存储、恢复查询
   routes/                      HTTP 面（含 runs / sessions / settings / tools / health 等）
   health/                      /api/health 的真实读数（探针失败即 503，不硬编码）

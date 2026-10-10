@@ -22,7 +22,7 @@
 
 ### 落盘文件的周期性回收
 - 问题：`%TEMP%/coder-shell-tool/out-*.txt`（命令输出落盘）与 `<会话cwd>/.coder/tmp/paste*.txt`（大文本粘贴）原先都只在 `bootstrap` 清理一次——对不重启的进程等于没有清理。
-- 解法：`main.rs::spawn_maintenance` 周期任务（每小时 `MAINTENANCE_INTERVAL_SECS`，保留 24h `MAINTENANCE_KEEP_SECS`）统一回收。
+- 解法：`main.rs::spawn_maintenance` 周期任务（每 5 分钟 `MAINTENANCE_INTERVAL_SECS`=300，保留 24h `MAINTENANCE_KEEP_SECS`）统一回收。
 - 新增临时落盘必须接入该任务。清理函数做成「传入 cutoff 的纯函数」（`purge_spill_in` / `purge_paste_in`），便于用可控 cutoff 覆盖过期/未过期两侧边界。
 - **被回收的 cwd 必须多源收集，不能只取现存会话**（易漏，2026-09-15 实测修正）：
   维护任务原先只遍历 `db.list_sessions_with_runs(false)` 拿 cwd。若产生 paste 文件的会话**被删除**
@@ -56,7 +56,7 @@
 ### 健康自省
 
 - 位置：`health/mod.rs::snapshot`，路由 `GET /api/health`。
-- 指标：`status`、`uptime_secs`、`rss_bytes`、`db{ok,main_bytes,wal_bytes,shm_bytes,total_bytes,active_runs}`、`runs.active_entries`、`tasks{total,running}`、`autopilot{terminal_tasks}`、`residents{total,omitted,list[]}`。
+- 指标：`status`、`uptime_secs`、`rss_bytes`、`db{ok,main_bytes,wal_bytes,shm_bytes,total_bytes,active_runs}`、`runs.active_entries`、`tasks{total,running}`、`autopilot{terminal_tasks}`、`residents{total,omitted,list[]}`、`catalog{ok,updated_at,age_secs,models,raw_total}`（不参与 `status` 判定，见 `.coder/memory/模型目录与自动填充.md`）。
 - 进程起始时刻用 `health::mark_start()` 在 `bootstrap` 记录（幂等），使 uptime 从服务启动算起而非首次探测算起。
 - **DB 探针失败必须返回 503**（`status: "degraded"`），不得返回 200：否则外部 watchdog 无法区分
   「健康」与「活着但不可用」。降级条件：DB 探针失败、完整性校验 `Some(false)`、
