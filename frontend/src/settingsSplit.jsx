@@ -1,30 +1,25 @@
-// 设置页「左列表 + 右编辑器」两栏骨架 —— 「子代理」与「模式」两个分区**共用同一个组件**。
+// 设置页「模式 / 子代理」两个分区的**共享界面骨架**。
 //
-// 为什么必须共用：两个分区的交互模型完全一致（左选条目 / 右改定义 / 顶部切作用域），
-// 而各写一份的既成事实已经漂移出「同一件事在两页长得不一样」。把骨架收敛成一份之后，
-// 分区文件里只剩「这一页特有的字段与文案」。
+// 为什么必须共用：两个分区的交互模型完全一致（列表 → 编辑页 → 返回），而各写一份的
+// 既成事实已经漂移出「同一件事在两页长得不一样」。把骨架收敛成一份之后，分区文件里
+// 只剩「这一页特有的字段与文案」。
 //
-// 本次重设计针对的三处旧形态问题（都是用户直接反馈的「交互不顺手 / 界面不好看」）：
-//   ① 侧栏只有 220px，却塞着作用域切换 + 新建表单 + 分组清单，三件事挤在同一列里，
-//      清单实际可用高度被前两者吃掉一半 ---- 现在作用域与新建移到**右栏编辑器顶部的主工具条**，
-//      侧栏只留「筛选 + 分组清单」这一件事。
-//   ② 清单行是单行「名字 + 一圈小徽标」，条目一多就只能靠读组头认层，长名字还会把徽标挤掉
-//      ---- 现在每行是**两行**（名字 + 一行描述/落点），选中态用左侧竖条 + 底色同时表达。
-//   ③ 一屏到底的纵向表单把「身份信息」「能力边界」「指令正文」三类字段混在一起，扫不出重点
-//      ---- 现在编辑器分组为带标题的卡片（`EditorBlock`），保存/删除固定在底部动作条。
+// 形态（2026-10-10 二次重做，按用户确认的三层导航）：
+//   主界面 → 设置页（本文件 `.modes-*` 外壳）→ **编辑页（全屏、左上角返回）**
+// 设置页里是**一个扁平列表**：每行右边两个按钮「编辑 / 删除」（与「模型」分区同形），
+// 点「编辑」把分区内容整体切到全屏编辑页——不再有「左选右改」的并排两栏。
+//
+// 三层各自的全屏由 App 已有的 `showSettings`（主界面 ↔ 设置页）与本文件的分区内视图态
+// （列表 ↔ 编辑页）承担：**不引入路由库**，与本仓既有做法一致。
 import React from 'react'
 
-/// 分区根容器：两栏布局。
-export function SplitLayout({ list, editor }) {
-  return (
-    <div className="modes-layout">
-      <div className="modes-sidebar">{list}</div>
-      <div className="modes-editor">{editor}</div>
-    </div>
-  )
+/// 设置页外壳：列表视图 或 编辑页视图（二选一，编辑页全屏）。
+/// `view` 为 `'list'` 时渲染 `list`，否则渲染 `editor`（编辑页自带顶栏与动作条）。
+export function SectionShell({ view, list, editor }) {
+  return view === 'editor' ? editor : <div className="modes-listview">{list}</div>
 }
 
-/// 左栏：筛选框 + 「N 条」统计 + 新建入口。
+/// 列表工具条：筛选框 + 「共 N 条」+ 右侧主操作（新建）。
 ///
 /// 筛选是**纯前端**的：清单本来就在内存里（后端一次给全），再发一次请求只会让输入框卡顿。
 /// `filter` 由调用方持有（受控），因为它还要决定「筛完为空」时显示哪句话。
@@ -50,32 +45,8 @@ export function ListToolbar({ count, filter, onFilter, placeholder, action }) {
   )
 }
 
-/// 左栏的一条清单项：**两行**结构（名字 + 副标题），右侧只放少量关键徽标。
-///
-/// 两行的理由：单行时「名字 + 徽标」把宽度全占满，长名字会把徽标挤到省略号之外，
-/// 于是「这一条属于哪一层」在扫列表时完全不可见；副标题给出描述片段（没有描述时
-/// 由调用方给落点/工具条数这类确定信息），扫一眼就知道这条是干什么的。
-export function ListItem({ name, subtitle, badges, selected, dim, onClick, title }) {
-  return (
-    <button
-      type="button"
-      className={`modes-list-item ${selected ? 'selected' : ''} ${dim ? 'off-scope' : ''}`}
-      onClick={onClick}
-      title={title || name}
-    >
-      <span className="modes-list-main">
-        <span className="modes-list-name">{name}</span>
-        {subtitle && <span className="modes-list-sub">{subtitle}</span>}
-      </span>
-      {badges && <span className="modes-list-badges">{badges}</span>}
-    </button>
-  )
-}
-
-/// 清单里的一层分组：组头（层名 + 计数 + 「写入此层」）+ 条目。
-///
-/// 空组也渲染（「本层还没有条目」是「新建会写到哪一层」这句话在界面上的唯一落脚点）；
-/// 但**整份清单为空时调用方必须先接住**（那种情况下三句「本层还没有条目」等于同一件事说三遍）。
+/// 列表里的一层分组头（层名 + 计数 + 「写入此层」）。
+/// 空组也渲染（「本层还没有条目」是「新建会写到哪一层」在界面上的唯一落脚点）。
 export function ListGroup({ label, count, writing, empty, children }) {
   return (
     <div className="modes-group">
@@ -89,10 +60,51 @@ export function ListGroup({ label, count, writing, empty, children }) {
   )
 }
 
-/// 编辑器里的一个带标题的字段组（卡片）。
+/// 列表里的一行：名字 + 副标题 + 徽标，**右侧「编辑 / 删除」两个按钮**（与「模型」分区同形）。
+///
+/// 与旧的 `ListItem`（整行可点、右选左改）的差别：这里行本身不是按钮——行里有两个真实动作，
+/// 把整行做成按钮会让「点行」与「点删除」的语义打架（误点的后果不对称）。
+/// 删除前由调用方给二次确认，因此这里只负责触发 `onDelete`。
+export function ListRow({ name, subtitle, badges, actions, dim }) {
+  return (
+    <div className={`modes-row ${dim ? 'off-scope' : ''}`}>
+      <div className="modes-row-main">
+        <div className="modes-row-name">
+          <span className="modes-row-title">{name}</span>
+          {badges}
+        </div>
+        {subtitle && <div className="modes-row-sub">{subtitle}</div>}
+      </div>
+      <div className="modes-row-actions">{actions}</div>
+    </div>
+  )
+}
+
+/// 编辑页顶栏：左上角「← 返回」+ 面包屑（主界面 › 设置 › 名字）+ 右侧徽标槽。
+/// 全屏页必须有明确的**退出口**且位置固定——这正是「三层导航」得以成立的那一步。
+export function EditorTopBar({ onBack, name, badges }) {
+  return (
+    <div className="modes-editorbar">
+      <button type="button" className="modes-back" onClick={onBack}>
+        <span aria-hidden="true">←</span> 返回
+      </button>
+      <nav className="modes-crumbs" aria-label="位置">
+        <span>主界面</span>
+        <span className="sep">›</span>
+        <span>设置</span>
+        <span className="sep">›</span>
+        <b>{name}</b>
+      </nav>
+      <span className="spacer" />
+      {badges}
+    </div>
+  )
+}
+
+/// 编辑页里一个带标题的字段组（卡片）。
 ///
 /// 为什么不做成折叠面板：这些字段是用户进来就要改的东西，默认折叠等于每次都多点一下；
-/// 视觉分组（标题 + 左侧竖线）已经足够把「身份 / 能力 / 指令」三类分开。
+/// 视觉分组（标题 + 说明 + 卡片边框）已经足够把「身份 / 能力 / 指令」三类分开。
 export function EditorBlock({ title, hint, actions, children }) {
   return (
     <section className="modes-card">
@@ -106,14 +118,8 @@ export function EditorBlock({ title, hint, actions, children }) {
   )
 }
 
-/// 编辑器顶部条：条目名 + 层徽标 + 「从左侧选一个…」的兜底。
-/// 独立组件是为了让两个分区的标题形态（名字字号、徽标位置、未保存标记）保持一致。
-export function EditorHead({ name, badges, note }) {
-  return (
-    <div className="modes-editor-head">
-      <span className="modes-editor-title">{name}</span>
-      {badges}
-      {note && <span className="modes-editor-note">{note}</span>}
-    </div>
-  )
+/// 编辑页底部动作条：主按钮（保存）在左，破坏性动作（删除）在右。
+/// 固定在视口底部——编辑页很长（多个字段卡片），保存入口不能要求用户滚到最底才找到。
+export function EditorActions({ children }) {
+  return <div className="modes-actions">{children}</div>
 }

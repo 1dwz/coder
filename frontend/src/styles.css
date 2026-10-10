@@ -2101,11 +2101,12 @@ button.pk-foot:hover { color: var(--accent); }
 .catalog-item.gated-off .catalog-item-head b code { color: var(--text-faint); text-decoration: line-through; }
 .catalog-item .dot { flex: none; }
 
-/* 模式分区（「设置 → 模式」）：左列表 + 右编辑器两栏。
-   两栏都是块级、可收缩，窄屏下靠 .modes-layout 的 flex-wrap 折成上下排布。 */
+/* 模式 / 子代理分区（「设置 → 模式」「设置 → 子代理」）：
+   列表视图（扁平列表，每行右侧「编辑 / 删除」）+ **全屏编辑页**（左上角返回）两级。
+   两个分区共用同一套类名与共享组件，见 frontend/src/settingsSplit.jsx。 */
 .modes-section { display: block; }
-.modes-layout { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
-.modes-sidebar { flex: 0 0 220px; min-width: 180px; }
+/* 列表视图：单列、限宽，避免超宽屏下一行拉到屏幕两端（读起来要来回扫）。 */
+.modes-listview { max-width: 980px; }
 /* 「模式 / 子代理」两分区共用的作用域切换（组件在 settingsScope.jsx）。
    旧形态是两个同色 .btn 并排，选中态只差一层渐变背景（.btn.primary），实测用户看不出
    当前是哪个作用域 —— 因此这里给每个选项加一行「它是哪一层」，选中态同时改边框、底色与标题色。
@@ -2145,13 +2146,9 @@ button.pk-foot:hover { color: var(--accent); }
 .badge.scope-other {
   background: color-mix(in srgb, #e0b341 20%, transparent); color: #e0b341;
 }
-.modes-sidebar-head {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 8px; margin-bottom: 8px;
-}
-/* 左栏工具条：筛选框 + 新建按钮（本次重设计把作用域切换与「N 条」计数从这里移走：
-   作用域移到右栏编辑器顶部，紧挨它真正影响的保存/删除；这里只留「筛选 + 新建」这一件事）。 */
-.modes-listbar { margin-bottom: 8px; }
+/* 列表工具条：筛选框 + 新建按钮（作用域切换不在这里——它决定保存/删除写哪一层，
+   放在编辑页顶部紧挨那几个动作，见 .modes-editorbar 下方）。 */
+.modes-listbar { margin: 10px 0 8px; }
 .modes-listbar-row { display: flex; align-items: center; gap: 6px; }
 .modes-filter {
   flex: 1 1 auto; min-width: 0;
@@ -2169,13 +2166,13 @@ button.pk-foot:hover { color: var(--accent); }
   background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent);
   border-radius: 20px; padding: 0 6px; font-size: 10px;
 }
-.modes-list { display: flex; flex-direction: column; gap: 3px; }
+.modes-list { display: flex; flex-direction: column; gap: 4px; }
 /* 清单按层分组：组头写明这一组是哪一层，当前作用域那一组标「写入此层」。
-   只在行末挂徽标是不够的——220px 宽的侧栏里徽标会被挤到省略，扫一眼看到的仍是一串模式名。 */
-.modes-group { display: flex; flex-direction: column; gap: 3px; }
+   只在行末挂徽标是不够的——用户扫一眼看到的仍只是一串名字。 */
+.modes-group { display: flex; flex-direction: column; gap: 4px; }
 .modes-group-head {
   display: flex; align-items: center; gap: 5px;
-  margin: 6px 0 2px; color: var(--text-dim); font-size: 11px; font-weight: 600;
+  margin: 12px 0 2px; color: var(--text-dim); font-size: 11px; font-weight: 600;
 }
 .modes-group-head .mg-count {
   font-weight: 400; color: var(--text-faint); background: var(--panel-3);
@@ -2183,33 +2180,35 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .modes-group-head .mg-write { margin-left: auto; font-weight: 400; font-size: 10px; color: var(--accent); }
 .modes-group-empty { margin: 0; font-size: 11px; }
-.modes-list-item {
-  display: flex; align-items: center; gap: 6px;
-  padding: 6px 9px; border-radius: 8px; cursor: pointer; text-align: left;
-  font: inherit; font-size: 12.5px; border: 1px solid transparent;
-  background: var(--panel-2); color: var(--text-dim); transition: .15s;
+/* 列表**行**：名字 + 徽标 + 一行描述，右侧「编辑 / 删除」两个按钮（与「模型」分区同形）。
+   行本身不是按钮——行里有两个真实动作，「点行」与「点删除」的语义会打架，
+   而误点的后果不对称（编辑是可逆的，删除不是）。 */
+.modes-row {
+  display: flex; align-items: center; gap: 10px;
+  padding: 9px 12px; border: 1px solid var(--border-soft); border-radius: 10px;
+  background: var(--panel-2); transition: .15s;
 }
-.modes-list-item:hover { background: var(--panel-3); color: var(--text); }
-.modes-list-item.off-scope { opacity: .6; }
-/* 选中态：左侧竖条 + 边框 + 底色三处同时变化。
-   只改底色时（旧形态）在两条相邻条目之间几乎看不出差别。 */
-.modes-list-item.selected {
-  border-color: var(--accent); color: var(--text); background: var(--panel-3);
-  box-shadow: inset 3px 0 0 var(--accent);
+.modes-row:hover { border-color: var(--border); background: var(--panel-3); }
+.modes-row.off-scope { opacity: .62; }
+.modes-row-main { flex: 1; min-width: 0; }
+.modes-row-name { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.modes-row-title {
+  font-weight: 600; font-size: 13px; color: var(--text);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-/* 两行结构：名字 + 副标题。副标题给一行描述片段，扫列表时能认出「这条是干嘛的」；
-   两者都允许收缩（min-width:0），否则长名字会把右侧徽标挤出可视区。 */
-.modes-list-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.modes-list-name {
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600;
-}
-.modes-list-sub {
+.modes-row-sub {
+  margin-top: 2px; color: var(--text-faint); font-size: 11.5px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: 11px; font-weight: 400; color: var(--text-faint);
 }
-.modes-list-item.selected .modes-list-sub { color: var(--text-dim); }
-.modes-list-badges { display: inline-flex; gap: 3px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
-.modes-list-badges .badge { font-size: 10px; padding: 1px 5px; }
+.modes-row-actions { display: flex; gap: 6px; flex: none; }
+/* 行内删除二次确认：贴在所确认的那一行下面（用行名判定，不会跟错行）。 */
+.modes-row-confirm {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: -1px 0 2px; padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger, #ff6b6b) 45%, var(--border));
+  border-radius: 0 0 10px 10px; background: color-mix(in srgb, var(--danger, #ff6b6b) 8%, var(--panel-2));
+}
+.modes-row-confirm .hint { flex: 1 1 220px; min-width: 0; margin: 0; }
 .modes-new-form {
   border: 1px solid var(--border); border-radius: 10px; padding: 10px;
   background: var(--panel-2); margin-bottom: 8px;
@@ -2219,10 +2218,31 @@ button.pk-foot:hover { color: var(--accent); }
 .modes-new-form input { width: 100%; box-sizing: border-box; }
 .modes-new-form small { display: block; color: var(--text-faint); font-size: 11px; margin-top: 4px; line-height: 1.45; }
 .modes-new-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
-.modes-editor { flex: 1 1 340px; min-width: 0; }
-.modes-editor-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
-.modes-editor-title { font-size: 14px; font-weight: 700; color: var(--text); min-width: 0; overflow-wrap: anywhere; }
-.modes-editor-note { color: var(--text-faint); font-size: 11px; }
+
+/* 编辑页顶栏：左上角「← 返回」+ 面包屑（主界面 › 设置 › 名字）+ 右侧徽标。
+   全屏页必须有明确的退出口，且位置固定——这是「三层导航」得以成立的那一步。 */
+.modes-editorbar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 0 0 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border-soft);
+}
+.modes-back {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  padding: 5px 11px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel-2); color: var(--text-dim); cursor: pointer; font-size: 12.5px;
+}
+.modes-back:hover { border-color: var(--accent); color: var(--text); }
+.modes-crumbs {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  color: var(--text-faint); font-size: 12.5px;
+}
+.modes-crumbs b { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modes-crumbs .sep { opacity: .5; }
+.modes-editorbar .spacer { flex: 1; }
+/* 编辑页主体：左字段卡片栈 + 右只读侧栏（生效预览）。窄屏折成上下排布。 */
+.modes-editorbody { display: block; }
+.modes-editorcols { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
+.modes-editorfields { flex: 1 1 420px; min-width: 0; }
+.modes-editoraside { flex: 0 0 320px; min-width: 260px; }
 /* 编辑器字段卡片：把「身份 / 能力 / 指令」三类字段在视觉上分开。
    一屏到底的纵向表单里三类字段等权重，扫不出重点（本次重设计针对的第三处问题）。 */
 .modes-card {
@@ -2356,7 +2376,15 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .modes-info { color: var(--text-dim) !important; }
 .modes-info b { color: var(--text); }
-.modes-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+/* 编辑页底部动作条：主按钮（保存）在左、破坏性动作（删除）在右。
+   编辑页很长（多个字段卡片），保存入口不能要求用户滚到最底才找到 —— 因此它吸在底部。
+   仍在正常文档流内（不是 position:fixed）：父容器 `.settings-panel` 负责滚动，
+   fixed 会让它盖住内容且在窄屏上与输入区打架。 */
+.modes-actions {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 16px; padding: 12px 0 0; border-top: 1px solid var(--border-soft);
+}
+.modes-actions .spacer { flex: 1; }
 .modes-err { color: var(--danger, #ff6b6b) !important; }
 .modes-ok { color: var(--ok, #4ade80) !important; }
 .modes-warn { color: var(--warn, #fbbf24) !important; }
