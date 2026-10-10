@@ -246,7 +246,7 @@ system 段固定顺序：
 | 段 | 内容 | 来源 |
 | --- | --- | --- |
 | `## 身份与目标` | 你是谁、目标 | `system_instruction::ROLE`（**代码常量**；或被 `.coder/system.md` / `.pi/system.md` 覆盖） |
-| `## 核心指令` | 行为内核：必须做什么、禁止什么 | `system_instruction::CORE`（**内置，不可被外部文件覆盖**） |
+| `## 核心指令` | 行为内核：必须做什么、禁止什么（含「工程质量与边界」「改动范围」两节反过度设计约束） | `system_instruction::CORE`（**内置，不可被外部文件覆盖**） |
 | `## 工具指令规则` | 跨工具通用调用纪律（同轮批量 / 按序执行 / 真依赖分步） | `system_instruction::TOOL_RULES`（**内置，不可覆盖**；工具专属规则见各工具 `description`） |
 | `## 自定义指令` | 项目/全局追加指令（可选） | `.coder/system_append.md` / `.pi/system_append.md` |
 | `## 运行环境` | 工作目录 / 操作系统 | 内置（动态但每会话稳定） |
@@ -268,7 +268,8 @@ system 段的固定文案是 `crates/app/src/system_instruction.rs` 里的**四�
 
 - 四节：`ROLE`（身份与目标，可被外部文件整段替换）/ `CORE`（核心指令）/ `TOOL_RULES`（工具指令规则）/
   `FACTS`（工程事实）。三个读取器 `core_directives.rs` / `tool_instructions.rs` / `hard_facts.rs`
-  只提供 `body()` 与 `TITLE`。
+  只提供 `body()` 与 `TITLE`。`CORE` 下分六个小节（主动维护规则与记忆 / 时效性 / 交付纪律 /
+  工程质量与边界 / 改动范围 / 完成态与交付物优先），小节名由 `core_directives.rs` 的用例逐个钉住。
 - **改文案 = 改 Rust 源码**（曾经是随附 markdown + `include_str!`，已于 2026-10-08 删除，
   `crates/app/resources/` 目录一并移除）：不再有「改了 md 忘了重建」这个坑，也没有分段解析器。
 - **工具专属规则下沉到工具 `description`**：`update_plan` / `finish_task` / `spawn_subagent` / `run_command` 等
@@ -278,6 +279,8 @@ system 段的固定文案是 `crates/app/src/system_instruction.rs` 里的**四�
   工具规则不含专属小节。硬红线不满足即测试红（无需运行时解析报错）。
 - **同一句行为要求只能住在一处**（DRY，改一处不会漏另一处）：跨工具通用纪律 → `TOOL_RULES`；
   单工具专属规则 → 该工具 `description`；通用行为内核 → `CORE`；客观事实 → `FACTS`。
+  身份段与 `CORE` 的分工同此：**枚举的规则住 `CORE`（不可替换），身份段只留性格表述**
+  ——身份段可被整段替换，规则写进去会随替换永久丢失。
   跨载体重复由 `frontend/src/instructionDedup.test.mjs` 逐对拿长公共子串守着（限 16 个连续汉字）。
 - **无运行时外部覆盖**：不读取任何同名文件。身份与追加段是仅有的两个外部入口（见下）。
 

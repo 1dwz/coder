@@ -36,6 +36,8 @@
 
 - 四节均非空、标题互不重复：`system_instruction.rs::tests::四节均可取到且非空` / `节标题互不重复`。
 - 硬红线：`正文无反斜杠` / `正文无时间戳` / `身份段不含行为要求` / `工具规则不含专属小节`。
+- `CORE` 各小节另由 `core_directives.rs` 的「不得被掏空」用例逐条钉住（工程质量与边界 / 改动范围 /
+  完成态与交付物优先）。
 - `.coder/system.md`（优先）、`.pi/system.md`（pi 兼容兜底）或全局 `system.md` 仍可替换身份段。
 - `.coder/system_append.md`（优先）、`.pi/system_append.md`（pi 兼容兜底）或全局追加文件仍作为
   「## 自定义指令」段紧跟身份段注入。
