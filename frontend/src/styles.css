@@ -388,7 +388,8 @@ body {
   padding: 12px 14px; font-size: 13.5px; line-height: 1.68; color: var(--text-dim);
   /* 模型产出的 HTML 里可能出现超宽内容（长路径、宽表、不换行代码）。
      卡片本身不再 overflow:hidden，因此这里必须自己横向滚动，否则会顶破卡片边界。
-     纵向一律不裁：结论不能靠滚动才看得全（超长卡片的限高见 .conclusion-scroll）。 */
+     纵向一律不裁也不滚：结论不能靠滚动才看得全（超长卡片同样不限高，
+     纵向溢出交给卡片所在的 `.messages`）。 */
   overflow-x: auto; overflow-y: visible;
   min-width: 0;
 }
@@ -477,16 +478,15 @@ body {
 .conclusion-body .fcon-badge.fcon-warn { background: rgba(224, 179, 65, .16); color: #e0b341; }
 .conclusion-body .fcon-badge.fcon-err { background: rgba(255, 107, 107, .16); color: var(--err); }
 
-/* 超长结论卡：实测一张 4400 字符的卡高 1583px（视口 744px），会把整条会话流吃掉，
-   用户必须反复滚动才能看全——这正是「看着不完整」的主观来源之一。
-   超过视口 70% 时正文内部滚动，卡片头（含折叠按钮）固定可见。
-   用 vh 而非固定 px：不同窗口高度下都保持「最多占七成屏」。 */
-.conclusion-card .conclusion-body {
-  max-height: 70vh; overflow-y: auto;
-}
-/* 折叠态不应再撑高（display:none 已足够，这里只是把 max-height 一并归零，
-   避免某些浏览器对 display:none 元素仍保留滚动条占位）。 */
-.conclusion-card.collapsed .conclusion-body { max-height: none; }
+/* 结论卡正文（`finish_task` 的「任务结论」与 `finish_goal` 的「目标达成」两张卡共用
+   本条规则）**不限高、不做内层滚动**：卡片必须完整展开，读交付结论不该再滚一个小框。
+   旧实现（≤2026-10-10）是 `max-height:70vh; overflow-y:auto`，理由是「一张 4400 字符的卡
+   高 1583px（视口 744px）会吃掉整条会话流」。但代价是结论被人为截成七成屏的一块：
+   卡片头固定可见、尾部却要先在内层滚动条里滚到底才知道有没有，且同一份结论在宽窄两种
+   屏上被切在不同的地方。
+   关键事实：卡片就在 `.messages`（`overflow-y:auto`）之内，**它自己就是会话流的一部分**，
+   纵向溢出由这一个滚动容器承担——读长结论＝往下滚对话，不需要也没有第二个滚动区。
+   纵向不裁不滚，横向仍按 `.conclusion-body` 的规则 `overflow-x:auto`（宽表/长路径自理）。 */
 /* 横向滚动条出现时留一点底部呼吸，避免最后一行的下沿被滚动条压住 */
 .conclusion-card .conclusion-body::-webkit-scrollbar { width: 10px; height: 10px; }
 .conclusion-card .conclusion-body::-webkit-scrollbar-thumb {
@@ -496,8 +496,8 @@ body {
 
 @media (max-width: 700px) {
   .conclusion-body .fcon-grid { grid-template-columns: 1fr; }
-  /* 窄屏上 70vh 太矮（键盘弹出后更甚），放宽到 80vh */
-  .conclusion-card .conclusion-body { max-height: 80vh; }
+  /* 窄屏上 70vh 太矮（键盘弹出后更甚），放宽到 80vh。
+     结论卡正文已整条不再限高（见 `结论卡正文` 段的规则），此处只管 `.gb-report`。 */
   .gb-report { max-height: 80vh; }
 }
 

@@ -254,10 +254,12 @@
 去掉 raw-text 保护 → 2 条红；去掉「提及不拦」→ 1 条红。还原后 40/40 绿。
 
 3. **超长卡片吃掉整条会话流（主观上的「看不全」）。**
-   实测一张 6279 字符的卡渲染 3217px，视口仅 947px。现由
-   `.conclusion-card .conclusion-body { max-height: 70vh; overflow-y: auto }` 限高
-   （窄屏 @media 放宽到 80vh），卡片头固定可见、结论在卡内滚动。
-   折叠态显式 `max-height: none`。
+   实测一张 6279 字符的卡渲染 3217px，视口仅 947px。
+   **现行做法（2026-10-10 起）：结论卡正文不限高、不内滚**——卡片在 `.messages`
+   （`overflow-y:auto`）里，纵向溢出交给会话流，读长结论就是往下滚对话。
+   折叠态只需 `display:none`。旧做法 `max-height:70vh; overflow-y:auto`（窄屏 80vh）+
+   折叠态 `max-height:none` 已废弃，勿回退：详情与反向对照见
+   `.coder/memory/前端窄屏布局.md`「结论卡正文不限高」。
 
 附带修复：`.conclusion-body .fcon-grid > * { min-width: 0 }`——网格子项默认 `min-width: auto`
 会把整列撑破，两栏里放长路径是「缺一块」的高发位置。

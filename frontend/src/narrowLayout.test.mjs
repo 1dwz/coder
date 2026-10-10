@@ -261,7 +261,11 @@ t('目标报告 .gb-report 必须有界且可滚动（否则展开的报告下�
   // 实测缺陷（2026-10-09，1920×947 窗口）：展开的 `.gb-report` 高 1333px、目标条整卡 1445px，
   // 而 `.goal-bar` 位于 `.main`（`overflow:hidden`）内的输入区之上 —— 超出的 624px 被直接裁掉；
   // 且 `.gb-report` / `.goal-bar` 都没有滚动容器 → 报告下半截**滚不到**（不是不好滚，是滚不了）。
-  // 修法：与 `.conclusion-card .conclusion-body` 同口径限高 + 内部滚动。
+  // 修法：限高 + 内部滚动。
+  //
+  // ⚠ 这一条**只适用于 `.gb-report`**：它落在 `.main`（`overflow:hidden`）内、输入区之上，
+  // 是**唯一**能滚的容器，所以必须自己限高。结论卡正文与它的情况相反 —— 卡片在 `.messages`
+  // （`overflow-y:auto`）之内，会话流就是它的滚动容器，因此结论卡**不得**限高（见下一条）。
   // 反向对照：注掉主规则里 `.gb-report` 的 `max-height`/`overflow-y`，本条即红。
   //
   // ⚠ 不能用 `block('.gb-report')`：该 helper 取**第一个**匹配，而窄屏媒体查询里也有
@@ -275,13 +279,49 @@ t('目标报告 .gb-report 必须有界且可滚动（否则展开的报告下�
     '.gb-report 缺「限高 + 纵向滚动」的主规则：不限高时报告按内容撑高被 .main 的 overflow:hidden 裁掉，' +
       '而它又是唯一能滚的容器 —— 展开的报告下半截够不到。',
   )
-  // 限高口径必须与结论卡正文一致（同一类「模型 HTML 长文」容器，两处限高不同会显得行为随机）
-  const cb = block('.conclusion-card .conclusion-body')
-  const mCb = /max-height:\s*(\d+)vh/.exec(cb)
-  assert.ok(mCb, '前提变了：.conclusion-card .conclusion-body 不再限高，此守卫要重新评估')
-  assert.equal(
-    /max-height:\s*(\d+)vh/.exec(main)[1], mCb[1],
-    '.gb-report 的限高必须与结论卡正文一致（同一类长文容器）。',
+})
+
+t('结论卡正文不得限高或内层滚动（「任务结论」与「目标达成」两张卡必须完整展开）', () => {
+  // 需求（2026-10-10）：卡片要完整展开，读交付结论不该再滚一个小框。
+  // 旧实现是 `max-height:70vh; overflow-y:auto`（窄屏 80vh），把结论截成七成屏的一块；
+  // 卡片本来就在 `.messages`（`overflow-y:auto`）里，纵向溢出由会话流这一个容器承担，
+  // 再加一层内层滚动区纯属多余，且会让尾部内容藏在第二层滚动条后面。
+  //
+  // 反向对照：把 `max-height: 70vh; overflow-y: auto` 加回任一
+  // `.conclusion-card .conclusion-body` 块（含 ≤700px 媒体查询），本条即红。
+  //
+  // ⚠ 不能只看 `.conclusion-card .conclusion-body` 这一个选择器：回归可能落在**任何**
+  // 「选中卡片正文」的规则里（基类 `.conclusion-body`、媒体查询里的覆盖、或
+  // `.conclusion-card .conclusion-body`），也曾在 ≤700px 媒体查询里单独覆盖过限高。
+  // 因此扫**全量 CSS 的所有叶子规则**，凡是选择器提到 conclusion 的，一律不许限高。
+  // 这样「没有匹配块」不会让守卫退化：真正的判据是「没有任何规则给结论卡正文加限高/内滚」，
+  // 而不是「存在某条规则且它不限高」。
+  //
+  // 必须先去掉注释再扫：选择器段是「上一个 `}` 到 `{` 之间的全部文本」，注释会一并被
+  // 吃进去 —— 实测 `.gb-report` 上方那条注释里写着「结论卡正文」，会让它被误判成
+  // 「提到 conclusion 的规则」而假红。
+  const bare = css.replace(/\/\*[\s\S]*?\*\//g, '')
+  const rules = [...bare.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .map((m) => [m[1].trim(), m[2]])
+    .filter(([sel]) => sel.includes('conclusion'))
+  assert.ok(
+    rules.length > 0,
+    '前提变了：styles.css 里已找不到任何提到 conclusion 的规则，此守卫要重新评估。',
+  )
+  for (const [sel, body] of rules) {
+    assert.ok(
+      !/max-height\s*:/.test(body),
+      `结论卡相关规则不得写 max-height（卡片要完整展开，不截成七成屏）：${sel} {${body.trim()}}`,
+    )
+    assert.ok(
+      !/overflow-y\s*:\s*(auto|scroll)/.test(body),
+      `结论卡相关规则不得做纵向滚动容器（会话流已经是唯一的滚动区）：${sel} {${body.trim()}}`,
+    )
+  }
+  // 折叠态仍必须能收起（两条路径都要在：头部的开关 + `display:none`）
+  assert.ok(
+    /\.conclusion-card\.collapsed\s+\.conclusion-body\s*\{\s*display:\s*none/.test(css),
+    '结论卡折叠态丢了 `display:none`：点标题栏收起后正文仍会显示。',
   )
 })
 

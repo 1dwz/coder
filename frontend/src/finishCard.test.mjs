@@ -124,27 +124,40 @@ test('.fcon-grid 的子项必须可收缩（两栏里放长路径是「缺一块
     '网格子项必须 min-width:0（默认 auto 会撑破列宽）')
 })
 
-test('超长卡片限高，避免一张卡吃掉整条会话流', () => {
-  // 必须定位到**真正生效**的那条规则（`.conclusion-card .conclusion-body` 限高块），
-  // 不能只在整个 CSS 里搜 max-height ——那会被无关规则满足，是假绿（反向对照实测抓到）。
-  // 同时必须排除 `::-webkit-scrollbar*` 伪元素规则：它们也带这个选择器前缀。
+test('结论卡完整展开：正文不得限高/内滚，纵向溢出交给会话流', () => {
+  // 需求（2026-10-10）：结论卡（`finish_task` 的「任务结论」与 `finish_goal` 的「目标达成」
+  // 两张卡共用 `.conclusion-card .conclusion-body`）必须完整展开，读结论不该再滚一个小框。
+  //
+  // 旧实现在这里钉的是**相反**的契约（`max-height:70vh` + `overflow-y:auto` + 折叠态
+  // `max-height:none`），理由是「一张 1583px 的卡会吃掉 744px 视口的会话流」。但代价是结论
+  // 被截成七成屏的一块、尾部藏在第二层滚动条后面；而卡片本来就在 `.messages`（`overflow-y:auto`）
+  // 里，纵向溢出由会话流这一个容器承担就够了。
+  //
+  // 反向对照：把 `max-height: 70vh; overflow-y: auto` 加回任一条提到 `.conclusion-body` 的规则
+  // （基类 / `.conclusion-card` 前缀 / 媒体查询里的覆盖），本用例即红 —— 三条都已实测。
   const scroller = stripCssComments(STYLES)
-  const rules = [...scroller.matchAll(/(?:^|\n)\.conclusion-card\s+\.conclusion-body\s*\{([^}]*)\}/g)]
-    .map((m) => m[1])
-  assert.ok(rules.length > 0,
-    '必须存在 `.conclusion-card .conclusion-body { … }` 规则块（实测一张 1583px 的卡'
-    + '会把 744px 视口的会话流整条吃掉，用户必须反复滚动才看得全）')
-  // 基准限高：必须是 vh（随窗口自适应），且不得小于 50vh（太小则结论看不全）
-  const vh = rules.map((r) => /max-height\s*:\s*([\d.]+)vh/.exec(r)).filter(Boolean).map((m) => Number(m[1]))
-  assert.ok(vh.length > 0,
-    `基准规则必须给出 vh 限高。实测规则块：${rules.join(' | ')}`)
-  assert.ok(vh.some((v) => v >= 50), `限高过小会看不全结论：${vh.join(', ')}`)
-  assert.ok(rules.some((r) => /overflow-y\s*:\s*auto/.test(r)),
-    `限高必须配 overflow-y:auto，否则超出的结论被裁掉而不是可滚动。实测规则块：${rules.join(' | ')}`)
-  // 折叠态必须解除限高（display:none 之外再显式归零，避免占位）
+  const rules = [...scroller.matchAll(/(?:^|\n)([^{}\n]*conclusion[^{}\n]*)\{([^}]*)\}/g)]
+    .map(([, sel, body]) => [sel.trim(), body])
+  assert.ok(rules.length > 0, 'styles.css 里必须仍有提到 conclusion 的规则（否则此判据失去对象）')
+  for (const [sel, body] of rules) {
+    assert.ok(!/max-height\s*:/.test(body),
+      `结论卡相关规则不得限高（卡片要完整展开）：${sel} {${body.trim()}}`)
+    assert.ok(!/overflow-y\s*:\s*(auto|scroll)/.test(body),
+      `结论卡相关规则不得自建纵向滚动区（会话流已是唯一滚动容器）：${sel} {${body.trim()}}`)
+  }
+
+  // 上一条能成立的前提：卡片所在的会话流自己必须能纵向滚动。
+  // 少了这一条，「取消限高」就从「交给会话流」退化成「超出的部分谁都不管」——
+  // 而 `.main` 是 `overflow:hidden`，那会变成静默裁掉（正是本仓最忌讳的失效形态）。
+  const msgs = ruleBody(scroller, '.messages')
+  assert.ok(msgs, 'styles.css 必须定义 .messages')
+  assert.ok(/overflow-y\s*:\s*(auto|scroll)/.test(msgs),
+    `.messages 必须自己纵向滚动，结论卡才能靠它承载溢出（.main 是 overflow:hidden）。当前规则：${msgs}`)
+
+  // 折叠态仍必须能收起：`display:none`（限高归零已随限高一起去掉，不再需要）
   const collapsed = ruleBodies(scroller, '.conclusion-card.collapsed .conclusion-body')
-  assert.ok(collapsed.some((c) => /max-height\s*:\s*none/.test(c)),
-    `折叠态必须显式 max-height:none，否则折叠后仍按限高占位。实测规则：${collapsed.join(' | ')}`)
+  assert.ok(collapsed.some((c) => /display\s*:\s*none/.test(c)),
+    `折叠态必须 display:none，否则点标题栏收起后正文仍显示。实测规则：${collapsed.join(' | ')}`)
 })
 
 test('截断徽标有实际样式（否则「已截断」提示等于没说）', () => {
