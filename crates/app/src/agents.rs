@@ -513,6 +513,49 @@ pub fn find(cwd: &str, name: &str) -> Option<Agent> {
         .find(|a| a.name.eq_ignore_ascii_case(want) || a.name == want)
 }
 
+/// 精确读**某一层**的类型定义（不做层叠、不看下层），名字比对口径与 [`find`] 一致。
+///
+/// 与 [`find`] 的分工同模式侧 [`crate::modes::get_in`]：`find` 回答「此刻生效的是哪一份」，
+/// 本函数回答「那一层磁盘上有什么」。设置页编辑器按定义自己所在的层寻址，必须用它——
+/// 用 `find` 会让两层同名时点全局那份却加载到项目级的内容。
+///
+/// 子代理的内置类型**不可被文件覆盖**，因此 `Builtin` 这一层只在文件层找不到时才有意义；
+/// 但本函数不做回落（回落正是要避免的那个错），由调用方决定要不要再查一次生效层。
+pub fn find_in(cwd: &str, name: &str, origin: AgentOrigin) -> Option<Agent> {
+    let want = name.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let matches = |a: &Agent, want: &str| a.name.eq_ignore_ascii_case(want) || a.name == want;
+    match origin {
+        AgentOrigin::Builtin => builtins().into_iter().find(|a| matches(a, want)),
+        AgentOrigin::Global => read_layer(&crate::paths::agents_dir(), AgentOrigin::Global)
+            .into_iter()
+            .find(|a| matches(a, want)),
+        AgentOrigin::Project => {
+            if cwd.trim().is_empty() {
+                return None;
+            }
+            let dir = Path::new(cwd).join(AGENTS_DIR);
+            read_layer(&dir, AgentOrigin::Project)
+                .into_iter()
+                .find(|a| matches(a, want))
+        }
+    }
+}
+
+/// 只读**单个目录**这一层（不加载内置、不含另一层），供 [`find_in`] 用。
+///
+/// 复用 [`scan_dir`] 的解析口径（同名去重、`shadowed` 丢弃）——另写一遍解析必然漂移，
+/// 而漂移的症状是「编辑器读到的字段与清单里的不一样」。这一层的 `shadowed` 没有人消费
+/// （只有清单端点需要如实报告被忽略的文件），因此就地丢弃。
+fn read_layer(dir: &Path, origin: AgentOrigin) -> Vec<Agent> {
+    let mut out: Vec<Agent> = Vec::new();
+    let mut shadowed: Vec<ShadowedAgent> = Vec::new();
+    scan_dir(dir, &dir.to_string_lossy(), origin, &mut out, &mut shadowed);
+    out
+}
+
 /// 单条子代理定义正文（指令）的截断字节上限——与解析侧同一常量，供写端点预校验。
 pub const PER_AGENT_PROMPT_MAX_BYTES: usize = PER_AGENT_MAX_BYTES;
 
@@ -897,5 +940,74 @@ tools: [\"read_file\", \"run_command\", \"use_skill\"]
         let _ = crate::frontmatter::find_end("---");
         let _ = crate::frontmatter::find_end("---\n");
         let _ = crate::frontmatter::find_end("中中中");
+    }
+
+    /// `find_in` 精确读某一层：两层同名时按名读（`find`）只能拿到生效的那一份，
+    /// 于是「点全局那行的编辑」会加载到项目级的内容——用户既改不到也看不到自己要点的那条。
+    ///
+    /// 反向对照：把 `find_in` 的 `AgentOrigin::Project` 分支改成 `find(cwd, name)`（回落生效层），
+    /// 本用例在「全局层那一份」上仍会通过、但把两个断言的期望互换即红——更直接的对照是
+    /// 把 `AgentOrigin::Global` 分支改成 `find(cwd, name)`：那时读全局会拿到项目级的指令。
+    #[test]
+    fn 分层精确寻址能区分两层同名定义() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("find-in-two-layers");
+            let cwd = root.to_string_lossy().to_string();
+            // 项目级那一份
+            write_agent(
+                &root,
+                "dup.md",
+                "---\ndescription: 项目级那份\n---\n\n项目级正文",
+            );
+            // 全局那一份（数据目录被 with_empty_data_dir 指向空临时目录）
+            let global_dir = crate::paths::agents_dir();
+            std::fs::create_dir_all(&global_dir).unwrap();
+            std::fs::write(
+                global_dir.join("dup.md"),
+                "---\ndescription: 全局那份\n---\n\n全局正文",
+            )
+            .unwrap();
+
+            // 生效层（子代理是「工作区优先」，见 scan_dir 的加载序）。
+            let effective = find(&cwd, "dup").expect("按名应当取到生效的那一份");
+            assert_eq!(effective.description, "项目级那份");
+
+            // 精确层：两层各自可读，且内容不同。
+            let g = find_in(&cwd, "dup", AgentOrigin::Global).expect("全局层那一份必须可读");
+            assert_eq!(g.description, "全局那份", "读全局层不得拿到项目级的内容");
+            assert_eq!(g.origin, AgentOrigin::Global);
+            let p = find_in(&cwd, "dup", AgentOrigin::Project).expect("项目级那一份必须可读");
+            assert_eq!(p.description, "项目级那份");
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    /// 该层没有这份定义时返回 `None`，**不回落**下一层：回落正是本函数要修掉的那个错。
+    #[test]
+    fn 精确寻址不向生效层回落() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("find-in-no-fallback");
+            let cwd = root.to_string_lossy().to_string();
+            write_agent(
+                &root,
+                "onlyproject.md",
+                "---\ndescription: 只在项目级\n---\n\n正文",
+            );
+
+            assert!(find(&cwd, "onlyproject").is_some(), "生效层当然取得到");
+            assert!(
+                find_in(&cwd, "onlyproject", AgentOrigin::Global).is_none(),
+                "全局层没有这份定义时必须返回 None，不得回落到项目级那份"
+            );
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    /// `cwd` 为空时项目级那一层不存在（返回 `None`）：没有工作区就没有那一层。
+    #[test]
+    fn 无工作区时项目级层不存在() {
+        assert!(find_in("", "whatever", AgentOrigin::Project).is_none());
     }
 }

@@ -451,33 +451,87 @@ fn cwd_of(state: &crate::state::SharedState, q: &AgentQuery) -> Result<String, B
 ///
 /// 含正文的理由：编辑器的核心内容就是那段指令，让界面再发一次详情请求只是多一次往返；
 /// 而子代理类型数量有 [`crate::agents::MAX_AGENT_COUNT`] = 60 的上限，体积可控。
+///
+/// **cwd 与 session_id 都可省略**（与 `/api/modes` 对齐）：两个都给不出时按「无工作区」
+/// 处理，返回内置 + 全局两层。此前这里直接 400，于是设置页在没打开任务时整页不可用——
+/// 而用户此刻最想做的（改一份全局类型）本就不需要工作区。项目级那一层没有工作区时
+/// 自然为空，不需要额外判据。
 pub(super) async fn list_agents(
     axum::extract::State(state): axum::extract::State<crate::state::SharedState>,
     AxumQuery(q): AxumQuery<RulesQuery>,
 ) -> Response {
-    let cwd = match super::respond::resolve_query_cwd(&state, &q) {
+    // `session_id` 给了但会话不存在仍是 404（那是真错误）；两者都空则按空 cwd 继续。
+    let cwd = match super::respond::resolve_query_cwd_opt(&state, &q) {
         Ok(cwd) => cwd,
         Err(resp) => return *resp,
     };
     Json(agents_payload(&cwd, true)).into_response()
 }
 
-/// `GET /api/agents/:name?cwd=` —— 单个类型完整定义。未知 → 404。
+/// `GET /api/agents/:name?cwd=&scope=` —— 单个类型完整定义。未知 → 404。
+///
+/// **`scope` 可选，但给了就精确寻址**：两层同名时（全局一份 + 项目级一份），不带 `scope`
+/// 只能返回此刻生效的那一份，于是「点全局那行的编辑」会加载到项目级的内容。设置页编辑器
+/// 按定义自己所在的层寻址，因此必须能指定层。缺省（不传）保持原行为。
 pub(super) async fn get_agent(
     axum::extract::State(state): axum::extract::State<crate::state::SharedState>,
     AxumPath(name): AxumPath<String>,
     AxumQuery(q): AxumQuery<AgentQuery>,
 ) -> Response {
-    let cwd = match cwd_of(&state, &q) {
-        Ok(cwd) => cwd,
-        Err(resp) => return *resp,
+    // 带 scope 时 cwd 可空（`scope=global` 不依赖工作区）；不带时用**可选**双源解析
+    // （两个都给不出时按「无工作区」处理，只读内置与全局——与清单端点同口径：
+    // 详情在没打开任务时也要能看，否则设置页点内置条目永远停在「正在读取」）。
+    let cwd = match q.scope.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => q.cwd.trim().to_string(),
+        _ => super::respond::resolve_query_cwd_opt(
+            &state,
+            &RulesQuery {
+                cwd: q.cwd.clone(),
+                session_id: q.session_id.clone(),
+            },
+        )
+        .unwrap_or_default(),
     };
+    let scoped = q
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if let Err(msg) = check_name(&name) {
         return bad_request(msg);
     }
-    match crate::agents::collect(&cwd).iter().find(|a| a.name == name) {
-        Some(a) => Json(agent_json(&cwd, a, true)).into_response(),
+    // scope 给定即精确查该层：不回落生效层——回落正是本参数要修掉的那个错。
+    let hit = match scoped.as_deref() {
+        None => crate::agents::find(&cwd, &name),
+        Some(raw) => match resolve_read_target(raw, &cwd) {
+            Ok(origin) => crate::agents::find_in(&cwd, &name, origin),
+            Err(msg) => return bad_request(msg),
+        },
+    };
+    match hit {
+        Some(a) => Json(agent_json(&cwd, &a, true)).into_response(),
         None => error_response(StatusCode::NOT_FOUND, format!("未知子代理类型: {name}")),
+    }
+}
+
+/// 读取语义的作用域解析：`project` 只要求 cwd 非空（**不要求目录存在**，与写侧
+/// [`resolve_target`] 有意不同——读一个刚被删掉的工作区应当得到空/404 而不是 400）。
+fn resolve_read_target(raw: &str, cwd: &str) -> Result<AgentOrigin, String> {
+    match raw {
+        "project" => {
+            if cwd.trim().is_empty() {
+                return Err(
+                    "scope=project 需要 cwd：项目级类型必须指明哪个工作区（想读全局请传 scope=global）"
+                        .to_string(),
+                );
+            }
+            Ok(AgentOrigin::Project)
+        }
+        "global" => Ok(AgentOrigin::Global),
+        other => Err(format!(
+            "未知 scope {other:?}：只允许 \"project\"（当前工作区）或 \"global\"（所有工作区共用）"
+        )),
     }
 }
 

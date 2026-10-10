@@ -53,6 +53,31 @@ pub(super) fn resolve_query_cwd(
     Err(Box::new(bad_request("需要 cwd 或 session_id 参数")))
 }
 
+/// 同 [`resolve_query_cwd`]，但**两个来源都空不算错误**——返回空串表示「没有工作区」。
+///
+/// 用途：那些「没有工作区也有意义」的清单端点。`/api/modes` 一直如此（`cwd` 为空时
+/// 只加载内置 + 全局），而 `/api/agents` 原先硬要求 cwd，于是设置页在没打开任务时
+/// 整页不可用——用户此刻最想做的（改一份全局定义）本就不需要工作区。
+///
+/// **`session_id` 非空但会话不存在仍是 404**：那是真错误（客户端拿着一个失效 id），
+/// 与「没给来源」是两回事，不能一起放过。
+pub(super) fn resolve_query_cwd_opt(
+    state: &SharedState,
+    q: &RulesQuery,
+) -> Result<String, Box<Response>> {
+    if !q.cwd.trim().is_empty() {
+        return Ok(q.cwd.trim().to_string());
+    }
+    if !q.session_id.trim().is_empty() {
+        return match state.db.get_session(q.session_id.trim()) {
+            Ok(Some(s)) => Ok(s.cwd),
+            Ok(None) => Err(Box::new(session_not_found())),
+            Err(e) => Err(Box::new(server_err(e))),
+        };
+    }
+    Ok(String::new())
+}
+
 /// 内部错误的统一出口：**详情只进日志，不回客户端**。
 ///
 /// 原始 `e.to_string()` 可能带 DB 路径、锁状态（"数据库连接锁已中毒"）、SQL 片段等

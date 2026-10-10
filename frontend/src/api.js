@@ -153,12 +153,15 @@ export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd ||
 // `file` 是该层定义文件绝对路径（内置无文件 = null）；PUT/DELETE 的成功回执带最新清单。
 export const getAgents = (cwdOrSessionId) =>
   api(`/api/agents?session_id=${encodeURIComponent(cwdOrSessionId || '')}`)
-/** 按工作目录读子代理清单（设置页「子代理」分区用；与按会话读等价，只是寻址方式不同）。 */
+/** 按工作目录读子代理清单（设置页「子代理」分区用；与按会话读等价，只是寻址方式不同）。
+ *  `cwd` 可空：空 = 没有工作区，返回内置 + 全局两层（与 `/api/modes` 同口径）。 */
 export const getAgentsByCwd = (cwd) =>
-  api(`/api/agents?cwd=${encodeURIComponent(cwd || '')}`)
-/** 读单个类型的完整定义（含 instructions 正文）。 */
-export const getAgent = (cwd, name) =>
-  api(`/api/agents/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}`)
+  api(`/api/agents${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
+/** 读单个类型的完整定义（含 instructions 正文）。
+ *  `scope` 给定即**精确读该层**（`project` / `global`）：两层同名时按名读只能拿到
+ *  生效的那一份，点全局那行的编辑会加载到项目级的内容——编辑器必须按定义自己所在的层寻址。 */
+export const getAgent = (cwd, name, scope) =>
+  api(`/api/agents/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`)
 
 /**
  * 子代理类型的**生效工具预览**（只读）：派给它一个任务时它实际能调用哪些工具。
@@ -269,9 +272,11 @@ export const startChat = (sessionId, content, images, mode) =>
  *  响应另带 `dir`（项目级相对目录）与 `global_dir`（全局层绝对目录）。 */
 export const getModes = (cwd) =>
   api(`/api/modes${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
-/** 读取单个模式详情：返回完整字段 + internal + prompt 正文 + dir + global_dir + origin。 */
-export const getMode = (cwd, name) =>
-  api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}`)
+/** 读取单个模式详情：返回完整字段 + internal + prompt 正文 + dir + global_dir + origin。
+ *  `scope` 给定即**精确读该层**（`project` / `global`）：两层同名时按名读只能拿到生效的
+ *  那一份，点全局那行的编辑会加载到项目级的内容——编辑器必须按定义自己所在的层寻址。 */
+export const getMode = (cwd, name, scope) =>
+  api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`)
 /** 新建/编辑模式：写 `<scope>/<name>.md`（`scope` 缺省 `project`）。
  *  成功返回 { ok:true, name, file, source, modes:[...] }，
  *  modes 是更新后的完整对外清单，与 GET /api/modes 的 modes 数组同形。

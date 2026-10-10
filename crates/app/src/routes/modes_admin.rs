@@ -109,6 +109,38 @@ impl Target {
             Target::Global => String::new(),
         }
     }
+
+    /// 本层对应的 [`ModeOrigin`]（读侧精确寻址用，见 `crate::modes::get_in`）。
+    fn origin(&self) -> ModeOrigin {
+        match self {
+            Target::Project(_) => ModeOrigin::Project,
+            Target::Global => ModeOrigin::Global,
+        }
+    }
+
+    /// 按 `scope` 字面值解析层级，**读取语义**：`project` 只要求 cwd 非空，**不要求目录存在**。
+    ///
+    /// 为什么与写侧的 [`resolve_target`] 不同、而不能直接复用它：写侧必须拒绝不存在的目录
+    /// （否则会在磁盘上凭空造出 `.coder/modes/` 骨架），而读侧面对一个刚被删掉的工作区
+    /// 应当返回空清单/404，而不是 400。两处判据不同是**有意**的，因此各自一个函数。
+    fn from_scope(raw: &str, raw_cwd: Option<&str>) -> Result<Target, String> {
+        match raw {
+            "project" => {
+                let cwd = raw_cwd.unwrap_or_default().trim().to_string();
+                if cwd.is_empty() {
+                    return Err(
+                        "scope=project 需要 cwd：项目级定义必须指明哪个工作区（想读全局请传 scope=global）"
+                            .to_string(),
+                    );
+                }
+                Ok(Target::Project(cwd))
+            }
+            "global" => Ok(Target::Global),
+            other => Err(format!(
+                "未知 scope {other:?}：只允许 \"project\"（当前工作区）或 \"global\"（所有工作区共用）"
+            )),
+        }
+    }
 }
 
 /// 解析并校验作用域。缺省 = 项目级（见模块文档）。未知值报错，不静默降级。
@@ -226,8 +258,16 @@ fn source_and_file(cwd: &str, m: &crate::modes::Mode) -> (&'static str, Option<P
 ///
 /// `include_prompt` 为真时额外带 `prompt` 正文与 `internal`：清单不返回正文（界面只要知道
 /// 「有没有」），详情才返回（编辑器要真的编辑它）。
+///
+/// `covered`：这一条是不是**被更高优先层压住**的那份（见 `modes_payload`）。
+/// 清单里两种条目共用这一个形状，靠本字段区分——界面据此给行加「已覆盖」徽标。
 fn mode_json(cwd: &str, m: &crate::modes::Mode, include_prompt: bool) -> serde_json::Value {
     let (source, file) = source_and_file(cwd, m);
+    // 由 `origin` 与「此刻生效的那一份是谁」比对得出，不依赖调用方传参
+    // ——两处各判一次会出现「行上没标被覆盖、而它确实被覆盖」这种自相矛盾。
+    let covered = crate::modes::get(cwd, &m.name)
+        .map(|live| live.origin != m.origin)
+        .unwrap_or(false);
     let mut v = serde_json::json!({
         "name": m.name,
         "description": m.description,
@@ -244,6 +284,9 @@ fn mode_json(cwd: &str, m: &crate::modes::Mode, include_prompt: bool) -> serde_j
         "has_prompt": !m.prompt.trim().is_empty(),
         // 定义来源：builtin = 仅内置表；global = 全局文件；workspace = 项目级文件。
         "source": source,
+        // true = 这一条**没有生效**（同名定义在更高优先层也存在，见 `modes_payload`）。
+        // 界面据此加「已覆盖」徽标：不说清的话用户会以为「这份定义没起作用」是坏了。
+        "covered": covered,
         "file": file.as_ref().map(|p| p.to_string_lossy().to_string()),
         // 工具呈现方式（ToolPresentationMode）：已合法取值只有 native；ptc 已声明未实现，
         // 提交 ptc 会被 400 拒绝而非静默降级（见 `run_mode::parse_requested`）。
@@ -276,21 +319,38 @@ pub(crate) fn mode_json_for_test(cwd: &str, m: &crate::modes::Mode) -> serde_jso
     mode_json(cwd, m, false)
 }
 
-/// `GET /api/modes?cwd=` 的响应体（`{default, dir, global_dir, modes}`）。
+/// `GET /api/modes?cwd=` 的响应体（`{default, dir, global_dir, modes, covered}`）。
 ///
 /// **唯一构造点**：路由的 `list_modes` 与 PUT/DELETE 的成功回执都用它——两处各拼一遍
 /// 必然漂移（回执里的清单少了字段，前端保存后回填就会丢信息）。
+///
+/// `covered`：**被更高优先层覆盖掉**的同名定义（见 [`crate::modes::shadowed_in`]）。
+/// `modes` 是层叠去重的结果（一个名字只出现一条，生效的那条），因此两层同名时
+/// 另一层那份在界面上**整条不可见**——它仍在磁盘上、仍能被 `scope` 精准寻址，
+/// 用户却不知道它存在（也就不会去删它），而它会在别的 cwd 里突然又生效。
+/// 这是典型的静默缺陷，因此清单把它如实带出来，由设置页按层分组一并列出。
+///
+/// **不含 `prompt` 正文**（同 `modes`）：清单不返回正文，编辑器要正文时按 `scope` 取详情。
 pub(super) fn modes_payload(cwd: &str) -> serde_json::Value {
-    let items: Vec<serde_json::Value> = crate::modes::selectable(cwd)
-        .iter()
-        .map(|m| mode_json(cwd, m, false))
-        .collect();
+    let live = crate::modes::selectable(cwd);
+    let items: Vec<serde_json::Value> = live.iter().map(|m| mode_json(cwd, m, false)).collect();
+    // `shadowed_in` 自己会说「这一层有没有、以及是不是真的被压住了」，
+    // 因此这里只需把两个候选层各问一次，不必在调用点重写一遍层级判据。
+    let mut covered: Vec<serde_json::Value> = Vec::new();
+    for m in &live {
+        for lower in [ModeOrigin::Global, ModeOrigin::Builtin] {
+            if let Some(hidden) = crate::modes::shadowed_in(cwd, &m.name, lower) {
+                covered.push(mode_json(cwd, &hidden, false));
+            }
+        }
+    }
     serde_json::json!({
         "default": crate::preset::DEFAULT,
         "dir": crate::modes::MODES_DIR,
         // 全局层落点（界面「作用域」切换要以它为准，不硬编码数据目录）。
         "global_dir": crate::paths::modes_dir().to_string_lossy(),
         "modes": items,
+        "covered": covered,
     })
 }
 
@@ -310,12 +370,15 @@ fn check_name(name: &str) -> Result<(), String> {
     ))
 }
 
-/// `GET /api/modes/:name?cwd=` —— 单个模式的完整定义（含 `prompt` 正文与 `internal`）。
+/// `GET /api/modes/:name?cwd=&scope=` —— 单个模式的完整定义（含 `prompt` 正文与 `internal`）。
 ///
 /// 未知名字 404：客户端拼错名字时若回落到内置默认，编辑器会显示成另一个模式的定义，
 /// 而用户以为自己在编辑自己那个。
 ///
-/// 不需要 `scope`：这是**读取**，返回的就是此刻生效的那一份（`origin` 字段说明它来自哪层）。
+/// **`scope` 可选，但给了就精确寻址**：两层同名时（全局一份 + 项目级一份），不带 `scope`
+/// 只能返回此刻生效的那一份（项目级优先），于是「点全局那行的编辑」会加载到项目级的内容
+/// ——用户既改不到、也看不到自己要点的那条。设置页的编辑器按定义自己所在的层寻址，
+/// 因此必须能指定层。缺省（不传）保持原行为：返回生效的那一份。
 pub(super) async fn get_mode(
     AxumPath(name): AxumPath<String>,
     AxumQuery(q): AxumQuery<ModeQuery>,
@@ -326,7 +389,17 @@ pub(super) async fn get_mode(
     if let Err(msg) = check_name(&name) {
         return bad_request(msg);
     }
-    match crate::modes::get(&cwd, &name) {
+    let hit = match q.scope.as_deref().map(str::trim) {
+        // 未传 scope：保持原行为（返回此刻生效的那一份）。
+        None | Some("") => crate::modes::get(&cwd, &name),
+        // 给了 scope：精确读该层。文件不存在即 None → 404（不回落下一层——
+        // 「我要读全局那份」回落成项目级那份正是本参数要修掉的那个错）。
+        Some(raw) => match Target::from_scope(raw, Some(&cwd)) {
+            Ok(t) => crate::modes::get_in(&cwd, &name, t.origin()),
+            Err(msg) => return bad_request(msg),
+        },
+    };
+    match hit {
         Some(m) => Json(mode_json(&cwd, &m, true)).into_response(),
         None => error_response(StatusCode::NOT_FOUND, format!("未知模式: {name}")),
     }
@@ -756,12 +829,16 @@ pub(super) async fn put_mode(
         "模式定义已保存（下一轮任务解析时生效，无需重启）"
     );
     let cwd = target.cwd_for_payload();
+    let payload = modes_payload(&cwd);
     Json(serde_json::json!({
         "ok": true,
         "name": name,
         "file": target_file.to_string_lossy(),
         "source": target.source_label(),
-        "modes": modes_payload(&cwd)["modes"],
+        // 回填用**整份**清单（含 `covered`）：只取 `modes` 会让回填后的列表丢掉
+        // 「被覆盖的那一层」，症状是保存一次之后那些行从界面上消失（而它们在磁盘上还在）。
+        "modes": payload["modes"],
+        "covered": payload["covered"],
     }))
     .into_response()
 }
@@ -824,11 +901,13 @@ pub(super) async fn delete_mode(
         "模式定义文件已删除（回落到下一层定义）"
     );
     let cwd = target.cwd_for_payload();
+    let payload = modes_payload(&cwd);
     Json(serde_json::json!({
         "ok": true,
         "name": name,
         "file": target_file.to_string_lossy(),
-        "modes": modes_payload(&cwd)["modes"],
+        "modes": payload["modes"],
+        "covered": payload["covered"],
     }))
     .into_response()
 }
@@ -1808,5 +1887,137 @@ mod tests {
         format!("/api/modes/default/effective?cwd={cwd}")
             .replace('\\', "%5C")
             .replace(':', "%3A")
+    }
+
+    /// `GET /api/modes/:name?scope=` —— 两层同名时按 `scope` 精确读该层。
+    ///
+    /// 这是本次重做的**前提**：设置页编辑器按「这条定义自己所在的层」寻址。
+    /// 不带 `scope` 只能返回此刻生效的那一份（项目级优先），于是「点全局那行的编辑」会加载到
+    /// 项目级的内容——用户既改不到、也看不到自己要点的那条。
+    ///
+    /// 反向对照：把 `get_mode` 里 `Some(raw)` 那一支改回 `crate::modes::get(&cwd, &name)`
+    /// （即忽略 scope），本用例即红（读全局层拿到项目级的描述）。
+    #[tokio::test]
+    async fn 详情端点按scope精确读该层() {
+        let (_data, gdir, _guard) = with_global_dir("get-mode-scope");
+        let ws = tmp_ws("get-mode-scope-ws");
+        let cwd = ws.to_str().unwrap().to_string();
+        std::fs::create_dir_all(Path::new(&cwd).join(crate::modes::MODES_DIR)).unwrap();
+
+        // 全局层与项目级各写一份同名定义，描述不同。
+        let gcontainer = Path::new(&gdir).join("dup");
+        std::fs::create_dir_all(&gcontainer).unwrap();
+        std::fs::write(
+            gcontainer.join(crate::modes::MODE_FILE),
+            "---\ndescription: 全局那份\n---\n\nglobal",
+        )
+        .unwrap();
+        write_rendered(&cwd, "dup", "---\ndescription: 项目级那份\n---\n\nproject");
+
+        let read_desc = |res: Response| async move {
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            v["description"].as_str().unwrap().to_string()
+        };
+
+        // 不带 scope：返回此刻生效的那一份（项目级优先）——保持升级前的行为。
+        let res = get_mode(AxumPath("dup".into()), AxumQuery(proj_query(&cwd))).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            read_desc(res).await,
+            "项目级那份",
+            "不带 scope 时返回生效层"
+        );
+
+        // scope=global：精确读全局那一层。
+        let res = get_mode(
+            AxumPath("dup".into()),
+            AxumQuery(ModeQuery {
+                cwd: Some(cwd.clone()),
+                scope: Some("global".into()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            read_desc(res).await,
+            "全局那份",
+            "scope=global 必须读到全局那一份，不得回落到生效层"
+        );
+
+        // scope=project：精确读项目级那一层。
+        let res = get_mode(
+            AxumPath("dup".into()),
+            AxumQuery(ModeQuery {
+                cwd: Some(cwd.clone()),
+                scope: Some("project".into()),
+            }),
+        )
+        .await;
+        assert_eq!(read_desc(res).await, "项目级那份");
+
+        // 未知 scope → 400（不静默降级成缺省语义：那正是「以为读了全局、实际读了项目级」）。
+        let res = get_mode(
+            AxumPath("dup".into()),
+            AxumQuery(ModeQuery {
+                cwd: Some(cwd.clone()),
+                scope: Some("bogus".into()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // 该层没有这份定义 → 404（不回落：回落会让「全局层没有」被静默答成项目级那份）。
+        let res = get_mode(
+            AxumPath("只有项目级".replace("只有项目级", "onlyproj")),
+            AxumQuery(ModeQuery {
+                cwd: Some(cwd.clone()),
+                scope: Some("global".into()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // scope=project 但不给 cwd → 400（项目级必须指明工作区）。
+        let res = get_mode(
+            AxumPath("dup".into()),
+            AxumQuery(ModeQuery {
+                cwd: None,
+                scope: Some("project".into()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// `scope=global` 读全局定义**不需要 cwd**：全局层不依赖工作区。
+    /// 没有它，没打开任务时的设置页仍然没法编辑全局定义（那正是用户抱怨的场景）。
+    #[tokio::test]
+    async fn 读全局层不需要cwd() {
+        let (_data, gdir, _guard) = with_global_dir("get-mode-scope-nocwd");
+        let gcontainer = Path::new(&gdir).join("globalonly");
+        std::fs::create_dir_all(&gcontainer).unwrap();
+        std::fs::write(
+            gcontainer.join(crate::modes::MODE_FILE),
+            "---\ndescription: 只在全局\n---\n\nbody",
+        )
+        .unwrap();
+
+        let res = get_mode(
+            AxumPath("globalonly".into()),
+            AxumQuery(ModeQuery {
+                cwd: None,
+                scope: Some("global".into()),
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK, "读全局不得要求 cwd");
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["description"].as_str().unwrap(), "只在全局");
     }
 }

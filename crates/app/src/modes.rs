@@ -434,8 +434,55 @@ pub fn collect(cwd: &str) -> Vec<Mode> {
 }
 
 /// 按名查模式（内置 + 工作区）。`cwd` 为空或目录不存在时退化为只看内置。
+///
+/// **层叠语义**：同名多层时只返回此刻生效的那一份（项目级 > 全局 > 内置）。
+/// 界面要「读某一层在磁盘上的那一份」时必须用 [`get_in`]——否则两层同名时
+/// 点全局那份的编辑会加载到项目级的内容（同名时全局那份在 `collect` 里已被覆盖掉）。
 pub fn get(cwd: &str, name: &str) -> Option<Mode> {
     collect(cwd).into_iter().find(|m| m.name == name)
+}
+
+/// 某一层里**被更高优先层覆盖掉**的那份定义（同名，但不在生效清单里）。
+///
+/// 为什么需要它：`collect` 是层叠去重的，两层同名时只有生效的那一份进清单
+/// （项目级覆盖全局、两者都覆盖内置）。被覆盖的那份**仍在磁盘上**，用户却完全看不到它
+/// ——不知道它存在、也就不会去删它，而它会在别的会话（别的 cwd）里突然又生效。
+/// 这是本仓反复出现的「静默」类缺陷，因此清单必须能把它如实带出来。
+///
+/// 只返回**当前层**那一份：往下的层由调用方各查一次（项目级查全局、全局查内置），
+/// 这样每个调用点的语义都显式，不必在一个函数里叠三层判据。
+pub fn shadowed_in(cwd: &str, name: &str, origin: ModeOrigin) -> Option<Mode> {
+    // 只有「生效层比它更高」时它才是被覆盖的：同名的那份必须真的存在于更高层。
+    let effective = collect(cwd).into_iter().find(|m| m.name == name)?;
+    if effective.origin == origin {
+        return None; // 它自己就是生效的那份，没有被覆盖
+    }
+    get_in(cwd, name, origin)
+}
+
+/// 精确读**某一层**的模式定义（不做层叠、不看下层）。
+///
+/// 与 [`get`] 的分工：`get` 回答「此刻生效的是哪一份」，本函数回答「那一层磁盘上有什么」。
+/// 设置页的编辑器按**定义自己所在的层**寻址，必须用本函数——用 `get` 会让两层同名时
+/// 点全局那份却加载到项目级的内容，用户既看不到也改不到自己要点的那份。
+///
+/// `cwd` 为空时项目级那一层不存在（返回 `None`），与 [`collect`] 同判据。
+pub fn get_in(cwd: &str, name: &str, origin: ModeOrigin) -> Option<Mode> {
+    match origin {
+        // 内置表没有文件载体：它「所在的那一层」就是内置表本身，按名在表里找。
+        ModeOrigin::Builtin => builtin().into_iter().find(|m| m.name == name),
+        ModeOrigin::Global => {
+            let dir = crate::paths::modes_dir();
+            parse_container(&dir.join(name), ModeOrigin::Global).ok()
+        }
+        ModeOrigin::Project => {
+            if cwd.trim().is_empty() {
+                return None;
+            }
+            let dir = Path::new(cwd).join(MODES_DIR);
+            parse_container(&dir.join(name), ModeOrigin::Project).ok()
+        }
+    }
 }
 
 /// 全部模式名（按 [`collect`] 顺序，**含内部模式**）。

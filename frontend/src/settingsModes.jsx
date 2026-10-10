@@ -3,27 +3,29 @@
 // 契约与 settingsCatalog.jsx / settingsCards.jsx 完全一致：数据与回调全由 App 注入，
 // 本模块只持有「哪一项选中」「新建表单是否展开」这类局部 UI 状态。
 // 不持有全局状态，不直接调用 API。
+//
+// 2026-10-11 第四次重写（用户拍板：扁平列表 + 单栏紧凑编辑页）：
+//   列表 = 「自定义 / 内置 · 只读」两节，层降级为行内小徽标；
+//   编辑页 = 单栏，技能策略变下拉、工具白名单默认收成摘要条、生效预览折叠到页底。
 import React, { useState, useMemo, useEffect } from 'react'
 import {
   validateModeName, modeDraft, modeDraftFrom, modePayload, modeDirty,
-  modePanelState, canDelete, canEdit, scopeOfSource, skillsDraft,
-  PROMPT_MAX_BYTES, promptBytes, promptTooLong,
+  canDelete, canEdit, scopeOfSource, skillsDraft, PROMPT_MAX_BYTES, promptBytes, promptTooLong,
   wildcardEntries,
   toolsSummary,
 } from './modeEditor.js'
-import { groupCatalog, errorMessage, groupExternalTools } from './toolsCatalog.js'
+import { errorMessage, groupCatalog, groupExternalTools } from './toolsCatalog.js'
 // 工具白名单选择器是**共享组件**（「子代理」分区用的是同一份）：两处各写一份已实测漂移，
 // 成因与不可再分开的理由见 settingsToolPicker.jsx 头部。
 import { ToolPickerBody } from './settingsToolPicker.jsx'
-// 作用域切换是**共享组件**（「子代理」分区用的是同一个）：两处各写一份已实测漂移
-// （按钮文案与提示行不一致），而漂移的症状是「同一件事在两个分区长得不一样」。
-import { ScopeSwitch, ScopeMismatchNotice } from './settingsScope.jsx'
-// 清单按「定义所在层」分组的判据也与「子代理」分区共用（`scopeGroups.js`）。
-import { groupItemsByScope, SCOPE_GROUP_LABEL, scopeNameOfItem, scopeViewState } from './scopeGroups.js'
+// 作用域的**两种**呈现（「子代理」分区共用同一份）：只在新建时可选，已有定义只显示它属于哪层。
+import { LayerTag, ScopePicker, TemplatePicker } from './settingsScope.jsx'
+// 清单按「自定义 / 内置」两节分组的判据与「子代理」分区共用（`scopeGroups.js`）。
+import { groupItemsBySection, SECTION_LABEL, scopeNameOfItem, itemKeyOf, scopeKeyOfItem } from './scopeGroups.js'
 // 生效预览面板是**共享组件**（「子代理」分区用的是同一个）：两处回答的是同一个问题，
 // 各写一份必然漂移，而漂移的症状是「同一件事在两页给出不同答案」。
 import { EffectivePanel } from './settingsEffective.jsx'
-// 两栏骨架 / 列表行 / 编辑页：与「子代理」分区**共用同一套**（本次重设计抽出的骨架）。
+// 列表行 / 编辑页骨架：与「子代理」分区**共用同一套**。
 import {
   SectionShell, ListToolbar, ListRow, ListGroup,
   EditorTopBar, EditorBlock, EditorActions,
@@ -31,14 +33,13 @@ import {
 // 「新建」时的名字判据与「子代理」分区共用同一份实现。
 import { definitionNameConflict } from './definitionNames.js'
 
-
 /// 新建模式表单：**可从零开始，也可以以现有模式为模板**（含内置模式——它们只读但可复制，
 /// 而「照极简改一个」正是最常见的变体需求）。用内联展开块而不是弹窗。
 ///
 /// 与「子代理」分区共用同一份名字判据（`definitionNames.js`）。后端的写侧事实：落点是
 /// **目标作用域**那一层，因此「另一层已有同名」是合法的本层新建（项目级覆盖全局），
 /// 只有**同层同名**才是覆盖、只有**内置名**才是硬拒（`PUT /api/modes/<内置名>` → 400）。
-function NewModeForm({ modes, scope, globalDir, onSubmit, onCancel, busy }) {
+function NewModeForm({ modes, scope, canWriteProject, globalDir, onScopeChange, onSubmit, onCancel, busy }) {
   const [name, setName] = useState('')
   const [template, setTemplate] = useState('')
   const trimmed = String(name || '').trim()
@@ -57,12 +58,13 @@ function NewModeForm({ modes, scope, globalDir, onSubmit, onCancel, busy }) {
   const err = trimmed ? (validateErr || (conflict?.blocking ? conflict.message : '')) : ''
   const canSubmit = !!trimmed && !validateErr && !conflict?.blocking && !busy
   const target = scope === 'global'
-    ? (globalDir ? `${globalDir}/<模式名>.md` : '<数据目录>/modes/<模式名>.md')
-    : '.coder/modes/<模式名>.md'
-  const picked = templateOptions.find((m) => m.name === template) || null
+    ? (globalDir ? `${globalDir}/<模式名>/mode.md` : '<数据目录>/modes/<模式名>/mode.md')
+    : '.coder/modes/<模式名>/mode.md'
+  const picked = templateOptions.find((m) => itemKeyOf(m) === template) || null
 
   return (
     <div className="modes-new-form">
+      <ScopePicker scope={scope} onChange={onScopeChange} canWriteProject={canWriteProject} />
       <label>
         <span>模式名 <b>*</b></span>
         <input
@@ -72,26 +74,26 @@ function NewModeForm({ modes, scope, globalDir, onSubmit, onCancel, busy }) {
           autoFocus
           onChange={(e) => setName(e.target.value)}
         />
-        <small>写入 <code>{target}</code>（{scope === 'global' ? '全局层，所有工作区共用' : '项目级，只属于本工作区'}）；不得含路径分隔符或特殊字符。</small>
+        <small>写入 <code>{target}</code>；不得含路径分隔符或特殊字符。</small>
       </label>
-      <label>
+      <div className="modes-new-field">
         <span>复制自</span>
-        <select value={template} onChange={(e) => setTemplate(e.target.value)}>
-          <option value="">（从零开始：不限制工具 + 空指令）</option>
-          {templateOptions.map((m) => (
-            <option key={m.name} value={m.name}>
-              {m.name}{m.read_only ? '（只读）' : ''}{m.external === false ? '（不加载外部）' : ''}
-            </option>
-          ))}
-        </select>
-        <small>
-          {picked
-            ? '会照抄它的工具权限（含通配项）、技能加载策略、只读 / 外部资源 / 会话锁定开关与专属指令正文；' +
-              '「描述」**不复制**——它显示在模式清单里，照抄会让两个模式难以区分。' +
-              '专属技能的**文件**不在定义里，因此不会跟着复制，需要自己在新模式的容器里建 skills/。'
-            : '模板只影响复制过去的字段：工具权限 + 技能策略 + 三个开关 + 专属指令正文。'}
-        </small>
-      </label>
+        <TemplatePicker
+          value={template}
+          onChange={setTemplate}
+          items={templateOptions}
+          itemKey={itemKeyOf}
+          itemName={(m) => m.name}
+          itemMeta={(m) => [scopeNameOfItem(m), m.read_only ? '只读' : '', m.external === false ? '不加载外部' : ''].filter(Boolean).join(' · ')}
+          emptyLabel="不限制工具 + 空指令"
+        />
+        {picked && (
+          <small>
+            复制它的工具权限（含通配项）、技能策略、三个开关与指令正文；
+            「描述」与专属技能目录（<code>skills/</code>）不复制。
+          </small>
+        )}
+      </div>
       {err && <p className="hint modes-err">{err}</p>}
       {conflict && !conflict.blocking && (
         <p className="hint modes-warn">{conflict.message}</p>
@@ -99,7 +101,7 @@ function NewModeForm({ modes, scope, globalDir, onSubmit, onCancel, busy }) {
       <div className="modes-new-actions">
         <button type="button" className="btn small" onClick={onCancel}>取消</button>
         <button type="button" className="btn small primary" disabled={!canSubmit}
-          onClick={() => { if (canSubmit) onSubmit(trimmed, template || '') }}>
+          onClick={() => { if (canSubmit) onSubmit(trimmed, picked ? picked.name : '', picked ? scopeOfSource(picked.source) : '') }}>
           {busy ? '读取模板…' : '新建'}
         </button>
       </div>
@@ -107,27 +109,21 @@ function NewModeForm({ modes, scope, globalDir, onSubmit, onCancel, busy }) {
   )
 }
 
-/// 模式列表**行**：名字 + 徽标 + 描述，右侧「编辑 / 删除」两个按钮（与「模型」分区同形）。
-/// **来源徽标分三种颜色**：内置（中性灰）、项目级（`.coder/modes/`，蓝）、全局
-/// （`<数据目录>/modes/`，紫）——三者此前都写成 `.badge ok`，而 `.badge.ok` 在样式表里
-/// 没有规则，项目级与全局因此完全同色：用户看不出这条属于哪一层（也就不知道删的/改的是哪层）。
-/// 颜色与作用域切换里的两个选项一一对应。
-///
+/// 模式列表**行**：名字 + 层小徽标 + 描述，右侧「编辑 / 删除」。
 /// 内置（无文件载体）两按钮都禁用：后端 PUT / DELETE 同样 400，给一个点下去报错的
 /// 按钮比直接禁用更差（用户会以为是故障）。
-function ModeRow({ mode, currentScope, onEdit, onDelete }) {
+///
+/// `covered` 标记这一条**被更高优先层压住**（同名定义在更高层也存在，它是没生效的那份）。
+/// 它必须显示出来：那份文件仍在磁盘上、仍可在这里编辑与删除，只是此刻不生效。
+function ModeRow({ mode, onEdit, onDelete }) {
   const badges = []
-  if (mode.source === 'workspace') badges.push(<span key="ws" className="badge scope-project">项目级</span>)
-  if (mode.source === 'global') badges.push(<span key="gl" className="badge scope-global">全局</span>)
-  // 内置名被手写文件覆盖时，「内置」与层徽标**同时**出现：只显示层会让用户以为
-  // 这是一份可以随便改的普通自定义定义（它仍是内置名，界面不提供改写入口）。
-  if (mode.builtin) badges.push(<span key="bi" className="badge">{mode.file ? '内置·已覆盖' : '内置'}</span>)
-  if (mode.read_only) badges.push(<span key="ro" className="badge">只读</span>)
-  if (mode.external === false) badges.push(<span key="nx" className="badge">不加载外部</span>)
-  if (mode.lock) badges.push(<span key="lk" className="badge">会话锁定</span>)
-  // 与当前作用域不同层的模式：压暗并标出（编辑页里可一键切到它那一层）。
-  const offScope = !!mode.file && scopeOfSource(mode.source) !== currentScope
-  if (offScope) badges.push(<span key="os" className="badge scope-other">非当前层</span>)
+  if (mode.source === 'workspace') badges.push(<span key="ws" className="modes-tier">项目级</span>)
+  if (mode.source === 'global') badges.push(<span key="gl" className="modes-tier">全局</span>)
+  if (mode.builtin) badges.push(<span key="bi" className="modes-tier">{mode.file ? '内置·已覆盖' : '内置'}</span>)
+  if (mode.read_only) badges.push(<span key="ro" className="modes-tier">只读</span>)
+  if (mode.external === false) badges.push(<span key="nx" className="modes-tier">不加载外部</span>)
+  if (mode.lock) badges.push(<span key="lk" className="modes-tier">会话锁定</span>)
+  if (mode.covered) badges.push(<span key="cv" className="modes-tier is-muted">不生效（被同名覆盖）</span>)
 
   const locked = mode.builtin === true && !mode.file
   const desc = String(mode.description || '').trim()
@@ -136,15 +132,14 @@ function ModeRow({ mode, currentScope, onEdit, onDelete }) {
       name={mode.name}
       subtitle={desc || '未填描述'}
       badges={badges}
-      dim={offScope}
-      actions={(
+      actions={
         <>
           <button type="button" className="btn small" onClick={onEdit}>编辑</button>
           <button type="button" className="btn small danger" disabled={locked}
             title={locked ? '内置模式的定义由宿主代码声明，不可删除' : '删除该层定义文件'}
             onClick={onDelete}>删除</button>
         </>
-      )}
+      }
     />
   )
 }
@@ -160,13 +155,12 @@ function ModeReadOnlyView({ mode, globalDir }) {
     ? '不加载任何技能'
     : sk.skillsMode === 'only'
       ? `只加载：${sk.skills.join('、') || '（名单为空）'}`
-      : '全部（全局技能目录 + 本模式专属技能目录）'
+      : '全部'
   return (
     <div className="modes-readonly" data-testid="mode-readonly">
       <p className="hint modes-info">
         <b>内置模式，定义不可修改。</b>
-        它的工具 roster、只读性与专属系统指令由宿主代码声明，是唯一来源，因此本页不提供编辑与保存。
-        需要不同配置时，请点左侧「＋ 新建」建一个自定义模式（模式名不要与内置名重名）。
+        需要不同配置时，请返回列表点「＋ 新建」建一个自定义模式（名字不要与内置名重名）。
       </p>
       <label>
         <span>说明</span>
@@ -193,45 +187,16 @@ function ModeReadOnlyView({ mode, globalDir }) {
         <div className="modes-ro-value">{toolsText}</div>
       </label>
       <label>
-        <span>子代理模式</span>
-        <div className="modes-ro-value">
-          不适用：子代理的能力边界由它**自己的类型**决定（见「子代理」分区的「工具白名单」），
-          与本次任务的模式无关。
-        </div>
-      </label>
-      <label>
         <span>专属系统指令正文</span>
         <pre className="modes-ro-prompt">{mode.prompt || '（无）'}</pre>
       </label>
       <p className="hint">
         手写容器 <code>{`<工作区>/.coder/modes/${mode.name}/${'mode.md'}`}</code>（项目级）或
         <code>{`${String(globalDir || '<数据目录>/modes')}/${mode.name}/mode.md`}</code>（全局）
-        仍会覆盖这份内置定义（那条路径不由本页写入）；专属技能放在同一容器内的 <code>skills/</code>。
+        仍会覆盖这份内置定义（那条路径不由本页写入）。
       </p>
     </div>
   )
-}
-
-/// 右侧编辑器的「技能」块所需的两处**如实说明**（都从当前作用域与已保存定义推出）。
-///
-/// 为什么要单独抽出来：这两句都必须随作用域与目录实况变化，而它们属于「界面对用户解释
-/// 实际会发生什么」的那一类文案——写死或漏写会让用户按错误的心智模型去配。
-/// - `skillsDirHint`：专属技能的真实落点（`<层>/modes/<模式名>/skills/`）。**草稿的
-///   `skillsMode` 不影响它**（专属目录与「加载哪些技能」无关，它是磁盘位置）。
-/// - `skillsNote`：只在「不加载任何技能」与「加载外部资源已关」两种情形下给出提醒，
-///   其余情况返回空串（不产生噪音行）。
-function skillsHints(draft, scope, modeName, globalDir) {
-  const base = scope === 'global'
-    ? String(globalDir || '<数据目录>/modes')
-    : '<工作区>/.coder/modes'
-  const dir = `${base}/${modeName || '<模式名>'}/skills/`
-  let note = ''
-  if (draft && draft.external === false && draft.skillsMode !== 'none') {
-    note = '「加载外部资源」已关闭：技能连目录都不会被扫描，此处的选择当前不产生效果。'
-  } else if (draft && draft.skillsMode === 'none') {
-    note = '技能清单段与 use_skill 都不出现：模型既看不到技能，也无法加载任何技能正文。'
-  }
-  return { dir, note }
 }
 
 /// 分区正文。
@@ -245,8 +210,7 @@ export function ModesSection({
   externalTools,
   globalDir,
   hasSession,
-  cwdMissing,
-  onLoadMode,
+  cwdMissing,  onLoadMode,
   onLoadTemplate,
   onSave,
   onDelete,
@@ -259,66 +223,72 @@ export function ModesSection({
   success,
 }) {
   const [selectedName, setSelectedName] = useState(null)
+  // 选中的那一层（`project` / `global` / `builtin`）：编辑器按 (层, 名字) 寻址。
+  // **必须记住层**：两层同名时只按名字读会拿到生效的那一份，于是点全局那行却加载项目级的内容。
+  const [detailScope, setDetailScope] = useState('project')
   const [showNew, setShowNew] = useState(false)
   const [draft, setDraft] = useState(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
-  // 作用域：决定「新建写哪层」与「保存/删除作用到哪层」。缺省项目级（与后端缺省一致）。
-  const [scope, setScope] = useState('project')
-  // 清单筛选（纯前端，见 `ListToolbar`）：模式一多时靠分组标题找条目很慢。
+  // 新建写到哪一层（**只有新建时才是个选择**，见 settingsScope.jsx 的说明）。
+  // 缺省项目级（与后端 `scope` 缺省一致）；**没有工作区时缺省全局**——
+  // 那时项目级写不进去（后端 `require_cwd` 会 400），预设一个必失败的值等于让用户白填一遍。
+  const [newScope, setNewScope] = useState(() => (hasSession ? 'project' : 'global'))
+  // 清单筛选（纯前端）：条目一多时靠节标题找东西很慢。
   const [filter, setFilter] = useState('')
   // 「以模板新建」在途 + 取模板详情失败的本地说明（都是本分区的一次性 UI 状态）。
   const [creating, setCreating] = useState(false)
   const [createNote, setCreateNote] = useState('')
-  // 分区内视图：`'list'`（扁平列表）/ `'editor'`（全屏编辑页）。
-  // 用状态而不是路由库：层次只有两级，引入路由只会多一层与 App 既有 `showSettings` 打架的状态。
+  // 分区内视图：`'list'`（两节扁平列表）/ `'editor'`（编辑页）。
   const [view, setView] = useState('list')
   // 列表行「删除」的二次确认：记住是**哪一行**在确认（`null` = 没有待确认的）。
-  // 用行名而非布尔，避免「点了 A 的删除、又去点 B 的编辑」时确认框跟错行。
+  // 用 (层,名字) 而非布尔或纯名字：两层同名时纯名字会让确认框跟错行。
   const [confirmRow, setConfirmRow] = useState(null)
+  // 工具白名单展开态：默认收成一行摘要条，点开才渲染选择器正文
+  // （MCP 一装就是几百条工具行，默认展开会把编辑页撑成万像素）。
+  const [toolsOpen, setToolsOpen] = useState(false)
 
-  const panelState = modePanelState(hasSession, cwdMissing)
   const groups = useMemo(() => groupCatalog(builtinTools), [builtinTools])
   // 外部来源（MCP / 插件）工具按提供方分组：白名单勾选的单位是「一个 server」，不是一条工具全名。
-  // **必须在提前 return 之前调用**：hook 的调用次数不能随 `panelState` 变化。
   const extGroups = useMemo(() => groupExternalTools(externalTools), [externalTools])
-  // 清单按「定义所在层」分组：两层条目混在一起平铺时，用户看不出哪条属于哪层、
-  // 也看不出当前作用域会写到哪一层。判据与「同层同名」查重同源（`scopeKeyOfItem`），
-  // 且与「子代理」分区**共用同一份组头文案**（否则同一层在两边会叫不同名字）。
-  // **同样必须在提前 return 之前调用**。
-  const modeGroups = useMemo(() => groupItemsByScope(modes), [modes])
-  // 筛选后的分组：筛选只裁剪条目，不改变分组结构（组的顺序与「写入此层」标记仍按完整清单算）。
-  // 判据用模式名 + 描述，忽略大小写——用户记得的往往是「它是干嘛的」而不是确切名字。
-  const visibleGroups = useMemo(() => {
+  // 清单分两节（自定义 / 内置），层信息降级为行内徽标。
+  const sections = useMemo(() => groupItemsBySection(modes), [modes])
+  // 筛选后的节：只裁条目不改变节结构。判据用名字 + 描述，忽略大小写。
+  const visibleSections = useMemo(() => {
     const q = filter.trim().toLowerCase()
-    if (!q) return modeGroups
-    return modeGroups.map((g) => ({
+    if (!q) return sections
+    return sections.map((g) => ({
       ...g,
       items: g.items.filter((m) =>
         [m.name, m.description].some((v) => String(v || '').toLowerCase().includes(q))),
     }))
-  }, [modeGroups, filter])
+  }, [sections, filter])
 
-  // 切换作用域：作废当前选中与草稿（它们的归属可能属于另一层，留着会把改动写错层）。
-  const onSwitchScope = (next) => {
-    if (next === scope) return
-    setScope(next)
-    setSelectedName(null)
-    setDraft(null)
-    setShowNew(false)
-    setConfirmDelete(false)
+  // 切换新建层只改变新定义的落点；表单已输入的名字与模板必须保留。
+  // 旧版在这里 `setShowNew(false)`，用户一点击「全局」整张新建卡就消失，
+  // 等于把一个选择操作错误地做成了取消操作。
+  const onSwitchNewScope = (next) => {
+    if (next === newScope) return
+    setNewScope(next)
   }
 
-  // 点「编辑」：拉详情并切到编辑页。用服务端详情，不用列表行——列表行没有 prompt 正文。
+  // 点「编辑」：拉**那一层**的详情并切到编辑页。
+  // 用服务端详情而不是列表行——列表行没有 `prompt` 正文。
+  // **必须带上该条自己的层**：两层同名时按名读只能拿到生效的那一份。
+  // **内置条目例外**：它没有层文件，`scope` 只认 project/global，传 project 在无工作区
+  // 会话下会吃「需要 cwd」的 400——内置直接不带 scope（读生效层，后端 `find` 本就含内置）。
   const onSelect = (mode) => {
+    const layer = scopeKeyOfItem(mode)
     setSelectedName(mode.name)
+    setDetailScope(layer)
     setDraft(null)
     setConfirmDelete(false)
     setConfirmRow(null)
+    setToolsOpen(false)
     setView('editor')
-    onLoadMode(mode.name)
+    onLoadMode(mode.name, layer === 'builtin' ? '' : layer)
   }
 
-  // 点「删除」（列表行）：调后端删除该层定义。二次确认在行内完成（`confirmRow`）。
+  // 点「删除」（列表行）：调后端删除**该条自己那一层**的定义文件。二次确认在行内完成。
   const onDeleteFromRow = (mode) => {
     const layer = scopeOfSource(mode.source)
     setConfirmRow(null)
@@ -331,10 +301,16 @@ export function ModesSection({
     setSelectedName(null)
     setDraft(null)
     setConfirmDelete(false)
+    setToolsOpen(false)
   }
 
-  // currentMode 到达 / 切换后同步草稿（详情接口回来才算真有正文可编辑）
-  const detailFor = currentMode && currentMode.name === selectedName ? currentMode : null
+  // currentMode 必须同时匹配名字与层：只按名字匹配时，两层同名会让编辑页显示另一层的内容。
+  // 层判定用 scopeKeyOfItem（三态：project/global/builtin）——服务端返回的内置详情
+  // source='builtin'，与 onSelect 存下的 detailScope 对得上。
+  const detailFor = currentMode && currentMode.name === selectedName
+    && scopeKeyOfItem(currentMode) === detailScope
+    ? currentMode
+    : null
   const effectiveDraft = draft || (detailFor ? modeDraft(detailFor) : null)
 
   // 服务端详情每次重新拉回（选中、保存后回填、删除后清空）都作废本地草稿：
@@ -344,17 +320,6 @@ export function ModesSection({
     setDraft(null)
     setConfirmDelete(false)
   }, [currentMode])
-
-  // 详情所在层（`project` / `global`）与「一键切到它那一层」。
-  // 旧实现只给一句「请先切到它所在的作用域」，而切作用域会清空选中——用户得先记住模式名、
-  // 切层、再从列表里把它找回来。切到的恒是它自己所在的那一层，因此不会把定义写到别处。
-  const detailLayerName = detailFor ? scopeNameOfItem(detailFor) : ''
-  // 「切层」不清空选中：切到的恒是定义自己那一层，草稿本来就没变（只是之前存不下去）。
-  const jumpToDetailScope = () => {
-    if (!detailFor) return
-    setScope(scopeOfSource(detailFor.source))
-    setConfirmDelete(false)
-  }
 
   const patchDraft = (patch) => {
     if (!effectiveDraft) return
@@ -366,8 +331,9 @@ export function ModesSection({
   // **模板正文必须再取一次详情**：`GET /api/modes` 清单刻意不返回 `prompt`（只给 `has_prompt`），
   // 拿清单行当模板会得到一个「正文被静默清空」的副本——用户以为复制了，实际是空的。
   // 取不到详情时**如实提示并回落从零开始**，而不是安静地建一份空正文的模式。
-  const onCreate = async (name, templateName) => {
+  const onCreate = async (name, templateName, templateScope) => {
     setSelectedName(name)
+    setDetailScope(newScope)
     setShowNew(false)
     setConfirmDelete(false)
     setView('editor')
@@ -378,7 +344,7 @@ export function ModesSection({
     }
     setCreating(true)
     try {
-      const detail = await onLoadTemplate(templateName)
+      const detail = await onLoadTemplate(templateName, templateScope)
       if (!detail) throw new Error('详情为空')
       setDraft(modeDraftFrom(detail, name))
     } catch (e) {
@@ -393,24 +359,21 @@ export function ModesSection({
     }
   }
 
-  // 守卫文案（与旧工具开关面板同口径：三态必须分开，下一步动作各不相同）
-  if (panelState === 'no-session') {
-    return (
-      <div className="settings-form">
-        <p className="hint" style={{ marginTop: 0 }}>
-          还没有打开任务：模式可以按<strong>工作区</strong>定义（写在 <code>.coder/modes/</code> 下），
-          也可以全局共用（写在数据目录的 <code>modes/</code> 下）。先打开（或新建）一个任务，
-          这里就会显示可用模式。
-        </p>
-      </div>
-    )
-  }
-  if (panelState === 'missing') {
+  // 守卫：**没有工作区时不再整页挡掉**（2026-10-10 改）。
+  //
+  // 旧实现 `!hasSession` 直接 `return` 一句「先打开一个新任务」，而 `/api/modes` 不带 cwd
+  // 本就能正常返回内置 + 全局两层（用户那条全局模式就在里面）。于是「打开设置 → 模式」
+  // 看到的永远同一句话——前面几轮把列表/两栏/三层导航重做了个遍，用户全都没看见，
+  // 这正是「改了跟没改一样」的直接原因。
+  //
+  // 现在：读得到的那两层照常列出、照常可改；项目级那一层自然为空（没有工作区就没有它），
+  // 新建项目级定义时后端会如实 400（`require_cwd`），界面把原因写在新建表单里。
+  if (cwdMissing) {
     return (
       <div className="settings-form">
         <p className="hint modes-err" style={{ marginTop: 0 }}>
-          工作区目录不存在，本会话已按只读处理：既读不到也写不了该工作区的模式文件。
-          请在电脑上恢复该目录，或新建一个任务重新选择工作区。
+          工作区目录不存在，本会话已按只读处理：读不到也写不了该工作区的模式文件。
+          请在电脑上恢复该目录，或新建一个任务重新选择工作区。全局层不受影响。
         </p>
       </div>
     )
@@ -419,26 +382,22 @@ export function ModesSection({
   const dirty = detailFor ? modeDirty(detailFor, effectiveDraft || {}) : !!draft
   const bytes = effectiveDraft ? promptBytes(effectiveDraft.prompt) : 0
   const oversize = effectiveDraft ? promptTooLong(effectiveDraft.prompt) : false
-  // 技能块的两处如实说明（专属技能真实落点 + 收窄时的提醒）。
-  const skillsHint = skillsHints(effectiveDraft, scope, selectedName, globalDir)
   const isNew = !!draft && !detailFor
   // 内置模式只读：不渲染任何可改控件，也不给保存/删除入口（后端 PUT 同样 400）。
   // 新建草稿（isNew）永远可编辑——它还未落盘，不可能是内置定义。
   const readOnlyBuiltin = !isNew && !canEdit(detailFor)
-  // 作用域视图状态（与「子代理」分区共用同一份判据，避免两处分叉）。
-  // `fileInScope`：这条模式的文件载体是否在当前作用域那一层（新建草稿恒算在当前层）。
-  const { fileInScope } = scopeViewState(detailFor, scope, isNew)
-  // 写侧的**真实落点**（与后端 `scope_dir` 同口径）：全局层目录由服务端下发 `globalDir`，
-  // 前端不硬编码数据目录（数据目录可被 `CODER_DATA_DIR` 覆盖）。
-  const scopeDir = scope === 'global' ? (globalDir || '<数据目录>/modes') : '.coder/modes'
-  const scopeWriteHint = (
-    <>
-      写入 <code>{scopeDir}/&lt;模式名&gt;.md</code>
-      （{scope === 'global' ? '所有工作区共用' : '只属于当前工作区'}）
-    </>
-  )
+  // 保存 / 删除作用到**哪一层**：新建用用户选的那一层；已有定义恒用它自己那一层。
+  const writeScope = isNew ? newScope : scopeOfSource(detailFor?.source || '')
+  // 技能三态的下拉值与文案（紧凑形态：不再用三行单选占一屏）。
+  const skillsChoice = effectiveDraft
+    ? (effectiveDraft.skillsMode === 'none' ? 'none'
+      : effectiveDraft.skillsMode === 'only' ? 'only' : 'all')
+    : 'all'
+  const skillsBase = writeScope === 'global'
+    ? String(globalDir || '<数据目录>/modes')
+    : '<工作区>/.coder/modes'
 
-  // 编辑页顶栏的层徽标（新建草稿没有落盘，不给层徽标；未保存单独标）。
+  // 编辑页顶栏的层徽标（新建草稿还没有落盘，标「未保存」）。
   const detailLayerBadge = isNew
     ? <span className="badge">未保存</span>
     : detailFor
@@ -451,25 +410,24 @@ export function ModesSection({
       )
       : null
 
+  // 工具白名单摘要条的内容：已选几项 + 通配几条；「不限制」时不需要展开。
+  const toolCount = effectiveDraft?.toolsMode === 'list'
+    ? (Array.isArray(effectiveDraft.tools) ? effectiveDraft.tools.length : 0)
+    : 0
+  const wildCount = effectiveDraft?.toolsMode === 'list'
+    ? wildcardEntries(effectiveDraft.tools).length
+    : 0
+
   return (
     <div className="settings-form modes-section">
       <SectionShell
         view={view}
         list={
           <>
-            <p className="hint" style={{ marginTop: 0 }}>
-              自定义运行模式 = <strong>专属系统指令</strong> + <strong>工具白名单</strong>。
-              同一份模式名可以在<strong>两层</strong>各存一份（项目级优先于全局，两者都优先于内置），
-              下方按层分组、每行标明属于哪一层。点<strong>编辑</strong>进入编辑页（左上角可返回）。
-              <strong>内置模式（default / minimal）只读</strong>：定义由宿主代码声明，需要变体请新建一个不重名的模式；
-              模式的启用入口在输入框上方（每个任务开始时选一次）。
-            </p>
-
             {error && <p className="hint modes-err">⚠ {errorMessage(error)}</p>}
             {success && <p className="hint modes-ok">✓ {success}</p>}
 
             <ListToolbar
-              count={modes.length}
               filter={filter}
               onFilter={setFilter}
               placeholder="筛选模式名或描述…"
@@ -477,15 +435,17 @@ export function ModesSection({
                 <button type="button" className="btn small primary"
                   disabled={!!showNew}
                   onClick={() => { setShowNew(true); setDraft(null); setConfirmDelete(false); }}>
-                  ＋ 新建
+                  ＋ 新建模式
                 </button>
               )}
             />
             {showNew && (
               <NewModeForm
                 modes={modes}
-                scope={scope}
+                scope={newScope}
+                canWriteProject={!!hasSession}
                 globalDir={globalDir}
+                onScopeChange={onSwitchNewScope}
                 onSubmit={onCreate}
                 busy={creating}
                 onCancel={() => { setShowNew(false); setCreateNote('') }}
@@ -493,58 +453,61 @@ export function ModesSection({
             )}
             {createNote && <p className="hint modes-warn">{createNote}</p>}
 
-            {/* 清单为空是**异常态**（后端至少会返回内置模式），此时只给一句总说明：
-                再把三个空组都渲染出来等于同一件事说四遍。
+            {/* 清单为空是**异常态**（后端至少会返回内置模式），此时只给一句总说明。
                 筛选后一条都没有是**另一种**情况：说明筛的是什么、以及怎么退回去。 */}
             {modes.length === 0
               ? <p className="hint">（没有对外模式）</p>
-              : visibleGroups.length === 0
+              : visibleSections.every((g) => g.items.length === 0)
                 ? (
                   <p className="hint">
-                    没有匹配「<b>{filter}</b>」的模式（筛选只作用于本分区的清单）。
+                    没有匹配「<b>{filter}</b>」的模式。
                     <button type="button" className="btn small modes-filter-clear"
                       onClick={() => setFilter('')}>清除筛选</button>
                   </p>
                 )
                 : (
                   <div className="modes-list">
-                    {visibleGroups.map((g) => (
+                    {visibleSections.map((g) => (
                       <ListGroup
                         key={g.key}
-                        label={SCOPE_GROUP_LABEL[g.key]}
+                        label={SECTION_LABEL[g.key]}
                         count={g.items.length}
-                        writing={g.key === scope}
-                        empty="（本层还没有条目）"
+                        note={g.key === 'builtin' ? '定义由宿主代码声明，不可改写' : undefined}
                       >
-                        {g.items.map((m) => (
-                          <React.Fragment key={`${g.key}:${m.name}`}>
-                            <ModeRow
-                              mode={m}
-                              currentScope={scope}
-                              onEdit={() => onSelect(m)}
-                              onDelete={() => setConfirmRow(`${g.key}:${m.name}`)}
-                            />
-                            {confirmRow === `${g.key}:${m.name}` && (
-                              <div className="modes-row-confirm">
-                                <span className="hint modes-warn">
-                                  确认删除{scopeOfSource(m.source) === 'global' ? '全局' : '项目级'}层的
-                                  「{m.name}」定义文件？不可撤销。
-                                </span>
-                                <button type="button" className="btn danger small" disabled={deleting}
-                                  onClick={() => onDeleteFromRow(m)}>{deleting ? '删除中…' : '确认删除'}</button>
-                                <button type="button" className="btn small"
-                                  onClick={() => setConfirmRow(null)}>取消</button>
-                              </div>
-                            )}
-                          </React.Fragment>
-                        ))}
+                        {g.items.length === 0 && g.key === 'custom' && (
+                          <p className="hint modes-group-empty">
+                            还没有自定义模式。点上方「＋ 新建模式」，或在聊天输入框选好模式后回来看看。
+                          </p>
+                        )}
+                        {g.items.map((m) => {
+                          // 身份 = (层, 名字)：两层同名时不能只按名字定位。
+                          const rowKey = itemKeyOf(m)
+                          return (
+                            <React.Fragment key={rowKey}>
+                              <ModeRow
+                                mode={m}
+                                onEdit={() => onSelect(m)}
+                                onDelete={() => setConfirmRow(rowKey)}
+                              />
+                              {confirmRow === rowKey && (
+                                <div className="modes-row-confirm">
+                                  <span className="hint modes-warn">
+                                    确认删除{scopeOfSource(m.source) === 'global' ? '全局' : '项目级'}层的
+                                    「{m.name}」定义文件？不可撤销。
+                                  </span>
+                                  <button type="button" className="btn danger small" disabled={deleting}
+                                    onClick={() => onDeleteFromRow(m)}>{deleting ? '删除中…' : '确认删除'}</button>
+                                  <button type="button" className="btn small"
+                                    onClick={() => setConfirmRow(null)}>取消</button>
+                                </div>
+                              )}
+                            </React.Fragment>
+                          )
+                        })}
                       </ListGroup>
                     ))}
                   </div>
                 )}
-            <p className="hint">
-              内置模式的两个按钮不可用：定义由宿主代码声明，后端同样拒绝改写与删除。
-            </p>
           </>
         }
         editor={
@@ -555,139 +518,103 @@ export function ModesSection({
               badges={detailLayerBadge}
             />
 
-            <div className="modes-editorbody">
-              {/* 作用域切换（共享组件）：它决定**写入哪一层**，因此放在编辑页顶部——
-                  与它真正影响的那几个动作（保存 / 删除）在同一屏里，而不是隔着一条列表。
-                  **两层文件互不自动迁移**，所以必须让用户显式选择，不得静默假定。 */}
-              <ScopeSwitch scope={scope} onChange={onSwitchScope} hint={scopeWriteHint} />
+            {!selectedName ? (
+              <p className="hint">没有选中的模式。</p>
+            ) : !effectiveDraft ? (
+              <p className="hint">正在读取该模式的详情…</p>
+            ) : readOnlyBuiltin ? (
+              <div className="modes-editorbody">
+                <ModeReadOnlyView mode={detailFor} globalDir={globalDir} />
+                {/* 内置模式只读，但「它实际下发什么」仍要能看——这是配置前该知道的事。 */}
+                <EffectivePanel effective={effective} busy={previewBusy}
+                  onRefresh={() => onPreview(selectedName)} />
+              </div>
+            ) : (
+              <div className="modes-editorbody">
+                {/* 层：只读结论（保存/删除恒作用在它自己那一层；新建时选择器在新建表单里）。 */}
+                <p className="modes-layer-line">
+                  <LayerTag layer={writeScope} file={detailFor?.file} />
+                  {isNew && <span className="modes-layer-line-note">（保存后写入这一层）</span>}
+                </p>
 
-              {!selectedName ? (
-                <p className="hint">没有选中的模式。</p>
-              ) : !effectiveDraft ? (
-                <p className="hint">正在读取该模式的详情…</p>
-              ) : readOnlyBuiltin ? (
-                <div className="modes-editorcols">
-                  <div className="modes-editorfields">
-                    <ModeReadOnlyView mode={detailFor} globalDir={globalDir} />
-                  </div>
-                  <aside className="modes-editoraside">
-                    {/* 内置模式只读，但「它实际下发什么」仍要能看——这是配置前该知道的事。 */}
-                    <EffectivePanel effective={effective} busy={previewBusy}
-                      onRefresh={() => onPreview(selectedName)} />
-                  </aside>
-                </div>
-              ) : (
-                <div className="modes-editorcols">
-                  <div className="modes-editorfields">
-                    {/* ① 基本信息 + 三个开关：都是「这个模式是什么样」的定性描述。 */}
-                    <EditorBlock title="基本信息" hint="描述显示在模式清单里，是用户挑模式时看到的唯一说明。">
-                      <label>
-                        <span>描述</span>
-                        <input
-                          value={effectiveDraft.description}
-                          placeholder="一句话说明该模式的用途（会显示在模式清单里）"
-                          onChange={(e) => patchDraft({ description: e.target.value })}
-                        />
-                      </label>
+                {/* ① 基本信息 */}
+                <EditorBlock title="描述" hint="显示在模式清单里，是挑模式时看到的唯一说明。">
+                  <input
+                    value={effectiveDraft.description}
+                    placeholder="一句话说明该模式的用途"
+                    onChange={(e) => patchDraft({ description: e.target.value })}
+                  />
+                </EditorBlock>
 
-                      <label className="modes-chk">
-                        <input type="checkbox" checked={effectiveDraft.read_only}
-                          onChange={(e) => patchDraft({ read_only: e.target.checked })} />
-                        <span>
-                          <b>只读</b>
-                          <small>不允许写文件与执行命令（宿主强制，不是靠提示词）</small>
-                        </span>
-                      </label>
-                      <label className="modes-chk">
-                        <input type="checkbox" checked={effectiveDraft.external}
-                          onChange={(e) => patchDraft({ external: e.target.checked })} />
-                        <span>
-                          <b>加载外部资源</b>
-                          <small>MCP / 插件 / 技能；取消勾选后只留内置能力（提示词里也不出现这些段）</small>
-                        </span>
-                      </label>
-                      <label className="modes-chk">
-                        <input type="checkbox" checked={effectiveDraft.lock}
-                          onChange={(e) => patchDraft({ lock: e.target.checked })} />
-                        <span>
-                          <b>会话锁定</b>
-                          <small>该模式一旦被任务使用，本会话后续任务都只能用它（不可再切换）</small>
-                        </span>
-                      </label>
-                    </EditorBlock>
+                {/* ② 行为开关：一行一个，不再堆成三块卡片 */}
+                <EditorBlock title="行为开关">
+                  <label className="modes-chk">
+                    <input type="checkbox" checked={effectiveDraft.read_only}
+                      onChange={(e) => patchDraft({ read_only: e.target.checked })} />
+                    <span><b>只读</b> — 不允许写文件与执行命令（宿主强制）</span>
+                  </label>
+                  <label className="modes-chk">
+                    <input type="checkbox" checked={effectiveDraft.external}
+                      onChange={(e) => patchDraft({ external: e.target.checked })} />
+                    <span><b>加载外部资源</b> — MCP / 插件 / 技能；关掉后只留内置能力</span>
+                  </label>
+                  <label className="modes-chk">
+                    <input type="checkbox" checked={effectiveDraft.lock}
+                      onChange={(e) => patchDraft({ lock: e.target.checked })} />
+                    <span><b>会话锁定</b> — 该模式一旦被任务使用，本会话后续任务都只能用它</span>
+                  </label>
+                </EditorBlock>
 
-                    {/* ② 能力边界：技能与工具两条加载策略。 */}
-                    <EditorBlock title="技能加载策略">
-                      <p className="hint" style={{ marginTop: 0 }}>
-                        它与上面「加载外部资源」是<strong>两条轴</strong>：后者更早，关掉后连技能目录都不扫。
-                      </p>
-                      <label className="modes-chk">
-                        <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'all'}
-                          onChange={() => patchDraft({ skillsMode: 'all' })} />
-                        <span>
-                          <b>全部</b>
-                          <small>全局技能目录 + 本模式专属技能目录（默认）</small>
-                        </span>
-                      </label>
-                      <label className="modes-chk">
-                        <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'none'}
-                          onChange={() => patchDraft({ skillsMode: 'none' })} />
-                        <span>
-                          <b>不加载任何技能</b>
-                          <small>技能清单段与 use_skill 都不出现（上面的「加载外部资源」关掉时结果相同，但那条更早）</small>
-                        </span>
-                      </label>
-                      <label className="modes-chk">
-                        <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'only'}
-                          onChange={() => patchDraft({ skillsMode: 'only' })} />
-                        <span>
-                          <b>只要指定的几个</b>
-                          <small>逐个填技能名（与技能目录名或 SKILL.md 的 name 一致）；名单外的技能连正文都取不到</small>
-                        </span>
-                      </label>
+                {/* ③ 技能策略：下拉（三态收成一个控件，选「指定的几个」才出现名单输入） */}
+                <EditorBlock title="技能"
+                  hint={effectiveDraft.external === false && skillsChoice !== 'none'
+                    ? '「加载外部资源」已关闭：技能连目录都不会被扫描，此处选择当前不产生效果。'
+                    : undefined}>
+                  <select
+                    className="modes-select"
+                    value={skillsChoice}
+                    onChange={(e) => patchDraft({ skillsMode: e.target.value })}
+                  >
+                    <option value="all">全部（全局 + 本模式专属目录）</option>
+                    <option value="none">不加载任何技能</option>
+                    <option value="only">只要指定的几个</option>
+                  </select>
+                  {skillsChoice === 'only' && (
+                    <textarea
+                      className="modes-skills-names"
+                      value={effectiveDraft.skills.join('\n')}
+                      placeholder={'git-commit\nmobile-frida'}
+                      onChange={(e) => patchDraft({
+                        skills: e.target.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+                      })}
+                    />
+                  )}
+                  <p className="hint modes-tiny">
+                    专属技能放在 <code>{`${skillsBase}/${selectedName || '<模式名>'}/skills/`}</code>
+                    （磁盘目录，不随保存写入、也不随「复制自」复制）。
+                  </p>
+                </EditorBlock>
 
-                      {effectiveDraft.skillsMode === 'only' && (
-                        <label>
-                          <span>技能名（逗号或换行分隔）</span>
-                          <textarea
-                            className="modes-skills-names"
-                            value={effectiveDraft.skills.join('\n')}
-                            placeholder={'git-commit\nmobile-frida'}
-                            onChange={(e) => patchDraft({
-                              skills: e.target.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
-                            })}
-                          />
-                        </label>
-                      )}
-
-                      {skillsHint.note && <p className="hint modes-warn" style={{ marginTop: 4 }}>{skillsHint.note}</p>}
-                      {/* 专属技能是磁盘上的目录，不在定义文件里 —— 界面必须如实说明这一点，
-                          否则用户会以为「保存」把技能一起写进去了。 */}
-                      <p className="hint" style={{ marginTop: 4 }}>
-                        本模式专属技能放在容器目录 <code>{skillsHint.dir}</code> 下（每个技能一个子目录 + <code>SKILL.md</code>，
-                        与全局技能目录同格式）。改动磁盘后需新建会话才生效——上下文段只在会话首轮注入。
-                      </p>
-                    </EditorBlock>
-
-                    <EditorBlock title="工具权限">
-                      <label className="modes-chk">
-                        <input type="radio" name="modes-tools-mode" checked={effectiveDraft.toolsMode === 'all'}
-                          onChange={() => patchDraft({ toolsMode: 'all' })} />
-                        <span>
-                          <b>不限制</b>
-                          <small>全部内置工具都可用（默认）</small>
-                        </span>
-                      </label>
-                      <label className="modes-chk">
-                        <input type="radio" name="modes-tools-mode" checked={effectiveDraft.toolsMode === 'list'}
-                          onChange={() => patchDraft({ toolsMode: 'list' })} />
-                        <span>
-                          <b>白名单</b>
-                          <small>只放行下面勾选的工具；一个都不勾 = 只剩两个协议工具，无任何实操能力</small>
-                        </span>
-                      </label>
-
-                      {effectiveDraft.toolsMode === 'list' && (
+                {/* ④ 工具权限：默认收成一行摘要条；白名单是最重的控件，不该默认铺开。 */}
+                <EditorBlock title="工具">
+                  <label className="modes-chk">
+                    <input type="radio" name="modes-tools-mode" checked={effectiveDraft.toolsMode === 'all'}
+                      onChange={() => { patchDraft({ toolsMode: 'all' }); setToolsOpen(false) }} />
+                    <span><b>不限制</b> — 全部内置工具都可用</span>
+                  </label>
+                  <label className="modes-chk">
+                    <input type="radio" name="modes-tools-mode" checked={effectiveDraft.toolsMode === 'list'}
+                      onChange={() => { patchDraft({ toolsMode: 'list' }); setToolsOpen(true) }} />
+                    <span><b>白名单</b> — 只放行选中的工具</span>
+                  </label>
+                  {effectiveDraft.toolsMode === 'list' && (
+                    <div className="modes-tools-toggle">
+                      <button type="button" className="btn small modes-tools-toggle-btn"
+                        aria-expanded={toolsOpen}
+                        onClick={() => setToolsOpen((v) => !v)}>
+                        {toolsOpen ? '收起白名单' : '管理白名单'}（已选 {toolCount} 项{wildCount ? `，含 ${wildCount} 条通配` : ''}）
+                      </button>
+                      {toolsOpen && (
                         <ToolPickerBody
                           draft={effectiveDraft}
                           onPatch={patchDraft}
@@ -702,58 +629,52 @@ export function ModesSection({
                           )}
                         />
                       )}
-                    </EditorBlock>
+                    </div>
+                  )}
+                </EditorBlock>
 
-                    {/* ③ 指令正文：模式的核心内容，单独一张卡。 */}
-                    <EditorBlock title="专属系统指令正文" hint="留空 = 不追加。它只进上下文段的「运行模式」段，不进身份段与行为内核。">
-                      <textarea
-                        className="modes-prompt"
-                        value={effectiveDraft.prompt}
-                        placeholder="该模式下的专属指令（追加进系统提示词）。留空 = 不追加。"
-                        onChange={(e) => patchDraft({ prompt: e.target.value })}
-                      />
-                      <p className={`hint ${oversize ? 'modes-err' : ''}`} style={{ marginTop: 4 }}>
-                        {bytes} / {PROMPT_MAX_BYTES} 字节（UTF-8）
-                        {oversize && ' — 超出上限，保存前请先精简'}
-                      </p>
-                    </EditorBlock>
-                  </div>
+                {/* ⑤ 指令正文：单栏全宽——写正文需要宽度，这是单栏布局的核心受益者。 */}
+                <EditorBlock title="专属系统指令"
+                  hint="留空 = 不追加。只进上下文段的「运行模式」段，不进身份段与行为内核。">
+                  <textarea
+                    className="modes-prompt"
+                    value={effectiveDraft.prompt}
+                    placeholder="该模式下的专属指令（追加进系统提示词）。留空 = 不追加。"
+                    onChange={(e) => patchDraft({ prompt: e.target.value })}
+                  />
+                  <p className={`hint modes-tiny ${oversize ? 'modes-err' : ''}`}>
+                    {bytes} / {PROMPT_MAX_BYTES} 字节（UTF-8）{oversize && ' — 超出上限，保存前请先精简'}
+                  </p>
+                </EditorBlock>
 
-                  <aside className="modes-editoraside">
-                    {/* 生效预览：按**已保存**的定义算——草稿未保存时预览仍是旧定义，面板里会如实说明 */}
-                    <EffectivePanel effective={effective} busy={previewBusy} dirty={dirty}
-                      onRefresh={() => onPreview(selectedName)} />
-                  </aside>
-                </div>
-              )}
-            </div>
+                {/* ⑥ 生效预览：页底默认折叠（核心信息是数量，逐条清单只在核对时才需要）。 */}
+                <EffectivePanel effective={effective} busy={previewBusy} dirty={dirty}
+                  onRefresh={() => onPreview(selectedName)} />
+              </div>
+            )}
 
             {/* 底部动作条：只在真的能编辑时出现（内置只读模式没有任何可提交的动作）。 */}
             {selectedName && effectiveDraft && !readOnlyBuiltin && (
               <EditorActions>
                 <button type="button" className="btn primary"
-                  disabled={!dirty || saving || oversize || deleting || !fileInScope}
-                  onClick={() => onSave(selectedName, modePayload(effectiveDraft), scope)}>
-                  {saving ? '保存中…' : (isNew ? '新建模式' : '保存模式')}
+                  disabled={!dirty || saving || oversize || deleting}
+                  onClick={() => onSave(selectedName, modePayload(effectiveDraft), writeScope)}>
+                  {saving ? '保存中…' : (isNew ? '新建模式' : '保存')}
                 </button>
                 <button type="button" className="btn small" disabled={!dirty || saving}
                   onClick={backToList}>放弃改动</button>
-                {!isNew && !fileInScope && (
-                  <ScopeMismatchNotice layerName={detailLayerName} scope={scope}
-                    onJump={jumpToDetailScope} />
-                )}
                 <span className="spacer" />
-                {!isNew && fileInScope && canDelete(detailFor) && (
+                {!isNew && canDelete(detailFor) && (
                   confirmDelete ? (
                     <>
-                      <span className="hint modes-warn">确认删除该{scope === 'global' ? '全局' : '项目级'}定义文件？不可撤销。</span>
+                      <span className="hint modes-warn">确认删除该{writeScope === 'global' ? '全局' : '项目级'}定义文件？不可撤销。</span>
                       <button type="button" className="btn danger" disabled={deleting}
-                        onClick={() => onDelete(selectedName, scope)}>{deleting ? '删除中…' : '确认删除'}</button>
+                        onClick={() => onDelete(selectedName, writeScope)}>{deleting ? '删除中…' : '确认删除'}</button>
                       <button type="button" className="btn small" onClick={() => setConfirmDelete(false)}>取消</button>
                     </>
                   ) : (
                     <button type="button" className="btn danger small"
-                      onClick={() => setConfirmDelete(true)}>删除该定义文件</button>
+                      onClick={() => setConfirmDelete(true)}>删除</button>
                   )
                 )}
                 {!isNew && !readOnlyBuiltin && !canDelete(detailFor) && (

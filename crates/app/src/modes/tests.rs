@@ -628,3 +628,127 @@ fn 锁定为默认时拒具体模式() {
     let e = resolve_with_lock(Some("minimal"), locked).unwrap_err();
     assert!(e.contains("minimal"), "{e}");
 }
+
+// ---------------------------------------------------------------------------
+// 分层精确寻址（get_in）：编辑器按「这条定义自己所在的层」读，而不是按名读生效层
+// ---------------------------------------------------------------------------
+
+/// `get_in` 精确读某一层：两层同名时，按名读（`get`）只能拿到生效的那一份，
+/// 于是「点全局那行的编辑」会加载到项目级的内容——用户既改不到、也看不到自己要点的那条。
+///
+/// 反向对照：把 `get_in` 的 `ModeOrigin::Global` 分支改成回落 `get(cwd, name)`，本用例即红
+/// （读全局会拿到项目级那份的描述）。
+#[test]
+fn 分层精确寻址能区分两层同名定义() {
+    let ws = tmp_dir("get-in-two-layers");
+    let (_data, _guard) = with_global_modes("get-in-two-layers-global");
+    write_global("dup", "---\ndescription: 全局那份\n---\n\nglobal body");
+    write_mode(
+        &ws,
+        "dup",
+        "---\ndescription: 项目级那份\n---\n\nproject body",
+    );
+    let cwd = ws.to_str().unwrap();
+
+    // 生效层（层叠）：项目级优先。
+    let effective = get(cwd, "dup").expect("应当能按名取到生效的那一份");
+    assert_eq!(effective.description, "项目级那份");
+    assert_eq!(effective.origin, ModeOrigin::Project);
+
+    // 精确层：两层各自可读，且内容不同。
+    let g = get_in(cwd, "dup", ModeOrigin::Global).expect("全局层那一份必须可读");
+    assert_eq!(g.description, "全局那份", "读全局层不得拿到项目级的内容");
+    assert_eq!(g.origin, ModeOrigin::Global);
+    let p = get_in(cwd, "dup", ModeOrigin::Project).expect("项目级那一份必须可读");
+    assert_eq!(p.description, "项目级那份");
+    assert_eq!(p.origin, ModeOrigin::Project);
+}
+
+/// 该层没有这份定义时返回 `None`，**不回落**下一层：回落正是本函数要修掉的那个错。
+///
+/// 反向对照：把 `ModeOrigin::Global` 分支写成 `get(cwd, name)`（即回落生效层），本用例即红
+/// ——项目级存在同名时它会把项目级那份当成全局那份返回。
+#[test]
+fn 精确寻址不向生效层回落() {
+    let ws = tmp_dir("get-in-no-fallback");
+    let (_data, _guard) = with_global_modes("get-in-no-fallback-global");
+    // 只有项目级有，全局层没有。
+    write_mode(
+        &ws,
+        "onlyproject",
+        "---\ndescription: 只在项目级\n---\n\nbody",
+    );
+    let cwd = ws.to_str().unwrap();
+
+    assert!(get(cwd, "onlyproject").is_some(), "生效层当然取得到");
+    assert!(
+        get_in(cwd, "onlyproject", ModeOrigin::Global).is_none(),
+        "全局层没有这份定义时必须返回 None，不得回落到项目级那份"
+    );
+}
+
+/// 内置层：`get_in` 按内置表查（名字相同即命中），与 `cwd` 无关。
+///
+/// 反向对照：把 `ModeOrigin::Builtin` 分支改成 `collect(cwd)` 里按名找，本用例在
+/// 「项目级手写覆盖了内置名」时会红（拿到的是覆盖文件而非内置表那一份）。
+#[test]
+fn 内置层按内置表取而不受覆盖文件影响() {
+    let ws = tmp_dir("get-in-builtin");
+    write_mode(
+        &ws,
+        "minimal",
+        "---\ndescription: 覆盖了内置 minimal\n---\n\nlocal",
+    );
+    let cwd = ws.to_str().unwrap();
+
+    // 生效层被覆盖文件顶掉（这仍是 collect 的既定行为）。
+    let effective = get(cwd, "minimal").unwrap();
+    assert_eq!(effective.description, "覆盖了内置 minimal");
+
+    // 而「内置表那一层」读到的仍是内置定义本身。
+    let b = get_in(cwd, "minimal", ModeOrigin::Builtin).expect("内置表里必须有 minimal");
+    assert_ne!(
+        b.description, "覆盖了内置 minimal",
+        "内置层不得被文件覆盖结果污染"
+    );
+    assert!(b.builtin, "内置表那一份必须带 builtin 标记");
+    assert!(b.file.is_none(), "内置表那一份没有文件载体");
+}
+
+/// `cwd` 为空时项目级那一层不存在（返回 `None`），与 `collect` 同判据。
+#[test]
+fn 无工作区时项目级层不存在() {
+    assert!(get_in("", "whatever", ModeOrigin::Project).is_none());
+}
+
+/// `shadowed_in` 只报**真被压住**的那一层：同名不存在、或它自己就是生效层时返回 `None`。
+///
+/// 反向对照：把 `shadowed_in` 里的 `if effective.origin == origin { return None; }` 删掉，
+/// 本用例的第三段即红（生效层那份会被误报成「被覆盖」）。
+#[test]
+fn 被覆盖层只在真有更高优先同名时报出() {
+    let ws = tmp_dir("shadowed-in");
+    let (_data, _guard) = with_global_modes("shadowed-in-global");
+    let cwd = ws.to_str().unwrap();
+
+    // 只有项目级有：没有任何层被覆盖。
+    write_mode(&ws, "solo", "---\ndescription: 只在项目级\n---\n\nb");
+    assert!(
+        shadowed_in(cwd, "solo", ModeOrigin::Global).is_none(),
+        "全局层根本没有同名，不该报「被覆盖」"
+    );
+    assert!(
+        shadowed_in(cwd, "solo", ModeOrigin::Project).is_none(),
+        "它就是生效层，不是被覆盖的那份"
+    );
+
+    // 两层同名：全局那份被项目级压住。
+    write_global("dup2", "---\ndescription: 全局那份\n---\n\ng");
+    write_mode(&ws, "dup2", "---\ndescription: 项目级那份\n---\n\np");
+    let hidden = shadowed_in(cwd, "dup2", ModeOrigin::Global).expect("全局那份应当被报为已覆盖");
+    assert_eq!(hidden.description, "全局那份", "报出的必须是被压住的那一份");
+    assert!(
+        shadowed_in(cwd, "dup2", ModeOrigin::Project).is_none(),
+        "项目级那份才是生效的，不该被报为已覆盖"
+    );
+}

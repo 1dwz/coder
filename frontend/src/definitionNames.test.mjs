@@ -110,9 +110,14 @@ t('模板入口必须真的复制行为字段、且不复制身份字段', () =>
   assert.match(ae, /whenToUse: ''/, '模板草稿不得复制 when_to_use')
   const me = fs.readFileSync(new URL('./modeEditor.js', import.meta.url), 'utf8')
   assert.match(me, /export function modeDraftFrom\(/, '模式侧必须有模板草稿构造器')
-  // 模式侧必须取详情（清单不含正文）——由「面板调用 onLoadTemplate 且失败时明说」钉住
+  // 模式侧必须取详情（清单不含正文）——由「面板调用 onLoadTemplate 且失败时明说」钉住。
+  // 断言带 `\(templateName` 前缀即可：调用签名后来加了第二个参数（模板**自己那一层**），
+  // 而这条断言的语义是「必须真的去取详情」，不是「必须只传一个参数」。
   const sm = fs.readFileSync(new URL('./settingsModes.jsx', import.meta.url), 'utf8')
-  assert.match(sm, /onLoadTemplate\(templateName\)/, '模式侧必须取模板详情（清单不含 prompt 正文）')
+  assert.match(sm, /onLoadTemplate\(templateName/, '模式侧必须取模板详情（清单不含 prompt 正文）')
+  // 两层同名时模板必须按**它自己那一层**取：只传名字会让「以全局那份为模板」复制到项目级的内容。
+  assert.match(sm, /onLoadTemplate\(templateName, templateScope\)/,
+    '模板必须按它自己所在的层取（两层同名时按名取会拿到另一层的内容）')
   assert.match(sm, /已改为从零开始新建/, '取模板失败必须如实提示，不得静默生成空正文副本')
 })
 

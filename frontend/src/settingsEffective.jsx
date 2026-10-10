@@ -33,7 +33,14 @@ export function EffectivePanel({
   onRefresh,
   onRefreshLabel = '刷新',
 }) {
-  const [open, setOpen] = useState(true)
+  // **默认折叠**（2026-10-10 改）：展开时它会列出每一个被放行的工具，而 MCP 一装就是几百条
+  // ——实测「扩展能力（370）」一组单独占 11322px，把整个编辑页从 845px 撑到 12109px
+  // （要看完整页得滚 14 屏）。而这块面板的**核心信息是数量**（放行几项 / 拦下几项），
+  // 逐条清单只在核对具体某个工具名时才需要，那时再展开。
+  const [open, setOpen] = useState(false)
+  // 展开到哪一组（`null` = 全部收起）。逐组展开而不是一次铺开：即使展开，
+  // 用户也只看到自己要看的那一组，不会重新掉回一万像素的清单里。
+  const [openGroup, setOpenGroup] = useState(null)
   const allowed = Array.isArray(effective?.allowed) ? effective.allowed : []
   const blocked = Array.isArray(effective?.blocked) ? effective.blocked : []
   const universe = useMemo(() => universeOf(effective), [effective])
@@ -59,6 +66,12 @@ export function EffectivePanel({
         <button type="button" className="btn small" disabled={busy}
           onClick={() => onRefresh()}>{busy ? '读取中…' : onRefreshLabel}</button>
       </div>
+      {/* 折叠时也要能回答「总共放行多少」——只留一个开关而没有数字等于把面板变成摆设。 */}
+      {effective && !open && (
+        <p className="hint modes-effective-summary" style={{ marginTop: 4 }}>
+          {effectiveSummary(effective)}
+        </p>
+      )}
       {!open ? null : !effective ? (
         <p className="hint">
           {hint || '尚未读取。点「刷新」按已保存的定义算一遍实际会下发哪些工具。'}
@@ -98,15 +111,23 @@ export function EffectivePanel({
             <div className="modes-effective-groups">
               {groups.map((g) => (
                 <div key={g.group} className="modes-effective-group">
-                  <div className="mf-title">{g.group}（{g.items.length}）</div>
-                  <div className="tool-policy-list">
-                    {g.items.map((t) => (
-                      <span key={t.name} className="modes-effective-chip"
-                        title={SOURCE_LABEL[t.source] || t.source}>
-                        {t.name}
-                      </span>
-                    ))}
-                  </div>
+                  {/* 逐组展开：一组可能几百条（MCP），全铺开就把页面撑成万像素。
+                      组头本身就是那个「要不要看」的开关，数字常显。 */}
+                  <button type="button" className="mf-title modes-effective-grouphead"
+                    aria-expanded={openGroup === g.group}
+                    onClick={() => setOpenGroup((cur) => (cur === g.group ? null : g.group))}>
+                    {openGroup === g.group ? '▾' : '▸'} {g.group}（{g.items.length}）
+                  </button>
+                  {openGroup === g.group && (
+                    <div className="tool-policy-list">
+                      {g.items.map((t) => (
+                        <span key={t.name} className="modes-effective-chip"
+                          title={SOURCE_LABEL[t.source] || t.source}>
+                          {t.name}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

@@ -13,6 +13,7 @@ import {
   scopeOfSource,
   skillsDraft,
   modeDraftFrom,
+  modesPayloadRows,
   editableInScope,
   classifyEntry,
   isWildcardEntry,
@@ -446,3 +447,23 @@ for (const [name, fn] of cases) {
 }
 console.log(failed ? `\\n${failed} 个用例失败` : `\\n全部 ${cases.length} 个用例通过`)
 process.exit(failed ? 1 : 0)
+
+t('modesPayloadRows：生效清单 + 被覆盖的那一层，两者都要列出', () => {
+  // 后端 `modes` 是**层叠去重**的（一个名字只出现生效的那一条），`covered` 是被压住的同名定义。
+  // 不合并的后果：被压住那份在界面上整条不可见（磁盘上还在、别的 cwd 里还会生效），
+  // 用户不知道它存在、也就不会去删它。
+  const payload = {
+    modes: [{ name: 'dup', source: 'workspace', file: 'D:/w/.coder/modes/dup/mode.md' }],
+    covered: [{ name: 'dup', source: 'global', file: 'C:/d/modes/dup/mode.md', covered: true }],
+  }
+  const rows = modesPayloadRows(payload)
+  assert.equal(rows.length, 2, '同名两层必须都列出')
+  assert.deepEqual(rows.map((r) => r.source), ['workspace', 'global'])
+})
+
+t('modesPayloadRows：缺 covered 字段（旧后端）不炸，按空处理', () => {
+  const rows = modesPayloadRows({ modes: [{ name: 'a', source: 'builtin' }] })
+  assert.equal(rows.length, 1)
+  assert.deepEqual(modesPayloadRows({}), [], '整个响应缺失时给空数组，不给 undefined')
+  assert.deepEqual(modesPayloadRows(null), [])
+})

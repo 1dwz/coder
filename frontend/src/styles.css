@@ -2098,41 +2098,36 @@ button.pk-foot:hover { color: var(--accent); }
 .catalog-item .dot { flex: none; }
 
 /* 模式 / 子代理分区（「设置 → 模式」「设置 → 子代理」）：
-   列表视图（扁平列表，每行右侧「编辑 / 删除」）+ **全屏编辑页**（左上角返回）两级。
-   两个分区共用同一套类名与共享组件，见 frontend/src/settingsSplit.jsx。 */
+   列表 = 「自定义 / 内置·只读」两节（层降级为行内小徽标）+ 编辑页（单栏紧凑，左上角返回）两级。
+   两个分区共用同一套类名与共享组件，见 frontend/src/settingsSplit.jsx。
+   2026-10-11 第四次重写：旧的「按层三组 + 两栏编辑页」样式已整份删除。 */
 .modes-section { display: block; }
 /* 列表视图：单列、限宽，避免超宽屏下一行拉到屏幕两端（读起来要来回扫）。 */
-.modes-listview { max-width: 980px; }
-/* 「模式 / 子代理」两分区共用的作用域切换（组件在 settingsScope.jsx）。
-   旧形态是两个同色 .btn 并排，选中态只差一层渐变背景（.btn.primary），实测用户看不出
-   当前是哪个作用域 —— 因此这里给每个选项加一行「它是哪一层」，选中态同时改边框、底色与标题色。
-   窄屏下允许换行（遵循窄屏布局守卫：不写死宽度）。 */
-.modes-scope { margin-bottom: 8px; }
-.modes-scope-cap {
-  display: flex; flex-direction: column; gap: 1px;
-  color: var(--text-dim); font-size: 12px; font-weight: 600; margin-bottom: 4px;
+.modes-listview { max-width: 860px; }
+/* 新建定义时的保存位置：一行分段选择，不做两张高卡片。
+   「项目 / 全局」只是落点，当前解释收在标题行；选择项只保留名称和短说明，视觉不会压过名字输入。 */
+.modes-scope { margin-bottom: 14px; }
+.modes-scope-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+.modes-scope-cap { color: var(--text-dim); font-size: 12px; font-weight: 650; }
+.modes-scope-current { color: var(--text-faint); font-size: 11px; }
+.modes-scope-switch {
+  display: inline-flex; max-width: 100%; overflow: hidden;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--panel);
 }
-.modes-scope-now { color: var(--text-faint); font-size: 11px; font-weight: 400; }
-.modes-scope-switch { display: flex; gap: 6px; flex-wrap: wrap; }
 .modes-scope-btn {
-  flex: 1 1 88px; min-width: 0; display: flex; flex-direction: column; gap: 1px;
-  padding: 6px 9px; border: 1px solid var(--border); border-radius: 8px;
-  background: var(--panel-2); color: var(--text-dim); cursor: pointer; text-align: left;
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+  padding: 7px 11px; border: 0; border-right: 1px solid var(--border-soft);
+  background: transparent; color: var(--text-faint); cursor: pointer; font: inherit; text-align: left;
 }
-.modes-scope-btn b { font-size: 12.5px; font-weight: 600; }
-.modes-scope-btn small { font-size: 10.5px; color: var(--text-faint); white-space: nowrap; }
-.modes-scope-btn:hover { border-color: var(--accent); color: var(--text); }
-.modes-scope-btn.on {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--text);
-}
-.modes-scope-btn.on b { color: var(--accent); }
-.modes-scope-btn.on small { color: var(--text-dim); }
-.modes-scope-hint { margin: 6px 0 8px; font-size: 11px; overflow-wrap: anywhere; }
-/* 层徽标三色：项目级（蓝）/ 全局（紫）/ 非当前层（琥珀），内置保持中性灰。
-   三者此前都是 `.badge ok`，而 `.badge.ok` 在样式表里没有规则 —— 项目级与全局因此
-   完全同色，用户看不出某条定义属于哪一层。 */
+.modes-scope-btn:last-child { border-right: 0; }
+.modes-scope-btn b { font-size: 12px; font-weight: 600; }
+.modes-scope-btn small { color: inherit; font-size: 10.5px; white-space: nowrap; }
+.modes-scope-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .55; flex: none; }
+.modes-scope-btn:hover:not(:disabled) { background: var(--panel-2); color: var(--text-dim); }
+.modes-scope-btn.on { background: color-mix(in srgb, var(--accent) 16%, var(--panel-2)); color: var(--accent); }
+.modes-scope-btn:disabled { cursor: not-allowed; opacity: .48; }
+/* 层徽标三色（编辑页顶栏用）：项目级（蓝）/ 全局（紫）。列表行内的小层标记用更轻的
+   `.modes-tier`（见上）；这两个带色徽标只出现在「这条定义属于哪一层」的强结论处。 */
 .badge.scope-project {
   background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent);
 }
@@ -2142,10 +2137,8 @@ button.pk-foot:hover { color: var(--accent); }
 .badge.scope-other {
   background: color-mix(in srgb, #e0b341 20%, transparent); color: #e0b341;
 }
-/* 列表工具条：筛选框 + 新建按钮（作用域切换不在这里——它决定保存/删除写哪一层，
-   放在编辑页顶部紧挨那几个动作，见 .modes-editorbar 下方）。 */
-.modes-listbar { margin: 10px 0 8px; }
-.modes-listbar-row { display: flex; align-items: center; gap: 6px; }
+/* 列表工具条：筛选框 + 新建按钮。 */
+.modes-listbar { margin: 10px 0 8px; display: flex; align-items: center; gap: 6px; }
 .modes-filter {
   flex: 1 1 auto; min-width: 0;
   background: var(--panel); border: 1px solid var(--border); color: var(--text);
@@ -2154,29 +2147,21 @@ button.pk-foot:hover { color: var(--accent); }
 .modes-filter:focus { border-color: var(--accent); }
 .modes-filter::placeholder { color: var(--text-faint); }
 .modes-filter-clear { margin-left: 6px; flex: none; }
-.modes-listbar-meta {
-  display: flex; align-items: center; gap: 6px; margin-top: 5px;
-  color: var(--text-faint); font-size: 11px;
-}
-.modes-filter-on {
-  background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent);
-  border-radius: 20px; padding: 0 6px; font-size: 10px;
-}
+/* 旧版「写入此层」组头标记（mg-write）与旧分组头布局已随三组形态删除；
+   两节形态的组头只有 名字 + 计数 + 可选备注。 */
 .modes-list { display: flex; flex-direction: column; gap: 4px; }
-/* 清单按层分组：组头写明这一组是哪一层，当前作用域那一组标「写入此层」。
-   只在行末挂徽标是不够的——用户扫一眼看到的仍只是一串名字。 */
 .modes-group { display: flex; flex-direction: column; gap: 4px; }
 .modes-group-head {
-  display: flex; align-items: center; gap: 5px;
-  margin: 12px 0 2px; color: var(--text-dim); font-size: 11px; font-weight: 600;
+  display: flex; align-items: center; gap: 6px;
+  margin: 14px 0 4px; color: var(--text-dim); font-size: 11.5px; font-weight: 600;
 }
 .modes-group-head .mg-count {
   font-weight: 400; color: var(--text-faint); background: var(--panel-3);
   border-radius: 20px; padding: 0 6px; font-size: 10px;
 }
-.modes-group-head .mg-write { margin-left: auto; font-weight: 400; font-size: 10px; color: var(--accent); }
-.modes-group-empty { margin: 0; font-size: 11px; }
-/* 列表**行**：名字 + 徽标 + 一行描述，右侧「编辑 / 删除」两个按钮（与「模型」分区同形）。
+.modes-group-head .mg-note { margin-left: auto; font-weight: 400; font-size: 10.5px; color: var(--text-faint); }
+.modes-group-empty { margin: 2px 0; font-size: 11.5px; }
+/* 列表**行**：名字 + 层小徽标 + 一行描述，右侧「编辑 / 删除」两个按钮。
    行本身不是按钮——行里有两个真实动作，「点行」与「点删除」的语义会打架，
    而误点的后果不对称（编辑是可逆的，删除不是）。 */
 .modes-row {
@@ -2185,19 +2170,25 @@ button.pk-foot:hover { color: var(--accent); }
   background: var(--panel-2); transition: .15s;
 }
 .modes-row:hover { border-color: var(--border); background: var(--panel-3); }
-.modes-row.off-scope { opacity: .62; }
 .modes-row-main { flex: 1; min-width: 0; }
 .modes-row-name { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
 .modes-row-title {
   font-weight: 600; font-size: 13px; color: var(--text);
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* 行内层小徽标（项目级 / 全局 / 只读等）：比旧 .badge 更轻——它从「分组依据」降级成了
+   「辅助信息」，视觉权重必须跟着降，否则两节形态下它会与节标题打架。 */
+.modes-tier {
+  flex: none; padding: 0 6px; border-radius: 4px; font-size: 10px; line-height: 1.7;
+  color: var(--text-faint); background: var(--panel-3); white-space: nowrap;
+}
+.modes-tier.is-muted { color: #e0b341; background: color-mix(in srgb, #e0b341 14%, transparent); }
 .modes-row-sub {
   margin-top: 2px; color: var(--text-faint); font-size: 11.5px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .modes-row-actions { display: flex; gap: 6px; flex: none; }
-/* 行内删除二次确认：贴在所确认的那一行下面（用行名判定，不会跟错行）。 */
+/* 行内删除二次确认：贴在所确认的那一行下面（用行键判定，不会跟错行）。 */
 .modes-row-confirm {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   margin: -1px 0 2px; padding: 8px 12px;
@@ -2209,17 +2200,43 @@ button.pk-foot:hover { color: var(--accent); }
   border: 1px solid var(--border); border-radius: 10px; padding: 10px;
   background: var(--panel-2); margin-bottom: 8px;
 }
-.modes-new-form label { display: block; color: var(--text-dim); font-size: 12px; }
-.modes-new-form label > span { display: block; margin-bottom: 4px; }
+.modes-new-form label, .modes-new-field { display: block; color: var(--text-dim); font-size: 12px; }
+.modes-new-form label > span, .modes-new-field > span { display: block; margin-bottom: 5px; font-weight: 600; }
 .modes-new-form input { width: 100%; box-sizing: border-box; }
-.modes-new-form small { display: block; color: var(--text-faint); font-size: 11px; margin-top: 4px; line-height: 1.45; }
-.modes-new-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.modes-new-form small { display: block; color: var(--text-faint); font-size: 11px; margin-top: 5px; line-height: 1.45; }
+/* 模板选择器：用深色自绘弹层代替原生 select，防止系统白底菜单打断设置页的层次。 */
+.definition-picker { position: relative; }
+.definition-picker-btn {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel); color: var(--text-dim); cursor: pointer; font: inherit; text-align: left;
+}
+.definition-picker-btn:hover, .definition-picker-btn.open { border-color: var(--accent); color: var(--text); }
+.definition-picker-value { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.definition-picker-chevron { color: var(--text-faint); font-size: 15px; line-height: 1; }
+.definition-picker-pop {
+  position: absolute; left: 0; right: 0; top: calc(100% + 5px); z-index: 45;
+  max-height: 280px; overflow-y: auto; padding: 5px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow);
+}
+.definition-picker-head { padding: 5px 7px 6px; color: var(--text-faint); font-size: 10.5px; font-weight: 650; }
+.definition-picker-item {
+  display: flex; flex-direction: column; gap: 2px; width: 100%; padding: 7px 8px;
+  border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text-dim);
+  cursor: pointer; font: inherit; text-align: left;
+}
+.definition-picker-item:hover { background: var(--panel-2); color: var(--text); }
+.definition-picker-item.active { border-color: var(--border); background: var(--panel-3); color: var(--text); }
+.definition-picker-name { font-size: 12.5px; font-weight: 600; }
+.definition-picker-meta { color: var(--text-faint); font-size: 10.5px; line-height: 1.35; }
+.modes-new-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 
-/* 编辑页顶栏：左上角「← 返回」+ 面包屑（主界面 › 设置 › 名字）+ 右侧徽标。
-   全屏页必须有明确的退出口，且位置固定——这是「三层导航」得以成立的那一步。 */
+/* 编辑页顶栏：左上角「← 返回」+ 定义名 + 右侧徽标。
+   全屏页必须有明确的退出口，且位置固定。面包屑（主界面 › 设置 › 名字）已删：
+   返回按钮 + 顶栏名字已足够定位，三层文字只占宽度不添信息。 */
 .modes-editorbar {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
-  padding: 0 0 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border-soft);
+  padding: 0 0 12px; margin-bottom: 14px; border-bottom: 1px solid var(--border-soft);
 }
 .modes-back {
   display: inline-flex; align-items: center; gap: 6px; flex: none;
@@ -2227,40 +2244,43 @@ button.pk-foot:hover { color: var(--accent); }
   background: var(--panel-2); color: var(--text-dim); cursor: pointer; font-size: 12.5px;
 }
 .modes-back:hover { border-color: var(--accent); color: var(--text); }
-.modes-crumbs {
-  display: flex; align-items: center; gap: 6px; min-width: 0;
-  color: var(--text-faint); font-size: 12.5px;
+.modes-editorbar-name {
+  font-size: 14.5px; font-weight: 700; color: var(--text);
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.modes-crumbs b { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.modes-crumbs .sep { opacity: .5; }
 .modes-editorbar .spacer { flex: 1; }
-/* 编辑页主体：左字段卡片栈 + 右只读侧栏（生效预览）。窄屏折成上下排布。 */
-.modes-editorbody { display: block; }
-.modes-editorcols { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
-.modes-editorfields { flex: 1 1 420px; min-width: 0; }
-.modes-editoraside { flex: 0 0 320px; min-width: 260px; }
-/* 编辑器字段卡片：把「身份 / 能力 / 指令」三类字段在视觉上分开。
-   一屏到底的纵向表单里三类字段等权重，扫不出重点（本次重设计针对的第三处问题）。 */
-.modes-card {
-  border: 1px solid var(--border-soft); border-radius: 11px;
-  background: var(--panel-2); padding: 12px 14px; margin-bottom: 12px;
+/* 编辑页主体：单栏（不再有左右两栏；生效预览折叠在页底）。 */
+.modes-editorbody { display: block; max-width: 860px; }
+/* 单栏分节：小节标题 + 说明 + 内容；不做卡片边框（分节靠标题与间距区分）。 */
+.modes-field { margin-bottom: 18px; }
+.modes-field-title {
+  font-size: 12.5px; font-weight: 700; color: var(--text);
+  margin-bottom: 6px; padding-bottom: 4px; border-bottom: 1px solid var(--border-soft);
 }
-.modes-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.modes-card-title { font-size: 12.5px; font-weight: 700; color: var(--text); }
-.modes-card-hint { margin: 4px 0 8px; font-size: 11.5px; }
-/* 卡片内的字段标签沿用 `.settings-form label` 的既有形态；这里只补间距，
-   避免首个子元素在卡片顶部贴边。 */
-.modes-card > label { display: block; margin-top: 10px; }
-.modes-card > label:first-of-type { margin-top: 0; }
-.modes-card > p { margin-top: 6px; }
-.modes-card .modes-chk { margin-top: 0; }
+.modes-field-hint { margin: 0 0 8px; font-size: 11.5px; }
+.modes-tiny { font-size: 11px; margin: 4px 0 0; }
+.modes-select {
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  border-radius: 8px; padding: 7px 9px; outline: none; font-size: 12.5px;
+  max-width: 100%;
+}
+.modes-select:focus { border-color: var(--accent); }
+/* 工具白名单摘要条：默认收起，点开才渲染选择器（几百条工具行不能默认铺开）。 */
+.modes-tools-toggle { margin-top: 8px; }
+.modes-tools-toggle-btn { margin-bottom: 8px; }
 .modes-chk {
-  display: flex !important; align-items: flex-start; gap: 8px;
-  padding: 6px 0; color: var(--text-dim); font-size: 12.5px;
+  display: flex !important; align-items: center; gap: 8px;
+  padding: 5px 0; color: var(--text-dim); font-size: 12.5px;
 }
-.modes-chk input { width: auto !important; margin: 2px 0 0 !important; accent-color: var(--accent); flex: none; }
-.modes-chk small { display: block; color: var(--text-faint); font-size: 11px; line-height: 1.45; margin-top: 2px; }
+.modes-chk input { width: auto !important; margin: 0 !important; accent-color: var(--accent); flex: none; }
+.modes-chk b { color: var(--text); font-weight: 600; }
 .modes-block { margin-top: 14px; }
+/* 层只读结论行（编辑页正文第一行）：轻量、不带边框。 */
+.modes-layer-line { margin: 0 0 14px; font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere; }
+.modes-layer-line-inner { color: var(--text-dim); }
+.modes-layer-line-inner b { color: var(--text); }
+.modes-layer-line-inner code { font-size: 11px; color: var(--text-faint); word-break: break-all; }
+.modes-layer-line-note { color: var(--text-faint); font-size: 11.5px; }
 /* 生效预览：它是**只读读数**，与可编辑控件在视觉上分开（左侧竖线 + 次级背景），
    否则用户会以为那几个数字/清单也能点。 */
 .modes-effective {
@@ -2278,6 +2298,16 @@ button.pk-foot:hover { color: var(--accent); }
 .modes-effective-toggle:hover { color: var(--accent); }
 .modes-effective-groups { margin-top: 8px; }
 .modes-effective-group { margin-bottom: 8px; }
+/* 组头是**按钮**（逐组展开）：一组可能几百条（MCP），全铺开就把编辑页撑成万像素
+   ——实测「扩展能力（370）」单组 11322px，整页 12109px 而可视只有 845px。
+   折叠后核心信息（放行几项 / 拦下几项、每组几条）仍然常显。 */
+.modes-effective-grouphead {
+  background: none; border: 0; padding: 2px 0; cursor: pointer;
+  color: var(--text-dim); font: inherit; font-size: 11.5px; font-weight: 600;
+  text-align: left;
+}
+.modes-effective-grouphead:hover { color: var(--accent); }
+.modes-effective-summary { overflow-wrap: anywhere; }
 .modes-effective-chip {
   display: inline-block; margin: 0 6px 4px 0; padding: 1px 7px;
   border: 1px solid var(--border); border-radius: 999px;
@@ -2372,13 +2402,12 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .modes-info { color: var(--text-dim) !important; }
 .modes-info b { color: var(--text); }
-/* 编辑页底部动作条：主按钮（保存）在左、破坏性动作（删除）在右。
-   编辑页很长（多个字段卡片），保存入口不能要求用户滚到最底才找到 —— 因此它吸在底部。
-   仍在正常文档流内（不是 position:fixed）：父容器 `.settings-panel` 负责滚动，
-   fixed 会让它盖住内容且在窄屏上与输入区打架。 */
+/* 底部动作条：主按钮（保存）在左、破坏性动作（删除）在右。
+   仍在正常文档流内（不是 position:fixed）：父容器 `.settings-panel` 负责滚动。 */
 .modes-actions {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   margin-top: 16px; padding: 12px 0 0; border-top: 1px solid var(--border-soft);
+  max-width: 860px;
 }
 .modes-actions .spacer { flex: 1; }
 .modes-err { color: var(--danger, #ff6b6b) !important; }

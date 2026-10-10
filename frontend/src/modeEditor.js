@@ -339,3 +339,22 @@ export function modeDraftFrom(template, name) {
 // `effectiveSummary` / `universeOf`）已迁到 **`toolPreview.js`**：模式与子代理类型两个端点
 // 共用同一份判据，两份必然漂移。这里不再转发它们——转发层会让 `import` 来源出现两个入口，
 // 而「从哪导入」这件事一旦不唯一，下一个人就会照就近的那个抄。
+
+/// `GET /api/modes` 响应 → 界面要渲染的条目数组。
+///
+/// 把 `covered` 与 `modes` **合并**是一条有意为之的规则，不是顺手拼接：
+///
+/// - `modes` 是**层叠去重**的结果（项目级覆盖全局、两者都覆盖内置），一个名字只出现一次；
+/// - `covered` 是被压住的那些同名定义。它们**仍在磁盘上**，仍能按 `scope` 精准寻址与删除，
+///   却不在层叠结果里——不列出来的后果是用户**不知道它存在**（也就不会去删它），
+///   而它会在别的 cwd 里突然又生效。
+///
+/// 因此两处消费点都走本函数（列表刷新与 PUT/DELETE 回填），不得各写一遍 `r.modes`：
+/// 回填处若漏了 `covered`，症状是**保存一次之后那些行从界面上消失**（磁盘上还在）。
+///
+/// 取不到 `covered`（旧后端、字段缺失）时按空数组处理——不是错误，只是少显示几条。
+export function modesPayloadRows(payload) {
+  const live = Array.isArray(payload?.modes) ? payload.modes : []
+  const covered = Array.isArray(payload?.covered) ? payload.covered : []
+  return [...live, ...covered]
+}

@@ -25,7 +25,7 @@ import {
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import { modeSelectorState, selectValueFor, modePayload } from './runModes.js'
 import { errorMessage } from './toolsCatalog.js'
-import { modePanelState } from './modeEditor.js'
+import { modePanelState, modesPayloadRows } from './modeEditor.js'
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
 import { shouldProbe, probeAction } from './sessionGone.js'
@@ -816,11 +816,14 @@ export default function App() {
     setModeEffective(null)
     setModeErr('')
     setModeSaved('')
-    if (!cwd) { setModes([]); setModeGlobalDir(''); return }
+    // **不再因 cwd 为空而清空清单**（2026-10-10 改）：`/api/modes` 不带 cwd 也返回
+    // 内置 + 全局两层。旧实现这里 `setModes([])` 直接返回，于是「没打开任务时」
+    // 设置页永远只有一句「先打开任务」——前面几轮重做列表/两栏/三层导航用户全都没看见。
     setModeBusy('load')
     try {
       const r = await getModes(cwd)
-      setModes(Array.isArray(r?.modes) ? r.modes : [])
+      // 生效清单 + **被更高优先层覆盖的那一份**（见 `modesPayloadRows` 的说明）。
+      setModes(modesPayloadRows(r))
       // 全局层落点由后端下发（不硬编码数据目录），供作用域提示与新建路径展示用。
       setModeGlobalDir(typeof r?.global_dir === 'string' ? r.global_dir : '')
     } catch (e) {
@@ -834,13 +837,19 @@ export default function App() {
   }
 
   /// 读取单个模式的完整详情（含 prompt 正文）。编辑器初始化用。
-  const loadMode = async (name) => {
+  ///
+  /// `scope` 是该条定义**自己所在的层**：两层同名时按名读只能拿到此刻生效的那一份
+  /// （项目级优先），于是「点全局那行的编辑」会加载到项目级的内容——用户既改不到、
+  /// 也看不到自己要点的那条。传了 scope 就精确读该层。
+  /// **内置层例外**（与 `loadAgent` 同一处修复）：内置定义没有层文件，
+  /// 传 `project` 在无工作区会话下会吃一个「需要 cwd」的 400——不带 scope 读生效层。
+  const loadMode = async (name, scope) => {
     const cwd = currentCwdRef.current || ''
-    if (!cwd || !name) return
+    if (!name) return
     setModeErr('')
     setModeSaved('')
     try {
-      const r = await getMode(cwd, name)
+      const r = await getMode(cwd, name, scope === 'project' || scope === 'global' ? scope : '')
       setModeCurrent(r)
       // 顺带算一遍生效预览：它按**已保存的**定义计算，与详情同一个来源，因此不会出现
       // 「编辑器显示 A、预览算的是 B」。失败不阻断详情（预览是辅助信息，不是编辑的前提）。
@@ -866,7 +875,6 @@ export default function App() {
     } catch (e) {
       // 预览失败不写全局错误条（会与保存/删除的错误混在一起）：清空并让面板显示「尚未读取」。
       setModeEffective(null)
-      setModeErr(errorMessage(e, '生效预览读取失败'))
     } finally {
       setModePreviewBusy(false)
     }
@@ -877,10 +885,12 @@ export default function App() {
   /// 为什么不能复用 `loadMode`：那个会把详情写进 `modeCurrent`，于是「正在编辑的那个模式」
   /// 会被模板的内容顶掉。列表行也不能替代它：`GET /api/modes` 刻意不返回 `prompt` 正文
   /// （只给 `has_prompt`），拿列表行当模板会得到一个正文被静默清空的副本。
-  const fetchModeTemplate = async (name) => {
+  const fetchModeTemplate = async (name, scope) => {
     const cwd = currentCwdRef.current || ''
-    if (!cwd || !name) return null
-    return getMode(cwd, name)
+    if (!name) return null
+    // 模板按它**自己那一层**取：同名两层时按名读会拿到生效的那一份，
+    // 于是「以全局那份为模板」实际复制的是项目级的内容（用户无从察觉）。
+    return getMode(cwd, name, scope)
   }
 
   /// 保存模式（新建或编辑；后端整份覆盖该层级的 .md）。`scope` 决定写哪一层（缺省项目级）。
@@ -895,9 +905,11 @@ export default function App() {
     setModeSaved('')
     try {
       const r = await putMode(cwd, name, payload, scope)
-      if (Array.isArray(r?.modes)) setModes(r.modes)
-      // 回填当前详情（保留服务端算出来的字段：file / source / 内部字段）
-      const fresh = await getMode(cwd, name)
+      setModes(modesPayloadRows(r))
+      // 回填当前详情（保留服务端算出来的字段：file / source / 内部字段）。
+      // **按刚写入的那一层读回**：两层同名时按名读会拿到另一层的内容，
+      // 于是「保存全局那份」之后编辑器显示的是项目级那份——界面与磁盘因此分叉。
+      const fresh = await getMode(cwd, name, scope)
       setModeCurrent(fresh)
       // 保存后立即重算预览：面板显示的必须是**刚落盘**那一份定义算出来的结果
       // （否则用户改完白名单看不到效果变化，只能靠猜）。
@@ -922,7 +934,7 @@ export default function App() {
     setModeSaved('')
     try {
       const r = await deleteMode(cwd, name, scope)
-      if (Array.isArray(r?.modes)) setModes(r.modes)
+      setModes(modesPayloadRows(r))
       setModeCurrent(null)
       // 定义没了，预览也要跟着消失（留着会显示一份已不存在的定义的读数）
       setModeEffective(null)
@@ -950,7 +962,8 @@ export default function App() {
     setAgentEffective(null)
     setAgentErr('')
     setAgentSaved('')
-    if (!cwd) { setAgentList([]); setAgentGlobalDir(''); setAgentShadowed([]); return }
+    // **不再因 cwd 为空而清空清单**（与 `loadModes` 同一处修改）：`/api/agents` 不带 cwd
+    // 也返回内置 + 全局两层，故「没打开任务」时照样能看、能改全局定义。
     setAgentBusy('load')
     try {
       const r = await getAgentsByCwd(cwd)
@@ -969,13 +982,17 @@ export default function App() {
   }
 
   /// 读取单个类型的完整详情（含 instructions 正文）。编辑器初始化用。
-  const loadAgent = async (name) => {
+  ///
+  /// `scope` 是该条定义**自己所在的层**（理由同 `loadMode`：两层同名时按名读会拿到另一层的内容）。
+  /// **内置层例外**：内置定义没有层文件，`scope` 只认 project/global，传 `builtin`/`project`
+  /// 在无工作区会话下会吃一个「需要 cwd」的 400——内置条目直接不带 scope（读生效层那份）。
+  const loadAgent = async (name, scope) => {
     const cwd = currentCwdRef.current || ''
-    if (!cwd || !name) return
+    if (!name) return
     setAgentErr('')
     setAgentSaved('')
     try {
-      const r = await getAgent(cwd, name)
+      const r = await getAgent(cwd, name, scope === 'project' || scope === 'global' ? scope : '')
       setAgentCurrent(r)
       // 顺带算一遍生效预览（只读端点）：这个类型的 `tools`（**真门禁**）实际拦住了什么。
       // 与详情同一个来源、同一次刷新，因此不会出现「编辑器显示 A、预览算的是 B」。
@@ -999,8 +1016,8 @@ export default function App() {
       const r = await getAgentEffective(cwd, name)
       setAgentEffective(r)
     } catch (e) {
+      // 预览失败不写全局错误条（与模式侧同口径）：清空并让面板显示「尚未读取」。
       setAgentEffective(null)
-      setAgentErr(errorMessage(e, '生效预览读取失败'))
     } finally {
       setAgentPreviewBusy(false)
     }
@@ -1031,7 +1048,9 @@ export default function App() {
       const r = await putAgent(cwd, name, payload, scope)
       if (Array.isArray(r?.agents)) setAgentList(r.agents)
       if (Array.isArray(r?.shadowed)) setAgentShadowed(r.shadowed)
-      const fresh = await getAgent(cwd, name)
+      // **按刚写入的那一层读回**：两层同名时按名读会拿到生效的那一份，
+      // 于是「保存全局那份」之后编辑器显示的是项目级那份——界面与磁盘因此分叉。
+      const fresh = await getAgent(cwd, name, scope)
       setAgentCurrent(fresh)
       // 保存后立即重算预览：面板显示的必须是**刚落盘**那一份定义算出来的结果。
       loadAgentEffective(name)
@@ -1838,7 +1857,7 @@ export default function App() {
     // 与工具清单同一个代际判据：过期响应必须丢弃，否则上一个工作区的模式会盖掉当前会话的。
     getModes(session.cwd).then((r) => {
       if (sessionEpochRef.current !== epoch) return
-      setModes(Array.isArray(r?.modes) ? r.modes : [])
+      setModes(modesPayloadRows(r))
     }).catch(() => {
       if (sessionEpochRef.current === epoch) setModes([])
     })

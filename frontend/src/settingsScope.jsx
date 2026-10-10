@@ -1,67 +1,136 @@
-// 设置页「作用域切换」控件 —— 「模式」与「子代理」两个分区**共用同一个组件**。
+// 「层（项目级 / 全局）」在两个分区里的两种呈现 —— 设置页「模式」与「子代理」共用同一份。
 //
-// 为什么必须共用：两处的作用域语义完全一致（决定新建 / 保存 / 删除写哪一层，两层文件互不自动
-// 迁移），而各写一份的既成事实已经漂移（两处的按钮文案与提示行写法不同），漂移的症状是
+// 层是**定义自己的属性**：已有定义只显示它属于哪一层（`LayerTag`，只读结论），
+// 只有**新建**时它才是一个选择（`ScopePicker`，住在新建表单里）。
+// 旧实现把它做成编辑器顶部常驻开关的教训见 scopeGroups.js 头部，此处不再重复。
+//
+// 为什么仍要共用：两个分区的层语义完全一致（项目级优先于全局、两层文件互不自动迁移），
+// 各写一份的既成事实已经漂移过（两处按钮文案与提示行写法不同），症状是
 // 「同一件事在两个分区长得不一样」——用户在一页学会的操作搬到另一页就不认得了。
-//
-// 为什么形态要这么重：旧实现是两个同色的 `.btn small` 并排，选中态只差一层渐变背景
-// （`.btn.primary`），实测用户看不出当前是哪个作用域，也看不出列表里哪条属于哪一层。
-// 现在把两件事摆在明面上：
-//   ① 每个选项自带一句「它是哪一层」（本工作区 / 所有工作区），不必去猜「项目级」是什么范围；
-//   ② 选中态有边框 + 底色 + 彩色标题，并在上面一行写出「新建 / 保存 / 删除都作用在：X」，
-//      下面一行给出**真实落点目录**（全局层由服务端下发，不硬编码数据目录）。
-import React from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 
 /// 两个作用域选项。`key` 就是写侧接口的 `scope` 参数（`project` 缺省 / `global`）。
 export const SCOPE_OPTIONS = [
-  { key: 'project', label: '项目级', note: '本工作区' },
-  { key: 'global', label: '全局', note: '所有工作区' },
+  { key: 'project', label: '项目级', note: '只属于本工作区' },
+  { key: 'global', label: '全局', note: '所有工作区共用' },
 ]
 
-/// 作用域切换控件。`hint` 由调用方给（两层的落点目录不同，只有调用方知道）。
-export function ScopeSwitch({ scope, onChange, hint }) {
-  const current = SCOPE_OPTIONS.find((o) => o.key === scope) || SCOPE_OPTIONS[0]
+/// 只读的层标签：这条定义此刻住在哪一层（一行短文案，不是控件）。
+/// 要改另一层的那一份，就去列表里点那一行（每行都标着自己是哪一层）。
+export function LayerTag({ layer, file }) {
+  const opt = SCOPE_OPTIONS.find((o) => o.key === layer)
+  if (!opt) {
+    return <span className="modes-layer-line-inner">内置定义 · 无文件</span>
+  }
+  return (
+    <span className="modes-layer-line-inner">
+      保存到<b>{opt.label}</b>（{opt.note}）{file ? <code>{file}</code> : null}
+    </span>
+  )
+}
+
+/// 新建时的层选择器。**只在新建时出现**——已有定义的那一层是既成事实，不是选项。
+///
+/// `canWriteProject` 为假（没有工作区）时把项目级选项**禁用并说明原因**：
+/// 后端 `require_cwd` 会 400，界面先拦住并说清比让人填完整张表再吃 400 好。
+export function ScopePicker({ scope, onChange, canWriteProject = true }) {
   return (
     <div className="modes-scope">
-      <div className="modes-scope-cap">
-        <span>作用域</span>
-        <span className="modes-scope-now">
-          新建 / 保存 / 删除都作用在：{current.label}（{current.note}）
-        </span>
+      <div className="modes-scope-head">
+        <span className="modes-scope-cap">保存位置</span>
+        <span className="modes-scope-current">{SCOPE_OPTIONS.find((o) => o.key === scope)?.note}</span>
       </div>
-      <div className="modes-scope-switch" role="group" aria-label="作用域">
-        {SCOPE_OPTIONS.map((o) => (
-          <button
-            key={o.key}
-            type="button"
-            className={`modes-scope-btn ${o.key === scope ? 'on' : ''}`}
-            aria-pressed={o.key === scope}
-            onClick={() => onChange(o.key)}
-          >
-            <b>{o.label}</b>
-            <small>{o.note}</small>
-          </button>
-        ))}
+      <div className="modes-scope-switch" role="group" aria-label="保存位置">
+        {SCOPE_OPTIONS.map((o) => {
+          const blocked = o.key === 'project' && !canWriteProject
+          return (
+            <button
+              key={o.key}
+              type="button"
+              className={`modes-scope-btn ${o.key === scope ? 'on' : ''}`}
+              aria-pressed={o.key === scope}
+              disabled={blocked}
+              title={blocked ? '还没有打开任务，没有工作区可写（项目级定义落在 <工作区>/.coder/ 下）' : undefined}
+              onClick={() => onChange(o.key)}
+            >
+              <span className="modes-scope-dot" aria-hidden="true" />
+              <b>{o.label}</b>
+              <small>{blocked ? '需打开工作区' : o.note}</small>
+            </button>
+          )
+        })}
       </div>
-      {hint && <p className="hint modes-scope-hint">{hint}</p>}
     </div>
   )
 }
 
-/// 当前作用域与**详情所在层不一致**时的提示块 —— 「模式」与「子代理」两个分区共用。
-///
-/// 为什么值得单独抽出来：这段文案同时要回答三件事（它在哪一层 / 你现在在哪一层 / 下一步点哪里），
-/// 而它此前在两个分区里各写了一份、措辞已经不同。切层按钮切到的恒是**定义自己所在的那一层**，
-/// 因此「切过去」永远不会把定义写到别处；切层会清空选中，所以按钮刻意做成事后可恢复的一步。
-export function ScopeMismatchNotice({ layerName, scope, onJump }) {
-  const now = scope === 'global' ? '全局' : '项目级'
+/// 新建定义的模板选择器。浏览器原生 select 的菜单由系统绘制，在深色界面中会退回白底；
+/// 这里用同一套深色弹层供「模式 / 子代理」复用，并让每项能同时呈现名字和来源/限制。
+export function TemplatePicker({ value, onChange, items, itemKey, itemName, itemMeta, emptyLabel }) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef(null)
+  const selected = items.find((item) => itemKey(item) === value) || null
+
+  useEffect(() => {
+    if (!open) return undefined
+    const onPointerDown = (event) => {
+      if (ref.current && !ref.current.contains(event.target)) setOpen(false)
+    }
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
   return (
-    <span className="hint modes-warn">
-      这条定义在<strong>{layerName}</strong>层，当前作用域是<strong>{now}</strong>：
-      写回它必须切到它自己那一层（不会替你把定义搬到另一层）。
-      {onJump && (
-        <button type="button" className="btn small" onClick={onJump}>切到{layerName}编辑</button>
+    <div className="definition-picker" ref={ref}>
+      <button
+        type="button"
+        className={`definition-picker-btn ${open ? 'open' : ''}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((shown) => !shown)}
+      >
+        <span className="definition-picker-value">{selected ? itemName(selected) : emptyLabel}</span>
+        <span className="definition-picker-chevron" aria-hidden="true">⌄</span>
+      </button>
+      {open && (
+        <div className="definition-picker-pop" role="menu" aria-label="选择复制模板">
+          <div className="definition-picker-head">复制已有定义</div>
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={!selected}
+            className={`definition-picker-item ${!selected ? 'active' : ''}`}
+            onClick={() => { onChange(''); setOpen(false) }}
+          >
+            <span className="definition-picker-name">从零开始</span>
+            <span className="definition-picker-meta">{emptyLabel}</span>
+          </button>
+          {items.map((item) => {
+            const key = itemKey(item)
+            const active = key === value
+            return (
+              <button
+                type="button"
+                key={key}
+                role="menuitemradio"
+                aria-checked={active}
+                className={`definition-picker-item ${active ? 'active' : ''}`}
+                onClick={() => { onChange(key); setOpen(false) }}
+              >
+                <span className="definition-picker-name">{itemName(item)}</span>
+                <span className="definition-picker-meta">{itemMeta(item)}</span>
+              </button>
+            )
+          })}
+        </div>
       )}
-    </span>
+    </div>
   )
 }

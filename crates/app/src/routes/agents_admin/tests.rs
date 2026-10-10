@@ -1173,3 +1173,207 @@ fn 临时文件不会变成幽灵类型() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `GET /api/agents/:name?scope=` —— 两层同名时按 `scope` 精确读该层。
+///
+/// 与模式侧同一条理由（见 `modes_admin::tests::详情端点按scope精确读该层`）：按名读只能拿到
+/// 生效的那一份，于是「点全局那行的编辑」会加载到项目级的内容——用户既改不到也看不到自己要点的那条。
+///
+/// 反向对照：把 `get_agent` 里 `Some(raw)` 那一支改回 `crate::agents::find(&cwd, &name)`
+/// （即忽略 scope），本用例即红（读全局层拿到项目级的描述）。
+#[tokio::test]
+async fn 详情端点按scope精确读该层() {
+    let (state, dir) = st("get-agent-scope");
+    let cwd = dir.to_str().unwrap().to_string();
+    // 全局层隔离（数据目录指向临时目录），避免动到真实 %APPDATA%。
+    let gtmp = tmp_ws("get-agent-scope-global");
+    let guard = crate::paths::EnvGuard::lock_now();
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    std::env::set_var("CODER_DATA_DIR", gtmp.to_str().unwrap());
+    let _guard = guard.with_prev(prev);
+    let gdir = crate::paths::agents_dir();
+    std::fs::create_dir_all(&gdir).unwrap();
+
+    // 两层各写一份同名类型，描述不同。
+    let proj_dir = std::path::Path::new(&cwd).join(crate::agents::AGENTS_DIR);
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(
+        proj_dir.join("dup.md"),
+        "---\ndescription: 项目级那份\n---\n\n项目级正文",
+    )
+    .unwrap();
+    std::fs::write(
+        gdir.join("dup.md"),
+        "---\ndescription: 全局那份\n---\n\n全局正文",
+    )
+    .unwrap();
+
+    let read_desc = |res: Response| async move {
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["description"].as_str().unwrap().to_string()
+    };
+
+    // 不带 scope：返回此刻生效的那一份（工作区优先）。
+    let res = get_agent(
+        axum::extract::State(state.clone()),
+        AxumPath("dup".into()),
+        AxumQuery(proj_query(&cwd)),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        read_desc(res).await,
+        "项目级那份",
+        "不带 scope 时返回生效层"
+    );
+
+    // scope=global：精确读全局那一层。
+    let res = get_agent(
+        axum::extract::State(state.clone()),
+        AxumPath("dup".into()),
+        AxumQuery(scoped_query(&cwd, Some("global"))),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        read_desc(res).await,
+        "全局那份",
+        "scope=global 必须读到全局那一份，不得回落到生效层"
+    );
+
+    // scope=project：精确读项目级那一层。
+    let res = get_agent(
+        axum::extract::State(state.clone()),
+        AxumPath("dup".into()),
+        AxumQuery(scoped_query(&cwd, Some("project"))),
+    )
+    .await;
+    assert_eq!(read_desc(res).await, "项目级那份");
+
+    // 未知 scope → 400（不静默降级成缺省语义）。
+    let res = get_agent(
+        axum::extract::State(state.clone()),
+        AxumPath("dup".into()),
+        AxumQuery(scoped_query(&cwd, Some("bogus"))),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // 该层没有这份定义 → 404（不回落）。
+    let res = get_agent(
+        axum::extract::State(state.clone()),
+        AxumPath("dup".into()),
+        AxumQuery(AgentQuery {
+            cwd: String::new(),
+            session_id: String::new(),
+            scope: Some("project".into()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        StatusCode::BAD_REQUEST,
+        "scope=project 无 cwd 必须 400"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `scope=global` 读全局定义**不需要 cwd**：全局层不依赖工作区。
+/// 没有它，没打开任务时的设置页仍然没法编辑全局定义（那正是用户抱怨的场景）。
+#[tokio::test]
+async fn 读全局层不需要cwd() {
+    let (state, dir) = st("get-agent-scope-nocwd");
+    let gtmp = tmp_ws("get-agent-scope-nocwd-global");
+    let guard = crate::paths::EnvGuard::lock_now();
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    std::env::set_var("CODER_DATA_DIR", gtmp.to_str().unwrap());
+    let _guard = guard.with_prev(prev);
+    let gdir = crate::paths::agents_dir();
+    std::fs::create_dir_all(&gdir).unwrap();
+    std::fs::write(
+        gdir.join("globalonly.md"),
+        "---\ndescription: 只在全局\n---\n\n正文",
+    )
+    .unwrap();
+
+    let res = get_agent(
+        axum::extract::State(state),
+        AxumPath("globalonly".into()),
+        AxumQuery(AgentQuery {
+            cwd: String::new(),
+            session_id: String::new(),
+            scope: Some("global".into()),
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK, "读全局不得要求 cwd");
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["description"].as_str().unwrap(), "只在全局");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `GET /api/agents` **不带 cwd 也能列**（内置 + 全局两层）。
+///
+/// 这是「没打开任务时设置页可用」的前提：旧实现硬要求 cwd（400），于是「打开设置 → 子代理」
+/// 永远只有一句「先打开任务」——前面几轮重做列表/编辑页用户全都没看见。
+///
+/// 反向对照：把 `list_agents` 换回 `resolve_query_cwd`（两者都不给即 400）本用例即红。
+#[tokio::test]
+async fn 列清单不需要cwd() {
+    let (state, dir) = st("list-agents-nocwd");
+    let gtmp = tmp_ws("list-agents-nocwd-global");
+    let guard = crate::paths::EnvGuard::lock_now();
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    std::env::set_var("CODER_DATA_DIR", gtmp.to_str().unwrap());
+    let _guard = guard.with_prev(prev);
+    let gdir = crate::paths::agents_dir();
+    std::fs::create_dir_all(&gdir).unwrap();
+    std::fs::write(
+        gdir.join("globalonly.md"),
+        "---\ndescription: 只在全局\n---\n\n正文",
+    )
+    .unwrap();
+
+    let res = list_agents(
+        axum::extract::State(state),
+        AxumQuery(RulesQuery {
+            cwd: String::new(),
+            session_id: String::new(),
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK, "不带 cwd 也必须能列清单");
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let names: Vec<String> = v["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "globalonly"),
+        "全局那份必须在列: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == crate::agents::BUILTIN_GENERAL),
+        "内置类型必须在列"
+    );
+    // 项目级那一层没有工作区自然为空，不需要额外判据。
+    assert!(
+        !names.iter().any(|n| n == "projonly"),
+        "没有工作区时不该冒出项目级定义"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
