@@ -4,6 +4,7 @@
 - 判据:coder.exe 的 ParentProcessId 指向 RoboTask.exe;Get-ScheduledTask/Get-Service 搜不到不等于没有.
 - 不要手工替换/重启 coder.exe(会与 RoboTask 抢文件).
 - 替换生效:target\release\coder.exe 与 dist\coder\coder.exe 的 Get-FileHash 相等,且 Get-Process coder 的 StartTime ≈ .new 的 LastWriteTime.
+- **哈希相等只在「同一文件被复制」这一语境下有效,不代表「同一源码」**:Rust 构建非可复现,同源码两次 `cargo build --release` 产出的 PE 头 `TimeDateStamp`(偏移 0x88)不同,实测两份 22.1 MB 产物差 133 字节(0.0006%)、大小完全相同。因此**手工 `cargo build --release` 后再与 dist 比哈希必不相等**,别据此判定「没部署上」;要确认线上是否含当前源码,改为在两侧二进制里定位该源码特有的字符串并比对相同偏移处的字节。
 
 # check.ps1
 
