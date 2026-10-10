@@ -494,7 +494,8 @@ export const DEFAULT_BASE_URL = 'http://127.0.0.1:3099/v1'
 ///
 /// 判据必须与 `emptyModel()` 的默认值逐字段对齐：把「默认值」当成「用户没填」，
 /// 自动填充才敢写；一旦用户动过（哪怕改成 0 以外的任何值）就不再碰。
-/// 这条是「为空自动智能参数、输入覆盖自定义参数」的**唯一实现**。
+/// 这条是「为空自动智能参数、输入覆盖自定义参数」的**唯一实现**；
+/// 唯一的例外是 [`catalogWritable`]：目录自己刚写进去的值不算「用户动过」。
 export function blankField(model, field) {
   const m = model || {}
   switch (field) {
@@ -514,28 +515,81 @@ export function blankField(model, field) {
   }
 }
 
-/// 由目录条目算出**要填进草稿的字段**（只含空字段；没有可填的返回 `{}`）。
+/// 目录数据能写的字段（顺序固定，记账与写入共用这一份，避免两处各列一遍）。
+///
+/// 不含 `base_url`：它由 `catalogFill` 按「地址为空」单独填本机默认网关，
+/// 与目录内容无关，也没有「被后一条目录数据纠正」的需求。
+const AUTO_FIELDS = ['context_window', 'max_tokens', 'vision', 'thinking_map']
+
+/// 目录自动填写过的字段及其取值（`prev`）。
+///
+/// 存在的理由：`blankField` 只看「现在是不是空」，因此**先写进去的目录值会把后写的挡住**。
+/// 而 Model ID 是逐字符输入的，一个 id 的真前缀常常本身就是另一个真实 id——输入
+/// `GLM-5.3` 时，`GLM-5` 已经逐字相等并把**旧型号**的参数写了进去（实测 202752，
+/// 而 `GLM-5.3` 是 1000000），之后 `GLM-5.3` 的正确值因「字段不空」而永远进不来。
+/// 有 `prev` 就能分辨「这个值是目录写的」与「这个值是用户自己改的」：
+/// 前者允许被下一条目录数据覆盖，后者一个都不动。
+///
+/// 形态是 `{ 字段名: 写入值 }`，由 [`catalogAutoMark`] 产出（调用方持有的草稿之外的状态）。
+export function catalogWritable(model, field, prev) {
+  if (blankField(model, field)) return true
+  const wrote = prev ? prev[field] : undefined
+  // 值仍等于上次目录写入的那一个 ⇒ 用户没碰过，可以被新的目录数据纠正。
+  return wrote !== undefined && (model || {})[field] === wrote
+}
+
+/// 目录条目 → 它能提供的字段值（`{}` 表示这条数据给不出任何可写值）。
+///
+/// 「目录给 0 不写」在这里落一次：`0` 在 `context_window` / `max_tokens` 里是
+/// 「不限制 / 上游默认」这种**有语义的值**，与「目录没这个数据」不是一回事。
+function catalogValues(entry) {
+  if (!entry) return {}
+  const out = {}
+  if (Number(entry.context) > 0) out.context_window = Number(entry.context)
+  if (Number(entry.output) > 0) out.max_tokens = Number(entry.output)
+  if (entry.vision === true) out.vision = true
+  // 目录说「不做推理」→ 声明一个档位都不支持（等于关掉思考能力开关）；
+  // 目录给了具体档位 → 写成白名单；只说支持思考但没给档位 → 留空（= 默认集合）。
+  const levels = Array.isArray(entry.effort) ? entry.effort.filter(Boolean) : []
+  if (levels.length) out.thinking_map = levelsToSpec(levels)
+  else if (entry.reasoning !== true) out.thinking_map = 'off'
+  return out
+}
+
+/// 写入之后更新「哪些字段是目录写的」这份记账：本次写入的记下，
+/// 上次写入且**当前值仍等于它**的继续保留（可被后续纠正），其余（用户已改）丢弃。
+export function catalogAutoMark(model, patch, prev) {
+  const m = model || {}
+  const out = {}
+  for (const f of AUTO_FIELDS) {
+    if (patch && patch[f] !== undefined) {
+      out[f] = patch[f]
+      continue
+    }
+    const wrote = prev ? prev[f] : undefined
+    if (wrote !== undefined && m[f] === wrote) out[f] = wrote
+  }
+  return out
+}
+
+/// 由目录条目算出**要填进草稿的字段**（没有可填的返回 `{}`）。
 ///
 /// 刻意不填 `name` / `model`：名称是用户的本地引用键（自动填会在用户改过之后又被他覆盖），
 /// `model` 是用户正在输入的那一项本身——候选行点击时才由调用方显式写入。
-export function catalogFill(model, entry) {
+///
+/// `prev` 是上一次自动填写的记账（见 [`catalogWritable`]）：它决定「已非空的字段能不能被
+/// 纠正」，缺省 `null` 时退化为纯「只填空字段」。
+export function catalogFill(model, entry, prev = null) {
   if (!entry) return {}
   const out = {}
+  const values = catalogValues(entry)
+  for (const f of AUTO_FIELDS) {
+    if (values[f] === undefined) continue
+    if (catalogWritable(model, f, prev)) out[f] = values[f]
+  }
+  // 地址与目录无关（留空时填本机默认网关），因此**不**参与记账纠正：
+  // 它每次填都是同一个常量，覆盖不覆盖结果一样。
   if (blankField(model, 'base_url')) out.base_url = DEFAULT_BASE_URL
-  if (blankField(model, 'context_window') && Number(entry.context) > 0) {
-    out.context_window = Number(entry.context)
-  }
-  if (blankField(model, 'max_tokens') && Number(entry.output) > 0) {
-    out.max_tokens = Number(entry.output)
-  }
-  if (blankField(model, 'vision') && entry.vision === true) out.vision = true
-  if (blankField(model, 'thinking_map')) {
-    // 目录说「不做推理」→ 声明一个档位都不支持（等于关掉思考能力开关）；
-    // 目录给了具体档位 → 写成白名单；只说支持思考但没给档位 → 留空（= 默认集合）。
-    const levels = Array.isArray(entry.effort) ? entry.effort.filter(Boolean) : []
-    if (levels.length) out.thinking_map = levelsToSpec(levels)
-    else if (entry.reasoning !== true) out.thinking_map = 'off'
-  }
   return out
 }
 
@@ -570,9 +624,9 @@ function fmtCount(n) {
 /// 其余只填还空着的（[`catalogFill`]），显示名称也只在空着时用目录名兜底。
 ///
 /// 顺序有意为之：`model` 放最后展开，保证它不会被目录数据里的同名字段覆盖。
-export function catalogPick(draft, entry) {
+export function catalogPick(draft, entry, prev = null) {
   if (!entry) return {}
-  const out = { ...catalogFill(draft, entry) }
+  const out = { ...catalogFill(draft, entry, prev) }
   if (!String(draft?.name || '').trim() && entry.name) out.name = String(entry.name)
   out.model = String(entry.id || '').trim()
   return out

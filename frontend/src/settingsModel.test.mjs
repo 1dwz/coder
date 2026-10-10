@@ -20,7 +20,7 @@ import {
   CAPABILITIES, capabilityState, applyCapability,
   CONTEXT_PRESETS, contextWindowChoice, emptyModel, httpWarning,
   MAX_OUTPUT_PRESETS, maxOutputChoice,
-  DEFAULT_BASE_URL, blankField, catalogFill, catalogPick, catalogExact, catalogSummary, fmtCatalogTime,
+  DEFAULT_BASE_URL, blankField, catalogWritable, catalogAutoMark, catalogFill, catalogPick, catalogExact, catalogSummary, fmtCatalogTime,
   advanceFromStep1, wizardProblems, stepProblems,
   draftFromSettings,
   SETTINGS_GROUPS, settingsItem, filterSettingsGroups,
@@ -414,6 +414,54 @@ t('自动填充不写 name 与 model（那是用户自己的字段）', () => {
   const patch = catalogFill(emptyModel(), cat('glm-5.3'))
   assert.equal(patch.model, undefined, 'model 由调用方显式写入（候选点击 / 用户输入）')
   assert.equal(patch.name, undefined, '显示名称是本地引用键，不由目录决定')
+})
+
+t('目录写过的值可被后一条目录数据纠正，用户改过的值不可（真前缀是另一个真实 id）', () => {
+  // 真实数据：`GLM-5` 在目录里是一条独立条目（上下文 202752），`GLM-5.3` 是另一条（1000000）。
+  // 用户逐字符输入 `GLM-5.3` 时，敲到 `GLM-5` 就已逐字相等并触发了自动填。
+  const five = cat('GLM-5', { context: 202752, output: 131072 })
+  const five3 = cat('GLM-5.3', { context: 1000000, output: 131072 })
+
+  // 第 1 步：输入 `GLM-5`，目录值写进空草稿，并记账
+  let draft = emptyModel()
+  let mark = {}
+  let patch = catalogFill(draft, five, mark)
+  draft = { ...draft, ...patch }
+  mark = catalogAutoMark(draft, patch, mark)
+  assert.equal(draft.context_window, 202752, '前缀命中时确实会写进去（这是现状，不是 bug）')
+
+  // 第 2 步：继续敲到 `GLM-5.3` —— 字段已非空，但值仍是目录写的，必须被纠正
+  const patch2 = catalogFill(draft, five3, mark)
+  assert.equal(patch2.context_window, 1000000, '目录写的旧值必须被新的目录数据纠正')
+  // 判据本身也要能直接问：可写 = 空 **或** 仍是上次目录写的那个值
+  assert.equal(catalogWritable(draft, 'context_window', mark), true)
+  assert.equal(catalogWritable({ ...draft, context_window: 4096 }, 'context_window', mark), false)
+
+  // 用户手改过：目录写的值已被改掉 ⇒ 不再允许覆盖（哪怕只是改成另一个目录也会写的数）
+  const custom = { ...draft, context_window: 4096 }
+  const patch3 = catalogFill(custom, five3, mark)
+  assert.equal(patch3.context_window, undefined, '用户改过的值一个都不许动')
+
+  // 记账清空（等价于「草稿来自已保存配置」）：已非空的字段一律不碰
+  assert.equal(catalogFill(draft, five3, {}).context_window, undefined, '没有记账时退化为只填空字段')
+  assert.equal(catalogFill(draft, five3, null).context_window, undefined, '缺省同样是只填空字段')
+})
+
+t('记账只保留「当前值仍等于它」的字段：用户改掉哪个就丢哪个', () => {
+  const m1 = catalogFill(emptyModel(), cat('a'), null)
+  let mark = catalogAutoMark(emptyModel(), m1, {})
+  assert.equal(mark.context_window, 1000000)
+  assert.equal(mark.max_tokens, 131072)
+  assert.equal(mark.thinking_map, 'low,high,max')
+
+  // 用户改了上下文窗口：只有这一项从记账里消失，其余保留
+  const after = { ...emptyModel(), ...m1, context_window: 4096 }
+  mark = catalogAutoMark(after, {}, mark)
+  assert.equal(mark.context_window, undefined, '被用户改掉的字段必须停止参与纠正')
+  assert.equal(mark.max_tokens, 131072, '没动过的字段继续可纠正')
+
+  // `base_url` 不在记账里（它由固定默认网关填，与目录内容无关）
+  assert.equal(mark.base_url, undefined)
 })
 
 t('目录说「不做推理」时填成关闭思考，而不是留空', () => {

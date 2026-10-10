@@ -47,7 +47,7 @@ import { PurposeSection, DanglingSection, ModelLibraryList, ModelWizard, ModelDi
 import {
   purposeRows, bindingsPayload, thinkingPayload, draftFromSettings, usageByModel,
   filterSettingsGroups, settingsItem, emptyModel, advanceFromStep1,
-  catalogPick, catalogExact, catalogFill, fmtCatalogTime,
+  catalogPick, catalogExact, catalogFill, catalogAutoMark, fmtCatalogTime,
 } from './settingsModel.js'
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
@@ -227,6 +227,13 @@ export default function App() {
   // 目录查询的**请求序号**：输入框逐字符触发查询时，先发的可能后到；
   // 只认最后一次发出的那个响应，否则列表会闪回上一个关键词的结果。
   const catalogSeqRef = useRef(0)
+  // 目录自动填写过哪些字段、各是多少（`settingsModel::catalogAutoMark` 的记账）。
+  //
+  // 存在的理由：Model ID 逐字符输入，而一个 id 的真前缀常是**另一个真实 id**
+  // （输 `GLM-5.3` 时 `GLM-5` 已逐字相等），先写进去的旧参数会把后写的正确参数
+  // 挡在「字段非空」之外。有这份记账才分得清「目录写的」与「用户改的」，
+  // 前者可被纠正、后者一个都不动。开新草稿时清空（见 `startAddModel` / `openModelDialog`）。
+  const catalogAutoRef = useRef({})
   const [mcpServers, setMcpServers] = useState([])
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
   const [pluginServers, setPluginServers] = useState([])
@@ -2999,6 +3006,9 @@ export default function App() {
     const m = (settings?.llm_models || [])[i]
     if (!m) return
     setModelDialog({ index: i, draft: { ...m } })
+    // 草稿来自**已保存的配置**：里面的值一律当作用户定过的，不算「目录写的」。
+    // 记账清空 ⇒ 后续目录填充只补真空字段，不会去「纠正」一个已保存的值。
+    catalogAutoRef.current = {}
     // 打开时按已有 Model ID 预查一次目录：用户想看「这个模型目录里是怎么写的」时
     // 不必先改一下输入框才触发查询。
     queryCatalog(m.model || '')
@@ -3012,7 +3022,9 @@ export default function App() {
   // 两个弹窗共用这一组函数：同一时刻只会开一个弹窗，而两边问的是同一件事。
   //
   // 三条纪律：
-  // ① **只填空字段**（判据在 `settingsModel::catalogFill`）——用户手改过的值不被覆盖；
+  // ① **只填空字段 + 允许纠正目录自己写的值**（判据在 `settingsModel::catalogFill`
+  //    与 `catalogWritable`）——用户手改过的值一个都不动，但目录先写进去的旧值
+  //    可以被后写入的正确值替换（逐字符输入时真前缀常是另一个真实 id，见 `catalogAutoRef`）；
   // ② **候选列表只是建议**，点一条才写入草稿（目录里同一 id 有多家供应商、参数并不一致，
   //    自动挑一条等于替用户做了他不知道的选择）；
   // ③ **`ready=false`（目录还没就绪）与「查到 0 条」分开报**，两者要做的事不同。
@@ -3056,8 +3068,9 @@ export default function App() {
       if (exact) {
         const draft = activeDraft()
         if (draft) {
-          const patch = catalogFill(draft, exact)
+          const patch = catalogFill(draft, exact, catalogAutoRef.current)
           if (Object.keys(patch).length) applyCatalog(patch)
+          catalogAutoRef.current = catalogAutoMark(draft, patch, catalogAutoRef.current)
         }
       }
     } catch (e) {
@@ -3082,7 +3095,9 @@ export default function App() {
   function pickCatalogEntry(entry) {
     const draft = activeDraft()
     if (!draft) return
-    applyCatalog(catalogPick(draft, entry))
+    const patch = catalogPick(draft, entry, catalogAutoRef.current)
+    applyCatalog(patch)
+    catalogAutoRef.current = catalogAutoMark(draft, patch, catalogAutoRef.current)
   }
   /// 保存弹窗草稿：把**整个** `llm_models` 写回（后端 PUT 是整份覆盖）。
   /// 思考四字段必须显式带上（缺字段会被后端按默认处理 = 静默重置用户的配置）。
@@ -3124,6 +3139,9 @@ export default function App() {
     setAddWizard({ step: 1, draft: emptyModel() })
     // 新模型还没有 Model ID：清掉上一次弹窗留下的候选，避免「打开就看到别人的结果」。
     queryCatalog('')
+    // 新草稿从空开始：上一个弹窗留下的「目录写过哪些字段」记账必须一并清掉，
+    // 否则会把「上个模型的目录值」当成「本草稿里的目录值」去允许覆盖。
+    catalogAutoRef.current = {}
   }
   function patchWizardDraft(p) {
     setAddWizard((w) => (w ? { ...w, draft: { ...w.draft, ...p } } : w))
