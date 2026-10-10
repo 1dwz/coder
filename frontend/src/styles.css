@@ -2149,6 +2149,26 @@ button.pk-foot:hover { color: var(--accent); }
   display: flex; align-items: center; justify-content: space-between;
   gap: 8px; margin-bottom: 8px;
 }
+/* 左栏工具条：筛选框 + 新建按钮（本次重设计把作用域切换与「N 条」计数从这里移走：
+   作用域移到右栏编辑器顶部，紧挨它真正影响的保存/删除；这里只留「筛选 + 新建」这一件事）。 */
+.modes-listbar { margin-bottom: 8px; }
+.modes-listbar-row { display: flex; align-items: center; gap: 6px; }
+.modes-filter {
+  flex: 1 1 auto; min-width: 0;
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  border-radius: 8px; padding: 6px 9px; outline: none; font-size: 12.5px;
+}
+.modes-filter:focus { border-color: var(--accent); }
+.modes-filter::placeholder { color: var(--text-faint); }
+.modes-filter-clear { margin-left: 6px; flex: none; }
+.modes-listbar-meta {
+  display: flex; align-items: center; gap: 6px; margin-top: 5px;
+  color: var(--text-faint); font-size: 11px;
+}
+.modes-filter-on {
+  background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent);
+  border-radius: 20px; padding: 0 6px; font-size: 10px;
+}
 .modes-list { display: flex; flex-direction: column; gap: 3px; }
 /* 清单按层分组：组头写明这一组是哪一层，当前作用域那一组标「写入此层」。
    只在行末挂徽标是不够的——220px 宽的侧栏里徽标会被挤到省略，扫一眼看到的仍是一串模式名。 */
@@ -2171,9 +2191,24 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .modes-list-item:hover { background: var(--panel-3); color: var(--text); }
 .modes-list-item.off-scope { opacity: .6; }
-.modes-list-item.selected { border-color: var(--accent); color: var(--text); background: var(--panel-3); }
-.modes-list-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.modes-list-badges { display: inline-flex; gap: 3px; flex: none; }
+/* 选中态：左侧竖条 + 边框 + 底色三处同时变化。
+   只改底色时（旧形态）在两条相邻条目之间几乎看不出差别。 */
+.modes-list-item.selected {
+  border-color: var(--accent); color: var(--text); background: var(--panel-3);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+/* 两行结构：名字 + 副标题。副标题给一行描述片段，扫列表时能认出「这条是干嘛的」；
+   两者都允许收缩（min-width:0），否则长名字会把右侧徽标挤出可视区。 */
+.modes-list-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.modes-list-name {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600;
+}
+.modes-list-sub {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 11px; font-weight: 400; color: var(--text-faint);
+}
+.modes-list-item.selected .modes-list-sub { color: var(--text-dim); }
+.modes-list-badges { display: inline-flex; gap: 3px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
 .modes-list-badges .badge { font-size: 10px; padding: 1px 5px; }
 .modes-new-form {
   border: 1px solid var(--border); border-radius: 10px; padding: 10px;
@@ -2185,7 +2220,24 @@ button.pk-foot:hover { color: var(--accent); }
 .modes-new-form small { display: block; color: var(--text-faint); font-size: 11px; margin-top: 4px; line-height: 1.45; }
 .modes-new-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 .modes-editor { flex: 1 1 340px; min-width: 0; }
-.modes-editor-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.modes-editor-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.modes-editor-title { font-size: 14px; font-weight: 700; color: var(--text); min-width: 0; overflow-wrap: anywhere; }
+.modes-editor-note { color: var(--text-faint); font-size: 11px; }
+/* 编辑器字段卡片：把「身份 / 能力 / 指令」三类字段在视觉上分开。
+   一屏到底的纵向表单里三类字段等权重，扫不出重点（本次重设计针对的第三处问题）。 */
+.modes-card {
+  border: 1px solid var(--border-soft); border-radius: 11px;
+  background: var(--panel-2); padding: 12px 14px; margin-bottom: 12px;
+}
+.modes-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.modes-card-title { font-size: 12.5px; font-weight: 700; color: var(--text); }
+.modes-card-hint { margin: 4px 0 8px; font-size: 11.5px; }
+/* 卡片内的字段标签沿用 `.settings-form label` 的既有形态；这里只补间距，
+   避免首个子元素在卡片顶部贴边。 */
+.modes-card > label { display: block; margin-top: 10px; }
+.modes-card > label:first-of-type { margin-top: 0; }
+.modes-card > p { margin-top: 6px; }
+.modes-card .modes-chk { margin-top: 0; }
 .modes-chk {
   display: flex !important; align-items: flex-start; gap: 8px;
   padding: 6px 0; color: var(--text-dim); font-size: 12.5px;

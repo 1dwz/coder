@@ -24,6 +24,8 @@ import { groupItemsByScope, SCOPE_GROUP_LABEL, scopeNameOfItem, scopeViewState }
 // 生效预览面板与「模式」分区**共用同一个组件**（两处回答的是同一个问题：实际会下发哪些工具、
 // 被哪一层拦下、白名单里哪些项命中不了）。
 import { EffectivePanel } from './settingsEffective.jsx'
+// 两栏骨架 / 清单条目 / 编辑器卡片：与「模式」分区**共用同一套**（本次重设计抽出的骨架）。
+import { SplitLayout, ListToolbar, ListItem, ListGroup, EditorBlock, EditorHead } from './settingsSplit.jsx'
 // 「新建」时的名字判据与「模式」分区共用同一份实现（同层同名才是覆盖，另一层同名是合法新建）。
 import { definitionNameConflict } from './definitionNames.js'
 
@@ -110,6 +112,10 @@ function NewAgentForm({ agents, scope, globalDir, onSubmit, onCancel, busy }) {
 /// 清单项：标「内置 / 项目级 / 全局」与工具条数。
 /// **来源徽标分色**（与「模式」分区同一套类名）：都写成 `.badge ok` 时项目级与全局同色，
 /// 用户看不出这条类型属于哪一层。
+///
+/// 副标题优先用「一句话职责」（那是这条类型存在的理由，也是主代理选型的依据）；
+/// 没有职责时如实给「未声明职责」，而不是留空——留空会让这一行在视觉上塌成单行，
+/// 与其它条目的两行形态不一致（用户会以为它缺字段）。
 function AgentListItem({ agent, selected, currentScope, onClick }) {
   const badges = []
   const label = agentSourceLabel(agent)
@@ -119,20 +125,19 @@ function AgentListItem({ agent, selected, currentScope, onClick }) {
   const toolCount = Array.isArray(agent.tools) ? agent.tools.length : 0
   if (toolCount > 0) badges.push(<span key="tt" className="badge">{toolCount} 工具</span>)
   const offScope = agent.file && scopeOfAgentSource(agent.source) !== currentScope
+  if (offScope) badges.push(<span key="os" className="badge scope-other">非当前层</span>)
 
+  const desc = String(agent.description || '').trim()
   return (
-    <button
-      type="button"
-      className={`modes-list-item ${selected ? 'selected' : ''} ${offScope ? 'off-scope' : ''}`}
+    <ListItem
+      name={agent.name}
+      subtitle={desc || '未声明职责'}
+      badges={badges}
+      selected={selected}
+      dim={offScope}
       onClick={onClick}
       title={agent.description || agent.name}
-    >
-      <span className="modes-list-name">{agent.name}</span>
-      <span className="modes-list-badges">
-        {badges}
-        {offScope && <span className="badge scope-other">非当前层</span>}
-      </span>
-    </button>
+    />
   )
 }
 
@@ -203,6 +208,8 @@ export function AgentsSection({
   const [draft, setDraft] = useState(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [scope, setScope] = useState('project')
+  // 清单筛选（纯前端，见 `ListToolbar`）：类型一多时靠分组标题找条目很慢。
+  const [filter, setFilter] = useState('')
 
   const panelState = agentPanelState(hasSession, cwdMissing)
   // 工具清单与「模式」分区同源同形：内置按 group 分组，外部按提供方分组。
@@ -212,6 +219,18 @@ export function AgentsSection({
   // 清单按「定义所在层」分组（与「模式」分区同一份判据与组头文案）。
   // **必须在提前 return 之前调用**。
   const agentGroups = useMemo(() => groupItemsByScope(agents), [agents])
+  // 筛选后的分组：筛选只裁剪条目，不改变分组结构（组的顺序与「写入此层」标记仍按完整清单算）。
+  // 判据用名称 + 描述 + 选用说明，忽略大小写——用户记得的往往是「它是干嘛的」而不是确切名字。
+  const visibleGroups = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    if (!q) return agentGroups
+    return agentGroups.map((g) => ({
+      ...g,
+      items: g.items.filter((a) =>
+        [a.name, a.description, a.when_to_use]
+          .some((v) => String(v || '').toLowerCase().includes(q))),
+    }))
+  }, [agentGroups, filter])
 
   // 切换作用域：作废当前选中与草稿（它们的归属可能属于另一层，留着会把改动写错层）。
   const onSwitchScope = (next) => {
@@ -315,7 +334,7 @@ export function AgentsSection({
       <p className="hint" style={{ marginTop: 0 }}>
         自定义子代理类型 = <strong>专属指令</strong> + <strong>工具白名单</strong>（后者是真门禁：
         子代理只能用名单内工具）。同一份类型名可以在<strong>两层</strong>各存一份（项目级优先于全局），
-        左侧先选作用域，分组标题标明每条属于哪一层。
+        右侧先选作用域，左侧分组标题标明每条属于哪一层。
         <strong>内置类型（general / explore）只读</strong>：定义由宿主代码声明，需要变体请新建一个不重名的类型；
         类型由主代理在 <code>spawn_subagent</code> 的 <code>agent</code> 字段选用。
       </p>
@@ -348,40 +367,53 @@ export function AgentsSection({
         </div>
       )}
 
-      <div className="modes-layout">
-        {/* 左侧类型列表 */}
-        <div className="modes-sidebar">
-          {/* 作用域切换（共享组件）：决定新建/保存/删除作用到哪一层。**两层文件互不自动迁移**。 */}
-          <ScopeSwitch scope={scope} onChange={onSwitchScope} hint={scopeWriteHint} />
-          <div className="modes-sidebar-head">
-            <span className="mf-title">类型（{(agents || []).length}）</span>
-            <button type="button" className="btn small" disabled={!!showNew}
-              onClick={() => setShowNew(true)}>＋ 新建</button>
-          </div>
-          {showNew && (
-            <NewAgentForm
-              agents={agents}
-              scope={scope}
-              globalDir={globalDir}
-              onSubmit={onCreate}
-              onCancel={() => setShowNew(false)}
+      <SplitLayout
+        list={
+          <>
+            <ListToolbar
+              count={(agents || []).length}
+              filter={filter}
+              onFilter={setFilter}
+              placeholder="筛选类型名或职责…"
+              action={(
+                <button type="button" className="btn small primary"
+                  disabled={!!showNew}
+                  onClick={() => { setShowNew(true); setDraft(null); setConfirmDelete(false); }}>
+                  ＋ 新建
+                </button>
+              )}
             />
-          )}
-          <div className="modes-list">
+            {showNew && (
+              <NewAgentForm
+                agents={agents}
+                scope={scope}
+                globalDir={globalDir}
+                onSubmit={onCreate}
+                onCancel={() => setShowNew(false)}
+              />
+            )}
             {/* 读不到清单是异常态（后端至少会给内置类型），此时只给一句总说明：
-                再把三个空组都渲染出来等于同一件事说四遍。 */}
+                再把三个空组都渲染出来等于同一件事说四遍。
+                筛选后一条都没有是**另一种**情况：说明筛的是什么、以及怎么退回去。 */}
             {(agents || []).length === 0
               ? <p className="hint">（读不到类型清单）</p>
-              : agentGroups.map((g) => (
-                <div key={g.key} className="modes-group" data-scope={g.key}>
-                  <div className="modes-group-head">
-                    <span>{SCOPE_GROUP_LABEL[g.key]}</span>
-                    <span className="mg-count">{g.items.length}</span>
-                    {g.key === scope && <span className="mg-write">写入此层</span>}
-                  </div>
-                  {g.items.length === 0
-                    ? <p className="hint modes-group-empty">（本层还没有条目）</p>
-                    : g.items.map((a) => (
+              : visibleGroups.length === 0
+                ? (
+                  <p className="hint">
+                    没有匹配「<b>{filter}</b>」的类型（筛选只作用于本分区的清单）。
+                    <button type="button" className="btn small modes-filter-clear"
+                      onClick={() => setFilter('')}>清除筛选</button>
+                  </p>
+                )
+                : visibleGroups.map((g) => (
+                  <ListGroup
+                    key={g.key}
+                    label={SCOPE_GROUP_LABEL[g.key]}
+                    count={g.items.length}
+                    writing={g.key === scope}
+                    empty="（本层还没有条目）"
+                  >
+                    {g.items.map((a) => (
                       <AgentListItem
                         key={`${g.key}:${a.name}`}
                         agent={a}
@@ -390,161 +422,171 @@ export function AgentsSection({
                         onClick={() => onSelect(a)}
                       />
                     ))}
-                </div>
-              ))}
-          </div>
-        </div>
+                  </ListGroup>
+                ))}
+          </>
+        }
+        editor={
+          <>
+            {/* 作用域切换（共享组件）：它决定**写入哪一层**，因此放在编辑器顶部——
+                与它真正影响的那几个动作（保存 / 删除）在同一栏里，而不是隔着一条列表。 */}
+            <ScopeSwitch scope={scope} onChange={onSwitchScope} hint={scopeWriteHint} />
 
-        {/* 右侧编辑器 */}
-        <div className="modes-editor">
-          {!selectedName ? (
-            <p className="hint">从左侧选一个类型，或点「＋ 新建」。</p>
-          ) : !effectiveDraft ? (
-            <p className="hint">正在读取该类型的详情…</p>
-          ) : readOnlyBuiltin ? (
-            <>
-              <AgentReadOnlyView agent={detailFor} />
-              {/* 内置类型只读，但「它实际能调用哪些工具」仍要能看——这是选用/照它建变体前该知道的事。 */}
-              <EffectivePanel title="生效工具预览" effective={effective} busy={previewBusy}
-                onRefresh={() => onPreview(selectedName)} />
-            </>
-          ) : (
-            <>
-              <div className="modes-editor-head">
-                <span className="mf-title">{selectedName}{isNew ? '（新建，保存后生效）' : ''}</span>
-                {isNew && <span className="badge">未保存</span>}
-                {!isNew && detailFor?.source && (
-                  <span className={`badge ${detailFor.source === 'global' ? 'scope-global' : detailFor.source === 'workspace' ? 'scope-project' : ''}`}>
-                    {detailFor.source === 'global' ? '全局层定义'
-                      : detailFor.source === 'workspace' ? '项目级定义'
-                      : '内置定义（无文件）'}
-                  </span>
-                )}
-              </div>
-
-              <label>
-                <span>一句话职责</span>
-                <input
-                  value={effectiveDraft.description}
-                  placeholder="会显示在主代理的「可用子代理类型」清单里，帮助它选型"
-                  onChange={(e) => patchDraft({ description: e.target.value })}
-                />
-              </label>
-
-              <label>
-                <span>何时选用</span>
-                <input
-                  value={effectiveDraft.whenToUse}
-                  placeholder="可选：什么情况下该挑这个类型（也进清单）"
-                  onChange={(e) => patchDraft({ whenToUse: e.target.value })}
-                />
-              </label>
-
-              {/* 工具白名单：**真门禁**（子代理的 run_exec 按它裁剪）。
-                  与「模式」分区的工具权限同一个控件形态与同一份工具清单——
-                  两处语法不同会让用户写出「在模式里合法、在子代理里 400」的同一串字符。 */}
-              <div className="modes-block">
-                <div className="mf-title">工具白名单</div>
-                <p className="hint" style={{ marginTop: 0 }}>
-                  这是该类型子代理<strong>实际能用</strong>的工具（宿主强制，不是靠提示词自律）：
-                  名单外的工具既不下发也不可执行。留空 = 不限制。
-                  <br />
-                  <strong>它与运行模式无关</strong>：父任务选了什么模式都不会改变这里的边界；
-                  想让某种子代理写不了文件，就把写类工具从它的名单里去掉。
-                </p>
-                <label className="modes-chk">
-                  <input type="radio" name="agent-tools-mode"
-                    checked={agentToolsMode(effectiveDraft) === 'all'}
-                    onChange={() => patchDraft({ tools: [] })} />
-                  <span>
-                    <b>不限制</b>
-                    <small>该类型的子代理可用全部工具（含写文件、执行命令、派发等）</small>
-                  </span>
-                </label>
-                <label className="modes-chk">
-                  <input type="radio" name="agent-tools-mode"
-                    checked={agentToolsMode(effectiveDraft) === 'list'}
-                    onChange={() => patchDraft({
-                      // 从「不限制」切到白名单时给一个**可用的起点**：全空名单会让子代理
-                      // 一个工具都没有（下发出去它什么也做不了，且没有任何报错）。
-                      // 起始值取「收起写类与执行类之外的全部常用只读工具」——最保守又可用。
-                      tools: effectiveDraft.tools.length ? effectiveDraft.tools : ['read_file', 'list_dir', 'search_code'],
-                    })} />
-                  <span>
-                    <b>白名单</b>
-                    <small>只放行下面勾选的工具</small>
-                  </span>
-                </label>
-
-                {agentToolsMode(effectiveDraft) === 'list' && (
-                  <ToolPickerBody
-                    draft={effectiveDraft}
-                    onPatch={patchDraft}
-                    groups={groups}
-                    extGroups={extGroups}
-                    emptyBuiltinHint="读不到工具清单（见浏览器控制台），并非「没有工具」。"
-                    outro={(
-                      <p className="hint">
-                        MCP 与插件工具同样受这份名单管辖（绝对白名单，名单外不下发）；
-                        写法与「模式」分区一致，含 <code>mcp__&lt;server&gt;__*</code> 通配。
-                      </p>
-                    )}
-                  />
-                )}
-              </div>
-
-              {/* 指令正文 */}
-              <div className="modes-block">
-                <div className="mf-title">专属指令正文 <b>*</b></div>
-                <textarea
-                  className="modes-prompt"
-                  value={effectiveDraft.instructions}
-                  placeholder="该类型子代理的系统指令主体：它的职责、工作方式、汇报格式。不能为空。"
-                  onChange={(e) => patchDraft({ instructions: e.target.value })}
-                />
-                <p className={`hint ${oversize || emptyBody ? 'modes-err' : ''}`} style={{ marginTop: 4 }}>
-                  {bytes} / {INSTRUCTIONS_MAX_BYTES} 字节（UTF-8）
-                  {oversize && ' — 超出上限，保存前请先精简'}
-                  {emptyBody && ' — 不能为空：空正文的定义读回时会被跳过，等于存了个看不见的类型'}
-                </p>
-              </div>
-
-              <div className="modes-actions">
-                <button type="button" className="btn primary"
-                  disabled={!dirty || saving || oversize || emptyBody || deleting || !fileInScope}
-                  onClick={() => onSave(selectedName, agentPayload(effectiveDraft), scope)}>
-                  {saving ? '保存中…' : (isNew ? '新建类型' : '保存类型')}
-                </button>
-                {!isNew && !fileInScope && (
-                  <ScopeMismatchNotice layerName={detailLayerName} scope={scope}
-                    onJump={jumpToDetailScope} />
-                )}
-                {!isNew && fileInScope && canDeleteAgent(detailFor) && (
-                  confirmDelete ? (
+            {!selectedName ? (
+              <p className="hint">从左侧选一个类型，或点「＋ 新建」。</p>
+            ) : !effectiveDraft ? (
+              <p className="hint">正在读取该类型的详情…</p>
+            ) : readOnlyBuiltin ? (
+              <>
+                <AgentReadOnlyView agent={detailFor} />
+                {/* 内置类型只读，但「它实际能调用哪些工具」仍要能看——这是选用/照它建变体前该知道的事。 */}
+                <EffectivePanel title="生效工具预览" effective={effective} busy={previewBusy}
+                  onRefresh={() => onPreview(selectedName)} />
+              </>
+            ) : (
+              <>
+                <EditorHead
+                  name={selectedName}
+                  badges={(
                     <>
-                      <span className="hint modes-warn">确认删除该{scope === 'global' ? '全局' : '项目级'}定义文件？不可撤销。</span>
-                      <button type="button" className="btn danger" disabled={deleting}
-                        onClick={() => onDelete(selectedName, scope)}>{deleting ? '删除中…' : '确认删除'}</button>
-                      <button type="button" className="btn small" onClick={() => setConfirmDelete(false)}>取消</button>
+                      {isNew && <span className="badge">未保存</span>}
+                      {!isNew && detailFor?.source && (
+                        <span className={`badge ${detailFor.source === 'global' ? 'scope-global' : detailFor.source === 'workspace' ? 'scope-project' : ''}`}>
+                          {detailFor.source === 'global' ? '全局层定义'
+                            : detailFor.source === 'workspace' ? '项目级定义'
+                            : '内置定义（无文件）'}
+                        </span>
+                      )}
                     </>
-                  ) : (
-                    <button type="button" className="btn danger small"
-                      onClick={() => setConfirmDelete(true)}>删除该定义文件</button>
-                  )
-                )}
-                {!isNew && !readOnlyBuiltin && !canDeleteAgent(detailFor) && (
-                  <span className="hint">这个类型没有定义文件（内置定义），不可删除。</span>
-                )}
-              </div>
+                  )}
+                  note={isNew ? '保存后生效' : ''}
+                />
 
-              {/* 生效预览（共享组件）：把这个类型的 `tools`（**真门禁**）实际放行/拦下什么摆出来。
-                  它按**已保存**的定义算，草稿未保存时面板会如实说明。 */}
-              <EffectivePanel title="生效工具预览" effective={effective} busy={previewBusy}
-                dirty={dirty} onRefresh={() => onPreview(selectedName)} />
-            </>
-          )}
-        </div>
-      </div>
+                {/* ① 身份信息：决定主代理「能不能挑中它」。 */}
+                <EditorBlock title="选型信息" hint="这两项进主代理的「可用子代理类型」清单，是它决定挑哪个类型的依据。">
+                  <label>
+                    <span>一句话职责</span>
+                    <input
+                      value={effectiveDraft.description}
+                      placeholder="会显示在主代理的「可用子代理类型」清单里，帮助它选型"
+                      onChange={(e) => patchDraft({ description: e.target.value })}
+                    />
+                  </label>
+
+                  <label>
+                    <span>何时选用</span>
+                    <input
+                      value={effectiveDraft.whenToUse}
+                      placeholder="可选：什么情况下该挑这个类型（也进清单）"
+                      onChange={(e) => patchDraft({ whenToUse: e.target.value })}
+                    />
+                  </label>
+                </EditorBlock>
+
+                {/* ② 能力边界：工具白名单是**真门禁**（子代理的 run_exec 按它裁剪）。
+                    与「模式」分区的工具权限同一个控件形态与同一份工具清单——
+                    两处语法不同会让用户写出「在模式里合法、在子代理里 400」的同一串字符。 */}
+                <EditorBlock title="工具白名单">
+                  <p className="hint" style={{ marginTop: 0 }}>
+                    这是该类型子代理<strong>实际能用</strong>的工具（宿主强制，不是靠提示词自律）：
+                    名单外的工具既不下发也不可执行。留空 = 不限制。
+                    <br />
+                    <strong>它与运行模式无关</strong>：父任务选了什么模式都不会改变这里的边界；
+                    想让某种子代理写不了文件，就把写类工具从它的名单里去掉。
+                  </p>
+                  <label className="modes-chk">
+                    <input type="radio" name="agent-tools-mode"
+                      checked={agentToolsMode(effectiveDraft) === 'all'}
+                      onChange={() => patchDraft({ tools: [] })} />
+                    <span>
+                      <b>不限制</b>
+                      <small>该类型的子代理可用全部工具（含写文件、执行命令、派发等）</small>
+                    </span>
+                  </label>
+                  <label className="modes-chk">
+                    <input type="radio" name="agent-tools-mode"
+                      checked={agentToolsMode(effectiveDraft) === 'list'}
+                      onChange={() => patchDraft({
+                        // 从「不限制」切到白名单时给一个**可用的起点**：全空名单会让子代理
+                        // 一个工具都没有（下发出去它什么也做不了，且没有任何报错）。
+                        // 起始值取「收起写类与执行类之外的全部常用只读工具」——最保守又可用。
+                        tools: effectiveDraft.tools.length ? effectiveDraft.tools : ['read_file', 'list_dir', 'search_code'],
+                      })} />
+                    <span>
+                      <b>白名单</b>
+                      <small>只放行下面勾选的工具</small>
+                    </span>
+                  </label>
+
+                  {agentToolsMode(effectiveDraft) === 'list' && (
+                    <ToolPickerBody
+                      draft={effectiveDraft}
+                      onPatch={patchDraft}
+                      groups={groups}
+                      extGroups={extGroups}
+                      emptyBuiltinHint="读不到工具清单（见浏览器控制台），并非「没有工具」。"
+                      outro={(
+                        <p className="hint">
+                          MCP 与插件工具同样受这份名单管辖（绝对白名单，名单外不下发）；
+                          写法与「模式」分区一致，含 <code>mcp__&lt;server&gt;__*</code> 通配。
+                        </p>
+                      )}
+                    />
+                  )}
+                </EditorBlock>
+
+                {/* ③ 指令正文：这条类型的能力边界之外，「它该怎么干活」。 */}
+                <EditorBlock title="专属指令正文" hint="不能为空：空正文的定义读回时会被跳过，等于存了个看不见的类型。">
+                  <textarea
+                    className="modes-prompt"
+                    value={effectiveDraft.instructions}
+                    placeholder="该类型子代理的系统指令主体：它的职责、工作方式、汇报格式。不能为空。"
+                    onChange={(e) => patchDraft({ instructions: e.target.value })}
+                  />
+                  <p className={`hint ${oversize || emptyBody ? 'modes-err' : ''}`} style={{ marginTop: 4 }}>
+                    {bytes} / {INSTRUCTIONS_MAX_BYTES} 字节（UTF-8）
+                    {oversize && ' — 超出上限，保存前请先精简'}
+                    {emptyBody && ' — 不能为空：空正文的定义读回时会被跳过，等于存了个看不见的类型'}
+                  </p>
+                </EditorBlock>
+
+                <div className="modes-actions">
+                  <button type="button" className="btn primary"
+                    disabled={!dirty || saving || oversize || emptyBody || deleting || !fileInScope}
+                    onClick={() => onSave(selectedName, agentPayload(effectiveDraft), scope)}>
+                    {saving ? '保存中…' : (isNew ? '新建类型' : '保存类型')}
+                  </button>
+                  {!isNew && !fileInScope && (
+                    <ScopeMismatchNotice layerName={detailLayerName} scope={scope}
+                      onJump={jumpToDetailScope} />
+                  )}
+                  {!isNew && fileInScope && canDeleteAgent(detailFor) && (
+                    confirmDelete ? (
+                      <>
+                        <span className="hint modes-warn">确认删除该{scope === 'global' ? '全局' : '项目级'}定义文件？不可撤销。</span>
+                        <button type="button" className="btn danger" disabled={deleting}
+                          onClick={() => onDelete(selectedName, scope)}>{deleting ? '删除中…' : '确认删除'}</button>
+                        <button type="button" className="btn small" onClick={() => setConfirmDelete(false)}>取消</button>
+                      </>
+                    ) : (
+                      <button type="button" className="btn danger small"
+                        onClick={() => setConfirmDelete(true)}>删除该定义文件</button>
+                    )
+                  )}
+                  {!isNew && !readOnlyBuiltin && !canDeleteAgent(detailFor) && (
+                    <span className="hint">这个类型没有定义文件（内置定义），不可删除。</span>
+                  )}
+                </div>
+
+                {/* 生效预览（共享组件）：把这个类型的 `tools`（**真门禁**）实际放行/拦下什么摆出来。
+                    它按**已保存**的定义算，草稿未保存时面板会如实说明。 */}
+                <EffectivePanel title="生效工具预览" effective={effective} busy={previewBusy}
+                  dirty={dirty} onRefresh={() => onPreview(selectedName)} />
+              </>
+            )}
+          </>
+        }
+      />
     </div>
   )
 }

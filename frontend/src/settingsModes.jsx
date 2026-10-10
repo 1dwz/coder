@@ -23,6 +23,8 @@ import { groupItemsByScope, SCOPE_GROUP_LABEL, scopeNameOfItem, scopeViewState }
 // 生效预览面板是**共享组件**（「子代理」分区用的是同一个）：两处回答的是同一个问题，
 // 各写一份必然漂移，而漂移的症状是「同一件事在两页给出不同答案」。
 import { EffectivePanel } from './settingsEffective.jsx'
+// 两栏骨架 / 清单条目 / 编辑器卡片：与「子代理」分区**共用同一套**（本次重设计抽出的骨架）。
+import { SplitLayout, ListToolbar, ListItem, ListGroup, EditorBlock, EditorHead } from './settingsSplit.jsx'
 // 「新建」时的名字判据与「子代理」分区共用同一份实现。
 import { definitionNameConflict } from './definitionNames.js'
 
@@ -119,20 +121,19 @@ function ModeListItem({ mode, selected, currentScope, onClick }) {
   if (mode.lock) badges.push(<span key="lk" className="badge">会话锁定</span>)
   // 与当前作用域不同层的模式：标一个淡提示（仍可选中查看，但保存/删除入口会禁用）。
   const offScope = mode.file && scopeOfSource(mode.source) !== currentScope
+  if (offScope) badges.push(<span key="os" className="badge scope-other">非当前层</span>)
 
+  const desc = String(mode.description || '').trim()
   return (
-    <button
-      type="button"
-      className={`modes-list-item ${selected ? 'selected' : ''} ${offScope ? 'off-scope' : ''}`}
+    <ListItem
+      name={mode.name}
+      subtitle={desc || '未填描述'}
+      badges={badges}
+      selected={selected}
+      dim={offScope}
       onClick={onClick}
       title={mode.description || mode.name}
-    >
-      <span className="modes-list-name">{mode.name}</span>
-      <span className="modes-list-badges">
-        {badges}
-        {offScope && <span className="badge scope-other">非当前层</span>}
-      </span>
-    </button>
+    />
   )
 }
 
@@ -251,6 +252,8 @@ export function ModesSection({
   const [confirmDelete, setConfirmDelete] = useState(false)
   // 作用域：决定「新建写哪层」与「保存/删除作用到哪层」。缺省项目级（与后端缺省一致）。
   const [scope, setScope] = useState('project')
+  // 清单筛选（纯前端，见 `ListToolbar`）：模式一多时靠分组标题找条目很慢。
+  const [filter, setFilter] = useState('')
   // 「以模板新建」在途 + 取模板详情失败的本地说明（都是本分区的一次性 UI 状态）。
   const [creating, setCreating] = useState(false)
   const [createNote, setCreateNote] = useState('')
@@ -265,6 +268,17 @@ export function ModesSection({
   // 且与「子代理」分区**共用同一份组头文案**（否则同一层在两边会叫不同名字）。
   // **同样必须在提前 return 之前调用**。
   const modeGroups = useMemo(() => groupItemsByScope(modes), [modes])
+  // 筛选后的分组：筛选只裁剪条目，不改变分组结构（组的顺序与「写入此层」标记仍按完整清单算）。
+  // 判据用模式名 + 描述，忽略大小写——用户记得的往往是「它是干嘛的」而不是确切名字。
+  const visibleGroups = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    if (!q) return modeGroups
+    return modeGroups.map((g) => ({
+      ...g,
+      items: g.items.filter((m) =>
+        [m.name, m.description].some((v) => String(v || '').toLowerCase().includes(q))),
+    }))
+  }, [modeGroups, filter])
 
   // 切换作用域：作废当前选中与草稿（它们的归属可能属于另一层，留着会把改动写错层）。
   const onSwitchScope = (next) => {
@@ -393,7 +407,7 @@ export function ModesSection({
       <p className="hint" style={{ marginTop: 0 }}>
         自定义运行模式 = <strong>专属系统指令</strong> + <strong>工具白名单</strong>。
         同一份模式名可以在<strong>两层</strong>各存一份（项目级优先于全局，两者都优先于内置），
-        左侧先选作用域，分组标题标明每条属于哪一层。
+        右侧先选作用域，左侧分组标题标明每条属于哪一层。
         <strong>内置模式（default / minimal）只读</strong>：定义由宿主代码声明，需要变体请新建一个不重名的模式；
         模式的启用入口在输入框上方（每个任务开始时选一次）。
       </p>
@@ -401,43 +415,55 @@ export function ModesSection({
       {error && <p className="hint modes-err">⚠ {errorMessage(error)}</p>}
       {success && <p className="hint modes-ok">✓ {success}</p>}
 
-      <div className="modes-layout">
-        {/* 左侧模式列表 */}
-        <div className="modes-sidebar">
-          {/* 作用域切换（共享组件）：决定新建/保存/删除作用到哪一层。**两层文件互不自动迁移**，
-              所以必须让用户显式选择，不得静默假定。 */}
-          <ScopeSwitch scope={scope} onChange={onSwitchScope} hint={scopeWriteHint} />
-          <div className="modes-sidebar-head">
-            <span className="mf-title">模式（{modes.length}）</span>
-            <button type="button" className="btn small" disabled={!!showNew}
-              onClick={() => setShowNew(true)}>＋ 新建</button>
-          </div>
-          {showNew && (
-            <NewModeForm
-              modes={modes}
-              scope={scope}
-              globalDir={globalDir}
-              onSubmit={onCreate}
-              busy={creating}
-              onCancel={() => { setShowNew(false); setCreateNote('') }}
+      <SplitLayout
+        list={
+          <>
+            <ListToolbar
+              count={modes.length}
+              filter={filter}
+              onFilter={setFilter}
+              placeholder="筛选模式名或描述…"
+              action={(
+                <button type="button" className="btn small primary"
+                  disabled={!!showNew}
+                  onClick={() => { setShowNew(true); setDraft(null); setConfirmDelete(false); }}>
+                  ＋ 新建
+                </button>
+              )}
             />
-          )}
-          {createNote && <p className="hint modes-warn">{createNote}</p>}
-          <div className="modes-list">
+            {showNew && (
+              <NewModeForm
+                modes={modes}
+                scope={scope}
+                globalDir={globalDir}
+                onSubmit={onCreate}
+                busy={creating}
+                onCancel={() => { setShowNew(false); setCreateNote('') }}
+              />
+            )}
+            {createNote && <p className="hint modes-warn">{createNote}</p>}
             {/* 清单为空是**异常态**（后端至少会返回内置模式），此时只给一句总说明：
-                再把三个空组都渲染出来等于同一件事说四遍。 */}
+                再把三个空组都渲染出来等于同一件事说四遍。
+                筛选后一条都没有是**另一种**情况：说明筛的是什么、以及怎么退回去。 */}
             {modes.length === 0
               ? <p className="hint">（没有对外模式）</p>
-              : modeGroups.map((g) => (
-                <div key={g.key} className="modes-group" data-scope={g.key}>
-                  <div className="modes-group-head">
-                    <span>{SCOPE_GROUP_LABEL[g.key]}</span>
-                    <span className="mg-count">{g.items.length}</span>
-                    {g.key === scope && <span className="mg-write">写入此层</span>}
-                  </div>
-                  {g.items.length === 0
-                    ? <p className="hint modes-group-empty">（本层还没有条目）</p>
-                    : g.items.map((m) => (
+              : visibleGroups.length === 0
+                ? (
+                  <p className="hint">
+                    没有匹配「<b>{filter}</b>」的模式（筛选只作用于本分区的清单）。
+                    <button type="button" className="btn small modes-filter-clear"
+                      onClick={() => setFilter('')}>清除筛选</button>
+                  </p>
+                )
+                : visibleGroups.map((g) => (
+                  <ListGroup
+                    key={g.key}
+                    label={SCOPE_GROUP_LABEL[g.key]}
+                    count={g.items.length}
+                    writing={g.key === scope}
+                    empty="（本层还没有条目）"
+                  >
+                    {g.items.map((m) => (
                       <ModeListItem
                         key={`${g.key}:${m.name}`}
                         mode={m}
@@ -446,211 +472,222 @@ export function ModesSection({
                         onClick={() => onSelect(m)}
                       />
                     ))}
-                </div>
-              ))}
-          </div>
-        </div>
+                  </ListGroup>
+                ))}
+          </>
+        }
+        editor={
+          <>
+            {/* 作用域切换（共享组件）：它决定**写入哪一层**，因此放在编辑器顶部——
+                与它真正影响的那几个动作（保存 / 删除）在同一栏里，而不是隔着一条列表。
+                **两层文件互不自动迁移**，所以必须让用户显式选择，不得静默假定。 */}
+            <ScopeSwitch scope={scope} onChange={onSwitchScope} hint={scopeWriteHint} />
 
-        {/* 右侧编辑器 */}
-        <div className="modes-editor">
-          {!selectedName ? (
-            <p className="hint">从左侧选一个模式，或点「＋ 新建」。</p>
-          ) : !effectiveDraft ? (
-            <p className="hint">正在读取该模式的详情…</p>
-          ) : readOnlyBuiltin ? (
-            <>
-              <ModeReadOnlyView mode={detailFor} globalDir={globalDir} />
-              {/* 内置模式只读，但「它实际下发什么」仍要能看——这是配置前该知道的事。 */}
-              <EffectivePanel effective={effective} busy={previewBusy}
-                onRefresh={() => onPreview(selectedName)} />
-            </>
-          ) : (
-            <>
-              <div className="modes-editor-head">
-                <span className="mf-title">{selectedName}{isNew ? '（新建，保存后生效）' : ''}</span>
-                {isNew && <span className="badge">未保存</span>}
-                {!isNew && detailFor && (
-                  <span className={`badge ${detailFor.source === 'global' ? 'scope-global' : detailFor.source === 'workspace' ? 'scope-project' : ''}`}>
-                    {detailFor.source === 'global' ? '全局层定义'
-                      : detailFor.source === 'workspace' ? '项目级定义'
-                      : '内置定义（无文件）'}
-                  </span>
-                )}
-              </div>
-
-              <label>
-                <span>描述</span>
-                <input
-                  value={effectiveDraft.description}
-                  placeholder="一句话说明该模式的用途（会显示在模式清单里）"
-                  onChange={(e) => patchDraft({ description: e.target.value })}
+            {!selectedName ? (
+              <p className="hint">从左侧选一个模式，或点「＋ 新建」。</p>
+            ) : !effectiveDraft ? (
+              <p className="hint">正在读取该模式的详情…</p>
+            ) : readOnlyBuiltin ? (
+              <>
+                <ModeReadOnlyView mode={detailFor} globalDir={globalDir} />
+                {/* 内置模式只读，但「它实际下发什么」仍要能看——这是配置前该知道的事。 */}
+                <EffectivePanel effective={effective} busy={previewBusy}
+                  onRefresh={() => onPreview(selectedName)} />
+              </>
+            ) : (
+              <>
+                <EditorHead
+                  name={selectedName}
+                  badges={(
+                    <>
+                      {isNew && <span className="badge">未保存</span>}
+                      {!isNew && detailFor && (
+                        <span className={`badge ${detailFor.source === 'global' ? 'scope-global' : detailFor.source === 'workspace' ? 'scope-project' : ''}`}>
+                          {detailFor.source === 'global' ? '全局层定义'
+                            : detailFor.source === 'workspace' ? '项目级定义'
+                            : '内置定义（无文件）'}
+                        </span>
+                      )}
+                    </>
+                  )}
+                  note={isNew ? '保存后生效' : ''}
                 />
-              </label>
 
-              <label className="modes-chk">
-                <input type="checkbox" checked={effectiveDraft.read_only}
-                  onChange={(e) => patchDraft({ read_only: e.target.checked })} />
-                <span>
-                  <b>只读</b>
-                  <small>不允许写文件与执行命令（宿主强制，不是靠提示词）</small>
-                </span>
-              </label>
-              <label className="modes-chk">
-                <input type="checkbox" checked={effectiveDraft.external}
-                  onChange={(e) => patchDraft({ external: e.target.checked })} />
-                <span>
-                  <b>加载外部资源</b>
-                  <small>MCP / 插件 / 技能；取消勾选后只留内置能力（提示词里也不出现这些段）</small>
-                </span>
-              </label>
-              <label className="modes-chk">
-                <input type="checkbox" checked={effectiveDraft.lock}
-                  onChange={(e) => patchDraft({ lock: e.target.checked })} />
-                <span>
-                  <b>会话锁定</b>
-                  <small>该模式一旦被任务使用，本会话后续任务都只能用它（不可再切换）</small>
-                </span>
-              </label>
-
-              {/* 技能加载策略三态：与「加载外部资源」是**两条轴**（后者更早，关掉后连目录都不扫） */}
-              <div className="modes-block">
-                <div className="mf-title">技能</div>
-                <label className="modes-chk">
-                  <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'all'}
-                    onChange={() => patchDraft({ skillsMode: 'all' })} />
-                  <span>
-                    <b>全部</b>
-                    <small>全局技能目录 + 本模式专属技能目录（默认）</small>
-                  </span>
-                </label>
-                <label className="modes-chk">
-                  <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'none'}
-                    onChange={() => patchDraft({ skillsMode: 'none' })} />
-                  <span>
-                    <b>不加载任何技能</b>
-                    <small>技能清单段与 use_skill 都不出现（上面的「加载外部资源」关掉时结果相同，但那条更早）</small>
-                  </span>
-                </label>
-                <label className="modes-chk">
-                  <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'only'}
-                    onChange={() => patchDraft({ skillsMode: 'only' })} />
-                  <span>
-                    <b>只要指定的几个</b>
-                    <small>逐个填技能名（与技能目录名或 SKILL.md 的 name 一致）；名单外的技能连正文都取不到</small>
-                  </span>
-                </label>
-
-                {effectiveDraft.skillsMode === 'only' && (
+                {/* ① 基本信息 + 三个开关：都是「这个模式是什么样」的定性描述。 */}
+                <EditorBlock title="基本信息" hint="描述显示在模式清单里，是用户挑模式时看到的唯一说明。">
                   <label>
-                    <span>技能名（逗号或换行分隔）</span>
-                    <textarea
-                      className="modes-skills-names"
-                      value={effectiveDraft.skills.join('\n')}
-                      placeholder={'git-commit\nmobile-frida'}
-                      onChange={(e) => patchDraft({
-                        skills: e.target.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
-                      })}
+                    <span>描述</span>
+                    <input
+                      value={effectiveDraft.description}
+                      placeholder="一句话说明该模式的用途（会显示在模式清单里）"
+                      onChange={(e) => patchDraft({ description: e.target.value })}
                     />
                   </label>
-                )}
 
-                {skillsHint.note && <p className="hint modes-warn" style={{ marginTop: 4 }}>{skillsHint.note}</p>}
-                {/* 专属技能是磁盘上的目录，不在定义文件里 —— 界面必须如实说明这一点，
-                    否则用户会以为「保存」把技能一起写进去了。 */}
-                <p className="hint" style={{ marginTop: 4 }}>
-                  本模式专属技能放在容器目录 <code>{skillsHint.dir}</code> 下（每个技能一个子目录 + <code>SKILL.md</code>，
-                  与全局技能目录同格式）。改动磁盘后需新建会话才生效——上下文段只在会话首轮注入。
-                </p>
-              </div>
+                  <label className="modes-chk">
+                    <input type="checkbox" checked={effectiveDraft.read_only}
+                      onChange={(e) => patchDraft({ read_only: e.target.checked })} />
+                    <span>
+                      <b>只读</b>
+                      <small>不允许写文件与执行命令（宿主强制，不是靠提示词）</small>
+                    </span>
+                  </label>
+                  <label className="modes-chk">
+                    <input type="checkbox" checked={effectiveDraft.external}
+                      onChange={(e) => patchDraft({ external: e.target.checked })} />
+                    <span>
+                      <b>加载外部资源</b>
+                      <small>MCP / 插件 / 技能；取消勾选后只留内置能力（提示词里也不出现这些段）</small>
+                    </span>
+                  </label>
+                  <label className="modes-chk">
+                    <input type="checkbox" checked={effectiveDraft.lock}
+                      onChange={(e) => patchDraft({ lock: e.target.checked })} />
+                    <span>
+                      <b>会话锁定</b>
+                      <small>该模式一旦被任务使用，本会话后续任务都只能用它（不可再切换）</small>
+                    </span>
+                  </label>
+                </EditorBlock>
 
-              {/* 工具白名单三态 */}
-              <div className="modes-block">
-                <div className="mf-title">工具权限</div>
-                <label className="modes-chk">
-                  <input type="radio" name="modes-tools-mode" checked={effectiveDraft.toolsMode === 'all'}
-                    onChange={() => patchDraft({ toolsMode: 'all' })} />
-                  <span>
-                    <b>不限制</b>
-                    <small>全部内置工具都可用（默认）</small>
-                  </span>
-                </label>
-                <label className="modes-chk">
-                  <input type="radio" name="modes-tools-mode" checked={effectiveDraft.toolsMode === 'list'}
-                    onChange={() => patchDraft({ toolsMode: 'list' })} />
-                  <span>
-                    <b>白名单</b>
-                    <small>只放行下面勾选的工具；一个都不勾 = 只剩两个协议工具，无任何实操能力</small>
-                  </span>
-                </label>
+                {/* ② 能力边界：技能与工具两条加载策略。 */}
+                <EditorBlock title="技能加载策略">
+                  <p className="hint" style={{ marginTop: 0 }}>
+                    它与上面「加载外部资源」是<strong>两条轴</strong>：后者更早，关掉后连技能目录都不扫。
+                  </p>
+                  <label className="modes-chk">
+                    <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'all'}
+                      onChange={() => patchDraft({ skillsMode: 'all' })} />
+                    <span>
+                      <b>全部</b>
+                      <small>全局技能目录 + 本模式专属技能目录（默认）</small>
+                    </span>
+                  </label>
+                  <label className="modes-chk">
+                    <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'none'}
+                      onChange={() => patchDraft({ skillsMode: 'none' })} />
+                    <span>
+                      <b>不加载任何技能</b>
+                      <small>技能清单段与 use_skill 都不出现（上面的「加载外部资源」关掉时结果相同，但那条更早）</small>
+                    </span>
+                  </label>
+                  <label className="modes-chk">
+                    <input type="radio" name="modes-skills-mode" checked={effectiveDraft.skillsMode === 'only'}
+                      onChange={() => patchDraft({ skillsMode: 'only' })} />
+                    <span>
+                      <b>只要指定的几个</b>
+                      <small>逐个填技能名（与技能目录名或 SKILL.md 的 name 一致）；名单外的技能连正文都取不到</small>
+                    </span>
+                  </label>
 
-                {effectiveDraft.toolsMode === 'list' && (
-                  <ToolPickerBody
-                    draft={effectiveDraft}
-                    onPatch={patchDraft}
-                    groups={groups}
-                    extGroups={extGroups}
-                    emptyBuiltinHint="读不到内置工具清单（见浏览器控制台），并非「没有工具」。"
-                    intro={(
-                      <p className="hint" style={{ marginTop: 0 }}>
-                        白名单是<strong>绝对名单</strong>：名单外的一切（含 MCP 与插件工具）都不下发、也不执行。
-                        外部来源需在这里显式放行——<strong>「不加载外部资源」是另一条开关</strong>（上面那个勾选框）。
-                      </p>
-                    )}
+                  {effectiveDraft.skillsMode === 'only' && (
+                    <label>
+                      <span>技能名（逗号或换行分隔）</span>
+                      <textarea
+                        className="modes-skills-names"
+                        value={effectiveDraft.skills.join('\n')}
+                        placeholder={'git-commit\nmobile-frida'}
+                        onChange={(e) => patchDraft({
+                          skills: e.target.value.split(/[\n,]/).map((s) => s.trim()).filter(Boolean),
+                        })}
+                      />
+                    </label>
+                  )}
+
+                  {skillsHint.note && <p className="hint modes-warn" style={{ marginTop: 4 }}>{skillsHint.note}</p>}
+                  {/* 专属技能是磁盘上的目录，不在定义文件里 —— 界面必须如实说明这一点，
+                      否则用户会以为「保存」把技能一起写进去了。 */}
+                  <p className="hint" style={{ marginTop: 4 }}>
+                    本模式专属技能放在容器目录 <code>{skillsHint.dir}</code> 下（每个技能一个子目录 + <code>SKILL.md</code>，
+                    与全局技能目录同格式）。改动磁盘后需新建会话才生效——上下文段只在会话首轮注入。
+                  </p>
+                </EditorBlock>
+
+                <EditorBlock title="工具权限">
+                  <label className="modes-chk">
+                    <input type="radio" name="modes-tools-mode" checked={effectiveDraft.toolsMode === 'all'}
+                      onChange={() => patchDraft({ toolsMode: 'all' })} />
+                    <span>
+                      <b>不限制</b>
+                      <small>全部内置工具都可用（默认）</small>
+                    </span>
+                  </label>
+                  <label className="modes-chk">
+                    <input type="radio" name="modes-tools-mode" checked={effectiveDraft.toolsMode === 'list'}
+                      onChange={() => patchDraft({ toolsMode: 'list' })} />
+                    <span>
+                      <b>白名单</b>
+                      <small>只放行下面勾选的工具；一个都不勾 = 只剩两个协议工具，无任何实操能力</small>
+                    </span>
+                  </label>
+
+                  {effectiveDraft.toolsMode === 'list' && (
+                    <ToolPickerBody
+                      draft={effectiveDraft}
+                      onPatch={patchDraft}
+                      groups={groups}
+                      extGroups={extGroups}
+                      emptyBuiltinHint="读不到内置工具清单（见浏览器控制台），并非「没有工具」。"
+                      intro={(
+                        <p className="hint" style={{ marginTop: 0 }}>
+                          白名单是<strong>绝对名单</strong>：名单外的一切（含 MCP 与插件工具）都不下发、也不执行。
+                          外部来源需在这里显式放行——<strong>「不加载外部资源」是另一条开关</strong>（上面那个勾选框）。
+                        </p>
+                      )}
+                    />
+                  )}
+                </EditorBlock>
+
+                {/* ③ 指令正文：模式的核心内容，单独一张卡。 */}
+                <EditorBlock title="专属系统指令正文" hint="留空 = 不追加。它只进上下文段的「运行模式」段，不进身份段与行为内核。">
+                  <textarea
+                    className="modes-prompt"
+                    value={effectiveDraft.prompt}
+                    placeholder="该模式下的专属指令（追加进系统提示词）。留空 = 不追加。"
+                    onChange={(e) => patchDraft({ prompt: e.target.value })}
                   />
-                )}
-              </div>
+                  <p className={`hint ${oversize ? 'modes-err' : ''}`} style={{ marginTop: 4 }}>
+                    {bytes} / {PROMPT_MAX_BYTES} 字节（UTF-8）
+                    {oversize && ' — 超出上限，保存前请先精简'}
+                  </p>
+                </EditorBlock>
 
-              {/* Prompt 编辑器 */}
-              <div className="modes-block">
-                <div className="mf-title">专属系统指令正文</div>
-                <textarea
-                  className="modes-prompt"
-                  value={effectiveDraft.prompt}
-                  placeholder="该模式下的专属指令（追加进系统提示词）。留空 = 不追加。"
-                  onChange={(e) => patchDraft({ prompt: e.target.value })}
-                />
-                <p className={`hint ${oversize ? 'modes-err' : ''}`} style={{ marginTop: 4 }}>
-                  {bytes} / {PROMPT_MAX_BYTES} 字节（UTF-8）
-                  {oversize && ' — 超出上限，保存前请先精简'}
-                </p>
-              </div>
+                <div className="modes-actions">
+                  <button type="button" className="btn primary"
+                    disabled={!dirty || saving || oversize || deleting || !fileInScope}
+                    onClick={() => onSave(selectedName, modePayload(effectiveDraft), scope)}>
+                    {saving ? '保存中…' : (isNew ? '新建模式' : '保存模式')}
+                  </button>
+                  {!isNew && !fileInScope && (
+                    <ScopeMismatchNotice layerName={detailLayerName} scope={scope}
+                      onJump={jumpToDetailScope} />
+                  )}
+                  {!isNew && fileInScope && canDelete(detailFor) && (
+                    confirmDelete ? (
+                      <>
+                        <span className="hint modes-warn">确认删除该{scope === 'global' ? '全局' : '项目级'}定义文件？不可撤销。</span>
+                        <button type="button" className="btn danger" disabled={deleting}
+                          onClick={() => onDelete(selectedName, scope)}>{deleting ? '删除中…' : '确认删除'}</button>
+                        <button type="button" className="btn small" onClick={() => setConfirmDelete(false)}>取消</button>
+                      </>
+                    ) : (
+                      <button type="button" className="btn danger small"
+                        onClick={() => setConfirmDelete(true)}>删除该定义文件</button>
+                    )
+                  )}
+                  {!isNew && !readOnlyBuiltin && !canDelete(detailFor) && (
+                    <span className="hint">这个模式没有定义文件（内置定义），不可删除。</span>
+                  )}
+                </div>
 
-              {/* 操作 */}
-              <div className="modes-actions">
-                <button type="button" className="btn primary"
-                  disabled={!dirty || saving || oversize || deleting || !fileInScope}
-                  onClick={() => onSave(selectedName, modePayload(effectiveDraft), scope)}>
-                  {saving ? '保存中…' : (isNew ? '新建模式' : '保存模式')}
-                </button>
-                {!isNew && !fileInScope && (
-                  <ScopeMismatchNotice layerName={detailLayerName} scope={scope}
-                    onJump={jumpToDetailScope} />
-                )}
-                {!isNew && fileInScope && canDelete(detailFor) && (
-                  confirmDelete ? (
-                    <>
-                      <span className="hint modes-warn">确认删除该{scope === 'global' ? '全局' : '项目级'}定义文件？不可撤销。</span>
-                      <button type="button" className="btn danger" disabled={deleting}
-                        onClick={() => onDelete(selectedName, scope)}>{deleting ? '删除中…' : '确认删除'}</button>
-                      <button type="button" className="btn small" onClick={() => setConfirmDelete(false)}>取消</button>
-                    </>
-                  ) : (
-                    <button type="button" className="btn danger small"
-                      onClick={() => setConfirmDelete(true)}>删除该定义文件</button>
-                  )
-                )}
-                {!isNew && !readOnlyBuiltin && !canDelete(detailFor) && (
-                  <span className="hint">这个模式没有定义文件（内置定义），不可删除。</span>
-                )}
-              </div>
-
-              {/* 生效预览：按**已保存**的定义算——草稿未保存时预览仍是旧定义，面板里会如实说明 */}
-              <EffectivePanel effective={effective} busy={previewBusy} dirty={dirty}
-                onRefresh={() => onPreview(selectedName)} />
-            </>
-          )}
-        </div>
-      </div>
+                {/* 生效预览：按**已保存**的定义算——草稿未保存时预览仍是旧定义，面板里会如实说明 */}
+                <EffectivePanel effective={effective} busy={previewBusy} dirty={dirty}
+                  onRefresh={() => onPreview(selectedName)} />
+              </>
+            )}
+          </>
+        }
+      />
     </div>
   )
 }
