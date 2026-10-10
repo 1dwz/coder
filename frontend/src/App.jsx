@@ -42,9 +42,9 @@ import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
 import { shouldClearSessionError } from './sessionScope.js'
 import { McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
-import { PurposeSection, DanglingSection, ModelLibraryList, ModelWizard } from './settingsCardsModel.jsx'
+import { PurposeSection, DanglingSection, ModelLibraryList, ModelWizard, ModelDialog } from './settingsCardsModel.jsx'
 import {
-  purposeRows, bindingsPayload, thinkingPayload, draftFromSettings, settingsDirtyScopes,
+  purposeRows, bindingsPayload, thinkingPayload, draftFromSettings, usageByModel,
   filterSettingsGroups, settingsItem, emptyModel, advanceFromStep1,
 } from './settingsModel.js'
 import { TokenGate } from './tokenGate.jsx'
@@ -206,16 +206,16 @@ export default function App() {
   ) // 侧栏收起：宽屏为折叠按钮，移动端为抽屉开关
   const [settings, setSettings] = useState(null)
   const [showSettings, setShowSettings] = useState(false)
-  // 设置页草稿的**基线**：最后一次从服务端读到的设置（打开页面时 / 保存成功后各刷一次）。
-  // 「有未保存的改动」= 草稿与它逐字段对不上；没有基线就只能拿草稿跟自己比（旧实现正是如此）。
-  const [settingsSaved, setSettingsSaved] = useState(null)
-  const [settingsBusy, setSettingsBusy] = useState(false) // 保存请求在途（禁用按钮，防重复提交）
-  const [leaveConfirm, setLeaveConfirm] = useState(false) // 「返回应用」撞上未保存改动时的确认条
-  const [saveNote, setSaveNote] = useState(false)         // 保存成功后的短暂回执
-  const saveNoteTimerRef = useRef(null)                   // 回执的定时器（重设前先清，避免叠加）
   const [settingsTab, setSettingsTab] = useState('model')      // 设置页：当前分区（见 settingsModel.js::SETTINGS_GROUPS）
   const [settingsQuery, setSettingsQuery] = useState('')        // 设置页：左侧导航的搜索词
-  const [addWizard, setAddWizard] = useState(null)              // 添加模型向导：null=关闭；{ step, draft }
+  // 添加模型向导：null=关闭；{ step, draft }（两步，见 settingsCardsModel::ModelWizard）。
+  // 「修改模型」与它是**两个**弹窗：新建要分两步问「连哪个上游」与「能做什么」，
+  // 而修改时上游已经知道，只该展示一张能改的表单（见 ModelDialog）。
+  const [addWizard, setAddWizard] = useState(null)
+  // 修改模型弹窗：null=关闭；{ index, draft }。
+  // **草稿只活在这个 state 里**：所有输入都不直接改 `settings.llm_models`，
+  // 点「保存修改」才写回（中途点遮罩/✕ 等于没发生）。
+  const [modelDialog, setModelDialog] = useState(null)
   const [mcpServers, setMcpServers] = useState([])
   const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
   const [pluginServers, setPluginServers] = useState([])
@@ -252,10 +252,6 @@ export default function App() {
   const [agentSaved, setAgentSaved] = useState('')        // 保存/删除成功的一行说明
   const [agentGlobalDir, setAgentGlobalDir] = useState('') // 全局层落点（后端下发）
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
-  const [expandedModels, setExpandedModels] = useState({})  // 设置页：各模型卡展开状态（默认全部折叠）
-  // 模型用途绑定的**草稿**（与 `settings` 里的 llm_models 分开，因为后端下发的是「已保存值 +
-  // 解析视图」，而用户改完未保存时界面必须显示「保存后会怎样」，不能照抄已保存值）。
-  const [subDraft, setSubDraft] = useState({ llm_active: '', subagentDefault: '', subagentTypes: {} })
   // null = 没读到（未打开会话 / 请求失败），[] = 读成功但该工作区确实没有。
   // 必须区分：把失败渲染成空列表等于告诉用户「你没有规则文件」——
   // 之前 /api/rules 恒 400 时正是这样把缺陷藏了好一阵（见 routes/files.rs::RulesQuery）。
@@ -1229,7 +1225,7 @@ export default function App() {
     refreshMcp()
     refreshPlugins()
     getSettings(currentCwdRef.current || '')
-      .then((s) => { setSettings(s); syncSubDraft(s) })
+      .then((s) => { setSettings(s) })
       .catch(() => {})
   }
 
@@ -2807,21 +2803,15 @@ export default function App() {
   async function openSettings() {
     // 带上当前工作区：后端才能列出该工作区的**自定义**子代理类型供绑定模型
     //（自定义类型定义在 `<工作区>/.coder/agents/*.md`，不带 cwd 就看不到它们）。
+    //
+    // 每次打开都**重读**：所有改动都已即时落盘（见 `putSettingsNow`），
+    // 因此服务端读数就是真值，不需要本地草稿或基线。
     try {
-      const s = await getSettings(currentCwdRef.current || '')
-      setSettings(s)
-      setSettingsSaved(s)
-      syncSubDraft(s)
+      setSettings(await getSettings(currentCwdRef.current || ''))
     } catch (e) {
-      // 读失败时**没有基线**（置 null）：页面会如实说明「无法判断是否有未保存的改动」，
-      // 而不是拿一个不知来自哪个工作区的旧基线去下结论。
-      setSettingsSaved(null)
       handleErr(e)
     }
-    setExpandedModels({}) // 重置模型卡展开状态（回落到默认折叠）
     setSettingsQuery('') // 清空上次的搜索词（带过来会让人以为设置项少了）
-    setLeaveConfirm(false) // 上次留下的确认条不得带进这一次
-    clearSaveNote()
     setShowSettings(true)
   }
 
@@ -2845,109 +2835,37 @@ export default function App() {
     }
   }
 
-  /// 后端设置的**已保存值** → 用途草稿。
+  /// 立即写回设置，并把服务端读数拉回本地。
   ///
-  /// 每次拉到设置后都调一次：草稿是「用户正在编辑但还没保存」的意图，
-  /// 而重拉意味着服务端状态才是基线（如轮换口令、在别处改了配置）。
-  /// 只在**拉取时**重置，不放 `useEffect` 跟着 `settings` 变——那会让用户的下拉选择被自己的编辑冲掉。
-  function syncSubDraft(s) {
-    setSubDraft(draftFromSettings(s))
-  }
-
-  /// 保存成功后的短暂回执（2.5s 后自行消失）。重设前先清掉上一个定时器：连点保存
-  /// 不得留下多个定时器叠加（它们会互相踩"何时收起回执"）。
-  function flashSavedNote() {
-    if (saveNoteTimerRef.current) clearTimeout(saveNoteTimerRef.current)
-    setSaveNote(true)
-    saveNoteTimerRef.current = setTimeout(() => {
-      saveNoteTimerRef.current = null
-      setSaveNote(false)
-    }, 2500)
-  }
-
-  /// 收起回执并取消它的定时器（关闭 / 放弃改动 / 重开设置页时都要走到，
-  /// 否则会留下一个空转到超时的定时任务）。
-  function clearSaveNote() {
-    if (saveNoteTimerRef.current) {
-      clearTimeout(saveNoteTimerRef.current)
-      saveNoteTimerRef.current = null
+  /// 这是设置页**唯一**的写入路径：模型弹窗的「保存修改」、用途下拉、失效引用的清除都走它。
+  /// 没有底部保存按钮，因此也不需要「未保存改动」这套宿主状态（基线 / 脏判定 / 离开确认 /
+  /// 放弃按钮）——它们已随保存条一同删除。
+  ///
+  /// 失败时**不动本地读数**（`settings` 保持原样）：后端没写成功，界面就不该说改了。
+  /// 需要额外回滚（如乐观更新过的下拉）的调用点传 `onFail`。
+  async function putSettingsNow(patch, { onFail } = {}) {
+    try {
+      await putSettings(patch)
+    } catch (e) {
+      handleErr(e)
+      if (onFail) onFail()
+      return false
     }
-    setSaveNote(false)
+    // 写成功后重读：后端会归一化模型字段，而 `model_purposes` / `model_references` /
+    // `thinking` 这些派生视图也是它算出来的。拿自己的 payload 当读数会让界面与
+    // 服务端产生偏差，而这个偏差自己不会消失。
+    try {
+      setSettings(await getSettings(currentCwdRef.current || ''))
+    } catch (e) {
+      handleErr(e)
+    }
+    return true
   }
 
-  /// 放弃未保存的改动：草稿回到基线（打开设置页时 / 上次保存成功后从服务端读到的值）。
-  ///
-  /// 用「放弃改动」而不是「取消」：后者同时可以指「关掉页面」和「丢掉编辑」，
-  /// 而两者后果完全不同（一个只是离开，另一个丢掉输入）——一个按钮只能有一个含义。
-  function discardDrafts() {
-    if (!settingsSaved) return
-    setSettings(settingsSaved)
-    syncSubDraft(settingsSaved)
-    clearSaveNote()
-    setLeaveConfirm(false)
-  }
-
-  /// 真正关闭设置页：**同时把草稿恢复到基线**。
-  ///
-  /// 旧实现只 `setShowSettings(false)`，草稿留在 state 里：聊天界面会拿这份没保存的
-  /// `llm_active` / `llm_models` 当已保存值用（模型标签、上下文窗口都跟着变），直到下次
-  /// 打开设置页才被服务端值悄悄冲掉——界面显示了一个「其实没保存」的配置。
+  /// 关闭设置页。**不需要复位草稿**：改动都已在写入时落盘（见 `putSettingsNow`），
+  /// `settings` 就是服务端读数。
   function closeSettings() {
     setShowSettings(false)
-    setLeaveConfirm(false)
-    clearSaveNote()
-    if (settingsSaved) {
-      setSettings(settingsSaved)
-      syncSubDraft(settingsSaved)
-    }
-  }
-
-  /// 「返回应用」：有未保存改动时先问一句，不静默丢弃（离开就失去这些编辑）。
-  function requestCloseSettings() {
-    if (draftsDirty) { setLeaveConfirm(true); return }
-    closeSettings()
-  }
-
-  /// 保存：写完**留在页面上**（不关页）。
-  ///
-  /// 关页的旧行为让「保存成功」只能靠「页面关了」来推断，而保存失败与保存成功看起来
-  /// 完全一样（都关不了页就看不到），因此现在明确不改页：脏→净的转变就在保存条上发生。
-  async function saveSettings() {
-    if (!draftsDirty || settingsBusy) return
-    // 保存前后的草稿快照：await 期间用户可能又改了东西，回来时只覆盖**没被再改过**的
-    // 那些字段（引用比较即「期间无人编辑」）——否则会把他等待期间敲进去的内容一并抹掉。
-    const draftAtSave = settings
-    const subAtSave = subDraft
-    setSettingsBusy(true)
-    try {
-      // lan_token 是服务端凭据，只读展示用，不回传（PUT 里没有这个字段）。
-      // `model_purposes` / `model_references` / `thinking` 是后端下发的**只读派生视图**，
-      // 回传会让 PUT 多出一批无意义字段（且它们的语义是“算出来的”，不是“存起来的”）。
-      const { lan_token, model_purposes, model_references, thinking, ...rest } = settings
-      // 用途绑定改名了两个字段（`llm_active` 沿用、子代理模型是新字段），一并写回。
-      const bindings = bindingsPayload(subDraft)
-      // 思考两字段也从模型卡草稿写回（缺字段会让后端按默认处理 = 静默重置用户的配置）。
-      // 注意这里用 `Object.assign` 而不是对象展开：静态检查把 `...thinkingPayload(m)` 里的
-      // 展开号当成成员访问，会误报「导入了没用」——用显式变量还顺带可读性好一点。
-      const modelsWithThinking = (rest.llm_models || []).map((m) =>
-        Object.assign({}, m, thinkingPayload(m)),
-      )
-      await putSettings({
-        ...rest,
-        ...bindings,
-        // `llm_active` 必须跟用途草稿走（用户可能只在用途区改了下拉，模型卡里没动任何东西）。
-        llm_active: bindings.llm_active,
-        llm_models: modelsWithThinking,
-      })
-      // 保存后**重读**服务端当新基线：后端会归一化（思考声明、模型字段），而用途绑定、
-      // 引用计数这些派生视图也是它算出来的。拿自己的 payload 当基线会让界面上的
-      // 「已保存」与服务的真实状态产生偏差，而这个偏差自己不会消失。
-      const s = await getSettings(currentCwdRef.current || '')
-      setSettingsSaved(s)
-      setSettings((cur) => (cur === draftAtSave ? s : cur))
-      setSubDraft((cur) => (cur === subAtSave ? draftFromSettings(s) : cur))
-      flashSavedNote()
-    } catch (e) { handleErr(e) } finally { setSettingsBusy(false) }
   }
 
   /// 重新生成长期访问口令。成功后立即把新值写回本地 settings —— 旧口令此刻在服务端
@@ -3034,37 +2952,57 @@ export default function App() {
     return null
   }
 
-  // 「有未保存的改动」：整页共用一个草稿，因此也共用一个基线（`settingsSaved`），
-  // 两块草稿都要算（模型分区的用途绑定 + 模型库，通用分区的技能目录 + 局域网）。
-  const dirtyScopes = settingsDirtyScopes(settingsSaved, settings, subDraft)
-  const draftsDirty = dirtyScopes.length > 0
-  // 带上分区名：草稿是整页共用的，站在别的分区时看不见模型分区里改了什么。
-  const dirtyText = dirtyScopes.map((k) => (settingsItem(k) || {}).label).filter(Boolean).join('、')
-  // 只有这两个分区的字段是「改完要点保存」的（其余分区改一下即时生效）。
-  const draftTab = settingsTab === 'model' || settingsTab === 'general' || settingsTab === 'goal'
-  // 保存条的左半边文案：全页唯一一处回答「现在到底有没有没保存的东西」。
-  // 分支顺序就是优先级——读不到基线时**不能说「没有改动」**，那是在拿猜测报告事实。
-  const draftStatus = !settingsSaved
-    ? '未读到服务端设置，无法判断是否有未保存的改动'
-    : draftsDirty
-      ? `● 有未保存的改动（${dirtyText}）`
-      : draftTab ? '没有未保存的改动' : '本页改动即时生效，无需保存'
-  const draftStatusWarn = !settingsSaved || draftsDirty
+  /// 「默认模型」（`llm_active`）当前指向谁：用途区与模型卡的「默认」标记**同源**，
+  /// 两处各算一份时会出现「卡上写着默认、下拉却不是它」。
+  const defaultModelName = String(settings?.llm_active || '').trim()
 
-  function updateModel(i, patch) {
-    setSettings((s) => ({ ...s, llm_models: s.llm_models.map((m, j) => (j === i ? { ...m, ...patch } : m)) }))
+  /// 一个模型当前的引用清单（用途标题列表）。列表卡上的「被 N 处引用」与编辑弹窗里
+  /// 「改名会打断哪些用途」的提示必须**同源**，否则会出现「卡上说被 2 处引用、弹窗里说没人用」。
+  /// 复用 `purposeRows` → `usageByModel`（与用途区同一份计算）。
+  const refsOfModel = (name) => usageByModel(purposeRows(settings?.model_purposes, settings?.llm_models, null)).get(name) || []
+
+  // ---- 模型弹窗（修改）----
+  //
+  // 与新建向导的区别：修改时上游已知，不该再问一遍；弹窗只给一张能改的表单。
+  // 输入都改**弹窗自己的草稿**，点「保存修改」才写回。
+  function openModelDialog(i) {
+    const m = (settings?.llm_models || [])[i]
+    if (!m) return
+    setModelDialog({ index: i, draft: { ...m } })
   }
-  function removeModel(i) {
-    setSettings((s) => {
-      const models = s.llm_models.filter((_, j) => j !== i)
-      const active = models.some((m) => m.name === s.llm_active) ? s.llm_active : (models[0]?.name || '')
-      return { ...s, llm_models: models, llm_active: active }
-    })
-    // 删了模型后，子代理草稿里可能留下指向它的绑定：不回滚（用户可能只是改名/重建），
-    // 但工具区与用途区会把它归入「失效引用」并给出逐条清除按钮——不静默抹掉用户输入，
-    // 也不让它无声留在那里。
+  function patchModelDialog(p) {
+    setModelDialog((d) => (d ? { ...d, draft: { ...d.draft, ...p } } : d))
   }
-  function setActiveModel(name) { setSubDraft((d) => ({ ...d, llm_active: name })) }
+  /// 保存弹窗草稿：把**整个** `llm_models` 写回（后端 PUT 是整份覆盖）。
+  /// 思考四字段必须显式带上（缺字段会被后端按默认处理 = 静默重置用户的配置）。
+  async function saveModelDialog() {
+    const d = modelDialog
+    if (!d) return
+    const models = (settings?.llm_models || []).map((m, i) =>
+      i === d.index ? Object.assign({}, d.draft, thinkingPayload(d.draft)) : Object.assign({}, m, thinkingPayload(m)),
+    )
+    const saved = await putSettingsNow({ llm_models: models, llm_active: settings?.llm_active || '' })
+    if (saved) setModelDialog(null)
+  }
+  /// 删除模型：模型卡上的「删除」直接生效，不再问第二遍 —— 按钮上已经写明了「仍有 N 处引用」
+  /// （按钮文案就是确认信息）。`llm_models` 与 `llm_active` 必须**同一次**写回：分两次时
+  /// 后者会落在已不存在的名字上。
+  async function removeModel(i) {
+    const models = (settings?.llm_models || []).filter((_, j) => j !== i)
+    const active = models.some((m) => m.name === settings?.llm_active)
+      ? settings?.llm_active
+      : (models[0]?.name || '')
+    await putSettingsNow({ llm_models: models, llm_active: active })
+    // 删了模型后，用途绑定里可能留下指向它的名字：不静默抹掉（用户可能只是改名/重建），
+    // 「失效引用」区会把它逐条列出并给出清除按钮。
+  }
+  /// 把「默认模型」这一用途指向该模型（写 `llm_active`）。
+  /// 与用途区那个下拉等价，只是入口在编辑弹窗里。
+  async function setActiveModel(name) {
+    const prev = settings?.llm_active || ''
+    setSettings((s) => ({ ...s, llm_active: name }))
+    await putSettingsNow({ llm_active: name }, { onFail: () => setSettings((s) => ({ ...s, llm_active: prev })) })
+  }
 
   // ---- 添加模型向导（两步）----
   //
@@ -3085,49 +3023,65 @@ export default function App() {
   function submitWizard() {
     const w = addWizard
     if (!w) return
-    const at = (settings?.llm_models || []).length
-    setSettings((s) => ({ ...s, llm_models: [...(s.llm_models || []), w.draft] }))
-    // 新加的模型展开着交付：用户刚填完这些字段，多半还要复核一眼。
-    setExpandedModels((m) => ({ ...m, [at]: true }))
+    const model = Object.assign({}, w.draft, thinkingPayload(w.draft))
+    const models = [...(settings?.llm_models || []), model]
+    // 新建的模型若还没有任何可用模型，它就自然成为首个可用模型（后端按列表顺序取）——
+    // 但「默认模型」是显式绑定，不跟着走，因此这里必须把 `llm_active` 原值一并带上：
+    // 只传 `llm_models` 时后端会用 `models.first().name` 覆写它（见 `routes::put_settings`），
+    // 等于顺手换了个默认模型。
+    putSettingsNow({ llm_models: models, llm_active: settings?.llm_active || '' })
     setAddWizard(null)
   }
   function startAddPlugin() {
     setPluginEditor({ name: '', url: '', enabled: true, varsKeys: [], vars: [] })
   }
 
-  /// 用途绑定：从下拉选一个模型写进草稿。
+  /// 用途绑定：从下拉选一个模型，**当场写回**（没有草稿，也就没有「保存」）。
   ///
   /// `row` 是 `settingsModel::purposeRows` 造出的展示行，因此只需要认 `key`：
   /// - `chat` → 默认模型（`llm_active`，仍存在既有字段里，存储不变）
   /// - `subagent` → 子代理默认
   /// - `type:<名称>` → 该类型的专属绑定
-  const pickPurposeModel = (row, value) => {
+  ///
+  /// 三个绑定都在 `subagent_models` 这一项里（除 `llm_active`），因此写回时要把整项算出来
+  /// —— 后端 PUT 对 `subagent_models` 是整份覆盖（显式传空对象才是清空）。
+  const pickPurposeModel = async (row, value) => {
     const v = String(value || '')
+    const cur = draftFromSettings(settings)
+    let next = cur
     if (row.key === 'chat') {
-      setSubDraft((d) => ({ ...d, llm_active: v }))
-      return
+      next = { ...cur, llm_active: v }
+    } else if (row.key === 'subagent') {
+      next = { ...cur, subagentDefault: v }
+    } else {
+      const t = String(row.key).replace(/^type:/, '')
+      next = { ...cur, subagentTypes: { ...cur.subagentTypes, [t]: v } }
     }
-    if (row.key === 'subagent') {
-      setSubDraft((d) => ({ ...d, subagentDefault: v }))
-      return
-    }
-    const t = String(row.key).replace(/^type:/, '')
-    setSubDraft((d) => ({ ...d, subagentTypes: { ...d.subagentTypes, [t]: v } }))
+    const bindings = bindingsPayload(next)
+    // 乐观更新：调用方传进来的 `value` 就是新值，写回后重读会覆盖成服务端归一值。
+    setSettings((s) => ({ ...s, llm_active: bindings.llm_active, subagent_models: bindings.subagent_models }))
+    await putSettingsNow(
+      { llm_active: bindings.llm_active, subagent_models: bindings.subagent_models },
+      { onFail: () => setSettings((s) => ({ ...s, llm_active: cur.llm_active, subagent_models: bindingsPayload(cur).subagent_models })) },
+    )
   }
 
-  /// 清除一条失效绑定（只清那一条，不动其它用途）。
+  /// 清除一条失效绑定（只清那一条，不动其它用途）。清空 → 该项从 `subagent_models` 里落盘时
+  /// 被丢掉（「空串 = 不覆盖」），因此写回整项即可。
   const clearPurposeBinding = (bad) => {
+    const cur = draftFromSettings(settings)
+    let next = cur
     if (bad.key === 'chat') {
-      setSubDraft((d) => ({ ...d, llm_active: '' }))
+      next = { ...cur, llm_active: '' }
     } else if (bad.key === 'subagent') {
-      setSubDraft((d) => ({ ...d, subagentDefault: '' }))
+      next = { ...cur, subagentDefault: '' }
     } else {
       const t = String(bad.key).replace(/^type:/, '')
-      setSubDraft((d) => ({
-        ...d,
-        subagentTypes: { ...d.subagentTypes, [t]: '' },
-      }))
+      next = { ...cur, subagentTypes: { ...cur.subagentTypes, [t]: '' } }
     }
+    const bindings = bindingsPayload(next)
+    setSettings((s) => ({ ...s, llm_active: bindings.llm_active, subagent_models: bindings.subagent_models }))
+    putSettingsNow({ llm_active: bindings.llm_active, subagent_models: bindings.subagent_models })
   }
 
   // 窄屏判据（手机）：只服务于**换文案**这类 CSS 管不到的地方（输入区占位提示）。
@@ -3446,7 +3400,7 @@ export default function App() {
           {/* 左栏：返回 + 搜索 + 分组导航。设置是**全屏一层**（不再是叠在半透明遮罩上的弹窗）：
               它有搜索与分组，本质是一个页面而不是一个对话框。 */}
           <aside className="settings-side">
-            <button className="settings-back" onClick={requestCloseSettings}>
+            <button className="settings-back" onClick={closeSettings}>
               <span className="sb-arrow">←</span> 返回应用
             </button>
             <div className="settings-search">
@@ -3496,8 +3450,6 @@ export default function App() {
                 <p className="settings-head-desc">{tabInfo.desc}</p>
               </div>
               <span className="spacer" />
-                      {/* 「未保存」不再挂在这里：它与底部的「保存」隔着一整屏，用户得在两处做关联，
-                  而唯一的状态指示现在就在保存条里、与按钮同一行（见 .settings-foot）。 */}
               {settingsTab === 'model' && (
                 <button className="btn primary" onClick={startAddModel}>＋ 添加模型</button>
               )}       {settingsTab === 'plugin' && (
@@ -3520,33 +3472,32 @@ export default function App() {
             </header>
 
             <div className="settings-panel">
-            {/* ---- 模型分区：用途绑定 + 模型库 + 思考配置 ----
-                目标不再是「一堆模型卡」，而是先回答「谁在用哪个模型」，再管模型本身。
-                三块共用一个真值：`purposeRows(settings.model_purposes, settings.llm_models, subDraft)`
-                ——用途区与模型卡上的「被 N 处引用」必须同源，否则会出现自相矛盾的一屏。 */}
+            {/* ---- 模型分区：用途绑定 + 模型库 ----
+                目标不是「一堆模型卡」，而是先回答「谁在用哪个模型」，再管模型本身。
+                三块共用同一个真值：`purposeRows(settings.model_purposes, settings.llm_models, null)`
+                ——用途区与模型卡上的「被 N 处引用」必须同源，否则会出现自相矛盾的一屏。
+
+                传 `null` 作草稿：**不再有草稿**。每个改动都当场写回服务端（`putSettingsNow`），
+                `settings` 就是已保存值，因此解析链直接按它算。 */}
             {settingsTab === 'model' && (() => {
-              const rows = purposeRows(settings.model_purposes, settings.llm_models, subDraft)
+              const rows = purposeRows(settings.model_purposes, settings.llm_models, null)
+              const bindings = draftFromSettings(settings)
               return (
                 <>
-                  {/* 标题与「+ 添加模型」已提到外层 header（与侧栏同源那个），
-                      这里只剩本分区的草稿提示 —— 两处各写一份标题必然漂移。 */}
-
                   <PurposeSection
                     purposes={settings.model_purposes}
                     models={settings.llm_models}
-                    draft={subDraft}
+                    draft={bindings}
                     onPick={pickPurposeModel}
                   />
 
                   <ModelLibraryList
                     models={settings.llm_models}
                     rows={rows}
-                    expanded={expandedModels}
                     thinking={settings.thinking}
-                    onToggle={(i) => setExpandedModels((s) => ({ ...s, [i]: !(s[i] ?? false) }))}
-                    onChange={updateModel}
+                    defaultName={defaultModelName}
+                    onEdit={openModelDialog}
                     onDelete={removeModel}
-                    onSetDefault={setActiveModel}
                   />
 
                   <DanglingSection
@@ -3558,8 +3509,9 @@ export default function App() {
                   <p className="hint">
                     上下文窗口用于自动压缩/裁剪历史（0 = 不限制）；最大输出为 0 时使用上游默认；
                     Base URL 为空的模型不参与调用（但仍可留在列表里备用）。
-                            子代理的模型在**每个子代理进程启动时**解析一次，改完对本任务内已派发的子代理不生效。
-                    本页与「常规」的改动要在页面底部的保存条里点「保存」才生效（其余分区改一下即时生效）。           </p>
+                    所有改动（含用途绑定与模型）一改就落盘，无需再点保存。
+                    子代理的模型在**每个子代理进程启动时**解析一次，改完对本任务内已派发的子代理不生效。
+                  </p>
                 </>
               )
             })()}
@@ -3704,8 +3656,11 @@ export default function App() {
             {settingsTab === 'general' && (
               <div className="settings-form">
                 <label>技能目录（Skills）</label>
+                {/* 两个字段都是一改就落盘（`putSettingsNow`）：没有底部保存按钮了，
+                    再走本地 `setSettings` 就等于「改了但没存」，而界面看不出区别。 */}
                 <input value={settings.skills_dir || ''} placeholder="%APPDATA%\coder\skills"
-                  onChange={(e) => setSettings({ ...settings, skills_dir: e.target.value })} />
+                  onChange={(e) => setSettings({ ...settings, skills_dir: e.target.value })}
+                  onBlur={(e) => putSettingsNow({ skills_dir: e.target.value })} />
 
                 {/* 局域网访问：绑定 0.0.0.0 供同网段手机/平板访问，保存后立即生效；
                     非本机来源还需出示访问口令（见 settingsCards::LanCard 与后端 auth::gate） */}
@@ -3734,17 +3689,23 @@ export default function App() {
                   </span>
                 </label>
 
+                {/* 局域网开关同样是「改了就落盘」：`LanCard` 把新值交给 onPatch，
+                    这里写本地读数（开关不能等防抖或失焦）并立即 PUT。 */}
                 <LanCard
                   settings={settings}
-                  onPatch={(p) => setSettings({ ...settings, ...p })}
+                  onPatch={(p) => {
+                    setSettings((s) => ({ ...s, ...p }))
+                    putSettingsNow(p)
+                  }}
                   onRotate={rotateLanTokenAndShow}
                 />
               </div>
             )}
 
             {/* ---- 提问与目标分区：提问超时自动回应 + 长期目标轮数/提问时限 ----
-                三个数字都走草稿型保存（与「常规」同一底部保存条）。保存后立即生效：
-                提问超时在**下一次**提问的工具轮读取；目标轮数上限在**开启新目标**时快照；
+                三个数字都在**失焦时**落盘（`putSettingsNow`）：它们在输入框里敲一位就应该存在本地，
+                但每敲一位都 PUT 会造出一串无意义写入（而输入框里的值可能是「1」，还没敲完）。
+                落盘后立即生效：提问超时在**下一次**提问的工具轮读取；目标轮数上限在**开启新目标**时快照；
                 目标内提问时限在目标轮的每次工具轮读取。 */}
             {settingsTab === 'goal' && (
               <div className="settings-form">
@@ -3755,6 +3716,7 @@ export default function App() {
                   max={86400}
                   value={settings.ask_timeout_secs ?? 1800}
                   onChange={(e) => setSettings({ ...settings, ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
+                  onBlur={(e) => putSettingsNow({ ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
                 />
                 <p className="hint">
                   <code>ask_user_question</code> 等待用户作答的上限。超时即作废本次提问、由模型按自己的判断继续
@@ -3768,6 +3730,7 @@ export default function App() {
                   max={500}
                   value={settings.goal_max_turns ?? 50}
                   onChange={(e) => setSettings({ ...settings, goal_max_turns: e.target.value === '' ? '' : Number(e.target.value) })}
+                  onBlur={(e) => putSettingsNow({ goal_max_turns: e.target.value === '' ? '' : Number(e.target.value) })}
                 />
                 <p className="hint">
                   一个目标最多自动推进多少轮；达到上限仍未完成即判失败（可在报告里看到原因）。
@@ -3781,6 +3744,7 @@ export default function App() {
                   max={86400}
                   value={settings.goal_ask_timeout_secs ?? 120}
                   onChange={(e) => setSettings({ ...settings, goal_ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
+                  onBlur={(e) => putSettingsNow({ goal_ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
                 />
                 <p className="hint">
                   目标轮是无人值守场景：目标是「开启后不管、等报告」。因此目标内提问用<b>更短</b>的超时，
@@ -3789,44 +3753,6 @@ export default function App() {
               </div>
             )}
             </div>
-
-            {/* 保存条：**唯一**的「未保存」指示位置，且只对草稿型分区（模型 / 常规）有意义
-                ——其余分区改一下即时生效（那类分区也会在这里如实说明）。
-                状态、放弃、保存同处一行，用户不必再去页面顶部找一个孤立的标记；
-                草稿非空时「返回应用」会先确认一次，不静默丢掉编辑。 */}
-            <footer className="settings-foot">
-              {leaveConfirm ? (
-                <>
-                  <span className="settings-foot-status warn">
-                    有未保存的改动（{dirtyText}），返回将丢弃它们。
-                  </span>
-                  <span className="spacer" />
-                  <button className="btn" onClick={() => setLeaveConfirm(false)}>继续编辑</button>
-                  <button className="btn danger" onClick={closeSettings}>丢弃并返回</button>
-                </>
-              ) : (
-                <>
-                  <span className={`settings-foot-status ${draftStatusWarn ? 'warn' : ''}`}>
-                    {draftStatus}
-                  </span>
-                  {/* 草稿按钮只在「本分区是草稿型」或「确实有草稿待处理」时出现。
-                      否则一页上会同时站着两个保存按钮（本分区头部的主操作 + 这里这个），
-                      而这里那个在非草稿分区点了什么也不会发生 —— 用户只能问「两个都要点吗」。 */}
-                  {(draftTab || draftsDirty) && (
-                    <>
-                      {saveNote && <span className="settings-foot-status ok">✓ 已保存</span>}
-                      <span className="spacer" />
-                      <button className="btn" disabled={!draftsDirty || settingsBusy}
-                        onClick={discardDrafts} title="把草稿恢复到上次保存的状态（不关闭设置页）">放弃改动</button>
-                      <button className="btn primary" disabled={!draftsDirty || settingsBusy}
-                        onClick={saveSettings} title="写入配置并留在本页（保存成功后状态会变成「没有未保存的改动」）">
-                        {settingsBusy ? '保存中…' : (draftTab ? '保存' : `保存（${dirtyText}）`)}
-                      </button>
-                    </>
-                  )}
-                </>
-              )}
-            </footer>
           </section>
         </div>
       )}
@@ -3843,6 +3769,23 @@ export default function App() {
           onStep={goWizardStep}
           onCancel={() => setAddWizard(null)}
           onSubmit={submitWizard}
+        />
+      )}
+
+      {/* 修改模型弹窗（与新建向导并列的第二个弹窗，不是同一个组件）。
+          为什么要分开：新建要分两步问「连哪个上游」，修改时上游已知，只该给一张表单。 */}
+      {modelDialog && settings && (
+        <ModelDialog
+          draft={modelDialog.draft}
+          index={modelDialog.index}
+          models={settings.llm_models || []}
+          options={settings.thinking}
+          isDefault={modelDialog.draft.name === defaultModelName}
+          refs={refsOfModel(modelDialog.draft.name)}
+          onChange={patchModelDialog}
+          onCancel={() => setModelDialog(null)}
+          onSave={saveModelDialog}
+          onSetDefault={setActiveModel}
         />
       )}
 

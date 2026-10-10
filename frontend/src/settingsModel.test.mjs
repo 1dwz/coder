@@ -14,13 +14,13 @@ import assert from 'node:assert/strict'
 import {
   FOLLOW_VALUE, KIND_CHAT, KIND_SUBAGENT, KIND_SUBAGENT_TYPE, THINKING_LEVELS,
   purposeRows, purposeTitle, purposeHint, sourceLabel, modelOptions,
-  bindingsPayload, bindingsChanged, usageByModel, danglingBindings,
+  bindingsPayload, usageByModel, danglingBindings,
   thinkingCapability, clampLevel, normalizeLevel, strengthButtons, applyStrength, levelsToSpec,
   thinkingFormats, thinkingEffortModes, thinkingModel, thinkingPayload, modelBadges,
   CAPABILITIES, capabilityState, applyCapability,
   CONTEXT_PRESETS, contextWindowChoice, emptyModel, httpWarning,
-  advanceFromStep1, wizardProblems, stepProblems, modelsChanged,
-  settingsDirtyScopes, settingsDraftChanged, draftFromSettings, SETTINGS_DRAFT_FIELDS,
+  advanceFromStep1, wizardProblems, stepProblems,
+  draftFromSettings,
   SETTINGS_GROUPS, settingsItem, filterSettingsGroups,
 } from './settingsModel.js'
 
@@ -145,7 +145,7 @@ t('引用计数覆盖各用途，删除提示据此生成', () => {
   assert.equal(usage.get('停用'), undefined, '未被引用的模型不出现在表里')
 })
 
-t('失效引用：草稿里绑了、模型列表里没有的名字要单独列出', () => {
+t('失效引用：绑了、模型列表里没有的名字要单独列出', () => {
   const rows = purposeRows(purposes(), M(), {
     llm_active: '早就删掉的模型',
     subagentDefault: '',
@@ -171,18 +171,6 @@ t('payload 组装：空绑定不落盘、类型值是字符串', () => {
   })
   assert.equal(p.llm_active, '默认', '要去空白')
   assert.deepEqual(p.subagent_models, { default: '', types: { general: '强' } })
-})
-
-t('改动判定：逐字段比较，不受键顺序影响', () => {
-  const saved = {
-    llm_active: '默认',
-    subagent_models: { default: '便宜', types: { general: '强', research: '' } },
-  }
-  const same = { llm_active: '默认', subagentDefault: '便宜', subagentTypes: { research: '', general: '强' } }
-  assert.equal(bindingsChanged(saved, same), false, '键顺序不同不算改动')
-  assert.equal(bindingsChanged(saved, { ...same, subagentDefault: '强' }), true)
-  assert.equal(bindingsChanged(saved, { ...same, subagentTypes: { general: '强' } }), false, '空值等于没有')
-  assert.equal(bindingsChanged(saved, { ...same, llm_active: '' }), true, '清空默认模型是改动')
 })
 
 // ---------------- ⑤ 思考强度 ----------------
@@ -413,23 +401,6 @@ t('上下文窗口：命中档位就选中它，否则标为自定义（真值�
   for (const p of CONTEXT_PRESETS) assert.ok(p.label, `${p.value} 必须有文案`)
 })
 
-t('模型列表的未保存判定：逐字段比较，两处草稿各自独立', () => {
-  const saved = { llm_models: [model('A', 'http://a')] }
-  assert.equal(modelsChanged(saved, { llm_models: [model('A', 'http://a')] }), false)
-  // 任一关注字段变化都要算（漏一个字段 = 改了它却不亮「未保存」）
-  for (const patch of [
-    { name: 'B' }, { base_url: 'http://b' }, { api_key: 'k' }, { model: 'other' },
-    { context_window: 1000 }, { max_tokens: 500 }, { vision: true },
-    { thinking_level: 'high' }, { thinking_map: 'low' }, { thinking_format: 'qwen' }, { effort_mode: 'off' },
-  ]) {
-    const draft = { llm_models: [{ ...model('A', 'http://a'), ...patch }] }
-    assert.equal(modelsChanged(saved, draft), true, `${Object.keys(patch)[0]} 变更必须算作有改动`)
-  }
-  // 数量变化 / 空值差异
-  assert.equal(modelsChanged(saved, { llm_models: [] }), true)
-  assert.equal(modelsChanged({}, { llm_models: [model('A', 'http://a')] }), true)
-})
-
 // ---------------- ⑦ 设置页导航 ----------------
 
 t('设置页导航：分组与项目齐全，且每项都有说明（说明在内容区顶部显示）', () => {
@@ -509,105 +480,12 @@ t('模型下拉：列全部模型并标注未启用，但不隐藏它们', () =>
   assert.equal(opts[2].label, '（未命名模型）')
 })
 
-// ---------------- ⑨ 未保存判定（草稿 vs 已保存基线） ----------------
+// ---------------- ⑨ 设置 → 绑定草稿（唯一消费者是用途绑定区的「当前值」） ----------------
 //
-// 这一组守的是「未保存」标记的可信度：它曾经拿草稿跟自己比（`modelsChanged(settings, subDraft)`
-// 的第二个参数里压根没有 `llm_models`），于是只要模型库非空就恒为「有改动」。
-// 一个常亮的标记与旁边那个「保存」按钮一起，构成了「它到底要我干什么」的困惑。
-
-/// 一份「刚从服务端读回来」的设置（基线形状：含派生视图与只读凭据）。
-const savedSettings = (over = {}) => ({
-  llm_models: [model('A', 'http://a'), model('B', 'http://b')],
-  llm_active: 'A',
-  subagent_models: { default: '', types: { general: 'B' } },
-  skills_dir: '',
-  lan_enabled: false,
-  lan_token: 'tok',
-  model_purposes: purposes(),
-  ...over,
-})
-const subOf = (s) => ({
-  llm_active: String(s.llm_active || ''),
-  subagentDefault: String(s.subagent_models?.default || ''),
-  subagentTypes: { ...(s.subagent_models?.types || {}) },
-})
-
-t('未保存判定：与基线一致时**不得**报有改动（旧实现下这条必红）', () => {
-  const saved = savedSettings()
-  // 同一份内容的新对象：键顺序、数字/字符串差异都不算改动
-  const draft = { ...saved, llm_models: saved.llm_models.map((m) => ({ ...m })) }
-  assert.deepEqual(settingsDirtyScopes(saved, draft, subOf(saved)), [])
-  assert.equal(settingsDraftChanged(saved, draft, subOf(saved)), false)
-})
-
-t('未保存判定：模型库任一字段变化 → 归入「模型」分区', () => {
-  const saved = savedSettings()
-  const draft = { ...saved, llm_models: [{ ...saved.llm_models[0], base_url: 'http://z' }, saved.llm_models[1]] }
-  assert.deepEqual(settingsDirtyScopes(saved, draft, subOf(saved)), ['model'])
-  // 增删模型同样算
-  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, llm_models: saved.llm_models.slice(0, 1) }, subOf(saved)), ['model'])
-  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, llm_models: [] }, subOf(saved)), ['model'])
-})
-
-t('未保存判定：三个用途绑定（默认 / 子代理默认 / 类型专属）都归入「模型」分区', () => {
-  const saved = savedSettings()
-  const sub = subOf(saved)
-  assert.deepEqual(settingsDirtyScopes(saved, saved, { ...sub, llm_active: 'B' }), ['model'])
-  assert.deepEqual(settingsDirtyScopes(saved, saved, { ...sub, subagentDefault: 'A' }), ['model'])
-  assert.deepEqual(settingsDirtyScopes(saved, saved, { ...sub, subagentTypes: { general: 'A' } }), ['model'])
-  // 清空一条绑定也是改动（空串 = 不覆盖，是用户显式选择）
-  assert.deepEqual(settingsDirtyScopes(saved, saved, { ...sub, llm_active: '' }), ['model'])
-})
-
-t('未保存判定：通用分区字段变化 → 归入「通用」；两处都改按固定顺序返回', () => {
-  const saved = savedSettings()
-  const sub = subOf(saved)
-  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, skills_dir: 'D:/s' }, sub), ['general'])
-  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, lan_enabled: true }, sub), ['general'])
-  const both = { ...saved, skills_dir: 'D:/s', llm_models: [] }
-  assert.deepEqual(settingsDirtyScopes(saved, both, sub), ['model', 'general'], '顺序固定：先模型后通用')
-})
-
-t('未保存判定：提问与目标字段变化 → 归入「提问与目标」分区', () => {
-  const saved = savedSettings({ ask_timeout_secs: 1800, goal_max_turns: 50, goal_ask_timeout_secs: 120 })
-  const sub = subOf(saved)
-  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, ask_timeout_secs: 60 }, sub), ['goal'])
-  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, goal_max_turns: 10 }, sub), ['goal'])
-  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, goal_ask_timeout_secs: 30 }, sub), ['goal'])
-  // 数字与字符串同值不算改动（输入框回字符串）
-  assert.deepEqual(settingsDirtyScopes(saved, { ...saved, goal_max_turns: '50' }, sub), [])
-  // 与通用分区同改 → 两者都报，顺序固定（通用在前、目标在后）
-  assert.deepEqual(
-    settingsDirtyScopes(saved, { ...saved, skills_dir: 'D:/s', goal_max_turns: 9 }, sub),
-    ['general', 'goal'],
-  )
-})
-
-t('未保存判定：与保存无关的字段变化不算改动', () => {
-  // lan_token 是服务端凭据（只读展示，PUT 里没有它）；model_purposes / thinking 是
-  // 后端算出来的派生视图。它们变了不该点亮「未保存」，否则用户会以为自己改了什么。
-  const saved = savedSettings()
-  const draft = { ...saved, lan_token: 'new', model_purposes: [], thinking: { levels: [] } }
-  assert.deepEqual(settingsDirtyScopes(saved, draft, subOf(saved)), [])
-})
-
-t('未保存判定：数字与字符串的同一取值不算改动（后端回 0、输入框回 "0"）', () => {
-  const saved = savedSettings({ lan_enabled: 0, skills_dir: ' D:/s ' })
-  const draft = { ...saved, lan_enabled: false, skills_dir: 'D:/s' }
-  assert.deepEqual(settingsDirtyScopes(saved, draft, subOf(saved)), [], '两侧归一化后再比，避免假「有改动」')
-})
-
-t('未保存判定：没有基线时返回空（= 判断不了），不得谎报有改动', () => {
-  const draft = { llm_models: [model('A')], skills_dir: 'x', lan_enabled: true }
-  assert.deepEqual(settingsDirtyScopes(null, draft, {}), [])
-  assert.deepEqual(settingsDirtyScopes(undefined, null, null), [])
-  assert.equal(settingsDraftChanged(null, draft, {}), false)
-})
-
-t('草稿字段清单与后端写入契约一致（多一个 = 漏报，少一个 = 误报）', () => {
-  // 契约源：`crates/app/src/routes/mod.rs::SettingsPut` 的可写字段。
-  assert.deepEqual(SETTINGS_DRAFT_FIELDS, ['skills_dir', 'lan_enabled'])
-})
+// 草稿机制（基线 / 脏判定 / 保存与放弃按钮）已整份删除：现在每个改动都当场写回服务端，
+// 因此不再需要「未保存」标记与它的判定（那块纯逻辑的删除与 `frontend/src/settingsFoot.test.mjs`
+// 里那条契约一一对应）。保留下来的只有 `draftFromSettings` / `bindingsPayload` ——
+// 它们把服务端设置与写入 payload 互转，用途下拉要用。
 
 t('draftFromSettings：只挑三个绑定值，缺失字段回落空值', () => {
   const d = draftFromSettings({
@@ -615,7 +493,7 @@ t('draftFromSettings：只挑三个绑定值，缺失字段回落空值', () => 
   })
   assert.deepEqual(d, { llm_active: 'A', subagentDefault: 'B', subagentTypes: { general: 'C' } })
   assert.deepEqual(draftFromSettings(null), { llm_active: '', subagentDefault: '', subagentTypes: {} })
-  // 与 `bindingsPayload` 互逆（保存写回去的就是它）
+  // 与 `bindingsPayload` 互逆（写回去的就是它）
   assert.deepEqual(bindingsPayload(d), {
     llm_active: 'A', subagent_models: { default: 'B', types: { general: 'C' } },
   })

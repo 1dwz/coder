@@ -1,107 +1,161 @@
-// 设置页保存条的**契约**护栏（静态读源码，不启浏览器）。
+// 设置页「改完就落盘」的**契约**护栏（静态读源码，不启浏览器）。
 //
-// 为什么值得钉：保存条是「未保存」这件事在界面上唯一的落点，而它此前由三处互不指认的东西
-// 各说一句——内容区标题旁的「未保存」标记、底部的「取消 / 保存」、以及一句写着「弹窗底部」
-// 的陈旧说明（设置早在全屏化时就不是弹窗了）。三者关系只能靠猜：标记常亮（判定拿草稿跟
-// 自己比），而「取消」既可能指关页也可能指丢弃编辑（它其实只关页，草稿还留在内存里，
-// 聊天界面会拿这份没保存的模型配置当已保存值用）。
+// 为什么值得钉：这段历史上翻过车。曾经是「三处互不指认的未保存指示」——内容区标题旁的
+// `.dirty-tag`、底部含义含糊的 `取消`、以及一句写着「弹窗底部」的陈旧说明；中间一版收敛成
+// 底部保存条（状态 + 放弃改动 + 保存），但那是**整页共用一个草稿**换来的：
+//   • 草稿活在前端 state 里，用户以为改了就改了，实际没落盘；
+//   • 「未保存」要靠前端逐字段与基线比较，判定写错一次就常亮（旧实现正是拿草稿跟草稿比）；
+//   • 离开、切分区、页面被替换，都得额外处理「草稿怎么办」。
+// 现在改成**每次改动立即 PUT**：模型弹窗的「保存修改」、用途下拉、失效引用清除都当场落盘，
+// 于是「保存 / 放弃改动 / 未保存改动」这一整套 UI 连同它的宿主状态一起删除。
 //
-// 因此这条保存条必须同时满足：
-//  ① 状态与按钮同处一行（不必跨屏做关联）；
-//  ② 「未保存」来自**与已保存基线逐字段比较**；
-//  ③ 离开有未保存改动时先确认，不静默丢编辑；
-//  ④ 草稿型分区与即时生效分区在同一位置说清自己的性质。
+// 因此这条契约必须同时满足：
+//  ① 底部的保存条**不存在**（连同 `draftStatus` / `放弃改动` / `离开确认条`）；
+//  ② 模型编辑是**弹窗**（与新建向导并列，同一个「修改」入口）；
+//  ③ 用途绑定与失效引用的写入走**同一个** `putSettingsNow`（即时落盘，失败不动界面读数）；
+//  ④ 关闭设置页不再需要复位草稿（没有草稿）。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+const CARDS = readFileSync(new URL('./settingsCardsModel.jsx', import.meta.url), 'utf8')
 const CSS = readFileSync(new URL('./styles.css', import.meta.url), 'utf8')
-const MODEL = readFileSync(new URL('./settingsModel.js', import.meta.url), 'utf8')
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
-/// 保存条那一段 JSX（`<footer>` 到 `</footer>`）：只在这段里断言按钮与文案，
-/// 免得把别处的「取消」（目录选择器、插件编辑表单）也扫进来。
-function foot() {
-  const start = APP.indexOf('<footer className="settings-foot">')
-  const end = APP.indexOf('</footer>', start)
-  assert.ok(start > 0 && end > start, 'App.jsx 里找不到设置页保存条（.settings-foot）')
-  return APP.slice(start, end)
+/// 取一段源码（从 `startMarker` 往后到 `endMarker` 首次出现）。
+/// 这里只需要「某段里不得出现某个字符串」，因此用最朴素的切片即可。
+function slice(startMarker, endMarker, text = APP) {
+  const from = text.indexOf(startMarker)
+  assert.ok(from > 0, `找不到起点：${startMarker}`)
+  const to = text.indexOf(endMarker, from + startMarker.length)
+  assert.ok(to > from, `找不到终点：${endMarker}`)
+  return text.slice(from, to)
 }
 
-t('未保存标记只在保存条里，不再挂到内容区标题旁', () => {
-  assert.doesNotMatch(APP, /dirty-tag/, '标题旁那个孤立标记已删除；加回来又是两处互相指认不了')
-  assert.doesNotMatch(CSS, /\.dirty-tag/, '样式要一起删，否则留下死规则')
-  assert.match(foot(), /settings-foot-status/, '状态必须落在保存条里')
+/// 取一个顶层 `function name(...)` 的**完整**函数体（按大括号配对，不靠行尾缩进）。
+/// 必须先跳过**参数表**里的花括号（如 `{ onFail }` 解构），否则会在那里就把深度归零。
+function body(name, text = APP) {
+  const at = text.search(new RegExp(`(?:async )?function ${name}\\(`))
+  assert.ok(at > 0, `找不到函数：${name}`)
+  // 从函数名后的第一个 `(` 开始跳过参数表（括号配对，忽略字符串里的括号不是问题——参数表里没有）
+  const paren = text.indexOf('(', text.indexOf(`function ${name}`))
+  let pdepth = 0
+  let i = paren
+  for (; i < text.length; i++) {
+    if (text[i] === '(') pdepth++
+    else if (text[i] === ')') {
+      pdepth--
+      if (pdepth === 0) break
+    }
+  }
+  const open = text.indexOf('{', i)
+  assert.ok(open > i, `找不到函数体起始：${name}`)
+  let depth = 0
+  for (i = open; i < text.length; i++) {
+    if (text[i] === '{') depth++
+    else if (text[i] === '}') {
+      depth--
+      if (depth === 0) return text.slice(at, i + 1)
+    }
+  }
+  assert.fail(`函数体大括号不配对：${name}`)
+}
+
+t('底部保存条必须整份删除（连同草稿状态）', () => {
+  assert.doesNotMatch(APP, /settings-foot/, '保存条 DOM 已删除；加回来又是「改了没落盘」')
+  assert.doesNotMatch(APP, /draftStatus/, '状态文案是保存条的一部分，应一并删除')
+  assert.doesNotMatch(APP, /放弃改动/, '「放弃改动」随草稿机制一起删除')
+  assert.doesNotMatch(APP, /leaveConfirm/, '离开确认条随草稿机制一起删除')
+  assert.doesNotMatch(APP, /draftTab|dirtyScopes|draftsDirty|dirtyText/, '脏判定的派生变量应一并删除')
+  // 样式也要一起删，否则留下死规则（`.settings-foot-status` / `.ok` 那几条）
+  assert.doesNotMatch(CSS, /\.settings-foot/, '样式要一起删，否则留下死规则')
 })
 
-t('保存条同时给出「放弃改动」与「保存」，不再有一个含义含糊的「取消」', () => {
-  const f = foot()
-  assert.match(f, /放弃改动/, '要有一个只表示「丢弃编辑」的按钮')
-  assert.match(f, /onClick=\{saveSettings\}/, '要有保存按钮')
-  assert.doesNotMatch(f, /取消/, '「取消」既可能指关闭页面也可能指丢弃编辑，一个按钮不能有两个含义')
+t('保存条时期的两处 UI 不得借尸还魂', () => {
+  assert.doesNotMatch(APP, /dirty-tag/, '标题旁那个孤立标记早已删除；加回来又是两处互相指认不了')
+  assert.doesNotMatch(CSS, /\.dirty-tag/, '样式同理')
+  assert.doesNotMatch(APP, /settingsBusy|saveNote|flashSavedNote|clearSaveNote/, '保存在途/回执只服务于保存条，应一并删除')
+  assert.doesNotMatch(APP, /discardDrafts|saveSettings\b/, '放弃/保存这两个动作的入口都没了')
 })
 
-t('保存条说清当前状态：有改动 / 没有改动 / 本页即时生效 / 判不了', () => {
-  const from = APP.indexOf('const draftStatus =')
-  const status = APP.slice(from, APP.indexOf('const draftStatusWarn'))
-  assert.ok(from > 0 && status.length > 0, '找不到保存条的状态文案（draftStatus）')
-  assert.match(status, /有未保存的改动/, '必须有明确的「有改动」文案')
-  assert.match(status, /没有未保存的改动/)
-  assert.match(status, /本页改动即时生效，无需保存/, '不是草稿型的分区要说明自己不需要保存')
-  assert.match(status, /无法判断是否有未保存的改动/, '读不到基线时不得谎称「没有改动」')
-  assert.match(foot(), /\{draftStatus\}/, '保存条必须渲染这段状态文案')
+t('后端写入只有一条路径：putSettingsNow（立即落盘 + 重读）', () => {
+  assert.match(APP, /async function putSettingsNow\(patch, \{ onFail \} = \{\}\)/, '必须有唯一的即时写入函数')
+  const fn = body('putSettingsNow')
+  assert.match(fn, /await putSettings\(patch\)/, '它必须真的 PUT')
+  assert.match(fn, /setSettings\(await getSettings\(/, '写成功后必须重读服务端当读数（后端会归一化）')
+  // 用途绑定与失效引用必须走它，而不是本地 setSubDraft 那套草稿
+  assert.doesNotMatch(APP, /setSubDraft/, '用途绑定草稿已删除：它正是「没有草稿」这条契约的反面')
 })
 
-t('未保存判定必须与已保存基线比，不得拿草稿跟自己比', () => {
-  // 被扫的名字一律用字符串拼正则：直接写正则字面量会把标识符暴露在「代码」里，
-  // 让 check-imports 误判为「用了没导入」（正则字面量不被剥除）。
-  assert.match(MODEL, new RegExp('export function settingsDirtyScopes\\(saved, draft, subDraft\\)'))
-  assert.match(APP, new RegExp('settingsDirtyScopes\\(settingsSaved, settings, subDraft\\)'), '基线必须是服务端读回来的那份')
-  assert.doesNotMatch(APP, new RegExp('modelsChanged\\(settings,'), '旧写法（草稿 vs 草稿）不得复活：它让「未保存」常亮')
+t('模型编辑是弹窗，且与新建向导并列（两个弹窗各管一件事）', () => {
+  assert.match(CARDS, /export function ModelDialog\(/, '必须有独立的编辑弹窗组件')
+  assert.match(CARDS, /export function ModelWizard\(/, '新建向导仍在')
+  // 列表只渲染卡片，卡里不得再有可展开的表单
+  const list = slice('export function ModelLibraryList', 'export { KIND_CHAT', CARDS)
+  assert.match(list, /onEdit=/, '列表必须把「修改」交给调用方（由它弹窗）')
+  assert.doesNotMatch(list, /open=|onToggle=/, '卡片不再有展开态：编辑走弹窗')
+  assert.doesNotMatch(CARDS, /className=\"model-body\"/, '内联展开表单已删除')
+  // App 侧渲染两个弹窗
+  assert.match(APP, /\{addWizard && \(\s*<ModelWizard/, '新建向导仍然渲染')
+  assert.match(APP, /\{modelDialog && settings && \(\s*<ModelDialog/, '编辑弹窗必须渲染')
+  assert.match(APP, /onEdit=\{openModelDialog\}/, '卡片的「修改」应打开编辑弹窗')
 })
 
-t('草稿非空时「返回应用」先确认，不静默丢编辑', () => {
-  assert.match(APP, /onClick=\{requestCloseSettings\}/, '返回按钮必须走确认路径')
-  assert.match(APP, /if \(draftsDirty\) \{ setLeaveConfirm\(true\); return \}/)
-  assert.match(foot(), /丢弃并返回/, '确认条要给出明确的出口')
+t('编辑弹窗的改动只活在弹窗草稿里：点保存才写回', () => {
+  const save = body('saveModelDialog')
+  assert.match(save, /putSettingsNow\(\{ llm_models: models, llm_active: settings\?\.llm_active \|\| '' \}\)/, '整份写回 llm_models，并显式带上 llm_active')
+  // 思考四字段必须显式带上（缺字段 = 后端按默认处理 = 静默重置用户配置）
+  assert.match(save, /thinkingPayload\(d\.draft\)/, '草稿的思考四字段必须写回')
+  assert.match(save, /thinkingPayload\(m\)/, '未编辑的模型也要带上思考四字段（后端整份覆盖）')
+  // onChange 只改弹窗 state，不碰 settings
+  const patch = body('patchModelDialog')
+  assert.doesNotMatch(patch, /setSettings\(/, '输入不得直接写 settings：那是「弹窗取消不掉」的写法')
 })
 
-t('保存成功后留在本页：脏→净的转变必须看得见', () => {
-  assert.match(APP, /flashSavedNote\(\)/, '保存成功要给回执')
-  const save = APP.slice(APP.indexOf('async function saveSettings()'))
-  const body = save.slice(0, save.indexOf('async function rotateLanTokenAndShow'))
-  assert.ok(body.length > 100, '没找到 saveSettings 的函数体')
-  assert.doesNotMatch(body, /setShowSettings\(false\)/, '保存不得顺手关页')
-})
-
-t('文案不得再提「弹窗底部」（设置页早已是全屏页面）', () => {
-  assert.doesNotMatch(APP, /弹窗底部/)
-})
-
-t('一页只能有一个「保存」：保存条的草稿按钮必须带守卫', () => {
-  // 「模式」这类分区的主操作在分区内部（保存/删除按钮写 .coder/modes/<name>.md），
-  // 保存条里那个「保存」在那种页上点了什么也不会发生——两个保存按钮并列时，
-  // 用户只能问「两个都要点吗」。因此它必须只在草稿型分区或确有草稿时出现。
-  const f = foot()
-  const guard = f.indexOf('(draftTab || draftsDirty) &&')
-  assert.ok(guard > 0, '草稿按钮必须有「草稿型分区或有草稿」这个守卫')
-  assert.ok(f.indexOf('放弃改动') > guard, '「放弃改动」必须在守卫之内')
-  assert.ok(f.indexOf('onClick={saveSettings}') > guard, '「保存」必须在守卫之内')
-  assert.ok(guard > f.indexOf('{draftStatus}'), '状态行无论如何都要显示（它本身就是「本页无需保存」的说明）')
-  // 站在非草稿分区却带着草稿时，这个按钮必须**自报家门**：一页上可能同时有
-  // 「模式」分区的保存按钮与它，而它写的是模型/常规的草稿。
-  assert.match(f, /draftTab \? '保存' : `保存（\$\{dirtyText\}）`/, '非草稿分区上的保存按钮要写明它保存的是哪个分区')
-  // 头部各分区的主操作不得被合并到保存条里（两个位置各管各的事，不能互相取代）
-  const head = APP.slice(APP.indexOf('<header className="settings-head">'), APP.indexOf('</header>'))
-  assert.match(head, /loadModes/, '模式分区的主操作（刷新）仍在头部')
+t('关闭设置页不再需要复位草稿', () => {
+  const close = body('closeSettings')
+  assert.doesNotMatch(close, /setSettings\(/, '没有草稿可复位：改动都已落盘')
+  assert.match(APP, /onClick=\{closeSettings\}/, '「返回应用」直接关页（不再有确认条）')
+  assert.doesNotMatch(APP, /requestCloseSettings/, '确认路径随草稿机制一起删除')
 })
 
 t('禁用的按钮必须看得出禁用（否则用户会去点一个不会响应的按钮）', () => {
   assert.match(CSS, /\.btn:disabled\s*\{[^}]*opacity/, '`.btn:disabled` 必须压暗——.btn.primary 是渐变背景，没这条就与可点的一模一样')
   assert.match(CSS, /\.btn:hover:not\(:disabled\)/, '悬停高亮要排除禁用态')
   assert.match(CSS, /\.btn\.danger:hover:not\(:disabled\)/, '危险按钮同理')
+})
+
+t('每个「改完不点保存」的分区都必须真的落盘', () => {
+  // 删掉底部保存条后，**所有**分区都是「改了就落盘」。若某个分区还走裸 `setSettings`，
+  // 它的修改就只活在前端内存里——而界面上完全看不出区别（值确实变了，一刷新就没）。
+  // 因此逐分区断言：它们的输入控件带 onBlur/onChange 里的 `putSettingsNow`。
+  for (const [hook, label] of [
+    ['putSettingsNow({ skills_dir: e.target.value })', '常规：技能目录'],
+    ['putSettingsNow({ ask_timeout_secs:', '提问与目标：提问超时'],
+    ['putSettingsNow({ goal_max_turns:', '提问与目标：轮数上限'],
+    ['putSettingsNow({ goal_ask_timeout_secs:', '提问与目标：目标内提问超时'],
+  ]) {
+    assert.ok(APP.includes(hook), `${label} 必须在失焦/变更时落盘，而不是只 setSettings：${hook}`)
+  }
+  // 局域网开关（LanCard 的 onPatch）：写本地读数的同时必须 PUT
+  const lan = slice('onPatch={(p) => {', '}}', APP)
+  assert.match(lan, /putSettingsNow\(p\)/, '局域网开关必须一改就落盘（它不能等失焦）')
+})
+
+t('编辑弹窗的回调必须全部接上（漏一个就是「点了没反应」或整页白屏）', () => {
+  // 真实事故：`onSetDefault` 没接上时，弹窗里那个按钮点了抛 `TypeError: onSetDefault is not a function`，
+  // 而静态检查、单测、构建全绿 —— 只有真浏览器点一下才能发现。因此这里逐个断言。
+  const render = slice('{modelDialog && settings && (', '/>', APP)
+  for (const prop of ['onChange={patchModelDialog}', 'onCancel={() => setModelDialog(null)}', 'onSave={saveModelDialog}', 'onSetDefault={setActiveModel}']) {
+    assert.ok(render.includes(prop), `ModelDialog 渲染处缺 ${prop}`)
+  }
+  // 组件侧声明的每个必填回调都要在渲染处出现（两边名字一致，才不会被“传了但叫别的名字”绕过去）
+  const dlg = slice('export function ModelDialog(', ') {', CARDS)
+  for (const name of ['onChange', 'onCancel', 'onSave', 'onSetDefault']) {
+    assert.match(dlg, new RegExp(`\\b${name}\\b`), `ModelDialog 声明了 ${name}，渲染处必须传`)
+  }
 })
 
 let failed = 0

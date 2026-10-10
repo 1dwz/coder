@@ -1433,16 +1433,14 @@ button.pk-foot:hover { color: var(--accent); }
 .settings-sec .sec-extra { margin-left: auto; font-weight: 400; }
 .settings-sec .sec-extra .btn { font-weight: 400; }
 
-/* ---------- 设置页：模型卡折叠 ---------- */
-.model-head { display: flex; align-items: center; gap: 8px; cursor: pointer; min-width: 0; }
-.model-head .chev { display: inline-flex; color: var(--text-faint); transition: transform .18s; flex: none; }
-.model-head .chev.open { transform: rotate(180deg); }
+/* ---------- 设置页：模型卡 ---------- */
+/* 卡头是一行摘要，**不可点**（改/删各有显式按钮）——因此不能给 pointer 光标：
+   那会让人以为整行能点，而行里有「删除」，误点代价不对称。 */
+.model-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .mh-name { font-weight: 600; font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
 .mh-model { flex: 1; color: var(--text-faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mh-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); flex: none; }
 .mh-dot.ok { background: var(--ok); }
-.model-body { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
-.model-foot { justify-content: flex-end; }
 
 /* ---------- 设置页：模型用途绑定 / 失效引用 / 思考配置 ----------
    为什么单独一块样式：模型分区重构后新增了「用途绑定」与「失效引用」两个区块，
@@ -1931,19 +1929,6 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .dot.off { background: var(--text-faint); }
 
-.settings-foot {
-  display: flex; justify-content: flex-end; align-items: center; gap: 10px;
-  padding: 14px 32px; flex: none;
-  border-top: 1px solid var(--border); background: var(--panel-2);
-}
-/* 保存条是**唯一**的「未保存」指示位置：状态、放弃、保存必须同处一行。
-   挂到内容区标题旁边时（旧版），它与保存按钮隔着一整屏，用户得在两处做关联 ——
-   而它同时又常亮（判定用了草稿自己跟自己比），等于既不指认也不报信。 */
-.settings-foot-status { flex: none; align-self: center; margin-right: auto; font-size: 12.5px; color: var(--text-dim); }
-.settings-foot-status.warn { color: var(--warn, #d6a44f); }
-.settings-foot-status.ok { color: #4fd6a3; }
-.settings-foot .spacer { flex: 1; }
-
 /* ---------- 模型卡：强度按钮组 / 能力开关 / 高级折叠 ---------- */
 /* 强度是一排按钮（对齐参考实现）：一次点击就是一次选择，不用先展开下拉再找。 */
 .strength-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
@@ -2413,7 +2398,6 @@ button.pk-foot:hover { color: var(--accent); }
 
   /* --- iOS 刘海屏安全区避让（输入区/设置页底部） --- */
   .composer-wrap { padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
-  .settings-foot { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
   .sidebar { padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
 
   /* --- 主区内容：压缩留白，充分利用屏宽 --- */
@@ -2508,10 +2492,6 @@ button.pk-foot:hover { color: var(--accent); }
   .settings-head { padding: 14px 14px 10px; }
   .settings-head h2 { font-size: 18px; }
   .settings-panel { padding: 2px 14px 18px; }
-  /* 窄屏：状态说明自己占一行，否则它与两个按钮挤在一行里被压成省略号 */
-  .settings-foot { padding: 12px 14px; flex-wrap: wrap; }
-  .settings-foot-status { flex: 1 1 100%; }
-  .settings-foot .spacer { display: none; }
   .mcp-card { padding: 10px 11px; }
   .mcp-actions { flex-wrap: wrap; }
   .mcp-name { max-width: 100%; }

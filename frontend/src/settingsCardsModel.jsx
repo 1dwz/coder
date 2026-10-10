@@ -13,7 +13,6 @@
 //   • 文案里**不出现内部术语**：只说「会发什么」，不说「做了什么处理」
 //     （曾经的「等级将收敛」就是反例，用户看不出到底会发什么）。
 
-import { IcoChevron } from './icons.jsx'
 import {
   FOLLOW_VALUE,
   KIND_CHAT,
@@ -289,28 +288,25 @@ export function ContextWindowField({ model, onChange }) {
   )
 }
 
-/// 一个模型卡（折叠时一行摘要，展开后是完整表单）。
+/// 一个模型卡（折叠时一行摘要；点它打开编辑弹窗）。
+///
+/// 卡里**不再有可展开的表单**：编辑与新建共用同一个弹窗（见 `ModelDialog`）。
+/// 一屏里同时存在「内联展开的编辑表单」与「弹窗里的新建向导」时，同一个字段
+/// 在两处排布不同、按钮位置也不同 —— 用户得记住两套。
 export function ModelCard({
   model,
   index,
-  open,
   isDefault,
   usage,
   thinking,
-  onToggle,
-  onChange,
+  onEdit,
   onDelete,
-  onSetDefault,
 }) {
   const sum = modelSummary(model, usage, thinking)
   const refs = sum.refs
-  const patch = (p) => onChange(index, p)
   return (
     <div className={`model-card ${isDefault ? 'active' : ''} ${sum.usable ? '' : 'disabled'}`}>
-      <div className="model-head" onClick={onToggle}>
-        <span className={`chev ${open ? 'open' : ''}`}>
-          <IcoChevron size={12} />
-        </span>
+      <div className="model-head">
         <span className="mh-name">{sum.name}</span>
         <span className="mh-model" title={model.model || ''}>
           {sum.id}
@@ -330,27 +326,80 @@ export function ModelCard({
           className={`mh-dot ${sum.usable ? 'ok' : ''}`}
           title={sum.usable ? '已启用' : '未启用（Base URL 为空时不参与调用）'}
         />
+        {/* 整行**不用作**点击目标：行里有「删除」这个破坏性动作，而误点的后果不对称
+            （多打开一个弹窗没什么，错删一个模型就得重填）。修改只走这个显式按钮。 */}
+        <button className="btn small" onClick={() => onEdit(index)} title="修改这个模型的连接与能力">
+          修改
+        </button>
+        <button
+          className="btn small danger"
+          title={refs.length ? `仍有引用：${refs.join('、')}` : '删除该模型'}
+          onClick={() => onDelete(index)}
+        >
+          {refs.length ? `删除（${refs.length} 处引用）` : '删除'}
+        </button>
       </div>
-      {open && (
-        <div className="model-body">
+    </div>
+  )
+}
+
+/// 模型编辑弹窗。
+///
+/// 与新建向导（`ModelWizard`）分工：改一个已有模型时上游已经知道，不需要再问一遍
+/// 「连哪个上游」；因此这里只给**一张能改的表单**（对齐参考实现的「配置模型能力」），
+/// 而新建仍走两步向导（先连上游、再配能力）。两者共用同一批字段组件与同一份校验
+/// （`wizardProblems`，见下）。
+///
+/// 三条硬要求：
+/// • 校验走**同一份** `wizardProblems`：重名与空 Model ID 是同一类问题，两处各判一遍必然分叉；
+/// • 所有输入都改**弹窗自己的草稿**，点「保存修改」才写回——中途关掉等于没发生；
+/// • 「设为默认」放在弹窗底部：它改的是用途绑定（`llm_active`），而弹窗正好知道「这个模型是谁」。
+///   **删除不放这里**：模型卡上已有「删除」（带引用数），再给一个入口只会让人挑一个点。
+export function ModelDialog({
+  draft,
+  index,
+  models,
+  options,
+  isDefault,
+  refs,
+  onChange,
+  onCancel,
+  onSave,
+  onSetDefault,
+}) {
+  const problems = wizardProblems(draft, models, index)
+  const blocking = problems.length > 0
+  const issue = (field) => problems.find((p) => p.field === field)
+  const patch = (p) => onChange(p)
+  return (
+    <div className="modal-mask" onClick={onCancel}>
+      <div className="modal wizard" onClick={(e) => e.stopPropagation()}>
+        <div className="wizard-top">
+          <h3>修改模型：{draft.name || draft.model || '未命名'}</h3>
+          <button className="settings-x" title="关闭" onClick={onCancel}>
+            ✕
+          </button>
+        </div>
+
+        <div className="wizard-body">
           <div className="mf-group">
             <div className="mf-title">连接</div>
             <label>
               接口地址（Base URL）
               <input
-                value={model.base_url}
-                placeholder="https://api.example.com/v1（留空该模型不启用）"
+                value={draft.base_url}
+                placeholder="https://api.example.com/v1（留空该模型不参与调用）"
                 onChange={(e) => patch({ base_url: e.target.value })}
               />
             </label>
-            {httpWarning(model.base_url) && (
-              <p className="http-warn">⚠ {httpWarning(model.base_url)}</p>
+            {httpWarning(draft.base_url) && (
+              <p className="http-warn">⚠ {httpWarning(draft.base_url)}</p>
             )}
             <label>
               API Key
               <input
                 type="password"
-                value={model.api_key}
+                value={draft.api_key}
                 placeholder="API Key"
                 onChange={(e) => patch({ api_key: e.target.value })}
               />
@@ -363,45 +412,57 @@ export function ModelCard({
               显示名称
               <input
                 className="model-name"
-                value={model.name}
-                placeholder="用途绑定按它引用模型，改名会断开引用"
+                value={draft.name}
+                placeholder="用途绑定按它引用模型，改名会打断已有引用"
                 onChange={(e) => patch({ name: e.target.value })}
               />
             </label>
+            {issue('name') && <p className="wizard-problem">⚠ {issue('name').message}</p>}
             <label>
               Model ID
               <input
-                value={model.model}
+                value={draft.model}
                 placeholder="如 deepseek-v4.1-flash / gpt-5.2-codex"
                 onChange={(e) => patch({ model: e.target.value })}
               />
             </label>
+            {issue('model') && <p className="wizard-problem">⚠ {issue('model').message}</p>}
           </div>
 
-          <ContextWindowField model={model} onChange={patch} />
-          <CapabilityToggles model={model} onChange={patch} />
-          <StrengthButtons model={model} options={thinking} onChange={patch} />
-          <AdvancedFields model={model} options={thinking} onChange={patch} />
+          <ContextWindowField model={draft} onChange={patch} />
+          <CapabilityToggles model={draft} onChange={patch} />
+          <StrengthButtons model={draft} options={options} onChange={patch} />
+          <AdvancedFields model={draft} options={options} onChange={patch} />
 
-          <div className="model-row model-foot">
-            {isDefault ? (
-              <span className="active-tag">默认模型</span>
-            ) : (
-              <button className="btn small" onClick={() => onSetDefault(model.name)}>
-                设为默认
-              </button>
-            )}
-            <span className="spacer" />
-            <button
-              className="btn small danger"
-              title={refs.length ? `仍有引用：${refs.join('、')}` : '删除该模型'}
-              onClick={() => onDelete(index)}
-            >
-              {refs.length ? `删除（${refs.length} 处引用）` : '删除'}
-            </button>
-          </div>
+          {refs.length > 0 && (
+            <p className="hint">
+              当前有 {refs.length} 处用途绑定了它（{refs.join('、')}）：改「显示名称」会打断这些引用，
+              它们会变成「失效引用」并回落到下一个可用模型。
+            </p>
+          )}
         </div>
-      )}
+
+        <div className="wizard-foot">
+          <button className="btn" onClick={onCancel}>
+            取消
+          </button>
+          {isDefault ? (
+            <span className="active-tag">默认模型</span>
+          ) : (
+            <button
+              className="btn"
+              title="把「默认模型」这一用途指向它（立即落盘）"
+              onClick={() => onSetDefault(draft.name)}
+            >
+              设为默认
+            </button>
+          )}
+          <span className="spacer" />
+          <button type="button" className="btn primary" disabled={blocking} onClick={onSave}>
+            保存修改
+          </button>
+        </div>
+      </div>
     </div>
   )
 }
@@ -530,10 +591,11 @@ export function ModelWizard({ draft, step, index, models, options, onChange, onS
 ///
 /// 同源是硬要求：两处各算一份引用关系时，会出现「用途区说没人用它、模型卡上却写着
 /// 被 2 处引用」这类互相矛盾的屏幕。
-export function ModelLibraryList({ models, rows, expanded, thinking, onToggle, onChange, onDelete, onSetDefault }) {
+///
+/// 卡片本身不展开：点「修改」弹 `ModelDialog`。列表因此只是一份**清单**，
+/// 一屏能并排看到全部模型的名称、Model ID、引用数与思考徽标。
+export function ModelLibraryList({ models, rows, thinking, defaultName, onEdit, onDelete }) {
   const usage = usageByModel(rows)
-  const chatRow = rows.find((r) => r.key === KIND_CHAT)
-  const isDefault = (name) => !!chatRow && chatRow.bound === name
   if ((models || []).length === 0) {
     return <p className="hint">（还没有模型。点右上角「＋ 添加模型」开始。）</p>
   }
@@ -544,14 +606,11 @@ export function ModelLibraryList({ models, rows, expanded, thinking, onToggle, o
           key={i}
           model={m}
           index={i}
-          open={expanded[i] ?? false}
-          isDefault={isDefault(m.name)}
+          isDefault={m.name === defaultName}
           usage={usage}
           thinking={thinking}
-          onToggle={() => onToggle(i)}
-          onChange={onChange}
+          onEdit={onEdit}
           onDelete={onDelete}
-          onSetDefault={onSetDefault}
         />
       ))}
     </div>

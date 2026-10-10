@@ -183,7 +183,7 @@ export function usageByModel(rows) {
   return out
 }
 
-/// 失效引用：草稿里绑定了、但模型列表里已经没有（或已 `deleted` 待保存）的名字。
+/// 失效引用：已绑定了、但模型列表里已经没有的名字。
 ///
 /// 这是现状最缺的一块可管理性：`llm_active` 指向一个已删模型时，界面完全无感，
 /// 只在运行时静默回落——用户看到的是「我配了却不生效」。
@@ -192,25 +192,6 @@ export function danglingBindings(rows, models) {
   return (Array.isArray(rows) ? rows : [])
     .filter((r) => String(r?.bound || '').trim() && !names.has(String(r.bound).trim()))
     .map((r) => ({ key: r.key, title: r.title, bound: String(r.bound).trim() }))
-}
-
-/// 是否与已保存值一致（决定保存按钮的可点性）。
-///
-/// 逐字段比较而不是 `JSON.stringify`：对象键顺序、数字/字符串差异会带来假「有改动」，
-/// 让保存按钮在一个什么都没改的界面上常亮。
-export function bindingsChanged(saved, draft) {
-  const a = bindingsPayload({
-    llm_active: saved?.llm_active,
-    subagentDefault: saved?.subagent_models?.default,
-    subagentTypes: saved?.subagent_models?.types,
-  })
-  const b = bindingsPayload(draft)
-  if (a.llm_active !== b.llm_active) return true
-  if (a.subagent_models.default !== b.subagent_models.default) return true
-  const ka = Object.keys(a.subagent_models.types).sort()
-  const kb = Object.keys(b.subagent_models.types).sort()
-  if (ka.length !== kb.length) return true
-  return ka.some((k, i) => k !== kb[i] || a.subagent_models.types[k] !== b.subagent_models.types[kb[i]])
 }
 
 // ---------------- 思考强度 ----------------
@@ -544,80 +525,6 @@ export function wizardProblems(draft, models, index) {
 export function stepProblems(problems, step) {
   const list = Array.isArray(problems) ? problems : []
   return step === 1 ? list.filter((p) => p.field === 'model') : list.filter((p) => p.field !== 'model')
-}
-
-/// 模型列表是否有未保存改动（决定「未保存」标记是否亮）。
-///
-/// 逐字段比较而不是 `JSON.stringify`：对象键顺序差异会造成假「有改动」，
-/// 让保存按钮在一个什么都没改的界面上常亮。字段表与后端 `ModelCfg` 对齐，
-/// 新增字段时这里要一起加（否则改那一个字段不会亮「未保存」）。
-export const MODEL_FIELDS = [
-  'name',
-  'base_url',
-  'api_key',
-  'model',
-  'context_window',
-  'max_tokens',
-  'vision',
-  'thinking_level',
-  'thinking_map',
-  'thinking_format',
-  'effort_mode',
-]
-
-export function modelsChanged(saved, draft) {
-  const a = Array.isArray(saved?.llm_models) ? saved.llm_models : []
-  const b = Array.isArray(draft?.llm_models) ? draft.llm_models : []
-  if (a.length !== b.length) return true
-  const val = (m, f) => (typeof m?.[f] === 'boolean' ? (m[f] ? '1' : '0') : String(m?.[f] ?? '').trim())
-  return b.some((m, i) => MODEL_FIELDS.some((f) => val(a[i], f) !== val(m, f)))
-}
-
-// ---------------- 未保存判定（草稿 vs 已保存基线） ----------------
-//
-// 判定的**第一个参数永远是「服务端读回来的基线」**，第二个才是用户正在编辑的草稿。
-// 曾经写成 `modelsChanged(settings, subDraft)`（草稿 vs 草稿，而第二个参数里根本没有
-// `llm_models`），于是只要模型库非空就恒为「有改动」——一个常亮的「未保存」标记
-// 配着一个「保存」按钮，等于不告诉用户任何事（这正是它显得混乱的根源）。
-
-/// 「改完要点保存」的通用分区字段（模型库与用途绑定另有各自的判定）。
-///
-/// 必须与后端写入契约 `routes::SettingsPut` 的可写字段**逐字对齐**：
-/// 多一个 → 改了它却不亮「未保存」，用户以为已经存了；少一个 → 永远亮着。
-/// 不列入的字段：`lan_token`（服务端凭据，只读展示）、`model_purposes` /
-/// `model_references` / `thinking`（后端算出来的派生视图，前端不回传）。
-export const SETTINGS_DRAFT_FIELDS = ['skills_dir', 'lan_enabled']
-/// 「提问与目标」分区的可写字段（后端 `routes::SettingsPut` 同名字段）。
-/// 与 `SETTINGS_DRAFT_FIELDS` 分开：底部的「哪里改了」要指向**正确的分区**——
-/// 把目标设置算进 'general' 会让用户跑去「常规」找一个不在那里的选项。
-export const SETTINGS_GOAL_FIELDS = ['ask_timeout_secs', 'goal_max_turns', 'goal_ask_timeout_secs']
-
-/// 单值比较：布尔归一成 '1'/'0'，其余去空白。
-///
-/// 后端回数字、输入框回字符串（`0` 与 `'0'`），按字面比会得到假「有改动」——
-/// 而假「有改动」和真「有改动」在界面上长得一模一样，只能靠归一化避免。
-function sameScalar(a, b) {
-  const norm = (v) => (typeof v === 'boolean' ? (v ? '1' : '0') : String(v ?? '').trim())
-  return norm(a) === norm(b)
-}
-
-/// 有未保存改动的分区 key 列表（'model' / 'general'，顺序固定）。
-///
-/// 返回来源而不只返回一个布尔：底部保存条要能说出「哪里改了」。草稿是整页共用的，
-/// 站在「MCP」分区时看不见模型分区里的编辑——只说一句「有未保存的改动」，
-/// 用户还得自己猜是哪一页没存。
-export function settingsDirtyScopes(saved, draft, subDraft) {
-  const out = []
-  if (!saved || !draft) return out
-  if (modelsChanged(saved, draft) || bindingsChanged(saved, subDraft)) out.push('model')
-  if (SETTINGS_DRAFT_FIELDS.some((f) => !sameScalar(saved[f], draft[f]))) out.push('general')
-  if (SETTINGS_GOAL_FIELDS.some((f) => !sameScalar(saved[f], draft[f]))) out.push('goal')
-  return out
-}
-
-/// 设置页是否有未保存的改动（决定底部「放弃改动 / 保存」的可点性）。
-export function settingsDraftChanged(saved, draft, subDraft) {
-  return settingsDirtyScopes(saved, draft, subDraft).length > 0
 }
 
 // ---------------- 思考展示与 payload ----------------
