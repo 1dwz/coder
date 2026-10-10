@@ -994,24 +994,20 @@ body {
 .mode-chip.compact-chip:disabled { cursor: default; opacity: .55; }
 .mode-chip.compact-chip:disabled:hover { border-color: var(--border); color: var(--text-dim); }
 
-/* 模式选择器（模式系统）：与「只读」胶囊同款外形，但内置一个原生 <select>。
-   与 .mode-chip 一样是 flex:none（窄屏优先压缩输入框，不挤掉模式入口）。 */
-.mode-select {
-  display: inline-flex; align-items: center; gap: 4px; flex: none;
-  padding: 4px 8px; border-radius: 20px; font-size: 12px;
-  background: var(--panel-2); border: 1px solid var(--border); color: var(--text-dim);
-  transition: .15s;
+/* 工作模式选择器：复用模型的深色弹层，而非系统原生 select。
+   原生菜单在深色界面里由系统画成白色条，且只能展示名字；模式的差别恰恰在说明、层级与限制，
+   所以每项使用两行菜单。与 .picker-btn 一样是 flex:none，窄屏优先压缩输入框，不挤掉入口。 */
+.picker-btn.mode .pk-ico { color: var(--accent-2); }
+.picker-btn.mode.locked { opacity: .7; cursor: default; }
+.picker-btn.mode.locked:hover { color: var(--text-dim); border-color: var(--border); }
+.mode-pop { min-width: 280px; }
+.mode-item { align-items: flex-start; }
+.mode-item-tag {
+  flex: none; padding: 0 5px; border-radius: 4px; font-size: 9.5px; line-height: 1.7;
+  font-weight: 500; color: var(--text-faint); background: var(--panel-3); white-space: nowrap;
 }
-.mode-select:hover { border-color: var(--accent); color: var(--text); }
-.mode-select .ms-ico { font-size: 11px; opacity: .75; }
-.mode-select select {
-  background: transparent; border: none; color: inherit;
-  font-family: inherit; font-size: 12px; cursor: pointer; outline: none;
-  max-width: 132px;
-}
-.mode-select.locked { opacity: .7; }
-.mode-select.locked select { cursor: default; }
-.mode-select:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mode-item.active .mode-item-tag { background: var(--panel-2); }
+.mode-item .pk-item-desc { white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
 
 /* 压缩的一行结果说明：复用 .undo-note 的外形（同为「会话级一次性事实」），
    只把颜色区分开——成功/未压成是中性信息，失败才是需要看见的坏消息。
