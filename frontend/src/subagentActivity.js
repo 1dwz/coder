@@ -142,3 +142,25 @@ export function activityFailed(item) {
   const res = item && item.result
   return !!(res && typeof res === 'object' && res.ok === false)
 }
+
+/// 子任务卡要展示的**正文**：三个来源按优先级取第一个非空。
+///
+/// 存在的理由（真实缺陷）：卡片原先只读 `result.result`（整批结果里的字段），于是
+/// 「整批还没回来」或「该项最终落入异常终止」时一律显示「（子代理未返回正文输出）」——
+/// 可正文其实就在另外两处，用户看到的是一句**与事实相反的谎报**。
+///
+/// 优先级与理由：
+/// 1. `result.result`：整批结果的权威正文（正常路径，最完整）；
+/// 2. `summary`（`subagent_done` 进度块的 `data.summary`）：终态事件携带的正文。
+///    整批结果尚未收拢时，这是唯一已有的权威文本；
+/// 3. `activityText`：子会话事件流累积的 delta，运行期间唯一可见的正文。
+///
+/// 全空才返回 `''`，由调用方显示「未返回正文输出」。
+export function subagentResultText({ result, summary, activityText } = {}) {
+  if (typeof result?.result === 'string' && result.result) return result.result
+  if (typeof summary === 'string' && summary) return summary
+  if (typeof activityText === 'string' && activityText) return activityText
+  return ''
+}
+// 反向对照锚点：注释掉上面两档回落（只留 result.result）时本文件用例必须变红。
+// 反向对照锚点：注释掉上面两档回落（只留 result.result）时本文件用例必须变红。

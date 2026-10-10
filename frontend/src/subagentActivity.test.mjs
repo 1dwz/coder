@@ -12,7 +12,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   EMPTY_ACTIVITY, MAX_ACTIVITY_ITEMS, reduceActivity, isActivityEvent,
-  activityToolLabel, activityResultText, activityFailed,
+  activityToolLabel, activityResultText, activityFailed, subagentResultText,
 } from './subagentActivity.js'
 
 /// 折一串事件（测试用的小助手，不是产品逻辑的副本）。
@@ -130,3 +130,44 @@ test('activityToolLabel：未知工具回落字面值，绝不返回空串', () 
   assert.equal(activityToolLabel({}), '工具')
   assert.equal(activityToolLabel(null), '工具')
 })
+
+/// 卡片正文取值的优先级：这是「已有输出却被显示成『（子代理未返回正文输出）』」的回归点。
+///
+/// 线上实测（2026-10-10）：一批 3 个子任务，idx=2 已 done 且结论完整（2487 字节），
+/// 但它的正文只出现在终态事件（`summary`）里，而整批因兄弟项卡死从未收拢 →
+/// 卡片只读 `result.result` 就显示「未返回正文输出」。
+/// 反向对照：把 `subagentResultText` 删掉 `summary` / `activityText` 两档（只留 result），
+/// 本用例的第 2、3 条断言即红。
+test('subagentResultText：正文按 result→summary→activity 取第一个非空', () => {
+  // 1. 整批结果优先（最完整）
+  assert.equal(
+    subagentResultText({
+      result: { result: '整批正文' },
+      summary: '终态摘要',
+      activityText: '流式正文',
+    }),
+    '整批正文',
+  )
+  // 2. 整批结果缺失 → 用终态事件的 summary（**本用例的主回归点**）
+  assert.equal(
+    subagentResultText({ result: undefined, summary: '终态摘要', activityText: '流式正文' }),
+    '终态摘要',
+  )
+  assert.equal(
+    subagentResultText({ result: { status: 'failed' }, summary: '终态摘要' }),
+    '终态摘要',
+    '结果条目存在但没有正文时，也要能回落到 summary',
+  )
+  // 3. 前两者都没有 → 用运行期累积的流式正文
+  assert.equal(subagentResultText({ activityText: '流式正文' }), '流式正文')
+  // 4. 全空 → 空串（由调用方显示「未返回正文输出」）
+  assert.equal(subagentResultText({}), '')
+  assert.equal(subagentResultText(), '')
+  assert.equal(subagentResultText({ result: {}, summary: '', activityText: '' }), '')
+  // 5. 空串不得被当成有效值（否则会渲染出一个空白正文块）
+  assert.equal(
+    subagentResultText({ result: { result: '' }, summary: '终态摘要' }),
+    '终态摘要',
+  )
+})
+

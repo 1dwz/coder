@@ -17,6 +17,7 @@ import { answerAsk, getActiveRun, subscribeRun } from './api.js'
 import {
   EMPTY_ACTIVITY, ACTIVITY_PREVIEW_CHARS, isActivityEvent,
   reduceActivity, activityToolLabel, activityResultText, activityFailed,
+  subagentResultText,
 } from './subagentActivity.js'
 import {
   TOOL_NAME as ASK_TOOL, CUSTOM_LABEL as ASK_CUSTOM_LABEL, parseAsk, createDraft,
@@ -218,7 +219,16 @@ function SubagentTaskCard({ task, result, progress, running, index }) {
   const warnings = Array.isArray(result?.warnings) ? result.warnings : []
   const title = description || task?.name || task?.task || `子任务 ${index + 1}`
   const body = task?.task || ''
-  const resultText = typeof result?.result === 'string' ? result.result : ''
+  // 结果正文有两个来源，**必须按优先级取**（只读 `result` 会让已有输出显示成
+  // 「（子代理未返回正文输出）」——最刺眼的一种谎报）。优先级与判据的唯一实现在
+  // `subagentActivity.js::subagentResultText`（有单测），此处不内联一份。
+  // 其中 `progress.data.summary` 是终态进度块（`subagent_done`）携带的正文：整批结果
+  // 还没回来、或该条最终落入「异常终止」时，正文只有这里才有。
+  const resultText = subagentResultText({
+    result,
+    summary: typeof progress?.data?.summary === 'string' ? progress.data.summary : '',
+    activityText: typeof activity?.text === 'string' ? activity.text : '',
+  })
   const errorText = typeof result?.error === 'string' ? result.error : ''
   const items = Array.isArray(activity?.items) ? activity.items : []
   const runningCount = items.filter((it) => it && it.running).length
@@ -276,6 +286,22 @@ function SubagentTaskCard({ task, result, progress, running, index }) {
             {resultText
               ? <pre className="subagent-task-output">{truncateForCard(resultText)}</pre>
               : <div className="subagent-task-output empty">（子代理未返回正文输出）</div>}
+          </div>
+        )}
+        {/* 状态仍是 running，但**本端已经不在跑**（`msg.running` 为假 = 本轮已终态）：
+            这是「子任务实际已产出、却因整批未收拢而状态卡住」的那一类。此时若只渲染一个
+            转圈提示，用户看到的就是「明明有输出了，界面上什么都没有」——正是本卡片最该
+            避免的谎报。有正文就照常展示，没有就如实说明状态不确定，绝不继续转圈。 */}
+        {isRunning && !running && (
+          <div className={`subagent-task-summary${resultText ? '' : ' unfinished'}`}>
+            <div className="subagent-task-summary-head">
+              {resultText ? '输出结果（该子任务状态未收拢，以下为已产出的内容）' : '执行状态不确定'}
+            </div>
+            {resultText
+              ? <pre className="subagent-task-output">{truncateForCard(resultText)}</pre>
+              : <div className="subagent-task-output empty">
+                  （本轮已结束，但该子任务的最终状态未能确认）
+                </div>}
           </div>
         )}
         {status === 'failed' && (

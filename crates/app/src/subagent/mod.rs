@@ -1289,14 +1289,44 @@ pub async fn execute(
         });
     }
 
-    // 按输入顺序回填
+    // 按输入顺序回填。
+    //
+    // **一条子任务异常退出不得阻塞整批**：旧实现无条件 `join_next()` 到空，只要有一个子代理
+    // 的 future 永不返回（实测：`runner` 内部的子会话 run 卡在 running、既不完成也不取消，
+    // 子代理的 `run_exec` 便永挂），整批结果就永远交不出去——已完成的子任务结果留在内存里，
+    // 而 `spawn_subagent` 的工具行永远停在「等待执行」，用户看到的就是
+    // 「其余子任务明明已经跑完了却什么都不显示」。DB 里可见证据：同一 `parent_tool_call_id`
+    // 下 done 的 `subagent_runs.updated_at` 已推进，running 的兄弟行 `updated_at` 冻结在插入时刻，
+    // 父 run 却先一步终态。
+    //
+    // 因此每项都有**独立超时预算**（按已完成项的实际耗时动态放宽，见 `join_deadline`）：
+    // 超时的槽位留 `None`，走下面的「异常终止」分支如实标注 failed，让整批结果照常交付。
     let mut done: Vec<Option<SubagentRun>> = vec![None; join_set.len()];
-    while let Some(res) = join_set.join_next().await {
-        match res {
-            Ok((idx, run)) => done[idx] = Some(run),
-            Err(e) => tracing::error!("子代理任务 panic 或被取消: {e}"),
+    let batch_started = std::time::Instant::now();
+    while !join_set.is_empty() {
+        let Some(budget) = join_deadline(batch_started, &done) else {
+            tracing::error!(
+                "子代理批次等待超时（已等待 {}ms，仍有 {} 项未返回），按异常终止交付已完成项",
+                batch_started.elapsed().as_millis(),
+                join_set.len()
+            );
+            break;
+        };
+        match tokio::time::timeout(budget, join_set.join_next()).await {
+            Ok(Some(Ok((idx, run)))) => done[idx] = Some(run),
+            Ok(Some(Err(e))) => tracing::error!("子代理任务 panic 或被取消: {e}"),
+            Ok(None) => break,
+            Err(_) => {
+                tracing::error!(
+                    "子代理批次等待超时（已等待 {}ms，仍有 {} 项未返回），按异常终止交付已完成项",
+                    batch_started.elapsed().as_millis(),
+                    join_set.len()
+                );
+                break;
+            }
         }
     }
+    join_set.abort_all();
 
     let mut ok_all = true;
     let mut results = Vec::with_capacity(done.len());
@@ -1308,8 +1338,11 @@ pub async fn execute(
             .unwrap_or_else(|| serde_json::json!({}));
         let Some(run) = slot else {
             ok_all = false;
+            // 失败原因要**说清是哪一种**：三种成因（panic / 被取消 / 等待超时）用户能做的
+            // 下一步完全不同，笼统写「panic/取消」会把「子代理卡住」误报成崩溃。
             let mut entry = serde_json::json!({
-                "name": "", "status": "failed", "error": "子代理任务异常终止（panic/取消）"
+                "name": "", "status": "failed",
+                "error": "子代理任务异常终止（执行超时未返回结果）"
             });
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("task_index".into(), serde_json::json!(idx));
@@ -1368,6 +1401,74 @@ pub async fn execute(
         results.push(entry);
     }
     serde_json::json!({"ok": ok_all, "results": results})
+}
+
+// ---------------------------------------------------------------------------
+// 批次等待预算
+// ---------------------------------------------------------------------------
+
+/// 单条子任务的**等待预算上限**（秒）。
+///
+/// 为什么需要一个硬上界：`runner` 里的子会话 run 卡死时其 future 永不返回，没有上界的
+/// `join_next` 会让整批永远交不出去（见 `execute` 里的「按输入顺序回填」段）。
+/// 取 30 分钟是因为子代理任务本身可以很长（实测有单个子任务跑 4 分钟以上），
+/// 这个值只兜「永不返回」这一种情形，不是「任务太慢」的判据。
+const BATCH_WAIT_CEILING_SECS: u64 = 1800;
+
+/// 单条子任务的**起点宽限**（秒）。
+///
+/// 批次刚发出时还没有任何已完成项可参考，此时只给一个保守起点；一旦有项完成，
+/// 预算立刻按「已完成项的最长耗时」动态放宽（见 `join_deadline`），因此这个值
+/// 只需覆盖「首项本身的启动开销」，不需要预估任务总时长。
+///
+/// 测试态取秒级值：回归用例必须能**在秒级**跑到超时分支，否则整条套件要等 5 分钟。
+/// 只改这个数值、不改判据逻辑——上限与自适应放宽仍走生产常量，故测试覆盖的是
+/// 同一条代码路径，不是另一份实现。
+#[cfg(not(test))]
+const BATCH_WAIT_FLOOR_SECS: u64 = 300;
+#[cfg(test)]
+const BATCH_WAIT_FLOOR_SECS: u64 = 2;
+
+/// 本轮 `join_next` 该等多久；返回 `None` 表示预算已耗尽，应停止等待、按已完成项交付。
+///
+/// 预算 = `clamp(已完成项中最长耗时 × 2, 下限, BATCH_WAIT_CEILING_SECS)`，
+/// 并从中扣掉本批次已等待的时间。
+///
+/// 用**已完成项的实际耗时**推导而不是固定超时的理由：子任务耗时相差极大（只读核对几秒，
+/// 深度调研数分钟）。固定上界要么误杀慢任务，要么为慢任务把「卡死」的等待拖到不可接受；
+/// 「同批里最慢的那条用了多久」是手边最好的自适应参照——它已经在本进程里被实测过一次。
+fn join_deadline(
+    batch_started: std::time::Instant,
+    done: &[Option<SubagentRun>],
+) -> Option<std::time::Duration> {
+    let longest_done_ms = done
+        .iter()
+        .filter_map(|slot| slot.as_ref())
+        .map(elapsed_of_run)
+        .max()
+        .unwrap_or(0);
+    let budget = if longest_done_ms == 0 {
+        BATCH_WAIT_FLOOR_SECS
+    } else {
+        (longest_done_ms / 1000 * 2).clamp(BATCH_WAIT_FLOOR_SECS, BATCH_WAIT_CEILING_SECS)
+    };
+    let waited = batch_started.elapsed().as_secs();
+    if waited >= budget {
+        return None;
+    }
+    Some(std::time::Duration::from_secs(budget - waited))
+}
+
+/// 已完成子任务的实际耗时（毫秒）：`updated_at` 与 `created_at` 都是 ISO 时钟串，
+/// 解析不出来时回落 0（只影响预算宽严，不影响正确性——0 走 `BATCH_WAIT_FLOOR_SECS`）。
+fn elapsed_of_run(r: &SubagentRun) -> u64 {
+    let (Ok(start), Ok(end)) = (
+        chrono::DateTime::parse_from_rfc3339(&r.created_at),
+        chrono::DateTime::parse_from_rfc3339(&r.updated_at),
+    ) else {
+        return 0;
+    };
+    (end - start).num_milliseconds().max(0) as u64
 }
 
 // ---------------------------------------------------------------------------

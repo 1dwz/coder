@@ -818,6 +818,139 @@ async fn 重试退避不占用并发槽() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **一条子任务卡死不得拖死整批**：批内任一项的 future 永不返回时，`execute` 仍须在
+/// 预算用尽后交付已完成项，并如实把卡死项标为 failed。
+///
+/// 反例（线上实测，2026-10-10）：批量派发 3 个子代理，其中 2 个的子会话 run 卡在 running，
+/// 第 3 个已 done 并写出 2487 字节结论。旧实现 `while let Some(res) = join_set.join_next().await`
+/// 无条件等到 JoinSet 清空 → 整批永不返回 → `spawn_subagent` 的**工具行都没落库**
+/// （实测 `messages` 里该 `tool_call_id` 有 0 行），父 run 停在 running，
+/// 用户看到的就是「其余子任务已经有输出了，界面却什么都没有」。
+///
+/// 反向对照：把 `join_deadline` 恒返回 `Some(常量大超时)`（等价于旧的无界等待）→ 本用例超时即红。
+#[tokio::test]
+async fn 单条子任务卡死仍交付已完成项() {
+    let _guard = runner_test_guard().await;
+    let (state, dir) = test_state("stuck-sibling");
+    // 第 0 项永不返回；第 1、2 项立即成功。
+    set_runner_override(Arc::new(move |_state, _sid, task, _tools, _model| {
+        Box::pin(async move {
+            if task.contains("卡死项") {
+                // 比本用例的超时更长：模拟「子会话 run 卡住、future 永不返回」。
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                return Some("永远不会到这里".to_string());
+            }
+            Some("已完成".to_string())
+        })
+    }));
+
+    let parent = state
+        .db
+        .create_session(dir.to_string_lossy().as_ref())
+        .unwrap();
+    let tasks = parse_args(&serde_json::json!({
+        "tasks": [
+            {"name": "a", "description": "d", "task": "卡死项"},
+            {"name": "b", "description": "d", "task": "正常"},
+        ]
+    }))
+    .unwrap();
+
+    // 预算起点是测试态下限（`BATCH_WAIT_FLOOR_SECS`，秒级），故整批最多等几秒。
+    // 用例自身给足余量，但要远小于卡死项的 3600s。
+    let res = tokio::time::timeout(
+        Duration::from_secs(BATCH_WAIT_FLOOR_SECS + 30),
+        execute(
+            state.clone(),
+            &parent.id,
+            &dir.to_string_lossy(),
+            tasks,
+            None,
+            None,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("整批必须返回，不得被卡死项无限拖住");
+
+    let results = res["results"].as_array().expect("results 必须是数组");
+    assert_eq!(results.len(), 2, "两条子任务都要有结果条目");
+    // 已完成项照常交付
+    assert_eq!(results[1]["status"], "done", "未卡死的那条必须交付 done");
+    assert_eq!(results[1]["result"], "已完成");
+    // 卡死项：如实标注，而不是让整批消失
+    assert_eq!(results[0]["status"], "failed", "卡死项应标为 failed");
+    assert!(
+        results[0]["error"].as_str().unwrap_or("").contains("超时"),
+        "失败原因应说清是超时: {:?}",
+        results[0]["error"]
+    );
+    assert_eq!(res["ok"], false, "存在失败项时 ok 应为 false");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 等待预算必须**随已完成项的实际耗时自适应放宽**，否则慢任务会被当成卡死误杀。
+///
+/// 反向对照：把 `join_deadline` 里的 `longest_done_ms / 1000 * 2` 改成恒 `0`
+/// （即永远只用下限）→ 「按最长已完成项放宽」这条断言即红。
+#[test]
+fn 等待预算随最长已完成项放宽() {
+    // 用真实时间戳构造（不要用「分钟取模」那种手算：超过 60 分钟会回绕，
+    // 于是 elapsed 被算成 0，断言就测的是下限而不是放宽——那样这条用例会假绿）。
+    let base = chrono::DateTime::parse_from_rfc3339("2026-10-10T22:00:00Z").unwrap();
+    let done = |ms: i64| {
+        let end = base + chrono::Duration::milliseconds(ms);
+        SubagentRun {
+            id: "sa-1".into(),
+            parent_session_id: "p".into(),
+            parent_run_id: None,
+            parent_tool_call_id: None,
+            task_index: None,
+            name: "n".into(),
+            task: "t".into(),
+            status: RunStatus::Done,
+            result: None,
+            error: None,
+            session_id: None,
+            attempts: 1,
+            retry_history: Vec::new(),
+            created_at: base.to_rfc3339(),
+            updated_at: end.to_rfc3339(),
+        }
+    };
+    let started = std::time::Instant::now();
+
+    // 无已完成项 → 走下限
+    assert_eq!(
+        join_deadline(started, &[None]).unwrap().as_secs(),
+        BATCH_WAIT_FLOOR_SECS,
+        "还没有已完成项时应给保守下限"
+    );
+    // 已有一项跑了 10 分钟 → 预算放到 1200s（2 倍）
+    let d = join_deadline(started, &[Some(done(600_000))])
+        .unwrap()
+        .as_secs();
+    assert_eq!(
+        d, 1200,
+        "10 分钟的历史耗时 → 1200s 预算（应随最长已完成项放宽）"
+    );
+    // 超过上限时被夹住
+    let d = join_deadline(started, &[Some(done(3_600_000))])
+        .unwrap()
+        .as_secs();
+    assert_eq!(d, BATCH_WAIT_CEILING_SECS, "预算不得无限放宽");
+    // 多完成项取**最长**那条，而不是第一条
+    let d = join_deadline(
+        started,
+        &[Some(done(60_000)), Some(done(600_000)), Some(done(120_000))],
+    )
+    .unwrap()
+    .as_secs();
+    assert_eq!(d, 1200, "应取最长已完成项的耗时，不是第一条");
+}
+
 /// 结果截断的**落库形态**：拼接后的完整文案（截断点 + 提示语）语义保持。
 /// 截断本身的 UTF-8 边界契约由 `text::tests` 覆盖，这里只验调用侧的组装。
 #[test]
