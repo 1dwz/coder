@@ -76,19 +76,29 @@ impl<'a> Pipeline<'a> {
         // 第二层：子代理类型自己的白名单（只对子代理非空）。拒绝文案必须说清
         // **是哪一层拦的**——「模式不让用」与「你这种子代理类型不让用」的下一步动作完全不同
         // （换模式 vs 换个类型 / 改类型的 tools）。
+        //
+        // **协议工具不受本层约束**：类型白名单回答「这个类型能对外部世界做什么」，
+        // 而 `update_plan` / `finish_task` 只是本轮的协议动作（一个写库、一个声明收尾），
+        // 不碰任何外部资源。让只读类型拿不到 `finish_task` 的后果不是「更安全」，而是
+        // 它只能跑「追问一次 → 以正文收尾」的降级路径（实测 `explore` 即如此），
+        // 而子代理指令又要求它用 `finish_task` 交付——提示词与下发的 `tools` 自相矛盾。
+        // 模式层（上面那一步）不豁免：那是用户显式写的词表，`preset::MINIMAL_TOOLS`
+        // 自己就列了这两个名字。
         if let Some(limit) = self.tool_limit {
-            let allowed = limit
-                .iter()
-                .any(|p| crate::tools::restriction::pattern_matches(p, canonical));
-            if !allowed {
-                return GateDecision {
-                    canonical: canonical.to_string(),
-                    reason: Some(format!(
-                        "不允许调用 {canonical}：它不在本子代理类型的工具白名单里（白名单：{}）。\
-                         需要这个能力请换一个放行了该工具的子代理类型，或由用户调整该类型的 tools",
-                        limit.join("、")
-                    )),
-                };
+            if !crate::tool_catalog::is_protocol(canonical) {
+                let allowed = limit
+                    .iter()
+                    .any(|p| crate::tools::restriction::pattern_matches(p, canonical));
+                if !allowed {
+                    return GateDecision {
+                        canonical: canonical.to_string(),
+                        reason: Some(format!(
+                            "不允许调用 {canonical}：它不在本子代理类型的工具白名单里（白名单：{}）。\
+                             需要这个能力请换一个放行了该工具的子代理类型，或由用户调整该类型的 tools",
+                            limit.join("、")
+                        )),
+                    };
+                }
             }
         }
         GateDecision {
@@ -146,5 +156,94 @@ mod tests {
         let reason = d.reason.unwrap();
         assert!(reason.contains("write_file"), "{reason}");
         assert!(reason.contains("只读"), "{reason}");
+    }
+
+    /// **协议工具不受子代理类型白名单约束**。
+    ///
+    /// 为什么必须这样：类型的 `tools` 回答「这个类型能对外部世界做什么」，而
+    /// `update_plan` / `finish_task` 只是本轮的协议动作（一个写库、一个声明收尾）。
+    /// 把它们一并裁掉会让「只读类型」永远无法正常收尾——实测 `explore`
+    /// （`tools: [read_file, list_dir, search_code]`）拿不到 `finish_task`，而它自己的指令
+    /// 又要求用 `finish_task` 交付，提示词与下发的 `tools` 自相矛盾。
+    ///
+    /// 反向对照：把 `check` 里的 `is_protocol` 判断删掉，本用例即红。
+    #[test]
+    fn 协议工具不受子代理类型白名单约束() {
+        // 一个只许读的白名单，正是内置 explore 的形状
+        let limit: Vec<String> = ["read_file", "list_dir", "search_code"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let p = Pipeline::new("", &RunMode::Default, Some(&limit));
+        // 协议工具：放行
+        for proto in crate::tool_catalog::protocol_names() {
+            assert!(
+                p.check(&proto, &proto).allowed(),
+                "协议工具 {proto} 不得被类型白名单裁掉"
+            );
+        }
+        // 非协议的内置工具：该拦的照旧拦（豁免不得溢出到能力类工具）
+        assert!(!p.check("write_file", "write_file").allowed());
+        assert!(!p.check("search_code_x", "search_code_x").allowed());
+        // 名单内的照常放行
+        assert!(p.check("read_file", "read_file").allowed());
+        // 外部工具不在名单里 → 照旧拦（豁免只针对协议工具名，不得按前缀放宽）
+        assert!(!p.check("mcp__github__x", "mcp__github__x").allowed());
+    }
+
+    /// 模式层**不**豁免协议工具：那是用户显式写的词表，极简自己就列了这两个名字。
+    ///
+    /// 用工作区自定义模式来测：`RunMode::Mode` 持的是模式**名**，roster 由
+    /// `restriction_at(cwd)` 从该 cwd 的定义解析得到。
+    #[test]
+    fn 模式层仍然可以拒绝协议工具() {
+        let dir = std::env::temp_dir().join(format!("coder-pipeline-mode-{}", std::process::id()));
+        let md = dir
+            .join(crate::modes::MODES_DIR)
+            .join("narrow")
+            .join(crate::modes::MODE_FILE);
+        std::fs::create_dir_all(md.parent().unwrap()).unwrap();
+        // 自定义模式：roster 只列 read_file（**没有** finish_task）
+        std::fs::write(
+            &md,
+            "---\ndescription: 窄名单\ntools: [read_file]\n---\n正文\n",
+        )
+        .unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let mode = RunMode::Mode(std::sync::Arc::from("narrow"));
+        let p = Pipeline::new(&cwd, &mode, None);
+        assert!(p.check("read_file", "read_file").allowed());
+        assert!(
+            !p.check("finish_task", "finish_task").allowed(),
+            "模式的 roster 是绝对白名单，协议工具也不得越过用户显式写的词表"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空 roster（`tools: []`）到底留下了什么：实测是**一个都不留**（协议工具也被拒）。
+    ///
+    /// 钉住它的理由：文档与记忆里长期写着「`[]` = 全拒（只留协议工具）」，而 `[]` 经
+    /// `Mode::restriction` → `allow_only(空集)` 就是全拒，没有任何协议工具豁免。
+    /// 这条断言与那句话只能有一方是对的。
+    #[test]
+    fn 空roster连协议工具也拒() {
+        let dir = std::env::temp_dir().join(format!("coder-pipeline-empty-{}", std::process::id()));
+        let md = dir
+            .join(crate::modes::MODES_DIR)
+            .join("empty")
+            .join(crate::modes::MODE_FILE);
+        std::fs::create_dir_all(md.parent().unwrap()).unwrap();
+        std::fs::write(&md, "---\ndescription: 空名单\ntools: []\n---\n正文\n").unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let mode = RunMode::Mode(std::sync::Arc::from("empty"));
+        let p = Pipeline::new(&cwd, &mode, None);
+        for name in crate::tool_catalog::protocol_names() {
+            assert!(
+                !p.check(&name, &name).allowed(),
+                "空 roster 是全拒，{name} 也不留"
+            );
+        }
+        assert!(!p.check("read_file", "read_file").allowed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

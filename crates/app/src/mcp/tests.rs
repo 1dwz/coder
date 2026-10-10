@@ -137,6 +137,87 @@ fn config_parses_pi_mcp_json_shape() {
     );
 }
 
+/// `requestTimeoutMs` 的**三分支**语义，尤其是 `0` = 不限时。
+///
+/// 为什么必须钉住：有真实耗时的 MCP 工具（浏览器抓取、IDA 批量分析、跑长测试），
+/// 任何有限上限都会掐断正在正常干活的调用。此前没有「不限时」这档，唯一出路是
+/// 配一个很大的数——那只是把问题推后，不表达意图。
+///
+/// 反向对照（两个方向都要做）：
+/// - 把 `timeout_disabled` 改成恒 `false` → 「0 = 不限时」两条断言红；
+/// - 把 `connect_timeout` / `call_timeout` 改回 `unwrap_or(默认)` → 同样红
+///   （那样 `Some(0)` 会被当成 `Some(0ms)`，即 1 毫秒必失败——正是旧行为）。
+/// - 把未配置分支改成 `None`（不限时）→ 「未配置回落默认值」两条断言红。
+#[test]
+fn 超时配置三分支_零表示不限时() {
+    use std::time::Duration;
+
+    // 从**真实配置路径**构造（`McpServerConfig` 没有 `Default`，且这样才顺便验证了
+    // `requestTimeoutMs` 的 JSON 解析仍照旧走 camelCase）。
+    let with = |ms: &str| -> McpServerConfig {
+        let text = format!(r#"{{"mcpServers":{{"a":{{"command":"node"{ms}}}}}}}"#);
+        let cfg: McpConfigFile = serde_json::from_str(&text).expect("配置应能解析");
+        cfg.mcp_servers["a"].clone()
+    };
+
+    // ① 未配置 → 回落各自默认值（连接 30s / 调用 60s）
+    let d = with("");
+    assert_eq!(d.request_timeout_ms, None);
+    assert_eq!(d.connect_timeout(), Some(DEFAULT_CONNECT_TIMEOUT));
+    assert_eq!(d.call_timeout(), Some(DEFAULT_CALL_TIMEOUT));
+    assert_eq!(DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(30));
+    assert_eq!(DEFAULT_CALL_TIMEOUT, Duration::from_secs(60));
+
+    // ② 正数 → 原样用它（连接与调用同一个值，与文档一致）
+    let d = with(r#","requestTimeoutMs":300000"#);
+    assert_eq!(d.request_timeout_ms, Some(300_000));
+    assert_eq!(d.connect_timeout(), Some(Duration::from_millis(300_000)));
+    assert_eq!(d.call_timeout(), Some(Duration::from_millis(300_000)));
+    assert_eq!(d.connect_timeout(), d.call_timeout());
+
+    // ③ **0 = 不限时**（`None`），而不是 0 毫秒
+    let d = with(r#","requestTimeoutMs":0"#);
+    assert_eq!(d.request_timeout_ms, Some(0));
+    assert_eq!(d.connect_timeout(), None, "0 必须表示不限时，不是 0 毫秒");
+    assert_eq!(d.call_timeout(), None, "0 必须表示不限时，不是 0 毫秒");
+    // 与「未配置」必须区分开：两者不得被解成同一个东西
+    assert_ne!(
+        with(r#","requestTimeoutMs":0"#).call_timeout(),
+        with("").call_timeout(),
+        "0（不限时）与未配置（回落默认）是两件事"
+    );
+}
+
+/// 不限时不能真的套一层超时：`run_with_timeout(None, fut)` 必须把 future 等完。
+///
+/// 反向对照：把 `None` 分支改成 `timeout(Duration::ZERO, fut)`（或任何小值），
+/// 本用例会因超时而红。
+#[tokio::test]
+async fn 不限时时不会提前返回() {
+    use std::time::Duration;
+    // 远长于下面任何可能的有限超时，但短到不影响测试时长
+    let elapsed = std::time::Instant::now();
+    let out = run_with_timeout(None, async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        "完成"
+    })
+    .await;
+    assert_eq!(out, Ok("完成"), "不限时必须如实拿到结果");
+    assert!(
+        elapsed.elapsed() >= Duration::from_millis(150),
+        "不限时必须真的等完：{:?}",
+        elapsed.elapsed()
+    );
+
+    // 有预算时照旧会超时（豁免只作用于 `None`）
+    let r = run_with_timeout(Some(Duration::from_millis(20)), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        "不该到"
+    })
+    .await;
+    assert_eq!(r, Err(Duration::from_millis(20)), "有限预算必须真的生效");
+}
+
 /// BOM / UTF-16 编码的 `mcp.json` 必须能正常加载（回归护栏）。
 ///
 /// 旧实现用 `std::fs::read_to_string`：UTF-16LE（Windows 记事本「Unicode」）直接 Err、
@@ -338,6 +419,117 @@ async fn 残留_connecting_被兜底收敛为_failed() {
         serde_json::json!("idle"),
         "非目标 server 不应被改动"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **端到端（真实子进程 + 真实慢工具）**：`requestTimeoutMs: 0` 时，超过历史默认值的调用
+/// 必须等完并拿到结果；而配一个较小正数时仍会被如实拄断。
+///
+/// 为什么必须真起子进程：`run_with_timeout` 的单元用例只能证明「`None` 不会提前返回」，
+/// 而本特性的失效形态是**配置解析 → `call_timeout()` → `run_with_timeout` 这条链某一环
+/// 把 `0` 吃掉了**（比如回落成默认值、或又被当成 0 毫秒）。只有从 `mcp.json` 读到
+/// `call_by_full_name` 拿到结果，才能钉住整条链。
+///
+/// 依赖 `node`（与其它 MCP 用例同前提）；缺失时直接跳过，不让“环境缺 node”变成一条假红。
+#[tokio::test]
+async fn 不限时配置下慢工具能跑完() {
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("跳过：本机没有 node");
+        return;
+    }
+    let dir = tmp_mcp_dir("slow-tool");
+    // 一个真的会睡眠的 MCP server（stdio）
+    let script = dir.join("slow-mcp.mjs");
+    std::fs::write(
+        &script,
+        r#"
+        let buf = "";
+        const send = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+        process.stdin.on("data", (c) => {
+          buf += c.toString("utf8");
+          let i;
+          while ((i = buf.indexOf("\n")) >= 0) {
+            const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+            if (!line) continue;
+            const m = JSON.parse(line);
+            if (m.method === "initialize") {
+              send({ jsonrpc: "2.0", id: m.id, result: {
+                protocolVersion: m.params.protocolVersion || "2024-11-05",
+                capabilities: { tools: {} },
+                serverInfo: { name: "slow", version: "0" } } });
+            } else if (m.method === "tools/list") {
+              send({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "sleep_for",
+                description: "sleep",
+                inputSchema: { type: "object", properties: { ms: { type: "number" } }, required: ["ms"] } }] } });
+            } else if (m.method === "tools/call") {
+              const ms = Number(m.params.arguments.ms || 0);
+              setTimeout(() => send({ jsonrpc: "2.0", id: m.id, result: {
+                content: [{ type: "text", text: "slept " + ms + "ms marker=SLOW_OK" }] } }), ms);
+            } else if (m.id !== undefined) {
+              send({ jsonrpc: "2.0", id: m.id, result: {} });
+            }
+          }
+        });
+        "#,
+    )
+    .unwrap();
+    // `extra` 是 **不带尾逗号** 的附加字段串：这里刻意用 `{extra}` 直接接在最后一个字段后，
+    // 多一个逗号就是非法 JSON，而非法 JSON 会被静默丢弃（所有 server 凭空消失）——
+    // 本用例第一版就因尾逗号写成无效配置而拿到 `None`。
+    let cfg = |extra: &str| {
+        let script_json = format!("{:?}", script.to_string_lossy());
+        format!(
+            r#"{{ "mcpServers": {{ "slow": {{ "command": "node", "args": [{script_json}]{extra} }} }} }}"#
+        )
+    };
+
+    // —— ① `requestTimeoutMs: 0`（不限时）：睡 1.2s（远低于默认值，但足以证明没被 0 毫秒卡掉），
+    //    必须拿到真实结果。这里刻意让睡眠时长 >> 一个 0 毫秒超时，从而覆盖「0 被当成 0 毫秒」那个旧缺陷。
+    write_json(&dir.join("mcp.json"), &cfg(r#", "requestTimeoutMs": 0"#));
+    let mgr = McpManager::load_with_project(&dir, &dir);
+    mgr.ensure_all_connected().await;
+    let r = mgr
+        .call_by_full_name("mcp__slow__sleep_for", &serde_json::json!({"ms": 1200}))
+        .await
+        .expect("已配置的 server 必须返回结果");
+    assert_eq!(
+        r["ok"],
+        serde_json::json!(true),
+        "不限时下慢工具应成功: {r}"
+    );
+    assert!(
+        r["output"].as_str().unwrap_or("").contains("SLOW_OK"),
+        "必须真的拿到工具输出: {r}"
+    );
+    assert!(
+        r["duration_ms"].as_u64().unwrap_or(0) >= 1200,
+        "耗时应覆盖真实睡眠时长（证明真的等完了）: {r}"
+    );
+
+    // —— ② 配一个较小正数（200ms）：同样的 1.2s 调用必须被如实拄断。
+    //    这一半是反向对照：证明①不是「碰巧没超时」，而是 `0` 真的开关了超时。
+    mgr.reload().await;
+    write_json(&dir.join("mcp.json"), &cfg(r#", "requestTimeoutMs": 200"#));
+    mgr.reload().await;
+    mgr.ensure_all_connected().await;
+    let r = mgr
+        .call_by_full_name("mcp__slow__sleep_for", &serde_json::json!({"ms": 1200}))
+        .await
+        .expect("已配置的 server 必须返回结果");
+    assert_eq!(
+        r["ok"],
+        serde_json::json!(false),
+        "200ms 预算下 1.2s 调用应被拄断"
+    );
+    assert!(
+        r["error"].as_str().unwrap_or("").contains("超时"),
+        "错误应说明是超时: {r}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

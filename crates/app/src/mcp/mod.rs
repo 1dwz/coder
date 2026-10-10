@@ -149,23 +149,58 @@ fn default_enabled() -> bool {
     true
 }
 
+/// 按需套超时：`None` = **不限时**（直接 await，不套 `tokio::time::timeout`）。
+///
+/// 超时返回 `Err(那个预算)`，调用方据此拼自己的文案；`None` 分支永不超时。
+///
+/// 为什么要有这个包装：调用点有三处（握手 / `tools/list` / 工具调用），每处各写一遍
+/// `match budget { Some(d) => timeout(d, fut)…, None => fut.await }` 迟早会漏一处——
+/// 而漏掉的那一处就是「配了 `requestTimeoutMs: 0` 却照样被掐断」，且这种失效是静默的。
+async fn run_with_timeout<F, T>(budget: Option<Duration>, fut: F) -> Result<T, Duration>
+where
+    F: std::future::Future<Output = T>,
+{
+    match budget {
+        Some(d) => tokio::time::timeout(d, fut).await.map_err(|_| d),
+        None => Ok(fut.await),
+    }
+}
+
 impl McpServerConfig {
-    /// 连接与工具调用超时。未配置时返回 `None`（由调用方分别取连接/调用默认值）。
+    /// 本 server 超时是否被**显式关掉**（`requestTimeoutMs: 0`）。
     ///
-    /// 旧实现把缺省值兜成 `max(1_000ms)`，于是下游 `if t > 500ms` 恒为真，
-    /// [`DEFAULT_CONNECT_TIMEOUT`] / [`DEFAULT_CALL_TIMEOUT`] 永远不生效，
-    /// 未配置的 server 实际只有 1s 超时预算——连接稍慢即被判定失败。
-    fn timeout(&self) -> Option<Duration> {
-        self.request_timeout_ms
-            .map(|ms| Duration::from_millis(ms.max(1)))
+    /// 为什么要这一档：有真实耗时的 MCP 工具（浏览器抓取、IDA 批量分析、跑长测试），
+    /// 任何有限上限都会掐断正在正常干活的调用；而「配一个很大的数」只是把问题推后，
+    /// 不表达意图，也会随任务变长再次踩线。写 `0` 明确说「这一项不限时」。
+    fn timeout_disabled(&self) -> bool {
+        self.request_timeout_ms == Some(0)
     }
 
-    fn connect_timeout(&self) -> Duration {
-        self.timeout().unwrap_or(DEFAULT_CONNECT_TIMEOUT)
+    /// 连接超时；`None` = 不限时。
+    ///
+    /// 三分支：配了正数用它；**配了 `0` 即不限时**；未配置才回落
+    /// [`DEFAULT_CONNECT_TIMEOUT`]。
+    fn connect_timeout(&self) -> Option<Duration> {
+        if self.timeout_disabled() {
+            return None;
+        }
+        Some(
+            self.request_timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(DEFAULT_CONNECT_TIMEOUT),
+        )
     }
 
-    fn call_timeout(&self) -> Duration {
-        self.timeout().unwrap_or(DEFAULT_CALL_TIMEOUT)
+    /// 工具调用超时；`None` = 不限时（判据同 [`Self::connect_timeout`]）。
+    fn call_timeout(&self) -> Option<Duration> {
+        if self.timeout_disabled() {
+            return None;
+        }
+        Some(
+            self.request_timeout_ms
+                .map(Duration::from_millis)
+                .unwrap_or(DEFAULT_CALL_TIMEOUT),
+        )
     }
 }
 
@@ -594,11 +629,13 @@ impl McpManager {
         };
         let cfg_timeout = {
             let guard = self.servers.read().await;
+            // 该 server 不在表里（理论上不会发生）时用默认值；`None` 不可用
+            // 是要让「不在表里」与「显式不限时」区分开。
             guard
                 .iter()
                 .find(|s| s.name == server_name)
                 .map(|s| s.config.call_timeout())
-                .unwrap_or(DEFAULT_CALL_TIMEOUT)
+                .unwrap_or(Some(DEFAULT_CALL_TIMEOUT))
         };
         // args 原样来自模型（agent 循环**不再**注入任何 coder 私有键——见 tools::ToolContext：
         // cwd/vision 走带外上下文，只给内置工具，从不进 args）。`strip_private_args` 是**纵深防御**：
@@ -607,7 +644,7 @@ impl McpManager {
         let map = strip_private_args(args);
         let params = CallToolRequestParams::new(tool.to_string()).with_arguments(map);
         let started = std::time::Instant::now();
-        let result = tokio::time::timeout(cfg_timeout, running.call_tool(params)).await;
+        let result = run_with_timeout(cfg_timeout, running.call_tool(params)).await;
         match result {
             Ok(Ok(res)) => {
                 let mut v = result_to_json(&server_name, &tool, res);
@@ -624,9 +661,9 @@ impl McpManager {
                 "error": format!("MCP 工具调用失败: {e}"),
                 "mcp": { "server": server_name, "tool": tool },
             })),
-            Err(_) => Some(serde_json::json!({
+            Err(d) => Some(serde_json::json!({
                 "ok": false,
-                "error": format!("MCP 工具调用超时（>{}s）", cfg_timeout.as_secs()),
+                "error": format!("MCP 工具调用超时（>{}s）", d.as_secs()),
                 "mcp": { "server": server_name, "tool": tool },
             })),
         }
@@ -965,9 +1002,9 @@ async fn serve_with_timeout(
             }
         }
     };
-    tokio::time::timeout(cfg.connect_timeout(), connect)
+    run_with_timeout(cfg.connect_timeout(), connect)
         .await
-        .map_err(|_| format!("连接超时（>{}s）", cfg.connect_timeout().as_secs()))?
+        .map_err(|d| format!("连接超时（>{}s）", d.as_secs()))?
         .map_err(|e| format!("握手失败: {e}"))
 }
 
@@ -1011,14 +1048,9 @@ async fn connect_server(
 
     // 2. 拉取工具列表（翻页）。必须与握手同口径加超时：server 响应握手但 tools/list
     // 挂起时，无超时会让 connect_many 永久阻塞，进而卡住每轮任务开始的 ensure_all_connected。
-    let tools = tokio::time::timeout(cfg.connect_timeout(), running.list_all_tools())
+    let tools = run_with_timeout(cfg.connect_timeout(), running.list_all_tools())
         .await
-        .map_err(|_| {
-            format!(
-                "list_all_tools 超时（>{}s）",
-                cfg.connect_timeout().as_secs()
-            )
-        })?
+        .map_err(|d| format!("list_all_tools 超时（>{}s）", d.as_secs()))?
         .map_err(|e| format!("list_all_tools 失败: {e}"))?;
 
     let defs: Vec<common::ToolDef> = tools

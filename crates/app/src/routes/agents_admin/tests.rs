@@ -690,18 +690,18 @@ async fn 子代理白名单在下发与执行两侧都生效() {
     let kept: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     assert!(kept.contains(&"read_file".to_string()), "{kept:?}");
     assert!(kept.contains(&"list_dir".to_string()), "{kept:?}");
-    for banned in [
-        "write_file",
-        "edit_file",
-        "run_command",
-        "search_code",
-        "finish_task",
-    ] {
+    for banned in ["write_file", "edit_file", "run_command", "search_code"] {
         assert!(
             !kept.contains(&banned.to_string()),
             "白名单外的 {banned} 必须不下发: {kept:?}"
         );
     }
+    // 协议工具不受类型白名单约束（见 `tool_catalog::is_protocol`）：
+    // 类型白名单管「能力」，不管「本轮的协议动作」。
+    assert!(
+        kept.contains(&"finish_task".to_string()),
+        "协议工具 finish_task 不得被类型白名单裁掉（否则只读类型永远无法正常收尾）: {kept:?}"
+    );
 
     // ② 执行侧：同一个判据必须拒绝名单外的调用，且**说清是哪一层拦的**
     //    （「模式不让用」与「你这种子代理类型不让用」的下一步动作完全不同）

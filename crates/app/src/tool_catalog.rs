@@ -20,6 +20,21 @@ pub fn protocol_names() -> Vec<String> {
     ]
 }
 
+/// 该名是不是协议工具（[`protocol_names`] 的逐个判据）。
+///
+/// 存在理由：协议工具**不受子代理类型白名单管辖**——它的白名单回答「这个类型能对外部世界
+/// 做什么」，而 `finish_task` / `update_plan` 只是本轮的协议动作，不碰任何外部资源。
+/// 把它们交给类型白名单裁，会让「只读类型」永远无法正常收尾：实测 `explore`
+/// （`tools: [read_file, list_dir, search_code]`）拿不到 `finish_task`，只能跑满
+/// 「追问一次 → 以正文收尾」那条降级路径，而子代理的指令又要求它用 `finish_task` 交付
+/// ——提示词与下发的 `tools` 自相矛盾。
+///
+/// 与 `tools/registry.rs` 的 `PROTOCOL` 常量同口径（那一条是「动态注册不得顶掉它们」，
+/// 本函数是「类型白名单不得裁掉它们」，两处都必须恒开才自洽）。
+pub fn is_protocol(name: &str) -> bool {
+    protocol_names().iter().any(|p| p == name)
+}
+
 /// 可被模式 `tools` 白名单列出的内置工具名（fs/shell 工具集 + 条件性内置）。
 ///
 /// 同样从工具定义取，不写死清单：新增一个内置工具会自动进入名单，设置页与校验都会

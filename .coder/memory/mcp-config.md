@@ -3,6 +3,37 @@
 路径、优先级、生效方式与字段闭集见 system 段的「工程事实」章节（源：`system_instruction.rs` 的 `FACTS` 常量）和 `.coder/rules/mcp配置字段.md`；
 此处只记**内部实现细节**与**本机实际装载了哪些 server**。
 
+## 超时：“不限时”这一档（2026-10-11 新增）
+
+适用条件：改动 `mcp/mod.rs` 的 `McpServerConfig::timeout_disabled` / `connect_timeout` /
+`call_timeout` / `run_with_timeout`，或解释「MCP 工具跑到一半报超时」时。
+
+**正确值**：`requestTimeoutMs` 三分支，**不得合并**：
+
+| 配置 | 含义 |
+|---|---|
+| 未写 | 回落默认（连接 30s / 调用 60s） |
+| 正数 | 连接与调用都用它 |
+| **`0`** | **不限时**（不套 `tokio::time::timeout`） |
+
+- 为何要 `0`：有真实耗时的 MCP 工具（浏览器抓取、IDA 批量分析、跑长测试）。
+  配「一个很大的数」只是把问题推后，不表达意图，也会随任务变长再次踩线。
+- 改前 `0` 会走 `Duration::from_millis(ms.max(1))` = **1 毫秒**（近乎必失败），
+  且**根本没有「不限时」这一档**。
+- 三处调用点（握手 `serve_with_timeout` / `list_all_tools` / `call_by_full_name`）
+  共用 `mcp::run_with_timeout(budget: Option<Duration>, fut)`：`None` 直接 `fut.await`。
+  包装存在的理由：三处各写一遍 `match` 迟早会漏一处，而漏掉那种失效是静默的。
+- `McpServerConfig` **没有 `Default`**：写测试时从真实 JSON 解析构造，别攒 `..Default::default()`。
+
+**端到端实测（真 node 子进程 + 真 sleep）**：`mcp::tests::不限时配置下慢工具能跑完`
+① `requestTimeoutMs: 0` 时 1.2s 调用拿到 `SLOW_OK` 且 `duration_ms >= 1200`；
+② 改成 `200` 时同一调用被如实切断——两半互为对照。
+反向对照：把 `timeout_disabled` 改回恒 `false` → 报 `MCP server \`slow\` 未连接或已断开`
+（`0` 被当成 0 毫秒，连握手都完不成）。
+
+**写这类用例的坑**：拼 `mcp.json` 的模板**不得留尾逗号**——非法 JSON 会被静默丢弃，
+server 凭空消失，症状只能是 `call_by_full_name` 返回 `None`（本用例第一版就踩了）。
+
 ## 合并与热重载实现
 
 - 合并规则在 `mcp/mod.rs::build_servers`：先读全局、再读项目，同名时项目条目**替换**全局条目（连同 `source`）。
