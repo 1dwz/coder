@@ -1390,7 +1390,7 @@ use files::{
     remove_bookmark, save_paste,
 };
 #[cfg(test)]
-use files::{is_drive_root, next_available_dir, PasteReq};
+use files::{is_drive_root, next_available_dir, workspace_suffix, PasteReq};
 
 // ---------- 统一的响应构造 ----------
 //

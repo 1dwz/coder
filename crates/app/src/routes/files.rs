@@ -421,25 +421,41 @@ pub(super) async fn pick_workspace() -> Response {
     }
 }
 
-/// 新建默认工作区：~/.coder/workspace/日期/时间，每次点击得到独立目录，返回 {cwd}。
+/// 新建默认工作区：`%APPDATA%/coder/workspace/YYYYMMDD-<六位随机字符>`，
+/// 单级目录、每次点击独立，返回 {cwd}。
 ///
-/// 两级结构：日期目录按天聚合，时间目录（HH-MM-SS；Windows 目录名不允许冒号）
-/// 保证同一天多次新建互不复用；同一秒内重复点击由 [`next_available_dir`] 追加序号消歧。
+/// 为什么用数据目录而不是 `~/.coder`：数据目录由 `CODER_DATA_DIR` 覆盖、
+/// 默认落在漫游配置下，与库（`data.db`）同一处，备份/迁移只有一份根。
+/// 随机字符由 [`workspace_suffix`] 用系统 CSPRNG 生成（**不复用时间戳**——
+/// 时间戳在同秒内不唯一，且可被预测）；撞名由 [`next_available_dir`] 兜底追加序号。
 pub(super) async fn new_workspace() -> Response {
-    let home = match std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        Ok(h) if !h.trim().is_empty() => std::path::PathBuf::from(h),
-        _ => return server_err(anyhow::anyhow!("无法定位用户主目录")),
-    };
-    let now = chrono::Local::now();
-    let day_dir = home
-        .join(".coder")
-        .join("workspace")
-        .join(now.format("%Y-%m-%d").to_string());
-    let dir = next_available_dir(&day_dir, &now.format("%H-%M-%S").to_string());
+    let root = crate::paths::data_dir().join("workspace");
+    let stem = format!(
+        "{}-{}",
+        chrono::Local::now().format("%Y%m%d"),
+        workspace_suffix()
+    );
+    let dir = next_available_dir(&root, &stem);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return server_err(anyhow::anyhow!("创建工作区失败: {e}"));
     }
     Json(serde_json::json!({ "cwd": dir.to_string_lossy() })).into_response()
+}
+
+/// 目录名的随机后缀：6 位小写字母与数字（`a-z0-9`，36 进制 ≈ 31 bit 熵）。
+///
+/// 取自系统 CSPRNG（与局域网口令同一来源 `getrandom`），**不得**改用时间/进程号派生：
+/// 后者可预测且同秒内会撞名。取随机数失败时退化为全 `0` 后缀——
+/// 目录名只要求唯一，[`next_available_dir`] 仍会消歧，接口不该因此 500。
+pub(super) fn workspace_suffix() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut buf = [0u8; 6];
+    if getrandom::fill(&mut buf).is_err() {
+        return "0".repeat(buf.len());
+    }
+    buf.iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect()
 }
 
 /// 在 `base` 下为 `stem` 找一个不存在的目录名：`stem` 可用则用之，否则依次尝试

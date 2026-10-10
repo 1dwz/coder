@@ -7,12 +7,18 @@
 import React from 'react'
 import { samePath } from './wsName.js'
 
-/// 本地时区日期（toISOString 是 UTC，UTC+8 早上 8 点前会显示前一天）
+/// 本地时区日期，紧凑 `YYYYMMDD`（toISOString 是 UTC，UTC+8 早上 8 点前会显示前一天）
 const fmtLocalDate = (d) =>
-  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-/// 本地时区时间（目录名用；Windows 目录名不允许冒号 → 用短横线分隔）
-const fmtLocalTime = (d) =>
-  [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, '0')).join('-')
+  `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+
+/// 目录名随机后缀：6 位小写字母与数字，与服务端 `files.rs::workspace_suffix` 同字符集
+/// （36 进制）。这里生成的只是**展示样例**，真实目录名以 `POST /api/new-workspace`
+/// 的返回值为准（服务端用系统 CSPRNG，客户端无法预知）。两侧字符集改一处即要同步另一处。
+const RANDOM_SUFFIX_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789'
+const randomSuffix = () =>
+  Array.from({ length: 6 }, () =>
+    RANDOM_SUFFIX_ALPHABET[Math.floor(Math.random() * RANDOM_SUFFIX_ALPHABET.length)]
+  ).join('')
 
 /// 新建任务：选工作区（打开已有目录 / 新建工作区）。
 export function NewSessionModal({ open, onClose, onOpenDirPicker, onNewWorkspace }) {
@@ -32,7 +38,9 @@ export function NewSessionModal({ open, onClose, onOpenDirPicker, onNewWorkspace
           <button className="btn primary full" onClick={onOpenDirPicker}>📂 打开已有工作区…</button>
           <button className="btn full" onClick={onNewWorkspace}>
             ✨ 新建工作区
-            <div className="sub">~/.coder/workspace/{fmtLocalDate(new Date())}/{fmtLocalTime(new Date())}</div>
+            <div className="sub">
+              %APPDATA%/coder/workspace/{fmtLocalDate(new Date())}-{randomSuffix()}
+            </div>
           </button>
         </div>
         <div className="modal-actions">

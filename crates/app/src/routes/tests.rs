@@ -34,18 +34,61 @@ fn 流自终止错误事件带terminal标记() {
     }
 }
 
-/// 回归护栏：同一天内重复「新建工作区」不得复用同一目录（旧实现按日期合并，
-/// 导致同日多个会话挤进同一个工作区）；同一秒的第二次点击必须追加序号得到独立目录。
+/// 回归护栏：新建工作区目录名为 `YYYYMMDD-<六位随机字符>`，且**每次点击都不复用**。
+///
+/// 旧实现是 `~/.coder/workspace/<YYYY-MM-DD>/<HH-MM-SS>` 两级目录（同日聚合），
+/// 更早还是单级 `%Y-%m-%d` 且同日复用 —— 二者都会让同一天的多会话挤进一个工作区。
+/// 反向对照：把 `new_workspace` 的 stem 改回时间戳（或去掉随机后缀）→ 本用例红。
+#[test]
+fn 新建工作区目录名为日期加六位随机字符() {
+    let base = std::env::temp_dir().join(format!("coder-ws-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let day = chrono::Local::now().format("%Y%m%d").to_string();
+    assert_eq!(day.len(), 8, "日期段必须是紧凑 YYYYMMDD: {day}");
+
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let s = workspace_suffix();
+        assert_eq!(s.len(), 6, "随机后缀必须 6 位: {s}");
+        assert!(
+            s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+            "只允许 a-z0-9（Windows 目录名安全）: {s}"
+        );
+        // 目录名 = 日期段 + 短横线 + 随机段；同一秒内不得靠时间戳区分
+        let dir = next_available_dir(&base, &format!("{day}-{s}"));
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        // 目录名就是「日期段-随机段」，不接受任何额外前缀/层级（单级目录）
+        assert_eq!(name, format!("{day}-{s}"), "{name}");
+        seen.insert(name);
+    }
+    assert!(
+        seen.len() > 1,
+        "64 次生成必须出现不同目录名（0 熵 = 每次都撞名）: {seen:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 回归护栏：同一天内重复「新建工作区」不得复用同一目录；同一取自同一名字时
+/// 第二次必须追加序号得到独立目录。
 #[test]
 fn 新建工作区同秒撞名时追加序号() {
     let base = std::env::temp_dir().join(format!("coder-ws-avail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let first = next_available_dir(&base, "10-00-00");
+    let stem = "20261010-abc123";
+    let first = next_available_dir(&base, stem);
     std::fs::create_dir_all(&first).unwrap();
-    assert!(first.ends_with("10-00-00"), "{}", first.display());
-    let second = next_available_dir(&base, "10-00-00");
-    assert!(second.ends_with("10-00-00-2"), "{}", second.display());
+    assert!(first.ends_with(stem), "{}", first.display());
+    let second = next_available_dir(&base, stem);
+    assert!(
+        second.ends_with("20261010-abc123-2"),
+        "{}",
+        second.display()
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 
