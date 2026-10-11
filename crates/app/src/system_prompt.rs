@@ -133,6 +133,43 @@ impl ContextBuilder {
         self
     }
 
+    /// 注入「可按需加载的外部 MCP server」清单（`(名称, 传输)`）。
+    ///
+    /// 为什么必须有这一段：`lazy` server 的工具**不预先下发**（见 `crate::mcp` 的
+    /// 「按需加载」一节），模型若不知道有它们存在，就无从知道「这个任务可以用 IDA 工具链」
+    /// ——这份清单是那条能力的**唯一入口**。与技能清单同思想：上下文里只放「名称 + 一句话」，
+    /// 重量级的工具 schema 由模型主动 `mcp_reconnect` 拉取。
+    ///
+    /// 空清单不产生分段（没配置 MCP 的工作区不该多出这一段）；顺序由调用方保证稳定
+    /// （逐字节稳定 = 不击穿上游前缀缓存）。
+    pub fn with_mcp_servers<I, S, T>(mut self, servers: I) -> Self
+    where
+        I: IntoIterator<Item = (S, T)>,
+        S: Into<String>,
+        T: Into<String>,
+    {
+        let servers = dedup_pairs(
+            servers
+                .into_iter()
+                .map(|(n, t)| (n.into(), t.into()))
+                .collect(),
+        );
+        if servers.is_empty() {
+            return self;
+        }
+        let mut lines = vec![
+            "下列外部 MCP server 已配置但**尚未连接**，其工具未包含在你的工具列表里。\
+             需要它们的工具时，先调用 `mcp_reconnect(server=\"名称\")` 连接；\
+             连接成功后其工具从下一轮起可用（无需重新提问）："
+                .to_string(),
+        ];
+        for (name, transport) in &servers {
+            lines.push(format!("- {name}（{transport}）"));
+        }
+        self.push_context_section("可按需加载的 MCP 服务器", &lines.join("\n"));
+        self
+    }
+
     /// 追加一个上下文段并指定优先级（`&mut self` 版本）；空正文自动跳过。
     pub fn push_context_section_priority(&mut self, title: &str, body: &str, priority: Priority) {
         let section = Section::new(title, body);
@@ -233,6 +270,29 @@ mod tests {
 
         let empty = ContextBuilder::new().build_context();
         assert_eq!(empty, "");
+    }
+
+    /// 「可按需加载的 MCP 服务器」段：非空清单产生分段并含连接指引；空清单不产生分段。
+    ///
+    /// 反向对照：把 `with_mcp_servers` 的空清单提前返回删掉，空清单断言即红。
+    #[test]
+    fn mcp清单进上下文段且空清单不产生分段() {
+        let b = ContextBuilder::new().with_mcp_servers(vec![("rea", "stdio"), ("github", "http")]);
+        let ctx = b.build_context();
+        assert!(ctx.contains("## 可按需加载的 MCP 服务器"), "{ctx}");
+        assert!(ctx.contains("- rea（stdio）"), "{ctx}");
+        assert!(ctx.contains("- github（http）"), "{ctx}");
+        // 必须给出可执行的下一步：模型据此知道用哪个工具加载、何时生效
+        assert!(ctx.contains("mcp_reconnect"), "{ctx}");
+        assert!(ctx.contains("下一轮"), "{ctx}");
+
+        assert_eq!(
+            ContextBuilder::new()
+                .with_mcp_servers(Vec::<(String, String)>::new())
+                .build_context(),
+            "",
+            "无 MCP server 时不得产生空分段"
+        );
     }
 
     #[test]

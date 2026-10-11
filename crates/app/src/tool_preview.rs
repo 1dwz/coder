@@ -25,7 +25,7 @@
 //! # 一条必须守住的纪律：绝不连接外部服务
 //!
 //! 这是**只读**预览，连一个外部进程都不该拉起。因此这里从不调用
-//! `McpManager::ensure_all_connected` / `PluginManager::ensure_all_connected`；
+//! `McpManager::ensure_eager_connected` / `PluginManager::ensure_all_connected`；
 //! 未连接的来源在 `external_sources` 里如实标出状态。工具名只在握手之后的 `tools/list`
 //! 里存在，所以未连接的来源**列不出具体工具名**——这不是缺陷，而是它让前端能区分
 //! 「名字写错」（来源已连接、确凿不存在）与「核对不了」（来源没接上）的依据。

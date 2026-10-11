@@ -291,7 +291,7 @@ async fn 未配置server返回None_已配置未连接返回错误() {
     )
     .unwrap();
     let mgr = McpManager::load_with_project(&dir, &dir);
-    mgr.ensure_all_connected().await; // known → failed（未连接）
+    mgr.ensure_eager_connected().await; // known → failed（未连接）
 
     // ① 未配置的 server 前缀 → None（让调用方回落内置工具）
     assert!(
@@ -333,16 +333,21 @@ async fn 未配置server返回None_已配置未连接返回错误() {
 
 /// 状态机收敛：连接失败/异常后**不得**停留在 `connecting`。
 ///
-/// 覆盖两条路径：
+/// 覆盖三条路径：
 /// - 不存在的 command → `build_transport` 立即 Err → 该 server 置 `failed`；
-/// - `connect_many` 返回后，任何目标 server 都必须是终态（connected / failed），
+/// - **lazy 不参与任务开始的自动连接**（2026-10-11 起 lazy = 按需）；
+/// - `connect_many` 返回后，任何**目标** server 都必须是终态（connected / failed），
 ///   绝不能残留 `connecting`（旧实现在任务 panic/丢失时会永久卡住）。
+///
+/// 反向对照：把 `ensure_eager_connected` 的 `!s.is_lazy()` 过滤去掉，ghost2 会被连接
+/// 并落到 failed（断言「lazy 应保持 idle」即红）。
 #[tokio::test]
 async fn connect_many_不残留_connecting() {
     let dir = std::env::temp_dir().join(format!("coder-mcp-converge-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // 三个 server：两个必然失败的 stdio（可执行文件不存在）+ 一个 URL 为空的 http
+    // 三个 server：两个必然失败的 stdio（可执行文件不存在）+ 一个 URL 为空的 http；
+    // 其中 ghost2 标 lazy —— 任务开始**不得**连它（按需加载的核心判据）。
     std::fs::write(
         dir.join("mcp.json"),
         r#"{
@@ -355,8 +360,8 @@ async fn connect_many_不残留_connecting() {
     )
     .unwrap();
     let mgr = McpManager::load_with_project(&dir, &dir);
-    // 连接全部（lazy 由 ensure_all_connected 触发）
-    mgr.ensure_all_connected().await;
+    // 任务开始：只重试 eager（ghost1 / badhttp），lazy 的 ghost2 保持 idle
+    mgr.ensure_eager_connected().await;
 
     let status = mgr.status().await;
     assert_eq!(status.len(), 3);
@@ -367,17 +372,40 @@ async fn connect_many_不残留_connecting() {
             st, "connecting",
             "server `{name}` 不应残留 connecting（状态机必须收敛）"
         );
+        if name == "ghost2" {
+            assert_eq!(
+                st, "idle",
+                "lazy server 不得被任务开始的自动连接拉起（按需加载）"
+            );
+            continue;
+        }
         assert_eq!(st, "failed", "server `{name}` 应落到 failed，实际 {st}");
         assert!(
             s["error"].as_str().is_some_and(|e| !e.is_empty()),
             "failed 应带原因"
         );
     }
-    // 失败后仍可再次尝试（ensure_all_connected 会重试），且依旧收敛到终态
-    mgr.ensure_all_connected().await;
+    // 失败后仍可再次尝试（ensure_eager_connected 会重试），且依旧收敛到终态
+    mgr.ensure_eager_connected().await;
     for s in mgr.status().await {
         assert_ne!(s["status"].as_str().unwrap(), "connecting");
     }
+    // 反向对照的另一半：**显式请求**能连上 lazy server（连不上是因为二进制不存在，
+    // 但状态必须从 idle 变成 failed —— 证明它真的被尝试过）。
+    mgr.reconnect("ghost2").await;
+    let st = mgr
+        .status()
+        .await
+        .into_iter()
+        .find(|s| s["name"] == "ghost2")
+        .unwrap()["status"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        st, "failed",
+        "显式重连必须真的尝试连接 lazy server（idle → failed 说明没被跳过）"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -491,7 +519,7 @@ async fn 不限时配置下慢工具能跑完() {
     //    必须拿到真实结果。这里刻意让睡眠时长 >> 一个 0 毫秒超时，从而覆盖「0 被当成 0 毫秒」那个旧缺陷。
     write_json(&dir.join("mcp.json"), &cfg(r#", "requestTimeoutMs": 0"#));
     let mgr = McpManager::load_with_project(&dir, &dir);
-    mgr.ensure_all_connected().await;
+    mgr.ensure_eager_connected().await;
     let r = mgr
         .call_by_full_name("mcp__slow__sleep_for", &serde_json::json!({"ms": 1200}))
         .await
@@ -515,7 +543,7 @@ async fn 不限时配置下慢工具能跑完() {
     mgr.reload().await;
     write_json(&dir.join("mcp.json"), &cfg(r#", "requestTimeoutMs": 200"#));
     mgr.reload().await;
-    mgr.ensure_all_connected().await;
+    mgr.ensure_eager_connected().await;
     let r = mgr
         .call_by_full_name("mcp__slow__sleep_for", &serde_json::json!({"ms": 1200}))
         .await
@@ -681,7 +709,7 @@ async fn 配置未变不重连() {
     let mgr = McpManager::load_with_project(&data, &proj);
     // 无条件重载：首次进入稳定态（s1 连接失败 → failed）
     mgr.reload().await;
-    mgr.ensure_all_connected().await;
+    mgr.ensure_eager_connected().await;
     let before = mgr.status().await;
     assert_eq!(before[0]["status"], "failed");
     // 无条件重载但文件未变：不得把 s1 重置为 Idle，也不得触发重连
@@ -708,7 +736,7 @@ async fn health_stats_计数正确() {
     .unwrap();
     let mgr = McpManager::load_with_project(&data, &proj);
     assert_eq!(mgr.health_stats().await, (2, 0, 2, 0), "未连接前均为 idle");
-    mgr.ensure_all_connected().await;
+    mgr.ensure_eager_connected().await;
     let (total, connected, idle, failed) = mgr.health_stats().await;
     assert_eq!((total, connected, idle), (2, 0, 0));
     assert_eq!(failed, 2, "两个必失败的 server 应计为 failed");
@@ -929,6 +957,81 @@ async fn set_enabled_按来源写回() {
         !data.join("mcp.json").exists(),
         "项目条目不得写回到全局文件"
     );
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
+/// 工具集合**代次**：连接状态一变就必须 +1，否则 agent 的每轮边界比较察觉不到
+/// 「AI 刚加载的 server」，其工具要等到下一个 run 才出现（本轮模型看不到自己声明的工具）。
+///
+/// 反向对照：把 `bump_revision` 的调用删掉，本例即红。
+#[tokio::test]
+async fn 代次随连接状态变化() {
+    let data = tmp_mcp_dir("rev-data");
+    let proj = tmp_mcp_dir("rev-proj");
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": { "s": { "command": "definitely-not-real-binary-xyz" } } }"#,
+    );
+    let mgr = McpManager::load_with_project(&data, &proj);
+    let r0 = mgr.revision();
+
+    // 失败的连接尝试不改工具集合（本来就没有工具），代次不变也不算错；
+    // 但**断开**与**禁用**必须让代次前进——它们是「工具从下发集合消失」的信号。
+    mgr.ensure_eager_connected().await;
+    let r1 = mgr.revision();
+
+    mgr.disconnect("s").await;
+    let r2 = mgr.revision();
+    assert!(
+        r2 > r1,
+        "断开必须推进代次（否则模型看不到工具被移除）: {r1} → {r2}"
+    );
+
+    mgr.set_enabled("s", false).await.expect("禁用应成功");
+    let r3 = mgr.revision();
+    assert!(r3 > r2, "禁用必须推进代次（否则工具仍在下发）: {r2} → {r3}");
+
+    assert!(r0 <= r1, "代次单调不减");
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
+/// 「可按需加载的 MCP server」清单（首轮上下文的入口）只列**已启用且当前未连接**的。
+///
+/// 为什么必须钉住：这份清单是 lazy 能力的唯一入口——少列一个，模型就永远不知道
+/// 那个 server 存在（它的工具不下发，模型无从发现）；多列一个（已连接的），
+/// 等于让模型去重复加载已经在手的工具。
+#[tokio::test]
+async fn 按需清单只列未连接的已启用server() {
+    let data = tmp_mcp_dir("loadable-data");
+    let proj = tmp_mcp_dir("loadable-proj");
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": {
+            "lazy-one":  { "command": "node", "lifecycle": "lazy" },
+            "lazy-two":  { "command": "node", "lifecycle": "lazy" },
+            "off":       { "command": "node", "lifecycle": "lazy", "enabled": false }
+        } }"#,
+    );
+    let mgr = McpManager::load_with_project(&data, &proj);
+    let got = mgr.loadable_servers().await;
+    let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["lazy-one", "lazy-two"],
+        "只列已启用且未连接的（禁用项不该骗模型去连；排序保证逐字节稳定）"
+    );
+    assert_eq!(got[0].1, "stdio", "传输类型如实给出");
+    // 已启用项被禁用后仍不出现在清单里，改回启用则出现（这里是稳定性对照）
+    mgr.set_enabled("lazy-one", false).await.unwrap();
+    let names: Vec<String> = mgr
+        .loadable_servers()
+        .await
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, vec!["lazy-two".to_string()]);
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&proj);
 }

@@ -519,13 +519,21 @@ struct CapabilitySnapshot {
     /// 定长：`Vec` 形状只取决于该目录下的容器个数与名字，与文件内容无关（内容变化体现在
     /// mtime/大小上），因此不会把模式正文带进每个工具轮的比较里。
     modes: Vec<(String, crate::hot_reload::FileFingerprint)>,
+    /// MCP 工具集合代次（`McpManager::revision`）。
+    ///
+    /// 为什么必须在这里：模型在**本轮**调用 `mcp_reconnect` 加载一个 server 后，它的工具
+    /// 必须从**下一轮**就能用。没有这一项，工具集合只有「下一个 run」才会刷新——模型刚
+    /// 加载完却看不到自己声明的工具，只能对着结果空转，直到用户再发一条消息。
+    /// 代价是一次无锁读；代次不变时不触发任何重建。
+    mcp_revision: u64,
 }
 
 impl CapabilitySnapshot {
-    fn of(cwd: &str) -> Self {
+    fn of(cwd: &str, mcp_revision: u64) -> Self {
         Self {
             workspace_exists: crate::workspaces::dir_exists(cwd),
             modes: modes_snapshot(cwd),
+            mcp_revision,
         }
     }
 }
@@ -1017,7 +1025,7 @@ async fn run_exec(
     //
     // 变更检测用 [`CapabilitySnapshot`]（两次 `metadata`，不读盘）：稳态下每轮几乎零成本，
     // 只有真变了才重建下发集合。
-    let mut caps = CapabilitySnapshot::of(&cwd);
+    let mut caps = CapabilitySnapshot::of(&cwd, state.mcp.revision());
     let mut mode = capability_now(&cwd, stored_mode.clone());
     if mode != stored_mode {
         tracing::warn!(
@@ -1042,13 +1050,14 @@ async fn run_exec(
         tracing::warn!(session = %session_id, "中断缺口落盘失败（本轮仍由内存自愈兜底）: {e:#}");
     }
 
-    // MCP / 插件：任务开始时确保 lazy / 此前失败的 server 已连接（本轮才能注入其工具）。
+    // MCP / 插件：任务开始时只补连 **eager** 且此前失败的 server（`lazy` 是按需的，
+    // 不在这里连——它要等模型显式 `mcp_reconnect`，见 `McpManager::ensure_eager_connected`）。
     //
     // **模式说不加载外部扩展时连这一步都跳过**：去连一个注定不会下发给模型的 MCP server
     // 不只是白花时间——它会拉起外部进程、写入连接状态，而用户在极简模式里的预期是
     // 「这个任务不碰外部服务」。连接失败还会在日志与 MCP 状态里留下与本轮无关的告警。
     if external_enabled(&cwd, &mode) {
-        state.mcp.ensure_all_connected().await;
+        state.mcp.ensure_eager_connected().await;
         state.plugins.ensure_all_connected().await;
     } else {
         tracing::debug!(
@@ -1230,7 +1239,7 @@ async fn run_exec(
         // 能力边界**每个工具轮重新确认**：改了模式（设置页「模式」分区保存也算）、工作区被删，
         // 从这一轮起立即生效——下发集合与执行拒绝同时收紧。
         // 位置在注入之后、组装请求之前：此刻重建的 `schemas` 才是本次请求真正下发的那一份。
-        let now = CapabilitySnapshot::of(&cwd);
+        let now = CapabilitySnapshot::of(&cwd, state.mcp.revision());
         if now != caps {
             caps = now;
             mode = capability_now(&cwd, stored_mode.clone());
@@ -1248,7 +1257,7 @@ async fn run_exec(
                 cwd = %cwd,
                 read_only = mode.readonly_at(&cwd),
                 tools = schemas.len(),
-                "能力边界已变化（模式定义 / 工作区状态），本轮起即时生效"
+                "能力边界已变化（模式定义 / 工作区状态 / MCP 工具集合），本轮起即时生效"
             );
         }
         let (message, finish_reason, usage) = match stream_round(
@@ -2966,28 +2975,35 @@ const WORKSPACE_FILES_KIND: &str = "workspace_files";
 const WORKSPACE_FILES_TOOL: &str = "list_dir";
 const WORKSPACE_FILES_CALL_ID: &str = "ws-files-list-dir";
 
-/// `mcp_reconnect` 工具的实现：重连指定（或全部）MCP server，返回结构化结果。
-/// `server="*"` 时依次重连 `mcp.json` 中全部已配置 server。
+/// `mcp_reconnect` 工具的实现：连接 / 重连 MCP server，返回结构化结果（含工具清单）。
+///
+/// `server="*"` 只重连**当前已连接**的：它的本意是「刷新已加载的工具」。若把未连接的也
+/// 一并连上，一次调用就会把全部外部工具灌进上下文——实测 5 个 server 394 个工具 ≈ 21 万
+/// token，正是本工具要帮模型避免的事。加载某个 server 请传它的名字。
 async fn run_mcp_reconnect(state: &AppState, args: &serde_json::Value) -> serde_json::Value {
     let Some(server) = args.get("server").and_then(|v| v.as_str()).map(str::trim) else {
-        return serde_json::json!({ "ok": false, "error": "缺少 server 参数（server 名称，或 \"*\" 表示全部）" });
+        return serde_json::json!({ "ok": false, "error": "缺少 server 参数（server 名称，或 \"*\" 表示重连当前已连接的全部）" });
     };
     if server.is_empty() {
         return serde_json::json!({ "ok": false, "error": "server 不能为空" });
     }
     if server == "*" {
-        let names: Vec<String> = state
+        let connected: Vec<String> = state
             .mcp
             .status()
             .await
             .iter()
+            .filter(|s| s.get("status").and_then(|v| v.as_str()) == Some("connected"))
             .filter_map(|s| s.get("name").and_then(|v| v.as_str()).map(str::to_string))
             .collect();
-        if names.is_empty() {
-            return serde_json::json!({ "ok": false, "error": "未配置任何 MCP server" });
+        if connected.is_empty() {
+            return serde_json::json!({
+                "ok": false,
+                "error": "当前没有已连接的 MCP server（\"*\" 只重连已连接的；要加载某个 server，直接传它的名称）",
+            });
         }
         let mut results = Vec::new();
-        for n in &names {
+        for n in &connected {
             results.push(state.mcp.reconnect_status(n).await);
         }
         let all_ok = results
@@ -2995,7 +3011,30 @@ async fn run_mcp_reconnect(state: &AppState, args: &serde_json::Value) -> serde_
             .all(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false));
         return serde_json::json!({ "ok": all_ok, "results": results });
     }
-    state.mcp.reconnect_status(server).await
+    // 名字打错时列出真实可选名字：首轮清单只列「未连接」的，模型连上后可能忘掉完整集合，
+    // 而路由到「未找到」却不给候选，只会让它换一个名字再猜一次。
+    let configured = state.mcp.configured_names().await;
+    if !configured.iter().any(|n| n == server) {
+        return if configured.is_empty() {
+            serde_json::json!({ "ok": false, "error": format!("未找到 MCP server `{server}`：本机未配置任何 MCP server") })
+        } else {
+            serde_json::json!({
+                "ok": false,
+                "error": format!("未找到 MCP server `{server}`。已配置的 server：{}", configured.join("、")),
+            })
+        };
+    }
+    let mut r = state.mcp.reconnect_status(server).await;
+    // 成功时明确告知生效时机：模型常误以为「要等用户再发一条消息」而停止工作。
+    if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        if let Some(obj) = r.as_object_mut() {
+            obj.insert(
+                "note".into(),
+                serde_json::json!("已连接。它的工具从你的下一轮起进入可用工具列表，可直接调用。"),
+            );
+        }
+    }
+    r
 }
 mod augment;
 use augment::augment_user_content;
@@ -3060,24 +3099,28 @@ pub(crate) fn mcp_reconnect_tool_def_def() -> common::ToolDef {
     common::ToolDef::from_json(&mcp_reconnect_tool_def().function)
 }
 
-/// `mcp_reconnect` 工具定义：让 agent 主动重连某个外部 MCP server。
+/// `mcp_reconnect` 工具定义：连接 / 重连某个外部 MCP server。
 ///
-/// 用于开发/调试 MCP：改完 server 代码后无需人工干预，agent 可自行「重连 → 调工具 → 看结果」
-/// 循环；也用于会话中途某 server 掉线时的自救。（任务开始时本就会 `ensure_all_connected`，
-/// 本工具补齐的是「**任务执行中途按需主动重连**」这一环。）
+/// **两种用途，同一实现**：
+/// 1. **按需加载**（`lazy` server 的主路径）：`lazy` server 的工具不预先下发，首轮上下文
+///    会列出清单；模型据此主动连接，其工具从**下一轮**起进入可用工具列表。
+/// 2. **重连自救**：会话中途某 server 掉线，或改完 server 代码后要重载工具。
 pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
     ToolSchema {
         r#type: "function".into(),
         function: serde_json::json!({
             "name": "mcp_reconnect",
-            "description": "重新连接指定的外部 MCP server（先断开再连接），返回连接结果与可用工具清单。\
-                             用于开发/调试 MCP server（改完代码后重连以加载新工具），或会话中途某 server \
-                             掉线、或工具调用报「未知工具」而怀疑该 server 未连接时主动重连。\
-                             也可传 server=\"*\" 依次重连全部已配置的 server。",
+            "description": "连接指定的外部 MCP server，返回连接结果与它提供的工具清单。\
+                             两种用法：① **加载按需 server**——首轮上下文列出了一些「尚未连接」的 \
+                             MCP server，它们的工具不在你的工具列表里；需要其中某个时调用本工具连接，\
+                             连接成功后它的工具从下一轮起可用（无需重新提问）。\
+                             ② **重连**——某 server 调用报错、掉线，或你怀疑它未连接时，重连以恢复。\
+                             注意：连接一个大 server 会显著增加后续每轮的请求体积，只加载当前任务真正需要的。\
+                             传 server=\"*\" 只重连**当前已连接**的 server（刷新工具），不会加载未连接的。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "server": {"type": "string", "description": "MCP server 名称（mcp.json 中的键）；传 \"*\" 重连全部"}
+                    "server": {"type": "string", "description": "MCP server 名称（首轮上下文的清单里有）；传 \"*\" 重连当前已连接的全部"}
                 },
                 "required": ["server"]
             }
@@ -3112,6 +3155,27 @@ pub async fn build_system_prompt(
             .iter()
             .map(|s| (s.name.clone(), s.description.clone())),
     );
+
+    // 可按需加载的 MCP server 清单：`lazy` 的工具不预先下发（那是最大的固定上下文开销
+    // 来源），模型必须知道有这些 server 存在，才能主动 `mcp_reconnect` 取用。
+    //
+    // 两道门都过才注入，否则会产出「提示词叫他去调、下发的 tools 里却没有」的自相矛盾：
+    // ① `external_enabled`——极简模式不接外部扩展；
+    // ② `mcp_reconnect` 真的可用（只读模式把它当写类工具拒掉）——判据走 Pipeline，
+    //    与下发侧/执行侧同一实现，不另写一份「只读模式」判断。
+    if external_enabled(cwd, mode) {
+        let reconnect_ok = crate::tools::pipeline::Pipeline::new(cwd, mode, None)
+            .check("mcp_reconnect", "mcp_reconnect")
+            .allowed();
+        if reconnect_ok {
+            let loadable = state.mcp.loadable_servers().await;
+            builder = builder.with_mcp_servers(
+                loadable
+                    .iter()
+                    .map(|(name, transport)| (name.clone(), transport.clone())),
+            );
+        }
+    }
 
     // 工作区目录不存在段（**仅目录确实不在时**）：只读模式的说明只讲「不许写」，不讲「为什么」——
     // 模型会把它当成用户偏好而换个工具继续试，或去猜「是不是权限不够」。这里必须把物理事实说清。

@@ -40,8 +40,9 @@
 ## 首轮上下文（`ContextBuilder`）
 
 `system_prompt.rs` 只保留**首轮 user 消息**的组装（`ContextBuilder`）：可用技能清单
-（`with_skills`）与工作区目录不存在提示。曾经的「子代理协作 / MCP 连接状态 / 工具插件 /
-工作区记忆」四段**已整份移除**（记忆索引采集随之下线）。工作区根目录清单仍以一次
+（`with_skills`）、可按需加载的 MCP 服务器清单（`with_mcp_servers`，`lazy` 语义的入口，
+见 `docs/CONFIGURATION.md` §7.1）与工作区目录不存在提示。曾经的「子代理协作 / MCP 连接状态 /
+工具插件 / 工作区记忆」四段**已整份移除**（记忆索引采集随之下线）。工作区根目录清单仍以一次
 `list_dir` 工具调用 + 结果注入（`inject_workspace_files`）。
 
 ## 子代理：类型指令即 system

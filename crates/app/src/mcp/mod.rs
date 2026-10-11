@@ -19,7 +19,8 @@
 //! } }
 //! ```
 //! 每个 server 可选字段：`enabled`（默认 true）；`lifecycle`：`eager`（默认，启动时连接）/
-//! `lazy`（首次任务执行前连接）；`requestTimeoutMs`（连接与工具调用超时，默认 30s/60s）。
+//! `lazy`（**按需**：不自动连接，工具也不预先下发，由 `mcp_reconnect` 显式请求触发）；
+//! `requestTimeoutMs`（连接与工具调用超时，默认 30s/60s）。
 //!
 //! # 热重载（文件监测）
 //!
@@ -29,10 +30,20 @@
 //! 无需重启进程即可生效——文件丢失后重新写回也能被自动找回。
 //!
 //! 容错：任一 server 连接失败只把该 server 标记为 Failed（记录原因），不阻塞 coder 启动；
-//! 每次任务开始（`ensure_all_connected`）会对未连接的 server 重试连接。
+//! 每次任务开始（`ensure_eager_connected`）会对未连接的 **eager** server 重试连接。
+//!
+//! # 按需加载（lazy，2026-10-11 改）
+//!
+//! 连接到 server 才可能知道它有哪些工具（要握手 + `tools/list`），因此**没连上就不下发**。
+//! `lazy` server 在任务开始时也不连接，其工具不进请求；模型从首轮上下文的「MCP 服务器」
+//! 段得知可按需加载，调 `mcp_reconnect(server=…)` 后其工具从**下一个工具轮**起下发
+//! （靠 [`McpManager::revision`] 让每轮的能力边界比较察觉，见 `agent::CapabilitySnapshot`）。
+//! 原因：MCP 工具的 schema 是固定注入的上下文开销，实测一份全量 IDA/逆向工具链约 21 万
+//! token/请求——与任务无关时纯属浪费，而「这个任务要不要用 IDA」只有看到任务的模型才知道。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -218,6 +229,16 @@ pub struct McpManager {
     servers: RwLock<Vec<McpServer>>,
     /// 上次读到的两文件指纹（热重载判据）；固定两个槽位，不随运行时间增长。
     fingerprints: Mutex<Fingerprints>,
+    /// 工具集合代次：任何可能改变「已连接 server 的工具集合」的动作都使其 +1。
+    ///
+    /// 消费者是 `agent::CapabilitySnapshot`——它决定**每个工具轮**是否重建下发集合。
+    /// 没有它，AI 在本轮调用 `mcp_reconnect` 连接一个 server 后，其工具要等到**下一个
+    /// run** 才会出现在 `tools` 里（本轮模型看不到自己刚加载的工具，只能干等）。
+    ///
+    /// 递增点必须是「工具集合真的可能变了」的操作：连接成功、断开、启用/禁用、重载对账。
+    /// 宁可多递增一次（多重建一次 schema，代价是一次克隆），也不漏——漏掉的那种失效
+    /// 表现为「工具连上了但模型看不到」，静默且难归因。
+    revision: AtomicU64,
 }
 
 pub struct McpServer {
@@ -252,6 +273,12 @@ impl McpServer {
     fn is_connected(&self) -> bool {
         matches!(self.status, McpStatus::Connected { .. })
     }
+
+    /// 是否按需连接（`lifecycle: "lazy"`）：不随任务开始自动连接，工具也不预先下发。
+    /// 缺省（未写 / 其它值）一律 eager，与 `reconcile` 的既有判据同口径。
+    fn is_lazy(&self) -> bool {
+        self.config.lifecycle.as_deref() == Some("lazy")
+    }
 }
 
 impl McpManager {
@@ -274,7 +301,18 @@ impl McpManager {
             project_dir: project_dir.to_path_buf(),
             servers: RwLock::new(servers),
             fingerprints: Mutex::new(fingerprints),
+            revision: AtomicU64::new(0),
         }
+    }
+
+    /// 当前工具集合代次（见字段文档）。读取代次是廉价的无锁读。
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// 工具集合可能已变化：代次 +1。所有改变连接状态的地方都要调用。
+    fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     /// 全局配置文件路径（`<数据目录>/mcp.json`）。
@@ -352,9 +390,9 @@ impl McpManager {
             let mut guard = self.servers.write().await;
             let mut next: Vec<McpServer> = Vec::with_capacity(desired.len());
             for want in desired {
-                // 新增/变更后是否立即连接：仅 eager（默认）且 enabled 才连；lazy 留给
-                // `ensure_all_connected` 在首个任务前触发——与启动路径同口径，
-                // 否则一个 lazy server 会被重载提前拉起，偏离配置意图。
+                // 新增/变更后是否立即连接：仅 eager（默认）且 enabled 才连。
+                // lazy 是**按需**：不自动连接（既不在这里，也不在任务开始），
+                // 只由显式请求触发（AI 调 `mcp_reconnect` / 设置页重连或启用）。
                 let eager = want.config.enabled && want.config.lifecycle.as_deref() != Some("lazy");
                 match guard.iter().position(|s| s.name == want.name) {
                     None => {
@@ -402,6 +440,11 @@ impl McpManager {
         if !to_connect.is_empty() {
             self.connect_many(&to_connect).await;
         }
+        // 增删改都可能改变工具集合（改配置也许换了 command、删掉的 server 工具要消失）：
+        // 有变更就递增代次。`connect_many` 里的成功写回还会再递增一次，重复无害。
+        if !added.is_empty() || !changed.is_empty() || !removed.is_empty() {
+            self.bump_revision();
+        }
         let outcome = ReloadOutcome {
             added,
             changed,
@@ -411,7 +454,8 @@ impl McpManager {
         outcome
     }
 
-    /// 启动时连接全部 eager server（并发），lazy 留待 ensure_all_connected.
+    /// 启动时连接全部 eager server（并发）；lazy 是**按需**的，不在此列，也不在任务开始连接
+    /// （只由显式请求触发，见 [`McpManager::ensure_eager_connected`]）。
     pub async fn connect_eager(&self) {
         let names: Vec<String> = self
             .servers
@@ -424,17 +468,58 @@ impl McpManager {
         self.connect_many(&names).await;
     }
 
-    /// 尝试连接全部未连接的 server（任务开始时调用；lazy 首次触发 + eager 失败重试）。
-    pub async fn ensure_all_connected(&self) {
+    /// 任务开始时重试连接 **eager** server（`eager` 启动时可能失败，这里给第二次机会）。
+    ///
+    /// **`lazy` 不在此列**（2026-10-11 改）：它现在是**按需**——不自动连接、工具不下发，
+    /// 只由显式请求触发（AI 调 `mcp_reconnect`，或设置页「重连」/「启用」）。
+    ///
+    /// 改前语义是「lazy = 首个任务前连接」，但**任务开始前**这个时机没有任何用处：
+    /// 模型在自己的第一轮就看到了全部 lazy server 的工具，与 eager 的差别只剩「晚连几秒」。
+    /// 代价却是实打实的——实测 5 个 server 394 个工具 ≈ 21 万 token 固定注入每个请求，
+    /// 而其中绝大多数（IDA 分析、逆向工具链、浏览器自动化）与当前任务毫无关系。
+    ///
+    /// 为什么用「显式请求」而不是「自动判断相关性」：宿主判不了相关性。工具 schema 是模型
+    /// 据以决策的**输入**，在它看到 schema 之前，宿主没有任何依据知道它这次要不要用 IDA。
+    /// 把判断权交给模型（它知道任务），把连接权交给一次显式工具调用（它可验证结果）。
+    pub async fn ensure_eager_connected(&self) {
         let names: Vec<String> = self
             .servers
             .read()
             .await
             .iter()
-            .filter(|s| s.config.enabled && !s.is_connected())
+            .filter(|s| s.config.enabled && !s.is_lazy() && !s.is_connected())
             .map(|s| s.name.clone())
             .collect();
         self.connect_many(&names).await;
+    }
+
+    /// 已配置但**当前未连接**的 server 清单 `(名称, 传输)`，供首轮上下文告知模型
+    /// 「哪些外部能力可按需加载」。
+    ///
+    /// 只列 `enabled` 的：禁用项模型调了也连不上，列出来只会骗它去试一个必然失败的调用。
+    /// 已连接的也不列（其工具已经在 `tools` 里，再列一遍等于让模型重复加载）。
+    /// 排序输出，保证同一配置产出的上下文逐字节稳定（上游 KV cache 前缀）。
+    pub async fn loadable_servers(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .servers
+            .read()
+            .await
+            .iter()
+            .filter(|s| s.config.enabled && !s.is_connected())
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    if s.config.url.is_some() {
+                        "http"
+                    } else {
+                        "stdio"
+                    }
+                    .to_string(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// 并发连接指定 server 列表（每个失败独立记录，互不影响）。
@@ -503,6 +588,9 @@ impl McpManager {
                             running: Arc::new(running),
                             tools,
                         };
+                        // 工具集合变了：让每个工具轮的能力边界比较察觉（AI 中途
+                        // `mcp_reconnect` 加载的 server，其工具从**下一轮**起下发）。
+                        self.bump_revision();
                     }
                 }
                 Ok((name, Err(error))) => {
@@ -669,6 +757,22 @@ impl McpManager {
         }
     }
 
+    /// 全部**已配置**的 server 名（含未连接与已禁用），排序输出。
+    ///
+    /// 供「名字打错」的自救：模型调用一个不存在的 server 时，错误信息要列出真实可选的名字，
+    /// 否则它只能盲猜（首轮清单只列未连接的，连上之后模型就可能忘掉完整的名字集合）。
+    pub async fn configured_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .servers
+            .read()
+            .await
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
     /// server 状态（/api/mcp/servers 与前端展示）。
     pub async fn status(&self) -> Vec<serde_json::Value> {
         let guard = self.servers.read().await;
@@ -740,15 +844,23 @@ impl McpManager {
     /// 递增 `generation`：让任何有在飞连接的 `connect_many` 在写回时判定失效，
     /// 丢弃那一次连接结果（否则它是「点了停止但它自己又连上」的成因）。
     pub async fn disconnect(&self, name: &str) -> bool {
-        let mut guard = self.servers.write().await;
-        if let Some(s) = guard.iter_mut().find(|s| s.name == name) {
-            s.generation = s.generation.wrapping_add(1);
-            s.status = McpStatus::Idle;
-            tracing::info!(server = %name, "MCP server 已断开");
-            true
-        } else {
-            false
+        let found = {
+            let mut guard = self.servers.write().await;
+            match guard.iter_mut().find(|s| s.name == name) {
+                Some(s) => {
+                    s.generation = s.generation.wrapping_add(1);
+                    s.status = McpStatus::Idle;
+                    tracing::info!(server = %name, "MCP server 已断开");
+                    true
+                }
+                None => false,
+            }
+        };
+        if found {
+            // 断开使该 server 的工具从下发集合消失：通知每个工具轮重建。
+            self.bump_revision();
         }
+        found
     }
 
     /// 断开并立即重连指定 server（设置页「重连」按钮）。
@@ -805,6 +917,9 @@ impl McpManager {
             tracing::info!(server = %name, "MCP server 已启用，立即连接");
             self.connect_many(&[name.to_string()]).await;
         } else {
+            // 禁用即断开：其工具必须从下一个工具轮起从下发集合消失。连接路径自己会
+            // 在写回 Connected 时递增代次，禁用这条路径（直接置 Idle）得自己来。
+            self.bump_revision();
             tracing::info!(server = %name, "MCP server 已禁用");
         }
         Ok(())
@@ -1047,7 +1162,7 @@ async fn connect_server(
     };
 
     // 2. 拉取工具列表（翻页）。必须与握手同口径加超时：server 响应握手但 tools/list
-    // 挂起时，无超时会让 connect_many 永久阻塞，进而卡住每轮任务开始的 ensure_all_connected。
+    // 挂起时，无超时会让 connect_many 永久阻塞，进而卡住每轮任务开始的 ensure_eager_connected。
     let tools = run_with_timeout(cfg.connect_timeout(), running.list_all_tools())
         .await
         .map_err(|d| format!("list_all_tools 超时（>{}s）", d.as_secs()))?

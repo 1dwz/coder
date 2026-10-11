@@ -507,7 +507,8 @@ pub(super) struct ModeEffectiveQuery {
 /// 装配与裁定都在 [`crate::tool_preview`] 里，本函数只做「解析入参 + 拼响应」。
 ///
 /// 三件必须守住的纪律：
-/// 1. **绝不调用 `ensure_all_connected`**：它是只读预览，连一个外部进程都不该拉起。
+/// 1. **绝不调用任何自动连接**（MCP 的 `ensure_eager_connected` / 插件的
+///    `ensure_all_connected`）：它是只读预览，连一个外部进程都不该拉起。
 /// 2. **未连接的来源列不出具体工具名**：见 [`crate::tool_preview`] 的模块文档。
 /// 3. **名字先校验**（`check_name`）：它会被拼进 `modes::get` 的路径查找与 404 文案。
 ///

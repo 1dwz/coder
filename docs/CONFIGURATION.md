@@ -313,8 +313,11 @@ system 消息 =
   （`{{env}}` = 工作目录 + OS/ARCH；`{{project_context}}` = AGENTS.md + 内置规则 + 工作区规则）。
   无解析器、无 include 引擎、无分节拼接。
 - **首轮上下文段**（`ContextBuilder::build_context`，作为**首轮 user 消息**注入一次、落库
-  `kind='context'`）：只剩**可用技能清单** + **工作区目录不存在提示**。曾经的「子代理协作 /
-  MCP 连接状态 / 工具插件 / 工作区记忆」四段**已整份移除**。
+  `kind='context'`）：**可用技能清单** + **可按需加载的 MCP 服务器清单** + **工作区目录不存在提示**。
+  曾经的「子代理协作 / MCP 连接状态 / 工具插件 / 工作区记忆」四段**已整份移除**。
+  MCP 清单（2026-10-11 新增）只列「已启用且当前未连接」的 server，是 `lazy` 按需加载的入口：
+  它的工具不预先下发，模型据此调 `mcp_reconnect` 取用。两道门都过才注入——`external` 为真，
+  且 `mcp_reconnect` 真的可用（只读模式把它当写类工具拒掉，判据走 `Pipeline`）。
 - 工作区根目录清单**不在文字段里**：注入为一次 `list_dir` 的**工具调用 + 结果**（落库
   `kind='workspace_files'`，只在首轮注入一次），详见 §5.4。
 - `CONTEXT_BUDGET_CHARS = 0` 表示首轮动态上下文不做总字符裁剪。
@@ -749,7 +752,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 **`external = false`（极简）：不加载 MCP / 插件 / 技能。** 落地为三件事**同一判据**
 （`RunMode::external_at`）：MCP 与插件工具不进下发集合、技能清单与 `use_skill` 不接入、连任务开始时的
-`ensure_all_connected` 都跳过（去连一个注定不下发的 server 只会拉起外部进程）。
+`ensure_eager_connected` / `ensure_all_connected` 都跳过（去连一个注定不下发的 server 只会拉起外部进程）。
 （原「MCP 连接状态」「工具插件」两个上下文段已随四段移除一并删除。）
 
 **`plan` 为什么转为内部模式**：它的能力（写类全禁）是**宿主自己的回退态**，不是一种「工作方式」——
@@ -1790,8 +1793,21 @@ MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<工作
 字段闭集（**只认这些，多写的键被静默忽略**）：`command` 与 `url` 二选一（stdio / streamable HTTP）、
 `args`（仅 stdio）、`env`（仅 stdio，追加到子进程环境）、`headers`（仅 HTTP，每个请求发送）、
 `enabled`（默认 true；false 的 server 既不连接也不暴露工具）、
-`lifecycle`（`eager` 默认，启动连接 / `lazy` 首次任务前连接）、
+`lifecycle`（`eager` 默认，启动连接 / `lazy` **按需**——不自动连接，工具也不预先下发，见下）、
 `requestTimeoutMs`（**同时**作用于连接与工具调用；缺省回落 30s 连接 / 60s 调用）。
+
+**`lifecycle: "lazy"` = 按需加载**（2026-10-11 改语义）。工具 schema 只有在 server **连接之后**
+才可能下发（必须先握手 + `tools/list` 才知道它有什么工具），因此 lazy 的 server 在任务开始时
+**也不连接**，其工具不进请求。模型从首轮上下文的「可按需加载的 MCP 服务器」段得知清单，
+调用 `mcp_reconnect(server="名称")` 连接；连接成功后该 server 的工具从**下一个工具轮**起进入
+可用工具列表（同一次 run 内即生效，靠 `McpManager::revision` 驱动每轮的能力边界比较）。
+断开或禁用后，工具从下一个工具轮起消失。
+
+为什么需要这一档：MCP 工具的 schema 是**每个请求固定注入**的上下文开销。实测本机 5 个 server
+（IDA / 逆向工具链 / 浏览器自动化等）共 394 个工具、约 63 万字节 schema ≈ **21 万 token/请求**，
+而多数任务一个都用不到。改前 `lazy` 的语义是「首个任务前连接」——与 `eager` 的实际差别只剩
+晚连几秒，工具一样全量注入。`mcp_reconnect(server="*")` 只重连**当前已连接**的 server，
+不会把未连接的也一并加载（那正是这条设计要避免的）。
 
 **`requestTimeoutMs: 0` = 不限时**（2026-10-11 新增）。为什么不只是「配一个大数」：有真实耗时的
 MCP 工具（浏览器抓取、IDA 批量分析、跑长测试），任何有限上限都会掐断正在正常干活的调用，
@@ -1803,7 +1819,8 @@ MCP 工具（浏览器抓取、IDA 批量分析、跑长测试），任何有限
 > 不要依赖它做空闲回收。
 
 任一 server 连接失败只标记 `failed` 并记录原因，**不阻塞启动、不影响其它 server 与内置工具**；
-每轮任务开始（`ensure_all_connected`）会对未连接者重试。排查一律先看 `GET /api/mcp/servers` 的
+每轮任务开始（`ensure_eager_connected`）只对未连接的 **eager** server 重试——`lazy` 是按需的，
+不自动连接也不自动重试（见 §7.1）。排查一律先看 `GET /api/mcp/servers` 的
 `status` 与 `error`，不要凭日志猜。字段级契约的权威在 `.coder/rules/mcp配置字段.md`。
 
 **热重载（文件监测）**：进程每 5 秒检查两份配置文件的指纹（存在性 + mtime + 大小），

@@ -34,13 +34,40 @@
 **写这类用例的坑**：拼 `mcp.json` 的模板**不得留尾逗号**——非法 JSON 会被静默丢弃，
 server 凭空消失，症状只能是 `call_by_full_name` 返回 `None`（本用例第一版就踩了）。
 
+## 按需加载：lazy 的真实语义（2026-10-11 改，勿回退）
+
+适用条件：改 `ensure_eager_connected` / `loadable_servers` / `revision` / `CapabilitySnapshot`，
+或解释「模型说没有某个 MCP 工具」「新会话 token 突然 20 万」时。
+
+**正确语义**：`lazy` = 不自动连接（启动不连、任务开始也不连），工具不预先下发；只由显式请求触发
+（模型 `mcp_reconnect` / 设置页重连 / 启用）。`eager` = 启动连接 + 任务开始对**失败者**重试一次。
+
+- 改前 `lazy` = 「首个任务前连接」（`ensure_all_connected` 不看 lifecycle，凡 `enabled && !connected`
+  全连）——与 eager 的实际差别只剩晚几秒，工具一样全量注入。**实测证据**：把 5 个 server 全改 lazy
+  后发真实任务，首轮 `current_prompt_tokens = 220,984`，与改前 221,036 无差别。
+- 规模实测（本机 5 个 server）：`browser` 108 工具/104KB、`rea` 170 工具/418KB、`ida-pro-mcp`
+  66/62KB、`github` 46/47KB、`web` 4/2KB = **394 个工具、约 63 万字节 schema ≈ 21 万 token/请求**。
+  转发的是 `name + description + inputSchema`（`outputSchema` 不转发——rea 的 outputSchema 有 1.49MB）。
+- 生效链路：连接成功 → `McpManager::revision`（AtomicU64）+1 → `agent::CapabilitySnapshot::of(cwd, rev)`
+  在**下一个工具轮**比较出差异 → `build_round_tools` 重建 → 新工具从该轮起可用。断开/禁用同理。
+  没有 `revision` 时工具只会在**下一个 run** 出现（模型刚加载完却看不到，对着结果空转）。
+- 入口在首轮上下文「可按需加载的 MCP 服务器」段（`ContextBuilder::with_mcp_servers`），
+  两门都过才注入：`external` 为真 + `mcp_reconnect` 经 `Pipeline` 判定可用（只读模式拒它）。
+- `mcp_reconnect(server="*")` 只重连**已连接**的（刷新），不加载未连接的——否则一次调用重新顶爆上下文。
+- 排查：「模型说没有某工具」先看该 server 是否 lazy 未连接（按需语义下是**预期**）；
+  连不上时错误信息会列出全部已配置的 server 名（`configured_names`）。
+
+**改这条时最容易漏的三处**：① 忘了 `revision` 递增（症状：本轮看不到刚加载的工具）；
+② 忘了给清单加门禁（症状：提示词让模型调一个没下发的工具）；③ 忘了更新 `.coder/rules/mcp配置字段.md`
+与 `docs/CONFIGURATION.md` §7.1（用户可见的字段语义）。
+
 ## 合并与热重载实现
 
 - 合并规则在 `mcp/mod.rs::build_servers`：先读全局、再读项目，同名时项目条目**替换**全局条目（连同 `source`）。
 - `McpManager::reload_if_changed()` 由 `main.rs::spawn_mcp_watch` 每 5 秒轮询调用（`MCP_WATCH_INTERVAL_SECS`）。
 - 指纹 = 两个文件的（存在性 + mtime + 大小），存于 `McpManager.fingerprints: Mutex<Fingerprints>`（固定 2 槽，不随运行时间增长——符合 7x24 有界要求）。
 - 变化即 `reload()`：重读两文件 → `reconcile()` 差量对账（added / changed / removed / 未变保留连接）。
-- 只有 `enabled && lifecycle != lazy` 的条目在对账后才立即连接（与启动口径一致）；lazy 留给 `ensure_all_connected`（每轮任务开始会重试未连接者）。
+- 只有 `enabled && lifecycle != lazy` 的条目在对账后才立即连接（与启动口径一致）；lazy 是**按需**的，不自动连接（见下节）。
 
 ## 热重载的两个必守不变量（2026-10-06 修复，勿回退）
 
