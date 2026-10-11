@@ -1074,7 +1074,7 @@ async fn 模式专属技能接进装配与执行三个面() {
         names.contains(&"own-skill".to_string()),
         "专属技能必须进 `use_skill` 的追加判据（清单）: {names:?}"
     );
-    let (_s, ctx) = crate::agent::build_system_prompt(&cwd, &state, true, &mode).await;
+    let (_s, ctx) = crate::agent::build_system_prompt(&cwd, &state, true, &mode, None).await;
     assert!(
         ctx.contains("own-skill"),
         "专属技能必须出现在 context 段的技能清单里: {ctx}"
@@ -1112,6 +1112,103 @@ async fn 模式专属技能接进装配与执行三个面() {
     assert!(
         !crate::skills::execute_use_skill(&scope2, &serde_json::json!({ "name": "own-skill" })).ok,
         "skills: none 时 use_skill 必须取不到正文"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 首轮上下文段**不得指引实际不会下发的工具**——提示词文字与 `tools` 字段必须一致。
+///
+/// 2026-10-11 实测的同源事故有三条：
+/// ① 收窄 `tools` 的子代理（内置 `explore` 形状）收到「先调 `use_skill`」的技能段，
+///    但该工具不在它的白名单里；
+/// ② 同形态下 MCP 段的门把 `tool_limit` 硬编码成 `None`，于是又命令它调 `mcp_reconnect`；
+/// ③ 极简模式 roster 不含 `use_skill`（且 `external=false`），技能段却照常列出。
+/// 模型照段文行动只会换来一次工具拒绝，白白浪费一轮。
+///
+/// 反向对照：删掉 `build_initial_context` 里 `use_skill` 的门、把 `mcp_reconnect` 的门
+/// 改回 `Pipeline::new(..., None)`，或把技能段移回门之前——对应断言即红。
+#[tokio::test]
+async fn 收窄形态的上下文段不指引缺失工具() {
+    // 先写配置再建 state：`McpManager::load` 读到 lazy server（lazy 不在加载时连接，
+    // 因此稳定停留在「已启用且未连接」的可列出状态）。
+    let dir = crate::test_support::fresh_temp_dir("ctx-gate");
+    std::fs::write(
+        dir.join("mcp.json"),
+        r#"{ "mcpServers": { "lazy-s": { "command": "node", "lifecycle": "lazy" } } }"#,
+    )
+    .unwrap();
+    let state = crate::test_support::state_with_dir(&dir);
+    let cwd = dir.to_string_lossy().to_string();
+
+    // 全局技能：用 settings.skills_dir 显式指定，避开进程级 CODER_DATA_DIR 的并行竞争。
+    let skill_dir = dir.join("skills").join("demo-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: 演示技能\n---\n演示流程正文。\n",
+    )
+    .unwrap();
+    state
+        .db
+        .set_setting("skills_dir", dir.join("skills").to_string_lossy().as_ref())
+        .unwrap();
+
+    let default_mode = crate::run_mode::RunMode::Default;
+
+    // 对照组：主任务形态（无白名单）——两个段都必须在场（证明后面的「缺席」不是恒真）。
+    let (_, ctx_full) = build_system_prompt(&cwd, &state, true, &default_mode, None).await;
+    assert!(
+        ctx_full.contains("## 可用技能") && ctx_full.contains("demo-skill"),
+        "对照组 default 主任务应注入技能段: {ctx_full}"
+    );
+    assert!(
+        ctx_full.contains("## 可按需加载的 MCP 服务器") && ctx_full.contains("lazy-s"),
+        "对照组 default 主任务应注入 lazy MCP 段: {ctx_full}"
+    );
+
+    // 实验组 ① ：explore 形状的收窄白名单（经子代理的 override 入口）——两个段都不得出现，
+    // 段里的工具名字面量也不得出现。
+    let readonly_limit: Vec<String> = ["read_file", "list_dir", "search_code"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let (_, ctx_narrow) = build_system_prompt_with_override(
+        &cwd,
+        &state,
+        false,
+        &default_mode,
+        Some("你是探索子代理。\n{{env}}\n{{project_context}}\n"),
+        Some(&readonly_limit),
+    )
+    .await;
+    assert!(
+        !ctx_narrow.contains("## 可用技能"),
+        "白名单不含 use_skill 时不得注入技能段: {ctx_narrow}"
+    );
+    assert!(
+        !ctx_narrow.contains("use_skill"),
+        "连工具名字面量都不得出现: {ctx_narrow}"
+    );
+    assert!(
+        !ctx_narrow.contains("## 可按需加载的 MCP 服务器"),
+        "白名单不含 mcp_reconnect 时不得注入 MCP 段: {ctx_narrow}"
+    );
+    assert!(
+        !ctx_narrow.contains("mcp_reconnect"),
+        "连工具名字面量都不得出现: {ctx_narrow}"
+    );
+
+    // 实验组 ②：极简模式（roster 无 use_skill，external=false）——同样两段皆无。
+    let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
+    let (_, ctx_minimal) = build_system_prompt(&cwd, &state, true, &minimal, None).await;
+    assert!(
+        !ctx_minimal.contains("## 可用技能"),
+        "极简模式拿不到 use_skill，不得列出技能: {ctx_minimal}"
+    );
+    assert!(
+        !ctx_minimal.contains("mcp_reconnect"),
+        "极简模式不接外部扩展，不得出现 MCP 段: {ctx_minimal}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1173,7 +1270,7 @@ async fn 工作区记忆不再注入提示词() {
     let cwd = dir.to_string_lossy().to_string();
 
     let (sys0, ctx0) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
     assert!(!ctx0.contains("## 工作区记忆"));
     assert!(!sys0.contains("## 工作区记忆"));
     assert!(
@@ -1186,7 +1283,7 @@ async fn 工作区记忆不再注入提示词() {
     std::fs::write(dir.join(".coder/memory/facts.md"), "x").unwrap();
     std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
     let (sys1, ctx1) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
     assert!(!ctx1.contains("## 工作区记忆"), "记忆段应已移除: {ctx1}");
     assert!(!ctx1.contains("facts.md"), "记忆清单不应再进提示词: {ctx1}");
     assert!(!ctx1.contains("note.txt"), "记忆清单不应再进提示词: {ctx1}");
@@ -1284,13 +1381,13 @@ async fn 追加指令文件追加进默认模式提示词() {
     let cwd = dir.to_string_lossy().to_string();
 
     let (base, _) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
     assert!(!base.contains("本项目一律使用 pnpm。"));
 
     std::fs::create_dir_all(dir.join(".coder")).unwrap();
     std::fs::write(dir.join(".coder/system_append.md"), "本项目一律使用 pnpm。").unwrap();
     let (sys, _) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
     assert!(
         sys.contains("本项目一律使用 pnpm。"),
         "append 正文应注入: {sys}"
@@ -3347,9 +3444,15 @@ async fn 项目规则进入system且主代理与子代理都拿到() {
 
     // allow_subagents=true → 主 agent；false → 子代理（见两个执行入口）
     let (main_sys, _) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
-    let (sub_sys, _) =
-        build_system_prompt(&cwd, &state, false, &crate::run_mode::RunMode::Default).await;
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
+    let (sub_sys, _) = build_system_prompt(
+        &cwd,
+        &state,
+        false,
+        &crate::run_mode::RunMode::Default,
+        None,
+    )
+    .await;
 
     assert!(
         main_sys.contains("这条规则必须到达子代理。"),
@@ -3448,8 +3551,14 @@ async fn 工作区不存在时提示词给出原因() {
     let cwd = project.to_string_lossy().to_string();
 
     // 目录仍在：整段缺席（不能凭空描述一个不存在的状况）
-    let (_, ctx_before) =
-        build_system_prompt(&cwd, &state, false, &crate::run_mode::RunMode::Default).await;
+    let (_, ctx_before) = build_system_prompt(
+        &cwd,
+        &state,
+        false,
+        &crate::run_mode::RunMode::Default,
+        None,
+    )
+    .await;
     assert!(
         !ctx_before.contains("## 工作区\n"),
         "目录正常时不得出现「工作区不存在」段: {ctx_before}"
@@ -3459,7 +3568,7 @@ async fn 工作区不存在时提示词给出原因() {
     std::fs::remove_dir_all(&project).unwrap();
     let mode = crate::run_mode::RunMode::Default.effective(&cwd);
     assert!(mode.readonly(), "前提：该工作区已不可用");
-    let (sys_after, ctx_after) = build_system_prompt(&cwd, &state, false, &mode).await;
+    let (sys_after, ctx_after) = build_system_prompt(&cwd, &state, false, &mode, None).await;
     let section = ctx_after
         .split("## 工作区\n")
         .nth(1)
@@ -3573,9 +3682,10 @@ async fn 模式提示词进入system且旧四段已移除() {
     let cwd = dir.to_string_lossy().to_string();
 
     let default_mode = crate::run_mode::RunMode::Default;
-    let (sys_default, ctx_default) = build_system_prompt(&cwd, &state, true, &default_mode).await;
+    let (sys_default, ctx_default) =
+        build_system_prompt(&cwd, &state, true, &default_mode, None).await;
     let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (sys_minimal, _) = build_system_prompt(&cwd, &state, true, &minimal).await;
+    let (sys_minimal, _) = build_system_prompt(&cwd, &state, true, &minimal, None).await;
 
     // 模式 = system 全文：不同模式的 system 必须不同
     assert_ne!(sys_default, sys_minimal, "不同模式的 system 必须不同");

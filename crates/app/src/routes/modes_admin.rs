@@ -448,12 +448,20 @@ pub(super) async fn prompt_preview(
         let Some(a) = crate::agents::find(&cwd, name) else {
             return error_response(StatusCode::NOT_FOUND, format!("未知子代理类型: {name}"));
         };
+        // 预览必须按该类型**真实的工具白名单**装配首轮上下文：空 Vec = 不限制 → None，
+        // 与 `run_exec` 传入的 `tool_limit` 同一口径（否则预览会展示实际不下发的技能/MCP 段）。
+        let tool_limit = if a.tools.is_empty() {
+            None
+        } else {
+            Some(a.tools.as_slice())
+        };
         crate::agent::build_system_prompt_with_override(
             &cwd,
             &state,
             false,
             &crate::run_mode::RunMode::Default,
             Some(a.instructions.as_str()),
+            tool_limit,
         )
         .await
     } else {
@@ -467,7 +475,7 @@ pub(super) async fn prompt_preview(
             }
         }
         let mode = crate::run_mode::RunMode::parse_stored(&cwd, Some(name)).effective(&cwd);
-        crate::agent::build_system_prompt(&cwd, &state, true, &mode).await
+        crate::agent::build_system_prompt(&cwd, &state, true, &mode, None).await
     };
     Json(serde_json::json!({ "system": system, "context": context })).into_response()
 }

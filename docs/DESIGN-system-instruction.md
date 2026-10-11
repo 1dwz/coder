@@ -45,6 +45,13 @@
 工具插件 / 工作区记忆」四段**已整份移除**（记忆索引采集随之下线）。工作区根目录清单仍以一次
 `list_dir` 工具调用 + 结果注入（`inject_workspace_files`）。
 
+**段注入与工具下发同判据**（`agent::build_initial_context`）：技能段与 MCP 段的文字都在命令
+模型调用某个工具（`use_skill` / `mcp_reconnect`），因此注入前必须过与下发侧/执行侧同一个
+`tools::Pipeline::check`——两道轴是运行模式（roster / 只读 / external）与子代理类型的 `tools`
+白名单（主任务为 `None`）。门不过就整段省略：极简模式 roster 不含 `use_skill` 且
+`external=false`（两段皆无）、只读模式拿不到 `mcp_reconnect`、收窄白名单的子代理（内置
+`explore`）两段皆无。否则就是「提示词叫他调、下发的 tools 里没有」。
+
 ## 子代理：类型指令即 system
 
 `subagent::SubagentRunner` 增加第 6 参 `system_override`：`run_single` 取该类型的
@@ -73,6 +80,7 @@ system 全文与首轮上下文。它与运行**同源**——直接调 `agent::
 - `rules/tests.rs`：frontmatter（description / inject / 缺省 index / 首行回退）/ `render_for_prompt`
   含 AGENTS + 内置 + 工作区。
 - `system_prompt.rs`：`ContextBuilder` 的技能与预算行为。
-- `agent/tests.rs`：模式提示词进 system、四段已移除、占位符已替换、项目规则进 system。
+- `agent/tests.rs`：模式提示词进 system、四段已移除、占位符已替换、项目规则进 system、
+  收窄形态（子代理类型白名单 / 极简模式）的首轮上下文不指引缺失工具（技能段与 MCP 段门控）。
 - `subagent/tests.rs`：类型指令作为 `system_override` 注入、任务正文是裸任务。
 - `frontend/src/instructionDedup.test.mjs`：跨载体去重（内置提示词组内有意不比较）。

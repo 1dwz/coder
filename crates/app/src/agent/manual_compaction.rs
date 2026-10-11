@@ -208,7 +208,7 @@ async fn rebuild_visible(
 ) -> (Vec<ChatMessage>, Vec<Option<i64>>) {
     let history = state.db.load_history(session_id).unwrap_or_default();
     let (system_text, _context_text) =
-        build_system_prompt(cwd, state, true, &crate::run_mode::RunMode::Default).await;
+        build_system_prompt(cwd, state, true, &crate::run_mode::RunMode::Default, None).await;
     let mut messages = vec![ChatMessage {
         role: "system".into(),
         content: Some(system_text),

@@ -1130,9 +1130,15 @@ async fn run_exec(
             return None;
         }
     };
-    let (system_text, context_text) =
-        build_system_prompt_with_override(&cwd, state, allow_subagents, &mode, system_override)
-            .await;
+    let (system_text, context_text) = build_system_prompt_with_override(
+        &cwd,
+        state,
+        allow_subagents,
+        &mode,
+        system_override,
+        tool_limit.as_deref(),
+    )
+    .await;
     let (mut messages, mut msg_ids, injected_ctx_id) = rebuild_messages_from_history(
         state,
         session_id,
@@ -3143,38 +3149,57 @@ pub async fn build_system_prompt(
     state: &AppState,
     _allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
+    tool_limit: Option<&[String]>,
 ) -> (String, String) {
     let system = build_system_text(cwd, mode);
+    let context = build_initial_context(cwd, state, mode, tool_limit).await;
+    (system, context)
+}
 
-    // 首轮动态上下文：只保留「随工作区变化、且不必每轮重发」的内容。
-    // 技能清单与工具装配同一作用域（`skills::resolve_scope`）——若另判一次，模式专属技能
-    // 会被列出却不被 use_skill 放行。
-    let skills = crate::skills::list_in_dirs(&crate::skills::resolve_scope(&state.db, cwd, mode));
-    let mut builder = crate::system_prompt::ContextBuilder::new().with_skills(
-        skills
-            .iter()
-            .map(|s| (s.name.clone(), s.description.clone())),
-    );
+/// 组装首轮 user 消息里的动态上下文段（随工作区变化、不必每轮重发；空串 = 本轮不发该消息）。
+///
+/// **段注入与工具下发共用同一个 [`Pipeline`]**：凡是段文命令模型去调的工具（`use_skill` /
+/// `mcp_reconnect`），必须先确认它在「模式 roster × 子代理类型 `tools` 白名单」两道门下
+/// 真的会下发——否则就是「提示词叫他调、下发的 tools 里却没有」的自相矛盾。
+/// 2026-10-11 实测：收窄白名单的子代理（内置 `explore`）曾拿到技能段却没有 `use_skill`；
+/// 极简模式（roster 不含 `use_skill`）也曾列出技能；MCP 段的门还把 `tool_limit` 硬编码成
+/// `None`。三条同源，统一在本函数过这一道门。
+async fn build_initial_context(
+    cwd: &str,
+    state: &AppState,
+    mode: &crate::run_mode::RunMode,
+    tool_limit: Option<&[String]>,
+) -> String {
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit);
+    let mut builder = crate::system_prompt::ContextBuilder::new();
+
+    // 技能段：门过了才列。技能清单与工具装配同一作用域（`skills::resolve_scope`）——
+    // 先过门再按作用域列，列出的就都是这个运行形态下 `use_skill` 真能加载的。
+    if pipeline.check("use_skill", "use_skill").allowed() {
+        let skills =
+            crate::skills::list_in_dirs(&crate::skills::resolve_scope(&state.db, cwd, mode));
+        builder = builder.with_skills(
+            skills
+                .iter()
+                .map(|s| (s.name.clone(), s.description.clone())),
+        );
+    }
 
     // 可按需加载的 MCP server 清单：`lazy` 的工具不预先下发（那是最大的固定上下文开销
     // 来源），模型必须知道有这些 server 存在，才能主动 `mcp_reconnect` 取用。
     //
-    // 两道门都过才注入，否则会产出「提示词叫他去调、下发的 tools 里却没有」的自相矛盾：
-    // ① `external_enabled`——极简模式不接外部扩展；
-    // ② `mcp_reconnect` 真的可用（只读模式把它当写类工具拒掉）——判据走 Pipeline，
-    //    与下发侧/执行侧同一实现，不另写一份「只读模式」判断。
-    if external_enabled(cwd, mode) {
-        let reconnect_ok = crate::tools::pipeline::Pipeline::new(cwd, mode, None)
-            .check("mcp_reconnect", "mcp_reconnect")
-            .allowed();
-        if reconnect_ok {
-            let loadable = state.mcp.loadable_servers().await;
-            builder = builder.with_mcp_servers(
-                loadable
-                    .iter()
-                    .map(|(name, transport)| (name.clone(), transport.clone())),
-            );
-        }
+    // 两道门都过才注入：① `external_enabled`——极简模式不接外部扩展；
+    // ② `mcp_reconnect` 真的会下发（只读模式把它当写类工具拒掉，收窄类型白名单也可能没有它）。
+    // 判据走与下发侧/执行侧同一实现，不另写一份「只读模式 / 白名单」判断。
+    let mcp_ok =
+        external_enabled(cwd, mode) && pipeline.check("mcp_reconnect", "mcp_reconnect").allowed();
+    if mcp_ok {
+        let loadable = state.mcp.loadable_servers().await;
+        builder = builder.with_mcp_servers(
+            loadable
+                .iter()
+                .map(|(name, transport)| (name.clone(), transport.clone())),
+        );
     }
 
     // 工作区目录不存在段（**仅目录确实不在时**）：只读模式的说明只讲「不许写」，不讲「为什么」——
@@ -3195,7 +3220,7 @@ pub async fn build_system_prompt(
         );
     }
 
-    (system, builder.build_context())
+    builder.build_context()
 }
 
 /// 组装 system 文本：模式 / 子代理类型的完整提示词模板 + 两个占位符替换。
@@ -3211,22 +3236,30 @@ pub fn build_system_text(cwd: &str, mode: &crate::run_mode::RunMode) -> String {
 
 /// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它（**子代理类型自己的
 /// 完整系统提示词**）替换 system 全文——类型指令即子代理的 system，不再拼接注入。
+///
+/// `tool_limit` 是该子代理类型自己的 `tools` 白名单（主任务传 `None`）：首轮上下文段的
+/// 工具门控与 system 渲染都按实际运行形态走，保证预览与真实下发一致。
+///
+/// system 与 context **各自只装配一次**：不得先调 [`build_system_prompt`] 再丢弃其 system
+/// ——那会让 `rules::collect`（同步读盘，上限 50 个文件）与 6 份内置 frontmatter 解析在
+/// 每个子代理 run 上白跑一遍。
 pub async fn build_system_prompt_with_override(
     cwd: &str,
     state: &AppState,
-    allow_subagents: bool,
+    _allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
     system_override: Option<&str>,
+    tool_limit: Option<&[String]>,
 ) -> (String, String) {
-    let (default_system, context) = build_system_prompt(cwd, state, allow_subagents, mode).await;
     let system = match system_override {
         Some(template) => {
             let env = crate::prompt_render::env_text(cwd);
             let rules = crate::rules::collect(cwd);
             crate::prompt_render::fill(template, &env, &crate::rules::render_for_prompt(&rules))
         }
-        None => default_system,
+        None => build_system_text(cwd, mode),
     };
+    let context = build_initial_context(cwd, state, mode, tool_limit).await;
     (system, context)
 }
 
