@@ -788,6 +788,128 @@ fn blocked缺blocker或非法outcome被拒绝() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 直接插一条带指定 blocked 状态的活跃 goal（不建 run），供按轮计数测试复用。
+fn insert_goal_with_blocked(
+    state: &SharedState,
+    sid: &str,
+    id: &str,
+    finish_claimed: i64,
+    finish_outcome: Option<&str>,
+    blocked_count: u32,
+    last_blocker: Option<&str>,
+) {
+    let g = Goal {
+        id: id.into(),
+        session_id: sid.to_string(),
+        objective: "o".into(),
+        done_when: None,
+        status: STATUS_ACTIVE.into(),
+        turns: 1,
+        max_turns: 50,
+        consecutive_errors: 0,
+        current_run_id: None,
+        finish_claimed,
+        finish_outcome: finish_outcome.map(str::to_string),
+        blocked_count,
+        last_blocker: last_blocker.map(str::to_string),
+        report: None,
+        token_budget: 0,
+        tokens_used: 0,
+        stop_reason: None,
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
+        finished_at: None,
+    };
+    db_insert_goal(&state.db, &g).unwrap();
+}
+
+fn blocked_args(blocker: &str) -> serde_json::Value {
+    serde_json::json!({"report": "<div>卡住</div>", "outcome": "blocked", "blocker": blocker})
+}
+
+#[test]
+fn 阻塞计数每轮至多累加一次() {
+    let (state, dir) = state_and_dir("goal-blk-per-turn");
+    let sid = new_session(&state, ".");
+    // 已连续 2 轮同一阻塞（上一轮 supervise 续跑后的状态：finish_claimed 已清零）
+    insert_goal_with_blocked(&state, &sid, "g", 0, None, 2, Some("缺权限"));
+
+    // 本 run 第一次 blocked（同条件）→ 3
+    let v = execute_finish(&state.db, &sid, &blocked_args("缺权限"));
+    assert_eq!(v["blocked_count"], 3);
+    // 同一 run 内再调一次（同条件）→ 仍 3，不得虚增到 4
+    let v = execute_finish(&state.db, &sid, &blocked_args("缺权限"));
+    assert_eq!(v["blocked_count"], 3);
+    // 同一 run 内第三次也一样（幂等）
+    let v = execute_finish(&state.db, &sid, &blocked_args("  缺权限  "));
+    assert_eq!(v["blocked_count"], 3);
+    let g = db_get_goal(&state.db, "g").unwrap().unwrap();
+    assert_eq!(g.blocked_count, 3);
+    assert_eq!(g.finish_outcome.as_deref(), Some("blocked"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 同一轮内改写blocker按新条件重新计数() {
+    let (state, dir) = state_and_dir("goal-blk-rewrite");
+    let sid = new_session(&state, ".");
+    // 上一轮已以「缺权限」阻塞 1 次，本 run 首次 claim 已落库（finish_claimed=1, count=2）
+    insert_goal_with_blocked(&state, &sid, "g", 1, Some("blocked"), 2, Some("缺权限"));
+    // 模型同一 run 内改口为另一个 blocker → 新条件从 1 重新累计，不能沿用 2
+    let v = execute_finish(&state.db, &sid, &blocked_args("其实是缺网络"));
+    assert_eq!(v["blocked_count"], 1);
+    let g = db_get_goal(&state.db, "g").unwrap().unwrap();
+    assert_eq!(g.last_blocker.as_deref(), Some("其实是缺网络"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 同一轮内先complete后blocked从1计数且不污染历史() {
+    let (state, dir) = state_and_dir("goal-blk-flip");
+    let sid = new_session(&state, ".");
+    // 上一轮阻塞 2 次后续跑（claim 已清零，历史 blocker 保留）
+    insert_goal_with_blocked(&state, &sid, "g", 0, None, 2, Some("缺权限"));
+    // 本 run 模型先报 complete → 计数清零、blocker 清空
+    let vc = execute_finish(
+        &state.db,
+        &sid,
+        &serde_json::json!({"report": "<div>完成</div>"}),
+    );
+    assert_eq!(vc["outcome"], "complete");
+    // 又改口 blocked（还是同一个 blocker）→ complete 已打断连续性，必须从 1 重新计数，
+    // 不允许沿历史 2 直接累到 3 触发终止
+    let v = execute_finish(&state.db, &sid, &blocked_args("缺权限"));
+    assert_eq!(v["blocked_count"], 1, "同轮 complete→blocked 必须重新计数");
+    let g = db_get_goal(&state.db, "g").unwrap().unwrap();
+    assert_eq!(
+        g.finish_outcome.as_deref(),
+        Some("blocked"),
+        "结局以最后一次调用为准"
+    );
+    assert_eq!(g.blocked_count, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 首次complete声明清零历史阻塞计数() {
+    let (state, dir) = state_and_dir("goal-blk-complete-reset");
+    let sid = new_session(&state, ".");
+    // 上一轮阻塞 2 次后续跑（claim 已清零）
+    insert_goal_with_blocked(&state, &sid, "g", 0, None, 2, Some("缺权限"));
+    // 本轮成功交付：complete 必须打断连续阻塞
+    let v = execute_finish(
+        &state.db,
+        &sid,
+        &serde_json::json!({"report": "<div>完成</div>"}),
+    );
+    assert_eq!(v["ok"], true);
+    let g = db_get_goal(&state.db, "g").unwrap().unwrap();
+    assert_eq!(g.blocked_count, 0, "complete 后阻塞计数必须清零");
+    assert!(g.last_blocker.is_none());
+    assert_eq!(g.finish_outcome.as_deref(), Some("complete"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn 同一阻塞连续两轮续跑第三轮判blocked() {
     let (state, dir) = state_and_dir("goal-blk-3");

@@ -1134,6 +1134,10 @@ pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> se
         Err(e) => return serde_json::json!({"ok": false, "error": e}),
     };
     let mut goal = goal;
+    // 本 run 是否已经声明过结局（advance 建下一轮时把 finish_claimed 重置为 0，
+    // 因此该标记天然按轮划分）。计数必须**每轮至多 +1**：同一 run 内重复调用
+    // finish_goal 不得把一轮阻塞算成两轮（trae 数的是连续目标轮，不是工具调用次数）。
+    let claimed_this_run = goal.finish_claimed == 1;
     if outcome == OUTCOME_BLOCKED {
         // blocker 必填且非空：没有阻塞条件就无法判「连续同一条件」，让模型修正后重试。
         let blocker = match args.get("blocker").and_then(|v| v.as_str()) {
@@ -1149,21 +1153,39 @@ pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> se
             return serde_json::json!({"ok": false, "error": "blocker 超长（上限 1000 字符），一句话即可"});
         }
         let normalized = normalize_blocker(&blocker);
-        // 「同一阻塞条件」判据：与上一轮规范化后相同则累加，否则视为新条件、计数重置为 1。
-        let same = goal
+        let same_as_stored = goal
             .last_blocker
             .as_deref()
             .map(normalize_blocker)
             .as_deref()
             == Some(normalized.as_str());
-        goal.blocked_count = if same { goal.blocked_count + 1 } else { 1 };
-        goal.last_blocker = Some(blocker);
+        if !claimed_this_run {
+            // 本 run 首次声明：与**上一轮**阻塞条件比较，相同累加、不同（或此前是 complete）
+            // 重置为 1。
+            goal.blocked_count = if same_as_stored {
+                goal.blocked_count + 1
+            } else {
+                1
+            };
+            goal.last_blocker = Some(blocker);
+        } else if goal.finish_outcome.as_deref() == Some(OUTCOME_BLOCKED) && same_as_stored {
+            // 本 run 已以同一 blocker 声明过 blocked：幂等，计数不动（避免一轮 +N）。
+        } else {
+            // 本 run 已声明过但结局/条件变了（complete→blocked，或 blocker 改写）：
+            // 新条件要从 1 重新累计，不能沿用上一次调用造成的计数。
+            goal.blocked_count = 1;
+            goal.last_blocker = Some(blocker);
+        }
         tracing::warn!(
             goal = %goal.id,
             blocked_count = goal.blocked_count,
-            same,
+            claimed_this_run,
             "模型报告目标阻塞"
         );
+    } else if !claimed_this_run {
+        // 本 run 首次声明即 complete：一次成功交付打断阻塞连续性，历史计数作废。
+        goal.blocked_count = 0;
+        goal.last_blocker = None;
     }
     goal.finish_claimed = 1;
     goal.finish_outcome = Some(outcome.to_string());

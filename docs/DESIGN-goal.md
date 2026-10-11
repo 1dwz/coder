@@ -60,6 +60,9 @@ blocked 时必填）。blocked 不是「结束」的同义词：
 
 - **计数在工具执行时落库**（`execute_finish`）：blocker 规范化（trim + 折叠空白）后与
   上一轮比较，相同则 `blocked_count += 1`，不同则重置为 1 并记录新条件。
+  **计数按轮、不按工具调用**：`finish_claimed` 在 advance 时清零，天然标记「本 run 是否已
+  声明过」——同一 run 内重复 finish_goal 同条件幂等（不重复 +1）、改写 blocker 从 1 重计；
+  本 run 首次声明 complete 会清零历史计数（一次交付打断连续性）。
 - **决策在收尾时**（`supervise → settle_claimed`）：`<3` 续跑，续跑提示带「连续第 n/3 轮」
   并要求换路径/降级/自行拍板；`=3` 才写 `blocked` 终态。
 - 正常推进轮（done 且未声明阻塞）清零计数；基础设施 error 轮不动计数（它由独立的
@@ -189,9 +192,10 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 
 ## 8. 测试护栏
 
-- 后端 `crates/app/src/goal/tests.rs`：持久层（单活跃索引 + 旧列迁移幂等）、推进/终止决策、
-  轮数上限、token 预算耗尽、失败退避、blocked 三连判据（同条件累加/换条件重置/推进清零/
-  参数校验）、`get_goal_status` 只读工具（字段/门控/清单同源）、取消、重启恢复、
+- 后端 `crates/app/src/goal/tests.rs`：持久层（单活跃索引 + 旧列迁移幂等 + 真旧版表迁移）、
+  推进/终止决策、轮数上限、token 预算耗尽与按目标覆盖、失败退避、
+  blocked 三连判据（同条件累加/换条件重置/推进清零/参数校验/**同 run 重复调用不重复计数**/
+  complete 打断连续性）、`get_goal_status` 只读工具（字段/门控/清单同源）、取消、重启恢复、
   提问时限分流、工具结果标记、修改/删除目标。
 - 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约（5 态含 blocked）、预算文案不编造、
   blocked 卡片分流、进度文案、输入校验上限、卡片确实接上 API 与 `App.jsx`、`/goal` 命令与
