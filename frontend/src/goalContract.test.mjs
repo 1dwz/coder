@@ -24,13 +24,15 @@ const t = (name, fn) => cases.push([name, fn])
 const GOAL_RS = new URL('../../crates/app/src/goal/mod.rs', import.meta.url)
 const src = readFileSync(GOAL_RS, 'utf8')
 
-/** 解析 `pub const STATUS_FOO: &str = "bar";` → Map(FOO → bar)；解析失败即测试失败（假护栏防护）。 */
+/** 解析 `pub const STATUS_FOO: &str = "bar";` → Map(FOO → bar)；解析失败即测试失败（假护栏防护）。
+ *  排除 `STATUS_TOOL_NAME`（get_goal_status 的工具名常量，不是目标状态——值是工具名不是状态）。 */
 function backendStatuses() {
   const map = new Map()
   for (const m of src.matchAll(/pub const STATUS_([A-Z_]+): &str = "([^"]+)";/g)) {
+    if (m[1] === 'TOOL_NAME') continue
     map.set(m[1], m[2])
   }
-  assert.ok(map.size >= 4, `后端状态常量解析异常（只解析到 ${map.size} 个），断言已无意义`)
+  assert.ok(map.size >= 5, `后端状态常量解析异常（只解析到 ${map.size} 个），断言已无意义`)
   return map
 }
 
@@ -47,13 +49,13 @@ function backendDtoFields() {
   return new Set(fields)
 }
 
-t('后端四个状态常量与前端 GOAL_STATUS 同集合、同字面量', () => {
+t('后端五个状态常量与前端 GOAL_STATUS 同集合、同字面量', () => {
   const be = backendStatuses()
   const beValues = [...be.values()].sort()
   const feValues = Object.values(GOAL_STATUS).sort()
   assert.deepStrictEqual(feValues, beValues, '状态集合或字面量漂移（后端改名 / 前端漏改）')
   // 键名语义也要对得上
-  assert.deepStrictEqual([...be.keys()].sort(), ['ACTIVE', 'CANCELLED', 'COMPLETED', 'FAILED'])
+  assert.deepStrictEqual([...be.keys()].sort(), ['ACTIVE', 'BLOCKED', 'CANCELLED', 'COMPLETED', 'FAILED'])
 })
 
 t('每个后端状态都有真实中文标签，且终态/活性判据完整覆盖', () => {
@@ -81,6 +83,8 @@ t('前端消费的 DTO 字段在 Goal struct 里都存在（改名即红）', ()
   for (const name of [
     'id', 'session_id', 'objective', 'done_when', 'status', 'turns', 'max_turns',
     'current_run_id', 'report', 'stop_reason', 'created_at', 'updated_at', 'finished_at',
+    // blocked 语义与 token 预算（前端目标条消费）
+    'finish_outcome', 'blocked_count', 'last_blocker', 'token_budget', 'tokens_used',
   ]) {
     assert.ok(fields.has(name), `前端消费的字段 ${name} 在后端 Goal struct 中不存在`)
   }
@@ -88,8 +92,12 @@ t('前端消费的 DTO 字段在 Goal struct 里都存在（改名即红）', ()
 
 t('文本上限与后端 start_handler 同口径', () => {
   const limits = [...src.matchAll(/chars\(\)\.count\(\) > (\d+)/g)].map((m) => Number(m[1]))
-  assert.ok(limits.length >= 2, `解析不到 start_handler 的两处字符上限: ${limits}`)
-  for (const n of limits) assert.equal(n, GOAL_TEXT_LIMIT)
+  assert.ok(limits.length >= 2, `解析不到字符上限: ${limits}`)
+  // goal 文本（objective/done_when）上限一律 8000；唯一允许的另一个值是 blocker 的 1000
+  //（blocker 是一句话阻塞条件，与目标描述不是同一份契约）。
+  const textLimits = limits.filter((n) => n !== 1000)
+  for (const n of textLimits) assert.equal(n, GOAL_TEXT_LIMIT)
+  assert.ok(limits.includes(1000), 'blocker 一句话上限必须是 1000')
 })
 
 let failed = 0

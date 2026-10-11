@@ -839,6 +839,9 @@ struct SettingsDto {
     /// 长期目标轮里 `ask_user_question` 的等待上限（秒，无人值守应远小于普通对话）。
     #[serde(default)]
     goal_ask_timeout_secs: u64,
+    /// 长期目标的 token 预算（0 = 不设限；正数上限 `goal::TOKEN_BUDGET_LIMIT`）。
+    #[serde(default)]
+    goal_token_budget: i64,
 }
 
 /// 一个「模型用途」的视图行。
@@ -1085,6 +1088,7 @@ async fn get_settings(
         ask_timeout_secs: crate::goal::setting_ask_timeout(&state.db),
         goal_max_turns: crate::goal::max_turns_setting(&state.db),
         goal_ask_timeout_secs: crate::goal::setting_goal_ask_timeout(&state.db),
+        goal_token_budget: crate::goal::token_budget_setting(&state.db),
     })
     .into_response()
 }
@@ -1249,6 +1253,9 @@ struct SettingsPut {
     /// 长期目标轮提问超时（秒）。
     #[serde(default)]
     goal_ask_timeout_secs: Option<u64>,
+    /// 长期目标 token 预算（0 = 不设限；负数按 0 处理）。
+    #[serde(default)]
+    goal_token_budget: Option<i64>,
 }
 
 async fn put_settings(State(state): State<SharedState>, Json(req): Json<SettingsPut>) -> Response {
@@ -1319,6 +1326,17 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
                 .db
                 .set_setting(crate::goal::SETTING_GOAL_ASK_TIMEOUT, &clamped.to_string())?;
         }
+        if let Some(budget) = req.goal_token_budget {
+            // 0/负数 = 不设限；正数钳到上限（goal::token_budget_setting 读时同口径）。
+            let clamped = if budget <= 0 {
+                0
+            } else {
+                budget.min(crate::goal::TOKEN_BUDGET_LIMIT as i64)
+            };
+            state
+                .db
+                .set_setting(crate::goal::SETTING_TOKEN_BUDGET, &clamped.to_string())?;
+        }
         Ok(())
     })();
     if let Err(e) = result {
@@ -1388,6 +1406,7 @@ async fn list_tools(
         crate::plan::tool_def_def(),
         crate::finish::tool_def_def(),
         crate::goal::tool_def_def(),
+        crate::goal::status_tool_def(),
     ] {
         if builtin
             .iter()

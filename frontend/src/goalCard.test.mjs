@@ -13,7 +13,8 @@ import { readFileSync } from 'node:fs'
 
 import {
   GOAL_TOOL, GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalTerminal, goalStatusLabel,
-  goalHeading, goalProgressText, goalTitle, goalStopReason, validateGoalInput,
+  goalHeading, goalProgressText, goalBudgetText, formatTokens, blockedCardSubtitle,
+  goalTitle, goalStopReason, validateGoalInput,
 } from './goalCard.js'
 
 /// 去掉注释后再断言：否则注释里提到的字样会让断言假绿（实测过：
@@ -32,13 +33,14 @@ t('工具名与状态字面量是前后端契约', () => {
   // 字面量必须逐字等于后端 `goals.status` 的取值
   assert.deepEqual(GOAL_STATUS, {
     active: 'active', completed: 'completed', failed: 'failed', cancelled: 'cancelled',
+    blocked: 'blocked',
   })
 })
 
 t('活跃/终态判定', () => {
   assert.equal(isGoalActive(active), true)
   assert.equal(isGoalTerminal(active), false)
-  for (const st of ['completed', 'failed', 'cancelled']) {
+  for (const st of ['completed', 'failed', 'cancelled', 'blocked']) {
     assert.equal(isGoalActive({ status: st }), false)
     assert.equal(isGoalTerminal({ status: st }), true)
   }
@@ -46,18 +48,48 @@ t('活跃/终态判定', () => {
   assert.equal(isGoalTerminal(null), false)
 })
 
-t('状态标签覆盖四种取值', () => {
+t('状态标签覆盖五种取值', () => {
   assert.equal(goalStatusLabel('active'), '进行中')
   assert.equal(goalStatusLabel('completed'), '已达成')
   assert.equal(goalStatusLabel('failed'), '失败')
   assert.equal(goalStatusLabel('cancelled'), '已停止')
 })
 
-t('目标条标题（goalHeading）覆盖四种状态', () => {
+t('目标条标题（goalHeading）覆盖五种状态', () => {
   assert.equal(goalHeading('active'), '进行中的目标')
   assert.equal(goalHeading('completed'), '已达成的目标')
   assert.equal(goalHeading('failed'), '未达成的目标')
   assert.equal(goalHeading('cancelled'), '已停止的目标')
+  assert.equal(goalHeading('blocked'), '受阻的目标')
+})
+
+t('blocked 是独立终态：活性判定为否、终态判定为是、标签为「已受阻」', () => {
+  assert.equal(isGoalActive({ status: GOAL_STATUS.blocked }), false)
+  assert.equal(isGoalTerminal({ status: GOAL_STATUS.blocked }), true)
+  assert.equal(goalStatusLabel('blocked'), '已受阻')
+  for (const s of ['completed', 'failed', 'cancelled', 'blocked']) {
+    assert.equal(isGoalTerminal({ status: s }), true)
+  }
+})
+
+t('token 紧凑格式与预算文案', () => {
+  assert.equal(formatTokens(0), '0')
+  assert.equal(formatTokens(999), '999')
+  assert.equal(formatTokens(1234), '1.2k')
+  assert.equal(formatTokens(12_300_000), '12.3M')
+  assert.equal(formatTokens(undefined), '')
+  // 未设预算：目标条不显示预算（避免噪声）
+  assert.equal(goalBudgetText({ token_budget: 0, tokens_used: 100 }), '')
+  assert.equal(goalBudgetText({ token_budget: null }), '')
+  // 设了预算：已用/预算，且已用按 0 兜底（不允许负数）
+  assert.equal(goalBudgetText({ token_budget: 50_000, tokens_used: 12_300 }), 'tokens 12.3k/50k')
+  assert.equal(goalBudgetText({ token_budget: 50_000 }), 'tokens 0/50k')
+})
+
+t('blocked 结论卡副标题带次数（来自工具结果 meta）', () => {
+  assert.equal(blockedCardSubtitle({ blocked_count: 2, blocked_limit: 3 }), '阻塞报告（第 2/3 次，目标继续）')
+  assert.equal(blockedCardSubtitle(null), '阻塞报告')
+  assert.equal(blockedCardSubtitle({ blocked_count: 2 }), '阻塞报告')
 })
 
 t('进度文案：有/缺字段都不编造数字', () => {
@@ -160,11 +192,31 @@ t('目标工具卡接入 toolCards（成功 finish_goal 渲染目标结论卡）
   // 工具名只允许来自 goalCard.js（**唯一来源**）。反向对照：把 toolCards 里的
   // GOAL_TOOL 改回字面量 'finish_goal'，本条即红（防的是「后端改名 → 目标卡静默
   // 退回通用工具行」这类没有报错的漂移；而注释里的字样不应该让断言变绿）。
-  assert.match(cards, /import \{ GOAL_TOOL \} from '\.\/goalCard\.js'/, 'toolCards 必须从 goalCard.js 取工具名')
+  assert.match(cards, /import \{ GOAL_TOOL, .* \} from '\.\/goalCard\.js'/, 'toolCards 必须从 goalCard.js 取工具名')
   const code = stripComments(cards)
   assert.ok(!/['"]finish_goal['"]/.test(code), 'toolCards 不得再写字面量 finish_goal（用 GOAL_TOOL）')
   assert.match(code, /\[GOAL_TOOL\]:/, 'TOOL_META 的键必须取自 GOAL_TOOL')
   assert.match(code, /msg\.tool_name === GOAL_TOOL/, '结论卡分派必须用 GOAL_TOOL')
+})
+
+t('目标工具卡：blocked 结局不得渲染成「目标达成」，按工具结果 outcome 分流', () => {
+  // 防的漂移：blocked 报告（前 2 次阻塞会续跑）若仍挂「目标达成」头，用户会误以为成功。
+  // 反向对照：删掉 outcome 分流，本条即红。
+  const cards = stripComments(readFileSync(new URL('./toolCards.jsx', import.meta.url), 'utf8'))
+  // 必须在**分派处**解析工具结果的 outcome（组件内有同名判断不算——硬编码 outcome='complete'
+  // 时组件判断还在，但 blocked 永远进不来）。
+  assert.match(cards, /meta\?\.outcome === 'blocked'/, '必须按工具结果 meta.outcome 判 blocked')
+  assert.match(cards, /JSON\.parse\(msg\.tool_result\)/, 'outcome 必须解析自工具结果（不是 args）')
+  assert.match(cards, /blockedCardSubtitle\(meta\)/, 'blocked 头部必须走带次数的副标题')
+  assert.match(cards, /goal-conclusion\$\{blocked \? ' blocked'/, 'blocked 卡必须有独立样式类')
+  assert.match(cards, /blockedCardSubtitle/, '必须从 goalCard.js 引入副标题纯函数')
+})
+
+t('目标条展开区显示 token 预算，blocked 终态也能看受阻报告', () => {
+  const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
+  assert.match(card, /goalBudgetText\(goal\)/, '必须用纯函数算预算文案')
+  assert.match(card, /className="gb-budget"/, '预算必须有渲染位')
+  assert.match(card, /GOAL_STATUS\.blocked/, 'blocked 报告可见性判据必须引用状态常量')
 })
 
 t('修改目标对话框：字符上限与后端同源，支持 Esc 取消 / Ctrl+Enter 确认', () => {

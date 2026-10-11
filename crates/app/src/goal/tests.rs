@@ -36,6 +36,12 @@ fn 建表幂等且每会话至多一个活跃目标() {
         consecutive_errors: 0,
         current_run_id: None,
         finish_claimed: 0,
+
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        token_budget: 0,
+        tokens_used: 0,
         report: None,
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
@@ -74,6 +80,12 @@ fn 最新目标查询取最近一条() {
         consecutive_errors: 0,
         current_run_id: None,
         finish_claimed: 0,
+
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        token_budget: 0,
+        tokens_used: 0,
         report: None,
         stop_reason: Some("停止".into()),
         created_at: "2020-01-01T00:00:00Z".into(),
@@ -134,6 +146,12 @@ fn 提问超时按上下文分流且被钳制() {
         consecutive_errors: 0,
         current_run_id: None,
         finish_claimed: 0,
+
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        token_budget: 0,
+        tokens_used: 0,
         report: None,
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
@@ -204,6 +222,12 @@ fn finish_goal写入报告与声明标记() {
         consecutive_errors: 0,
         current_run_id: None,
         finish_claimed: 0,
+
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        token_budget: 0,
+        tokens_used: 0,
         report: None,
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
@@ -253,6 +277,12 @@ fn seeded_active_goal(state: &SharedState, sid: &str, objective: &str, turns: u3
         consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
         finish_claimed: 0,
+
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        token_budget: 0,
+        tokens_used: 0,
         report: None,
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
@@ -409,6 +439,12 @@ async fn 恢复时对已终态当前轮就地推进() {
         consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
         finish_claimed: 0,
+
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        token_budget: 0,
+        tokens_used: 0,
         report: None,
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
@@ -441,6 +477,12 @@ async fn 恢复时对已声明完成的目标归档() {
         consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
         finish_claimed: 1,
+
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        token_budget: 0,
+        tokens_used: 0,
         report: Some("<div>done</div>".into()),
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
@@ -460,7 +502,7 @@ async fn 恢复时对已声明完成的目标归档() {
 
 #[test]
 fn 首轮与续跑提示都含目标与完成标准() {
-    let first = first_round_prompt("修好登录", Some("测试全绿"), 8);
+    let first = first_round_prompt("修好登录", Some("测试全绿"), 8, 0);
     assert!(first.contains("修好登录"));
     assert!(first.contains("测试全绿"));
     assert!(first.contains("finish_goal"));
@@ -469,7 +511,7 @@ fn 首轮与续跑提示都含目标与完成标准() {
         "无人值守必须讲清不要提问"
     );
     // 未给完成标准时如实说明，而不是编造一条
-    assert!(first_round_prompt("x", None, 8).contains("用户未显式给出完成标准"));
+    assert!(first_round_prompt("x", None, 8, 0).contains("用户未显式给出完成标准"));
 
     let mut g = Goal {
         id: "g".into(),
@@ -482,6 +524,12 @@ fn 首轮与续跑提示都含目标与完成标准() {
         consecutive_errors: 0,
         current_run_id: None,
         finish_claimed: 0,
+
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        token_budget: 0,
+        tokens_used: 0,
         report: None,
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
@@ -500,16 +548,555 @@ fn 首轮与续跑提示都含目标与完成标准() {
 }
 
 #[test]
-fn 工具定义声明完成语义与HTML契约() {
+fn 工具定义声明结局语义与HTML契约() {
     let d = tool_def_def();
     assert_eq!(d.name, TOOL_NAME);
-    for needle in ["结束整个目标", "HTML", "finish_goal", "禁止调用"] {
+    for needle in [
+        "complete",
+        "blocked",
+        "HTML",
+        "finish_goal",
+        "禁止调用",
+        "连续",
+    ] {
         assert!(d.description.contains(needle), "描述缺少 {needle}");
     }
     assert_eq!(
         d.parameters["properties"]["report"]["type"],
         serde_json::json!("string")
     );
+    // outcome 是 complete/blocked 枚举；blocker 是可选字符串
+    assert_eq!(
+        d.parameters["properties"]["outcome"]["enum"],
+        serde_json::json!(["complete", "blocked"])
+    );
+    assert_eq!(
+        d.parameters["properties"]["blocker"]["type"],
+        serde_json::json!("string")
+    );
+}
+
+#[test]
+fn 只读状态工具定义无参数且只在目标工具清单出现() {
+    let d = status_tool_def();
+    assert_eq!(d.name, STATUS_TOOL_NAME);
+    assert!(d.description.contains("token"));
+    // 无参数对象：properties 为空
+    assert_eq!(
+        d.parameters["properties"],
+        serde_json::json!({}),
+        "只读查询不得有参数"
+    );
+    // 与 finish_goal 一起进条件性工具清单（goal_active=true 时两者都在）
+    let mut defs = vec![];
+    crate::tool_catalog::append_conditional_defs(&mut defs, &[], false, false, true);
+    let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+    assert!(names.contains(&STATUS_TOOL_NAME));
+    assert!(names.contains(&TOOL_NAME));
+    // 非 goal 轮两个都不下发
+    let mut defs2 = vec![];
+    crate::tool_catalog::append_conditional_defs(&mut defs2, &[], false, false, false);
+    let names2: Vec<&str> = defs2.iter().map(|d| d.name.as_str()).collect();
+    assert!(!names2.contains(&STATUS_TOOL_NAME));
+    assert!(!names2.contains(&TOOL_NAME));
+}
+
+#[test]
+fn 只读状态工具返回目标进度与预算() {
+    let (state, dir) = state_and_dir("goal-status-tool");
+    let sid = new_session(&state, ".");
+    // 无活跃目标：active=false，不报错（模型在普通对话里误调也只得到空状态）
+    let v = execute_status(&state.db, &sid);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["active"], false);
+
+    let mut g = Goal {
+        id: "gs".into(),
+        session_id: sid.clone(),
+        objective: "o".into(),
+        done_when: None,
+        status: STATUS_ACTIVE.into(),
+        turns: 2,
+        max_turns: 9,
+        consecutive_errors: 0,
+        current_run_id: None,
+        finish_claimed: 0,
+        finish_outcome: None,
+        blocked_count: 2,
+        last_blocker: Some("缺权限".into()),
+        report: None,
+        token_budget: 1000,
+        tokens_used: 300,
+        stop_reason: None,
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
+        finished_at: None,
+    };
+    db_insert_goal(&state.db, &g).unwrap();
+    let v = execute_status(&state.db, &sid);
+    assert_eq!(v["active"], true);
+    assert_eq!(v["status"], "active");
+    assert_eq!(v["turns"], 2);
+    assert_eq!(v["max_turns"], 9);
+    assert_eq!(v["blocked_count"], 2);
+    assert_eq!(v["blocked_limit"], MAX_CONSECUTIVE_BLOCKED);
+    assert_eq!(v["last_blocker"], "缺权限");
+    assert_eq!(v["token_budget"], 1000);
+    assert_eq!(v["tokens_used"], 300);
+    assert_eq!(v["token_remaining"], 700);
+
+    // 不设预算时 remaining 为 null（不是 0：0 会被误读成「已耗尽」）
+    g.id = "gs2".into();
+    g.token_budget = 0;
+    g.blocked_count = 0;
+    g.last_blocker = None;
+    db_insert_goal(&state.db, &g).unwrap_err(); // 同会话第二个 active 被索引拒绝——用独立会话
+    let sid2 = new_session(&state, ".");
+    g.id = "gs2".into();
+    g.session_id = sid2.clone();
+    db_insert_goal(&state.db, &g).unwrap();
+    let v2 = execute_status(&state.db, &sid2);
+    assert!(
+        v2["token_remaining"].is_null(),
+        "不设预算时剩余量必须为 null"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// blocked 语义（trae update_goal 口径：同一阻塞连续 3 轮才判 blocked）
+// ---------------------------------------------------------------------------
+
+/// 在**当前线程** runtime 里跑同步闭包：`start`/supervise 内部的 `tokio::spawn` 会被
+/// 调度但闭包无 await 点 → 派生的真实 run 任务**一次都不会 poll**，runtime 丢弃时中止。
+/// 多轮决策测试因此不受后台 agent 任务收尾竞态干扰（否则它会抢先 finalize 测试建的 run）。
+fn scoped<F: FnOnce()>(f: F) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move { f() });
+}
+
+/// 用当前轮 run 已终态的活跃目标，调一次 outcome=blocked 的 finish_goal，
+/// 返回（更新后的 goal, 当前轮 run_id）。
+fn claim_blocked(state: &SharedState, sid: &str, blocker: &str) -> (Goal, String) {
+    let run = state.runs.create(sid, "turn").unwrap();
+    state.db.update_run_status(&run.id, "running").unwrap();
+    state.db.finish_run_or_log(&run.id, "done", None);
+    // 挂一个 active goal 指向这个 run
+    let g = Goal {
+        id: "g-blk".into(),
+        session_id: sid.to_string(),
+        objective: "做事".into(),
+        done_when: None,
+        status: STATUS_ACTIVE.into(),
+        turns: 1,
+        max_turns: 50,
+        consecutive_errors: 0,
+        current_run_id: Some(run.id.clone()),
+        finish_claimed: 0,
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        report: None,
+        token_budget: 0,
+        tokens_used: 0,
+        stop_reason: None,
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
+        finished_at: None,
+    };
+    db_insert_goal(&state.db, &g).unwrap();
+    let v = execute_finish(
+        &state.db,
+        sid,
+        &serde_json::json!({"report": "<div>卡住</div>", "outcome": "blocked", "blocker": blocker}),
+    );
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["outcome"], "blocked");
+    (db_get_goal(&state.db, "g-blk").unwrap().unwrap(), run.id)
+}
+
+/// 把「上一轮 supervice 后建出的新 run」置终态，再以同/新 blocker 声明一次。
+fn blocked_again(state: &SharedState, sid: &str, prev_run: &str, blocker: &str) -> (Goal, String) {
+    // supervise 已在调用之间推进；这里取 goal 当前指向的 run（由调用方先 supervise）。
+    let g = db_get_goal(&state.db, "g-blk").unwrap().unwrap();
+    let new_run = g.current_run_id.clone().unwrap();
+    assert_ne!(new_run, prev_run, "每轮必须是不同的 run");
+    state.db.update_run_status(&new_run, "running").unwrap();
+    state.db.finish_run_or_log(&new_run, "done", None);
+    let v = execute_finish(
+        &state.db,
+        sid,
+        &serde_json::json!({"report": "<div>还是卡</div>", "outcome": "blocked", "blocker": blocker}),
+    );
+    assert_eq!(v["ok"], true);
+    (db_get_goal(&state.db, "g-blk").unwrap().unwrap(), new_run)
+}
+
+#[test]
+fn blocked缺blocker或非法outcome被拒绝() {
+    let (state, dir) = state_and_dir("goal-blk-args");
+    let sid = new_session(&state, ".");
+    let run = state.runs.create(&sid, "t").unwrap();
+    state.db.finish_run_or_log(&run.id, "done", None);
+    let mut g = Goal {
+        id: "g".into(),
+        session_id: sid.clone(),
+        objective: "o".into(),
+        done_when: None,
+        status: STATUS_ACTIVE.into(),
+        turns: 1,
+        max_turns: 5,
+        consecutive_errors: 0,
+        current_run_id: Some(run.id),
+        finish_claimed: 0,
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        report: None,
+        token_budget: 0,
+        tokens_used: 0,
+        stop_reason: None,
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
+        finished_at: None,
+    };
+    db_insert_goal(&state.db, &g).unwrap();
+    // blocked 不给 blocker → 拒绝
+    let v = execute_finish(
+        &state.db,
+        &sid,
+        &serde_json::json!({"report": "x", "outcome": "blocked"}),
+    );
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("blocker"));
+    // 非法 outcome → 拒绝
+    let v = execute_finish(
+        &state.db,
+        &sid,
+        &serde_json::json!({"report": "x", "outcome": "paused"}),
+    );
+    assert_eq!(v["ok"], false);
+    // 拒绝不得落 claim
+    g = db_get_goal(&state.db, "g").unwrap().unwrap();
+    assert_eq!(g.finish_claimed, 0);
+    assert_eq!(g.blocked_count, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 同一阻塞连续两轮续跑第三轮判blocked() {
+    let (state, dir) = state_and_dir("goal-blk-3");
+    let sid = new_session(&state, ".");
+    scoped(|| {
+        // 第 1 轮 blocked
+        let (g1, r1) = claim_blocked(&state, &sid, "  需要管理员权限  ");
+        assert_eq!(g1.blocked_count, 1, "首次报告计数为 1");
+        assert_eq!(g1.last_blocker.as_deref(), Some("需要管理员权限"));
+        supervise(&state, &sid, &r1, "done", None, None);
+        let after1 = db_get_goal(&state.db, "g-blk").unwrap().unwrap();
+        assert_eq!(
+            after1.status, STATUS_ACTIVE,
+            "第 1 次阻塞必须续跑，不得终止"
+        );
+        assert_eq!(after1.finish_claimed, 0, "续跑要清掉本轮 claim");
+        assert_eq!(after1.blocked_count, 1, "计数跨轮保留");
+        assert_eq!(after1.turns, 2);
+
+        // 第 2 轮：同一 blocker（仅空白差异）→ 计数 2，仍续跑
+        let (_g2, r2) = blocked_again(&state, &sid, &r1, "需要管理员权限");
+        let g2b = db_get_goal(&state.db, "g-blk").unwrap().unwrap();
+        assert_eq!(g2b.blocked_count, 2);
+        supervise(&state, &sid, &r2, "done", None, None);
+        let after2 = db_get_goal(&state.db, "g-blk").unwrap().unwrap();
+        assert_eq!(after2.status, STATUS_ACTIVE);
+        assert_eq!(after2.turns, 3);
+
+        // 第 3 轮：同一 blocker → 计数 3 → supervise 判 blocked 终态
+        let (_g3, r3) = blocked_again(&state, &sid, &r2, "需要管理员权限");
+        let g3b = db_get_goal(&state.db, "g-blk").unwrap().unwrap();
+        assert_eq!(g3b.blocked_count, 3);
+        supervise(&state, &sid, &r3, "done", None, None);
+        let fin = db_get_goal(&state.db, "g-blk").unwrap().unwrap();
+        assert_eq!(
+            fin.status, STATUS_BLOCKED,
+            "连续 3 轮同一阻塞必须判 blocked"
+        );
+        assert!(fin.finished_at.is_some());
+        assert!(fin
+            .stop_reason
+            .as_deref()
+            .unwrap()
+            .contains("需要管理员权限"));
+        assert!(
+            active_for_session(&state.db, &sid).is_none(),
+            "终态后无活跃目标"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 阻塞条件变化时计数重置为1() {
+    let (state, dir) = state_and_dir("goal-blk-change");
+    let sid = new_session(&state, ".");
+    scoped(|| {
+        let (_g1, r1) = claim_blocked(&state, &sid, "缺依赖 A");
+        supervise(&state, &sid, &r1, "done", None, None);
+        // 第二轮换了 blocker → 计数重置为 1，不允许直接累到 2
+        let (g2, r2) = blocked_again(&state, &sid, &r1, "缺依赖 B（完全不同的条件）");
+        assert_eq!(g2.blocked_count, 1, "新阻塞条件必须重新计数");
+        assert_eq!(
+            g2.last_blocker.as_deref(),
+            Some("缺依赖 B（完全不同的条件）")
+        );
+        supervise(&state, &sid, &r2, "done", None, None);
+        let after = db_get_goal(&state.db, "g-blk").unwrap().unwrap();
+        assert_eq!(after.status, STATUS_ACTIVE, "换条件后远未到 3 轮，必须继续");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 正常推进轮清零阻塞计数() {
+    let (state, dir) = state_and_dir("goal-blk-reset");
+    let sid = new_session(&state, ".");
+    scoped(|| {
+        let (_g1, r1) = claim_blocked(&state, &sid, "条件 X");
+        supervise(&state, &sid, &r1, "done", None, None);
+        assert_eq!(
+            db_get_goal(&state.db, "g-blk")
+                .unwrap()
+                .unwrap()
+                .blocked_count,
+            1
+        );
+        // 下一轮正常收尾（没有 finish_goal）：supervise 的 done 分支清零
+        let g = db_get_goal(&state.db, "g-blk").unwrap().unwrap();
+        let r2 = g.current_run_id.clone().unwrap();
+        state.db.update_run_status(&r2, "running").unwrap();
+        state
+            .db
+            .finish_run_or_log(&r2, "done", Some("本轮取得进展"));
+        supervise(&state, &sid, &r2, "done", Some("本轮取得进展"), None);
+        let after = db_get_goal(&state.db, "g-blk").unwrap().unwrap();
+        assert_eq!(after.blocked_count, 0, "推进轮必须清零阻塞计数");
+        assert!(after.last_blocker.is_none());
+        assert_eq!(after.status, STATUS_ACTIVE);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn blocked续跑提示含次数与换做法要求() {
+    let mut g = Goal {
+        id: "g".into(),
+        session_id: "s".into(),
+        objective: "修好登录".into(),
+        done_when: None,
+        status: STATUS_ACTIVE.into(),
+        turns: 2,
+        max_turns: 8,
+        consecutive_errors: 0,
+        current_run_id: None,
+        finish_claimed: 1,
+        finish_outcome: Some("blocked".into()),
+        blocked_count: 2,
+        last_blocker: Some("需要管理员权限".into()),
+        report: Some("<div>已试过 A/B</div>".into()),
+        token_budget: 0,
+        tokens_used: 0,
+        stop_reason: None,
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
+        finished_at: None,
+    };
+    let p = continuation_prompt(
+        &g,
+        "blocked",
+        Some("<div>已试过 A/B</div>"),
+        Some("需要管理员权限"),
+    );
+    assert!(p.contains("连续第 2/3 轮"));
+    assert!(p.contains("需要管理员权限"));
+    assert!(p.contains("换一种"));
+    // 预算行：预算 0 时不应出现
+    assert!(!p.contains("Token 预算"));
+    g.token_budget = 100_000;
+    g.tokens_used = 25_000;
+    let p2 = continuation_prompt(&g, "blocked", None, Some("x"));
+    assert!(p2.contains("Token 预算"));
+    assert!(p2.contains("剩余约 75000"));
+    // 首轮提示在有预算时也要带预算行
+    let first = first_round_prompt("o", None, 8, 100_000);
+    assert!(first.contains("Token 预算"));
+    let first0 = first_round_prompt("o", None, 8, 0);
+    assert!(!first0.contains("Token 预算"));
+}
+
+#[test]
+fn token预算设置解析与快照() {
+    let (state, dir) = state_and_dir("goal-budget-set");
+    assert_eq!(token_budget_setting(&state.db), 0, "默认不设限");
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "50000").unwrap();
+    assert_eq!(token_budget_setting(&state.db), 50_000);
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "0").unwrap();
+    assert_eq!(token_budget_setting(&state.db), 0);
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "-5").unwrap();
+    assert_eq!(token_budget_setting(&state.db), 0, "负数视为不设限");
+    state
+        .db
+        .set_setting(SETTING_TOKEN_BUDGET, "999999999999")
+        .unwrap();
+    assert_eq!(
+        token_budget_setting(&state.db),
+        TOKEN_BUDGET_LIMIT as i64,
+        "超上限被钳制"
+    );
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "abc").unwrap();
+    assert_eq!(token_budget_setting(&state.db), 0, "坏值视为不设限");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn token预算耗尽时不再续跑() {
+    let (state, dir) = state_and_dir("goal-budget-run");
+    let sid = new_session(&state, ".");
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
+    scoped(|| {
+        // 直接 start：首轮 run 已建（未产生 usage）；把首轮 run 置终态并写入 120 tokens 的
+        // assistant 消息（created_at 在 goal 创建之后），supervise 应判预算耗尽。
+        let goal = start(&state, &sid, "做事", None).unwrap();
+        assert_eq!(goal.token_budget, 100, "预算开启时快照进 goal 行");
+        let run_id = goal.current_run_id.clone().unwrap();
+        state.db.update_run_status(&run_id, "running").unwrap();
+        state.db.finish_run_or_log(&run_id, "done", None);
+        let now = crate::clock::now_rfc3339();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO messages(session_id, role, content, total_tokens, created_at) \
+                 VALUES(?1,'assistant','本轮回复',120,?2)",
+                rusqlite::params![sid, now],
+            )
+            .unwrap();
+        supervise(&state, &sid, &run_id, "done", Some("做了一点"), None);
+        let after = db_get_goal(&state.db, &goal.id).unwrap().unwrap();
+        assert_eq!(after.status, STATUS_FAILED, "预算耗尽应判 failed");
+        assert!(after.stop_reason.as_deref().unwrap().contains("token 预算"));
+        assert_eq!(after.tokens_used, 120, "用量要落 goal 行");
+        // 不得再建新 run
+        assert_eq!(after.current_run_id.as_deref(), Some(run_id.as_str()));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn goal旧表补列迁移幂等() {
+    let (state, dir) = state_and_dir("goal-migrate");
+    // ensure_schema 在 state_and_dir 已调过一次（含新列）；再调不得报错（幂等）。
+    ensure_schema(&state.db).unwrap();
+    // 新列必须存在且可写
+    let sid = new_session(&state, ".");
+    let mut g = Goal {
+        id: "gm".into(),
+        session_id: sid,
+        objective: "o".into(),
+        done_when: None,
+        status: STATUS_ACTIVE.into(),
+        turns: 1,
+        max_turns: 5,
+        consecutive_errors: 0,
+        current_run_id: None,
+        finish_claimed: 0,
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        report: None,
+        token_budget: 123,
+        tokens_used: 45,
+        stop_reason: None,
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
+        finished_at: None,
+    };
+    db_insert_goal(&state.db, &g).unwrap();
+    let back = db_get_goal(&state.db, "gm").unwrap().unwrap();
+    assert_eq!(back.token_budget, 123);
+    assert_eq!(back.tokens_used, 45);
+    g.id = "gm2".into();
+    g.status = "completed".into();
+    g.finished_at = Some(crate::clock::now_rfc3339());
+    db_insert_goal(&state.db, &g).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 真正的旧库迁移：手建**旧版** goals 表（2026-10-11 加列之前的 15 列）并写入一行，
+/// 再调 ensure_schema —— 必须自动补齐新列，旧行以默认值读出，且之后能正常更新。
+///
+/// 为什么不能只测幂等：在已是新表的库上调两次 ensure_schema，即使 ALTER 分支写错了
+/// （列名/默认值错误）也永远走「duplicate column」容错，测试照样绿——那是假护栏。
+#[test]
+fn goal旧版表自动补齐新列且默认值正确() {
+    let (state, dir) = crate::test_support::state("goal-migrate-old");
+    // 旧表：无 finish_outcome/blocked_count/last_blocker/token_budget/tokens_used
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE goals(
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                done_when TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                turns INTEGER NOT NULL DEFAULT 1,
+                max_turns INTEGER NOT NULL,
+                consecutive_errors INTEGER NOT NULL DEFAULT 0,
+                current_run_id TEXT,
+                finish_claimed INTEGER NOT NULL DEFAULT 0,
+                report TEXT,
+                stop_reason TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+            CREATE UNIQUE INDEX idx_goals_one_active ON goals(session_id) WHERE status='active';
+            INSERT INTO goals(id, session_id, objective, status, turns, max_turns,
+                consecutive_errors, created_at, updated_at)
+            VALUES('old1','s-old','旧目标','active',1,50,0,'2026-10-10T10:00:00+08:00','2026-10-10T10:00:00+08:00');",
+        )
+        .unwrap();
+
+    ensure_schema(&state.db).unwrap();
+
+    // 旧行经新 SELECT 读出：五个新列取默认（blocked 计数 0、预算 0=不限、用量 0）
+    let g = db_get_goal(&state.db, "old1").unwrap().unwrap();
+    assert_eq!(g.objective, "旧目标");
+    assert_eq!(g.finish_outcome, None);
+    assert_eq!(g.blocked_count, 0);
+    assert_eq!(g.last_blocker, None);
+    assert_eq!(g.token_budget, 0);
+    assert_eq!(g.tokens_used, 0);
+
+    // 迁移后全量回写必须工作（新列一并 UPDATE，不报「列不存在」）
+    let mut g = g;
+    g.token_budget = 5000;
+    g.tokens_used = 12;
+    g.blocked_count = 1;
+    g.last_blocker = Some("旧库阻塞".into());
+    db_save_goal(&state.db, &g).unwrap();
+    let back = db_get_goal(&state.db, "old1").unwrap().unwrap();
+    assert_eq!(back.token_budget, 5000);
+    assert_eq!(back.tokens_used, 12);
+    assert_eq!(back.blocked_count, 1);
+    assert_eq!(back.last_blocker.as_deref(), Some("旧库阻塞"));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +1116,11 @@ fn insert_goal(state: &SharedState, sid: &str, id: &str, status: &str) -> String
         consecutive_errors: 0,
         current_run_id: None,
         finish_claimed: if status == "completed" { 1 } else { 0 },
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        token_budget: 0,
+        tokens_used: 0,
         report: None,
         stop_reason: if status == "active" {
             None
@@ -606,6 +1198,11 @@ fn 删除进行中目标后行消失且可再开新目标() {
             consecutive_errors: 0,
             current_run_id: None,
             finish_claimed: 0,
+            finish_outcome: None,
+            blocked_count: 0,
+            last_blocker: None,
+            token_budget: 0,
+            tokens_used: 0,
             report: None,
             stop_reason: None,
             created_at: crate::clock::now_rfc3339(),

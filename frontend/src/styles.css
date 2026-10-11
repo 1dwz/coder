@@ -2703,6 +2703,10 @@ button.pk-foot:hover { color: var(--accent); }
 .goal-bar.status-active { border-color: rgba(var(--accent-2-rgb), .45); }
 .goal-bar.status-completed { border-color: rgba(var(--ok-rgb), .4); }
 .goal-bar.status-failed { border-color: rgba(var(--danger-rgb), .4); }
+/* blocked：模型连续 3 轮同一阻塞——既不是成功也不是基础设施故障，用警告色区分。 */
+.goal-bar.status-blocked { border-color: rgba(var(--warn-rgb), .55); }
+.status-blocked .gb-ico { color: var(--warn); }
+.status-blocked .gb-reason { color: var(--warn); }
 /* 首行：靶心 + 状态标题 + 目标摘要（单行省略）+ 操作按钮组。
    摘要 `.gb-sum` 是唯一可伸缩项（`flex:1 1 0` + `min-width:0`，与旧版 .gb-title 同
    一条排版教训：basis auto 时假想主尺寸是整段目标宽度，会把按钮挤出卡片）。
@@ -2739,6 +2743,7 @@ button.pk-foot:hover { color: var(--accent); }
 .gb-objective { color: var(--text); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .gb-meta { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .gb-progress { color: var(--text-faint); font-size: 12px; white-space: nowrap; }
+.gb-budget { color: var(--text-faint); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 /* 本轮活性：目标可以跑几十轮，用户要能一眼看出「它活着」而不是界面卡住。
    收起态只显一个小点（省地方，title 带完整说明）；展开态显「本轮进行中」。 */
 .gb-live { display: inline-flex; align-items: center; gap: 5px; color: var(--accent); font-size: 12px; white-space: nowrap; }
@@ -2765,6 +2770,9 @@ button.pk-foot:hover { color: var(--accent); }
   background: linear-gradient(180deg, rgba(var(--accent-2-rgb), .1), transparent 45%), var(--panel);
 }
 .goal-conclusion .conclusion-head .ico { color: var(--accent); }
+/* blocked 结局卡：受阻报告用警告色，头部措辞已是「阻塞报告」，不能再用达成配色。 */
+.goal-conclusion.blocked { border-color: rgba(var(--warn-rgb), .5); }
+.goal-conclusion.blocked .conclusion-head .ico { color: var(--warn); }
 
 /* 「修改目标」模态（.modal-mask/.modal/.btn 复用全局对话框样式，这里只管本模态特有部分）。 */
 .goal-edit-modal { max-width: 580px; }

@@ -1994,6 +1994,7 @@ async fn 设置写入支持子代理模型且省略即不动() {
             ask_timeout_secs: None,
             goal_max_turns: None,
             goal_ask_timeout_secs: None,
+            goal_token_budget: None,
         }),
     )
     .await;
@@ -2012,6 +2013,7 @@ async fn 设置写入支持子代理模型且省略即不动() {
             ask_timeout_secs: None,
             goal_max_turns: None,
             goal_ask_timeout_secs: None,
+            goal_token_budget: None,
         }),
     )
     .await;
@@ -2034,6 +2036,7 @@ async fn 设置写入支持子代理模型且省略即不动() {
             ask_timeout_secs: None,
             goal_max_turns: None,
             goal_ask_timeout_secs: None,
+            goal_token_budget: None,
         }),
     )
     .await;

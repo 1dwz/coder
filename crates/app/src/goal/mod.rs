@@ -63,12 +63,21 @@ pub const STATUS_ACTIVE: &str = "active";
 pub const STATUS_COMPLETED: &str = "completed";
 pub const STATUS_FAILED: &str = "failed";
 pub const STATUS_CANCELLED: &str = "cancelled";
+/// 模型连续 [`MAX_CONSECUTIVE_BLOCKED`] 轮报告**同一个阻塞条件**后的终态（对齐 trae
+/// `update_goal(status:"blocked")` 的口径：受阻不是失败的兜底标签，而是独立终态）。
+pub const STATUS_BLOCKED: &str = "blocked";
 
 /// goal 轮默认的轮数上限。
 pub const DEFAULT_MAX_TURNS: u32 = 50;
 /// goal 轮数上限的设置键与取值范围。
 pub const SETTING_MAX_TURNS: &str = "goal_max_turns";
 pub const MAX_TURNS_LIMIT: u32 = 500;
+/// 同一阻塞条件连续报告多少轮即判 blocked（trae 口径：3 轮）。
+pub const MAX_CONSECUTIVE_BLOCKED: u32 = 3;
+/// token 预算设置键（0 = 不设限；开启时快照，与轮数上限同口径）。
+pub const SETTING_TOKEN_BUDGET: &str = "goal_token_budget";
+/// token 预算上限（10 亿）：防止手填一个把比较撑爆的数字。
+pub const TOKEN_BUDGET_LIMIT: u64 = 1_000_000_000;
 /// goal 轮内提问的默认超时（秒）。
 pub const DEFAULT_GOAL_ASK_TIMEOUT_SECS: u64 = 120;
 pub const SETTING_GOAL_ASK_TIMEOUT: &str = "goal_ask_timeout_secs";
@@ -111,11 +120,23 @@ pub struct Goal {
     /// 当前轮的 run id（终态后保留最后一轮的值）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub current_run_id: Option<String>,
-    /// 模型已调用 finish_goal（=1）：下一轮 run 收尾时归档为 completed。
+    /// 模型已调用 finish_goal（=1）：下一轮 run 收尾时按 `finish_outcome` 归档或续跑。
     pub finish_claimed: i64,
+    /// 本轮声明的结局：NULL=未声明 / `"complete"` / `"blocked"`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finish_outcome: Option<String>,
+    /// 连续报告**同一阻塞条件**的轮数（正常推进轮清零；换了阻塞条件重置为 1）。
+    pub blocked_count: u32,
+    /// 最近一次报告的阻塞条件（规范化文本；用于判「同一条件」与续跑提示）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_blocker: Option<String>,
     /// 最终报告（finish_goal 的 report，HTML 结论卡）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
+    /// token 预算（开启时快照；0 = 不设限）。
+    pub token_budget: i64,
+    /// 本目标截至上一轮收尾已消耗的 tokens（会话内 goal 创建后的真实 usage 合计）。
+    pub tokens_used: i64,
     /// 终态原因（completed 时为 None）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
@@ -134,6 +155,9 @@ fn new_goal_id() -> String {
 
 /// 建 goals 表（幂等）。部分唯一索引保证每会话至多一个活跃 goal——
 /// 与 runs 的 `idx_runs_one_active` 同一手法，把「单活跃」从约定升级为库级事实。
+///
+/// 旧库补列走表内的 `ALTER TABLE ... ADD COLUMN`（SQLite 无 IF NOT EXISTS，
+/// 以 `duplicate column name` 识别「列已存在」，与 `db::add_column_if_missing` 同手法）。
 pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
     db.lock()?.execute_batch(
         "CREATE TABLE IF NOT EXISTS goals(
@@ -147,7 +171,12 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
             consecutive_errors INTEGER NOT NULL DEFAULT 0,
             current_run_id TEXT,
             finish_claimed INTEGER NOT NULL DEFAULT 0,
+            finish_outcome TEXT,
+            blocked_count INTEGER NOT NULL DEFAULT 0,
+            last_blocker TEXT,
             report TEXT,
+            token_budget INTEGER NOT NULL DEFAULT 0,
+            tokens_used INTEGER NOT NULL DEFAULT 0,
             stop_reason TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -156,12 +185,27 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_one_active
             ON goals(session_id) WHERE status='active';",
     )?;
+    // 旧库迁移（2026-10-11 blocked 语义 + token 预算时新增）：逐列补，已存在则忽略。
+    for ddl in [
+        "ALTER TABLE goals ADD COLUMN finish_outcome TEXT",
+        "ALTER TABLE goals ADD COLUMN blocked_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE goals ADD COLUMN last_blocker TEXT",
+        "ALTER TABLE goals ADD COLUMN token_budget INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE goals ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0",
+    ] {
+        if let Err(e) = db.lock()?.execute_batch(ddl) {
+            if !e.to_string().contains("duplicate column name") {
+                return Err(anyhow::anyhow!("goals 表迁移失败（{ddl}）: {e}"));
+            }
+        }
+    }
     Ok(())
 }
 
 const GOAL_COLS: &str = "id, session_id, objective, done_when, status, turns, max_turns, \
-                         consecutive_errors, current_run_id, finish_claimed, report, stop_reason, \
-                         created_at, updated_at, finished_at";
+                         consecutive_errors, current_run_id, finish_claimed, finish_outcome, \
+                         blocked_count, last_blocker, report, token_budget, tokens_used, \
+                         stop_reason, created_at, updated_at, finished_at";
 
 fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
     Ok(Goal {
@@ -175,11 +219,16 @@ fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         consecutive_errors: r.get::<_, i64>(7)? as u32,
         current_run_id: r.get(8)?,
         finish_claimed: r.get(9)?,
-        report: r.get(10)?,
-        stop_reason: r.get(11)?,
-        created_at: r.get(12)?,
-        updated_at: r.get(13)?,
-        finished_at: r.get(14)?,
+        finish_outcome: r.get(10)?,
+        blocked_count: r.get::<_, i64>(11)? as u32,
+        last_blocker: r.get(12)?,
+        report: r.get(13)?,
+        token_budget: r.get(14)?,
+        tokens_used: r.get(15)?,
+        stop_reason: r.get(16)?,
+        created_at: r.get(17)?,
+        updated_at: r.get(18)?,
+        finished_at: r.get(19)?,
     })
 }
 
@@ -216,9 +265,10 @@ pub fn latest_for_session(db: &Db, session_id: &str) -> anyhow::Result<Option<Go
 fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
     db.lock()?.execute(
         "INSERT INTO goals(id, session_id, objective, done_when, status, turns, max_turns, \
-         consecutive_errors, current_run_id, finish_claimed, report, stop_reason, \
+         consecutive_errors, current_run_id, finish_claimed, finish_outcome, blocked_count, \
+         last_blocker, report, token_budget, tokens_used, stop_reason, \
          created_at, updated_at, finished_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         rusqlite::params![
             g.id,
             g.session_id,
@@ -230,7 +280,12 @@ fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.consecutive_errors as i64,
             g.current_run_id,
             g.finish_claimed,
+            g.finish_outcome,
+            g.blocked_count as i64,
+            g.last_blocker,
             g.report,
+            g.token_budget,
+            g.tokens_used,
             g.stop_reason,
             g.created_at,
             g.updated_at,
@@ -244,8 +299,9 @@ fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
 fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
     db.lock()?.execute(
         "UPDATE goals SET status=?2, turns=?3, max_turns=?4, consecutive_errors=?5, \
-         current_run_id=?6, finish_claimed=?7, report=?8, stop_reason=?9, updated_at=?10, \
-         finished_at=?11 WHERE id=?1",
+         current_run_id=?6, finish_claimed=?7, finish_outcome=?8, blocked_count=?9, \
+         last_blocker=?10, report=?11, token_budget=?12, tokens_used=?13, stop_reason=?14, \
+         updated_at=?15, finished_at=?16 WHERE id=?1",
         rusqlite::params![
             g.id,
             g.status,
@@ -254,7 +310,12 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.consecutive_errors as i64,
             g.current_run_id,
             g.finish_claimed,
+            g.finish_outcome,
+            g.blocked_count as i64,
+            g.last_blocker,
             g.report,
+            g.token_budget,
+            g.tokens_used,
             g.stop_reason,
             g.updated_at,
             g.finished_at
@@ -293,6 +354,41 @@ fn setting_u64(db: &Db, key: &str, default: u64) -> u64 {
 /// 轮数上限（开启时刻读取；范围钳制在 1..=MAX_TURNS_LIMIT）。
 pub fn max_turns_setting(db: &Db) -> u32 {
     setting_u64(db, SETTING_MAX_TURNS, DEFAULT_MAX_TURNS as u64).min(MAX_TURNS_LIMIT as u64) as u32
+}
+
+/// token 预算（开启时刻快照；0 = 不设限；正数钳制在 1..=TOKEN_BUDGET_LIMIT）。
+/// 坏值/0 一律视为不设限（宽容：设置坏了不该让所有目标秒判失败）。
+pub fn token_budget_setting(db: &Db) -> i64 {
+    let raw = db
+        .get_setting(SETTING_TOKEN_BUDGET)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    match raw.trim().parse::<i64>() {
+        Ok(v) if v > 0 => v.min(TOKEN_BUDGET_LIMIT as i64),
+        _ => 0,
+    }
+}
+
+/// 目标自创建以来消耗的 tokens：会话内 `created_at >= goal.created_at` 的消息
+/// `total_tokens` 合计（真实 LLM usage；无 usage 的消息计 0）。
+///
+/// 为什么按时间而不是按 run 关联：`messages` 表没有 run_id 列；而 goal 活跃期间拥有
+/// 会话活跃位（队列顺延），goal 创建之后的 LLM 流量都属于这个目标。goal 终态后本函数
+/// 不再被调用（推进只发生在活跃期）。时间戳全库同口径（本地偏移 RFC3339，见 clock 模块），
+/// 字符串比较即时间比较。
+fn tokens_used_since(db: &Db, session_id: &str, since: &str) -> i64 {
+    let conn = match db.lock() {
+        Ok(c) => c,
+        Err(_) => return 0,
+    };
+    conn.query_row(
+        "SELECT COALESCE(SUM(total_tokens), 0) FROM messages \
+         WHERE session_id=?1 AND created_at>=?2",
+        rusqlite::params![session_id, since],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
 }
 
 /// 普通对话提问超时（秒），已钳制到允许范围（设置页展示与保存共用同一口径）。
@@ -345,8 +441,35 @@ fn report_format_contract() -> String {
         .into()
 }
 
+/// finish_goal 的结局取值（工具参数 `outcome` 的合法值）。
+const OUTCOME_COMPLETE: &str = "complete";
+const OUTCOME_BLOCKED: &str = "blocked";
+
+/// 规范化阻塞条件文本：去首尾空白、折叠连续空白。用于判「连续两轮是否同一个阻塞」——
+/// 不做语义相似度（没有 embedding，也不该有），只消除标点空白级别的伪差异。
+fn normalize_blocker(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// token 预算行（预算为 0 时为空串）：让模型每轮都知道还剩多少，而不是到超额才收到终止通知。
+fn budget_line(used: i64, budget: i64) -> String {
+    if budget <= 0 {
+        return String::new();
+    }
+    let remaining = (budget - used).max(0);
+    format!(
+        "- Token 预算：已用约 {used} / {budget}（剩余约 {remaining}）。预算在两轮之间检查，\
+         耗尽即判失败——优先做高价值的增量，避免重复读取/重复试探。\n"
+    )
+}
+
 /// 首轮提示（POST goal 时作为 run 的 user 消息）。
-fn first_round_prompt(objective: &str, done_when: Option<&str>, max_turns: u32) -> String {
+fn first_round_prompt(
+    objective: &str,
+    done_when: Option<&str>,
+    max_turns: u32,
+    token_budget: i64,
+) -> String {
     format!(
         "【长期目标 · 第 1 轮】（最多 {max_turns} 轮）\n\
          \n\
@@ -360,15 +483,20 @@ fn first_round_prompt(objective: &str, done_when: Option<&str>, max_turns: u32) 
          - 先评估目标与现状，列出要做的增量，再逐项实现并验证（跑测试 / 构建 / 实际调用）；\
          每轮做**实际推进**。\n\
          - 本轮结束时正常收尾即可（调用 finish_task 或给出阶段性总结）；下一轮会自动开始。\n\
-         - **目标已达成时调用 `finish_goal` 提交最终报告**——它是目标完成与交付的唯一出口。\
+         {budget}\
+         - **目标已达成时调用 `finish_goal`（outcome 默认 complete）提交最终报告**——它是目标完成与交付的唯一出口。\
          {contract}\n\
-         - 确认无法推进（被阻塞 / 需求矛盾 / 外部依赖缺失）时也调用 finish_goal，\
-         在报告中说明阻塞原因与已尝试的办法——这比空转更接近目标。\n\
+         - 确认被某个条件卡住、本轮确实无法推进时，调用 `finish_goal` 并传 \
+         `outcome=\"blocked\"`、`blocker=一句话阻塞条件`、`report=已尝试的办法与证据`。\
+         阻塞**不会**立即终止：同一 blocker 连续 {block_limit} 轮才会判 blocked，\
+         期间宿主会要求你换一种做法。不要用 blocked 逃避困难，也不要每轮换个说法重复同一阻塞。\n\
          - 无人值守：**不要调用 ask_user_question**（用户不在场，提问只会白等超时）。\
          需要人拍板的事项按合理默认自行决策，并在 finish_goal 报告的「未验证项与假设」里如实列出。",
         objective = objective.trim(),
         dw = done_when_text(done_when),
         contract = report_format_contract(),
+        budget = budget_line(0, token_budget),
+        block_limit = MAX_CONSECUTIVE_BLOCKED,
     )
 }
 
@@ -385,6 +513,23 @@ fn continuation_prompt(
             format!(
                 "上一轮以**失败**收尾：{reason}。请分析原因并换一种做法继续；\
                  同样的做法再失败一次将终止整个目标。"
+            )
+        }
+        "blocked" => {
+            let blocker = last_error.unwrap_or("（未说明阻塞条件）");
+            format!(
+                "你在上一轮调用 finish_goal 报告了**阻塞**：{blocker}\n\
+                 这是连续第 {n}/{limit} 轮报告**同一个阻塞条件**。目标尚未终止——\
+                 同一 blocker 连续 {limit} 轮才判 blocked。本轮你必须：\n\
+                 1. 复盘已尝试的办法，换一种**实质不同**的路径（换工具、换实现思路、降级方案、\
+                 自行按合理默认拍板）；\n\
+                 2. 如果发现其实能推进，就继续做实际工作，本轮结束时**不要**调用 finish_goal；\n\
+                 3. 只有确认仍然完全无路可走时，才再次以 outcome=blocked 收尾（blocker 必须还是\
+                 同一条件；条件变了计数重新开始，如实写新条件）。\n\
+                 上一轮阻塞报告（截断）：\n{}",
+                crate::text::truncate_chars(last_output.unwrap_or(""), LAST_ROUND_EXCERPT_CHARS),
+                n = goal.blocked_count,
+                limit = MAX_CONSECUTIVE_BLOCKED,
             )
         }
         _ => {
@@ -410,10 +555,11 @@ fn continuation_prompt(
          # 上一轮结果\n{last}\n\
          \n\
          # 指令\n\
-         目标尚未完成（上一轮没有调用 finish_goal）。继续推进：接着上一轮的结果做下一步\
+         目标尚未完成（上一轮没有以 complete 收尾）。继续推进：接着上一轮的结果做下一步\
          实际工作，**不要重复已完成的部分**。\n\
-         - 目标已达成时调用 `finish_goal` 提交最终报告（唯一完成出口）。{contract}\n\
-         - 无法推进时也调用 finish_goal，在报告中说明阻塞原因与已尝试的办法。\n\
+         {budget}\
+         - 目标已达成时调用 `finish_goal`（outcome=complete）提交最终报告（唯一完成出口）。{contract}\n\
+         - 无法推进时按 outcome=blocked 收尾（blocker 写清阻塞条件，同一条件连续 {block_limit} 轮才终止）。\n\
          - 无人值守：不要调用 ask_user_question；需要拍板的事项自行决策并写进报告的\
          「未验证项与假设」。",
         turns = goal.turns,
@@ -422,6 +568,8 @@ fn continuation_prompt(
         dw = done_when_text(goal.done_when.as_deref()),
         last = last,
         contract = report_format_contract(),
+        budget = budget_line(goal.tokens_used, goal.token_budget),
+        block_limit = MAX_CONSECUTIVE_BLOCKED,
     )
 }
 
@@ -455,16 +603,15 @@ pub fn start(
     if let Some(value) = &resolved.lock_to {
         state.db.lock_session_mode(session_id, value.as_deref())?;
     }
-    // 先建 run（占用活跃位；会话忙或库故障在此暴露），成功后才建 goal——
-    // 反过来会出现「goal 已 active 但没有首轮 run」的死状态。
-    // 开启时刻读一次轮数上限并快照进 goal 行与首轮提示（之后改设置不影响进行中的 goal）。
+    // 开启时刻读一次轮数上限与 token 预算并快照进 goal 行与首轮提示（之后改设置不影响进行中的 goal）。
     let max_turns = max_turns_setting(&state.db);
-    let prompt = first_round_prompt(objective, done_when, max_turns);
+    let token_budget = token_budget_setting(&state.db);
+    let ts = crate::clock::now_rfc3339();
+    let prompt = first_round_prompt(objective, done_when, max_turns, token_budget);
     let run =
         state
             .runs
             .create_with_mode(session_id, &prompt, resolved.effective.as_deref(), None)?;
-    let ts = crate::clock::now_rfc3339();
     let goal = Goal {
         id: new_goal_id(),
         session_id: session_id.to_string(),
@@ -479,7 +626,12 @@ pub fn start(
         consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
         finish_claimed: 0,
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
         report: None,
+        token_budget,
+        tokens_used: 0,
         stop_reason: None,
         created_at: ts.clone(),
         updated_at: ts,
@@ -497,6 +649,7 @@ pub fn start(
         session = %session_id,
         run = %run.id,
         max_turns = goal.max_turns,
+        token_budget = goal.token_budget,
         "长期目标已开启"
     );
     crate::agent::spawn_run(state.clone(), run.id.clone(), true);
@@ -544,9 +697,9 @@ pub fn supervise(
     })() else {
         return;
     };
-    // 模型已提交完成报告：归档（即使这一轮随后被取消，report 已是既成交付物）。
+    // 模型已调用 finish_goal：按声明的结局分流。
     if goal.finish_claimed == 1 {
-        finish_goal_state(state, &mut goal, STATUS_COMPLETED, None);
+        settle_claimed(state, &mut goal);
         return;
     }
     match run_status {
@@ -575,16 +728,55 @@ pub fn supervise(
                 errors = goal.consecutive_errors,
                 "目标上一轮失败，带着失败原因续跑一次"
             );
+            // 基础设施失败既不算推进也不算重复阻塞：blocked_count 保持不变。
             advance(state, &mut goal, "error", last_output, last_error);
         }
         _ => {
             goal.consecutive_errors = 0;
-            advance(state, &mut goal, "done", last_output, last_error);
+            // 正常收尾的一轮代表模型在推进：上一轮的阻塞计数作废。
+            goal.blocked_count = 0;
+            goal.last_blocker = None;
+            advance(state, &mut goal, "done", last_output, None);
         }
     }
 }
 
-/// 推进到下一轮：轮数 +1 → 超限判 failed → 建续跑 run → 更新 goal。
+/// 处理「本轮模型调用了 finish_goal」后的归属：complete 归档；blocked 按连续轮次
+/// 判终态或续跑。计数在 [`execute_finish`] 已按「同一阻塞条件」累加好，这里只决策。
+fn settle_claimed(state: &SharedState, goal: &mut Goal) {
+    if goal.finish_outcome.as_deref() == Some(OUTCOME_BLOCKED) {
+        if goal.blocked_count >= MAX_CONSECUTIVE_BLOCKED {
+            let blocker = goal.last_blocker.as_deref().unwrap_or("（未说明阻塞条件）");
+            let reason = format!(
+                "连续 {} 轮报告同一阻塞条件，目标终止：{blocker}",
+                goal.blocked_count
+            );
+            finish_goal_state(state, goal, STATUS_BLOCKED, Some(&reason));
+            return;
+        }
+        tracing::warn!(
+            goal = %goal.id,
+            blocked = goal.blocked_count,
+            limit = MAX_CONSECUTIVE_BLOCKED,
+            "目标报告阻塞但未达连续上限，要求换做法续跑"
+        );
+        let blocker = goal.last_blocker.clone();
+        let blocked_report = goal.report.clone();
+        advance(
+            state,
+            goal,
+            "blocked",
+            blocked_report.as_deref(),
+            blocker.as_deref(),
+        );
+        return;
+    }
+    // 完整结局（缺省也按 complete：旧客户端/旧模型不传 outcome）。
+    finish_goal_state(state, goal, STATUS_COMPLETED, None);
+}
+
+/// 推进到下一轮：轮数 +1 → 超限判 failed → token 预算检查 → 重置本轮声明 →
+/// 建续跑 run → 更新 goal。
 /// 续跑 run 创建失败（DB 故障）时目标只能判 failed——没有可恢复的执行载体。
 fn advance(
     state: &SharedState,
@@ -601,6 +793,27 @@ fn advance(
         );
         finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
         return;
+    }
+    // 计量在创建下一轮**之前**：本轮的 usage 已全部落库；超预算就不再开新 run。
+    goal.tokens_used = tokens_used_since(&state.db, &goal.session_id, &goal.created_at);
+    if goal.token_budget > 0 && goal.tokens_used >= goal.token_budget {
+        let reason = format!(
+            "已达到 token 预算（已用约 {used} / 预算 {budget}）仍未完成目标。\
+             可提高设置中的预算后重新开启",
+            used = goal.tokens_used,
+            budget = goal.token_budget
+        );
+        finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+        return;
+    }
+    // 新一轮尚未声明结局：清掉上一轮的 claim 与阻塞期报告（最终报告在 complete 时重写；
+    // blocked 轮的报告已作为工具卡留在消息流里）。blocked_count/last_blocker 保留——
+    // 「连续同一阻塞」的判据跨续跑存在。
+    goal.finish_claimed = 0;
+    goal.finish_outcome = None;
+    if last_status == "blocked" {
+        // blocked 轮的报告不是最终交付物，避免被 GET goal 误当最终报告展示。
+        goal.report = None;
     }
     let prompt = continuation_prompt(goal, last_status, last_output, last_error);
     let mode = state
@@ -633,6 +846,7 @@ fn advance(
         run = %run.id,
         turns = goal.turns,
         max = goal.max_turns,
+        tokens_used = goal.tokens_used,
         "目标进入下一轮"
     );
     crate::agent::spawn_run(state.clone(), run.id, true);
@@ -709,8 +923,9 @@ pub async fn recover_stale(state: SharedState) {
             .map(|r| r.status);
         let busy = matches!(run_status.as_deref(), Some("pending") | Some("running"));
         if goal.finish_claimed == 1 {
-            // 模型已交付报告：无论 run 停在什么状态，报告就是既成结论。
-            finish_goal_state(&state, &mut goal, STATUS_COMPLETED, None);
+            // 模型已声明结局（complete/blocked；计数已在 execute_finish 落库）：
+            // 无论 run 停在什么状态，都按同一条决策函数归档或续跑，不另写一份分支。
+            settle_claimed(&state, &mut goal);
             continue;
         }
         if busy {
@@ -732,6 +947,8 @@ pub async fn recover_stale(state: SharedState) {
                     goal.consecutive_errors += 1;
                 } else {
                     goal.consecutive_errors = 0;
+                    goal.blocked_count = 0;
+                    goal.last_blocker = None;
                 }
                 if goal.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
                     let reason = format!(
@@ -766,25 +983,86 @@ pub async fn recover_stale(state: SharedState) {
 // finish_goal 工具（定义 + 执行）
 // ---------------------------------------------------------------------------
 
+/// 只读工具名：模型随时查询当前目标的进度/阻塞计数/预算（对齐 trae 的 get_goal）。
+pub const STATUS_TOOL_NAME: &str = "get_goal_status";
+
+/// 只读工具定义（无参数）。与 finish_goal 一样**只在 goal 轮**追加。
+pub fn status_tool_def() -> common::ToolDef {
+    common::ToolDef {
+        name: STATUS_TOOL_NAME.into(),
+        description: "查询当前长期目标的实时状态：第几轮/上限、连续同一阻塞计数（n/3）、\
+                      token 已用/预算/剩余、当前状态。想确认剩余额度或阻塞计数时随时调用，\
+                      不消耗轮次、不改变任何状态。"
+            .into(),
+        parameters: crate::tools::schema::params_object(&[]),
+    }
+}
+
+/// 执行只读查询：仅当会话有活跃 goal 时有内容，否则返回 active=false。
+pub fn execute_status(db: &Db, session_id: &str) -> serde_json::Value {
+    match active_for_session(db, session_id) {
+        Some(g) => serde_json::json!({
+            "ok": true,
+            "active": true,
+            "status": g.status,
+            "turns": g.turns,
+            "max_turns": g.max_turns,
+            "blocked_count": g.blocked_count,
+            "blocked_limit": MAX_CONSECUTIVE_BLOCKED,
+            "last_blocker": g.last_blocker,
+            "token_budget": g.token_budget,
+            "tokens_used": g.tokens_used,
+            "token_remaining": if g.token_budget > 0 {
+                serde_json::json!((g.token_budget - g.tokens_used).max(0))
+            } else {
+                serde_json::Value::Null
+            },
+        }),
+        None => serde_json::json!({ "ok": true, "active": false }),
+    }
+}
+
 /// `finish_goal` 的工具定义。**只在 goal 轮的工具集里追加**（`append_conditional_defs`），
 /// 普通对话不出现——模型永远看不到一个用不上的「结束目标」。
 pub fn tool_def_def() -> common::ToolDef {
+    use crate::tools::schema::{enum_str, params_object, string};
     common::ToolDef {
         name: TOOL_NAME.into(),
         description: format!(
-            "提交长期目标的最终报告并结束整个目标（仅长期目标模式可用，工具名 finish_goal）。\
-             目标已达成、或确认无法继续推进时调用。{contract}\
-             调用后宿主停止自动续跑，report 会渲染成目标结论卡展示给用户。\
-             目标还有明确的未完成工作时禁止调用——先继续推进（本轮结束会自动开启下一轮）。",
+            "提交长期目标的结局报告（工具名 finish_goal）。目标真正达成时传 outcome=complete（缺省即 complete），\
+             宿主停止自动续跑，report 渲染成目标结论卡。\
+             被某个条件卡住、本轮确实无法推进时传 outcome=blocked，并在 blocker 里用一句话\
+             写清阻塞条件：同一 blocker 连续 {block_limit} 轮目标才会判 blocked 终止，\
+             中间宿主会要求你换实质不同的做法——blocked 不是逃避困难的出口，也禁止每轮换措辞\
+             重复同一阻塞。{contract}\
+             目标还有明确可做的工作时禁止调用——先继续推进（本轮结束会自动开启下一轮）。",
             contract = report_format_contract(),
+            block_limit = MAX_CONSECUTIVE_BLOCKED,
         ),
-        parameters: crate::tools::schema::params_object(&[(
-            "report",
-            crate::tools::schema::string().desc(
-                "给用户看的目标最终交付结论，HTML 全文（含结论、交付内容、证据、未验证项与假设）",
+        parameters: params_object(&[
+            (
+                "report",
+                string().desc(
+                    "给用户看的结局报告，HTML 全文：complete 时含交付内容与证据；\
+                     blocked 时含已尝试的办法、证据与未验证项",
+                ),
+                false,
             ),
-            false,
-        )]),
+            (
+                "outcome",
+                enum_str(&[OUTCOME_COMPLETE, OUTCOME_BLOCKED])
+                    .desc("结局：complete=目标达成（缺省）；blocked=被同一条件卡住、本轮无法推进"),
+                true,
+            ),
+            (
+                "blocker",
+                string().desc(
+                    "outcome=blocked 时**必填**：一句话阻塞条件（同一条件连续 3 轮才终止；\
+                     条件变化时必须换写新条件）",
+                ),
+                true,
+            ),
+        ]),
     }
 }
 
@@ -805,8 +1083,28 @@ fn parse_report(args: &serde_json::Value) -> Result<String, String> {
     crate::finish::parse_summary(&serde_json::json!({ "summary": raw }))
 }
 
-/// 执行 `finish_goal`：解析并截断 report → 写 goal 的 finish_claimed/report。
-/// 「结束整个目标」发生在 run 收尾时的 supervise（finish_claimed → completed），
+/// 解析 outcome：缺省/null 按 complete（兼容旧模型）；只接受 complete/blocked。
+fn parse_outcome(args: &serde_json::Value) -> Result<&'static str, String> {
+    match args.get("outcome") {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => {}
+        Some(_) => return Err("outcome 必须是字符串".into()),
+    }
+    let raw = args
+        .get("outcome")
+        .and_then(|v| v.as_str())
+        .unwrap_or(OUTCOME_COMPLETE)
+        .trim();
+    match raw {
+        "" | OUTCOME_COMPLETE => Ok(OUTCOME_COMPLETE),
+        OUTCOME_BLOCKED => Ok(OUTCOME_BLOCKED),
+        other => Err(format!(
+            "outcome 只支持 {OUTCOME_COMPLETE:?}/{OUTCOME_BLOCKED:?}，收到 {other:?}"
+        )),
+    }
+}
+
+/// 执行 `finish_goal`：解析 report/outcome/blocker → 写 goal 的 claim 与阻塞计数。
+/// 「结束整个目标 / blocked 续跑」发生在 run 收尾时的 supervise（[`settle_claimed`]），
 /// 与 finish_task 的「结束动作在 run_exec」同一分工：工具只写事实，生命周期归循环。
 pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> serde_json::Value {
     let Some(goal) = active_for_session(db, session_id) else {
@@ -820,8 +1118,44 @@ pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> se
         Ok(r) => r,
         Err(e) => return serde_json::json!({"ok": false, "error": e}),
     };
+    let outcome = match parse_outcome(args) {
+        Ok(o) => o,
+        Err(e) => return serde_json::json!({"ok": false, "error": e}),
+    };
     let mut goal = goal;
+    if outcome == OUTCOME_BLOCKED {
+        // blocker 必填且非空：没有阻塞条件就无法判「连续同一条件」，让模型修正后重试。
+        let blocker = match args.get("blocker").and_then(|v| v.as_str()) {
+            Some(b) if !b.trim().is_empty() => b.trim().to_string(),
+            _ => {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": "outcome=blocked 时必须给出非空的 blocker（一句话阻塞条件）"
+                })
+            }
+        };
+        if blocker.chars().count() > 1000 {
+            return serde_json::json!({"ok": false, "error": "blocker 超长（上限 1000 字符），一句话即可"});
+        }
+        let normalized = normalize_blocker(&blocker);
+        // 「同一阻塞条件」判据：与上一轮规范化后相同则累加，否则视为新条件、计数重置为 1。
+        let same = goal
+            .last_blocker
+            .as_deref()
+            .map(normalize_blocker)
+            .as_deref()
+            == Some(normalized.as_str());
+        goal.blocked_count = if same { goal.blocked_count + 1 } else { 1 };
+        goal.last_blocker = Some(blocker);
+        tracing::warn!(
+            goal = %goal.id,
+            blocked_count = goal.blocked_count,
+            same,
+            "模型报告目标阻塞"
+        );
+    }
     goal.finish_claimed = 1;
+    goal.finish_outcome = Some(outcome.to_string());
     goal.report = Some(report.clone());
     goal.updated_at = crate::clock::now_rfc3339();
     if let Err(e) = db_save_goal(db, &goal) {
@@ -831,9 +1165,23 @@ pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> se
             "error": "目标状态写入失败，请重试一次 finish_goal"
         });
     }
-    tracing::info!(goal = %goal.id, "模型已提交目标完成报告，等待本轮收尾归档");
-    // `goal: true` 是与 finish_task 结果的区分标记（agent 循环据此走目标收尾路径）。
-    serde_json::json!({"ok": true, "finished": true, "goal": true, "report": report})
+    tracing::info!(
+        goal = %goal.id,
+        outcome,
+        blocked_count = goal.blocked_count,
+        "模型已提交目标结局，等待本轮收尾决策"
+    );
+    // `goal: true` 是与 finish_task 结果的区分标记（agent 循环据此走目标收尾路径）；
+    // outcome/blocked 字段供前端结论卡区分「目标达成」与「受阻报告（第 n/3 次）」。
+    serde_json::json!({
+        "ok": true,
+        "finished": true,
+        "goal": true,
+        "outcome": outcome,
+        "report": report,
+        "blocked_count": goal.blocked_count,
+        "blocked_limit": MAX_CONSECUTIVE_BLOCKED,
+    })
 }
 
 // ---------------------------------------------------------------------------

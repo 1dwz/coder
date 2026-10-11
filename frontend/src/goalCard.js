@@ -20,6 +20,8 @@ export const GOAL_STATUS = {
   completed: 'completed',
   failed: 'failed',
   cancelled: 'cancelled',
+  /// 模型连续 3 轮报告同一阻塞条件后的终态（对齐 trae update_goal blocked）。
+  blocked: 'blocked',
 }
 
 /// 是否为进行中的目标（决定是否有「停止目标」按钮 / 是否显示进度）。
@@ -33,6 +35,7 @@ export function isGoalTerminal(goal) {
     GOAL_STATUS.completed,
     GOAL_STATUS.failed,
     GOAL_STATUS.cancelled,
+    GOAL_STATUS.blocked,
   ].includes(goal.status)
 }
 
@@ -43,6 +46,7 @@ export function goalStatusLabel(status) {
     case GOAL_STATUS.completed: return '已达成'
     case GOAL_STATUS.failed: return '失败'
     case GOAL_STATUS.cancelled: return '已停止'
+    case GOAL_STATUS.blocked: return '已受阻'
     default: return '未知'
   }
 }
@@ -54,8 +58,39 @@ export function goalHeading(status) {
     case GOAL_STATUS.completed: return '已达成的目标'
     case GOAL_STATUS.failed: return '未达成的目标'
     case GOAL_STATUS.cancelled: return '已停止的目标'
+    case GOAL_STATUS.blocked: return '受阻的目标'
     default: return '目标'
   }
+}
+
+/// token 数紧凑展示：1234 → 1.2k，12_300_000 → 12.3M。非有限数/0 以下返回 ''。
+export function formatTokens(n) {
+  const v = Number(n)
+  if (!Number.isFinite(v) || v <= 0) return v === 0 ? '0' : ''
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (v >= 1000) return `${(v / 1000).toFixed(1).replace(/\.0$/, '')}k`
+  return String(v)
+}
+
+/// token 预算文案：`tokens 12.3k/50k`。只在设了预算（token_budget>0）时返回，
+/// 未设预算返回 ''（不显示，避免把噪声放上目标条）。
+export function goalBudgetText(goal) {
+  if (!goal) return ''
+  const budget = Number(goal.token_budget)
+  if (!Number.isFinite(budget) || budget <= 0) return ''
+  const used = Math.max(0, Number(goal.tokens_used) || 0)
+  return `tokens ${formatTokens(used)}/${formatTokens(budget)}`
+}
+
+/// blocked 结局结论卡的副标题：带第 n/limit 次（工具结果里带 blocked_count/blocked_limit）。
+/// limit 缺失时只说「报告阻塞」。
+export function blockedCardSubtitle(meta) {
+  const n = meta?.blocked_count
+  const limit = meta?.blocked_limit
+  if (Number.isFinite(Number(n)) && Number.isFinite(Number(limit)) && Number(limit) > 0) {
+    return `阻塞报告（第 ${n}/${limit} 次，目标继续）`
+  }
+  return '阻塞报告'
 }
 
 /// 进度文案：`第 N/M 轮`。拿不到 `turns`/`max_turns` 时给出更保守的说明，而不是编造数字。

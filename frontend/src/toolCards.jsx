@@ -25,7 +25,7 @@ import {
 } from './askCard.js'
 // 目标工具名与状态字面量都从 `goalCard.js` 取（**唯一来源**）：写死字面量时后端改名
 // 只会让「目标达成」卡静默退回通用工具行，没有任何报错。
-import { GOAL_TOOL } from './goalCard.js'
+import { GOAL_TOOL, blockedCardSubtitle } from './goalCard.js'
 import {
   IcoTerminal, IcoFile, IcoEdit, IcoFolder, IcoWrench, IcoClock, IcoChevron, IcoQuestion,
 } from './icons.jsx'
@@ -51,6 +51,8 @@ const TOOL_META = {
   // 与 finish_task 同用 `kind: 'finish'`——成功的调用由 GoalConclusionCard 接管，
   // 失败/异常仍回落通用工具行（与 finish_task 一致）。键取自 `GOAL_TOOL`（唯一来源）。
   [GOAL_TOOL]: { label: '结束目标', icon: 'tool', kind: 'finish' },
+  // `get_goal_status`：只读查询当前目标进度/阻塞计数/预算（仅 goal 轮出现）。
+  goal_status: { label: '查询目标状态', icon: 'clock', kind: undefined },
   ask_user_question: { label: '询问用户', icon: 'question', kind: 'ask' },
 }
 
@@ -555,21 +557,27 @@ function FinishCard({ summary, duration }) {
 /// 这里讲「长期目标达成」。正文同为 HTML（后端 `goal::report_format_contract` 的契约），
 /// 因此复用同一套 `unwrapCodeFence` + `isTruncatedHtml` + `Markdown styleGuard` 渲染与
 /// 截断提示——两份报告格式契约相同，渲染逻辑必须同源，否则「一处支持、另一处丢样式」。
-function GoalConclusionCard({ report, duration }) {
+function GoalConclusionCard({ report, duration, outcome = 'complete', meta = null }) {
   const [open, setOpen] = useState(true)
+  const blocked = outcome === 'blocked'
   const body = unwrapCodeFence(report || '')
   if (!body.trim()) return null
   const clipped = isTruncatedHtml(body)
   return (
-    <div className={`conclusion-card goal-conclusion${open ? '' : ' collapsed'}`}>
+    <div className={`conclusion-card goal-conclusion${blocked ? ' blocked' : ''}${open ? '' : ' collapsed'}`}>
       <div className="conclusion-head" onClick={() => setOpen((v) => !v)}>
         <span className="ico">★</span>
-        <span className="label">目标达成</span>
+        <span className="label">{blocked ? blockedCardSubtitle(meta) : '目标达成'}</span>
         {clipped && <span className="trunc-badge" title="报告超过后端上限，尾部已被截断">已截断</span>}
         {duration != null && <span className="meta">{fmtDuration(duration)}</span>}
         <span className="chev"><IcoChevron /></span>
       </div>
       <div className="conclusion-body">
+        {blocked && (
+          <div className="fcon-note fcon-warn">
+            模型本轮无法推进（未到连续 3 次的终止条件，目标已自动续跑并要求换做法）。
+          </div>
+        )}
         {clipped && (
           <div className="fcon-note fcon-warn">
             报告超过后端长度上限，尾部内容已被截断（末尾 HTML 标签不闭合）。完整报告请让模型分段输出，或写入文件后用 read_file 查看。
@@ -862,13 +870,18 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
       </div>
     )
   }
-  // 目标结论卡：成功的 finish_goal 渲染成「目标达成」结论卡（report 与 finish_task 的
-  // summary 同为 HTML，复用 FinishCard 的渲染与截断提示）。
+  // 目标结论卡：成功的 finish_goal 按 outcome 渲染——complete=「目标达成」，
+  // blocked=「阻塞报告（第 n/3 次，目标继续）」（report 与 finish_task 的 summary 同为
+  // HTML，复用 FinishCard 的渲染与截断提示）。outcome 以后端工具结果为准（结果比参数
+  // 多带 blocked_count/blocked_limit）；解析不到时按 complete（兼容旧记录）。
   if (msg.tool_name === GOAL_TOOL && isSuccessfulFinish(msg.tool_result)) {
     const report = typeof args.report === 'string' ? args.report : ''
+    let meta = null
+    try { meta = JSON.parse(msg.tool_result) } catch { meta = null }
+    const outcome = meta?.outcome === 'blocked' ? 'blocked' : 'complete'
     return (
       <div className="tool finish-tool">
-        <GoalConclusionCard report={report} duration={duration} />
+        <GoalConclusionCard report={report} duration={duration} outcome={outcome} meta={meta} />
       </div>
     )
   }

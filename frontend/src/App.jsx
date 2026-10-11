@@ -4032,6 +4032,22 @@ export default function App() {
                   目标轮是无人值守场景：目标是「开启后不管、等报告」。因此目标内提问用<b>更短</b>的超时，
                   避免一个提问把整个目标卡住半小时。范围 10–86400 秒，默认 120（2 分钟）。
                 </p>
+
+                <label>长期目标：token 预算</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={1000000000}
+                  step={1000}
+                  value={settings.goal_token_budget ?? 0}
+                  onChange={(e) => setSettings({ ...settings, goal_token_budget: e.target.value === '' ? '' : Number(e.target.value) })}
+                  onBlur={(e) => putSettingsNow({ goal_token_budget: e.target.value === '' ? 0 : Number(e.target.value) })}
+                />
+                <p className="hint">
+                  一个目标允许消耗的 tokens 上限（真实 LLM usage 合计，含缓存读取前的输入总量）。
+                  两轮之间检查，耗尽即判失败。<b>0 = 不设限</b>（默认）；<b>开启目标时快照</b>，
+                  改这里不影响进行中的目标。目标条展开后显示「tokens 已用/预算」。
+                </p>
               </div>
             )}
             </div>

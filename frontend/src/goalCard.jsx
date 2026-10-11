@@ -11,7 +11,7 @@ import { Markdown } from './markdown.jsx'
 import { unwrapCodeFence, isTruncatedHtml } from './finishCard.js'
 import {
   GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, goalHeading,
-  goalProgressText, goalTitle, goalStopReason,
+  goalProgressText, goalBudgetText, goalTitle, goalStopReason,
 } from './goalCard.js'
 import { IcoChevron, IcoEdit, IcoGoal, IcoPause, IcoTrash } from './icons.jsx'
 
@@ -74,9 +74,12 @@ export function GoalBar({ goal, busy, onStop, stopping, onEdit, onRemove }) {
   const active = isGoalActive(goal)
   const heading = goalHeading(goal.status)
   const progress = goalProgressText(goal)
+  const budget = goalBudgetText(goal)
   const reason = goalStopReason(goal)
   const report = typeof goal.report === 'string' ? goal.report : ''
   const title = goalTitle(goal)
+  // blocked 与 completed 都有模型提交的报告（受阻报告含已尝试办法），都应能展开看。
+  const hasReport = goal.status === GOAL_STATUS.completed || goal.status === GOAL_STATUS.blocked
 
   /// 删除是破坏性操作（活跃目标还会被直接停止），用「再点一次确认」代替误触：
   /// 首次点按进入红色确认态，3 秒不操作自动复位。
@@ -157,6 +160,7 @@ export function GoalBar({ goal, busy, onStop, stopping, onEdit, onRemove }) {
           )}
           <div className="gb-meta">
             {progress && <span className="gb-progress">{progress}</span>}
+            {budget && <span className="gb-budget" title="本目标已消耗/预算 tokens（两轮之间计量）">{budget}</span>}
             {active && busy && (
               <span className="gb-live" title="后端正在跑本轮；本轮结束后会自动开下一轮">
                 <span className="spinner" />本轮进行中
@@ -164,7 +168,7 @@ export function GoalBar({ goal, busy, onStop, stopping, onEdit, onRemove }) {
             )}
           </div>
           {reason && <div className="gb-reason">{reason}</div>}
-          {goal.status === GOAL_STATUS.completed && report && (
+          {hasReport && report && (
             <GoalReport report={report} />
           )}
         </div>

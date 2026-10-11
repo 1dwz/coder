@@ -49,6 +49,7 @@ pub fn catalog_names() -> Vec<String> {
     names.push(crate::subagent::tool_def_def().name);
     names.push(crate::agent::mcp_reconnect_tool_def_def().name);
     names.push(crate::goal::tool_def_def().name);
+    names.push(crate::goal::status_tool_def().name);
     names.sort();
     names.dedup();
     names
@@ -214,8 +215,13 @@ pub fn append_conditional_defs(
     if !has(defs, crate::finish::TOOL_NAME) {
         defs.push(crate::finish::tool_def_def());
     }
-    if goal_active && !has(defs, crate::goal::TOOL_NAME) {
-        defs.push(crate::goal::tool_def_def());
+    if goal_active {
+        if !has(defs, crate::goal::STATUS_TOOL_NAME) {
+            defs.push(crate::goal::status_tool_def());
+        }
+        if !has(defs, crate::goal::TOOL_NAME) {
+            defs.push(crate::goal::tool_def_def());
+        }
     }
 }
 

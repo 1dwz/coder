@@ -1955,6 +1955,9 @@ async fn execute_tool_round(
                     Some(name) if name == crate::goal::TOOL_NAME => Ok(
                         crate::goal::execute_finish(&state.db, session_id, &args),
                     ),
+                    Some(name) if name == crate::goal::STATUS_TOOL_NAME => Ok(
+                        crate::goal::execute_status(&state.db, session_id),
+                    ),
                     Some(name) if name == crate::subagent::TOOL_NAME => {
                         // 由下方 JoinSet 并发执行，这里不会走到
                         Err(format!("内部错误：子代理工具应走并发路径: {name}"))

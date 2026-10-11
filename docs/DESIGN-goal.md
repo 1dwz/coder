@@ -40,16 +40,44 @@ coder 已有「run + 轮次循环 + 工具 + 事件流 + 恢复」这套底座�
 把「单活跃」从口头约定升级为**库级事实**）。
 
 ```
-POST /api/sessions/:id/goal ─► active(turns=1, current_run_id=r1)
+POST /api/sessions/:id/goal ─► active(turns=1, current_run_id=r1, token_budget 快照)
      r1 收尾（未调 finish_goal）─► supervise ─► active(turns=2, current_run_id=r2) …
-     rN 内调用 finish_goal(report) ─► finish_claimed=1 ─► run done
-     ─► supervise ─► completed（report 即最终报告）
+     rN 内 finish_goal(outcome=complete, report) ─► supervise ─► completed（report 即最终报告）
+     rN 内 finish_goal(outcome=blocked, blocker)（同一阻塞 <3 轮）
+       ─► supervise ─► active 续跑（提示要求换实质不同的做法）…
+     同一 blocker 连续 3 轮 ─► supervise ─► blocked（stop_reason 记阻塞条件）
      任一轮被取消 ─► supervise ─► cancelled
-     连续 error 超限 / 轮数超限 / 续跑创建失败 ─► failed
+     连续 error 超限 / 轮数超限 / token 预算耗尽 / 续跑创建失败 ─► failed
 ```
 
-`status`：`active` / `completed` / `failed` / `cancelled`。终态写 `finished_at` 与
-`stop_reason`（`completed` 除外——它的「原因」就是 report 本身）。
+`status`：`active` / `completed` / `failed` / `cancelled` / `blocked`。终态写 `finished_at`
+与 `stop_reason`（`completed` 除外——它的「原因」就是 report 本身）。
+
+### 3.1 blocked：同一阻塞连续 3 轮才终止（对齐 trae update_goal）
+
+`finish_goal` 带 `outcome`（`complete` 缺省 / `blocked`）与 `blocker`（一句话阻塞条件，
+blocked 时必填）。blocked 不是「结束」的同义词：
+
+- **计数在工具执行时落库**（`execute_finish`）：blocker 规范化（trim + 折叠空白）后与
+  上一轮比较，相同则 `blocked_count += 1`，不同则重置为 1 并记录新条件。
+- **决策在收尾时**（`supervise → settle_claimed`）：`<3` 续跑，续跑提示带「连续第 n/3 轮」
+  并要求换路径/降级/自行拍板；`=3` 才写 `blocked` 终态。
+- 正常推进轮（done 且未声明阻塞）清零计数；基础设施 error 轮不动计数（它由独立的
+  连续 2 轮 error 路径处理）。
+- blocked 续跑时清掉 `finish_claimed/finish_outcome/report`（受阻报告不是最终交付物，
+  只作为工具卡留在消息流），保留 `blocked_count/last_blocker`——判据跨轮存在。
+- 前端结论卡按工具结果的 `outcome` 渲染：blocked 显示「阻塞报告（第 n/3 次，目标继续）」
+  警告卡，**不得**挂「目标达成」。
+
+### 3.2 token 预算
+
+- 设置键 `goal_token_budget`（0 = 不设限，默认 0；正数钳至 10 亿），**开启时快照**进
+  `goals.token_budget`（与轮数上限同口径）。
+- 每轮收尾推进前，`tokens_used_since` 汇总会话内 `created_at >= goal.created_at` 消息的
+  `total_tokens`（真实 LLM usage）写入 `tokens_used`；`budget>0 && used>=budget` 判 failed，
+  不再建新 run。首轮与续跑提示都带「已用/剩余」预算行。
+- goal 活跃期间拥有会话活跃位、队列顺延，因此创建后的 LLM 流量都属于该目标，按时间
+  归因即可（messages 无 run_id 列）。
 
 ## 4. 关键不变量
 
@@ -70,11 +98,13 @@ db.finish_run_or_log → runs.finish(run_id) → goal::supervise → promote_que
 ### 4.2 `finish_goal` ≠ `finish_task`
 
 - `finish_task` 结束的是**本轮 run**（goal 模式下等于结束这一轮，supervise 会再开下一轮）；
-- `finish_goal` 结束的是**整个目标**，`report` 是最终交付结论。
+- `finish_goal` 声明目标的结局：`outcome=complete`（缺省）结束整个目标；`outcome=blocked`
+  不立即结束——同一 blocker 连续 3 轮才判 blocked（§3.1），中间仍由 supervise 续跑。
 
 两者可能在同一轮里都被调用，因此 `run_exec` 里**先判 `last_goal_report`、再判
-`last_finish_summary`**——「整个目标完成」是更强的信号。抽取函数靠结果里的
-`goal: true` 标记区分（而不是字段组合），改字段名不会误判。
+`last_finish_summary`**——「目标声明结局」是更强的信号。抽取函数靠结果里的
+`goal: true` 标记区分（而不是字段组合），改字段名不会误判。blocked 轮同样结束当前 run，
+run_exec 无需感知 outcome——归档/续跑的分歧全部封装在 supervise。
 
 ### 4.3 提问：无人值守用短超时
 
@@ -88,11 +118,13 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 解析唯一实现在 `goal::ask_timeout_secs`；`ToolContext.ask_timeout_secs` 由
 `agent::execute_tool_round`（唯一构造点）每工具轮写入一次。
 
-### 4.4 失败是有界的
+### 4.4 终止是有界的
 
-- 连续 `MAX_CONSECUTIVE_ERRORS` 轮以 error 收尾 → `failed`。**首轮失败会带着失败原因
-  续跑一次**（bounded recovery：让模型自己修，而不是一次失败就整体判死）。
-- 轮数上限（`goal_max_turns`，**开启时快照**，改设置不影响进行中的目标）→ `failed`。
+- 连续 `MAX_CONSECUTIVE_ERRORS`（2）轮基础设施 error → `failed`。**首轮失败会带着失败
+  原因续跑一次**（bounded recovery）。
+- 同一阻塞条件连续 `MAX_CONSECUTIVE_BLOCKED`（3）轮 → `blocked`（§3.1）。
+- 轮数上限（`goal_max_turns`，**开启时快照**）→ `failed`。
+- token 预算耗尽（`goal_token_budget`，**开启时快照**；0 = 不限）→ `failed`（§3.2）。
 - 续跑 run 创建失败（DB 故障 / 会话忙）→ `failed`（没有可恢复的执行载体）。
 
 ### 4.5 取消即停止整个目标
@@ -106,24 +138,29 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 - `recover_runs` 重新调度仍在 `pending`/`running` 的当前轮 → 其 `finalize_run` 正常触发
   `supervise`，无需特殊处理。
 - `goal::recover_stale`（启动时）处理**当前轮已终态、但 supervise 没来得及跑**的情况
-  （进程在两者之间被杀）：`finish_claimed=1` → 归档；`done` → 推进；`error`/`interrupted`
+  （进程在两者之间被杀）：已声明结局 → 走同一个 `settle_claimed`（complete 归档 / blocked
+  续跑或判终态）；`done` → 清零阻塞计数后推进；`error`/`interrupted`
   → 计入连续失败后推进或判 failed。
 
 ## 6. 工具集与前端
 
 - `finish_goal` 由 `tool_catalog::append_conditional_defs(defs, …, goal_active)` **仅当
-  本 run 是活跃目标的当前轮**时追加。`goal_active` 在 `run_exec` 里读一次——goal 状态只在
+  本 run 是活跃目标的当前轮**时追加（同条件还追加只读的 `get_goal_status`：模型随时查
+  轮次 / n-of-3 阻塞计数 / token 已用·预算·剩余，无参数、不改变状态，对齐 trae get_goal）。
+  `goal_active` 在 `run_exec` 里读一次——goal 状态只在
   run 之间变化（supervise 在 finalize 推进），run 生命周期内恒定。
 - 前端分三层，**状态机 / 纯函数 / 视图分开**：
-  - `goalCard.js`：纯函数（状态判定 / 进度文案 / 标题措辞 `goalHeading` / 输入校验 /
+  - `goalCard.js`：纯函数（状态判定（含 blocked）/ 进度文案 / 标题措辞 `goalHeading` /
+    预算文案 `goalBudgetText` / blocked 卡副标题 / 输入校验 /
     `GOAL_TEXT_LIMIT` / `GOAL_TOOL`），有单测；工具名与状态字面量**只有这一处**来源。
   - `useGoal.js`：会话级状态机（拉取 / 开启 / 停止 / 修改 / 删除 / 复位），带会话代际守卫；
     宿主（`App.jsx`）只负责把它接到会话上下文上。
   - `goalCard.jsx`：`GoalSection`（目标条 + 修改对话框的**唯一装配处**，含归属判据）、
     `GoalBar`（靶心 / 状态标题 / 目标摘要 / 编辑 / 停止 / 两段式删除 / 展开详情）、
     `GoalEditDialog`（修改目标描述的模态：Esc 取消、Ctrl+Enter 确认）。
-  - `toolCards.jsx::GoalConclusionCard`：`finish_goal` 的成功调用渲染成「目标达成」结论卡，
-    与 `FinishCard` 同一套 HTML 渲染与截断提示。
+  - `toolCards.jsx::GoalConclusionCard`：按工具结果 `outcome` 渲染——complete 是「目标达成」
+    卡，blocked 是「阻塞报告（第 n/3 次，目标继续）」警告卡；与 `FinishCard` 同一套 HTML
+    渲染与截断提示。
 - **开启入口是输入框的 `/goal` 斜杠命令**（`mention.js::BUILTIN_SLASH_COMMANDS`），
   不再有内联开启面板：
   - 输入 `/` 弹出命令菜单（「最近使用 / 命令 / 技能」三个分组），选中 Goal 后输入框进入
@@ -147,9 +184,14 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 
 ## 8. 测试护栏
 
-- 后端 `crates/app/src/goal/tests.rs`：持久层（单活跃索引）、推进/终止决策、轮数上限、
-  失败退避、取消、重启恢复、提问时限分流、工具结果标记、修改/删除目标。
-- 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约、进度文案不编造数字、输入校验上限、
-  卡片确实接上 API 与 `App.jsx`、`/goal` 命令与 Goal 模式接线、忙态拦截、修改对话框与目标条守卫。
+- 后端 `crates/app/src/goal/tests.rs`：持久层（单活跃索引 + 旧列迁移幂等）、推进/终止决策、
+  轮数上限、token 预算耗尽、失败退避、blocked 三连判据（同条件累加/换条件重置/推进清零/
+  参数校验）、`get_goal_status` 只读工具（字段/门控/清单同源）、取消、重启恢复、
+  提问时限分流、工具结果标记、修改/删除目标。
+- 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约（5 态含 blocked）、预算文案不编造、
+  blocked 卡片分流、进度文案、输入校验上限、卡片确实接上 API 与 `App.jsx`、`/goal` 命令与
+  Goal 模式接线、忙态拦截、修改对话框与目标条守卫。
+- 前端 `frontend/src/goalContract.test.mjs`：直接解析 Rust 常量/DTO/上限，五态集合、
+  blocked/预算字段、blocker=1000 与文本=8000 双上限逐项对齐。
 - 前端 `frontend/src/mention.test.mjs`：内置命令分组（最近使用 / 命令 / 技能）、
   最近记录去重截断、手打 `/goal` 的命令解析。

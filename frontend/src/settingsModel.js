@@ -859,9 +859,9 @@ export const SETTINGS_GROUPS = [
         key: 'goal',
         ico: '★',
         label: '提问与目标',
-        desc: '提问工具的超时自动回应，以及长期目标（goal）的轮数上限与目标内提问时限。',
+        desc: '提问工具的超时自动回应，以及长期目标（goal）的轮数上限、token 预算与目标内提问时限。',
         keywords:
-          'goal 目标 长期目标 提问 ask question 超时 timeout 自动回应 auto answer 秒 seconds 轮数 turns 上限 max 无人值守 unattended',
+          'goal 目标 长期目标 提问 ask question 超时 timeout 自动回应 auto answer 秒 seconds 轮数 turns 上限 max 无人值守 unattended token 预算 budget 用量 限额',
       },
     ],
   },
