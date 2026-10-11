@@ -47,6 +47,17 @@ export function goalStatusLabel(status) {
   }
 }
 
+/// 状态 → 目标条标题（「进行中的目标」等，Trae 样式目标条的固定措辞）。
+export function goalHeading(status) {
+  switch (status) {
+    case GOAL_STATUS.active: return '进行中的目标'
+    case GOAL_STATUS.completed: return '已达成的目标'
+    case GOAL_STATUS.failed: return '未达成的目标'
+    case GOAL_STATUS.cancelled: return '已停止的目标'
+    default: return '目标'
+  }
+}
+
 /// 进度文案：`第 N/M 轮`。拿不到 `turns`/`max_turns` 时给出更保守的说明，而不是编造数字。
 export function goalProgressText(goal) {
   if (!goal) return ''

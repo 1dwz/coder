@@ -511,3 +511,119 @@ fn 工具定义声明完成语义与HTML契约() {
         serde_json::json!("string")
     );
 }
+
+// ---------------------------------------------------------------------------
+// 修改 / 删除目标
+// ---------------------------------------------------------------------------
+
+/// 插一条指定状态的 goal（无当前轮 run），返回 goal id。
+fn insert_goal(state: &SharedState, sid: &str, id: &str, status: &str) -> String {
+    let g = Goal {
+        id: id.into(),
+        session_id: sid.to_string(),
+        objective: "原目标".into(),
+        done_when: None,
+        status: status.into(),
+        turns: 1,
+        max_turns: 5,
+        consecutive_errors: 0,
+        current_run_id: None,
+        finish_claimed: if status == "completed" { 1 } else { 0 },
+        report: None,
+        stop_reason: if status == "active" {
+            None
+        } else {
+            Some("终态".into())
+        },
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
+        finished_at: if status == "active" {
+            None
+        } else {
+            Some(crate::clock::now_rfc3339())
+        },
+    };
+    db_insert_goal(&state.db, &g).unwrap();
+    g.id
+}
+
+#[test]
+fn 修改进行中目标的描述() {
+    let (state, dir) = state_and_dir("goal-edit");
+    let sid = new_session(&state, ".");
+    let gid = insert_goal(&state, &sid, "g-edit", STATUS_ACTIVE);
+    let updated = edit(&state, &gid, "  改后的新目标  ").unwrap();
+    assert_eq!(updated.objective, "改后的新目标", "返回值要 trim");
+    let saved = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(saved.objective, "改后的新目标");
+    assert_eq!(saved.status, "active", "修改不得改变状态");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 修改目标校验不存在_终态_空文本_超长() {
+    let (state, dir) = state_and_dir("goal-edit-err");
+    let sid = new_session(&state, ".");
+    assert!(edit(&state, "missing", "x").is_err(), "不存在要报错");
+    let gid = insert_goal(&state, &sid, "g-done", STATUS_COMPLETED);
+    assert!(edit(&state, &gid, "想改").is_err(), "终态目标不得修改");
+    let ga = insert_goal(&state, &sid, "g-active", STATUS_ACTIVE);
+    assert!(edit(&state, &ga, "   ").is_err(), "空文本不得放行");
+    assert!(
+        edit(&state, &ga, &"字".repeat(8001)).is_err(),
+        "超 8000 字符不得放行"
+    );
+    let saved = db_get_goal(&state.db, &ga).unwrap().unwrap();
+    assert_eq!(saved.objective, "原目标", "校验失败不得落库");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 删除进行中目标后行消失且可再开新目标() {
+    let (state, dir) = state_and_dir("goal-del-active");
+    let sid = new_session(&state, ".");
+    let gid = insert_goal(&state, &sid, "g-del", STATUS_ACTIVE);
+    remove(&state, &gid).unwrap();
+    assert!(
+        db_get_goal(&state.db, &gid).unwrap().is_none(),
+        "行必须真删掉"
+    );
+    assert!(
+        active_for_session(&state.db, &sid).is_none(),
+        "删掉后该会话没有活跃目标，允许重新开启"
+    );
+    // 再插一条 active：唯一索引不应拦截（旧行已不在）
+    assert!(db_insert_goal(
+        &state.db,
+        &Goal {
+            id: "g-new".into(),
+            session_id: sid.clone(),
+            objective: "新目标".into(),
+            done_when: None,
+            status: STATUS_ACTIVE.into(),
+            turns: 1,
+            max_turns: 5,
+            consecutive_errors: 0,
+            current_run_id: None,
+            finish_claimed: 0,
+            report: None,
+            stop_reason: None,
+            created_at: crate::clock::now_rfc3339(),
+            updated_at: crate::clock::now_rfc3339(),
+            finished_at: None,
+        }
+    )
+    .is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn 删除终态目标与不存在目标() {
+    let (state, dir) = state_and_dir("goal-del-term");
+    let sid = new_session(&state, ".");
+    let gid = insert_goal(&state, &sid, "g-done", STATUS_FAILED);
+    remove(&state, &gid).unwrap();
+    assert!(db_get_goal(&state.db, &gid).unwrap().is_none());
+    assert!(remove(&state, "missing").is_err(), "删不存在的目标要报错");
+    let _ = std::fs::remove_dir_all(&dir);
+}

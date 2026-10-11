@@ -10,10 +10,17 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-import { composerHint, HINT_BUSY, HINT_IDLE } from './composerHint.js'
+import { composerHint, HINT_BUSY, HINT_IDLE, HINT_GOAL } from './composerHint.js'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
+
+t('Goal 模式占位符优先于忙/闲与宽窄屏（且是短文案）', () => {
+  assert.equal(composerHint({ goalMode: true, busy: false, narrow: false }), HINT_GOAL)
+  assert.equal(composerHint({ goalMode: true, busy: true, narrow: true }), HINT_GOAL,
+    'Goal 模式下即使会话忙，占位符也不变')
+  assert.ok(HINT_GOAL.length <= 12, 'Goal 占位符要短（前缀已有 Goal 徽标）')
+})
 
 t('四种组合各有明确取值，且忙/闲两态文案不同', () => {
   assert.equal(composerHint({ busy: false, narrow: false }), HINT_IDLE.long)

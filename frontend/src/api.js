@@ -367,6 +367,18 @@ export const getGoal = (sessionId) =>
 export const cancelGoal = (goalId) =>
   api(`/api/goals/${encodeURIComponent(goalId)}/cancel`, { method: 'POST', body: '{}' })
 
+/// 修改进行中目标的描述（目标条「修改目标」）。当前轮不受影响，下一轮续跑读新描述。
+/// 终态目标 → 409；空/超长 → 400。
+export const editGoal = (goalId, objective) =>
+  api(`/api/goals/${encodeURIComponent(goalId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ objective }),
+  })
+
+/// 删除目标：活跃目标先停止当前轮再删行；终态目标直接删（关闭这条历史卡片）。
+export const deleteGoal = (goalId) =>
+  api(`/api/goals/${encodeURIComponent(goalId)}`, { method: 'DELETE' })
+
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
 
 /// 提交对 `ask_user_question` 的回答（唤醒那个正在阻塞的工具调用）。

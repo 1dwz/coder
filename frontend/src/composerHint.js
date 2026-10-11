@@ -20,13 +20,18 @@ export const HINT_IDLE = {
   short: '输入任务…（Enter 发送 · @ 引用文件 · 可粘贴图片）',
 }
 
+/** Goal 输入模式（/goal 命令进入）：发送即开启长期目标，占位符刻意短——前缀已有 Goal 徽标。 */
+export const HINT_GOAL = '输入你的任务。'
+
 /**
  * 选一条占位提示。
  *
- * @param {{busy?: boolean, narrow?: boolean}} [opts] `busy` = 当前回合在跑；`narrow` = 窄屏（手机）
+ * @param {{busy?: boolean, narrow?: boolean, goalMode?: boolean}} [opts]
+ *   `busy` = 当前回合在跑；`narrow` = 窄屏（手机）；`goalMode` = /goal 输入模式（优先级最高）
  * @returns {string} 占位符文本
  */
-export function composerHint({ busy, narrow } = {}) {
+export function composerHint({ busy, narrow, goalMode } = {}) {
+  if (goalMode) return HINT_GOAL
   const set = busy ? HINT_BUSY : HINT_IDLE
   return narrow ? set.short : set.long
 }

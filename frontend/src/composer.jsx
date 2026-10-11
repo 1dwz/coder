@@ -16,11 +16,27 @@ import { ACCEPT_IMAGE_ATTR, pickImageFiles } from './images.js'
 import { composerHint } from './composerHint.js'
 import { compactButtonState, compactTooltip } from './compactContext.js'
 import { modeLabel } from './runModes.js'
-import { detectMention } from './mention.js'
+import { detectMention, SLASH_GROUPS } from './mention.js'
 
 /// 剪贴板大文本落盘阈值（字符数）：超过则写入 .coder/tmp 临时文件并显示为「文本附件」，
 /// 避免长文本（日志/代码/文档）把输入框撑满。落盘动作由宿主实现（`onSaveLargePaste`）。
 export const PASTE_TO_FILE_CHARS = 1200
+
+/// 补全弹层里的一行（@ 文件 / 斜杠命令/技能同构）。抽出来是因为斜杠分组后
+/// 「最近使用 / 命令 / 技能」三个分组都要渲染同一行结构。
+function MentionRow({ it, active, onPick, onHover }) {
+  return (
+    <div
+      className={`mention-item ${active ? 'active' : ''}`}
+      onMouseDown={(e) => { e.preventDefault(); onPick() }}
+      onMouseEnter={onHover}
+    >
+      <span className="mi-kind">{it.kind}</span>
+      <span className="mi-title">{it.hl && it.hl.length ? <Fuzzy text={it.title} idx={it.hl} /> : it.title}</span>
+      {it.sub && <span className="mi-sub">{it.sub}</span>}
+    </div>
+  )
+}
 
 export function Composer({
   // --- 会话与运行态 ---
@@ -34,8 +50,8 @@ export function Composer({
   onSend, onQueue, onInsert, onStop,
   // --- 上下文压缩 ---
   compact, onCompact,
-  // --- 长期目标 ---
-  goalActive, goalPanelOpen, onToggleGoal,
+  // --- 长期目标：Goal 输入模式（/goal 命令进入；目标条在 threadPane） ---
+  goalMode, onExitGoalMode,
   // --- 模式选择 ---
   modes, modeState, modeReason, modeCur, setModeSel,
   // --- 模型切换 ---
@@ -73,7 +89,7 @@ export function Composer({
   return (
     <div className="composer-wrap">
       <div
-        className={`composer ${dragOver ? 'drag-over' : ''}`}
+        className={`composer ${dragOver ? 'drag-over' : ''} ${goalMode ? 'goal-mode' : ''}`}
         onDragOver={(e) => { e.preventDefault(); if (!dragOver) setDragOver(true) }}
         onDragLeave={(e) => {
           // 仅当真正离开 composer（而非内部子元素间移动）时清除高亮
@@ -108,31 +124,74 @@ export function Composer({
         )}
         {mention && mentionItems.length > 0 && (
           <div className="mention-pop">
-            {mentionItems.map((it, i) => (
-              <div
-                key={it.key}
-                className={`mention-item ${i === mentionIdx ? 'active' : ''}`}
-                onMouseDown={(e) => { e.preventDefault(); applyMention(it) }}
-                onMouseEnter={() => setMentionIdx(i)}
-              >
-                <span className="mi-kind">{it.kind}</span>
-                <span className="mi-title">{it.hl && it.hl.length ? <Fuzzy text={it.title} idx={it.hl} /> : it.title}</span>
-                {it.sub && <span className="mi-sub">{it.sub}</span>}
-              </div>
-            ))}
+            {mention.type === '/'
+              ? SLASH_GROUPS.map(([group, label]) => {
+                  const groupItems = mentionItems.filter((it) => it.group === group)
+                  if (!groupItems.length) return null
+                  return (
+                    <div key={group} className="mention-group">
+                      <div className="mg-label">{label}</div>
+                      {groupItems.map((it) => (
+                        <MentionRow
+                          key={`${group}-${it.key}`}
+                          it={it}
+                          active={mentionItems[mentionIdx] === it}
+                          onPick={() => applyMention(it)}
+                          onHover={() => setMentionIdx(mentionItems.indexOf(it))}
+                        />
+                      ))}
+                    </div>
+                  )
+                })
+              : mentionItems.map((it, i) => (
+                <MentionRow
+                  key={it.key}
+                  it={it}
+                  active={i === mentionIdx}
+                  onPick={() => applyMention(it)}
+                  onHover={() => setMentionIdx(i)}
+                />
+              ))}
           </div>
+        )}
+        <div className="goal-input-row">
+        {goalMode && (
+          <span
+            className={`goal-input-chip ${busy ? 'busy' : ''}`}
+            title={busy
+              ? 'Goal 模式：当前会话有任务在运行，停止它之后才能开启目标（Esc 退出）'
+              : 'Goal 模式：发送即开启长期目标（Esc 退出）'}
+          >
+            <span className="gic-text">Goal</span>
+            <button
+              type="button"
+              className="gic-exit"
+              title="退出 Goal 模式（Esc）"
+              onClick={onExitGoalMode}
+            >
+              ×
+            </button>
+          </span>
         )}
         <textarea
           ref={taRef}
           value={input}
           rows={2}
-          placeholder={composerHint({ busy, narrow })}
+          placeholder={composerHint({ busy, narrow, goalMode })}
           onChange={(e) => {
             setInput(e.target.value)
+            // Goal 模式下输入的是目标描述本身：不触发 @/ 补全（目标描述不需要文件补全）。
+            if (goalMode) { setMention(null); return }
             setMention(detectMention(e.target.value, e.target.selectionStart))
             setMentionIdx(0)
           }}
           onKeyDown={(e) => {
+            // Goal 模式优先处理 Esc 退出（模态语义：放弃这条目标输入）。
+            if (goalMode && e.key === 'Escape') {
+              e.preventDefault()
+              onExitGoalMode?.()
+              return
+            }
             if (mention && mentionItems.length > 0) {
               if (e.key === 'ArrowDown') { e.preventDefault(); setMentionIdx((i) => (i + 1) % mentionItems.length); return }
               if (e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i - 1 + mentionItems.length) % mentionItems.length); return }
@@ -141,6 +200,12 @@ export function Composer({
             }
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault()
+              // Goal 模式：Enter 永远 = 开启目标。会话忙时发送按钮本就禁用
+              //（后端对忙碌会话回 409），这里不做排队/插入——目标不能挂进队列。
+              if (goalMode) {
+                if (!busy) onSend()
+                return
+              }
               // 运行中：Enter = 排队（当前任务完成后自动开始下一个）；
               //         Ctrl+Enter = 插入（把内容并入当前任务，纠偏/补充）。
               // 空闲：Enter = 发送。
@@ -171,6 +236,7 @@ export function Composer({
             }
           }}
         />
+        </div>
         <div className="composer-bar">
           {/* 附件按钮（“+”）：移动端无法粘贴/拖拽图片，必须提供显式的点按入口。
               桌面端同样可用（等价于「粘贴/拖拽图片」这条既有链路）。 */}
@@ -197,7 +263,7 @@ export function Composer({
           <span className="bar-hint">
             <span className="hint-key" title="引用工作目录中的文件" onClick={() => insertTrigger('@')}>@ 引用文件</span>
             {' · '}
-            <span className="hint-key" title="调用技能" onClick={() => insertTrigger('/')}>/ 调用技能</span>
+            <span className="hint-key" title="斜杠命令与技能（如 /goal 开启长期目标）" onClick={() => insertTrigger('/')}>/ 命令</span>
           </span>
           <span className="spacer" />
           {/* 手动压缩上下文：把早期对话折叠成摘要，腾出上下文。
@@ -227,19 +293,8 @@ export function Composer({
           })()}
           {/* 压缩结果的一行说明不放在这里（composer-bar 窄屏已经很挤），
               它与撤销说明同类，渲染在消息区下方那一行（见 `compact-note`）。 */}
-          {/* 开启长期目标：把「一个目标」与「一条消息」区分开——目标会跨多轮自动推进、
-              以报告收尾，需要一个显式入口。目标进行中时按钮隐藏（由目标条接管，避免重复入口）。 */}
-          {current?.id && !goalActive && (
-            <button
-              type="button"
-              className={`mode-chip goal-chip ${goalPanelOpen ? 'on' : ''}`}
-              title="开启长期目标：代理跨多轮自动推进，直到达成并提交报告"
-              onClick={onToggleGoal}
-            >
-              <span className="mc-ico">★</span>
-              <span>长期目标</span>
-            </button>
-          )}
+          {/* 长期目标的开启入口已移到输入框的 `/goal` 斜杠命令（Goal 输入模式），
+              进行中的目标由会话线程区的目标条接管，这里不再放按钮。 */}
           {/* 模式选择器——影响下一条提交/排队的任务。会话开始后锁定。
               不用原生 select：深色界面里系统白色菜单既突兀，又只装得下一行名字；
               自定义菜单同时展示模式说明、层级与能力限制，用户能在选择前知道差别。 */}
@@ -359,20 +414,27 @@ export function Composer({
           </div>
           {/* 按钮组：窄屏上它与「附件 / 只读 / 模型」不在同一行（.composer-bar 换行 +
               margin-left:auto 靠右）。原先它们抢一行，360px 屏上最后一个按钮
-              （停止 / 发送）会被挤出屏幕 —— 看得见样式、点不到按钮。 */}
+              （停止 / 发送）会被挤出屏幕 —— 看得见样式、点不到按钮。
+              Goal 模式下不提供排队/插入：目标不能挂队列，会话忙时只能先停当前任务。 */}
           <div className="cb-actions">
           {busy ? (
-            <>
-              <button className="send insert" title="插入到当前任务（Ctrl+Enter，下一轮生效）"
-                disabled={!hasInput} onClick={onInsert}>
-                <span className="insert-ico">↩</span>
-              </button>
-              <button className="send queue" title="排队执行（Enter）：当前任务完成后自动开始"
-                disabled={!hasInput} onClick={onQueue}>
-                <span className="queue-ico">≡</span>
-              </button>
-              <button className="send stop" title="停止" onClick={onStop}><span className="stop-sq" /></button>
-            </>
+            goalMode ? (
+              <button className="send stop" title="会话忙：停止当前任务后再开启目标" onClick={onStop}><span className="stop-sq" /></button>
+            ) : (
+              <>
+                <button className="send insert" title="插入到当前任务（Ctrl+Enter，下一轮生效）"
+                  disabled={!hasInput} onClick={onInsert}>
+                  <span className="insert-ico">↩</span>
+                </button>
+                <button className="send queue" title="排队执行（Enter）：当前任务完成后自动开始"
+                  disabled={!hasInput} onClick={onQueue}>
+                  <span className="queue-ico">≡</span>
+                </button>
+                <button className="send stop" title="停止" onClick={onStop}><span className="stop-sq" /></button>
+              </>
+            )
+          ) : goalMode ? (
+            <button className="send goal-send" title="开启目标" disabled={!input.trim()} onClick={onSend}><IcoUp /></button>
           ) : (
             <>
               <button className="send queue" title="排队执行：当前任务完成后自动开始"

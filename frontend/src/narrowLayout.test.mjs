@@ -180,50 +180,53 @@ t('底部按钮行 .composer-bar 必须允许换行（否则整条溢出被 .mai
   )
 })
 
-t('目标条 .gb-row 必须允许换行（固定项之和在窄屏上超过整行）', () => {
-  // 实测：行内有 6 个不可收缩项（状态徽标 51 / 轮数 57 / 本轮活性 79 / 全文 60 /
-  // 停止 68 / ★ 11），加上 5 个 9px 间隙已超过 360px 的整行宽度 —— 只靠收缩
-  // `.gb-title` 也放不下，不换行就只能溢出，被 `.main` 的 `overflow:hidden` 裁掉
-  // （右端的「停止目标」落在屏外点不到，与 `.composer-bar` 同一处事故）。
-  // 反向对照：注掉 `.gb-row` 的 `flex-wrap: wrap`，本条即红。
-  const b = block('.gb-row')
-  assert.ok(/display:\s*flex/.test(b), '前提变了：.gb-row 不再是 flex 行，此守卫要重新评估')
+t('目标条首行：操作按钮组不可收缩，摘要负责让位（窄屏按钮始终可点）', () => {
+  // Trae 样式目标条首行：靶心 + 标题 + 摘要 + 4 个图标按钮（编辑/停止/删除/展开）。
+  // 窄屏上唯一可牺牲的是摘要（省略号）；按钮组若可收缩会被挤出卡片右端，被 .main 的
+  // overflow:hidden 裁掉（点不到，与 `.composer-bar` 同一处事故）。
+  // 反向对照：把 `.gb-actions` 的 flex:none 去掉，本条即红。
+  // 不用 block()：窄屏媒体查询里也有一条 `.gb-head { gap: 6px }`，会先被匹配到。
+  const headRules = [...css.matchAll(/\.gb-head\s*\{([^}]*)\}/g)].map((m) => m[1])
   assert.ok(
-    /flex-wrap:\s*wrap/.test(b),
-    '.gb-row 在**所有宽度**都要 flex-wrap:wrap：窄屏上固定项之和超过整行，不换行会被裁掉。',
+    headRules.some((b) => /display:\s*flex/.test(b)),
+    '前提变了：.gb-head 不再是 flex 行，此守卫要重新评估',
+  )
+  const actions = block('.gb-actions')
+  assert.ok(
+    /flex:\s*none/.test(actions),
+    '.gb-actions 必须 flex:none：窄屏上要牺牲的是摘要，不是右端的编辑/停止/删除/展开按钮。',
   )
 })
 
-t('目标条标题必须是唯一可伸缩项（flex-basis:0 + min-width:0），否则卡片会被撑成多行', () => {
-  // 实测根因（1466px 窗口）：`.gb-title` 只有 `nowrap` 而无 `flex-basis:0` 时，它的**假想主尺寸**
-  // 等于整段目标的文字宽度（一两千 px），放不进徽标那一行 → 被 `flex-wrap` 甩到自己一行，
-  // 徽标 / 标题 / 轮数 / 按钮各占一行，卡片高 86px（4 行）。改成 `flex: 1 1 0` + `min-width: 0`
-  // 后标题按「零宽 + 可增长」参与排版，正常宽度下整条只占一行（行高 24px），超出用省略号。
+t('目标条摘要必须是唯一可伸缩项（flex-basis:0 + min-width:0），否则会撑爆首行', () => {
+  // 与旧版 .gb-title 同一条排版教训：摘要只有 nowrap 而无 flex-basis:0 时，假想主尺寸
+  // 等于整段目标的文字宽度（一两千 px），会把按钮组挤出卡片。`flex:1 1 0` 让它按
+  // 「零宽 + 可增长」参与排版，超出部分省略号。
   // 反向对照：把 `flex: 1 1 0` 改回不写 flex（或 `flex: 0 1 auto`），本条即红。
-  const b = block('.gb-title')
+  const b = block('.gb-sum')
   assert.ok(
     /flex:\s*1\s+1\s+0/.test(b),
-    '.gb-title 必须是唯一可伸缩项（flex: 1 1 0）：只有 nowrap 而无 flex-basis:0 会把卡片撑成多行。',
+    '.gb-sum 必须是唯一可伸缩项（flex: 1 1 0），否则长目标摘要会把按钮组挤出首行。',
   )
   assert.ok(
     /min-width:\s*0/.test(b),
-    '.gb-title 需要 min-width:0 才能收缩到省略号（否则 min-content 兜住整段文字）。',
+    '.gb-sum 需要 min-width:0 才能收缩到省略号（否则 min-content 兜住整段文字）。',
   )
   assert.ok(
     /white-space:\s*nowrap/.test(b),
-    '.gb-title 必须 nowrap（单行省略），换行会让卡片变高。',
+    '.gb-sum 必须 nowrap（单行省略），换行会让卡片变高。',
   )
 })
 
-t('目标条与开启面板的宽度口径必须与输入区一致（否则目标 UI 比输入框宽出一大截）', () => {
-  // 实测（1920px 窗口）：两条规则只写了 `margin: 0 0 8px`，目标条与开启面板宽 1662px
-  // 铺满主区，而 `.composer` 是 900px 居中 —— 目标 UI 比输入框宽 762px，左右两端都
+t('目标条宽度口径必须与输入区一致（否则目标 UI 比输入框宽出一大截）', () => {
+  // 实测（1920px 窗口）：规则只写了 `margin: 0 0 8px` 时目标条宽 1662px
+  // 铺满主区，而 `.composer` 是 900px 居中 —— 目标条比输入框宽 762px，左右两端都
   // 对不齐（用户报的「goal 相关 UI 宽度与界面不一致」）。
-  // 反向对照：注掉任一处的 `width: 100%` 或改成别的 max-width，本条即红。
+  // 反向对照：注掉 .goal-bar 的 `width: 100%` 或改成别的 max-width，本条即红。
   const cw = /max-width:\s*(\d+)px/.exec(block('.composer'))
   assert.ok(cw, '前提变了：.composer 不再写 max-width，限宽基准没了，此守卫要重新评估')
   // `.notice-bar`（失联横幅/错误/状态提示）同样是输入区正上方的常驻条子，同一口径。
-  for (const sel of ['.goal-bar', '.goal-start-panel', '.notice-bar']) {
+  for (const sel of ['.goal-bar', '.notice-bar']) {
     const b = block(sel)
     assert.ok(
       hasWidth(b),

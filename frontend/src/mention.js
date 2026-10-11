@@ -1,12 +1,34 @@
-// 输入框补全：@ 引用文件 / / 调用技能 的**纯逻辑**部分。
+// 输入框补全：@ 引用文件 / / 斜杠命令（内置命令 + 技能）的**纯逻辑**部分。
 //
 // 从 App.jsx 抽出：识别补全态、以及把候选数据映射成展示项，都是无副作用的纯函数，
 // 与主界面 state 无关。抽出的收益是可单测（此前它们埋在 App() 内，无法独立验证）。
 //
-// 副作用（读 taRef 光标、setInput、requestAnimationFrame）仍留在 App() 内——
+// 副作用（读 taRef 光标、setInput、requestAnimationFrame、localStorage）仍留在 App() 内——
 // 那部分必须与 DOM 交互，不属于本模块。
 
 import { fuzzyMatch } from './fuzzy.js'
+
+/// 内置斜杠命令（不是技能：由输入区直接接管行为，不发给后端）。
+/// `key` 即命令名；新增命令时在 App 的命令分派处同步加分支。
+export const BUILTIN_SLASH_COMMANDS = [
+  {
+    key: 'goal',
+    description: '启动一个以目标为导向的任务，并持续运行直到完成',
+  },
+]
+
+/// 候选分组（渲染层按此出分节标题，顺序即展示顺序）。
+export const SLASH_GROUP_RECENT = 'recent'
+export const SLASH_GROUP_COMMAND = 'command'
+export const SLASH_GROUP_SKILL = 'skill'
+export const SLASH_GROUPS = [
+  [SLASH_GROUP_RECENT, '最近使用'],
+  [SLASH_GROUP_COMMAND, '命令'],
+  [SLASH_GROUP_SKILL, '技能'],
+]
+
+/// 「最近使用」最多记录条数。
+export const SLASH_RECENT_LIMIT = 5
 
 /**
  * 根据光标前的文本判断是否处于 @ 或 / 补全态。
@@ -26,30 +48,110 @@ export function detectMention(text, pos) {
   return null
 }
 
+/// 单个命令/技能对查询的模糊匹配；名称命中优先（描述命中降 5 分）。
+function matchSlash(q, key, description) {
+  const m = fuzzyMatch(q, key)
+  if (m) return { score: m.score, hl: m.idx.map((i) => i + 1) }
+  if (description) {
+    const d = fuzzyMatch(q, description)
+    if (d) return { score: d.score - 5, hl: [] }
+  }
+  return null
+}
+
 /**
- * 构造 `/` 补全候选：技能清单（按模糊匹配得分降序，最多 50 条）。
+ * 构造 `/` 补全候选：最近使用 → 内置命令 → 技能（每项带 `group`，渲染层分节）。
  *
- * 技能匹配优先比名称，其次比描述（描述命中降权 5 分）；
- * 名称命中时 `hl` 为描述文本里需要高亮的下标（+1 偏移，因标题带前导 `/`）。
+ * 同一命令可以**同时**出现在「最近使用」和它自己的分组里（与常见启动器一致：
+ * 最近区是快捷入口，不是从原分组里移走）。
+ *
+ * @param {string} query 当前输入的查询串
+ * @param {Array<{name:string, description?:string}>} skills 技能清单
+ * @param {string[]} [recentKeys] 最近使用过的命令/技能名（最新在前，由宿主持久化）
  */
-export function buildSlashItems(query, skills) {
+export function buildSlashItems(query, skills, recentKeys = []) {
   const q = query || ''
+
+  // 全集键 → 候选（用于「最近使用」按名取回，并校验最近记录没有指向已删除的技能）。
+  const catalog = new Map()
+  const commands = BUILTIN_SLASH_COMMANDS.map((c) => ({
+    key: c.key,
+    title: `/${c.key}`,
+    sub: c.description,
+    kind: '命令',
+    group: SLASH_GROUP_COMMAND,
+    builtin: c.key,
+  }))
+  for (const c of commands) catalog.set(c.key, c)
+  for (const s of skills || []) {
+    catalog.set(s.name, {
+      key: s.name,
+      title: `/${s.name}`,
+      sub: s.description,
+      kind: '技能',
+      group: SLASH_GROUP_SKILL,
+    })
+  }
+
+  const items = []
+
+  // 最近使用：按记录顺序，仍须命中当前过滤（指向已删技能的残留记录自然被跳过）。
+  for (const key of recentKeys || []) {
+    const base = catalog.get(key)
+    if (!base) continue
+    if (q && !matchSlash(q, key, base.sub)) continue
+    items.push({ ...base, group: SLASH_GROUP_RECENT, score: 1e9, hl: [] })
+  }
+
+  // 内置命令：空查询全列；有查询时模糊过滤。
+  for (const c of commands) {
+    if (q && !matchSlash(q, c.key, c.sub)) continue
+    const hit = q ? matchSlash(q, c.key, c.sub) : { score: 0, hl: [] }
+    items.push({ ...c, score: hit.score, hl: hit.hl })
+  }
+
+  // 技能：名称/描述模糊匹配 → 得分降序 → 最多 50 条。
   const skillItems = (skills || [])
     .map((s) => {
-      const m = fuzzyMatch(q, s.name)
-      if (m) {
-        return { key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能', score: m.score, hl: m.idx.map((i) => i + 1) }
+      if (q) {
+        const hit = matchSlash(q, s.name, s.description)
+        return hit ? {
+          key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能',
+          group: SLASH_GROUP_SKILL, score: hit.score, hl: hit.hl,
+        } : null
       }
-      const d = s.description ? fuzzyMatch(q, s.description) : null
-      if (d) {
-        return { key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能', score: d.score - 5, hl: [] }
+      return {
+        key: s.name, title: `/${s.name}`, sub: s.description, kind: '技能',
+        group: SLASH_GROUP_SKILL, score: 0, hl: [],
       }
-      return null
     })
     .filter(Boolean)
     .sort((a, b) => b.score - a.score)
     .slice(0, 50)
-  return skillItems
+  items.push(...skillItems)
+
+  return items
+}
+
+/// 把新使用的命令/技能名并入最近记录：最新在前、去重、截断到上限。纯函数（持久化在宿主）。
+export function pushSlashRecent(recentKeys, key) {
+  const rest = (recentKeys || []).filter((k) => k !== key)
+  return [key, ...rest].slice(0, SLASH_RECENT_LIMIT)
+}
+
+/**
+ * 解析发送文本开头的内置斜杠命令（用户不走补全菜单、直接手打 `/goal 做某事` 的兜底入口）。
+ *
+ * @returns {{command:string, rest:string}|null}
+ *   `/goal` → `{ command:'goal', rest:'' }`；`/goal 把事做完` → rest 为命令后文本；
+ *   非内置命令（技能名等）或不带 `/` 前缀返回 null（按普通消息发送）。
+ */
+export function parseLeadingSlashCommand(text) {
+  const m = String(text || '').match(/^\/([a-zA-Z0-9_-]+)(?:[\s\n]+([\s\S]*))?$/)
+  if (!m) return null
+  const known = BUILTIN_SLASH_COMMANDS.some((c) => c.key === m[1])
+  if (!known) return null
+  return { command: m[1], rest: (m[2] || '').trim() }
 }
 
 /**

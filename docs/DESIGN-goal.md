@@ -115,21 +115,29 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   本 run 是活跃目标的当前轮**时追加。`goal_active` 在 `run_exec` 里读一次——goal 状态只在
   run 之间变化（supervise 在 finalize 推进），run 生命周期内恒定。
 - 前端分三层，**状态机 / 纯函数 / 视图分开**：
-  - `goalCard.js`：纯函数（状态判定 / 进度文案 / 输入校验 / `GOAL_TEXT_LIMIT` /
-    `GOAL_TOOL`），有单测；工具名与状态字面量**只有这一处**来源。
-  - `useGoal.js`：会话级状态机（拉取 / 开启 / 停止 / 复位），带会话代际守卫；
+  - `goalCard.js`：纯函数（状态判定 / 进度文案 / 标题措辞 `goalHeading` / 输入校验 /
+    `GOAL_TEXT_LIMIT` / `GOAL_TOOL`），有单测；工具名与状态字面量**只有这一处**来源。
+  - `useGoal.js`：会话级状态机（拉取 / 开启 / 停止 / 修改 / 删除 / 复位），带会话代际守卫；
     宿主（`App.jsx`）只负责把它接到会话上下文上。
-  - `goalCard.jsx`：`GoalSection`（目标条 + 开启面板的**唯一装配处**，含归属判据）、
-    `GoalBar`（状态徽标 / 第 N/M 轮 / 「本轮进行中」活性标记 / 全文展开 / 停止 /
-    目标报告）、`GoalStartPanel`（忙态原因、字符计数、Esc 取消、Ctrl+Enter 开启）。
+  - `goalCard.jsx`：`GoalSection`（目标条 + 修改对话框的**唯一装配处**，含归属判据）、
+    `GoalBar`（靶心 / 状态标题 / 目标摘要 / 编辑 / 停止 / 两段式删除 / 展开详情）、
+    `GoalEditDialog`（修改目标描述的模态：Esc 取消、Ctrl+Enter 确认）。
   - `toolCards.jsx::GoalConclusionCard`：`finish_goal` 的成功调用渲染成「目标达成」结论卡，
     与 `FinishCard` 同一套 HTML 渲染与截断提示。
+- **开启入口是输入框的 `/goal` 斜杠命令**（`mention.js::BUILTIN_SLASH_COMMANDS`），
+  不再有内联开启面板：
+  - 输入 `/` 弹出命令菜单（「最近使用 / 命令 / 技能」三个分组），选中 Goal 后输入框进入
+    **Goal 输入模式**（彩色 `Goal` 徽标 + 短占位符「输入你的任务。」），直接写任务发送即开启；
+    手打 `/goal 任务内容` 直接发送也能开启（`parseLeadingSlashCommand` 兜底）。
+  - Esc（或点徽标 ×）退出 Goal 模式；会话忙时该模式只提供停止按钮（目标不能排队/插入，
+    后端对忙碌会话回 409，前端同口径不放行）。Goal 模式不跨会话存活，模式中的文本不进草稿。
 - 渲染位置：目标区属于会话线程（`threadPane.jsx` 里的 `<GoalSection>`），位于消息区之下、
   输入区之上——目标是**会话级持续状态**，放进消息流会随滚动消失。
 - 判据的两条不变量（都有静态门禁）：工具名不得在渲染层再写一遍字面量；
-  开启按钮的可用性必须与后端「会话忙 ⇒ 409」同口径，**并给出原因**。
+  Goal 模式忙态必须拦截发送（与后端「会话忙 ⇒ 409」同口径）。
 - API：`POST /api/sessions/:id/goal`（开启）、`GET /api/sessions/:id/goal`（读最近一条）、
-  `POST /api/goals/:id/cancel`（停止）。
+  `POST /api/goals/:id/cancel`（停止）、`PATCH /api/goals/:id`（修改进行中目标的描述，
+  仅 active；下一轮续跑生效）、`DELETE /api/goals/:id`（删除；活跃目标先取消当前轮再删行）。
 
 ## 7. 与既有机制的关系
 
@@ -140,6 +148,8 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 ## 8. 测试护栏
 
 - 后端 `crates/app/src/goal/tests.rs`：持久层（单活跃索引）、推进/终止决策、轮数上限、
-  失败退避、取消、重启恢复、提问时限分流、工具结果标记。
+  失败退避、取消、重启恢复、提问时限分流、工具结果标记、修改/删除目标。
 - 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约、进度文案不编造数字、输入校验上限、
-  卡片确实接上 API 与 `App.jsx`。
+  卡片确实接上 API 与 `App.jsx`、`/goal` 命令与 Goal 模式接线、忙态拦截、修改对话框与目标条守卫。
+- 前端 `frontend/src/mention.test.mjs`：内置命令分组（最近使用 / 命令 / 技能）、
+  最近记录去重截断、手打 `/goal` 的命令解析。

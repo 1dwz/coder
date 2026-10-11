@@ -43,7 +43,7 @@ use anyhow::Context;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
@@ -260,6 +260,23 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.finished_at
         ],
     )?;
+    Ok(())
+}
+
+/// 改写目标描述（目标条「修改目标」）：只改 objective，完成标准不动。
+/// 已在跑的当前轮 prompt 不会变；下一轮续跑提示（[`continuation_prompt`]）自然读新值。
+fn db_update_objective(db: &Db, id: &str, objective: &str) -> anyhow::Result<()> {
+    db.lock()?.execute(
+        "UPDATE goals SET objective=?2, updated_at=?3 WHERE id=?1",
+        rusqlite::params![id, objective, crate::clock::now_rfc3339()],
+    )?;
+    Ok(())
+}
+
+/// 删除目标行（目标条「删除」）。活跃目标由调用方先取消当前轮 run——
+/// run 收尾时 supervise 查不到 goal 行即什么都不做，不会复活已删除的目标。
+fn db_delete_goal(db: &Db, id: &str) -> anyhow::Result<()> {
+    db.lock()?.execute("DELETE FROM goals WHERE id=?1", [id])?;
     Ok(())
 }
 
@@ -634,6 +651,40 @@ fn cancel(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
     Ok(goal)
 }
 
+/// 修改目标描述：只允许改**进行中**的目标（终态报告已是既成结论，没有改写意义）。
+/// 当前轮 prompt 已发出、不受影响；下一轮续跑提示读新 objective。
+fn edit(state: &SharedState, goal_id: &str, objective: &str) -> anyhow::Result<Goal> {
+    let mut goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
+    if goal.status != STATUS_ACTIVE {
+        anyhow::bail!("目标已处于终态 {}，无法修改", goal.status);
+    }
+    let objective = objective.trim();
+    if objective.is_empty() {
+        anyhow::bail!("目标描述不能为空");
+    }
+    if objective.chars().count() > 8000 {
+        anyhow::bail!("目标描述超长（上限 8000 字符）");
+    }
+    db_update_objective(&state.db, &goal.id, objective)?;
+    goal.objective = objective.to_string();
+    tracing::info!(goal = %goal.id, "用户修改了目标描述");
+    Ok(goal)
+}
+
+/// 删除目标：活跃目标先取消当前轮 run（停止自动续跑），再删 goal 行。
+/// 终态目标直接删（用于从会话里关掉这条历史卡片）。
+fn remove(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
+    let goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
+    if goal.status == STATUS_ACTIVE {
+        if let Some(run_id) = goal.current_run_id.as_deref() {
+            state.runs.request_cancel(run_id);
+        }
+    }
+    db_delete_goal(&state.db, goal_id)?;
+    tracing::info!(goal = goal_id, status = goal.status, "用户删除了目标");
+    Ok(goal)
+}
+
 /// 启动恢复：进程重启后把「活跃但当前轮已终态且 supervise 没来得及跑」的 goal 推到
 /// 正确位置。仍在 pending/running 的当前轮由 `recover_runs` 重新调度，其 finalize 会
 /// 正常触发 supervise，这里不动它们。
@@ -796,6 +847,7 @@ pub fn router() -> Router<SharedState> {
             post(start_handler).get(get_handler),
         )
         .route("/api/goals/:id/cancel", post(cancel_handler))
+        .route("/api/goals/:id", patch(edit_handler).delete(delete_handler))
 }
 
 #[derive(Deserialize)]
@@ -856,6 +908,48 @@ async fn cancel_handler(
                 crate::routes::error_response(StatusCode::NOT_FOUND, msg)
             } else {
                 crate::routes::error_response(StatusCode::CONFLICT, msg)
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct EditGoalReq {
+    objective: String,
+}
+
+async fn edit_handler(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<EditGoalReq>,
+) -> Response {
+    match edit(&state, &id, &req.objective) {
+        Ok(goal) => Json(goal).into_response(),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("目标不存在") {
+                crate::routes::error_response(StatusCode::NOT_FOUND, msg)
+            } else if msg.contains("终态") {
+                crate::routes::error_response(StatusCode::CONFLICT, msg)
+            } else {
+                crate::routes::bad_request(&msg)
+            }
+        }
+    }
+}
+
+async fn delete_handler(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match remove(&state, &id) {
+        Ok(goal) => Json(goal).into_response(),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("目标不存在") {
+                crate::routes::error_response(StatusCode::NOT_FOUND, msg)
+            } else {
+                crate::routes::server_err(e)
             }
         }
     }

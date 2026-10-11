@@ -30,3 +30,11 @@ export const IcoUp = (p) => <Svg strokeWidth="2.2" {...p}><path d="M12 19V5M5 12
 export const IcoQuestion = (p) => <Svg {...p}><circle cx="12" cy="12" r="9" /><path d="M9.4 9.4a2.6 2.6 0 0 1 5.1.7c0 1.7-2.5 1.9-2.5 3.4" /><path d="M12 17.1v.3" /></Svg>
 export const IcoSun = (p) => <Svg {...p}><circle cx="12" cy="12" r="4" /><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M19.1 4.9l-1.7 1.7M6.6 17.4l-1.7 1.7" /></Svg>
 export const IcoMoon = (p) => <Svg {...p}><path d="M20.2 14.2A8.5 8.5 0 0 1 9.8 3.8a8.5 8.5 0 1 0 10.4 10.4z" /></Svg>
+/// 目标（靶心）：外圆 + 内圆 + 中心点（长期目标条 / /goal 命令用）。
+export const IcoGoal = (p) => (
+  <Svg {...p}><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4.2" /><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" /></Svg>
+)
+/// 暂停：圆圈内两竖（目标条「停止目标」）。
+export const IcoPause = (p) => (
+  <Svg {...p}><circle cx="12" cy="12" r="8.5" /><path d="M10 8.5v7M14 8.5v7" /></Svg>
+)

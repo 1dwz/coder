@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs'
 
 import {
   GOAL_TOOL, GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalTerminal, goalStatusLabel,
-  goalProgressText, goalTitle, goalStopReason, validateGoalInput,
+  goalHeading, goalProgressText, goalTitle, goalStopReason, validateGoalInput,
 } from './goalCard.js'
 
 /// 去掉注释后再断言：否则注释里提到的字样会让断言假绿（实测过：
@@ -51,6 +51,13 @@ t('状态标签覆盖四种取值', () => {
   assert.equal(goalStatusLabel('completed'), '已达成')
   assert.equal(goalStatusLabel('failed'), '失败')
   assert.equal(goalStatusLabel('cancelled'), '已停止')
+})
+
+t('目标条标题（goalHeading）覆盖四种状态', () => {
+  assert.equal(goalHeading('active'), '进行中的目标')
+  assert.equal(goalHeading('completed'), '已达成的目标')
+  assert.equal(goalHeading('failed'), '未达成的目标')
+  assert.equal(goalHeading('cancelled'), '已停止的目标')
 })
 
 t('进度文案：有/缺字段都不编造数字', () => {
@@ -95,19 +102,21 @@ t('卡片组件真的接上 API 与数据层（否则目标永远显示不出来
   const card = readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8')
   assert.match(card, /from '\.\/goalCard\.js'/, 'goalCard.jsx 必须引用数据层')
   assert.match(card, /export function GoalBar/, '必须导出 GoalBar')
-  assert.match(card, /export function GoalStartPanel/, '必须导出 GoalStartPanel')
-  assert.match(card, /export function GoalSection/, '必须有 GoalSection（目标条 + 面板的唯一装配处）')
+  assert.match(card, /export function GoalSection/, '必须有 GoalSection（目标条 + 修改对话框的唯一装配处）')
+  assert.match(card, /export function GoalEditDialog/, '必须导出修改目标对话框')
   const api = readFileSync(new URL('./api.js', import.meta.url), 'utf8')
   assert.match(api, /export const startGoal/, 'api.js 必须有 startGoal 封装')
   assert.match(api, /export const getGoal/, 'api.js 必须有 getGoal 封装')
   assert.match(api, /export const cancelGoal/, 'api.js 必须有 cancelGoal 封装')
+  assert.match(api, /export const editGoal/, 'api.js 必须有 editGoal 封装（修改目标）')
+  assert.match(api, /export const deleteGoal/, 'api.js 必须有 deleteGoal 封装（删除目标）')
   assert.match(api, /\/goal`/, 'api.js 必须打 /goal 端点')
   // 状态机在 useGoal.js（自 App.jsx 抽出）；App 只负责把它接到会话语境上。
   const hook = readFileSync(new URL('./useGoal.js', import.meta.url), 'utf8')
-  assert.match(hook, /import \{ startGoal, getGoal, cancelGoal \} from '\.\/api\.js'/, '状态机必须走 api.js 封装')
-  assert.match(hook, /validateGoalInput/, '开启前必须过校验（上限同源）')
+  assert.match(hook, /import \{ startGoal, getGoal, cancelGoal, editGoal, deleteGoal \} from '\.\/api\.js'/, '状态机必须走 api.js 封装')
+  assert.match(hook, /validateGoalInput/, '开启/修改前必须过校验（上限同源）')
   assert.match(hook, /sessionEpochRef/, '拉取/开启必须带会话代际守卫，否则旧会话响应会盖到新会话上')
-  // App 必须真的渲染线程区并把状态机接上；目标条与面板的装配在 threadPane.jsx 里
+  // App 必须真的渲染线程区并把状态机接上；目标条与对话框的装配在 threadPane.jsx 里
   // （拆分后目标区属于会话线程，不再是 App 的直属 JSX）。
   const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
   assert.match(app, /<ThreadPane/, 'App.jsx 必须渲染 ThreadPane（目标区就在它里面）')
@@ -115,7 +124,34 @@ t('卡片组件真的接上 API 与数据层（否则目标永远显示不出来
   assert.match(app, /goalCtl=\{goalCtl\}/, 'App.jsx 必须把目标状态机传给线程区')
   const thread = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
   assert.match(thread, /<GoalSection/, 'threadPane.jsx 必须渲染 GoalSection')
-  assert.match(thread, /onStart=\{goalCtl\.start\}/, '线程区必须把开启动作接到状态机上')
+  assert.match(thread, /onStop=\{goalCtl\.stop\}/, '线程区必须把停止动作接到状态机上')
+  assert.match(thread, /onEdit=\{goalCtl\.edit\}/, '线程区必须把修改动作接到状态机上')
+  assert.match(thread, /onRemove=\{goalCtl\.remove\}/, '线程区必须把删除动作接到状态机上')
+})
+
+t('开启入口在 /goal 斜杠命令：菜单含 Goal 命令，发送在 Goal 模式下走 goalCtl.start', () => {
+  // 防的漂移：旧版内联开启面板删除后，若 /goal 命令或 Goal 模式接线丢失，用户将无法开启目标。
+  // 反向对照：从 mention.js 删掉 goal 命令，或从 App 删掉 goalMode 分流，本条即红。
+  const mention = readFileSync(new URL('./mention.js', import.meta.url), 'utf8')
+  assert.match(mention, /key:\s*'goal'/, '斜杠命令清单必须含 goal')
+  assert.match(mention, /启动一个以目标为导向的任务/, 'goal 命令必须带说明（菜单里要显示）')
+  const composer = stripComments(readFileSync(new URL('./composer.jsx', import.meta.url), 'utf8'))
+  assert.match(composer, /goalMode/, '输入区必须有 Goal 模式概念')
+  assert.match(composer, /composerHint\(\{ busy, narrow, goalMode \}\)/, 'Goal 模式占位符必须走 composerHint 选词')
+  const hint = readFileSync(new URL('./composerHint.js', import.meta.url), 'utf8')
+  assert.match(hint, /输入你的任务。/, 'Goal 模式必须有专属短占位符')
+  const app = stripComments(readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'))
+  assert.match(app, /goalCtl\.start\(/, 'App 必须在 Goal 模式发送时调用 goalCtl.start')
+  assert.match(app, /parseLeadingSlashCommand/, '手打 /goal 直接发送也要能识别')
+})
+
+t('Goal 模式会话忙时不得放行开启（与后端 409 同口径）', () => {
+  // 防的漂移：后端对忙碌会话开启目标回 409「会话忙」；Goal 模式下 Enter 若仍走
+  // 排队/插入或直接放行，用户只会得到一条迟到的报错。反向对照：删掉 composer 里
+  // goalMode 的 busy 拦截，本条即红。
+  const composer = stripComments(readFileSync(new URL('./composer.jsx', import.meta.url), 'utf8'))
+  assert.match(composer, /if \(goalMode\) \{\s*if \(!busy\) onSend\(\)/, 'Goal 模式 Enter：忙时不得调用 onSend')
+  assert.match(composer, /goalMode \? \(\s*<button[^>]*stop/, 'Goal 模式忙时只提供停止按钮（不能排队/插入目标）')
 })
 
 t('目标工具卡接入 toolCards（成功 finish_goal 渲染目标结论卡）', () => {
@@ -131,36 +167,33 @@ t('目标工具卡接入 toolCards（成功 finish_goal 渲染目标结论卡）
   assert.match(code, /msg\.tool_name === GOAL_TOOL/, '结论卡分派必须用 GOAL_TOOL')
 })
 
-t('开启面板：会话忙时必须给出原因，不能只把按钮置灰', () => {
-  // 防的漂移：后端对忙碌会话回 409「会话忙」，而界面只提供一个永久置灰的按钮——
-  // 用户只能理解为「面板坏了」。反向对照：删掉 .gsp-blocked 那段 JSX，本条即红。
+t('修改目标对话框：字符上限与后端同源，支持 Esc 取消 / Ctrl+Enter 确认', () => {
+  // 防的漂移：对话框里另写一份 8000 或不显示计数——前端放行、后端 400/409。
+  // 反向对照：把 GOAL_TEXT_LIMIT 换成字面量 9999，本条即红。
+  assert.equal(GOAL_TEXT_LIMIT, 8000, '上限字面值必须与后端 goal handler 的 8000 一致')
   const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
-  assert.match(card, /className="gsp-blocked"/, '忙态必须渲染原因块')
-  assert.match(card, /\{busy && \(/, '忙态原因要与 busy 同源')
-  assert.match(card, /const canStart = [^\n]*!busy/, '开启按钮必须以 busy 为禁止条件（与后端 409 同口径）')
-})
-
-t('开启面板：字符上限与后端同源，超限即时可见', () => {
-  // 防的漂移：面板里另写一份 8000 或干脆不显示计数——前端放行、后端 400，
-  // 用户只看到一条迟到的报错。反向对照：把 GOAL_TEXT_LIMIT 换成字面量 9999，本条即红。
-  assert.equal(GOAL_TEXT_LIMIT, 8000, '上限字面值必须与后端 goal::start_handler 的 8000 一致')
-  const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
-  assert.match(card, /GOAL_TEXT_LIMIT/, '面板必须用同一个常量算计数与校验')
-  assert.doesNotMatch(card, /\b8000\b/, '面板不得再写死 8000（上限只有 GOAL_TEXT_LIMIT 一处）')
+  assert.match(card, /goal-edit-modal/, '必须渲染修改目标模态')
+  assert.match(card, /GOAL_TEXT_LIMIT/, '对话框必须用同一个常量算计数与校验')
+  assert.doesNotMatch(card, /\b8000\b/, '组件不得再写死 8000（上限只有 GOAL_TEXT_LIMIT 一处）')
   assert.match(card, /function Counter/, '必须有计数器组件')
-  assert.match(card, /onKeyDown=\{onKeyDown\}/, '面板输入框必须接键盘处理（Esc 取消 / Ctrl+Enter 开启）')
+  assert.match(card, /修改目标/, '对话框标题必须是「修改目标」')
 })
 
-t('目标条：「本轮进行中」的活性标记由 busy 驱动，且目标全文可展开', () => {
+t('目标条：「本轮进行中」活性标记由 busy 驱动，且详情可展开', () => {
   // 防的漂移：① 目标可跑几十轮，没有活性标记时用户分不清「在跑」与「卡死」；
   // ② 目标描述在标题处是单行省略，窄屏无 hover 提示，必须能展开看全文。
-  // 反向对照：删掉 gb-live 那段 JSX 或 gb-full 块，本条即红。
+  // 反向对照：删掉 gb-live 那段 JSX 或 gb-body 块，本条即红。
   const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
   assert.match(card, /className="gb-live"/, '必须有本轮活性标记')
   assert.match(card, /active && busy &&/, '活性标记必须以 active && busy 为条件（不猜、不谎报）')
-  assert.match(card, /className="gb-full"/, '必须能展开目标全文')
-  assert.match(card, /gb-expand/, '必须有全文开关')
-  assert.match(card, /setShowFull/, '全文开关必须真的切换展开态')
+  assert.match(card, /className="gb-body"/, '必须能展开详情正文')
+  assert.match(card, /gb-objective/, '展开区必须显示目标全文')
+  assert.match(card, /setExpanded/, '展开开关必须真的切换展开态')
+  // 操作按钮：编辑/停止/删除三件套 + 展开按钮；删除活跃目标是破坏性操作，必须有两段式确认。
+  assert.match(card, /gb-icon-btn delete/, '必须有删除按钮')
+  assert.match(card, /confirmDel/, '删除必须两段式确认（活跃目标会被停止）')
+  assert.match(card, /IcoPause/, '停止按钮用暂停图标')
+  assert.match(card, /IcoEdit/, '修改按钮用编辑图标')
   // busy 必须从 App 一路传到目标条（中途断了＝活性标记永远不出现）
   const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
   assert.match(app, /<ThreadPane[\s\S]{0,600}?busy=\{busy\}/, 'App 必须把 busy 传给线程区')

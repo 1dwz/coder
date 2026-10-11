@@ -40,7 +40,9 @@ import { isAtBottom, shouldFollow, nextAtBottom } from './scrollStick.js'
 import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
 import { fileToImage } from './images.js'
-import { detectMention, buildSlashItems, buildAtItems } from './mention.js'
+import {
+  detectMention, buildSlashItems, buildAtItems, pushSlashRecent, parseLeadingSlashCommand,
+} from './mention.js'
 import { IcoChevronRight, IcoEdit, IcoPlus, IcoSearch, IcoSidebar, IcoSun, IcoMoon } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
@@ -63,7 +65,6 @@ import {
 } from './unseen.js'
 import { storageRows, warnCount } from './storageStats.js'
 import { CUE, SOUND_STORAGE_KEY, playCue, soundEnabled, unlockAudio } from './sound.js'
-import { isGoalActive } from './goalCard.js'
 import { useGoal } from './useGoal.js'
 import { NOTICE_KIND } from './notice.js'
 import { useNotice } from './useNotice.js'
@@ -110,6 +111,10 @@ function useNarrowScreen(maxWidth = 700) {
 }
 
 // ---------------- 主界面 ----------------
+
+/// 斜杠命令「最近使用」的 localStorage 键（值为命令/技能名数组，最新在前）。
+const SLASH_RECENT_KEY = 'coder:slash-recent'
+
 export default function App() {
   const [sessions, setSessions] = useState([])
   const [pins, setPins] = useState([])   // 置顶工作区 cwd 列表（工作区级；无会话也常驻侧栏）
@@ -333,6 +338,16 @@ export default function App() {
   const [mention, setMention] = useState(null)          // { type: '@'|'/', start, query }
   const [mentionItems, setMentionItems] = useState([])
   const [mentionIdx, setMentionIdx] = useState(0)
+  // Goal 输入模式：输入框里打 /goal 并选中命令后进入；发送即开启长期目标（不是普通消息）。
+  // 不跨会话/刷新存活：切会话或 Esc 即退出，避免「恢复草稿但丢了模式」把目标描述当普通消息发出去。
+  const [goalMode, setGoalMode] = useState(false)
+  // 斜杠命令「最近使用」（最新在前，持久化在 localStorage；纯函数维护见 mention.js）。
+  const [slashRecent, setSlashRecent] = useState(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SLASH_RECENT_KEY) || '[]')
+      return Array.isArray(raw) ? raw.filter((k) => typeof k === 'string').slice(0, 5) : []
+    } catch { return [] }
+  })
   const allFilesRef = useRef(null)                      // 当前会话文件列表缓存
   const bottomRef = useRef(null)
   const runSubRef = useRef(null)                        // 当前会话活跃 run 的 EventSource 订阅
@@ -770,9 +785,10 @@ export default function App() {
   // ---- 会话级草稿（输入框隔离）----
   /// 把「当前会话」的输入区草稿（文本/图片/大文本附件）存回 draftsRef。
   /// 切会话之前调用；无当前会话则空操作。
+  /// Goal 模式下的文本**不入草稿**：模式不跨会话存活，恢复出一条普通文本会被误当普通消息发出。
   function saveDraft(sessionId) {
     if (!sessionId) return
-    draftsRef.current[sessionId] = { input, images, pastes }
+    draftsRef.current[sessionId] = { input: goalMode ? '' : input, images, pastes }
   }
   /// 从 draftsRef 恢复指定会话的草稿到当前输入区（无草稿则清空）。
   function restoreDraft(sessionId) {
@@ -1544,7 +1560,7 @@ export default function App() {
       if (!mention) { setMentionItems([]); return }
       let alive = true
       if (mention.type === '/') {
-        setMentionItems(buildSlashItems(mention.query, skills))
+        setMentionItems(buildSlashItems(mention.query, skills, slashRecent))
       } else {
         ensureFiles().then(() => {
           if (!alive) return
@@ -1552,14 +1568,45 @@ export default function App() {
         })
       }
       return () => { alive = false }
-    }, [mention, skills])
+    }, [mention, skills, slashRecent])
+
+  /// 进入 Goal 输入模式（选中 /goal 命令，或手打发送空的 /goal）：清空普通输入，
+  /// 后续发送走 goalCtl.start 而不是普通消息。
+  function enterGoalMode() {
+    setGoalMode(true)
+    setInput('')
+    setMention(null)
+    requestAnimationFrame(() => taRef.current?.focus())
+  }
+
+  /// 退出 Goal 输入模式（Esc / chip × / 成功开启后）：放弃这条目标草稿。
+  function exitGoalMode() {
+    setGoalMode(false)
+    setInput('')
+    setMention(null)
+    if (current?.id) delete draftsRef.current[current.id]
+    requestAnimationFrame(() => taRef.current?.focus())
+  }
+
+  /// 记下一次斜杠命令/技能使用（最近使用区）。localStorage 失败不影响主流程。
+  function rememberSlash(key) {
+    const next = pushSlashRecent(slashRecent, key)
+    setSlashRecent(next)
+    try { localStorage.setItem(SLASH_RECENT_KEY, JSON.stringify(next)) } catch { /* 隐私模式等 */ }
+  }
 
   function applyMention(item) {
     const ta = taRef.current
     if (!ta || !mention) return
+    // 内置斜杠命令（/goal）：输入区直接接管，不把命令文本留在输入框。
+    if (mention.type === '/' && item.builtin) {
+      rememberSlash(item.key)
+      if (item.builtin === 'goal') { enterGoalMode(); return }
+    }
     const pos = ta.selectionStart
     const m = detectMention(input, pos)
     const start = m ? m.start : mention.start
+    if (mention.type === '/') rememberSlash(item.key)
     const insert = mention.type === '@' ? `@${item.key} ` : `/${item.key} `
     const next = input.slice(0, start) + insert + input.slice(pos)
     setInput(next)
@@ -1963,6 +2010,7 @@ export default function App() {
     // 长期目标同理：先清空（不跨会话残留），再按**目标会话**拉取。
     goalCtl.reset()
     goalCtl.refresh(s.id)
+    setGoalMode(false)   // Goal 输入模式属于输入区，不跨会话存活
     // 撤销入口必须能跨刷新/重开会话恢复：任务结束那一刻没盯着看的人，回来也该能撤销
     // 上一条改动（后端只挑「已结束」的最近一次改动，运行中的任务不会从这里冒出来）。
     getSessionLastChanges(s.id)
@@ -2052,6 +2100,7 @@ export default function App() {
       setQueueEdit(null)
       // 长期目标同理：新会话不得挂着上一个会话的目标条（那个目标属于它自己的会话）。
       goalCtl.reset()
+      setGoalMode(false)
     } catch (e) { handleErr(e) }
   }
 
@@ -2523,6 +2572,33 @@ export default function App() {
 
   async function handleSend() {
     if (!current || !hasInput || busy) return
+    // Goal 输入模式：发送 = 开启长期目标（goalCtl.start 建首轮 run，不走普通消息链路）。
+    // 失败时保留模式与已输入文本（错误已走 notice），让用户改完再发。
+    if (goalMode) {
+      const objective = input.trim()
+      if (!objective) return
+      const ok = await goalCtl.start(objective, null)
+      if (!ok) return
+      setInput(''); setMention(null); setGoalMode(false)
+      if (current.id) delete draftsRef.current[current.id]
+      setBusy(true)   // 首轮 run 由后端建立，事件流到达前乐观占位（收尾时统一复位）
+      return
+    }
+    // 手打 `/goal [任务]` 的兜底（没走补全菜单）：带任务直接开启；空任务则进入 Goal 模式。
+    const cmd = parseLeadingSlashCommand(input.trim())
+    if (cmd?.command === 'goal') {
+      if (cmd.rest) {
+        const ok = await goalCtl.start(cmd.rest, null)
+        if (ok) {
+          setInput(''); setMention(null)
+          if (current.id) delete draftsRef.current[current.id]
+          setBusy(true)
+        }
+      } else {
+        enterGoalMode()
+      }
+      return
+    }
     const command = input.trim()
     cancelRequestedRef.current = false
     replayingRunRef.current = false
@@ -3537,9 +3613,8 @@ export default function App() {
               onStop={handleStop}
               compact={compact}
               onCompact={handleCompact}
-              goalActive={isGoalActive(goalCtl.goal)}
-              goalPanelOpen={goalCtl.panelOpen}
-              onToggleGoal={() => { goalCtl.setPanelOpen((v) => !v); goalCtl.setError('') }}
+              goalMode={goalMode}
+              onExitGoalMode={exitGoalMode}
               modes={modes}
               modeState={modeState}
               modeReason={modeReason}

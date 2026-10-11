@@ -83,8 +83,8 @@ t('App 必须走 notice 模块，不得再裸用一条 error 字符串 + error-b
   assert.match(app, /createBannerMachine\(\(v\) => setNotice\(v, NOTICE_KIND\.ERROR\)\)/,
     '失联横幅必须经 setNotice 写入（且标 error 级）——旧写法把它直接塞进 error 字符串')
   assert.doesNotMatch(app, /className="error-bar"/, 'error-bar 已整体替换为 NoticeBar')
-  // 只禁**裸** setError（提示条那条通道）；`goalCtl.setError` 是目标面板自己的行内错误，
-  // 是另一个通道，不属于本条。用 matchAll 而不是 doesNotMatch：后者失败时会把整份 App.jsx
+  // 只禁**裸** setError（提示条那条通道）；目标开启/修改失败也走 onError → notice，
+  // 没有第二套错误通道。用 matchAll 而不是 doesNotMatch：后者失败时会把整份 App.jsx
   // 打印出来（两万行），噪音把真正的原因淹没。
   const bare = [...app.matchAll(/(?<![\w.])setError\(/g)].length
   assert.equal(bare, 0, 'App 不该再有裸 setError（提示条状态只由 useNotice 持有）')

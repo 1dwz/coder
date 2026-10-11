@@ -173,20 +173,17 @@ export function ThreadPane({
   {undoNote && !busy && (
     <div className="undo-note">{undoNote}</div>
   )}
-  {/* 长期目标：目标条 + 开启面板的装配在 `goalCard.jsx::GoalSection`（归属判据、
-      忙态与面板开关三者的咬合关系只有一处实现，不在 App 里再拼一遍）。 */}
+  {/* 长期目标：目标条（含修改/停止/删除）的装配在 `goalCard.jsx::GoalSection`
+      （归属判据、忙态与按钮组的咬合只有一处实现）。开启入口在输入框 /goal 命令。 */}
   <GoalSection
     currentId={current?.id}
     goal={goalCtl.goal}
     goalOwner={goalCtl.owner}
-    panelOpen={goalCtl.panelOpen}
     busy={busy}
-    starting={goalCtl.starting}
     stopping={goalCtl.stopping}
-    error={goalCtl.error}
-    onStart={goalCtl.start}
     onStop={goalCtl.stop}
-    onCancel={() => { goalCtl.setPanelOpen(false); goalCtl.setError('') }}
+    onEdit={goalCtl.edit}
+    onRemove={goalCtl.remove}
   />
   {/* 上下文压缩的一行说明：折叠了几条 / 为什么没压成 / 为什么失败。
       **不按 busy 隐藏**（与撤销说明相反）：压缩是会话级的一次性事实，

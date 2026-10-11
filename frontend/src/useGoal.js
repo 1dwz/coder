@@ -1,17 +1,16 @@
-// 长期目标（goal）的会话级状态机：拉取 / 开启 / 停止 / 复位。
+// 长期目标（goal）的会话级状态机：拉取 / 开启 / 停止 / 修改 / 删除 / 复位。
 //
 // 为什么抽成 hook（本文件从 App.jsx 抽出，行为逐条对应）：
 // 这几件事要在**多个**入口被调用——切会话、新建会话、回合结束（事件流收尾）、
-// 输入区按钮开面板——而它们共享同一份状态与同一套会话归属判据
-// （`currentIdRef` / `sessionEpochRef`）。散在 App 的几千行里时，任何一处漏掉复位
-// 都会留下「上一个会话的目标条」这类跨会话残留，而前端**没有编译期标识符检查**
-// 之外的门禁能发现它（见 `.coder/memory/长期目标功能.md`）。
+// 输入区 /goal 命令开启、目标条按钮停止/改/删——而它们共享同一份状态与同一套会话
+// 归属判据（`currentIdRef` / `sessionEpochRef`）。散在 App 的几千行里时，任何一处漏掉
+// 复位都会留下「上一个会话的目标条」这类跨会话残留。
 //
 // 会话归属判据（`owner`）与队列/撤销同一手法：拉取是异步的，旧会话的响应可能晚于
 // 切会话那一刻到达，渲染处据此只在本会话显示，绝不显示一个不知来自哪个会话的旧目标。
 
 import { useState } from 'react'
-import { startGoal, getGoal, cancelGoal } from './api.js'
+import { startGoal, getGoal, cancelGoal, editGoal, deleteGoal } from './api.js'
 import { validateGoalInput } from './goalCard.js'
 
 /// `currentIdRef` / `sessionEpochRef` 由宿主持有（它们也在别处用）；
@@ -20,10 +19,7 @@ import { validateGoalInput } from './goalCard.js'
 export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onError }) {
   const [goal, setGoal] = useState(null)
   const [owner, setOwner] = useState(null)              // 归属判据：发起方会话 id
-  const [panelOpen, setPanelOpen] = useState(false)     // 开启目标面板
-  const [starting, setStarting] = useState(false)
   const [stopping, setStopping] = useState(false)
-  const [error, setError] = useState('')                // 开启失败的原因（给面板显示）
 
   /// 拉取会话最近一条长期目标（任意状态）。
   ///
@@ -47,31 +43,28 @@ export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onEr
   }
 
   /// 开启长期目标：校验输入 → POST → 打开（后端已建首轮 run）→ 通知宿主刷新会话列表。
+  /// 返回是否成功（宿主据此决定是否退出 Goal 输入模式；失败时保留用户已输入的文本）。
   ///
   /// 首轮 run 由后端创建并立即后台执行，宿主那边的 `GET /api/sessions/:id/active-run`
-  /// （打开会话时已做）+ 事件流订阅共同驱动；目标开启后「进行中」状态由目标条显示，
-  /// 用户不必盯着消息流。
+  /// （打开会话时已做）+ 事件流订阅共同驱动；目标开启后「进行中」状态由目标条显示。
   async function start(objective, doneWhen) {
     const sid = currentIdRef.current
-    if (!sid) return
+    if (!sid) return false
     const v = validateGoalInput(objective, doneWhen)
-    if (!v.ok) { setError(v.error); return }
+    if (!v.ok) { onError?.(new Error(v.error)); return false }
     const myEpoch = sessionEpochRef.current
-    setStarting(true)
-    setError('')
     try {
       const g = await startGoal(sid, v.objective, v.doneWhen)
-      if (sessionEpochRef.current !== myEpoch) return   // 期间切走了：不把旧会话的目标挂到新会话
+      if (sessionEpochRef.current !== myEpoch) return true   // 期间切走了：后端已开启，只是不在本视图挂状态
       setGoal(g)
       setOwner(sid)
-      setPanelOpen(false)
       onSessionsChanged?.()
       refresh(sid)
+      return true
     } catch (e) {
-      if (sessionEpochRef.current !== myEpoch) return
-      setError(String(e?.message || e))
-    } finally {
-      setStarting(false)
+      if (sessionEpochRef.current !== myEpoch) return false
+      onError?.(e)
+      return false
     }
   }
 
@@ -90,17 +83,47 @@ export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onEr
     }
   }
 
-  /// 切会话 / 新建会话：清空（不跨会话残留），面板与错误一并收起。
+  /// 修改目标描述（目标条「修改目标」）。只允许改进行中的目标（后端 409 兜底）。
+  /// 返回是否成功（失败时模态保留文本与报错出口）。
+  async function edit(g, objective) {
+    if (!g?.id) return false
+    const obj = String(objective ?? '').trim()
+    const v = validateGoalInput(obj, null)
+    if (!v.ok) { onError?.(new Error(v.error)); return false }
+    try {
+      const updated = await editGoal(g.id, v.objective)
+      setGoal(updated)
+      return true
+    } catch (e) {
+      onError?.(e)
+      return false
+    }
+  }
+
+  /// 删除目标：活跃目标后端会先停止当前轮；成功后本地同步清空卡片。
+  async function remove(g) {
+    if (!g?.id) return false
+    try {
+      await deleteGoal(g.id)
+      // 只清自己这条：await 期间目标可能已被推进/替换，别把新状态误清掉。
+      setGoal((cur) => (cur?.id === g.id ? null : cur))
+      onSessionsChanged?.()
+      return true
+    } catch (e) {
+      onError?.(e)
+      return false
+    }
+  }
+
+  /// 切会话 / 新建会话：清空（不跨会话残留）。
   /// 调用方随后按**目标会话**调一次 `refresh(sid)`——本函数只负责清，不做拉取。
   function reset() {
     setGoal(null)
     setOwner(null)
-    setPanelOpen(false)
-    setError('')
   }
 
   return {
-    goal, owner, panelOpen, setPanelOpen, starting, stopping, error, setError,
-    refresh, start, stop, reset,
+    goal, owner, stopping,
+    refresh, start, stop, edit, remove, reset,
   }
 }
