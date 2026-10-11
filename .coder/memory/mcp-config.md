@@ -1,6 +1,6 @@
 # MCP 内部机制与已装载 server
 
-路径、优先级、生效方式与字段闭集见 system 段的「工程事实」章节（源：`system_instruction.rs` 的 `FACTS` 常量）和 `.coder/rules/mcp配置字段.md`；
+路径、优先级、生效方式与字段闭集见内置规则「工程事实」（源：`crates/app/resources/rules/engineering-facts.md`）和 `.coder/rules/mcp配置字段.md`；
 此处只记**内部实现细节**与**本机实际装载了哪些 server**。
 
 ## 超时：“不限时”这一档（2026-10-11 新增）
@@ -109,8 +109,9 @@ server 凭空消失，症状只能是 `call_by_full_name` 返回 `None`（本用
   或 `uv tool list` 看安装清单。不要凭猜写旧 venv 路径。
 - 修复后已实测：`connected`，注册 **66 个工具**（`decompile` / `disasm` / `patch` /
   `idb_open` / `survey_binary` 等）。曾为 65，随 server 版本增减——**以 `GET /api/mcp/servers` 为准**，不要据本文写死。
-- 该 server 的存在是 `system_instruction.rs` 的 `FACTS` 的历史依据（旧版曾有一条「桌面装有 IDA 9.x、MCP 已配置 ida-pro-mcp」的事实框定，**已随系统指令重写删除**，现行 FACTS 里搜不到 IDA）。
-  不要按旧记忆去 FACTS 里找这条文本框定；路径错了仍会让 `GET /api/mcp/servers` / `/api/health` 变红。
+- 该 server 的存在曾是系统指令里一条「桌面装有 IDA 9.x、MCP 已配置 ida-pro-mcp」事实框定的历史依据；
+  该框定随系统指令重写已删除，现行内置规则 `engineering-facts.md` 里搜不到 IDA。
+  路径错了仍会让 `GET /api/mcp/servers` / `/api/health` 变红。
 
 ### web — Tavily 网络搜索
 
@@ -121,17 +122,13 @@ server 凭空消失，症状只能是 `call_by_full_name` 返回 `None`（本用
 - API 密钥：`TAVILY_API_KEYS` 环境变量（逗号分隔）优先；否则用 `server.py::get_api_keys` 里的内置兜底密钥。
   客户端做**密钥轮换**：401/403 永久标 DEAD，429/5xx 换下一个；单密钥连续 3 次失败即 DEAD。
 
-## 提示词里注入的是「运行状态」，不是配置
+## 提示词里不注入任何 MCP 运行状态（2026-10-11 起）
 
-- 注入点：`agent/mod.rs::build_system_prompt`（**函数体很长，勿记行号**；定位用 `push_context_section_priority("MCP 连接状态"`），段名 `## MCP 连接状态`，`Priority::Low`。
-  它进的是 **context 段**（首轮 user 消息，落库 `kind='context'`），**不是 system 段**——system 段里没有任何 MCP 状态。
-- **只在存在未连接 server 时整段注入**（判据 `any_down`）。一旦注入，列出的是**全部** server（含已连接的）：
-  所以段首文案「以下外部 MCP server 未连接」底下出现 `- xxx（eager）：已连接，N 个工具` 是**正常形态**，不是 bug。
-- 每行只取 `name / lifecycle / status / 工具数量 / error` 五项：connected 写「已连接，N 个工具」，
-  failed 写「连接失败——{error}」（error 去换行后截断至 `MAX_MCP_ERROR_CHARS = 200`）。
-  最多列 `MAX_MCP_STATUS_ROWS = 20` 行，超出在段尾声明省略数。
-- **`mcp.json` 的配置内容（command / args / env / headers / url、API key）绝不进提示词**：
-  实测对线上 `data.db` 的 `kind='context'` 消息做子串比对，配置值零命中。
-  工具名也不进文字段，只经请求的 `tools` 字段下发。
-- system 段里与 MCP 有关的只有「工程事实」段——正文在 `crates/app/src/system_instruction.rs` 的 `FACTS` 常量里的**静态**条目（路径、顶层键 `mcpServers`、热重载语义、
-  命名空间前缀、`GET /api/mcp/servers` 端点）——逐字节稳定，不含任何动态状态。**不存在** `system-instruction.md` 这个文件（旧载体已删）。
+- 旧的 `## MCP 连接状态` 首轮上下文段（未连接 server 清单、`push_context_section("MCP 连接状态")`）
+  **已整份删除**（与「子代理协作 / 工具插件 / 工作区记忆」同期移除，见
+  `.coder/rules/系统指令构建.md`「已彻底移除的四段」）。现在找 `build_system_prompt`
+  里的 MCP 状态注入只会扑空，不要把它加回来。
+- 现行口径：`mcp.json` 的配置内容（command / args / env / headers / url、API key）
+  与运行状态都**不进任何提示词文字段**；工具经请求的 `tools` 字段下发，工具名前缀
+  `mcp__<server>__` 这一条静态事实在内置规则 `engineering-facts.md`。
+- MCP 健康状态只走 `/api/health` 的 `degraded`（`failed > 0` 即降级），不进模型上下文。
