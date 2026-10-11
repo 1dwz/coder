@@ -198,7 +198,8 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 - 后端 `crates/app/src/goal/tests.rs`：持久层（单活跃索引 + 旧列迁移幂等 + 真旧版表迁移）、
   推进/终止决策、轮数上限、token 预算耗尽与按目标覆盖、失败退避、
   blocked 三连判据（同条件累加/换条件重置/推进清零/参数校验/**同 run 重复调用不重复计数**/
-  complete 打断连续性）、`get_goal_status` 只读工具（字段/门控/清单同源）、取消、重启恢复、
+  complete 打断连续性/**最后一轮 blocked 仍受轮数上限与 token 预算约束，不绕过续跑**）、
+  `get_goal_status` 只读工具（字段/门控/清单同源）、取消、重启恢复、
   提问时限分流、工具结果标记、修改/删除目标。
 - 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约（5 态含 blocked）、预算文案不编造、
   blocked 卡片分流、进度文案、输入校验上限、卡片确实接上 API 与 `App.jsx`、`/goal` 命令与

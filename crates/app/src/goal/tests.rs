@@ -962,6 +962,120 @@ fn 同一阻塞连续两轮续跑第三轮判blocked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 回归护栏：最后一轮（turns==max_turns）模型报告 blocked 且未达三连上限时，
+/// settle_claimed 的 blocked 分支委托给 advance——轮数自增后超限必须判 failed，
+/// 不允许「blocked 想续跑」就绕过轮数上限再开一轮。
+#[test]
+fn blocked发生在最后一轮时遵守轮数上限不额外续跑() {
+    let (state, dir) = state_and_dir("goal-blk-lastturn");
+    let sid = new_session(&state, ".");
+    scoped(|| {
+        // 当前轮（第 2 轮 = 上限轮）已终态；此前已连续报告 1 次同一阻塞（1 < 3）。
+        let run = state.runs.create(&sid, "turn").unwrap();
+        state.db.update_run_status(&run.id, "running").unwrap();
+        state.db.finish_run_or_log(&run.id, "done", None);
+        let g = Goal {
+            id: "g-last".into(),
+            session_id: sid.clone(),
+            objective: "做事".into(),
+            done_when: None,
+            status: STATUS_ACTIVE.into(),
+            turns: 2,
+            max_turns: 2,
+            consecutive_errors: 0,
+            current_run_id: Some(run.id.clone()),
+            finish_claimed: 1,
+            finish_outcome: Some(OUTCOME_BLOCKED.into()),
+            blocked_count: 1,
+            last_blocker: Some("需要管理员权限".into()),
+            report: Some("<div>卡住</div>".into()),
+            token_budget: 0,
+            tokens_used: 0,
+            stop_reason: None,
+            created_at: crate::clock::now_rfc3339(),
+            updated_at: crate::clock::now_rfc3339(),
+            finished_at: None,
+        };
+        db_insert_goal(&state.db, &g).unwrap();
+        supervise(&state, &sid, &run.id, "done", None, None);
+        let after = db_get_goal(&state.db, "g-last").unwrap().unwrap();
+        assert_eq!(
+            after.status, STATUS_FAILED,
+            "最后一轮 blocked 未达三连，仍受轮数上限约束，必须 failed 而非续跑"
+        );
+        assert!(after.stop_reason.as_deref().unwrap().contains("轮数上限"));
+        assert_eq!(after.turns, 3, "轮数照常自增后才判超限");
+        assert_eq!(
+            after.current_run_id.as_deref(),
+            Some(run.id.as_str()),
+            "超限后不得新建续跑 run"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回归护栏：blocked 续跑与正常推进走同一个 advance，token 预算耗尽时必须判 failed，
+/// 不允许借「报告阻塞、要求换做法续跑」绕过预算再开一轮。
+#[test]
+fn blocked续跑时预算耗尽判失败而非绕过预算() {
+    let (state, dir) = state_and_dir("goal-blk-budget");
+    let sid = new_session(&state, ".");
+    scoped(|| {
+        let run = state.runs.create(&sid, "turn").unwrap();
+        state.db.update_run_status(&run.id, "running").unwrap();
+        state.db.finish_run_or_log(&run.id, "done", None);
+        let g = Goal {
+            id: "g-bbudget".into(),
+            session_id: sid.clone(),
+            objective: "做事".into(),
+            done_when: None,
+            status: STATUS_ACTIVE.into(),
+            turns: 1,
+            max_turns: 50,
+            consecutive_errors: 0,
+            current_run_id: Some(run.id.clone()),
+            finish_claimed: 1,
+            finish_outcome: Some(OUTCOME_BLOCKED.into()),
+            blocked_count: 1,
+            last_blocker: Some("需要管理员权限".into()),
+            report: Some("<div>卡住</div>".into()),
+            token_budget: 100,
+            tokens_used: 0,
+            stop_reason: None,
+            created_at: crate::clock::now_rfc3339(),
+            updated_at: crate::clock::now_rfc3339(),
+            finished_at: None,
+        };
+        db_insert_goal(&state.db, &g).unwrap();
+        // goal 创建之后花了 120 tokens（超过 100 预算）。
+        let now = crate::clock::now_rfc3339();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO messages(session_id, role, content, total_tokens, created_at) \
+                 VALUES(?1,'assistant','本轮回复',120,?2)",
+                rusqlite::params![sid, now],
+            )
+            .unwrap();
+        supervise(&state, &sid, &run.id, "done", None, None);
+        let after = db_get_goal(&state.db, "g-bbudget").unwrap().unwrap();
+        assert_eq!(
+            after.status, STATUS_FAILED,
+            "blocked 续跑同样受预算约束，超预算必须 failed"
+        );
+        assert!(after.stop_reason.as_deref().unwrap().contains("token 预算"));
+        assert_eq!(after.tokens_used, 120);
+        assert_eq!(
+            after.current_run_id.as_deref(),
+            Some(run.id.as_str()),
+            "超预算后不得新建续跑 run"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn 阻塞条件变化时计数重置为1() {
     let (state, dir) = state_and_dir("goal-blk-change");
