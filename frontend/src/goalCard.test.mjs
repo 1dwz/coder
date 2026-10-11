@@ -86,8 +86,12 @@ t('token 紧凑格式与预算文案', () => {
   assert.equal(goalBudgetText({ token_budget: 50_000 }), 'tokens 0/50k')
 })
 
-t('blocked 结论卡副标题带次数（来自工具结果 meta）', () => {
+t('blocked 结论卡副标题带次数（来自工具结果 meta），达上限时措辞为终止', () => {
+  assert.equal(blockedCardSubtitle({ blocked_count: 1, blocked_limit: 3 }), '阻塞报告（第 1/3 次，目标继续）')
   assert.equal(blockedCardSubtitle({ blocked_count: 2, blocked_limit: 3 }), '阻塞报告（第 2/3 次，目标继续）')
+  // 第 3/3 次：该调用即终止条件，不得再说「目标继续」（与结果相反的文案是缺陷）
+  assert.equal(blockedCardSubtitle({ blocked_count: 3, blocked_limit: 3 }), '阻塞报告（第 3/3 次，达到连续上限，目标终止）')
+  assert.equal(blockedCardSubtitle({ blocked_count: 4, blocked_limit: 3 }), '阻塞报告（第 4/3 次，达到连续上限，目标终止）')
   assert.equal(blockedCardSubtitle(null), '阻塞报告')
   assert.equal(blockedCardSubtitle({ blocked_count: 2 }), '阻塞报告')
 })

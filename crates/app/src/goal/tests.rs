@@ -670,12 +670,12 @@ fn 只读状态工具返回目标进度与预算() {
 /// 在**当前线程** runtime 里跑同步闭包：`start`/supervise 内部的 `tokio::spawn` 会被
 /// 调度但闭包无 await 点 → 派生的真实 run 任务**一次都不会 poll**，runtime 丢弃时中止。
 /// 多轮决策测试因此不受后台 agent 任务收尾竞态干扰（否则它会抢先 finalize 测试建的 run）。
-fn scoped<F: FnOnce()>(f: F) {
+fn scoped<T, F: FnOnce() -> T>(f: F) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
-        .block_on(async move { f() });
+        .block_on(async move { f() })
 }
 
 /// 用当前轮 run 已终态的活跃目标，调一次 outcome=blocked 的 finish_goal，
@@ -960,6 +960,55 @@ fn token预算设置解析与快照() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 开启目标时可按**本目标**显式覆盖全局预算（trae create_goal 的 token_budget 参数）。
+#[test]
+fn 开启目标时token预算可按目标覆盖且钳制() {
+    let (state, dir) = state_and_dir("goal-budget-override");
+    // 全局设置给一个非零值，覆盖必须优先于它
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "50000").unwrap();
+
+    // 显式小预算：覆盖全局
+    let sid = new_session(&state, ".");
+    let g = scoped(|| start_with_budget(&state, &sid, "做事", None, Some(1000)).unwrap());
+    assert_eq!(g.token_budget, 1000, "显式预算必须覆盖全局设置");
+
+    // 超上限：钳到 TOKEN_BUDGET_LIMIT（不报错，实际生效值在返回行里）
+    let sid2 = new_session(&state, ".");
+    let g2 = scoped(|| {
+        start_with_budget(
+            &state,
+            &sid2,
+            "做事",
+            None,
+            Some(TOKEN_BUDGET_LIMIT as i64 + 1),
+        )
+        .unwrap()
+    });
+    assert_eq!(g2.token_budget, TOKEN_BUDGET_LIMIT as i64, "超上限必须钳制");
+
+    // 0/负数：不设限（即使全局设置非零，显式 0 是有意为之）
+    let sid3 = new_session(&state, ".");
+    let g3 = scoped(|| start_with_budget(&state, &sid3, "做事", None, Some(0)).unwrap());
+    assert_eq!(g3.token_budget, 0, "显式 0 表示不设限");
+    let sid4 = new_session(&state, ".");
+    let g4 = scoped(|| start_with_budget(&state, &sid4, "做事", None, Some(-99)).unwrap());
+    assert_eq!(g4.token_budget, 0, "负数视为不设限");
+
+    // None：回落全局设置快照（50000）
+    let sid5 = new_session(&state, ".");
+    let g5 = scoped(|| start_with_budget(&state, &sid5, "做事", None, None).unwrap());
+    assert_eq!(g5.token_budget, 50_000, "缺省覆盖时用全局设置");
+
+    // 全局改设置不影响已开启目标（快照不变）
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "777").unwrap();
+    let back = db_get_goal(&state.db, &g5.id).unwrap().unwrap();
+    assert_eq!(
+        back.token_budget, 50_000,
+        "预算是快照，改设置不影响进行中的目标"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn token预算耗尽时不再续跑() {
     let (state, dir) = state_and_dir("goal-budget-run");
@@ -968,7 +1017,7 @@ fn token预算耗尽时不再续跑() {
     scoped(|| {
         // 直接 start：首轮 run 已建（未产生 usage）；把首轮 run 置终态并写入 120 tokens 的
         // assistant 消息（created_at 在 goal 创建之后），supervise 应判预算耗尽。
-        let goal = start(&state, &sid, "做事", None).unwrap();
+        let goal = start_with_budget(&state, &sid, "做事", None, None).unwrap();
         assert_eq!(goal.token_budget, 100, "预算开启时快照进 goal 行");
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();

@@ -579,13 +579,17 @@ fn continuation_prompt(
 
 /// 开启目标：建 goal 行 + 首轮 run（`agent::spawn_run` 执行）。
 ///
+/// 开启目标，可选按**本目标**覆盖 token 预算（对齐 trae `create_goal(objective, token_budget?)`：
+/// `None` → 读全局设置快照；`Some(v)` → 本目标显式指定，0/负数 = 不设限）。
+///
 /// 模式与会话锁定同 `POST /api/chat` 的口径：goal 首轮也是一次任务提交，
 /// 未锁定的会话在此时锁定为默认全能力（此后普通任务与 goal 轮都用同一锁定值）。
-pub fn start(
+pub fn start_with_budget(
     state: &SharedState,
     session_id: &str,
     objective: &str,
     done_when: Option<&str>,
+    token_budget_override: Option<i64>,
 ) -> anyhow::Result<Goal> {
     ensure_schema(&state.db)?;
     if active_for_session(&state.db, session_id).is_some() {
@@ -603,9 +607,14 @@ pub fn start(
     if let Some(value) = &resolved.lock_to {
         state.db.lock_session_mode(session_id, value.as_deref())?;
     }
-    // 开启时刻读一次轮数上限与 token 预算并快照进 goal 行与首轮提示（之后改设置不影响进行中的 goal）。
+    // 开启时刻快照轮数上限与 token 预算（之后改设置不影响进行中的 goal）；
+    // 预算允许本目标显式覆盖全局设置（create_goal 的 token_budget 参数）：
+    // None=回落全局设置；Some(v)=本目标值（负数按 0=不设限，正数钳上限）。
     let max_turns = max_turns_setting(&state.db);
-    let token_budget = token_budget_setting(&state.db);
+    let token_budget = match token_budget_override {
+        None => token_budget_setting(&state.db),
+        Some(v) => v.max(0).min(TOKEN_BUDGET_LIMIT as i64),
+    };
     let ts = crate::clock::now_rfc3339();
     let prompt = first_round_prompt(objective, done_when, max_turns, token_budget);
     let run =
@@ -1203,6 +1212,9 @@ struct StartGoalReq {
     objective: String,
     #[serde(default)]
     done_when: Option<String>,
+    /// 本目标的 token 预算覆盖；缺省/null → 用全局设置快照；0/负数 → 不设限。
+    #[serde(default)]
+    token_budget: Option<i64>,
 }
 
 async fn start_handler(
@@ -1222,7 +1234,15 @@ async fn start_handler(
             return crate::routes::bad_request("done_when 超长（上限 8000 字符）");
         }
     }
-    match start(&state, &id, objective, req.done_when.as_deref()) {
+    // 显式预算只做钳制不做 400：超上限按上限生效（与 PUT 设置同口径），调用方拿到的
+    // goal 行里 token_budget 就是实际生效值，无需二次查询。
+    match start_with_budget(
+        &state,
+        &id,
+        objective,
+        req.done_when.as_deref(),
+        req.token_budget,
+    ) {
         Ok(goal) => (StatusCode::CREATED, Json(goal)).into_response(),
         // 「会话不存在 / 已有目标 / 会话忙」都是可解释的用户态错误，原文回给客户端。
         Err(e) => {

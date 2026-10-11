@@ -351,12 +351,17 @@ export const getPromptPreview = (kind, name, cwd, opts = {}) => {
 }
 
 /// 开启长期目标（goal）：后端创建 goal + 首轮 run 并立即后台执行。
-/// `{ objective, done_when? }`；返回 goal 记录（含 id / status / turns / max_turns）。
+/// `{ objective, done_when?, token_budget? }`；token_budget 缺省时用全局设置快照，
+/// 传数字则按本目标指定（0=不设限）。返回 goal 记录（含 id/status/turns/max_turns/token_budget）。
 /// 会话已有进行中的目标 / 会话忙 / 会话不存在 → 抛错（原文可显示）。
-export const startGoal = (sessionId, objective, doneWhen) =>
+export const startGoal = (sessionId, objective, doneWhen, tokenBudget) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`, {
     method: 'POST',
-    body: JSON.stringify({ objective, done_when: doneWhen || null }),
+    body: JSON.stringify({
+      objective,
+      done_when: doneWhen || null,
+      ...(tokenBudget == null ? {} : { token_budget: tokenBudget }),
+    }),
   })
 
 /// 会话最近一条长期目标（任意状态）；无则 null。前端卡片据此显示进度/报告。

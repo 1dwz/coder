@@ -83,12 +83,15 @@ export function goalBudgetText(goal) {
 }
 
 /// blocked 结局结论卡的副标题：带第 n/limit 次（工具结果里带 blocked_count/blocked_limit）。
-/// limit 缺失时只说「报告阻塞」。
+/// limit 缺失时只说「报告阻塞」。第 n 次（n<limit）目标会续跑；达到 limit 时该调用
+/// 即终止条件，必须说「目标终止」而不是「继续」（否则用户读到与结果相反的文案）。
 export function blockedCardSubtitle(meta) {
-  const n = meta?.blocked_count
-  const limit = meta?.blocked_limit
-  if (Number.isFinite(Number(n)) && Number.isFinite(Number(limit)) && Number(limit) > 0) {
-    return `阻塞报告（第 ${n}/${limit} 次，目标继续）`
+  const n = Number(meta?.blocked_count)
+  const limit = Number(meta?.blocked_limit)
+  if (Number.isFinite(n) && Number.isFinite(limit) && limit > 0) {
+    return n >= limit
+      ? `阻塞报告（第 ${n}/${limit} 次，达到连续上限，目标终止）`
+      : `阻塞报告（第 ${n}/${limit} 次，目标继续）`
   }
   return '阻塞报告'
 }

@@ -1374,8 +1374,11 @@ CLI 模式跳过 HTTP 服务启动，同步等待任务执行到终态：
 # 开启目标（后端创建 goal + 首轮 run 并立即后台执行）
 curl -X POST "http://127.0.0.1:7610/api/sessions/<sessionId>/goal" -H "Content-Type: application/json" -d '{
   "objective": "把前端所有 any 替换成具体类型",
-  "done_when": "tsc --noEmit 无错误且测试通过"
+  "done_when": "tsc --noEmit 无错误且测试通过",
+  "token_budget": 200000
 }'
+# 字段均可省略：done_when 省略=无完成标准；token_budget 省略/null=用全局设置快照，
+# 传数字=本目标单独指定（0=不设限，超 10 亿按上限钳制）。
 # 201 返回 goal 记录；404 会话不存在；409 会话已有进行中的目标 / 会话忙
 
 # 读会话最近一条目标（任意状态；无则返回 null）

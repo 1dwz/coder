@@ -66,16 +66,21 @@ blocked 时必填）。blocked 不是「结束」的同义词：
   连续 2 轮 error 路径处理）。
 - blocked 续跑时清掉 `finish_claimed/finish_outcome/report`（受阻报告不是最终交付物，
   只作为工具卡留在消息流），保留 `blocked_count/last_blocker`——判据跨轮存在。
-- 前端结论卡按工具结果的 `outcome` 渲染：blocked 显示「阻塞报告（第 n/3 次，目标继续）」
-  警告卡，**不得**挂「目标达成」。
+- 前端结论卡按工具结果的 `outcome` 渲染：blocked 显示阻塞报告警告卡，副标题随次数变化——
+  n<limit「第 n/3 次，目标继续」、n≥limit「第 n/3 次，达到连续上限，目标终止」
+  （`blockedCardSubtitle`），**不得**挂「目标达成」。
 
 ### 3.2 token 预算
 
 - 设置键 `goal_token_budget`（0 = 不设限，默认 0；正数钳至 10 亿），**开启时快照**进
   `goals.token_budget`（与轮数上限同口径）。
+- `POST /api/sessions/:id/goal` 的请求体支持可选 `token_budget` **按本目标覆盖**
+  （对齐 trae `create_goal(objective, token_budget?)`）：省略/null → 全局设置快照；
+  显式数字 → 本目标单独值（0 = 不设限）；超上限钳制不报错，实际值以返回行准。
+  UI 目前只用全局设置（`/goal` 输入模式保持单输入框），覆盖能力留在 API 层。
 - 每轮收尾推进前，`tokens_used_since` 汇总会话内 `created_at >= goal.created_at` 消息的
   `total_tokens`（真实 LLM usage）写入 `tokens_used`；`budget>0 && used>=budget` 判 failed，
-  不再建新 run。首轮与续跑提示都带「已用/剩余」预算行。
+  不再建新 run。首轮与续跑提示都带「已用/剩余」预算行；`get_goal_status` 也返回这三项。
 - goal 活跃期间拥有会话活跃位、队列顺延，因此创建后的 LLM 流量都属于该目标，按时间
   归因即可（messages 无 run_id 列）。
 
