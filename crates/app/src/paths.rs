@@ -10,7 +10,7 @@
 //! <数据目录>/mcp.json     MCP server 全局配置
 //! <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
 //! <数据目录>/agents/      子代理类型目录（每个类型一个 .md）
-//! <数据目录>/modes/       运行模式定义目录（每个模式一个 .md；项目级 .coder/modes/ 覆盖同名）
+//! <数据目录>/modes/       运行模式定义目录（容器布局：每个模式一个 <名>/mode.md；项目级 .coder/modes/ 覆盖同名）
 //! <数据目录>/system.md        全局默认身份文件
 //! <数据目录>/system_append.md 全局追加指令文件
 //! <数据目录>/autopilot/   无人值守产物
@@ -25,6 +25,8 @@
 //! <项目根>/.coder/system.md         项目级身份（优先级最高的身份载体）
 //! <项目根>/.pi/system.md            项目级身份（pi 兼容，`.coder/system.md` 缺失时兜底）
 //! <项目根>/.coder/rules/            项目级规则
+//! <项目根>/.coder/modes/            项目级模式定义（容器布局 <名>/mode.md，覆盖同名全局）
+//! <项目根>/.coder/agents/           项目级子代理类型（每个类型一个 .md，不覆盖内置名）
 //! ```
 //!
 //! # 覆盖优先级
