@@ -371,24 +371,46 @@ pub fn token_budget_setting(db: &Db) -> i64 {
 }
 
 /// 目标自创建以来消耗的 tokens：会话内 `created_at >= goal.created_at` 的消息
-/// `total_tokens` 合计（真实 LLM usage；无 usage 的消息计 0）。
+/// `total_tokens` 合计（真实 LLM usage；无 usage 的消息计 0），**并加上同期派出的
+/// 子代理子会话消耗**。
+///
+/// 为什么必须含子代理：goal 轮常派 spawn_subagent 干活，子代理的 LLM 流量落在独立子会话
+/// 的 messages 里，只汇主会话会让预算漏掉一大块成本（模型可借子代理绕过预算）。口径与
+/// `Db::subagent_token_totals` 一致（直接子会话；嵌套子代理不计，与顶栏用量同源），
+/// 区别是这里按 goal 创建时间截断。
 ///
 /// 为什么按时间而不是按 run 关联：`messages` 表没有 run_id 列；而 goal 活跃期间拥有
 /// 会话活跃位（队列顺延），goal 创建之后的 LLM 流量都属于这个目标。goal 终态后本函数
 /// 不再被调用（推进只发生在活跃期）。时间戳全库同口径（本地偏移 RFC3339，见 clock 模块），
-/// 字符串比较即时间比较。
+/// 字符串比较即时间比较。旧库无 subagent_runs 表时子代理部分计 0（不报错）。
 fn tokens_used_since(db: &Db, session_id: &str, since: &str) -> i64 {
     let conn = match db.lock() {
         Ok(c) => c,
         Err(_) => return 0,
     };
-    conn.query_row(
-        "SELECT COALESCE(SUM(total_tokens), 0) FROM messages \
-         WHERE session_id=?1 AND created_at>=?2",
-        rusqlite::params![session_id, since],
-        |r| r.get::<_, i64>(0),
-    )
-    .unwrap_or(0)
+    let main: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(total_tokens), 0) FROM messages \
+             WHERE session_id=?1 AND created_at>=?2",
+            rusqlite::params![session_id, since],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0);
+    let sub: i64 = if crate::db::table_exists(&conn, "subagent_runs").unwrap_or(false) {
+        conn.query_row(
+            "SELECT COALESCE(SUM(m.total_tokens), 0) FROM messages m \
+             WHERE m.created_at>=?2 AND m.session_id IN ( \
+                 SELECT session_id FROM subagent_runs \
+                 WHERE parent_session_id=?1 AND session_id IS NOT NULL AND created_at>=?2 \
+             )",
+            rusqlite::params![session_id, since],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    main + sub
 }
 
 /// 普通对话提问超时（秒），已钳制到允许范围（设置页展示与保存共用同一口径）。

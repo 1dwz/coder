@@ -2789,7 +2789,7 @@ fn prune_orphan_subagent_runs(conn: &Connection) -> anyhow::Result<usize> {
 const SUBAGENT_ORPHAN_SWEEP_MAX: usize = 200;
 
 /// 判断表是否存在（`sqlite_master`）。用于可选表的兼容分支（如 subagent_runs 尚未建表）。
-fn table_exists(conn: &Connection, table: &str) -> anyhow::Result<bool> {
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> anyhow::Result<bool> {
     let n: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
         [table],

@@ -1168,6 +1168,102 @@ fn token预算耗尽时不再续跑() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 预算计量必须包含子代理子会话消耗——否则模型可借 spawn_subagent 绕过预算。
+#[test]
+fn token预算计量含同期子代理消耗() {
+    let (state, dir) = state_and_dir("goal-budget-subagent");
+    crate::subagent::ensure_schema(&state.db).unwrap();
+    let sid = new_session(&state, ".");
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
+    scoped(|| {
+        let goal = start_with_budget(&state, &sid, "做事", None, Some(100)).unwrap();
+        let run_id = goal.current_run_id.clone().unwrap();
+        state.db.update_run_status(&run_id, "running").unwrap();
+        state.db.finish_run_or_log(&run_id, "done", None);
+        // 主会话只花 40（未超 100）
+        let now = crate::clock::now_rfc3339();
+        // 先建子会话（不能在持锁时调 create_session：std Mutex 不可重入）
+        let sub_sid = state.db.create_session(".").unwrap().id;
+        let db = state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO messages(session_id, role, content, total_tokens, created_at) \
+             VALUES(?1,'assistant','主回复',40,?2)",
+            rusqlite::params![sid, now],
+        )
+        .unwrap();
+        // 派了一个子代理（goal 创建后），子会话花 80 —— 合计 120 > 100
+        db.execute(
+            "INSERT INTO subagent_runs(id, parent_session_id, parent_run_id, name, task, \
+             status, session_id, attempts, created_at, updated_at) \
+             VALUES('sa1',?1,?2,'调研','t','done',?3,0,?4,?4)",
+            rusqlite::params![sid, run_id, sub_sid, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages(session_id, role, content, total_tokens, created_at) \
+             VALUES(?1,'assistant','子回复',80,?2)",
+            rusqlite::params![sub_sid, now],
+        )
+        .unwrap();
+        drop(db);
+
+        supervise(&state, &sid, &run_id, "done", None, None);
+        let after = db_get_goal(&state.db, &goal.id).unwrap().unwrap();
+        assert_eq!(after.tokens_used, 120, "主会话+子代理合计 40+80");
+        assert_eq!(
+            after.status, STATUS_FAILED,
+            "含子代理后超预算，必须判 failed"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 子代理在 goal 创建**之前**派出的（理论上不会发生，但按时间截断必须正确）：不计入。
+#[test]
+fn token预算不计goal创建前的子代理() {
+    let (state, dir) = state_and_dir("goal-budget-sub-before");
+    crate::subagent::ensure_schema(&state.db).unwrap();
+    let sid = new_session(&state, ".");
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
+    scoped(|| {
+        let goal = start_with_budget(&state, &sid, "做事", None, Some(100)).unwrap();
+        let run_id = goal.current_run_id.clone().unwrap();
+        state.db.update_run_status(&run_id, "running").unwrap();
+        state.db.finish_run_or_log(&run_id, "done", None);
+        let now = crate::clock::now_rfc3339();
+        // 早于 goal 创建时间的子代理（created_at 用一个更早的时间戳）
+        let before = "2000-01-01T00:00:00+08:00";
+        let sub_sid = state.db.create_session(".").unwrap().id;
+        let db = state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO subagent_runs(id, parent_session_id, parent_run_id, name, task, \
+             status, session_id, attempts, created_at, updated_at) \
+             VALUES('saold',?1,?2,'旧','t','done',?3,0,?4,?4)",
+            rusqlite::params![sid, run_id, sub_sid, before],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO messages(session_id, role, content, total_tokens, created_at) \
+             VALUES(?1,'assistant','旧子回复',999,?2)",
+            rusqlite::params![sub_sid, before],
+        )
+        .unwrap();
+        // 主会话 40
+        db.execute(
+            "INSERT INTO messages(session_id, role, content, total_tokens, created_at) \
+             VALUES(?1,'assistant','主回复',40,?2)",
+            rusqlite::params![sid, now],
+        )
+        .unwrap();
+        drop(db);
+        supervise(&state, &sid, &run_id, "done", None, None);
+        let after = db_get_goal(&state.db, &goal.id).unwrap().unwrap();
+        assert_eq!(after.tokens_used, 40, "goal 前的子代理 999 不得计入");
+        assert_eq!(after.status, STATUS_ACTIVE, "40<100，未超预算应续跑");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn goal旧表补列迁移幂等() {
     let (state, dir) = state_and_dir("goal-migrate");

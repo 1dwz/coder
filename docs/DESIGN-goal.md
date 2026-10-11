@@ -82,7 +82,10 @@ blocked 时必填）。blocked 不是「结束」的同义词：
   显式数字 → 本目标单独值（0 = 不设限）；超上限钳制不报错，实际值以返回行准。
   UI 目前只用全局设置（`/goal` 输入模式保持单输入框），覆盖能力留在 API 层。
 - 每轮收尾推进前，`tokens_used_since` 汇总会话内 `created_at >= goal.created_at` 消息的
-  `total_tokens`（真实 LLM usage）写入 `tokens_used`；`budget>0 && used>=budget` 判 failed，
+  `total_tokens`（真实 LLM usage）写入 `tokens_used`，**并加上同期子代理子会话消耗**
+  （按 `subagent_runs.parent_session_id + created_at` 聚合，口径同顶栏
+  `subagent_token_totals`，只含直接子会话、按 goal 时间截断）——否则模型可借
+  spawn_subagent 绕过预算。`budget>0 && used>=budget` 判 failed，
   不再建新 run。首轮与续跑提示都带「已用/剩余」预算行；`get_goal_status` 也返回这三项。
 - goal 活跃期间拥有会话活跃位、队列顺延，因此创建后的 LLM 流量都属于该目标，按时间
   归因即可（messages 无 run_id 列）。
