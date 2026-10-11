@@ -56,6 +56,14 @@ mod tests;
 /// 内置工具名：模型用它提交目标的最终报告（仅 goal 轮的工具集里出现）。
 pub const TOOL_NAME: &str = "finish_goal";
 
+/// goal 状态字面量（`goals.status`）。集中为常量：Rust 侧一律引用常量，
+/// 前端契约测试（`frontend/src/goalContract.test.mjs`）从这里解析状态集合。
+/// SQL 语句里的同值字面量由 goal 行为测试间接覆盖。
+pub const STATUS_ACTIVE: &str = "active";
+pub const STATUS_COMPLETED: &str = "completed";
+pub const STATUS_FAILED: &str = "failed";
+pub const STATUS_CANCELLED: &str = "cancelled";
+
 /// goal 轮默认的轮数上限。
 pub const DEFAULT_MAX_TURNS: u32 = 50;
 /// goal 轮数上限的设置键与取值范围。
@@ -432,7 +440,9 @@ pub fn start(
     }
     // 先建 run（占用活跃位；会话忙或库故障在此暴露），成功后才建 goal——
     // 反过来会出现「goal 已 active 但没有首轮 run」的死状态。
-    let prompt = first_round_prompt(objective, done_when, max_turns_setting(&state.db));
+    // 开启时刻读一次轮数上限并快照进 goal 行与首轮提示（之后改设置不影响进行中的 goal）。
+    let max_turns = max_turns_setting(&state.db);
+    let prompt = first_round_prompt(objective, done_when, max_turns);
     let run =
         state
             .runs
@@ -446,9 +456,9 @@ pub fn start(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
-        status: "active".into(),
+        status: STATUS_ACTIVE.into(),
         turns: 1,
-        max_turns: max_turns_setting(&state.db),
+        max_turns,
         consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
         finish_claimed: 0,
@@ -519,15 +529,16 @@ pub fn supervise(
     };
     // 模型已提交完成报告：归档（即使这一轮随后被取消，report 已是既成交付物）。
     if goal.finish_claimed == 1 {
-        finish_goal_state(state, &mut goal, "completed", None);
+        finish_goal_state(state, &mut goal, STATUS_COMPLETED, None);
         return;
     }
     match run_status {
         "cancelled" => {
+            // 这里比较的是 **run** 状态字面量；写入的 goal 状态用常量。
             finish_goal_state(
                 state,
                 &mut goal,
-                "cancelled",
+                STATUS_CANCELLED,
                 Some("用户在目标执行期间停止了任务"),
             );
         }
@@ -539,7 +550,7 @@ pub fn supervise(
                     goal.consecutive_errors,
                     last_error.unwrap_or("（未记录）")
                 );
-                finish_goal_state(state, &mut goal, "failed", Some(&reason));
+                finish_goal_state(state, &mut goal, STATUS_FAILED, Some(&reason));
                 return;
             }
             tracing::warn!(
@@ -571,7 +582,7 @@ fn advance(
             "已达到轮数上限（{max} 轮）仍未完成目标。可提高设置中的上限后重新开启",
             max = goal.max_turns
         );
-        finish_goal_state(state, goal, "failed", Some(&reason));
+        finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
         return;
     }
     let prompt = continuation_prompt(goal, last_status, last_output, last_error);
@@ -589,7 +600,7 @@ fn advance(
         Err(e) => {
             let reason = format!("续跑任务创建失败: {e:#}");
             tracing::error!(goal = %goal.id, "{reason}");
-            finish_goal_state(state, goal, "failed", Some(&reason));
+            finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
             return;
         }
     };
@@ -613,13 +624,13 @@ fn advance(
 /// 停止目标：goal → cancelled + 取消当前轮 run（若有且仍在跑）。
 fn cancel(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
     let mut goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
-    if goal.status != "active" {
+    if goal.status != STATUS_ACTIVE {
         anyhow::bail!("目标已处于终态 {}，无法停止", goal.status);
     }
     if let Some(run_id) = goal.current_run_id.clone() {
         state.runs.request_cancel(&run_id);
     }
-    finish_goal_state(state, &mut goal, "cancelled", Some("用户停止了目标"));
+    finish_goal_state(state, &mut goal, STATUS_CANCELLED, Some("用户停止了目标"));
     Ok(goal)
 }
 
@@ -648,17 +659,18 @@ pub async fn recover_stale(state: SharedState) {
         let busy = matches!(run_status.as_deref(), Some("pending") | Some("running"));
         if goal.finish_claimed == 1 {
             // 模型已交付报告：无论 run 停在什么状态，报告就是既成结论。
-            finish_goal_state(&state, &mut goal, "completed", None);
+            finish_goal_state(&state, &mut goal, STATUS_COMPLETED, None);
             continue;
         }
         if busy {
             continue; // recover_runs 会重新调度这一轮
         }
         match run_status.as_deref() {
+            // 比较的是 **run** 状态字面量；写入的 goal 状态走常量。
             Some("cancelled") => finish_goal_state(
                 &state,
                 &mut goal,
-                "cancelled",
+                STATUS_CANCELLED,
                 Some("用户在目标执行期间停止了任务"),
             ),
             // run 已终态（done/error/interrupted）但 supervise 没跑过（进程在两者之间被杀）：
@@ -675,7 +687,7 @@ pub async fn recover_stale(state: SharedState) {
                         "连续 {} 轮执行失败（含进程重启中断）",
                         goal.consecutive_errors
                     );
-                    finish_goal_state(&state, &mut goal, "failed", Some(&reason));
+                    finish_goal_state(&state, &mut goal, STATUS_FAILED, Some(&reason));
                     continue;
                 }
                 let err_text = if is_err {
