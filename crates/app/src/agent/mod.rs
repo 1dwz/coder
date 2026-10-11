@@ -9,8 +9,8 @@
 //! （allow_subagents=false）作为子代理执行入口，不暴露该工具——子代理不能再派生子代理。
 //!
 //! 集成的模块：
-//! - `system_prompt`：SystemPromptBuilder 结构化系统提示词（固定文案来自内置 system-instruction.md）
-//! - `system_instruction`：内置系统指令 markdown 的分段解析（source of truth）
+//! - `prompt_render`：系统提示词模板渲染（`{{env}}` / `{{project_context}}` 占位符替换；模板在 `resources/prompt/**`）
+//! - `system_prompt`：首轮 context user 消息构建（ContextBuilder：技能清单 / 工作区目录不存在提示）
 //! - `llm`：chat_stream_with_retry 流式调用（mpsc 事件流）+ chat_with_retry 摘要调用
 //! - `context`：上下文压缩（needs_compaction / compact / trim_hard_report / SUMMARY_PROMPT）
 //! - 溢出自恢复：LLM 返回 Overflow 或流中断错误时，强制压缩后重试（仅一次）

@@ -164,7 +164,7 @@ pub enum LlmError {
     ///
     /// 属于可重试，但单独成类（`Recovery::RetryIncomplete`）：它的配额与瞬时故障独立
     /// （见 `agent::compaction::RecoveryBudget`），而且**已收到半截正文**时由上层续写
-    /// 而不是重发（见 `agent::RoundStop`）。
+    /// 而不是重发（见 `agent::STREAM_BREAK_HINT` 与 `agent::MAX_STREAM_CONTINUES`）。
     #[error("流式响应不完整: {0}")]
     Incomplete(String),
     #[error("解析响应失败: {0}")]

@@ -133,7 +133,7 @@ mod tests {
         ]
     }
 
-    /// 硬红线（取代旧 `system_instruction` 的四节护栏）：内置模板与规则均非空、无反斜杠、无时间词。
+    /// 硬红线（取代旧四节常量的护栏）：内置模板与规则均非空、无反斜杠、无时间词。
     #[test]
     fn 内置模板与规则无红线() {
         for (name, body) in builtin_templates() {

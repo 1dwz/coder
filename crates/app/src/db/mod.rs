@@ -2165,7 +2165,8 @@ pub struct MessageStats {
     /// 完全看不见。实测两次全屏截图就往库里写了 **9.97 MB**
     /// （单张约 4.98 MB），而同期 `bytes` 只有 35 KB、`db.main_bytes` 从 160 KB 跳到 10.4 MB
     /// ——三个读数没有一个说得出「是图片在长」。
-    /// 回收口径见 [`Db::reclaim_superseded_images`]（被压缩取代的行不再进上下文）。
+    /// 回收口径见 [`Db::prune_tool_images`]（工具图片按会话保留上限即时回收，
+    /// 用户上传的截图不回收）。
     pub images_bytes: i64,
 }
 

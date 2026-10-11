@@ -149,7 +149,7 @@ pub fn system_identity_path() -> PathBuf {
 
 /// 全局追加指令文件（`<数据目录>/system_append.md`），作为项目级
 /// `.coder/system_append.md`（优先）与 `.pi/system_append.md`（pi 兼容兜底）之后的最后兜底
-/// （紧跟角色段之后注入「自定义指令」段）。
+/// （默认模式下拼在模板正文最末尾，见 `agent::mode_template`）。
 pub fn system_append_path() -> PathBuf {
     data_dir().join("system_append.md")
 }

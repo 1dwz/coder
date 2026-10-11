@@ -628,8 +628,8 @@ async fn 会话锁定为默认后拒具体模式() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 模式系统对**任何**工作区都可用（存在 `.coder/system.md` 也不禁用：身份段与模式指令落在
-/// 不同段位，见 `crate::modes` 模块文档）。这里保留一条回归：身份文件不得让请求路径变质。
+/// 模式系统对**任何**工作区都可用（存在 `.coder/system.md` 也不禁用：身份只是默认模式
+/// 模板的前置内容，见 `crate::modes` 模块文档）。这里保留一条回归：身份文件不得让请求路径变质。
 #[tokio::test]
 async fn 有身份文件时模式照常可用() {
     let (state, dir) = crate::test_support::state("chat-mode-identity");
