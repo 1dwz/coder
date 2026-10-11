@@ -8,6 +8,21 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="mobile-web-app-capable" content="yes" />
     <title>Coder — AI 编程服务器</title>
+    <script>
+      // 首屏主题引导：必须在首帧渲染前、同步执行，否则深底色页面在亮色偏好下会先暗后亮（FOUC）。
+      // 逻辑与 src/theme.js 同口径（key、默认值 system）；改一处必须同步另一处。
+      (function () {
+        try {
+          var v = localStorage.getItem('coder:theme');
+          var light = v === 'light' ||
+            ((v !== 'dark') && window.matchMedia('(prefers-color-scheme: light)').matches);
+          var t = light ? 'light' : 'dark';
+          document.documentElement.dataset.theme = t;
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.setAttribute('content', light ? '#f6f7f9' : '#14151a');
+        } catch (e) { /* 文件协议 / 禁用存储：保持 CSS 默认暗色 */ }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -34,12 +34,14 @@ import { shouldProbe, probeAction } from './sessionGone.js'
 import { classifyRunStatus, createBannerMachine, isViewStale, isRunActive } from './connectivity.js'
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize, appendAssistantNotice, withFailureNotice, needsAuthoritativeReload } from './streamFinalize.js'
 import { mergeServerHistoryWithInflight } from './contextHistory.js'
+import { useTheme } from './useTheme.js'
+import { nextQuickPref, THEMES, THEME_LABEL } from './theme.js'
 import { isAtBottom, shouldFollow, nextAtBottom } from './scrollStick.js'
 import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
 import { fileToImage } from './images.js'
 import { detectMention, buildSlashItems, buildAtItems } from './mention.js'
-import { IcoChevronRight, IcoEdit, IcoPlus, IcoSearch, IcoSidebar } from './icons.jsx'
+import { IcoChevronRight, IcoEdit, IcoPlus, IcoSearch, IcoSidebar, IcoSun, IcoMoon } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
 import { shouldClearSessionError } from './sessionScope.js'
@@ -184,6 +186,9 @@ export default function App() {
   // 而「跑完了能听见」正是这个开关存在的理由，默认关等于没做。
   // 取值方向与 `desktopNotify` 相反，两者是**独立开关**，不是替代关系（见 sound.js 顶部）。
   const [soundOn, setSoundOn] = useState(() => soundEnabled(localStorage.getItem(SOUND_STORAGE_KEY)))
+  // 外观主题（system/dark/light）：实际明暗由 useTheme 解析并写到 <html data-theme>，
+  // 首屏防闪烁由 index.html 内联脚本负责。
+  const themeCtl = useTheme()
   // `handleRunEvent` 是普通函数（不是 useCallback），它在 SSE 回调里被调用，闭包捕获的是
   // **订阅那一刻**的 state。用户中途改开关时，重放/重连路径仍会读到旧值。用 ref 兜住「最新值」。
   const soundOnRef = useRef(soundOn)
@@ -3375,6 +3380,17 @@ export default function App() {
             <span className="fb-ico">⚙</span>
             <span className="fb-label">设置</span>
           </button>
+          {/* 暗/亮一键反转；「跟随系统」在 设置 → 常规 里选。
+              图标显示「切换后会进入什么」不如显示「当前是什么」直观——这里显示当前实际主题。 */}
+          <button
+            type="button"
+            className="theme-toggle"
+            title={themeCtl.resolved === 'light' ? '当前亮色，点击切换暗色' : '当前暗色，点击切换亮色'}
+            aria-label="切换明暗主题"
+            onClick={() => themeCtl.changeTheme(nextQuickPref(themeCtl.resolved))}
+          >
+            {themeCtl.resolved === 'light' ? <IcoSun size={16} /> : <IcoMoon size={16} />}
+          </button>
         </div>
       </aside>
 
@@ -3828,6 +3844,24 @@ export default function App() {
             {/* ---- 通用分区 ---- */}
             {settingsTab === 'general' && (
               <div className="settings-form">
+                <label>外观主题</label>
+                <div className="theme-seg" role="group" aria-label="外观主题">
+                  {THEMES.map((t) => (
+                    <button
+                      type="button"
+                      key={t}
+                      className={themeCtl.pref === t ? 'on' : ''}
+                      aria-pressed={themeCtl.pref === t}
+                      onClick={() => themeCtl.changeTheme(t)}
+                    >
+                      {THEME_LABEL[t]}
+                    </button>
+                  ))}
+                </div>
+                <p className="hint">
+                  「跟随系统」按操作系统的明暗设置自动切换；选择立即生效并保存在本机。
+                </p>
+
                 <label>技能目录（Skills）</label>
                 {/* 两个字段都是一改就落盘（`putSettingsNow`）：没有底部保存按钮了，
                     再走本地 `setSettings` 就等于「改了但没存」，而界面看不出区别。 */}
