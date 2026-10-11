@@ -999,9 +999,9 @@ pub const STATUS_TOOL_NAME: &str = "get_goal_status";
 pub fn status_tool_def() -> common::ToolDef {
     common::ToolDef {
         name: STATUS_TOOL_NAME.into(),
-        description: "查询当前长期目标的实时状态：第几轮/上限、连续同一阻塞计数（n/3）、\
-                      token 已用/预算/剩余、当前状态。想确认剩余额度或阻塞计数时随时调用，\
-                      不消耗轮次、不改变任何状态。"
+        description: "查询当前长期目标的实时状态：目标原文与完成标准、第几轮/上限、\
+                      连续同一阻塞计数（n/3）、token 已用/预算/剩余、当前状态。\
+                      想确认目标边界、剩余额度或阻塞计数时随时调用，不消耗轮次、不改变任何状态。"
             .into(),
         parameters: crate::tools::schema::params_object(&[]),
     }
@@ -1014,6 +1014,8 @@ pub fn execute_status(db: &Db, session_id: &str) -> serde_json::Value {
             "ok": true,
             "active": true,
             "status": g.status,
+            "objective": g.objective,
+            "done_when": g.done_when,
             "turns": g.turns,
             "max_turns": g.max_turns,
             "blocked_count": g.blocked_count,

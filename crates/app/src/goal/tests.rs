@@ -636,6 +636,8 @@ fn 只读状态工具返回目标进度与预算() {
     let v = execute_status(&state.db, &sid);
     assert_eq!(v["active"], true);
     assert_eq!(v["status"], "active");
+    assert_eq!(v["objective"], "o");
+    assert!(v["done_when"].is_null(), "无完成标准时为 null");
     assert_eq!(v["turns"], 2);
     assert_eq!(v["max_turns"], 9);
     assert_eq!(v["blocked_count"], 2);
