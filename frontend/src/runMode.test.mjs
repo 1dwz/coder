@@ -7,7 +7,7 @@
 //   2) 空值序列化成 `"default"` 之外的脏值 → 后端按 400 拒收，任务提交不出去。
 // 这两条都在 HTTP 边界上，看 JSX 是看不出来的。
 import assert from 'node:assert/strict'
-import { startChat, queueChat, getPresets } from './api.js'
+import { startChat, queueChat } from './api.js'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -55,12 +55,6 @@ t('queueChat：预设名同样透传（漏送等于静默扩权）', async () =>
   const seen = capture()
   await queueChat('s1', 'hi', [], 'minimal')
   assert.equal(bodyOf(seen).mode, 'minimal')
-})
-
-t('getPresets：命中 /api/presets（模式清单由后端下发，不写死在前端）', async () => {
-  const seen = capture()
-  await getPresets()
-  assert.equal(seen[0].path, '/api/presets')
 })
 
 t('queueChat：排队任务同样带 mode（出队时落成 run，漏送等于静默扩权）', async () => {

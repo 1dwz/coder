@@ -76,17 +76,3 @@ export function modeLabel(name) {
       return name
   }
 }
-
-/// 模式选项在界面上的后缀说明（可选项，返回 '' 表示不加）。
-///
-/// 两个维度都是用户能感到差别的：`read_only` → 「只读」；`external === false` → 「不加载外部」。
-///
-/// **不再显示子代理相关后缀**：子代理的能力边界由**它自己的类型**决定（类型 `tools`），
-/// 与父模式无关（`subagent_mode` 已于 2026-10-09 删除）。界面上若还标「子代理全能力」，
-/// 用户会以为这个模式影响子代理——那是错的。
-export function modeSuffix(m) {
-  const parts = []
-  if (m?.read_only) parts.push('只读')
-  if (m?.external === false) parts.push('不加载外部')
-  return parts.length ? `（${parts.join('、')}）` : ''
-}

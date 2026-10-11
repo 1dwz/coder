@@ -147,13 +147,6 @@ function finishRounds(msgs) {
   return rounds
 }
 
-/** 全部收尾轮里「已由结论卡承载」的正文下标（结论回声），供实时路径的普通气泡使用。 */
-export function findConclusionEchoIndexes(msgs) {
-  const out = new Set()
-  for (const r of finishRounds(msgs)) for (const i of r.hide) out.add(i)
-  return out
-}
-
 /**
  * **实时路径**的结论回声判据：在 UI blocks 里找出「与某次成功 finish 的 summary 全等」的文本块。
  *

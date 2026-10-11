@@ -43,14 +43,6 @@ export function shouldFollow(wasAtBottom) {
   return wasAtBottom === true
 }
 
-/// 切换会话 / 首屏恢复 / 压缩落地这类**整体替换**是否应当强制贴底。
-///
-/// 语义与 `shouldFollow` 不同：整体替换时列表内容被换掉，旧的滚动位置没有意义，
-/// 无论用户此前在哪都应回到最新内容的底部（与主流 IM 一致）。
-export function shouldJumpOnReplace() {
-  return true
-}
-
 /// 一次 scroll 事件后，新的「是否贴底」状态；`null` = **不改判**（保持原状态）。
 ///
 /// 这是「在底部却不再自动滚动」这条缺陷的判据（纯函数，有单测）。

@@ -1,6 +1,6 @@
 // scrollStick 的不变式与边界单测。运行：node src/scrollStick.test.mjs
 import {
-  STICK_THRESHOLD_PX, distanceFromBottom, isAtBottom, shouldFollow, shouldJumpOnReplace, nextAtBottom,
+  STICK_THRESHOLD_PX, distanceFromBottom, isAtBottom, shouldFollow, nextAtBottom,
 } from './scrollStick.js'
 
 let passed = 0
@@ -41,9 +41,6 @@ ok('此前在看历史 → 不跟随（用户往上翻时不被拽回底部）',
 ok('undefined（尚未测量）→ 不跟随（不猜，避免误拽）', shouldFollow(undefined) === false)
 ok('null → 不跟随', shouldFollow(null) === false)
 ok('shouldFollow 只认严格 true，其他真值不跟随', shouldFollow(1) === false)
-
-// ---- shouldJumpOnReplace：整体替换语义与「跟随」不同 ----
-ok('整体替换恒为强制贴底（换列表后旧滚动位置无意义）', shouldJumpOnReplace() === true)
 
 // ---- 组合场景：模拟一次流式追加序列 ----
 {

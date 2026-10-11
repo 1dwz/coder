@@ -17,7 +17,7 @@ function eq(name, a, b) { ok(`${name}（${JSON.stringify(a)} === ${JSON.stringif
 
 // ---- 测的是**线上那份实现**：`App.jsx` 与 `messages.jsx` 都从该模块导入 ----
 // （此前本文件抄了一份 `decorateMessages` 来测，抄的测试拦不住真实代码的回归。）
-import { decorateMessages, findConclusionEchoIndexes, classifyLiveTextBlock, classifyLiveTextBlocks } from './messageDecorate.js'
+import { decorateMessages, classifyLiveTextBlock, classifyLiveTextBlocks } from './messageDecorate.js'
 
 console.log('decorateMessages')
 
@@ -409,26 +409,6 @@ console.log('decorateMessages')
     { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: JSON.stringify({ ok: true, finished: true, summary: '' }) },
   ])
   ok('summary 为空时不标回声（兜底保住：正文还看得见）', emptySum[1].conclusion_echo !== true)
-
-  // ③b 兜底是**结构性质**而非额外守卫：`finishSummaryOf` 取值失败时返回空串，
-  //     空串与任何非空正文都不全等；而空正文在 `text === ''` 分支就被跳过。
-  //     故「摘要缺失 ⇒ 一条都不藏」由判据本身保证，这里从模块边界直接钉住它。
-  //     （实测：临时加一层 `if (!summary) return` 对本函数输出毫无影响——加不加都一样，
-  //     所以守卫若存在就是不可验证的死代码，已刻意不加。）
-  const echoIdxEmpty = findConclusionEchoIndexes([
-    { id: 1, role: 'user', content: '干活' },
-    { id: 2, role: 'assistant', content: S },
-    { id: 3, role: 'assistant', content: '', tool_calls: '[{"id":"c1"}]' },
-    { id: 4, role: 'tool', tool_name: 'finish_task', tool_result: JSON.stringify({ ok: true, finished: true, summary: '   ' }) },
-    { id: 5, role: 'assistant', content: S },
-  ])
-  eq('summary 全空白时一条都不藏（空集合）', [...echoIdxEmpty].length, 0)
-  const echoIdxOk = findConclusionEchoIndexes([
-    { id: 1, role: 'user', content: '干活' },
-    { id: 2, role: 'assistant', content: S },
-    { id: 3, role: 'tool', tool_name: 'finish_task', tool_result: okRes },
-  ])
-  eq('同一形状下 summary 非空则正常给出回声下标（反向对照：不是恒返回空集）', [...echoIdxOk], [1])
 
   // ④ 兜底：finish 失败（ok:false / finished:false）→ 结论卡不渲染，更不能藏正文
   for (const bad of [

@@ -306,8 +306,6 @@ export const putMode = (cwd, name, payload, scope) =>
  *  成功返回 { ok:true, name, file, modes:[...] }。 */
 export const deleteMode = (cwd, name, scope) =>
   api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`, { method: 'DELETE' })
-/** 兼容别名：`/api/modes` 与 `/api/presets` 是同一份清单。 */
-export const getPresets = () => api('/api/presets')
 
 /**
  * 生效工具预览（**只读**）：该模式下实际会下发哪些工具、被哪一层拦下。

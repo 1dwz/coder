@@ -27,7 +27,7 @@ import {
 import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
 import { modeSelectorState, selectValueFor, modePayload } from './runModes.js'
 import { errorMessage } from './toolsCatalog.js'
-import { modePanelState, modesPayloadRows } from './modeEditor.js'
+import { modesPayloadRows } from './modeEditor.js'
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
 import { shouldProbe, probeAction } from './sessionGone.js'
@@ -38,7 +38,7 @@ import { isAtBottom, shouldFollow, nextAtBottom } from './scrollStick.js'
 import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
 import { fileToImage } from './images.js'
-import { detectMention as detectMentionImpl, buildSlashItems, buildAtItems } from './mention.js'
+import { detectMention, buildSlashItems, buildAtItems } from './mention.js'
 import { IcoChevronRight, IcoEdit, IcoPlus, IcoSearch, IcoSidebar } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
@@ -379,8 +379,6 @@ export default function App() {
   // 选择器的显示值：锁定值可能已不在清单里（内部模式 `plan`、被删掉的自定义模式），
   // 直接当 value 会得到一个「与任何 option 都不匹配」的控件（界面静默显示第一项）。
   const modeCur = selectValueFor(modes, effectiveMode)
-  // 模式分区的守卫状态（恒为当前会话的工作区；无会话 / 目录丢失各有文案）。
-  const modeStatePanel = modePanelState(!!current?.cwd, wsMissing)
 
   const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
@@ -439,10 +437,9 @@ export default function App() {
   // 因此核对后把时钟推到现在，实际频率即「每 REVISIT_INTERVAL_MS 一次」。
   // 不限频会导致每秒一次请求，长任务下累积成上万次（违反 7x24 有界性要求）。
   const REVISIT_INTERVAL_MS = 15000
-  const twRef = useRef({ queuedText: '', timer: null, stopped: false, waiters: [] })
+  const twRef = useRef({ queuedText: '', timer: null, waiters: [] })
   const typewriterTick = () => {
     const tw = twRef.current
-    if (tw.stopped) { tw.queuedText = ''; tw.timer = null; tw.waiters.splice(0).forEach((r) => r()); return }
     if (!tw.queuedText) { tw.timer = null; tw.waiters.splice(0).forEach((r) => r()); return }
     // 按 Unicode code point 切分，避免 emoji/扩展字符被 UTF-16 slice 拆坏
     const points = Array.from(tw.queuedText)
@@ -459,7 +456,7 @@ export default function App() {
   }
   const enqueueText = (text) => {
     const tw = twRef.current
-    if (!text || tw.stopped) return
+    if (!text) return
     tw.queuedText = (tw.queuedText || '') + text
     if (tw.timer === null) tw.timer = setTimeout(typewriterTick, 0)
   }
@@ -501,15 +498,7 @@ export default function App() {
     const old = twRef.current
     if (old.timer !== null) clearTimeout(old.timer)
     old.waiters.splice(0).forEach((r) => r())
-    twRef.current = { queuedText: '', timer: null, stopped: false, waiters: [] }
-  }
-  const stopTypewriter = () => {
-    const tw = twRef.current
-    tw.stopped = true
-    if (tw.timer !== null) clearTimeout(tw.timer)
-    tw.timer = null
-    tw.queuedText = ''
-    tw.waiters.splice(0).forEach((r) => r())
+    twRef.current = { queuedText: '', timer: null, waiters: [] }
   }
 
   // busy 期间兜底驱动 runPhase，并周期校正状态：网络断线、空 EOF、浏览器睡眠/隐藏节流
@@ -1540,7 +1529,6 @@ export default function App() {
 
   // ---------------- @ 引用文件 / / 调用技能 补全 ----------------
     /// 补全态识别与候选构造是纯逻辑，见 `mention.js`（有单测）；此处只保留 DOM 交互与 state。
-    const detectMention = detectMentionImpl
 
     async function ensureFiles() {
       if (allFilesRef.current || !current) return
@@ -2403,13 +2391,13 @@ export default function App() {
   // 回合收尾（终态事件后触发）：代际守卫 + 复位视图 + 以 DB 权威汇总刷新 token 面板 + 刷新侧栏
   function handleRunEnd(turnNo, turnId, sid, epoch) {
     // 会话代际守卫：已切到别的会话/新建会话 → 本回合的收尾清理绝不可触碰共享状态。
-    // （stopTypewriter 会提前抬断新会话正在进行的流式输出，setBusy(false) 会误灭新会话的"停止"按钮）
+    // （flushTypewriter 会把文本追加到新会话正在进行的流式气泡，setBusy(false) 会误灭新会话的"停止"按钮）
     if (epoch != null && sessionEpochRef.current !== epoch) return
     replayingRunRef.current = false
     const isLastTurn = turnNoRef.current === turnNo
     const wasCurrentSession = turnSessionIdRef.current === sid
     // done/error/cancelled 是事件流终点：先立即提交打字机剩余文本，再复位执行状态。
-    // 不要调用 stopTypewriter 丢弃队列，也不要让它按逐字速度继续拖延收尾。
+    // 直接 flush 掉队列：既不丢弃剩余文本，也不按逐字速度继续拖延收尾。
     flushTypewriter()
     runningToolsRef.current = 0
     if (isLastTurn) turnSessionIdRef.current = null

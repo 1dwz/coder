@@ -8,7 +8,7 @@
 // 另有一条**语义**守卫：`.coder/system.md` 不再禁用模式（身份段与模式指令住在不同段位）。
 // 若谁把「有身份文件 ⇒ 置灰」加回来，这里会红。
 import assert from 'node:assert/strict'
-import { modeSelectorState, selectValueFor, modePayload, modeLabel, modeSuffix } from './runModes.js'
+import { modeSelectorState, selectValueFor, modePayload, modeLabel } from './runModes.js'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -92,26 +92,6 @@ t('modeLabel：已知模式给中文短标签，未知原样返回（不吞信�
   assert.equal(modeLabel('my-custom'), 'my-custom')
   // 已删除的模式名不识别：原样返回（不吞信息，也不假装它是某个内置标签）
   assert.equal(modeLabel('orchestrator'), 'orchestrator')
-})
-
-t('modeSuffix：只读与不加载外部可见，默认模式不加后缀，且不再提子代理', () => {
-  assert.equal(modeSuffix({ read_only: false, external: true }), '')
-  assert.equal(modeSuffix({ read_only: true, external: true }), '（只读）')
-  assert.equal(modeSuffix({ read_only: false, external: false }), '（不加载外部）')
-  assert.equal(modeSuffix({ read_only: true, external: false }), '（只读、不加载外部）')
-  assert.equal(modeSuffix(undefined), '')
-  // **不再有子代理后缀**：子代理的能力边界由它自己的类型决定，与父模式无关
-  // （`subagent_mode` 已删除）。界面上若还标「子代理全能力」，用户会以为这个模式影响子代理。
-  assert.equal(
-    modeSuffix({ read_only: false, external: true, subagent_mode: 'default' }),
-    '',
-    '模式后缀不得再提子代理（那条链路已删除）',
-  )
-  assert.equal(
-    modeSuffix({ read_only: false, external: false, subagent_mode: 'minimal' }),
-    '（不加载外部）',
-    '未知字段不得影响后缀',
-  )
 })
 
 let failed = 0
