@@ -47,13 +47,15 @@ async fn 子代理按自己的类型拿工具白名单而非父模式() {
     let seen: std::sync::Arc<std::sync::Mutex<Vec<Option<Vec<String>>>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen2 = seen.clone();
-    set_runner_override(Arc::new(move |_state, _sid, _task, tools, _model| {
-        let seen = seen2.clone();
-        Box::pin(async move {
-            seen.lock().unwrap().push(tools);
-            Some("子代理做完了".to_string())
-        })
-    }));
+    set_runner_override(Arc::new(
+        move |_state, _sid, _task, tools, _model, _system| {
+            let seen = seen2.clone();
+            Box::pin(async move {
+                seen.lock().unwrap().push(tools);
+                Some("子代理做完了".to_string())
+            })
+        },
+    ));
 
     let cwd = dir.to_string_lossy().to_string();
     // 自定义类型：白名单只列只读工具（**声明 = 真实边界**）。
@@ -155,12 +157,12 @@ async fn 子代理按自己的类型拿工具白名单而非父模式() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **专属指令真的注入了吗**：两个内置类型各派一次，断言子代理收到的正文里出现本类型特有的判据。
+/// **专属指令真的作为 system 注入了吗**：两个内置类型各派一次，断言子代理收到的
+/// **system 覆盖**里出现本类型特有的判据，且任务正文是**裸任务**（不再拼接前缀）。
 ///
-/// 这是端到端的唯一证据：`builtins()` 里有指令 ≠ 子代理真收到它
-/// （注入链是 `agent_instruction_prefix` → runner 的第 3 参）。只测 `builtins()` 会漏掉
-/// 「前缀没拼进去」这类断链，而症状是子代理拿到一个**没有纪律的裸任务**——不报错、只是行为散漫。
+/// 端到端唯一证据：子代理类型指令 = 子代理的 system 全文（`SubagentRunner` 第 6 参）。
 #[tokio::test]
+#[allow(clippy::type_complexity)]
 async fn 各内置类型的专属指令真的注入子代理() {
     let _guard = runner_test_guard().await;
     let (state, dir) = test_state("agent-prefix");
@@ -169,16 +171,18 @@ async fn 各内置类型的专属指令真的注入子代理() {
         (crate::agents::BUILTIN_GENERAL, "通用子代理"),
         (crate::agents::BUILTIN_EXPLORE, "探索子代理"),
     ] {
-        let seen: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> =
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen2 = seen.clone();
-        set_runner_override(Arc::new(move |_state, _sid, task, _mode, _model| {
-            let seen = seen2.clone();
-            Box::pin(async move {
-                seen.lock().unwrap().push(task);
-                Some("子代理做完了".to_string())
-            })
-        }));
+        set_runner_override(Arc::new(
+            move |_state, _sid, task, _mode, _model, system| {
+                let seen = seen2.clone();
+                Box::pin(async move {
+                    seen.lock().unwrap().push((task, system));
+                    Some("子代理做完了".to_string())
+                })
+            },
+        ));
 
         let parent = state
             .db
@@ -202,20 +206,17 @@ async fn 各内置类型的专属指令真的注入子代理() {
 
         let got = seen.lock().unwrap().clone();
         assert_eq!(got.len(), 1, "{agent_type}: runner 应被调用一次");
-        let text = &got[0];
+        let (task, system) = &got[0];
+        let system = system.as_deref().unwrap_or("");
         assert!(
-            text.contains(needle),
-            "{agent_type}: 子代理收到的任务里缺本类型指令「{needle}」——注入链断了: {text}"
+            system.contains(needle),
+            "{agent_type}: 子代理 system 里缺本类型指令「{needle}」——注入链断了: {system}"
         );
-        assert!(
-            text.contains(&format!("# 子代理类型：{agent_type}")),
-            "{agent_type}: 应带类型标题头: {text}"
+        assert_eq!(
+            task.trim(),
+            "干活",
+            "{agent_type}: 任务正文应是裸任务（类型指令不再拼接进正文）: {task}"
         );
-        assert!(
-            text.contains("# 任务"),
-            "{agent_type}: 指令与任务正文之间应有分隔"
-        );
-        assert!(text.contains("干活"), "{agent_type}: 任务正文必须保留");
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -443,7 +444,7 @@ async fn 白名单不含finish_task时子代理仍能收尾() {
     )
     .unwrap();
     // runner 原样转发 tools，并返回正文（模拟「子代理只说话、不调工具」）
-    set_runner_override(Arc::new(|_state, _sid, _task, _tools, _model| {
+    set_runner_override(Arc::new(|_state, _sid, _task, _tools, _model, _system| {
         Box::pin(async move { Some("我查完了，结论是 X".to_string()) })
     }));
 
@@ -492,7 +493,7 @@ async fn start事件携带职责与参数问题() {
     // Start 只在 runner 已注册时才发出（未注册会直接 failed 返回），因此这里先注册一个
     // 立即成功的 runner。注册是进程级一次性的，与其他用例共用互不影响——
     // 本用例只断言 Start 的字段，不依赖 runner 的具体行为。
-    set_runner_override(Arc::new(|_state, _sid, _task, _mode, _model| {
+    set_runner_override(Arc::new(|_state, _sid, _task, _mode, _model, _system| {
         Box::pin(async move { Some("ok".to_string()) })
     }));
 
@@ -749,7 +750,7 @@ async fn 重试退避不占用并发槽() {
         })
     });
     static FIRST_FAILED: AtomicBool = AtomicBool::new(false);
-    set_runner_override(Arc::new(|_state, _sid, _task, _mode, _model| {
+    set_runner_override(Arc::new(|_state, _sid, _task, _mode, _model, _system| {
         Box::pin(async move {
             if !FIRST_FAILED.swap(true, Ordering::SeqCst) {
                 None // A 首次失败 → 进入退避
@@ -818,31 +819,29 @@ async fn 重试退避不占用并发槽() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// **一条子任务卡死不得拖死整批**：批内任一项的 future 永不返回时，`execute` 仍须在
-/// 预算用尽后交付已完成项，并如实把卡死项标为 failed。
+/// **panic / 被取消的子任务不得带塌整批**：批内任一项的 future panic（来不及写自己的终态）
+/// 时，`execute` 仍须等到其余项跑完，并如实把那个槽位标为 failed。
 ///
-/// 反例（线上实测，2026-10-10）：批量派发 3 个子代理，其中 2 个的子会话 run 卡在 running，
-/// 第 3 个已 done 并写出 2487 字节结论。旧实现 `while let Some(res) = join_set.join_next().await`
-/// 无条件等到 JoinSet 清空 → 整批永不返回 → `spawn_subagent` 的**工具行都没落库**
-/// （实测 `messages` 里该 `tool_call_id` 有 0 行），父 run 停在 running，
-/// 用户看到的就是「其余子任务已经有输出了，界面却什么都没有」。
+/// 失败原因必须说清是「panic 或被取消」：**等待已无预算**，不存在「超时终止」这条路径
+/// （旧的 `join_deadline` 预算与 `BATCH_WAIT_*` 常量已删除）。
 ///
-/// 反向对照：把 `join_deadline` 恒返回 `Some(常量大超时)`（等价于旧的无界等待）→ 本用例超时即红。
+/// 反向对照：把下面 `done[idx]` 回填的 panic 分支删掉（即槽位静默留 `None`），
+/// 或把错误文案改回含「超时」的字样 → 断言即红。
 #[tokio::test]
-async fn 单条子任务卡死仍交付已完成项() {
+async fn panic的子任务被如实标注且不阻塞整批交付() {
     let _guard = runner_test_guard().await;
-    let (state, dir) = test_state("stuck-sibling");
-    // 第 0 项永不返回；第 1、2 项立即成功。
-    set_runner_override(Arc::new(move |_state, _sid, task, _tools, _model| {
-        Box::pin(async move {
-            if task.contains("卡死项") {
-                // 比本用例的超时更长：模拟「子会话 run 卡住、future 永不返回」。
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-                return Some("永远不会到这里".to_string());
-            }
-            Some("已完成".to_string())
-        })
-    }));
+    let (state, dir) = test_state("panicked-sibling");
+    // 第 0 项 panic；第 1 项立即成功。
+    set_runner_override(Arc::new(
+        move |_state, _sid, task, _tools, _model, _system| {
+            Box::pin(async move {
+                if task.contains("panic项") {
+                    panic!("子代理内部错误（人为触发）");
+                }
+                Some("已完成".to_string())
+            })
+        },
+    ));
 
     let parent = state
         .db
@@ -850,16 +849,15 @@ async fn 单条子任务卡死仍交付已完成项() {
         .unwrap();
     let tasks = parse_args(&serde_json::json!({
         "tasks": [
-            {"name": "a", "description": "d", "task": "卡死项"},
+            {"name": "a", "description": "d", "task": "panic项"},
             {"name": "b", "description": "d", "task": "正常"},
         ]
     }))
     .unwrap();
 
-    // 预算起点是测试态下限（`BATCH_WAIT_FLOOR_SECS`，秒级），故整批最多等几秒。
-    // 用例自身给足余量，但要远小于卡死项的 3600s。
+    // 无等待预算：用例自身给足余量即可（正常项秒级完成）。
     let res = tokio::time::timeout(
-        Duration::from_secs(BATCH_WAIT_FLOOR_SECS + 30),
+        Duration::from_secs(60),
         execute(
             state.clone(),
             &parent.id,
@@ -872,83 +870,29 @@ async fn 单条子任务卡死仍交付已完成项() {
         ),
     )
     .await
-    .expect("整批必须返回，不得被卡死项无限拖住");
+    .expect("整批必须返回：一条 panic 不得拖住整批");
 
     let results = res["results"].as_array().expect("results 必须是数组");
     assert_eq!(results.len(), 2, "两条子任务都要有结果条目");
-    // 已完成项照常交付
-    assert_eq!(results[1]["status"], "done", "未卡死的那条必须交付 done");
+    // 未 panic 的那条照常交付，且按输入顺序回填（不因完成先后换位）
+    assert_eq!(results[1]["status"], "done", "正常的那条必须交付 done");
     assert_eq!(results[1]["result"], "已完成");
-    // 卡死项：如实标注，而不是让整批消失
-    assert_eq!(results[0]["status"], "failed", "卡死项应标为 failed");
+    // panic 项：如实标注，而不是让整批消失
+    assert_eq!(results[0]["status"], "failed", "panic 项应标为 failed");
+    let err = results[0]["error"].as_str().unwrap_or("");
     assert!(
-        results[0]["error"].as_str().unwrap_or("").contains("超时"),
-        "失败原因应说清是超时: {:?}",
-        results[0]["error"]
+        err.contains("panic") && err.contains("取消"),
+        "失败原因应说清是 panic 或被取消: {err}"
     );
+    assert!(!err.contains("超时"), "等待已无预算，不得再谎报超时: {err}");
+    // 参数字段仍随槽位回填（前端卡片据此渲染标题与参数遗漏提示）。
+    // 注意 `name` 不在其中：空槽位的 `name` 恒为 ""（名字来自 SubagentRun，而它没写出来），
+    // 卡片标题走的是 `description`，这是既有行为，不在本次改动范围内。
+    assert_eq!(results[0]["task_index"], 0);
+    assert_eq!(results[0]["description"], "d");
     assert_eq!(res["ok"], false, "存在失败项时 ok 应为 false");
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 等待预算必须**随已完成项的实际耗时自适应放宽**，否则慢任务会被当成卡死误杀。
-///
-/// 反向对照：把 `join_deadline` 里的 `longest_done_ms / 1000 * 2` 改成恒 `0`
-/// （即永远只用下限）→ 「按最长已完成项放宽」这条断言即红。
-#[test]
-fn 等待预算随最长已完成项放宽() {
-    // 用真实时间戳构造（不要用「分钟取模」那种手算：超过 60 分钟会回绕，
-    // 于是 elapsed 被算成 0，断言就测的是下限而不是放宽——那样这条用例会假绿）。
-    let base = chrono::DateTime::parse_from_rfc3339("2026-10-10T22:00:00Z").unwrap();
-    let done = |ms: i64| {
-        let end = base + chrono::Duration::milliseconds(ms);
-        SubagentRun {
-            id: "sa-1".into(),
-            parent_session_id: "p".into(),
-            parent_run_id: None,
-            parent_tool_call_id: None,
-            task_index: None,
-            name: "n".into(),
-            task: "t".into(),
-            status: RunStatus::Done,
-            result: None,
-            error: None,
-            session_id: None,
-            attempts: 1,
-            retry_history: Vec::new(),
-            created_at: base.to_rfc3339(),
-            updated_at: end.to_rfc3339(),
-        }
-    };
-    let started = std::time::Instant::now();
-
-    // 无已完成项 → 走下限
-    assert_eq!(
-        join_deadline(started, &[None]).unwrap().as_secs(),
-        BATCH_WAIT_FLOOR_SECS,
-        "还没有已完成项时应给保守下限"
-    );
-    // 已有一项跑了 10 分钟 → 预算放到 1200s（2 倍）
-    let d = join_deadline(started, &[Some(done(600_000))])
-        .unwrap()
-        .as_secs();
-    assert_eq!(
-        d, 1200,
-        "10 分钟的历史耗时 → 1200s 预算（应随最长已完成项放宽）"
-    );
-    // 超过上限时被夹住
-    let d = join_deadline(started, &[Some(done(3_600_000))])
-        .unwrap()
-        .as_secs();
-    assert_eq!(d, BATCH_WAIT_CEILING_SECS, "预算不得无限放宽");
-    // 多完成项取**最长**那条，而不是第一条
-    let d = join_deadline(
-        started,
-        &[Some(done(60_000)), Some(done(600_000)), Some(done(120_000))],
-    )
-    .unwrap()
-    .as_secs();
-    assert_eq!(d, 1200, "应取最长已完成项的耗时，不是第一条");
 }
 
 /// 结果截断的**落库形态**：拼接后的完整文案（截断点 + 提示语）语义保持。

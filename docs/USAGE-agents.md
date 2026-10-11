@@ -135,7 +135,7 @@ tools: read_file, write_file, run_command
 | `when_to_use` | 否 | 清单中「何时用」提示，辅助模型选型 |
 | `tools` | 否 | 逗号分隔的工具清单；缺省/空 = **不限制**。**它是真门禁**（2026-10-09 起）：子代理的 `run_exec` 按它裁剪——名单外的工具既不下发也不可执行，执行期由同一个 `Pipeline::check` 再拒一次。写法与模式白名单同口径（含 `mcp__<server>__*` 通配） |
 
-正文字段：**整段正文**即子代理系统指令，运行该类型时置于其任务前。
+正文字段：**整段正文**即该类型的**完整系统提示词**，运行时作为那个子代理的 system 消息（不再拼进任务正文）。
 
 > **模型不在 frontmatter 里配**（写 `model:` 会被静默忽略，因为解析器不读该键）：
 > 子代理用哪个模型统一在**设置 → 模型 → 用途绑定**里配，存取 `settings` 表的
@@ -182,7 +182,7 @@ ANSI/GBK 的定义文件不会被整体丢弃。
 
 - 主 agent 的系统提示注入「可用子代理类型」清单（**仅元数据**：名称 + 描述 + 何时用），
   帮助其决定 `agent` 选型；**指令正文不进主 agent 上下文**。
-- 子代理运行时：其**类型系统指令**置于任务前，在独立子会话中执行。
+- 子代理运行时：其**类型系统提示词**作为该子代理的 system 消息，在独立子会话中执行。
 
 ### 4.0 生效工具预览（「这个类型实际能调用什么」）
 
@@ -273,7 +273,7 @@ curl "http://127.0.0.1:7610/api/agents/explore/effective?cwd=D:/proj"
 
 | 项 | 值 | 说明 |
 | --- | --- | --- |
-| 递归深度 | 限深 1 | 子代理会话不注册 `spawn_subagent`（系统提示词也不含子代理协作段），不能再派生子代理 |
+| 递归深度 | 限深 1 | 子代理会话不注册 `spawn_subagent`，不能再派生子代理 |
 | 并发上限 | 5 | `MAX_CONCURRENCY`；同次派发的多个子任务并发，同一轮多个 `spawn_subagent` 调用也并发 |
 | 重试策略 | 3 次，退避 3s/9s | `MAX_ATTEMPTS`；单任务失败自动重试，类型不存在时的回落**不计为失败** |
 | 结果截断 | 20KB | `RESULT_TRUNCATE_BYTES`，回填与入库按 UTF-8 字符边界截断 |
@@ -285,10 +285,10 @@ curl "http://127.0.0.1:7610/api/agents/explore/effective?cwd=D:/proj"
 
 | 模块 | 职责 |
 | --- | --- |
-| `crates/app/src/agents.rs` | 子代理类型解析（**内置类型指令** + frontmatter/正文/上限容错）、`render_catalog`、`render_agent_file`（写侧渲染） |
+| `crates/app/src/agents.rs` | 子代理类型解析（**内置类型提示词** `include_str!` + frontmatter/正文/上限容错）、`render_agent_file`（写侧渲染） |
 | `crates/app/src/tool_preview.rs` | **生效预览的唯一实现**（两个端点共用）：候选集装配 + 逐名裁定 + 归因 + 外部来源状态 |
 | `crates/app/src/routes/agents_admin.rs` | 类型定义的读写端点（清单 / 详情 / PUT / DELETE，含作用域、名字校验、内置名保护）与**生效预览** `GET /api/agents/:name/effective` |
-| `subagent/mod.rs` | `SubTask.agent`（类型）；派发时拼装类型系统指令到任务前；按类型解析模型覆盖（`subagent_model_override`）并经 `SubagentRunner` 第 5 参传入 |
+| `subagent/mod.rs` | `SubTask.agent`（类型）；按类型取**完整系统提示词**经 `SubagentRunner` 第 6 参 `system_override` 传入（任务正文是裸任务）；按类型解析模型覆盖（`subagent_model_override`）经第 5 参传入 |
 | `agent/mod.rs` | `build_system_prompt` 注入「可用子代理类型」清单 |
 | `routes/mod.rs` | `/api/agents` 路由注册（处理体在 `agents_admin.rs`） |
 | `crates/app/src/paths.rs` | `agents_dir()`（全局目录） |

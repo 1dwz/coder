@@ -34,18 +34,24 @@ fn 内置含默认且排第一() {
     assert!(names.iter().any(|n| n == preset::PLAN));
 }
 
-/// 每个非默认内置模式都必须带**专属系统指令**：模式的价值就是「换一种干活方式」，
-/// 空 prompt 的模式与默认模式没有区别（用户会以为选了却没生效）。
+/// 每个内置模式都必须带**完整系统提示词**（模式 = 一个独立智能体）：
+/// 空 prompt 的模式与「无指令」没有区别，且必须含两个占位符以便注入环境与项目上下文。
 #[test]
-fn 每个具名内置模式都有专属指令() {
+fn 每个内置模式都有系统提示词() {
     for m in builtin() {
-        if m.name == preset::DEFAULT {
-            assert!(m.prompt.trim().is_empty(), "默认模式不该有专属指令");
-            continue;
-        }
         assert!(
             !m.prompt.trim().is_empty(),
-            "内置模式 {} 缺专属系统指令 — 模式的价值就在于换一种工作方式",
+            "内置模式 {} 缺系统提示词",
+            m.name
+        );
+        assert!(
+            m.prompt.contains("{{env}}"),
+            "内置模式 {} 缺 {{{{env}}}} 占位符",
+            m.name
+        );
+        assert!(
+            m.prompt.contains("{{project_context}}"),
+            "内置模式 {} 缺 {{{{project_context}}}} 占位符",
             m.name
         );
     }

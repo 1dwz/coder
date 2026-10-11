@@ -80,7 +80,7 @@ pub(crate) struct RulesQuery {
     pub(crate) session_id: String,
 }
 
-/// 项目规则列表（AGENTS.md + .coder/rules/）：名称、来源、字节数与正文预览，供前端展示。
+/// 项目规则列表（AGENTS.md + .coder/rules/）：名称、介绍、注入强度、来源、字节数与正文预览。
 pub(super) async fn list_rules(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<RulesQuery>,
@@ -96,6 +96,8 @@ pub(super) async fn list_rules(
             let preview: String = r.body.chars().take(crate::rules::PREVIEW_CHARS).collect();
             serde_json::json!({
                 "name": r.name,
+                "description": r.description,
+                "inject": r.inject.label(),
                 "source": r.source,
                 "bytes": r.body.len(),
                 "truncated": r.truncated,
@@ -103,7 +105,21 @@ pub(super) async fn list_rules(
             })
         })
         .collect();
-    Json(serde_json::json!({ "cwd": cwd, "rules": items })).into_response()
+    // 内置规则（宿主随附、按 frontmatter 区分注入）单独一段返回，供设置页并列展示。
+    // `path` = 落盘副本路径（`inject: index` 的正文要按它读取）。
+    let builtin: Vec<serde_json::Value> = crate::rules::builtin()
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "name": r.name,
+                "description": r.description,
+                "inject": r.inject.label(),
+                "path": r.source,
+                "bytes": r.body.len(),
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "cwd": cwd, "rules": items, "builtin": builtin })).into_response()
 }
 
 /// 网页内置文件夹选择器：列出 `path` 下的子目录与父目录（跳过错目录与隐藏目录）。

@@ -1163,44 +1163,34 @@ fn mcp_reconnect工具定义完整() {
     assert!(required.iter().any(|v| v.as_str() == Some("server")));
 }
 
-/// 工作区记忆索引：`.coder/memory/*.md|*.txt` 存在时注入上下文段（仅清单，无正文）；
-/// 非 md/txt 条目（工具产物/子目录）如实列入记忆段。三段都只进上下文，system 段逐字节不变。
+/// 工作区记忆索引段**已彻底移除**：`.coder/memory/` 有无文件都不再注入任何段落。
 ///
-/// 工作区根目录清单**已不再是上下文文字段**：它现在注入为一次 `list_dir` 工具调用 + 结果
-/// （见 `inject_workspace_files`），因此这里只断言记忆段，根目录清单的形态由
-/// `工作区文件清单_注入为工具调用与结果` 覆盖。
+/// 工作区根目录清单**也不是上下文文字段**：它注入为一次 `list_dir` 工具调用 + 结果
+/// （见 `inject_workspace_files` 与 `工作区文件清单_注入为工具调用与结果`）。
 #[tokio::test]
-async fn 工作区记忆_有md与txt时注入且不进system() {
+async fn 工作区记忆不再注入提示词() {
     let (state, dir) = crate::test_support::state("agent-mem");
     let cwd = dir.to_string_lossy().to_string();
 
-    // 无 .coder/memory → 不注入；system 段永不含该段
-    // （`Db::open` 会在 cwd 下建 data.db，故根目录清单此时已列出 3 个 DB 文件——
-    //   失败断言只打印上下文摘要，不打印完整 ctx，免得刷屏。）
     let (sys0, ctx0) =
         build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
-    assert!(!ctx0.contains("## 工作区记忆"), "无记忆目录不应注入 {ctx0}");
-    assert!(!sys0.contains("## 工作区记忆"), "system 段永不含工作区记忆");
+    assert!(!ctx0.contains("## 工作区记忆"));
+    assert!(!sys0.contains("## 工作区记忆"));
     assert!(
         !ctx0.contains("## 工作区文件"),
-        "工作区文件不再是上下文文字段（已改为工具调用注入）: {ctx0}"
+        "工作区文件不是上下文文字段（以工具调用注入）: {ctx0}"
     );
 
-    // 建 .coder/memory + md/txt + 非记忆条目 → 记忆段注入清单（仅文件名+时间）
+    // 建 .coder/memory + md/txt + 非记忆条目 → 仍然一个字都不注入
     std::fs::create_dir_all(dir.join(".coder/memory")).unwrap();
     std::fs::write(dir.join(".coder/memory/facts.md"), "x").unwrap();
     std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
-    std::fs::write(dir.join(".coder/memory/ignore.json"), "{}").unwrap();
     let (sys1, ctx1) =
         build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
-    assert!(ctx1.contains("## 工作区记忆"), "有记忆文件应注入: {ctx1}");
-    assert!(ctx1.contains("facts.md"), "清单应含 facts.md");
-    assert!(ctx1.contains("note.txt"), "清单应含 note.txt");
-    assert!(
-        ctx1.contains("ignore.json"),
-        "非 md/txt 条目应如实列入（否则模型要再查一次）: {ctx1}"
-    );
-    assert_eq!(sys0, sys1, "工作区记忆只进上下文，system 段必须逐字节不变");
+    assert!(!ctx1.contains("## 工作区记忆"), "记忆段应已移除: {ctx1}");
+    assert!(!ctx1.contains("facts.md"), "记忆清单不应再进提示词: {ctx1}");
+    assert!(!ctx1.contains("note.txt"), "记忆清单不应再进提示词: {ctx1}");
+    assert_eq!(sys0, sys1, "两个占位符之外，system 不随记忆目录变化");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1287,34 +1277,28 @@ async fn 工作区文件清单_注入为工具调用与结果() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `.coder/system_append.md`：作为紧跟角色段之后的「自定义指令」段注入；缺失则无该段。
+/// `.coder/system_append.md`：默认模式下追加进 system 全文的末尾；缺失则无。
 #[tokio::test]
-async fn 追加指令文件注入自定义指令段() {
+async fn 追加指令文件追加进默认模式提示词() {
     let (state, dir) = crate::test_support::state("agent-append");
     let cwd = dir.to_string_lossy().to_string();
 
-    // 无 append 文件 → 无「自定义指令」段
     let (base, _) =
         build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
-    assert!(
-        !base.contains("## 自定义指令"),
-        "无 append 不应有该段: {base}"
-    );
+    assert!(!base.contains("本项目一律使用 pnpm。"));
 
-    // 建 append 文件 → 注入
     std::fs::create_dir_all(dir.join(".coder")).unwrap();
     std::fs::write(dir.join(".coder/system_append.md"), "本项目一律使用 pnpm。").unwrap();
     let (sys, _) =
         build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
-    assert!(sys.contains("## 自定义指令"), "有 append 应有该段: {sys}");
-    assert!(sys.contains("本项目一律使用 pnpm。"), "append 正文应注入");
-    // 追加段紧跟「身份与目标」之后、且在「运行环境」之前
-    let id_pos = sys.find("## 身份与目标").unwrap();
-    let app_pos = sys.find("## 自定义指令").unwrap();
-    let env_pos = sys.find("## 运行环境").unwrap();
     assert!(
-        id_pos < app_pos && app_pos < env_pos,
-        "自定义指令段应紧跟角色段之后、环境段之前"
+        sys.contains("本项目一律使用 pnpm。"),
+        "append 正文应注入: {sys}"
+    );
+    assert!(sys.contains("你是 coder"), "内置角色声明仍应保留");
+    assert!(
+        sys.trim_end().ends_with("本项目一律使用 pnpm。"),
+        "追加内容应在 system 末尾: {sys}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1908,10 +1892,10 @@ async fn 只读模式不下发也不可执行写类工具() {
             "只读模式不得下发 {banned}（模型视野里没有它才不会去试）: {names:?}"
         );
     }
-    // ② 提示词如实声明模式（context 段随首条 user 消息下发）
+    // ② 提示词如实声明模式（模式提示词在 system 消息里下发）
     assert!(
-        stub.contents_of(0, "user").contains("只读模式"),
-        "只读模式必须在上下文里声明，否则模型不知道限制存在"
+        stub.contents_of(0, "system").contains("只读模式"),
+        "只读模式必须在 system 提示词里声明，否则模型不知道限制存在"
     );
     // ③ 模型幻觉出的 write_file 调用被拒绝，且**没有真的落盘**
     assert!(
@@ -2415,7 +2399,7 @@ async fn 思考等级真的进了请求体且不发预算() {
 /// 生产路径上这份覆盖由 `subagent::run_single` 算出后经 `SubagentRunner` 传入，
 /// 测试里直接构造以免连带拉起整个子代理批次（那需要先注册 runner，与用例目标无关）。
 async fn spawn_run_with_override(state: SharedState, run_id: String, model: Option<String>) {
-    let _ = crate::agent::run_subagent(state, run_id, None, model).await;
+    let _ = crate::agent::run_subagent(state, run_id, None, model, None).await;
 }
 
 /// `enable_all_tools`：给会话工作区写一份「全部内置工具都启用」的**默认模式定义**。
@@ -2570,10 +2554,10 @@ async fn 模式白名单外的工具既不下发也不能执行() {
             "白名单外的 {banned} 不得下发（模型视野里没有它才不会去试）: {names:?}"
         );
     }
-    // ② 上下文如实声明模式边界（与下发同判据），否则模型不知道缺了什么
+    // ② 自定义模式的正文就是它的 system 全文
     assert!(
-        stub.contents_of(0, "user").contains("模式"),
-        "非默认模式必须在上下文里声明模式与它的边界"
+        stub.contents_of(0, "system").contains("正文"),
+        "自定义模式的正文应作为 system 全文下发"
     );
     // ③ 被拒的调用**没有真的执行**
     assert!(
@@ -3336,54 +3320,27 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
 
 /// 回归护栏（本项目曾真实判错）：`run_chat`(`mod.rs:32`) 与 `run_subagent`(`mod.rs:38`)
 /// 只是 `allow_subagents` 取值不同的两个入口，二者都汇聚到 `run_dispatch → run_exec`，
-/// 而 `run_exec` **无条件**调用 `build_system_prompt`(`mod.rs:720`)。
-///
-/// 因此子代理的 **system 段与主 agent 逐字节相同**：`## 身份与目标`（`identity::load`，
-/// 兜底内置 md 身份段）、`## 核心指令`（`core_directives`）、`## 工具指令规则`（`tool_instructions`）、
-/// `## 工程事实`（`hard_facts`）全部送达子代理；项目规则（`AGENTS.md` / `.coder/rules/*`）同样无条件注入。
-/// `allow_subagents` **只**影响上下文段的「子代理协作」。
-///
-/// 反例（曾经的误判）：只看 `subagent/mod.rs::agent_instruction_prefix`(`subagent/mod.rs:704`)
-/// 的注释「组装子代理的**系统指令**前缀」，便以为子代理不继承身份段与核心指令，
-/// 进而得出「子代理没有行为护栏、需要为它另写一份提示词」的错误结论。
-/// 该函数拼的其实是**任务正文（user 消息）**前缀（见 `subagent/mod.rs:880-884`）。
+/// 项目规则（`AGENTS.md` / `.coder/rules/*`）经 `{{project_context}}` 无条件注入 **system**，
+/// 主 agent 与子代理都拿到（子代理用自己的类型指令做 system 全文，但项目上下文同样填入）。
 #[tokio::test]
-async fn 子代理继承主agent的system段与项目规则() {
+async fn 项目规则进入system且主代理与子代理都拿到() {
     let (state, dir) = test_state("agent-subagent-inherit");
     let cwd = dir.to_string_lossy().to_string();
     std::fs::write(dir.join("AGENTS.md"), "# 规则\n- 这条规则必须到达子代理。").unwrap();
 
     // allow_subagents=true → 主 agent；false → 子代理（见两个执行入口）
-    let (main_sys, main_ctx) =
+    let (main_sys, _) =
         build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default).await;
-    let (sub_sys, sub_ctx) =
+    let (sub_sys, _) =
         build_system_prompt(&cwd, &state, false, &crate::run_mode::RunMode::Default).await;
 
-    assert_eq!(
-        main_sys, sub_sys,
-        "allow_subagents 不得影响 system 段：子代理必须与主 agent 拿到逐字节相同的 system"
-    );
-    for needle in ["## 身份与目标", "## 核心指令", "## 工程事实"] {
-        assert!(
-            sub_sys.contains(needle),
-            "子代理 system 缺少 {needle}（代码固化层必须无条件送达）"
-        );
-    }
-    // 项目规则是工作区硬约束，对子代理同样注入
     assert!(
-        main_ctx.contains("这条规则必须到达子代理。"),
-        "主 agent 应拿到项目规则: {main_ctx}"
+        main_sys.contains("这条规则必须到达子代理。"),
+        "主 agent 的 system 必须含项目规则: {main_sys}"
     );
     assert!(
-        sub_ctx.contains("这条规则必须到达子代理。"),
-        "子代理同样必须拿到项目规则: {sub_ctx}"
-    );
-    // 唯一差异：派发准则只给允许派发的层级（子代理限深 1，不得再派发）。
-    // 注意**不可**反向断言主 agent 一定有该段：该段还取决于 `subagent::has_runner()`，
-    // 而 `TEST_RUNNER` 是进程级单例，并行测试下主 agent 侧的结果不稳定。
-    assert!(
-        !sub_ctx.contains("## 子代理协作"),
-        "子代理不得再获派发准则（限深 1）: {sub_ctx}"
+        sub_sys.contains("这条规则必须到达子代理。"),
+        "子代理的 system 同样必须含项目规则: {sub_sys}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -3503,10 +3460,6 @@ async fn 工作区不存在时提示词给出原因() {
         section.contains("重新指定工作区"),
         "要给出人的下一步（选目录 / 恢复目录），否则模型只会提议重试: {section}"
     );
-    assert!(
-        ctx_after.contains("## 运行模式"),
-        "只读说明与原因段必须同时在场"
-    );
     // 该段属上下文，不进 system（system 要逐字节稳定、可复用前缀缓存）
     assert!(!sys_after.contains("## 工作区"), "原因段不得进 system");
     // 路径按仓内约定用正斜杠展示（与「运行环境」段一致）
@@ -3593,98 +3546,52 @@ async fn 模式白名单在执行期拦住名单外的调用() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 「子代理协作」段只在 `spawn_subagent` **真的会下发**时才注入。
+/// 新模式模型：**system = 该模式的完整提示词**；已移除的四段不再出现。
 ///
-/// 三种「不能派发」的情形里，前两种与 `has_runner()` 无关、结果完全确定：
-/// ① 子代理会话（`allow_subagents=false`，限深 1）；② 运行模式的 roster 里没有
-/// `spawn_subagent`（极简就是如此；项目级工具开关删除后，模式是**唯一**的能力收窄手段）。
-/// 第三种（runner 未注册）由 `子代理协作段不越过 has_runner 判据` 覆盖。
+/// 覆盖本轮验收点：system 里能看到模式差异；MCP 状态 / 工具插件 / 子代理协作 / 工作区记忆
+/// 四段不再注入；两个占位符已替换。
 #[tokio::test]
-async fn 子代理协作段仅在工具真的会下发时注入() {
-    let (state, dir) = crate::test_support::state("agent-subagent-section");
+async fn 模式提示词进入system且旧四段已移除() {
+    let (state, dir) = crate::test_support::state("agent-mode-system");
     let cwd = dir.to_string_lossy().to_string();
 
-    // ① 模式 roster 里**没有** spawn_subagent → 不得注入
+    let default_mode = crate::run_mode::RunMode::Default;
+    let (sys_default, ctx_default) = build_system_prompt(&cwd, &state, true, &default_mode).await;
     let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (_, ctx_off) = build_system_prompt(&cwd, &state, true, &minimal).await;
+    let (sys_minimal, _) = build_system_prompt(&cwd, &state, true, &minimal).await;
+
+    // 模式 = system 全文：不同模式的 system 必须不同
+    assert_ne!(sys_default, sys_minimal, "不同模式的 system 必须不同");
     assert!(
-        !ctx_off.contains("## 子代理协作"),
-        "模式 roster 未放行 spawn_subagent 时不得注入该段（提示词与工具清单必须一致）: {ctx_off}"
-    );
-    // 但「运行模式」段要在场：模型得知道这是本模式关掉的，而不是宿主没有这个能力
-    assert!(
-        ctx_off.contains("## 运行模式"),
-        "要有运行模式段说明边界: {ctx_off}"
+        sys_minimal.contains("极简模式"),
+        "极简模式的提示词必须在 system 里: {sys_minimal}"
     );
 
-    // ② 默认模式（全量）→ 是否注入**只**取决于 runner 是否注册
-    let mode = crate::run_mode::RunMode::Default;
-    let (_, ctx_on) = build_system_prompt(&cwd, &state, true, &mode).await;
-    assert_eq!(
-        ctx_on.contains("## 子代理协作"),
-        crate::subagent::has_runner(),
-        "放行后该段应恰好跟随 has_runner()（true 则注入、false 则不注入）: {ctx_on}"
+    // 已移除的四段：任何模式下都不得出现
+    for sys in [&sys_default, &sys_minimal] {
+        for gone in [
+            "## 子代理协作",
+            "## MCP 连接状态",
+            "## 工具插件",
+            "## 工作区记忆",
+        ] {
+            assert!(!sys.contains(gone), "该段应已移除: {gone}\n{sys}");
+        }
+    }
+    // 占位符已替换：正向断言替换后的内容在场。
+    // **不能**反向断言「不含 {{env}} 字面量」——内置规则（工程事实）会**文档性**地
+    // 提到占位符语法本身，那是给模式作者的说明，不是未替换残留。
+    assert!(sys_default.contains("工作目录："), "env 占位符须已替换");
+    assert!(
+        sys_default.contains("## 内置规则"),
+        "project_context 占位符须已替换（内置规则应已注入）"
     );
 
-    // ③ 子代理会话（限深 1）→ 不得注入，即便 roster 放行、runner 已注册
-    let (_, ctx_sub) = build_system_prompt(&cwd, &state, false, &mode).await;
-    assert!(
-        !ctx_sub.contains("## 子代理协作"),
-        "子代理会话不得注入该段（限深 1）: {ctx_sub}"
-    );
+    // 上下文段不再含运行模式 / 项目规则（它们已进 system）
+    assert!(!ctx_default.contains("## 运行模式"));
+    assert!(!ctx_default.contains("## 项目规则"));
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 判据本身：三条件缺一不可，且**下发侧与本段注入必须给出同一答案**。
-///
-/// 用真实模式交叉断言两条独立实现（`subagents_dispatchable` 与
-/// `append_conditional_defs` + `apply_pipeline`）——只测其中一条时，
-/// 「提示词说能派、工具清单里没有」这类自相矛盾能一直藏着。
-#[test]
-fn 子代理协作段不越过has_runner判据() {
-    use crate::run_mode::RunMode;
-
-    let cwd = "Z:/__coder_agent_不存在的工作区__";
-    let default_mode = RunMode::Default;
-    let minimal = RunMode::parse_requested(cwd, Some("minimal")).unwrap();
-
-    // 子代理会话（限深 1）→ 不可派发，与 runner 是否注册无关
-    assert!(
-        !subagents_dispatchable(false, &default_mode, cwd),
-        "子代理限深 1"
-    );
-    // 默认模式 + 主会话 → 只取决于 runner 是否注册
-    assert_eq!(
-        subagents_dispatchable(true, &default_mode, cwd),
-        crate::subagent::has_runner(),
-        "放行后只应取决于 runner 是否注册"
-    );
-
-    // 模式 roster 同样能挡住它：极简的名单里没有 spawn_subagent
-    assert!(
-        !subagents_dispatchable(true, &minimal, cwd),
-        "极简模式下不得注入「子代理协作」段（该工具不会下发）"
-    );
-
-    // 交叉断言：下发集合里的 spawn_subagent ⇔ 判据为真
-    for mode in [&default_mode, &minimal] {
-        let mut defs = Vec::new();
-        crate::tool_catalog::append_conditional_defs(
-            &mut defs,
-            &[],
-            true,
-            crate::subagent::has_runner(),
-            false,
-        );
-        crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, None);
-        let has_tool = defs.iter().any(|d| d.name == crate::subagent::TOOL_NAME);
-        assert_eq!(
-            has_tool,
-            subagents_dispatchable(true, mode, cwd),
-            "下发集合与上下文段判据必须同值（mode={mode:?}）"
-        );
-    }
 }
 
 /// 端到端：`ask_user_question` 必须**真的阻塞**，并把用户的回答作为工具结果交给模型。

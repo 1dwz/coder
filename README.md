@@ -45,12 +45,12 @@ crates/app/src/
                                局域网监听自愈、recover_runs 任务恢复
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、事件类型 chat_event、压缩 compaction
-  system_prompt.rs             SystemPromptBuilder：system 段与首轮 context 段
-  system_instruction.rs        系统指令四节正文（ROLE / CORE / TOOL_RULES / FACTS 代码常量）
-  core_directives.rs           「核心指令」段读取器（读 system_instruction::CORE）
-  tool_instructions.rs         「工具指令规则」段读取器（读 system_instruction::TOOL_RULES）
-  hard_facts.rs                「工程事实」段读取器（读 system_instruction::FACTS）
+  system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / 工作区不存在）
+  prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 两处占位符替换
   identity.rs                  外部身份与追加指令的加载（项目优先、全局兜底）
+  resources/                   内置模板：prompt/mode|agent/*.md（每模式/类型完整提示词）、
+                               rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取），
+                               均 include_str! 编译期内嵌
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
   settings/ session_models.rs subagent_models.rs   模型配置与用途解析链、按会话/按类型选模型
   model_catalog.rs             models.dev 模型目录缓存（设置页自动填充的上游事实源）

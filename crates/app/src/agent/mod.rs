@@ -23,14 +23,13 @@ use crate::llm::{
 use crate::runs::RunSink;
 use crate::state::{AppState, SharedState};
 use crate::system_prompt::Priority;
-use crate::text::truncate_chars;
 
 /// 主会话入口：允许派发子代理（allow_subagents = true）。
 /// 由 HTTP 提交（routes::chat）、autopilot runner、进程重启恢复统一调用；
 /// 执行完成后 run 终态落库（done/error/cancelled）并通过事件日志广播终态事件。
 /// 返回最终文本（None 表示失败/取消/客户端中断以外的终止，错误已写入 run.error）。
 pub async fn run_chat(state: SharedState, run_id: String) -> Option<String> {
-    run_dispatch(state, run_id, true, None, None).await
+    run_dispatch(state, run_id, true, None, None, None).await
 }
 
 /// 子代理入口：由 `subagent::SubagentRunner` 包装调用。
@@ -50,8 +49,17 @@ pub async fn run_subagent(
     run_id: String,
     tool_limit: Option<Vec<String>>,
     model_override: Option<String>,
+    system_override: Option<String>,
 ) -> Option<String> {
-    run_dispatch(state, run_id, false, tool_limit, model_override).await
+    run_dispatch(
+        state,
+        run_id,
+        false,
+        tool_limit,
+        model_override,
+        system_override,
+    )
+    .await
 }
 
 /// 后台派发一次任务执行，并**兜住任何 panic**。
@@ -88,7 +96,7 @@ pub fn spawn_run(
             } else {
                 // `spawn_run` 只给非子代理路径用（子代理走 `SubagentRunner`），
                 // 因此这里不需要模型覆盖。
-                run_subagent(st, rid, None, None).await;
+                run_subagent(st, rid, None, None, None).await;
             }
         };
         // `AssertUnwindSafe`：future 内部状态（sink / messages）在 panic 后不再被使用，
@@ -183,6 +191,7 @@ async fn run_dispatch(
     allow_subagents: bool,
     tool_limit: Option<Vec<String>>,
     model_override: Option<String>,
+    system_override: Option<String>,
 ) -> Option<String> {
     let Ok(Some(run)) = state.db.get_run(&run_id) else {
         tracing::warn!(run = %run_id, "任务不存在，跳过执行");
@@ -327,6 +336,7 @@ async fn run_dispatch(
         ),
         tool_limit,
         model_override.as_deref(),
+        system_override.as_deref(),
     )
     .await;
     let out = finalize_run(
@@ -972,6 +982,8 @@ async fn run_exec(
     // 它由 `run_dispatch` 从 runner 透传过来，与模式层求交。
     tool_limit: Option<Vec<String>>,
     model_override: Option<&str>,
+    // 子代理类型自己的**完整系统提示词**（类型指令 = system 全文）；`None` = 按运行模式组装。
+    system_override: Option<&str>,
 ) -> Option<String> {
     let session = match state.db.get_session(session_id) {
         Ok(Some(s)) => s,
@@ -1112,7 +1124,8 @@ async fn run_exec(
         }
     };
     let (system_text, context_text) =
-        build_system_prompt(&cwd, state, allow_subagents, &mode).await;
+        build_system_prompt_with_override(&cwd, state, allow_subagents, &mode, system_override)
+            .await;
     let (mut messages, mut msg_ids, injected_ctx_id) = rebuild_messages_from_history(
         state,
         session_id,
@@ -2959,15 +2972,6 @@ const WORKSPACE_FILES_KIND: &str = "workspace_files";
 const WORKSPACE_FILES_TOOL: &str = "list_dir";
 const WORKSPACE_FILES_CALL_ID: &str = "ws-files-list-dir";
 
-/// MCP 连接状态段中单条 error 文本的字符上限（去换行后截断，防整段日志进上下文）。
-const MAX_MCP_ERROR_CHARS: usize = 200;
-
-/// MCP 连接状态段最多列出的 server 数（超出在段内声明省略数）。
-const MAX_MCP_STATUS_ROWS: usize = 20;
-
-/// 「工具插件」段中单个插件指令片段的字符上限（去换行后截断，防单插件撑爆该段）。
-const MAX_PLUGIN_INSTRUCTION_CHARS: usize = 2000;
-
 /// `mcp_reconnect` 工具的实现：重连指定（或全部）MCP server，返回结构化结果。
 /// `server="*"` 时依次重连 `mcp.json` 中全部已配置 server。
 async fn run_mcp_reconnect(state: &AppState, args: &serde_json::Value) -> serde_json::Value {
@@ -3054,22 +3058,6 @@ async fn load_llm_config(
     })
 }
 
-/// 「子代理协作」上下文段正文（**L6 宿主与会话胶水**）。
-///
-/// 编写纪律（同 system 段）：一条一行为、可判定；不复述 `spawn_subagent` 的工具
-/// `description` 里已有的派发判据与参数形态（那段才是工具专属规则的归属地），
-/// 本段只讲「为什么要派、汇总时要守什么」。
-/// 本段与 `spawn_subagent` 由同一判据决定是否下发与注入（`subagents_dispatchable`），
-/// 因此正文可以直接引用那个工具说明，不会出现「指了一份看不到的文档」。
-///
-/// 基调：**鼓励积极派发**。主 agent 若把可并行的探索/调研全部串行自己做，会拖长主上下文、
-/// 浪费可并行的算力。故正文以「默认优先考虑派发」开篇。
-const SUBAGENT_PROMPT_SECTION: &str = r#"**默认优先考虑派发**：把可并行的独立子任务交给子代理去做，而不是自己在主会话里逐个串行完成——子代理各有独立会话与全部工具，其探索过程不占用主会话上下文。
-
-派发判据与用法见 `spawn_subagent` 的工具说明；可用子代理类型见下方清单。
-
-汇总纪律：先完成不依赖子代理结果的部分再汇总，不要空等或反复轮询；结果以 JSON 回填（`ok`、`results[{run_id, name, status, session_id, result|error}]`），失败项含 `error`，**不要假装子任务成功**，也不要重复子代理已做过的工作。"#;
-
 /// `mcp_reconnect` 的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
 ///
 /// 与 [`subagent::tool_def_def`] 同理：统一以 `ToolDef` 列表形态参与工具装配。
@@ -3103,243 +3091,36 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
     }
 }
 
-/// 「子代理协作」上下文段是否注入的**唯一判据**。
+/// 组装系统提示词与首轮上下文，返回 `(system, context)`。
 ///
-/// 三个条件缺一不可，且各有各的失效方式：
-/// - `allow_subagents`：主会话才允许派发（子代理限深 1）；
-/// - `has_runner()`：runner 未注册时该工具即使下发也只会失败；
-/// - `!mode.blocked_at(cwd, TOOL_NAME)`：模式 roster 也可能把它挡掉（极简就是如此）。
-///
-/// 只判前两条（历史实现）会让提示词与请求的 `tools` 清单**自相矛盾**：教模型用
-/// `spawn_subagent`，而这次请求里根本没有它。
-///
-/// 历史：曾还有一条 `policy.is_allowed(TOOL_NAME)`（项目级工具开关）。该机制已整份删除，
-/// 而模式 roster 的这条判据本来就已覆盖「该工具到底会不会下发」。
-///
-/// 下发侧（[`build_tool_defs`] → `append_conditional_defs` + `apply_pipeline`）走的是
-/// 「先无条件追加、再按 roster 过滤」，与本判据同值——`子代理协作段仅在工具真的会下发时注入`
-/// 用合成模式交叉断言这两条路径必须给出同一答案。
-fn subagents_dispatchable(
-    allow_subagents: bool,
-    mode: &crate::run_mode::RunMode,
-    cwd: &str,
-) -> bool {
-    allow_subagents
-        && crate::subagent::has_runner()
-        // 模式 roster：极简的名单里没有 `spawn_subagent`，该工具因此不会下发。
-        // 提示词教模型派子代理、而请求的 tools 里没有它，是最难归因的一类不一致。
-        && !mode.blocked_at(cwd, crate::subagent::TOOL_NAME)
-}
-
-/// 结构化提示词：SystemPromptBuilder 分两层组装。
-///
-/// 返回 `(system, context)`：
-/// - `system`：system 消息（身份 / 环境 / 行为规范分段），逐字节稳定。
-///   固定文案来自**内置 `system-instruction.md`**（唯一来源，见 `system_instruction`）。
-///   身份段可被 `.coder/system.md`（优先）、`.pi/system.md`（pi 兼容兜底）或
-///   `<数据目录>/system.md`（最后兜底）覆盖（见 `identity::load`）；
-///   追加指令来自 `.coder/system_append.md` / `.pi/system_append.md`（兜底全局）。
-/// - `context`：**首轮 user 消息**（可用技能 / 项目规则 / 子代理协作），
-///   空串表示不发该消息。
+/// - `system`：**该模式 / 子代理类型的完整提示词模板**经 [`crate::prompt_render::fill`] 替换
+///   `{{env}}` / `{{project_context}}` 得到——宿主**不做分节拼接**，「模式 = 一个独立智能体」。
+///   默认模式额外支持 `.coder/system.md`（模板前置内容）与 `.coder/system_append.md`（末尾追加）。
+/// - `context`：**首轮 user 消息**（可用技能清单 / 工作区目录不存在提示），空串表示不发该消息。
 ///
 /// 工具清单**不进**任何文字段：模型经请求的 tools 字段（function call schema）原生获知。
-/// `allow_subagents` 为 true、子代理 runner 已注册、**且 `spawn_subagent` 真的会下发**
-/// （本工作区白名单放行）时，才追加「子代理协作」段到**上下文**。
-/// `mode` 为只读时追加「运行模式」段（判据与 `tool_catalog::apply_pipeline` 同源），
-/// 否则**一个字都不加**：默认模式描述一个不存在的限制只会让模型分神。
+/// `allow_subagents` 保留在签名里仅为调用点统一，不再影响提示词内容——子代理协作说明已随
+/// 「模式自足」下移到各模式与工具 `description`。
 pub async fn build_system_prompt(
     cwd: &str,
     state: &AppState,
-    allow_subagents: bool,
+    _allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
 ) -> (String, String) {
-    // 外部扩展开关：与 `build_tool_defs` 同一判据（`RunMode::external_at`）。
-    // 它同时决定三件事：技能清单段、MCP 连接状态段、插件指令段——三者都是「外部来源的
-    // 能力说明」，while 本轮不下发那些工具时留在上下文里只会让模型去试不存在的工具。
-    let external = external_enabled(cwd, mode);
-    // 技能清单：**与工具装配同一个作用域**（`skills::resolve_scope`）。这里若另判一次
-    // （例如只读全局目录），模式专属技能会被列出却不被 `use_skill` 放行——本节与
-    // `assemble_tool_defs` 必须算同一个集合。
-    let skills = crate::skills::list_in_dirs(&crate::skills::resolve_scope(&state.db, cwd, mode));
-    let identity = crate::identity::load(cwd);
-    // 追加指令：`.coder/system_append.md`（优先）→ `.pi/system_append.md`（pi 兼容）→ 全局
-    // `<数据目录>/system_append.md`（最后兜底）；紧跟在「## 身份与目标」段**之后**注入（「## 自定义指令」段）。
-    let append = crate::identity::load_append(cwd);
-    let mut builder = crate::system_prompt::SystemPromptBuilder::new(cwd)
-        .with_skills(
-            skills
-                .iter()
-                .map(|s| (s.name.clone(), s.description.clone())),
-        )
-        .with_identity(identity.as_deref());
-    if let Some(text) = &append {
-        builder = builder.with_post_role_append("自定义指令", text);
-    }
+    let system = build_system_text(cwd, mode);
 
-    // 「子代理协作」段只在**真的能派发**时才注入。
-    //
-    // 判据必须含模式的 roster（见 [`subagents_dispatchable`]）：`allow_subagents` 只说明
-    // 「这是主会话」，`has_runner()` 只说明「runner 已注册」，都不代表该工具会出现在本次
-    // 请求的 tools 里——运行模式（极简的 roster）同样能把它挡掉。
-    // 少了这条判据的症状很隐蔽：提示词用一整段教模型「默认优先派发子代理」，
-    // 而工具清单里根本没有 `spawn_subagent`，模型要么反复试一个不存在的工具、要么
-    // 反过来怀疑自己读错了上下文。
-    let builder = if subagents_dispatchable(allow_subagents, mode, cwd) {
-        // 子代理协作准则 + 可用子代理类型清单（仅元数据）；核心协作机制 → High（不因预算丢弃）
-        let catalog = crate::agents::render_catalog(&crate::agents::collect(cwd));
-        let body = format!("{SUBAGENT_PROMPT_SECTION}\n\n{catalog}");
-        let mut b = builder;
-        b.push_context_section_priority("子代理协作", &body, Priority::High);
-        b
-    } else {
-        builder
-    };
-    // 项目规则：AGENTS.md + .coder/rules/ 自动载入（→ 上下文段，随工作区变化，不进 system）。
-    // 规则是工作区硬约束 → High（不因预算丢弃）。
-    let rules = crate::rules::collect(cwd);
-    let mut builder = builder;
-    builder.push_context_section_priority(
-        "项目规则",
-        &crate::rules::render(&rules),
-        Priority::High,
+    // 首轮动态上下文：只保留「随工作区变化、且不必每轮重发」的内容。
+    // 技能清单与工具装配同一作用域（`skills::resolve_scope`）——若另判一次，模式专属技能
+    // 会被列出却不被 use_skill 放行。
+    let skills = crate::skills::list_in_dirs(&crate::skills::resolve_scope(&state.db, cwd, mode));
+    let mut builder = crate::system_prompt::ContextBuilder::new().with_skills(
+        skills
+            .iter()
+            .map(|s| (s.name.clone(), s.description.clone())),
     );
 
-    // 工作区记忆索引（L7）：`.coder/memory/*.md|*.txt` 文件名 + 最后修改时间。
-    // 只列清单不注入正文——内容可能很大（facts.md 达 ~100KB），模型按需 read_file。
-    // 目录不存在或为空 → 空串 → 自动跳过该段。
-    //
-    // 目录里还有非 md/txt 条目时，追加一行如实列出（记忆段 Low）：模型光看记忆清单
-    // 会误判目录构成，为确认「某文件在不在」而多发一次 list_dir——不超预算时给它确定答案。
-    // 整段带 `render_memory_other_files` 的**标题行**，故不超 [`CONTEXT_BUDGET_CHARS`] 时
-    // 逐字节与旧版一致；超预算丢弃时也不会留下没有清单的孤儿补充行（前缀稳定性不变）。
-    let memory_items = crate::rules::collect_memory_index(cwd);
-    let memory_extra =
-        crate::rules::render_memory_other_files(&crate::rules::collect_memory_files(cwd));
-    let memory_body = match (memory_items.is_empty(), memory_extra.is_empty()) {
-        (true, true) => String::new(),
-        (false, true) => crate::rules::render_memory_index(&memory_items),
-        (true, false) => {
-            format!("（`.coder/memory/` 下没有 `*.md` / `*.txt` 记忆文件）\n{memory_extra}")
-        }
-        (false, false) => format!(
-            "{}{memory_extra}",
-            crate::rules::render_memory_index(&memory_items)
-        ),
-    };
-    if !memory_body.is_empty() {
-        builder.push_context_section_priority("工作区记忆", &memory_body, Priority::Low);
-    }
-
-    // 工作区根目录一层清单**不再进上下文文字段**：它现在以一次 `list_dir` 的
-    // **工具调用 + 结果**注入（见 `inject_workspace_files`）。这样模型看到的是一份
-    // 与它自己调 list_dir 得到的结果**同形同源**的目录清单，而不是一段需要另作理解的散文。
-
-    // MCP 连接状态：**只在存在未连接 server 时注入**（全连接时省略，避免噪音与无谓的动态内容）。
-    // 目的：工具清单已移出 system、仅靠请求的 tools 字段传递——若某 server 未连接，其工具在
-    // tools 字段里就是「不存在」。此段如实告知「哪些 server 未连接及原因」，模型据此判断该工具
-    // 是「没连上」而非「不存在」，可主动调用 mcp_reconnect 自救（开发/调试 MCP 时尤其有用）。
-    //
-    // 模式不加载外部扩展时**整段省略**（并用词避开 MCP 字样）：那种模式下没有 mcp_reconnect，
-    // 也没有任何外部工具，一段「哪些 server 未连上」只会把注意力引向本轮不存在的东西。
-    let mcp_status = if external {
-        state.mcp.status().await
-    } else {
-        Vec::new()
-    };
-    if !mcp_status.is_empty() {
-        let mut lines: Vec<String> = Vec::new();
-        let shown = mcp_status.len().min(MAX_MCP_STATUS_ROWS);
-        for s in mcp_status.iter().take(shown) {
-            let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("?");
-            let status = s.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-            let lifecycle = s
-                .get("lifecycle")
-                .and_then(|v| v.as_str())
-                .unwrap_or("eager");
-            let tools_n = s
-                .get("tools")
-                .and_then(|v| v.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0);
-            match status {
-                "connected" => {
-                    lines.push(format!("- {name}（{lifecycle}）：已连接，{tools_n} 个工具"))
-                }
-                "failed" => {
-                    let err = s.get("error").and_then(|v| v.as_str()).unwrap_or("");
-                    // 错误串可能带换行/超长堆栈：压成一行并截断，避免污染上下文段
-                    let err = truncate_chars(
-                        &err.split_whitespace().collect::<Vec<_>>().join(" "),
-                        MAX_MCP_ERROR_CHARS,
-                    );
-                    lines.push(format!("- {name}（{lifecycle}）：连接失败——{err}"));
-                }
-                other => lines.push(format!("- {name}（{lifecycle}）：{other}（未连接）")),
-            }
-        }
-        if mcp_status.len() > shown {
-            lines.push(format!(
-                "- （共 {} 个 server，此处仅列前 {shown} 个）",
-                mcp_status.len()
-            ));
-        }
-        let any_down = mcp_status
-            .iter()
-            .any(|s| !matches!(s.get("status").and_then(|v| v.as_str()), Some("connected")));
-        if any_down {
-            let body = format!(
-                "以下外部 MCP server 未连接（工具清单仅通过请求的 tools 字段传递）：\n{}\n\n\
-                 若你需要某 server 的工具但它未出现在可用工具列表中，可用 `mcp_reconnect` 主动重连。\n\
-                 配置文件（全局 `<数据目录>/mcp.json`、项目级 `<工作区>/.coder/mcp.json`）外部修改后\
-                 会被自动监测并热重载，无需重启进程。",
-                lines.join("\n")
-            );
-            builder.push_context_section_priority("MCP 连接状态", &body, Priority::Low);
-        }
-    }
-
-    // 插件指令片段：**注入 system prompt 的「工具插件」段**（描述「该怎么做」）。
-    // 与工具的 description（描述「做什么」，随 tools 字段下发）分开：
-    // 插件级一份 instructions 是行为规范，工具级 description 是能力说明。
-    // 与 MCP 连接状态同样按 Low 处理（超预算整段丢弃，不挤占其它段）。
-    // 模式不加载外部扩展时连拉都不拉（那句「工具名前缀是 ex__…」会把模型引向不存在的工具）。
-    let plugin_instructions = if external {
-        state.plugins.instruction_snippets().await
-    } else {
-        Vec::new()
-    };
-    if !plugin_instructions.is_empty() {
-        let mut lines: Vec<String> = Vec::new();
-        for (name, text) in &plugin_instructions {
-            let text = truncate_chars(
-                &text.split_whitespace().collect::<Vec<_>>().join(" "),
-                MAX_PLUGIN_INSTRUCTION_CHARS,
-            );
-            lines.push(format!("- {name}：{text}"));
-        }
-        lines.push(
-            "上述指令来自工具插件（其工具名前缀为 `ex__<插件名>__<工具名>`），描述如何使用这些工具；\
-             具体某个工具做什么见该工具的 description。"
-                .to_string(),
-        );
-        builder.push_context_section_priority("工具插件", &lines.join("\n"), Priority::Low);
-    }
-
-    // 运行模式段（**仅非默认模式**）：与「工具是否下发」同一判据（`mode`）。
-    // 默认模式整段缺席 → 绝大多数任务的 system/context 逐字节不变（不吃前缀缓存）。
-    // 放在工具段之后：模型先看到自己有什么工具，再看到「本次任务不许用其中哪些」。
-    //
-    // `notice_at(cwd)` 会取该模式的**专属系统指令**（内置 `modes.rs` 的 prompt / 工作区
-    // `.coder/modes/*.md` 的正文）——这是「模式 = 一种工作方式」的落地处。
-    // 该段**只注入 context**，绝不碰身份段与「核心指令」/「工程事实」两段
-    //（外部调研结论：模式 prompt 覆盖行为内核是已知反模式）。
-    if let Some(notice) = mode.notice_at(cwd) {
-        builder.push_context_section_priority("运行模式", &notice, Priority::High);
-    }
-
-    // 工作区目录不存在段（**仅目录确实不在时**）：只读模式的说明只讲「不许写」，
-    // 不讲「为什么」——模型会把它当成用户设的偏好，于是换个工具继续试，或去猜
-    // 「是不是权限不够」。这里必须把物理事实说清：相对路径的基准没了。
+    // 工作区目录不存在段（**仅目录确实不在时**）：只读模式的说明只讲「不许写」，不讲「为什么」——
+    // 模型会把它当成用户偏好而换个工具继续试，或去猜「是不是权限不够」。这里必须把物理事实说清。
     if !crate::workspaces::dir_exists(cwd) {
         let shown = cwd.trim().replace('\\', "/");
         builder.push_context_section_priority(
@@ -3356,7 +3137,62 @@ pub async fn build_system_prompt(
         );
     }
 
-    (builder.build_system(), builder.build_context())
+    (system, builder.build_context())
+}
+
+/// 组装 system 文本：模式 / 子代理类型的完整提示词模板 + 两个占位符替换。
+///
+/// 与预览端点**共用同一条装配路径**（`/api/prompt/preview` 直接调它），保证「预览 == 实际下发」。
+pub fn build_system_text(cwd: &str, mode: &crate::run_mode::RunMode) -> String {
+    let template = mode_template(cwd, mode);
+    let env = crate::prompt_render::env_text(cwd);
+    let rules = crate::rules::collect(cwd);
+    let project_context = crate::rules::render_for_prompt(&rules);
+    crate::prompt_render::fill(&template, &env, &project_context)
+}
+
+/// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它（**子代理类型自己的
+/// 完整系统提示词**）替换 system 全文——类型指令即子代理的 system，不再拼接注入。
+pub async fn build_system_prompt_with_override(
+    cwd: &str,
+    state: &AppState,
+    allow_subagents: bool,
+    mode: &crate::run_mode::RunMode,
+    system_override: Option<&str>,
+) -> (String, String) {
+    let (default_system, context) = build_system_prompt(cwd, state, allow_subagents, mode).await;
+    let system = match system_override {
+        Some(template) => {
+            let env = crate::prompt_render::env_text(cwd);
+            let rules = crate::rules::collect(cwd);
+            crate::prompt_render::fill(template, &env, &crate::rules::render_for_prompt(&rules))
+        }
+        None => default_system,
+    };
+    (system, context)
+}
+
+/// 取该模式的提示词模板。
+///
+/// 默认模式支持外部身份文件（`.coder/system.md` / `.pi/system.md` / 全局兜底）作为**模板前置内容**，
+/// 以及 `.coder/system_append.md` 等作为**末尾追加**——向后兼容旧的「自定义身份」用法；
+/// 其它模式一律使用其自身定义（内置 `resources/prompt/mode/*.md` 或工作区 `.md` 正文）。
+fn mode_template(cwd: &str, mode: &crate::run_mode::RunMode) -> String {
+    let prompt = mode.definition(cwd).map(|m| m.prompt).unwrap_or_default();
+    if !matches!(mode, crate::run_mode::RunMode::Default) {
+        return prompt;
+    }
+    let mut out = String::new();
+    if let Some(identity) = crate::identity::load(cwd) {
+        out.push_str(identity.trim());
+        out.push_str("\n\n");
+    }
+    out.push_str(&prompt);
+    if let Some(append) = crate::identity::load_append(cwd) {
+        out.push_str("\n\n");
+        out.push_str(append.trim());
+    }
+    out
 }
 
 mod chat_event;

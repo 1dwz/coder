@@ -335,6 +335,23 @@ export const getModeEffective = (cwd, name, opts = {}) => {
 }
 export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
 
+/**
+ * 指令预览（只读）：返回该模式 / 子代理类型**最终下发给模型的 system 全文**
+ * （环境与项目上下文占位符已替换），与真实运行同源。
+ *
+ * @param {'mode'|'agent'} kind
+ * @param {string} name 模式名（空 = 默认模式）或子代理类型名
+ * @param {string} cwd 工作区；缺省用 `opts.sessionId` 反查
+ */
+export const getPromptPreview = (kind, name, cwd, opts = {}) => {
+  const q = new URLSearchParams()
+  if (cwd) q.set('cwd', cwd)
+  else if (opts.sessionId) q.set('session_id', opts.sessionId)
+  if (kind) q.set('kind', kind)
+  if (name) q.set('name', name)
+  return api(`/api/prompt/preview?${q.toString()}`)
+}
+
 /// 开启长期目标（goal）：后端创建 goal + 首轮 run 并立即后台执行。
 /// `{ objective, done_when? }`；返回 goal 记录（含 id / status / turns / max_turns）。
 /// 会话已有进行中的目标 / 会话忙 / 会话不存在 → 抛错（原文可显示）。

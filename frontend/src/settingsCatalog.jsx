@@ -59,12 +59,10 @@ function CatalogItem({ tag, name, desc, title, spread = false, children }) {
   )
 }
 
-/// 工具条目：名字 + 一句描述。
-/// 三种来源（内置 / MCP / 插件）共用同一个条目组件。
-function ToolItem({ t, tag }) {
+/// 工具条目：名字 + 一句描述（内置与插件两类来源共用）。
+function ToolItem({ t }) {
   return (
     <CatalogItem
-      tag={tag}
       name={t.name}
       desc={briefDescription(t.description) || '（无描述）'}
       title={t.description || t.name}
@@ -75,15 +73,17 @@ function ToolItem({ t, tag }) {
 /// 分区正文。
 ///
 /// 本分区是纯只读清单：只展示存在什么工具，不再标注启用/未启用状态。
-export function CatalogSection({ tools, skills, wsAgents, wsRules, current }) {
-  const { builtin, mcp, plugin } = splitTools(tools)
+export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules, current }) {
+  const { builtin, plugin } = splitTools(tools)
+  // 注入强度徽标：`full` = 正文进 system；缺省 index = 只给一行介绍（模型按需 read_file）。
+  const injectLabel = (v) => (v === 'full' ? '全量注入' : '仅介绍')
   return (
     <div className="settings-form catalog">
       <p className="hint" style={{ marginTop: 0 }}>
-        本分区是<strong>只读清单</strong>：展示当前环境下所有可用的内置工具、MCP 工具与插件工具。
+        本分区是<strong>只读清单</strong>：展示当前环境下所有可用的内置工具与插件工具。
         技能与子代理类型由数据目录 / 工作区下的文件决定（各节都注明了来源）。
-        外部工具的命名空间：MCP 是 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>，
-        插件是 <code>ex__&lt;plugin&gt;__&lt;tool&gt;</code>。
+        MCP 工具不逐个列出——按 server 的启用开关见「MCP」分区；
+        插件工具命名空间是 <code>ex__&lt;plugin&gt;__&lt;tool&gt;</code>。
       </p>
 
       <CatalogGroup title="内置工具" count={builtin.length} defaultOpen>
@@ -92,14 +92,6 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, current }) {
         </p>
         {builtin.length === 0 && <p className="hint">（无）</p>}
         {builtin.map((t) => <ToolItem key={t.name} t={t} />)}
-      </CatalogGroup>
-
-      <CatalogGroup title="MCP 工具" count={mcp.length}>
-        <p className="hint" style={{ marginTop: 0 }}>
-          来自外部 MCP server（配置于 <code>%APPDATA%/coder/mcp.json</code>）。
-        </p>
-        {mcp.length === 0 && <p className="hint">（无已连接 MCP 工具）</p>}
-        {mcp.map((t) => <ToolItem key={t.name} t={t} tag="MCP" />)}
       </CatalogGroup>
 
       <CatalogGroup title="插件工具" count={plugin.length}>
@@ -160,10 +152,31 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, current }) {
         ))}
       </CatalogGroup>
 
+      <CatalogGroup title="内置规则（宿主随附）" count={(builtinRules || []).length}>
+        <p className="hint" style={{ marginTop: 0 }}>
+          由宿主随版本发布、编译期内嵌，<strong>不可修改</strong>；按各条 <code>inject</code> 注入：
+          标「全量注入」的正文进系统提示词，标「仅介绍」的只给一行介绍
+          （正文按路径读取，副本落盘在数据目录 <code>builtin-rules/</code>）。
+        </p>
+        {(builtinRules || []).map((r) => (
+          <CatalogItem
+            key={r.name}
+            name={r.name}
+            desc={r.description}
+            title={`${r.name}（${injectLabel(r.inject)}，${r.bytes} 字节）`}
+            spread
+          >
+            <div className="catalog-item-meta">{injectLabel(r.inject)} · {r.bytes} 字节</div>
+            {r.path && <div className="catalog-item-desc" title={r.path}>{r.path}</div>}
+          </CatalogItem>
+        ))}
+      </CatalogGroup>
+
       <CatalogGroup title="项目规则（当前工作区）" count={(wsRules || []).length}>
         <p className="hint" style={{ marginTop: 0 }}>
-          工作区根目录 <code>AGENTS.md</code> 与 <code>.coder/rules/*.md</code> 会自动载入并注入
-          系统提示词（含无人值守与子代理）。
+          工作区根目录 <code>AGENTS.md</code>（恒全量）与 <code>.coder/rules/*.md</code> 会自动载入
+          并注入系统提示词（含无人值守与子代理）。工作区规则缺省只注入一行介绍，
+          正文需在 frontmatter 写 <code>inject: full</code>。
         </p>
         {!current && <p className="hint">打开一个任务会话后可查看该工作区的规则。</p>}
         {current && !wsRules && <p className="hint">规则读取失败（见浏览器控制台），并非「该工作区没有」。</p>}
@@ -174,11 +187,13 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, current }) {
           <CatalogItem
             key={r.name}
             name={r.name}
-            desc={r.preview}
+            desc={r.description || r.preview}
             title={`${r.name}（${r.bytes} 字节${r.truncated ? ' · 已截断' : ''}）`}
             spread
           >
-            <div className="catalog-item-meta">{r.bytes} 字节{r.truncated ? ' · 已截断' : ''}</div>
+            <div className="catalog-item-meta">
+              {r.name === 'AGENTS.md' ? '全量注入' : injectLabel(r.inject)} · {r.bytes} 字节{r.truncated ? ' · 已截断' : ''}
+            </div>
           </CatalogItem>
         ))}
       </CatalogGroup>

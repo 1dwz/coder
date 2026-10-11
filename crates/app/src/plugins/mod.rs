@@ -557,26 +557,6 @@ impl PluginManager {
             .collect()
     }
 
-    /// 全部已连接插件的 **manifest 指令片段**（`(插件名, 指令)`；指令为空者跳过）。
-    /// 供 system prompt 的「工具插件」段使用。
-    pub async fn instruction_snippets(&self) -> Vec<(String, String)> {
-        let guard = self.plugins.read().await;
-        guard
-            .iter()
-            .filter_map(|p| match &p.status {
-                PluginStatus::Connected { manifest, .. } => {
-                    let text = manifest.instructions.trim();
-                    if text.is_empty() {
-                        None
-                    } else {
-                        Some((p.config.name.clone(), text.to_string()))
-                    }
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
     /// 判断已连接插件是否声明了指定的完整工具名。
     pub async fn owns_tool(&self, full_name: &str) -> bool {
         let guard = self.plugins.read().await;

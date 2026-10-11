@@ -505,12 +505,6 @@ async fn 端到端_连接manifest与调用并主动发送上下文头() {
     );
     assert_eq!(st[0]["vars_keys"], serde_json::json!(["token"]));
 
-    // 指令片段可用于 system prompt
-    let snippets = mgr.instruction_snippets().await;
-    assert_eq!(snippets.len(), 1);
-    assert_eq!(snippets[0].0, "mock");
-    assert!(snippets[0].1.contains("先确认参数完整"));
-
     // 调用：args 只含业务参数；session/cwd/token 走请求头
     let r = mgr
         .call_by_full_name(

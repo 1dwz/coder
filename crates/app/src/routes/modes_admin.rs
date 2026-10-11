@@ -406,6 +406,73 @@ pub(super) async fn get_mode(
 }
 
 #[derive(Deserialize)]
+pub(super) struct PromptPreviewQuery {
+    /// 工作区（与 `session_id` 二选一，`cwd` 优先）。见 `respond::resolve_query_cwd`。
+    #[serde(default)]
+    pub(super) cwd: String,
+    #[serde(default)]
+    pub(super) session_id: String,
+    /// `mode`（缺省）或 `agent`。
+    #[serde(default)]
+    pub(super) kind: String,
+    /// 模式名（缺省 = 默认模式）或子代理类型名。
+    #[serde(default)]
+    pub(super) name: String,
+}
+
+/// 指令预览（只读）：`GET /api/prompt/preview?kind=mode|agent&name=&cwd=|session_id=`
+///
+/// 返回该模式 / 子代理类型**最终下发给模型的 system 全文**（`{{env}}` 与 `{{project_context}}`
+/// 已替换），以及首轮上下文段。与真实运行**同源**——直接调
+/// [`crate::agent::build_system_prompt`] / [`crate::agent::build_system_prompt_with_override`]，
+/// 不另写一份装配（对齐 `tool_preview` 的「装配单点」纪律，避免「预览说一套、实际发一套」）。
+///
+/// 它同时修复了「切换模式时 system 看不到差异」的可见性缺口：现在每个模式的 system 不同、可核对。
+pub(super) async fn prompt_preview(
+    axum::extract::State(state): axum::extract::State<crate::state::SharedState>,
+    AxumQuery(q): AxumQuery<PromptPreviewQuery>,
+) -> Response {
+    let as_rules = super::RulesQuery {
+        cwd: q.cwd.clone(),
+        session_id: q.session_id.clone(),
+    };
+    let cwd = match super::respond::resolve_query_cwd(&state, &as_rules) {
+        Ok(cwd) => cwd,
+        Err(resp) => return *resp,
+    };
+    let (system, context) = if q.kind.trim().eq_ignore_ascii_case("agent") {
+        let name = q.name.trim();
+        if name.is_empty() {
+            return bad_request("kind=agent 时必须提供 name（子代理类型名）");
+        }
+        let Some(a) = crate::agents::find(&cwd, name) else {
+            return error_response(StatusCode::NOT_FOUND, format!("未知子代理类型: {name}"));
+        };
+        crate::agent::build_system_prompt_with_override(
+            &cwd,
+            &state,
+            false,
+            &crate::run_mode::RunMode::Default,
+            Some(a.instructions.as_str()),
+        )
+        .await
+    } else {
+        let name = q.name.trim();
+        if !name.is_empty() && !name.eq_ignore_ascii_case(crate::preset::DEFAULT) {
+            if let Err(msg) = check_name(name) {
+                return bad_request(msg);
+            }
+            if crate::modes::get(&cwd, name).is_none() {
+                return error_response(StatusCode::NOT_FOUND, format!("未知模式: {name}"));
+            }
+        }
+        let mode = crate::run_mode::RunMode::parse_stored(&cwd, Some(name)).effective(&cwd);
+        crate::agent::build_system_prompt(&cwd, &state, true, &mode).await
+    };
+    Json(serde_json::json!({ "system": system, "context": context })).into_response()
+}
+
+#[derive(Deserialize)]
 pub(super) struct ModeEffectiveQuery {
     /// 工作区（与 `session_id` 二选一，`cwd` 优先）。见 `respond::resolve_query_cwd`。
     #[serde(default)]

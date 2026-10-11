@@ -45,7 +45,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`agents.rs` | 能做什么 | 不管权限（权限在 `pipeline`） |
 | 能力门禁 | `run_mode.rs`、`modes.rs`、`tools/pipeline.rs` | **能不能做** | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `system_prompt.rs`、`system_instruction.rs`、`core_directives.rs`、`tool_instructions.rs`、`hard_facts.rs`、`identity.rs`、`rules/` | 模型看到什么 | 三层归属见 `.coder/rules/系统指令构建.md`；四节正文是 `system_instruction.rs` 的代码常量 |
+| 提示词 | `system_prompt.rs`、`prompt_render.rs`、`identity.rs`、`rules/`、`resources/prompt|rules/` | 模型看到什么 | 模型见 `.coder/rules/系统指令构建.md`；system = 该模式的完整提示词（模板文件 `include_str!` 内嵌）+ AGENTS.md + 规则 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
@@ -261,7 +261,7 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 | 想做的事 | 落点 | 别忘了 |
 | --- | --- | --- |
 | 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `run_mode.rs::MUTATING_TOOLS` 分类（有测试守着）、前端 `TOOL_META` |
-| 加一种运行模式 | `modes.rs::builtin` 声明 + `RunMode` 解析（想只给宿主用就标 `internal`） | roster 是白名单，协议工具必须显式列入；每个模式都要有一段**专属**系统指令（有测试守着不重复） |
+| 加一种运行模式 | `modes.rs::builtin` 声明 + `RunMode` 解析（想只给宿主用就标 `internal`） | roster 是白名单，协议工具必须显式列入；每个模式都要有一段**完整的**系统提示词（`resources/prompt/mode/<名>.md`，有测试守着不重复） |
 | 加一种子代理类型 | 工作区 `.coder/agents/*.md` | 面向用户的做法见 [`USAGE-agents.md`](./USAGE-agents.md) |
 | 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |
 | 加一个 MCP server / 插件 | 配置文件，热重载自动接管 | 两条轴各自独立解析，写错一条不影响另一条 |

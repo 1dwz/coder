@@ -1,13 +1,17 @@
 //! 规则系统：自动载入工作区规则并注入系统提示词，无人值守全程生效。
 //!
 //! 规则来源（按固定顺序，全部可选、缺省跳过）：
-//! 1. 工作区根目录 `AGENTS.md`（社区通用的 agent 指令约定文件）
-//! 2. 工作区 `.coder/rules/` 目录下的全部文件（按文件名排序，子目录忽略）
+//! 1. 工作区根目录 `AGENTS.md`（社区通用的 agent 指令约定文件）—— **恒全量**，不解析 frontmatter；
+//! 2. 工作区 `.coder/rules/` 目录下的全部文件（按文件名排序，子目录忽略）—— 每条由自己的
+//!    frontmatter 决定注入强度（`inject: index`（缺省）只注入介绍 / `inject: full` 注入正文）。
 //!
-//! 同模块还负责两类「只列清单、不读正文」的上下文段内容（供系统提示词注入，
-//! 减少模型为摸清目录结构而反复调用 `list_dir`）：
-//! - [`collect_memory_index`] / [`collect_memory_files`]：`.coder/memory/` 下的记忆文件
-//! - [`collect_root_files`]：工作区根目录的一层条目（文件与目录）
+//! 另有**内置规则**（[`builtin`]，`crates/app/resources/rules/*.md`，`include_str!` 编译期内嵌、
+//! 随版本发布）：与工作区规则**同一套 frontmatter**（`inject` 区分注入强度），标 `index` 的
+//! 只注入介绍行，正文经 [`materialize_builtin_rules`] 落盘到 `<数据目录>/builtin-rules/`
+//! 供模型按需 `read_file`。
+//!
+//! 同模块还负责工作区根目录一层条目清单（[`collect_root_files`]，只列清单不读正文，
+//! 由 `agent::inject_workspace_files` 以一次 `list_dir` 工具调用注入）。
 //!
 //! 规则在每次 agent 运行时即时读取（主 agent、子代理、无人值守任务共用同一条
 //! `build_system_prompt` 路径），无需任何人工操作；文件有改动自动反映到下一轮对话。
@@ -29,16 +33,53 @@ pub const TOTAL_MAX_BYTES: usize = 256 * 1024;
 /// 前端预览截断长度（字符）
 pub const PREVIEW_CHARS: usize = 200;
 
+/// 规则的**注入强度**（规则 frontmatter 的 `inject` 键）。
+///
+/// 与技能的「清单 + `use_skill` 按需取正文」同一思想：默认只把**介绍**（名称 + 描述 + 路径）
+/// 注入提示词，标 `full` 才把正文注入。这样规则数量增长时不会线性吃掉上下文。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RuleInject {
+    /// 只注入介绍行（缺省）。
+    Index,
+    /// 注入完整正文。
+    Full,
+}
+
+impl RuleInject {
+    /// 对外字段值（API 的 `inject`）。
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleInject::Index => "index",
+            RuleInject::Full => "full",
+        }
+    }
+
+    /// frontmatter 取值口径：仅 `full` 视为全量，其余（含缺失）一律 index。
+    fn parse(v: Option<String>) -> Self {
+        match v {
+            Some(s) if s.trim().eq_ignore_ascii_case("full") => RuleInject::Full,
+            _ => RuleInject::Index,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Rule {
-    /// 规则名（AGENTS.md 或规则文件名，不含目录前缀）
+    /// 规则名（AGENTS.md 用文件名；工作区规则取 frontmatter `name`，缺省用文件名去扩展名）
     pub name: String,
-    /// 来源文件的绝对路径（便于排查）
+    /// 一行介绍（工作区规则取 frontmatter `description`，缺省用正文首行）
+    pub description: String,
+    /// 注入强度（介绍 / 全量）
+    pub inject: RuleInject,
+    /// 来源文件的绝对路径（便于排查）；内置规则为落盘副本路径（`<数据目录>/builtin-rules/<名>.md`，
+    /// 未展开正文的规则要按它 `read_file` 取全文）
     pub source: String,
     /// 规则正文（已按单条上限截断）
     pub body: String,
     /// 是否因超长被截断
     pub truncated: bool,
+    /// 是否内置规则（宿主随附、不可被工作区修改；注入强度按各自 frontmatter，见 [`builtin`]）
+    pub builtin: bool,
 }
 
 /// 收集工作区规则：根 `AGENTS.md` + `.coder/rules/` 下全部文件（按文件名排序）。
@@ -48,8 +89,8 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
     let mut total = 0usize;
     let root = Path::new(cwd);
 
-    // 1) 根目录 AGENTS.md
-    if let Some(rule) = read_rule(root.join(AGENTS_FILE).as_path(), AGENTS_FILE) {
+    // 1) 根目录 AGENTS.md（**不解析 frontmatter、恒全量**：它是工作区硬约束）
+    if let Some(rule) = read_rule(root.join(AGENTS_FILE).as_path(), AGENTS_FILE, true) {
         total += rule.body.len();
         out.push(rule);
     }
@@ -80,7 +121,7 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
         let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        if let Some(rule) = read_rule(&p, &name) {
+        if let Some(rule) = read_rule(&p, &name, false) {
             total += rule.body.len();
             out.push(rule);
         }
@@ -91,8 +132,14 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
     out
 }
 
+/// 规则介绍（描述）的字符上限（frontmatter `description` 或正文首行超长时截断）。
+pub const MAX_RULE_DESC_CHARS: usize = 120;
+
 /// 读取单条规则文件；缺失返回 None，读取/转码失败 warn 后返回 None。
-fn read_rule(path: &Path, name: &str) -> Option<Rule> {
+///
+/// `is_agents` 为真（`AGENTS.md`）：**不解析 frontmatter、恒全量**，正文即整份文件。
+/// 否则：解析可选的 frontmatter（`name` / `description` / `inject`），正文取 frontmatter 之后的部分。
+fn read_rule(path: &Path, file_name: &str, is_agents: bool) -> Option<Rule> {
     let Ok(meta) = std::fs::metadata(path) else {
         return None;
     };
@@ -103,166 +150,254 @@ fn read_rule(path: &Path, name: &str) -> Option<Rule> {
         Ok(bytes) => {
             // 二进制文件（含 NUL）不注入，避免污染提示词
             if bytes[..bytes.len().min(8192)].contains(&0) {
-                tracing::warn!("规则文件 {name} 疑似二进制，已跳过");
+                tracing::warn!("规则文件 {file_name} 疑似二进制，已跳过");
                 return None;
             }
             // 与 identity.rs 同一解码口径：GBK/UTF-16 等非 UTF-8 规则文件（Windows 常见）
             // 必须正确转码，否则 from_utf8_lossy 会把字节替换成 U+FFFD 乱码注入提示词，
             // 模型拿到的是被静默损坏的指令。
             let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
-            let truncated = text.len() > PER_RULE_MAX_BYTES;
+
+            let (name, description, inject, raw_body) = if is_agents {
+                (file_name.to_string(), String::new(), RuleInject::Full, text)
+            } else {
+                let fm = crate::frontmatter::split(&text);
+                let name = crate::frontmatter::value(fm.head, "name")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| file_stem(file_name));
+                let body = fm.body.trim().to_string();
+                let description = crate::frontmatter::value(fm.head, "description")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| first_line(&body));
+                let inject = RuleInject::parse(crate::frontmatter::value(fm.head, "inject"));
+                (name, description, inject, fm.body.to_string())
+            };
+
+            let truncated = raw_body.len() > PER_RULE_MAX_BYTES;
             let body = if truncated {
                 // 在字符边界处截断，避免切出乱码
                 let mut e = PER_RULE_MAX_BYTES;
-                while e > 0 && !text.is_char_boundary(e) {
+                while e > 0 && !raw_body.is_char_boundary(e) {
                     e -= 1;
                 }
-                text[..e].to_string()
+                raw_body[..e].to_string()
             } else {
-                text
+                raw_body
             };
             let source = path.to_string_lossy().into_owned();
-            tracing::debug!(rule = name, bytes = body.len(), truncated, "载入规则");
+            tracing::debug!(rule = %name, bytes = body.len(), truncated, "载入规则");
             Some(Rule {
-                name: name.into(),
+                name,
+                description,
+                inject,
                 source,
                 body,
                 truncated,
+                builtin: false,
             })
         }
         Err(e) => {
-            tracing::warn!("读取规则文件 {name} 失败: {e}");
+            tracing::warn!("读取规则文件 {file_name} 失败: {e}");
             None
         }
     }
 }
 
-/// 渲染「项目规则」段正文；无规则返回空串（配合 with_section 的空段跳过）。
-/// 每条规则带 `### 名称` 小标题与截断说明，便于模型区分来源。
-pub fn render(rules: &[Rule]) -> String {
-    if rules.is_empty() {
-        return String::new();
+/// 文件名去扩展名（`a-git.md` → `a-git`）；无扩展名则原样。
+fn file_stem(file_name: &str) -> String {
+    match file_name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ => file_name.to_string(),
     }
-    let mut s = String::from(
-        "以下规则由工作区自动载入，优先级高于你的默认习惯；执行任务（含无人值守场景）时必须遵守：\n",
-    );
-    for r in rules {
-        s.push_str(&format!("\n### {}\n", r.name));
-        if r.truncated {
-            s.push_str(&format!("（内容超过 {PER_RULE_MAX_BYTES} 字节，已截断；完整内容请用 read_file 读取 {}）\n\n", r.source));
-        }
-        s.push_str(r.body.trim());
-        s.push('\n');
-    }
-    s
 }
 
-/// 工作区记忆目录（相对 cwd）：`.coder/memory/`。
-pub const MEMORY_DIR: &str = ".coder/memory";
-/// 记忆清单条数上限（防目录爆炸）。
-pub const MAX_MEMORY_ITEMS: usize = 60;
-/// 记忆清单单条文件名最大长度（字符，超长截断并省略号）。
-pub const MAX_MEMORY_NAME_CHARS: usize = 80;
-
-/// 单条记忆清单项：文件名 + 最后修改时间（本地时间）。
-#[derive(Debug, Clone, Serialize)]
-pub struct MemoryItem {
-    pub name: String,
-    pub modified: String,
+/// 正文首行作为规则介绍（取首个非空行，超长截断）。
+fn first_line(body: &str) -> String {
+    let line = body
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    crate::text::truncate_chars(line, MAX_RULE_DESC_CHARS)
 }
 
-/// 收集 `.coder/memory/` 下**顶层**的 `*.md` / `*.txt` 记忆文件（仅文件名 + 最后修改时间，
-/// 不含内容），按文件名排序、条数截断。目录/隐藏文件/其它扩展名忽略。
+/// 内置规则文件清单：`(文件名（不含扩展名）, 编译期内嵌正文)`。
 ///
-/// 只列清单不注入正文：内容可能很大（facts.md 达 ~100KB），模型按需用 `read_file`
-/// 读取相关条目即可——与 `.qoder/memory/MEMORY.md` 的「索引 + 单条事实文件」同构。
-pub fn collect_memory_index(cwd: &str) -> Vec<MemoryItem> {
-    let dir = Path::new(cwd).join(MEMORY_DIR);
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Vec::new(); // 目录不存在 = 无记忆，正常情况
-    };
-    let mut items: Vec<MemoryItem> = rd
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            // 只取 .md / .txt；忽略隐藏文件
-            let lower = name.to_lowercase();
-            let ok_ext = lower.ends_with(".md") || lower.ends_with(".txt");
-            if !ok_ext || name.starts_with('.') {
-                return None;
+/// 每份自带 frontmatter（`name` / `description` / `inject`），与工作区规则同一套解析——
+/// 因此「哪些全量、哪些只给介绍」在文件里一眼可见，改一行即可调整。
+const BUILTIN_RULE_FILES: &[(&str, &str)] = &[
+    (
+        "working-principles",
+        include_str!("../../resources/rules/working-principles.md"),
+    ),
+    (
+        "engineering-facts",
+        include_str!("../../resources/rules/engineering-facts.md"),
+    ),
+    (
+        "tool-discipline",
+        include_str!("../../resources/rules/tool-discipline.md"),
+    ),
+    (
+        "rule-maintenance",
+        include_str!("../../resources/rules/rule-maintenance.md"),
+    ),
+    (
+        "how-to-write-mode",
+        include_str!("../../resources/rules/how-to-write-mode.md"),
+    ),
+    (
+        "how-to-write-agent",
+        include_str!("../../resources/rules/how-to-write-agent.md"),
+    ),
+];
+
+/// 内置规则的**落盘路径**（`<数据目录>/builtin-rules/<文件名>.md`）。
+///
+/// 它同时是提示词里给模型的读取路径：`inject: index` 的内置规则只出现介绍行，
+/// 正文要按这个路径 `read_file` 取（见 [`materialize_builtin_rules`]）。
+pub fn builtin_rule_path(stem: &str) -> std::path::PathBuf {
+    crate::paths::builtin_rules_dir().join(format!("{stem}.md"))
+}
+
+/// 内置规则（宿主随附，`include_str!` 编译期内嵌、随版本发布、不可被工作区修改）。
+///
+/// 与工作区规则**同一套 frontmatter**：`inject: full` 注入正文；缺省 `index` 只注入介绍行，
+/// 正文由模型按 [`builtin_rule_path`] 的落盘副本按需读取。
+pub fn builtin() -> Vec<Rule> {
+    BUILTIN_RULE_FILES
+        .iter()
+        .map(|(stem, text)| {
+            let fm = crate::frontmatter::split(text);
+            let name = crate::frontmatter::value(fm.head, "name")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| (*stem).to_string());
+            let body = fm.body.trim().to_string();
+            let description = crate::frontmatter::value(fm.head, "description")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| first_line(&body));
+            Rule {
+                name,
+                description,
+                inject: RuleInject::parse(crate::frontmatter::value(fm.head, "inject")),
+                source: builtin_rule_path(stem).to_string_lossy().into_owned(),
+                body,
+                truncated: false,
+                builtin: true,
             }
-            let Ok(meta) = e.metadata() else { return None };
-            if !meta.is_file() {
-                return None;
-            }
-            // 本地时间 "yyyy-MM-dd HH:mm"
-            let modified = format_modified(meta.modified().ok());
-            Some(MemoryItem {
-                name: truncate_name(&name),
-                modified,
-            })
         })
-        .collect();
-    items.sort_by(|a, b| a.name.cmp(&b.name));
-    if items.len() > MAX_MEMORY_ITEMS {
-        tracing::warn!("记忆文件数超过 {MAX_MEMORY_ITEMS}，仅列出前 {MAX_MEMORY_ITEMS} 条");
-        items.truncate(MAX_MEMORY_ITEMS);
-    }
-    items
+        .collect()
 }
 
-/// 渲染「工作区记忆」段正文（`文件名 — 最后修改时间` 一行一条）；无记忆返回空串。
-pub fn render_memory_index(items: &[MemoryItem]) -> String {
-    if items.is_empty() {
-        return String::new();
+/// 把内置规则**落盘**到 [`crate::paths::builtin_rules_dir`]（启动时调用一次，幂等覆盖写）。
+///
+/// 为什么必须落盘：`inject: index` 的内置规则正文**不在提示词里**，模型要按提示词里给的路径
+/// `read_file` 取全文——磁盘上必须有一份与当前版本一致的副本。整体覆盖写：内置规则随版本发布，
+/// 不承接用户修改（改了会在下次启动被覆盖回去）。
+///
+/// 失败只 warn（退化为「只有介绍行」），绝不阻塞启动。返回成功写入的文件数。
+pub fn materialize_builtin_rules() -> usize {
+    let dir = crate::paths::builtin_rules_dir();
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!("内置规则目录创建失败: {} ({e})", dir.display());
+        return 0;
     }
-    let mut s = String::from("工作区 `.coder/memory/` 下的记忆文件（文件名 + 最后修改时间；内容按需用 read_file 读取）：\n");
-    for it in items {
-        s.push_str(&format!("- {} — {}\n", it.name, it.modified));
+    let mut written = 0;
+    for (stem, text) in BUILTIN_RULE_FILES {
+        match std::fs::write(builtin_rule_path(stem), text.as_bytes()) {
+            Ok(()) => written += 1,
+            Err(e) => tracing::warn!("内置规则落盘失败: {stem} ({e})"),
+        }
     }
-    s
+    written
 }
 
-/// 最后修改时间 → "yyyy-MM-dd HH:mm"（本地时区）；取不到（文件系统不支持 mtime）时给 "—"。
-fn format_modified(t: Option<std::time::SystemTime>) -> String {
-    use chrono::{Local, TimeZone};
-    let Some(t) = t else { return "—".into() };
-    let Ok(since_epoch) = t.duration_since(std::time::UNIX_EPOCH) else {
-        return "—".into();
-    };
-    let secs = since_epoch.as_secs() as i64;
-    // 合理边界：0 .. now + 10 年（防异常 mtime 溢出/荒谬值）
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    if secs < 0 || secs > now + 86400 * 365 * 10 {
-        return "—".into();
+/// 渲染 `{{project_context}}`：AGENTS.md 全文 → 内置规则 → 工作区规则（介绍行 + `full` 正文）。
+///
+/// 两类规则同一套口径：**先列全部介绍行**（名称 + 描述 + 路径），再把标 `inject: full` 的正文附上——
+/// 未展开的规则模型可用 `read_file` 按路径读全文（与技能清单同思想）。空输入返回空串。
+pub fn render_for_prompt(rules: &[Rule]) -> String {
+    let mut out = String::new();
+
+    // 1) AGENTS.md（工作区硬约束，恒全量）
+    if let Some(agents) = rules.iter().find(|r| r.name == AGENTS_FILE) {
+        let body = agents.body.trim();
+        if !body.is_empty() {
+            out.push_str(body);
+            out.push_str("\n\n");
+        }
     }
-    match Local.timestamp_opt(secs, 0).single() {
-        Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
-        None => "—".into(),
+
+    // 2) 内置规则（宿主随附）：`index` 只给介绍行（正文按落盘路径读），`full` 给正文。
+    let bi = builtin();
+    if !bi.is_empty() {
+        out.push_str("## 内置规则\n");
+        let (intro, full): (Vec<&Rule>, Vec<&Rule>) =
+            bi.iter().partition(|r| r.inject == RuleInject::Index);
+        if !intro.is_empty() {
+            out.push_str("以下内置规则未展开正文，需要时用 read_file 按路径读取全文：\n");
+            for r in &intro {
+                out.push_str(&format!(
+                    "- {}: {}（{}）\n",
+                    r.name,
+                    r.description,
+                    display_path(&r.source)
+                ));
+            }
+            out.push('\n');
+        }
+        for r in full {
+            out.push_str(&format!("### {}\n{}\n\n", r.name, r.body.trim()));
+        }
     }
+
+    // 3) 工作区规则（index 介绍 + full 正文）
+    let ws: Vec<&Rule> = rules.iter().filter(|r| r.name != AGENTS_FILE).collect();
+    if !ws.is_empty() {
+        out.push_str("## 工作区规则\n");
+        out.push_str("以下规则由工作区载入；未展开正文的用 read_file 按路径读取全文：\n");
+        for r in &ws {
+            let rel = rel_source(&r.source);
+            if r.description.is_empty() {
+                out.push_str(&format!("- {}（{}）\n", r.name, rel));
+            } else {
+                out.push_str(&format!("- {}: {}（{}）\n", r.name, r.description, rel));
+            }
+        }
+        out.push('\n');
+        for r in ws.iter().filter(|r| r.inject == RuleInject::Full) {
+            if r.truncated {
+                out.push_str(&format!(
+                    "### {}\n（内容超过 {PER_RULE_MAX_BYTES} 字节，已截断；完整内容请用 read_file 读取 {}）\n{}\n\n",
+                    r.name,
+                    rel_source(&r.source),
+                    r.body.trim()
+                ));
+            } else {
+                out.push_str(&format!("### {}\n{}\n\n", r.name, r.body.trim()));
+            }
+        }
+    }
+
+    out.trim_end().to_string()
 }
 
-/// 超长文件名截断（UTF-8 边界安全）。
-fn truncate_name(name: &str) -> String {
-    let mut chars: Vec<char> = name.chars().collect();
-    if chars.len() > MAX_MEMORY_NAME_CHARS {
-        chars.truncate(MAX_MEMORY_NAME_CHARS - 1);
-        chars.push('…');
-    }
-    chars.into_iter().collect()
+/// 来源路径归一为正斜杠（提示词里 Windows 反斜杠路径不可直接引用）。
+fn display_path(source: &str) -> String {
+    source.replace('\\', "/")
 }
 
-// ---------------------------------------------------------------------------
-// 目录清单段（只列清单、不读正文）
-// ---------------------------------------------------------------------------
+/// 规则来源的展示路径：归一为正斜杠后，从 `/.coder/` 起截取（如 `.coder/rules/a.md`）。
+fn rel_source(source: &str) -> String {
+    let norm = display_path(source);
+    match norm.find("/.coder/") {
+        Some(i) => norm[i + 1..].to_string(),
+        None => norm,
+    }
+}
 
 /// 工作区根目录清单的条数上限（防超大目录撑爆上下文段）。
 pub const MAX_ROOT_ITEMS: usize = 200;
-/// 记忆目录清单的条数上限（比 [`MAX_MEMORY_ITEMS`] 宽松：这里连非记忆文件也要列出）。
-pub const MAX_MEMORY_FILES: usize = 200;
 /// 清单中单条名称的字符上限（超长截断补省略号）。
 pub const MAX_INDEX_NAME_CHARS: usize = 80;
 
@@ -316,29 +451,6 @@ fn rank_name(name: &str) -> u8 {
     }
 }
 
-/// 记忆目录的**全部顶层条目**名称（含非 md/txt 文件），按名称升序、条数截断。
-///
-/// 与 [`collect_memory_index`] 的分工：后者给模型「该读哪些记忆」并附修改时间，
-/// 本函数如实列出目录里还有哪些**其它**文件（如 `state.json` 等工具产物），
-/// 免得模型为确认「某个文件在不在」而反复调用 `list_dir`。
-/// 目录不存在或为空 → 空清单。
-pub fn collect_memory_files(cwd: &str) -> Vec<String> {
-    let dir = Path::new(cwd).join(MEMORY_DIR);
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Vec::new(); // 目录不存在 = 无记忆目录，正常情况
-    };
-    let mut names: Vec<String> = rd
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort_by(|a, b| (rank_name(a), a.as_str()).cmp(&(rank_name(b), b.as_str())));
-    if names.len() > MAX_MEMORY_FILES {
-        tracing::warn!("记忆目录条目数超过 {MAX_MEMORY_FILES}，仅列出前 {MAX_MEMORY_FILES} 条");
-        names.truncate(MAX_MEMORY_FILES);
-    }
-    names.into_iter().map(|n| truncate_index_name(&n)).collect()
-}
-
 /// 渲染「工作区文件」段正文；无条目返回空串。
 pub fn render_root_files(names: &[String]) -> String {
     if names.is_empty() {
@@ -351,34 +463,6 @@ pub fn render_root_files(names: &[String]) -> String {
         s.push_str(&format!("- {n}\n"));
     }
     s
-}
-
-/// 记忆段正文：`## 工作区记忆` 的补充条目。
-///
-/// 只在存在「非 md/txt 条目」时产出内容——此时模型光看记忆清单会误判目录构成，
-/// 需要知道还有什么（也给「目录里有没有某个文件」一个确定答案，省掉一次 `list_dir` 调用）。
-/// 因此只列 md/txt 之外的条目：已被清单列出的记忆文件不重复出现，避免同一段里说两遍。
-pub fn render_memory_other_files(all: &[String]) -> String {
-    let others: Vec<&str> = all
-        .iter()
-        .map(String::as_str)
-        .filter(|n| !is_memory_file(n))
-        .collect();
-    if others.is_empty() {
-        return String::new();
-    }
-    let mut s =
-        String::from("该目录下还有以下非 `*.md` / `*.txt` 条目（目录或工具产物，非记忆正文）：\n");
-    for n in others {
-        s.push_str(&format!("- {n}\n"));
-    }
-    s
-}
-
-/// 是否属于「记忆清单」收录范围（`.md` / `.txt`，且非隐藏文件）；与 [`collect_memory_index`] 同口径。
-fn is_memory_file(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    (lower.ends_with(".md") || lower.ends_with(".txt")) && !name.starts_with('.')
 }
 
 /// 清单名称截断（UTF-8 边界安全）；字符上限见 [`MAX_INDEX_NAME_CHARS`]。

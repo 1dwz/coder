@@ -155,11 +155,13 @@ function QrCode({ text, size = 148 }) {
   )
 }
 
-/// MCP server 卡片（设置页）：连接状态 + 工具清单（可展开）+ 重连/断开/启用。
+/// MCP server 卡片（设置页）：连接状态 + 工具数 + 重连/断开/启用。
 /// 状态语义：connected 正常 / failed 连接失败（红色，展示原因）/ idle 未连接（灰，lazy 未触发）/
 /// connecting 连接中（脉冲）。未连接时高亮「重连」以引导操作。
+///
+/// **不列出工具名**：一个 server 动辄几百个工具，逐个铺开是该分区最大的噪音；
+/// 「共 N 个工具」一个数就够（0 个工具是真实故障信号），逐条核对由模型侧的工具清单负责。
 export function McpCard({ s, busy, onReconnect, onStop, onToggle }) {
-  const [toolsOpen, setToolsOpen] = useState(false)
   const connected = s.status === 'connected'
   const tools = Array.isArray(s.tools) ? s.tools : []
   const statusText = { connected: '已连接', connecting: '连接中', failed: '失败', idle: '未连接' }[s.status] || s.status
@@ -175,16 +177,7 @@ export function McpCard({ s, busy, onReconnect, onStop, onToggle }) {
       {s.error && <div className="mcp-error" title={s.error}>{s.error}</div>}
       <div className="mcp-tools">
         {connected
-          ? (tools.length
-            ? <>
-                <span className="mcp-tools-sum" onClick={() => setToolsOpen(!toolsOpen)}>
-                  共 {tools.length} 个工具 {tools.length > 6 && <span className={`chev ${toolsOpen ? 'open' : ''}`}><IcoChevron size={11} /></span>}
-                </span>
-                <span className="mcp-tools-names">
-                  <code>{toolsOpen ? tools.join('</code> <code>') : tools.slice(0, 6).join('</code> <code>')}{!toolsOpen && tools.length > 6 ? ' …' : ''}</code>
-                </span>
-              </>
-            : '0 个工具')
+          ? (tools.length ? `共 ${tools.length} 个工具` : '0 个工具')
           : (s.enabled === false ? '已禁用' : '未连接，无工具')}
       </div>
       <div className="mcp-actions">

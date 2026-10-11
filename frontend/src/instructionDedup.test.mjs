@@ -89,29 +89,38 @@ function longestCommonRun(a, b) {
 
 // ---------------------------------------------------------------------------
 // 载体：模型会被要求遵守的**指令文本**（不是客观事实、不是给人看的文档）
+//
+// 分两组：
+// - `CARRIERS`：彼此独立、应当互不重复的载体（工具 description、AGENTS.md、工作区规则）。
+// - `TEMPLATE_CARRIERS`：内置提示词与内置规则模板（每个模式 = 一个自足智能体）。
+//   它们**有意**各自包含共享的工程事实与工具纪律（用户明确选择「模式自足」），
+//   因此**组内不比较**，只与本组以外的载体比较。
 // ---------------------------------------------------------------------------
-const SI = 'crates/app/src/system_instruction.rs'
-const siSrc = read(SI)
-const agentSrc = read('crates/app/src/agent/mod.rs')
 const subagentSrc = read('crates/app/src/subagent/mod.rs')
 
 const CARRIERS = [
-  ['CORE（system 段·核心指令）', rustConst(siSrc, 'CORE')],
-  ['TOOL_RULES（system 段·工具指令规则）', rustConst(siSrc, 'TOOL_RULES')],
-  ['ROLE（system 段·身份）', rustConst(siSrc, 'ROLE')],
   ['AGENTS.md（工作区硬约束）', read('AGENTS.md')],
-  ['SUBAGENT_PROMPT_SECTION（子代理协作段）', rustConst(agentSrc, 'SUBAGENT_PROMPT_SECTION')],
   ['spawn_subagent.description', rustDescription(subagentSrc, '"name": TOOL_NAME')],
   ['finish_task.description', read('crates/app/src/finish.rs')],
   ['update_plan.description', read('crates/app/src/plan.rs')],
   ['run_command.description', read('crates/app/src/tools/mod.rs')],
-  ['GENERAL_INSTRUCTIONS（general 子代理）', rustConst(read('crates/app/src/agents.rs'), 'GENERAL_INSTRUCTIONS')],
-  ['EXPLORE_INSTRUCTIONS（explore 子代理）', rustConst(read('crates/app/src/agents.rs'), 'EXPLORE_INSTRUCTIONS')],
-  ['MINIMAL_PROMPT（极简模式）', rustConst(read('crates/app/src/modes.rs'), 'MINIMAL_PROMPT')],
-  ['PLAN_PROMPT（只读模式）', rustConst(read('crates/app/src/modes.rs'), 'PLAN_PROMPT')],
   ['.coder/rules/build-test.md', read('.coder/rules/build-test.md')],
   ['.coder/rules/系统指令构建.md', read('.coder/rules/系统指令构建.md')],
   ['.coder/rules/规则与记忆时效性.md', read('.coder/rules/规则与记忆时效性.md')],
+]
+
+const TEMPLATE_CARRIERS = [
+  ['prompt/mode/default.md', read('crates/app/resources/prompt/mode/default.md')],
+  ['prompt/mode/minimal.md', read('crates/app/resources/prompt/mode/minimal.md')],
+  ['prompt/mode/plan.md', read('crates/app/resources/prompt/mode/plan.md')],
+  ['prompt/agent/general.md', read('crates/app/resources/prompt/agent/general.md')],
+  ['prompt/agent/explore.md', read('crates/app/resources/prompt/agent/explore.md')],
+  ['resources/rules/working-principles.md', read('crates/app/resources/rules/working-principles.md')],
+  ['resources/rules/engineering-facts.md', read('crates/app/resources/rules/engineering-facts.md')],
+  ['resources/rules/tool-discipline.md', read('crates/app/resources/rules/tool-discipline.md')],
+  ['resources/rules/rule-maintenance.md', read('crates/app/resources/rules/rule-maintenance.md')],
+  ['resources/rules/how-to-write-mode.md', read('crates/app/resources/rules/how-to-write-mode.md')],
+  ['resources/rules/how-to-write-agent.md', read('crates/app/resources/rules/how-to-write-agent.md')],
 ]
 
 // 阈值：连续重合的汉字数超过它就判红。
@@ -133,7 +142,9 @@ t('载体清单非空且每个载体都取到了正文', () => {
   // 阈值按**原始字符数**而不是汉字数：`cjk()` 会把拉丁词、路径、代码标识符全部抹掉，
   // 若拿汉字数当判据，任何含大量代码片段的载体（工具 description 尤其明显）都会被误判成空，
   // 于是「抽取失效」这一类假绿就再也报不出来。
-  const empty = CARRIERS.filter(([, text]) => (text || '').trim().length < 50).map(([label]) => label)
+  const empty = [...CARRIERS, ...TEMPLATE_CARRIERS]
+    .filter(([, text]) => (text || '').trim().length < 50)
+    .map(([label]) => label)
   assert.deepStrictEqual(
     empty,
     [],
@@ -141,21 +152,32 @@ t('载体清单非空且每个载体都取到了正文', () => {
   )
 })
 
-// 逐对比较：任一对比超过阈值即红，并报出**重合的那句原文**，便于直接定位。
+/** 逐对比较一对载体；超过阈值即红，并报出**重合的那句原文**，便于直接定位。 */
+function assertNoDup(pairA, pairB) {
+  const [la, ta] = pairA
+  const [lb, tb] = pairB
+  const run = longestCommonRun(cjk(ta), cjk(tb))
+  assert.ok(
+    run.length <= LIMIT,
+    `${la} 与 ${lb} 有 ${run.length} 个连续汉字完全重合（上限 ${LIMIT}）：\n` +
+      `  「${run}」\n` +
+      `同一句行为要求只能住在一处：跨工具通用纪律 → 内置规则 tool-discipline；单工具专属规则 → 该工具 description；` +
+      `通用行为内核 → 各模式提示词；客观事实 → 内置规则 engineering-facts。删掉重复的那份。`,
+  )
+}
+
+// 组内两两比较（独立载体之间）
 for (let i = 0; i < CARRIERS.length; i++) {
   for (let j = i + 1; j < CARRIERS.length; j++) {
-    const [la, ta] = CARRIERS[i]
-    const [lb, tb] = CARRIERS[j]
-    t(`${la} ⇄ ${lb} 不得逐句重复`, () => {
-      const run = longestCommonRun(cjk(ta), cjk(tb))
-      assert.ok(
-        run.length <= LIMIT,
-        `${la} 与 ${lb} 有 ${run.length} 个连续汉字完全重合（上限 ${LIMIT}）：\n` +
-          `  「${run}」\n` +
-          `同一句行为要求只能住在一处：跨工具通用纪律 → TOOL_RULES；单工具专属规则 → 该工具 description；` +
-          `通用行为内核 → CORE；客观事实 → FACTS。删掉重复的那份，不要新增第三份。`,
-      )
-    })
+    const [la, lb] = [CARRIERS[i][0], CARRIERS[j][0]]
+    t(`${la} ⇄ ${lb} 不得逐句重复`, () => assertNoDup(CARRIERS[i], CARRIERS[j]))
+  }
+}
+
+// 跨组比较：每个独立载体 对 每个模板载体（模板组内**不比较**——它们有意各自自足）
+for (const indep of CARRIERS) {
+  for (const tpl of TEMPLATE_CARRIERS) {
+    t(`${indep[0]} ⇄ ${tpl[0]} 不得逐句重复`, () => assertNoDup(indep, tpl))
   }
 }
 

@@ -22,6 +22,7 @@ import { LayerTag, ScopePicker, TemplatePicker } from './settingsScope.jsx'
 import { groupItemsBySection, SECTION_LABEL, itemKeyOf, scopeKeyOfItem } from './scopeGroups.js'
 // 生效预览面板与「模式」分区**共用同一个组件**（两处回答的是同一个问题）。
 import { EffectivePanel } from './settingsEffective.jsx'
+import { PromptPreviewPanel } from './settingsPromptPreview.jsx'
 // 列表行 / 编辑页骨架：与「模式」分区**共用同一套**。
 import {
   SectionShell, ListToolbar, ListRow, ListGroup,
@@ -164,11 +165,11 @@ function AgentReadOnlyView({ agent }) {
         </div>
       </label>
       <label>
-        <span>专属指令正文</span>
+        <span>系统提示词（全文）</span>
         <pre className="modes-ro-prompt">{agent.instructions || '（无）'}</pre>
       </label>
       <p className="hint">
-        这段指令会作为该类型子代理的系统指令前缀注入（拼进它收到的任务正文）。
+        这段提示词就是该类型子代理的完整 system 消息（不再拼进它收到的任务正文）。
       </p>
     </div>
   )
@@ -190,6 +191,9 @@ export function AgentsSection({
   effective,
   previewBusy,
   onPreview,
+  promptPreview,
+  promptPreviewBusy,
+  onPreviewPrompt,
   onDeleteShadowed,
   saving,
   deleting,
@@ -464,6 +468,8 @@ export function AgentsSection({
                 {/* 内置类型只读，但「它实际能调用哪些工具」仍要能看。 */}
                 <EffectivePanel title="生效工具预览" effective={effective} busy={previewBusy}
                   onRefresh={() => onPreview(selectedName)} />
+                <PromptPreviewPanel data={promptPreview} busy={promptPreviewBusy}
+                  onRefresh={() => onPreviewPrompt('agent', selectedName)} />
               </div>
             ) : (
               <div className="modes-editorbody">
@@ -475,7 +481,7 @@ export function AgentsSection({
 
                 {/* ① 身份信息：决定主代理「能不能挑中它」。 */}
                 <EditorBlock title="一句话职责"
-                  hint="显示在主代理的「可用子代理类型」清单里，是它决定挑哪个类型的依据。">
+                  hint="显示在子代理清单里，是主代理派发 `spawn_subagent` 时挑类型的依据。">
                   <input
                     value={effectiveDraft.description}
                     placeholder="例如：数据库迁移专家"
@@ -538,13 +544,13 @@ export function AgentsSection({
                   )}
                 </EditorBlock>
 
-                {/* ③ 指令正文：单栏全宽——它是这条类型的核心内容。 */}
-                <EditorBlock title="专属指令"
-                  hint="不能为空：空正文的定义读回时会被跳过，等于存了个看不见的类型。">
+                {/* ③ 系统提示词：**该类型的完整 system 全文**（类型 = 一个独立智能体）。 */}
+                <EditorBlock title="系统提示词"
+                  hint="该类型子代理的完整 system 消息（可用 {{env}} / {{project_context}} 占位符）。不能为空。">
                   <textarea
                     className="modes-prompt"
                     value={effectiveDraft.instructions}
-                    placeholder="该类型子代理的系统指令主体：它的职责、工作方式、汇报格式。不能为空。"
+                    placeholder="该类型子代理的完整系统提示词：职责、工作方式、工具纪律、汇报格式。不能为空。"
                     onChange={(e) => patchDraft({ instructions: e.target.value })}
                   />
                   <p className={`hint modes-tiny ${oversize || emptyBody ? 'modes-err' : ''}`}>
@@ -557,6 +563,9 @@ export function AgentsSection({
                 {/* ④ 生效预览：页底默认折叠。 */}
                 <EffectivePanel title="生效工具预览" effective={effective} busy={previewBusy}
                   dirty={dirty} onRefresh={() => onPreview(selectedName)} />
+                {/* ⑤ 指令预览：该类型实际下发的 system 全文（与真实运行同源）。 */}
+                <PromptPreviewPanel data={promptPreview} busy={promptPreviewBusy} dirty={dirty}
+                  onRefresh={() => onPreviewPrompt('agent', selectedName)} />
               </div>
             )}
 

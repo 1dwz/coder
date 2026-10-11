@@ -25,6 +25,7 @@ import { groupItemsBySection, SECTION_LABEL, scopeNameOfItem, itemKeyOf, scopeKe
 // 生效预览面板是**共享组件**（「子代理」分区用的是同一个）：两处回答的是同一个问题，
 // 各写一份必然漂移，而漂移的症状是「同一件事在两页给出不同答案」。
 import { EffectivePanel } from './settingsEffective.jsx'
+import { PromptPreviewPanel } from './settingsPromptPreview.jsx'
 // 列表行 / 编辑页骨架：与「子代理」分区**共用同一套**。
 import {
   SectionShell, ListToolbar, ListRow, ListGroup,
@@ -39,6 +40,24 @@ import { definitionNameConflict } from './definitionNames.js'
 /// 与「子代理」分区共用同一份名字判据（`definitionNames.js`）。后端的写侧事实：落点是
 /// **目标作用域**那一层，因此「另一层已有同名」是合法的本层新建（项目级覆盖全局），
 /// 只有**同层同名**才是覆盖、只有**内置名**才是硬拒（`PUT /api/modes/<内置名>` → 400）。
+/// 新建模式的**默认骨架**：角色声明在最前、专属规则在最后，含两个占位符——
+/// 让「模式 = 一个独立智能体、system 全文由它自己给」这条约定对新模式可见。
+/// 直接保存也能跑（只是没有环境 / 项目上下文的注入，因为骨架里的占位符会被替换）。
+export const NEW_MODE_PROMPT = [
+  '<instructions>',
+  '你是 <模式名>，<一句话角色与风格>。',
+  '',
+  '# 事实',
+  '- 工作目录：{{env}}',
+  '',
+  '# 项目上下文',
+  '{{project_context}}',
+  '',
+  '# 模式专属规则',
+  '- <该模式特有的纪律与工具边界>',
+  '</instructions>',
+].join('\n')
+
 function NewModeForm({ modes, scope, canWriteProject, globalDir, onScopeChange, onSubmit, onCancel, busy }) {
   const [name, setName] = useState('')
   const [template, setTemplate] = useState('')
@@ -187,7 +206,7 @@ function ModeReadOnlyView({ mode, globalDir }) {
         <div className="modes-ro-value">{toolsText}</div>
       </label>
       <label>
-        <span>专属系统指令正文</span>
+        <span>系统提示词（全文）</span>
         <pre className="modes-ro-prompt">{mode.prompt || '（无）'}</pre>
       </label>
       <p className="hint">
@@ -217,6 +236,9 @@ export function ModesSection({
   effective,
   previewBusy,
   onPreview,
+  promptPreview,
+  promptPreviewBusy,
+  onPreviewPrompt,
   saving,
   deleting,
   error,
@@ -339,7 +361,7 @@ export function ModesSection({
     setView('editor')
     setCreateNote('')
     if (!templateName) {
-      setDraft(modeDraft({ name, description: '', external: true, tools: null }))
+      setDraft(modeDraft({ name, description: '', external: true, tools: null, prompt: NEW_MODE_PROMPT }))
       return
     }
     setCreating(true)
@@ -349,7 +371,7 @@ export function ModesSection({
       setDraft(modeDraftFrom(detail, name))
     } catch (e) {
       // 回落从零开始 + 明说：静默生成一个「空正文副本」比直接报错更难发现
-      setDraft(modeDraft({ name, description: '', external: true, tools: null }))
+      setDraft(modeDraft({ name, description: '', external: true, tools: null, prompt: NEW_MODE_PROMPT }))
       setCreateNote(
         `读取模板「${templateName}」失败，已改为从零开始新建（工具权限与指令正文都没复制）：` +
         `${errorMessage(e, '未知错误')}`,
@@ -528,6 +550,8 @@ export function ModesSection({
                 {/* 内置模式只读，但「它实际下发什么」仍要能看——这是配置前该知道的事。 */}
                 <EffectivePanel effective={effective} busy={previewBusy}
                   onRefresh={() => onPreview(selectedName)} />
+                <PromptPreviewPanel data={promptPreview} busy={promptPreviewBusy}
+                  onRefresh={() => onPreviewPrompt('mode', selectedName)} />
               </div>
             ) : (
               <div className="modes-editorbody">
@@ -633,13 +657,14 @@ export function ModesSection({
                   )}
                 </EditorBlock>
 
-                {/* ⑤ 指令正文：单栏全宽——写正文需要宽度，这是单栏布局的核心受益者。 */}
-                <EditorBlock title="专属系统指令"
-                  hint="留空 = 不追加。只进上下文段的「运行模式」段，不进身份段与行为内核。">
+                {/* ⑤ 系统提示词：**该模式的完整 system 全文**（模式 = 一个独立智能体）。
+                    含 `{{env}}` / `{{project_context}}` 占位符时由宿主替换。单栏全宽。 */}
+                <EditorBlock title="系统提示词"
+                  hint="该模式下发给模型的完整 system 消息。可用 {{env}}（工作目录/系统）与 {{project_context}}（AGENTS.md + 规则）占位符。">
                   <textarea
                     className="modes-prompt"
                     value={effectiveDraft.prompt}
-                    placeholder="该模式下的专属指令（追加进系统提示词）。留空 = 不追加。"
+                    placeholder="该模式的完整系统提示词。留空 = 该模式不产生 system 内容。"
                     onChange={(e) => patchDraft({ prompt: e.target.value })}
                   />
                   <p className={`hint modes-tiny ${oversize ? 'modes-err' : ''}`}>
@@ -650,6 +675,9 @@ export function ModesSection({
                 {/* ⑥ 生效预览：页底默认折叠（核心信息是数量，逐条清单只在核对时才需要）。 */}
                 <EffectivePanel effective={effective} busy={previewBusy} dirty={dirty}
                   onRefresh={() => onPreview(selectedName)} />
+                {/* ⑦ 指令预览：该模式实际下发的 system 全文（与真实运行同源）。 */}
+                <PromptPreviewPanel data={promptPreview} busy={promptPreviewBusy} dirty={dirty}
+                  onRefresh={() => onPreviewPrompt('mode', selectedName)} />
               </div>
             )}
 

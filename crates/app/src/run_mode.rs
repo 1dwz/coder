@@ -204,10 +204,11 @@ impl RunMode {
         }
     }
 
-    /// 提示词里的一句话说明（`None` = 不加）。
+    /// 该模式的**提示词文本**（`None` = 空 / 默认模式）。
     ///
-    /// `Default` 返回 `None`：不向模型描述一个不存在的限制（默认模式整段缺席，
-    /// 使绝大多数任务的上下文逐字节不变，不吃前缀缓存）。
+    /// **历史注**：它曾用于把模式指令注入「运行模式」上下文段；现在模式提示词**整份进 system**
+    /// （`agent::build_system_text`），本函数不再参与提示词组装。保留它是为了
+    /// 「取该模式的提示词文本」这一查询仍可用（测试与边界检查仍在引用）。
     pub fn notice_at(&self, cwd: &str) -> Option<String> {
         if matches!(self, Self::Default) {
             return None;

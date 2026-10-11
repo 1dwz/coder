@@ -40,8 +40,9 @@ fn collect_agents_md_and_sorted_rules() {
     // AGENTS.md + 2 个规则文件（子目录/隐藏文件忽略），规则按文件名排序 a < b
     assert_eq!(rules.len(), 3);
     assert_eq!(rules[0].name, "AGENTS.md");
-    assert_eq!(rules[1].name, "a-git.md");
-    assert_eq!(rules[2].name, "b-style.md");
+    // 工作区规则名取文件名去扩展名（无 frontmatter name 时）
+    assert_eq!(rules[1].name, "a-git");
+    assert_eq!(rules[2].name, "b-style");
     assert!(rules[0].body.contains("中文注释"));
     assert!(!rules.iter().any(|r| r.body == "ignore"));
     let _ = std::fs::remove_dir_all(&ws);
@@ -53,7 +54,10 @@ fn collect_empty_workspace() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     assert!(collect(&dir.to_string_lossy()).is_empty());
-    assert_eq!(render(&[]), "");
+    // 空工作区：无 AGENTS.md 与工作区规则段落；内置规则恒在（宿主随附）
+    let rendered = render_for_prompt(&[]);
+    assert!(!rendered.contains("## 工作区规则"));
+    assert!(rendered.contains("## 内置规则"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -100,69 +104,185 @@ fn truncation_respects_utf8_boundary() {
     let dir = std::env::temp_dir().join("coder-rules-trunc");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
-    // 中文每字 3 字节，写超过 PER_RULE_MAX_BYTES 的内容
-    let content = "则".repeat(PER_RULE_MAX_BYTES / 3 + 10);
+    // 中文每字 3 字节，写超过 PER_RULE_MAX_BYTES 的内容（标 full 才展开正文）
+    let body = "则".repeat(PER_RULE_MAX_BYTES / 3 + 10);
+    let content = format!("---\ninject: full\n---\n{body}");
     std::fs::write(dir.join(".coder").join("rules").join("big.md"), &content).unwrap();
     let rules = collect(&dir.to_string_lossy());
     assert_eq!(rules.len(), 1);
     assert!(rules[0].truncated);
     assert!(rules[0].body.len() <= PER_RULE_MAX_BYTES);
     assert!(rules[0].body.ends_with('\u{5219}')); // 未切出乱码
-    assert!(render(&rules).contains("已截断"));
+    assert!(render_for_prompt(&rules).contains("已截断"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn render_contains_names_and_order() {
+fn render_for_prompt_contains_agents_builtin_and_workspace() {
     let ws = make_ws("render");
-    let out = render(&collect(&ws));
-    assert!(out.contains("### AGENTS.md"));
-    assert!(out.contains("### a-git.md"));
-    assert!(out.starts_with("以下规则由工作区自动载入"));
-    assert!(out.find("a-git.md").unwrap() < out.find("b-style.md").unwrap());
+    let out = render_for_prompt(&collect(&ws));
+    // AGENTS.md 全文（无 ### 标题，直接正文）
+    assert!(out.contains("总是用中文注释。"));
+    assert!(out.contains("## 内置规则"));
+    assert!(out.contains("## 工作区规则"));
+    // index 内置规则（写法指南）只给介绍行 + 可直接读取的落盘路径；正文不得进提示词
+    assert!(
+        out.contains("如何写模式"),
+        "index 内置规则要有介绍行: {out}"
+    );
+    assert!(out.contains("how-to-write-mode.md"), "介绍行要带读取路径");
+    assert!(
+        !out.contains("read_only"),
+        "index 规则正文不得展开（应留在落盘副本里按需读取）"
+    );
+    // full 内置规则正文在场
+    assert!(out.contains("先读懂，再动手"), "全量内置规则正文必须在场");
+    // 工作区规则默认 index：只给一行介绍（名称 + 描述 + 相对路径），不给正文
+    assert!(out.contains("- a-git: 提交信息用祈使句。（.coder/rules/a-git.md）"));
+    assert!(!out.contains("### a-git"));
+    // 顺序：a-git 在 b-style 之前
+    assert!(out.find("a-git").unwrap() < out.find("b-style").unwrap());
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// 记忆索引：只认 `.coder/memory/` 顶层 md/txt，目录/隐藏/其它扩展名忽略，按名排序。
+/// 内置规则落盘：`inject: index` 的正文不在提示词里，磁盘上必须有一份可读副本
+/// （模型按提示词里的路径 `read_file` 取全文）；重复落盘幂等。
+///
+/// 反向对照：把 `materialize_builtin_rules` 的写入删掉（只建目录），本用例即红。
 #[test]
-fn memory_index_lists_md_txt_sorted() {
-    let dir = std::env::temp_dir().join("coder-mem-idx");
+fn materialize_builtin_rules_writes_readable_copies() {
+    use crate::paths::ENV_LOCK;
+    let data = crate::test_support::fresh_temp_dir("rules-builtin-data");
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    std::env::set_var("CODER_DATA_DIR", &data);
+
+    let written = materialize_builtin_rules();
+    assert_eq!(written, builtin().len(), "每个内置规则都要落盘");
+    for stem in [
+        "working-principles",
+        "engineering-facts",
+        "tool-discipline",
+        "rule-maintenance",
+        "how-to-write-mode",
+        "how-to-write-agent",
+    ] {
+        let p = crate::paths::builtin_rules_dir().join(format!("{stem}.md"));
+        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{stem} 未落盘: {e}"));
+        assert!(
+            text.contains("---"),
+            "{stem} 副本应与内嵌原文一致（含 frontmatter）"
+        );
+    }
+    // Rule.source 就是落盘路径——提示词里给模型的读取路径必须能真的读到全文
+    let guide = builtin()
+        .into_iter()
+        .find(|r| r.name == "如何写模式")
+        .unwrap();
+    let text = std::fs::read_to_string(&guide.source).expect("source 路径必须可读");
+    assert!(text.contains("# 如何写模式"), "读到的应是该规则全文");
+
+    // 幂等：再落一次不报错、数量一致
+    assert_eq!(materialize_builtin_rules(), 6);
+
+    match prev {
+        Some(v) => std::env::set_var("CODER_DATA_DIR", v),
+        None => std::env::remove_var("CODER_DATA_DIR"),
+    }
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// frontmatter：`name` / `description` / `inject` 生效；缺省 name=文件名、description=首行、inject=index。
+#[test]
+fn rule_frontmatter_fields_and_defaults() {
+    let dir = std::env::temp_dir().join("coder-rules-fm");
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join(".coder").join("memory")).unwrap();
-    std::fs::write(dir.join(".coder").join("memory").join("b-lessons.md"), "x").unwrap();
-    std::fs::write(dir.join(".coder").join("memory").join("a-facts.md"), "y").unwrap();
-    std::fs::write(dir.join(".coder").join("memory").join("note.txt"), "z").unwrap();
-    // 应忽略：其它扩展名 / 隐藏文件 / 子目录
-    std::fs::write(dir.join(".coder").join("memory").join("skip.json"), "{}").unwrap();
-    std::fs::write(dir.join(".coder").join("memory").join(".hidden.md"), "h").unwrap();
-    std::fs::create_dir_all(dir.join(".coder").join("memory").join("sub")).unwrap();
+    std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
+    std::fs::write(
+        dir.join(".coder").join("rules").join("with-fm.md"),
+        "---\nname: 提交规范\ndescription: 前缀与粒度\ninject: full\n---\n正文第一行。\n更多内容。",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".coder").join("rules").join("no-fm.md"),
+        "这行就是描述。\n正文。",
+    )
+    .unwrap();
 
-    let items = collect_memory_index(&dir.to_string_lossy());
-    assert_eq!(items.len(), 3, "只应列 md/txt 顶层文件: {items:?}");
-    assert_eq!(items[0].name, "a-facts.md");
-    assert_eq!(items[1].name, "b-lessons.md");
-    assert_eq!(items[2].name, "note.txt");
-    // 修改时间格式 yyyy-MM-dd HH:mm
-    assert!(items
+    let rules = collect(&dir.to_string_lossy());
+    let with_fm = rules
         .iter()
-        .all(|i| i.modified.len() == 16 && i.modified.contains('-')));
+        .find(|r| r.name == "提交规范")
+        .expect("frontmatter name 生效");
+    assert_eq!(with_fm.description, "前缀与粒度");
+    assert_eq!(with_fm.inject, RuleInject::Full);
+    // 正文取 frontmatter 之后的部分（不含 `---` 头）
+    assert!(with_fm.body.starts_with("正文第一行。"));
+    assert!(!with_fm.body.contains("inject"));
 
-    let rendered = render_memory_index(&items);
-    assert!(rendered.contains("a-facts.md"));
-    assert!(rendered.contains("b-lessons.md"));
-    assert!(rendered.contains("note.txt"));
-    assert!(rendered.starts_with("工作区 `.coder/memory/`"));
+    let no_fm = rules
+        .iter()
+        .find(|r| r.name == "no-fm")
+        .expect("缺省 name 用文件名");
+    assert_eq!(
+        no_fm.description, "这行就是描述。",
+        "缺省 description 用正文首行"
+    );
+    assert_eq!(no_fm.inject, RuleInject::Index, "缺省 inject = index");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 记忆索引：目录不存在 → 空清单 + 空渲染。
+/// 内置规则随版本内嵌、**按各自 frontmatter 区分注入**；AGENTS.md 不解析 frontmatter。
 #[test]
-fn memory_index_empty_when_dir_missing() {
-    let dir = std::env::temp_dir().join("coder-mem-idx-empty");
+fn builtin_rules_inject_by_frontmatter_and_agents_keeps_literal() {
+    let bi = builtin();
+    assert_eq!(bi.len(), 6);
+    assert!(bi.iter().all(|r| r.builtin));
+    assert!(
+        bi.iter()
+            .all(|r| !r.name.trim().is_empty() && !r.description.trim().is_empty()),
+        "名字与介绍都不得为空（介绍行是 index 规则在提示词里的全部内容）"
+    );
+    assert!(bi.iter().all(|r| !r.body.trim().is_empty()));
+
+    let by_name = |n: &str| {
+        bi.iter()
+            .find(|r| r.name == n)
+            .unwrap_or_else(|| panic!("缺内置规则 {n}"))
+    };
+    // 每轮都必须遵守的硬约束 → 全量注入；写法指南类 → 仅介绍（正文按需 read_file）。
+    for full in ["行事准则", "工程事实", "工具调用纪律", "规则维护纪律"] {
+        assert_eq!(by_name(full).inject, RuleInject::Full, "{full} 应全量注入");
+    }
+    for index in ["如何写模式", "如何写子代理"] {
+        assert_eq!(
+            by_name(index).inject,
+            RuleInject::Index,
+            "{index} 应只注入介绍"
+        );
+        assert!(
+            by_name(index).source.ends_with(".md"),
+            "{index} 的 source 必须是落盘读取路径（模型按它 read_file）"
+        );
+    }
+
+    // AGENTS.md 若以 `---` 开头，也**不**当作 frontmatter（整份进正文）
+    let dir = std::env::temp_dir().join("coder-rules-agents-fm");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(collect_memory_index(&dir.to_string_lossy()).is_empty());
-    assert_eq!(render_memory_index(&[]), "");
+    std::fs::write(
+        dir.join("AGENTS.md"),
+        "---\ndescription: 不应被解析\n---\n正文。",
+    )
+    .unwrap();
+    let rules = collect(&dir.to_string_lossy());
+    let agents = rules.iter().find(|r| r.name == "AGENTS.md").unwrap();
+    assert_eq!(agents.inject, RuleInject::Full);
+    assert!(
+        agents.body.contains("description: 不应被解析"),
+        "AGENTS.md 不得被 frontmatter 切分"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -199,34 +319,5 @@ fn root_files_sorted_and_dirs_marked() {
 
     // 目录不存在 → 空清单（IO 错误不得 panic）
     assert!(collect_root_files(&dir.join("no-such-dir").to_string_lossy()).is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 记忆目录条目清单：连非 md/txt 条目与子目录一并列出；记忆段补充行只列「非记忆条目」，
-/// 不与 `## 工作区记忆` 清单重复。
-#[test]
-fn memory_files_lists_non_memory_entries_only_once() {
-    let dir = std::env::temp_dir().join("coder-mem-files");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join(".coder").join("memory")).unwrap();
-    std::fs::write(dir.join(".coder").join("memory").join("facts.md"), "x").unwrap();
-    std::fs::write(dir.join(".coder").join("memory").join("note.txt"), "y").unwrap();
-    std::fs::write(dir.join(".coder").join("memory").join("state.json"), "{}").unwrap();
-    std::fs::create_dir_all(dir.join(".coder").join("memory").join("archive")).unwrap();
-    let cwd = dir.to_string_lossy().into_owned();
-
-    let all = collect_memory_files(&cwd);
-    assert_eq!(all, vec!["archive", "facts.md", "note.txt", "state.json"]);
-
-    let extra = render_memory_other_files(&all);
-    assert!(extra.contains("- state.json"), "非 md/txt 应列出: {extra}");
-    assert!(extra.contains("- archive"), "子目录应列出: {extra}");
-    assert!(!extra.contains("facts.md"), "记忆文件不应重复: {extra}");
-    assert!(!extra.contains("note.txt"), "记忆文件不应重复: {extra}");
-    // 全为记忆文件时无补充内容（不产生噪音）
-    assert_eq!(render_memory_other_files(&["facts.md".into()]), "");
-
-    // 目录不存在 → 空
-    assert!(collect_memory_files(&dir.join("no-such-dir").to_string_lossy()).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

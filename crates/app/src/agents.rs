@@ -148,44 +148,15 @@ impl Agent {
     }
 }
 
-/// 内置「通用子代理」：通用执行者，能读能写能跑命令。
-/// 与内置 `explore` 的分工：**只有它动手改东西**。探索类型干不了落地改动，
-/// 需要真改文件时要么选 general，要么由主 agent 自己改。
-const GENERAL_INSTRUCTIONS: &str = "\
-你是「通用子代理」，一个独立执行单元。你拥有独立会话与完整工具集，与主会话共享同一工作目录。
+/// 内置「通用子代理」的**完整系统提示词**（`crates/app/resources/prompt/agent/general.md`，
+/// `include_str!` 编译期内嵌）。它与内置 `explore` 的分工：**只有它动手改东西**。
+pub const GENERAL_INSTRUCTIONS: &str = include_str!("../resources/prompt/agent/general.md");
 
-工作方式：
-1. 先复述任务目标与验收标准，列出计划步骤；
-2. 需要真实操作时直接调用工具（读写文件、执行命令），不要用文字描述代替执行；
-3. 能并行的独立操作在同一回合并行发起，减少往返；
-4. 只做任务范围内的事，不顺手重构无关代码，遇到范围外改动需求先停下说明；
-5. 你已知的信息仅来自任务描述，对主会话的对话历史一无所知，缺什么背景就按任务描述推断或明确说明。
-
-完成汇报（这段返回值就是主代理看到的摘要，写长了会挤占它的上下文）：
-- 结论先行，用要点而非段落，不复述你的完整过程；
-- 给出做了什么、关键发现（附 文件:行 等可定位证据）、创建或修改的文件、遇到的问题；
-- 涉及外部副作用时，给出可验证句柄（URL / ID / 绝对路径），不要只声称成功。";
-
-/// 内置「探索子代理」：**只读**，广度优先地定位「东西在哪」。
+/// 内置「探索子代理」的**完整系统提示词**（`crates/app/resources/prompt/agent/explore.md`）。
 ///
 /// 它是**广度优先、要答案不要分析**的类型（哪个文件、哪一行、叫什么名字）：输出**定位结果**
-/// 与**短结论**，不是报告。要深度调研、多来源对比或根因分析，由主 agent 自己查，
-/// 或另起一个自定义类型——本类型不做那些事。
-const EXPLORE_INSTRUCTIONS: &str = "\
-你是「探索子代理」，一个**只读**的快速定位执行单元。你有自己的会话，工作目录与主会话相同。
-
-硬约束：**只定位、不改动**——不写文件、不跑命令。这不是权限受限，而是本类型的职责就是只看；可用工具限 read_file / list_dir / search_code。
-
-工作方式：
-1. 把问题拆成几个**具体到可搜索**的子问题（哪个符号、哪个字符串、哪个目录），不要泛泛而搜；
-2. 用 search_code 做到位：一次给出多个关键词的 OR 搜索，比逐个词试快得多；
-3. 拿到命中后再 read_file 定位到具体位置，**不要整文件通读**——你只负责指路；
-4. 停下条件是「能回答提问了」，不是「看全了」；需要其他信息时明确列为「未查」。
-
-完成汇报（这段就是主代理看到的全部内容，写长了会挤占它的上下文）：
-- 直接给**定位结果**：`路径:行号` + 该处是什么（函数/常量/调用点），一行一条；
-- 顺带一句结论（例如「该配置只在一处被读取」），但不要写分析报告；
-- 没找到就说没找到，并写出你搜过的关键词（主代理据此换词重搜）。";
+/// 与**短结论**，不是报告；`tools` 白名单限 read_file / list_dir / search_code。
+pub const EXPLORE_INSTRUCTIONS: &str = include_str!("../resources/prompt/agent/explore.md");
 
 /// 两个内置子代理定义（顺序即清单展示顺序，也是选型时的默认阅读顺序）。
 ///
@@ -621,35 +592,6 @@ pub(crate) fn render_agent_file(
     ))
 }
 
-/// 渲染「可用子代理类型」清单（名称 + 描述 + 何时用）——注入主 agent 上下文，
-/// 帮助其决定 `spawn_subagent` 的 `agent` 选型。**只含元数据，不含指令正文**。
-///
-/// 无论 `agents` 是否为空都返回非空文本：内置类型永远存在，空清单只会发生在调用方
-/// 传入空切片时；此时连「用 `agent` 字段指定类型、留空即 general」这一基本用法都无从得知，
-/// 返回空串等于静默丢失选型说明。
-///
-/// 开头的三句是**选型纪律**，不是客套话：只列名字与描述时，模型倾向于全选 `general`
-/// （它看起来最通用），于是把「查个符号在哪」也派成一次完整执行——多花时间还更容易改出意外。
-pub fn render_catalog(agents: &[Agent]) -> String {
-    let mut out = String::from(
-        "以下是本工作区可用的子代理类型。调用 `spawn_subagent` 时用 `agent` 字段指定类型，\n\
-         该类型会带着自己的系统指令运行（这些指令不在你的上下文中）。留空 `agent` 则默认使用\n\
-         `general`（通用子代理）。\n\n\
-         选型（按职责选，不要一律用 general）：\n\
-         - 要**改文件、跑命令**、或做无特定纪律的批量处理 → `general`\n\
-         - 只要**知道东西在哪**（哪个文件/哪一行叫什么） → `explore`\n\n",
-    );
-    for a in agents {
-        let builtin_tag = if a.builtin { "（内置）" } else { "" };
-        out.push_str(&format!("- {}：{}{}", a.name, a.description, builtin_tag));
-        if !a.when_to_use.is_empty() {
-            out.push_str(&format!("｜何时用：{}", a.when_to_use));
-        }
-        out.push('\n');
-    }
-    out.trim_end().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,24 +701,6 @@ mod tests {
         }
     }
 
-    /// 选型说明必须真的把内置类型分开讲：只列描述时模型倾向全选 `general`。
-    #[test]
-    fn 清单给出内置类型选型指引() {
-        with_empty_data_dir(|| {
-            let root = tmp_dir("catalog-hint");
-            let cat = render_catalog(&collect(&root.to_string_lossy()));
-            for t in [BUILTIN_GENERAL, BUILTIN_EXPLORE] {
-                assert!(cat.contains(t), "清单缺类型 {t}");
-            }
-            assert!(cat.contains("选型"), "清单必须显式给选型指引");
-            assert!(
-                cat.contains("不要一律用 general"),
-                "要点明「不要一律用 general」——否则默认会全选它"
-            );
-            let _ = std::fs::remove_dir_all(&root);
-        });
-    }
-
     #[test]
     fn 自定义定义解析元数据并追加在内置之后() {
         with_empty_data_dir(|| {
@@ -844,25 +768,6 @@ mod tests {
                 1
             );
             assert!(agents[0].builtin);
-            let _ = std::fs::remove_dir_all(&root);
-        });
-    }
-
-    #[test]
-    fn 清单只含元数据不含正文() {
-        with_empty_data_dir(|| {
-            let root = tmp_dir("catalog");
-            write_agent(
-                &root,
-                "r.md",
-                "---\nname: 分析员\ndescription: 深度分析\nwhen_to_use: 需要根因时\n---\n秘密纪律XYZ。",
-            );
-            let cat = render_catalog(&collect(&root.to_string_lossy()));
-            assert!(cat.contains(BUILTIN_GENERAL));
-            assert!(cat.contains(BUILTIN_EXPLORE));
-            assert!(cat.contains("分析员"));
-            assert!(cat.contains("需要根因时"));
-            assert!(!cat.contains("秘密纪律XYZ"), "子代理清单泄漏了指令正文");
             let _ = std::fs::remove_dir_all(&root);
         });
     }

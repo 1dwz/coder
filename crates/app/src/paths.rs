@@ -167,6 +167,14 @@ pub fn modes_dir() -> PathBuf {
     data_dir().join("modes")
 }
 
+/// 内置规则的**落盘目录**（`<数据目录>/builtin-rules`）。
+///
+/// 内置规则编译期内嵌；标 `inject: index` 的正文不进提示词，须有一份磁盘副本供模型按需
+/// `read_file`，由 `rules::materialize_builtin_rules` 在启动时幂等覆盖写（只读性质：不承接用户修改）。
+pub fn builtin_rules_dir() -> PathBuf {
+    data_dir().join("builtin-rules")
+}
+
 /// 工作区路径归一：统一分隔符、去掉尾部斜杠、统一小写。
 ///
 /// Windows 下 `D:\a` 与 `d:\a/` 必须视为同一处。置顶（[`crate::pins`]）与

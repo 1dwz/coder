@@ -10,7 +10,7 @@
 | 2 | 上下文压缩（§2.1–2.3）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、运行模式（§2.9）、文件快照与撤销（§2.10）、会话与工作区命名（§2.11）、提示音（§2.12） |
 | 3 | 无人值守（Autopilot）与 headless CLI |
 | 4 | 子代理（Sub-Agent） |
-| 5 | 规则系统（Rules），含工作区记忆与目录清单的采集口径（§5.4） |
+| 5 | 规则系统（Rules），含注入强度（介绍/全量）与目录清单的采集口径（§5.4） |
 | 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4） |
 | 7 | MCP 与工具插件（外部工具） |
 | 8 | 环境变量与数据目录布局 |
@@ -298,71 +298,63 @@ curl http://127.0.0.1:7610/api/settings
 
 ### 1.4 系统提示词结构
 
-系统提示词由 `crates/app/src/system_prompt.rs` 的 `SystemPromptBuilder` 分**两层**组装：
+**system 消息 = 该模式的完整提示词**（宿主不做分节拼接）。每个模式 = 一个独立智能体：
+切模式即换 system。子代理同理——**类型指令 = 子代理的 system 全文**。
 
-- **system 段**（`build_system`）：**逐字节稳定**、位于 KV cache 前缀最前端，任何字节变化都会击穿前缀复用。
-  只含与请求无关的静态内容——**不含**工具清单、技能、项目规则、时间戳（工具由请求的 `tools` 字段原生传递）。
-- **上下文段**（`build_context`）：随工作区变化（可用技能 / 子代理协作 / 项目规则 / 工作区记忆 /
-  MCP 连接状态 / 插件指令，另两段**仅在需要时**出现：运行模式、工作区目录不存在，
-  完整登记顺序见 §5.4 与 `.coder/rules/系统指令构建.md`），
-  作为**首轮 user 消息**注入一次（落库 `kind='context'`，注入判据即该结构化标记，不做正文前缀嗅探），
-  之后进入历史自然复用；全部为空时返回空串（不发该消息）。上下文段保留登记顺序，不做首轮 prompt 的总字符裁剪。
-  工作区根目录清单**不在上下文段里**：它注入为一次 `list_dir` 的**工具调用 + 结果**（落库
-  `kind='workspace_files'`，同样只在首轮注入一次），详见 §5.4。
+```
+system 消息 =
+├─ 系统指令   该模式 / 该子代理类型的一份完整提示词（含 {{env}} 与 {{project_context}} 占位符）
+├─ AGENTS.md  工作区根，存在即全文注入
+├─ 内置规则   crates/app/resources/rules/*.md（include_str! 内嵌，按各自 frontmatter 区分注入）
+└─ 工作区规则 <工作区>/.coder/rules/*（按各条 frontmatter 决定注入强度）
+```
 
-system 段固定顺序：
+- **渲染**：`prompt_render::fill(template, env, project_context)` **只做两处占位符替换**
+  （`{{env}}` = 工作目录 + OS/ARCH；`{{project_context}}` = AGENTS.md + 内置规则 + 工作区规则）。
+  无解析器、无 include 引擎、无分节拼接。
+- **首轮上下文段**（`ContextBuilder::build_context`，作为**首轮 user 消息**注入一次、落库
+  `kind='context'`）：只剩**可用技能清单** + **工作区目录不存在提示**。曾经的「子代理协作 /
+  MCP 连接状态 / 工具插件 / 工作区记忆」四段**已整份移除**。
+- 工作区根目录清单**不在文字段里**：注入为一次 `list_dir` 的**工具调用 + 结果**（落库
+  `kind='workspace_files'`，只在首轮注入一次），详见 §5.4。
+- `CONTEXT_BUDGET_CHARS = 0` 表示首轮动态上下文不做总字符裁剪。
 
-| 段 | 内容 | 来源 |
-| --- | --- | --- |
-| `## 身份与目标` | 你是谁、目标 | `system_instruction::ROLE`（**代码常量**；或被 `.coder/system.md` / `.pi/system.md` 覆盖） |
-| `## 核心指令` | 行为内核：必须做什么、禁止什么（含「工程质量与边界」「改动范围」两节反过度设计约束） | `system_instruction::CORE`（**内置，不可被外部文件覆盖**） |
-| `## 工具指令规则` | 跨工具通用调用纪律（同轮批量 / 按序执行 / 真依赖分步） | `system_instruction::TOOL_RULES`（**内置，不可覆盖**；工具专属规则见各工具 `description`） |
-| `## 自定义指令` | 项目/全局追加指令（可选） | `.coder/system_append.md` / `.pi/system_append.md` |
-| `## 运行环境` | 工作目录 / 操作系统 | 内置（动态但每会话稳定） |
-| `## 工程事实` | 路径、上限、生效方式 | `system_instruction::FACTS`（**内置，不可被外部文件覆盖**） |
-| 额外 system 段 | 显式调用方追加内容 | `with_section` |
+#### 1.4.1 内置系统指令（模板文件）
 
-段序由 `system_prompt.rs::build_system` 的编号注释固化，并有测试守着，调整即破坏 KV cache 前缀复用。
-三层职责互斥：身份/人格/方法论在身份段（可替换），行为指令在 `CORE`（工具**专属**规则下沉到各工具
-`description`），客观事实在 `FACTS`；同一句话只能属于一层，不得重复书写。
+`crates/app/resources/` 下的**模板文件**是系统指令的**唯一来源**，`include_str!` 编译期内嵌：
 
-可编程覆盖（供以 coder 作内嵌助手的场景）：`with_identity`（身份正文）、
-`with_section`（追加系统段）、`with_context_section`（追加上下文段）、
-`push_context_section_priority`（指定优先级的上下文段）。覆盖只改动对应段，不破坏分段顺序与逐字节稳定性。
+| 文件 | 用途 |
+| --- | --- |
+| `prompt/mode/{default,minimal,plan}.md` | 三个内置模式的**提示词**（角色声明 + 模式专属规则；`modes::builtin` 取为 `Mode::prompt`） |
+| `prompt/agent/{general,explore}.md` | 两个内置子代理类型的**提示词**（角色 + 类型专属规则） |
+| `rules/working-principles.md` | 内置规则：通用行事准则（`inject: full`，所有模式共享） |
+| `rules/engineering-facts.md` | 内置规则：工程事实现行值（`inject: full`，所有模式共享） |
+| `rules/tool-discipline.md` | 内置规则：跨工具调用纪律（`inject: full`） |
+| `rules/rule-maintenance.md` | 内置规则：规则与记忆维护纪律（`inject: full`） |
+| `rules/how-to-write-mode.md` | 内置规则：如何写模式（`inject: index`——只注入介绍行，正文按需读取） |
+| `rules/how-to-write-agent.md` | 内置规则：如何写子代理（`inject: index`） |
 
-#### 1.4.1 内置系统指令（crates/app/src/system_instruction.rs）
+- **内置规则与工作区规则同一套 frontmatter**（`name` / `description` / `inject`）：标 `full` 的
+  正文进系统提示词；缺省 `index` 的只出现介绍行，正文由 `rules::materialize_builtin_rules` 在
+  **启动时落盘**到 `<数据目录>/builtin-rules/*.md`（幂等覆盖写），模型按提示词里给的路径
+  `read_file` 取全文。落盘副本**不承接用户修改**（下次启动被覆盖回去）。
 
-system 段的固定文案是 `crates/app/src/system_instruction.rs` 里的**四个代码常量**，编译进 exe，
-是系统指令的**唯一来源**：
+- **改文案 = 改模板文件**：`cargo` 跟踪该文件、改动自动触发重编，不存在「改了 md 忘了重建」。
+- **工具专属规则下沉到工具 `description`**：`update_plan` / `finish_task` / `spawn_subagent` /
+  `run_command` 等的专属纪律写在各自 `ToolDef.description`（随请求 `tools` 字段原生下发）。
+- 契约由测试守（`prompt_render.rs`）：内置模板与规则**非空、无反斜杠、无时间词**；
+  三个内置模式提示词都含两个占位符。跨载体重复由 `frontend/src/instructionDedup.test.mjs` 守着
+  （内置提示词组内**有意不比较**——共享内容由内置规则承载）。
+- **共享部分只放内置规则**：通用行事准则、工程事实、跨工具纪律、规则/记忆维护纪律都在
+  `resources/rules/*.md`；模式/类型提示词只写**角色声明 + 该模式专属规则** + 两个占位符。
+  改所有模式共享的内容时改内置规则，不要往各模式文件里复制一份。
 
-- 四节：`ROLE`（身份与目标，可被外部文件整段替换）/ `CORE`（核心指令）/ `TOOL_RULES`（工具指令规则）/
-  `FACTS`（工程事实）。三个读取器 `core_directives.rs` / `tool_instructions.rs` / `hard_facts.rs`
-  只提供 `body()` 与 `TITLE`。`CORE` 下分六个小节（主动维护规则与记忆 / 时效性 / 交付纪律 /
-  工程质量与边界 / 改动范围 / 完成态与交付物优先），小节名由 `core_directives.rs` 的用例逐个钉住。
-- **改文案 = 改 Rust 源码**（曾经是随附 markdown + `include_str!`，已于 2026-10-08 删除，
-  `crates/app/resources/` 目录一并移除）：不再有「改了 md 忘了重建」这个坑，也没有分段解析器。
-- **工具专属规则下沉到工具 `description`**：`update_plan` / `finish_task` / `spawn_subagent` / `run_command` 等
-  工具的专属纪律写在各自 `ToolDef.description`（随请求的 `tools` 字段原生下发）；`TOOL_RULES` 只保留
-  **跨工具通用纪律**（同轮批量调用、按序执行、真依赖分步、参数完整）。
-- 契约由测试守：四节非空、标题互不重复、正文**无反斜杠**、**无时间词**、身份段不含行为要求、
-  工具规则不含专属小节。硬红线不满足即测试红（无需运行时解析报错）。
-- **同一句行为要求只能住在一处**（DRY，改一处不会漏另一处）：跨工具通用纪律 → `TOOL_RULES`；
-  单工具专属规则 → 该工具 `description`；通用行为内核 → `CORE`；客观事实 → `FACTS`。
-  身份段与 `CORE` 的分工同此：**枚举的规则住 `CORE`（不可替换），身份段只留性格表述**
-  ——身份段可被整段替换，规则写进去会随替换永久丢失。
-  跨载体重复由 `frontend/src/instructionDedup.test.mjs` 逐对拿长公共子串守着（限 16 个连续汉字）。
-- **无运行时外部覆盖**：不读取任何同名文件。身份与追加段是仅有的两个外部入口（见下）。
+**身份与追加段**（向后兼容，仅默认模式）：
 
-**身份与追加段**（保留/新增的少量外部入口）：
-
-- `.coder/system.md`：默认身份文件（**最高优先** → `.pi/system.md`（pi 兼容）→ 全局 `<数据目录>/system.md` 兜底），
-  整段正文覆盖内置 `ROLE`，注入 system「## 身份与目标」段。
-- `.pi/system.md`：**pi 兼容**的项目级身份文件；`.coder/system.md` 缺失（或全为空白）时生效。
-- `.coder/system_append.md`：系统指令追加段（**最高优先** → `.pi/system_append.md`（pi 兼容）→ 全局
-  `<数据目录>/system_append.md` 兜底），整段正文作为「## 自定义指令」段**紧跟角色段（身份与目标）之后**注入。
-  见 `identity.rs::load_append`。
-
-`CONTEXT_BUDGET_CHARS = 0` 表示首轮动态上下文不做总字符裁剪；会话整体 context window 的压缩仍独立运行。
+- `.coder/system.md`（**最高优先** → `.pi/system.md` → 全局 `<数据目录>/system.md` 兜底）作为
+  默认模式提示词的**前置内容**（追加在默认提示词之前）。
+- `.coder/system_append.md`（→ `.pi/system_append.md` → 全局兜底）作为默认模式提示词的**末尾追加**。
+  见 `agent::mode_template`。其它模式不受影响。
 
 ---
 
@@ -725,7 +717,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 ## 2.9 运行模式：多模式（模式系统）
 
-每条任务运行在一个**模式**里。模式 = 工具 roster + 只读性 + **是否加载外部扩展** + **专属系统指令** + 是否会话锁定。
+每条任务运行在一个**模式**里。模式 = 工具 roster + 只读性 + **是否加载外部扩展** + **完整系统提示词** + 是否会话锁定。
 用途：全能力日常干活；**极简**只用文件读写、列目录与执行命令（且不加载 MCP / 插件 / 技能）。
 实现见 `crates/app/src/modes.rs`（模式定义）与 `crates/app/src/run_mode.rs`（解析与判定）。
 
@@ -741,11 +733,14 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 内置模式（`modes::builtin`）：
 
-| 模式 | read_only | roster（`tools=null` 为全量） | 外部扩展 | 会话锁定 | 专属指令要点 |
+| 模式 | read_only | roster（`tools=null` 为全量） | 外部扩展 | 会话锁定 | 提示词要点 |
 |---|---|---|---|---|---|
-| `default` | false | `null`（全量） | 加载 | 否 | 无（不向模型描述不存在的限制） |
+| `default` | false | `null`（全量） | 加载 | 否 | 通用工程师角色声明（`resources/prompt/mode/default.md`；事实与纪律由内置规则提供） |
 | `minimal` 极简 | false | `read_file` / `write_file` / `edit_file` / `list_dir` / `run_command` / `update_plan` / `finish_task` | **不加载** | **是** | 只用文件读写、列目录与执行命令、轮次尽量少 |
 | `plan` 只读 | true | `null`（全量但拒写类） | 加载 | 否 | **内部模式**：宿主在工作区目录丢失时强制套用，不对外提供 |
+
+每个内置模式的 `prompt` = 该模式**完整的系统提示词**（`crates/app/resources/prompt/mode/<名>.md`，
+`include_str!` 内嵌，含 `{{env}}` / `{{project_context}}` 占位符）。
 
 **极简的 `read_only` 是 `false`**：它的能力边界完全由 roster 白名单给出，而名单里**含写类与
 执行命令**（`write_file` / `edit_file` / `run_command`）——极简能改工作区里的文件、跑本地命令，
@@ -753,9 +748,9 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 变成「又一个只读模式」。
 
 **`external = false`（极简）：不加载 MCP / 插件 / 技能。** 落地为三件事**同一判据**
-（`RunMode::external_at`）：MCP 与插件工具不进下发集合、技能清单与 `use_skill` 不接入、
-「MCP 连接状态」与「工具插件」两个上下文段不注入；连任务开始时的 `ensure_all_connected` 都跳过
-（去连一个注定不下发的 server 只会拉起外部进程）。
+（`RunMode::external_at`）：MCP 与插件工具不进下发集合、技能清单与 `use_skill` 不接入、连任务开始时的
+`ensure_all_connected` 都跳过（去连一个注定不下发的 server 只会拉起外部进程）。
+（原「MCP 连接状态」「工具插件」两个上下文段已随四段移除一并删除。）
 
 **`plan` 为什么转为内部模式**：它的能力（写类全禁）是**宿主自己的回退态**，不是一种「工作方式」——
 它由 `RunMode::effective` 在工作区目录不存在时强制套用。此前它在下拉里可选，用户选了它却不知道
@@ -768,7 +763,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 ```text
 <层>/modes/<模式名>/
-  mode.md                    # 定义（frontmatter + 正文=专属系统指令）
+  mode.md                    # 定义（frontmatter + 正文 = 完整系统提示词）
   skills/<技能名>/SKILL.md   # （可选）该模式专属技能，格式与全局技能目录一致
 ```
 
@@ -784,7 +779,7 @@ external: true                        # false = 不加载 MCP / 插件 / 技能�
 skills: all                           # all（缺省）/ none / [名字, …]；见下
 lock: true                            # true = 会话级锁定
 ---
-本项目一律先用 cargo fmt 再提交；改完必须跑 cargo clippy。   # 正文 = 专属系统指令
+本项目一律先用 cargo fmt 再提交；改完必须跑 cargo clippy。   # 正文 = 完整系统提示词
 ```
 
 - 不写 `name:` 时用**目录名**作模式名；名字只允许 `[A-Za-z0-9-_.]`。
@@ -802,7 +797,7 @@ lock: true                            # true = 会话级锁定
 - **内置模式定义不可经界面 / API 修改**：`PUT /api/modes/<内置名>` 返回 **400**（内置名 = `default` /
   `minimal` / `plan`），设置页里选中内置模式只展示定义、不提供保存与删除。
   需要变体时**新建一个不重名的模式**（`default` / `minimal` 由代码声明 roster 与
-  专属指令，是唯一来源）。**手写** `<scope 目录>/<内置名>/mode.md` 仍按覆盖生效（见上一条），
+  完整系统提示词，是唯一来源）。**手写** `<scope 目录>/<内置名>/mode.md` 仍按覆盖生效（见上一条），
   那条路径不由界面与 API 写入。
 - **除手写容器，也可在设置页「模式」分区新建 / 编辑 / 删除自定义模式**（见下面「### 前端」）：
   在那里改的模式写的就是同一个文件，两条路等价（内置模式除外，见上一条）。
@@ -823,10 +818,10 @@ lock: true                            # true = 会话级锁定
 
 ### 与自定义身份（`.coder/system.md`）的关系：互不冲突，可同时生效
 
-`.coder/system.md`（或 `.pi/system.md`）**不会禁用模式系统**：身份文件只替换 **system 段**
-的「身份与目标」（软内容），而模式的专属指令注入 **context 段**的「运行模式」——两人落点不同，
-因此「默认模式 + 自定义身份」= 用自己的身份干活，「极简 + 自定义身份」= 用自己的身份、
-但只用极简那套工具与纪律。全局 `<数据目录>/system.md` 同理。
+`.coder/system.md`（或 `.pi/system.md`）**不会禁用模式系统**：它只作为**默认模式**提示词的
+前置内容（`agent::mode_template`），其它模式（极简 / 只读 / 自定义）不受影响——
+因为每个模式都用**自己的完整提示词**做 system。因此「默认模式 + 自定义身份」= 用自己的身份干活，
+「极简 + 自定义身份」= 用自己的身份、但只用极简那套工具与纪律。全局 `<数据目录>/system.md` 同理。
 
 ### 模式落在哪里
 
@@ -891,9 +886,9 @@ lock: true                            # true = 会话级锁定
 | 端点 | 字段 | 说明 |
 | --- | --- | --- |
 | `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir, global_dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`skills`/`lock`/`builtin`/`has_prompt`，另有 `source`（`"builtin"` \| `"global"` \| `"workspace"`）与 `file`（生效层定义文件绝对路径，无则 `null`）。`skills` 三态：`"all"` / `"none"` / 名字数组。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
-| `GET /api/modes/:name` | `?cwd=`（可选） | 单个模式的完整定义：在上表字段外另有 `internal: bool` + `prompt: String`（正文 = 专属系统指令）+ `dir` + `global_dir` + `origin`。未知模式名 → **404** |
+| `GET /api/modes/:name` | `?cwd=`（可选） | 单个模式的完整定义：在上表字段外另有 `internal: bool` + `prompt: String`（正文 = 完整系统提示词）+ `dir` + `global_dir` + `origin`。未知模式名 → **404** |
 | `GET /api/modes/:name/effective` | `?cwd=` 或 `?session_id=`，另可带 `?agent=` / `?goal=true` | **生效工具预览（只读）**：该模式下**实际会下发**哪些工具、被哪一层拦下。返回 `allowed[{name,group,source}]` / `blocked[{name,layer,reason}]`（`layer` ∈ `mode`\|`agent_type`）/ `external_sources{mcp,plugins}` / `counts{candidates,allowed,blocked}`，另带 `mode`/`effective_mode`/`workspace_missing`/`read_only`/`external`/`roster`。未知模式 **404**、未知 `agent` **400**。判据与真实下发**同源**（`agent::assemble_tool_defs` + `tools::pipeline::Pipeline::check`），不另写一份判定 |
-| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, skills?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<模式名>/mode.md`（frontmatter + 正文=专属指令）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。容器目录不存在则创建；先写 `mode.md.tmp` 再 rename（原子，同目录内）。`skills` 收 `"all"` / `"none"` / 名字数组（`null` 与缺字段都表示缺省的 `all`，写成不写 `skills:` 行）；`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
+| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, skills?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<模式名>/mode.md`（frontmatter + 正文=完整系统提示词）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。容器目录不存在则创建；先写 `mode.md.tmp` 再 rename（原子，同目录内）。`skills` 收 `"all"` / `"none"` / 名字数组（`null` 与缺字段都表示缺省的 `all`，写成不写 `skills:` 行）；`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
 | `DELETE /api/modes/:name` | `?cwd=`（可选）+ `?scope=`（可选，缺省 `project`） | 删除该层容器内的 `mode.md`，回落到下一层（全局→内置，或项目级→全局/内置）。**该层无文件 → 404**；成功返回 `{ok, name, file, modes}`。容器内的 `skills/` 若为空会一并移除（非空则原样保留），容器目录只在空了才移除 |
 | `POST /api/chat` | `mode`（可选） | 模式名；省略/`"default"` = 全能力；其它 → 400。首个任务时锁定会话 |
 | `POST /api/sessions/:id/queue` | `mode`（可选） | 同上。入队即固化，出队时原样落成 run |
@@ -989,7 +984,7 @@ curl 'http://127.0.0.1:7610/api/modes/default/effective?cwd=D:/proj&agent=explor
   顶部筛选框按名称 / 描述纯前端过滤；无命中给「清除筛选」出口。
 - **编辑页是单栏紧凑布局**：顶栏只有「← 返回」与定义名；层是只读结论（保存 / 删除恒作用在该定义
   自己的层），选择项目级 / 全局只在**新建表单**里出现。正文依次是描述、行为开关、技能下拉、
-  工具权限与专属系统指令；指令正文全宽。工具白名单默认收成「管理白名单 · 已选 N 项」摘要条，
+  工具权限与完整系统提示词；提示词正文全宽。工具白名单默认收成「管理白名单 · 已选 N 项」摘要条，
   点开才列工具；生效预览移到页底且默认折叠。底部动作条 = 保存 / 放弃改动 /（右侧）删除。
   内置条目在没有工作区的设置页也能打开只读详情（它没有 project/global 层文件，读取时不带 scope）。
 - **新建 / 保存 / 删除**：保存调 `PUT /api/modes/:name` 写入 `<作用域目录>/<模式名>/mode.md`
@@ -1001,7 +996,7 @@ curl 'http://127.0.0.1:7610/api/modes/default/effective?cwd=D:/proj&agent=explor
   面板里另有一行**如实写出专属技能的真实落点** `<作用域目录>/<模式名>/skills/`——
   专属技能是**磁盘上的目录**，不在定义文件里，因此「保存」不会把它写进去，也不会跟着「复制自」一起复制。
 - **新建时可「复制自」一个现有模式**（含内置模式：只读但可复制，「照极简改一个」是最常见的变体需求）：
-  复制工具权限（含通配项）、技能策略、`read_only` / `external` / `lock` 与专属指令正文；
+  复制工具权限（含通配项）、技能策略、`read_only` / `external` / `lock` 与完整系统提示词正文；
   **不复制 `description`**（它显示在模式清单里，照抄会让两个模式难以区分），
   也**不复制专属技能的目录**（见上一条）。
   正文只在详情接口里（`GET /api/modes` 清单刻意不含 `prompt`），因此新建时后端会再取一次详情；
@@ -1439,7 +1434,7 @@ curl -X POST "http://127.0.0.1:7610/api/goals/<goalId>/cancel"
 - **与「模式」分区共用同一套编辑骨架**（`frontend/src/settingsSplit.jsx`、
   `frontend/src/settingsScope.jsx`、`frontend/src/scopeGroups.js`）：列表同样只有`自定义`与
   `内置 · 只读`两节，项目级 / 全局只作行内小徽标；点编辑进单栏编辑页（左上角返回 + 定义名）。
-  子代理字段依次为 `一句话职责` / `何时选用` / `工具白名单` / `专属指令`；白名单默认显示摘要，
+  子代理字段依次为 `一句话职责` / `何时选用` / `工具白名单` / `系统提示词`；白名单默认显示摘要，
   点开才列工具，生效预览在页底默认折叠。项目级 / 全局只在新建时选择，已有定义的保存与删除
   恒作用在它自己的层。列表有纯前端筛选与行内删除二次确认，内置条目两个按钮禁用。
   细则见上面「设置页「模式」分区」。
@@ -1455,7 +1450,7 @@ curl -X POST "http://127.0.0.1:7610/api/goals/<goalId>/cancel"
 | 结果截断 | 20KB | 回填与入库的结果按 UTF-8 字符边界截断（`RESULT_TRUNCATE_BYTES`） |
 | 启动恢复 | `recover_stale` | 进程重启时遗留的 `running` 记录自动标记为 `failed`，避免僵尸记录 |
 
-触发条件：主 agent 的系统提示词仅在「主会话（非子代理）且子代理 runner 已注册」时包含「## 子代理协作」段并注册该工具；mock 模式（未配置 LLM）下不涉及子代理。
+触发条件：主 agent 的 system 里仅当「主会话（非子代理）」时才注册该工具（子代理限深 1，不注册 `spawn_subagent`）；mock 模式（未配置 LLM）下不涉及子代理。
 
 ### 4.2 主 agent 视角的使用示例
 
@@ -1600,34 +1595,35 @@ ANSI/GBK 的规则文件不会被静默丢弃。
 ```powershell
 # 直接指定工作目录，或传 session_id 反查
 curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
-# → {"cwd":"...","rules":[{"name":"AGENTS.md","source":"...","bytes":46,"truncated":false,"preview":"..."}]}
+# → {"cwd":"...","rules":[{"name":"AGENTS.md","description":"","inject":"full","source":"...","bytes":46,"truncated":false,"preview":"..."}],
+#    "builtin":[{"name":"工程事实","description":"...","inject":"full","bytes":...}]}
 ```
 
 前端入口：「⚙ 设置 → 📋 工具与能力」分区的「项目规则（当前工作区）」一节（打开任务会话后可见）。
 
-### 5.4 工作区记忆与目录清单（同一条采集链路）
+### 5.4 规则注入强度与目录清单
 
-`.coder/memory/` 不是规则，但由同一模块（`rules/mod.rs`）采集并注入**上下文段**，判据不同：
+规则分三层，全部经 `rules::render_for_prompt` 进 `{{project_context}}`：
 
-| 段 | 内容 | 上限常量 |
-| --- | --- | --- |
-| 工作区记忆 | `.coder/memory/` 顶层 `*.md` / `*.txt` 的**文件名 + 最后修改时间**（**从不注入正文**） | `MAX_MEMORY_ITEMS` = 60 条、`MAX_MEMORY_NAME_CHARS` = 80 字符 |
-| 记忆目录里的非记忆条目 | 同目录下的子目录与其它扩展名，另起一行如实列出（避免模型误判目录构成而多发一次 `list_dir`） | `MAX_MEMORY_FILES` = 200 条 |
+| 来源 | 注入方式 |
+| --- | --- |
+| `AGENTS.md`（工作区根） | **恒全量**（不解析 frontmatter、不参与「介绍/全量」机制） |
+| 内置规则（`crates/app/resources/rules/*.md`） | 按每条 **frontmatter** 决定（同下表）；`index` 的正文落盘在 `<数据目录>/builtin-rules/`，按需 `read_file` |
+| 工作区规则（`.coder/rules/*`） | 按每条 **frontmatter** 决定：`inject: full` 注入正文；缺省（= `index`）只注入**一行介绍**（名称 + 描述 + 路径），模型按需 `read_file` |
 
-工作区根目录清单**不再进上下文文字段**：它由同一采集器（`rules::collect_root_files` +
-`rules::render_root_files`）取到后，在首轮注入为一次 `list_dir` 的**工具调用 + 结果** ——
-模型看到的与它自己调 `list_dir` 得到的结果**同形同源**，因此不必再自行探一次目录。
-落库两行：`assistant`（带 `tool_calls`、`kind='workspace_files'`）+ `tool`（结果正文），
-判据即该 `kind` 标记，只在会话首轮注入一次（重复注入即违规）。
+规则 frontmatter（两类规则同键，可选）：`name`（缺省取文件名去扩展名）、`description`（缺省取正文首行）、
+`inject`（`index` 缺省 / `full`）。`GET /api/rules` 每条返回 `description` 与 `inject`，并单列
+`builtin` 内置规则清单（含落盘 `path`）。**本仓 `.coder/rules/*.md` 全部标了 `inject: full`**（否则正文不再进 system）。
+
+工作区根目录清单**不进上下文文字段**：它由 `rules::collect_root_files` + `rules::render_root_files`
+取到后，在首轮注入为一次 `list_dir` 的**工具调用 + 结果** —— 模型看到的与它自己调 `list_dir`
+得到的结果**同形同源**。落库两行：`assistant`（带 `tool_calls`、`kind='workspace_files'`）+
+`tool`（结果正文），判据即该 `kind` 标记，只在会话首轮注入一次。
 工作区根**一层**条目名（目录带尾随 `/`），只给名称不给大小/时间，上限 `MAX_ROOT_ITEMS` = 200 条；
 目录不存在/不可读 → 清单为空 → 不注入（该场景另有「工作区目录不存在」段说明）。
 
-由此得出三条硬口径（权威在 `.coder/rules/规则与记忆时效性.md`）：
-
-- 记忆**只注入文件名**，所以单个记忆文件写多大都不会自动占上下文；但 `archive/` 这类**子目录
-  不被收录**，历史转录必须移进去，顶层只留「当前状态 + 结论索引」。
-- 段体积随条目数线性增长，超预算时整段丢弃（优先级 Low）；`CONTEXT_BUDGET_CHARS` 当前取 0，
-  即默认不触发丢弃，见 §1.4。
+**工作区记忆索引（`.coder/memory/`）已不再注入**（原「工作区记忆」段整份移除）。目录仍可被模型
+用 `list_dir` / `read_file` 访问，规则/记忆的时效口径见 `.coder/rules/规则与记忆时效性.md`。
 
 ---
 
@@ -1885,7 +1881,8 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 > 默认身份按 `<工作区>/.coder/system.md`（优先）→ `<工作区>/.pi/system.md`（pi 兼容）→ `<数据目录>/system.md`（兜底）取首个非空，都无则内置身份。
 > 系统指令追加段按 `<工作区>/.coder/system_append.md`（优先）→ `<工作区>/.pi/system_append.md`（pi 兼容）→ `<数据目录>/system_append.md`（兜底）取首个非空。
-> 系统指令固定文案是 `crates/app/src/system_instruction.rs` 的四个代码常量（无运行时外部覆盖，见 §1.4.1）。
+> 系统指令固定文案是 `crates/app/resources/prompt/**` 与 `crates/app/resources/rules/**` 的模板文件
+> （`include_str!` 编译期内嵌，见 §1.4.1）。
 > 技能（Skills）无工作区级目录，仅全局 + 可经 `skills_dir` 覆盖。
 
 示例：

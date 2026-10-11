@@ -17,13 +17,11 @@ mod auth;
 mod autopilot;
 mod clock;
 mod context;
-mod core_directives;
 mod db;
 mod finish;
 mod folders;
 mod frontmatter;
 mod goal;
-mod hard_facts;
 mod health;
 mod hot_reload;
 mod identity;
@@ -36,6 +34,7 @@ mod pins;
 mod plan;
 mod plugins;
 mod preset;
+mod prompt_render;
 mod resident;
 mod routes;
 mod rules;
@@ -48,7 +47,6 @@ mod snapshots;
 mod state;
 mod subagent;
 mod subagent_models;
-mod system_instruction;
 mod system_prompt;
 #[cfg(test)]
 mod test_support;
@@ -56,7 +54,6 @@ mod text;
 mod thinking;
 mod title;
 mod tool_catalog;
-mod tool_instructions;
 mod tool_preview;
 mod tools;
 mod win_dialog;
@@ -387,6 +384,11 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // `<名>-skills/` → `<名>/skills/`）。必须在任何 `modes::collect` 之前跑完，
     // 否则首个任务会看不到尚未迁移的模式定义。
     migrate_mode_layouts(&paths::project_dir());
+
+    // 内置规则落盘（幂等覆盖写）：`inject: index` 的内置规则正文不进提示词，
+    // 模型要按提示词里给的路径 `read_file` 取全文——磁盘上必须有一份与当前版本一致的副本。
+    let builtin_rules = rules::materialize_builtin_rules();
+    tracing::debug!(files = builtin_rules, "内置规则落盘完成");
 
     // 周期性维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
     // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
@@ -803,50 +805,60 @@ fn make_autopilot_runner() -> autopilot::AgentRunner {
 /// `idx_runs_one_active` 锁死该子会话（子会话是真实会话，用户可打开并要求重跑）。
 /// 这里捕获 panic 后补一次终态收尾（error + 释放活跃 entry），让子会话可再次使用。
 fn make_subagent_runner() -> subagent::SubagentRunner {
-    Arc::new(|state, session_id, task, tools, model_override| {
-        Box::pin(async move {
-            // 子代理的能力边界由**它自己的类型**决定（`subagent::child_tools` 解析）。
-            // 这里不再传「继承父模式」：父模式只约束主任务，子代理按类型白名单裁剪。
-            // 子 run 落库时不写 mode（`None`）——那是「主任务运行模式」这一列，
-            // 子代理的工具限制不在它里面（见 `agent::run_subagent` 的 tools 参数）。
-            let run = match state.runs.create_with_mode(&session_id, &task, None, None) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!("子代理创建任务失败（同会话可能已有任务在运行）: {e:#}");
-                    return None;
-                }
-            };
-            let run_id = run.id.clone();
-            let st = state.clone();
-            let rid = run_id.clone();
-            use futures_util::FutureExt as _;
-            // `model_override` 由 `subagent::run_single` 按「类型专属 / 子代理默认 / 父会话级指定」
-            // 三层解析后传入，随 run 一起传给 `run_subagent`（执行期参数，不落库）。
-            match std::panic::AssertUnwindSafe(agent::run_subagent(st, rid, tools, model_override))
+    Arc::new(
+        |state, session_id, task, tools, model_override, system_override| {
+            Box::pin(async move {
+                // 子代理的能力边界由**它自己的类型**决定（`subagent::child_tools` 解析）。
+                // 这里不再传「继承父模式」：父模式只约束主任务，子代理按类型白名单裁剪。
+                // 子 run 落库时不写 mode（`None`）——那是「主任务运行模式」这一列，
+                // 子代理的工具限制不在它里面（见 `agent::run_subagent` 的 tools 参数）。
+                let run = match state.runs.create_with_mode(&session_id, &task, None, None) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!("子代理创建任务失败（同会话可能已有任务在运行）: {e:#}");
+                        return None;
+                    }
+                };
+                let run_id = run.id.clone();
+                let st = state.clone();
+                let rid = run_id.clone();
+                use futures_util::FutureExt as _;
+                // `model_override` 由 `subagent::run_single` 按「类型专属 / 子代理默认 / 父会话级指定」
+                // 三层解析后传入，随 run 一起传给 `run_subagent`（执行期参数，不落库）。
+                match std::panic::AssertUnwindSafe(agent::run_subagent(
+                    st,
+                    rid,
+                    tools,
+                    model_override,
+                    system_override,
+                ))
                 .catch_unwind()
                 .await
-            {
-                Ok(text) => text,
-                Err(panic) => {
-                    let reason = agent::panic_message(&panic);
-                    let location = agent::take_panic_location();
-                    let detail = match &location {
-                        Some(loc) => format!("子代理执行内部错误（panic）: {reason}（位置 {loc}）"),
-                        None => format!("子代理执行内部错误（panic）: {reason}"),
-                    };
-                    tracing::error!(run = %run_id, location = ?location, "子代理任务执行 panic，已强制收尾为 error: {reason}");
-                    if let Some(sink) = state.runs.sink_for_run(&run_id) {
-                        let _ = sink.emit(&agent::ChatEvent::error(format!(
-                            "子代理任务执行时发生内部错误（panic），已中止：{reason}"
-                        )));
+                {
+                    Ok(text) => text,
+                    Err(panic) => {
+                        let reason = agent::panic_message(&panic);
+                        let location = agent::take_panic_location();
+                        let detail = match &location {
+                            Some(loc) => {
+                                format!("子代理执行内部错误（panic）: {reason}（位置 {loc}）")
+                            }
+                            None => format!("子代理执行内部错误（panic）: {reason}"),
+                        };
+                        tracing::error!(run = %run_id, location = ?location, "子代理任务执行 panic，已强制收尾为 error: {reason}");
+                        if let Some(sink) = state.runs.sink_for_run(&run_id) {
+                            let _ = sink.emit(&agent::ChatEvent::error(format!(
+                                "子代理任务执行时发生内部错误（panic），已中止：{reason}"
+                            )));
+                        }
+                        state.db.finish_run_or_log(&run_id, "error", Some(&detail));
+                        state.runs.finish(&run_id);
+                        None
                     }
-                    state.db.finish_run_or_log(&run_id, "error", Some(&detail));
-                    state.runs.finish(&run_id);
-                    None
                 }
-            }
-        })
-    })
+            })
+        },
+    )
 }
 
 /// 启动自动恢复：上次进程中断遗留的 running/pending 任务重新调度执行。

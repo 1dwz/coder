@@ -3,8 +3,9 @@
 //! 与 [`crate::preset`] 的关系：`preset` 是**能力裁剪的判据表**（roster / read_only），
 //! 本章在此之上补两样东西，使「模式」成为完整的**工作方式定义**：
 //!
-//! 1. `prompt`：一段**专属系统指令**——决定这个模式「怎么干活」（某语言模式只讲该语言的纪律）。
-//!    它注入到 context 段（[`Priority::High`]），与工具裁剪同源判定。
+//! 1. `prompt`：一段**完整、自足的系统提示词**——决定这个模式「怎么干活」。
+//!    **它就是该模式发给模型的那条 system 消息**（`prompt_render::fill` 替换其中的
+//!    `{{env}}` / `{{project_context}}` 占位符后直接下发），因此「模式 = 一个独立智能体」。
 //! 2. `lock`：该模式是否**会话级锁定**——一旦会话首次提交任务，模式就定死，后续轮次不可改。
 //!
 //! # 载体（三层，先到先得）
@@ -28,7 +29,7 @@
 //!
 //! 工作区存在 `.coder/system.md`（或 `.pi/system.md`）时，**模式系统照常可用**：
 //! 身份文件只替换 **system 段的「身份与目标」**（软内容，见 [`crate::identity::load`]），
-//! 而模式的专属指令注入 **context 段的「运行模式」**（见 [`crate::run_mode::RunMode::notice_at`]）——
+//! 而模式提示词**整份进 system**（见 [`crate::prompt_render`] 与 `agent::build_system_text`）——
 //! 两者落点不同，因此「默认模式 + 自定义身份」= 用自己的身份干活；
 //! 「极简 + 自定义身份」= 用自己的身份、但只用极简那套工具与纪律。
 //!
@@ -179,7 +180,8 @@ pub struct Mode {
     /// 缺省 [`ModeSkills::All`]（全局 + 模式专属目录）。见 [`ModeSkills`] 与
     /// [`crate::skills::resolve_scope`]。
     pub skills: ModeSkills,
-    /// 专属系统指令（注入 context 段）。空 = 不注入。
+    /// 该模式的**完整系统提示词**（就是发给模型的 system 消息；含 `{{env}}` /
+    /// `{{project_context}}` 占位符）。空 = 该模式不产生 system 内容。
     pub prompt: String,
     /// true = 该模式**会话级锁定**：会话首次提交后不可再改。
     pub lock: bool,
@@ -288,7 +290,7 @@ fn builtin() -> Vec<Mode> {
             tools: None,
             external: true,
             skills: ModeSkills::All,
-            prompt: String::new(),
+            prompt: include_str!("../resources/prompt/mode/default.md").to_string(),
             lock: false,
             internal: false,
             builtin: true,
@@ -312,7 +314,7 @@ fn builtin() -> Vec<Mode> {
             // `external = false` 已经让技能连目录都不扫；这里再写死 `None` 只是把话说死，
             // 使「极简不加载技能」在 `skills` 这条轴上也是显式的（两条轴都指向同一边）。
             skills: ModeSkills::None,
-            prompt: MINIMAL_PROMPT.to_string(),
+            prompt: include_str!("../resources/prompt/mode/minimal.md").to_string(),
             lock: true,
             internal: false,
             builtin: true,
@@ -327,7 +329,7 @@ fn builtin() -> Vec<Mode> {
             tools: None,
             external: true,
             skills: ModeSkills::All,
-            prompt: PLAN_PROMPT.to_string(),
+            prompt: include_str!("../resources/prompt/mode/plan.md").to_string(),
             lock: false,
             // 内部模式：不出现在选择器 / `GET /api/modes`，也不接受客户端显式请求。
             // 它由「工作区目录不存在 ⇒ 强制只读」使用（见 `RunMode::effective`）。
@@ -338,30 +340,6 @@ fn builtin() -> Vec<Mode> {
         },
     ]
 }
-
-/// 极简模式的专属系统指令。
-///
-/// 与其它模式**互不共享**（每个模式自己一段）：极简的纪律是
-/// 「只用文件读写、列目录与执行命令、不加载外部扩展、轮次尽量少」，它不描述别的模式有什么限制。
-const MINIMAL_PROMPT: &str =
-    "本次任务是**极简模式（minimal）**：只用文件读写、列目录与执行命令干活，不加载 MCP、插件与技能。\n\
-    \n\
-    可用工具仅：`read_file` / `write_file` / `edit_file` / `list_dir` / `run_command` 与协议工具（`update_plan` / `finish_task`）。\n\
-    宿主**没有**给你 `search_code` / `spawn_subagent` / `use_skill`，也没有任何外部工具；\n\
-    要看清目录就用 `list_dir` 逐层看，不要靠试错去猜工具名。\n\
-    目标是以**最少的轮次**完成：先定准要动的文件与要跑的命令，再直接读/改/执行，不要为了「看全」反复列目录。\n\
-    任务收尾照常调用 `finish_task`，在 summary 里写清改了哪些文件、跑了哪些命令。";
-
-/// 只读模式的专属系统指令。
-///
-/// **必须列出被禁工具名**（`write_file` / `run_command` 等）：只写「写类工具」不算说清，
-/// 模型会去猜边界在哪。
-const PLAN_PROMPT: &str = "本次任务是**只读模式（plan）**：`write_file` / `edit_file` / \
-     `run_command` / `run_background` / `kill_task` / `mcp_reconnect` 均不可用，调用了也会被拒绝。\
-     需要查证只能用读类工具（`read_file` / `list_dir`）；外部 MCP 与插件工具不受该限制，\
-     其副作用由各自提供方决定。\
-     只查证、给方案，不改动本机任何状态——把结论与建议写进正文与 `finish_task` 的 summary，\
-     需要落地时由用户以默认模式重新提交。";
 
 /// **对外提供**的模式（`GET /api/modes` 的清单、错误文案里的模式枚举）：
 /// 全部模式减去 [`Mode::internal`] 那些。

@@ -12,6 +12,7 @@ import {
   getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste, getModes,
   getModeEffective, getAgentEffective,
+  getPromptPreview,
   insertRunInput, queueChat, getQueue, removeQueuedChat, updateQueuedChat, getRuns, retryRun,
   getRunChanges, undoRun, getSessionLastChanges,
   getCompactPreview, compactSession,
@@ -254,6 +255,10 @@ export default function App() {
   // 两者按同一次读取同步刷新，但任一失败都不该让另一个消失。
   const [modeEffective, setModeEffective] = useState(null)
   const [modePreviewBusy, setModePreviewBusy] = useState(false)
+  // 指令预览（只读端点）：某模式 / 子代理类型最终下发的 system 全文（与真实运行同源）。
+  // 与 `modeEffective`（工具）分开：一个看「能用什么工具」，一个看「system 里写了什么」。
+  const [promptPreview, setPromptPreview] = useState(null)
+  const [promptPreviewBusy, setPromptPreviewBusy] = useState(false)
   // 「子代理」分区：与「模式」分区同构（自定义类型定义文件的读写）。
   const [agentList, setAgentList] = useState([])         // 全部类型（内置 + 全局 + 项目级）
   // 被忽略的定义文件（同名冲突，如手写的 general.md）。**不是可选装饰**：
@@ -274,6 +279,7 @@ export default function App() {
   // 必须区分：把失败渲染成空列表等于告诉用户「你没有规则文件」——
   // 之前 /api/rules 恒 400 时正是这样把缺陷藏了好一阵（见 routes/files.rs::RulesQuery）。
   const [wsRules, setWsRules] = useState(null)              // 设置页「工具与能力」：当前工作区规则列表
+  const [builtinRules, setBuiltinRules] = useState(null)    // 同上：宿主随附的内置规则（按 inject 区分注入，只读）
   const [wsAgents, setWsAgents] = useState(null)            // 设置页「工具与能力」：当前工作区可用子代理类型
   // 会话级提示/错误条：数据模型在 `notice.js`，状态与自动消失定时器在 `useNotice.js`，
   // 展示在 `noticeBar.jsx`。两级语义（提示自动消失 / 错误常驻到手动关闭）见那两个文件。
@@ -887,6 +893,8 @@ export default function App() {
     const cwd = currentCwdRef.current || ''
     if (!name) { setModeEffective(null); return }
     setModePreviewBusy(true)
+    // 换模式时清掉上一个模式的指令预览，避免显示陈旧读数（刷新按钮会重取）。
+    setPromptPreview(null)
     try {
       const r = await getModeEffective(cwd, name)
       setModeEffective(r)
@@ -895,6 +903,23 @@ export default function App() {
       setModeEffective(null)
     } finally {
       setModePreviewBusy(false)
+    }
+  }
+
+  /// 指令预览（**只读**端点）：该模式 / 子代理类型最终下发给模型的 system 全文。
+  ///
+  /// `kind` = `'mode' | 'agent'`；与运行同源（后端直接调与真实下发相同的装配），
+  /// 因此「预览 == 实际发出去的 system」。与 `loadModeEffective` 同样只在选中 / 保存后拉取。
+  const loadPromptPreview = async (kind, name) => {
+    const cwd = currentCwdRef.current || ''
+    setPromptPreviewBusy(true)
+    try {
+      const r = await getPromptPreview(kind, name, cwd)
+      setPromptPreview(r)
+    } catch (e) {
+      setPromptPreview(null)
+    } finally {
+      setPromptPreviewBusy(false)
     }
   }
 
@@ -1015,6 +1040,8 @@ export default function App() {
       // 顺带算一遍生效预览（只读端点）：这个类型的 `tools`（**真门禁**）实际拦住了什么。
       // 与详情同一个来源、同一次刷新，因此不会出现「编辑器显示 A、预览算的是 B」。
       loadAgentEffective(name)
+      // 换类型时清掉上一个的指令预览（刷新按钮会重取）。
+      setPromptPreview(null)
     } catch (e) {
       setAgentCurrent(null)
       setAgentErr(errorMessage(e, '子代理详情读取失败'))
@@ -1890,6 +1917,7 @@ export default function App() {
   /// 它们会在进入该分区时重新拉取（见 `refreshCatalogScope`），所以这里只需置空。
   function resetWorkspaceScopedView() {
     setWsRules(null)
+    setBuiltinRules(null)
     setWsAgents(null)
     // 模式选择复位到「未选」：新会话默认全能力；若已存在会话锁定值，
     // 由 `modeSelectorState` 在渲染时以后端 DTO 为准（不在这里猜）。
@@ -2861,9 +2889,12 @@ export default function App() {
   function refreshCatalogScope() {
     refreshTools()
     if (current?.cwd) {
-      getRules(current.cwd).then((r) => setWsRules(r.rules || [])).catch(() => setWsRules(null))
+      getRules(current.cwd)
+        .then((r) => { setWsRules(r.rules || []); setBuiltinRules(r.builtin || []) })
+        .catch(() => { setWsRules(null); setBuiltinRules(null) })
     } else {
       setWsRules(null)
+      setBuiltinRules(null)
     }
     if (current?.id) {
       getAgents(current.id).then((r) => setWsAgents(r.agents || [])).catch(() => setWsAgents(null))
@@ -3703,6 +3734,9 @@ export default function App() {
                 effective={agentEffective}
                 previewBusy={agentPreviewBusy}
                 onPreview={loadAgentEffective}
+                promptPreview={promptPreview}
+                promptPreviewBusy={promptPreviewBusy}
+                onPreviewPrompt={loadPromptPreview}
                 onDeleteShadowed={removeShadowedAgent}
                 saving={agentBusy === 'save'}
                 deleting={agentBusy === 'delete'}
@@ -3730,6 +3764,9 @@ export default function App() {
                 effective={modeEffective}
                 previewBusy={modePreviewBusy}
                 onPreview={loadModeEffective}
+                promptPreview={promptPreview}
+                promptPreviewBusy={promptPreviewBusy}
+                onPreviewPrompt={loadPromptPreview}
                 saving={modeBusy === 'save'}
                 deleting={modeBusy === 'delete'}
                 error={modeErr}
@@ -3750,6 +3787,7 @@ export default function App() {
                 skills={skills}
                 wsAgents={wsAgents}
                 wsRules={wsRules}
+                builtinRules={builtinRules}
                 current={current}
               />
             )}

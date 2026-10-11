@@ -18,6 +18,7 @@ import { SETTINGS_GROUPS, settingsItem } from './settingsModel.js'
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 const SIDEBAR = readFileSync(new URL('./sidebar.jsx', import.meta.url), 'utf8')
 const CATALOG = readFileSync(new URL('./settingsCatalog.jsx', import.meta.url), 'utf8')
+const CARDS = readFileSync(new URL('./settingsCards.jsx', import.meta.url), 'utf8')
 const MODES = readFileSync(new URL('./settingsModes.jsx', import.meta.url), 'utf8')
 const AGENTS = readFileSync(new URL('./settingsAgents.jsx', import.meta.url), 'utf8')
 // 选择器本体住在共享模块（两个分区各写一份已实测漂移）。
@@ -121,8 +122,20 @@ t('清单已改为纯只读清单：不再有 policySource / 绿点 / 启用标�
   assert.match(CATALOG, /defaultOpen/, '至少有一节默认展开，否则点进来看到的是一片折叠标题')
 })
 
-t('工具清单仍按 group 分组展示（后端新增的 group 字段要真的被用上）', () => {
-  assert.match(CATALOG, /splitTools/, '三类来源必须走 splitTools')
+t('MCP 工具不再逐个列出（按 server 的启用开关在「MCP」分区）', () => {
+  // 一个 server 动辄几百个工具，逐个铺开是清单里最大的噪音；启用/禁用按 server 在
+  // 「MCP」分区完成，本分区不再重复列出。反向对照：把 MCP 分组加回即红。
+  assert.match(CATALOG, /splitTools/, '内置 / 插件两类来源仍走 splitTools')
+  assert.doesNotMatch(CATALOG, /mcp\.map\(/, 'MCP 工具不得再逐条渲染')
+  assert.doesNotMatch(CATALOG, /title="MCP 工具"/, 'MCP 工具分组不得回退')
+  assert.doesNotMatch(CATALOG, /const \{ builtin, mcp, plugin \}/, '不得再解构 mcp 分组')
+  assert.match(CATALOG, /「MCP」分区/, '要指向开关所在的分区')
+
+  // MCP 卡片同样只留「共 N 个工具」一行，不列工具名。
+  const mcpCard = /export function McpCard\([\s\S]*?\n\}/.exec(CARDS)
+  assert.ok(mcpCard, 'McpCard 必须存在')
+  assert.doesNotMatch(mcpCard[0], /tools\.join/, 'MCP 卡片不得再列出工具名')
+  assert.match(mcpCard[0], /个工具/, '保留工具数一行（0 个工具是真实故障信号）')
 })
 
 // ---------------- ③′ 共享纯逻辑不得再长出副本 ----------------

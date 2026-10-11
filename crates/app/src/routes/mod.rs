@@ -119,6 +119,8 @@ pub fn router() -> Router<SharedState> {
             "/api/modes/:name/effective",
             get(modes_admin::mode_effective),
         )
+        // 指令预览（只读）：某模式 / 子代理类型最终下发的 system 全文（与真实运行同源）。
+        .route("/api/prompt/preview", get(modes_admin::prompt_preview))
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
         .route(

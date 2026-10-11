@@ -1,3 +1,7 @@
+---
+description: 构建、部署与自迭代的流程与门禁
+inject: full
+---
 # 构建与自迭代
 
 产物写 dist\coder\coder.exe.new;替换与重启由仓库外看门狗 C:\Program Files\RoboTask\RoboTask.exe 完成.

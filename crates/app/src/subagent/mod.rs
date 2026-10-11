@@ -90,12 +90,16 @@ use crate::state::SharedState;
 /// 见 `settings::subagent_model_override`）；`None` = 用默认链条。
 /// 它是执行期参数而非落库状态：子会话是保留的历史会话，把内部决定写成它的会话级模型
 /// 会让用户看到「子会话有自己的模型设置」，也让那份 JSON 随子代理数单调增长。
+///
+/// `system_override` 是**子代理类型自己的完整系统提示词**（类型指令 = 子代理的 system 全文，
+/// 不再前置拼进任务正文）。`None` 时回落主 agent 的 system（按运行模式）。
 pub type SubagentRunner = Arc<
     dyn Fn(
             SharedState,
             String,
             String,
             Option<Vec<String>>,
+            Option<String>,
             Option<String>,
         ) -> BoxFuture<'static, Option<String>>
         + Send
@@ -555,7 +559,7 @@ pub fn tool_def() -> ToolSchema {
         r#type: "function".into(),
         function: serde_json::json!({
             "name": TOOL_NAME,
-            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 5），单任务失败自动重试（最多 3 次），一次调用最多 25 个子任务，全部结束后一次性返回各任务结果总览。内置类型（见系统提示的「可用子代理类型」清单，用 `agent` 字段选）：`general` 能读写与跑命令；`explore` 为只读，用于快速定位「东西在哪」。子代理对你的对话历史一无所知，它需要的全部背景（文件路径、错误信息、约束、输出语言与风格要求）都要写进 task；其返回结论是自述而非已核实的事实，涉及外部副作用（写远端/发布/上传）时须要求可验证句柄（URL / ID / 绝对路径）并由你自行核实。派发判据：需要 2 个及以上可并行的独立子任务时才派发；一次命令/一条链路能解决的并行直接用多条 run_command，不要派子代理；命中任一即应派发——需要读/检索多个无依赖的文件或目录、需要并行的多路调研或方案对比、可拆成多个独立单元的批量处理、预计输出很长而只关心结论；不要派发——步骤之间有严格先后依赖、小到一次工具调用即可完成、需要与你后续决策紧密交织的单点操作、把你该做的整个目标原样转派（纯转发无增益）。",
+            "description": "把可并行的独立子任务派发给子代理执行；每个子代理拥有独立会话与工具，返回最终执行结果；用于探索/调研/批量处理等场景。所有子任务并发执行（上限 5），单任务失败自动重试（最多 3 次），一次调用最多 25 个子任务，全部结束后一次性返回各任务结果总览。用 `agent` 字段选类型：内置 `general` 能读写与跑命令（默认）；`explore` 为只读，用于快速定位「东西在哪」；也可填 `.coder/agents/` 中的自定义类型名。子代理对你的对话历史一无所知，它需要的全部背景（文件路径、错误信息、约束、输出语言与风格要求）都要写进 task；其返回结论是自述而非已核实的事实，涉及外部副作用（写远端/发布/上传）时须要求可验证句柄（URL / ID / 绝对路径）并由你自行核实。派发判据：需要 2 个及以上可并行的独立子任务时才派发；一次命令/一条链路能解决的并行直接用多条 run_command，不要派子代理；命中任一即应派发——需要读/检索多个无依赖的文件或目录、需要并行的多路调研或方案对比、可拆成多个独立单元的批量处理、预计输出很长而只关心结论；不要派发——步骤之间有严格先后依赖、小到一次工具调用即可完成、需要与你后续决策紧密交织的单点操作、把你该做的整个目标原样转派（纯转发无增益）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -579,7 +583,7 @@ pub fn tool_def() -> ToolSchema {
                                 },
                                 "agent": {
                                     "type": "string",
-                                    "description": "可选：子代理类型名（见系统提示中的「可用子代理类型」清单。内置两类：general 通用（能读写与跑命令）、explore 只读快速定位；也可用 `.coder/agents/` 中的自定义类型。留空默认 general。"
+                                    "description": "可选：子代理类型名。内置两类：general 通用（能读写与跑命令）、explore 只读快速定位；也可用 `.coder/agents/` 中的自定义类型。留空默认 general。"
                                 }
                             },
                             "required": ["name", "description", "task"]
@@ -727,34 +731,25 @@ fn save_run_or_log(state: &SharedState, run: &SubagentRun, stage: &str) {
     }
 }
 
-/// 组装子代理的系统指令前缀：类型指令 + （可选）建议工具清单。
+/// 子代理类型自己的**完整系统提示词**（`None` = 类型解析不到或指令为空，回落主 agent 的 system）。
 ///
-/// 类型不存在时回落内置 general（不阻断执行，仅告警）。
-/// 抽出理由：这段是纯字符串拼装，与 `run_single` 的会话/重试编排无关。
-fn agent_instruction_prefix(cwd: &str, sub: &SubTask) -> String {
+/// 与 [`child_tools`] 同一收敛方向：类型名解析不到时回落内置 `general`（仅告警，不阻断）。
+fn agent_system(cwd: &str, sub: &SubTask) -> Option<String> {
     let agent_type = sub.effective_agent().to_string();
-    let agent_def = crate::agents::find(cwd, &agent_type).or_else(|| {
+    let def = crate::agents::find(cwd, &agent_type).or_else(|| {
         tracing::warn!(
-            "子代理类型不存在: {}（回落内置 general），已忽略: {}",
+            "子代理类型不存在: {}（回落内置 general）: {}",
             agent_type,
             sub.name
         );
         crate::agents::find(cwd, crate::agents::BUILTIN_GENERAL)
-    });
-    // 组合子代理系统指令：类型指令 + （可选）工具白名单声明 + 模式专属指令由 runner 注入
-    agent_def
-        .as_ref()
-        .map(|a| {
-            let mut s = format!("# 子代理类型：{}\n\n{}", a.name, a.instructions.trim());
-            if !a.tools.is_empty() {
-                s.push_str(&format!(
-                    "\n\n（本类型建议优先使用工具：{}；未列出的工具仍可用，按需选择。）",
-                    a.tools.join(", ")
-                ));
-            }
-            s
-        })
-        .unwrap_or_default()
+    })?;
+    let text = def.instructions.trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 /// 子代理的工具白名单解析结果（供日志如实区分「类型声明了白名单」与「不限制」）。
@@ -979,7 +974,8 @@ async fn run_single(
             child_caps.agent_type
         ),
     }
-    let agent_prefix = agent_instruction_prefix(cwd, &sub);
+    // 子代理类型自己的完整系统提示词（类型指令 = 子代理的 system 全文，不前置进任务正文）。
+    let agent_system = agent_system(cwd, &sub);
     // 子代理的模型覆盖：类型专属 → 子代理默认 → 父会话级指定（均未配置时为 None，
     // 让 `load_llm_config` 走默认链条）。在**调用 runner 之前**算一次，重试之间保持一致。
     let sub_model = crate::settings::subagent_model_override(
@@ -1005,12 +1001,8 @@ async fn run_single(
                 run.task
             )
         };
-        // 最终 task = 子代理类型指令 + 分隔 + 任务正文
-        let task_text = if agent_prefix.is_empty() {
-            task_body
-        } else {
-            format!("{agent_prefix}\n\n---\n\n# 任务\n\n{task_body}")
-        };
+        // 任务正文即用户消息（类型指令已作为 system 全文，不再拼接前缀）
+        let task_text = task_body;
 
         run.attempts = attempt as u32;
         run.updated_at = now();
@@ -1031,6 +1023,7 @@ async fn run_single(
                 task_text,
                 sub_tools.clone(),
                 sub_model.clone(),
+                agent_system.clone(),
             );
             if let Some(parent_sink) = &parent_sink {
                 tokio::select! {
@@ -1289,44 +1282,26 @@ pub async fn execute(
         });
     }
 
-    // 按输入顺序回填。
+    // 按输入顺序回填。等待**无上界**：等全部子任务到达终态（或 panic）才返回。
     //
-    // **一条子任务异常退出不得阻塞整批**：旧实现无条件 `join_next()` 到空，只要有一个子代理
-    // 的 future 永不返回（实测：`runner` 内部的子会话 run 卡在 running、既不完成也不取消，
-    // 子代理的 `run_exec` 便永挂），整批结果就永远交不出去——已完成的子任务结果留在内存里，
-    // 而 `spawn_subagent` 的工具行永远停在「等待执行」，用户看到的就是
-    // 「其余子任务明明已经跑完了却什么都不显示」。DB 里可见证据：同一 `parent_tool_call_id`
-    // 下 done 的 `subagent_runs.updated_at` 已推进，running 的兄弟行 `updated_at` 冻结在插入时刻，
-    // 父 run 却先一步终态。
+    // 这里刻意不设等待预算（旧的 `join_deadline` + `BATCH_WAIT_*` 已删除）。那种判据是
+    // 「同批已完成项的最长耗时 × 2」，而子任务耗时天然相差一个量级（只读定位几秒、深度
+    // 调研几十分钟），任何按同批推算的预算都会在慢批次上误杀正常任务，还把失败原因写成
+    // 与真实故障无关的「执行超时未返回结果」——那是对用户的谎报。
     //
-    // 因此每项都有**独立超时预算**（按已完成项的实际耗时动态放宽，见 `join_deadline`）：
-    // 超时的槽位留 `None`，走下面的「异常终止」分支如实标注 failed，让整批结果照常交付。
+    // 提前退出只由**取消**打断：主任务 Stop 时 `agent/mod.rs` 的回收循环跳出并
+    // `shutdown()` 掉本 future，子代理自身也通过 `parent_sink.cancelled()` 收尾。
+    // 代价是「某项真的永不返回」时整批不会自行交付——那是故障现场该暴露的事，
+    // 而不是由计时器把它伪装成一条 failed。
     let mut done: Vec<Option<SubagentRun>> = vec![None; join_set.len()];
-    let batch_started = std::time::Instant::now();
-    while !join_set.is_empty() {
-        let Some(budget) = join_deadline(batch_started, &done) else {
-            tracing::error!(
-                "子代理批次等待超时（已等待 {}ms，仍有 {} 项未返回），按异常终止交付已完成项",
-                batch_started.elapsed().as_millis(),
-                join_set.len()
-            );
-            break;
-        };
-        match tokio::time::timeout(budget, join_set.join_next()).await {
-            Ok(Some(Ok((idx, run)))) => done[idx] = Some(run),
-            Ok(Some(Err(e))) => tracing::error!("子代理任务 panic 或被取消: {e}"),
-            Ok(None) => break,
-            Err(_) => {
-                tracing::error!(
-                    "子代理批次等待超时（已等待 {}ms，仍有 {} 项未返回），按异常终止交付已完成项",
-                    batch_started.elapsed().as_millis(),
-                    join_set.len()
-                );
-                break;
-            }
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok((idx, run)) => done[idx] = Some(run),
+            // panic / 被取消的子任务来不及写自己的终态：槽位留 `None`，由下面的
+            // 「异常终止」分支如实标注 failed，让整批结果照常交付。
+            Err(e) => tracing::error!("子代理任务 panic 或被取消: {e}"),
         }
     }
-    join_set.abort_all();
 
     let mut ok_all = true;
     let mut results = Vec::with_capacity(done.len());
@@ -1338,11 +1313,11 @@ pub async fn execute(
             .unwrap_or_else(|| serde_json::json!({}));
         let Some(run) = slot else {
             ok_all = false;
-            // 失败原因要**说清是哪一种**：三种成因（panic / 被取消 / 等待超时）用户能做的
-            // 下一步完全不同，笼统写「panic/取消」会把「子代理卡住」误报成崩溃。
+            // 走到这里只有一个成因：该子任务的 future **panic 或被取消**，来不及写自己的终态。
+            // 文案只说这两者，不得再写「超时」——等待已无预算，不存在超时终止这条路径。
             let mut entry = serde_json::json!({
                 "name": "", "status": "failed",
-                "error": "子代理任务异常终止（执行超时未返回结果）"
+                "error": "子代理任务异常终止（panic 或被取消，未返回结果）"
             });
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("task_index".into(), serde_json::json!(idx));
@@ -1401,74 +1376,6 @@ pub async fn execute(
         results.push(entry);
     }
     serde_json::json!({"ok": ok_all, "results": results})
-}
-
-// ---------------------------------------------------------------------------
-// 批次等待预算
-// ---------------------------------------------------------------------------
-
-/// 单条子任务的**等待预算上限**（秒）。
-///
-/// 为什么需要一个硬上界：`runner` 里的子会话 run 卡死时其 future 永不返回，没有上界的
-/// `join_next` 会让整批永远交不出去（见 `execute` 里的「按输入顺序回填」段）。
-/// 取 30 分钟是因为子代理任务本身可以很长（实测有单个子任务跑 4 分钟以上），
-/// 这个值只兜「永不返回」这一种情形，不是「任务太慢」的判据。
-const BATCH_WAIT_CEILING_SECS: u64 = 1800;
-
-/// 单条子任务的**起点宽限**（秒）。
-///
-/// 批次刚发出时还没有任何已完成项可参考，此时只给一个保守起点；一旦有项完成，
-/// 预算立刻按「已完成项的最长耗时」动态放宽（见 `join_deadline`），因此这个值
-/// 只需覆盖「首项本身的启动开销」，不需要预估任务总时长。
-///
-/// 测试态取秒级值：回归用例必须能**在秒级**跑到超时分支，否则整条套件要等 5 分钟。
-/// 只改这个数值、不改判据逻辑——上限与自适应放宽仍走生产常量，故测试覆盖的是
-/// 同一条代码路径，不是另一份实现。
-#[cfg(not(test))]
-const BATCH_WAIT_FLOOR_SECS: u64 = 300;
-#[cfg(test)]
-const BATCH_WAIT_FLOOR_SECS: u64 = 2;
-
-/// 本轮 `join_next` 该等多久；返回 `None` 表示预算已耗尽，应停止等待、按已完成项交付。
-///
-/// 预算 = `clamp(已完成项中最长耗时 × 2, 下限, BATCH_WAIT_CEILING_SECS)`，
-/// 并从中扣掉本批次已等待的时间。
-///
-/// 用**已完成项的实际耗时**推导而不是固定超时的理由：子任务耗时相差极大（只读核对几秒，
-/// 深度调研数分钟）。固定上界要么误杀慢任务，要么为慢任务把「卡死」的等待拖到不可接受；
-/// 「同批里最慢的那条用了多久」是手边最好的自适应参照——它已经在本进程里被实测过一次。
-fn join_deadline(
-    batch_started: std::time::Instant,
-    done: &[Option<SubagentRun>],
-) -> Option<std::time::Duration> {
-    let longest_done_ms = done
-        .iter()
-        .filter_map(|slot| slot.as_ref())
-        .map(elapsed_of_run)
-        .max()
-        .unwrap_or(0);
-    let budget = if longest_done_ms == 0 {
-        BATCH_WAIT_FLOOR_SECS
-    } else {
-        (longest_done_ms / 1000 * 2).clamp(BATCH_WAIT_FLOOR_SECS, BATCH_WAIT_CEILING_SECS)
-    };
-    let waited = batch_started.elapsed().as_secs();
-    if waited >= budget {
-        return None;
-    }
-    Some(std::time::Duration::from_secs(budget - waited))
-}
-
-/// 已完成子任务的实际耗时（毫秒）：`updated_at` 与 `created_at` 都是 ISO 时钟串，
-/// 解析不出来时回落 0（只影响预算宽严，不影响正确性——0 走 `BATCH_WAIT_FLOOR_SECS`）。
-fn elapsed_of_run(r: &SubagentRun) -> u64 {
-    let (Ok(start), Ok(end)) = (
-        chrono::DateTime::parse_from_rfc3339(&r.created_at),
-        chrono::DateTime::parse_from_rfc3339(&r.updated_at),
-    ) else {
-        return 0;
-    };
-    (end - start).num_milliseconds().max(0) as u64
 }
 
 // ---------------------------------------------------------------------------

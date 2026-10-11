@@ -1,3 +1,7 @@
+---
+description: MCP 配置字段与热重载口径
+inject: full
+---
 # MCP 配置字段
 
 位置/生效见 system 段工程事实（`crates/app/src/system_instruction.rs` 的 `FACTS` 常量，

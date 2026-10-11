@@ -153,7 +153,9 @@ t('生效预览共用同一个面板组件，且在编辑页正文末尾（不�
     assert.match(src, /<EffectivePanel /, `${why}必须真的渲染它`)
     // 预览必须在 modes-editorbody 内、且在指令正文之后（页底）——
     // 预览是低频参考，常驻右栏会把指令正文挤窄 1/3。
-    const body = /className="modes-editorbody"[\s\S]{0,8000}?$/.exec(src)
+    // 窗口只是「从编辑页主体容器到文件末尾」的粗略范围，不承载别的判据；实质断言是下面的
+    // `panelIdx > promptIdx`。（新增指令预览面板后正文变长，窗口相应放宽。）
+    const body = /className="modes-editorbody"[\s\S]{0,24000}?$/.exec(src)
     assert.ok(body, `${why}必须有编辑页主体容器`)
     const panelIdx = body[0].lastIndexOf('<EffectivePanel')
     const promptIdx = body[0].lastIndexOf('modes-prompt')

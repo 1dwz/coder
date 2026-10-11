@@ -497,15 +497,14 @@ fn 渲染的文件能被解析回同样的定义() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 保存的自定义类型必须进入**主 agent 的选型清单**（`render_catalog` 的产物）。
+/// 保存的自定义类型必须能被解析到（`agents::collect`），且元数据与正文完整。
 ///
-/// 这是「存了但没生效」的最后一环：文件落盘、`find` 也解析得到，但若它没进清单，
-/// 主 agent 就**不知道有这个类型可选**，永远不会在 `agent` 字段里写它——
-/// 用户建了个类型却从来没被用过，且没有任何报错。
+/// 这是「存了但没生效」的最后一环：文件落盘后必须解析出类型，否则 `spawn_subagent`
+/// 的 `agent` 字段永远指不到它。
 ///
 /// 反向对照：把 `collect` 里的 `scan_dir(&ws_dir, ..)` 那一行去掉即红。
 #[tokio::test]
-async fn 保存的类型进入主代理的选型清单() {
+async fn 保存的类型可被解析到() {
     let dir = tmp_ws("catalog");
     let cwd = dir.to_str().unwrap().to_string();
     std::fs::create_dir_all(Path::new(&cwd).join(AGENTS_DIR)).unwrap();
@@ -522,19 +521,14 @@ async fn 保存的类型进入主代理的选型清单() {
     .await;
     assert_eq!(res.status(), StatusCode::OK);
 
-    let cat = crate::agents::render_catalog(&crate::agents::collect(&cwd));
-    // 三个字段都要在：只出现名字而缺描述/何时用，模型仍无从判断该不该选它
-    assert!(cat.contains("db-migrator"), "清单缺类型名: {cat}");
-    assert!(cat.contains("数据库迁移专员"), "清单缺职责");
-    assert!(
-        cat.contains("改表结构时"),
-        "清单缺「何时用」（模型靠它选型）"
-    );
-    // 清单**不得泄漏指令正文**（那是子代理自己的系统指令，不是给主 agent 的）
-    assert!(
-        !cat.contains("你是数据库迁移专员。"),
-        "子代理清单泄漏了指令正文"
-    );
+    let agents = crate::agents::collect(&cwd);
+    let a = agents
+        .iter()
+        .find(|a| a.name == "db-migrator")
+        .expect("保存的类型必须可被解析到");
+    assert_eq!(a.description, "数据库迁移专员");
+    assert_eq!(a.when_to_use, "改表结构时");
+    assert!(a.instructions.contains("你是数据库迁移专员。"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
