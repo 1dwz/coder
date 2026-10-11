@@ -22,6 +22,10 @@ const randomSuffix = () =>
 
 /// 新建任务：选工作区（打开已有目录 / 新建工作区）。
 export function NewSessionModal({ open, onClose, onOpenDirPicker, onNewWorkspace }) {
+  // 示例目录名只在挂载时生成一次：App 的 2s 轮询会带着本组件一起重渲染，
+  // 写在 render 里会让随机后缀（和跨午夜的日期）不断跳动。
+  const sampleName = React.useState(() =>
+    `${fmtLocalDate(new Date())}-${randomSuffix()}`)[0]
   if (!open) return null
   return (
     <div className="modal-mask" onClick={onClose}>
@@ -39,7 +43,7 @@ export function NewSessionModal({ open, onClose, onOpenDirPicker, onNewWorkspace
           <button className="btn full" onClick={onNewWorkspace}>
             ✨ 新建工作区
             <div className="sub">
-              %APPDATA%/coder/workspace/{fmtLocalDate(new Date())}-{randomSuffix()}
+              %APPDATA%/coder/workspace/{sampleName}
             </div>
           </button>
         </div>

@@ -7,7 +7,7 @@
 // 列表数据一律来自后端 `GET /api/dirs`：不在这里做路径归一等推断，否则前端会与
 // 后端对「上级目录/根目录/基础路径」的理解分叉。
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { listDirs, addBookmark, removeBookmark } from './api.js'
 import { samePath } from './wsName.js'
 
@@ -20,13 +20,18 @@ const EMPTY_PICKER = {
 /// `onPick(path)` = 宿主选定了目录后要做什么（建会话、关掉新建任务弹窗…）。
 export function useDirPicker({ onPick }) {
   const [state, setState] = useState(null)   // null = 关闭
+  // 请求代际：快速连点子目录时旧响应必须作废，否则先点的后返回会覆盖新列表；
+  // close/open 也推进代际，使关闭后才在途返回的响应不会把选择器重新打开。
+  const reqSeqRef = useRef(0)
 
   function open() {
+    reqSeqRef.current++
     setState({ ...EMPTY_PICKER })
     navigate('')
   }
 
   function close() {
+    reqSeqRef.current++
     setState(null)
   }
 
@@ -35,9 +40,11 @@ export function useDirPicker({ onPick }) {
   }
 
   async function navigate(path) {
+    const seq = ++reqSeqRef.current
     setState((d) => (d ? { ...d, loading: true, error: '' } : d))
     try {
       const r = await listDirs(path)
+      if (seq !== reqSeqRef.current) return   // 更新的导航/关闭已发生 → 本响应作废
       setState({
         path: r.path, dirs: r.dirs || [], files: r.files || [], parent: r.parent, is_root: r.is_root,
         base: r.base || '', drives: r.drives || [], bookmarks: r.bookmarks || [],
@@ -45,6 +52,7 @@ export function useDirPicker({ onPick }) {
       })
     } catch (e) {
       // 保留上一份列表：切到一个读不了的目录时，用户还能退回上一个目录，而不是面对空屏。
+      if (seq !== reqSeqRef.current) return
       setState((d) => (d ? { ...d, loading: false, error: String(e.message || e) } : d))
     }
   }

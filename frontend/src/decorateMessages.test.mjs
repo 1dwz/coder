@@ -17,7 +17,7 @@ function eq(name, a, b) { ok(`${name}（${JSON.stringify(a)} === ${JSON.stringif
 
 // ---- 测的是**线上那份实现**：`App.jsx` 与 `messages.jsx` 都从该模块导入 ----
 // （此前本文件抄了一份 `decorateMessages` 来测，抄的测试拦不住真实代码的回归。）
-import { decorateMessages, findConclusionEchoIndexes, classifyLiveTextBlock } from './messageDecorate.js'
+import { decorateMessages, findConclusionEchoIndexes, classifyLiveTextBlock, classifyLiveTextBlocks } from './messageDecorate.js'
 
 console.log('decorateMessages')
 
@@ -678,6 +678,32 @@ console.log('decorateMessages')
     { id: 3, role: 'tool', tool_name: 'finish_goal', tool_result: JSON.stringify({ ok: true, finished: true, goal: true, report: '```html\n' + R + '\n```' }) },
   ])
   eq('目标报告：report 带围栏时仍与卡片正文判等', fencedGoal[1].conclusion_echo, true)
+}
+
+// 20. 【性能】批量分类 `classifyLiveTextBlocks`：一次算齐全批定类，
+//     与逐块调 `classifyLiveTextBlock` 的结果**逐项一致**（渲染热路径由它替换逐块版）。
+{
+  const S = '<div class="fcon-section"><h2 class="fcon-h">结论</h2></div>'
+  const okRes = JSON.stringify({ ok: true, finished: true, summary: S })
+  const textBlock = (content) => ({ type: 'text', data: { content } })
+  const finishBlock = (result) => ({ type: 'tool', data: { tool: 'finish_task', result } })
+
+  const blocks = [
+    textBlock('我先说下过程，下面结论卡是权威。'),     // 0 process（finish 回看命中、措辞不同）
+    textBlock(S),                                    // 1 echo（与 summary 全等）
+    finishBlock(okRes),                              // 2 非文本 → none
+    { type: 'reasoning', data: { content: '思考' } }, // 3 非文本 → none
+    textBlock('  '),                                 // 4 空正文 → none
+    textBlock('这是一段普通的后续回答。'),             // 5 finish 之后 → body
+  ]
+  const kinds = classifyLiveTextBlocks(blocks)
+  eq('批量：结果与 blocks 等长', kinds.length, blocks.length)
+  const expected = ['process', 'echo', 'none', 'none', 'none', 'body']
+  ok('批量：每个下标定类与逐块版逐项一致',
+    kinds.every((k, i) => k === classifyLiveTextBlock(blocks, i))
+      && JSON.stringify(kinds) === JSON.stringify(expected))
+  eq('批量：非数组返回空数组（不抛异常）', classifyLiveTextBlocks(null).length, 0)
+  eq('批量：空数组返回空数组', classifyLiveTextBlocks([]).length, 0)
 }
 
 console.log(`\n${pass} passed, ${fail} failed`)

@@ -11,7 +11,7 @@
 //   - 本文件只负责**渲染 + 交互**，且不发请求（请求函数由 App.jsx 以 props 传入），
 //     这样组件可复用，也避免 API 层散落在 UI 里。
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { fmtDuration } from './format.js'
 import { RUN_STATUS, TASK_STATUS, statusMeta, isTerminalRun, agoText, oneLine, fileBadge } from './taskStatus.js'
 
@@ -46,16 +46,24 @@ export default function TaskPanel({
   const [err, setErr] = useState('')
   const [notice, setNotice] = useState('')
 
+  // 卸载守卫 + 请求代际：快速切筛选时旧响应可能晚到，不挡住就会覆盖新筛选的结果；
+  // 面板卸载后在途响应也不得再 setState。
+  const mountedRef = useRef(true)
+  const reqSeqRef = useRef(0)
+  useEffect(() => () => { mountedRef.current = false }, [])
+
   /// 一次刷新拉两份数据（任务历史 + 后台任务）。
   /// 两者互不依赖，用 `Promise.allSettled` 让单侧失败不影响另一侧——面板局部降级
   /// 远好过整块空白（例如旧库导致 /api/tasks 不可用时，任务历史仍应可见）。
-  async function refresh() {
+  const refresh = useCallback(async () => {
+    const seq = ++reqSeqRef.current
     setBusy(true)
     setErr('')
     const [r, t] = await Promise.allSettled([
       loadRuns({ status: statusFilter || undefined, limit: FETCH_LIMIT }),
       loadBackgroundTasks({ limit: FETCH_LIMIT }),
     ])
+    if (!mountedRef.current || seq !== reqSeqRef.current) return
     if (r.status === 'fulfilled') {
       setRuns(r.value.runs || [])
       setRunStats(r.value.stats || { active: 0, queued: 0 })
@@ -67,10 +75,10 @@ export default function TaskPanel({
       setTaskStats(t.value.stats || { total: 0, running: 0 })
     }
     setBusy(false)
-  }
+  }, [statusFilter, loadRuns, loadBackgroundTasks])
 
   // 打开面板即拉一次；切状态筛选时重拉（筛选在服务端做，避免前端过滤与后端口径分叉）。
-  useEffect(() => { refresh() }, [statusFilter])
+  useEffect(() => { refresh() }, [refresh])
 
   async function onRetry(id) {
     setNotice('')

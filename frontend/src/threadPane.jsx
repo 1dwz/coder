@@ -11,6 +11,7 @@
 
 import React from 'react'
 import { MessageView, BlockRenderer, parseContextNotice } from './messages.jsx'
+import { classifyLiveTextBlocks } from './messageDecorate.js'
 import { WorkChip } from './settingsCards.jsx'
 import { GoalSection } from './goalCard.jsx'
 import { isUndoForSession, undoSummaryText } from './runChanges.js'
@@ -69,12 +70,15 @@ export function ThreadPane({
         const midsAfter = (n) => mids.filter((m) => anchorValid(m) && m.insertAnchor === n)
         const midsTail = mids.filter((m) => !anchorValid(m))
         const renderMid = (m) => <MessageView key={m.id} msg={m} />
+        // 文本块分类（echo/process/body/none）整批只算一遍：逐块调单块版会让每个块
+        // 都全量重扫整批 blocks（流式每帧 O(n²)~O(n³)，长会话卡顿）。
+        const textKinds = classifyLiveTextBlocks(blocks)
         return <>
           {decorated.slice(0, end).map((m) => <MessageView key={m.id} msg={m} />)}
           {midsAfter(0).map(renderMid)}
           {blocks.map((block, i) => (
             <React.Fragment key={block.id}>
-              <BlockRenderer block={block} blocks={blocks} />
+              <BlockRenderer block={block} blocks={blocks} textKind={textKinds[i]} />
               {midsAfter(i + 1).map(renderMid)}
             </React.Fragment>
           ))}

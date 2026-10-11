@@ -197,35 +197,39 @@ export function findConclusionEchoBlockIndexes(blocks) {
 }
 
 /**
- * 实时侧「一个文本块该怎么渲染」的**唯一判据**（纯函数，供 `messages.jsx::BlockRenderer` 调用）。
+ * 实时侧**整批** blocks 的文本块分类（一次遍历产出全部判据）。
  *
- * 为什么把这段判定抽成纯函数：它原先内联在 `BlockRenderer` 里，而 `BlockRenderer` 住在
- * `messages.jsx`（JSX 组件，`.mjs` 单测导入不了）。于是实时路径**一行测试都没有**——
- * 实测把「回声隐藏」那一行删掉，整个前端测试套件照样全绿（79 passed / 0 failed），
- * 也就是说「实时与刷新两条路径判据同源」这条不变量**没有被任何门禁守住**。
- * 抽出来之后，测试直接测真正跑的那一份，而不是抄一份实现（抄的测试拦不住回归）。
+ * 渲染侧每帧都要给每个 block 定类；若逐块调用 `classifyLiveTextBlock`，
+ * 其内部的 `findConclusionEchoBlockIndexes`（对每个 finish 块回扫）+
+ * `findCollapsibleLiveTextIndexes` 都会对整批 blocks 全量重扫，N 个块即 O(n²)~O(n³)，
+ * 流式每帧执行，长会话明显卡顿。这里只算一遍两个下标集合，再线性映射成定类数组。
  *
- * 三条判据的优先级与刷新侧（`messageDecorate.js`）一致：
- *   ① 与某次成功 finish 的 summary 全等 → `'echo'`（结论卡已承载，整块不渲染）
- *   ② 收尾轮的过场正文                 → `'process'`（折成一行「过程叙述」）
- *   ③ 其余                             → `'body'`（正常渲染）
- * 空正文一律 `'none'`（调用方直接 return null，空块没有渲染价值）。
- *
- * `echo` **必须**先于 `process` 判定：两者是同一轮里的两种形态，若顺序颠倒，回声会先被折成
- * 「过程叙述」那一行——用户会看到结论卡下面多一条「本轮过程叙述」折叠条，重复并没消掉。
- * 这条顺序由测试直接钉住（反向对照：把两个 if 对调即红）。
+ * @param {Array} blocks 本轮全量 UI blocks
+ * @returns {Array<'none'|'echo'|'process'|'body'>} 与 blocks 等长、下标对齐
+ */
+export function classifyLiveTextBlocks(blocks) {
+  if (!Array.isArray(blocks)) return []
+  const echoIdx = findConclusionEchoBlockIndexes(blocks)
+  const processIdx = findCollapsibleLiveTextIndexes(blocks)
+  return blocks.map((b, i) => {
+    const content = b?.data?.content || ''
+    if (b?.type !== 'text' || !content.trim()) return 'none'
+    if (echoIdx.has(i)) return 'echo'
+    if (processIdx.has(i)) return 'process'
+    return 'body'
+  })
+}
+
+/**
+ * 实时侧「一个文本块该怎么渲染」的判据（单块版，语义与 {@link classifyLiveTextBlocks}
+ * 完全一致）。保留单块形式供单测按点断言；渲染热路径走批量版。
  *
  * @param {Array} blocks 本轮全量 UI blocks
  * @param {number} index 当前文本块下标
  * @returns {'none'|'echo'|'process'|'body'}
  */
 export function classifyLiveTextBlock(blocks, index) {
-  const b = Array.isArray(blocks) ? blocks[index] : null
-  const content = b?.data?.content || ''
-  if (!content.trim()) return 'none'
-  if (findConclusionEchoBlockIndexes(blocks).has(index)) return 'echo'
-  if (findCollapsibleLiveTextIndexes(blocks).has(index)) return 'process'
-  return 'body'
+  return classifyLiveTextBlocks(blocks)[index] || 'none'
 }
 
 /**

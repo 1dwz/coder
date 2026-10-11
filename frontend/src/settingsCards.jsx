@@ -235,7 +235,12 @@ export function PluginCard({ s, busy, onReconnect, onStop, onToggle, onEdit, onD
       </div>
       {connected && open && tools.length > 0 && (
         <div className="mcp-tools-names" style={{ marginTop: 6 }}>
-          <code>{tools.join('</code> <code>')}</code>
+          {tools.map((t, i) => (
+            <React.Fragment key={t}>
+              {i > 0 && ' '}
+              <code>{t}</code>
+            </React.Fragment>
+          ))}
         </div>
       )}
       <div className="mcp-actions">

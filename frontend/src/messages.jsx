@@ -177,14 +177,15 @@ const ProcessNote = React.memo(function ProcessNote({ msg }) {
 /// `block_type === "subagent"` 的进度块不再单独渲染成卡片——它只作为上述工具块的「实时状态来源」，
 /// 否则同一次派发会被渲染两遍（工具块 N 张 + 进度块 N 张 = 2N 张），任务结束后（blocks 清空、
 /// 回退到历史消息路径）又只剩 N 张，用户看到「N 张 → 2N 张 → N 张」的跳动。
-export function BlockRenderer({ block, blocks }) {
+export function BlockRenderer({ block, blocks, textKind }) {
   if (!block) return null
   if (block.type === 'reasoning') {
     return <ReasoningBlock block={block} />
   }
   // 文本块该渲染成什么：与刷新侧同源的唯一判据（含「结论回声」与「过场叙述」两种收敛），
-  // 见 messageDecorate.js::classifyLiveTextBlock。整批 blocks 一起算，避免每个块各算一遍。
-  const kind = classifyLiveTextBlock(blocks, blocks.indexOf(block))
+  // 见 messageDecorate.js::classifyLiveTextBlocks。整批 blocks 由 threadPane 一次性算好
+  // 传入（textKind 与 blocks 下标对齐），避免每个块各全量重扫一遍（流式每帧 O(n²) 卡顿）。
+  const kind = textKind ?? classifyLiveTextBlock(blocks, blocks.indexOf(block))
   if (block.type === 'text') {
     const content = block.data?.content || ''
     if (kind === 'none') return null

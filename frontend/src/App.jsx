@@ -494,7 +494,15 @@ export default function App() {
     }
     tw.waiters.splice(0).forEach((resolve) => resolve())
   }
-  const resetTypewriter = () => { twRef.current = { queuedText: '', timer: null, stopped: false, waiters: [] } }
+  const resetTypewriter = () => {
+    // 必须先摘掉旧 timer：直接换对象时，已排期的旧 tick 仍会触发，它闭包里读的是
+    // twRef.current（新对象）——新回合一旦 enqueue，旧 tick 就会消费新队列并续排，
+    // 与新 timer 并存成两条计时链（字符交叉追加、节奏错乱）。
+    const old = twRef.current
+    if (old.timer !== null) clearTimeout(old.timer)
+    old.waiters.splice(0).forEach((r) => r())
+    twRef.current = { queuedText: '', timer: null, stopped: false, waiters: [] }
+  }
   const stopTypewriter = () => {
     const tw = twRef.current
     tw.stopped = true
@@ -2040,6 +2048,9 @@ export default function App() {
       resetWorkspaceScopedView()
       refreshToolsForSession(s, myEpoch)
       setBusy(false); setRunPhase(null)
+      // 与 openSession 对齐：只读标记属于「上一条在跑的回合」，不跟随到新会话。
+      // 漏复位时，发送新任务到 POST 返回的窗口内 planActive 会误亮只读标记。
+      setActivePlan(false)
       setSessionTokens(emptyTokens())
       // 撤销条 / 撤销结果说明 / 排队面板都是**会话级**的：新建会话必须复位，
       // 否则空会话里会挂着上一个会话的撤销入口（按下覆盖的是别人任务改过的文件）。
@@ -2278,11 +2289,9 @@ export default function App() {
         getMessages(sid).then((page) => {
           if (sessionEpochRef.current !== epoch || turnNoRef.current !== turnNo) return
           jumpToBottomRef.current = true   // 压缩落地：整体重建列表 → 瞬时到底
-          setMessages((prev) => {
-            const inflight = prev.filter((m) => m.streaming || m.running)
-            const body = historyWithPending(page)
-            return inflight.length ? [...body, ...inflight] : body
-          })
+          // 与 context_injected 共用同一合并判据（有单测）：旧实现内联只滤
+          // streaming/running，mid-turn 已入库的插入消息会与 refetch 结果重复显示。
+          setMessages((prev) => mergeServerHistoryWithInflight(historyWithPending(page), prev))
         }).catch(() => { /* 拉取失败：保持当前视图，下轮事件会再次触发 */ })
       }
       return
@@ -2582,7 +2591,10 @@ export default function App() {
       }
       setRunPhase(null); setBusy(false)
       turnRef.current = { assistantId: null }
-      setMessages((m) => m.map((x) => ({ ...x, streaming: false })))
+      // 撤下两条乐观气泡（用户提问 + 空 assistant）：提交没成功就是没发生，
+      // 只置 streaming:false 会让一条没有回答的用户提问挂在消息流里（F5 后消失，
+      // 重蹈「实时与刷新不一致」）。与上方 409 排队分支同一手法。
+      setMessages((m) => m.filter((x) => x.id !== turnId && x.id !== initialAssistantId))
       if (!current.id) return
       // 提交未成功 → 把内容交回输入框（草稿也要回填，否则切走再回来内容就没了）
       setInput((prev) => (prev ? prev : contentWithRefs))
@@ -2773,6 +2785,8 @@ export default function App() {
       // 失败（如任务刚结束 → 409）：撤回乐观气泡并提示改用普通发送
       setMessages((m) => m.filter((x) => x.id !== localId))
       setInput(contentWithRefs)
+      // 图片不在回填文本里，必须一并还原，否则这次提交失败会让附件永久丢失。
+      setImages(pendingImages)
       setNotice(`${String(e.message || e)}（任务可能已结束，请用发送按钮提交）`)
     }
   }
@@ -2788,6 +2802,8 @@ export default function App() {
       refreshQueue(current.id)
     } catch (e) {
       setInput(contentWithRefs)
+      // 同 handleInsert：图片不随文本回填，漏掉就永久丢失。
+      setImages(pendingImages)
       handleErr(e)
     }
   }
