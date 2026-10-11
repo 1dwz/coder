@@ -38,8 +38,8 @@ fn 建表幂等且每会话至多一个活跃目标() {
         finish_claimed: 0,
         report: None,
         stop_reason: None,
-        created_at: now(),
-        updated_at: now(),
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
     };
     db_insert_goal(&state.db, &g1).unwrap();
@@ -52,7 +52,7 @@ fn 建表幂等且每会话至多一个活跃目标() {
     );
     // 终态后可以再开一个活性目标
     g1.status = "completed".into();
-    g1.finished_at = Some(now());
+    g1.finished_at = Some(crate::clock::now_rfc3339());
     db_save_goal(&state.db, &g1).unwrap();
     assert!(active_for_session(&state.db, &sid).is_none());
     assert!(db_insert_goal(&state.db, &g2).is_ok());
@@ -136,8 +136,8 @@ fn 提问超时按上下文分流且被钳制() {
         finish_claimed: 0,
         report: None,
         stop_reason: None,
-        created_at: now(),
-        updated_at: now(),
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
     };
     db_insert_goal(&state.db, &g).unwrap();
@@ -148,7 +148,7 @@ fn 提问超时按上下文分流且被钳制() {
     );
     // 目标终态后回到普通时限
     g.status = "completed".into();
-    g.finished_at = Some(now());
+    g.finished_at = Some(crate::clock::now_rfc3339());
     db_save_goal(&state.db, &g).unwrap();
     assert_eq!(
         ask_timeout_secs(&state.db, &sid),
@@ -206,8 +206,8 @@ fn finish_goal写入报告与声明标记() {
         finish_claimed: 0,
         report: None,
         stop_reason: None,
-        created_at: now(),
-        updated_at: now(),
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
     };
     db_insert_goal(&state.db, &g).unwrap();
@@ -255,8 +255,8 @@ fn seeded_active_goal(state: &SharedState, sid: &str, objective: &str, turns: u3
         finish_claimed: 0,
         report: None,
         stop_reason: None,
-        created_at: now(),
-        updated_at: now(),
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
     };
     db_insert_goal(&state.db, &g).unwrap();
@@ -411,8 +411,8 @@ async fn 恢复时对已终态当前轮就地推进() {
         finish_claimed: 0,
         report: None,
         stop_reason: None,
-        created_at: now(),
-        updated_at: now(),
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
     };
     db_insert_goal(&state.db, &g).unwrap();
@@ -443,8 +443,8 @@ async fn 恢复时对已声明完成的目标归档() {
         finish_claimed: 1,
         report: Some("<div>done</div>".into()),
         stop_reason: None,
-        created_at: now(),
-        updated_at: now(),
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
     };
     db_insert_goal(&state.db, &g).unwrap();
@@ -484,8 +484,8 @@ fn 首轮与续跑提示都含目标与完成标准() {
         finish_claimed: 0,
         report: None,
         stop_reason: None,
-        created_at: now(),
-        updated_at: now(),
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
     };
     let cont = continuation_prompt(&g, "done", Some("已完成 A"), None);

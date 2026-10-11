@@ -489,10 +489,6 @@ pub fn make_session_id(cwd: &str) -> String {
     )
 }
 
-fn now() -> String {
-    crate::clock::now_rfc3339()
-}
-
 /// 解析 `messages.tool_calls` 列的原始 JSON（assistant 消息落库的 `Vec<ToolCall>` 序列化），
 /// 提取 `(call_id, 工具名, 参数)` 三元组列表。
 ///
@@ -582,7 +578,7 @@ fn cleanup_duplicate_active_runs(conn: &Connection) -> anyhow::Result<()> {
                   AND (newer.created_at > runs.created_at
                        OR (newer.created_at = runs.created_at AND newer.id > runs.id))
            )",
-        rusqlite::params![now()],
+        rusqlite::params![crate::clock::now_rfc3339()],
     )?;
     if changed > 0 {
         tracing::warn!(
@@ -661,7 +657,7 @@ impl Db {
     pub fn create_session(&self, cwd: &str) -> anyhow::Result<Session> {
         let id = make_session_id(cwd);
         let title: String = crate::paths::cwd_basename(cwd).to_string();
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         self.lock()?.execute(
             "INSERT INTO sessions(id, cwd, title, created_at, updated_at) VALUES(?1,?2,?3,?4,?4)",
             rusqlite::params![id, cwd, title, ts],
@@ -727,7 +723,7 @@ impl Db {
         let changed = conn.execute(
             "UPDATE sessions SET mode=?2, mode_locked=1, updated_at=?3 \
              WHERE id=?1 AND mode_locked=0",
-            rusqlite::params![id, mode, now()],
+            rusqlite::params![id, mode, crate::clock::now_rfc3339()],
         )?;
         let mut stmt = conn.prepare("SELECT mode FROM sessions WHERE id=?1")?;
         let mut rows = stmt.query_map([id], |r| r.get::<_, Option<String>>(0))?;
@@ -796,7 +792,7 @@ impl Db {
     pub fn touch_session(&self, id: &str) -> anyhow::Result<()> {
         self.lock()?.execute(
             "UPDATE sessions SET updated_at=?2 WHERE id=?1",
-            rusqlite::params![id, now()],
+            rusqlite::params![id, crate::clock::now_rfc3339()],
         )?;
         Ok(())
     }
@@ -846,7 +842,7 @@ impl Db {
         images: Option<&str>,
     ) -> anyhow::Result<Run> {
         let id = make_run_id();
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         let mode = normalize_mode(mode);
         self.lock()?.execute(
             INSERT_RUN_SQL,
@@ -1144,7 +1140,7 @@ impl Db {
         if missing.is_empty() {
             return Ok(0);
         }
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         let mut backfilled = 0usize;
         // 同一 assistant 声明多个缺失调用时的顺序锚：下一条鎢定刚插入的行，
         // 而非仍鎢 assistant（否则多条会挤向同一中值、次序不确定）。
@@ -1177,7 +1173,7 @@ impl Db {
     pub fn update_run_status(&self, id: &str, status: &str) -> anyhow::Result<()> {
         self.lock()?.execute(
             "UPDATE runs SET status=?2, updated_at=?3 WHERE id=?1",
-            rusqlite::params![id, status, now()],
+            rusqlite::params![id, status, crate::clock::now_rfc3339()],
         )?;
         Ok(())
     }
@@ -1186,7 +1182,7 @@ impl Db {
     pub fn update_run_phase(&self, id: &str, phase: &str) -> anyhow::Result<()> {
         self.lock()?.execute(
             "UPDATE runs SET phase=?2, updated_at=?3 WHERE id=?1",
-            rusqlite::params![id, phase, now()],
+            rusqlite::params![id, phase, crate::clock::now_rfc3339()],
         )?;
         Ok(())
     }
@@ -1234,7 +1230,7 @@ impl Db {
         let tx = conn.transaction()?;
         tx.execute(
             "UPDATE runs SET status=?2, error=?3, updated_at=?4, finished_at=?4 WHERE id=?1",
-            rusqlite::params![id, status, error, now()],
+            rusqlite::params![id, status, error, crate::clock::now_rfc3339()],
         )?;
         // 终态前把尚未关联真实消息的输入补写为 user 消息，再删除副本。
         // 这一步必须和终态更新、run_inputs 清理处于同一事务：否则进程在两者之间退出
@@ -1258,7 +1254,7 @@ impl Db {
                 tx.query_row("SELECT session_id FROM runs WHERE id=?1", [id], |r| {
                     r.get(0)
                 })?;
-            let ts = now();
+            let ts = crate::clock::now_rfc3339();
             for (input_id, content, images) in pending {
                 tx.execute(
                     "INSERT INTO messages(session_id, role, content, images, kind, created_at)
@@ -1294,7 +1290,11 @@ impl Db {
         )?;
         tx.execute(
             "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1,?2,?3)",
-            rusqlite::params![id, outcome_payload(status, error), now()],
+            rusqlite::params![
+                id,
+                outcome_payload(status, error),
+                crate::clock::now_rfc3339()
+            ],
         )?;
         tx.commit()?;
         Ok(())
@@ -1311,7 +1311,7 @@ impl Db {
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1,?2,?3)",
-            rusqlite::params![run_id, payload, now()],
+            rusqlite::params![run_id, payload, crate::clock::now_rfc3339()],
         )?;
         let seq = conn.last_insert_rowid();
         // 用 seq 作廉价节流：每 STREAM_PRUNE_STRIDE 条才真正扫描一次，
@@ -1338,7 +1338,7 @@ impl Db {
         images: Option<&str>,
     ) -> anyhow::Result<Run> {
         let id = make_run_id();
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         let mode_owned = normalize_mode(mode);
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -1435,7 +1435,7 @@ impl Db {
         content: &str,
         images: Option<&str>,
     ) -> anyhow::Result<RunInput> {
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         let conn = self.lock()?;
         let pending: i64 = conn.query_row(
             "SELECT COUNT(*) FROM run_inputs WHERE run_id=?1",
@@ -1552,7 +1552,7 @@ impl Db {
         images: Option<&str>,
         mode: Option<&str>,
     ) -> anyhow::Result<QueuedRun> {
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         let conn = self.lock()?;
         // 计数与插入在同一持锁区间内完成：并发入队不会双双越过上限。
         let pending: i64 = conn.query_row(
@@ -1710,7 +1710,7 @@ impl Db {
     /// 用 [`NewMessage`] 描述内容，避免 12 个位置参数的长 `None` 序列；
     /// `kind` 与内容在同一条 INSERT 中写入，不留「内容已入库、标记未落」的中间态。
     pub fn insert_message(&self, session_id: &str, msg: NewMessage<'_>) -> anyhow::Result<Message> {
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result, prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens, images, kind, created_at)
@@ -1864,7 +1864,7 @@ impl Db {
         tokens_before: u64,
         tokens_after: u64,
     ) -> anyhow::Result<i64> {
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         // 摘要行的表层位置 = 被取代区间中最小的表层序号 - 0.5，使其恰好落在该区间的位置上

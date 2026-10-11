@@ -40,7 +40,7 @@ impl Db {
         backup: Option<&str>,
         bytes: Option<i64>,
     ) -> anyhow::Result<bool> {
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         let inserted = self.lock()?.execute(
             "INSERT OR IGNORE INTO file_snapshots(run_id, session_id, path, kind, backup, bytes, created_at)
              VALUES(?1,?2,?3,?4,?5,?6,?7)",

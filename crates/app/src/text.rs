@@ -54,6 +54,20 @@ fn temp_sibling(path: &std::path::Path) -> std::path::PathBuf {
     path.with_file_name(tmp_name)
 }
 
+/// 二进制嗅探：内容**前缀**含 NUL（`\0`）即判为二进制（与 `file(1)` 同一启发式）。
+///
+/// 只嗅探前 [`BINARY_SNIFF_BYTES`] 字节：配置/指令文件通常很小，前缀命中已足够，
+/// 也避免为超大文件整体遍历。NUL 虽在 UTF-8 中合法（U+0000），但普通文本/Markdown
+/// 配置里几乎不可能出现，用作二进制指标误判率极低。规则 / 模式 / 身份 /
+/// @文件注入四个读入点共用这一个判据，不得各写一份（注意 `tools/exec` 有一处
+/// **尾部**嗅探，方向相反，不要合并）。
+pub fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0)
+}
+
+/// 二进制嗅探的前缀长度（与读入点 8 KiB 的量级一致）。
+pub const BINARY_SNIFF_BYTES: usize = 8192;
+
 /// 按**字符数**截断；超长时保留 `max - 1` 个字符并补省略号 `…`。
 ///
 /// 用于注入提示词的描述/错误文案：这些位置按「可见字符」计预算，
@@ -126,6 +140,22 @@ mod tests {
                 assert!(out.len() <= limit || text.len() <= limit);
             }
         }
+    }
+
+    #[test]
+    fn 二进制嗅探_前缀含nul才判二进制() {
+        assert!(!looks_binary(b""));
+        assert!(!looks_binary("普通文本，含汉字与 emoji 🙂".as_bytes()));
+        assert!(looks_binary(b"abc\x00def"));
+        // 只看前缀：NUL 在 8 KiB 之后不算（与四个读入点的旧前缀嗅探同口径）
+
+        let mut tail = vec![b'a'; BINARY_SNIFF_BYTES + 10];
+        tail[BINARY_SNIFF_BYTES + 2] = 0;
+        assert!(!looks_binary(&tail));
+        // 恰在嗅探窗口内（最后一个字节）算
+        let mut edge = vec![b'a'; BINARY_SNIFF_BYTES];
+        edge[BINARY_SNIFF_BYTES - 1] = 0;
+        assert!(looks_binary(&edge));
     }
 }
 

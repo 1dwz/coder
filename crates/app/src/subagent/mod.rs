@@ -317,10 +317,6 @@ pub type SubagentEventTx = tokio::sync::mpsc::Sender<SubagentEvent>;
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn now() -> String {
-    crate::clock::now_rfc3339()
-}
-
 /// 运行 id：时间戳（含毫秒）+ 进程内单调序号，保证唯一且可读。
 fn new_run_id() -> String {
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -525,7 +521,7 @@ pub fn db_list_runs(db: &Db, parent_session_id: Option<&str>) -> anyhow::Result<
 fn set_session_title(db: &Db, session_id: &str, title: &str) -> anyhow::Result<()> {
     db.lock()?.execute(
         "UPDATE sessions SET title=?2, updated_at=?3 WHERE id=?1",
-        rusqlite::params![session_id, title, now()],
+        rusqlite::params![session_id, title, crate::clock::now_rfc3339()],
     )?;
     Ok(())
 }
@@ -829,7 +825,7 @@ async fn run_single(
     parent_tool_call_id: Option<String>,
     task_index: usize,
 ) -> SubagentRun {
-    let ts = now();
+    let ts = crate::clock::now_rfc3339();
     // 事件耗时基准：Start 事件发出的时刻。Done 事件带的 `elapsed_ms` 就是从它算起的
     // 墙钟时间。放在最外层（不是每次 attempt 内）：「这个子任务跑了多久」问的是整段
     // 生命周期（含重试退避），而不是最后一次尝试的那几秒。
@@ -855,7 +851,7 @@ async fn run_single(
         tracing::error!("子代理 {} 运行记录创建失败: {e:#}", run.name);
         run.status = RunStatus::Failed;
         run.error = Some(format!("运行记录创建失败: {e}"));
-        run.updated_at = now();
+        run.updated_at = crate::clock::now_rfc3339();
         send_event(
             &on_event,
             SubagentEvent::Done {
@@ -880,7 +876,7 @@ async fn run_single(
     // pending → running，attempts 从 1 计
     run.status = RunStatus::Running;
     run.attempts = 1;
-    run.updated_at = now();
+    run.updated_at = crate::clock::now_rfc3339();
     save_run_or_log(&state, &run, "running");
 
     // runner 未注册 → 直接失败
@@ -904,7 +900,7 @@ async fn run_single(
     match state.db.create_session(cwd) {
         Ok(s) => {
             run.session_id = Some(s.id.clone());
-            run.updated_at = now();
+            run.updated_at = crate::clock::now_rfc3339();
             save_run_or_log(&state, &run, "session_id");
             if let Err(e) = set_session_title(&state.db, &s.id, &format!("[子代理] {}", run.name))
             {
@@ -1005,7 +1001,7 @@ async fn run_single(
         let task_text = task_body;
 
         run.attempts = attempt as u32;
-        run.updated_at = now();
+        run.updated_at = crate::clock::now_rfc3339();
         save_run_or_log(&state, &run, "attempts");
         tracing::info!(
             "子代理任务 {} 开始第 {attempt}/{MAX_ATTEMPTS} 次尝试（子会话 {session_id}）",
@@ -1048,7 +1044,7 @@ async fn run_single(
                     &format!("…（结果过大，已截断前 {RESULT_TRUNCATE_BYTES} 字节）"),
                 ));
                 run.error = None;
-                run.updated_at = now();
+                run.updated_at = crate::clock::now_rfc3339();
                 // 成功态落库失败不可静默：否则 DB 行永远停在 running（`recover_stale` 只在
                 // 重启时收），而结果已经回填给父任务——「活着但不可用」的假活口。
                 if let Err(e) = db_save_run(&state.db, &run) {
@@ -1133,7 +1129,7 @@ async fn finish_terminal(
 ) -> SubagentRun {
     run.status = status;
     run.error = Some(error.to_string());
-    run.updated_at = now();
+    run.updated_at = crate::clock::now_rfc3339();
     if let Err(e) = db_save_run(&state.db, run) {
         tracing::error!("子代理任务 {} 终态 {status:?} 落库失败: {e:#}", run.id);
     }
@@ -1395,7 +1391,7 @@ pub async fn recover_stale(state: SharedState) {
     let n = state.db.lock().and_then(|conn| {
         let n = conn.execute(
             "UPDATE subagent_runs SET status='failed', error='进程重启中断', updated_at=?1 WHERE status IN ('pending','running')",
-            rusqlite::params![now()],
+            rusqlite::params![crate::clock::now_rfc3339()],
         )?;
         // 同步终态化子代理子会话里遗留的活跃 run：它们与主任务 run 同表，但不会被
         // recover_runs 恢复（list_recoverable_runs 已排除子代理子会话）。若不在此收尾，
@@ -1404,7 +1400,7 @@ pub async fn recover_stale(state: SharedState) {
             "UPDATE runs SET status='interrupted', error='进程重启中断（子代理任务）', updated_at=?1, finished_at=?1
              WHERE status IN ('pending','running')
                AND session_id IN (SELECT session_id FROM subagent_runs WHERE session_id IS NOT NULL)",
-            rusqlite::params![now()],
+            rusqlite::params![crate::clock::now_rfc3339()],
         )?;
         Ok::<_, anyhow::Error>((n, orphan_runs))
     });

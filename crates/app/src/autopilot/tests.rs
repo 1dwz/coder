@@ -36,7 +36,7 @@ fn task_crud_roundtrip() {
     ensure_schema(&db).unwrap();
 
     // insert → get
-    let ts = now();
+    let ts = crate::clock::now_rfc3339();
     let task = Task {
         id: "ap-test-0001".into(),
         cwd: r"D:\tmp\demo".into(),
@@ -62,7 +62,7 @@ fn task_crud_roundtrip() {
     t.status = TaskStatus::Running;
     t.session_id = Some("sess-1".into());
     t.attempts = 1;
-    t.updated_at = now();
+    t.updated_at = crate::clock::now_rfc3339();
     db_save_task(&db, &t).unwrap();
     let mut t = db_get_task(&db, &task.id).unwrap().unwrap();
     assert_eq!(t.status, TaskStatus::Running);
@@ -71,14 +71,14 @@ fn task_crud_roundtrip() {
 
     t.status = TaskStatus::Done;
     t.result = Some("全部完成".into());
-    t.updated_at = now();
+    t.updated_at = crate::clock::now_rfc3339();
     db_save_task(&db, &t).unwrap();
     let t = db_get_task(&db, &task.id).unwrap().unwrap();
     assert_eq!(t.status, TaskStatus::Done);
     assert_eq!(t.result.as_deref(), Some("全部完成"));
 
     // list：新任务 created_at 更晚，应排在前面
-    let ts2 = now();
+    let ts2 = crate::clock::now_rfc3339();
     let t2 = Task {
         id: "ap-test-0002".into(),
         cwd: r"D:\tmp\demo2".into(),
@@ -120,7 +120,7 @@ fn 失败与取消任务也写结果文件() {
     let data = std::env::temp_dir().join(format!("coder-autopilot-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     std::env::set_var("CODER_DATA_DIR", &data);
-    let ts = now();
+    let ts = crate::clock::now_rfc3339();
     let mk = |id: &str, status: TaskStatus, result: Option<&str>, error: Option<&str>| Task {
         id: id.into(),
         cwd: r"D:\tmp\demo".into(),
@@ -304,7 +304,7 @@ async fn 取消竞态_执行中取消不被done覆盖() {
     let state = crate::test_support::state_with_dir(&data);
     ensure_schema(&state.db).unwrap();
     let db = state.db.clone();
-    let ts = now();
+    let ts = crate::clock::now_rfc3339();
     let task = Task {
         id: "ap-cancelrace".into(),
         cwd: r"D:\tmp\demo".into(),
@@ -330,7 +330,7 @@ async fn 取消竞态_执行中取消不被done覆盖() {
             let cancel_one = |id: &str| {
                 if let Some(mut t) = db_get_task(&db, id).unwrap() {
                     t.status = TaskStatus::Cancelled;
-                    t.updated_at = now();
+                    t.updated_at = crate::clock::now_rfc3339();
                     let _ = db_save_task(&db, &t);
                 }
             };
@@ -352,7 +352,7 @@ async fn 取消竞态_执行中取消不被done覆盖() {
     );
 
     // 失败路径同样不得覆盖取消（旧实现：失败路径以 failed 覆盖 cancelled）
-    let ts2 = now();
+    let ts2 = crate::clock::now_rfc3339();
     let task2 = Task {
         id: "ap-cancelrace-fail".into(),
         cwd: r"D:\tmp\demo".into(),

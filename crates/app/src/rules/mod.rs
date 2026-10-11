@@ -149,7 +149,7 @@ fn read_rule(path: &Path, file_name: &str, is_agents: bool) -> Option<Rule> {
     match std::fs::read(path) {
         Ok(bytes) => {
             // 二进制文件（含 NUL）不注入，避免污染提示词
-            if bytes[..bytes.len().min(8192)].contains(&0) {
+            if crate::text::looks_binary(&bytes) {
                 tracing::warn!("规则文件 {file_name} 疑似二进制，已跳过");
                 return None;
             }

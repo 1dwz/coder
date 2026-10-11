@@ -99,7 +99,7 @@ fn read_identity(path: &Path) -> Option<String> {
         }
     };
     // 残留 NUL 视为二进制，不作为身份文本
-    if bytes[..bytes.len().min(8192)].contains(&0) {
+    if crate::text::looks_binary(&bytes) {
         tracing::warn!("身份文件疑似二进制，已忽略: {}", path.display());
         return None;
     }

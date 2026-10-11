@@ -1009,7 +1009,7 @@ fn 并发创建活跃run只有一个成功() {
                         .execute(
                             "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
                              VALUES(?1, ?2, ?3, NULL, NULL, NULL, 'pending', NULL, NULL, ?4, ?4, NULL)",
-                            rusqlite::params![format!("race-old-{i}"), sid, format!("旧任务{i}"), now()],
+                            rusqlite::params![format!("race-old-{i}"), sid, format!("旧任务{i}"), crate::clock::now_rfc3339()],
                         )
                         .is_ok()
                 })
@@ -2218,7 +2218,7 @@ fn 旧库工具图片重新打开时归位并回收() {
 
 /// 回归护栏：重命名会话**不得**改变它在侧栏列表里的位置。
 ///
-/// 列表按 `updated_at DESC` 排（= 「最近聊过」）。旧实现把改名也 `UPDATE ... updated_at=now()`，
+/// 列表按 `updated_at DESC` 排（= 「最近聊过」）。旧实现把改名也 `UPDATE ... updated_at=crate::clock::now_rfc3339()`，
 /// 于是「给一条三个月前的会话补个标题」会整条顶到列表最前 —— 用户没做任何事却重排了列表。
 /// 变异验证：给 `rename_session` 加回 `updated_at=?3` → 本用例失败。
 #[test]
@@ -2229,7 +2229,7 @@ fn 重命名会话不刷新活动时间因此不重排列表() {
     let old = db.create_session(r"D:\tmp\demo").unwrap();
     let recent = db.create_session(r"D:\tmp\demo").unwrap();
     // 造出明确的先后：两条都必须是**过去**的时间（2000 / 2001）。
-    // 若把「最近」写成未来（第一版就是写死 2099），改名时 `now()` 仍排在它后面，
+    // 若把「最近」写成未来（第一版就是写死 2099），改名时 `crate::clock::now_rfc3339()` 仍排在它后面，
     // 列表顺序不变 → 无论实现对错都绿，是个假测试。用过去的时刻才能让「改名会不会
     // 刷新 updated_at」这件事在断言里真正可见。
     db.0.lock()
@@ -2337,7 +2337,11 @@ fn 维护单项失败不连坐其余回收() {
         .unwrap()
         .execute(
             "INSERT INTO run_events(run_id, payload, created_at) VALUES(?1, ?2, ?3)",
-            rusqlite::params![run.id, "这不是 JSON {{{ 缺右引号", now()],
+            rusqlite::params![
+                run.id,
+                "这不是 JSON {{{ 缺右引号",
+                crate::clock::now_rfc3339()
+            ],
         )
         .unwrap();
 

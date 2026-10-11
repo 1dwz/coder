@@ -140,7 +140,7 @@ impl Task {
     /// 两个入口（HTTP `POST /tasks` 与 CLI 单任务模式）都要建这条记录，
     /// 两份字面量必须一致——否则两条路径产生的行会在字段默认值上分叉。
     fn pending(cwd: String, input: String) -> Self {
-        let ts = now();
+        let ts = crate::clock::now_rfc3339();
         Self {
             id: new_task_id(),
             cwd,
@@ -157,10 +157,6 @@ impl Task {
 }
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn now() -> String {
-    crate::clock::now_rfc3339()
-}
 
 /// 任务 id：时间戳（含毫秒）+ 进程内单调序号，保证唯一且可读。
 fn new_task_id() -> String {
@@ -408,7 +404,7 @@ pub async fn recover_stale(state: SharedState) {
     let n = state.db.lock().and_then(|conn| {
         conn.execute(
             "UPDATE autopilot_tasks SET status='failed', error='进程重启中断', updated_at=?1 WHERE status='running'",
-            rusqlite::params![now()],
+            rusqlite::params![crate::clock::now_rfc3339()],
         )
         .map_err(anyhow::Error::from)
     });
@@ -464,7 +460,7 @@ fn finalize_task(
 ) -> Task {
     task.status = status;
     task.error = error;
-    task.updated_at = now();
+    task.updated_at = crate::clock::now_rfc3339();
     if let Err(e) = db_save_task(&state.db, &task) {
         tracing::error!("任务 {} 终态保存失败: {e:#}", task.id);
     }
@@ -507,7 +503,7 @@ async fn backoff_with_cancel(db: &Db, task_id: &str, secs: u64) -> bool {
 /// 全程持久化状态与 updated_at，供 HTTP 查询与外部脚本观察进度。
 async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
     task.status = TaskStatus::Running;
-    task.updated_at = now();
+    task.updated_at = crate::clock::now_rfc3339();
     if let Err(e) = db_save_task(&state.db, &task) {
         tracing::error!("任务 {} 状态更新失败: {e:#}", task.id);
     }
@@ -516,7 +512,7 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
     match state.db.create_session(&task.cwd) {
         Ok(s) => {
             task.session_id = Some(s.id);
-            task.updated_at = now();
+            task.updated_at = crate::clock::now_rfc3339();
             if let Err(e) = db_save_task(&state.db, &task) {
                 tracing::error!("任务 {} 会话关联落库失败: {e:#}", task.id);
             }
@@ -559,7 +555,7 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
         };
 
         task.attempts = attempt;
-        task.updated_at = now();
+        task.updated_at = crate::clock::now_rfc3339();
         if let Err(e) = db_save_task(&state.db, &task) {
             tracing::error!("任务 {} 尝试次数落库失败: {e:#}", task.id);
         }
@@ -805,7 +801,7 @@ async fn cancel_task(State(state): State<SharedState>, AxumPath(id): AxumPath<St
             .into_response();
     }
     task.status = TaskStatus::Cancelled;
-    task.updated_at = now();
+    task.updated_at = crate::clock::now_rfc3339();
     if let Err(e) = db_save_task(&state.db, &task) {
         return internal_error("cancel_task_save", &e);
     }

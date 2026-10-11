@@ -539,7 +539,7 @@ fn parse_container(container: &Path, origin: ModeOrigin) -> Result<Mode, String>
 /// 解析单个模式定义文件。`fallback_name` = 容器目录名（`name:` 缺省时用它）。
 fn parse_file(path: &Path, origin: ModeOrigin, fallback_name: &str) -> Result<Mode, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    if bytes[..bytes.len().min(8192)].contains(&0) {
+    if crate::text::looks_binary(&bytes) {
         return Err("疑似二进制".to_string());
     }
     let decoded = crate::tools::encoding::decode_file_bytes(&bytes);

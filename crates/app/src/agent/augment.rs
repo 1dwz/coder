@@ -118,7 +118,7 @@ fn read_file_ref(cwd: &str, rel: &str) -> String {
     }
     match std::fs::read(&path) {
         Ok(bytes) => {
-            if bytes[..bytes.len().min(8192)].contains(&0) {
+            if crate::text::looks_binary(&bytes) {
                 return format!("（{rel} 是二进制文件，不直接注入内容，需要时请用工具处理）");
             }
             // 编码 hook：统一转 UTF-8 + LF 换行符

@@ -119,10 +119,6 @@ pub struct Goal {
 
 static GOAL_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn now() -> String {
-    crate::clock::now_rfc3339()
-}
-
 fn new_goal_id() -> String {
     let seq = GOAL_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("goal-{}-{seq:04}", crate::clock::stamp_millis())
@@ -441,7 +437,7 @@ pub fn start(
         state
             .runs
             .create_with_mode(session_id, &prompt, resolved.effective.as_deref(), None)?;
-    let ts = now();
+    let ts = crate::clock::now_rfc3339();
     let goal = Goal {
         id: new_goal_id(),
         session_id: session_id.to_string(),
@@ -484,8 +480,8 @@ pub fn start(
 fn finish_goal_state(state: &SharedState, goal: &mut Goal, status: &str, reason: Option<&str>) {
     goal.status = status.to_string();
     goal.stop_reason = reason.map(str::to_string);
-    goal.finished_at = Some(now());
-    goal.updated_at = now();
+    goal.finished_at = Some(crate::clock::now_rfc3339());
+    goal.updated_at = crate::clock::now_rfc3339();
     if let Err(e) = db_save_goal(&state.db, goal) {
         tracing::error!(goal = %goal.id, "goal 终态落库失败: {e:#}");
     }
@@ -598,7 +594,7 @@ fn advance(
         }
     };
     goal.current_run_id = Some(run.id.clone());
-    goal.updated_at = now();
+    goal.updated_at = crate::clock::now_rfc3339();
     if let Err(e) = db_save_goal(&state.db, goal) {
         // run 已创建并即将执行，goal 行没写进去：日志必须留痕，否则下一轮 supervise
         // 会拿旧的 current_run_id，goal 停在旧轮上永不再推进（静默卡死）。
@@ -764,7 +760,7 @@ pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> se
     let mut goal = goal;
     goal.finish_claimed = 1;
     goal.report = Some(report.clone());
-    goal.updated_at = now();
+    goal.updated_at = crate::clock::now_rfc3339();
     if let Err(e) = db_save_goal(db, &goal) {
         tracing::error!(goal = %goal.id, "finish_goal 落库失败: {e:#}");
         return serde_json::json!({

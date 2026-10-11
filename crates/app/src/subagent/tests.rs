@@ -641,7 +641,7 @@ fn run_crud_flow() {
     ensure_schema(&db).unwrap();
 
     // insert → get
-    let ts = now();
+    let ts = crate::clock::now_rfc3339();
     let run = SubagentRun {
         id: "sa-test-0001".into(),
         parent_session_id: "parent-1".into(),
@@ -680,7 +680,7 @@ fn run_crud_flow() {
     r.status = RunStatus::Running;
     r.session_id = Some(s.id.clone());
     r.attempts = 1;
-    r.updated_at = now();
+    r.updated_at = crate::clock::now_rfc3339();
     db_save_run(&db, &r).unwrap();
     let mut r = db_get_run(&db, &run.id).unwrap().unwrap();
     assert_eq!(r.status, RunStatus::Running);
@@ -689,7 +689,7 @@ fn run_crud_flow() {
 
     r.status = RunStatus::Done;
     r.result = Some("全部完成".into());
-    r.updated_at = now();
+    r.updated_at = crate::clock::now_rfc3339();
     db_save_run(&db, &r).unwrap();
     let r = db_get_run(&db, &run.id).unwrap().unwrap();
     assert_eq!(r.status, RunStatus::Done);
@@ -713,7 +713,7 @@ fn run_crud_flow() {
     let mut r = r;
     r.status = RunStatus::Failed;
     r.error = Some("全部 3 次尝试均失败".into());
-    r.updated_at = now();
+    r.updated_at = crate::clock::now_rfc3339();
     db_save_run(&db, &r).unwrap();
     let r = db_get_run(&db, &run.id).unwrap().unwrap();
     assert_eq!(r.status, RunStatus::Failed);

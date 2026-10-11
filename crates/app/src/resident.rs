@@ -178,6 +178,10 @@ impl ResidentRegistry {
 }
 
 /// 按字符数截断并补 `…`（UTF-8 安全；未超限时原样返回，不补标记）。
+///
+/// **勿与 [`crate::text::truncate_chars`] 合并**：两者口径差 1——本函数总长上限为 `max`
+/// （取 `max` 个字符再补省略号，结果 max+1），text 版总长不超过 `max`（取 max-1 再补）。
+/// `resident/tests.rs` 有断言依赖本口径，合并会静默改变截断长度。
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
