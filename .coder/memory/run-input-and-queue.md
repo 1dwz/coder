@@ -33,6 +33,17 @@ tool 结果之间，破坏配对，上游以 400「tool calls and tool results d
 `msg_ids` **同步 push**（二者严格等长是项目核心不变量，只改一侧会导致压缩时静默错位）。
 内容过 `augment_user_content`（@文件 / /技能），DB 存原文。
 
+**呈现位置 = 真实时间线（2026-10-11 修，勿回退）**：插入消息作为**普通追加**落库
+（`surface_seq` 为 NULL、按 id 排序），位于「上一轮全部输出之后、下一轮之前」——
+注入点在轮边界，这恰好就是用户插入消息的时刻。旧实现用 `surface_seq` 中值把它锚到
+「最后一条真实 user 消息（首轮提问）之后」（`insert_message_after` /
+`last_user_message_id`，已随本次修复删除；`place_message_after_conn` 保留，仍服务
+`backfill_dangling_tool_results`），后果是任务跑了很多工具轮后插入的纠偏在历史重建时
+**跳到会话顶部**（用户报 bug：插入消息显示在上下文卡片下方）。实时视图的位置由前端
+`insertAnchor`（提交时 block 数）独立负责，与落库顺序无关。护栏：
+`agent::tests::补入消息注入后消息与id表仍等长`（断言 surface_seq 为 NULL 且历史顺序在
+tool 行之后；反向对照：恢复锚定 → 顺序变 `[提问, 插入, 工具…]`、用例红）。
+
 ## 持久化（重启不丢）
 
 - `run_inputs(run_id, content, images, consumed, message_id, created_at)`：内存队列的权威副本。

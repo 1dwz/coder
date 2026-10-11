@@ -1485,6 +1485,10 @@ async fn 补入消息注入后消息与id表仍等长() {
         tool_resp("call_1"),
     ];
     // 与 messages 等长：system / assistant / tool 各有真实 DB 行 id
+    // 另插一条首轮用户提问（run 开始时幂等落库的那条）——旧锚点逻辑据它把插入消息
+    // 表面顺序钉在提问之后，正是本测试要防的回归。
+    db.insert_message(&sid, crate::db::NewMessage::user("原始任务"))
+        .unwrap();
     let a_id = db
         .insert_message(&sid, crate::db::NewMessage::assistant_calls(None, "[]"))
         .unwrap()
@@ -1502,7 +1506,7 @@ async fn 补入消息注入后消息与id表仍等长() {
     std::fs::write(dir.join("note.txt"), "文件内容XYZ").unwrap();
     state
         .runs
-        .request_input(&run.id, &sid, "请改成正则 @note.txt", None, None)
+        .request_input(&run.id, "请改成正则 @note.txt", None)
         .unwrap()
         .expect("活跃 run 应接受输入");
 
@@ -1543,6 +1547,19 @@ async fn 补入消息注入后消息与id表仍等长() {
         "DB 应存原文"
     );
     assert_eq!(msg_ids[3], Some(inserted.id), "id 表应指向该行");
+    // 历史顺序（按 COALESCE(surface_seq, id)）：插入消息必须位于工具结果**之后**，
+    // 即真实时间线位置；回归护栏——旧实现用 surface_seq 锚回首轮提问，中途插入会漂到会话顶部。
+    let hist_ids: Vec<i64> = hist.iter().map(|m| m.id).collect();
+    let input_pos = hist_ids.iter().position(|&id| id == inserted.id).unwrap();
+    let tool_pos = hist_ids.iter().position(|&id| id == t_id).unwrap();
+    assert!(
+        input_pos > tool_pos,
+        "插入消息应排在工具结果之后（真实时间线），实际顺序: {hist_ids:?}"
+    );
+    assert_eq!(
+        inserted.surface_seq, None,
+        "普通追加不写 surface_seq，按 id 落座在轮边界时点"
+    );
     // 工具调用配对未被破坏（补入消息插在 tool 结果**之后**，不在中间）
     assert_paired(&messages);
     // 输入队列已排空（不重复注入）
@@ -1585,7 +1602,7 @@ async fn 补入消息不插在工具调用与结果之间() {
 
     state
         .runs
-        .request_input(&run.id, &sid, "插一句纠偏", None, None)
+        .request_input(&run.id, "插一句纠偏", None)
         .unwrap();
     assert!(inject_pending_inputs(
         &state,

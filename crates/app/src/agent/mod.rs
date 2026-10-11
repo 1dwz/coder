@@ -303,8 +303,6 @@ async fn run_dispatch(
                         id: r.id,
                         content: r.content,
                         images: r.images,
-                        // 重启恢复时锚点已无从得知；注入点自己定位到末尾真实用户消息。
-                        anchor_message_id: None,
                     })
                     .collect(),
             );
@@ -2351,15 +2349,11 @@ fn inject_pending_inputs(
 ) -> bool {
     let pending = sink.take_inputs();
     for input in pending {
-        // 落位（模拟用户输入）：插在用户当时提交的那条提问**之后**，落在本回合输出之前，
-        // 而不是因 id 自增漂到回合末尾。锚点缺省时定位到本会话最后一条真实用户消息。
-        let anchor = match input.anchor_message_id {
-            Some(a) => Some(a),
-            None => state.db.last_user_message_id(session_id).unwrap_or(None),
-        };
-        let msg = state.db.insert_message_after(
+        // 落位：此刻处于轮边界（上一轮的全部消息已落库、下一轮尚未开始），
+        // 作为普通消息追加（surface_seq 为空、按 id 排序）即精确落在真实时间线位置——
+        // 上一轮输出之后、下一轮输出之前。既不会漂到任务末尾之后，也不会锚回首轮提问顶部。
+        let msg = state.db.insert_message(
             session_id,
-            anchor,
             NewMessage {
                 kind: Some(INPUT_MESSAGE_KIND),
                 ..NewMessage::user(&input.content).with_images(input.images.as_deref())

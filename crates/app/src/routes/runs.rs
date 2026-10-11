@@ -44,8 +44,8 @@ pub(super) struct InputReq {
 /// 与既有协作式取消同一节奏，代价是延迟一个 LLM 轮次，收益是注入点永远安全
 /// （不会插进 assistant(tool_calls) 与其结果之间，破坏配对）。
 ///
-/// 落位：插入消息按「插入当下已渲染到的位置」定位（`messages.surface_seq`），
-/// 而不是因为 id 自增漂到回合输出之后——与用户界面所见一致。
+/// 落位：消息在轮边界作为**普通追加**落库（按 id 排序），因此它位于插入时刻
+/// 「上一轮全部输出之后、下一轮之前」的真实时间线位置，不会漂到会话顶部。
 ///
 /// 返回 202 `{ input }`；run 不存在或已终态 → 409（调用方应改用 `POST /api/chat`）。
 ///
@@ -60,20 +60,15 @@ pub(super) async fn input_to_run(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    // 会话 id 必须来自 run 本身（run 的归属会话，而非调用方声称的会话）；
-    // 锚点由运行层按 session 定位（None → 本会话最后一条真实用户消息）。
-    let session_id = match state.db.get_run(&run_id) {
-        Ok(Some(r)) => r.session_id,
+    // run 行必须存在（不存在 → 404）；是否还活跃由 request_input 判（无活跃 entry → 409）。
+    match state.db.get_run(&run_id) {
+        Ok(Some(_)) => {}
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "任务不存在"),
         Err(e) => return server_err(e),
-    };
-    let run = state.runs.request_input(
-        &run_id,
-        &session_id,
-        &req.content,
-        images_json.as_deref(),
-        None,
-    );
+    }
+    let run = state
+        .runs
+        .request_input(&run_id, &req.content, images_json.as_deref());
     match run {
         Ok(Some(input)) => (StatusCode::ACCEPTED, Json(input)).into_response(),
         Ok(None) => (

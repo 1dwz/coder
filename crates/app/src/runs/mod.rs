@@ -32,9 +32,6 @@ pub struct PendingInput {
     pub id: i64,
     pub content: String,
     pub images: Option<String>,
-    /// 插入锚点：插入当下「本轮用户消息」的 messages.id。
-    /// agent 据此把插入消息落在回合输出**之前**（不再因为 id 自增漂到下方）。
-    pub anchor_message_id: Option<i64>,
 }
 
 /// 活跃任务的内存状态：出向广播 + 取消信号 + 入向输入队列。
@@ -194,19 +191,16 @@ impl RunManager {
     /// 决定拒绝（任务已结束，应改用普通提交）或走别的路径；此时不入库，避免留下永远
     /// 无法被消费的孤儿输入。
     ///
-    /// `anchor_message_id` 为插入锚点（插入当下「本轮用户消息」的 messages.id）；
-    /// 为 None 时退回「本会话最后一条真实用户消息」（重试/刷新后重建时使用）。锚点
-    /// 仅影响**呈现位置**，不影响注入时机。
+    /// 呈现位置不在这里决定：消息在轮边界作为普通消息追加落库（`surface_seq` 为空、
+    /// 按 id 排序），因此它自然落在「上一轮全部输出之后、下一轮之前」的真实时间线位置。
     ///
     /// 多条待生效输入按提交顺序排队，并在轮边界按 FIFO 顺序注入。
     /// 调用方若需要幂等重试，应使用请求层的请求标识避免重复提交。
     pub fn request_input(
         &self,
         run_id: &str,
-        session_id: &str,
         content: &str,
         images: Option<&str>,
-        anchor_message_id: Option<i64>,
     ) -> anyhow::Result<Option<RunInput>> {
         // 先确认活跃，再落库：反过来会留下无主输入（任务已结束时没人消费）
         let inbox = {
@@ -215,12 +209,6 @@ impl RunManager {
                 Some(e) => e.inbox.clone(),
                 None => return Ok(None),
             }
-        };
-        // 锚点：调用方未给就定位到本会话最后一条真实用户消息（排除已插入的 input 行，
-        // 使连续插入始终挂靠同一条原始提问，而不是叠在上一条插入下面）
-        let anchor = match anchor_message_id {
-            Some(a) => Some(a),
-            None => self.db.last_user_message_id(session_id)?,
         };
         let mut q = inbox.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() as i64 >= crate::db::Db::MAX_INPUTS_PER_RUN {
@@ -234,7 +222,6 @@ impl RunManager {
             id: input.id,
             content: content.to_string(),
             images: images.map(String::from),
-            anchor_message_id: anchor,
         });
         Ok(Some(input))
     }

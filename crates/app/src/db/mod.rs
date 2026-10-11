@@ -71,8 +71,12 @@ pub const CONTEXT_MESSAGE_KIND: &str = "context";
 
 /// 运行中补入消息的种类标记（`messages.kind`）：任务执行期间由用户插入的「纠偏/补充」user 消息。
 ///
-/// 与上下文段一样是**结构化判据**，前端据此把该类消息渲染成「已插入当前任务」的样式；
+/// 与上下文段一样是**结构化判据**，前端据此把该类消息渲染成「任务执行中插入」的样式；
 /// 与普通 user 消息的唯一区别就是这个标记，模型侧完全按普通 user 消息处理。
+///
+/// **呈现位置 = 真实时间线**：消息在轮边界作为普通追加落库（`surface_seq` 为空、按 id 排序），
+/// 位于「上一轮全部输出之后、下一轮之前」；实时视图则由前端按插入时刻的 block 锚点定位
+/// （`insertAnchor`）。不得再用 surface_seq 把它锚回首轮提问——那会让中途纠偏显示在会话顶部。
 pub const INPUT_MESSAGE_KIND: &str = "input";
 
 /// 工具返回的图片所补写的那条 user 消息（`messages.kind`）。
@@ -517,8 +521,9 @@ fn parse_tool_call_ids(raw: &str) -> Option<Vec<(String, String, String)>> {
 
 /// 把消息放到 `anchor_id` 之后（表层顺序取锚点与后继的中值）。
 ///
-/// 从 [`Db::place_message_after`] 抽出，使其可在**已持有事务**的调用点复用
+/// 自由函数而非 `Db` 方法：使其可在**已持有事务/连接**的调用点复用
 /// （事务与 `Connection` 同接口，但类型不同，无法直接传递 `&self`）。
+/// 当前唯一消费者是 `backfill_dangling_tool_results`（占位 tool 结果行原位落座）。
 /// 锚点不存在 / 不属于该会话时不做任何改动（保持普通追加语义）。
 fn place_message_after_conn(
     conn: &Connection,
@@ -1084,8 +1089,8 @@ impl Db {
     /// 或 `run_exec` 与 GET 并发）会各自扫出同一缺口、各自插入一遍，同一 call_id 得到
     /// 多条占位行。单事务下第二个调用看到的是已补写的行，自然幂等。
     ///
-    /// 补写的占位行按 `surface_seq` 中值鎢定在声明它的 assistant 之后（与
-    /// [`Db::insert_message_after`] 同一算法），保证展示顺序不依赖 id；忽略已被压缩取代
+    /// 补写的占位行按 `surface_seq` 中值鎢定在声明它的 assistant 之后（经
+    /// [`place_message_after_conn`]），保证展示顺序不依赖 id；忽略已被压缩取代
     /// （`superseded_by` 非空）的声明——那段历史不再进上下文，补写只会制造游离 tool 行。
     ///
     /// 返回补写的条数。
@@ -1684,88 +1689,6 @@ impl Db {
             conn.prepare("SELECT session_id, COUNT(*) FROM run_queue GROUP BY session_id")?;
         let it = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
         Ok(it.collect::<Result<_, _>>()?)
-    }
-
-    /// 在**指定 id 之后**插入一条消息（表层顺序 = 锚点顺序 + 0.5），使「模拟用户输入」
-    /// 的插入消息落在当时已经渲染到的位置上，而非因为 id 自增而漂到当前回合输出的下方。
-    ///
-    /// 与压缩检查点同一套 `surface_seq` 机制（见 [`Message::surface_seq`]）：排序一律
-    /// `ORDER BY COALESCE(surface_seq, id)`，因此取锚点与后继的中间值即可原位落座，
-    /// 不依赖 id 顺序。层层插入会得到 2.5 / 3.25 这类严格递增值，天然保持先后次序。
-    ///
-    /// 锚点为 `None`（调用方不知道位置）时退化为普通追加（`surface_seq` 为 NULL，按 id 排）。
-    pub fn insert_message_after(
-        &self,
-        session_id: &str,
-        after_message_id: Option<i64>,
-        msg: NewMessage<'_>,
-    ) -> anyhow::Result<Message> {
-        let inserted = self.insert_message(session_id, msg)?;
-        let Some(anchor) = after_message_id else {
-            return Ok(inserted);
-        };
-        self.place_message_after(session_id, inserted.id, anchor)?;
-        self.get_message(inserted.id)
-    }
-
-    /// 把已存在的消息放到 `anchor_id` 之后（表层顺序取锚点与后继的中值）。
-    ///
-    /// 锚点不存在 / 不属于该会话时不做任何改动（保持普通追加语义）。
-    fn place_message_after(
-        &self,
-        session_id: &str,
-        message_id: i64,
-        anchor_id: i64,
-    ) -> anyhow::Result<()> {
-        let conn = self.lock()?;
-        place_message_after_conn(&conn, session_id, message_id, anchor_id)
-    }
-
-    /// 按 id 取单条消息（插入后回读，使返回的行带上 `surface_seq`）。
-    ///
-    /// 找不到该 id 时返回 `Err`（此前返回 `Result<Option<..>>`，调用方须自行解包）。插入后
-    /// 回读必然命中，因此「查不到」对调用方等同异常，用 `anyhow` 报出比 `Ok(None)` 更省调用点。
-    pub fn get_message(&self, id: i64) -> anyhow::Result<Message> {
-        self.lock().and_then(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, session_id, role, content, tool_calls, tool_call_id, tool_name, tool_args, tool_result,
-                        prompt_tokens, completion_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
-                        superseded_by, compacted_at, surface_seq, images, kind, created_at
-                 FROM messages WHERE id=?1",
-            )?;
-            let mut rows = stmt.query_map([id], row_to_message)?;
-            rows.next()
-                .transpose()?
-                .ok_or_else(|| anyhow::anyhow!("未找到 id={id} 的消息"))
-        })
-    }
-
-    /// 会话内最后一条**真实用户消息**的 id（不含插队注入的输入消息）。
-    ///
-    /// 供 `POST /api/runs/:id/input` 在插入当下定位「本轮用户输入」，使插入消息
-    /// 落位在本回合输出之前（与用户界面所见一致）。排除 `kind='input'`：连续插入时
-    /// 锚点必须始终是那条原始提问，否则第二条会漂到第一条下方。
-    pub fn last_user_message_id(&self, session_id: &str) -> anyhow::Result<Option<i64>> {
-        let conn = self.lock()?;
-        let v = conn
-            .query_row(
-                "SELECT MAX(COALESCE(surface_seq, CAST(id AS REAL))) FROM messages
-                 WHERE session_id=?1 AND role='user' AND (kind IS NULL OR kind <> ?2)",
-                rusqlite::params![session_id, INPUT_MESSAGE_KIND],
-                |r| r.get::<_, Option<f64>>(0),
-            )
-            .optional()?
-            .flatten();
-        let Some(seq) = v else { return Ok(None) };
-        let id: i64 = conn.query_row(
-            "SELECT id FROM messages WHERE session_id=?1 AND role='user'
-               AND (kind IS NULL OR kind <> ?2)
-               AND ABS(COALESCE(surface_seq, CAST(id AS REAL)) - ?3) < 0.0001
-             ORDER BY id DESC LIMIT 1",
-            rusqlite::params![session_id, INPUT_MESSAGE_KIND, seq],
-            |r| r.get(0),
-        )?;
-        Ok(Some(id))
     }
 
     /// 删除某 run 所有**未确认**（尚未回填 `message_id`）的待插入输入。
