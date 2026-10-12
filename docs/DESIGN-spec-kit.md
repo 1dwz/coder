@@ -102,7 +102,7 @@
 
 | 面 | 内容 |
 |---|---|
-| 载体 | `crates/app/resources/speckit/{README.md,workflow.md,UPSTREAM.json,templates/*.md,commands/*.md}`（`crate::spec_kit` 的 `FILES` 表内嵌） |
+| 载体 | `crates/app/resources/speckit/{README.md,workflow.md,UPSTREAM.json,LICENSE,templates/*.md,commands/*.md}`（`crate::spec_kit` 的 `FILES` 表内嵌） |
 | 本机层 | `<数据目录>/spec-kit/`（启动时 `spec_kit::sync_layer` 逐文件同步；`_meta.json` 记账） |
 | 端点 | `GET /api/spec-kit`（读数）、`POST /api/spec-kit/update`（刷新模板；全失败 = 502） |
 | 指令 | `resources/prompt/mode/default.md`（默认模式 system 的第一部分） |
@@ -113,7 +113,7 @@
 
 - **只刷新模板**：`POST /api/spec-kit/update` 拉的是上游 `templates/*.md` 五份。
   `workflow.md` / `commands/` 是 coder 自写口径，**不随上游刷新**（上游同名文件服务另一套 harness，
-  拉过来将与模式指令冲突）。要改它们就改本机层同名文件，或等 coder 版本升级。
+  拉过来将与模式指令冲突）；`LICENSE` 也不在刷新面（上游许可不随模板版本漂移）。要改它们就改本机层同名文件，或等 coder 版本升级。
 - **上游文件清单是固定表**（`spec_kit::UPSTREAM_TEMPLATES`）：上游新增模板不会自动进来，
   需要一次代码改动——「新增的文件要不要进流程」是设计决定，不是拉取决定。
 - **不内置脚本与钩子**（见 §2.3）：因此本项目不声称与上游 CLI 100% 等价。

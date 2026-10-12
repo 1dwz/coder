@@ -155,6 +155,7 @@ const FILES: &[(&str, &str)] = &[
         "UPSTREAM.json",
         include_str!("../resources/speckit/UPSTREAM.json"),
     ),
+    ("LICENSE", include_str!("../resources/speckit/LICENSE")),
 ];
 
 /// 上游逐字模板清单：**唯一的可刷新面**（`workflow.md` / `commands/` 是 coder 自写口径，
@@ -170,6 +171,18 @@ pub const UPSTREAM_TEMPLATES: &[&str] = &[
     "templates/constitution-template.md",
     "templates/checklist-template.md",
 ];
+
+/// 上游**内容**的许可文件（`LICENSE`）：`templates/*.md` 是上游逐字快照，
+/// 再分发必须随附许可与版权声明（MIT 的硬要求）。
+///
+/// 它**不在刷新面**：上游许可不会随模板一起变，而「刷新时把那份许可也覆盖一遍」
+/// 只会把一份与本仓版权信息无关的文件跟着上游漂移。
+///
+/// 非测试构建下无调用方（生产侧只需 `FILES` 里有它，许可就会随启动同步落盘）；
+/// 保留下来的理由是它把「哪些文件是上游逐字内容」这条口径写成了可执行断言——
+/// `template` 前缀与 `LICENSE` 之外的正文都不得含反斜杠，而 `LICENSE` 不得进刷新面。
+#[allow(dead_code)]
+const LICENSE_FILE: &str = "LICENSE";
 
 /// 上游快照的出处记录（`UPSTREAM.json` 的解析结果，内置那份的 pin）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -708,6 +721,7 @@ mod tests {
             "workflow.md",
             "README.md",
             "UPSTREAM.json",
+            LICENSE_FILE,
             "commands/specify.md",
             "commands/converge.md",
             "commands/bugfix.md",
@@ -719,13 +733,23 @@ mod tests {
             assert!(embedded(rel).is_some(), "上游清单里的 {rel} 不在内嵌表里");
         }
         // coder 自写的说明与细则一律用正斜杠：它们要被模型与人在 Windows 上照抄，
-        // 反斜杠会变成转义歧义（上游逐字模板不受此约束，不参与本断言）。
+        // 反斜杠会变成转义歧义（上游逐字模板与 LICENSE 不受此约束，不参与本断言）。
         for (rel, body) in FILES
             .iter()
-            .filter(|(rel, _)| !rel.starts_with("templates/"))
+            .filter(|(rel, _)| !rel.starts_with("templates/") && *rel != LICENSE_FILE)
         {
             assert!(!body.contains('\\'), "{rel} 含反斜杠——路径一律写正斜杠");
         }
+        // 再分发上游逐字内容必须随附其许可（MIT 的硬要求），且许可不得被当成「待刷新」的模板。
+        let license = embedded(LICENSE_FILE).expect("必须内置上游 LICENSE");
+        assert!(
+            license.contains("MIT License"),
+            "LICENSE 不是 MIT：{license}"
+        );
+        assert!(
+            !UPSTREAM_TEMPLATES.contains(&LICENSE_FILE),
+            "LICENSE 不得进刷新面（它不随模板版本漂移）"
+        );
         let embedded_templates: Vec<&&str> = FILES
             .iter()
             .map(|(rel, _)| rel)

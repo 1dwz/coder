@@ -12,7 +12,7 @@
   `specs/NNN-短名/{spec,plan,tasks}.md`、`research.md`、`data-model.md`、`contracts/`、`quickstart.md`、
   `checklists/`、`bugs/<短名>.md`）、阶段门禁（constitution → specify → plan → tasks → implement ⇄ converge）
   与一条窄通道（改动只落一处 + 不新增对外行为 + 一条命令可回退时，仍要短版 `spec.md` + 单条 `tasks.md`）。
-- **细则与模板不在 system 里**：内置快照 18 个文件 = 5 份上游逐字模板（`templates/*.md`）+
+- **快照 19 个文件**：5 份上游逐字模板（`templates/*.md`）+ 上游 `LICENSE`（MIT，再分发要求随附）+
   `workflow.md`（总纲）+ 10 个 `commands/*.md`（constitution / specify / clarify / plan / tasks /
   analyze / implement / converge / checklist / bugfix）+ `README.md` + `UPSTREAM.json`。
   模型从**首轮上下文**拿到本机路径后按需 `read_file`。
