@@ -67,6 +67,11 @@ export function finalizeAssistantContent(rendered, queued, authoritativeText) {
  *
  * 纯函数，返回新数组（不修改入参），便于单测与 React 状态更新使用。
  *
+ * `pending`（「已提交，等待生效」的补入输入）也一并清掉：终态事务
+ * （`db::finish_run`）会把未注入的 `run_inputs` 补写成 `messages(kind='input')` 行再删副本，
+ * 因此回合结束后库里它已经是**一条真实消息**。不清就会出现「实时视图说『等待生效』、
+ * F5 后说『已插入』」的同一条消息两种说法。
+ *
  * @param {Array} messages
  * @param {number} index 目标下标（-1 表示不写入内容，仅清标记）
  * @param {string} finalContent
@@ -80,6 +85,9 @@ export function applyFinalize(messages, index, finalContent) {
       streaming: false,
       running: m.role === 'tool' ? false : m.running,
       mid_turn: false,
+      // 终态后它必定已是 DB 里的真实消息（见上文），二档归一到「已插入」
+      pending: false,
+      inserted: m.pending || m.kind === 'input' ? true : m.inserted,
     }
     if (i === index && typeof finalContent === 'string' && finalContent.length > 0) {
       return { ...cleared, content: finalContent }

@@ -70,6 +70,10 @@ test('mergePendingInputs：标记待生效输入且不重复已有消息', () =>
   assert.equal(result[1].pending, true)
   assert.equal(result[1].content, '待生效')
   assert.equal(existing[0].pending, undefined)
+  // 必须同时打 `mid_turn`：它们是**本轮之后**的上下文（真正生效要等下一次轮边界）。
+  // 不标记的话 `ThreadPane` 会把最后一条当成「本轮用户输入」，本轮已产生的输出被截断在它之前，
+  // 而 DB 里它明明排在那一轮输出之后。
+  assert.equal(result[1].mid_turn, true, '不打 mid_turn 会把本轮输出截断在它之前')
 })
 
 test('mergePendingInputs：空输入保持原数组引用', () => {

@@ -29,6 +29,20 @@
 （调用 `inject_pending_inputs`）。**绝不可插在工具轮中间**——那会插进 assistant(tool_calls) 与
 tool 结果之间，破坏配对，上游以 400「tool calls and tool results do not match」拒收。
 
+**收尾边界也必须注入（2026-10-12 修，勿回退）**：`inject_before_finish!` 宏在三个「成功收尾」
+出口（工具轮的 `last_finish_summary` / `last_goal_report`、以及 `finish_nudge_retried` 用尽后
+按正文收尾）之前再查一次 `sink.has_pending_inputs()`，有则注入并 `continue`。
+
+- 为什么必需：模型的收尾声明与用户的插入可能落在**同一轮**——「上一轮 LLM 请求完成之后」
+  与「任务结束之前」在时间上是同一个点。只认循环顶那个注入点，这批输入就落在「从未进过模型
+  上下文、也不再有轮边界」的夹缝里：界面已按「已插入」呈现，模型却从未看到它（静默失效）。
+- 不会死循环：每条输入只被消费一次（`take_inputs` 真删除），条数上限 `Db::MAX_INPUTS_PER_RUN`。
+- 取消优先：`sink.cancelled()` 时不再开新轮，那批输入按 `finish_run` 的既有路径转为
+  `messages(kind='input')` 行留在历史里（用户主动停止，本就不该再跑）。
+- 护栏：`agent::tests::收尾边界到达的补入输入仍会被注入`（用闸门把「请求在飞」做成确定窗口，
+  `stub_llm_gated`）。**反向对照**：把宏里的 `if` 改成 `if false` → 该用例在
+  「必须再开一轮」那条断言变红（实测 left=1 right=2）。
+
 注入行为与首轮 user 消息完全同构：`insert_message` 落库（`kind='input'`）+ `messages` 与
 `msg_ids` **同步 push**（二者严格等长是项目核心不变量，只改一侧会导致压缩时静默错位）。
 内容过 `augment_user_content`（@文件 / /技能），DB 存原文。
@@ -58,15 +72,39 @@ tool 行之后；反向对照：恢复锚定 → 顺序变 `[提问, 插入, 工
 ## 事件与前端
 
 - 新增事件 `input_inserted { message_id, input_id, content, images }`：前端把乐观插入的气泡
-  对齐到真实 message id，避免重放时重复渲染。SSE 上可见其位置确实落在工具边界之后。
-- 前端 `messages` 上另有本地标记：`inserted`（乐观，虚线边框 + 「任务执行中插入」角标）、
-  `mid_turn`（本轮中途插入：不被当作 `lastUser`——否则插入气泡会出现在本轮输出之前，
-  看起来像是它的结果）。回合结束（`handleRunEnd`）清 `mid_turn`。
-- `mid_turn` 消息的**实时渲染定位**：`handleInsert` 记录 `insertAnchor = blocks.length`
-  （插入那一刻已产生的 block 数），渲染时钉在第 anchor 个 block 之后（`midsAfter(n)`），
-  于是它像普通历史消息一样落位在对话流中，本轮其后新产生的 block 接在它下面——
-  而不是统一排到 blocks 末尾（那会让它随 blocks 增长一直漂在底部）。
-  锚点为空或超界（恢复重放后 block 变少）的消息归入 `midsTail` 兜底排在 blocks 之后。
+  对齐到真实 message id。SSE 上可见其位置确实落在工具边界之后。
+- **两档状态必须分开（2026-10-12 修，勿回退）**。界面上的区分就是「模型到底看到了没有」：
+  - `pending`：已落库 `run_inputs`、等轮边界 → 「⏳ 已提交，等待生效」（虚线灰边）；
+  - `inserted`：已并入上下文（只由 `input_inserted` 事件确认）→ 「↩ 任务执行中插入」。
+  旧实现从提交那一刻就打 `inserted`，于是这段**可能长达一整轮 LLM 请求**的等待期里，界面
+  陈述的是一件尚未发生的事。`handleInsert` 现在只打 `pending: true`，`input_inserted` 分支
+  才置 `inserted: true, pending: false`。
+- **`insertAnchor` 必须在 `input_inserted` 那一刻取，不能取提交时**：两者之间隔着一整轮 LLM
+  请求，那一轮产生的 block 在 DB 里排在插入消息**之前**（实测：请求角色序列
+  `system,user,assistant,user,user`）。用旧锚点会让实时视图把这轮输出排在插入气泡**之后**，
+  刷新（按 DB 重建）后又变样——而本仓铁律是「流式期顺序必须与 F5 后一致」。
+  取当下 block 数用 `blocksCountRef`（`handleRunEvent` 是普通函数，闭包捕获的 `blocks` 恒为
+  订阅时那一份）。
+- 重拉必须**继承**运行期标记：`mergeServerHistoryWithInflight` 回填 `mid_turn` / `insertAnchor`,
+  并把正 id 的服务端行一律归一为 `pending: false`（正 id = 真的落成消息了），
+  而**负 id 行仍保持 `pending`**（它是 `mergePendingInputs` 追加的尚未落成消息的补入输入，
+  后端以 `-run_inputs.id` 下发——「在列表里」对它不等于「已落库」）。
+  不补 `mid_turn` → `ThreadPane` 把它当「本轮用户输入」而截断本轮输出；不补 `insertAnchor`
+  → 它漂到 blocks 末尾。护栏：`contextHistory.test.mjs` 四条新用例。
+- 两档状态的转移与落位集中在纯模块 `frontend/src/insertStage.js`（`pendingInsertMessage` /
+  `applyInputInserted`），`App.jsx` 只在 `handleInsert` 与 `input_inserted` 分支各调一次。
+  判据抽出来的理由与 `turnMessages.js` 同：内联在 `.jsx` 里就只能靠静态扫描来守，
+  而「阶段写反」「锚点取错时刻」这类错误静态扫描挡不住。护栏：`insertStage.test.mjs`（10 例）。
+  **反向对照**（两条都实测过）：把 `pendingInsertMessage` 的 `pending` 改成 `inserted` →
+  阶段用例红；把 `applyInputInserted` 的锚点改回 `copy[optimistic].insertAnchor` → 锚点用例红。
+- `mergePendingInputs` 给待生效项同时打 `mid_turn`（它们是**本轮之后**的上下文，见上条同一理由）。
+- 终态 `applyFinalize` 清 `pending` 并置 `inserted`：`db::finish_run` 的终态事务会把未注入的
+  `run_inputs` 补写成 `messages(kind='input')` 行再删副本——回合结束后库里它已是真实消息，
+  不清就出现「实时说『等待生效』、F5 后说『已插入』」。
+- 注入消息落位 = 真实时间线：`input_inserted` 分支里对**没有本地乐观气泡**的情形
+  （另一台设备插入 / 本端刚恢复）也要带上 `insertAnchor`，否则它会漂到 blocks 末尾。
+- `mid_turn` 消息的**实时渲染定位**：`threadPane.jsx` 按 `insertAnchor` 钉在对应 block 之后
+  （`midsAfter(n)`），anchor 为空或超界的归入 `midsTail` 兜底排在 blocks 之后。
 - `handleSend` 收到 409「已有任务在运行」时**自动降级为排队**，这是「依次提交多个任务」的主路径。
 - 输入区按钮：busy 时并列「插入(↩)」+「排队(≡)」+「停止」；空闲时「排队(≡)」+「发送」。
 
@@ -121,6 +159,30 @@ tool 行之后；反向对照：恢复锚定 → 顺序变 `[提问, 插入, 工
 - 切回来 → 恢复；
 - 逐条点 ✕ 撤到空 → 条子消失（证明它真的是由队列驱动的，不是卡住的渲染）。
 - 注意 `wait_until: 'networkidle'` 会超时：会话在跑时 SSE 长连接不断，永远不 idle，用 `'load'`。
+
+## 验证「两档插入状态」的前提：把「请求在飞」做成**外部可控**窗口
+
+两档状态的断言天然依赖一个精确事实：「插入发生在请求在飞期间」。真实上游的响应时间不可控，
+靠 sleep 猜必然间歇失败。可行做法（2026-10-12 实跑）：
+
+1. mock 上游在收到 `/v1/chat/completions` 后**先落盘请求体**，然后就**轮询等一个文件出现**
+   才应答（`.tmp/probe/mock_slow_upstream.ps1` 的 `-HoldUntilFile`，轮询上限 `HoldMaxMs`）；
+2. 脚本等到 `req-001.json` 出现即「请求已在飞」→ 此刻提交插入 → 断言 ① 待生效；
+3. 写 `release.txt` 放行 → 断言 ② 已插入。
+
+界面侧的判据（本轮浏览器实跑，**两档都看了**）：
+- 在飞窗口（`#root` 里有 `.send.stop` 即 busy）：`.msg-user.pending-input` 且角标文案
+  含「等待生效」，**不得**含「任务执行中插入」；
+- 放行后：`.msg-user.inserted` 且角标为「↩ 任务执行中插入」；
+- 实时视图的子节点顺序 = `[提问, 首轮正文, 插入气泡, 下一轮正文]`，与 F5 后**逐项相同**
+  （权威基准是 DB：实测 `/api/sessions/:id/messages` 的 user 行依次是
+  `原始任务(kind=null)`、`纠偏(kind=input)`）；
+- 上游侧旁证：第二次请求的角色序列是 `system,user,assistant,user,user` —— 插入消息在
+  assistant 输出**之后**，证明注入确实发生在轮边界。
+
+真跑 UI 路径（不是页内 fetch）的按键注入：用原生 setter 写 `textarea.value` 再派发 `input`
+事件（React 受控组件必须走 setter，直接赋值 `value` 不触发 `onChange`），再派发
+`KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })`。
 
 ## 易踩的坑
 

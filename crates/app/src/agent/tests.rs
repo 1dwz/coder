@@ -1727,10 +1727,98 @@ async fn 补入消息不插在工具调用与结果之间() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 收尾边界上的补入输入不得被丢弃（真实缺陷回归）。
+///
+/// 「运行中插入」的语义是「加入**本次任务**」，注入点固定在轮边界（上一轮 LLM 请求完成后）。
+/// 而模型恰好会在最后一轮声明收尾（`finish_task`）——此时用户刚提交的纠偏既是「上一轮之后
+/// 到达」也是「最后机会」。旧实现在收尾分支直接 `return`，那批输入就落在「从未进过模型
+/// 上下文、也不再有轮边界」的夹缝里：前端已按「已插入」呈现，模型却从未看到它。
+///
+/// 本用例用闸门把「第一轮请求在飞」做成确定性窗口，在其中投递纠偏，然后断言：
+/// ① 任务没有在那一轮就结束（它必须先消费掉这条纠偏）；
+/// ② 纠偏正文出现在**第二次请求**的上下文里（模型真的看到了它）；
+/// ③ 它作为 `kind='input'` 的消息落库，且排在首轮提问之后（真实时间线）。
+///
+/// 反向对照：把 `inject_before_finish!` 那一步注释掉，②③ 两条同时变红。
+#[tokio::test]
+async fn 收尾边界到达的补入输入仍会被注入() {
+    let (state, dir) = test_state("agent-inject-before-finish");
+    // 闸门：每个请求先挂住，由测试放行 → 「请求在飞」窗口可确定性命中
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let stub = stub_llm_gated(
+        vec![
+            sse_finish_task(None, "第一轮就想收尾"),
+            sse_finish_task(None, "已按纠偏做完"),
+        ],
+        Some(gate.clone()),
+    )
+    .await;
+    point_at_stub(&state, &stub);
+    let (sid, run_id) = session_with_run(&state, &dir, "原始任务");
+
+    let running = spawn_run(state.clone(), run_id.clone(), true);
+
+    // ── 窗口：第一轮请求已抵达上游、尚未返回 ────────────────────────
+    for _ in 0..300 {
+        if !stub.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(stub.requests().len(), 1, "第一轮请求应已在飞");
+    state
+        .runs
+        .request_input(&run_id, "请改成按正则处理", None)
+        .unwrap()
+        .expect("活跃 run 应接受输入");
+
+    // 放行：第一轮回一个「收尾」，此刻纠偏已在 inbox 里
+    gate.add_permits(1);
+    // 任务必须继续跑（去消费那条纠偏）——若在收尾分支直接结束，下面的断言全看不到
+    for _ in 0..300 {
+        if stub.requests().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        stub.requests().len(),
+        2,
+        "收尾轮发现未消费的补入输入时必须再开一轮，而不是直接结束任务"
+    );
+    // ② 模型真的看到了它
+    let sent = stub.contents_of(1, "user");
+    assert!(
+        sent.contains("请改成按正则处理"),
+        "纠偏必须出现在下一轮请求的上下文里: {sent}"
+    );
+    // ③ 落库位置：普通追加（真实时间线），在首轮提问之后
+    let hist = state.db.load_history(&sid).unwrap();
+    let inserted = hist
+        .iter()
+        .find(|m| m.kind.as_deref() == Some(INPUT_MESSAGE_KIND))
+        .expect("应落库 kind=input");
+    assert_eq!(inserted.surface_seq, None, "轮边界追加不写 surface_seq");
+    let ask_pos = hist
+        .iter()
+        .position(|m| m.role == "user" && m.content.as_deref() == Some("原始任务"))
+        .expect("首轮提问应在历史里");
+    let input_pos = hist.iter().position(|m| m.id == inserted.id).unwrap();
+    assert!(input_pos > ask_pos, "纠偏应排在首轮提问之后");
+
+    gate.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("任务必须跑完")
+        .expect("任务不应 panic");
+    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ------------------------------------------------------------------
 // 端到端：假 LLM 服务驱动真实 `run_chat`，验证「任务何时结束」
 // ------------------------------------------------------------------
-//
 // 为什么需要这套装配：`finish_task` 改的是 `run_exec` 主循环的**终止条件**，
 // 单元级断言（`last_finish_summary`）只证明「结果解析对了」，证明不了
 // 「模型只吐正文时任务不会被伪装成 done」。而此前唯一跑通 `run_chat` 的用例
@@ -1776,6 +1864,9 @@ fn sse_body(chunks: &[serde_json::Value]) -> String {
 struct StubShared {
     script: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     requests: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    /// 可选闸门：`Some` 时每个请求先取一个许可再应答，把「请求在飞、尚未返回」
+    /// 做成**确定性窗口**（测试要在这段窗口里投递补入输入，靠 sleep 猜时间不可靠）。
+    gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
 use axum::response::IntoResponse as _;
@@ -1785,6 +1876,10 @@ async fn stub_reply(
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> axum::response::Response {
     st.requests.lock().unwrap().push(body);
+    if let Some(gate) = &st.gate {
+        // 请求已抵达并挂起 → 等测试 `add_permits` 放行。
+        let _ = gate.acquire().await;
+    }
     let sse = st
         .script
         .lock()
@@ -1825,9 +1920,19 @@ impl StubLlm {
 }
 
 async fn stub_llm(script: Vec<String>) -> StubLlm {
+    stub_llm_gated(script, None).await
+}
+
+/// 同 [`stub_llm`]，但可选装一道闸门：装了之后每个请求会**挂住**，直到测试
+/// `add_permits(1)` 放行。用于把「请求在飞」做成可观测、可操作的确定性窗口。
+async fn stub_llm_gated(
+    script: Vec<String>,
+    gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+) -> StubLlm {
     let shared = StubShared {
         script: std::sync::Arc::new(std::sync::Mutex::new(script.into())),
         requests: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        gate,
     };
     let app = axum::Router::new()
         .route("/v1/chat/completions", axum::routing::post(stub_reply))

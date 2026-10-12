@@ -17,6 +17,13 @@
 // 所以这里显式去重：本地那条**已在服务端列表里出现**的（按 id，或按 user 的正文匹配）
 // 就不再追加；只有真正未入库的（正在流式的 assistant）才留在末尾。
 //
+// ## 为什么还要「就地补标记」
+//
+// 重拉回来的行是 **DB 原文**，而 `mid_turn` / `insertAnchor` 只活在内存里：前者决定
+// `ThreadPane` 是否把它当「本轮用户输入」（不跳过的后果是把本轮输出截断在它之前），
+// 后者决定它钉在本轮第几个 block 之后。不补的话，一次重拉就会让插入消息
+// 「换了身份」并从原位置漂走——用户看到的是「内容没变但位置/样式变了」。
+//
 // ## 为什么 user 用「正文相等」而不只比 id
 //
 // 乐观气泡的 id 是本地生成的（`turnId = Date.now()`），与服务端行 id 永不相等；
@@ -38,10 +45,40 @@ export function mergeServerHistoryWithInflight(server, local) {
   // 这里不挡住就会把 null 传进 `.map(<MessageView key={m.id}>)` → 整块白屏。
   const body = (Array.isArray(server) ? server : []).filter((m) => m != null)
   const prev = (Array.isArray(local) ? local : []).filter((m) => m != null)
-  const ids = new Set(body.map((m) => m && m.id).filter((x) => x != null))
+  // 就地补标记：重拉回来的行是 DB 原文，**不带**运行期才有的定位/状态标记
+  // （`mid_turn` 与 `insertAnchor` 都只活在内存里）。丢了 `mid_turn`，这条插入消息会被
+  // `ThreadPane` 当成「本轮用户输入」从而把本轮输出截断在它之后；丢了 `insertAnchor`，
+  // 它会被扔进 `midsTail` 而漂到 blocks 末尾。两者都表现为「重拉一下位置就变了」。
+  const marks = new Map()
+  for (const m of prev) {
+    if (m && m.id != null && (m.mid_turn || m.pending || m.inserted)) marks.set(m.id, m)
+  }
+  const withMarks = body.map((m) => {
+    if (!m) return m
+    // 负 id = `mergePendingInputs` 追加的**尚未落成消息**的补入输入（后端以
+    // `-run_inputs.id` 下发）——它确实在 server 那份列表里，但「在列表里」对它
+    // **不等于**「已落库」。判据只能看 id 符号，不能看「列表里有没有」。
+    if (typeof m.id === 'number' && m.id < 0) {
+      const k = marks.get(m.id)
+      return { ...m, pending: true, inserted: undefined, mid_turn: k?.mid_turn ?? m.mid_turn ?? true }
+    }
+    const k = m.id != null ? marks.get(m.id) : null
+    if (!k) return m
+    return {
+      ...m,
+      // `kind='input'` 由 DB 给（权威）；下面三项只在内存副本里有
+      mid_turn: k.mid_turn ?? m.mid_turn,
+      insertAnchor: k.insertAnchor ?? m.insertAnchor,
+      // 阶段判定以**服务端行为为准**：正 id 的历史行已经落库，
+      // 因此至少是「已插入」（真正的待生效行走上面的负 id 分支）。
+      pending: false,
+      inserted: m.kind === 'input' || k.inserted || undefined,
+    }
+  })
+  const ids = new Set(withMarks.map((m) => m && m.id).filter((x) => x != null))
   // 服务端 user 消息正文（用于认那条被乐观插入的提问；只认非空正文）
   const userTexts = new Set(
-    body
+    withMarks
       .filter((m) => m && m.role === 'user' && typeof m.content === 'string' && m.content.trim())
       .map((m) => m.content),
   )
@@ -53,5 +90,5 @@ export function mergeServerHistoryWithInflight(server, local) {
     return m.role === 'user' && typeof m.content === 'string' && userTexts.has(m.content)
   }
   const inflight = prev.filter((m) => m && (m.streaming || m.running || m.inserted || m.pending) && !isPresent(m))
-  return inflight.length ? [...body, ...inflight] : body
+  return inflight.length ? [...withMarks, ...inflight] : withMarks
 }

@@ -1200,6 +1200,39 @@ async fn run_exec(
     // 整轮限一次，防止模型反复拒绝 finish 时与宿主互相空转。
     let mut finish_nudge_retried = false;
 
+    // 「收尾边界」上仍有**未注入**的补入输入时，先注入再继续本轮，不结束任务。
+    //
+    // 为什么必须有这一步：「运行中插入」的语义是「加入**本次任务**」（要另开一条任务请用
+    // 排队），因此它只能等到「上一轮 LLM 请求完成之后」才注入（注入点见循环顶）——而模型
+    // 恰恰会在这一轮声明收尾。旧实现在这类分支直接 `return`，那批输入就落在「既没进过模型
+    // 上下文、也不再有轮边界」的夹缝里：用户界面已按「已插入」呈现，模型却从未看到它。
+    //
+    // 不会因此死循环：每条输入只被消费一次（`take_inputs` 真删除），条数另有上限
+    // （`Db::MAX_INPUTS_PER_RUN`）。取消请求优先——用户已要求停止时不再开新轮，
+    // 那批输入按既有终态路径（`finish_run` 转为 messages 行）留在历史里。
+    macro_rules! inject_before_finish {
+        () => {
+            if !sink.cancelled() && sink.has_pending_inputs() {
+                if !inject_pending_inputs(
+                    state,
+                    session_id,
+                    &cwd,
+                    &mode,
+                    sink,
+                    &mut messages,
+                    &mut msg_ids,
+                ) {
+                    return None; // DB 故障：以 error 收尾
+                }
+                tracing::info!(
+                    run = %sink.run_id(),
+                    "收尾边界发现未注入的补入输入，已注入并继续本轮任务"
+                );
+                continue;
+            }
+        };
+    }
+
     loop {
         // 每轮 LLM 调用前的自动压缩检查
         if context::needs_compaction(&messages, cfg.context_window, &compaction_cfg) {
@@ -1386,6 +1419,8 @@ async fn run_exec(
                 {
                     return None; // DB 故障：以 error 收尾
                 }
+                // 收尾边界上仍有未注入的补入输入 → 先注入再继续本轮（判据与说明见 `inject_before_finish!`）
+                inject_before_finish!();
                 // finish_goal 优先于 finish_task：模型同轮两者都调时，「整个目标完成」
                 // 是更强的信号（finish_task 只结束本轮，supervise 会再开下一轮——
                 // 而 finish_claimed 已写入，下一轮的 supervise 会直接归档）。
@@ -1566,7 +1601,10 @@ async fn run_exec(
             msg_ids.push(None);
             continue;
         }
-        // 追问过一次，模型仍然只吐正文、不调用 `finish_task` —— **按完成收尾**，不再记 error。
+        // 追问过一次，模型仍然只吐正文、不调用 `finish_task` —— 先注入未消费的补入输入
+        // （那批输入此刻到达就是「最后一轮纠偏」，用户明确期待它生效），没有才按完成收尾。
+        inject_before_finish!();
+        // 追问后模型仍然只吐正文、不调用 `finish_task` —— **按完成收尾**，不再记 error。
         //
         // 为什么改（2026-09-25 实测）：只读模式的两条真实任务都栽在旧行为上。模型给出完整、
         // 正确的结论后被追问，逐字复述同一段正文，于是任务被记成 `error`

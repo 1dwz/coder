@@ -120,6 +120,26 @@ ok('index 为 -1 → 只清标记不写内容（不误写别的消息）', () =>
   assert.equal(out[1].streaming, false)
 })
 
+// 回归：终态后「等待生效」必须归一为「已插入」。
+// 逐字依据：`db::finish_run` 的终态事务会把未注入的 `run_inputs` 补写成
+// `messages(kind='input')` 行再删副本 —— 回合结束后库里它已经是一条真实消息。
+// 不清 `pending` 就会「实时说『等待生效』、F5 后说『已插入』」，同一条消息两种说法。
+ok('终态后 pending 归一为 inserted（否则与 F5 后的说法不一致）', () => {
+  const out = applyFinalize(
+    [
+      { id: 'p1', role: 'user', content: '纠偏', kind: 'input', pending: true, mid_turn: true },
+      { id: 'p2', role: 'user', content: '本地乐观', pending: true },
+      { id: 'n1', role: 'user', content: '普通提问' },
+    ],
+    -1,
+    undefined,
+  )
+  assert.equal(out[0].pending, false, 'pending 必须清掉')
+  assert.equal(out[0].inserted, true, '它已是 DB 里的真实消息 → 显示为「已插入」')
+  assert.equal(out[1].inserted, true, '本地乐观气泡同样归一（终态后它也已落库）')
+  assert.equal(out[2].inserted, undefined, '普通提问不得被标成插入消息')
+})
+
 ok('finalContent 为空串 → 不覆盖已有内容', () => {
   const out = applyFinalize(msgs, 1, '')
   assert.equal(out[1].content, '前半')

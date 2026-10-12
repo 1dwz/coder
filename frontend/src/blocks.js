@@ -42,6 +42,10 @@ export function blockResult(result, status) {
 ///
 /// 待生效项由后端以 `-run_inputs.id` 为 id 下发（负值天然不与任何真实消息 id 相撞，
 /// 避免 React key 冲突导致的 DOM 迁移闪屏）。
+///
+/// 同时给它们打上 `mid_turn`：它们是**本轮之后**的上下文（真正生效要等到下一次轮边界），
+/// 若不标记，`ThreadPane` 会把最后一条当成「本轮用户输入」——那样本轮已产生的输出会被
+/// 截断在它之前，而 DB 里它明明排在那一轮输出之后。
 export function mergePendingInputs(messages, pendingInputs) {
   const base = Array.isArray(messages) ? messages : []
   const pend = Array.isArray(pendingInputs) ? pendingInputs : []
@@ -49,6 +53,6 @@ export function mergePendingInputs(messages, pendingInputs) {
   const existing = new Set(base.map((m) => m.id))
   const pending = pend
     .filter((m) => m && !existing.has(m.id))
-    .map((m) => ({ ...m, pending: true }))
+    .map((m) => ({ ...m, pending: true, mid_turn: true }))
   return pending.length ? [...base, ...pending] : base
 }

@@ -46,6 +46,7 @@ import {
 import { IcoChevronRight, IcoEdit, IcoPlus, IcoSearch, IcoSidebar, IcoSun, IcoMoon } from './icons.jsx'
 import { backfillToolArgs } from './toolCards.jsx'
 import { mergePendingInputs } from './blocks.js'
+import { applyInputInserted, pendingInsertMessage } from './insertStage.js'
 import { shouldClearSessionError } from './sessionScope.js'
 import { McpCard, PluginCard, PluginEditor, LanCard, StorageCard } from './settingsCards.jsx'
 import { PurposeSection, DanglingSection, ModelLibraryList, ModelWizard, ModelDialog } from './settingsCardsModel.jsx'
@@ -204,6 +205,11 @@ export default function App() {
   // Typed UI Block：实时运行期间的统一渲染投影；历史 messages 仍作为 LLM/兼容事实源。
   const [blocks, setBlocks] = useState([])
   const blockSeqRef = useRef(0)
+  // `blocks.length` 的镜像：`handleRunEvent` 是普通函数（不是 useCallback），它被 `subscribeRun`
+  // 的闭包捕获的那一刻，`blocks` 还是订阅时的值（通常是空数组）。而「运行中插入」的气泡
+  // 需要按**当下**已产生的 block 数定位，读 state 会永远拿到 0。故与 `busyRef` 同一手法。
+  const blocksCountRef = useRef(0)
+  blocksCountRef.current = blocks.length
   // 长期目标（goal）的状态机与拉取/开启/停止都在 `useGoal.js`（会话级，含归属判据）。
   // 这里**不再**平铺六个 useState：它们必须在切会话/新建会话/回合结束三处都复位，
   // 平铺时漏一处就留下「上一个会话的目标条」（前端没有编译期检查能发现）。
@@ -2299,24 +2305,12 @@ export default function App() {
     // 若本端没有同名乐观气泡（例如另一台设备插入的），直接追加一条。
     if (ev.type === 'input_inserted') {
       lastEventAtRef.current = Date.now()
-      setMessages((prev) => {
-        const optimistic = prev.findIndex(
-          (m) => m.role === 'user' && (m.inserted || m.pending) && m.content === ev.content,
-        )
-        if (optimistic >= 0) {
-          const copy = [...prev]
-          copy[optimistic] = { ...copy[optimistic], id: ev.message_id, kind: 'input', inserted: false, mid_turn: true }
-          return copy
-        }
-        if (prev.some((m) => m.id === ev.message_id && m.kind === 'input')) return prev
-        const idx = prev.findIndex((m) => m.role === 'assistant' && m.streaming)
-        const item = { id: ev.message_id, role: 'user', content: ev.content, kind: 'input',
-          mid_turn: true, images: ev.images || undefined }
-        if (idx < 0) return [...prev, item]
-        const copy = [...prev]
-        copy.splice(idx, 0, item)
-        return copy
-      })
+      // 落位锚点在**注入这一刻**取（不能用提交时那个）：提交到注入之间隔着一整轮 LLM 请求，
+      // 那一轮产生的 block 在 DB 里排在插入消息**之前**，用旧锚点会让实时视图把这轮输出
+      // 排在插入气泡之后，刷新后又变样。判据与完整说明见 `insertStage.js`。
+      // 读 `blocksCountRef` 而非 `blocks`：本函数是普通函数，闭包捕获的 `blocks` 恒为订阅时那份。
+      const anchorNow = blocksCountRef.current
+      setMessages((prev) => applyInputInserted(prev, ev, anchorNow))
       return
     }
     // 队列中的下一个任务已自动开始：由 handleRunEnd 的队列刷新覆盖（无需专用事件）
@@ -2824,6 +2818,13 @@ export default function App() {
   /// 服务端在「一轮 LLM 请求完成后的边界」注入，因此本轮输出仍会完整呈现，
   /// 新消息从下一轮起出现在上下文里。
   ///
+  /// **两档状态必须分开显示（勿合并）**：
+  /// - 刚提交 → `pending`（「⏳ 已提交，等待生效」）：输入已落库，但 agent 还没走到轮边界，
+  ///   模型**尚未看到它**。这段窗口可能长达一整轮 LLM 请求。
+  /// - 收到 `input_inserted` 事件 → `inserted`（「↩ 任务执行中插入」）：真的并入上下文了。
+  /// 旧实现从提交那一刻就按「已插入」渲染，于是「等待一整轮」这段最长的时间里，界面
+  /// 陈述的是一件尚未发生的事——用户会以为模型已经看到纠偏而它其实还没有。
+  ///
   /// `insertAnchor` 记录**插入那一刻已产生的 block 数**：实时渲染时这条消息被钉在
   /// 第 anchor 个 block 之后（见渲染分支），此后本轮新产生的 block 接在它**下面** ——
   /// 于是它像一条普通历史消息一样落位在对话流中，而不是随 blocks 增长一直漂在底部。
@@ -2833,22 +2834,21 @@ export default function App() {
     if (!runId) return
     const { contentWithRefs, images: pendingImages } = composeContent()
     const localId = `i-${Date.now()}`
-    // 乐观插入：立刻在对话流里显示这条消息（marked inserted），SSE 的 input_inserted
-    // 事件到达后替换为真实 message id，避免重放时重复渲染两条。
-    // `mid_turn` 标记它属于本轮之后：真实历史里排在 blocks 之后，不被当成「本轮输入」。
-    const anchor = blocks.length
-    setMessages((m) => [...m, {
-      id: localId, role: 'user', content: contentWithRefs, inserted: true, mid_turn: true,
-      insertAnchor: anchor,
+    // 乐观插入：立刻在对话流里显示这条消息，**标记为待生效**（真正的「已插入」由
+    // `input_inserted` 事件确认，见 `insertStage.js` 的两档说明）。
+    setMessages((m) => [...m, pendingInsertMessage({
+      localId, content: contentWithRefs, anchor: blocks.length,
       images: pendingImages.length ? JSON.stringify(pendingImages) : undefined,
-    }])
+    })])
     setInput(''); setImages([]); setPastes([]); setMention(null); clearNotice()
     if (current.id) delete draftsRef.current[current.id]
     jumpToBottomRef.current = true
     try {
+      // 落库成功只证明「已受理」：id 对齐为了重放去重，阶段仍是 pending
+      // （`input_inserted` 才是「已并入上下文」的唯一信号）。
       const input = await insertRunInput(runId, contentWithRefs, pendingImages)
       setMessages((m) => m.map((x) => (x.id === localId ? {
-        ...x, id: input.message_id || localId, kind: 'input',
+        ...x, id: input.message_id || localId, kind: 'input', pending: true,
       } : x)))
     } catch (e) {
       // 失败（如任务刚结束 → 409）：撤回乐观气泡并提示改用普通发送
