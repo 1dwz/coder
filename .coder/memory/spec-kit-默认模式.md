@@ -29,6 +29,10 @@
 
 ## 反直觉 / 易错
 
+- **注入门的判据是「指令模板」，不是渲染后的 system**：渲染结果里含 `{{project_context}}`
+  展开的 AGENTS.md 与工作区规则，两者中任何一句提到 `spec-kit` 都会误点亮这道门，让
+  minimal / plan / 子代理凭空多出一段默认模式专属上下文（2026-10-13 线上 preview 实测）。
+  守它的用例是 `agent/tests.rs::项目上下文提到快照不得让其他模式拿到快照段`（空工作区测不到）。
 - **`spec-kit` 不是模式名**：没有 `spec` 模式，`GET /api/modes` 仍是 default / minimal（plan 是内部回退）。
   提交 `mode="spec"` → 400。改造的是 `default` 本身。
 - **快照内容不进 `{{project_context}}`、也不进内置规则**：内置规则与工作区规则对所有模式 `inject: full`，

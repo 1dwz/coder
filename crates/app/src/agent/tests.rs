@@ -4880,3 +4880,71 @@ async fn 默认模式走规范驱动开发且不波及其他模式() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **反向对照的真身**：项目上下文（AGENTS.md / 工作区规则）里提到 `spec-kit` 时，
+/// 其它模式**不得**因此拿到快照段。
+///
+/// 2026-10-13 线上实测：注入判据最初读的是**渲染后的 system**，而渲染结果里含
+/// `{{project_context}}` 展开的 AGENTS.md 与工作区规则——本仓 `.coder/rules/系统指令构建.md`
+/// 里有一句提到 `spec-kit`，于是 `GET /api/prompt/preview?name=minimal` 返回的 context
+/// 里凭空多出一段默认模式专属的快照段。此前的用例（用的是空工作区）**测不到**这条路径。
+///
+/// 反向对照（已实测会红）：把 `build_initial_context` 的 `instruction` 参数改回传渲染后的
+/// system（`&system`）而不是指令模板，本用例第二条断言即红。
+#[tokio::test]
+async fn 项目上下文提到快照不得让其他模式拿到快照段() {
+    let _pin = crate::test_support::pin_data_dir("sdd-leak");
+    let dir = crate::test_support::fresh_temp_dir("sdd-leak-ws");
+    let state = crate::test_support::state_with_dir(&dir);
+    let cwd = dir.to_string_lossy().to_string();
+    crate::spec_kit::sync_layer();
+
+    // 两份项目上下文载体（AGENTS.md 全量 + 工作区规则）都写上标记词。
+    std::fs::write(
+        dir.join(crate::rules::AGENTS_FILE),
+        "# 工作区硬约束\n\n细则与模板见 spec-kit 快照，产物放 .specify/ 下。\n",
+    )
+    .unwrap();
+    let rules = dir.join(".coder").join("rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(
+        rules.join("a.md"),
+        "---\ninject: full\n---\n改动 spec-kit 相关流程时先读它自己的 README。\n",
+    )
+    .unwrap();
+
+    // 默认模式：本来就引用了，段照旧在场（证明这道门不是「恒不注入」）。
+    let (_, ctx_default) =
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
+    assert!(
+        ctx_default.contains(crate::spec_kit::CONTEXT_TITLE),
+        "默认模式仍应拿到快照段: {ctx_default}"
+    );
+
+    // 其他形态：指令自己没引用，就一个都不许有。
+    let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
+    let (sys_minimal, ctx_minimal) = build_system_prompt(&cwd, &state, true, &minimal, None).await;
+    assert!(
+        sys_minimal.contains("spec-kit"),
+        "前置条件：共享的项目上下文里确实带着标记词（否则本用例是假绿）: {sys_minimal}"
+    );
+    assert!(
+        !ctx_minimal.contains("## spec-kit 参考快照") && !ctx_minimal.contains(".specify/"),
+        "项目上下文提到 spec-kit 不得让 minimal 拿到快照段: {ctx_minimal}"
+    );
+    let (_, ctx_sub) = build_system_prompt_with_override(
+        &cwd,
+        &state,
+        false,
+        &crate::run_mode::RunMode::Default,
+        Some("你是探索子代理。\n{{env}}\n{{project_context}}\n"),
+        None,
+    )
+    .await;
+    assert!(
+        !ctx_sub.contains("## spec-kit 参考快照"),
+        "子代理类型指令未引用时不得拿到快照段: {ctx_sub}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3194,9 +3194,22 @@ pub async fn build_system_prompt(
     mode: &crate::run_mode::RunMode,
     tool_limit: Option<&[String]>,
 ) -> (String, String) {
-    let system = build_system_text(cwd, mode);
-    let context = build_initial_context(cwd, state, mode, tool_limit, &system).await;
+    let template = mode_template(cwd, mode);
+    let system = render_template(cwd, &template);
+    let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
     (system, context)
+}
+
+/// 把指令模板渲染成 system 全文：替换两个占位符（`{{env}}` / `{{project_context}}`），
+/// 模板没写的那段由 [`crate::prompt_render::fill`] 补在正文之后。
+///
+/// **唯一实现**：[`build_system_prompt`] 与 [`build_system_prompt_with_override`] 共用它，
+/// 因此「预览 == 实际下发」不需要两处保持同步。
+fn render_template(cwd: &str, template: &str) -> String {
+    let env = crate::prompt_render::env_text(cwd);
+    let rules = crate::rules::collect(cwd);
+    let project_context = crate::rules::render_for_prompt(&rules);
+    crate::prompt_render::fill(template, &env, &project_context)
 }
 
 /// 组装首轮 user 消息里的动态上下文段（随工作区变化、不必每轮重发；空串 = 本轮不发该消息）。
@@ -3208,9 +3221,14 @@ pub async fn build_system_prompt(
 /// 极简模式（roster 不含 `use_skill`）也曾列出技能；MCP 段的门还把 `tool_limit` 硬编码成
 /// `None`。三条同源，统一在本函数过这一道门。
 ///
-/// `instruction` 是本轮**实际下发的 system 文本**（模式模板或子代理类型模板，已渲染）：
-/// 需要按「指令是否引用了某项能力」决定注入的段（如 spec-kit 快照）以它为判据，
-/// 因此自定义模式/子代理类型改指令即自动同步，不必在宿主侧再登记一次。
+/// `instruction` 是本轮的**指令模板**（模式模板或子代理类型模板，**未渲染**——不含
+/// `{{env}}` / `{{project_context}}` 展开的共享上下文）：需要按「指令是否引用了某项能力」
+/// 决定注入的段（如 spec-kit 快照）以它为判据，因此自定义模式/子代理类型改指令即自动同步，
+/// 不必在宿主侧再登记一次。
+///
+/// **判据不能用渲染后的 system**（2026-10-13 线上实测）：渲染结果里含 `{{project_context}}`
+/// 展开的 AGENTS.md 与工作区规则，工作区里**任何一句提到 `spec-kit` 的规则**都会点亮这道门，
+/// 于是 minimal / plan / 子代理凭空多出一段默认模式专属的上下文。判据必须只看「作者写的指令」。
 async fn build_initial_context(
     cwd: &str,
     state: &AppState,
@@ -3251,8 +3269,9 @@ async fn build_initial_context(
     }
 
     // spec-kit 参考快照段：**指令引用了它**（默认模式的内置指令就是）且 `read_file` 真会下发时才注入。
-    // 判据用实际下发的 system 文本，而不是模式名——模式/子代理类型定义可被用户按层覆盖，
-    // 那时「还需不需要这段」只有那份指令自己知道；用模式名判，自定义过的指令会拿到一段无关噪音。
+    // 判据用**指令模板**（作者写的那部分），不是模式名、也不是渲染后的 system——
+    // 前者会被用户按层覆盖（那时要不要这段只有那份指令自己知道），后者含共享的项目上下文
+    // （工作区里任何提到 spec-kit 的规则都会误点亮这道门，实测过）。
     if crate::spec_kit::wanted_in_context(instruction)
         && pipeline.check("read_file", "read_file").allowed()
     {
@@ -3286,16 +3305,22 @@ async fn build_initial_context(
 /// 组装 system 文本：模式 / 子代理类型的提示词模板 → 两处占位符替换 + 缺失段补齐。
 ///
 /// 与预览端点**共用同一条装配路径**（`/api/prompt/preview` 直接调它），保证「预览 == 实际下发」。
+/// 组装 system 文本：模式 / 子代理类型的提示词模板 → 两处占位符替换 + 缺失段补齐。
+///
+/// 与预览端点**共用同一条装配路径**（`/api/prompt/preview` 调 [`build_system_prompt`]，
+/// 后者与本函数同经 `mode_template` → `render_template`），保证「预览 == 实际下发」。
+///
+/// **非测试构建下当前无调用方**（生产路径走 [`build_system_prompt`] 的成对装配：
+/// system 与首轮上下文共享同一次 `mode_template` 读取，不会为拿模板多算一遍）。
+/// 保留它是为了让「改完模式指令后单独看一眼 system」这件事有一条不牵上下文段的入口，
+/// 且 `.coder/memory/配置路径与生效方式.md` 与 `modes.rs` 的注释都按这个名字寻址。
+#[allow(dead_code)]
 pub fn build_system_text(cwd: &str, mode: &crate::run_mode::RunMode) -> String {
-    let template = mode_template(cwd, mode);
-    let env = crate::prompt_render::env_text(cwd);
-    let rules = crate::rules::collect(cwd);
-    let project_context = crate::rules::render_for_prompt(&rules);
-    crate::prompt_render::fill(&template, &env, &project_context)
+    render_template(cwd, &mode_template(cwd, mode))
 }
 
 /// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它（**子代理类型自己的
-/// 指令模板**，经 `prompt_render::fill` 替换占位符 + 补齐缺失段）替换 system 全文——类型指令即
+/// 指令模板**，经 [`render_template`] 替换占位符 + 补齐缺失段）替换 system 全文——类型指令即
 /// 子代理的 system，不再拼接注入。
 ///
 /// `tool_limit` 是该子代理类型自己的 `tools` 白名单（主任务传 `None`）：首轮上下文段的
@@ -3312,15 +3337,12 @@ pub async fn build_system_prompt_with_override(
     system_override: Option<&str>,
     tool_limit: Option<&[String]>,
 ) -> (String, String) {
-    let system = match system_override {
-        Some(template) => {
-            let env = crate::prompt_render::env_text(cwd);
-            let rules = crate::rules::collect(cwd);
-            crate::prompt_render::fill(template, &env, &crate::rules::render_for_prompt(&rules))
-        }
-        None => build_system_text(cwd, mode),
+    let template = match system_override {
+        Some(t) => t.to_string(),
+        None => mode_template(cwd, mode),
     };
-    let context = build_initial_context(cwd, state, mode, tool_limit, &system).await;
+    let system = render_template(cwd, &template);
+    let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
     (system, context)
 }
 
