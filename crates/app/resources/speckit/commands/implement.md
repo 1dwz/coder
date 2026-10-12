@@ -1,3 +1,8 @@
+---
+name: implement
+description: 按任务清单逐条实现并验证，留痕在 tasks.md
+when: tasks 定稿后开始写代码/改配置时；或需要回顾「单条任务的闭环怎么做」时
+---
 # 阶段：implement（实现）
 
 **何时**：tasks 定稿（建议先过一遍 `analyze.md`）。

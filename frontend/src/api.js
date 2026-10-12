@@ -154,6 +154,9 @@ export async function getHealth() {
   return body
 }
 export const getSkills = () => api('/api/skills')
+/// 可用命令（内置 + 全局 + 项目级三层层叠）。`cwd` 决定项目级那一层。
+export const getCommands = (cwd = '') =>
+  api(`/api/commands${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
 export const getFiles = (sessionId, q) => api(`/api/files?session_id=${encodeURIComponent(sessionId)}&q=${encodeURIComponent(q || '')}`)
 export const pickWorkspace = () => api('/api/pick-workspace', { method: 'POST', body: '{}' })
 export const newWorkspace = () => api('/api/new-workspace', { method: 'POST', body: '{}' })

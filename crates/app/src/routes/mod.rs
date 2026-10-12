@@ -162,6 +162,9 @@ pub fn router() -> Router<SharedState> {
             post(mcp_plugins::plugin_set_enabled),
         )
         .route("/api/skills", get(list_skills))
+        // 命令（人机双入口的流程指引）：内置 + 全局 + 项目级三层层叠。
+        // 人侧给输入区的 `/` 补全，模型侧给 `use_command` 的清单——同一份数据，不另写一份。
+        .route("/api/commands", get(list_commands))
         .route("/api/files", get(list_files))
         .route("/api/rules", get(list_rules))
         // 子代理类型：清单（含指令正文）+ 单类型详情 + 增删改。
@@ -1362,6 +1365,25 @@ async fn list_skills(State(state): State<SharedState>) -> Response {
     .into_response()
 }
 
+/// 可用命令清单（供输入区 `/` 补全与排查用）。
+///
+/// **不按模式过滤**：本端点回答「这台机器上有哪些命令定义」（人侧补全需要全量，
+/// 与 `/api/skills` 同一取向）；「本轮哪些命令真的可用」由模型侧的首轮上下文段给出，
+/// 它已经过了 `external` 闸门（见 `commands::available`）。两端各按自己的用途给数据，
+/// 而不是让一个端点同时回答两个问题。
+///
+/// 每项带 `when`（触发条件）——它同时是「模型为何能主动路由」的依据，界面上也可展示。
+async fn list_commands(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
+    let cwd = q.cwd.trim();
+    Json(serde_json::json!({
+        "global_dir": crate::commands::global_dir().to_string_lossy().replace('\\', "/"),
+        "project_dir": crate::commands::project_dir(cwd)
+            .map(|p| p.to_string_lossy().replace('\\', "/")),
+        "commands": crate::commands::collect(cwd),
+    }))
+    .into_response()
+}
+
 /// 全部**对外提供**的模式（模式系统）：名称 / 说明 / 是否只读 / 工具 roster（`tools=null` 表示全量）/
 /// 是否会话锁定 / 是否加载外部扩展 / 专属系统指令是否存在 / 派出的子代理跑在哪个模式 /
 /// 定义来源（`source` / `file`）。
@@ -1409,6 +1431,7 @@ async fn list_tools(
     // `routes::tests::工具清单覆盖白名单可列出的全部内置名` 钉住。
     for d in [
         crate::skills::tool_def_def(),
+        crate::commands::tool_def_def(),
         crate::subagent::tool_def_def(),
         crate::agent::mcp_reconnect_tool_def_def(),
         crate::plan::tool_def_def(),

@@ -1,3 +1,8 @@
+---
+name: constitution
+description: 建立或修订项目宪法（跨特性长期有效、可判定的原则）
+when: 项目里还没有 `.specify/memory/constitution.md` 而要走新功能/缺陷修复流程时；或用户明确要求修订宪法条款时
+---
 # 阶段：constitution（项目宪法）
 
 **何时**：本项目第一次走 SDD；或用户明确要求修订宪法。

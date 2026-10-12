@@ -95,7 +95,7 @@ pub async fn preview(
     goal_active: bool,
     tool_limit: Option<&[String]>,
 ) -> Preview {
-    let (candidates, _skills) =
+    let (candidates, _skills, _commands) =
         crate::agent::assemble_tool_defs(state, cwd, allow_subagents, mode, goal_active).await;
     let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit);
     let mut allowed: Vec<serde_json::Value> = Vec::new();

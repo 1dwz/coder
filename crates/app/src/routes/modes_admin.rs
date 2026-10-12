@@ -1752,7 +1752,7 @@ mod tests {
         );
         for name in [crate::preset::DEFAULT, crate::preset::MINIMAL, "only-read"] {
             let mode = crate::run_mode::RunMode::parse_stored(cwd, Some(name)).effective(cwd);
-            let (real, _skills) =
+            let (real, _skills, _commands) =
                 crate::agent::build_tool_defs(&state, cwd, true, &mode, false, None).await;
             let mut real_names: Vec<String> = real.into_iter().map(|d| d.name).collect();
             real_names.sort();

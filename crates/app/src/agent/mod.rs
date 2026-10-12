@@ -603,11 +603,12 @@ async fn build_round_tools(
     goal_active: bool,
     tool_limit: Option<&[String]>,
 ) -> std::sync::Arc<Vec<crate::llm::ToolSchema>> {
-    let (defs, skill_names) =
+    let (defs, skill_names, command_names) =
         build_tool_defs(state, cwd, allow_subagents, mode, goal_active, tool_limit).await;
     state.tool_schema_cache.get_or_build(
         defs,
         &skill_names,
+        &command_names,
         allow_subagents,
         crate::subagent::has_runner(),
     )
@@ -654,11 +655,11 @@ pub(crate) async fn build_tool_defs(
     mode: &crate::run_mode::RunMode,
     goal_active: bool,
     tool_limit: Option<&[String]>,
-) -> (Vec<common::ToolDef>, Vec<String>) {
-    let (mut defs, skill_names) =
+) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
+    let (mut defs, skill_names, command_names) =
         assemble_tool_defs(state, cwd, allow_subagents, mode, goal_active).await;
     crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, tool_limit);
-    (defs, skill_names)
+    (defs, skill_names, command_names)
 }
 
 /// **装配**本轮的工具定义全集（内置 + MCP + 插件 + 条件性内置），**未过任何闸门**。
@@ -676,7 +677,7 @@ pub(crate) async fn assemble_tool_defs(
     allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
     goal_active: bool,
-) -> (Vec<common::ToolDef>, Vec<String>) {
+) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
     // 技能作用域：由模式的 `skills` frontmatter 决定（全局目录 + 模式专属目录，或只留几个名字）。
     // 判据唯一实现在 `skills::resolve_scope`——它同时管住「极简不加载外部」「skills: none」
     // 「skills: [a,b]」三种收窄，且必须与本函数下发给模型的清单、`execute_use_skill` 的执行
@@ -685,6 +686,13 @@ pub(crate) async fn assemble_tool_defs(
     let skill_names: Vec<String> = crate::skills::list_in_dirs(&scope)
         .into_iter()
         .map(|s| s.name)
+        .collect();
+    // 命令清单：与技能同一道外部扩展闸门（`commands::available` 内部判它）。
+    // 与技能的区别：命令不是「只来自磁盘」——内置命令是宿主随版本发布的流程定义，
+    // 因此即使技能目录为空（或外部扩展关闭），默认模式仍有命令可用。
+    let command_names: Vec<String> = crate::commands::available(cwd, mode)
+        .into_iter()
+        .map(|c| c.name)
         .collect();
     let external = external_enabled(cwd, mode);
     let mut defs = state.tools.registered_defs();
@@ -699,13 +707,14 @@ pub(crate) async fn assemble_tool_defs(
     crate::tool_catalog::append_conditional_defs(
         &mut defs,
         &skill_names,
+        &command_names,
         allow_subagents,
         crate::subagent::has_runner(),
         goal_active,
     );
     // **不做任何裁剪**：`apply_pipeline` 由调用方（[`build_tool_defs`]）执行——预览端点要用
     // 过滤前的全集做归因，见本函数文档。
-    (defs, skill_names)
+    (defs, skill_names, command_names)
 }
 
 /// 本轮**可用**的工具名清单（去重排序，确定性输出）。
@@ -721,7 +730,7 @@ async fn collect_available_tool_names(
     goal_active: bool,
     tool_limit: Option<&[String]>,
 ) -> Vec<String> {
-    let (defs, _skills) =
+    let (defs, _skills, _commands) =
         build_tool_defs(state, cwd, allow_subagents, mode, goal_active, tool_limit).await;
     let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
@@ -1159,11 +1168,11 @@ async fn run_exec(
             message_id: Some(message_id),
         });
     }
-    // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能 上下文的增强版
+    // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能/@命令 上下文的增强版
     if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
         if m.content.as_deref() == Some(user_content) {
             let scope = crate::skills::resolve_scope(&state.db, &cwd, &mode);
-            m.content = Some(augment_user_content(&scope, &cwd, user_content));
+            m.content = Some(augment_with_mode(&scope, &mode, &cwd, user_content));
         }
     }
 
@@ -1986,6 +1995,12 @@ async fn execute_tool_round(
                         crate::skills::execute_use_skill(&skill_scope, &args),
                     )
                     .unwrap_or_default()),
+                    // 命令：作用域按**本轮实际运行形态**现算（与下发侧、上下文段同一判据
+                    // `commands::available`）——任务中途用户可能改了项目级命令定义。
+                    Some(name) if name == crate::commands::TOOL_NAME => Ok(serde_json::to_value(
+                        crate::commands::execute(cwd, mode, &args),
+                    )
+                    .unwrap_or_default()),
                     Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
                     Some(name) if name == crate::plan::TOOL_NAME => Ok(crate::plan::execute(&args)),
                     Some(name) if name == crate::finish::TOOL_NAME => {
@@ -2390,7 +2405,7 @@ pub(crate) use manual_compaction::{
 ///
 /// 行为与首轮 user 消息完全一致：`insert_message` 落库 + push 进 `messages`/`msg_ids`，
 /// 因此重启后由 `load_history` 自然重建，不存在「内存有、库里没有」的分叉。
-/// 内容同样过 `augment_user_content`（@文件 / /技能 增强），DB 仍存原文。
+/// 内容同样过 `augment_with_mode`（@文件 / /技能 / /命令 增强），DB 仍存原文。
 ///
 /// 返回 `false` 表示 DB 故障（已 emit error），调用方应终止任务——与其它入库失败路径一致。
 ///
@@ -2430,10 +2445,10 @@ fn inject_pending_inputs(
                 tracing::warn!(run = %sink.run_id(), "回填补入输入关联失败: {e:#}");
             }
         }
-        // 发给模型的是增强版（@文件 / /技能），DB 存原文——与首轮 user 消息的处理一致。
-        // `/技能名` 只能命中本轮作用域内的技能（判据与下发侧同源）。
+        // 发给模型的是增强版（@文件 / /技能 / /命令），DB 存原文——与首轮 user 消息的处理一致。
+        // `/技能名` 只能命中本轮作用域内的技能，`/命令名` 同理（判据与下发侧同源）。
         let scope = crate::skills::resolve_scope(&state.db, cwd, mode);
-        let enhanced = augment_user_content(&scope, cwd, &input.content);
+        let enhanced = augment_with_mode(&scope, mode, cwd, &input.content);
         messages.push(ChatMessage {
             role: "user".into(),
             content: Some(enhanced),
@@ -3085,7 +3100,12 @@ async fn run_mcp_reconnect(state: &AppState, args: &serde_json::Value) -> serde_
     r
 }
 mod augment;
+/// `/命令名` 的人入口：带运行模式的增强版（技能之外还解析命令，见 `augment`）。
+/// `pub(crate)`：测试要从其他模块验「人机双入口读出同一份正文」。
+/// 不关心命令的兼容入口（**测试专用**）：生产路径一律走 [`augment_with_mode`]。
+#[cfg(test)]
 use augment::augment_user_content;
+pub(crate) use augment::augment_with_mode;
 #[cfg(test)]
 pub(crate) use augment::is_skill_token;
 
@@ -3265,6 +3285,22 @@ async fn build_initial_context(
             loadable
                 .iter()
                 .map(|(name, transport)| (name.clone(), transport.clone())),
+        );
+    }
+
+    // 命令清单段：**指令引用了命令机制**且 `use_command` 真会下发时才注入。
+    // 这段是「主动路由」的**唯一依据**：模型只有看到每条命令的 when 触发条件，才可能在没有
+    // 任何斜杠输入的情况下知道「用户这句该走哪条命令」。判据同 spec-kit 段：挂在**指令模板**上
+    // （不是渲染后的 system、也不是模式名），见 `commands::wanted_in_context`。
+    if crate::commands::wanted_in_context(instruction)
+        && pipeline
+            .check(crate::commands::TOOL_NAME, crate::commands::TOOL_NAME)
+            .allowed()
+    {
+        let list = crate::commands::available(cwd, mode);
+        builder.push_context_section(
+            crate::commands::CONTEXT_TITLE,
+            &crate::commands::catalog_text(&list),
         );
     }
 

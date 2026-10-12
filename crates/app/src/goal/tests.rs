@@ -589,13 +589,13 @@ fn 只读状态工具定义无参数且只在目标工具清单出现() {
     );
     // 与 finish_goal 一起进条件性工具清单（goal_active=true 时两者都在）
     let mut defs = vec![];
-    crate::tool_catalog::append_conditional_defs(&mut defs, &[], false, false, true);
+    crate::tool_catalog::append_conditional_defs(&mut defs, &[], &[], false, false, true);
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert!(names.contains(&STATUS_TOOL_NAME));
     assert!(names.contains(&TOOL_NAME));
     // 非 goal 轮两个都不下发
     let mut defs2 = vec![];
-    crate::tool_catalog::append_conditional_defs(&mut defs2, &[], false, false, false);
+    crate::tool_catalog::append_conditional_defs(&mut defs2, &[], &[], false, false, false);
     let names2: Vec<&str> = defs2.iter().map(|d| d.name.as_str()).collect();
     assert!(!names2.contains(&STATUS_TOOL_NAME));
     assert!(!names2.contains(&TOOL_NAME));

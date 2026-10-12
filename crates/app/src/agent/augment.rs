@@ -27,39 +27,81 @@ pub(crate) fn is_skill_token(name: &str) -> bool {
         && name != ".."
 }
 
-/// 解析用户输入中的 @文件引用 与开头 /技能调用，为发给 LLM 的消息附加对应上下文。
+/// 解析用户输入中的 @文件引用 与开头 /技能、/命令调用，为发给 LLM 的消息附加对应上下文。
 /// 数据库仍存用户原文，保持界面与历史干净。
 ///
 /// `scope` 是本轮生效的技能作用域：`/技能名` 只能命中**本轮真正可用的**技能。
 /// 不传它（只看全局目录）会让 `skills: [a]` 这种白名单模式被 `/b` 直接绕过——
 /// 用户看到的清单里没有 `b`，却能通过斜杠命令把它整篇注入提示词。
+///
+/// 生产路径一律用 [`augment_with_mode`]（同名技能与命令需要 mode 才能过闸）；
+/// 本函数是「不关心命令」的兼容入口，保留给只验技能判据的用例与调用点。
+#[cfg(test)]
 pub(super) fn augment_user_content(
     scope: &crate::skills::Scope,
+    cwd: &str,
+    content: &str,
+) -> String {
+    augment(scope, None, cwd, content)
+}
+
+/// 带运行模式的版本：在技能之外还解析 `/命令名`（人机双入口里的**人的入口**）。
+///
+/// 单独一个函数（而不是往 [`augment_user_content`] 加参数）是因为它有一个调用点拿不到 mode
+/// （`/技能名` 的既有测试与兼容路径），而命令必须拿到 mode 才能过闸。
+pub(crate) fn augment_with_mode(
+    scope: &crate::skills::Scope,
+    mode: &crate::run_mode::RunMode,
+    cwd: &str,
+    content: &str,
+) -> String {
+    augment(scope, Some(mode), cwd, content)
+}
+
+/// [`augment_with_mode`] / [`augment_user_content`] 的共同实现体。
+fn augment(
+    scope: &crate::skills::Scope,
+    mode: Option<&crate::run_mode::RunMode>,
     cwd: &str,
     content: &str,
 ) -> String {
     let mut extra = String::new();
     let mut rest = content;
 
-    // /技能：仅当消息以 / 开头时，第一个词为技能名。
+    // /技能 或 /命令：仅当消息以 / 开头时，第一个词为名字。
     //
     // 触发前必须先排除「以 / 开头的**路径**」：Unix 绝对路径（`/etc/hosts 看一下`、
     // `/usr/local/bin 权限`）同样以 `/` 打头，若不加判别会被当成技能名 `etc/hosts`，
-    // 于是往提示词里塞一条「该技能不存在」的误导性提示（技能名不可能含路径分隔符）。
+    // 于是往提示词里塞一条「该技能不存在」的误导性提示（名字不可能含路径分隔符）。
     if let Some(after) = content.strip_prefix('/') {
         let (name, tail) = after.split_once([' ', '\n']).unwrap_or((after, ""));
         let name = name.trim();
         if is_skill_token(name) {
-            match crate::skills::load_body_in_scope(scope, name) {
-                Some(body) => {
+            // 优先级：**技能在前、命令在后**。两者同名时按技能处理（技能是用户自己的领域工作流，
+            // 而命令里有一批是宿主随附件；用户放一份同名技能，意图就是「用我这份」）。
+            // 命令的清单段里会写明这一点，不存在「悄悄换了一个」的歧义：模型看到的是实际注入的内容。
+            let skill_hit = crate::skills::load_body_in_scope(scope, name);
+            let command_hit = match (skill_hit.is_none(), mode) {
+                (true, Some(m)) => crate::commands::resolve(cwd, m, name),
+                _ => None,
+            };
+            match (skill_hit, command_hit) {
+                (Some(body), _) => {
                     extra.push_str(&format!(
                         "\n\n[技能调用 /{name}] 用户显式调用该技能，以下是技能完整说明，请严格按其流程执行任务：\n\n{body}"
                     ));
                     rest = tail;
                 }
-                None => {
+                (None, Some(cmd)) => {
                     extra.push_str(&format!(
-                        "\n\n[提示] 用户输入了 /{name}，但该技能不存在（可用技能见系统提示清单），请向用户确认。"
+                        "\n\n[命令调用 /{name}] 用户显式调用该命令，以下是它的完整指引，请严格按其流程执行任务：\n\n{}\n\n（命令定义文件: {}）",
+                        cmd.body, cmd.source
+                    ));
+                    rest = tail;
+                }
+                (None, None) => {
+                    extra.push_str(&format!(
+                        "\n\n[提示] 用户输入了 /{name}，但该技能与命令都不存在（可用技能与命令见系统提示清单），请向用户确认。"
                     ));
                 }
             }

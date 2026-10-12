@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import {
   detectMention, buildSlashItems, buildAtItems, pushSlashRecent, parseLeadingSlashCommand,
-  BUILTIN_SLASH_COMMANDS, SLASH_GROUP_RECENT, SLASH_GROUP_COMMAND, SLASH_GROUP_SKILL,
+  BUILTIN_SLASH_COMMANDS, SLASH_GROUP_RECENT, SLASH_GROUP_COMMAND, SLASH_GROUP_CMD, SLASH_GROUP_SKILL,
 } from './mention.js'
 
 const t = (name, fn) => {
@@ -116,6 +116,62 @@ t('候选数量上限 50（技能组）', () => {
   const skillCount = buildSlashItems('', many)
     .filter((i) => i.group === SLASH_GROUP_SKILL).length
   assert.equal(skillCount <= 50, true)
+})
+
+// ---------------- 流程命令（/api/commands）----------------
+
+const COMMANDS = [
+  { name: 'specify', description: '把需求写成规范', when: '用户提出新功能或行为变更时' },
+  { name: 'bugfix', description: '缺陷修复三段', when: '用户报告 xxx 坏了/报错时' },
+]
+
+t('流程命令进候选，单成一组（与输入区自接管的内置命令分开）', () => {
+  const items = buildSlashItems('', SKILLS, [], COMMANDS)
+  const specify = items.find((i) => i.key === 'specify')
+  assert.ok(specify, '流程命令必须出现在候选里')
+  assert.equal(specify.group, SLASH_GROUP_CMD)
+  assert.equal(specify.kind, '流程')
+  assert.equal(specify.flow, 'specify', '要带 flow 标记以便分派（选中后按普通文本发送）')
+  // 与「命令」组（/goal 这类输入区自接管的）分开：混在一组会让人分不清点哪个
+  const goal = items.find((i) => i.key === 'goal')
+  assert.equal(goal.group, SLASH_GROUP_COMMAND)
+  assert.notEqual(specify.group, goal.group)
+  // 组顺序：最近使用 → 命令 → 流程命令 → 技能
+  assert.ok(
+    items.findIndex((i) => i.group === SLASH_GROUP_CMD) <
+      items.findIndex((i) => i.group === SLASH_GROUP_SKILL),
+  )
+})
+
+t('触发条件进副标题（人才能在选中前看出这条命令干什么用）', () => {
+  const specify = buildSlashItems('', [], [], COMMANDS).find((i) => i.key === 'specify')
+  assert.ok(specify.sub.includes('把需求写成规范'), `副标题应含说明: ${specify.sub}`)
+  assert.ok(specify.sub.includes('用户提出新功能'), `副标题应含触发条件: ${specify.sub}`)
+})
+
+t('流程命令参与查询过滤（名称与触发条件都能命中）', () => {
+  assert.deepEqual(
+    buildSlashItems('specify', [], [], COMMANDS).filter((i) => i.group === SLASH_GROUP_CMD).map((i) => i.key),
+    ['specify'],
+  )
+  // 按触发条件里的词也能搜到
+  const byWhen = buildSlashItems('报错', [], [], COMMANDS).filter((i) => i.group === SLASH_GROUP_CMD)
+  assert.deepEqual(byWhen.map((i) => i.key), ['bugfix'])
+})
+
+t('commands 缺省为空：旧调用点（不传第四个参数）行为不变', () => {
+  const items = buildSlashItems('', SKILLS)
+  assert.ok(items.some((i) => i.key === 'goal'))
+  assert.ok(items.some((i) => i.key === 'android-frida'))
+  assert.equal(items.some((i) => i.group === SLASH_GROUP_CMD), false)
+})
+
+t('最近使用可包含流程命令（选中后置顶）', () => {
+  const items = buildSlashItems('', [], ['specify'], COMMANDS)
+  assert.equal(items[0].key, 'specify')
+  assert.equal(items[0].group, SLASH_GROUP_RECENT)
+  // 原分组里仍在（最近区是快捷入口，不是移走）
+  assert.ok(items.some((i) => i.key === 'specify' && i.group === SLASH_GROUP_CMD))
 })
 
 // ---------------- pushSlashRecent ----------------

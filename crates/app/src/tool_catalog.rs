@@ -46,6 +46,7 @@ pub fn is_protocol(name: &str) -> bool {
 pub fn catalog_names() -> Vec<String> {
     let mut names = crate::tools::BuiltinTools::builtin_tool_names();
     names.push(crate::skills::tool_def_def().name);
+    names.push(crate::commands::tool_def_def().name);
     names.push(crate::subagent::tool_def_def().name);
     names.push(crate::agent::mcp_reconnect_tool_def_def().name);
     names.push(crate::goal::tool_def_def().name);
@@ -96,6 +97,7 @@ impl ToolSchemaCache {
         &self,
         mut defs: Vec<common::ToolDef>,
         skills: &[String],
+        commands: &[String],
         allow_subagents: bool,
         subagents_available: bool,
     ) -> Arc<Vec<ToolSchema>> {
@@ -108,6 +110,7 @@ impl ToolSchemaCache {
         let key = serde_json::to_string(&serde_json::json!({
             "defs": &defs,
             "skills": skills,
+            "commands": commands,
             "allow_subagents": allow_subagents,
             "subagents_available": subagents_available,
         }))
@@ -184,6 +187,8 @@ pub fn apply_pipeline(
 ///
 /// 追加条件：
 /// - `use_skill`：技能清单非空时才追加（无技能可加载则无意义）。
+/// - `use_command`：命令清单非空时才追加（同上；极简模式 `external = false` 时清单已为空，
+///   于是模型看不到它，也就不会去试一个注定被拒的调用）。
 /// - `spawn_subagent`：主代理且子代理 runner 已注册时追加（子代理不能再派生，限深 1）。
 /// - `mcp_reconnect`：恒追加（用于开发/调试 MCP 时自救）。
 /// - `update_plan`：恒追加，负责结构化任务计划。
@@ -193,6 +198,7 @@ pub fn apply_pipeline(
 pub fn append_conditional_defs(
     defs: &mut Vec<common::ToolDef>,
     skills: &[String],
+    commands: &[String],
     allow_subagents: bool,
     subagents_available: bool,
     goal_active: bool,
@@ -202,6 +208,9 @@ pub fn append_conditional_defs(
     // 此处先去重避免下发两份同定义（上游会以 400 拒收）。
     if !skills.is_empty() && !has(defs, "use_skill") {
         defs.push(crate::skills::tool_def_def());
+    }
+    if !commands.is_empty() && !has(defs, crate::commands::TOOL_NAME) {
+        defs.push(crate::commands::tool_def_def());
     }
     if allow_subagents && subagents_available && !has(defs, crate::subagent::TOOL_NAME) {
         defs.push(crate::subagent::tool_def_def());
@@ -245,16 +254,16 @@ mod tests {
     #[test]
     fn 工具定义不变时复用同一快照() {
         let cache = ToolSchemaCache::new();
-        let a = cache.get_or_build(vec![def("b"), def("a")], &[], false, false);
-        let b = cache.get_or_build(vec![def("a"), def("b")], &[], false, false);
+        let a = cache.get_or_build(vec![def("b"), def("a")], &[], &[], false, false);
+        let b = cache.get_or_build(vec![def("a"), def("b")], &[], &[], false, false);
         assert!(Arc::ptr_eq(&a, &b));
     }
 
     #[test]
     fn 工具定义变化时刷新快照() {
         let cache = ToolSchemaCache::new();
-        let a = cache.get_or_build(vec![def("a")], &[], false, false);
-        let b = cache.get_or_build(vec![def("a"), def("b")], &[], false, false);
+        let a = cache.get_or_build(vec![def("a")], &[], &[], false, false);
+        let b = cache.get_or_build(vec![def("a"), def("b")], &[], &[], false, false);
         assert!(!Arc::ptr_eq(&a, &b));
     }
 
@@ -277,7 +286,7 @@ mod tests {
         let cache = ToolSchemaCache::new();
         // skills 非空 → 会尝试追加 use_skill；allow_subagents → 会尝试追加 spawn_subagent；
         // mcp_reconnect 恒追加。三者都必须被去重挡掉。
-        let s = cache.get_or_build(defs, &["s1".to_string()], true, true);
+        let s = cache.get_or_build(defs, &["s1".to_string()], &[], true, true);
         let names: Vec<String> = s
             .iter()
             .map(|t| t.function["name"].as_str().unwrap_or("").to_string())
@@ -310,7 +319,7 @@ mod tests {
     fn 工具名不重复_defs内部重复也去重() {
         let defs = vec![def("read_file"), def("read_file"), def("other")];
         let cache = ToolSchemaCache::new();
-        let s = cache.get_or_build(defs, &[], false, false);
+        let s = cache.get_or_build(defs, &[], &[], false, false);
         let names: Vec<String> = s
             .iter()
             .map(|t| t.function["name"].as_str().unwrap_or("").to_string())
@@ -330,7 +339,7 @@ mod tests {
         external.description = "来自外部工具的 read_file".into();
         let defs = vec![external, def("read_file")];
         let cache = ToolSchemaCache::new();
-        let s = cache.get_or_build(defs, &[], false, false);
+        let s = cache.get_or_build(defs, &[], &[], false, false);
         let rf = s
             .iter()
             .find(|t| t.function["name"] == "read_file")
@@ -631,7 +640,7 @@ mod tests {
             def("spawn_subagent"),
             def("mcp_reconnect"),
         ];
-        append_conditional_defs(&mut defs, &["s1".to_string()], true, true, false);
+        append_conditional_defs(&mut defs, &["s1".to_string()], &[], true, true, false);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(
             names.contains(&"update_plan") && names.contains(&"finish_task"),
@@ -654,13 +663,13 @@ mod tests {
     #[test]
     fn finish_goal仅在目标轮追加() {
         let mut plain = vec![def("read_file")];
-        append_conditional_defs(&mut plain, &[], false, false, false);
+        append_conditional_defs(&mut plain, &[], &[], false, false, false);
         assert!(
             !plain.iter().any(|d| d.name == "finish_goal"),
             "普通对话不得下发 finish_goal"
         );
         let mut goal_round = vec![def("read_file")];
-        append_conditional_defs(&mut goal_round, &[], false, false, true);
+        append_conditional_defs(&mut goal_round, &[], &[], false, false, true);
         assert_eq!(
             goal_round
                 .iter()
@@ -670,7 +679,7 @@ mod tests {
         );
         // 已被外部工具占用同名时同样不重复追加。
         let mut dup = vec![def("finish_goal")];
-        append_conditional_defs(&mut dup, &[], false, false, true);
+        append_conditional_defs(&mut dup, &[], &[], false, false, true);
         assert_eq!(dup.iter().filter(|d| d.name == "finish_goal").count(), 1);
     }
     /// 契约护栏：`get_or_build` **不得**自行追加条件性工具。
@@ -682,7 +691,8 @@ mod tests {
     #[test]
     fn get_or_build不自行追加条件工具() {
         let cache = ToolSchemaCache::new();
-        let schemas = cache.get_or_build(vec![def("read_file")], &["s1".to_string()], true, true);
+        let schemas =
+            cache.get_or_build(vec![def("read_file")], &["s1".to_string()], &[], true, true);
         let names: Vec<String> = schemas
             .iter()
             .map(|t| t.function["name"].as_str().unwrap_or("").to_string())

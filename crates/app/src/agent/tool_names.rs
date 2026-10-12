@@ -63,6 +63,7 @@ pub(super) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         .replace('-', "_");
     match stem.as_str() {
         "use_skill" => Some("use_skill"),
+        "use_command" => Some(crate::commands::TOOL_NAME),
         "spawn_subagent" => Some(crate::subagent::TOOL_NAME),
         "mcp_reconnect" => Some("mcp_reconnect"),
         "update_plan" => Some(crate::plan::TOOL_NAME),

@@ -1068,7 +1068,7 @@ async fn 模式专属技能接进装配与执行三个面() {
     let mode = crate::run_mode::RunMode::parse_stored(&cwd, Some("with-skills"));
 
     // ① 装配面：专属技能进清单 → `use_skill` 被下发
-    let (_defs, names) =
+    let (_defs, names, _cmds) =
         crate::agent::build_tool_defs(&state, &cwd, true, &mode, false, None).await;
     assert!(
         names.contains(&"own-skill".to_string()),
@@ -1103,7 +1103,8 @@ async fn 模式专属技能接进装配与执行三个面() {
     )
     .unwrap();
     let off = crate::run_mode::RunMode::parse_stored(&cwd, Some("with-skills"));
-    let (_d2, names2) = crate::agent::build_tool_defs(&state, &cwd, true, &off, false, None).await;
+    let (_d2, names2, _c2) =
+        crate::agent::build_tool_defs(&state, &cwd, true, &off, false, None).await;
     assert!(
         !names2.contains(&"own-skill".to_string()),
         "skills: none 时专属技能不得进清单: {names2:?}"
@@ -1228,11 +1229,10 @@ async fn 斜杠路径消息不注入误导提示_技能名缺失仍提示() {
     assert!(!out.contains("技能"), "路径消息不应注入技能提示: {out}");
 
     // ② 形似技能名但不存在：保留「不存在」提示（帮助用户发现拼写错误）
+    // 文案现在要把「命令」也算进去（模型侧多了一个 `use_command` 入口），
+    // 因此断言的是「不存在 + 用户输入的名字」这两件必须有的事，不锁死整句措辞。
     let out2 = augment_user_content(&scope, &dir.to_string_lossy(), "/no-such-skill 干活");
-    assert!(
-        out2.contains("该技能不存在"),
-        "不存在的技能名应给出提示: {out2}"
-    );
+    assert!(out2.contains("不存在"), "不存在的名字应给出提示: {out2}");
     assert!(out2.contains("no-such-skill"), "提示应含用户输入名: {out2}");
     assert!(!out2.contains("No such"), "不应混入英文文案");
 
@@ -4838,6 +4838,45 @@ async fn 默认模式走规范驱动开发且不波及其他模式() {
         "段里必须给出按需读取的落点: {ctx_default}"
     );
 
+    // ②′ 命令清单段（人机双入口里的**模型入口**）必须在场，且每条带触发条件——
+    // 没有这一段，「无需用户触发、自己路由」就没有任何依据。
+    assert!(
+        ctx_default.contains(&format!("## {}", crate::commands::CONTEXT_TITLE)),
+        "默认模式必须拿到命令清单段: {ctx_default}"
+    );
+    assert!(
+        ctx_default.contains("use_command"),
+        "段里要给出模型的入口工具: {ctx_default}"
+    );
+    for name in ["triage", "specify", "bugfix", "converge"] {
+        assert!(
+            ctx_default.contains(name),
+            "清单缺命令 {name}: {ctx_default}"
+        );
+    }
+    // 触发条件必须逐条列出（这是主动路由的唯一依据，只给名字等于退回「必须打斜杠」）。
+    let specify_when = crate::commands::collect(&cwd)
+        .into_iter()
+        .find(|c| c.name == "specify")
+        .map(|c| c.when)
+        .expect("specify 必须是内置命令");
+    assert!(
+        ctx_default.contains(&specify_when),
+        "清单必须列出 specify 的触发条件「{specify_when}」: {ctx_default}"
+    );
+
+    // ②″ 工具装配：默认模式能拿到 `use_command`（否则清单叫它调、下发的 tools 里却没有）。
+    let (defs, _skills, cmds) =
+        crate::agent::build_tool_defs(&state, &cwd, true, &default_mode, false, None).await;
+    assert!(
+        defs.iter().any(|d| d.name == crate::commands::TOOL_NAME),
+        "默认模式应下发 use_command"
+    );
+    assert!(
+        cmds.contains(&"specify".to_string()),
+        "装配面要带回命令清单"
+    );
+
     // ③ 其他模式：指令与上下文都不得出现快照的内容或段。
     let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
     let (sys_minimal, ctx_minimal) = build_system_prompt(&cwd, &state, true, &minimal, None).await;
@@ -4865,6 +4904,11 @@ async fn 默认模式走规范驱动开发且不波及其他模式() {
         assert!(
             !ctx.contains("spec-kit") && !ctx.contains(".specify/"),
             "{name} 的上下文不得注入快照段: {ctx}"
+        );
+        // 命令清单段与 spec-kit 段同一道门：指令不引用就不注入。
+        assert!(
+            !ctx.contains(&format!("## {}", crate::commands::CONTEXT_TITLE)),
+            "{name} 的上下文不得注入命令清单段: {ctx}"
         );
     }
     // 极简模式的 roster 里没有 read_file（能力边界靠白名单）也算不上门——但它的 roster

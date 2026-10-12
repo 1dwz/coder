@@ -20,10 +20,12 @@ export const BUILTIN_SLASH_COMMANDS = [
 /// 候选分组（渲染层按此出分节标题，顺序即展示顺序）。
 export const SLASH_GROUP_RECENT = 'recent'
 export const SLASH_GROUP_COMMAND = 'command'
+export const SLASH_GROUP_CMD = 'cmd'
 export const SLASH_GROUP_SKILL = 'skill'
 export const SLASH_GROUPS = [
   [SLASH_GROUP_RECENT, '最近使用'],
   [SLASH_GROUP_COMMAND, '命令'],
+  [SLASH_GROUP_CMD, '流程命令'],
   [SLASH_GROUP_SKILL, '技能'],
 ]
 
@@ -60,21 +62,26 @@ function matchSlash(q, key, description) {
 }
 
 /**
- * 构造 `/` 补全候选：最近使用 → 内置命令 → 技能（每项带 `group`，渲染层分节）。
+ * 构造 `/` 补全候选：最近使用 → 内置命令 → 流程命令 → 技能（每项带 `group`，渲染层分节）。
  *
  * 同一命令可以**同时**出现在「最近使用」和它自己的分组里（与常见启动器一致：
  * 最近区是快捷入口，不是从原分组里移走）。
  *
+ * 「流程命令」来自 `GET /api/commands`（内置 + 全局 + 项目级三层层叠），与模型的
+ * `use_command` 读的是**同一份定义**——人机双入口不各写一遍。它们的 `when`（触发条件）
+ * 进 `sub`，使人在选之前就能看出「这条命令是干什么用的」。
+ *
  * @param {string} query 当前输入的查询串
  * @param {Array<{name:string, description?:string}>} skills 技能清单
  * @param {string[]} [recentKeys] 最近使用过的命令/技能名（最新在前，由宿主持久化）
+ * @param {Array<{name:string, description?:string, when?:string}>} [commands] 流程命令清单
  */
-export function buildSlashItems(query, skills, recentKeys = []) {
+export function buildSlashItems(query, skills, recentKeys = [], commands = []) {
   const q = query || ''
 
   // 全集键 → 候选（用于「最近使用」按名取回，并校验最近记录没有指向已删除的技能）。
   const catalog = new Map()
-  const commands = BUILTIN_SLASH_COMMANDS.map((c) => ({
+  const builtins = BUILTIN_SLASH_COMMANDS.map((c) => ({
     key: c.key,
     title: `/${c.key}`,
     sub: c.description,
@@ -82,7 +89,18 @@ export function buildSlashItems(query, skills, recentKeys = []) {
     group: SLASH_GROUP_COMMAND,
     builtin: c.key,
   }))
-  for (const c of commands) catalog.set(c.key, c)
+  for (const c of builtins) catalog.set(c.key, c)
+  // 流程命令与内置命令同属「命令」这一大类，但显示上分开：前者是宿主/用户定义的流程，
+  // 后者是输入区自己接管行为的控制命令（如 /goal）——混在一组会让人分不清点哪个。
+  const flow = (commands || []).map((c) => ({
+    key: c.name,
+    title: `/${c.name}`,
+    sub: [c.description, c.when].filter(Boolean).join(' · '),
+    kind: '流程',
+    group: SLASH_GROUP_CMD,
+    flow: c.name,
+  }))
+  for (const c of flow) catalog.set(c.key, c)
   for (const s of skills || []) {
     catalog.set(s.name, {
       key: s.name,
@@ -104,11 +122,24 @@ export function buildSlashItems(query, skills, recentKeys = []) {
   }
 
   // 内置命令：空查询全列；有查询时模糊过滤。
-  for (const c of commands) {
+  for (const c of builtins) {
     if (q && !matchSlash(q, c.key, c.sub)) continue
     const hit = q ? matchSlash(q, c.key, c.sub) : { score: 0, hl: [] }
     items.push({ ...c, score: hit.score, hl: hit.hl })
   }
+
+  // 流程命令：与技能同一套模糊匹配（名称命中优先，触发条件/描述命中降分）。
+  const flowItems = flow
+    .map((c) => {
+      if (q) {
+        const hit = matchSlash(q, c.key, c.sub)
+        return hit ? { ...c, score: hit.score, hl: hit.hl } : null
+      }
+      return { ...c, score: 0, hl: [] }
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score)
+  items.push(...flowItems)
 
   // 技能：名称/描述模糊匹配 → 得分降序 → 最多 50 条。
   const skillItems = (skills || [])

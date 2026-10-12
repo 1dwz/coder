@@ -52,7 +52,7 @@ use crate::clock;
 pub const SNAPSHOT_DIR: &str = "spec-kit";
 /// 本机层元数据文件名（记录逐文件来源与指纹、最近一次上游刷新）。
 const META_FILE: &str = "_meta.json";
-/// 首轮上下文段的标题。
+/// 首轮上下文段的标题（`ContextBuilder` 的段名）。
 pub const CONTEXT_TITLE: &str = "spec-kit 参考快照";
 /// 模式指令引用本快照的**标记**：模式提示词里出现它才注入首轮上下文段。
 ///
@@ -109,6 +109,10 @@ const FILES: &[(&str, &str)] = &[
     (
         "workflow.md",
         include_str!("../resources/speckit/workflow.md"),
+    ),
+    (
+        "commands/triage.md",
+        include_str!("../resources/speckit/commands/triage.md"),
     ),
     (
         "commands/constitution.md",

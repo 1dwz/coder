@@ -3,7 +3,7 @@ import 'katex/dist/katex.min.css'
 import {
   getSessions, getMessages, createSession, deleteSession, renameSession, sessionExists, togglePin, getPins, getAgents, setSessionModel,
   getWorkspaceNames, renameWorkspace,
-  getSettings, putSettings, getTools, getSkills, getFiles, getHealth,
+  getSettings, putSettings, getTools, getSkills, getCommands, getFiles, getHealth,
   getMode, putMode, deleteMode,
   getAgentsByCwd, getAgent, putAgent, deleteAgent,
   getRules, getSessionTokens,
@@ -126,6 +126,9 @@ export default function App() {
   const [editingSessName, setEditingSessName] = useState('') // 会话标题输入框内容
   const [tools, setTools] = useState([])
   const [skills, setSkills] = useState([])
+  // 流程命令（内置 + 全局 + 项目级三层层叠），供输入区 `/` 补全；
+  // 与模型侧的 `use_command` 读同一份定义（人机双入口不各写一遍）。
+  const [commands, setCommands] = useState([])
   const [current, setCurrent] = useState(null)
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
@@ -848,6 +851,9 @@ export default function App() {
     setTools([])
   })
   const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})
+  // 命令清单随工作区变化（项目级层按 cwd 解析），因此与技能同一处刷新。
+  const refreshCommands = () => getCommands(currentCwdRef.current || '')
+    .then((r) => setCommands(r.commands || [])).catch(() => {})
   const refreshMcp = () => getMcpServers().then((r) => setMcpServers(r.servers || [])).catch(() => {})
   const refreshPlugins = () => getPlugins().then((r) => setPluginServers(r.servers || [])).catch(() => {})
 
@@ -1310,6 +1316,7 @@ export default function App() {
     refreshWsNames()
     refreshTools()
     refreshSkills()
+    refreshCommands()
     refreshMcp()
     refreshPlugins()
     getSettings(currentCwdRef.current || '')
@@ -1566,7 +1573,7 @@ export default function App() {
       if (!mention) { setMentionItems([]); return }
       let alive = true
       if (mention.type === '/') {
-        setMentionItems(buildSlashItems(mention.query, skills, slashRecent))
+        setMentionItems(buildSlashItems(mention.query, skills, slashRecent, commands))
       } else {
         ensureFiles().then(() => {
           if (!alive) return
@@ -1574,7 +1581,7 @@ export default function App() {
         })
       }
       return () => { alive = false }
-    }, [mention, skills, slashRecent])
+    }, [mention, skills, slashRecent, commands])
 
   /// 进入 Goal 输入模式（选中 /goal 命令，或手打发送空的 /goal）：清空普通输入，
   /// 后续发送走 goalCtl.start 而不是普通消息。

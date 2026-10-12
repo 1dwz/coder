@@ -16,6 +16,8 @@ mod ask;
 mod auth;
 mod autopilot;
 mod clock;
+/// 命令机制：人机双入口的流程指引（内置 + 全局 + 项目级三层层叠）。
+mod commands;
 mod context;
 mod db;
 mod finish;

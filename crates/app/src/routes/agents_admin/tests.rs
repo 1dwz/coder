@@ -173,7 +173,7 @@ async fn 子代理预览的放行集与真实派发链同源() {
         // 子 run 的 mode 列是 None（`main.rs::make_subagent_runner`），allow_subagents = false。
         let child_tools = crate::subagent::child_tools_for_test(cwd, name);
         let mode = crate::run_mode::RunMode::parse_stored(cwd, None).effective(cwd);
-        let (real, _skills) =
+        let (real, _skills, _commands) =
             crate::agent::build_tool_defs(&state, cwd, false, &mode, false, child_tools.as_deref())
                 .await;
         let mut real_names: Vec<String> = real.into_iter().map(|d| d.name).collect();
