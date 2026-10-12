@@ -18,6 +18,7 @@
 - 想知道**代码怎么分层、一次任务怎么跑完、该往哪改** → [`DESIGN-architecture.md`](./DESIGN-architecture.md)（架构总览，**改代码前先读这篇**）
 - 想知道**有哪些运行模式** → `CONFIGURATION.md` 的「运行模式：多模式」一节（§2.9），或 `GET /api/modes`
 - 想知道**默认模式怎么干活、内置 spec-kit 快照怎么更新** → `CONFIGURATION.md` §2.9 末节「默认模式：规范驱动开发」；设计与取舍见 `DESIGN-spec-kit.md`
+- 想知道**人机都能触发的命令（/命令名 / `use_command`）怎么用、怎么自己加** → `CONFIGURATION.md` §5.5；设计与取舍见 `DESIGN-commands.md`
 - 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
 - 想给 agent **加一种子代理类型** → [`USAGE-agents.md`](./USAGE-agents.md)
 - 想看某块**为什么这么设计 / 当时否掉了什么** → `DESIGN-*.md`（见下表，注意各自的时效定位）
@@ -36,6 +37,7 @@
 | `DESIGN-modes.md` | 模式系统：多模式（内置 + 工作区 **容器** `.coder/modes/<模式名>/` + **设置页编辑**）、**模式专属技能与 `skills` 三态开关**、专属系统指令注入段、极简的 `external = false`、会话级锁定、旧扁平布局的**一次性迁移**、与 `.coder/system.md` 的**共存**关系、三段边界 | **现状描述** | 可变值（模式表、roster、端点、常量）见代码与 `.coder/memory/运行模式与只读门禁.md` / `模式设置与工具白名单.md` / `skills-subsystem.md`；调研出处见 `research/mode-system-survey.md` / `research/mode-systems-design-patterns.md` |
 | `DESIGN-goal.md` | 长期目标（goal）：一个 goal 轮 = 一个普通 run、`goals` 表与单活索引、`supervise` 续跑/终止决策与在 `finalize_run` 里的顺序、`finish_goal` vs `finish_task`、提问短超时、重启恢复、前端目标条/结论卡 | **现状描述** | 可变值（设置键名、常量、端点、界面入口）见代码与 `.coder/memory/`；架构链路见 `DESIGN-architecture.md` §3.4 / §3.5 |
 | `DESIGN-spec-kit.md` | 默认模式的**规范驱动开发（SDD）**：为什么改造 `default` 而不是新增一个模式、契约进 system / 细则按需读的分工、内置 spec-kit 快照的层叠与三条更新路径（含内容指纹判据）、注入判据为何挂在指令文本上、边界与反面对照 | **现状描述** | 文件清单、指纹与端点字段见代码与 `.coder/memory/spec-kit-默认模式.md`；使用者用法见 `CONFIGURATION.md` §2.9 末节 |
+| `DESIGN-commands.md` | **命令机制**：为什么与技能分开、`when` 触发条件为何是「主动路由」的全部依据、人机双入口怎么共用一份定义、同名时技能优先、`external` 闸门、内置命令与 spec-kit 快照的同源不同层关系 | **现状描述** | 命令条数、常量与端点字段见代码与 `.coder/memory/命令机制.md`；使用者用法见 `CONFIGURATION.md` §5.5 |
 
 `research/` 下的文件（`pi-reference.md`：pi 的分层提示词与压缩机制；`mode-system-survey.md`：
 codex / claude-code / gemini-cli / pi 四家的模式与 profile 系统对照；`mode-systems-design-patterns.md`：

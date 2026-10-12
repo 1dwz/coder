@@ -45,7 +45,7 @@ crates/app/src/
                                局域网监听自愈、recover_runs 任务恢复
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、事件类型 chat_event、压缩 compaction
-  system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / lazy MCP / spec-kit 快照 / 工作区不存在）
+  system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / lazy MCP / 可用命令 / spec-kit 快照 / 工作区不存在）
   prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 替换 + 缺失段补齐
   identity.rs                  外部身份与追加指令的加载（项目优先、全局兜底）
   resources/                   内置模板：prompt/mode|agent/*.md（每模式/类型完整提示词）、
@@ -61,6 +61,7 @@ crates/app/src/
   tools/ tool_catalog.rs run_mode.rs modes.rs   内置工具分发；schema 缓存与装配；模式定义与
                                进缓存前的门禁（roster 白名单 + 只读模式，下发/执行共用一处判据）
   spec_kit.rs                  内置 spec-kit 快照：层叠读侧、启动落盘、从上游刷新、首轮段正文
+  commands.rs                  命令机制：人机双入口的流程指引（内置 + 全局 + 项目级；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引
   agents.rs skills.rs subagent/   内置两类子代理（general/explore）与自定义；技能；派发、记录与恢复
   mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）
