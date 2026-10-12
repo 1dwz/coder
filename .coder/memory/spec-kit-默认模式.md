@@ -1,0 +1,50 @@
+# 默认模式 = 规范驱动开发（内置 spec-kit）
+
+适用条件：改动默认模式的工作方式（`crates/app/resources/prompt/mode/default.md`）、内置 spec-kit 快照
+（`crates/app/resources/speckit/**` 与 `crates/app/src/spec_kit.rs`）、`/api/spec-kit*` 端点、
+或首轮上下文段的注入门（`agent::build_initial_context`）时，以本文件为准。
+
+## 事实（正确值）
+
+- **默认模式（省略 `mode` 即选它）的 system 指令** = `resources/prompt/mode/default.md`，
+  内容 = 规范驱动开发（SDD）：三类入口（新功能全流程 / 缺陷修复三段 / 只调查）、
+  产物契约（`.specify/memory/constitution.md`、`.specify/templates/*`、
+  `specs/NNN-短名/{spec,plan,tasks}.md`、`research.md`、`data-model.md`、`contracts/`、`quickstart.md`、
+  `checklists/`、`bugs/<短名>.md`）、阶段门禁（constitution → specify → plan → tasks → implement ⇄ converge）
+  与一条窄通道（改动只落一处 + 不新增对外行为 + 一条命令可回退时，仍要短版 `spec.md` + 单条 `tasks.md`）。
+- **细则与模板不在 system 里**：内置快照 18 个文件 = 5 份上游逐字模板（`templates/*.md`）+
+  `workflow.md`（总纲）+ 10 个 `commands/*.md`（constitution / specify / clarify / plan / tasks /
+  analyze / implement / converge / checklist / bugfix）+ `README.md` + `UPSTREAM.json`。
+  模型从**首轮上下文**拿到本机路径后按需 `read_file`。
+- **层叠只有两层**：内置（`include_str!` 内嵌，随版本发布）→ `<数据目录>/spec-kit/`
+  （默认 `%APPDATA%/coder/spec-kit`）。**没有项目级层**（项目里真正的产物是 `.specify/` 与 `specs/`）。
+- **启动同步**：`main.rs::bootstrap` 调 `spec_kit::sync_layer()`——补缺、跟进内置升级；
+  内容指纹与记账不符或 `origin = upstream` 的文件**不动**（记账在 `<数据目录>/spec-kit/_meta.json`）。
+- **端点**：`GET /api/spec-kit`（本机层目录、内置 pin、逐文件来源 `embedded|local|upstream|modified`、字节数）、
+  `POST /api/spec-kit/update`（拉上游 `templates/*.md` 五份；逐项独立成败；一个字节都没更新则 502）。
+- **首轮上下文段的注入门（两道，缺一不注入）**：本轮下发的 system 文本里出现过 `spec-kit`
+  （`spec_kit::wanted_in_context`）**且** `Pipeline::check("read_file")` 放行。段标题 `spec-kit 参考快照`。
+- **上游 pin**：`resources/speckit/UPSTREAM.json`（repo / ref / commit / upstream_version / license）。
+  刷新只覆盖 `templates/`；`workflow.md` 与 `commands/` 是 coder 自写口径，不随上游刷新。
+
+## 反直觉 / 易错
+
+- **`spec-kit` 不是模式名**：没有 `spec` 模式，`GET /api/modes` 仍是 default / minimal（plan 是内部回退）。
+  提交 `mode="spec"` → 400。改造的是 `default` 本身。
+- **快照内容不进 `{{project_context}}`、也不进内置规则**：内置规则与工作区规则对所有模式 `inject: full`，
+  写进去就等于顺带改掉 minimal / plan / 子代理的行为（正是「不影响其他 mode」要防的事）。
+- **指纹不是安全哈希**：`spec_kit::fingerprint` = FNV-1a 64 + 长度，只回答「这份还是不是宿主写的那份」，
+  不得当校验和用于跨机器比对。
+- **上游 `scripts/`（bash / powershell / python）、`extensions/`、`presets/`、`bundles/` 有意不内置**：
+  建目录与拷模板由 agent 自己的工具完成。快照与上游 CLI **不等价**，不要声称 100% 一致。
+- **更新路径有三条**：`POST /api/spec-kit/update`（刷新模板）；手改 `<数据目录>/spec-kit/` 同名文件
+  （改过的宿主不再覆盖）；手写 `<数据目录>/modes/default/mode.md` 或 `.coder/modes/default/mode.md`
+  （换掉模式指令本身——内置模式定义不经界面与 API 改写）。
+
+## 改动后必跑的验证
+
+- `cargo test -p app --bins spec_kit`（模块：内嵌表 / pin / 三层同步分支 / 段正文 / 注入判据）
+- `cargo test -p app --bins 规范驱动开发`（装配链：契约进 system、段进上下文，且 minimal / plan /
+  子代理的指令与上下文都不得出现 `spec-kit` 或 `.specify/`，共享规则段同样不得混入）
+- 联网真拉（可选）：`cargo test -p app --bins spec_kit -- --ignored`
+- 线上读数：`curl http://127.0.0.1:7610/api/spec-kit`

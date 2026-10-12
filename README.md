@@ -45,12 +45,13 @@ crates/app/src/
                                局域网监听自愈、recover_runs 任务恢复
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、事件类型 chat_event、压缩 compaction
-  system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / 工作区不存在）
+  system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / lazy MCP / spec-kit 快照 / 工作区不存在）
   prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 替换 + 缺失段补齐
   identity.rs                  外部身份与追加指令的加载（项目优先、全局兜底）
   resources/                   内置模板：prompt/mode|agent/*.md（每模式/类型完整提示词）、
-                               rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取），
-                               均 include_str! 编译期内嵌
+                               rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取）、
+                               speckit/**（默认模式 SDD 用的 spec-kit 快照：上游模板 + 流程细则，
+                               由首轮上下文给路径后按需读取），均 include_str! 编译期内嵌
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
   settings/ session_models.rs subagent_models.rs   模型配置与用途解析链、按会话/按类型选模型
   model_catalog.rs             models.dev 模型目录缓存（设置页自动填充的上游事实源）
@@ -59,6 +60,7 @@ crates/app/src/
   health/                      /api/health 的真实读数（探针失败即 503，不硬编码）
   tools/ tool_catalog.rs run_mode.rs modes.rs   内置工具分发；schema 缓存与装配；模式定义与
                                进缓存前的门禁（roster 白名单 + 只读模式，下发/执行共用一处判据）
+  spec_kit.rs                  内置 spec-kit 快照：层叠读侧、启动落盘、从上游刷新、首轮段正文
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引
   agents.rs skills.rs subagent/   内置两类子代理（general/explore）与自定义；技能；派发、记录与恢复
   mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）

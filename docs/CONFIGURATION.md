@@ -7,7 +7,7 @@
 | § | 主题 |
 | --- | --- |
 | 1 | LLM 配置（模型来源、用途绑定 §1.1.1、思考等级 §1.1.2、模型编辑界面与目录自动填充 §1.1.3、mock、系统提示词 §1.4、监听地址与局域网鉴权 §1.5） |
-| 2 | 上下文压缩（§2.1–2.3）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、运行模式（§2.9）、文件快照与撤销（§2.10）、会话与工作区命名（§2.11）、提示音（§2.12）、**运行中插入与排队（§2.13）** |
+| 2 | 上下文压缩（§2.1–2.3）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、运行模式（§2.9，含默认模式的**规范驱动开发（SDD，spec-kit）**）、文件快照与撤销（§2.10）、会话与工作区命名（§2.11）、提示音（§2.12）、**运行中插入与排队（§2.13）** |
 | 3 | 无人值守（Autopilot）与 headless CLI |
 | 4 | 子代理（Sub-Agent） |
 | 5 | 规则系统（Rules），含注入强度（介绍/全量）与目录清单的采集口径（§5.4） |
@@ -314,11 +314,15 @@ system 消息 =
   工作区规则）。因此设置页的指令框**只写指令的第一部分**即可；写了占位符则按作者指定的位置出现、
   不补第二次。无解析器、无 include 引擎、无分节拼接。
 - **首轮上下文段**（`ContextBuilder::build_context`，作为**首轮 user 消息**注入一次、落库
-  `kind='context'`）：**可用技能清单** + **可按需加载的 MCP 服务器清单** + **工作区目录不存在提示**。
+  `kind='context'`）：**可用技能清单** + **可按需加载的 MCP 服务器清单** + **spec-kit 参考快照**
+  + **工作区目录不存在提示**。
   曾经的「子代理协作 / MCP 连接状态 / 工具插件 / 工作区记忆」四段**已整份移除**。
   MCP 清单（2026-10-11 新增）只列「已启用且当前未连接」的 server，是 `lazy` 按需加载的入口：
   它的工具不预先下发，模型据此调 `mcp_reconnect` 取用。两道门都过才注入——`external` 为真，
   且 `mcp_reconnect` 真的可用（只读模式把它当写类工具拒掉，判据走 `Pipeline`）。
+  spec-kit 段同理有两道门：**本轮下发的 system 文本引用了 `spec-kit`**（默认模式的内置指令引用了它，
+  自定义过的指令不引用就没有这一段）且 `read_file` 真的可用；它给的是快照在本机的路径与逐阶段
+  细则清单，见 §2.9「默认模式：规范驱动开发」。
 - 工作区根目录清单**不在文字段里**：注入为一次 `list_dir` 的**工具调用 + 结果**（落库
   `kind='workspace_files'`，只在首轮注入一次），详见 §5.4。
 - `CONTEXT_BUDGET_CHARS = 0` 表示首轮动态上下文不做总字符裁剪。
@@ -337,6 +341,7 @@ system 消息 =
 | `rules/rule-maintenance.md` | 内置规则：规则与记忆维护纪律（`inject: full`） |
 | `rules/how-to-write-mode.md` | 内置规则：如何写模式（`inject: index`——只注入介绍行，正文按需读取） |
 | `rules/how-to-write-agent.md` | 内置规则：如何写子代理（`inject: index`） |
+| `speckit/**` | **内置 spec-kit 快照**：默认模式 SDD 流程用的模板与操作细则（不在 system 里逐字下发，由首轮上下文给出路径后按需读取，见 §2.9） |
 
 - **内置规则与工作区规则同一套 frontmatter**（`name` / `description` / `inject`）：标 `full` 的
   正文进系统提示词；缺省 `index` 的只出现介绍行，正文由 `rules::materialize_builtin_rules` 在
@@ -722,7 +727,8 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 ## 2.9 运行模式：多模式（模式系统）
 
 每条任务运行在一个**模式**里。模式 = 工具 roster + 只读性 + **是否加载外部扩展** + **系统提示词（角色定义）** + 是否会话锁定。
-用途：全能力日常干活；**极简**只用文件读写、列目录与执行命令（且不加载 MCP / 插件 / 技能）。
+用途：默认模式走**规范驱动开发**（spec-kit，见本节末）；**极简**只用文件读写、列目录与执行命令
+（且不加载 MCP / 插件 / 技能）。
 实现见 `crates/app/src/modes.rs`（模式定义）与 `crates/app/src/run_mode.rs`（解析与判定）。
 
 > **模式只约束主任务，不约束子代理**：子代理的能力边界由**它自己的类型**决定
@@ -739,7 +745,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 | 模式 | read_only | roster（`tools=null` 为全量） | 外部扩展 | 会话锁定 | 提示词要点 |
 |---|---|---|---|---|---|
-| `default` | false | `null`（全量） | 加载 | 否 | 通用工程师角色声明（`resources/prompt/mode/default.md`；事实与纪律由内置规则提供） |
+| `default` | false | `null`（全量） | 加载 | 否 | **规范驱动开发（SDD）**：三类入口、产物契约（`.specify/` + `specs/`）与阶段门禁（`resources/prompt/mode/default.md`；细则见内置 spec-kit 快照） |
 | `minimal` 极简 | false | `read_file` / `write_file` / `edit_file` / `list_dir` / `run_command` / `update_plan` / `finish_task` | **不加载** | **是** | 只用文件读写、列目录与执行命令、轮次尽量少 |
 | `plan` 只读 | true | `null`（全量但拒写类） | 加载 | 否 | **内部模式**：宿主在工作区目录丢失时强制套用，不对外提供 |
 
@@ -1045,6 +1051,50 @@ curl 'http://127.0.0.1:7610/api/modes/default/effective?cwd=D:/proj&agent=explor
 并把「重新指定工作区」作为人的下一步——这是会话级事实（`GET /api/sessions` 行的 `cwd_exists`），
 不随回合开始/结束变化；侧栏对应会话行带 🗂 记号。
 判据来自 `GET /api/sessions` 行的 `cwd_exists`（**服务器**上的路径，浏览器无从 stat）。
+
+### 默认模式：规范驱动开发（SDD，内置 spec-kit）
+
+`default` 模式的工作方式是**规范驱动开发**：先把「做成什么样」写成规范，再定技术方案与任务清单，
+最后才写代码；实现做完还要做一轮**收敛核对**（逐条对照验收场景，列出未达标项并修到没有缺口）。
+系统指令就在 `crates/app/resources/prompt/mode/default.md`（改这一份即改默认模式行为）。
+
+**三类入口**（先分类再开工）：新功能 / 行为变更走完整流程（constitution → specify → plan → tasks →
+implement ⇄ converge）；缺陷修复走「复现 → 定因 → 最小修复 → 验证」（不要求先有 spec）；
+只调查要结论的则只读查证。产物落在**项目里**（属于项目、随版本库走）：
+
+```text
+.specify/memory/constitution.md     项目宪法：跨特性长期有效、可判定的原则
+.specify/templates/*.md             五份模板（spec / plan / tasks / constitution / checklist）
+specs/NNN-短名/spec.md              做什么、为什么：用户故事、验收场景、FR 需求、非目标
+specs/NNN-短名/plan.md              怎么建：技术上下文、结构、数据与契约、测试策略、宪法检查
+specs/NNN-短名/tasks.md             任务清单：T 编号 + [P] 并行标记 + [USx] 归属 + 验证判据
+specs/NNN-短名/ 下的 research.md、data-model.md、contracts/、quickstart.md、checklists/   按需
+specs/NNN-短名/bugs/<短名>.md       缺陷修复的复现 / 根因 / 修复 / 验证记录
+```
+
+**细则与模板来自内置的 spec-kit 快照**（`https://github.com/github/spec-kit`，MIT 许可）：
+五份模板是**上游逐字快照**，`workflow.md` 与 `commands/<阶段>.md` 是 coder 自写的操作细则。
+上游那套 `scripts/`（bash / powershell / python）与扩展钩子**有意不内置**——建目录、拷模板这些动作
+由 agent 自己的工具完成，少一套要跟着上游同步的解释器。快照**不逐字进 system**：模型从首轮上下文
+拿到本机路径后按需 `read_file`（`workflow.md` 是总纲，`commands/<阶段>.md` 是逐阶段清单）。
+
+| 端点 | 方法 | 作用 |
+| --- | --- | --- |
+| `/api/spec-kit` | GET | 本机层目录、内置 pin、逐文件来源（`embedded` / `local` / `upstream` / `modified`）与字节数 |
+| `/api/spec-kit/update` | POST | 从上游拉取五份模板写入本机层；**逐项独立成败**，失败项保留旧内容（一个字节都没更新则 502） |
+
+**两层叠放**：内置（编译期内嵌，随版本发布）→ `<数据目录>/spec-kit/`（本机层，默认
+`%APPDATA%/coder/spec-kit`）。**三条更新路径**都是显式的，不存在静默覆盖：
+
+1. `POST /api/spec-kit/update` 刷新模板并记录上游 commit；
+2. 手工改本机层同名文件——**改过的文件宿主不再覆盖**（按内容指纹判定：既不跟随内置升级，
+   也不会被上游刷新顺带改掉）；
+3. 换掉默认模式指令本身：手写 `<数据目录>/modes/default/mode.md` 或工作区
+   `.coder/modes/default/mode.md`（内置模式定义不经界面与 API 改写，见上节）。
+
+**注入判据挂在指令文本上**：首轮上下文那段只有在本轮下发的 system 引用了 `spec-kit` 时才注入。
+默认模式的内置指令引用了它，所以拿得到；用户改过的指令不引用时不会凭空多出一段。
+`minimal` / `plan` 与子代理类型都不引用它，因此**行为一字未变**。
 
 ### 数据库
 
