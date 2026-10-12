@@ -3826,6 +3826,46 @@ async fn 模式提示词进入system且旧四段已移除() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 自定义模式**只写角色定义**（不写两个占位符）时，环境与项目上下文由宿主补在正文之后。
+///
+/// 这条守的是**装配链**（`build_system_text` → `prompt_render::fill`）：`prompt_render.rs` 的单测
+/// 只证替换函数本身，证不到模式定义真的经它下发。反向对照：把 `fill` 里的兜底去掉即红。
+#[test]
+fn 自定义模式只写角色定义时两段由宿主补齐() {
+    let (_state, dir) = test_state("mode-role-only");
+    let cwd = dir.to_string_lossy().to_string();
+    let mf = dir
+        .join(crate::modes::MODES_DIR)
+        .join("role-only")
+        .join(crate::modes::MODE_FILE);
+    std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mf,
+        "---\ndescription: 只写角色定义\n---\n\
+         <instructions>\n你是复核员。\n\n# 模式专属规则\n- 只读。\n</instructions>\n",
+    )
+    .unwrap();
+
+    let mode = crate::run_mode::RunMode::parse_requested(&cwd, Some("role-only")).unwrap();
+    let sys = build_system_text(&cwd, &mode);
+
+    let role = sys.find("你是复核员").expect("角色定义必须在 system 里");
+    let env_at = sys.find("- 工作目录：").expect("环境段须由宿主补上");
+    let ctx_at = sys.find("## 内置规则").expect("项目上下文须由宿主补上");
+    let close = sys.find("</instructions>").expect("指令容器闭合标签不得丢");
+    assert!(
+        role < env_at && env_at < ctx_at && ctx_at < close,
+        "顺序须为「角色 → 环境 → 项目上下文」且落在容器内: {sys}"
+    );
+    assert_eq!(
+        sys.matches("- 工作目录：").count(),
+        1,
+        "环境段不得重复: {sys}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 端到端：`ask_user_question` 必须**真的阻塞**，并把用户的回答作为工具结果交给模型。
 ///
 /// 覆盖本功能的全部价值所在（链路任一环断开都表现为「提问没人能答」或「答了模型看不到」）：

@@ -303,14 +303,15 @@ curl http://127.0.0.1:7610/api/settings
 
 ```
 system 消息 =
-├─ 系统指令   该模式 / 该子代理类型的一份完整提示词（含 {{env}} 与 {{project_context}} 占位符）
+├─ 系统指令   该模式 / 该子代理类型的一份完整提示词（角色定义；环境与项目上下文由宿主接在正文之后）
 ├─ AGENTS.md  工作区根，存在即全文注入
 ├─ 内置规则   crates/app/resources/rules/*.md（include_str! 内嵌，按各自 frontmatter 区分注入）
 └─ 工作区规则 <工作区>/.coder/rules/*（按各条 frontmatter 决定注入强度）
 ```
 
-- **渲染**：`prompt_render::fill(template, env, project_context)` **只做两处占位符替换**
-  （`{{env}}` = 工作目录 + OS/ARCH；`{{project_context}}` = AGENTS.md + 内置规则 + 工作区规则）。
+- **渲染**：`prompt_render::fill(template, env, project_context)` 替换两个占位符，并把模板**没写**的
+  那段接在正文之后（`{{env}}` = 工作目录 + OS/ARCH；`{{project_context}}` = AGENTS.md + 内置规则 +
+  工作区规则）。因此设置页的指令框**只写角色定义**即可；写了占位符则按作者指定的位置出现、不补第二次。
   无解析器、无 include 引擎、无分节拼接。
 - **首轮上下文段**（`ContextBuilder::build_context`，作为**首轮 user 消息**注入一次、落库
   `kind='context'`）：**可用技能清单** + **可按需加载的 MCP 服务器清单** + **工作区目录不存在提示**。
@@ -349,7 +350,7 @@ system 消息 =
   三个内置模式提示词都含两个占位符。跨载体重复由 `frontend/src/instructionDedup.test.mjs` 守着
   （内置提示词组内**有意不比较**——共享内容由内置规则承载）。
 - **共享部分只放内置规则**：通用行事准则、工程事实、跨工具纪律、规则/记忆维护纪律都在
-  `resources/rules/*.md`；模式/类型提示词只写**角色声明 + 该模式专属规则** + 两个占位符。
+  `resources/rules/*.md`；模式/类型提示词只写**角色声明 + 该模式专属规则**（环境与项目上下文由宿主接在正文之后，不必手抄）。
   改所有模式共享的内容时改内置规则，不要往各模式文件里复制一份。
 
 **身份与追加段**（向后兼容，仅默认模式）：
@@ -720,7 +721,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 ## 2.9 运行模式：多模式（模式系统）
 
-每条任务运行在一个**模式**里。模式 = 工具 roster + 只读性 + **是否加载外部扩展** + **完整系统提示词** + 是否会话锁定。
+每条任务运行在一个**模式**里。模式 = 工具 roster + 只读性 + **是否加载外部扩展** + **系统提示词（角色定义）** + 是否会话锁定。
 用途：全能力日常干活；**极简**只用文件读写、列目录与执行命令（且不加载 MCP / 插件 / 技能）。
 实现见 `crates/app/src/modes.rs`（模式定义）与 `crates/app/src/run_mode.rs`（解析与判定）。
 
@@ -742,8 +743,8 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 | `minimal` 极简 | false | `read_file` / `write_file` / `edit_file` / `list_dir` / `run_command` / `update_plan` / `finish_task` | **不加载** | **是** | 只用文件读写、列目录与执行命令、轮次尽量少 |
 | `plan` 只读 | true | `null`（全量但拒写类） | 加载 | 否 | **内部模式**：宿主在工作区目录丢失时强制套用，不对外提供 |
 
-每个内置模式的 `prompt` = 该模式**完整的系统提示词**（`crates/app/resources/prompt/mode/<名>.md`，
-`include_str!` 内嵌，含 `{{env}}` / `{{project_context}}` 占位符）。
+每个内置模式的 `prompt` = 该模式提示词的**模板文件**（`crates/app/resources/prompt/mode/<名>.md`，
+`include_str!` 内嵌）：模板里写了 `{{env}}` / `{{project_context}}`，自定义模式不写时同样由宿主补齐（§1.4）。
 
 **极简的 `read_only` 是 `false`**：它的能力边界完全由 roster 白名单给出，而名单里**含写类与
 执行命令**（`write_file` / `edit_file` / `run_command`）——极简能改工作区里的文件、跑本地命令，
@@ -766,7 +767,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 ```text
 <层>/modes/<模式名>/
-  mode.md                    # 定义（frontmatter + 正文 = 完整系统提示词）
+  mode.md                    # 定义（frontmatter + 正文 = 角色定义）
   skills/<技能名>/SKILL.md   # （可选）该模式专属技能，格式与全局技能目录一致
 ```
 
@@ -782,7 +783,7 @@ external: true                        # false = 不加载 MCP / 插件 / 技能�
 skills: all                           # all（缺省）/ none / [名字, …]；见下
 lock: true                            # true = 会话级锁定
 ---
-本项目一律先用 cargo fmt 再提交；改完必须跑 cargo clippy。   # 正文 = 完整系统提示词
+本项目一律先用 cargo fmt 再提交；改完必须跑 cargo clippy。   # 正文 = 角色定义
 ```
 
 - 不写 `name:` 时用**目录名**作模式名；名字只允许 `[A-Za-z0-9-_.]`。
@@ -800,7 +801,7 @@ lock: true                            # true = 会话级锁定
 - **内置模式定义不可经界面 / API 修改**：`PUT /api/modes/<内置名>` 返回 **400**（内置名 = `default` /
   `minimal` / `plan`），设置页里选中内置模式只展示定义、不提供保存与删除。
   需要变体时**新建一个不重名的模式**（`default` / `minimal` 由代码声明 roster 与
-  完整系统提示词，是唯一来源）。**手写** `<scope 目录>/<内置名>/mode.md` 仍按覆盖生效（见上一条），
+  提示词，是唯一来源）。**手写** `<scope 目录>/<内置名>/mode.md` 仍按覆盖生效（见上一条），
   那条路径不由界面与 API 写入。
 - **除手写容器，也可在设置页「模式」分区新建 / 编辑 / 删除自定义模式**（见下面「### 前端」）：
   在那里改的模式写的就是同一个文件，两条路等价（内置模式除外，见上一条）。
@@ -889,9 +890,9 @@ lock: true                            # true = 会话级锁定
 | 端点 | 字段 | 说明 |
 | --- | --- | --- |
 | `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir, global_dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`skills`/`lock`/`builtin`/`has_prompt`，另有 `source`（`"builtin"` \| `"global"` \| `"workspace"`）与 `file`（生效层定义文件绝对路径，无则 `null`）。`skills` 三态：`"all"` / `"none"` / 名字数组。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
-| `GET /api/modes/:name` | `?cwd=`（可选） | 单个模式的完整定义：在上表字段外另有 `internal: bool` + `prompt: String`（正文 = 完整系统提示词）+ `dir` + `global_dir` + `origin`。未知模式名 → **404** |
+| `GET /api/modes/:name` | `?cwd=`（可选） | 单个模式的完整定义：在上表字段外另有 `internal: bool` + `prompt: String`（正文 = 角色定义）+ `dir` + `global_dir` + `origin`。未知模式名 → **404** |
 | `GET /api/modes/:name/effective` | `?cwd=` 或 `?session_id=`，另可带 `?agent=` / `?goal=true` | **生效工具预览（只读）**：该模式下**实际会下发**哪些工具、被哪一层拦下。返回 `allowed[{name,group,source}]` / `blocked[{name,layer,reason}]`（`layer` ∈ `mode`\|`agent_type`）/ `external_sources{mcp,plugins}` / `counts{candidates,allowed,blocked}`，另带 `mode`/`effective_mode`/`workspace_missing`/`read_only`/`external`/`roster`。未知模式 **404**、未知 `agent` **400**。判据与真实下发**同源**（`agent::assemble_tool_defs` + `tools::pipeline::Pipeline::check`），不另写一份判定 |
-| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, skills?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<模式名>/mode.md`（frontmatter + 正文=完整系统提示词）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。容器目录不存在则创建；先写 `mode.md.tmp` 再 rename（原子，同目录内）。`skills` 收 `"all"` / `"none"` / 名字数组（`null` 与缺字段都表示缺省的 `all`，写成不写 `skills:` 行）；`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
+| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, skills?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<模式名>/mode.md`（frontmatter + 正文=角色定义）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。容器目录不存在则创建；先写 `mode.md.tmp` 再 rename（原子，同目录内）。`skills` 收 `"all"` / `"none"` / 名字数组（`null` 与缺字段都表示缺省的 `all`，写成不写 `skills:` 行）；`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
 | `DELETE /api/modes/:name` | `?cwd=`（可选）+ `?scope=`（可选，缺省 `project`） | 删除该层容器内的 `mode.md`，回落到下一层（全局→内置，或项目级→全局/内置）。**该层无文件 → 404**；成功返回 `{ok, name, file, modes}`。容器内的 `skills/` 若为空会一并移除（非空则原样保留），容器目录只在空了才移除 |
 | `POST /api/chat` | `mode`（可选） | 模式名；省略/`"default"` = 全能力；其它 → 400。首个任务时锁定会话 |
 | `POST /api/sessions/:id/queue` | `mode`（可选） | 同上。入队即固化，出队时原样落成 run |
@@ -987,7 +988,8 @@ curl 'http://127.0.0.1:7610/api/modes/default/effective?cwd=D:/proj&agent=explor
   顶部筛选框按名称 / 描述纯前端过滤；无命中给「清除筛选」出口。
 - **编辑页是单栏紧凑布局**：顶栏只有「← 返回」与定义名；层是只读结论（保存 / 删除恒作用在该定义
   自己的层），选择项目级 / 全局只在**新建表单**里出现。正文依次是描述、行为开关、技能下拉、
-  工具权限与完整系统提示词；提示词正文全宽。工具白名单默认收成「管理白名单 · 已选 N 项」摘要条，
+  工具权限与系统提示词正文（只写角色定义——环境与项目上下文由宿主接在正文之后，见 §1.4），
+  正文全宽。工具白名单默认收成「管理白名单 · 已选 N 项」摘要条，
   点开才列工具；生效预览移到页底且默认折叠。底部动作条 = 保存 / 放弃改动 /（右侧）删除。
   内置条目在没有工作区的设置页也能打开只读详情（它没有 project/global 层文件，读取时不带 scope）。
 - **新建 / 保存 / 删除**：保存调 `PUT /api/modes/:name` 写入 `<作用域目录>/<模式名>/mode.md`
@@ -999,7 +1001,7 @@ curl 'http://127.0.0.1:7610/api/modes/default/effective?cwd=D:/proj&agent=explor
   面板里另有一行**如实写出专属技能的真实落点** `<作用域目录>/<模式名>/skills/`——
   专属技能是**磁盘上的目录**，不在定义文件里，因此「保存」不会把它写进去，也不会跟着「复制自」一起复制。
 - **新建时可「复制自」一个现有模式**（含内置模式：只读但可复制，「照极简改一个」是最常见的变体需求）：
-  复制工具权限（含通配项）、技能策略、`read_only` / `external` / `lock` 与完整系统提示词正文；
+  复制工具权限（含通配项）、技能策略、`read_only` / `external` / `lock` 与系统提示词正文；
   **不复制 `description`**（它显示在模式清单里，照抄会让两个模式难以区分），
   也**不复制专属技能的目录**（见上一条）。
   正文只在详情接口里（`GET /api/modes` 清单刻意不含 `prompt`），因此新建时后端会再取一次详情；
@@ -1446,7 +1448,7 @@ curl -X DELETE "http://127.0.0.1:7610/api/goals/<goalId>"
 子任务有字段 `agent`（**子代理类型**，决定「哪种子代理」）。
 类型注册表见 `crates/app/src/agents.rs`：内置两类——`general`（通用，能读写与跑命令）、`explore`（只读快速定位），
 并支持 `.coder/agents/<类型名>.md`（工作区优先）与 `<数据目录>/agents/`（全局）自定义。文件用 frontmatter
-元数据 `name`/`description`/`when_to_use`/`tools`，正文即类型系统指令。类型不存在时回落 `general` 并记 warn。
+元数据 `name`/`description`/`when_to_use`/`tools`，正文即该类型的角色定义（环境与项目上下文由宿主接在正文之后）。类型不存在时回落 `general` 并记 warn。
 类型的 `tools` 是**真门禁**：宿主按它裁剪该子代理的下发与执行集合（与运行模式**求交**，见 §2.9）。
 选型与两类分工详见 `docs/USAGE-agents.md`。
 
@@ -1493,7 +1495,7 @@ curl -X DELETE "http://127.0.0.1:7610/api/goals/<goalId>"
 - **与「模式」分区共用同一套编辑骨架**（`frontend/src/settingsSplit.jsx`、
   `frontend/src/settingsScope.jsx`、`frontend/src/scopeGroups.js`）：列表同样只有`自定义`与
   `内置 · 只读`两节，项目级 / 全局只作行内小徽标；点编辑进单栏编辑页（左上角返回 + 定义名）。
-  子代理字段依次为 `一句话职责` / `何时选用` / `工具白名单` / `系统提示词`；白名单默认显示摘要，
+  子代理字段依次为 `一句话职责` / `何时选用` / `工具白名单` / `系统提示词`（同样只写角色定义）；白名单默认显示摘要，
   点开才列工具，生效预览在页底默认折叠。项目级 / 全局只在新建时选择，已有定义的保存与删除
   恒作用在它自己的层。列表有纯前端筛选与行内删除二次确认，内置条目两个按钮禁用。
   细则见上面「设置页「模式」分区」。

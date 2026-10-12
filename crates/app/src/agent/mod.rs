@@ -9,7 +9,7 @@
 //! （allow_subagents=false）作为子代理执行入口，不暴露该工具——子代理不能再派生子代理。
 //!
 //! 集成的模块：
-//! - `prompt_render`：系统提示词模板渲染（`{{env}}` / `{{project_context}}` 占位符替换；模板在 `resources/prompt/**`）
+//! - `prompt_render`：系统提示词模板渲染（替换 `{{env}}` / `{{project_context}}`，没写的段补在正文之后；模板在 `resources/prompt/**`）
 //! - `system_prompt`：首轮 context user 消息构建（ContextBuilder：技能清单 / 工作区目录不存在提示）
 //! - `llm`：chat_stream_with_retry 流式调用（mpsc 事件流）+ chat_with_retry 摘要调用
 //! - `context`：上下文压缩（needs_compaction / compact / trim_hard_report / SUMMARY_PROMPT）
@@ -988,7 +988,8 @@ async fn run_exec(
     // 它由 `run_dispatch` 从 runner 透传过来，与模式层求交。
     tool_limit: Option<Vec<String>>,
     model_override: Option<&str>,
-    // 子代理类型自己的**完整系统提示词**（类型指令 = system 全文）；`None` = 按运行模式组装。
+    // 子代理类型自己的**指令模板**（类型指令 = system 全文，缺失的段由 `prompt_render::fill` 补齐）；
+    // `None` = 按运行模式组装。
     system_override: Option<&str>,
 ) -> Option<String> {
     let session = match state.db.get_session(session_id) {
@@ -3177,8 +3178,9 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 
 /// 组装系统提示词与首轮上下文，返回 `(system, context)`。
 ///
-/// - `system`：**该模式 / 子代理类型的完整提示词模板**经 [`crate::prompt_render::fill`] 替换
-///   `{{env}}` / `{{project_context}}` 得到——宿主**不做分节拼接**，「模式 = 一个独立智能体」。
+/// - `system`：**该模式 / 子代理类型的提示词模板**经 [`crate::prompt_render::fill`] 得到——替换
+///   两个占位符、并把模板**没写**的那段补在正文之后（自定义模式只写角色定义即可）；宿主
+///   **不做分节拼接**，「模式 = 一个独立智能体」。
 ///   默认模式额外支持 `.coder/system.md`（模板前置内容）与 `.coder/system_append.md`（末尾追加）。
 /// - `context`：**首轮 user 消息**（可用技能清单 / 工作区目录不存在提示），空串表示不发该消息。
 ///
@@ -3264,7 +3266,7 @@ async fn build_initial_context(
     builder.build_context()
 }
 
-/// 组装 system 文本：模式 / 子代理类型的完整提示词模板 + 两个占位符替换。
+/// 组装 system 文本：模式 / 子代理类型的提示词模板 → 两处占位符替换 + 缺失段补齐。
 ///
 /// 与预览端点**共用同一条装配路径**（`/api/prompt/preview` 直接调它），保证「预览 == 实际下发」。
 pub fn build_system_text(cwd: &str, mode: &crate::run_mode::RunMode) -> String {
@@ -3276,7 +3278,8 @@ pub fn build_system_text(cwd: &str, mode: &crate::run_mode::RunMode) -> String {
 }
 
 /// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它（**子代理类型自己的
-/// 完整系统提示词**）替换 system 全文——类型指令即子代理的 system，不再拼接注入。
+/// 指令模板**，经 `prompt_render::fill` 替换占位符 + 补齐缺失段）替换 system 全文——类型指令即
+/// 子代理的 system，不再拼接注入。
 ///
 /// `tool_limit` 是该子代理类型自己的 `tools` 白名单（主任务传 `None`）：首轮上下文段的
 /// 工具门控与 system 渲染都按实际运行形态走，保证预览与真实下发一致。

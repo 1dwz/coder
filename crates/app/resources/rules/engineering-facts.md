@@ -9,7 +9,7 @@ inject: full
 - 规则 = 内置规则（宿主随附，见下）+ 工作区 `.coder/rules/` 全部文件 + 工作区根 `AGENTS.md`；记忆 = `.coder/memory/` 下的 `.md` / `.txt`（内容按需 `read_file` 读取）。
 - 内置规则源文件在 `crates/app/resources/rules/*.md`（随版本发布，不可被工作区修改）；标 `inject: index` 的正文启动时落盘到 `<数据目录>/builtin-rules/<名>.md`，提示词介绍行里给出该路径，按需 `read_file` 取全文。
 - 工作区规则 `.coder/rules/*.md` 的 frontmatter：`description`（介绍行）、`inject`（缺省 `index` = 只注入介绍，`full` = 注入正文）；`AGENTS.md` 恒全量。
-- 模式定义：`<工作区>/.coder/modes/<模式名>/mode.md`（项目级优先），兜底 `<数据目录>/modes/<模式名>/mode.md`；**正文即该模式的系统提示词**，其中 `{{env}}` / `{{project_context}}` 会被替换。
-- 子代理定义：`<工作区>/.coder/agents/<类型名>.md`；**正文即该类型的系统提示词**（`{{env}}` / `{{project_context}}` 同样会被替换），能力边界由 frontmatter `tools` 决定（空 = 不限制）。
+- 模式定义：`<工作区>/.coder/modes/<模式名>/mode.md`（项目级优先），兜底 `<数据目录>/modes/<模式名>/mode.md`；**正文即该模式的系统提示词**，其中 `{{env}}` / `{{project_context}}` 会被替换，**没写的那段由宿主接在正文之后**。
+- 子代理定义：`<工作区>/.coder/agents/<类型名>.md`；**正文即该类型的系统提示词**（两个占位符与补齐口径同模式），能力边界由 frontmatter `tools` 决定（空 = 不限制）。
 - 扩展工具名前缀：MCP 为 `mcp__服务名__工具名`，插件为 `ex__插件名__工具名`。
 - 配置读取经 `encoding::decode_file_bytes`（兼容 UTF-8 BOM / UTF-16 / UTF-32）；保存配置一律用 UTF-8 无 BOM，否则整份配置静默作废。

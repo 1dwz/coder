@@ -46,7 +46,7 @@ crates/app/src/
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、事件类型 chat_event、压缩 compaction
   system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / 工作区不存在）
-  prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 两处占位符替换
+  prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 替换 + 缺失段补齐
   identity.rs                  外部身份与追加指令的加载（项目优先、全局兜底）
   resources/                   内置模板：prompt/mode|agent/*.md（每模式/类型完整提示词）、
                                rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取），

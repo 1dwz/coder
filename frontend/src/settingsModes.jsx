@@ -40,18 +40,13 @@ import { definitionNameConflict } from './definitionNames.js'
 /// 与「子代理」分区共用同一份名字判据（`definitionNames.js`）。后端的写侧事实：落点是
 /// **目标作用域**那一层，因此「另一层已有同名」是合法的本层新建（项目级覆盖全局），
 /// 只有**同层同名**才是覆盖、只有**内置名**才是硬拒（`PUT /api/modes/<内置名>` → 400）。
-/// 新建模式的**默认骨架**：角色声明在最前、专属规则在最后，含两个占位符——
-/// 让「模式 = 一个独立智能体、system 全文由它自己给」这条约定对新模式可见。
-/// 直接保存也能跑（只是没有环境 / 项目上下文的注入，因为骨架里的占位符会被替换）。
+/// 新建模式的**默认骨架**：只写角色定义（角色声明 + 专属规则）。工作目录/系统信息与项目上下文
+/// （AGENTS.md + 规则）由宿主补在正文之后（`prompt_render::fill` 的兜底），不要求作者手抄这两个
+/// 占位符——这正是「模式 = 一个独立智能体，指令框只写它是谁」这条约定的可见形态。
+/// 直接保存也能跑（宿主会把环境与项目上下文接在 `</instructions>` 之前）。
 export const NEW_MODE_PROMPT = [
   '<instructions>',
   '你是 <模式名>，<一句话角色与风格>。',
-  '',
-  '# 事实',
-  '- 工作目录：{{env}}',
-  '',
-  '# 项目上下文',
-  '{{project_context}}',
   '',
   '# 模式专属规则',
   '- <该模式特有的纪律与工具边界>',
@@ -206,7 +201,7 @@ function ModeReadOnlyView({ mode, globalDir }) {
         <div className="modes-ro-value">{toolsText}</div>
       </label>
       <label>
-        <span>系统提示词（全文）</span>
+        <span>系统提示词（角色定义）</span>
         <pre className="modes-ro-prompt">{mode.prompt || '（无）'}</pre>
       </label>
       <p className="hint">
@@ -657,14 +652,15 @@ export function ModesSection({
                   )}
                 </EditorBlock>
 
-                {/* ⑤ 系统提示词：**该模式的完整 system 全文**（模式 = 一个独立智能体）。
-                    含 `{{env}}` / `{{project_context}}` 占位符时由宿主替换。单栏全宽。 */}
+                {/* ⑤ 系统提示词：**该模式的角色定义**——环境与项目上下文由宿主补在正文之后
+                    （`prompt_render::fill`）；写了 `{{env}}` / `{{project_context}}` 就按作者指定的
+                    位置替换、不再补第二次。单栏全宽。 */}
                 <EditorBlock title="系统提示词"
-                  hint="该模式下发给模型的完整 system 消息。可用 {{env}}（工作目录/系统）与 {{project_context}}（AGENTS.md + 规则）占位符。">
+                  hint="只写这个模式的角色定义（你是谁 + 专属规则）。工作目录、系统与项目上下文（AGENTS.md + 规则）由宿主补在正文之后；想在指定位置出现就写 {{env}} / {{project_context}} 占位符。">
                   <textarea
                     className="modes-prompt"
                     value={effectiveDraft.prompt}
-                    placeholder="该模式的完整系统提示词。留空 = 该模式不产生 system 内容。"
+                    placeholder="只写角色定义。留空 = 该模式不产生 system 内容（环境与项目上下文也不注入）。"
                     onChange={(e) => patchDraft({ prompt: e.target.value })}
                   />
                   <p className={`hint modes-tiny ${oversize ? 'modes-err' : ''}`}>

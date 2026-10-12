@@ -182,8 +182,9 @@ pub struct Mode {
     /// 缺省 [`ModeSkills::All`]（全局 + 模式专属目录）。见 [`ModeSkills`] 与
     /// [`crate::skills::resolve_scope`]。
     pub skills: ModeSkills,
-    /// 该模式的**完整系统提示词**（就是发给模型的 system 消息；含 `{{env}}` /
-    /// `{{project_context}}` 占位符）。空 = 该模式不产生 system 内容。
+    /// 该模式的**角色定义**（指令正文）：运行期经 `prompt_render::fill` 替换其中的 `{{env}}` /
+    /// `{{project_context}}`，**没写的那段补在正文之后**——因此这里只写角色声明与专属规则即可。
+    /// 空 = 该模式不产生 system 内容（两段也不补）。
     pub prompt: String,
     /// true = 该模式**会话级锁定**：会话首次提交后不可再改。
     pub lock: bool,

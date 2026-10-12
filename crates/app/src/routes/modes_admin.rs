@@ -423,7 +423,7 @@ pub(super) struct PromptPreviewQuery {
 /// 指令预览（只读）：`GET /api/prompt/preview?kind=mode|agent&name=&cwd=|session_id=`
 ///
 /// 返回该模式 / 子代理类型**最终下发给模型的 system 全文**（`{{env}}` 与 `{{project_context}}`
-/// 已替换），以及首轮上下文段。与真实运行**同源**——直接调
+/// 已替换、模板没写的那段已补在正文之后），以及首轮上下文段。与真实运行**同源**——直接调
 /// [`crate::agent::build_system_prompt`] / [`crate::agent::build_system_prompt_with_override`]，
 /// 不另写一份装配（对齐 `tool_preview` 的「装配单点」纪律，避免「预览说一套、实际发一套」）。
 ///
