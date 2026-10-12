@@ -40,10 +40,10 @@ import { definitionNameConflict } from './definitionNames.js'
 /// 与「子代理」分区共用同一份名字判据（`definitionNames.js`）。后端的写侧事实：落点是
 /// **目标作用域**那一层，因此「另一层已有同名」是合法的本层新建（项目级覆盖全局），
 /// 只有**同层同名**才是覆盖、只有**内置名**才是硬拒（`PUT /api/modes/<内置名>` → 400）。
-/// 新建模式的**默认骨架**：只写角色定义（角色声明 + 专属规则）。工作目录/系统信息与项目上下文
-/// （AGENTS.md + 规则）由宿主补在正文之后（`prompt_render::fill` 的兜底），不要求作者手抄这两个
-/// 占位符——这正是「模式 = 一个独立智能体，指令框只写它是谁」这条约定的可见形态。
-/// 直接保存也能跑（宿主会把环境与项目上下文接在 `</instructions>` 之前）。
+/// 新建模式的**默认骨架**：只写指令的第一部分（角色声明 + 专属规则）。后两部分——工作目录/系统
+/// 与项目上下文（AGENTS.md + 规则）——由宿主补在正文之后（`prompt_render::fill` 的兜底），不要求
+/// 作者手抄两个占位符——这正是「指令框只写它是谁，其余由宿主接上」这条约定的可见形态。
+/// 直接保存也能跑（宿主会把后两部分接在 `</instructions>` 之前）。
 export const NEW_MODE_PROMPT = [
   '<instructions>',
   '你是 <模式名>，<一句话角色与风格>。',
@@ -201,9 +201,12 @@ function ModeReadOnlyView({ mode, globalDir }) {
         <div className="modes-ro-value">{toolsText}</div>
       </label>
       <label>
-        <span>系统提示词（角色定义）</span>
+        <span>系统提示词（指令的第一部分）</span>
         <pre className="modes-ro-prompt">{mode.prompt || '（无）'}</pre>
       </label>
+      <p className="hint">
+        这段是指令的第一部分（角色定义）；后两部分——工作目录/系统与项目上下文——由宿主接在正文之后。
+      </p>
       <p className="hint">
         手写容器 <code>{`<工作区>/.coder/modes/${mode.name}/${'mode.md'}`}</code>（项目级）或
         <code>{`${String(globalDir || '<数据目录>/modes')}/${mode.name}/mode.md`}</code>（全局）
@@ -652,15 +655,15 @@ export function ModesSection({
                   )}
                 </EditorBlock>
 
-                {/* ⑤ 系统提示词：**该模式的角色定义**——环境与项目上下文由宿主补在正文之后
-                    （`prompt_render::fill`）；写了 `{{env}}` / `{{project_context}}` 就按作者指定的
-                    位置替换、不再补第二次。单栏全宽。 */}
+                {/* ⑤ 系统提示词：指令的**第一部分**（角色定义 + 专属规则）；工作目录/系统与
+                    项目上下文是后两部分，由宿主接在正文之后（`prompt_render::fill`）。
+                    写了 `{{env}}` / `{{project_context}}` 占位符就按作者指定的位置替换、不再补第二次。 */}
                 <EditorBlock title="系统提示词"
-                  hint="只写这个模式的角色定义（你是谁 + 专属规则）。工作目录、系统与项目上下文（AGENTS.md + 规则）由宿主补在正文之后；想在指定位置出现就写 {{env}} / {{project_context}} 占位符。">
+                  hint="这里写指令的第一部分：角色定义（你是谁 + 专属规则）。后两部分——工作目录/系统，以及项目上下文（AGENTS.md + 规则）——由宿主补在正文之后，不必手抄；想在指定位置出现就写 {{env}} / {{project_context}} 占位符。">
                   <textarea
                     className="modes-prompt"
                     value={effectiveDraft.prompt}
-                    placeholder="只写角色定义。留空 = 该模式不产生 system 内容（环境与项目上下文也不注入）。"
+                    placeholder="指令的第一部分：角色定义（留空 = 该模式不产生 system 内容，后两部分也不注入）。"
                     onChange={(e) => patchDraft({ prompt: e.target.value })}
                   />
                   <p className={`hint modes-tiny ${oversize ? 'modes-err' : ''}`}>

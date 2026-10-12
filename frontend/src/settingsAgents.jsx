@@ -165,11 +165,11 @@ function AgentReadOnlyView({ agent }) {
         </div>
       </label>
       <label>
-        <span>系统提示词（角色定义）</span>
+        <span>系统提示词（指令的第一部分）</span>
         <pre className="modes-ro-prompt">{agent.instructions || '（无）'}</pre>
       </label>
       <p className="hint">
-        这段就是该类型子代理的角色定义（不再拼进它收到的任务正文）；环境与项目上下文由宿主补在正文之后。
+        上面这段就是指令的第一部分（角色定义）；后两部分——工作目录/系统与项目上下文——由宿主接在正文之后。
       </p>
     </div>
   )
@@ -544,14 +544,13 @@ export function AgentsSection({
                   )}
                 </EditorBlock>
 
-                {/* ③ 系统提示词：**该类型的角色定义**（类型 = 一个独立智能体）。
-                    环境与项目上下文由宿主补在正文之后（`prompt_render::fill`），界面不再要求手抄占位符。 */}
+                {/* ③ 系统提示词：指令的**第一部分**（角色定义）；后两部分由宿主接在正文之后。 */}
                 <EditorBlock title="系统提示词"
-                  hint="只写这个子代理类型的角色定义；工作目录、系统与项目上下文由宿主补在正文之后（想在指定位置出现就写 {{env}} / {{project_context}} 占位符）。不能为空。">
+                  hint="这里写指令的第一部分：这个子代理类型的角色定义。工作目录/系统与项目上下文由宿主补在正文之后（想在指定位置出现就写 {{env}} / {{project_context}} 占位符）。不能为空。">
                   <textarea
                     className="modes-prompt"
                     value={effectiveDraft.instructions}
-                    placeholder="只写角色定义：职责、工作方式、工具纪律、汇报格式。不能为空。"
+                    placeholder="指令的第一部分：职责、工作方式、工具纪律、汇报格式。不能为空。"
                     onChange={(e) => patchDraft({ instructions: e.target.value })}
                   />
                   <p className={`hint modes-tiny ${oversize || emptyBody ? 'modes-err' : ''}`}>
