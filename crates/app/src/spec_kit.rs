@@ -22,6 +22,7 @@
 //!
 //! 1. **上游刷新**（[`update_from_upstream`]，`POST /api/spec-kit/update`）：拉取上游
 //!    `templates/*.md` 写入本机层，记录 commit；只动模板，不动 `workflow.md` / `commands/`。
+//!    每份带 [`FETCH_ATTEMPTS`] 次重试（本机到 raw.githubusercontent.com 实测间歇失败）。
 //! 2. **手工替换单份文件**：直接改本机层同名文件（[`SNAPSHOT_DIR`] 下）。判据是
 //!    [`FileMeta`] 里的**内容指纹**——指纹与记账不一致即视为「人改过」，之后宿主不再覆盖它
 //!    （既不跟随内置升级，也不被上游刷新顺带改掉）。
@@ -69,8 +70,16 @@ pub const RAW_BASE: &str = "https://raw.githubusercontent.com";
 const GITHUB_API: &str = "https://api.github.com";
 /// 单文件下载上限：模板都是几十 KB，超过即视为异常响应（错误页 / 反代提示页）。
 const MAX_FILE_BYTES: usize = 256 * 1024;
-/// 单次请求整体超时。
-const FETCH_TIMEOUT_SECS: u64 = 20;
+/// 单次请求整体超时（本机链路实测：25 秒不重试时会在多文件刷新里零星失败）。
+const FETCH_TIMEOUT_SECS: u64 = 25;
+/// 单文件拉取尝试次数。
+///
+/// **为什么必须重试**（与 `model_catalog::fetch` 同一实测结论）：本机到 raw.githubusercontent.com
+/// 的链路是**间歇**失败的——实测一次刷新里 5 份文件中有 1～4 份报「error sending request」。
+/// 一次尝试的实现会让「点一下刷新就该齐」变成几乎不可能，而失败的那几份要等人工再点一次。
+const FETCH_ATTEMPTS: usize = 3;
+/// 重试前的递增等待基数（秒）。全部失败返回**最后一次**的错误（真实原因，不拿第一次的顶替）。
+const RETRY_BACKOFF_SECS: u64 = 2;
 
 /// 内嵌快照：`(相对路径, 正文)`。
 ///
@@ -416,6 +425,7 @@ fn sync_layer_with(files: &[(&str, &str)]) -> SyncReport {
 ///
 /// **逐项独立成败**：五份模板各拉各的，失败的项保留旧内容并如实进 [`UpdateReport::failed`]，
 /// 成功的项照常落盘——一次网络抖动不该让整次刷新归零（与「维护循环里单项失败不中止整轮」同一纪律）。
+/// 每份另带 [`FETCH_ATTEMPTS`] 次重试，理由见该常量。
 /// commit 取不到不算失败：模板内容才是主体，commit 只是出处记录。
 pub async fn update_from_upstream(client: &reqwest::Client, base: &str) -> UpdateReport {
     let base = base.trim_end_matches('/');
@@ -499,8 +509,30 @@ async fn fetch_commit(client: &reqwest::Client) -> Option<String> {
     body.get("sha")?.as_str().map(str::to_string)
 }
 
-/// 下载单个文件（带整体超时与体积上限；错误一律带 URL 语境由调用方汇总）。
+/// 下载单个文件（带有限重试、整体超时与体积上限；错误一律带 URL 语境由调用方汇总）。
+///
+/// 重试的取值与理由见 [`FETCH_ATTEMPTS`]：本机到 `raw.githubusercontent.com` 是间歇失败的。
 async fn fetch_bytes(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 0..FETCH_ATTEMPTS {
+        if attempt > 0 {
+            let wait = RETRY_BACKOFF_SECS * (1 << (attempt - 1));
+            tracing::debug!(attempt, wait_secs = wait, url = %url, "spec-kit 上游文件下载失败，稍后重试");
+            tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        }
+        match fetch_once(client, url).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => {
+                tracing::warn!(attempt = attempt + 1, url = %url, "spec-kit 上游文件下载失败: {e}");
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("下载失败（无错误详情）")))
+}
+
+/// 单次下载（一次 HTTP 请求）。
+async fn fetch_once(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
     let resp = client
         .get(url)
         .header("User-Agent", "coder-spec-kit-updater")

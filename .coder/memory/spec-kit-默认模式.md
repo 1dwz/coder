@@ -41,6 +41,8 @@
   不得当校验和用于跨机器比对。
 - **上游 `scripts/`（bash / powershell / python）、`extensions/`、`presets/`、`bundles/` 有意不内置**：
   建目录与拷模板由 agent 自己的工具完成。快照与上游 CLI **不等价**，不要声称 100% 一致。
+- **刷新带 3 次重试**（单次超时 25s）：本机到 `raw.githubusercontent.com` 实测间歇失败，
+  一次尝试的实现下「点一下刷新就该齐」几乎不可能；失败项逐条列在 `report.failed` 里。
 - **更新路径有三条**：`POST /api/spec-kit/update`（刷新模板）；手改 `<数据目录>/spec-kit/` 同名文件
   （改过的宿主不再覆盖）；手写 `<数据目录>/modes/default/mode.md` 或 `.coder/modes/default/mode.md`
   （换掉模式指令本身——内置模式定义不经界面与 API 改写）。
@@ -50,5 +52,6 @@
 - `cargo test -p app --bins spec_kit`（模块：内嵌表 / pin / 三层同步分支 / 段正文 / 注入判据）
 - `cargo test -p app --bins 规范驱动开发`（装配链：契约进 system、段进上下文，且 minimal / plan /
   子代理的指令与上下文都不得出现 `spec-kit` 或 `.specify/`，共享规则段同样不得混入）
-- 联网真拉（可选）：`cargo test -p app --bins spec_kit -- --ignored`
+- 联网真拉（可选）：`cargo test -p app --bins 真实上游刷新可写盘 -- --ignored`
+  （也是重试参数的验收：加重试前实测 5 份里 4 份因链路间歇失败）
 - 线上读数：`curl http://127.0.0.1:7610/api/spec-kit`
