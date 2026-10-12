@@ -3195,7 +3195,7 @@ pub async fn build_system_prompt(
     tool_limit: Option<&[String]>,
 ) -> (String, String) {
     let system = build_system_text(cwd, mode);
-    let context = build_initial_context(cwd, state, mode, tool_limit).await;
+    let context = build_initial_context(cwd, state, mode, tool_limit, &system).await;
     (system, context)
 }
 
@@ -3207,11 +3207,16 @@ pub async fn build_system_prompt(
 /// 2026-10-11 实测：收窄白名单的子代理（内置 `explore`）曾拿到技能段却没有 `use_skill`；
 /// 极简模式（roster 不含 `use_skill`）也曾列出技能；MCP 段的门还把 `tool_limit` 硬编码成
 /// `None`。三条同源，统一在本函数过这一道门。
+///
+/// `instruction` 是本轮**实际下发的 system 文本**（模式模板或子代理类型模板，已渲染）：
+/// 需要按「指令是否引用了某项能力」决定注入的段（如 spec-kit 快照）以它为判据，
+/// 因此自定义模式/子代理类型改指令即自动同步，不必在宿主侧再登记一次。
 async fn build_initial_context(
     cwd: &str,
     state: &AppState,
     mode: &crate::run_mode::RunMode,
     tool_limit: Option<&[String]>,
+    instruction: &str,
 ) -> String {
     let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit);
     let mut builder = crate::system_prompt::ContextBuilder::new();
@@ -3242,6 +3247,18 @@ async fn build_initial_context(
             loadable
                 .iter()
                 .map(|(name, transport)| (name.clone(), transport.clone())),
+        );
+    }
+
+    // spec-kit 参考快照段：**指令引用了它**（默认模式的内置指令就是）且 `read_file` 真会下发时才注入。
+    // 判据用实际下发的 system 文本，而不是模式名——模式/子代理类型定义可被用户按层覆盖，
+    // 那时「还需不需要这段」只有那份指令自己知道；用模式名判，自定义过的指令会拿到一段无关噪音。
+    if crate::spec_kit::wanted_in_context(instruction)
+        && pipeline.check("read_file", "read_file").allowed()
+    {
+        builder.push_context_section(
+            crate::spec_kit::CONTEXT_TITLE,
+            &crate::spec_kit::context_section(),
         );
     }
 
@@ -3303,7 +3320,7 @@ pub async fn build_system_prompt_with_override(
         }
         None => build_system_text(cwd, mode),
     };
-    let context = build_initial_context(cwd, state, mode, tool_limit).await;
+    let context = build_initial_context(cwd, state, mode, tool_limit, &system).await;
     (system, context)
 }
 

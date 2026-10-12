@@ -4776,3 +4776,107 @@ fn 上下文注入事件的线上名字是前端在听的那个() {
     .unwrap();
     assert_eq!(c["type"], "compacted", "{c}");
 }
+
+/// 默认模式 = 规范驱动开发（SDD）：产物契约进 system、spec-kit 快照段进首轮上下文；
+/// **其它模式不受影响**（指令与上下文两侧都不得出现快照的内容或段）。
+///
+/// 这条守的是「默认模式彻底使用 spec 开发，且不波及其他 mode」这个交付约束——
+/// 快照资源本身有 `spec_kit` 模块自己的单测，这里守的是**装配链**：契约那段真的下发了没有、
+/// 段里给的目录在盘上存在没有、以及别的模式有没有被顺带污染。
+///
+/// 反向对照（已逐条实测）：
+/// ① 删掉 `mode/default.md` 里的 `.specify` 契约行 → system 断言即红；
+/// ② 删掉 `build_initial_context` 里的 spec-kit 段 → 默认模式的 context 断言即红；
+/// ③ 把注入判据从「指令引用快照」改成恒真 → minimal / plan / 子代理三条「不得出现」断言即红。
+#[tokio::test]
+async fn 默认模式走规范驱动开发且不波及其他模式() {
+    // 本用例会经 `paths::data_dir()` 取快照目录，必须钉住进程级数据目录
+    // （否则并行用例改了它，这里读到的是真实 `%APPDATA%/coder`）。
+    let _pin = crate::test_support::pin_data_dir("sdd-mode");
+    let dir = crate::test_support::fresh_temp_dir("sdd-mode-ws");
+    let state = crate::test_support::state_with_dir(&dir);
+    let cwd = dir.to_string_lossy().to_string();
+
+    // 快照落盘（生产由 `bootstrap` 调用）：段里给的路径必须真的存在，否则模型照它 read_file
+    // 只会拿到「文件不存在」，而那与「契约没写」是同一种失效。
+    let synced = crate::spec_kit::sync_layer();
+    assert!(synced.written > 0, "首次同步应把内置快照落盘");
+    let layer = crate::spec_kit::layer_dir();
+    for rel in [
+        "workflow.md",
+        "commands/specify.md",
+        "templates/spec-template.md",
+    ] {
+        assert!(layer.join(rel).is_file(), "快照缺 {rel}");
+    }
+
+    // ① 默认模式的 system：SDD 契约的硬锚点（产物路径 / 阶段 / 澄清标记 / 角色声明）。
+    let default_mode = crate::run_mode::RunMode::Default;
+    let (sys_default, ctx_default) =
+        build_system_prompt(&cwd, &state, true, &default_mode, None).await;
+    for needle in [
+        "你是 coder",
+        ".specify/memory/constitution.md",
+        "specs/NNN-短名/spec.md",
+        "tasks.md",
+        "converge",
+        "[NEEDS CLARIFICATION",
+    ] {
+        assert!(
+            sys_default.contains(needle),
+            "默认模式 system 缺 {needle}（规范化流程没进指令）"
+        );
+    }
+
+    // ② 首轮上下文：快照段在场，且给出逐阶段细则与更新入口。
+    assert!(
+        ctx_default.contains("## spec-kit 参考快照"),
+        "默认模式必须拿到快照段: {ctx_default}"
+    );
+    assert!(
+        ctx_default.contains("commands/specify.md") && ctx_default.contains("workflow.md"),
+        "段里必须给出按需读取的落点: {ctx_default}"
+    );
+
+    // ③ 其他模式：指令与上下文都不得出现快照的内容或段。
+    let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
+    let (sys_minimal, ctx_minimal) = build_system_prompt(&cwd, &state, true, &minimal, None).await;
+    let (sys_plan, ctx_plan) =
+        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Plan, None).await;
+    // 子代理形态：类型指令不引用快照（走 `system_override` 那条装配路径）。
+    let (sys_sub, ctx_sub) = build_system_prompt_with_override(
+        &cwd,
+        &state,
+        false,
+        &default_mode,
+        Some("你是探索子代理。\n{{env}}\n{{project_context}}\n"),
+        None,
+    )
+    .await;
+    for (name, sys, ctx) in [
+        ("minimal", &sys_minimal, &ctx_minimal),
+        ("plan", &sys_plan, &ctx_plan),
+        ("子代理", &sys_sub, &ctx_sub),
+    ] {
+        assert!(
+            !sys.contains("spec-kit") && !sys.contains(".specify/"),
+            "{name} 的 system 不得被默认模式的流程污染: {sys}"
+        );
+        assert!(
+            !ctx.contains("spec-kit") && !ctx.contains(".specify/"),
+            "{name} 的上下文不得注入快照段: {ctx}"
+        );
+    }
+    // 极简模式的 roster 里没有 read_file（能力边界靠白名单）也算不上门——但它的 roster
+    // **含** read_file，真正的门是「指令未引用快照」，上一条断言即覆盖。
+
+    // ④ 共享规则段（`{{project_context}}`，所有模式共用）也不得混入 spec-kit：
+    // 一旦混进去，就会顺带改写 minimal / plan 的行为——这正是本次交付要避免的。
+    let shared = crate::rules::render_for_prompt(&crate::rules::collect(&cwd));
+    assert!(
+        !shared.contains("spec-kit") && !shared.contains(".specify/"),
+        "共享规则段不得出现 spec-kit 内容（会污染所有模式）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

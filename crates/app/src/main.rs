@@ -44,6 +44,7 @@ mod session_models;
 mod settings;
 mod skills;
 mod snapshots;
+mod spec_kit;
 mod state;
 mod subagent;
 mod subagent_models;
@@ -389,6 +390,16 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // 模型要按提示词里给的路径 `read_file` 取全文——磁盘上必须有一份与当前版本一致的副本。
     let builtin_rules = rules::materialize_builtin_rules();
     tracing::debug!(files = builtin_rules, "内置规则落盘完成");
+
+    // spec-kit 内置快照落盘（逐文件同步）：默认模式的 SDD 流程细则与模板不在 system 里，
+    // 模型按首轮上下文给的路径按需 `read_file`，因此磁盘上必须有一份。
+    // 与内置规则的关键差别：**不覆盖人工修改过的文件**（用户可在本机层换掉单份模板/细则）。
+    let snapshot = spec_kit::sync_layer();
+    tracing::debug!(
+        written = snapshot.written,
+        kept = snapshot.kept,
+        "spec-kit 快照同步完成"
+    );
 
     // 周期性维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
     // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。

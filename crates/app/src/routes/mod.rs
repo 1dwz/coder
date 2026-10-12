@@ -26,6 +26,8 @@ mod modes_admin;
 #[cfg(test)]
 pub(crate) use modes_admin::mode_json_for_test;
 mod runs;
+/// spec-kit 快照端点（状态读数 + 从上游刷新模板），见其模块文档。
+mod spec_kit_admin;
 mod tasks;
 mod tool_registry;
 
@@ -121,6 +123,12 @@ pub fn router() -> Router<SharedState> {
         )
         // 指令预览（只读）：某模式 / 子代理类型最终下发的 system 全文（与真实运行同源）。
         .route("/api/prompt/preview", get(modes_admin::prompt_preview))
+        // spec-kit 内置快照（默认模式的 SDD 模板与流程细则）：读数 + 从上游刷新。
+        .route("/api/spec-kit", get(spec_kit_admin::get_spec_kit))
+        .route(
+            "/api/spec-kit/update",
+            post(spec_kit_admin::update_spec_kit),
+        )
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
         .route(
