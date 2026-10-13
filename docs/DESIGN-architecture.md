@@ -192,11 +192,11 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 `bootstrap()` 依次：打开 DB → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP
 client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` → 读盘载入模型目录缓存
 （不联网）→ 注册 autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 →
-拉起三个常驻任务（维护 / MCP watch / 插件 watch）。
+拉起四个常驻任务（维护 / MCP watch / 插件 watch / **spec-kit 快照自动检查**）。
 
 回到 `main` 后：`recover_runs`（续跑重启前未完成的任务）→ `--unattended` 则跑完即退
 → 否则绑监听 → `ensure_token`（口令）→ 合并路由并挂鉴权门 → `spawn_lan_supervisor`
-（第四个常驻任务）→ `serve_swappable` 进入 accept 循环。
+（第五个常驻任务）→ `serve_swappable` 进入 accept 循环。
 
 **顺序里有依赖**：`recover_runs` 必须在 runner 注册（`set_runner`）之后，否则恢复出来
 的任务派发子代理时找不到 runner。
@@ -214,7 +214,7 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 - 对端地址由这里手工注入 `ConnectInfo`，鉴权门靠它区分本机与同网段设备（漏注入会让
   本机也 401，是响亮的失败而非静默放行）。
 
-### 6.3 四个常驻任务（都经 `resident::drive`）
+### 6.3 五个常驻任务（都经 `resident::drive`）
 
 | 任务 | 职责 | 间隔 |
 | --- | --- | --- |
@@ -222,6 +222,10 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 | mcp_watch | `mcp.json` 指纹热重载（差量对账） | 秒级 |
 | plugin_watch | `plugins.json` 指纹热重载 | 秒级 |
 | lan_supervisor | 读 `lan_enabled` 并就地切换监听器 | 秒级 |
+| spec_kit_refresh | spec-kit 快照自动检查：到期则条件请求上游五份模板（304 = 未变），失败按次退避；人改过的文件不覆盖 | 心跳 10 分钟 / 周期 6 小时 |
+
+**心跳与周期可以不同**（`spec_kit_refresh` 就是这样）：心跳只回答「到期了没」，到期才真发请求。
+心跳必须明显小于周期——否则退避算出的「10 分钟后重试」要等到下一个周期才被执行。
 
 **一律经 `resident::drive`，不得再写裸 `tokio::spawn(loop {…})`**：`drive` 把每轮循环体
 包进 `catch_unwind`，单轮 panic 只记数、下一轮照常执行；心跳取「**成功完成**」（按「开始

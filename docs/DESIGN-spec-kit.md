@@ -90,32 +90,66 @@
 （属于项目、随版本库走），宿主再往工作区写第二份参考资料只会让「哪份是真的」变成问题。
 要按项目定制模板，就改项目自己的 `.specify/templates/`。
 
-### 2.7 刷新必须带重试（否则「点一下就该齐」几乎不可能）
+### 2.7 刷新带重试，并且**自动进行**（不需用户想起来去点）
 
 本机到 `raw.githubusercontent.com` 的链路是**间歇失败**的（与 `model_catalog::fetch` 里早已记下的
 同一实测结论）：第一次真机验收时，5 份模板里有 4 份报「error sending request」。
-因此 [`spec_kit::fetch_bytes`](../../crates/app/src/spec_kit.rs) 每份带 3 次尝试（递增 2s / 4s 间隔）、
-单次请求超时 25s；全部失败才计入 `failed`，且报的是**最后一次**的真实错误。
-实测：加重试后同一链路一次拉齐 5 份（`--ignored` 的联网用例稳定通过）。
+因此单文件下载带 3 次尝试（递增 2s / 4s）、单次请求超时 25s；全部失败才计入 `failed`，
+且报的是**最后一次**的真实错误。实测：加重试后同一链路一次拉齐 5 份。
+
+**自动化（2026-10-13 加）**：上游 spec-kit 更新频繁，而「记得去点一下 POST」在实际使用中等同于不更新。
+常驻任务 `spec_kit_refresh` 每 `AUTO_TICK_SECS`（10 分钟）醒一次，只在到期时才真发请求：
+
+- **周期** `AUTO_REFRESH_SECS` = 6 小时；首次运行（记账缺失）**立即到期**——新装就该拿到当时的上游快照。
+- **条件请求**：带上记账里的 `ETag`（`If-None-Match`）。上游未变 → 304，既不重写也不多传正文。
+  这是「频繁检查但不折腾」的关键；实测 raw.githubusercontent.com 确实支持（返回 304）。
+  跳过的分支见 [`spec_kit::fetch_once`](../../crates/app/src/spec_kit.rs)：**304 必须在 `is_success()` 之前判**，
+  否则会被归成「上游异常」而白白重试三次。
+- **失败退避**：`next_due_secs(now, last, failures)` 纯函数——一次失败后 10 分钟重试，
+  按次数翻倍（20 / 40…）封顶一个周期；成功清零。记账**落盘**，重启不清零（否则反复重启＝暴力轮询上游）。
+- **心跳取舍**：心跳（10 分钟）远小于周期（6 小时）是故意的。若心跳＝周期，退避算出的
+  「10 分钟后重试」要等到下一个 6 小时才被执行；而 10 分钟心跳让 `/api/health` 的停摆判据（×3 = 30 分钟）
+  也才有意义。
+
+### 2.8 自动化之前必须先堵的一个洞：不静默覆盖
+
+`apply_upstream` 原先是**无条件覆盖**——一旦自动检查跑起来，用户手改的模板会在下一个周期被
+无提示地顶掉，而自动化的本质就是「没人在旁边看着」。现在判据与启动同步同源：
+**指纹与记账一致**才写；不一致（人改过 / 手工放入）→ 跳过并计入 `kept_modified`。
+
+两个细节：
+
+- 跳过时仍**更新 ETag**（但不动 `sha`）：下一次条件请求直接 304，不必反复下载一份注定不写的正文；
+  而 `sha` 保持旧值使「已改」的判定不被自己抹掉。
+- **commit 只在真有内容要写时才去问**：它是出处记录，不值得为「一切都未变」多打一次
+  api.github.com（该域名在本机实测时常超时，且未认证调用有速率上限）。
 
 ## 3. 契约面
 
 | 面 | 内容 |
 |---|---|
 | 载体 | `crates/app/resources/speckit/{README.md,workflow.md,UPSTREAM.json,LICENSE,templates/*.md,commands/*.md}`（`crate::spec_kit` 的 `FILES` 表内嵌） |
-| 本机层 | `<数据目录>/spec-kit/`（启动时 `spec_kit::sync_layer` 逐文件同步；`_meta.json` 记账） |
-| 端点 | `GET /api/spec-kit`（读数）、`POST /api/spec-kit/update`（刷新模板；全失败 = 502） |
+| 本机层 | `<数据目录>/spec-kit/`（启动时 `spec_kit::sync_layer` 逐文件同步；`_meta.json` 记账：逐文件指纹 / ETag / 自动检查状态） |
+| 端点 | `GET /api/spec-kit`（读数，含 `auto` 段）、`POST /api/spec-kit/update`（立即刷新；全失败 = 502） |
+| 自动检查 | `main.rs::spawn_spec_kit_refresh` → `spec_kit::auto_refresh_if_due`（常驻任务 `spec_kit_refresh`，心跳 `AUTO_TICK_SECS`） |
 | 指令 | `resources/prompt/mode/default.md`（默认模式 system 的第一部分） |
 | 首轮上下文 | 标题 `spec-kit 参考快照`，由 `agent::build_initial_context` 注入，门见 §2.5 |
 | 上游 pin | `UPSTREAM.json`（repo / ref / commit / upstream_version / license），刷新时另记 commit |
 
 ## 4. 边界（不得过度声称）
 
-- **只刷新模板**：`POST /api/spec-kit/update` 拉的是上游 `templates/*.md` 五份。
+- **只刷新模板**：`POST /api/spec-kit/update` 与自动检查拉的都是上游 `templates/*.md` 五份。
   `workflow.md` / `commands/` 是 coder 自写口径，**不随上游刷新**（上游同名文件服务另一套 harness，
-  拉过来将与模式指令冲突）；`LICENSE` 也不在刷新面（上游许可不随模板版本漂移）。要改它们就改本机层同名文件，或等 coder 版本升级。
+  拉过来将与模式指令冲突）；`LICENSE` 也不在刷新面（上游许可不随模板版本漂移）。
+- **自动检查只覆盖模板**，因此「上游改了他们的 `templates/commands/*.md` 里的流程措辞」不会
+  自动进入 coder 的内置命令——那批是 coder 自写的操作细则，得跟着版本走（有意如此：
+  上游那批依赖 `{SCRIPT}` 脚本与钩子，与本仓工具链对不上，直接拉过来会与模式指令矛盾）。要改它们就改本机层同名文件，或等 coder 版本升级。
 - **上游文件清单是固定表**（`spec_kit::UPSTREAM_TEMPLATES`）：上游新增模板不会自动进来，
   需要一次代码改动——「新增的文件要不要进流程」是设计决定，不是拉取决定。
+- **自动检查不是「上游同步」**：它只保证那五份模板跟得上上游，不宣称与上游项目功能对齐。
+- **失败不降级服务**：`auto.last_result = failed` 时快照仍可用（内置副本全在），
+  因此它**不进** `/api/health` 的降级判据；但常驻任务停摆（30 分钟没成功跑完一轮）
+  会降为 `resident_stalled`——那是循环真死了，与上游不可达是两件事。
 - **不内置脚本与钩子**（见 §2.3）：因此本项目不声称与上游 CLI 100% 等价。
 - **顺序是「先核验、后写代码」**，不是「先写代码再补规范」：微改动保留一条窄通道（改动只落在一处、
   不新增对外行为、一条命令可回退），此时仍要留短版 `spec.md` 与单条 `tasks.md`。
@@ -136,7 +170,12 @@
 | `spec_kit::tests::注入判据看模式指令` | 引用即注入、不引用即不注入（含默认真身） |
 | `agent/tests.rs::项目上下文提到快照不得让其他模式拿到快照段` | **判据只能是指令模板**：AGENTS.md / 工作区规则里提到 `spec-kit` 时 minimal 与子代理仍不得拿到快照段（线上 preview 实测的真实泄漏；反向对照：把判据改回渲染后的 system 即红） |
 | `agent/tests.rs::项目上下文提到快照不得让其他模式拿到快照段` | **判据只能是指令模板**：AGENTS.md / 工作区规则里提到 `spec-kit` 时 minimal 与子代理仍不得拿到快照段（线上 preview 实测的真实泄漏；反向对照：把判据改回渲染后的 system 即红） |
-| `spec_kit::tests::真实上游刷新可写盘`（`#[ignore]`） | 联网真实拉取五份模板并落盘 |
+| `spec_kit::tests::到期与退避判据` | 纯函数：从未检查→立即到期 / 满周期→到期 / 失败按次指数退避且封顶 / 时钟回拨不 panic |
+| `spec_kit::tests::自动检查不覆盖人改过的文件` | 自动化的**关键前提**：人改过的文件不被写、报进 `kept_modified`，但 ETag 仍更新、`sha` 不动（反向对照：去掉 `untouched` 判据即红） |
+| `spec_kit::tests::手工放入的文件不被覆盖` | 无记账的文件（人手工放入）同样保守对待 |
+| `spec_kit::tests::自动检查记账落盘` | `auto` 记账（时刻 / 结论 / 失败计数 / 原因）落盘可回读；成功一次清零失败计数 |
+| `spec_kit::tests::空入参不写盘` | 「全部 304」这条路径不写盘、不报错 |
+| `spec_kit::tests::真实上游刷新可写盘`（`#[ignore]`） | 联网：全量拉一遍拿到 ETag；紧接着 `auto_refresh` **应全部命中 304**、不重写任何文件（也是重试参数的验收） |
 | `agent/tests.rs::默认模式走规范驱动开发且不波及其他模式` | 装配链：SDD 契约进 system、快照段进上下文，且 minimal / plan / 子代理的指令与上下文**都不得出现** `spec-kit` / `.specify/`；共享规则段同样不得混入 |
 
 ## 6. 当时否掉的其它做法

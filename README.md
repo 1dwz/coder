@@ -42,7 +42,7 @@ crates/common/                 跨 crate 共享类型：ToolDef、ExecuteRespons
 
 crates/app/src/
   main.rs                      启动装配、周期维护、mcp/plugins 指纹热重载、
-                               局域网监听自愈、recover_runs 任务恢复
+                               spec-kit 快照自动检查、局域网监听自愈、recover_runs 任务恢复
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、事件类型 chat_event、压缩 compaction
   system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / lazy MCP / 可用命令 / spec-kit 快照 / 工作区不存在）
@@ -60,7 +60,8 @@ crates/app/src/
   health/                      /api/health 的真实读数（探针失败即 503，不硬编码）
   tools/ tool_catalog.rs run_mode.rs modes.rs   内置工具分发；schema 缓存与装配；模式定义与
                                进缓存前的门禁（roster 白名单 + 只读模式，下发/执行共用一处判据）
-  spec_kit.rs                  内置 spec-kit 快照：层叠读侧、启动落盘、从上游刷新、首轮段正文
+  spec_kit.rs                  内置 spec-kit 快照：层叠读侧、启动落盘、自动周期检查（条件请求 + 退避）、
+                               从上游手动刷新、首轮段正文
   commands.rs                  命令机制：人机双入口的流程指引（内置 + 全局 + 项目级；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引
   agents.rs skills.rs subagent/   内置两类子代理（general/explore）与自定义；技能；派发、记录与恢复

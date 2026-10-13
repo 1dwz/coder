@@ -701,7 +701,7 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 | --- | --- |
 | `status` | `ok` / `degraded`。**`degraded` 时端点返回 503**，但响应体仍是完整读数 |
 | **`degraded_because`** | 触发降级的**判据码**数组（正常时为空数组）：`db_probe_failed` / `integrity_check_failed` / `mcp_failed` / `plugins_failed` / `resident_stalled`。只有一个 `"degraded"` 的报告会让我把性质完全不同的事混成同一条命令：DB 探针失败=数据路径坏了要立刻处理；某个外部 MCP 没连上=少一批工具，进程本身正常（配置指向一个本机不存在的可执行文件时它会**永远**停在 degraded）。**要不要重启进程只取决于这个区分** |
-| **`residents.total` / `.omitted` / `.list`** | 常驻后台任务的**存活读数**（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听）。每项：`{name, interval_secs, age_secs, panics, last_panic?, stalled}`。存在的理由：这四个循环停摆时 HTTP 仍正常响应、`uptime_secs` 照样增长，磁盘却不再被回收、配置改了也不再生效——“活着但不可用”只能靠这条读数看出来。`panics > 0` = 至少有一轮没干成事（已被自愈接住，要看原因就看 `last_panic` 或日志）；`stalled` = 已连续三倍间隔没**成功完成**（阈值 `resident::STALL_TICK_MULTIPLE`，心跳取「成功完成」而非「开始执行」，否则持续 panic 的循环会显示健康）。任一 `stalled` 即降级为 `resident_stalled`。`omitted` 是超上限时的省略数（可能不为 0 时必须报出来，读数面板上“少一行”最容易骗人）。旧版服务器没这个字段时界面显 `—` 且**不**报警 |
+| **`residents.total` / `.omitted` / `.list`** | 常驻后台任务的**存活读数**（周期维护 / MCP 热重载 / 插件热重载 / 局域网监听 / spec-kit 快照自动检查）。每项：`{name, interval_secs, age_secs, panics, last_panic?, stalled}`。存在的理由：这些循环停摆时 HTTP 仍正常响应、`uptime_secs` 照样增长，磁盘却不再被回收、配置改了也不再生效——“活着但不可用”只能靠这条读数看出来。`panics > 0` = 至少有一轮没干成事（已被自愈接住，要看原因就看 `last_panic` 或日志）；`stalled` = 已连续三倍间隔没**成功完成**（阈值 `resident::STALL_TICK_MULTIPLE`，心跳取「成功完成」而非「开始执行」，否则持续 panic 的循环会显示健康）。任一 `stalled` 即降级为 `resident_stalled`。`omitted` 是超上限时的省略数（可能不为 0 时必须报出来，读数面板上“少一行”最容易骗人）。旧版服务器没这个字段时界面显 `—` 且**不**报警 |
 | **`mcp.failed_detail` / `plugins.failed_detail`** | 失败条目的 `[{name, error}]`，按名称有序，最多 20 条、原因截到 200 字符（末尾带 `…`）。计数只回答「坏了几个」，**名字才回答得了「坏的是哪一个」**——没有它就得去翻启动日志，而这条读数的存在意义正是不必翻日志。设置页的「存储与运行状态」卡片把它拼进该行提示（`失败的是：xxx`）。旧版服务器没这个字段时界面退回笼统说法，**不**显示成「没有失败项」 |
 | `runs.active_entries` | 内存活跃订阅数（长期上涨即 entry 未释放） |
 | `runs.queued_total` | 全局待执行队列深度（队列堆积的唯一全局信号） |
@@ -1081,16 +1081,35 @@ specs/NNN-短名/bugs/<短名>.md       缺陷修复的复现 / 根因 / 修复 
 
 | 端点 | 方法 | 作用 |
 | --- | --- | --- |
-| `/api/spec-kit` | GET | 本机层目录、内置 pin、逐文件来源（`embedded` / `local` / `upstream` / `modified`）与字节数 |
+| `/api/spec-kit` | GET | 本机层目录、内置 pin、**自动检查状态（`auto`）**、逐文件来源（`embedded` / `local` / `upstream` / `modified`）与字节数 |
 | `POST /api/spec-kit/update` | POST | 从上游拉取五份模板写入本机层；**逐项独立成败**，失败项保留旧内容（一个字节都没更新则 502）；每份带 3 次重试（本机链路间歇失败实测） |
 
-**两层叠放**：内置（编译期内嵌，随版本发布）→ `<数据目录>/spec-kit/`（本机层，默认
-`%APPDATA%/coder/spec-kit`）。**三条更新路径**都是显式的，不存在静默覆盖：
+**自动更新（默认开启，无需任何操作）**：上游 spec-kit 更新频繁，快照不能长期冻结，
+因此宿主自己定期检查——不必想起来去点那个 POST。
 
-1. `POST /api/spec-kit/update` 刷新模板并记录上游 commit；
-2. 手工改本机层同名文件——**改过的文件宿主不再覆盖**（按内容指纹判定：既不跟随内置升级，
-   也不会被上游刷新顺带改掉）；
-3. 换掉默认模式指令本身：手写 `<数据目录>/modes/default/mode.md` 或工作区
+- **周期 6 小时**（`spec_kit::AUTO_REFRESH_SECS`）；常驻任务的心跳是 **10 分钟**
+  （`AUTO_TICK_SECS`）：心跳只回答「到期了没」，到期才真发请求。心跳快才能让「失败退避」在下一轮就地生效，
+  同时让 `/api/health` 的停摆判据（心跳 ×3 = 30 分钟）有实际意义。
+- **检查是条件请求**（`If-None-Match`）：上游未变时只回 **304**（几百字节），既不重写磁盘也不多传正文。
+  所以「频繁检查」不等于「频繁下载」。
+- **失败退避**：一次失败后 10 分钟重试，失败次数越多退得越久（20 / 40…分钟），封顶一个周期；
+  成功一次即清零。重启不会把退避清零（记账在磁盘上），免得反复重启变成对上游的暴力轮询。
+- **人改过的文件永不被自动覆盖**：判据是内容指纹与记账对不对得上。被拦下的文件会在刷新回执的
+  `kept_modified` 里如实列出（否则你只会看到「我的模板为什么没跟着更新」而没有答案）。
+- **读数与报警**：`GET /api/spec-kit` 的 `auto` 段给出 `last_checked_at` / `next_due_secs` /
+  `last_result`（`updated` / `unchanged` / `kept_modified` / `failed`）/ `consecutive_failures` / `last_error`；
+  该常驻任务自身出现在 `/api/health` 的 `residents` 里（名 `spec_kit_refresh`，停摆即降级为 `resident_stalled`）。
+  `last_result: failed` **不参与** `status` 降级判定：上游不可达时快照仍可用（内置副本全在），
+  把网络问题报成服务降级会把真故障淹掉。
+
+**两层叠放**：内置（编译期内嵌，随版本发布）→ `<数据目录>/spec-kit/`（本机层，默认
+`%APPDATA%/coder/spec-kit`）。**四条更新路径**都是显式的，不存在静默覆盖：
+
+1. **自动周期检查**（默认路径，见上表下段：6 小时条件请求 + 失败退避）；
+2. `POST /api/spec-kit/update` 立即刷新（无条件拉全量）；
+3. 手工改本机层同名文件——**改过的文件宿主不再覆盖**（按内容指纹判定：既不跟随内置升级，
+   也不会被自动检查或手动刷新顶掉）；
+4. 换掉默认模式指令本身：手写 `<数据目录>/modes/default/mode.md` 或工作区
    `.coder/modes/default/mode.md`（内置模式定义不经界面与 API 改写，见上节）。
 
 **注入判据挂在指令文本上**：首轮上下文那段只有在本轮那份**指令模板**引用了 `spec-kit` 时才注入。

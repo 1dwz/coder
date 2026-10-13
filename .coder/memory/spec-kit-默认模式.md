@@ -20,8 +20,18 @@
   （默认 `%APPDATA%/coder/spec-kit`）。**没有项目级层**（项目里真正的产物是 `.specify/` 与 `specs/`）。
 - **启动同步**：`main.rs::bootstrap` 调 `spec_kit::sync_layer()`——补缺、跟进内置升级；
   内容指纹与记账不符或 `origin = upstream` 的文件**不动**（记账在 `<数据目录>/spec-kit/_meta.json`）。
-- **端点**：`GET /api/spec-kit`（本机层目录、内置 pin、逐文件来源 `embedded|local|upstream|modified`、字节数）、
-  `POST /api/spec-kit/update`（拉上游 `templates/*.md` 五份；逐项独立成败；一个字节都没更新则 502）。
+- **自动更新（默认开，2026-10-13 加）**：常驻任务 `spec_kit_refresh`，心跳 `AUTO_TICK_SECS` = 600s；
+  到期才真发请求，周期 `AUTO_REFRESH_SECS` = 6h；**首次（记账缺失）立即到期**。
+  检查是**条件请求**（`If-None-Match`，ETag 存在记账里）：上游未变 → 304，不写盘不多传。
+  失败退避由纯函数 `next_due_secs(now, last, failures)` 给：600s → 1200s → … 封顶 6h，成功清零；
+  记账落盘，**重启不清零**。入口 `spec_kit::auto_refresh_if_due(client, RAW_BASE)`。
+- **人改过的文件永不被自动覆盖**：`apply_upstream` 的判据是「指纹与记账一致」；
+  不一致 → 跳过 + 报进 `UpdateReport::kept_modified`，但**仍更新 ETag**（不动 `sha`）。
+  反向对照：去掉该判据，`自动检查不覆盖人改过的文件` / `手工放入的文件不被覆盖` 两条即红。
+- **commit 只在真有内容要写时才去问**（api.github.com 在本机常超时；它只是出处记录）。
+- **端点**：`GET /api/spec-kit`（本机层目录、内置 pin、**`auto` 自动检查读数**、逐文件来源
+  `embedded|local|upstream|modified`、字节数）、`POST /api/spec-kit/update`（**无条件**拉全量；
+  逐项独立成败；一个字节都没更新则 502）。
 - **首轮上下文段的注入门（两道，缺一不注入）**：本轮下发的 system 文本里出现过 `spec-kit`
   （`spec_kit::wanted_in_context`）**且** `Pipeline::check("read_file")` 放行。段标题 `spec-kit 参考快照`。
 - **上游 pin**：`resources/speckit/UPSTREAM.json`（repo / ref / commit / upstream_version / license）。
@@ -43,9 +53,10 @@
   建目录与拷模板由 agent 自己的工具完成。快照与上游 CLI **不等价**，不要声称 100% 一致。
 - **刷新带 3 次重试**（单次超时 25s）：本机到 `raw.githubusercontent.com` 实测间歇失败，
   一次尝试的实现下「点一下刷新就该齐」几乎不可能；失败项逐条列在 `report.failed` 里。
-- **更新路径有三条**：`POST /api/spec-kit/update`（刷新模板）；手改 `<数据目录>/spec-kit/` 同名文件
-  （改过的宿主不再覆盖）；手写 `<数据目录>/modes/default/mode.md` 或 `.coder/modes/default/mode.md`
-  （换掉模式指令本身——内置模式定义不经界面与 API 改写）。
+- **更新路径有四条**：① 自动周期检查（默认，6h + 退避）；② `POST /api/spec-kit/update` 立即刷新；
+  ③ 手改 `<数据目录>/spec-kit/` 同名文件（改过的宿主不再覆盖）；④ 手写
+  `<数据目录>/modes/default/mode.md` 或 `.coder/modes/default/mode.md`（换掉模式指令本身——
+  内置模式定义不经界面与 API 改写）。
 
 ## 改动后必跑的验证
 
@@ -53,5 +64,7 @@
 - `cargo test -p app --bins 规范驱动开发`（装配链：契约进 system、段进上下文，且 minimal / plan /
   子代理的指令与上下文都不得出现 `spec-kit` 或 `.specify/`，共享规则段同样不得混入）
 - 联网真拉（可选）：`cargo test -p app --bins 真实上游刷新可写盘 -- --ignored`
-  （也是重试参数的验收：加重试前实测 5 份里 4 份因链路间歇失败）
+  （也验证条件请求：第二次检查应全部 304）
+- 自动检查读数：`curl http://127.0.0.1:7610/api/spec-kit` 看 `auto` 段；
+  常驻任务自身在 `/api/health` 的 `residents` 里叫 `spec_kit_refresh`
 - 线上读数：`curl http://127.0.0.1:7610/api/spec-kit`

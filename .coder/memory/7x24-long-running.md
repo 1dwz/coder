@@ -88,7 +88,8 @@
 适用条件：新增或改动 `main.rs` 里任何一个常驻循环（周期维护 / MCP 热重载 / 插件热重载 /
 局域网监听），或在 `/api/health` 上增加读数时。
 
-- **四个常驻循环必须经 `resident::drive` 驱动**，不得再写裸 `tokio::spawn(loop { … })`。
+- **五个常驻循环必须经 `resident::drive` 驱动**，不得再写裸 `tokio::spawn(loop { … })`。
+  （maintenance / mcp_watch / plugin_watch / lan_supervisor / **spec_kit_refresh**；后者见 `spec-kit-默认模式`）
   裸写法对「返回 `Result` 的失败」有处理，但**真 panic 无人接管**：一次 panic 就让该任务
   永久消失，此后落盘回收/配置热重载/监听切换全部静默停摆，而 `/api/health` 仍报 `ok`。
 - `drive` 把每轮循环体包进 `AssertUnwindSafe(..).catch_unwind()`：单轮 panic 只记数、
