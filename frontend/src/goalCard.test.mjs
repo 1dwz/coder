@@ -12,9 +12,9 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 import {
-  GOAL_TOOL, GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalTerminal, goalStatusLabel,
-  goalHeading, goalProgressText, goalBudgetText, formatTokens, blockedCardSubtitle,
-  goalTitle, goalStopReason, validateGoalInput,
+  GOAL_TOOL, GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalTerminal, isGoalResumable,
+  goalStatusLabel, goalHeading, goalProgressText, goalBudgetText, formatTokens,
+  blockedCardSubtitle, goalTitle, goalStopReason, validateGoalInput,
 } from './goalCard.js'
 
 /// 去掉注释后再断言：否则注释里提到的字样会让断言假绿（实测过：
@@ -149,7 +149,11 @@ t('卡片组件真的接上 API 与数据层（否则目标永远显示不出来
   assert.match(api, /\/goal`/, 'api.js 必须打 /goal 端点')
   // 状态机在 useGoal.js（自 App.jsx 抽出）；App 只负责把它接到会话语境上。
   const hook = readFileSync(new URL('./useGoal.js', import.meta.url), 'utf8')
-  assert.match(hook, /import \{ startGoal, getGoal, cancelGoal, editGoal, deleteGoal \} from '\.\/api\.js'/, '状态机必须走 api.js 封装')
+  assert.match(
+    hook,
+    /import \{ startGoal, getGoal, cancelGoal, resumeGoal, editGoal, deleteGoal \} from '\.\/api\.js'/,
+    '状态机必须走 api.js 封装',
+  )
   assert.match(hook, /validateGoalInput/, '开启/修改前必须过校验（上限同源）')
   assert.match(hook, /sessionEpochRef/, '拉取/开启必须带会话代际守卫，否则旧会话响应会盖到新会话上')
   // App 必须真的渲染线程区并把状态机接上；目标条与对话框的装配在 threadPane.jsx 里
@@ -269,6 +273,53 @@ t('设置页「提问与目标」的提示不得把 markdown 记号当正文', (
   assert.ok(block.length > 400, `分区片段取得过短（${block.length} 字符），断言会变成假绿`)
   assert.doesNotMatch(block, /\*\*/, '提示里出现字面星号加粗：JSX 文本不解析 markdown')
   assert.doesNotMatch(block, /`/, '提示里出现反引号：换成 <code> 标签')
+})
+
+t('【P1】可恢复判据：只有未达成终态（已停止/失败/已受阻）——已达成不是可恢复状态', () => {
+  // 防的漂移：把「已达成」当成可恢复（用户会在已达成的目标上看到恢复按钮，点下去必然被后端拒）；
+  // 或漏掉某一态（该态的目标永远无法恢复，只能删掉重开）。
+  // 反向对照：把 completed 加进 true 集合，本条即红。
+  for (const st of [GOAL_STATUS.cancelled, GOAL_STATUS.failed, GOAL_STATUS.blocked]) {
+    assert.equal(isGoalResumable({ status: st }), true, `${st} 必须可恢复`)
+  }
+  assert.equal(isGoalResumable({ status: GOAL_STATUS.completed }), false, '已达成不可恢复（正常终点）')
+  assert.equal(isGoalResumable({ status: GOAL_STATUS.active }), false, '进行中不可恢复（它对应停止按钮）')
+  assert.equal(isGoalResumable(null), false)
+  assert.equal(isGoalResumable({}), false)
+})
+
+t('【P1】恢复按钮接线：目标条→线程区→状态机→API 四层都在，且判据只有 isGoalResumable 一处', () => {
+  // 防的漂移：四层里有任何一层断掉，恢复按钮都不会出现（且没有任何报错）。
+  // 反向对照：删掉 threadPane 的 onResume 接线，本条即红。
+  const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
+  assert.match(card, /import \{[^}]*isGoalResumable[^}]*\} from '\.\/goalCard\.js'/, '判据必须来自纯函数层')
+  assert.match(card, /IcoPlay/, '恢复按钮用播放图标（与停止的暂停图标成对）')
+  assert.match(card, /onResume\(goal\)/, '必须把恢复动作接到按钮上')
+  // **必须真的调用它**：只断言「引入了 isGoalResumable」不够——实测过内联写成
+  // `goal.status !== GOAL_STATUS.active && ...` 时引入语句还在、判据却已散落（假绿）。
+  assert.match(card, /isGoalResumable\(goal\)/, '恢复判据必须调用 isGoalResumable(goal)（唯一来源）')
+  assert.match(card, /resumable && onResume/, '按钮可见性必须走 isGoalResumable 的结果')
+  assert.match(card, /disabled=\{resuming\}/, '恢复在途时按钮必须禁用（不可重复提交）')
+  // 判据不得在渲染层再写一遍状态字面量
+  assert.doesNotMatch(
+    card,
+    /status === '(cancelled|failed|blocked)'/,
+    '渲染层不得写状态字面量做恢复判据（只允许 isGoalResumable）',
+  )
+  const hook = readFileSync(new URL('./useGoal.js', import.meta.url), 'utf8')
+  assert.match(
+    hook,
+    /import \{ startGoal, getGoal, cancelGoal, resumeGoal, editGoal, deleteGoal \} from '\.\/api\.js'/,
+    '状态机必须走 api.js 封装',
+  )
+  assert.match(hook, /async function resume\(g\)/, '状态机必须有 resume 动作')
+  assert.match(hook, /setResuming\(true\)/, '恢复在途状态必须真的设置')
+  const api = readFileSync(new URL('./api.js', import.meta.url), 'utf8')
+  assert.match(api, /export const resumeGoal/, 'api.js 必须有 resumeGoal 封装')
+  assert.match(api, /\/resume`/, 'api.js 必须打 /resume 端点')
+  const thread = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
+  assert.match(thread, /onResume=\{goalCtl\.resume\}/, '线程区必须把恢复动作接到状态机上')
+  assert.match(thread, /resuming=\{goalCtl\.resuming\}/, '线程区必须把恢复在途状态传下去')
 })
 
 let failed = 0

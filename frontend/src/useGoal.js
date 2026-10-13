@@ -10,7 +10,7 @@
 // 切会话那一刻到达，渲染处据此只在本会话显示，绝不显示一个不知来自哪个会话的旧目标。
 
 import { useState } from 'react'
-import { startGoal, getGoal, cancelGoal, editGoal, deleteGoal } from './api.js'
+import { startGoal, getGoal, cancelGoal, resumeGoal, editGoal, deleteGoal } from './api.js'
 import { validateGoalInput } from './goalCard.js'
 
 /// `currentIdRef` / `sessionEpochRef` 由宿主持有（它们也在别处用）；
@@ -20,6 +20,7 @@ export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onEr
   const [goal, setGoal] = useState(null)
   const [owner, setOwner] = useState(null)              // 归属判据：发起方会话 id
   const [stopping, setStopping] = useState(false)
+  const [resuming, setResuming] = useState(false)
 
   /// 拉取会话最近一条长期目标（任意状态）。
   ///
@@ -83,6 +84,27 @@ export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onEr
     }
   }
 
+  /// 恢复目标：未达成终态（已停止/失败/已受阻）→ active + 立即开新一轮（后端一次完成）。
+  ///
+  /// 与 `stop` 同构：判据是 `g.id`（针对这一条目标）；失败走 `onError`（notice 链路），
+  /// 目标条保持原状态——恢复失败时绝不能让卡片看起来「已经在跑了」。
+  /// 成功后必须通知宿主刷新会话列表（侧栏的「运行中」标记）与重拉目标。
+  async function resume(g) {
+    if (!g?.id) return false
+    setResuming(true)
+    try {
+      const updated = await resumeGoal(g.id)
+      setGoal(updated)
+      onSessionsChanged?.()
+      return true
+    } catch (e) {
+      onError?.(e)
+      return false
+    } finally {
+      setResuming(false)
+    }
+  }
+
   /// 修改目标描述（目标条「修改目标」）。只允许改进行中的目标（后端 409 兜底）。
   /// 返回是否成功（失败时模态保留文本与报错出口）。
   async function edit(g, objective) {
@@ -123,7 +145,7 @@ export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onEr
   }
 
   return {
-    goal, owner, stopping,
-    refresh, start, stop, edit, remove, reset,
+    goal, owner, stopping, resuming,
+    refresh, start, stop, edit, remove, resume, reset,
   }
 }

@@ -48,10 +48,14 @@ POST /api/sessions/:id/goal ─► active(turns=1, current_run_id=r1, token_budg
      同一 blocker 连续 3 轮 ─► supervise ─► blocked（stop_reason 记阻塞条件）
      任一轮被取消 ─► supervise ─► cancelled
      连续 error 超限 / 轮数超限 / token 预算耗尽 / 续跑创建失败 ─► failed
+     cancelled|failed|blocked 上 POST /api/goals/:id/resume ─► active(turns=1, 用量清零)…
 ```
 
 `status`：`active` / `completed` / `failed` / `cancelled` / `blocked`。终态写 `finished_at`
 与 `stop_reason`（`completed` 除外——它的「原因」就是 report 本身）。
+
+**恢复**（§3.3）是唯一一条从未达成终态回到 `active` 的路径：它开的是**新周期**
+（轮数与用量重算），不是「续上上一轮的计数」。
 
 ### 3.1 blocked：同一阻塞连续 3 轮才终止（对齐 trae update_goal）
 
@@ -89,6 +93,33 @@ blocked 时必填）。blocked 不是「结束」的同义词：
   不再建新 run。首轮与续跑提示都带「已用/剩余」预算行；`get_goal_status` 也返回这三项。
 - goal 活跃期间拥有会话活跃位、队列顺延，因此创建后的 LLM 流量都属于该目标，按时间
   归因即可（messages 无 run_id 列）。
+
+### 3.3 恢复：未达成终态 → 新周期（`POST /api/goals/:id/resume`）
+
+用户对**未达成终态**（`cancelled` / `failed` / `blocked`）的目标点「恢复」：目标回到 `active`
+并立即开一轮新 run。语义是**同一目标的新周期**，而不是「续上旧计数」：
+
+- **重算**：`turns=1`、`tokens_used=0`、`finish_claimed=0`、`finish_outcome=None`、`report=None`、
+  `stop_reason=None`、`finished_at=None`、`blocked_count=0`、`last_blocker=None`、
+  `consecutive_errors=0`；`max_turns` 与 `token_budget` 按**恢复时刻**的设置重新快照。
+  目标描述 / 完成标准 / 会话归属 / `created_at` 不动，会话消息与旧结论卡全部保留。
+- **计量起点前移**（本次引入的列 `goals.usage_since`）：`tokens_used` 由
+  `tokens_used_since` 按时间窗口**全量覆盖**，窗口起点原本恒为 `created_at`——恢复时若只把
+  `tokens_used` 清零，第一次推进就会把旧消耗重算回来，目标一恢复就立即再判 failed。
+  故恢复写 `usage_since = now`，起点取值收在 `usage_since(goal)` 一处（`advance` 是唯一调用点）。
+  **不改 `created_at`**：那会连带改变 `latest_for_session` 的排序口径（恢复旧目标会让它插队成「最近一条」）。
+- **不重复劳动**：恢复轮的提示词由 `resume_prompt` 生成（与 `continuation_prompt` 并列的另一支，
+  复用它共享的目标 / 完成标准 / 预算行 / report 契约），带上上一周期的结局与原因、
+  已执行轮数，并要求先核实当前实际状态再接着做。
+- **拒绝路径**（都不产生副作用：不建 run、不改 goal 行）：目标不存在（404）；
+  进行中（「正在运行中，无需恢复」）；已达成（正常终点，要接着做别的事请开新目标）；
+  该会话已有另一个进行中的目标（显式检查，避免把底层唯一索引报错抛给用户）；
+  会话忙（建 run 时被 `idx_runs_one_active` / `create_run_if_idle` 拦下）。
+- **建 run 与写行的顺序**：先建 run、再写 goal 行；写行失败则把新 run 标 cancelled
+  （与 `start_with_budget` 防幽灵 run 同一手法）。反过来先写行的话，建 run 失败（会话忙）时
+  目标会变成 `active` 却没有轮在跑——卡死且要人工介入。
+- **与 `supervise` 的关系**：恢复把 `current_run_id` 指向新 run，被取消的旧轮收尾时
+  `supervise` 查不到匹配行（它只处理 `status='active' AND current_run_id=?`），不会误推进新周期。
 
 ## 4. 关键不变量
 
@@ -161,13 +192,13 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   `goal_active` 在 `run_exec` 里读一次——goal 状态只在
   run 之间变化（supervise 在 finalize 推进），run 生命周期内恒定。
 - 前端分三层，**状态机 / 纯函数 / 视图分开**：
-  - `goalCard.js`：纯函数（状态判定（含 blocked）/ 进度文案 / 标题措辞 `goalHeading` /
-    预算文案 `goalBudgetText` / blocked 卡副标题 / 输入校验 /
+  - `goalCard.js`：纯函数（状态判定（含 blocked）/ **可恢复判据 `isGoalResumable`** /
+    进度文案 / 标题措辞 `goalHeading` / 预算文案 `goalBudgetText` / blocked 卡副标题 / 输入校验 /
     `GOAL_TEXT_LIMIT` / `GOAL_TOOL`），有单测；工具名与状态字面量**只有这一处**来源。
-  - `useGoal.js`：会话级状态机（拉取 / 开启 / 停止 / 修改 / 删除 / 复位），带会话代际守卫；
+  - `useGoal.js`：会话级状态机（拉取 / 开启 / 停止 / **恢复** / 修改 / 删除 / 复位），带会话代际守卫；
     宿主（`App.jsx`）只负责把它接到会话上下文上。
   - `goalCard.jsx`：`GoalSection`（目标条 + 修改对话框的**唯一装配处**，含归属判据）、
-    `GoalBar`（靶心 / 状态标题 / 目标摘要 / 编辑 / 停止 / 两段式删除 / 展开详情）、
+    `GoalBar`（靶心 / 状态标题 / 目标摘要 / 编辑 / 停止 / **恢复** / 两段式删除 / 展开详情）、
     `GoalEditDialog`（修改目标描述的模态：Esc 取消、Ctrl+Enter 确认）。
   - `toolCards.jsx::GoalConclusionCard`：按工具结果 `outcome` 渲染——complete 是「目标达成」
     卡，blocked 是「阻塞报告（第 n/3 次，目标继续）」警告卡；与 `FinishCard` 同一套 HTML
@@ -181,10 +212,15 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
     后端对忙碌会话回 409，前端同口径不放行）。Goal 模式不跨会话存活，模式中的文本不进草稿。
 - 渲染位置：目标区属于会话线程（`threadPane.jsx` 里的 `<GoalSection>`），位于消息区之下、
   输入区之上——目标是**会话级持续状态**，放进消息流会随滚动消失。
+- **恢复按钮与停止按钮同位置互斥**：`active` 显示停止（`IcoPause`）；未达成终态
+  （`isGoalResumable`：已停止 / 失败 / 已受阻）显示恢复（`IcoPlay`）；已达成两者都不显示
+  （只有编辑/删除/展开）。可恢复判据只在 `goalCard.js` 一处，渲染层不得再写状态字面量
+  （有静态门禁盖住）。恢复在途时按钮 `disabled`，失败走既有 notice 链路。
 - 判据的两条不变量（都有静态门禁）：工具名不得在渲染层再写一遍字面量；
   Goal 模式忙态必须拦截发送（与后端「会话忙 ⇒ 409」同口径）。
 - API：`POST /api/sessions/:id/goal`（开启）、`GET /api/sessions/:id/goal`（读最近一条）、
-  `POST /api/goals/:id/cancel`（停止）、`PATCH /api/goals/:id`（修改进行中目标的描述，
+  `POST /api/goals/:id/cancel`（停止）、`POST /api/goals/:id/resume`（恢复未达成终态，§3.3）、
+  `PATCH /api/goals/:id`（修改进行中目标的描述，
   仅 active；下一轮续跑生效）、`DELETE /api/goals/:id`（删除；活跃目标先取消当前轮再删行）。
 
 ## 7. 与既有机制的关系
@@ -200,10 +236,11 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   blocked 三连判据（同条件累加/换条件重置/推进清零/参数校验/**同 run 重复调用不重复计数**/
   complete 打断连续性/**最后一轮 blocked 仍受轮数上限与 token 预算约束，不绕过续跑**）、
   `get_goal_status` 只读工具（字段/门控/清单同源）、取消、重启恢复、
-  提问时限分流、工具结果标记、修改/删除目标。
+  提问时限分流、工具结果标记、修改/删除目标、
+  **恢复**（三态重算与清场、计量起点前移、五类拒绝路径无副作用、恢复提示词带上周期结局）。
 - 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约（5 态含 blocked）、预算文案不编造、
   blocked 卡片分流、进度文案、输入校验上限、卡片确实接上 API 与 `App.jsx`、`/goal` 命令与
-  Goal 模式接线、忙态拦截、修改对话框与目标条守卫。
+  Goal 模式接线、忙态拦截、修改对话框与目标条守卫、**可恢复判据与恢复按钮四层接线**。
 - 前端 `frontend/src/goalContract.test.mjs`：直接解析 Rust 常量/DTO/上限，五态集合、
   blocked/预算字段、blocker=1000 与文本=8000 双上限逐项对齐。
 - 前端 `frontend/src/mention.test.mjs`：内置命令分组（最近使用 / 命令 / 技能）、

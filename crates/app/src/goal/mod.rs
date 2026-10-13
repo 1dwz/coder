@@ -137,6 +137,12 @@ pub struct Goal {
     pub token_budget: i64,
     /// 本目标截至上一轮收尾已消耗的 tokens（会话内 goal 创建后的真实 usage 合计）。
     pub tokens_used: i64,
+    /// token 计量起点：`tokens_used` 只统计该时刻之后的 usage。NULL = 回落 `created_at`
+    /// （未恢复过的目标与旧库同口径）。恢复目标时写为恢复时刻——重算语义（轮数从 1、
+    /// 用量清零）必须同时前移计量起点，否则第一次推进就把旧消耗重算回来、目标立刻再判失败。
+    /// **不改 `created_at`**：那会改变 `latest_for_session` 的排序口径（恢复旧目标会让它插队）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_since: Option<String>,
     /// 终态原因（completed 时为 None）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
@@ -177,6 +183,7 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
             report TEXT,
             token_budget INTEGER NOT NULL DEFAULT 0,
             tokens_used INTEGER NOT NULL DEFAULT 0,
+            usage_since TEXT,
             stop_reason TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -192,6 +199,8 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
         "ALTER TABLE goals ADD COLUMN last_blocker TEXT",
         "ALTER TABLE goals ADD COLUMN token_budget INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE goals ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0",
+        // 恢复（resume）引入：token 计量起点（NULL = 回落 created_at）。
+        "ALTER TABLE goals ADD COLUMN usage_since TEXT",
     ] {
         if let Err(e) = db.lock()?.execute_batch(ddl) {
             if !e.to_string().contains("duplicate column name") {
@@ -205,7 +214,7 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
 const GOAL_COLS: &str = "id, session_id, objective, done_when, status, turns, max_turns, \
                          consecutive_errors, current_run_id, finish_claimed, finish_outcome, \
                          blocked_count, last_blocker, report, token_budget, tokens_used, \
-                         stop_reason, created_at, updated_at, finished_at";
+                         usage_since, stop_reason, created_at, updated_at, finished_at";
 
 fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
     Ok(Goal {
@@ -225,10 +234,11 @@ fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         report: r.get(13)?,
         token_budget: r.get(14)?,
         tokens_used: r.get(15)?,
-        stop_reason: r.get(16)?,
-        created_at: r.get(17)?,
-        updated_at: r.get(18)?,
-        finished_at: r.get(19)?,
+        usage_since: r.get(16)?,
+        stop_reason: r.get(17)?,
+        created_at: r.get(18)?,
+        updated_at: r.get(19)?,
+        finished_at: r.get(20)?,
     })
 }
 
@@ -266,9 +276,9 @@ fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
     db.lock()?.execute(
         "INSERT INTO goals(id, session_id, objective, done_when, status, turns, max_turns, \
          consecutive_errors, current_run_id, finish_claimed, finish_outcome, blocked_count, \
-         last_blocker, report, token_budget, tokens_used, stop_reason, \
+         last_blocker, report, token_budget, tokens_used, usage_since, stop_reason, \
          created_at, updated_at, finished_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
         rusqlite::params![
             g.id,
             g.session_id,
@@ -286,6 +296,7 @@ fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.report,
             g.token_budget,
             g.tokens_used,
+            g.usage_since,
             g.stop_reason,
             g.created_at,
             g.updated_at,
@@ -300,8 +311,8 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
     db.lock()?.execute(
         "UPDATE goals SET status=?2, turns=?3, max_turns=?4, consecutive_errors=?5, \
          current_run_id=?6, finish_claimed=?7, finish_outcome=?8, blocked_count=?9, \
-         last_blocker=?10, report=?11, token_budget=?12, tokens_used=?13, stop_reason=?14, \
-         updated_at=?15, finished_at=?16 WHERE id=?1",
+         last_blocker=?10, report=?11, token_budget=?12, tokens_used=?13, usage_since=?14, \
+         stop_reason=?15, updated_at=?16, finished_at=?17 WHERE id=?1",
         rusqlite::params![
             g.id,
             g.status,
@@ -316,6 +327,7 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.report,
             g.token_budget,
             g.tokens_used,
+            g.usage_since,
             g.stop_reason,
             g.updated_at,
             g.finished_at
@@ -370,17 +382,26 @@ pub fn token_budget_setting(db: &Db) -> i64 {
     }
 }
 
-/// 目标自创建以来消耗的 tokens：会话内 `created_at >= goal.created_at` 的消息
+/// token 计量的**起点**：恢复过的目标用 `usage_since`（恢复时刻），未恢复过的回落
+/// `created_at`（旧库无该列值与本次改动前行为逐字节一致）。
+///
+/// 为什么是唯一实现：计量的调用点只有 [`advance`] 一处，两处置各写一次「哪个时间戳算起点」
+/// 必然漂移，而漂移的表现是预算默默算错（不报错）。
+fn usage_since(goal: &Goal) -> &str {
+    goal.usage_since.as_deref().unwrap_or(&goal.created_at)
+}
+
+/// 目标自**计量起点**以来消耗的 tokens：会话内 `created_at >= 起点` 的消息
 /// `total_tokens` 合计（真实 LLM usage；无 usage 的消息计 0），**并加上同期派出的
-/// 子代理子会话消耗**。
+/// 子代理子会话消耗**。起点取值见 [`usage_since`]。
 ///
 /// 为什么必须含子代理：goal 轮常派 spawn_subagent 干活，子代理的 LLM 流量落在独立子会话
 /// 的 messages 里，只汇主会话会让预算漏掉一大块成本（模型可借子代理绕过预算）。口径与
 /// `Db::subagent_token_totals` 一致（直接子会话；嵌套子代理不计，与顶栏用量同源），
-/// 区别是这里按 goal 创建时间截断。
+/// 区别是这里按计量起点截断。
 ///
 /// 为什么按时间而不是按 run 关联：`messages` 表没有 run_id 列；而 goal 活跃期间拥有
-/// 会话活跃位（队列顺延），goal 创建之后的 LLM 流量都属于这个目标。goal 终态后本函数
+/// 会话活跃位（队列顺延），起点之后的 LLM 流量都属于这个目标。goal 终态后本函数
 /// 不再被调用（推进只发生在活跃期）。时间戳全库同口径（本地偏移 RFC3339，见 clock 模块），
 /// 字符串比较即时间比较。旧库无 subagent_runs 表时子代理部分计 0（不报错）。
 fn tokens_used_since(db: &Db, session_id: &str, since: &str) -> i64 {
@@ -595,6 +616,79 @@ fn continuation_prompt(
     )
 }
 
+/// 恢复提示词（用户对未达成终态的目标点「恢复」时，新一轮的首条 user 消息）。
+///
+/// 与 [`continuation_prompt`] 的区别：后者接的是「上一**轮**正常结束」，这里接的是
+/// 「上一**周期**已终止」——目标行里的 turns/report/blocked_count 已被重算清零，
+/// 上一周期的结局只能由调用方以快照形式传进来（这就是四个 `prev_*` 参数的来历）。
+/// 相同部分（目标 / 完成标准 / 预算行 / report 契约 / 无人值守口径）复用同一批函数，
+/// 不在这里重写一份。
+fn resume_prompt(
+    objective: &str,
+    done_when: Option<&str>,
+    max_turns: u32,
+    token_budget: i64,
+    prev_status: &str,
+    prev_reason: Option<&str>,
+    prev_turns: u32,
+) -> String {
+    let reason = prev_reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("（未记录原因）");
+    // 上一周期为何终止：逐态给一句人话，并指出这一轮该怎么做。
+    let why = match prev_status {
+        STATUS_CANCELLED => format!(
+            "用户主动停止了这个目标（原因：{reason}）。停止往往只是「先放一放」，\
+             不意味着目标本身有问题——确认可以继续后接着做。"
+        ),
+        STATUS_FAILED => format!(
+            "目标因执行失败而终止（原因：{reason}）。先弄清上次为什么失败（报错 / 环境 / \
+             做法不对），换一种实质不同的做法，不要重蹈覆辙。"
+        ),
+        STATUS_BLOCKED => format!(
+            "目标因连续报告同一阻塞而终止（阻塞条件：{reason}）。阻塞条件很可能已经变化\
+             （环境修好 / 有新的做法），先验证它是否还成立，再选一条实质不同的路径。"
+        ),
+        other => format!("目标上一次的执行已终止（原状态 {other}；原因：{reason}）。"),
+    };
+    format!(
+        "【长期目标 · 恢复执行 · 第 1 轮】（最多 {max_turns} 轮）\n\
+         \n\
+         用户把上一个已终止的目标恢复执行——你面对的是**同一个目标的新周期**，\
+         不是新目标。上一周期的轮数与本轮用量已重新计算，但**已做过的工作仍然有效**：\n\
+         会话历史里有此前各轮的完整记录，动手前先看它，别重复已完成的劳动。\n\
+         \n\
+         # 目标\n{objective}\n\
+         \n\
+         # 完成标准\n{dw}\n\
+         \n\
+         # 上一次执行的中断\n\
+         {why}\n\
+         - 上一周期已执行 {prev_turns} 轮，其记录在会话历史里（含已完成的改动、结论与踩过的坑）。\n\
+         \n\
+         # 指令\n\
+         从**当前实际状态**出发（先核实文件系统与工作区里已有什么，而不是凭记忆推断），\
+         接着上一周期的进展做下一步实际工作。\n\
+         {budget}\
+         - 目标已达成时调用 `finish_goal`（outcome 默认 complete）提交最终报告——它是目标完成与交付的唯一出口。\
+         {contract}\n\
+         - 确认被某个条件卡住、本轮确实无法推进时，调用 `finish_goal` 并传 \
+         `outcome=\"blocked\"`、`blocker=一句话阻塞条件`、`report=已尝试的办法与证据`。\
+         阻塞**不会**立即终止：同一 blocker 连续 {block_limit} 轮才会判 blocked。\n\
+         - 无人值守：**不要调用 ask_user_question**；需要人拍板的事项按合理默认自行决策，\
+         并在 finish_goal 报告的「未验证项与假设」里如实列出。",
+        max_turns = max_turns,
+        objective = objective.trim(),
+        dw = done_when_text(done_when),
+        why = why,
+        prev_turns = prev_turns,
+        budget = budget_line(0, token_budget),
+        contract = report_format_contract(),
+        block_limit = MAX_CONSECUTIVE_BLOCKED,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 开启 / 推进 / 终止
 // ---------------------------------------------------------------------------
@@ -663,6 +757,7 @@ pub fn start_with_budget(
         report: None,
         token_budget,
         tokens_used: 0,
+        usage_since: None,
         stop_reason: None,
         created_at: ts.clone(),
         updated_at: ts,
@@ -806,6 +901,16 @@ fn settle_claimed(state: &SharedState, goal: &mut Goal) {
     finish_goal_state(state, goal, STATUS_COMPLETED, None);
 }
 
+/// 续跑/恢复新轮的运行模式：会话已锁定时用锁定值，未锁定 → `None`（默认全能力）。
+/// **唯一实现**——两个建轮点（推进 [`advance`] / 恢复 [`resume`]）共用；各写一份时
+/// 漏掉「未锁定时取 None」的分支会让目标轮悄悄用错模式。
+fn session_mode(db: &Db, session_id: &str) -> Option<String> {
+    db.session_mode_lock(session_id)
+        .ok()
+        .flatten()
+        .and_then(|(locked, v)| if locked { v } else { None })
+}
+
 /// 推进到下一轮：轮数 +1 → 超限判 failed → token 预算检查 → 重置本轮声明 →
 /// 建续跑 run → 更新 goal。
 /// 续跑 run 创建失败（DB 故障）时目标只能判 failed——没有可恢复的执行载体。
@@ -826,7 +931,8 @@ fn advance(
         return;
     }
     // 计量在创建下一轮**之前**：本轮的 usage 已全部落库；超预算就不再开新 run。
-    goal.tokens_used = tokens_used_since(&state.db, &goal.session_id, &goal.created_at);
+    // 起点取 `usage_since`（恢复过的目标 = 恢复时刻），未恢复过的回落 `created_at`。
+    goal.tokens_used = tokens_used_since(&state.db, &goal.session_id, usage_since(goal));
     if goal.token_budget > 0 && goal.tokens_used >= goal.token_budget {
         let reason = format!(
             "已达到 token 预算（已用约 {used} / 预算 {budget}）仍未完成目标。\
@@ -847,12 +953,7 @@ fn advance(
         goal.report = None;
     }
     let prompt = continuation_prompt(goal, last_status, last_output, last_error);
-    let mode = state
-        .db
-        .session_mode_lock(&goal.session_id)
-        .ok()
-        .flatten()
-        .and_then(|(locked, v)| if locked { v } else { None });
+    let mode = session_mode(&state.db, &goal.session_id);
     let run = match state
         .runs
         .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)
@@ -881,6 +982,86 @@ fn advance(
         "目标进入下一轮"
     );
     crate::agent::spawn_run(state.clone(), run.id, true);
+}
+
+/// 恢复目标（用户对**未达成终态**的目标点「恢复」）：把 goal 拉回 `active` 并立即开一轮新 run。
+///
+/// 口径（用户拍板的「重算」）：轮数从 1 起、用量清零、轮数上限与 token 预算按**恢复时刻**
+/// 的设置重新快照；上一周期的终止原因 / 报告 / 结局声明 / 阻塞与失败计数一律不带入新周期。
+/// 计量起点前移到恢复时刻（`usage_since`），否则第一次推进就把旧消耗重算回来、目标立刻再判失败。
+///
+/// **为什么先建 run 再写行**：反过来的话，建 run 失败（会话忙）时 goal 行已经成了 active
+/// 却没有轮在跑——目标卡死且要人工介入。先建 run 则失败时 goal 一行未改，用户可稍后重试。
+/// 写行失败时把刚建的 run 标 cancelled（与 [`start_with_budget`] 防幽灵 run 同一手法）。
+fn resume(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
+    let mut goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
+    if goal.status == STATUS_ACTIVE {
+        anyhow::bail!("目标正在运行中（第 {} 轮），无需恢复", goal.turns);
+    }
+    if goal.status == STATUS_COMPLETED {
+        anyhow::bail!("目标已达成，不能恢复；如需继续做新的事请开启一个新目标");
+    }
+    // 库级索引（idx_goals_one_active）会挡住第二个活跃目标，但那时错误消息是底层 SQL 文本；
+    // 这里显式检查，给出可解释的原因（与 start 的检查同一判据）。
+    if active_for_session(&state.db, &goal.session_id).is_some() {
+        anyhow::bail!("该会话已有进行中的长期目标；请先等待完成或停止它");
+    }
+    // 上一周期的结局快照（下面会把 goal 行改写成新周期，这些值随之前移）。
+    let prev_turns = goal.turns;
+    let prev_status = goal.status.clone();
+    let prev_reason = goal.stop_reason.clone();
+    let max_turns = max_turns_setting(&state.db);
+    let token_budget = token_budget_setting(&state.db);
+    let prompt = resume_prompt(
+        &goal.objective,
+        goal.done_when.as_deref(),
+        max_turns,
+        token_budget,
+        &prev_status,
+        prev_reason.as_deref(),
+        prev_turns,
+    );
+    let mode = session_mode(&state.db, &goal.session_id);
+    let run = state
+        .runs
+        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)?;
+    let now = crate::clock::now_rfc3339();
+    goal.status = STATUS_ACTIVE.into();
+    goal.turns = 1;
+    goal.max_turns = max_turns;
+    goal.consecutive_errors = 0;
+    goal.current_run_id = Some(run.id.clone());
+    goal.finish_claimed = 0;
+    goal.finish_outcome = None;
+    goal.blocked_count = 0;
+    goal.last_blocker = None;
+    goal.report = None;
+    goal.token_budget = token_budget;
+    goal.tokens_used = 0;
+    goal.usage_since = Some(now.clone());
+    goal.stop_reason = None;
+    goal.finished_at = None;
+    goal.updated_at = now;
+    if let Err(e) = db_save_goal(&state.db, &goal) {
+        state.db.finish_run_or_log(
+            &run.id,
+            "cancelled",
+            Some("目标恢复失败（写入目标记录时出错）"),
+        );
+        return Err(e.context("目标恢复失败"));
+    }
+    tracing::info!(
+        goal = %goal.id,
+        session = %goal.session_id,
+        run = %run.id,
+        prev_status = %prev_status,
+        prev_turns,
+        max_turns = goal.max_turns,
+        token_budget = goal.token_budget,
+        "长期目标已恢复执行"
+    );
+    crate::agent::spawn_run(state.clone(), run.id.clone(), true);
+    Ok(goal)
 }
 
 /// 停止目标：goal → cancelled + 取消当前轮 run（若有且仍在跑）。
@@ -1250,6 +1431,7 @@ pub fn router() -> Router<SharedState> {
             post(start_handler).get(get_handler),
         )
         .route("/api/goals/:id/cancel", post(cancel_handler))
+        .route("/api/goals/:id/resume", post(resume_handler))
         .route("/api/goals/:id", patch(edit_handler).delete(delete_handler))
 }
 
@@ -1315,6 +1497,25 @@ async fn cancel_handler(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match cancel(&state, &id) {
+        Ok(goal) => Json(goal).into_response(),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("目标不存在") {
+                crate::routes::error_response(StatusCode::NOT_FOUND, msg)
+            } else {
+                crate::routes::error_response(StatusCode::CONFLICT, msg)
+            }
+        }
+    }
+}
+
+/// 恢复端点：只接受**未达成终态**的目标（进行中 / 已达成 → 409）。
+/// 错误分流与 cancel 同形：目标不存在 → 404，其余（状态不允许 / 会话忙 / 已有活跃目标）→ 409。
+async fn resume_handler(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match resume(&state, &id) {
         Ok(goal) => Json(goal).into_response(),
         Err(e) => {
             let msg = format!("{e:#}");

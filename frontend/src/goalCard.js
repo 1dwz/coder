@@ -29,6 +29,19 @@ export function isGoalActive(goal) {
   return !!goal && goal.status === GOAL_STATUS.active
 }
 
+/// 是否可「恢复」：**未达成的终态**才有恢复入口。
+///
+/// 「已达成」（completed）不是可恢复状态——它是目标的正常终点，不是中途停下；
+/// 想要接着做别的事应当开启新目标。与后端 `goal::resume` 的拒绝判据同一语义
+/// （**唯一来源**在这里，渲染层不得再写内联条件）。
+export function isGoalResumable(goal) {
+  return !!goal && [
+    GOAL_STATUS.cancelled,
+    GOAL_STATUS.failed,
+    GOAL_STATUS.blocked,
+  ].includes(goal.status)
+}
+
 /// 是否到达终态（终态才显示报告 / 停止原因）。
 export function isGoalTerminal(goal) {
   return !!goal && [

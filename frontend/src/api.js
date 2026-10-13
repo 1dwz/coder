@@ -387,6 +387,13 @@ export const editGoal = (goalId, objective) =>
 export const deleteGoal = (goalId) =>
   api(`/api/goals/${encodeURIComponent(goalId)}`, { method: 'DELETE' })
 
+/// 恢复目标（目标条「恢复」）：把**未达成终态**（已停止/失败/已受阻）的目标拉回进行中，
+/// 并按「重算」口径立即开一轮新 run——轮数从 1 起、已用 token 清零，轮数上限与预算按
+/// 恢复时刻的设置重新快照；历史消息与上一周期的结论卡都保留。
+/// 进行中 / 已达成 / 不存在 / 会话已有活跃目标 / 会话忙 → 抛错（原文可显示）。
+export const resumeGoal = (goalId) =>
+  api(`/api/goals/${encodeURIComponent(goalId)}/resume`, { method: 'POST', body: '{}' })
+
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
 
 /// 提交对 `ask_user_question` 的回答（唤醒那个正在阻塞的工具调用）。

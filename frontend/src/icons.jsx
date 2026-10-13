@@ -38,3 +38,8 @@ export const IcoGoal = (p) => (
 export const IcoPause = (p) => (
   <Svg {...p}><circle cx="12" cy="12" r="8.5" /><path d="M10 8.5v7M14 8.5v7" /></Svg>
 )
+/// 恢复（播放）：圆圈内三角（目标条「恢复」——与 IcoPause 同位置互斥出现）。
+/// 用 play 语义而不是「重做/刷新」箭头：恢复是「接着上次继续跑」，不是从头重来。
+export const IcoPlay = (p) => (
+  <Svg {...p}><circle cx="12" cy="12" r="8.5" /><path d="M10.2 8.6l5.3 3.4-5.3 3.4z" /></Svg>
+)
