@@ -414,6 +414,9 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // 这是「AI 自己写 plugins.json 指向自建插件服务器、自主调试、给自己设计插件」的实现基础。
     spawn_plugin_watch(state.clone());
 
+    // spec-kit 快照自动检查：上游更新频繁，快照不能长期冻结（详见 `spawn_spec_kit_refresh`）。
+    spawn_spec_kit_refresh(state.clone());
+
     tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
     Ok(state)
 }
@@ -444,6 +447,8 @@ pub(crate) const RESIDENT_MAINTENANCE: &str = "maintenance";
 pub(crate) const RESIDENT_MCP_WATCH: &str = "mcp_watch";
 pub(crate) const RESIDENT_PLUGIN_WATCH: &str = "plugin_watch";
 pub(crate) const RESIDENT_LAN_SUPERVISOR: &str = "lan_supervisor";
+/// spec-kit 快照的自动检查（见 [`crate::spec_kit::auto_refresh_if_due`]）。
+pub(crate) const RESIDENT_SPEC_KIT: &str = "spec_kit_refresh";
 
 /// 启动**常驻维护任务**：周期回收命令输出落盘文件（`%TEMP%`）与各会话工作区的
 /// 粘贴落盘文件（`.coder/tmp`）。
@@ -464,6 +469,38 @@ fn spawn_maintenance(state: SharedState) {
         resident::drive(registry, handle, move || {
             let state = st.clone();
             async move { maintenance_round(&state).await }
+        })
+        .await;
+    });
+}
+
+/// 启动**spec-kit 快照自动检查**常驻任务。
+///
+/// 为何必须有：上游 spec-kit 更新频繁（新增模板字段、改指令措辞），内置快照不能长期冻结；
+/// 而「只靠用户想起来去点一下 `POST /api/spec-kit/update`」在实际使用中等同于不更新。
+///
+/// 三个取值都是**有意**的，改前先读 `spec_kit` 模块文档：
+/// - 心跳 [`spec_kit::AUTO_TICK_SECS`]（10 分钟）远小于刷新周期（6 小时）：循环只回答
+///   「到期了没」，到期才真发请求；心跳快才能让失败退避在下一轮就地生效。
+/// - 同一周期下 `interval × 3` = 30 分钟，`/api/health` 的 `resident_stalled` 因此有实际意义。
+/// - 请求是**条件请求**：上游未变时只回 304（几百字节），频繁检查不会变成频繁下载。
+///
+/// 单轮失败各就地处理（记日志 + 累加退避计数，循环继续）；真 panic 由 [`resident::drive`] 隔离。
+/// 注意 `drive` 的首次 tick 是立即的：新装/升级后会先把上游对一遍，而不是干等一个周期。
+fn spawn_spec_kit_refresh(state: SharedState) {
+    let handle = state
+        .residents
+        .register(RESIDENT_SPEC_KIT, spec_kit::AUTO_TICK_SECS);
+    let registry = state.residents.clone();
+    tokio::spawn(async move {
+        let st = state.clone();
+        resident::drive(registry, handle, move || {
+            let state = st.clone();
+            async move {
+                // 单轮内部失败不抛：`auto_refresh` 已把逐项失败收进 report。
+                // 真抛出（不可预期）则由 `drive` 的 panic 隔离接住。
+                let _ = spec_kit::auto_refresh_if_due(&state.http, spec_kit::RAW_BASE).await;
+            }
         })
         .await;
     });

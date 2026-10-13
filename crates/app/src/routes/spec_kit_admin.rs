@@ -36,6 +36,7 @@ fn status_payload() -> serde_json::Value {
     serde_json::json!({
         "dir": spec_kit::layer_dir().to_string_lossy().replace('\\', "/"),
         "builtin": builtin,
+        "auto": spec_kit::auto_status(),
         "local": {
             "upstream": spec_kit::upstream_pin(),
             "origins": {

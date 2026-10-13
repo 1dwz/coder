@@ -81,6 +81,54 @@ const FETCH_ATTEMPTS: usize = 3;
 /// 重试前的递增等待基数（秒）。全部失败返回**最后一次**的错误（真实原因，不拿第一次的顶替）。
 const RETRY_BACKOFF_SECS: u64 = 2;
 
+/// 自动检查上游的周期（秒）：6 小时。
+///
+/// 上游 spec-kit 更新频繁（新增模板字段、改指令措辞），快照不能长期冻结；但也不必分分钟去问。
+/// 单次检查是**条件请求**（`If-None-Match`）：上游未变时只传回 304（几百字节），成本极低。
+const AUTO_REFRESH_SECS: u64 = 6 * 3600;
+/// 自动检查失败后的**首次**重试间隔（秒）。
+///
+/// 失败要比重试周期更快重来（链路是间歇性坏的，等满 6 小时太浪费），
+/// 但不能拿去粘死网络——按失败次数指数退避（见 [`next_due_secs`]）直到周期上限。
+const AUTO_RETRY_BASE_SECS: u64 = 600;
+/// 自动检查的常驻循环**心跳**周期（秒）。
+///
+/// 比 [`AUTO_REFRESH_SECS`] 小得多是**有意**的：循环只回答「到期了没」，到期才真发请求。
+/// 心跳快才能让「失败退避」在下一轮就地生效（否则退避完还要再等一整个 6 小时周期），
+/// 同时让 `/api/health` 的停摆判据（`interval × 3` = 30 分钟）有实际意义。
+///
+/// 它在 `main.rs` 里同时是常驻任务的注册间隔（读数的 `interval_secs`）。
+pub const AUTO_TICK_SECS: u64 = 600;
+/// 距下次自动检查还有多少秒（0 = 现在就到期）。
+///
+/// 纯函数，便于堆测试钉住「何时该拉」而不必真联网（与 `model_catalog::needs_refresh` 同一取向）。
+/// 三条判据：
+/// - **从未检查过**（记账缺失：首次运行 / 旧版本升级上来）→ 立即到期：
+///   用户装上就该拿到当时的上游快照，而不是等到下一个周期；
+/// - 距上次检查已过一个完整周期 → 到期；
+/// - 有失败：按失败次数指数退避（10min → 20min → 40min…），但不超过一个完整周期。
+pub fn next_due_secs(now_unix: u64, last_checked_unix: Option<u64>, failures: u32) -> u64 {
+    let Some(last) = last_checked_unix else {
+        return 0; // 从未检查过：立即到期
+    };
+    let elapsed = now_unix.saturating_sub(last);
+    if elapsed >= AUTO_REFRESH_SECS {
+        return 0;
+    }
+    // 失败越多等得越久（10min → 20min → 40min…），但不超过一个完整周期。
+    if failures > 0 {
+        let shift = (failures - 1).min(8);
+        let retry = AUTO_RETRY_BASE_SECS
+            .saturating_mul(1u64 << shift)
+            .min(AUTO_REFRESH_SECS);
+        if elapsed >= retry {
+            return 0;
+        }
+        return retry - elapsed;
+    }
+    AUTO_REFRESH_SECS - elapsed
+}
+
 /// 内嵌快照：`(相对路径, 正文)`。
 ///
 /// 新增文件必须同时登记这里（`include_str!` 需要编译期字面路径，无法遍历目录）。
@@ -226,6 +274,32 @@ struct FileMeta {
     origin: String,
     /// 写入时的内容指纹（[`fingerprint`]）。
     sha: String,
+    /// 上次拿到这份内容时上游给的 `ETag`（条件请求用，`If-None-Match`）。
+    ///
+    /// 缺失（老记账 / 上游没给）时下一次检查退化为无条件 GET，拿到 200 后补记。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+}
+
+/// 自动检查上游的记账（`_meta.json` 的 `auto` 字段）。
+///
+/// 它回答四个问题：「上次什么时候去看的」「结果如何」「连着失败几次」「下次什么时候去」。
+/// 持久化在磁盘上而不是只存内存：重启后不该把已经检查过的事实忘掉，更不该把失败退避清零
+/// （那会让一个反复重启的进程变成对上游的暴力轮询）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoState {
+    /// 上次检查时刻（Unix 秒；取不到时钟时为 0）。
+    #[serde(default)]
+    last_checked_unix: u64,
+    /// 上次检查的结论（对外读数的 `last_result`）。
+    #[serde(default)]
+    last_result: String,
+    /// 连续失败次数（成功一次即归零）：退避与对外报警都读它。
+    #[serde(default)]
+    consecutive_failures: u32,
+    /// 最近一次失败的原因（截断后），供排查。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
 }
 
 /// 本机层元数据（`_meta.json`）。
@@ -240,6 +314,9 @@ struct Meta {
     /// 最近一次上游刷新。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     upstream: Option<UpstreamPin>,
+    /// 自动检查的记账（见 [`AutoState`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto: Option<AutoState>,
 }
 
 /// 单份文件的**来源**（对外读数的取值面）。
@@ -283,6 +360,13 @@ pub struct UpdateReport {
     pub written: Vec<String>,
     /// 失败项：`(相对路径, 原因)`。失败项的**旧内容原样保留**。
     pub failed: Vec<(String, String)>,
+    /// **因「人改过」而拒绝覆盖**的文件（相对路径）。
+    ///
+    /// 自动检查无人看着，覆盖就变成静默的；因此人改过的那几份**永远不被上游顶掉**，
+    /// 而是如实报在这里——「为什么我的模板没跟着上游更新」必须有一个可查的答案。
+    pub kept_modified: Vec<String>,
+    /// 条件请求命中 304 的文件（上游与本地拿到的同一个版本）。
+    pub not_modified: Vec<String>,
     /// 刷新时的上游 commit（取不到为 `None`）。
     pub commit: Option<String>,
     /// 刷新时刻。
@@ -291,6 +375,48 @@ pub struct UpdateReport {
     pub dir: String,
 }
 
+/// 自动检查的对外读数（`GET /api/spec-kit` 的 `auto` 段）。
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoStatus {
+    /// 检查周期（秒）。
+    pub interval_secs: u64,
+    /// 常驻心跳周期（秒）：即 `auto_refresh` 多久被叫一次。
+    pub tick_secs: u64,
+    /// 上次检查时刻（本地偏移 RFC3339）；从未检查过为 `None`。
+    pub last_checked_at: Option<String>,
+    /// 距下次检查还有多少秒（0 = 轮到它了）。
+    pub next_due_secs: u64,
+    /// 上次检查的结论：`updated` / `unchanged` / `kept_modified` / `failed`。
+    pub last_result: Option<String>,
+    /// 连续失败次数（成功一次即归零）。
+    pub consecutive_failures: u32,
+    /// 最近一次失败的原因（截断后）。
+    pub last_error: Option<String>,
+}
+
+/// 自动检查的当前状态（读盘，不触发任何网络）。
+pub fn auto_status() -> AutoStatus {
+    let auto = load_meta().auto.unwrap_or_default();
+    let last = (auto.last_checked_unix > 0).then_some(auto.last_checked_unix);
+    AutoStatus {
+        interval_secs: AUTO_REFRESH_SECS,
+        tick_secs: AUTO_TICK_SECS,
+        last_checked_at: last.and_then(unix_to_rfc3339),
+        next_due_secs: next_due_secs(now_unix(), last, auto.consecutive_failures),
+        last_result: (!auto.last_result.is_empty()).then_some(auto.last_result),
+        consecutive_failures: auto.consecutive_failures,
+        last_error: auto.last_error,
+    }
+}
+
+/// Unix 秒 → 本地偏移 RFC3339（与落库口径一致，见 `clock`）。取不到时钟返回 `None`。
+fn unix_to_rfc3339(secs: u64) -> Option<String> {
+    use chrono::TimeZone as _;
+    chrono::Local
+        .timestamp_opt(secs as i64, 0)
+        .single()
+        .map(|dt| dt.to_rfc3339())
+}
 /// 本机层目录（`<数据目录>/spec-kit`）。
 pub fn layer_dir() -> PathBuf {
     crate::paths::data_dir().join(SNAPSHOT_DIR)
@@ -417,6 +543,9 @@ fn sync_layer_with(files: &[(&str, &str)]) -> SyncReport {
                         FileMeta {
                             origin: "builtin".to_string(),
                             sha: new_sha,
+                            // 内置落盘不带上游 ETag：下一次自动检查对这个文件发无条件请求，
+                            // 拿回 200/304 后自然补记（首次要拿到上游版本，本来就得真传一次）。
+                            etag: None,
                         },
                     );
                     report.written += 1;
@@ -438,15 +567,44 @@ fn sync_layer_with(files: &[(&str, &str)]) -> SyncReport {
     report
 }
 
-/// 从上游刷新模板（`POST /api/spec-kit/update` 的实现体）。
+/// 一份模板的拉取结果。
+enum Fetched {
+    /// 上游给了新内容（含新 ETag，上游没给则为 `None`）。
+    Body {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+    /// 条件请求命中 304：上游与本地拿到的那份**同一个版本**，无需重写。
+    NotModified,
+}
+
+/// 从上游刷新模板（`POST /api/spec-kit/update` 的实现体：**无条件**全量拉一遍）。
 ///
 /// **逐项独立成败**：五份模板各拉各的，失败的项保留旧内容并如实进 [`UpdateReport::failed`]，
 /// 成功的项照常落盘——一次网络抖动不该让整次刷新归零（与「维护循环里单项失败不中止整轮」同一纪律）。
 /// 每份另带 [`FETCH_ATTEMPTS`] 次重试，理由见该常量。
 /// commit 取不到不算失败：模板内容才是主体，commit 只是出处记录。
 pub async fn update_from_upstream(client: &reqwest::Client, base: &str) -> UpdateReport {
+    refresh(client, base, false).await
+}
+
+/// 自动检查并刷新（常驻任务调它；也可手动触发同一路径）。
+///
+/// 与 [`update_from_upstream`] 的唯一区别是：**带条件请求**（`If-None-Match`）。
+/// 上游未变时只传回 304，既不重写磁盘也不多传正文——这是「频繁检查但不折腾」的关键。
+pub async fn auto_refresh(client: &reqwest::Client, base: &str) -> UpdateReport {
+    refresh(client, base, true).await
+}
+
+/// [`update_from_upstream`] / [`auto_refresh`] 的共同实现体。
+///
+/// `conditional` = 真：带上记账里的 ETag 做条件请求（304 = 未变、跳过）；
+/// 假（手动刷新）：无条件取全量（语义是「我要现在就重新对一遍」，即使上游未变）。
+async fn refresh(client: &reqwest::Client, base: &str, conditional: bool) -> UpdateReport {
     let base = base.trim_end_matches('/');
-    let mut fetched: Vec<(String, Vec<u8>)> = Vec::new();
+    let meta_before = load_meta();
+    let mut fetched: Vec<(String, Vec<u8>, Option<String>)> = Vec::new();
+    let mut not_modified: Vec<String> = Vec::new();
     let mut report = UpdateReport {
         dir: layer_dir().to_string_lossy().into_owned(),
         fetched_at: clock::now_rfc3339(),
@@ -454,32 +612,86 @@ pub async fn update_from_upstream(client: &reqwest::Client, base: &str) -> Updat
     };
     for rel in UPSTREAM_TEMPLATES {
         let url = format!("{base}/{UPSTREAM_REPO}/{UPSTREAM_REF}/{rel}");
-        match fetch_bytes(client, &url).await {
-            Ok(bytes) => fetched.push(((*rel).to_string(), bytes)),
+        let etag = if conditional {
+            meta_before.files.get(*rel).and_then(|m| m.etag.clone())
+        } else {
+            None
+        };
+        match fetch_bytes(client, &url, etag.as_deref()).await {
+            Ok(Fetched::Body { bytes, etag }) => {
+                fetched.push(((*rel).to_string(), bytes, etag));
+            }
+            Ok(Fetched::NotModified) => not_modified.push((*rel).to_string()),
             Err(e) => {
                 tracing::warn!(url = %url, "spec-kit 上游文件拉取失败: {e}");
                 report.failed.push(((*rel).to_string(), e.to_string()));
             }
         }
     }
-    report.commit = fetch_commit(client).await;
-    report.written = apply_upstream(&fetched, &report);
+    // commit 只在真有内容要写时才去问：它只是出处记录，不值得为「一切都未变」多打一次 API
+    // （GitHub 未认证调用有速率上限，且本机实测 api.github.com 有时整段超时）。
+    if !fetched.is_empty() {
+        report.commit = fetch_commit(client).await;
+    } else if let Some(prev) = &meta_before.upstream {
+        report.commit = prev.commit.clone();
+    }
+    let outcome = apply_upstream(&fetched, &report);
+    report.written = outcome.written.clone();
+    report.kept_modified = outcome.kept_modified.clone();
+    report.not_modified = not_modified;
+    record_auto(&outcome, &report);
     report
 }
 
-/// 把已拉取到的内容写入本机层并更新记账（`#[doc(hidden)]`：供测试直接喂内容，免网络）。
-fn apply_upstream(fetched: &[(String, Vec<u8>)], report: &UpdateReport) -> Vec<String> {
+/// 写盘结果（[`apply_upstream`] 的产物）。
+#[derive(Debug, Clone, Default)]
+struct ApplyOutcome {
+    written: Vec<String>,
+    /// 因「人改过」而**拒绝覆盖**的文件（详见 [`apply_upstream`]）。
+    kept_modified: Vec<String>,
+    /// 因写盘失败而未能更新的文件。
+    failed: usize,
+}
+
+/// 把已拉取到的内容写入本机层并更新记账。
+///
+/// **人改过的文件不覆盖**（2026-10-13 加，之前是无条件覆盖）：自动检查一旦跑起来，
+/// 无人看着它，覆盖就变成静默的——用户手改的模板会在下一次周期被无提示地顶掉。
+/// 判据与 [`sync_layer_with`] 同源：**指纹与记账一致**才算「这份还是宿主写的」，
+/// 不一致就是人改过（或没记账）→ 跳过并如实报出。
+///
+/// 跳过时仍更新 **ETag**（但不更新 `sha`）：下一次条件请求直接命中 304，
+/// 不必反复下载一份注定不写的正文；而 `sha` 不动使它继续保持「已改」的判定。
+fn apply_upstream(
+    fetched: &[(String, Vec<u8>, Option<String>)],
+    report: &UpdateReport,
+) -> ApplyOutcome {
     let dir = layer_dir();
-    let mut written = Vec::new();
+    let mut out = ApplyOutcome::default();
     if !fetched.is_empty() {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             tracing::warn!("spec-kit 本机层目录创建失败: {} ({e})", dir.display());
-            return written;
+            return out;
         }
     }
     let mut meta = load_meta();
-    for (rel, bytes) in fetched {
+    for (rel, bytes, etag) in fetched {
         let path = dir.join(rel);
+        // 「这份还是宿主写的吗」：指纹与记账一致才行；本机层没有该文件（首次落盘）算作可写。
+        let existing = std::fs::read(&path).ok();
+        let untouched = match (&existing, meta.files.get(rel)) {
+            (Some(cur), Some(m)) => m.sha == fingerprint(cur),
+            (None, _) => true,
+            // 有文件但没记账（人手工放进去的）→ 不能覆盖。
+            (Some(_), None) => false,
+        };
+        if !untouched {
+            if let Some(m) = meta.files.get_mut(rel) {
+                m.etag = etag.clone();
+            }
+            out.kept_modified.push(rel.clone());
+            continue;
+        }
         match write_file(&path, bytes) {
             Ok(()) => {
                 meta.files.insert(
@@ -487,24 +699,63 @@ fn apply_upstream(fetched: &[(String, Vec<u8>)], report: &UpdateReport) -> Vec<S
                     FileMeta {
                         origin: "upstream".to_string(),
                         sha: fingerprint(bytes),
+                        etag: etag.clone(),
                     },
                 );
-                written.push(rel.clone());
+                out.written.push(rel.clone());
             }
-            Err(e) => tracing::warn!("spec-kit 上游内容写盘失败: {rel} ({e})"),
+            Err(e) => {
+                tracing::warn!("spec-kit 上游内容写盘失败: {rel} ({e})");
+                out.failed += 1;
+            }
         }
     }
-    if !written.is_empty() {
+    if !out.written.is_empty() {
         meta.upstream = Some(UpstreamPin {
             repo: UPSTREAM_REPO.to_string(),
             reference: UPSTREAM_REF.to_string(),
             commit: report.commit.clone(),
             fetched_at: report.fetched_at.clone(),
         });
-        meta.version = 1;
-        save_meta(&meta);
     }
-    written
+    meta.version = 1;
+    save_meta(&meta);
+    out
+}
+
+/// 把本次检查的结论记进记账（`_meta.json` 的 `auto`），供退避与对外读数使用。
+///
+/// 结论口径（对外 `last_result`）：
+/// - `updated`：写进过至少一份新内容；
+/// - `unchanged`：一份都没变（304 或内容相同）；
+/// - `kept_modified`：上游有更新但**全部被「人改过」拦下**；
+/// - `failed`：还有失败项（部分失败也记 `failed`，具体名单在响应的 `failed` 里）。
+fn record_auto(outcome: &ApplyOutcome, report: &UpdateReport) {
+    let result = if !report.failed.is_empty() {
+        "failed"
+    } else if !outcome.written.is_empty() {
+        "updated"
+    } else if !outcome.kept_modified.is_empty() {
+        "kept_modified"
+    } else {
+        "unchanged"
+    };
+    let mut meta = load_meta();
+    let auto = meta.auto.get_or_insert_with(AutoState::default);
+    auto.last_checked_unix = now_unix();
+    auto.last_result = result.to_string();
+    if report.failed.is_empty() {
+        auto.consecutive_failures = 0;
+        auto.last_error = None;
+    } else {
+        auto.consecutive_failures = auto.consecutive_failures.saturating_add(1);
+        auto.last_error = report
+            .failed
+            .first()
+            .map(|(rel, err)| crate::text::truncate_chars(&format!("{rel}: {err}"), 200));
+    }
+    meta.version = 1;
+    save_meta(&meta);
 }
 
 /// 取上游 `main` 的 commit（失败只记日志，返回 `None`）。
@@ -529,7 +780,12 @@ async fn fetch_commit(client: &reqwest::Client) -> Option<String> {
 /// 下载单个文件（带有限重试、整体超时与体积上限；错误一律带 URL 语境由调用方汇总）。
 ///
 /// 重试的取值与理由见 [`FETCH_ATTEMPTS`]：本机到 `raw.githubusercontent.com` 是间歇失败的。
-async fn fetch_bytes(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
+/// `etag` 为 `Some` 时发条件请求（`If-None-Match`）。
+async fn fetch_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    etag: Option<&str>,
+) -> anyhow::Result<Fetched> {
     let mut last: Option<anyhow::Error> = None;
     for attempt in 0..FETCH_ATTEMPTS {
         if attempt > 0 {
@@ -537,8 +793,8 @@ async fn fetch_bytes(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<
             tracing::debug!(attempt, wait_secs = wait, url = %url, "spec-kit 上游文件下载失败，稍后重试");
             tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
         }
-        match fetch_once(client, url).await {
-            Ok(bytes) => return Ok(bytes),
+        match fetch_once(client, url, etag).await {
+            Ok(r) => return Ok(r),
             Err(e) => {
                 tracing::warn!(attempt = attempt + 1, url = %url, "spec-kit 上游文件下载失败: {e}");
                 last = Some(e);
@@ -548,14 +804,25 @@ async fn fetch_bytes(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<
     Err(last.unwrap_or_else(|| anyhow::anyhow!("下载失败（无错误详情）")))
 }
 
-/// 单次下载（一次 HTTP 请求）。
-async fn fetch_once(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
-    let resp = client
+/// 单次下载（一次 HTTP 请求）。`etag` 非空时发条件请求，命中 304 返回 [`Fetched::NotModified`]。
+async fn fetch_once(
+    client: &reqwest::Client,
+    url: &str,
+    etag: Option<&str>,
+) -> anyhow::Result<Fetched> {
+    let mut req = client
         .get(url)
         .header("User-Agent", "coder-spec-kit-updater")
-        .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS))
-        .send()
-        .await?;
+        .timeout(std::time::Duration::from_secs(FETCH_TIMEOUT_SECS));
+    if let Some(tag) = etag {
+        req = req.header("If-None-Match", tag);
+    }
+    let resp = req.send().await?;
+    // 304 必须在 `is_success()` 之前判：`not_modified()` 不是 2xx，
+    // 先判成功会把它归到「上游异常」而白白重试三次。
+    if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(Fetched::NotModified);
+    }
     if !resp.status().is_success() {
         anyhow::bail!("上游返回 {}", resp.status());
     }
@@ -564,6 +831,12 @@ async fn fetch_once(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u
             anyhow::bail!("响应体过大（{len} 字节 > {MAX_FILE_BYTES}）");
         }
     }
+    // ETag 要在取 body 之前读：`bytes()` 会消费响应。
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let bytes = resp.bytes().await?;
     if bytes.len() > MAX_FILE_BYTES {
         anyhow::bail!("响应体过大（{} 字节）", bytes.len());
@@ -571,7 +844,45 @@ async fn fetch_once(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u
     if bytes.is_empty() {
         anyhow::bail!("响应体为空");
     }
-    Ok(bytes.to_vec())
+    Ok(Fetched::Body {
+        bytes: bytes.to_vec(),
+        etag,
+    })
+}
+
+/// 当前 Unix 秒（与 [`next_due_secs`] 同一口径）。
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 常驻任务的一轮：**到期就检查上游，未到期什么也不做**。
+///
+/// 这是「自动更新」的入口，由 `main.rs::spawn_spec_kit_refresh` 每 [`AUTO_TICK_SECS`] 调一次。
+/// 返回 `None` = 本轮未到期（未发任何网络请求）；`Some(report)` = 真检查了一次。
+///
+/// 三件事必须同时成立，否则自动化会变味：
+/// - **不折腾**：未到期直接返回；到期也只发条件请求，上游未变就只回 304；
+/// - **不骚扰上游**：失败后按 [`next_due_secs`] 指数退避，不每轮重试；
+/// - **不静默覆盖**：人改过的文件拒续覆盖并如实报出（见 [`apply_upstream`]）。
+pub async fn auto_refresh_if_due(client: &reqwest::Client, base: &str) -> Option<UpdateReport> {
+    let auto = load_meta().auto.unwrap_or_default();
+    let last = (auto.last_checked_unix > 0).then_some(auto.last_checked_unix);
+    if next_due_secs(now_unix(), last, auto.consecutive_failures) > 0 {
+        return None;
+    }
+    let report = auto_refresh(client, base).await;
+    tracing::info!(
+        written = report.written.len(),
+        not_modified = report.not_modified.len(),
+        kept_modified = report.kept_modified.len(),
+        failed = report.failed.len(),
+        commit = report.commit.as_deref().unwrap_or("未取到"),
+        "spec-kit 自动检查完成"
+    );
+    Some(report)
 }
 
 /// 写文件（自动建父目录）。
@@ -859,11 +1170,20 @@ mod tests {
                 commit: Some("d".repeat(40)),
                 ..Default::default()
             };
-            let written = apply_upstream(
-                &[("templates/a.md".to_string(), "上游版".as_bytes().to_vec())],
+            let outcome = apply_upstream(
+                &[(
+                    "templates/a.md".to_string(),
+                    "上游版".as_bytes().to_vec(),
+                    Some("\"etag-1\"".to_string()),
+                )],
                 &report,
             );
-            assert_eq!(written, vec!["templates/a.md".to_string()]);
+            assert_eq!(
+                outcome.written,
+                vec!["templates/a.md".to_string()],
+                "本机层这份还是宿主写的（指纹一致），应可写入"
+            );
+            assert!(outcome.kept_modified.is_empty());
             assert_eq!(
                 std::fs::read_to_string(layer.join("templates/a.md")).unwrap(),
                 "上游版"
@@ -878,6 +1198,191 @@ mod tests {
                 "上游版",
                 "上游刷新的内容不得被内置同步顶回"
             );
+        });
+    }
+
+    /// **自动检查不得覆盖人改过的文件**（2026-10-13 新增，自动化之前的关键前提）。
+    ///
+    /// 之前 `apply_upstream` 是无条件覆盖：一旦自动检查跑起来，用户手改的模板会在下一个
+    /// 周期被无提示地顶掉——而自动化的本质就是「没人在旁边看着」。
+    /// 反向对照（已实测会红）：去掉 `apply_upstream` 里的 `untouched` 判据，
+    /// 第一条断言（文件内容）与第二条（kept_modified 名单）同时变红。
+    #[test]
+    fn 自动检查不覆盖人改过的文件() {
+        with_data_dir(|dir| {
+            let layer = dir.join(SNAPSHOT_DIR);
+            let files: &[(&str, &str)] = &[("templates/a.md", "初始版")];
+            sync_layer_with(files);
+            let report = UpdateReport {
+                fetched_at: clock::now_rfc3339(),
+                ..Default::default()
+            };
+
+            // 人改过它。
+            std::fs::write(layer.join("templates/a.md"), "人改的").unwrap();
+            let outcome = apply_upstream(
+                &[(
+                    "templates/a.md".to_string(),
+                    "上游新版".as_bytes().to_vec(),
+                    Some("\"etag-new\"".to_string()),
+                )],
+                &report,
+            );
+            assert_eq!(
+                std::fs::read_to_string(layer.join("templates/a.md")).unwrap(),
+                "人改的",
+                "人改过的文件不得被自动检查覆盖"
+            );
+            assert_eq!(
+                outcome.kept_modified,
+                vec!["templates/a.md".to_string()],
+                "被拦下的文件必须如实报出（否则用户看不出「为什么没跟着更新」）"
+            );
+            assert!(outcome.written.is_empty());
+
+            // 但 ETag 要记下来：下一次条件请求直接命中 304，不必反复下载一份注定不写的正文。
+            // 而 `sha` 保持旧值，使「已改」的判定不被自己抹掉。
+            let meta = load_meta();
+            assert_eq!(
+                meta.files
+                    .get("templates/a.md")
+                    .and_then(|m| m.etag.clone()),
+                Some("\"etag-new\"".to_string()),
+                "跳过写入仍应记录新 ETag"
+            );
+            assert_eq!(
+                status_with(files)[0].origin,
+                Origin::Modified,
+                "仍应报「已改」"
+            );
+        });
+    }
+
+    /// 本机层没记账的文件（人手工放进来的）同样不得被覆盖——
+    /// 它连「宿主写过」这一前提都没有，属于最应保守对待的一类。
+    #[test]
+    fn 手工放入的文件不被覆盖() {
+        with_data_dir(|dir| {
+            let layer = dir.join(SNAPSHOT_DIR);
+            std::fs::create_dir_all(layer.join("templates")).unwrap();
+            std::fs::write(layer.join("templates/a.md"), "我手放的").unwrap();
+            let outcome = apply_upstream(
+                &[(
+                    "templates/a.md".to_string(),
+                    "上游版".as_bytes().to_vec(),
+                    None,
+                )],
+                &UpdateReport::default(),
+            );
+            assert_eq!(
+                std::fs::read_to_string(layer.join("templates/a.md")).unwrap(),
+                "我手放的"
+            );
+            assert_eq!(outcome.kept_modified.len(), 1);
+        });
+    }
+
+    /// 到期与退避的判据（纯函数，不联网）。
+    ///
+    /// 三条：从未检查过 → 立即到期；满周期 → 到期；有失败 → 指数退避但不超过周期。
+    #[test]
+    fn 到期与退避判据() {
+        let t = 1_000_000u64;
+        // 从未检查过：立即到期（新装就该先把上游对一遍，而不是干等一个周期）。
+        assert_eq!(next_due_secs(t, None, 0), 0);
+        // 刚检查完：还差将近一个周期。
+        assert_eq!(
+            next_due_secs(t, Some(t), 0),
+            AUTO_REFRESH_SECS,
+            "刚检查完应距下个周期还有整段时长"
+        );
+        // 满周期（含超过）：到期。
+        assert_eq!(next_due_secs(t, Some(t - AUTO_REFRESH_SECS), 0), 0);
+        assert_eq!(next_due_secs(t, Some(t - AUTO_REFRESH_SECS * 3), 0), 0);
+        // 有失败：按次数退避（10min → 20min → 40min）。
+        assert_eq!(
+            next_due_secs(t, Some(t), 1),
+            AUTO_RETRY_BASE_SECS,
+            "一次失败后应 10 分钟就重试，而不是等满 6 小时"
+        );
+        assert_eq!(next_due_secs(t, Some(t), 2), AUTO_RETRY_BASE_SECS * 2);
+        assert_eq!(next_due_secs(t, Some(t), 3), AUTO_RETRY_BASE_SECS * 4);
+        // 很多次失败：封顶在一个完整周期（不会退避到超过周期，那会让恢复变成等很久）。
+        assert_eq!(next_due_secs(t, Some(t), 20), AUTO_REFRESH_SECS);
+        // 退避时间已过：到期。
+        assert_eq!(next_due_secs(t, Some(t - AUTO_RETRY_BASE_SECS), 1), 0);
+        // 时钟回拨（last 在未来）不得 panic，也不得永远不到期。
+        assert_eq!(next_due_secs(t, Some(t + 999), 0), AUTO_REFRESH_SECS);
+    }
+
+    /// 自动检查的记账要落盘并回读得到（重启后不该忘记「已检查过」与失败退避）。
+    #[test]
+    fn 自动检查记账落盘() {
+        with_data_dir(|dir| {
+            let layer = dir.join(SNAPSHOT_DIR);
+            sync_layer_with(&[("templates/a.md", "内置版")]);
+            let report = UpdateReport {
+                fetched_at: clock::now_rfc3339(),
+                failed: vec![("templates/b.md".to_string(), "链路断了".to_string())],
+                ..Default::default()
+            };
+            let outcome = apply_upstream(
+                &[(
+                    "templates/a.md".to_string(),
+                    "上游版".as_bytes().to_vec(),
+                    None,
+                )],
+                &report,
+            );
+            record_auto(&outcome, &report);
+
+            let st = auto_status();
+            assert_eq!(
+                st.last_result.as_deref(),
+                Some("failed"),
+                "有失败项就记 failed"
+            );
+            assert_eq!(st.consecutive_failures, 1);
+            assert!(st
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("链路断了"));
+            assert!(st.last_checked_at.is_some(), "应记下检查时刻");
+            assert_eq!(st.interval_secs, AUTO_REFRESH_SECS);
+            assert_eq!(st.tick_secs, AUTO_TICK_SECS);
+            assert!(layer.join(META_FILE).is_file(), "记账必须真的落盘");
+
+            // 成功一次就把连续失败清零（否则一次抖动会永久拖慢后续所有检查）。
+            let ok_report = UpdateReport {
+                fetched_at: clock::now_rfc3339(),
+                ..Default::default()
+            };
+            let ok_outcome = apply_upstream(
+                &[(
+                    "templates/a.md".to_string(),
+                    "上游版2".as_bytes().to_vec(),
+                    None,
+                )],
+                &ok_report,
+            );
+            record_auto(&ok_outcome, &ok_report);
+            let st2 = auto_status();
+            assert_eq!(st2.consecutive_failures, 0);
+            assert_eq!(st2.last_result.as_deref(), Some("updated"));
+            assert_eq!(
+                st2.next_due_secs, AUTO_REFRESH_SECS,
+                "刚成功过，应等一个周期"
+            );
+        });
+    }
+
+    /// 空入参不写盘、不报错（`auto_refresh` 在「全部 304」时就是这条路径）。
+    #[test]
+    fn 空入参不写盘() {
+        with_data_dir(|_| {
+            let out = apply_upstream(&[], &UpdateReport::default());
+            assert!(out.written.is_empty() && out.kept_modified.is_empty());
         });
     }
 
@@ -941,6 +1446,10 @@ mod tests {
     ///
     /// 断言的是「拉下来的内容确实是五份模板且写进了本机层」，而不是与线上逐字比对
     /// （上游每天都在动，那会让用例变成随机红）。
+    ///
+    /// 同时覆盖**条件请求**这条自动检查的命脉：先无条件拉一遍（拿回 ETag），
+    /// 紧接着再用 `auto_refresh` 对一次——上游未变，应当**全部命中 304**、一份也不重写。
+    /// 这条也能抓住「ETag 没落盘」与「304 被当成失败重试」这两个易错点。
     #[test]
     #[ignore]
     fn 真实上游刷新可写盘() {
@@ -958,6 +1467,34 @@ mod tests {
                 let body = std::fs::read_to_string(layer_dir().join(rel)).unwrap();
                 assert!(body.len() > 200, "{rel} 内容过短");
             }
+            // 条件请求：ETag 已落盘，第二次应对全部命中 304。
+            let meta = load_meta();
+            for rel in UPSTREAM_TEMPLATES {
+                assert!(
+                    meta.files
+                        .get(*rel)
+                        .and_then(|m| m.etag.as_deref())
+                        .is_some(),
+                    "{rel} 未记下 ETag（条件请求会退化为每次全量下载）"
+                );
+            }
+            let second = rt.block_on(auto_refresh(&client, RAW_BASE));
+            assert!(
+                second.failed.is_empty(),
+                "第二次检查不应有失败（304 不是错误）: {:?}",
+                second.failed
+            );
+            assert_eq!(
+                second.not_modified.len(),
+                UPSTREAM_TEMPLATES.len(),
+                "上游刚拉过，应全部命中 304；实际: not_modified={:?} written={:?}",
+                second.not_modified,
+                second.written
+            );
+            assert!(second.written.is_empty(), "304 不应重写任何文件");
+            // 记账应跟上：结论是 unchanged，且没有失败累加。
+            assert_eq!(auto_status().consecutive_failures, 0);
+            assert_eq!(auto_status().last_result.as_deref(), Some("unchanged"));
         });
     }
 }
