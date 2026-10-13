@@ -491,6 +491,35 @@ fn 渲染顺序为agents后宪法前内置规则() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
+/// 只有宪法也能注入（场景 4 的姊妹用例）：**GBK 编码的宪法**同样正确解码，不出现乱码。
+///
+/// 读的不是 UTF-8：走 `tools::encoding::decode_file_bytes`（与其它规则同一口径）。
+/// 这条补的是 001 收敛时标注的未验证项——当时只覆盖了「二进制跳过」，没覆盖「非 UTF-8 编码」。
+#[test]
+fn 宪法非utf8编码也能正确解码() {
+    let ws = constitution_dir("gbk");
+    // “总是用中文注释” 的 GBK 字节（与 gbk_rule_decoded_not_mojibake 同一串）
+    let gbk: Vec<u8> = vec![
+        0xD7, 0xDC, 0xCA, 0xC7, 0xD3, 0xC3, 0xD6, 0xD0, 0xCE, 0xC4, 0xD7, 0xA2, 0xCA, 0xCD,
+    ];
+    let path = std::path::Path::new(&ws).join(CONSTITUTION_REL);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &gbk).unwrap();
+
+    let rules = collect(&ws);
+    let c = rules
+        .iter()
+        .find(|r| r.name == CONSTITUTION_NAME)
+        .expect("GBK 宪法应被载入");
+    assert_eq!(c.body.trim(), "总是用中文注释");
+    assert!(
+        !c.body.contains('\u{FFFD}'),
+        "不得含 U+FFFD 乱码: {:?}",
+        c.body
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
 /// 宪法内容疑似二进制时跳过并告警，不影响其余规则（与其它规则同一退路）。
 #[test]
 fn 宪法为二进制时跳过不影响其余() {
