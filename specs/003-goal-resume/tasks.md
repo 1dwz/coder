@@ -188,9 +188,14 @@
       同刻 API 读数 `status=active turns=1 tokens_used=0 usage_since=23:12:36 run=run-...0006`，
       展开详情显示「第 1/50 轮 · 本轮进行中」，消息区 52 条历史消息未丢（SC-001/SC-002/SC-003）。
       ③探针清理：cancel + delete 后 `GET .../goal` → `null`；临时脚本与截图已从 `.tmp/` 删除。
-- [ ] T016 收敛核对：逐条对照 spec 的 3 个用户故事、8 条验收场景、11 条 FR、4 条 SC 自检；
+- [X] T016 收敛核对：逐条对照 spec 的 3 个用户故事、8 条验收场景、11 条 FR、4 条 SC 自检；
       列出未达标项 → 修复 → 重跑受影响场景；把结论写进 spec 文末「收敛记录」，更新 spec 状态为 Implemented。
       **验证**：清单逐条有结论（通过 / 未通过+处理）。（—）
+      验证：收敛记录写入 `spec.md`（状态改 Implemented）；**未达标项 0 条**；
+      补做了两条真实 HTTP 探针（`.tmp/`，已清理）：同会话已有活跃目标 → 409 可读；失败后重试 → 200，
+      且用 DELETE 返回值读回失败后的目标行确认一字未改（`cancelled / turns=1 / usage_since 空 / stop_reason 保留`）。
+      另记：`GET /api/sessions/:id/goal` 返回会话**最近一条**目标（不是指定 id 那条）——首版探针的读数标签错了，
+      已在第二轮换成可寻址读数（DELETE 返回值），不改变结论。
 
 ---
 
