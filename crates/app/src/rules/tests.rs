@@ -508,3 +508,37 @@ fn 宪法为二进制时跳过不影响其余() {
     );
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+/// **只有宪法**的工作区（无 `AGENTS.md`、无 `.coder/rules/`）：宪法照常注入，不报错。
+///
+/// 对应 spec 的 US1-场景 4。单独钉的理由：其余用例都建在 `make_ws`（带 AGENTS.md 与两条规则）
+/// 之上，因此「宪法是唯一来源时能否独立成立」在别处测不到——那正是最容易被忽略的一档。
+#[test]
+fn 只有宪法也能注入() {
+    let dir = std::env::temp_dir().join("coder-rules-cst-only");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("constitution.md"), "---\nname: 不应被解析\n---\n").ok(); // 根目录同名文件不应被读（只认 .specify 约定路径）
+    let ws = dir.to_string_lossy().into_owned();
+    write_constitution(&ws, "# 项目宪法\n\n只有宪法的标记行。\n");
+
+    let rules = collect(&ws);
+    assert_eq!(rules.len(), 1, "只应有宪法一条: {rules:?}");
+    assert_eq!(rules[0].name, CONSTITUTION_NAME);
+    assert!(
+        !rules.iter().any(|r| r.name == AGENTS_FILE),
+        "本工作区没有 AGENTS.md"
+    );
+
+    let rendered = render_for_prompt(&rules);
+    assert!(rendered.contains("只有宪法的标记行"));
+    assert!(
+        !rendered.contains("## 工作区规则"),
+        "无工作区规则时不得产生空段: {rendered}"
+    );
+    assert!(
+        rendered.contains(&constitution_heading()),
+        "宪法块标题应在场: {rendered}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

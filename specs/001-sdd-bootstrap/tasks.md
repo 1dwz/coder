@@ -39,7 +39,13 @@
 - [X] T013 [P] `docs/DESIGN-spec-kit.md`：新增「宪法如何生效」一节（为什么必须改宿主、为什么只认一个路径、为什么恒全量）。验证：该节存在且写明三条取舍。
   - Verify：新增 §3（5 个小节：单路径 / 恒全量 / 位置 / 预算 / 去重门禁），后续小节编号已顺延（4→4、5→6、6→7）。
 - [X] T014 [P] 根 `README.md`「目录结构」：补 `.specify/` 与 `specs/` 两行。验证：目录结构段含 `.specify/`。
-- [ ] T015 `finish_task` 收尾前跑：`cargo fmt --all` → `pwsh ./check.ps1`（退出码 0）→ `pwsh ./build.ps1` → 线上 `GET /api/prompt/preview?kind=mode&cwd=<本仓>&name=default` 断言 system 含宪法正文。验证：四步全部通过，附命令与输出。
+- [X] T015 `finish_task` 收尾前跑：`cargo fmt --all` → `pwsh ./check.ps1`（退出码 0）→ `pwsh ./build.ps1` → 线上 `GET /api/prompt/preview?kind=mode&cwd=<本仓>&name=default` 断言 system 含宪法正文。验证：四步全部通过，附命令与输出。
+  - Verify：`check.ps1` 6/6 绿（`cargo test -p app --bins` → **930 passed / 0 failed**）；`build.ps1` 部署后进程重启（dist 11:38:35 / proc 11:38:39）；线上 preview：
+    ① 含「代码与实测是唯一事实源」与「核对方式」与版本行 → True；
+    ② AGENTS.md 位置 3830 < 宪法位置 6771（顺序正确）；
+    ③ 正文只出现 1 次（无重复注入）；
+    ④ `GET /api/rules` 带出 `constitution`（`inject=full`、`bytes=4469`、`source=.specify/memory/constitution.md`）。
+  - 另核：`minimal` 模式的 system 也含宪法与 AGENTS.md（**有意**：宪法与 AGENTS.md / 规则同层，都是项目级真相，对所有模式生效）。
 
 ## 依赖与顺序
 
@@ -53,3 +59,6 @@
 - 本特性**没有** data-model.md / contracts/ / quickstart.md：无数据模型、无新对外接口
   （`/api/rules` 是既有接口且自动带出）、验收脚本已内联在 T015。
 - research.md 也不需要：spec 的「背景」表已经是查证结论。
+- **收敛自检补的缺口**：spec 的 US1-场景 4（只有宪法、无 AGENTS.md 与 rules）原先无用例，
+  已补 `rules::tests::只有宪法也能注入`（同时钉住「根目录同名 constitution.md 不被读」——
+  只认 `.specify/memory/` 约定路径）。
