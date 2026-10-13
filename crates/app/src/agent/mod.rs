@@ -3272,7 +3272,8 @@ async fn build_initial_context(
     }
 
     // 可按需加载的 MCP server 清单：`lazy` 的工具不预先下发（那是最大的固定上下文开销
-    // 来源），模型必须知道有这些 server 存在，才能主动 `mcp_reconnect` 取用。
+    // 来源），模型必须知道有这些 server 存在、各自适合什么场景（配置里的 `whenUse`），
+    // 才能主动 `mcp_reconnect` 取用——没有提示时它只能靠名字猜该不该加载。
     //
     // 两道门都过才注入：① `external_enabled`——极简模式不接外部扩展；
     // ② `mcp_reconnect` 真的会下发（只读模式把它当写类工具拒掉，收窄类型白名单也可能没有它）。
@@ -3281,11 +3282,9 @@ async fn build_initial_context(
         external_enabled(cwd, mode) && pipeline.check("mcp_reconnect", "mcp_reconnect").allowed();
     if mcp_ok {
         let loadable = state.mcp.loadable_servers().await;
-        builder = builder.with_mcp_servers(
-            loadable
-                .iter()
-                .map(|(name, transport)| (name.clone(), transport.clone())),
-        );
+        builder = builder.with_mcp_servers(loadable.iter().map(|(name, transport, when_use)| {
+            (name.clone(), transport.clone(), when_use.clone())
+        }));
     }
 
     // 命令清单段：**指令引用了命令机制**且 `use_command` 真会下发时才注入。

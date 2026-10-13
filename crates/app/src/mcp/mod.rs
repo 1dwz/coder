@@ -154,11 +154,25 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[allow(dead_code)]
     pub idle_timeout: Option<u64>,
+    /// 何时该连接本 server 的一句话提示（如「需要反编译 / 交叉引用 / 固件分析时」）。
+    ///
+    /// **写给模型做选型**，只影响展示（首轮上下文段 / `GET /api/mcp/servers` / 设置页卡片），
+    /// **不参与**连接、超时与生命周期决策。为什么需要它：`lazy` server 的工具不预先下发，
+    /// 模型只看到名字（+ 传输）时无从判断「这个任务要不要它」，这句话就是唯一依据。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when_use: Option<String>,
 }
 
 fn default_enabled() -> bool {
     true
 }
+
+/// `whenUse` 进提示词的**字符上限**（超出截断补 `…`）。
+///
+/// 与 `skills::MAX_SKILL_DESC_CHARS` 同值同因：这段文本随首轮上下文固定注入，一条提示本应
+/// 是一句话；给个上界避免个别配置把整段撑大。上限是**提示词预算**口径，截断实现仍走唯一的
+/// [`crate::text::truncate_chars`]。
+pub const MAX_WHEN_USE_CHARS: usize = 200;
 
 /// 按需套超时：`None` = **不限时**（直接 await，不套 `tokio::time::timeout`）。
 ///
@@ -178,6 +192,19 @@ where
 }
 
 impl McpServerConfig {
+    /// `whenUse` 的**展示文本**：去首尾空白 + 把内部连续空白（含换行）折叠为单个空格；
+    /// 未配置 / 空串 / 纯空白一律得到空串。
+    ///
+    /// 为什么在这里折叠：这段话会作为**一行**列表项进提示词、也会作为单行文本进设置页卡片，
+    /// 原始值里的换行会把列表结构撑坏（`- 名称（传输）：第一行␊第二行`）。
+    /// 两个展示面（上下文段 / API）共用本方法，不各写一份空白处理。
+    pub fn when_use_text(&self) -> String {
+        self.when_use
+            .as_deref()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
+    }
+
     /// 本 server 超时是否被**显式关掉**（`requestTimeoutMs: 0`）。
     ///
     /// 为什么要这一档：有真实耗时的 MCP 工具（浏览器抓取、IDA 批量分析、跑长测试），
@@ -493,14 +520,14 @@ impl McpManager {
         self.connect_many(&names).await;
     }
 
-    /// 已配置但**当前未连接**的 server 清单 `(名称, 传输)`，供首轮上下文告知模型
-    /// 「哪些外部能力可按需加载」。
+    /// 已配置但**当前未连接**的 server 清单 `(名称, 传输, whenUse 提示)`，供首轮上下文告知模型
+    /// 「哪些外部能力可按需加载、各自适合什么场景」。
     ///
     /// 只列 `enabled` 的：禁用项模型调了也连不上，列出来只会骗它去试一个必然失败的调用。
     /// 已连接的也不列（其工具已经在 `tools` 里，再列一遍等于让模型重复加载）。
     /// 排序输出，保证同一配置产出的上下文逐字节稳定（上游 KV cache 前缀）。
-    pub async fn loadable_servers(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self
+    pub async fn loadable_servers(&self) -> Vec<(String, String, String)> {
+        let mut out: Vec<(String, String, String)> = self
             .servers
             .read()
             .await
@@ -515,6 +542,7 @@ impl McpManager {
                         "stdio"
                     }
                     .to_string(),
+                    s.config.when_use_text(),
                 )
             })
             .collect();
@@ -793,6 +821,9 @@ impl McpManager {
                     "name": s.name,
                     "transport": if s.config.url.is_some() { "http" } else { "stdio" },
                     "lifecycle": s.config.lifecycle.as_deref().unwrap_or("eager"),
+                    // 展示字段（未配置 / 纯空白 = 空串，字段恒在场）：与首轮上下文段
+                    // 共用 `when_use_text()`，界面上看到的与模型看到的必然是同一份。
+                    "whenUse": s.config.when_use_text(),
                     "enabled": s.config.enabled,
                     "source": s.source.as_str(),
                     "status": status,

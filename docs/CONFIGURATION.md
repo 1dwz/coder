@@ -1983,7 +1983,8 @@ MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<工作
 ```json
 {
   "mcpServers": {
-    "ahk":    { "command": "node", "args": ["server.js"], "env": { "K": "V" }, "lifecycle": "lazy" },
+    "ahk":    { "command": "node", "args": ["server.js"], "env": { "K": "V" }, "lifecycle": "lazy",
+                "whenUse": "需要写 / 检查 AutoHotkey 脚本时" },
     "github": { "url": "https://api.githubcopilot.com/mcp/", "headers": { "Authorization": "Bearer x" } }
   }
 }
@@ -1993,7 +1994,9 @@ MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<工作
 `args`（仅 stdio）、`env`（仅 stdio，追加到子进程环境）、`headers`（仅 HTTP，每个请求发送）、
 `enabled`（默认 true；false 的 server 既不连接也不暴露工具）、
 `lifecycle`（`eager` 默认，启动连接 / `lazy` **按需**——不自动连接，工具也不预先下发，见下）、
-`requestTimeoutMs`（**同时**作用于连接与工具调用；缺省回落 30s 连接 / 60s 调用）。
+`requestTimeoutMs`（**同时**作用于连接与工具调用；缺省回落 30s 连接 / 60s 调用）、
+`whenUse`（可选字符串，一句话说明「什么时候该连接这个 server」；**只影响展示**——下发给模型的提示与
+设置页卡片，不参与连接决策，见下）。
 
 **`lifecycle: "lazy"` = 按需加载**（2026-10-11 改语义）。工具 schema 只有在 server **连接之后**
 才可能下发（必须先握手 + `tools/list` 才知道它有什么工具），因此 lazy 的 server 在任务开始时
@@ -2007,6 +2010,13 @@ MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<工作
 而多数任务一个都用不到。改前 `lazy` 的语义是「首个任务前连接」——与 `eager` 的实际差别只剩
 晚连几秒，工具一样全量注入。`mcp_reconnect(server="*")` 只重连**当前已连接**的 server，
 不会把未连接的也一并加载（那正是这条设计要避免的）。
+
+**`whenUse` = 给模型的「选型依据」**（2026-10-13 新增）。工具 schema 不在场时，`- 名称（传输）` 说明不了
+「这个任务要不要连它」——写上 `whenUse` 后，首轮上下文段的条目变成 `- 名称（传输）：<提示原文>`，
+段首也点明这句话是适用场景。设置页 MCP 卡片同时显示这一行（单行省略，悬停看全文），因此
+**字段名拼错时能当场发现**（多写的键被静默忽略，没有别的地方会报错）。未配置 / 空串 / 纯空白 = 未配置
+（不留空尾巴）；进上下文前会折叠空白（换行不会撑坏列表）并按 200 字符截断（`mcp::MAX_WHEN_USE_CHARS`）。
+它**不影响**连接、超时与生命周期；改它经 5 秒热重载生效，但只对**新会话**可见（上下文段按会话一次性注入）。
 
 **`requestTimeoutMs: 0` = 不限时**（2026-10-11 新增）。为什么不只是「配一个大数」：有真实耗时的
 MCP 工具（浏览器抓取、IDA 批量分析、跑长测试），任何有限上限都会掐断正在正常干活的调用，
@@ -2047,7 +2057,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 | 端点 | 方法 | 说明 |
 | --- | --- | --- |
-| `/api/mcp/servers` | GET | MCP server 列表与状态（含全局/项目两份配置路径） |
+| `/api/mcp/servers` | GET | MCP server 列表与状态（含全局/项目两份配置路径）；每项带 `whenUse`（未配置为空串） |
 | `/api/mcp/reload` | POST | 手动重载 MCP 配置（重读两文件并对账，返回变更摘要） |
 | `/api/mcp/servers/:name/reconnect` \| `/stop` \| `/enabled` | POST | MCP 重连 / 断开 / 启停（启停写回**该条目来源文件**，项目条目写项目配置） |
 | `/api/plugins/servers` | GET | 插件列表与状态（只回 vars 键名，不回值） |

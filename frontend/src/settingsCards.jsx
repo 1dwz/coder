@@ -174,6 +174,9 @@ export function McpCard({ s, busy, onReconnect, onStop, onToggle }) {
         <span className={`mcp-status ${s.status}`}>{statusText}</span>
         {s.enabled === false && <span className="mcp-off">已禁用</span>}
       </div>
+      {/* whenUse：配置里手写的适用场景。为什么要在界面上露出来——字段闭集对多写的键
+          是**静默忽略**，名字拼错（whenuse / whenToUse）时只有这里不显示，别处都不报错。 */}
+      {s.whenUse && <div className="mcp-when" title={s.whenUse}>{s.whenUse}</div>}
       {s.error && <div className="mcp-error" title={s.error}>{s.error}</div>}
       <div className="mcp-tools">
         {connected

@@ -95,7 +95,8 @@ MCP 当前支持运行时启停和重连；MCP server 的新增、编辑、删�
 - `lazy`（按需）：**不自动连接**——启动不连、任务开始也不连，工具不预先下发。只由显式请求触发：
   模型调 `mcp_reconnect(server=名)`，或设置页「重连」/「启用」。
 - 入口：首轮上下文的「可按需加载的 MCP 服务器」段列出「已启用且当前未连接」的 server
-  （`McpManager::loadable_servers`）。两次注入门禁——`external` 为真、且 `mcp_reconnect`
+  （`McpManager::loadable_servers`），每条带配置里的 `whenUse` 提示（`- 名称（传输）：适合什么场景`）
+  ——工具 schema 不在场时，这句话是模型判断「要不要加载它」的**唯一依据**。两次注入门禁——`external` 为真、且 `mcp_reconnect`
   经 `Pipeline` 判定可用（只读模式把 `mcp_reconnect` 当写类工具拒掉）。
 - 生效时机：连接成功 → `McpManager::revision` +1 → `CapabilitySnapshot` 在**下一个工具轮**
   比较出差异 → 重建下发集合 → 新工具从该轮起可用。断开/禁用同理（工具消失）。

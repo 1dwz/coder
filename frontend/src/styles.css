@@ -1695,6 +1695,8 @@ button.pk-foot:hover { color: var(--accent); }
 .mcp-status.failed { color: var(--err); }
 .mcp-off { font-size: 10.5px; padding: 1px 7px; border-radius: 20px; background: var(--panel-3); color: var(--text-faint); flex: none; }
 .mcp-error { color: var(--err); font-size: 11px; margin-top: 5px; word-break: break-word; overflow-wrap: anywhere; line-height: 1.5; }
+/* whenUse：配置里的适用场景。单行省略 + title 悬停看全文——卡片高度不能被个别长提示撑开。 */
+.mcp-when { color: var(--text-dim); font-size: 11px; margin-top: 5px; line-height: 1.6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mcp-tools { color: var(--text-dim); font-size: 11px; margin-top: 5px; line-height: 1.6; }
 .mcp-tools-sum { cursor: pointer; user-select: none; color: var(--text-dim); }
 .mcp-tools-sum:hover { color: var(--text); }

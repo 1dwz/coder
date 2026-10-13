@@ -945,7 +945,7 @@ async fn set_enabled_按来源写回() {
     let proj = tmp_mcp_dir("persist-proj");
     write_json(
         &proj.join(".coder").join("mcp.json"),
-        r#"{ "mcpServers": { "p": { "command": "node", "args": ["x.js"], "enabled": true } } }"#,
+        r#"{ "mcpServers": { "p": { "command": "node", "args": ["x.js"], "enabled": true, "whenUse": "需要逆向时" } } }"#,
     );
     let mgr = McpManager::load_with_project(&data, &proj);
     // 禁用项目条目
@@ -953,6 +953,12 @@ async fn set_enabled_按来源写回() {
     // 项目文件被更新（enabled=false），全局文件**不应**被凭空创建
     let project_text = std::fs::read_to_string(proj.join(".coder").join("mcp.json")).unwrap();
     assert!(project_text.contains("\"enabled\": false"));
+    // 写回不得丢掉展示字段（否则用户下次打开文件就发现提示没了）
+    assert!(
+        project_text.contains("\"whenUse\": \"需要逆向时\""),
+        "写回必须原样保留 whenUse: {project_text}"
+    );
+    // 全局文件**不应**被凭空创建
     assert!(
         !data.join("mcp.json").exists(),
         "项目条目不得写回到全局文件"
@@ -1009,29 +1015,141 @@ async fn 按需清单只列未连接的已启用server() {
     write_json(
         &data.join("mcp.json"),
         r#"{ "mcpServers": {
-            "lazy-one":  { "command": "node", "lifecycle": "lazy" },
+            "lazy-one":  { "command": "node", "lifecycle": "lazy", "whenUse": "需要反编译时" },
             "lazy-two":  { "command": "node", "lifecycle": "lazy" },
-            "off":       { "command": "node", "lifecycle": "lazy", "enabled": false }
+            "off":       { "command": "node", "lifecycle": "lazy", "enabled": false, "whenUse": "禁用项的提示不得进清单" }
         } }"#,
     );
     let mgr = McpManager::load_with_project(&data, &proj);
     let got = mgr.loadable_servers().await;
-    let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+    let names: Vec<&str> = got.iter().map(|(n, _, _)| n.as_str()).collect();
     assert_eq!(
         names,
         vec!["lazy-one", "lazy-two"],
         "只列已启用且未连接的（禁用项不该骗模型去连；排序保证逐字节稳定）"
     );
     assert_eq!(got[0].1, "stdio", "传输类型如实给出");
+    // 第三列是配置里的 `whenUse`：模型据此判断「当前任务要不要加载它」
+    assert_eq!(got[0].2, "需要反编译时", "配置里的提示必须随条目送达");
+    assert_eq!(got[1].2, "", "未配置 = 空串（渲染层据此决定不加尾巴）");
     // 已启用项被禁用后仍不出现在清单里，改回启用则出现（这里是稳定性对照）
     mgr.set_enabled("lazy-one", false).await.unwrap();
     let names: Vec<String> = mgr
         .loadable_servers()
         .await
         .into_iter()
-        .map(|(n, _)| n)
+        .map(|(n, _, _)| n)
         .collect();
     assert_eq!(names, vec!["lazy-two".to_string()]);
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
+/// `whenUse` 的**唯一归一实现**（`McpServerConfig::when_use_text`）：
+/// 去首尾空白 + 把内部连续空白（含换行 / 制表符）折叠为单个空格；未配置 / 空串 / 纯空白 = 空串。
+///
+/// 为何必须折叠：它既是一行列表项（提示词），又是单行文本（设置页卡片），
+/// 原始值里的换行会把列表结构撑坏。
+///
+/// 反向对照：把 `when_use_text` 的 `split_whitespace().join(" ")` 换成恒等返回（只 trim），
+/// 「折叠」两条断言即红。
+#[test]
+fn whenUse_归一与缺省() {
+    let parse = |v: serde_json::Value| -> McpServerConfig {
+        serde_json::from_value(v).expect("配置应可解析")
+    };
+    assert_eq!(
+        parse(serde_json::json!({ "command": "node", "whenUse": "  需要\n\n逆向\t时  " }))
+            .when_use_text(),
+        "需要 逆向 时",
+        "连续空白（含换行 / 制表符）折叠成单个空格，首尾去空"
+    );
+    assert_eq!(
+        parse(serde_json::json!({ "command": "node" })).when_use_text(),
+        "",
+        "未配置 = 空串"
+    );
+    assert_eq!(
+        parse(serde_json::json!({ "command": "node", "whenUse": "" })).when_use_text(),
+        "",
+        "空串 = 空串"
+    );
+    assert_eq!(
+        parse(serde_json::json!({ "command": "node", "whenUse": "  \n " })).when_use_text(),
+        "",
+        "纯空白 = 空串（渲染层据此不加空尾巴）"
+    );
+}
+
+/// `GET /api/mcp/servers` 的每项都要带 `whenUse`（未配置 = 空串，字段恒在场）：
+/// 这是用户**确认自己没把字段名写错**的唯一反馈——多写的键被字段闭集静默忽略，没有别的地方会报错。
+///
+/// 反向对照：把 `status()` 里的 `"whenUse"` 行删掉，本例即红。
+#[tokio::test]
+async fn status每项带whenUse且未配置为空串() {
+    let data = tmp_mcp_dir("status-whenuse-data");
+    let proj = tmp_mcp_dir("status-whenuse-proj");
+    write_json(
+        &data.join("mcp.json"),
+        r#"{ "mcpServers": {
+            "with-hint": { "command": "node", "whenUse": "需要\n逆向时" },
+            "no-hint":   { "command": "node" }
+        } }"#,
+    );
+    let mgr = McpManager::load_with_project(&data, &proj);
+    let st = mgr.status().await;
+    let find = |name: &str| {
+        st.iter()
+            .find(|s| s["name"].as_str() == Some(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("status 里必须有 {name}"))
+    };
+    assert_eq!(
+        find("with-hint")["whenUse"],
+        "需要 逆向时",
+        "API 与上下文段共用同一归一实现（这里连折叠一起验）"
+    );
+    assert_eq!(
+        find("no-hint")["whenUse"],
+        "",
+        "未配置时字段恒在场且为空串（前端不必判 undefined）"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+    let _ = std::fs::remove_dir_all(&proj);
+}
+
+/// 只改 `whenUse`（不动连接相关字段）也必须经**既有热重载**生效：新会话的上下文段才拿得到新提示。
+/// 不为展示字段开第二套变更判定（`config_eq` 序列化比较自然涵盖它）。
+///
+/// 反向对照：把 `reconcile` 里的 `config_eq` 换成恒 `true`（未变分支），本例即红。
+#[tokio::test]
+async fn 只改whenUse经热重载即生效() {
+    let data = tmp_mcp_dir("hot-whenuse-data");
+    let proj = tmp_mcp_dir("hot-whenuse-proj");
+    let path = data.join("mcp.json");
+    write_json(
+        &path,
+        r#"{ "mcpServers": { "s": { "command": "node", "lifecycle": "lazy", "whenUse": "旧场景" } } }"#,
+    );
+    let mgr = McpManager::load_with_project(&data, &proj);
+    let got = mgr.loadable_servers().await;
+    assert_eq!(got[0].2, "旧场景");
+
+    // 指纹 = 存在性 + mtime + 大小：这里刻意改成**长度不同**的文本，
+    // 避免「同字节数 + 粗粒度 mtime」造成的假阴性。
+    write_json(
+        &path,
+        r#"{ "mcpServers": { "s": { "command": "node", "lifecycle": "lazy", "whenUse": "换成了另一句更长的适用场景" } } }"#,
+    );
+    assert!(
+        mgr.reload_if_changed().await.is_some(),
+        "文件变了就必须重载"
+    );
+    assert_eq!(
+        mgr.loadable_servers().await[0].2,
+        "换成了另一句更长的适用场景",
+        "内存配置必须拿到新提示（下一个新会话的上下文段即用该值）"
+    );
     let _ = std::fs::remove_dir_all(&data);
     let _ = std::fs::remove_dir_all(&proj);
 }

@@ -18,6 +18,10 @@ inject: full
     模型从首轮上下文的「可按需加载的 MCP server」段得知清单,调 `mcp_reconnect(server=名)`
     连接后,其工具从**下一个工具轮**起可用(靠 `McpManager::revision` → `CapabilitySnapshot`)
   - 改前 lazy=「首任务前连」,与 eager 的实际差别只剩晚几秒,而工具一样全量注入
+- `whenUse`:string,可选,一句话说明「什么时候该连接这个 server」;只影响**展示**(首轮上下文段渲染成
+  `- 名（传输）：提示`、`GET /api/mcp/servers` 的 `whenUse` 字段、设置页 MCP 卡片),
+  **不参与**连接/超时/生命周期;进上下文前折叠空白(换行不撑坏列表)+ 按 200 字符截断(`mcp::MAX_WHEN_USE_CHARS`),
+  未配置/空串/纯空白 = 未配置(不留空尾巴);归一唯一实现在 `McpServerConfig::when_use_text`
 - `requestTimeoutMs`:ms,连接与调用共用;缺省 30s/60s;**0 = 不限时**(有耗时的 MCP 工具必配它,见下)
 - `idleTimeout`:容错字段,不生效(#[allow(dead_code)])
 - 顶层键 mcpServers(兼容 pi/Claude Desktop)
@@ -40,3 +44,5 @@ inject: full
 4. 全消失:疑 JSON 坏或**无 BOM 的 UTF-16**保存(见「约束」编码条);UTF-8 BOM 与带 BOM 的 UTF-16 不再是成因
 5. 「模型说没有某个 MCP 工具」:先看该 server 是否 lazy 且未连接——按需语义下这是**预期**,
    模型应先调 `mcp_reconnect`;若它连不上,错误信息里会列出已配置的 server 名
+6. 「设置页/上下文段看不到我写的提示」:字段名必须是 `whenUse`(多写的键**静默忽略**,不报错);
+   提示超 200 字符会以 `…` 收尾,既有会话不重写已注入的上下文段(需新建会话)

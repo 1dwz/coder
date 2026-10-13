@@ -136,6 +136,11 @@ t('MCP 工具不再逐个列出（按 server 的启用开关在「MCP」分区�
   assert.ok(mcpCard, 'McpCard 必须存在')
   assert.doesNotMatch(mcpCard[0], /tools\.join/, 'MCP 卡片不得再列出工具名')
   assert.match(mcpCard[0], /个工具/, '保留工具数一行（0 个工具是真实故障信号）')
+  // whenUse（配置里手写的适用场景）必须**条件渲染**：非空才多一行，空则不留空行。
+  // 界面上看不到它就是「字段名写错了」的唯一反馈（字段闭集对未知键静默忽略）。
+  // 反向对照：去掉 `s.whenUse &&` 改成恒渲染 → 本条即红。
+  assert.match(mcpCard[0], /s\.whenUse &&/, 'whenUse 必须条件渲染（未配置不得留空行/空标签）')
+  assert.match(mcpCard[0], /className="mcp-when"/, '提示行必须挂 mcp-when 类（单行省略样式在 styles.css）')
 })
 
 // ---------------- ③′ 共享纯逻辑不得再长出副本 ----------------

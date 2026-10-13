@@ -100,7 +100,7 @@ impl ContextBuilder {
         S: Into<String>,
         T: Into<String>,
     {
-        let skills = dedup_pairs(
+        let skills = dedup_by_first(
             skills
                 .into_iter()
                 .map(|(n, d)| (n.into(), d.into()))
@@ -133,25 +133,31 @@ impl ContextBuilder {
         self
     }
 
-    /// 注入「可按需加载的外部 MCP server」清单（`(名称, 传输)`）。
+    /// 注入「可按需加载的外部 MCP server」清单（`(名称, 传输, whenUse 提示)`）。
     ///
     /// 为什么必须有这一段：`lazy` server 的工具**不预先下发**（见 `crate::mcp` 的
     /// 「按需加载」一节），模型若不知道有它们存在，就无从知道「这个任务可以用 IDA 工具链」
     /// ——这份清单是那条能力的**唯一入口**。与技能清单同思想：上下文里只放「名称 + 一句话」，
     /// 重量级的工具 schema 由模型主动 `mcp_reconnect` 拉取。
     ///
+    /// 第三列是配置里的 `whenUse`（空串 = 没配）：工具不预先下发时，模型只能靠这句话判断
+    /// 「当前任务要不要加载它」，因此它与名称、传输渲染在**同一行**——列表里每行都是一个
+    /// 自包含的选型单元。
+    ///
     /// 空清单不产生分段（没配置 MCP 的工作区不该多出这一段）；顺序由调用方保证稳定
     /// （逐字节稳定 = 不击穿上游前缀缓存）。
-    pub fn with_mcp_servers<I, S, T>(mut self, servers: I) -> Self
+    pub fn with_mcp_servers<I, S, T, U>(mut self, servers: I) -> Self
     where
-        I: IntoIterator<Item = (S, T)>,
+        I: IntoIterator<Item = (S, T, U)>,
         S: Into<String>,
         T: Into<String>,
+        U: Into<String>,
     {
-        let servers = dedup_pairs(
+        // 名称去重走与技能清单**同一个**实现；其余两列保持 (传输, 提示) 的配对关系。
+        let servers = dedup_by_first(
             servers
                 .into_iter()
-                .map(|(n, t)| (n.into(), t.into()))
+                .map(|(n, t, w)| (n.into(), (t.into(), w.into())))
                 .collect(),
         );
         if servers.is_empty() {
@@ -160,11 +166,17 @@ impl ContextBuilder {
         let mut lines = vec![
             "下列外部 MCP server 已配置但**尚未连接**，其工具未包含在你的工具列表里。\
              需要它们的工具时，先调用 `mcp_reconnect(server=\"名称\")` 连接；\
-             连接成功后其工具从下一轮起可用（无需重新提问）："
+             连接成功后其工具从下一轮起可用（无需重新提问）。\
+             条目末尾的提示是它的**适用场景**，据此判断当前任务该不该加载它："
                 .to_string(),
         ];
-        for (name, transport) in &servers {
-            lines.push(format!("- {name}（{transport}）"));
+        for (name, (transport, when_use)) in &servers {
+            let hint = truncate_chars(when_use.trim(), crate::mcp::MAX_WHEN_USE_CHARS);
+            if hint.is_empty() {
+                lines.push(format!("- {name}（{transport}）"));
+            } else {
+                lines.push(format!("- {name}（{transport}）：{hint}"));
+            }
         }
         self.push_context_section("可按需加载的 MCP 服务器", &lines.join("\n"));
         self
@@ -244,10 +256,13 @@ impl ContextBuilder {
     }
 }
 
-/// 工具/技能清单按名称去重（保留首次出现的顺序与描述）。
-fn dedup_pairs(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+/// 清单按名称去重（保留首次出现的顺序与其余列）。
+///
+/// 「重复」的**唯一判据**：名称 `trim` 后相同即视为同一条，第二条起整条丢弃。
+/// 技能清单与 MCP 清单共用它，不各写一份（两份必然漂移，且漂移不报错）。
+fn dedup_by_first<T>(items: Vec<(String, T)>) -> Vec<(String, T)> {
     let mut seen: HashSet<String> = HashSet::new();
-    pairs
+    items
         .into_iter()
         .filter(|(name, _)| seen.insert(name.trim().to_string()))
         .collect()
@@ -274,24 +289,69 @@ mod tests {
 
     /// 「可按需加载的 MCP 服务器」段：非空清单产生分段并含连接指引；空清单不产生分段。
     ///
-    /// 反向对照：把 `with_mcp_servers` 的空清单提前返回删掉，空清单断言即红。
+    /// 条目行三要素：名称、传输、配置里的 `whenUse` 提示（空那么不带尾巴）——
+    /// 工具不预先下发时，这句话是模型的**唯一选型依据**。
+    ///
+    /// 反向对照：① 把 `with_mcp_servers` 的空清单提前返回删掉，空清单断言即红；
+    /// ② 把渲染里的提示拼接去掉，提示断言即红。
     #[test]
     fn mcp清单进上下文段且空清单不产生分段() {
-        let b = ContextBuilder::new().with_mcp_servers(vec![("rea", "stdio"), ("github", "http")]);
+        let b = ContextBuilder::new().with_mcp_servers(vec![
+            ("rea", "stdio", "需要逆向已发布成品时"),
+            ("github", "http", ""),
+        ]);
         let ctx = b.build_context();
         assert!(ctx.contains("## 可按需加载的 MCP 服务器"), "{ctx}");
-        assert!(ctx.contains("- rea（stdio）"), "{ctx}");
+        assert!(
+            ctx.contains("- rea（stdio）：需要逆向已发布成品时"),
+            "提示必须与名称、传输同行送达: {ctx}"
+        );
+        // 未配 whenUse 的条目不得多出一个空的「：」（否则模型会以为那里本该有信息）
         assert!(ctx.contains("- github（http）"), "{ctx}");
+        assert!(
+            !ctx.contains("（http）："),
+            "未配置提示时不得留空尾巴: {ctx}"
+        );
         // 必须给出可执行的下一步：模型据此知道用哪个工具加载、何时生效
         assert!(ctx.contains("mcp_reconnect"), "{ctx}");
         assert!(ctx.contains("下一轮"), "{ctx}");
+        // 段首要说明末尾那句话是什么，否则模型可能当成普通注释
+        assert!(ctx.contains("适用场景"), "段首必须说明提示的用途: {ctx}");
 
         assert_eq!(
             ContextBuilder::new()
-                .with_mcp_servers(Vec::<(String, String)>::new())
+                .with_mcp_servers(Vec::<(String, String, String)>::new())
                 .build_context(),
             "",
             "无 MCP server 时不得产生空分段"
+        );
+    }
+
+    /// `whenUse` 超长时按提示词预算截断：总长不超上限、以省略号收尾（UTF-8 安全）。
+    ///
+    /// 反向对照：把渲染里的 `truncate_chars` 换成直接取原值，长度断言即红。
+    #[test]
+    fn mcp提示超长按上限截断() {
+        let long: String = "逆".repeat(crate::mcp::MAX_WHEN_USE_CHARS + 50);
+        assert_eq!(
+            long.chars().count(),
+            crate::mcp::MAX_WHEN_USE_CHARS + 50,
+            "前提：样本确实超限"
+        );
+        let ctx = ContextBuilder::new()
+            .with_mcp_servers(vec![("long", "stdio", long.as_str())])
+            .build_context();
+        let line = ctx
+            .lines()
+            .find(|l| l.starts_with("- long（stdio）"))
+            .expect("条目行必须在场");
+        let hint = line.split('：').nth(1).expect("提示必须在场");
+        assert!(hint.ends_with('…'), "截断必须带省略号: {line}");
+        assert!(
+            hint.chars().count() <= crate::mcp::MAX_WHEN_USE_CHARS,
+            "提示长度必须在上限 {} 之内（实际 {}）",
+            crate::mcp::MAX_WHEN_USE_CHARS,
+            hint.chars().count()
         );
     }
 

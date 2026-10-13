@@ -61,6 +61,23 @@ server 凭空消失，症状只能是 `call_by_full_name` 返回 `None`（本用
 ② 忘了给清单加门禁（症状：提示词让模型调一个没下发的工具）；③ 忘了更新 `.coder/rules/mcp配置字段.md`
 与 `docs/CONFIGURATION.md` §7.1（用户可见的字段语义）。
 
+## whenUse：lazy 的选型提示（2026-10-13 新增）
+
+适用条件：改 `McpServerConfig::when_use_text` / `loadable_servers` / 上下文段渲染，或解释
+「模型为什么不知道该不该加载某个 server」「设置页上看不到我写的提示」时。
+
+**结论**：`whenUse`（camelCase）是**只影响展示**的字段，不进任何连接决策：
+
+- 归一唯一实现在 `when_use_text()`（trim + 空白折叠，空 = 空串）；上下文段与 `/api/mcp/servers`
+  共用它，截断另走 `text::truncate_chars(.., mcp::MAX_WHEN_USE_CHARS = 200)`。
+- 上下文段条目形如 `- 名称（传输）：提示`；未配置时退回 `- 名称（传输）`（不留空尾巴）。
+- 设置页 `McpCard` 多一行 `.mcp-when`（单行省略 + title 悬停）。这是用户**确认字段名没写错**的唯一反馈
+  ——多写的键被字段闭集静默忽略，别处都不报错。
+- 写回：`persist_config` 序列化整份配置，字段自然保留；`config_eq` 把它算进「变更」——
+  改 whenUse 判 changed（eager 会重连一次，与改任何字段同口径，**不为它开特例**）。
+- 上下文段按会话一次性注入：改 whenUse 只对**新会话**可见（既有会话不重写已注入的消息）。
+- 排查「界面看不到提示」：先看字段名拼写，其余走 `.coder/rules/mcp配置字段.md` 的排查段。
+
 ## 合并与热重载实现
 
 - 合并规则在 `mcp/mod.rs::build_servers`：先读全局、再读项目，同名时项目条目**替换**全局条目（连同 `source`）。
