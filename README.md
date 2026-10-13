@@ -84,6 +84,9 @@ frontend/                      React 前端（JS/JSX，**没有编译期标识�
   dist/                        vite 产物，经 rust-embed 编进 exe（故已 gitignore）
 
 docs/                          面向人的文档；索引与分层职责见 docs/README.md
+.specify/                      本仓自己的 SDD 产物：memory/constitution.md（项目宪法，每轮注入）
+                               + templates/（模板，项目拥有）
+specs/                         特性规范：spec.md / plan.md / tasks.md（本仓自己的）
 .coder/rules/                  规则（祈使句，每轮注入）
 .coder/memory/                 跨会话事实缓存（只注入文件名）；archive/ 存历史转录
 .coder/agents/                 本仓自定义子代理类型（如 reviewer）

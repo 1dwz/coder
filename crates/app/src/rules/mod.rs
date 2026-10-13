@@ -24,6 +24,17 @@ use std::path::Path;
 
 /// 工作区根级 agent 指令约定文件
 pub const AGENTS_FILE: &str = "AGENTS.md";
+/// 项目宪法（spec-kit 约定位置，相对工作区根）。
+///
+/// **只认这一个路径**，不扫整个 `.specify/memory/`：后者会让「往那个目录随手放个文件」
+/// 意外变成每轮注入，而那个目录按 spec-kit 语义是放宪法的地方，不是规则目录。
+/// 显式单路径使「什么会被每轮注入」保持可枚举、可解释。
+pub const CONSTITUTION_REL: &str = ".specify/memory/constitution.md";
+/// 宪法在规则清单里的名字（`GET /api/rules` 与渲染小节都用它）。
+///
+/// 用英文 `constitution` 而不是中文：它与文件名、与 spec-kit 术语一致，
+/// 排查时看到这个词就能直接找到文件；来源路径在 `source` 字段里另有完整值。
+pub const CONSTITUTION_NAME: &str = "constitution";
 /// 单条规则截断字节（UTF-8 边界安全）
 pub const PER_RULE_MAX_BYTES: usize = 64 * 1024;
 /// 规则条数上限（防目录爆炸）
@@ -82,7 +93,7 @@ pub struct Rule {
     pub builtin: bool,
 }
 
-/// 收集工作区规则：根 `AGENTS.md` + `.coder/rules/` 下全部文件（按文件名排序）。
+/// 收集工作区规则：根 `AGENTS.md` + 项目宪法 + `.coder/rules/` 下全部文件（按文件名排序）。
 /// 任何一步失败都跳过（warn），保证 agent 循环不因规则问题中断。
 pub fn collect(cwd: &str) -> Vec<Rule> {
     let mut out: Vec<Rule> = Vec::new();
@@ -95,7 +106,23 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
         out.push(rule);
     }
 
-    // 2) .coder/rules/ 目录（文件名排序；跳过子目录与隐藏文件）
+    // 2) 项目宪法 `.specify/memory/constitution.md`（同样恒全量）。
+    //
+    // **为什么读在 `.coder/rules/` 之前**：它两重优先——① 不会因工作区规则触到条数/体积上限
+    // 而被挤掉（那两个上限是给用户规则用的）；② 渲染顺序与语义层级一致（项目原则先于细则）。
+    //
+    // **为什么恒全量、不支持 `inject: index`**：那样会出现「宪法存在但内容不进提示词」的状态，
+    // 而那正好违背宪法存在的意义。作者要控长度就自己写短。
+    if let Some(rule) = read_rule(
+        root.join(CONSTITUTION_REL).as_path(),
+        CONSTITUTION_NAME,
+        true,
+    ) {
+        total += rule.body.len();
+        out.push(rule);
+    }
+
+    // 3) .coder/rules/ 目录（文件名排序；跳过子目录与隐藏文件）
     let dir = root.join(".coder").join("rules");
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return out; // 目录不存在 = 无规则，正常情况
@@ -137,9 +164,9 @@ pub const MAX_RULE_DESC_CHARS: usize = 120;
 
 /// 读取单条规则文件；缺失返回 None，读取/转码失败 warn 后返回 None。
 ///
-/// `is_agents` 为真（`AGENTS.md`）：**不解析 frontmatter、恒全量**，正文即整份文件。
+/// `always_full` 为真（`AGENTS.md` 与项目宪法）：**不解析 frontmatter、恒全量**，正文即整份文件。
 /// 否则：解析可选的 frontmatter（`name` / `description` / `inject`），正文取 frontmatter 之后的部分。
-fn read_rule(path: &Path, file_name: &str, is_agents: bool) -> Option<Rule> {
+fn read_rule(path: &Path, file_name: &str, always_full: bool) -> Option<Rule> {
     let Ok(meta) = std::fs::metadata(path) else {
         return None;
     };
@@ -158,7 +185,7 @@ fn read_rule(path: &Path, file_name: &str, is_agents: bool) -> Option<Rule> {
             // 模型拿到的是被静默损坏的指令。
             let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
 
-            let (name, description, inject, raw_body) = if is_agents {
+            let (name, description, inject, raw_body) = if always_full {
                 (file_name.to_string(), String::new(), RuleInject::Full, text)
             } else {
                 let fm = crate::frontmatter::split(&text);
@@ -328,7 +355,19 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
         }
     }
 
-    // 2) 内置规则（宿主随附）：`index` 只给介绍行（正文按落盘路径读），`full` 给正文。
+    // 2) 项目宪法（`.specify/memory/constitution.md`，恒全量）
+    //
+    // 位置在 AGENTS.md 之后、内置规则之前：顺序表达层级——工作区硬约束 → **项目自己的原则**
+    // → 宿主随附的通用纪律 → 工作区细则。放在内置规则之前，是因为宪法是本项目的，
+    // 应当压过通用纪律（宪法治理条款也是这么写的）。
+    if let Some(c) = rules.iter().find(|r| r.name == CONSTITUTION_NAME) {
+        let body = c.body.trim();
+        if !body.is_empty() {
+            out.push_str(&format!("### {CONSTITUTION_NAME}\n{body}\n\n"));
+        }
+    }
+
+    // 3) 内置规则（宿主随附）：`index` 只给介绍行（正文按落盘路径读），`full` 给正文。
     let bi = builtin();
     if !bi.is_empty() {
         out.push_str("## 内置规则\n");
@@ -351,8 +390,13 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
         }
     }
 
-    // 3) 工作区规则（index 介绍 + full 正文）
-    let ws: Vec<&Rule> = rules.iter().filter(|r| r.name != AGENTS_FILE).collect();
+    // 4) 工作区规则（index 介绍 + full 正文）
+    //
+    // 排除 AGENTS.md 与宪法：它俩已在上面各自成块，再进这里会重复注入一份。
+    let ws: Vec<&Rule> = rules
+        .iter()
+        .filter(|r| r.name != AGENTS_FILE && r.name != CONSTITUTION_NAME)
+        .collect();
     if !ws.is_empty() {
         out.push_str("## 工作区规则\n");
         out.push_str("以下规则由工作区载入；未展开正文的用 read_file 按路径读取全文：\n");

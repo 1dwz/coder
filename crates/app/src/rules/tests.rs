@@ -321,3 +321,190 @@ fn root_files_sorted_and_dirs_marked() {
     assert!(collect_root_files(&dir.join("no-such-dir").to_string_lossy()).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// 项目宪法（`.specify/memory/constitution.md`）
+// ---------------------------------------------------------------------------
+
+/// 临时工作区标签：**刻意不含 `constitution` 字样**。
+///
+/// 踩过的坑：渲染出的规则会带**来源路径**，若标签叫 `...-constitution-absent`，
+/// 则 `rendered.contains("constitution")` 命中的是路径而非法条——断言变成恒真。
+fn constitution_dir(tag: &str) -> String {
+    make_ws(&format!("cst-{tag}"))
+}
+
+/// 宪法块的小节标题（断言用：比裸词精确，不会被路径里的同名字样骗到）。
+fn constitution_heading() -> String {
+    format!("### {CONSTITUTION_NAME}")
+}
+
+/// 在临时工作区里放入一份宪法。
+fn write_constitution(ws: &str, body: &str) {
+    let path = std::path::Path::new(ws).join(CONSTITUTION_REL);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+}
+
+/// 建一个含宪法的临时工作区（同时有 AGENTS.md 与一条工作区规则，供「零影响」对照用）。
+fn make_ws_with_constitution(tag: &str, constitution: &str) -> String {
+    let ws = constitution_dir(tag);
+    write_constitution(&ws, constitution);
+    ws
+}
+
+/// 宪法进 `collect` 且**恒全量**（`inject = Full`、`builtin = false`）。
+///
+/// 反向对照（已实测会红）：把 `collect` 里读宪法的那段注释掉，本用例与下面几条
+/// （渲染位置、零影响、装配链）一起变红。
+#[test]
+fn 宪法进规则采集且恒全量() {
+    let ws = make_ws_with_constitution(
+        "basic",
+        "# 项目宪法\n\n### I. 代码与实测是唯一事实源\n\n**核对方式**：能指出在哪个文件看到的。\n",
+    );
+    let rules = collect(&ws);
+    let c = rules
+        .iter()
+        .find(|r| r.name == CONSTITUTION_NAME)
+        .expect("宪法必须进 collect");
+    assert_eq!(c.inject, RuleInject::Full, "宪法恒全量，没有只给介绍那一档");
+    assert!(!c.builtin, "宪法是项目文件，不是宿主随附的内置规则");
+    assert!(c.body.contains("代码与实测是唯一事实源"));
+    assert!(
+        c.source.replace('\\', "/").ends_with(CONSTITUTION_REL),
+        "source 应指向宪法路径: {}",
+        c.source
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 宪法**读在 `.coder/rules/` 之前**：条数上限被工作区规则占满时，宪法仍必须在场。
+///
+/// 这一条守的是优先级的**实现**（读入顺序），不是文档里的一句话——
+/// 把宪法那段挪到 `.coder/rules/` 循环之后，本用例即红。
+#[test]
+fn 宪法先于工作区规则读入不被预算挤掉() {
+    let ws = make_ws_with_constitution("priority", "# 项目宪法\n宪法正文。\n");
+    // 塞满工作区规则（超过 MAX_RULE_COUNT），使后面的规则必然被丢弃。
+    let dir = std::path::Path::new(&ws).join(".coder").join("rules");
+    for i in 0..(MAX_RULE_COUNT + 5) {
+        std::fs::write(dir.join(format!("zz-{i:03}.md")), "规则正文。").unwrap();
+    }
+    let rules = collect(&ws);
+    assert!(
+        rules.iter().any(|r| r.name == CONSTITUTION_NAME),
+        "宪法不得因工作区规则触顶而被丢弃"
+    );
+    assert!(
+        rules.len() <= MAX_RULE_COUNT,
+        "总量仍受上限约束，实际 {}",
+        rules.len()
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 无宪法时**零影响**：不报错、不产生空段、其它规则的条数与正文逐字节不变。
+#[test]
+fn 无宪法时零影响() {
+    let ws = constitution_dir("absent");
+    let without = collect(&ws);
+    assert!(
+        !without.iter().any(|r| r.name == CONSTITUTION_NAME),
+        "没放宪法就不该出现这个规则名"
+    );
+    // 加了宪法之后，除多出宪法本身，其余逐字节不变。
+    write_constitution(&ws, "# 项目宪法\n");
+    let with = collect(&ws);
+    assert_eq!(with.len(), without.len() + 1, "只应多出宪法一条");
+    for prev in &without {
+        let now = with
+            .iter()
+            .find(|r| r.name == prev.name)
+            .unwrap_or_else(|| panic!("规则 {} 丢了", prev.name));
+        assert_eq!(now.body, prev.body, "规则 {} 的正文被改了", prev.name);
+        assert_eq!(
+            now.inject, prev.inject,
+            "规则 {} 的注入强度被改了",
+            prev.name
+        );
+    }
+    let rendered = render_for_prompt(&without);
+    assert!(
+        !rendered.contains(&constitution_heading()),
+        "无宪法时渲染不得出现宪法块: {rendered}"
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 带 frontmatter 的宪法仍**整份**注入（不被当作元数据剥掉）——与 `AGENTS.md` 同口径。
+///
+/// 反向对照（已实测会红）：把 `collect` 里宪法那行的 `always_full` 改成 `false`，
+/// 第一、二两条断言即红（`inject` 变成 index、正文被切掉头部）。
+#[test]
+fn 宪法带frontmatter也整份注入() {
+    let ws = make_ws_with_constitution(
+        "frontmatter",
+        "---\ninject: index\nname: 不应被解析\n---\n# 项目宪法\n宪法正文。\n",
+    );
+    let rules = collect(&ws);
+    let c = rules.iter().find(|r| r.name == CONSTITUTION_NAME).unwrap();
+    assert_eq!(c.inject, RuleInject::Full, "宪法不接受 index 档");
+    assert!(
+        c.body.contains("inject: index"),
+        "frontmatter 行应作为正文保留（不解析、不剥离）: {}",
+        c.body
+    );
+    assert!(c.body.contains("宪法正文"));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 渲染位置：`AGENTS.md` → **宪法** → 内置规则 → 工作区规则（顺序即层级）。
+#[test]
+fn 渲染顺序为agents后宪法前内置规则() {
+    let ws = make_ws_with_constitution(
+        "order",
+        "# 项目宪法\n
+宪法标记行。\n",
+    );
+    let rules = collect(&ws);
+    let rendered = render_for_prompt(&rules);
+    let at_agents = rendered
+        .find("总是用中文注释")
+        .expect("AGENTS.md 正文应在场");
+    let at_const = rendered.find("宪法标记行").expect("宪法正文应在场");
+    let at_builtin = rendered.find("## 内置规则").expect("内置规则段应在场");
+    assert!(
+        at_agents < at_const,
+        "宪法应在 AGENTS.md 之后（工作区硬约束先于项目宪法）"
+    );
+    assert!(
+        at_const < at_builtin,
+        "宪法应在内置规则之前（项目自己的原则压过宿主通用纪律）"
+    );
+    // 工作区规则里**不得**再重复一份（排除判据漏写会让宪法注入两遍）。
+    assert_eq!(
+        rendered.matches("宪法标记行").count(),
+        1,
+        "宪法只应出现一次"
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 宪法内容疑似二进制时跳过并告警，不影响其余规则（与其它规则同一退路）。
+#[test]
+fn 宪法为二进制时跳过不影响其余() {
+    let ws = make_ws_with_constitution("binary", "x");
+    let path = std::path::Path::new(&ws).join(CONSTITUTION_REL);
+    std::fs::write(&path, [0u8, 1, 2, 3, 0, 4, 5]).unwrap();
+    let rules = collect(&ws);
+    assert!(
+        !rules.iter().any(|r| r.name == CONSTITUTION_NAME),
+        "二进制宪法应被跳过"
+    );
+    assert!(
+        rules.iter().any(|r| r.name == AGENTS_FILE),
+        "其余规则不受影响"
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+}

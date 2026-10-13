@@ -1711,7 +1711,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subagent_runs_parent_task
 | 来源 | 说明 |
 | --- | --- |
 | `<工作区>/AGENTS.md` | 社区通用的 agent 指令约定文件，存在即载入 |
+| `<工作区>/.specify/memory/constitution.md` | **项目宪法**（spec-kit 约定位置）：存在即载入，位置排在 AGENTS.md 之后、内置规则之前 |
 | `<工作区>/.coder/rules/` | 目录下**全部文件**按文件名排序逐条载入（子目录与 `.` 开头隐藏文件忽略） |
+
+**项目宪法与其它规则的两处不同**（`rules::CONSTITUTION_REL` / `CONSTITUTION_NAME`）：
+
+- **恒全量**：不解析 frontmatter、不支持 `inject: index`——宪法要就是每轮都在场，
+  「存在但内容不进提示词」正好违背它存在的意义。作者要控长度就自己写短。
+- **读在最前**（AGENTS.md 之后、`.coder/rules/` 之前）：因此永远不会被工作区规则触顶
+  （`MAX_RULE_COUNT` / `TOTAL_MAX_BYTES`）而挤掉；它自身仍计入总量，避免一份超长宪法把上下文撑爆。
+
+**只认这一个路径**，不扫整个 `.specify/memory/`：那里按 spec-kit 语义是放宪法的地方，
+不是规则目录；扫全目录会让「随手往里放个文件」意外变成每轮注入。
+
+宪法由 `GET /api/rules` 的 `rules[]` 一并返回（`inject` 恒为 `full`），无需另设端点。
 
 ### 5.2 防失控参数（rules/mod.rs 常量）
 

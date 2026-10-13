@@ -4777,6 +4777,64 @@ fn 上下文注入事件的线上名字是前端在听的那个() {
     assert_eq!(c["type"], "compacted", "{c}");
 }
 
+/// 项目宪法进 system（**装配链**，非单测）：`.specify/memory/constitution.md` 的正文
+/// 经 `rules::collect` → `render_for_prompt` → `{{project_context}}` → `prompt_render::fill`
+/// 一路下发到最终 system 里；无该文件时一字不出。
+///
+/// 为什么单测之外还要这一条：`rules/tests.rs` 只能证明 collect/render 正确，
+/// 而「宪法到底有没有进模型看到的那段文本」要跨`agent`/`rules`/`prompt_render`三个模块才能回答——
+/// 中间任何一环漏接（例如 render 写了但 `{{project_context}}` 没带上）都只有本用例能发现。
+///
+/// 反向对照（已实测会红）：注释掉 `rules::collect` 里读宪法那段，本用例第一条断言即红。
+#[tokio::test]
+async fn 项目宪法进system且无文件时一字不出() {
+    let _pin = crate::test_support::pin_data_dir("constitution-chain");
+    let dir = crate::test_support::fresh_temp_dir("constitution-chain-ws");
+    let state = crate::test_support::state_with_dir(&dir);
+    let cwd = dir.to_string_lossy().to_string();
+    let mode = crate::run_mode::RunMode::Default;
+
+    // 先无宪法：system 里不得出现宪法痕迹（证明后面的「在场」不是恒真）。
+    let (sys_before, _) = build_system_prompt(&cwd, &state, true, &mode, None).await;
+    assert!(
+        !sys_before.contains("宪法标记行"),
+        "没放宪法就不该出现宪法内容"
+    );
+
+    // 放一份宪法（带 AGENTS.md 以便验证相对位置）。
+    std::fs::write(
+        dir.join(crate::rules::AGENTS_FILE),
+        "# 工作区硬约束\n\nAGENTS 标记行。\n",
+    )
+    .unwrap();
+    let cpath = dir.join(crate::rules::CONSTITUTION_REL);
+    std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cpath,
+        "# 项目宪法\n\n### I. 代码与实测是唯一事实源\n\n宪法标记行。\n",
+    )
+    .unwrap();
+
+    let (sys_after, _) = build_system_prompt(&cwd, &state, true, &mode, None).await;
+    assert!(
+        sys_after.contains("宪法标记行"),
+        "宪法正文必须进最终 system（每轮生效）"
+    );
+    let at_agents = sys_after.find("AGENTS 标记行").expect("AGENTS.md 应在场");
+    let at_const = sys_after.find("宪法标记行").expect("宪法应在场");
+    assert!(
+        at_agents < at_const,
+        "宪法应在 AGENTS.md 之后（工作区硬约束在前）"
+    );
+    assert_eq!(
+        sys_after.matches("宪法标记行").count(),
+        1,
+        "宪法在 system 里只应出现一次（重复注入会让上下文双倍付费）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 默认模式 = 规范驱动开发（SDD）：产物契约进 system、spec-kit 快照段进首轮上下文；
 /// **其它模式不受影响**（指令与上下文两侧都不得出现快照的内容或段）。
 ///
