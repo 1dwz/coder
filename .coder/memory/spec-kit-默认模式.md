@@ -36,6 +36,13 @@
   （`spec_kit::wanted_in_context`）**且** `Pipeline::check("read_file")` 放行。段标题 `spec-kit 参考快照`。
 - **上游 pin**：`resources/speckit/UPSTREAM.json`（repo / ref / commit / upstream_version / license）。
   刷新只覆盖 `templates/`；`workflow.md` 与 `commands/` 是 coder 自写口径，不随上游刷新。
+- **交付终态纪律（2026-10-13 加）**：默认模式收到明确任务要**一次做到交付终态**（产物落盘 + 覆盖该行为的
+  验证跑过 + 未验证项如实标注 + 提交）；阶段门禁是**质量要求不是人工批准门**，写完一份产物就继续，
+  不停下来问「要不要继续」。只有三类情形问人（需求多解且选错代价高 / 破坏性不可逆操作授权 /
+  只读问答），一律 `ask_user_question` 一次问完。载体：`prompt/mode/default.md`（判据唯一出处）+
+  `speckit/workflow.md` 与 `commands/{specify,clarify,implement,converge,constitution}.md`（同口径展开）；
+  断言 `spec_kit::tests::交付终态纪律在指令与细则里可核对`。背景机制（纯正文轮可能被按完成收尾，
+  反问会成为交付物）见 `docs/DESIGN-spec-kit.md` §8。
 
 ## 反直觉 / 易错
 

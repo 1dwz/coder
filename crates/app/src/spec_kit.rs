@@ -1442,6 +1442,48 @@ mod tests {
         )));
     }
 
+    /// 交付终态纪律：默认指令与细则必须同口径（用户明确要求的行为面的机械守护）。
+    ///
+    /// 断言关键词而不是整句：措辞会随版本演进，**纪律本身**才是契约——
+    /// 「一次做到交付终态 / 阶段边界不设批准门 / 不得用正文反问把决定权交回 / 提问只走卡片」
+    /// 这四条里删掉任一处，该纪律就出现缺口（用户报的症状正是「半途停下来反问」）。
+    ///
+    /// 反向对照（已实测会红）：删掉 `default.md` 里的「交付终态」四字，第一条断言即红。
+    #[test]
+    fn 交付终态纪律在指令与细则里可核对() {
+        let default_md = include_str!("../resources/prompt/mode/default.md");
+        for needle in [
+            "交付终态",
+            "人工批准门",
+            "需要我继续做",
+            "ask_user_question",
+        ] {
+            assert!(
+                default_md.contains(needle),
+                "默认指令缺交付纪律关键词「{needle}」——该纪律被删或改走了口径"
+            );
+        }
+        // 总纲与指令同口径（阶段边界、结束方式）。
+        let workflow = embedded("workflow.md").expect("workflow.md 必须在快照里");
+        for needle in ["交付终态", "批准门", "要不要继续"] {
+            assert!(
+                workflow.contains(needle),
+                "workflow.md 与指令不同口径，缺「{needle}」"
+            );
+        }
+        // 命令正文：最容易误停的两处各自写明（就地提醒，不重复定义判据）。
+        let implement = embedded("commands/implement.md").expect("implement.md 必须在快照里");
+        assert!(
+            implement.contains("不要停在阶段边界"),
+            "implement.md 缺「不在阶段边界停下询问」的纪律"
+        );
+        let converge = embedded("commands/converge.md").expect("converge.md 必须在快照里");
+        assert!(
+            converge.contains("收尾即交付"),
+            "converge.md 缺「收敛通过即交付」的纪律"
+        );
+    }
+
     /// 真实上游刷新（联网用例，默认不跑）：`cargo test -p app --bins -- --ignored spec_kit`。
     ///
     /// 断言的是「拉下来的内容确实是五份模板且写进了本机层」，而不是与线上逐字比对
