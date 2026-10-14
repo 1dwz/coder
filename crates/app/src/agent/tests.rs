@@ -3933,7 +3933,24 @@ fn 自定义模式只写角色定义时两段由宿主补齐() {
     .unwrap();
 
     let mode = crate::run_mode::RunMode::parse_requested(&cwd, Some("role-only")).unwrap();
-    let sys = build_system_text(&cwd, &mode, None);
+    // 模型事实随「宿主补齐的环境段」一起送达——它不属于任何单个模式，自定义模式也拿得到。
+    let identity = crate::settings::ModelIdentity {
+        name: "自述模型".into(),
+        upstream: "upstream-id".into(),
+        vision: true,
+    };
+    let sys = build_system_text(&cwd, &mode, Some(&identity));
+    assert!(
+        sys.contains("- 模型：自述模型（上游模型 ID：upstream-id；"),
+        "模型事实必须随补齐的环境段一起送达（它对所有模式一致生效）: {sys}"
+    );
+    assert!(sys.contains("- 图片输入：支持"), "{sys}");
+
+    let sys_no_model = build_system_text(&cwd, &mode, None);
+    assert!(
+        !sys_no_model.contains("- 模型："),
+        "不给事实时不得凭空写出模型行: {sys_no_model}"
+    );
 
     let role = sys.find("你是复核员").expect("角色定义必须在 system 里");
     let env_at = sys.find("- 工作目录：").expect("环境段须由宿主补上");
@@ -3942,6 +3959,11 @@ fn 自定义模式只写角色定义时两段由宿主补齐() {
     assert!(
         role < env_at && env_at < ctx_at && ctx_at < close,
         "顺序须为「角色 → 环境 → 项目上下文」且落在容器内: {sys}"
+    );
+    let model_at = sys.find("- 模型：").expect("模型事实须在环境段里");
+    assert!(
+        env_at < model_at && model_at < ctx_at,
+        "模型事实属于环境段，须落在「环境段 → 项目上下文」之间: {sys}"
     );
     assert_eq!(
         sys.matches("- 工作目录：").count(),
