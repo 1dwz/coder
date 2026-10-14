@@ -3105,7 +3105,256 @@ async fn 正文与摘要重复时不补第二条气泡() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 一次请求体里的图片分片条数（`content` 为数组时的 `image_url` 块）。
+/// **热切换**：任务运行中改会话模型，**下一个工具轮**起就用新模型——含 system 自述事实同步刷新。
+///
+/// 为什么必须端到端：`cfg` 与 `model_identity` 在 `run_exec` 里是**局部变量**，只有真跑一轮
+/// 并且把「切模型」插进两个请求之间，才能证明轮边界真的重解析了；函数级单测只能证到解析函数本身。
+///
+/// 断言读的三样东西都取自**发给上游的请求体**（请求体 `model` / 每轮 system 的模型行 / 两轮 system
+/// 除事实外逐字节相同），因此「界面显示新模型、任务还在用旧的」这类分叉在这一条里无处躲藏。
+///
+/// 反向对照：把轮边界那段重解析整块删掉（回到 run 入口解析一次），第一组断言即红。
+#[tokio::test]
+async fn 运行中切模型从下一个工具轮起生效() {
+    let (state, dir) = test_state("model-hot-switch");
+    // 闸门：把「第一轮请求在飞」做成确定性窗口，在其中改会话模型
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let stub = stub_llm_gated(
+        vec![
+            sse_tool_call_id("call_1", "list_dir", serde_json::json!({})),
+            sse_finish_task(None, "换完模型继续干完了"),
+        ],
+        Some(gate.clone()),
+    )
+    .await;
+    // 两个模型都指向同一个 stub（只靠请求体 `model` 与 system 自述区分）
+    crate::settings::save_models(
+        &state.db,
+        &[
+            crate::settings::ModelCfg {
+                name: "旧模型".into(),
+                base_url: format!("http://{}/v1", stub.addr),
+                api_key: "root".into(),
+                model: "old-id".into(),
+                vision: false,
+                ..crate::settings::ModelCfg::default()
+            },
+            crate::settings::ModelCfg {
+                name: "新模型".into(),
+                base_url: format!("http://{}/v1", stub.addr),
+                api_key: "root".into(),
+                model: "new-id".into(),
+                vision: true,
+                ..crate::settings::ModelCfg::default()
+            },
+        ],
+        "旧模型",
+    )
+    .unwrap();
+    let (sid, run_id) = session_with_run(&state, &dir, "先看一眼目录");
+
+    let running = spawn_run(state.clone(), run_id.clone(), true);
+
+    // ── 窗口：第一轮请求已抵达上游、尚未返回 ────────────────────────
+    for _ in 0..300 {
+        if !stub.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(stub.requests().len(), 1, "第一轮请求应已在飞");
+    crate::session_models::set(&state.db, &sid, "新模型").unwrap();
+
+    gate.add_permits(2);
+    tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("任务必须跑完")
+        .expect("任务不应 panic");
+
+    let reqs = stub.requests();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "工具轮 + 收尾轮，不应有额外请求: {}",
+        reqs.len()
+    );
+    // ① 第一轮用旧模型，自述也是旧的
+    assert_eq!(reqs[0]["model"], "old-id");
+    let sys0 = stub.contents_of(0, "system");
+    assert!(
+        sys0.contains("- 模型：旧模型（上游模型 ID：old-id；"),
+        "{sys0}"
+    );
+    assert!(sys0.contains("- 图片输入：不支持"), "{sys0}");
+    // ② 第二轮（切模型之后）用新模型，且自述同步换新
+    assert_eq!(
+        reqs[1]["model"], "new-id",
+        "运行中切模型必须从下一个工具轮起生效"
+    );
+    let sys1 = stub.contents_of(1, "system");
+    assert!(
+        sys1.contains("- 模型：新模型（上游模型 ID：new-id；"),
+        "{sys1}"
+    );
+    assert!(
+        sys1.contains("- 图片输入：支持"),
+        "自述的图片能力必须跟着新模型走（否则模型会按旧能力行事）: {sys1}"
+    );
+    // ③ 改的只是环境段那几行：system 的其余部分逐字节不动（前缀缓存只在真变了的那一轮失效）
+    assert_eq!(
+        sys0.replace(
+            &crate::prompt_render::env_text(&dir.to_string_lossy(), Some(&old_identity())),
+            "<env>"
+        ),
+        sys1.replace(
+            &crate::prompt_render::env_text(&dir.to_string_lossy(), Some(&new_identity())),
+            "<env>"
+        ),
+        "除环境段外，两轮 system 必须逐字节相同（不得顺带重写整份前缀）"
+    );
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn old_identity() -> crate::settings::ModelIdentity {
+    crate::settings::ModelIdentity {
+        name: "旧模型".into(),
+        upstream: "old-id".into(),
+        vision: false,
+    }
+}
+
+fn new_identity() -> crate::settings::ModelIdentity {
+    crate::settings::ModelIdentity {
+        name: "新模型".into(),
+        upstream: "new-id".into(),
+        vision: true,
+    }
+}
+/// **稳态零重建**：模型没变时，连续多轮的 system 必须逐字节一致。
+///
+/// 这条守的是热切换的代价面：每轮都重写 system 会让上游前缀缓存每轮失效，症状是响应变慢与
+/// token 账单上升，而两边都不报错。反向对照：把轮边界改成「每轮无条件重建 system」→ 本用例红。
+#[tokio::test]
+async fn 未改模型时多轮system逐字节一致() {
+    let (state, dir) = test_state("model-steady-system");
+    let stub = stub_llm(vec![
+        sse_tool_call_id("call_1", "list_dir", serde_json::json!({})),
+        sse_tool_call_id("call_2", "list_dir", serde_json::json!({})),
+        sse_finish_task(None, "三轮都在干活"),
+    ])
+    .await;
+    point_at_stub_vision(&state, &stub, true);
+    let (_sid, run_id) = session_with_run(&state, &dir, "看两次目录");
+
+    spawn_run(state.clone(), run_id, true).await.unwrap();
+
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 3, "两轮工具 + 一轮收尾: {}", reqs.len());
+    let sys0 = stub.contents_of(0, "system");
+    for (i, req) in reqs.iter().enumerate().skip(1) {
+        let sys = req["messages"][0]["content"].as_str().unwrap_or_default();
+        assert_eq!(
+            sys, sys0,
+            "第 {i} 轮的 system 与首轮不一致——稳态下不得重建前缀"
+        );
+    }
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **热切的 `vision` 真的改变 `read_file` 的行为**：旧模型（不支持图片）读图被拒，
+/// 切到支持图片的模型后**下一个工具轮**的同一调用就能读到图（能力面与提示词面同源，不允许只改一边）。
+///
+/// 顺带钉住一件容易搞错的事：**轮 = 一次请求 + 它触发的工具执行**，因此在飞的那一轮里发出的工具调用
+/// 仍按该轮开始时的能力判定（第一次 read_file 被拒）；切换在**下一轮**生效。
+#[tokio::test]
+async fn 切到支持图片的模型后读图即被放行() {
+    let (state, dir) = test_state("model-hot-switch-vision");
+    // 真实 PNG 头（`read_file` 按魔数判定图片）
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52,
+    ];
+    std::fs::write(dir.join("shot.png"), PNG_1X1).unwrap();
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let stub = stub_llm_gated(
+        vec![
+            sse_tool_call_id(
+                "call_1",
+                "read_file",
+                serde_json::json!({"path": "shot.png"}),
+            ),
+            sse_tool_call_id(
+                "call_2",
+                "read_file",
+                serde_json::json!({"path": "shot.png"}),
+            ),
+            sse_finish_task(None, "读完了"),
+        ],
+        Some(gate.clone()),
+    )
+    .await;
+    point_at_stub_vision(&state, &stub, false); // 起始：该模型不支持图片
+    let (sid, run_id) = session_with_run(&state, &dir, "看一下这张图");
+
+    let running = spawn_run(state.clone(), run_id.clone(), true);
+    for _ in 0..300 {
+        if !stub.requests().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(stub.requests().len(), 1, "第一轮请求应已在飞");
+    // 同一配置名与上游 id，只把能力位翻成 true —— 切的是**能力**，不是名字
+    point_at_stub_vision(&state, &stub, true);
+
+    gate.add_permits(3);
+    tokio::time::timeout(std::time::Duration::from_secs(30), running)
+        .await
+        .expect("任务必须跑完")
+        .expect("任务不应 panic");
+
+    let reqs = stub.requests();
+    assert_eq!(reqs.len(), 3, "三轮：被拒 → 放行 → 收尾: {}", reqs.len());
+    // 第一轮（旧能力）发出的读图调用被拒；system 里也是「不支持」
+    let sys0 = stub.contents_of(0, "system");
+    assert!(sys0.contains("- 图片输入：不支持"), "{sys0}");
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let read_results: Vec<String> = msgs
+        .iter()
+        .filter(|m| m.role == "tool" && m.tool_name.as_deref() == Some("read_file"))
+        .map(|m| m.tool_result.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(read_results.len(), 2, "应有两条读图结果");
+    assert!(
+        read_results[0].contains("不支持图片"),
+        "在飞那一轮发出的调用仍按该轮开始时的能力判定: {}",
+        read_results[0]
+    );
+    assert!(
+        !read_results[1].contains("不支持图片"),
+        "下一轮起应能读图: {}",
+        read_results[1]
+    );
+    // 第二轮起 system 自述与能力位都换了，且第三轮请求里真的带上了图片
+    let sys1 = stub.contents_of(1, "system");
+    assert!(sys1.contains("- 图片输入：支持"), "{sys1}");
+    assert!(
+        count_image_parts(&reqs[2]) >= 1,
+        "切到支持图片的模型后，读回的图片必须真的作为多模态输入投喂"
+    );
+    assert_eq!(
+        state.db.tool_image_states(&sid).unwrap().len(),
+        1,
+        "只有放行的那次留下一行工具图片"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 ///
 /// 只看请求体，不看库：内存 `messages` 是否真的跟着收敛，唯一的可观测证据就是
 /// stub 记录下来的这份 JSON。

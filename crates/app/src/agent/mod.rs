@@ -1078,7 +1078,7 @@ async fn run_exec(
 
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(state, session_id, model_override).await;
-    let Some((mut cfg, model_identity)) = llm_cfg else {
+    let Some((mut cfg, mut model_identity)) = llm_cfg else {
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
@@ -1247,6 +1247,67 @@ async fn run_exec(
     }
 
     loop {
+        // 模型**每个工具轮重新确认**（热切换）：会话级切换是立即写库的
+        // （`POST /api/sessions/:id/model`），而历史上它要到下一个 run 才生效——运行中切模型于是
+        // 表现为「界面已显示新模型、任务还在用旧的」，且两边都不报错。与下面的能力边界同一处置：
+        // **真变了才重建**，稳态下 system 一个字节都不动（上游前缀缓存不被无谓击穿）。
+        //
+        // 位置在自动压缩检查**之前**：`context_window` 也是这次解析出的那份配置，
+        // 换了模型就该按新窗口判定本轮的压缩阈值。
+        //
+        // 判据是**自述事实**（渲染进 system 的那份投影：配置名 / 上游 id / 图片能力）：只有它变了才
+        // 刷新 system，因此「system 说的模型」与「本轮请求的模型」不可能分叉；`base_url` / 密钥 /
+        // 思考档位这类编辑不出现在提示词里，也就不会平白重写前缀。
+        // 代价：每轮一次设置读取 + 模型列表 JSON 解析——与一轮 LLM 请求相比可忽略。
+        //
+        // 解析不出来（模型被删/停用 → mock 模式）时不动本轮：`run_exec` 开头的 `cfg` 仍可用，
+        // 中断任务比继续跑一轮更糟；下一次真的配好了会在那一轮生效。
+        if let Some((mut next_cfg, next_identity)) =
+            load_llm_config(state, session_id, model_override).await
+        {
+            if next_identity != model_identity {
+                // 会话粘性：`load_llm_config` 返回的配置不带会话 id（那是调用方补的）。
+                next_cfg.session_id = session_id.to_string();
+                let old_identity = std::mem::replace(&mut model_identity, next_identity);
+                let old_model = cfg.model.clone();
+                let replaced = messages
+                    .first()
+                    .and_then(|m| m.content.as_deref())
+                    .and_then(|sys| {
+                        crate::prompt_render::refresh_env(
+                            sys,
+                            &cwd,
+                            Some(&old_identity),
+                            Some(&model_identity),
+                        )
+                    });
+                let text = replaced.unwrap_or_else(|| {
+                    // 旧环境段不在 system 里（自定义指令改过它、或 system 结构被外部改过）：
+                    // 整份重渲染一次——「system 说的模型」必须等于本轮请求的那个，不能留矛盾。
+                    tracing::warn!(
+                        run = %sink.run_id(),
+                        "环境段未能就地替换，改为整份重渲染 system（模型事实须与本轮请求一致）"
+                    );
+                    let template = match system_override {
+                        Some(t) => t.to_string(),
+                        None => mode_template(&cwd, &mode),
+                    };
+                    render_template(&cwd, &template, Some(&model_identity))
+                });
+                if let Some(first) = messages.first_mut() {
+                    first.content = Some(text);
+                }
+                cfg = next_cfg;
+                tracing::info!(
+                    run = %sink.run_id(),
+                    from = %old_model,
+                    to = %cfg.model,
+                    vision = cfg.vision,
+                    "本会话的模型已变化，本轮起即时生效（system 自述事实同步刷新）"
+                );
+            }
+        }
+
         // 每轮 LLM 调用前的自动压缩检查
         if context::needs_compaction(&messages, cfg.context_window, &compaction_cfg) {
             // 自动摘要也是 LLM 请求，停止按钮必须能打断它，不能等摘要完成后才检查取消。

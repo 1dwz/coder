@@ -84,6 +84,28 @@ pub fn env_text(cwd: &str, model: Option<&crate::settings::ModelIdentity>) -> St
     lines.join("\n")
 }
 
+/// 把已渲染的 system 里的**环境段**就地换成新事实（模型热切换用）。
+///
+/// 只替换 [`env_text`] 的产物，system 的其余部分（AGENTS.md / 规则 / 模式正文）逐字节不动——
+/// 它们的快照语义是「每个 run 取一次」（改文件从下一个任务起生效），本函数不该顺带刷新它们。
+///
+/// 返回 `Some(新文本)` = 真的换掉了；`None` = 没换（旧环境段不在 `system` 里，或新旧相同）。
+/// 调用方对 `None` 要自己拿主意：本函数无法区分这两种情形，而「system 说的模型 ≠ 本轮请求的模型」
+/// 是必须避免的（模型会照着旧事实说自己看不了图片）。
+pub fn refresh_env(
+    system: &str,
+    cwd: &str,
+    old: Option<&crate::settings::ModelIdentity>,
+    new: Option<&crate::settings::ModelIdentity>,
+) -> Option<String> {
+    let old_env = env_text(cwd, old);
+    let new_env = env_text(cwd, new);
+    if old_env == new_env || !system.contains(&old_env) {
+        return None;
+    }
+    Some(system.replacen(&old_env, &new_env, 1))
+}
+
 /// 折成一行：内部任何空白（含换行 / 制表）压成单个空格——用户填的模型名若含换行，
 /// 列表格式会当场散架（与 `mcp::McpServerConfig::when_use_text` 同一手法）。
 fn one_line(s: &str) -> String {
