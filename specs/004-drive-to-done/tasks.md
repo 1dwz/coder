@@ -99,8 +99,9 @@
       `git status --porcelain` 复查：`cargo fmt` 未改动其它文件。
       preview 送达核对在部署（build.ps1 + 看门狗重启）后执行，见 T009。
 
-- [ ] T008 提交：一个自洽改动一次提交（`feat:` 前缀），提交后读 `git status --porcelain` 确认无被重新装回的改动。
+- [X] T008 提交：一个自洽改动一次提交（`feat:` 前缀），提交后读 `git status --porcelain` 确认无被重新装回的改动。
       **验证**：`git log -1 --stat` 与 `git status --porcelain` 的字面输出。
+      验证：`1cc5df7`（14 files changed, 595 insertions(+), 6 deletions(-)）；`git status --porcelain` 空输出。
 
 ---
 
@@ -108,11 +109,55 @@
 
 进入「可交付终态」的最后一环：指令改了但要部署后才是模型实际读到的那一份。
 
-- [ ] T009 部署与送达：`pwsh ./build.ps1` 产 `.new` → 看门狗替换重启 → `GET /api/health` 为 `ok`；
+- [X] T009 部署与送达：`pwsh ./build.ps1` 产 `.new` → 看门狗替换重启 → `GET /api/health` 为 `ok`；
       `GET /api/prompt/preview?kind=mode&name=default` 的 system 含「交付终态」与「人工批准门」；
       `GET /api/spec-kit` 的 `files[]` 里 `workflow.md` / `commands/*.md` 的 `bytes` 与本轮改动后一致；
       重启后 `<数据目录>/spec-kit/workflow.md` 被同步为内置新版（`sync_layer` 跟进，指纹与记账一致时写）。
       **验证**：上述端点的字面输出。
+      验证：`pwsh ./build.ps1` 后看门狗完成替换（`dist/coder/coder.exe` 11:39:44、进程 11:39:47 启动、
+      父进程 = `RoboTask.exe`、`.new` 已消费）；`/api/health` → 200 / `ok`；
+      `preview?kind=mode&name=default` → 200、system 29117 字符、含「交付终态」/「人工批准门」/
+      「需要我继续做」/「可以停下来问人的三类情形」四项均 True；
+      `GET /api/spec-kit` 六份相关文件 `origin=local` 且 bytes 为改动后值（workflow.md 10292、
+      implement.md 2854、converge.md 2704、specify.md 2666、clarify.md 1840、constitution.md 2444）；
+      落盘副本逐一核对：`workflow.md` 含「交付终态/批准门」、`implement.md` 含「不要停在阶段边界」、
+      `converge.md` 含「收尾即交付」。
+
+---
+
+## 收敛记录（converge，对照 `spec.md` 的验收场景）
+
+| 场景 | 判定 | 证据 |
+|---|---|---|
+| US1-1 明确任务无「要不要继续」类提问 | 已达标（静态面） | `default.md` 含「需要我继续做」禁止句与理由；断言 `交付终态纪律在指令与细则里可核对` 绿 |
+| US1-2 写完阶段产物继续推进 | 已达标 | `default.md` 「阶段收尾 = 留痕，不是交棒」+ `workflow.md` 「阶段边界不设批准门」 |
+| US1-3 结论卡区分已通过/未验证 | 已达标 | 既有纪律未动（`default.md` 实现与验证纪律段）；`converge.md` 收尾即交付一节重述 |
+| US1-4 只读问答不套全流程 | 已达标（**收敛时修正**） | 见下方「收敛修正」第 1 条 |
+| US1-5 做不完时给结论而非询问 | 已达标 | `implement.md` 「那是结论，不是询问；不要用『要不要继续』结束本轮」 |
+| US2-1 歧义走卡片、答完继续 | 已达标 | `specify.md` 第 7 步 + `clarify.md` 第 3 步 + `default.md` 三类情形 |
+| US2-2 可回退默认可不提问 | 已达标 | `default.md` 「其余关键点按最保守、可回退的默认继续做」+ 既有「无明确用户在场时」 |
+| US2-3 破坏性授权后继续 | 已达标 | `default.md` 三类情形第 2 条；`workflow.md` §3 同口径 |
+| US2-4 范围内步骤不得提问 | 已达标 | 「要不要继续」类被两处明文禁止 |
+| US3-1 门禁绿 + 反向对照变红 | 已达标 | T005/T007 记录（BROKEN_EXIT=101 → 还原 RESTORED_EXIT=0） |
+| US3-2 其他模式一字未变 | 已达标 | `cargo test -p app --bins 规范驱动开发` 随全量 Rust 测试绿 |
+| US3-3 文档三处同步 | 已达标 | T006；`npm test` 的 `architectureDoc.test.mjs` 绿 |
+| Edge: 长任务做不完 | 已达标 | `implement.md` 同一条 |
+| Edge: 用户说「停」 | 未验证 | 该路径既有行为（用户意图优先），本轮未改也不可控；不声称已验 |
+| Edge: 只读问答不建 `specs/` | 已达标 | `default.md` 末段明文 |
+| Edge: 多解可低成本回退 | 已达标 | 与 US2-2 同一条 |
+| SC-004 文档同步可核对 | 已达标 | 三处均已写入（见 T006） |
+| SC-005 真实会话行为验收 | **未验证** | 部署后未发真实任务做行为观察（需人工会话）；已部署可随时复核。**不声称已验证** |
+
+### 收敛修正（本次自检发现并当场修的两处口径缺陷）
+
+1. **「只读问答」被错列进「可问三类」**：原第 3 条写成「用户只提了一个问题，答完即收尾」——
+   它不是提问情形（那类任务不问人），而是**不走全流程**的任务类型。已改为三类情形的第 3 条为
+   「同一目标有多个等价方案、项目内证据无法判定该取哪个」，并把只读问答单独写成 `default.md` 末段；
+   `workflow.md` §3、`docs/CONFIGURATION.md`、`DESIGN-spec-kit.md`、记忆四处同步。
+   （宪法 II：同一判据只能有一处定义——修正前 `default.md` 与 `workflow.md` 各写了一套三类。）
+2. **`specify` 步的交叉引用指向不准**：原文写「判据见本文件『一次做到交付终态』一节」，
+   而该节标题是「一次做到交付终态（结束回合的判据）」下的「三类情形」；已改为「判据在下一节的
+   『三类情形』，不另立一套」。
 
 ## 未纳入本清单（非目标，防范围蔓延）
 
