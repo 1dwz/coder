@@ -31,7 +31,8 @@
 
 `prompt_render::fill(template, env, project_context)`：
 
-- `{{env}}`：工作目录 + OS/ARCH（反斜杠归一、无时间词）。
+- `{{env}}`：工作目录 + OS/ARCH + **模型自述事实**（配置名 / 上游模型 ID / 能否读图，
+  由调用方传入该 run 解析出的那份配置；反斜杠归一、无时间词）。
 - `{{project_context}}`：`rules::render_for_prompt` = AGENTS.md 全文 + 内置规则（`full` 正文与
   `index` 介绍行）+ 工作区规则（介绍行 + `full` 正文）。
 - 模板**没写**某个占位符时，宿主把该段接在正文之后（落在 `</instructions>` 之内）：自定义模式

@@ -1074,7 +1074,7 @@ async fn 模式专属技能接进装配与执行三个面() {
         names.contains(&"own-skill".to_string()),
         "专属技能必须进 `use_skill` 的追加判据（清单）: {names:?}"
     );
-    let (_s, ctx) = crate::agent::build_system_prompt(&cwd, &state, true, &mode, None).await;
+    let (_s, ctx) = crate::agent::build_system_prompt(&cwd, &state, true, &mode, None, None).await;
     assert!(
         ctx.contains("own-skill"),
         "专属技能必须出现在 context 段的技能清单里: {ctx}"
@@ -1158,7 +1158,7 @@ async fn 收窄形态的上下文段不指引缺失工具() {
     let default_mode = crate::run_mode::RunMode::Default;
 
     // 对照组：主任务形态（无白名单）——两个段都必须在场（证明后面的「缺席」不是恒真）。
-    let (_, ctx_full) = build_system_prompt(&cwd, &state, true, &default_mode, None).await;
+    let (_, ctx_full) = build_system_prompt(&cwd, &state, true, &default_mode, None, None).await;
     assert!(
         ctx_full.contains("## 可用技能") && ctx_full.contains("demo-skill"),
         "对照组 default 主任务应注入技能段: {ctx_full}"
@@ -1179,6 +1179,7 @@ async fn 收窄形态的上下文段不指引缺失工具() {
         &state,
         false,
         &default_mode,
+        None,
         Some("你是探索子代理。\n{{env}}\n{{project_context}}\n"),
         Some(&readonly_limit),
     )
@@ -1202,7 +1203,7 @@ async fn 收窄形态的上下文段不指引缺失工具() {
 
     // 实验组 ②：极简模式（roster 无 use_skill，external=false）——同样两段皆无。
     let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (_, ctx_minimal) = build_system_prompt(&cwd, &state, true, &minimal, None).await;
+    let (_, ctx_minimal) = build_system_prompt(&cwd, &state, true, &minimal, None, None).await;
     assert!(
         !ctx_minimal.contains("## 可用技能"),
         "极简模式拿不到 use_skill，不得列出技能: {ctx_minimal}"
@@ -1269,8 +1270,15 @@ async fn 工作区记忆不再注入提示词() {
     let (state, dir) = crate::test_support::state("agent-mem");
     let cwd = dir.to_string_lossy().to_string();
 
-    let (sys0, ctx0) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
+    let (sys0, ctx0) = build_system_prompt(
+        &cwd,
+        &state,
+        true,
+        &crate::run_mode::RunMode::Default,
+        None,
+        None,
+    )
+    .await;
     assert!(!ctx0.contains("## 工作区记忆"));
     assert!(!sys0.contains("## 工作区记忆"));
     assert!(
@@ -1282,8 +1290,15 @@ async fn 工作区记忆不再注入提示词() {
     std::fs::create_dir_all(dir.join(".coder/memory")).unwrap();
     std::fs::write(dir.join(".coder/memory/facts.md"), "x").unwrap();
     std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
-    let (sys1, ctx1) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
+    let (sys1, ctx1) = build_system_prompt(
+        &cwd,
+        &state,
+        true,
+        &crate::run_mode::RunMode::Default,
+        None,
+        None,
+    )
+    .await;
     assert!(!ctx1.contains("## 工作区记忆"), "记忆段应已移除: {ctx1}");
     assert!(!ctx1.contains("facts.md"), "记忆清单不应再进提示词: {ctx1}");
     assert!(!ctx1.contains("note.txt"), "记忆清单不应再进提示词: {ctx1}");
@@ -1380,14 +1395,28 @@ async fn 追加指令文件追加进默认模式提示词() {
     let (state, dir) = crate::test_support::state("agent-append");
     let cwd = dir.to_string_lossy().to_string();
 
-    let (base, _) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
+    let (base, _) = build_system_prompt(
+        &cwd,
+        &state,
+        true,
+        &crate::run_mode::RunMode::Default,
+        None,
+        None,
+    )
+    .await;
     assert!(!base.contains("本项目一律使用 pnpm。"));
 
     std::fs::create_dir_all(dir.join(".coder")).unwrap();
     std::fs::write(dir.join(".coder/system_append.md"), "本项目一律使用 pnpm。").unwrap();
-    let (sys, _) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
+    let (sys, _) = build_system_prompt(
+        &cwd,
+        &state,
+        true,
+        &crate::run_mode::RunMode::Default,
+        None,
+        None,
+    )
+    .await;
     assert!(
         sys.contains("本项目一律使用 pnpm。"),
         "append 正文应注入: {sys}"
@@ -2557,6 +2586,13 @@ async fn 子代理按配置用上专属模型() {
         "子代理必须用配置里的模型，而不是默认模型: {}",
         reqs[0]["model"]
     );
+    // 自述事实也必须跟着**它自己**那份配置走：子代理轮拿到的 system 若写着父会话/默认模型，
+    // 模型会在被问到「你是什么模型」时答错——那是同一个 ModelIdentity 没随 override 流转。
+    let system = stub.contents_of(0, "system");
+    assert!(
+        system.contains("- 模型：探索专用（上游模型 ID：探索-model；"),
+        "子代理的 system 必须自述它自己的模型: {system}"
+    );
     assert_eq!(state.db.get_run(&run.id).unwrap().unwrap().status, "done");
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -3548,13 +3584,21 @@ async fn 项目规则进入system且主代理与子代理都拿到() {
     std::fs::write(dir.join("AGENTS.md"), "# 规则\n- 这条规则必须到达子代理。").unwrap();
 
     // allow_subagents=true → 主 agent；false → 子代理（见两个执行入口）
-    let (main_sys, _) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
+    let (main_sys, _) = build_system_prompt(
+        &cwd,
+        &state,
+        true,
+        &crate::run_mode::RunMode::Default,
+        None,
+        None,
+    )
+    .await;
     let (sub_sys, _) = build_system_prompt(
         &cwd,
         &state,
         false,
         &crate::run_mode::RunMode::Default,
+        None,
         None,
     )
     .await;
@@ -3662,6 +3706,7 @@ async fn 工作区不存在时提示词给出原因() {
         false,
         &crate::run_mode::RunMode::Default,
         None,
+        None,
     )
     .await;
     assert!(
@@ -3673,7 +3718,7 @@ async fn 工作区不存在时提示词给出原因() {
     std::fs::remove_dir_all(&project).unwrap();
     let mode = crate::run_mode::RunMode::Default.effective(&cwd);
     assert!(mode.readonly(), "前提：该工作区已不可用");
-    let (sys_after, ctx_after) = build_system_prompt(&cwd, &state, false, &mode, None).await;
+    let (sys_after, ctx_after) = build_system_prompt(&cwd, &state, false, &mode, None, None).await;
     let section = ctx_after
         .split("## 工作区\n")
         .nth(1)
@@ -3788,9 +3833,9 @@ async fn 模式提示词进入system且旧四段已移除() {
 
     let default_mode = crate::run_mode::RunMode::Default;
     let (sys_default, ctx_default) =
-        build_system_prompt(&cwd, &state, true, &default_mode, None).await;
+        build_system_prompt(&cwd, &state, true, &default_mode, None, None).await;
     let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (sys_minimal, _) = build_system_prompt(&cwd, &state, true, &minimal, None).await;
+    let (sys_minimal, _) = build_system_prompt(&cwd, &state, true, &minimal, None, None).await;
 
     // 模式 = system 全文：不同模式的 system 必须不同
     assert_ne!(sys_default, sys_minimal, "不同模式的 system 必须不同");
@@ -3826,6 +3871,47 @@ async fn 模式提示词进入system且旧四段已移除() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 系统提示词必须写明**本轮用的模型是谁、能不能读图**：模型对自己的能力只能靠这两行，
+/// 猜错的两个方向都真实发生过（明明能读图却声称「我看不了」→ 绕命令行；读不了图却描述画面）。
+///
+/// 断言读的是**发给上游的请求体**（不是渲染函数的返回值）：这条链上任一环断开
+/// （`load_llm_config` 没带出事实 / `render_template` 没透传 / 调用点传了 `None`）都会在这里红。
+/// 反向对照：让 `env_text` 忽略传入的模型事实 → 本用例红。
+#[tokio::test]
+async fn 系统提示词写明模型身份与图片能力() {
+    for (vision, needle, tag) in [(true, "支持", "vision-on"), (false, "不支持", "vision-off")]
+    {
+        let (state, dir) = test_state(&format!("model-identity-{tag}"));
+        let stub = stub_llm(vec![sse_finish_task(None, "好")]).await;
+        point_at_stub_vision(&state, &stub, vision);
+        let (_sid, run_id) = session_with_run(&state, &dir, "看看这张图");
+        spawn_run(state.clone(), run_id, true).await.unwrap();
+
+        let system = stub.contents_of(0, "system");
+        assert!(
+            system.contains("- 模型：stub（上游模型 ID：stub-model；"),
+            "system 必须写明配置名与上游模型 ID（{tag}）: {system}"
+        );
+        assert!(
+            system.contains(&format!("- 图片输入：{needle}")),
+            "system 必须写明图片能力（{tag}）: {system}"
+        );
+        assert!(
+            system.contains("read_file"),
+            "能力描述要落到真正受影响的工具上（{tag}）: {system}"
+        );
+        // 声明 == 实际：自述里的模型 id 就是这次请求用的那个（同一次解析得出，不允许分叉）
+        assert_eq!(
+            stub.requests()[0]["model"],
+            "stub-model",
+            "请求体里的模型必须与自述一致（{tag}）"
+        );
+
+        stub.server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// 自定义模式**只写角色定义**（不写两个占位符）时，环境与项目上下文由宿主补在正文之后。
 ///
 /// 这条守的是**装配链**（`build_system_text` → `prompt_render::fill`）：`prompt_render.rs` 的单测
@@ -3847,7 +3933,7 @@ fn 自定义模式只写角色定义时两段由宿主补齐() {
     .unwrap();
 
     let mode = crate::run_mode::RunMode::parse_requested(&cwd, Some("role-only")).unwrap();
-    let sys = build_system_text(&cwd, &mode);
+    let sys = build_system_text(&cwd, &mode, None);
 
     let role = sys.find("你是复核员").expect("角色定义必须在 system 里");
     let env_at = sys.find("- 工作目录：").expect("环境段须由宿主补上");
@@ -4795,7 +4881,7 @@ async fn 项目宪法进system且无文件时一字不出() {
     let mode = crate::run_mode::RunMode::Default;
 
     // 先无宪法：system 里不得出现宪法痕迹（证明后面的「在场」不是恒真）。
-    let (sys_before, _) = build_system_prompt(&cwd, &state, true, &mode, None).await;
+    let (sys_before, _) = build_system_prompt(&cwd, &state, true, &mode, None, None).await;
     assert!(
         !sys_before.contains("宪法标记行"),
         "没放宪法就不该出现宪法内容"
@@ -4815,7 +4901,7 @@ async fn 项目宪法进system且无文件时一字不出() {
     )
     .unwrap();
 
-    let (sys_after, _) = build_system_prompt(&cwd, &state, true, &mode, None).await;
+    let (sys_after, _) = build_system_prompt(&cwd, &state, true, &mode, None, None).await;
     assert!(
         sys_after.contains("宪法标记行"),
         "宪法正文必须进最终 system（每轮生效）"
@@ -4871,7 +4957,7 @@ async fn 默认模式走规范驱动开发且不波及其他模式() {
     // ① 默认模式的 system：SDD 契约的硬锚点（产物路径 / 阶段 / 澄清标记 / 角色声明）。
     let default_mode = crate::run_mode::RunMode::Default;
     let (sys_default, ctx_default) =
-        build_system_prompt(&cwd, &state, true, &default_mode, None).await;
+        build_system_prompt(&cwd, &state, true, &default_mode, None, None).await;
     for needle in [
         "你是 coder",
         ".specify/memory/constitution.md",
@@ -4937,15 +5023,24 @@ async fn 默认模式走规范驱动开发且不波及其他模式() {
 
     // ③ 其他模式：指令与上下文都不得出现快照的内容或段。
     let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (sys_minimal, ctx_minimal) = build_system_prompt(&cwd, &state, true, &minimal, None).await;
-    let (sys_plan, ctx_plan) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Plan, None).await;
+    let (sys_minimal, ctx_minimal) =
+        build_system_prompt(&cwd, &state, true, &minimal, None, None).await;
+    let (sys_plan, ctx_plan) = build_system_prompt(
+        &cwd,
+        &state,
+        true,
+        &crate::run_mode::RunMode::Plan,
+        None,
+        None,
+    )
+    .await;
     // 子代理形态：类型指令不引用快照（走 `system_override` 那条装配路径）。
     let (sys_sub, ctx_sub) = build_system_prompt_with_override(
         &cwd,
         &state,
         false,
         &default_mode,
+        None,
         Some("你是探索子代理。\n{{env}}\n{{project_context}}\n"),
         None,
     )
@@ -5016,8 +5111,15 @@ async fn 项目上下文提到快照不得让其他模式拿到快照段() {
     .unwrap();
 
     // 默认模式：本来就引用了，段照旧在场（证明这道门不是「恒不注入」）。
-    let (_, ctx_default) =
-        build_system_prompt(&cwd, &state, true, &crate::run_mode::RunMode::Default, None).await;
+    let (_, ctx_default) = build_system_prompt(
+        &cwd,
+        &state,
+        true,
+        &crate::run_mode::RunMode::Default,
+        None,
+        None,
+    )
+    .await;
     assert!(
         ctx_default.contains(crate::spec_kit::CONTEXT_TITLE),
         "默认模式仍应拿到快照段: {ctx_default}"
@@ -5025,7 +5127,8 @@ async fn 项目上下文提到快照不得让其他模式拿到快照段() {
 
     // 其他形态：指令自己没引用，就一个都不许有。
     let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (sys_minimal, ctx_minimal) = build_system_prompt(&cwd, &state, true, &minimal, None).await;
+    let (sys_minimal, ctx_minimal) =
+        build_system_prompt(&cwd, &state, true, &minimal, None, None).await;
     assert!(
         sys_minimal.contains("spec-kit"),
         "前置条件：共享的项目上下文里确实带着标记词（否则本用例是假绿）: {sys_minimal}"
@@ -5039,6 +5142,7 @@ async fn 项目上下文提到快照不得让其他模式拿到快照段() {
         &state,
         false,
         &crate::run_mode::RunMode::Default,
+        None,
         Some("你是探索子代理。\n{{env}}\n{{project_context}}\n"),
         None,
     )

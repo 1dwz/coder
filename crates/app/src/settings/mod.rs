@@ -127,6 +127,33 @@ impl ModelCfg {
     pub fn is_usable(&self) -> bool {
         !self.base_url.trim().is_empty()
     }
+
+    /// 投影出提示词用的**自述事实**（见 [`ModelIdentity`]）。
+    ///
+    /// **纯投影**：只 `trim`，不做任何展示决策（「上游 id 与配置名相同就不写」那类判断属于渲染侧，
+    /// 见 [`crate::prompt_render::env_text`]）。
+    pub fn identity(&self) -> ModelIdentity {
+        ModelIdentity {
+            name: self.name.trim().to_string(),
+            upstream: self.model.trim().to_string(),
+            vision: self.vision,
+        }
+    }
+}
+
+/// 模型**自述事实**：这一轮用的模型在系统提示词里怎么称呼、能不能读图。
+///
+/// 它是 [`ModelCfg`] 的**投影**，不是新的事实来源：取值只有一个出处——当前 run 解析出的那份配置
+/// （[`resolve_model`]）。渲染期**不再**查库、不再解析一次模型，因此「系统提示词说的模型」与
+/// 「实际请求用的模型 / `read_file` 实际采用的图片能力」不可能分叉。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelIdentity {
+    /// 配置名（设置页模型列表里显示的名字），已 `trim`。
+    pub name: String,
+    /// 上游请求体 `model` 字段的取值，已 `trim`；空串 = 未填。
+    pub upstream: String,
+    /// 是否支持图片输入（与 `read_file` 图片分支同源，经 `tools::ToolContext::vision` 传入）。
+    pub vision: bool,
 }
 
 /// 模型用途（一个用途 = 一条解析链）。

@@ -394,3 +394,31 @@ fn 迭代次数设置已彻底移除() {
     assert!(load_models(&db).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 自述事实是 `ModelCfg` 的**纯投影**：只 `trim`、原样透传能力位，
+/// 不做任何展示决策（「上游 id 与配置名相同就不写」在渲染侧，见 `prompt_render::env_text`）。
+///
+/// 反向对照：把 `identity()` 里的 `trim` 去掉 → 首条断言即红。
+#[test]
+fn identity投影取配置名与图片能力() {
+    let cfg = ModelCfg {
+        name: " DeepSeek V4.1 Flash ".into(),
+        model: " deepseek-v4.1-flash ".into(),
+        vision: true,
+        ..model("x", "http://x")
+    };
+    let id = cfg.identity();
+    assert_eq!(id.name, "DeepSeek V4.1 Flash");
+    assert_eq!(id.upstream, "deepseek-v4.1-flash");
+    assert!(id.vision);
+
+    // 配置名与上游 id 相同：投影**不合并**（是否省略括号由渲染侧决定，两处各判一次必然漂移）
+    let same = ModelCfg {
+        name: "glm-5.3".into(),
+        model: "glm-5.3".into(),
+        vision: false,
+        ..model("y", "http://y")
+    };
+    assert_eq!(same.identity().name, same.identity().upstream);
+    assert!(!same.identity().vision);
+}

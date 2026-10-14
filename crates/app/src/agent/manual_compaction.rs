@@ -207,8 +207,19 @@ async fn rebuild_visible(
     cwd: &str,
 ) -> (Vec<ChatMessage>, Vec<Option<i64>>) {
     let history = state.db.load_history(session_id).unwrap_or_default();
-    let (system_text, _context_text) =
-        build_system_prompt(cwd, state, true, &crate::run_mode::RunMode::Default, None).await;
+    // 摘要请求的 system 与主对话**同源**：模型事实取该会话生效的那份配置（与 `llm_config_for`
+    // 和 `preview` 同一个取值口径 `active_model_for_session`，不另立一套解析）。
+    let model_identity = crate::settings::active_model_for_session(&state.db, Some(session_id))
+        .map(|m| m.identity());
+    let (system_text, _context_text) = build_system_prompt(
+        cwd,
+        state,
+        true,
+        &crate::run_mode::RunMode::Default,
+        model_identity.as_ref(),
+        None,
+    )
+    .await;
     let mut messages = vec![ChatMessage {
         role: "system".into(),
         content: Some(system_text),

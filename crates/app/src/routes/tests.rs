@@ -658,6 +658,84 @@ async fn 有身份文件时模式照常可用() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 指令预览端点必须**同源地**写出模型事实：它直接调 `build_system_prompt*`，事实按
+/// `kind` / `session_id` 解析——主对话取该会话生效的模型，子代理走子代理链。
+///
+/// 为什么走真路由：`prompt_preview` 里少传一次事实，函数级用例全绿，而设置页的预览里就是没有
+/// 那两行（本项目栽过「登记了却没有渲染分支」的同类跟头）。反向对照：把 `prompt_preview` 的
+/// `model_identity.as_ref()` 换成 `None` → 本用例红。
+#[tokio::test]
+async fn 指令预览写明模型与图片能力() {
+    use axum::body::to_bytes;
+    use tower::ServiceExt as _;
+    let (state, dir) = crate::test_support::state("prompt-preview-identity");
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let mk = |name: &str, id: &str, vision: bool| crate::settings::ModelCfg {
+        name: name.into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: id.into(),
+        vision,
+        ..crate::settings::ModelCfg::default()
+    };
+    crate::settings::save_models(
+        &state.db,
+        &[
+            mk("看图模型", "vision-model", true),
+            mk("纯文本模型", "text-model", false),
+        ],
+        "看图模型",
+    )
+    .unwrap();
+
+    let app = super::router().with_state(state.clone());
+    let qs = urlencoding(&cwd);
+    let get = |uri: String| {
+        let app = app.clone();
+        async move {
+            let req = axum::http::Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        }
+    };
+    let system_of = |v: &serde_json::Value| v["system"].as_str().unwrap_or_default().to_string();
+
+    // ① 默认模型能读图 → 预览里就该这么写
+    let (status, v) = get(format!(
+        "/api/prompt/preview?kind=mode&cwd={qs}&session_id={sid}"
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let system = system_of(&v);
+    assert!(
+        system.contains("- 模型：看图模型（上游模型 ID：vision-model；"),
+        "{system}"
+    );
+    assert!(system.contains("- 图片输入：支持"), "{system}");
+
+    // ② 会话级换成不能读图的模型 → 预览跟着变（取的是会话生效值，不是全局默认）
+    crate::session_models::set(&state.db, &sid, "纯文本模型").unwrap();
+    let (_, v) = get(format!(
+        "/api/prompt/preview?kind=mode&cwd={qs}&session_id={sid}"
+    ))
+    .await;
+    let system = system_of(&v);
+    assert!(
+        system.contains("- 模型：纯文本模型（上游模型 ID：text-model；"),
+        "{system}"
+    );
+    assert!(system.contains("- 图片输入：不支持"), "{system}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 内部模式 `plan` 不接受客户端提交：400 且原因里列出真正可用的模式名。
 #[tokio::test]
 async fn 内部只读模式不接受客户端提交() {

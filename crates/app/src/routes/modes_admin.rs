@@ -440,7 +440,25 @@ pub(super) async fn prompt_preview(
         Ok(cwd) => cwd,
         Err(resp) => return *resp,
     };
-    let (system, context) = if q.kind.trim().eq_ignore_ascii_case("agent") {
+    // 模型事实与运行**同源**（唯一解析实现在 `settings::resolve_model`）：预览子代理类型时按子代理链
+    // （类型专属 → 子代理默认 → 父会话 → 默认 → 首个可用），否则按主对话链；定位不到模型就是 `None`
+    // （环境段不写模型行，与运行侧「未配置模型」同一口径）。
+    let session_id = q.session_id.trim();
+    let is_agent = q.kind.trim().eq_ignore_ascii_case("agent");
+    let purpose = if is_agent && !session_id.is_empty() {
+        crate::settings::Purpose::Subagent {
+            agent_type: q.name.trim(),
+            parent_session_id: session_id,
+        }
+    } else {
+        crate::settings::Purpose::Chat {
+            session_id: (!session_id.is_empty()).then_some(session_id),
+        }
+    };
+    let model_identity = crate::settings::resolve_model(&state.db, purpose)
+        .model
+        .map(|m| m.identity());
+    let (system, context) = if is_agent {
         let name = q.name.trim();
         if name.is_empty() {
             return bad_request("kind=agent 时必须提供 name（子代理类型名）");
@@ -460,6 +478,7 @@ pub(super) async fn prompt_preview(
             &state,
             false,
             &crate::run_mode::RunMode::Default,
+            model_identity.as_ref(),
             Some(a.instructions.as_str()),
             tool_limit,
         )
@@ -475,7 +494,8 @@ pub(super) async fn prompt_preview(
             }
         }
         let mode = crate::run_mode::RunMode::parse_stored(&cwd, Some(name)).effective(&cwd);
-        crate::agent::build_system_prompt(&cwd, &state, true, &mode, None).await
+        crate::agent::build_system_prompt(&cwd, &state, true, &mode, model_identity.as_ref(), None)
+            .await
     };
     Json(serde_json::json!({ "system": system, "context": context })).into_response()
 }

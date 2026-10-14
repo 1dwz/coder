@@ -207,7 +207,7 @@ raw_total}`，**不参与 `status` 判定**（它只是一份可选的便利数�
 
 - `context_window`：上下文窗口（tokens），`0` = 未设置（不做历史裁剪、不触发自动压缩）
 - `max_tokens`：最大输出 tokens，`0` = 未设置（不传给上游）
-- `vision`：是否支持图片输入
+- `vision`：是否支持图片输入（同时决定 `read_file` 能不能读图，并随系统提示词的环境段告知模型：`- 图片输入：支持 / 不支持`）
 - 四个思考字段：见上面 §1.1.2 的表
 
 ### 1.2 HTTP API 配置示例
@@ -310,8 +310,8 @@ system 消息 =
 ```
 
 - **渲染**：`prompt_render::fill(template, env, project_context)` 替换两个占位符，并把模板**没写**的
-  那段接在正文之后（`{{env}}` = 工作目录 + OS/ARCH；`{{project_context}}` = AGENTS.md + 内置规则 +
-  工作区规则）。因此设置页的指令框**只写指令的第一部分**即可；写了占位符则按作者指定的位置出现、
+  那段接在正文之后（`{{env}}` = 工作目录 + OS/ARCH + 当前模型事实（配置名 / 上游模型 ID / 能否读图）；
+  `{{project_context}}` = AGENTS.md + 内置规则 + 工作区规则）。因此设置页的指令框**只写指令的第一部分**即可；写了占位符则按作者指定的位置出现、
   不补第二次。无解析器、无 include 引擎、无分节拼接。
 - **首轮上下文段**（`ContextBuilder::build_context`，作为**首轮 user 消息**注入一次、落库
   `kind='context'`）：**可用技能清单** + **可按需加载的 MCP 服务器清单** + **spec-kit 参考快照**

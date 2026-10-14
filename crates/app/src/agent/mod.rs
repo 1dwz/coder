@@ -1078,7 +1078,7 @@ async fn run_exec(
 
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(state, session_id, model_override).await;
-    let Some(mut cfg) = llm_cfg else {
+    let Some((mut cfg, model_identity)) = llm_cfg else {
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
@@ -1145,6 +1145,9 @@ async fn run_exec(
         state,
         allow_subagents,
         &mode,
+        // 子代理轮在这里拿到的就是它自己那份模型的自述事实（`model_override` 的三层覆盖已在
+        // `load_llm_config` 里生效），不必另写一套判定。
+        Some(&model_identity),
         system_override,
         tool_limit.as_deref(),
     )
@@ -3116,11 +3119,14 @@ pub(crate) use augment::is_skill_token;
 ///
 /// `model_override` 只由子代理路径传入（`subagent::run_single` 按类型/子代理默认/父会话三层算出），
 /// 名字不可用时**回落正常链条并告警**：一个失效绑定不该让子代理彻底没模型可用。
+///
+/// 返回值第二项是该模型的**自述事实**（配置名 / 上游模型 id / 是否支持图片输入）——
+/// 与请求配置同一次解析得出，因此系统提示词里的模型与实际请求用的那个不可能分叉。
 async fn load_llm_config(
     state: &AppState,
     session_id: &str,
     model_override: Option<&str>,
-) -> Option<LlmConfig> {
+) -> Option<(LlmConfig, crate::settings::ModelIdentity)> {
     let picked = model_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -3146,17 +3152,22 @@ async fn load_llm_config(
     // 归一责任全在 `crate::thinking`（等级按模型能力收敛 + 格式探测 + 预算按答案空间收敛），
     // 调用点不需要知道任何映射规则。
     let thinking = crate::thinking::Plan::from_model(&cfg);
-    Some(LlmConfig {
-        base_url: cfg.base_url,
-        api_key: cfg.api_key,
-        model: cfg.model,
-        context_window: cfg.context_window,
-        max_tokens: cfg.max_tokens,
-        vision: cfg.vision,
-        thinking,
-        // 会话 id 由调用方（run_exec）按当前会话填充；此处是「与具体请求无关」的模型配置。
-        session_id: String::new(),
-    })
+    // 自述事实必须在把字段 move 进 `LlmConfig` **之前**投影（`identity()` 借用整个 cfg）。
+    let identity = cfg.identity();
+    Some((
+        LlmConfig {
+            base_url: cfg.base_url,
+            api_key: cfg.api_key,
+            model: cfg.model,
+            context_window: cfg.context_window,
+            max_tokens: cfg.max_tokens,
+            vision: cfg.vision,
+            thinking,
+            // 会话 id 由调用方（run_exec）按当前会话填充；此处是「与具体请求无关」的模型配置。
+            session_id: String::new(),
+        },
+        identity,
+    ))
 }
 
 /// `mcp_reconnect` 的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
@@ -3207,15 +3218,21 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 /// 工具清单**不进**任何文字段：模型经请求的 tools 字段（function call schema）原生获知。
 /// `allow_subagents` 保留在签名里仅为调用点统一，不再影响提示词内容——子代理协作说明已随
 /// 「模式自足」下移到各模式与工具 `description`。
+///
+/// `model_identity` 是本轮**实际解析出的那份模型配置**的自述事实（[`crate::settings::ModelIdentity`]）：
+/// 它进 `{{env}}`（「你是哪个模型、能不能读图」）。**由调用方传入**——渲染期不查库、不二次解析模型，
+/// 否则「系统提示词说的模型」与实际请求用的那个可能分叉；预览端点定位不到模型时传 `None`
+/// （那时环境段与未引入本段时逐字节一致）。
 pub async fn build_system_prompt(
     cwd: &str,
     state: &AppState,
     _allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
+    model_identity: Option<&crate::settings::ModelIdentity>,
     tool_limit: Option<&[String]>,
 ) -> (String, String) {
     let template = mode_template(cwd, mode);
-    let system = render_template(cwd, &template);
+    let system = render_template(cwd, &template, model_identity);
     let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
     (system, context)
 }
@@ -3225,8 +3242,12 @@ pub async fn build_system_prompt(
 ///
 /// **唯一实现**：[`build_system_prompt`] 与 [`build_system_prompt_with_override`] 共用它，
 /// 因此「预览 == 实际下发」不需要两处保持同步。
-fn render_template(cwd: &str, template: &str) -> String {
-    let env = crate::prompt_render::env_text(cwd);
+fn render_template(
+    cwd: &str,
+    template: &str,
+    model_identity: Option<&crate::settings::ModelIdentity>,
+) -> String {
+    let env = crate::prompt_render::env_text(cwd, model_identity);
     let rules = crate::rules::collect(cwd);
     let project_context = crate::rules::render_for_prompt(&rules);
     crate::prompt_render::fill(template, &env, &project_context)
@@ -3350,8 +3371,12 @@ async fn build_initial_context(
 /// 保留它是为了让「改完模式指令后单独看一眼 system」这件事有一条不牵上下文段的入口，
 /// 且 `.coder/memory/配置路径与生效方式.md` 与 `modes.rs` 的注释都按这个名字寻址。
 #[allow(dead_code)]
-pub fn build_system_text(cwd: &str, mode: &crate::run_mode::RunMode) -> String {
-    render_template(cwd, &mode_template(cwd, mode))
+pub fn build_system_text(
+    cwd: &str,
+    mode: &crate::run_mode::RunMode,
+    model_identity: Option<&crate::settings::ModelIdentity>,
+) -> String {
+    render_template(cwd, &mode_template(cwd, mode), model_identity)
 }
 
 /// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它（**子代理类型自己的
@@ -3369,6 +3394,7 @@ pub async fn build_system_prompt_with_override(
     state: &AppState,
     _allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
+    model_identity: Option<&crate::settings::ModelIdentity>,
     system_override: Option<&str>,
     tool_limit: Option<&[String]>,
 ) -> (String, String) {
@@ -3376,7 +3402,7 @@ pub async fn build_system_prompt_with_override(
         Some(t) => t.to_string(),
         None => mode_template(cwd, mode),
     };
-    let system = render_template(cwd, &template);
+    let system = render_template(cwd, &template, model_identity);
     let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
     (system, context)
 }
