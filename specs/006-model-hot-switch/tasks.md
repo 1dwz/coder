@@ -89,7 +89,7 @@
 - [X] T009 提交（`feat: 模型热切换——运行中切模型从下一个工具轮起生效`），提交后读
       `git status --porcelain`。
       **验证**：`git log -1 --stat` 列出本次文件；工作区无残留。
-      验证：见交付说明（提交哈希与 `git status --porcelain` 输出）。
+      验证：提交 `b7526b3`（10 个文件）；`git status --porcelain` 输出为空。
 
 ---
 
