@@ -10,6 +10,10 @@
 // 会造出两个并行任务），或把状态显示成英文。
 
 /// 任务（run）状态 → 中文标签 + 颜色类名。
+///
+/// ⚠️ 键集合是**后端事实**（`db/mod.rs` 的 `Run` 生命周期），不是界面偏好：
+/// 少一个键时 `statusMeta` 会悄悄回落到「原样显示 + 中性色」，任务面板上就出现一行
+/// 英文状态名。这条由 `taskStatus.test.mjs` 解析后端源码把守。
 export const RUN_STATUS = {
   pending: { label: '待执行', tone: 'wait' },
   running: { label: '执行中', tone: 'run' },
@@ -34,8 +38,15 @@ export function statusMeta(map, status) {
   return map[status] || { label: status || '未知', tone: 'mute' }
 }
 
-/// 终态判定（与服务端 `terminal_payload_json` 同一口径）：只有终态任务可重试。
-const TERMINAL = new Set(['done', 'error', 'cancelled', 'interrupted'])
+/// 终态 run 的判据。
+///
+/// **唯一权威在后端**：`crates/app/src/routes/runs.rs::is_terminal_status` 的 `matches!`
+/// （注释写明 `retry_run` / `run_status` / SSE 侧 `is_terminal` / `undo_run` 四处共用它）。
+/// 这里是一份**手工副本**，由 `taskStatus.test.mjs` 解析后端源码逐字比对——
+/// 不要靠注释维系（曾因此让一条名为「与后端口径一致」的断言变成假护栏：后端新增终态名时
+/// 它照旧全绿，详见 `specs/008-context-card-summary/bugs/fake-guard-terminal-status.md`）。
+export const TERMINAL_RUN_STATUSES = ['done', 'error', 'cancelled', 'interrupted']
+const TERMINAL = new Set(TERMINAL_RUN_STATUSES)
 export const isTerminalRun = (status) => TERMINAL.has(status)
 
 /// 相对时间（秒级）：面板是「扫一眼最近发生了什么」的视图，绝对时间戳反而难读。

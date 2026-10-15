@@ -7,7 +7,11 @@
 // （例如对运行中的任务显示「重试」会造出两个并行任务），或状态显示成英文。
 
 import assert from 'node:assert/strict'
-import { RUN_STATUS, TASK_STATUS, statusMeta, isTerminalRun, agoText, oneLine, fileBadge } from './taskStatus.js'
+import { readFileSync } from 'node:fs'
+import {
+  RUN_STATUS, TASK_STATUS, statusMeta, isTerminalRun,
+  TERMINAL_RUN_STATUSES, agoText, oneLine, fileBadge,
+} from './taskStatus.js'
 
 const t = (name, fn) => {
   try {
@@ -42,8 +46,8 @@ t('空状态不崩且不显示 undefined', () => {
 
 // ---------------- isTerminalRun ----------------
 
-t('终态判定与后端口径一致', () => {
-  for (const s of ['done', 'error', 'cancelled', 'interrupted']) {
+t('终态判定与前端口径一致（本地一致性，非跨语言）', () => {
+  for (const s of TERMINAL_RUN_STATUSES) {
     assert.equal(isTerminalRun(s), true, `${s} 应为终态（可重试）`)
   }
   for (const s of ['pending', 'running']) {
@@ -54,6 +58,99 @@ t('终态判定与后端口径一致', () => {
 t('未知状态不算终态（保守：宁可不给重试按钮）', () => {
   assert.equal(isTerminalRun('whatever'), false)
   assert.equal(isTerminalRun(undefined), false)
+})
+
+// ---------------- 跨语言契约：后端是唯一事实源 ----------------
+//
+// 这段取代了原先那条**假护栏**（名为「终态判定与后端口径一致」，实际只是把同一份
+// 字面量又抄了一遍）：实测把后端 `is_terminal_status` 加上一个终态名后，它照旧全绿。
+// 详见 specs/008-context-card-summary/bugs/fake-guard-terminal-status.md。
+//
+// 做法与 `runChanges.test.mjs` / `storageStats.test.mjs` / `goalContract.test.mjs` 同源：
+// 解析 Rust 源码取真实集合，让不同步变成一条会 FAIL 的断言。
+//
+// 两条硬要求（见 `.coder/memory/代码质量基线.md` 铁律 6），缺一条就是新的假护栏：
+//   ① 解析失败必须 FAIL（断言数量下限）——否则正则失配 → 集合空 → 循环零次 → 永远绿；
+//   ② 兜底值当成失败——`statusMeta` 对未知状态回落「原样显示」，所以「有中文标签」
+//      必须同时排除「标签等于状态本身」。
+
+const RUNS_RS = new URL('../../crates/app/src/routes/runs.rs', import.meta.url)
+const DB_RS = new URL('../../crates/app/src/db/mod.rs', import.meta.url)
+const TASKS_RS = new URL('../../crates/app/src/tools/tasks/mod.rs', import.meta.url)
+
+/// 后端终态判据的唯一实现：`fn is_terminal_status(...) -> bool { matches!(status, "a" | "b" …) }`
+function backendTerminalStatuses() {
+  const src = readFileSync(RUNS_RS, 'utf8')
+  const at = src.indexOf('fn is_terminal_status')
+  assert.ok(at >= 0, '没找到 is_terminal_status —— 后端改名了，先确认这条守卫还守得住')
+  const m = src.slice(at).match(/matches!\(status,([^)]*)\)/)
+  assert.ok(m, '解析不到 matches! 集合：正则失配等于这条守卫失效，必须先修它')
+  const names = [...m[1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1])
+  assert.ok(names.length >= 4, `只解析到 ${names.length} 个终态名，断言已无意义: ${names}`)
+  return names.sort()
+}
+
+/// `Run` 的完整状态值域：后端 `db/mod.rs` 在 `struct Run` 上方那条生命周期注释里写明。
+/// 格式：`生命周期：pending → running → done | error | cancelled | interrupted（…）`
+function backendRunStatuses() {
+  const src = readFileSync(DB_RS, 'utf8')
+  const m = src.match(/生命周期：([^\n（(]+)/)
+  assert.ok(m, '解析不到 Run 生命周期注释 —— 后端改了注释写法，先确认这条守卫还守得住')
+  const names = [...m[1].matchAll(/[a-z_]{3,}/g)].map((x) => x[0])
+  assert.ok(names.length >= 4, `只解析到 ${names.length} 个 run 状态，断言已无意义: ${names}`)
+  return [...new Set(names)].sort()
+}
+
+/// 后台任务状态：后端 `tools/tasks/mod.rs` 在 `status` 字段注释里列出全集。
+/// 格式：`pub status: String, // running / completed / failed / killed / timed_out`
+function backendTaskStatuses() {
+  const src = readFileSync(TASKS_RS, 'utf8')
+  const m = src.match(/pub status: String,\s*\/\/\s*([^\n]+)/)
+  assert.ok(m, '解析不到 TaskInner.status 的取值注释 —— 后端改了写法，先确认这条守卫还守得住')
+  const names = [...m[1].matchAll(/[a-z_]{4,}/g)].map((x) => x[0])
+  assert.ok(names.length >= 4, `只解析到 ${names.length} 个后台任务状态，断言已无意义: ${names}`)
+  return [...new Set(names)].sort()
+}
+
+t('前端终态集合与后端 is_terminal_status 逐字相同（跨语言契约）', () => {
+  const backend = backendTerminalStatuses()
+  assert.deepStrictEqual(
+    [...TERMINAL_RUN_STATUSES].sort(), backend,
+    '后端终态集合变了：`frontend/src/taskStatus.js::TERMINAL_RUN_STATUSES` 必须同步' +
+    '（不同步的症状是「已结束的任务没有重试按钮」或「运行中的任务被当终态」）',
+  )
+})
+
+t('RUN_STATUS 覆盖后端全部 run 状态，且各有真中文标签（不得回落到状态名本身）', () => {
+  const backend = backendRunStatuses()
+  for (const s of backend) {
+    assert.ok(s in RUN_STATUS, `后端状态 ${s} 在前端 RUN_STATUS 里没有条目：面板会显示英文状态名`)
+    const { label } = RUN_STATUS[s]
+    assert.ok(label && label.trim().length > 0, `${s} 的标签是空的`)
+    assert.notEqual(label, s, `${s} 的「标签」就是状态名本身 —— 等于没做汉化`)
+    assert.match(label, /[\u4e00-\u9fa5]/, `${s} 的标签「${label}」不含中文`)
+  }
+})
+
+t('RUN_STATUS 不得有后端已不存在的死键（状态改名后必须同步）', () => {
+  const known = new Set(backendRunStatuses())
+  const dead = Object.keys(RUN_STATUS).filter((k) => !known.has(k))
+  assert.deepStrictEqual(
+    dead, [],
+    `RUN_STATUS 里有后端不存在的状态（改名后忘了同步，该条目永远不会命中）：${dead.join(', ')}`,
+  )
+})
+
+t('TASK_STATUS 覆盖后端全部后台任务状态，且各有真中文标签', () => {
+  const backend = backendTaskStatuses()
+  assert.deepStrictEqual(
+    Object.keys(TASK_STATUS).sort(), backend,
+    '后台任务状态集合与后端不一致（多写会在界面上出现永不命中的死键，少写会显示英文名）',
+  )
+  for (const [key, v] of Object.entries(TASK_STATUS)) {
+    assert.match(v.label, /[\u4e00-\u9fa5]/, `${key} 的标签「${v.label}」不含中文`)
+    assert.notEqual(v.label, key, `${key} 的「标签」就是状态名本身`)
+  }
 })
 
 // ---------------- agoText ----------------
