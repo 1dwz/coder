@@ -238,6 +238,41 @@ test('大小写与前后空白归一（模型常写 `Position : Fixed`）', () =
 })
 
 console.log('\nfinishCard: 收尾判据（必须与后端同口径）')
+
+// 跨语言契约（2026-10-15 补）：字段名 `ok` / `finished` 是**后端产物**，
+// 前端只是副本。此前这里只有手写 JSON 的断言 —— 实测把后端 `finish.rs` 成功返回里的
+// `"finished"` 改成 `"completed"` 后，本文件照旧全绿（假护栏）：真发生这种改名时，
+// 结论卡会**静默消失**（`isSuccessfulFinish` 恒 false，回落成普通工具行），
+// 而没有任何测试会红。做法与 runChanges / taskStatus / goalContract 同源：解析 Rust 源码。
+test('判据用到的字段名必须真的由后端产出（跨语言契约）', () => {
+  // `finish.rs::execute` 的成功分支是 `json!({ "ok": true, "finished": true, "summary": ... })`。
+  const m = FINISH_RS.match(/json!\(\{\s*"ok":\s*true,\s*"finished":\s*true,([^}]*)\}\)/)
+  assert.ok(m, '解析不到 finish.rs 成功返回的字段形状 —— 后端改了写法，先修这条守卫')
+  // 列出的字段名供人类核对；关键断言是下面两条（必须真有这两个字段）。
+  assert.match(m[0], /"ok"\s*:\s*true/, '成功结果必须带 ok:true')
+  assert.match(m[0], /"finished"\s*:\s*true/, '成功结果必须带 finished:true')
+  // 判据本身需要这两个字段同时为真 —— 用真实后端形状串回灌一次，确保不会「字段名对了但判据错」
+  assert.equal(isSuccessfulFinish('{"ok":true,"finished":true,"summary":""}'), true,
+    '后端真实成功形状必须被判为成功结束')
+  // 目标侧的同一形状（goal::execute_finish）也必须是成功结束，否则目标结论卡不渲染
+  assert.equal(isSuccessfulFinish(JSON.stringify({ ok: true, finished: true, goal: true, report: 'x' })), true,
+    'finish_goal 的成功形状必须被判为成功结束')
+  // 参数校验失败形状（只有 ok:false）必须**不**算成功 —— 否则空卡会把「没收尾」装成结论
+  assert.equal(isSuccessfulFinish('{"ok":false,"error":"summary 必须是字符串"}'), false)
+})
+
+test('后端两个 finish 工具的字段名与前端判据一致（改名即红）', () => {
+  // `agent/mod.rs::last_finish_summary` 是后端侧的同一判据（读 finished 与 ok 两个字段）。
+  const AGENT_RS = readFileSync(new URL('../../crates/app/src/agent/mod.rs', import.meta.url), 'utf8')
+  const at = AGENT_RS.indexOf('fn last_finish_summary')
+  assert.ok(at >= 0, '没找到 last_finish_summary —— 后端改名了，先修这条守卫')
+  const body = AGENT_RS.slice(at, at + 2000)
+  for (const field of ['finished', 'ok', 'summary']) {
+    assert.ok(body.includes(`"${field}"`),
+      `后端 last_finish_summary 不再读 "${field}"：前端 isSuccessfulFinish 的判据需要同步`)
+  }
+})
+
 test('只有 ok 与 finished 双真才算成功结束', () => {
   assert.equal(isSuccessfulFinish('{"ok":true,"finished":true,"summary":"x"}'), true)
   assert.equal(isSuccessfulFinish({ ok: true, finished: true }), true)
