@@ -1014,6 +1014,8 @@ export default function App() {
       setModeCurrent(null)
       // 定义没了，预览也要跟着消失（留着会显示一份已不存在的定义的读数）
       setModeEffective(null)
+      // 指令预览同理：它的 data 是上一次选中时拉的，删除后已无对象可刷新。
+      setPromptPreview(null)
       const where = r?.file || (scope === 'global' ? `<数据目录>/modes/${name}.md` : `.coder/modes/${name}.md`)
       setModeSaved(`已删除 ${where}`)
       // 被删的可能正是当前会话用的模式，输入框选择器的清单要跟着更新
@@ -1131,6 +1133,12 @@ export default function App() {
       const fresh = await getAgent(cwd, name, scope)
       setAgentCurrent(fresh)
       // 保存后立即重算预览：面板显示的必须是**刚落盘**那一份定义算出来的结果。
+      // 与模式侧（`loadModeEffective` 里那句）**必须同口径**：只算生效预览、不先作废指令预览，
+      // 就会把上一份 system 全文留在面板里 —— 而端点（`GET /api/prompt/preview`）
+      // 是**按已保存定义即时重算**的（2026-10-15 实测：保存前后 system 长度 48120 → 48138，
+      // 新增的那句立刻出现在返回值里），因此“不刷新”就是看到改前那份，
+      // 面板旁边还写着“保存成功”——用户会以为自己刚写的指令已经生效。
+      setPromptPreview(null)
       loadAgentEffective(name)
       const where = r?.file || (scope === 'global' ? `<数据目录>/agents/${name}.md` : `.coder/agents/${name}.md`)
       setAgentSaved(`已写入 ${where}，改动从下一个任务起生效`)
@@ -1158,6 +1166,9 @@ export default function App() {
       if (Array.isArray(r?.shadowed)) setAgentShadowed(r.shadowed)
       setAgentCurrent(null)
       setAgentEffective(null)
+      // 定义没了，指令预览也必须跟着消失（与模式侧同口径）：留着会显示一份已不存在的定义
+      // 算出来的 system 全文，而面板里那个「刷新」按钮会去拉一个 404 的名字。
+      setPromptPreview(null)
       const where = r?.file || (scope === 'global' ? `<数据目录>/agents/${name}.md` : `.coder/agents/${name}.md`)
       setAgentSaved(label ? `${label}：已删除 ${where}` : `已删除 ${where}`)
     } catch (e) {

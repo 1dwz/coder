@@ -251,6 +251,153 @@ try {
   await openTab('子代理')
   check('子代理分区仍列出 android-frida-expert', (await panelText()).includes('android-frida-expert'))
 
+  // 本轮修复的行为（真实交互，不只是读 DOM）：
+  // 「保存子代理后必须作废指令预览」——否则面板里仍是**改前那份** system 全文，
+  // 而它旁边就写着「保存成功」。
+  //
+  // ⚠️ 用**自建临时类型**验证，不动用户的真实定义文件（那会在中断时留下痕迹）：
+  // 新建一个空类型 → 刷新指令预览（拿到 system）→ 改正文 → 保存 → 断言预览已作废。
+  // 最后把临时类型删掉。
+  // 反向对照：去掉 App.jsx 里 saveAgentDef 的 setPromptPreview(null) → 本条必须红。
+  const TMP_AGENT = 'zz-domcheck-tmp-agent'
+  /// 清单是异步拉的（`settingsTab` 变化触发 `loadAgents`），必须轮询等行出现。
+  const waitAgentRow = async (name, timeoutMs = 9000) => {
+    const t0 = Date.now()
+    while (Date.now() - t0 < timeoutMs) {
+      const ok = await evaluate(`[...document.querySelectorAll('.modes-row .modes-row-title')]
+        .some((e) => e.textContent === ${JSON.stringify(name)})`)
+      if (ok) return 'ok'
+      await sleep(400)
+    }
+    return 'timeout'
+  }
+  const pickAgentRow = async (name) => await evaluate(`(() => {
+    const row = [...document.querySelectorAll('.modes-row')].find((r) =>
+      (r.innerText || '').includes(${JSON.stringify(name)}));
+    if (!row) return 'no-row';
+    const btn = [...row.querySelectorAll('button')].find((b) => (b.innerText || '').trim() === '编辑');
+    if (!btn) return 'no-edit-btn';
+    btn.click(); return 'ok';
+  })()`)
+  {
+    const tmpName = TMP_AGENT
+    const delTmp = async () => await evaluate(`(async () => {
+      try { const r = await fetch('/api/agents/' + ${JSON.stringify(tmpName)} + '?scope=global', { method: 'DELETE' }); return r.status; }
+      catch (e) { return 'err:' + e.message; }
+    })()`, true)
+    await delTmp()   // 先清一次，避免上轮残留干扰
+    await sleep(400)
+    // 直接经端点建一个最小定义（界面新建表单的字段多，本断言的目标是「保存后作废预览」）
+    const created = await evaluate(`(async () => {
+      const r = await fetch('/api/agents/' + ${JSON.stringify(tmpName)}, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ scope: 'global', description: 'dom-check 临时类型', instructions: '你是 dom-check 的临时子代理。' }),
+      });
+      return r.ok ? 'ok' : ('fail:' + r.status);
+    })()`, true)
+    check('子代理：能建一个临时类型（用于验证保存后作废预览）', created === 'ok', created)
+    // 重新进分区，让清单带上新类型
+    await openTab('模型')
+    await openTab('子代理')
+    const rowReady = await waitAgentRow(tmpName)
+    check('子代理：临时类型已出现在清单里', rowReady === 'ok', rowReady)
+    const picked = await pickAgentRow(tmpName)
+    await sleep(1900)
+    check('子代理：能选中该临时类型进编辑页',
+      picked === 'ok' && await evaluate('!!document.querySelector("textarea.modes-prompt")'), picked)
+    // 展开预面板 → 点刷新，让 App 真的持有一份 promptPreview。
+    //
+    // ⚠️ **必须先打开一个会话**：`/api/prompt/preview` 需要 `cwd`，而前端传的是
+    // `currentCwdRef`（＝当前会话的 cwd）。无会话时请求 400 → 面板本来就空 →
+    // 「保存后已作废」会恒真（假绿）。因此先记录环境前提，前提不成立就**明确报红**，
+    // 不许悄悄退化成恒真断言。
+    const sessionOpened = await evaluate(`(async () => {
+      // ⚙ 设置页是**全屏覆盖层**：它开着时侧栏不可点（click() 会派发但不会真的打开会话）。
+      // 因此先点「返回应用」关掉它，再点会话行。
+      const back = [...document.querySelectorAll('button')].find((x) => (x.innerText || '').includes('返回应用'));
+      if (back) back.click();
+      await new Promise((r) => setTimeout(r, 900));
+      if (document.querySelector('.settings-page')) return 'still-settings';
+      // 会话行根类名是 .session（sidebar.jsx::SessionRow）。
+      const row = [...document.querySelectorAll('.session-list .session')].find((e) => !/ws-gone/.test(e.className));
+      if (!row) return 'no-session-row';
+      row.click();
+      await new Promise((r) => setTimeout(r, 2600));
+      // 会话真的打开了才返回 ok（可观测：侧栏出现 active 行 + 聊天区有了输入框）
+      const active = !!document.querySelector('.session.active');
+      const composer = !!document.querySelector('textarea');
+      return active && composer ? 'opened' : ('not-open:' + active + '/' + composer);
+    })()`, true)
+    check('子代理：能打开一个会话（预览需要 cwd）', sessionOpened === 'opened', sessionOpened)
+    // 打开会话会关掉设置页，重新进去
+    await evaluate(`(() => {
+      const b = [...document.querySelectorAll('button')].find((x) => (x.innerText || '').includes('设置'));
+      if (b) b.click(); return !!b;
+    })()`)
+    await sleep(1600)
+    // 打开会话会把界面切回聊天页；重进设置页 → 子代理。
+    // ⚠️ 这里必须**确认已经回到设置页**再切分区，否则 openTab 点不到导航项（静默 no-row）。
+    const backToSettings = async () => {
+      if (await evaluate('!!document.querySelector(".settings-nav-item")')) return 'already'
+      await evaluate(`(() => {
+        const b = [...document.querySelectorAll('button')].find((x) => (x.innerText || '').includes('设置'));
+        if (b) b.click(); return !!b;
+      })()`)
+      await sleep(1600)
+      return await evaluate('!!document.querySelector(".settings-nav-item")') ? 'opened' : 'failed'
+    }
+    const s1 = await backToSettings()
+    await openTab('子代理')
+    const rowReady2 = await waitAgentRow(TMP_AGENT)
+    const picked2 = rowReady2 === 'ok' ? await pickAgentRow(TMP_AGENT) : 'no-row'
+    await sleep(1900)
+    check('子代理：打开会话后仍能进编辑页（预览才可能读到数据）', picked2 === 'ok', `${picked2} settings=${s1}`)
+    await evaluate(`(() => { const t = document.querySelector('.modes-prompt-preview .modes-effective-toggle'); if (t) t.click(); return !!t })()`)
+    await sleep(600)
+    const clicked = await evaluate(`(() => {
+      const b = [...document.querySelectorAll('.modes-prompt-preview button')].find((x) => (x.innerText || '').includes('刷新'));
+      if (!b) return 'no-btn';
+      b.click(); return 'ok';
+    })()`)
+    await sleep(2500)
+    // 环境前提：必须真的读到了 system（否则下面那条断言无意义）
+    const before = JSON.parse(await evaluate(`(() => JSON.stringify({
+      preLen: (() => { const p = document.querySelector('.modes-prompt-preview .modes-prompt-preview-body'); return p ? p.textContent.length : 0 })(),
+      text: (document.querySelector('.modes-prompt-preview') || {}).innerText || '',
+    }))()`))
+    check('子代理：指令预览读到了 system（后续断言的环境前提）', before.preLen > 0,
+      `preLen=${before.preLen} clicked=${clicked}`)
+
+    // 改正文（加一行）→ 点保存
+    const typed = await evaluate(`(() => {
+      const ta = document.querySelector('textarea.modes-prompt');
+      if (!ta) return 'no-textarea';
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(ta, ta.value + '\\n\\n补充一行。');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      return 'ok';
+    })()`)
+    await sleep(500)
+    const saved = await evaluate(`(() => {
+      const bar = document.querySelector('.modes-actions');
+      const b = bar && [...bar.querySelectorAll('button')].find((x) => (x.innerText || '').trim() === '保存');
+      if (!b) return 'no-btn';
+      if (b.disabled) return 'disabled';
+      b.click(); return 'ok';
+    })()`)
+    await sleep(3000)
+    const after = await evaluate(`(() => JSON.stringify({
+      preLen: (() => { const p = document.querySelector('.modes-prompt-preview .modes-prompt-preview-body'); return p ? p.textContent.length : 0 })(),
+      text: (document.querySelector('.modes-prompt-preview') || {}).innerText || '',
+    }))()`)
+    const parsed = JSON.parse(after)
+    check('子代理：保存后指令预览已作废（不留改前那份 system）',
+      parsed.preLen === 0 || /尚未读取|点「刷新」/.test(parsed.text),
+      JSON.stringify({ typed, saved, clicked, before: before.preLen, after: parsed.preLen, text: parsed.text.replace(/\s+/g, ' ').slice(0, 80) }))
+    const del = await delTmp()
+    check('子代理：临时类型已清理', del === 200 || del === 404, `delete=${del}`)
+  }
+
   const errs = await evaluate('window.__ERRS__ || []')
   check('全程零页面异常', errs.length === 0, JSON.stringify(errs))
   check('零 console.error', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))

@@ -306,6 +306,56 @@ t('模式分区不再自带预览实现（搬走的那份不得复活）', () =>
   }
 })
 
+t('两个分区的指令预览作废口径必须一致（否则一侧留下陈旧 system 全文）', () => {
+  // 真实缺陷（2026-10-15 发现并修）：模式侧与子代理侧代码近乎逐字同构，但「指令预览」
+  // （`promptPreview`，两分区共用同一份 state 与同一个面板）的作废点不对称：
+  //   模式侧：`setPromptPreview(null)` 在 `loadModeEffective` 里 → 选中与**保存**都会经它作废；
+  //   子代理侧：只在 `loadAgent`（选中）里 → **保存后不清**。
+  // 后果可观测：`GET /api/prompt/preview` 是按**已保存定义即时重算**的
+  // （实测：保存前后 48120 → 48138 字符，新写的那句立刻在返回值里），
+  // 所以「不刷新」＝ 面板里仍是**改前那份 system 全文**，而它旁边就写着“保存成功”。
+  //
+  // 本条用「三个入口都要作废」的形态断言堵住它（三个入口均为用户可见的切换点）：
+  // 选中、保存、删除。反向对照：把任一处的 setPromptPreview(null) 删掉，本条即红。
+  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  const lines = app.split(/\r?\n/)
+  const bodyOf = (name) => {
+    const at = lines.findIndex((l) => new RegExp(`(const|function)\\s+${name}\\b`).test(l))
+    assert.ok(at >= 0, `找不到函数：${name}`)
+    let depth = 0
+    for (let i = at; i < lines.length; i++) {
+      for (const ch of lines[i]) { if (ch === '{') depth++; else if (ch === '}') depth-- }
+      if (i > at && depth <= 0) return lines.slice(at, i + 1).join('\n')
+    }
+    return assert.fail(`函数体大括号不配对：${name}`)
+  }
+  // 保存：两侧都必须作废（**沿调用链判定**——模式侧那句在 `loadModeEffective` 里，
+  // 由 `saveMode` 调用它而生效；只查函数字面会把一条本来就对的路径报成红的）。
+  // 反向对照：把链上任一环的 `setPromptPreview(null)` 删掉，本条即红。
+  const reaches = (body) => {
+    if (/setPromptPreview\(null\)/.test(body)) return true
+    for (const callee of ['loadModeEffective', 'loadAgentEffective', 'loadMode', 'loadAgent']) {
+      if (body.includes(callee + '(') && /setPromptPreview\(null\)/.test(bodyOf(callee))) return true
+    }
+    return false
+  }
+  for (const [fn, why] of [['saveMode', '模式'], ['saveAgentDef', '子代理']]) {
+    assert.ok(reaches(bodyOf(fn)),
+      `${why}保存后必须作废指令预览（直接清或经被调函数清）：否则面板显示改前那份 system，而旁边写着“保存成功”`)
+  }
+  // 删除：两侧都必须作废（定义已不存在，旧全文没有可刷新的对象）
+  for (const [fn, why] of [['removeMode', '模式'], ['removeAgentDef', '子代理']]) {
+    assert.match(bodyOf(fn), /setPromptPreview\(null\)/,
+      `${why}删除后必须作废指令预览（留着会显示已不存在的定义的 system 全文）`)
+  }
+  // 选中：两条路径合起来必须覆盖两个分区（模式侧在 loadModeEffective、子代理侧在 loadAgent）
+  assert.ok(
+    /setPromptPreview\(null\)/.test(bodyOf('loadModeEffective'))
+    && /setPromptPreview\(null\)/.test(bodyOf('loadAgent')),
+    '选中路径必须作废指令预览（换模式/换类型后不得留下上一个的 system）',
+  )
+})
+
 let failed = 0
 for (const [name, fn] of cases) {
   try {
