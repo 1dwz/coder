@@ -50,6 +50,7 @@ import { applyInputInserted, pendingInsertMessage } from './insertStage.js'
 import { shouldClearSessionError } from './sessionScope.js'
 import { McpCard, PluginCard, PluginEditor, StorageCard } from './settingsCards.jsx'
 import { SettingsGeneral } from './settingsGeneral.jsx'
+import { SettingsGoal } from './settingsGoal.jsx'
 import { PurposeSection, DanglingSection, ModelLibraryList, ModelWizard, ModelDialog } from './settingsCardsModel.jsx'
 import {
   purposeRows, bindingsPayload, thinkingPayload, draftFromSettings, usageByModel,
@@ -3940,71 +3941,13 @@ export default function App() {
               />
             )}
 
-            {/* ---- 提问与目标分区：提问超时自动回应 + 长期目标轮数/提问时限 ----
-                三个数字都在**失焦时**落盘（`putSettingsNow`）：它们在输入框里敲一位就应该存在本地，
-                但每敲一位都 PUT 会造出一串无意义写入（而输入框里的值可能是「1」，还没敲完）。
-                落盘后立即生效：提问超时在**下一次**提问的工具轮读取；目标轮数上限在**开启新目标**时快照；
-                目标内提问时限在目标轮的每次工具轮读取。 */}
+            {/* ---- 提问与目标分区（块已抽到 settingsGoal.jsx） ---- */}
             {settingsTab === 'goal' && (
-              <div className="settings-form">
-                <label>普通对话：提问超时（秒）</label>
-                <input
-                  type="number"
-                  min={10}
-                  max={86400}
-                  value={settings.ask_timeout_secs ?? 1800}
-                  onChange={(e) => setSettings({ ...settings, ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
-                  onBlur={(e) => putSettingsNow({ ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
-                />
-                <p className="hint">
-                  <code>ask_user_question</code> 等待用户作答的上限。超时即作废本次提问、由模型按自己的判断继续
-                  （并在交付说明里写明假设）。范围 10–86400 秒，默认 1800（30 分钟）。
-                </p>
-
-                <label>长期目标：轮数上限</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={500}
-                  value={settings.goal_max_turns ?? 50}
-                  onChange={(e) => setSettings({ ...settings, goal_max_turns: e.target.value === '' ? '' : Number(e.target.value) })}
-                  onBlur={(e) => putSettingsNow({ goal_max_turns: e.target.value === '' ? '' : Number(e.target.value) })}
-                />
-                <p className="hint">
-                  一个目标最多自动推进多少轮；达到上限仍未完成即判失败（可在报告里看到原因）。
-                  范围 1–500，默认 50。<b>开启目标时快照</b>，改这里不影响进行中的目标。
-                </p>
-
-                <label>长期目标：提问超时（秒）</label>
-                <input
-                  type="number"
-                  min={10}
-                  max={86400}
-                  value={settings.goal_ask_timeout_secs ?? 120}
-                  onChange={(e) => setSettings({ ...settings, goal_ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
-                  onBlur={(e) => putSettingsNow({ goal_ask_timeout_secs: e.target.value === '' ? '' : Number(e.target.value) })}
-                />
-                <p className="hint">
-                  目标轮是无人值守场景：目标是「开启后不管、等报告」。因此目标内提问用<b>更短</b>的超时，
-                  避免一个提问把整个目标卡住半小时。范围 10–86400 秒，默认 120（2 分钟）。
-                </p>
-
-                <label>长期目标：token 预算</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={1000000000}
-                  step={1000}
-                  value={settings.goal_token_budget ?? 0}
-                  onChange={(e) => setSettings({ ...settings, goal_token_budget: e.target.value === '' ? '' : Number(e.target.value) })}
-                  onBlur={(e) => putSettingsNow({ goal_token_budget: e.target.value === '' ? 0 : Number(e.target.value) })}
-                />
-                <p className="hint">
-                  一个目标允许消耗的 tokens 上限（真实 LLM usage 合计，含缓存读取前的输入总量）。
-                  两轮之间检查，耗尽即判失败。<b>0 = 不设限</b>（默认）；<b>开启目标时快照</b>，
-                  改这里不影响进行中的目标。目标条展开后显示「tokens 已用/预算」。
-                </p>
-              </div>
+              <SettingsGoal
+                settings={settings}
+                setSettings={setSettings}
+                putSettingsNow={putSettingsNow}
+              />
             )}
             </div>
           </section>

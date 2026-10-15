@@ -202,8 +202,23 @@ try {
   check('通用分区：局域网卡片在场', g.text.includes('局域网') || g.text.includes('访问口令'))
 
   await openTab('提问与目标')
-  const goal = await panelText()
-  check('提问与目标分区文案', goal.includes('提问') || goal.includes('目标'))
+  const goalPanel = JSON.parse(await evaluate(`(() => {
+    const p = document.querySelector('.settings-panel');
+    return JSON.stringify({
+      text: (p ? p.innerText : '').replace(/\\s+/g, ' ').trim(),
+      numberInputs: p ? p.querySelectorAll('input[type=number]').length : 0,
+    });
+  })()`))
+  // 该分区 2026-10-15 抽成 settingsGoal.jsx：四个数字输入必须都在，且文案逐字不变
+  check('提问与目标：四个数字输入', goalPanel.numberInputs === 4, `numberInputs=${goalPanel.numberInputs}`)
+  for (const s of ['普通对话：提问超时（秒）', '长期目标：轮数上限', '长期目标：提问超时（秒）',
+    '长期目标：token 预算']) {
+    check(`提问与目标文案「${s}」`, goalPanel.text.includes(s))
+  }
+  // 「无 markdown 记号」的**渲染侧**证据：用户看到的正文里不得有字面 ** 或反引号
+  check('提问与目标：渲染文本无字面 markdown 记号',
+    !goalPanel.text.includes('**') && !goalPanel.text.includes('`'),
+    goalPanel.text.slice(0, 80))
 
   await openTab('模式')
   check('模式分区列出 自定义 + 内置', (await panelText()).includes('自定义') && (await panelText()).includes('内置'))

@@ -264,15 +264,19 @@ t('目标条：「本轮进行中」活性标记由 busy 驱动，且详情可�
 t('设置页「提问与目标」的提示不得把 markdown 记号当正文', () => {
   // 实测过的真实缺陷：`**开启目标时快照**` 与反引号包含的标识符在 JSX 文本里
   // 是**字面字符**，用户看到的是满屏星号与反引号。反向对照：把加粗记号写回去，本条即红。
-  const src = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
-  const i = src.indexOf("settingsTab === 'goal' &&")
-  assert.ok(i > 0, 'App.jsx 里找不到「提问与目标」分区（分区改名时请同步本条）')
-  const j = src.indexOf('\n            )}', i)
-  assert.ok(j > i, '「提问与目标」分区的结束位置找不到')
-  const block = stripComments(src.slice(i, j))
+  //
+  // ⚠️ 该分区 2026-10-15 抽成 `settingsGoal.jsx`（App.jsx 里只剩组件调用）——
+  // 断言随之指向新文件。**长度门槛必须保留**：它防的是「片段取空 → 两条否定断言恒真」
+  // 这种假绿（搬迁当天正是它先报红，才发现断言还读着旧文件）。
+  const src = readFileSync(new URL('./settingsGoal.jsx', import.meta.url), 'utf8')
+  const block = stripComments(src)
   assert.ok(block.length > 400, `分区片段取得过短（${block.length} 字符），断言会变成假绿`)
   assert.doesNotMatch(block, /\*\*/, '提示里出现字面星号加粗：JSX 文本不解析 markdown')
   assert.doesNotMatch(block, /`/, '提示里出现反引号：换成 <code> 标签')
+  // 顺带钉住「它确实还挂在设置页上」：App.jsx 必须渲染这个组件（搬走 ≠ 断开）
+  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  assert.match(app, /settingsTab === 'goal'[\s\S]{0,200}?<SettingsGoal/,
+    'App.jsx 必须在 goal 分区渲染 <SettingsGoal（否则整个分区消失）')
 })
 
 t('【P1】可恢复判据：只有未达成终态（已停止/失败/已受阻）——已达成不是可恢复状态', () => {
