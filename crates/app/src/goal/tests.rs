@@ -1213,6 +1213,99 @@ fn token预算设置解析与快照() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 开启目标时必须**带上用户选的模式**（2026-10-15 用户报的缺陷：
+/// 「用 goal 会强制切换为默认 mode，我想用的是自定义 mode」）。
+///
+/// 旧实现硬编码 `resolve_with_lock(None, locked)`：首轮 run 的 system 是默认模式的，
+/// 而且这一下就把**会话锁死**为默认全能力（此后普通任务也跟着错）。
+///
+/// 判据分三层（缺一层就会看着「没改」）：
+///   ① 未锁定的会话 + 传具体模式 → 首轮 run.mode = 该模式，且会话锁定值也是它；
+///   ② 不传模式（None）→ 保持旧行为：锁为默认全能力（那些不传的调用点语义不变）；
+///   ③ 已锁定的会话 + 传**不同**模式 → 报错（与 `POST /api/chat` 同口径，不静默忽略）。
+#[test]
+fn 开启目标带上用户选的模式_并锁为该模式() {
+    let (state, dir) = state_and_dir("goal-mode-selection");
+
+    // ① 未锁定 + 显式 minimal → 首轮 run 用它，且会话锁成它
+    let sid = new_session(&state, ".");
+    let g =
+        scoped(|| start_with_budget(&state, &sid, "做事", None, None, Some("minimal")).unwrap());
+    let run_id = g.current_run_id.clone().unwrap();
+    let run = state.db.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(
+        run.mode.as_deref(),
+        Some("minimal"),
+        "首轮 run 必须跑在用户选的模式上（旧缺陷：硬编码 None → 默认全能力）"
+    );
+    let lock = state
+        .db
+        .session_mode_lock(&sid)
+        .unwrap()
+        .expect("开启目标后会话应已锁定");
+    assert!(lock.0, "开启目标会把会话锁住（与 POST /api/chat 同口径）");
+    assert_eq!(
+        lock.1.as_deref(),
+        Some("minimal"),
+        "锁定值必须是用户选的模式（旧缺陷：锁成了默认全能力，此后普通任务也跟着跑错模式）"
+    );
+
+    // ② 不传模式 → 旧行为：锁为默认全能力
+    let sid2 = new_session(&state, ".");
+    let g2 = scoped(|| start_with_budget(&state, &sid2, "做事", None, None, None).unwrap());
+    let run2 = state
+        .db
+        .get_run(g2.current_run_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run2.mode, None,
+        "不传模式 = 默认全能力（既有调用点的语义不得变）"
+    );
+
+    // ③ 已锁定 + 传不同模式 → 报错（不得静默忽略，否则用户以为切换生效了）
+    let sid3 = new_session(&state, ".");
+    scoped(|| start_with_budget(&state, &sid3, "第一件事", None, None, Some("minimal")).unwrap());
+    // 先把首轮结束掉（否则「已有进行中的目标」先拦下，测不到模式冲突）
+    // ——这里直接换成另一个**新会话但预先锁定**的场景，避免依赖 run 收尾
+    let sid4 = new_session(&state, ".");
+    state.db.lock_session_mode(&sid4, Some("minimal")).unwrap();
+    let err = scoped(|| start_with_budget(&state, &sid4, "做事", None, None, Some("plan")))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("模式") || err.contains("锁定"),
+        "已锁定的会话传不同模式必须报错（与 POST /api/chat 同口径），实际：{err}"
+    );
+
+    // 同值重传不算冲突（用户没改模式，goal 应该能开）
+    let sid5 = new_session(&state, ".");
+    state.db.lock_session_mode(&sid5, Some("minimal")).unwrap();
+    let g5 = scoped(|| start_with_budget(&state, &sid5, "做事", None, None, Some("minimal")));
+    assert!(
+        g5.is_ok(),
+        "已锁定会话传**相同**模式不得报错：{:?}",
+        g5.err().map(|e| e.to_string())
+    );
+
+    // ④ 非法模式名必须被拦下（2026-10-15 实测发现的缺口）：
+    // `resolve_with_lock` 只比字符串、不做名字校验，因此必须靠 `RunMode::parse_requested`
+    // 先拦一道（与 `routes::chat` 同一顺序）。漏了它，`/goal` 能带任意模式名开跑，
+    // 而那次任务实际拿到的能力与用户以为的不一致（与「被切成默认 mode」同一类失败）。
+    for bad in ["这个模式不存在", "plan"] {
+        let sid6 = new_session(&state, ".");
+        let err = scoped(|| start_with_budget(&state, &sid6, "做事", None, None, Some(bad)))
+            .err()
+            .map(|e| e.to_string());
+        assert!(
+            err.is_some(),
+            "非法模式名 {bad:?} 必须被拒（旧缺口：直接放行）"
+        );
+    }
+
+    let _ = dir;
+}
+
 /// 开启目标时可按**本目标**显式覆盖全局预算（trae create_goal 的 token_budget 参数）。
 #[test]
 fn 开启目标时token预算可按目标覆盖且钳制() {
@@ -1222,7 +1315,7 @@ fn 开启目标时token预算可按目标覆盖且钳制() {
 
     // 显式小预算：覆盖全局
     let sid = new_session(&state, ".");
-    let g = scoped(|| start_with_budget(&state, &sid, "做事", None, Some(1000)).unwrap());
+    let g = scoped(|| start_with_budget(&state, &sid, "做事", None, Some(1000), None).unwrap());
     assert_eq!(g.token_budget, 1000, "显式预算必须覆盖全局设置");
 
     // 超上限：钳到 TOKEN_BUDGET_LIMIT（不报错，实际生效值在返回行里）
@@ -1234,6 +1327,7 @@ fn 开启目标时token预算可按目标覆盖且钳制() {
             "做事",
             None,
             Some(TOKEN_BUDGET_LIMIT as i64 + 1),
+            None,
         )
         .unwrap()
     });
@@ -1241,15 +1335,15 @@ fn 开启目标时token预算可按目标覆盖且钳制() {
 
     // 0/负数：不设限（即使全局设置非零，显式 0 是有意为之）
     let sid3 = new_session(&state, ".");
-    let g3 = scoped(|| start_with_budget(&state, &sid3, "做事", None, Some(0)).unwrap());
+    let g3 = scoped(|| start_with_budget(&state, &sid3, "做事", None, Some(0), None).unwrap());
     assert_eq!(g3.token_budget, 0, "显式 0 表示不设限");
     let sid4 = new_session(&state, ".");
-    let g4 = scoped(|| start_with_budget(&state, &sid4, "做事", None, Some(-99)).unwrap());
+    let g4 = scoped(|| start_with_budget(&state, &sid4, "做事", None, Some(-99), None).unwrap());
     assert_eq!(g4.token_budget, 0, "负数视为不设限");
 
     // None：回落全局设置快照（50000）
     let sid5 = new_session(&state, ".");
-    let g5 = scoped(|| start_with_budget(&state, &sid5, "做事", None, None).unwrap());
+    let g5 = scoped(|| start_with_budget(&state, &sid5, "做事", None, None, None).unwrap());
     assert_eq!(g5.token_budget, 50_000, "缺省覆盖时用全局设置");
 
     // 全局改设置不影响已开启目标（快照不变）
@@ -1270,7 +1364,7 @@ fn token预算耗尽时不再续跑() {
     scoped(|| {
         // 直接 start：首轮 run 已建（未产生 usage）；把首轮 run 置终态并写入 120 tokens 的
         // assistant 消息（created_at 在 goal 创建之后），supervise 应判预算耗尽。
-        let goal = start_with_budget(&state, &sid, "做事", None, None).unwrap();
+        let goal = start_with_budget(&state, &sid, "做事", None, None, None).unwrap();
         assert_eq!(goal.token_budget, 100, "预算开启时快照进 goal 行");
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
@@ -1305,7 +1399,7 @@ fn token预算计量含同期子代理消耗() {
     let sid = new_session(&state, ".");
     state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
     scoped(|| {
-        let goal = start_with_budget(&state, &sid, "做事", None, Some(100)).unwrap();
+        let goal = start_with_budget(&state, &sid, "做事", None, Some(100), None).unwrap();
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
         state.db.finish_run_or_log(&run_id, "done", None);
@@ -1355,7 +1449,7 @@ fn token预算不计goal创建前的子代理() {
     let sid = new_session(&state, ".");
     state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
     scoped(|| {
-        let goal = start_with_budget(&state, &sid, "做事", None, Some(100)).unwrap();
+        let goal = start_with_budget(&state, &sid, "做事", None, Some(100), None).unwrap();
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
         state.db.finish_run_or_log(&run_id, "done", None);
@@ -1736,7 +1830,7 @@ fn 恢复后用量计量自恢复时刻起算() {
     state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
     scoped(|| {
         // 第一周期：首轮产生 120 tokens → supervise 判预算耗尽 failed
-        let goal = start_with_budget(&state, &sid, "做事", None, None).unwrap();
+        let goal = start_with_budget(&state, &sid, "做事", None, None, None).unwrap();
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
         state.db.finish_run_or_log(&run_id, "done", None);
@@ -1912,7 +2006,7 @@ fn 恢复轮的提示词带上周期结局且要求不重复劳动() {
             remove(&state, &gid).unwrap();
         }
         // 对照：全新开启的目标首轮提示词**不含**恢复语义（证明恢复走的是另一条提示词）
-        let fresh = start_with_budget(&state, &sid, "把功能做完", None, None).unwrap();
+        let fresh = start_with_budget(&state, &sid, "把功能做完", None, None, None).unwrap();
         let fresh_run = state
             .db
             .get_run(fresh.current_run_id.as_deref().unwrap())

@@ -354,16 +354,23 @@ export const getPromptPreview = (kind, name, cwd, opts = {}) => {
 }
 
 /// 开启长期目标（goal）：后端创建 goal + 首轮 run 并立即后台执行。
-/// `{ objective, done_when?, token_budget? }`；token_budget 缺省时用全局设置快照，
+/// `{ objective, done_when?, token_budget?, mode? }`；token_budget 缺省时用全局设置快照，
 /// 传数字则按本目标指定（0=不设限）。返回 goal 记录（含 id/status/turns/max_turns/token_budget）。
+///
+/// **`mode` 必须传**（2026-10-15 修，用户报的缺陷）：goal 首轮也是一次任务提交，
+/// 与会话锁定同一口径——未锁定的会话用它锁成用户选的那个模式。
+/// 旧实现不传（后端回落 `None` = 默认全能力），于是「用 /goal 会强制切换成默认 mode，
+/// 用户想用的自定义 mode 被丢弃」：首轮 run 的 system 是默认模式的、并把会话锁死为它。
+/// 会话已有锁定值时后端一律用锁定值（传不同值会 409，与 `POST /api/chat` 同口径）。
 /// 会话已有进行中的目标 / 会话忙 / 会话不存在 → 抛错（原文可显示）。
-export const startGoal = (sessionId, objective, doneWhen, tokenBudget) =>
+export const startGoal = (sessionId, objective, doneWhen, tokenBudget, mode) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`, {
     method: 'POST',
     body: JSON.stringify({
       objective,
       done_when: doneWhen || null,
       ...(tokenBudget == null ? {} : { token_budget: tokenBudget }),
+      ...(mode ? { mode } : {}),
     }),
   })
 

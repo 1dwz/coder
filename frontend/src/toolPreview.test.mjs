@@ -318,11 +318,14 @@ t('两个分区的指令预览作废口径必须一致（否则一侧留下陈�
   // 本条用「三个入口都要作废」的形态断言堵住它（三个入口均为用户可见的切换点）：
   // 选中、保存、删除。反向对照：把任一处的 setPromptPreview(null) 删掉，本条即红。
   //
-  // ⚠️ **符号住在哪个文件要显式给出**（2026-10-15 加）：子代理侧那三个 handler
-  // 已随状态簇搬进 `useAgents.js`（hook）；只读 App.jsx 会找不到函数而报红——
-  // 那是「搬迁迫使你决定断言指向哪」的预期行为，不是守卫坏了。
+  // ⚠️ **符号住在哪个文件要显式给出**：
+  //   - 模式侧那三个 handler 已随状态簇搬进 `useModes.js`（hook）；
+  //   - 子代理侧同理在 `useAgents.js`；
+  //   - `loadPromptPreview`（两分区共用的预览拉取）留在 App.jsx（它操作的全是宿主持有的
+  //     共享 state）。
+  // 只读 App.jsx 会找不到函数而报红——那是「搬迁迫使你决定断言指向哪」的预期行为。
   const files = {
-    mode: readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'),
+    mode: readFileSync(new URL('./useModes.js', import.meta.url), 'utf8'),
     agent: readFileSync(new URL('./useAgents.js', import.meta.url), 'utf8'),
   }
   const linesOf = { mode: files.mode.split(/\r?\n/), agent: files.agent.split(/\r?\n/) }

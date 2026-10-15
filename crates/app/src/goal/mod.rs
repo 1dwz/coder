@@ -698,28 +698,46 @@ fn resume_prompt(
 /// 开启目标，可选按**本目标**覆盖 token 预算（对齐 trae `create_goal(objective, token_budget?)`：
 /// `None` → 读全局设置快照；`Some(v)` → 本目标显式指定，0/负数 = 不设限）。
 ///
-/// 模式与会话锁定同 `POST /api/chat` 的口径：goal 首轮也是一次任务提交，
-/// 未锁定的会话在此时锁定为默认全能力（此后普通任务与 goal 轮都用同一锁定值）。
+/// `requested_mode` = 本目标首轮要用的模式（与会话锁定同一口径，等价于
+/// `POST /api/chat` 的 `mode` 字段）：未锁定的会话用它锁成该模式；已锁定的会话
+/// 一律用锁定值，传了不同值 → 报错（不静默忽略）。`None` = 不指定。
+///
+/// **为什么不能硬编码 `None`**（2026-10-15 修，用户报的缺陷）：那样会把
+/// 「用 /goal 开启目标」变成一次「把会话锁成默认全能力」的操作——用户选的自定义模式
+/// 被丢弃，且此后该会话的所有任务（含目标推进轮）都跑在默认模式下。
 pub fn start_with_budget(
     state: &SharedState,
     session_id: &str,
     objective: &str,
     done_when: Option<&str>,
     token_budget_override: Option<i64>,
+    requested_mode: Option<&str>,
 ) -> anyhow::Result<Goal> {
     ensure_schema(&state.db)?;
     if active_for_session(&state.db, session_id).is_some() {
         anyhow::bail!("该会话已有进行中的长期目标；请先等待完成或停止它");
     }
     let _session = state.db.get_session(session_id)?.context("会话不存在")?;
+    // 模式解析：**先过请求侧严格校验，再过会话级锁定**（与 `routes::chat` 同一顺序，不可颠倒）。
+    //
+    // 为什么 goal 也必须做这一步（2026-10-15 实测发现）：`resolve_with_lock` **只比字符串**，
+    // 不做任何名字校验——它放行 `plan`（内部回退模式，不由人选）以及根本不存在的模式名。
+    // `routes::chat` 靠 `RunMode::parse_requested` 先拦一道（非法/被禁用 → 400），
+    // goal 原先漏了它：`/goal` 能带一个非法模式名开跑。
+    let requested = crate::run_mode::RunMode::parse_requested(
+        &_session.cwd,
+        requested_mode.map(str::trim).filter(|s| !s.is_empty()),
+    )
+    .map_err(anyhow::Error::msg)?;
     // 会话级锁定：与 `routes::chat` 同一口径——已锁定则沿用锁定值（goal 首轮不能改模式），
-    // 未锁定则锁为默认全能力。`session_mode_lock` 返回 `(locked, value)`，`resolve_with_lock`
-    // 要的是「锁定的值」，故取 `Some(value)`；未锁定传 `None`（它会返回 `lock_to` 要写）。
+    // 未锁定则用**请求里的模式**并把它作为锁定值写回（缺省 = 默认全能力）。
+    // `session_mode_lock` 返回 `(locked, value)`，`resolve_with_lock` 要的是「锁定的值」。
     let locked = match state.db.session_mode_lock(session_id)? {
         Some((true, value)) => Some(value),
         _ => None,
     };
-    let resolved = crate::modes::resolve_with_lock(None, locked).map_err(anyhow::Error::msg)?;
+    let resolved =
+        crate::modes::resolve_with_lock(requested.as_db(), locked).map_err(anyhow::Error::msg)?;
     if let Some(value) = &resolved.lock_to {
         state.db.lock_session_mode(session_id, value.as_deref())?;
     }
@@ -1443,6 +1461,14 @@ struct StartGoalReq {
     /// 本目标的 token 预算覆盖；缺省/null → 用全局设置快照；0/负数 → 不设限。
     #[serde(default)]
     token_budget: Option<i64>,
+    /// 本次目标**首轮要用的模式**（与 `POST /api/chat` 的 `mode` 同口径）。
+    ///
+    /// 为什么必须有（2026-10-15 修，用户报的缺陷）：旧实现硬编码 `None`，
+    /// 于是「用 /goal 会强制切换成默认 mode，用户想用的自定义 mode 被丢弃」——
+    /// 首轮 run 的 system 是默认模式的，而且这一下就把**会话锁死**为默认全能力
+    /// （后续普通任务也跟着错）。缺省/null = 不指定（由锁定值/默认决定）。
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 async fn start_handler(
@@ -1470,6 +1496,7 @@ async fn start_handler(
         objective,
         req.done_when.as_deref(),
         req.token_budget,
+        req.mode.as_deref(),
     ) {
         Ok(goal) => (StatusCode::CREATED, Json(goal)).into_response(),
         // 「会话不存在 / 已有目标 / 会话忙」都是可解释的用户态错误，原文回给客户端。
@@ -1477,6 +1504,16 @@ async fn start_handler(
             let msg = format!("{e:#}");
             if msg.contains("会话不存在") {
                 crate::routes::error_response(StatusCode::NOT_FOUND, msg)
+            } else if msg.contains("模式") {
+                // 「已锁定会话收到不同模式」→ 409（与 `POST /api/chat` 的 resolve_with_lock 分流同口径）；
+                // 而「非法模式名 / 被禁用」也含「模式」字样——两者分别对应 409 与 400。
+                // 判据：锁定冲突的文案里必有「已在前一个任务时锁定为」。
+                let code = if msg.contains("已在前一个任务时锁定为") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                crate::routes::error_response(code, msg)
             } else {
                 crate::routes::error_response(StatusCode::CONFLICT, msg)
             }

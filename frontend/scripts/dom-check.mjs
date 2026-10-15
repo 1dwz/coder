@@ -118,6 +118,8 @@ try {
   const consoleErrors = []
   const pageErrors = []
   client.on('Runtime.consoleAPICalled', (p) => {
+    // 拼全部参数（React 的「重复 key」警告把 componentStack 放在**第二个参数**，
+    // 只取第一个的话定位不到是哪个列表）。
     if (p.type === 'error') consoleErrors.push((p.args || []).map((a) => a.value ?? a.description ?? '').join(' '))
   })
   client.on('Runtime.exceptionThrown', (p) => {
@@ -477,7 +479,7 @@ try {
 
   const errs = await evaluate('window.__ERRS__ || []')
   check('全程零页面异常', errs.length === 0, JSON.stringify(errs))
-  check('零 console.error', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
+  check('零 console.error', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | ').slice(0, 900))
   const fatal = pageErrors.filter((e) => !/ResizeObserver|Script error/i.test(e))
   check('零 pageErrors', fatal.length === 0, fatal.slice(0, 2).join(' | '))
 } catch (e) {
