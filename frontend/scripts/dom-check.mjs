@@ -398,6 +398,83 @@ try {
     check('子代理：临时类型已清理', del === 200 || del === 404, `delete=${del}`)
   }
 
+  // ── 聊天主界面：消息序列在 F5 前后必须一致 ─────────────────────────────
+  //
+  // 这是 7x24 规则里的硬要求（「流式期渲染顺序必须与 F5 后的 DB 重建一致，权威基准是 DB」），
+  // 但在本轮之前**只有静态单测守着算法**，从未在真实会话上量过。
+  // 判据：把 `.messages-inner` 的直接子项按顺序读成「(类型 | 前 40 字)」序列，
+  // F5 后重读一遍，两者必须逐项相同。
+  //
+  // 为什么用「类型 + 首段文字」而不是只读 id：前者能同时抓住「顺序错」与
+  // 「同一位置换成了别的内容」（只读 class 会漏掉后者）。
+  //
+  // ⚠️ **正在跑的任务会让序列合法地变化**：工具行带着「运行中 · 6s」这类**计时文案**，
+  // 两次读取相隔几秒时它必然不同（实测线上同一位置 `运行中 · 6s` vs `运行中 · 8s`）。
+  // 那是真读数在变，不是顺序错——不归一化就会在会话忙时**假红**（本轮实测碰到过）。
+  // 判据只关心「顺序 + 每项是什么」，所以把计时/耗时片段归一；其余文字照比，
+  // 仍能抓到「同一位置换成了别的内容」。
+  const STABLE = (s) => String(s)
+    .replace(/运行中\s*·\s*\d+s/g, '运行中 · Ns')
+    .replace(/·\s*\d+(?:\.\d+)?s\b/g, '· Ns')
+    .replace(/\b\d+ms\b/g, 'Nms')
+  const readSeq = async () => await evaluate(`(() => {
+    const inner = document.querySelector('.messages-inner');
+    if (!inner) return JSON.stringify({ n: 0, seq: [], why: 'no-inner' });
+    const out = [];
+    for (const e of inner.children) {
+      const c = (e.className || '').toString();
+      const kind = /msg-user/.test(c) ? 'user'
+        : /msg-assistant/.test(c) ? 'assistant'
+        : /tool/.test(c) ? 'tool'
+        : /summary-card/.test(c) ? 'summary'
+        : /conclusion-card/.test(c) ? 'conclusion'
+        : 'other:' + (c.split(' ')[0] || e.tagName);
+      out.push(kind + '|' + (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40));
+    }
+    return JSON.stringify({ n: out.length, seq: out });
+  })()`)
+  /// 读一次并归一化易变片段（计时/耗时）——见上面那段说明。
+  const readStableSeq = async () => {
+    const r = JSON.parse(await readSeq())
+    return { n: r.n, seq: (r.seq || []).map(STABLE) }
+  }
+  {
+    // 设置页是全屏覆盖层：先退出去才能点会话行。
+    await evaluate(`(() => {
+      const back = [...document.querySelectorAll('button')].find((x) => (x.innerText || '').includes('返回应用'));
+      if (back) back.click(); return !!back;
+    })()`)
+    await sleep(1200)
+    const opened = await evaluate(`(async () => {
+      const rows = [...document.querySelectorAll('.session-list .session')].filter((e) => !/ws-gone/.test(e.className));
+      if (!rows.length) return 'no-sessions';
+      rows[0].click();
+      await new Promise((r) => setTimeout(r, 5500));
+      return document.querySelector('.messages-inner') ? 'ok' : 'no-inner';
+    })()`, true)
+    check('聊天：能打开一个会话并渲染消息区', opened === 'ok', opened)
+    await sleep(1500)
+    const before = await readStableSeq()
+    check('聊天：消息区有内容（不是空壳）', before.n > 0, `n=${before.n}`)
+    // F5（localStorage 记着当前会话，会自动回来并走 DB 重建）
+    await client.send('Page.navigate', { url: BASE }, sessionId)
+    await sleep(9000)
+    const afterR = await readStableSeq()
+    const same = JSON.stringify(before.seq) === JSON.stringify(afterR.seq)
+    let diff = ''
+    if (!same) {
+      const n = Math.max(before.seq.length, afterR.seq.length)
+      for (let i = 0, shown = 0; i < n && shown < 3; i++) {
+        if (before.seq[i] !== afterR.seq[i]) {
+          diff += ` #${i}: 「${before.seq[i] || '<无>'}」vs「${afterR.seq[i] || '<无>'}」`
+          shown++
+        }
+      }
+    }
+    check('聊天：消息序列 F5 前后逐项一致（权威基准＝DB）', same,
+      same ? `${before.n} 项` : `前=${before.n} 后=${afterR.n}${diff}`)
+  }
+
   const errs = await evaluate('window.__ERRS__ || []')
   check('全程零页面异常', errs.length === 0, JSON.stringify(errs))
   check('零 console.error', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
