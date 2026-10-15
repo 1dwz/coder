@@ -29,6 +29,7 @@ mod hot_reload;
 mod identity;
 mod llm;
 mod mcp;
+mod memory;
 mod model_catalog;
 mod modes;
 mod paths;

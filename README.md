@@ -88,7 +88,7 @@ docs/                          面向人的文档；索引与分层职责见 doc
                                + templates/（模板，项目拥有）
 specs/                         特性规范：spec.md / plan.md / tasks.md（本仓自己的）
 .coder/rules/                  规则（祈使句，每轮注入）
-.coder/memory/                 跨会话事实缓存（只注入文件名）；archive/ 存历史转录
+.coder/memory/                 跨会话事实缓存（提示词里只注入介绍行，正文按需读）；archive/ 存历史转录
 .coder/agents/                 本仓自定义子代理类型（如 reviewer）
 .coder/modes/                  本仓自定义运行模式（项目级；全局层在数据目录 modes/）
 ```

@@ -1288,11 +1288,12 @@ async fn run_exec(
                         run = %sink.run_id(),
                         "环境段未能就地替换，改为整份重渲染 system（模型事实须与本轮请求一致）"
                     );
+                    let definition = mode.definition(&cwd);
                     let template = match system_override {
                         Some(t) => t.to_string(),
-                        None => mode_template(&cwd, &mode),
+                        None => mode_template(&cwd, &mode, definition.as_ref()),
                     };
-                    render_template(&cwd, &template, Some(&model_identity))
+                    render_template(&cwd, &template, Some(&model_identity), definition.as_ref())
                 });
                 if let Some(first) = messages.first_mut() {
                     first.content = Some(text);
@@ -3292,8 +3293,11 @@ pub async fn build_system_prompt(
     model_identity: Option<&crate::settings::ModelIdentity>,
     tool_limit: Option<&[String]>,
 ) -> (String, String) {
-    let template = mode_template(cwd, mode);
-    let system = render_template(cwd, &template, model_identity);
+    // 模式定义只解析一次：提示词模板与记忆库的**模式层**目录都从它推出（模式容器），
+    // 不在两处各扫一遍模式目录。
+    let definition = mode.definition(cwd);
+    let template = mode_template(cwd, mode, definition.as_ref());
+    let system = render_template(cwd, &template, model_identity, definition.as_ref());
     let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
     (system, context)
 }
@@ -3301,16 +3305,27 @@ pub async fn build_system_prompt(
 /// 把指令模板渲染成 system 全文：替换两个占位符（`{{env}}` / `{{project_context}}`），
 /// 模板没写的那段由 [`crate::prompt_render::fill`] 补在正文之后。
 ///
-/// **唯一实现**：[`build_system_prompt`] 与 [`build_system_prompt_with_override`] 共用它，
-/// 因此「预览 == 实际下发」不需要两处保持同步。
+/// **唯一实现**：[`build_system_prompt`]、[`build_system_text`] 与
+/// [`build_system_prompt_with_override`] 共用它，因此「预览 == 实际下发」不需要两处保持同步。
+///
+/// `definition` 是**已解析的模式定义**（调用方解析一次后传来）：记忆库的**模式层**目录由它的
+/// `file`（容器里的 `mode.md`）推出，见 [`crate::memory::collect`]。内置模式无落盘定义 →
+/// 传 `None`，此时模式层不存在（只有工作区层与全局层）。
 fn render_template(
     cwd: &str,
     template: &str,
     model_identity: Option<&crate::settings::ModelIdentity>,
+    definition: Option<&crate::modes::Mode>,
 ) -> String {
     let env = crate::prompt_render::env_text(cwd, model_identity);
     let rules = crate::rules::collect(cwd);
-    let project_context = crate::rules::render_for_prompt(&rules);
+    let memory = crate::memory::collect(
+        cwd,
+        definition
+            .and_then(|m| m.file.as_deref())
+            .map(std::path::Path::new),
+    );
+    let project_context = crate::rules::render_project_context(&rules, &memory);
     crate::prompt_render::fill(template, &env, &project_context)
 }
 
@@ -3437,7 +3452,9 @@ pub fn build_system_text(
     mode: &crate::run_mode::RunMode,
     model_identity: Option<&crate::settings::ModelIdentity>,
 ) -> String {
-    render_template(cwd, &mode_template(cwd, mode), model_identity)
+    let definition = mode.definition(cwd);
+    let template = mode_template(cwd, mode, definition.as_ref());
+    render_template(cwd, &template, model_identity, definition.as_ref())
 }
 
 /// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它（**子代理类型自己的
@@ -3459,11 +3476,12 @@ pub async fn build_system_prompt_with_override(
     system_override: Option<&str>,
     tool_limit: Option<&[String]>,
 ) -> (String, String) {
+    let definition = mode.definition(cwd);
     let template = match system_override {
         Some(t) => t.to_string(),
-        None => mode_template(cwd, mode),
+        None => mode_template(cwd, mode, definition.as_ref()),
     };
-    let system = render_template(cwd, &template, model_identity);
+    let system = render_template(cwd, &template, model_identity, definition.as_ref());
     let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
     (system, context)
 }
@@ -3473,8 +3491,13 @@ pub async fn build_system_prompt_with_override(
 /// 默认模式支持外部身份文件（`.coder/system.md` / `.pi/system.md` / 全局兜底）作为**模板前置内容**，
 /// 以及 `.coder/system_append.md` 等作为**末尾追加**——向后兼容旧的「自定义身份」用法；
 /// 其它模式一律使用其自身定义（内置 `resources/prompt/mode/*.md` 或工作区 `.md` 正文）。
-fn mode_template(cwd: &str, mode: &crate::run_mode::RunMode) -> String {
-    let prompt = mode.definition(cwd).map(|m| m.prompt).unwrap_or_default();
+/// `definition` 由调用方传入（同一次组装只解析一次模式定义，避免重复扫模式目录）。
+fn mode_template(
+    cwd: &str,
+    mode: &crate::run_mode::RunMode,
+    definition: Option<&crate::modes::Mode>,
+) -> String {
+    let prompt = definition.map(|m| m.prompt.clone()).unwrap_or_default();
     if !matches!(mode, crate::run_mode::RunMode::Default) {
         return prompt;
     }

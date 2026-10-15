@@ -11,6 +11,8 @@
 //! <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
 //! <数据目录>/agents/      子代理类型目录（每个类型一个 .md）
 //! <数据目录>/modes/       运行模式定义目录（容器布局：每个模式一个 <名>/mode.md；项目级 .coder/modes/ 覆盖同名）
+//! <数据目录>/rules/       全局规则（与工作区 .coder/rules/ 同一套 frontmatter，项目级同名覆盖它）
+//! <数据目录>/memory/      全局记忆库（跨工作区的事实缓存；只注入介绍行，正文按需 read_file）
 //! <数据目录>/system.md        全局默认身份文件
 //! <数据目录>/system_append.md 全局追加指令文件
 //! <数据目录>/autopilot/   无人值守产物
@@ -25,6 +27,7 @@
 //! <项目根>/.coder/system.md         项目级身份（优先级最高的身份载体）
 //! <项目根>/.pi/system.md            项目级身份（pi 兼容，`.coder/system.md` 缺失时兜底）
 //! <项目根>/.coder/rules/            项目级规则
+//! <项目根>/.coder/memory/           工作区记忆（**可能每会话重建**，见 `crate::memory`）
 //! <项目根>/.coder/modes/            项目级模式定义（容器布局 <名>/mode.md，覆盖同名全局）
 //! <项目根>/.coder/agents/           项目级子代理类型（每个类型一个 .md，不覆盖内置名）
 //! ```
@@ -159,6 +162,23 @@ pub fn system_append_path() -> PathBuf {
 /// 全局子代理定义目录（`<数据目录>/agents`）。
 pub fn agents_dir() -> PathBuf {
     data_dir().join("agents")
+}
+
+/// 全局**规则**目录（`<数据目录>/rules`）。
+///
+/// 与工作区规则（`<工作区>/.coder/rules/`）同一套 frontmatter 与同一套解析，只是层不同：
+/// 优先级 **内置 < 全局 < 工作区**，同名时工作区那份胜出（见 `rules::collect`）。
+/// 用它放「这台机器上所有工作区都适用」的规则，避免每个项目各抄一份。
+pub fn rules_dir() -> PathBuf {
+    data_dir().join("rules")
+}
+
+/// 全局**记忆库**目录（`<数据目录>/memory`）。
+///
+/// 三层的中间一层见 `crate::memory`：模式层在模式容器内、工作区层在工作区里，
+/// 本目录是**跨工作区**那一层（这台机器的通用事实与结论）。
+pub fn memory_dir() -> PathBuf {
+    data_dir().join("memory")
 }
 
 /// 全局模式定义目录（`<数据目录>/modes`）。

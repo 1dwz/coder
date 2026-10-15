@@ -10,7 +10,7 @@
 | 2 | 上下文压缩（§2.1–2.3）、任务管理（§2.5）、工具图片保留上限（§2.6）、健康读数（§2.7）、运行模式（§2.9，含默认模式的**规范驱动开发（SDD，spec-kit）**）、文件快照与撤销（§2.10）、会话与工作区命名（§2.11）、提示音（§2.12）、**运行中插入与排队（§2.13）** |
 | 3 | 无人值守（Autopilot）与 headless CLI |
 | 4 | 子代理（Sub-Agent） |
-| 5 | 规则系统（Rules，含注入强度（介绍/全量）与目录清单的采集口径 §5.4）、**命令（§5.5，人机双入口的流程指引）** |
+| 5 | 规则系统（Rules，含注入强度（介绍/全量）与目录清单的采集口径 §5.4）、**命令（§5.5，人机双入口的流程指引）**、**记忆库（§5.6，三层：模式/工作区/全局）** |
 | 6 | 工具系统（Tools，含用户提问 §6.3、任务结论卡 §6.4） |
 | 7 | MCP 与工具插件（外部工具） |
 | 8 | 环境变量与数据目录布局 |
@@ -1742,7 +1742,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subagent_runs_parent_task
 | --- | --- |
 | `<工作区>/AGENTS.md` | 社区通用的 agent 指令约定文件，存在即载入 |
 | `<工作区>/.specify/memory/constitution.md` | **项目宪法**（spec-kit 约定位置）：存在即载入，位置排在 AGENTS.md 之后、内置规则之前 |
+| `<数据目录>/rules/` | **全局层规则**（`paths::rules_dir`）：与工作区规则同一套 frontmatter，本机所有工作区共用 |
 | `<工作区>/.coder/rules/` | 目录下**全部文件**按文件名排序逐条载入（子目录与 `.` 开头隐藏文件忽略） |
+
+**层叠（同名时更具体的一层胜出，不会两份并存）**：内置 < 全局 < 工作区。<br>
+实现分两处：收集期由 `rules::read_rule_dir` 用工作区那份**替换**同名全局那条（位置留在原处）；
+渲染期由 `rules::render_for_prompt` 丢掉与任一自定义规则同名的内置规则。
+两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
 
 **项目宪法与其它规则的两处不同**（`rules::CONSTITUTION_REL` / `CONSTITUTION_NAME`）：
 
@@ -1766,6 +1772,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subagent_runs_parent_task
 | `PREVIEW_CHARS` | 200 | `GET /api/rules` 每条规则的预览字符数 |
 
 读取失败 / 二进制文件（含 NUL）自动跳过并记录 warn 日志，绝不阻塞任务执行。
+记忆库的上限（条数 / 名称 / 描述）自成一表，见 §5.6。
 解码与 `identity` / `agents` 同一口径（支持 BOM / UTF-16 / GBK），因此中文 Windows 上另存成
 ANSI/GBK 的规则文件不会被静默丢弃。
 
@@ -1835,17 +1842,18 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 ### 5.4 规则注入强度与目录清单
 
-规则分三层，全部经 `rules::render_for_prompt` 进 `{{project_context}}`：
+规则按层叠顺序，全部经 `rules::render_for_prompt` 进 `{{project_context}}`：
 
 | 来源 | 注入方式 |
 | --- | --- |
 | `AGENTS.md`（工作区根） | **恒全量**（不解析 frontmatter、不参与「介绍/全量」机制） |
 | 内置规则（`crates/app/resources/rules/*.md`） | 按每条 **frontmatter** 决定（同下表）；`index` 的正文落盘在 `<数据目录>/builtin-rules/`，按需 `read_file` |
+| **全局规则**（`<数据目录>/rules/*`） | 同工作区规则那一行；同名时工作区那份覆盖它 |
 | 工作区规则（`.coder/rules/*`） | 按每条 **frontmatter** 决定：`inject: full` 注入正文；缺省（= `index`）只注入**一行介绍**（名称 + 描述 + 路径），模型按需 `read_file` |
 
 规则 frontmatter（两类规则同键，可选）：`name`（缺省取文件名去扩展名）、`description`（缺省取正文首行）、
-`inject`（`index` 缺省 / `full`）。`GET /api/rules` 每条返回 `description` 与 `inject`，并单列
-`builtin` 内置规则清单（含落盘 `path`）。**本仓 `.coder/rules/*.md` 全部标了 `inject: full`**（否则正文不再进 system）。
+`inject`（`index` 缺省 / `full`）。`GET /api/rules` 每条返回 `description` / `inject` / **`layer`**（`内置` / `全局` / `工作区`），
+并单列 `builtin` 内置规则清单（含落盘 `path`）。**本仓 `.coder/rules/*.md` 全部标了 `inject: full`**（否则正文不再进 system）。
 
 工作区根目录清单**不进上下文文字段**：它由 `rules::collect_root_files` + `rules::render_root_files`
 取到后，在首轮注入为一次 `list_dir` 的**工具调用 + 结果** —— 模型看到的与它自己调 `list_dir`
@@ -1854,8 +1862,43 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 工作区根**一层**条目名（目录带尾随 `/`），只给名称不给大小/时间，上限 `MAX_ROOT_ITEMS` = 200 条；
 目录不存在/不可读 → 清单为空 → 不注入（该场景另有「工作区目录不存在」段说明）。
 
-**工作区记忆索引（`.coder/memory/`）已不再注入**（原「工作区记忆」段整份移除）。目录仍可被模型
-用 `list_dir` / `read_file` 访问，规则/记忆的时效口径见 `.coder/rules/规则与记忆时效性.md`。
+**记忆索引住在 system（§5.6），不在首轮上下文**：`rules::render_project_context` 在规则之后
+追加 `## 记忆库`（只列介绍行）。原首轮上下文的「工作区记忆」段**仍不得加回**——两者载体不同，
+别混（见 `.coder/rules/系统指令构建.md`）。
+
+---
+
+### 5.6 记忆库（三层）
+
+记忆 = 跨会话的**事实缓存**（适用条件 + 结论），与规则（「必须怎么做」）是两回事。
+三层按**目录归属**划分，同名条目只保留最具体的那一层（模式 > 工作区 > 全局）：
+
+| 层 | 目录 | 生命周期与适用范围 |
+| --- | --- | --- |
+| 模式 | 模式容器内 `.coder/memory/`（全局层模式即 `<数据目录>/modes/<模式名>/.coder/memory/`；项目级模式即 `<工作区>/.coder/modes/<模式名>/.coder/memory/`） | 跨会话，只在本模式生效 |
+| 工作区 | `<工作区>/.coder/memory/` | 本工作区（**会话工作区可能每会话重建**，短命草稿放这里） |
+| 全局 | `<数据目录>/memory/`（默认 `%APPDATA%\coder\memory`） | 跨会话、跨工作区（这台机器的通用事实） |
+
+**为什么必须分三层**：会话工作区是每会话重建的，写进工作区层的记忆会随工作区一起消失；
+而模式容器跨会话稳定。「这份知识活多久、给谁看」由此显式化——分不清时先问这两个问题。
+模式层目录由**模式定义文件的父目录**推出（与模式专属技能同一口径）：定义落在哪一层，
+它的记忆就在哪一层；内置模式无落盘定义，因而没有模式层。
+
+**注入什么**：只注入**介绍行**（层 + 名称 + 描述 + 路径），正文一律按需 `read_file`
+（与规则的 `inject: index` 同一思想）。因此记忆条数增长不会线性吃掉上下文预算，
+而模型仍知道「库里有什么、该读哪一个」。**装配单点**是 `rules::render_project_context`。
+
+**收录范围**：只收顶层的 `*.md` / `*.txt`（跳过子目录与 `.` 开头的隐藏文件），
+因此各层的 `archive/` 天然不入索引。名称取 frontmatter `name`（缺省用文件名去扩展名），
+描述取 `description`（缺省用正文首行）。
+
+**上限**（`crates/app/src/memory.rs`）：条数 `MAX_MEMORY_ITEMS` = 60（超出整条丢弃并 warn）；
+名称 `MAX_MEMORY_NAME_CHARS` = 80 字符；描述 `MAX_MEMORY_DESC_CHARS` = 120 字符。
+二进制与读取失败逐条跳过，非 UTF-8 编码（GBK 等）经 `encoding::decode_file_bytes` 正确转码，
+绝不阻塞任务。
+
+**生效方式**：每次组装 system 时重新读取（每个 run 一次），改完**下一个 run** 生效，不必重启。
+新增一条记忆不必登记到任何清单——放一个 `*.md` 进去即出现在 `## 记忆库` 段。
 
 ---
 

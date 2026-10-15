@@ -1,9 +1,16 @@
-//! 规则系统：自动载入工作区规则并注入系统提示词，无人值守全程生效。
+//! 规则系统：自动载入多层规则并注入系统提示词，无人值守全程生效。
 //!
 //! 规则来源（按固定顺序，全部可选、缺省跳过）：
 //! 1. 工作区根目录 `AGENTS.md`（社区通用的 agent 指令约定文件）—— **恒全量**，不解析 frontmatter；
-//! 2. 工作区 `.coder/rules/` 目录下的全部文件（按文件名排序，子目录忽略）—— 每条由自己的
-//!    frontmatter 决定注入强度（`inject: index`（缺省）只注入介绍 / `inject: full` 注入正文）。
+//! 2. 项目宪法 `.specify/memory/constitution.md` —— **恒全量**（见 [`CONSTITUTION_REL`]）；
+//! 3. **全局规则** `<数据目录>/rules/`（[`crate::paths::rules_dir`]）；
+//! 4. 工作区 `.coder/rules/` 目录下的全部文件（按文件名排序，子目录忽略）。
+//!    3 与 4 每条由自己的 frontmatter 决定注入强度（`inject: index`（缺省）只注入介绍 /
+//!    `inject: full` 注入正文）。
+//!
+//! **层叠：内置 < 全局 < 工作区**，同名时**更具体的一层胜出**（全局层里与工作区规则同名的
+//! 整条丢弃；内置层里与任一自定义规则同名的整条丢掉，见 [`render_for_prompt`]）。
+//! 两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
 //!
 //! 另有**内置规则**（[`builtin`]，`crates/app/resources/rules/*.md`，`include_str!` 编译期内嵌、
 //! 随版本发布）：与工作区规则**同一套 frontmatter**（`inject` 区分注入强度），标 `index` 的
@@ -74,6 +81,32 @@ impl RuleInject {
     }
 }
 
+/// 规则所属的**层**。声明顺序即优先级（越靠前越泛，后者覆盖前者）。
+///
+/// 层只表达「这条规则从哪来」，去重发生在收集与渲染两处：收集期同名时**更具体的一层**
+/// 替换低层那条（见 [`read_rule_dir`]），渲染期同名自定义规则压掉内置那条
+/// （见 [`render_for_prompt`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum RuleLayer {
+    /// 内置：宿主随附、随版本发布、不可被工作区修改。
+    Builtin,
+    /// 全局：`<数据目录>/rules/`，这台机器上所有工作区共用。
+    Global,
+    /// 项目级：`AGENTS.md`、项目宪法、`<工作区>/.coder/rules/`。
+    Project,
+}
+
+impl RuleLayer {
+    /// 对外字段值与提示词小标题用的标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleLayer::Builtin => "内置",
+            RuleLayer::Global => "全局",
+            RuleLayer::Project => "工作区",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Rule {
     /// 规则名（AGENTS.md 用文件名；工作区规则取 frontmatter `name`，缺省用文件名去扩展名）
@@ -89,8 +122,15 @@ pub struct Rule {
     pub body: String,
     /// 是否因超长被截断
     pub truncated: bool,
-    /// 是否内置规则（宿主随附、不可被工作区修改；注入强度按各自 frontmatter，见 [`builtin`]）
-    pub builtin: bool,
+    /// 所属层（内置 / 全局 / 工作区）
+    pub layer: RuleLayer,
+}
+
+impl Rule {
+    /// 是否内置规则（宿主随附、不可被工作区修改）。
+    pub fn is_builtin(&self) -> bool {
+        self.layer == RuleLayer::Builtin
+    }
 }
 
 /// 收集工作区规则：根 `AGENTS.md` + 项目宪法 + `.coder/rules/` 下全部文件（按文件名排序）。
@@ -101,7 +141,12 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
     let root = Path::new(cwd);
 
     // 1) 根目录 AGENTS.md（**不解析 frontmatter、恒全量**：它是工作区硬约束）
-    if let Some(rule) = read_rule(root.join(AGENTS_FILE).as_path(), AGENTS_FILE, true) {
+    if let Some(rule) = read_rule(
+        root.join(AGENTS_FILE).as_path(),
+        AGENTS_FILE,
+        true,
+        RuleLayer::Project,
+    ) {
         total += rule.body.len();
         out.push(rule);
     }
@@ -117,15 +162,47 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
         root.join(CONSTITUTION_REL).as_path(),
         CONSTITUTION_NAME,
         true,
+        RuleLayer::Project,
     ) {
         total += rule.body.len();
         out.push(rule);
     }
 
-    // 3) .coder/rules/ 目录（文件名排序；跳过子目录与隐藏文件）
-    let dir = root.join(".coder").join("rules");
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return out; // 目录不存在 = 无规则，正常情况
+    // 3) 全局规则 `<数据目录>/rules/`（先读：工作区同名的那份覆盖它）
+    read_rule_dir(
+        &crate::paths::rules_dir(),
+        RuleLayer::Global,
+        &mut out,
+        &mut total,
+    );
+    // 4) 工作区 `.coder/rules/`（最高优先：同名覆盖全局那条）
+    read_rule_dir(
+        &root.join(".coder").join("rules"),
+        RuleLayer::Project,
+        &mut out,
+        &mut total,
+    );
+    if !out.is_empty() {
+        tracing::info!(
+            "已载入 {} 条规则（AGENTS.md / 宪法 / 全局 / 工作区，共 {} 字节）",
+            out.len(),
+            total
+        );
+    }
+    out
+}
+
+/// 收集一个**自定义规则层**目录（按文件名排序；跳过子目录与隐藏文件），带两个防失控上限。
+///
+/// **同名跨层覆盖**：本层规则与已在场的低层规则同名时**替换那一条**（位置留在原处），
+/// 而不是并列追加——两条同名规则同时注入就是让模型自己挑，用户改了上面那份却发现
+/// 下面那份还在生效。位置留在原处是有意的：规则清单的顺序表达层级，不因一次覆盖而抖动。
+///
+/// 内置规则不经本函数（[`collect`] 不含内置）：「自定义覆盖内置」发生在渲染期，
+/// 见 [`render_for_prompt`]。
+fn read_rule_dir(dir: &Path, layer: RuleLayer, out: &mut Vec<Rule>, total: &mut usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return; // 目录不存在 = 该层无规则，正常情况
     };
     let mut files: Vec<std::path::PathBuf> = rd
         .flatten()
@@ -136,27 +213,31 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
         .map(|e| e.path())
         .collect();
     files.sort();
+    let layer_label = layer.label();
     for p in files {
-        if out.len() >= MAX_RULE_COUNT {
-            tracing::warn!("规则数达到上限 {MAX_RULE_COUNT}，忽略 .coder/rules/ 中剩余文件");
-            break;
-        }
-        if total >= TOTAL_MAX_BYTES {
+        if *total >= TOTAL_MAX_BYTES {
             tracing::warn!("规则总体积达到上限 {TOTAL_MAX_BYTES} 字节，忽略后续规则");
             break;
         }
         let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        if let Some(rule) = read_rule(&p, &name, false) {
-            total += rule.body.len();
-            out.push(rule);
+        let Some(rule) = read_rule(&p, &name, false, layer) else {
+            continue;
+        };
+        if let Some(slot) = out.iter_mut().find(|r| r.name == rule.name) {
+            tracing::info!(rule = %rule.name, layer = layer_label, "同名规则覆盖低层那份");
+            *total = total.saturating_sub(slot.body.len()) + rule.body.len();
+            *slot = rule;
+            continue;
         }
+        if out.len() >= MAX_RULE_COUNT {
+            tracing::warn!("规则数达到上限 {MAX_RULE_COUNT}，忽略 {layer_label} 层剩余文件");
+            break;
+        }
+        *total += rule.body.len();
+        out.push(rule);
     }
-    if !out.is_empty() {
-        tracing::info!("已载入 {} 条工作区规则（共 {} 字节）", out.len(), total);
-    }
-    out
 }
 
 /// 规则介绍（描述）的字符上限（frontmatter `description` 或正文首行超长时截断）。
@@ -166,7 +247,8 @@ pub const MAX_RULE_DESC_CHARS: usize = 120;
 ///
 /// `always_full` 为真（`AGENTS.md` 与项目宪法）：**不解析 frontmatter、恒全量**，正文即整份文件。
 /// 否则：解析可选的 frontmatter（`name` / `description` / `inject`），正文取 frontmatter 之后的部分。
-fn read_rule(path: &Path, file_name: &str, always_full: bool) -> Option<Rule> {
+/// `layer` 原样写进返回值（只影响渲染分组与「谁能覆盖谁」的判据）。
+fn read_rule(path: &Path, file_name: &str, always_full: bool, layer: RuleLayer) -> Option<Rule> {
     let Ok(meta) = std::fs::metadata(path) else {
         return None;
     };
@@ -220,7 +302,7 @@ fn read_rule(path: &Path, file_name: &str, always_full: bool) -> Option<Rule> {
                 source,
                 body,
                 truncated,
-                builtin: false,
+                layer,
             })
         }
         Err(e) => {
@@ -310,7 +392,7 @@ pub fn builtin() -> Vec<Rule> {
                 source: builtin_rule_path(stem).to_string_lossy().into_owned(),
                 body,
                 truncated: false,
-                builtin: true,
+                layer: RuleLayer::Builtin,
             }
         })
         .collect()
@@ -368,7 +450,21 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
     }
 
     // 3) 内置规则（宿主随附）：`index` 只给介绍行（正文按落盘路径读），`full` 给正文。
-    let bi = builtin();
+    //
+    // **同名自定义规则压掉内置那条**：用户写一条同名规则（全局层或工作区层）即让内置那份
+    // 整条消失——两份同名规则同时在场时模型无从判断该听谁，而且「改了上面那份」也不成立。
+    let bi: Vec<Rule> = builtin()
+        .into_iter()
+        .filter(|r| {
+            // `collect` 不含内置规则，因此这份自定义清单里本来就不会有内置条目；
+            // 显式排除只是把「内置不会被自己的名字压掉」这条意图写进判据。
+            let shadowed = rules.iter().any(|c| !c.is_builtin() && c.name == r.name);
+            if shadowed {
+                tracing::info!(rule = %r.name, "自定义规则与内置规则同名，内置那份已被覆盖");
+            }
+            !shadowed
+        })
+        .collect();
     if !bi.is_empty() {
         out.push_str("## 内置规则\n");
         let (intro, full): (Vec<&Rule>, Vec<&Rule>) =
@@ -390,40 +486,88 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
         }
     }
 
-    // 4) 工作区规则（index 介绍 + full 正文）
+    // 4) 自定义规则：**全局层与工作区层各自成块**（块名即层名），顺序表达层级——
+    //    全局是这台机器的通用约定，工作区是本项目的细则；越靠后越具体、同名时越优先。
     //
     // 排除 AGENTS.md 与宪法：它俩已在上面各自成块，再进这里会重复注入一份。
+    let global: Vec<&Rule> = rules
+        .iter()
+        .filter(|r| r.layer == RuleLayer::Global)
+        .collect();
+    render_rule_block(
+        &mut out,
+        "## 全局规则",
+        "以下规则由数据目录载入（本机所有工作区共用）；未展开正文的用 read_file 按路径读取全文：",
+        &global,
+    );
     let ws: Vec<&Rule> = rules
         .iter()
-        .filter(|r| r.name != AGENTS_FILE && r.name != CONSTITUTION_NAME)
+        .filter(|r| {
+            r.layer == RuleLayer::Project && r.name != AGENTS_FILE && r.name != CONSTITUTION_NAME
+        })
         .collect();
-    if !ws.is_empty() {
-        out.push_str("## 工作区规则\n");
-        out.push_str("以下规则由工作区载入；未展开正文的用 read_file 按路径读取全文：\n");
-        for r in &ws {
-            let rel = rel_source(&r.source);
-            if r.description.is_empty() {
-                out.push_str(&format!("- {}（{}）\n", r.name, rel));
-            } else {
-                out.push_str(&format!("- {}: {}（{}）\n", r.name, r.description, rel));
-            }
-        }
-        out.push('\n');
-        for r in ws.iter().filter(|r| r.inject == RuleInject::Full) {
-            if r.truncated {
-                out.push_str(&format!(
-                    "### {}\n（内容超过 {PER_RULE_MAX_BYTES} 字节，已截断；完整内容请用 read_file 读取 {}）\n{}\n\n",
-                    r.name,
-                    rel_source(&r.source),
-                    r.body.trim()
-                ));
-            } else {
-                out.push_str(&format!("### {}\n{}\n\n", r.name, r.body.trim()));
-            }
-        }
-    }
+    render_rule_block(
+        &mut out,
+        "## 工作区规则",
+        "以下规则由工作区载入；未展开正文的用 read_file 按路径读取全文：",
+        &ws,
+    );
 
     out.trim_end().to_string()
+}
+
+/// 渲染一个规则块：先列全部介绍行（名称 + 描述 + 路径），再附 `inject: full` 的正文。
+///
+/// 全局层与工作区层共用它：两块的渲染口径必须一致，各写一份必然漂移，而漂移不报错。
+/// 路径用 [`rel_source`]：工作区规则缩成 `.coder/rules/x.md`（可照拄），
+/// 全局规则不在 `.coder/` 下，因此保留绝对路径——那是模型唯一能读到它的路径。
+fn render_rule_block(out: &mut String, title: &str, intro: &str, items: &[&Rule]) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str(title);
+    out.push('\n');
+    out.push_str(intro);
+    out.push('\n');
+    for r in items {
+        let rel = rel_source(&r.source);
+        if r.description.is_empty() {
+            out.push_str(&format!("- {}（{}）\n", r.name, rel));
+        } else {
+            out.push_str(&format!("- {}: {}（{}）\n", r.name, r.description, rel));
+        }
+    }
+    out.push('\n');
+    for r in items.iter().filter(|r| r.inject == RuleInject::Full) {
+        if r.truncated {
+            out.push_str(&format!(
+                "### {}\n（内容超过 {PER_RULE_MAX_BYTES} 字节，已截断；完整内容请用 read_file 读取 {}）\n{}\n\n",
+                r.name,
+                rel_source(&r.source),
+                r.body.trim()
+            ));
+        } else {
+            out.push_str(&format!("### {}\n{}\n\n", r.name, r.body.trim()));
+        }
+    }
+}
+
+/// 渲染 `{{project_context}}` 的**完整**产物：规则之后追加记忆库介绍行。
+///
+/// 为什么记忆排在规则之后：规则是「必须怎么做」的硬约束，记忆是「东西是什么样」的事实缓存，
+/// 权威性递减；而两者都是**索引**（记忆正文一律不在场，见 [`crate::memory`]）。
+/// 装配单点：[`crate::agent::build_system_prompt`] 链只调本函数，不再自己拼两段——
+/// 否则「记忆放哪、在不在」就有了第二处判断。
+pub fn render_project_context(rules: &[Rule], memory: &[crate::memory::MemoryItem]) -> String {
+    let mut out = render_for_prompt(rules);
+    let mem = crate::memory::render_for_prompt(memory);
+    if !mem.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&mem);
+    }
+    out
 }
 
 /// 来源路径归一为正斜杠（提示词里 Windows 反斜杠路径不可直接引用）。

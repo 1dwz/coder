@@ -1261,13 +1261,24 @@ fn mcp_reconnect工具定义完整() {
     assert!(required.iter().any(|v| v.as_str() == Some("server")));
 }
 
-/// 工作区记忆索引段**已彻底移除**：`.coder/memory/` 有无文件都不再注入任何段落。
+/// 记忆库**只注入介绍行**（层 + 名称 + 描述 + 路径），正文一律按需 `read_file`。
+///
+/// 本条取代了旧的「工作区记忆一个字都不注入」：记忆索引现在是 system 的一部分
+/// （`rules::render_project_context` 在规则之后追加 `## 记忆库` 一段），但**正文仍然不在场**。
+/// 判据从「文件名不出现」改成「文件名出现、正文标记不出现」——后者才是真正要守的性质：
+/// 注入介绍行是为「模型知道库里有什么、该读哪个」，注入正文则会把上下文预算交给目录大小。
+///
+/// 反向对照（已实测会红）：把 `render_project_context` 里追加记忆那段删掉，介绍行断言即红；
+/// 把 `memory::render_for_prompt` 改成渲染正文，正文标记断言即红。
 ///
 /// 工作区根目录清单**也不是上下文文字段**：它注入为一次 `list_dir` 工具调用 + 结果
 /// （见 `inject_workspace_files` 与 `工作区文件清单_注入为工具调用与结果`）。
 #[tokio::test]
-async fn 工作区记忆不再注入提示词() {
+async fn 记忆只注入介绍行正文按需读取() {
     let (state, dir) = crate::test_support::state("agent-mem");
+    // 钉住数据目录：全局层就在它底下，否则本用例会读到本机真实的 `<数据目录>/memory/`，
+    // 于是「没有记忆时不得产生空段」这条断言取决于这台机器上攒了多少记忆。
+    let _pin = crate::test_support::pin_data_dir("agent-mem-global");
     let cwd = dir.to_string_lossy().to_string();
 
     let (sys0, ctx0) = build_system_prompt(
@@ -1279,17 +1290,28 @@ async fn 工作区记忆不再注入提示词() {
         None,
     )
     .await;
-    assert!(!ctx0.contains("## 工作区记忆"));
-    assert!(!sys0.contains("## 工作区记忆"));
+    assert!(
+        !sys0.contains("## 记忆库"),
+        "三层都空时不得产生空段: {sys0}"
+    );
+    assert!(
+        !ctx0.contains("## 记忆库"),
+        "记忆段在 system 里，不占首轮上下文: {ctx0}"
+    );
     assert!(
         !ctx0.contains("## 工作区文件"),
         "工作区文件不是上下文文字段（以工具调用注入）: {ctx0}"
     );
 
-    // 建 .coder/memory + md/txt + 非记忆条目 → 仍然一个字都不注入
+    // 建记忆：一条带 frontmatter（描述在 frontmatter 里），一条只有正文（描述回退首行）
     std::fs::create_dir_all(dir.join(".coder/memory")).unwrap();
-    std::fs::write(dir.join(".coder/memory/facts.md"), "x").unwrap();
-    std::fs::write(dir.join(".coder/memory/note.txt"), "y").unwrap();
+    std::fs::write(
+        dir.join(".coder/memory/facts.md"),
+        "---\ndescription: 既有结论\n---\n正文标记-甲\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join(".coder/memory/note.txt"), "说明行\n正文标记-乙\n").unwrap();
+
     let (sys1, ctx1) = build_system_prompt(
         &cwd,
         &state,
@@ -1299,10 +1321,24 @@ async fn 工作区记忆不再注入提示词() {
         None,
     )
     .await;
-    assert!(!ctx1.contains("## 工作区记忆"), "记忆段应已移除: {ctx1}");
-    assert!(!ctx1.contains("facts.md"), "记忆清单不应再进提示词: {ctx1}");
-    assert!(!ctx1.contains("note.txt"), "记忆清单不应再进提示词: {ctx1}");
-    assert_eq!(sys0, sys1, "两个占位符之外，system 不随记忆目录变化");
+    assert!(sys1.contains("## 记忆库"), "记忆段应进入 system: {sys1}");
+    assert!(
+        sys1.contains("- [工作区] facts: 既有结论（"),
+        "介绍行须含层 / 名称 / 描述: {sys1}"
+    );
+    assert!(
+        sys1.contains("facts.md"),
+        "路径必须在场（模型按它读取）: {sys1}"
+    );
+    assert!(sys1.contains("note.txt"), "{sys1}");
+    assert!(
+        !sys1.contains("正文标记-甲") && !sys1.contains("正文标记-乙"),
+        "记忆正文不得进提示词: {sys1}"
+    );
+    assert!(
+        !ctx1.contains("## 记忆库"),
+        "记忆段不得重复进首轮上下文: {ctx1}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

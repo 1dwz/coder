@@ -447,3 +447,46 @@ mcp 工具），如果不勾选默认可用所有 mcp」。
 「全部启用 / 全部取消」、`hard_facts.rs` 的工具开关段、`docs/CONFIGURATION.md` §2.9.5/§6.1/§7、
 `.coder/memory/` 三份文件。权威结论：[[工具开关子系统]]（已按新口径重写）、
 [[代码搜索工具]]（新增，含「新增内置工具的同步清单」）。
+
+---
+
+## 2026-10-15 轮：多层规则与记忆（规则加全局层 + 记忆库三层与索引注入）
+
+用户拍板三项，全部落地：
+
+1. **规则加全局层** `<数据目录>/rules/`（`paths::rules_dir`）：与工作区规则同一套 frontmatter 与解析
+   （`read_rule` 复用）。层叠 **内置 < 全局 < 工作区**，同名时更具体的一层胜出——实现分两处：
+   收集期 `read_rule_dir` 用工作区那份**替换**同名低层条目（位置留在原处，顺序不抖动），
+   渲染期 `render_for_prompt` 丢掉与任一自定义规则同名的内置规则。`Rule.builtin: bool` 改成
+   `Rule.layer: RuleLayer`（配 `is_builtin()` 助手）；`GET /api/rules` 每条加 `layer` 字段。
+2. **记忆库三层**：新增 `crates/app/src/memory.rs`。层与目录：模式容器 `.coder/memory/`
+   > 工作区 `<工作区>/.coder/memory/` > 全局 `<数据目录>/memory/`（`paths::memory_dir`）。
+   模式层目录由**模式定义文件的父目录**推出（与 `skills::mode_skills_dir_of` 同一口径；
+   内置模式无定义文件 → 无模式层）。同名只留最具体那层；只收顶层 `*.md` / `*.txt`（archive 天然不入）；
+   上限 60 条 / 名 80 字符 / 描述 120 字符。
+3. **记忆只注入介绍行**（层 + 名称 + 描述 + 路径），正文一律按需 `read_file`。
+
+**这是对旧口径的有意更改**：`bc3547d` 把「工作区记忆」段整份移除后，行为是「记忆一个字都不进提示词」；
+现在**介绍行进 system、正文仍不进**。判据随之改写：旧用例 `agent/tests.rs::工作区记忆不再注入提示词`
+→ `记忆只注入介绍行正文按需读取`（断言从「文件名不出现」变成「文件名与路径在场、正文标记不在场」。
+反向对照：删掉追加那段则介绍行断言红，改成渲染正文则正文标记断言红）。
+
+装配单点在 `rules::render_project_context`（`render_for_prompt` + 记忆段），
+`agent::render_template` 只调它；为拿记忆的模式层目录，`render_template` / `mode_template` 各加一个
+`Option<&Mode>` 参数，三个调用点都改成**先解析一次模式定义**再传入（避免同一 run 重复扫模式目录）。
+
+新增/改写测试：`memory/tests.rs`（8 条：三层优先级与同名去重、模式层落点、只收顶层 md/txt、
+GBK 不乱码、条数上限、二进制跳过、介绍行渲染、空 cwd）、`rules/tests.rs`（全局层参与 + 同名覆盖、
+自定义覆盖内置、`render_project_context` 把记忆接在规则之后）+ 6 条既有用例补 `pin_data_dir` 隔离
+（否则断言取决于本机 `<数据目录>/rules/` 攒了多少条——典型的「单跑绿、全量红」）。
+顺带修正 `配置路径与生效方式.md` 里已失效的 `MAX_MEMORY_FILES`（该常量早已随 `collect_memory_index` 一起删除）。
+
+同批必须改的关联位置（本次已全部改）：`crates/app/resources/rules/{engineering-facts,rule-maintenance}.md`
+（运行时必达的摘要版）、`.coder/rules/{系统指令构建,规则与记忆时效性}.md`、根 `README.md`、
+`docs/CONFIGURATION.md`（§5.1 加全局层来源、§5.2 指向 §5.6、§5.4 记忆索引改口径、**新增 §5.6 记忆库**、
+开头导航表登记）、`docs/DESIGN-system-instruction.md`（载体清单 / 渲染 / 规则系统 / 验证四节）。
+
+**未验证项**：内置规则文本改动是 `include_str!`，需重建并等看门狗重启才生效；
+`docs/CONFIGURATION.md` §5.6 无自动化把守（靠人工核对与前端门禁的 docs 登记）；
+前端设置页仍把这段规则清单叫「项目规则（当前工作区）」，而列表现在含全局层条目——
+纯文案偏差，未改（改前端要跑完整 vite 构建）。

@@ -35,6 +35,7 @@ fn make_ws(tag: &str) -> String {
 
 #[test]
 fn collect_agents_md_and_sorted_rules() {
+    let _pin = crate::test_support::pin_data_dir("rules-sorted");
     let ws = make_ws("sorted");
     let rules = collect(&ws);
     // AGENTS.md + 2 个规则文件（子目录/隐藏文件忽略），规则按文件名排序 a < b
@@ -50,6 +51,7 @@ fn collect_agents_md_and_sorted_rules() {
 
 #[test]
 fn collect_empty_workspace() {
+    let _pin = crate::test_support::pin_data_dir("rules-empty");
     let dir = std::env::temp_dir().join("coder-rules-empty");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -63,6 +65,7 @@ fn collect_empty_workspace() {
 
 #[test]
 fn binary_rule_skipped() {
+    let _pin = crate::test_support::pin_data_dir("rules-bin");
     let dir = std::env::temp_dir().join("coder-rules-bin");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
@@ -80,6 +83,7 @@ fn binary_rule_skipped() {
 /// decode_file_bytes 处理身份文件，规则文件此前是唯一遗漏的注入来源）。
 #[test]
 fn gbk_rule_decoded_not_mojibake() {
+    let _pin = crate::test_support::pin_data_dir("rules-gbk");
     let dir = std::env::temp_dir().join("coder-rules-gbk");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
@@ -101,6 +105,7 @@ fn gbk_rule_decoded_not_mojibake() {
 
 #[test]
 fn truncation_respects_utf8_boundary() {
+    let _pin = crate::test_support::pin_data_dir("rules-trunc");
     let dir = std::env::temp_dir().join("coder-rules-trunc");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".coder").join("rules")).unwrap();
@@ -238,7 +243,7 @@ fn rule_frontmatter_fields_and_defaults() {
 fn builtin_rules_inject_by_frontmatter_and_agents_keeps_literal() {
     let bi = builtin();
     assert_eq!(bi.len(), 6);
-    assert!(bi.iter().all(|r| r.builtin));
+    assert!(bi.iter().all(|r| r.is_builtin()));
     assert!(
         bi.iter()
             .all(|r| !r.name.trim().is_empty() && !r.description.trim().is_empty()),
@@ -369,7 +374,7 @@ fn 宪法进规则采集且恒全量() {
         .find(|r| r.name == CONSTITUTION_NAME)
         .expect("宪法必须进 collect");
     assert_eq!(c.inject, RuleInject::Full, "宪法恒全量，没有只给介绍那一档");
-    assert!(!c.builtin, "宪法是项目文件，不是宿主随附的内置规则");
+    assert!(!c.is_builtin(), "宪法是项目文件，不是宿主随附的内置规则");
     assert!(c.body.contains("代码与实测是唯一事实源"));
     assert!(
         c.source.replace('\\', "/").ends_with(CONSTITUTION_REL),
@@ -544,6 +549,7 @@ fn 宪法为二进制时跳过不影响其余() {
 /// 之上，因此「宪法是唯一来源时能否独立成立」在别处测不到——那正是最容易被忽略的一档。
 #[test]
 fn 只有宪法也能注入() {
+    let _pin = crate::test_support::pin_data_dir("rules-cst-only");
     let dir = std::env::temp_dir().join("coder-rules-cst-only");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -570,4 +576,127 @@ fn 只有宪法也能注入() {
         "宪法块标题应在场: {rendered}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 全局层规则（`<数据目录>/rules/`）与层叠覆盖
+// ---------------------------------------------------------------------------
+
+/// 在钉住的数据目录下写一条**全局层**规则（需要 [`crate::test_support::pin_data_dir`] 已生效）。
+fn write_global_rule(file: &str, content: &str) {
+    let dir = crate::paths::rules_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file), content).unwrap();
+}
+
+/// 全局层规则参与注入，且**工作区同名覆盖它**（层叠：内置 < 全局 < 工作区）。
+///
+/// 反向对照（已实测会红）：把 `collect` 里读全局层那一行去掉，「全局层规则应被载入」即红；
+/// 把 `read_rule_dir` 的同名替换改成直接 `push`，「同名只留一条」即红。
+#[test]
+fn 全局层规则参与注入且工作区同名覆盖() {
+    let _pin = crate::test_support::pin_data_dir("rules-global");
+    write_global_rule("g-only.md", "全局层独有。");
+    write_global_rule("same.md", "全局层的版本。");
+
+    let ws = make_ws("global");
+    std::fs::write(
+        std::path::Path::new(&ws)
+            .join(".coder")
+            .join("rules")
+            .join("same.md"),
+        "工作区层的版本。",
+    )
+    .unwrap();
+
+    let rules = collect(&ws);
+    let by = |n: &str| {
+        rules
+            .iter()
+            .find(|r| r.name == n)
+            .unwrap_or_else(|| panic!("缺 {n}"))
+    };
+    assert_eq!(by("g-only").layer, RuleLayer::Global, "{rules:?}");
+    assert_eq!(by("same").layer, RuleLayer::Project, "同名时工作区层胜出");
+    assert_eq!(by("same").body.trim(), "工作区层的版本。");
+    assert_eq!(
+        rules.iter().filter(|r| r.name == "same").count(),
+        1,
+        "同名只留一条: {rules:?}"
+    );
+
+    // 渲染：两块各自成段，全局块只列全局那条（被覆盖那条不得再出现）
+    let out = render_for_prompt(&rules);
+    assert!(out.contains("## 全局规则"), "{out}");
+    assert!(out.contains("- g-only: 全局层独有。"), "{out}");
+    assert!(out.contains("## 工作区规则"), "{out}");
+    assert!(
+        !out.contains("全局层的版本。"),
+        "被覆盖那份不得进提示词: {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 同名自定义规则（不论哪一层）**压掉内置那条**——交付给模型的清单里不得同时出现两份同名规则。
+#[test]
+fn 自定义规则同名覆盖内置() {
+    let _pin = crate::test_support::pin_data_dir("rules-shadow");
+    let ws = make_ws("shadow");
+    // 挑一条 `inject: full` 的内置规则（它的正文会以 `### 名称` 小节出现，便于断言它没了）
+    let target = builtin()
+        .into_iter()
+        .find(|r| r.inject == RuleInject::Full)
+        .expect("内置规则里应有 full 档");
+
+    std::fs::write(
+        std::path::Path::new(&ws)
+            .join(".coder")
+            .join("rules")
+            .join("shadow.md"),
+        format!("---\nname: {}\n---\n自定义的版本。\n", target.name),
+    )
+    .unwrap();
+
+    let out = render_for_prompt(&collect(&ws));
+    assert!(out.contains("自定义的版本。"), "自定义那份必须在场: {out}");
+    assert!(
+        !out.contains(&format!("### {}", target.name)),
+        "同名内置那节不得再出现: {out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// `render_project_context`：规则之后追加记忆库介绍行；两侧任一为空时不产生多余空段。
+#[test]
+fn 渲染把记忆接在规则之后() {
+    let _pin = crate::test_support::pin_data_dir("rules-mem");
+    let ws = make_ws("mem");
+    let rules = collect(&ws);
+    let item = crate::memory::MemoryItem {
+        name: "facts".into(),
+        description: "既有结论".into(),
+        path: "C:/ws/.coder/memory/facts.md".into(),
+        layer: crate::memory::MemoryLayer::Workspace,
+    };
+
+    let both = render_project_context(&rules, std::slice::from_ref(&item));
+    let at_rules = both.find("## 工作区规则").expect("规则段应在场");
+    let at_mem = both.find("## 记忆库").expect("记忆段应在场");
+    assert!(at_rules < at_mem, "记忆应接在规则之后: {both}");
+    assert!(both.contains("[工作区] facts: 既有结论（C:/ws/.coder/memory/facts.md）"));
+
+    // 无记忆：与只渲染规则逐字节一致（不得多出空行或空段）
+    assert_eq!(
+        render_project_context(&rules, &[]),
+        render_for_prompt(&rules)
+    );
+    // 无自定义规则但有记忆：记忆仍要在场（内置规则段恒在，因此判据是「接在它之后」而不是开头）
+    let only_mem = render_project_context(&[], &[item]);
+    let at_builtin = only_mem.find("## 内置规则").expect("内置规则段恒在");
+    let at_mem = only_mem.find("## 记忆库").expect("记忆段应在场");
+    assert!(at_builtin < at_mem, "记忆接在规则之后: {only_mem}");
+
+    let _ = std::fs::remove_dir_all(&ws);
 }
