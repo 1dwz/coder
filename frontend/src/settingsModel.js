@@ -232,7 +232,8 @@ function strengthLabel(value) {
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 /// 发送格式文案（键必须与后端 `thinking::Format` 的取值逐字一致）。
-const FORMAT_LABEL = {
+/// 由 `settingsModel.test.mjs` 解析后端 `thinking/mod.rs` 的枚举逐项比对。
+export const FORMAT_LABEL = {
   auto: '自动探测（按地址与模型名）',
   openai: 'openai：顶层 reasoning_effort',
   openrouter: 'openrouter：reasoning.effort',

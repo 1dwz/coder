@@ -10,9 +10,10 @@
 //  ④ 思考语义：等级必须按模型声明的能力收敛（先向上、再向下）、payload 必须显式带五个字段
 //     （缺字段 = 后端按默认处理 = 静默重置用户配置）。
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import {
-  FOLLOW_VALUE, KIND_CHAT, KIND_SUBAGENT, KIND_SUBAGENT_TYPE, THINKING_LEVELS,
+  FOLLOW_VALUE, KIND_CHAT, KIND_SUBAGENT, KIND_SUBAGENT_TYPE, THINKING_LEVELS, FORMAT_LABEL,
   purposeRows, purposeTitle, purposeHint, sourceLabel, modelOptions,
   bindingsPayload, usageByModel, danglingBindings,
   thinkingCapability, clampLevel, normalizeLevel, strengthButtons, applyStrength, levelsToSpec,
@@ -177,10 +178,87 @@ t('payload 组装：空绑定不落盘、类型值是字符串', () => {
 
 // ---------------- ⑤ 思考强度 ----------------
 
-/// 后端 `GET /api/settings` 里 `thinking` 的形状。
+// 跨语言契约（2026-10-15 补）：`THINKING_LEVELS` 与 `FORMAT_LABEL` 的键都是**后端取值**，
+// 前端只是副本。此前这里全部用手写常量断言（`THINKING_LEVELS` 直接当输入用），
+// 实测把后端 `Level::ALL` 的档位改掉后本文件照旧全绿（假护栏）——
+// 真漂移时的症状是「界面下拉少一档、或显示一个后端不认的档位」，选中后被后端归一掉。
+// 做法与 runChanges / taskStatus / goalContract 同源：解析 Rust 源码取真实集合。
+const THINKING_RS = new URL('../../crates/app/src/thinking/mod.rs', import.meta.url)
+
+/** 后端等级集合：`Level::ALL: [Level; N] = [...]` + `as_str` 的逐个映射。
+ *  解析失败即 FAIL（否则正则失配 → 空集合 → 循环零次 → 永远绿）。 */
+function backendThinkingLevels() {
+  const src = readFileSync(THINKING_RS, 'utf8')
+  const allAt = src.indexOf('pub const ALL: [Level;')
+  assert.ok(allAt >= 0, '没找到 Level::ALL —— 后端改名了，先确认这条守卫还守得住')
+  const countM = src.slice(allAt).match(/pub const ALL: \[Level; (\d+)\]/)
+  assert.ok(countM, '解析不到 Level::ALL 的长度')
+  const declared = Number(countM[1])
+  // 变体顺序：`Level::X,` 逐行
+  const block = src.slice(allAt).match(/pub const ALL: \[Level; \d+\] = \[([\s\S]*?)\];/)
+  assert.ok(block, '解析不到 Level::ALL 的变体列表')
+  const variants = [...block[1].matchAll(/Level::([A-Za-z]+)/g)].map((m) => m[1])
+  assert.equal(variants.length, declared, `Level::ALL 声明 ${declared} 项但列出 ${variants.length} 项`)
+  assert.ok(variants.length >= 5, `只解析到 ${variants.length} 个等级，断言已无意义`)
+
+  // 变体 → 字符串：`Level::X => "y",`
+  const mapAt = src.indexOf('pub fn as_str')
+  assert.ok(mapAt >= 0, '没找到 Level::as_str')
+  const asStr = src.slice(mapAt, mapAt + 2000)
+  const byVariant = new Map(
+    [...asStr.matchAll(/Level::([A-Za-z]+)\s*=>\s*"([a-z]+)"/g)].map((m) => [m[1], m[2]]),
+  )
+  const levels = variants.map((v) => {
+    const s = byVariant.get(v)
+    assert.ok(s, `as_str 里没有 Level::${v} 的映射`)
+    return s
+  })
+  assert.ok(levels.length >= 5, `解析到的等级名只有 ${levels.length} 个`)
+  return levels
+}
+
+/** 后端发送格式集合：`enum Format` 的变体 + `#[serde(rename_all = "kebab-case")]`。 */
+function backendThinkingFormats() {
+  const src = readFileSync(THINKING_RS, 'utf8')
+  const at = src.indexOf('pub enum Format')
+  assert.ok(at >= 0, '没找到 thinking::Format —— 后端改名了，先确认这条守卫还守得住')
+  const body = src.slice(at).match(/pub enum Format \{([\s\S]*?)\n\}/)
+  assert.ok(body, '解析不到 Format 的变体列表')
+  // 去掉注释行再取变体名（变体的 doc 注释里有 `thinking:` 这类词，会误命中）
+  const clean = body[1].split('\n').filter((l) => !l.trim().startsWith('///')).join('\n')
+  const variants = [...clean.matchAll(/^\s*([A-Z][A-Za-z]*)\s*,/gm)].map((m) => m[1])
+  assert.ok(variants.length >= 5, `只解析到 ${variants.length} 个格式，断言已无意义: ${variants}`)
+  // kebab-case：Auto→auto、StringThinking→string-thinking
+  const kebab = (s) => s.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()
+  return ['auto', ...variants.filter((v) => v !== 'Auto').map(kebab)]
+}
+
+t('等级表与后端 thinking::Level::ALL 逐字同序（跨语言契约）', () => {
+  const backend = backendThinkingLevels()
+  assert.deepStrictEqual(
+    [...THINKING_LEVELS], backend,
+    '后端等级集合/顺序变了：`frontend/src/settingsModel.js::THINKING_LEVELS` 必须同步' +
+    '（顺序即「从低到高」，收敛 clamp 依赖它）',
+  )
+})
+
+t('发送格式的键覆盖后端 thinking::Format 全部取值（少一个就没法选）', () => {
+  const backend = backendThinkingFormats()
+  const missing = backend.filter((f) => !(f in FORMAT_LABEL))
+  assert.deepStrictEqual(
+    missing, [],
+    `这些后端格式在前端没有文案（下拉里选不到）：${missing.join(', ')}`,
+  )
+  const dead = Object.keys(FORMAT_LABEL).filter((k) => !backend.includes(k))
+  assert.deepStrictEqual(
+    dead, [],
+    `前端有后端不存在的格式键（选了会被后端归一掉）：${dead.join(', ')}`,
+  )
+})
+
 const TH = {
   levels: THINKING_LEVELS,
-  formats: ['auto', 'openai', 'deepseek', 'zai'],
+  formats: Object.keys(FORMAT_LABEL),
   effort_modes: ['auto', 'on', 'off'],
   degraded: [],
 }
