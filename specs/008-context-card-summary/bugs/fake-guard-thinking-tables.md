@@ -69,3 +69,19 @@ cd frontend; node src/settingsModel.test.mjs
   - B 后端 `Format` 删掉 `Qwen` 变体 → 「格式键完全覆盖」红，退出码 1。
   - 两次均确认后端源码与 HEAD 一致。
 - 原始复现步骤从「退出码 0」变成「退出码 1」。
+
+### 验证结果（2026-10-15）
+
+**结论：verified**
+
+| 检查 | 命令 / 方式 | 结果 |
+|---|---|---|
+| 新断言 | `cd frontend; node src/settingsModel.test.mjs` | 全过，退出码 0 |
+| **反向对照 A** | 后端 `Level::ALL` 加一档 | 「等级表逐字同序」红，退出码 1 |
+| **反向对照 B** | 后端 `Format` 删掉 `Qwen` 变体 | 「格式键完全覆盖」红，退出码 1 |
+| **原始复现步骤** | 改后端 + 跑前端测试（修复前退出码 0） | 现为**退出码 1** |
+| 源码还原 | `git diff --quiet crates/app/src/thinking/mod.rs` | 「与 HEAD 一致」 |
+| 全套前端 | `cd frontend; npm test` | 退出码 0 |
+| 门禁 | `pwsh ./check.ps1` | 6 项全过、失败 0 项、退出码 0 |
+
+未验证项：无（纯测试改动 + 一处 `const`→`export`，无运行期行为变化）。

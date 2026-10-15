@@ -80,3 +80,19 @@ assert.equal(isSuccessfulFinish('{"ok":true,"finished":true,"summary":"x"}'), tr
   - B `agent/mod.rs::last_finish_summary` 改读 `"completed"` → 「后端与前端判据一致」红，退出码 1。
   - 两次均确认后端源码与 HEAD 一致（`git diff --quiet`）。
 - 原始复现步骤从「退出码 0」变成「退出码 1」。
+
+### 验证结果（2026-10-15）
+
+**结论：verified**
+
+| 检查 | 命令 / 方式 | 结果 |
+|---|---|---|
+| 新断言 | `cd frontend; node src/finishCard.test.mjs` | 45 例全过（新增 2 例），退出码 0 |
+| **反向对照 A** | `finish.rs` 的 `"finished"` 改 `"completed"` | 「字段名必须真的由后端产出」红，退出码 1 |
+| **反向对照 B** | `agent/mod.rs::last_finish_summary` 改读 `"completed"` | 「后端与前端判据一致」红，退出码 1 |
+| **原始复现步骤** | 改后端 + 跑前端测试（修复前退出码 0） | 现为**退出码 1** |
+| 源码还原 | `git diff --quiet` 两次逐个复核 | 两文件均「与 HEAD 一致」 |
+| 全套前端 | `cd frontend; npm test` | 退出码 0 |
+| 门禁 | `pwsh ./check.ps1` | 6 项全过、失败 0 项、退出码 0 |
+
+未验证项：无（纯测试改动，无运行期行为变化）。
