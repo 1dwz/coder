@@ -15,6 +15,12 @@ import { Markdown } from './markdown.jsx'
 import { StreamBody } from './StreamBody.jsx'
 import { ToolRow, SubagentTasks } from './toolCards.jsx'
 import { classifyLiveTextBlock } from './messageDecorate.js'
+import { parseContextNotice, contextSectionTitles } from './contextNotice.js'
+
+// 上下文段解析的唯一实现在 `contextNotice.js`（纯函数模块，`contextCard.test.mjs` 直接测它）。
+// 这里转出 `parseContextNotice` 是为了不搬动既有调用点（`threadPane.jsx` 从本文件取它）；
+// **不要**在本文件里再写一份实现——两份必然漂移，且漂移不报错。
+export { parseContextNotice }
 // ---------------- 消息 ----------------
 
 /// assistant 气泡正文。用 `React.memo` 包裹：`msg` 对象引用在历史列表中天然稳定
@@ -62,22 +68,20 @@ const SummaryCard = React.memo(function SummaryCard({ msg }) {
   )
 })
 
-/// 上下文段标记：正文以 ⟦ctx⟧ 开头（首轮注入的 user 消息：技能 / 项目规则 / MCP 状态 等）。
-/// 单独解析以便渲染为可折叠卡片，避免大段工作区规则以裸气泡淹没对话。
-const CTX_MARK = '⟦ctx⟧'
+/// 上下文段标记：正文以 ⟦ctx⟧ 开头（首轮注入的 user 消息：技能 / lazy MCP 清单 /
+/// 可用命令 / spec-kit 快照）。单独解析以便渲染为可折叠卡片，避免大段清单以裸气泡淹没对话。
+/// 解析实现住在 `contextNotice.js`（纯函数、有单测），本文件只做渲染。
 
-export function parseContextNotice(content) {
-  const c = content || ''
-  if (!c.startsWith(CTX_MARK)) return null
-  return { body: c.slice(CTX_MARK.length).replace(/^\n+/, '') }
-}
-
-/// 工作区上下文卡片：内容随工作区变化（技能/项目规则/MCP 连接状态），默认折叠。
+/// 工作区上下文卡片：内容随工作区变化（技能 / lazy MCP 清单 / 可用命令 / spec-kit 快照），
+/// 默认折叠。
+///
+/// 摘要列出正文里**实际存在**的分段标题（判据与提取实现都在 `contextNotice.js`，
+/// 配 `contextCard.test.mjs` 守着）。**不要**退回「硬编码一份已知段名清单再 filter」的写法：
+/// 清单过期时只会静默少列几项，不报错也不变红——实测它停在 2026-10-11 之前，
+/// 摘要只覆盖了正文的 39%（详见 `specs/008-context-card-summary/bugs/`）。
 const ContextCard = React.memo(function ContextCard({ parsed }) {
   const [open, setOpen] = useState(false)
-  // 概要用**已知的顶层分段名**（正文内的 AGENTS.md 标题不算），只在存在时展示
-  const KNOWN = ['可用技能', '子代理协作', '项目规则', 'MCP 连接状态']
-  const sections = KNOWN.filter((t) => parsed.body.includes(`## ${t}`))
+  const sections = contextSectionTitles(parsed.body)
   const bytes = new Blob([parsed.body]).size
   return (
     <div className={`ctx-notice ${open ? 'open' : ''}`}>
@@ -254,8 +258,8 @@ export const MessageView = React.memo(function MessageView({ msg }) {
   if (msg.role === 'user') {
     const imgs = parseMessageImages(msg.images)
     const hasText = !!(msg.content || '').trim()
-    // 服务端注入的工作区上下文（技能/项目规则/MCP 状态）：渲染为可折叠卡片，
-    // 避免大段规则以裸气泡淹没对话。仅当没有附图时才降级为卡片。
+    // 服务端注入的工作区上下文（技能 / lazy MCP 清单 / 可用命令 / spec-kit 快照）：
+    // 渲染为可折叠卡片，避免大段清单以裸气泡淹没对话。仅当没有附图时才降级为卡片。
     const ctx = imgs.length === 0 ? parseContextNotice(msg.content) : null
     if (ctx) return <ContextCard parsed={ctx} />
     // 运行中补入的消息（kind='input' 或本地乐观标记 inserted）：加标识，与普通提问区分，
