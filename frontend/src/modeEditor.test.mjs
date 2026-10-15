@@ -1,6 +1,7 @@
 // modeEditor.js 纯逻辑护栏（不启浏览器）。
 //   node frontend/src/modeEditor.test.mjs
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   validateModeName,
   modeDraft,
@@ -26,6 +27,7 @@ import {
   promptBytes,
   promptTooLong,
 } from './modeEditor.js'
+import { NAME_MAX_CHARS } from './definitionNames.js'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -37,34 +39,58 @@ t('模式名校验：空/空白串不通过', () => {
   assert.ok(validateModeName('   '), '空白串必须报错')
 })
 
-t('模式名校验：点与点路径不通过', () => {
+t('模式名校验：点与点路径不通过（名字是目录名，容器建不出来）', () => {
   assert.match(validateModeName('.'), /不能是/)
   assert.match(validateModeName('..'), /不能是/)
 })
 
-t('模式名校验：路径分隔符与特殊字符不通过', () => {
-  assert.ok(validateModeName('a/b'), '含 / 必须报错')
-  assert.ok(validateModeName('a\\b'), '含 \\ 必须报错')
-  assert.ok(validateModeName('a:b'), '含 : 必须报错')
-  assert.ok(validateModeName('a*b'), '含 * 必须报错')
-  assert.ok(validateModeName('a?b'), '含 ? 必须报错')
-  assert.ok(validateModeName('a"b'), '含 " 必须报错')
-  assert.ok(validateModeName('a<b'), '含 < 必须报错')
-  assert.ok(validateModeName('a>b'), '含 > 必须报错')
-  assert.ok(validateModeName('a|b'), '含 | 必须报错')
-  assert.ok(validateModeName('a\nb'), '含换行必须报错')
+t('模式名校验：非白名单字符一律不通过（后端是**白名单**，不是特殊字符黑名单）', () => {
+  // 后端 `modes::valid_name` 只允许 `is_ascii_alphanumeric | '-' | '_' | '.'`。
+  // 旧实现是黑名单（只拒 `/ \ : * ? " < > |`），于是下面这一整组在前端**放行**、
+  // 后端一律 400（实测 `PUT /api/modes/中文模式` → 400）。
+  for (const bad of [
+    'a/b', 'a\\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', 'a\nb',
+    // 空格与中文：黑名单时代最典型的漏网者
+    'a b', '我的模式', '中文模式', 'a@b', 'a#b', 'a+b', 'a(b)', 'a;b', "a'b", 'a=b',
+    'a%b', 'a&b', 'a!b', 'a^b', 'a$b', 'a~b', 'a{b}', 'a[b]', 'aé', 'a😀',
+  ]) {
+    assert.ok(validateModeName(bad), `必须报错: ${JSON.stringify(bad)}`)
+  }
+  // **有意差异**：点开头的模式名后端是**接受**的（`modes::scan_dir` 不跳点开头的文件，
+  // 实测 `PUT /api/modes/.foo` → 200），不要「顺手统一」成禁止。
+  for (const dotted of ['.foo', '.a.b']) {
+    assert.equal(validateModeName(dotted), '', `${dotted} 后端接受，前端不得拦`)
+  }
 })
 
-t('模式名校验：合法名字通过', () => {
-  assert.equal(validateModeName('default'), '')
-  assert.equal(validateModeName('minimal'), '')
-  assert.equal(validateModeName('我的模式'), '')
-  assert.equal(validateModeName('my-mode_123'), '')
+t('模式名校验：白名单内的名字通过，超长不通过', () => {
+  // 注意：**不含中文**。中文会被后端 400（旧用例把「我的模式」当合法名，正是那个缺陷的固化）。
+  for (const ok of ['default', 'minimal', 'my-mode_123', 'a.b']) {
+    assert.equal(validateModeName(ok), '', ok)
+  }
+  assert.match(validateModeName('a'.repeat(65)), /不得超过 64/)
+  assert.equal(validateModeName('a'.repeat(64)), '', '恰好 64 必须放行')
 })
 
-t('模式名校验：超长不通过', () => {
-  const long = 'a'.repeat(65)
-  assert.match(validateModeName(long), /不得超过 64/)
+// 跨语言契约（2026-10-15 补）：字符集与长度上限是**后端事实**，前端只是副本。
+t('名字判据与后端 modes::valid_name 同口径（跨语言契约）', () => {
+  const rs = readFileSync(new URL('../../crates/app/src/modes.rs', import.meta.url), 'utf8')
+  const at = rs.indexOf('pub(crate) fn valid_name')
+  assert.ok(at >= 0, '没找到 modes::valid_name —— 后端改名了，先修这条守卫')
+  const body = rs.slice(at, at + 600)
+  assert.match(body, /name\.len\(\) <= (\d+)/, '解析不到长度上限')
+  assert.equal(NAME_MAX_CHARS, Number(body.match(/name\.len\(\) <= (\d+)/)[1]), '前端长度上限必须与后端一致')
+  assert.match(
+    body,
+    /is_ascii_alphanumeric\(\)\s*\|\|\s*matches!\(c, '-' \| '_' \| '\.'\)/,
+    '后端字符集表达式变了（可能放宽或收紧）：NAME_CHARSET_RE 必须同步',
+  )
+  // 与子代理侧的**有意差异**：模式侧后端**不**禁点开头（各自的扫描器不同）。
+  // 这条断言防的是「顺手统一」——统一成禁止会把后端支持的名字挡在界面之外。
+  assert.doesNotMatch(body, /starts_with\('\.'\)/, '模式侧后端不禁点开头，前端也不得拦')
+  // 用真实规则回灌一组名字
+  for (const ok of ['a', 'a.b', '.foo']) assert.equal(validateModeName(ok), '', ok)
+  for (const bad of ['我的模式', 'a b', 'a@b']) assert.ok(validateModeName(bad), bad)
 })
 
 // ---------------- modeDraft ----------------

@@ -10,24 +10,30 @@
 // `normalizeNames` 从 `toolsCatalog.js` 导入再转出（本文件不再自带一份实现，理由见下方注释）。
 // 作用域可编辑判据的唯一实现在 `scopeGroups.js`（模式与子代理两侧共用一份），这里只转出。
 import { normalizeNames } from './toolsCatalog.js'
+import { nameShapeError } from './definitionNames.js'
 import { isEditableInScope } from './scopeGroups.js'
 
 export { normalizeNames }
 
-/// 模式名校验：后端**容器目录名**约束，不得为空、含路径分隔符/点前缀/特殊字符。
+/// 模式名校验：后端 `modes::valid_name` 的约束——**白名单**字符集
+/// （字母数字与 `-` `_` `.`）、≤64 字符。
 ///
-/// 模式名现在是磁盘上的目录名（容器布局），因此这里的约束比「只是文件名」更严：
-/// 一个非法名不只会写出坏文件，还会让整个容器建不出来。
+/// 形状部分（空 / 长度 / 字符集）走 `definitionNames.js::nameShapeError`——与子代理侧
+/// 共用同一份实现（两处后端函数的字符集那一段逐字相同）。
+///
+/// ⚠️ 后端**允许**点开头的模式名（`modes::scan_dir` 不跳点开头的文件，实测
+/// `PUT /api/modes/.foo` → 200），这是它与子代理的**有意差异**（各自的扫描器不同），
+/// 不要「顺手统一」——统一成禁止会把一个后端支持的名字挡在界面之外。
+/// 唯独 `.` 与 `..` 必须拦：模式名现在是磁盘上的**目录名**（容器布局），
+/// 这两个名字会让容器建不出来。
+///
+/// ⚠️ 这条校验是**白名单**：空格与中文都会被后端拒绝（实测 `PUT /api/modes/中文模式` → 400）。
+/// 不要退回「拒绝 `/ \ : * ? " < > |`」的黑名单写法——那会放行一多半后端不收的名字。
 export function validateModeName(name) {
-  const s = String(name || '').trim()
-  if (!s) return '模式名不能为空'
-  if (s.length > 64) return '模式名不得超过 64 字符'
+  const s = String(name ?? '').trim()
+  const shape = nameShapeError('模式名', s)
+  if (shape) return shape
   if (s === '.' || s === '..') return '模式名不能是 . 或 ..'
-  if (s.includes('/') || s.includes('\\') || s.includes(':') || s.includes('*') ||
-      s.includes('?') || s.includes('"') || s.includes('<') || s.includes('>') ||
-      s.includes('|') || s.includes('\n') || s.includes('\r')) {
-    return '模式名不得包含路径分隔符或特殊字符（/ \\ : * ? " < > |）'
-  }
   return ''
 }
 

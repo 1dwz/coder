@@ -21,6 +21,42 @@ export function scopeKeyOfItem(item) {
   return 'builtin'
 }
 
+/// 定义名的**字符集白名单**——与后端逐字一致（**唯一实现**，两分区共用）。
+///
+/// 后端判据（`modes::valid_name` 与 `agents::valid_name` 的字符集那一段完全相同）：
+/// `c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')`
+///
+/// ⚠️ 这是**白名单**不是黑名单。旧实现两处都写「拒绝 `/ \ : * ? " < > |`」的黑名单，
+/// 于是 `中文名` / `a b` / `a@b` 在前端**放行**、后端一律 400——用户填完整张表、
+/// 点保存才拿到报错（实测：`PUT /api/agents/中文名` 与 `/api/modes/中文模式` 均 400）。
+/// 注释当时写的就是白名单语义，实现却是黑名单，两者不一致且无测试发现。
+export const NAME_CHARSET_RE = /^[A-Za-z0-9._-]*$/
+
+/// 名称长度上限。后端是 `name.len() <= 64`（**UTF-8 字节数**）；
+/// 在白名单只允许 ASCII 的前提下字符数恒等于字节数，故这里用 `length` 即可。
+/// 若将来放宽白名单（允许 Unicode），必须同步改成按字节计。
+export const NAME_MAX_CHARS = 64
+
+/**
+ * 名字的**形状**校验（空 / 长度 / 字符集）——模式名与子代理类型名共用这一份。
+ *
+ * 只管两处**相同**的那部分；两处**有意不同**的部分（子代理禁点开头、模式因为名字是
+ * 目录名而额外禁 `.` / `..`）由各自调用方在拿到空串之后再判。
+ *
+ * @param {string} label 该侧的中文名（「类型名」/「模式名」），用于拼文案
+ * @param {string} name 待校验的名字
+ * @returns {string} 错误文案；**空串表示通过**
+ */
+export function nameShapeError(label, name) {
+  const s = String(name ?? '').trim()
+  if (!s) return `${label}不能为空`
+  if (s.length > NAME_MAX_CHARS) return `${label}不得超过 ${NAME_MAX_CHARS} 字符`
+  if (!NAME_CHARSET_RE.test(s)) {
+    return `${label}只能包含字母、数字与 - _ .（后端会拒绝空格、中文等其它字符）`
+  }
+  return ''
+}
+
 /// 作用域的人读名（提示文案用）。
 export function scopeLabelOf(scope) {
   return scope === 'global' ? '全局层' : '项目级'

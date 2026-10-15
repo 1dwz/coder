@@ -4,6 +4,7 @@
 // 这些判据错了**不会报错**，只会静默给出一个与后端不一致的界面：
 // 「按钮亮着、一点 400」或反过来「明明能改却置灰」。两种都是最难发现的失效。
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   validateAgentName,
   agentDraft,
@@ -23,6 +24,7 @@ import {
   agentToolsMode,
   INSTRUCTIONS_MAX_BYTES,
 } from './agentEditor.js'
+import { NAME_MAX_CHARS } from './definitionNames.js'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -34,11 +36,19 @@ t('类型名校验：空/空白串不通过', () => {
   assert.ok(validateAgentName('   '))
 })
 
-t('类型名校验：路径分隔符与特殊字符不通过（名字会变成文件名）', () => {
-  for (const bad of ['a/b', 'a\\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', 'a\nb']) {
-    assert.ok(validateAgentName(bad), `必须报错: ${bad}`)
+t('类型名校验：非白名单字符一律不通过（后端是**白名单**，不是特殊字符黑名单）', () => {
+  // 后端 `agents::valid_name` 只允许 `is_ascii_alphanumeric | '-' | '_' | '.'`。
+  // 旧实现是黑名单（只拒 `/ \ : * ? " < > |`），于是下面这一整组在前端**放行**、
+  // 后端一律 400 —— 用户填完整张表、点保存才拿到报错（实测 `PUT /api/agents/中文名` → 400）。
+  for (const bad of [
+    'a/b', 'a\\b', 'a:b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', 'a\nb',
+    // 空格与中文：黑名单时代最典型的漏网者
+    'a b', '分析员', '中文名', 'a@b', 'a#b', 'a+b', 'a(b)', 'a;b', "a'b", 'a=b',
+    'a%b', 'a&b', 'a!b', 'a^b', 'a$b', 'a~b', 'a{b}', 'a[b]', 'aé', 'a😀',
+  ]) {
+    assert.ok(validateAgentName(bad), `必须报错: ${JSON.stringify(bad)}`)
   }
-  // 点开头的名字必须在**前端**就拦（与后端 `agents::valid_name` 同口径）：
+  // 点开头的名字必须在前端就拦（与后端 `agents::valid_name` 同口径）：
   // `scan_dir` 跳过点开头的文件，因此这类名字存下去也永远不会被加载。后端已 400，
   // 前端不拦就只是让用户填完整张表、点保存才拿到 400。
   for (const dotted of ['.', '..', '.hidden', '.a.b']) {
@@ -46,11 +56,34 @@ t('类型名校验：路径分隔符与特殊字符不通过（名字会变成�
   }
 })
 
-t('类型名校验：合法名字通过，超长不通过', () => {
-  for (const ok of ['db-migrator', 'my_agent.v2', '分析员']) {
+t('类型名校验：白名单内的名字通过，超长不通过', () => {
+  // 注意：**不含中文**。中文会被后端 400（旧用例把「分析员」当合法名，正是那个缺陷的固化）。
+  for (const ok of ['db-migrator', 'my_agent.v2', 'Agent1', 'a.b-c_d']) {
     assert.equal(validateAgentName(ok), '', ok)
   }
   assert.match(validateAgentName('a'.repeat(65)), /不得超过 64/)
+  assert.equal(validateAgentName('a'.repeat(64)), '', '恰好 64 必须放行')
+})
+
+// 跨语言契约（2026-10-15 补）：字符集与长度上限是**后端事实**，前端只是副本。
+// 旧实现是黑名单且注释写的是白名单，两者不一致且无测试发现 —— 这里解析 Rust 源码钉住。
+t('名字判据与后端 agents::valid_name 同口径（跨语言契约）', () => {
+  const rs = readFileSync(new URL('../../crates/app/src/agents.rs', import.meta.url), 'utf8')
+  const at = rs.indexOf('pub(crate) fn valid_name')
+  assert.ok(at >= 0, '没找到 agents::valid_name —— 后端改名了，先修这条守卫')
+  const body = rs.slice(at, at + 600)
+  assert.match(body, /name\.len\(\) <= (\d+)/, '解析不到长度上限')
+  const limit = Number(body.match(/name\.len\(\) <= (\d+)/)[1])
+  assert.equal(NAME_MAX_CHARS, limit, '前端长度上限必须与后端一致')
+  assert.match(
+    body,
+    /is_ascii_alphanumeric\(\)\s*\|\|\s*matches!\(c, '-' \| '_' \| '\.'\)/,
+    '后端字符集表达式变了（可能放宽或收紧）：NAME_CHARSET_RE 必须同步',
+  )
+  assert.match(body, /!name\.starts_with\('\.'\)/, '后端禁点开头这条变了：前端对应检查要同步')
+  // 用真实规则回灌一组名字，确保「表达式对、判据也对」
+  for (const ok of ['a', 'a.b', 'A1-_']) assert.equal(validateAgentName(ok), '', ok)
+  for (const bad of ['分析员', 'a b', 'a@b', '.foo']) assert.ok(validateAgentName(bad), bad)
 })
 
 // ---------------- agentDraft 与双态 tools ----------------
