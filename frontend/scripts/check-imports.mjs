@@ -94,6 +94,31 @@ if (dir === 'src') {
 
 if (problems + unregistered > 0) process.exit(1)
 
+// 第三类**静默失效**：用例注册写在了执行器 `process.exit` 之后 —— 它只入数组、永不执行，
+// 而输出照旧打印「全部 N 个用例通过」（N 里还把它算进去了）。
+//
+// 实测（2026-10-15）：`modeEditor.test.mjs` 的执行器在文件中间，其后写着两条
+// `modesPayloadRows` 用例，**长期为空**；把执行器搬到末尾后用例数 42 → 45。
+// 这类失效没有任何运行时症状，只能靠静态检查发现。
+// 判据：执行器（`for (const [name, fn] of cases)`）之后不得再有 `t(` 注册。
+let orphanCases = 0
+if (dir === 'src') {
+  for (const f of files.filter((x) => /\.(test|e2e)\.mjs$/.test(x))) {
+    const lines = fs.readFileSync(path.join(dir, f), 'utf8').split(/\r?\n/)
+    const runnerAt = lines.findIndex((l) => /for \(const \[name, fn\] of cases\)/.test(l))
+    if (runnerAt < 0) continue
+    const after = lines.slice(runnerAt).filter((l) => /^\s*t\(/.test(l))
+    if (after.length) {
+      console.error(
+        `ORPHAN  ${f}  执行器在第 ${runnerAt + 1} 行，其后还有 ${after.length} 条用例注册` +
+        `（永不执行，但会被算进「全部 N 个用例」）：${after.map((l) => l.trim().slice(0, 40)).join(' / ')}`,
+      )
+      orphanCases++
+    }
+  }
+}
+if (orphanCases > 0) process.exit(1)
+
 // 铁律 4 的门禁：测试文件**不得抄一份被测实现**。
 // 判据（两条，都按函数名比对）：
 //   1) 测试里 `function X` 且 X 是某个 src 模块的导出 → 测的很可能是副本而不是产品逻辑；

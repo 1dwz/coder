@@ -5,6 +5,43 @@ export const GROUP_ORDER = ['文件', '命令', '交互', '扩展能力']
 /// 后端未归类工具的兜底分组名（与 `group_of` 的 `_` 分支同值）。
 export const FALLBACK_GROUP = '扩展能力'
 
+/// 外部工具命名空间前缀 → 来源类别。
+///
+/// **唯一实现**（本模块无任何 import，处在依赖链最底层）：模式白名单判据
+/// （`modeEditor.js`）、生效预览（`toolPreview.js`）、清单分组（本文件的
+/// `groupExternalTools`）三处共用它。
+///
+/// ⚠️ 权威在后端：`crates/app/src/mcp/mod.rs::TOOL_PREFIX`（`mcp__`）与
+/// `plugins/mod.rs::TOOL_PREFIX`（`ex__`）。两者**必须互不重叠**——同名 MCP server 与
+/// 插件会产生完全相同的工具名，上游以 400 拒收（后端注释里的实测结论）。
+/// 前端这几处只是副本，由 `toolPreview.test.mjs` 解析 Rust 源码把守（改前缀即红）。
+export const EXTERNAL_TOOL_PREFIXES = [
+  ['mcp__', 'mcp'],
+  ['ex__', 'plugin'],
+]
+
+/// 全部外部前缀字符串（判「这个名字是不是外部工具」用）。
+export const EXTERNAL_PREFIXES = EXTERNAL_TOOL_PREFIXES.map(([p]) => p)
+
+/// `mcp__<server>__<tool>` / `ex__<plugin>__<tool>` 的**分隔符**
+/// （后端 `mcp::TOOL_SEPARATOR` / `plugins::TOOL_SEPARATOR`，两处同为 `__`）。
+export const EXTERNAL_TOOL_SEPARATOR = '__'
+
+/// 名字是否带外部工具命名空间前缀（`mcp__` / `ex__` 打头）。
+///
+/// 用于「这一项是外部工具还是内置名」的分类；**不判断它是否合法**——
+/// 合法性由后端 `validate_tools` 判（前端只做分类与提示）。
+export function isExternalToolName(name) {
+  const n = String(name ?? '')
+  return EXTERNAL_PREFIXES.some((p) => n.startsWith(p))
+}
+
+/// 来源类别（`'mcp'` / `'plugin'`）→ 它的命名空间前缀。未知类别返回 mcp 之外的空串。
+export function prefixOfKind(kind) {
+  const hit = EXTERNAL_TOOL_PREFIXES.find(([, k]) => k === kind)
+  return hit ? hit[0] : ''
+}
+
 /// 名字数组归一：去空白、丢空项、去重、排序。
 ///
 /// 排序是为了让「勾选集合」成为可直接比较的值：后端落盘也按排序写，
@@ -96,14 +133,14 @@ export function groupExternalTools(tools) {
   /// 剥命名空间前缀与结尾的 `__<tool>`：只保留提供方那一段。
   const providerOf = (name, prefix) => {
     const rest = typeof name === 'string' && name.startsWith(prefix) ? name.slice(prefix.length) : ''
-    const cut = rest.indexOf('__')
+    const cut = rest.indexOf(EXTERNAL_TOOL_SEPARATOR)
     return cut > 0 ? rest.slice(0, cut) : ''
   }
   const buckets = new Map()
   for (const t of list) {
     const kind = t.plugin ? 'plugin' : t.mcp ? 'mcp' : ''
     if (!kind) continue
-    const provider = providerOf(t.name, kind === 'mcp' ? 'mcp__' : 'ex__') || '（未知来源）'
+    const provider = providerOf(t.name, prefixOfKind(kind)) || '（未知来源）'
     const key = `${kind}:${provider}`
     if (!buckets.has(key)) buckets.set(key, { kind, provider, items: [] })
     buckets.get(key).items.push(t)
@@ -124,7 +161,7 @@ export function groupExternalTools(tools) {
 export function wildcardForGroup(group) {
   const provider = String(group?.provider || '')
   if (!provider || provider === '（未知来源）') return ''
-  return group?.kind === 'mcp' ? `mcp__${provider}__*` : `ex__${provider}__*`
+  return `${prefixOfKind(group?.kind)}${provider}${EXTERNAL_TOOL_SEPARATOR}*`
 }
 
 /// 该组工具的全名清单（整组勾选 / 判断组状态用）。

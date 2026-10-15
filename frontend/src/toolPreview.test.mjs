@@ -7,6 +7,7 @@
 // 两个端点（模式 / 子代理类型）共用本文件里的全部函数，因此这里同时守住「两处答案一致」。
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { readFileSync } from 'node:fs'
 import {
   flattenSources,
   entryReachability,
@@ -15,6 +16,10 @@ import {
   universeOf,
   EXTERNAL_SOURCE_PREFIXES,
 } from './toolPreview.js'
+import {
+  EXTERNAL_PREFIXES, EXTERNAL_TOOL_SEPARATOR, prefixOfKind,
+} from './toolsCatalog.js'
+import { classifyEntry, isWildcardEntry, WILDCARD_SUFFIX, wildcardPrefix } from './modeEditor.js'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -196,9 +201,69 @@ t('effectiveSummary：子代理端点不硬套「某个类型」的名字', () =
   assert.match(effectiveSummary({ ...AGENT_SAMPLE, unrestricted: true }), /未声明工具白名单 → 不限制/)
 })
 
-t('外部来源前缀与后端 mcp::TOOL_PREFIX / plugins::TOOL_PREFIX 同值', () => {
-  assert.deepEqual(EXTERNAL_SOURCE_PREFIXES, [['mcp__', 'mcp'], ['ex__', 'plugin']])
-  assert.equal(entryReachability('ex__demo__do_it', ['ex__demo__do_it']).matched, true)
+// 跨语言契约（2026-10-15 补）：命名空间前缀是**后端事实**，前端三处只是副本。
+// 旧实现把自己抄的那份值与同一份字面量 deepEqual —— 断言的是「我认得我写的这串」。
+// 实测把后端 `mcp::TOOL_PREFIX` 改成 `mcpns__`、`plugins::TOOL_PREFIX` 改成 `ext__`，
+// 本文件与 catalogTab / modeEditor 三处前端测试**照旧全绿**；真漂移的症状是
+// 「界面上写进白名单的 `mcp__github__*` 被后端 400」或「工具全名解析不出提供方」。
+const MCP_RS = new URL('../../crates/app/src/mcp/mod.rs', import.meta.url)
+const PLUGINS_RS = new URL('../../crates/app/src/plugins/mod.rs', import.meta.url)
+
+/** 从 `mcp/mod.rs` / `plugins/mod.rs` 取 `pub const TOOL_PREFIX: &str = "…";`。 */
+function backendPrefix(rel, label) {
+  const src = readFileSync(rel, 'utf8')
+  const m = src.match(/pub const TOOL_PREFIX: &str = "([^"]+)";/)
+  assert.ok(m, `解析不到 ${label} 的 TOOL_PREFIX —— 后端改名了，先修这条守卫`)
+  assert.ok(m[1].length >= 2, `${label} 的前缀异常短：${m[1]}`)
+  return m[1]
+}
+
+/** 同上的 `TOOL_SEPARATOR`（两处后端同为 `__`）。 */
+function backendSeparator(rel, label) {
+  const src = readFileSync(rel, 'utf8')
+  const m = src.match(/pub const TOOL_SEPARATOR: &str = "([^"]+)";/)
+  assert.ok(m, `解析不到 ${label} 的 TOOL_SEPARATOR`)
+  return m[1]
+}
+
+t('外部来源前缀与后端 mcp/plugins::TOOL_PREFIX 逐字一致（跨语言契约）', () => {
+  const mcp = backendPrefix(MCP_RS, 'mcp')
+  const plugin = backendPrefix(PLUGINS_RS, 'plugins')
+  // 后端注释里的硬约束：两者**互不重叠**，否则同名 server 与插件产出相同工具名、上游 400 拒收。
+  assert.notEqual(mcp, plugin, '两个前缀相同会让工具名撞名（后端注释里的实测结论）')
+
+  assert.deepEqual(
+    EXTERNAL_SOURCE_PREFIXES,
+    [[mcp, 'mcp'], [plugin, 'plugin']],
+    '后端前缀变了：toolsCatalog.js::EXTERNAL_TOOL_PREFIXES 必须同步（三处前端共用它）',
+  )
+  // 分隔符也同源：拼名字与剥提供方都用它
+  assert.equal(EXTERNAL_TOOL_SEPARATOR, backendSeparator(MCP_RS, 'mcp'))
+  assert.equal(EXTERNAL_TOOL_SEPARATOR, backendSeparator(PLUGINS_RS, 'plugins'))
+
+  // 回灌真实前缀：分类判据必须认得它们
+  for (const [prefix, kind] of EXTERNAL_SOURCE_PREFIXES) {
+    assert.equal(classifyEntry(`${prefix}demo__do_it`), 'external', `${prefix} 全名应判为外部工具`)
+    assert.equal(classifyEntry(`${prefix}demo${EXTERNAL_TOOL_SEPARATOR}*`), 'wildcard', `${prefix} 通配应判为通配`)
+    assert.equal(prefixOfKind(kind), prefix, `${kind} 的前缀反查必须一致`)
+  }
+  assert.equal(entryReachability(`${EXTERNAL_PREFIXES[1]}demo__do_it`, [`${EXTERNAL_PREFIXES[1]}demo__do_it`]).matched, true)
+})
+
+t('通配后缀与后端 WILDCARD_SUFFIX 同字符（跨语言契约）', () => {
+  const src = readFileSync(new URL('../../crates/app/src/tools/restriction.rs', import.meta.url), 'utf8')
+  const m = src.match(/pub const WILDCARD_SUFFIX: char = '([^']+)';/)
+  assert.ok(m, '解析不到 restriction::WILDCARD_SUFFIX —— 后端改名了，先修这条守卫')
+  assert.equal(WILDCARD_SUFFIX, m[1], '后端通配后缀变了：modeEditor.js::WILDCARD_SUFFIX 必须同步')
+  // 模式白名单里的通配项必须能被前端自己认出来（否则「按钮亮着、一点存不下」）
+  assert.equal(isWildcardEntry(`mcp__github__${WILDCARD_SUFFIX}`), true)
+  assert.equal(wildcardPrefix(`mcp__github__${WILDCARD_SUFFIX}`), 'mcp__github__')
+  // 来源级通配（整个 server 全放行）：前缀就是 `mcp__`
+  assert.equal(isWildcardEntry(`mcp__${WILDCARD_SUFFIX}`), true)
+  assert.equal(wildcardPrefix(`mcp__${WILDCARD_SUFFIX}`), 'mcp__')
+  // 与后端一样的收紧点：不许给内置开通配、不许纯 `*`、不许 `*` 在中间
+  for (const bad of [`read_file${WILDCARD_SUFFIX}`, WILDCARD_SUFFIX, `mcp__a__*b${WILDCARD_SUFFIX}`, ''])
+    assert.equal(isWildcardEntry(bad), false, `必须不认: ${JSON.stringify(bad)}`)
 })
 
 t('预览面板是共享组件，两个分区都导入它（一份实现，不是两份）', () => {

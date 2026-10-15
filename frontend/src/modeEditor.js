@@ -9,7 +9,7 @@
 //
 // `normalizeNames` 从 `toolsCatalog.js` 导入再转出（本文件不再自带一份实现，理由见下方注释）。
 // 作用域可编辑判据的唯一实现在 `scopeGroups.js`（模式与子代理两侧共用一份），这里只转出。
-import { normalizeNames } from './toolsCatalog.js'
+import { normalizeNames, isExternalToolName } from './toolsCatalog.js'
 import { nameShapeError } from './definitionNames.js'
 import { isEditableInScope } from './scopeGroups.js'
 
@@ -163,17 +163,19 @@ export function modeDirty(baseline, draft) {
 /// - `external`：完整的外部工具全名（`mcp__github__list_issues`）；
 /// - `wildcard`：外部来源前缀通配（`mcp__github__*` / `mcp__*`）——见 `isWildcardEntry`；
 /// - `builtin`：内置 / 协议工具名（其余一切，由后端精确校验）。
+///
+/// 前缀判据走 `toolsCatalog.js::isExternalToolName`（**唯一实现**，与后端 TOOL_PREFIX 同源）；
+/// 此处不再内联字面量——那是第三份副本，改前缀时必漏。
 export function classifyEntry(name) {
   const n = String(name || '').trim()
   if (isWildcardEntry(n)) return 'wildcard'
-  if (n.startsWith('mcp__') || n.startsWith('ex__')) return 'external'
-  return 'builtin'
+  return isExternalToolName(n) ? 'external' : 'builtin'
 }
 
 /// 通配后缀（与后端 `tools::restriction::WILDCARD_SUFFIX` 同一字符）。
 export const WILDCARD_SUFFIX = '*'
 
-/// 是否为「外部来源前缀通配」项：末尾一个 `*`，前缀是 `mcp__` / `ex__` 打头且非空。
+/// 是否为「外部来源前缀通配」项：末尾一个 `*`，前缀是外部命名空间前缀打头且非空。
 ///
 /// **必须与后端 `wildcard_prefix` 判据一致**：前端放行而后端 400，用户会拿到一个
 /// 「按钮亮着、一点就报错」的界面；反过来（后端收下、前端不认）会让读回的定义在编辑器里
@@ -186,7 +188,7 @@ export function isWildcardEntry(name) {
   if (!n.endsWith(WILDCARD_SUFFIX)) return false
   const prefix = n.slice(0, -1)
   if (!prefix || prefix.includes(WILDCARD_SUFFIX)) return false
-  return prefix.startsWith('mcp__') || prefix.startsWith('ex__')
+  return isExternalToolName(prefix)
 }
 
 /// 通配项的前缀（无 `*`）；非通配项返回 `''`。

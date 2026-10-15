@@ -163,8 +163,12 @@ t('normalizeNames 只有一份实现，另外两处必须是转出', () => {
     assert.match(src, reexport, `${why}必须转出共享实现，否则调用方拿不到这个符号`)
     // 转出之外还得**本地导入**：只写 `export { x } from` 时文件内部用不了它，
     // 而内部调用点（modePayload / agentDirty 等）是真实存在的。
+    //
+    // 断言**不锁 import 的成员列表**：该文件还会从同一个叶子模块导入别的共享件
+    // （如 `isExternalToolName` / `nameShapeError`），把成员写死会在合法的加导入时假红
+    // （2026-10-15 实测踩到）。判据是「有这一条 import 语句且它带进了 normalizeNames」。
     assert.match(
-      src, /import \{ normalizeNames \} from '\.\/toolsCatalog\.js'/,
+      src, /import \{[^}]*\bnormalizeNames\b[^}]*\} from '\.\/toolsCatalog\.js'/,
       `${why}必须 import 后再 export（内部调用点仍按原名用它）`,
     )
   }

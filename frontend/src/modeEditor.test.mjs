@@ -461,18 +461,6 @@ t('modeDraftFrom：复制行为字段、不复制描述，且不共享数组引�
   assert.equal(zero.toolsMode, 'all')
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\\n${failed} 个用例失败` : `\\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
 
 t('modesPayloadRows：生效清单 + 被覆盖的那一层，两者都要列出', () => {
   // 后端 `modes` 是**层叠去重**的（一个名字只出现生效的那一条），`covered` 是被压住的同名定义。
@@ -493,3 +481,53 @@ t('modesPayloadRows：缺 covered 字段（旧后端）不炸，按空处理', (
   assert.deepEqual(modesPayloadRows({}), [], '整个响应缺失时给空数组，不给 undefined')
   assert.deepEqual(modesPayloadRows(null), [])
 })
+
+// ---------------- 外部命名空间前缀不得再长出副本 ----------------
+//
+// 这三处曾各写一份前缀字面量：`toolsCatalog.js`（分组）、`modeEditor.js`（白名单分类）、
+// `toolPreview.js`（来源前缀表）。副本的后果是改一处漏一处——实测把后端
+// `mcp::TOOL_PREFIX` 改成 `mcpns__`、`plugins::TOOL_PREFIX` 改成 `ext__`，
+// 三处前端测试**照旧全绿**（2026-10-15，见 specs/008-context-card-summary/bugs/）。
+// 现在唯一实现在 `toolsCatalog.js`（零 import 的叶子模块），其余两处必须**引用**它。
+//
+// 跨语言那半由 `toolPreview.test.mjs` 解析 Rust 源码把守；这里只守「副本不许长回来」。
+t('外部命名空间前缀只有一份字面量（其余文件必须引用，不得内联）', () => {
+  const cat = readFileSync(new URL('./toolsCatalog.js', import.meta.url), 'utf8')
+  assert.match(cat, /export const EXTERNAL_TOOL_PREFIXES = \[/, '唯一实现必须留在 toolsCatalog.js')
+  assert.match(cat, /export const EXTERNAL_TOOL_SEPARATOR = '/, '分隔符也住在这里')
+
+  // 白名单分类与来源前缀表都不得再出现前缀字面量（注释不算：先剥注释）
+  const stripComments = (s) => s
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/(^|[^:'"`\\])\/\/[^\n]*$/gm, '$1 ')
+  for (const [file, why] of [
+    ['./modeEditor.js', '白名单分类'],
+    ['./toolPreview.js', '来源前缀表'],
+  ]) {
+    const src = stripComments(readFileSync(new URL(file, import.meta.url), 'utf8'))
+    for (const prefix of ['mcp__', 'ex__']) {
+      assert.ok(
+        !src.includes(`'${prefix}'`) && !src.includes(`"${prefix}"`),
+        `${why}（${file}）里又出现前缀字面量 ${prefix} —— 必须从 toolsCatalog.js 引用`,
+      )
+    }
+  }
+  // 它们确实引用到了
+  const picker = readFileSync(new URL('./modeEditor.js', import.meta.url), 'utf8')
+  assert.match(picker, /isExternalToolName/, 'modeEditor 必须引用共享判据')
+  const preview = readFileSync(new URL('./toolPreview.js', import.meta.url), 'utf8')
+  assert.match(preview, /EXTERNAL_TOOL_PREFIXES/, 'toolPreview 必须引用共享前缀表')
+})
+
+let failed = 0
+for (const [name, fn] of cases) {
+  try {
+    fn()
+    console.log(`  ok  ${name}`)
+  } catch (e) {
+    failed++
+    console.error(`FAIL  ${name}\\n      ${e.message}`)
+  }
+}
+console.log(failed ? `\\n${failed} 个用例失败` : `\\n全部 ${cases.length} 个用例通过`)
+process.exit(failed ? 1 : 0)

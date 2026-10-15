@@ -10,13 +10,14 @@
 // 失效形态**——名单里写错一项，工具只是静默消失，用户看不到任何报错。
 
 import { isWildcardEntry, wildcardPrefix } from './modeEditor.js'
-import { normalizeNames } from './toolsCatalog.js'
+import { normalizeNames, EXTERNAL_TOOL_PREFIXES } from './toolsCatalog.js'
 
 /// 外部来源前缀 → 来源类别（与后端 `mcp::TOOL_PREFIX` / `plugins::TOOL_PREFIX` 逐字一致）。
-export const EXTERNAL_SOURCE_PREFIXES = [
-  ['mcp__', 'mcp'],
-  ['ex__', 'plugin'],
-]
+///
+/// 这里是**转出**而不是自己写一份：唯一实现在 `toolsCatalog.js`
+/// （本模块与 modeEditor / toolsCatalog 三处共用），
+/// 由 `toolPreview.test.mjs` 解析 Rust 源码把守。
+export const EXTERNAL_SOURCE_PREFIXES = EXTERNAL_TOOL_PREFIXES
 
 /// 把端点的 `external_sources`（`{mcp:[…], plugins:[…]}`）摊平成
 /// `[{kind, name, status, enabled, toolCount}]`——`entryReachability` 要按「来源」查状态，
