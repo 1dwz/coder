@@ -40,16 +40,22 @@
 
 ## 待做
 
-- [ ] **T004 `agents`（26 行 / 22 props）**——剩余最大块。**22 个标识符，拆前先按状态簇分解**
-      （照 `useGoal.js` 的手法），别产生一个 22 props 的巨组件。
-      **2026-10-15 第 8 轮勘察时先撞见两个真缺陷并修掉了**（陈旊指令预览，见
-      `specs/011-stale-prompt-preview/`），T004 本体顺延——本轮交付是那个修复。
-- [ ] T005 `modes`（25 行 / 21 props）——同上
+- [ ] **T005 `modes`（25 行 / 21 props）**——与 `agents` 完全同构，**先抽状态簇**
+      （照 `useAgents.js` 的手法：8 state + 6 handler → `useModes.js`），别产出 21 props 的巨组件。
+      注意事项：模式侧多了 `loadTemplate`（以某个模式为模板，不写界面状态）与 `refreshTools()`
+      副作用；两者都要一起搬。
 - [ ] T006 `tasks` / `catalog` / `storage` 三个小块（15 / 10 / 10 行）
 - [ ] T007 头部按钮组 5 块 + `mcp` / `plugin` 空壳 2 块（各 ≤2 props）
 - [ ] T008 `SettingsShell` 层（左栏导航 + 右栏头部 + 分区分发）
 
 ## 已完成
+
+### T004 `agents` 状态簇（自 App.jsx 抽出，2026-10-15）
+- [X] `useAgents.js::useAgents({ currentCwdRef, setPromptPreview })`；App.jsx 3989 → **3834 行**
+- [X] 保真核对：158 行正文逐字相同（仅缩进/位置不同）
+- [X] `toolPreview.test.mjs` 的作废口径守卫改为**按符号所在文件解析**（模式侧 App / 子代理侧 hook）
+- [X] 反向对照 5 方向全部变红并各自点名；还原后绿
+- [X] 四道静态检查全 0；门禁 6/6；dev 真实 DOM 40/40（子代理全流程含保存后作废预览）
 
 ### T003 `model`（模型分区，36 行 / 5 props）
 - [X] `settingsModelPanel.jsx::SettingsModelPanel` 抽出；App.jsx 3999 → **3968 行**
