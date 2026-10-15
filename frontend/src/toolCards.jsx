@@ -40,7 +40,14 @@ const TOOL_META = {
   write_file: { label: '写入文件', icon: 'pencil', kind: 'path', key: 'path' },
   edit_file: { label: '编辑文件', icon: 'pencil', kind: 'path', key: 'path' },
   list_dir: { label: '列出目录', icon: 'folder', kind: 'path', key: 'path' },
+  // 搜索卡片：形态由 `CARD_HINTS.search` 校正（与后端 `card_of` 的 `Card::Search` 同源），
+  // 这里只补**中文标签**——`card` 描述的是形态、不是名字，缺了这一行就会显示成裸英文名。
+  search_code: { label: '搜索代码', icon: 'folder', kind: 'path', key: 'pattern' },
   use_skill: { label: '读取技能', icon: 'file', kind: 'name', key: 'name', prefix: '技能' },
+  // 同上：形态是 `generic`，中文标签只能在这里给。摘要取参数里的名字，
+  // 否则用户只看到「运行成功」，不知道加载了哪条命令 / 连了哪个 server。
+  use_command: { label: '加载流程指引', icon: 'file', kind: 'name', key: 'name', prefix: '命令' },
+  mcp_reconnect: { label: '连接 MCP server', icon: 'tool', kind: 'name', key: 'server', prefix: 'server' },
   spawn_subagent: { label: '派发子代理', icon: 'tool', kind: 'subagent' },
   update_plan: { label: '更新任务计划', icon: 'tool', kind: 'plan' },
   // `kind: 'finish'` 而非 `'name'`：summary 现在是**整篇 HTML 结论**，
@@ -52,7 +59,9 @@ const TOOL_META = {
   // 失败/异常仍回落通用工具行（与 finish_task 一致）。键取自 `GOAL_TOOL`（唯一来源）。
   [GOAL_TOOL]: { label: '结束目标', icon: 'tool', kind: 'finish' },
   // `get_goal_status`：只读查询当前目标进度/阻塞计数/预算（仅 goal 轮出现）。
-  goal_status: { label: '查询目标状态', icon: 'clock', kind: undefined },
+  // **键名必须是后端规范名**（`goal::STATUS_TOOL_NAME`）：写成 `goal_status` 时本行永远命中不了，
+  // 界面回落到裸英文名——这类错键不会报错，只能靠 `toolMeta.test.mjs` 的跨语言断言钉住。
+  get_goal_status: { label: '查询目标状态', icon: 'clock', kind: undefined },
   ask_user_question: { label: '询问用户', icon: 'question', kind: 'ask' },
 }
 
