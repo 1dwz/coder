@@ -121,6 +121,28 @@
 
 （下一轮候选见本文件下方那一份——**唯一出处**，此处不再另记。）
 
+2026-10-15 轮（长期目标「持续打磨前端」第 3 次）：**前缀副本 + 测试自己失效**。
+两件事都是「测试自己骗自己」，用同一套反向对照发现。
+
+① **命名空间前缀在三处各写一份**（`toolsCatalog` 分组 / `modeEditor` 白名单分类 /
+`toolPreview` 来源前缀表），尾部测试用自己抄的那份值互相比对——断言的是「我认得我写的这串」。
+实测把后端 `mcp::TOOL_PREFIX` 改 `mcpns__`、`plugins::TOOL_PREFIX` 改 `ext__`，
+三处前端测试**全部退出码 0**。修法：前缀唯一实现收敛到 `toolsCatalog.js`
+（零 import 的叶子模块）；补跨语言断言（解析两个 `TOOL_PREFIX` + `TOOL_SEPARATOR` +
+`restriction::WILDCARD_SUFFIX`，并断言「两前缀不相同」）；再加「副本不许长回来」。
+
+② **`modeEditor.test.mjs` 的用例从未执行**：执行器（`process.exit`）在文件**中间**，
+其后两条 `modesPayloadRows` 用例只入数组、永不执行，而输出照旧打印「全部 42 个通过」。
+搬移后用例数 **42 → 45**。已固化为 `check-imports.mjs` 的静态检查（`ORPHAN`）。
+
+顺带：`catalogTab.test.mjs` 那条「normalizeNames 必须 import 再 export」把 import 的
+**成员列表**写死了，本轮给 `modeEditor.js` 加同源导入后它假红——放宽为「有这条 import
+且带进了 normalizeNames」（判据没变，不锁死成员）。
+
+结论与手法已固化进 `代码质量基线.md` 铁律 6（含新增的「测试自己失效」一类与
+「用例数没涨要当没生效」这条推论）；缺陷记录 `specs/008-context-card-summary/bugs/namespace-prefix-copies.md`。
+**本文件不重述。**
+
 2026-10-15 轮（长期目标「持续打磨前端」第 2 次，接上一段）：**一处真实功能缺陷**。
 设置页「子代理 / 模式」两个分区新建定义时，前端**黑名单**校验放行空格与中文，
 后端**白名单**一律 400 —— 用户填完整张表点保存才拿到报错。
@@ -212,13 +234,13 @@
    口径与做法见 `前端视图拆分.md`。
 1. `App.jsx` 里的会话/流式状态机（约 1500 行的 handler 区）与队列 / 撤销 / 草稿状态簇，
    尚未按域拆 hook（队列 / 撤销 / 草稿 / 压缩都已是自洽状态簇，可照 `useGoal.js` 的手法再抽）。
-2. **继续扫「假护栏」**：本轮一轮内就抓到三处（终态集合 / finish 字段名 / 思考表），
-   做法已固化为「把后端源码改掉，看前端测试会不会红」。
-   已知还剩这些候选（本轮未验，**先做反向对照再决定改不改**）：
-   - `agentEditor.test.mjs`（4 处声称同后端，无 `readFileSync(crates/...)`）
-   - `catalogTab.test.mjs`（3 处）、`modeEditor.test.mjs`（3 处）
-   - `definitionNames.test.mjs`（1 处）、`toolPresentation.test.mjs`（2 处）
-   - `runChanges.test.mjs` 已解析 `snapshots.rs`（**正确样板，不要动**）
+2. **继续扫「假护栏」**（2026-10-15 前两轮已扫完 6 处；剩余候选已逐个核过**不属此类**）：
+   剩余 5 个「声称同后端」但未读 Rust 源码的测试文件是 `definitionNames` / `goalCard` /
+   `runMode` / `runModes` / `settingsSplit` —— 它们的「后端」字样只是**解释背景**
+   （说明这条判据为什么存在），断言对象是纯函数行为，不含后端取值副本。**不要为扫而扫**。
+   将来新增前端枚举/清单副本时，按铁律 6 的自查问题办（权威源在哪一行、怎么解析）。
+   另一类仍值得偶发核查的是「测试自己失效」（用例数是否真的涨了、
+   `ORPHAN` 之外还有没有别的静默跳过形态）。
 3. 子代理**单独试跑**（`POST /api/agents/:name/test`）：能一次验证「白名单 + 指令 + 模型覆盖」
    一整条配置，但代价高（真跑一个子会话、要活进程与已配置模型）。**优先级最低**。
 4. 模式/子代理定义的**导入导出与跨层复制**：属「方便配置」而非正确性缺口，且与
