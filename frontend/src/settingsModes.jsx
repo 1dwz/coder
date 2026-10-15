@@ -83,12 +83,15 @@ function NewModeForm({ modes, scope, canWriteProject, globalDir, onScopeChange, 
         <span>模式名 <b>*</b></span>
         <input
           value={name}
-          placeholder="例如：rust / 只读复核 / 我的收窄模式"
+          placeholder="例如：rust / review / limited"
           autoComplete="off"
           autoFocus
           onChange={(e) => setName(e.target.value)}
         />
-        <small>写入 <code>{target}</code>；不得含路径分隔符或特殊字符。</small>
+        <small>
+          写入 <code>{target}</code>；只能用字母、数字与 <code>- _ .</code>（
+          <b>不支持中文与空格</b>）。
+        </small>
       </label>
       <div className="modes-new-field">
         <span>复制自</span>

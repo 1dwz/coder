@@ -65,13 +65,14 @@ function NewAgentForm({ agents, scope, canWriteProject, globalDir, onScopeChange
         <span>类型名 <b>*</b></span>
         <input
           value={name}
-          placeholder="例如：db-migrator / 分析员 / sql-reviewer"
+          placeholder="例如：db-migrator / sql-reviewer / rust-helper"
           autoComplete="off"
           autoFocus
           onChange={(e) => setName(e.target.value)}
         />
         <small>
-          写入 <code>{target}</code>；不得含路径分隔符、不得以 <code>.</code> 开头。
+          写入 <code>{target}</code>；只能用字母、数字与 <code>- _ .</code>（
+          <b>不支持中文与空格</b>），不得以 <code>.</code> 开头。
           内置类型（general / explore）是保留名。
         </small>
       </label>
