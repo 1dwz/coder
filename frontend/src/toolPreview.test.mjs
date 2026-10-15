@@ -317,41 +317,53 @@ t('两个分区的指令预览作废口径必须一致（否则一侧留下陈�
   //
   // 本条用「三个入口都要作废」的形态断言堵住它（三个入口均为用户可见的切换点）：
   // 选中、保存、删除。反向对照：把任一处的 setPromptPreview(null) 删掉，本条即红。
-  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
-  const lines = app.split(/\r?\n/)
-  const bodyOf = (name) => {
+  //
+  // ⚠️ **符号住在哪个文件要显式给出**（2026-10-15 加）：子代理侧那三个 handler
+  // 已随状态簇搬进 `useAgents.js`（hook）；只读 App.jsx 会找不到函数而报红——
+  // 那是「搬迁迫使你决定断言指向哪」的预期行为，不是守卫坏了。
+  const files = {
+    mode: readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'),
+    agent: readFileSync(new URL('./useAgents.js', import.meta.url), 'utf8'),
+  }
+  const linesOf = { mode: files.mode.split(/\r?\n/), agent: files.agent.split(/\r?\n/) }
+  const bodyOf = (side, name) => {
+    const lines = linesOf[side]
     const at = lines.findIndex((l) => new RegExp(`(const|function)\\s+${name}\\b`).test(l))
-    assert.ok(at >= 0, `找不到函数：${name}`)
+    assert.ok(at >= 0, `在 ${side} 侧找不到函数：${name}（搬迁后请同步本用例的文件映射）`)
     let depth = 0
     for (let i = at; i < lines.length; i++) {
       for (const ch of lines[i]) { if (ch === '{') depth++; else if (ch === '}') depth-- }
       if (i > at && depth <= 0) return lines.slice(at, i + 1).join('\n')
     }
-    return assert.fail(`函数体大括号不配对：${name}`)
+    return assert.fail(`函数体大括号不配对：${side}/${name}`)
   }
   // 保存：两侧都必须作废（**沿调用链判定**——模式侧那句在 `loadModeEffective` 里，
   // 由 `saveMode` 调用它而生效；只查函数字面会把一条本来就对的路径报成红的）。
   // 反向对照：把链上任一环的 `setPromptPreview(null)` 删掉，本条即红。
-  const reaches = (body) => {
+  const reaches = (side, body) => {
     if (/setPromptPreview\(null\)/.test(body)) return true
     for (const callee of ['loadModeEffective', 'loadAgentEffective', 'loadMode', 'loadAgent']) {
-      if (body.includes(callee + '(') && /setPromptPreview\(null\)/.test(bodyOf(callee))) return true
+      if (body.includes(callee + '(')) {
+        const lines = linesOf[side]
+        const ok = lines.some((l, i) => new RegExp(`(const|function)\\s+${callee}\\b`).test(l))
+        if (ok && /setPromptPreview\(null\)/.test(bodyOf(side, callee))) return true
+      }
     }
     return false
   }
-  for (const [fn, why] of [['saveMode', '模式'], ['saveAgentDef', '子代理']]) {
-    assert.ok(reaches(bodyOf(fn)),
+  for (const [side, fn, why] of [['mode', 'saveMode', '模式'], ['agent', 'saveAgentDef', '子代理']]) {
+    assert.ok(reaches(side, bodyOf(side, fn)),
       `${why}保存后必须作废指令预览（直接清或经被调函数清）：否则面板显示改前那份 system，而旁边写着“保存成功”`)
   }
   // 删除：两侧都必须作废（定义已不存在，旧全文没有可刷新的对象）
-  for (const [fn, why] of [['removeMode', '模式'], ['removeAgentDef', '子代理']]) {
-    assert.match(bodyOf(fn), /setPromptPreview\(null\)/,
+  for (const [side, fn, why] of [['mode', 'removeMode', '模式'], ['agent', 'removeAgentDef', '子代理']]) {
+    assert.match(bodyOf(side, fn), /setPromptPreview\(null\)/,
       `${why}删除后必须作废指令预览（留着会显示已不存在的定义的 system 全文）`)
   }
   // 选中：两条路径合起来必须覆盖两个分区（模式侧在 loadModeEffective、子代理侧在 loadAgent）
   assert.ok(
-    /setPromptPreview\(null\)/.test(bodyOf('loadModeEffective'))
-    && /setPromptPreview\(null\)/.test(bodyOf('loadAgent')),
+    /setPromptPreview\(null\)/.test(bodyOf('mode', 'loadModeEffective'))
+    && /setPromptPreview\(null\)/.test(bodyOf('agent', 'loadAgent')),
     '选中路径必须作废指令预览（换模式/换类型后不得留下上一个的 system）',
   )
 })
