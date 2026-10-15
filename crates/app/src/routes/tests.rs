@@ -10,6 +10,8 @@ use axum::extract::Query;
 use axum::http::HeaderMap;
 use axum::http::Request;
 
+mod bgtask;
+
 /// **回归护栏（前端卡「执行中」）**：SSE 流自终止的三条错误事件必须带
 /// `terminal:true`，否则前端 `subscribeRun` 的终态判据
 /// （`type==='done' || type==='cancelled' || terminal===true`）不成立：
@@ -1046,7 +1048,7 @@ async fn 补入输入超上限返回429() {
     let run = db.create_run(&sid, "任务", None, None).unwrap();
     let _sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
     for i in 0..crate::db::Db::MAX_INPUTS_PER_RUN {
-        db.push_run_input(&run.id, &format!("纠偏{i}"), None)
+        db.push_run_input(&run.id, &format!("纠偏{i}"), None, None)
             .unwrap();
     }
     let resp = runs::input_to_run(

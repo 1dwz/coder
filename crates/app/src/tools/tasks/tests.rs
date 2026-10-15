@@ -79,7 +79,7 @@ fn lock_ok_容忍中毒() {
 #[tokio::test]
 async fn 中毒后后台任务查询不panic() {
     let tm = TaskManager::new();
-    let task = tm.create("echo hi", 60);
+    let task = tm.create("echo hi", 60, None, None);
     // 毒化任务状态锁
     let t2 = task.clone();
     let _ = std::thread::spawn(move || {
@@ -103,21 +103,21 @@ async fn 中毒后后台任务查询不panic() {
 fn retain_recent_驱逐超期终态任务保留运行中() {
     let tm = TaskManager::new();
     // 一个「很久以前就结束」的任务
-    let old = tm.create("echo old", 60);
+    let old = tm.create("echo old", 60, None, None);
     {
         let mut inner = lock_ok(&old.inner);
         inner.status = "completed".into();
         inner.ended_at = Some(now_ms() - TERMINAL_KEEP_MS - 60_000);
     }
     // 一个刚结束的任务
-    let fresh = tm.create("echo fresh", 60);
+    let fresh = tm.create("echo fresh", 60, None, None);
     {
         let mut inner = lock_ok(&fresh.inner);
         inner.status = "completed".into();
         inner.ended_at = Some(now_ms());
     }
     // 一个仍在运行的任务
-    let live = tm.create("sleep 9999", 60);
+    let live = tm.create("sleep 9999", 60, None, None);
 
     tm.retain_recent();
 
@@ -137,7 +137,7 @@ fn retain_recent_总数封顶淘汰最旧() {
     let base = now_ms();
     let mut ids = Vec::new();
     for i in 0..(MAX_TASKS + 50) {
-        let t = tm.create(&format!("cmd{i}"), 60);
+        let t = tm.create(&format!("cmd{i}"), 60, None, None);
         {
             let mut inner = lock_ok(&t.inner);
             inner.status = "completed".into();
@@ -162,7 +162,7 @@ fn retain_recent_总数封顶淘汰最旧() {
 
 /// 构造一个「已结束且带输出」的任务，供读输出 / 终止类测试直接摆状态（不起真实进程）。
 fn seeded_task(tm: &TaskManager, out: &str, err: &str, status: &str) -> Arc<Task> {
-    let t = tm.create(&format!("seed-{status}"), 60);
+    let t = tm.create(&format!("seed-{status}"), 60, None, None);
     {
         let mut inner = lock_ok(&t.inner);
         inner.stdout.append(out);
@@ -186,12 +186,15 @@ fn seeded_running_task(
     timeout: u64,
     created_at_ms_ago: i64,
 ) -> Arc<Task> {
-    let seed = tm.create(name, timeout);
+    let seed = tm.create(name, timeout, None, None);
     let t = Arc::new(Task {
         id: seed.id.clone(),
         command: seed.command.clone(),
         timeout: seed.timeout,
         created_at: now_ms() - created_at_ms_ago,
+        // 归属：本辅助只构造「已运行中」的计时用任务，无会话上下文。
+        session_id: None,
+        run_id: None,
         inner: Mutex::new(TaskInner {
             status: "running".into(),
             exit_code: None,
@@ -272,7 +275,7 @@ async fn get_task_output_分离stdout与stderr() {
     assert!(s.contains("failed"), "应展示任务状态: {s}");
 
     // 无输出的任务：必须明说，不能返回难以区分的空串
-    let empty = tm.create("no-output", 60);
+    let empty = tm.create("no-output", 60, None, None);
     {
         let mut inner = lock_ok(&empty.inner);
         inner.status = "completed".into();
@@ -338,7 +341,7 @@ async fn get_task_output_错误分支可操作() {
 #[tokio::test]
 async fn get_task_output_头部丢失有明确提示() {
     let tm = TaskManager::new();
-    let t = tm.create("big", 60);
+    let t = tm.create("big", 60, None, None);
     {
         let mut inner = lock_ok(&t.inner);
         // 每条 1000 字节，1500 条 ≈ 1.5MB > OUT_TEXT_CAP，触发裁剪
@@ -380,7 +383,7 @@ async fn kill_task_非活跃任务幂等() {
 #[tokio::test]
 async fn kill_task_标记killed并放行看门狗() {
     let tm = TaskManager::new();
-    let t = tm.create("sleep", 3600);
+    let t = tm.create("sleep", 3600, None, None);
     {
         let mut inner = lock_ok(&t.inner);
         inner.started_at = Some(now_ms());
@@ -423,7 +426,7 @@ fn summary_空与截断分支() {
 
     let mut ids = Vec::new();
     for i in 0..5 {
-        let t = tm.create(&format!("c{i}"), 60);
+        let t = tm.create(&format!("c{i}"), 60, None, None);
         ids.push(t.id.clone());
     }
     let s = tm.summary();
@@ -434,7 +437,7 @@ fn summary_空与截断分支() {
 
     // 加到 25 条 → 超过 20，应截断并说明
     for i in 0..25 {
-        tm.create(&format!("d{i}"), 60);
+        tm.create(&format!("d{i}"), 60, None, None);
     }
     let s2 = tm.summary();
     assert!(s2.contains("仅列最近 20 条"), "应说明只列最近 20: {s2}");
@@ -456,7 +459,7 @@ async fn gbk_后台输出经真实管道不丢内容() {
     use tokio::io::AsyncWriteExt;
 
     let tm = TaskManager::new();
-    let task = tm.create("gbk-producer", 60);
+    let task = tm.create("gbk-producer", 60, None, None);
     // 真实管道：一端写 GBK 字节，另一端作为 spawn_pipe_collector 的输入
     let (mut wr, rd) = tokio::io::duplex(64 * 1024);
     spawn_pipe_collector(rd, task.clone(), false, PipeKind::Stdout);
@@ -490,7 +493,7 @@ async fn gbk_后台stderr独立采集() {
     use tokio::io::AsyncWriteExt;
 
     let tm = TaskManager::new();
-    let task = tm.create("gbk-stderr", 60);
+    let task = tm.create("gbk-stderr", 60, None, None);
     let (mut wr, rd) = tokio::io::duplex(64 * 1024);
     spawn_pipe_collector(rd, task.clone(), false, PipeKind::Stderr);
 
@@ -608,7 +611,7 @@ fn fmt_task_输出预览与空输出() {
     assert!(s.contains("oops stderr"), "应含错误内容: {s}");
 
     // 无输出的任务：不应出现空的预览标题
-    let empty = tm.create("quiet", 60);
+    let empty = tm.create("quiet", 60, None, None);
     {
         let mut inner = lock_ok(&empty.inner);
         inner.status = "completed".into();
@@ -721,8 +724,8 @@ async fn wait_task_创建超期但刚启动时仍能等待到完成() {
 #[test]
 fn list_snapshots_字段完整且倒序() {
     let tm = TaskManager::new();
-    let t1 = tm.create("echo one", 60);
-    let t2 = tm.create("echo two", 60);
+    let t1 = tm.create("echo one", 60, None, None);
+    let t2 = tm.create("echo two", 60, None, None);
 
     let all = tm.list_snapshots(None, 100);
     assert_eq!(all.len(), 2);
@@ -780,7 +783,7 @@ fn kill_幂等且区分不存在() {
     assert!(!found, "不存在的任务必须回 found=false");
 
     // 运行中 → 置 killed
-    let t = tm.create("echo hi", 60);
+    let t = tm.create("echo hi", 60, None, None);
     let (found, msg) = tm.kill(&t.id);
     assert!(found);
     assert!(msg.contains("已终止"), "运行中应报告已终止: {msg}");
@@ -806,7 +809,7 @@ fn kill_幂等且区分不存在() {
 #[test]
 fn 任务完成置位在无接收者时也生效() {
     let tm = TaskManager::new();
-    let t = tm.create("echo no-subscriber", 60);
+    let t = tm.create("echo no-subscriber", 60, None, None);
     // 此刻没有任何 receiver（create 里 channel(false).0 已丢弃 rx）
     assert_eq!(t.done.receiver_count(), 0, "前提：创建后无接收者");
 
@@ -816,4 +819,190 @@ fn 任务完成置位在无接收者时也生效() {
         *t.done.subscribe().borrow(),
         "无接收者时置位也必须被记住（send 会静默丢值）"
     );
+}
+
+/// 造一个「运行中」的任务（不起真进程：pid 留 None，避免误杀）。
+fn running_task(tm: &TaskManager, session: Option<&str>) -> Arc<Task> {
+    tm.create("echo hi", 60, session.map(String::from), None)
+}
+
+// ---------------------------------------------------------------------------
+// 终态收敛点（`TaskManager::finish`）
+// ---------------------------------------------------------------------------
+
+/// `finish` 必须**幂等**：重复调用只第一次真完成，之后的不得覆盖状态、不得重复触发回调。
+///
+/// 为什么这是硬要求：看门狗与结束回收会并发竞争同一个任务（任务恰好在超时那一刻结束），
+/// 没有幂等闸时后到的那个会把 `completed` 覆盖成 `timed_out`——用户看到「明明成功却报超时」。
+#[test]
+fn finish_幂等只第一次生效() {
+    let tm = TaskManager::new();
+    let t = running_task(&tm, None);
+    let first = tm.finish(&t, "completed", Some(0));
+    assert!(first.is_some(), "第一次必须真的完成");
+    assert_eq!(first.unwrap().status, "completed");
+
+    // 第二次（模拟看门狗后到）：不得把 completed 覆盖成 timed_out
+    let second = tm.finish(&t, "timed_out", None);
+    assert!(second.is_none(), "已终态时不得重复生效");
+    let inner = lock_ok(&t.inner);
+    assert_eq!(inner.status, "completed", "状态不得被后到者覆盖");
+    assert_eq!(inner.exit_code, Some(0), "退出码不得被后到者清掉");
+}
+
+/// 终态快照必须带出归属：那是「结果该送到哪」的唯一依据。
+#[test]
+fn finish_快照带出归属与会话() {
+    let tm = TaskManager::new();
+    let t = tm.create("echo hi", 300, Some("s-abc".into()), Some("run-xyz".into()));
+    let f = tm.finish(&t, "failed", Some(2)).expect("应完成");
+    assert_eq!(f.session_id.as_deref(), Some("s-abc"));
+    assert_eq!(f.run_id.as_deref(), Some("run-xyz"));
+    assert_eq!(f.status, "failed");
+    assert_eq!(f.exit_code, Some(2));
+    assert_eq!(f.timeout, 300, "超时上限须进快照（文案里要如实写）");
+}
+
+/// 终态回调必须**恰好触发一次**（重复 finish 不得重复注入）。
+///
+/// 反向对照：去掉 `finish` 里的 `is_active()` 幂等闸，本用例立刻变红（计数变 2）。
+#[test]
+fn finish_触发回调恰好一次() {
+    let tm = TaskManager::new();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    tm.set_finish_hook(Arc::new(move |_f| {
+        h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+    let t = running_task(&tm, Some("s-1"));
+    tm.finish(&t, "completed", Some(0));
+    tm.finish(&t, "killed", None); // 重复调用
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "回调必须恰好一次（重复注入会让会话里出现两条同样的结果）"
+    );
+}
+
+/// 未登记回调时 `finish` 仍须正常完成（单测 / 未接入路径不得 panic）。
+#[test]
+fn 未登记回调时仍能完成() {
+    let tm = TaskManager::new();
+    let t = running_task(&tm, Some("s-1"));
+    let f = tm.finish(&t, "completed", Some(0));
+    assert!(f.is_some(), "未登记 hook 不影响终态写入");
+    assert_eq!(lock_ok(&t.inner).status, "completed");
+}
+
+/// 回调拿到的快照里输出尾部必须已经在场（回调不应回头锁任务）。
+#[test]
+fn finish_快照含输出尾部() {
+    let tm = TaskManager::new();
+    let t = running_task(&tm, None);
+    append_to(&t, PipeKind::Stdout, "第一行\n第二行\n");
+    append_to(&t, PipeKind::Stderr, "错误行\n");
+    let f = tm.finish(&t, "completed", Some(0)).unwrap();
+    assert!(
+        f.stdout_tail.contains("第二行"),
+        "stdout 尾部应在场: {}",
+        f.stdout_tail
+    );
+    assert!(
+        f.stderr_tail.contains("错误行"),
+        "stderr 尾部应在场: {}",
+        f.stderr_tail
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 按会话终止（`TaskManager::kill_by_session`）
+// ---------------------------------------------------------------------------
+
+/// 核心回归：**只杀目标会话**的任务。误杀别的会话是用户立刻会察觉的缺陷。
+#[test]
+fn 按会话终止不误杀其它会话() {
+    let tm = TaskManager::new();
+    let a1 = tm.create("a1", 60, Some("s-A".into()), None);
+    let a2 = tm.create("a2", 60, Some("s-A".into()), None);
+    let b1 = tm.create("b1", 60, Some("s-B".into()), None);
+    let orphan = tm.create("no-session", 60, None, None);
+
+    let n = tm.kill_by_session("s-A");
+    assert_eq!(n, 2, "s-A 的两个任务都应被终止");
+
+    assert_eq!(lock_ok(&a1.inner).status, "killed");
+    assert_eq!(lock_ok(&a2.inner).status, "killed");
+    assert_eq!(
+        lock_ok(&b1.inner).status,
+        "running",
+        "别的会话的任务不得被误杀"
+    );
+    assert_eq!(
+        lock_ok(&orphan.inner).status,
+        "running",
+        "无归属的任务不得被误杀"
+    );
+}
+
+/// 幂等：已终态的任务不计入终止数，也不报错。
+#[test]
+fn 按会话终止幂等() {
+    let tm = TaskManager::new();
+    let t = tm.create("done-already", 60, Some("s-A".into()), None);
+    tm.finish(&t, "completed", Some(0));
+
+    assert_eq!(tm.kill_by_session("s-A"), 0, "已终态的任务不该被计入");
+    assert_eq!(
+        lock_ok(&t.inner).status,
+        "completed",
+        "已终态的状态不得被改成 killed"
+    );
+    // 再调一次（会话已无运行中任务）→ 仍是 0
+    assert_eq!(tm.kill_by_session("s-A"), 0);
+}
+
+/// 无匹配会话时返回 0（删一个没有后台任务的会话不该有任何副作用）。
+#[test]
+fn 按会话终止无匹配时返回零() {
+    let tm = TaskManager::new();
+    tm.create("x", 60, Some("s-A".into()), None);
+    assert_eq!(tm.kill_by_session("s-nonexistent"), 0);
+    assert_eq!(tm.kill_by_session(""), 0);
+}
+
+/// 终止必须**放行看门狗**（`done` 置位），否则它空睡满整个 timeout 才退出。
+#[test]
+fn 按会话终止放行看门狗() {
+    let tm = TaskManager::new();
+    let t = tm.create("long", 3600, Some("s-A".into()), None);
+    tm.kill_by_session("s-A");
+    assert!(
+        *t.done.subscribe().borrow(),
+        "done 必须已置位，否则看门狗要空等一小时"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 归属记录
+// ---------------------------------------------------------------------------
+
+/// 快照要带出归属（运维据此核对「这个任务属于哪个会话」）。
+#[test]
+fn 快照含归属字段() {
+    let tm = TaskManager::new();
+    tm.create("cmd", 60, Some("s-9".into()), Some("run-9".into()));
+    let items = tm.list_snapshots(None, 10);
+    let item = items.first().expect("应有快照");
+    assert_eq!(item["session_id"], "s-9");
+    assert_eq!(item["run_id"], "run-9");
+}
+
+/// 无归属时快照字段为 null（不是空串：空串会被误当成「有归属但为空」）。
+#[test]
+fn 快照无归属时为null() {
+    let tm = TaskManager::new();
+    tm.create("cmd", 60, None, None);
+    let items = tm.list_snapshots(None, 10);
+    assert!(items[0]["session_id"].is_null());
+    assert!(items[0]["run_id"].is_null());
 }

@@ -45,15 +45,22 @@ AI 按需加载工作流程的机制：上下文里只留**清单**（名称 + �
   调用点 `main.rs::migrate_mode_layouts`（启动）+ `agent::migrate_workspace_modes`（每个 run 开头，
   因为会话按目录划分）。幂等、同层 rename、目标存在则跳过（不覆盖），只搬家不删内容。
 
-## 本机实况（2026-10-08 实测，勿凭猜测）
+## 本机实况（2026-10-15 重新实测；旧读数已作废）
 
 - `settings.skills_dir = 'C:\Users\Administrator\.pi\agent\skills'`（**非空 → 整目录覆盖**）。
   权威读数：`GET /api/settings` 的 `skills_dir`，以及 `GET /api/skills` 的 `dir`。
-- **生效技能 = 21 个**（`GET /api/skills` 的 `skills` 数组长度）。
-- `%APPDATA%\coder\skills` 现在是**符号链接**（SymbolicLink）→ `C:\Users\Administrator\.pi\agent\skills`，
-  两者是**同一物理目录**。**反直觉**：不能再用「该路径不存在/为空」推断技能为 0。
-- 两个 pi 技能库位置不同：`D:\MyFiles\workspace\skills`（历史位置，pake 脚本所在）
-  与 `C:\Users\Administrator\.pi\agent\skills`（**当前 coder 实际使用的**）。
+- **技能数会变，不要写死**（实测教训：2026-10-08 记「21 个」、10-15 复测 12 个、
+  同一天再次读为 10 个——技能目录会被外部增删，任何写死的数字必然误导）。
+  需要数字时现读 `GET /api/skills` 的 `skills` 数组长度。
+- **两个路径是同一份数据**（实测）：`%APPDATA%\coder\skills` 是**符号链接**
+  （SymbolicLink）→ `C:\Users\Administrator\.pi\agent\skills`，两侧条目列表逐项相同。
+  **反直觉**：不能再用「该路径不存在/为空」推断技能数。
+  因此「技能应该放哪」这个问题没有分叉：往任一侧放都落到同一目录。
+- ⚠️ 用户反馈的「skills 路径乱放找不到」**不是配置错误**：目录本身没问题，
+  问题是文档/提示里出现过两个路径（历史位置 `D:\MyFiles\workspace\skills` 与当前生效的
+  `.pi\agent\skills`），令人以为放错了。**当前唯一权威来源是 `GET /api/skills` 的 `dir`**。
+- 两个 pi 技能库位置不同：`D:\MyFiles\workspace\skills`（历史位置，pake 脚本所在，
+  **不被 coder 读取**）与 `C:\Users\Administrator\.pi\agent\skills`（**当前 coder 实际使用的**）。
 
 **判据（真伪验证）**：技能是否生效**不要看磁盘有什么目录**，要看 `GET /api/skills` 的
 `skills` 数组长度与 `dir`，以及 system 段里有没有「## 可用技能」。

@@ -126,6 +126,14 @@ pub struct Task {
     pub command: String,
     pub timeout: u64,
     pub created_at: i64,
+    /// **归属会话**：启动它的会话 id（`None` = 无会话上下文，如单元测试 / 无 run 的调用）。
+    ///
+    /// 为什么必须有：任务结束时要知道把结果送回哪个会话（见 `crate::background_inject`），
+    /// 删会话时要知道哪些进程是它的（[`TaskManager::kill_by_session`]）。
+    /// 没有任何归属的任务两项都做不了——只保留既有能力（工具层的 get/wait/kill）。
+    pub session_id: Option<String>,
+    /// 归属 run（仅追溯用：日志与任务面板；不参与路由决策——run 结束不影响会话仍在）。
+    pub run_id: Option<String>,
     pub inner: Mutex<TaskInner>,
     /// 任务结束（正常退出 / 被杀 / 超时）时置 `true`。看门狗 `select!` 等待它，
     /// 任务结束即退出，不必空睡满整个 `timeout`。
@@ -137,10 +145,53 @@ pub struct Task {
     pub done: tokio::sync::watch::Sender<bool>,
 }
 
+/// 一条后台任务的**终态快照**：任务结束的那一刻把需要的信息一次拷出，
+/// 供注入回调（[`crate::background_inject`]）使用。
+///
+/// 为什么快照而不是让回调拿 `Arc<Task>`：回调跑在任务结束路径上，若它回头去锁
+/// `task.inner`，就与「拿 task 引用的其它路径」（get / wait / list）产生额外的锁竞争；
+/// 而它需要的字段在终止那一刻就固定了，拷出来更简单也更难写错。
+#[derive(Clone)]
+pub struct TaskFinish {
+    pub id: String,
+    pub command: String,
+    /// 终态：completed / failed / timed_out / killed
+    pub status: &'static str,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<i64>,
+    pub timeout: u64,
+    /// 输出尾部（`lines_view("tail", N)` 的口径，已截断）。
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    /// 输出是否存在被丢弃的内容（尾部取用时的 `truncated`）。
+    pub output_truncated: bool,
+    /// 归属（见 [`Task::session_id`]）。
+    pub session_id: Option<String>,
+    pub run_id: Option<String>,
+}
+
+/// 终态回调：任务进入终态时调用一次（**每个任务最多一次**，由 [`TaskManager::finish`] 保证）。
+///
+/// 为什么用回调而不是让 `TaskManager` 直接依赖 `AppState`：那会构成循环
+/// （`TaskManager` ⊂ `BuiltinTools` ⊂ `AppState`）。回调在 `bootstrap` 里登记，
+/// 把依赖方向倒过来（依赖倒置）。
+///
+/// **唯一的外部入口**：`BuiltinTools::set_finish_hook` 直接收 `Arc<FinishHook>`，
+/// 因此本别名必须是 `pub`（不能再套一层 `Arc` 别名——两个名字表达同一件事只会让人猜哪个是真的）。
+pub type FinishHook = dyn Fn(TaskFinish) + Send + Sync;
+
+/// 注入文案里输出尾部的行数（与 `get_task_output` 默认值同量级）。
+const FINISH_TAIL_LINES: usize = 40;
+
 #[derive(Clone)]
 pub struct TaskManager {
     tasks: Arc<Mutex<HashMap<String, Arc<Task>>>>,
     seq: Arc<AtomicU64>,
+    /// 终态回调（**登记制**，见 [`TaskManager::set_finish_hook`]）。
+    ///
+    /// 未登记（单测 / 尚未接入的调用点）时终态只落库内、不注入——这是**刻意的**：
+    /// 单元测试不应因未接服务而 panic，而「没有会话归属」本身就没有注入目标。
+    hook: Arc<std::sync::OnceLock<Arc<FinishHook>>>,
 }
 
 impl TaskManager {
@@ -148,7 +199,73 @@ impl TaskManager {
         Self {
             tasks: Arc::default(),
             seq: Arc::default(),
+            hook: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// 登记终态回调（**幂等**：重复登记以第一次为准）。
+    ///
+    /// 由 `main.rs::bootstrap` 在 `AppState` 建好后调用一次。重复登记不报错也不替换：
+    /// 它意味着装配层写了两条相反的路径，静默替换会把这种错误藏起来
+    /// （留有 `warn` 日志可查）。
+    pub fn set_finish_hook(&self, hook: Arc<FinishHook>) {
+        if self.hook.set(hook).is_err() {
+            tracing::warn!("后台任务终态回调重复登记，已忽略后一次");
+        }
+    }
+
+    /// 任务进入**终态**的唯一收敛点：置状态 → 取尾部输出快照 → 放行看门狗 → 触发注入。
+    ///
+    /// 为何必须收敛到一处：空完成（`child.wait()`）、超时看门狗、`kill()` 三个地方
+    /// 原本各自写终态。新增「终态时注入」后，三处各写一遍必然漂移——
+    /// 症状是「某种终态不注入」（不报错，最难发现的一类）。
+    ///
+    /// **幂等**：已是终态时直接返回 `None`（不重复触发注入、不覆盖 `duration_ms`）。
+    /// 返回 `Some(快照)` 表示本次调用真的完成了终极化。
+    pub fn finish(
+        &self,
+        task: &Task,
+        status: &'static str,
+        exit_code: Option<i32>,
+    ) -> Option<TaskFinish> {
+        let snapshot = {
+            let mut inner = lock_ok(&task.inner);
+            if !inner.is_active() {
+                return None; // 已终态：幂等返回，不重复触发
+            }
+            inner.status = status.into();
+            inner.exit_code = exit_code;
+            inner.ended_at = Some(now_ms());
+            let (stdout_tail, out_trunc, _) = inner.stdout.lines_view("tail", FINISH_TAIL_LINES);
+            let (stderr_tail, err_trunc, _) = inner.stderr.lines_view("tail", FINISH_TAIL_LINES);
+            TaskFinish {
+                id: task.id.clone(),
+                command: task.command.clone(),
+                status,
+                exit_code,
+                duration_ms: inner.duration(),
+                timeout: task.timeout,
+                stdout_tail,
+                stderr_tail,
+                output_truncated: out_trunc || err_trunc,
+                session_id: task.session_id.clone(),
+                run_id: task.run_id.clone(),
+            }
+        };
+        // 释放锁后再放行看门狗与回调：回调会读库 / 写库（还可能启动新 run），
+        // 持锁调用会把任务锁变成全局串行点。
+        task.done.send_replace(true);
+        if let Some(hook) = self.hook.get() {
+            hook(snapshot.clone());
+        } else if snapshot.session_id.is_some() {
+            // 有归属却没人接：说明装配漏了登记（不是「无会话」这种正常情形）。
+            // 只记日志不报错——任务本身已正常结束，不该因运维层漏配而失败。
+            tracing::warn!(
+                task = %snapshot.id,
+                "后台任务已结束，但终态回调未登记，结果不会回注会话"
+            );
+        }
+        Some(snapshot)
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Task>> {
@@ -191,6 +308,10 @@ impl TaskManager {
                     "stderr_bytes": inner.stderr.total_bytes,
                     "stdout_tail": tail,
                     "output_truncated": truncated,
+                    // 归属：运维据此核对「这个任务属于哪个会话」；
+                    // 无归属（单测/无 run 上下文）时为 null。
+                    "session_id": t.session_id,
+                    "run_id": t.run_id,
                 }))
             })
             .collect();
@@ -215,27 +336,61 @@ impl TaskManager {
     /// 与工具 `kill_task` 同语义但**不依赖 `ToolContext`**：HTTP 层没有 run 上下文。
     /// 返回 `(是否存在, 终止后的状态描述)`：不存在则第一项为 false（HTTP 层据此回 404）。
     /// 已是终态的任务不重复杀，如实回报其状态（幂等）。
+    ///
+    /// 终态写入走唯一收敛点 [`TaskManager::finish`]：置状态、放行看门狗、触发注入回调。
+    /// 杀进程树在 `finish` 之前：先杀再改状态，避免「状态已 killed 但进程还在跑」的窗口。
     pub fn kill(&self, id: &str) -> (bool, String) {
         let Some(task) = self.get(id) else {
             return (false, String::new());
         };
-        let mut inner = lock_ok(&task.inner);
-        if !inner.is_active() {
-            return (true, format!("已是 {} 状态，无需终止", inner.status));
+        // 幂等闸：已终态 → 如实回报，不重复杀、不重复触发注入。
+        if !lock_ok(&task.inner).is_active() {
+            return (
+                true,
+                format!("已是 {} 状态，无需终止", lock_ok(&task.inner).status),
+            );
         }
-        if let Some(pid) = inner.pid {
+        if let Some(pid) = lock_ok(&task.inner).pid {
             exec::kill_tree(pid);
         }
-        inner.status = "killed".into();
-        inner.ended_at = Some(now_ms());
-        drop(inner);
-        // 让看门狗退出，不必等到超时才醒。
-        // **必须用 `send_replace` 而非 `send`**：`send` 在 `receiver_count()==0` 时直接返回 `Err`
-        // 且**不改值**，而看门狗是延迟 spawn 的（任务可能先结束、后订阅），此窗口内 `send`
-        // 是静默 no-op——看门狗随后 `subscribe()` 拿到的是旧值 `false`，于是空睡满整个 timeout。
-        // `send_replace` 无条件写值，订阅者后来者也能看到正确状态。
-        task.done.send_replace(true);
-        (true, "已终止（整个进程树已杀）".into())
+        // 走唯一收敛点：置 killed + 放行看门狗 + 触发注入。
+        // 并发窗口（另一线程刚好把它标成 completed）下 `finish` 返回 None，
+        // 此时如实回报当前状态而不是「已终止」。
+        let msg = match self.finish(&task, "killed", None) {
+            Some(_) => "已终止（整个进程树已杀）".to_string(),
+            None => format!("已是 {} 状态，无需终止", lock_ok(&task.inner).status),
+        };
+        (true, msg)
+    }
+
+    /// 终止**属于某会话**的全部运行中后台任务（整个进程树）。
+    ///
+    /// 用于删除会话时的级联清理（`routes::delete_session`）。返回实际终止的任务数。
+    ///
+    /// 判据是 `Task.session_id` 精确匹配：其它会话的任务不受影响（宪法：不误杀）。
+    /// 已终态的任务不重复杀（`finish` 幂等）。
+    ///
+    /// 为什么不在这里过滤「会话是否存在」：调用方（删会话）已经确认了会话存在，
+    /// 这里只做「按会话杀」这一件事，判据唯一。
+    pub fn kill_by_session(&self, session_id: &str) -> usize {
+        // 先收集匹配的 id（持锁期间不做杀进程这种慢操作），再逐个复用 `kill`。
+        let ids: Vec<String> = {
+            let tasks = lock_ok(&self.tasks);
+            tasks
+                .values()
+                .filter(|t| t.session_id.as_deref() == Some(session_id))
+                .filter(|t| lock_ok(&t.inner).is_active())
+                .map(|t| t.id.clone())
+                .collect()
+        };
+        let mut n = 0;
+        for id in &ids {
+            let (found, msg) = self.kill(id);
+            if found && !msg.contains("无需终止") {
+                n += 1;
+            }
+        }
+        n
     }
 
     /// 注册表规模自省：`(总数, 运行中数)`。健康端点据此暴露内存有界性指标。
@@ -307,7 +462,13 @@ impl TaskManager {
         }
     }
 
-    fn create(&self, command: &str, timeout: u64) -> Arc<Task> {
+    fn create(
+        &self,
+        command: &str,
+        timeout: u64,
+        session_id: Option<String>,
+        run_id: Option<String>,
+    ) -> Arc<Task> {
         self.retain_recent();
         let id = format!(
             "t{}-{:04}",
@@ -319,6 +480,8 @@ impl TaskManager {
             command: command.to_string(),
             timeout,
             created_at: now_ms(),
+            session_id,
+            run_id,
             inner: Mutex::new(TaskInner {
                 status: "running".into(),
                 exit_code: None,
@@ -377,23 +540,19 @@ impl TaskManager {
 
         // 结束回收
         let task_w = task.clone();
+        let tm_w = self.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
             let code = status.ok().and_then(|s| s.code());
-            let mut inner = lock_ok(&task_w.inner);
-            if inner.status != "running" {
-                return; // watchdog 已标记 timed_out / kill_task 已标记 killed
-            }
-            inner.exit_code = code;
-            inner.ended_at = Some(now_ms());
-            inner.status = if code == Some(0) {
+            // 终态收敛点（唯一）：置状态 + 取快照 + 放行看门狗 + 触发注入。
+            // `finish` 自身幂等——看门狗已标 timed_out / `kill()` 已标 killed 时直接返回 None，
+            // 不会把它们的终态覆盖成 completed。
+            let finish_status = if code == Some(0) {
                 "completed"
             } else {
                 "failed"
-            }
-            .into();
-            drop(inner);
-            task_w.done.send_replace(true); // 通知看门狗立即退出，不必空睡满 timeout
+            };
+            tm_w.finish(&task_w, finish_status, code);
         });
 
         // 看门狗：超时终止整个进程树。任务正常结束/被 kill 时被 `done` 提前唤醒，
@@ -402,6 +561,7 @@ impl TaskManager {
         // 注意顺序：先查一次状态再 `notified()`。`Notify` 只唤醒「已在等待」的一方，
         // 若任务在 spawn 看门狗与首次 await 之间就结束了，通知会被错过；先查状态即覆盖该窗口。
         let task_t = task.clone();
+        let tm_t = self.clone();
         tokio::spawn(async move {
             let mut done_rx = task_t.done.subscribe();
             // 已结束（值已置 true）则无需看门狗
@@ -412,13 +572,17 @@ impl TaskManager {
                 _ = tokio::time::sleep(Duration::from_secs(task_t.timeout)) => {}
                 _ = done_rx.changed() => return,
             }
-            let mut inner = lock_ok(&task_t.inner);
-            if inner.status == "running" {
-                if let Some(pid) = inner.pid {
+            // 顺序：**先走收敛点、再杀进程树**。
+            //
+            // `finish` 自己带幂等闸（非 running → None）。用它的返回值当闸门，而不是「先杀再 finish」：
+            // 后者在「任务刚好在 `select!` 返回后、杀之前自行结束」的窗口里，
+            // 会去杀一个**已被回收的 PID**——该 PID 可能已被系统分配给别的进程（误杀）。
+            // 先 finish 则拿不到 Some 就不杀，窗口自然关闭。
+            // 代价仅是「托盘状态早几毫秒变 timed_out」，而进程随即被真的终止。
+            if tm_t.finish(&task_t, "timed_out", None).is_some() {
+                if let Some(pid) = lock_ok(&task_t.inner).pid {
                     exec::kill_tree(pid);
                 }
-                inner.status = "timed_out".into();
-                inner.ended_at = Some(now_ms());
             }
         });
 
@@ -525,6 +689,7 @@ pub async fn run_background(
     sh: &ShellInfo,
     cwd: PathBuf,
     args: &serde_json::Value,
+    ctx: &ToolContext,
 ) -> ExecuteResponse {
     let a = match exec::parse_command_args(args, ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT) {
         Ok(a) => a,
@@ -535,8 +700,16 @@ pub async fn run_background(
         return ExecuteResponse::err(format!("工作目录不存在: {}", cwd.display()));
     }
 
-    let task = tm.create(&a.command, a.timeout);
+    // 归属：从带外上下文取（不从 args 取，避免私有键污染工具参数）。
+    let task = tm.create(
+        &a.command,
+        a.timeout,
+        ctx.session_id.clone(),
+        ctx.run_id.clone(),
+    );
     if let Err(e) = tm.launch(task.clone(), sh, cwd, a.env, a.input).await {
+        // 启动失败：进程根本没起来，**不触发注入**（spec FR-007）。
+        // 直接置终态而不走 `finish`：`finish` 会触发回调，而启动失败不是「任务跑完了」。
         let mut inner = lock_ok(&task.inner);
         inner.status = "failed".into();
         inner.ended_at = Some(now_ms());
@@ -690,21 +863,27 @@ pub async fn kill_task(tm: &TaskManager, args: &serde_json::Value) -> ExecuteRes
         Ok(t) => t,
         Err(e) => return e,
     };
-    let mut inner = lock_ok(&task.inner);
-    if !inner.is_active() {
+    if !lock_ok(&task.inner).is_active() {
         return ExecuteResponse::ok(format!(
             "任务 {} 已是 {} 状态，无需终止。",
-            task.id, inner.status
+            task.id,
+            lock_ok(&task.inner).status
         ));
     }
-    if let Some(pid) = inner.pid {
+    if let Some(pid) = lock_ok(&task.inner).pid {
         exec::kill_tree(pid);
     }
-    inner.status = "killed".into();
-    inner.ended_at = Some(now_ms());
-    drop(inner);
-    task.done.send_replace(true); // 让看门狗退出，不再等到超时才醒
-    ExecuteResponse::ok(format!("任务 {} 已终止（整个进程树已杀）。", task.id))
+    // 走唯一收敛点：置 killed + 放行看门狗 + 触发注入。
+    // 并发窗口下 `finish` 返回 None（另一线程刚好把它标成终态），如实回报当前状态。
+    let msg = match tm.finish(&task, "killed", None) {
+        Some(_) => format!("任务 {} 已终止（整个进程树已杀）。", task.id),
+        None => format!(
+            "任务 {} 已是 {} 状态，无需终止。",
+            task.id,
+            lock_ok(&task.inner).status
+        ),
+    };
+    ExecuteResponse::ok(msg)
 }
 
 #[cfg(test)]

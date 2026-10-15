@@ -1668,7 +1668,7 @@ async fn 补入消息注入后消息与id表仍等长() {
     std::fs::write(dir.join("note.txt"), "文件内容XYZ").unwrap();
     state
         .runs
-        .request_input(&run.id, "请改成正则 @note.txt", None)
+        .request_input(&run.id, "请改成正则 @note.txt", None, None)
         .unwrap()
         .expect("活跃 run 应接受输入");
 
@@ -1764,7 +1764,7 @@ async fn 补入消息不插在工具调用与结果之间() {
 
     state
         .runs
-        .request_input(&run.id, "插一句纠偏", None)
+        .request_input(&run.id, "插一句纠偏", None, None)
         .unwrap();
     assert!(inject_pending_inputs(
         &state,
@@ -1833,7 +1833,7 @@ async fn 收尾边界到达的补入输入仍会被注入() {
     assert_eq!(stub.requests().len(), 1, "第一轮请求应已在飞");
     state
         .runs
-        .request_input(&run_id, "请改成按正则处理", None)
+        .request_input(&run_id, "请改成按正则处理", None, None)
         .unwrap()
         .expect("活跃 run 应接受输入");
 

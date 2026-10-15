@@ -472,7 +472,20 @@ async fn delete_session(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    // 先请求取消该会话所有活跃任务（协作式信号），再删库（任务若仍在跑，其后续事件成为孤儿记录，可接受）
+    // 先终止该会话的后台任务，再取消它的 run，最后删库。
+    //
+    // **顺序理由**：① 杀进程树是最慢的一步（要遍历子进程），放在最前可以尽早开始；
+    // ② 若反过来先删库，`kill` 触发的终态回调会去查一个已不存在的会话——那与
+    //   「任务启动时就没有会话」不可区分，排障时看不出真相；
+    // ③ 杀掉时若会话恰好还在，终态回调可能往它写一条消息——无害，紧接着的级联删除会清掉。
+    //
+    // 不按会话过滤的旧行为会直接杀光全部后台任务（包括别的会话正在跑的）——
+    // 那正是用户会立刻察觉的误伤，故本步骤必须带 `id`。
+    let killed = state.tools.kill_background_tasks_of_session(&id);
+    if killed > 0 {
+        tracing::info!(session = %id, count = killed, "已随会话删除终止其后台任务");
+    }
+    // 取消该会话所有活跃任务（协作式信号），再删库（任务若仍在跑，其后续事件成为孤儿记录，可接受）
     state.runs.cancel_session_runs(&id);
     match state.db.delete_session(&id) {
         Ok(_) => {

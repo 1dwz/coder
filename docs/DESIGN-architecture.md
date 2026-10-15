@@ -43,6 +43,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | HTTP 面 | `routes/`（按关心点分：`runs`、`files`、`mcp_plugins`、模式定义读写、`tool_registry`、`tasks`、`respond`） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/` | 活跃注册表、事件出口、轮次循环、压缩 | 不解析 HTTP |
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`agents.rs` | 能做什么 | 不管权限（权限在 `pipeline`） |
+| 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
 | 能力门禁 | `run_mode.rs`、`modes.rs`、`tools/pipeline.rs` | **能不能做** | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
 | 提示词 | `system_prompt.rs`、`prompt_render.rs`、`identity.rs`、`rules/`、`resources/prompt|rules/` | 模型看到什么 | 模型见 `.coder/rules/系统指令构建.md`；system = 该模式的完整提示词（模板文件 `include_str!` 内嵌）+ AGENTS.md + 规则 |
@@ -191,7 +192,8 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 
 `bootstrap()` 依次：打开 DB → 记录进程起始时刻 → 清历史命令输出落盘 → 建共享 HTTP
 client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` → 读盘载入模型目录缓存
-（不联网）→ 注册 autopilot runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 →
+（不联网）→ **登记后台任务终态回调**（`background_inject::deliver`，见 §6.4）→ 注册 autopilot
+runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 →
 拉起四个常驻任务（维护 / MCP watch / 插件 watch / **spec-kit 快照自动检查**）。
 
 回到 `main` 后：`recover_runs`（续跑重启前未完成的任务）→ `--unattended` 则跑完即退
@@ -237,8 +239,35 @@ client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → �
 本仓是 7x24 长跑服务，**有界性与自愈是硬要求**：新增任何长期存活结构、落盘文件或
 常驻任务，都要接入对应的回收/观测路径。清单与判据见 `.coder/rules/7x24服务器标准.md`。
 
-### 6.4 鉴权门
+### 6.4 后台任务的归属与回注（`background_inject.rs`）
 
+后台任务（`run_background`）此前是**一条断头路**：模型启动它、拿到 task_id，而任务结束的
+那一刻**没有任何人知道结果该送到哪**——用户只能过一会儿自己回来问。现在：
+
+- **归属**：`ToolContext.session_id` → `Task.session_id`（由 `run_background` 写入）。
+  `ToolContext` 是带外上下文（与 `cwd` / `vision` 同理），**不进工具参数**——
+  进了会被外部 MCP / 插件工具原样收到（server 的 `zod.strict()` 拒未知键）。
+- **终态收敛点**：`TaskManager::finish(task, status, exit_code)` 是**唯一**的终态写入点
+  （原先三处各写一遍：结束回收 / 看门狗超时 / `kill()`）。新增「终态时注入」后，
+  三处各写一遍必然漂移——症状是「某种终态不注入」，不报错。`finish` 自带幂等闸
+  （非 running → `None`），返回的快照供回调使用。
+- **依赖倒置**：`TaskManager` ⊂ `BuiltinTools` ⊂ `AppState`，它**不可能**反过来持 `AppState`
+  （循环依赖）。因此 `TaskManager` 只暴露 `set_finish_hook`，由 `bootstrap` 在 `AppState`
+  建好后把 `background_inject::deliver` 登记进去。未登记时终态不注入（单测 / 未接入路径）。
+- **投递两条路**（判据唯一：当前有没有活跃 run）：有 → `RunManager::request_input`，
+  并入当前轮上下文；无 → **先落 `kind='background_task'` 的消息**，再 `create_with_mode`
+  + `spawn_run` 开新一轮（模式沿用 `sessions.mode`，只读会话仍只读）。
+  先落消息是刻意的：建 run 可能失败，先建 run 会让那些失败路径上的结果**永久消失**。
+  落消息后用 `set_run_user_message` 回填，`run_exec` 据此**幂等跳过**再插一遍。
+- **kind 必须跟随输入**（不得硬编码 `input`）：`run_inputs.kind` 与 `PendingInput.kind`
+  一路带到 `inject_pending_inputs`。写死 `input` 会让前台把「系统回注的任务结果」
+  陈述成「用户中途插入」——界面说一件不实的事。
+- **删会话级联**：`delete_session` 在取消 run **之前**调
+  `kill_background_tasks_of_session`（按 `session_id` 精确匹配，不误杀别的会话）。
+  顺序理由：先杀库会在 `kill` 触发的注入里查一个已不存在的会话，与「本来就没会话」
+  不可区分，排障时看不出真相。
+
+### 6.5 鉴权门
 `auth::gate` 挂在**合并后的整体路由**上、`with_state` 之前（挂在单个子路由会留下
 「另一个子路由忘了挂」的缺口）。判据：回环永远放行；其余来源必须出示口令
 （`Authorization: Bearer` 或会话 Cookie）。`/api/auth` 是唯一放行的 `/api` 路径

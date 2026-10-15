@@ -245,7 +245,7 @@ fn 补入输入落库与内存队列一致() {
 
     // 入队两条 → 内存与库各有两条（库是权威，重启可恢复）
     let a = rm
-        .request_input(&run_id, "第一条纠偏", None)
+        .request_input(&run_id, "第一条纠偏", None, None)
         .unwrap()
         .unwrap();
     let b = rm
@@ -253,6 +253,7 @@ fn 补入输入落库与内存队列一致() {
             &run_id,
             "第二条补充",
             Some(r#"[{"mime":"image/png","data":"AA=="}]"#),
+            None,
         )
         .unwrap()
         .unwrap();
@@ -274,7 +275,7 @@ fn 补入输入落库与内存队列一致() {
     // 无活跃 entry → 拒绝且不入库
     rm.finish(&run_id);
     assert!(
-        rm.request_input(&run_id, "任务已结束", None)
+        rm.request_input(&run_id, "任务已结束", None, None)
             .unwrap()
             .is_none(),
         "无活跃 entry 必须返回 None"
@@ -297,12 +298,12 @@ fn 补入输入inbox有上限() {
     let (rm, _sink, db, run_id, _sid, dir) = active_run("input-cap");
 
     for i in 0..crate::db::Db::MAX_INPUTS_PER_RUN {
-        rm.request_input(&run_id, &format!("纠偏{i}"), None)
+        rm.request_input(&run_id, &format!("纠偏{i}"), None, None)
             .unwrap_or_else(|e| panic!("上限内的第 {i} 条不应被拒: {e}"))
             .expect("活跃 entry 应受理");
     }
     let err = rm
-        .request_input(&run_id, "溢出", None)
+        .request_input(&run_id, "溢出", None, None)
         .expect_err("超出上限必须被拒绝");
     assert!(
         err.is::<crate::db::InputFull>(),
@@ -330,7 +331,7 @@ fn 未回填的补入输入在重启后重取() {
 
     let rm = RunManager::new(db.clone());
     let sink = rm.ensure_active(&run.id, &s.id).expect("注册 entry");
-    rm.request_input(&run.id, "崩溃前插入", None)
+    rm.request_input(&run.id, "崩溃前插入", None, None)
         .unwrap()
         .unwrap();
     let _ = sink.take_inputs();
@@ -377,10 +378,10 @@ fn 待生效补入输入按会话可查且落成后消失() {
     let sink1 = rm.ensure_active(&run1.id, &s1.id).expect("注册 entry");
     let _sink2 = rm.ensure_active(&run2.id, &s2.id).expect("注册 entry");
     let a = rm
-        .request_input(&run1.id, "会话一的纠偏", None)
+        .request_input(&run1.id, "会话一的纠偏", None, None)
         .unwrap()
         .unwrap();
-    rm.request_input(&run2.id, "会话二的纠偏", None)
+    rm.request_input(&run2.id, "会话二的纠偏", None, None)
         .unwrap()
         .unwrap();
 

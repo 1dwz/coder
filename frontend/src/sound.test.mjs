@@ -7,11 +7,13 @@
 //   3. 开关**默认开** —— 它不需要授权，默认关等于这个功能不存在；
 //   4. 同一 call_id 的提问只在**首次出现**时响 —— 否则 F5/重连重放会把旧提问又响一遍；
 //   5. `playCue` 的失败必须静默 —— 它跑在事件处理链上，抛错会打断终端收尾。
+//   6. （2026-10-15 新增）音源必须是**真实音频文件**且声学上够响 —— 旧实现用 0.18 增益的
+//      正弦短音，用户实测反馈「太小了 没有感觉」；这条回归护栏钉住「不退回合成音 + 音量不回退」。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
-  CUE, CUES, CUE_GAIN, MIN_GAP_MS, SOUND_STORAGE_KEY,
+  CUE, CUES, CUE_GAIN, CUE_DURATION_SECS, MIN_GAP_MS, SOUND_STORAGE_KEY,
   cueDuration, shouldPlay, soundEnabled,
 } from './sound.js'
 
@@ -24,31 +26,54 @@ const t = (msg, fn) => {
 
 const NOW = 1_000_000
 
-t('两种音效的音符序列不同（相同就等于只有一种音）', () => {
-  assert.ok(CUES[CUE.DONE]?.length >= 1, '完成音必须有音符')
-  assert.ok(CUES[CUE.ASK]?.length >= 1, '提问音必须有音符')
-  const shape = (cue) => CUES[cue].map((x) => `${x.freq}@${x.at}`).join('|')
-  assert.notEqual(shape(CUE.DONE), shape(CUE.ASK), '两种音效的音符序列不得相同')
-  // 完成音是**上行**（后一个音更高）——收束/明亮；提问音是**同音反复**——催促。
-  const done = CUES[CUE.DONE]
-  assert.ok(done[done.length - 1].freq > done[0].freq, '完成音应为上行')
-  const ask = CUES[CUE.ASK]
-  assert.equal(ask[0].freq, ask[1].freq, '提问音应为同音反复')
-})
-
-t('音符参数合法（正频率、非负起点、正时值、音量在 0-1）', () => {
+t('两种音效指向不同的真实音频文件（相同就等于只有一种音）', () => {
+  assert.ok(CUES[CUE.DONE], '完成音必须有音源')
+  assert.ok(CUES[CUE.ASK], '提问音必须有音源')
+  assert.notEqual(CUES[CUE.DONE], CUES[CUE.ASK], '两种音效的音源不得相同')
+  // 必须是**静态音频文件**（不是 data: URI、也不回退到合成音）：
+  // 旧实现用 Web Audio 合成正弦波，用户实测「太小了没有感觉」，这条钉住不回退。
   for (const cue of Object.values(CUE)) {
-    for (const note of CUES[cue]) {
-      assert.ok(note.freq > 0, `${cue} 频率必须为正: ${note.freq}`)
-      assert.ok(note.at >= 0, `${cue} 起点必须非负: ${note.at}`)
-      assert.ok(note.dur > 0, `${cue} 时值必须为正: ${note.dur}`)
-    }
+    assert.match(
+      CUES[cue],
+      /^\/[\w-]+\.(mp3|ogg|wav)$/,
+      `${cue} 音源应为站点根下的音频文件: ${CUES[cue]}`,
+    )
   }
-  assert.ok(CUE_GAIN > 0 && CUE_GAIN <= 1, `音量越界: ${CUE_GAIN}`)
 })
 
-t('cueDuration 取最晚结束点（用于兜底排程，不是首音时长）', () => {
-  assert.equal(cueDuration(CUE.ASK), Math.max(...CUES[CUE.ASK].map((x) => x.at + x.dur)))
+t('音源文件真实存在且非空（路径写错会让提示音静默消失）', () => {
+  // 静态资源放 `frontend/public/`，构建后进 dist 并被打进 exe（`frontend/dist` 由 rust-embed 嵌入）。
+  // 这里只验证**源目录**里存在：构建产物由 `npm run build` 负责拷贝。
+  const pubDir = fileURLToPath(new URL('../public/', import.meta.url))
+  for (const cue of Object.values(CUE)) {
+    const rel = CUES[cue].replace(/^\//, '')
+    const buf = readFileSync(pubDir + rel)
+    assert.ok(buf.length > 1024, `${cue} 音源过小（${buf.length} 字节），可能是个占位文件`)
+  }
+})
+
+t('音量足以听清（不是 0.18 那种听不见的值）', () => {
+  // 旧值 0.18 配合正弦短音实测在笔记本扬声器上基本听不见（用户反馈「太小了 没有感觉」）。
+  // 下限定在 0.5：低于它就必须重新审视是否又回到听不见的状态。
+  assert.ok(CUE_GAIN >= 0.5, `音量过低（${CUE_GAIN}），会退回「听不见」的老问题`)
+  assert.ok(CUE_GAIN <= 1, `音量越界: ${CUE_GAIN}`)
+})
+
+t('每段音频的声明时长与素材一致（改文件必须同步常量表）', () => {
+  // 时长表与音频文件是**两个来源**，对不上会让节流窗口失去依据。
+  // 这里的值来自生成脚本的 `-t`（见 .tmp/make-cues.ps1）；改素材时这里会红，提醒同步。
+  assert.equal(CUE_DURATION_SECS[CUE.DONE], 1.4, 'cue-done.mp3 应为 1.4s')
+  assert.equal(CUE_DURATION_SECS[CUE.ASK], 0.8, 'cue-ask.mp3 应为 0.8s')
+  // 完成音比提问音长：前者要「听到结束」，后者只需「足够引起注意」。
+  assert.ok(
+    cueDuration(CUE.DONE) > cueDuration(CUE.ASK),
+    '完成音应长于提问音（钟声有衰减尾，弹响极短）',
+  )
+})
+
+t('cueDuration 取音频文件时长（未知 cue → 0）', () => {
+  assert.equal(cueDuration(CUE.DONE), CUE_DURATION_SECS[CUE.DONE])
+  assert.equal(cueDuration(CUE.ASK), CUE_DURATION_SECS[CUE.ASK])
   assert.equal(cueDuration('不存在'), 0)
 })
 
@@ -154,8 +179,16 @@ t('playCue 的失败一律静默（它跑在事件处理链上，抛错会打断
   assert.ok(fn, '找不到 playCue（函数名或结构变了，同步改这里）')
   assert.match(fn[0], /catch\s*\{/, 'playCue 必须捕获异常')
   assert.doesNotMatch(fn[0], /throw\b/, 'playCue 不得向上抛错')
-  // suspended 时如实返回「没响」，不得盲目 resume（非手势栈的 resume 不生效）
-  assert.match(fn[0], /state !== 'running'/, '必须检查 AudioContext 状态')
+  // play() 的 Promise 必须挂 catch：被自动播放策略拦下时不能产生未处理拒绝
+  // （未处理的 Promise 拒绝会打到 window.onerror 上，被前端验收当成真错误）。
+  assert.match(fn[0], /p\.catch\(/, 'play() 的 Promise 必须挂 catch')
+})
+
+t('解锁音频要覆盖每个音效元素（HTMLAudio 的解锁凭证是按元素的）', () => {
+  const fn = /export function unlockAudio\([\s\S]*?\n\}/.exec(sound)
+  assert.ok(fn, '找不到 unlockAudio（函数名或结构变了，同步改这里）')
+  assert.match(fn[0], /for \(const cue of Object\.values\(CUE\)\)/, '解锁必须遍历全部 cue')
+  assert.match(fn[0], /el\.volume = 0/, '解锁时的 play 必须是静音的（用户不该听到两次提示）')
 })
 
 console.log(`\n全部 ${n} 个用例通过`)

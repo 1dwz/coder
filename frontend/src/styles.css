@@ -1236,6 +1236,17 @@ button.pk-foot:hover { color: var(--accent); }
 .pending-tag {
   color: var(--text-faint); font-size: 11px; margin-bottom: 4px;
 }
+/* 后台任务结束回注的消息（`kind='background_task'`）。
+   它不是用户说的话 —— 是宿主替任务写的。因此既不能看起来像普通提问，
+   也不能用「插入」那套（那条路径的语义是「用户中途插话」）。
+   实线点状边框 + 第三色调，配合角标把来源说清。 */
+.msg-user.bg-task .bubble {
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.msg-user.bg-task .inserted-tag {
+  color: var(--text-dim);
+}
 /* 待执行队列条：显示在输入框上方 */
 .queue-bar {
   /* width 必须写死：`margin: 0 auto` 在交叉轴上会**顶掉** flex 子项默认的 stretch，

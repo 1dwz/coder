@@ -86,6 +86,15 @@ pub const INPUT_MESSAGE_KIND: &str = "input";
 /// 若靠正文前缀去猜，改一次文案就静默失效（把用户上传的图也回收掉）。
 pub const TOOL_IMAGE_MESSAGE_KIND: &str = "tool_image";
 
+/// 后台任务终态时回注的那条消息（`messages.kind`）。
+///
+/// 为什么单独一个标记而**不复用 `input`**：`input` 的语义是「用户在任务中途补入的纠偏」，
+/// 前端据此渲染成「↩ 任务执行中插入」。把系统生成的后台任务结果混进去，
+/// 界面就会陈述一件不实的事（用户以为那是自己说过的）。
+///
+/// 内容由 `crate::background_inject::render_finish_text` 生成（含状态/退出码/输出尾部）。
+pub const BACKGROUND_TASK_MESSAGE_KIND: &str = "background_task";
+
 /// 每个会话保留的**工具图片**条数上限（超出的旧图回收 base64，保留文字说明）。
 ///
 /// 取值依据：一张全屏截图的 base64 实测 **3.75 MB**（PNG 2,815,871 字节；编码调优前是
@@ -401,6 +410,13 @@ pub struct RunInput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<i64>,
     pub created_at: String,
+    /// 落成 `messages` 行时的 `kind` 标记（`None` = 默认 `input`）。
+    ///
+    /// 为什么存进表而不是只走内存：崩溃窗口里未消费的条目会在下次启动时被重放
+    /// （`take_pending_run_inputs`），那时原始的内存副本已不存在——kind 不落库
+    /// 就会在那条路径上退化成 `input`（前台显示成「用户中途插入」，与事实不符）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 /// 会话任务队列中的一条待执行输入（当前任务完成后自动作为新任务提交）。
@@ -1236,9 +1252,9 @@ impl Db {
         // 这一步必须和终态更新、run_inputs 清理处于同一事务：否则进程在两者之间退出
         // 会让用户已经提交的输入既不在消息历史里，也不再有活跃消费者可以恢复。
         {
-            let pending: Vec<(i64, String, Option<String>)> = {
+            let pending: Vec<(i64, String, Option<String>, Option<String>)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, content, images FROM run_inputs
+                    "SELECT id, content, images, kind FROM run_inputs
                      WHERE run_id=?1 AND message_id IS NULL ORDER BY id",
                 )?;
                 let rows = stmt.query_map([id], |r| {
@@ -1246,6 +1262,7 @@ impl Db {
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 })?;
                 rows.collect::<Result<_, _>>()?
@@ -1255,11 +1272,13 @@ impl Db {
                     r.get(0)
                 })?;
             let ts = crate::clock::now_rfc3339();
-            for (input_id, content, images) in pending {
+            for (input_id, content, images, kind) in pending {
+                // kind 沿用条目自带的（未指定则退化为 `input`，与历史行为一致）。
+                let kind = kind.as_deref().unwrap_or(INPUT_MESSAGE_KIND);
                 tx.execute(
                     "INSERT INTO messages(session_id, role, content, images, kind, created_at)
                      VALUES(?1, 'user', ?2, ?3, ?4, ?5)",
-                    rusqlite::params![session_id, content, images, INPUT_MESSAGE_KIND, ts],
+                    rusqlite::params![session_id, content, images, kind, ts],
                 )?;
                 let message_id = tx.last_insert_rowid();
                 tx.execute(
@@ -1434,6 +1453,7 @@ impl Db {
         run_id: &str,
         content: &str,
         images: Option<&str>,
+        kind: Option<&str>,
     ) -> anyhow::Result<RunInput> {
         let ts = crate::clock::now_rfc3339();
         let conn = self.lock()?;
@@ -1449,9 +1469,9 @@ impl Db {
             .into());
         }
         conn.execute(
-            "INSERT INTO run_inputs(run_id, content, images, consumed, message_id, created_at)
-             VALUES(?1,?2,?3,0,NULL,?4)",
-            rusqlite::params![run_id, content, images, ts],
+            "INSERT INTO run_inputs(run_id, content, images, kind, consumed, message_id, created_at)
+             VALUES(?1,?2,?3,?4,0,NULL,?5)",
+            rusqlite::params![run_id, content, images, kind, ts],
         )?;
         Ok(RunInput {
             id: conn.last_insert_rowid(),
@@ -1461,6 +1481,7 @@ impl Db {
             consumed: false,
             message_id: None,
             created_at: ts,
+            kind: kind.map(String::from),
         })
     }
 
@@ -1473,7 +1494,7 @@ impl Db {
         let tx = conn.transaction()?;
         let rows: Vec<RunInput> = {
             let mut stmt = tx.prepare(
-                "SELECT id, run_id, content, images, consumed, message_id, created_at
+                "SELECT id, run_id, content, images, consumed, message_id, created_at, kind
                  FROM run_inputs WHERE run_id=?1 AND (consumed=0 OR message_id IS NULL) ORDER BY id",
             )?;
             let it = stmt.query_map([run_id], row_to_run_input)?;
@@ -1510,7 +1531,7 @@ impl Db {
     ) -> anyhow::Result<Vec<RunInput>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT i.id, i.run_id, i.content, i.images, i.consumed, i.message_id, i.created_at
+            "SELECT i.id, i.run_id, i.content, i.images, i.consumed, i.message_id, i.created_at, i.kind
              FROM run_inputs i JOIN runs r ON r.id = i.run_id
              WHERE r.session_id=?1 AND (i.consumed=0 OR i.message_id IS NULL)
              ORDER BY i.id",
@@ -1526,7 +1547,7 @@ impl Db {
     pub fn list_run_inputs(&self, run_id: &str) -> anyhow::Result<Vec<RunInput>> {
         self.lock().and_then(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, run_id, content, images, consumed, message_id, created_at
+                "SELECT id, run_id, content, images, consumed, message_id, created_at, kind
                  FROM run_inputs WHERE run_id=?1 ORDER BY id",
             )?;
             let it = stmt.query_map([run_id], row_to_run_input)?;
@@ -2150,6 +2171,7 @@ fn row_to_run_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunInput> {
         consumed: r.get::<_, i64>(4)? != 0,
         message_id: r.get(5)?,
         created_at: r.get(6)?,
+        kind: r.get(7)?,
     })
 }
 
@@ -2541,6 +2563,7 @@ fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             run_id TEXT NOT NULL,
             content TEXT NOT NULL,
             images TEXT,
+            kind TEXT,
             consumed INTEGER NOT NULL DEFAULT 0,
             message_id INTEGER,
             created_at TEXT NOT NULL
@@ -2682,6 +2705,14 @@ fn migrate_legacy_schema(conn: &Connection) -> anyhow::Result<()> {
     // 执行时被静默升级成全能力（`create_with_mode(.., None, ..)`）。
     // 老库的残留行 mode 为 NULL → 按默认模式，与历史行为一致。
     add_column_if_missing(conn, "run_queue", "mode TEXT")?;
+
+    // — run_inputs：补 `kind` 列（补入来源的标记）—
+    //
+    // 为什么存进表：补入的来源不只一种（用户中途纠偏 / 后台任务结束回注），
+    // 它们在崩溃恢复路径（`take_pending_run_inputs`）上会被重放——那条路径没有原始内存副本，
+    // 不落库就会退化成 `input`（前台把后台任务结果陈述成「用户中途插入」，与事实不符）。
+    // 老库残留行 kind 为 NULL → 按 `input` 处理，与历史行为一致。
+    add_column_if_missing(conn, "run_inputs", "kind TEXT")?;
 
     // — 删除与 idx_messages_visible 前缀重复的冗余索引 —
     if index_exists(conn, "idx_messages_session")? {

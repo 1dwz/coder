@@ -264,10 +264,25 @@ export const MessageView = React.memo(function MessageView({ msg }) {
     // 两档分开显示，用户才能判断「是没生效还是没提交成功」——此前这档在刷新后直接消失。
     const pending = !!msg.pending
     const inserted = !pending && (msg.kind === 'input' || msg.inserted)
-    const tag = pending ? '⏳ 已提交，等待生效' : inserted ? '↩ 任务执行中插入' : ''
+    // 后台任务结束回注（`kind='background_task'`）：**它不是用户说的话**，
+    // 而是宿主在任务进入终态时代它写进会话的结果。因此必须显式标出来源，
+    // 否则用户会把它当成自己发过的消息（而正文里的「[后台任务结束] …」又只是文字，
+    // 刷新前后靠它认会与普通提问混淆）。
+    const fromBgTask = !pending && msg.kind === 'background_task'
+    const tag = pending
+      ? '⏳ 已提交，等待生效'
+      : fromBgTask
+        ? '⚙ 后台任务结果（自动回注）'
+        : inserted
+          ? '↩ 任务执行中插入'
+          : ''
     return (
-      <div className={`msg-user ${inserted ? 'inserted' : ''} ${pending ? 'pending-input' : ''}`}>
-        {tag && <div className={pending ? 'pending-tag' : 'inserted-tag'}>{tag}</div>}
+      <div
+        className={`msg-user ${inserted ? 'inserted' : ''} ${pending ? 'pending-input' : ''} ${fromBgTask ? 'bg-task' : ''}`}
+      >
+        {tag && (
+          <div className={pending ? 'pending-tag' : 'inserted-tag'}>{tag}</div>
+        )}
         {imgs.length > 0 && (
           <div className="bubble-images">
             {imgs.map((im, i) => (

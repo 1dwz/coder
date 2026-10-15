@@ -68,7 +68,7 @@ pub(super) async fn input_to_run(
     }
     let run = state
         .runs
-        .request_input(&run_id, &req.content, images_json.as_deref());
+        .request_input(&run_id, &req.content, images_json.as_deref(), None);
     match run {
         Ok(Some(input)) => (StatusCode::ACCEPTED, Json(input)).into_response(),
         Ok(None) => (

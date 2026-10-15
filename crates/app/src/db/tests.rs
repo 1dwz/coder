@@ -59,7 +59,7 @@ fn 补入输入有上限_满则拒绝_未满正常() {
     let run = db.create_run(&s.id, "t", None, None).unwrap();
 
     for i in 0..Db::MAX_INPUTS_PER_RUN {
-        db.push_run_input(&run.id, &format!("纠偏{i}"), None)
+        db.push_run_input(&run.id, &format!("纠偏{i}"), None, None)
             .unwrap_or_else(|e| panic!("上限内的第 {i} 条不应被拒: {e}"));
     }
     assert_eq!(
@@ -68,7 +68,7 @@ fn 补入输入有上限_满则拒绝_未满正常() {
     );
 
     let err = db
-        .push_run_input(&run.id, "溢出", None)
+        .push_run_input(&run.id, "溢出", None, None)
         .expect_err("超出上限必须被拒绝");
     assert!(
         err.is::<InputFull>(),
@@ -82,7 +82,7 @@ fn 补入输入有上限_满则拒绝_未满正常() {
 
     let s2 = db.create_session(r"D:\tmp\input-cap2").unwrap();
     let run2 = db.create_run(&s2.id, "t2", None, None).unwrap();
-    db.push_run_input(&run2.id, "别的任务", None)
+    db.push_run_input(&run2.id, "别的任务", None, None)
         .expect("另一 run 不应受本 run 上限影响");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1882,12 +1882,13 @@ fn 终态回收运行中补入的输入副本() {
     let run = db.create_run(&s.id, "t", None, None).unwrap();
 
     // 一条已注入（回填 message_id）+ 一条尚未落成消息的输入
-    let a = db.push_run_input(&run.id, "已注入", None).unwrap();
+    let a = db.push_run_input(&run.id, "已注入", None, None).unwrap();
     let b = db
         .push_run_input(
             &run.id,
             "未注入",
             Some("[{\"mime\":\"image/png\",\"data\":\"abc\"}]"),
+            None,
         )
         .unwrap();
     let m = db

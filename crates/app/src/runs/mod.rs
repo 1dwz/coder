@@ -32,6 +32,12 @@ pub struct PendingInput {
     pub id: i64,
     pub content: String,
     pub images: Option<String>,
+    /// 落库时的 `messages.kind` 标记（`None` = 默认 `input`）。
+    ///
+    /// 为什么跟着输入一起传：补入的来源不只一种（用户中途纠偏 / 后台任务结束回注），
+    /// 而它们的语义与前端渲染都不同。若在注入处写死 `input`，后台任务结果就会被
+    /// 陈述成「用户中途插入」——界面说一件不实的事。
+    pub kind: Option<String>,
 }
 
 /// 活跃任务的内存状态：出向广播 + 取消信号 + 入向输入队列。
@@ -196,11 +202,16 @@ impl RunManager {
     ///
     /// 多条待生效输入按提交顺序排队，并在轮边界按 FIFO 顺序注入。
     /// 调用方若需要幂等重试，应使用请求层的请求标识避免重复提交。
+    ///
+    /// `kind` 是消息落库时的 `messages.kind` 标记：`None`（普通用户的纠偏）= `input`；
+    /// 后台任务回注传 `background_task`。**不能写死 `input`**：两者语义不同，
+    /// 写死会让前台把后台任务结果陈述成「用户中途插入」。
     pub fn request_input(
         &self,
         run_id: &str,
         content: &str,
         images: Option<&str>,
+        kind: Option<&str>,
     ) -> anyhow::Result<Option<RunInput>> {
         // 先确认活跃，再落库：反过来会留下无主输入（任务已结束时没人消费）
         let inbox = {
@@ -217,11 +228,12 @@ impl RunManager {
             }
             .into());
         }
-        let input = self.db.push_run_input(run_id, content, images)?;
+        let input = self.db.push_run_input(run_id, content, images, kind)?;
         q.push(PendingInput {
             id: input.id,
             content: content.to_string(),
             images: images.map(String::from),
+            kind: kind.map(String::from),
         });
         Ok(Some(input))
     }

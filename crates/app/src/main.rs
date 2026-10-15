@@ -15,6 +15,7 @@ mod agents;
 mod ask;
 mod auth;
 mod autopilot;
+mod background_inject;
 mod clock;
 /// 命令机制：人机双入口的流程指引（内置 + 全局 + 项目级三层层叠）。
 mod commands;
@@ -368,6 +369,21 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // 首轮维护会重新拉取。因此这里**不阻塞启动**（不在这里发网络请求）。
     let catalog_loaded = state.catalog.load_from_disk(&state.data_dir);
     tracing::info!(models = catalog_loaded, "模型目录缓存就绪");
+
+    // 后台任务终态回调：任务结束 → 结果回注所属会话（空闲时自动开一轮）。
+    //
+    // **为什么必须在这里登记**：`TaskManager` ⊂ `BuiltinTools` ⊂ `AppState`，
+    // 它不可能反过来持有 `AppState`（循环依赖）。回调把依赖方向倒过来，
+    // 而登记时机必须在 `AppState` 建好之后——早一行都拿不到 `state`。
+    //
+    // 未登记时行为退回今天（终态不注入）：`--unattended` 等路径不经此处也无害，
+    // 因为那条路径不会启动长时间后台任务。
+    {
+        let st = state.clone();
+        state
+            .tools
+            .set_finish_hook(Arc::new(move |f| background_inject::deliver(&st, f)));
+    }
 
     // 无人值守执行器：包装 agent::run_chat（内部开 mpsc 通道丢弃事件）
     autopilot::set_runner(make_autopilot_runner());

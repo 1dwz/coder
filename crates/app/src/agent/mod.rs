@@ -303,6 +303,7 @@ async fn run_dispatch(
                         id: r.id,
                         content: r.content,
                         images: r.images,
+                        kind: r.kind,
                     })
                     .collect(),
             );
@@ -1729,7 +1730,12 @@ async fn execute_tool_round(
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
 ) -> bool {
-    let tool_ctx = crate::tools::ToolContext::new(cwd, vision).with_cancel(sink.cancel_receiver());
+    // 归属信息：后台任务（`run_background`）据此记住自己属于哪个会话，
+    // 结束时才能把结果送回正确的会话、删会话时才能判断哪些进程是它的。
+    // 与 `with_cancel` 同属带外上下文——两者都从 sink / 调用参数就地取，不额外查库。
+    let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
+        .with_cancel(sink.cancel_receiver())
+        .with_owner(session_id, sink.run_id());
     // 技能作用域：与下发侧、上下文段**同一个判据**（`skills::resolve_scope`）。
     // 执行期必须再算一次而不是信任下发侧：`use_skill` 的名字由模型给出，而作用域可能在
     // 任务中途被用户改（换了模式定义）。这里算出的集合既是「能读到的技能」也是拒绝文案
@@ -2489,10 +2495,14 @@ fn inject_pending_inputs(
         // 落位：此刻处于轮边界（上一轮的全部消息已落库、下一轮尚未开始），
         // 作为普通消息追加（surface_seq 为空、按 id 排序）即精确落在真实时间线位置——
         // 上一轮输出之后、下一轮输出之前。既不会漂到任务末尾之后，也不会锚回首轮提问顶部。
+        //
+        // kind 由条目自带（`input` = 用户纠偏，`background_task` = 后台任务回注）；
+        // 未指定时退化为 `input`，与历史行为一致。
+        let kind = input.kind.as_deref().unwrap_or(INPUT_MESSAGE_KIND);
         let msg = state.db.insert_message(
             session_id,
             NewMessage {
-                kind: Some(INPUT_MESSAGE_KIND),
+                kind: Some(kind),
                 ..NewMessage::user(&input.content).with_images(input.images.as_deref())
             },
         );

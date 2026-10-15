@@ -66,6 +66,20 @@ pub struct ToolContext {
     /// [`crate::goal::ask_timeout_secs`]）。默认 [`crate::ask::ANSWER_TIMEOUT_SECS`]：
     /// 测试与无 run 上下文直接拿到的行为与历史一致。
     pub ask_timeout_secs: u64,
+    /// 当前 run 所属的会话 id（`None` = 无 run 上下文，如单元测试 / 直接调用）。
+    ///
+    /// 为什么放进 ToolContext：后台任务（`run_background`）需要**记住自己属于哪个会话**，
+    /// 否则它结束时无人知道该把结果送回哪、删会话时也无从判断哪些进程是它的。
+    /// 与 `cwd` / `vision` 同属「带外执行上下文」——它们都不是「模型应该提供的调用参数」，
+    /// 放在 args 里会被外部 MCP / 插件工具原样收到（server 的 `zod.strict()` 会拒未知键）。
+    ///
+    /// 判据在 `agent::execute_tool_round`（唯一构造点）。
+    pub session_id: Option<String>,
+    /// 当前 run 的 id（`None` = 无 run 上下文）。
+    ///
+    /// 用途：后台任务归属的**追溯**（日志、任务面板），不参与「结果送到哪」的决策——
+    /// 那个只看 `session_id`（run 结束不影响会话仍在）。
+    pub run_id: Option<String>,
 }
 
 impl ToolContext {
@@ -76,7 +90,19 @@ impl ToolContext {
             cancel: None,
             ask: None,
             ask_timeout_secs: crate::ask::ANSWER_TIMEOUT_SECS,
+            session_id: None,
+            run_id: None,
         }
+    }
+
+    /// 附加归属会话 / run（链式，构造处一行接入）。
+    ///
+    /// 两者一起写：它们来自同一个调用点（`agent::execute_tool_round` 手里同时有
+    /// `session_id` 与 `sink.run_id()`），分开写会让调用方多一次 `.with_session()` 链。
+    pub fn with_owner(mut self, session_id: impl Into<String>, run_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self.run_id = Some(run_id.into());
+        self
     }
 
     /// 附加取消信号（链式，构造处一行接入，避免每个调用点都写全结构体字面量）。
@@ -231,6 +257,25 @@ impl BuiltinTools {
         found.then_some(msg)
     }
 
+    /// 终止**属于某会话**的全部运行中后台任务（删会话级联）。返回终止的任务数。
+    pub fn kill_background_tasks_of_session(&self, session_id: &str) -> usize {
+        self.tm.kill_by_session(session_id)
+    }
+
+    /// 登记后台任务终态回调（**装配单点**：`main.rs::bootstrap` 调一次）。
+    ///
+    /// 见 [`tasks::TaskManager::set_finish_hook`] 对「为何是回调而不是直接依赖」的说明。
+    pub fn set_finish_hook(&self, hook: Arc<tasks::FinishHook>) {
+        self.tm.set_finish_hook(hook);
+    }
+
+    /// 后台任务管理器（**仅测试**：路由层用例需要直接造/查任务，
+    /// 而生产路径只经工具入口操作它）。
+    #[cfg(test)]
+    pub fn tm_for_test(&self) -> &tasks::TaskManager {
+        &self.tm
+    }
+
     /// 统一分发执行。返回 JSON：
     /// `{"ok": true, "output": ...}`（成功）；
     /// `{"ok": false, "error": ..., "output": ...}`（参数错误/未执行）；
@@ -296,7 +341,7 @@ impl BuiltinTools {
             "list_dir" => fs::list_dir(&cwd, &args).await,
             "search_code" => search::run(ctx, &args).await,
             "run_command" => exec::run_command(cwd, &args, &self.sh).await,
-            "run_background" => tasks::run_background(&self.tm, &self.sh, cwd, &args).await,
+            "run_background" => tasks::run_background(&self.tm, &self.sh, cwd, &args, ctx).await,
             "wait_task" => tasks::wait_task(&self.tm, &args, ctx).await,
             "get_task_output" => tasks::get_task_output(&self.tm, &args).await,
             "kill_task" => tasks::kill_task(&self.tm, &args).await,
