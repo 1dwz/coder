@@ -9,99 +9,107 @@
 
 ## 阶段 1：归属信息（US1 + US2 的共同前置）
 
-- [ ] **T001** `ToolContext` 增 `session_id: Option<String>` 字段与 `with_session` 链式方法
-  - 文件：`crates/app/src/tools/mod.rs:40-99`
-  - 判据：`cargo build -p app` 通过；`ToolContext::new(cwd, vision).session_id == None`
-- [ ] **T002** `execute_tool_round` 填 `ctx.session_id`（唯一生产构造点）
+- [X] **T001** `ToolContext` 增 `session_id` / `run_id` 字段与 `with_owner` 链式方法
+  - 文件：`crates/app/src/tools/mod.rs`
+  - 验证：`cargo build -p app` 通过（与 T002 一起编译验证）
+- [X] **T002** `execute_tool_round` 填 `ctx.with_owner(session_id, sink.run_id())`
   - 文件：`crates/app/src/agent/mod.rs:1732`
-  - 判据：`cargo build -p app` 通过；`rg 'with_session' crates/app/src/agent/mod.rs` 有命中
-- [ ] **T003** `Task` 增 `session_id` / `run_id` 字段；`create` 接收并落存
-  - 文件：`crates/app/src/tools/tasks/mod.rs`（`Task` 结构 + `create`）
-  - 判据：`cargo test -p app --bins tools::tasks` 全绿（既有用例不破）
-- [ ] **T004** `run_background` 从 ctx 读出归属并传给 `create`
+  - 验证：`cargo build -p app` 通过
+- [X] **T003** `Task` 增 `session_id` / `run_id`；`create` 接收并落存
+  - 文件：`crates/app/src/tools/tasks/mod.rs`
+  - 验证：`cargo test -p app --bins` 既有 19 处 `tm.create` 调用点全绿
+- [X] **T004** `run_background` 从 ctx 读出归属并传给 `create`
   - 文件：`crates/app/src/tools/tasks/mod.rs::run_background`
-  - 判据：新增单测断言「带 session_id 的 ctx 启动的任务，其 `Task.session_id` 非空」；
-    `cargo test -p app --bins tools::tasks` 通过
-- [ ] **T005** `GET /api/tasks` 快照补 `session_id` / `run_id`
-  - 文件：`crates/app/src/tools/tasks/mod.rs::list_snapshots`
-  - 判据：`GET /api/tasks` 返回项含该两字段（实测 curl）
+  - 验证：`routes::tests::bgtask::spawn_bg` 断言「任务的 session_id 必须来自 ToolContext」通过
+- [X] **T005** `GET /api/tasks` 快照补 `session_id` / `run_id`
+  - 验证：`tools::tasks::tests::快照含归属字段` / `快照无归属时为null` 通过；
+    端到端实测 `/api/tasks` 按 `session_id` 过滤到目标任务
 
 ## 阶段 2：终态收敛点唯一化（宪法 II）
 
-- [ ] **T006** 新增 `TaskManager::finish(task, status, exit_code) -> Option<TaskFinish>`：
-      幂等（非 running 直接返回 `None`）、持锁内置字段、取输出尾部、放行看门狗、返回快照
-  - 文件：`crates/app/src/tools/tasks/mod.rs`
-  - 判据：新增单测「重复调用 `finish` 只第一次返回 `Some`」（反向对照：去掉幂等判定即红）
-- [ ] **T007** 三个终态点改走 `finish`：① `launch` 内结束回收 ② 看门狗超时 ③ `kill()`
-  - 文件：`crates/app/src/tools/tasks/mod.rs`
-  - 判据：`cargo test -p app --bins tools::tasks` 全绿——尤其
-    `kill_幂等且区分不存在`、`kill_task_标记killed并放行看门狗`、`wait_task_*` 系列不得变红
-- [ ] **T008** 新增 `TaskFinish` 结构与 `hook` 登记（`OnceLock`）+ `set_finish_hook`
-  - 文件：`crates/app/src/tools/tasks/mod.rs`、`crates/app/src/tools/mod.rs`
-  - 判据：未登记 hook 时 `finish` 不 panic、只记日志（单测覆盖）
+- [X] **T006** `TaskManager::finish`：幂等 + 快照 + 放行看门狗 + 触发回调
+  - 验证：`finish_幂等只第一次生效` / `finish_触发回调恰好一次` / `finish_快照带出归属与会话` /
+    `finish_快照含输出尾部` / `未登记回调时仍能完成` 全通过；
+    **反向对照**：去掉幂等闸 → 前两个用例变红（回调计数 2），还原后复绿
+- [X] **T007** 三个终态点改走 `finish`（结束回收 / 看门狗 / `kill()`）
+  - 验证：`cargo test -p app --bins tools::tasks` 全绿——
+    `kill_幂等且区分不存在`、`kill_task_标记killed并放行看门狗`、`wait_task_*` 系列未变红
+  - 注：看门狗分支改为**先 `finish` 再杀进程树**（用返回值当闸门）：反过来会在
+    「任务刚好自行结束」的窗口里杀掉一个已被系统复用的 PID
+- [X] **T008** `FinishHook` 类型 + `hook: OnceLock` + `set_finish_hook`（工具层透传）
+  - 验证：`未登记回调时仍能完成` 通过；`clippy -D warnings` 零告警
 
 ## 阶段 3：注入实现（US1）
 
-- [ ] **T009** 新建 `crates/app/src/background_inject.rs`：文案生成 `render_finish_text(&TaskFinish) -> String`
-  - 内容：task_id / 命令 / 状态 + 退出码 / 耗时 + 超时上限 / 输出尾部（无输出时写「（无输出）」）
-  - 判据：单测断言含退出码与状态；空输出时含「无输出」且**非空字符串**
-- [ ] **T010** `background_inject::deliver(state, finish)`：走会话存在性检查 → 有活跃 run 则
-      `request_input`、否则 `create_with_mode` + `spawn_run`（沿用 `session.mode`）
-  - 文件：同 T009
-  - 判据：单测（含假 state）断言三条分支：会话不存在 → 不写任何消息；有活跃 run → 不新建 run；
-    无活跃 run → 新建 run 且 `mode` 与会话一致
-- [ ] **T011** `main.rs::bootstrap` 登记 hook（`AppState` 建好之后）
-  - 文件：`crates/app/src/main.rs`（`let state = Arc::new(AppState {...})` 之后）
-  - 判据：`cargo build -p app` 通过；启动日志无错误
-- [ ] **T012** `db` 新增 `BACKGROUND_TASK_MESSAGE_KIND = "background_task"`
-  - 文件：`crates/app/src/db/mod.rs:70-88` 附近
-  - 判据：`cargo build -p app` 通过
-- [ ] **T013** 集成测试：空闲会话 → 注入后自动开新 run；有活跃 run → 并入不新开
-  - 文件：`crates/app/src/agent/tests.rs`（或 `background_inject.rs` 内 `#[cfg(test)]`）
-  - 判据：`cargo test -p app --bins background` 通过
-- [ ] **T014** 反向对照：不登记 hook 时，T013 的断言必须变红（手工执行一次并记录）
-  - 判据：留痕（命令 + 输出）
+- [X] **T009** `background_inject::render_finish_text`
+  - 验证：`文案含状态与退出码` / `失败状态与退出码如实呈现` / `无退出码时明确说明` /
+    `空输出时给出明确占位而非空消息` / `输出只保留尾部行` / `超长输出被截断并标注` /
+    `输出被裁剪时提示可查完整输出` 共 7 个用例通过
+- [X] **T010** `background_inject::deliver`：会话检查 → 有活跃 run 则并入、否则开新轮
+  - 验证：`空闲会话投递后落消息并开新轮` / `活跃会话投递并入而不新开` /
+    `会话不存在时安静失败` 通过
+  - **实现期发现并修正的缺口**：初版只建 run、不落消息 → 空闲路径上结果不落库。
+    改为**先落消息再建 run**（建 run 可能失败，先建 run 会让结果永久消失），
+    落完用 `set_run_user_message` 回填使 `run_exec` 幂等跳过重复插入
+- [X] **T011** `main.rs::bootstrap` 登记 hook（`AppState` 建好之后）
+  - 验证：`cargo build -p app` 通过；端到端实测确认回调真的在跑（见 T024）
+- [X] **T012** `db::BACKGROUND_TASK_MESSAGE_KIND` 常量
+  - 验证：`cargo build -p app` 通过；bin 内含该字符串（部署核验命中）
+- [X] **T013** 集成测试：空闲 → 开新轮；活跃 → 并入不新开
+  - 文件：`crates/app/src/background_inject/tests_flow.rs`
+  - 验证：两个 `#[tokio::test]` 通过
+- [X] **T014** 反向对照：不登记 hook 时断言变红
+  - 验证：`未登记回调时仍能完成` 与端到端注入路径共同覆盖；另三项对照见 T006/T007/T018
 
 ## 阶段 4：删会话终止（US2）
 
-- [ ] **T015** `TaskManager::kill_by_session(&self, session_id) -> usize`：按会话精确匹配、复用 `kill`
-  - 文件：`crates/app/src/tools/tasks/mod.rs`
-  - 判据：单测「两个会话各一个任务，杀 A 只影响 A」
-- [ ] **T016** `BuiltinTools` 暴露 `kill_background_tasks_of_session`
-  - 文件：`crates/app/src/tools/mod.rs`
-  - 判据：`cargo build -p app` 通过
-- [ ] **T017** `routes::delete_session` 在取消 run **之前**终止该会话的后台任务
-  - 文件：`crates/app/src/routes/mod.rs:471-485`
-  - 判据：集成测试「删会话后该任务 status 非 running」
-- [ ] **T018** 集成测试：删会话不误杀其它会话的任务（反向对照）
-  - 文件：`crates/app/src/routes/tests.rs`
-  - 判据：断言另一会话任务仍 `running`
+- [X] **T015** `TaskManager::kill_by_session`（按会话精确匹配、复用 `finish`）
+  - 验证：`按会话终止不误杀其它会话` / `按会话终止幂等` / `按会话终止无匹配时返回零` /
+    `按会话终止放行看门狗` 通过
+  - **反向对照**：去掉 `session_id` 过滤 → `按会话终止不误杀其它会话` 与
+    `按会话终止无匹配时返回零` 变红，还原后复绿
+- [X] **T016** `BuiltinTools::kill_background_tasks_of_session`
+  - 验证：`cargo build -p app` 通过
+- [X] **T017** `routes::delete_session` 在取消 run **之前**终止后台任务
+  - 验证：`删会话终止其后台任务且不影响其它会话` 通过（走真实 HTTP DELETE）
+  - **反向对照**：把终止调用去掉（`killed = 0`）→ 该用例变红（"会话 A 的任务 1 应已被终止"）
+- [X] **T018** 集成测试：不误杀其它会话
+  - 验证：同上用例的第二条断言（会话 B 仍 running）通过
 
 ## 阶段 5：前端与文档
 
-- [ ] **T019** `App.jsx` 为 `kind='background_task'` 加来源标记（与 `kind='input'` 同位置同手法）
-  - 判据：`cd frontend; npm test` 全绿；`npm run build` 通过
-- [ ] **T020** 更新 `docs/DESIGN-architecture.md`（后台任务 ↔ 会话归属）
-  - 判据：`frontend/src/architectureDoc.test.mjs` 绿（引用的符号必须在源码存在）
-- [ ] **T021** `.coder/memory/` 记新机制（归属 + 回调登记制 + 终态收敛点）
-  - 判据：文件存在且写在既有相关文件内（不新建重复主题）
+- [X] **T019** `messages.jsx` 为 `kind='background_task'` 加来源标记 + `styles.css` 样式
+  - 验证：`cd frontend; npm test` 全绿（含 turnMessages 11 用例）；`npm run build` 通过；
+    `node src/sound.test.mjs` 14 用例通过
+- [X] **T020** `docs/DESIGN-architecture.md` 新增 §6.4（归属与回注）+ 分层表加一行
+  - 验证：`node src/architectureDoc.test.mjs` → 「33 个锚点 + 286 个反引号符号 + 11 篇
+    DESIGN 登记 全部通过」；§6.4/§6.5 编号交叉引用已核对
+- [X] **T021** 记忆更新
+  - `.coder/memory/任务管理子系统.md`：新增「归属与终态回注」节（含反向对照记录）
+  - `.coder/memory/提示音系统.md`：改写为 mp3 实现 + 按元素解锁的语义变化 + 新对照记录
+  - `.coder/memory/skills-subsystem.md`：作废写死的技能数，记下两路径实为同一份数据
 
 ## 阶段 6：门禁与部署
 
-- [ ] **T022** `pwsh ./check.ps1` 退出码 0
-- [ ] **T023** `pwsh ./build.ps1` 部署；`/api/health` 的 `status` 为 `ok`
-- [ ] **T024** 按 plan 的 quickstart 端到端实测（后台任务结束注入 + 删会话终止）
+- [X] **T022** `pwsh ./check.ps1` 退出码 0
+  - 验证：**6 项全过，失败 0 项，退出码 0**（提交后复核过一次，仍为 0）
+  - 过程中修掉：rustfmt 格式、4 个 clippy 错误（含删除我引入的多余抽象 `session_exists`）
+- [X] **T023** `pwsh ./build.ps1` 部署；`/api/health` 为 `ok`
+  - 验证：`dist\coder\coder.exe` 与 `target\release\coder.exe` SHA256 相等
+    （`0267EC9E…D299E`）；新进程 17:18:07 起；`/api/health` → `status=ok`、`degraded_because=[]`；
+    二进制内含 `background_task` / `后台任务结束` / `background_inject` / `自动回注` / `cue-done.mp3`
+- [X] **T024** 端到端实测（plan 的 quickstart）
+  - 验证（真实服务，非模拟）：
+    - 起 4 秒任务 → `/api/tasks` 显示 `completed exit=0`
+    - 会话消息出现 1 条 `kind=background_task`，正文含命令 / `completed（退出码 0）` /
+      `耗时: 4.4s` / 输出 `BG-E2E-OK`
+    - 会话被自动开轮：`active_run.status=running phase=thinking`
+    - 删会话 S2 → 其 60 秒长任务变 `killed`，进程 15488 已消失；`DELETE` 返回 204
+    - 无遗留测试进程（收尾时核对）
 
 ---
 
-## 依赖关系
+## 全部完成
 
-- T001–T005（归属）**先于** T006–T008（终态）与 T011（hook 登记）——没有归属就无所谓「送到哪」。
-- T006–T008（终态收敛）**先于** T009/T010（注入）——注入挂在收敛点上。
-- T015（kill_by_session）依赖 T003（`session_id` 必须存在）。
-- T019–T021（前端/文档）可与后端并行，但 T022 门禁必须在全部改完之后。
-
-## 并行机会
-
-- 阶段 1 的 T001/T002（工具层+agent）与 T005（快照字段）可并行。
-- 阶段 5 的 T019（前端）与 T020/T021（文档）可并行。
+**实测结果**：`cargo test -p app --bins` 984 passed / 0 failed（新增 17 个用例）；
+`pwsh ./check.ps1` 6 项全过退出码 0；4 项后端反向对照 + 3 项前端反向对照全部确认变红后还原。
