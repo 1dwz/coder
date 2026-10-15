@@ -17,6 +17,7 @@
 // 因此下面每条都断言**阶段与锚点**这两个字段，而不只是「消息在列表里」——
 // 只断言存在的话，两个缺陷都能通过（假绿）。
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { applyInputInserted, pendingInsertMessage } from './insertStage.js'
 
 let passed = 0
@@ -99,6 +100,30 @@ ok('不修改入参（React 状态不可就地变异）', () => {
   const snapshot = JSON.stringify(local)
   applyInputInserted(local, EV, 9)
   assert.equal(JSON.stringify(local), snapshot, '入参被就地修改 → React.memo 会漏更新')
+})
+
+// 用户报的真缺陷（2026-10-15）：「会话中插入信息的气泡位置不对 —— 多个要么移到最前面
+// 要么全部移到最后面（点击停止按钮）」。
+//
+// 根因：插入气泡在实时视图里靠 `insertAnchor` 钉位，而本端乐观气泡是**追加到 messages
+// 末尾**的；一旦 busy 变 false（点停止 / 任务结束）渲染就退出 blocks 分支、改按**数组
+// 顺序**渲染 → 它于是“全跑到最后面”。修法是「本轮插过东西 → 收尾时必回拉 DB」
+// （DB 才是权威基准：插入行在库里落在“上一轮输出之后”）。
+//
+// 但**光有判据不够**：判据住在 `streamFinalize.js`（有单测），而调用点在 `App.jsx`；
+// 调用点漏传第三个实参时判据永不生效，而单测（测纯函数）照旧全绿——
+// 这类「加了判据却漏接」是本仓反复出现的静默失效形态。所以这里补一条**接线守卫**。
+ok('回拉判据必须真的被调用点接上（否则判据永不生效且单测照旧全绿）', () => {
+  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  assert.match(
+    app, /needsAuthoritativeReload\([A-Za-z_$][\w$]*,\s*[A-Za-z_$][\w$]*,\s*[A-Za-z_$][\w$]*\)/,
+    '调用点必须传第三个实参（本轮有无中途插入）；漏传 = 判据死代码、位置修复不生效',
+  )
+  // 且那个实参必须真的扫 messages 的 mid_turn（不能传常量 true 把每次收尾都变成回拉）
+  assert.match(
+    app, /const hadMidTurn[^\n]*\.some\(\(m\) => m && m\.mid_turn\)/,
+    'hadMidTurn 必须真的扫 messages 的 mid_turn 标记',
+  )
 })
 
 console.log(`\n全部通过：${passed} 项`)

@@ -1236,6 +1236,45 @@ button.pk-foot:hover { color: var(--accent); }
 .pending-tag {
   color: var(--text-faint); font-size: 11px; margin-bottom: 4px;
 }
+/* 后台任务回注卡（`messages.kind='background_task'`）：默认折叠。
+   正文最多 6000 字符（命令 + 状态 + 最多 80 行输出尾部），铺开会把对话挤下去；
+   而扫一眼只需要「哪个任务、什么状态、跑了多久」——那三件已在标题行里。
+   折叠语义与 `.summary-card` / `.ctx-notice` 同一套（open 类控制显隐 + 箭头旋转）。 */
+.bg-task-card {
+  margin: 8px 2px; border: 1px solid var(--border); border-radius: 11px;
+  background: var(--panel-2); overflow: hidden;
+}
+.bg-task-card.failed { border-color: rgba(var(--err-rgb, 220 60 60), .55); }
+.btc-head {
+  display: flex; align-items: center; gap: 9px; padding: 8px 12px; cursor: pointer; user-select: none;
+  color: var(--text-dim); font-size: 13px; transition: .15s;
+}
+.btc-head:hover { color: var(--text); background: var(--panel-3, var(--panel)); }
+.btc-head .ico { width: 18px; height: 18px; display: grid; place-items: center; color: var(--accent-2); }
+.btc-head .label { color: var(--text); font-weight: 550; }
+.btc-id {
+  font: 12px/1.6 Consolas, "Cascadia Mono", monospace; color: var(--text-faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 30%;
+}
+.btc-head .meta {
+  font: 12px/1.6 Consolas, "Cascadia Mono", monospace; color: var(--text-faint);
+  max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.bg-task-card.failed .btc-head .meta { color: var(--err); }
+.btc-head .chev { margin-left: auto; transition: transform .18s; color: var(--text-faint); display: inline-flex; }
+.bg-task-card.open .btc-head .chev { transform: rotate(180deg); }
+.btc-body { padding: 0 14px 12px 39px; border-top: 1px solid var(--border-soft); color: var(--text-dim); }
+.btc-cmd { display: flex; gap: 8px; align-items: baseline; margin: 8px 0 6px; font-size: 13px; }
+.btc-k { color: var(--text-faint); font-size: 12px; flex: none; }
+.btc-cmd code { word-break: break-all; }
+.btc-pre {
+  margin: 6px 0; padding: 8px 10px; border-radius: 8px; background: var(--panel);
+  border: 1px solid var(--border-soft); color: var(--text-dim);
+  font: 12px/1.55 Consolas, "Cascadia Mono", monospace;
+  max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-all;
+}
+.btc-pre.btc-err { border-color: rgba(var(--err-rgb, 220 60 60), .4); }
+
 /* 后台任务结束回注的消息（`kind='background_task'`）。
    它不是用户说的话 —— 是宿主替任务写的。因此既不能看起来像普通提问，
    也不能用「插入」那套（那条路径的语义是「用户中途插话」）。

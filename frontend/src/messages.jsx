@@ -16,6 +16,7 @@ import { StreamBody } from './StreamBody.jsx'
 import { ToolRow, SubagentTasks } from './toolCards.jsx'
 import { classifyLiveTextBlock } from './messageDecorate.js'
 import { parseContextNotice, contextSectionTitles } from './contextNotice.js'
+import { parseBackgroundTask } from './backgroundTaskText.js'
 
 // 上下文段解析的唯一实现在 `contextNotice.js`（纯函数模块，`contextCard.test.mjs` 直接测它）。
 // 这里转出 `parseContextNotice` 是为了不搬动既有调用点（`threadPane.jsx` 从本文件取它）；
@@ -95,6 +96,52 @@ const ContextCard = React.memo(function ContextCard({ parsed }) {
       <div className="ctx-notice-body">
         <Markdown text={parsed.body} />
       </div>
+    </div>
+  )
+})
+
+/// 后台任务回注卡（`kind='background_task'`）：**默认折叠**。
+///
+/// 为什么必须折叠：那条正文是宿主写的任务报告（命令 + 状态 + 最多 80 行输出尾部，
+/// 上限 6000 字符），在对话流里是一块占了整屏的裸气泡，把真正的对话内容挤下去。
+/// 而用户扫一眼只需要知道「哪个任务、什么状态、跑了多久」。
+///
+/// **不是**用户说的话（语义与 `kind='input'` 不同，不得合并）：角标写清来源。
+/// 解析失败（旧格式 / 手改过的历史行）**退化为原样气泡**——宁可占地方，不可丢内容。
+const BackgroundTaskCard = React.memo(function BackgroundTaskCard({ msg, parsed }) {
+  const [open, setOpen] = useState(false)
+  const failed = !!(parsed.status && parsed.exitCode != null && parsed.exitCode !== 0)
+  const bits = []
+  if (parsed.status) bits.push(parsed.exitCode != null ? `${parsed.status}（退出码 ${parsed.exitCode}）` : parsed.status)
+  if (parsed.duration) bits.push(parsed.duration)
+  if (parsed.truncated) bits.push('输出有截断')
+  return (
+    <div className={`bg-task-card ${open ? 'open' : ''} ${failed ? 'failed' : ''}`}>
+      <div className="btc-head" onClick={() => setOpen(!open)}>
+        <span className="ico"><IcoChevron /></span>
+        <span className="label">后台任务结束</span>
+        <span className="btc-id">{parsed.id}</span>
+        {bits.length > 0 && <span className="meta">{bits.join(' · ')}</span>}
+        <span className="chev"><IcoChevron /></span>
+      </div>
+      {open && (
+        <div className="btc-body">
+          {parsed.command && (
+            <p className="btc-cmd"><span className="btc-k">命令</span><code>{parsed.command}</code></p>
+          )}
+          {parsed.outTail && <pre className="btc-pre">{parsed.outTail}</pre>}
+          {parsed.errTail && (
+            <>
+              <p className="btc-k">错误尾部</p>
+              <pre className="btc-pre btc-err">{parsed.errTail}</pre>
+            </>
+          )}
+          {parsed.empty && <p className="hint">（无输出）</p>}
+          {parsed.truncated && (
+            <p className="hint">输出超过缓冲上限，仅保留尾部；完整输出可用 <code>get_task_output</code> 查看。</p>
+          )}
+        </div>
+      )}
     </div>
   )
 })
@@ -273,6 +320,12 @@ export const MessageView = React.memo(function MessageView({ msg }) {
     // 否则用户会把它当成自己发过的消息（而正文里的「[后台任务结束] …」又只是文字，
     // 刷新前后靠它认会与普通提问混淆）。
     const fromBgTask = !pending && msg.kind === 'background_task'
+    // 后台任务回注：渲染成**默认折叠的卡片**（正文可能长到 6000 字符，会淹掉对话）。
+    // 解析不出形态（旧格式 / 手改过的历史行）→ 退化为原来的纯气泡，不丢内容。
+    if (fromBgTask) {
+      const parsed = parseBackgroundTask(msg.content)
+      if (parsed) return <BackgroundTaskCard msg={msg} parsed={parsed} />
+    }
     const tag = pending
       ? '⏳ 已提交，等待生效'
       : fromBgTask

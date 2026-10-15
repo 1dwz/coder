@@ -254,4 +254,28 @@ ok('非 done 终态一律不回拉：error/cancelled/interrupted 各有自己的
   assert.equal(needsAuthoritativeReload(undefined, null), false)
 })
 
+// 用户报的真缺陷（2026-10-15）：「会话中插入信息的气泡位置不对 —— 多个要么移到最前面
+// 要么全部移到最后面（点击停止按钮）」。
+//
+// 根因：插入气泡在实时视图里靠 `insertAnchor` 钉位，而本端乐观气泡是**追加到 messages
+// 末尾**的；一旦 busy 变 false（点停止 / 任务结束）渲染就退出 blocks 分支、改按**数组顺序**
+// 渲染 → 它于是“全跑到最后面”。修复不能只靠重算前端位置：**DB 才是权威基准**
+// （插入行在库里落在「上一轮输出之后」），所以只要本轮插过东西就回拉一次。
+ok('本轮插过东西 → 无论终态是什么都必须回拉（点停止后位置不对的回归）', () => {
+  for (const st of ['done', 'cancelled', 'error', 'interrupted']) {
+    assert.equal(needsAuthoritativeReload(st, null, true), true,
+      `${st} + 有中途插入 ⇒ 必须回拉（本地气泡在数组末尾，不回拉就与 F5 后不一致）`)
+  }
+  // 已拿到权威全文也仍要回拉：位置问题与正文无关
+  assert.equal(needsAuthoritativeReload('done', '收到了。', true), true,
+    '有插入时即便拿到全文也要回拉：要的是**顺序**不是正文')
+})
+ok('没插入时不改变既有判据（不多发请求）', () => {
+  assert.equal(needsAuthoritativeReload('done', '收到了。', false), false)
+  assert.equal(needsAuthoritativeReload('cancelled', null, false), false)
+  assert.equal(needsAuthoritativeReload('error', null, false), false)
+  // 默认参数与显式 false 等价（既有调用点不传第三参）
+  assert.equal(needsAuthoritativeReload('done', null), needsAuthoritativeReload('done', null, false))
+})
+
 console.log(`\n全部通过：${passed} 项`)

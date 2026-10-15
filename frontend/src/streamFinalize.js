@@ -141,16 +141,26 @@ export function appendAssistantNotice(messages, assistantId, notice) {
  *   用户看到的就是“叙述停在一半、任务像没做完就结束了”，要手动 F5 才看得到答案。
  *   而不看 F5 就无法拿到结果，正是本仓最忌讳的“刷新就好”类缺陷。
  *
- * 判据取“status === 'done' 且没拿到权威正文”：
+ * 判据取“status === 'done' 且没拿到权威正文”，或“本轮有过中途插入”：
  * - `done` 却无正文 ⇒ 结果必定在 DB（只是没经事件流送达），必须回拉；
- * - `error` / `cancelled` / `interrupted` ⇒ 没有“待显示的答案”可丢，各有自己的
- *   提示路径（错误提示 / 取消标记 / 中断横幅），不重拉，避免每个失败任务都多一次请求。
+ * - **本轮有过中途插入（`hasMidTurn`）⇒ 也必须回拉**（2026-10-15 加，用户报的真缺陷）：
+ *   插入气泡在实时视图里靠 `insertAnchor`（那一刻的 block 数）钉位，而本地乐观气泡是
+ *   **追加到 messages 末尾**的；一旦 `busy` 变 false（点停止/任务结束）渲染就退出 blocks
+ *   分支、改按**数组顺序**渲染——它于是“全部跑到最后面”；若 anchor 为 0 则在 blocks 分支
+ *   里落到最前。两种都表现为“点了停止按钮，插入气泡位置就变了”（用户原话：
+ *   “多个要么移到最前面 要么全部移到最后面”）。
+ *   修复不能只靠重算前端位置：**DB 才是权威基准**（插入行在库里落在「上一轮输出之后」），
+ *   所以只要本轮插过东西，就回拉一次让顺序与 F5 后一致。代价可控：只在插入过的回合多一次请求。
+ * - `error` / `interrupted` 且**没有**插入 ⇒ 没有“待显示的答案”可丢，各有自己的
+ *   提示路径（错误提示 / 中断横幅），不重拉，避免每个失败任务都多一次请求。
  *
  * @param {string|null|undefined} terminalStatus 终态状态
  * @param {string|null|undefined} authoritativeText `done` 事件携带的权威全文（未收到则为空）
+ * @param {boolean} [hasMidTurn] 本轮消息里是否出现过中途插入（`mid_turn`）
  * @returns {boolean}
  */
-export function needsAuthoritativeReload(terminalStatus, authoritativeText) {
+export function needsAuthoritativeReload(terminalStatus, authoritativeText, hasMidTurn = false) {
+  if (hasMidTurn) return true
   if (terminalStatus !== 'done') return false
   return !(typeof authoritativeText === 'string' && authoritativeText.length > 0)
 }

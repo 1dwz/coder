@@ -216,6 +216,12 @@ export default function App() {
   // 需要按**当下**已产生的 block 数定位，读 state 会永远拿到 0。故与 `busyRef` 同一手法。
   const blocksCountRef = useRef(0)
   blocksCountRef.current = blocks.length
+  // `messages` 的镜像：同 `blocksCountRef` 的理由（`handleRunEnd` 也是普通函数，闭包里的
+  // `messages` 恒为订阅时那一份）。用途：回合收尾时判断「本轮插过东西吗」——
+  // 插过的回合必须回拉 DB（本地乐观气泡是追加到数组末尾的，而终态后渲染改按数组顺序，
+  // 它于是会“全跑到最后面”）。只读一个布尔值，不参与渲染。
+  const messagesRef = useRef([])
+  messagesRef.current = messages
   // 长期目标（goal）的状态机与拉取/开启/停止都在 `useGoal.js`（会话级，含归属判据）。
   // 这里**不再**平铺六个 useState：它们必须在切会话/新建会话/回合结束三处都复位，
   // 平铺时漏一处就留下「上一个会话的目标条」（前端没有编译期检查能发现）。
@@ -2534,7 +2540,11 @@ export default function App() {
       finalTextRef.current = null
       // 必须在 authText 清空**之前**取判据：清空后就无从区分“本端收到过权威全文”与
       // “从未收到”（两者都是 null）。见 streamFinalize.js::needsAuthoritativeReload。
-      const shouldReloadAfterEnd = needsAuthoritativeReload(endedStatus, authText)
+      // 第三个入参：本轮插过东西就必须回拉——本地乐观气泡是「追加到数组末尾」的，
+      // 而 busy 变 false 后渲染改按数组顺序，它于是会“全跑到最后面”（用户报的
+      // 「点停止后插入气泡位置不对」）。DB 才是权威基准，回拉一次即与 F5 后一致。
+      const hadMidTurn = messagesRef.current.some((m) => m && m.mid_turn)
+      const shouldReloadAfterEnd = needsAuthoritativeReload(endedStatus, authText, hadMidTurn)
       setMessages((prev) => {
         const idx = findAssistantTargetIndex(prev, assistantId)
         const merged = idx >= 0
