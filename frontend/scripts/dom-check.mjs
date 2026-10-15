@@ -223,6 +223,16 @@ try {
   await openTab('模式')
   check('模式分区列出 自定义 + 内置', (await panelText()).includes('自定义') && (await panelText()).includes('内置'))
 
+  // 本轮修的三处「JSX 文本里的字面 markdown 记号」——这里是**渲染侧**证据。
+  // 静态守卫（uiCopy.test.mjs）证明源码里没写记号；下面证明用户真的看不到记号。
+  await openTab('模型')
+  const modelText = await panelText()
+  check('模型分区：底部提示渲染无字面 markdown 记号',
+    !modelText.includes('**') && !modelText.includes('`'),
+    (modelText.match(/.{0,40}\*\*.{0,40}/) || [''])[0])
+  check('模型分区：该提示在场（子代理模型解析时机）',
+    modelText.includes('每个子代理进程启动时'))
+
   await openTab('子代理')
   check('子代理分区仍列出 android-frida-expert', (await panelText()).includes('android-frida-expert'))
 
