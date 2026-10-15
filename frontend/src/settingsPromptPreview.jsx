@@ -37,7 +37,7 @@ export function PromptPreviewPanel({
       )}
       {!open ? null : !data ? (
         <p className="hint">
-          尚未读取。点「刷新」看该模式 / 类型**实际下发的 system 全文**（按已保存的定义算）。
+          尚未读取。点「刷新」看该模式 / 类型<strong>实际下发的 system 全文</strong>（按已保存的定义算）。
         </p>
       ) : (
         <>

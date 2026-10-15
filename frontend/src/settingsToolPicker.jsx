@@ -106,7 +106,7 @@ export function WildcardList({ draft, onPatch }) {
     <div className="modes-wildcards">
       <div className="mf-title">外部来源通配</div>
       <p className="hint">
-        一条通配覆盖整个 MCP server 或插件的**全部工具**（含对端以后新增的），
+        一条通配覆盖整个 MCP server 或插件的<strong>全部工具</strong>（含对端以后新增的），
         写法为 <code>mcp__&lt;server&gt;__*</code> 或 <code>ex__&lt;插件&gt;__*</code>。
         需要「写死一批具体工具」时用上面各组的「整组启用」，不要用通配。
       </p>
