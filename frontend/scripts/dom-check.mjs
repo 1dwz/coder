@@ -225,13 +225,28 @@ try {
 
   // 本轮修的三处「JSX 文本里的字面 markdown 记号」——这里是**渲染侧**证据。
   // 静态守卫（uiCopy.test.mjs）证明源码里没写记号；下面证明用户真的看不到记号。
+  //
+  // 同时：模型分区 2026-10-15 抽成 settingsModelPanel.jsx —— 下面三条结构断言
+  // 把「搬迁后三块都在」变成渲染侧证据（源码侧只有「App 挂了组件」那一条）。
   await openTab('模型')
-  const modelText = await panelText()
+  const model = JSON.parse(await evaluate(`(() => {
+    const p = document.querySelector('.settings-panel');
+    return JSON.stringify({
+      text: (p ? p.innerText : '').replace(/\\s+/g, ' ').trim(),
+      hasPurpose: !!p.querySelector('.purpose-section, .purposes, .purpose-row'),
+      cards: p.querySelectorAll('.model-card, .mc-name').length,
+      code: p.querySelectorAll('code').length,
+    });
+  })()`))
   check('模型分区：底部提示渲染无字面 markdown 记号',
-    !modelText.includes('**') && !modelText.includes('`'),
-    (modelText.match(/.{0,40}\*\*.{0,40}/) || [''])[0])
+    !model.text.includes('**') && !model.text.includes('`'),
+    (model.text.match(/.{0,40}\*\*.{0,40}/) || [''])[0])
   check('模型分区：该提示在场（子代理模型解析时机）',
-    modelText.includes('每个子代理进程启动时'))
+    model.text.includes('每个子代理进程启动时'))
+  check('模型分区：三块结构都在（用途绑定 / 模型库 / 失效引用）',
+    model.hasPurpose && model.text.includes('上下文窗口用于自动压缩'),
+    `hasPurpose=${model.hasPurpose}`)
+  check('模型分区：模型卡渲染了（搬迁后列表没丢）', model.cards >= 1, `cards=${model.cards}`)
 
   await openTab('子代理')
   check('子代理分区仍列出 android-frida-expert', (await panelText()).includes('android-frida-expert'))

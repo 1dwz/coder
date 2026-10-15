@@ -20,6 +20,7 @@ import { readFileSync } from 'node:fs'
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 const GENERAL = readFileSync(new URL('./settingsGeneral.jsx', import.meta.url), 'utf8')
 const GOAL = readFileSync(new URL('./settingsGoal.jsx', import.meta.url), 'utf8')
+const MODEL = readFileSync(new URL('./settingsModelPanel.jsx', import.meta.url), 'utf8')
 const CARDS = readFileSync(new URL('./settingsCardsModel.jsx', import.meta.url), 'utf8')
 const CSS = readFileSync(new URL('./styles.css', import.meta.url), 'utf8')
 
@@ -38,11 +39,15 @@ function slice(startMarker, endMarker, text = APP) {
 
 /// 取一个顶层 `function name(...)` 的**完整**函数体（按大括号配对，不靠行尾缩进）。
 /// 必须先跳过**参数表**里的花括号（如 `{ onFail }` 解构），否则会在那里就把深度归零。
+/// 也支持 `const name = async (...) => {` 这种箭头写法（模型分区的两个落盘 handler 就是）。
 function body(name, text = APP) {
-  const at = text.search(new RegExp(`(?:async )?function ${name}\\(`))
-  assert.ok(at > 0, `找不到函数：${name}`)
+  const decl = new RegExp(`(?:async )?function ${name}\\(`)
+  const arrow = new RegExp(`(?:const|let|var) ${name}\\s*=\\s*(?:async\\s*)?\\(`)
+  const m = decl.exec(text) || arrow.exec(text)
+  assert.ok(m, `找不到函数：${name}`)
+  const at = m.index
   // 从函数名后的第一个 `(` 开始跳过参数表（括号配对，忽略字符串里的括号不是问题——参数表里没有）
-  const paren = text.indexOf('(', text.indexOf(`function ${name}`))
+  const paren = text.indexOf('(', m.index + m[0].length - 1)
   let pdepth = 0
   let i = paren
   for (; i < text.length; i++) {
@@ -102,7 +107,11 @@ t('模型编辑是弹窗，且与新建向导并列（两个弹窗各管一件�
   // App 侧渲染两个弹窗
   assert.match(APP, /\{addWizard && \(\s*<ModelWizard/, '新建向导仍然渲染')
   assert.match(APP, /\{modelDialog && settings && \(\s*<ModelDialog/, '编辑弹窗必须渲染')
-  assert.match(APP, /onEdit=\{openModelDialog\}/, '卡片的「修改」应打开编辑弹窗')
+  // 卡片的「修改」由模型分区视图接（2026-10-15 该块抽成 settingsModelPanel.jsx）；
+  // 同时钉住 App 仍然挂载这个视图——搬走 ≠ 断开（抽块当天先红的就是这一条）。
+  assert.match(MODEL, /onEdit=\{openModelDialog\}/, '卡片的「修改」应打开编辑弹窗')
+  assert.match(APP, /settingsTab === 'model'[\s\S]{0,200}?<SettingsModelPanel/,
+    'App.jsx 必须在 model 分区渲染 <SettingsModelPanel（否则整个分区消失）')
 })
 
 t('编辑弹窗的改动只活在弹窗草稿里：点保存才写回', () => {
@@ -173,6 +182,19 @@ t('每个「改完不点保存」的分区都必须真的落盘', () => {
   // 局域网开关（LanCard 的 onPatch）：写本地读数的同时必须 PUT
   const lan = slice('onPatch={(p) => {', '}}', GENERAL)
   assert.match(lan, /putSettingsNow\(p\)/, '局域网开关必须一改就落盘（它不能等失焦）')
+
+  // 模型分区的两处落盘（用途下拉修改 / 清除失效引用）住在 App.jsx 的 handler 里，
+  // 不是 JSX 输入框（没有 onBlur 可查），因此单独断言 —— 2026-10-15 实测：
+  // 删掉它们后 `npm test` 只报 check-undefined（因为 putSettingsNow 变未使用），
+  // **没有任何语义守卫报「它不落盘了」**（失败信息只说「未声明引用」，指不到这里）。
+  // 这两条路径的现象与 goal_token_budget 同类：界面值确实变了，刷新就没了。
+  const pick = body('pickPurposeModel')
+  assert.match(pick, /await putSettingsNow\(\s*\{ llm_active: bindings\.llm_active, subagent_models: bindings\.subagent_models \}/,
+    '用途下拉必须当场落盘（没有草稿，也没有保存按钮）')
+  assert.match(pick, /onFail:/, '落盘失败必须回滚乐观更新，否则界面会显示一个服务端并不认可的值')
+  const clear = body('clearPurposeBinding')
+  assert.match(clear, /putSettingsNow\(\{ llm_active: bindings\.llm_active, subagent_models: bindings\.subagent_models \}\)/,
+    '清除失效引用必须当场落盘')
 })
 
 t('编辑弹窗的回调必须全部接上（漏一个就是「点了没反应」或整页白屏）', () => {
