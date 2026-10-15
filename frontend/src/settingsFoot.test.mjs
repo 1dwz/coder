@@ -18,6 +18,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+const GENERAL = readFileSync(new URL('./settingsGeneral.jsx', import.meta.url), 'utf8')
 const CARDS = readFileSync(new URL('./settingsCardsModel.jsx', import.meta.url), 'utf8')
 const CSS = readFileSync(new URL('./styles.css', import.meta.url), 'utf8')
 
@@ -131,16 +132,20 @@ t('每个「改完不点保存」的分区都必须真的落盘', () => {
   // 删掉底部保存条后，**所有**分区都是「改了就落盘」。若某个分区还走裸 `setSettings`，
   // 它的修改就只活在前端内存里——而界面上完全看不出区别（值确实变了，一刷新就没）。
   // 因此逐分区断言：它们的输入控件带 onBlur/onChange 里的 `putSettingsNow`。
-  for (const [hook, label] of [
-    ['putSettingsNow({ skills_dir: e.target.value })', '常规：技能目录'],
-    ['putSettingsNow({ ask_timeout_secs:', '提问与目标：提问超时'],
-    ['putSettingsNow({ goal_max_turns:', '提问与目标：轮数上限'],
-    ['putSettingsNow({ goal_ask_timeout_secs:', '提问与目标：目标内提问超时'],
+  //
+  // ⚠️ 断言要**跟着搬迁走**：2026-10-15 把「常规」分区抽成 `settingsGeneral.jsx` 后，
+  // 原来只读 App.jsx 的写法立刻变红（这正是搬迁口径第 4 条要求的——它把
+  // 「这段 UI 现在住哪」变成一次显式决定）。下面按分区给出它实际住的文件。
+  for (const [src, hook, label] of [
+    [GENERAL, 'putSettingsNow({ skills_dir: e.target.value })', '常规：技能目录'],
+    [APP, 'putSettingsNow({ ask_timeout_secs:', '提问与目标：提问超时'],
+    [APP, 'putSettingsNow({ goal_max_turns:', '提问与目标：轮数上限'],
+    [APP, 'putSettingsNow({ goal_ask_timeout_secs:', '提问与目标：目标内提问超时'],
   ]) {
-    assert.ok(APP.includes(hook), `${label} 必须在失焦/变更时落盘，而不是只 setSettings：${hook}`)
+    assert.ok(src.includes(hook), `${label} 必须在失焦/变更时落盘，而不是只 setSettings：${hook}`)
   }
   // 局域网开关（LanCard 的 onPatch）：写本地读数的同时必须 PUT
-  const lan = slice('onPatch={(p) => {', '}}', APP)
+  const lan = slice('onPatch={(p) => {', '}}', GENERAL)
   assert.match(lan, /putSettingsNow\(p\)/, '局域网开关必须一改就落盘（它不能等失焦）')
 })
 
