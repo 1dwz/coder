@@ -86,3 +86,19 @@ const sections = KNOWN.filter((t) => parsed.body.includes(`## ${t}`))
 - 新增 `frontend/src/contextCard.test.mjs`（钉住「摘要来自正文实际分段」）。
   - 反向对照：把 `sections` 换回旧硬编码清单 → 新用例变红（见下）。
 - 线上实测（浏览器，真实服务 7610）：改后摘要应列出全部四个段名。
+
+### 验证结果（2026-10-15）
+
+**结论：verified**
+
+| 检查 | 命令 / 方式 | 结果 |
+|---|---|---|
+| 新用例 | `cd frontend; node src/contextCard.test.mjs` | 11 例全过，退出码 0 |
+| **反向对照** | 把 `contextSectionTitles` 换回旧的 `KNOWN` 清单 | **3 例变红**（点名缺 `可按需加载的 MCP 服务器` / `可用命令` / `spec-kit 参考快照`），退出码 1；还原后复绿 |
+| 全套前端 | `cd frontend; npm test` | 退出码 0（含新登记的 58 个用例文件） |
+| 门禁 | `pwsh ./check.ps1` | 6 项全过，失败 0 项，退出码 0 |
+| 构建部署 | `pwsh ./build.ps1` → 看门狗替换重启 | `dist`/`target` 均为 22999040 B、18:57:10；进程 18:57:14 起；`/api/health` = `ok`、`degraded_because=[]` |
+| **原始复现步骤（线上）** | 浏览器打开 7610 → 打开会话 → 读 `.ctx-notice-head` | 摘要 = `工作区上下文 可用技能 · 可按需加载的 MCP 服务器 · 可用命令 · spec-kit 参考快照 8.1 KB`（修复前只有 `可用技能`）；控制台零错误 |
+| bundle 核验 | 拉 `index-Czj37gh3.js` 查特征串 | 陈旧段名 `子代理协作` / `MCP 连接状态` 均**不出现** |
+
+未验证项：无（浏览器实测已覆盖原始复现步骤）。
