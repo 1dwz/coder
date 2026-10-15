@@ -40,15 +40,24 @@
 
 ## 待做
 
-- [ ] **T003 `model` 内容块**（36 行 / 10 props）——剩余最大块，下一轮首选
-      （2026-10-15 第 6 轮勘察时**先撞见一个真缺陷并修掉了**：该分区底部提示把 `**每个子代理进程
-      启动时**` 写成了字面记号，用户看到星号。已单独建特性 `specs/010-ui-copy-markdown` 留痕，
-      T003 本身按「一轮一件自洽交付」的原则顺延——本轮交付是那个修复，不是搬迁）
-- [ ] T004 `agents`（26 行 / 22 props）——22 个标识符，拆前先按状态簇分解
+- [ ] **T004 `agents`（26 行 / 22 props）**——剩余最大块。**22 个标识符，拆前先按状态簇分解**
+      （照 `useGoal.js` 的手法），别产生一个 22 props 的巨组件
 - [ ] T005 `modes`（25 行 / 21 props）——同上
 - [ ] T006 `tasks` / `catalog` / `storage` 三个小块（15 / 10 / 10 行）
 - [ ] T007 头部按钮组 5 块 + `mcp` / `plugin` 空壳 2 块（各 ≤2 props）
 - [ ] T008 `SettingsShell` 层（左栏导航 + 右栏头部 + 分区分发）
+
+## 已完成
+
+### T003 `model`（模型分区，36 行 / 5 props）
+- [X] `settingsModelPanel.jsx::SettingsModelPanel` 抽出；App.jsx 3999 → **3968 行**
+- [X] 保真核对：JSX 正文 27 行逐字相同
+- [X] 块前 JSX 注释转 `//` 行移组件上方
+- [X] `settingsFoot.test.mjs` 的 `onEdit={openModelDialog}` 改指 `MODEL` + 补「App 必须渲染 <SettingsModelPanel」
+- [X] **堵上一个真缺口**：模型分区两处落盘（`pickPurposeModel` / `clearPurposeBinding`）从来无断言；已补（含 onFail 回滚），`body()` 扩展认箭头写法
+- [X] 反向对照 4 方向全红并各自点名（含「破坏真的落地了」自检）
+- [X] `dom-check.mjs` 27 → **29 项**（三块结构 / 卡片渲染）→ dev 与线上各 29/29
+- [X] 门禁 6/6、部署与线上复验通过
 
 ## 覆盖边界（不得当成「已验证」）
 
