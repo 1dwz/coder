@@ -61,12 +61,44 @@
 | # | 项 | 规模 | 判据/理由 | 风险 |
 |---|---|---|---|---|
 | B1 | 前端 41 个测试文件的执行器样板抽成共享模块 | 恒等部分 ~530 行 | `dupfind` x18 + x7 两组；J1 | **中**：`check-imports.mjs` 的 ORPHAN 守卫按 `for (const [name, fn] of cases)` 字面量定位，抽走后会**静默失效**，必须先同步改守卫并做反向对照 |
-| B2 | `routes/respond.rs` 的 `resolve_query_cwd` ⇄ `resolve_query_cwd_opt` 前两段 | ~16 行 | 同形重复，可抽 `resolve_from_sources(allow_empty)` | 低 |
-| B3 | 3 份 `with_data_dir` 测试夹具（`commands.rs` / `spec_kit.rs` / `identity.rs` 变体） | ~40 行 | 同形重复；`paths.rs` 已有 `EnvGuard` 可承载 | 低 |
+| B2 | `routes/respond.rs` 的 `resolve_query_cwd` ⇄ `resolve_query_cwd_opt` 前两段 | ~16 行 | ✅ **本轮已完成**（见下方「后续批次已完成」，反向对照实测过） | — |
+| B3 | 3 份 `with_data_dir` 测试夹具（`commands.rs` / `spec_kit.rs` / `identity.rs` 变体） | ~40 行 | ✅ **本轮已完成**（见下方；收敛时差点丢 thread id，已对照复现并修回） | — |
 | B4 | `goal/tests.rs` 的 7 处 goal 插入样板 | ~80 行 | `dupfind` x7 | 低 |
 | B5 | `.tmp/` 376 个遗留文件（60.3 MB） | 376 文件 | 过程产物（构建日志 12 份 ×156 KB、`mod_fixed_backup.rs` 134 KB、2 份 styles.css 副本、Chrome 配置目录、截图） | 低，但**需先把被文档引用的判据脚本（`dupfind.ps1`）迁到稳定位置** |
 | B6 | 1 条 CSS 死声明（`.conclusion-head .meta` 的 `margin-left`） | 1 行 | J6 实测 | 低（需真实浏览器复核排版） |
 | B7 | `settingsAgents.jsx ⇄ settingsModes.jsx` 132 行相似 | 132 行 | **倾向不动**：两个分区的相似来自共用控件形态，抽取会把可独立演进的分区耦合起来 | 高（收益低） |
+
+---
+
+## 后续批次已完成（同一轮内继续推进）
+
+### B2 `resolve_query_cwd` 两兄弟的解析主体收敛 ✅
+
+- 新增私有 `resolve_query_source`：`cwd` → `session_id` 反查 → `Ok(None)`；
+  「两源都空算不算错」仍由两个入口决定（那正是它们唯一的差别）。
+- **反向对照实测**：把「会话不存在 → 404」改坏成 `Ok(None)` →
+  `routes::tests::规则与子代理端点接受单源查询参数` **FAILED**（退出码 101）
+  —— 证明既有端点测试真的覆盖该路径（不是靠「跑绿了」自证）。
+- 重复块 72 → 70；`pwsh ./check.ps1` **6/6，退出码 0**；提交 `7ba7339`。
+
+### B3 三份 `with_data_dir` 测试夹具收敛 ✅
+
+- `test_support` 新增 `pin_data_dir_at` 与 `with_temp_data_dir`；`pin_data_dir` 改为复用前者；
+  三处模块内夹具改为薄包装（调用点一字未动）。
+- **收敛时差点丢掉一个真前提**：`with_temp_data_dir` 起初直接用 tag 建目录，而
+  `fresh_temp_dir` 的目录名只保证进程内唯一——同一模块的多个用例（同一 tag）并行跑会
+  互相 `remove_dir_all`，症状是「单跑绿、全量跑红」且失败在下游断言。
+  原先 `spec_kit` 的手写版本正是靠自己的 thread id 避开这一点。
+- **反向对照实测**：去掉 thread id → 全量 `984 passed; 3 failed`、过滤跑连续 3 次都红
+  （2~3 failed）；加回后过滤跑连续 4 次 15/15 绿。
+- 重复块 70 → 67；`pwsh ./check.ps1` **6/6，退出码 0**；提交 `0721aae`。
+
+### 判据脚本的去留（本轮）
+
+保留了跨轮要用的判据脚本（`dupfind.ps1` / `dupfind-all.ps1` / `probe_*.py|mjs`），
+删掉了 16 个一次性产物（反向对照注入脚本、改文件脚本、中间输出）。
+它们全在 `.tmp/`（gitignored）——**判据口径已写进 `.coder/memory/代码质量基线.md`**，
+脚本本身随时可重建；因此 spec 里的脚本路径不是「不入库的硬依赖」。
 
 ---
 

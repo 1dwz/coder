@@ -32,7 +32,7 @@
 | A2 | 通配项形态判定只有一处实现 | `fn wildcard_prefix` 只在 `tool_catalog.rs`；`agents_admin.rs` 的 `is_external_wildcard` 已删 | ✅ 已通过 |
 | A3 | 副本不得长回来 | `tool_catalog::tests::白名单校验与通配判定不得再长出副本`；反向对照：塞回副本 → 该用例红（退出码 101，报错信息 `routes/modes_admin.rs 里又出现了本地方案 fn wildcard_prefix(`） | ✅ 已通过 |
 | A4 | 行为不变（同一输入同一结果） | `cargo test -p app --bins routes::` = 100 passed / 0 failed；`tool_catalog::` = 18 passed；`pwsh ./check.ps1` 6/6 | ✅ 已通过 |
-| A5 | 跨位置重复块相对基线不新增 | `pwsh .tmp/dupfind.ps1 -MinLines 12`：**78 → 72 块**；`agents_admin ⇄ modes_admin` 那组重复块归零（`Select-String agents_admin` 无命中） | ✅ 已通过 |
+| A5 | 跨位置重复块相对基线不新增 | `pwsh .tmp/dupfind.ps1 -MinLines 12`：**78 → 72 块**；`agents_admin ⇄ modes_admin` 那组重复块归零（`Select-String agents_admin` 无命中） | ✅ 已通过（后续批次 B2/B3 又降至 **67 块**） |
 | A6 | 前端测试样板收敛（T004） | — | ⏭ 推至后续批次（B1） |
 | A7 | 全量门禁绿 | `pwsh ./check.ps1` 退出码 0（6/6，首次跑红在 rustfmt，已 `cargo fmt --all` 修正后复跑绿） | ✅ 已通过 |
 
@@ -72,9 +72,13 @@ t1. 把 `fn wildcard_prefix(...)` 塞回 `routes/modes_admin.rs` → `cargo test
 
 ## 已知边界
 
-- `.tmp/` 下的探针脚本被本特性引用为判据工具；它们本身是 gitignored 的临时产物，
-  清理它们属于后续批次，且需先把判据工具迁到稳定位置。
+- 判据脚本（`dupfind*.ps1` / `probe_*.py|mjs`）住在 `.tmp/`（gitignored，不入库）——
+  那是临时产物目录的既定归属。**判据口径**写在 `.coder/memory/代码质量基线.md`，
+  脚本随时可重建；因此本 spec 里的脚本路径不是「不入库的硬依赖」。
 - 前端 UI 渲染未走真实浏览器点击（本轮改动集中在后端路由层与测试层，无 UI 变化）。
+- 未做的一批已逐条列在 `tasks.md` 的「后续批次待办」（B1/B4/B5/B6/B7），
+  其中 B1 与 B5 各自带着**前置条件**（B1 需先同步 `check-imports.mjs` 的 ORPHAN 守卫；
+  B5 需先确认无引用），不得直接开干。
 
 ## 假设
 
