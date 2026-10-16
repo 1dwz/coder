@@ -143,6 +143,19 @@
 - **修复**：补 `pin_data_dir("rules-cst-absent")` → 40 次全绿。机制在 `rules/mod.rs:171-177`。
 - **判据**：问「这个断言会因全局层条数变化而改判吗」——同文件另外 10 个用例也读全局层却不用 pin。
 
+### B9 finish/goal 结果抽取的共享扫描骨架（本轮新识别并已处理） ✅
+
+`agent/mod.rs` 的 `last_finish_summary` 与 `last_goal_report` 各带一份逐字相同的
+「反向扫描 + 遇 assistant 停止 + 解析 JSON」循环（**生产代码**）。抽成
+`last_tool_result(messages, accept)` 后两个调用点只留「什么算命中」。
+
+**副产品：一个测试缺口**。抽之前先跑反向对照，发现把 `break` 改成 `continue`
+（取消「本轮边界」）时**全部 103 条 `agent::` 用例照旧全绿**——这条核心语义没有断言守着。
+补了 `抽出finish摘要_不得越过本轮边界认领上轮结果`（含反向对照防「靠全都返回 None 成立」），
+三条对照现在都变红。
+
+重复块 34 → **26**；`pwsh ./check.ps1` 6/6（Rust 测试 988 passed）；提交 `439065f`。
+
 ### 判据脚本的去留（第二轮）
 
 保留：`dupfind.ps1` / `dupfind-all.ps1` / `probe_*.py|mjs` / `b4_goal_fixture.py` / `b1_*.mjs`。

@@ -32,7 +32,7 @@
 | A2 | 通配项形态判定只有一处实现 | `fn wildcard_prefix` 只在 `tool_catalog.rs`；`agents_admin.rs` 的 `is_external_wildcard` 已删 | ✅ 已通过（T001） |
 | A3 | 副本不得长回来 | `tool_catalog::tests::白名单校验与通配判定不得再长出副本`；反向对照：塞回副本 → 该用例红（退出码 101） | ✅ 已通过（T001） |
 | A4 | 行为不变（同一输入同一结果） | `cargo test -p app --bins routes::` = 100 passed；`tool_catalog::` = 18 passed；`pwsh ./check.ps1` 6/6 | ✅ 已通过 |
-| A5 | 跨位置重复块相对基线不新增 | `dupfind -MinLines 12`：**78 → 67**（T001/B2/B3）→ **58**（B4）→ **45**（B1）→ **34**（agent/tests 装配块） | ✅ 大幅下降 |
+| A5 | 跨位置重复块相对基线不新增 | `dupfind -MinLines 12`：**78 → 67**（T001/B2/B3）→ **58**（B4）→ **45**（B1）→ **34**（agent/tests 装配块）→ **26**（finish/goal 抽取骨架） | ✅ 降至基线的 1.9 倍（原为 5.6 倍） |
 | A6 | 前端测试样板收敛 | 38 个文件改为 `await runCases(cases)`；`ok` 行数 930 与基线逐条一致；守卫两代判据并存 + `LEGACY-RUNNER`；反向对照三组全通过 | ✅ 已通过（B1） |
 | A7 | 全量门禁绿 | 最后一轮 `pwsh ./check.ps1` 连跑两次均退出码 0（6/6），`987 passed; 0 failed; 5 ignored` | ✅ 已通过 |
 | A8 | `.tmp/` 过程产物清理 | 61.3 MB / 401 文件 → 0.04 MB / 17 文件（保留判据脚本）；`git status` 干净、线上数据目录未触碰 | ✅ 已通过（B5） |
@@ -47,6 +47,9 @@ t1. 把 `fn wildcard_prefix(...)` 塞回 `routes/modes_admin.rs` → `cargo test
 4. 去掉 `with_temp_data_dir` 里的 thread id → 全量 `984 passed; 3 failed`、过滤跑连红 3 次；加回后连绿 4 次。
 5. B1 守卫反向对照三组：`runCases` 之后追加 `t()` → `ORPHAN theme.test.mjs` 红（退出码 1）；改回本地执行器 → `LEGACY-RUNNER` 红；还原 → 退出码 0。
 6. A9 间歇性：过滤跑 30 次红 2 次（修复前）→ 40 次全绿（修复后）。
+7. `last_tool_result` 共享骨架三组对照：`break`→`continue`（取消本轮边界）**修前不变红、修后由新用例抓住**；
+   反向扫描改正向 → 3 条红；去掉 `finished` 判据 → 多条红。
+   ——第 7 组是本轮最有价值的一条：它证明「抽公共实现前先跑反向对照」能直接暴露**测试缺口**。
 
 ## 需求条目
 
