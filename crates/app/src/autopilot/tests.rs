@@ -284,7 +284,7 @@ async fn 内部错误响应不回显原文() {
     );
 }
 
-/// 回归护栏（§94）：尝试执行期间取消到达（DB 已标 cancelled、runner 仍返回成功
+/// 回归护栏：尝试执行期间取消到达（DB 已标 cancelled、runner 仍返回成功
 /// 文本）时，终态必须是 Cancelled——不得被 Done 覆盖（旧实现静默吞掉用户取消，
 /// 任务照常完成并写 done 结果文件）。
 // 见上方说明：测试串行化需要跨 await 持 std Mutex。
