@@ -70,6 +70,10 @@
 | B10 | `agent/tests.rs` 的 3 处 `try_recover` 调用 | 11 行 × 3 | ✅ **本轮已完成**（宏 `recover!`；闭包版本撞生命周期，已记录教训） | — |
 | B11 | 悬空引用扫描 | 全仓 | ✅ **本轮已完成**（删掉 §94 与 D6 考古引用；其余 4 个章节号逐个核实有效） | — |
 | B12 | 剩余 6 块 JSX 结构碎片 + `goal/mod.rs` SQL params | — | ⏳ **定论：不做**（判据见下方） | — |
+| B13 | `mcp` ⇄ `plugins` 的 `split_full_name`（dupfind 看不见的 10 行重复） | 2 × 10 行 | ✅ **第四轮已完成**（`tool_catalog::split_external_full_name`；反向对照 4 组） | — |
+| B14 | 两个 admin 模块的 `Target` / `resolve_target` / `require_cwd` | 3 个函数 × 2 份 | ✅ **第四轮已完成**（`respond: Target/resolve_write_target/require_cwd`；新增 3 条单测） | — |
+| B15 | 「跨模块同名定义」扫描 | 全仓 | ✅ **第四轮新增手段**（`.tmp/probe_name_collisions.mjs`；补 dupfind 的短重复盲区） | — |
+| B16 | `finishCard` / `markdownCache` 的本地 `test()` 执行器 | 2 × 13 行 | ✅ **第四轮已完成**（并入 `runCases`；用例数 45/11 不变） | — |
 | B8 | `agent/tests.rs` 三簇装配块（本轮新识别并已处理） | 5433 行 | ✅ **本轮已完成**（`mock_cfg` / `mk_msg` / `ask_script`） | — |
 
 ---
@@ -158,6 +162,32 @@
 三条对照现在都变红。
 
 重复块 34 → **26**；`pwsh ./check.ps1` 6/6（Rust 测试 988 passed）；提交 `439065f`。
+
+### B13–B16：第四轮完成的四组（dupfind 看不见的那批）
+
+**为什么第三轮没收完**：dupfind 的窗口是 12 行，而这几组重复每份 10～32 行、
+**恰在窗口边缘或之下**，滑动窗口扫不到（前端那两组靠 `ok` / `test` 同名才发现）。
+第四轮换了一个不看长度的判据：**跨模块同名定义计数**（`.tmp/probe_name_collisions.mjs`）。
+
+| # | 收敛到 | 反向对照 |
+|---|---|---|
+| B13 `split_full_name` | `tool_catalog::split_external_full_name(full, prefix, separator)` | 4 组：`find`→`rfind` / 去非空检查 / 前缀不匹配不回落 / 还原 |
+| B14 admin 的 `Target` 系列 | `respond::{Target, resolve_write_target, require_cwd}` + `routes/respond/tests.rs`（3 条单测） | 6 组：缺省分支 / global 分支 / 未知值降级 / 去掉目录检查 / 两源都空改 Ok / 还原 |
+| B15 扫描手段本身 | —— | 靠它**同时排除了** 5 组「同名不同义」（附每组的差异证据） |
+| B16 两个前端执行器 | `testRunner.mjs::runCases` | 用例数 45 / 11 与迁移前同数 |
+
+**B14 里有意保留的差异**：读侧 `scope=project` 只要求 cwd 非空、**不要求目录存在**
+（读一个刚被删掉的工作区该 404 而非 400）——在 modes_admin 调用点就地判并写明理由，
+没有硬合进写侧入口。这正是「判据唯一」与「不强行合并」的边界：**同义的合，异义的写清为何异**。
+
+### B15 的排除清单（同名不同义，**不得合并**）
+
+`ok`（三份语义不同：失败即刻崩 / 条件计数 / 跑完再报）、
+`modePayload`（draft→payload vs 模式值归一）、
+`stripComments`（一份只剥块注释 + 行首 `//`，另一份**对引号敏感**——后者存在的原因正是
+`sound.test.mjs` 要保留字符串里的 `//`）、
+`ToolRow`（工具选择器行 vs 工具卡行，两个组件）、
+`check_name`（两侧调**不同的** `valid_name`：`agents::` vs `modes::`，属真判据差异）。
 
 ### B12 剩余 6 块 JSX 结构碎片与 SQL params：定论为「不做」
 

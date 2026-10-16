@@ -32,7 +32,8 @@
 | A2 | 通配项形态判定只有一处实现 | `fn wildcard_prefix` 只在 `tool_catalog.rs`；`agents_admin.rs` 的 `is_external_wildcard` 已删 | ✅ 已通过（T001） |
 | A3 | 副本不得长回来 | `tool_catalog::tests::白名单校验与通配判定不得再长出副本`；反向对照：塞回副本 → 该用例红（退出码 101） | ✅ 已通过（T001） |
 | A4 | 行为不变（同一输入同一结果） | `cargo test -p app --bins routes::` = 100 passed；`tool_catalog::` = 18 passed；`pwsh ./check.ps1` 6/6 | ✅ 已通过 |
-| A5 | 跨位置重复块相对基线不新增 | `dupfind -MinLines 12`：**78 → 67 → 58 → 45 → 34 → 26 → 21 → 14 → 13**；剩余 13 块逐块定论（B12） | ✅ 降至基线的 0.9 倍 |
+| A5 | 跨位置重复块相对基线不新增 | `dupfind -MinLines 12`：**78 → 67 → 58 → 45 → 34 → 26 → 21 → 14 → 13 → 12**；剩余 12 块逐块定论（B12） | ✅ 降至基线的 0.86 倍 |
+| A13 | dupfind 盲区（<12 行的跨模块重复） | 新增「跨模块同名定义」扫描（`.tmp/probe_name_collisions.mjs`）；靠它找到并处理 B13/B14/B16，并排除 5 组同名不同义 | ✅ 第四轮新增手段 |
 | A10 | 跨端事件契约有守卫 | `streamContract.test.mjs` 读 Rust 宏断言 payload 键名；反向对照 4 组全通过 | ✅ 已通过（本轮新增，原为**零守卫**） |
 | A11 | 前端「请求 helper 已漂移」的重复 | `routes/tests.rs` 两处 `get` 闭包一处裸 `unwrap`、一处给响应体全文 → 收敛到 `get_json` | ✅ 已通过 |
 | A12 | 注释悬空引用 | 全仓 `§N` 计数：5 个不同编号，逐个核实后 4 个有效；删掉唯一悬空的 `§94` 与 D6 考古引用 | ✅ 已通过 |
@@ -57,6 +58,10 @@ t1. 把 `fn wildcard_prefix(...)` 塞回 `routes/modes_admin.rs` → `cargo test
    `elapsed_ms`→`ms` → 各自变红（退出码 1）；还原后退出码 0。
 9. 设置页共享件五组对照：去掉 `disabled={deleting}` / 「取消」不接回调 / 「清除筛选」不接回调 /
    分区不自拼确认块 → 各自变红；还原后退出码 0。
+10. 第四轮 `split_external_full_name` 四组：`find`→`rfind` / 去非空检查 / 前缀不匹配时回落 / 还原。
+    **第 ① 组起初假绿**（样例选错，两种实现同果）——换样例后才真的变红；教训已写进用例注释与记忆。
+11. 第四轮 `respond::{resolve_write_target, require_cwd}` 六组：缺省分支返回 Global /
+    global 分支改 Err / 未知值静默降级 / 去掉目录存在检查 / 两源都空改 Ok / 还原后退出码 0。
 
 ## 需求条目
 
