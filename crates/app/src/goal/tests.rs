@@ -1441,27 +1441,8 @@ fn 删除进行中目标后行消失且可再开新目标() {
     assert!(db_insert_goal(
         &state.db,
         &Goal {
-            id: "g-new".into(),
-            session_id: sid.clone(),
             objective: "新目标".into(),
-            done_when: None,
-            status: STATUS_ACTIVE.into(),
-            turns: 1,
-            max_turns: 5,
-            consecutive_errors: 0,
-            current_run_id: None,
-            finish_claimed: 0,
-            finish_outcome: None,
-            blocked_count: 0,
-            last_blocker: None,
-            token_budget: 0,
-            tokens_used: 0,
-            usage_since: None,
-            report: None,
-            stop_reason: None,
-            created_at: crate::clock::now_rfc3339(),
-            updated_at: crate::clock::now_rfc3339(),
-            finished_at: None,
+            ..mk_goal("g-new", &sid, STATUS_ACTIVE)
         }
     )
     .is_ok());

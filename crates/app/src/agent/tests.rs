@@ -1036,6 +1036,61 @@ fn 抽出finish摘要_取本轮最后一个成功结果() {
     assert_eq!(last_finish_summary(&msgs).as_deref(), Some("第一版"));
 }
 
+/// 扫描不得越过**本轮边界**：上轮已经收过尾的 finish_task 结果，不能被本轮再认一次。
+///
+/// 反向扫描的唯一停止条件是「遇到 assistant 消息」——那正是本轮的起点（带 tool_calls
+/// 的那条）。若把它改成「只是跳过」（`break` → `continue`），上一轮的成功结果会穿过
+/// assistant 被当前轮重新认领：表现为**同一个 finish_task 被收尾两次**，
+/// 后一轮任务还没开始就以旧结论结束。
+///
+/// 这是 `last_tool_result`（`last_finish_summary` / `last_goal_report` 的共享骨架）的
+/// 核心语义，但原先没有任何断言守着它——把 `break` 改成 `continue` 时全部 103 条
+/// `agent::` 用例照旧全绿（反向对照实测）。故此处补上。
+#[test]
+fn 抽出finish摘要_不得越过本轮边界认领上轮结果() {
+    let msg = |id: &str, content: &str| ChatMessage {
+        role: "tool".into(),
+        content: Some(content.into()),
+        tool_calls: None,
+        tool_call_id: Some(id.into()),
+        images: Vec::new(),
+    };
+    // 上一轮：assistant 声明收尾 + 成功的 finish_task 结果
+    let msgs = vec![
+        asst(None, vec![("c1", "finish_task")]),
+        msg(
+            "c1",
+            r#"{"ok":true,"finished":true,"summary":"上轮的结论"}"#,
+        ),
+        // ← 本轮边界：这条 assistant 是新一轮的起点
+        asst(None, vec![("c2", "read_file")]),
+        msg("c2", r#"{"ok":true,"content":"文件内容"}"#),
+    ];
+    assert_eq!(
+        last_finish_summary(&msgs),
+        None,
+        "本轮没有任何 finish_task，不得翻回上一轮去认领——那会让任务提前以旧结论收尾"
+    );
+    // 对照：本轮确实有成功结果时照旧取到（防止上一条断言靠「全都返回 None」成立）
+    let mut with_current = msgs.clone();
+    with_current.push(msg(
+        "c3",
+        r#"{"ok":true,"finished":true,"summary":"本轮的结论"}"#,
+    ));
+    assert_eq!(
+        last_finish_summary(&with_current).as_deref(),
+        Some("本轮的结论")
+    );
+    // 同一规则对 last_goal_report 同样成立
+    let goal_msgs = vec![
+        asst(None, vec![("g1", "finish_goal")]),
+        msg("g1", r#"{"ok":true,"goal":true,"report":"上轮的报告"}"#),
+        asst(None, vec![("g2", "read_file")]),
+        msg("g2", r#"{"ok":true,"content":"文件内容"}"#),
+    ];
+    assert_eq!(last_goal_report(&goal_msgs), None);
+}
+
 #[test]
 fn 追问文案要求finish_task() {
     assert!(FINISH_NUDGE_HINT.contains("finish_task"));

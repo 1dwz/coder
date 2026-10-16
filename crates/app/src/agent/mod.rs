@@ -2767,6 +2767,45 @@ fn reasoning_only_finish(reason: Option<&str>, reasoning_seen: bool, has_content
     reasoning_seen && !has_content && reason != Some("length")
 }
 
+/// 从本轮 tool 结果里**反向**取第一个满足 `accept` 的 JSON 对象。
+///
+/// 两个调用点（[`last_finish_summary`] / [`last_goal_report`]）的**扫描规则完全一样**，
+/// 只有「什么算命中的结果」不同——因此把那套规则收敛到这里，只留一份：
+///
+/// - 只认 `role == "tool"` 的消息（其余角色：`assistant` 即**本轮边界**，遇则停；
+///   其它角色继续往前找）；
+/// - 正文不是合法 JSON 对象的跳过（`persist_tool_results` 会 pretty-print，
+///   解析必须吃得下带换行的 JSON）；
+/// - 命中后返回**第一个**（即最新的那个）——同轮多个同种结果时取最后一个，
+///   正是 `iter().rev()` 的结果。
+///
+/// 为什么必须只有一份：这两条隐含规则（「遇 assistant 即本轮边界」、
+/// 「取最新的」）写在两处副本里时，将来只改一处就会让 goal 与 finish 两套语义分叉，
+/// 而它们的分工（靠 `goal: true` 标记区分）正是靠同一套扫描规则成立的。
+fn last_tool_result(
+    messages: &[ChatMessage],
+    accept: impl Fn(&serde_json::Value) -> bool,
+) -> Option<serde_json::Value> {
+    for m in messages.iter().rev() {
+        if m.role != "tool" {
+            if m.role == "assistant" {
+                break;
+            }
+            continue;
+        }
+        let Some(raw) = m.content.as_deref() else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        if accept(&v) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// 从本轮已回填的 tool 结果里抽出 finish_task 的 summary（可空）。
 ///
 /// 调用点在 `execute_tool_round` 之后，messages 末尾已是本轮全部 tool 结果。
@@ -2776,36 +2815,17 @@ fn reasoning_only_finish(reason: Option<&str>, reasoning_seen: bool, has_content
 /// 「整个目标结束」，由 [`last_goal_report`] 单独识别——两套语义混在一份抽取里，
 /// goal 轮的 finish_goal 会被误当成 finish_task 提前收掉本轮。
 fn last_finish_summary(messages: &[ChatMessage]) -> Option<String> {
-    for m in messages.iter().rev() {
-        if m.role != "tool" {
-            if m.role == "assistant" {
-                break;
-            }
-            continue;
-        }
-        let Some(raw) = m.content.as_deref() else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
-            continue;
-        };
-        if v.get("goal").and_then(|x| x.as_bool()) == Some(true) {
-            continue; // finish_goal 的结果，走 last_goal_report
-        }
-        if v.get("finished").and_then(|x| x.as_bool()) != Some(true) {
-            continue;
-        }
-        if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
-            continue;
-        }
-        return Some(
-            v.get("summary")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string(),
-        );
-    }
-    None
+    let v = last_tool_result(messages, |v| {
+        v.get("goal").and_then(|x| x.as_bool()) != Some(true)
+            && v.get("finished").and_then(|x| x.as_bool()) == Some(true)
+            && v.get("ok").and_then(|x| x.as_bool()) == Some(true)
+    })?;
+    Some(
+        v.get("summary")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+    )
 }
 
 /// 从本轮 tool 结果里抽出 `finish_goal` 的 report（可空）。
@@ -2815,33 +2835,16 @@ fn last_finish_summary(messages: &[ChatMessage]) -> Option<String> {
 /// finish_task 与 finish_goal 的结果形状几乎相同（ok/finished），靠标记而不是
 /// 字段组合区分，将来任一侧改字段都不会误判。
 fn last_goal_report(messages: &[ChatMessage]) -> Option<String> {
-    for m in messages.iter().rev() {
-        if m.role != "tool" {
-            if m.role == "assistant" {
-                break;
-            }
-            continue;
-        }
-        let Some(raw) = m.content.as_deref() else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
-            continue;
-        };
-        if v.get("goal").and_then(|x| x.as_bool()) != Some(true) {
-            continue;
-        }
-        if v.get("ok").and_then(|x| x.as_bool()) != Some(true) {
-            continue;
-        }
-        return Some(
-            v.get("report")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_string(),
-        );
-    }
-    None
+    let v = last_tool_result(messages, |v| {
+        v.get("goal").and_then(|x| x.as_bool()) == Some(true)
+            && v.get("ok").and_then(|x| x.as_bool()) == Some(true)
+    })?;
+    Some(
+        v.get("report")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+    )
 }
 
 /// 终态结论落库：模型只把结论写进 `finish_task.summary`、本轮没吐任何正文时补一条 assistant 消息。
