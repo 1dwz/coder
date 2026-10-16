@@ -2280,6 +2280,26 @@ async fn stream_round(
             tool_call_id: None,
             images: Vec::new(),
         };
+        // 正文块收尾：已开启则发 BlockDone。**不置 `text_open = false`**——
+        // 与 `close_reasoning!` 不同，这条只在本轮的**两个互斥出口**各出现一次
+        // （流中途断开的分支会 `return`，正常结束的分支在其之后），不存在第二次调用，
+        // 省掉那行赋值以免引入一个「看起来该幂等、实际没人验证过」的状态。
+        //
+        // 为什么必须是宏而不是各写一份：`data.content` 是**跨端契约**（前端按它渲染气泡），
+        // 两处各写一份时只改一处就会让两条路径吐出形状不同的 payload——
+        // 而这条路径（中途断开）恰是最少见、最不会被人手点到的。
+        macro_rules! emit_text_done {
+            () => {
+                if text_open
+                    && !sink.emit(&ChatEvent::BlockDone {
+                        block_id: text_block_id.clone(), block_type: "text".into(),
+                        status: "done".into(),
+                        data: serde_json::json!({"content": message.content.clone().unwrap_or_default()}),
+                        error: None,
+                    })
+                { return None; }
+            };
+        }
         let mut usage = None;
         let mut finish_reason = None;
         let mut stream_err: Option<LlmError> = None;
@@ -2375,17 +2395,7 @@ async fn stream_round(
                     "流在中途断开但已收到部分输出：本轮按半截返回，由调用方提示模型接着写"
                 );
                 close_reasoning!();
-                if text_open
-                    && !sink.emit(&ChatEvent::BlockDone {
-                        block_id: text_block_id,
-                        block_type: "text".into(),
-                        status: "done".into(),
-                        data: serde_json::json!({"content": message.content.clone().unwrap_or_default()}),
-                        error: None,
-                    })
-                {
-                    return None;
-                }
+                emit_text_done!();
                 return Some((message, Some(INCOMPLETE_REASON.to_string()), usage));
             }
             let recovered = tokio::select! {
@@ -2401,17 +2411,7 @@ async fn stream_round(
             continue;
         }
         close_reasoning!();
-        if text_open
-            && !sink.emit(&ChatEvent::BlockDone {
-                block_id: text_block_id,
-                block_type: "text".into(),
-                status: "done".into(),
-                data: serde_json::json!({"content": message.content.clone().unwrap_or_default()}),
-                error: None,
-            })
-        {
-            return None;
-        }
+        emit_text_done!();
         // 正常结束但只有思考、没有正文：不能当成「模型什么都没说」——
         // 它明明写了一整段思考，只是没来得及给正文。打上哨兵值交给调用方追问。
         let reason_for_caller = if reasoning_only_finish(

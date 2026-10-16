@@ -409,6 +409,26 @@ function ModelIdField({
   )
 }
 
+/// 接口地址输入 + 明文 HTTP 警告（两处模型表单共用：编辑卡与新建/编辑弹窗）。
+///
+/// 抽出来的理由不是省那几行，而是 `httpWarning` 的**判据必须两处一致**：
+/// 分叉的表现是「一处提示明文风险、另一处静默」——而那是一条安全提示
+/// （Key 与对话内容会以明文经过该连接），不该取决于用户点的是哪个入口。
+/// 两处原本只差 `placeholder`，故把它做成入参。
+function BaseUrlField({ value, placeholder, onChange }) {
+  const warn = httpWarning(value)
+  return (
+    <>
+      <label>
+        接口地址（Base URL）
+        <input value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />
+      </label>
+      {warn && <p className="http-warn">⚠ {warn}</p>}
+    </>
+  )
+}
+
+
 /// 一个模型卡（折叠时一行摘要；点它打开编辑弹窗）。
 ///
 /// 卡里**不再有可展开的表单**：编辑与新建共用同一个弹窗（见 `ModelDialog`）。
@@ -509,17 +529,11 @@ export function ModelDialog({
         <div className="wizard-body">
           <div className="mf-group">
             <div className="mf-title">连接</div>
-            <label>
-              接口地址（Base URL）
-              <input
-                value={draft.base_url}
-                placeholder="https://api.example.com/v1（留空该模型不参与调用）"
-                onChange={(e) => patch({ base_url: e.target.value })}
-              />
-            </label>
-            {httpWarning(draft.base_url) && (
-              <p className="http-warn">⚠ {httpWarning(draft.base_url)}</p>
-            )}
+            <BaseUrlField
+              value={draft.base_url}
+              placeholder="https://api.example.com/v1（留空该模型不参与调用）"
+              onChange={(v) => patch({ base_url: v })}
+            />
             <label>
               API Key
               <input
@@ -646,17 +660,11 @@ export function ModelWizard({
               </select>
             </label>
 
-            <label>
-              接口地址（Base URL）
-              <input
-                value={draft.base_url}
-                placeholder="https://api.example.com/v1"
-                onChange={(e) => patch({ base_url: e.target.value })}
-              />
-            </label>
-            {httpWarning(draft.base_url) && (
-              <p className="http-warn">⚠ {httpWarning(draft.base_url)}</p>
-            )}
+            <BaseUrlField
+              value={draft.base_url}
+              placeholder="https://api.example.com/v1"
+              onChange={(v) => patch({ base_url: v })}
+            />
 
             <label>
               API Key
