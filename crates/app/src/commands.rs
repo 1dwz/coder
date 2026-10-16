@@ -448,27 +448,10 @@ pub fn catalog_text(commands: &[Command]) -> String {
 mod tests {
     use super::*;
 
-    /// 测试隔离：本模块经 `paths::data_dir()` 读全局层，复用 `paths::ENV_LOCK` 串行化。
+    /// 测试隔离：本模块经 `paths::data_dir()` 读全局层。实现收敛到
+    /// [`crate::test_support::with_temp_data_dir`]（建目录 + 钉变量 + 清理一处完成）。
     fn with_data_dir<T>(f: impl FnOnce(&Path) -> T) -> T {
-        let _guard = crate::paths::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var("CODER_DATA_DIR").ok();
-        let dir = std::env::temp_dir().join(format!(
-            "coder-commands-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("CODER_DATA_DIR", &dir);
-        let out = f(&dir);
-        match prev {
-            Some(v) => std::env::set_var("CODER_DATA_DIR", v),
-            None => std::env::remove_var("CODER_DATA_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        out
+        crate::test_support::with_temp_data_dir("commands", f)
     }
 
     /// 内置命令表必须自带 frontmatter 的 `name` / `description` / `when`

@@ -1000,27 +1000,10 @@ mod tests {
         FILES.iter().find(|(r, _)| *r == rel).map(|(_, b)| *b)
     }
 
-    /// 测试隔离：本模块全部路径都从 `CODER_DATA_DIR` 派生，复用 `paths::ENV_LOCK` 串行化。
+    /// 测试隔离：本模块全部路径都从 `CODER_DATA_DIR` 派生。实现收敛到
+    /// [`crate::test_support::with_temp_data_dir`]（建目录 + 钉变量 + 清理一处完成）。
     fn with_data_dir<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
-        let _guard = crate::paths::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var("CODER_DATA_DIR").ok();
-        let dir = std::env::temp_dir().join(format!(
-            "coder-speckit-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("CODER_DATA_DIR", &dir);
-        let out = f(&dir);
-        match prev {
-            Some(v) => std::env::set_var("CODER_DATA_DIR", v),
-            None => std::env::remove_var("CODER_DATA_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-        out
+        crate::test_support::with_temp_data_dir("speckit", f)
     }
 
     /// 内嵌表本身要完好：路径唯一、正文非空、无 NUL，且模板 / 细则 / 出处文件一样不少。

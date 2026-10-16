@@ -121,20 +121,14 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// 测试隔离：`load` 会读取**全局**身份文件（`<数据目录>/system.md`），并复用
-    /// `paths::ENV_LOCK` 与其他改动 `CODER_DATA_DIR` 的测试串行化。
+    /// 测试隔离：`load` 会读取**全局**身份文件（`<数据目录>/system.md`）。
+    ///
+    /// 与其它模块的夹具形状不同（它钉到**调用方给**的目录，不建也不删——用例自己往里
+    /// 写身份文件，且常跨多次调用复用同一份）；实现同样收敛到
+    /// [`crate::test_support::pin_data_dir_at`]（取锁 + 记旧值 + 还原一处完成）。
     fn with_data_dir<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
-        let _guard = crate::paths::ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var("CODER_DATA_DIR").ok();
-        std::env::set_var("CODER_DATA_DIR", dir);
-        let out = f();
-        match prev {
-            Some(v) => std::env::set_var("CODER_DATA_DIR", v),
-            None => std::env::remove_var("CODER_DATA_DIR"),
-        }
-        out
+        let _pin = crate::test_support::pin_data_dir_at(dir);
+        f()
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {
