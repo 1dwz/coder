@@ -147,6 +147,31 @@ pub fn validate_whitelist(tools: &[String]) -> Result<(), String> {
     ))
 }
 
+/// 拆开**外部工具的命名空间全名**：`<prefix><来源>__<工具>` → `(来源, 工具)`。
+///
+/// 只认传入的前缀（不认前缀一律 `None`，交由调用方回落内置分发）。
+/// 按**首个**分隔符切分，因此来源名自身不可含 `__`（含则会被切短而找不到该来源），
+/// 而工具名可以含 `__`（`ahk__ahk_check_syntax` 这类真实形态靠它成立）。
+///
+/// **唯一实现**：`mcp` 与 `plugins` 原先各持一份逐字相同的实现（只差前缀常量与
+/// `server` / `plugin` 这个变量名）。抽出来的理由与 `validate_whitelist` 同：
+/// 这是「外部工具全名怎么解析」的同一件事，两处各写一份时，改一处漏一处**不会报错**
+/// ——表现为某一个来源的工具静默解析不出来（回落成内置名，最终「工具不存在」）。
+pub fn split_external_full_name(
+    full: &str,
+    prefix: &str,
+    separator: &str,
+) -> Option<(String, String)> {
+    let rest = full.strip_prefix(prefix)?;
+    let idx = rest.find(separator)?;
+    let source = rest[..idx].to_string();
+    let tool = rest[idx + separator.len()..].to_string();
+    if source.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some((source, tool))
+}
+
 /// 工具所属类别（设置页分组展示用）。
 pub fn group_of(name: &str) -> &'static str {
     match name {
@@ -702,6 +727,62 @@ mod tests {
         assert_eq!(crate::tool_catalog::group_of("use_skill"), "扩展能力");
         // 动态注册的任意名字走兜底分组（不得空）
         assert_eq!(crate::tool_catalog::group_of("my_dynamic_tool"), "扩展能力");
+    }
+
+    /// 外部工具全名的解析（唯一实现）——两个命名空间共用同一套规则。
+    ///
+    /// 反向对照（已实测会红）：
+    /// - 把 `rest.find(separator)` 改成 `rest.rfind(separator)` → 「工具名自身含分隔符」
+    ///   那条即红（`mcp__a__b__c` 会被切成 `a__b` + `c`，正确答案是 `a` + `b__c`）；
+    /// - 去掉任一段非空检查 → `mcp__server__` 那条即红；
+    /// - 前缀不匹配时回落成「整体当来源」 → 串台那几条即红。
+    ///
+    /// ⚠ **选样例的教训**：最初只写了 `mcp__ahk__ahk_check_syntax`，它**区分不出** find 与 rfind
+    /// （那段里 `__` 只出现一次，两种实现同果）——反向对照因此**假绿**过一次。
+    /// 要钉住「按首个切」，样例必须让**工具名自身含分隔符**。
+    #[test]
+    fn 外部工具全名按首个分隔符切分() {
+        let (mcp, sep) = (crate::mcp::TOOL_PREFIX, crate::mcp::TOOL_SEPARATOR);
+        let (ex, _) = (crate::plugins::TOOL_PREFIX, crate::plugins::TOOL_SEPARATOR);
+
+        assert_eq!(
+            split_external_full_name("mcp__github__get_me", mcp, sep),
+            Some(("github".into(), "get_me".into()))
+        );
+        // **关键样例**：工具名自身含分隔符 → 只能按首个切（唯一能区分 find / rfind 的形态）
+        assert_eq!(
+            split_external_full_name("mcp__a__b__c", mcp, sep),
+            Some(("a".into(), "b__c".into()))
+        );
+        // 真实形态（工具名带下划线，来源名是短英文）
+        assert_eq!(
+            split_external_full_name("mcp__ahk__ahk_check_syntax", mcp, sep),
+            Some(("ahk".into(), "ahk_check_syntax".into()))
+        );
+        // 插件侧同一套规则，只是前缀不同
+        assert_eq!(
+            split_external_full_name("ex__demo__do_thing", ex, sep),
+            Some(("demo".into(), "do_thing".into()))
+        );
+
+        // 前缀不匹配（含「拿 MCP 的前缀去解插件名」这种串台）一律 None
+        assert_eq!(split_external_full_name("github__get_me", mcp, sep), None);
+        assert_eq!(
+            split_external_full_name("ex__github__get_me", mcp, sep),
+            None
+        );
+        assert_eq!(
+            split_external_full_name("mcp__github__get_me", ex, sep),
+            None
+        );
+        // 缺分隔符 / 任一段为空
+        assert_eq!(
+            split_external_full_name("mcp__no_separator", mcp, sep),
+            None
+        );
+        assert_eq!(split_external_full_name("mcp__server__", mcp, sep), None);
+        assert_eq!(split_external_full_name("mcp____tool", mcp, sep), None);
+        assert_eq!(split_external_full_name("", mcp, sep), None);
     }
 
     /// 白名单的**形态判据**（唯一实现处）。

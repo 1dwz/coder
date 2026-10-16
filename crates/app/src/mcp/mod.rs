@@ -1225,20 +1225,10 @@ pub(crate) fn full_tool_name(server: &str, tool: &str) -> String {
     format!("{TOOL_PREFIX}{server}{TOOL_SEPARATOR}{tool}")
 }
 
-/// 拆分工具全名 `mcp__<server>__<tool>`。
-///
-/// 先剥离命名空间前缀 `mcp__`：不带该前缀的名字（插件 `ex__…` / 内置工具名 / 幻觉名）
-/// 一律返回 None，交由调用方回落内置分发；再按**首个**分隔符切分，因此 server 名自身
-/// 不可含 `__`（含则会被切短而找不到该 server），而 tool 名可以含 `__`。
+/// 拆开本命名空间的全名 → `(来源, 工具)`。实现收敛到
+/// [`crate::tool_catalog::split_external_full_name`]（唯一实现，两个来源共用）。
 fn split_full_name(full: &str) -> Option<(String, String)> {
-    let rest = full.strip_prefix(TOOL_PREFIX)?;
-    let idx = rest.find(TOOL_SEPARATOR)?;
-    let server = rest[..idx].to_string();
-    let tool = rest[idx + TOOL_SEPARATOR.len()..].to_string();
-    if server.is_empty() || tool.is_empty() {
-        return None;
-    }
-    Some((server, tool))
+    crate::tool_catalog::split_external_full_name(full, TOOL_PREFIX, TOOL_SEPARATOR)
 }
 
 /// 把 MCP 工具结果转成 coder 统一的 {ok, output, ...} JSON：

@@ -1067,19 +1067,10 @@ pub(crate) fn full_tool_name(plugin: &str, tool: &str) -> String {
     format!("{TOOL_PREFIX}{plugin}{TOOL_SEPARATOR}{tool}")
 }
 
-/// 拆分工具全名 `ex__<plugin>__<tool>`。
-///
-/// 先剥离命名空间前缀 `ex__`：不带该前缀的名字（MCP `mcp__…` / 内置工具名）返回 None；
-/// 再按首个分隔符切分 plugin 与 tool。
+/// 拆开本命名空间的全名 → `(来源, 工具)`。实现收敛到
+/// [`crate::tool_catalog::split_external_full_name`]（唯一实现，两个来源共用）。
 fn split_full_name(full: &str) -> Option<(String, String)> {
-    let rest = full.strip_prefix(TOOL_PREFIX)?;
-    let idx = rest.find(TOOL_SEPARATOR)?;
-    let plugin = rest[..idx].to_string();
-    let tool = rest[idx + TOOL_SEPARATOR.len()..].to_string();
-    if plugin.is_empty() || tool.is_empty() {
-        return None;
-    }
-    Some((plugin, tool))
+    crate::tool_catalog::split_external_full_name(full, TOOL_PREFIX, TOOL_SEPARATOR)
 }
 
 #[cfg(test)]
