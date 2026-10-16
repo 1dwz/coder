@@ -11,22 +11,13 @@
 import assert from 'node:assert/strict'
 import { LruCache, renderMarkdownCached, clearMarkdownCache, markdownCache, MARKDOWN_CACHE_MAX } from './markdownCache.js'
 
-let passed = 0
-let failed = 0
-function test(name, fn) {
-  try {
-    fn()
-    passed++
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.log(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
+import { runCases } from './testRunner.mjs'
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
 
 console.log('markdownCache:')
 
-test('同一 text 只渲染一次（命中缓存，不重复解析）', () => {
+t('同一 text 只渲染一次（命中缓存，不重复解析）', () => {
   clearMarkdownCache()
   let calls = 0
   const render = (t) => { calls++; return `<p>${t}</p>` }
@@ -39,7 +30,7 @@ test('同一 text 只渲染一次（命中缓存，不重复解析）', () => {
   assert.equal(c, a)
 })
 
-test('回归：模拟 N 个已定稿块被反复重渲染，渲染次数恒为 N 而非 N×tick', () => {
+t('回归：模拟 N 个已定稿块被反复重渲染，渲染次数恒为 N 而非 N×tick', () => {
   clearMarkdownCache()
   let calls = 0
   const render = (t) => { calls++; return `<p>${t}</p>` }
@@ -54,7 +45,7 @@ test('回归：模拟 N 个已定稿块被反复重渲染，渲染次数恒为 N
   assert.equal(calls, 200, `60 次全树重渲染后仍应只解析 200 次，实际 ${calls}`)
 })
 
-test('不同 text 各自渲染且内容不串味', () => {
+t('不同 text 各自渲染且内容不串味', () => {
   clearMarkdownCache()
   const render = (t) => `<p>${t}</p>`
   assert.equal(renderMarkdownCached('A', render), '<p>A</p>')
@@ -63,7 +54,7 @@ test('不同 text 各自渲染且内容不串味', () => {
   assert.equal(markdownCache.size, 2)
 })
 
-test('空文本返回空串且不占用缓存、不调用 render', () => {
+t('空文本返回空串且不占用缓存、不调用 render', () => {
   clearMarkdownCache()
   let calls = 0
   const render = (t) => { calls++; return 'X' }
@@ -74,7 +65,7 @@ test('空文本返回空串且不占用缓存、不调用 render', () => {
   assert.equal(markdownCache.size, 0)
 })
 
-test('非字符串输入被归一化为字符串作键', () => {
+t('非字符串输入被归一化为字符串作键', () => {
   clearMarkdownCache()
   const render = (t) => `<p>${t}</p>`
   assert.equal(renderMarkdownCached(42, render), '<p>42</p>')
@@ -84,13 +75,13 @@ test('非字符串输入被归一化为字符串作键', () => {
 
 console.log('\nLruCache:')
 
-test('容量非法时立刻报错（避免静默退化为无界）', () => {
+t('容量非法时立刻报错（避免静默退化为无界）', () => {
   assert.throws(() => new LruCache(0), /正整数/)
   assert.throws(() => new LruCache(-1), /正整数/)
   assert.throws(() => new LruCache(1.5), /正整数/)
 })
 
-test('超出上限驱逐最久未使用的一条（内存有界）', () => {
+t('超出上限驱逐最久未使用的一条（内存有界）', () => {
   const c = new LruCache(3)
   c.set('a', 1)
   c.set('b', 2)
@@ -103,7 +94,7 @@ test('超出上限驱逐最久未使用的一条（内存有界）', () => {
   assert.equal(c.get('d'), 4)
 })
 
-test('命中会提升为最近使用，从而不被优先驱逐', () => {
+t('命中会提升为最近使用，从而不被优先驱逐', () => {
   const c = new LruCache(3)
   c.set('a', 1)
   c.set('b', 2)
@@ -114,7 +105,7 @@ test('命中会提升为最近使用，从而不被优先驱逐', () => {
   assert.equal(c.get('b'), undefined, 'b 才是最久未使用的')
 })
 
-test('重复 set 同一 key 不增长容量且更新值', () => {
+t('重复 set 同一 key 不增长容量且更新值', () => {
   const c = new LruCache(2)
   c.set('a', 1)
   c.set('a', 9)
@@ -122,16 +113,15 @@ test('重复 set 同一 key 不增长容量且更新值', () => {
   assert.equal(c.get('a'), 9)
 })
 
-test('取值不存在的 key 返回 undefined', () => {
+t('取值不存在的 key 返回 undefined', () => {
   const c = new LruCache(2)
   assert.equal(c.get('nope'), undefined)
   assert.equal(c.size, 0)
 })
 
-test('真实缓存容量上限符合常量声明', () => {
+t('真实缓存容量上限符合常量声明', () => {
   assert.equal(markdownCache.max, MARKDOWN_CACHE_MAX)
   assert.ok(MARKDOWN_CACHE_MAX > 0 && Number.isInteger(MARKDOWN_CACHE_MAX))
 })
 
-console.log(`\n${passed} passed, ${failed} failed`)
-process.exit(failed === 0 ? 0 : 1)
+await runCases(cases)

@@ -16,18 +16,9 @@ import {
 } from './finishCard.js'
 import { GOAL_TOOL } from './goalCard.js'
 
-let passed = 0
-let failed = 0
-function test(name, fn) {
-  try {
-    fn()
-    passed++
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.log(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
+import { runCases } from './testRunner.mjs'
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
 
 const STYLES = readFileSync(new URL('./styles.css', import.meta.url), 'utf8')
 const FINISH_RS = readFileSync(new URL('../../crates/app/src/finish.rs', import.meta.url), 'utf8')
@@ -43,12 +34,12 @@ const definesClass = (css, name) => new RegExp(`\\.${name}(?![-\\w])`).test(css)
 console.log('finishCard: 三方一致（后端 description / 前端清单 / styles.css）')
 
 // ── 反向对照：把清单里任一类名从 styles.css 里删掉/改名，下面这条必须红 ──────────
-test('每个类名都在 styles.css 里有实际定义', () => {
+t('每个类名都在 styles.css 里有实际定义', () => {
   const missing = CONCLUSION_CLASS_NAMES.filter((c) => !definesClass(STYLES, c))
   assert.deepStrictEqual(missing, [], `styles.css 缺少这些结论卡类名：${missing.join(', ')}`)
 })
 
-test('每个类名都出现在后端 finish.rs 的 description 里（模型才知道有它）', () => {
+t('每个类名都出现在后端 finish.rs 的 description 里（模型才知道有它）', () => {
   // 同样用边界匹配：`fcon-kpi` 是 `fcon-kpis` 的子串，子串判定会让「只留了长的那个」
   // 也误判为通过。
   const mentions = (s, name) => new RegExp(`(?:^|[^\\w-])${name}(?![\\w-])`).test(s)
@@ -56,7 +47,7 @@ test('每个类名都出现在后端 finish.rs 的 description 里（模型才�
   assert.deepStrictEqual(missing, [], `finish.rs description 未提到：${missing.join(', ')}`)
 })
 
-test('后端提到的主题变量都被 styles.css 定义（否则配色拿不到值）', () => {
+t('后端提到的主题变量都被 styles.css 定义（否则配色拿不到值）', () => {
   // 只查 description 里显式列举的那批：从 finish.rs 的 "var(--" 里抽名字
   const vars = new Set([...FINISH_RS.matchAll(/var\(--[a-z0-9-]+\)/g)].map((m) => m[0].slice(4, -1)))
   assert.ok(vars.size > 0, 'description 里应列举主题变量（否则模型只能瞎猜颜色）')
@@ -64,7 +55,7 @@ test('后端提到的主题变量都被 styles.css 定义（否则配色拿不�
   assert.deepStrictEqual(missing, [], `styles.css 未定义这些变量：${missing.join(', ')}`)
 })
 
-test('类名清单自身无重复且都带 fcon- 前缀', () => {
+t('类名清单自身无重复且都带 fcon- 前缀', () => {
   assert.equal(new Set(CONCLUSION_CLASS_NAMES).size, CONCLUSION_CLASS_NAMES.length,
     '清单内有重复项（CSS 会重复定义）')
   const bad = CONCLUSION_CLASS_NAMES.filter((c) => !c.startsWith('fcon-'))
@@ -96,7 +87,7 @@ console.log('\nfinishCard: 结论卡不再「裁掉内容」（2026-10-08 实测
 // 为什么值得单独测：这三个属性漂移回旧值时的症状是**静默的**——
 // 卡片照常渲染、没有报错，只是模型写的宽表/长路径/长代码被裁掉一截。
 // 光看代码评审很容易放过，因此用机械断言钉住。
-test('.conclusion-card 不再 overflow:hidden（它会静默裁掉超宽内容）', () => {
+t('.conclusion-card 不再 overflow:hidden（它会静默裁掉超宽内容）', () => {
   const css = stripCssComments(STYLES)
   const body = ruleBody(css, '.conclusion-card')
   assert.ok(body, 'styles.css 必须定义 .conclusion-card')
@@ -104,7 +95,7 @@ test('.conclusion-card 不再 overflow:hidden（它会静默裁掉超宽内容�
     `.conclusion-card 不得用 overflow:hidden/clip：模型写出的超宽内容会被静默裁掉（实测缺陷）。当前规则：${body}`)
 })
 
-test('.conclusion-body 横向自动（超宽内容可滚动查看，而不是消失）', () => {
+t('.conclusion-body 横向自动（超宽内容可滚动查看，而不是消失）', () => {
   const bodies = ruleBodies(stripCssComments(STYLES), '.conclusion-body')
   assert.ok(bodies.length > 0, 'styles.css 必须定义 .conclusion-body')
   // 同一条选择器可被声明多次，因此逐条看，只要有一条给出横向滚动即算实现
@@ -114,7 +105,7 @@ test('.conclusion-body 横向自动（超宽内容可滚动查看，而不是消
     `.conclusion-body 必须 min-width:0（flex/grid 子项默认 auto，会拒绝收缩）。实测规则：${bodies.join(' | ')}`)
 })
 
-test('.fcon-grid 的子项必须可收缩（两栏里放长路径是「缺一块」高发位置）', () => {
+t('.fcon-grid 的子项必须可收缩（两栏里放长路径是「缺一块」高发位置）', () => {
   const body = ruleBody(stripCssComments(STYLES), '.conclusion-body .fcon-grid')
   assert.ok(body, 'styles.css 必须定义 .conclusion-body .fcon-grid')
   assert.ok(/min-width\s*:\s*0/.test(body),
@@ -124,7 +115,7 @@ test('.fcon-grid 的子项必须可收缩（两栏里放长路径是「缺一块
     '网格子项必须 min-width:0（默认 auto 会撑破列宽）')
 })
 
-test('结论卡完整展开：正文不得限高/内滚，纵向溢出交给会话流', () => {
+t('结论卡完整展开：正文不得限高/内滚，纵向溢出交给会话流', () => {
   // 需求（2026-10-10）：结论卡（`finish_task` 的「任务结论」与 `finish_goal` 的「目标达成」
   // 两张卡共用 `.conclusion-card .conclusion-body`）必须完整展开，读结论不该再滚一个小框。
   //
@@ -160,7 +151,7 @@ test('结论卡完整展开：正文不得限高/内滚，纵向溢出交给会�
     `折叠态必须 display:none，否则点标题栏收起后正文仍显示。实测规则：${collapsed.join(' | ')}`)
 })
 
-test('截断徽标有实际样式（否则「已截断」提示等于没说）', () => {
+t('截断徽标有实际样式（否则「已截断」提示等于没说）', () => {
   // 必须定位到 `.trunc-badge` 的**规则体**，而不是「CSS 里出现过这个名字」：
   // 该名字还出现在 `.conclusion-head .trunc-badge + .meta` 这类相邻兄弟选择器里，
   // 用边界匹配的 definesClass 仍然会把「删掉样式、只剩兄弟选择器」判为通过（反向对照实测）。
@@ -172,13 +163,13 @@ test('截断徽标有实际样式（否则「已截断」提示等于没说）',
 
 console.log('\nfinishCard: 代码围栏剥壳')
 
-test('剥掉整段包住内容的 ```html 外壳', () => {
+t('剥掉整段包住内容的 ```html 外壳', () => {
   assert.equal(unwrapCodeFence('```html\n<div>a</div>\n```'), '<div>a</div>')
   assert.equal(unwrapCodeFence('```\n<p>x</p>\n```'), '<p>x</p>')
   assert.equal(unwrapCodeFence('```HTML\n<b>y</b>\n```'), '<b>y</b>')
 })
 
-test('只剥「整段一个围栏」；正文里另有代码块时不动', () => {
+t('只剥「整段一个围栏」；正文里另有代码块时不动', () => {
   const two = '前言\n\n```js\nconst a = 1\n```\n\n后记'
   assert.equal(unwrapCodeFence(two), two, '多个块时不得误伤')
   const bare = '<div>直接是 HTML</div>'
@@ -187,7 +178,7 @@ test('只剥「整段一个围栏」；正文里另有代码块时不动', () =>
     '围栏之外还有内容 → 不是「整段被包住」，不得剥')
 })
 
-test('空值与缺字段安全', () => {
+t('空值与缺字段安全', () => {
   assert.equal(unwrapCodeFence(''), '')
   assert.equal(unwrapCodeFence(null), '')
   assert.equal(unwrapCodeFence(undefined), '')
@@ -195,7 +186,7 @@ test('空值与缺字段安全', () => {
 
 console.log('\nfinishCard: 内联样式收口')
 
-test('剥掉会脱离卡片布局的声明，保留配色与排版', () => {
+t('剥掉会脱离卡片布局的声明，保留配色与排版', () => {
   const out = stripUnsafeStyleProps('position:fixed;inset:0;z-index:99999;background:#fff;color:var(--ok)')
   assert.ok(!out.includes('position'), `position 未被剥掉：${out}`)
   assert.ok(!out.includes('inset'), `inset 未被剥掉：${out}`)
@@ -204,18 +195,18 @@ test('剥掉会脱离卡片布局的声明，保留配色与排版', () => {
   assert.ok(out.includes('color: var(--ok)'), `不该误伤 color：${out}`)
 })
 
-test('清掉 !important（内联样式本就优先，加了只会与卡片样式打架）', () => {
+t('清掉 !important（内联样式本就优先，加了只会与卡片样式打架）', () => {
   assert.equal(stripUnsafeStyleProps('color: red !important'), 'color: red')
   assert.equal(stripUnsafeStyleProps('color:red!important'), 'color:red'.replace(':red', ': red'))
 })
 
-test('含 : 的值不被切坏（url / 自定义属性）', () => {
+t('含 : 的值不被切坏（url / 自定义属性）', () => {
   const out = stripUnsafeStyleProps('background: url(https://x/y.png);--my-color:#123456;color:var(--my-color)')
   assert.ok(out.includes('url(https://x/y.png)'), `值被切坏了：${out}`)
   assert.ok(out.includes('--my-color: #123456'), `自定义属性被切坏了：${out}`)
 })
 
-test('UNSAFE_STYLE_PROPS 里的每一项都真的会被剥掉（逐项对照，防漏）', () => {
+t('UNSAFE_STYLE_PROPS 里的每一项都真的会被剥掉（逐项对照，防漏）', () => {
   for (const prop of UNSAFE_STYLE_PROPS) {
     const out = stripUnsafeStyleProps(`${prop}: 1px; color: red`)
     assert.ok(!out.includes(prop), `${prop} 在清单里却未被剥掉（清单与实现漂移）`)
@@ -223,7 +214,7 @@ test('UNSAFE_STYLE_PROPS 里的每一项都真的会被剥掉（逐项对照，�
   }
 })
 
-test('非 `属性:值` 形态与空值被丢弃，不留空声明', () => {
+t('非 `属性:值` 形态与空值被丢弃，不留空声明', () => {
   assert.equal(stripUnsafeStyleProps('color:'), '')
   assert.equal(stripUnsafeStyleProps(';;;  ;;'), '')
   assert.equal(stripUnsafeStyleProps('not-a-decl'), '')
@@ -231,7 +222,7 @@ test('非 `属性:值` 形态与空值被丢弃，不留空声明', () => {
   assert.equal(stripUnsafeStyleProps(null), '')
 })
 
-test('大小写与前后空白归一（模型常写 `Position : Fixed`）', () => {
+t('大小写与前后空白归一（模型常写 `Position : Fixed`）', () => {
   const out = stripUnsafeStyleProps('  Position : Fixed ; color : red  ')
   assert.ok(!/position/i.test(out), `大小写变体绕过了过滤：${out}`)
   assert.equal(out, 'color: red')
@@ -244,7 +235,7 @@ console.log('\nfinishCard: 收尾判据（必须与后端同口径）')
 // `"finished"` 改成 `"completed"` 后，本文件照旧全绿（假护栏）：真发生这种改名时，
 // 结论卡会**静默消失**（`isSuccessfulFinish` 恒 false，回落成普通工具行），
 // 而没有任何测试会红。做法与 runChanges / taskStatus / goalContract 同源：解析 Rust 源码。
-test('判据用到的字段名必须真的由后端产出（跨语言契约）', () => {
+t('判据用到的字段名必须真的由后端产出（跨语言契约）', () => {
   // `finish.rs::execute` 的成功分支是 `json!({ "ok": true, "finished": true, "summary": ... })`。
   const m = FINISH_RS.match(/json!\(\{\s*"ok":\s*true,\s*"finished":\s*true,([^}]*)\}\)/)
   assert.ok(m, '解析不到 finish.rs 成功返回的字段形状 —— 后端改了写法，先修这条守卫')
@@ -261,7 +252,7 @@ test('判据用到的字段名必须真的由后端产出（跨语言契约）',
   assert.equal(isSuccessfulFinish('{"ok":false,"error":"summary 必须是字符串"}'), false)
 })
 
-test('后端两个 finish 工具的字段名与前端判据一致（改名即红）', () => {
+t('后端两个 finish 工具的字段名与前端判据一致（改名即红）', () => {
   // `agent/mod.rs::last_finish_summary` 是后端侧的同一判据（读 finished 与 ok 两个字段）。
   const AGENT_RS = readFileSync(new URL('../../crates/app/src/agent/mod.rs', import.meta.url), 'utf8')
   const at = AGENT_RS.indexOf('fn last_finish_summary')
@@ -273,7 +264,7 @@ test('后端两个 finish 工具的字段名与前端判据一致（改名即红
   }
 })
 
-test('只有 ok 与 finished 双真才算成功结束', () => {
+t('只有 ok 与 finished 双真才算成功结束', () => {
   assert.equal(isSuccessfulFinish('{"ok":true,"finished":true,"summary":"x"}'), true)
   assert.equal(isSuccessfulFinish({ ok: true, finished: true }), true)
   // 参数校验失败：不得当作结论
@@ -282,12 +273,12 @@ test('只有 ok 与 finished 双真才算成功结束', () => {
   assert.equal(isSuccessfulFinish('{"ok":true,"finished":false}'), false)
 })
 
-test('带换行的 pretty JSON 能解析（persist_tool_results 会 to_string_pretty）', () => {
+t('带换行的 pretty JSON 能解析（persist_tool_results 会 to_string_pretty）', () => {
   const pretty = '{\n  "duration_ms": 12,\n  "finished": true,\n  "ok": true,\n  "summary": "a\\nb"\n}'
   assert.equal(isSuccessfulFinish(pretty), true)
 })
 
-test('缺失 / 非法 / 非对象一律按「非成功」处理（回落普通工具行）', () => {
+t('缺失 / 非法 / 非对象一律按「非成功」处理（回落普通工具行）', () => {
   for (const v of [null, undefined, '', 'not json', '123', '[1,2]', 'null']) {
     assert.equal(isSuccessfulFinish(v), false, `${JSON.stringify(v)} 不该被认作成功结束`)
   }
@@ -298,13 +289,13 @@ console.log('\nfinishCard: 截断检测（结论卡「只渲染一半」的根�
 // 为什么必须测：后端按**字符**截断 summary（finish.rs::MAX_SUMMARY_CHARS），
 // 截断后 HTML 末尾标签不闭合。浏览器会照常解析、只是尾部整块消失，界面上没有任何报错——
 // 用户看到的就是「结论卡渲染不完整」。组件据此显示显式提示，判据必须准。
-test('标签配平的 HTML 不算截断', () => {
+t('标签配平的 HTML 不算截断', () => {
   assert.equal(isTruncatedHtml('<div><p>hi</p></div>'), false)
   assert.equal(isTruncatedHtml('<section><div class="fcon-h">A</div><p>x</p></section>'), false)
   assert.equal(isTruncatedHtml('<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>b</td></tr></tbody></table>'), false)
 })
 
-test('void 元素与自闭合标签不参与配平（否则每张正常卡片都会被误判）', () => {
+t('void 元素与自闭合标签不参与配平（否则每张正常卡片都会被误判）', () => {
   assert.equal(isTruncatedHtml('<p>a<br>b</p>'), false)
   assert.equal(isTruncatedHtml('<p><img src="x.png"></p>'), false)
   assert.equal(isTruncatedHtml('<hr>'), false)
@@ -312,14 +303,14 @@ test('void 元素与自闭合标签不参与配平（否则每张正常卡片都
   assert.equal(isTruncatedHtml('<span />'), false)
 })
 
-test('未闭合标签判为截断（这就是被 MAX_SUMMARY_CHARS 切掉尾部时的形状）', () => {
+t('未闭合标签判为截断（这就是被 MAX_SUMMARY_CHARS 切掉尾部时的形状）', () => {
   assert.equal(isTruncatedHtml('<div><p>hi'), true)
   assert.equal(isTruncatedHtml('<section><div class="fcon-h">A</div><p>截断在'), true)
   // 被截断在最典型的位置：一张 fcon-section 里刚写到一半
   assert.equal(isTruncatedHtml('<div class="fcon-section"><div class="fcon-h">关键指标</div><div class="fcon-kpis"><div class="fcon-kpi">'), true)
 })
 
-test('闭合标签错序不再单独判截断（改为只看未闭合开标签）', () => {
+t('闭合标签错序不再单独判截断（改为只看未闭合开标签）', () => {
   // 合法 HTML：`<p>` 会被浏览器隐式闭合，模型也常省略 `<li>` 的结束标签
   assert.equal(isTruncatedHtml('<ul><li>a<li>b</ul>'), false)
   // 但「多出一个闭合标签、且没有对应开标签」不代表截断（尾部是完整的）
@@ -329,7 +320,7 @@ test('闭合标签错序不再单独判截断（改为只看未闭合开标签�
 // 为什么必须测这组：HTML 允许省略 `<li>`/`<p>`/`<td>` 的结束标签，模型写清单与表格时
 // **就是这么写的**。若判据改成「严格按栈顶配对」，这三种正常写法全部会被误报成「已截断」
 // （实测对照见 `.tmp/probe-vector.mjs` 的 strict 列）。所以隐式闭合的容错必须保留。
-test('省略结束标签的合法写法不算截断（li / p / td 隐式闭合）', () => {
+t('省略结束标签的合法写法不算截断（li / p / td 隐式闭合）', () => {
   assert.equal(isTruncatedHtml('<ul class="fcon-list"><li class="fcon-li">A<li class="fcon-li">B</ul>'), false)
   assert.equal(isTruncatedHtml('<div class="fcon-section"><p>一句<div class="fcon-h">标题</div></div>'), false)
   assert.equal(isTruncatedHtml('<table><tr><td>a<td>b</table>'), false)
@@ -337,7 +328,7 @@ test('省略结束标签的合法写法不算截断（li / p / td 隐式闭合�
 
 // 反向约束：隐式闭合的容错**不得**吃掉 raw-text 元素——`</pre>` 漏写时，
 // `lastIndexOf('div')` 会把 `[div, pre]` 里的 pre 一并弹掉、把损坏的卡片判成正常。
-test('隐式闭合不得吞掉未闭合的 raw-text 元素', () => {
+t('隐式闭合不得吞掉未闭合的 raw-text 元素', () => {
   assert.equal(isTruncatedHtml('<div><pre>a < b</div>'), true)
   assert.equal(isTruncatedHtml('<div><code>x</div>'), true)
 })
@@ -347,7 +338,7 @@ test('隐式闭合不得吞掉未闭合的 raw-text 元素', () => {
 // 而紧接着的 `</p>` / `</div>` 的 `lastIndexOf` 之后恰好坐着这两项 —— 保护就把
 // **合法的闭合标签**也拦了，栈永远清不掉 → 一张完全配平的卡片被判「已截断」。
 // 修法：只有真的开了块级内容的 pre/code 才拦；script/style 若没有对应闭合标签（只是被提及）不拦。
-test('正文里提及 style / script 标签名不得拦下合法闭合（曾把它误报为截断）', () => {
+t('正文里提及 style / script 标签名不得拦下合法闭合（曾把它误报为截断）', () => {
   assert.equal(isTruncatedHtml('<p>不要写 <style> / <script></p>'), false)
   assert.equal(isTruncatedHtml('<div class="fcon-note">禁止 <style> 与 <script>，也不要用 position</div>'), false)
   // 真的开了块级 style 仍须能正常闭合
@@ -361,7 +352,7 @@ test('正文里提及 style / script 标签名不得拦下合法闭合（曾把�
 // 实际出现的是「提及」而非「真开块」——因此判据选择不报后者。此处记下这个有意的取舍，
 // 避免后人把它当缺陷“修”成误报。
 
-test('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', () => {
+t('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', () => {
   assert.equal(isTruncatedHtml(''), false)
   assert.equal(isTruncatedHtml(null), false)
   assert.equal(isTruncatedHtml(undefined), false)
@@ -373,7 +364,7 @@ test('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', (
 // 旧实现把这些里的 `<String>` / `<b` 当成开标签，导致**完整配平的正常卡片被判「已截断」**
 // （2026-10-08 真实交付现场复现）。这是「护栏误报」，会让用户
 // 以为结论坏掉了。
-test('正文里的泛型与比较表达式不算截断（旧实现误报的两例）', () => {
+t('正文里的泛型与比较表达式不算截断（旧实现误报的两例）', () => {
   assert.equal(isTruncatedHtml('<p>用 Vec&lt;String&gt; 即可</p>'), false)
   assert.equal(isTruncatedHtml('<div class="fcon-note">不要写 &lt;style&gt; / &lt;script&gt; / &lt;link&gt;</div>'), false)
   assert.equal(isTruncatedHtml('<pre>if (a&lt;b) { x }</pre>'), false)
@@ -381,7 +372,7 @@ test('正文里的泛型与比较表达式不算截断（旧实现误报的两�
   assert.equal(isTruncatedHtml('<div><code>cargo test -p app --bins</code></div>'), false)
 })
 
-test('raw-text 元素（pre/code）的内容整段跳过，不参与配平', () => {
+t('raw-text 元素（pre/code）的内容整段跳过，不参与配平', () => {
   // 未转义的尖括号在 pre/code 里是字面文本（且 `<` 一律不是标签开始）
   assert.equal(isTruncatedHtml('<pre>a < b</pre>'), false)
   assert.equal(isTruncatedHtml('<code>Vec<String></code>'), false)
@@ -390,14 +381,14 @@ test('raw-text 元素（pre/code）的内容整段跳过，不参与配平', () 
   assert.equal(isTruncatedHtml('<div><pre>a < b</div>'), true)
 })
 
-test('正文里写 `</div>` 举例不算截断（多余的闭合标签）', () => {
+t('正文里写 `</div>` 举例不算截断（多余的闭合标签）', () => {
   assert.equal(isTruncatedHtml('<div>举例：</div></p>'), false)
   // 真正被字符切掉尾部的形状仍必须红
   assert.equal(isTruncatedHtml('<div><p>x'), true)
   assert.equal(isTruncatedHtml('<div class="fcon-section"><p>写到一半'), true)
 })
 
-test('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', () => {
+t('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', () => {
   assert.equal(isTruncatedHtml(''), false)
   assert.equal(isTruncatedHtml(null), false)
   assert.equal(isTruncatedHtml(undefined), false)
@@ -415,13 +406,13 @@ const toolblock = (tool, result, status = 'done') => ({
   type: 'tool', id: 'k', status, data: { tool, args: {}, result },
 })
 
-test('形态1：收尾正文隔着空 tool 块也算（tool 块 crossedTool 但正文在它之前）', () => {
+t('形态1：收尾正文隔着空 tool 块也算（tool 块 crossedTool 但正文在它之前）', () => {
   // 正文直接紧邻 finish → 收
   const s = findCollapsibleLiveTextIndexes([tblock('结论正文'), toolblock('finish_task', OK_RESULT)])
   assert.deepStrictEqual([...s], [0])
 })
 
-test('形态3：隔着工具块的正文不折叠（与 DB 路径同一条 conservative 规则）', () => {
+t('形态3：隔着工具块的正文不折叠（与 DB 路径同一条 conservative 规则）', () => {
   const blocks = [
     tblock('过程简报'),
     toolblock('run_command', '{}'),
@@ -433,25 +424,25 @@ test('形态3：隔着工具块的正文不折叠（与 DB 路径同一条 conse
   assert.ok(!s.has(0), '隔着工具块的过程简报不得折叠')
 })
 
-test('相邻多段正文都折叠（与 DB 路径一致）', () => {
+t('相邻多段正文都折叠（与 DB 路径一致）', () => {
   const s = findCollapsibleLiveTextIndexes([
     tblock('第一段'), tblock('第二段'), toolblock('finish_task', OK_RESULT),
   ])
   assert.deepStrictEqual([...s].sort(), [0, 1])
 })
 
-test('失败的 finish 不触发折叠（与 isSuccessfulFinish 同口径）', () => {
+t('失败的 finish 不触发折叠（与 isSuccessfulFinish 同口径）', () => {
   const bad = JSON.stringify({ ok: false, finished: true, error: 'x' })
   const s = findCollapsibleLiveTextIndexes([tblock('正文'), toolblock('finish_task', bad)])
   assert.equal(s.size, 0)
 })
 
-test('没有 finish 时不折叠任何文本块', () => {
+t('没有 finish 时不折叠任何文本块', () => {
   const s = findCollapsibleLiveTextIndexes([tblock('甲'), tblock('乙')])
   assert.equal(s.size, 0)
 })
 
-test('多轮收尾：每轮各自的文本块都折叠（不能只看最后一次）', () => {
+t('多轮收尾：每轮各自的文本块都折叠（不能只看最后一次）', () => {
   const s = findCollapsibleLiveTextIndexes([
     tblock('任务一叙述'), toolblock('finish_task', OK_RESULT),
     tblock('任务二叙述'), toolblock('finish_task', OK_RESULT),
@@ -459,7 +450,7 @@ test('多轮收尾：每轮各自的文本块都折叠（不能只看最后一�
   assert.deepStrictEqual([...s].sort(), [0, 2])
 })
 
-test('空文本块与非 text 块安全', () => {
+t('空文本块与非 text 块安全', () => {
   assert.equal(findCollapsibleLiveTextIndexes(null).size, 0)
   assert.equal(findCollapsibleLiveTextIndexes(undefined).size, 0)
   assert.equal(findCollapsibleLiveTextIndexes([]).size, 0)
@@ -472,7 +463,7 @@ test('空文本块与非 text 块安全', () => {
 // 背景（实测取证，2026-10-09）：目标收尾调 `finish_goal(report)`，后端把 report 另落一条
 // assistant 消息；前端若只认 `finish_task`，report 就「卡片 + 气泡」渲染两遍
 // （实测 7538 字报告两遍）。本组用例钉住「工具 → 正文字段」这张唯一取值表。
-test('结论卡工具表：finish_task→summary、finish_goal→report', () => {
+t('结论卡工具表：finish_task→summary、finish_goal→report', () => {
   assert.deepEqual(CONCLUSION_TOOLS, { finish_task: 'summary', [GOAL_TOOL]: 'report' })
   assert.equal(isConclusionTool('finish_task'), true)
   assert.equal(isConclusionTool('finish_goal'), true)
@@ -482,7 +473,7 @@ test('结论卡工具表：finish_task→summary、finish_goal→report', () => 
   }
 })
 
-test('conclusionBodyOf：按工具取正文字段并剥壳 trim，字段不得串台', () => {
+t('conclusionBodyOf：按工具取正文字段并剥壳 trim，字段不得串台', () => {
   const S = '<div class="fcon-section"><h3 class="fcon-h">结论</h3></div>'
   // finish_task 只认 summary
   assert.equal(conclusionBodyOf('finish_task', JSON.stringify({ ok: true, summary: S })), S)
@@ -501,7 +492,7 @@ test('conclusionBodyOf：按工具取正文字段并剥壳 trim，字段不得�
   assert.equal(conclusionBodyOf('finish_task', JSON.stringify({ ok: true, summary: '' })), '')
 })
 
-test('finish_goal 的收尾文本块同样折叠（与 finish_task 同一判据）', () => {
+t('finish_goal 的收尾文本块同样折叠（与 finish_task 同一判据）', () => {
   const goalRes = JSON.stringify({ ok: true, finished: true, goal: true, report: '<div>x</div>' })
   // 反向对照：把 `findCollapsibleLiveTextIndexes` 的 `isConclusionTool(...)` 改回
   // `!== 'finish_task'`，本用例立刻红（目标轮的过场正文不再折叠）。
@@ -509,5 +500,4 @@ test('finish_goal 的收尾文本块同样折叠（与 finish_task 同一判据�
   assert.deepStrictEqual([...s], [0])
 })
 
-console.log(`\n${passed} passed, ${failed} failed`)
-process.exit(failed === 0 ? 0 : 1)
+await runCases(cases)
