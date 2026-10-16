@@ -721,89 +721,6 @@ pub(super) fn skills_line_value(raw: Option<&serde_json::Value>) -> Result<Optio
     Ok(Some(format!("[{}]", names.join(", "))))
 }
 
-/// 工具名字符集的公共入口：`check_name` 管模式名，这里管**白名单项**。
-///
-/// 一条白名单项有三种合法形态：
-/// 1. **内置名**（含协议工具）：必须精确命中 `catalog_names() ∪ protocol_names()`；
-/// 2. **外部工具全名**：`mcp__<server>__<tool>` / `ex__<plugin>__<tool>` 前缀，只校验前缀即放行；
-/// 3. **外部工具前缀通配**：`mcp__<server>__*` / `ex__<plugin>__*` / `mcp__*`——见 [`wildcard_prefix`]。
-///
-/// 为什么外部工具只校验前缀、不查「是否已连接」：已连接的集合是**运行时**事实，server 断开
-/// 时它就不在了；若按「当前可用」校验，用户在一次断连期间保存模式定义就会把自己写好的
-/// `mcp__github__x` 静默抹掉。前缀已经足够回答「这个名字是不是外部工具」。
-///
-/// 为什么合法名集合是 `catalog_names() ∪ protocol_names()`：`preset::MINIMAL_TOOLS` 等内置
-/// roster 里**显式列了** `update_plan` / `finish_task`，而它们不在 `catalog_names()` 里
-/// （那不是「工具集」，是「工具集 + 条件性内置」）。只取前者会导致「把极简的 roster
-/// 原样 PUT 回去」被 400 拒——用户什么都没改却保存失败。
-fn validate_tools(tools: &[String]) -> Result<(), String> {
-    let mut known = crate::tool_catalog::catalog_names();
-    known.extend(crate::tool_catalog::protocol_names());
-    let mut bad: Vec<&str> = Vec::new();
-    for t in tools {
-        let name = t.trim();
-        if name.is_empty() {
-            bad.push(t);
-            continue;
-        }
-        // 通配项：只认「外部工具前缀 + 末尾一个 `*`」，其余写法一律拒（见 wildcard_prefix）。
-        if name.contains(crate::tools::restriction::WILDCARD_SUFFIX) {
-            if wildcard_prefix(name).is_none() {
-                bad.push(t);
-            }
-            continue;
-        }
-        if name.starts_with(crate::mcp::TOOL_PREFIX)
-            || name.starts_with(crate::plugins::TOOL_PREFIX)
-        {
-            continue;
-        }
-        if !known.iter().any(|k| k == name) {
-            bad.push(t);
-        }
-    }
-    if bad.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "含未知工具名: {}。内置工具只允许列内置与条件性内置工具（如 read_file / run_command / \
-         spawn_subagent / use_skill / update_plan / finish_task）；外部工具接受 \
-         mcp__<server>__<tool> 与 ex__<plugin>__<tool> 前缀，也接受在其后写 `*` 表示整个 server / \
-         整个插件（如 mcp__github__* 或 mcp__*）",
-        bad.join("、")
-    ))
-}
-
-/// 通配项的**校验**：合法则返回前缀（`*` 之前的部分），非法返回 `None`。
-///
-/// 合法形态只有一种：**末尾一个 `*`，且 `*` 之前的段是外部工具前缀**
-/// （`mcp__` 打头或 `ex__` 打头，且前缀部分非空）。三条收紧各有理由：
-///
-/// - **不许 `*` 在中间**（`mcp__*__get_issue`）：没有已知用例，而它要引入「多条规则谁优先」
-///   的判定——一条只能靠读实现才能预测的规则，比没有这条规则更糟；
-/// - **不许出现多个 `*`**：同上，且 `mcp__a__*b*` 这类写法没有唯一的直白语义；
-/// - **不许给内置工具开通配**（`read_*`）：内置名是一个**封闭的固定集合**，界面把它逐项列出，
-///   通配在这里不增加表达力，只增加「以为是 1 个工具、实际放行 3 个」这类静默面。
-///
-/// 纯 `*` 在此处被拒（前缀为空），与 [`crate::tools::restriction::pattern_matches`] 里
-/// 「纯 `*` 不匹配任何东西」同向：表达「不限制」要用 `tools: null`（界面上的「不限制」），
-/// 不是白名单里写一个星号。
-fn wildcard_prefix(name: &str) -> Option<&str> {
-    let star = crate::tools::restriction::WILDCARD_SUFFIX;
-    let prefix = name.strip_suffix(star)?;
-    if prefix.is_empty() || prefix.contains(star) {
-        return None;
-    }
-    let external = prefix.starts_with(crate::mcp::TOOL_PREFIX)
-        || prefix.starts_with(crate::plugins::TOOL_PREFIX);
-    // `mcp__*` 的前缀是 `mcp__`（非空即合法：「这个来源的全部工具」）。
-    if external {
-        Some(prefix)
-    } else {
-        None
-    }
-}
-
 /// frontmatter 值的**单行化 + 换行剔除**。
 ///
 /// 为什么必须封在**每个**值上：frontmatter 是**按行解析**的（`frontmatter::split` 按行找 `---`
@@ -844,7 +761,7 @@ fn render_mode_file(put: &ModePut, name: &str) -> Result<String, String> {
         ));
     }
     if let Some(tools) = &put.tools {
-        validate_tools(tools)?;
+        crate::tool_catalog::validate_whitelist(tools)?;
     }
     // `skills` 行：三态归一后单点渲染（同一函数也负责拒绝非法形态）。
     let skills_value = skills_line_value(put.skills.as_ref())?;
@@ -1167,69 +1084,36 @@ mod tests {
 
     /// 极简的 roster（含 `update_plan` / `finish_task`）必须能原样写回：
     /// 合法名集合若只取 `catalog_names()`，用户「什么都没改点保存」会 400。
+    ///
+    /// 这是**跨模块不变式**（`preset::MINIMAL_TOOLS` ⇄ 白名单校验）：
+    /// 哪些形态合法在 `tool_catalog::validate_whitelist` 里只测一次。
     #[test]
-    fn 协议工具与脚本白名单都能通过校验() {
+    fn 内置roster与全量名单都必须落在合法集内() {
         let minimal: Vec<String> = crate::preset::MINIMAL_TOOLS
             .iter()
             .map(|s| s.to_string())
             .collect();
         assert!(
-            validate_tools(&minimal).is_ok(),
+            crate::tool_catalog::validate_whitelist(&minimal).is_ok(),
             "内置 roster 必须能原样通过校验: {minimal:?}"
         );
         // 全量受管辖名单 + 协议工具
         let mut all = crate::tool_catalog::catalog_names();
         all.extend(crate::tool_catalog::protocol_names());
-        assert!(validate_tools(&all).is_ok());
-        // 外部工具只校验前缀（断连期间也能保存）
-        assert!(validate_tools(&["mcp__github__list_issues".into()]).is_ok());
-        assert!(validate_tools(&["ex__foo__bar".into()]).is_ok());
-        assert!(
-            validate_tools(&["mcp__".into()]).is_ok(),
-            "前缀本身即合法形状"
-        );
-        // 未知内置名必须拒
-        let e = validate_tools(&["no_such_tool".into()]).unwrap_err();
-        assert!(e.contains("no_such_tool"), "{e}");
-        assert!(validate_tools(&["".into()]).is_err(), "空名字必须拒");
+        assert!(crate::tool_catalog::validate_whitelist(&all).is_ok());
     }
 
-    /// 通配项：`mcp__<server>__*` / `ex__<plugin>__*` / `mcp__*` 合法；
-    /// 内部通配、多重通配、纯 `*`、给内置开通配一律拒。
+    /// 通配项落盘后必须能被读回，且真的生效（`*` 不能被 frontmatter 吃掉）。
     ///
-    /// 反向对照：把 [`wildcard_prefix`] 的 `external` 判定改成恒 `Some(prefix)`，
-    /// 「给内置开通配必须拒」那组断言即红（`read_*` 会被当成合法）。
+    /// 形态判据（哪些写法合法）在 `tool_catalog::validate_whitelist` 里只测一次；
+    /// 本用例只守**写-读往返**与 `permits()` 生效——那是模式层的事。
+    ///
+    /// 反向对照：把 `restriction::pattern_matches` 的前缀分支改成恒 `false`，
+    /// 末尾两条 `permits` 断言即红。
     #[test]
-    fn 通配项只认外部来源前缀() {
-        // 合法：整个 server / 整个插件 / 整个来源
-        for ok in [
-            "mcp__github__*",
-            "ex__demo__*",
-            "mcp__*",
-            "ex__*",
-            &format!("{}*", crate::mcp::TOOL_PREFIX),
-        ] {
-            assert!(
-                validate_tools(&[ok.to_string()]).is_ok(),
-                "合法通配被拒: {ok}"
-            );
-            assert!(wildcard_prefix(ok).is_some(), "{ok}");
-        }
-        // 非法：内置开通配 / 纯星号 / 中间星号 / 多星号 / 非外部前缀
-        for bad in [
-            "read_*",            // 内置是封闭集合，不需要通配
-            "*",                 // 表达「不限制」要用 tools: null
-            "mcp__*__get_issue", // `*` 在中间：语义不唯一
-            "mcp__a__*b*",       // 多个 `*`
-            "read_file*",        // 内置名 + 通配
-            "unknown__*",        // 既不是内置名，也不是外部前缀
-        ] {
-            let r = validate_tools(&[bad.to_string()]);
-            assert!(r.is_err(), "非法通配必须被拒: {bad}");
-            assert!(wildcard_prefix(bad).is_none(), "{bad}");
-        }
+    fn 通配项写读往返后真的生效() {
         // 精确名与通配可以共存（面板勾选单个工具 + 整组通配是常见组合）
-        assert!(validate_tools(&[
+        assert!(crate::tool_catalog::validate_whitelist(&[
             "read_file".into(),
             "mcp__github__*".into(),
             "mcp__gitlab__list_issues".into(),

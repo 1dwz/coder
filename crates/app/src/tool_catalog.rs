@@ -56,6 +56,97 @@ pub fn catalog_names() -> Vec<String> {
     names
 }
 
+/// 白名单里**通配项**的形态判定：合法则返回前缀（`*` 之前的部分），非法返回 `None`。
+///
+/// 合法形态只有一种：**末尾一个 `*`，且 `*` 之前的段是外部工具前缀**
+/// （`mcp__` 打头或 `ex__` 打头，且前缀部分非空）。三条收紧各有理由：
+///
+/// - **不许 `*` 在中间**（`mcp__*__get_issue`）：没有已知用例，而它要引入「多条规则谁优先」
+///   的判定——一条只能靠读实现才能预测的规则，比没有这条规则更糟；
+/// - **不许出现多个 `*`**：同上，且 `mcp__a__*b*` 这类写法没有唯一的直白语义；
+/// - **不许给内置工具开通配**（`read_*`）：内置名是一个**封闭的固定集合**，界面把它逐项列出，
+///   通配在这里不增加表达力，只增加「以为是 1 个工具、实际放行 3 个」这类静默面。
+///
+/// 纯 `*` 在此处被拒（前缀为空），与 [`crate::tools::restriction::pattern_matches`] 里
+/// 「纯 `*` 不匹配任何东西」同向：表达「不限制」要用 `tools: null`（界面上的「不限制」），
+/// 不是白名单里写一个星号。
+///
+/// **唯一实现**：原先 `routes/modes_admin.rs` 与 `routes/agents_admin.rs` 各有一份
+/// （`wildcard_prefix` / `is_external_wildcard`），注释里靠「两处必须同时改」维系——
+/// 那正是判据分叉的温床：分叉后同一个字符串会在模式里能存、在子代理里 400。
+pub fn wildcard_prefix(name: &str) -> Option<&str> {
+    let star = crate::tools::restriction::WILDCARD_SUFFIX;
+    let prefix = name.strip_suffix(star)?;
+    if prefix.is_empty() || prefix.contains(star) {
+        return None;
+    }
+    let external = prefix.starts_with(crate::mcp::TOOL_PREFIX)
+        || prefix.starts_with(crate::plugins::TOOL_PREFIX);
+    // `mcp__*` 的前缀是 `mcp__`（非空即合法：「这个来源的全部工具」）。
+    if external {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+/// 工具名白名单（模式的 `tools` / 子代理类型的 `tools`）的**唯一校验实现**。
+///
+/// 一条白名单项有三种合法形态：
+/// 1. **内置名**（含协议工具）：必须精确命中 `catalog_names() ∪ protocol_names()`；
+/// 2. **外部工具全名**：`mcp__<server>__<tool>` / `ex__<plugin>__<tool>` 前缀，只校验前缀即放行；
+/// 3. **外部工具前缀通配**：`mcp__<server>__*` / `ex__<plugin>__*` / `mcp__*`——见 [`wildcard_prefix`]。
+///
+/// 为什么外部工具只校验前缀、不查「是否已连接」：已连接的集合是**运行时**事实，server 断开
+/// 时它就不在了；若按「当前可用」校验，用户在一次断连期间保存模式定义就会把自己写好的
+/// `mcp__github__x` 静默抹掉。前缀已经足够回答「这个名字是不是外部工具」。
+///
+/// 为什么合法名集合是 `catalog_names() ∪ protocol_names()`：`preset::MINIMAL_TOOLS` 等内置
+/// roster 里**显式列了** `update_plan` / `finish_task`，而它们不在 `catalog_names()` 里
+/// （那不是「工具集」，是「工具集 + 条件性内置」）。只取前者会导致「把极简的 roster
+/// 原样 PUT 回去」被 400 拒——用户什么都没改却保存失败。
+///
+/// **唯一实现**：模式写入（`routes/modes_admin.rs`）与子代理写入（`routes/agents_admin.rs`）
+/// 共用本函数。两份副本曾在拒绝文案上已经漂移（一处列了 4 个条件性内置工具与 `mcp__*`
+/// 示例、另一处只列 2 个），而它们的测试都只断言「含非法名」——这类漂移不会变红。
+pub fn validate_whitelist(tools: &[String]) -> Result<(), String> {
+    let mut known = catalog_names();
+    known.extend(protocol_names());
+    let mut bad: Vec<&str> = Vec::new();
+    for t in tools {
+        let name = t.trim();
+        if name.is_empty() {
+            bad.push(t);
+            continue;
+        }
+        // 通配项：只认「外部工具前缀 + 末尾一个 `*`」，其余写法一律拒（见 wildcard_prefix）。
+        if name.contains(crate::tools::restriction::WILDCARD_SUFFIX) {
+            if wildcard_prefix(name).is_none() {
+                bad.push(t);
+            }
+            continue;
+        }
+        if name.starts_with(crate::mcp::TOOL_PREFIX)
+            || name.starts_with(crate::plugins::TOOL_PREFIX)
+        {
+            continue;
+        }
+        if !known.iter().any(|k| k == name) {
+            bad.push(t);
+        }
+    }
+    if bad.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "含未知工具名: {}。内置工具只允许列内置与条件性内置工具（如 read_file / run_command / \
+         spawn_subagent / use_skill / update_plan / finish_task）；外部工具接受 \
+         mcp__<server>__<tool> 与 ex__<plugin>__<tool> 前缀，也接受在其后写 `*` 表示整个 server / \
+         整个插件（如 mcp__github__* 或 mcp__*）",
+        bad.join("、")
+    ))
+}
+
 /// 工具所属类别（设置页分组展示用）。
 pub fn group_of(name: &str) -> &'static str {
     match name {
@@ -611,6 +702,116 @@ mod tests {
         assert_eq!(crate::tool_catalog::group_of("use_skill"), "扩展能力");
         // 动态注册的任意名字走兜底分组（不得空）
         assert_eq!(crate::tool_catalog::group_of("my_dynamic_tool"), "扩展能力");
+    }
+
+    /// 白名单的**形态判据**（唯一实现处）。
+    ///
+    /// 合法：内置名、外部工具全名、**外部来源前缀通配**（整个 server / 整个插件 / 整个来源）；
+    /// 非法：内置开通配、纯 `*`、`*` 在中间、多个 `*`、未知名、空名。
+    ///
+    /// 反向对照：把 [`wildcard_prefix`] 的 `external` 判定改成恒 `Some(prefix)`，
+    /// 「给内置开通配必须拒」那组断言即红（`read_*` 会被当成合法）；
+    /// 把 `prefix.is_empty()` 那条去掉，纯 `*` 会被放行。
+    #[test]
+    fn 白名单形态判据() {
+        // 合法：外部工具只校验前缀（断连期间也能保存）
+        for ok in [
+            "read_file",
+            "search_code",
+            "update_plan",
+            "finish_task",
+            "mcp__github__list_issues",
+            "ex__foo__bar",
+            "mcp__github__*",
+            "ex__demo__*",
+            "mcp__*",
+            "ex__*",
+        ] {
+            assert!(
+                validate_whitelist(&[ok.to_string()]).is_ok(),
+                "应当接受的工具名被拒: {ok}"
+            );
+        }
+        assert!(
+            validate_whitelist(&["mcp__".into()]).is_ok(),
+            "前缀本身即合法形状"
+        );
+        // 通配项：每一处合法形态都必须能被 wildcard_prefix 认出前缀
+        for ok in ["mcp__github__*", "ex__demo__*", "mcp__*", "ex__*"] {
+            assert!(wildcard_prefix(ok).is_some(), "{ok}");
+        }
+
+        // 非法：内置开通配 / 纯星号 / 中间星号 / 多星号 / 非外部前缀 / 未知内置名 / 空名
+        for bad in [
+            "read_*",            // 内置是封闭集合，不需要通配
+            "*",                 // 表达「不限制」要用 tools 缺省
+            "mcp__*__get_issue", // `*` 在中间：语义不唯一
+            "mcp__a__*b*",       // 多个 `*`
+            "read_file*",        // 内置名 + 通配
+            "unknown__*",        // 既不是内置名，也不是外部前缀
+            "no_such_tool",      // 未知内置名
+            "",                  // 空名字
+        ] {
+            assert!(
+                validate_whitelist(&[bad.to_string()]).is_err(),
+                "应当拒绝的工具名被放行: {bad}"
+            );
+        }
+        for bad in ["read_*", "mcp__*__get_issue", "mcp__a__*b*", "unknown__*"] {
+            assert!(wildcard_prefix(bad).is_none(), "{bad}");
+        }
+
+        // 拒绝文案必须点名具体名字（否则用户不知道该改哪一个）
+        let e = validate_whitelist(&["no_such_tool".into()]).unwrap_err();
+        assert!(e.contains("no_such_tool"), "{e}");
+
+        // 跨模块不变式：`preset::MINIMAL_TOOLS` 是内置 roster，必须原样合法
+        let minimal: Vec<String> = crate::preset::MINIMAL_TOOLS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(
+            validate_whitelist(&minimal).is_ok(),
+            "内置 roster 必须能原样通过校验: {minimal:?}"
+        );
+    }
+
+    /// 副本不得长回来：两个路由模块曾各持一份白名单校验与通配判定，
+    /// 拒绝文案已在两处漂移（一处列 4 个条件性内置工具与 `mcp__*` 示例、另一处只列 2 个），
+    /// 而它们的测试都只断言「含非法名”——这类漂移不会变红。
+    ///
+    /// 判据只能是「实现只许有一处”，不能指望体积扫描：
+    /// 两份实现各 ~30 行，短于 `dupfind -MinLines 12` 的窗口也照旧能躲过（实测两处副本
+    /// 长期共存）。
+    ///
+    /// 反向对照：把 `fn wildcard_prefix(` 塞回任一路由文件——本用例即红。
+    #[test]
+    fn 白名单校验与通配判定不得再长出副本() {
+        for (path, src) in [
+            (
+                "routes/modes_admin.rs",
+                include_str!("routes/modes_admin.rs"),
+            ),
+            (
+                "routes/agents_admin.rs",
+                include_str!("routes/agents_admin.rs"),
+            ),
+        ] {
+            for local in [
+                "fn validate_tools(",
+                "fn wildcard_prefix(",
+                "fn is_external_wildcard(",
+            ] {
+                assert!(
+                    !src.contains(local),
+                    "{path} 里又出现了本地方案 {local}——判据已收敛到 tool_catalog，请改调它"
+                );
+            }
+        }
+        // 正面对照：共享实现就在本模块（否则上面的断言在“到处都没有”时也会绿）
+        let here = include_str!("tool_catalog.rs");
+        assert!(here.contains("pub fn validate_whitelist("));
+        assert!(here.contains("pub fn wildcard_prefix("));
     }
 
     /// 协议工具名由工具定义推出，且不得与工具目录重叠（重叠会让白名单校验的并集失真）。

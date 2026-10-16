@@ -245,65 +245,6 @@ fn check_name(name: &str) -> Result<(), String> {
     ))
 }
 
-/// 校验工具白名单项。
-///
-/// 与模式侧（`modes_admin::validate_tools`）**同口径**：内置名必须命中工具目录 ∪ 协议名，
-/// 外部工具放行 `mcp__` / `ex__` 前缀，并支持**外部来源前缀通配**（`mcp__github__*`）。
-///
-/// 为什么这里也支持通配：子代理的 `tools` 是**真门禁**（子代理的 `run_exec` 按它裁剪），
-/// 而它与模式白名单在界面上是同一个控件形态（同一份工具清单、同一组复选框）。
-/// 两处语法不同会让用户写出「在模式里合法、在子代理里 400」的同一串字符。
-fn validate_tools(tools: &[String]) -> Result<(), String> {
-    let mut known = crate::tool_catalog::catalog_names();
-    known.extend(crate::tool_catalog::protocol_names());
-    let mut bad: Vec<&str> = Vec::new();
-    for t in tools {
-        let name = t.trim();
-        if name.is_empty() {
-            bad.push(t);
-            continue;
-        }
-        if name.contains(crate::tools::restriction::WILDCARD_SUFFIX) {
-            if !is_external_wildcard(name) {
-                bad.push(t);
-            }
-            continue;
-        }
-        if name.starts_with(crate::mcp::TOOL_PREFIX)
-            || name.starts_with(crate::plugins::TOOL_PREFIX)
-        {
-            continue;
-        }
-        if !known.iter().any(|k| k == name) {
-            bad.push(t);
-        }
-    }
-    if bad.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "含未知工具名: {}。内置工具只允许列内置与条件性内置工具（如 read_file / search_code / \
-         run_command）；外部工具接受 mcp__<server>__<tool> / ex__<plugin>__<tool>，\
-         也接受在其后写 `*` 表示整个 server / 整个插件（如 mcp__github__*：对端新增的工具自动覆盖）",
-        bad.join("、")
-    ))
-}
-
-/// 通配项是否合法（形态与 `modes_admin::wildcard_prefix` **逐字同判据**）。
-///
-/// 抽成独立函数而不是调 `modes_admin`：那个是私有函数且语义上属于「模式写入」。
-/// 两处必须同时改——判据分叉的后果是「同一个字符串在模式里能存、在子代理里 400」。
-fn is_external_wildcard(name: &str) -> bool {
-    let star = crate::tools::restriction::WILDCARD_SUFFIX;
-    let Some(prefix) = name.strip_suffix(star) else {
-        return false;
-    };
-    if prefix.is_empty() || prefix.contains(star) {
-        return false;
-    }
-    prefix.starts_with(crate::mcp::TOOL_PREFIX) || prefix.starts_with(crate::plugins::TOOL_PREFIX)
-}
-
 /// `GET /api/agents/:name/effective?cwd=|session_id=` —— **子代理类型生效预览**。
 ///
 /// 回答：「派给这个类型一个任务时，它实际能调用哪些工具？」
@@ -562,7 +503,7 @@ pub(super) async fn put_agent(
         );
     }
     let tools = req.tools.unwrap_or_default();
-    if let Err(msg) = validate_tools(&tools) {
+    if let Err(msg) = crate::tool_catalog::validate_whitelist(&tools) {
         return bad_request(msg);
     }
     let body = match crate::agents::render_agent_file(

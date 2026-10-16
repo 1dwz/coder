@@ -1096,32 +1096,48 @@ async fn put写到全局层且不污染工作区() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
-/// 工具建议的校验必须与模式侧**同口径**：`mcp__<server>__*` 通配两处都收，
-/// `read_*` / 纯 `*` / 中间星号两处都拒。
+/// 路由层必须真的接上白名单校验：合法名（含外部通配）→ 200，非法名 → 400。
 ///
-/// 反向对照：把 `is_external_wildcard` 改成恒 `true`，「内置开通配必须拒」那组即红。
-#[test]
-fn 工具建议的通配项与模式同口径() {
+/// 判据本身（`read_*` / 纯 `*` / 中间星号…）在 `tool_catalog::validate_whitelist` 里
+/// **只测一次**；本用例测的是「PUT 这条路径确实调了它」——两件事分开。
+///
+/// `instructions` 必须非空：空正文会在**工具校验之前**就被 400 拦下，
+/// 否则两组断言都会因同一个无关原因变红，非法那组实际上没验到工具校验（假绿）。
+///
+/// 反向对照：把 `put_agent` 里的 `validate_whitelist` 调用删掉，非法那组即红。
+#[tokio::test]
+async fn 非法工具名在路由层被拒() {
+    let ws = tmp_ws("tools-400");
+    let cwd = ws.to_str().unwrap().to_string();
+    std::fs::create_dir_all(Path::new(&cwd).join(AGENTS_DIR)).unwrap();
+    let body = |tools: Vec<String>| AgentPut {
+        instructions: Some("x".into()),
+        tools: Some(tools),
+        ..put_of(&cwd)
+    };
+
     for ok in [
-        "read_file",
-        "search_code",
-        "mcp__github__list_issues",
-        "mcp__github__*",
-        "ex__demo__*",
-        "mcp__*",
-        "ex__*",
+        vec!["read_file".to_string()],
+        vec!["mcp__github__*".to_string(), "read_file".to_string()],
     ] {
-        assert!(
-            validate_tools(&[ok.to_string()]).is_ok(),
-            "应当接受的工具名被拒: {ok}"
+        let res = put_agent(AxumPath("tools-type".to_string()), Json(body(ok.clone()))).await;
+        assert_eq!(res.status(), StatusCode::OK, "合法工具名被拒: {ok:?}");
+    }
+    for bad in [
+        vec!["read_*".to_string()],       // 内置是封闭集合，不通配
+        vec!["*".to_string()],            // 表达「不限制」要用 tools 缺省
+        vec!["mcp__*__x".to_string()],    // 星号在中间：语义不唯一
+        vec!["no_such_tool".to_string()], // 未知内置名
+        vec!["".to_string()],             // 空名字
+    ] {
+        let res = put_agent(AxumPath("tools-type".to_string()), Json(body(bad.clone()))).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "非法工具名被放行: {bad:?}"
         );
     }
-    for bad in ["read_*", "*", "mcp__*__x", "unknown__*", "no_such_tool", ""] {
-        assert!(
-            validate_tools(&[bad.to_string()]).is_err(),
-            "应当拒绝的工具名被放行: {bad}"
-        );
-    }
+    let _ = std::fs::remove_dir_all(&ws);
 }
 
 /// frontmatter 注入面：含换行的值不得顶出新键。
