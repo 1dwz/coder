@@ -364,6 +364,59 @@ fn tool_resp(id: &str) -> ChatMessage {
     }
 }
 
+/// 假上游的 `LlmConfig`：默认一条「本地 mock、无鉴权、极小窗口」的配置。
+///
+/// 为什么有它：本文件里同一份 8 字段字面量出现过 3 次，各处的**唯一**差别是
+/// `context_window`（用例按需要把窗口调到「溢出会真的丢历史」的档位）。
+/// 逐处铺开时，加一个字段要同时改 3 处，而漏改的那处不会编译失败——
+/// 它会静默用上旧默认值（`LlmConfig` 的字段大多可 `Default` 语义地取值）。
+fn mock_cfg(session_id: &str, context_window: u64) -> LlmConfig {
+    LlmConfig {
+        base_url: String::new(),
+        api_key: String::new(),
+        model: "mock".into(),
+        context_window,
+        max_tokens: 0,
+        vision: false,
+        session_id: session_id.into(),
+        thinking: crate::thinking::Plan::follow(),
+    }
+}
+
+/// 一条纯文本消息（本文件里原先是一份逐字相同的 `mk` 闭包，抄了 3 份）。
+fn mk_msg(role: &str, content: &str) -> ChatMessage {
+    ChatMessage {
+        role: role.into(),
+        content: Some(content.into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }
+}
+
+/// 假上游脚本：模型先调一次 `ask_user_question`，拿到回答后用 `finish_text` 收尾。
+///
+/// 两个用例只在这句收尾正文上不同（其余 14 行逐字相同），因此把脚本抽到这里。
+fn ask_script(finish_text: &str) -> Vec<String> {
+    vec![
+        sse_tool_call_id(
+            "call_ask",
+            "ask_user_question",
+            serde_json::json!({
+                "questions": [{
+                    "question": "用哪种鉴权？",
+                    "header": "鉴权",
+                    "options": [
+                        {"label": "Cookie", "description": "浏览器自动携带"},
+                        {"label": "Bearer", "description": "需要显式带上头"}
+                    ]
+                }]
+            }),
+        ),
+        sse_finish_task(None, finish_text),
+    ]
+}
+
 fn user_msg(s: &str) -> ChatMessage {
     ChatMessage {
         role: "user".into(),
@@ -3573,7 +3626,7 @@ async fn 并行批次图片消息追加在全部tool结果之后() {
 /// 活动上下文，而重试拿到的还是同一个 401 —— 代价付了，收益为零。
 #[tokio::test]
 async fn 非溢出错误只报错不动上下文() {
-    use crate::llm::{LlmConfig, LlmError};
+    use crate::llm::LlmError;
 
     let (state, dir) = test_state("recover-auth-error");
     let db = state.db.clone();
@@ -3602,27 +3655,11 @@ async fn 非溢出错误只报错不动上下文() {
         .unwrap();
     let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
 
-    let cfg = LlmConfig {
-        base_url: String::new(),
-        api_key: String::new(),
-        model: "mock".into(),
-        context_window: 1000,
-        max_tokens: 0,
-        vision: false,
-        session_id: sid.clone(),
-        thinking: crate::thinking::Plan::follow(),
-    };
-    let mk = |role: &str, content: &str| crate::llm::ChatMessage {
-        role: role.into(),
-        content: Some(content.into()),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-    };
+    let cfg = mock_cfg(&sid, 1000);
     let mut messages = vec![
-        mk("system", "S"),
-        mk("user", "第一轮问题"),
-        mk("assistant", "第一轮回答"),
+        mk_msg("system", "S"),
+        mk_msg("user", "第一轮问题"),
+        mk_msg("assistant", "第一轮回答"),
     ];
     let mut ids = vec![None, Some(msg_ids[0]), Some(msg_ids[1])];
     let mut budget = crate::agent::compaction::RecoveryBudget::default();
@@ -3669,7 +3706,7 @@ async fn 非溢出错误只报错不动上下文() {
 /// 这里 `base_url` 为空 → 压缩调用必失败 → 降级为硬裁剪并落库，正是「确实在动手」的证据。
 #[tokio::test]
 async fn 溢出错误仍会尝试压缩后重试() {
-    use crate::llm::{LlmConfig, LlmError};
+    use crate::llm::LlmError;
 
     let (state, dir) = test_state("recover-overflow");
     let db = state.db.clone();
@@ -3688,26 +3725,13 @@ async fn 溢出错误仍会尝试压缩后重试() {
     let run = db.create_run(&sid, "溢出时要压缩重试", None, None).unwrap();
     let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
 
-    let cfg = LlmConfig {
-        base_url: String::new(),
-        api_key: String::new(),
-        model: "mock".into(),
-        // 故意给极小的窗口：降级硬裁剪会真的丢弃历史行
-        context_window: 40,
-        max_tokens: 0,
-        vision: false,
-        session_id: sid.clone(),
-        thinking: crate::thinking::Plan::follow(),
-    };
-    let mk = |role: &str, content: &str| crate::llm::ChatMessage {
-        role: role.into(),
-        content: Some(content.into()),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-    };
+    let cfg = mock_cfg(&sid, 40);
     let long = "很长".repeat(60);
-    let mut messages = vec![mk("system", "S"), mk("user", &long), mk("user", &long)];
+    let mut messages = vec![
+        mk_msg("system", "S"),
+        mk_msg("user", &long),
+        mk_msg("user", &long),
+    ];
     let mut ids = vec![None, Some(first), None];
     let mut budget = crate::agent::compaction::RecoveryBudget::default();
 
@@ -3754,7 +3778,7 @@ async fn 溢出错误仍会尝试压缩后重试() {
 /// 反向对照：把 `RecoveryBudget` 换回单个 bool（两档共用）→ 第 ② 步立即变红。
 #[tokio::test]
 async fn 瞬时抖动不消耗溢出压缩的配额() {
-    use crate::llm::{LlmConfig, LlmError};
+    use crate::llm::LlmError;
 
     let (state, dir) = test_state("recover-budget-independent");
     let db = state.db.clone();
@@ -3773,26 +3797,13 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
     let run = db.create_run(&sid, "配额独立", None, None).unwrap();
     let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
 
-    let cfg = LlmConfig {
-        base_url: String::new(),
-        api_key: String::new(),
-        model: "mock".into(),
-        // 极小窗口：溢出时降级硬裁剪会真的丢历史（这正是「压缩那份配额」的代价）
-        context_window: 40,
-        max_tokens: 0,
-        vision: false,
-        session_id: sid.clone(),
-        thinking: crate::thinking::Plan::follow(),
-    };
-    let mk = |role: &str, content: &str| crate::llm::ChatMessage {
-        role: role.into(),
-        content: Some(content.into()),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-    };
+    let cfg = mock_cfg(&sid, 40);
     let long = "很长".repeat(60);
-    let mut messages = vec![mk("system", "S"), mk("user", &long), mk("user", &long)];
+    let mut messages = vec![
+        mk_msg("system", "S"),
+        mk_msg("user", &long),
+        mk_msg("user", &long),
+    ];
     let mut ids = vec![None, Some(first), None];
     let mut budget = crate::agent::compaction::RecoveryBudget::default();
 
@@ -4271,24 +4282,7 @@ fn 自定义模式只写角色定义时两段由宿主补齐() {
 async fn 提问工具阻塞等待回答并把回答交给模型() {
     let (state, dir) = test_state("ask-e2e");
     enable_all_tools(&dir);
-    let stub = stub_llm(vec![
-        sse_tool_call_id(
-            "call_ask",
-            "ask_user_question",
-            serde_json::json!({
-                "questions": [{
-                    "question": "用哪种鉴权？",
-                    "header": "鉴权",
-                    "options": [
-                        {"label": "Cookie", "description": "浏览器自动携带"},
-                        {"label": "Bearer", "description": "需要显式带上头"}
-                    ]
-                }]
-            }),
-        ),
-        sse_finish_task(None, "已按用户选择的 Bearer 实现"),
-    ])
-    .await;
+    let stub = stub_llm(ask_script("已按用户选择的 Bearer 实现")).await;
     point_at_stub(&state, &stub);
     let (sid, run_id) = session_with_run(&state, &dir, "帮我定一个鉴权方式");
 
@@ -4396,24 +4390,7 @@ async fn 提问工具阻塞等待回答并把回答交给模型() {
 async fn 子代理调用提问工具被明确拒绝而不是挂到超时() {
     let (state, dir) = test_state("ask-subagent-e2e");
     enable_all_tools(&dir);
-    let stub = stub_llm(vec![
-        sse_tool_call_id(
-            "call_ask",
-            "ask_user_question",
-            serde_json::json!({
-                "questions": [{
-                    "question": "用哪种鉴权？",
-                    "header": "鉴权",
-                    "options": [
-                        {"label": "Cookie", "description": "浏览器自动携带"},
-                        {"label": "Bearer", "description": "需要显式带上头"}
-                    ]
-                }]
-            }),
-        ),
-        sse_finish_task(None, "子代理已按自己的判断继续"),
-    ])
-    .await;
+    let stub = stub_llm(ask_script("子代理已按自己的判断继续")).await;
     point_at_stub(&state, &stub);
     let (sid, run_id) = session_with_run(&state, &dir, "子代理里问一句");
 

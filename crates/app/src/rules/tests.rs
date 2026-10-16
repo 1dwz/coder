@@ -410,8 +410,18 @@ fn 宪法先于工作区规则读入不被预算挤掉() {
 }
 
 /// 无宪法时**零影响**：不报错、不产生空段、其它规则的条数与正文逐字节不变。
+///
+/// **必须 pin 数据目录**（2026-10-15 补）：本用例把两次 `collect` 的**条数**拿来比较
+/// （`with.len() == without.len() + 1`），而 `collect` 还会读**全局层**
+/// （`<数据目录>/rules/`，取决于进程级 `CODER_DATA_DIR`）。两次调用之间若有别的用例
+/// 把它 Drop 回真实数据目录，第二次就会多出全局规则 → 「只应多出宪法一条」红。
+/// 实测：未 pin 时过滤跑 30 次红 2 次（约 7%），报 `left: 6, right: 4`
+/// （3 条本地 + 0 全局 vs 4 条本地 + 2 全局——正是该竞态的特征读数）。
+/// 本文件其它读全局层的用例不跨两次调用比条数，故不受影响；
+/// 判据记在 `.coder/memory/代码质量基线.md`「预览用例的间歇红」一节。
 #[test]
 fn 无宪法时零影响() {
+    let _pin = crate::test_support::pin_data_dir("rules-cst-absent");
     let ws = constitution_dir("absent");
     let without = collect(&ws);
     assert!(
