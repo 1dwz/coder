@@ -40,17 +40,10 @@ pub(super) fn resolve_query_cwd(
     state: &SharedState,
     q: &RulesQuery,
 ) -> Result<String, Box<Response>> {
-    if !q.cwd.trim().is_empty() {
-        return Ok(q.cwd.trim().to_string());
+    match resolve_query_source(state, q)? {
+        Some(cwd) => Ok(cwd),
+        None => Err(Box::new(bad_request("需要 cwd 或 session_id 参数"))),
     }
-    if !q.session_id.trim().is_empty() {
-        return match state.db.get_session(q.session_id.trim()) {
-            Ok(Some(s)) => Ok(s.cwd),
-            Ok(None) => Err(Box::new(session_not_found())),
-            Err(e) => Err(Box::new(server_err(e))),
-        };
-    }
-    Err(Box::new(bad_request("需要 cwd 或 session_id 参数")))
 }
 
 /// 同 [`resolve_query_cwd`]，但**两个来源都空不算错误**——返回空串表示「没有工作区」。
@@ -65,17 +58,29 @@ pub(super) fn resolve_query_cwd_opt(
     state: &SharedState,
     q: &RulesQuery,
 ) -> Result<String, Box<Response>> {
+    Ok(resolve_query_source(state, q)?.unwrap_or_default())
+}
+
+/// 两个入口共用的**解析主体**（唯一实现）：`cwd` → `session_id` 反查 → `None`。
+///
+/// `Ok(None)` = 两个来源都空；「空算不算错」由调用方决定——那正是两个入口唯一的差别。
+/// 抽出来的理由：这段里藏着两个**必须一致**的口径（会话不存在 = 404、DB 故障 = 5xx），
+/// 两份副本各自演进时，最容易分叉的就是错误分流（历史上有过 400/404/200 混用的前科）。
+fn resolve_query_source(
+    state: &SharedState,
+    q: &RulesQuery,
+) -> Result<Option<String>, Box<Response>> {
     if !q.cwd.trim().is_empty() {
-        return Ok(q.cwd.trim().to_string());
+        return Ok(Some(q.cwd.trim().to_string()));
     }
     if !q.session_id.trim().is_empty() {
         return match state.db.get_session(q.session_id.trim()) {
-            Ok(Some(s)) => Ok(s.cwd),
+            Ok(Some(s)) => Ok(Some(s.cwd)),
             Ok(None) => Err(Box::new(session_not_found())),
             Err(e) => Err(Box::new(server_err(e))),
         };
     }
-    Ok(String::new())
+    Ok(None)
 }
 
 /// 内部错误的统一出口：**详情只进日志，不回客户端**。
