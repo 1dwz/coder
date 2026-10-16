@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
+import { runCases } from './testRunner.mjs'
 const TOOL_CARDS = new URL('./toolCards.jsx', import.meta.url)
 const MESSAGES = new URL('./messages.jsx', import.meta.url)
 
@@ -59,15 +60,4 @@ t('未知/缺失 card 必须回落而不是报错（render 坏卡片比形态不
   assert.match(src, /generic:\s*null/, 'generic 必须映射为 null（即“不覆盖”）')
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    await fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

@@ -16,6 +16,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { groupItemsBySection, scopeNameOfItem, SECTION_KEYS, isEditableInScope, scopeViewState, itemKeyOf } from './scopeGroups.js'
 
+import { runCases } from './testRunner.mjs'
 const read = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
 
 /// 取 styles.css 里某个选择器的声明块（选择器按字面量匹配）。
@@ -186,15 +187,4 @@ t('settingsModes.jsx / settingsAgents.jsx：层呈现共用同一份组件，不
   }
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

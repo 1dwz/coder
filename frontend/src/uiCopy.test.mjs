@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { parse } from '@babel/parser'
 
+import { runCases } from './testRunner.mjs'
 const SRC = new URL('./', import.meta.url)
 const DOC = new URL('../../docs/CONFIGURATION.md', import.meta.url)
 
@@ -142,15 +143,4 @@ t('界面文案不得把 markdown 记号当正文（JSX 不解析 markdown）', 
   assert.deepEqual(bad, [], `JSX 文本里的 markdown 记号会原样显示给用户：\n${bad.join('\n')}`)
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    await fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

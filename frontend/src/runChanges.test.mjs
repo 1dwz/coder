@@ -249,6 +249,7 @@ t('子集按钮的条件是「既有被改过的、又有未变的」', () => {
 // 这里改成从 Rust 源码解析出真实集合，让不同步变成一条会 FAIL 的断言。
 import { readFileSync } from 'node:fs'
 
+import { runCases } from './testRunner.mjs'
 const SNAPSHOTS_RS = new URL('../../crates/app/src/snapshots.rs', import.meta.url)
 const CONFIG_MD = new URL('../../docs/CONFIGURATION.md', import.meta.url)
 
@@ -306,15 +307,4 @@ t('文档把每种后端 kind 都写了出来（新增 kind 不许只改代码�
   }
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    await fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

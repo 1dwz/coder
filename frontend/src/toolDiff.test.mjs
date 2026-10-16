@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict'
 import { parseChangeSets, summarize, splitLines, diffLines, compactDiff, langOf } from './toolDiff.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -143,15 +144,4 @@ t('diffLines：超长输入退化为整体删增（不退化性能）', () => {
   assert.equal(d.filter((x) => x.type === 'add').length, 901)
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

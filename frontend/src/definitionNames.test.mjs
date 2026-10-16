@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { definitionNameConflict, scopeKeyOfItem, scopeLabelOf } from './definitionNames.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -121,15 +122,4 @@ t('模板入口必须真的复制行为字段、且不复制身份字段', () =>
   assert.match(sm, /已改为从零开始新建/, '取模板失败必须如实提示，不得静默生成空正文副本')
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

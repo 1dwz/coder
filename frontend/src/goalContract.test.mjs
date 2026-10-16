@@ -18,6 +18,7 @@ import {
   isGoalTerminal,
 } from './goalCard.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -172,15 +173,4 @@ t('开启目标必须带上用户选的模式（三个环节都要真透传，�
   assert.match(reqStruct[1], /mode: Option<String>/, 'StartGoalReq 必须有 mode 字段')
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

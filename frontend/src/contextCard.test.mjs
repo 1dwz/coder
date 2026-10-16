@@ -13,6 +13,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import { parseContextNotice, contextSectionTitles } from './contextNotice.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -139,15 +140,4 @@ t('全前端不再有第二份上下文段名清单', () => {
   }
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    await fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

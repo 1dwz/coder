@@ -6,6 +6,7 @@ import {
   resolveTheme, nextQuickPref,
 } from './theme.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -55,15 +56,4 @@ t('nextQuickPref：永远给出显式的相反明暗（不返回 system）', () 
   assert.equal(nextQuickPref('dark'), 'light')
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

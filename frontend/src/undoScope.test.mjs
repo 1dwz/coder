@@ -13,6 +13,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { isUndoForSession } from './runChanges.js'
 
+import { runCases } from './testRunner.mjs'
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 // 撤销条的**渲染**已搬到线程区组件（自 App.jsx 抽出）；状态与入口仍在 App。
 // 守卫跟到文案/JSX 真正所在的那个文件：搬家当轮它会红一下，正好提醒改成新位置。
@@ -83,15 +84,4 @@ t('新建会话必须复位会话级状态（撤销条 / 撤销说明 / 排队�
   )
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

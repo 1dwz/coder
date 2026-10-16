@@ -13,6 +13,7 @@
 import assert from 'node:assert/strict'
 import { mergeServerHistoryWithInflight } from './contextHistory.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -149,15 +150,4 @@ t('服务端列表里的负 id 行仍是待生效（不得被当成已落库）'
   assert.equal(row.mid_turn, true, 'mid_turn 仍要保留')
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    await fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

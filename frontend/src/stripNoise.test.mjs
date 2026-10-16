@@ -12,6 +12,7 @@ import assert from 'node:assert/strict'
 
 import { stripNoise } from '../scripts/stripNoise.mjs'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -175,15 +176,4 @@ t('除法与路径里的 `/` 不得被当成正则（否则吃掉两个操作数
   assert.match(out, /\bc\b/)
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

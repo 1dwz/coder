@@ -27,6 +27,7 @@ import {
   SETTINGS_GROUPS, settingsItem, filterSettingsGroups,
 } from './settingsModel.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -750,15 +751,4 @@ t('draftFromSettings：只挑三个绑定值，缺失字段回落空值', () => 
   })
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

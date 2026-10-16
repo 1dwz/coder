@@ -19,6 +19,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { runCases } from './testRunner.mjs'
 const ROOT = new URL('../../', import.meta.url)
 const read = (p) => fs.readFileSync(new URL(p, ROOT), 'utf8')
 
@@ -184,14 +185,4 @@ for (const indep of CARRIERS) {
   }
 }
 
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`ok   ${name}`)
-  } catch (e) {
-    console.error(`FAIL ${name}\n${e.message}\n`)
-    process.exitCode = 1
-  }
-}
-
-if (!process.exitCode) console.log(`instructionDedup.test.mjs: ${cases.length} 项通过（阈值 ${LIMIT} 字）`)
+await runCases(cases)

@@ -7,6 +7,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
+import { runCases } from './testRunner.mjs'
 const comp = readFileSync(new URL('./composer.jsx', import.meta.url), 'utf8')
 const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8')
 const cases = []
@@ -37,15 +38,4 @@ t('菜单支持外部点击与 Escape 收起', () => {
   assert.match(comp, /if \(e\.key === 'Escape'\) setModePickerOpen\(false\)/, '缺少 Escape 收起')
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

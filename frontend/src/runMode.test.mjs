@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict'
 import { startChat, queueChat } from './api.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -81,15 +82,4 @@ t('images 缺省与 mode 同时缺省时仍能提交（老调用点不炸）', a
   assert.ok(!('mode' in b))
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    await fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

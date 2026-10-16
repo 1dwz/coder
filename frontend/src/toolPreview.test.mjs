@@ -21,6 +21,7 @@ import {
 } from './toolsCatalog.js'
 import { classifyEntry, isWildcardEntry, WILDCARD_SUFFIX, wildcardPrefix } from './modeEditor.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -371,15 +372,4 @@ t('两个分区的指令预览作废口径必须一致（否则一侧留下陈�
   )
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

@@ -14,6 +14,7 @@ import {
   compactTooltip, isCompactNoteForSession, compactNoteText,
 } from './compactContext.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -239,15 +240,4 @@ t('压缩走后端同一个 compact 端点，预览用 GET、执行用 POST', ()
   assert.match(preview[1], /encodeURIComponent/)
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    await fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

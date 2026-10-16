@@ -17,6 +17,7 @@ import {
   blockedCardSubtitle, goalTitle, goalStopReason, validateGoalInput,
 } from './goalCard.js'
 
+import { runCases } from './testRunner.mjs'
 /// 去掉注释后再断言：否则注释里提到的字样会让断言假绿（实测过：
 /// `toolCards.jsx` 的注释里就写着 `finish_goal`）。
 function stripComments(src) {
@@ -326,15 +327,4 @@ t('【P1】恢复按钮接线：目标条→线程区→状态机→API 四层�
   assert.match(thread, /resuming=\{goalCtl\.resuming\}/, '线程区必须把恢复在途状态传下去')
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

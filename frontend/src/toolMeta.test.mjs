@@ -16,6 +16,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -184,18 +185,4 @@ t('TOOL_META 里有参数的条目必须声明 key（否则摘要恒为空）', 
 
 // ---- 反向对照锚点：把上面 TOOL_META 里任意一行删掉，第一条用例必须变红 ----
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    await fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(
-  `  （名单来源：${service ? `${service.base}/api/tools（${service.list.length} 个）` : 'Rust 源码'}）`,
-)
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

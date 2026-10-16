@@ -17,6 +17,7 @@ import {
   hasAnswer, buildSubmission, buildDecline, summarizeAnswers,
 } from './askCard.js'
 
+import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
@@ -145,15 +146,4 @@ t('工具卡必须真的接上本模块（否则卡片永远不会出现）', ()
   assert.match(api, new RegExp(`export const ${submitFn}`), '封装必须以该名字导出')
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

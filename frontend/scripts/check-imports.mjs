@@ -100,12 +100,29 @@ if (problems + unregistered > 0) process.exit(1)
 // 实测（2026-10-15）：`modeEditor.test.mjs` 的执行器在文件中间，其后写着两条
 // `modesPayloadRows` 用例，**长期为空**；把执行器搬到末尾后用例数 42 → 45。
 // 这类失效没有任何运行时症状，只能靠静态检查发现。
-// 判据：执行器（`for (const [name, fn] of cases)`）之后不得再有 `t(` 注册。
+//
+// 判据分两代（2026-10-15 起两代并存，因为迁移是逐文件的）：
+//  ① **未迁移**的文件：本地执行器 `for (const [name, fn] of cases) {` 之后不得再有 `t(` 注册；
+//  ② **已迁移**（import `testRunner.mjs` 的 runCases）：`await runCases(cases)` 之后
+//     不得再有 `t(` 注册——`runCases` 末尾就是 `process.exit`，它后面注册的用例永不执行。
+//     少了这一条，33 个文件会**集体**回到「跑过了 vs 看起来在跑」的盲区：
+//     迁移把每处 12 行的执行器折成一行之后，旧判据一个字都匹配不到，于是**静默失效**。
+const RUNNER_PATTERNS = [
+  /for \(const \[name, fn\] of cases\)/,   // 本地执行器（未迁移）
+  /^\s*(?:await\s+)?runCases\(cases\)/,    // 共享执行器（已迁移）
+]
 let orphanCases = 0
 if (dir === 'src') {
   for (const f of files.filter((x) => /\.(test|e2e)\.mjs$/.test(x))) {
     const lines = fs.readFileSync(path.join(dir, f), 'utf8').split(/\r?\n/)
-    const runnerAt = lines.findIndex((l) => /for \(const \[name, fn\] of cases\)/.test(l))
+    let runnerAt = -1
+    for (const re of RUNNER_PATTERNS) {
+      const at = lines.findIndex((l) => re.test(l))
+      if (at >= 0) {
+        runnerAt = at
+        break
+      }
+    }
     if (runnerAt < 0) continue
     const after = lines.slice(runnerAt).filter((l) => /^\s*t\(/.test(l))
     if (after.length) {
@@ -118,6 +135,21 @@ if (dir === 'src') {
   }
 }
 if (orphanCases > 0) process.exit(1)
+
+// 迁移完成度：用 `cases` 循环风格的文件必须已经 import 共享执行器，
+// 否则「两份执行器并存」会一直留在仓里（而那正是本次要消除的重复）。
+// 判据：凡是引用 `cases` 的文件，要么用 runCases，要么连一份本地执行器都没有
+//       （后者是「自带 ok() 助手」的另一种形态，语义不同、不属本批）。
+let halfMigrated = 0
+if (dir === 'src') {
+  for (const f of files.filter((x) => /\.(test|e2e)\.mjs$/.test(x))) {
+    const t = fs.readFileSync(path.join(dir, f), 'utf8')
+    if (!/for \(const \[name, fn\] of cases\)/.test(t)) continue
+    console.error(`LEGACY-RUNNER  ${f}  仍是一份本地 cases 执行器 —— 请改调 testRunner.mjs 的 runCases`)
+    halfMigrated++
+  }
+}
+if (halfMigrated > 0) process.exit(1)
 
 // 铁律 4 的门禁：测试文件**不得抄一份被测实现**。
 // 判据（两条，都按函数名比对）：

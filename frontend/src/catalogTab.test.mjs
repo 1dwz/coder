@@ -15,6 +15,7 @@ import { splitTools, groupExternalTools, wildcardForGroup, groupToolNames } from
 import { isWildcardEntry } from './modeEditor.js'
 import { SETTINGS_GROUPS, settingsItem } from './settingsModel.js'
 
+import { runCases } from './testRunner.mjs'
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 const SIDEBAR = readFileSync(new URL('./sidebar.jsx', import.meta.url), 'utf8')
 const CATALOG = readFileSync(new URL('./settingsCatalog.jsx', import.meta.url), 'utf8')
@@ -345,15 +346,4 @@ t('窄屏下清单不得横向溢出（折叠头与条目都是块级，不产�
   assert.match(spread[1], /overflow-wrap: anywhere/)
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`FAIL  ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)

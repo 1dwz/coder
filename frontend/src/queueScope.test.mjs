@@ -17,6 +17,7 @@ import { stripNoise } from '../scripts/stripNoise.mjs'
 import { EMPTY_QUEUE, queueFor, isQueueForSession } from './queueState.js'
 import { updateQueuedChat } from './api.js'
 
+import { runCases } from './testRunner.mjs'
 const APP_RAW = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 // 队列条的**渲染**已搬到线程区组件（自 App.jsx 抽出）；状态、拉取与提交仍在 App。
 // 渲染侧的断言改读 threadPane.jsx —— 按文件名写死 App.jsx 的守卫在拆分当轮会整片变红。
@@ -170,15 +171,4 @@ t('编辑接口的请求形状：PATCH + 只带 content（不夹带 mode）', as
   )
 })
 
-let failed = 0
-for (const [name, fn] of cases) {
-  try {
-    await fn()
-    console.log(`  ok  ${name}`)
-  } catch (e) {
-    failed++
-    console.error(`  FAIL ${name}\n      ${e.message}`)
-  }
-}
-console.log(failed ? `\n${failed} 个用例失败` : `\n全部 ${cases.length} 个用例通过`)
-process.exit(failed ? 1 : 0)
+await runCases(cases)
