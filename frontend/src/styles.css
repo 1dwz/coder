@@ -487,7 +487,7 @@ body {
 .conclusion-head:hover { background: var(--panel-2); }
 .conclusion-head .ico { width: 18px; height: 18px; display: grid; place-items: center; color: var(--ok); }
 .conclusion-head .label { color: var(--text); font-weight: 600; font-size: 13px; }
-.conclusion-head .meta { margin-left: auto; color: var(--text-faint); font-size: 11.5px; }
+.conclusion-head .meta { color: var(--text-faint); font-size: 11.5px; }
 .conclusion-head .chev { margin-left: 4px; transition: transform .18s; color: var(--text-faint); display: inline-flex; }
 /* 截断徽标：摘要超过后端上限时必须**看得见**。旧实现让尾部静默消失，
    用户只能看到一张明显少了一截的卡却查不到原因。 */
