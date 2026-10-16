@@ -66,7 +66,10 @@
 | B4 | `goal/tests.rs` 的 18 处 `Goal` 字面量（原估 7 处插入样板） | 2022 → 1770 行 | ✅ **本轮已完成**（`mk_goal` + 结构体更新语法；46 passed 与基线同数） | — |
 | B5 | `.tmp/` 61.3 MB 过程产物 | 401 文件 | ✅ **本轮已完成**（→ 0.04 MB / 17 文件；判据脚本保留） | — |
 | B6 | 1 条 CSS 死声明（`.conclusion-head .meta` 的 `margin-left`） | 1 行 | ⏳ 未做——需真实浏览器复核排版，收益 1 行 | 低（需浏览器） |
-| B7 | `settingsAgents.jsx ⇄ settingsModes.jsx` 132 行相似 | 132 行 | **不做**：两个分区的相似来自共用控件形态，抽取会把可独立演进的分区耦合起来（现存 9 块重复即它） | 高（收益低） |
+| B7 | `settingsAgents.jsx ⇄ settingsModes.jsx` 的相似段 | 本期已从 9 块降到 6 块 | ✅ **本轮已部分处理**：共用件（`ConfirmDeleteRow` / `NoMatchHint`）已抽出；**剩下 6 块是 JSX 结构碎片**（同一段 JSX 的两个调用点 + 闭合标签），见下方定论 | — |
+| B10 | `agent/tests.rs` 的 3 处 `try_recover` 调用 | 11 行 × 3 | ✅ **本轮已完成**（宏 `recover!`；闭包版本撞生命周期，已记录教训） | — |
+| B11 | 悬空引用扫描 | 全仓 | ✅ **本轮已完成**（删掉 §94 与 D6 考古引用；其余 4 个章节号逐个核实有效） | — |
+| B12 | 剩余 6 块 JSX 结构碎片 + `goal/mod.rs` SQL params | — | ⏳ **定论：不做**（判据见下方） | — |
 | B8 | `agent/tests.rs` 三簇装配块（本轮新识别并已处理） | 5433 行 | ✅ **本轮已完成**（`mock_cfg` / `mk_msg` / `ask_script`） | — |
 
 ---
@@ -156,7 +159,34 @@
 
 重复块 34 → **26**；`pwsh ./check.ps1` 6/6（Rust 测试 988 passed）；提交 `439065f`。
 
-### 判据脚本的去留（第二轮）
+### B12 剩余 6 块 JSX 结构碎片与 SQL params：定论为「不做」
+
+重复块从 78 降到 13 后，剩下的 13 块全部归入两类，逐类定论如下：
+
+**① JSX 结构碎片（6 块）**：`settingsAgents.jsx` 与 `settingsModes.jsx` 里同一段 JSX 的
+两个调用点与闭合标签（`{confirmRow === rowKey && (` / `onCancel={() => setConfirmRow(null)}` /
+`)}` / `</React.Fragment>` 等）。**实质内容已经收口**（`ConfirmDeleteRow` / `NoMatchHint` 共享件），
+剩下的是「调用同一个共享件的两处代码长得像」——那是用途决定的，不是冗余。
+按 `skills.md` 原则 4，为消除这几行去抽一个「列表渲染器」，会把两个可独立演进的分区绑在一起
+（而这两个分区已经因共享骨架 `settingsSplit.jsx` 耦合过一次，不该再叠一层）。
+
+**② `goal/mod.rs` 的 SQL params（4 块）**：`db_insert_goal` 与 `db_save_goal` 的
+`rusqlite::params![...]` 列表（`g.status, g.turns as i64, ...`）。两处**列集合本就不同**
+（INSERT 有 `created_at`、UPDATE 没有；UPDATE 多一个 `WHERE id=?1` 的编号偏移）。
+抽共享列表会让「哪个 `?n` 对应哪一列」从「跟列名逐行对齐」变成「两处共用的下标偏移」，
+**可核对性反而下降**；而这是持久层，改错的代价是数据写歪。
+
+**③ `finishCard.test.mjs` / `markdownCache.test.mjs` 各 1 块**：两文件开头
+`let passed = 0 / let failed = 0` 各两行——那是它们自带的 `ok()`/`test()` 助手（语义与本轮
+统一掉的 `cases` 循环不同：这两个是「失败即刻崩」或「逐条自报」，合并会改行为）。
+
+**④ `agent/tests.rs` 的 2 块**：`let db = state.db.clone(); let sid = db.create_session(...)`
+两行样板（两个用例各自初始化）。两行、无隐含规则、两处的后续步骤不同——
+抽它只是把两行换成一行调用，收益低于新增一层间接的阅读成本。
+
+**结论**：13 块已逐块给出「为什么留」的判据；本轮不再有「有机器判据支撑且收益为正」的清理目标。
+
+### 判据脚本的去留（第三轮）
 
 保留：`dupfind.ps1` / `dupfind-all.ps1` / `probe_*.py|mjs` / `b4_goal_fixture.py` / `b1_*.mjs`。
 一次性注入与改文件脚本全删（含上轮留下的 `*.bak`——它们已不再需要）。

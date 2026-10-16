@@ -32,7 +32,10 @@
 | A2 | 通配项形态判定只有一处实现 | `fn wildcard_prefix` 只在 `tool_catalog.rs`；`agents_admin.rs` 的 `is_external_wildcard` 已删 | ✅ 已通过（T001） |
 | A3 | 副本不得长回来 | `tool_catalog::tests::白名单校验与通配判定不得再长出副本`；反向对照：塞回副本 → 该用例红（退出码 101） | ✅ 已通过（T001） |
 | A4 | 行为不变（同一输入同一结果） | `cargo test -p app --bins routes::` = 100 passed；`tool_catalog::` = 18 passed；`pwsh ./check.ps1` 6/6 | ✅ 已通过 |
-| A5 | 跨位置重复块相对基线不新增 | `dupfind -MinLines 12`：**78 → 67**（T001/B2/B3）→ **58**（B4）→ **45**（B1）→ **34**（agent/tests 装配块）→ **26**（finish/goal 抽取骨架） | ✅ 降至基线的 1.9 倍（原为 5.6 倍） |
+| A5 | 跨位置重复块相对基线不新增 | `dupfind -MinLines 12`：**78 → 67 → 58 → 45 → 34 → 26 → 21 → 14 → 13**；剩余 13 块逐块定论（B12） | ✅ 降至基线的 0.9 倍 |
+| A10 | 跨端事件契约有守卫 | `streamContract.test.mjs` 读 Rust 宏断言 payload 键名；反向对照 4 组全通过 | ✅ 已通过（本轮新增，原为**零守卫**） |
+| A11 | 前端「请求 helper 已漂移」的重复 | `routes/tests.rs` 两处 `get` 闭包一处裸 `unwrap`、一处给响应体全文 → 收敛到 `get_json` | ✅ 已通过 |
+| A12 | 注释悬空引用 | 全仓 `§N` 计数：5 个不同编号，逐个核实后 4 个有效；删掉唯一悬空的 `§94` 与 D6 考古引用 | ✅ 已通过 |
 | A6 | 前端测试样板收敛 | 38 个文件改为 `await runCases(cases)`；`ok` 行数 930 与基线逐条一致；守卫两代判据并存 + `LEGACY-RUNNER`；反向对照三组全通过 | ✅ 已通过（B1） |
 | A7 | 全量门禁绿 | 最后一轮 `pwsh ./check.ps1` 连跑两次均退出码 0（6/6），`987 passed; 0 failed; 5 ignored` | ✅ 已通过 |
 | A8 | `.tmp/` 过程产物清理 | 61.3 MB / 401 文件 → 0.04 MB / 17 文件（保留判据脚本）；`git status` 干净、线上数据目录未触碰 | ✅ 已通过（B5） |
@@ -50,6 +53,10 @@ t1. 把 `fn wildcard_prefix(...)` 塞回 `routes/modes_admin.rs` → `cargo test
 7. `last_tool_result` 共享骨架三组对照：`break`→`continue`（取消本轮边界）**修前不变红、修后由新用例抓住**；
    反向扫描改正向 → 3 条红；去掉 `finished` 判据 → 多条红。
    ——第 7 组是本轮最有价值的一条：它证明「抽公共实现前先跑反向对照」能直接暴露**测试缺口**。
+8. `streamContract.test.mjs` 四组对照：text 块 `content`→`text` / reasoning 块 `content`→`text` /
+   `elapsed_ms`→`ms` → 各自变红（退出码 1）；还原后退出码 0。
+9. 设置页共享件五组对照：去掉 `disabled={deleting}` / 「取消」不接回调 / 「清除筛选」不接回调 /
+   分区不自拼确认块 → 各自变红；还原后退出码 0。
 
 ## 需求条目
 
