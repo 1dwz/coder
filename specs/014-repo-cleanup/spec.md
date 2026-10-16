@@ -28,13 +28,22 @@
 
 | # | 场景 | 判据 | 现状 |
 |---|---|---|---|
-| A1 | 工具名白名单校验只有一处实现 | 全仓 `grep "fn validate_tools"` 命中 **0** 次（改为共享函数调用），且两处路由的拒绝**文案逐字相同** | ⏳ |
-| A2 | 通配项形态判定只有一处实现 | 全仓 `grep "fn wildcard_prefix\|fn is_external_wildcard"` 只在 `tool_catalog.rs` 命中 | ⏳ |
-| A3 | 副本不得长回来 | 新增静态断言：两个 `routes/*_admin.rs` 源码里不得出现 `fn validate_tools` / `fn wildcard_prefix` / `fn is_external_wildcard`；反向对照实测变红 | ⏳ |
-| A4 | 行为不变（同一输入同一结果） | 既有 6 个用例（`协议工具与脚本白名单都能通过校验`、`通配项只认外部来源前缀`、`工具建议的通配项与模式同口径` 等）**不改断言语义**地全过 | ⏳ |
-| A5 | 跨位置重复块相对基线不新增 | `dupfind.ps1 -MinLines 12` 块数 ≤ 78，且生产代码（非测试文件）块数**下降** | ⏳ |
-| A6 | 前端测试样板收敛（T004） | 41 个测试文件的执行器样板只剩一处实现；`check-imports.mjs` 的 ORPHAN 守卫**仍真的会红**（反向对照） | ⏳ |
-| A7 | 全量门禁绿 | `pwsh ./check.ps1` 退出码 0（6/6） | ⏳ |
+| A1 | 工具名白名单校验只有一处实现 | 全仓 `search_code "fn validate_tools"` → 0 命中；两处路由改调 `tool_catalog::validate_whitelist` | ✅ 已通过 |
+| A2 | 通配项形态判定只有一处实现 | `fn wildcard_prefix` 只在 `tool_catalog.rs`；`agents_admin.rs` 的 `is_external_wildcard` 已删 | ✅ 已通过 |
+| A3 | 副本不得长回来 | `tool_catalog::tests::白名单校验与通配判定不得再长出副本`；反向对照：塞回副本 → 该用例红（退出码 101，报错信息 `routes/modes_admin.rs 里又出现了本地方案 fn wildcard_prefix(`） | ✅ 已通过 |
+| A4 | 行为不变（同一输入同一结果） | `cargo test -p app --bins routes::` = 100 passed / 0 failed；`tool_catalog::` = 18 passed；`pwsh ./check.ps1` 6/6 | ✅ 已通过 |
+| A5 | 跨位置重复块相对基线不新增 | `pwsh .tmp/dupfind.ps1 -MinLines 12`：**78 → 72 块**；`agents_admin ⇄ modes_admin` 那组重复块归零（`Select-String agents_admin` 无命中） | ✅ 已通过 |
+| A6 | 前端测试样板收敛（T004） | — | ⏭ 推至后续批次（B1） |
+| A7 | 全量门禁绿 | `pwsh ./check.ps1` 退出码 0（6/6，首次跑红在 rustfmt，已 `cargo fmt --all` 修正后复跑绿） | ✅ 已通过 |
+
+### 反向对照实测记录（宪法 V）
+
+t1. 把 `fn wildcard_prefix(...)` 塞回 `routes/modes_admin.rs` → `cargo test -p app --bins tool_catalog::tests::白名单校验与通配判定不得再长出副本` **FAILED**（退出码 101）；
+   还原后与备份逐字相同、18 项复绿。
+2. 摘掉 `put_agent` 里的 `crate::tool_catalog::validate_whitelist(&tools)` 调用 → `routes::agents_admin::tests::非法工具名在路由层被拒` **FAILED**
+   （`非法工具名被放行: ["read_*"]`，实得 200、期望 400）；还原后 `routes::` 100 项全绿。
+3. 写路由用例时踩过一个「两种状态都失败」的坑：`instructions` 为空会在工具校验**之前**返回 400，
+   于是合法组与非法组都红。用法已写进该用例的文档注释。
 
 ## 需求条目
 
