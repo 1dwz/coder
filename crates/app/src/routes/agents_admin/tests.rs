@@ -7,6 +7,9 @@
 
 use super::*;
 
+/// 仅测试用：生产路径由 `resolve_write_target` 内部调用它（本文件直接测那两个校验函数的拒绝分支）。
+use crate::routes::respond::require_cwd;
+
 fn tmp_ws(tag: &str) -> PathBuf {
     crate::test_support::fresh_temp_dir(&format!("agents-admin-{tag}"))
 }
@@ -1041,15 +1044,18 @@ fn scope解析与缺省() {
     let dir = tmp_ws("scope");
     let cwd = dir.to_str().unwrap().to_string();
     for raw in [None, Some(""), Some("  "), Some("project")] {
-        let t = resolve_target(raw, Some(&cwd)).unwrap();
+        let t = resolve_write_target(raw, Some(&cwd), "子代理").unwrap();
         assert_eq!(t, Target::Project(cwd.clone()), "缺省必须落到项目级");
         assert_eq!(t.source_label(), "workspace");
     }
-    assert!(resolve_target(None, None).is_err(), "项目级缺 cwd 必须拒");
-    let t = resolve_target(Some("global"), None).unwrap();
+    assert!(
+        resolve_write_target(None, None, "子代理").is_err(),
+        "项目级缺 cwd 必须拒"
+    );
+    let t = resolve_write_target(Some("global"), None, "子代理").unwrap();
     assert_eq!(t, Target::Global);
     assert_eq!(t.source_label(), "global");
-    let e = resolve_target(Some("workspace"), Some(&cwd)).unwrap_err();
+    let e = resolve_write_target(Some("workspace"), Some(&cwd), "子代理").unwrap_err();
     assert!(e.contains("scope"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -42,60 +42,12 @@ use serde::Deserialize;
 
 use crate::agents::{AgentOrigin, AGENTS_DIR, PER_AGENT_PROMPT_MAX_BYTES};
 
-use super::respond::{bad_request, error_response};
+use super::respond::{bad_request, error_response, resolve_write_target, Target};
 use super::RulesQuery;
 
 /// 定义文件扩展名 / 临时文件后缀（与模式同一手法）。
 const AGENT_EXT: &str = "md";
 const TMP_SUFFIX: &str = ".md.tmp";
-
-/// 写请求的作用域解析结果：一层定义文件的落点。
-///
-/// 与 `modes_admin::Target` 同构：`cwd` 只有项目级才需要，放进 enum 让「全局层要求 cwd」
-/// 这种不变量由类型表达。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Target {
-    Project(String),
-    Global,
-}
-
-impl Target {
-    fn scope_label(&self) -> &'static str {
-        match self {
-            Target::Project(_) => "project",
-            Target::Global => "global",
-        }
-    }
-
-    /// 对外 `source` 字面值（与 [`AgentOrigin::label`] 同口径：项目级 = `workspace` 是历史字面值）。
-    fn source_label(&self) -> &'static str {
-        match self {
-            Target::Project(_) => AgentOrigin::Project.label(),
-            Target::Global => AgentOrigin::Global.label(),
-        }
-    }
-
-    /// 回执里回填清单用的 `cwd`：全局写不依赖 cwd。
-    fn cwd_for_payload(&self) -> String {
-        match self {
-            Target::Project(cwd) => cwd.clone(),
-            Target::Global => String::new(),
-        }
-    }
-}
-
-/// 解析并校验作用域。缺省 = 项目级（与 `modes_admin` 一致，老客户端不带 `scope` 行为不变）。
-fn resolve_target(raw_scope: Option<&str>, raw_cwd: Option<&str>) -> Result<Target, String> {
-    let scope = raw_scope.unwrap_or("").trim();
-    match scope {
-        "" | "project" => Ok(Target::Project(require_cwd(raw_cwd)?)),
-        "global" => Ok(Target::Global),
-        other => Err(format!(
-            "未知 scope {other:?}：只允许 \"project\"（写当前工作区 {AGENTS_DIR}/）或 \
-             \"global\"（写全局 <数据目录>/agents/）"
-        )),
-    }
-}
 
 /// 从查询参数解析出**要操作哪一层**——`scope=global` 时**不要 cwd**。
 ///
@@ -110,27 +62,8 @@ fn target_of(state: &crate::state::SharedState, q: &AgentQuery) -> Result<Target
         return Ok(Target::Global);
     }
     let cwd = cwd_of(state, q)?;
-    resolve_target(q.scope.as_deref(), Some(cwd.as_str())).map_err(|m| Box::new(bad_request(m)))
-}
-
-/// 归一并校验项目级的 `cwd`：空 / 目录不存在 → 文案（由调用方转 400）。
-///
-/// 拒绝而不是回落默认：写一个不存在的目录只会在磁盘上凭空造出 `.coder/agents/` 骨架。
-fn require_cwd(raw: Option<&str>) -> Result<String, String> {
-    let cwd = raw.unwrap_or_default().trim().to_string();
-    if cwd.is_empty() {
-        return Err(
-            "cwd 不能为空：项目级子代理定义必须指明要读/写哪个工作区（想写全局请传 scope=global）"
-                .to_string(),
-        );
-    }
-    if !crate::workspaces::dir_exists(&cwd) {
-        return Err(format!(
-            "工作区目录不存在: {cwd}。不会为不存在的目录凭空创建 {AGENTS_DIR}（对不存在的目录写\
-             只会留下一个没人使用的工作区骨架）"
-        ));
-    }
-    Ok(cwd)
+    resolve_write_target(q.scope.as_deref(), Some(cwd.as_str()), "子代理")
+        .map_err(|m| Box::new(bad_request(m)))
 }
 
 /// 某层级下子代理定义文件所在目录（不判断是否存在）。
@@ -479,7 +412,7 @@ pub(super) async fn put_agent(
     AxumPath(name): AxumPath<String>,
     Json(req): Json<AgentPut>,
 ) -> Response {
-    let target = match resolve_target(req.scope.as_deref(), req.cwd.as_deref()) {
+    let target = match resolve_write_target(req.scope.as_deref(), req.cwd.as_deref(), "子代理") {
         Ok(t) => t,
         Err(msg) => return bad_request(msg),
     };
@@ -544,6 +477,9 @@ pub(super) async fn put_agent(
         "ok": true,
         "name": name,
         "file": target_file.to_string_lossy(),
+        // 对外 source 字面值：走共享 `Target` 的唯一实现
+        // （两个端点必须同口径——客户端拿同一个 scope 去两个端点，
+        // 回执里的 source 不该一个样一个不同）。
         "source": target.source_label(),
         "agents": agents_payload(&cwd, true)["agents"],
     }))

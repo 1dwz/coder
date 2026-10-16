@@ -60,7 +60,7 @@ use serde::Deserialize;
 
 use crate::modes::ModeOrigin;
 
-use super::respond::{bad_request, error_response};
+use super::respond::{bad_request, error_response, resolve_write_target, Target};
 
 /// 临时文件后缀（见模块文档第 3 条）：`mode.md.tmp`。
 const TMP_SUFFIX: &str = ".md.tmp";
@@ -71,116 +71,6 @@ pub(super) struct ModeQuery {
     pub(super) cwd: Option<String>,
     /// 作用域（`project` / `global`）。缺省 `project`（缺省值语义见模块文档）。
     pub(super) scope: Option<String>,
-}
-
-/// 写请求的作用域解析结果：一层定义文件的落点。
-///
-/// `cwd` 只有项目级才需要（全局层不依赖工作区），因此把它放在 enum 里而不是函数参数：
-/// 「全局层要求 cwd」这种不变量由类型表达，写错就编译不过。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Target {
-    Project(String),
-    Global,
-}
-
-impl Target {
-    /// 日志用的作用域名。
-    fn scope_label(&self) -> &'static str {
-        match self {
-            Target::Project(_) => "project",
-            Target::Global => "global",
-        }
-    }
-
-    /// 对外 `source` 字面值（与 [`crate::modes::ModeOrigin::label`] 同口径：
-    /// 项目级 = `workspace` 是历史字面值，不改）。
-    fn source_label(&self) -> &'static str {
-        match self {
-            Target::Project(_) => ModeOrigin::Project.label(),
-            Target::Global => ModeOrigin::Global.label(),
-        }
-    }
-
-    /// 回执里回填清单用的 `cwd`：项目级用它；全局写不依赖 cwd（清单也按空 cwd 生成，
-    /// 仍然能列出内置 + 全局定义）。
-    fn cwd_for_payload(&self) -> String {
-        match self {
-            Target::Project(cwd) => cwd.clone(),
-            Target::Global => String::new(),
-        }
-    }
-
-    /// 本层对应的 [`ModeOrigin`]（读侧精确寻址用，见 `crate::modes::get_in`）。
-    fn origin(&self) -> ModeOrigin {
-        match self {
-            Target::Project(_) => ModeOrigin::Project,
-            Target::Global => ModeOrigin::Global,
-        }
-    }
-
-    /// 按 `scope` 字面值解析层级，**读取语义**：`project` 只要求 cwd 非空，**不要求目录存在**。
-    ///
-    /// 为什么与写侧的 [`resolve_target`] 不同、而不能直接复用它：写侧必须拒绝不存在的目录
-    /// （否则会在磁盘上凭空造出 `.coder/modes/` 骨架），而读侧面对一个刚被删掉的工作区
-    /// 应当返回空清单/404，而不是 400。两处判据不同是**有意**的，因此各自一个函数。
-    fn from_scope(raw: &str, raw_cwd: Option<&str>) -> Result<Target, String> {
-        match raw {
-            "project" => {
-                let cwd = raw_cwd.unwrap_or_default().trim().to_string();
-                if cwd.is_empty() {
-                    return Err(
-                        "scope=project 需要 cwd：项目级定义必须指明哪个工作区（想读全局请传 scope=global）"
-                            .to_string(),
-                    );
-                }
-                Ok(Target::Project(cwd))
-            }
-            "global" => Ok(Target::Global),
-            other => Err(format!(
-                "未知 scope {other:?}：只允许 \"project\"（当前工作区）或 \"global\"（所有工作区共用）"
-            )),
-        }
-    }
-}
-
-/// 解析并校验作用域。缺省 = 项目级（见模块文档）。未知值报错，不静默降级。
-///
-/// `raw` 为 `None`（未传）或空串都按缺省处理；显式给了别的值一律 400——「以为写进了全局、
-/// 实际写进了项目级」与「以为写进了项目级、实际污染了全局」是两种对称的事故。
-fn resolve_target(raw_scope: Option<&str>, raw_cwd: Option<&str>) -> Result<Target, String> {
-    let scope = raw_scope.unwrap_or("").trim();
-    match scope {
-        // 缺省 = 项目级（升级前的行为）。
-        "" | "project" => Ok(Target::Project(require_cwd(raw_cwd)?)),
-        "global" => Ok(Target::Global),
-        other => Err(format!(
-            "未知 scope {other:?}：只允许 \"project\"（写当前工作区 .coder/modes/）或 \
-             \"global\"（写全局 <数据目录>/modes/）"
-        )),
-    }
-}
-
-/// 归一并校验项目级的 `cwd`：空 / 目录不存在 → 文案（由调用方转 400）。
-///
-/// 只返回文案不返回 `Response`：构造响应是 handler 的事，且 `Result<_, Response>` 的
-/// Err 分支太大（clippy `result_large_err`），校验函数会被每个 handler 复制一份响应体。
-fn require_cwd(raw: Option<&str>) -> Result<String, String> {
-    let cwd = raw.unwrap_or_default().trim().to_string();
-    if cwd.is_empty() {
-        return Err(
-            "cwd 不能为空：项目级模式定义必须指明要读/写哪个工作区（想写全局请传 scope=global）"
-                .to_string(),
-        );
-    }
-    // 与「该会话已按只读处理」同源判据（`workspaces::dir_exists`）。必须拒绝而不是回落默认：
-    // 写一个不存在的目录只会在磁盘上凭空造出 `.coder/modes/` 骨架。
-    if !crate::workspaces::dir_exists(&cwd) {
-        return Err(format!(
-            "工作区目录不存在: {cwd}。不会为不存在的目录凭空创建 .coder/modes（对不存在的目录写\
-             只会留下一个没人使用的工作区骨架）"
-        ));
-    }
-    Ok(cwd)
 }
 
 /// 某层级下该模式**定义文件**的目录（不判断是否存在）。
@@ -394,9 +284,27 @@ pub(super) async fn get_mode(
         None | Some("") => crate::modes::get(&cwd, &name),
         // 给了 scope：精确读该层。文件不存在即 None → 404（不回落下一层——
         // 「我要读全局那份」回落成项目级那份正是本参数要修掉的那个错）。
-        Some(raw) => match Target::from_scope(raw, Some(&cwd)) {
-            Ok(t) => crate::modes::get_in(&cwd, &name, t.origin()),
-            Err(msg) => return bad_request(msg),
+        //
+        // **读语义**（与写侧的 `respond::require_cwd` 有意不同）：只要求 cwd 非空，
+        // **不要求目录存在**——读一个刚被删掉的工作区应当返回空清单/404，而不是 400。
+        // 因此这里就地判，不复用写侧那个会拒绝不存在目录的入口。
+        Some(raw) => match raw {
+            "project" => {
+                let c = cwd.trim();
+                if c.is_empty() {
+                    return bad_request(
+                        "scope=project 需要 cwd：项目级定义必须指明哪个工作区（想读全局请传 scope=global）"
+                            .to_string(),
+                    );
+                }
+                crate::modes::get_in(c, &name, ModeOrigin::Project)
+            }
+            "global" => crate::modes::get_in(&cwd, &name, ModeOrigin::Global),
+            other => {
+                return bad_request(format!(
+                    "未知 scope {other:?}：只允许 \"project\"（当前工作区）或 \"global\"（所有工作区共用）"
+                ))
+            }
         },
     };
     match hit {
@@ -802,7 +710,7 @@ pub(super) async fn put_mode(
     AxumPath(name): AxumPath<String>,
     Json(req): Json<ModePut>,
 ) -> Response {
-    let target = match resolve_target(req.scope.as_deref(), req.cwd.as_deref()) {
+    let target = match resolve_write_target(req.scope.as_deref(), req.cwd.as_deref(), "模式") {
         Ok(t) => t,
         Err(msg) => return bad_request(msg),
     };
@@ -847,6 +755,9 @@ pub(super) async fn put_mode(
         "ok": true,
         "name": name,
         "file": target_file.to_string_lossy(),
+        // 对外 source 字面值：走共享 `Target` 的唯一实现
+        // （两个端点必须同口径——客户端拿同一个 scope 去两个端点，
+        // 回执里的 source 不该一个样一个不同）。
         "source": target.source_label(),
         // 回填用**整份**清单（含 `covered`）：只取 `modes` 会让回填后的列表丢掉
         // 「被覆盖的那一层」，症状是保存一次之后那些行从界面上消失（而它们在磁盘上还在）。
@@ -864,7 +775,7 @@ pub(super) async fn delete_mode(
     AxumPath(name): AxumPath<String>,
     AxumQuery(q): AxumQuery<ModeQuery>,
 ) -> Response {
-    let target = match resolve_target(q.scope.as_deref(), q.cwd.as_deref()) {
+    let target = match resolve_write_target(q.scope.as_deref(), q.cwd.as_deref(), "模式") {
         Ok(t) => t,
         Err(msg) => return bad_request(msg),
     };
@@ -928,6 +839,9 @@ pub(super) async fn delete_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 仅测试用：生产路径由 `resolve_write_target` 内部调用它。
+    use crate::routes::respond::require_cwd;
 
     fn tmp_ws(tag: &str) -> PathBuf {
         crate::test_support::fresh_temp_dir(&format!("modes-admin-{tag}"))
@@ -1434,7 +1348,7 @@ mod tests {
 
     /// `scope` 缺省 = 项目级；`global` = 全局；未知值 400；全局**不需要** cwd。
     ///
-    /// 反向对照：把 `resolve_target` 里 `"global"` 分支改成 `Err`，本用例即红；
+    /// 反向对照：把 `respond::resolve_write_target` 里 `"global"` 分支改成 `Err`，本用例即红；
     /// 把缺省分支从 `Project` 改成 `Global` 也即红（那会让老客户端静默写到全局）。
     #[test]
     fn scope解析与缺省() {
@@ -1442,20 +1356,23 @@ mod tests {
         let dir = tmp_ws("scope-default");
         let cwd = dir.to_str().unwrap().to_string();
         for raw in [None, Some(""), Some("  "), Some("project")] {
-            let t = resolve_target(raw, Some(&cwd)).unwrap();
+            let t = resolve_write_target(raw, Some(&cwd), "模式").unwrap();
             assert_eq!(t, Target::Project(cwd.clone()), "缺省必须落到项目级");
             assert_eq!(t.source_label(), "workspace");
         }
         // cwd 缺失 / 不存在 → 项目级报错
-        assert!(resolve_target(None, None).is_err(), "项目级缺 cwd 必须拒");
-        assert!(resolve_target(None, Some("Z:/__无此目录__")).is_err());
+        assert!(
+            resolve_write_target(None, None, "模式").is_err(),
+            "项目级缺 cwd 必须拒"
+        );
+        assert!(resolve_write_target(None, Some("Z:/__无此目录__"), "模式").is_err());
         // global → 全局，且**不要求 cwd**
-        let t = resolve_target(Some("global"), None).unwrap();
+        let t = resolve_write_target(Some("global"), None, "模式").unwrap();
         assert_eq!(t, Target::Global);
         assert_eq!(t.source_label(), "global");
         assert_eq!(t.scope_label(), "global");
         // 未知 scope → 报错（不静默降级）
-        let e = resolve_target(Some("workspace"), Some(&cwd)).unwrap_err();
+        let e = resolve_write_target(Some("workspace"), Some(&cwd), "模式").unwrap_err();
         assert!(e.contains("scope"), "{e}");
         assert!(e.contains("global"), "报错应列出合法取值: {e}");
         let _ = std::fs::remove_dir_all(&dir);
