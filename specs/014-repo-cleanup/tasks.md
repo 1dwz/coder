@@ -60,13 +60,14 @@
 
 | # | 项 | 规模 | 判据/理由 | 风险 |
 |---|---|---|---|---|
-| B1 | 前端 41 个测试文件的执行器样板抽成共享模块 | 恒等部分 ~530 行 | `dupfind` x18 + x7 两组；J1 | **中**：`check-imports.mjs` 的 ORPHAN 守卫按 `for (const [name, fn] of cases)` 字面量定位，抽走后会**静默失效**，必须先同步改守卫并做反向对照 |
+| B1 | 前端 41 个测试文件的执行器样板抽成共享模块 | 恒等部分 ~530 行 | ✅ **本轮已完成**（`testRunner.mjs`；守卫同步改造 + 反向对照三组，见下） | — |
 | B2 | `routes/respond.rs` 的 `resolve_query_cwd` ⇄ `resolve_query_cwd_opt` 前两段 | ~16 行 | ✅ **本轮已完成**（见下方「后续批次已完成」，反向对照实测过） | — |
 | B3 | 3 份 `with_data_dir` 测试夹具（`commands.rs` / `spec_kit.rs` / `identity.rs` 变体） | ~40 行 | ✅ **本轮已完成**（见下方；收敛时差点丢 thread id，已对照复现并修回） | — |
-| B4 | `goal/tests.rs` 的 7 处 goal 插入样板 | ~80 行 | `dupfind` x7 | 低 |
-| B5 | `.tmp/` 376 个遗留文件（60.3 MB） | 376 文件 | 过程产物（构建日志 12 份 ×156 KB、`mod_fixed_backup.rs` 134 KB、2 份 styles.css 副本、Chrome 配置目录、截图） | 低，但**需先把被文档引用的判据脚本（`dupfind.ps1`）迁到稳定位置** |
-| B6 | 1 条 CSS 死声明（`.conclusion-head .meta` 的 `margin-left`） | 1 行 | J6 实测 | 低（需真实浏览器复核排版） |
-| B7 | `settingsAgents.jsx ⇄ settingsModes.jsx` 132 行相似 | 132 行 | **倾向不动**：两个分区的相似来自共用控件形态，抽取会把可独立演进的分区耦合起来 | 高（收益低） |
+| B4 | `goal/tests.rs` 的 18 处 `Goal` 字面量（原估 7 处插入样板） | 2022 → 1770 行 | ✅ **本轮已完成**（`mk_goal` + 结构体更新语法；46 passed 与基线同数） | — |
+| B5 | `.tmp/` 61.3 MB 过程产物 | 401 文件 | ✅ **本轮已完成**（→ 0.04 MB / 17 文件；判据脚本保留） | — |
+| B6 | 1 条 CSS 死声明（`.conclusion-head .meta` 的 `margin-left`） | 1 行 | ⏳ 未做——需真实浏览器复核排版，收益 1 行 | 低（需浏览器） |
+| B7 | `settingsAgents.jsx ⇄ settingsModes.jsx` 132 行相似 | 132 行 | **不做**：两个分区的相似来自共用控件形态，抽取会把可独立演进的分区耦合起来（现存 9 块重复即它） | 高（收益低） |
+| B8 | `agent/tests.rs` 三簇装配块（本轮新识别并已处理） | 5433 行 | ✅ **本轮已完成**（`mock_cfg` / `mk_msg` / `ask_script`） | — |
 
 ---
 
@@ -93,12 +94,59 @@
   （2~3 failed）；加回后过滤跑连续 4 次 15/15 绿。
 - 重复块 70 → 67；`pwsh ./check.ps1` **6/6，退出码 0**；提交 `0721aae`。
 
-### 判据脚本的去留（本轮）
+## 第二轮（2026-10-15 同日）
 
-保留了跨轮要用的判据脚本（`dupfind.ps1` / `dupfind-all.ps1` / `probe_*.py|mjs`），
-删掉了 16 个一次性产物（反向对照注入脚本、改文件脚本、中间输出）。
-它们全在 `.tmp/`（gitignored）——**判据口径已写进 `.coder/memory/代码质量基线.md`**，
-脚本本身随时可重建；因此 spec 里的脚本路径不是「不入库的硬依赖」。
+### B4 `goal/tests.rs` 的 18 处 `Goal` 字面量 ✅
+
+- 每处铺开 21 个字段（21~31 行、合计约 430 行），而大多数字段在全部 18 处取同一个值
+  （`usage_since` 恒 `None`、`consecutive_errors` 17/18 处为 0、两个时间戳 17/18 处为 `now_rfc3339()`）。
+- 新增 `fn mk_goal(id, session_id, status)`：只有三项必填；18 处改为「夹具 + 结构体更新语法」，
+  逐处保留了原有的差异化取值（含两处跨行 `if/else` 表达式）。
+- **等价性**：`cargo test -p app --bins goal::` **46 passed**（与基线同数）；文件 2022 → 1770 行。
+- 重复块 67 → 58；`pwsh ./check.ps1` 6/6；提交 `625a9d4`。
+
+### B5 `.tmp/` 过程产物清理 ✅
+
+- 61.3 MB / 401 文件 → **0.04 MB / 17 文件**（删除 6 个浏览器 profile/临时库目录、16 份构建与检查日志、
+  两份 styles.css 副本、`mod_fixed_backup.rs`、截图等）。
+- **保留名单**是跨轮要用的判据脚本（`dupfind*.ps1` / `probe_*.py|mjs`）；口径已写进
+  `.coder/memory/代码质量基线.md`，脚本本身随时可重建。
+- 安全自检：每个待删路径先断言落在 `.tmp/` 内（绝不触碰线上数据目录）；清完核对
+  `git status` 为空、`%APPDATA%\coder` 未变、判据脚本仍可用。
+
+### B1 前端 38 个测试文件的执行器收敛 ✅
+
+- `frontend/src/testRunner.mjs::runCases(cases)` 为唯一实现；38 个文件改为 `await runCases(cases)`。
+- **先做了前置条件**（上轮记的「守卫会静默失效」）：`check-imports.mjs` 的 ORPHAN 判据原按
+  `for (const [name, fn] of cases)` 字面量定位，样板折成一行后它一个字都匹配不到；
+  现两代判据并存 + 新增 `LEGACY-RUNNER`（防止两份执行器并存）。
+- **反向对照三组全通过**：`runCases` 后追加 `t()` → `ORPHAN` 红；改回本地执行器 → `LEGACY-RUNNER` 红；还原 → 退出码 0。
+- **等价性证据**：`npm test` 的 `ok` 行数 **930 与基线逐条一致**（含 `instructionDedup` 的 136 项）；
+  而“全部 N 个用例通过”的**求和**从 529 变 665——那是那个文件纳入统计所致，**不是用例变多**。
+- 顺手修掉一个真缺陷：`modeEditor.test.mjs` 的双反斜杠 `\n` 使失败信息里的换行变成字面量。
+- 重复块 58 → 45；`pwsh ./check.ps1` 6/6；提交 `d36328a`。
+
+### B8 `agent/tests.rs` 三簇装配重复（新识别） ✅
+
+- `LlmConfig` ×3 → `mock_cfg(&sid, ctx)`；`mk` 闭包 ×3 → `mk_msg`；
+  「提问 + 收尾」假上游脚本 ×2 → `ask_script(finish_text)`；顺带清掉 3 处多余的 `LlmConfig` 导入。
+- 重复块 45 → 34；`pwsh ./check.ps1` 连跑两次均 6/6；提交 `5eca33b`。
+
+### A9 顺手抓到一个既有的间歇性假红（非本轮引入） ✅
+
+ `rules::tests::无宪法时零影响` 把两次 `collect` 的**条数**拿来比较，而 `collect` 还会读全局层
+（`<数据目录>/rules/`，取决于进程级 `CODER_DATA_DIR`）。两次调用之间若有别的用例把它 Drop 回
+真实数据目录，第二次就多出全局规则 → `只应多出宪法一条` 红（`left:6 right:4`）。
+
+- **复现**：过滤跑（`cargo test -p app --bins rules::`）30 次红 2 次（约 7%）；
+  首轮全量跑命中一次（当时还被误当成自己改动引入的）。
+- **修复**：补 `pin_data_dir("rules-cst-absent")` → 40 次全绿。机制在 `rules/mod.rs:171-177`。
+- **判据**：问「这个断言会因全局层条数变化而改判吗」——同文件另外 10 个用例也读全局层却不用 pin。
+
+### 判据脚本的去留（第二轮）
+
+保留：`dupfind.ps1` / `dupfind-all.ps1` / `probe_*.py|mjs` / `b4_goal_fixture.py` / `b1_*.mjs`。
+一次性注入与改文件脚本全删（含上轮留下的 `*.bak`——它们已不再需要）。
 
 ---
 

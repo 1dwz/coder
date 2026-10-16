@@ -28,22 +28,25 @@
 
 | # | 场景 | 判据 | 现状 |
 |---|---|---|---|
-| A1 | 工具名白名单校验只有一处实现 | 全仓 `search_code "fn validate_tools"` → 0 命中；两处路由改调 `tool_catalog::validate_whitelist` | ✅ 已通过 |
-| A2 | 通配项形态判定只有一处实现 | `fn wildcard_prefix` 只在 `tool_catalog.rs`；`agents_admin.rs` 的 `is_external_wildcard` 已删 | ✅ 已通过 |
-| A3 | 副本不得长回来 | `tool_catalog::tests::白名单校验与通配判定不得再长出副本`；反向对照：塞回副本 → 该用例红（退出码 101，报错信息 `routes/modes_admin.rs 里又出现了本地方案 fn wildcard_prefix(`） | ✅ 已通过 |
-| A4 | 行为不变（同一输入同一结果） | `cargo test -p app --bins routes::` = 100 passed / 0 failed；`tool_catalog::` = 18 passed；`pwsh ./check.ps1` 6/6 | ✅ 已通过 |
-| A5 | 跨位置重复块相对基线不新增 | `pwsh .tmp/dupfind.ps1 -MinLines 12`：**78 → 72 块**；`agents_admin ⇄ modes_admin` 那组重复块归零（`Select-String agents_admin` 无命中） | ✅ 已通过（后续批次 B2/B3 又降至 **67 块**） |
-| A6 | 前端测试样板收敛（T004） | — | ⏭ 推至后续批次（B1） |
-| A7 | 全量门禁绿 | `pwsh ./check.ps1` 退出码 0（6/6，首次跑红在 rustfmt，已 `cargo fmt --all` 修正后复跑绿） | ✅ 已通过 |
+| A1 | 工具名白名单校验只有一处实现 | 全仓 `search_code "fn validate_tools"` → 0 命中；两处路由改调 `tool_catalog::validate_whitelist` | ✅ 已通过（T001） |
+| A2 | 通配项形态判定只有一处实现 | `fn wildcard_prefix` 只在 `tool_catalog.rs`；`agents_admin.rs` 的 `is_external_wildcard` 已删 | ✅ 已通过（T001） |
+| A3 | 副本不得长回来 | `tool_catalog::tests::白名单校验与通配判定不得再长出副本`；反向对照：塞回副本 → 该用例红（退出码 101） | ✅ 已通过（T001） |
+| A4 | 行为不变（同一输入同一结果） | `cargo test -p app --bins routes::` = 100 passed；`tool_catalog::` = 18 passed；`pwsh ./check.ps1` 6/6 | ✅ 已通过 |
+| A5 | 跨位置重复块相对基线不新增 | `dupfind -MinLines 12`：**78 → 67**（T001/B2/B3）→ **58**（B4）→ **45**（B1）→ **34**（agent/tests 装配块） | ✅ 大幅下降 |
+| A6 | 前端测试样板收敛 | 38 个文件改为 `await runCases(cases)`；`ok` 行数 930 与基线逐条一致；守卫两代判据并存 + `LEGACY-RUNNER`；反向对照三组全通过 | ✅ 已通过（B1） |
+| A7 | 全量门禁绿 | 最后一轮 `pwsh ./check.ps1` 连跑两次均退出码 0（6/6），`987 passed; 0 failed; 5 ignored` | ✅ 已通过 |
+| A8 | `.tmp/` 过程产物清理 | 61.3 MB / 401 文件 → 0.04 MB / 17 文件（保留判据脚本）；`git status` 干净、线上数据目录未触碰 | ✅ 已通过（B5） |
+| A9 | 新发现：既有间歇性假红 | `rules::tests::无宪法时零影响` 未 pin `CODER_DATA_DIR`：过滤跑 30 次红 2 次；补 pin 后 40 次全绿 | ✅ 已修（非本次引入） |
 
 ### 反向对照实测记录（宪法 V）
 
-t1. 把 `fn wildcard_prefix(...)` 塞回 `routes/modes_admin.rs` → `cargo test -p app --bins tool_catalog::tests::白名单校验与通配判定不得再长出副本` **FAILED**（退出码 101）；
-   还原后与备份逐字相同、18 项复绿。
+t1. 把 `fn wildcard_prefix(...)` 塞回 `routes/modes_admin.rs` → `cargo test -p app --bins tool_catalog::tests::白名单校验与通配判定不得再长出副本` **FAILED**（退出码 101）；还原后与备份逐字相同、18 项复绿。
 2. 摘掉 `put_agent` 里的 `crate::tool_catalog::validate_whitelist(&tools)` 调用 → `routes::agents_admin::tests::非法工具名在路由层被拒` **FAILED**
    （`非法工具名被放行: ["read_*"]`，实得 200、期望 400）；还原后 `routes::` 100 项全绿。
-3. 写路由用例时踩过一个「两种状态都失败」的坑：`instructions` 为空会在工具校验**之前**返回 400，
-   于是合法组与非法组都红。用法已写进该用例的文档注释。
+3. 把 `resolve_query_source` 的「会话不存在 → 404」改坏成 `Ok(None)` → `rules与子代理端点接受单源查询参数` **FAILED**（退出码 101）。
+4. 去掉 `with_temp_data_dir` 里的 thread id → 全量 `984 passed; 3 failed`、过滤跑连红 3 次；加回后连绿 4 次。
+5. B1 守卫反向对照三组：`runCases` 之后追加 `t()` → `ORPHAN theme.test.mjs` 红（退出码 1）；改回本地执行器 → `LEGACY-RUNNER` 红；还原 → 退出码 0。
+6. A9 间歇性：过滤跑 30 次红 2 次（修复前）→ 40 次全绿（修复后）。
 
 ## 需求条目
 
