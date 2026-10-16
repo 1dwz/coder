@@ -51,6 +51,44 @@ export function ListGroup({ label, count, note, children }) {
   )
 }
 
+/// 筛选后一条也不剩时的提示（两个分区共用）：说明筛的是什么、以及怎么退回去。
+///
+/// 与「整页清单为空」是**两回事**：那个由调用方先判（给一句总说明），
+/// 走到这里一定是「筛掉了」。
+///
+/// 两处原先各写一份（只差「类型 / 模式」一个词）——抽出的理由是那枚「清除筛选」
+/// 按钮的 class 与行为必须一致：它是用户唯一能从这个状态里走出来的入口，
+/// 而分叉的表现是「某一页的按钮点了没反应」，不会报错。
+export function NoMatchHint({ filter, what, onClear }) {
+  return (
+    <p className="hint">
+      没有匹配「<b>{filter}</b>」的{what}。
+      <button type="button" className="btn small modes-filter-clear"
+        onClick={onClear}>清除筛选</button>
+    </p>
+  )
+}
+
+/// 行内删除确认条（两个分区共用）：一句后果说明 + 「确认删除 / 取消」。
+///
+/// 抽出的理由同上且更硬：删除不可逆，而这条的两个要点（`disabled={deleting}` 防重复提交、
+/// 「取消」必须回落到同一条状态）在两处各写一份时最容易只有一边改到——
+/// 「点了没反应」与「连点两次发两遍请求」都不会报错。
+/// `scopeLabel` 由调用方给（层名在两个分区里的取法不同：`scopeOfSource` / `scopeOfAgentSource`）。
+export function ConfirmDeleteRow({ scopeLabel, name, deleting, onConfirm, onCancel }) {
+  return (
+    <div className="modes-row-confirm">
+      <span className="hint modes-warn">
+        确认删除{scopeLabel}层的「{name}」定义文件？不可撤销。
+      </span>
+      <button type="button" className="btn danger small" disabled={deleting}
+        onClick={onConfirm}>{deleting ? '删除中…' : '确认删除'}</button>
+      <button type="button" className="btn small"
+        onClick={onCancel}>取消</button>
+    </div>
+  )
+}
+
 /// 列表里的一行：名字 + 徽标 + 副标题，右侧「编辑 / 删除」两个按钮。
 /// 行本身不是按钮：行里有两个真实动作，整行可点会让「点行」与「点删除」的语义打架
 /// （误点的后果不对称：编辑可逆、删除不可逆）。

@@ -26,6 +26,7 @@ import { PromptPreviewPanel } from './settingsPromptPreview.jsx'
 // 列表行 / 编辑页骨架：与「模式」分区**共用同一套**。
 import {
   SectionShell, ListToolbar, ListRow, ListGroup,
+  NoMatchHint, ConfirmDeleteRow,
   EditorTopBar, EditorBlock, EditorActions,
 } from './settingsSplit.jsx'
 // 「新建」时的名字判据与「模式」分区共用同一份实现。
@@ -401,11 +402,7 @@ export function AgentsSection({
               ? <p className="hint">（读不到类型清单）</p>
               : visibleSections.every((g) => g.items.length === 0)
                 ? (
-                  <p className="hint">
-                    没有匹配「<b>{filter}</b>」的类型。
-                    <button type="button" className="btn small modes-filter-clear"
-                      onClick={() => setFilter('')}>清除筛选</button>
-                  </p>
+                  <NoMatchHint filter={filter} what="类型" onClear={() => setFilter('')} />
                 )
                 : (
                   <div className="modes-list">
@@ -431,16 +428,13 @@ export function AgentsSection({
                                 onDelete={() => setConfirmRow(rowKey)}
                               />
                               {confirmRow === rowKey && (
-                                <div className="modes-row-confirm">
-                                  <span className="hint modes-warn">
-                                    确认删除{scopeOfAgentSource(a.source) === 'global' ? '全局' : '项目级'}层的
-                                    「{a.name}」定义文件？不可撤销。
-                                  </span>
-                                  <button type="button" className="btn danger small" disabled={deleting}
-                                    onClick={() => onDeleteFromRow(a)}>{deleting ? '删除中…' : '确认删除'}</button>
-                                  <button type="button" className="btn small"
-                                    onClick={() => setConfirmRow(null)}>取消</button>
-                                </div>
+                                <ConfirmDeleteRow
+                                  scopeLabel={scopeOfAgentSource(a.source) === 'global' ? '全局' : '项目级'}
+                                  name={a.name}
+                                  deleting={deleting}
+                                  onConfirm={() => onDeleteFromRow(a)}
+                                  onCancel={() => setConfirmRow(null)}
+                                />
                               )}
                             </React.Fragment>
                           )

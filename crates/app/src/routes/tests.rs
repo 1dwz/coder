@@ -5,12 +5,48 @@ use super::runs::{
     RunEventsQuery, TaskListQuery,
 };
 use super::*;
+use axum::body::to_bytes;
 use axum::extract::FromRequestParts;
 use axum::extract::Query;
 use axum::http::HeaderMap;
 use axum::http::Request;
+use tower::ServiceExt as _;
 
 mod bgtask;
+
+/// 向 `/api/chat` 提交一句话，返回原始响应（两个「模式锁定」用例共用）。
+///
+/// 两处原先各抄一份 11 行的 `let post = |mode| chat(...)` 闭包，**逐字相同**。
+/// 抽出的理由不是省行数：请求体字段集合是 `/api/chat` 的契约，两份副本里只改一处时
+/// 另一处会悄悄退回旧形状——而请求体多/少一个可选字段不会有任何编译或运行时提示。
+async fn chat_post(state: &SharedState, sid: &str, mode: Option<&str>) -> axum::response::Response {
+    chat(
+        State(state.clone()),
+        Json(ChatReq {
+            session_id: sid.to_string(),
+            content: "x".into(),
+            images: Vec::new(),
+            mode: mode.map(str::to_string),
+        }),
+    )
+    .await
+}
+
+/// `GET uri` 并把响应体解析成 JSON，返回 `(状态码, JSON)`（三处端点用例共用）。
+///
+/// 两份 17~20 行的闭包副本**已经漂移**：一处对解析失败用裸 `unwrap()`，
+/// 另一处给出响应体全文。同一类失败在两条用例里给出不同诊断，排查时只会更费劲
+/// ——取信息更全的那份（并用既有的 `test_support::json_body`，它本来就是为这件事存在的）。
+async fn get_json(app: axum::Router, uri: String) -> (StatusCode, serde_json::Value) {
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    (status, crate::test_support::json_body(resp).await)
+}
 
 /// **回归护栏（前端卡「执行中」）**：SSE 流自终止的三条错误事件必须带
 /// `terminal:true`，否则前端 `subscribeRun` 的终态判据
@@ -176,7 +212,6 @@ async fn 终态事件如实反映中断与失败原因() {
 /// 而不带 `terminal:true`，重放到它的客户端就会卡住不收尾（事件流不结束）。
 #[tokio::test]
 async fn 终态摘要可作为合法终态事件重放() {
-    use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("term-replay");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
@@ -334,7 +369,6 @@ async fn include_subagents_也接受0和1() {
 /// ③ 终态 run 的 `terminal` 为 true 且带 `error`（前端据此收尾并展示原因）。
 #[tokio::test]
 async fn 运行状态端点返回权威游标与终态标志() {
-    use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("run-status");
     let db = state.db.clone();
 
@@ -448,7 +482,6 @@ fn 盘根判定与相对路径() {
 /// 内部模式 `plan` 也归这条：它的能力由「工作区目录不存在」触发，不由客户端选。
 #[tokio::test]
 async fn 非法运行模式被拒而不是降级() {
-    use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("chat-mode");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
@@ -531,7 +564,6 @@ async fn 非法运行模式被拒而不是降级() {
 /// 「未锁定」而不是「锁定为默认全能力」——写反时**首个**带模式的任务就会被 409 拒）。
 #[tokio::test]
 async fn 会话模式首个任务定格后续轮次沿用() {
-    use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("chat-mode-lock");
     let db = state.db.clone();
     // 两个**都合法**的具名模式：`minimal` 是内置，`other` 是本工作区自定义模式。
@@ -545,20 +577,9 @@ async fn 会话模式首个任务定格后续轮次沿用() {
     )
     .unwrap();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-    let post = |mode: Option<&str>| {
-        chat(
-            State(state.clone()),
-            Json(ChatReq {
-                session_id: sid.clone(),
-                content: "x".into(),
-                images: Vec::new(),
-                mode: mode.map(str::to_string),
-            }),
-        )
-    };
 
     // ① 首个任务带模式 → 受理，且模式落库并被会话锁定。
-    let resp = post(Some("minimal")).await;
+    let resp = chat_post(&state, &sid, Some("minimal")).await;
     assert_eq!(
         resp.status(),
         StatusCode::ACCEPTED,
@@ -576,7 +597,7 @@ async fn 会话模式首个任务定格后续轮次沿用() {
     db.finish_run_or_log(&run_id, "done", None);
 
     // ② 同一会话再提交**不同**模式 → 409（模式已锁定）。
-    let resp = post(Some("other")).await;
+    let resp = chat_post(&state, &sid, Some("other")).await;
     assert_eq!(
         resp.status(),
         StatusCode::CONFLICT,
@@ -584,7 +605,7 @@ async fn 会话模式首个任务定格后续轮次沿用() {
     );
 
     // ③ 省略模式 → 沿用锁定值（minimal），不是默认全能力。
-    let resp = post(None).await;
+    let resp = chat_post(&state, &sid, None).await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED, "省略模式应沿用锁定值");
     let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
@@ -596,22 +617,10 @@ async fn 会话模式首个任务定格后续轮次沿用() {
 /// 之后带具体模式必须被 409 拒（否则「锁了个寂寞」）。
 #[tokio::test]
 async fn 会话锁定为默认后拒具体模式() {
-    use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("chat-mode-lock-default");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
-    let post = |mode: Option<&str>| {
-        chat(
-            State(state.clone()),
-            Json(ChatReq {
-                session_id: sid.clone(),
-                content: "x".into(),
-                images: Vec::new(),
-                mode: mode.map(str::to_string),
-            }),
-        )
-    };
-    let resp = post(None).await;
+    let resp = chat_post(&state, &sid, None).await;
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     let b = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
@@ -621,7 +630,7 @@ async fn 会话锁定为默认后拒具体模式() {
     assert_eq!(value, None, "不带模式 = 锁定为默认全能力");
     db.finish_run_or_log(&run_id, "done", None);
 
-    let resp = post(Some("minimal")).await;
+    let resp = chat_post(&state, &sid, Some("minimal")).await;
     assert_eq!(
         resp.status(),
         StatusCode::CONFLICT,
@@ -668,8 +677,6 @@ async fn 有身份文件时模式照常可用() {
 /// `model_identity.as_ref()` 换成 `None` → 本用例红。
 #[tokio::test]
 async fn 指令预览写明模型与图片能力() {
-    use axum::body::to_bytes;
-    use tower::ServiceExt as _;
     let (state, dir) = crate::test_support::state("prompt-preview-identity");
     let cwd = dir.to_string_lossy().to_string();
     let sid = state.db.create_session(&cwd).unwrap().id;
@@ -694,18 +701,7 @@ async fn 指令预览写明模型与图片能力() {
     let qs = urlencoding(&cwd);
     let get = |uri: String| {
         let app = app.clone();
-        async move {
-            let req = axum::http::Request::builder()
-                .method("GET")
-                .uri(uri)
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let resp = app.oneshot(req).await.unwrap();
-            let status = resp.status();
-            let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            (status, json)
-        }
+        async move { get_json(app, uri).await }
     };
     let system_of = |v: &serde_json::Value| v["system"].as_str().unwrap_or_default().to_string();
 
@@ -741,7 +737,6 @@ async fn 指令预览写明模型与图片能力() {
 /// 内部模式 `plan` 不接受客户端提交：400 且原因里列出真正可用的模式名。
 #[tokio::test]
 async fn 内部只读模式不接受客户端提交() {
-    use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("chat-mode-internal");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
@@ -798,7 +793,6 @@ fn 排队任务保留运行模式() {
 /// 无上限时一次请求即可撑大 DB 与上下文（局域网下同网段设备皆可发）；上限内正常受理。
 #[tokio::test]
 async fn 消息正文与图片有上限() {
-    use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("chat-cap");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
@@ -864,7 +858,6 @@ async fn 消息正文与图片有上限() {
 /// 写进工作区（`.coder/tmp/` 无自动清理），撑爆磁盘；上限内正常落盘。
 #[tokio::test]
 async fn 粘贴落盘有大小上限() {
-    use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("paste-cap");
     let db = state.db.clone();
     let session = db.create_session(&dir.to_string_lossy()).unwrap();
@@ -950,7 +943,6 @@ fn plugin_upsert_req_接受snake与camel两种字段名() {
 /// 同时验证：任务不在运行时返回 409（应改用普通提交），运行中返回 202。
 #[tokio::test]
 async fn 插入与排队入口共用输入上限并有运行态校验() {
-    use axum::body::to_bytes;
     let (state, dir) = crate::test_support::state("input-route");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
@@ -1241,7 +1233,6 @@ fn 维护收集的cwd需多源以覆盖孤儿工作区() {
 /// - 只登记了 `skipped_large`/`failed` 的任务 `undoable=false`（按下去什么都不会发生）。
 #[tokio::test]
 async fn 会话最后改动端点按可撤销判据选出已结束的任务() {
-    use axum::body::to_bytes;
     use axum::response::Response;
 
     async fn json_of(resp: Response) -> serde_json::Value {
@@ -1334,7 +1325,6 @@ async fn 会话最后改动端点按可撤销判据选出已结束的任务() {
 ///   「换行折叠 + 截断」在服务端发生而界面看不见，用户会以为改成功了。
 #[tokio::test]
 async fn 会话重命名端点判归属并回显归一化标题() {
-    use axum::body::to_bytes;
     use axum::response::Response;
 
     async fn call(
@@ -1416,7 +1406,6 @@ async fn 会话重命名端点判归属并回显归一化标题() {
 /// （缺字段会让前端把「未知」渲染成空白，用户分不清「没改」与「没统计」）。
 #[tokio::test]
 async fn 任务列表每条都带文件改动统计() {
-    use axum::body::to_bytes;
     use axum::extract::Query;
 
     let (state, dir) = crate::test_support::state("runs-change-counts");
@@ -1505,8 +1494,6 @@ async fn 会话探针把存在不存在与库故障分成三种答案() {
 /// 这里用真文件走一遍两种情形，而不是只断言字段存在（存在但永远是 null 也算"有字段"）。
 #[tokio::test]
 async fn 改动清单给出撤销会不会真的改动磁盘() {
-    use axum::body::to_bytes;
-
     let (state, dir) = crate::test_support::state("changes-will-change");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
@@ -1556,8 +1543,6 @@ async fn 改动清单给出撤销会不会真的改动磁盘() {
 /// 而它此刻还是任务之后的内容 —— 这类误信比报错难查得多。
 #[tokio::test]
 async fn 撤销子集入口拒绝点错与未镜像的路径() {
-    use axum::body::to_bytes;
-
     let (state, dir) = crate::test_support::state("undo-subset");
     let db = state.db.clone();
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
@@ -1669,7 +1654,6 @@ async fn 撤销子集入口拒绝点错与未镜像的路径() {
 /// 客户端读成「查到了，只是内容为空」。回 index.html 只在浏览器刷新前端路由时才需要。
 #[tokio::test]
 async fn 未知接口路径返回404而不是页面() {
-    use axum::body::to_bytes;
     use axum::http::header::CONTENT_TYPE;
 
     let ct_of = |resp: &Response| -> String {
@@ -1727,8 +1711,6 @@ async fn 未知接口路径返回404而不是页面() {
 /// 摘掉 `#[serde(default)]` 后测试照样绿——那是假测试。
 #[tokio::test]
 async fn 规则与子代理端点接受单源查询参数() {
-    use axum::body::to_bytes;
-    use tower::ServiceExt;
     let (state, dir) = crate::test_support::state("rules-agents-single-source");
     let project = dir.join("proj");
     std::fs::create_dir_all(project.join(".coder/rules")).unwrap();
@@ -1759,23 +1741,7 @@ description: 只读评审
 
     let get = |uri: String| {
         let app = app.clone();
-        async move {
-            let req = axum::http::Request::builder()
-                .method("GET")
-                .uri(uri)
-                .body(axum::body::Body::empty())
-                .unwrap();
-            let resp = app.oneshot(req).await.unwrap();
-            let status = resp.status();
-            let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                panic!(
-                    "响应体不是 JSON: {e}（{}）",
-                    String::from_utf8_lossy(&bytes)
-                )
-            });
-            (status, json)
-        }
+        async move { get_json(app, uri).await }
     };
     let names = |v: &serde_json::Value, key: &str| -> Vec<String> {
         v[key]
@@ -1938,17 +1904,10 @@ fn urlencoding(s: &str) -> String {
 /// 本用例即红——`finish_goal` 曾长期处于「白名单校验收它、清单不列它」的状态。
 #[tokio::test]
 async fn 工具清单覆盖白名单可列出的全部内置名() {
-    use tower::ServiceExt;
     let (state, dir) = crate::test_support::state("tools-catalog-same-source");
     let app = super::router().with_state(state.clone());
-    let req = axum::http::Request::builder()
-        .method("GET")
-        .uri("/api/tools")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let v = crate::test_support::json_body(resp).await;
+    let (status, v) = get_json(app, "/api/tools".to_string()).await;
+    assert_eq!(status, StatusCode::OK);
     let listed: Vec<String> = v["tools"]
         .as_array()
         .map(|a| {
@@ -2549,8 +2508,6 @@ async fn call_compact(
     uri: String,
     state: &crate::state::SharedState,
 ) -> (axum::http::StatusCode, serde_json::Value) {
-    use axum::body::to_bytes;
-    use tower::ServiceExt;
     let app = super::router().with_state(state.clone());
     let req = axum::http::Request::builder()
         .method(method)

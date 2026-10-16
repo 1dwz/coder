@@ -37,6 +37,7 @@ const t = (name, fn) => cases.push([name, fn])
 t('共享骨架导出全部原语，且两个分区都导入并使用它', () => {
   const prims = [
     'SectionShell', 'ListToolbar', 'ListRow', 'ListGroup',
+    'NoMatchHint', 'ConfirmDeleteRow',
     'EditorTopBar', 'EditorBlock', 'EditorActions',
   ]
   for (const fn of prims) {
@@ -45,7 +46,7 @@ t('共享骨架导出全部原语，且两个分区都导入并使用它', () =>
   for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区']]) {
     assert.match(
       src,
-      /import \{\s*SectionShell, ListToolbar, ListRow, ListGroup,\s*EditorTopBar, EditorBlock, EditorActions,\s*\} from '\.\/settingsSplit\.jsx'/,
+      /import \{\s*SectionShell, ListToolbar, ListRow, ListGroup,\s*NoMatchHint, ConfirmDeleteRow,\s*EditorTopBar, EditorBlock, EditorActions,\s*\} from '\.\/settingsSplit\.jsx'/,
       `${why}必须导入整套共享骨架（各拼一份必然漂移）`,
     )
     for (const comp of prims) {
@@ -96,10 +97,35 @@ t('两个分区的行都给出「编辑 / 删除」，且内置条目两个按�
 })
 
 t('列表行的删除是行内二次确认（记住是哪一行），不是立即删', () => {
+  // 确认块本身是**共享件**（`ConfirmDeleteRow`）：两处原先各写一份，
+  // 而删除不可逆——「点了没反应」（没接 onConfirm）与
+  // 「连点两次发两遍请求」（漏了 disabled）都不会报错，所以逐项钉住共享件。
+  const block = /export function ConfirmDeleteRow\([\s\S]*?\n\}/.exec(SPLIT)
+  assert.ok(block, 'ConfirmDeleteRow 必须仍以具名函数导出（解析不到 = 本条会退化成摆设）')
+  assert.match(block[0], /className="modes-row-confirm"/, '确认块必须有独立类名')
+  assert.match(block[0], /disabled=\{deleting\}/, '确认按钮必须按 deleting 禁用（否则连点会发两遍删除请求）')
+  assert.match(block[0], /不可撤销/, '确认文案必须写明后果不可撤销')
+  assert.match(block[0], /onClick=\{onCancel\}/, '「取消」必须接上回调（否则用户出不了确认态）')
+
   for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区']]) {
     assert.match(src, /setConfirmRow\(/, `${why}必须先进入「待确认」而不是直接删`)
     assert.match(src, /confirmRow === /, `${why}确认框必须只对被点的那一行出现`)
-    assert.match(src, /className="modes-row-confirm"/, `${why}确认块必须有独立类名`)
+    assert.match(src, /<ConfirmDeleteRow(?![A-Za-z0-9_])/, `${why}必须渲染共享确认块`)
+    assert.match(src, /onCancel=\{\(\) => setConfirmRow\(null\)\}/, `${why}「取消」必须清掉待确认行`)
+    assert.match(src, /deleting=\{deleting\}/, `${why}必须把删除中状态传下去`)
+    // 旧的自拼确认块不得复活
+    assert.doesNotMatch(src, /<div className="modes-row-confirm"/, `${why}不得再自拼确认块（已收口到共享件）`)
+  }
+})
+
+t('「筛完一条不剩」的出口是共享件，两个分区都接上清除回调', () => {
+  const hint = /export function NoMatchHint\([\s\S]*?\n\}/.exec(SPLIT)
+  assert.ok(hint, 'NoMatchHint 必须仍以具名函数导出')
+  assert.match(hint[0], /onClick=\{onClear\}/, '「清除筛选」必须接上回调（它是用户从这个状态里走出来的唯一入口）')
+  assert.match(hint[0], /className="btn small modes-filter-clear"/, '按钮形态必须一致（两个分区共用同一套样式）')
+  for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区']]) {
+    assert.match(src, /<NoMatchHint(?![A-Za-z0-9_])/, `${why}必须渲染共享空态提示`)
+    assert.match(src, /onClear=\{\(\) => setFilter\(''\)\}/, `${why}必须接上清除回调（不接 = 按钮点了没反应）`)
   }
 })
 
@@ -182,6 +208,7 @@ t('两个分区的筛选都是纯前端 useMemo，且真的作用在清单上', 
     assert.match(src, /\.toLowerCase\(\)\.includes\(q\)/, `${why}筛选判据必须忽略大小写地匹配`)
     assert.match(src, /g\.items\.length === 0/, `${why}必须能判「筛完一条都没有」（逐节判空）`)
     assert.match(src, /setFilter\(''\)/, `${why}「一条都没匹配」必须给出清除筛选的出口`)
+    assert.match(src, /<NoMatchHint(?![A-Za-z0-9_])/, `${why}「一条都没匹配」必须用共享空态（出口的唯一实现）`)
   }
 })
 
