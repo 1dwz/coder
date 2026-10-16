@@ -15,28 +15,29 @@ fn new_session(state: &SharedState, cwd: &str) -> String {
     state.db.create_session(cwd).unwrap().id
 }
 
-// ---------------------------------------------------------------------------
-// 持久层
-// ---------------------------------------------------------------------------
-
-#[test]
-fn 建表幂等且每会话至多一个活跃目标() {
-    let (state, dir) = state_and_dir("goal-schema");
-    ensure_schema(&state.db).unwrap(); // 二次调用不得报错
-    let sid = new_session(&state, ".");
-    // 直接插两条 active 目标：第二个必须被部分唯一索引拒绝（库级保证单活跃）。
-    let mut g1 = Goal {
-        id: "g1".into(),
-        session_id: sid.clone(),
-        objective: "目标一".into(),
+/// `Goal` 的测试夹具：**只有三项必填**——`id` / 会话归属 / `status`，其余走默认值。
+///
+/// 为什么必须有它：本文件原有 18 处各自铺开 21 个字段（每处 21~31 行、合计约 430 行），
+/// 而其中大多数字段在全部 18 处都取同一个值（`usage_since` 恒 `None`、
+/// `consecutive_errors` 17/18 处为 0、两个时间戳 17/18 处为 `now_rfc3339()`）。
+/// 更麻烦的是有几处用了字段简写（`turns,` / `finish_claimed,`），
+/// 于是「这个用例里目标的默认态是什么」在每个用例里含义都不同，
+/// 给 `Goal` 加一个字段时也没人知道该改几处。
+///
+/// 需要别的值时用**结构体更新语法**就地覆盖，只写真正要偏离默认的字段：
+/// `Goal { turns: 3, ..mk_goal("g", sid, STATUS_ACTIVE) }`
+fn mk_goal(id: &str, session_id: &str, status: &str) -> Goal {
+    Goal {
+        id: id.into(),
+        session_id: session_id.into(),
+        objective: "o".into(),
         done_when: None,
-        status: "active".into(),
+        status: status.into(),
         turns: 1,
         max_turns: 5,
         consecutive_errors: 0,
         current_run_id: None,
         finish_claimed: 0,
-
         finish_outcome: None,
         blocked_count: 0,
         last_blocker: None,
@@ -48,6 +49,22 @@ fn 建表幂等且每会话至多一个活跃目标() {
         created_at: crate::clock::now_rfc3339(),
         updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 持久层
+// ---------------------------------------------------------------------------
+
+#[test]
+fn 建表幂等且每会话至多一个活跃目标() {
+    let (state, dir) = state_and_dir("goal-schema");
+    ensure_schema(&state.db).unwrap(); // 二次调用不得报错
+    let sid = new_session(&state, ".");
+    // 直接插两条 active 目标：第二个必须被部分唯一索引拒绝（库级保证单活跃）。
+    let mut g1 = Goal {
+        objective: "目标一".into(),
+        ..mk_goal("g1", &sid, "active")
     };
     db_insert_goal(&state.db, &g1).unwrap();
     assert!(active_for_session(&state.db, &sid).is_some());
@@ -71,28 +88,12 @@ fn 最新目标查询取最近一条() {
     let (state, dir) = state_and_dir("goal-latest");
     let sid = new_session(&state, ".");
     let mut old = Goal {
-        id: "old".into(),
-        session_id: sid.clone(),
         objective: "旧".into(),
-        done_when: None,
-        status: "cancelled".into(),
-        turns: 1,
-        max_turns: 5,
-        consecutive_errors: 0,
-        current_run_id: None,
-        finish_claimed: 0,
-
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        report: None,
         stop_reason: Some("停止".into()),
         created_at: "2020-01-01T00:00:00Z".into(),
         updated_at: "2020-01-01T00:00:00Z".into(),
         finished_at: Some("2020-01-01T00:00:00Z".into()),
+        ..mk_goal("old", &sid, "cancelled")
     };
     db_insert_goal(&state.db, &old).unwrap();
     old.id = "new".into();
@@ -137,30 +138,7 @@ fn 提问超时按上下文分流且被钳制() {
         .db
         .set_setting(SETTING_GOAL_ASK_TIMEOUT, "77")
         .unwrap();
-    let mut g = Goal {
-        id: "g".into(),
-        session_id: sid.clone(),
-        objective: "o".into(),
-        done_when: None,
-        status: "active".into(),
-        turns: 1,
-        max_turns: 5,
-        consecutive_errors: 0,
-        current_run_id: None,
-        finish_claimed: 0,
-
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        report: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
-    };
+    let mut g = mk_goal("g", &sid, "active");
     db_insert_goal(&state.db, &g).unwrap();
     assert_eq!(
         ask_timeout_secs(&state.db, &sid),
@@ -215,28 +193,8 @@ fn finish_goal写入报告与声明标记() {
     let (state, dir) = state_and_dir("goal-finish");
     let sid = new_session(&state, ".");
     let g = Goal {
-        id: "g".into(),
-        session_id: sid.clone(),
-        objective: "o".into(),
-        done_when: None,
-        status: "active".into(),
         turns: 2,
-        max_turns: 5,
-        consecutive_errors: 0,
-        current_run_id: None,
-        finish_claimed: 0,
-
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        report: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("g", &sid, "active")
     };
     db_insert_goal(&state.db, &g).unwrap();
     let v = execute_finish(
@@ -271,28 +229,10 @@ fn seeded_active_goal(state: &SharedState, sid: &str, objective: &str, turns: u3
     state.db.update_run_status(&run.id, "running").unwrap();
     state.db.finish_run_or_log(&run.id, "done", None);
     let g = Goal {
-        id: "g-active".into(),
-        session_id: sid.to_string(),
         objective: objective.to_string(),
-        done_when: None,
-        status: "active".into(),
         turns,
-        max_turns: 5,
-        consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
-        finish_claimed: 0,
-
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        report: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("g-active", sid, "active")
     };
     db_insert_goal(&state.db, &g).unwrap();
     g.id
@@ -434,28 +374,9 @@ async fn 恢复时对已终态当前轮就地推进() {
     state.db.update_run_status(&run.id, "running").unwrap();
     state.db.finish_run_or_log(&run.id, "done", None);
     let g = Goal {
-        id: "g-rec".into(),
-        session_id: sid.clone(),
         objective: "恢复目标".into(),
-        done_when: None,
-        status: "active".into(),
-        turns: 1,
-        max_turns: 5,
-        consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
-        finish_claimed: 0,
-
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        report: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("g-rec", &sid, "active")
     };
     db_insert_goal(&state.db, &g).unwrap();
     recover_stale(state.clone()).await;
@@ -473,28 +394,11 @@ async fn 恢复时对已声明完成的目标归档() {
     state.db.update_run_status(&run.id, "running").unwrap();
     state.db.finish_run_or_log(&run.id, "done", None);
     let g = Goal {
-        id: "g-recdone".into(),
-        session_id: sid.clone(),
         objective: "恢复目标".into(),
-        done_when: None,
-        status: "active".into(),
-        turns: 1,
-        max_turns: 5,
-        consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
         finish_claimed: 1,
-
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
         report: Some("<div>done</div>".into()),
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("g-recdone", &sid, "active")
     };
     db_insert_goal(&state.db, &g).unwrap();
     recover_stale(state.clone()).await;
@@ -521,28 +425,11 @@ fn 首轮与续跑提示都含目标与完成标准() {
     assert!(first_round_prompt("x", None, 8, 0).contains("用户未显式给出完成标准"));
 
     let mut g = Goal {
-        id: "g".into(),
-        session_id: "s".into(),
         objective: "修好登录".into(),
         done_when: Some("测试全绿".into()),
-        status: "active".into(),
         turns: 3,
         max_turns: 8,
-        consecutive_errors: 0,
-        current_run_id: None,
-        finish_claimed: 0,
-
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        report: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("g", "s", "active")
     };
     let cont = continuation_prompt(&g, "done", Some("已完成 A"), None);
     assert!(cont.contains("第 3 轮"));
@@ -619,27 +506,13 @@ fn 只读状态工具返回目标进度与预算() {
     assert_eq!(v["active"], false);
 
     let mut g = Goal {
-        id: "gs".into(),
-        session_id: sid.clone(),
-        objective: "o".into(),
-        done_when: None,
-        status: STATUS_ACTIVE.into(),
         turns: 2,
         max_turns: 9,
-        consecutive_errors: 0,
-        current_run_id: None,
-        finish_claimed: 0,
-        finish_outcome: None,
         blocked_count: 2,
         last_blocker: Some("缺权限".into()),
-        report: None,
         token_budget: 1000,
         tokens_used: 300,
-        usage_since: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("gs", &sid, STATUS_ACTIVE)
     };
     db_insert_goal(&state.db, &g).unwrap();
     let v = execute_status(&state.db, &sid);
@@ -697,27 +570,10 @@ fn claim_blocked(state: &SharedState, sid: &str, blocker: &str) -> (Goal, String
     state.db.finish_run_or_log(&run.id, "done", None);
     // 挂一个 active goal 指向这个 run
     let g = Goal {
-        id: "g-blk".into(),
-        session_id: sid.to_string(),
         objective: "做事".into(),
-        done_when: None,
-        status: STATUS_ACTIVE.into(),
-        turns: 1,
         max_turns: 50,
-        consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
-        finish_claimed: 0,
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        report: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("g-blk", sid, STATUS_ACTIVE)
     };
     db_insert_goal(&state.db, &g).unwrap();
     let v = execute_finish(
@@ -754,27 +610,8 @@ fn blocked缺blocker或非法outcome被拒绝() {
     let run = state.runs.create(&sid, "t").unwrap();
     state.db.finish_run_or_log(&run.id, "done", None);
     let mut g = Goal {
-        id: "g".into(),
-        session_id: sid.clone(),
-        objective: "o".into(),
-        done_when: None,
-        status: STATUS_ACTIVE.into(),
-        turns: 1,
-        max_turns: 5,
-        consecutive_errors: 0,
         current_run_id: Some(run.id),
-        finish_claimed: 0,
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        report: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("g", &sid, STATUS_ACTIVE)
     };
     db_insert_goal(&state.db, &g).unwrap();
     // blocked 不给 blocker → 拒绝
@@ -810,27 +647,12 @@ fn insert_goal_with_blocked(
     last_blocker: Option<&str>,
 ) {
     let g = Goal {
-        id: id.into(),
-        session_id: sid.to_string(),
-        objective: "o".into(),
-        done_when: None,
-        status: STATUS_ACTIVE.into(),
-        turns: 1,
         max_turns: 50,
-        consecutive_errors: 0,
-        current_run_id: None,
         finish_claimed,
         finish_outcome: finish_outcome.map(str::to_string),
         blocked_count,
         last_blocker: last_blocker.map(str::to_string),
-        report: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal(id, sid, STATUS_ACTIVE)
     };
     db_insert_goal(&state.db, &g).unwrap();
 }
@@ -987,27 +809,16 @@ fn blocked发生在最后一轮时遵守轮数上限不额外续跑() {
         state.db.update_run_status(&run.id, "running").unwrap();
         state.db.finish_run_or_log(&run.id, "done", None);
         let g = Goal {
-            id: "g-last".into(),
-            session_id: sid.clone(),
             objective: "做事".into(),
-            done_when: None,
-            status: STATUS_ACTIVE.into(),
             turns: 2,
             max_turns: 2,
-            consecutive_errors: 0,
             current_run_id: Some(run.id.clone()),
             finish_claimed: 1,
             finish_outcome: Some(OUTCOME_BLOCKED.into()),
             blocked_count: 1,
             last_blocker: Some("需要管理员权限".into()),
             report: Some("<div>卡住</div>".into()),
-            token_budget: 0,
-            tokens_used: 0,
-            usage_since: None,
-            stop_reason: None,
-            created_at: crate::clock::now_rfc3339(),
-            updated_at: crate::clock::now_rfc3339(),
-            finished_at: None,
+            ..mk_goal("g-last", &sid, STATUS_ACTIVE)
         };
         db_insert_goal(&state.db, &g).unwrap();
         supervise(&state, &sid, &run.id, "done", None, None);
@@ -1038,27 +849,16 @@ fn blocked续跑时预算耗尽判失败而非绕过预算() {
         state.db.update_run_status(&run.id, "running").unwrap();
         state.db.finish_run_or_log(&run.id, "done", None);
         let g = Goal {
-            id: "g-bbudget".into(),
-            session_id: sid.clone(),
             objective: "做事".into(),
-            done_when: None,
-            status: STATUS_ACTIVE.into(),
-            turns: 1,
             max_turns: 50,
-            consecutive_errors: 0,
             current_run_id: Some(run.id.clone()),
             finish_claimed: 1,
             finish_outcome: Some(OUTCOME_BLOCKED.into()),
             blocked_count: 1,
             last_blocker: Some("需要管理员权限".into()),
-            report: Some("<div>卡住</div>".into()),
             token_budget: 100,
-            tokens_used: 0,
-            usage_since: None,
-            stop_reason: None,
-            created_at: crate::clock::now_rfc3339(),
-            updated_at: crate::clock::now_rfc3339(),
-            finished_at: None,
+            report: Some("<div>卡住</div>".into()),
+            ..mk_goal("g-bbudget", &sid, STATUS_ACTIVE)
         };
         db_insert_goal(&state.db, &g).unwrap();
         // goal 创建之后花了 120 tokens（超过 100 预算）。
@@ -1144,27 +944,15 @@ fn 正常推进轮清零阻塞计数() {
 #[test]
 fn blocked续跑提示含次数与换做法要求() {
     let mut g = Goal {
-        id: "g".into(),
-        session_id: "s".into(),
         objective: "修好登录".into(),
-        done_when: None,
-        status: STATUS_ACTIVE.into(),
         turns: 2,
         max_turns: 8,
-        consecutive_errors: 0,
-        current_run_id: None,
         finish_claimed: 1,
         finish_outcome: Some("blocked".into()),
         blocked_count: 2,
         last_blocker: Some("需要管理员权限".into()),
         report: Some("<div>已试过 A/B</div>".into()),
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("g", "s", STATUS_ACTIVE)
     };
     let p = continuation_prompt(
         &g,
@@ -1495,27 +1283,9 @@ fn goal旧表补列迁移幂等() {
     // 新列必须存在且可写
     let sid = new_session(&state, ".");
     let mut g = Goal {
-        id: "gm".into(),
-        session_id: sid,
-        objective: "o".into(),
-        done_when: None,
-        status: STATUS_ACTIVE.into(),
-        turns: 1,
-        max_turns: 5,
-        consecutive_errors: 0,
-        current_run_id: None,
-        finish_claimed: 0,
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        report: None,
         token_budget: 123,
         tokens_used: 45,
-        usage_since: None,
-        stop_reason: None,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
+        ..mk_goal("gm", &sid, STATUS_ACTIVE)
     };
     db_insert_goal(&state.db, &g).unwrap();
     let back = db_get_goal(&state.db, "gm").unwrap().unwrap();
@@ -1604,35 +1374,19 @@ fn goal旧版表自动补齐新列且默认值正确() {
 /// 插一条指定状态的 goal（无当前轮 run），返回 goal id。
 fn insert_goal(state: &SharedState, sid: &str, id: &str, status: &str) -> String {
     let g = Goal {
-        id: id.into(),
-        session_id: sid.to_string(),
         objective: "原目标".into(),
-        done_when: None,
-        status: status.into(),
-        turns: 1,
-        max_turns: 5,
-        consecutive_errors: 0,
-        current_run_id: None,
         finish_claimed: if status == "completed" { 1 } else { 0 },
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        report: None,
         stop_reason: if status == "active" {
             None
         } else {
             Some("终态".into())
         },
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
         finished_at: if status == "active" {
             None
         } else {
             Some(crate::clock::now_rfc3339())
         },
+        ..mk_goal(id, sid, status)
     };
     db_insert_goal(&state.db, &g).unwrap();
     g.id
@@ -1734,27 +1488,21 @@ fn 删除终态目标与不存在目标() {
 /// 恢复必须把它们全部清掉。返回 goal id。
 fn insert_terminal_goal(state: &SharedState, sid: &str, id: &str, status: &str) -> String {
     let g = Goal {
-        id: id.into(),
-        session_id: sid.to_string(),
         objective: "把功能做完".into(),
         done_when: Some("测试全绿".into()),
-        status: status.into(),
         turns: 4,
-        max_turns: 5,
         consecutive_errors: 2,
         current_run_id: Some("run-old".into()),
         finish_claimed: 1,
         finish_outcome: Some(OUTCOME_COMPLETE.into()),
         blocked_count: 3,
         last_blocker: Some("缺依赖".into()),
-        report: Some("<div>旧报告</div>".into()),
         token_budget: 999,
         tokens_used: 777,
-        usage_since: None,
+        report: Some("<div>旧报告</div>".into()),
         stop_reason: Some("上一周期的终止原因".into()),
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
         finished_at: Some(crate::clock::now_rfc3339()),
+        ..mk_goal(id, sid, status)
     };
     db_insert_goal(&state.db, &g).unwrap();
     g.id
