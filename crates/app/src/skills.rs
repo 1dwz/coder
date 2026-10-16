@@ -334,7 +334,7 @@ pub fn execute_use_skill(scope: &Scope, args: &serde_json::Value) -> ExecuteResp
 /// 仅按全局目录执行的兼容包装（**测试专用**）。
 ///
 /// 生产路径（`agent` 的工具轮）必须用 [`execute_use_skill`] 并传入本轮作用域。
-/// 标 `#[cfg(test)]` 的理由同 [`load_body`]：不给「绕开作用域」留一个顺手可用的入口。
+/// 标 `#[cfg(test)]` 的理由同 [`load_body_in_scope`]：不给「绕开作用域」留一个顺手可用的入口。
 #[cfg(test)]
 pub fn execute_use_skill_global(db: &Db, args: &serde_json::Value) -> ExecuteResponse {
     let scope = Scope {

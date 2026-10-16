@@ -51,7 +51,7 @@ const TMP_SUFFIX: &str = ".md.tmp";
 
 /// 从查询参数解析出**要操作哪一层**——`scope=global` 时**不要 cwd**。
 ///
-/// 为什么必须与 [`resolve_target`] 分开、而不能先无条件 `cwd_of`：`cwd_of` 要求
+/// 为什么必须与 [`resolve_write_target`] 分开、而不能先无条件 `cwd_of`：`cwd_of` 要求
 /// `cwd` 或 `session_id` 至少有一个，而**全局层完全不依赖工作区**。
 /// 先要 cwd 的写法（本模块 DELETE 曾经如此）会造成两个问题：
 /// ① 与 `PUT` 自相矛盾——同一个资源，「写全局」不需要 cwd，「删全局」却需要；
@@ -381,7 +381,7 @@ pub(super) async fn get_agent(
 }
 
 /// 读取语义的作用域解析：`project` 只要求 cwd 非空（**不要求目录存在**，与写侧
-/// [`resolve_target`] 有意不同——读一个刚被删掉的工作区应当得到空/404 而不是 400）。
+/// [`resolve_write_target`] 有意不同——读一个刚被删掉的工作区应当得到空/404 而不是 400）。
 fn resolve_read_target(raw: &str, cwd: &str) -> Result<AgentOrigin, String> {
     match raw {
         "project" => {
