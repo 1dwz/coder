@@ -3863,18 +3863,29 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
     let mut budget = crate::agent::compaction::RecoveryBudget::default();
 
     // ① 瞬时抖动（Server 5xx）→ 原样重试一次
-    let ok = try_recover(
-        &state,
-        &cfg,
-        &sid,
-        &mut messages,
-        &mut ids,
-        &[],
-        &sink,
-        &mut budget,
-        &LlmError::Server("上游 502".into()),
-    )
-    .await;
+
+    // 本用例三处调用逐字只差最后那个错误值（9 个实参、11 行样板）。
+    // 收敛成一个宏（不用闭包：闭包返回借用的 future 会撞生命周期，实测过）。
+    // 用意不在省行数——三处各写一份时，`try_recover` 签名改动漏改一处**不会编译失败**
+    // （`&[]` 与 `&mut budget` 这类引用参数能互相顶替，类型仍然对得上）。
+    macro_rules! recover {
+        ($e:expr) => {
+            try_recover(
+                &state,
+                &cfg,
+                &sid,
+                &mut messages,
+                &mut ids,
+                &[],
+                &sink,
+                &mut budget,
+                $e,
+            )
+            .await
+        };
+    }
+
+    let ok = recover!(&LlmError::Server("上游 502".into()));
     assert!(ok, "瞬时故障应被接受（原样重试一次）");
     assert!(budget.retry_used, "原样重试那份被用掉");
     assert!(
@@ -3883,18 +3894,7 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
     );
 
     // ② 紧接着真溢出：**必须仍被接受**（旧实现在这里直接终止任务）
-    let ok = try_recover(
-        &state,
-        &cfg,
-        &sid,
-        &mut messages,
-        &mut ids,
-        &[],
-        &sink,
-        &mut budget,
-        &LlmError::Overflow("maximum context length".into()),
-    )
-    .await;
+    let ok = recover!(&LlmError::Overflow("maximum context length".into()));
     assert!(
         ok,
         "抖动过后遇到溢出仍必须能压缩重试（旧实现：配额已被抖动吃掉，任务当场死）"
@@ -3907,18 +3907,7 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
     );
 
     // ③ 两档都用完后再遇溢出 → 才终止（防止无限循环）
-    let ok = try_recover(
-        &state,
-        &cfg,
-        &sid,
-        &mut messages,
-        &mut ids,
-        &[],
-        &sink,
-        &mut budget,
-        &LlmError::Overflow("maximum context length".into()),
-    )
-    .await;
+    let ok = recover!(&LlmError::Overflow("maximum context length".into()));
     assert!(!ok, "压缩配额已用完，不得再恢复（否则会无限循环）");
 
     let _ = std::fs::remove_dir_all(&dir);
