@@ -124,40 +124,9 @@ async fn panic_后强制收尾并释放活跃位() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 回归护栏：panic 位置必须能被捕获并落进 `runs.error`。
-///
-/// 背景（实测事故）：线上 6 个 run 因 `start/end of range should be a
-/// character boundary` 终止，但落库只有消息文本、**没有位置**，导致排查只能
-/// 靠猜（曾误判为 frontmatter 切片，真因在 edit 工具的偏移计算）。
-/// `catch_unwind` 的载荷不含位置，故需在 panic 瞬间由 hook 记录。
-#[test]
-fn panic位置可被捕获并取出() {
-    // 取用即清空：上一次测试可能残留位置，先排空
-    let _ = take_panic_location();
-    // 顺序很关键：先装静音 hook（不打印），再让 install_panic_location_hook
-    // 包裹它（它会把当前 hook 存为 prev 并在记录后转发）。
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    install_panic_location_hook();
-    let caught = std::panic::catch_unwind(|| {
-        panic!("模拟内部 panic");
-    });
-    std::panic::set_hook(prev_hook);
-    assert!(caught.is_err(), "应捕获到 panic");
-    let loc = take_panic_location();
-    let loc = loc.expect("hook 必须已记录 panic 位置");
-    // 不写死文件名：测试体可位于 `agent.rs` 或拆出的 `agent/tests.rs`，
-    // 两者都应被视为「agent 模块内」。
-    assert!(
-        loc.contains("agent"),
-        "位置应指向 panic 所在文件，实际: {loc}"
-    );
-    assert!(
-        loc.split(':').count() >= 3,
-        "位置应为 文件:行:列 形态，实际: {loc}"
-    );
-    assert!(take_panic_location().is_none(), "取用后必须清空");
-}
+// 「panic 位置可被捕获并取出」的用例已随实现迁到 `crate::panic_guard::tests`
+// （`位置可被捕获并取出且取用即清空`）：那里是唯一实现所在，守它的人应该在同一处。
+// 本文件只保留**端到端**的那条——panic 发生后 `runs.error` 落库且活跃位释放。
 
 /// 回归护栏（「停止按钮无效 / 无法终止」）：run 卡在长时工具（`wait_task`）里时，
 /// `POST /api/runs/:id/cancel` 的协作式取消必须能**及时**让 run 走到终态 `cancelled`。

@@ -33,6 +33,7 @@ mod mcp;
 mod memory;
 mod model_catalog;
 mod modes;
+mod panic_guard;
 mod paths;
 mod pins;
 mod plan;

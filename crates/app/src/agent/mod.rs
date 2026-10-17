@@ -104,12 +104,15 @@ pub fn spawn_run(
         let caught = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
         if let Err(panic) = caught {
             let reason = panic_message(&panic);
-            // 位置来自 `main.rs::install_panic_location_hook`（进程启动时安装一次）：
+            // 位置来自进程启动时安装的 hook（见 `install_panic_location_hook`）：
             // catch_unwind 的载荷**只有消息文本、没有位置**，而默认 hook 的 location
             // 只打到 stderr（本服务无 stderr 收集）。实测教训：线上 6 次 panic 落库
             // 全是一句 `start/end of range should be a character boundary`，无位置信息
             // → 排查只能靠猜，曾误判为 frontmatter 切片。
-            let location = PANIC_LOCATION.with(|c| c.borrow_mut().take());
+            //
+            // 走 `take_panic_location()` 而不是直接读 thread-local：取用即清空这条语义
+            // 只该有一处实现（两处各写一次必然分叉——一处忘了 take，位置就会串到下一轮）。
+            let location = take_panic_location();
             let detail = match &location {
                 Some(loc) => format!("任务执行内部错误（panic）: {reason}（位置 {loc}）"),
                 None => format!("任务执行内部错误（panic）: {reason}"),
@@ -129,56 +132,9 @@ pub fn spawn_run(
     })
 }
 
-// panic 位置（`文件:行:列`）的线程本地缓存，由进程启动时安装的 hook 写入
-// （见 `install_panic_location_hook`），`spawn_run` 的收尾路径读出并落进 `runs.error`。
-//
-// 为何用线程本地而非全局：`catch_unwind` 捕获的载荷不含位置，只能靠 hook 在 panic
-// 发生的那一刻取 `panic_info.location()`；ThreadLocal 避免多 run 并发时位置串味。
-thread_local! {
-    static PANIC_LOCATION: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// 安装 panic hook：在 panic 发生瞬间记下 `文件:行:列`，供各收尾路径读取。
-///
-/// **进程启动时调用一次**（`main.rs`）。不要放进 `spawn_run`：那里每个 run 都
-/// `take_hook`/`set_hook` 会在并发 run 之间互相覆盖、恢复错 hook（且 take 全局 hook
-/// 与并行 await 天然不匹配）。hook 只额外记录位置，随后仍调用原 hook——
-/// 默认 hook 的输出（含 backtrace）行为不变。
-pub fn install_panic_location_hook() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
-        let _ = PANIC_LOCATION.try_with(|c| {
-            if let Ok(mut slot) = c.try_borrow_mut() {
-                *slot = loc;
-            }
-        });
-        prev(info);
-    }));
-}
-
-/// 取出并清除本线程最近一次 panic 的位置（`文件:行:列`）。
-///
-/// 取用即清空（`take`），避免上一个 run 的位置残留、误配给下一个 run。
-pub fn take_panic_location() -> Option<String> {
-    PANIC_LOCATION.with(|c| c.borrow_mut().take())
-}
-
-/// 从 `catch_unwind` 的 panic 载荷中提取可读文案（`&str` / `String` 两种常见形态）。
-/// 对其它载荷类型（自定义 panic 值）返回占位文案——**不**尝试 Debug 格式化，
-/// 因为 panic 载荷可能不实现 `Debug`，格式化本身会引发二次 panic。
-pub fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = panic.downcast_ref::<&str>() {
-        (*s).to_string()
-    } else if let Some(s) = panic.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "未知 panic 载荷".to_string()
-    }
-}
+// panic 位置捕获已抽到 `crate::panic_guard`（进程级诊断基础设施，与 agent 循环无关）。
+// 这里只转出，保证既有调用点（`agent::*`）与测试一字不改。
+pub use crate::panic_guard::{install_panic_location_hook, panic_message, take_panic_location};
 
 /// 统一执行入口：加载 run → 注册活跃 entry → 幂等插入 user 消息 → 执行 → 终态落库。
 ///
