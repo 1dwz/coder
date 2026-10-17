@@ -331,13 +331,11 @@ fn truncate_head_tail(content: &str) -> Option<Truncated> {
         by_lines = true;
     }
     if text.len() > MAX_BYTES {
-        let mut end = MAX_BYTES;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
+        // 字符边界回退由 `text::truncate_bytes` 唯一实现（旧实现此处另写一遍同样的循环）。
+        let head = crate::text::truncate_bytes(&text, MAX_BYTES).to_string();
         text = format!(
             "{}\n... [输出超出 {}KB，已按字节截断]",
-            &text[..end],
+            head,
             MAX_BYTES / 1024
         );
     }

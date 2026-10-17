@@ -165,12 +165,9 @@ fn read_file_ref(cwd: &str, rel: &str) -> String {
             }
             // 编码 hook：统一转 UTF-8 + LF 换行符
             let decoded = crate::tools::encoding::decode_file_bytes(&bytes);
-            let mut end = decoded.text.len().min(MAX_FILE_REF_BYTES);
-            while end > 0 && !decoded.text.is_char_boundary(end) {
-                // 不切断 UTF-8 多字节字符
-                end -= 1;
-            }
-            let text = &decoded.text[..end];
+            // 截断点回退到 UTF-8 字符边界由 `text::truncate_bytes` 唯一实现
+            // （旧实现五处各写一遍 `is_char_boundary` 回退循环）。
+            let text = crate::text::truncate_bytes(&decoded.text, MAX_FILE_REF_BYTES);
             if bytes.len() > MAX_FILE_REF_BYTES {
                 format!(
                     "{text}\n…（文件过大，已截断前 {MAX_FILE_REF_BYTES} 字节，完整文件: {rel}）"

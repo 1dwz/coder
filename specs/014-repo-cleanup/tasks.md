@@ -165,7 +165,31 @@
 
 `pwsh ./check.ps1` 退出码 0（6/6）。
 
-### T107 记忆库符号时效性全量复核（无用记忆的第二批）`[US4]` ✅
+### T107 UTF-8 字符边界回退循环五处收敛（无用代码，第二批）`[US2]` ✅
+
+**这是记忆「待办池」里唯一还剩的代码项**（我在 T108 复核时差点照抄旧标记把它标成已完成，
+靠探针实测纠正为「仍未做」，本轮做掉）。
+
+- **判据**：五处各写一遍同样的 `while end > 0 && !s.is_char_boundary(end) { end -= 1 }`
+  ——`skills.rs:245`、`agent/augment.rs:169`、`agent/tool_names.rs:37`、`rules/mod.rs:289`、
+  `tools/exec/mod.rs:335`，语义与 `text::truncate_bytes`（`text.rs:88`）**逐字等价**。
+- **处置**：五处改调 `text::truncate_bytes` / `truncate_bytes_with_note`；未超限路径保持**移动**原串
+  （不白克隆一份）。
+- **有意不动的两处**（判据写进 `text.rs` 的文档与下方）：
+  - `tools/tasks/mod.rs:70` 那处**方向相反**（保留尾部、`drain(..cut)`），语义不同，不得合；
+  - `tools/edit/mod.rs:578` 的 `is_char_boundary` 是**写入前的越界防线**（宁可拒绝写入也不 panic），
+    不是截断逻辑，不得合。
+- **验证**：`cargo test -p app --bins -- skills:: rules:: tools::exec:: tools::edit:: agent::tests::cap`
+  **74 passed; 0 failed**；全量 `pwsh ./check.ps1` **6/6，退出码 0**。
+- **反向对照**：把 `text::truncate_bytes` 的边界回退整个去掉（退化成裸 `&s[..limit]`）→
+  `text::tests::字节截断_不切断多字节字符`、`text::tests::字节截断结果恒为合法_utf8`、
+  `rules::tests::truncation_respects_utf8_boundary` 共 **3 例红、退出码 101**；
+  还原后 `text:: skills:: rules::` **59 passed**。
+- **残留读数**：全仓 `is_char_boundary` 只剩 `text.rs:93`（唯一实现）+ 上列两处有意保留。
+
+---
+
+### T108 记忆库符号时效性全量复核（无用记忆的第二批）`[US4]` ✅
 
 **手段**：`.tmp/r7_memory_symcheck.py` —— 把 49 个顶层记忆文件里所有 `` `带::的符号` `` 与
 `` `大写常量/下划线函数名` `` 提取出来，逐个在 `crates/app/src` + `crates/common/src` +
@@ -207,8 +231,6 @@
   那是**假设中的反向对照**，不是「源码里有这个常量」的断言。**不改**。
 - `MISSING` / `UNUSED` / `UNDEFINED` / `ORPHAN` / `SHADOWED` / `UNREGISTERED` / `LEGACY-RUNNER`：
   逐个在 `frontend/scripts/check-*.mjs` 里核实**确实存在**（是脚本打印的标签名，不在 Rust 源码里）。
-
----
 
 ---
 

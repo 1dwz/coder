@@ -283,13 +283,10 @@ fn read_rule(path: &Path, file_name: &str, always_full: bool, layer: RuleLayer) 
             };
 
             let truncated = raw_body.len() > PER_RULE_MAX_BYTES;
+            // 字符边界回退由 `text::truncate_bytes` 唯一实现（旧实现五处各写一遍同样的循环）。
+            // 未超限时移动原串，不白克隆一份。
             let body = if truncated {
-                // 在字符边界处截断，避免切出乱码
-                let mut e = PER_RULE_MAX_BYTES;
-                while e > 0 && !raw_body.is_char_boundary(e) {
-                    e -= 1;
-                }
-                raw_body[..e].to_string()
+                crate::text::truncate_bytes(&raw_body, PER_RULE_MAX_BYTES).to_string()
             } else {
                 raw_body
             };

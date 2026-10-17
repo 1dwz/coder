@@ -33,10 +33,9 @@ pub(super) fn cap_tool_result_text(mut text: String, tool: &str) -> String {
     if text.len() <= MAX_TOOL_RESULT_BYTES {
         return text;
     }
-    let mut end = TOOL_RESULT_HEAD_KEEP;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    // 字符边界回退由 `text::truncate_bytes` 唯一实现（旧实现纯 ASCII 测试下 `is_char_boundary` 恒真，
+    // 回退循环从未进入；现由 `text.rs` 的单测统一钉住边界）。
+    let end = crate::text::truncate_bytes(&text, TOOL_RESULT_HEAD_KEEP).len();
     let omitted = text.len() - end;
     text.truncate(end);
     text.push_str(&format!(

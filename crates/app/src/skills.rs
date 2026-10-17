@@ -240,18 +240,11 @@ fn body(text: &str) -> String {
         }
     }
     let body = body.trim_start_matches('\n');
-    if body.len() > DEFAULT_BODY_LIMIT {
-        let mut end = DEFAULT_BODY_LIMIT;
-        while end > 0 && !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!(
-            "{}\n…（技能正文过长，已截断；完整文件: 可用 read_file 读取）",
-            &body[..end]
-        )
-    } else {
-        body.to_string()
-    }
+    crate::text::truncate_bytes_with_note(
+        body,
+        DEFAULT_BODY_LIMIT,
+        "…（技能正文过长，已截断；完整文件: 可用 read_file 读取）",
+    )
 }
 
 /// 内置 `use_skill` 工具的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
