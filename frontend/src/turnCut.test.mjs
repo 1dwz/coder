@@ -1,0 +1,240 @@
+// `turnCut.js` 的回合内渲染切点契约。
+//
+// 这份测试存在的唯一理由：它守着一条**已在线上复现过**的渲染缺陷 ——
+//   任务运行中插入的纠偏气泡，**F5 刷新 / 切换会话后消失**（2026-10-18 用户报，附截图）。
+//
+// 根因链（三处缺一不可地成立）：
+//   ① `insertStage.js` 在乐观插入时给气泡打 `mid_turn: true`，但 **DB 不存这个标记**；
+//   ② 重载后历史由 DB 重建，那条 `kind='input'` 行丢了 `mid_turn`；
+//   ③ `threadPane` 用 `!m.mid_turn` 找「本轮用户输入」→ 插入行被当成提问 → `end` 前移到
+//      它之后 → 它之后的所有输出被 `slice` 掉，气泡与后续正文一起消失。
+//
+// 修法是把判据补成「`mid_turn` 或 `kind === 'input'`」（两个来源谁在场认谁），
+// 并把这段逻辑从 JSX 抽到纯函数——内联在 `.jsx` 里时只能靠静态扫描来守，
+// 而「判据少写一个条件」这类错误静态扫描挡不住。
+//
+// 反向对照（已实测）：把 `isMidTurnMessage` 里的 `|| m.kind === 'input'` 删掉 →
+// 下面「F5 后」那组用例立刻变红。
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+import { historyEndIndex, inferAnchorFromTools, isMidTurnMessage, splitMidTurnMessages } from './turnCut.js'
+
+import { runCases } from './testRunner.mjs'
+const cases = []
+const t = (name, fn) => cases.push([name, fn])
+
+/// 服务端注入的上下文段（`⟦ctx⟧` 开头，`kind='context'`）。
+const isCtx = (m) => !!m && typeof m.content === 'string' && m.content.startsWith('⟦ctx⟧')
+const ctx = (id) => ({ id, role: 'user', content: '⟦ctx⟧ 可用技能…', kind: 'context' })
+
+t('isMidTurnMessage：mid_turn 与 kind=input 各自都能认出来（两个来源）', () => {
+  // 内存态（乐观插入，还没落库）
+  assert.equal(isMidTurnMessage({ role: 'user', mid_turn: true }), true)
+  // DB 态（F5 后重建，mid_turn 不在场，只剩落库的 kind）
+  assert.equal(isMidTurnMessage({ role: 'user', kind: 'input' }), true)
+  // 普通提问
+  assert.equal(isMidTurnMessage({ role: 'user', content: '原始任务' }), false)
+  // 其它 kind 不算（`background_task` 是宿主回注的结果，不是用户插入）
+  assert.equal(isMidTurnMessage({ role: 'user', kind: 'background_task' }), false)
+  assert.equal(isMidTurnMessage(null), false)
+  assert.equal(isMidTurnMessage(undefined), false)
+})
+
+t('原始任务与上下文段：切点在本轮提问之后（含紧跟的上下文卡）', () => {
+  const msgs = [
+    { id: 1, role: 'user', content: '原始任务' },
+    ctx(2),
+    { id: 3, role: 'assistant', content: '输出' },
+  ]
+  assert.equal(historyEndIndex(msgs, isCtx), 2, '必须含提问与其后的上下文卡，输出由 blocks 接续')
+})
+
+t('【P1】F5 后（DB 重建、无 mid_turn）：插入气泡不得成为切点，其后输出必须留在历史里', () => {
+  // 这是用户报的缺陷的**逐字复现**：注意这些行都没有 mid_turn（DB 不存该字段）。
+  const msgs = [
+    { id: 1, role: 'user', content: '原始任务' },
+    { id: 2, role: 'assistant', content: '第一轮输出' },
+    { id: 3, role: 'user', content: '插入的纠偏', kind: 'input' },
+    { id: 4, role: 'assistant', content: '插入之后的输出' },
+  ]
+  const end = historyEndIndex(msgs, isCtx)
+  assert.equal(end, 1, '切点必须停在本轮提问之后；把插入行当 lastUser 会得到 3')
+  // 关键断言：插入行与其后的输出**都**落在 [0, end) 之外，由 blocks 区接续，
+  // 而不是被整段丢掉。旧实现在这里 end=3，会导致 id=4 永远不显示。
+  assert.ok(end <= 1, `切点必须是 1，实际 ${end}（=3 时插入行之后的所有输出被 slice 掉）`)
+})
+
+t('运行中（有 mid_turn）：插入气泡同样不得成为切点', () => {
+  const msgs = [
+    { id: 1, role: 'user', content: '原始任务' },
+    { id: 2, role: 'assistant', content: '输出' },
+    { id: 'local-1', role: 'user', content: '刚插入', mid_turn: true, pending: true },
+  ]
+  assert.equal(historyEndIndex(msgs, isCtx), 1)
+})
+
+t('负 id 的待生效补入输入不得成为切点（它属于本轮之后）', () => {
+  const msgs = [
+    { id: 1, role: 'user', content: '原始任务' },
+    { id: 2, role: 'assistant', content: '输出' },
+    { id: -7, role: 'user', content: '待生效的纠偏', pending: true, mid_turn: true },
+  ]
+  assert.equal(historyEndIndex(msgs, isCtx), 1)
+})
+
+t('插入行之后又出现真正的新提问：切点必须前移到那条新提问', () => {
+  // 这一条防「修过头」：把「跳过插入行」实现成「永远不认 user 行」会让新提问也失去切点。
+  const msgs = [
+    { id: 1, role: 'user', content: '原始任务' },
+    { id: 2, role: 'assistant', content: '输出' },
+    { id: 3, role: 'user', content: '插入的纠偏', kind: 'input' },
+    { id: 4, role: 'assistant', content: '纠偏后的输出' },
+    { id: 5, role: 'user', content: '用户真的发了一条新任务' },
+    { id: 6, role: 'assistant', content: '新任务的输出' },
+  ]
+  assert.equal(historyEndIndex(msgs, isCtx), 5, '切点必须落在最后那条真提问之后（含它）')
+})
+
+t('没有 user 行时退化为全量渲染（宁可多渲染也不能整回合消失）', () => {
+  const onlyAssistant = [
+    { id: 1, role: 'assistant', content: 'a' },
+    { id: 2, role: 'tool', content: 'b' },
+  ]
+  assert.equal(historyEndIndex(onlyAssistant, isCtx), 2)
+  assert.equal(historyEndIndex([], isCtx), 0)
+})
+
+t('入参缺失 / 非数组不抛，按空列表处理', () => {
+  assert.equal(historyEndIndex(null, isCtx), 0)
+  assert.equal(historyEndIndex(undefined, isCtx), 0)
+  assert.equal(historyEndIndex('x', isCtx), 0)
+  // isContextNotice 缺省时不得抛（它只影响「跳过哪些 user 行」）
+  assert.equal(historyEndIndex([{ id: 1, role: 'user', content: 'q' }]), 1)
+})
+
+t('接线：threadPane 必须用这份纯函数，不得再内联判据', () => {
+  // 防的漂移：修好之后有人把 for 循环抄回去（判据就有了两份，其中一份会过期）。
+  // 反向对照：把 threadPane 的 `historyEndIndex(messages` 换回内联 for → 本条红。
+  const pane = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
+  assert.match(pane, /import \{[^}]*historyEndIndex[^}]*\} from '\.\/turnCut\.js'/, '必须从 turnCut.js 引入判据')
+  assert.match(pane, /const end = historyEndIndex\(messages, isInjectedUserMessage\)/, '切点必须走纯函数')
+  assert.match(pane, /splitMidTurnMessages\(messages, end\)/, '落位拆分必须走纯函数（否则两处判据会漂移）')
+  // 不得再内联 `!m.mid_turn` 这类判据（它是本次缺陷的原始写法）
+  assert.doesNotMatch(pane, /!m\.mid_turn/, 'threadPane 不得再内联 mid_turn 判据')
+})
+
+t('【P1】splitMidTurnMessages：历史区间内的插入行不得被扔到末尾', () => {
+  // 用户报的缺陷的**第二半**（实测踩到）：气泡不再消失之后，5 条插入气泡全挤在对话末尾。
+  // 根因是旧实现把所有 mid_turn 一律按 insertAnchor 定位，而 F5 后锚点为空 → 全进 midsTail。
+  // 正确分工：落在历史区间内的交给 `decorated.slice`（DB 顺序 = 真实时间线）。
+  const msgs = [
+    { id: 1, role: 'user', content: '原始任务' },
+    { id: 2, role: 'assistant', content: '输出' },
+    { id: 3, role: 'user', content: '插入的纠偏', kind: 'input' },   // idx 2，落在历史内
+    { id: 4, role: 'assistant', content: '之后的输出' },
+  ]
+  const end = historyEndIndex(msgs, isCtx)   // = 1
+  const { inHistory, live } = splitMidTurnMessages(msgs, end)
+  // idx 2 >= end(1)，属于实时区间 → 进入 live（本轮实时视图里按锚点定位）
+  assert.equal(live.length, 1, 'idx >= end 的插入行属于实时视图')
+  assert.equal(inHistory.length, 0)
+
+  // 换一个切点，让它落在历史区间内：此时**必须**交给历史切片，不得再进 live
+  const r2 = splitMidTurnMessages(msgs, 3)
+  assert.equal(r2.inHistory.length, 1, 'idx < end 的插入行必须交给历史切片（否则会被重复或挪位）')
+  assert.equal(r2.live.length, 0, '历史区间内的插入行不得再进实时视图（会渲染两遍）')
+  assert.equal(r2.inHistory[0].id, 3)
+})
+
+t('splitMidTurnMessages：无 mid_turn 但有 kind=input 的行同样参与拆分', () => {
+  const msgs = [
+    { id: 1, role: 'user', content: 'q' },
+    { id: 2, role: 'user', content: '插入', kind: 'input', insertAnchor: 3 },  // 内存态：有锚点
+    { id: 3, role: 'user', content: '插入2', kind: 'input' },                  // F5 态：无锚点
+  ]
+  const { inHistory, live } = splitMidTurnMessages(msgs, 1)
+  assert.equal(inHistory.length, 0)
+  assert.equal(live.length, 2, '两条都要进实时视图（无锚点那条由 midsTail 兜底）')
+  // 普通用户消息不参与
+  const r2 = splitMidTurnMessages([{ id: 1, role: 'user', content: 'q' }], 0)
+  assert.equal(r2.inHistory.length + r2.live.length, 0)
+})
+
+t('splitMidTurnMessages：入参缺失 / 非法 end 不抛', () => {
+  assert.deepEqual(splitMidTurnMessages(null, 0), { inHistory: [], live: [] })
+  assert.deepEqual(splitMidTurnMessages([], 0), { inHistory: [], live: [] })
+  const msgs = [{ id: 1, role: 'user', content: 'x', kind: 'input' }]
+  // end 非有限数 → 视为「全部都是历史」
+  assert.equal(splitMidTurnMessages(msgs, undefined).inHistory.length, 1)
+  assert.equal(splitMidTurnMessages(msgs, NaN).inHistory.length, 1)
+})
+
+t('【P1】inferAnchorFromTools：无锚点时按工具序号映射回真实位置（不得堆到末尾）', () => {
+  // 用户报的缺陷的第二半：气泡不再消失之后，5 条插入气泡全挤在对话末尾。
+  // `insertAnchor` 只活在内存里，F5 后一条都没有 → 全进 midsTail。
+  // 修法：按「该插入行之前执行过几个工具」映射到 blocks 的同序号工具块之后。
+  const messages = [
+    { id: 1, role: 'user', content: 'q' },
+    { id: 2, role: 'assistant', content: 'a' },
+    { id: 3, role: 'tool', content: '' },          // 第 1 个工具
+    { id: 4, role: 'assistant', content: 'a2' },
+    { id: 5, role: 'tool', content: '' },          // 第 2 个工具
+    { id: 6, role: 'user', content: '插入', kind: 'input' },  // 之前有 2 个工具
+    { id: 7, role: 'assistant', content: 'a3' },
+    { id: 8, role: 'tool', content: '' },          // 第 3 个工具
+  ]
+  const blocks = [
+    { id: 'b0', type: 'reasoning' },
+    { id: 'b1', type: 'tool' },     // 第 1 个工具块
+    { id: 'b2', type: 'text' },
+    { id: 'b3', type: 'tool' },     // 第 2 个工具块 ← 应插在它之后（下标 4）
+    { id: 'b4', type: 'tool' },     // 第 3 个工具块
+  ]
+  const anchor = inferAnchorFromTools(messages, messages[5], blocks)
+  assert.equal(anchor, 4, '应钉在第 2 个工具块之后（下标 4），而不是扔到末尾')
+  assert.notEqual(anchor, blocks.length, '不得退化成「末尾兜底」——那正是本缺陷的形态')
+})
+
+t('inferAnchorFromTools：插入行位于更早的位置时锚点更靠前', () => {
+  const messages = [
+    { id: 1, role: 'user', content: 'q' },
+    { id: 2, role: 'tool', content: '' },          // 第 1 个工具
+    { id: 3, role: 'user', content: '插入', kind: 'input' },  // 之前只有 1 个工具
+    { id: 4, role: 'tool', content: '' },
+  ]
+  const blocks = [{ id: 'b0', type: 'tool' }, { id: 'b1', type: 'tool' }]
+  assert.equal(inferAnchorFromTools(messages, messages[2], blocks), 1, '应钉在第 1 个工具块之后')
+})
+
+t('inferAnchorFromTools：无法推断时返回 null（调用方才退末尾兜底）', () => {
+  // 插入行之前没有任何工具 → 推不出位置，如实返回 null 而不是假装知道
+  const messages = [
+    { id: 1, role: 'user', content: 'q' },
+    { id: 2, role: 'user', content: '插入', kind: 'input' },
+  ]
+  assert.equal(inferAnchorFromTools(messages, messages[1], [{ id: 'b0', type: 'tool' }]), null)
+  // 没有 blocks
+  assert.equal(inferAnchorFromTools(messages, messages[1], []), null)
+  // 消息不在列表里
+  assert.equal(inferAnchorFromTools(messages, { id: 99, role: 'user' }, [{ id: 'b0', type: 'tool' }]), null)
+  // 入参缺失不抛
+  assert.equal(inferAnchorFromTools(null, null, null), null)
+  // 工具块比 DB 少（block 裁窗）：放末尾，至少不丢内容
+  const many = [
+    { id: 1, role: 'tool', content: '' },
+    { id: 2, role: 'tool', content: '' },
+    { id: 3, role: 'tool', content: '' },
+    { id: 4, role: 'user', content: '插入', kind: 'input' },
+  ]
+  const fewBlocks = [{ id: 'b0', type: 'tool' }]
+  assert.equal(inferAnchorFromTools(many, many[3], fewBlocks), fewBlocks.length, '工具块不足时退到末尾（不丢）')
+})
+
+t('testRunner：本文件必须登记进 npm test 链', () => {
+  // 新增测试文件时若忘记登记，门禁不会报红——它只是永远不跑（本仓反复出现过的假绿形态）。
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.ok(pkg.scripts.test.includes('src/turnCut.test.mjs'), 'turnCut.test.mjs 必须登记进 npm test')
+})
+
+await runCases(cases)

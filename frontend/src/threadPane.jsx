@@ -19,6 +19,7 @@ import { isCompactNoteForSession, compactNoteText } from './compactContext.js'
 import { isQueueForSession } from './queueState.js'
 import { messagesPaneKey } from './sessionScope.js'
 import { wsMissingNote } from './toolsCatalog.js'
+import { historyEndIndex, inferAnchorFromTools, splitMidTurnMessages } from './turnCut.js'
 
 /// 是否为服务端注入的「非用户主动输入」的 user 消息（⟦ctx⟧ 工作区上下文）。
 /// 这类消息在 messages 中 role 也是 "user"，定位「本轮用户输入」时必须跳过它们。
@@ -41,34 +42,47 @@ export function ThreadPane({
     <div className="messages-inner">
       {busy && blocks.length > 0 ? (() => {
         // 只保留到「本轮用户输入」为止的历史，其后由 blocks（本轮实时渲染）接续。
-        // 关键：必须跳过服务端注入的 ⟦ctx⟧ / ⟦mode:…⟧ 等 user 角色的通知消息，
-        // 否则「最后一条 user」会落在通知上，导致真正的用户输入被截断在视图之外（任务结束后才出现）。
-        // 同样跳过「本轮中途插入」的消息（mid_turn）：它属于**本轮之后**的上下文，
-        // 若被当成 lastUser，插入的气泡会出现在本轮输出之前，看起来像是它的结果。
-        let lastUser = -1
-        for (let i = messages.length - 1; i >= 0; i--) {
-          const m = messages[i]
-          if (m.role === 'user' && !isInjectedUserMessage(m) && !m.mid_turn) { lastUser = i; break }
-        }
-        let end = lastUser >= 0 ? lastUser + 1 : messages.length
-        // 顺带带上紧随本轮用户输入之后、首条 assistant/tool 之前注入的通知消息（保持卡片可见）
-        while (end < messages.length) {
-          const m = messages[end]
-          if (m.role === 'user' && isInjectedUserMessage(m)) { end++; continue }
-          break
-        }
+        // 判据全部收在 `turnCut.js::historyEndIndex`（纯函数、有单测）——它守着一条
+        // 已在线上复现过的缺陷：`mid_turn` 只活在内存里，F5 / 切会话后历史由 DB 重建，
+        // 那条 `kind='input'` 的插入行丢了 `mid_turn` 就被当成「本轮用户输入」，
+        // 于是 `end` 前移到它之后，**它之后的所有输出被截掉**（用户报的「插入气泡刷新后消失」）。
+        // 判据里 `kind === 'input'`（DB 权威标记）与 `mid_turn`（内存态）同等对待。
+        const end = historyEndIndex(messages, isInjectedUserMessage)
         // 直接用 `decorated`（= decorateMessages(messages) 的缓存结果）切片，
         // 不再重新跑一次 decorateMessages，去掉每次重渲染的重复解析。
-        // 本轮中途插入的消息：按 insertAnchor（插入时刻已产生的 block 数）钉在对应
-        // block 之后渲染 —— 这样它像普通历史消息一样落位在对话流里，本轮其后新产生的
-        // block 接在它下面，不再一直挂在底部。anchor 缺失（旧记录/恢复重放）回退到末尾。
-        const mids = messages.filter((m) => m.mid_turn)
-        // 锚点有效区间 [0, blocks.length]：超界（恢复重放后 block 变少）或无锚点的
-        // 消息归入 tail 兜底渲染，避免因 clamp 导致重复或丢失。
+        //
+        // 本轮中途插入的消息怎么落位（**两档，缺一不可**）：
+        // ① 落在历史区间内（`midIdx < end`）：`decorated.slice` 已经会渲染它，位置就是
+        //    DB 里的真实时间线——**不要再挪**。F5 / 切会话后属于这一档：`insertAnchor`
+        //    与 `mid_turn` 都只活在内存里，DB 重建后一个都没有，此时「按 DB 顺序渲染」
+        //    恰恰是唯一正确的落位（DB 顺序 = 用户插入的那一刻）。
+        // ② 落在历史区间外（`midIdx >= end`，本轮实时视图）：按 `insertAnchor`（插入时刻
+        //    已产生的 block 数）钉在对应 block 之后，本轮其后新产生的 block 接在它下面。
+        //
+        // 旧实现只做第 ② 档，于是 F5 后无锚点的插入行全被扔进 `midsTail`、堆到对话末尾
+        // （实测 5 条全挤在最后 5 个节点上）——气泡还在，但位置错了，用户读到的顺序是假的。
+        //
+        // **`kind='input'` 必须与 `mid_turn` 同等对待**（与 `historyEndIndex` 同一判据，
+        // 实现见 `turnCut.js::isMidTurnMessage`）：F5 后 `mid_turn` 不在场、只剩 DB 的
+        // `kind`，若这里只认 `mid_turn`，插入行会既不在历史切片里、也不在 `mids` 里 —— 彻底消失。
+        // 历史区间内的插入行由 `decorated.slice(0, end)` 负责，其余才在实时视图里定位。
+        const { live: midsLive } = splitMidTurnMessages(messages, end)
+        // 锚点有效区间 [0, blocks.length]：超界（恢复重放后 block 变少）时也当无效。
         const anchorValid = (m) => typeof m.insertAnchor === 'number'
           && m.insertAnchor >= 0 && m.insertAnchor <= blocks.length
-        const midsAfter = (n) => mids.filter((m) => anchorValid(m) && m.insertAnchor === n)
-        const midsTail = mids.filter((m) => !anchorValid(m))
+        // **没有锚点时的兜底**（2026-10-18 修，用户报「刷新后插入气泡不显示」的第二半）：
+        // `insertAnchor` 只活在内存里，F5 / 切会话后一条都没有。旧实现把它们全扔进
+        // `midsTail` 堆到对话末尾——实测 5 条全挤在最后 5 个节点上，顺序是假的。
+        // 这里按「该插入行之前执行过几个工具」把它映射回 blocks 里的对应位置
+        // （见 `turnCut.js::inferAnchorFromTools`：两条来源的 id 不能互查，工具序号是共同锚点）。
+        const resolveAnchor = (m) => {
+          if (anchorValid(m)) return m.insertAnchor
+          const inferred = inferAnchorFromTools(messages, m, blocks)
+          return typeof inferred === 'number' ? inferred : null
+        }
+        const midsAfter = (n) => midsLive.filter((m) => resolveAnchor(m) === n)
+        // 推断也失败（没有工具可锚）→ 末尾兜底，至少不丢内容
+        const midsTail = midsLive.filter((m) => resolveAnchor(m) === null)
         const renderMid = (m) => <MessageView key={m.id} msg={m} />
         // 文本块分类（echo/process/body/none）整批只算一遍：逐块调单块版会让每个块
         // 都全量重扫整批 blocks（流式每帧 O(n²)~O(n³)，长会话卡顿）。
@@ -82,7 +96,8 @@ export function ThreadPane({
               {midsAfter(i + 1).map(renderMid)}
             </React.Fragment>
           ))}
-          {/* 无法定位锚点的插入消息：兜底排在实时 blocks 之后 */}
+          {/* 实时视图里没有锚点的插入消息：兜底排在实时 blocks 之后
+              （只有这一档是「位置不可知」——历史区间内的那档由 DB 顺序给出真实位置） */}
           {midsTail.map(renderMid)}
         </>
       })() : decorated.map((m) => (
