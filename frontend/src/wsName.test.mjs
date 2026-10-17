@@ -2,6 +2,7 @@
 //   node frontend/src/wsName.test.mjs
 // 断言失败即非零退出。
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { basename, disambiguateNames, makeDisplayName, samePath } from './wsName.js'
 
 import { runCases } from './testRunner.mjs'
@@ -74,6 +75,32 @@ t('别名优先：已别名的工作区不参与消歧，也不被补前缀', ()
 t('别名清除后回落消歧名', () => {
   const label = makeDisplayName([], () => 'rust / coder')
   assert.equal(label('D:\\MyFiles\\workspace\\rust\\coder'), 'rust / coder')
+})
+
+t('生产代码真的在用 makeDisplayName（不得在 App.jsx 里再手写一份）', () => {
+  // 这条守的是「共享实现存在、测试也测了，但**没人调用它**」这种形态——
+  // 2026-10-17 实测到：`makeDisplayName` 有两条用例，而 App.jsx 里另写了一份等价逻辑
+  // （`hit?.name || wsLabelOf(cwd) || wsBasename(cwd)`）。判据是「函数对了」不成立的场景，
+  // 所以必须另外钉住「调用点真的走它」。
+  //
+  // ⚠ 三条断言的强度都是实测校准过的（初版第 ③ 条用 `if (false) makeDisplayName(...)`
+  //    仍照绿——裸文本匹配证明不了它在调用路径上）：
+  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  // ① 必须 import
+  assert.match(app, /import \{[^}]*\bmakeDisplayName\b[^}]*\} from '\.\/wsName\.js'/,
+    'App.jsx 必须 import 共享实现')
+  // ② 必须在 `wsDisplayName` 函数体内**无条件**调用它（前面不得有 if(false)/死分支）
+  const fn = /function wsDisplayName\(cwd\) \{([\s\S]{0,400}?)\n  \}/.exec(app)
+  assert.ok(fn, '解析不到 wsDisplayName 的函数体 —— 改名后先修这条守卫')
+  assert.match(fn[1], /makeDisplayName\(wsNames, wsLabelOf\)/,
+    'wsDisplayName 必须真的调用 makeDisplayName（不是只在别处提一句）')
+  assert.doesNotMatch(fn[1], /if\s*\(\s*(false|0)\s*\)/,
+    '不得用死分支假装调用（`if (false) makeDisplayName(...)` 骗不过真实渲染）')
+  // ③ 手写副本不得复活：`wsDisplayName` 体内不得再出现「别名 → 消歧 → 目录名」整条链。
+  //    注意 `beginRenameWs` 里的 `…?.name || wsBasename(cwd)` 是**另一件事**
+  //    （重命名输入框的预填值，改之前给个初值），不是显示名判据，不能一并禁掉。
+  assert.doesNotMatch(fn[1], /wsBasename\(cwd\)/,
+    'wsDisplayName 不得再手写「别名 → 消歧 → 目录名」这条回落链（它只该住在 makeDisplayName 里）')
 })
 
 t('samePath：正反斜杠 / 大小写 / 尾斜杠 均视为同一工作区', () => {

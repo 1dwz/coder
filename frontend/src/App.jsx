@@ -21,7 +21,7 @@ import {
   compactIdle, compactBegin, compactSettled, compactRejected,
   compactPreviewSet, compactResetForTurn,
 } from './compactContext.js'
-import { basename as wsBasename, disambiguateNames, samePath } from './wsName.js'
+import { basename as wsBasename, disambiguateNames, samePath, makeDisplayName } from './wsName.js'
 import { modeSelectorState, selectValueFor, modePayload } from './runModes.js'
 import { errorMessage } from './toolsCatalog.js'
 import { modesPayloadRows } from './modeEditor.js'
@@ -1839,10 +1839,16 @@ export default function App() {
   }
 
   /// 工作区显示名：别名优先，无别名时用「目录名消歧」结果（同名目录自动补父目录）。
-  /// 消歧集合与 map 由 render 作用域的 `wsLabelOf` 提供（见其定义处）。
+  /// 唯一实现在 `wsName.js::makeDisplayName`（App.jsx 曾手写一份等价逻辑，
+  /// 而那个共享实现的测试一直测着**没人调用的函数**）。
+  ///
+  /// 闭包**惰性建、只建一次**：`wsLabelOf` 在本函数之后才声明（render 作用域靠后），
+  /// 立即求值会踩 TDZ（`check-tdz.mjs` 抓到过：`wsLabelOf 在声明之前被立即求值`）；
+  /// 而每次调用都重建又会让侧栏逐行渲染多出一层闭包分配。
+  let displayNameOf = null
   function wsDisplayName(cwd) {
-    const hit = wsNames.find((a) => samePath(a.cwd, cwd))
-    return hit?.name || wsLabelOf(cwd) || wsBasename(cwd)
+    if (!displayNameOf) displayNameOf = makeDisplayName(wsNames, wsLabelOf)
+    return displayNameOf(cwd)
   }
 
   /// 打开某工作区的重命名输入框（预填当前别名/目录名）。
