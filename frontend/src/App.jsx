@@ -56,6 +56,7 @@ import {
   purposeRows, bindingsPayload, thinkingPayload, draftFromSettings, usageByModel,
   filterSettingsGroups, settingsItem, emptyModel, advanceFromStep1,
   catalogPick, catalogExact, catalogFill, catalogAutoMark, fmtCatalogTime,
+  effectiveModel, navBadgeCount,
 } from './settingsModel.js'
 import { TokenGate } from './tokenGate.jsx'
 import { tokenFromRotateResponse, tokenFromHash } from './lanSettings.js'
@@ -2766,14 +2767,13 @@ export default function App() {
     for (const [k, v] of wsNameMap) if (samePath(k, cwd)) return v
     return null
   }
-  // 当前会话生效的模型名：会话级指定优先（sessionModels[sid]），否则全局 llm_active。
-  const effectiveModelName = (current?.id && sessionModels[current.id]) || settings?.llm_active || ''
-  const activeModel = settings?.llm_models?.find((m) => m.name === effectiveModelName) || settings?.llm_models?.[0]
-  // 会话是否使用了独立于全局的模型（用于标签上给出提示）
-  const sessionModelOverride = !!(current?.id && sessionModels[current.id] && sessionModels[current.id] !== settings?.llm_active)
-  const modelLabel = activeModel ? (activeModel.name || activeModel.model || '未命名模型') : '内置 mock'
-  // 上下文窗口：从当前激活模型取；0 表示未配置（不显示 /context_window）
-  const contextWindow = Number(activeModel?.context_window) || 0
+  // 当前会话生效的模型与派生量（无测试覆盖的内联判据，已抽到 `settingsModel.js::effectiveModel`）
+  const active = effectiveModel({ sessionId: current?.id, sessionModels, settings })
+  const effectiveModelName = active.name
+  const activeModel = active.model
+  const sessionModelOverride = active.overridden
+  const modelLabel = active.label
+  const contextWindow = active.contextWindow
 
   // ---- 设置页左栏与右栏标题（都从 `settingsModel::SETTINGS_GROUPS` 派生，**两处同源**）----
   // 两处各写一份时必然出现「侧栏叫 A、内容区标题叫 B」，而搜索又是按同一份数据筛的。
@@ -2785,16 +2785,14 @@ export default function App() {
   /// 不列 `catalog`：它是一份只读清单，条数多且不表达「需要你处理什么」——
   /// 徽标一多，真正该看的红色警告就被淹没了。
   function navBadge(key) {
-    if (key === 'model') return (settings?.llm_models || []).length
-    if (key === 'mcp') return mcpServers.length
-    if (key === 'plugin') return pluginServers.length
-    if (key === 'modes') return modes.length > 0 ? modes.length : null
-    if (key === 'agents') return agentList.length > 0 ? agentList.length : null
-    if (key === 'storage') {
-      const n = warnCount(storageRows(health))
-      return n > 0 ? n : null
-    }
-    return null
+    return navBadgeCount(key, {
+      settings,
+      mcpCount: mcpServers.length,
+      pluginCount: pluginServers.length,
+      modeCount: modes.length,
+      agentCount: agentList.length,
+      storageWarns: warnCount(storageRows(health)),
+    })
   }
 
   /// 「默认模型」（`llm_active`）当前指向谁：用途区与模型卡的「默认」标记**同源**，

@@ -782,6 +782,61 @@ export function thinkingModel(model, options) {
 ///
 /// 这里**不做**取值校验：后端 `ModelCfg::normalize` 才是唯一权威的归一实现
 /// （前端再归一一次就会与后端分叉）。
+/// 当前会话**实际生效的模型**与相关派生量（顶栏标签、上下文窗口都读它）。
+///
+/// 从 App.jsx 抽出：这组判据原先内联在组件体里，且**零测试覆盖**。
+/// 它错一次的症状全是静默的——顶栏显示错的模型名、`/api/chat` 按错的上下文窗口算占用、
+/// 「会话级覆盖」标记该亮不亮（用户就不知道自己在用哪个模型）。
+///
+/// 取用顺序（与后端 `resolve_model` 同一口径）：
+/// ① 会话级指定 `sessionModels[sid]`；② 全局 `settings.llm_active`；③ 列表第一条。
+///
+/// @param {object} p
+/// @param {string} [p.sessionId]        当前会话 id（无会话时传空）
+/// @param {object} [p.sessionModels]    `{ [sessionId]: modelName }`
+/// @param {object} [p.settings]         `GET /api/settings` 的响应
+/// @returns {{name: string, model: object|null, label: string, overridden: boolean, contextWindow: number}}
+export function effectiveModel({ sessionId, sessionModels, settings }) {
+  const sid = sessionId || ''
+  const models = Array.isArray(settings?.llm_models) ? settings.llm_models : []
+  const globalActive = String(settings?.llm_active || '').trim()
+  const perSession = sid ? String((sessionModels || {})[sid] || '').trim() : ''
+  const name = perSession || globalActive
+  // 找不到指定名时回落列表第一条：没有它的话顶栏会显示「内置 mock」，
+  // 而任务其实用的是某个真实模型（列表非空即证明有模型可用）。
+  const model = models.find((m) => m.name === name) || models[0] || null
+  return {
+    name,
+    model,
+    label: model ? (model.name || model.model || '未命名模型') : '内置 mock',
+    // 「会话用了独立于全局的模型」——只在**真的不同**时才算覆盖：
+    // 会话显式选了与全局同名的那一个，不算覆盖（提示文案会给用户错误印象）。
+    overridden: !!(perSession && perSession !== globalActive),
+    // 0 表示未配置（不显示 `/context_window`），负值与 NaN 一并归零
+    contextWindow: Math.max(0, Number(model?.context_window) || 0),
+  }
+}
+
+/// 设置页左栏的导航徽标数：只在**有意义的计数**上显示，`null` = 不占位。
+///
+/// 与各分区卡片同一份判据（存储用 `warnCount`），否则会出现「侧栏有红点、进去无异常」。
+/// **不列 `catalog`**：它是一份只读清单，条数多且不表达「需要你处理什么」——
+/// 徽标一多，真正该看的红色警告就被淹没了。
+///
+/// @param {string} key  分区 key（`settingsModel.js::SETTINGS_GROUPS` 里的 item.key）
+/// @param {object} p    `{ settings, mcpCount, pluginCount, modeCount, agentCount, storageWarns }`
+///                      （`storageWarns` = `storageStats.js::warnCount(storageRows(health))` 的读数；
+///                       刻意不叫 `warnCount`，否则测试里写同名键会被静态门禁误判成「抄了实现」）
+export function navBadgeCount(key, { settings, mcpCount, pluginCount, modeCount, agentCount, storageWarns } = {}) {
+  if (key === 'model') return (settings?.llm_models || []).length
+  if (key === 'mcp') return Number(mcpCount) || 0
+  if (key === 'plugin') return Number(pluginCount) || 0
+  if (key === 'modes') return (Number(modeCount) || 0) > 0 ? Number(modeCount) : null
+  if (key === 'agents') return (Number(agentCount) || 0) > 0 ? Number(agentCount) : null
+  if (key === 'storage') return (Number(storageWarns) || 0) > 0 ? Number(storageWarns) : null
+  return null
+}
+
 export function thinkingPayload(model) {
   const str = (v) => String(v ?? '').trim().toLowerCase()
   return {

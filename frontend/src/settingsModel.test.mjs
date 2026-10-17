@@ -25,6 +25,7 @@ import {
   advanceFromStep1, wizardProblems, stepProblems,
   draftFromSettings,
   SETTINGS_GROUPS, settingsItem, filterSettingsGroups,
+  effectiveModel, navBadgeCount,
 } from './settingsModel.js'
 
 import { runCases } from './testRunner.mjs'
@@ -749,6 +750,98 @@ t('draftFromSettings：只挑三个绑定值，缺失字段回落空值', () => 
   assert.deepEqual(bindingsPayload(d), {
     llm_active: 'A', subagent_models: { default: 'B', types: { general: 'C' } },
   })
+})
+
+t('effectiveModel：会话级指定 > 全局 llm_active > 列表第一条', () => {
+  const settings = {
+    llm_active: 'global-model',
+    llm_models: [
+      { name: 'global-model', context_window: 128000 },
+      { name: 'other-model', context_window: 32000 },
+    ],
+  }
+  // ① 会话级指定优先
+  let r = effectiveModel({ sessionId: 's1', sessionModels: { s1: 'other-model' }, settings })
+  assert.equal(r.name, 'other-model')
+  assert.equal(r.model.name, 'other-model')
+  assert.equal(r.contextWindow, 32000)
+  assert.equal(r.overridden, true, '会话用了与全局不同的模型 -> 算覆盖')
+  // ② 会话没指定 → 全局
+  r = effectiveModel({ sessionId: 's1', sessionModels: {}, settings })
+  assert.equal(r.name, 'global-model')
+  assert.equal(r.overridden, false, '没指定就不算覆盖')
+  // ③ 会话指定了与全局**同名**的那个 → 不算覆盖（提示文案不能骗人）
+  r = effectiveModel({ sessionId: 's1', sessionModels: { s1: 'global-model' }, settings })
+  assert.equal(r.name, 'global-model')
+  assert.equal(r.overridden, false, '同名不算覆盖')
+})
+
+t('effectiveModel：指定名在列表里不存在时回落第一条，不显示「内置 mock」', () => {
+  const settings = {
+    llm_active: 'gone-model',
+    llm_models: [{ name: 'fallback', context_window: 8000 }],
+  }
+  const r = effectiveModel({ sessionId: '', sessionModels: {}, settings })
+  assert.equal(r.name, 'gone-model', 'name 保留用户配置的值（界面要如实反映配置）')
+  assert.equal(r.model.name, 'fallback', '但实际用的是回落那条')
+  assert.equal(r.label, 'fallback')
+  assert.equal(r.contextWindow, 8000)
+})
+
+t('effectiveModel：label 的回落链 name > model > 「未命名模型」', () => {
+  // 这条守的是 label 的**第二级**回落：真实配置里存在「只填了 Model ID、没起 name」的模型
+  // （新建向导允许留空）。只测 name 会让 `model.model` 那一级失去覆盖——反向对照实测过。
+  let r = effectiveModel({ settings: { llm_models: [{ name: 'has-name', model: 'upstream-id' }] } })
+  assert.equal(r.label, 'has-name', 'name 优先')
+  r = effectiveModel({ settings: { llm_models: [{ model: 'upstream-id' }] } })
+  assert.equal(r.label, 'upstream-id', '没有 name 时用 model 字段')
+  r = effectiveModel({ settings: { llm_models: [{}] } })
+  assert.equal(r.label, '未命名模型', '两者都没有才用占位文案')
+})
+
+t('effectiveModel：列表为空 -> 内置 mock，contextWindow 为 0', () => {
+  const r = effectiveModel({ settings: { llm_active: '', llm_models: [] } })
+  assert.equal(r.model, null)
+  assert.equal(r.label, '内置 mock')
+  assert.equal(r.contextWindow, 0, '0 = 未配置，顶栏不显示 /context_window')
+})
+
+t('effectiveModel：入参缺失不抛，context_window 非法值归零', () => {
+  assert.equal(effectiveModel({}).label, '内置 mock')
+  for (const bad of ['abc', null, undefined, -5, NaN]) {
+    const r = effectiveModel({ settings: { llm_models: [{ name: 'm', context_window: bad }] } })
+    assert.equal(r.contextWindow, 0, `context_window=${String(bad)} 必须归零`)
+  }
+})
+
+t('navBadgeCount：只有 mode/agent/storage 在 0 时返回 null（不占位）', () => {
+  // 注：入参的存储告警数键名是 `warnCount`（与 `storageStats.js::warnCount` 同名），
+  // 这会被 `check-imports.mjs` 的「测试里定义了某导出的同名标识符」判据误判成
+  // 「抄了一份实现、应该 import」。本文件只把它当**对象键**传参，不重实现它，
+  // 所以用一个不含歧义的键名（`storageWarns`）——判据不变，只是不撞名。
+  const empty = { settings: { llm_models: [] }, mcpCount: 0, pluginCount: 0, modeCount: 0, agentCount: 0, storageWarns: 0 }
+  // model / mcp / plugin 恒给数字（0 也要显示「还没有」）
+  assert.equal(navBadgeCount('model', empty), 0)
+  assert.equal(navBadgeCount('mcp', empty), 0)
+  assert.equal(navBadgeCount('plugin', empty), 0)
+  // modes / agents / storage 在 0 时给 null（不挂空徽标）
+  assert.equal(navBadgeCount('modes', empty), null)
+  assert.equal(navBadgeCount('agents', empty), null)
+  assert.equal(navBadgeCount('storage', empty), null)
+  // 有值就给数
+  const some = { ...empty, modeCount: 3, agentCount: 2, storageWarns: 1 }
+  assert.equal(navBadgeCount('modes', some), 3)
+  assert.equal(navBadgeCount('agents', some), 2)
+  assert.equal(navBadgeCount('storage', some), 1)
+  // catalog 永不挂徽标（只读清单不表达「需要处理什么」）
+  assert.equal(navBadgeCount('catalog', { ...some, modeCount: 9 }), null)
+  // 未知 key 也返回 null
+  assert.equal(navBadgeCount('nope', some), null)
+})
+
+t('navBadgeCount：入参缺失不抛', () => {
+  assert.equal(navBadgeCount('model'), 0)
+  assert.equal(navBadgeCount('modes'), null)
 })
 
 await runCases(cases)
