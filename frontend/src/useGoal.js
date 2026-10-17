@@ -29,22 +29,31 @@ export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onEr
 
   /// 拉取会话最近一条长期目标（任意状态）。
   ///
+  /// 返回值是 `Promise<Goal|null>`：**回合收尾处的提示音判据依赖它**
+  /// （`goalRoundContinues(goal, endedRunId)`，见 `App.jsx::handleRunEnd`）。
+  /// 那里必须在后端 `supervise` 之后拿到**最新**状态，否则「目标达成的最后一轮」会拿到
+  /// 收尾前的 `active` 快照、被误判成「还会继续」而静音。既有调用点忽略返回值，零影响。
+  ///
   /// 失败**静默清空**（与撤销入口同口径）：拉不到目标就不显示目标条，绝不显示一个
-  /// 不知来自哪个会话的旧目标——那比不显示更误导。
+  /// 不知来自哪个会话的旧目标——那比不显示更误导。此时返回 `null`
+  /// （调用方的判据随之落回「照常响」，不会静音）。
   async function refresh(sid) {
     const target = sid || currentIdRef.current
-    if (!target) { setGoal(null); setOwner(null); return }
+    if (!target) { setGoal(null); setOwner(null); return null }
     const myEpoch = sessionEpochRef.current
     try {
       const g = await getGoal(target)
-      // 会话代际守卫：await 期间又切走了就丢弃（否则旧响应会盖到新会话上）
-      if (sessionEpochRef.current !== myEpoch) return
+      // 会话代际守卫：await 期间又切走了就丢弃（否则旧响应会盖到新会话上）。
+      // 返回值也要跟着作废——那个目标属于别的会话。
+      if (sessionEpochRef.current !== myEpoch) return null
       setGoal(g || null)
       setOwner(target)
+      return g || null
     } catch {
-      if (sessionEpochRef.current !== myEpoch) return
+      if (sessionEpochRef.current !== myEpoch) return null
       setGoal(null)
       setOwner(null)
+      return null
     }
   }
 

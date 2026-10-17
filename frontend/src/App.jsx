@@ -70,6 +70,7 @@ import {
 } from './unseen.js'
 import { storageRows, warnCount } from './storageStats.js'
 import { CUE, SOUND_STORAGE_KEY, playCue, soundEnabled, unlockAudio } from './sound.js'
+import { goalRoundContinues } from './goalCard.js'
 import { useGoal } from './useGoal.js'
 import { useAgents } from './useAgents.js'
 import { useModes } from './useModes.js'
@@ -2170,11 +2171,6 @@ export default function App() {
       // 而这里是全流程里唯一同时知道「哪条 run 刚结束」与「视图属于哪个会话」的地方。
       const endedStatus = terminalStatusRef.current
       terminalStatusRef.current = null
-      // 任务结束提示音：与桌面通知**判据不同**——音效不看前台/后台（用户戴着耳机在别的
-      // 窗口工作时，听觉正是最快的信号），也不看 `isForeground`。节流与开关判定在
-      // `sound.js::shouldPlay` 内，这里只管「这是一次真实终态」。
-      // 放在 endedStatus 读完处：晚于此处的 return 分支（撤销入口的异步回调）不该再响。
-      playCue(CUE.DONE, { enabled: soundOnRef.current })
       // 判据是 isForeground（没在看）而不是 isPageHidden（会被节流）：
       // 用户在另一个窗口操作时确实没看到我们，但页面并没有被节流，两件事不能混。
       if (shouldCountUnseen({ foreground: isForeground(), ended: true })) {
@@ -2249,7 +2245,25 @@ export default function App() {
       refreshQueue(sid)
       // 回合结束 → 目标可能已推进（轮数 +1 / 归档为 completed / failed）。
       // 刷新目标条，让「第 N/M 轮」「已达成」与后端一致；显式传 sid。
-      goalCtl.refresh(sid)
+      //
+      // **提示音必须挂在这个 `refresh` 的 `.then` 里**（而不是更早处无条件播）：
+      // 后端的收尾顺序是 `emit(Done)` → `runs.finish` → `goal::supervise`，前端收到 `done`
+      // 那一刻 goals 行还是**本轮开始前**的样子。用那份快照判「目标还会继续」会把
+      // 「目标达成/失败的最后一轮」也判成继续而**静音**——恰好漏掉最该响的那一次。
+      // 判据与三条 fallback 的唯一实现在 `goalCard.js::goalRoundContinues`。
+      const goalPending = goalCtl.refresh(sid)
+      ;(goalPending && typeof goalPending.then === 'function'
+        ? goalPending
+        : Promise.resolve(null)
+      ).then((g) => {
+        // 切走会话 / 又开了一轮：这次收尾的提示音已无意义（新回合会有它自己的）
+        if (sessionEpochRef.current !== epoch || activeRunRef.current) return
+        // 推进中的目标轮不响（50 轮的目标否则会响 50 次）；其余一律照常响。
+        if (goalRoundContinues(g, endedRunId)) return
+        // 与桌面通知**判据不同**：音效不看前台/后台（用户戴着耳机在别的窗口工作时，
+        // 听觉正是最快的信号），节流与开关判定都在 `sound.js::shouldPlay` 内。
+        playCue(CUE.DONE, { enabled: soundOnRef.current })
+      })
       if (sid) {
         // 回合结束 → 重新拉取权威汇总（含子代理子会话消耗，流式期间不可见）
         getSessionTokens(sid).then((t) => {

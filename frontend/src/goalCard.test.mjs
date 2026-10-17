@@ -14,7 +14,7 @@ import { readFileSync } from 'node:fs'
 import {
   GOAL_TOOL, GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalTerminal, isGoalResumable,
   goalStatusLabel, goalHeading, goalProgressText, goalBudgetText, formatTokens,
-  blockedCardSubtitle, goalTitle, goalStopReason, validateGoalInput,
+  blockedCardSubtitle, goalTitle, goalStopReason, validateGoalInput, goalRoundContinues,
 } from './goalCard.js'
 
 import { runCases } from './testRunner.mjs'
@@ -445,6 +445,40 @@ t('设置页「提问与目标」的提示不得把 markdown 记号当正文', (
   const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
   assert.match(app, /settingsTab === 'goal'[\s\S]{0,200}?<SettingsGoal/,
     'App.jsx 必须在 goal 分区渲染 <SettingsGoal（否则整个分区消失）')
+})
+
+t('【P1】提示音判据：只有目标进入终态才响，推进中的轮不响', () => {
+  // 用户报的缺陷（2026-10-17）：「goal模式 没有完成目标情况下 不要发出提示音」。
+  // 一个 goal 轮 = 一个普通 run，而 handleRunEnd 原本无条件 playCue —— 50 轮的目标响 50 次，
+  // 听觉上等同于故障。
+  //
+  // 判据口径（用户拍板）：**目标进入终态才响**。终态 = active 之外的四种
+  // （completed / failed / cancelled / blocked）——达成、失败、被停止、受阻都需要人回来看。
+  //
+  // 反向对照（已实测）：把 goalRoundContinues 改成 `return true` → 下面「目标达成要响」
+  // 与「普通对话要响」同时红；改成 `return false` → 「推进中的轮不响」红。
+  const RID = 'run-7'
+  const at = (status, runId = RID) => ({ status, current_run_id: runId, turns: 2, max_turns: 50 })
+
+  // ① 推进中且这正是目标的当前轮 → 还会继续 ⇒ 不响（本次要修的主场景）
+  assert.equal(goalRoundContinues(at('active'), RID), true, '目标还在推进：不得响')
+  // ② 三种终态（+ 已达成）都要响：它们都需要人回来看一眼
+  for (const st of [
+    GOAL_STATUS.completed, GOAL_STATUS.failed, GOAL_STATUS.cancelled, GOAL_STATUS.blocked,
+  ]) {
+    assert.equal(goalRoundContinues(at(st), RID), false, `${st} 是目标终态，必须响一次`)
+  }
+  // ③ 目标还在推进，但刚结束的是**别的** run（历史轮 / 队列任务 / 用户插入后的任务）→ 响
+  assert.equal(
+    goalRoundContinues(at('active'), 'run-other'), false,
+    '只有目标的当前轮才谈得上「还会继续」；别的 run 结束就是任务完了',
+  )
+  // ④ 三条 fallback 全部返回 false（照常响）——静音是「已经知道目标还会跑」才做的事，
+  //    不知道就响：漏掉一次「任务真的结束了」比多响一次更糟。
+  assert.equal(goalRoundContinues(null, RID), false, '没有目标 → 普通对话，照常响')
+  assert.equal(goalRoundContinues(undefined, RID), false, '拉取失败 → 照常响（不得静音）')
+  assert.equal(goalRoundContinues(at('active'), null), false, '拿不到 run id → 照常响')
+  assert.equal(goalRoundContinues({}, RID), false, '残缺记录 → 照常响')
 })
 
 t('【P1】可恢复判据：只有未达成终态（已停止/失败/已受阻）——已达成不是可恢复状态', () => {

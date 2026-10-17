@@ -236,6 +236,101 @@ async fn spawn_run_正常路径由finalize负责() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 目标轮的 user 消息带 `kind='goal_round'`，普通任务的 user 消息不带。
+///
+/// 为什么必须在**真实 `run_dispatch` 路径**上验（而不是只测 `is_current_goal_round`）：
+/// 判据本身对、但调用点漏了（或参数传反、或 `then_some` 写成恒 `None`），
+/// 标记就永远是 NULL —— 前端于是把 goal 提示词继续渲染成右侧大气泡，
+/// 而所有单测照绿。这条走 mock 分支（无 LLM）真实跑完一轮，断言的是**落库结果**。
+#[tokio::test]
+async fn 目标轮的user消息带kind标记且普通任务不带() {
+    use crate::db::{GOAL_ROUND_MESSAGE_KIND, INPUT_MESSAGE_KIND};
+
+    let (state, dir) = crate::test_support::state("agent-goal-round-kind");
+    crate::goal::ensure_schema(&state.db).unwrap();
+    let cwd = dir.to_string_lossy().to_string();
+    let sid = state.db.create_session(&cwd).unwrap().id;
+    let plain_sid = state.db.create_session(&cwd).unwrap().id;
+
+    // ① 普通任务：user 消息的 kind 必须是 NULL
+    let plain = state
+        .db
+        .create_run(&plain_sid, "普通问题", None, None)
+        .unwrap();
+    spawn_run(state.clone(), plain.id.clone(), true)
+        .await
+        .unwrap();
+    let plain_user = state
+        .db
+        .list_messages(&plain_sid)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.role == "user")
+        .expect("普通任务应有 user 消息");
+    assert_eq!(
+        plain_user.kind, None,
+        "普通任务的 user 消息不得带任何 kind（否则前端会把它折进卡片）"
+    );
+
+    // ② 目标轮：先建 run，再把 goal 行的 current_run_id 指向它（等价于 supervise 的推进），
+    //    然后真实跑一次 run_dispatch —— 插入时必须打上 goal_round 标记。
+    let goal_run = state
+        .db
+        .create_run(
+            &sid,
+            "【长期目标 · 第 1 轮】（最多 5 轮）\n\n# 目标\n做点事\n",
+            None,
+            None,
+        )
+        .unwrap();
+    let goal = crate::goal::Goal {
+        id: "g-kind".into(),
+        session_id: sid.clone(),
+        objective: "做点事".into(),
+        status: crate::goal::STATUS_ACTIVE.into(),
+        turns: 1,
+        max_turns: 5,
+        consecutive_errors: 0,
+        current_run_id: Some(goal_run.id.clone()),
+        finish_claimed: 0,
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        report: None,
+        token_budget: 0,
+        tokens_used: 0,
+        usage_since: None,
+        stop_reason: None,
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
+        finished_at: None,
+    };
+    // 直接插 goal 行：`is_current_goal_round` 读的就是这一行
+    crate::goal::db_insert_goal(&state.db, &goal).unwrap();
+
+    spawn_run(state.clone(), goal_run.id.clone(), true)
+        .await
+        .unwrap();
+    let msgs = state.db.list_messages(&sid).unwrap();
+    let user_msg = msgs
+        .iter()
+        .find(|m| m.role == "user")
+        .expect("目标轮应有 user 消息");
+    assert_eq!(
+        user_msg.kind.as_deref(),
+        Some(GOAL_ROUND_MESSAGE_KIND),
+        "目标轮注入的提示词必须带 goal_round 标记（前端据此渲染折叠卡片）"
+    );
+    // 与「用户中途插入」的标记必须互斥：两者的前端渲染完全不同
+    assert_ne!(
+        user_msg.kind.as_deref(),
+        Some(INPUT_MESSAGE_KIND),
+        "goal 轮提示词不得被标成用户插入"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 工具结果统一上限：未超限时**原样返回**（不得误伤任何既有工具结果）。
 #[test]
 fn 工具结果上限_未超限原样返回() {

@@ -143,6 +143,45 @@ t('任务完成时响一次（handleRunEnd 里接上 DONE 提示音）', () => {
   assert.match(fn[0], /playCue\(\s*CUE\.DONE/, 'handleRunEnd 必须播放完成提示音')
 })
 
+t('推进中的长期目标轮不得响：提示音在 goalCtl.refresh 的 .then 内且被 goalRoundContinues 门控', () => {
+  // 用户报的缺陷（2026-10-17）：「goal模式 没有完成目标情况下 不要发出提示音」。
+  // 一个 goal 轮 = 一个普通 run，而 handleRunEnd 原本无条件 playCue —— 50 轮的目标响 50 次。
+  //
+  // 这里钉两件**互相依赖**的事，缺任一条都会退化且都不报错：
+  //   ① 时序：判据必须在后端 `supervise` 之后求值。后端顺序是
+  //      `emit(Done)` → `runs.finish` → `goal::supervise`，前端收到 done 那一刻 goals 行
+  //      还是本轮开始前的快照 —— 用它求值会把「目标达成的最后一轮」判成「还会继续」而静音；
+  //   ② 门控：必须真的调用 `goalRoundContinues(goal, runId)`（唯一判据，在 goalCard.js）。
+  //      只引入不调用、或拿别的条件凑，都会让「静音」或「每轮都响」回来。
+  //
+  // 反向对照：把 playCue 挪到 goalCtl.refresh 之前 → ① 红；删掉 goalRoundContinues 调用
+  // → ② 红（两条都已实测）。
+  const fn = /function handleRunEnd\([\s\S]*?\n  \}/.exec(appCode)
+  assert.ok(fn, '找不到 handleRunEnd（函数名或结构变了，同步改这里）')
+  const body = fn[0]
+  const refreshAt = body.indexOf('goalCtl.refresh(')
+  const playAt = body.indexOf('playCue(')
+  assert.ok(refreshAt > 0, 'handleRunEnd 必须调 goalCtl.refresh（目标条与提示音判据都要它）')
+  assert.ok(playAt > 0, 'handleRunEnd 必须播放完成提示音（普通对话不许静音）')
+  assert.ok(
+    playAt > refreshAt,
+    '提示音必须**晚于** goalCtl.refresh：用刷新前的 goal 快照求值会把「目标达成的最后一轮」判成继续而静音',
+  )
+  // 必须在 refresh 的 .then 回调里（而不是同一个同步块里排在它后面——那样拿到的仍是旧值）
+  const between = body.slice(refreshAt, playAt)
+  assert.match(between, /\.then\(/, 'playCue 必须落在 goalCtl.refresh(...).then(...) 的回调里')
+  assert.match(
+    between,
+    /goalRoundContinues\(/,
+    '提示音必须被 goalRoundContinues 门控（唯一判据在 goalCard.js，见其文档）',
+  )
+  assert.match(
+    between,
+    /goalRoundContinues\([^)]*endedRunId[^)]*\)/,
+    '必须把「刚结束的 run id」传给判据（目标别的轮次结束时要照常响）',
+  )
+})
+
 t('提问卡出现时响一次，且同一 call_id 只响一次（防重放重复响）', () => {
   assert.match(
     appCode,

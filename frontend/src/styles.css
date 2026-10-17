@@ -727,6 +727,48 @@ body {
   max-height: 60vh; overflow: auto;
 }
 .ctx-notice.open .ctx-notice-body { display: block; }
+/* 长期目标每轮提示词卡（`messages.kind='goal_round'`）：默认折叠。
+   与 `.ctx-notice` 同一范式（一行头 + 可折叠体 + 旋转箭头），配色沿用 goal 域的
+   `--accent-2`（与 `.goal-bar` 的 active 边框同色系），不新增硬编码颜色。
+
+   为什么必须折叠：后端每轮把 goal 提示词作为普通 user 消息落库（目标全文 + 上一轮收尾
+   总结，实测单条 3195 字符）。以右侧大气泡铺开时一屏装不下，一个 50 轮的目标会往会话里
+   塞 50 块，真正的对话被彻底稀释（用户报的「这个消息气泡改为一个卡片默认折叠」）。
+   折叠体限高 + 内部滚动：与 `.ctx-notice-body` 同口径，展开后不该把整条会话流顶出视野。 */
+.goal-round-card {
+  margin: 8px 2px; border: 1px dashed rgba(var(--accent-2-rgb), .34); border-radius: 11px;
+  background: linear-gradient(180deg, rgba(var(--accent-2-rgb), .06), transparent); overflow: hidden;
+}
+.grc-head {
+  display: flex; align-items: center; gap: 9px; padding: 8px 12px; cursor: pointer; user-select: none;
+  color: var(--text-dim); font-size: 13px; transition: .15s;
+}
+.grc-head:hover { color: var(--text); background: var(--panel-2); }
+.grc-head .ico { width: 18px; height: 18px; display: grid; place-items: center; color: var(--accent-2); }
+/* 标题与摘要的 flex 约束是**必需的**（见 `.coder/memory/前端窄屏布局.md`）：
+   `.grc-digest` 是唯一可收缩项（`flex:1 1 0` + `min-width:0`），标题与箭头不可收缩。
+   漏掉 `flex:none` 时窄屏会把标题压成竖排；漏掉 `flex:1 1 0` 时摘要的假想主尺寸是整段
+   文字宽度，会把箭头挤出卡片（与 `.gb-sum` 同一条排版教训）。 */
+.grc-head .label { color: var(--text); font-weight: 550; flex: none; white-space: nowrap; }
+.grc-digest {
+  flex: 1 1 0; min-width: 0; font-size: 12px; color: var(--text-faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.grc-head .chev { margin-left: 4px; transition: transform .18s; color: var(--text-faint); display: inline-flex; flex: none; }
+.goal-round-card.open .grc-head .chev { transform: rotate(180deg); }
+.grc-body {
+  display: none; padding: 4px 16px 12px 39px; font-size: 13px;
+  border-top: 1px solid var(--border-soft); color: var(--text-dim);
+  max-height: 60vh; overflow: auto;
+}
+.goal-round-card.open .grc-body { display: block; }
+/* 分段：每段一个标题 + 正文。`# 目标` / `# 上一轮结果` / `# 指令` 各自成块，
+   否则整段 3000 字连排读不下去。 */
+.grc-section + .grc-section { margin-top: 10px; }
+.grc-section-h {
+  margin-bottom: 4px; color: var(--text); font-weight: 600; font-size: 12.5px;
+  letter-spacing: .2px;
+}
 /* 压缩检查点卡片：与被它取代的早期历史一一对应，默认折叠 */
 .summary-card {
   margin: 8px 2px; border: 1px dashed var(--border); border-radius: 11px;

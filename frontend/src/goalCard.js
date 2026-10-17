@@ -42,6 +42,39 @@ export function isGoalResumable(goal) {
   ].includes(goal.status)
 }
 
+/// 刚结束的这一轮是否只是「目标**还会继续**」的中间轮——是则**不播**完成提示音。
+///
+/// 用户报的缺陷（2026-10-17）：「goal模式 没有完成目标情况下 不要发出提示音」。
+/// 一个 goal 轮 = 一个普通 run，而 `handleRunEnd` 原本无条件 `playCue(CUE.DONE)`，
+/// 于是 50 轮的目标会响 50 次——听觉上等同于故障。
+///
+/// 判据（用户拍板的口径）：**只有目标进入终态才响**。终态 = `active` 之外的四种
+/// （`completed` / `failed` / `cancelled` / `blocked`）：达成、失败、被停止、受阻都需要人回来
+/// 看一眼，所以这四种都要响。
+///
+/// 为什么还要比 `current_run_id`：`active` 只说「目标还在推进」，而同一个会话里还可能有
+/// 别的 run（用户中途插入后的普通任务、队列任务）。只有当刚结束的这条 run **正是目标的当前轮**
+/// 时，这一次收尾才代表「目标又推进了一轮」。历史轮（`current_run_id` 已指向下一轮）与
+/// 非目标 run 都该照常响——那一次结束对用户就是「任务完了」。
+///
+/// ⚠️ **必须在后端 `supervise` 之后求值**（即 `goalCtl.refresh(sid)` 回来之后）：
+/// `finalize_run` 的顺序是 `emit(Done)` → `runs.finish` → `goal::supervise`，前端收到 `done`
+/// 的那一刻 goals 行还是本轮开始前的样子（`active` 且 `current_run_id` 指向刚结束的这轮）。
+/// 用那份快照求值会把「目标达成的最后一轮」也判成「还会继续」而**静音**——恰好漏掉最重要的那一次。
+///
+/// 三条 fallback 全部返回 `false`（→ 照常响）：没有目标、没有 run id、状态不是 active。
+/// 方向是刻意的——静音是「已经知道目标还会跑」才做的事，不知道就响；
+/// 漏掉一次「任务真的结束了」比多响一次更糟。
+///
+/// @param {object|null} goal 后端 `GET /api/sessions/:id/goal` 的最新记录
+/// @param {string|null} runId 刚结束的那条 run id
+/// @returns {boolean} true = 目标还会继续（不响）；false = 该响
+export function goalRoundContinues(goal, runId) {
+  if (!goal || !runId) return false
+  if (goal.status !== GOAL_STATUS.active) return false
+  return goal.current_run_id === runId
+}
+
 /// 是否到达终态（终态才显示报告 / 停止原因）。
 export function isGoalTerminal(goal) {
   return !!goal && [

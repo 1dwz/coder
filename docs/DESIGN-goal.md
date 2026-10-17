@@ -232,8 +232,13 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 - 前端分三层，**状态机 / 纯函数 / 视图分开**：
   - `goalCard.js`：纯函数（状态判定（含 blocked）/ **可恢复判据 `isGoalResumable`** /
     进度文案 / 标题措辞 `goalHeading` / 预算文案 `goalBudgetText` / blocked 卡副标题 / 输入校验 /
-    `GOAL_TEXT_LIMIT` / `GOAL_TOOL`），有单测；工具名与状态字面量**只有这一处**来源。
+    `GOAL_TEXT_LIMIT` / `GOAL_TOOL` / **提示音判据 `goalRoundContinues`**），有单测；
+    工具名与状态字面量**只有这一处**来源。
+  - `goalPrompt.js`：goal 轮提示词消息的解析（`GOAL_ROUND_KIND` + `parseGoalPrompt` +
+    `goalPromptHeading`），纯函数、有单测。**必须住在这里而不是 `messages.jsx`**：`.mjs`
+    单测导不进 JSX，放进去就只能抄一份实现来测（抄的副本拦不住线上回归）。
   - `useGoal.js`：会话级状态机（拉取 / 开启 / 停止 / **恢复** / 修改 / 删除 / 复位），带会话代际守卫；
+    `refresh` 返回 `Promise<Goal|null>`（提示音判据依赖它拿到**推进后**的状态）；
     宿主（`App.jsx`）只负责把它接到会话上下文上。
   - `goalCard.jsx`：`GoalSection`（目标条 + 修改对话框的**唯一装配处**，含归属判据）、
     `GoalBar`（靶心 / 状态标题 / 目标摘要 / 编辑 / 停止 / **恢复** / 两段式删除 / 展开详情）、
@@ -241,6 +246,8 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   - `toolCards.jsx::GoalConclusionCard`：按工具结果 `outcome` 渲染——complete 是「目标达成」
     卡，blocked 是「阻塞报告（第 n/3 次，目标继续）」警告卡；与 `FinishCard` 同一套 HTML
     渲染与截断提示。
+  - `messages.jsx::GoalPromptCard`：每一轮注入的提示词消息（`kind='goal_round'`）渲染成
+    **默认折叠**卡片。折叠态一行（标题 + 上一轮结果摘要），展开态按 `# ` 分段渲染。
 - **开启入口是输入框的 `/goal` 斜杠命令**（`mention.js::BUILTIN_SLASH_COMMANDS`），
   不再有内联开启面板：
   - 输入 `/` 弹出命令菜单（「最近使用 / 命令 / 技能」三个分组），选中 Goal 后输入框进入
@@ -289,6 +296,15 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 - **队列**：goal 活跃期间拥有会话活跃位，队列任务顺延到目标结束后执行（不会丢）。
 - **模式**：goal 首轮与普通任务同口径（未锁定会话锁定为默认全能力），续跑沿用会话锁定值。
 - **子代理 / 压缩 / 快照**：逐轮各自独立生效，无需感知 goal 的存在。
+- **提示音**：推进中的中间轮**不响**，只有目标进入终态（达成 / 失败 / 被停止 / 受阻）才响一次。
+  判据唯一实现是 `goalCard.js::goalRoundContinues`，且必须在 `useGoal.refresh` 的响应
+  **之后**求值——后端顺序是 `emit(Done)` → `runs.finish` → `supervise`，前端收到终态事件时
+  goals 行还是本轮开始前的快照，据其求值会把「目标达成的最后一轮」判成继续而静音。
+- **提示词消息的可见形态**：宿主每轮注入的 goal 提示词是一条 `role='user'` 的消息，
+  带 `messages.kind='goal_round'`（判据唯一在 `goal::is_current_goal_round`：
+  `goals.current_run_id == 本 run`）。前端据此渲染成默认折叠卡片；它**仍是本轮的「用户输入」**
+  （`turnCut.js::historyEndIndex` 的切点不受影响，与 `⟦ctx⟧` 那种「不是本轮输入」的注入段不同）。
+  改动前落下的历史行由启动时的一次幂等回填补齐（判据是两个正文前缀常量的组合）。
 
 ## 8. 测试护栏
 

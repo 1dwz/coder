@@ -188,9 +188,19 @@ async fn run_dispatch(
     }
     // 幂等插入 user 消息：pending 阶段进程重启时尚未插入；running 恢复时已插入则跳过
     if run.user_message_id.is_none() {
+        // 这条 user 消息是不是**长期目标本轮注入的提示词**：决定 `messages.kind`，
+        // 前端据此把它渲染成默认折叠的卡片而不是右侧大气泡（见 `db::GOAL_ROUND_MESSAGE_KIND`）。
+        // 判据唯一在 `goal::is_current_goal_round`（`goals.current_run_id == 本 run`）；
+        // **不能**用「该会话有活跃目标」——那会把用户插入的纠偏、后台任务回注、
+        // 队列任务的正文一起标成 goal 轮提示词，前端就会把真实用户输入折进卡片里。
+        let kind = crate::goal::is_current_goal_round(&state.db, &run.session_id, &run_id)
+            .then_some(crate::db::GOAL_ROUND_MESSAGE_KIND);
         match state.db.insert_message(
             &run.session_id,
-            NewMessage::user(&run.user_content).with_images(run.images.as_deref()),
+            NewMessage {
+                kind,
+                ..NewMessage::user(&run.user_content).with_images(run.images.as_deref())
+            },
         ) {
             Ok(m) => {
                 if let Err(e) = state.db.set_run_user_message(&run_id, m.id) {

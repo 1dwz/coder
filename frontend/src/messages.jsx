@@ -16,6 +16,7 @@ import { StreamBody } from './StreamBody.jsx'
 import { ToolRow, SubagentTasks } from './toolCards.jsx'
 import { classifyLiveTextBlock } from './messageDecorate.js'
 import { parseContextNotice, contextSectionTitles } from './contextNotice.js'
+import { GOAL_ROUND_KIND, parseGoalPrompt, goalPromptHeading } from './goalPrompt.js'
 import { parseBackgroundTask } from './backgroundTaskText.js'
 
 // 上下文段解析的唯一实现在 `contextNotice.js`（纯函数模块，`contextCard.test.mjs` 直接测它）。
@@ -140,6 +141,47 @@ const BackgroundTaskCard = React.memo(function BackgroundTaskCard({ msg, parsed 
           {parsed.truncated && (
             <p className="hint">输出超过缓冲上限，仅保留尾部；完整输出可用 <code>get_task_output</code> 查看。</p>
           )}
+        </div>
+      )}
+    </div>
+  )
+})
+
+/// 长期目标每轮注入的提示词卡（`kind='goal_round'`）：**默认折叠**。
+///
+/// 为什么必须折叠（用户报的界面问题，2026-10-17）：后端每轮把 goal 提示词作为普通
+/// user 消息落库（目标全文 + 上一轮收尾总结，实测 3195 字符），以右侧大气泡铺开时
+/// 一屏都装不下，一个 50 轮的目标会往会话里塞 50 块，真正的对话被彻底稀释。
+///
+/// 与 `BackgroundTaskCard` 同一范式（一行头 + 可折叠体 + 旋转箭头），差别只在：
+/// - 折叠态摘要取「轮次 + 上一轮结果首行」，用户扫一眼就知道这段是第几轮、上轮做到哪；
+/// - 展开态按 `# ` 分段渲染（`goalPrompt.js::parseGoalPrompt` 的 `sections`），
+///   而不是把整段当一段 Markdown —— 分段才读得下去。
+///
+/// 解析失败（旧格式 / 手改过的历史行）**退化为通用卡片**：标题固定「长期目标」、
+/// 正文原样渲染。宁可少给信息，也不丢内容，更不渲染坏卡片。
+const GoalPromptCard = React.memo(function GoalPromptCard({ msg }) {
+  const [open, setOpen] = useState(false)
+  const parsed = parseGoalPrompt(msg.content)
+  const heading = parsed ? goalPromptHeading(parsed) : '长期目标'
+  return (
+    <div className={`goal-round-card ${open ? 'open' : ''}`}>
+      <div className="grc-head" onClick={() => setOpen((v) => !v)}>
+        <span className="ico"><IcoChevron /></span>
+        <span className="label">{heading}</span>
+        {parsed?.digest && <span className="grc-digest" title={parsed.digest}>{parsed.digest}</span>}
+        <span className="chev"><IcoChevron /></span>
+      </div>
+      {open && (
+        <div className="grc-body">
+          {parsed && parsed.sections.length > 0
+            ? parsed.sections.map((s, i) => (
+                <div key={i} className="grc-section">
+                  <div className="grc-section-h">{s.title}</div>
+                  <Markdown text={s.body} />
+                </div>
+              ))
+            : <Markdown text={msg.content || ''} />}
         </div>
       )}
     </div>
@@ -309,6 +351,13 @@ export const MessageView = React.memo(function MessageView({ msg }) {
     // 渲染为可折叠卡片，避免大段清单以裸气泡淹没对话。仅当没有附图时才降级为卡片。
     const ctx = imgs.length === 0 ? parseContextNotice(msg.content) : null
     if (ctx) return <ContextCard parsed={ctx} />
+    // 长期目标每轮注入的提示词（`kind='goal_round'`，后端在插入 user 消息时按
+    // `goals.current_run_id == 本 run` 打的标记）：**它不是用户说的话**，而是宿主为这一轮
+    // 写的指令（目标全文 + 上一轮收尾总结，实测 3195 字符）。渲染成默认折叠卡片，
+    // 否则一个 50 轮的目标会往会话里塞 50 块整屏气泡。
+    // 判据用 kind（结构化）而不是正文前缀：用户自己打了一模一样的开头时不得被折叠。
+    // 放在 `inserted` / `pending` 之前：Goal 轮的提示词天然不会是「用户中途插入」。
+    if (msg.kind === GOAL_ROUND_KIND) return <GoalPromptCard msg={msg} />
     // 运行中补入的消息（kind='input' 或本地乐观标记 inserted）：加标识，与普通提问区分，
     // 让用户一眼看出「这条是在任务执行中途插进去的纠偏信息」。
     // `pending` 是**更早的一档**：已提交落库、但 agent 还没走到轮边界，尚未成为真正的消息。

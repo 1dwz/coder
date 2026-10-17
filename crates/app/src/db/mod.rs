@@ -95,6 +95,21 @@ pub const TOOL_IMAGE_MESSAGE_KIND: &str = "tool_image";
 /// 内容由 `crate::background_inject::render_finish_text` 生成（含状态/退出码/输出尾部）。
 pub const BACKGROUND_TASK_MESSAGE_KIND: &str = "background_task";
 
+/// 长期目标每轮注入的**提示词**消息（`messages.kind`）。
+///
+/// 为什么需要这个标记：goal 轮的提示词是宿主生成的（目标全文 + 上一轮收尾总结，实测单条
+/// 一两千字符），却以普通 `role='user'` 落库——前端无从与「用户真的说的话」区分，只能渲染成
+/// 右侧大气泡。一个 50 轮的目标会往会话里塞 50 块这样的气泡，把真正的对话彻底稀释。
+/// 有了标记，前端就能把它折成一张默认折叠的卡片（与 `context` / `background_task` 同一手法）。
+///
+/// **写入判据唯一**在 [`crate::goal::is_current_goal_round`]（`goals.current_run_id == 本 run`），
+/// **不得**用「该会话有活跃目标」代替：那会把同会话的用户插入、后台任务回注、队列任务
+/// 一起标成 goal 轮提示词，前端就会把真实用户输入折进「长期目标」卡片里。
+///
+/// 老库中改动前落下的那些行由 [`crate::goal::ensure_schema`] 的幂等回填补齐
+/// （正文形状判据 = `goal::PROMPT_TITLE_PREFIX` + `goal::PROMPT_TITLE_MARK`）。
+pub const GOAL_ROUND_MESSAGE_KIND: &str = "goal_round";
+
 /// 每个会话保留的**工具图片**条数上限（超出的旧图回收 base64，保留文字说明）。
 ///
 /// 取值依据：一张全屏截图的 base64 实测 **3.75 MB**（PNG 2,815,871 字节；编码调优前是

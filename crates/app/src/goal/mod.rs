@@ -95,6 +95,22 @@ pub const MAX_CONSECUTIVE_ERRORS: u32 = 2;
 /// 提示只需要让模型接得上。
 const LAST_ROUND_EXCERPT_CHARS: usize = 2000;
 
+/// 三支提示词头部标题的**共同前缀**（`goal::first_round_prompt` / `continuation_prompt` /
+/// `resume_prompt` 都以此开头）。
+///
+/// 为什么抽成常量：它是「这条历史消息是不是 goal 轮提示词」的回填判据之一
+/// （见 [`crate::goal::ensure_schema`] 的幂等回填）。三支各写一份字面量时，
+/// 回填的 LIKE 只能覆盖其中一支——于是老库里另外两支的历史行永远停在裸气泡形态，
+/// 而症状（「一半是卡片、一半是大气泡」）不报错、只能靠肉眼发现。
+pub const PROMPT_TITLE_PREFIX: &str = "【长期目标 · ";
+
+/// 三支提示词头部标题的**共同中段**（`… 第 N 轮】（最多 M 轮）`）。
+///
+/// 与 [`PROMPT_TITLE_PREFIX`] 一起构成回填的正文形状判据：只匹配前缀会把用户仿写的
+/// 「【长期目标 · 随便写点什么」误标成宿主提示词。两个都命中才算——这个组合是
+/// 「宿主生成的头部」的充分特征，且用户在正文里同时写出这两段的可能性可以忽略。
+pub const PROMPT_TITLE_MARK: &str = "轮】（最多 ";
+
 // ---------------------------------------------------------------------------
 // 数据模型与持久层（自建 goals 表）
 // ---------------------------------------------------------------------------
@@ -204,7 +220,68 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
             }
         }
     }
+    backfill_goal_round_kind(db)?;
     Ok(())
+}
+
+/// 一次性归位：给**上一版二进制**写下的 goal 轮提示词补上 `kind='goal_round'`。
+///
+/// 为什么必须补而不是只等新数据：前端按 `kind` 决定「折叠卡片 vs 右侧大气泡」，
+/// 而 `kind` 是本机制与 `goal_round` 一起引入的——不回填的话，线上库里已经躺着的几十条
+/// goal 轮提示词（一个 3 轮的目标就有 3 条、50 轮的目标 50 条）永远停在旧观感，
+/// 用户升级后看到「新的折叠成卡片、旧的还占整屏」，看起来像没修好。
+///
+/// 判据是**两条 LIKE 同时命中**（[`PROMPT_TITLE_PREFIX`] + [`PROMPT_TITLE_MARK`]）：
+/// 只匹配前缀会把用户仿写的同类文本也标成宿主提示词，而两者组合是宿主头部的充分特征。
+/// 只处理 `kind IS NULL` ⇒ 天然幂等（第二次起命中 0 行），也不会覆盖别的标记
+/// （`input` / `context` / `background_task` 永不被改写）。
+///
+/// **不改可见性**：被压缩取代（`superseded_by` 非空）的行同样回填——它们不出现在
+/// 正常视图里，但审计/全量历史会渲染，形态必须一致（否则同一段历史一半卡片一半气泡）。
+fn backfill_goal_round_kind(db: &Db) -> anyhow::Result<()> {
+    let n = db.lock()?.execute(
+        "UPDATE messages SET kind = ?1
+          WHERE kind IS NULL AND role = 'user'
+            AND content LIKE ?2 AND content LIKE ?3",
+        rusqlite::params![
+            crate::db::GOAL_ROUND_MESSAGE_KIND,
+            format!("{PROMPT_TITLE_PREFIX}%"),
+            format!("%{PROMPT_TITLE_MARK}%"),
+        ],
+    )?;
+    if n > 0 {
+        tracing::info!(
+            count = n,
+            "目标归位：为既有 goal 轮提示词补上 kind 标记（前端据此渲染折叠卡片）"
+        );
+    }
+    Ok(())
+}
+
+/// 本 run 是不是某个**活跃目标**的**当前轮**——决定它插入的 user 消息要不要打
+/// [`crate::db::GOAL_ROUND_MESSAGE_KIND`] 标记（前端据此渲染折叠卡片）。
+///
+/// **判据唯一**：`goals.status='active' AND goals.current_run_id = run_id`。
+///
+/// 为什么不能用「该会话有活跃目标」（`active_for_session(..).is_some()`）：它在目标活跃期间
+/// **恒真**，会把同会话里所有 user 消息一起标成 goal 轮提示词——用户运行中插入的纠偏
+/// （`kind='input'`）、后台任务回注（`kind='background_task'`）、队列任务的正文都会被折进
+/// 「长期目标」卡片里。那些消息的 `kind` 在其它路径上写入，但判据放宽就是给未来留坑：
+/// 只要有一处按「会话有活跃目标」判，就会有一条真实用户输入被藏进卡片。
+///
+/// 为什么不用新增 `runs.goal_id` 列：那与 `goals.current_run_id` 是**同一事实的两个副本**，
+/// 两份必然漂移（宪法 II），而漂移的表现是「某些轮次的提示词没打标记」——不报错。
+pub fn is_current_goal_round(db: &Db, session_id: &str, run_id: &str) -> bool {
+    let Ok(conn) = db.lock() else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT COUNT(*) FROM goals WHERE session_id=?1 AND status='active' AND current_run_id=?2",
+        rusqlite::params![session_id, run_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
 }
 
 const GOAL_COLS: &str = "id, session_id, objective, status, turns, max_turns, \
@@ -267,7 +344,12 @@ pub fn latest_for_session(db: &Db, session_id: &str) -> anyhow::Result<Option<Go
     Ok(rows.next().transpose()?)
 }
 
-fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
+/// 插入一条 goal 行。
+///
+/// `pub(crate)` 而非私有：`agent::tests` 里那条「目标轮的 user 消息带 kind 标记」的
+/// 回归用例要在**已存在的 run** 上造一个 goal 行（`start_with_budget` 会自己建 run 并 spawn，
+/// 测不到「既定的这条 run 是不是当前轮」）。其余生产调用点都在本模块内。
+pub(crate) fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
     db.lock()?.execute(
         "INSERT INTO goals(id, session_id, objective, status, turns, max_turns, \
          consecutive_errors, current_run_id, finish_claimed, finish_outcome, blocked_count, \
@@ -538,7 +620,7 @@ fn goal_rules(used: i64, budget: i64) -> String {
 /// 首轮提示（POST goal 时作为 run 的 user 消息）。
 fn first_round_prompt(objective: &str, max_turns: u32, token_budget: i64) -> String {
     format!(
-        "【长期目标 · 第 1 轮】（最多 {max_turns} 轮）\n\
+        "{prefix}第 1 轮】（最多 {max_turns} 轮）\n\
          \n\
          {header}\n\
          # 运行方式\n\
@@ -548,6 +630,7 @@ fn first_round_prompt(objective: &str, max_turns: u32, token_budget: i64) -> Str
          再逐项实现并验证（跑测试 / 构建 / 实际调用）；每轮做**实际推进**。\n\
          - 本轮结束时正常收尾即可（调用 finish_task 或给出阶段性总结）；下一轮会自动开始。\n\
          {rules}",
+        prefix = PROMPT_TITLE_PREFIX,
         header = goal_header(objective),
         rules = goal_rules(0, token_budget),
     )
@@ -599,7 +682,7 @@ fn continuation_prompt(
         }
     };
     format!(
-        "【长期目标 · 第 {turns} 轮】（最多 {max_turns} 轮）\n\
+        "{prefix}第 {turns} 轮】（最多 {max_turns} 轮）\n\
          \n\
          {header}\n\
          # 上一轮结果\n{last}\n\
@@ -609,6 +692,7 @@ fn continuation_prompt(
          实际工作，**不要重复已完成的部分**。动手前先确认上一轮改动的**实际状态**\
          （读文件 / 跑一次检查），不要只按上一轮的自述推断。\n\
          {rules}",
+        prefix = PROMPT_TITLE_PREFIX,
         turns = goal.turns,
         max_turns = goal.max_turns,
         header = goal_header(&goal.objective),
@@ -653,7 +737,7 @@ fn resume_prompt(
         other => format!("目标上一次的执行已终止（原状态 {other}；原因：{reason}）。"),
     };
     format!(
-        "【长期目标 · 恢复执行 · 第 1 轮】（最多 {max_turns} 轮）\n\
+        "{prefix}恢复执行 · 第 1 轮】（最多 {max_turns} 轮）\n\
          \n\
          用户把上一个已终止的目标恢复执行——你面对的是**同一个目标的新周期**，\
          不是新目标。上一周期的轮数与本轮用量已重新计算，但**已做过的工作仍然有效**：\n\
@@ -668,6 +752,7 @@ fn resume_prompt(
          从**当前实际状态**出发（先核实文件系统与工作区里已有什么，而不是凭记忆推断），\
          接着上一周期的进展做下一步实际工作。\n\
          {rules}",
+        prefix = PROMPT_TITLE_PREFIX,
         max_turns = max_turns,
         header = goal_header(objective),
         why = why,

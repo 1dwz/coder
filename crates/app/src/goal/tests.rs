@@ -1,6 +1,7 @@
 //! 长期目标模块的测试：持久层、推进/终止决策、提问时限解析、参数校验。
 
 use super::*;
+use crate::db::NewMessage;
 
 fn state_and_dir(tag: &str) -> (SharedState, std::path::PathBuf) {
     let (state, dir) = crate::test_support::state(tag);
@@ -409,6 +410,210 @@ async fn 恢复时对已声明完成的目标归档() {
 // ---------------------------------------------------------------------------
 // 提示词
 // ---------------------------------------------------------------------------
+
+/// 三支提示词头部必须共用同一组常量：它是「历史行回填」的唯一判据来源。
+///
+/// 为什么必须钉：`backfill_goal_round_kind` 用 `PROMPT_TITLE_PREFIX` + `PROMPT_TITLE_MARK`
+/// 两条 LIKE 认领老库里的行。若某一支提示词的头部改回字面量（少用了常量），
+/// 那一支的历史行就永远补不上 `kind` —— 升级后用户看到「新轮次折叠成卡片、老轮次还占整屏」，
+/// 而且没有任何报错。
+#[test]
+fn 三支提示词头部共用同一组常量() {
+    let first = first_round_prompt("目标 A", 8, 0);
+    let cont = continuation_prompt(
+        &Goal {
+            objective: "目标 A".into(),
+            turns: 3,
+            max_turns: 8,
+            ..mk_goal("g", "s", STATUS_ACTIVE)
+        },
+        "done",
+        Some("上一轮做了 X"),
+        None,
+    );
+    let resumed = resume_prompt("目标 A", 8, 0, STATUS_FAILED, Some("编译不过"), 2);
+    for (label, p) in [("首轮", &first), ("续跑", &cont), ("恢复", &resumed)] {
+        assert!(
+            p.starts_with(PROMPT_TITLE_PREFIX),
+            "{label}提示词必须以 PROMPT_TITLE_PREFIX 开头（否则历史行回填认不到它）:\n{p}"
+        );
+        assert!(
+            p.contains(PROMPT_TITLE_MARK),
+            "{label}提示词必须含 PROMPT_TITLE_MARK（回填的第二条判据）:\n{p}"
+        );
+    }
+    // 首轮与续跑都从「第 N 轮」开始，恢复分支显式写「恢复执行」。
+    assert!(first.starts_with(&format!("{PROMPT_TITLE_PREFIX}第 1 轮】")));
+    assert!(cont.starts_with(&format!("{PROMPT_TITLE_PREFIX}第 3 轮】")));
+    assert!(resumed.starts_with(&format!("{PROMPT_TITLE_PREFIX}恢复执行")));
+}
+
+/// `is_current_goal_round` 是「给 user 消息打 `goal_round` 标记」的唯一判据。
+///
+/// 只认「活跃目标的**当前轮**」。放宽成「该会话有活跃目标」会把同会话的用户插入、
+/// 后台任务回注、队列任务一并标成 goal 轮提示词——前端于是把真实用户输入折进卡片里，
+/// 那是最不该发生的一类谎报。
+#[test]
+fn 当前轮判据只认活跃目标的当前轮() {
+    let (state, dir) = state_and_dir("goal-current-round");
+    let sid = new_session(&state, ".");
+    let other = new_session(&state, ".");
+
+    // ① 无目标：任何 run 都不是 goal 轮
+    assert!(
+        !is_current_goal_round(&state.db, &sid, "run-1"),
+        "没有目标时不得判成 goal 轮"
+    );
+
+    // ② 活跃目标的当前轮 → true
+    let g = Goal {
+        turns: 2,
+        current_run_id: Some("run-2".into()),
+        ..mk_goal("g-round", &sid, STATUS_ACTIVE)
+    };
+    db_insert_goal(&state.db, &g).unwrap();
+    assert!(
+        is_current_goal_round(&state.db, &sid, "run-2"),
+        "活跃目标的当前轮必须判成 goal 轮"
+    );
+    // ③ 同一目标的**历史轮**（current_run_id 已指向下一轮）→ false
+    assert!(
+        !is_current_goal_round(&state.db, &sid, "run-1"),
+        "历史轮不是当前轮，不得打标记（否则老轮次的提示词永远折叠不了）"
+    );
+    // ④ 同会话的其它 run（队列任务 / 用户插入那一轮）→ false
+    assert!(
+        !is_current_goal_round(&state.db, &sid, "run-other"),
+        "放宽成「会话有活跃目标」会把用户插入与队列任务误标"
+    );
+    // ⑤ 别的会话（同样的 run id 也不该命中）
+    assert!(
+        !is_current_goal_round(&state.db, &other, "run-2"),
+        "判据必须带会话归属"
+    );
+
+    // ⑥ 目标进入终态后，它的最后一轮也不再算「当前轮」——但前端据此判「响不响」用的是
+    //    goal 状态本身（见 goalCard.js::goalRoundContinues），这里只钉标记的写入条件。
+    let mut g = g;
+    g.status = STATUS_COMPLETED.into();
+    g.finished_at = Some(crate::clock::now_rfc3339());
+    db_save_goal(&state.db, &g).unwrap();
+    assert!(
+        !is_current_goal_round(&state.db, &sid, "run-2"),
+        "终态目标没有「当前轮」，不得再打标记"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 回填：给改动前落下的 goal 轮提示词补 `kind`，且**只**补它们。
+///
+/// 三条判据一起钉：
+/// ① 真 goal 轮（三支头部形态之一）→ 补上；
+/// ② 用户仿写「【长期目标 · 随便写点什么」→ **不动**（少了 `轮】（最多 ` 那一段）；
+/// ③ 已带别的 kind 的行（`input`）→ 不动（不得覆盖语义更具体的标记）。
+/// 再加一条：重复执行 0 改动（幂等——它每次 `ensure_schema` 都会跑）。
+#[test]
+fn 回填goal轮提示词的kind且不误伤用户消息() {
+    let (state, dir) = state_and_dir("goal-backfill-kind");
+    let sid = new_session(&state, ".");
+
+    // 造三种历史行：真 goal 轮 / 用户仿写 / 已被标成 input 的行
+    let real_first = first_round_prompt("修好登录", 50, 0);
+    let real_cont = continuation_prompt(
+        &Goal {
+            objective: "修好登录".into(),
+            turns: 3,
+            max_turns: 50,
+            ..mk_goal("g", &sid, STATUS_ACTIVE)
+        },
+        "done",
+        Some("上一轮做了 X"),
+        None,
+    );
+    let real_resume = resume_prompt("修好登录", 50, 0, STATUS_FAILED, Some("原因"), 2);
+    let mimicked = "【长期目标 · 我自己写的标题，后面没有那个标记】";
+    let ordinary = "帮我把 src/a.rs 里的 X 改成 Y";
+
+    let m_first = state
+        .db
+        .insert_message(&sid, NewMessage::user(&real_first))
+        .unwrap();
+    let m_cont = state
+        .db
+        .insert_message(&sid, NewMessage::user(&real_cont))
+        .unwrap();
+    let m_resume = state
+        .db
+        .insert_message(&sid, NewMessage::user(&real_resume))
+        .unwrap();
+    let m_mimic = state
+        .db
+        .insert_message(&sid, NewMessage::user(mimicked))
+        .unwrap();
+    let m_plain = state
+        .db
+        .insert_message(&sid, NewMessage::user(ordinary))
+        .unwrap();
+    let m_input = state
+        .db
+        .insert_message(
+            &sid,
+            NewMessage {
+                kind: Some(crate::db::INPUT_MESSAGE_KIND),
+                ..NewMessage::user(&real_first)
+            },
+        )
+        .unwrap();
+
+    // 回填（与 `ensure_schema` 里的调用同一入口）
+    ensure_schema(&state.db).unwrap();
+
+    let kinds: std::collections::HashMap<i64, Option<String>> = state
+        .db
+        .list_messages(&sid)
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.id, m.kind))
+        .collect();
+    let kind_of = |id: i64| kinds.get(&id).cloned().flatten();
+    let goal_kind = Some(crate::db::GOAL_ROUND_MESSAGE_KIND.to_string());
+
+    assert_eq!(kind_of(m_first.id), goal_kind, "首轮提示词必须被补上标记");
+    assert_eq!(kind_of(m_cont.id), goal_kind, "续跑提示词必须被补上标记");
+    assert_eq!(
+        kind_of(m_resume.id),
+        goal_kind,
+        "恢复提示词必须被补上标记（三支共用同一组头部常量）"
+    );
+    assert_eq!(kind_of(m_mimic.id), None, "用户仿写的同类文本不得被标记");
+    assert_eq!(kind_of(m_plain.id), None, "普通用户消息不得被标记");
+    assert_eq!(
+        kind_of(m_input.id),
+        Some(crate::db::INPUT_MESSAGE_KIND.to_string()),
+        "已有的更具体标记不得被回填覆盖"
+    );
+
+    // 幂等：再跑一次不得改变任何行（第二次起命中 0 行）
+    let before: Vec<Option<String>> = state
+        .db
+        .list_messages(&sid)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.kind)
+        .collect();
+    ensure_schema(&state.db).unwrap();
+    let after: Vec<Option<String>> = state
+        .db
+        .list_messages(&sid)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.kind)
+        .collect();
+    assert_eq!(before, after, "回填必须幂等（每次启动都会跑）");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn 首轮与续跑提示都含目标且不再有完成标准段() {
