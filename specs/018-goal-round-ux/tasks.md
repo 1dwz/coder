@@ -129,7 +129,29 @@
 `cargo fmt --all` 后复跑 → 退出码 **0**，6 项全 ✓（rustfmt / clippy / Rust 测试 /
 前端契约+静态检查 / 前端端到端 / 前端构建）。
 
-### C. 浏览器验收（部署后）
+### C. 浏览器验收（部署后，2026-10-17）
 
-见交付说明：`npm run build` 后 `build.ps1` 部署，重启后按 F5 打开目标会话确认
-「提示词消息是折叠卡片 / 点开完整 / 普通提问仍是气泡 / console 无新增错误」。
+`npm run build`（随 `check.ps1` 的前端构建）+ `build.ps1` 部署；进程在 23:14:17 重启
+（`Get-Process coder` 的 StartTime ≈ `dist\coder\coder.exe` 的 LastWriteTime 23:14:13），
+`dist\coder\coder.exe.new` 已被消费（不再存在）。
+
+| 验收项 | 结果 |
+|---|---|
+| 回填生效（老库历史行） | 会话 `8d6aec4f…` 里 5 条目标轮提示词全部 `kind='goal_round'`（第 1~4 轮 + 恢复执行轮）；同会话的 `context` / `background_task` / `input` 一条未被误标 |
+| 折叠卡片（首轮） | 会话「端到端探针纯文字目标」：`.goal-round-card` 1 张、`openCards=0`、标题「长期目标 · 第 1/50 轮」、摘要「端到端探针：纯文字目标」；`.msg-user .bubble` 里**没有**原始正文（`rawGoalTextInBubble=false`） |
+| 折叠卡片（续跑） | 会话「｜｜DSML｜｜ calls」：2 张卡（第 1/50 与第 2/50 轮），都默认折叠；第 2 轮摘要取「上一轮结果」首行「上一轮的收尾总结（截断）：」 |
+| 展开 | 点头部后 `open=true`、`display:block`、分段渲染 `目标 / 完成标准 / 运行方式`（该会话是旧格式，含历史遗留的完成标准段——正确，因为解析是通用的）、`max-height:568px` + `overflow:auto`、箭头 `matrix(-1,0,0,-1,0,0)`（旋转 180°） |
+| 普通消息不受影响 | 会话「goal模式提示音与气泡」：23 条 `.msg-user .bubble`（普通提问与工具图片说明仍是气泡），`goal-round-card` 0 张 |
+| 无新增前端错误 | `window.__errs = []`；`browser_list_console_messages(type=error)` 返回「没有控制台消息」 |
+
+**提示音判据的线上数据核对**（`goalRoundContinues(goal, goal.current_run_id)` 的真值）：
+
+```
+sid=…DSML…      status=cancelled  turns=2/50 → False（响；目标已被停止）
+sid=…端到端探针… status=cancelled  turns=1/50 → False（响）
+sid=…goal.md…   status=active     turns=1/50 → True （不响；目标还在推进）
+```
+
+> **未验证**：提示音的实际听感（headless 浏览器没有音频设备，且 `playCue` 在自动播放策略下
+> 会静默失败——这是既有设计）。判据的**逻辑**由单测 + 反向对照 + 上面的线上真值覆盖；
+> 「真的响/不响」需要人在有音频设备的浏览器里听一次。
