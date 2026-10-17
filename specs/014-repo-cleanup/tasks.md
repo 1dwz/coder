@@ -78,6 +78,97 @@
 
 ---
 
+## 第七轮（2026-10-17）：无用记忆 / 无用规则 / 无用测试
+
+前六轮把**代码层**扫干净了（重复块 78→12、顶格死代码 0、`impl` 方法 0、rustdoc 断链 0）。
+本轮按目标里尚未系统处理的三个维度取证，逐项给出机器判据与反向对照。
+
+### T101 `self-iteration-log.md` 的逐轮叙述移入归档（无用记忆）`[US1]` ✅
+
+- **判据**（规则原文，`.coder/rules/规则与记忆时效性.md`）：
+  「禁止当追加式日志(只增不减的转录移入各层记忆库的 archive/,子目录不被收录),顶层只留当前状态与结论索引」。
+- **实测**：该文件「当前状态」段 **209 行**里堆着 **14 段**逐轮叙述，且每段结尾都写着
+  「结论已固化进 XXX.md，**本文件不重述**」——即这些叙述**按自己的声明就是冗余的**。
+- **处置**：按精确行号切分（逐行读过原文 + 20 处 `assert` 钉住边界），移入新归档
+  `archive/self-iteration-log-history-3.md`；顶层 291 → **124 行**。
+  保留：结论索引表、当前状态、下一轮候选、已证伪清单、归档指针。
+- **等价性**：`git diff` 显示顶层净删 183 行、归档净增 187 行（差额 = 新归档的头部说明 4 行）；
+  归档内容与顶层原文**逐字相同**（同一 `lines` 切片）。
+
+### T102 `db/mod.rs` 的 `QueuedRun` 行映射三处收敛为 `queued_run_row`（无用代码）`[US2]` ✅
+
+- **判据**：三处 `|r| { Ok(QueuedRun { … }) }` 闭包**逐字相同**（9 行 + 两处无意义空行），
+  列清单与顺序完全一致。这正是记忆「待办池」列过、至今未做的那一条。
+- **处置**：新增 `fn queued_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedRun>`，
+  出队 / 单条读取 / 列表三处改调它。净删 55 行 → 27 行。
+- **验证**：`cargo test -p app --bins db::` **52 passed; 0 failed**。
+- **反向对照**：把共享实现的 `mode`/`created_at` 列序对调 → **2 个用例红、退出码 101**，
+  报错 `编辑不得改动只读模式 —— 那是静默扩权`（`left: Some("2026-10-17T…") right: Some("plan")`）
+  与 `Invalid column type Null at index: 4, name: mode`；还原后复绿。
+  —— 证明既有测试**真覆盖**该路径，不是靠「跑绿了」自证。
+
+### T103 后端 4 处冗余/恒真断言删除（无用测试）`[US3]` ✅
+
+逐条给出「为什么它零信息量」的判据（不是手感）：
+
+| 位置 | 形态 | 判据 | 处置 |
+|---|---|---|---|
+| `tools/edit/tests.rs:237` | `assert!(similar(base,"zzz").is_none() \|\| similar(base,"zzz").is_some())` | **恒真式**（P ∨ ¬P），任何实现都通过 | 改为 `let _ = similar(...)`，保留「不 panic」的原意 |
+| `run_mode.rs:550` | `assert!(!RunMode::Default.blocked("run_command"))` | 紧接其后的 `for name in builtin_tool_names()` 循环**完全覆盖**它（`run_command` 确在 `builtin_defs` 里，见 `tools/mod.rs:481-504`） | 删除该行 |
+| `routes/agents_admin/tests.rs:774` | `assert!(render_agent_file(…).is_ok())` | 下一行同参数 `unwrap()` 已蕴含 `is_ok()` | 删除该行，注释并入 |
+| `title.rs:289-293` | `默认标题判定_与创建会话同口径` 整个用例 | 与 `默认标题判定_带尾斜杠的cwd也算默认` 同一函数、同一构造方式（`cwd_basename(cwd)`），而输入集是其**严格子集** | 删用例，理由并入保留那条的文档注释 |
+
+**验证**：`cargo test -p app --bins -- run_mode:: title:: tools::edit:: routes::agents_admin::`
+**74 passed; 0 failed**。
+
+### T104 前端 3 组跨文件重复断言收敛（无用测试）`[US3]` ✅
+
+| # | 重复 | 保留方 | 删除方 | 判据 |
+|---|---|---|---|---|
+| 1 | `settingsSplit.test.mjs:178-180` ⇄ `toolPreview.test.mjs:288-291` | toolPreview（含面板本体 + `effectiveSummary(` 断言） | settingsSplit 的「导入 + 渲染」两行 | 两侧扫**同一对文件、同一正则、同一消息**，逐字相同 |
+| 2 | `toolPolicy.test.mjs:83-91` ⇄ `catalogTab.test.mjs:105-110` | catalogTab（多一条「判据是后端标记位不是名字前缀」） | toolPolicy 的坏输入兜底段 | 同一 export、几乎相同的输入集 |
+| 3 | `finishCard.test.mjs:129-151` ⇄ `narrowLayout.test.mjs:306-323` | narrowLayout（扫**全量**叶子规则，比 `finishCard` 的 `.conclusion-card` 前缀扫更宽） | finishCard 的限高/内滚扫描，只留 `.messages` 可滚前提 | 同一对禁止项、同一 `sel.includes('conclusion')` 判据 |
+
+**反向对照（宪法 V，逐条实测）**：
+
+| # | 改坏 | 期望 | 实测 |
+|---|---|---|---|
+| 1a | `settingsSplit` 新增的边界匹配断言：`<EffectivePanel` → `<EffectivePanelX` | 红 | ✅ **exit=1** |
+| 1b | 把页底 `EffectivePanel` 挪到 `modes-prompt` **之前** | 红 | ✅ **exit=1**（首版改法无效——插的是第 3 个面板，`lastIndexOf` 仍取末尾那个；换精确改法后真的红） |
+| 2 | 删 `settingsAgents.jsx` 的 `EffectivePanel` import | toolPreview 红 / settingsSplit 绿 | ✅ **toolPreview exit=1**、**settingsSplit exit=0**（证明该断言确已移出后者） |
+| 3 | `.messages` 的 `overflow-y:auto` → `hidden` | finishCard 红 | ✅ **exit=1** |
+| 4 | `.conclusion-body` 加回 `max-height:70vh` | narrowLayout 红 / finishCard 绿 | ✅ **narrowLayout exit=1**、**finishCard exit=0**（证明删掉的那条确被前者覆盖） |
+| 5 | `toolsCatalog.js::splitTools` 的 `mcp:` 分支改空 | toolPolicy 红 | ✅ **exit=1** |
+
+全部改动均已 `git checkout` 还原并刷新 mtime；还原后 5 个文件复跑**全部 exit=0**。
+
+**顺带抓到一条本仓已知形态的假绿**：`settingsSplit` 原先那两行用的是裸子串 `/<EffectivePanel /`，
+`<EffectivePanelX` 照样通过——与 `catalogTab.test.mjs` 注释里记的「`<ToolPickerBodyX` 必须算没渲染」
+是同一形态。本轮补上边界匹配 `/<EffectivePanel(?![A-Za-z0-9_])/`，并实测它真的会红。
+
+### T105 规则与记忆时效性复核 `[US4]` ✅
+
+- **5 个规则文件逐条核对**（`.coder/rules/*.md`，32 KB）：全部是可执行祈使句，
+  引用的符号名（`resident::drive` / `reclaim_free_pages_on` / `STALL_TICK_MULTIPLE` …）
+  逐个实测存在；**无过期条款，不删**。
+- **记忆库里两处失效条目修正**：
+  ① 「无门禁覆盖的前后端契约」第 2 条（长期目标状态字段）**已有门禁**——
+     `frontend/src/goalContract.test.mjs` 解析 `goal/mod.rs` 的 `pub const STATUS_*` 双向比对，已标注结案；
+  ② 「已知但未处理的重复实现」表：第一行（`is_char_boundary` 回退循环）**仍未做**——
+     实测 `skills.rs:245` / `agent/augment.rs:169` / `agent/tool_names.rs:37` /
+     `rules/mod.rs:289` / `tools/exec/mod.rs:335` 五处各自留着；第二行本轮已做（T102）。
+     —— 修正时**差点把第一行误标为已完成**（照抄了旧标记），靠探针复核纠正。
+- **反向自检**：本轮改过的符号（`queued_run_row`）在规则/记忆/AGENTS.md 里检索旧值
+  `row_to_queued_run`，确认记忆里的建议已更新为实际函数名。
+
+### T106 全量门禁 `[US5]` ✅
+
+`pwsh ./check.ps1` 退出码 0（6/6）。
+
+---
+
+---
+
 ## 后续批次已完成（同一轮内继续推进）
 
 ### B2 `resolve_query_cwd` 两兄弟的解析主体收敛 ✅

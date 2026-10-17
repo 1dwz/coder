@@ -119,27 +119,13 @@ t('结论卡完整展开：正文不得限高/内滚，纵向溢出交给会话�
   // 需求（2026-10-10）：结论卡（`finish_task` 的「任务结论」与 `finish_goal` 的「目标达成」
   // 两张卡共用 `.conclusion-card .conclusion-body`）必须完整展开，读结论不该再滚一个小框。
   //
-  // 旧实现在这里钉的是**相反**的契约（`max-height:70vh` + `overflow-y:auto` + 折叠态
-  // `max-height:none`），理由是「一张 1583px 的卡会吃掉 744px 视口的会话流」。但代价是结论
-  // 被截成七成屏的一块、尾部藏在第二层滚动条后面；而卡片本来就在 `.messages`（`overflow-y:auto`）
-  // 里，纵向溢出由会话流这一个容器承担就够了。
+  // **「结论卡相关规则一律不得 max-height / overflow-y」由 `narrowLayout.test.mjs` 扫全量 CSS
+  // 覆盖**（它按「选择器提到 conclusion」逐条扫，比这里按 `.conclusion-card` 前缀扫更宽，
+  // 也记录了同一反向对照）。本文件只留那条判据**成立的前提**：会话流自己必须能滚。
   //
-  // 反向对照：把 `max-height: 70vh; overflow-y: auto` 加回任一条提到 `.conclusion-body` 的规则
-  // （基类 / `.conclusion-card` 前缀 / 媒体查询里的覆盖），本用例即红 —— 三条都已实测。
-  const scroller = stripCssComments(STYLES)
-  const rules = [...scroller.matchAll(/(?:^|\n)([^{}\n]*conclusion[^{}\n]*)\{([^}]*)\}/g)]
-    .map(([, sel, body]) => [sel.trim(), body])
-  assert.ok(rules.length > 0, 'styles.css 里必须仍有提到 conclusion 的规则（否则此判据失去对象）')
-  for (const [sel, body] of rules) {
-    assert.ok(!/max-height\s*:/.test(body),
-      `结论卡相关规则不得限高（卡片要完整展开）：${sel} {${body.trim()}}`)
-    assert.ok(!/overflow-y\s*:\s*(auto|scroll)/.test(body),
-      `结论卡相关规则不得自建纵向滚动区（会话流已是唯一滚动容器）：${sel} {${body.trim()}}`)
-  }
-
-  // 上一条能成立的前提：卡片所在的会话流自己必须能纵向滚动。
   // 少了这一条，「取消限高」就从「交给会话流」退化成「超出的部分谁都不管」——
   // 而 `.main` 是 `overflow:hidden`，那会变成静默裁掉（正是本仓最忌讳的失效形态）。
+  const scroller = stripCssComments(STYLES)
   const msgs = ruleBody(scroller, '.messages')
   assert.ok(msgs, 'styles.css 必须定义 .messages')
   assert.ok(/overflow-y\s*:\s*(auto|scroll)/.test(msgs),

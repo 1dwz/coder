@@ -267,6 +267,10 @@ mod tests {
 
     /// 默认标题必须与 `is_default_title` 用同一 basename 口径，否则带尾斜杠的 cwd
     /// （盘根 `D:/`、`--cwd` 直传、子代理派发）会让判定恒为 false，自动标题静默失效。
+    ///
+    /// 曾另有一条 `默认标题判定_与创建会话同口径` 用例跑同一函数、同一构造方式
+    /// （`cwd_basename(cwd)`），而输入集（`D:/proj/`、`D:\\proj`、`/tmp/x/`）是本条
+    /// 的严格子集 —— 已并入本条，不另设一份。
     #[test]
     fn 默认标题判定_带尾斜杠的cwd也算默认() {
         for cwd in [
@@ -281,15 +285,6 @@ mod tests {
                 is_default_title(base, cwd),
                 "cwd={cwd} base={base} 应被判为默认标题"
             );
-        }
-    }
-
-    /// 会话创建时写入的标题，必须能被 `is_default_title` 认出来。
-    #[test]
-    fn 默认标题判定_与创建会话同口径() {
-        for cwd in ["D:/proj/", "D:\\proj", "/tmp/x/"] {
-            let created = crate::paths::cwd_basename(cwd).to_string();
-            assert!(is_default_title(&created, cwd), "cwd={cwd}");
         }
     }
 }

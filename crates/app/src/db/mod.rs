@@ -436,6 +436,22 @@ pub struct QueuedRun {
     pub created_at: String,
 }
 
+/// 把 `run_queue` 的一行映射成 [`QueuedRun`]。
+///
+/// **列顺序必须与各查询的 `SELECT` 列表一致**（`id, session_id, content, images, mode, created_at`）：
+/// 出队 / 单条读取 / 列表三处曾各写一份同样的闭包，任一处列序写错都不会报错，
+/// 只会让该路径读出**错位**的字段（`mode` 与 `created_at` 互换这类）。
+fn queued_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedRun> {
+    Ok(QueuedRun {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        content: r.get(2)?,
+        images: r.get(3)?,
+        mode: r.get(4)?,
+        created_at: r.get(5)?,
+    })
+}
+
 /// 会话队列已满（见 [`Db::MAX_QUEUE_PER_SESSION`]）。
 ///
 /// 用**独立类型**而非字符串匹配：HTTP 层靠 `err.is::<QueueFull>()` 把它映射成 429，
@@ -1610,18 +1626,7 @@ impl Db {
                 "SELECT id, session_id, content, images, mode, created_at FROM run_queue
                  WHERE session_id=?1 ORDER BY id LIMIT 1",
                 [session_id],
-                |r| {
-                    Ok(QueuedRun {
-                        id: r.get(0)?,
-                        session_id: r.get(1)?,
-                        content: r.get(2)?,
-                        images: r.get(3)?,
-
-                        mode: r.get(4)?,
-
-                        created_at: r.get(5)?,
-                    })
-                },
+                queued_run_row,
             )
             .optional()?;
         if let Some(q) = &row {
@@ -1637,18 +1642,7 @@ impl Db {
             let mut stmt = conn.prepare(
                 "SELECT id, session_id, content, images, mode, created_at FROM run_queue WHERE id=?1",
             )?;
-            let mut rows = stmt.query_map([id], |r| {
-                Ok(QueuedRun {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    content: r.get(2)?,
-                    images: r.get(3)?,
-
-                    mode: r.get(4)?,
-
-                    created_at: r.get(5)?,
-                })
-            })?;
+            let mut rows = stmt.query_map([id], queued_run_row)?;
             Ok(rows.next().transpose()?)
         })
     }
@@ -1687,18 +1681,7 @@ impl Db {
                 "SELECT id, session_id, content, images, mode, created_at FROM run_queue
                  WHERE session_id=?1 ORDER BY id",
             )?;
-            let it = stmt.query_map([session_id], |r| {
-                Ok(QueuedRun {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    content: r.get(2)?,
-                    images: r.get(3)?,
-
-                    mode: r.get(4)?,
-
-                    created_at: r.get(5)?,
-                })
-            })?;
+            let it = stmt.query_map([session_id], queued_run_row)?;
             Ok(it.collect::<Result<_, _>>()?)
         })
     }

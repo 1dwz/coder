@@ -174,17 +174,24 @@ t('工具白名单默认收成摘要条，点开才渲染选择器（几百条�
 })
 
 t('生效预览共用同一个面板组件，且在编辑页正文末尾（不再占右栏）', () => {
+  // 「两个分区都导入并渲染共享面板」由 `toolPreview.test.mjs` 的
+  // `预览面板是共享组件，两个分区都导入它（一份实现，不是两份）` 覆盖
+  // （那里扫的也是同一对文件、同一正则），本文件只留**位次**这一条独占判据。
   for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区']]) {
-    assert.match(src, /import \{ EffectivePanel \} from '\.\/settingsEffective\.jsx'/,
-      `${why}必须导入共享面板（各写一份必然漂移）`)
-    assert.match(src, /<EffectivePanel /, `${why}必须真的渲染它`)
     // 预览必须在 modes-editorbody 内、且在指令正文之后（页底）——
     // 预览是低频参考，常驻右栏会把指令正文挤窄 1/3。
     // 窗口只是「从编辑页主体容器到文件末尾」的粗略范围，不承载别的判据；实质断言是下面的
     // `panelIdx > promptIdx`。（新增指令预览面板后正文变长，窗口相应放宽。）
     const body = /className="modes-editorbody"[\s\S]{0,24000}?$/.exec(src)
     assert.ok(body, `${why}必须有编辑页主体容器`)
+    // 边界匹配：`<EffectivePanelX` 这种改名/占位必须也算「没渲染」——
+    // 用裸子串判定时它照样通过，是一条实测出来的假绿（本仓 `catalogTab.test.mjs`
+    // 的 `<ToolPickerBody(?![A-Za-z0-9_])` 是同一形态的先例）。
     const panelIdx = body[0].lastIndexOf('<EffectivePanel')
+    assert.ok(
+      /<EffectivePanel(?![A-Za-z0-9_])/.test(body[0].slice(panelIdx)),
+      `${why}：预览必须在主体容器内以 <EffectivePanel 真渲染（改名/占位不算）`,
+    )
     const promptIdx = body[0].lastIndexOf('modes-prompt')
     assert.ok(panelIdx > promptIdx, `${why}：生效预览必须在指令正文之后（页底）`)
   }

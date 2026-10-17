@@ -66,7 +66,10 @@ t('说明只取第一句，超长再截断', () => {
   assert.match(briefDescription(long), /…$/)
 })
 
-t('工具清单按来源拆分：内置 / MCP / 插件 三类互不重叠，空输入兜底返回空数组', () => {
+t('工具清单按来源拆分：内置 / MCP / 插件 三类互不重叠', () => {
+  // 坏输入兜底（非对象条目丢弃、空输入返回三个空数组）由 `catalogTab.test.mjs`
+  // 的 `splitTools：三类来源各自归位，且任何输入都返回三个数组` 覆盖 ——
+  // 那里还多一条「判据是后端标记位不是名字前缀」，是更强的判据，不在本文件重抄一份。
   const all = [
     { name: 'read_file', mcp: false, plugin: false },
     { name: 'mcp__github__list_issues', mcp: true, plugin: false },
@@ -79,16 +82,6 @@ t('工具清单按来源拆分：内置 / MCP / 插件 三类互不重叠，空�
   assert.equal(builtin[0].name, 'read_file')
   assert.equal(mcp[0].name, 'mcp__github__list_issues')
   assert.equal(plugin[0].name, 'ex__myplugin__doit')
-  // 非对象条目直接丢弃，不会抛错
-  const bad = splitTools([null, undefined, 123, 'string', {}])
-  assert.equal(bad.builtin.length, 1, '空对象被保留')
-  assert.equal(bad.mcp.length, 0)
-  assert.equal(bad.plugin.length, 0)
-  // 空输入兜底
-  const empty = splitTools([])
-  assert.deepEqual(empty.builtin, [])
-  assert.deepEqual(empty.mcp, [])
-  assert.deepEqual(empty.plugin, [])
 })
 
 t('错误文案优先取后端的 error 字段（与 respond.rs 的 bad_request 同字段）', () => {

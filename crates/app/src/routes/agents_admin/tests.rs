@@ -771,7 +771,6 @@ fn 工具建议空数组与不写等价() {
 fn 空指令正文被拒() {
     let dir = tmp_ws("empty-body");
     let cwd = dir.to_str().unwrap();
-    assert!(crate::agents::render_agent_file("x", "d", "", &[], "   ", 1024).is_ok());
     // 渲染层不拦（它是纯函数），拦截在 handler：`instructions.trim().is_empty()`。
     // 这里断言的是「渲染出来的文件确实读不回来」——这正是必须拦的原因。
     let body = crate::agents::render_agent_file("blank", "d", "", &[], "   ", 1024).unwrap();

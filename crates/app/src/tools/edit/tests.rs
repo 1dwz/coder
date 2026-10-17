@@ -234,7 +234,8 @@ fn similar_给出最相似行() {
     assert_eq!(text.trim(), "gamma");
 
     // 完全无关的内容也可能命中「首个字符相同」的行，但不应 panic
-    assert!(similar(base, "zzz").is_none() || similar(base, "zzz").is_some());
+    // （原来这里写成 `is_none() || is_some()`，是恒真式：任何实现都通过，零信息量）
+    let _ = similar(base, "zzz");
     // 空 base / 空 old 不应 panic
     let _ = similar("", "x");
     let _ = similar(base, "");

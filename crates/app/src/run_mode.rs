@@ -547,7 +547,6 @@ mod tests {
                 "默认模式必须能调用 {name}"
             );
         }
-        assert!(!RunMode::Default.blocked("run_command"));
     }
 
     /// 反向护栏：新加内置工具时必须显式归类，否则测试即红。
