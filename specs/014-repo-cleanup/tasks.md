@@ -182,6 +182,58 @@ Rust `991 passed` **不变**；`check.ps1` **6/6**；反向对照 **29 组**全�
 
 ---
 
+## 第九轮（2026-10-17）：模块化 —— 切 `agent/mod.rs`（3699 行，全仓最大生产文件）
+
+**为什么是这三刀**：`agent/mod.rs` 是全仓最大的生产文件。本轮不碰「agent 执行循环」
+（`run_exec` / `execute_tool_round` / `stream_round` 咬合太紧），只抽**与研究循环无关、
+有明确边界**的整组逻辑。每一刀都满足：① 抽出的东西不依赖 `run_exec` 的状态；
+② 有既有测试；③ 抽出后行为逐条等价。
+
+### T301 `panic_guard.rs` —— panic 位置捕获 `[US7]` ✅
+
+- **判据**：`install_panic_location_hook` / `take_panic_location` / `panic_message` +
+  `PANIC_LOCATION` 被 **5 处** `catch_unwind` 收尾路径消费（`agent::spawn_run`、`main.rs` 两处、
+  `resident.rs`、`autopilot` 两处），与 agent 执行循环毫无关系——它是**进程级诊断基础设施**。
+- **顺手修一处真重复**：`spawn_run` 收尾里直接
+  `PANIC_LOCATION.with(|c| c.borrow_mut().take())`，而 `take_panic_location()` 就定义在
+  同一文件 54 行之后、做的正是同一件事。**改走唯一实现**——两处各写一次必然分叉
+  （一处忘了 `take`，位置就会串到下一轮）。
+- **删重复用例**：`agent/tests.rs` 里那条 `panic位置可被捕获并取出` 与新模块的测试
+  （同一个 hook、同一组断言）重复，**移**而不是复制——守它的人该跟实现同住一处。
+- **反向对照**：把 `take()` 改成 `clone()` → `panic位置可被捕获并取出` **红、退出码 101**；
+  还原后 3 passed。
+
+### T302 `subagent/recover.rs` —— 子代理结果回填 `[US7]` ✅
+
+- **判据**：`recover_subagent_results` 是「历史重建时修补一次数据」的**纯搬运**
+  （入参消息数组、出参改过的数组，只依赖 `state.db`），与 agent 执行循环无关。
+  抽出来后与真正读库取结果的 `subagent::recover_tool_result` **同住一层**，
+  「谁负责恢复子代理结果」不再需要跨 3000 行去找。
+- **模块注释记下两个容易写错的点**（原文只在函数体注释里）：
+  ① 插入点**不能固定 `assistant + 1`**（那样同一 assistant 的多条子任务会**倒序**，
+  且只处理历史里第一条，后续轮次全漏恢复）；② 已有结果**只有「误标的中断占位」才覆盖**。
+- **一处必要放宽**：`resolve_builtin_tool` 从 `pub(super)` → `pub(crate)`
+  （新增唯一消费者；否则那边得照抄一份容错匹配规则）。
+- **反向对照**：把副本塞回 `agent/mod.rs` → 新增的防复发断言 **红、退出码 101**；还原后 hash 一致。
+
+### T303 `agent/tool_calls.rs` —— 工具调用序列自愈 `[US7]` ✅
+
+- **判据**：`hoist_tool_block_interlopers` / `heal_orphan_tool_calls` / `splice_placeholders` /
+  `build_placeholders` 共 **213 行**，**只操作 `Vec<ChatMessage>`**——不碰 `AppState`、
+  不碰 DB、不碰 LLM 客户端，是一整组「把上游会 400 拒收的历史修成合法块」的逻辑。
+- **模块注释把上游硬约束写清了**：`assistant(tool_calls)` 之后必须紧跟**每一条**调用的
+  `tool` 结果，缺一条或多一条游离 `tool` 都会被 400 `tool calls and tool results do not match`；
+  以及三种真实破损来源（缺结果的孤儿 assistant / 游离 tool / 夹在工具块中间的非 tool 消息）
+  与**两条不变量**（messages 与 ids 严格等长；只修内存不写回 DB）。
+- **9 条既有回归用例一字未改**（它们通过 `use` 转出继续覆盖）。
+- **反向对照**：把 `heal_orphan_tool_calls` 副本塞回 → 防复发断言 **红、退出码 101**；还原后 hash 一致。
+
+**本轮读数**：`agent/mod.rs` **3699 → 3366 行（减 333）**；新增三个模块
+111 / 134 / 278 行；Rust 用例 **997 → 999**（删 1 条重复 + 新增 3 条）；
+`check.ps1` **6/6**；防复发断言 2 条（`include_str!` 读源码，均反向对照过）。
+
+---
+
 ## 第七轮（2026-10-17）：无用记忆 / 无用规则 / 无用测试
 
 前六轮把**代码层**扫干净了（重复块 78→12、顶格死代码 0、`impl` 方法 0、rustdoc 断链 0）。

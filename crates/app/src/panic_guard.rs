@@ -50,7 +50,7 @@ pub fn install_panic_location_hook() {
 /// 取出并清除本线程最近一次 panic 的位置（`文件:行:列`）。
 ///
 /// 取用即清空（`take`），避免上一个 run 的位置残留、误配给下一个 run。
-/// **唯一实现**：任何收尾路径都必须走这里，不要就地 `PANIC_LOCATION.with(..)`——
+/// **唯一实现**：任何收尾路径都必须走这里，不要就地借用这个 thread-local——
 /// 两处各写一次必然分叉（一处忘了 take，位置就会串到下一轮）。
 /// 反向对照：把 `take()` 改成 `clone()` → `agent::tests::panic位置可被捕获并取出` 红。
 pub fn take_panic_location() -> Option<String> {
