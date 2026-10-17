@@ -54,6 +54,24 @@ t('没有触发符返回 null', () => {
   assert.equal(detectMention('', 0), null)
 })
 
+t('allowSlash:false 只关掉 / 命令补全，@ 文件引用照常', () => {
+  // Goal 输入模式用它：那里输入的是目标描述，`/` 是宿主控制命令、与目标无关；
+  // 而「把 src/a.rs 改成 X」这类描述必须能引用文件。
+  // 反向对照：把 `if (!allowSlash) return null` 删掉 → 第一条断言红。
+  assert.equal(detectMention('/goal', 5, { allowSlash: false }), null, 'Goal 模式下 / 不触发命令补全')
+  assert.deepEqual(
+    detectMention('看下 @src', 7, { allowSlash: false }),
+    { type: '@', start: 3, query: 'src' },
+    'Goal 模式下 @ 必须照常触发',
+  )
+  assert.deepEqual(detectMention('@src', 4, { allowSlash: false }), { type: '@', start: 0, query: 'src' })
+  // 缺省（不传 opts）行为不变：/ 仍按行首命中
+  assert.deepEqual(detectMention('/skill', 6), { type: '/', start: 0, query: 'skill' })
+  assert.deepEqual(detectMention('/skill', 6, { allowSlash: true }), { type: '/', start: 0, query: 'skill' })
+  // 入参为 undefined / null 也不抛（宿主可能把 props 漏传）
+  assert.deepEqual(detectMention('/x', 2, undefined), { type: '/', start: 0, query: 'x' })
+})
+
 // ---------------- buildSlashItems ----------------
 
 const SKILLS = [

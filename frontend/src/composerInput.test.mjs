@@ -5,7 +5,7 @@
 // 三处必须同口径，而此前**没有任何测试**看着它们。
 import assert from 'node:assert/strict'
 
-import { composeSubmitContent, hasSubmittableInput } from './composerInput.js'
+import { composeSubmitContent, hasSubmittableInput, stripGoalTrigger } from './composerInput.js'
 
 import { runCases } from './testRunner.mjs'
 const cases = []
@@ -74,6 +74,31 @@ t('hasSubmittableInput：三者任一非空即可提交', () => {
 t('hasSubmittableInput：入参缺失不抛，按「空」处理', () => {
   assert.equal(hasSubmittableInput({}), false)
   assert.equal(hasSubmittableInput({ input: null, images: null, pastes: null }), false)
+})
+
+t('stripGoalTrigger：只摘 /goal 命令词，其余文本原样保留', () => {
+  // 2026-10-18 用户报的缺陷：切到 Goal 模式时输入框里的已有文本被整段吞掉。
+  // 修法是「只删触发词」，因此这里逐个情形钉住「其它字符一个都不能少」。
+  assert.equal(stripGoalTrigger('/goal'), '')
+  assert.equal(stripGoalTrigger('/goal '), '')
+  assert.equal(stripGoalTrigger('/goal 把登录修好'), '把登录修好')
+  assert.equal(stripGoalTrigger('  /goal   把登录修好'), '把登录修好')
+  assert.equal(stripGoalTrigger('/goal\n把登录修好'), '把登录修好')
+  // 大写也认（用户可能手打 /GOAL）
+  assert.equal(stripGoalTrigger('/GOAL 做事'), '做事')
+  // 已写了一半的正文里带 @引用：必须逐字保留
+  assert.equal(stripGoalTrigger('/goal 把 @src/a.rs 里的 X 改成 Y'), '把 @src/a.rs 里的 X 改成 Y')
+  // 没有命令词时**一个字都不动**（这是本函数最容易写错的地方：
+  // 用 split 或全局 replace 会把正文里出现的 "/goal" 也删掉）
+  assert.equal(stripGoalTrigger('把 @src/a.rs 改成 Y'), '把 @src/a.rs 改成 Y')
+  assert.equal(stripGoalTrigger('看看 /goal 是怎么实现的'), '看看 /goal 是怎么实现的')
+  // 命令词必须整词匹配：`/goals` / `/goalx` 不是 /goal 命令
+  assert.equal(stripGoalTrigger('/goals 做事'), '/goals 做事')
+  assert.equal(stripGoalTrigger('/goalx'), '/goalx')
+  // 空值与缺参
+  assert.equal(stripGoalTrigger(''), '')
+  assert.equal(stripGoalTrigger(null), '')
+  assert.equal(stripGoalTrigger(undefined), '')
 })
 
 await runCases(cases)

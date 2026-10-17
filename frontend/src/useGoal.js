@@ -51,19 +51,24 @@ export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onEr
   /// 开启长期目标：校验输入 → POST → 打开（后端已建首轮 run）→ 通知宿主刷新会话列表。
   /// 返回是否成功（宿主据此决定是否退出 Goal 输入模式；失败时保留用户已输入的文本）。
   ///
-  /// 首轮 run 由后端创建并立即后台执行，宿主那边的 `GET /api/sessions/:id/active-run`
-  /// （打开会话时已做）+ 事件流订阅共同驱动；目标开启后「进行中」状态由目标条显示。
-  async function start(objective, doneWhen) {
+  /// `images` = 随目标描述一起提交的图片。**必须传下去**（2026-10-18 修）：输入区在 Goal
+  /// 模式下仍能贴图/选图，旧实现不透传，后端也只能硬编码 `None`，那些图被静默丢弃——
+  /// 用户看到缩略图还在、模型却当它不存在，且没有任何报错。
+  async function start(objective, images) {
     const sid = currentIdRef.current
     if (!sid) return false
-    const v = validateGoalInput(objective, doneWhen)
+    const v = validateGoalInput(objective)
     if (!v.ok) { onError?.(new Error(v.error)); return false }
     const myEpoch = sessionEpochRef.current
     try {
       // 带上用户当前选的模式（与会话锁定同一口径）：goal 首轮也是一次任务提交，
       // 不传 = 后端按默认全能力处理 + 把会话锁成它——正是用户报的「用 goal 被强制切成默认 mode」。
       const mode = typeof currentMode === 'function' ? currentMode() : undefined
-      const g = await startGoal(sid, v.objective, v.doneWhen, undefined, mode)
+      // 只带后端认识的字段（本地预览用的 url 等不该进请求体），与 `composeSubmitContent` 同口径。
+      const imgs = Array.isArray(images)
+        ? images.map(({ mime, data }) => ({ mime, data }))
+        : undefined
+      const g = await startGoal(sid, v.objective, mode, imgs)
       if (sessionEpochRef.current !== myEpoch) return true   // 期间切走了：后端已开启，只是不在本视图挂状态
       setGoal(g)
       setOwner(sid)

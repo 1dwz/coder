@@ -123,16 +123,15 @@ t('停止原因：达成时不显示，失败/停止时显示', () => {
 t('输入校验：非空 + 8000 字符上限（与后端同口径）', () => {
   assert.equal(validateGoalInput('', '').ok, false)
   assert.equal(validateGoalInput('   ', '').ok, false)
-  const ok = validateGoalInput('  修好登录  ', '  测试全绿  ')
+  const ok = validateGoalInput('  修好登录  ')
   assert.equal(ok.ok, true)
   assert.equal(ok.objective, '修好登录')
-  assert.equal(ok.doneWhen, '测试全绿')
-  // 不填完成标准 → null（后端按「未给出」处理）
-  assert.equal(validateGoalInput('做事', '').doneWhen, null)
   // 超长（按字符，中文按 1 计）
   assert.equal(validateGoalInput('字'.repeat(8001), '').ok, false)
-  assert.equal(validateGoalInput('做事', '字'.repeat(8001)).ok, false)
   assert.equal(validateGoalInput('字'.repeat(8000), '').ok, true)
+  // 完成标准已于 2026-10-18 整体移除：校验结果里不得再有 doneWhen 字段
+  // （留着它会让调用方又去读一个不存在的入口）。反向对照：把 doneWhen 加回返回值即红。
+  assert.equal('doneWhen' in ok, false, '完成标准已移除，校验结果不得再带 doneWhen')
 })
 
 t('卡片组件真的接上 API 与数据层（否则目标永远显示不出来）', () => {
@@ -237,6 +236,130 @@ t('Goal 模式会话忙时不得放行开启（与后端 409 同口径）', () =
   const composer = stripComments(readFileSync(new URL('./composer.jsx', import.meta.url), 'utf8'))
   assert.match(composer, /if \(goalMode\) \{\s*if \(!busy\) onSend\(\)/, 'Goal 模式 Enter：忙时不得调用 onSend')
   assert.match(composer, /goalMode \? \(\s*<button[^>]*stop/, 'Goal 模式忙时只提供停止按钮（不能排队/插入目标）')
+})
+
+t('【P1】Goal 模式下 @ 文件引用必须可用（只关掉命令菜单，不关文件补全）', () => {
+  // 用户报的真缺陷（2026-10-18）：「输入框 goal 后无法使用 @文件」。
+  // 根因：composer 的 onChange 在 goalMode 时整份 `setMention(null)` 直接 return，
+  // 于是 `@` 永远弹不出候选——而「把 src/a.rs 改成 X」恰恰是最常见的目标描述写法。
+  // 修法：只把 `/`（命令菜单，与目标描述无关）关掉，`@` 照常。
+  //
+  // 断言口径（按剥离注释后的代码判，否则注释里提到的字样会假绿）：
+  //   ① Goal 模式下仍调用 detectMention，且传 `allowSlash: !goalMode`；
+  //   ② **不得**再有「goalMode 时整份短路成 setMention(null)」的写法。
+  // 反向对照：把 onChange 改回 `if (goalMode) { setMention(null); return }` → ② 立刻红。
+  const composer = stripComments(readFileSync(new URL('./composer.jsx', import.meta.url), 'utf8'))
+  assert.match(
+    composer,
+    /detectMention\([^)]*\{ allowSlash: !goalMode \}/,
+    'Goal 模式下必须仍走 detectMention，并用 allowSlash 只关掉 / 命令补全',
+  )
+  assert.doesNotMatch(
+    composer,
+    /if \(goalMode\)\s*\{\s*setMention\(null\);\s*return\s*\}/,
+    'Goal 模式不得整份短路补全（那正是 @文件 用不了的根因）',
+  )
+  // 判据本身已单测覆盖（mention.test.mjs 的 allowSlash 用例），这里只钉接线。
+  const mention = readFileSync(new URL('./mention.js', import.meta.url), 'utf8')
+  assert.match(mention, /allowSlash = true/, 'detectMention 必须有 allowSlash 开关且缺省为 true')
+  assert.match(mention, /if \(!allowSlash\) return null/, '关掉 / 时必须在 @ 判定之后才返回 null')
+
+  // ② 候选弹层开的 Esc 必须先关弹层，不得直接退出 Goal 模式并清空草稿
+  //   （用户输 `@` 想引用文件时，Esc 本意只是关掉候选框）。
+  const kd = composer.indexOf('onKeyDown={(e) => {')
+  assert.ok(kd > 0, '切不出 textarea 的 onKeyDown（写法变了请同步本用例）')
+  const body = composer.slice(kd, kd + 1600)
+  const escInMention = body.indexOf("e.key === 'Escape') { e.preventDefault(); setMention(null)")
+  const escGoal = body.indexOf('onExitGoalMode?.()')
+  assert.ok(escInMention > 0, '补全弹层必须能被 Esc 关掉')
+  assert.ok(
+    escInMention < escGoal,
+    'Esc 处理顺序反了：补全弹层必须在 Goal 退出之前（否则关候选框会连目标草稿一起清掉）',
+  )
+})
+
+t('Goal 模式必须能提交图片与附件（后端已收，前端不得静默丢弃）', () => {
+  // 防的漂移：goalCtl.start 只传 objective 文本时，输入区里的图片/文本附件被静默丢弃——
+  // 界面上缩略图还在，模型却看不到，且没有任何报错。
+  // 反向对照：把 App 的 `goalCtl.start(...)` 第三个参数删掉，本条即红。
+  const app = stripComments(readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'))
+  const starts = [...app.matchAll(/goalCtl\.start\(/g)]
+  assert.equal(starts.length, 2, `goalCtl.start 应有 2 处调用，实为 ${starts.length}`)
+  for (const m of starts) {
+    const seg = app.slice(m.index, m.index + 120)
+    // 形如 `goalCtl.start(objective, pendingImages)`：第 2 个实参必须是图片。
+    assert.match(
+      seg,
+      /goalCtl\.start\([^,()]+,\s*pendingImages\s*\)/,
+      '两处开启入口都必须把 pendingImages 传给 goalCtl.start（少传即静默丢弃）',
+    )
+  }
+  // 状态机必须透传给 API 层，API 层必须进门请求体
+  const hook = readFileSync(new URL('./useGoal.js', import.meta.url), 'utf8')
+  assert.match(hook, /async function start\(objective, images\)/, 'useGoal.start 必须接 images')
+  // 传下去的必须是**从 images 派生**的那一份，且只留 mime/data（本地预览字段不进请求体）。
+  assert.match(hook, /images\.map\(\(\{ mime, data \}\) => \(\{ mime, data \}\)\)/, '必须把 images 收敛成 mime/data')
+  assert.match(
+    hook,
+    /const imgs = [\s\S]{0,200}?:\s*undefined/,
+    '无图时必须传 undefined（空数组会让请求体带上无意义的 images: []）',
+  )
+  const sgCall = /startGoal\(([^)]*)\)/.exec(hook)
+  assert.ok(sgCall, 'useGoal 必须调用 startGoal')
+  assert.equal(
+    sgCall[1].split(',').length,
+    4,
+    `startGoal 必须传满 4 个参数（sid/objective/mode/images），实际: ${sgCall[1]}`,
+  )
+  assert.match(sgCall[1], /\bimgs\b/, '第 4 个参数必须是从 images 派生的 imgs')
+  const api = readFileSync(new URL('./api.js', import.meta.url), 'utf8')
+  assert.match(api, /export const startGoal = \([^)]*images[^)]*\)/, 'api.startGoal 必须接 images')
+  assert.match(
+    api,
+    /images && images\.length \? \{ images \} : \{\}/,
+    '请求体只在真有图时带 images（空数组会让请求体无谓变大）',
+  )
+  // 后端同源上限：goal 端点必须与 /api/chat 共用 validate_input
+  const rs = readFileSync(new URL('../../crates/app/src/goal/mod.rs', import.meta.url), 'utf8')
+  assert.match(rs, /crate::routes::validate_input\(/, 'goal 端点必须共用 validate_input（同一套上限）')
+  assert.match(rs, /images: Vec<crate::llm::ImagePart>/, 'StartGoalReq 必须收 images')
+})
+
+t('完成标准（done_when）已整体移除，不得回潮', () => {
+  // 2026-10-18 用户拍板：界面上从来没有「完成标准」输入入口，后端却留着字段与一段提示词
+  // 分支，于是每一轮都往提示词里塞一句「（用户未显式给出完成标准…）」的固定文字——
+  // 它不携带任何用户信息，只是把「本来就没有这条信息」写长了。整个能力已移除。
+  //
+  // 为什么这条门禁必须存在：删掉一个字段后，最容易被次生改动带回来（比如有人参照
+  // 旧文档又加一个输入框）。而它回来时**不会有任何报错**——只是提示词里多一段噪声。
+  //
+  // 判据（逐层扫，任何一层出现即红）：
+  //   ① 后端 Goal 结构体与 SQL 列清单不得再有 done_when；
+  //   ② 后端三个提示词构造函数不得再有 done_when 形参；
+  //   ③ 前端 api/useGoal/goalCard 不得再有 done_when/doneWhen 形参或请求字段；
+  //   ④ 渲染层不得再渲染「完成标准」。
+  // 反向对照（已实测）：把 Goal 的 `done_when` 字段加回 → ① 立刻红。
+  const rs = readFileSync(new URL('../../crates/app/src/goal/mod.rs', import.meta.url), 'utf8')
+  const be = stripComments(rs)
+  assert.doesNotMatch(be, /pub done_when:/, 'Goal 结构体不得再有 done_when 字段')
+  assert.doesNotMatch(be, /GOAL_COLS[^;]*done_when/, 'SQL 列清单不得再有 done_when')
+  assert.doesNotMatch(be, /fn (first_round_prompt|resume_prompt)\([^)]*done_when/, '提示词构造函数不得再有 done_when 形参')
+  assert.doesNotMatch(be, /"# 完成标准/, '提示词不得再产出「# 完成标准」段')
+
+  for (const [file, patterns] of [
+    ['./api.js', [/done_when/, /doneWhen/]],
+    ['./useGoal.js', [/doneWhen/]],
+    ['./goalCard.js', [/doneWhen/]],
+  ]) {
+    const src = stripComments(readFileSync(new URL(file, import.meta.url), 'utf8'))
+    for (const re of patterns) {
+      assert.doesNotMatch(src, re, `${file} 不得再有完成标准残留（该能力已整体移除）`)
+    }
+  }
+  const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
+  assert.doesNotMatch(card, /done_when|donewhen/, '目标条不得再渲染完成标准')
+  const composer = stripComments(readFileSync(new URL('./composer.jsx', import.meta.url), 'utf8'))
+  assert.doesNotMatch(composer, /donewhen|goalDoneWhen/, 'Goal 输入区不得再有完成标准输入框')
 })
 
 t('目标工具卡接入 toolCards（成功 finish_goal 渲染目标结论卡）', () => {
@@ -369,6 +492,49 @@ t('【P1】恢复按钮接线：目标条→线程区→状态机→API 四层�
   const thread = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
   assert.match(thread, /onResume=\{goalCtl\.resume\}/, '线程区必须把恢复动作接到状态机上')
   assert.match(thread, /resuming=\{goalCtl\.resuming\}/, '线程区必须把恢复在途状态传下去')
+})
+
+t('【P1】切到/退出 Goal 模式不得吞掉输入框已有文本（只摘 /goal 命令词）', () => {
+  // 用户报的真缺陷（2026-10-18）：「切换goal的时候 会吞掉输入框的所有已有文本」。
+  // 根因：`enterGoalMode` / `exitGoalMode` 都无条件 `setInput('')`，`saveDraft` 还在
+  // Goal 模式下把文本剔成空串。于是：
+  //   ① 已经写了一半的正文在切到 Goal 那一刻被整段删掉；
+  //   ② Goal 模式里写好的目标描述，按 Esc / 点 × 退出时同样被删；
+  //   ③ 切到别的会话再切回来，草稿是空的。
+  // 用户没有任何撤销入口，只能重打。
+  //
+  // 断言口径（剥离注释后判，否则注释里的字样会假绿）：
+  //   ① `enterGoalMode` 必须用 `stripGoalTrigger` 摘命令词，**不得** `setInput('')`；
+  //   ② `exitGoalMode` 不得清空 input（放弃的是「按目标提交」，不是用户写的字）；
+  //   ③ `saveDraft` 不得再按 goalMode 剔空文本。
+  // 反向对照（已实测）：把 enterGoalMode 改回 `setInput('')` → 本条红。
+  const app = stripComments(readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'))
+
+  const enterAt = app.indexOf('function enterGoalMode(')
+  assert.ok(enterAt > 0, '找不到 enterGoalMode')
+  const enterEnd = app.indexOf('\n  }', enterAt)
+  assert.ok(enterEnd > enterAt, '切不出 enterGoalMode 函数体（写法变了请同步本用例）')
+  const enter = app.slice(enterAt, enterEnd)
+  assert.match(enter, /setInput\(\(prev\) => stripGoalTrigger\(prev\)\)/, 'enterGoalMode 必须只摘命令词')
+  assert.doesNotMatch(enter, /setInput\(''\)/, '进入 Goal 模式不得清空输入框（那正是吞文本的根因）')
+
+  const exitAt = app.indexOf('function exitGoalMode(')
+  assert.ok(exitAt > 0, '找不到 exitGoalMode')
+  const exitEnd = app.indexOf('\n  }', exitAt)
+  const exit = app.slice(exitAt, exitEnd)
+  assert.doesNotMatch(exit, /setInput\(''\)/, '退出 Goal 模式不得清空输入框（用户写好的文本要留下）')
+
+  const draftAt = app.indexOf('function saveDraft(')
+  assert.ok(draftAt > 0, '找不到 saveDraft')
+  const draftEnd = app.indexOf('\n  }', draftAt)
+  const draft = app.slice(draftAt, draftEnd)
+  assert.doesNotMatch(draft, /goalMode\s*\?\s*''/, 'saveDraft 不得按 goalMode 剔空文本（切会话会丢草稿）')
+  assert.match(draft, /input,/, 'saveDraft 必须原样保存 input')
+
+  // 判据本身在纯函数层（有单测）：接线断了这里一起红
+  const ci = readFileSync(new URL('./composerInput.js', import.meta.url), 'utf8')
+  assert.match(ci, /export function stripGoalTrigger/, 'stripGoalTrigger 唯一实现必须在 composerInput.js')
+  assert.match(app, /stripGoalTrigger/, 'App 必须真的调用它（不得自己写一份 replace）')
 })
 
 await runCases(cases)

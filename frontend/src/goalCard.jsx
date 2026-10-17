@@ -170,9 +170,6 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
       {expanded && (
         <div className="gb-body">
           <div className="gb-objective">{title}</div>
-          {goal.done_when && (
-            <div className="gb-donewhen" title="完成标准">完成标准：{goal.done_when}</div>
-          )}
           <div className="gb-meta">
             {progress && <span className="gb-progress">{progress}</span>}
             {budget && <span className="gb-budget" title="本目标已消耗/预算 tokens（两轮之间计量）">{budget}</span>}

@@ -37,13 +37,21 @@ export const SLASH_RECENT_LIMIT = 5
  *
  * @param {string} text 输入框全文
  * @param {number} pos 光标位置
+ * @param {{allowSlash?: boolean}} [opts]
+ *   `allowSlash`（缺省 true）= 是否把行首 `/` 当命令补全。**Goal 输入模式下必须传 false**：
+ *   那里输入的是目标描述，`/` 是宿主自己的控制命令、与目标无关；若照旧触发，
+ *   用户打一个路径或斜杠就把目标输入框变成了命令菜单。
+ *   `@` 在两种模式下都允许——「把 src/a.rs 改成 X」这类目标描述本来就需要引用文件。
  * @returns {{type:'@'|'/', start:number, query:string}|null}
  *   `start` 为触发符（@ 或 /）在原文本中的下标，用于替换该段；不处于补全态返回 null。
  */
-export function detectMention(text, pos) {
+export function detectMention(text, pos, opts = {}) {
+  const { allowSlash = true } = opts || {}
   const before = text.slice(0, pos)
+  // `@` 的条件与 `/` 无关：先判它，Goal 模式下也能正常插入文件引用。
   let m = before.match(/(^|\s)@([^\s]*)$/)
   if (m) return { type: '@', start: pos - m[2].length - 1, query: m[2] }
+  if (!allowSlash) return null
   // `/` 只在整行开头生效（避免把路径里的斜杠当成命令）
   m = before.match(/^\/([^\s]*)$/)
   if (m) return { type: '/', start: 0, query: m[1] }

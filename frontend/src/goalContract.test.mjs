@@ -50,8 +50,7 @@ function backendDtoFields() {
   return new Set(fields)
 }
 
-t('后端五个状态常量与前端 GOAL_STATUS 同集合、同字面量', () => {
-  const be = backendStatuses()
+t('后端五个状态常量与前端 GOAL_STATUS 同集合、同字面量', () => {  const be = backendStatuses()
   const beValues = [...be.values()].sort()
   const feValues = Object.values(GOAL_STATUS).sort()
   assert.deepStrictEqual(feValues, beValues, '状态集合或字面量漂移（后端改名 / 前端漏改）')
@@ -82,20 +81,24 @@ t('前端消费的 DTO 字段在 Goal struct 里都存在（改名即红）', ()
   const fields = backendDtoFields()
   // goalCard.js / goalCard.jsx / useGoal.js 实际读取的键
   for (const name of [
-    'id', 'session_id', 'objective', 'done_when', 'status', 'turns', 'max_turns',
+    'id', 'session_id', 'objective', 'status', 'turns', 'max_turns',
     'current_run_id', 'report', 'stop_reason', 'created_at', 'updated_at', 'finished_at',
     // blocked 语义与 token 预算（前端目标条消费）
     'finish_outcome', 'blocked_count', 'last_blocker', 'token_budget', 'tokens_used',
   ]) {
     assert.ok(fields.has(name), `前端消费的字段 ${name} 在后端 Goal struct 中不存在`)
   }
+  // 反向：`done_when` 已整体移除（2026-10-18），前端不得再消费它。
+  // 留着这一条是因为「后端删了字段、前端还在读」不报错，只会永远拿到 undefined。
+  assert.ok(!fields.has('done_when'), 'done_when 已移除，前端不得再消费该字段')
 })
 
 t('文本上限与后端 start_handler 同口径', () => {
   const limits = [...src.matchAll(/chars\(\)\.count\(\) > (\d+)/g)].map((m) => Number(m[1]))
   assert.ok(limits.length >= 2, `解析不到字符上限: ${limits}`)
-  // goal 文本（objective/done_when）上限一律 8000；唯一允许的另一个值是 blocker 的 1000
+  // 唯一剩下的目标文本是 objective，上限 8000；另一个允许值是 blocker 的 1000
   //（blocker 是一句话阻塞条件，与目标描述不是同一份契约）。
+  // done_when 已于 2026-10-18 移除，它的 8000 上限一并消失。
   const textLimits = limits.filter((n) => n !== 1000)
   for (const n of textLimits) assert.equal(n, GOAL_TEXT_LIMIT)
   assert.ok(limits.includes(1000), 'blocker 一句话上限必须是 1000')

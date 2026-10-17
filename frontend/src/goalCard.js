@@ -2,7 +2,7 @@
 //
 // 契约来源是后端 `crates/app/src/goal/mod.rs`：
 //   - 状态字面量：`active` / `completed` / `failed` / `cancelled`
-//   - 记录字段：`id` / `session_id` / `objective` / `done_when` / `status` / `turns` /
+//   - 记录字段：`id` / `session_id` / `objective` / `status` / `turns` /
 //     `max_turns` / `current_run_id` / `report` / `stop_reason` / `finished_at`
 // 双方各有测试钉住这些字面量（后端 `工具定义声明完成语义与HTML契约` / 前端 `goalCard.test.mjs`）。
 
@@ -136,16 +136,15 @@ export function goalStopReason(goal) {
 }
 
 /// 开启目标的输入校验（与后端 8000 字符上限同口径，且非空）。
-/// 返回 `{ ok, objective, doneWhen, error }`；`error` 为可直接显示的中文说明。
-export function validateGoalInput(objective, doneWhen) {
+/// 返回 `{ ok, objective, error }`；`error` 为可直接显示的中文说明。
+///
+/// 完成标准（`done_when`）已于 2026-10-18 整体移除——不再有第二段输入，
+/// 因此校验只剩「目标描述非空且不超上限」这一条。
+export function validateGoalInput(objective) {
   const obj = String(objective ?? '').trim()
-  const dw = String(doneWhen ?? '').trim()
   if (!obj) return { ok: false, error: '请填写目标描述（要达成什么）' }
   if (obj.length > GOAL_TEXT_LIMIT) {
     return { ok: false, error: `目标描述超长（${obj.length} > ${GOAL_TEXT_LIMIT} 字符）` }
   }
-  if (dw.length > GOAL_TEXT_LIMIT) {
-    return { ok: false, error: `完成标准超长（${dw.length} > ${GOAL_TEXT_LIMIT} 字符）` }
-  }
-  return { ok: true, objective: obj, doneWhen: dw || null, error: '' }
+  return { ok: true, objective: obj, error: '' }
 }

@@ -37,7 +37,7 @@ import { isAtBottom, shouldFollow, nextAtBottom } from './scrollStick.js'
 import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
 import { emptyTokens, tokensFromApi, addUsage, tokenTotals, tokenPanelVisible } from './tokenUsage.js'
-import { composeSubmitContent, hasSubmittableInput } from './composerInput.js'
+import { composeSubmitContent, hasSubmittableInput, stripGoalTrigger } from './composerInput.js'
 import { terminalNotice } from './taskStatus.js'
 import { fileToImage } from './images.js'
 import {
@@ -770,10 +770,15 @@ export default function App() {
   // ---- 会话级草稿（输入框隔离）----
   /// 把「当前会话」的输入区草稿（文本/图片/大文本附件）存回 draftsRef。
   /// 切会话之前调用；无当前会话则空操作。
-  /// Goal 模式下的文本**不入草稿**：模式不跨会话存活，恢复出一条普通文本会被误当普通消息发出。
+  ///
+  /// **Goal 模式下的文本也要存**（2026-10-18 修，用户报「切 goal 会吞文本」）：
+  /// 旧实现在这里把文本剔成 `''`，理由是「模式不跨会话存活，恢复出一条普通文本会被
+  /// 误当普通消息发出」。但剔掉的是**用户刚写的字**——切回来看到空输入框，没有任何
+  /// 撤销入口。模式与文本是两件事：模式确实不跨会话（`openSession` 里 `setGoalMode(false)`），
+  /// 而文本属于草稿，应当原样回来；恢复后它是普通输入，用户可自行决定发送还是再切 Goal。
   function saveDraft(sessionId) {
     if (!sessionId) return
-    draftsRef.current[sessionId] = { input: goalMode ? '' : input, images, pastes }
+    draftsRef.current[sessionId] = { input, images, pastes }
   }
   /// 从 draftsRef 恢复指定会话的草稿到当前输入区（无草稿则清空）。
   function restoreDraft(sessionId) {
@@ -1254,21 +1259,25 @@ export default function App() {
       return () => { alive = false }
     }, [mention, skills, slashRecent, commands])
 
-  /// 进入 Goal 输入模式（选中 /goal 命令，或手打发送空的 /goal）：清空普通输入，
-  /// 后续发送走 goalCtl.start 而不是普通消息。
+  /// 进入 Goal 输入模式（选中 /goal 命令，或手打发送空的 /goal）：
+  /// **保留输入框里已有的文本**，只摘掉触发用的 `/goal` 命令 token。
+  ///
+  /// 为什么不再无条件清空（2026-10-18 用户报的缺陷）：旧实现 `setInput('')`，
+  /// 于是已经写了一半的正文（如「把 @src/a.rs 里的 X 改成 Y」）在切到 Goal 的那一刻
+  /// 被整段删掉，用户没有撤销入口、只能重打。
   function enterGoalMode() {
     setGoalMode(true)
-    setInput('')
+    setInput((prev) => stripGoalTrigger(prev))
     setMention(null)
     requestAnimationFrame(() => taRef.current?.focus())
   }
 
-  /// 退出 Goal 输入模式（Esc / chip × / 成功开启后）：放弃这条目标草稿。
+  /// 退出 Goal 输入模式（Esc / chip ×）：**把已写的目标描述退回普通输入框**，
+  /// 而不是删掉它——用户放弃的是「按目标提交」，不是自己刚写的那段话。
+  /// 成功开启目标后走的是 `handleSend` 里的显式清空，不经过这里。
   function exitGoalMode() {
     setGoalMode(false)
-    setInput('')
     setMention(null)
-    if (current?.id) delete draftsRef.current[current.id]
     requestAnimationFrame(() => taRef.current?.focus())
   }
 
@@ -1301,11 +1310,18 @@ export default function App() {
 
   function insertTrigger(ch) {
     const ta = taRef.current
-    const next = input + ch
+    // `@` 前必须有一个分隔符，否则补全态判据（`(^|\s)@`）不成立：
+    // 中文正文后面直接拼 `@`（「修复bug@」）既不弹候选，也不会被后端当成 @引用 展开
+    // ——用户点了「@ 引用文件」却什么也没发生。`/` 只在行首生效，同理补一个空格。
+    const needsGap = ch === '@' && input.length > 0 && !/\s$/.test(input)
+    const next = `${input}${needsGap ? ' ' : ''}${ch}`
     setInput(next)
-    setMention(detectMention(next, next.length))
+    setMention(detectMention(next, next.length, { allowSlash: !goalMode }))
     setMentionIdx(0)
-    ta?.focus()
+    requestAnimationFrame(() => {
+      ta?.focus()
+      ta?.setSelectionRange(next.length, next.length)
+    })
   }
 
   function removeImage(i) {
@@ -2265,9 +2281,15 @@ export default function App() {
       const objective = input.trim()
       if (!objective) return
       const sid = current.id
-      const ok = await goalCtl.start(objective, null)
+      // 图片与文本附件一并带上：Goal 模式下输入区仍允许贴图/挂附件，旧实现只发正文，
+      // 于是它们被静默丢弃（缩略图还在、模型看不到，且没有任何报错）。
+      const { contentWithRefs, images: pendingImages } = composeContent()
+      // 附件以 `@路径` 追加在目标描述末尾——后端 goal 提示词原样携带 objective，
+      // 而 agent 侧的 `@引用` 展开对首轮 user 消息同样生效，因此附件能被读到。
+      const ok = await goalCtl.start(contentWithRefs || objective, pendingImages)
       if (!ok) return
       setInput(''); setMention(null); setGoalMode(false)
+      setImages([]); setPastes([])   // 图片/附件已随目标提交，留在输入区会被下一条消息重复带上
       if (sid) delete draftsRef.current[sid]
       // 首轮 run 由**后端**建立（前端拿不到 run.id）→ 必须主动认领并订阅，
       // 只置忙会让心跳（要 runId）与列表接管（要 !busy）双双早退，界面永久停在空态。
@@ -2279,9 +2301,16 @@ export default function App() {
     if (cmd?.command === 'goal') {
       if (cmd.rest) {
         const sid = current.id
-        const ok = await goalCtl.start(cmd.rest, null)
+        // 与 Goal 模式分支同口径：图片/附件一并提交（否则手打入口比面板入口少带东西，
+        // 而两者对用户是同一件事）。
+        const { contentWithRefs, images: pendingImages } = composeContent()
+        // contentWithRefs 的正文是整条 `/goal xxx`，去掉命令词后才是目标描述。
+        // 用 `stripGoalTrigger`（唯一实现）而不是就地写一个 replace：两处的判据必须一致。
+        const objective = stripGoalTrigger(contentWithRefs)
+        const ok = await goalCtl.start(objective || cmd.rest, pendingImages)
         if (ok) {
           setInput(''); setMention(null)
+          setImages([]); setPastes([])
           if (sid) delete draftsRef.current[sid]
           adoptStartedRun({ id: sid })   // 同 Goal 模式分支：后端建的首轮 run 必须由本端认领
         }

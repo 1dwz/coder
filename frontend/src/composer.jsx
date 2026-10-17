@@ -180,23 +180,28 @@ export function Composer({
           placeholder={composerHint({ busy, narrow, goalMode })}
           onChange={(e) => {
             setInput(e.target.value)
-            // Goal 模式下输入的是目标描述本身：不触发 @/ 补全（目标描述不需要文件补全）。
-            if (goalMode) { setMention(null); return }
-            setMention(detectMention(e.target.value, e.target.selectionStart))
+            // Goal 模式只关掉 `/`（命令菜单与目标描述无关），**必须保留 `@` 文件引用**：
+            // 旧实现整份 `setMention(null)`，于是 Goal 模式下按 @ 什么也弹不出来
+            // （用户报的「输入框 goal 后无法使用 @文件」）——而「把 src/a.rs 改成 X」
+            // 恰恰是最常见的目标描述写法。
+            setMention(detectMention(e.target.value, e.target.selectionStart, { allowSlash: !goalMode }))
             setMentionIdx(0)
           }}
           onKeyDown={(e) => {
-            // Goal 模式优先处理 Esc 退出（模态语义：放弃这条目标输入）。
-            if (goalMode && e.key === 'Escape') {
-              e.preventDefault()
-              onExitGoalMode?.()
-              return
-            }
+            // 补全弹层优先：它开着时方向键/Enter/Esc 只作用于候选。
+            // Goal 模式下这条尤其重要——用户输入 `@` 想引用文件时，旧实现让 Esc 直接把
+            // 整个目标输入退出并清空草稿，而用户本意只是关掉候选框。
             if (mention && mentionItems.length > 0) {
               if (e.key === 'ArrowDown') { e.preventDefault(); setMentionIdx((i) => (i + 1) % mentionItems.length); return }
               if (e.key === 'ArrowUp') { e.preventDefault(); setMentionIdx((i) => (i - 1 + mentionItems.length) % mentionItems.length); return }
               if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); applyMention(mentionItems[mentionIdx]); return }
-              if (e.key === 'Escape') { setMention(null); return }
+              if (e.key === 'Escape') { e.preventDefault(); setMention(null); return }
+            }
+            // Goal 模式：Esc 退出（模态语义：放弃这条目标输入）。
+            if (goalMode && e.key === 'Escape') {
+              e.preventDefault()
+              onExitGoalMode?.()
+              return
             }
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault()

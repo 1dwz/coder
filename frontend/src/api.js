@@ -354,8 +354,7 @@ export const getPromptPreview = (kind, name, cwd, opts = {}) => {
 }
 
 /// 开启长期目标（goal）：后端创建 goal + 首轮 run 并立即后台执行。
-/// `{ objective, done_when?, token_budget?, mode? }`；token_budget 缺省时用全局设置快照，
-/// 传数字则按本目标指定（0=不设限）。返回 goal 记录（含 id/status/turns/max_turns/token_budget）。
+/// `{ objective, mode?, images? }`。返回 goal 记录（含 id/status/turns/max_turns/token_budget）。
 ///
 /// **`mode` 必须传**（2026-10-15 修，用户报的缺陷）：goal 首轮也是一次任务提交，
 /// 与会话锁定同一口径——未锁定的会话用它锁成用户选的那个模式。
@@ -363,14 +362,17 @@ export const getPromptPreview = (kind, name, cwd, opts = {}) => {
 /// 用户想用的自定义 mode 被丢弃」：首轮 run 的 system 是默认模式的、并把会话锁死为它。
 /// 会话已有锁定值时后端一律用锁定值（传不同值会 409，与 `POST /api/chat` 同口径）。
 /// 会话已有进行中的目标 / 会话忙 / 会话不存在 → 抛错（原文可显示）。
-export const startGoal = (sessionId, objective, doneWhen, tokenBudget, mode) =>
+///
+/// 完成标准（`done_when`）已于 2026-10-18 整体移除：界面上从来没有输入入口，
+/// 留着只会让每一轮提示词都多出一句不携带任何用户信息的固定说明。
+export const startGoal = (sessionId, objective, mode, images) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`, {
     method: 'POST',
     body: JSON.stringify({
       objective,
-      done_when: doneWhen || null,
-      ...(tokenBudget == null ? {} : { token_budget: tokenBudget }),
       ...(mode ? { mode } : {}),
+      // 图片只在真有图时发：空数组会让请求体无谓变大，也与其它三个入口的形态不一致。
+      ...(images && images.length ? { images } : {}),
     }),
   })
 

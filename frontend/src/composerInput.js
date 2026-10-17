@@ -47,3 +47,20 @@ export function hasSubmittableInput({ input, images, pastes }) {
     || (Array.isArray(images) && images.length > 0)
     || (Array.isArray(pastes) && pastes.length > 0)
 }
+
+/// 进入 Goal 模式时，从输入框里摘掉**触发用的 `/goal` 命令 token**，保留其余文本。
+///
+/// 为什么需要它（2026-10-18 用户报的缺陷）：「切换 goal 的时候会吞掉输入框的所有已有文本」。
+/// 旧实现在 `enterGoalMode` / `exitGoalMode` 里都无条件 `setInput('')`，于是
+/// ① 已经写了一半的正文（比如「把 @src/a.rs 里的 X 改成 Y」）在进入 Goal 模式那一刻被整段删掉；
+/// ② 在 Goal 模式里写好的目标描述，按 Esc / 点 × 退出时同样被删。
+/// 用户没有任何撤销入口，只能重打。
+///
+/// 判据只有一条：**只删 `/goal` 这个命令 token**（行首、可带前导空白、后面可跟一处空白）。
+/// 其余任何字符——包括 `@引用`——原样留下。
+///
+/// @param {string} text 输入框全文
+/// @returns {string} 摘掉命令 token 后的文本
+export function stripGoalTrigger(text) {
+  return String(text ?? '').replace(/^\s*\/goal(?:[ \t\n]+|$)/i, '')
+}
