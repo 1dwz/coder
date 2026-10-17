@@ -2567,88 +2567,9 @@ fn parse_summary_message(m: &crate::db::Message) -> Option<ChatMessage> {
 // 事件与辅助
 // ---------------------------------------------------------------------------
 
-fn recover_subagent_results(
-    state: &AppState,
-    session_id: &str,
-    parent_run_id: &str,
-    messages: &mut Vec<ChatMessage>,
-    ids: &mut Vec<Option<i64>>,
-) {
-    let mut i = 0usize;
-    while i < messages.len() {
-        if messages[i].role != "assistant" {
-            i += 1;
-            continue;
-        }
-        let Some(calls) = messages[i].tool_calls.clone() else {
-            i += 1;
-            continue;
-        };
-        let sub_calls: Vec<_> = calls
-            .into_iter()
-            .filter(|c| resolve_builtin_tool(&c.function.name) == Some(crate::subagent::TOOL_NAME))
-            .collect();
-        if sub_calls.is_empty() {
-            i += 1;
-            continue;
-        }
-
-        // 插入点：本条 assistant 之后、其连续 tool 结果之后。
-        // 旧实现固定 `assistant + 1`：同一 assistant 多条子任务会倒序，
-        // 且只处理历史里第一条 spawn_subagent，后续轮次全部漏恢复。
-        let mut insert_at = i + 1;
-        while insert_at < messages.len() && messages[insert_at].role == "tool" {
-            insert_at += 1;
-        }
-
-        for call in sub_calls {
-            let Ok(Some(result)) =
-                crate::subagent::recover_tool_result(&state.db, parent_run_id, &call.id)
-            else {
-                continue;
-            };
-            let text = serde_json::to_string_pretty(&result).unwrap_or_default();
-
-            if let Some(pos) = messages.iter().position(|m| {
-                m.role == "tool" && m.tool_call_id.as_deref() == Some(call.id.as_str())
-            }) {
-                // 已有结果：若是误标的中断占位，换成恢复出的真实结果。
-                // 否则跳过（真结果已在，不要覆盖）。
-                let is_placeholder = messages[pos]
-                    .content
-                    .as_deref()
-                    .is_some_and(|s| s.contains("工具结果缺失"));
-                if is_placeholder {
-                    messages[pos].content = Some(text.clone());
-                    if let Err(e) = state
-                        .db
-                        .update_tool_result_text(session_id, &call.id, &text)
-                    {
-                        tracing::warn!(
-                            call_id = %call.id,
-                            "回写恢复的子代理结果失败: {e:#}"
-                        );
-                    }
-                }
-                continue;
-            }
-
-            messages.insert(
-                insert_at,
-                ChatMessage {
-                    role: "tool".into(),
-                    content: Some(text),
-                    tool_calls: None,
-                    tool_call_id: Some(call.id),
-                    images: Vec::new(),
-                },
-            );
-            ids.insert(insert_at, None);
-            insert_at += 1;
-        }
-        i = insert_at;
-    }
-}
+// 子代理结果回填已抽到 `crate::subagent::recover`（与真正读库取结果的
+// `subagent::recover_tool_result` 同住一层）。这里只转出，保持调用点不变。
+use crate::subagent::recover::recover_subagent_results;
 
 /// 空轮（无工具调用且无正文）时回填给模型的续写提示。
 ///
@@ -2825,7 +2746,11 @@ fn persist_finish_summary(state: &SharedState, session_id: &str, text: &str, bod
 }
 
 mod tool_names;
-use tool_names::{cap_tool_result_text, normalize_fs_tool_name, resolve_builtin_tool};
+// `resolve_builtin_tool` 以 `pub(crate)` 转出（`subagent::recover` 要用它判断
+// 「这个工具调用是不是 `spawn_subagent`」，不该在那边照抄一份容错匹配规则）。
+// 其余三个只在 agent 内部使用，保持私有导入。
+pub(crate) use tool_names::resolve_builtin_tool;
+use tool_names::{cap_tool_result_text, normalize_fs_tool_name};
 #[cfg(test)]
 pub(crate) use tool_names::{MAX_TOOL_RESULT_BYTES, TOOL_RESULT_HEAD_KEEP};
 

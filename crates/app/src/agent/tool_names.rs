@@ -53,7 +53,10 @@ pub(super) fn cap_tool_result_text(mut text: String, tool: &str) -> String {
 /// 内置工具名容错匹配：把 LLM 实际调用的工具名映射为内置工具规范名。
 /// 容错规则：忽略大小写；剥离 `-tool`/`_tool` 后缀；`-` 归一为 `_`。
 /// 返回 None 表示走内置工具集（fs/shell）分发。
-pub(super) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
+///
+/// `pub(crate)` 而非 `pub(super)`：`subagent::recover` 也要用它判断
+/// 「这个工具调用是不是 `spawn_subagent`」（否则那里得照抄一份容错匹配规则）。
+pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
     let n = name.trim().to_lowercase();
     let stem = n
         .strip_suffix("-tool")
