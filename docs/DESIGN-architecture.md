@@ -224,7 +224,7 @@ runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 �
 | mcp_watch | `mcp.json` 指纹热重载（差量对账） | 秒级 |
 | plugin_watch | `plugins.json` 指纹热重载 | 秒级 |
 | lan_supervisor | 读 `lan_enabled` 并就地切换监听器 | 秒级 |
-| spec_kit_refresh | spec-kit 快照自动检查：到期则条件请求上游五份模板（304 = 未变），失败按次退避；人改过的文件不覆盖 | 心跳 10 分钟 / 周期 6 小时 |
+| spec_kit_refresh | spec-kit 快照自动跟随上游：探测模板目录清单（集合 + 逐文件指针，条件请求）与最近 release 版本号，按指针决定拉哪几份；人改过的文件不覆盖、上游消失的只标记不删 | 心跳 10 分钟 / 周期 6 小时 |
 
 **心跳与周期可以不同**（`spec_kit_refresh` 就是这样）：心跳只回答「到期了没」，到期才真发请求。
 心跳必须明显小于周期——否则退避算出的「10 分钟后重试」要等到下一个周期才被执行。

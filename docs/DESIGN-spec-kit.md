@@ -101,15 +101,43 @@
 常驻任务 `spec_kit_refresh` 每 `AUTO_TICK_SECS`（10 分钟）醒一次，只在到期时才真发请求：
 
 - **周期** `AUTO_REFRESH_SECS` = 6 小时；首次运行（记账缺失）**立即到期**——新装就该拿到当时的上游快照。
-- **条件请求**：带上记账里的 `ETag`（`If-None-Match`）。上游未变 → 304，既不重写也不多传正文。
-  这是「频繁检查但不折腾」的关键；实测 raw.githubusercontent.com 确实支持（返回 304）。
-  跳过的分支见 [`spec_kit::fetch_once`](../../crates/app/src/spec_kit.rs)：**304 必须在 `is_success()` 之前判**，
-  否则会被归成「上游异常」而白白重试三次。
+- **先探测、再对账、最后定向下载（2026-10-17 改）**：一轮不是「无条件问 5 个文件」，而是
+
+  ```
+  ① GET tree-commit-info/<ref>/templates （条件请求，实测 18 KB / 304）
+       → { 文件名 → oid }：既给出**集合**（漂移侦测的基础），也给出**逐文件指针**
+  ② HEAD releases/latest （不跟随重定向）→ 302 的 Location 尾部即版本号（零正文）
+  ③ 对账：新增 → 自动纳入并下载；消失 → 只记 retired（不删本地）；
+           指针变/本地缺失/指纹不符 → 下载；其余 → 跳过
+  ④ 记账：ETag、指针表、adopted、retired、版本号 → `_meta.json` 的 `auto` 段
+  ```
+
+  常态下这一轮只有 1 个 18 KB（或 304）+ 1 个零正文 HEAD，**一份模板都不下载**。
+- **为什么不用 `commits/<ref>/templates.atom`（实测否掉，重要）**：对多级路径，GitHub 的 atom feed
+  退化成**仓库级** feed——`templates.atom` 与 `templates/commands.atom` 的 ETag 与条目列表逐条相同
+  （都是 `a2de39ab…`），而仓库级 `commits/main.atom` 是 `3dd057af…`。拿它做目录级条件请求会在
+  「`templates/` 变了但仓库级 feed 未变」时**误判 304**。
+- **为什么不用 `api.github.com`（实测否掉）**：未认证配额 60/h 在本机已被别的进程用尽，
+  该域名返回 403 `API rate limit exceeded`——于是 commit 永远取不到、每次还白打一次。
+- **`tree-commit-info` 是未文档化端点**：因此它的失败按「不知道」处理（`auto.drift_unknown = true`），
+  不谎称「无漂移」、不阻塞既有刷新（退化为逐文件条件请求）、不进 `/api/health` 降级判据。
 - **失败退避**：`next_due_secs(now, last, failures)` 纯函数——一次失败后 10 分钟重试，
   按次数翻倍（20 / 40…）封顶一个周期；成功清零。记账**落盘**，重启不清零（否则反复重启＝暴力轮询上游）。
 - **心跳取舍**：心跳（10 分钟）远小于周期（6 小时）是故意的。若心跳＝周期，退避算出的
   「10 分钟后重试」要等到下一个 6 小时才被执行；而 10 分钟心跳让 `/api/health` 的停摆判据（×3 = 30 分钟）
   也才有意义。
+
+### 2.7b 自动跟随的语义边界（2026-10-17 加）
+
+- **跟的是 `templates/` 顶层**：上游新增一份 `<名>.md` 就自动纳入并下载（纳入名单持久化在
+  `auto.adopted`）。上游删掉它 → 记 `auto.retired` 但**保留本地副本**（删除不可逆，周期任务不做）。
+- **不跟 `templates/commands/*.md`**：那批是上游 CLI 与另一套 harness 的流程编排，
+  coder 的 `commands/*.md` 是自写口径（依赖本仓工具与纪律），拉过来只会与模式指令冲突。
+- **纳入门是形态门**：只接受 `<名>.md`（单段、无路径分隔符、无 `..`、非隐藏、长度上限），
+  非 `.md` 与子目录一律不纳（上游 `templates/` 顶层实测混着 `commands` 目录与 `vscode-settings.json`）。
+  不做内容审查——「这份模板该不该进流程」是语义判断，无法机械完成；代价由「读数可见 + 可手改退出」对冲。
+- **退出某份的跟随不需要配置项**：改本机层那份文件即可（既有「人改过」指纹判据），
+  此后它既不被自动跟随覆盖、也不会安静地消失（变更被拦下时报进 `kept_modified`）。
 
 ### 2.8 自动化之前必须先堵的一个洞：不静默覆盖
 
@@ -117,12 +145,20 @@
 无提示地顶掉，而自动化的本质就是「没人在旁边看着」。现在判据与启动同步同源：
 **指纹与记账一致**才写；不一致（人改过 / 手工放入）→ 跳过并计入 `kept_modified`。
 
-两个细节：
+三个细节：
 
 - 跳过时仍**更新 ETag**（但不动 `sha`）：下一次条件请求直接 304，不必反复下载一份注定不写的正文；
   而 `sha` 保持旧值使「已改」的判定不被自己抹掉。
-- **commit 只在真有内容要写时才去问**：它是出处记录，不值得为「一切都未变」多打一次
-  api.github.com（该域名在本机实测时常超时，且未认证调用有速率上限）。
+- **「本地被改过」与「上游也变了」要分别处置**（2026-10-17 加）：`fetch_reason` 把两者拆开——
+  上游没变 → 静默跳过（本轮没有新内容被拦下）；上游变了 → 跳过**并报** `kept_modified`
+  （否则用户只会看到「我的模板为什么没跟着更新」而没有答案）。提前跳过还省掉一次注定不写的下载。
+- **写盘失败必须回流 `report.failed`**（2026-10-17 修）：此前 `ApplyOutcome::failed` 是个局部
+  `usize` 且从不回流，于是写盘失败被 `record_auto` 记成 `unchanged`、连续失败计数不涨、退避不生效
+  ——故障彻底静默。现在它是 `Vec<(路径, 原因)>`，由 `refresh()` `extend` 进 `report.failed`。
+  守它的用例是 `spec_kit::tests::写盘失败必须可见`（**在桩端到端里走真实路径**：
+  直接调 `apply_upstream` + `record_auto` 的写法是假绿，已实测过）。
+- **探测读数必须在本轮落盘**：`save_meta` 原先不建父目录，而探测发生在「本轮还没有任何文件要写」
+  的时刻（目录可能不存在）——症状是「探测明明跑了、`auto` 读数一直是空的」。已修为先建父目录。
 
 ## 3. 宪法如何生效（2026-10-13 加：宿主改动）
 
@@ -171,24 +207,30 @@ spec-kit 约定把项目宪法放在 `.specify/memory/constitution.md`。**但�
 | 面 | 内容 |
 |---|---|
 | 载体 | `crates/app/resources/speckit/{README.md,workflow.md,UPSTREAM.json,LICENSE,templates/*.md,commands/*.md}`（`crate::spec_kit` 的 `FILES` 表内嵌） |
-| 本机层 | `<数据目录>/spec-kit/`（启动时 `spec_kit::sync_layer` 逐文件同步；`_meta.json` 记账：逐文件指纹 / ETag / 自动检查状态） |
-| 端点 | `GET /api/spec-kit`（读数，含 `auto` 段）、`POST /api/spec-kit/update`（立即刷新；全失败 = 502） |
+| 本机层 | `<数据目录>/spec-kit/`（启动时 `spec_kit::sync_layer` 逐文件同步；`_meta.json` 记账：逐文件指纹 / ETag / 上游指针 / 自动检查状态 / 自动纳入与退役） |
+| 端点 | `GET /api/spec-kit`（读数：`auto` 段含 `upstream_version` / `manifest` / `adopted` / `retired` / `drift_unknown`，`files[]` 含 `upstream_oid`）、`POST /api/spec-kit/update`（立即刷新；全失败 = 502） |
+| 探测源 | `github.com` 网页抓取面：`tree-commit-info/<ref>/templates`（集合 + 逐文件指针 + 条件请求）、`releases/latest`（302 的 `Location` = 版本号）；**不用** `api.github.com` |
 | 自动检查 | `main.rs::spawn_spec_kit_refresh` → `spec_kit::auto_refresh_if_due`（常驻任务 `spec_kit_refresh`，心跳 `AUTO_TICK_SECS`） |
+| 判据唯一实现 | `refresh_surface`（刷新面）/ `is_adoptable_template`（纳入门）/ `fetch_reason`（要不要下载） |
 | 指令 | `resources/prompt/mode/default.md`（默认模式 system 的第一部分） |
 | 首轮上下文 | 标题 `spec-kit 参考快照`，由 `agent::build_initial_context` 注入，门见 §2.5 |
-| 上游 pin | `UPSTREAM.json`（repo / ref / commit / upstream_version / license），刷新时另记 commit |
+| 内置 pin | `UPSTREAM.json`（repo / ref / commit / upstream_version / license）——随版本发布，运行期不重写 |
 
 ## 5. 边界（不得过度声称）
 
-- **只刷新模板**：`POST /api/spec-kit/update` 与自动检查拉的都是上游 `templates/*.md` 五份。
-  `workflow.md` / `commands/` 是 coder 自写口径，**不随上游刷新**（上游同名文件服务另一套 harness，
-  拉过来将与模式指令冲突）；`LICENSE` 也不在刷新面（上游许可不随模板版本漂移）。
-- **自动检查只覆盖模板**，因此「上游改了他们的 `templates/commands/*.md` 里的流程措辞」不会
+- **只刷新模板**：`POST /api/spec-kit/update` 与自动跟随拉的都是 `templates/*.md`
+  （内置五份 + 上游新增且通过形态门的）。`workflow.md` / `commands/` 是 coder 自写口径，
+  **不随上游刷新**（上游同名文件服务另一套 harness，拉过来将与模式指令冲突）；
+  `LICENSE` 与 `UPSTREAM.json` 也不在刷新面（前者不随模板漂移，后者是内置 pin）。
+- **自动跟随只覆盖模板**，因此「上游改了他们的 `templates/commands/*.md` 里的流程措辞」不会
   自动进入 coder 的内置命令——那批是 coder 自写的操作细则，得跟着版本走（有意如此：
   上游那批依赖 `{SCRIPT}` 脚本与钩子，与本仓工具链对不上，直接拉过来会与模式指令矛盾）。要改它们就改本机层同名文件，或等 coder 版本升级。
-- **上游文件清单是固定表**（`spec_kit::UPSTREAM_TEMPLATES`）：上游新增模板不会自动进来，
-  需要一次代码改动——「新增的文件要不要进流程」是设计决定，不是拉取决定。
-- **自动检查不是「上游同步」**：它只保证那五份模板跟得上上游，不宣称与上游项目功能对齐。
+- **自动纳入只做形态门，不做内容审查**：上游加什么就跟什么（用户已确认接受这个代价）。
+  对冲手段是「读数可见（`auto.adopted`/`retired`）+ 可手改退出 + 不自动删除」。
+- **探测端点未文档化**：`tree-commit-info` 与 `releases/latest` 的 302 属 GitHub 网页抓取面，
+  不是稳定 API。它们失效时 `auto.drift_unknown = true`（「不知道」而非「没问题」），
+  逐文件条件请求照旧工作。**不得**因此把 `/api/health` 降级——那是信息缺失，不是服务故障。
+- **自动检查不是「上游同步」**：它只保证模板跟得上上游，不宣称与上游项目功能对齐。
 - **失败不降级服务**：`auto.last_result = failed` 时快照仍可用（内置副本全在），
   因此它**不进** `/api/health` 的降级判据；但常驻任务停摆（30 分钟没成功跑完一轮）
   会降为 `resident_stalled`——那是循环真死了，与上游不可达是两件事。
@@ -218,6 +260,15 @@ spec-kit 约定把项目宪法放在 `.specify/memory/constitution.md`。**但�
 | `spec_kit::tests::手工放入的文件不被覆盖` | 无记账的文件（人手工放入）同样保守对待 |
 | `spec_kit::tests::自动检查记账落盘` | `auto` 记账（时刻 / 结论 / 失败计数 / 原因）落盘可回读；成功一次清零失败计数 |
 | `spec_kit::tests::空入参不写盘` | 「全部 304」这条路径不写盘、不报错 |
+| `spec_kit::tests::旧记账缺新字段按默认值读回` | `_meta.json` 只加字段不重排：老记账读回来新字段取默认值、不 panic（否则会退化成「每次启动重写全部文件」） |
+| `spec_kit::tests::纳入门挡住目录与非md与不安全名` | `is_adoptable_template` 的六条负例（上游实测的 `commands` 目录、`vscode-settings.json`，以及含路径分隔符/`..`/隐藏/超长/控制字符）+ 两条正例 |
+| `spec_kit::tests::跳过判据六分支` | `fetch_reason` 的每个分支（新增/误删/未变/指针变/本地改过×上游未变/本地改过×上游也变/手动全量/清单未知） |
+| `spec_kit::tests::刷新面是内置并上已采纳` | `refresh_surface` 的合并、去重与有序 |
+| `spec_kit::tests::清单解析五种输入` | `tree-commit-info` JSON 解析：正常/缺 `oid`/`entries` 空/非 JSON/缺 `entries` |
+| `spec_kit::tests::清单指纹随内容变化` | `manifest_digest` 对「集合变」与「指针变」都敏感 |
+| `spec_kit::tests::写盘失败必须可见` | 写盘失败回流 `report.failed` → `last_result = failed` 且失败计数递增。**必须在桩端到端里测**（直接拼 `apply_upstream`+`record_auto` 是假绿，已实测） |
+| `spec_kit::tests::改过的已采纳模板退出跟随` | 「不新增配置项也能退出跟随」：人改过的文件判成 `LocalModifiedUpstreamChanged`，跳过且如实报出 |
+| `spec_kit::tests::桩上一轮检查把读数与纳入跑通` | 端到端（本地 axum 桩）：读数齐全（版本号/清单指纹/逐文件指针）、自动纳入落盘、目录与非 md 不纳入、清单 304 时**零文件请求**、本地误删仍补回、上游消失只标 retired 不删本地、探测失败标 `drift_unknown` 且不清空既有指针、版本号失败不判 failed |
 | `spec_kit::tests::真实上游刷新可写盘`（`#[ignore]`） | 联网：全量拉一遍拿到 ETag；紧接着 `auto_refresh` **应全部命中 304**、不重写任何文件（也是重试参数的验收） |
 | `agent/tests.rs::默认模式走规范驱动开发且不波及其他模式` | 装配链：SDD 契约进 system、快照段进上下文，且 minimal / plan / 子代理的指令与上下文**都不得出现** `spec-kit` / `.specify/`；共享规则段同样不得混入 |
 

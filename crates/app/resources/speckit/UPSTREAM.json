@@ -5,7 +5,7 @@
   "commit": "743539c236295297f2c1e195f69def5743aabef7",
   "upstream_version": "1.1.3",
   "license": "MIT",
-  "note": "templates/ 为上游逐字快照；workflow.md 与 commands/ 为 coder 自写的操作细则（不随上游刷新）。本文件由 POST /api/spec-kit/update 更新。",
+  "note": "templates/ 为上游逐字快照；workflow.md 与 commands/ 为 coder 自写的操作细则（不随上游刷新）。本文件是内置版 pin，随 coder 版本发布、运行期不被重写；运行期的上游读数（跟到哪一版、逐文件指针、自动纳入/退役）在 <数据目录>/spec-kit/_meta.json 的 auto 段，经 GET /api/spec-kit 读出。",
   "templates": [
     { "path": "templates/spec-template.md", "upstream": "templates/spec-template.md" },
     { "path": "templates/plan-template.md", "upstream": "templates/plan-template.md" },
