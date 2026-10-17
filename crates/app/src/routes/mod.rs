@@ -704,9 +704,11 @@ const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// `/api/chat`、`/api/runs/:id/input`、`/api/sessions/:id/queue` 共用同一套上限，
 /// 避免新入口成为绕过限制的旁路（三处各自复制上限必然漂移）。
+/// 长期目标（`POST /api/sessions/:id/goal`）**同样走这里**：它一旦接受图片，
+/// 就成了第四条图片入口——不共用上限的话，目标首轮可以塞进任意大的一批图。
 /// 错误用 `Box<Response>` 规避 clippy 的 large-err-variant 告警（axum Response 较大）。
 #[allow(clippy::result_large_err)]
-fn validate_input(
+pub(crate) fn validate_input(
     content: &str,
     images: &[crate::llm::ImagePart],
 ) -> Result<Option<String>, Response> {

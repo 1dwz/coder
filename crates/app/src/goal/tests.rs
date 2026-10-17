@@ -31,7 +31,6 @@ fn mk_goal(id: &str, session_id: &str, status: &str) -> Goal {
         id: id.into(),
         session_id: session_id.into(),
         objective: "o".into(),
-        done_when: None,
         status: status.into(),
         turns: 1,
         max_turns: 5,
@@ -412,21 +411,44 @@ async fn 恢复时对已声明完成的目标归档() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn 首轮与续跑提示都含目标与完成标准() {
-    let first = first_round_prompt("修好登录", Some("测试全绿"), 8, 0);
+fn 首轮与续跑提示都含目标且不再有完成标准段() {
+    let first = first_round_prompt("修好登录", 8, 0);
     assert!(first.contains("修好登录"));
-    assert!(first.contains("测试全绿"));
     assert!(first.contains("finish_goal"));
     assert!(
         first.contains("不要调用 ask_user_question"),
         "无人值守必须讲清不要提问"
     );
-    // 未给完成标准时如实说明，而不是编造一条
-    assert!(first_round_prompt("x", None, 8, 0).contains("用户未显式给出完成标准"));
+    // 完成标准**整段不存在**（2026-10-18 用户拍板移除 done_when）：
+    // 界面上从来没有输入入口，后端却留着字段与一段提示词分支，于是每轮都往提示词里塞
+    // 「（用户未显式给出完成标准…）」这种固定文字——不携带任何用户信息。
+    for p in [
+        first_round_prompt("x", 8, 0),
+        continuation_prompt(
+            &Goal {
+                objective: "修好登录".into(),
+                turns: 3,
+                max_turns: 8,
+                ..mk_goal("g", "s", "active")
+            },
+            "done",
+            Some("已完成 A"),
+            None,
+        ),
+        resume_prompt("修好登录", 8, 0, STATUS_FAILED, Some("编译不过"), 2),
+    ] {
+        assert!(
+            !p.contains("# 完成标准"),
+            "完成标准段已移除，不得回潮:\n{p}"
+        );
+        assert!(
+            !p.contains("用户未显式给出完成标准"),
+            "那句固定说明不得回潮（它不携带任何用户信息）:\n{p}"
+        );
+    }
 
     let mut g = Goal {
         objective: "修好登录".into(),
-        done_when: Some("测试全绿".into()),
         turns: 3,
         max_turns: 8,
         ..mk_goal("g", "s", "active")
@@ -440,6 +462,108 @@ fn 首轮与续跑提示都含目标与完成标准() {
     let cont_err = continuation_prompt(&g, "error", None, Some("编译错误 X"));
     assert!(cont_err.contains("编译错误 X"));
     assert!(cont_err.contains("失败"));
+}
+
+/// 三支提示词（首轮 / 续跑 / 恢复）必须共享同一套行为规则。
+///
+/// 为什么值得单独钉：这三支原先各抄一份「完成出口 / 阻塞 / 无人值守」段落，本轮把它们
+/// 收敛成 `goal_rules` 单一来源。收敛之后**新增一条规则只会在三支同时出现**——
+/// 如果哪天有人为了「只在首轮提一句」又把规则内联回去，三支立刻分叉，而漏掉的那支
+/// 完全静默（模型只是少收到一条要求，没有任何报错）。
+///
+/// 反向对照（已实测）：把 `goal_rules` 里的「进度接力」删掉 → 三支同时变红。
+#[test]
+fn 三支提示词共享同一套行为规则() {
+    let g = Goal {
+        objective: "修好登录".into(),
+        turns: 3,
+        max_turns: 8,
+        ..mk_goal("g", "s", STATUS_ACTIVE)
+    };
+    let prompts = [
+        ("首轮", first_round_prompt("修好登录", 8, 0)),
+        (
+            "续跑",
+            continuation_prompt(&g, "done", Some("已完成 A"), None),
+        ),
+        (
+            "恢复",
+            resume_prompt("修好登录", 8, 0, STATUS_FAILED, Some("编译不过"), 2),
+        ),
+    ];
+    // 每条都必须出现在三支里。这些是「跨轮可接续」与「有界终止」的全部依据，
+    // 少在任何一支都会让那一类轮次失去约束。
+    for needle in [
+        "finish_goal",                // 完成出口
+        "blocked",                    // 阻塞语义
+        "不要调用 ask_user_question", // 无人值守
+        "进度接力",                   // 本轮收尾必须留下可接续的进展
+        "get_goal_status",            // 自查轮次/预算的唯一入口
+    ] {
+        for (label, p) in &prompts {
+            assert!(
+                p.contains(needle),
+                "{label}提示词缺少规则 {needle:?}（三支必须同源，见 goal_rules）:\n{p}"
+            );
+        }
+    }
+    // 目标描述三支都要带（`goal_header` 单一来源）。
+    for (label, p) in &prompts {
+        assert!(p.contains("修好登录"), "{label} 缺目标描述");
+    }
+    // 预算行只在真设了预算时出现（0 = 不设限，不显示噪声）。
+    let mut g = g;
+    g.token_budget = 1000;
+    g.tokens_used = 400;
+    let with_budget = continuation_prompt(&g, "done", None, None);
+    assert!(with_budget.contains("Token 预算"), "设了预算就必须带预算行");
+    assert!(with_budget.contains("剩余约 600"));
+}
+
+/// `start_with_budget` 必须把图片透传给首轮 run。
+///
+/// 为什么值得钉：输入区在 Goal 模式下仍能贴图/选图，而旧实现把它硬编码成 `None`——
+/// 图片被**静默丢弃**：界面上缩略图还在，模型却当它不存在，且没有任何报错。
+/// 这条断的是「请求层收图 → 落到 runs.images → 执行期重建 user 消息时带上」整条链。
+///
+/// 反向对照（已实测）：把 `create_with_mode(..., images)` 改回 `None` → 本条变红。
+#[test]
+fn 目标首轮必须带上随目标提交的图片() {
+    let (state, dir) = state_and_dir("goal-images");
+    let sid = new_session(&state, ".");
+    let images = serde_json::json!([{ "mime": "image/png", "data": "QUJD" }]).to_string();
+    scoped(|| {
+        let g = start_with_budget(
+            &state,
+            &sid,
+            "照这张图把界面改过来",
+            None,
+            None,
+            Some(&images),
+        )
+        .unwrap();
+        let run = state
+            .db
+            .get_run(g.current_run_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            run.images.as_deref(),
+            Some(images.as_str()),
+            "goal 首轮 run 必须持有图片（否则 Goal 模式下贴的图被静默丢弃）"
+        );
+
+        // 对照：不传图时不得留下空数组之类的伪值（None 才是「无图」）。
+        let sid2 = new_session(&state, ".");
+        let g2 = start_with_budget(&state, &sid2, "纯文字目标", None, None, None).unwrap();
+        let run2 = state
+            .db
+            .get_run(g2.current_run_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run2.images, None, "无图时必须落 None，而不是空数组");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -519,7 +643,6 @@ fn 只读状态工具返回目标进度与预算() {
     assert_eq!(v["active"], true);
     assert_eq!(v["status"], "active");
     assert_eq!(v["objective"], "o");
-    assert!(v["done_when"].is_null(), "无完成标准时为 null");
     assert_eq!(v["turns"], 2);
     assert_eq!(v["max_turns"], 9);
     assert_eq!(v["blocked_count"], 2);
@@ -971,9 +1094,9 @@ fn blocked续跑提示含次数与换做法要求() {
     assert!(p2.contains("Token 预算"));
     assert!(p2.contains("剩余约 75000"));
     // 首轮提示在有预算时也要带预算行
-    let first = first_round_prompt("o", None, 8, 100_000);
+    let first = first_round_prompt("o", 8, 100_000);
     assert!(first.contains("Token 预算"));
-    let first0 = first_round_prompt("o", None, 8, 0);
+    let first0 = first_round_prompt("o", 8, 0);
     assert!(!first0.contains("Token 预算"));
 }
 
@@ -1018,7 +1141,7 @@ fn 开启目标带上用户选的模式_并锁为该模式() {
     // ① 未锁定 + 显式 minimal → 首轮 run 用它，且会话锁成它
     let sid = new_session(&state, ".");
     let g =
-        scoped(|| start_with_budget(&state, &sid, "做事", None, None, Some("minimal")).unwrap());
+        scoped(|| start_with_budget(&state, &sid, "做事", None, Some("minimal"), None).unwrap());
     let run_id = g.current_run_id.clone().unwrap();
     let run = state.db.get_run(&run_id).unwrap().unwrap();
     assert_eq!(
@@ -1053,12 +1176,12 @@ fn 开启目标带上用户选的模式_并锁为该模式() {
 
     // ③ 已锁定 + 传不同模式 → 报错（不得静默忽略，否则用户以为切换生效了）
     let sid3 = new_session(&state, ".");
-    scoped(|| start_with_budget(&state, &sid3, "第一件事", None, None, Some("minimal")).unwrap());
+    scoped(|| start_with_budget(&state, &sid3, "第一件事", None, Some("minimal"), None).unwrap());
     // 先把首轮结束掉（否则「已有进行中的目标」先拦下，测不到模式冲突）
     // ——这里直接换成另一个**新会话但预先锁定**的场景，避免依赖 run 收尾
     let sid4 = new_session(&state, ".");
     state.db.lock_session_mode(&sid4, Some("minimal")).unwrap();
-    let err = scoped(|| start_with_budget(&state, &sid4, "做事", None, None, Some("plan")))
+    let err = scoped(|| start_with_budget(&state, &sid4, "做事", None, Some("plan"), None))
         .unwrap_err()
         .to_string();
     assert!(
@@ -1069,7 +1192,7 @@ fn 开启目标带上用户选的模式_并锁为该模式() {
     // 同值重传不算冲突（用户没改模式，goal 应该能开）
     let sid5 = new_session(&state, ".");
     state.db.lock_session_mode(&sid5, Some("minimal")).unwrap();
-    let g5 = scoped(|| start_with_budget(&state, &sid5, "做事", None, None, Some("minimal")));
+    let g5 = scoped(|| start_with_budget(&state, &sid5, "做事", None, Some("minimal"), None));
     assert!(
         g5.is_ok(),
         "已锁定会话传**相同**模式不得报错：{:?}",
@@ -1082,7 +1205,7 @@ fn 开启目标带上用户选的模式_并锁为该模式() {
     // 而那次任务实际拿到的能力与用户以为的不一致（与「被切成默认 mode」同一类失败）。
     for bad in ["这个模式不存在", "plan"] {
         let sid6 = new_session(&state, ".");
-        let err = scoped(|| start_with_budget(&state, &sid6, "做事", None, None, Some(bad)))
+        let err = scoped(|| start_with_budget(&state, &sid6, "做事", None, Some(bad), None))
             .err()
             .map(|e| e.to_string());
         assert!(
@@ -1103,7 +1226,7 @@ fn 开启目标时token预算可按目标覆盖且钳制() {
 
     // 显式小预算：覆盖全局
     let sid = new_session(&state, ".");
-    let g = scoped(|| start_with_budget(&state, &sid, "做事", None, Some(1000), None).unwrap());
+    let g = scoped(|| start_with_budget(&state, &sid, "做事", Some(1000), None, None).unwrap());
     assert_eq!(g.token_budget, 1000, "显式预算必须覆盖全局设置");
 
     // 超上限：钳到 TOKEN_BUDGET_LIMIT（不报错，实际生效值在返回行里）
@@ -1113,8 +1236,8 @@ fn 开启目标时token预算可按目标覆盖且钳制() {
             &state,
             &sid2,
             "做事",
-            None,
             Some(TOKEN_BUDGET_LIMIT as i64 + 1),
+            None,
             None,
         )
         .unwrap()
@@ -1123,10 +1246,10 @@ fn 开启目标时token预算可按目标覆盖且钳制() {
 
     // 0/负数：不设限（即使全局设置非零，显式 0 是有意为之）
     let sid3 = new_session(&state, ".");
-    let g3 = scoped(|| start_with_budget(&state, &sid3, "做事", None, Some(0), None).unwrap());
+    let g3 = scoped(|| start_with_budget(&state, &sid3, "做事", Some(0), None, None).unwrap());
     assert_eq!(g3.token_budget, 0, "显式 0 表示不设限");
     let sid4 = new_session(&state, ".");
-    let g4 = scoped(|| start_with_budget(&state, &sid4, "做事", None, Some(-99), None).unwrap());
+    let g4 = scoped(|| start_with_budget(&state, &sid4, "做事", Some(-99), None, None).unwrap());
     assert_eq!(g4.token_budget, 0, "负数视为不设限");
 
     // None：回落全局设置快照（50000）
@@ -1187,7 +1310,7 @@ fn token预算计量含同期子代理消耗() {
     let sid = new_session(&state, ".");
     state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
     scoped(|| {
-        let goal = start_with_budget(&state, &sid, "做事", None, Some(100), None).unwrap();
+        let goal = start_with_budget(&state, &sid, "做事", Some(100), None, None).unwrap();
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
         state.db.finish_run_or_log(&run_id, "done", None);
@@ -1237,7 +1360,7 @@ fn token预算不计goal创建前的子代理() {
     let sid = new_session(&state, ".");
     state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
     scoped(|| {
-        let goal = start_with_budget(&state, &sid, "做事", None, Some(100), None).unwrap();
+        let goal = start_with_budget(&state, &sid, "做事", Some(100), None, None).unwrap();
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
         state.db.finish_run_or_log(&run_id, "done", None);
@@ -1316,6 +1439,9 @@ fn goal旧版表自动补齐新列且默认值正确() {
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
                 objective TEXT NOT NULL,
+                -- 历史列：2026-10-18 起代码不再读写它（完成标准能力整体移除），
+                -- 但**旧库真实存在这一列**，迁移测试必须如实构造，否则测不出
+                -- 「新 SELECT 在旧表上还能不能跑」。
                 done_when TEXT,
                 status TEXT NOT NULL DEFAULT 'active',
                 turns INTEGER NOT NULL DEFAULT 1,
@@ -1470,7 +1596,6 @@ fn 删除终态目标与不存在目标() {
 fn insert_terminal_goal(state: &SharedState, sid: &str, id: &str, status: &str) -> String {
     let g = Goal {
         objective: "把功能做完".into(),
-        done_when: Some("测试全绿".into()),
         turns: 4,
         consecutive_errors: 2,
         current_run_id: Some("run-old".into()),
@@ -1524,10 +1649,6 @@ fn 恢复未达成终态的目标重算并开新轮() {
         assert_eq!(
             updated.objective, before.objective,
             "{status}: 目标描述不变"
-        );
-        assert_eq!(
-            updated.done_when, before.done_when,
-            "{status}: 完成标准不变"
         );
         assert_eq!(updated.session_id, sid, "{status}: 会话归属不变");
         assert_eq!(updated.created_at, before.created_at, "创建时间不得被改写");

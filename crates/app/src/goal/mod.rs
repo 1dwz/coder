@@ -106,9 +106,6 @@ pub struct Goal {
     pub session_id: String,
     /// 用户给的目标描述。
     pub objective: String,
-    /// 可选的「完成标准」（Done when）。为空时按目标语义自行判断。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub done_when: Option<String>,
     /// active / completed / failed / cancelled。
     pub status: String,
     /// 已开始的轮数（首轮 = 1）。
@@ -170,7 +167,6 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
             id TEXT PRIMARY KEY,
             session_id TEXT NOT NULL,
             objective TEXT NOT NULL,
-            done_when TEXT,
             status TEXT NOT NULL DEFAULT 'active',
             turns INTEGER NOT NULL DEFAULT 1,
             max_turns INTEGER NOT NULL,
@@ -211,7 +207,7 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
     Ok(())
 }
 
-const GOAL_COLS: &str = "id, session_id, objective, done_when, status, turns, max_turns, \
+const GOAL_COLS: &str = "id, session_id, objective, status, turns, max_turns, \
                          consecutive_errors, current_run_id, finish_claimed, finish_outcome, \
                          blocked_count, last_blocker, report, token_budget, tokens_used, \
                          usage_since, stop_reason, created_at, updated_at, finished_at";
@@ -221,24 +217,23 @@ fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         id: r.get(0)?,
         session_id: r.get(1)?,
         objective: r.get(2)?,
-        done_when: r.get(3)?,
-        status: r.get(4)?,
-        turns: r.get::<_, i64>(5)? as u32,
-        max_turns: r.get::<_, i64>(6)? as u32,
-        consecutive_errors: r.get::<_, i64>(7)? as u32,
-        current_run_id: r.get(8)?,
-        finish_claimed: r.get(9)?,
-        finish_outcome: r.get(10)?,
-        blocked_count: r.get::<_, i64>(11)? as u32,
-        last_blocker: r.get(12)?,
-        report: r.get(13)?,
-        token_budget: r.get(14)?,
-        tokens_used: r.get(15)?,
-        usage_since: r.get(16)?,
-        stop_reason: r.get(17)?,
-        created_at: r.get(18)?,
-        updated_at: r.get(19)?,
-        finished_at: r.get(20)?,
+        status: r.get(3)?,
+        turns: r.get::<_, i64>(4)? as u32,
+        max_turns: r.get::<_, i64>(5)? as u32,
+        consecutive_errors: r.get::<_, i64>(6)? as u32,
+        current_run_id: r.get(7)?,
+        finish_claimed: r.get(8)?,
+        finish_outcome: r.get(9)?,
+        blocked_count: r.get::<_, i64>(10)? as u32,
+        last_blocker: r.get(11)?,
+        report: r.get(12)?,
+        token_budget: r.get(13)?,
+        tokens_used: r.get(14)?,
+        usage_since: r.get(15)?,
+        stop_reason: r.get(16)?,
+        created_at: r.get(17)?,
+        updated_at: r.get(18)?,
+        finished_at: r.get(19)?,
     })
 }
 
@@ -274,16 +269,15 @@ pub fn latest_for_session(db: &Db, session_id: &str) -> anyhow::Result<Option<Go
 
 fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
     db.lock()?.execute(
-        "INSERT INTO goals(id, session_id, objective, done_when, status, turns, max_turns, \
+        "INSERT INTO goals(id, session_id, objective, status, turns, max_turns, \
          consecutive_errors, current_run_id, finish_claimed, finish_outcome, blocked_count, \
          last_blocker, report, token_budget, tokens_used, usage_since, stop_reason, \
          created_at, updated_at, finished_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
         rusqlite::params![
             g.id,
             g.session_id,
             g.objective,
-            g.done_when,
             g.status,
             g.turns as i64,
             g.max_turns as i64,
@@ -460,16 +454,6 @@ pub fn ask_timeout_secs(db: &Db, session_id: &str) -> u64 {
 // 提示词
 // ---------------------------------------------------------------------------
 
-/// 完成标准段的展示文案（空时如实说明，而不是凭空捏造一条标准）。
-fn done_when_text(done_when: Option<&str>) -> String {
-    match done_when.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(d) => d.to_string(),
-        None => "（用户未显式给出完成标准。按目标语义自行判断并**从严**把握：\
-                 只有目标真正达成时才调用 finish_goal。）"
-            .into(),
-    }
-}
-
 /// finish_goal 报告的格式契约（与 finish_task 的 summary 同源，写在两处描述里）。
 /// 收敛为一个函数：两份描述必须讲同一套规则，各写一份必然漂移。
 fn report_format_contract() -> String {
@@ -506,28 +490,38 @@ fn budget_line(used: i64, budget: i64) -> String {
     )
 }
 
-/// 首轮提示（POST goal 时作为 run 的 user 消息）。
-fn first_round_prompt(
-    objective: &str,
-    done_when: Option<&str>,
-    max_turns: u32,
-    token_budget: i64,
-) -> String {
+/// 目标段（目标 + 完成标准）：三支提示词（首轮 / 续跑 / 恢复）共用的头部。
+///
+/// 抽出来不是为了省几行：同一段话写在三处时，改一处必然漏两处，而漏掉的那支没有任何
+/// 报错——模型只是少收到一条要求（例如「本轮收尾要写清进展」只加在首轮，续跑轮就又会
+/// 写出「做了一些优化」这种下一轮无法接续的总结）。
+///
+/// 目标描述是**唯一**的用户输入：2026-10-18 起不再有「完成标准」——界面上从来没有输入
+/// 入口，后端却留着 `done_when` 字段与一整段提示词分支，于是每一轮都往提示词里塞一句
+/// 「（用户未显式给出完成标准…）」的固定文字。那句话不携带任何用户信息，只是把
+/// 「本来就没有这条信息」写长了。移除后模型看到的就是目标本身，判断标准由它按目标语义给出。
+fn goal_header(objective: &str) -> String {
+    format!("# 目标\n{}\n", objective.trim())
+}
+
+/// 目标轮的行为规则（**唯一来源**，首轮 / 续跑 / 恢复三支共用）。
+///
+/// 为什么必须收敛成一处：三支提示词的差别只在「怎么接上一轮」，而「什么时候算完成、
+/// 怎么报告、被卡住怎么办、无人值守怎么决策、本轮怎么留下可接续的进展」是同一套要求。
+/// 各写一份时新增一条必然漏掉某一支，而漏掉的那支完全静默。
+///
+/// `used` / `budget` 是本目标的 token 用量与预算（`budget <= 0` 时不出预算行）。
+fn goal_rules(used: i64, budget: i64) -> String {
     format!(
-        "【长期目标 · 第 1 轮】（最多 {max_turns} 轮）\n\
-         \n\
-         # 目标\n{objective}\n\
-         \n\
-         # 完成标准\n{dw}\n\
-         \n\
-         # 运行方式\n\
-         这是无人值守的长期目标模式：本轮结束后，若目标尚未完成，宿主会自动开启下一轮，\
-         直到你调用 finish_goal 或达到轮数上限。\n\
-         - 先评估目标与现状，列出要做的增量，再逐项实现并验证（跑测试 / 构建 / 实际调用）；\
-         每轮做**实际推进**。\n\
-         - 本轮结束时正常收尾即可（调用 finish_task 或给出阶段性总结）；下一轮会自动开始。\n\
+        "- 进度接力：本轮收尾时用三行写清**本轮进展**——①已完成的（附验证命令与结果）\
+         ②还没做的 ③下一轮的第一个动作。续跑提示只带你上一轮收尾正文的截断，\
+         写成「做了一些优化」等于没写，下一轮只能从头再摸一遍现状。\n\
+         - 需要确认第几轮 / 还剩多少轮 / 连续阻塞计数 / token 剩余时调用 `get_goal_status`\
+         （只读，不消耗轮次、不改变任何状态）。\n\
+         - 轮数或预算接近上限时优先**收敛并交付**已经做成的部分，不要开一个做不完的新方向。\n\
          {budget}\
-         - **目标已达成时调用 `finish_goal`（outcome 默认 complete）提交最终报告**——它是目标完成与交付的唯一出口。\
+         - **目标已达成时调用 `finish_goal`（outcome 默认 complete）提交最终报告**——\
+         它是目标完成与交付的唯一出口。\n\
          {contract}\n\
          - 确认被某个条件卡住、本轮确实无法推进时，调用 `finish_goal` 并传 \
          `outcome=\"blocked\"`、`blocker=一句话阻塞条件`、`report=已尝试的办法与证据`。\
@@ -535,11 +529,27 @@ fn first_round_prompt(
          期间宿主会要求你换一种做法。不要用 blocked 逃避困难，也不要每轮换个说法重复同一阻塞。\n\
          - 无人值守：**不要调用 ask_user_question**（用户不在场，提问只会白等超时）。\
          需要人拍板的事项按合理默认自行决策，并在 finish_goal 报告的「未验证项与假设」里如实列出。",
-        objective = objective.trim(),
-        dw = done_when_text(done_when),
+        budget = budget_line(used, budget),
         contract = report_format_contract(),
-        budget = budget_line(0, token_budget),
         block_limit = MAX_CONSECUTIVE_BLOCKED,
+    )
+}
+
+/// 首轮提示（POST goal 时作为 run 的 user 消息）。
+fn first_round_prompt(objective: &str, max_turns: u32, token_budget: i64) -> String {
+    format!(
+        "【长期目标 · 第 1 轮】（最多 {max_turns} 轮）\n\
+         \n\
+         {header}\n\
+         # 运行方式\n\
+         这是无人值守的长期目标模式：本轮结束后，若目标尚未完成，宿主会自动开启下一轮，\
+         直到你调用 finish_goal 或达到轮数上限。\n\
+         - 先评估目标与现状（读代码、看目录、跑一条命令确认，不要凭想象），列出本轮要做的增量，\
+         再逐项实现并验证（跑测试 / 构建 / 实际调用）；每轮做**实际推进**。\n\
+         - 本轮结束时正常收尾即可（调用 finish_task 或给出阶段性总结）；下一轮会自动开始。\n\
+         {rules}",
+        header = goal_header(objective),
+        rules = goal_rules(0, token_budget),
     )
 }
 
@@ -591,28 +601,19 @@ fn continuation_prompt(
     format!(
         "【长期目标 · 第 {turns} 轮】（最多 {max_turns} 轮）\n\
          \n\
-         # 目标\n{objective}\n\
-         \n\
-         # 完成标准\n{dw}\n\
-         \n\
+         {header}\n\
          # 上一轮结果\n{last}\n\
          \n\
          # 指令\n\
          目标尚未完成（上一轮没有以 complete 收尾）。继续推进：接着上一轮的结果做下一步\
-         实际工作，**不要重复已完成的部分**。\n\
-         {budget}\
-         - 目标已达成时调用 `finish_goal`（outcome=complete）提交最终报告（唯一完成出口）。{contract}\n\
-         - 无法推进时按 outcome=blocked 收尾（blocker 写清阻塞条件，同一条件连续 {block_limit} 轮才终止）。\n\
-         - 无人值守：不要调用 ask_user_question；需要拍板的事项自行决策并写进报告的\
-         「未验证项与假设」。",
+         实际工作，**不要重复已完成的部分**。动手前先确认上一轮改动的**实际状态**\
+         （读文件 / 跑一次检查），不要只按上一轮的自述推断。\n\
+         {rules}",
         turns = goal.turns,
         max_turns = goal.max_turns,
-        objective = goal.objective.trim(),
-        dw = done_when_text(goal.done_when.as_deref()),
+        header = goal_header(&goal.objective),
         last = last,
-        contract = report_format_contract(),
-        budget = budget_line(goal.tokens_used, goal.token_budget),
-        block_limit = MAX_CONSECUTIVE_BLOCKED,
+        rules = goal_rules(goal.tokens_used, goal.token_budget),
     )
 }
 
@@ -621,11 +622,10 @@ fn continuation_prompt(
 /// 与 [`continuation_prompt`] 的区别：后者接的是「上一**轮**正常结束」，这里接的是
 /// 「上一**周期**已终止」——目标行里的 turns/report/blocked_count 已被重算清零，
 /// 上一周期的结局只能由调用方以快照形式传进来（这就是四个 `prev_*` 参数的来历）。
-/// 相同部分（目标 / 完成标准 / 预算行 / report 契约 / 无人值守口径）复用同一批函数，
+/// 相同部分（目标 / 预算行 / report 契约 / 无人值守口径）复用同一批函数，
 /// 不在这里重写一份。
 fn resume_prompt(
     objective: &str,
-    done_when: Option<&str>,
     max_turns: u32,
     token_budget: i64,
     prev_status: &str,
@@ -659,10 +659,7 @@ fn resume_prompt(
          不是新目标。上一周期的轮数与本轮用量已重新计算，但**已做过的工作仍然有效**：\n\
          会话历史里有此前各轮的完整记录，动手前先看它，别重复已完成的劳动。\n\
          \n\
-         # 目标\n{objective}\n\
-         \n\
-         # 完成标准\n{dw}\n\
-         \n\
+         {header}\n\
          # 上一次执行的中断\n\
          {why}\n\
          - 上一周期已执行 {prev_turns} 轮，其记录在会话历史里（含已完成的改动、结论与踩过的坑）。\n\
@@ -670,22 +667,12 @@ fn resume_prompt(
          # 指令\n\
          从**当前实际状态**出发（先核实文件系统与工作区里已有什么，而不是凭记忆推断），\
          接着上一周期的进展做下一步实际工作。\n\
-         {budget}\
-         - 目标已达成时调用 `finish_goal`（outcome 默认 complete）提交最终报告——它是目标完成与交付的唯一出口。\
-         {contract}\n\
-         - 确认被某个条件卡住、本轮确实无法推进时，调用 `finish_goal` 并传 \
-         `outcome=\"blocked\"`、`blocker=一句话阻塞条件`、`report=已尝试的办法与证据`。\
-         阻塞**不会**立即终止：同一 blocker 连续 {block_limit} 轮才会判 blocked。\n\
-         - 无人值守：**不要调用 ask_user_question**；需要人拍板的事项按合理默认自行决策，\
-         并在 finish_goal 报告的「未验证项与假设」里如实列出。",
+         {rules}",
         max_turns = max_turns,
-        objective = objective.trim(),
-        dw = done_when_text(done_when),
+        header = goal_header(objective),
         why = why,
         prev_turns = prev_turns,
-        budget = budget_line(0, token_budget),
-        contract = report_format_contract(),
-        block_limit = MAX_CONSECUTIVE_BLOCKED,
+        rules = goal_rules(0, token_budget),
     )
 }
 
@@ -705,13 +692,17 @@ fn resume_prompt(
 /// **为什么不能硬编码 `None`**（2026-10-15 修，用户报的缺陷）：那样会把
 /// 「用 /goal 开启目标」变成一次「把会话锁成默认全能力」的操作——用户选的自定义模式
 /// 被丢弃，且此后该会话的所有任务（含目标推进轮）都跑在默认模式下。
+///
+/// `images` = 随目标描述一起提交的图片（JSON 数组字符串，`None` = 无图）。
+/// **必须透传**（2026-10-18 修）：旧实现把它硬编码成 `None`，于是 Goal 模式下贴的图
+/// 被静默丢弃——界面上缩略图明明还在，模型却完全看不到，且没有任何报错。
 pub fn start_with_budget(
     state: &SharedState,
     session_id: &str,
     objective: &str,
-    done_when: Option<&str>,
     token_budget_override: Option<i64>,
     requested_mode: Option<&str>,
+    images: Option<&str>,
 ) -> anyhow::Result<Goal> {
     ensure_schema(&state.db)?;
     if active_for_session(&state.db, session_id).is_some() {
@@ -750,19 +741,15 @@ pub fn start_with_budget(
         Some(v) => v.max(0).min(TOKEN_BUDGET_LIMIT as i64),
     };
     let ts = crate::clock::now_rfc3339();
-    let prompt = first_round_prompt(objective, done_when, max_turns, token_budget);
+    let prompt = first_round_prompt(objective, max_turns, token_budget);
     let run =
         state
             .runs
-            .create_with_mode(session_id, &prompt, resolved.effective.as_deref(), None)?;
+            .create_with_mode(session_id, &prompt, resolved.effective.as_deref(), images)?;
     let goal = Goal {
         id: new_goal_id(),
         session_id: session_id.to_string(),
         objective: objective.trim().to_string(),
-        done_when: done_when
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
         status: STATUS_ACTIVE.into(),
         turns: 1,
         max_turns,
@@ -1032,7 +1019,6 @@ fn resume(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
     let token_budget = token_budget_setting(&state.db);
     let prompt = resume_prompt(
         &goal.objective,
-        goal.done_when.as_deref(),
         max_turns,
         token_budget,
         &prev_status,
@@ -1236,7 +1222,6 @@ pub fn execute_status(db: &Db, session_id: &str) -> serde_json::Value {
             "active": true,
             "status": g.status,
             "objective": g.objective,
-            "done_when": g.done_when,
             "turns": g.turns,
             "max_turns": g.max_turns,
             "blocked_count": g.blocked_count,
@@ -1456,8 +1441,6 @@ pub fn router() -> Router<SharedState> {
 #[derive(Deserialize)]
 struct StartGoalReq {
     objective: String,
-    #[serde(default)]
-    done_when: Option<String>,
     /// 本目标的 token 预算覆盖；缺省/null → 用全局设置快照；0/负数 → 不设限。
     #[serde(default)]
     token_budget: Option<i64>,
@@ -1469,6 +1452,13 @@ struct StartGoalReq {
     /// （后续普通任务也跟着错）。缺省/null = 不指定（由锁定值/默认决定）。
     #[serde(default)]
     mode: Option<String>,
+    /// 随目标描述提交的图片（粘贴/拖拽的 PNG 等），每项 `{ mime, data }`（base64）。
+    ///
+    /// 为什么必须有（2026-10-18 修）：输入区在 Goal 模式下仍能贴图/选图，而旧端点
+    /// 只收 `objective` 文本——那些图片落到 `create_with_mode(..., None)` 上被静默丢掉，
+    /// 用户看到缩略图还在、模型却当它不存在。上限与 `/api/chat` 共用 `validate_input`。
+    #[serde(default)]
+    images: Vec<crate::llm::ImagePart>,
 }
 
 async fn start_handler(
@@ -1483,20 +1473,21 @@ async fn start_handler(
     if objective.chars().count() > 8000 {
         return crate::routes::bad_request("objective 超长（上限 8000 字符）");
     }
-    if let Some(dw) = req.done_when.as_deref() {
-        if dw.trim().chars().count() > 8000 {
-            return crate::routes::bad_request("done_when 超长（上限 8000 字符）");
-        }
-    }
+    // 图片与 `/api/chat` 同一套上限（同一份 `validate_input`）：目标首轮是第四条
+    // 接受图片的入口，另写一份上限必然漂移成绕过限制的旁路。
+    let images_json = match crate::routes::validate_input(objective, &req.images) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     // 显式预算只做钳制不做 400：超上限按上限生效（与 PUT 设置同口径），调用方拿到的
     // goal 行里 token_budget 就是实际生效值，无需二次查询。
     match start_with_budget(
         &state,
         &id,
         objective,
-        req.done_when.as_deref(),
         req.token_budget,
         req.mode.as_deref(),
+        images_json.as_deref(),
     ) {
         Ok(goal) => (StatusCode::CREATED, Json(goal)).into_response(),
         // 「会话不存在 / 已有目标 / 会话忙」都是可解释的用户态错误，原文回给客户端。
