@@ -49,6 +49,20 @@ export const TERMINAL_RUN_STATUSES = ['done', 'error', 'cancelled', 'interrupted
 const TERMINAL = new Set(TERMINAL_RUN_STATUSES)
 export const isTerminalRun = (status) => TERMINAL.has(status)
 
+/// 终态事件 → 气泡里的提示文案。
+///
+/// **`interrupted` 与「模型报错」必须分开**（本仓实测过的误导形态）：
+/// 后端在 run 终态且事件日志已被回收时合成一条 terminal 事件，其中 `status === 'interrupted'`
+/// 表示任务被**中断**（进程重启后清理僵尸 run），与「模型/上游报错」是两回事——
+/// 若都渲染成 `[错误]`，用户无法判断该**重发**还是该**改配置**。
+/// 未知 status 保留旧行为（`错误：…`）以免改变既有语义。
+///
+/// 从 App.jsx 抽出：原先内联在组件体里且零测试覆盖。
+export function terminalNotice(ev) {
+  if (ev?.status === 'interrupted') return `已中断：${ev.message || '任务已中断'}`
+  return `错误：${ev?.message || '任务已结束'}`
+}
+
 /// 相对时间（秒级）：面板是「扫一眼最近发生了什么」的视图，绝对时间戳反而难读。
 /// 未来时间（时钟偏差）钳到「刚刚」，不显示负数；非法输入返回空串（不显示 NaN）。
 export function agoText(iso, now = Date.now()) {

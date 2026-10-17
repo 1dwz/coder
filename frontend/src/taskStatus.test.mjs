@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
   RUN_STATUS, TASK_STATUS, statusMeta, isTerminalRun,
-  TERMINAL_RUN_STATUSES, agoText, oneLine, fileBadge,
+  TERMINAL_RUN_STATUSES, agoText, oneLine, fileBadge, terminalNotice,
 } from './taskStatus.js'
 
 const t = (name, fn) => {
@@ -227,4 +227,31 @@ t('动过手但都没镜像成：必须如实说明无法撤销，否则用户�
   assert.equal(b.label, '动过 2 个文件（未镜像）')
   assert.equal(b.tone, 'warn')
   assert.match(b.title, /无法撤销/)
+})
+
+// ---------------- 终态事件文案（interrupted ≠ 报错） ----------------
+// 从 App.jsx 抽出时零测试覆盖。后端在终态且事件日志已回收时会合成一条 terminal 事件，
+// 其中 interrupted = 任务被中断（进程重启清理僵尸 run），与「模型/上游报错」是两回事。
+// 混成一句会让用户无法判断该**重发**还是该**改配置**。
+
+t('terminalNotice：interrupted 与报错必须分开，不能都渲染成「错误」', () => {
+  assert.equal(terminalNotice({ status: 'interrupted', message: '进程重启' }), '已中断：进程重启')
+  assert.equal(terminalNotice({ status: 'error', message: '上游 500' }), '错误：上游 500')
+  // done / cancelled 等非 interrupted 一律按错误口径（保留既有语义，不改行为）
+  assert.equal(terminalNotice({ status: 'done', message: 'x' }), '错误：x')
+  assert.equal(terminalNotice({ status: 'cancelled', message: 'x' }), '错误：x')
+})
+
+t('terminalNotice：缺 message 时给默认文案，不出现空尾巴', () => {
+  // 「上次任务已中断：」后面空着是用户看不到任何原因的形态
+  assert.equal(terminalNotice({ status: 'interrupted' }), '已中断：任务已中断')
+  assert.equal(terminalNotice({ status: 'interrupted', message: '' }), '已中断：任务已中断')
+  assert.equal(terminalNotice({ status: 'error' }), '错误：任务已结束')
+  assert.equal(terminalNotice({ status: 'error', message: '' }), '错误：任务已结束')
+})
+
+t('terminalNotice：事件对象缺失不抛', () => {
+  assert.equal(terminalNotice(null), '错误：任务已结束')
+  assert.equal(terminalNotice(undefined), '错误：任务已结束')
+  assert.equal(terminalNotice({}), '错误：任务已结束')
 })

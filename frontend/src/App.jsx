@@ -38,6 +38,7 @@ import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
 import { emptyTokens, tokensFromApi, addUsage, tokenTotals, tokenPanelVisible } from './tokenUsage.js'
 import { composeSubmitContent, hasSubmittableInput } from './composerInput.js'
+import { terminalNotice } from './taskStatus.js'
 import { fileToImage } from './images.js'
 import {
   detectMention, buildSlashItems, buildAtItems, pushSlashRecent, parseLeadingSlashCommand,
@@ -2077,15 +2078,6 @@ export default function App() {
 
   // 终态事件的展示文案：把「中断」与普通「错误」区分开。
   //
-  // 后端在 run 终态且事件日志已被回收时，会合成一条 terminal 事件（刷新/切会话/重连后
-  // 只能靠它收尾）。其中 `status === 'interrupted'` 表示任务被中断（进程重启后清理
-  // 僵尸 run），与「模型报错」是两回事——若都渲染成 [错误]，用户就无法判断
-  // 该重发还是该改配置。未知 status 保留旧行为（[错误]）以免改变既有语义。
-  function terminalNotice(ev) {
-    if (ev.status === 'interrupted') return `已中断：${ev.message || '任务已中断'}`
-    return `错误：${ev.message || '任务已结束'}`
-  }
-
   // 回合收尾（终态事件后触发）：代际守卫 + 复位视图 + 以 DB 权威汇总刷新 token 面板 + 刷新侧栏
   function handleRunEnd(turnNo, turnId, sid, epoch) {
     // 会话代际守卫：已切到别的会话/新建会话 → 本回合的收尾清理绝不可触碰共享状态。
