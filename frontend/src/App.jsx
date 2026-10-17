@@ -36,6 +36,8 @@ import { nextQuickPref } from './theme.js'
 import { isAtBottom, shouldFollow, nextAtBottom } from './scrollStick.js'
 import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
+import { emptyTokens, tokensFromApi, addUsage, tokenTotals, tokenPanelVisible } from './tokenUsage.js'
+import { composeSubmitContent, hasSubmittableInput } from './composerInput.js'
 import { fileToImage } from './images.js'
 import {
   detectMention, buildSlashItems, buildAtItems, pushSlashRecent, parseLeadingSlashCommand,
@@ -315,13 +317,7 @@ export default function App() {
     )
     return () => { alive = false }
   }, [scanToken])
-  const [sessionTokens, setSessionTokens] = useState({
-    prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0,
-    cache_read_tokens: 0, cache_write_tokens: 0,
-    // 子代理子会话消耗（来自 GET /tokens 的 subagent 段；流式期间不更新，
-    // 因为它不在主会话 SSE 里 —— 运行结束时会刷新为 DB 权威值）
-    subagent: { prompt_tokens_billed: 0, completion_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
-  })                                       // 顶栏 token 面板：切会话读历史汇总，流式期间累加本轮
+  const [sessionTokens, setSessionTokens] = useState(emptyTokens)                                       // 顶栏 token 面板：切会话读历史汇总，流式期间累加本轮
   const [mention, setMention] = useState(null)          // { type: '@'|'/', start, query }
   const [mentionItems, setMentionItems] = useState([])
   const [mentionIdx, setMentionIdx] = useState(0)
@@ -1559,26 +1555,6 @@ export default function App() {
       .catch(() => { /* 拉取失败：保留当前视图，下轮心跳重试 */ })
   }
 
-  /// 空 token 面板（切会话/新建/删除时的复位值）。含 subagent 子段，保证结构一致。
-  const emptyTokens = () => ({
-    prompt_tokens_billed: 0, completion_tokens: 0, current_prompt_tokens: 0,
-    cache_read_tokens: 0, cache_write_tokens: 0,
-    subagent: { prompt_tokens_billed: 0, completion_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
-  })
-
-  /// 把 GET /api/sessions/:id/tokens 的响应映射为面板状态。
-  /// 顶层三段 = 主会话（流式期间在其上累加），subagent 段单独存放（仅 DB 权威值）。
-  const tokensFromApi = (t) => ({
-    prompt_tokens_billed: t?.prompt_tokens_billed || 0,
-    completion_tokens: t?.completion_tokens || 0,
-    current_prompt_tokens: t?.current_prompt_tokens || 0,
-    cache_read_tokens: t?.cache_read_tokens || 0,
-    cache_write_tokens: t?.cache_write_tokens || 0,
-    subagent: t?.subagent || {
-      prompt_tokens_billed: 0, completion_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
-    },
-  })
-
   // 恢复运行中任务：user 行 + 空 assistant，后续由事件重放（seq 0 起）逐步重建工具卡/文本/usage。
   // 重放完整覆盖 run 已产生的事件（delta 中间文本、进行中工具卡等都在事件日志里），因此视图可精确还原。
   function restoreRun(s, run, history = []) {
@@ -1966,14 +1942,7 @@ export default function App() {
     // 恢复重放时同样从 usage 累加（done 后由 handleRunEnd 以 DB 汇总统一刷新，不会重复）。
     if (ev.type === 'usage') {
       lastEventAtRef.current = Date.now()
-      setSessionTokens((t) => ({
-        ...t,
-        prompt_tokens_billed: (t.prompt_tokens_billed || 0) + (ev.prompt_tokens_billed || 0),
-        completion_tokens: (t.completion_tokens || 0) + (ev.completion_tokens || 0),
-        current_prompt_tokens: ev.current_prompt_tokens || (ev.prompt_tokens || 0),
-        cache_read_tokens: (t.cache_read_tokens || 0) + (ev.cache_read_tokens || 0),
-        cache_write_tokens: (t.cache_write_tokens || 0) + (ev.cache_write_tokens || 0),
-      }))
+      setSessionTokens((t) => addUsage(t, ev))
       return
     }
     // 会话标题自动生成完成：后端已写入 sessions.title → 刷新侧栏即时显示（不改消息视图）。
@@ -2236,17 +2205,11 @@ export default function App() {
   /// 抽成公共 helper 而非各写一遍——三处的 @引用 拼接规则必须逐字一致
   /// （否则插入的消息与普通消息的 agent 侧 @文件 展开行为不一致）。
   function composeContent() {
-    const pasteRefs = pastes.map((p) => `@${p.path}`).join(' ')
-    const baseContent = input.trim()
-    const content = baseContent || (pasteRefs ? '请阅读以下附件' : '')
-    return {
-      contentWithRefs: pasteRefs ? `${content}\n${pasteRefs}` : content,
-      images: images.map(({ mime, data }) => ({ mime, data })),
-    }
+    return composeSubmitContent({ input, pastes, images })
   }
 
   /// 输入区是否有内容（含图片与文本附件）——决定「发送/插入/排队」是否可用。
-  const hasInput = !!input.trim() || images.length > 0 || pastes.length > 0
+  const hasInput = hasSubmittableInput({ input, images, pastes })
 
   async function handleSend() {
     if (!current || !hasInput || busy) return
@@ -3244,34 +3207,29 @@ export default function App() {
                   流式期间由 SSE usage 事件（后端从 provider 响应提取）逐次累加（仅主会话）。
                   子代理消耗来自 DB，仅在加载/回合结束时刷新（其用量不经主会话 SSE 下发）。 */}
               {(() => {
-                const sa = sessionTokens.subagent || {}
-                const billed = (sessionTokens.prompt_tokens_billed || 0) + (sa.prompt_tokens_billed || 0)
-                const completion = (sessionTokens.completion_tokens || 0) + (sa.completion_tokens || 0)
-                const cacheRead = (sessionTokens.cache_read_tokens || 0) + (sa.cache_read_tokens || 0)
-                const cacheWrite = (sessionTokens.cache_write_tokens || 0) + (sa.cache_write_tokens || 0)
-                const hasSub = (sa.prompt_tokens_billed || 0) + (sa.completion_tokens || 0) > 0
-                if (billed === 0 && completion === 0 && (sessionTokens.current_prompt_tokens || 0) === 0) return null
-                const hit = cacheHitRate(cacheRead, billed, cacheWrite)
+                const x = tokenTotals(sessionTokens)
+                if (!tokenPanelVisible(sessionTokens)) return null
+                const hit = cacheHitRate(x.cacheRead, x.billed, x.cacheWrite)
                 return (
                   <span className="tokens-chip" title={[
-                    `输入总（实收，已扣除缓存读写）: ${fmtToken(billed)} tokens${hasSub ? '（含子代理）' : ''}`,
-                    `输出总: ${fmtToken(completion)} tokens${hasSub ? '（含子代理）' : ''}`,
+                    `输入总（实收，已扣除缓存读写）: ${fmtToken(x.billed)} tokens${x.hasSubagent ? '（含子代理）' : ''}`,
+                    `输出总: ${fmtToken(x.completion)} tokens${x.hasSubagent ? '（含子代理）' : ''}`,
                     `缓存命中率: ${hit}`,
-                    `缓存: 命中 ${fmtToken(cacheRead)} · 新写 ${fmtToken(cacheWrite)}`,
+                    `缓存: 命中 ${fmtToken(x.cacheRead)} · 新写 ${fmtToken(x.cacheWrite)}`,
                     contextWindow > 0
-                      ? `当前上下文占用 / 上下文窗口: ${fmtToken(sessionTokens.current_prompt_tokens || 0)}/${fmtToken(contextWindow)}`
-                      : `当前上下文占用: ${fmtToken(sessionTokens.current_prompt_tokens || 0)} tokens（未配置上下文窗口）`,
-                    hasSub
-                      ? `子代理消耗: 输入 ${fmtToken(sa.prompt_tokens_billed || 0)} · 输出 ${fmtToken(sa.completion_tokens || 0)}`
+                      ? `当前上下文占用 / 上下文窗口: ${fmtToken(x.current)}/${fmtToken(contextWindow)}`
+                      : `当前上下文占用: ${fmtToken(x.current)} tokens（未配置上下文窗口）`,
+                    x.hasSubagent
+                      ? `子代理消耗: 输入 ${fmtToken(x.subagentBilled)} · 输出 ${fmtToken(x.subagentCompletion)}`
                       : '',
                   ].filter(Boolean).join('\n')}>
-                    <span className="tk up" title="输入（实收，已扣除缓存读写，含子代理）"><b>↑ {fmtToken(billed)}</b></span>
-                    <span className="tk down" title="输出（含子代理）"><b>↓ {fmtToken(completion)}</b></span>
+                    <span className="tk up" title="输入（实收，已扣除缓存读写，含子代理）"><b>↑ {fmtToken(x.billed)}</b></span>
+                    <span className="tk down" title="输出（含子代理）"><b>↓ {fmtToken(x.completion)}</b></span>
                     <span className="tk cache" title="缓存命中率 = 缓存命中 / 全部输入"><b>⚡ {hit}</b></span>
                     {contextWindow > 0
-                      ? <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b>/{fmtToken(contextWindow)}</span>
-                      : <span className="tk"><b>{fmtToken(sessionTokens.current_prompt_tokens || 0)}</b></span>}
-                    {hasSub && <span className="tk sub" title="含子代理消耗">♙</span>}
+                      ? <span className="tk"><b>{fmtToken(x.current)}</b>/{fmtToken(contextWindow)}</span>
+                      : <span className="tk"><b>{fmtToken(x.current)}</b></span>}
+                    {x.hasSubagent && <span className="tk sub" title="含子代理消耗">♙</span>}
                   </span>
                 )
               })()}
