@@ -4,10 +4,14 @@
 // 这些函数原先是 App.jsx 组件内的三份副本（useState 初值、emptyTokens()、
 // tokensFromApi() 的 subagent 兜底），外加 usage 事件里的逐字段累加与顶栏汇总。
 // 抽出来后它们第一次可以被直接断言——分量与合并口径都在这里钉住。
+//
+// 注：`emptySubagent` 刻意**不导出**（外部没有单独构造子段的场景），
+// 因此下面的断言一律通过 `emptyTokens().subagent` 取到空子段——
+// 这同时也在守「空面板的子段结构必须完整」这件事。
 import assert from 'node:assert/strict'
 
 import {
-  emptyTokens, emptySubagent, tokensFromApi, addUsage, tokenTotals, tokenPanelVisible,
+  emptyTokens, tokensFromApi, addUsage, tokenTotals, tokenPanelVisible,
 } from './tokenUsage.js'
 import { cacheHitRate } from './format.js'
 
@@ -15,13 +19,17 @@ import { runCases } from './testRunner.mjs'
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
+const EMPTY_SUB = {
+  prompt_tokens_billed: 0, completion_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0,
+}
+
 t('emptyTokens：结构含 subagent 子段，且两次调用互不共享引用', () => {
   const a = emptyTokens()
   assert.deepEqual(Object.keys(a).sort(), [
     'cache_read_tokens', 'cache_write_tokens', 'completion_tokens',
     'current_prompt_tokens', 'prompt_tokens_billed', 'subagent',
   ])
-  assert.deepEqual(a.subagent, emptySubagent())
+  assert.deepEqual(a.subagent, EMPTY_SUB)
   // 必须是新对象：共享同一个 subagent 会让「复位一个会话」把别处的也清零
   const b = emptyTokens()
   assert.notEqual(a, b)
@@ -33,12 +41,12 @@ t('tokensFromApi：缺字段回落 0，缺 subagent 用空子段兜底', () => {
   assert.equal(v.prompt_tokens_billed, 120)
   assert.equal(v.completion_tokens, 30)
   assert.equal(v.current_prompt_tokens, 0)
-  assert.deepEqual(v.subagent, emptySubagent())
+  assert.deepEqual(v.subagent, EMPTY_SUB)
   // null / undefined / 空对象都不抛（老版本后端少给字段时面板不能变 NaN）
   for (const bad of [null, undefined, {}]) {
     const r = tokensFromApi(bad)
     assert.equal(r.prompt_tokens_billed, 0, `输入 ${JSON.stringify(bad)}`)
-    assert.deepEqual(r.subagent, emptySubagent())
+    assert.deepEqual(r.subagent, EMPTY_SUB)
   }
 })
 
@@ -66,7 +74,7 @@ t('addUsage：旧字段名 prompt_tokens 作为 current_prompt_tokens 的别名'
 t('addUsage：prev 为 null 时按空面板起步，不抛', () => {
   const r = addUsage(null, { prompt_tokens_billed: 9 })
   assert.equal(r.prompt_tokens_billed, 9)
-  assert.deepEqual(r.subagent, emptySubagent())
+  assert.deepEqual(r.subagent, EMPTY_SUB)
 })
 
 t('tokenTotals：主会话与子代理合并，命中率分母用合并值', () => {
@@ -89,10 +97,10 @@ t('tokenTotals：hasSubagent 判据是「真的花了」而不是「字段存在
   // 空子段恒存在，但没花过 → 不打 ♙
   assert.equal(tokenTotals(emptyTokens()).hasSubagent, false)
   // 只有缓存读写、没有实收/输出 → 仍不算子代理消耗（面板没有可展示的合并增量）
-  const onlyCache = { ...emptyTokens(), subagent: { ...emptySubagent(), cache_read_tokens: 999 } }
+  const onlyCache = { ...emptyTokens(), subagent: { ...EMPTY_SUB, cache_read_tokens: 999 } }
   assert.equal(tokenTotals(onlyCache).hasSubagent, false)
   // 有任何实收或输出 → 算
-  assert.equal(tokenTotals({ ...emptyTokens(), subagent: { ...emptySubagent(), completion_tokens: 1 } }).hasSubagent, true)
+  assert.equal(tokenTotals({ ...emptyTokens(), subagent: { ...EMPTY_SUB, completion_tokens: 1 } }).hasSubagent, true)
 })
 
 t('tokenPanelVisible：三项全零才隐藏（只有上下文占用时也要显示）', () => {
@@ -102,7 +110,7 @@ t('tokenPanelVisible：三项全零才隐藏（只有上下文占用时也要显
   assert.equal(tokenPanelVisible({ ...emptyTokens(), prompt_tokens_billed: 1 }), true)
   assert.equal(tokenPanelVisible({ ...emptyTokens(), completion_tokens: 1 }), true)
   // 只有子代理消耗也算（合并后 billed 非零）
-  assert.equal(tokenPanelVisible({ ...emptyTokens(), subagent: { ...emptySubagent(), prompt_tokens_billed: 3 } }), true)
+  assert.equal(tokenPanelVisible({ ...emptyTokens(), subagent: { ...EMPTY_SUB, prompt_tokens_billed: 3 } }), true)
 })
 
 await runCases(cases)

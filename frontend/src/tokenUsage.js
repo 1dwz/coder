@@ -21,9 +21,12 @@ export function emptyTokens() {
   }
 }
 
-/// 子代理段的空值。单独导出：`tokensFromApi` 在缺少 subagent 字段时也要用它兜底。
+/// 子代理段的空值。`tokensFromApi` 在缺少 subagent 字段时也要用它兜底。
 /// **每次返回新对象**：共享同一份会让「复位一个会话」把别处的一起清零。
-export function emptySubagent() {
+///
+/// 不导出：外部没有单独构造子段的场景（`emptyTokens` 与 `tokensFromApi` 各自带出完整结构）。
+/// 导出面越小，别处就越不会去手拼一个「看起来一样」的子段副本。
+function emptySubagent() {
   return {
     prompt_tokens_billed: 0,
     completion_tokens: 0,

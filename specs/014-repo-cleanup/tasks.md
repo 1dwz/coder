@@ -78,6 +78,69 @@
 
 ---
 
+## 第八轮（2026-10-17）：模块化 —— 从 App.jsx 抽出三组纯逻辑
+
+**为什么是这三组**：`App.jsx` 3687 行，是第二大前端文件（941 行）的 4 倍。整体拆 hook 风险大
+（单组件内 72 个 `useState` / 46 个 `useRef` / 21 个 `useEffect` 互相咬合），故按
+「**纯数据变换、零 React 依赖、可被 `.test.mjs` 直接 import**」这一判据筛出可安全抽出的部分。
+每一组都满足：① 抽出后行为逐条等价；② 抽出前**零测试覆盖**或同一结构重复多份。
+
+### T201 `tokenUsage.js` —— 三份重复的 token 结构收敛为单一实现 `[US6]` ✅
+
+- **判据**：同一份「空 token 面板」结构在 `App.jsx` 里写过**三遍**（`useState` 初值、
+  `emptyTokens()`、`tokensFromApi()` 的 `subagent` 兜底），另加 `usage` 事件的逐字段累加
+  与顶栏的合并汇总 = 共 5 个手写点。三份副本的失效方式**全部静默**：新增一个用量字段时
+  漏改其中一份，症状只是「某个数字恒为 0 或漏算子代理」，不报错、不变红。
+- **处置**：新增 `frontend/src/tokenUsage.js`：
+  `emptyTokens` / `emptySubagent` / `tokensFromApi` / `addUsage` / `tokenTotals` / `tokenPanelVisible`。
+  App.jsx 的 5 个手写点全部改为调用（组件内已无 `prompt_tokens_billed: 0` 字面量）。
+- **关键语义（抽出时才写清、并由测试钉住）**：`current_prompt_tokens` 是**瞬时读数**不是累计量，
+  所以 `addUsage` 取新值而不是相加（相加会让「上下文占用」越用越大）；
+  `hasSubagent` 判据是「真的花了」而不是「字段存在」（空子段恒存在）。
+- **验证**：新增 `tokenUsage.test.mjs` **8 例全过**。
+- **反向对照 7/7 全红**：subagent 共享单例 / current 改成累加 / 去 `prompt_tokens` 别名 /
+  hasSubagent 只看字段 / 汇总不合并子代理 / 可见性忽略 current / 缺 subagent 不兜底。
+
+### T202 `composerInput.js` —— 提交内容拼装 + 可提交判据 `[US6]` ✅
+
+- **判据**：这段逻辑原先内联在**三个提交入口**（发送 / 运行中插入 / 排队），三处必须同口径，
+  而此前**零测试覆盖**。三处不同口径的症状是「排队那条丢了附件」或「插入那条少了 @引用」。
+- **处置**：新增 `frontend/src/composerInput.js`：`composeSubmitContent` / `hasSubmittableInput`。
+  两条容易写错的规则单独写进文档：① 大文本附件以 `@路径` **另起一行**附加（不把几万字塞进正文）；
+  ② 只贴附件没打字时正文回落「请阅读以下附件」（空正文会被后端当空消息拒掉）。
+- **验证**：新增 `composerInput.test.mjs` **8 例全过**。
+- **反向对照 7/7 全红**：@引用不另起一行 / 只贴附件时正文留空 / 图片带本地预览字段 /
+  正文不 trim / 判据只看正文 / 纯空白算有内容 / 入参缺失时抛。
+
+### T203 `settingsModel.js::effectiveModel` / `navBadgeCount` —— 零覆盖的内联派生 `[US6]` ✅
+
+- **判据**：这组判据原先内联在 App.jsx 组件体里，**零测试覆盖**。错一次的症状全静默：
+  顶栏显示错的模型名、`/api/chat` 按错的上下文窗口算占用、「会话级覆盖」标记该亮不亮。
+- **处置**：并入 `settingsModel.js`（该文件已是「模型配置纯逻辑」的归属地，有 42 KB 测试）。
+  `effectiveModel` 的取用顺序与会后端 `resolve_model` 同口径：
+  会话级指定 > 全局 `llm_active` > 列表第一条。
+  `navBadgeCount`：`modes`/`agents`/`storage` 在 0 时返回 `null`（不挂空徽标），
+  `catalog` **永不**挂（只读清单不表达「需要你处理什么」）。
+- **验证**：`settingsModel.test.mjs` **44 → 51 例**（+7），全过。
+- **反向对照 7/7 全红**：忽略会话级指定 / 不回落第一条 / 同名也算覆盖 / contextWindow 不归零 /
+  modes 0 给 0 / catalog 挂徽标 / label 只用 name。
+
+#### 本轮抓到的两个「自己骗自己」
+
+1. **反向对照的还原手段失效**：`tokenUsage.js` 是**未跟踪的新文件**，`git checkout` 对它
+   完全无效——第一版脚本 7 组改坏里 4 组残留，于是「还原后复跑」仍 6 例红。
+   改用**备份副本 + 逐组断言还原 hash 与前一致**后，7/7 干净通过。
+   *教训：反向对照的还原必须**自证成功**（hash/内容比对），不能假定命令成功就等于还原了。*
+2. **`label` 的 `model.model` 回落曾经假绿**：第 ⑦ 组改坏「label 只用 name」时**测试照绿**
+   ——因为样例里每个模型都有 `name`，`model.model` 那一级从未被覆盖。补一条
+   「只填 Model ID、没起 name」的用例后真的变红。
+   *这是「断言跑绿 ≠ 断言有效」的又一次应验。*
+
+**读数**：`App.jsx` **3687 → 3643 行**；前端 `ok` 行 **940 → 963（+23）**；
+Rust `991 passed` **不变**；`check.ps1` **6/6**。
+
+---
+
 ## 第七轮（2026-10-17）：无用记忆 / 无用规则 / 无用测试
 
 前六轮把**代码层**扫干净了（重复块 78→12、顶格死代码 0、`impl` 方法 0、rustdoc 断链 0）。
