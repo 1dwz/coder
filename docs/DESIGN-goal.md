@@ -7,7 +7,7 @@
 
 ## 1. 这是什么
 
-用户给一个**目标**（可附「完成标准」），代理**跨多轮自动推进**，每轮做完实际工作后
+用户给一个**目标**，代理**跨多轮自动推进**，每轮做完实际工作后
 自动开启下一轮，直到：
 
 - 模型调用 `finish_goal` 提交最终报告 → **达成**；或
@@ -102,14 +102,14 @@ blocked 时必填）。blocked 不是「结束」的同义词：
 - **重算**：`turns=1`、`tokens_used=0`、`finish_claimed=0`、`finish_outcome=None`、`report=None`、
   `stop_reason=None`、`finished_at=None`、`blocked_count=0`、`last_blocker=None`、
   `consecutive_errors=0`；`max_turns` 与 `token_budget` 按**恢复时刻**的设置重新快照。
-  目标描述 / 完成标准 / 会话归属 / `created_at` 不动，会话消息与旧结论卡全部保留。
+  目标描述 / 会话归属 / `created_at` 不动，会话消息与旧结论卡全部保留。
 - **计量起点前移**（本次引入的列 `goals.usage_since`）：`tokens_used` 由
   `tokens_used_since` 按时间窗口**全量覆盖**，窗口起点原本恒为 `created_at`——恢复时若只把
   `tokens_used` 清零，第一次推进就会把旧消耗重算回来，目标一恢复就立即再判 failed。
   故恢复写 `usage_since = now`，起点取值收在 `usage_since(goal)` 一处（`advance` 是唯一调用点）。
   **不改 `created_at`**：那会连带改变 `latest_for_session` 的排序口径（恢复旧目标会让它插队成「最近一条」）。
 - **不重复劳动**：恢复轮的提示词由 `resume_prompt` 生成（与 `continuation_prompt` 并列的另一支，
-  复用它共享的目标 / 完成标准 / 预算行 / report 契约），带上上一周期的结局与原因、
+  复用它共享的目标 / 预算行 / report 契约），带上上一周期的结局与原因、
   已执行轮数，并要求先核实当前实际状态再接着做。
 - **拒绝路径**（都不产生副作用：不建 run、不改 goal 行）：目标不存在（404）；
   进行中（「正在运行中，无需恢复」）；已达成（正常终点，要接着做别的事请开新目标）；
@@ -175,6 +175,44 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 用户的「停」就是「别跑了」。想要**纠偏**（而不是停止）走运行中插入输入
 （`POST /api/runs/:id/input`），不必打断。
 
+### 4.6 三支提示词的行为规则只有一个来源
+
+首轮 / 续跑 / 恢复三支提示词（`first_round_prompt` / `continuation_prompt` / `resume_prompt`）
+的差别**只在「怎么接上一轮」**；「什么时候算完成、怎么报告、被卡住怎么办、无人值守怎么
+决策、本轮怎么留下可接续的进展」是同一套要求，因此各由一处函数提供：
+
+- `goal_header` —— 目标段（只有目标描述：完成标准已于 2026-10-18 整体移除，见 §4.7）；
+- `goal_rules` —— 行为规则段（进度接力三行、`get_goal_status` 自查、临近上限先收敛、
+  token 预算行、`finish_goal` 完成出口、report 格式契约、blocked 三连语义、
+  不调 `ask_user_question`）。
+
+为什么必须收敛：各写一份时新增一条必然漏掉某一支，而**漏掉的那支完全静默**——模型只是
+少收到一条要求，没有任何报错。典型症状是「进度接力」只加在首轮，于是续跑轮又开始写
+「做了一些优化」这种下一轮无法接续的总结。
+
+首轮与续跑/恢复的**一处实质差异**保留：续跑与恢复额外要求「动手前先确认上一轮改动的
+实际状态（读文件 / 跑一次检查），不要只按上一轮的自述推断」。
+
+### 4.7 完成标准（done_when）已整体移除
+
+2026-10-18 用户拍板：界面上**从来没有**「完成标准」输入入口，而后端却留着 `done_when`
+字段与一整段提示词分支，于是每一轮都往提示词里塞一句
+「（用户未显式给出完成标准。按目标语义自行判断并从严把握…）」。那句话是**固定文字**——
+不携带任何用户信息，只是把「本来就没有这条信息」写长了。
+
+因此整体移除：`Goal.done_when` 字段、`goals.done_when` 列（新库不再建）、
+三支提示词的完成标准段与 `done_when_text`、`StartGoalReq.done_when` 与 8000 上限校验、
+`get_goal_status` 的 `done_when` 字段、前端 `goalDoneWhen` / `.goal-donewhen-input` /
+目标条的「完成标准：」行。
+
+**旧库残留列不删**：SQLite 删列要重建整表，不可逆且对本功能无收益；代码层已不再读写它，
+旧库里那一列就只是一个不被引用的历史遗留。旧数据里用户填过的完成标准因此**不会**再出现在
+提示词或界面上——这是移除该能力的必然结果（用户已确认）。
+
+模型怎么判断「做完了」：由它按目标语义自行给出，并写进 `finish_goal` 的 report。
+门禁：`frontend/src/goalCard.test.mjs` 的「完成标准（done_when）已整体移除，不得回潮」
+逐层扫后端结构体 / SQL 列清单 / 提示词构造函数与前端 api·useGoal·goalCard·渲染层。
+
 ## 5. 重启恢复
 
 - `recover_runs` 重新调度仍在 `pending`/`running` 的当前轮 → 其 `finalize_run` 正常触发
@@ -210,6 +248,20 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
     手打 `/goal 任务内容` 直接发送也能开启（`parseLeadingSlashCommand` 兜底）。
   - Esc（或点徽标 ×）退出 Goal 模式；会话忙时该模式只提供停止按钮（目标不能排队/插入，
     后端对忙碌会话回 409，前端同口径不放行）。Goal 模式不跨会话存活，模式中的文本不进草稿。
+  - **Goal 模式只关掉 `/`，`@` 文件引用照常**：判据是 `detectMention(text, pos, { allowSlash })`
+    的单一开关，`@` 在开关判定**之前**就返回（`allowSlash: false` 只是不认行首 `/`）。
+    理由：`/` 是宿主自己的控制命令、与目标描述无关，而「把 `src/a.rs` 改成 X」恰恰是最
+    常见的目标写法。修前 `onChange` 在 Goal 模式下整份 `setMention(null)` 直接返回，
+    于是按 `@` 什么也弹不出来。同一处还有一条顺序不变量：**补全弹层开着的 Esc 只关弹层**，
+    不得直接退出 Goal 模式并清空草稿（用户本意只是关候选框）。
+  - **完成标准没有前端入口，能力已整体移除**（2026-10-18，见 §4.7）：Goal 模式下只有
+    一个目标描述输入框。旧版后端留着 `done_when` 分支，导致每轮提示词里多一句不携带任何
+    用户信息的固定说明。
+  - **图片与文本附件随目标一起提交**：两处开启入口（Goal 模式分支、手打 `/goal` 兜底）都走
+    `composeContent()` 取 `{ contentWithRefs, images }`，再 `goalCtl.start(objective, images)`。
+    修前只发正文，输入区里的图被**静默丢弃**（缩略图还在、模型看不到、无任何报错）。
+    文本附件以 `@路径` 追加在目标描述末尾（agent 侧的 `@引用` 展开对首轮 user 消息同样生效）。
+    提交成功后必须清空 `images`/`pastes`，否则下一条消息会把它们重复带上。
 - 渲染位置：目标区属于会话线程（`threadPane.jsx` 里的 `<GoalSection>`），位于消息区之下、
   输入区之上——目标是**会话级持续状态**，放进消息流会随滚动消失。
 - **恢复按钮与停止按钮同位置互斥**：`active` 显示停止（`IcoPause`）；未达成终态
@@ -227,8 +279,8 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 - 判据的两条不变量（都有静态门禁）：工具名不得在渲染层再写一遍字面量；
   Goal 模式忙态必须拦截发送（与后端「会话忙 ⇒ 409」同口径）；每一处 `goalCtl.start(`
   之后必须出现 `adoptStartedRun(`（只置忙 = 永久空态）。
-- API：`POST /api/sessions/:id/goal`（开启）、`GET /api/sessions/:id/goal`（读最近一条）、
-  `POST /api/goals/:id/cancel`（停止）、`POST /api/goals/:id/resume`（恢复未达成终态，§3.3）、
+- API：`POST /api/sessions/:id/goal`（开启；体含 `objective` / `token_budget?` / `mode?` / `images?`；
+  `GET /api/sessions/:id/goal`（读最近一条）、  `POST /api/goals/:id/cancel`（停止）、`POST /api/goals/:id/resume`（恢复未达成终态，§3.3）、
   `PATCH /api/goals/:id`（修改进行中目标的描述，
   仅 active；下一轮续跑生效）、`DELETE /api/goals/:id`（删除；活跃目标先取消当前轮再删行）。
 
@@ -246,11 +298,17 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   complete 打断连续性/**最后一轮 blocked 仍受轮数上限与 token 预算约束，不绕过续跑**）、
   `get_goal_status` 只读工具（字段/门控/清单同源）、取消、重启恢复、
   提问时限分流、工具结果标记、修改/删除目标、
-  **恢复**（三态重算与清场、计量起点前移、五类拒绝路径无副作用、恢复提示词带上周期结局）。
+  **恢复**（三态重算与清场、计量起点前移、五类拒绝路径无副作用、恢复提示词带上周期结局）、
+  **三支提示词同源**（`finish_goal`/`blocked`/不提问/进度接力/`get_goal_status` 五条必须同时
+  出现在三支里；反向对照：删掉 `goal_rules` 里的一条 → 三支同时变红）、
+  **目标首轮透传图片**（`runs.images` 有值 / 无图时落 `None` 而非空数组）。
 - 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约（5 态含 blocked）、预算文案不编造、
   blocked 卡片分流、进度文案、输入校验上限、卡片确实接上 API 与 `App.jsx`、`/goal` 命令与
   Goal 模式接线、忙态拦截、修改对话框与目标条守卫、**可恢复判据与恢复按钮四层接线**、
-  **`/goal` 首轮 run 的认领与订阅**（两处入口都断言，反向对照 5 方向全红）。
+  **`/goal` 首轮 run 的认领与订阅**（两处入口都断言，反向对照 5 方向全红）、
+  **Goal 模式下 `@` 文件引用可用**（只关 `/`；含「补全弹层 Esc 先于 Goal 退出」的顺序断言）、
+  **图片/附件不被静默丢弃**（两处入口都断言第三个参数、`useGoal`→`api` 字段收敛、后端
+  共用 `validate_input`）。
 - 前端 `frontend/src/goalContract.test.mjs`：直接解析 Rust 常量/DTO/上限，五态集合、
   blocked/预算字段、blocker=1000 与文本=8000 双上限逐项对齐。
 - 前端 `frontend/src/mention.test.mjs`：内置命令分组（最近使用 / 命令 / 技能）、

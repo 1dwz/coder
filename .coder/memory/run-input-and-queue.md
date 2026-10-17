@@ -101,10 +101,37 @@ tool 行之后；反向对照：恢复锚定 → 顺序变 `[提问, 插入, 工
 - 终态 `applyFinalize` 清 `pending` 并置 `inserted`：`db::finish_run` 的终态事务会把未注入的
   `run_inputs` 补写成 `messages(kind='input')` 行再删副本——回合结束后库里它已是真实消息，
   不清就出现「实时说『等待生效』、F5 后说『已插入』」。
-- 注入消息落位 = 真实时间线：`input_inserted` 分支里对**没有本地乐观气泡**的情形
-  （另一台设备插入 / 本端刚恢复）也要带上 `insertAnchor`，否则它会漂到 blocks 末尾。
+注入消息落位 = 真实时间线：`input_inserted` 分支里对**没有本地乐观气泡**的情形
+（另一台设备插入 / 本端刚恢复）也要带上 `insertAnchor`，否则它会漂到 blocks 末尾。
 - `mid_turn` 消息的**实时渲染定位**：`threadPane.jsx` 按 `insertAnchor` 钉在对应 block 之后
   （`midsAfter(n)`），anchor 为空或超界的归入 `midsTail` 兜底排在 blocks 之后。
+
+### 【P1】刷新后插入气泡消失/错位：`mid_turn` 与 `insertAnchor` 都只活在内存（2026-10-18 修）
+
+用户报：插入的文本气泡**F5 刷新或切换会话后不显示**。根因是**同一个断层踩了两次**：
+运行期两个定位标记 `mid_turn` 与 `insertAnchor` 都是 `insertStage.js` 在乐观插入时打上的
+内存字段，**DB 不存**（`messages` 表只有 `kind`）。重载后历史由 DB 重建，两个标记一个都不在。
+
+- **第一半（气泡消失）**：`threadPane` 用 `!m.mid_turn` 找「本轮用户输入」算历史切点，
+  那条 `kind='input'` 行丢了标记就被当成提问 → 切点前移到它之后 → **它之后的所有输出
+  被 slice 掉**。实测该会话最后一条插入行之后有 149 条真实消息，全被截。
+- **第二半（位置错）**：气泡找回后，5 条全挤在对话末尾（`firstInsertedRatio=0.993`）。
+  `insertAnchor` 同样丢了 → 全落进 `midsTail` 兜底排到 blocks 之后。而它们在 DB 里的
+  真实位置是散在整条时间线上的（idx 475/770/786/794/801）。
+
+修法（判据全部收敛到 `frontend/src/turnCut.js`，纯函数 + 单测，`threadPane` 只调它）：
+- `isMidTurnMessage`：`mid_turn`（内存态）与 `kind==='input'`（**DB 权威**）**同等对待**——
+  两个来源谁在场认谁；只认一个就会在另一半缺席的路径上丢身份。
+- `historyEndIndex`：历史切点跳过插入行（否则截断其后输出）；切点之外的插入行
+  若 `idx < end` 就交给 `decorated.slice`（DB 顺序即真实时间线，**不要挪**）。
+- `inferAnchorFromTools`：无 `insertAnchor` 时按「该插入行之前执行过几个工具」映射到
+  blocks 的同序号 tool 块之后。**为什么能这么映射**：`messages` 与 `blocks` 的 id 不能互查
+  （前者 DB 自增，后者 `run:<runId>:tool:<callId>`），但 DB 里每条 `role='tool'` 行与
+  blocks 里每个 `type='tool'` 块一一对应且同序，工具序号是两者共用的时间线锚点。
+
+护栏：`frontend/src/turnCut.test.mjs`（16 例，已登记进 npm test）。三条 P1 反向对照都实测过：
+删 `|| m.kind === 'input'` → 切点用例红；把 `splitMidTurnMessages` 改成一律进 live → 红；
+把 `inferAnchorFromTools` 改成直接退末尾 → 红。浏览器实测修复后 5 条气泡回到 354/538/554/562/568。
 - `handleSend` 收到 409「已有任务在运行」时**自动降级为排队**，这是「依次提交多个任务」的主路径。
 - 输入区按钮：busy 时并列「插入(↩)」+「排队(≡)」+「停止」；空闲时「排队(≡)」+「发送」。
 
