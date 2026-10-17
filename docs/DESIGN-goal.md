@@ -216,8 +216,17 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   （`isGoalResumable`：已停止 / 失败 / 已受阻）显示恢复（`IcoPlay`）；已达成两者都不显示
   （只有编辑/删除/展开）。可恢复判据只在 `goalCard.js` 一处，渲染层不得再写状态字面量
   （有静态门禁盖住）。恢复在途时按钮 `disabled`，失败走既有 notice 链路。
+- **首轮 run 由后端创建，前端必须主动「认领 + 订阅」**（2026-10-17 修，用户报
+  「/goal 之后不会自动刷新，要手动 F5 或切会话再换回来才出现」）：`POST /api/sessions/:id/goal`
+  内部 `spawn_run` 后只返回 goal DTO，前端**拿不到 run.id**。若只 `setBusy(true)`，
+  两条自愈路径会同时早退（`resyncFromServer` 要 runId、`adoptRunningRunForCurrentSession`
+  要空闲），界面永久停在空态。修法是 `App.jsx::adoptStartedRun(s)`：置忙后取
+  `GET /api/sessions/:id/active-run` + 消息页，活跃则复用 `restoreRun`（`since=0` 重放，
+  与「切到运行中会话」同一条路径），已瞬间终态则按 DB 重建，**失败必须复位 busy**
+  交回列表轮询。goal 的两处入口（Goal 模式分支、手打 `/goal <任务>` 兜底）都调它。
 - 判据的两条不变量（都有静态门禁）：工具名不得在渲染层再写一遍字面量；
-  Goal 模式忙态必须拦截发送（与后端「会话忙 ⇒ 409」同口径）。
+  Goal 模式忙态必须拦截发送（与后端「会话忙 ⇒ 409」同口径）；每一处 `goalCtl.start(`
+  之后必须出现 `adoptStartedRun(`（只置忙 = 永久空态）。
 - API：`POST /api/sessions/:id/goal`（开启）、`GET /api/sessions/:id/goal`（读最近一条）、
   `POST /api/goals/:id/cancel`（停止）、`POST /api/goals/:id/resume`（恢复未达成终态，§3.3）、
   `PATCH /api/goals/:id`（修改进行中目标的描述，
@@ -240,7 +249,8 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   **恢复**（三态重算与清场、计量起点前移、五类拒绝路径无副作用、恢复提示词带上周期结局）。
 - 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约（5 态含 blocked）、预算文案不编造、
   blocked 卡片分流、进度文案、输入校验上限、卡片确实接上 API 与 `App.jsx`、`/goal` 命令与
-  Goal 模式接线、忙态拦截、修改对话框与目标条守卫、**可恢复判据与恢复按钮四层接线**。
+  Goal 模式接线、忙态拦截、修改对话框与目标条守卫、**可恢复判据与恢复按钮四层接线**、
+  **`/goal` 首轮 run 的认领与订阅**（两处入口都断言，反向对照 5 方向全红）。
 - 前端 `frontend/src/goalContract.test.mjs`：直接解析 Rust 常量/DTO/上限，五态集合、
   blocked/预算字段、blocker=1000 与文本=8000 双上限逐项对齐。
 - 前端 `frontend/src/mention.test.mjs`：内置命令分组（最近使用 / 命令 / 技能）、

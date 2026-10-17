@@ -186,6 +186,50 @@ t('开启入口在 /goal 斜杠命令：菜单含 Goal 命令，发送在 Goal �
   assert.match(app, /parseLeadingSlashCommand/, '手打 /goal 直接发送也要能识别')
 })
 
+t('【P1】/goal 首轮 run 必须被认领并订阅（否则界面永久停在空态，要 F5）', () => {
+  // 用户报的真缺陷（2026-10-17）：「/goal 之后不会自动刷新，手动 F5 或切会话再换回来才出现」。
+  // 根因：`POST /api/sessions/:id/goal` 由**后端** `spawn_run` 并只返回 goal DTO，
+  // 前端拿不到 run.id 却照样 `setBusy(true)` —— 于是 `resyncFromServer`（要 runId）与
+  // `adoptRunningRunForCurrentSession`（要 !busy）双双早退，界面永久停在空状态。
+  //
+  // 断言口径（全部按**剥离注释后的代码**判，否则注释里提到的字样会造成假绿）：
+  //   ① 存在 `adoptStartedRun`，且其内部真的取 active-run、走 restoreRun、失败路径复位 busy；
+  //   ② **每一处** `goalCtl.start(` 之后都必须出现 `adoptStartedRun(`（两处入口都不许只置忙）。
+  // 反向对照：删掉任一 `adoptStartedRun({ id: sid })` → ② 立刻红。
+  const app = stripComments(readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'))
+  assert.match(app, /function adoptStartedRun\(/, '必须有 adoptStartedRun（/goal 首轮的认领入口）')
+
+  // ① 函数体：从定义处切到下一个顶层 `\n  }` 为止
+  const start = app.indexOf('function adoptStartedRun(')
+  const end = app.indexOf('\n  }', start)
+  assert.ok(end > start, '切不出 adoptStartedRun 函数体（写法变了请同步本用例）')
+  const body = app.slice(start, end)
+  assert.match(body, /getActiveRun\(/, '必须向后端取权威 active-run（拿 run.id）')
+  assert.match(body, /restoreRun\(/, '必须走 restoreRun（与「切到运行中会话」同一条恢复路径，含 since=0 重放）')
+  assert.match(body, /reloadSessionMessages\(/, '极快结束的目标没有可订阅的流 → 必须按 DB 重建')
+  // ⚠ 必须**切出 catch 段**再判：函数里有两处 `setBusy(false)`（成功但已终态那条也在内），
+  // 只对整段 body 判会漏掉「失败路径不复位 busy」这种破坏 —— 实测过的假绿。
+  const catchAt = body.indexOf('.catch(')
+  assert.ok(catchAt > 0, 'adoptStartedRun 必须有拉取失败的 catch 分支')
+  assert.match(
+    body.slice(catchAt),
+    /setBusy\(false\)/,
+    '拉取失败必须复位 busy，否则列表轮询永远接管不了（死锁）',
+  )
+
+  // ② 每个开启入口都要认领
+  const starts = [...app.matchAll(/goalCtl\.start\(/g)]
+  assert.equal(starts.length, 2, `goalCtl.start 应有 2 处调用（Goal 模式 / 手打 /goal 兜底），实为 ${starts.length}`)
+  for (const m of starts) {
+    const seg = app.slice(m.index, m.index + 400)
+    assert.match(
+      seg,
+      /adoptStartedRun\(/,
+      '每一处 goalCtl.start 之后都必须 adoptStartedRun：只 setBusy(true) 会让心跳与列表接管双双早退',
+    )
+  }
+})
+
 t('Goal 模式会话忙时不得放行开启（与后端 409 同口径）', () => {
   // 防的漂移：后端对忙碌会话开启目标回 409「会话忙」；Goal 模式下 Enter 若仍走
   // 排队/插入或直接放行，用户只会得到一条迟到的报错。反向对照：删掉 composer 里

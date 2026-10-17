@@ -1557,6 +1557,53 @@ export default function App() {
       .catch(() => { /* 拉取失败：保留当前视图，下轮心跳重试 */ })
   }
 
+  /// 认领「`/goal` 刚开启的首轮 run」——它是**后端**建的，前端此刻还不知道它的 run id。
+  ///
+  /// 为什么必须有这一步（2026-10-17 用户报「/goal 之后要手动 F5 或切会话才看到内容」的根因）：
+  /// `POST /api/sessions/:id/goal` 内部自己 `spawn_run` 并返回 goal DTO，前端拿不到 run.id。
+  /// 若只做 `setBusy(true)` 了事，两条自愈路径会**同时**早退：
+  /// - `resyncFromServer` 第一行是 `if (!sid || !runId) return`（没有 runId）；
+  /// - `adoptRunningRunForCurrentSession` 第一行是 `if (busyRef.current) return`（busy 为真）。
+  /// 于是界面永久停在空态，只能靠 F5 / 切会话（`openSession` 的 active-run 分支）恢复。
+  ///
+  /// 接管走 [`restoreRun`]：与「切到运行中会话」完全同一条路径（`since=0` 重放事件日志），
+  /// 不另写第二套恢复逻辑。
+  ///
+  /// 失败时必须**复位 busy**：goal 已经在后端开启（不能撤），但要让列表轮询的
+  /// `adoptRunningRunForCurrentSession` 有机会在下一拍接管，而不是继续死锁。
+  function adoptStartedRun(s) {
+    const sid = s?.id
+    if (!sid) return
+    // 先**同步**置忙：首轮 run 已由后端建好，事件流到达前不让界面误判为空闲
+    // （也顺带挡住列表轮询的重复接管——它只在 busy=false 时动手）。
+    setBusy(true)
+    const epoch = sessionEpochRef.current
+    Promise.all([
+      getActiveRun(sid),
+      // 只拉可见上下文：正常视图从不渲染被取代行，全量回调是 10MB 级无益负载。
+      getMessages(sid),
+    ])
+      .then(([ar, page]) => {
+        // await 期间切走会话 / 新建会话 → 本结果已过期，整体丢弃
+        if (sessionEpochRef.current !== epoch || currentIdRef.current !== sid) return
+        const run = ar?.run
+        if (run && (run.status === 'pending' || run.status === 'running')) {
+          restoreRun(s, run, historyWithPending(page))
+          return
+        }
+        // 目标极快就结束（秒级任务）：没有可订阅的流，直接按 DB 重建并复位
+        setBusy(false)
+        reloadSessionMessages(sid, epoch, run)
+      })
+      .catch((e) => {
+        if (sessionEpochRef.current !== epoch) return
+        // 拉不到（重启窗口 / 失联）：目标已在后端开启，交回列表轮询接管。
+        // **绝不能**让 busy 停在 true —— 那正是「永久空态」的成因。
+        setBusy(false)
+        handleErr(e)
+      })
+  }
+
   // 恢复运行中任务：user 行 + 空 assistant，后续由事件重放（seq 0 起）逐步重建工具卡/文本/usage。
   // 重放完整覆盖 run 已产生的事件（delta 中间文本、进行中工具卡等都在事件日志里），因此视图可精确还原。
   function restoreRun(s, run, history = []) {
@@ -2217,22 +2264,26 @@ export default function App() {
     if (goalMode) {
       const objective = input.trim()
       if (!objective) return
+      const sid = current.id
       const ok = await goalCtl.start(objective, null)
       if (!ok) return
       setInput(''); setMention(null); setGoalMode(false)
-      if (current.id) delete draftsRef.current[current.id]
-      setBusy(true)   // 首轮 run 由后端建立，事件流到达前乐观占位（收尾时统一复位）
+      if (sid) delete draftsRef.current[sid]
+      // 首轮 run 由**后端**建立（前端拿不到 run.id）→ 必须主动认领并订阅，
+      // 只置忙会让心跳（要 runId）与列表接管（要 !busy）双双早退，界面永久停在空态。
+      adoptStartedRun({ id: sid })
       return
     }
     // 手打 `/goal [任务]` 的兜底（没走补全菜单）：带任务直接开启；空任务则进入 Goal 模式。
     const cmd = parseLeadingSlashCommand(input.trim())
     if (cmd?.command === 'goal') {
       if (cmd.rest) {
+        const sid = current.id
         const ok = await goalCtl.start(cmd.rest, null)
         if (ok) {
           setInput(''); setMention(null)
-          if (current.id) delete draftsRef.current[current.id]
-          setBusy(true)
+          if (sid) delete draftsRef.current[sid]
+          adoptStartedRun({ id: sid })   // 同 Goal 模式分支：后端建的首轮 run 必须由本端认领
         }
       } else {
         enterGoalMode()
