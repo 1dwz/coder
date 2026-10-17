@@ -108,9 +108,10 @@
   `done` 的两条来源只有「本轮 finish 成功」与「追问过一次后仍以正文收尾」。
 - **例外**：未配置 LLM 的 mock 路径仍直接 `return Some(reply)`（没有模型可调工具）。
 - `run_exec` 内的标记变量语义各不相同，不要混用：
-  - `RecoveryBudget { compact_used, retry_used }`：LLM 错误的两档恢复各自限一次
-    （**不是**单个 bool，见下文「终态错误的恢复分档」）
-  - `continued_once`：输出被 `finish_reason=length` 截断后「自动续写」限一次
+  - `RecoveryBudget { compact_used, retry_used, stream_continues }`：LLM 错误的两档恢复各自限一次
+    + 流中断续写计数（**不是**单个 bool，见下文「终态错误的恢复分档」）
+  - `continues_used`：输出未完成（截断 / 流中断 / 只有思考）时「续写」限次，上限 `MAX_CONTINUES`（=2）；
+    流中断另有 `budget.stream_continues` 与 `MAX_STREAM_CONTINUES`（=3）——**两者分开计数、互不占用**
   - `empty_round_retried`：空轮追问限一次
   - `finish_nudge_retried`：有正文但未调 `finish_task` 的追问限一次
 - 工具名是 `finish_task`（snake_case，与其它内置一致），容错匹配也认 `finish-task` / `FINISH_TASK`。
@@ -421,9 +422,9 @@ DB 层测试 `runs::tests::终态后可立即创建同会话新run_交接无空�
     缺口、各自插一遍 → 同一 call_id 多行占位。单事务下第二个调用看到已补写的行而天然幂等。
   - 扫描过滤 `superseded_by IS NULL`：被压缩取代的历史声明**不补写**——那段历史不再进
     上下文，补了只会制造游离 tool 行（反被 heal 删除）。
-  - 占位行用 `place_message_after`（抽出的自由函数 `place_message_after_conn`，供事务复用）
+  - 占位行用 `place_message_after_conn`（`db/mod.rs` 的自由函数，供事务复用）
     锚定在声明它的 assistant 之后；同一 assistant 多个缺失调用的后续占位锚定**刚插入的行**，
-    保证按声明顺序严格递增落座。
+    保证按声明顺序严格递增落座。（旧的 `place_message_after` 非事务包装已删。）
   - 占位行的 `tool_args` 带入**原始参数**（供前端回放命令摘要，与 `backfillToolArgs` 同源逻辑）。
   - 只补缺失项、绝不改写已有结果；解析 `tool_calls` 失败的行跳过，不阻断其余补写。
 - **回归护栏**（`db::tests`）：`中断缺口落盘_只补缺失且幂等在assistant之后`、
@@ -612,7 +613,7 @@ run 不存在、查询 run 失败、重放事件失败。它们由 `stream_error
 **已知的一个真实缺口（本轮未修，别当已解决）**：`rebuild_messages_from_history` 把新注入的
 上下文段排在**历史之后**，所以 `replay_history` 的那一轮可能再注入一份，且 `surface_seq`
 会把它排到当前用户消息之后（F5 后顺序是「上下文卡排在提问之前」，与运行期不一致）。
-修法要动注入幂等（需要 `first_context_message_id`），超出本轮范围。
+修法要动注入幂等（判据是 `Db::has_context_message`），超出本轮范围。
 
 ### 反向对照必须自己收尾（本轮实测踩到）
 

@@ -26,7 +26,9 @@
 
 ## 迭代计数器是 per-run 的，不存在「跨会话累计」
 
-- `agent/mod.rs::run_exec` 内声明：`tool_rounds` / `tool_failures` / `iterations` 全是 `let mut` 局部变量。
+- `agent/mod.rs::run_exec` 内的全部计数器（`continues_used` / `recovery` / `empty_round_retried` /
+  `finish_nudge_retried` / `carry`）都是函数内的局部变量；**没有任何跨 run 的轮次累计量**。
+  （旧称 `tool_rounds` / `tool_failures` / `iterations` 已不存在 —— 那是已删的迭代上限机制留下的名字。）
 - `run_exec` 的唯一生产调用点是 `run_dispatch`（每 run 一次），而 run 与「一次用户输入」一一对应。
 - 用户发「继续」= 新建一个 run = 计数器归零。
 - 因此「发继续只维持一轮又结束」**不是**计数器没重置，而是那次 run 被 panic 秒杀。
@@ -151,9 +153,12 @@ for r in c.execute("SELECT id,status,phase,error FROM runs WHERE status='error'"
      确认该文案**唯一**对应哪个 API（本次据此排除切片、锁定 `replace_range`，
      再按 `rg replace_range` 列出全仓 6 个候选，逐个看偏移来源）。
   2. 从线上库把**真实参数**（`messages.tool_calls` 的 args）导出来复现，比凭空造例快得多
-     （本次靠 `msg 18595` 的 oldText 含 CRLF 直接锁定形态）。 时结束 frontmatter（`find_frontmatter_end`），
-  下标全部由 `str::find` 推导，不做手写算术偏移。
-- 护栏测试：`行内三横线不触发字符边界panic` / `frontmatter结束符必须整行匹配` /
-  `frontmatter解析对多字节正文健壮`。
+     （本次靠 `msg 18595` 的 oldText 含 CRLF 直接锁定形态）。
+- **同一根因的另一处（已修）**：`agents.rs::parse_frontmatter` 的旧实现用
+  `find("\n---")` + 固定偏移 4 切片，偏移落在字符内部即 panic；新实现只在**整行**等于
+  `---` 时结束 frontmatter，下标全部由 `str::find` 推导，不做手写算术偏移。
+  （**没有** `find_frontmatter_end` 这个函数——判据就在 `parse_frontmatter` 内部。）
+- 护栏测试：`agents::tests::行内三横线不触发字符边界panic` /
+  `agents::tests::frontmatter结束符必须整行匹配` / `agents::tests::frontmatter解析对多字节正文健壮`。
 - **通用教训**：任何 `&s[a..b]` 只要 `a`/`b` 来自手写算术（`+4`、`+1`）就有越界风险；
   一律改用 `str::find` / `split_once` / `strip_prefix` 推导下标，或先 `is_char_boundary` 回退。

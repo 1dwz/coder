@@ -165,6 +165,49 @@
 
 `pwsh ./check.ps1` 退出码 0（6/6）。
 
+### T107 记忆库符号时效性全量复核（无用记忆的第二批）`[US4]` ✅
+
+**手段**：`.tmp/r7_memory_symcheck.py` —— 把 49 个顶层记忆文件里所有 `` `带::的符号` `` 与
+`` `大写常量/下划线函数名` `` 提取出来，逐个在 `crates/app/src` + `crates/common/src` +
+`frontend/src` 的源码全文里检索；**零命中**且所在行不含「已删/曾/历史/旧实现/作废」这类
+历史标记的，才算候选（排除正当的历史叙述）。
+
+**读数**：带 `::` 的 9 处（全部是「已删除」的正当历史叙述，如 `RunMode::Delegation`、
+`guard::check_destructive_ops`）+ 常量/函数名 81 处。
+
+**其中真正失效（已修）的 6 条** —— 每条都先在源码里找到实际符号名再改：
+
+| 记忆文件 | 旧称（源码里不存在） | 实际符号 | 判据 |
+|---|---|---|---|
+| `代码搜索工具.md` | `is_mutating` | `run_mode::MUTATING_TOOLS` | 全仓零命中；常量清单实际叫这个名字 |
+| `模式设置与工具白名单.md` | `SCOPE_GROUP_LABEL` | `scopeGroups.js::SECTION_LABEL` / `SECTION_KEYS` | `frontend/src/scopeGroups.js` 的导出清单里没有前者 |
+| `agent-run-lifecycle.md` | `continued_once` | `continues_used`（+ `MAX_CONTINUES`=2 / `MAX_STREAM_CONTINUES`=3） | 全仓零命中；`agent/mod.rs:1206` 是 `let mut continues_used` |
+| `agent-run-lifecycle.md` | `place_message_after` | `db/mod.rs::place_message_after_conn` | 只有 `_conn` 那版存在（非事务包装已删） |
+| `agent-run-lifecycle.md` | `first_context_message_id` | `Db::has_context_message` | 全仓零命中；注入幂等的判据是后者 |
+| `agent-iterations-and-终止取证.md` | `tool_rounds` / `tool_failures` / `iterations` | 全部计数器均为 `run_exec` 内局部量（`continues_used` / `recovery` / `empty_round_retried` / `finish_nudge_retried` / `carry`） | 旧名随「迭代上限」机制删除而消失 |
+| `用户提问工具.md` | `ASK_TIMEOUT_SECS` | `ask::ANSWER_TIMEOUT_SECS` | 全仓零命中；`ask.rs:69` 是后者 |
+
+**顺带修掉一处记忆文件自身的文本损坏**（不是符号问题）：`agent-iterations-and-终止取证.md`
+的「排查手法」第 2 步末尾被拼接进了半句残文
+（`…直接锁定形态）。 时结束 frontmatter（`find_frontmatter_end`），下标全部由 …`），
+且它指向一个**不存在的函数**。已拆成两段：主段保持「排查手法」，另一段落回它本来的主题
+（`agents.rs::parse_frontmatter` 的旧切片缺陷），并写明「**没有** `find_frontmatter_end` 这个函数」。
+
+**剩余候选的定论（逐条给出「为什么不改」的判据，不留悬案）**：
+- `browser_launch` / `browser_navigate` / `browser_evaluate` / `browser_route_intercept` /
+  `browser_set_viewport` / `browser_list_pages` / `browser_clear_site_data`（约 20 处）：
+  是 **browser MCP 的工具名**，本仓源码里当然没有——它们属外部工具接口，且这些条目正是
+  「怎么用那个 MCP 做验收」的操作说明，**必须保留**。
+- `sqlite3` / `findstr` / `esbuild` / `segno` / `lockfile` / `unhandledrejection`：
+  外部命令与标准 API 名，同理。
+- `Compression::Best` / `FilterType::Paeth`（`7x24-long-running.md`）：PNG 编码库的枚举，
+  本仓用自己的实现，那两行是「为什么自己写」的背景对照。
+- `KIND_ARCHIVED`（`代码质量基线.md`）：原文明确写着「**对照实验记录**：后端加 `KIND_ARCHIVED`
+  并纳入 `is_recoverable` → 两条契约断言同时红……恢复后端源码后 17/17 绿」——
+  那是**假设中的反向对照**，不是「源码里有这个常量」的断言。**不改**。
+- `MISSING` / `UNUSED` / `UNDEFINED` / `ORPHAN` / `SHADOWED` / `UNREGISTERED` / `LEGACY-RUNNER`：
+  逐个在 `frontend/scripts/check-*.mjs` 里核实**确实存在**（是脚本打印的标签名，不在 Rust 源码里）。
+
 ---
 
 ---
