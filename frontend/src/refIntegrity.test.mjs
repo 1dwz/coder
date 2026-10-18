@@ -424,6 +424,34 @@ register('⑧ 同一文件里没有整行重复（编辑事故的残留）', () 
   )
 })
 
+register('⑨ self-iteration-log 的索引表覆盖全部记忆（新记忆不该「写出来没人找得到」）', () => {
+  // 为什么需要：`self-iteration-log.md` 自称「结论去哪查（**权威入口**）」，是模型与人在需要某主题时
+  // 的第一站。新加一条记忆却忘了登记，它就变成「存在但没人找得到」——2026-10-18 实测漏了 **10 条**
+  // （占 49 条的 20%），而没有任何检查会报。
+  const logPath = '.coder/memory/self-iteration-log.md'
+  const log = readFileSync(path.join(ROOT, logPath), 'utf8')
+  // 索引表里的记忆名（反引号里的 *.md）；只看「结论去哪查」一节，别把「当前状态」里的提及算进来
+  const secStart = log.indexOf('## 结论去哪查')
+  assert.ok(secStart > 0, '找不到「结论去哪查」一节——标题被改名，判据已失联')
+  const secEnd = log.indexOf('\n## ', secStart + 5)
+  const section = log.slice(secStart, secEnd > 0 ? secEnd : undefined)
+  const indexed = new Set()
+  for (const m of section.matchAll(/`([^`\n]+?\.md)`/g)) indexed.add(path.basename(m[1], '.md'))
+
+  // 实际的记忆文件（顶层；archive/ 是归档，不要求登记）
+  const actual = readdirSync(path.join(ROOT, '.coder/memory'), { withFileTypes: true })
+    .filter((e) => e.isFile() && /\.(md|txt)$/.test(e.name))
+    .map((e) => path.basename(e.name, path.extname(e.name)))
+
+  const missing = actual.filter((n) => n !== 'self-iteration-log' && !indexed.has(n))
+  assert.deepEqual(
+    missing,
+    [],
+    '这些记忆没有被 `self-iteration-log.md` 的「结论去哪查」表登记——按主题找不到它们。\n' +
+      '修法：在该表里加一行「主题 | `文件名.md`」（索引文件自己不必登记）。\n  ' + missing.join('\n  '),
+  )
+})
+
 await runCases(cases)
 
 // 实测记录（2026-10-18，勿重复调查）：

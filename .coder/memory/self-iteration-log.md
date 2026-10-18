@@ -68,6 +68,16 @@
 | 主界面视图拆分 / 搬迁口径 / vite dev 验界面 | `前端视图拆分.md` |
 | 前端窄屏与宽度不变量（含目标条与输入区上方状态条） | `前端窄屏布局.md` |
 | 提示/错误条（失联横幅・业务错误・状态提示） | `前端提示与错误条.md` |
+| 默认模式指令 / 内置 spec-kit 快照（SDD） | `spec-kit-默认模式.md` |
+| 命令机制（`use_command` 与人机双入口） | `命令机制.md` |
+| LLM 响应解析 / 流式读取 / 错误分类重试 | `llm-响应兼容与重试.md` |
+| 模型目录（models.dev）与自动填充 | `模型目录与自动填充.md` |
+| 提示音（任务完成 / 需要作答） | `提示音系统.md` |
+| 回合内消息渲染（流式期 vs F5 后） | `回合内消息渲染.md` |
+| 架构文档与文档契约（docs 谁权威） | `架构文档.md` |
+| Pake 桌面壳（`Coder.msi` 打包与 DPI） | `pake桌面壳.md` |
+| git 推送与提交身份 | `git-推送与身份.md` |
+| PowerShell 退出码读取（`$LASTEXITCODE`） | `powershell-退出码.md` |
 | 面向人的文档入口 | 仓库根 `README.md` → `docs/README.md` → `docs/CONFIGURATION.md` |
 
 ## 当前状态
