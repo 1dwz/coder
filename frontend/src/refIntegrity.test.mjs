@@ -78,6 +78,19 @@ const MEM_NAMES = new Set(
 /** docs 文件（含 research/ 子目录）。 */
 const DOC_FILES = walk('docs', ['.md'])
 
+/**
+ * 代码符号判据（用例 ②）要扫的文件集 = 记忆 + 规则 + **本仓 docs**。
+ *
+ * 为什么带上 docs：docs 里同样大量引用本仓符号（`foo.rs::bar`、裸常量），删函数/改常量名后
+ * 它们会静默变成断链。`architectureDoc.test.mjs` 只管 docs/README.md 的 DESIGN 登记表与
+ * 架构文档的锚点，**正文里的符号无人把守**。
+ *
+ * 为什么排除 `docs/research/`：那是**外部项目调研存档**（pi / codex / claude-code / gemini-cli），
+ * 里面写的是**上游仓库**的函数与常量名（如 `layers_high_to_low()`、`GEMINI_SYSTEM_MD`），
+ * 拿本仓语料去校验必然全红。存档的定位就是「不要当本仓现状读」（见 docs/README.md）。
+ */
+const SYMBOL_FILES = [...MEM_FILES, ...DOC_FILES.filter((f) => !f.startsWith('docs/research/'))]
+
 /** 前端源码与脚本（引号里的仓库相对路径要能落地）。 */
 const FRONT_FILES = [...walk('frontend/src', ['.js', '.jsx', '.mjs']), ...walk('frontend/scripts', ['.mjs'])]
 
@@ -127,6 +140,8 @@ const NON_CODE_UPPER = new Set([
   // 脚本文案 / 错误码 / 代码里的字面量（不是符号）
   'FIXME', 'TODO', 'NOISE', 'MISSING', 'ORPHAN', 'UNDEFINED', 'UNUSED', 'UNREGISTERED',
   'GLOBALS', 'LEGACY', 'EXPECTED', 'KIND',
+  // 上游（外部仓库）脚本/工具里的名字：文档在讲「上游有这个东西」，不是本仓断链
+  'FEATURE_SPEC',
 ])
 
 /** Cargo 清单键，不是双链。 */
@@ -216,11 +231,12 @@ register('① 记忆双链都指向真实存在的记忆文件', () => {
   )
 })
 
-register('② 记忆/规则里的代码符号在源码里找得到（历史声明除外）', () => {
+register('② 记忆/规则/docs 里的代码符号在源码里找得到（历史声明除外）', () => {
   assert.ok(CODE_SRC.length > 100000, `源码语料太小（${CODE_SRC.length} 字符）——路径可能不对`)
+  assert.ok(SYMBOL_FILES.length > MEM_FILES.length, `符号扫描面没有覆盖到 docs（${SYMBOL_FILES.length}）`)
 
   const bad = []
-  for (const f of MEM_FILES) {
+  for (const f of SYMBOL_FILES) {
     const lines = readFileSync(path.join(ROOT, f), 'utf8').split(/\r?\n/)
     lines.forEach((line, idx) => {
       if (inHistoricalContext(lines, idx)) return // 有意保留旧名的历史声明（看段落，不只看本行）
@@ -246,7 +262,8 @@ register('② 记忆/规则里的代码符号在源码里找得到（历史声�
   assert.deepEqual(
     bad,
     [],
-    '记忆/规则里引用的代码符号在 crates/app/src、frontend/src、frontend/scripts 里都找不到。\n' +
+    '记忆/规则/docs 里引用的代码符号在 crates/app/src、frontend/src、frontend/scripts 里都找不到。\n' +
+      '（扫描面 = 记忆 + 规则 + docs，但排除 docs/research/——那是外部调研存档）\n' +
       '两种情况：① 名字漂移了 → 改成现名；② 它本就在讲「这个东西已删」→ 把句子写成明确的\n' +
       '历史声明（含「已删除 / 已不存在 / 旧称」等词），那是本仓有意保留旧名的唯一形态。\n  ' +
       bad.join('\n  '),

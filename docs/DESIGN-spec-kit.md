@@ -49,7 +49,7 @@
 上游仓库里还有 `scripts/{bash,powershell,python}/` 与 `extensions/`、`presets/`、`bundles/`。
 它们的服务对象是上游 CLI 与「另一套 harness 的斜杠命令协议」：
 
-- 脚本（`create-new-feature.ps1` 等）做的是建目录、拷模板、解析 `FEATURE_SPEC` 路径——这些动作
+- 脚本（`create-new-feature.ps1` 等，**都是上游仓库里的文件与变量，本仓没有**）做的事情是建目录、拷模板、解析它自己的 `FEATURE_SPEC` 路径——这些动作
   在 coder 里由 agent 自己的 `write_file` / `list_dir` 已经能做，多带一套解释器就多一份要跟上游同步的
   依赖，且脚本的失败信息远不如工具返回值清楚；
 - 钩子与斜杠命令是执行编排，而 coder 的模式指令直接给出阶段顺序，引入第二套调用协议只会互相打架。
