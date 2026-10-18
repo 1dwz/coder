@@ -48,6 +48,13 @@ pub struct Pipeline<'a> {
     /// 工作区根（解析模式定义用）。
     cwd: &'a str,
     mode: &'a RunMode,
+    /// 本 run 是不是某个**活跃目标的当前轮**。
+    ///
+    /// 为真时 goal 协议工具（`finish_goal` / `get_goal_status`）**越过两层白名单**：
+    /// 它们是目标的唯一完成出口，不是「能力」。详见 [`crate::tool_catalog::is_goal_tool`]。
+    ///
+    /// 必须由调用方显式传：普通对话（`false`）里这两个名字照旧被 roster 裁剪。
+    goal_active: bool,
     /// 额外的工具白名单（`None` = 不额外限制）。
     ///
     /// 唯一来源是**子代理类型自己的 `tools`**（`subagent::child_tools`）。它与模式的 roster
@@ -57,16 +64,37 @@ pub struct Pipeline<'a> {
 }
 
 impl<'a> Pipeline<'a> {
-    pub fn new(cwd: &'a str, mode: &'a RunMode, tool_limit: Option<&'a [String]>) -> Self {
+    pub fn new(
+        cwd: &'a str,
+        mode: &'a RunMode,
+        goal_active: bool,
+        tool_limit: Option<&'a [String]>,
+    ) -> Self {
         Self {
             cwd,
             mode,
+            goal_active,
             tool_limit,
         }
     }
 
     /// 裁定一次调用（或一个待下发的定义）。
     pub fn check(&self, canonical: &str, _raw: &str) -> GateDecision {
+        // **goal 协议工具越过两层白名单**（唯一判据：`tool_catalog::is_goal_tool`）。
+        //
+        // 为什么必须早退而不是在两层里各加一个例外：目标一旦开启，`finish_goal` 就是
+        // 目标的**唯一完成出口**（目标提示词这么要求模型）。用 `minimal` 等收窄模式开启目标时，
+        // roster 里没有它 → 模型照提示词去调只会拿到「不允许调用 finish_goal」→ 目标永远
+        // 无法以 complete 收尾，只能烧到轮数上限判 failed。执行期与装配期共用本函数，
+        // 因此两处同时豁免，不会留下「不下发但能执行」的旁路。
+        //
+        // 反向对照：删掉本段，`pipeline.rs::goal工具在目标轮越过模式白名单` 即红。
+        if self.goal_active && crate::tool_catalog::is_goal_tool(canonical) {
+            return GateDecision {
+                canonical: canonical.to_string(),
+                reason: None,
+            };
+        }
         if !self.mode.restriction_at(self.cwd).permits(canonical) {
             return GateDecision {
                 canonical: canonical.to_string(),
@@ -114,7 +142,7 @@ mod tests {
 
     #[test]
     fn 只读模式拒绝写类工具但放行读类与外部工具() {
-        let p = Pipeline::new("", &RunMode::Plan, None);
+        let p = Pipeline::new("", &RunMode::Plan, false, None);
         assert!(!p.check("write_file", "write_file").allowed());
         assert!(!p.check("run_command", "run_command").allowed());
         assert!(p.check("read_file", "read_file").allowed());
@@ -126,7 +154,7 @@ mod tests {
 
     #[test]
     fn 默认模式放行一切() {
-        let p = Pipeline::new("", &RunMode::Default, None);
+        let p = Pipeline::new("", &RunMode::Default, false, None);
         assert!(p.check("write_file", "write_file").allowed());
         assert!(p.check("mcp__x__y", "mcp__x__y").allowed());
     }
@@ -136,7 +164,7 @@ mod tests {
     fn 模式白名单拒绝名单外的一切() {
         use std::sync::Arc;
         let m = RunMode::Mode(Arc::from(crate::preset::MINIMAL));
-        let p = Pipeline::new("", &m, None);
+        let p = Pipeline::new("", &m, false, None);
         assert!(p.check("read_file", "read_file").allowed());
         assert!(
             p.check("run_command", "run_command").allowed(),
@@ -151,7 +179,7 @@ mod tests {
     /// 拒绝文案来自 `RunMode::deny_reason_at`（唯一实现），执行期与流水线一致。
     #[test]
     fn 拒绝文案是可读的中文并含工具名() {
-        let p = Pipeline::new("", &RunMode::Plan, None);
+        let p = Pipeline::new("", &RunMode::Plan, false, None);
         let d = p.check("write_file", "write_file");
         let reason = d.reason.unwrap();
         assert!(reason.contains("write_file"), "{reason}");
@@ -174,7 +202,7 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let p = Pipeline::new("", &RunMode::Default, Some(&limit));
+        let p = Pipeline::new("", &RunMode::Default, false, Some(&limit));
         // 协议工具：放行
         for proto in crate::tool_catalog::protocol_names() {
             assert!(
@@ -211,7 +239,7 @@ mod tests {
         .unwrap();
         let cwd = dir.to_string_lossy().to_string();
         let mode = RunMode::Mode(std::sync::Arc::from("narrow"));
-        let p = Pipeline::new(&cwd, &mode, None);
+        let p = Pipeline::new(&cwd, &mode, false, None);
         assert!(p.check("read_file", "read_file").allowed());
         assert!(
             !p.check("finish_task", "finish_task").allowed(),
@@ -236,7 +264,7 @@ mod tests {
         std::fs::write(&md, "---\ndescription: 空名单\ntools: []\n---\n正文\n").unwrap();
         let cwd = dir.to_string_lossy().to_string();
         let mode = RunMode::Mode(std::sync::Arc::from("empty"));
-        let p = Pipeline::new(&cwd, &mode, None);
+        let p = Pipeline::new(&cwd, &mode, false, None);
         for name in crate::tool_catalog::protocol_names() {
             assert!(
                 !p.check(&name, &name).allowed(),
@@ -245,5 +273,79 @@ mod tests {
         }
         assert!(!p.check("read_file", "read_file").allowed());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **goal 协议工具在目标轮越过两层白名单**（用户报：「minimal 模式下开启目标，模型没有
+    /// finish_goal」）。
+    ///
+    /// 缺陷形态：`append_conditional_defs(goal_active=true)` 确实把 `finish_goal` /
+    /// `get_goal_status` 追加进了 defs，但紧接着 `apply_pipeline` 用模式 roster 过滤，
+    /// 而 `preset::MINIMAL_TOOLS` 里没有这两个名字 → 它们被**静默裁掉**。模型照目标提示词
+    /// 去调只会拿到「不允许调用 finish_goal」，于是目标永远无法以 complete 收尾，只能烧到
+    /// 轮数上限判 failed。执行期同一个 `Pipeline` 再拒一次，两处都堵死。
+    ///
+    /// 反向对照：删掉 `Pipeline::check` 开头那段 `is_goal_tool` 早退，本用例即红。
+    #[test]
+    fn goal工具在目标轮越过模式白名单() {
+        // minimal 的 roster 是绝对白名单，且**不含** finish_goal / get_goal_status。
+        let minimal = RunMode::Mode(std::sync::Arc::from(crate::preset::MINIMAL));
+        assert!(
+            !crate::preset::MINIMAL_TOOLS.contains(&crate::goal::TOOL_NAME),
+            "前提：minimal roster 不含 finish_goal，否则本用例测不出豁免"
+        );
+        // ① 目标轮（goal_active=true）：两个 goal 工具都放行，不受 roster 约束。
+        let g = Pipeline::new("", &minimal, true, None);
+        for name in crate::tool_catalog::goal_tool_names() {
+            assert!(
+                g.check(&name, &name).allowed(),
+                "目标轮里 {name} 必须越过模式白名单（它是目标的完成出口）"
+            );
+        }
+        // 豁免**不得溢出**到能力类工具：minimal roster 外的照旧拦。
+        assert!(!g.check("search_code", "search_code").allowed());
+        // roster 内的照常放行。
+        assert!(g.check("read_file", "read_file").allowed());
+
+        // ② 非目标轮（goal_active=false）：同一个模式里它们照旧被 roster 裁掉——
+        //    否则任何会话都能凭空看到一个用不上的「结束目标」。
+        let n = Pipeline::new("", &minimal, false, None);
+        for name in crate::tool_catalog::goal_tool_names() {
+            assert!(
+                !n.check(&name, &name).allowed(),
+                "普通对话里 {name} 必须仍受模式白名单约束"
+            );
+        }
+    }
+
+    /// goal 协议工具同样越过**子代理类型白名单**（第二层）。
+    ///
+    /// 与 [`协议工具不受子代理类型白名单约束`] 的分工：那条管 `update_plan` / `finish_task`
+    /// （恒开，与 goal 无关）；本条管 `finish_goal` / `get_goal_status`（**只在目标轮**）。
+    /// 两条不能合并成一条：合并后任一方失效都会被另一方的断言掩盖。
+    ///
+    /// 反向对照：把早退条件里的 `self.goal_active &&` 去掉，`goal_active=false` 那半条即红。
+    #[test]
+    fn goal工具在目标轮越过子代理类型白名单() {
+        let limit: Vec<String> = ["read_file", "list_dir"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let g = Pipeline::new("", &RunMode::Default, true, Some(&limit));
+        for name in crate::tool_catalog::goal_tool_names() {
+            assert!(
+                g.check(&name, &name).allowed(),
+                "目标轮里 {name} 不得被类型白名单裁掉"
+            );
+        }
+        assert!(!g.check("write_file", "write_file").allowed());
+
+        // 非目标轮：类型白名单照常管辖（这里 Default 模式不拦，所以拦截只能来自类型层）。
+        let n = Pipeline::new("", &RunMode::Default, false, Some(&limit));
+        for name in crate::tool_catalog::goal_tool_names() {
+            assert!(
+                !n.check(&name, &name).allowed(),
+                "非目标轮里 {name} 必须仍受类型白名单约束"
+            );
+        }
     }
 }

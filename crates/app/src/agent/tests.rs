@@ -331,6 +331,169 @@ async fn 目标轮的user消息带kind标记且普通任务不带() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **端到端护栏：`minimal` 模式下开启长期目标，`finish_goal` 必须真的下发且真的能调。**
+///
+/// 用户报的缺陷：极简模式（`preset::MINIMAL_TOOLS`，白名单里没有 `finish_goal`）开启目标后，
+/// 模型**没有** `finish_goal` 可用——`append_conditional_defs(goal_active=true)` 把它追加进了
+/// defs，但紧接着 `apply_pipeline` 用模式 roster 过滤，它被静默裁掉；执行期同一个 `Pipeline`
+/// 再拒一次。于是目标永远无法以 complete 收尾，只能烧到轮数上限判 failed。
+///
+/// 为什么必须是端到端而不是只测 `Pipeline`：单测能证明「判据对了」，证不了**装配链真的把它
+/// 传下来了**（`build_tool_defs`→`apply_pipeline`→`Pipeline`）与**执行侧真的放行了**。
+/// 三处漏任一处，症状都是同一句「模型说它没有那个工具」，且不报错。
+///
+/// 反向对照：把 `build_tool_defs` 里 `apply_pipeline` 的 `goal_active` 改回字面量 `false`，
+/// 第 ① 组断言即红；把 `execute_tool_round` 的 `goal_active` 改回 `false`，第 ② 组即红。
+#[tokio::test]
+async fn 极简模式开启目标后finish_goal仍可下发并调用() {
+    let (state, dir) = test_state("goal-tool-in-minimal");
+    crate::goal::ensure_schema(&state.db).unwrap();
+    let cwd = dir.to_string_lossy().to_string();
+
+    // 模型第一轮就提交目标结局，随后收尾（finish_goal 优先于 finish_task）。
+    let stub = stub_llm(vec![
+        sse_tool_call_id(
+            "call_goal",
+            "finish_goal",
+            serde_json::json!({"report": "<b>做完了</b>", "outcome": "complete"}),
+        ),
+        sse_finish_task(None, "已提交目标结局"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+
+    let session = state.db.create_session(&cwd).unwrap();
+    state.db.rename_session(&session.id, "e2e 会话").unwrap();
+    let run = state
+        .db
+        .create_run(
+            &session.id,
+            "【长期目标 · 第 1 轮】（最多 5 轮）\n\n# 目标\n做点事\n",
+            Some(crate::preset::MINIMAL),
+            None,
+        )
+        .unwrap();
+    // 把 goal 行的 current_run_id 指向它（等价于 supervise 的推进）：goal_active 判据读的是这一行。
+    let goal = crate::goal::Goal {
+        id: "g-minimal".into(),
+        session_id: session.id.clone(),
+        objective: "做点事".into(),
+        status: crate::goal::STATUS_ACTIVE.into(),
+        turns: 1,
+        max_turns: 5,
+        consecutive_errors: 0,
+        current_run_id: Some(run.id.clone()),
+        finish_claimed: 0,
+        finish_outcome: None,
+        blocked_count: 0,
+        last_blocker: None,
+        report: None,
+        token_budget: 0,
+        tokens_used: 0,
+        usage_since: None,
+        stop_reason: None,
+        created_at: crate::clock::now_rfc3339(),
+        updated_at: crate::clock::now_rfc3339(),
+        finished_at: None,
+    };
+    crate::goal::db_insert_goal(&state.db, &goal).unwrap();
+
+    spawn_run(state.clone(), run.id.clone(), true)
+        .await
+        .unwrap();
+
+    // ① 下发侧：极简 roster 里没有 finish_goal / get_goal_status，但目标轮必须都下发。
+    let names = tool_names_of(&stub.requests()[0].clone());
+    let has = |n: &str| names.iter().any(|x| x == n);
+    for must in [crate::goal::TOOL_NAME, crate::goal::STATUS_TOOL_NAME] {
+        assert!(
+            has(must),
+            "极简模式的目标轮必须下发 {must}（它是目标的完成出口）: {names:?}"
+        );
+    }
+    // 豁免**不得溢出**：极简 roster 外的能力类工具照旧不出现。
+    for banned in ["search_code", "spawn_subagent", "run_background"] {
+        assert!(!has(banned), "极简不得因目标轮而多出 {banned}: {names:?}");
+    }
+
+    // ② 执行侧：同一个 `Pipeline` 必须放行，结果落库且带 `goal: true` 标记。
+    let msgs = state.db.list_messages(&session.id).unwrap();
+    let tool_msg = msgs
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some(crate::goal::TOOL_NAME))
+        .expect("finish_goal 必须有 tool 结果（被门禁拒掉也会有，所以要断言内容）");
+    let body = tool_msg.tool_result.clone().unwrap_or_default();
+    assert!(
+        body.contains("\"goal\":true") || body.contains("\"goal\": true"),
+        "执行期不得拒绝目标轮里的 finish_goal: {body}"
+    );
+    assert!(
+        !body.contains("不允许调用"),
+        "执行期不得拒绝目标轮里的 finish_goal: {body}"
+    );
+
+    // ③ 事实落库：目标已被 `supervise` 归档——**能走到这一步本身就是回归证据**。
+    //
+    // 修前 finish_goal 被白名单裁掉 → 模型拿不到它，目标只能续跑到轮数上限；
+    // 现在模型一调就成功，run 收尾时 supervise 按 `finish_claimed` 直接归档。
+    // 因此这里读的是**任意状态**的最新一条（不能读 `active_for_session`：那时它已经不活跃了）。
+    let saved = crate::goal::latest_for_session(&state.db, &session.id)
+        .unwrap()
+        .expect("目标行必须仍在（归档不代表删除）");
+    assert_eq!(
+        saved.status,
+        crate::goal::STATUS_COMPLETED,
+        "finish_goal(complete) 必须让目标归档为 completed：{:?}",
+        saved.stop_reason
+    );
+    assert_eq!(
+        saved.finish_claimed, 1,
+        "finish_goal 必须真的写入了声明标记"
+    );
+    assert_eq!(
+        saved.finish_outcome.as_deref(),
+        Some("complete"),
+        "结局必须是模型声明的 complete"
+    );
+    assert!(
+        saved.report.clone().unwrap_or_default().contains("做完了"),
+        "报告必须落库: {:?}",
+        saved.report
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 反向护栏：**普通对话（非目标轮）里 `finish_goal` 不得下发**，即便它是极简模式。
+///
+/// 与上一条是同一判据的两侧：豁免只在 `goal_active` 为真时成立。写成恒豁免的话，
+/// 任何会话都会看到一个调了必报错的「结束目标」。
+///
+/// 反向对照：把 `Pipeline::check` 的早退条件去掉 `self.goal_active &&`，本用例即红。
+#[tokio::test]
+async fn 普通对话不下发finish_goal() {
+    let (state, dir) = test_state("goal-tool-plain");
+    crate::goal::ensure_schema(&state.db).unwrap();
+    let stub = stub_llm(vec![sse_finish_task(None, "普通任务收尾")]).await;
+    point_at_stub(&state, &stub);
+    let (_sid, run_id) = session_with_mode_run(&state, &dir, "普通任务", crate::preset::MINIMAL);
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    let names = tool_names_of(&stub.requests()[0].clone());
+    for banned in [crate::goal::TOOL_NAME, crate::goal::STATUS_TOOL_NAME] {
+        assert!(
+            !names.iter().any(|x| x == banned),
+            "非目标轮不得下发 {banned}: {names:?}"
+        );
+    }
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 工具结果统一上限：未超限时**原样返回**（不得误伤任何既有工具结果）。
 #[test]
 fn 工具结果上限_未超限原样返回() {

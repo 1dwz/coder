@@ -110,7 +110,11 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 
 **门禁只有一处判据**：`tools/pipeline.rs::Pipeline::check`，装配期（决定下发哪些工具）
 与执行期（决定放不放行）**共用**它。历史事故是两处各写一份，留下「不下发但照样执行」
-的旁路且不报错。判据只有一层：任务级（运行模式的 roster / 只读性）。
+的旁路且不报错。判据只有两层：任务级（运行模式的 roster / 只读性）与子代理类型白名单。
+
+**唯一的早退例外是 goal 协议工具**（`finish_goal` / `get_goal_status`）：`goal_active` 为真时
+它们在 `check` 开头直接放行，越过上述两层（判据 `tool_catalog::is_goal_tool`）。
+这不是又一条判据——它同样只在本函数里，只是位置在两层之前。理由见 §3.5。
 
 ### 3.4 收尾（`finalize_run`）顺序是强制的
 
@@ -132,8 +136,10 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 
 见 `docs/DESIGN-goal.md`。要点：目标状态落 `goals` 表（每会话至多一个活跃目标，由部分
 唯一索引 `idx_goals_one_active` 兜底）；`finish_goal` 是**整个目标**的完成出口
-（`finish_task` 只结束本轮，supervise 会再开下一轮）；提问超时按上下文分流
-（`goal::ask_timeout_secs`）。
+（`finish_task` 只结束本轮，supervise 会再开下一轮），并且在目标轮里它**越过模式 roster
+与子代理类型白名单**（`tool_catalog::is_goal_tool`，早退在 `Pipeline::check` 开头）：
+完成出口是协议动作而不是「能力」，用 `minimal` 等收窄模式开启目标时也必须能正常收尾；
+提问超时按上下文分流（`goal::ask_timeout_secs`）。
 
 ---
 

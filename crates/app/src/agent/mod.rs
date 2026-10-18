@@ -625,7 +625,7 @@ pub(crate) async fn build_tool_defs(
 ) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
     let (mut defs, skill_names, command_names) =
         assemble_tool_defs(state, cwd, allow_subagents, mode, goal_active).await;
-    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, tool_limit);
+    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, goal_active, tool_limit);
     (defs, skill_names, command_names)
 }
 
@@ -1453,6 +1453,7 @@ async fn run_exec(
                     calls,
                     cfg.vision,
                     &mode,
+                    goal_active,
                     tool_limit.as_deref(),
                     &mut messages,
                     &mut msg_ids,
@@ -1689,6 +1690,9 @@ async fn execute_tool_round(
     calls: &[crate::llm::ToolCall],
     vision: bool,
     mode: &crate::run_mode::RunMode,
+    // 本 run 是否为某个活跃目标的当前轮（与下发侧**同一个**值）。执行期必须与下发侧同值：
+    // 否则「下发时豁免、执行时拒绝」会让模型拿到一个调了必报错的工具。
+    goal_active: bool,
     // 子代理类型自己的工具白名单（`None` = 不限制）。与下发侧 `apply_pipeline` 同一条判据链，
     // 执行期必须再问一次同一个 `Pipeline`——否则「下发侧拦了但执行侧没拦」就是一个旁路
     // （模型幻觉出一个未下发的工具名即可打到远端）。
@@ -1759,10 +1763,13 @@ async fn execute_tool_round(
     // 共用同一份 mode 组合逻辑。旧版把两处各写一份（这里一个闭包、装配期两个函数），
     // 曾导致子代理分支漏掉白名单拦截——「关掉的工具依然能跑」。
     //
+    // `goal_active` 必须与**下发侧同一个值**：goal 协议工具在目标轮越过两层白名单，
+    // 执行期若不跟着豁免，就会「下发了一个调了必报错的工具」。
+    //
     // 两个名字都问一次：
     // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
     // - 原始名：MCP 的分发按原始全名精确路由。
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, goal_active, tool_limit);
     let verdict = |tool_name: &str| -> Option<(String, String)> {
         let canonical = resolve_builtin_tool(tool_name)
             .map(str::to_string)
@@ -3035,14 +3042,21 @@ fn render_template(
 /// **判据不能用渲染后的 system**（2026-10-13 线上实测）：渲染结果里含 `{{project_context}}`
 /// 展开的 AGENTS.md 与工作区规则，工作区里**任何一句提到 `spec-kit` 的规则**都会点亮这道门，
 /// 于是 minimal / plan / 子代理凭空多出一段默认模式专属的上下文。判据必须只看「作者写的指令」。
-async fn build_initial_context(
+pub(crate) async fn build_initial_context(
     cwd: &str,
     state: &AppState,
     mode: &crate::run_mode::RunMode,
     tool_limit: Option<&[String]>,
     instruction: &str,
 ) -> String {
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit);
+    // `goal_active` 传 `false` 是**有意的**，不是漏传：本函数只用 `Pipeline` 判
+    // `use_skill` / `use_command` / `mcp_reconnect` 这三个**能力类**工具是否会被下发，
+    // 而 goal 协议工具的豁免（`tool_catalog::is_goal_tool`）只影响 `finish_goal` /
+    // `get_goal_status` 本身——两者不相交，传什么值本段结果都一样。
+    //
+    // 如果将来某个上下文段要判 goal 工具（例如加一段「目标还能调 finish_goal 收尾」），
+    // 必须把真实值从 `run_exec` 逐层串下来，不得在这里继续写 `false`。
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, false, tool_limit);
     let mut builder = crate::system_prompt::ContextBuilder::new();
 
     // 技能段：门过了才列。技能清单与工具装配同一作用域（`skills::resolve_scope`）——

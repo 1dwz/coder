@@ -229,6 +229,25 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   轮次 / n-of-3 阻塞计数 / token 已用·预算·剩余，无参数、不改变状态，对齐 trae get_goal）。
   `goal_active` 在 `run_exec` 里读一次——goal 状态只在
   run 之间变化（supervise 在 finalize 推进），run 生命周期内恒定。
+- **目标轮里这两个工具越过两层白名单**（`2026-10-19` 修；判据唯一实现在
+  `tool_catalog::is_goal_tool`，早退在 `pipeline::Pipeline::check` 开头）：模式 `tools`
+  roster 与子代理类型 `tools` 都**不**裁它们。
+  缺陷形态（用户报「我用 minimal 开启目标，模型说没有 finish_goal」）：追加确实发生了，
+  但紧接着 `apply_pipeline` 用模式 roster 过滤，而 `preset::MINIMAL_TOOLS` 里没有这两个名字
+  → 它们被**静默裁掉**；执行期同一个 `Pipeline` 再拒一次。于是模型照目标提示词去调只会拿到
+  「不允许调用 finish_goal」，目标永远无法以 complete 收尾，只能烧到轮数上限判 failed。
+  判据是「目标完成出口不是能力」：roster 回答「这个工作方式能用哪些能力」，而汇报目标结局
+  是宿主强加的**协议动作**。豁免**只在 `goal_active` 为真时**生效（普通对话照旧被 roster 裁），
+  且**不溢出**到能力类工具。
+  `goal_active` 必须从 `build_tool_defs` → `apply_pipeline` → `Pipeline` 与
+  `run_exec` → `execute_tool_round` → `Pipeline` **两条链各自逐层传下来**（都做成必填参数，
+  不设默认值：漏传的后果就是上面那个缺陷，且不报错）。
+  `build_initial_context` 内传 `false` 是**有意**的：它只判 `use_skill` / `use_command` /
+  `mcp_reconnect` 这三个能力类工具，与 goal 工具不相交。
+  守卫：`pipeline.rs::goal工具在目标轮越过模式白名单` / `…越过子代理类型白名单`、
+  `tool_catalog.rs::goal工具名单与实际追加的定义一致`、
+  `agent/tests.rs::极简模式开启目标后finish_goal仍可下发并调用`（端到端：下发 + 执行 + 归档）、
+  `agent/tests.rs::普通对话不下发finish_goal`（反向）。
 - 前端分三层，**状态机 / 纯函数 / 视图分开**：
   - `goalCard.js`：纯函数（状态判定（含 blocked）/ **可恢复判据 `isGoalResumable`** /
     进度文案 / 标题措辞 `goalHeading` / 预算文案 `goalBudgetText` / blocked 卡副标题 / 输入校验 /

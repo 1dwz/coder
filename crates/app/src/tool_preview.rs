@@ -85,7 +85,10 @@ fn blocked_layer(mode: &RunMode, cwd: &str, name: &str) -> &'static str {
 /// - `mode`：主任务用本轮的运行模式；**子代理用的是它自己 run 行的模式列**
 ///   （`main.rs::make_subagent_runner` 建子 run 时写 `None` ⇒ `default`），
 ///   **父模式不传染**。这一点必须照实传，否则预览会显示一份被父模式裁剪过的假清单。
-/// - `goal_active`：只有「是某个活跃目标当前轮」的那次任务会追加 `finish_goal`。
+/// - `goal_active`：只有「是某个活跃目标当前轮」的那次任务会追加 `finish_goal` /
+///   `get_goal_status`，且那时它们**越过两层白名单**（目标完成出口不是能力，见
+///   [`crate::tool_catalog::is_goal_tool`]）。预览必须照实传，否则会显示一份
+///   「目标轮里 finish_goal 被模式拦下」的假清单。
 /// - `tool_limit`：子代理类型自己的 `tools`（空 = 不限制，见 [`crate::agents::Agent::restriction`]）。
 pub async fn preview(
     state: &AppState,
@@ -97,7 +100,7 @@ pub async fn preview(
 ) -> Preview {
     let (candidates, _skills, _commands) =
         crate::agent::assemble_tool_defs(state, cwd, allow_subagents, mode, goal_active).await;
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, goal_active, tool_limit);
     let mut allowed: Vec<serde_json::Value> = Vec::new();
     let mut blocked: Vec<serde_json::Value> = Vec::new();
     for d in &candidates {

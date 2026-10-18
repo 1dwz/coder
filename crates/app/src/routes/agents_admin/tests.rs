@@ -680,6 +680,7 @@ async fn 子代理白名单在下发与执行两侧都生效() {
         &mut defs,
         &cwd,
         &crate::run_mode::RunMode::Default,
+        false,
         Some(&limit),
     );
     let kept: Vec<String> = defs.into_iter().map(|d| d.name).collect();
@@ -703,6 +704,7 @@ async fn 子代理白名单在下发与执行两侧都生效() {
     let p = crate::tools::pipeline::Pipeline::new(
         &cwd,
         &crate::run_mode::RunMode::Default,
+        false,
         Some(&limit),
     );
     let denied = p.check("write_file", "write_file");
@@ -716,8 +718,12 @@ async fn 子代理白名单在下发与执行两侧都生效() {
     assert!(p.check("read_file", "read_file").allowed());
 
     // ③ 与模式层求交：模式也拦时，两层各自都能拒（谁先拒不影响结论）
-    let plan =
-        crate::tools::pipeline::Pipeline::new(&cwd, &crate::run_mode::RunMode::Plan, Some(&limit));
+    let plan = crate::tools::pipeline::Pipeline::new(
+        &cwd,
+        &crate::run_mode::RunMode::Plan,
+        false,
+        Some(&limit),
+    );
     assert!(!plan.check("write_file", "write_file").allowed());
 
     let _ = std::fs::remove_dir_all(&dir);

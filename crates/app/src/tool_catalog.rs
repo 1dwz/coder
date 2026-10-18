@@ -10,6 +10,10 @@ use crate::llm::ToolSchema;
 ///
 /// 判据用**工具定义本身**而不是字面量，改名不会让这里失配。
 ///
+/// 与 [`goal_tool_names`] 的分工：本函数是**恒开**的协议工具（不受任何白名单约束）；
+/// goal 工具是**条件性**的（只在目标轮追加，但追加后同样不被白名单约束）。两者不能合并：
+/// 合并后「普通对话不该有 finish_goal」这条就会被恒开名单默默带回来。
+///
 /// 历史：本函数原先住在 `tool_policy`（项目级工具开关）。该子系统已整份删除，
 /// 但它表达的是「内置工具集合」这一事实，与开关无关，故迁到本模块——
 /// 它现在被两处共用：模式的 `tools` 白名单校验（`routes::modes_admin`）与前端目录分组。
@@ -18,6 +22,39 @@ pub fn protocol_names() -> Vec<String> {
         crate::plan::tool_def_def().name,
         crate::finish::tool_def_def().name,
     ]
+}
+
+/// **长期目标（goal）协议工具**的唯一名单：`finish_goal` + `get_goal_status`。
+///
+/// 与 [`protocol_names`] 的区别是**条件性**：它们只在「本 run 是某个活跃目标的当前轮」时
+/// 追加（[`append_conditional_defs`] 的 `goal_active`）。但一旦本 run 是目标轮，它们就
+/// **不受任何白名单裁剪**（见 [`is_goal_tool`]）。
+///
+/// 名字从各工具定义取，不写死字面量：改名时这里自动跟随，不会两边漂移。
+pub fn goal_tool_names() -> Vec<String> {
+    vec![
+        crate::goal::TOOL_NAME.to_string(),
+        crate::goal::STATUS_TOOL_NAME.to_string(),
+    ]
+}
+
+/// 该名是不是 goal 协议工具（[`goal_tool_names`] 的逐个判据，**唯一实现**）。
+///
+/// 为什么要让它们越过白名单管辖：目标一旦开启，`finish_goal` 就是目标的**唯一完成出口**
+/// （`goal::goal_rules` 与三支目标提示词都这么要求模型）。模式 `tools` 白名单回答的是
+/// 「这个工作方式能用哪些能力」，而目标完成出口不是能力、是**宿主强加的协议动作**——
+/// 用 `minimal`（roster 里没有它）开启目标时，模型照提示词去调只会拿到「不允许调用
+/// finish_goal」，于是目标永远无法以 complete 收尾，只能烧到轮数上限判 failed。
+/// 这正是「工具追加了、又被门禁裁掉」的静默形态：提示词与下发的 tools 自相矛盾。
+///
+/// 子代理类型白名单同理（见 `tools::pipeline::Pipeline::check`）：它同样回答「能对外部世界
+/// 做什么」，不是「能不能汇报目标结局」。
+///
+/// **只在 goal 轮生效**：`Pipeline` 必须由调用方显式声明 `goal_active`（见
+/// `Pipeline::new` 的入参），普通对话里这两个名字照旧被 roster 裁剪——否则任何模式都能
+/// 凭空看到一个用不上的「结束目标」。
+pub fn is_goal_tool(name: &str) -> bool {
+    goal_tool_names().iter().any(|n| n == name)
 }
 
 /// 该名是不是协议工具（[`protocol_names`] 的逐个判据）。
@@ -281,9 +318,14 @@ pub fn apply_pipeline(
     defs: &mut Vec<common::ToolDef>,
     cwd: &str,
     mode: &crate::run_mode::RunMode,
+    // 本 run 是否为某个活跃目标的当前轮：为真时 goal 协议工具越过白名单（见 [`is_goal_tool`]）。
+    //
+    // 做成**必填参数**而不是 `Pipeline` 的默认值：漏传的后果是「目标轮里 finish_goal 被
+    // 名单裁掉」——正是本函数存在的那次缺陷，且它不报错，只表现为「模型说它没有那个工具」。
+    goal_active: bool,
     tool_limit: Option<&[String]>,
 ) {
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, tool_limit);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, goal_active, tool_limit);
     let before = defs.len();
     defs.retain(|d| pipeline.check(&d.name, &d.name).allowed());
     if defs.len() != before {
@@ -309,8 +351,10 @@ pub fn apply_pipeline(
 /// - `mcp_reconnect`：恒追加（用于开发/调试 MCP 时自救）。
 /// - `update_plan`：恒追加，负责结构化任务计划。
 /// - `finish_task`：恒追加，模型必须显式调用才能结束任务。
-/// - `finish_goal`：**仅当本 run 是某个活跃目标的当前轮时追加**（`goal_active`）。
-///   普通对话里出现它只会诱导模型调用一个注定失败的协议工具。
+/// - `finish_goal` / `get_goal_status`：**仅当本 run 是某个活跃目标的当前轮时追加**
+///   （`goal_active`），且追加之后**不被白名单裁剪**——它们越过模式 roster 与子代理类型
+///   白名单（见 [`is_goal_tool`]）。普通对话里出现它们只会诱导模型调用一个注定失败的
+///   协议工具。
 pub fn append_conditional_defs(
     defs: &mut Vec<common::ToolDef>,
     skills: &[String],
@@ -512,11 +556,11 @@ mod tests {
         // 默认模式：集合必须逐字不变（不得因为新增门禁而少发任何一个工具）
         let mut base = defs();
         let expect = names(&base);
-        apply_pipeline(&mut base, "", &RunMode::Default, None);
+        apply_pipeline(&mut base, "", &RunMode::Default, false, None);
         assert_eq!(names(&base), expect, "默认模式不得改动工具集合");
 
         let mut d = defs();
-        apply_pipeline(&mut d, "", &RunMode::Plan, None);
+        apply_pipeline(&mut d, "", &RunMode::Plan, false, None);
         let kept = names(&d);
         for banned in [
             "write_file",
@@ -582,7 +626,7 @@ mod tests {
             def("mcp__github__search_code"),
             def("ex__plugin__do_it"),
         ];
-        apply_pipeline(&mut d, cwd, &mode, None);
+        apply_pipeline(&mut d, cwd, &mode, false, None);
         let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         let has = |n: &str| kept.iter().any(|x| x == n);
         // roster 是**绝对白名单**：名单内保留，其余（含协议工具与外部工具）全剔
@@ -647,7 +691,7 @@ mod tests {
             def("ex__demo__echo"),
             def("finish_task"),
         ];
-        apply_pipeline(&mut d, cwd, &mode, None);
+        apply_pipeline(&mut d, cwd, &mode, false, None);
         let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         let has = |n: &str| kept.iter().any(|x| x == n);
 
@@ -672,6 +716,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// **goal 工具的名单只有一处来源**（`goal_tool_names`）：它必须与 `append_conditional_defs`
+    /// 实际追加的那两个定义逐字一致。
+    ///
+    /// 为什么需要这条：`goal_tool_names` 里写错一个字，`is_goal_tool` 就再也认不出真实工具名，
+    /// 于是目标轮里的 `finish_goal` 又被 roster 静默裁掉——退回用户报的那个缺陷。
+    /// 而下游所有断言都只断言「finish_goal 在不在」，写得守它的是同一批字面量。
+    ///
+    /// 反向对照：把 `goal_tool_names` 里的 `STATUS_TOOL_NAME` 换成 `"get_goal"` 即红。
+    #[test]
+    fn goal工具名单与实际追加的定义一致() {
+        let mut defs = vec![];
+        append_conditional_defs(&mut defs, &[], &[], false, false, true);
+        let mut appended: Vec<String> = defs
+            .into_iter()
+            .map(|d| d.name)
+            .filter(|n| crate::tool_catalog::is_goal_tool(n))
+            .collect();
+        appended.sort();
+        let mut declared = crate::tool_catalog::goal_tool_names();
+        declared.sort();
+        assert_eq!(
+            appended, declared,
+            "is_goal_tool 认不出的名字会被白名单静默裁掉，两处必须同源"
+        );
+        // 与恒开协议工具**不重叠**：重叠会让「普通对话不得下发 goal 工具」失效。
+        for n in crate::tool_catalog::goal_tool_names() {
+            assert!(
+                !crate::tool_catalog::is_protocol(&n),
+                "{n} 不得同时是恒开协议工具"
+            );
+        }
+    }
+
     /// 默认模式**集合逐字不变**：不得因为存在门禁就少发工具。
     #[test]
     fn 默认模式下集合不变() {
@@ -683,7 +760,7 @@ mod tests {
             def("mcp__github__search_code"),
         ];
         let expect: Vec<String> = d.iter().map(|x| x.name.clone()).collect();
-        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, None);
+        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, false, None);
         assert_eq!(d.into_iter().map(|x| x.name).collect::<Vec<_>>(), expect);
     }
 
@@ -703,7 +780,7 @@ mod tests {
             .into_iter()
             .map(|name| def(&name))
             .collect();
-        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, None);
+        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, false, None);
         let mut kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         kept.sort();
         let mut want = crate::tools::BuiltinTools::builtin_tool_names();
