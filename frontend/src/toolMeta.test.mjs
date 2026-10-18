@@ -1,6 +1,6 @@
 // 工具卡「中文标签」的覆盖契约：**每个内置工具都必须在 `TOOL_META` 里有条目**。
 //
-// 为什么需要（真实缺陷，见 specs/008-context-card-summary/bugs/tool-meta-missing-entries.md）：
+// 为什么需要（真实缺陷，2026-10-15）：
 // `ToolRow` 对 `TOOL_META` 缺项有**兜底**——回落后端工具名原文，因此漏登不报错、不崩，
 // 只是把 `search_code` / `use_command` / `mcp_reconnect` 显示成裸英文名；后两者还因为
 // `key` 缺失而连参数摘要都没有，用户看不到「加载了哪条命令」「连了哪个 server」。

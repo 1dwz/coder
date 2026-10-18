@@ -60,7 +60,8 @@
 
 ## 交付流程
 
-- **可观察的行为变更**走 `specify → plan → tasks → implement ⇄ converge`；产物落 `specs/NNN-短名/`。
+- **可观察的行为变更**走 `specify → plan → tasks → implement ⇄ converge`；施工期产物落 `specs/NNN-短名/`，
+  **收尾时必须把能长期复用的知识转写进 `.coder/memory/` 与 `.coder/rules/`，过程稿不常驻**（本仓 `specs/` 已清空）。
 - **缺陷修复**走「复现 → 定因 → 最小修复 → 验证原症状」；**没有复现证据不许改代码**。
 - **只回答一个问题**的走只读查证，给出带证据的结论。
 - 微改动（只落一处、不新增对外行为、一条命令可回退）可省 plan，但仍要短版 spec 与单条 tasks；

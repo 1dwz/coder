@@ -76,6 +76,10 @@ server 凭空消失，症状只能是 `call_by_full_name` 返回 `None`（本用
 - 写回：`persist_config` 序列化整份配置，字段自然保留；`config_eq` 把它算进「变更」——
   改 whenUse 判 changed（eager 会重连一次，与改任何字段同口径，**不为它开特例**）。
 - 上下文段按会话一次性注入：改 whenUse 只对**新会话**可见（既有会话不重写已注入的消息）。
+- **清单范围与排序不变**：只列 `enabled` 且当前未连接的 server，按名称排序（逐字节稳定）——
+  `whenUse` 不参与筛选、不参与排序，也不参与连接/超时/生命周期。
+- **写回不得丢字段**：`set_enabled` → `persist_config` 走整份序列化，键名保持 `whenUse`
+  （camelCase）；字段闭集之外的键静默忽略（这就是「写错名字看不出来」的根因）。
 - 排查「界面看不到提示」：先看字段名拼写，其余走 `.coder/rules/mcp配置字段.md` 的排查段。
 
 ## 合并与热重载实现

@@ -50,6 +50,21 @@
 - **判据唯一实现**：`refresh_surface`（刷新面 = 内置五份 ∪ adopted）/ `is_adoptable_template`
   （纳入形态门）/ `fetch_reason`（要不要下载，含「本地改过」与「上游也变了」的拆分）。
   `UPSTREAM_TEMPLATES` 语义收窄为「内置下限」，不再是刷新面全部。
+- **纳入形态门的四条判据**（`is_adoptable_template`，缺一即不纳入）：① 必须以 `.md` 结尾
+  （大小写敏感）；② 必须是单个路径段——不含 `/`、`\`、不含 `..`、不以 `.` 开头；
+  ③ 长度上限 128 字符；④ 不得与内置不可刷新文件同名（`UPSTREAM.json` / `README.md` / `LICENSE`）
+  ——否则一次目录误报就能把出处记录本身覆盖掉。上游 `templates/` 顶层实测混着 `commands`（目录）
+  与 `vscode-settings.json`（非 md），两者都被这条门挡住。
+- **不引入 GitHub token**（有意为之，非目标）：所有探测都走 `github.com` 网页面
+  （`tree-commit-info` 与 `releases/latest` 的 302），**不消耗 API 配额**；
+  `api.github.com` 那 60/h 未认证配额在本机实测已被别的进程用尽。
+- **探测用独立客户端，不共享 `state.http`**：`Client::builder().redirect(Policy::none())`
+  ——必须**读** `Location` 而不跟随（`llm::build_client()` 默认跟随重定向）。
+  也不把重定向策略改到共享 client 上（那会改掉 LLM 侧的语义）。
+- **桩服务器测这组行为**：`TcpListener::bind("127.0.0.1:0")` + `axum::Router` + `axum::serve`
+  进程内桩（既有先例：`llm/tests.rs` / `plugins/tests.rs` / `agent/tests.rs`），
+  桩 `/api/tree-commit-info/<path>`、`/releases/latest`（302）、`/<ref>/<rel>`（文件正文）
+  三类路由，基址可注入 ⇒ 能断言请求次数、`If-None-Match` 头、以及「304 时一次文件 GET 都没发」。
 - **`drift_unknown` 是「不知道」而不是「没问题」**：探测失败不判 `failed`、不阻塞逐文件同步、
   不进 `/api/health` 降级判据。它持续为 `true` 多半是 `tree-commit-info` 端点变了。
 - **人改过的文件永不被自动覆盖**：`apply_upstream` 的判据是「指纹与记账一致」；

@@ -1234,7 +1234,7 @@ enum ProbeOutcome {
 
 /// 探测上游 `templates/` 目录清单（`tree-commit-info`）：集合 + 逐文件指针 + 条件请求。
 ///
-/// # 为什么是它（2026-10-17 实测，见 `specs/017-*/research.md` R1/R2）
+/// # 为什么是它（2026-10-17 实测）
 ///
 /// - `commits/<ref>/templates.atom` **不能用**：对多级路径它退化成仓库级 feed
 ///   （`templates.atom` 与 `templates/commands.atom` 的 ETag 与条目列表逐条相同），

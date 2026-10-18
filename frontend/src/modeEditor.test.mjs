@@ -488,7 +488,7 @@ t('modesPayloadRows：缺 covered 字段（旧后端）不炸，按空处理', (
 // 这三处曾各写一份前缀字面量：`toolsCatalog.js`（分组）、`modeEditor.js`（白名单分类）、
 // `toolPreview.js`（来源前缀表）。副本的后果是改一处漏一处——实测把后端
 // `mcp::TOOL_PREFIX` 改成 `mcpns__`、`plugins::TOOL_PREFIX` 改成 `ext__`，
-// 三处前端测试**照旧全绿**（2026-10-15，见 specs/008-context-card-summary/bugs/）。
+// 三处前端测试**照旧全绿**（2026-10-15 实测；当时把这条记成「假护栏」）。
 // 现在唯一实现在 `toolsCatalog.js`（零 import 的叶子模块），其余两处必须**引用**它。
 //
 // 跨语言那半由 `toolPreview.test.mjs` 解析 Rust 源码把守；这里只守「副本不许长回来」。

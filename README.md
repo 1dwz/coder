@@ -86,7 +86,8 @@ frontend/                      React 前端（JS/JSX，**没有编译期标识�
 docs/                          面向人的文档；索引与分层职责见 docs/README.md
 .specify/                      本仓自己的 SDD 产物：memory/constitution.md（项目宪法，每轮注入）
                                + templates/（模板，项目拥有）
-specs/                         特性规范：spec.md / plan.md / tasks.md（本仓自己的）
+specs/                         特性规范过程稿（spec.md / plan.md / tasks.md）。**本仓已清空**：长期知识已转写进
+                                .coder/rules/ 与 .coder/memory/；内置 spec-kit 快照仍按同一目录结构产出
 .coder/rules/                  规则（祈使句，每轮注入）
 .coder/memory/                 跨会话事实缓存（提示词里只注入介绍行，正文按需读）；archive/ 存历史转录
 .coder/agents/                 本仓自定义子代理类型（如 reviewer）

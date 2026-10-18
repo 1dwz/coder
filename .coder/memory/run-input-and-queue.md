@@ -98,6 +98,23 @@ tool 行之后；反向对照：恢复锚定 → 顺序变 `[提问, 插入, 工
   **反向对照**（两条都实测过）：把 `pendingInsertMessage` 的 `pending` 改成 `inserted` →
   阶段用例红；把 `applyInputInserted` 的锚点改回 `copy[optimistic].insertAnchor` → 锚点用例红。
 - `mergePendingInputs` 给待生效项同时打 `mid_turn`（它们是**本轮之后**的上下文，见上条同一理由）。
+- **终态收尾的第三档判据：本轮插过东西就必须回拉 DB**（2026-10-15 修，用户报「插入的气泡位置不对，
+  多个移到最前面、或点停止后全部移到最后面」）。`streamFinalize.js::needsAuthoritativeReload(
+  terminalStatus, authoritativeText, hasMidTurn)` 里 `hasMidTurn` 恒优先返回 `true`，
+  与终态是 `done` / `error` / `cancelled` / `interrupted` 无关。
+  - **为什么必须回拉**：插入气泡在实时视图里靠 `insertAnchor` 钉位，但本地乐观气泡是
+    `setMessages((m) => [...m, newItem])`——**追加到数组末尾**；一旦 `busy` 变 false，
+    `threadPane` 就退出 blocks 分支改走 `delayed: decorated.map(...)`，**纯按数组顺序**渲染。
+    于是同一条气泡在终态后换了位置，而 DB 才是权威基准（`run_inputs` 行的真实位置）：
+    回拉走既有 `reloadSessionMessages`，与 F5 后逐项一致。
+  - 调用点在 `App.jsx::handleRunEnd`：`messagesRef.current.some((m) => m && m.mid_turn)`。
+    必须有 `messagesRef`（与 `blocksCountRef` 同一手法）——`handleRunEnd` 是普通函数，
+    闭包里的 `messages` 恒为订阅时那一份，读 state 永远拿不到本轮插入。
+  - 第三参缺省 `false` ⇒ **既有调用点行为不变**（不插入的回合不多发一次请求）。
+  - 护栏两条缺一不可：`streamFinalize.test.mjs` 的「本轮插过 → 四终态都要回拉」+ 负向的
+    「没插入时不多发请求」；`insertStage.test.mjs` 的**接线守卫**（`App.jsx` 调用点必须真的传
+    第三个实参，且该实参扫 `mid_turn`）——判据住在纯模块里、调用点在 App.jsx，
+    **漏传实参时判据永不生效而单测照旧全绿**，这是本仓反复出现的静默失效形态。
 - 终态 `applyFinalize` 清 `pending` 并置 `inserted`：`db::finish_run` 的终态事务会把未注入的
   `run_inputs` 补写成 `messages(kind='input')` 行再删副本——回合结束后库里它已是真实消息，
   不清就出现「实时说『等待生效』、F5 后说『已插入』」。

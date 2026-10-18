@@ -44,7 +44,7 @@ export function statusMeta(map, status) {
 /// （注释写明 `retry_run` / `run_status` / SSE 侧 `is_terminal` / `undo_run` 四处共用它）。
 /// 这里是一份**手工副本**，由 `taskStatus.test.mjs` 解析后端源码逐字比对——
 /// 不要靠注释维系（曾因此让一条名为「与后端口径一致」的断言变成假护栏：后端新增终态名时
-/// 它照旧全绿，详见 `specs/008-context-card-summary/bugs/fake-guard-terminal-status.md`）。
+/// 它照旧全绿（2026-10-15 实测；那正是一次假护栏）。
 export const TERMINAL_RUN_STATUSES = ['done', 'error', 'cancelled', 'interrupted']
 const TERMINAL = new Set(TERMINAL_RUN_STATUSES)
 export const isTerminalRun = (status) => TERMINAL.has(status)

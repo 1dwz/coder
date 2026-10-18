@@ -1088,6 +1088,10 @@ specs/NNN-短名/ 下的 research.md、data-model.md、contracts/、quickstart.m
 specs/NNN-短名/bugs/<短名>.md       缺陷修复的复现 / 根因 / 修复 / 验证记录
 ```
 
+**这些过程稿不必常驻**：本仓自己的 `specs/` 在收尾后已清空，能长期复用的结论（反直觉事实、
+唯一判据、护栏名字、踩过的坑）已转写进 `.coder/memory/` 的对应主题文件与 `.coder/rules/`。
+保留过程稿的工作区按同一口径处理：**删稿前先转写**，不留指向已删路径的引用。
+
 **细则与模板来自内置的 spec-kit 快照**（`https://github.com/github/spec-kit`，MIT 许可）：
 内置五份模板是**上游逐字快照**（上游新增的模板会被自动纳入，见下），`workflow.md` 与
 `commands/<阶段>.md` 是 coder 自写的操作细则。

@@ -80,7 +80,7 @@ const SummaryCard = React.memo(function SummaryCard({ msg }) {
 /// 摘要列出正文里**实际存在**的分段标题（判据与提取实现都在 `contextNotice.js`，
 /// 配 `contextCard.test.mjs` 守着）。**不要**退回「硬编码一份已知段名清单再 filter」的写法：
 /// 清单过期时只会静默少列几项，不报错也不变红——实测它停在 2026-10-11 之前，
-/// 摘要只覆盖了正文的 39%（详见 `specs/008-context-card-summary/bugs/`）。
+/// 摘要只覆盖了正文的 39%（当时的陈旧名字是「子代理协作 / 项目规则 / MCP 连接状态」）。
 const ContextCard = React.memo(function ContextCard({ parsed }) {
   const [open, setOpen] = useState(false)
   const sections = contextSectionTitles(parsed.body)

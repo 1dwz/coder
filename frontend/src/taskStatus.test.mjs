@@ -64,7 +64,6 @@ t('未知状态不算终态（保守：宁可不给重试按钮）', () => {
 //
 // 这段取代了原先那条**假护栏**（名为「终态判定与后端口径一致」，实际只是把同一份
 // 字面量又抄了一遍）：实测把后端 `is_terminal_status` 加上一个终态名后，它照旧全绿。
-// 详见 specs/008-context-card-summary/bugs/fake-guard-terminal-status.md。
 //
 // 做法与 `runChanges.test.mjs` / `storageStats.test.mjs` / `goalContract.test.mjs` 同源：
 // 解析 Rust 源码取真实集合，让不同步变成一条会 FAIL 的断言。
