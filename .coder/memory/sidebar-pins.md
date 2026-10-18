@@ -1,3 +1,6 @@
+---
+description: 侧栏工作区属性：置顶 / 别名 / 同名消歧 / 会话排序
+---
 # 侧栏工作区属性：置顶 / 别名 / 同名消歧 / 会话排序
 
 适用：`crates/app/src/pins.rs`、`crates/app/src/workspaces.rs`、`routes/mod.rs`、

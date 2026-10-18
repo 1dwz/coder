@@ -1,3 +1,6 @@
+---
+description: 数据库 schema 与回收策略
+---
 # 数据库 schema 与回收策略（SQLite）
 
 适用：`db/mod.rs`（`Db::open` 是唯一建库/迁移/回收入口）。

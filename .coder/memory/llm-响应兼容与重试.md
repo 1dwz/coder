@@ -1,3 +1,6 @@
+---
+description: LLM 响应兼容与自动重试
+---
 # LLM 响应兼容与自动重试
 
 适用条件：改 `crates/app/src/llm/mod.rs` 的响应解析/流式读取、`llm::LlmError` 分类、

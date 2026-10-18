@@ -1,3 +1,6 @@
+---
+description: 插件子系统（HTTP 插件）内部机制
+---
 # 插件子系统（HTTP 插件）内部机制
 
 > 与 MCP 的分工见内置规则「工程事实」（正文 = `crates/app/resources/rules/engineering-facts.md`，经 `{{project_context}}` 注入）。此处只记**内部实现细节与易错点**。

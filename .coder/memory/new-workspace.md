@@ -1,3 +1,6 @@
+---
+description: 新建工作区目录规则
+---
 # 新建工作区目录规则
 
 - `POST /api/new-workspace`（`routes/files.rs::new_workspace`）创建

@@ -1,3 +1,6 @@
+---
+description: MCP 内部机制与已装载 server
+---
 # MCP 内部机制与已装载 server
 
 路径、优先级、生效方式与字段闭集见内置规则「工程事实」（源：`crates/app/resources/rules/engineering-facts.md`）和 `.coder/rules/mcp配置字段.md`；

@@ -1,3 +1,6 @@
+---
+description: Pake 桌面壳（Coder.msi）的窗口尺寸与高 DPI
+---
 # Pake 桌面壳（Coder.msi）的窗口尺寸与高 DPI
 
 适用条件：改 `dist/pake/Coder.msi` 的打包参数、排查 Pake 壳的窗口尺寸/DPI 表现、

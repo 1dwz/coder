@@ -1,3 +1,6 @@
+---
+description: 运行中输入插入 与 任务队列
+---
 # 运行中输入插入 与 任务队列（实现事实）
 
 适用条件：改动 agent 循环边界、`run_inputs` / `run_queue` 表、`/api/runs/:id/input`、

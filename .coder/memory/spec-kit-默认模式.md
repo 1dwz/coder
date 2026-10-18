@@ -1,3 +1,6 @@
+---
+description: 默认模式（极简三层）与内置 spec-kit 快照
+---
 # 默认模式（极简三层）与内置 spec-kit 快照（SDD）
 
 适用条件：改动默认模式指令（`crates/app/resources/prompt/mode/default.md`）、内置 spec-kit 快照

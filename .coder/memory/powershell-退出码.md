@@ -1,3 +1,6 @@
+---
+description: PowerShell 退出码读取
+---
 # PowerShell 退出码读取（本机实测 2026-10-06，PS 7.6.6）
 
 ## 适用条件
