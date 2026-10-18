@@ -82,6 +82,10 @@ tool 行之后；反向对照：恢复锚定 → 顺序变 `[提问, 插入, 工
   旧实现从提交那一刻就打 `inserted`，于是这段**可能长达一整轮 LLM 请求**的等待期里，界面
   陈述的是一件尚未发生的事。`handleInsert` 现在只打 `pending: true`，`input_inserted` 分支
   才置 `inserted: true, pending: false`。
+- **上面两档只属于 `kind='input'`（用户自己插的话）**。后台任务结果回注（`kind='background_task'`）
+  虽然走**同一个注入点**，但三档统一渲染成折叠卡片（待生效档在卡片头部标「等待生效」），
+  不得退回这两档气泡——那会把宿主代写的结果说成用户插的话（2026-10-19 修，口径见
+  `任务管理子系统.md` 的「kind 有三个出口」条）。
 - **`insertAnchor` 必须在 `input_inserted` 那一刻取，不能取提交时**：两者之间隔着一整轮 LLM
   请求，那一轮产生的 block 在 DB 里排在插入消息**之前**（实测：请求角色序列
   `system,user,assistant,user,user`）。用旧锚点会让实时视图把这轮输出排在插入气泡**之后**，
@@ -140,8 +144,12 @@ tool 行之后；反向对照：恢复锚定 → 顺序变 `[提问, 插入, 工
   真实位置是散在整条时间线上的（idx 475/770/786/794/801）。
 
 修法（判据全部收敛到 `frontend/src/turnCut.js`，纯函数 + 单测，`threadPane` 只调它）：
-- `isMidTurnMessage`：`mid_turn`（内存态）与 `kind==='input'`（**DB 权威**）**同等对待**——
-  两个来源谁在场认谁；只认一个就会在另一半缺席的路径上丢身份。
+- `isMidTurnMessage`：`mid_turn`（内存态）与 `kind==='input'` / `kind==='background_task'`
+  （**DB 权威**）**同等对待**——三个来源谁在场认谁；只认一个就会在另一半缺席的路径上丢身份。
+  为什么 `background_task` 也算（2026-10-19 补）：后台任务回注与用户插入走**同一个轮边界注入点**
+  （`inject_pending_inputs`），它同样不是本轮提问。不跳过它 → F5 后切点前移到它之后，
+  而 blocks 从本轮第一个块开始编号 → 切点之前的工具行被**渲染两遍**（探针实测旧判据 end=4、
+  新判据 end=1）。**`kind='goal_round'` 不得算进来**：目标轮提示词就是本轮的 user 输入（切点本身）。
 - `historyEndIndex`：历史切点跳过插入行（否则截断其后输出）；切点之外的插入行
   若 `idx < end` 就交给 `decorated.slice`（DB 顺序即真实时间线，**不要挪**）。
 - `inferAnchorFromTools`：无 `insertAnchor` 时按「该插入行之前执行过几个工具」映射到
@@ -149,9 +157,11 @@ tool 行之后；反向对照：恢复锚定 → 顺序变 `[提问, 插入, 工
   （前者 DB 自增，后者 `run:<runId>:tool:<callId>`），但 DB 里每条 `role='tool'` 行与
   blocks 里每个 `type='tool'` 块一一对应且同序，工具序号是两者共用的时间线锚点。
 
-护栏：`frontend/src/turnCut.test.mjs`（16 例，已登记进 npm test）。三条 P1 反向对照都实测过：
-删 `|| m.kind === 'input'` → 切点用例红；把 `splitMidTurnMessages` 改成一律进 live → 红；
-把 `inferAnchorFromTools` 改成直接退末尾 → 红。浏览器实测修复后 5 条气泡回到 354/538/554/562/568。
+护栏：`frontend/src/turnCut.test.mjs`（19 例，已登记进 npm test）。反向对照逐条实测过（2026-10-19）：
+删 `|| m.kind === INPUT_KIND` → 切点用例红；删 `|| m.kind === BACKGROUND_TASK_KIND` →
+「后台任务回注行不得成为切点」红；把 `goal_round` 也加进去 → 防修过头那条红；
+把 `splitMidTurnMessages` 改成一律进 live → 红；把 `inferAnchorFromTools` 改成直接退末尾 → 红。
+浏览器实测修复后 5 条气泡回到 354/538/554/562/568。
 - `handleSend` 收到 409「已有任务在运行」时**自动降级为排队**，这是「依次提交多个任务」的主路径。
 - 输入区按钮：busy 时并列「插入(↩)」+「排队(≡)」+「停止」；空闲时「排队(≡)」+「发送」。
 

@@ -276,6 +276,18 @@ runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 �
 - **kind 必须跟随输入**（不得硬编码 `input`）：`run_inputs.kind` 与 `PendingInput.kind`
   一路带到 `inject_pending_inputs`。写死 `input` 会让前台把「系统回注的任务结果」
   陈述成「用户中途插入」——界面说一件不实的事。
+- **kind 有三个出口，共用同一回落判据** `db::resolve_message_kind`：轮边界注入
+  （`inject_pending_inputs`）、终态收尾补写（`Db::finish_run`）、以及「已提交未生效」的
+  历史回读（`routes::pending_run_inputs_json`）。少一个出口就少一种形态：实测回读那条
+  写死 `input` 时，同一条结果在待生效档是气泡、在已落库档是卡片。
+- **`input_inserted` 事件必须带 `kind`**：它是前端实时视图唯一的身份来源。事件不带 kind 时
+  前端只能无条件写 `kind:'input'`，于是实时渲染成插入气泡、F5 后由 DB 重建才变回卡片——
+  同一个事实两种形态，违反「流式期渲染必须与 F5 后一致」铁律。
+  护栏：`agent::tests::后台任务回注的kind贯通到落库与事件`。
+- **前端三档统一为卡片**（`messages.jsx` 的 `fromBgTask` 不再看 `pending`）：待生效档头部
+  标「等待生效」。`turnCut.js::isMidTurnMessage` 把 `background_task` 与 `input` 同等对待——
+  两者共用同一个轮边界注入点，不跳过它会让 F5 后历史切点前移、切点之前的工具行被
+  blocks 再渲染一遍（实测旧判据切点 4、新判据 1）。
 - **删会话级联**：`delete_session` 在取消 run **之前**调
   `kill_background_tasks_of_session`（按 `session_id` 精确匹配，不误杀别的会话）。
   顺序理由：先杀库会在 `kill` 触发的注入里查一个已不存在的会话，与「本来就没会话」
