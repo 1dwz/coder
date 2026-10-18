@@ -1,6 +1,9 @@
-# DESIGN-spec-kit：默认模式的规范驱动开发
+# DESIGN-spec-kit：内置 spec-kit 快照与规范驱动开发
 
-> **时效定位：现状描述**（描述当前实现与它的取舍）。
+> **时效定位：快照机制为现状描述；「改造默认模式」相关章节为历史记录。**
+> **2026-10-18 变更**：`default` 模式的系统指令已改回**极简三层**（角色 + 规则注入 + 环境注入），
+> **不再引用本快照**；快照改为「指令里引用了 `spec-kit` 就注入」的按需形态，当前没有任何内置模式引用它。
+> 因此 §2.1 关于「改造 `default`」的决策**已被推翻**（保留为历史记录），§2.2 起的**快照机制**仍为现状。
 > 可变的具体值（文件清单、常量、端点字段、测试用例数）以代码与 `.coder/memory/spec-kit-默认模式.md` 为准；
 > 使用者视角怎么用见 [`CONFIGURATION.md`](./CONFIGURATION.md) §2.9 末节。
 
@@ -23,6 +26,10 @@
 用户不选它就没有 SDD——那是「多了一个可选模式」，不是「默认模式走规范开发」。
 因此 `resources/prompt/mode/default.md` 整份重写为 SDD 指令，模式名、roster、`external`、
 会话锁定语义都不动（默认模式的**能力面**没有变化，变的只有工作方式）。
+
+> **历史记录（已被推翻）**：2026-10-18 起 `default.md` 改回**极简三层指令**、不再承载 SDD——
+> 用户要求「简化系统指令、移除 spec 驱动、默认模式指令 ≤10 行」。想走 SDD 的用户改为
+> 自建一个引用 `spec-kit` 的模式，宿主仍是「指令引用即注入」快照段。本节做法保留供追溯。
 
 ### 2.2 契约进 system，细则与模板留在快照里按需读
 
@@ -212,7 +219,7 @@ spec-kit 约定把项目宪法放在 `.specify/memory/constitution.md`。**但�
 | 探测源 | `github.com` 网页抓取面：`tree-commit-info/<ref>/templates`（集合 + 逐文件指针 + 条件请求）、`releases/latest`（302 的 `Location` = 版本号）；**不用** `api.github.com` |
 | 自动检查 | `main.rs::spawn_spec_kit_refresh` → `spec_kit::auto_refresh_if_due`（常驻任务 `spec_kit_refresh`，心跳 `AUTO_TICK_SECS`） |
 | 判据唯一实现 | `refresh_surface`（刷新面）/ `is_adoptable_template`（纳入门）/ `fetch_reason`（要不要下载） |
-| 指令 | `resources/prompt/mode/default.md`（默认模式 system 的第一部分） |
+| 指令 | 判据挂在**任意指令模板**上（引用 `spec-kit` 即注入，宿主不按模式名判定）；内置 `resources/prompt/mode/default.md` 自 2026-10-18 起为极简三层、**不再引用**，想用 SDD 的模式需自建指令并写引用 |
 | 首轮上下文 | 标题 `spec-kit 参考快照`，由 `agent::build_initial_context` 注入，门见 §2.5 |
 | 内置 pin | `UPSTREAM.json`（repo / ref / commit / upstream_version / license）——随版本发布，运行期不重写 |
 
@@ -270,7 +277,7 @@ spec-kit 约定把项目宪法放在 `.specify/memory/constitution.md`。**但�
 | `spec_kit::tests::改过的已采纳模板退出跟随` | 「不新增配置项也能退出跟随」：人改过的文件判成 `LocalModifiedUpstreamChanged`，跳过且如实报出 |
 | `spec_kit::tests::桩上一轮检查把读数与纳入跑通` | 端到端（本地 axum 桩）：读数齐全（版本号/清单指纹/逐文件指针）、自动纳入落盘、目录与非 md 不纳入、清单 304 时**零文件请求**、本地误删仍补回、上游消失只标 retired 不删本地、探测失败标 `drift_unknown` 且不清空既有指针、版本号失败不判 failed |
 | `spec_kit::tests::真实上游刷新可写盘`（`#[ignore]`） | 联网：全量拉一遍拿到 ETag；紧接着 `auto_refresh` **应全部命中 304**、不重写任何文件（也是重试参数的验收） |
-| `agent/tests.rs::默认模式走规范驱动开发且不波及其他模式` | 装配链：SDD 契约进 system、快照段进上下文，且 minimal / plan / 子代理的指令与上下文**都不得出现** `spec-kit` / `.specify/`；共享规则段同样不得混入 |
+| `agent/tests.rs::默认模式指令极简且不注入快照与命令段` | 装配链：默认模式 system 只含三层锚点（角色行 + `## 规则` + `## 环境`）且**不含** `spec-kit` / `.specify/`；默认与 minimal / plan / 子代理**都不得**注入快照段或命令清单段；共享规则段同样不得混入（反向对照：把 `default.md` 换回引用 `spec-kit` 的版本即红） |
 
 ## 7. 当时否掉的其它做法
 
@@ -297,10 +304,11 @@ spec-kit 约定把项目宪法放在 `.specify/memory/constitution.md`。**但�
 
 ### 8.2 决策：把「什么时候算做完 / 什么时候可以问」写成判据
 
-- 判据的**唯一出处**是模式指令（`resources/prompt/mode/default.md` 的「一次做到交付终态」一节）：
+- 判据的**唯一出处**是快照总纲 `workflow.md`（「一次做到交付终态」）与相关 `commands/*.md`：
   **交付终态**（产物 + 验证 + 未验证标注 + 提交）与**可问三类**（需求多解且选错代价高 / 破坏性授权 /
   同一目标多个等价方案且项目内证据无法判定）。「只读问答」不在三类里——它不是提问情形，
   而是**不走全流程**的任务类型（triage 的第三类），写在同节的末尾。
+  （该纪律曾写在 `default.md`；2026-10-18 默认模式改极简三层后，它随快照只对引用 `spec-kit` 的模式生效。）
 - `workflow.md`（总纲）与命令正文是**同口径展开**：总纲写明「阶段边界不设批准门」；
   命令正文只在最容易误停的几处（`specify` / `clarify` / `implement` / `converge` / `constitution`）
   就地提醒，**不重复定义**三类情形——11 份命令各抄一遍会让「同一要求住多处」，改一处必漏一处。
@@ -310,8 +318,8 @@ spec-kit 约定把项目宪法放在 `.specify/memory/constitution.md`。**但�
 
 ### 8.3 可核对面（不得过度声称）
 
-- 机械可核对：`spec_kit::tests::交付终态纪律在指令与细则里可核对`（关键词在场；删掉即红，
-  反向对照记录在 `specs/004-drive-to-done/tasks.md`）；去重门禁（`instructionDedup.test.mjs`）保证
-  新条款没有与 `AGENTS.md` / 宪法形成逐句重复。
+- 机械可核对：`spec_kit::tests::交付终态纪律在快照细则里可核对`（快照总纲与命令正文的关键词在场；
+  删掉即红，反向对照记录在 `specs/004-drive-to-done/tasks.md`）；去重门禁（`instructionDedup.test.mjs`）
+  保证新条款没有与 `AGENTS.md` / 宪法形成逐句重复。
 - **不可机械核对**：模型在真实会话里是否 100% 照做——这是提示词级承诺（与 §5 的「主动性」同一条边界），
   交付结论里按「未验证」如实标注。

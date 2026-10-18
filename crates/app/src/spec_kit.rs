@@ -1,4 +1,4 @@
-//! spec-kit 内置快照：默认模式「规范驱动开发（SDD）」所用的模板与流程细则。
+//! spec-kit 内置快照：规范驱动开发（SDD）流程所用的模板与流程细则。
 //!
 //! # 为什么需要它
 //!
@@ -1600,7 +1600,7 @@ pub fn context_section() -> String {
         .map(|name| name.trim_end_matches(".md").to_string())
         .collect();
     format!(
-        "默认模式的规范驱动开发用它的模板与流程细则（{pin_note}；{local_note}）。本机副本目录：`{dir}`。\n\
+        "规范驱动开发（SDD，spec-kit）用它的模板与流程细则（{pin_note}；{local_note}）。本机副本目录：`{dir}`。\n\
          - 产物骨架共 {template_count} 份模板{adopted_note}，都在 `{dir}/templates/`。\n\
          - 首次在本项目走 SDD：按 `{dir}/templates/constitution-template.md` 建 `.specify/memory/constitution.md`，\
          其余模板按同名文件建到 `.specify/templates/`，之后按项目实际填写——这些文件从此属于项目，宿主不再改它们。\n\
@@ -2109,39 +2109,30 @@ mod tests {
     fn 注入判据看模式指令() {
         assert!(wanted_in_context("细则见首轮上下文「spec-kit 参考快照」段"));
         assert!(!wanted_in_context("你是一名只读模式智能体，只查证不改动"));
-        // 真身也必须命中（默认模式指令就是这样引用的）。
-        assert!(wanted_in_context(include_str!(
-            "../resources/prompt/mode/default.md"
-        )));
+        // 内置默认模式指令已改成极简三层，不再引用快照——注入门挂在指令文本上，
+        // 因此模式名与渲染结果都不会让它放行。
+        assert!(
+            !wanted_in_context(include_str!("../resources/prompt/mode/default.md")),
+            "默认模式指令已不再引用快照，不得注入该段"
+        );
     }
 
-    /// 交付终态纪律：默认指令与细则必须同口径（用户明确要求的行为面的机械守护）。
+    /// 交付终态纪律：快照细则内部必须同口径（用户明确要求的行为面的机械守护）。
+    ///
+    /// 内置默认模式指令已改为极简三层、不再承载该纪律（也不再引用本快照），
+    /// 因此这里只守**快照细则内部**的一致性：总纲与最易误停的两条命令正文。
     ///
     /// 断言关键词而不是整句：措辞会随版本演进，**纪律本身**才是契约——
-    /// 「一次做到交付终态 / 阶段边界不设批准门 / 不得用正文反问把决定权交回 / 提问只走卡片」
-    /// 这四条里删掉任一处，该纪律就出现缺口（用户报的症状正是「半途停下来反问」）。
-    ///
-    /// 反向对照（已实测会红）：删掉 `default.md` 里的「交付终态」四字，第一条断言即红。
+    /// 「一次做到交付终态 / 阶段边界不设批准门 / 不得用正文反问把决定权交回」
+    /// 这几条里删掉任一处，该纪律就出现缺口（用户报的症状正是「半途停下来反问」）。
     #[test]
-    fn 交付终态纪律在指令与细则里可核对() {
-        let default_md = include_str!("../resources/prompt/mode/default.md");
-        for needle in [
-            "交付终态",
-            "人工批准门",
-            "需要我继续做",
-            "ask_user_question",
-        ] {
-            assert!(
-                default_md.contains(needle),
-                "默认指令缺交付纪律关键词「{needle}」——该纪律被删或改走了口径"
-            );
-        }
-        // 总纲与指令同口径（阶段边界、结束方式）。
+    fn 交付终态纪律在快照细则里可核对() {
+        // 总纲与命令正文同口径（阶段边界、结束方式）。
         let workflow = embedded("workflow.md").expect("workflow.md 必须在快照里");
         for needle in ["交付终态", "批准门", "要不要继续"] {
             assert!(
                 workflow.contains(needle),
-                "workflow.md 与指令不同口径，缺「{needle}」"
+                "workflow.md 缺交付纪律关键词「{needle}」"
             );
         }
         // 命令正文：最容易误停的两处各自写明（就地提醒，不重复定义判据）。

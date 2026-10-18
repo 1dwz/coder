@@ -50,7 +50,7 @@ crates/app/src/
   identity.rs                  外部身份与追加指令的加载（项目优先、全局兜底）
   resources/                   内置模板：prompt/mode|agent/*.md（每模式/类型完整提示词）、
                                rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取）、
-                               speckit/**（默认模式 SDD 用的 spec-kit 快照：上游模板 + 流程细则，
+                               speckit/**（SDD 流程用的 spec-kit 快照：上游模板 + 流程细则，按指令引用注入，
                                由首轮上下文给路径后按需读取），均 include_str! 编译期内嵌
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
   settings/ session_models.rs subagent_models.rs   模型配置与用途解析链、按会话/按类型选模型

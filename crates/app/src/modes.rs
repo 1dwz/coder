@@ -288,7 +288,8 @@ fn builtin() -> Vec<Mode> {
     vec![
         Mode {
             name: preset::DEFAULT.to_string(),
-            description: "规范驱动开发（spec-kit）：先规范、再计划、后实现，全能力（读写文件、执行命令、派发子代理）".to_string(),
+            description: "默认：全能力（读写文件、执行命令、派发子代理），指令极简、直接干活"
+                .to_string(),
             read_only: false,
             tools: None,
             external: true,

@@ -15,25 +15,21 @@
 //!
 //! # 未写占位符 = 补在正文之后
 //!
-//! 模板**只写第一部分**（角色定义，不写这两个占位符）是正常写法：缺失的那一段由宿主补在
-//! 正文之后，位置固定在最后一个 `</instructions>` 之内（没有该标签就接在结尾）。因此自定义
-//! 模式的作者不必手抄「事实」与「项目上下文」这两段；写了占位符则按他写的位置出现、且不再补第二次。
-//! 正文为空白 = 该模式不产生 system 内容，此时两段也不补（这是有意的：留空表示「不要指令」）。
+//! 模板**只写指令正文**（不写这两个占位符）是正常写法：缺失的那一段由宿主接在正文之后（结尾）。
+//! 因此自定义模式的作者不必手抄「事实」与「项目上下文」这两段；写了占位符则按他写的位置出现、
+//! 且不再补第二次。正文为空白 = 该模式不产生 system 内容，此时两段也不补（这是有意的：留空表示「不要指令」）。
 //!
-//! **无解析器、无 include 引擎、无嵌套**——只 `str::replace` 与一次尾部拼接，
-//! 编译期 `include_str!` 内嵌。
+//! **无容器标签、无解析器、无 include 引擎、无嵌套**——只 `str::replace` 与一次尾部拼接，
+//! 编译期 `include_str!` 内嵌。**指令就是纯文本**：历史上有过 `<instructions>` 包裹层，
+//! 已整份移除（它只是文字，不承载任何语义，却会漏进用户的编辑框与内置模板）。
 //!
 //! 判据用**原始模板**是否含占位符（不是替换后的文本）：项目上下文正文里出现 `{{env}}` 这类
 //! 字面（规则文件里就有）不得让宿主误判成「作者已指定位置」。
-//!
-//! 指令容器的闭合标签字面量与 [`CLOSE_TAG`] 同一份。
 
 /// 环境占位符。
 pub const ENV_PLACEHOLDER: &str = "{{env}}";
 /// 项目上下文占位符。
 pub const PROJECT_CONTEXT_PLACEHOLDER: &str = "{{project_context}}";
-/// 指令容器闭合标签：缺失占位符时补进来的两段落在它的**前面**。
-pub const CLOSE_TAG: &str = "</instructions>";
 
 /// 支持图片输入时环境段里的那一行：**能力 + 可执行做法**（能看就别说看不了）。
 const IMAGE_SUPPORTED_LINE: &str = "- 图片输入：支持 —— `read_file` 读图片会把图片作为多模态输入\
@@ -113,7 +109,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// 把模板中的 [`ENV_PLACEHOLDER`] 与 [`PROJECT_CONTEXT_PLACEHOLDER`] 替换为实际内容，
-/// 并把**模板没写占位符**的那一段补在正文之后（见模块文档）。
+/// 并把**模板没写占位符**的那一段接在正文之后（见模块文档）。
 ///
 /// 结果去首尾空白，保证同一输入逐字节稳定。模板整体为空白时返回空串（该模式不产生 system）。
 pub fn fill(template: &str, env: &str, project_context: &str) -> String {
@@ -136,20 +132,7 @@ pub fn fill(template: &str, env: &str, project_context: &str) -> String {
     if tail.trim().is_empty() {
         return body;
     }
-    insert_before_close_tag(&body, tail.trim())
-}
-
-/// 把 `tail` 接到 `body` 之后：`body` 里有 [`CLOSE_TAG`] 时补在**最后一个**该标签之前
-/// （附加段与角色定义同处一个指令容器，顺序恒为「正文在前、宿主补的两段在后」）。
-fn insert_before_close_tag(body: &str, tail: &str) -> String {
-    match body.rfind(CLOSE_TAG) {
-        Some(i) => {
-            let head = body[..i].trim_end();
-            let close = &body[i..];
-            format!("{head}\n\n{tail}\n{close}")
-        }
-        None => format!("{body}\n\n{tail}"),
-    }
+    format!("{body}\n\n{}", tail.trim())
 }
 
 #[cfg(test)]
@@ -158,8 +141,7 @@ mod tests {
 
     #[test]
     fn 替换两个占位符() {
-        let t =
-            "<instructions>\n你是谁\n{{env}}\n# 项目上下文\n{{project_context}}\n</instructions>";
+        let t = "你是谁\n{{env}}\n# 项目上下文\n{{project_context}}";
         let out = fill(t, "- 工作目录：D:/w", "规则内容");
         assert!(out.contains("- 工作目录：D:/w"));
         assert!(out.contains("规则内容"));
@@ -167,30 +149,36 @@ mod tests {
         assert!(!out.contains("{{project_context}}"));
     }
 
-    /// 只写角色定义（不写占位符）= 宿主把两段补在正文之后，落在指令容器内。
+    /// 只写指令正文（不写占位符）= 宿主把两段接在正文之后（结尾）：顺序恒为
+    /// 「指令在前、环境与项目上下文在后」，且**不加任何包裹标签**。
     ///
     /// 反向对照：把 `fill` 里的两段兜底去掉（回到「只 replace」），本用例即红。
     #[test]
     fn 未写占位符时补在正文之后() {
-        let t = "<instructions>\n你是复核员。\n\n# 模式专属规则\n- 只读。\n</instructions>";
+        let t = "你是复核员。\n\n# 模式专属规则\n- 只读。";
         let out = fill(t, "- 工作目录：D:/w", "规则内容");
-        let (role, env_at, ctx_at, close_at) = (
+        let (role, env_at, ctx_at) = (
             out.find("你是复核员").expect("角色定义必须在"),
             out.find("- 工作目录：D:/w").expect("环境段必须被补上"),
             out.find("规则内容").expect("项目上下文必须被补上"),
-            out.find(CLOSE_TAG).expect("容器闭合标签不得丢"),
         );
         assert!(
             role < env_at && env_at < ctx_at,
-            "顺序须为角色 → 环境 → 项目上下文"
+            "顺序须为指令 → 环境 → 项目上下文"
         );
-        assert!(ctx_at < close_at, "附加段须落在指令容器内");
-        assert_eq!(out.matches(CLOSE_TAG).count(), 1, "不得重复闭合标签");
+        assert!(
+            out.ends_with("规则内容"),
+            "补进来的两段必须落在正文之后: {out}"
+        );
+        assert!(
+            !out.contains("<instructions>") && !out.contains("</instructions>"),
+            "宿主不得再补任何包裹标签: {out}"
+        );
     }
 
-    /// 无 `</instructions>` 容器时直接接在结尾（不得丢正文，也不得多出分隔空行）。
+    /// 指令正文原样保留，两段接在结尾（不得丢正文，也不得多出分隔空行）。
     #[test]
-    fn 无容器时接在结尾() {
+    fn 两段接在结尾() {
         let out = fill("你是复核员。", "环境X", "上下文Y");
         assert_eq!(out, "你是复核员。\n\n环境X\n\n上下文Y");
     }
@@ -362,7 +350,7 @@ mod tests {
         ]
     }
 
-    /// 硬红线（取代旧四节常量的护栏）：内置模板与规则均非空、无反斜杠、无时间词。
+    /// 硬红线（取代旧四节常量的护栏）：内置模板与规则均非空、无反斜杠、无时间词、无包裹标签。
     #[test]
     fn 内置模板与规则无红线() {
         for (name, body) in builtin_templates() {
@@ -370,6 +358,10 @@ mod tests {
             assert!(
                 !body.contains('\\'),
                 "{name} 含反斜杠——Windows 路径一律写正斜杠"
+            );
+            assert!(
+                !body.contains("<instructions>") && !body.contains("</instructions>"),
+                "{name} 不得再用 <instructions> 包裹层（该标签已整份移除）"
             );
             for bad in ["当前时间", "今天", "2024-", "2025-", "2026-"] {
                 assert!(!body.contains(bad), "{name} 不得含时间词: {bad}");
