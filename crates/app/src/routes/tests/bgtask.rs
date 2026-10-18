@@ -106,6 +106,69 @@ async fn 删会话终止其后台任务且不影响其它会话() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 「已提交、轮边界未到」的后台任务回注，历史回读必须带上**真实 kind**。
+///
+/// 守的真缺陷（2026-10-19）：`pending_run_inputs_json` 把 kind 硬编码成 `input`，于是这段
+/// 窗口里 F5 拿到的是「⏳ 已提交，等待生效」插入气泡，而它落成消息后又变成卡片——
+/// 同一条内容两种身份，违反「流式期渲染必须与 F5 后一致」铁律。
+///
+/// 反向对照：把 `routes::pending_run_inputs_json` 的 kind 改回写死 `input` → 本用例红。
+#[tokio::test]
+async fn 待生效的后台任务回注带真实kind() {
+    let (state, dir) = crate::test_support::state("pending-bgtask-kind");
+    let s = state.db.create_session(&dir.to_string_lossy()).unwrap();
+    let run = state.db.create_run(&s.id, "任务", None, None).unwrap();
+    // request_input 只接受活跃 run（无 entry 时返回 Ok(None) 且不入库），故先注册
+    let _sink = state
+        .runs
+        .ensure_active(&run.id, &s.id)
+        .expect("注册 entry");
+    let text = "[后台任务结束] t1\n命令: echo hi\n状态: completed（退出码 0）\n";
+    state
+        .runs
+        .request_input(&run.id, text, None, Some("background_task"))
+        .unwrap()
+        .expect("活跃 run 应接受输入");
+
+    let app = super::super::router().with_state(state.clone());
+    let req = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/api/sessions/{}/messages?include_superseded=false",
+            s.id
+        ))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert!(resp.status().is_success(), "读历史应成功");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+    let pending = body["pending_inputs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("应有 pending_inputs 数组: {body}"));
+    assert_eq!(pending.len(), 1, "应回读到那条尚未落成消息的输入");
+    assert_eq!(
+        pending[0]["kind"], "background_task",
+        "kind 必须透出条目自带的那一份（写死 input 会让前端渲染成插入气泡）: {}",
+        pending[0]
+    );
+    assert_eq!(
+        pending[0]["pending"], true,
+        "尚未落成消息 → 仍须标 pending（前端据此说「等待生效」）"
+    );
+    assert!(
+        pending[0]["id"].as_i64().map(|v| v < 0).unwrap_or(false),
+        "id 必须是负值（不与真实消息 id 相撞）: {}",
+        pending[0]["id"]
+    );
+
+    state.runs.finish(&run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 删一个没有后台任务的会话：行为与今天一致（无副作用、不报错）。
 #[tokio::test]
 async fn 删无后台任务的会话无副作用() {

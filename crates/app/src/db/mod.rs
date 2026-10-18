@@ -110,6 +110,17 @@ pub const BACKGROUND_TASK_MESSAGE_KIND: &str = "background_task";
 /// （正文形状判据 = `goal::PROMPT_TITLE_PREFIX` + `goal::PROMPT_TITLE_MARK`）。
 pub const GOAL_ROUND_MESSAGE_KIND: &str = "goal_round";
 
+/// 补入输入落库时 `messages.kind` 的**唯一**回落判据：条目自带 kind 用它，否则按 `input`。
+///
+/// 为什么必须是函数而不是三处 `unwrap_or`：同一条输入要经过**三条**落库路径——轮边界注入
+/// （`agent::inject_pending_inputs`）、终态收尾补写（[`Db::finish_run`]）、以及「已提交未生效」
+/// 的历史回读（`routes::pending_run_inputs_json`）。各写一份回落时，只要有一处漏了
+/// `background_task`，界面就会在那条路径上把宿主回注的任务结果陈述成「用户中途插入」
+/// （实测：前两条都带 kind，只有回读那条硬编码 `input`，于是 F5 与实时视图分叉）。
+pub fn resolve_message_kind(kind: Option<&str>) -> &str {
+    kind.unwrap_or(INPUT_MESSAGE_KIND)
+}
+
 /// 每个会话保留的**工具图片**条数上限（超出的旧图回收 base64，保留文字说明）。
 ///
 /// 取值依据：一张全屏截图的 base64 实测 **3.75 MB**（PNG 2,815,871 字节；编码调优前是
@@ -1305,7 +1316,7 @@ impl Db {
             let ts = crate::clock::now_rfc3339();
             for (input_id, content, images, kind) in pending {
                 // kind 沿用条目自带的（未指定则退化为 `input`，与历史行为一致）。
-                let kind = kind.as_deref().unwrap_or(INPUT_MESSAGE_KIND);
+                let kind = resolve_message_kind(kind.as_deref());
                 tx.execute(
                     "INSERT INTO messages(session_id, role, content, images, kind, created_at)
                      VALUES(?1, 'user', ?2, ?3, ?4, ?5)",

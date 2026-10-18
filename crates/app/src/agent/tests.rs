@@ -1,6 +1,10 @@
 //! `agent` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被 1100 行测试淹没）。
 
 use super::*;
+// 以前靠 `use super::*` 从 `mod.rs` 的私有导入里间接拿到它；`mod.rs` 现在改用
+// `db::resolve_message_kind`（回落判据收为唯一实现），不再直接引这个常量，
+// 所以测试自己显式导入（不靠上一级的导入养本层的名字）。
+use crate::db::INPUT_MESSAGE_KIND;
 
 /// 造一个指向独立临时库的 `SharedState`（agent 测试共用，避免逐处复制同一段装配）。
 ///
@@ -2085,6 +2089,89 @@ async fn 补入消息注入后消息与id表仍等长() {
     let inputs = db.list_run_inputs(&run.id).unwrap();
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].message_id, Some(inserted.id));
+
+    state.runs.finish(&run.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 后台任务回注的 kind 必须**贯通到事件**：前端只认 `input_inserted.kind` 来分流卡片 / 气泡。
+///
+/// 守的真缺陷（2026-10-19）：旧事件不带 kind，前端 `applyInputInserted` 只能无条件写
+/// `kind:'input', inserted:true`，于是后台任务结果在**实时视图**里被渲染成「↩ 任务执行中插入」
+/// 气泡（把宿主代写的结果说成用户插的话），F5 后由 DB 重建才变回卡片——同一个事实两种形态。
+///
+/// 反向对照：删掉 `ChatEvent::InputInserted` 的 `kind` 字段（或写死 `input`）→ 本用例红。
+#[tokio::test]
+async fn 后台任务回注的kind贯通到落库与事件() {
+    let (state, dir) = crate::test_support::state("agent-inject-bg-kind");
+    let db = state.db.clone();
+    let session = db.create_session(&dir.to_string_lossy()).unwrap();
+    let sid = session.id.clone();
+    let run = db.create_run(&sid, "任务", None, None).unwrap();
+    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
+
+    let mut messages = vec![ChatMessage {
+        role: "system".into(),
+        content: Some("S".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }];
+    let mut msg_ids: Vec<Option<i64>> = vec![None];
+
+    let text = "[后台任务结束] t1\n命令: echo hi\n状态: completed（退出码 0）\n";
+    state
+        .runs
+        .request_input(
+            &run.id,
+            text,
+            None,
+            Some(crate::db::BACKGROUND_TASK_MESSAGE_KIND),
+        )
+        .unwrap()
+        .expect("活跃 run 应接受输入");
+
+    assert!(inject_pending_inputs(
+        &state,
+        &sid,
+        &dir.to_string_lossy(),
+        &crate::run_mode::RunMode::Default,
+        &sink,
+        &mut messages,
+        &mut msg_ids,
+    ));
+
+    // ① 落库的 kind 必须是 background_task（不得退化成 input）
+    let hist = db.load_history(&sid).unwrap();
+    let row = hist
+        .iter()
+        .find(|m| m.kind.as_deref() == Some(crate::db::BACKGROUND_TASK_MESSAGE_KIND))
+        .unwrap_or_else(|| {
+            panic!(
+                "应落库 kind=background_task；实际 kinds={:?}",
+                hist.iter().map(|m| m.kind.clone()).collect::<Vec<_>>()
+            )
+        });
+
+    // ② 事件必须带着同一个 kind：前端就靠它分流渲染
+    let events: Vec<serde_json::Value> = db
+        .list_run_events(&run.id, 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| serde_json::from_str(&e.payload).ok())
+        .collect();
+    let ev = events
+        .iter()
+        .find(|e| e["type"] == "input_inserted")
+        .expect("应有 input_inserted 事件");
+    assert_eq!(
+        ev["kind"], "background_task",
+        "事件必须带真实 kind，否则前端只能写死 input（实时视图与 F5 后分叉）: {ev}"
+    );
+    assert_eq!(
+        ev["message_id"], row.id,
+        "事件里的 message_id 必须指向那条落库行"
+    );
 
     state.runs.finish(&run.id);
     let _ = std::fs::remove_dir_all(&dir);

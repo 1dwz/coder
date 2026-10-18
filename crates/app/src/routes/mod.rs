@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::agent;
-use crate::db::INPUT_MESSAGE_KIND;
+use crate::db::resolve_message_kind;
 use crate::state::SharedState;
 
 /// 子代理类型定义读写端点（列表 / 详情 / 新建与编辑 / 删除），从本文件抽出：
@@ -605,7 +605,11 @@ fn pending_run_inputs_json(state: &SharedState, session_id: &str) -> Vec<serde_j
                 "role": "user",
                 "content": i.content,
                 "images": i.images,
-                "kind": INPUT_MESSAGE_KIND,
+                // kind 必须透出条目自带的那一份（后台任务回注 = `background_task`）。
+                // 旧实现在这里硬编码 `input`，于是「已提交、轮边界未到」这段窗口里 F5 拿到的
+                // 是「⏳ 待生效」插入气泡，而它落成消息后又变成卡片——同一条内容两种身份。
+                // 回落判据与另两条落库路径共用 [`resolve_message_kind`]（NULL → `input`）。
+                "kind": resolve_message_kind(i.kind.as_deref()),
                 // 已提交、待生效：前端据此显示「待生效」而非「执行中插入」。
                 "pending": true,
                 "created_at": i.created_at,

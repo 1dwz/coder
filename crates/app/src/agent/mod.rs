@@ -16,7 +16,7 @@
 //! - 溢出自恢复：LLM 返回 Overflow 或流中断错误时，强制压缩后重试（仅一次）
 
 use crate::context::{self, CompactionConfig};
-use crate::db::{NewMessage, INPUT_MESSAGE_KIND};
+use crate::db::NewMessage;
 use crate::llm::{
     ChatMessage, ImagePart, LlmConfig, LlmError, StreamEvent, TokenUsage, ToolSchema,
 };
@@ -2526,8 +2526,9 @@ fn inject_pending_inputs(
         // 上一轮输出之后、下一轮输出之前。既不会漂到任务末尾之后，也不会锚回首轮提问顶部。
         //
         // kind 由条目自带（`input` = 用户纠偏，`background_task` = 后台任务回注）；
-        // 未指定时退化为 `input`，与历史行为一致。
-        let kind = input.kind.as_deref().unwrap_or(INPUT_MESSAGE_KIND);
+        // 未指定时退化为 `input`，与历史行为一致。回落判据住在 `db::resolve_message_kind`，
+        // 与 `finish_run`、「待生效」回读三条路径共用（不得在此处再写一份 `unwrap_or`）。
+        let kind = crate::db::resolve_message_kind(input.kind.as_deref());
         let msg = state.db.insert_message(
             session_id,
             NewMessage {
@@ -2567,6 +2568,8 @@ fn inject_pending_inputs(
             input_id: input.id,
             content: input.content.clone(),
             images: input.images.clone(),
+            // 与上面落库用的 kind 同源：前端据此分流渲染（卡片 / 插入气泡）。
+            kind: kind.to_string(),
         }) {
             return false;
         }
