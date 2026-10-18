@@ -122,6 +122,11 @@ t('接线：threadPane 必须用这份纯函数，不得再内联判据', () => 
   assert.match(pane, /splitMidTurnMessages\(messages, end\)/, '落位拆分必须走纯函数（否则两处判据会漂移）')
   // 不得再内联 `!m.mid_turn` 这类判据（它是本次缺陷的原始写法）
   assert.doesNotMatch(pane, /!m\.mid_turn/, 'threadPane 不得再内联 mid_turn 判据')
+  // 每条插入行的锚点必须**只解一次**并缓存：下面的 `midsAfter(n)` 会对每个 block 位置各过滤
+  // 一遍，不缓存就会在每次渲染里重复跑 `inferAnchorFromTools`（内部 `indexOf` 扫整份 messages），
+  // 流式期间每帧重渲染 → 长会话卡顿（推断路径只在 F5 / 切会话后无 `insertAnchor` 时才走）。
+  // 反向对照：删掉 `anchorCache` 那两行、退回每次现算 → 本条红。
+  assert.match(pane, /const anchorCache = new Map\(\)/, '锚点推断必须按每条消息缓存一次')
 })
 
 t('【P1】splitMidTurnMessages：历史区间内的插入行不得被扔到末尾', () => {

@@ -4,6 +4,7 @@
 // 这两个判据原先内联在 App.jsx 的三个提交入口里（发送 / 运行中插入 / 排队），
 // 三处必须同口径，而此前**没有任何测试**看着它们。
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import { composeSubmitContent, hasSubmittableInput, stripGoalTrigger } from './composerInput.js'
 
@@ -99,6 +100,18 @@ t('stripGoalTrigger：只摘 /goal 命令词，其余文本原样保留', () => 
   assert.equal(stripGoalTrigger(''), '')
   assert.equal(stripGoalTrigger(null), '')
   assert.equal(stripGoalTrigger(undefined), '')
+})
+
+// 接线：超长粘贴落盘失败时不得丢内容。
+//
+// 缺陷（2026-10-18）：`composer.jsx` 的 onPaste 在**同步阶段**无条件 `preventDefault()`
+// （浏览器默认粘贴只能在同步阶段拦下），却不看 `saveLargePaste` 的返回值。后端重启窗口 /
+// 网络失败时落盘失败：那段长文本既没进附件、也没进输入框 → 直接丢失（只留一条错误横幅）。
+// 反向对照：删掉 `.then((ok) => …)` 那半段（退回只调 `saveLargePaste(text)`）→ 本条红。
+t('接线：超长粘贴必须消费落盘结果，失败时把文本放回输入框', () => {
+  const comp = readFileSync(new URL('./composer.jsx', import.meta.url), 'utf8')
+  assert.match(comp, /Promise\.resolve\(saveLargePaste\(text\)\)\.then\(/, '必须等待落盘结果')
+  assert.match(comp, /setInput\(\(prev\) => \(prev \?/, '失败回退：必须把文本并回输入框')
 })
 
 await runCases(cases)

@@ -844,4 +844,31 @@ t('navBadgeCount：入参缺失不抛', () => {
   assert.equal(navBadgeCount('modes'), null)
 })
 
+// 接线：引用清单 / 失效引用必须传入**由 settings 派生的草稿**，不得传 `null`。
+//
+// 缺陷（2026-10-18）：`purposeRows` 的 `bound` 只从 draft 取，而两个调用点都传了 `null`
+// ⇒ 每行 `bound` 都是空串 ⇒ `usageByModel` / `danglingBindings` 恒空：模型卡不显示
+// 「被 N 处引用」、删除按钮失去「仍有引用」警告、失效引用区永不渲染。
+// 上面那些纯函数单测永远是绿的——它们测的是「传对草稿时算得对」，拦不住「调用点传错」。
+// 反向对照：把任一处改回 `purposeRows(..., null)` → 本条红。
+t('接线：引用计数必须传 settings 派生草稿（不得传 null）', () => {
+  const panel = readFileSync(new URL('./settingsModelPanel.jsx', import.meta.url), 'utf8')
+  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  const nullDraft = /purposeRows\([^)]*,\s*null\s*\)/
+  assert.ok(!nullDraft.test(panel), 'settingsModelPanel 不得用 null 草稿调 purposeRows')
+  assert.ok(!nullDraft.test(app), 'App 不得用 null 草稿调 purposeRows')
+  assert.match(
+    panel,
+    /purposeRows\(settings\.model_purposes, settings\.llm_models, bindings\)/,
+    '必须传入 draftFromSettings 派生的绑定',
+  )
+  assert.match(
+    app,
+    /purposeRows\(settings\?\.model_purposes, settings\?\.llm_models, draftFromSettings\(settings\)\)/,
+    'App 也必须传派生草稿',
+  )
+  // 前提：绑定由 settings 派生，而不是另一份可能过期的真值
+  assert.match(panel, /const bindings = draftFromSettings\(settings\)/, 'bindings 必须由 settings 派生')
+})
+
 await runCases(cases)

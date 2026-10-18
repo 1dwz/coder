@@ -41,17 +41,18 @@ import { definitionNameConflict } from './definitionNames.js'
 /// 与「子代理」分区共用同一份名字判据（`definitionNames.js`）。后端的写侧事实：落点是
 /// **目标作用域**那一层，因此「另一层已有同名」是合法的本层新建（项目级覆盖全局），
 /// 只有**同层同名**才是覆盖、只有**内置名**才是硬拒（`PUT /api/modes/<内置名>` → 400）。
-/// 新建模式的**默认骨架**：只写指令的第一部分（角色声明 + 专属规则）。后两部分——工作目录/系统
-/// 与项目上下文（AGENTS.md + 规则）——由宿主补在正文之后（`prompt_render::fill` 的兜底），不要求
-/// 作者手抄两个占位符——这正是「指令框只写它是谁，其余由宿主接上」这条约定的可见形态。
-/// 直接保存也能跑（宿主会把后两部分接在 `</instructions>` 之前）。
+/// 新建模式的**默认骨架**：只写该模式的系统指令（角色声明 + 专属规则）。规则注入
+/// （AGENTS.md + 规则）与环境注入（工作目录 / 系统 / 模型）由宿主补在正文之后
+/// （`prompt_render::fill` 的兜底），不要求作者手抄两个占位符——这正是「指令框只写它是谁，
+/// 其余由宿主接上」这条约定的可见形态。直接保存也能跑。
+///
+/// **不得再包 `<instructions>` 之类的标签**：那只是纯文本，模型不认它，却会漏进用户的
+/// 编辑框（历史遗留，2026-10-18 整份移除）。
 export const NEW_MODE_PROMPT = [
-  '<instructions>',
   '你是 <模式名>，<一句话角色与风格>。',
   '',
   '# 模式专属规则',
   '- <该模式特有的纪律与工具边界>',
-  '</instructions>',
 ].join('\n')
 
 function NewModeForm({ modes, scope, canWriteProject, globalDir, onScopeChange, onSubmit, onCancel, busy }) {
@@ -205,11 +206,12 @@ function ModeReadOnlyView({ mode, globalDir }) {
         <div className="modes-ro-value">{toolsText}</div>
       </label>
       <label>
-        <span>系统提示词（指令的第一部分）</span>
+        <span>模式系统指令</span>
         <pre className="modes-ro-prompt">{mode.prompt || '（无）'}</pre>
       </label>
       <p className="hint">
-        这段是指令的第一部分（角色定义）；后两部分——工作目录/系统与项目上下文——由宿主接在正文之后。
+        上面这段就是该模式的系统指令；规则注入（AGENTS.md + 规则）与环境注入（工作目录 / 系统 / 模型）
+        对所有模式完全一致，由宿主补在正文之后。
       </p>
       <p className="hint">
         手写容器 <code>{`<工作区>/.coder/modes/${mode.name}/${'mode.md'}`}</code>（项目级）或
@@ -652,15 +654,16 @@ export function ModesSection({
                   )}
                 </EditorBlock>
 
-                {/* ⑤ 系统提示词：指令的**第一部分**（角色定义 + 专属规则）；工作目录/系统与
-                    项目上下文是后两部分，由宿主接在正文之后（`prompt_render::fill`）。
+                {/* ⑤ 模式系统指令：**只写这一段**（角色定义 + 专属规则）。它只替换内置模式的
+                    这段指令；规则注入（AGENTS.md + 规则）与环境注入（工作目录 / 系统 / 模型）
+                    对所有模式完全一致，由宿主补在正文之后（`prompt_render::fill`）。
                     写了 `{{env}}` / `{{project_context}}` 占位符就按作者指定的位置替换、不再补第二次。 */}
-                <EditorBlock title="系统提示词"
-                  hint="这里写指令的第一部分：角色定义（你是谁 + 专属规则）。后两部分——工作目录/系统，以及项目上下文（AGENTS.md + 规则）——由宿主补在正文之后，不必手抄；想在指定位置出现就写 {{env}} / {{project_context}} 占位符。">
+                <EditorBlock title="模式系统指令"
+                  hint="只写该模式的系统指令（角色定义 + 专属规则）：它只替换内置模式的这一段指令；规则注入（AGENTS.md + 规则）与环境注入（工作目录 / 系统 / 模型）对所有模式完全一致，由宿主补在正文之后——不必手抄，需要固定顺序时才写 {{env}} / {{project_context}}。">
                   <textarea
                     className="modes-prompt"
                     value={effectiveDraft.prompt}
-                    placeholder="指令的第一部分：角色定义（留空 = 该模式不产生 system 内容，后两部分也不注入）。"
+                    placeholder="该模式的系统指令（留空 = 该模式不产生 system 内容，规则与环境也不注入）。"
                     onChange={(e) => patchDraft({ prompt: e.target.value })}
                   />
                   <p className={`hint modes-tiny ${oversize ? 'modes-err' : ''}`}>

@@ -2894,7 +2894,11 @@ export default function App() {
   /// 一个模型当前的引用清单（用途标题列表）。列表卡上的「被 N 处引用」与编辑弹窗里
   /// 「改名会打断哪些用途」的提示必须**同源**，否则会出现「卡上说被 2 处引用、弹窗里说没人用」。
   /// 复用 `purposeRows` → `usageByModel`（与用途区同一份计算）。
-  const refsOfModel = (name) => usageByModel(purposeRows(settings?.model_purposes, settings?.llm_models, null)).get(name) || []
+  ///
+  /// 草稿**必须由 settings 派生**（`purposeRows` 的 `bound` 只从 draft 取）：传 `null` 会让
+  /// 每一行 `bound` 都是空串 ⇒ 引用清单恒空——删除模型时失去「仍有引用：…」的警告、改名弹窗
+  /// 也不再提示会打断谁（在用的模型可被静默删掉）。
+  const refsOfModel = (name) => usageByModel(purposeRows(settings?.model_purposes, settings?.llm_models, draftFromSettings(settings))).get(name) || []
 
   // ---- 模型弹窗（修改）----
   //

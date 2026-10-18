@@ -233,11 +233,20 @@ export function Composer({
               return
             }
             // 大文本粘贴：超过阈值 → 落盘为 .coder/tmp 临时文件并显示为文本附件，
-            // 不让长文本塞满输入框。落盘成功则阻止默认粘贴；失败回退默认行为。
+            // 不让长文本塞满输入框。
+            //
+            // **默认粘贴只能在同步阶段拦下**（浏览器在处理器返回后立即执行默认行为，而落盘是
+            // 异步的、不可能等结果再决定是否拦截）。因此是「先拦下，落盘失败再把文本放回输入框」：
+            // 旧实现拦下后不看返回值，落盘失败（后端重启窗口 / 网络错误）时这段长文本
+            // 既没进附件、也没进输入框——直接丢失。
             const text = e.clipboardData?.getData('text/plain') || ''
             if (text.length > PASTE_TO_FILE_CHARS) {
               e.preventDefault()
-              saveLargePaste(text)
+              Promise.resolve(saveLargePaste(text)).then((ok) => {
+                if (ok) return // 已落盘为附件：输入框保持干净
+                // 落盘失败（报错由宿主链路给出）：把内容还给输入框，等价于未拦截的默认粘贴
+                setInput((prev) => (prev ? `${prev}\n${text}` : text))
+              })
             }
           }}
         />

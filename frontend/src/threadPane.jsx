@@ -75,10 +75,18 @@ export function ThreadPane({
         // `midsTail` 堆到对话末尾——实测 5 条全挤在最后 5 个节点上，顺序是假的。
         // 这里按「该插入行之前执行过几个工具」把它映射回 blocks 里的对应位置
         // （见 `turnCut.js::inferAnchorFromTools`：两条来源的 id 不能互查，工具序号是共同锚点）。
+        //
+        // 每条插入行**只解一次**并缓存：下面的 `midsAfter(n)` 会对每个 block 位置各过滤一遍
+        // （n = 0..blocks.length），若不缓存，推断（`inferAnchorFromTools` 内部要 `indexOf`
+        // 扫整份 messages）就会在每次渲染里被重复执行 O(blocks) 次；流式期间每帧重渲染，
+        // 长会话会退化成明显的卡顿（推断路径只在 F5 / 切会话后无 `insertAnchor` 时才走）。
+        const anchorCache = new Map()
         const resolveAnchor = (m) => {
-          if (anchorValid(m)) return m.insertAnchor
-          const inferred = inferAnchorFromTools(messages, m, blocks)
-          return typeof inferred === 'number' ? inferred : null
+          if (anchorCache.has(m)) return anchorCache.get(m)
+          const a = anchorValid(m) ? m.insertAnchor : inferAnchorFromTools(messages, m, blocks)
+          const resolved = typeof a === 'number' ? a : null
+          anchorCache.set(m, resolved)
+          return resolved
         }
         const midsAfter = (n) => midsLive.filter((m) => resolveAnchor(m) === n)
         // 推断也失败（没有工具可锚）→ 末尾兜底，至少不丢内容

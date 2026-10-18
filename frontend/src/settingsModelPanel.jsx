@@ -1,19 +1,21 @@
 // 设置页「模型」分区：用途绑定 + 模型库 + 失效引用（自 App.jsx 抽出，2026-10-15）。
 //
 // 目标不是「一堆模型卡」，而是先回答「谁在用哪个模型」，再管模型本身。
-// 三块共用同一个真值：`purposeRows(settings.model_purposes, settings.llm_models, null)`
-// ——用途区与模型卡上的「被 N 处引用」必须同源，否则会出现自相矛盾的一屏。
+// 三块共用同一个真值：由 `settings` 派生的绑定草稿（`draftFromSettings`）——
+// 用途区与模型卡上的「被 N 处引用」必须同源，否则会出现自相矛盾的一屏。
 //
-// 传 `null` 作草稿：**不再有草稿**。每个改动都当场写回服务端（`putSettingsNow`，由宿主提供），
-// `settings` 就是已保存值，因此解析链直接按它算。
+// 草稿**必须由 settings 派生、不能传 `null`**：`purposeRows` 的 `bound` 只从 draft 取，
+// 传 `null` 会让每一行 `bound` 都是空串 ⇒ `usageByModel` / `danglingBindings` 恒空——
+// 模型卡不再显示「被 N 处引用」、删除按钮失去「仍有引用」警告、失效引用区永不渲染
+// （可静默删掉在用的默认模型）。`settings` 就是已保存值（改动当场写回服务端，没有未保存草稿）。
 import { PurposeSection, DanglingSection, ModelLibraryList } from './settingsCardsModel.jsx'
 import { purposeRows, draftFromSettings } from './settingsModel.js'
 
 export function SettingsModelPanel({
   settings, defaultModelName, pickPurposeModel, openModelDialog, removeModel, clearPurposeBinding,
 }) {
-  const rows = purposeRows(settings.model_purposes, settings.llm_models, null)
   const bindings = draftFromSettings(settings)
+  const rows = purposeRows(settings.model_purposes, settings.llm_models, bindings)
   return (
     <>
       <PurposeSection
