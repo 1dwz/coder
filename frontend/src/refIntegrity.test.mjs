@@ -380,6 +380,50 @@ register('⑦ CONFIGURATION.md 的空号声明与实际占用一致（手写清�
   assert.match(rule, /空号保留/, '规则里的「空号保留」句不见了——§号重编号的风险提示随之消失')
 })
 
+/**
+ * 判据 ⑧ 的文件集：模型会读的**散文文本**（记忆 / 规则 / 宪法 / 本仓 docs / 内置提示词与规则）。
+ *
+ * 为什么排除 `crates/app/resources/speckit/`：它是**上游产物**，`spec_kit.rs` 会自动
+ * 检查并覆盖更新（`templates/` 里的 `====` 分隔线与占位符成对重复是设计如此），
+ * 本仓改不了也不该管——把会自动被上游覆写的文件纳入本门禁，只会制造无法修复的红。
+ */
+const DUP_SCAN_FILES = [
+  ...MEM_FILES,
+  '.specify/memory/constitution.md',
+  ...DOC_FILES.filter((f) => !f.startsWith('docs/research/')),
+  ...walk('crates/app/resources/prompt', ['.md']),
+  ...walk('crates/app/resources/rules', ['.md']),
+]
+
+register('⑧ 同一文件里没有整行重复（编辑事故的残留）', () => {
+  // 为什么需要（2026-10-18 实测）：两处**整行重复**已潜伏多日且无任何报错——
+  //   · `.specify/memory/constitution.md` 第 V 条的「具体做法见 AGENTS.md…」写了两遍
+  //     （宪法**每轮注入**，冗余直接进提示词）；
+  //   · `docs/DESIGN-spec-kit.md` 的表格里同一行连着出现两次。
+  // 两处都是各自提交「一次就带进来」的（`git blame` 可查），说明这是**改文件时的常见事故**：
+  // 编辑工具把整段写了两遍，而 md 不报错、去重门禁只管**跨载体**（同文件内部不在它的射程内）。
+  const MIN = 12
+  const TRIVIAL = /^[-=_*|+`~#.\s]+$/
+  const bad = []
+  for (const f of DUP_SCAN_FILES) {
+    const abs = path.join(ROOT, f)
+    if (!existsSync(abs)) continue
+    const lines = readFileSync(abs, 'utf8').split(/\r?\n/).map((l) => l.trim())
+    for (let i = 1; i < lines.length; i++) {
+      const a = lines[i - 1]
+      if (!a || a !== lines[i]) continue
+      if (a.length < MIN || TRIVIAL.test(a)) continue
+      bad.push(`${f}:${i + 1}  重复上一行  ${a.slice(0, 56)}`)
+    }
+  }
+  assert.deepEqual(
+    bad,
+    [],
+    '同一文件里出现整行重复——多半是编辑事故（整段被写了两遍），删掉多余的一份。\n' +
+      '它不报错，还会随提示词/文档一路带下去（两条一致的旧文比一条更难发现）。\n  ' + bad.join('\n  '),
+  )
+})
+
 await runCases(cases)
 
 // 实测记录（2026-10-18，勿重复调查）：

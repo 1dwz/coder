@@ -261,7 +261,6 @@ spec-kit 约定把项目宪法放在 `.specify/memory/constitution.md`。**但�
 | `spec_kit::tests::注入判据看模式指令` | 引用即注入、不引用即不注入（含默认真身） |
 | `rules::tests::` 的六条宪法用例（采集/恒全量/frontmatter/优先级/零影响/顺序/二进制） | 项目宪法作为规则来源的契约，详见 §3 |
 | `agent/tests.rs::项目上下文提到快照不得让其他模式拿到快照段` | **判据只能是指令模板**：AGENTS.md / 工作区规则里提到 `spec-kit` 时 minimal 与子代理仍不得拿到快照段（线上 preview 实测的真实泄漏；反向对照：把判据改回渲染后的 system 即红） |
-| `agent/tests.rs::项目上下文提到快照不得让其他模式拿到快照段` | **判据只能是指令模板**：AGENTS.md / 工作区规则里提到 `spec-kit` 时 minimal 与子代理仍不得拿到快照段（线上 preview 实测的真实泄漏；反向对照：把判据改回渲染后的 system 即红） |
 | `spec_kit::tests::到期与退避判据` | 纯函数：从未检查→立即到期 / 满周期→到期 / 失败按次指数退避且封顶 / 时钟回拨不 panic |
 | `spec_kit::tests::自动检查不覆盖人改过的文件` | 自动化的**关键前提**：人改过的文件不被写、报进 `kept_modified`，但 ETag 仍更新、`sha` 不动（反向对照：去掉 `untouched` 判据即红） |
 | `spec_kit::tests::手工放入的文件不被覆盖` | 无记账的文件（人手工放入）同样保守对待 |
