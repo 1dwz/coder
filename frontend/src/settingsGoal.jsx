@@ -42,6 +42,21 @@ export function SettingsGoal({ settings, setSettings, putSettingsNow }) {
                 范围 1–500，默认 50。<b>开启目标时快照</b>，改这里不影响进行中的目标。
               </p>
 
+              <label>长期目标：轮级失败重试次数</label>
+              <input
+                type="number"
+                min={1}
+                max={20}
+                value={settings.goal_retry_attempts ?? 6}
+                onChange={(e) => setSettings({ ...settings, goal_retry_attempts: e.target.value === '' ? '' : Number(e.target.value) })}
+                onBlur={(e) => putSettingsNow({ goal_retry_attempts: e.target.value === '' ? '' : Number(e.target.value) })}
+              />
+              <p className="hint">
+                目标某一轮执行失败后用<b>同一张阶梯</b>排期重试（3s / 5s / 10s / 60s / 120s / 300s），
+                到点自动重开一轮且<b>不占轮数</b>；用尽才判失败。范围 1–20，默认 6（= 阶梯档数）。
+                <b>改这里对进行中的目标立即生效</b>（与轮数上限/预算的快照口径不同）。
+              </p>
+
               <label>长期目标：提问超时（秒）</label>
               <input
                 type="number"

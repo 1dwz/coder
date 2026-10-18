@@ -409,7 +409,10 @@ async fn 最近一次LLM调用进读数但不影响status() {
         "m-health",
         false,
         2,
-        Some(&crate::llm::LlmError::Server("上游抖动".into())),
+        Some(&crate::llm::LlmError::Server {
+            retry_after: None,
+            detail: "上游抖动".into(),
+        }),
     );
     let after = snapshot(&state).await;
     let last = &after["llm"]["last_call"];

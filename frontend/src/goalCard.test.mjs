@@ -603,4 +603,69 @@ t('【P1】切到/退出 Goal 模式不得吞掉输入框已有文本（只摘 /
   assert.match(app, /stripGoalTrigger/, 'App 必须真的调用它（不得自己写一份 replace）')
 })
 
+t('【P1】目标卡必须真的渲染「等待重试」行（否则后端写再多字段用户也看不见）', () => {
+  // 为什么需要这条：倒计时文案的正确性已由 `retryStatus.test.mjs` 钉住，但
+  // **纯函数对不代表界面会调它**。这类“写了但没接上”的缺陷在本仓出过多次，
+  // 而它的表现恰好是“后端字段都在、界面什么都没有”（不报错）。
+  //
+  // 反向对照（已实测）：把 `goalCard.jsx` 里两处 `{retry && ...}` 整段删掉 → 本条红。
+  const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
+  assert.match(
+    card,
+    /import \{ goalRetryLine, isGoalWaitingRetry \} from '\.\/retryStatus\.js'/,
+    '目标卡必须从唯一实现（retryStatus.js）取重试读数，不得自己拼文案',
+  )
+  assert.match(card, /const retry = waitingRetry \? goalRetryLine\(/, '必须调 goalRetryLine 算倒计时')
+  // 收起态与展开态两处都要有：收起是常态，看不到等于没实现。
+  // 匹配 `retry && (`（不要求紧跟 `{`）：收起态那处写成 `{!expanded && retry && (`，
+  // 写成 `\{retry` 就会漏数一处（本条初版正是因此变红）。
+  const hooks = card.match(/retry && \(/g) || []
+  assert.ok(
+    hooks.length >= 2,
+    `展开态与收起态都必须渲染重试行（实际 ${hooks.length} 处）`,
+  )
+  assert.match(card, /className=\{`gb-retry \$\{retry\.overdue \? 'overdue' : ''\}`\}/, '必须带 overdue 态（到期未被接手时不得假装正常）')
+  // 倒计时要真的每秒推进：没有 timer 就永远显示初值
+  assert.match(card, /setInterval\(\(\) => setNowMs\(Date\.now\(\)\), 1000\)/, '倒计时必须每秒推进')
+  assert.match(card, /if \(!waitingRetry\) return undefined/, '无重试时不得白跑计时器')
+  // 分母来自设置的展示值，必须在装配链上（App → threadPane → GoalSection → GoalBar）
+  const thread = stripComments(readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8'))
+  assert.match(thread, /goalRetryMax=\{goalRetryMax\}/, '线程区必须把上限透传下去')
+  const app = stripComments(readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'))
+  // 用**未去注释**的原文判这一条：`stripComments` 的块注释正则会被 JSX 里
+  // 不平衡的 `/*` 字样带偏（实测：同一段落被整块吃掉，导致假红）。
+  // 本判据的字面量只出现在代码里，不会与注释混淆。
+  const appRaw = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  assert.match(appRaw, /Number\(settings\?\.goal_retry_attempts\)/, '上限必须来自设置读数')
+})
+
+t('【P1】阶段条必须显示重试的具体次数（旧实现重试期没有任何事件）', () => {
+  // 用户报的原问题：「重试时界面一动不动，分不清在等上游还是卡死了」。
+  // 三处必须同时接上，缺一处就退化成“一行静态文案”：
+  //   ① App 收到 `retry` 事件→ 推阶段到 retrying + 记下读数；
+  //   ② 阶段条能接收详细文案并优先显示它；
+  //   ③ 兜底 tick 不得在重试期内把阶段改写回 thinking（那是长等待时的真实路径）。
+  //
+  // 反向对照（已实测）：把 `handleRunEvent` 里的 `if (ev.type === 'retry')` 整支删掉 →
+  // 后端用例（`重试期间向前端发出retry事件并最终成功`）仍绿而本条红——
+  // 这正是“事件发了、界面没接”的形态。
+  const app = stripComments(readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'))
+  assert.match(app, /if \(ev\.type === 'retry'\)/, '事件分发必须接住 retry')
+  assert.match(app, /setRunPhase\('retrying'\)/, '收到 retry 必须把阶段推过去')
+  assert.match(app, /retryUntilRef\.current = Date\.now\(\) \+ /, '必须记下截止时刻（否则 fallback tick 会立刻改写阶段）')
+  assert.match(
+    app,
+    /if \(retryUntilRef\.current && Date\.now\(\) < retryUntilRef\.current\)/,
+    '兜底 tick 必须避让重试等待期（否则 3s 后就被改成「正在思考」）',
+  )
+  const chip = stripComments(readFileSync(new URL('./settingsCards.jsx', import.meta.url), 'utf8'))
+  assert.match(chip, /retrying: '[^']+'/, 'PHASE_LABEL 必须有 retrying（不得自造第二份枚举）')
+  assert.match(chip, /WorkChip\(\{ phase, visible, retryText \}\)/, '阶段条必须能接收详细文案')
+  const thread = stripComments(readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8'))
+  assert.match(thread, /<WorkChip phase=\{phaseActive\} visible=\{activeEmpty\} retryText=\{retryText\} \/>/, '线程区必须把文案传给阶段条')
+  // 侧栏同一张枚举
+  const side = stripComments(readFileSync(new URL('./sidebar.jsx', import.meta.url), 'utf8'))
+  assert.match(side, /retrying: '[^']+'/, '侧栏相位文案必须含 retrying')
+})
+
 await runCases(cases)

@@ -2210,15 +2210,37 @@ async fn stream_round(
     budget: &mut compaction::RecoveryBudget,
 ) -> Option<(ChatMessage, Option<String>, Option<TokenUsage>)> {
     loop {
+        // 重试通知：每次重试即将开始时发一条 `retry` 事件。
+        //
+        // 为何走回调而不是让 agent 自己察觉：重试发生在**这一次调用内部**，
+        // 调用方只看到「失败」或「成功」，中间等了几次、等多久它不知道。
+        // 回调是同步的（`sink.emit` 只写一条事件 + 广播），不会堵住重试。
+        let on_retry = |n: &crate::llm::RetryNotice| {
+            let _ = sink.emit(&ChatEvent::Retry {
+                scope: "llm".into(),
+                attempt: n.attempt,
+                max_attempts: n.max_attempts,
+                delay_ms: n.delay_secs.saturating_mul(1000),
+                kind: n.kind.to_string(),
+                message: n.message.clone(),
+            });
+        };
         let stream_result = tokio::select! {
-            result = crate::llm::chat_stream_with_retry(&state.http, cfg, messages, schemas) => result,
+            result = crate::llm::chat_stream_with_retry_notified(
+                &state.http, cfg, messages, schemas, Some(&on_retry)
+            ) => result,
             _ = sink.cancelled_changed() => {
                 tracing::info!(run = %sink.run_id(), "任务在建立 LLM 请求时被取消");
                 return None;
             }
         };
         let mut rx = match stream_result {
-            Ok(rx) => rx,
+            Ok(rx) => {
+                // 重试过但最终建立了：重试等待期间写入的 `retrying` 相位必须当场复位，
+                // 否则首包到来之前的这一小段时间界面仍在说「等待重试」。
+                sink.set_phase("thinking");
+                rx
+            }
             Err(e) => {
                 let recovered = tokio::select! {
                     result = try_recover(state, cfg, session_id, messages, msg_ids, schemas, sink, budget, &e) => result,

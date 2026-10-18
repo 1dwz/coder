@@ -26,7 +26,19 @@ description: LLM 响应兼容与自动重试
 - 交付物是「半截 + 续写」**拼接后的全文**（`agent::run_exec` 的 `carry`）；只交付续写那一段 →
   刷新后正文从中间开始。
 - **`Incomplete` 的配额与抖动重试分开**（`RecoveryBudget::stream_continues` / `MAX_STREAM_CONTINUES = 3`
-  与 `retry_used` / `MAX_RETRIES = 3`），互不占用；追问续写另有一份 `continues_used` / `MAX_CONTINUES = 2`。
+  与 `retry_used`），互不占用；追问续写另有一份 `continues_used` / `MAX_CONTINUES = 2`。
+- **一次调用的重试 = 固定阶梯**（2026-10-19 改，旧实现是 2s/4s/8s + ±20% 抖动、最多 3 次）：
+  `RETRY_DELAYS_SECS = [3,5,10,60,120,300]`，**表长即次数**（`MAX_RETRIES` = 6，最多 7 次请求）；
+  单次等待 = `max(阶梯档位, 上游建议)` 并受 `MAX_RETRY_WAIT_SECS = 300` 封顶（否则「停止」要等上游给多久）。
+- **上游建议来自三个头，按最早到期取一个**（`retry_after_from_headers_at`）：`Retry-After`（秒或
+  HTTP-date）、`x-ratelimit-reset-after`（相对秒，向上取整）、`x-ratelimit-reset`（epoch 秒）。
+  **429 与 5xx 一视同仁**——旧实现 `500..=599 => Server(detail)` 把该头丢了，`503 + Retry-After` 不被尊重。
+- 重试等待实现**可替换**（`RetryWaitFn` + `OnceLock`，测试用 `noop_retry_wait`）：
+  但**不得改成 spawn 延时任务**——等待被 `stream_round` 的 `select!` 包着，
+  换成后台任务会让「停止」最长等满 300s。
+- 重试过程上报：`ChatEvent::Retry{scope,attempt,max_attempts,delay_ms,kind,message}`，
+  由 llm 层经回调抛出、agent 转 `sink.emit`；`runs.phase` 同期为 `retrying`。
+  前端只保留**最后一条**（重试是状态不是历史），阶段条文案在 `retryStatus.js::retryChipText`。
 - 追问次数用尽的三种情形（截断 / 只思考 / 未 finish）**必须以 error 收尾**，
   不得落到「按完成结束」那一支（那会把半截或空内容当交付物，status=done 却什么都看不到）。
 - **200 + 非 JSON 的兼容阶梯顺序**（`compat_reply_from_non_json`）：

@@ -98,9 +98,12 @@ pub const SETTING_ASK_TIMEOUT: &str = "ask_timeout_secs";
 pub const ASK_TIMEOUT_MIN_SECS: u64 = 10;
 pub const ASK_TIMEOUT_MAX_SECS: u64 = 24 * 3600;
 
-/// 连续失败容忍度：连续 N 轮 run 以 error 收尾即判 failed（首轮 error 会带着失败原因
-/// 续跑一次，让模型自己恢复——GLLA 的 bounded recovery 思路）。
-pub const MAX_CONSECUTIVE_ERRORS: u32 = 2;
+// 轮级失败的默认容忍度已改由阶梯排期决定（`DEFAULT_GOAL_RETRY_ATTEMPTS`）。
+//
+// 旧实现是「连续 2 轮 error 即 failed」（原 `MAX_CONSECUTIVE_ERRORS = 2`）：第 1 次失败带着
+// 失败原因续跑、第 2 次直接判死。那意味着一次上游抖动、一次网关抽风都可能把一个跑了
+// 十几轮的目标废掉——而它本来只需要等几分钟就能接上。现在改为按
+// `llm::RETRY_DELAYS_SECS` 排期到点再试，上限由设置 `goal_retry_attempts` 兜住。
 
 /// 草稿轮最多重试几次（模型探索完后**没调** `submit_goal_draft` 就收尾的情况）。
 ///
@@ -199,6 +202,20 @@ pub struct Goal {
     /// 终态原因（completed 时为 None）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// 已排期的**轮级重试次数**（0 = 无待重试）。
+    ///
+    /// 与 `consecutive_errors` 的区别：那个是「连续失败了多少轮」（只用于判定），
+    /// 本字段是「第几次按阶梯排期重试」（决定下一档等多久、以及何时用尽）。
+    /// 两者分开存是必要的：一次成功推进会把两者都清零，但重试排期本身
+    /// 还会跨重启存在（`next_retry_at` 也得跟着活）。
+    pub retry_attempt: u32,
+    /// 下次该开新一轮的时刻（RFC3339）；NULL = 没有排期中的重试。
+    ///
+    /// 为何必须落库：`active` 目标在进程重启后必须能接着等（或到点立即续跑）。
+    /// 只靠内存计时的话，重启一次就等于把等待重置、或直接越限判死——
+    /// 而那正是「持久重试」与旧实现（当场续跑、两连击判死）的差别。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_retry_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -241,6 +258,8 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
             token_budget INTEGER NOT NULL DEFAULT 0,
             tokens_used INTEGER NOT NULL DEFAULT 0,
             usage_since TEXT,
+            retry_attempt INTEGER NOT NULL DEFAULT 0,
+            next_retry_at TEXT,
             stop_reason TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -270,6 +289,10 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
         "ALTER TABLE goals ADD COLUMN raw_request TEXT",
         "ALTER TABLE goals ADD COLUMN draft_approved INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE goals ADD COLUMN draft_rounds INTEGER NOT NULL DEFAULT 0",
+        // 轮级持久重试（2026-10-19）引入：阶梯排期与到期时刻。
+        // 旧库这两列为 NULL/0 ⇒ 视为「没有待重试」，与旧行为兼容。
+        "ALTER TABLE goals ADD COLUMN retry_attempt INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE goals ADD COLUMN next_retry_at TEXT",
     ] {
         if let Err(e) = db.lock()?.execute_batch(ddl) {
             if !e.to_string().contains("duplicate column name") {
@@ -344,8 +367,8 @@ pub fn is_current_goal_round(db: &Db, session_id: &str, run_id: &str) -> bool {
 const GOAL_COLS: &str = "id, session_id, objective, status, turns, max_turns, \
                          consecutive_errors, current_run_id, finish_claimed, finish_outcome, \
                          blocked_count, last_blocker, report, token_budget, tokens_used, \
-                         usage_since, raw_request, draft_approved, draft_rounds, stop_reason, \
-                         created_at, updated_at, finished_at";
+                         usage_since, raw_request, draft_approved, draft_rounds, retry_attempt, \
+                         next_retry_at, stop_reason, created_at, updated_at, finished_at";
 
 fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
     Ok(Goal {
@@ -368,10 +391,12 @@ fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         raw_request: r.get(16)?,
         draft_approved: r.get(17)?,
         draft_rounds: r.get::<_, i64>(18)? as u32,
-        stop_reason: r.get(19)?,
-        created_at: r.get(20)?,
-        updated_at: r.get(21)?,
-        finished_at: r.get(22)?,
+        retry_attempt: r.get::<_, i64>(19)? as u32,
+        next_retry_at: r.get(20)?,
+        stop_reason: r.get(21)?,
+        created_at: r.get(22)?,
+        updated_at: r.get(23)?,
+        finished_at: r.get(24)?,
     })
 }
 
@@ -499,8 +524,8 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
         "UPDATE goals SET status=?2, turns=?3, max_turns=?4, consecutive_errors=?5, \
          current_run_id=?6, finish_claimed=?7, finish_outcome=?8, blocked_count=?9, \
          last_blocker=?10, report=?11, token_budget=?12, tokens_used=?13, usage_since=?14, \
-         raw_request=?15, draft_approved=?16, draft_rounds=?17, stop_reason=?18, \
-         updated_at=?19, finished_at=?20 WHERE id=?1",
+         raw_request=?15, draft_approved=?16, draft_rounds=?17, retry_attempt=?18, \
+         next_retry_at=?19, stop_reason=?20, updated_at=?21, finished_at=?22 WHERE id=?1",
         rusqlite::params![
             g.id,
             g.status,
@@ -519,6 +544,8 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.raw_request,
             g.draft_approved,
             g.draft_rounds as i64,
+            g.retry_attempt as i64,
+            g.next_retry_at,
             g.stop_reason,
             g.updated_at,
             g.finished_at
@@ -552,6 +579,64 @@ fn db_delete_goal(db: &Db, id: &str) -> anyhow::Result<()> {
 fn setting_u64(db: &Db, key: &str, default: u64) -> u64 {
     let raw = db.get_setting(key).ok().flatten().unwrap_or_default();
     raw.trim().parse::<u64>().unwrap_or(default).max(1)
+}
+
+/// 轮级失败重试次数上限（默认 = 阶梯表长 6；设置键 `goal_retry_attempts`）。
+///
+/// 为何默认是表长：一次「调用内重试全用尽」的失败很罕见，而 goal 一轮往往含多次调用
+/// ——能承受 6 次**整轮**重试已经是极宽的范围，再大就等于永不放弃。
+/// 上限 20：再多也不会有收益（阶梯已到 300s 一档，20 次×5min ≈ 100 分钟）。
+pub const DEFAULT_GOAL_RETRY_ATTEMPTS: u32 = crate::llm::MAX_RETRIES;
+pub const SETTING_GOAL_RETRY_ATTEMPTS: &str = "goal_retry_attempts";
+pub const GOAL_RETRY_ATTEMPTS_LIMIT: u32 = 20;
+
+/// 读设置 `goal_retry_attempts`；缺失/非法/0 → 默认值。
+/// 钳制：至少 1（0 作为「不重试」会让本机制无法关闭地退回旧行为，那不是用户要的），
+/// 至多 [`GOAL_RETRY_ATTEMPTS_LIMIT`]。
+pub fn retry_attempts_setting(db: &Db) -> u32 {
+    let raw = db
+        .get_setting(SETTING_GOAL_RETRY_ATTEMPTS)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    match raw.trim().parse::<u32>() {
+        Ok(n) if n > 0 => n.min(GOAL_RETRY_ATTEMPTS_LIMIT),
+        _ => DEFAULT_GOAL_RETRY_ATTEMPTS,
+    }
+}
+
+/// 轮级重试的第 `attempt` 次（1 起）应等待的秒数——直接用 LLM 层的阶梯。
+///
+/// 为何复用同一张表而不是另定一套：用户看到的是同一个「重试」，两个层级
+/// 在两个屏上报不同的等待时长只会让人以为程序在糊弄。实现见
+/// [`crate::llm::RETRY_DELAYS_SECS`]（越界取最后一档）。
+pub fn retry_backoff_secs(attempt: u32) -> u64 {
+    crate::llm::retry_step_secs(attempt.saturating_sub(1))
+}
+
+/// 把一次 goal 轮失败排期成「到点再试」：写 `retry_attempt` 与 `next_retry_at`。
+///
+/// **不消耗 `turns`**：它不推进目标，只是一次失败后的等待。用尽时返回 `false`，
+/// 由调用方判 failed（这里不写终态：终态的唯一出口是 `finish_goal_state`）。
+fn schedule_retry(db: &Db, goal: &mut Goal) -> bool {
+    let limit = retry_attempts_setting(db);
+    let next = goal.retry_attempt + 1;
+    if next > limit {
+        return false;
+    }
+    let secs = retry_backoff_secs(next);
+    goal.retry_attempt = next;
+    goal.next_retry_at = Some(crate::clock::now_rfc3339_after_secs(secs));
+    true
+}
+
+/// 清掉排期（成功推进 / 取消 / 恢复 / 删目标 / 开新一轮时调用）。
+///
+/// 为何需要集中一个函数：清场点有五处，各写两行赋值必然会漏一处，
+/// 而漏掉的表现是「目标已经正常推进了，卡片却还在喊等待重试」——不报错。
+fn clear_retry(goal: &mut Goal) {
+    goal.retry_attempt = 0;
+    goal.next_retry_at = None;
 }
 
 /// 轮数上限（开启时刻读取；范围钳制在 1..=MAX_TURNS_LIMIT）。
@@ -1049,6 +1134,8 @@ pub fn start_with_budget(
         token_budget,
         tokens_used: 0,
         usage_since: None,
+        retry_attempt: 0,
+        next_retry_at: None,
         stop_reason: None,
         created_at: ts.clone(),
         updated_at: ts,
@@ -1138,10 +1225,16 @@ pub fn supervise(
         }
         "error" => {
             goal.consecutive_errors += 1;
-            if goal.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+            // 轮级失败不再「两连击即死」，而是按**同一阶梯「到点再试」**——
+            // 这就是「跨重启仍然生效的持久重试」：排期落库（`next_retry_at`），
+            // 由 `main.rs::spawn_goal_retry` 到期开下一轮；进程重启也不会弄丢等待。
+            //
+            // **不建 run、不增 turns**：这一轮的失败不算推进，等待期间也不占轮数。
+            // 占轮数的话「重试 6 次」会把 `max_turns` 吃光，等于换了个名字的判死。
+            if !schedule_retry(&state.db, &mut goal) {
                 let reason = format!(
-                    "连续 {} 轮执行失败，最后错误: {}",
-                    goal.consecutive_errors,
+                    "连续 {} 轮执行失败（轮级重试已用尽），最后错误: {}",
+                    goal.retry_attempt.max(goal.consecutive_errors),
                     last_error.unwrap_or("（未记录）")
                 );
                 finish_goal_state(state, &mut goal, STATUS_FAILED, Some(&reason));
@@ -1149,17 +1242,25 @@ pub fn supervise(
             }
             tracing::warn!(
                 goal = %goal.id,
-                errors = goal.consecutive_errors,
-                "目标上一轮失败，带着失败原因续跑一次"
+                attempt = goal.retry_attempt,
+                next_retry_at = goal.next_retry_at.as_deref().unwrap_or("-"),
+                "目标上一轮失败，已排期到点重试（不占轮数）"
             );
-            // 基础设施失败既不算推进也不算重复阻塞：blocked_count 保持不变。
-            advance(state, &mut goal, "error", last_output, last_error);
+            // 当前轮已结束：清掉它的指针，否则 `supervise` 的「活跃目标的当前轮」判据会把
+            // 这条已终态的 run 继续当成目标的一轮（并让 `recover_stale` 反复重入）。
+            // 真正的下一轮由到期扫描建 run 后重新写入。
+            goal.current_run_id = None;
+            goal.updated_at = crate::clock::now_rfc3339();
+            if let Err(e) = db_save_goal(&state.db, &goal) {
+                tracing::error!(goal = %goal.id, "重试排期落库失败（重启会丢等待）: {e:#}");
+            }
         }
         _ => {
             goal.consecutive_errors = 0;
-            // 正常收尾的一轮代表模型在推进：上一轮的阻塞计数作废。
+            // 正常收尾的一轮代表模型在推进：上一轮的阻塞计数与重试排期都作废。
             goal.blocked_count = 0;
             goal.last_blocker = None;
+            clear_retry(&mut goal);
             advance(state, &mut goal, "done", last_output, None);
         }
     }
@@ -1393,6 +1494,9 @@ fn advance(
     last_error: Option<&str>,
 ) {
     goal.turns += 1;
+    // 开新一轮就是「前一次等待已经结束」：排期必须当场清掉，否则目标已正常推进、
+    // 卡片却还在说「等待重试」（前端按 `next_retry_at` 判，不会自己猜）。
+    clear_retry(goal);
     if goal.turns > goal.max_turns {
         let reason = format!(
             "已达到轮数上限（{max} 轮）仍未完成目标。可提高设置中的上限后重新开启",
@@ -1455,6 +1559,125 @@ fn advance(
     crate::agent::spawn_run(state.clone(), run.id, true);
 }
 
+/// 到期开一轮**重试**（不增轮数、不清 `retry_attempt`）。
+///
+/// 与 [`advance`] 的差别只有三处，但每一处都是故意的：
+/// 1. **不 `turns += 1`**：重试的是同一轮（它上一次什么都没推进），占轮数的话
+///    「重试 6 次」会把 `max_turns` 吃光，等于换了个名字的判死；
+/// 2. **不清 `retry_attempt`**：它要跨到下一轮才能累加（成功推进时才清）；
+/// 3. 提示词用 `"error"` 口径（带上上次错误，让模型换做法）。
+///
+/// 仍然受 `max_turns` 与 token 预算约束：重试不是绕过上限的后门。
+/// 返回 false = 没建出 run（调用方保留排期，下次 tick 再试）。
+fn fire_retry(state: &SharedState, goal: &mut Goal) -> bool {
+    // 上限检查必须在建 run 之前：它可能已经越限（等待期间用户改小了上限）。
+    if goal.turns > goal.max_turns {
+        let reason = format!(
+            "已达到轮数上限（{max} 轮）仍未完成目标。可提高设置中的上限后重新开启",
+            max = goal.max_turns
+        );
+        finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+        return false;
+    }
+    goal.tokens_used = tokens_used_since(&state.db, &goal.session_id, usage_since(goal));
+    if goal.token_budget > 0 && goal.tokens_used >= goal.token_budget {
+        let reason = format!(
+            "已达到 token 预算（已用约 {used} / 预算 {budget}）仍未完成目标。\
+             可提高设置中的预算后重新开启",
+            used = goal.tokens_used,
+            budget = goal.token_budget
+        );
+        finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+        return false;
+    }
+    goal.finish_claimed = 0;
+    goal.finish_outcome = None;
+    let prompt = continuation_prompt(
+        goal,
+        "error",
+        None,
+        Some("上一轮以失败收尾；本轮是对它的重试"),
+    );
+    let mode = session_mode(&state.db, &goal.session_id);
+    let run = match state
+        .runs
+        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // 不判 failed：建不出 run 是瞬时基础设施故障（会话还在跑、DB 忙），
+            // 保留排期让下一轮再试才是对用户有意义的处理。
+            tracing::error!(goal = %goal.id, "重试续跑创建失败，保留排期: {e:#}");
+            return false;
+        }
+    };
+    goal.current_run_id = Some(run.id.clone());
+    // 排期已消费：不清掉的话到期扫描会反复开新 run（同一条目标并发 N 轮）。
+    goal.next_retry_at = None;
+    goal.updated_at = crate::clock::now_rfc3339();
+    if let Err(e) = db_save_goal(&state.db, goal) {
+        tracing::error!(goal = %goal.id, run = %run.id, "重试轮推进落库失败: {e:#}");
+    }
+    tracing::info!(
+        goal = %goal.id,
+        run = %run.id,
+        attempt = goal.retry_attempt,
+        turns = goal.turns,
+        "目标重试轮已开始（不占轮数）"
+    );
+    crate::agent::spawn_run(state.clone(), run.id, true);
+    true
+}
+
+/// 到期重试的扫描入口（由 `main.rs::spawn_goal_retry` 周期调用）。
+///
+/// **逐条独立成败**：一条目标建 run 失败不得让同一批里其余目标也停掉（它们可能已经
+/// 等了几分钟，错过一轮就是再等一轮）。返回 `(处理数, 未完成数)` 供日志与测试断言。
+pub fn fire_due_retries(state: &SharedState) -> (usize, usize) {
+    let due = state
+        .db
+        .lock()
+        .and_then(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {GOAL_COLS} FROM goals \
+                 WHERE status='{STATUS_ACTIVE}' AND next_retry_at IS NOT NULL"
+            ))?;
+            let rows = stmt.query_map([], row_to_goal)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(anyhow::Error::from)
+        })
+        .unwrap_or_default();
+    let mut fired = 0usize;
+    let mut failed = 0usize;
+    for mut goal in due {
+        let Some(at) = goal.next_retry_at.clone() else {
+            continue;
+        };
+        // 解析失败按「已到期」处理：一个坏时间戳不该把目标永久卡在等待里
+        // （`clock::secs_since` 的 None 语义，与 `recover_stale` 同口径）。
+        let remaining = crate::clock::secs_since(&at).map(|s| -s).unwrap_or(0);
+        if remaining > 0 {
+            continue;
+        }
+        // 仍有一轮在跑（上一轮刚起、还没写回 current_run_id）：不动它。
+        if goal
+            .current_run_id
+            .as_deref()
+            .and_then(|rid| state.db.get_run(rid).ok().flatten())
+            .map(|r| matches!(r.status.as_str(), "pending" | "running"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if fire_retry(state, &mut goal) {
+            fired += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    (fired, failed)
+}
+
 /// 恢复目标（用户对**未达成终态**的目标点「恢复」）：把 goal 拉回 `active` 并立即开一轮新 run。
 ///
 /// 口径（用户拍板的「重算」）：轮数从 1 起、用量清零、轮数上限与 token 预算按**恢复时刻**
@@ -1511,6 +1734,9 @@ fn resume(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
     goal.usage_since = Some(now.clone());
     goal.stop_reason = None;
     goal.finished_at = None;
+    // 新周期必须清空上一周期的重试排期：留着的话新目标一开启就会在卡片上
+    // 显示「等待重试（第 n 次）」——而它连一轮都还没跑。
+    clear_retry(&mut goal);
     goal.updated_at = now;
     if let Err(e) = db_save_goal(&state.db, &goal) {
         state.db.finish_run_or_log(
@@ -1544,6 +1770,10 @@ fn cancel(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
     if let Some(run_id) = goal.current_run_id.clone() {
         state.runs.request_cancel(&run_id);
     }
+    // 停止即放弃：等待中的重试排期必须清掉，否则到期扫描会为一个已 cancelled
+    // 的目标开新轮（它只扫 status='active'，但 `finish_goal_state` 写终态前
+    // 若落库失败就会留一个半态）。清掉是幂等的。
+    clear_retry(&mut goal);
     finish_goal_state(state, &mut goal, STATUS_CANCELLED, Some("用户停止了目标"));
     Ok(goal)
 }
@@ -1604,6 +1834,29 @@ pub async fn recover_stale(state: SharedState) {
         })
         .unwrap_or_default();
     for mut goal in stale {
+        // 已有排期的重试：**不得**在这里提前推进。
+        // 这就是「跨重启仍然生效」的判据：未到期就跳过（等 `spawn_goal_retry` 到点开跑），
+        // 已到期则当场续跑（重启得很久，等待早就该结束了）。
+        if let Some(at) = goal.next_retry_at.clone() {
+            let overdue = crate::clock::secs_since(&at)
+                .map(|s| s >= 0)
+                .unwrap_or(true);
+            if !overdue {
+                tracing::info!(
+                    goal = %goal.id,
+                    next_retry_at = %at,
+                    "重试排期未到期，重启后继续等"
+                );
+                continue;
+            }
+            tracing::info!(goal = %goal.id, "重试排期已到期，重启后立即续跑");
+            if !fire_retry(&state, &mut goal) {
+                // 建 run 失败（DB 故障/会话忙）：保留排期，下一次 tick 再试。
+                // 不得回退成 status=failed：那会让一次基础设施瞬断就判死目标。
+                tracing::error!(goal = %goal.id, "重试续跑建 run 失败，保留排期等待下一轮");
+            }
+            continue;
+        }
         let run_status = goal
             .current_run_id
             .as_deref()
@@ -1632,32 +1885,29 @@ pub async fn recover_stale(state: SharedState) {
             Some(s) => {
                 let is_err = s != "done";
                 if is_err {
+                    // 与 `supervise` 的 error 分支**同一判据**（`schedule_retry`）：
+                    // 两处各写一份阈值就会漂移，而漂移的表现是「重启后的失败更宽容」。
                     goal.consecutive_errors += 1;
-                } else {
-                    goal.consecutive_errors = 0;
-                    goal.blocked_count = 0;
-                    goal.last_blocker = None;
-                }
-                if goal.consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                    let reason = format!(
-                        "连续 {} 轮执行失败（含进程重启中断）",
-                        goal.consecutive_errors
-                    );
-                    finish_goal_state(&state, &mut goal, STATUS_FAILED, Some(&reason));
+                    if !schedule_retry(&state.db, &mut goal) {
+                        let reason = format!(
+                            "连续 {} 轮执行失败（含进程重启中断，轮级重试已用尽）",
+                            goal.retry_attempt.max(goal.consecutive_errors)
+                        );
+                        finish_goal_state(&state, &mut goal, STATUS_FAILED, Some(&reason));
+                        continue;
+                    }
+                    goal.current_run_id = None;
+                    goal.updated_at = crate::clock::now_rfc3339();
+                    if let Err(e) = db_save_goal(&state.db, &goal) {
+                        tracing::error!(goal = %goal.id, "重启恢复时排期重试落库失败: {e:#}");
+                    }
                     continue;
                 }
-                let err_text = if is_err {
-                    Some("进程重启中断")
-                } else {
-                    None
-                };
-                advance(
-                    &state,
-                    &mut goal,
-                    if is_err { "error" } else { "done" },
-                    None,
-                    err_text,
-                );
+                goal.consecutive_errors = 0;
+                goal.blocked_count = 0;
+                goal.last_blocker = None;
+                clear_retry(&mut goal);
+                advance(&state, &mut goal, "done", None, None);
             }
             None => {
                 // current_run_id 为空（异常早期）：直接推进一轮。

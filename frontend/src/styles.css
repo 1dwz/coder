@@ -824,6 +824,16 @@ body {
   padding: 7px 0 2px;
   color: var(--text-faint); font-size: 12.5px; user-select: none;
 }
+/* 重试等待：文案带「第 n/6 次 + 剩余时长」，比普通阶段长得多。
+   一行放不下时必须能换行且不溢出容器（窄屏与 300s 档的「5m 后重试」实测都超宽），
+   同时用强调色把它与「正在思考」区分开——它是「有事在发生，但不在产出」。 */
+.work-chip.retrying {
+  color: var(--accent);
+  flex-wrap: wrap; text-align: center; row-gap: 4px;
+}
+.work-chip.retrying .work-dots i {
+  background: var(--accent); opacity: .85;
+}
 /* 只读回合的常驻提示条：整段任务期间都在（文字流出后仍需确认「这条不会改文件」）。
    它不是可选项（没有对应的输入框开关）：`run.mode === 'plan'` 由宿主机动套用
    （工作区目录不存在），恢复/重连后依然正确。 */
@@ -2871,6 +2881,16 @@ button.pk-foot:hover { color: var(--accent); }
    收起态只显一个小点（省地方，title 带完整说明）；展开态显「本轮进行中」。 */
 .gb-live { display: inline-flex; align-items: center; gap: 5px; color: var(--accent); font-size: 12px; white-space: nowrap; }
 .gb-live-dot { gap: 0; }
+/* 轮级重试的倒计时行（收起态与展开态共用）。
+   可收缩是**必需的**：文案带「第 n/6 次 + 剩余 4m12s」，在窄屏收起态会与
+   目标摘要挤同一行——不让它收缩就会把摘要压成一条竖线（本仓已出过同类事故）。 */
+.gb-retry {
+  color: var(--accent); font-size: 12px;
+  flex: 0 1 auto; min-width: 0;
+  overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+}
+/* 已到期但常驻任务还没接手（2s tick 内正常，持续则为异常）：用错误色提示，不假装正常。 */
+.gb-retry.overdue { color: var(--err); }
 .gb-reason { color: var(--err); font-size: 12px; overflow-wrap: anywhere; }
 .gb-donewhen { color: var(--text-faint); font-size: 12px; overflow-wrap: anywhere; }
 /* 展开的目标报告：与结论卡正文同一套「限高 + 内部滚动」，否则无从阅读。

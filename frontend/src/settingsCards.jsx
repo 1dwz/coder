@@ -11,13 +11,25 @@ import { IcoChevron } from './icons.jsx'
 import { hasToken, loginUrl } from './lanSettings.js'
 import { qrMatrix, qrPathData } from './qr.js'
 import { storageRows, warnCount } from './storageStats.js'
-const PHASE_LABEL = { thinking: '正在思考…', tool: '工具执行中…', subagent: '子代理执行中…' }
-export function WorkChip({ phase, visible }) {
+const PHASE_LABEL = {
+  thinking: '正在思考…',
+  tool: '工具执行中…',
+  subagent: '子代理执行中…',
+  // 重试等待：没有新事件、没有工具在跑，不单独成档时界面与「卡死」无法区分。
+  // 具体是第几次、还要等多久由 `retry` 事件给出（见 `retryStatus.js`），
+  // 这里只兜底一行可读的阶段名。
+  retrying: '正在等待重试…',
+}
+
+export function WorkChip({ phase, visible, retryText }) {
   if (!phase || !visible) return null
+  // 重试时优先显示带次数的完整文案（`retryStatus.js::retryChipText`）：
+  // 只说「正在等待重试…」用户不知道要等到什么时候，会去按停止。
+  const text = (phase === 'retrying' && retryText) || PHASE_LABEL[phase] || '工作中…'
   return (
-    <div className="work-chip">
+    <div className={`work-chip ${phase === 'retrying' ? 'retrying' : ''}`}>
       <span className="work-dots"><i /><i /><i /></span>
-      <span>{PHASE_LABEL[phase] || '工作中…'}</span>
+      <span>{text}</span>
     </div>
   )
 }

@@ -79,6 +79,7 @@ import { useNotice } from './useNotice.js'
 import { NoticeBar } from './noticeBar.jsx'
 import { Composer } from './composer.jsx'
 import { ThreadPane } from './threadPane.jsx'
+import { retryChipText } from './retryStatus.js'
 import { useDirPicker } from './useDirPicker.js'
 import { NewSessionModal, DirPickerModal } from './dialogs.jsx'
 import { WsRow, SessionRow } from './sidebar.jsx'
@@ -150,7 +151,19 @@ export default function App() {
   const [sessionModels, setSessionModels] = useState({})
   const [dragOver, setDragOver] = useState(false)   // 拖拽进入输入区高亮
   const [busy, setBusy] = useState(false)   // 当前视图会话是否有回合在跑（切到运行中会话时恢复 true）
-  const [runPhase, setRunPhase] = useState(null)   // 回合反馈阶段：thinking / tool / subagent / null
+  const [runPhase, setRunPhase] = useState(null)   // 回合反馈阶段：thinking / tool / subagent / retrying / null
+  // 当前回合的重试读数（`retry` 事件，**最后一条**）。
+  //
+  // 为什么只存一条而不进 blocks：重试是「当前状态」而不是历史。重放/重连时把 6 条
+  // 旧重试都画出来，用户会以为任务在反复失败，而实际有意义的只有最后一条。
+  const [runRetry, setRunRetry] = useState(null)
+  // 重试等待的**截止时刻**（毫秒）。
+  //
+  // 为何要单独一个 ref：下面的 fallback tick 在「3s 无事件」时会把阶段强制改成
+  // thinking/tool——而重试等待本来就是长时间无事件（阶梯最大 300s），
+  // 不挡一下的话「正在等待重试」会在 3 秒后被改写成「正在思考」，
+  // 用户看到的是一个永远不动的旧相位。
+  const retryUntilRef = useRef(0)
   const [queue, setQueue] = useState(EMPTY_QUEUE)
   // 待执行条目的**行内编辑态**：`{ id, text }`（null = 没在编辑）。
   // 只放一条 —— 同时编辑两条待执行任务既无意义，也让「Enter 保存」的归属变得含糊。
@@ -528,13 +541,18 @@ export default function App() {
   // （长 wait_task 期间事件日志本来就不增长），若每拍都发就是每秒一次无谓请求，
   // 长任务下会累积成上万次。每次核对后把时钟推到现在，即「至多每 N 秒一次」。
   useEffect(() => {
-    if (!busy) { setRunPhase(null); return }
+    if (!busy) { setRunPhase(null); setRunRetry(null); retryUntilRef.current = 0; return }
     const tick = () => {
       if (!busyRef.current) return
       if (turnSessionIdRef.current !== currentIdRef.current) return
       if (pageHiddenRef.current) return   // 页面隐藏：不空转，重新可见时由 watchVisibility 一次性补齐
       const idleMs = Date.now() - lastEventAtRef.current
-      if (idleMs > 3000) {
+      // 重试等待期内阶段就是 retrying：此时无事件是**正常**的（阶梯最长 300s），
+      // 不挡一下的话「正在等待重试」会在 3 秒后被改写成「正在思考」，
+      // 用户看到的是一个永远不动的旧相位。
+      if (retryUntilRef.current && Date.now() < retryUntilRef.current) {
+        setRunPhase((prev) => (prev === 'retrying' ? prev : 'retrying'))
+      } else if (idleMs > 3000) {
         // 仅在真正变化时 setState：`setRunPhase` 传同值虽会被 React 短路，
         // 但取决于调用时机，显式比对能让「长 wait_task 每秒一拍」不再触碰渲染路径。
         const next = runningToolsRef.current > 0 ? 'tool' : 'thinking'
@@ -2017,6 +2035,20 @@ export default function App() {
       setSessionTokens((t) => addUsage(t, ev))
       return
     }
+    // 重试读数：取代旧读数（只保留最后一条），并把阶段推到 retrying。
+    //
+    // 为何必须在这里单独一支：它既不是 delta（没有正文）也不是 tool（没有工具卡），
+    // 而重试期间本来就一个事件都不再有——不显式接住的话界面只能停在上一阶段一动不动，
+    // 用户无法区分「在等上游」与「卡死了」。
+    if (ev.type === 'retry') {
+      lastEventAtRef.current = Date.now()
+      setRunRetry(ev)
+      // 截止时刻按事件自带的 delay_ms 算：它是后端真会等的时长（已含上游建议与封顶），
+      // 不在这里二次推算，避免两份判据漂移。
+      retryUntilRef.current = Date.now() + Math.max(0, Number(ev.delay_ms) || 0)
+      setRunPhase('retrying')
+      return
+    }
     // 会话标题自动生成完成：后端已写入 sessions.title → 刷新侧栏即时显示（不改消息视图）。
     if (ev.type === 'session_title') {
       refreshSessions()
@@ -3123,6 +3155,16 @@ export default function App() {
   // 当前回合活跃气泡是否为空（无文字在流）：状态条仅在此情况下显示
   // busy 与 runPhase 均对应当前会话（回合已切走则清零）
   const phaseActive = busy && turnSessionIdRef.current === currentIdRef.current ? runPhase : null
+  // 目标卡上重试行的分母：来自设置（后端解析/钳制后才生效，这里只是展示）。
+  // 读不到（旧服务 / 未加载）→ 不传，卡片就只说「第 n 次」而不编分母。
+  const goalRetryMax = Number(settings?.goal_retry_attempts) > 0
+    ? Number(settings.goal_retry_attempts)
+    : undefined
+  // 阶段条的详细文案（仅重试阶段用）：只在本回合属于当前会话时才给，
+  // 与 `phaseActive` 同一个归属判据——否则切走会话后仍会说另一个会话在重试。
+  const phaseRetryText = phaseActive === 'retrying'
+    ? retryChipText(runRetry)
+    : null
   // 只读标记同样要「只对应当前会话」：切走会话后 busy 会复位，但标记若残留
   // 就等于对另一个会话谎称「这条不会改文件」。
   const planActive = !!(busy && activePlan && turnSessionIdRef.current === currentIdRef.current)
@@ -3344,6 +3386,7 @@ export default function App() {
               blocks={blocks}
               bottomRef={bottomRef}
               phaseActive={phaseActive}
+              retryText={phaseRetryText}
               activeEmpty={activeEmpty}
               planActive={planActive}
               wsMissing={wsMissing}
@@ -3354,6 +3397,7 @@ export default function App() {
               undoNote={undoNote}
               handleUndoChanges={handleUndoChanges}
               goalCtl={goalCtl}
+              goalRetryMax={goalRetryMax}
               compact={compact}
               setCompact={setCompact}
               queue={queue}

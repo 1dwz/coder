@@ -86,6 +86,28 @@ pub enum ChatEvent {
     SessionTitle {
         session_id: String,
     },
+    /// 一次调用正在**等待重试**（当前只由 `llm` 层发出，`scope="llm"`）。
+    ///
+    /// 为什么需要它：重试期间后端没有任何其它事件（既不在流式增量里，也没有工具在跑），
+    /// 旧实现下界面只能停在上一阶段一动不动，用户无法区分「在等上游」与「卡死了」。
+    ///
+    /// 前端对同一 run 只保留**最后一条**（替换语义）：重试是进程内状态，不是历史，
+    /// 重放/重连时堆出一串旧重试只会误导。
+    Retry {
+        /// 发生层次：`llm`（一次调用内部）。留作扩展（goal 轮间重试走 Goal DTO）。
+        scope: String,
+        /// 即将进行的是第几次重试（1 起）
+        attempt: u32,
+        /// 重试次数上限
+        max_attempts: u32,
+        /// 本次将等待的毫秒数
+        delay_ms: u64,
+        /// 错误种类短名（`rate_limit` / `server` / `timeout` / `network` / `incomplete`），
+        /// 取值与 `LlmError::kind` 一一对应，前端按值映射文案
+        kind: String,
+        /// 脱敏后的错误摘要
+        message: String,
+    },
     Error {
         message: String,
     },
@@ -110,6 +132,14 @@ pub enum ChatEvent {
         content: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         images: Option<String>,
+        /// 该条消息落库时的 `messages.kind`（`input` = 用户纠偏，`background_task` = 后台任务回注）。
+        ///
+        /// **为什么必须带上**：前端把这条事件并进消息列表时要据此分流渲染——`input` 走
+        /// 「↩ 任务执行中插入」气泡，`background_task` 走折叠卡片。少了这个字段，前端只能
+        /// 无条件写 `kind:'input'`，于是实时视图把后台任务结果渲染成气泡、F5 后由 DB 重建
+        /// 才变回卡片——同一个事实两种形态，违反本仓「流式期渲染必须与 F5 后一致」铁律。
+        /// 值与落库的 kind 同源（[`crate::db::resolve_message_kind`]），不得在事件侧另判一次。
+        kind: String,
     },
     Done {
         text: String,

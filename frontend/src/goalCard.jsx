@@ -13,6 +13,7 @@ import {
   GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalDrafting, isGoalResumable, goalHeading,
   goalProgressText, goalBudgetText, goalTitle, goalStopReason,
 } from './goalCard.js'
+import { goalRetryLine, isGoalWaitingRetry } from './retryStatus.js'
 import { IcoChevron, IcoEdit, IcoGoal, IcoPause, IcoPlay, IcoTrash } from './icons.jsx'
 
 /// 目标区：目标条 + 修改对话框的**唯一装配处**。
@@ -22,7 +23,7 @@ import { IcoChevron, IcoEdit, IcoGoal, IcoPause, IcoPlay, IcoTrash } from './ico
 /// 分开写在 App 的 JSX 里时，改一处很容易漏掉另一处（漏掉归属判据就会跨会话残留）。
 export function GoalSection({
   currentId, goal, goalOwner, busy, stopping, resuming,
-  onStop, onResume, onEdit, onRemove,
+  onStop, onResume, onEdit, onRemove, goalRetryMax,
 }) {
   // 正在编辑的目标（点「修改目标」时挂上该 goal；关闭/成功后置空）。
   const [editing, setEditing] = useState(null)
@@ -39,6 +40,7 @@ export function GoalSection({
           onResume={onResume}
           onEdit={setEditing}
           onRemove={onRemove}
+          goalRetryMax={goalRetryMax}
         />
       )}
       {editing && (
@@ -67,10 +69,19 @@ export function GoalSection({
 /// `busy` = 本会话此刻有在跑的 run（后端一个会话同时只跑一个）。目标轮就是普通 run，
 /// 所以「目标进行中 + busy」= 本轮真的在跑；这不是装饰——目标可以跑几十轮、每轮几分钟，
 /// 用户需要一眼看出「它活着」而不是「界面卡住了」。
-export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEdit, onRemove }) {
+export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEdit, onRemove, goalRetryMax }) {
   const [expanded, setExpanded] = useState(false)     // 展开正文（目标全文/进度/报告）
   const [confirmDel, setConfirmDel] = useState(false) // 删除两段式确认（活跃目标会被停止）
   const confirmTimer = useRef(null)
+  // 每秒一个 tick 只为倒计时（照 `toolCards.jsx` 的计时器手法）：
+  // 倒计时是**时间**驱动的，没有任何事件会通知「又过了一秒」，不自己推就永远是初值。
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const waitingRetry = isGoalWaitingRetry(goal)
+  useEffect(() => {
+    if (!waitingRetry) return undefined
+    const t = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [waitingRetry])
   useEffect(() => () => clearTimeout(confirmTimer.current), [])
   if (!goal) return null
   const active = isGoalActive(goal)
@@ -89,6 +100,9 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
   const fullText = objective || title
   // blocked 与 completed 都有模型提交的报告（受阻报告含已尝试办法），都应能展开看。
   const hasReport = goal.status === GOAL_STATUS.completed || goal.status === GOAL_STATUS.blocked
+  // 轮级重试的倒计时：数据全部来自后端的 `retry_attempt` / `next_retry_at`，
+  // 前端不自己推阶梯（那一份只能是副本，必漂移）。
+  const retry = waitingRetry ? goalRetryLine(goal, nowMs, goalRetryMax) : null
 
   /// 删除是破坏性操作（活跃目标还会被直接停止），用「再点一次确认」代替误触：
   /// 首次点按进入红色确认态，3 秒不操作自动复位。
@@ -117,6 +131,13 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
         )}
         {!expanded && (
           <span className="gb-sum" title={title}>{title}</span>
+        )}
+        {/* 收起态也要能看到重试：把目标条收起来是常态，而「在等重试」正是用户最需要
+            知道的时刻（否则他只会看到任务停了、以为卡死）。 */}
+        {!expanded && retry && (
+          <span className={`gb-retry ${retry.overdue ? 'overdue' : ''}`} title="失败后按阶梯排期，到点自动重开一轮（不占轮数）">
+            {retry.text}
+          </span>
         )}
         <span className="spacer" />
         <div className="gb-actions">
@@ -181,6 +202,11 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
           <div className="gb-meta">
             {progress && <span className="gb-progress">{progress}</span>}
             {budget && <span className="gb-budget" title="本目标已消耗/预算 tokens（两轮之间计量）">{budget}</span>}
+            {retry && (
+              <span className={`gb-retry ${retry.overdue ? 'overdue' : ''}`} title="失败后按阶梯排期，到点自动重开一轮（不占轮数）">
+                {retry.text}
+              </span>
+            )}
             {active && busy && (
               <span className="gb-live" title="后端正在跑本轮；本轮结束后会自动开下一轮">
                 <span className="spinner" />{drafting ? '草稿轮进行中' : '本轮进行中'}

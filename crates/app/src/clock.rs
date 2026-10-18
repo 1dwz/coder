@@ -18,6 +18,23 @@ pub fn now_rfc3339() -> String {
     Local::now().to_rfc3339()
 }
 
+/// 现在 + `secs` 秒的 RFC3339 时间戳（与 [`now_rfc3339`] 同口径）。
+///
+/// 给「到点再试」这类**持久排期**用：截止时刻必须落库并可被字符串比较，
+/// 所以它不能是 `Instant`（重启即失）也不能是另一套格式（比较即失效）。
+pub fn now_rfc3339_after_secs(secs: u64) -> String {
+    (Local::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339()
+}
+
+/// 已过去的秒数：`at`（RFC3339）到现在的距离。
+///
+/// 返回 `None` 表示无法解析（旧数据/脏数据）——调用方必须把 None 当成「已到期」，
+/// 否则一个解析不了的时间戳会把目标永久卡在等待中。
+pub fn secs_since(at: &str) -> Option<i64> {
+    let parsed = chrono::DateTime::parse_from_rfc3339(at.trim()).ok()?;
+    Some((Local::now() - parsed.with_timezone(&Local)).num_seconds())
+}
+
 /// `YYYYMMDD-HHMMSSmmm` 形式的时间戳（毫秒精度），用于拼接人可读的 id。
 ///
 /// 不含时区标记，只作可读前缀；唯一性由调用方附带的进程内单调序号保证。

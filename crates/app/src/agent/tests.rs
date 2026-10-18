@@ -303,6 +303,8 @@ async fn 目标轮的user消息带kind标记且普通任务不带() {
         token_budget: 0,
         tokens_used: 0,
         usage_since: None,
+        retry_attempt: 0,
+        next_retry_at: None,
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
         updated_at: crate::clock::now_rfc3339(),
@@ -399,6 +401,8 @@ async fn 极简模式开启目标后finish_goal仍可下发并调用() {
         token_budget: 0,
         tokens_used: 0,
         usage_since: None,
+        retry_attempt: 0,
+        next_retry_at: None,
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
         updated_at: crate::clock::now_rfc3339(),
@@ -4128,7 +4132,10 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
         };
     }
 
-    let ok = recover!(&LlmError::Server("上游 502".into()));
+    let ok = recover!(&LlmError::Server {
+        retry_after: None,
+        detail: "上游 502".into()
+    });
     assert!(ok, "瞬时故障应被接受（原样重试一次）");
     assert!(budget.retry_used, "原样重试那份被用掉");
     assert!(
@@ -4195,6 +4202,170 @@ async fn 项目规则进入system且主代理与子代理都拿到() {
         "子代理的 system 同样必须含项目规则: {sub_sys}"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 重试中必须让前端看得见：真 429 → 真 `spawn_run` → 事件流里出现 `retry`，任务最终成功。
+///
+/// 为什么必须走真链路：重试发生在 `chat_stream_with_retry` **内部**，而事件要靠
+/// agent 传进去的回调发出去。只测回调本身等于测测试自己写的闭包；只有真 429 打进来、
+/// 真 run 跑完，才能证明「用户会看到重试倒计时」这件事真的成立。
+///
+/// 反向对照：把 `stream_round` 的 `Some(&on_retry)` 改回 `None`（旧行为），
+/// 本用例第一条断言即红。
+#[tokio::test]
+async fn 重试期间向前端发出retry事件并最终成功() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct Gate {
+        hits: Arc<AtomicUsize>,
+        /// 第二个请求先挂住，等测试读完事件再放行。
+        ///
+        /// 为何必须挂住：`finish_run` 在终态只留 summary（重型事件被裁剪），
+        /// 而 `retry` 属于重型事件——直接 `await` 到任务结束再读，事件已经不在了。
+        /// 这里把「重试已发出、任务未结束」做成确定性窗口。
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    async fn handler(
+        axum::extract::State(g): axum::extract::State<Gate>,
+    ) -> axum::response::Response {
+        let n = g.hits.fetch_add(1, Ordering::SeqCst) + 1;
+        if n == 1 {
+            // 首次 429，并带一个比阶梯首档更大的建议时长
+            let mut r = (axum::http::StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
+            r.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("7"),
+            );
+            return r;
+        }
+        let _ = g.gate.acquire().await;
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            sse_text("重试之后成功"),
+        )
+            .into_response()
+    }
+
+    let (state, dir) = test_state("agent-retry-event");
+    // 进程级 static：换成立即返回，不让这条用例真等 7s
+    crate::llm::noop_retry_wait();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", axum::routing::post(handler))
+        .with_state(Gate {
+            hits: hits.clone(),
+            gate: gate.clone(),
+        });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    crate::settings::save_models(
+        &state.db,
+        &[crate::settings::ModelCfg {
+            name: "stub".into(),
+            base_url: format!("http://{addr}/v1"),
+            api_key: "root".into(),
+            model: "stub-model".into(),
+            context_window: 0,
+            max_tokens: 0,
+            vision: false,
+            ..crate::settings::ModelCfg::default()
+        }],
+        "stub",
+    )
+    .unwrap();
+
+    let (sid, run_id) = session_with_run(&state, &dir, "重试事件");
+    // 不能 await 到结束：`retry` 属于重型事件，`finish_run` 终态只留 summary，
+    // 先挂住第二个请求把这些事件读到手，再放行。
+    let task = spawn_run(state.clone(), run_id.clone(), true);
+
+    let db = state.db.clone();
+    let mut found = None;
+    for _ in 0..300 {
+        if let Ok(events) = db.list_run_events(&run_id, 0) {
+            if let Some(e) = events
+                .iter()
+                .find(|e| e.payload.contains("\"type\":\"retry\""))
+            {
+                found = Some(e.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let payloads: Vec<String> = db
+        .list_run_events(&run_id, 0)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.payload)
+        .collect();
+    let retry = found.unwrap_or_else(|| panic!("事件流里必须有 retry 事件：{payloads:?}"));
+    let v: serde_json::Value = serde_json::from_str(&retry.payload).unwrap();
+    assert_eq!(
+        v["scope"], "llm",
+        "层次必须是 llm（goal 轮间重试走 Goal DTO）"
+    );
+    assert_eq!(v["attempt"], 1, "第一次就抖成功，只能是第 1 次重试");
+    assert_eq!(
+        v["max_attempts"],
+        crate::llm::MAX_RETRIES,
+        "上限必须与阶梯表同源"
+    );
+    assert_eq!(
+        v["delay_ms"], 7000,
+        "上游 Retry-After=7s 大于首档 3s，界面上的倒计时必须是 7s"
+    );
+    assert_eq!(v["kind"], "rate_limit", "前端按这个值选文案");
+    assert!(
+        v["message"].as_str().is_some_and(|m| m.contains("429")),
+        "错误摘要要能说明是限流：{v}"
+    );
+    // 相位当场写成 retrying（侧栏与阶段条都靠它）
+    assert_eq!(
+        db.get_run(&run_id).unwrap().unwrap().phase.as_deref(),
+        Some("retrying"),
+        "重试等待期间相位必须是 retrying（否则界面停在上一阶段一动不动）"
+    );
+
+    // 放行第二个请求，等任务真的跑完
+    gate.add_permits(1);
+    task.await.unwrap();
+
+    // 任务确实被救回来（不是「发了事件但还失败」）
+    assert_eq!(
+        db.get_run(&run_id).unwrap().unwrap().status,
+        "done",
+        "重试成功的那一轮必须是 done"
+    );
+    let said = db
+        .list_messages(&sid)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .map(|m| m.content.clone().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        said.contains("重试之后成功"),
+        "第二次请求的正文必须真的落库：{said}"
+    );
+    // 相位最终不应停在 retrying（首包/正文会把相位推进到别的值）
+    assert_ne!(
+        db.get_run(&run_id).unwrap().unwrap().phase.as_deref(),
+        Some("retrying"),
+        "重试成功后相位必须复位，否则界面一直显示「等待重试」"
+    );
+
+    server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -401,8 +401,20 @@ impl RunSink {
             ChatEvent::BlockStart { block_type, .. } if block_type == "reasoning" => "thinking",
             ChatEvent::ToolStart { .. } => "tool",
             ChatEvent::SubagentStart { .. } => "subagent",
+            // 重试等待是一个**阶段**而不是一条日志：侧栏与阶段条靠 `runs.phase` 读它，
+            // 不写的话刷新/切会话后那个会话看起来又回到「思考中」。
+            ChatEvent::Retry { .. } => "retrying",
             _ => return,
         };
+        self.set_phase(phase);
+    }
+
+    /// 直接把相位写成 `phase`。
+    ///
+    /// 给「没有对应事件」的时机用：一次调用重试成功之后，在首包到达之前没有任何事件，
+    /// 相位会一直停在 `retrying`——上游已经恢复了，界面却还在说「等待重试」。
+    /// 不另写一份 SQL：相位字段的写入点必须唯一（与 [`Self::update_phase`] 共用）。
+    pub fn set_phase(&self, phase: &str) {
         if let Err(e) = self.db.update_run_phase(&self.run_id, phase) {
             tracing::warn!(run = %self.run_id, "更新 run phase 失败: {e:#}");
         }

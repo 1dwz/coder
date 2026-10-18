@@ -13,7 +13,12 @@ import {
 
 /// 运行阶段文案（复用 run.phase：thinking/tool/subagent）——用于侧栏标记 tooltip 与相位样式。
 /// 仅供本模块 `SessionRow` 使用，不外导出。
-const RUN_PHASE_LABEL = { thinking: '思考中', tool: '工具执行中', subagent: '子代理执行中' }
+const RUN_PHASE_LABEL = {
+  thinking: '思考中', tool: '工具执行中', subagent: '子代理执行中',
+  // 重试等待：不列出来时侧栏只能显示裸的「正在执行中」，用户看不出是卡住了
+  // 还是在等上游。取值与后端 `runs.phase` 的 `retrying` 逐字一致。
+  retrying: '等待重试中',
+}
 /// 侧栏工作区标题行（「置顶」与「工作区」两处共用）。
 /// 展示别名（无别名回落目录名），支持内联重命名：点铅笔进入编辑，Enter/失焦提交、Esc 取消。
 /// 重命名只改显示名，`cwd` 仍是真实工作目录（鼠标悬停 title 给出完整路径）。

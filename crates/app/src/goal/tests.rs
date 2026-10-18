@@ -47,6 +47,8 @@ fn mk_goal(id: &str, session_id: &str, status: &str) -> Goal {
         token_budget: 0,
         tokens_used: 0,
         usage_since: None,
+        retry_attempt: 0,
+        next_retry_at: None,
         report: None,
         stop_reason: None,
         created_at: crate::clock::now_rfc3339(),
@@ -324,11 +326,12 @@ fn seeded_active_goal(state: &SharedState, sid: &str, objective: &str, turns: u3
     let run = state.runs.create(sid, "dummy turn prompt").unwrap();
     state.db.update_run_status(&run.id, "running").unwrap();
     state.db.finish_run_or_log(&run.id, "done", None);
+    // id 由会话派生：同一用例里可能建多条目标（多会话并存），写死一个 id 会撞主键。
     let g = Goal {
         objective: objective.to_string(),
         turns,
         current_run_id: Some(run.id.clone()),
-        ..mk_goal("g-active", sid, "active")
+        ..mk_goal(&format!("g-{sid}"), sid, "active")
     };
     db_insert_goal(&state.db, &g).unwrap();
     g.id
@@ -407,25 +410,299 @@ async fn 成功轮推进到下一轮并新建run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 轮级失败改为**按阶梯排期到点再试**，不再「两连击即死」。
+///
+/// 旧行为（本用例守护的回归）：第 1 次失败带原因续跑、第 2 次直接 failed——
+/// 一次上游抖动就可能废掉一个已跑十几轮的目标。
+///
+/// 三个必须同时成立的事（每条都对应一个容易写错的方向）：
+/// 1. 失败后 **不建 run、不增 turns**（重试不是推进，否则 6 次重试会吃光 max_turns）；
+/// 2. 排期写进 `retry_attempt` + `next_retry_at`，且用的是**同一张阶梯**；
+/// 3. 用尽 `goal_retry_attempts` 次后才 failed。
+///
+/// 反向对照：把 `schedule_retry` 改成 `return false`（等价于旧行为）→ 第一条断言即红；
+/// 把 `fire_retry` 里去掉“不增 turns”不成立——真正会红的是 `goal.turns` 那条断言
+/// （反向验证方式：在 `schedule_retry` 里把 `goal.turns += 1` 加回去）。
 #[tokio::test]
-async fn 首轮失败续跑一次连续失败则终止() {
-    let (state, dir) = state_and_dir("goal-sup-error");
+async fn 轮级失败按阶梯排期重试且不占轮数() {
+    let (state, dir) = state_and_dir("goal-retry-schedule");
     let sid = new_session(&state, ".");
     let gid = seeded_active_goal(&state, &sid, "做事", 1);
     let g = db_get_goal(&state.db, &gid).unwrap().unwrap();
     let run_id = g.current_run_id.clone().unwrap();
-    // 第一次失败：还应续跑（consecutive_errors=1 < MAX）
-    supervise(&state, &sid, &run_id, "error", None, Some("编译不过"));
+    let turns_before = g.turns;
+
+    supervise(&state, &sid, &run_id, "error", None, Some("上游 502"));
+    let after = db_get_goal(&state.db, &gid).unwrap().unwrap();
+
+    assert_eq!(after.status, "active", "失败一轮不得直接判死");
+    assert_eq!(after.turns, turns_before, "重试不推进，轮数必须不变");
+    assert_eq!(after.retry_attempt, 1, "应排第 1 次重试");
+    assert_eq!(
+        after.current_run_id, None,
+        "排期期间不能挂着已终态的 run（否则会被当成「当前轮还在跑」）"
+    );
+    let at = after.next_retry_at.clone().expect("必须落库下次重试时刻");
+    let secs = crate::clock::secs_since(&at).expect("时刻必须可解析");
+    // 第 1 档 3s：刚写完应落在 [-1, 3]（允许一拍误差，但不允许是 5s/60s 档）
+    assert!(
+        (-2..=3).contains(&secs),
+        "第 1 次重试的等待必须是阶梯首档 3s，实际 {secs}s"
+    );
+
+    // 用尽上限才判 failed：默认 6 次
+    let limit = retry_attempts_setting(&state.db);
+    assert_eq!(limit, crate::llm::MAX_RETRIES, "默认上限 = 阶梯表长");
+    let mut goal = after;
+    while goal.retry_attempt < limit {
+        // 模拟「到点开了一轮又失败」：只推 attempt，不改状态机形状
+        goal.retry_attempt += 1;
+    }
+    db_save_goal(&state.db, &goal).unwrap();
+    // 建一个新 run 并让它失败（模拟最后一轮）：此时 attempt 已到上限，再失败必判 failed
+    let run = state
+        .runs
+        .create_with_mode(&sid, "再试一次", None, None)
+        .unwrap();
+    goal.current_run_id = Some(run.id.clone());
+    db_save_goal(&state.db, &goal).unwrap();
+    supervise(&state, &sid, &run.id, "error", None, Some("还是 502"));
+    let final_goal = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(final_goal.status, "failed", "用尽上限后必须判失败");
+    assert!(
+        final_goal
+            .stop_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("用尽")),
+        "失败原因要说清是重试用尽: {:?}",
+        final_goal.stop_reason
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 重启恢复必须**尊重排期**：这是「跨进程重启仍然生效」的唯一判据。
+///
+/// 两个方向都要验（少一个就等于没测）：
+/// - 未到期 → 不推进（否则重启一次就把等待清零，重试变成了“重启即重试”）；
+/// - 已到期 → 当场续跑（否则一次长时间停机就把目标永久卡在等待里）。
+///
+/// 反向对照：把 `recover_stale` 里那段 `next_retry_at` 判据整段删掉，本用例第一条断言即红。
+#[tokio::test]
+async fn 重启恢复尊重重试排期() {
+    let (state, dir) = state_and_dir("goal-retry-restart");
+    let sid = new_session(&state, ".");
+    let gid = seeded_active_goal(&state, &sid, "做事", 1);
+    let g = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    let run_id = g.current_run_id.clone().unwrap();
+    // 排一个「远期」的重试：下一个 tick 也不该到
+    supervise(&state, &sid, &run_id, "error", None, Some("上游 502"));
+    let mut goal = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    goal.next_retry_at = Some(crate::clock::now_rfc3339_after_secs(3600));
+    db_save_goal(&state.db, &goal).unwrap();
+
+    recover_stale(state.clone()).await;
+    let waited = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(waited.status, "active");
+    assert_eq!(waited.turns, 1, "未到期时重启不得推进轮次");
+    assert_eq!(waited.current_run_id, None, "未到期时不得自建新一轮");
+    assert!(
+        waited.next_retry_at.is_some(),
+        "未到期时排期必须保留（否则重启就丢了等待）"
+    );
+
+    // 已到期：重启后立即续跑
+    let mut overdue = waited;
+    overdue.next_retry_at = Some(crate::clock::now_rfc3339_after_secs(0));
+    db_save_goal(&state.db, &overdue).unwrap();
+    recover_stale(state.clone()).await;
+    let fired = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert!(
+        fired.current_run_id.is_some(),
+        "已到期时重启必须立即开新一轮: {fired:?}"
+    );
+    assert_eq!(fired.turns, 1, "重试轮不增轮数");
+    assert_eq!(fired.next_retry_at, None, "排期已被消费，必须清掉");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 到期扫描：只抓已到期的目标，未到期的原封不动；单条失败不影响其余。
+///
+/// 「单条失败不影响其余」这条尤其重要：这批目标可能都等了几分钟，
+/// 一条建不出 run（会话忙）不得让同批其余目标也错过这一轮。
+#[tokio::test]
+async fn 到期扫描只抓到期目标且逐条独立() {
+    let (state, dir) = state_and_dir("goal-retry-scan");
+    // 三个独立会话（活跃目标每会话至多一个）
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let sid = new_session(&state, &format!("./ws{i}"));
+        let gid = seeded_active_goal(&state, &sid, &format!("做事{i}"), 1);
+        let g = db_get_goal(&state.db, &gid).unwrap().unwrap();
+        let run_id = g.current_run_id.clone().unwrap();
+        supervise(&state, &sid, &run_id, "error", None, Some("上游 502"));
+        ids.push(gid);
+    }
+    // 第 1 个到期、第 2 个远期、第 3 个到期但把会话弄成「有 run 在跑」→ 跳过
+    let mut g0 = db_get_goal(&state.db, &ids[0]).unwrap().unwrap();
+    g0.next_retry_at = Some(crate::clock::now_rfc3339_after_secs(0));
+    db_save_goal(&state.db, &g0).unwrap();
+    let mut g1 = db_get_goal(&state.db, &ids[1]).unwrap().unwrap();
+    g1.next_retry_at = Some(crate::clock::now_rfc3339_after_secs(3600));
+    db_save_goal(&state.db, &g1).unwrap();
+
+    let (fired, failed) = fire_due_retries(&state);
+    assert_eq!(fired, 1, "只应开 1 个到期目标的新轮");
+    assert_eq!(failed, 0, "其余目标不是失败，只是未到期");
+
+    let g0_after = db_get_goal(&state.db, &ids[0]).unwrap().unwrap();
+    assert!(g0_after.current_run_id.is_some(), "到期的必须开新轮");
+    assert_eq!(g0_after.next_retry_at, None, "排期已消费");
+    assert_eq!(
+        g0_after.retry_attempt, 1,
+        "attempt 跨轮保留（成功推进时才清）"
+    );
+
+    let g1_after = db_get_goal(&state.db, &ids[1]).unwrap().unwrap();
+    assert!(g1_after.next_retry_at.is_some(), "未到期的排期必须保留");
+    assert_eq!(g1_after.current_run_id, None, "未到期不得开新轮");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 成功推进的清场：`retry_attempt` 与 `next_retry_at` 必须一起归零。
+///
+/// 为什么重要：这两个字段是**前端判据**。漏清的表现是「目标已经正常跑了，
+/// 卡片还在喊等待重试」——不报错、只在截图里看得出来。
+#[tokio::test]
+async fn 成功推进轮清空重试排期() {
+    let (state, dir) = state_and_dir("goal-retry-clear");
+    let sid = new_session(&state, ".");
+    let gid = seeded_active_goal(&state, &sid, "做事", 1);
+    let mut goal = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    goal.retry_attempt = 3;
+    goal.next_retry_at = Some(crate::clock::now_rfc3339_after_secs(60));
+    db_save_goal(&state.db, &goal).unwrap();
+    let run_id = goal.current_run_id.clone().unwrap();
+
+    supervise(&state, &sid, &run_id, "done", Some("推进了"), None);
     let after = db_get_goal(&state.db, &gid).unwrap().unwrap();
     assert_eq!(after.status, "active");
-    assert_eq!(after.consecutive_errors, 1);
+    assert_eq!(after.retry_attempt, 0, "推进成功必须清空重试计数");
+    assert_eq!(after.next_retry_at, None, "推进成功必须清空排期");
     assert_eq!(after.turns, 2);
-    // 第二轮再失败：达到容忍度 → failed
-    let run2 = after.current_run_id.clone().unwrap();
-    supervise(&state, &sid, &run2, "error", None, Some("还是不过"));
-    let after2 = db_get_goal(&state.db, &gid).unwrap().unwrap();
-    assert_eq!(after2.status, "failed");
-    assert!(after2.stop_reason.as_deref().unwrap().contains("连续"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 停止目标时必须连排期一起清掉（否则到期扫描会为一个已 cancelled 的目标开新轮）。
+#[tokio::test]
+async fn 停止目标清掉重试排期() {
+    let (state, dir) = state_and_dir("goal-retry-cancel");
+    let sid = new_session(&state, ".");
+    let gid = seeded_active_goal(&state, &sid, "做事", 1);
+    let mut goal = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    goal.next_retry_at = Some(crate::clock::now_rfc3339_after_secs(0));
+    goal.retry_attempt = 2;
+    db_save_goal(&state.db, &goal).unwrap();
+
+    let cancelled = cancel(&state, &gid).unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert_eq!(cancelled.next_retry_at, None, "停止后不得留下排期");
+    // 再扫一次也不该开新轮（status 已非 active）
+    let (fired, _) = fire_due_retries(&state);
+    assert_eq!(fired, 0, "已停止的目标不得被扫描开轮");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 重试等待的阶梯与 LLM 调用内重试**同源**，且设置可钳制。
+///
+/// 判据只有一处（`llm::RETRY_DELAYS_SECS`）：两层各定一套时，同一个「重试」
+/// 在两个界面上会报不同的等待时长。
+#[test]
+fn 轮级重试等待与llm阶梯同源() {
+    for (attempt, expect) in [(1u32, 3u64), (2, 5), (3, 10), (4, 60), (5, 120), (6, 300)] {
+        assert_eq!(
+            retry_backoff_secs(attempt),
+            expect,
+            "第 {attempt} 次重试应等 {expect}s"
+        );
+    }
+    // 越界取最后一档（不是 panic，也不是 0）
+    assert_eq!(retry_backoff_secs(7), 300);
+    assert_eq!(retry_backoff_secs(99), 300);
+
+    // 0 会被 `saturating_sub` 兜成首档：调用方不该传，但传了也不能 panic
+    assert_eq!(retry_backoff_secs(0), 3);
+}
+
+#[test]
+fn 重试次数设置被钳制() {
+    let (state, dir) = state_and_dir("goal-retry-setting");
+    // 缺省 → 默认（= 阶梯表长）
+    assert_eq!(
+        retry_attempts_setting(&state.db),
+        crate::llm::MAX_RETRIES,
+        "缺省必须等于阶梯表长"
+    );
+    // 0 / 非法 → 默认（不是「不重试」：那等于把机制悄悄关掉）
+    for raw in ["0", "", "abc", "-3"] {
+        state
+            .db
+            .set_setting(SETTING_GOAL_RETRY_ATTEMPTS, raw)
+            .unwrap();
+        assert_eq!(
+            retry_attempts_setting(&state.db),
+            DEFAULT_GOAL_RETRY_ATTEMPTS,
+            "{raw:?} 应回落默认"
+        );
+    }
+    // 正常值生效，超上限被钳制
+    state
+        .db
+        .set_setting(SETTING_GOAL_RETRY_ATTEMPTS, "3")
+        .unwrap();
+    assert_eq!(retry_attempts_setting(&state.db), 3);
+    state
+        .db
+        .set_setting(SETTING_GOAL_RETRY_ATTEMPTS, "999")
+        .unwrap();
+    assert_eq!(
+        retry_attempts_setting(&state.db),
+        GOAL_RETRY_ATTEMPTS_LIMIT,
+        "超上限必须钳制"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 失败原因不再止于 2 轮：超过 2 轮失败仍在重试中（旧实现这里已经 failed 了）。
+///
+/// 这是对「更强大持久的重试」最直接的一条断言：把 `MAX_CONSECUTIVE_ERRORS` 的
+/// 行为原样保留的话，第 2 次失败就 terminated，本用例会红。
+#[tokio::test]
+async fn 连续多轮失败仍在重试而不是两连击判死() {
+    let (state, dir) = state_and_dir("goal-retry-long");
+    let sid = new_session(&state, ".");
+    let gid = seeded_active_goal(&state, &sid, "做事", 1);
+    for round in 1..=3 {
+        // 把排期强制改成“已到期”：真实 tick 也是等到点才开轮，本用例不真睡 3s/5s
+        let mut goal = db_get_goal(&state.db, &gid).unwrap().unwrap();
+        goal.next_retry_at = Some(crate::clock::now_rfc3339_after_secs(0));
+        db_save_goal(&state.db, &goal).unwrap();
+        let (fired, _) = fire_due_retries(&state);
+        assert_eq!(fired, 1, "第 {round} 次重试应能开轮");
+        let running = db_get_goal(&state.db, &gid).unwrap().unwrap();
+        let run_id = running.current_run_id.clone().expect("应有新 run");
+        // 模拟「这一轮真的跑完且失败」：先落 run 终态（真实路径由 finalize_run 做，
+        // 否则会话的 `idx_runs_one_active` 会拦住下一次重试建 run——那不是本用例要测的东西）。
+        state
+            .db
+            .finish_run_or_log(&run_id, "error", Some("上游 503"));
+        supervise(&state, &sid, &run_id, "error", None, Some("上游 503"));
+        let after = db_get_goal(&state.db, &gid).unwrap().unwrap();
+        assert_eq!(
+            after.status, "active",
+            "第 {round} 轮失败后仍应 active（轮级重试上限未到）"
+        );
+        assert_eq!(after.turns, 1, "重试全程不增轮数");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

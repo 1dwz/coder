@@ -435,6 +435,10 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // spec-kit 快照自动检查：上游更新频繁，快照不能长期冻结（详见 `spawn_spec_kit_refresh`）。
     spawn_spec_kit_refresh(state.clone());
 
+    // 长期目标的轮级重试：失败后按阶梯排期到点再试（详见 `spawn_goal_retry`）。
+    // 必须独立成一个短周期任务：maintenance 是 300s 一拍，承载不了 3s 级的等待。
+    spawn_goal_retry(state.clone());
+
     tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
     Ok(state)
 }
@@ -467,6 +471,16 @@ pub(crate) const RESIDENT_PLUGIN_WATCH: &str = "plugin_watch";
 pub(crate) const RESIDENT_LAN_SUPERVISOR: &str = "lan_supervisor";
 /// spec-kit 快照的自动检查（见 [`crate::spec_kit::auto_refresh_if_due`]）。
 pub(crate) const RESIDENT_SPEC_KIT: &str = "spec_kit_refresh";
+/// 长期目标的**轮级重试到期扫描**（见 [`crate::goal::fire_due_retries`]）。
+pub(crate) const RESIDENT_GOAL_RETRY: &str = "goal_retry";
+
+/// 轮级重试扫描周期（秒）。
+///
+/// 取 2s 的理由是**阶梯最短档是 3s**：tick 比它慢的话第一档就会被拉成
+/// 「下一个 tick」，实际等待变成 2s 的整数倍（3s → 4s、5s → 6s）。
+/// 成本可忽略：一轮就是一次 `next_retry_at IS NOT NULL` 的过滤，
+/// 绝大多数时候命中 0 行（目标正常情况下根本没有排期）。
+const GOAL_RETRY_TICK_SECS: u64 = 2;
 
 /// 启动**常驻维护任务**：周期回收命令输出落盘文件（`%TEMP%`）与各会话工作区的
 /// 粘贴落盘文件（`.coder/tmp`）。
@@ -487,6 +501,39 @@ fn spawn_maintenance(state: SharedState) {
         resident::drive(registry, handle, move || {
             let state = st.clone();
             async move { maintenance_round(&state).await }
+        })
+        .await;
+    });
+}
+
+/// 启动**长期目标轮级重试**的到期扫描任务。
+///
+/// 为何必须有：目标一轮失败后按阶梯排期（`goals.next_retry_at`），到点要有人真的
+/// 开新一轮。`supervise` 只在**有 run 刚收尾**时被调——排期的那一刻正是 run 刚死的时候，
+/// 没人会再叫它；没有这个 tick，目标会一直停在「等待重试」直到用户手动恢复。
+///
+/// 为何要短周期（[`GOAL_RETRY_TICK_SECS`]）：阶梯最短一档是 3s，tick 太慢会把
+/// 3s 的等待拉成一个 tick 的长度，用户看到的倒计时与实际不符。
+///
+/// 单轮内逐条目标独立成败（`fire_due_retries` 内部汇总），真 panic 由 [`resident::drive`]
+/// 隔离并计入 `/api/health` 的 `residents` 读数——扫停摆的表现是「目标永远不再开新轮」，
+/// 没有读数时无法与「上游真的整夜不可用」区分。
+fn spawn_goal_retry(state: SharedState) {
+    let handle = state
+        .residents
+        .register(RESIDENT_GOAL_RETRY, GOAL_RETRY_TICK_SECS);
+    let registry = state.residents.clone();
+    tokio::spawn(async move {
+        let st = state.clone();
+        resident::drive(registry, handle, move || {
+            let state = st.clone();
+            async move {
+                let (fired, failed) = goal::fire_due_retries(&state);
+                if fired > 0 || failed > 0 {
+                    // 未完成项单独告警：它们会在下一个 tick 重试，但持续失败必须可被看见。
+                    tracing::info!(fired, failed, "目标重试到期扫描完成");
+                }
+            }
         })
         .await;
     });

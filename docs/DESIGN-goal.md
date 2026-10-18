@@ -124,7 +124,7 @@ blocked 时必填）。blocked 不是「结束」的同义词：
 - **决策在收尾时**（`supervise → settle_claimed`）：`<3` 续跑，续跑提示带「连续第 n/3 轮」
   并要求换路径/降级/自行拍板；`=3` 才写 `blocked` 终态。
 - 正常推进轮（done 且未声明阻塞）清零计数；基础设施 error 轮不动计数（它由独立的
-  连续 2 轮 error 路径处理）。
+  轮级重试阶梯处理，见 §3.4）。
 - blocked 续跑时清掉 `finish_claimed/finish_outcome/report`（受阻报告不是最终交付物，
   只作为工具卡留在消息流），保留 `blocked_count/last_blocker`——判据跨轮存在。
 - 前端结论卡按工具结果的 `outcome` 渲染：blocked 显示阻塞报告警告卡，副标题随次数变化——
@@ -175,6 +175,30 @@ blocked 时必填）。blocked 不是「结束」的同义词：
 - **与 `supervise` 的关系**：恢复把 `current_run_id` 指向新 run，被取消的旧轮收尾时
   `supervise` 查不到匹配行（它只处理 `status='active' AND current_run_id=?`），不会误推进新周期。
 
+### 3.4 轮级失败：按阶梯排期到点再试（跨重启生效）
+
+一个目标轮以 `error` 收尾时，**不立刻开新一轮**，而是把「下次什么时候试」落库：
+
+| 字段 | 含义 |
+|---|---|
+| `goals.retry_attempt` | 已排期的第几次重试（0 = 无）。**成功推进轮才清零** |
+| `goals.next_retry_at` | 下次开轮时刻（RFC3339）；NULL = 无排期 |
+
+- 档位直接读 `llm::RETRY_DELAYS_SECS`（`goal::retry_backoff_secs`）：两个层级必须等一样久，
+  否则同一件事在两个界面上会报两套时间。
+- 决策点有两个且**共用 `schedule_retry`**（一处判据）：`supervise` 的 error 分支（run 刚收尾）
+  与 `recover_stale`（进程重启时的补跑）。两处各写一份阈值必漂移，
+  而漂移的表现是「重启后的失败更宽容」——不报错。
+- 到点开跑由 **`main::spawn_goal_retry`**（`RESIDENT_GOAL_RETRY`，tick 2s）驱动：
+  `supervise` 只在有 run 刚收尾时被调，而排期那一刻正是 run 刚死的时候，没人会再叫它。
+  tick 取 2s 是因为阶梯最短一档是 3s（更慢会把 3s 拉成一整拍）。
+- `recover_stale` 必须**尊重排期**：未到期 → 跳过（否则重启一次就把等待清零），
+  已到期 → 当场续跑（否则长时间停机就把目标永久卡在等待里）。这是「跨重启生效」的唯一判据。
+- 清场点五处（成功推进 / 取消 / 恢复 / 删除 / 开新一轮）共用一个 `clear_retry`：
+  漏一处的表现是「目标已在正常跑，卡片还在喊等待重试」（不报错）。
+- 前端：`retryStatus.js::goalRetryLine`（纯函数，1s tick 倒计时）渲染成目标卡一行
+  「⟳ 等待重试（第 n/6 次，剩余 Xs）」，收起态也显示——收起是常态，看不到等于没实现。
+
 ## 4. 关键不变量
 
 ### 4.1 `supervise` 在 `finalize_run` 里、早于队列推进
@@ -216,12 +240,15 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 
 ### 4.4 终止是有界的
 
-- 连续 `MAX_CONSECUTIVE_ERRORS`（2）轮基础设施 error → `failed`。**首轮失败会带着失败
-  原因续跑一次**（bounded recovery）。
+- 轮级基础设施 error：按 **与 LLM 调用同一张阶梯**排期重试（3s / 5s / 10s / 60s / 120s / 300s），
+  最多 `goal_retry_attempts` 次（默认 6 = 表长）；用尽才 `failed`（§3.4）。
+  **旧实现是「连续 2 轮 error 即 failed」**，一次上游抖动就可能废掉已跑十几轮的目标。
 - 同一阻塞条件连续 `MAX_CONSECUTIVE_BLOCKED`（3）轮 → `blocked`（§3.1）。
-- 轮数上限（`goal_max_turns`，**开启时快照**）→ `failed`。
+- 轮数上限（`goal_max_turns`，**开启时快照**）→ `failed`。**重试轮不增轮数**，
+  否则 6 次重试会把上限吃光（等于换了个名字的判死）。
 - token 预算耗尽（`goal_token_budget`，**开启时快照**；0 = 不限）→ `failed`（§3.2）。
 - 续跑 run 创建失败（DB 故障 / 会话忙）→ `failed`（没有可恢复的执行载体）。
+  **例外**：重试轮建 run 失败**不判死**，保留排期等下一次 tick（见 §3.4）。
 
 ### 4.5 取消即停止整个目标
 
@@ -273,8 +300,10 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   `supervise`，无需特殊处理。
 - `goal::recover_stale`（启动时）处理**当前轮已终态、但 supervise 没来得及跑**的情况
   （进程在两者之间被杀）：已声明结局 → 走同一个 `settle_claimed`（complete 归档 / blocked
-  续跑或判终态）；`done` → 清零阻塞计数后推进；`error`/`interrupted`
-  → 计入连续失败后推进或判 failed。
+  续跑或判终态）；`done` → 清零阻塞与重试计数后推进；`error`/`interrupted`
+  → 走与 `supervise` 同一个 `schedule_retry`（排期或判 failed）。
+- **排期优先于一切**：带 `next_retry_at` 的目标先看它——未到期就跳过（重启不得把等待
+  清零）、已到期就当场续跑（长停机后等待早该结束）。这条是「重试跳重启仍生效」的唯一判据。
 
 ## 6. 工具集与前端
 
@@ -358,6 +387,11 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
     提交成功后必须清空 `images`/`pastes`，否则下一条消息会把它们重复带上。
 - 渲染位置：目标区属于会话线程（`threadPane.jsx` 里的 `<GoalSection>`），位于消息区之下、
   输入区之上——目标是**会话级持续状态**，放进消息流会随滚动消失。
+- **等待重试**：目标带 `next_retry_at` 时（§3.4），目标卡在**收起态与展开态都**显示
+  「⟳ 等待重试（第 n/6 次，剩余 Xs）」（倒计时 1s tick）；到期未接手时转错误色
+  （2s tick 内正常，持续则说明 `spawn_goal_retry` 停了）。文案与判据全在
+  `retryStatus.js`（纯函数、有单测），渲染层不得自己拼。分母来自设置 `goal_retry_attempts`，
+  读不到时只说「第 n 次」而不编分母。
 - **恢复按钮与停止按钮同位置互斥**：`active` 显示停止（`IcoPause`）；未达成终态
   （`isGoalResumable`：已停止 / 失败 / 已受阻）显示恢复（`IcoPlay`）；已达成两者都不显示
   （只有编辑/删除/展开）。可恢复判据只在 `goalCard.js` 一处，渲染层不得再写状态字面量
@@ -400,7 +434,11 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 ## 8. 测试护栏
 
 - 后端 `crates/app/src/goal/tests.rs`：持久层（单活跃索引 + 旧列迁移幂等 + 真旧版表迁移）、
-  推进/终止决策、轮数上限、token 预算耗尽与按目标覆盖、失败退避、
+  推进/终止决策、轮数上限、token 预算耗尽与按目标覆盖、
+  **轮级重试阶梯**（按阶梯排期、**不占轮数**、用尽才 failed、`recover_stale` 尊重排期
+  两个方向、到期扫描只抓到期且逐条独立、成功推进/停止清场、与 `llm` 阶梯同源、设置钳制、
+  连续多轮失败仍在重试——反向对照：`schedule_retry` 改回立即判死、注掉 `recover_stale`
+  的 `next_retry_at` 判据、把 `goal.turns += 1` 加回排期 → 逐一变红并已实测）、
   blocked 三连判据（同条件累加/换条件重置/推进清零/参数校验/**同 run 重复调用不重复计数**/
   complete 打断连续性/**最后一轮 blocked 仍受轮数上限与 token 预算约束，不绕过续跑**）、
   `get_goal_status` 只读工具（字段/门控/清单同源）、取消、重启恢复、
@@ -423,7 +461,11 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   **`/goal` 首轮 run 的认领与订阅**（两处入口都断言，反向对照 5 方向全红）、
   **Goal 模式下 `@` 文件引用可用**（只关 `/`；含「补全弹层 Esc 先于 Goal 退出」的顺序断言）、
   **图片/附件不被静默丢弃**（两处入口都断言第三个参数、`useGoal`→`api` 字段收敛、后端
-  共用 `validate_input`）。
+  共用 `validate_input`）、
+  **目标卡真的渲染「等待重试」行**（收起+展开两处、1s tick、`overdue` 态、上限来自设置
+  读数；反向对照：删掉收起态那一段 → 即红）与
+  **阶段条显示重试次数**（事件分发 / 阶段推送 / 兜底 tick 避让三处接线；反向对照：
+  删掉 `if (ev.type === 'retry')` 整支 → 即红）。
 - 前端 `frontend/src/goalContract.test.mjs`：直接解析 Rust 常量/DTO/上限，六态集合、
   blocked/预算/草稿三字段、blocker=1000 与文本=8000 双上限逐项对齐，
   **草稿工具名 / 自动批准时限 / 反馈上限与 `goal/draft.rs` 逐字一致**

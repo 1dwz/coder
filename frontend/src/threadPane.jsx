@@ -30,7 +30,7 @@ function isInjectedUserMessage(m) {
 
 export function ThreadPane({
   current, busy, messages, decorated, blocks, bottomRef,
-  phaseActive, activeEmpty, planActive, wsMissing,
+  phaseActive, activeEmpty, planActive, wsMissing, retryText, goalRetryMax,
   undoInfo, undoOpen, setUndoOpen, setUndoInfo, undoNote, handleUndoChanges,
   goalCtl, compact, setCompact,
   queue, queueEdit, setQueueEdit, saveQueueEdit, beginQueueEdit, handleUnqueue,
@@ -117,7 +117,7 @@ export function ThreadPane({
 
   </div>
   {/* 底部固定阶段状态条：仅当活跃气泡为空时显示（有文字流出自动隐去） */}
-  <WorkChip phase={phaseActive} visible={activeEmpty} />
+  <WorkChip phase={phaseActive} visible={activeEmpty} retryText={retryText} />
   {/* 只读回合的常驻标记：与 WorkChip 不同，它在整段回合里都在（文字流出后仍需
       让人确认「这一条不会改我的文件」）。来源是 run.mode，不是输入框开关。 */}
   {planActive && (
@@ -209,6 +209,7 @@ export function ThreadPane({
     onResume={goalCtl.resume}
     onEdit={goalCtl.edit}
     onRemove={goalCtl.remove}
+    goalRetryMax={goalRetryMax}
   />
   {/* 上下文压缩的一行说明：折叠了几条 / 为什么没压成 / 为什么失败。
       **不按 busy 隐藏**（与撤销说明相反）：压缩是会话级的一次性事实，

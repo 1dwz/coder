@@ -622,7 +622,11 @@ fn 错误可重试性分类() {
         detail: "x".into()
     }
     .is_retryable());
-    assert!(LlmError::Server("x".into()).is_retryable());
+    assert!(LlmError::Server {
+        retry_after: None,
+        detail: "x".into()
+    }
+    .is_retryable());
     assert!(
         LlmError::Incomplete("x".into()).is_retryable(),
         "流式响应不完整必须可重试（旧实现把断流当正常结束，一字都不重试）"
@@ -658,34 +662,65 @@ fn retry_after解析() {
     );
 }
 
-/// 重试等待 = max(指数退避, Retry-After)：上游明确要求等待时必须遵守，
-/// 否则固定 2s/4s/8s 会反复撞 429 耗尽重试。
+/// 重试等待 = max(阶梯档位, Retry-After)，再受单次上限封顶。
+///
+/// 为什么是 max 而不是「有 Retry-After 就照它」：上游建议的等待是**下界**
+/// （它只说“至少等这么久”）；阶梯在早期几档比它更保守，两者取大才两头都不吃亏。
 #[test]
-fn retry_delay_遵守RetryAfter() {
-    // 无 Retry-After → 纯退避（≈ base*2^attempt）
-    let d0 = retry_delay(0, None);
-    assert!(
-        d0 >= Duration::from_secs(1) && d0 <= Duration::from_secs(3),
-        "第 0 次退避 ≈2s±20%: {d0:?}"
+fn retry_delay_阶梯与RetryAfter取大并封顶() {
+    // 无 Retry-After → 就是阶梯档位本身（不准有抖动：档位要能逐档断言）
+    assert_eq!(
+        retry_delay(0, None),
+        Duration::from_secs(3),
+        "第 1 档固定 3s"
     );
+    assert_eq!(retry_delay(1, None), Duration::from_secs(5));
+    assert_eq!(retry_delay(2, None), Duration::from_secs(10));
+    assert_eq!(retry_delay(3, None), Duration::from_secs(60));
+    assert_eq!(retry_delay(4, None), Duration::from_secs(120));
+    assert_eq!(retry_delay(5, None), Duration::from_secs(300));
 
-    // Retry-After 大于退避 → 用 Retry-After
-    let d = retry_delay(0, Some(60));
-    assert_eq!(d, Duration::from_secs(60), "60s Retry-After 应覆盖 2s 退避");
+    // Retry-After 大于阶梯 → 用上游建议
+    assert_eq!(
+        retry_delay(0, Some(60)),
+        Duration::from_secs(60),
+        "60s Retry-After 应覆盖 3s 档位"
+    );
+    // Retry-After 小于阶梯 → 用阶梯（上游的下界不构成缩短理由）
+    assert_eq!(
+        retry_delay(4, Some(5)),
+        Duration::from_secs(120),
+        "5s Retry-After 不应把 120s 档位缩短"
+    );
+    // 上游要求超出上限 → 封顶在 300s（否则「停止」最长要等满上游给的任意时长）
+    assert_eq!(
+        retry_delay(0, Some(3600)),
+        Duration::from_secs(300),
+        "超过单次上限的 Retry-After 必须封顶到 300s"
+    );
+}
 
-    // Retry-After 小于退避（第 4 次退避 = 32s±20% ∈ [25.6s, 38.4s]，Retry-After=5s）→ 用退避。
-    // backoff_delay 带抖动，两次调用值不同，故断言**区间**而非精确相等：
-    // 结果必须落在退避带内且远大于 5s（即 Retry-After 未生效）。
-    let d4 = retry_delay(4, Some(5));
-    let ms4 = d4.as_millis();
-    assert!(
-        (25_000..=39_000).contains(&ms4),
-        "第 4 次退避应在 [25.6s,38.4s] 带内: {d4:?}"
+/// 阶梯表本身就是「重试次数」的唯一来源：表长 6 = 6 次重试 / 最多 7 次请求。
+///
+/// 这条守着两个容易漂的方向：①有人只改表不改次数（多出来的档位永远用不到，
+/// 或次数多于档位导致下标越界）；②有人把上限 300 从表里拿掉、另起一个常量。
+#[test]
+fn 阶梯表长度与重试次数同源() {
+    assert_eq!(MAX_RETRIES as usize, RETRY_DELAYS_SECS.len());
+    assert_eq!(RETRY_DELAYS_SECS, [3, 5, 10, 60, 120, 300]);
+    assert_eq!(
+        *RETRY_DELAYS_SECS.last().unwrap(),
+        MAX_RETRY_WAIT_SECS,
+        "最后一档必须等于单次等待上限（两者描述的是同一个事实）"
     );
     assert!(
-        d4 > Duration::from_secs(5),
-        "5s Retry-After 不应生效（退避更大）"
+        RETRY_DELAYS_SECS.windows(2).all(|w| w[0] < w[1]),
+        "阶梯必须严格递增: {RETRY_DELAYS_SECS:?}"
     );
+    // 越界档位回落最后一档，不得 panic（生产路径靠 `attempts_done < MAX_RETRIES` 挡住，
+    // 但这条兜底要在，否则改错调用点就是一个下标 panic）。
+    assert_eq!(retry_step_secs(MAX_RETRIES), MAX_RETRY_WAIT_SECS);
+    assert_eq!(retry_step_secs(u32::MAX), MAX_RETRY_WAIT_SECS);
 }
 
 #[test]
@@ -708,9 +743,20 @@ fn http错误分类() {
         classify_http_error(401, "", None),
         LlmError::Auth(_)
     ));
+    // 5xx 也要保留上游建议的等待时长（旧实现只看状态码，把这个头丢掉了）
+    assert!(matches!(
+        classify_http_error(503, "", Some(90)),
+        LlmError::Server {
+            retry_after: Some(90),
+            ..
+        }
+    ));
     assert!(matches!(
         classify_http_error(503, "", None),
-        LlmError::Server(_)
+        LlmError::Server {
+            retry_after: None,
+            ..
+        }
     ));
     assert!(matches!(
         classify_http_error(400, "This model's maximum context length is 8192", None),
@@ -729,14 +775,95 @@ fn 溢出识别() {
     assert!(!is_context_overflow("invalid parameter"));
 }
 
+/// 限流头家族的取值口径：`Retry-After`、`x-ratelimit-reset-after`（相对秒）、
+/// `x-ratelimit-reset`（epoch 秒），三者取**最早到期**。
+///
+/// 为何不是只认标准头：实测中转站普遍只发 `x-ratelimit-*`，只认 `Retry-After` 时
+/// 它们给的建议全部丢失，表现是「上游说等 60s，我们 3s 就撞回去」。
+///
+/// 为何取最早而不是最大：三个头是同一限流窗口的不同口径，取最大等于把窗口当两倍长。
 #[test]
-fn 退避时长指数增长且带抖动() {
-    let d0 = backoff_delay(0).as_millis();
-    let d1 = backoff_delay(1).as_millis();
-    let d2 = backoff_delay(2).as_millis();
-    assert!((1600..=2400).contains(&d0), "d0={d0}");
-    assert!((3200..=4800).contains(&d1), "d1={d1}");
-    assert!((6400..=9600).contains(&d2), "d2={d2}");
+fn 限流头家族取最早到期() {
+    use reqwest::header::{HeaderMap, HeaderValue};
+    // 用 fn 而不是闭包：`HeaderMap::insert` 要求头名是 `&'static str`，
+    // 闭包参数的生命周期不会传播到内部（E0521）；换成无捕获函数即可。
+    fn build(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+    let now = 1_700_000_000u64;
+
+    // 标准头：秒数
+    assert_eq!(
+        retry_after_from_headers_at(&build(&[("retry-after", "60")]), now),
+        Some(60)
+    );
+    // 标准头：HTTP-date（距 now 的秒数）
+    assert_eq!(
+        retry_after_from_headers_at(
+            &build(&[("retry-after", "Tue, 14 Nov 2023 22:13:40 GMT")]),
+            now
+        ),
+        Some(20),
+        "HTTP-date 形式必须换算成相对秒数"
+    );
+    // 相对秒数：带小数时向上取整（提前一秒回去就会再撞一次）
+    assert_eq!(
+        retry_after_from_headers_at(&build(&[("x-ratelimit-reset-after", "12.2")]), now),
+        Some(13)
+    );
+    // epoch 秒：换算成剩余秒数；已过期则为 0（不是 None：它确实说了“现在就可以试”）
+    assert_eq!(
+        retry_after_from_headers_at(&build(&[("x-ratelimit-reset", "1700000090")]), now),
+        Some(90)
+    );
+    assert_eq!(
+        retry_after_from_headers_at(&build(&[("x-ratelimit-reset", "1700000000")]), now),
+        Some(0)
+    );
+    // 多个头共存：取最早到期
+    assert_eq!(
+        retry_after_from_headers_at(
+            &build(&[
+                ("retry-after", "120"),
+                ("x-ratelimit-reset-after", "60"),
+                ("x-ratelimit-reset", "1700000010"),
+            ]),
+            now
+        ),
+        Some(10),
+        "三个头都在时必须取最早到期（epoch 那一个）"
+    );
+    // 一个都没有 / 非法值 → None（不猜）
+    assert_eq!(retry_after_from_headers_at(&build(&[]), now), None);
+    assert_eq!(
+        retry_after_from_headers_at(&build(&[("retry-after", "abc")]), now),
+        None
+    );
+}
+
+/// `Server` 携带的 `retry_after` 必须经同一个出口 `LlmError::retry_after()` 吐出来，
+/// 否则 5xx 即使存下了头部值也没人用。
+#[test]
+fn 可重试错误的上游等待建议只有一个出口() {
+    let server = LlmError::Server {
+        retry_after: Some(45),
+        detail: "503".into(),
+    };
+    assert_eq!(server.retry_after(), Some(45), "5xx 的建议时长必须可见");
+    assert_eq!(server.kind(), "server");
+    let rate = LlmError::RateLimit {
+        retry_after: Some(20),
+        detail: "429".into(),
+    };
+    assert_eq!(rate.retry_after(), Some(20));
+    assert_eq!(rate.kind(), "rate_limit");
+    // 不可重试类不该凭空给出建议（否则调用方会为一个注定失败的请求等待）
+    assert_eq!(LlmError::Auth("401".into()).retry_after(), None);
+    assert_eq!(LlmError::Network("x".into()).retry_after(), None);
 }
 
 #[test]
@@ -1291,7 +1418,10 @@ fn 错误恢复分档_只有溢出值得压缩_认证类直接放弃() {
     for e in [
         LlmError::Network("x".into()),
         LlmError::Timeout("x".into()),
-        LlmError::Server("x".into()),
+        LlmError::Server {
+            retry_after: None,
+            detail: "x".into(),
+        },
         LlmError::RateLimit {
             retry_after: None,
             detail: "x".into(),
@@ -1320,7 +1450,10 @@ fn 恢复分档与可重试集合不冲突() {
             retry_after: None,
             detail: "x".into(),
         },
-        LlmError::Server("x".into()),
+        LlmError::Server {
+            retry_after: None,
+            detail: "x".into(),
+        },
         LlmError::Auth("x".into()),
         LlmError::Overflow("x".into()),
         LlmError::Parse("x".into()),
@@ -1519,6 +1652,10 @@ async fn 内嵌api_error在真实重试循环里被救回() {
     let client = build_client();
     // 读数落在进程级 static 上：拿锁，避免与其他用例互相盖掉
     let _rec_lock = llm_record_lock().await;
+    // 重试等待换成立即返回：本用例关心的是「重试了几次、救没救回来」，
+    // 而「等多久」已由 `retry_delay_阶梯与RetryAfter取大并封顶` 逐档钉住。
+    // 不换的话这一条要在第一档真等 3s。
+    noop_retry_wait();
 
     // ① 抖一次就好：第二次请求拿到正文，任务不该失败
     let (addr, hits) = serve(1, false).await;
@@ -1552,6 +1689,143 @@ async fn 内嵌api_error在真实重试循环里被救回() {
             .as_deref()
             .is_some_and(|e| e.contains("内嵌请求错误")),
         "失败原因必须留在读数里，否则这一行等于空的：{rec2:?}"
+    );
+}
+
+/// 真重试循环里：上游给的建议时长真的被用上了，且重试次数严格等于阶梯表长。
+///
+/// 为什么必须有一条「真循环」用例：`retry_delay` 的纯函数断言只能证明“算得对”，
+/// 证明不了“调用处用了它”——旧实现恰好是「只在 429 时把头部值存进错误对象，
+/// 5xx 直接丢掉」，那类缺陷在纯函数层完全看不出来。
+///
+/// 反向对照：把 `classify_http_error` 的 5xx 分支改回 `retry_after: None`（旧行为），
+/// 或者把重试循环的 `e.retry_after()` 换成 `None`，本用例两个断言都会红。
+#[tokio::test]
+async fn 真重试循环按上游建议等待且次数有界() {
+    use axum::extract::State as AxumState;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// 每次都失败（用于验“最终失败”与次数上限）；带指定的限流头。
+    #[derive(Clone)]
+    struct Gate {
+        hits: Arc<AtomicUsize>,
+        status: u16,
+        /// （头名, 头值）；空 = 不发任何限流头
+        headers: Vec<(&'static str, &'static str)>,
+        /// true = 永远失败；false = 第二次起成功
+        always_fail: bool,
+    }
+
+    async fn handler(AxumState(g): AxumState<Gate>) -> Response {
+        let n = g.hits.fetch_add(1, Ordering::SeqCst) + 1;
+        if !g.always_fail && n > 1 {
+            return axum::Json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "ok"},
+                             "finish_reason": "stop"}]
+            }))
+            .into_response();
+        }
+        let code = StatusCode::from_u16(g.status).unwrap();
+        let mut resp = (code, "upstream busy").into_response();
+        for (k, v) in &g.headers {
+            if let Ok(val) = axum::http::HeaderValue::from_str(v) {
+                resp.headers_mut().insert(
+                    axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    val,
+                );
+            }
+        }
+        resp
+    }
+
+    async fn serve(g: Gate) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let hits = g.hits.clone();
+        let app = Router::new().route("/v1/chat/completions", post(handler).with_state(g));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, hits)
+    }
+
+    let gate = |status: u16, headers: Vec<(&'static str, &'static str)>, always_fail: bool| Gate {
+        hits: Arc::new(AtomicUsize::new(0)),
+        status,
+        headers,
+        always_fail,
+    };
+    let msgs = vec![ChatMessage {
+        role: "user".into(),
+        content: Some("hi".into()),
+        tool_calls: None,
+        tool_call_id: None,
+        images: Vec::new(),
+    }];
+    let cfg_for = |addr: std::net::SocketAddr| LlmConfig {
+        base_url: format!("http://{addr}/v1"),
+        api_key: "root".into(),
+        model: "m-retry-wait".into(),
+        context_window: 0,
+        max_tokens: 0,
+        vision: false,
+        session_id: "s".into(),
+        thinking: crate::thinking::Plan::follow(),
+    };
+    let client = build_client();
+    noop_retry_wait();
+    take_recorded_retry_waits(); // 清掉本线程可能残留的记录
+
+    // ① 503 + Retry-After: 45 → 等到 45s（远大于 3s 首档），第二次成功
+    let (addr, _hits) = serve(gate(503, vec![("retry-after", "45")], false)).await;
+    let reply = chat_with_retry(&client, &cfg_for(addr), &msgs, &[])
+        .await
+        .expect("5xx 是可重试的瞬时故障，第二次必须成功");
+    assert_eq!(reply.message.content.as_deref(), Some("ok"));
+    assert_eq!(
+        take_recorded_retry_waits(),
+        vec![45],
+        "5xx 带来的 Retry-After 必须被真重试循环使用（旧实现把它丢掉了，只会等 3s）"
+    );
+
+    // ② 429 + 只有 x-ratelimit-reset-after → 也要用上（标准头缺失时的补充来源）
+    let (addr, _hits) = serve(gate(429, vec![("x-ratelimit-reset-after", "20")], false)).await;
+    take_recorded_retry_waits();
+    chat_with_retry(&client, &cfg_for(addr), &msgs, &[])
+        .await
+        .expect("429 后第二次必须成功");
+    assert_eq!(
+        take_recorded_retry_waits(),
+        vec![20],
+        "x-ratelimit-reset-after 是上游建议的补充来源，必须生效"
+    );
+
+    // ③ 一直失败：请求次数 = 1 首次 + 阶梯表长，等待序列 = 阶梯本身
+    let (addr, hits) = serve(gate(429, Vec::new(), true)).await;
+    take_recorded_retry_waits();
+    let err = chat_with_retry(&client, &cfg_for(addr), &msgs, &[])
+        .await
+        .expect_err("一直 429 最终必须报错");
+    assert!(err.is_retryable(), "报告的是限流错误本身：{err}");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        MAX_RETRIES as usize + 1,
+        "最多 1 + 阶梯表长 次请求"
+    );
+    assert_eq!(
+        take_recorded_retry_waits(),
+        RETRY_DELAYS_SECS.to_vec(),
+        "等待序列必须逐档等于阶梯（无抖动、无指数翻倍）"
+    );
+    assert_eq!(
+        last_llm_call().map(|r| r.attempts),
+        Some(MAX_RETRIES + 1),
+        "读数必须体现真实的请求数"
     );
 }
 

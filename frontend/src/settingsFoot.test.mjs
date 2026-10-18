@@ -156,6 +156,7 @@ t('每个「改完不点保存」的分区都必须真的落盘', () => {
     [GENERAL, 'putSettingsNow({ skills_dir: e.target.value })', '常规：技能目录'],
     [GOAL, 'putSettingsNow({ ask_timeout_secs:', '提问与目标：提问超时'],
     [GOAL, 'putSettingsNow({ goal_max_turns:', '提问与目标：轮数上限'],
+    [GOAL, 'putSettingsNow({ goal_retry_attempts:', '提问与目标：轮级失败重试次数'],
     [GOAL, 'putSettingsNow({ goal_ask_timeout_secs:', '提问与目标：目标内提问超时'],
     [GOAL, 'putSettingsNow({ goal_token_budget:', '提问与目标：token 预算'],
   ]
