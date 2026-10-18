@@ -346,6 +346,40 @@ register('⑥ 前端源码注释里的仓库相对路径真实存在', () => {
   )
 })
 
+register('⑦ CONFIGURATION.md 的空号声明与实际占用一致（手写清单不漂移）', () => {
+  const conf = readFileSync(path.join(ROOT, 'docs/CONFIGURATION.md'), 'utf8')
+  const rulePath = path.join(ROOT, '.coder/rules/规则与记忆时效性.md')
+  const rule = readFileSync(rulePath, 'utf8')
+
+  // 从两处声明里抽「被声明为空号」的编号。
+  //  · CONFIGURATION.md 开头：`编号有缺口（§a、§b 没有对应小节）`
+  //  · 规则：`§a/§b空号保留`
+  const declared = new Set()
+  const confDecl = conf.match(/编号有缺口（([^）]+)没有对应小节/)
+  if (confDecl) for (const m of confDecl[1].matchAll(/§(\d+(?:\.\d+)*)/g)) declared.add(m[1])
+  const ruleDecl = rule.match(/((?:§\d+(?:\.\d+)*\/?)+)空号保留/)
+  if (ruleDecl) for (const m of ruleDecl[1].matchAll(/§(\d+(?:\.\d+)*)/g)) declared.add(m[1])
+
+  assert.ok(declared.size >= 1, `没能从两处声明里解析出空号（实得 ${declared.size} 个）——声明写法变了，判据已失联`)
+
+  // ① 声明为空号的编号，在文档里不得有对应小节
+  const offenders = []
+  for (const n of declared) {
+    const heading = new RegExp(`^#{2,5}\\s+${n.replace(/\./g, '\\.')}[.\\s]`, 'm')
+    if (heading.test(conf)) offenders.push(`§${n} 被声明为空号，但文档里有对应小节`)
+  }
+  assert.deepEqual(
+    offenders,
+    [],
+    '空号声明与实际占用不一致——有人新增了该小节却没改声明，读者会据此以为那功能不存在。\n' +
+      '修法：把该号从声明里删掉（并把新增小节登记进文档开头的导航表）。\n  ' + offenders.join('\n  '),
+  )
+
+  // ② 两处声明都要在场（任一被整段删掉即判失败，防「删声明绕过 ①」）
+  assert.match(conf, /编号有缺口（[^）]+没有对应小节/, 'CONFIGURATION.md 的空号声明段不见了')
+  assert.match(rule, /空号保留/, '规则里的「空号保留」句不见了——§号重编号的风险提示随之消失')
+})
+
 await runCases(cases)
 
 // 实测记录（2026-10-18，勿重复调查）：
