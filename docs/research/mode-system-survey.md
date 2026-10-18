@@ -753,7 +753,7 @@ export const powerUserProfile: ContextProfile = { name: 'Power User (Experimenta
 
 ## 4. earendil-works/pi
 
-**存在性确认**：`earendil-works/pi` 仓库存在（TS monorepo，`packages/{agent,ai,chord,coding-agent,codemode,durable,env,evals,mcp,protocol,server,telemetry,tui}`）。本仓 `.pi/system.md` / `.pi/system_append.md` 兼容路径所对应的上游就是这个仓库；**注意**上游用的是 `.pi/SYSTEM.md` 与 `.pi/APPEND_SYSTEM.md`（大写，见 §4.1），与本仓 `.pi/system.md`/`system_append.md` **文件名不同**，因此本仓的 `.pi` 兼容层是**自创约定，不是与上游文件互通**。工作区实测：`D:/MyFiles/workspace/rust/coder/.pi/` 目前只有一个 `goal.md`。
+**存在性确认**：`earendil-works/pi` 仓库存在（TS monorepo，`packages/{agent,ai,chord,coding-agent,codemode,durable,env,evals,mcp,protocol,server,telemetry,tui}`）。本仓 `.pi/system.md` / `.pi/system_append.md` 兼容路径所对应的上游就是这个仓库；**注意**上游用的是 `.pi/SYSTEM.md` 与 `.pi/APPEND_SYSTEM.md`（大写，见 §4.1），与本仓 `.pi/system.md`/`system_append.md` **文件名不同**，因此本仓的 `.pi` 兼容层是**自创约定，不是与上游文件互通
 
 ### 4.1 定义载体：Markdown 文件 + CLI 旗标 + 扩展 API，**没有 profile 概念**
 

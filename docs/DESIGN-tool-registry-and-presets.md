@@ -8,13 +8,17 @@
 形态已**被取代**（现存 `modes.rs::Mode` / `RunMode::Mode`），读时以现状文档为准。
 
 > 上游参照 deepseek-harness `packages/core/tools` + `docs/subsystems/tools.zh.md`（工具系统）、
-> declarative agent presets + `sdk-minimal`（模式系统）。
+> declarative agent presets + `sdk-minimal`（模式系统）。当时固定的上游参照 SHA 是
+> `5badb15009ae1756c3afe0ae0cef1faafc290ccc`（**有意不追新**：上游自述会有破坏性变更，
+> 追新会让验收基准漂移）；当时的目标书（已删除，结论已进入下文与 `.coder/memory/`）
+> 另给出四条实施约束：上游那套 TS 运行时**不进 coder**（只移植 seam 契约与语义）、
+> `RunMode::Plan` 的对外契约不得变、不引入 Node/pnpm 运行时、前端只做展示词汇投影与最小接线。
 
 ## 1. 基线与目标
 
-### 1.1 基线（2026-10-05 / 2026-10-06 实测，详见 `.pi/goal.md` §0）
 
-黑盒观测（`.tmp/accept_tool_mode.ps1`，run `baseline-20261006-011334`）：
+
+黑盒观测（一次性探针脚本，当时 run `baseline-20261006-011334`）：
 
 | 观测 | 基线值 |
 |---|---|
@@ -50,7 +54,7 @@ L1214~1229），无注册表、无流水线、无 preset。本文件下方的组
 | `ToolRuntime.register/restrict/schemas` | `ToolRegistry::{register_dynamic,unregister_dynamic,defs_for}` | 目的：把「有哪些工具」收敛为一处 |
 | `tools/pre-execute` waterfall + `ToolGuard` | `tools/pipeline.rs` 的 `ToolGate` 链 | 现有 mode/policy 判据改挂为 gate |
 | `ToolRestriction{allow,deny}` | `tools/registry.rs::ToolRestriction` | allow∩deny，作用域内注册不受限 |
-| `ToolPresentationMode` | `preset.rs::ToolPresentationMode`（声明 + 切换点；`native` 有效，`ptc` **已声明未实现，提交即 400**） | 目标物见 `.pi/goal.md` §8 #2 |
+| `ToolPresentationMode` | `preset.rs::ToolPresentationMode`（声明 + 切换点；`native` 有效，`ptc` **已声明未实现，提交即 400**） | 当时定下的方向：先只做 `native`，`ptc`（`run_code` 沙箱）单列为后续目标，**不得静默降级** |
 | agent preset（per-session 能力集） | `preset.rs::Preset` + `RunMode::Preset` | 本次只做内置声明式 preset |
 | `sdk-minimal` profile | `minimal` preset | 最小 roster |
 
@@ -249,10 +253,10 @@ resolve(raw) → 归一化规范名（resolve_builtin_tool → normalize_fs_tool
 2. **预设必须能被外部枚举**：只加 `RunMode` 枚举分支而没有 `GET /api/presets`，
    脚本无法确认 roster，判为未完成。
 3. **注册表必须双向可观测**：注册后 `/api/tools` 出现、注销后消失；只加不删判为未完成。
-4. **两次观测一致**：`.tmp/accept_tool_mode.ps1` 至少跑 2 次（不同端口/进程），
+4. **两次观测一致**：同一黑盒探针至少跑 2 次（不同端口/进程），
    结论不一致即判定无效。
 
-## 5. 迁移步骤（与 `.pi/goal.md` §9 对齐）
+## 5. 迁移步骤（按当时的里程碑表 M1~M6，均已完成）
 
 | 步 | 内容 | 交付物 |
 |---|---|---|
