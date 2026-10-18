@@ -522,7 +522,7 @@ run 不存在、查询 run 失败、重放事件失败。它们由 `stream_error
 `{"error":{"type":"api_error","message":"api_error"}}`**，两个 run 直接 `error`，一次退避重试都没有。
 当时的分档是「5xx → `Server`（可重试）；其余 → `Upstream`（GiveUp）」，
 于是**一次靠重试就能救回的抖动，变成了用户看到的任务失败**。
-查的时候注意：`/api/models` 与 `/v1/models` 全绿、手动 curl 一条短请求也全绿 ——
+查的时候注意：网关的 `/v1/models` 全绿、手动 curl 一条短请求也全绿 ——
 故障是瞬时的，只有翻 run 的 `status.error` 才看得到 `上游返回错误: api_error`。
 
 修的是判据而不是重试次数。`classify_inband_error()` 成为内嵌错误的**唯一**来源，
