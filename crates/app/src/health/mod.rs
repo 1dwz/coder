@@ -238,6 +238,14 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "pending": ask.pending,
             "answered_total": ask.answered_total,
         },
+        "goal_draft": {
+            // 挂起中的目标草稿审批数：有界（`goal::draft::MAX_PENDING_DRAFTS`）。
+            //
+            // 为何要看它：草稿轮会**阻塞**等审批，而它的超时是 180 秒——长期有值不等于故障
+            // （人正在看），但与 `ask.pending` 一起看就能区分「界面没渲染出卡片」与
+            // 「人只是慢」。两者都是长期结构，上限也都在代码里写死。
+            "pending": state.tools.draft_registry().pending(),
+        },
         "autopilot": {
             // 终态任务行数：超过保留上限（100）说明周期回收未生效，磁盘会无界增长。
             // 查询失败序列化为 null（「读不到」≠「0 条」，不得把故障伪装成健康值）。

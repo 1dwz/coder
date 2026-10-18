@@ -13,7 +13,7 @@ import { parseJson, fmtDuration } from './format.js'
 import { unwrapCodeFence, isSuccessfulFinish, isTruncatedHtml } from './finishCard.js'
 import { parseExternalToolName } from './blocks.js'
 import { CodeBlock, Markdown } from './markdown.jsx'
-import { answerAsk, getActiveRun, subscribeRun } from './api.js'
+import { answerAsk, reviewGoalDraft, getActiveRun, subscribeRun } from './api.js'
 import {
   EMPTY_ACTIVITY, ACTIVITY_PREVIEW_CHARS, isActivityEvent,
   reduceActivity, activityToolLabel, activityResultText, activityFailed,
@@ -23,13 +23,19 @@ import {
   TOOL_NAME as ASK_TOOL, CUSTOM_LABEL as ASK_CUSTOM_LABEL, parseAsk, createDraft,
   toggleOption, setCustom, setNote, hasAnswer, buildSubmission, buildDecline, summarizeAnswers,
 } from './askCard.js'
+// 草稿审批卡的数据层（与 askCard 同构：解析参数 / 交互态 / 提交载荷都是纯函数）。
+import {
+  TOOL_NAME as GOAL_DRAFT_TOOL, REVIEW_TIMEOUT_SECS as DRAFT_TIMEOUT_SECS,
+  parseDraft, createReview, startFeedback, backToReview, setFeedback,
+  canSubmitFeedback, buildApprove, buildFeedback, countdownText, approvedNotice,
+} from './goalDraft.js'
 // 目标工具名与状态字面量都从 `goalCard.js` 取（**唯一来源**）：写死字面量时后端改名
 // 只会让「目标达成」卡静默退回通用工具行，没有任何报错。
 import { GOAL_TOOL, blockedCardSubtitle } from './goalCard.js'
 import {
-  IcoTerminal, IcoFile, IcoEdit, IcoFolder, IcoWrench, IcoClock, IcoChevron, IcoQuestion,
+  IcoTerminal, IcoFile, IcoEdit, IcoFolder, IcoWrench, IcoClock, IcoChevron, IcoQuestion, IcoGoal,
 } from './icons.jsx'
-const TOOL_ICONS = { terminal: IcoTerminal, file: IcoFile, pencil: IcoEdit, folder: IcoFolder, tool: IcoWrench, clock: IcoClock, question: IcoQuestion }
+const TOOL_ICONS = { terminal: IcoTerminal, file: IcoFile, pencil: IcoEdit, folder: IcoFolder, tool: IcoWrench, clock: IcoClock, question: IcoQuestion, goal: IcoGoal }
 const TOOL_META = {
   run_command: { label: '运行命令', icon: 'terminal', kind: 'command', key: 'command' },
   run_background: { label: '后台运行命令', icon: 'terminal', kind: 'command', key: 'command' },
@@ -63,6 +69,11 @@ const TOOL_META = {
   // 界面回落到裸英文名——这类错键不会报错，只能靠 `toolMeta.test.mjs` 的跨语言断言钉住。
   get_goal_status: { label: '查询目标状态', icon: 'clock', kind: undefined },
   ask_user_question: { label: '询问用户', icon: 'question', kind: 'ask' },
+  // `submit_goal_draft`：草稿轮提交补全后的目标指令，工具**阻塞**等审批（仅 drafting 轮出现）。
+  // 走独立的 GoalDraftCard（草稿正文 + 批准/反馈两个动作），行内摘要由它自己产生。
+  // 键名必须是后端规范名（`goal::draft::TOOL_NAME`）——写错就永远命中不了，
+  // 界面回落到裸英文名且没有交互按钮，`goalDraft.test.mjs` 的跨语言断言钉住这一点。
+  submit_goal_draft: { label: '提交目标草稿', icon: 'goal', kind: 'goalDraft' },
 }
 
 /// 展示词汇（`card` 渲染意图）→ 卡片表现的映射。
@@ -789,6 +800,140 @@ function AskAnswers({ lines }) {
   )
 }
 
+/// 目标草稿审批卡（`submit_goal_draft`）：模型探索后提交补全的目标指令，工具**阻塞**等审批。
+///
+/// 与 `AskCard` 同一套数据来源，**不需要新的事件类型**：
+/// - 草稿正文来自 `tool_start` 的 `args.instruction`（后端校验通过后才会走到这里）；
+/// - `tool_result` 一出现就代表这次审批已结束（批准 / 反馈 / 超时自动批准 / 任务结束），
+///   卡片随即切成只读视图——`res.output` 是后端的权威原文。
+///
+/// 三个动作，**没有「拒绝」**：后端把「空反馈」与「批准」视为同一件事（无法区分，直接 400），
+/// 因此反馈必须是具体内容；不想继续就停止任务（目标在草稿阶段也占活跃位，`cancel` 接受它）。
+///
+/// 倒计时按 `REVIEW_TIMEOUT_SECS` 走：超时后后端**自动批准**，卡片必须说清这件事，
+/// 否则用户会以为「我不理它就一直等着」。
+function GoalDraftCard({ msg, instruction, res, done }) {
+  const [review, setReview] = useState(() => createReview())
+  const [phase, setPhase] = useState('idle')   // idle | sending | sent | error
+  const [err, setErr] = useState('')
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  // 截止时刻在挂载时定一次：重渲染（打字、tick）不得把它往后推。
+  const deadlineRef = useRef(Date.now() + DRAFT_TIMEOUT_SECS * 1000)
+
+  useEffect(() => {
+    if (done) return
+    const t = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [done])
+
+  const runId = msg.run_id
+  const locked = phase === 'sending' || phase === 'sent'
+  const submit = async (payload) => {
+    setPhase('sending')
+    setErr('')
+    try {
+      await reviewGoalDraft(runId, { call_id: msg.call_id, ...payload })
+      setPhase('sent')
+    } catch (e) {
+      // 404/409/400 都不可重试（审批已结束 / 页面过期 / 载荷不合法），只如实显示原因。
+      setPhase('error')
+      setErr(String(e?.message || e))
+    }
+  }
+
+  const approved = !!res && res.ok !== false
+  const Icon = IcoGoal
+  const stateNode = done ? (
+    <span className="state">
+      {res?.ok === false
+        ? <span className="err-text">✗ 未批准{msg.elapsed_ms != null ? ` · ${fmtDuration(msg.elapsed_ms)}` : ''}</span>
+        : <span className="ok-text">✓ 已批准{msg.elapsed_ms != null ? ` · ${fmtDuration(msg.elapsed_ms)}` : ''}</span>}
+    </span>
+  ) : (
+    <span className="state running">
+      <span className="spinner" />
+      {phase === 'sent'
+        ? '已提交，等待模型继续'
+        : `等待审批 · ${countdownText(deadlineRef.current, nowMs)}`}
+    </span>
+  )
+
+  return (
+    <div className={`tool goal-draft-tool ${done ? 'settled' : 'pending'}`}>
+      <div className="tool-row">
+        <span className="ico"><Icon /></span>
+        <span className="label">提交目标草稿</span>
+        <span className="meta">{instruction.length} 字符</span>
+        {stateNode}
+      </div>
+      <div className="gd-body">
+        <div className="gd-draft">{instruction}</div>
+        {done ? (
+          <pre className={`result-preview${res?.ok === false ? ' ask-declined' : ''}`}>
+            {(res?.ok === false ? res.error : res.output) || '（审批已结束）'}
+          </pre>
+        ) : (
+          <>
+            <div className="gd-hint">
+              批准后目标就按这份指令开跑；不满意就直接写反馈，模型会按它改完再提交一次。
+              {' '}不理它 {Math.round(DRAFT_TIMEOUT_SECS / 60)} 分钟后自动批准。
+            </div>
+            {review.mode === 'feedback' && (
+              <textarea
+                className="gd-feedback"
+                rows={3}
+                value={review.feedback}
+                disabled={locked}
+                autoFocus
+                placeholder="要改什么？说清边界、验收条件或不要动的地方"
+                onChange={(e) => setReview((r) => setFeedback(r, e.target.value))}
+              />
+            )}
+            {err && <div className="ask-error">提交失败：{err}</div>}
+            {!runId && (
+              <div className="ask-error">
+                缺少任务标识（run_id），无法提交审批。请刷新页面重试；不提交的话，该草稿会在超时后自动批准。
+              </div>
+            )}
+            <div className="ask-actions">
+              <span className="ask-hint">
+                {phase === 'sent' ? approvedNotice(false) : '模型会一直等到你审批'}
+              </span>
+              {review.mode === 'feedback' ? (
+                <>
+                  <button
+                    className="ask-btn"
+                    disabled={locked}
+                    onClick={() => setReview((r) => backToReview(r))}
+                  >返回</button>
+                  <button
+                    className="ask-btn primary"
+                    disabled={!runId || locked || !canSubmitFeedback(review)}
+                    onClick={() => submit(buildFeedback(review))}
+                  >提交反馈</button>
+                </>
+              ) : (
+                <>
+                  <button
+                    className="ask-btn"
+                    disabled={!runId || locked}
+                    onClick={() => setReview((r) => startFeedback(r))}
+                  >给反馈</button>
+                  <button
+                    className="ask-btn primary"
+                    disabled={!runId || locked}
+                    onClick={() => submit(buildApprove())}
+                  >批准并开跑</button>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
 /// 工具调用行。`React.memo`：历史里的工具行数量巨大（实测单会话 2260 条），
 /// 而它仅在自身 `msg` 变化时才需要重渲染——不加 memo 时，`App` 任一无关 state 变化
 /// （打字机 tick、输入框键入）都会让全部工具行重解析 `tool_args`/`tool_result` 并重建
@@ -850,6 +995,11 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
   if (msg.tool_name === ASK_TOOL) {
     const ask = parseAsk(msg.tool_name, args)
     if (ask) return <AskCard msg={msg} questions={ask.questions} res={res} done={done} />
+  }
+  // 目标草稿审批卡：同上——参数不合法（instruction 缺失）就退回通用工具行。
+  if (msg.tool_name === GOAL_DRAFT_TOOL) {
+    const d = parseDraft(msg.tool_name, args)
+    if (d) return <GoalDraftCard msg={msg} instruction={d.instruction} res={res} done={done} />
   }
   if (meta.kind === 'subagent' && Array.isArray(args.tasks)) {
     return <SubagentTasks msg={msg} args={args} res={res} />

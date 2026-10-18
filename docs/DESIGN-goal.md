@@ -7,8 +7,8 @@
 
 ## 1. 这是什么
 
-用户给一个**目标**，代理**跨多轮自动推进**，每轮做完实际工作后
-自动开启下一轮，直到：
+用户给一个**目标**，代理先把那几句话**补全成一份可执行的目标指令**（草稿，需人批准，
+超时自动批准），然后**跨多轮自动推进**，每轮做完实际工作后自动开启下一轮，直到：
 
 - 模型调用 `finish_goal` 提交最终报告 → **达成**；或
 - 连续失败超限 / 轮数超限 / 续跑创建失败 → **失败**；或
@@ -40,7 +40,13 @@ coder 已有「run + 轮次循环 + 工具 + 事件流 + 恢复」这套底座�
 把「单活跃」从口头约定升级为**库级事实**）。
 
 ```
-POST /api/sessions/:id/goal ─► active(turns=1, current_run_id=r1, token_budget 快照)
+POST /api/sessions/:id/goal ─► drafting(turns=1, current_run_id=r0, raw_request=用户原话)
+     r0 内 submit_goal_draft(instruction) ─► 阻塞等人：
+       批准（或 180s 无人响应自动批准）─► draft_approved=1, objective=instruction
+         ─► r0 收尾 ─► supervise ─► start_execution ─► active(turns=1, current_run_id=r1)
+       给反馈 ─► 工具返回反馈正文，模型修订后**再次** submit_goal_draft（每次重新计时）
+     r0 收尾但未提交草稿 ─► advance_draft（有界：MAX_DRAFT_ROUNDS=3，超限判 failed）
+     r0 被取消 ─► cancelled；r0 出错 ─► failed（**不重试**）
      r1 收尾（未调 finish_goal）─► supervise ─► active(turns=2, current_run_id=r2) …
      rN 内 finish_goal(outcome=complete, report) ─► supervise ─► completed（report 即最终报告）
      rN 内 finish_goal(outcome=blocked, blocker)（同一阻塞 <3 轮）
@@ -51,11 +57,59 @@ POST /api/sessions/:id/goal ─► active(turns=1, current_run_id=r1, token_budg
      cancelled|failed|blocked 上 POST /api/goals/:id/resume ─► active(turns=1, 用量清零)…
 ```
 
-`status`：`active` / `completed` / `failed` / `cancelled` / `blocked`。终态写 `finished_at`
-与 `stop_reason`（`completed` 除外——它的「原因」就是 report 本身）。
+`status`：`drafting` / `active` / `completed` / `failed` / `cancelled` / `blocked`。终态写
+`finished_at` 与 `stop_reason`（`completed` 除外——它的「原因」就是 report 本身）。
+
+**「占活跃位」的是两种状态**：`drafting` 与 `active`。部分唯一索引的谓词是
+`status IN ('active','drafting')`（旧库上该索引会被 `DROP` 后重建，否则新旧库对「同一会话
+两个草稿目标」给相反答案）。因此「能否再开一个目标」问的是 `owning_for_session`（两种都算），
+而不是 `active_for_session`（只认 `active`，用于推进/统计/提问时限）。
 
 **恢复**（§3.3）是唯一一条从未达成终态回到 `active` 的路径：它开的是**新周期**
 （轮数与用量重算），不是「续上上一轮的计数」。
+
+### 3.0 草稿阶段：先探索 → 人批准 → 再开跑
+
+`/goal` 之后的第一轮**不是执行轮**，而是**草稿轮**（`status='drafting'`）。用户写的那一句话
+往往不足以让模型开跑（缺边界、缺现状、缺验收标准），而目标一旦开跑就是几十轮无人值守的
+烧钱过程——**在开跑前让人看一眼**比事后补救便宜得多。
+
+```
+用户 /goal「把登录修好」
+  └─► 草稿轮（只注入 submit_goal_draft，禁止改文件、禁止 finish_goal）
+        模型探索工作区 → submit_goal_draft(instruction)   ← **阻塞**
+          ├─ 批准 / 180s 超时自动批准 → approve_draft 写 objective + draft_approved=1
+          │     → 本轮 finish_task 收尾 → supervise→settle_draft→start_execution → 执行轮
+          └─ 反馈 → 工具立即返回反馈正文 → 模型修订后**再次** submit_goal_draft
+                （同一草稿轮内循环，每次提交重新计时）
+```
+
+- **工具**：`goal::draft::TOOL_NAME = "submit_goal_draft"`，参数只有 `instruction`
+  （批准后它就是 `goals.objective` 本身）。工具**阻塞**（`tokio::select!` 等 oneshot 或
+  超时），与 `ask_user_question` 同一套「注册表 + 唤醒端点」手法，但**不共用注册表**：
+  超时语义相反（提问超时 = 模型自决；草稿超时 = 自动批准），合成一个会说不清谁赢。
+- **批准是唯一写入点**：`approve_draft` 一条 `UPDATE` 同时写 `objective` 与 `draft_approved=1`
+  （`WHERE status='drafting'`，0 行即报错）。分两次写会留下「描述换了、但没人知道它已获批」
+  的中间态，`supervise` 就不知道该不该开跑。`raw_request` 不动——目标条上继续显示用户原话。
+- **批准不等于开工**：工具的批准回执明确要求模型用 `finish_task` 收尾，执行轮由
+  `settle_draft → start_execution` 另起。否则模型常在草稿轮里就动手改文件，执行轮又从头摸一遍。
+- **草稿轮的消耗不计入目标预算**：`start_execution` 把 `usage_since` 前移到开跑时刻
+  （与 `resume` 同一手法），否则第一次 `advance` 就把探索的花费算进预算。
+- **有界**：模型可能探索完直接 `finish_task` 而不提交草稿。`advance_draft` 给它重试
+  （`draft_prompt_retry`，复用同一份提示词尾段），但上限 `MAX_DRAFT_ROUNDS = 3`——不设上限
+  等于让一个每轮都不提交的模型无限烧 token（7x24 有界性要求）。
+- **草稿轮出错直接 failed，不重试**：草稿是无人值守前最后一道人工关卡，在里面反复重试只会把
+  一个起不来的目标拖成长任务。
+- **审批端点按 run 寻址**：`POST /api/runs/:id/draft`，体 `{ call_id, approve, feedback }`。
+  前端手上只有工具行的 `run_id` 与 `call_id`，**没有 goal id**（目标 id 从不进入工具参数，
+  模型能编造它）——与 `POST /api/runs/:id/answer` 同一手法。注册表本就按 `(run_id, call_id)`
+  校验归属，过期页面拿不到别人的草稿。错误分流：404 已结束 / 400 反馈非法 / 409 run 不匹配。
+- **草稿阶段可停止、不可改描述**：`POST /api/goals/:id/cancel` 接受 `drafting`（用户不想等审批了）；
+  `PATCH` 仍只认 `active`——那份描述还等着被审批替换，改它会被 `approve_draft` 覆盖。
+- **前端**：`frontend/src/goalDraft.js`（纯函数：解析参数 / 交互态 / 提交载荷 / 倒计时文案）+
+  `toolCards.jsx::GoalDraftCard`（草稿正文 + 「批准并开跑」/「给反馈」两个动作 + 倒计时）。
+  与 `AskCard` 同构但**没有「拒绝」动作**：后端把空反馈与批准视为同一件事（无法区分，直接 400），
+  不想继续就停止任务。倒计时归零只说「即将自动批准」——**是否真的批准了只有工具结果知道**。
 
 ### 3.1 blocked：同一阻塞连续 3 轮才终止（对齐 trae update_goal）
 
@@ -224,35 +278,46 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 
 ## 6. 工具集与前端
 
-- `finish_goal` 由 `tool_catalog::append_conditional_defs(defs, …, goal_active)` **仅当
-  本 run 是活跃目标的当前轮**时追加（同条件还追加只读的 `get_goal_status`：模型随时查
-  轮次 / n-of-3 阻塞计数 / token 已用·预算·剩余，无参数、不改变状态，对齐 trae get_goal）。
-  `goal_active` 在 `run_exec` 里读一次——goal 状态只在
-  run 之间变化（supervise 在 finalize 推进），run 生命周期内恒定。
-- **目标轮里这两个工具越过两层白名单**（`2026-10-19` 修；判据唯一实现在
-  `tool_catalog::is_goal_tool`，早退在 `pipeline::Pipeline::check` 开头）：模式 `tools`
-  roster 与子代理类型 `tools` 都**不**裁它们。
-  缺陷形态（用户报「我用 minimal 开启目标，模型说没有 finish_goal」）：追加确实发生了，
-  但紧接着 `apply_pipeline` 用模式 roster 过滤，而 `preset::MINIMAL_TOOLS` 里没有这两个名字
-  → 它们被**静默裁掉**；执行期同一个 `Pipeline` 再拒一次。于是模型照目标提示词去调只会拿到
-  「不允许调用 finish_goal」，目标永远无法以 complete 收尾，只能烧到轮数上限判 failed。
-  判据是「目标完成出口不是能力」：roster 回答「这个工作方式能用哪些能力」，而汇报目标结局
-  是宿主强加的**协议动作**。豁免**只在 `goal_active` 为真时**生效（普通对话照旧被 roster 裁），
-  且**不溢出**到能力类工具。
-  `goal_active` 必须从 `build_tool_defs` → `apply_pipeline` → `Pipeline` 与
-  `run_exec` → `execute_tool_round` → `Pipeline` **两条链各自逐层传下来**（都做成必填参数，
-  不设默认值：漏传的后果就是上面那个缺陷，且不报错）。
-  `build_initial_context` 内传 `false` 是**有意**的：它只判 `use_skill` / `use_command` /
-  `mcp_reconnect` 这三个能力类工具，与 goal 工具不相交。
-  守卫：`pipeline.rs::goal工具在目标轮越过模式白名单` / `…越过子代理类型白名单`、
-  `tool_catalog.rs::goal工具名单与实际追加的定义一致`、
-  `agent/tests.rs::极简模式开启目标后finish_goal仍可下发并调用`（端到端：下发 + 执行 + 归档）、
-  `agent/tests.rs::普通对话不下发finish_goal`（反向）。
+- **目标工具是「注入」，不是「白名单豁免」**（2026-10-19 重构；判据唯一实现在
+  `tool_catalog::injected_names(GoalRound)` + `inject_goal_defs`）：
+  - `finish_goal` / `get_goal_status` / `submit_goal_draft` **不在 `catalog_names()` 里**，
+    也就不在 `GET /api/tools` 与设置页的工具选择器里。它们不是可选能力：写进名单等于承诺
+    「这项可配置」，而普通对话里这些名字永远调不通。
+  - 装配顺序：`assemble_tool_defs`（全部定义）→ `apply_pipeline`（模式 roster + `tool_limit`
+    裁到白名单内）→ `inject_goal_defs`（**过滤之后**按阶段直接放进集合）。注入项不在白名单的
+    管辖范围内，因此 `Pipeline` 里没有任何 goal 特例早退——白名单零例外。
+  - 阶段判据是 `goal::GoalRound`：`None`（普通对话，不注入）/ `Draft`（只注入
+    `submit_goal_draft`）/ `Execute`（注入 `finish_goal` + `get_goal_status`）。
+    为什么是枚举而不是两个 bool：两个 bool 有四种组合，其中两种无意义（既执行又草稿），
+    写错就是「草稿轮里出现 finish_goal」这类**静默**错误。唯一判据是
+    `goal::round_for_session`，在 `run_exec` 里读一次（goal 状态只在 run 之间变化）。
+  - `GoalRound` 从 `build_tool_defs`→`apply_pipeline`→`inject_goal_defs` 与
+    `run_exec`→`execute_tool_round`→`Pipeline` **两条链各自逐层传下来**（都是必填参数，
+    不设默认值：漏传的后果就是「模型说它没有那个工具」，且不报错）。
+  - `build_initial_context` 传 `NO_INJECTED` 是**有意**的：它只判 `use_skill` / `use_command` /
+    `mcp_reconnect` 这三个能力类工具，与注入项不相交。
+  - **为什么改掉旧设计**（缺陷形态，用户报「我用 minimal 开启目标，模型说没有 finish_goal」）：
+    旧实现把这两个名字 `append_conditional_defs` 追加进 defs，紧接着 `apply_pipeline` 用模式
+    roster 过滤，而 `preset::MINIMAL_TOOLS` 里没有它们 → 被**静默裁掉**；只能靠
+    `Pipeline::check` 开头的一个早退特例保命。那个特例是结构性缺陷：白名单为一种工具开了后门，
+    而「追加」与「过滤」的先后顺序谁先谁后也变成了隐式契约。注入把顺序固定下来（先过滤后注入），
+    并让 `catalog_names()` 与 `GET /api/tools` 同步回到「只列可配置的东西」。
+  - 守卫：`tool_catalog.rs::goal工具不参与工具列表控制` / `目标工具按阶段注入`、
+    `pipeline.rs::注入项不受白名单管辖` / `…不受子代理类型白名单管辖`、
+    `routes/tests.rs::工具清单覆盖白名单可列出的全部内置名`（反向断言目标工具**不得**列出）、
+    `agent/tests.rs::极简模式开启目标后finish_goal仍可下发并调用`（端到端：下发 + 执行 + 归档）、
+    `agent/tests.rs::普通对话不下发finish_goal`（反向）。
 - 前端分三层，**状态机 / 纯函数 / 视图分开**：
-  - `goalCard.js`：纯函数（状态判定（含 blocked）/ **可恢复判据 `isGoalResumable`** /
-    进度文案 / 标题措辞 `goalHeading` / 预算文案 `goalBudgetText` / blocked 卡副标题 / 输入校验 /
-    `GOAL_TEXT_LIMIT` / `GOAL_TOOL` / **提示音判据 `goalRoundContinues`**），有单测；
-    工具名与状态字面量**只有这一处**来源。
+  - `goalCard.js`：纯函数（状态判定（含 `drafting` 与 blocked）/ **可恢复判据 `isGoalResumable`** /
+    草稿判据 `isGoalDrafting` / 进度文案 / 标题措辞 `goalHeading` / 预算文案 `goalBudgetText` /
+    blocked 卡副标题 / 输入校验 / `GOAL_TEXT_LIMIT` / `GOAL_TOOL` / **提示音判据
+    `goalRoundContinues`**），有单测；工具名与状态字面量**只有这一处**来源。
+    标题优先 `raw_request`（用户原话）——草稿批准后 `objective` 会换成模型补全的长指令，
+    目标条上要显示的是「我当初让它干什么」，展开区才看那份执行依据。
+  - `goalDraft.js`：草稿审批卡的数据层（**纯函数、有单测**）：解析 `instruction` /
+    审批交互态（待决定 ↔ 写反馈）/ 提交载荷（与后端 `draft::ReviewReq` 同形）/
+    倒计时文案 / `TOOL_NAME` 与 `REVIEW_TIMEOUT_SECS`。与后端常量的逐字对应由
+    `goalContract.test.mjs` 直接解析 Rust 源码钉住。
   - `goalPrompt.js`：goal 轮提示词消息的解析（`GOAL_ROUND_KIND` + `parseGoalPrompt` +
     `goalPromptHeading`），纯函数、有单测。**必须住在这里而不是 `messages.jsx`**：`.mjs`
     单测导不进 JSX，放进去就只能抄一份实现来测（抄的副本拦不住线上回归）。
@@ -265,6 +330,9 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   - `toolCards.jsx::GoalConclusionCard`：按工具结果 `outcome` 渲染——complete 是「目标达成」
     卡，blocked 是「阻塞报告（第 n/3 次，目标继续）」警告卡；与 `FinishCard` 同一套 HTML
     渲染与截断提示。
+  - `toolCards.jsx::GoalDraftCard`：草稿审批卡（与 `AskCard` 同构，都靠 `tool_start` 的
+    `args` + `tool_result` 驱动，**不需要新事件类型**）。待审批时显示草稿正文 + 倒计时 +
+    「批准并开跑」/「给反馈」；`tool_result` 一到就切成只读（后端原文为准）。
   - `messages.jsx::GoalPromptCard`：每一轮注入的提示词消息（`kind='goal_round'`）渲染成
     **默认折叠**卡片。折叠态一行（标题 + 上一轮结果摘要），展开态按 `# ` 分段渲染。
 - **开启入口是输入框的 `/goal` 斜杠命令**（`mention.js::BUILTIN_SLASH_COMMANDS`），
@@ -306,17 +374,21 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   Goal 模式忙态必须拦截发送（与后端「会话忙 ⇒ 409」同口径）；每一处 `goalCtl.start(`
   之后必须出现 `adoptStartedRun(`（只置忙 = 永久空态）。
 - API：`POST /api/sessions/:id/goal`（开启；体含 `objective` / `token_budget?` / `mode?` / `images?`；
-  `GET /api/sessions/:id/goal`（读最近一条）、  `POST /api/goals/:id/cancel`（停止）、`POST /api/goals/:id/resume`（恢复未达成终态，§3.3）、
+  进入的是**草稿阶段**，见 §3.0）、`GET /api/sessions/:id/goal`（读最近一条）、
+  `POST /api/goals/:id/cancel`（停止；`active` 与 `drafting` 都接受）、
+  `POST /api/goals/:id/resume`（恢复未达成终态，§3.3）、
   `PATCH /api/goals/:id`（修改进行中目标的描述，
-  仅 active；下一轮续跑生效）、`DELETE /api/goals/:id`（删除；活跃目标先取消当前轮再删行）。
+  仅 `active`；下一轮续跑生效）、`DELETE /api/goals/:id`（删除；活跃目标先取消当前轮再删行）、
+  **`POST /api/runs/:id/draft`**（审批目标草稿：`{ call_id, approve, feedback }`，§3.0）。
 
 ## 7. 与既有机制的关系
 
 - **队列**：goal 活跃期间拥有会话活跃位，队列任务顺延到目标结束后执行（不会丢）。
 - **模式**：goal 首轮与普通任务同口径（未锁定会话锁定为默认全能力），续跑沿用会话锁定值。
 - **子代理 / 压缩 / 快照**：逐轮各自独立生效，无需感知 goal 的存在。
-- **提示音**：推进中的中间轮**不响**，只有目标进入终态（达成 / 失败 / 被停止 / 受阻）才响一次。
-  判据唯一实现是 `goalCard.js::goalRoundContinues`，且必须在 `useGoal.refresh` 的响应
+- **提示音**：推进中的中间轮**不响**（含草稿轮），只有目标进入终态（达成 / 失败 / 被停止 /
+  受阻）才响一次。判据唯一实现是 `goalCard.js::goalRoundContinues`，且必须在
+  `useGoal.refresh` 的响应
   **之后**求值——后端顺序是 `emit(Done)` → `runs.finish` → `supervise`，前端收到终态事件时
   goals 行还是本轮开始前的快照，据其求值会把「目标达成的最后一轮」判成继续而静音。
 - **提示词消息的可见形态**：宿主每轮注入的 goal 提示词是一条 `role='user'` 的消息，
@@ -337,14 +409,27 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   **三支提示词同源**（`finish_goal`/`blocked`/不提问/进度接力/`get_goal_status` 五条必须同时
   出现在三支里；反向对照：删掉 `goal_rules` 里的一条 → 三支同时变红）、
   **目标首轮透传图片**（`runs.images` 有值 / 无图时落 `None` 而非空数组）。
-- 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约（5 态含 blocked）、预算文案不编造、
+  预算/轮数类用例用 `as_active` 夹具把刚开启的目标从 `drafting` 推到 `active`
+  （它们考的是**执行期**决策，与草稿无关；不调 `start_execution` 是因为那会新建并 spawn
+  一个 run，`current_run_id` 就漂走了）。
+- 后端 `crates/app/src/goal/draft/tests.rs`（草稿审批注册表）：批准 / 反馈 /
+  空反馈被拒 / 反馈超长 / 跨 run 投递被拒 / 条目不存在 / `DraftGuard` 的 Drop 清理 /
+  容量上限 / 重复 `call_id` / `instruction` 校验 / 工具定义与常量同源。
+- 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约（6 态含 `drafting` 与 blocked）、
+  **草稿阶段占活跃位但不是终态、不显示轮次进度**（反向对照：`isGoalActive` 改回只认 active
+  → 即红）、标题优先 `raw_request`、预算文案不编造、
   blocked 卡片分流、进度文案、输入校验上限、卡片确实接上 API 与 `App.jsx`、`/goal` 命令与
   Goal 模式接线、忙态拦截、修改对话框与目标条守卫、**可恢复判据与恢复按钮四层接线**、
   **`/goal` 首轮 run 的认领与订阅**（两处入口都断言，反向对照 5 方向全红）、
   **Goal 模式下 `@` 文件引用可用**（只关 `/`；含「补全弹层 Esc 先于 Goal 退出」的顺序断言）、
   **图片/附件不被静默丢弃**（两处入口都断言第三个参数、`useGoal`→`api` 字段收敛、后端
   共用 `validate_input`）。
-- 前端 `frontend/src/goalContract.test.mjs`：直接解析 Rust 常量/DTO/上限，五态集合、
-  blocked/预算字段、blocker=1000 与文本=8000 双上限逐项对齐。
+- 前端 `frontend/src/goalContract.test.mjs`：直接解析 Rust 常量/DTO/上限，六态集合、
+  blocked/预算/草稿三字段、blocker=1000 与文本=8000 双上限逐项对齐，
+  **草稿工具名 / 自动批准时限 / 反馈上限与 `goal/draft.rs` 逐字一致**
+  （反向对照：把 `goalDraft.js` 的 `TOOL_NAME` 改一个字 → 即红）。
+- 前端 `frontend/src/goalDraft.test.mjs`：草稿卡数据层——参数解析（非法形状一律 `null`）、
+  审批交互态（写反馈→返回不清文本）、反馈上限截断、空/纯空白反馈不可提交、
+  载荷字段名与后端同形、倒计时归零只说「即将自动批准」（**不得谎报「已批准」**）。
 - 前端 `frontend/src/mention.test.mjs`：内置命令分组（最近使用 / 命令 / 技能）、
   最近记录去重截断、手打 `/goal` 的命令解析。

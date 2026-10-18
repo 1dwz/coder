@@ -419,7 +419,11 @@ pub(super) struct ModeEffectiveQuery {
     /// 未知名 → 400（不静默回落 general：预览要能回答「这个名字对不对」）。
     #[serde(default)]
     pub(super) agent: Option<String>,
-    /// 是否按「某个活跃长期目标的当前轮」计算（决定 `finish_goal` 是否进候选集）。缺省 false。
+    /// 是否按「某个活跃长期目标的当前轮」计算（决定哪些目标工具被注入）。缺省 false。
+    ///
+    /// `true` = **执行轮**（注入 `finish_goal` / `get_goal_status`）。草稿阶段的目标工具不在
+    /// 本端点暴露：那是宿主自己走的一个阶段，用户没有「我要看草稿阶段的工具集」这个需求，
+    /// 多一个取值只会让「预览到底在描述哪个阶段」变成一道题。
     #[serde(default)]
     pub(super) goal: Option<bool>,
 }
@@ -473,7 +477,13 @@ pub(super) async fn mode_effective(
     // 默认三者之一）+ `effective`（工作区目录不存在 ⇒ 强制只读）。
     let mode = crate::run_mode::RunMode::parse_stored(&cwd, Some(&name)).effective(&cwd);
     let workspace_missing = !crate::workspaces::dir_exists(&cwd);
-    let goal_active = q.goal.unwrap_or(false);
+    // `?goal=true` ⇒ 按「执行轮」算（注入 `finish_goal` / `get_goal_status`）；
+    // 省略 ⇒ 普通对话（无注入）。草稿阶段不在此暴露，见 `goal` 字段的注释。
+    let round = if q.goal.unwrap_or(false) {
+        crate::goal::GoalRound::Execute
+    } else {
+        crate::goal::GoalRound::None
+    };
     // 第二条轴（子代理类型的 `tools`）：走真实链路同一个入口 `agents::find` + `Agent::restriction`，
     // 不另写一份「空 tools 是什么意思」。
     let (agent_name, tool_limit) = match q.agent.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -499,7 +509,7 @@ pub(super) async fn mode_effective(
         &cwd,
         allow_subagents,
         &mode,
-        goal_active,
+        round,
         tool_limit.as_deref(),
     )
     .await;
@@ -519,7 +529,7 @@ pub(super) async fn mode_effective(
         "external": mode.external_at(&cwd),
         // `null` = 不裁剪；数组 = 白名单（可能是空数组 = 全拒）。与 `GET /api/modes/:name` 同形。
         "roster": mode.definition(&cwd).and_then(|m| m.tools),
-        "goal_active": goal_active,
+        "goal_active": round != crate::goal::GoalRound::None,
         "agent": agent_name,
         "allowed": preview.allowed,
         "blocked": preview.blocked,
@@ -1573,8 +1583,15 @@ mod tests {
         );
         for name in [crate::preset::DEFAULT, crate::preset::MINIMAL, "only-read"] {
             let mode = crate::run_mode::RunMode::parse_stored(cwd, Some(name)).effective(cwd);
-            let (real, _skills, _commands) =
-                crate::agent::build_tool_defs(&state, cwd, true, &mode, false, None).await;
+            let (real, _skills, _commands) = crate::agent::build_tool_defs(
+                &state,
+                cwd,
+                true,
+                &mode,
+                crate::goal::GoalRound::None,
+                None,
+            )
+            .await;
             let mut real_names: Vec<String> = real.into_iter().map(|d| d.name).collect();
             real_names.sort();
             let resp = effective(&state, cwd, name, None).await;

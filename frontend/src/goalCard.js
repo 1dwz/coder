@@ -1,8 +1,8 @@
 // 长期目标（goal）卡片的数据层：状态判定、进度文案、纯函数（可直接 node 单测）。
 //
 // 契约来源是后端 `crates/app/src/goal/mod.rs`：
-//   - 状态字面量：`active` / `completed` / `failed` / `cancelled`
-//   - 记录字段：`id` / `session_id` / `objective` / `status` / `turns` /
+//   - 状态字面量：`drafting` / `active` / `completed` / `failed` / `cancelled` / `blocked`
+//   - 记录字段：`id` / `session_id` / `objective` / `raw_request` / `status` / `turns` /
 //     `max_turns` / `current_run_id` / `report` / `stop_reason` / `finished_at`
 // 双方各有测试钉住这些字面量（后端 `工具定义声明完成语义与HTML契约` / 前端 `goalCard.test.mjs`）。
 
@@ -22,11 +22,26 @@ export const GOAL_STATUS = {
   cancelled: 'cancelled',
   /// 模型连续 3 轮报告同一阻塞条件后的终态（对齐 trae update_goal blocked）。
   blocked: 'blocked',
+  /// **草稿阶段**（2026-10-19）：`/goal` 之后、目标真正开跑之前的那一轮。
+  ///
+  /// 这一轮里模型只探索并提交一份补全后的目标指令（`submit_goal_draft`），等人批准。
+  /// 它**占会话活跃位**（与 active 互斥，库级部分唯一索引管着），但不推进目标本身——
+  /// 因此「有活性」为真、「是终态」为假，而进度文案与提示音判据都不该按 active 处理。
+  drafting: 'drafting',
 }
 
 /// 是否为进行中的目标（决定是否有「停止目标」按钮 / 是否显示进度）。
+///
+/// `drafting` 也算：它同样占着会话活跃位、同样有一轮在跑、同样需要「停止目标」入口
+/// （用户可能不想等审批了直接放弃）。两态的差别只在**推进的是什么**——草稿轮推进的是
+/// 目标描述本身，因此进度文案与提示音判据另有专项（见 `goalRoundContinues`）。
 export function isGoalActive(goal) {
-  return !!goal && goal.status === GOAL_STATUS.active
+  return !!goal && (goal.status === GOAL_STATUS.active || goal.status === GOAL_STATUS.drafting)
+}
+
+/// 是否处于草稿阶段（等审批）。目标条据此换措辞与动作集（不能改描述、没有轮次进度）。
+export function isGoalDrafting(goal) {
+  return !!goal && goal.status === GOAL_STATUS.drafting
 }
 
 /// 是否可「恢复」：**未达成的终态**才有恢复入口。
@@ -71,7 +86,7 @@ export function isGoalResumable(goal) {
 /// @returns {boolean} true = 目标还会继续（不响）；false = 该响
 export function goalRoundContinues(goal, runId) {
   if (!goal || !runId) return false
-  if (goal.status !== GOAL_STATUS.active) return false
+  if (!isGoalActive(goal)) return false
   return goal.current_run_id === runId
 }
 
@@ -88,6 +103,7 @@ export function isGoalTerminal(goal) {
 /// 状态 → 中文短标签（卡片头部徽标）。
 export function goalStatusLabel(status) {
   switch (status) {
+    case GOAL_STATUS.drafting: return '待审批'
     case GOAL_STATUS.active: return '进行中'
     case GOAL_STATUS.completed: return '已达成'
     case GOAL_STATUS.failed: return '失败'
@@ -100,6 +116,7 @@ export function goalStatusLabel(status) {
 /// 状态 → 目标条标题（「进行中的目标」等，Trae 样式目标条的固定措辞）。
 export function goalHeading(status) {
   switch (status) {
+    case GOAL_STATUS.drafting: return '正在拟定目标'
     case GOAL_STATUS.active: return '进行中的目标'
     case GOAL_STATUS.completed: return '已达成的目标'
     case GOAL_STATUS.failed: return '未达成的目标'
@@ -143,8 +160,12 @@ export function blockedCardSubtitle(meta) {
 }
 
 /// 进度文案：`第 N/M 轮`。拿不到 `turns`/`max_turns` 时给出更保守的说明，而不是编造数字。
+///
+/// 草稿阶段不显示轮次：`turns` 那一刻是 1，显示成「第 1/50 轮」会让用户以为目标已经在跑了，
+/// 而它其实还在等审批。
 export function goalProgressText(goal) {
   if (!goal) return ''
+  if (isGoalDrafting(goal)) return '草稿待审批'
   const turns = Number.isFinite(goal.turns) ? goal.turns : null
   const max = Number.isFinite(goal.max_turns) ? goal.max_turns : null
   if (turns == null && max == null) return ''
@@ -153,8 +174,15 @@ export function goalProgressText(goal) {
   return `第 ${turns}/${max} 轮`
 }
 
-/// 目标卡片的标题：优先用户目标（可能很长，调用方自行截断），无则给出占位。
+/// 目标卡片的标题：优先用户原话（`raw_request`，可能很长，调用方自行截断），无则用目标描述。
+///
+/// 为什么优先 `raw_request`：草稿被批准后 `objective` 会被换成**模型补全的版本**（可能是一大段
+/// 带背景与验收条件的指令）。目标条上要显示的是「我当初让它干什么」，而不是那份展开稿；
+/// 展开稿在详情里看（它才是模型执行时的真实依据）。两字段都由后端下发，缺 `raw_request`
+/// （旧记录）时自然回落 `objective`。
 export function goalTitle(goal) {
+  const raw = goal && typeof goal.raw_request === 'string' ? goal.raw_request.trim() : ''
+  if (raw) return raw
   const obj = goal && typeof goal.objective === 'string' ? goal.objective.trim() : ''
   return obj || '（未命名目标）'
 }

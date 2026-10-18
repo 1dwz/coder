@@ -293,6 +293,9 @@ async fn 目标轮的user消息带kind标记且普通任务不带() {
         consecutive_errors: 0,
         current_run_id: Some(goal_run.id.clone()),
         finish_claimed: 0,
+        raw_request: None,
+        draft_approved: 0,
+        draft_rounds: 0,
         finish_outcome: None,
         blocked_count: 0,
         last_blocker: None,
@@ -334,15 +337,17 @@ async fn 目标轮的user消息带kind标记且普通任务不带() {
 /// **端到端护栏：`minimal` 模式下开启长期目标，`finish_goal` 必须真的下发且真的能调。**
 ///
 /// 用户报的缺陷：极简模式（`preset::MINIMAL_TOOLS`，白名单里没有 `finish_goal`）开启目标后，
-/// 模型**没有** `finish_goal` 可用——`append_conditional_defs(goal_active=true)` 把它追加进了
-/// defs，但紧接着 `apply_pipeline` 用模式 roster 过滤，它被静默裁掉；执行期同一个 `Pipeline`
-/// 再拒一次。于是目标永远无法以 complete 收尾，只能烧到轮数上限判 failed。
+/// 模型**没有** `finish_goal` 可用。旧实现在 `append_conditional_defs(goal_active=true)` 里
+/// 把它追加进 defs，随后 `apply_pipeline` 用模式 roster 过滤时静默裁掉，只能靠
+/// `Pipeline::check` 开头的一个早退特例保命——白名单因此多了一条例外。
+/// 2026-10-19 重构后判据是**注入**：`inject_goal_defs` 在过滤**之后**把它放进集合，
+/// 白名单零例外（见 `tool_catalog::inject_goal_defs`）。
 ///
 /// 为什么必须是端到端而不是只测 `Pipeline`：单测能证明「判据对了」，证不了**装配链真的把它
-/// 传下来了**（`build_tool_defs`→`apply_pipeline`→`Pipeline`）与**执行侧真的放行了**。
+/// 传下来了**（`build_tool_defs`→`apply_pipeline`→`inject_goal_defs`）与**执行侧真的放行了**。
 /// 三处漏任一处，症状都是同一句「模型说它没有那个工具」，且不报错。
 ///
-/// 反向对照：把 `build_tool_defs` 里 `apply_pipeline` 的 `goal_active` 改回字面量 `false`，
+/// 反向对照：把 `build_tool_defs` 末尾的 `inject_goal_defs(…, round)` 删掉，
 /// 第 ① 组断言即红；把 `execute_tool_round` 的 `goal_active` 改回 `false`，第 ② 组即红。
 #[tokio::test]
 async fn 极简模式开启目标后finish_goal仍可下发并调用() {
@@ -384,6 +389,9 @@ async fn 极简模式开启目标后finish_goal仍可下发并调用() {
         consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
         finish_claimed: 0,
+        raw_request: None,
+        draft_approved: 0,
+        draft_rounds: 0,
         finish_outcome: None,
         blocked_count: 0,
         last_blocker: None,
@@ -402,16 +410,16 @@ async fn 极简模式开启目标后finish_goal仍可下发并调用() {
         .await
         .unwrap();
 
-    // ① 下发侧：极简 roster 里没有 finish_goal / get_goal_status，但目标轮必须都下发。
+    // ① 下发侧：极简 roster 里没有 finish_goal / get_goal_status，但目标轮必须都注入。
     let names = tool_names_of(&stub.requests()[0].clone());
     let has = |n: &str| names.iter().any(|x| x == n);
     for must in [crate::goal::TOOL_NAME, crate::goal::STATUS_TOOL_NAME] {
         assert!(
             has(must),
-            "极简模式的目标轮必须下发 {must}（它是目标的完成出口）: {names:?}"
+            "极简模式的目标轮必须注入 {must}（它是目标的完成出口）: {names:?}"
         );
     }
-    // 豁免**不得溢出**：极简 roster 外的能力类工具照旧不出现。
+    // 注入**不得溢出**：极简 roster 外的能力类工具照旧不出现。
     for banned in ["search_code", "spawn_subagent", "run_background"] {
         assert!(!has(banned), "极简不得因目标轮而多出 {banned}: {names:?}");
     }
@@ -467,10 +475,10 @@ async fn 极简模式开启目标后finish_goal仍可下发并调用() {
 
 /// 反向护栏：**普通对话（非目标轮）里 `finish_goal` 不得下发**，即便它是极简模式。
 ///
-/// 与上一条是同一判据的两侧：豁免只在 `goal_active` 为真时成立。写成恒豁免的话，
+/// 与上一条是同一判据的两侧：注入只在 `goal_active` 为真时发生。写成恒注入的话，
 /// 任何会话都会看到一个调了必报错的「结束目标」。
 ///
-/// 反向对照：把 `Pipeline::check` 的早退条件去掉 `self.goal_active &&`，本用例即红。
+/// 反向对照：把 `inject_goal_defs` 的 `if !goal_active { return }` 删掉，本用例即红。
 #[tokio::test]
 async fn 普通对话不下发finish_goal() {
     let (state, dir) = test_state("goal-tool-plain");
@@ -1403,8 +1411,15 @@ async fn 模式专属技能接进装配与执行三个面() {
     let mode = crate::run_mode::RunMode::parse_stored(&cwd, Some("with-skills"));
 
     // ① 装配面：专属技能进清单 → `use_skill` 被下发
-    let (_defs, names, _cmds) =
-        crate::agent::build_tool_defs(&state, &cwd, true, &mode, false, None).await;
+    let (_defs, names, _cmds) = crate::agent::build_tool_defs(
+        &state,
+        &cwd,
+        true,
+        &mode,
+        crate::goal::GoalRound::None,
+        None,
+    )
+    .await;
     assert!(
         names.contains(&"own-skill".to_string()),
         "专属技能必须进 `use_skill` 的追加判据（清单）: {names:?}"
@@ -1439,7 +1454,8 @@ async fn 模式专属技能接进装配与执行三个面() {
     .unwrap();
     let off = crate::run_mode::RunMode::parse_stored(&cwd, Some("with-skills"));
     let (_d2, names2, _c2) =
-        crate::agent::build_tool_defs(&state, &cwd, true, &off, false, None).await;
+        crate::agent::build_tool_defs(&state, &cwd, true, &off, crate::goal::GoalRound::None, None)
+            .await;
     assert!(
         !names2.contains(&"own-skill".to_string()),
         "skills: none 时专属技能不得进清单: {names2:?}"

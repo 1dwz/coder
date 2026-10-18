@@ -150,11 +150,12 @@ impl ToolContext {
 }
 
 /// 内置工具集：shell 探测（进程启动时确定一次）+ 后台任务管理器（进程存活期内有效）
-/// + 用户提问注册表（跨请求共享，见 [`crate::ask`]）。
+/// + 用户提问注册表与目标草稿审批注册表（跨请求共享，见 [`crate::ask`] / [`crate::goal::draft`]）。
 pub struct BuiltinTools {
     sh: Arc<ShellInfo>,
     tm: Arc<TaskManager>,
     ask: Arc<crate::ask::AskRegistry>,
+    draft: Arc<crate::goal::draft::DraftRegistry>,
     /// 工具注册表：内置定义装配一次，动态工具可运行期增删（见 [`registry`]）。
     registry: registry::ToolRegistry,
 }
@@ -167,8 +168,17 @@ impl BuiltinTools {
             sh: Arc::new(sh),
             tm: Arc::new(TaskManager::new()),
             ask: crate::ask::AskRegistry::new(),
+            draft: crate::goal::draft::DraftRegistry::new(),
             registry: registry::ToolRegistry::new(Self::builtin_defs()),
         }
+    }
+
+    /// 目标草稿审批注册表。
+    ///
+    /// 与 [`Self::ask_registry`] 同一手法挂在工具集上：「工具注册的通道」与「路由投递的通道」
+    /// 必须是同一个对象。两者**不合并**：超时语义相反（提问超时=模型自决 / 草稿超时=自动批准）。
+    pub fn draft_registry(&self) -> &Arc<crate::goal::draft::DraftRegistry> {
+        &self.draft
     }
 
     /// 用户提问注册表。

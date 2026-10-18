@@ -53,6 +53,8 @@ use crate::state::SharedState;
 #[cfg(test)]
 mod tests;
 
+pub mod draft;
+
 /// 内置工具名：模型用它提交目标的最终报告（仅 goal 轮的工具集里出现）。
 pub const TOOL_NAME: &str = "finish_goal";
 
@@ -66,6 +68,15 @@ pub const STATUS_CANCELLED: &str = "cancelled";
 /// 模型连续 [`MAX_CONSECUTIVE_BLOCKED`] 轮报告**同一个阻塞条件**后的终态（对齐 trae
 /// `update_goal(status:"blocked")` 的口径：受阻不是失败的兜底标签，而是独立终态）。
 pub const STATUS_BLOCKED: &str = "blocked";
+/// **草稿阶段**（2026-10-19 新增）：`/goal` 之后、目标真正开跑之前的那一轮。
+///
+/// 这一轮里模型探索工作区、调 `submit_goal_draft` 提交补全后的目标指令，等人批准
+/// （超时自动批准）。批准后本轮收尾，`supervise` 把它转成 `active` 并开第 1 个执行轮。
+///
+/// 为什么是独立状态而不是 `active` + 一个标志位：`active` 的语义是「有轮在推进目标」，
+/// 而草稿轮推进的是**目标描述本身**。两者混在一个状态里时，「这个目标为什不产出」
+/// 只能靠看标志位才知道，而前端、提示音、可恢复判据都按状态分流——它们会全部误判。
+pub const STATUS_DRAFTING: &str = "drafting";
 
 /// goal 轮默认的轮数上限。
 pub const DEFAULT_MAX_TURNS: u32 = 50;
@@ -90,6 +101,13 @@ pub const ASK_TIMEOUT_MAX_SECS: u64 = 24 * 3600;
 /// 连续失败容忍度：连续 N 轮 run 以 error 收尾即判 failed（首轮 error 会带着失败原因
 /// 续跑一次，让模型自己恢复——GLLA 的 bounded recovery 思路）。
 pub const MAX_CONSECUTIVE_ERRORS: u32 = 2;
+
+/// 草稿轮最多重试几次（模型探索完后**没调** `submit_goal_draft` 就收尾的情况）。
+///
+/// 为什么必须有界：一个每轮都不提交的模型可以无限烧 token——这正是长期结构必须
+/// 带上限的理由。取 3：足够容忍一次「忘了收尾」的失常，又不至于把一个起不来的目标
+/// 拖成一场长任务。
+pub const MAX_DRAFT_ROUNDS: u32 = 3;
 
 /// 续跑提示里「上一轮结果」的截断上限（字符）：上一轮的完整结论已在会话历史里，
 /// 提示只需要让模型接得上。
@@ -135,6 +153,28 @@ pub struct Goal {
     pub current_run_id: Option<String>,
     /// 模型已调用 finish_goal（=1）：下一轮 run 收尾时按 `finish_outcome` 归档或续跑。
     pub finish_claimed: i64,
+    /// **用户原始输入**（`/goal 后面那句话`）。
+    ///
+    /// 与 `objective` 的区别（草稿流程引入）：`objective` 是**批准后的可执行指令**
+    /// （模型补全、人批准的版本），本字段保留用户当初那句话。两者分开存的原因：
+    /// 草稿阶段用户看到的目标条应该显示自己写的东西，而不是模型还没提交的中间产物；
+    /// 审批与修订都只动 `objective`，不动这一列。
+    ///
+    /// 旧库无此列 → `None`（旧目标没有草稿阶段，`objective` 就是用户原话）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_request: Option<String>,
+    /// 草稿是否已被批准（0/1）。
+    ///
+    /// **批准的唯一写入点**是草稿工具的批准分支（人批准或超时自动批准），
+    /// `supervise` 只读它决定「drafting → active 开第一轮」还是「drafting 已经结束待重跑」。
+    /// 与 `objective` 同一次 UPDATE 写入——两个字段分两次写会留下「描述换了、但没人知道
+    /// 它已获批」的中间态，supervise 就不知道该不该开跑。
+    pub draft_approved: i64,
+    /// 已消耗的草稿轮数（上限 [`MAX_DRAFT_ROUNDS`]）。
+    ///
+    /// 不共用 `turns`：那个是**执行轮**的进度（显示为「第 N/M 轮」、受 `max_turns` 约束），
+    /// 草稿轮与它无关。混在一起会让「目标一开启就显示第 2 轮」。
+    pub draft_rounds: u32,
     /// 本轮声明的结局：NULL=未声明 / `"complete"` / `"blocked"`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_outcome: Option<String>,
@@ -175,8 +215,10 @@ fn new_goal_id() -> String {
 /// 建 goals 表（幂等）。部分唯一索引保证每会话至多一个活跃 goal——
 /// 与 runs 的 `idx_runs_one_active` 同一手法，把「单活跃」从约定升级为库级事实。
 ///
-/// 旧库补列走表内的 `ALTER TABLE ... ADD COLUMN`（SQLite 无 IF NOT EXISTS，
-/// 以 `duplicate column name` 识别「列已存在」，与 `db::add_column_if_missing` 同手法）。
+/// **`drafting` 也算占位**（2026-10-19 草稿流程引入）：草稿阶段的成果会被写进目标描述，
+/// 两个并存的目标会互相覆盖。索引在旧库上重建一次（`DROP` + `CREATE`）：
+/// 旧索引的谓词只有 `status='active'`，不重建的话「同一会话两个草稿目标」在旧库上能存进去，
+/// 而新库不能——同一个约束两个口径。
 pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
     db.lock()?.execute_batch(
         "CREATE TABLE IF NOT EXISTS goals(
@@ -189,6 +231,9 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
             consecutive_errors INTEGER NOT NULL DEFAULT 0,
             current_run_id TEXT,
             finish_claimed INTEGER NOT NULL DEFAULT 0,
+            raw_request TEXT,
+            draft_approved INTEGER NOT NULL DEFAULT 0,
+            draft_rounds INTEGER NOT NULL DEFAULT 0,
             finish_outcome TEXT,
             blocked_count INTEGER NOT NULL DEFAULT 0,
             last_blocker TEXT,
@@ -200,10 +245,16 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             finished_at TEXT
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_one_active
-            ON goals(session_id) WHERE status='active';",
+        );",
     )?;
+    // 部分唯一索引：先删再建（谓词从「仅 active」扩到「active + drafting」，见函数文档）。
+    // 两步分开执行：`DROP INDEX IF EXISTS` 与 `CREATE` 各自幂等，失败原因也好定位。
+    db.lock()?
+        .execute_batch("DROP INDEX IF EXISTS idx_goals_one_active")?;
+    db.lock()?.execute_batch(&format!(
+        "CREATE UNIQUE INDEX idx_goals_one_active
+            ON goals(session_id) WHERE status IN ('{STATUS_ACTIVE}','{STATUS_DRAFTING}');"
+    ))?;
     // 旧库迁移（2026-10-11 blocked 语义 + token 预算时新增）：逐列补，已存在则忽略。
     for ddl in [
         "ALTER TABLE goals ADD COLUMN finish_outcome TEXT",
@@ -213,6 +264,12 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
         "ALTER TABLE goals ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0",
         // 恢复（resume）引入：token 计量起点（NULL = 回落 created_at）。
         "ALTER TABLE goals ADD COLUMN usage_since TEXT",
+        // 草稿流程（2026-10-19）引入：用户原话与「草稿已批准」标记。
+        // 旧库无这两列时上面的 `raw_request`/`draft_approved` 也在 CREATE 里给了默认值，
+        // 这里补的只是**已存在的老表**。
+        "ALTER TABLE goals ADD COLUMN raw_request TEXT",
+        "ALTER TABLE goals ADD COLUMN draft_approved INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE goals ADD COLUMN draft_rounds INTEGER NOT NULL DEFAULT 0",
     ] {
         if let Err(e) = db.lock()?.execute_batch(ddl) {
             if !e.to_string().contains("duplicate column name") {
@@ -287,7 +344,8 @@ pub fn is_current_goal_round(db: &Db, session_id: &str, run_id: &str) -> bool {
 const GOAL_COLS: &str = "id, session_id, objective, status, turns, max_turns, \
                          consecutive_errors, current_run_id, finish_claimed, finish_outcome, \
                          blocked_count, last_blocker, report, token_budget, tokens_used, \
-                         usage_since, stop_reason, created_at, updated_at, finished_at";
+                         usage_since, raw_request, draft_approved, draft_rounds, stop_reason, \
+                         created_at, updated_at, finished_at";
 
 fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
     Ok(Goal {
@@ -307,10 +365,13 @@ fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         token_budget: r.get(13)?,
         tokens_used: r.get(14)?,
         usage_since: r.get(15)?,
-        stop_reason: r.get(16)?,
-        created_at: r.get(17)?,
-        updated_at: r.get(18)?,
-        finished_at: r.get(19)?,
+        raw_request: r.get(16)?,
+        draft_approved: r.get(17)?,
+        draft_rounds: r.get::<_, i64>(18)? as u32,
+        stop_reason: r.get(19)?,
+        created_at: r.get(20)?,
+        updated_at: r.get(21)?,
+        finished_at: r.get(22)?,
     })
 }
 
@@ -319,6 +380,53 @@ fn db_get_goal(db: &Db, id: &str) -> anyhow::Result<Option<Goal>> {
     let mut stmt = conn.prepare(&format!("SELECT {GOAL_COLS} FROM goals WHERE id=?1"))?;
     let mut rows = stmt.query_map([id], row_to_goal)?;
     Ok(rows.next().transpose()?)
+}
+
+/// 本 run 属于目标的哪个阶段（决定注入哪些工具）。
+///
+/// 为什么是一个枚举而不是两个 bool（`goal_active` + `drafting`）：两个 bool 有四种组合，
+/// 其中两种无意义（既执行又草稿），而判据一旦写错就是「草稿轮里出现 finish_goal」这类
+/// 静默错误。三态各对应一组注入工具，且**只有一个**判据函数 [`round_for_session`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoalRound {
+    /// 普通对话（不是任何目标的当前轮）。
+    None,
+    /// 草稿轮：只注入 `submit_goal_draft`。
+    Draft,
+    /// 执行轮：注入 `finish_goal` / `get_goal_status`。
+    Execute,
+}
+
+/// 某会话当前轮属于目标的哪个阶段（**唯一判据**）。
+///
+/// 口径：拿该会话**拥有活跃位**的目标（`active` 或 `drafting`），再看它的状态。
+/// 用 `current_run_id` 判「是不是当前轮」太激进了——它会让下一轮的注入取决于上一轮何时
+/// 写入 `current_run_id`；而 goal 状态只在一轮**之间**变化（run 生命周期内恒定），
+/// 本函数在 run 开头读一次就够（与旧 `goal_active` 同一取值时机）。
+pub fn round_for_session(db: &Db, session_id: &str) -> GoalRound {
+    match owning_for_session(db, session_id) {
+        Some(g) if g.status == STATUS_DRAFTING => GoalRound::Draft,
+        Some(_) => GoalRound::Execute,
+        None => GoalRound::None,
+    }
+}
+
+/// 会话当前**拥有活跃位**的目标：`active` 或 `drafting`（无则 None）。
+///
+/// 与 [`active_for_session`] 的分工：那个只认 `active`（执行中的目标，用于推进/统计/提问时限）；
+/// 本函数回答「这个会话还能不能开新目标」——草稿阶段的目标也占位，否则用户能在草稿未批时
+/// 再开一个目标，两个目标抢同一会话的活跃位（库级部分唯一索引同样只覆盖这两种状态）。
+pub fn owning_for_session(db: &Db, session_id: &str) -> Option<Goal> {
+    let conn = db.lock().ok()?;
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {GOAL_COLS} FROM goals WHERE session_id=?1 \
+             AND status IN ('{STATUS_ACTIVE}','{STATUS_DRAFTING}') \
+             ORDER BY created_at DESC LIMIT 1"
+        ))
+        .ok()?;
+    let mut rows = stmt.query_map([session_id], row_to_goal).ok()?;
+    rows.next().transpose().ok().flatten()
 }
 
 /// 会话当前活跃的 goal（无则 None）。
@@ -353,9 +461,9 @@ pub(crate) fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
     db.lock()?.execute(
         "INSERT INTO goals(id, session_id, objective, status, turns, max_turns, \
          consecutive_errors, current_run_id, finish_claimed, finish_outcome, blocked_count, \
-         last_blocker, report, token_budget, tokens_used, usage_since, stop_reason, \
-         created_at, updated_at, finished_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+         last_blocker, report, token_budget, tokens_used, usage_since, raw_request, \
+         draft_approved, draft_rounds, stop_reason, created_at, updated_at, finished_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
         rusqlite::params![
             g.id,
             g.session_id,
@@ -373,6 +481,9 @@ pub(crate) fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.token_budget,
             g.tokens_used,
             g.usage_since,
+            g.raw_request,
+            g.draft_approved,
+            g.draft_rounds as i64,
             g.stop_reason,
             g.created_at,
             g.updated_at,
@@ -388,7 +499,8 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
         "UPDATE goals SET status=?2, turns=?3, max_turns=?4, consecutive_errors=?5, \
          current_run_id=?6, finish_claimed=?7, finish_outcome=?8, blocked_count=?9, \
          last_blocker=?10, report=?11, token_budget=?12, tokens_used=?13, usage_since=?14, \
-         stop_reason=?15, updated_at=?16, finished_at=?17 WHERE id=?1",
+         raw_request=?15, draft_approved=?16, draft_rounds=?17, stop_reason=?18, \
+         updated_at=?19, finished_at=?20 WHERE id=?1",
         rusqlite::params![
             g.id,
             g.status,
@@ -404,6 +516,9 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.token_budget,
             g.tokens_used,
             g.usage_since,
+            g.raw_request,
+            g.draft_approved,
+            g.draft_rounds as i64,
             g.stop_reason,
             g.updated_at,
             g.finished_at
@@ -762,6 +877,84 @@ fn resume_prompt(
 }
 
 // ---------------------------------------------------------------------------
+// 草稿阶段（`drafting`）：探索 → 提交草稿 → 人批准 / 反馈 → 开跑
+// ---------------------------------------------------------------------------
+
+/// 草稿轮的提示词（`/goal` 之后的第一条 user 消息）。
+///
+/// 与三支执行提示词（首轮 / 续跑 / 恢复）**刻意不共用** [`goal_rules`]：那套规则讲的
+/// 是「怎么推进一个已批准的目标」（进度接力、轮数、blocked 三连、不提问），
+/// 而草稿轮一条都不适用——它只做两件事：探索现状、提交一份可执行的目标指令。
+/// 把两套规则拌在一起会让模型在草稿轮里就开始干活（实测式的误判：它拿到「每轮做实际推进」
+/// 的要求，于是先去改了代码，再提交一份「我已经开始做了」的草稿）。
+fn draft_prompt(objective: &str, max_turns: u32, token_budget: i64) -> String {
+    let budget = budget_line(0, token_budget);
+    let budget = if budget.is_empty() {
+        String::new()
+    } else {
+        format!("{budget}- 预算在执行轮之间检查，草稿轮不计入推进。\n")
+    };
+    format!(
+        "{prefix}目标草稿】（获批后最多 {max_turns} 轮）\n\
+         \n\
+         # 用户的目标原话\n{raw}\n\
+         \n\
+         # 本轮要做的事\n\
+         用户想把上面那句话交给一个**无人值守的长期目标**（获批后最多连跑 {max_turns} 轮，\
+         每轮自动接上一轮）。一句话往往不够模型往正确的方向跑几十轮，所以本轮不执行、只**把目标写成可执行指令**：\n\
+         1. 探索工作区：读关键文件、看目录结构、跑必要的只读命令，把目标涉及的现状弄清楚；\n\
+         2. 调 `{tool}` 提交草稿。正文写清：要做到什么（可验证的完成状态）、\n\
+            边界（哪些不要动）、已知约束与现有实现的关键事实、建议的推进顺序；\n\
+         3. 工具会阻塞等你审批：批准（或 {timeout} 秒无人响应自动批准）→ 本轮立刻用 `finish_task` 收尾；\n\
+            用户给反馈 → 按反馈修订后**再次**提交（可多轮循环）。\n\
+         \n\
+         # 硬限制\n\
+         - **不要修改任何文件**：本轮是调研与写草稿，执行轮才是干活的时候。\n\
+         - 不要调用 `finish_goal`（它属于执行轮，本轮用 `finish_task` 收尾）。\n\
+         - 不要在正文里反问用户：需要人决定的事写成草稿里的「待确认项」，审批时自然会反馈。\n\
+         {budget}",
+        prefix = PROMPT_TITLE_PREFIX,
+        raw = objective.trim(),
+        tool = draft::TOOL_NAME,
+        timeout = draft::REVIEW_TIMEOUT_SECS,
+    )
+}
+
+/// 草稿已被批准：把正文写成目标描述并打上批准标记（**唯一写入点**）。
+///
+/// 两个字段同一次 UPDATE（见 `Goal::draft_approved` 的注释）：分两次写会留下
+/// 「描述换了、但没人知道它已获批」的中间态，`supervise` 就不知道该不该开跑。
+///
+/// 同时把 `raw_request` 保留原值（不动）——目标条上要能继续显示用户当初那句话。
+pub(super) fn approve_draft(
+    db: &Db,
+    goal_id: &str,
+    instruction: &str,
+    auto: bool,
+) -> anyhow::Result<()> {
+    let n = db.lock()?.execute(
+        "UPDATE goals SET objective=?2, draft_approved=1, updated_at=?3 \
+         WHERE id=?1 AND status=?4",
+        rusqlite::params![
+            goal_id,
+            instruction,
+            crate::clock::now_rfc3339(),
+            STATUS_DRAFTING,
+        ],
+    )?;
+    if n == 0 {
+        anyhow::bail!("目标不在草稿阶段（可能已被停止 / 删除 / 已率先开跑）");
+    }
+    tracing::info!(
+        goal = %goal_id,
+        auto,
+        chars = instruction.chars().count(),
+        "目标草稿已批准，写入目标描述"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // 开启 / 推进 / 终止
 // ---------------------------------------------------------------------------
 
@@ -790,8 +983,9 @@ pub fn start_with_budget(
     images: Option<&str>,
 ) -> anyhow::Result<Goal> {
     ensure_schema(&state.db)?;
-    if active_for_session(&state.db, session_id).is_some() {
-        anyhow::bail!("该会话已有进行中的长期目标；请先等待完成或停止它");
+    // 「已有进行中的目标」包括**草稿阶段**（两者都占会话活跃位，且草稿的成果会写进目标描述）。
+    if owning_for_session(&state.db, session_id).is_some() {
+        anyhow::bail!("该会话已有进行中的长期目标（或在等待审批的目标草稿）；请先等待完成或停止它");
     }
     let _session = state.db.get_session(session_id)?.context("会话不存在")?;
     // 模式解析：**先过请求侧严格校验，再过会话级锁定**（与 `routes::chat` 同一顺序，不可颠倒）。
@@ -826,7 +1020,9 @@ pub fn start_with_budget(
         Some(v) => v.max(0).min(TOKEN_BUDGET_LIMIT as i64),
     };
     let ts = crate::clock::now_rfc3339();
-    let prompt = first_round_prompt(objective, max_turns, token_budget);
+    // 首轮是**草稿轮**（不是执行轮）：模型只探索并提交一份目标草稿，等人批准后
+    // 才由 supervise 转成 active 并开第 1 个执行轮（见 `draft` 模块文档）。
+    let prompt = draft_prompt(objective, max_turns, token_budget);
     let run =
         state
             .runs
@@ -834,13 +1030,18 @@ pub fn start_with_budget(
     let goal = Goal {
         id: new_goal_id(),
         session_id: session_id.to_string(),
+        // `objective` 此刻存用户原话（草稿批准后会被模型补全的版本覆盖），
+        // `raw_request` 恒存原话，两者分开存见 `Goal::raw_request`。
         objective: objective.trim().to_string(),
-        status: STATUS_ACTIVE.into(),
+        status: STATUS_DRAFTING.into(),
         turns: 1,
         max_turns,
         consecutive_errors: 0,
         current_run_id: Some(run.id.clone()),
         finish_claimed: 0,
+        raw_request: Some(objective.trim().to_string()),
+        draft_approved: 0,
+        draft_rounds: 0,
         finish_outcome: None,
         blocked_count: 0,
         last_blocker: None,
@@ -866,7 +1067,7 @@ pub fn start_with_budget(
         run = %run.id,
         max_turns = goal.max_turns,
         token_budget = goal.token_budget,
-        "长期目标已开启"
+        "长期目标已开启（草稿阶段）"
     );
     crate::agent::spawn_run(state.clone(), run.id.clone(), true);
     Ok(goal)
@@ -887,8 +1088,9 @@ fn finish_goal_state(state: &SharedState, goal: &mut Goal, status: &str, reason:
 /// run 收尾后的 supervisor：由 `agent::finalize_run` 在释放活跃 entry 之后、
 /// 队列推进之前调用（goal 活跃期间拥有会话的活跃位）。
 ///
-/// 只处理「活跃 goal 且 current_run_id 正是刚结束的 run」——其余情况（普通对话、
-/// 已终态 goal、goal 的历史轮）一律不动。同步函数（与 `promote_queued_run` 同理：
+/// 处理的是一批「**拥有会话活跃位**且 current_run_id 正是刚结束的 run」的目标——
+/// `active`（执行轮）与 `drafting`（草稿轮）都算。其余情况（普通对话、已终态 goal、
+/// goal 的历史轮）一律不动。同步函数（与 `promote_queued_run` 同理：
 /// 两者互相调用链上有类型循环风险，且这里只有 DB 读写与 spawn）。
 pub fn supervise(
     state: &SharedState,
@@ -902,7 +1104,8 @@ pub fn supervise(
         let conn = state.db.lock().ok()?;
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {GOAL_COLS} FROM goals WHERE session_id=?1 AND status='active' \
+                "SELECT {GOAL_COLS} FROM goals WHERE session_id=?1 \
+                 AND status IN ('{STATUS_ACTIVE}','{STATUS_DRAFTING}') \
                  AND current_run_id=?2 LIMIT 1"
             ))
             .ok()?;
@@ -913,6 +1116,11 @@ pub fn supervise(
     })() else {
         return;
     };
+    // **草稿轮的分歧在目标状态上**，不在 run 结局上（见 `settle_draft`）。
+    if goal.status == STATUS_DRAFTING {
+        settle_draft(state, &mut goal, run_status, last_output, last_error);
+        return;
+    }
     // 模型已调用 finish_goal：按声明的结局分流。
     if goal.finish_claimed == 1 {
         settle_claimed(state, &mut goal);
@@ -989,6 +1197,179 @@ fn settle_claimed(state: &SharedState, goal: &mut Goal) {
     }
     // 完整结局（缺省也按 complete：旧客户端/旧模型不传 outcome）。
     finish_goal_state(state, goal, STATUS_COMPLETED, None);
+}
+
+/// 草稿轮收尾后的归属（`supervise` 在 `status='drafting'` 时的分支）。
+///
+/// 四条路径，**没有一条是 `advance`**：草稿轮不是「目标的一轮推进」，它的输是
+/// 一份新的目标描述。
+///
+/// | 草稿轮结局 | 处理 |
+/// |---|---|
+/// | `done` + 已批准 | 转 `active`、`turns=1`，开第一个**执行**轮 |
+/// | `done` + 未批准 | 续跑一个草稿轮（模型可能没提交就收尾了） |
+/// | `cancelled` | 终态 `cancelled`（用户停止 = 放弃这个目标） |
+/// | `error` | 终态 `failed`，**不重试**：草稿是无人值守前的最后一道人工关卡，
+///   在里面反复重试只会把一个起不来的目标拖成长任务 |
+///
+/// 「已批准」的判据只看 `draft_approved`（唯一写入点是草稿工具的批准分支，包括超时自动批准）。
+fn settle_draft(
+    state: &SharedState,
+    goal: &mut Goal,
+    run_status: &str,
+    last_output: Option<&str>,
+    last_error: Option<&str>,
+) {
+    match run_status {
+        "cancelled" => finish_goal_state(
+            state,
+            goal,
+            STATUS_CANCELLED,
+            Some("用户在目标草稿阶段停止了任务"),
+        ),
+        "error" => {
+            let reason = format!(
+                "目标草稿轮执行失败：{}",
+                last_error.unwrap_or("（未记录失败原因）")
+            );
+            finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+        }
+        _ if goal.draft_approved == 1 => start_execution(state, goal),
+        _ => {
+            // 草稿轮正常结束却没有批准：模型没调 `submit_goal_draft` 就收尾了。
+            // 再给它一轮（不计数、也不算推进）——比直接判 failed 更有用，
+            // 但必须有界：轮数用草稿轮上限单独兜住。
+            advance_draft(state, goal, last_output);
+        }
+    }
+}
+
+/// 草稿已批准 → 目标转 `active` 并开第 1 个**执行**轮。
+///
+/// 与 [`advance`] 的区别：那个是「目标已 active，推进到下一轮」（轮数 +1、计量预算）；
+/// 本函数是「首个执行轮」（轮数重算为 1、计量起点前移到此刻）。
+/// 不共用是因为混在一起会让「轮数」在两个阶段各有一套含义，而预算只在执行轮间才有意义。
+fn start_execution(state: &SharedState, goal: &mut Goal) {
+    let now = crate::clock::now_rfc3339();
+    goal.status = STATUS_ACTIVE.into();
+    goal.turns = 1;
+    goal.consecutive_errors = 0;
+    goal.blocked_count = 0;
+    goal.last_blocker = None;
+    goal.finish_claimed = 0;
+    goal.finish_outcome = None;
+    goal.tokens_used = 0;
+    // 计量起点前移到**开跑时刻**：草稿轮的消耗不属于目标推进（与 `resume` 同一手法，
+    // 否则第一次 advance 就把草稿探索的花费算进预算里）。
+    goal.usage_since = Some(now.clone());
+    let prompt = first_round_prompt(&goal.objective, goal.max_turns, goal.token_budget);
+    let mode = session_mode(&state.db, &goal.session_id);
+    let run = match state
+        .runs
+        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let reason = format!("目标执行轮创建失败: {e:#}");
+            tracing::error!(goal = %goal.id, "{reason}");
+            finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+            return;
+        }
+    };
+    goal.current_run_id = Some(run.id.clone());
+    goal.updated_at = now;
+    if let Err(e) = db_save_goal(&state.db, goal) {
+        tracing::error!(goal = %goal.id, run = %run.id, "草稿批准后推进落库失败: {e:#}");
+    }
+    tracing::info!(
+        goal = %goal.id,
+        run = %run.id,
+        max_turns = goal.max_turns,
+        "目标草稿已批准，进入执行轮"
+    );
+    crate::agent::spawn_run(state.clone(), run.id, true);
+}
+
+/// 草稿轮正常结束但未提交草稿 → 再开一个草稿轮（有界）。
+///
+/// 为什么需要：模型偶尔会把「探索完」当成收尾（不调 `submit_goal_draft`）；
+/// 直接判 failed 会让用户的目标平白失败。上限用 [`MAX_DRAFT_ROUNDS`] 兜住——
+/// 否则一个每轮都不提交的模型可以无限烧 token（这正是长期结构必须有界的理由）。
+fn advance_draft(state: &SharedState, goal: &mut Goal, last_output: Option<&str>) {
+    let rounds = goal.draft_rounds + 1;
+    if rounds > MAX_DRAFT_ROUNDS {
+        let reason = format!(
+            "连续 {MAX_DRAFT_ROUNDS} 轮未提交目标草稿，已停止。请重新发起 /goal（这一次直接写清目标边界）"
+        );
+        finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+        return;
+    }
+    let prompt = draft_prompt_retry(
+        &goal.objective,
+        goal.max_turns,
+        goal.token_budget,
+        last_output,
+    );
+    let mode = session_mode(&state.db, &goal.session_id);
+    let run = match state
+        .runs
+        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let reason = format!("草稿轮续跑创建失败: {e:#}");
+            tracing::error!(goal = %goal.id, "{reason}");
+            finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+            return;
+        }
+    };
+    goal.draft_rounds = rounds;
+    goal.current_run_id = Some(run.id.clone());
+    goal.updated_at = crate::clock::now_rfc3339();
+    if let Err(e) = db_save_goal(&state.db, goal) {
+        tracing::error!(goal = %goal.id, run = %run.id, "草稿轮推进落库失败: {e:#}");
+    }
+    tracing::warn!(
+        goal = %goal.id,
+        run = %run.id,
+        round = rounds,
+        limit = MAX_DRAFT_ROUNDS,
+        "目标草稿轮未提交草稿，续跑一轮"
+    );
+    crate::agent::spawn_run(state.clone(), run.id, true);
+}
+
+/// 草稿轮未提交就收尾时的重试提示词。
+///
+/// 与 [`draft_prompt`] 的差别只在开头一段（告诉模型「你上一轮没收尾就直接结束了」），
+/// 剩下的要求复用同一段文字——两份各写一份时改一处必然漏一处，而漏掉的那支没有报错。
+fn draft_prompt_retry(
+    objective: &str,
+    max_turns: u32,
+    token_budget: i64,
+    last_output: Option<&str>,
+) -> String {
+    let head = format!(
+        "{prefix}目标草稿】（获批后最多 {max_turns} 轮）\n\
+         \n\
+         # 用户的目标原话\n{raw}\n\
+         \n\
+         # 上一轮没提交草稿\n\
+         上一轮结束了，但没有调用 `{tool}` 提交草稿——目标因此无法获批。\n\
+         本轮必须：探索必要的现状后**调用 `{tool}` 提交**，然后等审批结果。\n\
+         上一轮的收尾正文（截断）：{last}\n",
+        prefix = PROMPT_TITLE_PREFIX,
+        raw = objective.trim(),
+        tool = draft::TOOL_NAME,
+        last = crate::text::truncate_chars(last_output.unwrap_or("（无）"), 500),
+    );
+    // 复用同一支草稿提示词的「要做的事」与「硬限制」两段（`draft_prompt` 已含它们）。
+    let full = draft_prompt(objective, max_turns, token_budget);
+    let tail = match full.find("\n# 本轮要做的事") {
+        Some(i) => &full[i..],
+        None => "",
+    };
+    format!("{head}{tail}")
 }
 
 /// 续跑/恢复新轮的运行模式：会话已锁定时用锁定值，未锁定 → `None`（默认全能力）。
@@ -1156,7 +1537,8 @@ fn resume(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
 /// 停止目标：goal → cancelled + 取消当前轮 run（若有且仍在跑）。
 fn cancel(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
     let mut goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
-    if goal.status != STATUS_ACTIVE {
+    // 草稿阶段也可以停止（用户不想等审批了）——两者都占会话活跃位，都要能收回来。
+    if !matches!(goal.status.as_str(), STATUS_ACTIVE | STATUS_DRAFTING) {
         anyhow::bail!("目标已处于终态 {}，无法停止", goal.status);
     }
     if let Some(run_id) = goal.current_run_id.clone() {
@@ -1171,7 +1553,12 @@ fn cancel(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
 fn edit(state: &SharedState, goal_id: &str, objective: &str) -> anyhow::Result<Goal> {
     let mut goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
     if goal.status != STATUS_ACTIVE {
-        anyhow::bail!("目标已处于终态 {}，无法修改", goal.status);
+        // 草稿阶段改目标描述没有意义：那份描述还等着被审批替换（改它会被 `approve_draft`
+        // 覆盖），而真正要改的是用户原话——那个没有编辑入口。如实拒，不静默丢弃。
+        anyhow::bail!(
+            "目标处于 {} 状态，无法修改描述（草稿阶段的目标描述会在审批后被覆盖；已达成 / 已停止的目标没有改写意义）",
+            goal.status
+        );
     }
     let objective = objective.trim();
     if objective.is_empty() {
@@ -1521,6 +1908,14 @@ pub fn router() -> Router<SharedState> {
         .route("/api/goals/:id/cancel", post(cancel_handler))
         .route("/api/goals/:id/resume", post(resume_handler))
         .route("/api/goals/:id", patch(edit_handler).delete(delete_handler))
+        // 目标草稿审批：按 **run** 寻址（与 `POST /api/runs/:id/answer` 同一手法）。
+        //
+        // 为什么不是 `/api/goals/:id/draft`：前端手上只有工具行的 `run_id` 与 `call_id`
+        // （两者都随 `tool_start` 下发），**没有 goal id**——目标 id 从不进入工具参数，
+        // 也不该进入（模型能编造它）。按 goal id 寻址会逼前端为了一个 id 再拉一次目标，
+        // 而那次拉取与工具行之间没有关联键，过期页面就可能批准别的草稿。`run_id` 才是
+        // 等待端的天然键：注册表本来就按 `(run_id, call_id)` 校验归属。
+        .route("/api/runs/:id/draft", post(draft_handler))
 }
 
 #[derive(Deserialize)]
@@ -1680,5 +2075,48 @@ async fn delete_handler(
                 crate::routes::server_err(e)
             }
         }
+    }
+}
+
+/// 目标草稿审批端点：`POST /api/runs/:id/draft`。
+///
+/// 与 `POST /api/runs/:id/answer` 同构（唤醒一个**正在阻塞**的工具调用）：`:id` 是
+/// **run** id，`call_id` 是那次工具调用的 id，两者一起定位到 `draft::DraftRegistry`
+/// 里登记的那一次等待。前端手上正好只有这两个值（它们在工具行上），不需要额外查目标。
+///
+/// 目标是否仍在 `drafting`：由注册表的条目保证——条目只在一轮草稿轮的工具调用期间存在，
+/// 而 `cancel`/`supervise` 收尾该轮时工具会被中止、条目随之 `Drop`。因此这里**不再**
+/// 多查一次 goals 行：那只会引入「查的时候还在、投递的时候已经没了」的中间态。
+///
+/// 错误分流：草稿不存在 / 已结束（批准过、超时自动批准、任务已结束）→ 404；
+/// 载荷非法（给了反馈却空串、超长）→ 400；run 与 call_id 对不上 → 409。
+///
+/// **批准后不需要调用方做任何后续动作**：`goals.objective` 已写好，`supervise` 在本轮
+/// 收尾时自动开执行轮（见 `settle_draft`）。
+async fn draft_handler(
+    State(state): State<SharedState>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(req): Json<draft::ReviewReq>,
+) -> Response {
+    match state
+        .tools
+        .draft_registry()
+        .submit(&req.call_id, &run_id, &req)
+    {
+        // 决定已投递给等待端：批准时 `approve_draft` 由工具那边写（**唯一写入点**）。
+        Ok((decision, _instruction)) => Json(serde_json::json!({
+            "ok": true,
+            "approved": matches!(decision, draft::Decision::Approved),
+        }))
+        .into_response(),
+        Err(draft::SubmitError::NotFound) => crate::routes::error_response(
+            StatusCode::NOT_FOUND,
+            "该草稿审批已结束（已批准、已超时自动批准，或任务已结束）",
+        ),
+        Err(draft::SubmitError::RunMismatch) => crate::routes::error_response(
+            StatusCode::CONFLICT,
+            "该草稿属于别的一次任务（页面可能已过期）",
+        ),
+        Err(draft::SubmitError::Rejected(msg)) => crate::routes::bad_request(&msg),
     }
 }

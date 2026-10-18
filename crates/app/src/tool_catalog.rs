@@ -11,8 +11,8 @@ use crate::llm::ToolSchema;
 /// 判据用**工具定义本身**而不是字面量，改名不会让这里失配。
 ///
 /// 与 [`goal_tool_names`] 的分工：本函数是**恒开**的协议工具（不受任何白名单约束）；
-/// goal 工具是**条件性**的（只在目标轮追加，但追加后同样不被白名单约束）。两者不能合并：
-/// 合并后「普通对话不该有 finish_goal」这条就会被恒开名单默默带回来。
+/// goal 工具是**注入**的（只在目标轮由 [`inject_goal_defs`] 放进工具集，普通对话根本不存在）。
+/// 两者不能合并：合并后「普通对话不该有 finish_goal」这条就会被恒开名单默默带回来。
 ///
 /// 历史：本函数原先住在 `tool_policy`（项目级工具开关）。该子系统已整份删除，
 /// 但它表达的是「内置工具集合」这一事实，与开关无关，故迁到本模块——
@@ -24,11 +24,26 @@ pub fn protocol_names() -> Vec<String> {
     ]
 }
 
-/// **长期目标（goal）协议工具**的唯一名单：`finish_goal` + `get_goal_status`。
+/// 「本 run 没有任何注入工具」——普通对话（非目标轮）的注入集合。
 ///
-/// 与 [`protocol_names`] 的区别是**条件性**：它们只在「本 run 是某个活跃目标的当前轮」时
-/// 追加（[`append_conditional_defs`] 的 `goal_active`）。但一旦本 run 是目标轮，它们就
-/// **不受任何白名单裁剪**（见 [`is_goal_tool`]）。
+/// 存在的唯一理由是让调用点**显式**表达「这里没有注入项」，而不是写一个看起来像布尔开关的
+/// `false`：注入项的类型是 `&[String]`，字面量 `false` 编译不过正是这条重构想要的保护。
+pub const NO_INJECTED: &[String] = &[];
+
+/// **长期目标（goal）注入工具**的唯一名单：`finish_goal` + `get_goal_status`。
+///
+/// 与 [`catalog_names`] 的区别是**完全不参与工具列表控制**（2026-10-19 重构）：
+/// 它们**不在**模式 `tools` 白名单的合法名集合里、不出现在 `GET /api/tools`、设置页也选不到；
+/// 目标轮的工具集由 [`inject_goal_defs`] 在**白名单过滤之后**直接注入。
+///
+/// 为什么改成注入而不是「追加 + 豁免」（旧实现）：
+/// - 旧实现是「先追加进 `defs`，再让 `Pipeline::check` 早退豁免」——两条互相对立的判据
+///   同时存在（追加说「这是目标工具」、豁免说「别裁它」），而它们**都在白名单语义里**，
+///   于是「工具列表控制」实际上被一个特例捅穿：模式 roster 写着 `tools: [...]` 却挡不住它。
+///   用户报的缺陷正是这一形态：「minimal 模式处于 goal 状态会无法结束目标」——
+///   修一次豁免只是把漏洞补上，结构上的病根还在。
+/// - 注入只有一个判据：**本 run 是不是目标轮**。是则把定义直接放进下发集合与执行判据；
+///   否则它们根本不存在。白名单（模式 roster / 子代理类型 `tools`）**原样生效、不再有例外**。
 ///
 /// 名字从各工具定义取，不写死字面量：改名时这里自动跟随，不会两边漂移。
 pub fn goal_tool_names() -> Vec<String> {
@@ -38,23 +53,42 @@ pub fn goal_tool_names() -> Vec<String> {
     ]
 }
 
-/// 该名是不是 goal 协议工具（[`goal_tool_names`] 的逐个判据，**唯一实现**）。
+/// 本 run **注入**的工具名：按目标阶段给出（普通对话为空）。
 ///
-/// 为什么要让它们越过白名单管辖：目标一旦开启，`finish_goal` 就是目标的**唯一完成出口**
-/// （`goal::goal_rules` 与三支目标提示词都这么要求模型）。模式 `tools` 白名单回答的是
-/// 「这个工作方式能用哪些能力」，而目标完成出口不是能力、是**宿主强加的协议动作**——
-/// 用 `minimal`（roster 里没有它）开启目标时，模型照提示词去调只会拿到「不允许调用
-/// finish_goal」，于是目标永远无法以 complete 收尾，只能烧到轮数上限判 failed。
-/// 这正是「工具追加了、又被门禁裁掉」的静默形态：提示词与下发的 tools 自相矛盾。
+/// 这是「注入」的唯一判据——装配（[`inject_goal_defs`]）与执行（`Pipeline::new` 的
+/// `injected` 入参）都问它，因此不存在「下发时注入、执行时拒绝」的分裂。
 ///
-/// 子代理类型白名单同理（见 `tools::pipeline::Pipeline::check`）：它同样回答「能对外部世界
-/// 做什么」，不是「能不能汇报目标结局」。
+/// 两个阶段注入的是**不同**工具（草稿轮不能有 `finish_goal`、执行轮不能有
+/// `submit_goal_draft`）：给错阶段会让模型在错的时间做错的事，而且不报错。
+pub fn injected_names(round: crate::goal::GoalRound) -> Vec<String> {
+    match round {
+        crate::goal::GoalRound::None => Vec::new(),
+        crate::goal::GoalRound::Draft => vec![crate::goal::draft::TOOL_NAME.to_string()],
+        crate::goal::GoalRound::Execute => goal_tool_names(),
+    }
+}
+
+/// 把本阶段的目标工具**注入**进本 run 的工具集（普通对话什么都不做）。
 ///
-/// **只在 goal 轮生效**：`Pipeline` 必须由调用方显式声明 `goal_active`（见
-/// `Pipeline::new` 的入参），普通对话里这两个名字照旧被 roster 裁剪——否则任何模式都能
-/// 凭空看到一个用不上的「结束目标」。
-pub fn is_goal_tool(name: &str) -> bool {
-    goal_tool_names().iter().any(|n| n == name)
+/// **必须在白名单过滤之后调用**（`agent::build_tool_defs` 里的 `apply_pipeline` 之后）：
+/// 注入项的定义不参与 roster 判定，它们的存在只由目标阶段决定。放在过滤之前就会
+/// 退回旧实现——定义进了 `defs`，随后被模式 roster 静默裁掉。
+///
+/// 去重沿用追加项的同一手法：某 MCP server / 插件恰好注册了同名工具时，`defs` 里只能有一份
+/// （上游对重复工具名以 400 拒收整个请求）。
+pub fn inject_goal_defs(defs: &mut Vec<common::ToolDef>, round: crate::goal::GoalRound) {
+    use crate::goal::GoalRound;
+    let extras: Vec<common::ToolDef> = match round {
+        GoalRound::None => return,
+        GoalRound::Draft => vec![crate::goal::draft::tool_def()],
+        GoalRound::Execute => vec![crate::goal::status_tool_def(), crate::goal::tool_def_def()],
+    };
+    let has = |defs: &Vec<common::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
+    for d in extras {
+        if !has(defs, &d.name) {
+            defs.push(d);
+        }
+    }
 }
 
 /// 该名是不是协议工具（[`protocol_names`] 的逐个判据）。
@@ -86,8 +120,10 @@ pub fn catalog_names() -> Vec<String> {
     names.push(crate::commands::tool_def_def().name);
     names.push(crate::subagent::tool_def_def().name);
     names.push(crate::agent::mcp_reconnect_tool_def_def().name);
-    names.push(crate::goal::tool_def_def().name);
-    names.push(crate::goal::status_tool_def().name);
+    // 目标工具（`finish_goal` / `get_goal_status`）**刻意不在这里**：它们不是可选能力，
+    // 由 [`inject_goal_defs`] 只在目标轮注入（见 [`goal_tool_names`] 的长注释）。
+    // 曾经把它们列进本名单，于是用户能在模式 `tools` 里勾选「结束目标」——一个普通对话里
+    // 永远调不通的名字。写进名单 = 承诺「这项可配置」，而它们实际不可配置。
     names.sort();
     names.dedup();
     names
@@ -312,20 +348,26 @@ impl ToolSchemaCache {
 /// 插件 + 条件性内置），一处过滤就覆盖全部来源；放进 `get_or_build` 内部会让缓存键
 /// 与实际下发集合脱节（同一个缓存槽会被两种集合来回覆盖）。
 ///
+/// `injected` 是本 run **注入**的工具名（目标轮 = `finish_goal` / `get_goal_status`）：
+/// 它们**不过本闸门**，原样保留。改为「注入」而不是旧实现的「追加 + 豁免」之后，
+/// 白名单不再有任何例外——注入项与白名单管辖的工具是两个集合，交集为空。
+/// 定义本身由调用方经 [`inject_goal_defs`] 放进 `defs`（**在本函数之后**），
+/// 因此这里只需保留它们不被剔除。
+///
 /// 对模型而言被剔除的工具**完全不可见**：下发一个只会报错的工具，等于诱使模型反复试错、
 /// 白烧轮次与上下文。执行期由同一个 `Pipeline` 再拒一次，兜住模型幻觉出的同名调用。
 pub fn apply_pipeline(
     defs: &mut Vec<common::ToolDef>,
     cwd: &str,
     mode: &crate::run_mode::RunMode,
-    // 本 run 是否为某个活跃目标的当前轮：为真时 goal 协议工具越过白名单（见 [`is_goal_tool`]）。
+    // 本 run 注入的工具名（普通对话为空；目标轮为 `goal_tool_names()`）。
     //
     // 做成**必填参数**而不是 `Pipeline` 的默认值：漏传的后果是「目标轮里 finish_goal 被
     // 名单裁掉」——正是本函数存在的那次缺陷，且它不报错，只表现为「模型说它没有那个工具」。
-    goal_active: bool,
+    injected: &[String],
     tool_limit: Option<&[String]>,
 ) {
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, goal_active, tool_limit);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, injected, tool_limit);
     let before = defs.len();
     defs.retain(|d| pipeline.check(&d.name, &d.name).allowed());
     if defs.len() != before {
@@ -351,17 +393,17 @@ pub fn apply_pipeline(
 /// - `mcp_reconnect`：恒追加（用于开发/调试 MCP 时自救）。
 /// - `update_plan`：恒追加，负责结构化任务计划。
 /// - `finish_task`：恒追加，模型必须显式调用才能结束任务。
-/// - `finish_goal` / `get_goal_status`：**仅当本 run 是某个活跃目标的当前轮时追加**
-///   （`goal_active`），且追加之后**不被白名单裁剪**——它们越过模式 roster 与子代理类型
-///   白名单（见 [`is_goal_tool`]）。普通对话里出现它们只会诱导模型调用一个注定失败的
-///   协议工具。
+///
+/// **目标工具（`finish_goal` / `get_goal_status`）不在这里**：它们由 [`inject_goal_defs`]
+/// 在**白名单过滤之后**注入。放在本函数里（旧实现）时，它们进了 `defs` 就必然经过
+/// `apply_pipeline`，于是只能靠 `Pipeline::check` 里的一个特例豁免来保命——
+/// 「工具列表控制」被那个特例捅穿，模式 roster 写着收窄却挡不住它们。
 pub fn append_conditional_defs(
     defs: &mut Vec<common::ToolDef>,
     skills: &[String],
     commands: &[String],
     allow_subagents: bool,
     subagents_available: bool,
-    goal_active: bool,
 ) {
     let has = |defs: &Vec<common::ToolDef>, n: &str| defs.iter().any(|d| d.name == n);
     // 追加项也可能已被前面的 defs 占用（某 MCP server 或插件恰好注册了同名工具），
@@ -383,14 +425,6 @@ pub fn append_conditional_defs(
     }
     if !has(defs, crate::finish::TOOL_NAME) {
         defs.push(crate::finish::tool_def_def());
-    }
-    if goal_active {
-        if !has(defs, crate::goal::STATUS_TOOL_NAME) {
-            defs.push(crate::goal::status_tool_def());
-        }
-        if !has(defs, crate::goal::TOOL_NAME) {
-            defs.push(crate::goal::tool_def_def());
-        }
     }
 }
 
@@ -531,7 +565,6 @@ mod tests {
     /// 这条把责任收窄到本函数。
     #[test]
     fn 只读模式过滤写类工具() {
-        use crate::run_mode::RunMode;
         let defs = || {
             vec![
                 def("read_file"),
@@ -556,11 +589,23 @@ mod tests {
         // 默认模式：集合必须逐字不变（不得因为新增门禁而少发任何一个工具）
         let mut base = defs();
         let expect = names(&base);
-        apply_pipeline(&mut base, "", &RunMode::Default, false, None);
+        apply_pipeline(
+            &mut base,
+            "",
+            &crate::run_mode::RunMode::Default,
+            NO_INJECTED,
+            None,
+        );
         assert_eq!(names(&base), expect, "默认模式不得改动工具集合");
 
         let mut d = defs();
-        apply_pipeline(&mut d, "", &RunMode::Plan, false, None);
+        apply_pipeline(
+            &mut d,
+            "",
+            &crate::run_mode::RunMode::Plan,
+            NO_INJECTED,
+            None,
+        );
         let kept = names(&d);
         for banned in [
             "write_file",
@@ -626,7 +671,7 @@ mod tests {
             def("mcp__github__search_code"),
             def("ex__plugin__do_it"),
         ];
-        apply_pipeline(&mut d, cwd, &mode, false, None);
+        apply_pipeline(&mut d, cwd, &mode, NO_INJECTED, None);
         let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         let has = |n: &str| kept.iter().any(|x| x == n);
         // roster 是**绝对白名单**：名单内保留，其余（含协议工具与外部工具）全剔
@@ -691,7 +736,7 @@ mod tests {
             def("ex__demo__echo"),
             def("finish_task"),
         ];
-        apply_pipeline(&mut d, cwd, &mode, false, None);
+        apply_pipeline(&mut d, cwd, &mode, NO_INJECTED, None);
         let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         let has = |n: &str| kept.iter().any(|x| x == n);
 
@@ -716,29 +761,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **goal 工具的名单只有一处来源**（`goal_tool_names`）：它必须与 `append_conditional_defs`
-    /// 实际追加的那两个定义逐字一致。
+    /// **goal 工具的名单只有一处来源**（`goal_tool_names`）：它必须与注入函数
+    /// [`inject_goal_defs`] 实际放进 `defs` 的那两个定义逐字一致。
     ///
-    /// 为什么需要这条：`goal_tool_names` 里写错一个字，`is_goal_tool` 就再也认不出真实工具名，
-    /// 于是目标轮里的 `finish_goal` 又被 roster 静默裁掉——退回用户报的那个缺陷。
+    /// 为什么需要这条：`goal_tool_names` 里写错一个字，注入放进去的名字就与执行期认的名字
+    /// 不同，于是目标轮里的 `finish_goal` 被 `Pipeline` 拒——退回用户报的那个缺陷。
     /// 而下游所有断言都只断言「finish_goal 在不在」，写得守它的是同一批字面量。
     ///
     /// 反向对照：把 `goal_tool_names` 里的 `STATUS_TOOL_NAME` 换成 `"get_goal"` 即红。
     #[test]
-    fn goal工具名单与实际追加的定义一致() {
+    fn goal工具名单与实际注入的定义一致() {
         let mut defs = vec![];
-        append_conditional_defs(&mut defs, &[], &[], false, false, true);
-        let mut appended: Vec<String> = defs
-            .into_iter()
-            .map(|d| d.name)
-            .filter(|n| crate::tool_catalog::is_goal_tool(n))
-            .collect();
-        appended.sort();
-        let mut declared = crate::tool_catalog::goal_tool_names();
+        inject_goal_defs(&mut defs, crate::goal::GoalRound::Execute);
+        let mut injected: Vec<String> = defs.into_iter().map(|d| d.name).collect();
+        injected.sort();
+        let mut declared = crate::tool_catalog::injected_names(crate::goal::GoalRound::Execute);
         declared.sort();
         assert_eq!(
-            appended, declared,
-            "is_goal_tool 认不出的名字会被白名单静默裁掉，两处必须同源"
+            injected, declared,
+            "注入集合与执行期判据必须同源（名字对不上会被 Pipeline 拒）"
         );
         // 与恒开协议工具**不重叠**：重叠会让「普通对话不得下发 goal 工具」失效。
         for n in crate::tool_catalog::goal_tool_names() {
@@ -747,6 +788,41 @@ mod tests {
                 "{n} 不得同时是恒开协议工具"
             );
         }
+    }
+
+    /// **goal 工具不参与工具列表控制**（2026-10-19 重构的核心口径）。
+    ///
+    /// 三条都不能松：
+    /// ① 不在 `catalog_names()`（模式 `tools` 白名单的合法名集合）——用户写进去要 400；
+    /// ② 不在 `protocol_names()`（恒开协议工具）；
+    /// ③ 普通对话注入集合为空。
+    ///
+    /// 为什么会漂移：把名字补回 `catalog_names()` 是很自然的「顺手修正」（清单看起来更全），
+    /// 而后果是设置页多出两个勾选项，用户勾上后在普通对话里永远调不通——不报错。
+    ///
+    /// 反向对照：把 `crate::goal::tool_def_def().name` 补回 `catalog_names()`，本用例即红。
+    #[test]
+    fn goal工具不参与工具列表控制() {
+        let catalog = crate::tool_catalog::catalog_names();
+        let protocols = crate::tool_catalog::protocol_names();
+        for name in crate::tool_catalog::goal_tool_names() {
+            assert!(
+                !catalog.contains(&name),
+                "{name} 不得出现在 catalog_names()（它是注入项，不是可配置能力）"
+            );
+            assert!(
+                !protocols.contains(&name),
+                "{name} 不得是恒开协议工具（普通对话不得有它）"
+            );
+            assert!(
+                crate::tool_catalog::validate_whitelist(std::slice::from_ref(&name)).is_err(),
+                "{name} 写成模式 tools 必须被拒（4xx），否则用户会勾上一个永远调不通的名字"
+            );
+        }
+        assert!(
+            crate::tool_catalog::injected_names(crate::goal::GoalRound::None).is_empty(),
+            "普通对话的注入集合必须为空"
+        );
     }
 
     /// 默认模式**集合逐字不变**：不得因为存在门禁就少发工具。
@@ -760,7 +836,13 @@ mod tests {
             def("mcp__github__search_code"),
         ];
         let expect: Vec<String> = d.iter().map(|x| x.name.clone()).collect();
-        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, false, None);
+        apply_pipeline(
+            &mut d,
+            "",
+            &crate::run_mode::RunMode::Default,
+            NO_INJECTED,
+            None,
+        );
         assert_eq!(d.into_iter().map(|x| x.name).collect::<Vec<_>>(), expect);
     }
 
@@ -780,7 +862,13 @@ mod tests {
             .into_iter()
             .map(|name| def(&name))
             .collect();
-        apply_pipeline(&mut d, "", &crate::run_mode::RunMode::Default, false, None);
+        apply_pipeline(
+            &mut d,
+            "",
+            &crate::run_mode::RunMode::Default,
+            NO_INJECTED,
+            None,
+        );
         let mut kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
         kept.sort();
         let mut want = crate::tools::BuiltinTools::builtin_tool_names();
@@ -999,7 +1087,7 @@ mod tests {
             def("spawn_subagent"),
             def("mcp_reconnect"),
         ];
-        append_conditional_defs(&mut defs, &["s1".to_string()], &[], true, true, false);
+        append_conditional_defs(&mut defs, &["s1".to_string()], &[], true, true);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(
             names.contains(&"update_plan") && names.contains(&"finish_task"),
@@ -1017,29 +1105,62 @@ mod tests {
         );
     }
 
-    /// `finish_goal` 只在 goal 轮追加（`goal_active=true`），普通对话不下发——
-    /// 一个注定失败的协议工具只会诱导模型误用。
+    /// 注入函数按**阶段**放工具，普通对话一个都不加，草稿轮只放草稿工具。
+    ///
+    /// 一个注定失败的协议工具只会诱导模型误用；反过来目标轮缺它就是目标无法收尾。
+    /// 两个阶段注入的集合**不相交**（草稿轮不得有 `finish_goal`、执行轮不得有
+    /// `submit_goal_draft`）：给错阶段会让模型在错的时间做错的事，而且不报错。
+    ///
+    /// 反向对照：把 `inject_goal_defs` 的 `GoalRound::None => return` 删掉，
+    /// 普通对话那半条即红；把 Draft/Execute 两支对调，「草稿轮只有草稿工具」即红。
     #[test]
-    fn finish_goal仅在目标轮追加() {
+    fn 目标工具按阶段注入() {
         let mut plain = vec![def("read_file")];
-        append_conditional_defs(&mut plain, &[], &[], false, false, false);
-        assert!(
-            !plain.iter().any(|d| d.name == "finish_goal"),
-            "普通对话不得下发 finish_goal"
+        inject_goal_defs(&mut plain, crate::goal::GoalRound::None);
+        assert_eq!(
+            plain.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(),
+            vec!["read_file"],
+            "普通对话不得注入任何目标工具"
         );
         let mut goal_round = vec![def("read_file")];
-        append_conditional_defs(&mut goal_round, &[], &[], false, false, true);
-        assert_eq!(
-            goal_round
+        inject_goal_defs(&mut goal_round, crate::goal::GoalRound::Execute);
+        for name in crate::tool_catalog::goal_tool_names() {
+            assert_eq!(
+                goal_round.iter().filter(|d| d.name == name).count(),
+                1,
+                "执行轮必须恰好注入一份 {name}"
+            );
+        }
+        // 执行轮**不得**有草稿工具：草稿工具是调查阶段的入口，执行轮里它只会让模型重新开始写草稿。
+        assert!(
+            !goal_round
                 .iter()
-                .filter(|d| d.name == "finish_goal")
+                .any(|d| d.name == crate::goal::draft::TOOL_NAME),
+            "执行轮不得注入草稿工具: {goal_round:?}"
+        );
+        // 草稿轮：只有草稿工具，没有 finish_goal / get_goal_status。
+        let mut draft_round = vec![def("read_file")];
+        inject_goal_defs(&mut draft_round, crate::goal::GoalRound::Draft);
+        let names: Vec<&str> = draft_round.iter().map(|d| d.name.as_str()).collect();
+        assert!(
+            names.contains(&crate::goal::draft::TOOL_NAME),
+            "草稿轮必须注入草稿工具: {names:?}"
+        );
+        for banned in crate::tool_catalog::goal_tool_names() {
+            assert!(
+                !names.contains(&banned.as_str()),
+                "草稿轮不得注入执行轮工具 {banned}: {names:?}"
+            );
+        }
+        // 已被外部工具占用同名时同样不重复注入（上游 400 duplicated 的防护）。
+        let mut dup = vec![def(crate::goal::TOOL_NAME)];
+        inject_goal_defs(&mut dup, crate::goal::GoalRound::Execute);
+        assert_eq!(
+            dup.iter()
+                .filter(|d| d.name == crate::goal::TOOL_NAME)
                 .count(),
             1
         );
-        // 已被外部工具占用同名时同样不重复追加。
-        let mut dup = vec![def("finish_goal")];
-        append_conditional_defs(&mut dup, &[], &[], false, false, true);
-        assert_eq!(dup.iter().filter(|d| d.name == "finish_goal").count(), 1);
     }
     /// 契约护栏：`get_or_build` **不得**自行追加条件性工具。
     ///

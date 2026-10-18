@@ -12,8 +12,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 import {
-  GOAL_TOOL, GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalTerminal, isGoalResumable,
-  goalStatusLabel, goalHeading, goalProgressText, goalBudgetText, formatTokens,
+  GOAL_TOOL, GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalDrafting, isGoalTerminal,
+  isGoalResumable, goalStatusLabel, goalHeading, goalProgressText, goalBudgetText, formatTokens,
   blockedCardSubtitle, goalTitle, goalStopReason, validateGoalInput, goalRoundContinues,
 } from './goalCard.js'
 
@@ -34,29 +34,48 @@ t('工具名与状态字面量是前后端契约', () => {
   // 字面量必须逐字等于后端 `goals.status` 的取值
   assert.deepEqual(GOAL_STATUS, {
     active: 'active', completed: 'completed', failed: 'failed', cancelled: 'cancelled',
-    blocked: 'blocked',
+    blocked: 'blocked', drafting: 'drafting',
   })
+})
+
+t('草稿阶段：占活跃位但不是终态，且不显示轮次进度', () => {
+  // 用户报的缺陷驱动：草稿阶段若不占活跃位，目标条就没有「停止目标」，
+  // 用户只能干等 180 秒超时自动批准，或刷新页面才看得到它。
+  // 反向对照：把 isGoalActive 改回只认 active → 第 1 条即红。
+  assert.equal(isGoalActive({ status: GOAL_STATUS.drafting }), true, '草稿阶段必须算活跃')
+  assert.equal(isGoalTerminal({ status: GOAL_STATUS.drafting }), false, '草稿阶段不是终态')
+  assert.equal(isGoalDrafting({ status: GOAL_STATUS.drafting }), true)
+  assert.equal(isGoalDrafting({ status: GOAL_STATUS.active }), false)
+  assert.equal(isGoalDrafting(null), false)
+  // 轮次文案：草稿阶段说「草稿待审批」，不得显示「第 1/50 轮」（那会让人以为已在跑）
+  assert.equal(goalProgressText({ status: GOAL_STATUS.drafting, turns: 1, max_turns: 50 }), '草稿待审批')
+  // 活性文案与标签：独立措辞，不复用「进行中」
+  assert.equal(goalStatusLabel(GOAL_STATUS.drafting), '待审批')
+  assert.equal(goalHeading(GOAL_STATUS.drafting), '正在拟定目标')
 })
 
 t('活跃/终态判定', () => {
   assert.equal(isGoalActive(active), true)
   assert.equal(isGoalTerminal(active), false)
-  for (const st of ['completed', 'failed', 'cancelled', 'blocked']) {
-    assert.equal(isGoalActive({ status: st }), false)
-    assert.equal(isGoalTerminal({ status: st }), true)
+  for (const st of ['completed', 'failed', 'cancelled', 'blocked', 'drafting']) {
+    if (st !== 'drafting') assert.equal(isGoalActive({ status: st }), false)
+    if (st !== 'drafting') assert.equal(isGoalTerminal({ status: st }), true)
   }
   assert.equal(isGoalActive(null), false)
   assert.equal(isGoalTerminal(null), false)
 })
 
-t('状态标签覆盖五种取值', () => {
+t('状态标签覆盖六种取值', () => {
+  assert.equal(goalStatusLabel('drafting'), '待审批')
   assert.equal(goalStatusLabel('active'), '进行中')
   assert.equal(goalStatusLabel('completed'), '已达成')
   assert.equal(goalStatusLabel('failed'), '失败')
   assert.equal(goalStatusLabel('cancelled'), '已停止')
+  assert.equal(goalStatusLabel('blocked'), '已受阻')
 })
 
-t('目标条标题（goalHeading）覆盖五种状态', () => {
+t('目标条标题（goalHeading）覆盖六种状态', () => {
+  assert.equal(goalHeading('drafting'), '正在拟定目标')
   assert.equal(goalHeading('active'), '进行中的目标')
   assert.equal(goalHeading('completed'), '已达成的目标')
   assert.equal(goalHeading('failed'), '未达成的目标')
@@ -107,10 +126,20 @@ t('进度文案：有/缺字段都不编造数字', () => {
   assert.doesNotMatch(goalProgressText({ turns: 1 }), /undefined|NaN/)
 })
 
-t('标题空目标有占位，不返回空串', () => {
+t('标题空目标有占位，不返回空串；有 raw_request 时优先它', () => {
   assert.equal(goalTitle({ objective: '  做事  ' }), '做事')
   assert.equal(goalTitle({}), '（未命名目标）')
   assert.equal(goalTitle(null), '（未命名目标）')
+  // 草稿批准后 objective 会换成模型补全的长指令；目标条要显示用户原话。
+  // 反向对照：去掉 raw_request 分支 → 第 4 条即红。
+  assert.equal(
+    goalTitle({ raw_request: ' 修好登录 ', objective: '【背景】…一大段补全稿…' }),
+    '修好登录',
+    '有用户原话时必须显示原话，不得显示补全稿',
+  )
+  // 旧记录没有 raw_request（列为迁移时新增）→ 自然回落 objective
+  assert.equal(goalTitle({ raw_request: null, objective: '旧目标' }), '旧目标')
+  assert.equal(goalTitle({ raw_request: '   ', objective: '旧目标' }), '旧目标', '空白原话不得当标题')
 })
 
 t('停止原因：达成时不显示，失败/停止时显示', () => {
@@ -462,18 +491,21 @@ t('【P1】提示音判据：只有目标进入终态才响，推进中的轮不
 
   // ① 推进中且这正是目标的当前轮 → 还会继续 ⇒ 不响（本次要修的主场景）
   assert.equal(goalRoundContinues(at('active'), RID), true, '目标还在推进：不得响')
-  // ② 三种终态（+ 已达成）都要响：它们都需要人回来看一眼
+  // ② 草稿轮同理：它也是「目标还会继续」的中间轮，不得响
+  //   （180 秒等审批时响一声会让人以为目标已经完了）。
+  assert.equal(goalRoundContinues(at('drafting'), RID), true, '草稿轮也是中间轮：不得响')
+  // ③ 五种终态都要响：它们都需要人回来看一眼
   for (const st of [
     GOAL_STATUS.completed, GOAL_STATUS.failed, GOAL_STATUS.cancelled, GOAL_STATUS.blocked,
   ]) {
     assert.equal(goalRoundContinues(at(st), RID), false, `${st} 是目标终态，必须响一次`)
   }
-  // ③ 目标还在推进，但刚结束的是**别的** run（历史轮 / 队列任务 / 用户插入后的任务）→ 响
+  // ④ 目标还在推进，但刚结束的是**别的** run（历史轮 / 队列任务 / 用户插入后的任务）→ 响
   assert.equal(
     goalRoundContinues(at('active'), 'run-other'), false,
     '只有目标的当前轮才谈得上「还会继续」；别的 run 结束就是任务完了',
   )
-  // ④ 三条 fallback 全部返回 false（照常响）——静音是「已经知道目标还会跑」才做的事，
+  // ⑤ 两条 fallback 返回 false（照常响）——静音是「已经知道目标还会跑」才做的事，
   //    不知道就响：漏掉一次「任务真的结束了」比多响一次更糟。
   assert.equal(goalRoundContinues(null, RID), false, '没有目标 → 普通对话，照常响')
   assert.equal(goalRoundContinues(undefined, RID), false, '拉取失败 → 照常响（不得静音）')

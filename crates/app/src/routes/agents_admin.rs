@@ -228,13 +228,13 @@ pub(super) async fn agent_effective(
     // （`spawn_subagent` 只在子代理 runner 已注册时才进候选集，而那是进程级单例）：
     // 不自报前提的话，「限深 1 被误传成 true」这类改动在离线测试里**永远绿**（实测过）。
     let allow_subagents = false;
-    let goal_active = false;
+    let round = crate::goal::GoalRound::None;
     let preview = crate::tool_preview::preview(
         &state,
         &cwd,
         allow_subagents,
         &mode,
-        goal_active,
+        round,
         tool_limit.as_deref(),
     )
     .await;
@@ -245,7 +245,7 @@ pub(super) async fn agent_effective(
         "subject": "agent",
         "agent": agent.name,
         "allow_subagents": allow_subagents,
-        "goal_active": goal_active,
+        "goal_active": round != crate::goal::GoalRound::None,
         "builtin": agent.builtin,
         "source": agent.origin.label(),
         // 类型自己声明的白名单：**空数组 = 不限制**（与模式的三态不同，见 `Agent::tools`）。

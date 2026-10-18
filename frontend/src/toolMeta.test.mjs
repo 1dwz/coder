@@ -22,48 +22,87 @@ const t = (name, fn) => cases.push([name, fn])
 
 /// 从源码解析内置工具名（**兜底来源**，服务未运行时用）。
 ///
-/// 判据与后端 `catalog_names()` 的构造逐条对应：fs/shell 工具集用字面量列出（它们在
-/// `fs.rs::defs` 里就是字面量），其余取 `*_TOOL_NAME` 常量的值。
+/// 判据与后端 `catalog_names()` + `injected_names()` 逐条对应：
+///   - fs/shell 工具集：`agent/tool_names.rs::normalize_fs_tool_name` 的 `KNOWN` 列表
+///     （显式集合，权威且就在一处）；
+///   - 条件性内置（`use_skill` / `use_command` / `spawn_subagent` / `mcp_reconnect`）：
+///     名字来自各自 `tool_def_def()` 返回的 `name` 字段，`use_skill` 还是内联字面量——
+///     因此**按定义取**、不按常量名猜；
+///   - `search_code`：`tools/search.rs` 里的 `name: "search_code"`；
+///   - 注入项（目标工具）：`tool_catalog::injected_names` 引到的三个 `TOOL_NAME` 常量。
+///     它们不在 `catalog_names()` 里（也不在 `/api/tools` 里），但工具行会出现，
+///     所以本守卫必须认得它们——见「死键」用例的长注释。
+///
+/// 历史：本函数曾按 `skills.rs / commands.rs / ...` 的 `pub const TOOL_NAME` 逐个解析，
+/// 而 `skills.rs` 根本没有这个常量（`use_skill` 是内联字面量）——于是这条分支从来没跑通过，
+/// 只因线上服务一直在，兜底路径从未被触发（2026-10-19 实测发现并改成现在这种取法）。
 function toolNamesFromSource() {
   const read = (rel) => readFileSync(new URL(`../../crates/app/src/${rel}`, import.meta.url), 'utf8')
   const names = new Set()
 
-  // fs / shell / ask：`tools/mod.rs::builtin_defs` 链出的那几组，定义处是字面量。
-  const toolsMod = read('tools/mod.rs')
-  for (const m of toolsMod.matchAll(/"([a-z_]+)"/g)) names.add(m[1])
-  // `normalize_fs_tool_name` 的 KNOWN 列表是 fs/shell 工具名的显式集合（权威、且就在本文件里）。
-  const known = toolsMod.match(/const KNOWN: &\[&str\] = &\[([\s\S]*?)\];/)
+  // fs/shell 工具名：`normalize_fs_tool_name` 的 KNOWN 列表（**唯一**的显式集合）。
+  // ⚠ 它在 `agent/tool_names.rs`，**不在** `tools/mod.rs`（后者只有分发逻辑）。
+  const namesSrc = read('agent/tool_names.rs')
+  const known = namesSrc.match(/const KNOWN: &\[&str\] = &\[([\s\S]*?)\];/)
   assert.ok(known, '解析不到 normalize_fs_tool_name 的 KNOWN 列表，后端写法变了要同步改这里')
   const fsNames = [...known[1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1])
   assert.ok(fsNames.length >= 9, `fs/shell 工具名解析异常（只解析到 ${fsNames.length} 个）`)
+  for (const n of fsNames) names.add(n)
 
-  // 条件性内置：各模块的 TOOL_NAME / STATUS_TOOL_NAME 常量。
+  // 条件性内置：取**导出常量的值**（唯一实现，改名即跟随）。
+  // `use_skill` 是唯一例外：它没有常量，定义是 JSON 字面量 `"name": "use_skill"`
+  // （`skills.rs::tool_def`），因此那里按定义文件里那个 JSON 键取。
+  //
+  // ⚠ 不要用宽松的 `/name\s*:\s*"([a-z_]+)"/` 扫整个文件：`commands.rs` 里第一个命中是
+  // 某个命令定义的 `name: "specify"`（实测踩过——它把一个完全无关的名字混进工具名单）。
   const consts = [
-    ['skills.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
     ['commands.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
     ['subagent/mod.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
-    ['goal/mod.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
-    ['goal/mod.rs', /pub const STATUS_TOOL_NAME: &str = "([^"]+)";/],
-    ['plan/mod.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
-    ['finish/mod.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
   ]
-  const extra = []
   for (const [rel, re] of consts) {
     const m = read(rel).match(re)
-    assert.ok(m, `解析不到 ${rel} 里的工具名常量（${re}）`)
-    extra.push(m[1])
+    assert.ok(m, `解析不到 ${rel} 里的 TOOL_NAME 常量`)
+    names.add(m[1])
   }
-  // mcp_reconnect 的定义在 agent/mod.rs，函数名固定。
-  const mcp = read('agent/mod.rs').match(/mcp_reconnect_tool_def_def/)
-  assert.ok(mcp, '解析不到 mcp_reconnect 的工具定义')
-  extra.push('mcp_reconnect')
+  // `use_skill`：JSON 定义里的 name（内联字面量，没有常量可用）
+  const skillName = read('skills.rs').match(/"name"\s*:\s*"([a-z_]+)"/)
+  assert.ok(skillName, '解析不到 skills.rs 里 use_skill 的定义名')
+  assert.equal(skillName[1], 'use_skill', 'uses_skill 改名了要同步 TOOL_META')
+  names.add(skillName[1])
+  // mcp_reconnect：定义在 `agent/mod.rs`（函数名固定，名字取自其 ToolDef）
+  const agentSrc = read('agent/mod.rs')
+  assert.ok(/mcp_reconnect_tool_def_def/.test(agentSrc), '解析不到 mcp_reconnect 的工具定义')
+  names.add('mcp_reconnect')
 
-  // search_code 由 `tools::search::def()` 提供，名字在 `tools/search.rs`。
+  // `plan` / `finish`：`plan.rs` / `finish.rs` 的 `TOOL_NAME` 常量。
+  // 它们由 `catalog_names()` 单独 push（不在 `builtin_defs` 里，`builtin_defs()` 只含
+  // fs/shell/search/ask —— 见 `tools/mod.rs::builtin_defs`）。
+  for (const [rel, re] of [
+    ['plan.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
+    ['finish.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
+  ]) {
+    const m = read(rel).match(re)
+    assert.ok(m, `解析不到 ${rel} 里的 TOOL_NAME 常量`)
+    names.add(m[1])
+  }
+
+  // search_code：`tools/search.rs` 的 `name: "search_code"`
   const search = read('tools/search.rs').match(/name:\s*"([a-z_]+)"/)
   assert.ok(search, '解析不到 search 工具名')
-  extra.push(search[1])
+  names.add(search[1])
 
-  for (const n of [...fsNames, ...extra]) names.add(n)
+  // 注入项（目标工具）：三个 `TOOL_NAME` 常量。它们**不在** `catalog_names()` 里，
+  // 但工具行会出现在目标轮，`TOOL_META` 必须认得。
+  for (const [rel, re] of [
+    ['goal/mod.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
+    ['goal/mod.rs', /pub const STATUS_TOOL_NAME: &str = "([^"]+)";/],
+    ['goal/draft.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
+  ]) {
+    const m = read(rel).match(re)
+    assert.ok(m, `解析不到 ${rel} 里的目标工具名常量（${re}）`)
+    names.add(m[1])
+  }
+
   return [...names].sort()
 }
 
@@ -139,8 +178,20 @@ t('每个内置工具都在 TOOL_META 里有条目（否则工具卡显示裸英
 
 t('TOOL_META 不得有「后端已经没有」的死键（改名/删除后必须同步）', async () => {
   if (!service) service = await toolNamesFromService()
-  const names = service ? service.list : toolNamesFromSource()
-  const known = new Set(names)
+  // ⚠ 判据必须是**并集**，不能只取 `GET /api/tools`：
+  // 目标工具（`finish_goal` / `get_goal_status` / `submit_goal_draft`）自 2026-10-19 起
+  // **不在** `catalog_names()` 里，也就不在 `/api/tools` 里——它们只在目标轮由
+  // `tool_catalog::inject_goal_defs` 注入。但它们的工具行确实会出现在会话里，
+  // `TOOL_META` 必须认得它们。只取线上名单会把这三条正确条目判成死键（实测红过）。
+  //
+  // 并集同时保住原意：一个**两边都没有**的键仍然会被抓出来（那才是真的死键——
+  // 改名后没人同步、该条目永远不会命中）。源码侧是从各模块 `TOOL_NAME` 常量解析的，
+  // 本身就是权威来源，不会把已删名字带进来。
+  const names = new Set([
+    ...(service ? service.list : []),
+    ...toolNamesFromSource(),
+  ])
+  const known = names
   // 外部工具映射表（TOOL_META 只管内置；`mcp__*` / `ex__*` 走 parseExternalToolName）
   const resolved = resolveKeys(toolMetaKeys().keys)
   const dead = [...resolved].filter((k) => !known.has(k))
@@ -171,6 +222,9 @@ t('TOOL_META 里有参数的条目必须声明 key（否则摘要恒为空）', 
     // ask_user_question 走独立的 AskCard（问题清单来自 questions 参数，卡片自己渲染），
     // 行内摘要由 AskCard 产生，不经 `TOOL_META.key`。
     'ask_user_question',
+    // submit_goal_draft 走独立的 GoalDraftCard（草稿正文 + 批准/反馈两个动作），
+    // 行内摘要由卡片自己产生（`N 字符`），同样不经 `TOOL_META.key`。
+    'submit_goal_draft',
   ])
   const bad = []
   for (const line of block.split('\n')) {

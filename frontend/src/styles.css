@@ -950,6 +950,35 @@ body {
 .ask-answer-a em { margin-left: 4px; color: var(--text-faint); font-style: normal; }
 .result-preview.ask-declined { color: var(--text-faint); }
 
+/* ---------- 目标草稿审批卡（submit_goal_draft）：与提问卡同一套交互，复用 .ask-* 按钮/提示 ---------- */
+/* 等待审批时整张卡高亮：它是目标开跑前的唯一人工关卡，必须先被看见。 */
+.goal-draft-tool .tool-row { cursor: default; }
+.goal-draft-tool.pending .tool-row {
+  border-color: rgba(var(--accent-rgb), .5);
+  background: linear-gradient(180deg, rgba(var(--accent-rgb), .1), transparent);
+}
+.goal-draft-tool.pending .tool-row .ico { color: var(--accent); }
+.gd-body {
+  padding: 11px 12px 12px; border: 1px solid var(--border-soft); border-top: none;
+  border-radius: 0 0 11px 11px; background: var(--panel);
+}
+/* 草稿正文：模型写的是一份可执行指令，可能是长段落 → 等宽、限高可滚。
+   `white-space: pre-wrap` 保住它自己的换行与列表缩进（否则整份草稿挤成一坨）。 */
+.gd-draft {
+  padding: 10px 12px; border-radius: 9px; border: 1px solid var(--border-soft);
+  background: var(--panel-2); color: var(--text); font-size: 12.5px; line-height: 1.65;
+  white-space: pre-wrap; word-break: break-word;
+  max-height: 320px; overflow: auto;
+}
+.gd-hint { margin-top: 10px; color: var(--text-faint); font-size: 11.5px; line-height: 1.6; }
+/* 反馈输入框：与 .ask-note 同形（同一个 jsx 里两个控件观感必须一致） */
+.gd-feedback {
+  width: 100%; margin-top: 9px; padding: 8px 10px; border-radius: 9px; resize: vertical;
+  border: 1px solid var(--border-soft); background: var(--panel-2); color: var(--text);
+  font-size: 12.5px; line-height: 1.6; font-family: inherit;
+}
+.gd-feedback:focus { outline: none; border-color: var(--accent); }
+
 @media (max-width: 700px) {
   /* 提问卡在窄屏上要能单指操作：输入框独占一行，按钮组可换行 */
   .ask-option { padding: 9px 10px; }

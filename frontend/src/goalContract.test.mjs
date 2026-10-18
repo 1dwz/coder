@@ -17,6 +17,11 @@ import {
   isGoalActive,
   isGoalTerminal,
 } from './goalCard.js'
+import {
+  TOOL_NAME as GOAL_DRAFT_TOOL,
+  REVIEW_TIMEOUT_SECS as DRAFT_REVIEW_TIMEOUT_SECS,
+  MAX_FEEDBACK_CHARS as DRAFT_MAX_FEEDBACK_CHARS,
+} from './goalDraft.js'
 
 import { runCases } from './testRunner.mjs'
 const cases = []
@@ -33,7 +38,7 @@ function backendStatuses() {
     if (m[1] === 'TOOL_NAME') continue
     map.set(m[1], m[2])
   }
-  assert.ok(map.size >= 5, `后端状态常量解析异常（只解析到 ${map.size} 个），断言已无意义`)
+  assert.ok(map.size >= 6, `后端状态常量解析异常（只解析到 ${map.size} 个），断言已无意义`)
   return map
 }
 
@@ -50,12 +55,15 @@ function backendDtoFields() {
   return new Set(fields)
 }
 
-t('后端五个状态常量与前端 GOAL_STATUS 同集合、同字面量', () => {  const be = backendStatuses()
+t('后端六个状态常量与前端 GOAL_STATUS 同集合、同字面量', () => {  const be = backendStatuses()
   const beValues = [...be.values()].sort()
   const feValues = Object.values(GOAL_STATUS).sort()
   assert.deepStrictEqual(feValues, beValues, '状态集合或字面量漂移（后端改名 / 前端漏改）')
   // 键名语义也要对得上
-  assert.deepStrictEqual([...be.keys()].sort(), ['ACTIVE', 'BLOCKED', 'CANCELLED', 'COMPLETED', 'FAILED'])
+  assert.deepStrictEqual(
+    [...be.keys()].sort(),
+    ['ACTIVE', 'BLOCKED', 'CANCELLED', 'COMPLETED', 'DRAFTING', 'FAILED'],
+  )
 })
 
 t('每个后端状态都有真实中文标签，且终态/活性判据完整覆盖', () => {
@@ -65,7 +73,12 @@ t('每个后端状态都有真实中文标签，且终态/活性判据完整覆�
     assert.ok(label && label !== '未知', `状态 ${value} 没有界面措辞（回落「未知」）`)
   }
   assert.equal(isGoalActive({ status: GOAL_STATUS.active }), true)
-  for (const terminal of [GOAL_STATUS.completed, GOAL_STATUS.failed, GOAL_STATUS.cancelled]) {
+  // 草稿阶段也占会话活跃位（库级部分唯一索引把 active 与 drafting 视为同一槽位），
+  // 因此它必须走 `isGoalActive`：否则目标条不会显示「停止目标」，
+  // 用户只能等 180 秒自动批准或刷新页面。但它**不是终态**。
+  assert.equal(isGoalActive({ status: GOAL_STATUS.drafting }), true, '草稿阶段必须有停止入口')
+  assert.equal(isGoalTerminal({ status: GOAL_STATUS.drafting }), false, '草稿阶段不是终态')
+  for (const terminal of [GOAL_STATUS.completed, GOAL_STATUS.failed, GOAL_STATUS.cancelled, GOAL_STATUS.blocked]) {
     assert.equal(isGoalTerminal({ status: terminal }), true, `${terminal} 必须是终态`)
     assert.equal(isGoalActive({ status: terminal }), false)
   }
@@ -77,6 +90,27 @@ t('工具名与后端 goal::TOOL_NAME 逐字一致', () => {
   assert.equal(GOAL_TOOL, m[1])
 })
 
+// 草稿工具名与自动批准时限：前端卡片按它们渲染倒计时与按钮，写错一个字就永远命中不了
+// （工具行回落成裸英文名、没有审批按钮，用户只能干等 180 秒超时）。
+// 反向对照：把 goalDraft.js 的 TOOL_NAME 改成 'submit_goal' → 本条立刻红。
+t('草稿工具名与自动批准时限与后端 draft 模块逐字一致', () => {
+  const dsrc = readFileSync(new URL('../../crates/app/src/goal/draft.rs', import.meta.url), 'utf8')
+  const name = dsrc.match(/pub const TOOL_NAME: &str = "([^"]+)";/)
+  assert.ok(name, '解析不到 goal::draft::TOOL_NAME')
+  assert.equal(GOAL_DRAFT_TOOL, name[1], '草稿工具名漂移（审批卡会永远命中不了）')
+
+  const secs = dsrc.match(/pub const REVIEW_TIMEOUT_SECS: u64 = (\d+);/)
+  assert.ok(secs, '解析不到 REVIEW_TIMEOUT_SECS（倒计时的唯一依据）')
+  assert.equal(
+    DRAFT_REVIEW_TIMEOUT_SECS, Number(secs[1]),
+    '自动批准时限漂移：前端倒计时会与后端实际超时不一致',
+  )
+
+  const fb = dsrc.match(/pub const MAX_FEEDBACK_CHARS: usize = (\d+);/)
+  assert.ok(fb, '解析不到 MAX_FEEDBACK_CHARS')
+  assert.equal(DRAFT_MAX_FEEDBACK_CHARS, Number(fb[1]), '反馈上限漂移（前端放行、后端 400）')
+})
+
 t('前端消费的 DTO 字段在 Goal struct 里都存在（改名即红）', () => {
   const fields = backendDtoFields()
   // goalCard.js / goalCard.jsx / useGoal.js 实际读取的键
@@ -85,6 +119,8 @@ t('前端消费的 DTO 字段在 Goal struct 里都存在（改名即红）', ()
     'current_run_id', 'report', 'stop_reason', 'created_at', 'updated_at', 'finished_at',
     // blocked 语义与 token 预算（前端目标条消费）
     'finish_outcome', 'blocked_count', 'last_blocker', 'token_budget', 'tokens_used',
+    // 草稿流程：`goalTitle` 优先读它（用户原话），`draft_approved`/`draft_rounds` 供排查
+    'raw_request', 'draft_approved', 'draft_rounds',
   ]) {
     assert.ok(fields.has(name), `前端消费的字段 ${name} 在后端 Goal struct 中不存在`)
   }

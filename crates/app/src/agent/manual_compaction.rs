@@ -189,7 +189,7 @@ async fn round_schemas(state: &SharedState, cwd: &str) -> std::sync::Arc<Vec<Too
     let mode = capability_now(cwd, crate::run_mode::RunMode::Default);
     // 摘要请求与主对话共享前缀才命中上游缓存；这里按「非 goal 轮」装配即可——
     // 手动压缩发生在轮边界，且 finish_goal 的存在与否不影响摘要本身。
-    build_round_tools(state, cwd, true, &mode, false, None).await
+    build_round_tools(state, cwd, true, &mode, crate::goal::GoalRound::None, None).await
 }
 
 /// 由 DB 历史重建 `[system, 检查点…, 正文…]`，并返回与之等长的 DB 行 id 表。

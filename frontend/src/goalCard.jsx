@@ -10,7 +10,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Markdown } from './markdown.jsx'
 import { unwrapCodeFence, isTruncatedHtml } from './finishCard.js'
 import {
-  GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalResumable, goalHeading,
+  GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalDrafting, isGoalResumable, goalHeading,
   goalProgressText, goalBudgetText, goalTitle, goalStopReason,
 } from './goalCard.js'
 import { IcoChevron, IcoEdit, IcoGoal, IcoPause, IcoPlay, IcoTrash } from './icons.jsx'
@@ -74,6 +74,8 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
   useEffect(() => () => clearTimeout(confirmTimer.current), [])
   if (!goal) return null
   const active = isGoalActive(goal)
+  // 草稿阶段：目标描述会被审批后的草稿覆盖，因此**不给修改入口**（后端也会 409）。
+  const drafting = isGoalDrafting(goal)
   // 可恢复 = 未达成终态（判据在 goalCard.js，唯一来源；不在 JSX 里写状态字面量）。
   const resumable = isGoalResumable(goal)
   const heading = goalHeading(goal.status)
@@ -82,6 +84,9 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
   const reason = goalStopReason(goal)
   const report = typeof goal.report === 'string' ? goal.report : ''
   const title = goalTitle(goal)
+  // 展开区的正文：`objective`（草稿批准后的执行指令）。缺它时回落标题。
+  const objective = typeof goal.objective === 'string' ? goal.objective.trim() : ''
+  const fullText = objective || title
   // blocked 与 completed 都有模型提交的报告（受阻报告含已尝试办法），都应能展开看。
   const hasReport = goal.status === GOAL_STATUS.completed || goal.status === GOAL_STATUS.blocked
 
@@ -115,7 +120,7 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
         )}
         <span className="spacer" />
         <div className="gb-actions">
-          {active && onEdit && (
+          {active && !drafting && onEdit && (
             <button
               type="button"
               className="gb-icon-btn"
@@ -169,13 +174,16 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
       </div>
       {expanded && (
         <div className="gb-body">
-          <div className="gb-objective">{title}</div>
+          {/* 展开区显示**执行用的那份描述**（`objective`）：标题处是用户原话，
+              这里才是草稿批准后模型真正照做的那份指令。两者相同时（未走草稿 / 旧记录）
+              只渲染一次，避免同一句话重复两遍。 */}
+          <div className="gb-objective">{fullText}</div>
           <div className="gb-meta">
             {progress && <span className="gb-progress">{progress}</span>}
             {budget && <span className="gb-budget" title="本目标已消耗/预算 tokens（两轮之间计量）">{budget}</span>}
             {active && busy && (
               <span className="gb-live" title="后端正在跑本轮；本轮结束后会自动开下一轮">
-                <span className="spinner" />本轮进行中
+                <span className="spinner" />{drafting ? '草稿轮进行中' : '本轮进行中'}
               </span>
             )}
           </div>

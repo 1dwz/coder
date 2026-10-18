@@ -112,9 +112,13 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 与执行期（决定放不放行）**共用**它。历史事故是两处各写一份，留下「不下发但照样执行」
 的旁路且不报错。判据只有两层：任务级（运行模式的 roster / 只读性）与子代理类型白名单。
 
-**唯一的早退例外是 goal 协议工具**（`finish_goal` / `get_goal_status`）：`goal_active` 为真时
-它们在 `check` 开头直接放行，越过上述两层（判据 `tool_catalog::is_goal_tool`）。
-这不是又一条判据——它同样只在本函数里，只是位置在两层之前。理由见 §3.5。
+**本函数不含任何工具特例**。与 goal 相关的那几个名字（`finish_goal` / `get_goal_status` /
+`submit_goal_draft`）不在白名单的管辖范围内：它们不进 `catalog_names()`，也就不可能出现在
+模式或子代理类型的 `tools` 里；装配时由 `tool_catalog::inject_goal_defs` 在**过滤之后**按
+`goal::GoalRound` 直接放进集合。历史：2026-10-19 之前这里有一个
+`self.goal_active && is_goal_tool(canonical)` 的早退例外，那等于给白名单开了一个隐式后门，
+且把「追加先于过滤」这一顺序变成了没写下来的契约（追加的名字被 roster 静默裁掉，只能靠
+那个例外保命）。改法见 §3.5。
 
 ### 3.4 收尾（`finalize_run`）顺序是强制的
 
@@ -134,12 +138,14 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 
 ### 3.5 长期目标（`goal`）：一个 goal 轮 = 一个普通 run
 
-见 `docs/DESIGN-goal.md`。要点：目标状态落 `goals` 表（每会话至多一个活跃目标，由部分
-唯一索引 `idx_goals_one_active` 兜底）；`finish_goal` 是**整个目标**的完成出口
-（`finish_task` 只结束本轮，supervise 会再开下一轮），并且在目标轮里它**越过模式 roster
-与子代理类型白名单**（`tool_catalog::is_goal_tool`，早退在 `Pipeline::check` 开头）：
-完成出口是协议动作而不是「能力」，用 `minimal` 等收窄模式开启目标时也必须能正常收尾；
-提问超时按上下文分流（`goal::ask_timeout_secs`）。
+见 `docs/DESIGN-goal.md`。要点：目标状态落 `goals` 表（每会话至多一个**占活跃位**的目标，
+`drafting` 与 `active` 两种，由部分唯一索引 `idx_goals_one_active` 兜底）；`/goal` 之后先走一个
+**草稿轮**（`drafting`）——模型探索后调 `submit_goal_draft` 阻塞等人批准（180s 超时自动批准），
+批准后 `supervise → start_execution` 才开第 1 个执行轮；`finish_goal` 是**整个目标**的完成出口
+（`finish_task` 只结束本轮，supervise 会再开下一轮）。目标工具由
+`tool_catalog::inject_goal_defs(defs, round)` 在**白名单过滤之后**注入，`Pipeline` 里没有任何
+goal 特例——完成出口是协议动作而不是「能力」，用 `minimal` 等收窄模式开启目标时也能正常收尾，
+但不需要给白名单开后门。提问超时按上下文分流（`goal::ask_timeout_secs`）。
 
 ---
 
@@ -330,6 +336,7 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 | `threadPane.jsx` | 消息流（历史 + 本轮实时 blocks 的接续）、只读/工作区缺失标记、撤销条、目标条、压缩说明、待执行队列 |
 | `dialogs.jsx` | 新建任务与内置文件夹选择器两个对话框（纯展示层） |
 | `goalCard.jsx` | 目标条（编辑/停止/删除/展开）/ 修改目标模态 / 目标报告，以及 `goalCard.jsx::GoalSection` 这个唯一装配处 |
+| `goalDraft.js` | 目标草稿审批卡的数据层（纯函数：解析 `instruction` / 审批交互态 / 提交载荷 / 倒计时文案 / 与后端常量的同源值），同名 `goalDraft.test.mjs` |
 | `sound.js` | 提示音（任务完成 / 需要作答）：Web Audio 合成 + 开关 + 节流；纯逻辑（该不该响、放哪个音）与副作用（音频上下文的创建与播放）分层 |
 
 配套状态机抽成 hook（与视图同层）：`useGoal.js`（目标拉取/开启/停止/修改/删除/复位）、

@@ -567,11 +567,11 @@ async fn build_round_tools(
     cwd: &str,
     allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
-    goal_active: bool,
+    round: crate::goal::GoalRound,
     tool_limit: Option<&[String]>,
 ) -> std::sync::Arc<Vec<crate::llm::ToolSchema>> {
     let (defs, skill_names, command_names) =
-        build_tool_defs(state, cwd, allow_subagents, mode, goal_active, tool_limit).await;
+        build_tool_defs(state, cwd, allow_subagents, mode, round, tool_limit).await;
     state.tool_schema_cache.get_or_build(
         defs,
         &skill_names,
@@ -611,8 +611,11 @@ pub(crate) fn external_enabled(cwd: &str, mode: &crate::run_mode::RunMode) -> bo
 /// 它只对子代理非空——主任务的 `tool_limit` 恒为 `None`。两层都是「先追加再过滤」的同一实现
 /// （`apply_pipeline`），因此不会出现「一层说能、一层说不能」的分裂判据。
 ///
-/// `goal_active` = 本 run 是某个活跃目标的当前轮：追加 `finish_goal`
-/// （普通对话不下发，见 [`tool_catalog::append_conditional_defs`]）。
+/// **目标工具是注入项，不是「豁免项」**（2026-10-19 重构）：`goal_active` 为真时
+/// [`crate::tool_catalog::inject_goal_defs`] 在 `apply_pipeline` **之后**把 `finish_goal` /
+/// `get_goal_status` 放进集合。顺序不可颠倒——放在前面它们就进了 `defs`，随后被模式 roster
+/// 静默裁掉（旧实现只能靠一个 `Pipeline::check` 早退特例保命，而那让白名单多出例外，
+/// 正是「minimal 开目标后结束不了目标」那个缺陷的结构病根）。
 ///
 /// `cwd` 必须传入：工作区自定义模式（`.coder/modes/*.md`）的 roster 只能靠 cwd 解析。
 pub(crate) async fn build_tool_defs(
@@ -620,12 +623,15 @@ pub(crate) async fn build_tool_defs(
     cwd: &str,
     allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
-    goal_active: bool,
+    round: crate::goal::GoalRound,
     tool_limit: Option<&[String]>,
 ) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
+    let injected = crate::tool_catalog::injected_names(round);
     let (mut defs, skill_names, command_names) =
-        assemble_tool_defs(state, cwd, allow_subagents, mode, goal_active).await;
-    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, goal_active, tool_limit);
+        assemble_tool_defs(state, cwd, allow_subagents, mode).await;
+    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, &injected, tool_limit);
+    // **过滤之后**注入：注入项不参与白名单判定（见本函数文档与 `inject_goal_defs`）。
+    crate::tool_catalog::inject_goal_defs(&mut defs, round);
     (defs, skill_names, command_names)
 }
 
@@ -643,7 +649,6 @@ pub(crate) async fn assemble_tool_defs(
     cwd: &str,
     allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
-    goal_active: bool,
 ) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
     // 技能作用域：由模式的 `skills` frontmatter 决定（全局目录 + 模式专属目录，或只留几个名字）。
     // 判据唯一实现在 `skills::resolve_scope`——它同时管住「极简不加载外部」「skills: none」
@@ -667,17 +672,18 @@ pub(crate) async fn assemble_tool_defs(
         defs.extend(state.mcp.tool_defs().await);
         defs.extend(state.plugins.tool_defs().await);
     }
-    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task /
-    // finish_goal）也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
+    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）
+    // 也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
     // `use_skill` 的追加判据是「技能清单非空」——`skills: none` 或外部扩展关闭时清单已为空，
     // 自动不追加（模型看不到 `use_skill`，也就不会去试一个注定失败的调用）。
+    //
+    // **目标工具不在这里**：它们是注入项，由 [`build_tool_defs`] 在过滤之后放进集合。
     crate::tool_catalog::append_conditional_defs(
         &mut defs,
         &skill_names,
         &command_names,
         allow_subagents,
         crate::subagent::has_runner(),
-        goal_active,
     );
     // **不做任何裁剪**：`apply_pipeline` 由调用方（[`build_tool_defs`]）执行——预览端点要用
     // 过滤前的全集做归因，见本函数文档。
@@ -694,11 +700,11 @@ async fn collect_available_tool_names(
     cwd: &str,
     allow_subagents: bool,
     mode: &crate::run_mode::RunMode,
-    goal_active: bool,
+    round: crate::goal::GoalRound,
     tool_limit: Option<&[String]>,
 ) -> Vec<String> {
     let (defs, _skills, _commands) =
-        build_tool_defs(state, cwd, allow_subagents, mode, goal_active, tool_limit).await;
+        build_tool_defs(state, cwd, allow_subagents, mode, round, tool_limit).await;
     let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
     names.sort();
@@ -1045,17 +1051,17 @@ async fn run_exec(
 
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(state, session_id, model_override).await;
+    let round = crate::goal::round_for_session(&state.db, session_id);
     let Some((mut cfg, mut model_identity)) = llm_cfg else {
         // 工具清单与真实下发**同源**（同一函数）：mock 回复是用户核对「工具装配是否正常」的第一处
         // 可见反馈，若这里列出被禁工具、或漏掉条件性工具，用户会以为开关没生效/工具缺失
         // （而真实请求里两者并不一致）。
-        let goal_active = crate::goal::active_for_session(&state.db, session_id).is_some();
         let tools = collect_available_tool_names(
             state,
             &cwd,
             allow_subagents,
             &mode,
-            goal_active,
+            round,
             tool_limit.as_deref(),
         )
         .await;
@@ -1078,12 +1084,12 @@ async fn run_exec(
     cfg.session_id = session_id.to_string();
 
     // 本 run 是否为某个活跃目标的当前轮：goal 状态只在 run 之间变化（supervise 在
-    // finalize 推进），run 生命周期内读一次即为恒定值；据此决定是否下发 finish_goal。
-    let goal_active = crate::goal::active_for_session(&state.db, session_id).is_some();
-    if goal_active {
+    // finalize 推进），run 生命周期内读一次即为恒定值；据此决定注入哪些目标工具。
+    if round != crate::goal::GoalRound::None {
         tracing::info!(
             run = %sink.run_id(),
-            "长期目标轮：工具集追加 finish_goal，提问超时改用 goal 短时限"
+            round = ?round,
+            "长期目标轮：工具集注入目标工具，提问超时改用 goal 短时限"
         );
     }
     let mut schemas = build_round_tools(
@@ -1091,7 +1097,7 @@ async fn run_exec(
         &cwd,
         allow_subagents,
         &mode,
-        goal_active,
+        round,
         tool_limit.as_deref(),
     )
     .await;
@@ -1329,7 +1335,7 @@ async fn run_exec(
                 &cwd,
                 allow_subagents,
                 &mode,
-                goal_active,
+                round,
                 tool_limit.as_deref(),
             )
             .await;
@@ -1453,7 +1459,7 @@ async fn run_exec(
                     calls,
                     cfg.vision,
                     &mode,
-                    goal_active,
+                    round,
                     tool_limit.as_deref(),
                     &mut messages,
                     &mut msg_ids,
@@ -1691,8 +1697,8 @@ async fn execute_tool_round(
     vision: bool,
     mode: &crate::run_mode::RunMode,
     // 本 run 是否为某个活跃目标的当前轮（与下发侧**同一个**值）。执行期必须与下发侧同值：
-    // 否则「下发时豁免、执行时拒绝」会让模型拿到一个调了必报错的工具。
-    goal_active: bool,
+    // 否则「下发时注入、执行时拒绝」会让模型拿到一个调了必报错的工具。
+    round: crate::goal::GoalRound,
     // 子代理类型自己的工具白名单（`None` = 不限制）。与下发侧 `apply_pipeline` 同一条判据链，
     // 执行期必须再问一次同一个 `Pipeline`——否则「下发侧拦了但执行侧没拦」就是一个旁路
     // （模型幻觉出一个未下发的工具名即可打到远端）。
@@ -1763,13 +1769,14 @@ async fn execute_tool_round(
     // 共用同一份 mode 组合逻辑。旧版把两处各写一份（这里一个闭包、装配期两个函数），
     // 曾导致子代理分支漏掉白名单拦截——「关掉的工具依然能跑」。
     //
-    // `goal_active` 必须与**下发侧同一个值**：goal 协议工具在目标轮越过两层白名单，
-    // 执行期若不跟着豁免，就会「下发了一个调了必报错的工具」。
+    // `goal_active` 必须与**下发侧同一个值**：注入项由它决定存在与否，
+    // 执行期若不跟着注入，就会「下发了一个调了必报错的工具」。
     //
     // 两个名字都问一次：
     // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
     // - 原始名：MCP 的分发按原始全名精确路由。
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, goal_active, tool_limit);
+    let injected = crate::tool_catalog::injected_names(round);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, &injected, tool_limit);
     let verdict = |tool_name: &str| -> Option<(String, String)> {
         let canonical = resolve_builtin_tool(tool_name)
             .map(str::to_string)
@@ -2056,6 +2063,33 @@ async fn execute_tool_round(
                     Some(name) if name == crate::goal::STATUS_TOOL_NAME => Ok(
                         crate::goal::execute_status(&state.db, session_id),
                     ),
+                    // 目标草稿：只在 `drafting` 轮注入（见 `tool_catalog::injected_names`）。
+                    // 它要写库（批准时改 objective）并阻塞等人，因此是 async 分支。
+                    Some(name) if name == crate::goal::draft::TOOL_NAME => {
+                        let Some(goal_id) = crate::goal::owning_for_session(&state.db, session_id)
+                            .map(|g| g.id)
+                        else {
+                            return Ok(serde_json::json!({
+                                "ok": false,
+                                "error": "当前会话没有处于草稿阶段的目标，submit_goal_draft 不可用"
+                            }));
+                        };
+                        Ok(serde_json::to_value(
+                            crate::goal::draft::execute(
+                                &state.db,
+                                &goal_id,
+                                state.tools.draft_registry(),
+                                sink.run_id(),
+                                &call.id,
+                                &args,
+                                std::time::Duration::from_secs(
+                                    crate::goal::draft::REVIEW_TIMEOUT_SECS,
+                                ),
+                            )
+                            .await,
+                        )
+                        .unwrap_or_default())
+                    }
                     Some(name) if name == crate::subagent::TOOL_NAME => {
                         // 由下方 JoinSet 并发执行，这里不会走到
                         Err(format!("内部错误：子代理工具应走并发路径: {name}"))
@@ -3049,14 +3083,19 @@ pub(crate) async fn build_initial_context(
     tool_limit: Option<&[String]>,
     instruction: &str,
 ) -> String {
-    // `goal_active` 传 `false` 是**有意的**，不是漏传：本函数只用 `Pipeline` 判
+    // 注入集合传空是**有意的**，不是漏传：本函数只用 `Pipeline` 判
     // `use_skill` / `use_command` / `mcp_reconnect` 这三个**能力类**工具是否会被下发，
-    // 而 goal 协议工具的豁免（`tool_catalog::is_goal_tool`）只影响 `finish_goal` /
-    // `get_goal_status` 本身——两者不相交，传什么值本段结果都一样。
+    // 而注入项（`finish_goal` / `get_goal_status`）只在目标轮存在——两者不相交，
+    // 传什么值本段结果都一样。
     //
-    // 如果将来某个上下文段要判 goal 工具（例如加一段「目标还能调 finish_goal 收尾」），
-    // 必须把真实值从 `run_exec` 逐层串下来，不得在这里继续写 `false`。
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, false, tool_limit);
+    // 如果将来某个上下文段要判注入项（例如加一段「目标还能调 finish_goal 收尾」），
+    // 必须把真实的 `goal_active` 从 `run_exec` 逐层串下来，不得在这里继续传空切片。
+    let pipeline = crate::tools::pipeline::Pipeline::new(
+        cwd,
+        mode,
+        crate::tool_catalog::NO_INJECTED,
+        tool_limit,
+    );
     let mut builder = crate::system_prompt::ContextBuilder::new();
 
     // 技能段：门过了才列。技能清单与工具装配同一作用域（`skills::resolve_scope`）——

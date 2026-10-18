@@ -176,9 +176,15 @@ async fn 子代理预览的放行集与真实派发链同源() {
         // 子 run 的 mode 列是 None（`main.rs::make_subagent_runner`），allow_subagents = false。
         let child_tools = crate::subagent::child_tools_for_test(cwd, name);
         let mode = crate::run_mode::RunMode::parse_stored(cwd, None).effective(cwd);
-        let (real, _skills, _commands) =
-            crate::agent::build_tool_defs(&state, cwd, false, &mode, false, child_tools.as_deref())
-                .await;
+        let (real, _skills, _commands) = crate::agent::build_tool_defs(
+            &state,
+            cwd,
+            false,
+            &mode,
+            crate::goal::GoalRound::None,
+            child_tools.as_deref(),
+        )
+        .await;
         let mut real_names: Vec<String> = real.into_iter().map(|d| d.name).collect();
         real_names.sort();
 
@@ -680,7 +686,7 @@ async fn 子代理白名单在下发与执行两侧都生效() {
         &mut defs,
         &cwd,
         &crate::run_mode::RunMode::Default,
-        false,
+        crate::tool_catalog::NO_INJECTED,
         Some(&limit),
     );
     let kept: Vec<String> = defs.into_iter().map(|d| d.name).collect();
@@ -704,7 +710,7 @@ async fn 子代理白名单在下发与执行两侧都生效() {
     let p = crate::tools::pipeline::Pipeline::new(
         &cwd,
         &crate::run_mode::RunMode::Default,
-        false,
+        crate::tool_catalog::NO_INJECTED,
         Some(&limit),
     );
     let denied = p.check("write_file", "write_file");
@@ -721,7 +727,7 @@ async fn 子代理白名单在下发与执行两侧都生效() {
     let plan = crate::tools::pipeline::Pipeline::new(
         &cwd,
         &crate::run_mode::RunMode::Plan,
-        false,
+        crate::tool_catalog::NO_INJECTED,
         Some(&limit),
     );
     assert!(!plan.check("write_file", "write_file").allowed());

@@ -38,6 +38,9 @@ fn mk_goal(id: &str, session_id: &str, status: &str) -> Goal {
         consecutive_errors: 0,
         current_run_id: None,
         finish_claimed: 0,
+        raw_request: None,
+        draft_approved: 0,
+        draft_rounds: 0,
         finish_outcome: None,
         blocked_count: 0,
         last_blocker: None,
@@ -50,6 +53,30 @@ fn mk_goal(id: &str, session_id: &str, status: &str) -> Goal {
         updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
     }
+}
+
+/// 把刚开启的目标从 `drafting` 直接推到 `active`，**复用**已有的 run。
+///
+/// 为什么需要：`start_with_budget` 现在先开**草稿轮**（`status='drafting'`），
+/// 而下面那些预算 / 轮数 / 恢复的用例考的是**执行期**决策，与草稿无关。
+/// 它们的前提只是「一个 `active` 目标 + `current_run_id` 指向一条可收尾的 run」。
+///
+/// 为什么不直接调 `start_execution`：那个会**新建**一个 run 并 spawn 它，
+/// `current_run_id` 就漂到一条没人 poll 的新 run 上，而用例要收尾的正是原来那条。
+fn as_active(state: &SharedState, started: &Goal) -> Goal {
+    approve_draft(&state.db, &started.id, &started.objective, true).unwrap();
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE goals SET status=?2 WHERE id=?1 AND status=?3",
+            rusqlite::params![started.id, STATUS_ACTIVE, STATUS_DRAFTING],
+        )
+        .unwrap();
+    let g = db_get_goal(&state.db, &started.id).unwrap().unwrap();
+    assert_eq!(g.status, STATUS_ACTIVE, "夹具必须真的把目标推成 active");
+    g
 }
 
 // ---------------------------------------------------------------------------
@@ -80,6 +107,75 @@ fn 建表幂等且每会话至多一个活跃目标() {
     db_save_goal(&state.db, &g1).unwrap();
     assert!(active_for_session(&state.db, &sid).is_none());
     assert!(db_insert_goal(&state.db, &g2).is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **草稿阶段同样占会话活跃位**（2026-10-19 草稿流程引入）。
+///
+/// 为什么必须有这条：`drafting` 的成果会被写进目标描述，两个并存的目标会互相覆盖。
+/// 约束落在库级部分唯一索引的**谓词**上（`status IN ('active','drafting')`），而不是
+/// 应用层的 if——应用层只在一个入口检查过，其它路径（例如直接 INSERT）照样能存进去。
+///
+/// 反向对照：把谓词改回 `WHERE status='active'`（即本节开头 DROP 之前的那条），
+/// 第 ① 条断言即红——**同一会话两个草稿目标**会同时存在，而新库不允许。
+#[test]
+fn 草稿阶段同样占会话活跃位() {
+    let (state, dir) = state_and_dir("goal-draft-slot");
+    let sid = new_session(&state, ".");
+    // ① 一个草稿目标 + 一个执行目标也不能并存（同一槽位）
+    let d = Goal {
+        objective: "用户那句话".into(),
+        raw_request: Some("用户那句话".into()),
+        ..mk_goal("gd", &sid, STATUS_DRAFTING)
+    };
+    db_insert_goal(&state.db, &d).unwrap();
+    assert!(
+        owning_for_session(&state.db, &sid).is_some(),
+        "草稿目标必须被认作「占活跃位」——否则还能再开一个目标"
+    );
+    // `active_for_session` 只认 active（推进/统计用），草稿不该被它当成执行中的目标
+    assert!(
+        active_for_session(&state.db, &sid).is_none(),
+        "草稿不是执行中的目标（进度与问限时不该按 active 算）"
+    );
+    // ② 第二个目标（无论草稿还是执行）必须被库级索引拒绝
+    for st in [STATUS_DRAFTING, STATUS_ACTIVE] {
+        let second = Goal {
+            objective: "另一个".into(),
+            ..mk_goal(&format!("g2-{st}"), &sid, st)
+        };
+        assert!(
+            db_insert_goal(&state.db, &second).is_err(),
+            "草稿目标在占位时，第二个 {st} 目标必须被索引拒绝"
+        );
+    }
+    // ③ 草稿结束（转 active 不算释放——它仍在同一槽位；只有终态才释放）
+    let mut moved = db_get_goal(&state.db, &d.id).unwrap().unwrap();
+    moved.status = STATUS_ACTIVE.into();
+    db_save_goal(&state.db, &moved).unwrap();
+    assert!(
+        owning_for_session(&state.db, &sid).is_some(),
+        "drafting → active 是同一个槽位的转移，不得变成「释放」"
+    );
+    // ④ 终态才释放
+    moved.status = STATUS_CANCELLED.into();
+    moved.finished_at = Some(crate::clock::now_rfc3339());
+    db_save_goal(&state.db, &moved).unwrap();
+    assert!(
+        owning_for_session(&state.db, &sid).is_none(),
+        "终态后槽位必须释放（否则用户永远开不了新目标）"
+    );
+    assert!(
+        db_insert_goal(
+            &state.db,
+            &Goal {
+                objective: "新的".into(),
+                ..mk_goal("g-new", &sid, STATUS_DRAFTING)
+            }
+        )
+        .is_ok(),
+        "终态后必须能开新目标"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -811,15 +907,17 @@ fn 只读状态工具定义无参数且只在目标工具清单出现() {
         serde_json::json!({}),
         "只读查询不得有参数"
     );
-    // 与 finish_goal 一起进条件性工具清单（goal_active=true 时两者都在）
+    // 与 finish_goal 一起被**注入**（goal_active=true 时两者都在）。
+    // 注意不是 `append_conditional_defs`：注入发生在白名单过滤之后，
+    // 与条件性内置走的是两条不同的装配路径（见 `tool_catalog::inject_goal_defs`）。
     let mut defs = vec![];
-    crate::tool_catalog::append_conditional_defs(&mut defs, &[], &[], false, false, true);
+    crate::tool_catalog::inject_goal_defs(&mut defs, crate::goal::GoalRound::Execute);
     let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
     assert!(names.contains(&STATUS_TOOL_NAME));
     assert!(names.contains(&TOOL_NAME));
     // 非 goal 轮两个都不下发
     let mut defs2 = vec![];
-    crate::tool_catalog::append_conditional_defs(&mut defs2, &[], &[], false, false, false);
+    crate::tool_catalog::inject_goal_defs(&mut defs2, crate::goal::GoalRound::None);
     let names2: Vec<&str> = defs2.iter().map(|d| d.name.as_str()).collect();
     assert!(!names2.contains(&STATUS_TOOL_NAME));
     assert!(!names2.contains(&TOOL_NAME));
@@ -1480,7 +1578,10 @@ fn token预算耗尽时不再续跑() {
     scoped(|| {
         // 直接 start：首轮 run 已建（未产生 usage）；把首轮 run 置终态并写入 120 tokens 的
         // assistant 消息（created_at 在 goal 创建之后），supervise 应判预算耗尽。
-        let goal = start_with_budget(&state, &sid, "做事", None, None, None).unwrap();
+        let goal = as_active(
+            &state,
+            &start_with_budget(&state, &sid, "做事", None, None, None).unwrap(),
+        );
         assert_eq!(goal.token_budget, 100, "预算开启时快照进 goal 行");
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
@@ -1515,7 +1616,10 @@ fn token预算计量含同期子代理消耗() {
     let sid = new_session(&state, ".");
     state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
     scoped(|| {
-        let goal = start_with_budget(&state, &sid, "做事", Some(100), None, None).unwrap();
+        let goal = as_active(
+            &state,
+            &start_with_budget(&state, &sid, "做事", Some(100), None, None).unwrap(),
+        );
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
         state.db.finish_run_or_log(&run_id, "done", None);
@@ -1565,7 +1669,10 @@ fn token预算不计goal创建前的子代理() {
     let sid = new_session(&state, ".");
     state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
     scoped(|| {
-        let goal = start_with_budget(&state, &sid, "做事", Some(100), None, None).unwrap();
+        let goal = as_active(
+            &state,
+            &start_with_budget(&state, &sid, "做事", Some(100), None, None).unwrap(),
+        );
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
         state.db.finish_run_or_log(&run_id, "done", None);
@@ -1885,7 +1992,10 @@ fn 恢复后用量计量自恢复时刻起算() {
     state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
     scoped(|| {
         // 第一周期：首轮产生 120 tokens → supervise 判预算耗尽 failed
-        let goal = start_with_budget(&state, &sid, "做事", None, None, None).unwrap();
+        let goal = as_active(
+            &state,
+            &start_with_budget(&state, &sid, "做事", None, None, None).unwrap(),
+        );
         let run_id = goal.current_run_id.clone().unwrap();
         state.db.update_run_status(&run_id, "running").unwrap();
         state.db.finish_run_or_log(&run_id, "done", None);

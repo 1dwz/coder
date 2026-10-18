@@ -85,22 +85,24 @@ fn blocked_layer(mode: &RunMode, cwd: &str, name: &str) -> &'static str {
 /// - `mode`：主任务用本轮的运行模式；**子代理用的是它自己 run 行的模式列**
 ///   （`main.rs::make_subagent_runner` 建子 run 时写 `None` ⇒ `default`），
 ///   **父模式不传染**。这一点必须照实传，否则预览会显示一份被父模式裁剪过的假清单。
-/// - `goal_active`：只有「是某个活跃目标当前轮」的那次任务会追加 `finish_goal` /
-///   `get_goal_status`，且那时它们**越过两层白名单**（目标完成出口不是能力，见
-///   [`crate::tool_catalog::is_goal_tool`]）。预览必须照实传，否则会显示一份
-///   「目标轮里 finish_goal 被模式拦下」的假清单。
+/// - `round`：该 run 属于目标的哪个阶段（`GoalRound`）。决定注入哪些目标工具
+///   （`None` 不注入 / `Draft` 只注入 `submit_goal_draft` / `Execute` 注入另外两个）。
 /// - `tool_limit`：子代理类型自己的 `tools`（空 = 不限制，见 [`crate::agents::Agent::restriction`]）。
 pub async fn preview(
     state: &AppState,
     cwd: &str,
     allow_subagents: bool,
     mode: &RunMode,
-    goal_active: bool,
+    round: crate::goal::GoalRound,
     tool_limit: Option<&[String]>,
 ) -> Preview {
-    let (candidates, _skills, _commands) =
-        crate::agent::assemble_tool_defs(state, cwd, allow_subagents, mode, goal_active).await;
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, goal_active, tool_limit);
+    let injected = crate::tool_catalog::injected_names(round);
+    let (mut candidates, _skills, _commands) =
+        crate::agent::assemble_tool_defs(state, cwd, allow_subagents, mode).await;
+    // 注入项进候选集的条件与真实下发**完全一致**（过滤之后注入），
+    // 否则预览会少列两个目标轮里真的会下发的工具。
+    crate::tool_catalog::inject_goal_defs(&mut candidates, round);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, &injected, tool_limit);
     let mut allowed: Vec<serde_json::Value> = Vec::new();
     let mut blocked: Vec<serde_json::Value> = Vec::new();
     for d in &candidates {

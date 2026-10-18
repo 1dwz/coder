@@ -418,6 +418,24 @@ export const answerAsk = (runId, payload) =>
     method: 'POST',
     body: JSON.stringify(payload),
   })
+
+/// 审批 `submit_goal_draft` 提交的目标草稿（唤醒那个正在阻塞的工具调用）。
+///
+/// `payload` 与后端 `draft::ReviewReq` 同形：`{ call_id, approve, feedback }`
+/// （构造见 `goalDraft.js::buildApprove` / `buildFeedback`，不要手写）。
+///
+/// 寻址用 **run id**（不是 goal id）：前端只有工具行上的 `run_id` 与 `call_id`，
+/// 与 `answerAsk` 同一手法。批准后后端会自己把目标推进到执行轮，调用方**不需要**
+/// 再发任何请求（但仍要 `goalCtl.refresh()` 更新目标条）。
+///
+/// 失败语义：404 = 该草稿审批已结束（已批准/已超时自动批准/任务已结束）；
+/// 400 = 载荷不合法（反馈为空或超长）；409 = 该草稿属于别的任务（页面过期）。
+/// 三者都**不可重试**，调用方应刷新视图。
+export const reviewGoalDraft = (runId, payload) =>
+  api(`/api/runs/${encodeURIComponent(runId)}/draft`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 /**
  * 任务轻量状态（**不建流**）：`{ id, status, phase, seq, terminal, error }`。
  *

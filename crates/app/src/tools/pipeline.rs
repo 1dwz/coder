@@ -48,13 +48,16 @@ pub struct Pipeline<'a> {
     /// 工作区根（解析模式定义用）。
     cwd: &'a str,
     mode: &'a RunMode,
-    /// 本 run 是不是某个**活跃目标的当前轮**。
+    /// 本 run **注入**的工具名（普通对话为空；目标轮 = `finish_goal` / `get_goal_status`）。
     ///
-    /// 为真时 goal 协议工具（`finish_goal` / `get_goal_status`）**越过两层白名单**：
-    /// 它们是目标的唯一完成出口，不是「能力」。详见 [`crate::tool_catalog::is_goal_tool`]。
+    /// 注入项**不受任何白名单管辖**（模式 roster 与子代理类型 `tools` 都不裁它们）——
+    /// 不是因为「它们是协议工具所以要豁免」，而是因为它们**不在白名单管辖的集合里**：
+    /// 组装侧由 `tool_catalog::inject_goal_defs` 在过滤之后放进 `defs`，本字段只是让执行期
+    /// 认得出同一个集合（否则「下发时注入、执行时拒绝」）。
     ///
-    /// 必须由调用方显式传：普通对话（`false`）里这两个名字照旧被 roster 裁剪。
-    goal_active: bool,
+    /// 必须由调用方显式传（普通对话传空切片）：漏传的后果是目标轮里模型拿到一个调了必报错的
+    /// `finish_goal`，且不报错。
+    injected: &'a [String],
     /// 额外的工具白名单（`None` = 不额外限制）。
     ///
     /// 唯一来源是**子代理类型自己的 `tools`**（`subagent::child_tools`）。它与模式的 roster
@@ -67,29 +70,36 @@ impl<'a> Pipeline<'a> {
     pub fn new(
         cwd: &'a str,
         mode: &'a RunMode,
-        goal_active: bool,
+        injected: &'a [String],
         tool_limit: Option<&'a [String]>,
     ) -> Self {
         Self {
             cwd,
             mode,
-            goal_active,
+            injected,
             tool_limit,
         }
     }
 
+    /// 本名是否属于本次**注入**的集合（[`Pipeline::injected`]）。
+    fn is_injected(&self, canonical: &str) -> bool {
+        self.injected.iter().any(|n| n == canonical)
+    }
+
     /// 裁定一次调用（或一个待下发的定义）。
     pub fn check(&self, canonical: &str, _raw: &str) -> GateDecision {
-        // **goal 协议工具越过两层白名单**（唯一判据：`tool_catalog::is_goal_tool`）。
+        // **注入项不受白名单管辖**。这是「不在集合里」而不是「例外」：注入集合由
+        // `tool_catalog::injected_tool_names(goal_active)` 给出，与白名单管辖的工具名集合
+        // 没有交集（目标工具刻意不在 `catalog_names()` 里，用户也写不进模式 `tools`）。
         //
-        // 为什么必须早退而不是在两层里各加一个例外：目标一旦开启，`finish_goal` 就是
-        // 目标的**唯一完成出口**（目标提示词这么要求模型）。用 `minimal` 等收窄模式开启目标时，
-        // roster 里没有它 → 模型照提示词去调只会拿到「不允许调用 finish_goal」→ 目标永远
-        // 无法以 complete 收尾，只能烧到轮数上限判 failed。执行期与装配期共用本函数，
-        // 因此两处同时豁免，不会留下「不下发但能执行」的旁路。
+        // 历史（2026-10-19，别退回这个形态）：旧实现是「目标轮里 goal 协议工具越过两层白名单」
+        // ——一个写在本函数开头的 `if self.goal_active && is_goal_tool(..)` 早退。它能让
+        // `minimal` 开启目标后调得通 `finish_goal`，但代价是白名单多了一条例外：模式 roster
+        // 写着收窄却挡不住那两个名字，而 `GET /api/tools` 与设置页又把它们当成可配置项列出。
+        // 现在白名单零例外，目标工具只由 `goal_active` 决定存在与否。
         //
-        // 反向对照：删掉本段，`pipeline.rs::goal工具在目标轮越过模式白名单` 即红。
-        if self.goal_active && crate::tool_catalog::is_goal_tool(canonical) {
+        // 反向对照：把 `injected` 恒传空切片，`pipeline.rs::注入项不受白名单管辖` 即红。
+        if self.is_injected(canonical) {
             return GateDecision {
                 canonical: canonical.to_string(),
                 reason: None,
@@ -140,9 +150,12 @@ impl<'a> Pipeline<'a> {
 mod tests {
     use super::*;
 
+    /// 无注入项的空切片：普通对话（非目标轮）的工具集里没有任何注入工具。
+    const NONE: &[String] = &[];
+
     #[test]
     fn 只读模式拒绝写类工具但放行读类与外部工具() {
-        let p = Pipeline::new("", &RunMode::Plan, false, None);
+        let p = Pipeline::new("", &RunMode::Plan, NONE, None);
         assert!(!p.check("write_file", "write_file").allowed());
         assert!(!p.check("run_command", "run_command").allowed());
         assert!(p.check("read_file", "read_file").allowed());
@@ -154,7 +167,7 @@ mod tests {
 
     #[test]
     fn 默认模式放行一切() {
-        let p = Pipeline::new("", &RunMode::Default, false, None);
+        let p = Pipeline::new("", &RunMode::Default, NONE, None);
         assert!(p.check("write_file", "write_file").allowed());
         assert!(p.check("mcp__x__y", "mcp__x__y").allowed());
     }
@@ -164,7 +177,7 @@ mod tests {
     fn 模式白名单拒绝名单外的一切() {
         use std::sync::Arc;
         let m = RunMode::Mode(Arc::from(crate::preset::MINIMAL));
-        let p = Pipeline::new("", &m, false, None);
+        let p = Pipeline::new("", &m, NONE, None);
         assert!(p.check("read_file", "read_file").allowed());
         assert!(
             p.check("run_command", "run_command").allowed(),
@@ -179,7 +192,7 @@ mod tests {
     /// 拒绝文案来自 `RunMode::deny_reason_at`（唯一实现），执行期与流水线一致。
     #[test]
     fn 拒绝文案是可读的中文并含工具名() {
-        let p = Pipeline::new("", &RunMode::Plan, false, None);
+        let p = Pipeline::new("", &RunMode::Plan, NONE, None);
         let d = p.check("write_file", "write_file");
         let reason = d.reason.unwrap();
         assert!(reason.contains("write_file"), "{reason}");
@@ -202,7 +215,7 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let p = Pipeline::new("", &RunMode::Default, false, Some(&limit));
+        let p = Pipeline::new("", &RunMode::Default, NONE, Some(&limit));
         // 协议工具：放行
         for proto in crate::tool_catalog::protocol_names() {
             assert!(
@@ -239,7 +252,7 @@ mod tests {
         .unwrap();
         let cwd = dir.to_string_lossy().to_string();
         let mode = RunMode::Mode(std::sync::Arc::from("narrow"));
-        let p = Pipeline::new(&cwd, &mode, false, None);
+        let p = Pipeline::new(&cwd, &mode, NONE, None);
         assert!(p.check("read_file", "read_file").allowed());
         assert!(
             !p.check("finish_task", "finish_task").allowed(),
@@ -264,7 +277,7 @@ mod tests {
         std::fs::write(&md, "---\ndescription: 空名单\ntools: []\n---\n正文\n").unwrap();
         let cwd = dir.to_string_lossy().to_string();
         let mode = RunMode::Mode(std::sync::Arc::from("empty"));
-        let p = Pipeline::new(&cwd, &mode, false, None);
+        let p = Pipeline::new(&cwd, &mode, NONE, None);
         for name in crate::tool_catalog::protocol_names() {
             assert!(
                 !p.check(&name, &name).allowed(),
@@ -275,40 +288,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **goal 协议工具在目标轮越过两层白名单**（用户报：「minimal 模式下开启目标，模型没有
-    /// finish_goal」）。
+    /// **注入项不受白名单管辖**（用户报：「minimal 模式下开启目标，模型没有 finish_goal」）。
     ///
-    /// 缺陷形态：`append_conditional_defs(goal_active=true)` 确实把 `finish_goal` /
-    /// `get_goal_status` 追加进了 defs，但紧接着 `apply_pipeline` 用模式 roster 过滤，
-    /// 而 `preset::MINIMAL_TOOLS` 里没有这两个名字 → 它们被**静默裁掉**。模型照目标提示词
-    /// 去调只会拿到「不允许调用 finish_goal」，于是目标永远无法以 complete 收尾，只能烧到
-    /// 轮数上限判 failed。执行期同一个 `Pipeline` 再拒一次，两处都堵死。
+    /// 判据是**注入集合**而不是「goal 工具特例」：目标轮由
+    /// `tool_catalog::injected_tool_names(true)` 给出注入名，它们不参与白名单判定；
+    /// 普通对话注入集合为空，同样的名字照旧被 roster 裁掉。
     ///
-    /// 反向对照：删掉 `Pipeline::check` 开头那段 `is_goal_tool` 早退，本用例即红。
+    /// 为什么必须是「不在集合里」而不是「早退豁免」：豁免让白名单多出例外，用户写的
+    /// 收窄（`tools: [...]`）挡不住它们，而 `GET /api/tools` 又把它们当成可配置项列出
+    /// ——结构上自相矛盾。注入则把「本 run 有哪些工具」与「白名单允许哪些」拆成两件事。
+    ///
+    /// 反向对照：把 `injected` 恒传 [`NONE`]，本用例即红。
     #[test]
-    fn goal工具在目标轮越过模式白名单() {
+    fn 注入项不受白名单管辖() {
         // minimal 的 roster 是绝对白名单，且**不含** finish_goal / get_goal_status。
         let minimal = RunMode::Mode(std::sync::Arc::from(crate::preset::MINIMAL));
         assert!(
             !crate::preset::MINIMAL_TOOLS.contains(&crate::goal::TOOL_NAME),
-            "前提：minimal roster 不含 finish_goal，否则本用例测不出豁免"
+            "前提：minimal roster 不含 finish_goal，否则本用例测不出注入"
         );
-        // ① 目标轮（goal_active=true）：两个 goal 工具都放行，不受 roster 约束。
-        let g = Pipeline::new("", &minimal, true, None);
+        // ① 目标轮：注入集合里的名字放行，不受 roster 约束。
+        let injected = crate::tool_catalog::injected_names(crate::goal::GoalRound::Execute);
+        let g = Pipeline::new("", &minimal, &injected, None);
         for name in crate::tool_catalog::goal_tool_names() {
             assert!(
                 g.check(&name, &name).allowed(),
-                "目标轮里 {name} 必须越过模式白名单（它是目标的完成出口）"
+                "目标轮里 {name} 必须可用（它由 inject_goal_defs 注入，不在白名单管辖范围）"
             );
         }
-        // 豁免**不得溢出**到能力类工具：minimal roster 外的照旧拦。
+        // 注入**不得溢出**到能力类工具：minimal roster 外的照旧拦。
         assert!(!g.check("search_code", "search_code").allowed());
         // roster 内的照常放行。
         assert!(g.check("read_file", "read_file").allowed());
 
-        // ② 非目标轮（goal_active=false）：同一个模式里它们照旧被 roster 裁掉——
+        // ② 非目标轮：注入集合为空，同一个模式里它们照旧被 roster 裁掉——
         //    否则任何会话都能凭空看到一个用不上的「结束目标」。
-        let n = Pipeline::new("", &minimal, false, None);
+        let none = crate::tool_catalog::NO_INJECTED.to_vec();
+        let n = Pipeline::new("", &minimal, &none, None);
         for name in crate::tool_catalog::goal_tool_names() {
             assert!(
                 !n.check(&name, &name).allowed(),
@@ -317,20 +333,21 @@ mod tests {
         }
     }
 
-    /// goal 协议工具同样越过**子代理类型白名单**（第二层）。
+    /// 注入项同样不受**子代理类型白名单**（第二层）管辖。
     ///
     /// 与 [`协议工具不受子代理类型白名单约束`] 的分工：那条管 `update_plan` / `finish_task`
-    /// （恒开，与 goal 无关）；本条管 `finish_goal` / `get_goal_status`（**只在目标轮**）。
-    /// 两条不能合并成一条：合并后任一方失效都会被另一方的断言掩盖。
+    /// （恒开协议工具，与 goal 无关）；本条管注入集合。两条不能合并成一条：
+    /// 合并后任一方失效都会被另一方的断言掩盖。
     ///
-    /// 反向对照：把早退条件里的 `self.goal_active &&` 去掉，`goal_active=false` 那半条即红。
+    /// 反向对照：把 `injected` 恒传 [`NONE`]，`目标轮` 那半条即红。
     #[test]
-    fn goal工具在目标轮越过子代理类型白名单() {
+    fn 注入项不受子代理类型白名单管辖() {
         let limit: Vec<String> = ["read_file", "list_dir"]
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let g = Pipeline::new("", &RunMode::Default, true, Some(&limit));
+        let injected = crate::tool_catalog::injected_names(crate::goal::GoalRound::Execute);
+        let g = Pipeline::new("", &RunMode::Default, &injected, Some(&limit));
         for name in crate::tool_catalog::goal_tool_names() {
             assert!(
                 g.check(&name, &name).allowed(),
@@ -340,7 +357,8 @@ mod tests {
         assert!(!g.check("write_file", "write_file").allowed());
 
         // 非目标轮：类型白名单照常管辖（这里 Default 模式不拦，所以拦截只能来自类型层）。
-        let n = Pipeline::new("", &RunMode::Default, false, Some(&limit));
+        let none = crate::tool_catalog::NO_INJECTED.to_vec();
+        let n = Pipeline::new("", &RunMode::Default, &none, Some(&limit));
         for name in crate::tool_catalog::goal_tool_names() {
             assert!(
                 !n.check(&name, &name).allowed(),

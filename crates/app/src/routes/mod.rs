@@ -1441,9 +1441,13 @@ async fn list_tools(
     // 清单里却找不到」的空白。
     //
     // **清单必须覆盖 `catalog_names() ∪ protocol_names()`**（白名单校验的合法名集合）：
-    // 少一项就意味着「用户可以把它写进白名单，但界面上看不到它存在」。`finish_goal` 曾长期
-    // 漏在这里（白名单校验收它、清单不列它），由
-    // `routes::tests::工具清单覆盖白名单可列出的全部内置名` 钉住。
+    // 少一项就意味着「用户可以把它写进白名单，但界面上看不到它存在」。
+    // 由 `routes::tests::工具清单覆盖白名单可列出的全部内置名` 钉住。
+    //
+    // **目标工具（`finish_goal` / `get_goal_status`）刻意不在这里**（2026-10-19 重构）：
+    // 它们不参与工具列表控制（不在 `catalog_names()`、写进模式 `tools` 会 400），
+    // 只由 `goal_active` 在目标轮注入。列在这里会让设置页多出两个勾选项，
+    // 而勾上后在普通对话里永远调不通——不报错。
     for d in [
         crate::skills::tool_def_def(),
         crate::commands::tool_def_def(),
@@ -1451,8 +1455,6 @@ async fn list_tools(
         crate::agent::mcp_reconnect_tool_def_def(),
         crate::plan::tool_def_def(),
         crate::finish::tool_def_def(),
-        crate::goal::tool_def_def(),
-        crate::goal::status_tool_def(),
     ] {
         if builtin
             .iter()

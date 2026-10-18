@@ -1898,10 +1898,18 @@ fn urlencoding(s: &str) -> String {
 // 而白名单的本职就是从看得见的清单里挑。少列一项 = 「能写进去、却看不到它存在」。
 // ---------------------------------------------------------------------------
 
-/// `GET /api/tools` 的清单必须覆盖白名单可列出的每一个名字（含协议工具）。
+/// `GET /api/tools` 的清单必须覆盖白名单可列出的每一个名字（含协议工具），
+/// 且**不得**出现不参与工具列表控制的名字（目标工具）。
 ///
-/// 反向对照：把 `list_tools` 里那组条件性内置改回 5 项（去掉 `goal::tool_def_def()`），
-/// 本用例即红——`finish_goal` 曾长期处于「白名单校验收它、清单不列它」的状态。
+/// 正向：清单是用户「能看见什么」的唯一出处，而白名单的本职就是从看得见的清单里挑。
+/// 少列一项 = 「能写进去、却看不到它存在」。
+///
+/// 反向：`finish_goal` / `get_goal_status` 是**注入项**（2026-10-19 重构），
+/// 不出现在清单里，也不接受写进模式 `tools`。列出来会让设置页多出两个勾选项，
+/// 而勾上后在普通对话里永远调不通——不报错的那类失效。
+///
+/// 反向对照：把 `crate::goal::tool_def_def()` 补回 `list_tools`，第二条断言即红；
+/// 把它补回 `catalog_names()`，`tool_catalog.rs::goal工具不参与工具列表控制` 即红。
 #[tokio::test]
 async fn 工具清单覆盖白名单可列出的全部内置名() {
     let (state, dir) = crate::test_support::state("tools-catalog-same-source");
@@ -1922,6 +1930,13 @@ async fn 工具清单覆盖白名单可列出的全部内置名() {
         assert!(
             listed.contains(&name),
             "白名单可列出 {name}，清单却没列它（用户会看不到自己刚写进去的工具）: {listed:?}"
+        );
+    }
+    // 注入项不得出现在清单里（它们不可配置）。
+    for name in crate::tool_catalog::goal_tool_names() {
+        assert!(
+            !listed.contains(&name),
+            "{name} 是注入项（只在目标轮存在），不得出现在工具清单里——列出来等于承诺它可配置: {listed:?}"
         );
     }
     let _ = std::fs::remove_dir_all(&dir);

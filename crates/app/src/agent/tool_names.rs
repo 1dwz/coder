@@ -72,6 +72,8 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "finish_task" => Some(crate::finish::TOOL_NAME),
         "finish_goal" => Some(crate::goal::TOOL_NAME),
         "get_goal_status" => Some(crate::goal::STATUS_TOOL_NAME),
+        "submit_goal_draft" => Some(crate::goal::draft::TOOL_NAME),
+
         _ => None,
     }
 }
