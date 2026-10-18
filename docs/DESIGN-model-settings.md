@@ -106,8 +106,9 @@
   保存走弹窗底部 `saveSettings`（`:2463`）→ `putSettings`（`api.js:114`）。
 - 「通用」分区混用三种保存语义：草稿+保存（skills_dir）、即时（桌面通知走 localStorage）、
   即时请求（轮换口令）。
-- **模型分区零测试覆盖**；而 settings 相关其他分区有 `toolsTab.test.mjs` /
-  `toolsLive.test.mjs` / `uiCopy.test.mjs` / `narrowLayout.test.mjs` 按**字面量**扫 `App.jsx`
+- **模型分区零测试覆盖**；而 settings 相关其他分区有按**字面量**扫 `App.jsx` 的测试
+  （如 `uiCopy.test.mjs` / `narrowLayout.test.mjs` / `settingsFoot.test.mjs`；
+  当时还有两个已删除的 `toolsTab` / `toolsLive`）
   ⇒ 重构搬走文案/类名会连带红（「改一半」高危区，必须逐个核对）。
 - 无通用组件抽象可复用（只有 `settingsCards.jsx` 的 6 个展示组件）。
 
@@ -264,7 +265,7 @@ payload 组装）+ `frontend/src/settingsCardsModel.jsx`（组件；实际落地
 | 前端 | `settingsModel.js(x)`（新）、`App.jsx`、`api.js`、`styles.css` | 模型分区重构 + 思考配置 + 失效引用提示 |
 | 测试 | `settings/tests.rs`、`subagent_models` 内测、`llm/tests.rs`、`agent/tests.rs`、`subagent/tests.rs`（stub 签名）、`frontend/src/settingsModel.test.mjs`（新） | 见 §5 |
 | 文档 | `docs/CONFIGURATION.md`、`docs/USAGE-agents.md`、`.coder/memory/`（子代理子系统 / 新增模型配置记忆）、`crates/app/resources/rules/engineering-facts.md` 若涉及模型默认值 | 同步 |
-| 反例护栏 | `frontend/src/toolsTab.test.mjs` / `uiCopy.test.mjs` / `narrowLayout.test.mjs` | 逐条核对字面量不被打散 |
+| 反例护栏 | `frontend/src/uiCopy.test.mjs` / `narrowLayout.test.mjs` / `settingsFoot.test.mjs`（当时还有已删除的 `toolsTab` / `toolsLive`） | 逐条核对字面量不被打散 |
 
 ## 5. 测试计划
 

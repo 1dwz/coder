@@ -55,7 +55,7 @@ export function compactBegin(st, sessionId) {
  * 压缩前后的占用写法：`13k → 8k`。
  *
  * 单独成函数有两个理由：
- * ① `fmtK` 必须出现在**模板字符串之外**的表达式位置。`scripts/check-unused-imports`
+ * ① `fmtK` 必须出现在**模板字符串之外**的表达式位置。`scripts/check-unused-imports.mjs`
  *    用 `stripNoise` 剥字面量，而模板字符串会被折成空壳，只写在插值里的导入
  *    对它完全不可见 → 会被误报「导了没用」。把它提出来，检查与阅读都对得上。
  * ② 没有可靠的前后值时不许画箭头（`{ compacted: true }` 缺统计字段时，

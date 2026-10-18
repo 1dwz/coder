@@ -7,8 +7,7 @@
 `docs/DESIGN-modes.md`（现状描述）。下面 §3 里 `preset.rs::Preset` / `RunMode::Preset` 的
 形态已**被取代**（现存 `modes.rs::Mode` / `RunMode::Mode`），读时以现状文档为准。
 
-> 上游参照 deepseek-harness `packages/core/tools` + `docs/subsystems/tools.zh.md`（工具系统）、
-> declarative agent presets + `sdk-minimal`（模式系统）。当时固定的上游参照 SHA 是
+
 > `5badb15009ae1756c3afe0ae0cef1faafc290ccc`（**有意不追新**：上游自述会有破坏性变更，
 > 追新会让验收基准漂移）；当时的目标书（已删除，结论已进入下文与 `.coder/memory/`）
 > 另给出四条实施约束：上游那套 TS 运行时**不进 coder**（只移植 seam 契约与语义）、
