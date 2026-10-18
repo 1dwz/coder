@@ -17,7 +17,8 @@ import { ToolRow, SubagentTasks } from './toolCards.jsx'
 import { classifyLiveTextBlock } from './messageDecorate.js'
 import { parseContextNotice, contextSectionTitles } from './contextNotice.js'
 import { GOAL_ROUND_KIND, parseGoalPrompt, goalPromptHeading } from './goalPrompt.js'
-import { parseBackgroundTask } from './backgroundTaskText.js'
+import { parseBackgroundTask, BACKGROUND_TASK_KIND } from './backgroundTaskText.js'
+import { INPUT_KIND } from './insertStage.js'
 
 // 上下文段解析的唯一实现在 `contextNotice.js`（纯函数模块，`contextCard.test.mjs` 直接测它）。
 // 这里转出 `parseContextNotice` 是为了不搬动既有调用点（`threadPane.jsx` 从本文件取它）；
@@ -108,7 +109,12 @@ const ContextCard = React.memo(function ContextCard({ parsed }) {
 /// 而用户扫一眼只需要知道「哪个任务、什么状态、跑了多久」。
 ///
 /// **不是**用户说的话（语义与 `kind='input'` 不同，不得合并）：角标写清来源。
-/// 解析失败（旧格式 / 手改过的历史行）**退化为原样气泡**——宁可占地方，不可丢内容。
+/// 解析失败（旧格式 / 手改过的历史行）**退化为带来源标题的卡片壳**——宁可占地方，不可丢内容。
+///
+/// `pending`（已落库 `run_inputs`、还没走到轮边界注入）同样渲染成本卡片：
+/// 「任务已结束」在那一刻已经是事实（正文就是终态报告），只是模型尚未看到它。
+/// 旧实现在这一档退回「⏳ 已提交，等待生效」气泡，于是同一条结果在三个时刻长三种样子
+/// （待生效气泡 → 插入气泡 → 卡片）。现在三档统一是卡片，只在头部多一句「等待生效」。
 const BackgroundTaskCard = React.memo(function BackgroundTaskCard({ msg, parsed }) {
   const [open, setOpen] = useState(false)
   const failed = !!(parsed.status && parsed.exitCode != null && parsed.exitCode !== 0)
@@ -123,6 +129,9 @@ const BackgroundTaskCard = React.memo(function BackgroundTaskCard({ msg, parsed 
         <span className="label">后台任务结束</span>
         <span className="btc-id">{parsed.id}</span>
         {bits.length > 0 && <span className="meta">{bits.join(' · ')}</span>}
+        {msg && msg.pending && (
+          <span className="btc-wait" title="结果已写进会话，但 agent 还没走到轮边界，模型尚未看到它">等待生效</span>
+        )}
         <span className="chev"><IcoChevron /></span>
       </div>
       {open && (
@@ -363,28 +372,41 @@ export const MessageView = React.memo(function MessageView({ msg }) {
     // `pending` 是**更早的一档**：已提交落库、但 agent 还没走到轮边界，尚未成为真正的消息。
     // 两档分开显示，用户才能判断「是没生效还是没提交成功」——此前这档在刷新后直接消失。
     const pending = !!msg.pending
-    const inserted = !pending && (msg.kind === 'input' || msg.inserted)
+    const inserted = !pending && (msg.kind === INPUT_KIND || msg.inserted)
     // 后台任务结束回注（`kind='background_task'`）：**它不是用户说的话**，
     // 而是宿主在任务进入终态时代它写进会话的结果。因此必须显式标出来源，
     // 否则用户会把它当成自己发过的消息（而正文里的「[后台任务结束] …」又只是文字，
     // 刷新前后靠它认会与普通提问混淆）。
-    const fromBgTask = !pending && msg.kind === 'background_task'
+    // **不再把 `pending` 排除在外**（旧判据是 `!pending && kind===…`）：待生效那一档的正文
+    // 已经是终态报告，它该是卡片而不是「⏳ 等待生效」气泡——否则同一条结果在实时视图与
+    // F5 后长得不一样，违反本仓「流式期渲染必须与 F5 后一致」铁律。
+    const fromBgTask = msg.kind === BACKGROUND_TASK_KIND
     // 后台任务回注：渲染成**默认折叠的卡片**（正文可能长到 6000 字符，会淹掉对话）。
-    // 解析不出形态（旧格式 / 手改过的历史行）→ 退化为原来的纯气泡，不丢内容。
+    // 解析不出形态（旧格式 / 手改过的历史行）→ 退化为带来源角标的卡片壳，不丢内容。
     if (fromBgTask) {
       const parsed = parseBackgroundTask(msg.content)
       if (parsed) return <BackgroundTaskCard msg={msg} parsed={parsed} />
+      return (
+        <div className="bg-task-card">
+          <div className="btc-head">
+            <span className="ico"><IcoChevron /></span>
+            <span className="label">后台任务结果（自动回注）</span>
+            {msg.pending && <span className="btc-wait">等待生效</span>}
+          </div>
+          <div className="btc-body"><Markdown text={msg.content || ''} /></div>
+        </div>
+      )
     }
+    // 三条 `fromBgTask` 分支已在上面 return（卡片或卡片壳），走到这里的不可能是后台任务回注，
+    // 因此 tag 与 className 不得再留它的分支（留了就永不命中的死代码）。
     const tag = pending
       ? '⏳ 已提交，等待生效'
-      : fromBgTask
-        ? '⚙ 后台任务结果（自动回注）'
-        : inserted
-          ? '↩ 任务执行中插入'
-          : ''
+      : inserted
+        ? '↩ 任务执行中插入'
+        : ''
     return (
       <div
-        className={`msg-user ${inserted ? 'inserted' : ''} ${pending ? 'pending-input' : ''} ${fromBgTask ? 'bg-task' : ''}`}
+        className={`msg-user ${inserted ? 'inserted' : ''} ${pending ? 'pending-input' : ''}`}
       >
         {tag && (
           <div className={pending ? 'pending-tag' : 'inserted-tag'}>{tag}</div>

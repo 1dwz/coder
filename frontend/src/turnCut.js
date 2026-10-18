@@ -23,14 +23,27 @@
 // 修法：按**工具调用序号**从 `messages` 映射到 `blocks`（见 [`inferAnchorFromTools`]）——
 // 两条来源的 id 不能互查，但「这条插入行之前执行过几个工具」在两边含义相同。
 
+import { INPUT_KIND } from './insertStage.js'
+import { BACKGROUND_TASK_KIND } from './backgroundTaskText.js'
+
 /**
  * 是否为「本轮中途插入」的消息（`ThreadPane` 不能把它当本轮用户输入）。
+ *
+ * 三个来源，**同等对待**：
+ * - `mid_turn`：内存态（乐观插入、刚收到 `input_inserted`）；
+ * - `kind='input'`：DB 态（F5 / 切会话后重建，`mid_turn` 不在场）；
+ * - `kind='background_task'`：后台任务回注同样落在**轮边界**（`inject_pending_inputs` 与
+ *   用户插入走同一条路径）。它不是本轮提问：若不跳过，F5 后历史切点会前移到它之后，
+ *   而 blocks 负责编本轮**从头开始**的全部工具调用 → 切点到它之间的那批工具行被渲染两遍。
+ *   跳过之后它由 `splitMidTurnMessages` + `inferAnchorFromTools` 按工具序号回到真实位置。
+ *
+ * `kind='goal_round'` **不得**算进来：目标轮的提示词就是本轮的 user 输入（它是切点本身）。
  *
  * @param {object} m 一条消息
  * @returns {boolean}
  */
 export function isMidTurnMessage(m) {
-  return !!m && (!!m.mid_turn || m.kind === 'input')
+  return !!m && (!!m.mid_turn || m.kind === INPUT_KIND || m.kind === BACKGROUND_TASK_KIND)
 }
 
 /**
@@ -41,7 +54,7 @@ export function isMidTurnMessage(m) {
  *
  * 跳过四类 user 行（它们都不是「本轮提问」）：
  * 1. 服务端注入的 `⟦ctx⟧` 上下文段（否则「最后一条 user」落在通知上，真正的提问被挤出视图）；
- * 2. 本轮中途插入（`mid_turn` / `kind='input'`）——它们属于本轮**之后**的上下文；
+ * 2. 本轮中途插入（`mid_turn` / `kind='input'` / `kind='background_task'`）——它们属于本轮**之后**的上下文；
  * 3. 负 id 的待生效补入输入（`mergePendingInputs` 追加，同样属于本轮之后）；
  * 4. 空正文字符串（理论上不该有，但历史里存在空白 user 行时不能让它当锚点）。
  *

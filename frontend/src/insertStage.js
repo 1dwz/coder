@@ -27,6 +27,11 @@
 // 反向对照：把注入时的锚点换成提交时的锚点，`insertStage.test.mjs` 里
 // 「锚点取注入时刻」那条即红（浏览器侧同一现象已实测）。
 
+/// 用户中途插入的 `messages.kind`（后端 `db::INPUT_MESSAGE_KIND`）。
+/// 由 `insertStage.test.mjs` 跨语言比对 Rust 字面量，改名即红。
+/// 后台任务回注的 kind 不在此重复定义：唯一来源是 `backgroundTaskText.js::BACKGROUND_TASK_KIND`。
+export const INPUT_KIND = 'input'
+
 /**
  * 提交插入时的**乐观气泡**（阶段 = 待生效）。
  *
@@ -56,25 +61,38 @@ export function pendingInsertMessage({ localId, content, images, anchor }) {
  * 把 `input_inserted` 事件并进消息列表（阶段 → 已插入，并落位到 `anchorNow`）。
  *
  * 三种情形（**顺序即优先级**）：
- * 1. 已有同一 `message_id` 的**已确认**输入行（`kind='input'` 且非 `pending`）→ 原样返回。
+ * 1. 已有同一 `message_id` 的**已确认**行（`kind` 与事件一致且非 `pending`）→ 原样返回。
  *    重放（`since=0` 会把整段事件日志再发一遍）走到这里必须真正幂等，不得重写锚点。
  *    注意**不能**把它排到乐观匹配之后：`handleInsert` 在 POST 返回时已把真实 id 落到乐观
  *    气泡上，两者同 id 、同 kind、正文也相同——判据必须补一条「非 pending」才分得开。
  * 2. 本端有同名乐观气泡（`pending` / `inserted` 且正文相同）→ 就地升级为「已插入」并修正落位；
- * 3. 都没有（**另一台设备插入的**）→ 插在流式 assistant 气泡之前。
- *
+ * 3. 都没有（**另一台设备插入的**，或后台任务回注）→ 插在流式 assistant 气泡之前。
  * 第 3 种必须也带上 `anchorNow`：漏了它这条会落进 `midsTail` 兜底、漂到 blocks 末尾，
  * 与 DB 里的位置（上一轮输出之后）不符。
  *
+ * ## `kind` 必须取事件里的那一份（不得写死 `input`）
+ *
+ * 同一个事件承载两种来源：用户纠偏（`input`）与后台任务回注（`background_task`）。
+ * 旧实现无条件写 `kind:'input', inserted:true`，于是后台任务结果在**实时视图**里被渲染成
+ * 「↩ 任务执行中插入」虚线气泡，F5 后由 DB 重建才变回折叠卡片——同一个事实两种形态，
+ * 且界面把宿主代写的结果说成了用户自己插的话（不实）。现在 kind 直接跟着后端走，
+ * 实时与 F5 两条路径的 kind 必然相同，渲染形态也就相同。
+ *
+ * `inserted` 只对 `input` 有意义（它是「两档状态」的升级版标记）：后台任务回注没有
+ * 「用户刚提交」这一档，不得给它打这个标记，否则解析失败退化时会被当成插入气泡。
+ *
  * @param {Array} prev 当前消息列表
- * @param {object} ev `input_inserted` 事件（`{ message_id, content, images }`）
+ * @param {object} ev `input_inserted` 事件（`{ message_id, content, images, kind }`）
  * @param {number} anchorNow **注入那一刻**已产生的 block 数
  * @returns {Array} 新列表
  */
 export function applyInputInserted(prev, ev, anchorNow) {
   const list = Array.isArray(prev) ? prev : []
+  // 旧后端（升级窗口内）不带 kind → 回落 `input`，与后端 `resolve_message_kind` 同口径。
+  const kind = (ev && ev.kind) || INPUT_KIND
+  const isInsert = kind === INPUT_KIND
   const settled = list.some(
-    (m) => m && m.id === ev.message_id && m.kind === 'input' && !m.pending,
+    (m) => m && m.id === ev.message_id && m.kind === kind && !m.pending,
   )
   if (settled) return list
   const optimistic = list.findIndex(
@@ -85,20 +103,21 @@ export function applyInputInserted(prev, ev, anchorNow) {
     copy[optimistic] = {
       ...copy[optimistic],
       id: ev.message_id,
-      kind: 'input',
-      inserted: true,
+      kind,
+      inserted: isInsert || undefined,
       pending: false,
       mid_turn: true,
       insertAnchor: anchorNow,
     }
     return copy
   }
-  if (list.some((m) => m && m.id === ev.message_id && m.kind === 'input')) return list
+  if (list.some((m) => m && m.id === ev.message_id && m.kind === kind)) return list
   const item = {
     id: ev.message_id,
     role: 'user',
     content: ev.content,
-    kind: 'input',
+    kind,
+    inserted: isInsert || undefined,
     mid_turn: true,
     insertAnchor: anchorNow,
   }

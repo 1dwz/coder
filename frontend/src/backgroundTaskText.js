@@ -23,7 +23,14 @@
 // 因此解析必须容忍缺段——缺段时如实留空，**不得**编造默认值（界面陈述的事实要准确）。
 //
 // 判据是「宽松解析 + 如实兜底」：认得出就结构化，认不出就返回 `null`，
-// 由渲染侧退化成原来的纯气泡（**不得**因为解析失败而丢内容）。
+// 由渲染侧退化成不带字段的卡片壳（**不得**因为解析失败而丢内容）。
+
+/// 后台任务回注的 `messages.kind`——本模块的**唯一**名字来源，
+/// 其余消费方（`messages.jsx` / `streamFinalize.js` / `turnCut.js`）都从这里取，
+/// 不得各写一份字面量（两份必然漂移，而 kind 写错的后果是「卡片永不出现」这种静默失效）。
+/// 后端权威值在 `crates/app/src/db/mod.rs::BACKGROUND_TASK_MESSAGE_KIND`，
+/// 由 `backgroundTaskText.test.mjs` 跨语言比对。
+export const BACKGROUND_TASK_KIND = 'background_task'
 
 /** 状态行的两种写法：`状态: completed（退出码 0）` / `状态: timeout（无退出码）`。 */
 const STATUS_RE = /^状态:\s*(.*?)（(?:退出码\s*(-?\d+)|无退出码)）\s*$/

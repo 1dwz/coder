@@ -1342,6 +1342,14 @@ button.pk-foot:hover { color: var(--accent); }
   max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .bg-task-card.failed .btc-head .meta { color: var(--err); }
+/* 「等待生效」徒：结果已写进会话、但模型尚未看到（待生效档）。
+   flex: none 是必需的——`.btc-head` 是 flex 行，而本行已有三个可收缩项（id / meta 各自
+   max-width + ellipsis）。不写 none 时它就是「唯一能换行的文字」，窄屏上会被压成竖条
+   （本仓 `.bar-hint` 实测过同一类事故，见窄屏布局守卫）。 */
+.btc-wait {
+  flex: none; white-space: nowrap; font-size: 11px; color: var(--text-faint);
+  border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px;
+}
 .btc-head .chev { margin-left: auto; transition: transform .18s; color: var(--text-faint); display: inline-flex; }
 .bg-task-card.open .btc-head .chev { transform: rotate(180deg); }
 .btc-body { padding: 0 14px 12px 39px; border-top: 1px solid var(--border-soft); color: var(--text-dim); }
@@ -1356,17 +1364,9 @@ button.pk-foot:hover { color: var(--accent); }
 }
 .btc-pre.btc-err { border-color: rgba(var(--err-rgb, 220 60 60), .4); }
 
-/* 后台任务结束回注的消息（`kind='background_task'`）。
-   它不是用户说的话 —— 是宿主替任务写的。因此既不能看起来像普通提问，
-   也不能用「插入」那套（那条路径的语义是「用户中途插话」）。
-   实线点状边框 + 第三色调，配合角标把来源说清。 */
-.msg-user.bg-task .bubble {
-  border: 1px solid var(--border);
-  background: var(--panel-2);
-}
-.msg-user.bg-task .inserted-tag {
-  color: var(--text-dim);
-}
+/* 后台任务回注卡退化形态（正文解析不出时）：头部不可点、正文直接铺开，
+   不丢内容。旧样式挂在 `.msg-user.bg-task .bubble` 上，而该分支已删（后台任务
+   回注不再走气泡），保留只会成为永不命中的死规则。 */
 /* 待执行队列条：显示在输入框上方 */
 .queue-bar {
   /* width 必须写死：`margin: 0 auto` 在交叉轴上会**顶掉** flex 子项默认的 stretch，

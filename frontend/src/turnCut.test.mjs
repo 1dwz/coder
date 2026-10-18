@@ -13,8 +13,13 @@
 // 并把这段逻辑从 JSX 抽到纯函数——内联在 `.jsx` 里时只能靠静态扫描来守，
 // 而「判据少写一个条件」这类错误静态扫描挡不住。
 //
+// 2026-10-19 补第三个来源 `kind='background_task'`：后台任务回注与用户插入走**同一个注入点**
+// （`agent::inject_pending_inputs`），因此同样落在轮边界。旧判据不认它 → F5 后切点前移到它
+// 之后，而 blocks 从本轮第一个块开始编号 → 切点到它之间那批工具行被渲染两遍。
+//
 // 反向对照（已实测）：把 `isMidTurnMessage` 里的 `|| m.kind === 'input'` 删掉 →
-// 下面「F5 后」那组用例立刻变红。
+// 下面「F5 后」那组用例立刻变红；把 `|| m.kind === BACKGROUND_TASK_KIND` 删掉 →
+// 「后台任务回注行不得成为切点」那条变红（end 从 1 变成 4）。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
@@ -28,17 +33,36 @@ const t = (name, fn) => cases.push([name, fn])
 const isCtx = (m) => !!m && typeof m.content === 'string' && m.content.startsWith('⟦ctx⟧')
 const ctx = (id) => ({ id, role: 'user', content: '⟦ctx⟧ 可用技能…', kind: 'context' })
 
-t('isMidTurnMessage：mid_turn 与 kind=input 各自都能认出来（两个来源）', () => {
+t('isMidTurnMessage：mid_turn / kind=input / kind=background_task 三个来源都认', () => {
   // 内存态（乐观插入，还没落库）
   assert.equal(isMidTurnMessage({ role: 'user', mid_turn: true }), true)
   // DB 态（F5 后重建，mid_turn 不在场，只剩落库的 kind）
   assert.equal(isMidTurnMessage({ role: 'user', kind: 'input' }), true)
+  // 后台任务回注：注入点与用户插入相同（都在轮边界），必须同等对待
+  assert.equal(isMidTurnMessage({ role: 'user', kind: 'background_task' }), true)
   // 普通提问
   assert.equal(isMidTurnMessage({ role: 'user', content: '原始任务' }), false)
-  // 其它 kind 不算（`background_task` 是宿主回注的结果，不是用户插入）
-  assert.equal(isMidTurnMessage({ role: 'user', kind: 'background_task' }), false)
+  // 目标轮提示词就是**本轮的 user 输入**（它是切点本身），不得归入中途插入
+  assert.equal(isMidTurnMessage({ role: 'user', kind: 'goal_round' }), false)
+  assert.equal(isMidTurnMessage({ role: 'user', kind: 'context' }), false)
   assert.equal(isMidTurnMessage(null), false)
   assert.equal(isMidTurnMessage(undefined), false)
+})
+
+t('【P1】F5 后：后台任务回注行不得成为切点，其前的工具行不得被渲染两遍', () => {
+  // 与「插入气泡 F5 后消失」同一形态的第二个来源：正文不同、kind 不同，但注入点相同。
+  // 旧判据在这里算出 end=4：id 2/3 既进历史切片、又会被 blocks 从头再渲染一遍 → 工具行重复。
+  const msgs = [
+    { id: 1, role: 'user', content: '原始任务' },
+    { id: 2, role: 'assistant', content: '第一轮输出' },
+    { id: 3, role: 'tool', content: '', tool_name: 'run_background' },
+    { id: 4, role: 'user', content: '[后台任务结束] t1\n命令: x\n', kind: 'background_task' },
+    { id: 5, role: 'assistant', content: '回注之后的输出' },
+  ]
+  assert.equal(historyEndIndex(msgs, isCtx), 1, '切点必须停在原始提问之后（旧判据会得到 4）')
+  const { live } = splitMidTurnMessages(msgs, 1)
+  assert.equal(live.length, 1, '回注行必须归入待定位档（不丢、也不与历史切片重复）')
+  assert.equal(live[0].id, 4)
 })
 
 t('原始任务与上下文段：切点在本轮提问之后（含紧跟的上下文卡）', () => {
@@ -166,6 +190,16 @@ t('splitMidTurnMessages：无 mid_turn 但有 kind=input 的行同样参与拆�
   assert.equal(r2.inHistory.length + r2.live.length, 0)
 })
 
+t('splitMidTurnMessages：后台任务回注行同样参与拆分', () => {
+  const msgs = [
+    { id: 1, role: 'user', content: 'q' },
+    { id: 2, role: 'user', content: '[后台任务结束] t1\n', kind: 'background_task' },
+  ]
+  const { live } = splitMidTurnMessages(msgs, 1)
+  assert.equal(live.length, 1, '回注行必须被定位，而不是既不进历史也不进 live（那等于消失）')
+  assert.equal(live[0].id, 2)
+})
+
 t('splitMidTurnMessages：入参缺失 / 非法 end 不抛', () => {
   assert.deepEqual(splitMidTurnMessages(null, 0), { inHistory: [], live: [] })
   assert.deepEqual(splitMidTurnMessages([], 0), { inHistory: [], live: [] })
@@ -210,6 +244,17 @@ t('inferAnchorFromTools：插入行位于更早的位置时锚点更靠前', () 
   ]
   const blocks = [{ id: 'b0', type: 'tool' }, { id: 'b1', type: 'tool' }]
   assert.equal(inferAnchorFromTools(messages, messages[2], blocks), 1, '应钉在第 1 个工具块之后')
+})
+
+t('inferAnchorFromTools：后台任务回注行同样能按工具序号定位', () => {
+  const messages = [
+    { id: 1, role: 'user', content: 'q' },
+    { id: 2, role: 'tool', content: '' },
+    { id: 3, role: 'user', content: '[后台任务结束] t1\n', kind: 'background_task' },
+    { id: 4, role: 'tool', content: '' },
+  ]
+  const blocks = [{ id: 'b0', type: 'tool' }, { id: 'b1', type: 'tool' }]
+  assert.equal(inferAnchorFromTools(messages, messages[2], blocks), 1, '钉在第 1 个工具块之后')
 })
 
 t('inferAnchorFromTools：无法推断时返回 null（调用方才退末尾兜底）', () => {

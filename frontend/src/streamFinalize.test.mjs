@@ -140,6 +140,23 @@ ok('终态后 pending 归一为 inserted（否则与 F5 后的说法不一致）
   assert.equal(out[2].inserted, undefined, '普通提问不得被标成插入消息')
 })
 
+// 回归（2026-10-19）：后台任务回注**没有**「已插入」这一档语义。
+// 它不是用户插话，给它打 `inserted` 就是谎报「用户中途插了一句话」；
+// 而渲染侧现在按 `kind` 分流成卡片，不看 inserted —— 打了反而会在解析退化时走进气泡分支。
+ok('终态归一不得把后台任务回注标成 inserted（它不是用户插话）', () => {
+  const out = applyFinalize(
+    [
+      { id: 'b1', role: 'user', content: '[后台任务结束] t1\n', kind: 'background_task', pending: true, mid_turn: true },
+      { id: 'b2', role: 'user', content: '纠偏', kind: 'input', pending: true, mid_turn: true },
+    ],
+    -1,
+    undefined,
+  )
+  assert.equal(out[0].pending, false, 'pending 仍要清掉（终态后它已是真实消息）')
+  assert.ok(!out[0].inserted, '后台任务回注不得被归一成「已插入」（那是用户插话的说法）')
+  assert.equal(out[1].inserted, true, '用户插话那一档的归一行为必须保持不变')
+})
+
 ok('finalContent 为空串 → 不覆盖已有内容', () => {
   const out = applyFinalize(msgs, 1, '')
   assert.equal(out[1].content, '前半')

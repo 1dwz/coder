@@ -18,7 +18,8 @@
 // 只断言存在的话，两个缺陷都能通过（假绿）。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { applyInputInserted, pendingInsertMessage } from './insertStage.js'
+import { applyInputInserted, pendingInsertMessage, INPUT_KIND } from './insertStage.js'
+import { BACKGROUND_TASK_KIND } from './backgroundTaskText.js'
 
 let passed = 0
 function ok(name, fn) {
@@ -88,6 +89,54 @@ ok('同 message_id 重放 → 幂等（不重复渲染）', () => {
   const out = applyInputInserted([already], EV, 2)
   assert.equal(out.length, 1)
   assert.equal(out[0], already, '已存在时原样返回（不换引用）')
+})
+
+// ── 核心回归 C：kind 必须跟着**后端事件**走，不得写死 `input` ────────────────────
+//
+// 同一个 `input_inserted` 事件承载两种来源：用户纠偏（`input`）与后台任务回注
+// （`background_task`）。旧实现无条件写 `kind:'input', inserted:true`，于是后台任务结果在
+// 实时视图里被渲染成「↩ 任务执行中插入」虚线气泡（界面把宿主代写的结果说成了用户插的话），
+// 而 F5 后由 DB 重建才变回折叠卡片——同一个事实两种形态，违反本仓「流式期渲染必须与
+// F5 后一致」铁律。
+const BG = '[后台任务结束] t1792abc-0185\n命令: pwsh ./check.ps1\n状态: completed（退出码 0）\n'
+const BG_EV = { message_id: 77, content: BG, kind: 'background_task' }
+
+ok('事件带 background_task → 行保留该 kind、**不**打 inserted（否则谎报为用户插话）', () => {
+  const streamed = { id: 'a-1', role: 'assistant', content: '正在写', streaming: true }
+  const out = applyInputInserted([streamed], BG_EV, 3)
+  assert.equal(out.length, 2)
+  const row = out[0]
+  assert.equal(row.id, 77)
+  assert.equal(row.kind, 'background_task', 'kind 必须取事件里的那一份（渲染侧据此走卡片）')
+  assert.ok(!row.inserted, '后台任务回注没有「已插入」这一档语义，不得打 inserted')
+  assert.ok(!row.pending, '事件已确认注入 → 不是待生效')
+  assert.equal(row.mid_turn, true, '同样落在轮边界 → 必须算中途插入，否则会被当成本轮提问')
+  assert.equal(row.insertAnchor, 3, '漏锚点它会漂到 blocks 末尾')
+})
+
+ok('事件不带 kind（旧后端）→ 回落 input，与后端 resolve_message_kind 同口径', () => {
+  const out = applyInputInserted([], { message_id: 80, content: '纠偏' }, 1)
+  assert.equal(out[0].kind, 'input')
+  assert.equal(out[0].inserted, true)
+})
+
+ok('后台任务回注行已存在时重放幂等（幂等判据看 kind，不得写死 input）', () => {
+  const already = { id: 77, role: 'user', content: BG, kind: 'background_task' }
+  const out = applyInputInserted([already], BG_EV, 3)
+  assert.equal(out.length, 1, '同 id 同 kind 且非 pending → 原样返回')
+  assert.equal(out[0], already)
+})
+
+ok('kind 字面量必须与后端 Rust 常量逐字一致（跨语言契约）', () => {
+  // 任一边改名都不会有编译错、也不会让另一边的单测红 —— 后果是「卡片永不出现」这种静默失效。
+  const rs = readFileSync(new URL('../../crates/app/src/db/mod.rs', import.meta.url), 'utf8')
+  const rustKind = (name) => {
+    const m = new RegExp(`pub const ${name}: &str = "([^"]+)"`).exec(rs)
+    assert.ok(m, `Rust 侧找不到 pub const ${name} —— 取样判据失配，本条会变假绿`)
+    return m[1]
+  }
+  assert.equal(INPUT_KIND, rustKind('INPUT_MESSAGE_KIND'), 'input kind 字面量漂移')
+  assert.equal(BACKGROUND_TASK_KIND, rustKind('BACKGROUND_TASK_MESSAGE_KIND'), 'background_task kind 漂移')
 })
 
 ok('非数组入参安全（不抛）', () => {

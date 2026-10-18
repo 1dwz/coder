@@ -3,10 +3,10 @@
 //
 // 判据的权威源是 Rust 侧 `crates/app/src/background_inject.rs::render_finish_text`——
 // 本文件里的样例**逐字抄自它生成的那几种形态**，并断言前端解析出同名同值的字段。
-// 形态变了而前端没跟上时，下面的用例会红（而不是静默退化成纯气泡、白占一屏）。
+// 形态变了而前端没跟上时，下面的用例会红（而不是静默退化成卡片壳、丢字段）。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { parseBackgroundTask } from './backgroundTaskText.js'
+import { parseBackgroundTask, BACKGROUND_TASK_KIND } from './backgroundTaskText.js'
 
 import { runCases } from './testRunner.mjs'
 const cases = []
@@ -79,7 +79,7 @@ t('截断提示被识别（不是被当成尾部正文的一部分）', () => {
   assert.equal(p.outTail, 'line1\nline2', '截断提示不得混进尾部正文')
 })
 
-t('认不出的形态返回 null（渲染侧据此退化为纯气泡，不丢内容）', () => {
+t('认不出的形态返回 null（渲染侧据此退化为卡片壳，不丢内容）', () => {
   for (const bad of ['', '普通消息', '[后台任务结束]\n', null, undefined,
     '[后台任务结束]xx\n命令: y\n',            // 标题后没有换行分隔 id
   ]) {
@@ -100,6 +100,42 @@ t('解析实现必须能对上 Rust 侧的字面前缀（跨语言契约）', ()
   for (const mk of ['[后台任务结束]', '命令:', '状态:', '耗时:', '输出尾部（末 ', '错误尾部（末 ', '输出:']) {
     assert.ok(js.includes(mk) || /输出:\\s\*（无输出）/.test(js), `解析器里找不到「${mk}」——Rust 改了文案而前端没跟上`)
   }
+})
+
+t('BACKGROUND_TASK_KIND 必须与后端 db::BACKGROUND_TASK_MESSAGE_KIND 逐字一致', () => {
+  // kind 是渲染分流的唯一判据：前端写错不会报错，只会「卡片永不出现、退回气泡」。
+  // 后端常量改名同样不会让这边红 —— 所以直接解析 Rust 源码，不抄一份字面量了事。
+  const rs = readFileSync(new URL('../../crates/app/src/db/mod.rs', import.meta.url), 'utf8')
+  const m = /pub const BACKGROUND_TASK_MESSAGE_KIND: &str = "([^"]+)"/.exec(rs)
+  assert.ok(m, 'Rust 侧找不到 pub const BACKGROUND_TASK_MESSAGE_KIND —— 本条会变假绿')
+  assert.equal(BACKGROUND_TASK_KIND, m[1], 'kind 字面量漂移：后端改名即静默失效')
+})
+
+t('卡片判据必须覆盖三档（实时 / 待生效 / 已落库），且不再残留气泡分支', () => {
+  // 守的是本次修的根因：`fromBgTask` 旧判据带 `!pending`，于是「已提交、轮边界未到」与
+  // 「实时已注入」两档退回气泡，同一条结果在三个时刻长三种样子。
+  // 反向对照：把 messages.jsx 里改回 `!pending && msg.kind === BACKGROUND_TASK_KIND` → 本条红。
+  const src = readFileSync(new URL('./messages.jsx', import.meta.url), 'utf8')
+  assert.match(
+    src,
+    /const fromBgTask = msg\.kind === BACKGROUND_TASK_KIND/,
+    '卡片判据不得再看 pending（三档统一成卡片）',
+  )
+  // 气泡分支不得再留 bg-task 类名（走到那里已不可能是后台任务回注）
+  assert.doesNotMatch(src, /msg-user[^`]*bg-task/, '不得再有后台任务气泡样式分支')
+  // 待生效档必须在卡片头部说清楚，而不是伪装成用户插话
+  assert.match(src, /btc-wait/, '待生效档要在卡片头部标注')
+})
+
+t('样式：.btc-wait 必须 flex:none（否则窄屏被压成竖条）', () => {
+  // `.btc-head` 是 flex 行；行内文字子项若不写 flex 约束，就会成为唯一可收缩项，
+  // 窄屏被压成竖条（本仓 `.bar-hint` 实测过同一类事故）。
+  const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8')
+  const at = css.indexOf('.btc-wait {')
+  assert.ok(at > 0, 'styles.css 里找不到 .btc-wait（改名时请同步本用例）')
+  const body = css.slice(at, css.indexOf('}', at))
+  assert.match(body, /flex:\s*none/, '.btc-wait 必须 flex:none')
+  assert.match(body, /white-space:\s*nowrap/, '.btc-wait 必须不换行')
 })
 
 await runCases(cases)
