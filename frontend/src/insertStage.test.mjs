@@ -139,6 +139,45 @@ ok('kind 字面量必须与后端 Rust 常量逐字一致（跨语言契约）',
   assert.equal(BACKGROUND_TASK_KIND, rustKind('BACKGROUND_TASK_MESSAGE_KIND'), 'background_task kind 漂移')
 })
 
+ok('旧事件（不带 kind）重放不得把已落库的回注行拆成两条', () => {
+  // 升级窗口里真实发生的事（线上实测）：事件日志是旧后端写的、不带 kind，
+  // 而 DB 行带 kind=background_task。旧幂等判据要求「id 与 kind 同时相等」，
+  // 于是两者认不出是同一条 → 追加第二行 → 同一条结果同时出现「卡片」与
+  // 「↩ 任务执行中插入」气泡各一份（7 张卡 + 7 个气泡，id 集合一致）。
+  const row = { id: 77, role: 'user', content: BG, kind: 'background_task' }
+  const out = applyInputInserted([row], { message_id: 77, content: BG }, 3)
+  assert.equal(out.length, 1, '同 message_id 就是同一条，不得追加')
+  assert.equal(out[0], row, '事件没带 kind → 保留库里那份 kind，不得降级成 input（那会变回气泡）')
+})
+
+ok('旧事件重放遇到 DB 行为 input 时也不得拆行', () => {
+  const row = { id: 78, role: 'user', content: '纠偏：改用递归', kind: 'input', inserted: true }
+  const out = applyInputInserted([row], { message_id: 78, content: '纠偏：改用递归' }, 1)
+  assert.equal(out.length, 1)
+  assert.equal(out[0], row)
+})
+
+ok('事件带的 kind 与 DB 行不一致时以事件为准修正（后端才是落库事实）', () => {
+  // 乐观气泡先被归为 input，随后事件说它是 background_task → 必须改成卡片形态。
+  const local = pendingInsertMessage({ localId: 79, content: BG, anchor: 0 })
+  const out = applyInputInserted([local], BG_EV, 4)
+  assert.equal(out.length, 1, '就地升级，不新增')
+  assert.equal(out[0].kind, 'background_task')
+  assert.ok(!out[0].inserted, '回注行不得带「已插入」标记')
+})
+
+ok('同 id 但仍待生效、正文也对不上 → 不追加（撞 React key 会整块闪屏）', () => {
+  // 本条专守第 129 行那道守卫，因此必须把入参造到能**走到那一行**：
+  //   sameId 存在且 `pending: true` → 跳过开头的幂等分支；
+  //   正文与事件不等（@引用时乐观气泡存的是增强正文）→ 跳过就地升级分支。
+  // 实测教训：上一版本例用了「非 pending 且 kind 相同」的入参，它在第一个分支就 return 了，
+  // 注掉守卫后仍绿（假绿）。反向对照才能发现这一点。
+  const row = { id: 80, role: 'user', content: '增强后的正文', kind: 'input', pending: true, inserted: true }
+  const out = applyInputInserted([row], { message_id: 80, content: '原文', kind: 'input' }, 2)
+  assert.equal(out.length, 1, '同 id 两行会撞 key → 不得追加')
+  assert.equal(out[0], row)
+})
+
 ok('非数组入参安全（不抛）', () => {
   assert.equal(applyInputInserted(null, EV, 1).length, 1)
   assert.equal(applyInputInserted(undefined, EV, 1).length, 1)

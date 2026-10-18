@@ -88,13 +88,28 @@ export function pendingInsertMessage({ localId, content, images, anchor }) {
  */
 export function applyInputInserted(prev, ev, anchorNow) {
   const list = Array.isArray(prev) ? prev : []
-  // 旧后端（升级窗口内）不带 kind → 回落 `input`，与后端 `resolve_message_kind` 同口径。
-  const kind = (ev && ev.kind) || INPUT_KIND
+  // 事件里的 kind：旧后端 / 旧事件日志**不带**这个字段，此时为 undefined（不是 `input`）。
+  // 区分「没带」与「带了 input」很重要：没带时不得拿 input 去覆盖 DB 行已有的 kind。
+  const evKind = typeof ev?.kind === 'string' && ev.kind ? ev.kind : undefined
+  const kind = evKind || INPUT_KIND
   const isInsert = kind === INPUT_KIND
-  const settled = list.some(
-    (m) => m && m.id === ev.message_id && m.kind === kind && !m.pending,
-  )
-  if (settled) return list
+  // 幂等判据以 **message_id** 为准（id 才是同一条消息的唯一身份），kind 只用来决定要不要修正。
+  // 旧实现要求「id 与 kind 同时相等」，于是升级窗口里（事件日志是旧后端写的、不带 kind，
+  // 回落成 input）与 DB 行（kind=background_task）**认不出是同一条** → 追加第二行：
+  // 实测线上同一条后台任务结果同时出现「卡片」与「↩ 任务执行中插入」气泡各一份（id 集合一致）。
+  const sameId = list.find((m) => m && m.id === ev.message_id)
+  if (sameId && !sameId.pending) {
+    // 事件没带 kind → 保留库里那份（它是落库事实），不得降级成 input 气泡
+    if (!evKind || sameId.kind === evKind) return list
+    const copy = [...list]
+    copy[list.indexOf(sameId)] = {
+      ...sameId,
+      kind: evKind,
+      inserted: evKind === INPUT_KIND || undefined,
+      mid_turn: true,
+    }
+    return copy
+  }
   const optimistic = list.findIndex(
     (m) => m && m.role === 'user' && (m.inserted || m.pending) && m.content === ev.content,
   )
@@ -111,7 +126,9 @@ export function applyInputInserted(prev, ev, anchorNow) {
     }
     return copy
   }
-  if (list.some((m) => m && m.id === ev.message_id && m.kind === kind)) return list
+  // 同 id 但正文也对不上（极少见：乐观气泡带的是含 @引用的增强正文）：
+  // **不得**再追加一行——同 id 两行会撞 React key，表现为整块闪屏（本仓实测过的形态）。
+  if (sameId) return list
   const item = {
     id: ev.message_id,
     role: 'user',
