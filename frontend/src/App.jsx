@@ -79,7 +79,8 @@ import { useNotice } from './useNotice.js'
 import { NoticeBar } from './noticeBar.jsx'
 import { Composer } from './composer.jsx'
 import { ThreadPane } from './threadPane.jsx'
-import { retryChipText } from './retryStatus.js'
+import { retryWaiting } from './retryStatus.js'
+import { useTurnView, viewFor, belongsToSession } from './useTurnView.js'
 import { useDirPicker } from './useDirPicker.js'
 import { NewSessionModal, DirPickerModal } from './dialogs.jsx'
 import { WsRow, SessionRow } from './sidebar.jsx'
@@ -150,20 +151,59 @@ export default function App() {
   // 未指定（无该键）= 跟随全局 llm_active；切换会话即切换当前生效模型。
   const [sessionModels, setSessionModels] = useState({})
   const [dragOver, setDragOver] = useState(false)   // 拖拽进入输入区高亮
-  const [busy, setBusy] = useState(false)   // 当前视图会话是否有回合在跑（切到运行中会话时恢复 true）
-  const [runPhase, setRunPhase] = useState(null)   // 回合反馈阶段：thinking / tool / subagent / retrying / null
+  // ---- 回合视图态（busy / 阶段 / 重试读数）----
+  //
+  // 这三样是**一个**东西：都由「当前这一条 run 现在到哪一步」决定，且都必须只对
+  // 当前会话显示。以前是三个散装 state + 一条「busy 变 false 时顺手清」的副作用，
+  // 归属靠四套判据分别维持（会话代际 / 回合代际 / turnSessionId 反查 / busy 副作用），
+  // 于是每漏一处就把上一个会话的读数画到当前会话上——撤销条、只读标记、待执行队列、
+  // 工作区级展示状态都各自漏过一次，每次都是补一道判据了事。
+  // 2026-10-19 收成一份**带归属**的视图：写必带会话、读必经 `viewFor`，
+  // 归属判据的唯一实现在 `useTurnView.js::belongsToSession`。
+  const turn = useTurnView()
+  // 渲染用视图：不归属当前会话时是空视图（`busy=false`、阶段与重试都为 null）。
+  const turnActive = viewFor(turn.view, current?.id)
+  const busy = turnActive.busy   // 当前视图会话是否有回合在跑（切到运行中会话时恢复 true）
+  // 回合反馈阶段：thinking / tool / subagent / retrying / null。
+  // `busy` 为假时一律 null——阶段条只在真有一次回合在跑时才有意义。
+  const runPhase = busy ? turnActive.phase : null
   // 当前回合的重试读数（`retry` 事件，**最后一条**）。
   //
   // 为什么只存一条而不进 blocks：重试是「当前状态」而不是历史。重放/重连时把 6 条
   // 旧重试都画出来，用户会以为任务在反复失败，而实际有意义的只有最后一条。
-  const [runRetry, setRunRetry] = useState(null)
-  // 重试等待的**截止时刻**（毫秒）。
   //
-  // 为何要单独一个 ref：下面的 fallback tick 在「3s 无事件」时会把阶段强制改成
-  // thinking/tool——而重试等待本来就是长时间无事件（阶梯最大 300s），
-  // 不挡一下的话「正在等待重试」会在 3 秒后被改写成「正在思考」，
-  // 用户看到的是一个永远不动的旧相位。
-  const retryUntilRef = useRef(0)
+  // 到期时刻是**绝对**时刻（事件自带的 `next_at`），不是「到达时刻 + `delay_ms`」：
+  // 重放是 `since=0` 全量（切会话 / F5 / 断线重连），按相对时长推算就会让一条早已
+  // 过去的历史事件凭空造出一个未来（阶梯末档 300s）——那正是「切到别的会话还在说
+  // 正在重试」的成因。判据唯一实现在 `retryStatus.js::retryWaiting`。
+  const runRetry = turnActive.retry
+  // 只读回退标记（`run.mode === 'plan'`）：**提交后的回显**，唯一来源是后端返回的
+  // `run.mode`——那里已经不提供「只读」这个可选项。它属于这一条回合，所以和
+  // busy/阶段一样收进回合视图（以前是独立 state，切会话的三个路径各写一遍复位，
+  // 漏一处就在新会话里对另一条任务谎称「这条不会改文件」）。
+  const activePlan = turnActive.plan
+  // 回合视图的最新值镜像（SSE 回调 / 定时器里读它，避免闭包旧值）。
+  const turnNow = () => turn.ref.current
+  // 下列四个 setter 保留旧签名（30+ 调用点不必跟着改），但它们**只经** useTurnView
+  // 写入，且一律带回合归属：不属于当前回合会话的写被 `reduceTurnView` 丢弃。
+  // 只读回退标记的写入点（`run.mode === 'plan'`）同理——它属于这一条回合。
+  function setActivePlan(v) {
+    const sid = turnNow().sessionId
+    if (sid) turn.patch(sid, { plan: !!v })
+  }
+  function setBusy(v) {
+    const sid = turnNow().sessionId
+    if (sid) turn.patch(sid, { busy: !!v })
+  }
+  function setRunPhase(p) {
+    const sid = turnNow().sessionId
+    if (!sid) return
+    turn.patch(sid, { phase: typeof p === 'function' ? p(turnNow().phase) : p })
+  }
+  function setRunRetry(ev) {
+    const sid = turnNow().sessionId
+    if (sid) turn.patch(sid, { retry: ev })
+  }
   const [queue, setQueue] = useState(EMPTY_QUEUE)
   // 待执行条目的**行内编辑态**：`{ id, text }`（null = 没在编辑）。
   // 只放一条 —— 同时编辑两条待执行任务既无意义，也让「Enter 保存」的归属变得含糊。
@@ -174,9 +214,6 @@ export default function App() {
   // 只靠「切换时清空」挡不住（清空发生在请求之前）。渲染处据此强制只在本会话显示，
   // 与撤销条（`isUndoForSession`）同一手法：归属判据由渲染处自己验，而不是
   // 依赖「每个切换路径都记得清」——那种约定每多一条路径就会漏一次（新建会话漏过、切会话也漏过）。
-  // 只读回合标记：`run.mode === 'plan'` 的回合（工作区目录不存在时后端会强制套用该模式）。
-  // 它是**提交后的回显**，唯一来源是后端返回的 `run.mode`——那里已经不提供「只读」这个可选项。
-  const [activePlan, setActivePlan] = useState(false)
   // 模式系统（多模式）：模式清单 + 当前选中的模式名（'' = 默认全能力）。
   //
   // `modeSel` 只在**会话未锁定**时可改；锁定后恒等于会话记录的模式（作者：后端）。
@@ -362,7 +399,9 @@ export default function App() {
   // 使 React 误判为同一节点而迁移 DOM，把 markdown 子树搬来搬去，表现为输出闪屏。
   // 每回合开始时归零（key 只需在**本列表内**唯一，跨回合不复用即可）。
   const turnKeySeqRef = useRef(0)
-  const busyRef = useRef(false)                        // busy 镜像：定时器回调里读最新值
+  // busy 镜像：定时器回调里读最新值。`busy` 现在是从回合视图派生的
+  // （不归属当前会话即为 false），镜像仍然是「回调里读当下」的唯一入口。
+  const busyRef = useRef(false)
   busyRef.current = busy
   const currentIdRef = useRef(null)                    // 最新 current.id 镜像：流式回调/状态条判定是否仍对应当前会话
   // 最新 current.cwd 镜像：工具清单按工作区标注 enabled/gated，而 8 秒轮询与可见性补刷的
@@ -399,7 +438,6 @@ export default function App() {
   // 直接当 value 会得到一个「与任何 option 都不匹配」的控件（界面静默显示第一项）。
   const modeCur = selectValueFor(modes, effectiveMode)
 
-  const turnSessionIdRef = useRef(null)                // 当前回合所属会话：切换会话后不再污染旧会话状态/视图
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
   const sessionEpochRef = useRef(0)                    // 会话代际：切换/新建/删除会话时递增；异步回调捕获发起时代际，过期即丢弃（会话隔离守卫）
   const lastEventAtRef = useRef(0)                     // 最近一次收到 SSE 事件的时间戳（delta/usage/tool_start 等）
@@ -541,16 +579,23 @@ export default function App() {
   // （长 wait_task 期间事件日志本来就不增长），若每拍都发就是每秒一次无谓请求，
   // 长任务下会累积成上万次。每次核对后把时钟推到现在，即「至多每 N 秒一次」。
   useEffect(() => {
-    if (!busy) { setRunPhase(null); setRunRetry(null); retryUntilRef.current = 0; return }
+    if (!busy) return
     const tick = () => {
-      if (!busyRef.current) return
-      if (turnSessionIdRef.current !== currentIdRef.current) return
+      const tv = turnNow()
+      if (!tv.busy) return
+      // 归属判据（唯一实现）：阶段校正只对**当前会话的**回合生效。
+      if (!belongsToSession(tv, currentIdRef.current)) return
       if (pageHiddenRef.current) return   // 页面隐藏：不空转，重新可见时由 watchVisibility 一次性补齐
       const idleMs = Date.now() - lastEventAtRef.current
       // 重试等待期内阶段就是 retrying：此时无事件是**正常**的（阶梯最长 300s），
       // 不挡一下的话「正在等待重试」会在 3 秒后被改写成「正在思考」，
       // 用户看到的是一个永远不动的旧相位。
-      if (retryUntilRef.current && Date.now() < retryUntilRef.current) {
+      //
+      // 判据是**绝对**到期时刻（事件自带的 `next_at`，见 `retryStatus.js::retryWaiting`）：
+      // 重放到一条早已过去的历史重试事件时它为假，阶段交回后端 `phase`。旧实现按
+      // 「到达时刻 + `delay_ms`」推算，于是 5 分钟前的一条历史事件会让界面在接下来
+      // 300s 里坚持说「正在等待重试」——用户报的「重试显示跨会话」正是它。
+      if (retryWaiting(tv.retry, Date.now())) {
         setRunPhase((prev) => (prev === 'retrying' ? prev : 'retrying'))
       } else if (idleMs > 3000) {
         // 仅在真正变化时 setState：`setRunPhase` 传同值虽会被 React 短路，
@@ -1522,7 +1567,7 @@ export default function App() {
       if (latest?.id !== activeRunRef.current) return
       const running = isRunActive(latest.status)
       if (running) {
-        if (!busyRef.current || turnSessionIdRef.current !== sid) return   // 不接管当前视图
+        if (!busyRef.current || !belongsToSession(turnNow(), sid)) return   // 不接管当前视图
         // 落后判定见 connectivity.js::isViewStale —— 必须比对 seq，不能只看 streamClosed
         // （移动端掐断 TCP 时浏览器可能不触发 onerror，流会静默挂起）
         const stale = isViewStale({
@@ -1542,7 +1587,7 @@ export default function App() {
       //   若是 done/error/cancelled，则只是本端漏收了终态事件 → 静默统一收尾即可。
       // - !streamKnown：这条 run 从未被本端订阅（另一窗口/重启前的历史）→ 不该弹任何错误，
       //   直接把结果呈现出来。
-      const streamKnown = busyRef.current && turnSessionIdRef.current === sid
+      const streamKnown = busyRef.current && belongsToSession(turnNow(), sid)
       switch (classifyRunStatus(latest.status, streamKnown)) {
         case 'interrupted':
           // 强调：这是**业务状态**（任务真的没做完），不是失联，不自动消失
@@ -1609,9 +1654,13 @@ export default function App() {
   function adoptStartedRun(s) {
     const sid = s?.id
     if (!sid) return
-    // 先**同步**置忙：首轮 run 已由后端建好，事件流到达前不让界面误判为空闲
+    // 先**同步**建回合：首轮 run 已由后端建好，事件流到达前不让界面误判为空闲
     // （也顺带挡住列表轮询的重复接管——它只在 busy=false 时动手）。
-    setBusy(true)
+    //
+    // 用 `turn.begin` 而不是旧的一行 `setBusy(true)`：后者不设归属，于是
+    // `phaseActive`（要求归属相符）在 goal 首轮期间恒为假——阶段条与重试文案
+    // 一律不显示，直到 `restoreRun` 补上归属。
+    turn.begin(sid)
     const epoch = sessionEpochRef.current
     Promise.all([
       getActiveRun(sid),
@@ -1627,14 +1676,14 @@ export default function App() {
           return
         }
         // 目标极快就结束（秒级任务）：没有可订阅的流，直接按 DB 重建并复位
-        setBusy(false)
+        turn.clearIf(sid)
         reloadSessionMessages(sid, epoch, run)
       })
       .catch((e) => {
         if (sessionEpochRef.current !== epoch) return
         // 拉不到（重启窗口 / 失联）：目标已在后端开启，交回列表轮询接管。
         // **绝不能**让 busy 停在 true —— 那正是「永久空态」的成因。
-        setBusy(false)
+        turn.clearIf(sid)
         handleErr(e)
       })
   }
@@ -1646,21 +1695,25 @@ export default function App() {
     const turnId = Date.now()
     const turnNo = ++turnNoRef.current
     const myEpoch = sessionEpochRef.current   // 会话代际：恢复过程中若又切走会话，过期事件不得再触碰视图
-    turnSessionIdRef.current = s.id
     const initialAssistantId = `r-${turnId}-init`
     turnRef.current = { assistantId: initialAssistantId }
     turnKeySeqRef.current = 0     // 恢复运行中任务：key 序号归零（重放会重建本轮工具行）
     activeRunRef.current = run.id
-    // 刷新/切回会话时按 run.mode 复原只读标记（标记的权威来源始终是后端，不是本地开关）。
-    setActivePlan(run.mode === 'plan')
     lastEventAtRef.current = Date.now()
     runningToolsRef.current = 0
     finalTextRef.current = null   // 恢复运行中任务：等 done 事件重新登记权威全文
     resetTypewriter()
     resetBlocks()   // 恢复运行中任务：清掉遗留 blocks，随后由事件重放（seq 0 起）重建本轮 blocks
     replayingRunRef.current = true
-    setRunPhase(run.phase === 'tool' || run.phase === 'subagent' ? run.phase : 'thinking')
-    setBusy(true)
+    // 阶段以后端 `run.phase` 为准（恢复的是后端事实，不是本地事件重建）。
+    //
+    // `retrying` 必须原样保留：旧实现只认 tool/subagent，其余一律落成 thinking，
+    // 于是「真在等重试时按 F5 / 切回来反而显示正在思考」——而「历史重试被当成现在」
+    // 是同一处判据的另一半（见 `retryStatus.js::retryWaiting`）。两者一起修才算修好。
+    const restoredPhase = run.phase === 'tool' || run.phase === 'subagent' || run.phase === 'retrying'
+      ? run.phase
+      : 'thinking'
+    turn.begin(s.id, { phase: restoredPhase, plan: run.mode === 'plan' })
     // 先一次性显示已落库历史，再把当前运行回合的输出接在末尾。
     // 不重复插入 user：任务提交时用户消息通常已经落库。
     const hasRunUser = history.some((m) => m.role === 'user' && m.content === run.user_content)
@@ -1743,13 +1796,14 @@ export default function App() {
     localStorage.setItem('coder:session', s.id) // 记住当前会话：F5 后自动回来并恢复运行中任务
     // 切会话先清 token 面板，再从后端拉历史汇总（含最近一次 prompt_tokens 作为"当前上下文占用"）
     setSessionTokens(emptyTokens())
-    // 切走后旧回合不再影响新会话视图；新会话自身无在途回合 → 复位 busy/反馈
-    setRunPhase(null)
-    setActivePlan(false)   // 切会话：只读标记属于「这一条在跑的回合」，不跟随到新会话
+    // 切走后旧回合不再影响新会话视图：**整份**回合视图清空（连同归属）。
+    // 新会话本身若有在跑的 run，由下面的 `restoreRun` 重新 begin。
+    // 这里不再逐项 `setRunPhase(null)` / `setBusy(false)`：散装复位正是漏项的来源
+    // （重试读数就没有对应的那一行，于是它活过了切会话）。
+    turn.clear()
     setUndoInfo(null)      // 撤销入口同理：它绑定的是上一个 run，跨会话留着等于挂错目标
     setUndoNote('')
     setUndoOpen(false)
-    setBusy(false)
     setQueue(EMPTY_QUEUE)   // 切会话先清空队列面板，随后按**目标会话**拉取
     setQueueEdit(null)      // 行内编辑态属于刚离开的那条条目，随队列一并收起
     refreshQueue(s.id)   // 必须显式传 s.id：此刻 currentIdRef 还是上一个会话的 id
@@ -1819,7 +1873,8 @@ export default function App() {
       localStorage.setItem('coder:session', s.id)
       // 递增回合代际：旧回合的 SSE 回调（已入 promise 链）此后一律被 handleRunEvent 丢弃
       turnNoRef.current += 1
-      turnSessionIdRef.current = null
+      // 回合视图整份清空（含归属）：旧回合的 busy/阶段/重试读数不得漏进新会话视图。
+      turn.clear()
       turnRef.current = { assistantId: null }
       activeRunRef.current = null
       cancelRequestedRef.current = false
@@ -1834,10 +1889,6 @@ export default function App() {
       // 否则新会话里会留着刚离开的那个项目的「可用」结论（用户报的「新对话里有其他工作区的残留信息」）。
       resetWorkspaceScopedView()
       refreshToolsForSession(s, myEpoch)
-      setBusy(false); setRunPhase(null)
-      // 与 openSession 对齐：只读标记属于「上一条在跑的回合」，不跟随到新会话。
-      // 漏复位时，发送新任务到 POST 返回的窗口内 planActive 会误亮只读标记。
-      setActivePlan(false)
       setSessionTokens(emptyTokens())
       // 撤销条 / 撤销结果说明 / 排队面板都是**会话级**的：新建会话必须复位，
       // 否则空会话里会挂着上一个会话的撤销入口（按下覆盖的是别人任务改过的文件）。
@@ -1877,9 +1928,9 @@ export default function App() {
     closeRunSub()
     delete draftsRef.current[sessionId]  // 会话没了，草稿不再有归属
     turnNoRef.current += 1               // 回合代际递增：旧回合收尾不得再触碰视图
-    turnSessionIdRef.current = null
+    turn.clear()                         // 连同归属一并清：不得留下任何「属于已删会话」的读数
     resetTypewriter(); resetBlocks()
-    setCurrent(null); setMessages([]); setBusy(false); setRunPhase(null)
+    setCurrent(null); setMessages([])
     restoreDraft(null)                   // 输入区清空（当前已无会话）
     setUndoInfo(null); setUndoNote(''); setUndoOpen(false)
     setQueueEdit(null)                   // 会话没了：行内编辑态失去归属
@@ -2042,10 +2093,9 @@ export default function App() {
     // 用户无法区分「在等上游」与「卡死了」。
     if (ev.type === 'retry') {
       lastEventAtRef.current = Date.now()
+      // 等待到期时刻是**绝对**的（事件自带 `next_at`）：重放一条历史事件时它已经过去，
+      // 于是不会凭空造出一个「5 分钟后重试」的未来。判据见 retryStatus.js::retryWaiting。
       setRunRetry(ev)
-      // 截止时刻按事件自带的 delay_ms 算：它是后端真会等的时长（已含上游建议与封顶），
-      // 不在这里二次推算，避免两份判据漂移。
-      retryUntilRef.current = Date.now() + Math.max(0, Number(ev.delay_ms) || 0)
       setRunPhase('retrying')
       return
     }
@@ -2072,7 +2122,8 @@ export default function App() {
     // （它们尚未入库，refetch 拿不到），新列表打头。
     if (ev.type === 'compacted') {
       lastEventAtRef.current = Date.now()
-      const sid = turnSessionIdRef.current
+      // 归属来自回合视图本身（事件已过两道代际守卫，它就是本回合的会话）。
+      const sid = turnNow().sessionId
       if (sid) {
         // 压缩落地后重拉：同样只取可见上下文（默认 false），被取代行不进入列表。
         getMessages(sid).then((page) => {
@@ -2091,7 +2142,7 @@ export default function App() {
     // （实测：「工作区上下文」这部分 UI 从不主动出现）。
     if (ev.type === 'context_injected') {
       lastEventAtRef.current = Date.now()
-      const sid = turnSessionIdRef.current
+      const sid = turnNow().sessionId
       if (sid) {
         getMessages(sid).then((page) => {
           if (sessionEpochRef.current !== epoch || turnNoRef.current !== turnNo) return
@@ -2187,16 +2238,16 @@ export default function App() {
     if (epoch != null && sessionEpochRef.current !== epoch) return
     replayingRunRef.current = false
     const isLastTurn = turnNoRef.current === turnNo
-    const wasCurrentSession = turnSessionIdRef.current === sid
+    const wasCurrentSession = belongsToSession(turnNow(), sid)
     // done/error/cancelled 是事件流终点：先立即提交打字机剩余文本，再复位执行状态。
     // 直接 flush 掉队列：既不丢弃剩余文本，也不按逐字速度继续拖延收尾。
     flushTypewriter()
     runningToolsRef.current = 0
-    if (isLastTurn) turnSessionIdRef.current = null
+    // 收尾只清**自己那条**归属：期间若已 begin 了新回合（会话没变），其读数不得被抹掉。
+    // 归属判据在 `useTurnView.js::belongsToSession`（唯一实现），这里只调它。
+    if (isLastTurn) turn.clearIf(sid)
     if (isLastTurn && wasCurrentSession) {
       // 本回合仍是当前会话 → 复位视图并以后端 DB 权威汇总刷新 token 面板
-      setRunPhase(null)
-      setBusy(false)
       const assistantId = turnRef.current.assistantId
       turnRef.current = { assistantId: null }
       // 快照入口要在 activeRunRef 被清空**之前**取走 run id：终态之后才谈得上撤销，
@@ -2369,7 +2420,7 @@ export default function App() {
     cancelRequestedRef.current = false
     replayingRunRef.current = false
     const { contentWithRefs, images: pendingImages } = composeContent()
-    setInput(''); setImages([]); setPastes([]); setBusy(true); clearNotice(); setMention(null)
+    setInput(''); setImages([]); setPastes([]); clearNotice(); setMention(null)
     // 同步清空当前会话草稿（发送后输入区状态即草稿状态，避免切走再回来又冒出已发送内容）
     if (current.id) delete draftsRef.current[current.id]
     lastEventAtRef.current = Date.now()
@@ -2378,15 +2429,16 @@ export default function App() {
     const turnId = Date.now()
     const turnNo = ++turnNoRef.current
     const myEpoch = sessionEpochRef.current   // 会话代际：提交期间切走会话即丢弃后续事件
-    turnSessionIdRef.current = current.id
+    // 新回合：一次写入「归属 + 在跑 + 阶段」——三者以前是三个独立 state/ref，
+    // 漏写任何一个都会让阶段条 / 停止按钮 / 重试文案对不上账。
+    // 只读标记等 `run.mode` 到手后再点亮（权威来源始终是后端，见下方 setActivePlan）。
+    turn.begin(current.id, { phase: 'thinking' })
     const initialAssistantId = `a-${turnId}-init`
     turnRef.current = { assistantId: initialAssistantId }
     finalTextRef.current = null   // 新回合：清掉上一轮遗留的权威全文，避免误用
     turnKeySeqRef.current = 0     // 新回合：key 序号归零（本回合内唯一即可）
     // 新回合：清掉上一回合的「提问提示音已响过」记录（长跑下它是长期存活集合，必须有清理路径）。
     seenAskCallsRef.current.clear()
-    setRunPhase('thinking')
-    // 标记等 `run.mode` 到手后再点亮（权威来源始终是后端，见下方 `setActivePlan(run.mode === 'plan')`）。
     setUndoInfo(null)
     setUndoNote('')
     setUndoOpen(false)
@@ -2409,7 +2461,9 @@ export default function App() {
       if (msg.includes('已有任务在运行')) {
         try {
           await queueChat(current.id, contentWithRefs, pendingImages, modePayloadValue)
-          setRunPhase(null); setBusy(true)   // 本会话仍在跑（当前任务），只是新增了一条排队任务
+          // 本会话仍在跑（当前任务），只是新增了一条排队任务：只改阶段，归属与 busy 不变。
+          // （这里是**同一会话**内的一次 patch，不是新回合，所以不能用 begin。）
+          turn.patch(current.id, { phase: null })
           turnRef.current = { assistantId: null }
           // 乐观气泡撤下（排队的任务尚未开始，开始时会由 SSE/恢复流程重建）；
           // 反馈由下方队列面板给出（条目立刻出现），不再另设提示条。
@@ -2424,7 +2478,9 @@ export default function App() {
         // 注意：失联时用户输入已从输入框清空，下面会把内容回填回去，避免白打一行字。
         handleErr(e)
       }
-      setRunPhase(null); setBusy(false)
+      // 提交失败：整份清掉本回合视图（归属一并清）——不能只清阶段，
+      // 否则「没提交成功的回合」会留下 busy=true，发送按钮再也不亮。
+      turn.clear()
       turnRef.current = { assistantId: null }
       // 撤下两条乐观气泡（用户提问 + 空 assistant）：提交没成功就是没发生，
       // 只置 streaming:false 会让一条没有回答的用户提问挂在消息流里（F5 后消失，
@@ -2552,7 +2608,7 @@ export default function App() {
   async function handleStop() {
     // 先记录意图，再发送协作式取消；覆盖 POST /api/chat 尚未返回的竞态窗口。
     cancelRequestedRef.current = true
-    const sid = current.id || turnSessionIdRef.current
+    const sid = current.id || turnNow().sessionId
     let runId = activeRunRef.current
     // 兜底解析：`activeRunRef` 为空（openSession 恢复窗口 / 409 排队分支 / run 已被清理）
     // 时不能静默什么都不做——那正是「点了停止没反应」的成因之一。改向后端要权威 run id。
@@ -2583,7 +2639,8 @@ export default function App() {
       setNotice(`停止请求发送失败：${String(e.message || e)}`)
       return
     }
-    setBusy(false) // 协作式取消已送达；最终由 handleRunEnd 确认
+    // 协作式取消已送达；最终由 handleRunEnd 确认。
+    setBusy(false)
   }
 
   /// 运行中插入消息（任务纠偏/补充）：把输入并入当前任务，不打断正在生成的一轮。
@@ -3152,22 +3209,20 @@ export default function App() {
   // 窄屏判据（手机）：只服务于**换文案**这类 CSS 管不到的地方（输入区占位提示）。
   const narrowScreen = useNarrowScreen()
 
-  // 当前回合活跃气泡是否为空（无文字在流）：状态条仅在此情况下显示
-  // busy 与 runPhase 均对应当前会话（回合已切走则清零）
-  const phaseActive = busy && turnSessionIdRef.current === currentIdRef.current ? runPhase : null
+  // —— 以下四项的归属判据已在上面收进回合视图，这里不再重复判定 ——
+  const phaseActive = busy ? runPhase : null
   // 目标卡上重试行的分母：来自设置（后端解析/钳制后才生效，这里只是展示）。
   // 读不到（旧服务 / 未加载）→ 不传，卡片就只说「第 n 次」而不编分母。
   const goalRetryMax = Number(settings?.goal_retry_attempts) > 0
     ? Number(settings.goal_retry_attempts)
     : undefined
-  // 阶段条的详细文案（仅重试阶段用）：只在本回合属于当前会话时才给，
-  // 与 `phaseActive` 同一个归属判据——否则切走会话后仍会说另一个会话在重试。
-  const phaseRetryText = phaseActive === 'retrying'
-    ? retryChipText(runRetry)
-    : null
-  // 只读标记同样要「只对应当前会话」：切走会话后 busy 会复位，但标记若残留
-  // 就等于对另一个会话谎称「这条不会改文件」。
-  const planActive = !!(busy && activePlan && turnSessionIdRef.current === currentIdRef.current)
+  // 阶段条的详细读数（仅重试阶段用）：`runRetry` 取自本会话的回合视图，
+  // 剩余时长由 `WorkChip` 按事件的**绝对**到期时刻逐秒推进（重放也说得准）。
+  // 这里只传整条事件、不算文案：算了就只在渲染那一刻对，重试等待期没有 re-render。
+  const retryReading = phaseActive === 'retrying' ? runRetry : null
+  // 只读标记同样只对应当前会话：`busy` 已是当前会话的判据，`activePlan` 由本回合
+  // 的 `run.mode` 写入（切换会话时随视图一起清）。
+  const planActive = !!(busy && activePlan)
   const activeEmpty = !!(turnRef.current.assistantId &&
     !(messages.find((m) => m.id === turnRef.current.assistantId)?.content || '').trim())
 
@@ -3386,7 +3441,7 @@ export default function App() {
               blocks={blocks}
               bottomRef={bottomRef}
               phaseActive={phaseActive}
-              retryText={phaseRetryText}
+              retry={retryReading}
               activeEmpty={activeEmpty}
               planActive={planActive}
               wsMissing={wsMissing}

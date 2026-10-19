@@ -4411,6 +4411,17 @@ async fn 重试期间向前端发出retry事件并最终成功() {
         v["delay_ms"], 7000,
         "上游 Retry-After=7s 大于首档 3s，界面上的倒计时必须是 7s"
     );
+    // 绝对到期时刻：前端只用它判断「还在等吗」。缺了它，前端只能按
+    // 「现在 + delay_ms」推算——而重放历史事件时那就是一个凭空的未来。
+    let next_at = v["next_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("retry 事件必须带绝对到期时刻 next_at：{v}"));
+    let secs = crate::clock::secs_since(next_at)
+        .unwrap_or_else(|| panic!("next_at 必须是可解析的 RFC3339：{next_at}"));
+    assert!(
+        (-10..=0).contains(&secs),
+        "next_at 应约等于 now+7s（实测 {secs}s，负数为未来）: {next_at}"
+    );
     assert_eq!(v["kind"], "rate_limit", "前端按这个值选文案");
     assert!(
         v["message"].as_str().is_some_and(|m| m.contains("429")),

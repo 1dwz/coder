@@ -235,14 +235,17 @@ t('【P1】/goal 首轮 run 必须被认领并订阅（否则界面永久停在�
   assert.match(body, /getActiveRun\(/, '必须向后端取权威 active-run（拿 run.id）')
   assert.match(body, /restoreRun\(/, '必须走 restoreRun（与「切到运行中会话」同一条恢复路径，含 since=0 重放）')
   assert.match(body, /reloadSessionMessages\(/, '极快结束的目标没有可订阅的流 → 必须按 DB 重建')
-  // ⚠ 必须**切出 catch 段**再判：函数里有两处 `setBusy(false)`（成功但已终态那条也在内），
-  // 只对整段 body 判会漏掉「失败路径不复位 busy」这种破坏 —— 实测过的假绿。
+  // ⚠ 必须**切出 catch 段**再判：函数里有两处复位（成功但已终态那条也在内），
+  // 只对整段 body 判会漏掉「失败路径不复位」这种破坏 —— 实测过的假绿。
+  //
+  // 复位的形态在 2026-10-19 改成 `turn.clearIf(sid)`（回合视图带归属，busy 由它派生）：
+  // 断言因此钉「catch 段里必须有一条清掉本回合归属/读数的调用」，而不是某个 setter 名。
   const catchAt = body.indexOf('.catch(')
   assert.ok(catchAt > 0, 'adoptStartedRun 必须有拉取失败的 catch 分支')
   assert.match(
     body.slice(catchAt),
-    /setBusy\(false\)/,
-    '拉取失败必须复位 busy，否则列表轮询永远接管不了（死锁）',
+    /turn\.(clearIf|clear)\(/,
+    '拉取失败必须复位回合视图（否则 busy 停在 true，列表轮询永远接管不了）',
   )
 
   // ② 每个开启入口都要认领
@@ -652,17 +655,44 @@ t('【P1】阶段条必须显示重试的具体次数（旧实现重试期没有
   const app = stripComments(readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'))
   assert.match(app, /if \(ev\.type === 'retry'\)/, '事件分发必须接住 retry')
   assert.match(app, /setRunPhase\('retrying'\)/, '收到 retry 必须把阶段推过去')
-  assert.match(app, /retryUntilRef\.current = Date\.now\(\) \+ /, '必须记下截止时刻（否则 fallback tick 会立刻改写阶段）')
+  // 读数整条存下（含后端给的**绝对**到期时刻 `next_at`）。
+  //
+  // 这条断言原本钉的是 `retryUntilRef.current = Date.now() + delay_ms`——那正是
+  // 2026-10-19 用户报「重试显示跨会话」的根因：重放是 `since=0` 全量，历史事件按
+  // 「到达时刻 + 相对时长」推算就会凭空造出一个未来（末档 300s）。现在改钉**反面**：
+  // 根本不许出现这种推算，等待判据只能读事件自带的绝对时刻。
+  assert.match(app, /setRunRetry\(ev\)/, '必须记下整条读数（含绝对到期时刻 next_at）')
+  assert.ok(
+    !/Date\.now\(\)\s*\+\s*Math\.max\(0,\s*Number\(ev\.delay_ms\)/.test(app),
+    '不得用「到达时刻 + delay_ms」推算到期（重放会造出未来 → 跨会话显示正在重试）',
+  )
   assert.match(
     app,
-    /if \(retryUntilRef\.current && Date\.now\(\) < retryUntilRef\.current\)/,
-    '兜底 tick 必须避让重试等待期（否则 3s 后就被改成「正在思考」）',
+    /if \(retryWaiting\(tv\.retry, Date\.now\(\)\)\)/,
+    '兜底 tick 必须避让重试等待期（否则 3s 后就被改成「正在思考」），且判据是绝对到期时刻',
   )
   const chip = stripComments(readFileSync(new URL('./settingsCards.jsx', import.meta.url), 'utf8'))
   assert.match(chip, /retrying: '[^']+'/, 'PHASE_LABEL 必须有 retrying（不得自造第二份枚举）')
-  assert.match(chip, /WorkChip\(\{ phase, visible, retryText \}\)/, '阶段条必须能接收详细文案')
+  // 阶段条收的是**整条读数**而不是算好的文案：剩余时长必须逐秒推进，而重试等待期
+  // 没有事件、没有其它 state 变化——文案若只在宿主渲染时算一次，就会永远停在
+  // 「5s 后重试」那一句（过几分钟还这么写就是假话）。所以计时要跟着组件走。
+  assert.match(
+    chip,
+    /WorkChip\(\{ phase, visible, retry \}\)/,
+    '阶段条必须接收重试读数（含绝对到期时刻），不得只收一段算好的文案',
+  )
+  assert.match(chip, /retryChipText\(retry, nowMs\)/, '阶段条必须按当下时间算剩余时长')
+  assert.match(
+    chip,
+    /setInterval\(\(\) => setNowMs\(Date\.now\(\)\), 1000\)/,
+    '倒计时必须自己每秒推（否则重试等待期界面上那句「5s 后重试」永远不变）',
+  )
   const thread = stripComments(readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8'))
-  assert.match(thread, /<WorkChip phase=\{phaseActive\} visible=\{activeEmpty\} retryText=\{retryText\} \/>/, '线程区必须把文案传给阶段条')
+  assert.match(
+    thread,
+    /<WorkChip phase=\{phaseActive\} visible=\{activeEmpty\} retry=\{retry\} \/>/,
+    '线程区必须把重试读数传给阶段条',
+  )
   // 侧栏同一张枚举
   const side = stripComments(readFileSync(new URL('./sidebar.jsx', import.meta.url), 'utf8'))
   assert.match(side, /retrying: '[^']+'/, '侧栏相位文案必须含 retrying')

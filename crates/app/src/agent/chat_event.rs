@@ -100,8 +100,16 @@ pub enum ChatEvent {
         attempt: u32,
         /// 重试次数上限
         max_attempts: u32,
-        /// 本次将等待的毫秒数
+        /// 本次将等待的毫秒数（**只用于文案**「5s 后重试」）
         delay_ms: u64,
+        /// 等待的**绝对**到期时刻（RFC3339，与 `goals.next_retry_at` 同口径）。
+        ///
+        /// 为什么必须有绝对时刻：`delay_ms` 是相对量，而前端拿到它时早已不是
+        /// 发生时刻——`run_events` 会重放（切会话、断线重连、F5 都是 `since=0`），
+        /// 重放到的**历史** retry 事件若被前端按「现在 + delay_ms」推算，就会
+        /// 凭空造出一个未来（阶梯末档 300s），表现为「切到别的会话还在说正在重试」。
+        /// 绝对时刻在重放里天然过期，推算不出未来。
+        next_at: String,
         /// 错误种类短名（`rate_limit` / `server` / `timeout` / `network` / `incomplete`），
         /// 取值与 `LlmError::kind` 一一对应，前端按值映射文案
         kind: String,

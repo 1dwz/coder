@@ -171,9 +171,14 @@ try {
   await sleep(1500)
   const nav2 = await navOf()
   const badgeOf = (arr, label) => arr.find((x) => x.label === label)?.badge
-  check('徽标：模型 8 / MCP 6 / 插件 0',
-    badgeOf(nav2, '模型') === '8' && badgeOf(nav2, 'MCP 服务器') === '6' && badgeOf(nav2, '工具插件') === '0',
-    nav2.map((n) => `${n.label}:${n.badge}`).join(' '))
+  // 徽标 = 本机**数据量**（模型库条数 / MCP server 数 / 插件数），会随用户配置变化，
+  // 所以这里判的是「结构」而不是某个具体数字：三枚徽标都必须在、且是数字。
+  // （旧版写死 `模型 8` 之后加一个模型就让整条真实界面验收变红——判据比数据还脆。）
+  const badgeShape = ['模型', 'MCP 服务器', '工具插件']
+    .map((label) => [label, badgeOf(nav2, label)])
+  check('徽标：模型 / MCP / 插件三枚都在且为数字',
+    badgeShape.every(([, b]) => /^\d+$/.test(String(b ?? ''))),
+    badgeShape.map(([l, b]) => `${l}:${b}`).join(' '))
 
   const openTab = async (label) => {
     await evaluate(`(() => {
@@ -211,10 +216,13 @@ try {
       numberInputs: p ? p.querySelectorAll('input[type=number]').length : 0,
     });
   })()`))
-  // 该分区 2026-10-15 抽成 settingsGoal.jsx：四个数字输入必须都在，且文案逐字不变
-  check('提问与目标：四个数字输入', goalPanel.numberInputs === 4, `numberInputs=${goalPanel.numberInputs}`)
+  // 该分区 2026-10-15 抽成 settingsGoal.jsx：数字输入必须都在，且文案逐字不变。
+  // 数量判据用「≥5」而不是「==4」：`goal_retry_attempts`（2026-10-19 新增轮级失败重试）
+  // 是第五个输入框，把数量写死会随每次新增设置项误报。
+  check('提问与目标：数字输入至少五个（含轮级重试次数）',
+    goalPanel.numberInputs >= 5, `numberInputs=${goalPanel.numberInputs}`)
   for (const s of ['普通对话：提问超时（秒）', '长期目标：轮数上限', '长期目标：提问超时（秒）',
-    '长期目标：token 预算']) {
+    '长期目标：token 预算', '长期目标：轮级失败重试次数']) {
     check(`提问与目标文案「${s}」`, goalPanel.text.includes(s))
   }
   // 「无 markdown 记号」的**渲染侧**证据：用户看到的正文里不得有字面 ** 或反引号

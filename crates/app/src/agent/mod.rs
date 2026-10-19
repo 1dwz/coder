@@ -2221,6 +2221,8 @@ async fn stream_round(
                 attempt: n.attempt,
                 max_attempts: n.max_attempts,
                 delay_ms: n.delay_secs.saturating_mul(1000),
+                // 绝对到期时刻：前端只用它判断「还在等吗」，重放时算不出未来。
+                next_at: crate::clock::now_rfc3339_after_secs(n.delay_secs),
                 kind: n.kind.to_string(),
                 message: n.message.clone(),
             });

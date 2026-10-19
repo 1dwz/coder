@@ -47,26 +47,72 @@ export function formatWait(ms) {
 }
 
 /**
+ * 重试等待的**绝对**截止时刻（毫秒）。
+ *
+ * 唯一来源是事件自带的 `next_at`（后端 `ChatEvent::Retry`，与 `goals.next_retry_at`
+ * 同口径的 RFC3339）。**不得**用「现在 + `delay_ms`」推算：`run_events` 会重放
+ * （切会话 / 断线重连 / F5 都是 `since=0`），历史事件按到达时刻加相对时长就会
+ * 凭空造出一个未来（阶梯末档 300s）——表现是「切到别的会话仍在说正在重试」。
+ *
+ * @returns {number} 毫秒时间戳；`0` = 无法解析（旧事件 / 脏数据）→ 调用方**不 arm**
+ *   阶段，而不是猜一个时长。
+ */
+export function retryDeadline(retry) {
+  const at = Date.parse(String(retry?.next_at || ''))
+  return Number.isFinite(at) ? at : 0
+}
+
+/**
+ * 本条重试读数**现在是否仍在等待期内**。
+ *
+ * 阶段条要不要显示「等待重试」只看这一处判据（`App` 的 1s tick 与文案共用）。
+ * 重放到一条早已过去的 retry 事件 → `false`，阶段交给后端 `run.phase`。
+ */
+export function retryWaiting(retry, nowMs) {
+  const at = retryDeadline(retry)
+  return at > 0 && at > Number(nowMs || 0)
+}
+
+/**
+ * 还要等多久（毫秒）。有绝对时刻就用它算剩余，没有才回落到 `delay_ms`
+ * （旧事件兼容：它至少是事件发生时的真实等待，不会被重放放大）。
+ */
+function retryRemainingMs(retry, nowMs) {
+  const at = retryDeadline(retry)
+  if (at) return Math.max(0, at - Number(nowMs || 0))
+  return Math.max(0, Number(retry?.delay_ms) || 0)
+}
+
+/**
  * 阶段条上的一句话：「⟳ 第 2/6 次重试，5s 后重试（请求频率受限）」。
  *
- * @param {{attempt?:number, max_attempts?:number, delay_ms?:number, kind?:string}|null} retry
+ * @param {{attempt?:number, max_attempts?:number, delay_ms?:number, next_at?:string, kind?:string}|null} retry
  *   `retry` 事件（或重放解出来的等价对象）里的字段。
+ * @param {number} [nowMs] 当前时间（毫秒）；有 `next_at` 时用它算剩余，重放也说得准。
  * @returns {string|null} 无重试信息时返回 `null`（调用方据此保留原阶段文案）
  *
  * 为什么 `attempt`/`max_attempts` 缺一个就不显示：单侧缺失会写出「第 2/ 次重试」
  * 这种残句。宁可退化成「正在等待重试」，也不要显示一句半截话。
  */
-export function retryChipText(retry) {
+export function retryChipText(retry, nowMs) {
   if (!retry) return null
   const attempt = Number(retry.attempt)
   const max = Number(retry.max_attempts)
   const reason = retryKindLabel(retry.kind)
-  const wait = formatWait(retry.delay_ms)
-  if (!Number.isFinite(attempt) || attempt <= 0 || !Number.isFinite(max) || max <= 0) {
-    return `⟳ 正在等待重试（${reason}）`
+  const remaining = retryRemainingMs(retry, nowMs)
+  // 计数只有**两侧都在**才写成分数：单侧缺失会写出「第 2/ 次重试」这种残句。
+  const n = Number.isFinite(attempt) && attempt > 0 && Number.isFinite(max) && max > 0
+    ? `${attempt}/${max}`
+    : ''
+  // 截止已过（或根本不知道要等多久）：不能说「0s 后重试」——那读起来像卡死。
+  if (remaining <= 0) {
+    return n ? `⟳ 正在重试第 ${n} 次（${reason}）` : `⟳ 正在等待重试（${reason}）`
   }
-  return `⟳ 第 ${attempt}/${max} 次重试，${wait} 后重试（${reason}）`
+  return n
+    ? `⟳ 第 ${n} 次重试，${formatWait(remaining)} 后重试（${reason}）`
+    : `⟳ ${formatWait(remaining)} 后重试（${reason}）`
 }
+
 
 /**
  * 目标卡上的重试行：「⟳ 等待重试（第 3/6 次，剩余 4m12s）」。

@@ -6,11 +6,12 @@
 // 契约：这些组件是**受控展示组件**（busy/回调都由外部传入），
 // 自身只管理「展开/收起」这类局部 UI 状态，便于单独演进。
 
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { IcoChevron } from './icons.jsx'
 import { hasToken, loginUrl } from './lanSettings.js'
 import { qrMatrix, qrPathData } from './qr.js'
 import { storageRows, warnCount } from './storageStats.js'
+import { retryChipText } from './retryStatus.js'
 const PHASE_LABEL = {
   thinking: '正在思考…',
   tool: '工具执行中…',
@@ -21,11 +22,24 @@ const PHASE_LABEL = {
   retrying: '正在等待重试…',
 }
 
-export function WorkChip({ phase, visible, retryText }) {
+export function WorkChip({ phase, visible, retry }) {
+  const retrying = phase === 'retrying' && !!retry
+  // 倒计时要**每秒自己推**：重试等待期没有事件、也没有其它 state 变化，
+  // 文案若只在渲染时算一次，就会永远停在收到事件那一刻的「5s 后重试」
+  // ——过几分钟还这么写就是一句假话（用户会去按停止）。
+  //
+  // 放在这个叶组件里而不是宿主：宿主里有几千行与消息流共用渲染路径，
+  // 每秒 setState 会白跑装饰缓存之外的一大片；这里只重画这一行。
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  useEffect(() => {
+    if (!retrying) return undefined
+    const t = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [retrying])
   if (!phase || !visible) return null
   // 重试时优先显示带次数的完整文案（`retryStatus.js::retryChipText`）：
   // 只说「正在等待重试…」用户不知道要等到什么时候，会去按停止。
-  const text = (phase === 'retrying' && retryText) || PHASE_LABEL[phase] || '工作中…'
+  const text = (retrying && retryChipText(retry, nowMs)) || PHASE_LABEL[phase] || '工作中…'
   return (
     <div className={`work-chip ${phase === 'retrying' ? 'retrying' : ''}`}>
       <span className="work-dots"><i /><i /><i /></span>
