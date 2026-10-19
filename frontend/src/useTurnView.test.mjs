@@ -8,11 +8,13 @@
 //   ① 写必须带 sessionId，归属不符的写被丢弃；
 //   ② 读一律经 `viewFor`，不归属当前会话就是空视图。
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import {
   EMPTY_TURN_VIEW, belongsToSession, viewFor, reduceTurnView,
 } from './useTurnView.js'
 import { runCases } from './testRunner.mjs'
+import { stripNoise } from '../scripts/stripNoise.mjs'
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
@@ -92,6 +94,35 @@ t('未知动作不改状态（防手滑的新 action 静默清空视图）', () 
   const v = reduceTurnView(EMPTY_TURN_VIEW, { type: 'begin', sessionId: 'a', phase: 'tool' })
   assert.equal(reduceTurnView(v, { type: 'oops' }), v)
   assert.equal(reduceTurnView(v, null), v)
+})
+
+t('ref 必须在 dispatch 里前移，且不得在渲染期回写（SSE 首事件的归属判据）', () => {
+  // 这一条守的是 hook 的**副作用时序**，`reduceTurnView` 的纯逻辑测不到：
+  // SSE 回调在 `begin` 之后、下一帧渲染之前就可能到达，它读的是 `ref.current`。
+  //
+  // ① 若 `ref` 只在渲染期同步（`ref.current = view` 那种写法），中间任何一次
+  //    「用旧 view 的重渲染」都会把它拖回上一个会话 → 首个事件把阶段/读数写进
+  //    错误的会话（正是本模块要根除的形态）。
+  // ② 若 `dispatch` 不先判「无变化」，归属不符的写也会触发一次渲染（白跑）。
+  //
+  // 判据扫**剥掉注释与字符串后**的代码（`stripNoise`）：解释性注释里就写着那条
+  // 反面写法（`ref.current = view`），直接扫原文会把「讲清为什么不行」判成「就是不行」
+  // ——这是本仓反复出现的「扫代码还是扫原文」混淆。
+  const src = readFileSync(new URL('./useTurnView.js', import.meta.url), 'utf8')
+  const code = stripNoise(src)
+  assert.match(code, /ref\.current = next/, 'ref 必须在 dispatch 内前移（不是渲染期同步）')
+  assert.match(
+    code,
+    /if \(next === ref\.current\) return/,
+    '无变化的写必须早退（归属不符的写不得触发渲染）',
+  )
+  assert.ok(
+    !/ref\.current = view\b/.test(code),
+    '不得在渲染期把 ref 回写成 view：那会把乐观前移拖回去，首个 SSE 事件就会写错会话',
+  )
+  // 写通道必须**只有** dispatch 一处：任何绕过它直接 setView 的写法都绕过归属判据。
+  const setViews = (code.match(/setView\(/g) || []).length
+  assert.equal(setViews, 1, `setView 只允许出现在 dispatch 内（实为 ${setViews} 处）`)
 })
 
 await runCases(cases)
