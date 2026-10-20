@@ -28,7 +28,7 @@
 - 想知道**能配什么、怎么配** → [`CONFIGURATION.md`](./CONFIGURATION.md)（唯一入口，按 § 分主题）
 - 想知道**代码怎么分层、一次任务怎么跑完、该往哪改** → [`DESIGN-architecture.md`](./DESIGN-architecture.md)（架构总览，**改代码前先读这篇**）
 - 想知道**有哪些运行模式** → `CONFIGURATION.md` 的「运行模式：多模式」一节（§2.9），或 `GET /api/modes`
-- 想知道**内置 spec-kit 快照（规范驱动开发 SDD）怎么用、怎么更新** → `CONFIGURATION.md` §2.9 末节；设计与取舍见 `DESIGN-spec-kit.md`（**默认模式已改为极简三层指令、不再内置该流程**；快照只对指令里引用了 `spec-kit` 的模式生效）
+- 想知道**内置 spec-kit 快照（规范驱动开发 SDD）怎么用、怎么更新** → `CONFIGURATION.md` §2.9 末节；设计与取舍见 `DESIGN-spec-kit.md`（**默认模式已改为三层骨架、不再内置该流程**；快照只对指令里引用了 `spec-kit` 的模式生效）
 - 想知道**人机都能触发的命令（/命令名 / `use_command`）怎么用、怎么自己加** → `CONFIGURATION.md` §5.5；设计与取舍见 `DESIGN-commands.md`
 - 想知道**本仓某个特性当时要做什么 / 怎么验收的** → `.coder/memory/` 里对应主题文件（`specs/` 已不再保留过程稿）
 - 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
@@ -48,7 +48,7 @@
 | `DESIGN-tool-registry-and-presets.md` | 工具注册表 / 执行流水线 / 声明式 preset（含 `minimal` 极简模式）的目标契约与迁移步骤 | **历史记录**：那次施工的流程与当时的目标；`preset.rs::Preset` / `RunMode::Preset` 已被多模式系统取代；**项目级工具开关（`.coder/tools.json`）也已被删除** | 现状以 `docs/DESIGN-modes.md` 与 `.coder/memory/运行模式与只读门禁.md` / `模式设置与工具白名单.md` 为准 |
 | `DESIGN-modes.md` | 模式系统：多模式（内置 + 工作区 **容器** `.coder/modes/<模式名>/` + **设置页编辑**）、**模式专属技能与 `skills` 三态开关**、专属系统指令注入段、极简的 `external = false`、会话级锁定、旧扁平布局的**一次性迁移**、与 `.coder/system.md` 的**共存**关系、三段边界 | **现状描述** | 可变值（模式表、roster、端点、常量）见代码与 `.coder/memory/运行模式与只读门禁.md` / `模式设置与工具白名单.md` / `skills-subsystem.md`；调研出处见 `research/mode-system-survey.md` / `research/mode-systems-design-patterns.md` |
 | `DESIGN-goal.md` | 长期目标（goal）：一个 goal 轮 = 一个普通 run、`goals` 表与单活索引、`supervise` 续跑/终止决策与在 `finalize_run` 里的顺序、`finish_goal` vs `finish_task`、提问短超时、重启恢复、前端目标条/结论卡 | **现状描述** | 可变值（设置键名、常量、端点、界面入口）见代码与 `.coder/memory/`；架构链路见 `DESIGN-architecture.md` §3.4 / §3.5 |
-| `DESIGN-spec-kit.md` | 内置 **spec-kit 快照**与规范驱动开发（SDD）：为什么曾改造 `default`（**2026-10-18 起 `default` 已改回极简三层指令、不再引用该快照，快照改为按引用注入**）、契约进 system / 细则按需读的分工、快照的层叠与三条更新路径（含内容指纹判据）、注入判据为何挂在指令文本上、边界与反面对照 | **历史+现状**：模式改造部分是历史记录，快照机制部分仍为现状描述 | 文件清单、指纹与端点字段见代码与 `.coder/memory/spec-kit-默认模式.md`；使用者用法见 `CONFIGURATION.md` §2.9 末节 |
+| `DESIGN-spec-kit.md` | 内置 **spec-kit 快照**与规范驱动开发（SDD）：为什么曾改造 `default`（**2026-10-18 起 `default` 已改为三层骨架、不再引用该快照，快照改为按引用注入**）、契约进 system / 细则按需读的分工、快照的层叠与三条更新路径（含内容指纹判据）、注入判据为何挂在指令文本上、边界与反面对照 | **历史+现状**：模式改造部分是历史记录，快照机制部分仍为现状描述 | 文件清单、指纹与端点字段见代码与 `.coder/memory/spec-kit-默认模式.md`；使用者用法见 `CONFIGURATION.md` §2.9 末节 |
 | `DESIGN-commands.md` | **命令机制**：为什么与技能分开、`when` 触发条件为何是「主动路由」的全部依据、人机双入口怎么共用一份定义、同名时技能优先、`external` 闸门、内置命令与 spec-kit 快照的同源不同层关系 | **现状描述** | 命令条数、常量与端点字段见代码与 `.coder/memory/命令机制.md`；使用者用法见 `CONFIGURATION.md` §5.5 |
 
 `research/` 下的文件（`pi-reference.md`：pi 的分层提示词与压缩机制；`mode-system-survey.md`：

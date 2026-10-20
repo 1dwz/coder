@@ -1,16 +1,19 @@
 ---
-description: 默认模式（极简三层）与内置 spec-kit 快照
+description: 默认模式（三层骨架 + 专属行为要求）与内置 spec-kit 快照
 ---
-# 默认模式（极简三层）与内置 spec-kit 快照（SDD）
+# 默认模式（三层骨架 + 专属行为要求）与内置 spec-kit 快照（SDD）
 
 适用条件：改动默认模式指令（`crates/app/resources/prompt/mode/default.md`）、内置 spec-kit 快照
 （`crates/app/resources/speckit/**` 与 `crates/app/src/spec_kit.rs`）、`/api/spec-kit*` 端点、
 或首轮上下文段的注入门（`agent::build_initial_context`）时，以本文件为准。
 
-## 2026-10-18 变更（先读）
+## 2026-10-18 起的口径（先读）
 
-- **默认模式指令已改为极简三层**（角色行 + `{{project_context}}` 规则注入 + `{{env}}` 环境注入，≤10 行），
+- **默认模式指令 = 三层骨架 + 它的专属行为要求**（`## 干活方式` / `## 交付与验证` 两段，约 30 行），
   **不再承载 SDD、也不再引用 `spec-kit` / `use_command`**：默认模式因此**拿不到**快照段与命令清单段。
+  行为要求**故意写在模板里而不写进内置规则**：内置规则是共享面（所有模式 `inject: full`），
+  写进去会顺带改掉 minimal / plan / 子代理；模板段只对默认模式生效，且空工作区也拿得到。
+  守它的用例是 `agent/tests.rs::默认模式指令自带行为要求且不注入快照与命令段`（断在模板段，不在整份 system）。
 - 快照机制本身不变（仍随版本发布、仍可经 `/api/spec-kit*` 管理），但改为**按引用注入**：
   只有指令里写了 `spec-kit` 的模式 / 子代理类型才拿到「spec-kit 参考快照」段。想走 SDD 需自建引用它的模式。
 - 下文凡「默认模式 = SDD」的表述均属 2026-10-18 之前的历史；描述**快照机制本身**的部分仍有效。
@@ -18,7 +21,9 @@ description: 默认模式（极简三层）与内置 spec-kit 快照
 ## 事实（正确值）
 
 - **默认模式（省略 `mode` 即选它）的 system 指令** = `resources/prompt/mode/default.md`，
-  内容 = **极简三层**（角色行 + `{{project_context}}` + `{{env}}`），**不含 SDD**。
+  内容 = **三层骨架**（角色行 + 专属行为要求 + `{{project_context}}` + `{{env}}`），**不含 SDD**。
+  行数**不设硬上限**（旧口径「≤10 行」已取消）；空工作区实测 system 约 3.2 KB，
+  其中模板自己贡献的那两段是「默认模式专有行为」的唯一住处。
 - **SDD（规范驱动开发）现只住在内置 spec-kit 快照里**（内置指令不再承载）：三类入口（新功能全流程 /
   缺陷修复三段 / 只调查）、产物契约（`.specify/memory/constitution.md`、`.specify/templates/*`、
   `specs/NNN-短名/{spec,plan,tasks}.md`、`research.md`、`data-model.md`、`contracts/`、`quickstart.md`、
@@ -96,7 +101,7 @@ description: 默认模式（极简三层）与内置 spec-kit 快照
   阶段门禁是**质量要求不是人工批准门**，写完一份产物就继续，不停下来问「要不要继续」。只有三类情形问人
   （需求多解且选错代价高 / 破坏性不可逆操作授权 / 同一目标多个等价方案且项目内证据无法判定），
   一律 `ask_user_question` 一次问完；只读问答不套全流程，答完即收尾。
-  **默认模式指令已不再承载它**（2026-10-18 改为极简三层），该纪律只对引用 `spec-kit` 的模式生效；
+  **默认模式指令已不再承载它**（2026-10-18 起），该纪律只对引用 `spec-kit` 的模式生效；
   载体：`speckit/workflow.md` 与 `commands/{specify,clarify,implement,converge,constitution}.md`；
   断言 `spec_kit::tests::交付终态纪律在快照细则里可核对`。背景机制（纯正文轮可能被按完成收尾，
   反问会成为交付物）见 `docs/DESIGN-spec-kit.md` §8。
@@ -109,7 +114,7 @@ description: 默认模式（极简三层）与内置 spec-kit 快照
   守它的用例是 `agent/tests.rs::项目上下文提到快照不得让其他模式拿到快照段`（空工作区测不到）。
 - **`spec-kit` 不是模式名**：没有 `spec` 模式，`GET /api/modes` 仍是 default / minimal（plan 是内部回退）。
   提交 `mode="spec"` → 400。2026-10-18 前改造的是 `default` 本身（内置 SDD 指令）；**现 `default` 已改回
-  极简三层**，SDD 改为「自建模式 + 指令里引用 `spec-kit`」的可选形态。
+  三层骨架**，SDD 改为「自建模式 + 指令里引用 `spec-kit`」的可选形态。
 - **快照内容不进 `{{project_context}}`、也不进内置规则**：内置规则与工作区规则对所有模式 `inject: full`，
   写进去就等于顺带改掉 minimal / plan / 子代理的行为（正是「不影响其他 mode」要防的事）。
 - **指纹不是安全哈希**：`spec_kit::fingerprint` = FNV-1a 64 + 长度，只回答「这份还是不是宿主写的那份」，
@@ -127,7 +132,7 @@ description: 默认模式（极简三层）与内置 spec-kit 快照
 
 ## 整体端到端验收（2026-10-13，五个能力一起跑）
 
-> **历史记录**：这次验收跑在「默认模式 = SDD」的时期。2026-10-18 默认模式改成极简三层后，
+> **历史记录**：这次验收跑在「默认模式 = SDD」的时期。2026-10-18 默认模式改为三层骨架后，
 > 「默认模式主动路由 + 自建 SDD」不再发生；下面结果保留为**当时**的取证。
 
 适用条件：怀疑「各能力单测都绿但合起来不工作」时，或要复核本模式的核心承诺时。
@@ -156,7 +161,7 @@ description: 默认模式（极简三层）与内置 spec-kit 快照
 
 - `cargo test -p app --bins spec_kit`（模块：内嵌表 / pin / 同步分支 / 段正文 / 注入判据 /
   探测与纳入（桩端到端）/ 跳过判据 / 写盘失败可见）——当前 25 条
-- `cargo test -p app --bins 默认模式指令极简`（装配链：默认模式 system 只有三层锚点、**不含** `spec-kit` /
+- `cargo test -p app --bins 默认模式`（装配链：默认模式 system 含三层骨架与它自己的行为要求、**不含** `spec-kit` /
   `.specify/`；默认与 minimal / plan / 子代理**都不得**注入快照段或命令清单段，共享规则段同样不得混入）
 - `cargo test -p app --bins 注入判据看模式指令`（spec_kit 与 commands 各一条：引用即注入、不引用即不注入）
 - 联网真拉（可选）：`cargo test -p app --bins 真实上游刷新可写盘 -- --ignored`

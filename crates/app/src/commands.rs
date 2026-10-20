@@ -624,7 +624,7 @@ mod tests {
     fn 注入判据看模式指令() {
         assert!(wanted_in_context("命中触发条件时先 use_command 读取指引"));
         assert!(!wanted_in_context("你是一名只读模式智能体，只查证不改动"));
-        // 内置默认模式指令已改成极简三层，不再引用命令机制——清单段因此不注入默认模式。
+        // 内置默认模式已改成三层骨架、不再引用命令机制——清单段因此不注入默认模式。
         assert!(
             !wanted_in_context(include_str!("../resources/prompt/mode/default.md")),
             "默认模式指令已不再引用命令机制，不得注入命令清单段"

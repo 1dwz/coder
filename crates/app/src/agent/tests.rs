@@ -5764,16 +5764,20 @@ async fn 项目宪法进system且无文件时一字不出() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 默认模式 = 极致简单三层指令（模式 + 规则注入 + 环境注入）：system 只有角色行与两个注入段；
+/// 默认模式 = 三层骨架（角色行 + 规则注入 + 环境注入）+ **它自己那份行为要求**；
 /// **任何内置模式都不注入 spec-kit 快照段或命令清单段**（没有内置指令引用它们）。
 ///
-/// 这条守的是「默认模式不再走规范驱动、指令极简」这个交付约束，以及「不波及其他 mode」：
-/// 快照资源本身有 `spec_kit` 模块自己的单测，这里守的是**装配链**——即使快照仍在盘上，
-/// 默认模式也不再拿到它，别的模式也没被顺带污染。
+/// 这条守两件事：
+/// 1. **空工作区自足**：默认模式的行为要求必须写在那份模板里，不能靠工作区恰好有
+///    `AGENTS.md` / `.coder/rules` 才有。本用例的工作区是 `fresh_temp_dir` 建的**空目录**，
+///    因此断言挂在「`## 规则` 之前的模板正文」上——那一段不来自任何规则文件。
+/// 2. **不波及其他 mode**：快照资源本身有 `spec_kit` 模块自己的单测，这里守的是**装配链**——
+///    即使快照仍在盘上，默认模式也不再拿到它，别的模式也没被顺带污染。
 ///
-/// 反向对照（已实测）：把 `default.md` 换回引用 `spec-kit` 的版本，本用例两条「不得出现」断言即红。
+/// 反向对照（已实测）：把 `default.md` 换回引用 `spec-kit` 的版本，本用例两条「不得出现」断言即红；
+/// 把下面 `MUST_IN_TEMPLATE` 里任意一条从模板挪进内置规则，对应断言即红（模板段不含它）。
 #[tokio::test]
-async fn 默认模式指令极简且不注入快照与命令段() {
+async fn 默认模式指令自带行为要求且不注入快照与命令段() {
     // 本用例会经 `paths::data_dir()` 取快照目录，必须钉住进程级数据目录
     // （否则并行用例改了它，这里读到的是真实 `%APPDATA%/coder`）。
     let _pin = crate::test_support::pin_data_dir("minimal-mode");
@@ -5804,6 +5808,35 @@ async fn 默认模式指令极简且不注入快照与命令段() {
         sys_default.contains("## 内置规则"),
         "项目上下文层（内置规则）须进 system: {sys_default}"
     );
+    // ①-b 空工作区自足：行为要求必须写在默认模式自己的模板正文里（`## 规则` 之前那一段），
+    // 而不是靠工作区恰好写了 AGENTS.md / .coder/rules。
+    //
+    // 为什么断言在「模板段」而不是整份 system：整份 system 含内置规则与工作区规则，
+    // 那些是**共享面**（改它会波及 minimal / plan / 子代理）。若把行为要求挪进共享面，
+    // 这几条断言照样绿，但「默认模式自己会这么做」就成了工作区的功劳——这正是本用例要防的假绿。
+    let template_body = sys_default
+        .split("## 规则")
+        .next()
+        .expect("system 必有 `## 规则` 段")
+        .to_string();
+    for needle in [
+        // 问人边界：能查清的不问，只问偏好 / 授权 / 查不到且猜错代价高。
+        "能自己查清",
+        // 工具选择：先定位再读，不整文件通读。
+        "search_code",
+        // 并行与长命令：run_background + wait_task。
+        "run_background",
+        "wait_task",
+        // 不可逆动作先备退路（回滚）。
+        "回滚",
+        // 收尾要求：必须调 finish_task。
+        "finish_task",
+    ] {
+        assert!(
+            template_body.contains(needle),
+            "默认模式模板正文缺「{needle}」——空工作区下模型拿不到这条要求（行为要求不得只住在共享规则里）:\n{template_body}"
+        );
+    }
     assert!(
         !sys_default.contains("spec-kit") && !sys_default.contains(".specify/"),
         "默认模式 system 不得再含规范驱动内容: {sys_default}"
