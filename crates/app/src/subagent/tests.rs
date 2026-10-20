@@ -923,18 +923,22 @@ async fn 全局闸门限制跨批次的并发总量() {
     static PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PEAK_READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // 排队深度峰值：证明 `waiting` 这个读数**真的会随负载变化**，而不是恒 0 的摆设。
+    static PEAK_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     PEAK.store(0, std::sync::atomic::Ordering::SeqCst);
     LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
     PEAK_READING.store(0, std::sync::atomic::Ordering::SeqCst);
+    PEAK_WAITING.store(0, std::sync::atomic::Ordering::SeqCst);
 
     set_runner_override(Arc::new(|_state, _sid, _task, _tools, _model, _system| {
         Box::pin(async move {
             use std::sync::atomic::Ordering;
             let now = LIVE.fetch_add(1, Ordering::SeqCst) + 1;
             PEAK.fetch_max(now, Ordering::SeqCst);
-            // 闸门占用读数：它应当恒 ≤ 上限（在 runner 里的任务正是持槽的那些）。
-            let (_, in_use, _) = global_gate_stats();
+            // 闸门占用与排队读数：占用应恒 ≤ 上限；排队在当前负载下必须真的出现过。
+            let (_, in_use, waiting) = global_gate_stats();
             PEAK_READING.fetch_max(in_use, Ordering::SeqCst);
+            PEAK_WAITING.fetch_max(waiting, Ordering::SeqCst);
             // 给别的批次足够的机会重叠进来：没有全局闸门时这里就是超限的窗口。
             tokio::time::sleep(Duration::from_millis(40)).await;
             LIVE.fetch_sub(1, Ordering::SeqCst);
@@ -972,6 +976,7 @@ async fn 全局闸门限制跨批次的并发总量() {
 
     let peak = PEAK.load(std::sync::atomic::Ordering::SeqCst);
     let peak_reading = PEAK_READING.load(std::sync::atomic::Ordering::SeqCst);
+    let peak_waiting = PEAK_WAITING.load(std::sync::atomic::Ordering::SeqCst);
     assert!(
         peak <= LIMIT,
         "全局闸门必须限制跨批次并发总量：上限 {LIMIT}，实测峰值 {peak}\
@@ -981,18 +986,32 @@ async fn 全局闸门限制跨批次的并发总量() {
         peak_reading <= LIMIT,
         "闸门占用读数不得超上限：上限 {LIMIT}，实测 {peak_reading}"
     );
+    // `waiting` 必须真的动过：12 个任务抢 3 个槽，不可能一次排队都没有。
+    // 若这条读数是恒 0 的摆设（例如实现里忘了 `waiting += 1`），
+    // `/api/health` 就永远说不出「上限偏小」，那条读数等于没有。
+    assert!(
+        peak_waiting > 0,
+        "排队读数必须随负载变化（12 项抢 {LIMIT} 个槽却从未记录到等待者 = 读数是摆设）"
+    );
     // 反向护栏：证明这个用例**真的压到了上限**，否则「峰值 ≤ 3」可能只是没并发起来。
     assert!(
         peak >= 2,
         "用例必须真的压出并发（否则断言恒真、是假护栏）：实测峰值 {peak}"
     );
 
-    // 闸门在上限调回默认值后必须回到空闲
+    // 闸门在上限调回默认值后必须恢复上限。
+    //
+    // **不要在这里断言 `in_use == 0 && waiting == 0`**（2026-10-20 实测踩到）：
+    // 全局闸门是**进程级单例**，同进程里其它并行用例会经 `execute() → run_single`
+    // 摸到它，于是这两个读数随时可能非零。实测形态是「单跑绿、全量红（实际 4）」——
+    // 那是测试设计错误，不是 permit 泄漏。许可是否泄漏由隔离实例上的用例精确覆盖
+    // （`等待中的acquire被取消后排队计数归零`），这里只验「接线接上了」。
     set_global_limit(GLOBAL_CONCURRENCY);
-    let (limit, in_use, waiting) = global_gate_stats();
-    assert_eq!(limit, GLOBAL_CONCURRENCY, "上限应已恢复默认");
-    assert_eq!(in_use, 0, "全部结束后占用必须归零（否则就是 permit 泄漏）");
-    assert_eq!(waiting, 0, "全部结束后不得有残留等待者");
+    assert_eq!(
+        global_gate_stats().0,
+        GLOBAL_CONCURRENCY,
+        "上限应已恢复默认"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1023,6 +1042,69 @@ fn 全局上限钳制在允许范围内且坏值回落默认() {
     // 负数（parse 失败）→ 默认
     assert_eq!(set("-3"), GLOBAL_CONCURRENCY);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **等待中的 `acquire` 被取消时，`waiting` 必须归零**（否则健康读数只增不减）。
+///
+/// 为什么这条必须有（2026-10-20 实测发现）：主任务 Stop 时 `agent` 的回收循环
+/// `join_set.shutdown()` 会 drop 整个批次，正在 `notified().await` 上等的子任务
+/// 随之消失。若 `waiting` 靠「醒来后手动减」，取消路径永远走不到 ⇒ 计数**只增不减**，
+/// `/api/health` 会长期报「有 N 个在排队」，而实际一个都没有——把排查引向
+/// 「上限偏小」这个完全错误的方向。
+///
+/// **用隔离闸门实例**（`isolated_gate_for_test`）而不是进程单例：单例会被同进程里
+/// 其它并行用例的 `execute()` 摸到，于是在它上面断言「精确等于 0」必然受干扰
+/// （实测全量跑时红、单跑绿）。本用例验的是**计数机制本身**，与接线无关。
+///
+/// 反向对照：把 `WaitingGuard` 去掉（改回「醒来后手动减」）→ 本用例红。
+#[tokio::test]
+async fn 等待中的acquire被取消后排队计数归零() {
+    let gate = isolated_gate_for_test(1);
+    // 占住唯一的槽，使后续 acquire 必然进入等待。
+    let held = gate.acquire().await;
+    assert_eq!(gate.stats(), (1, 1, 0), "占住槽后应无等待者");
+
+    // 起 3 个必然排队的等待者。
+    let mut victims = Vec::new();
+    for _ in 0..3 {
+        let gate = gate.clone();
+        victims.push(tokio::spawn(async move {
+            let _p = gate.acquire().await;
+        }));
+    }
+    for _ in 0..200 {
+        if gate.stats().2 == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(gate.stats(), (1, 1, 3), "3 个等待者都应登记");
+
+    // 取消它们（模拟 Stop 时 shutdown 掉整个批次）。
+    for v in &victims {
+        v.abort();
+    }
+    for v in victims {
+        let _ = v.await; // abort 后的 JoinError 是预期结果，此处就是要它被取消
+    }
+
+    // 关键断言：取消路径也必须把计数减回去（RAII 的 Drop 会跑）。
+    let mut waiting = usize::MAX;
+    for _ in 0..200 {
+        waiting = gate.stats().2;
+        if waiting == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        (gate.stats().1, waiting),
+        (1, 0),
+        "3 个等待者被取消后，waiting 必须回落到 0（只增不减说明计数被取消路径漏掉了）"
+    );
+
+    drop(held);
+    assert_eq!(gate.stats(), (1, 0, 0), "全部释放后占用与排队都必须归零");
 }
 
 /// 结果截断的**落库形态**：拼接后的完整文案（截断点 + 提示语）语义保持。

@@ -50,31 +50,64 @@ async fn 快照暴露子代理全局并发读数() {
         crate::subagent::MAX_CONCURRENCY,
         "单批上限必须一并报出，否则看不出「单批有界、全进程无界」这个区别"
     );
-    // 空闲态必须是真实的 0 而不是 null（null 会让人以为「读不到」）
-    assert_eq!(sub["in_use"], 0, "未派发时应是真实的 0，不是 null");
-    assert!(
-        !sub["in_use"].is_null() && !sub["limit"].is_null(),
-        "读不到 ≠ 0：这两项恒可读，不得返回 null"
-    );
+    // 类型契约：三项都是**数字**，不是 null、不是字符串。
+    // 不在此断言「等于 0」——闸门是进程级单例，并行用例会让它非零（实测过）。
+    for key in ["limit", "in_use", "waiting", "per_batch_limit"] {
+        assert!(
+            sub[key].is_u64(),
+            "{key} 必须是真实数字读数（读不到 ≠ 0，但这两项恒可读，不得返回 null）: {}",
+            sub[key]
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 子代理读数是**容量信号**，不参与 `status` 判定（排队中不等于故障）。
 ///
-/// 若把「有等待者」接进降级判据，一台正常的忙服务器会永久报 degraded，
-/// watchdog 就会学到「这个红可以忽略」——那比没有这条读数更糟。
+/// 判法必须是**行为**的：真造出负载（占满全局槽并压出等待者），再断言
+/// `status` 与 `degraded_because` 与空闲基线**逐字相同**。
+/// 只静态检查「判据码里没有 subagent 字样」是弱判据——实现改成别的码名就漏过去了。
+///
+/// 反向对照：把 `waiting > 0`（或 `in_use > limit`）接进 `reasons` → 本用例红。
 #[tokio::test]
 async fn 子代理排队不参与健康降级() {
     let (state, dir) = tmp_state("coder-health-subagents-ok");
-    let snap = snapshot(&state).await;
-    let reasons = snap["degraded_because"].as_array().unwrap();
-    for code in reasons {
-        let code = code.as_str().unwrap_or("");
-        assert!(
-            !code.contains("subagent"),
-            "子代理读数只作容量信号，不得成为降级判据（否则忙态会被当故障）: {code}"
-        );
-    }
+    // 基线：空闲态。
+    //
+    // **不能断言 `in_use == 0`**：闸门是进程级单例，同进程里其它并行用例会经
+    // `execute()` 摸到它。这里只要求在**无负载**时「基线本身健康」，这样下面
+    // 「加了负载 status 也不变」才是有效断言。
+    let before = snapshot(&state).await;
+    assert_eq!(
+        before["status"], "ok",
+        "基线本身不健康时，「不改 status」这条断言是空的"
+    );
+
+    // 造负载：上限压到 1、占住唯一的槽、再起一个必然排队的等待者。
+    // 守卫 Drop 时释放槽位并恢复原上限（闸门是进程级单例）。
+    let load = crate::subagent::occupy_gate_for_test().await;
+    let during = snapshot(&state).await;
+    // 读数确实随负载变化（不是恒 0 的摆设）。用 `>=` 而非精确值：
+    // 单例上还可能有别的用例在跑，精确值会假红。
+    assert!(
+        during["subagents"]["in_use"].as_u64().unwrap_or(0) >= 1,
+        "占用应如实反映：造负载后必须看到 >=1，实际 {}",
+        during["subagents"]["in_use"]
+    );
+    assert!(
+        during["subagents"]["waiting"].as_u64().unwrap_or(0) >= 1,
+        "排队深度应如实反映：造负载后必须看到 >=1，实际 {}",
+        during["subagents"]["waiting"]
+    );
+
+    // 关键：有占用、有等待，status 与判据都必须原样不动
+    assert_eq!(during["status"], before["status"], "忙态不是故障");
+    assert_eq!(
+        during["degraded_because"], before["degraded_because"],
+        "子代理读数只作容量信号，不得进入降级判据"
+    );
+
+    drop(load);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

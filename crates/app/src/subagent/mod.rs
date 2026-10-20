@@ -732,11 +732,10 @@ struct GateInner {
 ///   直到 `in_use < limit` 才放行 ⇒ `in_use` 恒 `<= max(调整前占用, limit)`，
 ///   且**只会**因调低上限而出现短暂的「占用 > 上限」，不会因调高而超发。
 /// - 判据唯一：谁算「满了」只由 [`GateInner::limit`] 一处决定。
-struct GlobalGate {
+pub(crate) struct GlobalGate {
     inner: std::sync::Mutex<GateInner>,
     notify: tokio::sync::Notify,
 }
-
 /// 一次全局并发槽的占用凭据（Drop 即释放并唤醒一个等待者）。
 struct GlobalPermit {
     gate: Arc<GlobalGate>,
@@ -750,6 +749,25 @@ impl Drop for GlobalPermit {
         // `notify_one` 而非 `notify_waiters`：一次释放只应唤醒一个等待者
         // （唤醒全部会让它们抢同一张 permit，被唤醒又睡回去，白白抖动）。
         self.gate.notify.notify_one();
+    }
+}
+
+/// 「正在排队」这段区间的 RAII 标记，Drop 时把 `waiting` 减回去。
+///
+/// **为什么必须是 RAII 而不是「醒来后手动减」**（2026-10-20 实测的真实缺陷）：
+/// 等待中的 `acquire` future 会被**取消**——主任务 Stop 时 `agent` 的回收循环
+/// `join_set.shutdown()` 会 drop 掉整个批次，正在 `notified().await` 上等的那些
+/// 子任务随之消失。手动减的写法在取消路径上永远走不到，`waiting` 就**只增不减**：
+/// 健康端点会长期报「有 N 个在排队」，而实际一个都没有，把排查引向完全错误的方向
+/// （「上限偏小」而其实是读数坏了）。RAII 让取消路径自动收敛。
+struct WaitingGuard {
+    gate: Arc<GlobalGate>,
+}
+
+impl Drop for WaitingGuard {
+    fn drop(&mut self) {
+        let mut g = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.waiting = g.waiting.saturating_sub(1);
     }
 }
 
@@ -777,11 +795,14 @@ impl GlobalGate {
                 }
                 g.waiting += 1;
             }
+            // `_waiting` 在本轮等待的整个作用域内有效：正常醒来、被唤醒后重判、
+            // 以及**future 被取消**三条路径都会经 Drop 把计数减回去。
+            let _waiting = WaitingGuard {
+                gate: Arc::clone(self),
+            };
             // 只等一次通知：醒来后回到循环顶部重判（释放者只唤醒一个，
             // 若被别的等待者抢走就继续等——不能假设「被唤醒 = 有槽」）。
             self.notify.notified().await;
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.waiting = g.waiting.saturating_sub(1);
         }
     }
 
@@ -843,6 +864,59 @@ pub fn global_gate_stats() -> (usize, usize, usize) {
     gate().stats()
 }
 
+/// **测试可见入口**：占住全局闸门的全部槽位并制造一个真实的等待者，
+/// 返回一个「Drop 即释放」的守卫。用于断言「子代理读数不参与健康降级」——
+/// 该断言必须真的造出 `in_use > 0 && waiting > 0`，只检查空闲态快照测不出任何东西
+/// （读数恒 0，接不接进降级判据都一样）。
+///
+/// 为什么由本模块提供、而不让 `health` 直接调 `GlobalGate::acquire`：那是私有原语，
+/// 让另一个模块去操作它会把「谁能占槽」这条边界拆掉。这里只给一个
+/// 「造出现场 → 用完释放」的黑盒。
+#[cfg(test)]
+pub(crate) struct GateLoadForTest {
+    held: Option<GlobalPermit>,
+    waiter: tokio::task::JoinHandle<()>,
+    prev_limit: usize,
+}
+
+#[cfg(test)]
+impl Drop for GateLoadForTest {
+    fn drop(&mut self) {
+        // 释放槽位并恢复上限：闸门是进程级单例，不恢复会污染同进程的其它用例。
+        self.held.take();
+        set_global_limit(self.prev_limit);
+        self.waiter.abort();
+    }
+}
+
+/// 把全局上限压到 1、占住唯一的槽、并起一个必然排队的等待者；
+/// 返回时已确认 `waiting > 0`（轮询到出现为止，避免快照拍在排队之前）。
+#[cfg(test)]
+pub(crate) async fn occupy_gate_for_test() -> GateLoadForTest {
+    let prev_limit = global_gate_stats().0;
+    set_global_limit(1);
+    let gate = gate();
+    let held = gate.acquire().await;
+    let waiter = {
+        let gate = gate.clone();
+        tokio::spawn(async move {
+            // 拿到槽后立刻释放，仅制造一次真实的等待
+            let _p = gate.acquire().await;
+        })
+    };
+    for _ in 0..200 {
+        if global_gate_stats().2 > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    GateLoadForTest {
+        held: Some(held),
+        waiter,
+        prev_limit,
+    }
+}
+
 /// 全局并发上限（已钳制），从设置键 [`SETTING_MAX_CONCURRENCY`] 读。
 ///
 /// **唯一判据**：启动（`bootstrap`）与保存设置（`PUT /api/settings`）都只经它取值，
@@ -855,6 +929,21 @@ pub fn setting_global_limit(db: &crate::db::Db) -> usize {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(GLOBAL_CONCURRENCY)
         .clamp(GLOBAL_CONCURRENCY_MIN, GLOBAL_CONCURRENCY_LIMIT)
+}
+
+/// **测试可见入口**：造一个**独立的**闸门实例（不碰进程单例）。
+///
+/// 为什么需要它：进程单例闸门是并行测试共享的，而 `subagent` 的多个用例都会经
+/// `execute() → run_single → gate().acquire()` 摸到它。于是在单例上断言
+/// 「全部释放后 `waiting` 必须精确等于 0」**必然受并行用例干扰**——实测全量跑时
+/// 报「实际 4」，而单跑绿（那就是命中这条）。这种断言本质上是测试设计错误，
+/// 不是实现缺陷。
+///
+/// 于是分工：*机制本身*（RAII 计数、取消路径、上限调整）在隔离实例上做**精确**断言；
+/// *接线*（派发真的过闸门）在单例上做**不变量式**断言（如峰值 ≤ 上限）。
+#[cfg(test)]
+pub(crate) fn isolated_gate_for_test(limit: usize) -> Arc<GlobalGate> {
+    Arc::new(GlobalGate::new(limit))
 }
 
 /// 一次 `spawn_subagent` 调用允许派发的子任务数上限。

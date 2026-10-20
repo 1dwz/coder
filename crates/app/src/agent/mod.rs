@@ -1900,8 +1900,20 @@ async fn execute_tool_round(
                             Some(ev_tx),
                             Some(sink2.clone()),
                         ).await;
-                        // execute 返回时全部事件发送端已关闭，等转发任务排空收尾
-                        let _ = fwd.await;
+                        // execute 返回时全部事件发送端已关闭，等转发任务排空收尾。
+                        //
+                        // **不得写成 `let _ = fwd.await`**（7x24 标准明令禁止吞 `JoinError`）：
+                        // 转发任务若 panic 或被取消，与「正常排空」会被抹成同一种结果，而
+                        // 症状正是「子代理的进度事件一条都没到前端，日志里什么都没有」——
+                        // 排查时看不出转发器已经死了。进度事件本身是尽力而为（丢了不影响
+                        // 结果回填），所以这里只记日志、不改变 `v`（批次结果照常交付）。
+                        if let Err(e) = fwd.await {
+                            tracing::error!(
+                                parent_run = %sink2.run_id(),
+                                call_id = %parent_tool_call_id,
+                                "子代理进度转发任务异常终止（该批次的进度事件可能缺失，结果仍已回填）: {e}"
+                            );
+                        }
                         v
                     }
                 }
