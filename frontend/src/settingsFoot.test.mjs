@@ -159,6 +159,7 @@ t('每个「改完不点保存」的分区都必须真的落盘', () => {
     [GOAL, 'putSettingsNow({ goal_retry_attempts:', '提问与目标：轮级失败重试次数'],
     [GOAL, 'putSettingsNow({ goal_ask_timeout_secs:', '提问与目标：目标内提问超时'],
     [GOAL, 'putSettingsNow({ goal_token_budget:', '提问与目标：token 预算'],
+    [GOAL, 'putSettingsNow({ subagent_max_concurrency:', '提问与目标：子代理全进程并发上限'],
   ]
   for (const [src, hook, label] of rows) {
     assert.ok(src.includes(hook), `${label} 必须在失焦/变更时落盘，而不是只 setSettings：${hook}`)

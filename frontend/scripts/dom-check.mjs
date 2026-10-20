@@ -222,9 +222,27 @@ try {
   check('提问与目标：数字输入至少五个（含轮级重试次数）',
     goalPanel.numberInputs >= 5, `numberInputs=${goalPanel.numberInputs}`)
   for (const s of ['普通对话：提问超时（秒）', '长期目标：轮数上限', '长期目标：提问超时（秒）',
-    '长期目标：token 预算', '长期目标：轮级失败重试次数']) {
+    '长期目标：token 预算', '长期目标：轮级失败重试次数', '子代理：全进程并发上限']) {
     check(`提问与目标文案「${s}」`, goalPanel.text.includes(s))
   }
+  // 子代理并发上限必须是**用户可见可达**的输入框，且默认值等于后端默认值。
+  // 为什么单独钉：这一项此前只有后端 + 端点，界面上没有入口 —— 用户无法修改
+  // 一个会决定全进程并发的值。静态断言只能证明代码里写了，这条证明**真的渲染出来**。
+  const concurrency = JSON.parse(await evaluate(`(() => {
+    const p = document.querySelector('.settings-panel');
+    if (!p) return JSON.stringify({ found: false });
+    const nums = [...p.querySelectorAll('input[type=number]')];
+    // 取值落在 1..=64 且默认是 8 的那个就是它（与后端 GLOBAL_CONCURRENCY 同源）
+    const el = nums.find((n) => n.value === '8' && n.min === '1' && n.max === '64');
+    return JSON.stringify({
+      found: !!el,
+      value: el ? el.value : null,
+      min: el ? el.min : null,
+      max: el ? el.max : null,
+    });
+  })()`))
+  check('子代理并发上限：输入框在场且默认 8 / 范围 1–64（与后端同源）',
+    concurrency.found, JSON.stringify(concurrency))
   // 「无 markdown 记号」的**渲染侧**证据：用户看到的正文里不得有字面 ** 或反引号
   check('提问与目标：渲染文本无字面 markdown 记号',
     !goalPanel.text.includes('**') && !goalPanel.text.includes('`'),

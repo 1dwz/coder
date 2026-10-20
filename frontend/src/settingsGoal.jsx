@@ -86,6 +86,22 @@ export function SettingsGoal({ settings, setSettings, putSettingsNow }) {
                 两轮之间检查，耗尽即判失败。<b>0 = 不设限</b>（默认）；<b>开启目标时快照</b>，
                 改这里不影响进行中的目标。目标条展开后显示「tokens 已用/预算」。
               </p>
+
+              <label>子代理：全进程并发上限</label>
+              <input
+                type="number"
+                min={1}
+                max={64}
+                value={settings.subagent_max_concurrency ?? 8}
+                onChange={(e) => setSettings({ ...settings, subagent_max_concurrency: e.target.value === '' ? '' : Number(e.target.value) })}
+                onBlur={(e) => putSettingsNow({ subagent_max_concurrency: e.target.value === '' ? '' : Number(e.target.value) })}
+              />
+              <p className="hint">
+                整个进程<b>同时</b>执行多少个子代理。一次 <code>spawn_subagent</code> 内的并发是另一个数
+                （5），两者相乘才是负载上限；没有这一项时 N 个任务各派一批就是 5×N、全进程无上界。
+                范围 1–64，默认 8。<b>保存后立即生效</b>，不必重启；调低不会打断在跑的子代理，
+                只会让新的排队。调大前先看设置页「存储」里的实际占用。
+              </p>
             </div>
   )
 }
