@@ -272,6 +272,37 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
 `superseded/total` 持续上升 + `bytes` 单增 = 压缩在累积死重，**属需人工决定的容量规划问题，
 不是代码缺陷**。要处理只能改产品语义（例如「只保留最近 N 个会话的完整历史」），那是设计决策。
 
+### 日志落盘（`logging.rs`，2026-10-21 新增）
+
+- **修前实测：线上完全没有日志**。`dist/coder` 只有 `coder.exe`，数据目录里没有任何 log 文件；
+  `tracing_subscriber::fmt()` 只写 stdout，而进程由 RoboTask 拉起、`ParentProcessId` 指向的进程
+  已不存在（见下条「优雅停机」），**stdout 无处可去 → 日志 100% 丢失**。
+  7x24 服务没有历史日志，故障只能靠用户复述。
+- 现形态：`logging::init(&paths::data_dir())` 同时写 **stdout + `<数据目录>/logs/coder.log`**。
+  为什么保留 stdout：看门狗捕获与手工前台运行仍要能直接看到输出（双写，不是替换）。
+- 轮转：跨天时把当前文件归档为 `coder.log.YYYY-MM-DD`，日期取 **`self.date`（这份文件正在写的
+  那一天）而不是 mtime**。这是实测逼出来的：初版用 `mtime_date` 推断，测试里刚写的内容 mtime
+  是「今天」，于是归档名用了今天而不是「它实际在写的那一天」，用例直接红。
+  mtime 还会被拷库/改系统时钟/备份还原污染，而我们自己记的日期是事实。
+- 回收：`prune_old_now` 在 `spawn_maintenance` 的 `maintenance_round` 里调用，
+  按 `LOG_KEEP_DAYS`(7 天) 删除。**判据只看文件名里的日期后缀，不看 mtime**；
+  `coder.log` 没有日期后缀 → **永远不会被删**。不是 `coder.log.YYYY-MM-DD` 形态的名字一律不碰。
+- **落盘不得成为启动前置条件**：目录建不出来（例如拿一个文件当父目录）时 `RollingFiles::new`
+  返回 `None`，`init` 退回纯 stdout，**不 panic**。日志是辅助设施，服务可用性优先。
+- **落盘内容必须去 ANSI**（实测缺陷，已修）：不去色时写进文件的是
+  `\x1b[2m2026-10-20T18:39:54Z\x1b[0m \x1b[32m INFO\x1b[0m`，人读不出、日志工具解析被污染。
+  `strip_ansi` 只吞 CSI（`ESC [` … 终止字节），**不完整序列原样保留**——宁可留一个字符也不吞正文。
+  去色放在 `Inner::write_at`（文件内容的属性）而**不是** writer 层：放 writer 层时测试直接调
+  `write_at` 会绕过去色，出现「用例红但生产对」的假红（这个假红本轮真的出现过）。
+- 反向对照（全部实测）：把 `prune_old` 的 `removed += 1` 改掉 → 两条清理用例红；
+  把「跳过无日期后缀」去掉 → 「当前日志永不清理」红；把归档日期改成 `today` → 轮转用例红；
+  把 `&strip_ansi(buf)` 改回 `buf` → ANSI 用例红并打出完整 ESC 序列。
+- 实机验收（debug 版 + 隔离数据目录，`CODER_PORT=7698`）：`coder.log` **1217 字节 / 10 行**，
+  `stdout.txt` **10 行**（双写生效），`Select-String -Pattern ([char]27)` **命中 0**（无转义污染），
+  首行可直接阅读：`2026-10-20T18:43:40.412377Z  INFO coder::tools: 使用 shell: PowerShell 7 (pwsh)`。
+- 注意：进程还在写时 PowerShell 里 `Get-ChildItem` 可能显示 `0` 字节（句柄占用），
+  **进程退出后再看真实大小**，别据此判定「没写进去」。
+
 ### 优雅停机：**本部署形态下不做**（2026-10-21 定性，附理由）
 
 `main.rs` 里确实没有任何信号处理逻辑（grep `ctrl_c` / `shutdown` / `signal` 全为空），

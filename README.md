@@ -73,6 +73,8 @@ crates/app/src/
   hot_reload.rs paths.rs state.rs text.rs frontmatter.rs auth.rs clock.rs win_dialog.rs
                                配置指纹监测、数据目录、共享状态、文本截断、元数据解析、
                                局域网口令与访问令牌、时钟、系统对话框
+  logging.rs                   日志落盘：stdout + `<数据目录>/logs/coder.log` 双写，
+                               按天轮转、按 LOG_KEEP_DAYS 由周期维护删除（磁盘有界）
   （各模块的 #[cfg(test)] mod tests 与 test_support.rs 为测试脚手架）
 
 frontend/                      React 前端（JS/JSX，**没有编译期标识符检查**）

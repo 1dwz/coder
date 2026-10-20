@@ -29,6 +29,7 @@ mod health;
 mod hot_reload;
 mod identity;
 mod llm;
+mod logging;
 mod mcp;
 mod memory;
 mod model_catalog;
@@ -72,11 +73,11 @@ use state::{AppState, SharedState};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    // 日志：stdout + 落盘（`<数据目录>/logs/coder.log`，按天轮转）。
+    // 为什么不能只写 stdout：本进程由看门狗拉起、无属主控制台，stdout 无处可去，
+    // 重启即丢——线上故障只能靠用户复述。落盘不可用时 `init` 内部退回纯 stdout，
+    // 不让「日志目录不可写」变成「服务起不来」。
+    logging::init(&paths::data_dir());
 
     // 安装 panic 位置捕获 hook（只装一次）：让 `spawn_run` / autopilot / subagent 的
     // catch_unwind 收尾能把「哪个文件哪一行 panic」写进 `runs.error`。
@@ -681,6 +682,14 @@ async fn maintenance_round(state: &SharedState) {
             tracing::warn!("周期维护：模型目录刷新失败（保留现有缓存，下轮重试）: {e:#}")
         }
         None => {}
+    }
+    // 日志落盘：按天轮转后的历史文件按 LOG_KEEP_DAYS 删除。
+    // 放在这里而不是 logging 模块自建定时器：维护任务已是唯一回收入口，
+    // 集中一处才能让「磁盘有界」这条要求被一次性审计（7x24 标准）。
+    match logging::prune_old_now(&logging::log_dir(&state.data_dir)) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(count = n, "周期维护：回收过期日志文件"),
+        Err(e) => tracing::warn!("周期维护：日志文件回收失败（下轮重试）: {e:#}"),
     }
     // 数据库空间维护：回收空闲页 + 截断 WAL。
     // VACUUM 会重写整库并长时间持写锁，故放到阻塞线程池，避免堵住异步 runtime
