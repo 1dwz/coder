@@ -205,6 +205,66 @@ async fn 终态事件如实反映中断与失败原因() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **读 run 失败 / run 不存在，都不能被复述成「任务已结束」。**
+///
+/// 缺陷（2026-10-21 实测）：旧实现是 `state.db.get_run(run_id).ok().flatten()`，把
+/// `Err`（服务端读库故障）与 `Ok(None)`（查无此 run）压成同一个 `None`，两者都落到
+/// `terminal_payload_json` 的默认分支、显示「任务已结束」。对用户这是**编造的事实**：
+/// 真实成因可能是服务端读不到库，重连/重试就好，而不是「任务确实结束了」。
+///
+/// 三条分支必须各自可辨：
+/// - 读到 run → 如实反映其终态（由上面那条 `终态事件如实反映中断与失败原因` 覆盖）；
+/// - 查无此 run → 说明「任务不存在」；
+/// - 读库失败 → 说明读取失败（服务端故障），并且**记 error 日志**。
+///
+/// 故障注入：毒化 `Db` 的 `Mutex`。这是 `Db::lock` 里唯一可稳定制造的故障路径
+/// （不需要真坏库）；注入后**凡是走 `lock()` 的调用都必 Err**，所以必须先做完
+/// 一切正常路径的准备工作再注入。
+#[test]
+fn 终态事件不得把读库失败或查无此run复述成任务已结束() {
+    let (state, dir) = crate::test_support::state("term-ev-dbfail");
+    let db = state.db.clone();
+
+    // ① 查无此 run（DB 正常）：必须说「任务不存在」，不得说「任务已结束」
+    let v = serde_json::from_str::<serde_json::Value>(&terminal_event_payload(
+        &state,
+        "no-such-run-id",
+        0,
+    ))
+    .unwrap();
+    assert_eq!(v["terminal"], true, "仍必须是终态事件: {v}");
+    let msg = v["message"].as_str().unwrap_or("");
+    assert_eq!(msg, "任务不存在", "查无此 run 应如实说明: {v}");
+
+    // ② 毒化连接锁 → 之后任何 lock() 都返回 Err
+    let conn = db.0.clone();
+    let _ = std::thread::spawn(move || {
+        let _g = conn.lock().unwrap();
+        panic!("毒化数据库连接锁（测试注入，用于制造读库失败）");
+    })
+    .join();
+
+    // 前置自检：故障注入真的生效了，否则下面的断言只能证明「一切正常」
+    assert!(
+        db.get_run("any").is_err(),
+        "故障注入未生效：get_run 仍然成功，本条用例不成立"
+    );
+
+    // ③ 读库失败：文案必须指向「读取失败」，且不得是「任务已结束」
+    let v2 =
+        serde_json::from_str::<serde_json::Value>(&terminal_event_payload(&state, "any-run", 0))
+            .unwrap();
+    assert_eq!(v2["terminal"], true, "终态语义不变: {v2}");
+    let msg2 = v2["message"].as_str().unwrap_or("");
+    assert_ne!(msg2, "任务已结束", "读库失败不得复述成任务已结束: {v2}");
+    assert!(
+        msg2.contains("读取") && msg2.contains("失败"),
+        "文案必须指向「读取失败」这个真实成因: {v2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 回归护栏：终态 run 的 `outcome` 摘要必须能作为**合法终态事件**被重放。
 ///
 /// 这是 `db::finish_run` 不再整表删事件的前提：前端 `subscribeRun` 只认

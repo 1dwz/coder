@@ -580,11 +580,26 @@ pub(super) async fn run_events(
 ///   里的真实原因；缺失时给出兜底说明。
 /// - 其它（含 `error`）：同样透传 `runs.error`，而不是硬编码「任务已结束」——
 ///   后者会丢掉失败原因，使前端与用户都无从判断到底为什么失败。
+///
+/// **读库失败必须与「任务不存在」分开**（2026-10-21 修）：旧实现写的是
+/// `get_run(run_id).ok().flatten()`，把 `Err`（服务端读库故障）与 `Ok(None)`（查无此 run）
+/// 压成同一个 `None`，于是两者都落到 `terminal_payload_json` 的默认分支、显示「任务已结束」。
+/// 对用户而言这是**编造的事实**：真实成因是服务端读不到库，重连/重试可能就好了，
+/// 而不是「任务确实结束了」。同文件里 `list_run_events` 失败会显式发「读取事件失败」，
+/// 同一函数内两套口径必须统一。
 pub(super) fn terminal_event_payload(state: &SharedState, run_id: &str, seq: i64) -> String {
-    let run = state.db.get_run(run_id).ok().flatten();
-    let status = run.as_ref().map(|r| r.status.as_str()).unwrap_or("error");
-    let error = run.as_ref().and_then(|r| r.error.clone());
-    terminal_payload_json(status, error.as_deref(), seq).to_string()
+    match state.db.get_run(run_id) {
+        // 读到了：如实反映该 run 的终态（done / cancelled / interrupted / error）
+        Ok(Some(run)) => terminal_payload_json(&run.status, run.error.as_deref(), seq).to_string(),
+        // 查无此 run：仍是终态事件（否则 SSE 空 EOF 会导致前端反复重连），但文案如实说明
+        Ok(None) => terminal_payload_json("error", Some("任务不存在"), seq).to_string(),
+        // 读库失败：**服务端故障**，不是任务本身的结果，不得复述成「任务已结束」
+        Err(e) => {
+            tracing::error!(run = %run_id, "合成终态事件时读取任务失败: {e:#}");
+            terminal_payload_json("error", Some("读取任务失败（服务端故障，可重试）"), seq)
+                .to_string()
+        }
+    }
 }
 
 /// 终态事件的 JSON 构造（纯函数，供 SSE 合成与测试共用）。
