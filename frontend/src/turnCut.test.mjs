@@ -257,6 +257,80 @@ t('inferAnchorFromTools：后台任务回注行同样能按工具序号定位', 
   assert.equal(inferAnchorFromTools(messages, messages[2], blocks), 1, '钉在第 1 个工具块之后')
 })
 
+t('【P1】inferAnchorFromTools：只数本轮的工具行（多轮会话里不得固定到会话底部）', () => {
+  // 用户报的缺陷（2026-10-20）：「任务执行中插入」气泡与「任务结束卡片」**固定在会话底部**。
+  // 根因是两侧统计范围不一致：`blocks` 只含本轮块，旧实现却从 `messages[0]` 数工具行，
+  // 于是前几轮的工具行全被算进来，N 远大于本轮工具块数 → 落到「工具块比 DB 少」兜底 → 一律末尾。
+  // 实测（会话 3eb4…，运行中 F5）：全表 336 个工具行 vs 本轮 6 个，本轮共 32 个工具块。
+  const messages = [
+    // ---- 前几轮：5 个工具行，全都不属于本轮 ----
+    { id: 1, role: 'user', content: '上一轮提问' },
+    { id: 2, role: 'tool', content: '' },
+    { id: 3, role: 'tool', content: '' },
+    { id: 4, role: 'tool', content: '' },
+    { id: 5, role: 'tool', content: '' },
+    { id: 6, role: 'tool', content: '' },
+    { id: 7, role: 'assistant', content: '上一轮结论' },
+    // ---- 本轮（turnStart = 7）----
+    { id: 8, role: 'user', content: '本轮提问' },
+    { id: 9, role: 'tool', content: '' },          // 本轮第 1 个工具
+    { id: 10, role: 'tool', content: '' },         // 本轮第 2 个工具
+    { id: 11, role: 'user', content: '插入', kind: 'input' },  // 之前本轮只有 2 个工具
+    { id: 12, role: 'tool', content: '' },
+  ]
+  const blocks = [
+    { id: 'b0', type: 'text' },
+    { id: 'b1', type: 'tool' },   // 本轮第 1 个
+    { id: 'b2', type: 'tool' },   // 本轮第 2 个 ← 应插在它之后（下标 3）
+    { id: 'b3', type: 'tool' },   // 本轮第 3 个
+  ]
+  // 旧口径（不传 turnStart）会数到 7 个工具行 → 超过本轮 3 个工具块 → 退末尾
+  assert.equal(inferAnchorFromTools(messages, messages[10], blocks), blocks.length,
+    '反向对照：不传 turnStart 时应落到末尾兜底（这就是用户报的症状）')
+  // 新口径：只数本轮 → 2 → 钉在第 2 个工具块之后
+  const anchor = inferAnchorFromTools(messages, messages[10], blocks, 7)
+  assert.equal(anchor, 3, '必须钉在本轮第 2 个工具块之后（下标 3），而不是会话底部')
+  assert.notEqual(anchor, blocks.length, '不得退化成末尾兜底')
+})
+
+t('【P1】inferAnchorFromTools：后台任务结束卡同样按本轮工具序号落位', () => {
+  // 与上一条同源：后台任务回注走同一个注入点、同一条推断路径。
+  const messages = [
+    { id: 1, role: 'user', content: '上一轮' },
+    { id: 2, role: 'tool', content: '' },
+    { id: 3, role: 'tool', content: '' },
+    { id: 4, role: 'tool', content: '' },
+    { id: 5, role: 'user', content: '本轮提问' },
+    { id: 6, role: 'tool', content: '' },   // 本轮第 1 个
+    { id: 7, role: 'user', content: '[后台任务结束] t1\n', kind: 'background_task' },
+    { id: 8, role: 'tool', content: '' },
+  ]
+  const blocks = [{ id: 'b0', type: 'tool' }, { id: 'b1', type: 'tool' }]
+  assert.equal(inferAnchorFromTools(messages, messages[6], blocks, 4), 1, '钉在本轮第 1 个工具块之后')
+})
+
+t('inferAnchorFromTools：本轮内没有工具（或插入行在本轮起点之前）→ 如实返回 null', () => {
+  // 宁可退末尾兜底，也不假装知道位置
+  const messages = [
+    { id: 1, role: 'user', content: 'q' },
+    { id: 2, role: 'tool', content: '' },                 // 上一轮的工具
+    { id: 3, role: 'user', content: '插入', kind: 'input' },
+  ]
+  const blocks = [{ id: 'b0', type: 'tool' }]
+  assert.equal(inferAnchorFromTools(messages, messages[2], blocks, 2), null, '本轮还没有工具 → 无法推断')
+})
+
+t('【P1】接线：threadPane 必须把本轮起点传给 inferAnchorFromTools', () => {
+  // 判据住在纯模块里、调用点在 threadPane.jsx：**漏传第四个实参时判据永不生效而单测照旧全绿**
+  // （本仓反复出现的静默失效形态，`needsAuthoritativeReload` 的第三个实参踩过同一条）。
+  const pane = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
+  assert.match(
+    pane,
+    /inferAnchorFromTools\(messages, m, blocks, end\)/,
+    '必须传本轮起点 end，否则推断会混入前几轮的工具行、一律退到会话末尾',
+  )
+})
+
 t('inferAnchorFromTools：无法推断时返回 null（调用方才退末尾兜底）', () => {
   // 插入行之前没有任何工具 → 推不出位置，如实返回 null 而不是假装知道
   const messages = [

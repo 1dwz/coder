@@ -73,8 +73,11 @@ export function ThreadPane({
         // **没有锚点时的兜底**（2026-10-18 修，用户报「刷新后插入气泡不显示」的第二半）：
         // `insertAnchor` 只活在内存里，F5 / 切会话后一条都没有。旧实现把它们全扔进
         // `midsTail` 堆到对话末尾——实测 5 条全挤在最后 5 个节点上，顺序是假的。
-        // 这里按「该插入行之前执行过几个工具」把它映射回 blocks 里的对应位置
+        // 这里按「该插入行之前、**本轮内**执行过几个工具」把它映射回 blocks 里的对应位置
         // （见 `turnCut.js::inferAnchorFromTools`：两条来源的 id 不能互查，工具序号是共同锚点）。
+        // **必须把本轮起点 `end` 传进去**：`blocks` 只含本轮的块，锚点也只能在本轮内数工具行；
+        // 从 `messages[0]` 数起会混入前几轮的工具行，N 远大于本轮的工具块数 → 一律退到末尾
+        // （用户报的「插入气泡 / 后台任务结束卡固定在会话底部」，实测 336 vs 本轮 6）。
         //
         // 每条插入行**只解一次**并缓存：下面的 `midsAfter(n)` 会对每个 block 位置各过滤一遍
         // （n = 0..blocks.length），若不缓存，推断（`inferAnchorFromTools` 内部要 `indexOf`
@@ -83,7 +86,7 @@ export function ThreadPane({
         const anchorCache = new Map()
         const resolveAnchor = (m) => {
           if (anchorCache.has(m)) return anchorCache.get(m)
-          const a = anchorValid(m) ? m.insertAnchor : inferAnchorFromTools(messages, m, blocks)
+          const a = anchorValid(m) ? m.insertAnchor : inferAnchorFromTools(messages, m, blocks, end)
           const resolved = typeof a === 'number' ? a : null
           anchorCache.set(m, resolved)
           return resolved

@@ -124,20 +124,32 @@ export function splitMidTurnMessages(messages, end) {
  * 块，一一对应且顺序一致。于是「这条插入行之前执行过几个工具」在两边含义相同——
  * 把它钉在「第 N 个工具块之后」，就恢复出它真实的时间线位置。
  *
+ * ## `turnStart` 不是可选的（2026-10-20 修，勿回退）
+ *
+ * 两侧的**统计范围必须对齐**：`blocks` 只含**本轮**的块，因此「之前执行过几个工具」
+ * 也只能数**本轮**的工具行。旧实现从 `messages[0]` 数起，于是前几轮的工具行被算进来，
+ * N 远大于本轮的工具块数 → 落到下面的「工具块比 DB 少」兜底 → **一律返回末尾**。
+ * 用户报的症状就是「任务执行中插入 / 后台任务结束卡片固定在会话底部」。
+ * 实测（会话 3eb4…，运行中 F5）：插入行之前全表 336 个工具行、本轮只有 6 个；
+ * 旧口径推出 336 > 本轮 32 个工具块 → 钉在末尾（DOM 位置 553/556），新口径 6 → 正确落位。
+ *
  * @param {Array} messages 完整消息列表
  * @param {object} msg 要定位的那条插入消息
- * @param {Array} blocks 本轮实时 block 投影
+ * @param {Array} blocks 本轮实时 block 投影（只含本轮）
+ * @param {number} [turnStart] 本轮起点（`historyEndIndex` 的返回值）：只统计它之后的工具行。
+ *   缺省 0 = 「整份列表就是一轮」（单测与「只有一轮」的调用场景）。
  * @returns {number|null} 「插在第 idx 个 block 之后」的下标；无法推断时 `null`（调用方退末尾）
  */
-export function inferAnchorFromTools(messages, msg, blocks) {
+export function inferAnchorFromTools(messages, msg, blocks, turnStart = 0) {
   const list = Array.isArray(messages) ? messages : []
   const blks = Array.isArray(blocks) ? blocks : []
   if (!blks.length || !msg) return null
   const at = list.indexOf(msg)
   if (at < 0) return null
-  // 这条插入行之前已经落库的工具结果条数
+  const from = Number.isFinite(turnStart) && turnStart > 0 ? Math.floor(turnStart) : 0
+  // 这条插入行之前、**本轮之内**已经落库的工具结果条数（与 blocks 同一范围）
   let toolsBefore = 0
-  for (let i = 0; i < at; i++) {
+  for (let i = from; i < at; i++) {
     if (list[i] && list[i].role === 'tool') toolsBefore++
   }
   if (toolsBefore === 0) return null
