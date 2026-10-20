@@ -49,12 +49,26 @@ export function detectMention(text, pos, opts = {}) {
   const { allowSlash = true } = opts || {}
   const before = text.slice(0, pos)
   // `@` 的条件与 `/` 无关：先判它，Goal 模式下也能正常插入文件引用。
+  // `\s` 含换行，因此「行首的 @」天然成立。
   let m = before.match(/(^|\s)@([^\s]*)$/)
   if (m) return { type: '@', start: pos - m[2].length - 1, query: m[2] }
   if (!allowSlash) return null
-  // `/` 只在整行开头生效（避免把路径里的斜杠当成命令）
-  m = before.match(/^\/([^\s]*)$/)
-  if (m) return { type: '/', start: 0, query: m[1] }
+  // `/` 的判据是「**当前行**行首」，不是「整串开头」。
+  //
+  // 2026-10-21 实测缺陷（三条症状同一个根因，旧判据是 `^\/([^\s]*)$`，`^` 指整串开头）：
+  //   ① 点输入区下方的「/ 命令」按钮时正文已有内容 → 得到 `修复bug/` → 候选框**根本不弹**
+  //      （用户点了按钮，什么都没发生；对照：同样的操作点「@ 引用文件」能弹出 50 条）；
+  //   ② 先换行再打 `/go`（`第一行\n/go`）→ 也不弹：`^` 仍指向整串开头，
+  //      所以「把 / 放到行首」这条路同样走不通；
+  //   ③ 反过来，行首写一个路径 `/api/health` → **误弹菜单**，而 Enter 是「选中候选」的键：
+  //      实测 `/api/health` + Enter → textarea 变成 `/apatch-module-dev `（整段路径被替换掉）。
+  //      这不是"多弹一个框"的噪声，是**丢输入**。
+  //
+  // 因此判据两条：行首（`^` 或 `\n` 之后）+ query 内不得含 `/`（路径特征）。
+  // 后者正是 ③ 的护栏：`api/health` 含 `/` → 不认作命令补全，Enter 回到「发送」语义。
+  // 「看看 /goal 是怎么实现的」这类句中斜杠仍不触发（不在行首）。
+  m = before.match(/(?:^|\n)\/([^\s/]*)$/)
+  if (m) return { type: '/', start: pos - m[1].length - 1, query: m[1] }
   return null
 }
 

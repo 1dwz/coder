@@ -1302,11 +1302,19 @@ export default function App() {
 
   function insertTrigger(ch) {
     const ta = taRef.current
-    // `@` 前必须有一个分隔符，否则补全态判据（`(^|\s)@`）不成立：
-    // 中文正文后面直接拼 `@`（「修复bug@」）既不弹候选，也不会被后端当成 @引用 展开
-    // ——用户点了「@ 引用文件」却什么也没发生。`/` 只在行首生效，同理补一个空格。
-    const needsGap = ch === '@' && input.length > 0 && !/\s$/.test(input)
-    const next = `${input}${needsGap ? ' ' : ''}${ch}`
+    // 触发符必须落在判据认的位置上，否则「点了按钮什么都没发生」：
+    //  · `@` 的判据是 `(^|\s)@` → 中文正文后面直接拼 `@`（「修复bug@」）既不弹候选，
+    //    也不会被后端当成 @引用 展开 → 补一个**空格**（已有空白则不加）；
+    //  · `/` 的判据是「**当前行**行首」→ 正文已有内容时必须先补**换行**，补空格没用
+    //    （2026-10-21 实测：`修复bug` + 点「/ 命令」→ `修复bug/`、pop=false；
+    //      甚至手工换成 `修复bug\n/` 在旧判据下也不弹，因为旧判据只认整串开头）。
+    // 两者的分隔符不同（空格 vs 换行），**不能共用一个「要不要补」的判据**：
+    // 第一版就是这么写错的（`ch !== '/' || …` 让 `@` 永远算「已在行首」→ 补空串 →
+    // `修复bug@` 又退化成不弹，被探针当场抓住）。
+    const gap = ch === '/'
+      ? (input && !input.endsWith('\n') ? '\n' : '')
+      : (input && !/\s$/.test(input) ? ' ' : '')
+    const next = `${input}${gap}${ch}`
     setInput(next)
     setMention(detectMention(next, next.length, { allowSlash: !goalMode }))
     setMentionIdx(0)

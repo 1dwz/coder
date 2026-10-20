@@ -47,6 +47,47 @@ t('/ 只在整行开头命中', () => {
   assert.equal(detectMention('D:/x', 4), null)
 })
 
+// ── `/` 的判据是「当前行行首」+ query 不含 `/`（2026-10-21 实测缺陷的三条症状）─────
+//
+// 旧判据是 `^\/([^\s]*)$`（`^` = **整串**开头），于是：
+//   ① 点「/ 命令」按钮时正文已有内容 → `修复bug/` → 候选框根本不弹（点按钮毫无反应）；
+//   ② 先换行再打 `/go`（`第一行\n/go`）→ 也不弹：`^` 仍指向整串开头；
+//   ③ 行首写路径 `/api/health` → **误弹菜单**，而 Enter 是「选中候选」的键 →
+//      实测 textarea 被替换成 `/apatch-module-dev `（整段路径丢了）。
+// 三条同一个根因；下面每条各钉一次。
+t('/ 在**当前行**行首命中（不要求整串开头）', () => {
+  // 第一行行首（原有行为，不得退化）
+  assert.deepEqual(detectMention('/', 1), { type: '/', start: 0, query: '' })
+  // 第二行行首：start 必须是 `/` 的真实下标，不是 0
+  assert.deepEqual(detectMention('第一行\n/go', 7), { type: '/', start: 4, query: 'go' })
+  assert.deepEqual(detectMention('a\n/', 3), { type: '/', start: 2, query: '' })
+  // 句中斜杠仍不触发（「看看 /goal 是怎么实现的」不该变成命令菜单）
+  assert.equal(detectMention('看看 /goal', 8), null)
+  assert.equal(detectMention('修复bug/', 8), null, '正文末尾拼一个 / 不算行首（点按钮必须先补换行）')
+  assert.equal(detectMention('修复bug /go', 10), null)
+})
+
+t('/ 的 query 含 `/` 时不认作补全（路径不该弹菜单，Enter 必须还是「发送」）', () => {
+  // 行首路径：这正是旧判据的误弹面，且 Enter 会把整段文字替换成一条技能名
+  assert.equal(detectMention('/api/health', 11), null)
+  assert.equal(detectMention('/usr/bin/env', 12), null)
+  assert.equal(detectMention('/a/b', 4), null)
+  // 第二行行首的路径同样不弹
+  assert.equal(detectMention('看下\n/api/health', 14), null)
+  // 不含 `/` 的正常命令名照旧命中（别把这条护栏写过头）
+  assert.equal(detectMention('/goal', 5).query, 'goal')
+  assert.equal(detectMention('/spec_kit-x.y', 14).query, 'spec_kit-x.y', '命令名允许 _ - .')
+  assert.equal(detectMention('/go', 3).query, 'go')
+})
+
+t('@ 的判据不受 `/` 那两条改动影响（行首与空白后都命中，冒号路径不误判）', () => {
+  // `@` 用的是 `(^|\s)@`，`\s` 含换行 → 行首与换行后都成立
+  assert.deepEqual(detectMention('@src', 4), { type: '@', start: 0, query: 'src' })
+  assert.deepEqual(detectMention('第一行\n@src', 8), { type: '@', start: 4, query: 'src' })
+  // 路径里的 @ 不算触发（邮箱形态）
+  assert.equal(detectMention('a@b', 3), null)
+})
+
 t('光标后方的内容不影响判定', () => {
   const text = '@src 后面的字'
   assert.equal(detectMention(text, 4).query, 'src')
@@ -255,6 +296,50 @@ t('files 为 null 时返回空数组（不抛）', () => {
 // 这里守的是「失败不得写成真值」这一条：它是**一个 token 的改动**（`null` → `[]`），
 // 而后果是整段补全静默失效，所以值得钉住。真实浏览器的另一半守卫在
 // `scripts/dom-check.mjs`（注入一次失败 → 看是否还能重试出候选）。
+t('App.jsx::insertTrigger 的分隔符：`/` 补换行、`@` 补空格（两者判据不同，不得共用一个「要不要补」）', () => {
+  // 2026-10-21 实测缺陷：`/` 直接拼在正文末尾 → `修复bug/` → `/` 补全判据不成立 →
+  // 点「/ 命令」按钮**什么都不弹**。修法是按「当前行是否已空」补换行。
+  // 而 `@` 的判据是 `(^|\s)@`，只需一个空格。
+  //
+  // 这条断言存在的直接原因：修 `/` 的第一版把两者的分隔符合并成一个
+  // `const atLineStart = ch !== '/' || …` —— `@` 于是永远算「已在行首」，补空串，
+  // `修复bug@` 退化成不弹（探针当场抓到 pop=false n=0）。两个分支**必须分开**。
+  // 反向对照：把 gap 改回 `ch === '@' && …` 的旧写法（`/` 只补空格）→ 本条红。
+  //
+  // ⚠ 这里必须扫**原文**、不能扫 `stripNoise` 剥壳后的代码（铁律 10′）：判据要看的是
+  // **字符串字面量**（`'\n'` / `' '`），而剥壳会把它们整段抹成 `''` → 断言恒红。
+  // 注释里不出现下面这两组片段（`endsWith('\n') ? '\n'`、`/\s$/.test(input) ? ' '`），
+  // 所以扫原文不会把注释误判成实现。
+  const app = readFileSync(fileURLToPath(new URL('./App.jsx', import.meta.url)), 'utf8')
+  const at = app.indexOf('function insertTrigger(ch)')
+  assert.ok(at > 0, '找不到 App.jsx::insertTrigger（写法变了请同步本用例）')
+  const open = app.indexOf('{', at)
+  let depth = 0
+  let end = -1
+  for (let i = open; i < app.length; i++) {
+    if (app[i] === '{') depth++
+    else if (app[i] === '}') { depth--; if (depth === 0) { end = i; break } }
+  }
+  assert.ok(end > open, 'insertTrigger 花括号没配平（取样失败，先修取样别改断言）')
+  const body = app.slice(open + 1, end)
+
+  assert.match(body, /ch === '\/'/, '必须按触发符分支算分隔符（`/` 与 `@` 的判据不同）')
+  // `/` 分支：当前行已有内容 → 补 `\n`
+  assert.match(
+    body,
+    /endsWith\('\\n'\)\s*\?\s*'\\n'/,
+    '`/` 必须按「当前行是否已有内容」补**换行**（补空格没用：`/` 的判据是行首）',
+  )
+  // `@` 分支：末尾非空白才补空格
+  assert.match(
+    body,
+    /\/\\s\$\/\.test\(input\)\s*\?\s*' '/,
+    '`@` 必须补**空格**（判据是 `(^|\\s)@`）：与 `/` 的分支分开写，不得共用一个判据',
+  )
+  // 触发符仍落在判据认的位置之后，并且真的调了 detectMention
+  assert.match(body, /detectMention\(next, next\.length, \{ allowSlash: !goalMode \}\)/, '插入后必须重算补全态')
+})
+
 t('App.jsx::ensureFiles 失败时不得把空数组写进缓存（空数组是真值，会让守卫永久短路）', () => {
   const src = readFileSync(fileURLToPath(new URL('./App.jsx', import.meta.url)), 'utf8')
   // 用锚点 + 大括号配平切出函数体（不用正则截到下一个 function：体内有箭头函数与对象字面量）

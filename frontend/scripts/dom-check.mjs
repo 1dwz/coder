@@ -640,6 +640,87 @@ try {
     }
   }
 
+  // ── 「/ 命令」按钮必须真的弹出候选；行首路径不得误弹（误弹 + Enter 会毁掉输入）──────
+  //
+  // 2026-10-21 修的缺陷（三条症状同一个根因，旧判据 `^\/…` 是**整串**开头）：
+  //   ① 正文已有内容时点「/ 命令」→ `修复bug/` → 候选框根本不弹（点了没反应）；
+  //   ② 先换行再打 `/go` → 也不弹；
+  //   ③ 行首写路径 `/api/health` → **误弹菜单**，而 Enter 是「选中候选」的键 →
+  //      实测 textarea 被替换成 `/apatch-module-dev `（整段路径丢了）。
+  // 静态那半守卫在 `src/mention.test.mjs`；这里量真实点击/真实键盘。
+  // ⚠ 本块**不得按 Enter**：修好后 Enter 是「发送」，会真的发起一条任务（浪费 token 且污染会话）。
+  {
+    const readPop = async () => JSON.parse(await evaluate(`(() => {
+      const t = document.querySelector('textarea');
+      const pop = document.querySelector('.mention-pop');
+      return JSON.stringify({
+        ta: t ? t.value : null,
+        pop: !!pop,
+        n: pop ? pop.querySelectorAll('.mention-item').length : 0,
+      });
+    })()`))
+    const resetInput = async () => {
+      await evaluate(`(() => { const x = document.querySelector('.gic-exit'); if (x) x.click(); return !!x })()`)
+      await sleep(400)
+      await evaluate(`(() => { const t = document.querySelector('textarea'); if (t) { t.focus(); t.setSelectionRange(0, t.value.length); } return !!t })()`)
+      await client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId)
+      await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId)
+      await sleep(350)
+    }
+    const setText = async (text) => {
+      await evaluate(`(() => { const t = document.querySelector('textarea'); if (t) { t.focus(); t.setSelectionRange(0, 0); } return !!t })()`)
+      await sleep(150)
+      if (text) await client.send('Input.insertText', { text }, sessionId)
+      await sleep(350)
+    }
+    const clickHint = async (label) => {
+      const ok = await evaluate(`(() => {
+        const el = [...document.querySelectorAll('.hint-key')].find((x) => (x.textContent || '').includes(${JSON.stringify(label)}));
+        if (el) el.click();
+        return !!el;
+      })()`)
+      await sleep(1200)
+      return ok
+    }
+
+    await resetInput()
+    await setText('')
+    const hintsOk = await clickHint('/ 命令')
+    const ctl = await readPop()
+    check('@ 补全弹层的姊妹检查：空输入框点「/ 命令」弹出候选',
+      hintsOk && ctl.pop && ctl.n > 0, JSON.stringify(ctl))
+
+    await resetInput()
+    await setText('修复bug')
+    await clickHint('/ 命令')
+    const withText = await readPop()
+    check('「/ 命令」在**正文已有内容**时也弹出候选（触发符必须先补换行落到行首）',
+      withText.pop && withText.n > 0 && /\n\/$/.test(withText.ta || ''),
+      JSON.stringify(withText))
+
+    // 行首路径：必须不弹（否则 Enter 会把整段文字替换成一条技能名）
+    await resetInput()
+    await setText('/api/health')
+    const path = await readPop()
+    check('行首写路径 `/api/health` 不得误弹命令菜单（误弹 + Enter = 丢输入）',
+      !path.pop && path.n === 0, JSON.stringify(path))
+
+    await resetInput()
+    await setText('第一行\n/go')
+    const line2 = await readPop()
+    check('第二行行首的 `/go` 也能弹出候选（判据是当前行行首，不是整串开头）',
+      line2.pop && line2.n > 0, JSON.stringify(line2))
+
+    await resetInput()
+    await setText('修复bug')
+    await clickHint('@ 引用文件')
+    const atText = await readPop()
+    check('对照：「@ 引用文件」在正文已有内容时仍弹出候选（分隔符各自独立，未退化）',
+      atText.pop && atText.n > 0, JSON.stringify(atText))
+
+    await resetInput()
+  }
+
   // ── 从候选里选 `/goal`：触发段必须被就地删掉（否则它成了目标正文的一部分）──────
   //
   // 2026-10-21 修的缺陷：`applyMention` 的内置命令分支依赖 `stripGoalTrigger` 删触发词，
