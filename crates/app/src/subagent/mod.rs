@@ -684,8 +684,179 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
 // 执行器（并发派发 + 重试退避）
 // ---------------------------------------------------------------------------
 
-/// 子任务并发上限。
+/// 单批次内子任务并发上限（**每批次一份闸门**）。
+///
+/// 它只回答「这一次 `spawn_subagent` 里同时跑几个」。全进程同时跑多少由
+/// [`GLOBAL_CONCURRENCY`] 与 [`GlobalGate`] 决定——两者是**两道闸门**，不可互相替代：
+/// 只有每批次的闸门时，N 个任务各派一批即 N×5 个并发，无任何全局上界。
 pub const MAX_CONCURRENCY: usize = 5;
+
+/// 全进程同时执行的子任务上限（**全局闸门**的默认值，7x24 有界性要求）。
+///
+/// 为什么必须有：`MAX_CONCURRENCY` 是 `execute()` 内的 `Semaphore`，作用域是**一次派发**。
+/// 有 N 个任务各自派 25 个子代理时，实际并发是 `5 × N`——没有任何上界，
+/// 每个并发子代理都持独立子会话 + DB 行 + 一条真实 LLM 流。这是「有界性」的真实缺口：
+/// 单批看起来有界，全进程无界。
+///
+/// 取值 8 的依据：本机 12 逻辑 CPU，主任务自身（LLM 流 + 工具轮）与 HTTP/SSE 也要占核；
+/// 子代理是 IO 密集型（等 LLM 上游），8 个并发流既能把上游带宽吃满，又留得下 CPU 给
+/// 事件落库与 SSE 序列化。
+pub const GLOBAL_CONCURRENCY: usize = 8;
+/// 全局并发上限的允许范围（经设置键 [`SETTING_MAX_CONCURRENCY`] 调整）。
+///
+/// 下限 1：0 会让所有子代理永久排队（看起来像卡死，实际是配置）。
+/// 上限 64：每个并发子代理 = 一条 LLM 流 + 一个子会话，无上限时 DB 写与内存都会失控。
+pub const GLOBAL_CONCURRENCY_MIN: usize = 1;
+pub const GLOBAL_CONCURRENCY_LIMIT: usize = 64;
+/// 全局并发上限的设置键。
+pub const SETTING_MAX_CONCURRENCY: &str = "subagent_max_concurrency";
+
+/// 全局并发闸门的内部计数。`limit` 可在运行期调整。
+#[derive(Debug, Default)]
+struct GateInner {
+    limit: usize,
+    in_use: usize,
+    /// 正在等槽的调用数（健康读数用：它是「排队深度」的唯一来源）。
+    waiting: usize,
+}
+
+/// 全进程共享的并发闸门：**计数 + Notify**，而不是 `Semaphore`。
+///
+/// 为什么不用 `tokio::sync::Semaphore`：它的容量**构造后不可变**。要让上限可经设置键调整，
+/// 只能重建一个新信号量替换指针，而替换时在飞的 permit 仍握在旧信号量上 ⇒ 瞬时并发
+/// 可达「旧上限 + 新上限」，那等于在调整那一刻把有界性破掉（`AGENTS.md` 要求上限是
+/// **硬**上界，不是过渡期近似）。
+///
+/// 本实现把 `limit` 与 `in_use` 放进同一把锁：
+/// - 上限**调低**到当前占用以下时不驱逐任何在飞任务，只让新的 acquire 排队，
+///   直到 `in_use < limit` 才放行 ⇒ `in_use` 恒 `<= max(调整前占用, limit)`，
+///   且**只会**因调低上限而出现短暂的「占用 > 上限」，不会因调高而超发。
+/// - 判据唯一：谁算「满了」只由 [`GateInner::limit`] 一处决定。
+struct GlobalGate {
+    inner: std::sync::Mutex<GateInner>,
+    notify: tokio::sync::Notify,
+}
+
+/// 一次全局并发槽的占用凭据（Drop 即释放并唤醒一个等待者）。
+struct GlobalPermit {
+    gate: Arc<GlobalGate>,
+}
+
+impl Drop for GlobalPermit {
+    fn drop(&mut self) {
+        let mut g = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.in_use = g.in_use.saturating_sub(1);
+        drop(g);
+        // `notify_one` 而非 `notify_waiters`：一次释放只应唤醒一个等待者
+        // （唤醒全部会让它们抢同一张 permit，被唤醒又睡回去，白白抖动）。
+        self.gate.notify.notify_one();
+    }
+}
+
+impl GlobalGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(GateInner {
+                limit: limit.max(GLOBAL_CONCURRENCY_MIN),
+                ..GateInner::default()
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// 申请一个全局并发槽；满则排队等待（**无超时**：子代理的执行本来就无预算）。
+    async fn acquire(self: &Arc<Self>) -> GlobalPermit {
+        loop {
+            {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.in_use < g.limit {
+                    g.in_use += 1;
+                    return GlobalPermit {
+                        gate: Arc::clone(self),
+                    };
+                }
+                g.waiting += 1;
+            }
+            // 只等一次通知：醒来后回到循环顶部重判（释放者只唤醒一个，
+            // 若被别的等待者抢走就继续等——不能假设「被唤醒 = 有槽」）。
+            self.notify.notified().await;
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.waiting = g.waiting.saturating_sub(1);
+        }
+    }
+
+    /// `(limit, in_use, waiting)`：健康端点与测试的唯一读数来源。
+    fn stats(&self) -> (usize, usize, usize) {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.limit, g.in_use, g.waiting)
+    }
+
+    /// 调整上限（已钳制）。**不驱逐**在飞任务，见类型文档。
+    fn set_limit(&self, limit: usize) {
+        let limit = limit.clamp(GLOBAL_CONCURRENCY_MIN, GLOBAL_CONCURRENCY_LIMIT);
+        let newly_free = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = g.limit;
+            g.limit = limit;
+            // 上限调高 = 腾出槽位：唤醒一个等待者（它醒来会自己重判，
+            // 多唤醒无益；后续释放会继续唤醒）。
+            limit > before && g.in_use < limit
+        };
+        if newly_free {
+            self.notify.notify_one();
+        }
+    }
+}
+
+/// 进程级全局闸门。
+///
+/// 为什么是 `static` 而不是 `AppState` 的字段：`subagent::execute` 的签名已被 8 个参数占满，
+/// 且现有调用点（`agent/mod.rs` 的派发分支）只传业务上下文；再挂一个「闸门」参数会让
+/// 「谁能派子代理」这个判据散到调用点。而闸门本身是**进程唯一**的（不是每 State 一份），
+/// 与 `RUNNER` 同款 `OnceLock`。
+///
+/// 这与 `Db` / `residents` 刻意挂实例的理由不冲突：那两处的读数是**每库 / 每实例**的属性，
+/// 测试并发装配多个 `SharedState` 时会互相覆盖；而「全进程同时跑几个子代理」本就是
+/// 跨 State 的物理事实（内存与上游带宽只有一份）。
+static GLOBAL_GATE: OnceLock<Arc<GlobalGate>> = OnceLock::new();
+
+/// 取全局闸门（首次调用时按默认上限建）。
+fn gate() -> Arc<GlobalGate> {
+    GLOBAL_GATE
+        .get_or_init(|| Arc::new(GlobalGate::new(GLOBAL_CONCURRENCY)))
+        .clone()
+}
+
+/// 按设置值设定全局并发上限（钳制到 [`GLOBAL_CONCURRENCY_MIN`]..=[`GLOBAL_CONCURRENCY_LIMIT`]）。
+///
+/// 调用点：`bootstrap` 读一次设置、`PUT /api/settings` 写入后立刻生效
+/// （与 `lan_enabled` 同口径：不必重启）。
+pub fn set_global_limit(limit: usize) {
+    gate().set_limit(limit);
+}
+
+/// 全局并发读数：`(limit, in_use, waiting)`，供 `/api/health` 的 `subagents` 段。
+///
+/// 「从未派发过子代理」返回的是真实的 `(8, 0, 0)`，不是 null——闸门恒存在，
+/// 读不到的情形不存在，因此这里不用 `Option`。
+pub fn global_gate_stats() -> (usize, usize, usize) {
+    gate().stats()
+}
+
+/// 全局并发上限（已钳制），从设置键 [`SETTING_MAX_CONCURRENCY`] 读。
+///
+/// **唯一判据**：启动（`bootstrap`）与保存设置（`PUT /api/settings`）都只经它取值，
+/// 两处各写一份解析必然漂移（一处钳到 64、一处不钳），而漂移的后果是「界面上写着 8、
+/// 实际跑着 200」。坏值 / 缺失 / 0 一律回落默认 [`GLOBAL_CONCURRENCY`]。
+pub fn setting_global_limit(db: &crate::db::Db) -> usize {
+    db.get_setting(SETTING_MAX_CONCURRENCY)
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(GLOBAL_CONCURRENCY)
+        .clamp(GLOBAL_CONCURRENCY_MIN, GLOBAL_CONCURRENCY_LIMIT)
+}
+
 /// 一次 `spawn_subagent` 调用允许派发的子任务数上限。
 ///
 /// `execute` 会为**每个**子任务立即创建子会话、运行记录与 future（并发闸门只限制同时执行数，
@@ -809,8 +980,13 @@ pub(crate) fn child_tools_for_test(cwd: &str, agent_type: &str) -> Option<Vec<St
 /// 单个子任务的执行闭环：建子会话 → 调 runner → 成功 done / 失败重试（退避 3s/9s）→ 终态落库。
 /// 返回该 run 落库后的最终记录。
 ///
-/// `sem` 为并发闸门：**只在真正调用 runner 期间持槽**，重试退避（3s/9s）期间释放，
+/// `sem` 为**批次**并发闸门：**只在真正调用 runner 期间持槽**，重试退避（3s/9s）期间释放，
 /// 否则一个失败重试的子代理会空占并发槽十几秒，饿死排队中的其他子任务。
+///
+/// 除批次闸门还要过**全局**闸门（[`gate`]）：批次闸门只管「这一次 `spawn_subagent` 里同时
+/// 跑几个」，N 个任务各派一批即 N×5 个并发、全进程无上界。两道闸门在同一处获取、
+/// 同一作用域释放，且**全局先取**——先占全局槽再占批次槽不会造成「批次槽被占着等全局槽」
+/// 的假排队（反过来的顺序会让批次里明明有空位却整体卡在全局闸门上）。
 // 参数是「一个子任务执行闭环所需的全部上下文」（含批次归属与并发闸门）；
 // 抽成结构体只会把同一批借用再包一层，调用点更冗长，故保留扁平签名。
 #[allow(clippy::too_many_arguments)]
@@ -1010,10 +1186,15 @@ async fn run_single(
         );
 
         let started = std::time::Instant::now();
-        // 只在调用 runner 期间持有并发槽；permit 在本作用域结束时释放，
-        // 之后的退避 sleep 不再占用（见函数文档）。
+        // 只在调用 runner 期间持有并发槽；两个 permit 都在 `outcome` 块内，
+        // 块结束即释放，之后的退避 sleep 不再占用（见函数文档）——
+        // 否则一个失败重试的子代理会空占全局槽十几秒，把**全进程**的并发额度拖住。
+        //
+        // **全局槽先取、批次槽后取**：反过来的话，批次槽会先被占满，
+        // 然后整批卡在全局闸门上——而此刻别的批次可能还剩空位。
         let outcome = {
             let _permit = sem.acquire().await;
+            let _global = gate().acquire().await;
             let child = (runner)(
                 state.clone(),
                 session_id.clone(),

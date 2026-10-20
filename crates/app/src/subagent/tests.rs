@@ -895,6 +895,136 @@ async fn panic的子任务被如实标注且不阻塞整批交付() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **全局并发闸门真的在限制全进程并发**（7x24 有界性的核心护栏）。
+///
+/// 判据必须能区分新旧实现：
+/// - 旧实现只有 `execute()` 内的 `Semaphore::new(MAX_CONCURRENCY)`，**每批次一份**。
+///   于是同时发起 3 批 × 每批 4 个子任务时，实际并发可达 12（> 全局上限 3）。
+/// - 新实现多一道全局闸门：任一时刻「在 runner 里的子任务数」不得超过全局上限。
+///
+/// 测法：把全局上限设成 3，并发发起 3 批（各 4 项），在 runner 里用原子计数器记录
+/// **峰值并发**与**峰值时的占用读数**。旧实现峰值必然 > 3，新实现恒 ≤ 3。
+///
+/// 反向对照（实测有效，见交付说明）：把 `run_single` 里的 `gate().acquire()` 删掉 →
+/// 峰值一路顶到 12，断言即红。
+///
+/// 用 `runner_test_guard` 串行化：本用例把**进程级**全局上限改成 3，而闸门是进程单例，
+/// 与其它子代理用例并行会互相影响。
+#[tokio::test]
+async fn 全局闸门限制跨批次的并发总量() {
+    let _guard = runner_test_guard().await;
+    let (state, dir) = test_state("global-gate");
+
+    // 上限压到 3：远小于「3 批 × 每批 4 项 = 12」，差异足够大，不会被调度抖动掩盖。
+    const LIMIT: usize = 3;
+    set_global_limit(LIMIT);
+
+    // runner 里记录的峰值并发（真正在跑的 runner 数）与同时读到的闸门占用。
+    static PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static PEAK_READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    PEAK.store(0, std::sync::atomic::Ordering::SeqCst);
+    LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
+    PEAK_READING.store(0, std::sync::atomic::Ordering::SeqCst);
+
+    set_runner_override(Arc::new(|_state, _sid, _task, _tools, _model, _system| {
+        Box::pin(async move {
+            use std::sync::atomic::Ordering;
+            let now = LIVE.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK.fetch_max(now, Ordering::SeqCst);
+            // 闸门占用读数：它应当恒 ≤ 上限（在 runner 里的任务正是持槽的那些）。
+            let (_, in_use, _) = global_gate_stats();
+            PEAK_READING.fetch_max(in_use, Ordering::SeqCst);
+            // 给别的批次足够的机会重叠进来：没有全局闸门时这里就是超限的窗口。
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+            Some("ok".to_string())
+        })
+    }));
+
+    let cwd = dir.to_string_lossy().to_string();
+    let parent = state.db.create_session(&cwd).unwrap();
+    let mk_batch = || {
+        parse_args(&serde_json::json!({
+            "tasks": (0..4).map(|i| serde_json::json!({
+                "name": format!("n{i}"), "description": "d", "task": "干活"
+            })).collect::<Vec<_>>()
+        }))
+        .unwrap()
+    };
+    // 三批并发发起（模拟「三个任务各自派一批」）。
+    let batches: Vec<_> = (0..3)
+        .map(|_| {
+            let (state, parent_id, cwd, tasks) =
+                (state.clone(), parent.id.clone(), cwd.clone(), mk_batch());
+            tokio::spawn(async move {
+                execute(state, &parent_id, &cwd, tasks, None, None, None, None).await
+            })
+        })
+        .collect();
+    for b in batches {
+        let r = tokio::time::timeout(Duration::from_secs(60), b)
+            .await
+            .expect("批次应在合理时间内跑完")
+            .expect("批次任务不应 panic");
+        assert_eq!(r["results"].as_array().unwrap().len(), 4);
+    }
+
+    let peak = PEAK.load(std::sync::atomic::Ordering::SeqCst);
+    let peak_reading = PEAK_READING.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        peak <= LIMIT,
+        "全局闸门必须限制跨批次并发总量：上限 {LIMIT}，实测峰值 {peak}\
+         （旧实现只有每批次闸门，峰值可达 12）"
+    );
+    assert!(
+        peak_reading <= LIMIT,
+        "闸门占用读数不得超上限：上限 {LIMIT}，实测 {peak_reading}"
+    );
+    // 反向护栏：证明这个用例**真的压到了上限**，否则「峰值 ≤ 3」可能只是没并发起来。
+    assert!(
+        peak >= 2,
+        "用例必须真的压出并发（否则断言恒真、是假护栏）：实测峰值 {peak}"
+    );
+
+    // 闸门在上限调回默认值后必须回到空闲
+    set_global_limit(GLOBAL_CONCURRENCY);
+    let (limit, in_use, waiting) = global_gate_stats();
+    assert_eq!(limit, GLOBAL_CONCURRENCY, "上限应已恢复默认");
+    assert_eq!(in_use, 0, "全部结束后占用必须归零（否则就是 permit 泄漏）");
+    assert_eq!(waiting, 0, "全部结束后不得有残留等待者");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 全局上限的**钳制**与坏值回落（判据唯一在 `setting_global_limit`）。
+///
+/// 为什么必须有：这个值决定全进程并发，写错一个数字不该把进程变成「0 并发」
+/// （永久排队，看起来像卡死）或「200 并发」（DB 与内存失控）。
+/// 反向对照：把 `clamp` 去掉 → 0 与 999 会原样生效，断言即红。
+#[test]
+fn 全局上限钳制在允许范围内且坏值回落默认() {
+    let (state, dir) = test_state("global-limit-setting");
+    let set = |v: &str| {
+        state.db.set_setting(SETTING_MAX_CONCURRENCY, v).unwrap();
+        setting_global_limit(&state.db)
+    };
+    // 未设置 → 默认
+    assert_eq!(setting_global_limit(&state.db), GLOBAL_CONCURRENCY);
+    // 合法值原样
+    assert_eq!(set("4"), 4);
+    // 0 → 下限（不能变成「永久排队」）
+    assert_eq!(set("0"), GLOBAL_CONCURRENCY_MIN);
+    // 超上限 → 钳到硬顶
+    assert_eq!(set("999"), GLOBAL_CONCURRENCY_LIMIT);
+    // 坏值 / 空白 → 默认
+    assert_eq!(set("abc"), GLOBAL_CONCURRENCY);
+    assert_eq!(set("  "), GLOBAL_CONCURRENCY);
+    // 负数（parse 失败）→ 默认
+    assert_eq!(set("-3"), GLOBAL_CONCURRENCY);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 结果截断的**落库形态**：拼接后的完整文案（截断点 + 提示语）语义保持。
 /// 截断本身的 UTF-8 边界契约由 `text::tests` 覆盖，这里只验调用侧的组装。
 #[test]

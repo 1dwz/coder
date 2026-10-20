@@ -872,6 +872,10 @@ struct SettingsDto {
     /// 长期目标的 token 预算（0 = 不设限；正数上限 `goal::TOKEN_BUDGET_LIMIT`）。
     #[serde(default)]
     goal_token_budget: i64,
+    /// 全进程同时执行的子代理上限（读自实际生效的闸门，不是读设置原值——
+    /// 设置可能被手改成 200 而闸门已钳到 64，界面必须显示**真正生效**的那个数）。
+    #[serde(default)]
+    subagent_max_concurrency: usize,
 }
 
 /// 一个「模型用途」的视图行。
@@ -1119,6 +1123,9 @@ async fn get_settings(
         goal_max_turns: crate::goal::max_turns_setting(&state.db),
         goal_ask_timeout_secs: crate::goal::setting_goal_ask_timeout(&state.db),
         goal_token_budget: crate::goal::token_budget_setting(&state.db),
+        // 报**闸门实际生效值**（不是设置原值）：手改成 200 时闸门已钳到 64，
+        // 界面显示原值会让人以为 200 生效了。
+        subagent_max_concurrency: crate::subagent::global_gate_stats().0,
     })
     .into_response()
 }
@@ -1286,6 +1293,12 @@ struct SettingsPut {
     /// 长期目标 token 预算（0 = 不设限；负数按 0 处理）。
     #[serde(default)]
     goal_token_budget: Option<i64>,
+    /// 全进程同时执行的子代理上限（钳制在 `subagent::GLOBAL_CONCURRENCY_MIN..=GLOBAL_CONCURRENCY_LIMIT`）。
+    ///
+    /// 保存后**立即生效**（不必重启）：与 `lan_enabled` 同口径——它是运行时闸门，
+    /// 而不是只在启动读一次的配置。
+    #[serde(default)]
+    subagent_max_concurrency: Option<usize>,
 }
 
 async fn put_settings(State(state): State<SharedState>, Json(req): Json<SettingsPut>) -> Response {
@@ -1366,6 +1379,19 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
             state
                 .db
                 .set_setting(crate::goal::SETTING_TOKEN_BUDGET, &clamped.to_string())?;
+        }
+        if let Some(limit) = req.subagent_max_concurrency {
+            // 与 `goal::*` 同口径：钳制而非 400 拒绝（写错一个数字不该让整份设置存不进去）。
+            // 但这一项**额外**要立刻落到运行中的闸门——它是有界性的执行点，不是纯配置。
+            let clamped = limit.clamp(
+                crate::subagent::GLOBAL_CONCURRENCY_MIN,
+                crate::subagent::GLOBAL_CONCURRENCY_LIMIT,
+            );
+            state.db.set_setting(
+                crate::subagent::SETTING_MAX_CONCURRENCY,
+                &clamped.to_string(),
+            )?;
+            crate::subagent::set_global_limit(clamped);
         }
         Ok(())
     })();

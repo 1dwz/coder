@@ -238,6 +238,7 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
             "pending": ask.pending,
             "answered_total": ask.answered_total,
         },
+        "subagents": subagents_health(),
         "goal_draft": {
             // 挂起中的目标草稿审批数：有界（`goal::draft::MAX_PENDING_DRAFTS`）。
             //
@@ -296,6 +297,30 @@ pub async fn snapshot(state: &SharedState) -> serde_json::Value {
         // 不参与 `status` 判定：它只是一份**可选**的便利数据 —— 拉不到时用户手填
         // 一样能配好模型，把它接进降级判据会让离线环境永远报红。
         "catalog": state.catalog.health_json(),
+    })
+}
+
+/// 子代理的并发读数：全局闸门的 `(上限, 占用, 排队)`。
+///
+/// 为何必须有：`subagent::MAX_CONCURRENCY` 是**每批次**的闸门，N 个任务各派一批就是
+/// `5 × N` 个并发子代理，而在这之前 `/api/health` 里**一个数都看不到**——
+/// 「全进程同时跑着 60 个子代理」与「一个都没跑」长得完全一样。
+/// 这是 7x24 标准里「有界性必须可观测」的直接要求。
+///
+/// 为何不返回 `null`：闸门恒存在（`OnceLock` 首次访问即建），读不到的情形不存在；
+/// 这里的 0 是真实的 0，不是「读不到」。这与 `db.active_runs` 刻意保留
+/// `Option` 的理由相反——那个查库会失败，这个只是读内存计数。
+fn subagents_health() -> serde_json::Value {
+    let (limit, in_use, waiting) = crate::subagent::global_gate_stats();
+    json!({
+        // 上限（经设置键 `subagent_max_concurrency` 可调，钳制在 1..=64）
+        "limit": limit,
+        // 当前真正在执行 runner 的子任务数（退避等待期不占槽）
+        "in_use": in_use,
+        // 排队等全局槽的子任务数：持续 >0 说明上限偏小或上游变慢
+        "waiting": waiting,
+        // 每批次的闸门上限：与 limit 分开报，否则看不出「单批有界、全进程无界」这个区别
+        "per_batch_limit": crate::subagent::MAX_CONCURRENCY,
     })
 }
 

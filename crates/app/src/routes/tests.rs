@@ -2029,6 +2029,70 @@ async fn 设置视图带出各用途的生效模型与来源() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `PUT` 保存子代理全局并发上限后**立刻在运行中的闸门上生效**（不必重启）。
+///
+/// 为什么必须有：这一项不只是配置——它是全进程并发的**执行点**。若只落库而不推给闸门，
+/// 界面会显示新值、`/api/health` 也可能报新值，而实际并发仍按旧上限跑：
+/// 「配置看起来生效了、实际没生效」正是本仓最忌讳的一类缺陷。
+///
+/// 反向对照：把 `put_settings` 里的 `set_global_limit(clamped)` 删掉 →
+/// 设置值变了但闸门仍是旧上限，断言即红。
+#[tokio::test]
+async fn 子代理并发上限保存后立即在闸门生效() {
+    let (state, dir) = crate::test_support::state("settings-concurrency-put");
+    let before = crate::subagent::global_gate_stats().0;
+
+    let pick = |v: usize| SettingsPut {
+        skills_dir: None,
+        llm_models: None,
+        llm_active: None,
+        subagent_models: None,
+        lan_enabled: None,
+        ask_timeout_secs: None,
+        goal_max_turns: None,
+        goal_ask_timeout_secs: None,
+        goal_token_budget: None,
+        subagent_max_concurrency: Some(v),
+    };
+
+    // 合法值：落库 + 闸门同时生效（闸门读数是**唯一判据**，不看设置原值）
+    let res = put_settings(State(state.clone()), axum::Json(pick(3))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::subagent::global_gate_stats().0,
+        3,
+        "保存后闸门必须立刻用新上限（只落库不推闸门＝配置看起来生效了、实际没生效）"
+    );
+    assert_eq!(
+        crate::subagent::setting_global_limit(&state.db),
+        3,
+        "落库值与闸门值必须一致"
+    );
+
+    // 超上限：钳到硬顶，且闸门同样跟着钳
+    let res = put_settings(
+        State(state.clone()),
+        axum::Json(pick(crate::subagent::GLOBAL_CONCURRENCY_LIMIT + 100)),
+    )
+    .await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        crate::subagent::global_gate_stats().0,
+        crate::subagent::GLOBAL_CONCURRENCY_LIMIT,
+        "超上限必须钳到硬顶（否则一个手填的大数字就能把有界性破掉）"
+    );
+
+    // 上限调低到当前占用以下时不得驱逐在飞任务——这里只验「占用读数不会被清零」
+    // （真正的在飞语义由 `全局闸门限制跨批次的并发总量` 覆盖）。
+    crate::subagent::set_global_limit(1);
+    assert_eq!(crate::subagent::global_gate_stats().0, 1);
+
+    // 还原，避免污染同进程的其它用例（闸门是进程级单例）
+    crate::subagent::set_global_limit(before);
+    assert_eq!(crate::subagent::global_gate_stats().0, before);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// `PUT` 能写子代理模型，且**省略该字段不动它**（与 `skills_dir` 同口径）。
 #[tokio::test]
 async fn 设置写入支持子代理模型且省略即不动() {
@@ -2049,6 +2113,7 @@ async fn 设置写入支持子代理模型且省略即不动() {
             goal_max_turns: None,
             goal_ask_timeout_secs: None,
             goal_token_budget: None,
+            subagent_max_concurrency: None,
         }),
     )
     .await;
@@ -2068,6 +2133,7 @@ async fn 设置写入支持子代理模型且省略即不动() {
             goal_max_turns: None,
             goal_ask_timeout_secs: None,
             goal_token_budget: None,
+            subagent_max_concurrency: None,
         }),
     )
     .await;
@@ -2091,6 +2157,7 @@ async fn 设置写入支持子代理模型且省略即不动() {
             goal_max_turns: None,
             goal_ask_timeout_secs: None,
             goal_token_budget: None,
+            subagent_max_concurrency: None,
         }),
     )
     .await;

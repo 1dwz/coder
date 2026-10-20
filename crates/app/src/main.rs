@@ -395,6 +395,10 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     subagent::set_runner(make_subagent_runner());
     subagent::ensure_schema(&state.db)?;
     subagent::recover_stale(state.clone()).await;
+    // 全局子代理并发上限：按设置值生效（未设置时用代码默认值）。
+    // 必须在注册 runner 之后、任何一次 spawn_subagent 之前——否则首个任务会用默认值
+    // 跑一截再被改，而「上限在启动那一刻就已确定」是它作为有界性的前提。
+    subagent::set_global_limit(subagent::setting_global_limit(&state.db));
 
     // 长期目标：建表 + 恢复（活跃目标的当前轮若已终态，就地推进；仍挂起的轮由
     // recover_runs 重新调度，其 finalize 会正常触发 goal::supervise）。

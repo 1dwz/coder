@@ -25,6 +25,59 @@ fn ensure_started_幂等不panic() {
     ensure_started();
 }
 
+/// 健康快照必须暴露子代理的**全局并发读数**（7x24 有界性的可观测面）。
+///
+/// 为什么必须有：`MAX_CONCURRENCY` 只约束**单批次**，N 个任务各派一批就是 5×N 个并发，
+/// 而在这之前 `/api/health` 里一个数都看不到 —— 「全进程跑着 60 个子代理」与
+/// 「一个都没跑」长得完全一样。这条断言把读数变成契约的一部分：
+/// 删掉 `subagents` 段、或改成返回 null，都会让它红。
+///
+/// 判据写成「字段存在 + 类型正确 + 与闸门同源」三者，缺一即可能假绿：
+/// 只断言「不是 undefined」会放行返回 null 的实现。
+#[tokio::test]
+async fn 快照暴露子代理全局并发读数() {
+    let (state, dir) = tmp_state("coder-health-subagents");
+    let snap = snapshot(&state).await;
+    let sub = &snap["subagents"];
+    assert!(sub.is_object(), "必须有 subagents 段: {snap}");
+    // 与闸门同源：三读数逐一对上，而不是各写一份
+    let (limit, in_use, waiting) = crate::subagent::global_gate_stats();
+    assert_eq!(sub["limit"], limit, "limit 必须取自闸门实际生效值");
+    assert_eq!(sub["in_use"], in_use, "in_use 必须取自闸门");
+    assert_eq!(sub["waiting"], waiting, "waiting 必须取自闸门");
+    assert_eq!(
+        sub["per_batch_limit"],
+        crate::subagent::MAX_CONCURRENCY,
+        "单批上限必须一并报出，否则看不出「单批有界、全进程无界」这个区别"
+    );
+    // 空闲态必须是真实的 0 而不是 null（null 会让人以为「读不到」）
+    assert_eq!(sub["in_use"], 0, "未派发时应是真实的 0，不是 null");
+    assert!(
+        !sub["in_use"].is_null() && !sub["limit"].is_null(),
+        "读不到 ≠ 0：这两项恒可读，不得返回 null"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 子代理读数是**容量信号**，不参与 `status` 判定（排队中不等于故障）。
+///
+/// 若把「有等待者」接进降级判据，一台正常的忙服务器会永久报 degraded，
+/// watchdog 就会学到「这个红可以忽略」——那比没有这条读数更糟。
+#[tokio::test]
+async fn 子代理排队不参与健康降级() {
+    let (state, dir) = tmp_state("coder-health-subagents-ok");
+    let snap = snapshot(&state).await;
+    let reasons = snap["degraded_because"].as_array().unwrap();
+    for code in reasons {
+        let code = code.as_str().unwrap_or("");
+        assert!(
+            !code.contains("subagent"),
+            "子代理读数只作容量信号，不得成为降级判据（否则忙态会被当故障）: {code}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 完整性读数缓存是**进程级全局**（生产中一进程一库）。三个相关测试都会改动它，
 /// 并行运行时会互相干扰，故用一把锁串行化。用 tokio 的异步锁：测试体跨 `await`，
 /// 标准库锁的 guard 跨 await 会被 clippy 判定为隐患。
