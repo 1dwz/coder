@@ -543,7 +543,11 @@ body {
 }
 .conclusion-body th { background: var(--panel-2); font-weight: 600; white-space: nowrap; color: var(--text); }
 .conclusion-body tbody tr:last-child td { border-bottom: none; }
-/* 结论卡内的 Markdown 兜底：模型仍写了 Markdown 时（title/****/列表混排）也能看 */
+/* 结论卡内的 Markdown 兜底：模型仍写了 Markdown 时（title/加粗/列表混排）也能看 */
+/* 注意：本文件是 CSS，注释正文里**不能出现**星号加斜杠的组合——那会提前结束注释，
+   残留内容会被当成下一条规则的选择器，按规范内含无效选择器的整条规则会被浏览器
+   丢弃。2026-10-21 实测：上一句原写作 title/四个星号/列表，导致下面这条 h1–h4
+   规则在 CSSOM 里完全不存在，标题退回浏览器默认的 27px。 */
 .conclusion-body h1, .conclusion-body h2, .conclusion-body h3, .conclusion-body h4 {
   margin: 14px 0 7px; font-size: 14.5px; font-weight: 650; color: var(--text);
 }
