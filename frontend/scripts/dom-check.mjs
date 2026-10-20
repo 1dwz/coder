@@ -945,6 +945,112 @@ try {
     check('再按一次 Esc：两层都退掉', s5.all === 0, JSON.stringify(s5))
   }
 
+  // ── 设置页「任务监控」：两半数据各自失败时不得谎报读数 ────────────────────────
+  //
+  // 2026-10-21 修的缺陷：`TaskPanel.refresh()` 对 `/api/tasks` 的 `rejected` 分支**什么都不做**
+  // （只有 `fulfilled` 分支），于是后台任务那半份静默失败 → 面板照旧写
+  // 「共 0 · 运行中 0 / 当前没有后台任务」，而顶部连一条提示都没有。
+  // 实测注入一次失败时后端其实有 6 个后台任务：用户点进「任务监控」找自己那个跑着的命令，
+  // 得到的答案是「没有」——一个**由请求失败编造的事实**。
+  // 任务历史那半份虽然 `setErr` 了，但统计行仍显示 0（同样是「读不到」冒充「没有」），
+  // 所以两半一起按「未知显示 —」处理，且失败时不得声称「没有」。
+  //
+  // 注入方式同上一条：`Page.addScriptToEvaluateOnNewDocument` 在页面脚本前改写 fetch，
+  // 只让**第一次**匹配请求失败，用完立刻 remove（否则后面每次导航都会再失败一次）。
+  {
+    const panelSnapshot = async () => JSON.parse(await evaluate(`(() => {
+      const secs = [...document.querySelectorAll('.tp-sec')];
+      const sec = (i) => {
+        const s = secs[i];
+        if (!s) return null;
+        return {
+          head: ((s.querySelector('.tp-sec-head') || {}).innerText || '').replace(/\\s+/g, ' ').trim(),
+          rows: s.querySelectorAll('.tp-row').length,
+          alerts: [...s.querySelectorAll('.tp-alert')].map((a) => (a.innerText || '').trim()),
+          empty: ((s.querySelector('.tp-empty') || {}).innerText || '').trim(),
+        };
+      };
+      return JSON.stringify({
+        bar: ((document.querySelector('.tp-bar .tp-stat') || {}).innerText || '').replace(/\\s+/g, ' ').trim(),
+        pageAlerts: [...document.querySelectorAll('.tp-wrap > .tp-alert')].map((a) => (a.innerText || '').trim()),
+        hist: sec(0),
+        tasks: sec(1),
+        injected: window.__TPFAILD__ || 0,
+      });
+    })()`))
+    /// 打开设置 → 任务监控；`pattern`（如 `/api/tasks?`）给了就先只让第一条匹配请求失败
+    const openTasksPanel = async (pattern) => {
+      let handle = null
+      if (pattern) {
+        handle = await client.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `
+            window.__TPFAILD__ = 0;
+            (() => {
+              const orig = window.fetch;
+              window.fetch = function (input) {
+                const url = typeof input === 'string' ? input : (input && input.url) || '';
+                if (url.indexOf(${JSON.stringify(pattern)}) === 0 && window.__TPFAILD__ < 1) {
+                  window.__TPFAILD__ += 1;
+                  return Promise.reject(new TypeError('Failed to fetch (dom-check injected)'));
+                }
+                return orig.apply(this, arguments);
+              };
+            })();
+          `,
+        }, sessionId)
+      }
+      try {
+        await client.send('Page.navigate', { url: BASE }, sessionId)
+        await sleep(6000)
+        await evaluate(`(() => {
+          const b = [...document.querySelectorAll('button')].find((x) => (x.innerText || '').includes('设置'));
+          if (b) b.click(); return !!b;
+        })()`)
+        await sleep(1600)
+        await openTab('任务监控')
+        await sleep(1600)
+        return await panelSnapshot()
+      } finally {
+        if (handle) {
+          await client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: handle.identifier }, sessionId)
+        }
+      }
+    }
+
+    const t1 = await openTasksPanel('/api/tasks?')
+    check('任务监控：/api/tasks 失败时后台任务那半份必须显式报错（旧实现静默吞掉）',
+      t1.injected === 1 && (t1.tasks?.alerts?.length || 0) > 0,
+      JSON.stringify({ injected: t1.injected, alerts: t1.tasks?.alerts }))
+    check('任务监控：后台任务读不到时显示 —，不得显示 0（读不到 ≠ 没有）',
+      /共 —/.test(t1.tasks?.head || '') && /运行中 —/.test(t1.tasks?.head || '')
+      && !/共 0/.test(t1.tasks?.head || ''),
+      `head=${t1.tasks?.head}`)
+    check('任务监控：后台任务读不到时不得声称「当前没有后台任务」',
+      !/当前没有后台任务/.test(t1.tasks?.empty || '') && /读取失败/.test(t1.tasks?.empty || ''),
+      `empty=${t1.tasks?.empty}`)
+    check('任务监控：一路失败不得拖垮另一路（任务历史仍显示真实行数）',
+      (t1.hist?.rows || 0) > 0,
+      `histRows=${t1.hist?.rows} bar=${t1.bar}`)
+
+    const t2 = await openTasksPanel('/api/runs?')
+    check('任务监控：/api/runs 失败时统计行显示 —，且空态声明「不代表没有任务」',
+      /执行中 —/.test(t2.bar) && /排队 —/.test(t2.bar)
+      && /这不代表没有任务/.test(t2.hist?.empty || '')
+      && (t2.pageAlerts?.length || 0) > 0,
+      JSON.stringify({ bar: t2.bar, empty: t2.hist?.empty, alerts: t2.pageAlerts }))
+
+    // 自愈：失败那一次之后再点「刷新」，两半都必须回到真实读数（失败态不得粘住）
+    await evaluate(`(() => {
+      const b = [...document.querySelectorAll('.tp-bar button')].find((x) => /刷新/.test(x.innerText || ''));
+      if (b) b.click(); return !!b;
+    })()`)
+    await sleep(2500)
+    const t3 = await panelSnapshot()
+    check('任务监控：一次失败后再刷新就恢复真实读数（不粘住失败态）',
+      /执行中 \d/.test(t3.bar) && (t3.hist?.rows || 0) > 0 && (t3.pageAlerts?.length || 0) === 0,
+      JSON.stringify({ bar: t3.bar, histRows: t3.hist?.rows, alerts: t3.pageAlerts }))
+  }
+
   const errs = await evaluate('window.__ERRS__ || []')
   check('全程零页面异常', errs.length === 0, JSON.stringify(errs))
   check('零 console.error', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | ').slice(0, 900))

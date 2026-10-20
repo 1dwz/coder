@@ -23,6 +23,11 @@ function StatusChip({ map, status }) {
 /// 每页拉取条数：面板是概览视图，不做分页浏览，取足够看清最近即可。
 const FETCH_LIMIT = 100
 
+/// 统计读数的展示口径（**唯一实现**）：非有限数字一律 `—`。
+/// 为什么不能 `?? 0`：那会把「这一轮没读到」显示成「数量是 0」，是**编造事实**——
+/// 面板存在的意义正是回答「我之前那几个失败的任务呢」，答案不能由一次请求失败决定。
+const statText = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : '—')
+
 /// 任务面板。
 ///
 /// props 命名刻意**不叫 `getRuns` / `retryRun`**（尽管默认实现就是 api.js 的同名函数）：
@@ -38,12 +43,18 @@ export default function TaskPanel({
   onOpenSession,
 }) {
   const [runs, setRuns] = useState([])
-  const [runStats, setRunStats] = useState({ active: 0, queued: 0 })
+  // 两个统计读数初值是 `null`（= 还没读到），不是 `{0, 0}`：
+  // 「已知为 0」与「读不到」必须在界面上长得不一样，否则一次请求失败就等于
+  // 用 0 冒充了一个事实（本仓既有口径见 `storageStats.js` 的「读不到显示 —」）。
+  const [runStats, setRunStats] = useState(null)
   const [tasks, setTasks] = useState([])
-  const [taskStats, setTaskStats] = useState({ total: 0, running: 0 })
+  const [taskStats, setTaskStats] = useState(null)
   const [statusFilter, setStatusFilter] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  // 后台任务那半份的失败必须**单独**说：两路请求是 `Promise.allSettled` 并列的，
+  // 共用 `err` 时后一路会覆盖前一路，且关闭其一会连带清掉另一路的提示。
+  const [taskErr, setTaskErr] = useState('')
   const [notice, setNotice] = useState('')
 
   // 卸载守卫 + 请求代际：快速切筛选时旧响应可能晚到，不挡住就会覆盖新筛选的结果；
@@ -59,6 +70,7 @@ export default function TaskPanel({
     const seq = ++reqSeqRef.current
     setBusy(true)
     setErr('')
+    setTaskErr('')
     const [r, t] = await Promise.allSettled([
       loadRuns({ status: statusFilter || undefined, limit: FETCH_LIMIT }),
       loadBackgroundTasks({ limit: FETCH_LIMIT }),
@@ -66,13 +78,20 @@ export default function TaskPanel({
     if (!mountedRef.current || seq !== reqSeqRef.current) return
     if (r.status === 'fulfilled') {
       setRuns(r.value.runs || [])
-      setRunStats(r.value.stats || { active: 0, queued: 0 })
+      setRunStats(r.value.stats ?? null)
     } else {
+      setRunStats(null)   // 读不到 ≠ 0 个在跑
       setErr(`读取任务列表失败：${r.reason?.message || r.reason}`)
     }
     if (t.status === 'fulfilled') {
       setTasks(t.value.tasks || [])
-      setTaskStats(t.value.stats || { total: 0, running: 0 })
+      setTaskStats(t.value.stats ?? null)
+    } else {
+      // 旧实现在这里什么都不做：后台任务那半份静默失败 → 面板照旧写「共 0 · 运行中 0 /
+      // 当前没有后台任务」，用户看到的是一个**编造的事实**（实测：后端其实有任务）。
+      // 与任务历史一样必须显式报错；统计读数置 null（= 未知）以免继续显示 0。
+      setTaskStats(null)
+      setTaskErr(`读取后台任务失败：${t.reason?.message || t.reason}`)
     }
     setBusy(false)
   }, [statusFilter, loadRuns, loadBackgroundTasks])
@@ -120,7 +139,7 @@ export default function TaskPanel({
           在全屏页面上只是白占一行。 */}
       <div className="tp-bar">
         <span className="tp-stat" title="全局：正在执行 / 排队中（不受下方筛选影响）">
-          执行中 {runStats.active ?? 0} · 排队 {runStats.queued ?? 0}
+          执行中 {statText(runStats?.active)} · 排队 {statText(runStats?.queued)}
         </span>
         <span className="spacer" />
         <button className="btn small" disabled={busy} onClick={refresh}>
@@ -151,7 +170,8 @@ export default function TaskPanel({
           </select>
         </div>
         {runs.length === 0 ? (
-          <div className="tp-empty">{busy ? '加载中…' : '没有匹配的任务'}</div>
+          <div className="tp-empty">{busy ? '加载中…'
+            : err ? '读取失败，见上方提示（这不代表没有任务）' : '没有匹配的任务'}</div>
         ) : (
           <div className="tp-list">
             {runs.map((r) => {
@@ -187,14 +207,17 @@ export default function TaskPanel({
       <div className="tp-sec">
         <div className="tp-sec-head">
           <span>后台任务</span>
-          <span className="tp-stat">共 {taskStats.total ?? 0} · 运行中 {taskStats.running ?? 0}</span>
+          <span className="tp-stat">共 {statText(taskStats?.total)} · 运行中 {statText(taskStats?.running)}</span>
         </div>
+        {/* 错误贴着它所属的那半份数据放：顶部那条 `err` 只讲任务历史。 */}
+        {taskErr && <div className="tp-alert err">{taskErr}</div>}
         {/* 如实声明生命周期边界：注册表仅存内存，重启即丢，空列表不等于从未跑过 */}
         <div className="tp-hint">
           后台任务仅保存在内存中：服务重启后该列表清空（正在跑的进程会失去跟踪）。
         </div>
         {tasks.length === 0 ? (
-          <div className="tp-empty">{busy ? '加载中…' : '当前没有后台任务'}</div>
+          <div className="tp-empty">{busy ? '加载中…'
+            : taskErr ? '读取失败（这不代表没有后台任务）' : '当前没有后台任务'}</div>
         ) : (
           <div className="tp-list">
             {tasks.map((t) => (
