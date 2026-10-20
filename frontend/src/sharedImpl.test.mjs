@@ -114,4 +114,27 @@ t('前端两个测试文件不得再各写一份 test() 执行器', () => {
   }
 })
 
+t('MCP / 插件的操作 handler 只能住在 useMcpPlugins.js，不得长回 App.jsx', () => {
+  // 2026-10-20 把这 8 个 handler 从 App.jsx 抽进 useMcpPlugins.js。
+  // 副本长回来的后果不是行数变多，而是「改完要同时刷新清单与工具列表」这条口径
+  // 重新分成两处——两处必然漂移，漂移的症状是静默的（设置页说已连上、模型手上没工具）。
+  // 判据只看**定义**：`function <名>(` 与 `const <名> =` 都算副本；调用/传参不算。
+  const APP = read('./App.jsx')
+  for (const name of [
+    'mcpOp', 'toggleMcpEnabled', 'pluginOp', 'togglePluginEnabled',
+    'savePlugin', 'deletePlugin', 'startAddPlugin',
+  ]) {
+    assert.ok(
+      !new RegExp(`function ${name}\\(`).test(APP) && !new RegExp(`const ${name} =`).test(APP),
+      `App.jsx 里又定义了 ${name}——它应留在 useMcpPlugins.js（宿主只解构使用）`,
+    )
+    assert.match(
+      APP, new RegExp(`\\b${name}\\b`),
+      `App.jsx 里没有用到 ${name}——抽走后没人接，等于功能被切断`,
+    )
+  }
+  // 反向的一半：hook 必须真的被调用（防止「文件存在但没人用」这种假完成）。
+  assert.match(APP, /useMcpPlugins\(\{/, 'App.jsx 必须调用 useMcpPlugins')
+})
+
 await runCases(cases)
