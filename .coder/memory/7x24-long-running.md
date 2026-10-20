@@ -289,6 +289,22 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
 → **结论**：不要为此改 `main.rs` 的启停链路（那条路径无法在不中断用户任务的前提下验证）。
 若将来部署形态变成「Windows 服务」或「带控制台的常驻进程」，再重新评估。
 
+### 请求级超时：**不要加全局 `TimeoutLayer`**（2026-10-21 定性，附理由）
+
+「商业标准要有请求超时」这条在本仓**会与核心交互直接冲突**：
+
+- 本仓的实时数据通道是 **SSE 长连接** `GET /api/runs/:id/events`（`routes/mod.rs:75`），
+  客户端靠它先重放再订阅一整轮任务的流式事件。全局 `TimeoutLayer` 会在 N 秒后切断它，
+  表现为「任务还在跑、界面停止更新」——比没有超时更糟。
+- 威胁模型也不支持这个代价：服务默认只绑 `127.0.0.1:7610`，局域网访问需访问口令
+  （见 `局域网访问鉴权.md`），slowloris 类攻击面很小。
+- `axum` 的 `Json`/`Bytes` 抽取器已有 `DefaultBodyLimit`（本仓显式设为 12 MiB），
+  大体积请求不会无界占用内存。
+
+→ **结论**：不引入 `tower-http` 的 `TimeoutLayer` / `RequestBodyLimitLayer`。
+若将来真要加，只能**按路由精细化**（排除 `/api/runs/:id/events` 这条 SSE），
+且必须先证明「超时值大于单轮任务的最长静默期」——否则会切断正常的慢任务。
+
 ### 工具图片（`messages.images`）的有界性（2026-09-25 已处理）
 
 - 位置：`db/mod.rs`（`TOOL_IMAGE_KEEP_LAST` / `prune_tool_images_on` / `Db::prune_tool_images` /
