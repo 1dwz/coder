@@ -886,6 +886,61 @@ try {
     await sleep(600)
   }
 
+  // ── 侧栏搜索：输入关键字不得白屏 ───────────────────────────────────────────
+  //
+  // 2026-10-20 用户报「搜索会导致网页全黑，刷新才会恢复」。根因是**求值顺序**：
+  // `visibleSessions` 的过滤回调里调 `wsDisplayName` → 读 `wsLabelOf` / `wsNameMap`，
+  // 而那两个当时声明在搜索过滤**之后**。`filter` 的回调立即执行 → 输入第一个字符就抛
+  // `ReferenceError: Cannot access 'wsLabelOf' before initialization` → React 卸掉整棵树
+  // → `#root` 变空（页面全黑），且只能 F5 恢复。
+  //
+  // 为什么必须用真实浏览器：四道静态检查全放行（`check-tdz` 只看同一函数作用域、
+  // 且把「引用在函数体内」当作延迟执行，而本例的问题在**调用点**早于声明点）。
+  // 静态侧另有一条 `wsName.test.mjs` 守卫顺序；这里验的是「真的点下去页面还在」。
+  //
+  // ⚠ 只输入**单个字符**、不按 Enter：搜索框的 Enter 没有绑定，但保持这条纪律
+  //   （与 @ 补全相同：Enter 在输入区是「发送」，会真发起任务）。
+  {
+    await client.send('Page.navigate', { url: BASE }, sessionId)
+    await sleep(6000)
+    const rootCount = () => evaluate("document.querySelectorAll('#root > *').length")
+    const before = await rootCount()
+    const opened = await evaluate(`(() => {
+      const btn = [...document.querySelectorAll('.side-action')].find((b) => /搜索/.test(b.innerText || ''));
+      if (!btn) return 'NO_BUTTON';
+      btn.click();
+      return 'OK';
+    })()`)
+    await sleep(500)
+    const inputReady = await evaluate(`(() => {
+      const el = document.querySelector('.side-search input');
+      if (!el) return 'NO_INPUT';
+      el.focus();
+      return 'OK';
+    })()`)
+    // 用 insertText 走真实输入路径（受控组件的 onChange 才会触发）
+    await client.send('Input.insertText', { text: 'e' }, sessionId)
+    await sleep(1200)
+    const after1 = await rootCount()
+    await client.send('Input.insertText', { text: 'o' }, sessionId)
+    await sleep(1200)
+    const after2 = await rootCount()
+    const value = await evaluate("(document.querySelector('.side-search input') || {}).value || ''")
+    check('侧栏搜索：能展开搜索框并聚焦（后续判定的前提）',
+      opened === 'OK' && inputReady === 'OK', `${opened}/${inputReady}`)
+    check('侧栏搜索：输入关键字后页面不得白屏（#root 仍有内容）',
+      before > 0 && after1 > 0 && after2 > 0,
+      `before=${before} after1=${after1} after2=${after2}`)
+    check('侧栏搜索：输入真的进了受控组件（值 = "eo"）',
+      value === 'eo', `value=${JSON.stringify(value)}`)
+    // 清空并收起，恢复侧栏干净状态给后面的块用
+    await client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId)
+    await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId)
+    await sleep(700)
+    const closed = await evaluate("!document.querySelector('.side-search input')")
+    check('侧栏搜索：Esc 收起搜索框（不必再点一次按钮）', closed === true)
+  }
+
   // ── 模态框的 Esc 关闭（键盘这条路原先没有）────────────────────────────
   //
   // 2026-10-20 实测缺陷（部署版 7610，真实 CDP 键事件）：点侧栏「新的任务」打开对话框后

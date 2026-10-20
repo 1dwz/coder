@@ -123,4 +123,57 @@ t('空输入安全', () => {
   assert.equal(basename(''), '')
 })
 
+// ── 搜索白屏回归（2026-10-20 用户报「搜索会导致网页全黑，刷新才恢复」）───────────
+//
+// 根因是**求值顺序**，不是逻辑错：`visibleSessions` 的过滤回调里调 `wsDisplayName` →
+// 它读 `wsLabelOf` / `wsNameMap`，而那两个当时声明在搜索过滤之后。
+// `Array.prototype.filter` 的回调是**立即**执行的，于是候选输入第一个字符时抛
+// `ReferenceError: Cannot access 'wsLabelOf' before initialization`，React 卸掉整棵树
+// → 整个页面全黑，只有 F5 能恢复（state 已丢，重新挂载才重建）。
+//
+// 为什么四道静态检查全放行：
+//   · `check-undefined` 只看「有没有声明」——`wsLabelOf` 确实声明了；
+//   · `check-tdz` 只看**同一个函数作用域**内的先引用后声明，且把「引用在函数体内」
+//     当作延迟执行。本例的引用藏在 `wsDisplayName` 的函数体里（那种形态通常合法：
+//     `const f = () => x; const x = 1`），而问题出在**调用点**先于声明点，
+//     是跨函数的间接 TDZ；
+//   · `vite build` 与 `check-imports` 与语法无关。
+// 所以必须单独钉一条「声明点必须在调用点之前」的静态判据。
+t('【白屏回归】搜索过滤用到的 wsLabelOf / wsNameMap 必须在调用点之前求值', () => {
+  const app = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
+  // 只取 render 尾部这一段的绝对偏移（两者都在同一个函数作用域里，直接用 indexOf 比位置）
+  const declLabel = app.indexOf('  const wsLabelOf = (cwd) => {')
+  const declMap = app.indexOf('  const wsNameMap = disambiguateNames(')
+  // 调用点：搜索过滤回调里的那行（现在唯一的调用处）
+  const useInFilter = app.indexOf('wsDisplayName(s.cwd).toLowerCase().includes(q)')
+  assert.ok(declLabel > 0, '解析不到 wsLabelOf 的声明 —— 改名后先修这条守卫')
+  assert.ok(declMap > 0, '解析不到 wsNameMap 的声明 —— 改名后先修这条守卫')
+  assert.ok(useInFilter > 0, '解析不到搜索过滤里的 wsDisplayName 调用 —— 改名后先修这条守卫')
+  assert.ok(
+    declLabel < useInFilter,
+    `wsLabelOf 必须声明在搜索过滤之前（decl=${declLabel} use=${useInFilter}）。` +
+      '反了就是 TDZ 白屏：filter 的回调立即执行，而它的函数体要读这个绑定。',
+  )
+  assert.ok(
+    declMap < useInFilter,
+    `wsNameMap 必须声明在搜索过滤之前（decl=${declMap} use=${useInFilter}）`,
+  )
+  // 反向防呆：wsDisplayName 的函数体里必须真的读这两个绑定（否则上面的判据没意义）
+  const body = /function wsDisplayName\(cwd\) \{([\s\S]{0,400}?)\n  \}/.exec(app)
+  assert.ok(body, '解析不到 wsDisplayName 的函数体')
+  assert.match(body[1], /wsLabelOf/, 'wsDisplayName 必须读 wsLabelOf（否则本判据落在空处）')
+})
+
+t('【白屏回归】同一个工作区在搜索前后显示名不变（消歧必须基于全量工作区）', () => {
+  // 消歧集合若跟着「已过滤的会话」走，输入搜索词后同名目录会从 `rust / coder`
+  // 塌回 `coder`——界面读数前后不一致，用户看到分组名突然变短。
+  const all = ['D:\\rust\\coder', 'D:\\go\\coder', 'D:\\only\\solo']
+  const full = disambiguateNames(all)
+  // 搜索后仍用全量集合算，只是显示被过滤后的行
+  const label = makeDisplayName([], (cwd) => full.get(cwd) || null)
+  assert.equal(label('D:\\rust\\coder'), 'rust / coder')
+  assert.equal(label('D:\\go\\coder'), 'go / coder')
+  assert.equal(label('D:\\only\\solo'), 'solo')
+})
+
 await runCases(cases)

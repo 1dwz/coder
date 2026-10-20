@@ -2889,6 +2889,25 @@ export default function App() {
   const userSessions = sessions
     .filter((s) => !String(s.title || '').startsWith('[子代理]'))
     .sort(byUpdatedDesc)
+  // 工作区显示名（别名 → 消歧 → 目录名）：**必须在任何使用点之前求值**。
+  // `visibleSessions` 的过滤回调会调 `wsDisplayName`，而 `filter` 是**立即**执行的
+  // （只有回调体延后），它内部要读 `wsLabelOf` / `wsNameMap`。这两个曾声明在搜索过滤
+  // **之后**，于是搜索框一输入就踩 TDZ（`Cannot access 'wsLabelOf' before
+  // initialization`），React 卸载整棵树 → 整个页面全黑、只能 F5 恢复。
+  // `check-tdz.mjs` 抓不到这一形态：引用发生在函数体内（被视作延迟执行），而真正的
+  // 问题在**调用点**早于声明点，是跨函数的间接 TDZ。
+  //
+  // 消歧基于**全量**工作区（pins ∪ 全部会话的 cwd，不随搜索词变化）：否则同一个工作区
+  // 在搜索时会从 `rust / coder` 塌回 `coder`，界面读数前后不一致。
+  const wsNameMap = disambiguateNames(
+    [...pins, ...userSessions.map((s) => s.cwd)].filter(
+      (c) => !wsNames.some((a) => samePath(a.cwd, c)),
+    ),
+  )
+  const wsLabelOf = (cwd) => {
+    for (const [k, v] of wsNameMap) if (samePath(k, cwd)) return v
+    return null
+  }
   // 搜索过滤：标题 / 工作区名（含完整 cwd）子串命中（忽略大小写）。
   const q = searchQ.trim().toLowerCase()
   const visibleSessions = q
@@ -2915,17 +2934,6 @@ export default function App() {
   const wsList = Object.entries(groups)
     .map(([cwd, list]) => ({ cwd, list: [...list].sort(byUpdatedDesc) }))
     .sort((a, b) => (b.list[0]?.updated_at || '').localeCompare(a.list[0]?.updated_at || ''))
-  // 工作区显示名消歧：对「全部出现的工作区 cwd」（置顶 ∪ 会话分组）计算——同名目录自动补父目录，
-  // 使 `...\rust\coder` 与 `...\go\coder` 显示为 `rust / coder` / `go / coder` 而非都叫 `coder`。
-  // 已起别名的工作区从消歧集合中排除（别名优先，不占「目录名唯一性」判定，也不会被补前缀）。
-  const wsNameMap = disambiguateNames(
-    [...pinnedWorkspaces.map((w) => w.cwd), ...wsList.map((w) => w.cwd)]
-      .filter((c) => !wsNames.some((a) => samePath(a.cwd, c))),
-  )
-  const wsLabelOf = (cwd) => {
-    for (const [k, v] of wsNameMap) if (samePath(k, cwd)) return v
-    return null
-  }
   // 当前会话生效的模型与派生量（无测试覆盖的内联判据，已抽到 `settingsModel.js::effectiveModel`）
   const active = effectiveModel({ sessionId: current?.id, sessionModels, settings })
   const effectiveModelName = active.name
