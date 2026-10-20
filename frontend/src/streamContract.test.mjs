@@ -145,9 +145,18 @@ const FRONTEND_SSE_MODULES = [
 /// 前端只在**自身**有、后端从不发送的 kind。
 /// 每一项都必须能在 Rust 侧核到「确实没人发」（见下一条用例），否则白名单就退化成一张
 /// 「用来让门禁变绿」的手写清单。
+///
+/// `block_update` 的取证（2026-10-21，`git log -S` 全历史查过，别再重查）：
+/// `crates/` 下它**只**出现在 `db/tests.rs` 的一条测试夹具 payload 里
+/// （`{"type":"block_update","block_id":"b1"}`，用来验「结构事件只增不减」）；
+/// `agent/` 与 `routes/` 从未构造过这个 type，也就是**没有任何后端版本发过它**。
+/// 它是 Typed UI Block 三态设计里没落地的那一态，属历史遗留死分支。
+/// 本轮留着而不删：它与 `block_start/delta/done` 三支同住一条 if 链，删除属于无关清理，
+/// 不在「加契约门禁」的范围内；真要清掉时，**必须连同这条白名单项一起删**（否则门禁会
+/// 因为「白名单里剩一条谁也核不到的说法」而失去意义）。
 const FRONTEND_ONLY_KINDS = new Map([
-  ['block_update', '历史遗留分支：Typed UI Block 第三态，后端已只发 block_start/delta/done；' +
-    '保留是为了兼容旧 `run_events` 行（重放时可能碰到旧 payload），无对应 Rust 变体'],
+  ['block_update', '历史遗留死分支：后端从未发送过它（crates/ 下只在 db 测试夹具 payload 里出现过，' +
+    'agent/routes 从未构造）。留着是为了不做无关清理，清理时须连同本项一起删'],
 ])
 
 t('ChatEvent 枚举解析成功且折算口径成立（解析失配必须 FAIL，不许零次迭代全绿）', () => {
