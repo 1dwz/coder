@@ -354,7 +354,18 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 | `sound.js` | 提示音（任务完成 / 需要作答）：Web Audio 合成 + 开关 + 节流；纯逻辑（该不该响、放哪个音）与副作用（音频上下文的创建与播放）分层 |
 
 配套状态机抽成 hook（与视图同层）：`useGoal.js`（目标拉取/开启/停止/修改/删除/复位）、
-`useDirPicker.js`（目录浏览与书签）、`useTurnView.js`（**回合视图**：见下）。纯逻辑一律抽成
+`useDirPicker.js`（目录浏览与书签）、`useTheme.js`（主题偏好与 DOM 同步）、
+`useModes.js` / `useAgents.js`（设置页两个分区的编辑态）、
+`useMcpPlugins.js`（MCP / 插件两个分区的操作）、
+`useSoundNotify.js`（声音 / 桌面通知两个开关）、
+`useTurnView.js`（**回合视图**：见下）。
+
+**判断「该不该抽成 hook」的判据不是行数，而是一簇状态与它的写点是否同住**：
+状态数少但写点散在多条生命周期路径上（如撤销簇： 3 个 state、20+ 写点）就不抽——
+抽了要把那些路径全改成 hook 回调，耦合反而变大。反之两个分区形态同构时**放同一个 hook**
+（`useMcpPlugins` / `useSoundNotify`），因为把它们共同的纪律写在一处才不会漂。
+
+纯逻辑一律抽成
 同级模块并有同名 `*.test.mjs`（零依赖、`node` 直接跑）。**拆分后要注意**：静态守卫
 （`undoScope` / `queueScope` / `compactContext` / `uiCopy` / `composerHint` 里读源码的那几条）
 是按文件路径写的，搬视图时必须**同步把守卫指向新文件**，否则门禁会以「找不到渲染处」变红
