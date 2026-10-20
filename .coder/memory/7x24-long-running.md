@@ -239,6 +239,56 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
   failed 且带「中断」原因，done 必须原样不动；且幂等）。
 - 测试装配抽成 `subagent::tests::test_state(tag)`，避免每个用例复制同一段 `AppState` 构造。
 
+### 任务 3-2「无界增长」全扫结论（2026-10-21，**这条轴已扫空，别重复扫**）
+
+用探针扫了生产代码里全部 80 个 `HashMap`/`HashSet`/`Vec`/`BTreeMap` 字段，
+逐条核对「写入点 vs 删除点」。**结论：进程级长期集合全部有界**，没有新缺口。
+
+**逐个核实过的核心注册表（都有上限或回收，别再重查）**：
+
+| 集合 | 有界手段 |
+|---|---|
+| `tools/tasks/mod.rs::TaskManager.tasks` | `TERMINAL_KEEP_MS`(1h) 驱逐 + `MAX_TASKS`(400)；运行中绝不驱逐；淘汰在 `create` 开头（增长前先修剪） |
+| `runs/mod.rs::active` | `prune_stale_entries` 由 `spawn_maintenance` **周期**调用（不只启动期） |
+| `ask.rs::waiting` | `MAX_PENDING_ASKS` 上限 + 提交/超时两处 `remove` |
+| `subagent` | `MAX_TASKS`(参数级) + `MAX_CONCURRENCY`(5, 全局闸门) + 限深 1（`allow_subagents=false`，子代理不暴露 `spawn_subagent`） |
+
+`RunManager.active` / `ToolSchemaCache` / `McpManager.servers` / `PluginManager.plugins` 的定性
+见文件末尾的「已排除」清单，不在这里重复。
+
+**探针报的 13 处「无删除路径」逐条判定为正当**（都是局部/构建期集合，不是进程级注册表）：
+`ask.rs:109 options`（随 `Waiting` 一起 `remove`）、`mcp/mod.rs:143 headers`（配置读一次）、
+`modes/migrate.rs` 三个（一次迁移过程的报告）、`plugins/mod.rs` 两处 `plugins`（配置快照）、
+`skills.rs:74 dirs`（单次解析）、`spec_kit.rs:373 files`（快照清单）、
+`system_prompt.rs:83 context_sections`（单次组装）、`tool_preview.rs:41/43 allowed/blocked`（单次判定）、
+`tools/encoding.rs:359 lines`（单次解码）。**判据**：问「这个集合的生命周期是一个请求/一次启动，
+还是整个进程？」——前者不需要回收路径。
+
+**`messages` 表只增不减是「有意」而非缺陷**（已在此前记录，这里只留判据）：压缩用替换语义
+（标 `superseded_by`）而非物理删除，因为前端三处取消息都带 `includeSuperseded: true`，
+删了 UI 与审计就看不到全量历史。**不要改成物理删除。**
+线上实测（2026-10-21）：4723 条里 **1417 条（30%）已 superseded**、`bytes` 3.86 MB、
+`images_bytes` 131 KB。判读口径就是 `message_stats` 注释里写的那条：
+`superseded/total` 持续上升 + `bytes` 单增 = 压缩在累积死重，**属需人工决定的容量规划问题，
+不是代码缺陷**。要处理只能改产品语义（例如「只保留最近 N 个会话的完整历史」），那是设计决策。
+
+### 优雅停机：**本部署形态下不做**（2026-10-21 定性，附理由）
+
+`main.rs` 里确实没有任何信号处理逻辑（grep `ctrl_c` / `shutdown` / `signal` 全为空），
+`serve_swappable` 是无限 accept 循环。但**加信号处理在本仓的部署形态下大概率不生效**：
+
+- `coder.exe` 由仓库外的 RoboTask 看门狗拉起，实测 `ParentProcessId` 指向的进程**已经不在了**
+  （属「启动后父进程退出」的形态），因此它没有属主控制台，收不到 console ctrl event；
+- Windows 上 `tokio::signal::ctrl_c()` 依赖 console ctrl handler，没有控制台就不会触发；
+- 看门狗若用 `TerminateProcess` 杀进程，则**任何**信号处理都不会执行。
+
+**而「硬杀导致 WAL 膨胀」这个风险已被周期维护覆盖**：`maintain_storage` 每轮
+`reclaim_free_pages_on` 都无条件 `wal_checkpoint(TRUNCATE)`。线上实测
+`wal=4.1 MB / main=17 MB`、`wal_dominant=false`，即截断在正常工作。
+
+→ **结论**：不要为此改 `main.rs` 的启停链路（那条路径无法在不中断用户任务的前提下验证）。
+若将来部署形态变成「Windows 服务」或「带控制台的常驻进程」，再重新评估。
+
 ### 工具图片（`messages.images`）的有界性（2026-09-25 已处理）
 
 - 位置：`db/mod.rs`（`TOOL_IMAGE_KEEP_LAST` / `prune_tool_images_on` / `Db::prune_tool_images` /
