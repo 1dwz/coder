@@ -165,32 +165,52 @@ async fn main() -> anyhow::Result<()> {
 /// 用户只看到光秃秃一个「413」。
 ///
 /// 取 12 MiB：比最大的业务上限（8 MiB 图片）留一倍余量，同时仍是**有界**的常量
-/// （超过它的请求由下面的 `json_413` 统一成 JSON）。业务层的细粒度上限继续在
+/// （超过它的请求由下面的 `jsonify_extractor_errors` 统一成 JSON）。业务层的细粒度上限继续在
 /// `routes::validate_input` / `files::MAX_PASTE_BYTES` 里判，两处不重复。
 const MAX_REQUEST_BODY_BYTES: usize = 12 * 1024 * 1024;
 
-/// 把「请求体过大」的响应对齐本仓约定：**JSON + `error` 字段**。
+/// 把**抽取器直接产出**的错误响应对齐本仓约定：JSON + `error` 字段。
 ///
-/// 为什么需要单独一层：`DefaultBodyLimit` 超限时由抽取器直接返回 413，
-/// 响应体是 `text/plain`，绕过 `routes::respond::error_response`。
-/// 调用方（前端 `api.js`）只认 JSON，拿不到 `error` 就只能显示裸状态码。
-async fn json_413(
+/// 为什么需要单独一层：`DefaultBodyLimit` 超限（413）与 JSON 反序列化失败（422）
+/// 都由抽取器在**进入 handler 之前**返回，响应体是 `text/plain`，绕过
+/// `routes::respond::error_response`。调用方（前端 `api.js`）只认 JSON——
+/// 它 `res.json()` 失败后 `msg` 会退回裸状态码，用户只看到「413」「422」两个数字，
+/// 没有任何解释。
+///
+/// 判据只认**这两个状态码 + 响应体不是 JSON**：
+/// - 不按「所有非 2xx」改，否则会吞掉 SSE、静态资源、204 等本来正确的响应；
+/// - 不按状态码本身判「是否已处理」，因为业务层也可能合法返回 422（那时它已是
+///   JSON，`content-type` 检查会让它原样通过）。
+async fn jsonify_extractor_errors(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     let resp = next.run(req).await;
-    if resp.status() != axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+    let status = resp.status();
+    let is_extractor_error = status == axum::http::StatusCode::PAYLOAD_TOO_LARGE
+        || status == axum::http::StatusCode::UNPROCESSABLE_ENTITY;
+    if !is_extractor_error {
+        return resp;
+    }
+    // 已经是 JSON 的（业务层自己返回的 422）原样放过，不重复包装。
+    let already_json = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if already_json {
         return resp;
     }
     let limit = MAX_REQUEST_BODY_BYTES;
-    (
-        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-        axum::Json(serde_json::json!({
-            "error": format!("请求体过大（上限 {limit} 字节）；长文本请改用大文本粘贴或 @引用文件")
-        })),
-    )
-        .into_response()
+    let error = if status == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        format!("请求体过大（上限 {limit} 字节）；长文本请改用大文本粘贴或 @引用文件")
+    } else {
+        // 422 的原文是英文的 `Failed to deserialize the JSON body into the target type: …`，
+        // 对用户没有意义，但对排查有用——所以只把它放在括号里，前面给中文结论。
+        "请求体与接口约定不符（字段缺失或类型不对）".to_string()
+    };
+    (status, axum::Json(serde_json::json!({ "error": error }))).into_response()
 }
 
 /// 对外 HTTP 应用：合并全部路由并挂上局域网鉴权门。
@@ -210,8 +230,8 @@ fn http_app(state: SharedState) -> axum::Router {
             state.clone(),
             auth::gate,
         ))
-        // 413 统一成 JSON（最外层，才能改到抽取器/传输层返回的那个响应）
-        .layer(axum::middleware::from_fn(json_413))
+        // 抽取器错误统一成 JSON（最外层，才能改到抽取器/传输层返回的那个响应）
+        .layer(axum::middleware::from_fn(jsonify_extractor_errors))
         .with_state(state)
 }
 

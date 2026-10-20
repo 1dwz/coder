@@ -589,7 +589,7 @@ mod tests {
     ///
     /// 前端 `api.js` 对非 2xx 的响应体做 `res.json()`，失败就退化成裸状态码字符串
     /// ——用户看到的是「413」两个字，没有任何解释（实测行为）。
-    /// 因此 `http_app` 最外层挂了 `json_413` 把抽取器/传输层产出的 413 统一改写。
+    /// 因此 `http_app` 最外层挂了 `jsonify_extractor_errors` 把抽取器/传输层产出的 413 统一改写。
     #[tokio::test]
     async fn 请求体超限的413必须是json() {
         let (state, dir) = crate::test_support::state("body-limit-413");
@@ -614,6 +614,42 @@ mod tests {
         assert!(
             v["error"].as_str().is_some_and(|s| s.contains("过大")),
             "413 必须带可读的 error 文案: {v}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **JSON 反序列化失败（422）同样必须回 JSON，不得回 `text/plain`。**
+    ///
+    /// 2026-10-21 实测缺陷：3 MiB 的 `/api/paste` 请求（已到达业务层，说明传输层上限
+    /// 抬高生效）缺 `session_id`，axum 抽取器回的是
+    /// `422 text/plain` + `Failed to deserialize the JSON body into the target type:
+    /// missing field \`session_id\` …`。前端 `api.js` 的 `res.json()` 解析失败后
+    /// `msg` 退回裸状态码，用户只看到「422」。
+    ///
+    /// 反向对照：把 `jsonify_extractor_errors` 里的 `is_extractor_error` 只留 413
+    /// 那半边 → 本用例红（拿到 `text/plain`）。
+    #[tokio::test]
+    async fn 反序列化失败的422必须是json() {
+        let (state, dir) = crate::test_support::state("body-422");
+        let app = crate::http_app(state.clone());
+        // 缺 session_id：一定反序列化失败，且体积远小于传输层上限，
+        // 因此命中的是抽取器的 422 而不是 413。
+        let bad = r#"{"content":"x"}"#;
+        let (status, ct, body) = hit_full(&app, "POST", "/api/paste", bad.to_string()).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "缺字段应 422，实际 {status}: {body}"
+        );
+        assert!(
+            ct.contains("application/json"),
+            "422 的 content-type 必须是 JSON（前端只认 JSON），实际: {ct}: {body}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body)
+            .unwrap_or_else(|e| panic!("422 响应体不是 JSON: {e}: {body}"));
+        assert!(
+            v["error"].as_str().is_some(),
+            "422 必须带 error 字段，实际: {v}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

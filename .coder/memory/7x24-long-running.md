@@ -272,8 +272,30 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
 `superseded/total` 持续上升 + `bytes` 单增 = 压缩在累积死重，**属需人工决定的容量规划问题，
 不是代码缺陷**。要处理只能改产品语义（例如「只保留最近 N 个会话的完整历史」），那是设计决策。
 
-### 日志落盘（`logging.rs`，2026-10-21 新增）
+### 抽取器错误必须统一成 JSON（2026-10-21，`jsonify_extractor_errors`）
 
+- 修前只改写 **413**，漏了 **422**。实测（3 MiB 的 `/api/paste` 缺 `session_id`）：
+  `422 text/plain` + `Failed to deserialize the JSON body into the target type: missing
+  field 'session_id' at line 1 column 3145742`。前端 `api.js` 的 `res.json()` 失败后
+  `msg` 退回裸状态码，**用户只看到「422」两个数字**。
+- 判据三条（缺一条就会误伤）：
+  1. 只认 **413 与 422** 两个状态码——按「所有非 2xx」改会吞掉 SSE、静态资源、204；
+  2. 再加一层 **content-type 不是 `application/json`** 才改写——业务层本身也可能合法
+     返回 422，那时它已经是 JSON，必须原样放过；
+  3. 改写后的 422 文案给**中文结论**，不要照搬英文反序列化原文。
+- 修后实测（debug 版，隔离数据目录，`CODER_PORT=7697`）：
+  `422 application/json` + `{"error":"请求体与接口约定不符（字段缺失或类型不对）"}`；
+  413 仍是 `application/json`。
+- 反向对照：把 `is_extractor_error` 只留 413 那半边 → `反序列化失败的422必须是json`
+  红并打出 `text/plain; charset=utf-8`，同时 `请求体超限的413必须是json` 保持绿
+  （证明只影响 422，没有误伤）。还原 sha256 逐字节自证。
+- 为什么这类缺陷反复出现：抽取器在 **handler 之前**就返回了，业务层的
+  `routes::respond::error_response` 根本走不到。**新增任何带 `Json<T>` 抽取器的端点时，
+  它的 422 都走同一个中间件**，不需要逐端点补。
+- 注意 `MAX_REQUEST_BODY_BYTES`(12 MiB) 与业务上限的关系：3 MiB 请求能返回 422 而不是
+  413，本身就证明传输层上限抬高生效了——这两个缺陷是同一根因的两面。
+
+### 日志落盘（`logging.rs`，2026-10-21 新增）
 - **修前实测：线上完全没有日志**。`dist/coder` 只有 `coder.exe`，数据目录里没有任何 log 文件；
   `tracing_subscriber::fmt()` 只写 stdout，而进程由 RoboTask 拉起、`ParentProcessId` 指向的进程
   已不存在（见下条「优雅停机」），**stdout 无处可去 → 日志 100% 丢失**。
