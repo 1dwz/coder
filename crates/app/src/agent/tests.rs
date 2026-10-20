@@ -1682,8 +1682,12 @@ async fn 记忆只注入介绍行正文按需读取() {
     .await;
     assert!(sys1.contains("## 记忆库"), "记忆段应进入 system: {sys1}");
     assert!(
-        sys1.contains("- [工作区] facts: 既有结论（"),
-        "介绍行须含层 / 名称 / 描述: {sys1}"
+        sys1.contains("### 工作区（"),
+        "记忆段须按层分组并给出层目录（2026-10-20 起的渲染形态）: {sys1}"
+    );
+    assert!(
+        sys1.contains("- facts: 既有结论（facts.md）"),
+        "介绍行须含名称 / 描述 / 相对路径: {sys1}"
     );
     assert!(
         sys1.contains("facts.md"),

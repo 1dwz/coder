@@ -217,12 +217,42 @@ fn first_line(body: &str) -> String {
         .to_string()
 }
 
+impl MemoryItem {
+    /// 该条记忆所在**目录**（正斜杠形态，末尾已去掉分隔符）。
+    /// 渲染层用它做「同层共用前缀」，因此这里不做任何 guess：就是 `path` 的父目录。
+    pub fn dir(&self) -> String {
+        match self.path.rsplit_once('/') {
+            Some((d, _)) if !d.is_empty() => d.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// 文件名部分（正斜杠形态路径的最后一段）。
+    pub fn file_name(&self) -> String {
+        match self.path.rsplit_once('/') {
+            Some((_, f)) => f.to_string(),
+            None => self.path.clone(),
+        }
+    }
+}
+
 /// 来源路径归一为正斜杠（提示词里的读取路径必须是 Windows 也能照抄的正斜杠形态）。
 fn display_path(source: &str) -> String {
     source.replace('\\', "/")
 }
 
 /// 渲染记忆库段：只列介绍行，正文留给模型按路径 `read_file`。空清单返回空串（不产生空段）。
+///
+/// # 路径为什么按层分组
+///
+/// 每条都写完整绝对路径时，「同一层的 56 条各自重复一遍相同前缀」是纯重复：
+/// 实测本仓 `## 记忆库` 段 5689 字符里约 3.5K 是这种重复前缀（占整个 system 的 11%）。
+/// 改为**每层给一次根目录 + 每行只写文件名**，信息量不变（拼出来仍是同一路径）而体积减半。
+///
+/// 目录部分由 [`MemoryItem::path`] 的**父目录**给出（不在这里重新拼路径常量）：
+/// 记忆解析已经定了「哪条属于哪层」，渲染只是把同一层的父目录提到组头。
+/// 若某条的父目录与该层第一份不一致（理论上不该发生），该条回退为写完整路径，
+/// 不冒「拼错路径导致模型读不到」的风险。
 pub fn render_for_prompt(items: &[MemoryItem]) -> String {
     if items.is_empty() {
         return String::new();
@@ -230,27 +260,35 @@ pub fn render_for_prompt(items: &[MemoryItem]) -> String {
     let mut out = String::from("## 记忆库\n");
     out.push_str(
         "以下是已积累的记忆（层 + 名称 + 一句话 + 路径）。**正文未展开**，\
-         需要时用 `read_file` 按路径读取——只读与当前任务相关的那几条，不要整库读。\n",
+         需要时用 `read_file` 按路径读取——只读与当前任务相关的那几条，不要整库读。\
+         每层先给一次目录，条目里的路径相对该目录（多段 = 子目录）。\n",
     );
     out.push_str(
         "层级优先级：模式 > 工作区 > 全局（越具体越优先；同名条目只留在最具体的那一层）。\n",
     );
+    // 按层分组：层顺序 = 传入顺序（收集期已按 模式 > 工作区 > 全局 排好）
+    let mut order: Vec<MemoryLayer> = Vec::new();
     for m in items {
-        if m.description.is_empty() {
-            out.push_str(&format!(
-                "- [{}] {}（{}）\n",
-                m.layer.label(),
-                m.name,
-                m.path
-            ));
-        } else {
-            out.push_str(&format!(
-                "- [{}] {}: {}（{}）\n",
-                m.layer.label(),
-                m.name,
-                m.description,
-                m.path
-            ));
+        if !order.contains(&m.layer) {
+            order.push(m.layer);
+        }
+    }
+    for layer in order {
+        let group: Vec<&MemoryItem> = items.iter().filter(|m| m.layer == layer).collect();
+        let group_dir = group[0].dir();
+        out.push_str(&format!("\n### {}（{group_dir}）\n", layer.label()));
+        for m in group {
+            let rel = if m.dir() == group_dir {
+                m.file_name()
+            } else {
+                // 同层不同目录：写完整路径，宁可长一点也不让模型读错地方
+                m.path.clone()
+            };
+            if m.description.is_empty() {
+                out.push_str(&format!("- {}（{rel}）\n", m.name));
+            } else {
+                out.push_str(&format!("- {}: {}（{rel}）\n", m.name, m.description));
+            }
         }
     }
     out.trim_end().to_string()

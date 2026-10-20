@@ -695,7 +695,15 @@ fn 渲染把记忆接在规则之后() {
     let at_rules = both.find("## 工作区规则").expect("规则段应在场");
     let at_mem = both.find("## 记忆库").expect("记忆段应在场");
     assert!(at_rules < at_mem, "记忆应接在规则之后: {both}");
-    assert!(both.contains("[工作区] facts: 既有结论（C:/ws/.coder/memory/facts.md）"));
+    // 介绍行按层分组：层目录在组头，条目只写相对文件名（2026-10-20 起的渲染形态）
+    assert!(
+        both.contains("### 工作区（C:/ws/.coder/memory）"),
+        "组头须给出该层目录: {both}"
+    );
+    assert!(
+        both.contains("- facts: 既有结论（facts.md）"),
+        "条目须只为相对文件名 + 名称 + 描述: {both}"
+    );
 
     // 无记忆：与只渲染规则逐字节一致（不得多出空行或空段）
     assert_eq!(

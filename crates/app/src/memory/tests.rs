@@ -146,8 +146,13 @@ fn 只收顶层md与txt并跳过子目录与隐藏文件() {
 
 /// 渲染产物只有**介绍行**：名称、描述、路径在场，正文一个字都不在场。
 ///
-/// 反向对照（已实测会红）：把 `render_for_prompt` 里那行 `- [层] 名: 描述（路径）` 换成正文，
+/// 反向对照（已实测会红）：把 `render_for_prompt` 里那行 `- 名: 描述（路径）` 换成正文，
 /// 正文标记断言即红；把整段渲染去掉，名称与路径断言即红。
+///
+/// **路径按层分组**（2026-10-20 改，理由见 `render_for_prompt` 的文档）：每层给一次目录，
+/// 条目只写相对文件名。因此这里断言的判据从「每行含完整路径」改成
+/// **「组头的目录 + 条目里的相对名」拼回来必须真的存在**——只断言字形会漏掉「拼错目录」
+/// 这种让模型读不到任何文件的缺陷。
 #[test]
 fn 渲染只给介绍行正文按需读取() {
     let f = fixture("render");
@@ -159,13 +164,26 @@ fn 渲染只给介绍行正文按需读取() {
 
     let out = render_for_prompt(&f.collect());
     assert!(out.starts_with("## 记忆库"), "{out}");
+    // ① 条目只有相对文件名，不再每条重复绝对路径
     assert!(
-        out.contains("- [工作区] 事实集: 这台机器的既有结论（"),
+        out.contains("- 事实集: 这台机器的既有结论（facts.md）"),
         "{out}"
     );
+    // ② 组头给了该层目录
+    let dir_line = out
+        .lines()
+        .find(|l| l.starts_with("### 工作区（"))
+        .unwrap_or_else(|| panic!("缺少层目录行: {out}"));
+    let dir = dir_line
+        .trim_start_matches("### 工作区（")
+        .trim_end_matches('）');
+    assert!(dir.ends_with(".coder/memory"), "层目录应是记忆目录: {dir}");
+    // ③ **拼回来的路径必须真的可读**（这是本用例强度所在：只比字形会放过拼错的目录）
+    let joined = std::path::Path::new(dir).join("facts.md");
     assert!(
-        out.contains("facts.md"),
-        "路径必须在场（模型按它读取）: {out}"
+        joined.is_file(),
+        "组头目录 + 条目名 拼出的路径必须真实存在: {}",
+        joined.display()
     );
     assert!(
         !out.contains("正文标记-不应进提示词"),
