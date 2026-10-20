@@ -36,7 +36,7 @@ import { isAtBottom, shouldFollow, nextAtBottom } from './scrollStick.js'
 import { beginToolRound } from './turnMessages.js'
 import { fmtToken, cacheHitRate } from './format.js'
 import { emptyTokens, tokensFromApi, addUsage, tokenTotals, tokenPanelVisible } from './tokenUsage.js'
-import { composeSubmitContent, hasSubmittableInput, stripGoalTrigger } from './composerInput.js'
+import { composeSubmitContent, hasSubmittableInput, spliceMentionTrigger, stripGoalTrigger } from './composerInput.js'
 import { terminalNotice } from './taskStatus.js'
 import { fileToImage } from './images.js'
 import {
@@ -1274,17 +1274,26 @@ export default function App() {
   function applyMention(item) {
     const ta = taRef.current
     if (!ta || !mention) return
-    // 内置斜杠命令（/goal）：输入区直接接管，不把命令文本留在输入框。
-    if (mention.type === '/' && item.builtin) {
-      rememberSlash(item.key)
-      if (item.builtin === 'goal') { enterGoalMode(); return }
-    }
     const pos = ta.selectionStart
     const m = detectMention(input, pos)
     const start = m ? m.start : mention.start
+    // 内置斜杠命令（/goal）：输入区直接接管，不把命令文本留在输入框。
+    //
+    // **触发段必须就地删掉**（2026-10-21 实测缺陷）：旧实现只调 `enterGoalMode()` 就 return，
+    // 指望 `enterGoalMode → stripGoalTrigger` 去掉触发词 —— 而那个函数只删**字符串开头**的
+    // 字面 `/goal`。用户选候选时输入框里通常只有 `/` / `/go` / `/goa`（没打全），
+    // 于是前缀留在框里，与之后写的目标描述拼成 `/把登录修好`（目标正文带一个假斜杠）。
+    // 实测：打 `/` → 点候选 `/goal` → textarea 仍为 `/`；打 `/go` + Enter 同理。
+    if (mention.type === '/' && item.builtin) {
+      rememberSlash(item.key)
+      setInput(spliceMentionTrigger(input, start, pos, ''))
+      setMention(null)
+      if (item.builtin === 'goal') enterGoalMode()
+      return
+    }
     if (mention.type === '/') rememberSlash(item.key)
     const insert = mention.type === '@' ? `@${item.key} ` : `/${item.key} `
-    const next = input.slice(0, start) + insert + input.slice(pos)
+    const next = spliceMentionTrigger(input, start, pos, insert)
     setInput(next)
     setMention(null)
     const caret = start + insert.length

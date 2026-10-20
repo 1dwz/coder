@@ -48,6 +48,27 @@ export function hasSubmittableInput({ input, images, pastes }) {
     || (Array.isArray(pastes) && pastes.length > 0)
 }
 
+/// 把补全触发段（`start`..`pos`）替换成 `insert`；`insert` 为空串表示**只删掉触发段**。
+///
+/// 为什么需要它（2026-10-21 实测缺陷）：`App.jsx::applyMention` 对内置命令（`/goal`）走的是
+/// 「只调 `enterGoalMode()` 然后 return」，把「删掉触发词」这件事交给了
+/// `enterGoalMode → stripGoalTrigger` —— 而后者只删**字符串开头**的字面 `/goal`。
+/// 用户从候选里选 `/goal` 时，输入框里通常只有 `/`、`/go`、`/goa`（还没打全），
+/// 根本没有 `/goal` 这个字面量，于是那截前缀留在输入框里，与随后输入的目标描述拼成
+/// `/把登录修好` —— 目标正文带着一个假的斜杠，用户与模型都看到它。
+/// 实测（无头 Chrome）：打 `/` 后点候选里的 `/goal` → textarea 仍是 `/`、Goal 模式已开启；
+/// 打 `/go` 再按 Enter 同理。
+///
+/// 因此「删掉触发段」必须在**它实际所在的位置**做，而不是猜它长什么样。
+/// 索引一律夹到 `[0, text.length]`：光标位置来自 DOM（`selectionStart`），
+/// 与 React 的受控值之间可能差一拍（`input` 尚未更新、光标已前移），夹一下不会越界。
+export function spliceMentionTrigger(input, start, pos, insert) {
+  const text = String(input ?? '')
+  const s = Math.max(0, Math.min(Number(start) || 0, text.length))
+  const e = Math.max(s, Math.min(Number(pos) || 0, text.length))
+  return text.slice(0, s) + String(insert ?? '') + text.slice(e)
+}
+
 /// 进入 Goal 模式时，从输入框里摘掉**触发用的 `/goal` 命令 token**，保留其余文本。
 ///
 /// 为什么需要它（2026-10-18 用户报的缺陷）：「切换 goal 的时候会吞掉输入框的所有已有文本」。

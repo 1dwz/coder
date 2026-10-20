@@ -310,6 +310,42 @@ t('【P1】Goal 模式下 @ 文件引用必须可用（只关掉命令菜单，�
   )
 })
 
+t('【P2】从候选里选内置命令（/goal）必须**就地删掉触发段**，不得靠「只认字符串开头」的 strip', () => {
+  // 2026-10-21 实测缺陷：`applyMention` 的内置命令分支只调 `enterGoalMode()` 就 return，
+  // 把「删触发词」交给 `enterGoalMode → stripGoalTrigger`（只删**字符串开头**的字面 `/goal`）。
+  // 而用户选候选时输入框里往往只有 `/` / `/g` / `/go` / `/goa`（还没打全），
+  // 根本没有 `/goal` 这个字面量 → 前缀留在框里，与随后写的目标描述拼成 `/把登录修好`。
+  // 无头 Chrome 实测（修前）：打 `/` 点候选 `/goal` → textarea 仍为 `/`、Goal 模式已开启；
+  // 打 `/go` + Enter 同理。目标正文里那个假斜杠用户与模型都能看到。
+  // 反向对照：把内置分支改回 `if (item.builtin === 'goal') { enterGoalMode(); return }` → 本条红。
+  const app = stripComments(readFileSync(new URL('./App.jsx', import.meta.url), 'utf8'))
+  const at = app.indexOf('function applyMention(item)')
+  assert.ok(at > 0, '找不到 App.jsx::applyMention（写法变了请同步本用例）')
+  const open = app.indexOf('{', at)
+  let depth = 0
+  let end = -1
+  for (let i = open; i < app.length; i++) {
+    if (app[i] === '{') depth++
+    else if (app[i] === '}') { depth--; if (depth === 0) { end = i; break } }
+  }
+  assert.ok(end > open, 'applyMention 花括号没配平（取样失败，先修取样别改断言）')
+  const body = app.slice(open + 1, end)
+  assert.match(
+    body,
+    /if \(mention\.type === '\/' && item\.builtin\)[\s\S]{0,200}?spliceMentionTrigger\(input, start, pos, ''\)/,
+    '内置命令分支必须先按「触发段的实际位置」把它删掉（spliceMentionTrigger(..., \'\')）：' +
+      '用户选候选时框里只有 `/` 或 `/go`，`stripGoalTrigger` 认不出它，前缀会留成目标正文的一部分',
+  )
+  // 触发段位置必须由 detectMention 现算（不能沿用可能已过期的 mention.start）
+  assert.match(body, /const start = m \? m\.start : mention\.start/, '触发段起点必须现算')
+  // 普通候选（技能/流程命令/@ 文件）也必须走同一条实现，不得再手写 slice 拼接
+  assert.match(body, /spliceMentionTrigger\(input, start, pos, insert\)/, '普通候选也必须走同一实现')
+  assert.doesNotMatch(
+    body, /input\.slice\(0, start\) \+ insert \+ input\.slice\(pos\)/,
+    '不得再手写一遍拼接：那正是两份副本会漂移的地方',
+  )
+})
+
 t('Goal 模式必须能提交图片与附件（后端已收，前端不得静默丢弃）', () => {
   // 防的漂移：goalCtl.start 只传 objective 文本时，输入区里的图片/文本附件被静默丢弃——
   // 界面上缩略图还在，模型却看不到，且没有任何报错。

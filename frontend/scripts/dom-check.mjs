@@ -640,6 +640,69 @@ try {
     }
   }
 
+  // ── 从候选里选 `/goal`：触发段必须被就地删掉（否则它成了目标正文的一部分）──────
+  //
+  // 2026-10-21 修的缺陷：`applyMention` 的内置命令分支依赖 `stripGoalTrigger` 删触发词，
+  // 而那只认**字符串开头**的字面 `/goal`。用户选候选时输入框里通常只有 `/` 或 `/go`
+  // （没打全）→ 前缀留在框里，与随后写的目标描述拼成 `/把登录修好`，成为目标正文。
+  // 静态那半守卫在 `src/goalCard.test.mjs`；这里量的是**真实键盘 + 真实点击**的结果。
+  {
+    const readComposer = async () => JSON.parse(await evaluate(`(() => {
+      const t = document.querySelector('textarea');
+      return JSON.stringify({
+        ta: t ? t.value : null,
+        pop: !!document.querySelector('.mention-pop'),
+        goalMode: !!document.querySelector('.goal-input-chip'),
+      });
+    })()`))
+    const exitGoal = async () => {
+      await evaluate(`(() => { const x = document.querySelector('.gic-exit'); if (x) x.click(); return !!x })()`)
+      await sleep(500)
+    }
+    const clearComposer = async () => {
+      await evaluate(`(() => { const t = document.querySelector('textarea'); if (t) { t.focus(); t.setSelectionRange(0, t.value.length); } return !!t })()`)
+      await client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId)
+      await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId)
+      await sleep(300)
+    }
+    await exitGoal()          // 上一条宽度检查留下的状态：确保从非 Goal 模式起跑
+    await clearComposer()
+
+    // ① 打 `/`，点候选里的 `/goal`
+    await evaluate(`(() => { const t = document.querySelector('textarea'); t.focus(); t.setSelectionRange(t.value.length, t.value.length); return true })()`)
+    await client.send('Input.insertText', { text: '/' }, sessionId)
+    await sleep(1500)
+    const beforePick = await readComposer()
+    const picked = await evaluate(`(() => {
+      const el = [...document.querySelectorAll('.mention-item')].find((x) => (x.innerText || '').includes('/goal'));
+      if (el) el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      return !!el;
+    })()`)
+    await sleep(1200)
+    const afterPick = await readComposer()
+    check('Goal：候选里点 /goal 后触发段被就地删掉（不留 `/` 在目标正文里）',
+      picked && beforePick.pop && afterPick.goalMode && afterPick.ta === '',
+      JSON.stringify({ picked, before: beforePick, after: afterPick }))
+
+    // ② 打 `/go` + Enter（同一个缺陷的另一条入口：键选而不是点选）
+    await exitGoal()
+    await clearComposer()
+    await evaluate(`(() => { const t = document.querySelector('textarea'); t.focus(); t.setSelectionRange(t.value.length, t.value.length); return true })()`)
+    await client.send('Input.insertText', { text: '/go' }, sessionId)
+    await sleep(1500)
+    const beforeEnter = await readComposer()
+    await client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, sessionId)
+    await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, sessionId)
+    await sleep(1200)
+    const afterEnter = await readComposer()
+    check('Goal：手打 /go 用 Enter 选中 /goal 后触发段同样被删掉',
+      beforeEnter.pop && afterEnter.goalMode && afterEnter.ta === '',
+      JSON.stringify({ before: beforeEnter, after: afterEnter }))
+
+    await exitGoal()          // 复位：后面的检查不该在 Goal 模式下跑
+    await clearComposer()
+  }
+
   // ── 窄屏：设置页任何分区都不得横向溢出（真实的静默裁剪读数）─────────────
   //
   // 判据来自 `.coder/memory/前端视图拆分.md` 铁律 9：`.settings-panel` 是
