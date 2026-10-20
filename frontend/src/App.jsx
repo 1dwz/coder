@@ -30,6 +30,7 @@ import { classifyRunStatus, createBannerMachine, isViewStale, isRunActive } from
 import { findAssistantTargetIndex, finalizeAssistantContent, applyFinalize, appendAssistantNotice, withFailureNotice, needsAuthoritativeReload } from './streamFinalize.js'
 import { mergeServerHistoryWithInflight } from './contextHistory.js'
 import { useTheme } from './useTheme.js'
+import { useSoundNotify } from './useSoundNotify.js'
 import { nextQuickPref } from './theme.js'
 import { isAtBottom, shouldFollow, nextAtBottom } from './scrollStick.js'
 import { beginToolRound } from './turnMessages.js'
@@ -69,7 +70,7 @@ import {
   baseTitle, canNotify, notificationBody, shouldCountUnseen, titleWithBadge,
 } from './unseen.js'
 import { storageRows, warnCount } from './storageStats.js'
-import { CUE, SOUND_STORAGE_KEY, playCue, soundEnabled, unlockAudio } from './sound.js'
+import { CUE, playCue } from './sound.js'
 import { goalRoundContinues } from './goalCard.js'
 import { useGoal } from './useGoal.js'
 import { useAgents } from './useAgents.js'
@@ -244,21 +245,17 @@ export default function App() {
   const [unseen, setUnseen] = useState(0)
   // 终态状态由事件里捕获（handleRunEnd 的调用点有 5 处，逐处传参会漏）。
   const terminalStatusRef = useRef(null)
-  // 桌面通知**默认关**：静默 requestPermission 会被浏览器判为打扰，且等于没经用户同意。
-  const [desktopNotify, setDesktopNotify] = useState(() => localStorage.getItem('coder:notifyDesktop') === '1')
-  const [notifyPerm, setNotifyPerm] = useState(() => (
-    typeof Notification === 'undefined' ? 'unsupported' : Notification.permission))
-  // 提示音（任务完成 / 需要作答）**默认开**：`AudioContext` 不需要任何授权，
-  // 而「跑完了能听见」正是这个开关存在的理由，默认关等于没做。
-  // 取值方向与 `desktopNotify` 相反，两者是**独立开关**，不是替代关系（见 sound.js 顶部）。
-  const [soundOn, setSoundOn] = useState(() => soundEnabled(localStorage.getItem(SOUND_STORAGE_KEY)))
+  // 「声音 + 桌面通知」两个开关的状态簇在 `useSoundNotify.js`（见下方解构）。
   // 外观主题（system/dark/light）：实际明暗由 useTheme 解析并写到 <html data-theme>，
   // 首屏防闪烁由 index.html 内联脚本负责。
   const themeCtl = useTheme()
-  // `handleRunEvent` 是普通函数（不是 useCallback），它在 SSE 回调里被调用，闭包捕获的是
-  // **订阅那一刻**的 state。用户中途改开关时，重放/重连路径仍会读到旧值。用 ref 兜住「最新值」。
-  const soundOnRef = useRef(soundOn)
-  soundOnRef.current = soundOn
+  // 声音 / 桌面通知两个开关（含 localStorage 持久化、权限申请、音频解锁）。
+  const {
+    desktopNotify, notifyPerm, setNotifyPerm, setDesktopNotify,
+    soundOn, soundOnRef, setSoundOn,
+    toggleDesktopNotify, toggleSound,
+  } = useSoundNotify()
+
   // 已播放过「提问」提示音的 call_id 集合：**只增不删会无界**，故按「同一会话同一回合的
   // call_id 天然有限」收敛——每次新回合开始时清空（见 handleSend 的 turnKeySeqRef 复位处附近）。
   const seenAskCallsRef = useRef(new Set())
@@ -698,59 +695,7 @@ export default function App() {
     }
   }, [])
 
-  /// 打开桌面通知时才申请权限；三种结果都如实回显，不静默重试。
-  /// 关掉时同时清掉 localStorage，避免「显示关着、下次开机又偷偷开着」。
-  async function toggleDesktopNotify(e) {
-    if (!e.target.checked) {
-      setDesktopNotify(false)
-      localStorage.removeItem('coder:notifyDesktop')
-      return
-    }
-    if (typeof Notification === 'undefined') {
-      setNotifyPerm('unsupported')
-      setDesktopNotify(false)
-      return
-    }
-    let perm = Notification.permission
-    if (perm !== 'granted') {
-      try {
-        perm = await Notification.requestPermission()
-      } catch {
-        /* 非安全上下文（http://局域网IP）或被策略拦截：拿不到权限就走「未授权」 */
-      }
-    }
-    setNotifyPerm(perm)
-    const on = perm === 'granted'
-    setDesktopNotify(on)
-    if (on) localStorage.setItem('coder:notifyDesktop', '1')
-    else localStorage.removeItem('coder:notifyDesktop')
-  }
-
-  /// 开关提示音。持久化取值是「显式关闭」标记：开着时**移除**键（`soundEnabled` 把
-  /// 缺省当开启），与 `desktopNotify` 写 '1' 的方向相反——两边的默认值本来就相反。
-  function toggleSound(e) {
-    const on = e.target.checked
-    setSoundOn(on)
-    if (on) localStorage.removeItem(SOUND_STORAGE_KEY)
-    else localStorage.setItem(SOUND_STORAGE_KEY, '0')
-  }
-
-  /// 首次用户手势解锁音频上下文（浏览器自动播放策略，见 `sound.js` 顶部注释）。
-  ///
-  /// **必须挂在手势事件上**：任务完成常常发生在用户很久没交互之后，那时若 AudioContext
-  /// 仍是 `suspended`，`playCue` 会被浏览器静默丢弃。在这里补一次 `resume()` 把这层解锁
-  /// 提前做掉。用 `once` 语义（两个监听各自只做一次）避免每次点击都跑一遍。
-  useEffect(() => {
-    if (typeof window === 'undefined' || !soundOn) return undefined
-    const unlock = () => unlockAudio()
-    // pointerdown / keydown 覆盖鼠标、触摸与键盘三类「用户手势」。
-    window.addEventListener('pointerdown', unlock, { once: true })
-    window.addEventListener('keydown', unlock, { once: true })
-    return () => {
-      window.removeEventListener('pointerdown', unlock)
-      window.removeEventListener('keydown', unlock)
-    }
-  }, [soundOn])
+  // 声音 / 通知的开关逻辑同样在 `useSoundNotify.js`。
 
   // 侧栏会话列表刷新：运行标记（s-run）与「运行中」分组由后端 active_run 提供权威事实，
   // 但列表不会自己更新 —— 必须由「发送时立即刷 + 后台轮询」两条路径驱动，否则标记滞后。

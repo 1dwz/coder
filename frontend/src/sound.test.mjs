@@ -124,6 +124,10 @@ function stripComments(src) {
 }
 const app = read('App.jsx')
 const appCode = stripComments(app)
+// 「声音 / 桌面通知」两个开关的状态簇 2026-10-20 从 App.jsx 搬到 useSoundNotify.js。
+// 开关本身的接线（持久化 / 初值 / 解锁）现在住那边；App 只负责渲染开关与在 SSE 里读 soundOnRef。
+// 两边都断言，否则「搬走后没人用」与「搬走后逻辑丢了」两种破坏都会静默通过。
+const soundNotifyCode = stripComments(read('useSoundNotify.js'))
 const sound = read('sound.js')
 
 t('App 必须 import 音效模块并使用它（不得自己搓 AudioContext）', () => {
@@ -201,16 +205,44 @@ t('提问卡出现时响一次，且同一 call_id 只响一次（防重放重�
 })
 
 t('开关与解锁接线齐备（默认开 + 首次手势解锁音频上下文）', () => {
-  assert.match(appCode, /SOUND_STORAGE_KEY/, '开关必须持久化到 localStorage')
-  assert.match(appCode, /soundEnabled\(localStorage\.getItem\(SOUND_STORAGE_KEY\)\)/, '初值必须走 soundEnabled')
-  assert.match(appCode, /unlockAudio\(\)/, '必须调 unlockAudio 解锁（自动播放策略）')
+  // 接线住在 useSoundNotify.js（App 只解构使用）。
+  // ⚠ 判据必须盯**具体语句**，不能只找常量名：`SOUND_STORAGE_KEY` 在初值行也会出现，
+  // 只断言常量在场时「删掉持久化语句」仍然绿（实测的假护栏）。
   assert.match(
-    appCode,
+    soundNotifyCode,
+    /localStorage\.removeItem\(SOUND_STORAGE_KEY\)/,
+    '开着时必须移除「显式关闭」标记（否则关了之后就再也开不回来）',
+  )
+  assert.match(
+    soundNotifyCode,
+    /localStorage\.setItem\(SOUND_STORAGE_KEY,\s*'0'\)/,
+    '关着时必须写入显式 0（soundEnabled 把缺省当开启，不写就等于没关）',
+  )
+  assert.match(soundNotifyCode, /soundEnabled\(localStorage\.getItem\(SOUND_STORAGE_KEY\)\)/, '初值必须走 soundEnabled')
+  assert.match(soundNotifyCode, /unlockAudio\(\)/, '必须调 unlockAudio 解锁（自动播放策略）')
+  assert.match(
+    soundNotifyCode,
     /addEventListener\('pointerdown', unlock/,
     '解锁必须挂在用户手势事件上（任务完成常发生在很久没交互之后）',
   )
-  // 设置页必须有开关控件，否则用户无从关闭
+  assert.match(soundNotifyCode, /toggleSound/, '必须有提示音开关处理器')
+  // 桌面通知的持久化方向与提示音**相反**（写 '1' / 移除），两个方向都要钉，
+  // 否则「两边写成一样」这种手滑不会变红。
+  assert.match(
+    soundNotifyCode,
+    /localStorage\.setItem\('coder:notifyDesktop',\s*'1'\)/,
+    '通知开着时要写 1（与提示音的"开着移除"方向相反）',
+  )
+  assert.match(
+    soundNotifyCode,
+    /localStorage\.removeItem\('coder:notifyDesktop'\)/,
+    '通知关着时要移除键',
+  )
+  // App 侧：必须真的用的是这个 hook 且把开关渲染出来，
+  // 否则「搬走了但没人接」/「开关从设置页消失」都会静默通过。
+  assert.match(appCode, /useSoundNotify\(\)/, 'App 必须调用 useSoundNotify')
   assert.match(appCode, /toggleSound/, '设置页必须有提示音开关')
+  assert.match(appCode, /toggleDesktopNotify/, '设置页必须有桌面通知开关')
 })
 
 t('playCue 的失败一律静默（它跑在事件处理链上，抛错会打断收尾）', () => {

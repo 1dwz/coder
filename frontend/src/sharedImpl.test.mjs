@@ -137,4 +137,31 @@ t('MCP / 插件的操作 handler 只能住在 useMcpPlugins.js，不得长回 Ap
   assert.match(APP, /useMcpPlugins\(\{/, 'App.jsx 必须调用 useMcpPlugins')
 })
 
+t('声音/通知开关的状态簇只住 useSoundNotify.js，不得长回 App.jsx', () => {
+  // 2026-10-20 把 3 个 useState + soundOnRef + 2 个 toggle + 音频解锁 effect
+  // 从 App.jsx 抽进 useSoundNotify.js。副本长回来的后果不是行数变多，而是
+  // 「两个开关的默认值方向相反」（通知默认关 / 提示音默认开，且持久化写法也相反）
+  // 这条口径重新分成两处——两处必然漂移，而漂移后页面看着完全正常。
+  // 判据只看**定义**：useState / function 声明都算副本；解构与调用不算。
+  const APP = read('./App.jsx')
+  for (const name of ['desktopNotify', 'notifyPerm', 'soundOn']) {
+    assert.ok(
+      !new RegExp(`const \\[${name},\\s*set`).test(APP),
+      `App.jsx 里又定义了 ${name} 的 useState——它应留在 useSoundNotify.js（宿主只解构）`,
+    )
+  }
+  for (const name of ['toggleSound', 'toggleDesktopNotify']) {
+    assert.ok(
+      !new RegExp(`function ${name}\\(`).test(APP),
+      `App.jsx 里又定义了 ${name}——它应留在 useSoundNotify.js`,
+    )
+    assert.match(APP, new RegExp(`\\b${name}\\b`), `App.jsx 没有用到 ${name}——抽走后没人接（开关会从界面消失）`)
+  }
+  assert.ok(
+    !/const soundOnRef = useRef\(/.test(APP),
+    'soundOnRef 应住 useSoundNotify.js（渲染期同步赋值那条纪律只该有一处实现）',
+  )
+  assert.match(APP, /useSoundNotify\(/, 'App.jsx 必须调用 useSoundNotify')
+})
+
 await runCases(cases)

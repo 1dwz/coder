@@ -197,11 +197,30 @@ try {
       text: (p ? p.innerText : '').replace(/\\s+/g, ' ').trim(),
       themeBtns: p ? p.querySelectorAll('.theme-seg button').length : 0,
       checks: p ? p.querySelectorAll('input[type=checkbox]').length : 0,
+      // 两个开关的**初始勾选状态**：提示音默认开、桌面通知默认关。
+      // 两者的默认值方向刻意相反（通知静默申请权限会被判打扰；提示音不需要授权，
+      // 而「跑完能听见」正是它存在的理由）。2026-10-20 把这对开关抽进
+      // useSoundNotify.js 时，写反方向是最容易的手滑，而页面上「看着都正常」。
+      soundChecked: (() => {
+        const rows = [...p.querySelectorAll('label, .row, .field')]
+        const hit = rows.find((r) => r.innerText.includes('提示音'))
+        const box = hit ? hit.querySelector('input[type=checkbox]') : null
+        return box ? box.checked : null
+      })(),
+      notifyChecked: (() => {
+        const rows = [...p.querySelectorAll('label, .row, .field')]
+        const hit = rows.find((r) => r.innerText.includes('桌面通知'))
+        const box = hit ? hit.querySelector('input[type=checkbox]') : null
+        return box ? box.checked : null
+      })(),
     });
   })()`))
   check('通用分区：主题三档按钮', g.themeBtns === 3, `themeBtns=${g.themeBtns}`)
   // 三个复选框：桌面通知 + 提示音 + 局域网卡片自带的那个（settingsCards::LanCard）
   check('通用分区：三个开关（通知/提示音/局域网）', g.checks === 3, `checks=${g.checks}`)
+  // 默认值方向必须是「提示音开、通知关」——写反了页面看着一样正常，只有这条能拦住。
+  check('通用分区：提示音默认开启', g.soundChecked === true, `soundChecked=${g.soundChecked}`)
+  check('通用分区：桌面通知默认关闭', g.notifyChecked === false, `notifyChecked=${g.notifyChecked}`)
   for (const s of ['外观主题', '技能目录（Skills）', '任务在后台完成时发桌面通知',
     '任务完成与需要作答时发出提示音', '跟随系统', '通知权限：']) {
     check(`通用分区文案「${s}」`, g.text.includes(s))
