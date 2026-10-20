@@ -376,7 +376,8 @@ export default function App() {
       return Array.isArray(raw) ? raw.filter((k) => typeof k === 'string').slice(0, 5) : []
     } catch { return [] }
   })
-  const allFilesRef = useRef(null)                      // 当前会话文件列表缓存
+  const allFilesRef = useRef(null)                      // 当前会话文件列表缓存（null = 尚未取到）
+  const filesPendingRef = useRef(null)                  // 在途请求（同一轮输入里多条候选共用一次请求）
   const bottomRef = useRef(null)
   const runSubRef = useRef(null)                        // 当前会话活跃 run 的 EventSource 订阅
   const replayingRunRef = useRef(false)                // 恢复任务的历史事件直接落地，不播放打字机
@@ -1192,9 +1193,39 @@ export default function App() {
   // ---------------- @ 引用文件 / / 调用技能 补全 ----------------
     /// 补全态识别与候选构造是纯逻辑，见 `mention.js`（有单测）；此处只保留 DOM 交互与 state。
 
+    /// 拉取当前会话的文件清单（`@` 补全的数据源）。
+    ///
+    /// **失败不得写进缓存**（2026-10-21 实测缺陷）：旧实现是 `catch { allFilesRef.current = [] }`，
+    /// 而守卫是 `if (allFilesRef.current || !current) return` —— **空数组是真值**，于是这一次
+    /// 失败会被永久当成「已知结果：这个会话没有文件」，之后不管网络是否恢复都不再请求。
+    /// 实测（无头 Chrome，注入 1 次 `/api/files` 失败）：`@` 首次 0 条候选，
+    /// 网络恢复后再打一个字符仍是 0 条，`/api/files` 请求次数**停在 1** ——
+    /// 用户看到的是「这个会话没有任何文件」，没有任何解释，只能切会话或 F5 才能恢复。
+    /// 现在的口径：`null` = 尚未取到（**含失败**，下次重试）；数组 = 已知结果（空数组是真结果，可缓存）。
     async function ensureFiles() {
       if (allFilesRef.current || !current) return
-      try { allFilesRef.current = await getFiles(current.id, '') } catch { allFilesRef.current = [] }
+      if (filesPendingRef.current) return filesPendingRef.current
+      const sid = current.id
+      const epoch = sessionEpochRef.current
+      const p = getFiles(sid, '')
+        .then((list) => {
+          // 切会话/新建会话竞态：请求在途时用户切走了 —— 这份清单属于上一个会话，
+          // 不得写进缓存（`openSession` 已把缓存置 null，这里再写一次等于把它的复位顶掉，
+          // 结果是新会话的 `@` 列出旧会话的文件）。判据与全仓其余异步回调同源：代际 + 会话 id。
+          if (sessionEpochRef.current !== epoch || currentIdRef.current !== sid) return
+          allFilesRef.current = list
+        })
+        .catch(() => {
+          // 失败**不写缓存**（保持 null）：下一次补全立即重试。
+          // 不得改成 `allFilesRef.current = []` —— 空数组是**真值**，会让上面的守卫永久短路，
+          // 一次瞬时失败就废掉该会话的 `@` 补全（实测缺陷，守卫在 `mention.test.mjs`）。
+          // 也不加时间退避：补全态每变一次就会调一次，退避会把「用户连续打字」这段
+          // 最需要重试的时间窗一起挡掉（实测 2 秒窗口下连续输入永远等不到重试）。
+          // 请求风暴不成立——成功一次后 `allFilesRef` 有值即短路，只有持续失败时才会逐字重试。
+        })
+        .finally(() => { filesPendingRef.current = null })
+      filesPendingRef.current = p
+      return p
     }
 
     useEffect(() => {

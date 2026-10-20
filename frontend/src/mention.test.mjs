@@ -3,6 +3,9 @@
 // 运行：node src/mention.test.mjs
 
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { stripNoise } from '../scripts/stripNoise.mjs'
 import {
   detectMention, buildSlashItems, buildAtItems, pushSlashRecent, parseLeadingSlashCommand,
   BUILTIN_SLASH_COMMANDS, SLASH_GROUP_RECENT, SLASH_GROUP_COMMAND, SLASH_GROUP_CMD, SLASH_GROUP_SKILL,
@@ -238,4 +241,50 @@ t('空查询返回前 50 条', () => {
 
 t('files 为 null 时返回空数组（不抛）', () => {
   assert.deepEqual(buildAtItems('x', null), [])
+})
+
+// ---------------- App.jsx::ensureFiles 的缓存口径（静态接线断言）----------------
+//
+// 2026-10-21 实测缺陷：`@` 的文件清单缓存被**失败**毒化。
+// 旧实现 `catch { allFilesRef.current = [] }` + 守卫 `if (allFilesRef.current || …) return`
+// —— 空数组是**真值**，于是「一次拉取失败」被当成「已知结果：这个会话没有文件」永久缓存。
+// 无头 Chrome 实测（注入 1 次 `/api/files` 失败）：`@` 0 条候选，网络恢复后再打一个字符
+// 仍是 0 条，`/api/files` 请求次数**停在 1**（没再重试）——用户看到的是「这个会话没有文件」，
+// 只能切会话或 F5 才能恢复。
+//
+// 这里守的是「失败不得写成真值」这一条：它是**一个 token 的改动**（`null` → `[]`），
+// 而后果是整段补全静默失效，所以值得钉住。真实浏览器的另一半守卫在
+// `scripts/dom-check.mjs`（注入一次失败 → 看是否还能重试出候选）。
+t('App.jsx::ensureFiles 失败时不得把空数组写进缓存（空数组是真值，会让守卫永久短路）', () => {
+  const src = readFileSync(fileURLToPath(new URL('./App.jsx', import.meta.url)), 'utf8')
+  // 用锚点 + 大括号配平切出函数体（不用正则截到下一个 function：体内有箭头函数与对象字面量）
+  const at = src.indexOf('async function ensureFiles()')
+  assert.ok(at >= 0, '前提变了：App.jsx 里找不到 async function ensureFiles()，此守卫要重新评估')
+  const open = src.indexOf('{', at)
+  let depth = 0
+  let end = -1
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++
+    else if (src[i] === '}') { depth--; if (depth === 0) { end = i; break } }
+  }
+  assert.ok(end > open, 'ensureFiles 的函数体没配平，取样失败（先修取样，别改断言）')
+  // 判据扫**剥壳后**的代码：上面那段注释里写着反例 `allFilesRef.current = []`，
+  // 不剥注释会把「注释里提了一句」判成「代码真的这么写」而假红（铁律 10′）。
+  const body = stripNoise(src.slice(open + 1, end))
+
+  assert.ok(/getFiles\(/.test(body), 'ensureFiles 必须真的去拉文件清单')
+  assert.ok(
+    /allFilesRef\.current\s*=\s*list/.test(body),
+    '成功路径必须把结果写进缓存（否则每次补全都重新请求）',
+  )
+  assert.ok(
+    !/allFilesRef\.current\s*=\s*\[\s*\]/.test(body),
+    '失败路径不得写 `allFilesRef.current = []`：空数组是真值，守卫 `if (allFilesRef.current …) return` ' +
+      '会永久短路 —— 一次瞬时失败就废掉该会话的 @ 补全，直到切会话或 F5。失败应保持缓存为 null 以便重试。',
+  )
+  // 切会话竞态：在途请求的结果只能写进它自己的会话（否则新会话的 @ 会列出旧会话的文件）
+  assert.ok(
+    /sessionEpochRef\.current\s*!==\s*epoch/.test(body) && /currentIdRef\.current\s*!==\s*sid/.test(body),
+    '在途文件请求写入缓存前必须核对「代际 + 会话 id」：否则切会话后旧会话的清单会盖掉新会话的缓存。',
+  )
 })

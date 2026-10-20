@@ -558,6 +558,88 @@ try {
       same ? `${before.n} 项` : `前=${before.n} 后=${afterR.n}${diff}`)
   }
 
+  // ── @ 文件补全：一次拉取失败不得把缓存毒化成「这个会话没有文件」───────────
+  //
+  // 2026-10-21 修的缺陷（读数见 `src/mention.test.mjs` 那条静态守卫的注释）：
+  // `ensureFiles` 的失败分支曾写 `allFilesRef.current = []`，而守卫是
+  // `if (allFilesRef.current || …) return` —— 空数组是真值 ⇒ 一次瞬时失败被永久当成
+  // 「已知结果：没有文件」。实测注入 1 次失败后 **`/api/files` 请求次数停在 1**、
+  // 候选恒为 0，只能切会话或 F5 才能恢复。
+  //
+  // 这里守的是「会重试」这个行为本身：拦掉第一次 `/api/files`（用真实网络错误形状），
+  // 然后再打一个字符 —— 必须重新请求并列出候选。
+  // 注入用 `Page.addScriptToEvaluateOnNewDocument`（在页面脚本之前改写 fetch），
+  // 用完立刻 remove：否则后面每次导航都会再失败一次。
+  {
+    const readMention = async () => JSON.parse(await evaluate(`(() => {
+      const pop = document.querySelector('.mention-pop');
+      const items = pop ? [...pop.querySelectorAll('.mention-item')] : [];
+      return JSON.stringify({ n: items.length, head: items.slice(0, 2).map((e) => (e.innerText || '').trim()) });
+    })()`))
+    const typeInComposer = async (text) => {
+      await evaluate(`(() => { const t = document.querySelector('textarea'); if (t) t.focus(); return !!t })()`)
+      await client.send('Input.insertText', { text }, sessionId)
+      await sleep(1600)
+    }
+    // 起点：不带注入，量一次「这个会话到底有多少候选」——后面全靠这个数判定
+    await client.send('Page.navigate', { url: BASE }, sessionId)
+    await sleep(8000) // 等 localStorage 记着的会话自动恢复
+    await typeInComposer('@')
+    const control = await readMention()
+    check('@ 补全：该会话能列出文件候选（后续两条判定以它为基准）', control.n > 0,
+      `n=${control.n} ${JSON.stringify(control.head)}`)
+
+    const injected = await client.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `
+        window.__FILES_FAIL__ = 1;
+        window.__FILES_CALLS__ = 0;
+        (() => {
+          const orig = window.fetch;
+          window.fetch = function (input) {
+            const url = typeof input === 'string' ? input : (input && input.url) || '';
+            if (url.indexOf('/api/files') >= 0) {
+              window.__FILES_CALLS__ += 1;
+              if (window.__FILES_FAIL__ > 0) {
+                window.__FILES_FAIL__ -= 1;
+                return Promise.reject(new TypeError('Failed to fetch (dom-check injected)'));
+              }
+            }
+            return orig.apply(this, arguments);
+          };
+        })();
+      `,
+    }, sessionId)
+    try {
+      await client.send('Page.navigate', { url: BASE }, sessionId)
+      await sleep(8000)
+      await typeInComposer('@')      // 这一发被拦掉
+      const failed = await readMention()
+      const callsAfterFail = await evaluate('window.__FILES_CALLS__ || 0')
+      await typeInComposer('s')      // 网络已恢复：必须重试并出候选
+      const retried = await readMention()
+      const callsAfterRetry = await evaluate('window.__FILES_CALLS__ || 0')
+      // 判据不写死请求次数（dev 下 effect 的调用次数会随渲染次数浮动），只判关系：
+      // 重试后「比失败时多发生了请求」+ 候选真的出来了。旧缺陷下这两条同时不成立
+      // （请求次数不再增长、候选恒为 0）。
+      check('@ 补全：首拉失败后不再请求（旧缺陷形态）已不复现', failed.n === 0 && callsAfterFail >= 1,
+        `失败后候选=${failed.n} 请求次数=${callsAfterFail}`)
+      check('@ 补全：拉取失败一次后仍能重试出候选（缓存不得被失败毒化）',
+        retried.n > 0 && callsAfterRetry > callsAfterFail,
+        `重试后候选=${retried.n} 请求次数=${callsAfterFail}→${callsAfterRetry} ${JSON.stringify(retried.head)}`)
+    } finally {
+      await client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: injected.identifier }, sessionId)
+      // 收掉输入框里残留的 `@s`，免得干扰后续读数
+      await evaluate(`(() => {
+        const t = document.querySelector('textarea');
+        if (t) { t.focus(); t.setSelectionRange(0, t.value.length); }
+        return !!t;
+      })()`)
+      await client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId)
+      await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 }, sessionId)
+      await sleep(400)
+    }
+  }
+
   // ── 窄屏：设置页任何分区都不得横向溢出（真实的静默裁剪读数）─────────────
   //
   // 判据来自 `.coder/memory/前端视图拆分.md` 铁律 9：`.settings-panel` 是
