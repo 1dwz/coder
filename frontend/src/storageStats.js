@@ -242,8 +242,49 @@ export function storageRows(h) {
         : '有 panic 说明该任务至少有一轮没干成事（已被自愈接住，要看原因就查日志）',
       warn: stalled,
     },
+    {
+      label: '子代理并发（占用 / 排队 / 上限）',
+      value: subagentValue(health.subagents),
+      // 为什么必须看得见：单批的并发上限（另一个数）只约束「一次派发」，
+      // N 个任务各派一批就是 5×N —— 没有全局上限时全进程无界。
+      // 这一行是「当前到底跑着多少个子代理」的唯一入口；调大上限前先看它。
+      hint: subagentHint(health.subagents),
+      // 排队 >0 **不是**故障（上限内排满就是正常忙态），只有长时间顶到上限才值得看。
+      // 因此不设 warn：一旦报警，一台正常的忙服务器会长期标红，
+      // 而那正好会训练出「这个红可以忽略」的习惯（与队列深度同一条纪律）。
+      warn: false,
+    },
   ]
   return rows
+}
+
+/** 子代理并发读数行：占用 / 排队 / 上限。缺字段显示 —（读不到 ≠ 0）。 */
+function subagentValue(sub) {
+  if (!sub || typeof sub !== 'object' || sub.limit == null) return UNKNOWN
+  return `${txt(num(sub.in_use))} / ${txt(num(sub.waiting))} / ${txt(num(sub.limit))}`
+}
+
+/**
+ * 子代理那一行的判读说明。
+ *
+ * 三种状态必须**说不同的话**，否则用户看不出该做什么：
+ *  - 读不到（旧服务器 / 字段缺失）→ 明说读不到，不猜；
+ *  - 有排队 → 说明「上限内排满」是正常忙态，想更快可以调大上限（并指出去哪调）；
+ *  - 都空闲 → 说明这一栏在看什么。
+ */
+function subagentHint(sub) {
+  if (!sub || typeof sub !== 'object' || sub.limit == null) {
+    return '当前服务没有这项读数（旧版本？）——不是 0，是读不到'
+  }
+  const waiting = num(sub.waiting)
+  const inUse = num(sub.in_use)
+  const limit = num(sub.limit)
+  if (waiting != null && waiting > 0) {
+    return `占用已满 ${txt(inUse)}/${txt(limit)}，有 ${txt(waiting)} 个在排队；` +
+      '排队是正常忙态（不是故障），想更快可在「提问与目标」里调大上限'
+  }
+  return `单批并发是另一个数（${txt(num(sub.per_batch_limit))}），两者相乘才是负载；` +
+    '全进程同时跑多少由这里的「上限」决定'
 }
 
 /** 汇总一句「有几项要当心」，供卡片标题旁显示。 */

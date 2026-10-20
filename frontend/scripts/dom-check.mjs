@@ -251,6 +251,42 @@ try {
   await openTab('模式')
   check('模式分区列出 自定义 + 内置', (await panelText()).includes('自定义') && (await panelText()).includes('内置'))
 
+  // 存储分区：`/api/health` 的容量读数。2026-10-20 补了「子代理并发」一行
+  // （占用 / 排队 / 上限），此前这一行在界面上不存在 —— 后端有读数、用户看不到。
+  //
+  // 为什么必须在这里验：`storageStats.test.mjs` 只证明「投影函数算得对」，
+  // 证不了「StorageCard 真的渲染了这一行」。两者缺一都会让这一行静默消失
+  // （删掉某一行不报错，只是用户再也看不见那个读数）。
+  await openTab('存储')
+  const storage = JSON.parse(await evaluate(`(() => {
+    const p = document.querySelector('.settings-panel');
+    if (!p) return JSON.stringify({ found: false });
+    const text = (p.innerText || '').replace(/\\\\s+/g, ' ').trim();
+    // 该行标签形如「子代理并发（占用 / 排队 / 上限）」，用前半段定位。
+    // 值有两种形态：三读数「n / n / n」（新后端）或单个「—」（旧后端缺该段）。
+    const at = text.indexOf('子代理并发');
+    const has = at >= 0;
+    let value = null;
+    if (has) {
+      const m = /子代理并发[^\\d—]*([\\d—]+(?: \\/ [\\d—]+){0,2})/.exec(text.slice(at, at + 120));
+      value = m ? m[1] : null;
+    }
+    return JSON.stringify({ found: has, value, text: text.slice(0, 120) });
+  })()`))
+  check('存储分区：子代理并发读数行在场', storage.found, JSON.stringify(storage))
+  // 值形态有两种都算**正确**：
+  //  ① 后端已含 `subagents` 段 → 「n / n / n」三读数；
+  //  ② 后端是旧版本（部署中的二进制还没这一项）→ 整行一个「—」。
+  // ② 不是缺陷，而是「读不到 ≠ 0」这条纪律的正确表现 —— 断言必须同时接受它，
+  // 否则本用例会变成「必须先部署新后端才能绿」，那等于把门禁绑在部署时机上。
+  // 唯一**不允许**的是把「读不到」渲染成 0（伪装成健康值）。
+  const parts = (storage.value || '').split('/').map((s) => s.trim())
+  const isUnknown = storage.value === '—'
+  const isTriple = parts.length === 3 && parts.every((p) => /^\d+$/.test(p))
+  check('存储分区：子代理并发是「—」或三读数，不得伪装成 0',
+    (isUnknown || isTriple) && storage.value !== '0 / 0 / 0',
+    `value=${storage.value}（旧后端应为单个 —；新后端为 n / n / n；全 0 = 把读不到当健康）`)
+
   // 本轮修的三处「JSX 文本里的字面 markdown 记号」——这里是**渲染侧**证据。
   // 静态守卫（uiCopy.test.mjs）证明源码里没写记号；下面证明用户真的看不到记号。
   //

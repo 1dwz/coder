@@ -75,6 +75,35 @@ t('空对象 / null 也不能崩：所有行照常出现，值全是 —', () =>
   }
 })
 
+t('子代理并发：占用/排队/上限三读数，且三种状态说三种话', () => {
+  // ① 正常空闲：给出三读数与「单批与全进程是两个数」的解释
+  const idle = byLabel(
+    storageRows({ subagents: { limit: 8, in_use: 2, waiting: 0, per_batch_limit: 5 } }),
+    '子代理并发',
+  )
+  assert.equal(idle.value, '2 / 0 / 8', '格式必须是 占用 / 排队 / 上限')
+  assert.match(idle.hint, /单批并发是另一个数（5）/, '必须点明单批与全进程是两个数')
+  assert.equal(idle.warn, false, '空闲不是异常')
+
+  // ② 有排队：必须说明「这是正常忙态」并指出该去哪调大上限。
+  //    为什么这条重要：排队看起来像故障，若不说清，用户会以为进程卡住了。
+  const busy = byLabel(
+    storageRows({ subagents: { limit: 4, in_use: 4, waiting: 7, per_batch_limit: 5 } }),
+    '子代理并发',
+  )
+  assert.equal(busy.value, '4 / 7 / 4')
+  assert.match(busy.hint, /正常忙态/, '排队必须明说是正常忙态，否则用户会把忙态当故障')
+  assert.match(busy.hint, /提问与目标/, '必须指出上限在哪调（否则用户只能去猜）')
+  assert.equal(busy.warn, false, '排队不报警：见红就麻木，而忙态不是故障')
+
+  // ③ 读不到（旧服务器 / 字段缺失）：显 — 且明说读不到，不得伪装成 0
+  for (const h of [{}, { subagents: null }, { subagents: {} }, null]) {
+    const r = byLabel(storageRows(h), '子代理并发')
+    assert.equal(r.value, '—', '读不到 ≠ 0')
+    assert.match(r.hint, /读不到|旧版本/, `${JSON.stringify(h)} 的 hint 必须说明读不到`)
+  }
+})
+
 t('integrity_ok 为 null 是「尚未校验」，不算异常', () => {
   const rows = storageRows({ db: { integrity_ok: null } })
   const r = byLabel(rows, '数据库完整性')
