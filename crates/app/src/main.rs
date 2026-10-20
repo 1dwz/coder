@@ -415,7 +415,7 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     let builtin_rules = rules::materialize_builtin_rules();
     tracing::debug!(files = builtin_rules, "内置规则落盘完成");
 
-    // spec-kit 内置快照落盘（逐文件同步）：默认模式的 SDD 流程细则与模板不在 system 里，
+    // spec-kit 内置快照落盘（逐文件同步）：引用它的**模式自己写契约与门禁**，而流程细则与模板不在 system 里，
     // 模型按首轮上下文给的路径按需 `read_file`，因此磁盘上必须有一份。
     // 与内置规则的关键差别：**不覆盖人工修改过的文件**（用户可在本机层换掉单份模板/细则）。
     let snapshot = spec_kit::sync_layer();
