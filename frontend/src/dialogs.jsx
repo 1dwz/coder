@@ -20,12 +20,45 @@ const randomSuffix = () =>
     RANDOM_SUFFIX_ALPHABET[Math.floor(Math.random() * RANDOM_SUFFIX_ALPHABET.length)]
   ).join('')
 
+/// 模态框的 Esc 关闭——两个模态的唯一实现。
+///
+/// 为什么不能用 `onKeyDown` 挂在遮罩上：遮罩自身不可聚焦，打开后焦点仍在 `BODY`
+/// （实测：点侧栏「新的任务」后 `document.activeElement === body`），键盘事件根本不会
+/// 冒泡到遮罩，挂在遮罩上的处理器永远收不到 Esc。
+/// 为什么在 document 的**捕获**阶段并 `stopPropagation`：输入区也在 document 上听 Esc
+/// （关 `@`/`/` 补全、退出目标模式），模态在场时那两件事不该同时发生。
+/// 为什么要一个栈：目录选择器叠在「新建任务」之上（取消目录选择会回到「新建任务」），
+/// 一次 Esc 只该关掉栈顶那一层，否则一按就退到底。
+const escStack = []
+function useEscapeToClose(open, onClose) {
+  const latest = React.useRef(onClose)
+  latest.current = onClose
+  React.useEffect(() => {
+    if (!open) return undefined
+    const token = {}
+    escStack.push(token)
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return
+      if (escStack[escStack.length - 1] !== token) return
+      e.stopPropagation()
+      latest.current()
+    }
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      const i = escStack.indexOf(token)
+      if (i >= 0) escStack.splice(i, 1)
+      document.removeEventListener('keydown', onKey, true)
+    }
+  }, [open])
+}
+
 /// 新建任务：选工作区（打开已有目录 / 新建工作区）。
 export function NewSessionModal({ open, onClose, onOpenDirPicker, onNewWorkspace }) {
   // 示例目录名只在挂载时生成一次：App 的 2s 轮询会带着本组件一起重渲染，
   // 写在 render 里会让随机后缀（和跨午夜的日期）不断跳动。
   const sampleName = React.useState(() =>
     `${fmtLocalDate(new Date())}-${randomSuffix()}`)[0]
+  useEscapeToClose(open, onClose)
   if (!open) return null
   return (
     <div className="modal-mask" onClick={onClose}>
@@ -59,6 +92,7 @@ export function NewSessionModal({ open, onClose, onOpenDirPicker, onNewWorkspace
 /// `picker` 是 `useDirPicker` 的返回值（状态 + 动作），本组件只负责画出来。
 export function DirPickerModal({ picker }) {
   const st = picker.state
+  useEscapeToClose(!!st, picker.close)
   if (!st) return null
   return (
     <div className="modal-mask" onClick={picker.close}>

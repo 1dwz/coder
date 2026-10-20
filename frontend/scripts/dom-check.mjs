@@ -886,6 +886,65 @@ try {
     await sleep(600)
   }
 
+  // ── 模态框的 Esc 关闭（键盘这条路原先没有）────────────────────────────
+  //
+  // 2026-10-21 实测缺陷（部署版 7610，真实 CDP 键事件）：点侧栏「新的任务」打开对话框后
+  // 焦点仍在 BODY，按 Esc 对话框照旧开着；换成点「取消」才关。同一页面的阳性对照是侧栏
+  // 重命名（Esc = 取消改名），说明键事件确实送达并被页面处理——缺的只是这两个模态的键盘出口
+  // （其余弹层：模式选择器 / 目标修改 / 队列编辑 / 搜索框都支持 Esc）。
+  // 叠层语义：目录选择器叠在「新建任务」之上（取消选择会回到「新建任务」），一次 Esc 只关栈顶。
+  // 静态那半守卫在 `src/modalEsc.test.mjs`；这里量的是真实键盘行为。
+  {
+    await client.send('Page.navigate', { url: BASE }, sessionId)
+    await sleep(6000)
+    const escKey = async () => {
+      await client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId)
+      await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId)
+      await sleep(700)
+    }
+    const modalState = async () => JSON.parse(await evaluate(`(() => JSON.stringify({
+      all: document.querySelectorAll('.modal').length,
+      picker: document.querySelectorAll('.modal.dir-picker').length,
+    }))()`))
+    const openNew = () => evaluate(`(() => {
+      const b = document.querySelector('.side-actions .side-action');
+      if (b) { b.click(); return true }
+      return false;
+    })()`)
+
+    const opened = await openNew()
+    await sleep(1200)
+    const s1 = await modalState()
+    check('新建任务：侧栏「新的任务」打开对话框', opened === true && s1.all === 1, JSON.stringify(s1))
+
+    await escKey()
+    const s2 = await modalState()
+    check('新建任务：Esc 关掉对话框（不必只能点「取消」）', s2.all === 0, JSON.stringify(s2))
+
+    await openNew()
+    await sleep(1200)
+    const picked = await evaluate(`(() => {
+      const d = document.querySelector('.modal');
+      if (!d) return false;
+      const b = [...d.querySelectorAll('button')].find((x) => /打开已有工作区/.test(x.innerText || ''));
+      if (b) { b.click(); return true }
+      return false;
+    })()`)
+    await sleep(1800)
+    const s3 = await modalState()
+    check('选择工作区：能从新建任务叠上来（两层同时在场）',
+      picked === true && s3.picker === 1 && s3.all === 2, JSON.stringify(s3))
+
+    await escKey()
+    const s4 = await modalState()
+    check('选择工作区：Esc 只关栈顶那一层（回到新建任务，不一按退到底）',
+      s4.picker === 0 && s4.all === 1, JSON.stringify(s4))
+
+    await escKey()
+    const s5 = await modalState()
+    check('再按一次 Esc：两层都退掉', s5.all === 0, JSON.stringify(s5))
+  }
+
   const errs = await evaluate('window.__ERRS__ || []')
   check('全程零页面异常', errs.length === 0, JSON.stringify(errs))
   check('零 console.error', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | ').slice(0, 900))
