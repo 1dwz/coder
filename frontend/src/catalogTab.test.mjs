@@ -10,6 +10,7 @@
 //     （旧的 .coder/tools.json 工具开关机制已整份删除）。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { stripNoise } from '../scripts/stripNoise.mjs'
 
 import { splitTools, groupExternalTools, wildcardForGroup, groupToolNames } from './toolsCatalog.js'
 import { isWildcardEntry } from './modeEditor.js'
@@ -344,6 +345,58 @@ t('窄屏下清单不得横向溢出（折叠头与条目都是块级，不产�
   assert.ok(spread, '需要有换行铺开的变体')
   assert.match(spread[1], /white-space: pre-wrap/)
   assert.match(spread[1], /overflow-wrap: anywhere/)
+})
+
+// ---------------- 「读不到」不得显示成「没有」（2026-10-21 实测缺陷） ----------------
+
+t('工具 / 技能三节必须区分「读不到」与「没有」（否则失败被渲染成事实陈述）', () => {
+  // 实测缺陷：拦住 `/api/skills` 一次后，技能节徽标是 `0`、正文是「技能目录下暂无可加载技能」，
+  // 而同一时刻后端返回 **10** 个技能；拦住 `/api/tools` 时「内置工具」写「（无）」，
+  // 而内置工具恒有 17 个（它们编译期内嵌，不依赖任何外部服务）。
+  //
+  // 判据分两层：
+  //   · 判「标识符/分支」（countOf、toolsUnknown、skillsUnknown）→ 扫剥壳骨架（铁律 10′）；
+  //   · 判「文案」（读取失败那两句）→ 扫原文（文案是字面量，剥壳会把它抹掉）。
+  const CODE = stripNoise(CATALOG)
+  assert.match(CODE, /const countOf = /, '缺少 countOf（计数的唯一实现：读不到 → —）')
+  assert.match(CODE, /toolsUnknown/, '工具节没有「来源未知」标记')
+  assert.match(CODE, /skillsUnknown/, '技能节没有「来源未知」标记')
+  // 三节的徽标都必须经 countOf；工具那两节还要带 unknown 标记
+  assert.match(CODE, /countOf\(\s*builtin\s*,\s*toolsUnknown\s*\)/, '内置工具计数没带未知标记（失败时会显示 0）')
+  assert.match(CODE, /countOf\(\s*plugin\s*,\s*toolsUnknown\s*\)/, '插件工具计数没带未知标记')
+  assert.match(CODE, /countOf\(\s*skills\s*\)/, '技能计数没经 countOf')
+  // 空态文案必须**先**判未知，再判空
+  assert.match(CODE, /!toolsUnknown && builtin\.length === 0/, '内置工具空态没有「未知优先」的判据')
+  assert.match(CODE, /!skillsUnknown && skills\.length === 0/, '技能空态没有「未知优先」的判据')
+  // 读不到时的说明必须真的在场（原文层）
+  assert.match(CATALOG, /工具清单读取失败（见浏览器控制台），并非「这个环境没有工具」/)
+  assert.match(CATALOG, /技能清单读取失败（见浏览器控制台），并非「没有技能」/)
+  // 渲染列表本身也不能对 null 直接 .map
+  assert.match(CODE, /\(skills \|\| \[\]\)\.map/, 'skills 可能为 null，直接 .map 会 TypeError 白屏')
+})
+
+t('`tools` / `skills` 的「未知」哨兵必须是 null，且失败分支真的写它', () => {
+  const APP_CODE = stripNoise(APP)
+  assert.match(APP_CODE, /const \[tools, setTools\] = useState\(null\)/, 'tools 初值必须是 null（不是 []）')
+  assert.match(APP_CODE, /const \[skills, setSkills\] = useState\(null\)/, 'skills 初值必须是 null（不是 []）')
+  // 两处 tools 失败分支（启动刷新 + 会话级刷新）都要落 null
+  assert.equal((APP_CODE.match(/setTools\(null\)/g) || []).length, 2,
+    'setTools(null) 应出现两次（refreshTools 与 refreshToolsForSession 的失败分支）')
+  assert.match(APP_CODE, /setSkills\(null\)/, 'refreshSkills 的失败分支必须落 null')
+  assert.doesNotMatch(APP_CODE, /setTools\(\[\]\)/, '失败分支不得写 []（那会被渲染成「没有任何工具」）')
+  // null 会流到派生处：.filter 必须先经 `tools || []`，否则 TypeError 白屏
+  assert.equal((APP_CODE.match(/tools\.filter/g) || []).length, 0,
+    '不得再有裸 `tools.filter(...)`：tools 可能是 null，漏一处就是白屏（统一走 toolRows）')
+})
+
+t('技能清单必须有「打开分区即重取」的自愈入口（首拉失败不能只能靠 F5）', () => {
+  const APP_CODE = stripNoise(APP)
+  // 旧实现只在 ensureBaseData() 里拉一次：服务器重启窗口内加载的页面永远没有技能。
+  const scope = APP_CODE.slice(APP_CODE.indexOf('function refreshCatalogScope'))
+  assert.ok(scope.length > 0, '解析失配：找不到 refreshCatalogScope')
+  const body = scope.slice(0, 600)
+  assert.match(body, /refreshSkills\(\)/, 'refreshCatalogScope 没重取技能：一次首拉失败后整页都不再有技能')
+  assert.match(body, /refreshTools\(\)/, 'refreshCatalogScope 应同时重取工具（与既有行为一致）')
 })
 
 await runCases(cases)

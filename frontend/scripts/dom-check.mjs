@@ -1051,6 +1051,118 @@ try {
       JSON.stringify({ bar: t3.bar, histRows: t3.hist?.rows, alerts: t3.pageAlerts }))
   }
 
+  // ── 设置页「工具与能力」：清单读取失败不得渲染成「没有」 ─────────────────────
+  //
+  // 2026-10-21 修的缺陷（与「任务监控」同一类，只是换了一处）：`CatalogSection` 的技能 /
+  // 内置工具 / 插件工具三节把「读不到」直接渲染成事实陈述。实测读数（拦住请求后）：
+  //   · `/api/skills` 失败 → 徽标 `0` + 「技能目录下暂无可加载技能」，而该时刻后端返回 **10** 个；
+  //   · `/api/tools` 失败 → 「内置工具」写「（无）」，而内置工具恒有 17 个（编译期内嵌）。
+  // 同分区的「子代理类型」「项目规则」两节本来就有「读取失败」分支，所以这是漏改而非设计。
+  //
+  // 注入同上：`Page.addScriptToEvaluateOnNewDocument` 在页面脚本前改写 fetch，用完立刻 remove。
+  {
+    const readCatalogGroups = async () => JSON.parse(await evaluate(`(() => {
+      const gs = [...document.querySelectorAll('.catalog-group')].map((g) => ({
+        title: ((g.querySelector('.catalog-group-title') || {}).textContent || '').trim(),
+        count: ((g.querySelector('.badge') || {}).textContent || '').trim(),
+        hints: [...g.querySelectorAll('.hint')].map((h) => (h.innerText || '').replace(/\\s+/g, ' ').trim()),
+        items: g.querySelectorAll('.catalog-item').length,
+      }));
+      return JSON.stringify({ groups: gs, injected: window.__CATFAILD__ || 0 });
+    })()`))
+    const openCatalog = async (pattern, limit) => {
+      let handle = null
+      if (pattern) {
+        handle = await client.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `
+            window.__CATFAILD__ = 0;
+            (() => {
+              const LIMIT = ${limit};
+              const PREFIX = ${JSON.stringify(pattern)};
+              const orig = window.fetch;
+              window.fetch = function (input) {
+                const url = typeof input === 'string' ? input : (input && input.url) || '';
+                if (url.indexOf(PREFIX) === 0 && window.__CATFAILD__ < LIMIT) {
+                  window.__CATFAILD__ += 1;
+                  return Promise.reject(new TypeError('Failed to fetch (dom-check injected)'));
+                }
+                return orig.apply(this, arguments);
+              };
+            })();
+          `,
+        }, sessionId)
+      }
+      try {
+        await client.send('Page.navigate', { url: BASE }, sessionId)
+        await sleep(6000)
+        // 打开会话（子代理 / 项目规则两节需要 current），再进设置 → 工具与能力
+        await evaluate(`(async () => {
+          const r = document.querySelector('.ws-row');
+          if (r) r.click();
+          await new Promise((res) => setTimeout(res, 800));
+          const rows = [...document.querySelectorAll('.session-list .session')].filter((e) => !/ws-gone/.test(e.className));
+          if (rows.length) { rows[0].click(); await new Promise((res) => setTimeout(res, 5000)); }
+          return 'ok';
+        })()`)
+        await sleep(1200)
+        await evaluate(`(() => {
+          const b = [...document.querySelectorAll('button')].find((x) => (x.innerText || '').includes('设置'));
+          if (b) b.click(); return !!b;
+        })()`)
+        await sleep(1600)
+        await openTab('工具与能力')
+        await sleep(2200)
+        // 展开全部小节（默认只展开第一节）
+        for (let i = 0; i < 6; i++) {
+          await evaluate(`(() => {
+            const hs = [...document.querySelectorAll('.catalog-group-head')];
+            const h = hs[${i}];
+            if (h && h.getAttribute('aria-expanded') === 'false') h.click();
+            return hs.length;
+          })()`)
+          await sleep(300)
+        }
+        return await readCatalogGroups()
+      } finally {
+        if (handle) {
+          await client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: handle.identifier }, sessionId)
+        }
+      }
+    }
+    const group = (r, title) => (r.groups || []).find((g) => g.title === title) || {}
+
+    const c0 = await openCatalog(null, 0)
+    const g0 = group(c0, '技能')
+    const b0 = group(c0, '内置工具')
+    check('工具与能力：对照组两侧都有真实数量（后续判定的基准）',
+      Number(g0.count) > 0 && Number(b0.count) > 0 && g0.items > 0,
+      `技能=${g0.count} 内置工具=${b0.count}`)
+
+    const s1 = await openCatalog('/api/skills', 99)
+    const g1 = group(s1, '技能')
+    check('工具与能力：/api/skills 一直失败时技能节显示 —，不得显示 0',
+      s1.injected >= 1 && g1.count === '—',
+      `injected=${s1.injected} count=${g1.count}`)
+    check('工具与能力：技能读不到时不得声称「暂无可加载技能」',
+      (g1.hints || []).some((h) => /技能清单读取失败/.test(h))
+      && !(g1.hints || []).some((h) => /暂无可加载技能/.test(h)),
+      JSON.stringify(g1.hints))
+
+    const t1 = await openCatalog('/api/tools?', 99)
+    const bt = group(t1, '内置工具')
+    check('工具与能力：/api/tools 一直失败时内置工具显示 —，不得显示（无）',
+      t1.injected >= 1 && bt.count === '—'
+      && (bt.hints || []).some((h) => /工具清单读取失败/.test(h))
+      && !(bt.hints || []).some((h) => h === '（无）'),
+      `count=${bt.count} hints=${JSON.stringify(bt.hints)}`)
+
+    const s2 = await openCatalog('/api/skills', 1)
+    const g2 = group(s2, '技能')
+    check('工具与能力：技能首拉失败一次后，打开分区就会重取并显示真实数量（不必 F5）',
+      s2.injected === 1 && Number(g2.count) === Number(g0.count),
+      `injected=${s2.injected} count=${g2.count}（对照 ${g0.count}）`)
+  }
+
   const errs = await evaluate('window.__ERRS__ || []')
   check('全程零页面异常', errs.length === 0, JSON.stringify(errs))
   check('零 console.error', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | ').slice(0, 900))

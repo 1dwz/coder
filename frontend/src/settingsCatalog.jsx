@@ -70,10 +70,26 @@ function ToolItem({ t }) {
   )
 }
 
+/// 分组徽标里的计数（**唯一实现**）：读不到时是 `—`，不是 `0`。
+///
+/// 为什么值得一个函数：`（无）` / 「暂无可加载技能」是**事实陈述**，而一次请求失败
+/// 并不等于这个事实成立。2026-10-21 实测：拦住 `/api/skills` 一次后，本节的徽标是
+/// `0`、正文是「技能目录下暂无可加载技能」，而同一时刻后端返回 **10** 个技能；
+/// 拦住 `/api/tools` 时「内置工具」写 `（无）`，实际有 17 个内置工具。
+/// 判据与 `storageStats.js` 的「读不到显示 —」、`taskPanel.jsx::statText` 同源。
+/// `unknown` = 来源整体没读到（此时 `list` 可能只是 `splitTools` 派生的空数组，
+/// 拿它判「有没有」会把「读不到」显示成 0）。
+const countOf = (list, unknown = false) =>
+  (unknown || !Array.isArray(list) ? '—' : list.length)
+
 /// 分区正文。
 ///
 /// 本分区是纯只读清单：只展示存在什么工具，不再标注启用/未启用状态。
 export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules, current }) {
+  // `null` = 还没读到（含失败）。工具与技能都要**先判这个**，否则会把「读不到」
+  // 渲染成「没有」——本节存在的意义正是回答「模型此刻能用什么」。
+  const toolsUnknown = !Array.isArray(tools)
+  const skillsUnknown = !Array.isArray(skills)
   const { builtin, plugin } = splitTools(tools)
   // 注入强度徽标：`full` = 正文进 system；缺省 index = 只给一行介绍（模型按需 read_file）。
   const injectLabel = (v) => (v === 'full' ? '全量注入' : '仅介绍')
@@ -86,19 +102,21 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules,
         插件工具命名空间是 <code>ex__&lt;plugin&gt;__&lt;tool&gt;</code>。
       </p>
 
-      <CatalogGroup title="内置工具" count={builtin.length} defaultOpen>
+      <CatalogGroup title="内置工具" count={countOf(builtin, toolsUnknown)} defaultOpen>
         <p className="hint" style={{ marginTop: 0 }}>
           全部内置工具清单，按 group（文件/命令/交互/扩展能力）分组展示。
         </p>
-        {builtin.length === 0 && <p className="hint">（无）</p>}
+        {toolsUnknown && <p className="hint">工具清单读取失败（见浏览器控制台），并非「这个环境没有工具」。</p>}
+        {!toolsUnknown && builtin.length === 0 && <p className="hint">（无）</p>}
         {builtin.map((t) => <ToolItem key={t.name} t={t} />)}
       </CatalogGroup>
 
-      <CatalogGroup title="插件工具" count={plugin.length}>
+      <CatalogGroup title="插件工具" count={countOf(plugin, toolsUnknown)}>
         <p className="hint" style={{ marginTop: 0 }}>
           来自外部 HTTP 插件（配置于 <code>%APPDATA%/coder/plugins.json</code>）。
         </p>
-        {plugin.length === 0 && <p className="hint">（无已连接插件工具）</p>}
+        {toolsUnknown && <p className="hint">工具清单读取失败（见浏览器控制台），并非「没有插件工具」。</p>}
+        {!toolsUnknown && plugin.length === 0 && <p className="hint">（无已连接插件工具）</p>}
         {plugin.map((t) => (
           <CatalogItem
             key={t.name}
@@ -110,13 +128,14 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules,
         ))}
       </CatalogGroup>
 
-      <CatalogGroup title="技能" count={skills.length}>
+      <CatalogGroup title="技能" count={countOf(skills)}>
         <p className="hint" style={{ marginTop: 0 }}>
           来自技能目录（每个技能 = 一个含 <code>SKILL.md</code> 的子目录，路径见「常规」分区）。
           <code>use_skill</code> 被关掉时技能类工作流不可用。
         </p>
-        {skills.length === 0 && <p className="hint">技能目录下暂无可加载技能</p>}
-        {skills.map((s) => (
+        {skillsUnknown && <p className="hint">技能清单读取失败（见浏览器控制台），并非「没有技能」。</p>}
+        {!skillsUnknown && skills.length === 0 && <p className="hint">技能目录下暂无可加载技能</p>}
+        {(skills || []).map((s) => (
           <CatalogItem key={s.name} name={s.name} desc={s.description || '（无描述）'} title={s.description} />
         ))}
       </CatalogGroup>

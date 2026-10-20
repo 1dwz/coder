@@ -134,8 +134,13 @@ export default function App() {
   const [editingName, setEditingName] = useState('') // 重命名输入框内容
   const [editingSess, setEditingSess] = useState(null)      // {id, from} 正在重命名的会话与入口（'side' | 'head'）
   const [editingSessName, setEditingSessName] = useState('') // 会话标题输入框内容
-  const [tools, setTools] = useState([])
-  const [skills, setSkills] = useState([])
+  // 两个清单的 `null` 哨兵 = **还没读到（含读取失败）**，数组 = 已知结果（空数组合法）。
+  // 为什么不能拿 `[]` 兼作「失败」：`（无）` / 「暂无可加载技能」是**事实陈述**，一次请求
+  // 失败并不等于这个事实成立（2026-10-21 实测：`/api/skills` 失败时该节写「技能目录下
+  // 暂无可加载技能」，而同一时刻后端返回 10 个技能）。判据同 `storageStats.js` 的
+  // 「读不到显示 —」与 `taskPanel.jsx::statText`。
+  const [tools, setTools] = useState(null)
+  const [skills, setSkills] = useState(null)
   // 流程命令（内置 + 全局 + 项目级三层层叠），供输入区 `/` 补全；
   // 与模型侧的 `use_command` 读同一份定义（人机双入口不各写一遍）。
   const [commands, setCommands] = useState([])
@@ -414,6 +419,13 @@ export default function App() {
   // （静态检查只看「有没有声明」，不做时序分析）。这是 2026-10-04 真实踩过一次的坑。
   const wsRow = sessions.find((s) => s.id === current?.id) || current
   const wsMissing = !!current && wsRow?.cwd_exists === false
+  // 两个清单派生出的工具行（模式 / 子代理两个分区共用）：`null` = 还没读到 → 空列表。
+  // 收敛成一处的理由：它原先在四个 prop 位置各写一遍 `tools.filter(...)`，而 `tools` 现在
+  // 可以是 `null`（未知），四处漏一处就是运行时 TypeError 白屏。
+  const toolRows = tools || []
+  const builtinToolRows = toolRows.filter((t) => !t.mcp && !t.plugin)
+  const externalToolRows = toolRows.filter((t) => t.mcp || t.plugin)
+
   // 模式选择器状态（纯函数，见 runModes.js）。
   // `hasMessages` 传的是当前会话是否已有消息：后端在**首个任务**时写会话模式锁，
   // 因此「有消息」就是「已锁定」的可靠前端判据（无需额外开端口）。
@@ -833,10 +845,15 @@ export default function App() {
     // 内置工具 + MCP 外部工具（`mcp__<server>__<tool>`）+ 插件工具（`ex__<plugin>__<tool>`）合并展示
     setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
   }).catch(() => {
-    // 拉不到就清空而不是留着上一次的清单：挂着一个别的工作区的清单比什么都不显示更容易误导。
-    setTools([])
+    // 拉不到就置 null 而不是留着上一次的清单：挂着一个别的工作区的清单比什么都不显示更容易误导；
+    // 但也不能写成 `[]`——那是「这个环境没有任何工具」的事实陈述，而事实是「这次没读到」。
+    setTools(null)
   })
-  const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})
+  // 失败必须落成 `null`（未知），不能静默留着上一份值——否则「读不到」与「没有技能」
+  // 在界面上长得一模一样。重取入口在 `refreshCatalogScope`（打开该分区即重试）。
+  const refreshSkills = () => getSkills()
+    .then((r) => setSkills(r.skills || []))
+    .catch(() => setSkills(null))
   // 命令清单随工作区变化（项目级层按 cwd 解析），因此**必须带 cwd**。
   //
   // 2026-10-21 实测缺陷：`refreshCommands` 原来只被 `ensureBaseData()` 调用，而 ensureBaseData
@@ -1691,7 +1708,7 @@ export default function App() {
       if (sessionEpochRef.current !== epoch) return
       setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
     }).catch(() => {
-      if (sessionEpochRef.current === epoch) setTools([])
+      if (sessionEpochRef.current === epoch) setTools(null)   // 同上：读不到 ≠ 没有工具
     })
     // 模式清单：按 cwd 取值（工作区可新增自定义模式）。
     // 与工具清单同一个代际判据：过期响应必须丢弃，否则上一个工作区的模式会盖掉当前会话的。
@@ -2799,6 +2816,11 @@ export default function App() {
   /// 「项目工具开关」的结论必须同源。
   function refreshCatalogScope() {
     refreshTools()
+    // 技能清单不随工作区变化（只有全局技能目录），因此不挂 `refreshToolsForSession`；
+    // 它的重取点是「打开该分区」——与同一分区里的工具 / 规则 / 子代理一致。
+    // 旧实现只在 `ensureBaseData()` 里拉一次：首拉失败（如服务器重启窗口内加载页面）
+    // 就再也没有第二次机会，整页只能靠 F5 才看得到技能。
+    refreshSkills()
     if (current?.cwd) {
       getRules(current.cwd)
         .then((r) => { setWsRules(r.rules || []); setBuiltinRules(r.builtin || []) })
@@ -3557,8 +3579,8 @@ export default function App() {
                 agents={agentList}
                 shadowed={agentShadowed}
                 currentAgent={agentCurrent}
-                builtinTools={tools.filter((t) => !t.mcp && !t.plugin)}
-                externalTools={tools.filter((t) => t.mcp || t.plugin)}
+                builtinTools={builtinToolRows}
+                externalTools={externalToolRows}
                 globalDir={agentGlobalDir}
                 hasSession={!!current}
                 cwdMissing={wsMissing}
@@ -3586,8 +3608,8 @@ export default function App() {
               <ModesSection
                 modes={modes}
                 currentMode={modeCurrent}
-                builtinTools={tools.filter((t) => !t.mcp && !t.plugin)}
-                externalTools={tools.filter((t) => t.mcp || t.plugin)}
+                builtinTools={builtinToolRows}
+                externalTools={externalToolRows}
                 globalDir={modeGlobalDir}
                 hasSession={!!current}
                 cwdMissing={wsMissing}
