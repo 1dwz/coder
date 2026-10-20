@@ -829,8 +829,12 @@ export function effectiveModel({ sessionId, sessionModels, settings }) {
 ///                       刻意不叫 `warnCount`，否则测试里写同名键会被静态门禁误判成「抄了实现」）
 export function navBadgeCount(key, { settings, mcpCount, pluginCount, modeCount, agentCount, storageWarns } = {}) {
   if (key === 'model') return (settings?.llm_models || []).length
-  if (key === 'mcp') return Number(mcpCount) || 0
-  if (key === 'plugin') return Number(pluginCount) || 0
+  // `null` = 清单**没读到**（`useMcpPlugins` 的失败哨兵）：给 `—` 而不是 `0`。
+  // `0` 在这里是「一个都没配」的事实陈述，而请求失败并不等于这个事实成立
+  // （2026-10-20 实测：`/api/mcp/servers` 失败时徽标是 `0`，后端其实有 6 个 server）。
+  // `undefined`（调用方没传该键，如单测与旧调用点）仍按 `0`——那不是「读不到」，是「不知道有这一项」。
+  if (key === 'mcp') return mcpCount === null ? '—' : (Number(mcpCount) || 0)
+  if (key === 'plugin') return pluginCount === null ? '—' : (Number(pluginCount) || 0)
   if (key === 'modes') return (Number(modeCount) || 0) > 0 ? Number(modeCount) : null
   if (key === 'agents') return (Number(agentCount) || 0) > 0 ? Number(agentCount) : null
   if (key === 'storage') return (Number(storageWarns) || 0) > 0 ? Number(storageWarns) : null

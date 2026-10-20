@@ -560,7 +560,7 @@ try {
 
   // ── @ 文件补全：一次拉取失败不得把缓存毒化成「这个会话没有文件」───────────
   //
-  // 2026-10-21 修的缺陷（读数见 `src/mention.test.mjs` 那条静态守卫的注释）：
+  // 2026-10-20 修的缺陷（读数见 `src/mention.test.mjs` 那条静态守卫的注释）：
   // `ensureFiles` 的失败分支曾写 `allFilesRef.current = []`，而守卫是
   // `if (allFilesRef.current || …) return` —— 空数组是真值 ⇒ 一次瞬时失败被永久当成
   // 「已知结果：没有文件」。实测注入 1 次失败后 **`/api/files` 请求次数停在 1**、
@@ -642,7 +642,7 @@ try {
 
   // ── 打开会话后必须发出 `?cwd=` 的命令清单请求（项目级那一层只由 cwd 决定）──────────
   //
-  // 2026-10-21 修的缺陷：`refreshCommands()` 只被 `ensureBaseData()` 调用，而它在启动 effect 里
+  // 2026-10-20 修的缺陷：`refreshCommands()` 只被 `ensureBaseData()` 调用，而它在启动 effect 里
   // **同步**执行 —— 此刻还没有当前会话（cwd 为 null）→ 请求恒为 `/api/commands`（不带 cwd），
   // 此后打开/切换会话都不再拉。实测抓到的请求：启动后 `["/api/skills","/api/commands"]`；
   // 打开会话后多出 `/api/modes?cwd=…`，唯独命令清单没带 cwd。
@@ -686,7 +686,7 @@ try {
 
   // ── 「/ 命令」按钮必须真的弹出候选；行首路径不得误弹（误弹 + Enter 会毁掉输入）──────
   //
-  // 2026-10-21 修的缺陷（三条症状同一个根因，旧判据 `^\/…` 是**整串**开头）：
+  // 2026-10-20 修的缺陷（三条症状同一个根因，旧判据 `^\/…` 是**整串**开头）：
   //   ① 正文已有内容时点「/ 命令」→ `修复bug/` → 候选框根本不弹（点了没反应）；
   //   ② 先换行再打 `/go` → 也不弹；
   //   ③ 行首写路径 `/api/health` → **误弹菜单**，而 Enter 是「选中候选」的键 →
@@ -767,7 +767,7 @@ try {
 
   // ── 从候选里选 `/goal`：触发段必须被就地删掉（否则它成了目标正文的一部分）──────
   //
-  // 2026-10-21 修的缺陷：`applyMention` 的内置命令分支依赖 `stripGoalTrigger` 删触发词，
+  // 2026-10-20 修的缺陷：`applyMention` 的内置命令分支依赖 `stripGoalTrigger` 删触发词，
   // 而那只认**字符串开头**的字面 `/goal`。用户选候选时输入框里通常只有 `/` 或 `/go`
   // （没打全）→ 前缀留在框里，与随后写的目标描述拼成 `/把登录修好`，成为目标正文。
   // 静态那半守卫在 `src/goalCard.test.mjs`；这里量的是**真实键盘 + 真实点击**的结果。
@@ -834,7 +834,7 @@ try {
   // `overflow-x: hidden`，子内容比它宽时会被**静默裁掉** —— 没有横向滚动条、
   // `document.scrollWidth` 也不超标，页面上看不出任何异常，被裁的那部分永远够不到。
   //
-  // 2026-10-21 实测到的第一条就是它：390px 视口上 `.model-head` 需要 430px，
+  // 2026-10-20 实测到的第一条就是它：390px 视口上 `.model-head` 需要 430px，
   // 被裁的正是「删除（1 处引用）」的右半截（`.model-head` 之后补了 `flex-wrap: wrap`）。
   // 静态那半守卫在 `src/narrowLayout.test.mjs`；这里量的是**渲染后**的真实宽度。
   {
@@ -888,7 +888,7 @@ try {
 
   // ── 模态框的 Esc 关闭（键盘这条路原先没有）────────────────────────────
   //
-  // 2026-10-21 实测缺陷（部署版 7610，真实 CDP 键事件）：点侧栏「新的任务」打开对话框后
+  // 2026-10-20 实测缺陷（部署版 7610，真实 CDP 键事件）：点侧栏「新的任务」打开对话框后
   // 焦点仍在 BODY，按 Esc 对话框照旧开着；换成点「取消」才关。同一页面的阳性对照是侧栏
   // 重命名（Esc = 取消改名），说明键事件确实送达并被页面处理——缺的只是这两个模态的键盘出口
   // （其余弹层：模式选择器 / 目标修改 / 队列编辑 / 搜索框都支持 Esc）。
@@ -947,7 +947,7 @@ try {
 
   // ── 设置页「任务监控」：两半数据各自失败时不得谎报读数 ────────────────────────
   //
-  // 2026-10-21 修的缺陷：`TaskPanel.refresh()` 对 `/api/tasks` 的 `rejected` 分支**什么都不做**
+  // 2026-10-20 修的缺陷：`TaskPanel.refresh()` 对 `/api/tasks` 的 `rejected` 分支**什么都不做**
   // （只有 `fulfilled` 分支），于是后台任务那半份静默失败 → 面板照旧写
   // 「共 0 · 运行中 0 / 当前没有后台任务」，而顶部连一条提示都没有。
   // 实测注入一次失败时后端其实有 6 个后台任务：用户点进「任务监控」找自己那个跑着的命令，
@@ -1053,7 +1053,7 @@ try {
 
   // ── 设置页「工具与能力」：清单读取失败不得渲染成「没有」 ─────────────────────
   //
-  // 2026-10-21 修的缺陷（与「任务监控」同一类，只是换了一处）：`CatalogSection` 的技能 /
+  // 2026-10-20 修的缺陷（与「任务监控」同一类，只是换了一处）：`CatalogSection` 的技能 /
   // 内置工具 / 插件工具三节把「读不到」直接渲染成事实陈述。实测读数（拦住请求后）：
   //   · `/api/skills` 失败 → 徽标 `0` + 「技能目录下暂无可加载技能」，而该时刻后端返回 **10** 个；
   //   · `/api/tools` 失败 → 「内置工具」写「（无）」，而内置工具恒有 17 个（编译期内嵌）。
@@ -1163,6 +1163,107 @@ try {
       `injected=${s2.injected} count=${g2.count}（对照 ${g0.count}）`)
   }
 
+
+  // ── 设置页「MCP 服务器」「工具插件」：清单读取失败不得渲染成「未配置」 ────────
+  //
+  // 2026-10-20 修的缺陷（与「工具与能力」同一类）：`useMcpPlugins` 的两份清单
+  // 初值是 `[]`、失败走 `.catch(() => {})`，于是分区把「读不到」写成**事实陈述**。
+  // 实测读数（拦住 `/api/mcp/servers` 后）：分区写「未配置 MCP server
+  // （%APPDATA%\coder\mcp.json）」、导航徽标变 `0`，而同一时刻后端返回 **6** 个 server
+  // （对照组 6 张 `.mcp-card`、徽标 6）；失败还完全不可见（无提示、无控制台错误）。
+  //
+  // 三条判据：失败态必须出现「读取失败」、不得出现「未配置」、徽标不得给 `0`。
+  // 外加一条自愈：首拉失败一次后，**进入该分区**就要重取成功（原先只在 `ensureBaseData` 拉一次，
+  // 失败后整页只能靠 F5）。
+  {
+    const readMcpPanel = async (tabLabel) => JSON.parse(await evaluate(`(() => {
+      const p = document.querySelector('.settings-panel');
+      const nav = [...document.querySelectorAll('.settings-nav-item')].find((x) =>
+        ((x.querySelector('.sni-label') || {}).textContent || '').trim() === ${JSON.stringify(tabLabel)});
+      return JSON.stringify({
+        cards: p ? p.querySelectorAll('.mcp-card').length : -1,
+        hints: p ? [...p.querySelectorAll('.hint')].map((h) => (h.innerText || '').replace(/\\s+/g, ' ').trim()) : [],
+        badge: nav ? ((nav.querySelector('.badge') || {}).textContent || null) : null,
+        injected: window.__MCPFAILD__ || 0,
+      });
+    })()`))
+
+    const openMcpTab = async (tabLabel, pattern, limit) => {
+      let handle = null
+      if (pattern) {
+        handle = await client.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `
+            window.__MCPFAILD__ = 0;
+            (() => {
+              const LIMIT = ${limit};
+              const PREFIX = ${JSON.stringify(pattern)};
+              const orig = window.fetch;
+              window.fetch = function (input) {
+                const url = typeof input === 'string' ? input : (input && input.url) || '';
+                if (url.indexOf(PREFIX) === 0 && window.__MCPFAILD__ < LIMIT) {
+                  window.__MCPFAILD__ += 1;
+                  return Promise.reject(new TypeError('Failed to fetch (dom-check injected)'));
+                }
+                return orig.apply(this, arguments);
+              };
+            })();
+          `,
+        }, sessionId)
+      }
+      try {
+        await client.send('Page.navigate', { url: BASE }, sessionId)
+        await sleep(6000)
+        await evaluate(`(() => {
+          const b = [...document.querySelectorAll('button')].find((x) => (x.innerText || '').includes('设置'));
+          if (b) b.click(); return !!b;
+        })()`)
+        await sleep(1600)
+        await openTab(tabLabel)
+        await sleep(2000)
+        // 再点一次同一个分区：验证「重新进入即重试」这条自愈路径（第一次进入已在上面发生）
+        await openTab('常规')
+        await openTab(tabLabel)
+        await sleep(2000)
+        return await readMcpPanel(tabLabel)
+      } finally {
+        if (handle) {
+          await client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: handle.identifier }, sessionId)
+        }
+      }
+    }
+
+    const m0 = await openMcpTab('MCP 服务器', null, 0)
+    check('MCP 分区：对照组无读取失败提示、徽标为数字（后续判定的基准）',
+      m0.cards >= 0 && /^\d+$/.test(String(m0.badge ?? ''))
+      && !m0.hints.some((h) => /清单读取失败/.test(h)),
+      `cards=${m0.cards} badge=${m0.badge}`)
+
+    const m1 = await openMcpTab('MCP 服务器', '/api/mcp/servers', 99)
+    check('MCP 分区：/api/mcp/servers 一直失败时必须说读取失败，不得说「未配置」',
+      m1.injected >= 1
+      && m1.hints.some((h) => /MCP 清单读取失败/.test(h))
+      && !m1.hints.some((h) => /未配置 MCP server/.test(h)),
+      `injected=${m1.injected} hints=${JSON.stringify(m1.hints)}`)
+    check('MCP 分区：清单读取失败时导航徽标为 —，不得给 0（0 = 一个都没配）',
+      m1.badge === '—',
+      `badge=${JSON.stringify(m1.badge)}`)
+
+    const m2 = await openMcpTab('MCP 服务器', '/api/mcp/servers', 1)
+    check('MCP 分区：首拉失败一次后，重新进入分区即重取成功（不必 F5）',
+      m2.injected === 1 && !m2.hints.some((h) => /MCP 清单读取失败/.test(h))
+      && /^\d+$/.test(String(m2.badge ?? '')),
+      `injected=${m2.injected} badge=${m2.badge} hints=${JSON.stringify(m2.hints.slice(0, 3))}`)
+
+    const p1 = await openMcpTab('工具插件', '/api/plugins/servers', 99)
+    check('插件分区：/api/plugins/servers 一直失败时必须说读取失败，不得说「未配置」',
+      p1.injected >= 1
+      && p1.hints.some((h) => /插件清单读取失败/.test(h))
+      && !p1.hints.some((h) => /未配置插件/.test(h)),
+      `injected=${p1.injected} hints=${JSON.stringify(p1.hints)}`)
+    check('插件分区：清单读取失败时导航徽标为 —，不得给 0',
+      p1.badge === '—',
+      `badge=${JSON.stringify(p1.badge)}`)
+  }
   const errs = await evaluate('window.__ERRS__ || []')
   check('全程零页面异常', errs.length === 0, JSON.stringify(errs))
   check('零 console.error', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | ').slice(0, 900))

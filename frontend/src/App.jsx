@@ -679,14 +679,18 @@ export default function App() {
     if (showSettings && settingsTab === 'storage') refreshHealth()
   }, [showSettings, settingsTab])
 
-  // 进入「工具与能力」/「模式」/「子代理」分区就取一次（工作区级数据）。
-  // 三者都按 cwd 取值，而 cwd 可以随会话切换而变，少这个依赖会出现
+  // 进入某个分区就取一次该分区的主数据。
+  // catalog / modes / agents 三者按 cwd 取值，而 cwd 可以随会话切换而变，少这个依赖会出现
   // 「面板还列着上一个项目的数据」——它与当前会话的结论对不上比不显示更容易误导。
+  // mcp / plugin 与 cwd 无关，放这里是为了给**读取失败**留一个重试入口：它们原先只在
+  // ensureBaseData() 里拉一次，失败后整页只能靠 F5 才看得见清单（与 refreshSkills 同一处修复）。
   useEffect(() => {
     if (!showSettings) return
     if (settingsTab === 'catalog') refreshCatalogScope()
     else if (settingsTab === 'modes') loadModes(current?.cwd || '')
     else if (settingsTab === 'agents') loadAgents(current?.cwd || '')
+    else if (settingsTab === 'mcp') refreshMcp()
+    else if (settingsTab === 'plugin') refreshPlugins()
   }, [showSettings, settingsTab, current?.cwd, wsMissing])
 
   // 标题徽标：baseTitle 先把上一次的徽标剥掉再重新派生，所以别的代码写 document.title
@@ -924,8 +928,8 @@ export default function App() {
   // 操作形态完全同构，而「改完必须同时刷新清单**与工具列表**」这条口径之前在 8 处各写一遍
   // —— 漏一处的症状是「设置页说已连上，但模型手上没有它的工具」，不报错也看不出来。
   const {
-    mcpServers, mcpBusy,
-    pluginServers, pluginBusy, pluginEditor, setPluginEditor,
+    mcpServers, mcpErr, mcpBusy,
+    pluginServers, pluginErr, pluginBusy, pluginEditor, setPluginEditor,
     refreshMcp, refreshPlugins,
     mcpOp, toggleMcpEnabled, pluginOp, togglePluginEnabled,
     savePlugin, deletePlugin, startAddPlugin,
@@ -2942,8 +2946,9 @@ export default function App() {
   function navBadge(key) {
     return navBadgeCount(key, {
       settings,
-      mcpCount: mcpServers.length,
-      pluginCount: pluginServers.length,
+      // `null` = 清单没读到：徽标给 `—` 而不是 `0`（0 会被读成「一个都没配」）。
+      mcpCount: mcpServers ? mcpServers.length : null,
+      pluginCount: pluginServers ? pluginServers.length : null,
       modeCount: modes.length,
       agentCount: agentList.length,
       storageWarns: warnCount(storageRows(health)),
@@ -3538,8 +3543,11 @@ export default function App() {
             {settingsTab === 'mcp' && <>
             <div className="mcp-list">
               <p className="hint" style={{ marginTop: 0 }}>外部 MCP server 工具以 <code>&lt;server&gt;__&lt;tool&gt;</code> 注入 agent 循环；禁用将断开连接并移除其工具（配置写回 <code>%APPDATA%\coder\mcp.json</code>）。</p>
-              {mcpServers.length === 0 && <p className="hint">未配置 MCP server（<code>%APPDATA%\coder\mcp.json</code>）</p>}
-              {mcpServers.map((s) => (
+              {mcpErr && <p className="hint modes-err">⚠ MCP 清单读取失败：{mcpErr}——这不代表「未配置」（重新进入本分区即重试）。</p>}
+              {!mcpErr && mcpServers && mcpServers.length === 0 && (
+                <p className="hint">未配置 MCP server（<code>%APPDATA%\coder\mcp.json</code>）</p>
+              )}
+              {(mcpServers || []).map((s) => (
                 <McpCard key={s.name} s={s} busy={!!mcpBusy}
                   onReconnect={() => mcpOp(s.name, 'reconnect')}
                   onStop={() => mcpOp(s.name, 'stop')}
@@ -3559,10 +3567,13 @@ export default function App() {
                 <PluginEditor init={pluginEditor} busy={!!pluginBusy}
                   onSave={savePlugin} onCancel={() => setPluginEditor(null)} />
               )}
-              {pluginServers.length === 0 && !pluginEditor && (
+              {pluginErr && (
+                <p className="hint modes-err">⚠ 插件清单读取失败：{pluginErr}——这不代表「未配置」（重新进入本分区即重试）。</p>
+              )}
+              {!pluginErr && pluginServers && pluginServers.length === 0 && !pluginEditor && (
                 <p className="hint">未配置插件（点「＋ 添加插件」新建，或编辑 <code>%APPDATA%\coder\plugins.json</code>）</p>
               )}
-              {pluginServers.map((s) => (
+              {(pluginServers || []).map((s) => (
                 <PluginCard key={s.name} s={s} busy={!!pluginBusy}
                   onReconnect={() => pluginOp(s.name, 'reconnect')}
                   onStop={() => pluginOp(s.name, 'stop')}
