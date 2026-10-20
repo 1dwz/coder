@@ -1673,7 +1673,17 @@ button.pk-foot:hover { color: var(--accent); }
 /* ---------- 设置页：模型卡 ---------- */
 /* 卡头是一行摘要，**不可点**（改/删各有显式按钮）——因此不能给 pointer 光标：
    那会让人以为整行能点，而行里有「删除」，误点代价不对称。 */
-.model-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+/* 卡头会在窄屏换行（2026-10-21 实测缺陷）：这一行塞了「名称 + Model ID + 默认标 +
+   引用徽标 + 状态标 + 圆点 + 修改 + 删除（N 处引用）」十来个 flex 项，其中
+   `.mh-refs` / `.mh-dot` / 两个按钮都是 `flex:none`，不可收缩；名称与 Model ID 虽能
+   省略，但前者有 `max-width:40%` 下限、后者 `flex:1` 也压不到零。390px 视口实测：
+   整行需要 430px，`.settings-panel`（`overflow-x:hidden`）把右端 40px 直接裁掉 ——
+   被裁的正是「删除（1 处引用）」的右半截，页面上看不出任何异常（没有横向滚动条），
+   而 `.main` 的 `overflow:hidden` 让那 40px 永远够不到。
+   与 `.composer-bar` 同一条不变量：flex 工具条必须在**所有宽度**允许换行，
+   **不得**只在某个窄屏断点补 `flex-wrap`（781–1250px 这一档会静默溢出）。
+   守卫：`narrowLayout.test.mjs`（静态）+ `scripts/dom-check.mjs`（390px 真实渲染读数）。 */
+.model-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .mh-name { font-weight: 600; font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
 .mh-model { flex: 1; color: var(--text-faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mh-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-faint); flex: none; }

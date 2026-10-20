@@ -558,6 +558,64 @@ try {
       same ? `${before.n} 项` : `前=${before.n} 后=${afterR.n}${diff}`)
   }
 
+  // ── 窄屏：设置页任何分区都不得横向溢出（真实的静默裁剪读数）─────────────
+  //
+  // 判据来自 `.coder/memory/前端视图拆分.md` 铁律 9：`.settings-panel` 是
+  // `overflow-x: hidden`，子内容比它宽时会被**静默裁掉** —— 没有横向滚动条、
+  // `document.scrollWidth` 也不超标，页面上看不出任何异常，被裁的那部分永远够不到。
+  //
+  // 2026-10-21 实测到的第一条就是它：390px 视口上 `.model-head` 需要 430px，
+  // 被裁的正是「删除（1 处引用）」的右半截（`.model-head` 之后补了 `flex-wrap: wrap`）。
+  // 静态那半守卫在 `src/narrowLayout.test.mjs`；这里量的是**渲染后**的真实宽度。
+  {
+    await client.send('Page.navigate', { url: BASE }, sessionId)
+    await sleep(6000)
+    await evaluate(`(() => {
+      const b = [...document.querySelectorAll('button')].find((x) => (x.innerText || '').includes('设置'));
+      if (b) b.click(); return !!b;
+    })()`)
+    await sleep(1800)
+    const labels = (await navOf()).map((x) => x.label)
+    /// 面板自身是否被撑破 + 越界最多的那个元素（失败时直接点名，省得再开一次浏览器）
+    const readPanelOverflow = async () => JSON.parse(await evaluate(`(() => {
+      const p = document.querySelector('.settings-panel');
+      if (!p) return JSON.stringify({ why: 'no-panel' });
+      const pr = p.getBoundingClientRect();
+      let worst = null;
+      for (const e of p.querySelectorAll('*')) {
+        const r = e.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) continue;
+        const over = Math.round(r.right - pr.right);
+        if (over > 1 && (!worst || over > worst.over)) {
+          const cls = (e.getAttribute('class') || '').trim().split(/\\s+/).filter(Boolean).slice(0, 3).join('.');
+          worst = { over, el: e.tagName.toLowerCase() + (cls ? '.' + cls : ''),
+            txt: (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 40) };
+        }
+      }
+      return JSON.stringify({ sw: p.scrollWidth, cw: p.clientWidth, worst });
+    })()`))
+    for (const w of [390, 901]) {
+      await client.send('Emulation.setDeviceMetricsOverride', {
+        width: w, height: 900, deviceScaleFactor: 1, mobile: false,
+      }, sessionId)
+      await sleep(900)
+      const bad = []
+      for (const label of labels) {
+        await openTab(label)
+        const r = await readPanelOverflow()
+        if (r.why) { bad.push(`${label}:${r.why}`); continue }
+        if (!(r.sw <= r.cw + 1)) {
+          bad.push(`${label}(scroll=${r.sw} client=${r.cw}` +
+            `${r.worst ? ` 越界=${r.worst.el} +${r.worst.over}px「${r.worst.txt}」` : ''})`)
+        }
+      }
+      check(`${w}px：设置页 ${labels.length} 个分区都不横向溢出（内容不被静默裁掉）`,
+        bad.length === 0, bad.length ? bad.join(' | ') : `${labels.length} 个分区 scrollWidth==clientWidth`)
+    }
+    await client.send('Emulation.clearDeviceMetricsOverride', {}, sessionId)
+    await sleep(600)
+  }
+
   const errs = await evaluate('window.__ERRS__ || []')
   check('全程零页面异常', errs.length === 0, JSON.stringify(errs))
   check('零 console.error', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | ').slice(0, 900))

@@ -180,6 +180,27 @@ t('底部按钮行 .composer-bar 必须允许换行（否则整条溢出被 .mai
   )
 })
 
+t('模型卡头部 .model-head 必须在所有宽度允许换行（否则「删除」右半截被静默裁掉）', () => {
+  // 实测缺陷（2026-10-21，390px 视口）：这一行塞了「名称 + Model ID + 默认标 + 引用徽标 +
+  // 状态标 + 圆点 + 修改 + 删除（N 处引用）」，其中 `.mh-refs` / `.mh-dot` / 两个 `.btn.small`
+  // 都是 `flex:none`（不可收缩），名称有 `max-width:40%` 下限、Model ID 是 `flex:1` 也压不到零。
+  // 整行需要 430px，而 `.settings-panel` 是 `overflow-x:hidden` → 右端 40px 被直接裁掉，
+  // 被裁的正是「删除（1 处引用）」的右半截。页面上看不出任何异常：没有横向滚动条，
+  // `document.scrollWidth` 也不超标，而 `.main` 的 overflow:hidden 让那 40px 永远够不到。
+  //
+  // 与 `.composer-bar` 同一条不变量：flex 工具条必须在**所有宽度**允许换行，
+  // 不得只在某个窄屏断点补 `flex-wrap`（781–1250px 那一档会静默溢出）。
+  // 反向对照：删掉主规则里的 `flex-wrap: wrap`，本条即红。
+  // 真实渲染侧的另一半守卫在 `scripts/dom-check.mjs`（390/901px 逐分区量 scrollWidth）。
+  const b = block('.model-head')
+  assert.ok(/display:\s*flex/.test(b), '前提变了：.model-head 不再是 flex 行，此守卫要重新评估')
+  assert.ok(
+    /flex-wrap:\s*wrap/.test(b),
+    '.model-head 是装了十来个不可收缩项的 flex 行，窄屏上必须换行：不换行就整行溢出，' +
+      '右端「删除」被 .settings-panel 的 overflow-x:hidden 裁掉（点不到、也读不全）。',
+  )
+})
+
 t('目标条首行：操作按钮组不可收缩，摘要负责让位（窄屏按钮始终可点）', () => {
   // Trae 样式目标条首行：靶心 + 标题 + 摘要 + 4 个图标按钮（编辑/停止/删除/展开）。
   // 窄屏上唯一可牺牲的是摘要（省略号）；按钮组若可收缩会被挤出卡片右端，被 .main 的
