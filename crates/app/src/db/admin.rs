@@ -94,8 +94,66 @@ impl Db {
     /// 二者必须分开看，否则「两次截图写进 9.97 MB」这种事在 `bytes` 上完全不可见
     /// （实测同期 `bytes` 只有 35 KB）。
     pub fn message_stats(&self) -> Option<MessageStats> {
-        self.lock().ok().and_then(|c| {
-            c.query_row(
+        self.message_stats_with_ttl(MESSAGE_STATS_TTL_MS)
+    }
+
+    /// 带显式 TTL 的读数（测试用它把 TTL 压到 0 / 很大，以验证两条路径）。
+    ///
+    /// `ttl_ms = 0` 等价于「不缓存」（每次都现算）；大值则让缓存恒命中。
+    /// 生产路径只经 [`Db::message_stats`] 用默认 TTL。
+    pub(crate) fn message_stats_with_ttl(&self, ttl_ms: u128) -> Option<MessageStats> {
+        // 当前连接累计改动行数：任何写入都会让它变大，是「缓存该失效了」的唯一判据。
+        // 取不到连接（锁中毒）就当作已失效 —— 宁可多算一次，不要返回可能的旧值。
+        let now_changes = self.lock().map(|c| c.total_changes()).unwrap_or(u64::MAX);
+        // 命中（值存在、未过期、且期间没有写入）就 O(1) 返回。
+        if let Ok(g) = self.message_stats_cell().lock() {
+            if let (Some(v), Some(at)) = (g.value, g.at) {
+                if ttl_ms > 0 && at.elapsed().as_millis() < ttl_ms && g.changes == now_changes {
+                    return Some(v);
+                }
+            }
+        }
+        // 未命中：现算并回填。失败时若有旧值则回落旧值（一次瞬时失败不该让读数变 null）。
+        match self.recompute_message_stats() {
+            Ok(v) => {
+                if let Ok(mut g) = self.message_stats_cell().lock() {
+                    g.value = Some(v);
+                    g.at = Some(std::time::Instant::now());
+                    g.changes = now_changes;
+                }
+                Some(v)
+            }
+            Err(_) => self.message_stats_cell().lock().ok().and_then(|g| g.value),
+        }
+    }
+
+    /// 本实例的消息读数缓存单元格。
+    pub(crate) fn message_stats_cell(&self) -> &std::sync::Mutex<MessageStatsCache> {
+        &self.2
+    }
+
+    /// 重算 `messages` 表读数并写入缓存（周期维护与启动路径调用）。
+    ///
+    /// 代价是**全表扫**（实测 39 MB / 11244 行 ≈ 53 ms），所以它不得出现在每请求路径上：
+    /// 健康端点只读缓存，过期了才重算（见 [`MESSAGE_STATS_TTL_MS`]）。
+    ///
+    /// 失败时**保留上次读数**（不把缓存冲成空）：一次瞬时读失败不该让健康端点突然报 `null`。
+    pub fn refresh_message_stats(&self) -> anyhow::Result<()> {
+        let v = self.recompute_message_stats()?;
+        // 重算之后重新取一次计数：重算本身不写库，但期间可能有别的写入。
+        let changes = self.lock().map(|c| c.total_changes()).unwrap_or(0);
+        if let Ok(mut g) = self.message_stats_cell().lock() {
+            g.value = Some(v);
+            g.at = Some(std::time::Instant::now());
+            g.changes = changes;
+        }
+        Ok(())
+    }
+
+    /// 真正执行那条全表查询（不碰缓存）。
+    fn recompute_message_stats(&self) -> anyhow::Result<MessageStats> {
+        self.lock()?
+            .query_row(
                 "SELECT COUNT(*),
                             COALESCE(SUM(CASE WHEN superseded_by IS NOT NULL THEN 1 ELSE 0 END), 0),
                             COALESCE(SUM(LENGTH(COALESCE(content,'')) + LENGTH(COALESCE(tool_result,''))), 0),
@@ -111,8 +169,7 @@ impl Db {
                     })
                 },
             )
-            .ok()
-        })
+            .map_err(|e| anyhow::anyhow!("统计 messages 读数失败: {e}"))
     }
 
     /// 轻量健康探针：执行一次最小读查询，验证连接可用。
@@ -260,6 +317,13 @@ impl Db {
         if let Err(e) = self.quick_check() {
             tracing::warn!("周期维护：完整性校验未完成（保留上次读数）: {e:#}");
             failed.push("完整性校验");
+        }
+        // 消息读数缓存同样独立成项：代价是全表扫（实测 53 ms / 11244 行），
+        // 但它只在**这里**刷新，健康端点读缓存——不能让它退回每请求路径。
+        // 失败保留上次读数，故不影响健康端点的可读性。
+        if let Err(e) = self.refresh_message_stats() {
+            tracing::warn!("周期维护：消息读数缓存未刷新（保留上次读数）: {e:#}");
+            failed.push("消息读数缓存");
         }
         if failed.is_empty() {
             Ok(())

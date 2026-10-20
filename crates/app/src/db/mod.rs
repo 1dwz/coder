@@ -12,6 +12,31 @@ mod admin;
 mod snapshots;
 pub use snapshots::FileSnapshot;
 
+/// `messages` 读数的缓存单元：值 + 生成时刻。
+///
+/// 时刻用 `std::time::Instant` 而不是墙钟：它单调、不受系统时间调整影响，
+/// 而这个判据只关心「过了多久」，不关心绝对时刻。
+#[derive(Debug, Default)]
+pub(crate) struct MessageStatsCache {
+    pub(crate) value: Option<MessageStats>,
+    pub(crate) at: Option<std::time::Instant>,
+    /// 缓存生成时连接上的 `total_changes()`。写入让这个数变大 => 缓存立即失效。
+    ///
+    /// 这是**失效判据的唯一实现**：messages 表的写点有十几处（INSERT / UPDATE
+    /// superseded_by / UPDATE tool_result / DELETE by session ...），逐个调用
+    /// invalidate 既分散又会漏，而漂移不报错、只让读数停在旧值。
+    pub(crate) changes: u64,
+}
+
+/// `message_stats` 缓存的存活时长（毫秒）。
+///
+/// 取值的理由：这条查询全表扫（实测 39 MB / 11244 行 ≈ 53 ms），而健康端点被看门狗
+/// 高频轮询，不能每请求扫一次；但新鲜度也不能由 300s 的周期维护决定——`Db::open`
+/// 时库是空的，缓存会记住 0 并在头几分钟一直报错读数（实测踩到，两条既有用例当场变红）。
+/// 取 10 秒：同一窗口内重复请求只算一次，同时让读数最迟 10 秒追上真实值——
+/// 它本是容量趋势读数，这个滞后远小于人的感知。
+pub(crate) const MESSAGE_STATS_TTL_MS: u128 = 10_000;
+
 /// 连接包在 Mutex 中（Arc 包装以便多持有者共享，如 RunManager），只做同步小操作，不跨 await 持锁。
 ///
 /// 第二个字段是**最近一次完整性校验**（`PRAGMA quick_check`）的结论编码。
@@ -31,6 +56,8 @@ pub use snapshots::FileSnapshot;
 pub struct Db(
     pub Arc<Mutex<Connection>>,
     pub(crate) Arc<std::sync::atomic::AtomicU64>,
+    /// `message_stats` 的 TTL 缓存（见 [`MessageStatsCache`]）。
+    pub(crate) Arc<std::sync::Mutex<MessageStatsCache>>,
 );
 
 /// 测试专用：完整性读数覆盖值。取值：`-1` = 不覆盖（走实例上的真实读数）、`0` = 强制失败、
@@ -707,6 +734,7 @@ impl Db {
         let db = Self(
             Arc::new(Mutex::new(conn)),
             Arc::new(std::sync::atomic::AtomicU64::new(INTEGRITY_UNKNOWN)),
+            Arc::new(std::sync::Mutex::new(MessageStatsCache::default())),
         );
         db.quick_check()?;
         Ok(db)

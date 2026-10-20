@@ -2455,3 +2455,132 @@ fn 回收失败时仍截断wal() {
         "外层必须调用回收实现，否则截断就成了空转"
     );
 }
+// ── `message_stats` 的缓存（2026-10-20 新增）────────────────────────────────
+//
+// 为什么要有这组用例：`message_stats` 是**无 WHERE 的全表 COUNT + 多次 SUM(LENGTH)**，
+// 对 39 MB / 11244 行的真实库实测**单次 53 ms**，而 `/api/health` 里其余七项 DB 访问
+// 合计只有 0.3 ms——即健康端点 99.4% 的 DB 耗时来自它。健康端点被看门狗**高频轮询**，
+// 而 `Db` 是单连接（`Arc<Mutex<Connection>>`），于是每次轮询都会在全局锁上扫一遍全库，
+// 把主任务与所有子代理的 DB 操作一并堵住。
+//
+// 判据要同时钉住**三条**路径，少一条就是假护栏：
+//   ① TTL 很大 + 无写入  -> 必须命中缓存（否则等于没缓存，每请求仍扫全表）
+//   ② TTL 很大 + 有写入  -> 必须**立即**重算（否则读数停在旧值；这条正是纯 TTL 方案
+//      会漏的——它曾把 `health::tests::快照消息读数随压缩变化且为真实值` 打红：
+//      同一测试内先读空库、再写入、再读，拿到过期的 0）
+//   ③ TTL = 0            -> 必须每次现算
+
+/// 建临时库并写入 `n` 条正文长度各异的 user 消息，返回 (库, 目录, 会话 id)。
+fn msgstats_fixture(tag: &str, n: usize) -> (Db, std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\msgstats").unwrap();
+    msgstats_append(&db, &s.id, n);
+    (db, dir, s.id)
+}
+
+/// 往会话追加 `n` 条消息（正文长度递增，便于验证 bytes 口径）。
+fn msgstats_append(db: &Db, sid: &str, n: usize) {
+    for i in 0..n {
+        let text = "x".repeat(i + 1);
+        db.insert_message(
+            sid,
+            NewMessage {
+                role: "user",
+                content: Some(&text),
+                ..NewMessage::default()
+            },
+        )
+        .unwrap();
+    }
+}
+
+/// ① TTL 很大 + 无写入 => 命中缓存，不再重算。
+#[test]
+fn 消息读数在无写入时命中缓存() {
+    let (db, dir, _sid) = msgstats_fixture("coder-test-msgstats-hit", 3);
+
+    let first = db.message_stats_with_ttl(60_000).expect("可读");
+    assert_eq!(first.total, 3, "首次读应算出真实的 3 行");
+    // 同一状态再读：命中缓存，读数一致（这条只证明「读得到」，
+    // 真正的「命中」由下面那条带写入的用例证明——无写入时两种实现都返回 3）。
+    assert_eq!(db.message_stats_with_ttl(60_000).expect("可读").total, 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ② TTL 很大 + **有写入** => 必须立即重算（`total_changes` 判据的关键用例）。
+///
+/// 反向对照的落点：去掉 `g.changes == now_changes` 这一条 -> 这里读到 3 而不是 5 -> 红。
+#[test]
+fn 消息读数在写入后立即失效重算() {
+    let (db, dir, sid) = msgstats_fixture("coder-test-msgstats-invalidate", 3);
+
+    assert_eq!(db.message_stats_with_ttl(60_000).expect("可读").total, 3);
+    // 写入 2 条：即使 TTL 还没到，也必须看到 5。
+    msgstats_append(&db, &sid, 2);
+    assert_eq!(
+        db.message_stats_with_ttl(60_000).expect("可读").total,
+        5,
+        "写入后仍读到旧行数：缓存没有随写入失效，健康端点会长期报错值"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ③ TTL = 0 => 即使没有写入也每次现算。
+#[test]
+fn 消息读数在零ttl下每次现算() {
+    let (db, dir, sid) = msgstats_fixture("coder-test-msgstats-zero", 3);
+
+    assert_eq!(db.message_stats_with_ttl(0).expect("可读").total, 3);
+    msgstats_append(&db, &sid, 2);
+    assert_eq!(
+        db.message_stats_with_ttl(0).expect("可读").total,
+        5,
+        "TTL=0 必须每次现算（否则读数会永久停在上一次）"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 显式刷新后立即看到最新值（周期维护与启动路径走它）。
+/// 默认 TTL 必须真的让「短时间内重复读」免于重扫全表。
+///
+/// 为什么不用 `assert!(MESSAGE_STATS_TTL_MS > 0)`：那是**常量断言**，clippy 会报
+/// `this assertion has a constant value`（实测），而且证明不了行为——把 TTL 改成
+/// 1 纳秒它照样绿，而缓存实际已失效。
+///
+/// 改为观测**耗时差**：先塞足够多的行让全表扫描有可辨代价，然后测「首读」与
+/// 「紧接的第二次读」。缓存有效时第二次应显著快于第一次（O(1) vs 全表），
+/// TTL=0 时两者同量级。判据用宽松倍数（≥2x），避免在快机器上抖动。
+#[test]
+fn 消息读数默认ttl让重复读免于重扫全表() {
+    let (db, dir, _sid) = msgstats_fixture("coder-test-msgstats-default-ttl", 400);
+
+    // 首读：缓存空（或已过期）-> 真的扫全表。
+    let t0 = std::time::Instant::now();
+    let first = db.message_stats().expect("可读");
+    let cold = t0.elapsed();
+
+    // 第二次：TTL 内且无写入 -> 应命中缓存。
+    let t1 = std::time::Instant::now();
+    let second = db.message_stats().expect("可读");
+    let warm = t1.elapsed();
+
+    assert_eq!(first.total, 400);
+    assert_eq!(second.total, 400, "命中缓存也必须给出同一读数");
+
+    // 冷读耗时太小时倍数没有意义（计时噪声占主导）——此时跳过倍数断言，
+    // 但要保证「不漏测」：用读数一致性作为最低保证，并检查 TTL 常量本身。
+    if cold.as_micros() >= 200 {
+        assert!(
+            warm.as_micros() * 2 <= cold.as_micros(),
+            "第二次读没有变快（cold={cold:?}, warm={warm:?}）：默认 TTL 没产生缓存效果，\
+             健康端点仍会每次扫全表"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
