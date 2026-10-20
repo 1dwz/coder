@@ -20,6 +20,9 @@ import { readFileSync } from 'node:fs'
 import { runCases } from './testRunner.mjs'
 const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 const GENERAL = readFileSync(new URL('./settingsGeneral.jsx', import.meta.url), 'utf8')
+// 设置页**外壳**（2026-10-20 从 App.jsx 抽出）：左栏导航 + 右栏头部。
+// 「返回应用」按钮住在这里，因此关页相关的断言要读它。
+const SHELL = readFileSync(new URL('./settingsShell.jsx', import.meta.url), 'utf8')
 const GOAL = readFileSync(new URL('./settingsGoal.jsx', import.meta.url), 'utf8')
 const MODEL = readFileSync(new URL('./settingsModelPanel.jsx', import.meta.url), 'utf8')
 const CARDS = readFileSync(new URL('./settingsCardsModel.jsx', import.meta.url), 'utf8')
@@ -129,8 +132,19 @@ t('编辑弹窗的改动只活在弹窗草稿里：点保存才写回', () => {
 t('关闭设置页不再需要复位草稿', () => {
   const close = body('closeSettings')
   assert.doesNotMatch(close, /setSettings\(/, '没有草稿可复位：改动都已落盘')
-  assert.match(APP, /onClick=\{closeSettings\}/, '「返回应用」直接关页（不再有确认条）')
+  // 「返回应用」按钮住在**设置页外壳**里（2026-10-20 从 App.jsx 抽成 settingsShell.jsx）。
+  // 断言要跟着搬迁走：它把「这段 UI 现在住哪」变成一次显式决定，而不是静默失效。
+  assert.match(SHELL, /onClick=\{closeSettings\}/, '「返回应用」直接关页（不再有确认条）')
+  assert.doesNotMatch(SHELL, /requestCloseSettings/, '确认路径随草稿机制一起删除')
   assert.doesNotMatch(APP, /requestCloseSettings/, '确认路径随草稿机制一起删除')
+  // 只删不接 = 功能凭空消失，而四道静态检查全都放行（引用确实「有导入」）。
+  // 因此必须同时断言 App 真的渲染了外壳、并把 closeSettings 传了进去。
+  //
+  // 判据用**边界匹配**（后面必须是空白或 `>`），不能用 `includes('<SettingsShell')`：
+  // 实测把标签改名成 `<SettingsShellREMOVED` 时子串判定**仍然通过**——那正是
+  // 「删掉/改名这种最该被拦住的改动不会让门禁变红」的假绿（本仓铁律 4）。
+  assert.match(APP, /<SettingsShell[\s>]/, 'App 必须渲染设置页外壳（搬走却接不上 = 「返回应用」点了没反应）')
+  assert.match(APP, /closeSettings=\{closeSettings\}/, '外壳必须真的收到 closeSettings')
 })
 
 t('禁用的按钮必须看得出禁用（否则用户会去点一个不会响应的按钮）', () => {

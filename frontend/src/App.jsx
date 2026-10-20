@@ -50,6 +50,7 @@ import { applyInputInserted, pendingInsertMessage } from './insertStage.js'
 import { shouldClearSessionError } from './sessionScope.js'
 import { McpCard, PluginCard, PluginEditor, StorageCard } from './settingsCards.jsx'
 import { SettingsGeneral } from './settingsGeneral.jsx'
+import { SettingsShell } from './settingsShell.jsx'
 import { SettingsGoal } from './settingsGoal.jsx'
 import { ModelWizard, ModelDialog } from './settingsCardsModel.jsx'
 import { SettingsModelPanel } from './settingsModelPanel.jsx'
@@ -3533,82 +3534,24 @@ export default function App() {
       <DirPickerModal picker={picker} />
 
       {showSettings && settings && (
-        <div className="settings-page">
-          {/* 左栏：返回 + 搜索 + 分组导航。设置是**全屏一层**（不再是叠在半透明遮罩上的弹窗）：
-              它有搜索与分组，本质是一个页面而不是一个对话框。 */}
-          <aside className="settings-side">
-            <button className="settings-back" onClick={closeSettings}>
-              <span className="sb-arrow">←</span> 返回应用
-            </button>
-            <div className="settings-search">
-              <span className="ss-ico">🔍</span>
-              <input
-                className="ss-input"
-                value={settingsQuery}
-                placeholder="搜索设置…"
-                onChange={(e) => setSettingsQuery(e.target.value)}
-              />
-              {settingsQuery && (
-                <button className="ss-clear" title="清空搜索" onClick={() => setSettingsQuery('')}>
-                  ✕
-                </button>
-              )}
-            </div>
-            <nav className="settings-nav">
-              {navGroups.map((g) => (
-                <div key={g.title} className="settings-group">
-                  <div className="settings-group-title">{g.title}</div>
-                  {g.items.map((it) => (
-                    <button
-                      key={it.key}
-                      className={`settings-nav-item ${settingsTab === it.key ? 'active' : ''}`}
-                      onClick={() => setSettingsTab(it.key)}
-                    >
-                      <span className="sni-ico">{it.ico}</span>
-                      <span className="sni-label">{it.label}</span>
-                      {navBadge(it.key) != null && <span className="badge">{navBadge(it.key)}</span>}
-                    </button>
-                  ))}
-                </div>
-              ))}
-              {navGroups.length === 0 && (
-                <p className="hint settings-nav-empty">没有匹配「{settingsQuery}」的设置项。</p>
-              )}
-            </nav>
-          </aside>
-
-          {/* 右栏：分区标题 + 内容 + 保存条。
-              标题与说明都取自 `settingsModel::SETTINGS_GROUPS`（与侧栏同源），
-              因此不会出现「侧栏叫 A、内容区标题叫 B」这种两处各写一份的漂移。 */}
-          <section className="settings-main">
-            <header className="settings-head">
-              <div className="settings-head-text">
-                <h2>{tabInfo.label}</h2>
-                <p className="settings-head-desc">{tabInfo.desc}</p>
-              </div>
-              <span className="spacer" />
-              {settingsTab === 'model' && (
-                <button className="btn primary" onClick={startAddModel}>＋ 添加模型</button>
-              )}       {settingsTab === 'plugin' && (
-                <>
-                  <button className="btn small" onClick={refreshPlugins} title="重新读取连接状态">刷新</button>
-                  <button className="btn primary" onClick={startAddPlugin}>＋ 添加插件</button>
-                </>
-              )}
-              {settingsTab === 'mcp' && (
-                <button className="btn small" onClick={refreshMcp} title="重新读取连接状态">刷新</button>
-              )}
-              {settingsTab === 'modes' && (
-                <button className="btn small" disabled={modeBusy === 'load' || !current?.cwd}
-                  onClick={() => loadModes(current?.cwd || '')}
-                  title="重新读取该工作区的 .coder/modes/ 目录">刷新</button>
-              )}
-              {settingsTab === 'storage' && (
-                <button className="btn small" onClick={refreshHealth}>刷新</button>
-              )}
-            </header>
-
-            <div className="settings-panel">
+        <SettingsShell
+          closeSettings={closeSettings}
+          settingsQuery={settingsQuery}
+          setSettingsQuery={setSettingsQuery}
+          navGroups={navGroups}
+          settingsTab={settingsTab}
+          setSettingsTab={setSettingsTab}
+          navBadge={navBadge}
+          tabInfo={tabInfo}
+          startAddModel={startAddModel}
+          refreshPlugins={refreshPlugins}
+          startAddPlugin={startAddPlugin}
+          refreshMcp={refreshMcp}
+          loadModes={loadModes}
+          current={current}
+          modeBusy={modeBusy}
+          refreshHealth={refreshHealth}
+        >
             {/* ---- 模型分区：用途绑定 + 模型库 + 失效引用（视图见 settingsModelPanel.jsx） ---- */}
             {settingsTab === 'model' && (
               <SettingsModelPanel
@@ -3788,9 +3731,7 @@ export default function App() {
                 putSettingsNow={putSettingsNow}
               />
             )}
-            </div>
-          </section>
-        </div>
+        </SettingsShell>
       )}
 
       {/* 添加模型向导（两步）。渲染在设置页**之上**，因此整页替换时它仍然可见。 */}
