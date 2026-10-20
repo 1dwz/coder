@@ -222,7 +222,7 @@ runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 �
 替换监听地址**，而 `axum::serve` 只接受固定 `TcpListener`。做法：
 
 - 监听器放在进程级 `LanListener = Arc<Mutex<Option<TcpListener>>>`，supervisor 替换它；
-- accept 循环每轮在**锁内只做一次非阻塞的 `try_accept`**（`accept().now_or_never()`），
+- accept 循环每轮在**锁内只非阻塞地取一次连接**（`accept().now_or_never()`），
   随即释放锁再把连接交给 hyper 的 auto builder（复用 axum 的 HTTP/1+HTTP/2 栈）；
 - 绝不能在锁内 `accept().await`——那会让 supervisor 永远拿不到锁，开关等于没生效；
 - 切换时**先绑定新地址成功再替换**，失败保留旧监听重试（严禁先解绑）；

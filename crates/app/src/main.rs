@@ -228,11 +228,11 @@ pub(crate) fn lan_bind_addr(port: u16, lan_enabled: bool) -> String {
 /// 不重写协议解析）。
 ///
 /// 为何取到连接后立刻释放锁：`accept()` 会在等待期间挂起，若持锁等待，supervisor 就
-/// 永远拿不到锁去替换监听器，开关等于没生效。因此锁内只做一次**非阻塞**的 `try_accept`
+/// 永远拿不到锁去替换监听器，开关等于没生效。因此锁内只**非阻塞地取一次**
 /// （`accept().now_or_never()`），随即释放锁再处理连接。
 async fn serve_swappable(listener: LanListener, app: axum::Router) {
-    // 在锁内只做「取连接」这一件非阻塞的事：`try_accept` 在无连接待处理时立即返回
-    // `WouldBlock`，不挂起，因此锁持有时间是微秒级，supervisor 随时能拿到锁替换监听器。
+    // 在锁内只做「取连接」这一件非阻塞的事：`now_or_never()` 在无连接待处理时立即返回
+    // `None`，不挂起，因此锁持有时间是微秒级，supervisor 随时能拿到锁替换监听器。
     // 不能用 `accept().await`（会持锁挂起，切换永远等不到锁）。
     loop {
         let accepted = {
