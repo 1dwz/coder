@@ -837,8 +837,20 @@ export default function App() {
     setTools([])
   })
   const refreshSkills = () => getSkills().then((r) => setSkills(r.skills || [])).catch(() => {})
-  // 命令清单随工作区变化（项目级层按 cwd 解析），因此与技能同一处刷新。
-  const refreshCommands = () => getCommands(currentCwdRef.current || '')
+  // 命令清单随工作区变化（项目级层按 cwd 解析），因此**必须带 cwd**。
+  //
+  // 2026-10-21 实测缺陷：`refreshCommands` 原来只被 `ensureBaseData()` 调用，而 ensureBaseData
+  // 在启动 effect 里**同步**执行（`currentCwdRef.current` 此刻还是 null，会话要等
+  // `getSessions()` 的 promise 落地后由 `openSession` 才设置）→ 请求恒为 `/api/commands`
+  // **不带 cwd**；此后打开会话 / 切换会话都不会再拉。
+  // 无头 Chrome 抓到的实际请求只有 `["/api/skills","/api/commands"]`（打开会话后多出
+  // `/api/modes?cwd=…`，唯独命令清单没带 cwd）。
+  // 后果：工作区自己的 `.coder/commands/*.md` **永远不出现在 `/` 候选里**。
+  // 取证（同一后端，直接打 HTTP）：无 cwd → 11 条；`?cwd=<有项目级命令的工作区>` → 12 条，
+  // 差集正好是那个工作区级命令。
+  // 统一入口：`refreshCommands(cwd)`，会话侧由 `refreshToolsForSession` 带 `session.cwd` 调用
+  // （与工具 / 模式清单同一处、同一套代际判据）。
+  const refreshCommands = (cwd = currentCwdRef.current || '') => getCommands(cwd)
     .then((r) => setCommands(r.commands || [])).catch(() => {})
 
 
@@ -1689,6 +1701,10 @@ export default function App() {
     }).catch(() => {
       if (sessionEpochRef.current === epoch) setModes([])
     })
+    // 命令清单**同样是按 cwd 取值的**（内置 + 全局 + 项目级三层层叠），必须与上面两项同处刷新。
+    // 漏在它外面时，工作区的 `.coder/commands/*.md` 永远不进 `/` 候选（2026-10-21 实测，见
+    // `refreshCommands` 的说明）。`refreshCommands` 自带 catch，这里不需要再兜。
+    refreshCommands(session.cwd)
   }
 
   /// 会话切换时的**工作区级**展示状态复位。

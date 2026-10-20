@@ -640,6 +640,50 @@ try {
     }
   }
 
+  // ── 打开会话后必须发出 `?cwd=` 的命令清单请求（项目级那一层只由 cwd 决定）──────────
+  //
+  // 2026-10-21 修的缺陷：`refreshCommands()` 只被 `ensureBaseData()` 调用，而它在启动 effect 里
+  // **同步**执行 —— 此刻还没有当前会话（cwd 为 null）→ 请求恒为 `/api/commands`（不带 cwd），
+  // 此后打开/切换会话都不再拉。实测抓到的请求：启动后 `["/api/skills","/api/commands"]`；
+  // 打开会话后多出 `/api/modes?cwd=…`，唯独命令清单没带 cwd。
+  // 后果：工作区自己的 `.coder/commands/*.md` 永不进 `/` 候选。
+  // 取证（同一后端直打 HTTP）：无 cwd → 11 条；`?cwd=<有项目级命令的工作区>` → 12 条。
+  //
+  // 判据只看「请求里有没有带 cwd」这一条契约事实，不去构造一个带项目级命令的工作区
+  // （那要写用户的目录）。静态那半守卫在 `src/mention.test.mjs`。
+  {
+    const rec = await client.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `
+        window.__CMDREQ__ = [];
+        (() => {
+          const orig = window.fetch;
+          window.fetch = function (input) {
+            const url = typeof input === 'string' ? input : (input && input.url) || '';
+            if (url.indexOf('/api/commands') >= 0) window.__CMDREQ__.push(url);
+            return orig.apply(this, arguments);
+          };
+        })();
+      `,
+    }, sessionId)
+    try {
+      await client.send('Page.navigate', { url: BASE }, sessionId)
+      await sleep(8000)
+      await evaluate(`(async () => {
+        const rows = [...document.querySelectorAll('.session-list .session')].filter((e) => !/ws-gone/.test(e.className));
+        if (rows.length) { rows[0].click(); await new Promise((r) => setTimeout(r, 6000)); }
+        return document.querySelector('textarea') ? 'ok' : 'no-composer';
+      })()`)
+      await sleep(1200)
+      const reqs = await evaluate('window.__CMDREQ__ || []')
+      const withCwd = reqs.filter((u) => /[?&]cwd=/.test(u))
+      check('打开会话后发出了带 cwd 的命令清单请求（否则项目级命令永不加载）',
+        withCwd.length > 0,
+        `共 ${reqs.length} 次：${reqs.join(' | ').slice(0, 220)}`)
+    } finally {
+      await client.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: rec.identifier }, sessionId)
+    }
+  }
+
   // ── 「/ 命令」按钮必须真的弹出候选；行首路径不得误弹（误弹 + Enter 会毁掉输入）──────
   //
   // 2026-10-21 修的缺陷（三条症状同一个根因，旧判据 `^\/…` 是**整串**开头）：

@@ -340,6 +340,45 @@ t('App.jsx::insertTrigger 的分隔符：`/` 补换行、`@` 补空格（两者�
   assert.match(body, /detectMention\(next, next\.length, \{ allowSlash: !goalMode \}\)/, '插入后必须重算补全态')
 })
 
+t('命令清单必须带 cwd 请求（项目级那一层只由 cwd 决定，缺它就永远不加载）', () => {
+  // 2026-10-21 实测缺陷：`refreshCommands()` 只被 `ensureBaseData()` 调用，而后者在启动 effect
+  // 里**同步**执行 —— 此刻 `currentCwdRef.current` 还是 null（会话要等 getSessions 的 promise
+  // 落地后由 openSession 设置）→ 请求恒为 `/api/commands`（**不带 cwd**），此后打开/切换会话
+  // 都不再拉。无头 Chrome 抓到的实际请求：启动后 `["/api/skills","/api/commands"]`；
+  // 打开会话后多出 `/api/modes?cwd=…`，唯独命令清单没带 cwd。
+  // 取证（同一后端直打 HTTP）：无 cwd → 11 条；`?cwd=<有项目级命令的工作区>` → 12 条，
+  // 差集正好是那个工作区级命令。后果：工作区自己的 `.coder/commands/*.md` 永不进 `/` 候选。
+  //
+  // 判据：① `refreshCommands` 必须接受 cwd 参数并透传给 `getCommands`；
+  //       ② 工作区级清单的刷新点 `refreshToolsForSession`（工具 + 模式都在那里）必须也刷命令，
+  //          且用 `session.cwd` 而不是可能为空的 `currentCwdRef`。
+  // 反向对照：删掉 refreshToolsForSession 里那行 refreshCommands → ② 红。
+  // 判据扫**剥壳后**的代码（铁律 10′）：这里判的是函数调用（标识符），必须排除注释 ——
+  // 否则把 `refreshCommands(session.cwd)` 注掉（或写进注释）时断言照样绿，
+  // 那就是一条**假护栏**（本轮反向对照当场抓到：注掉后静态断言仍然通过）。
+  const app = stripNoise(readFileSync(fileURLToPath(new URL('./App.jsx', import.meta.url)), 'utf8'))
+  const sig = /const refreshCommands = \(cwd = currentCwdRef\.current \|\| ''\) => getCommands\(cwd\)/
+  assert.match(app, sig, 'refreshCommands 必须接受 cwd 参数并真的把它传给 getCommands（缺省回落到当前会话）')
+
+  const at = app.indexOf('function refreshToolsForSession(')
+  assert.ok(at > 0, '找不到 refreshToolsForSession（写法变了请同步本用例）')
+  const open = app.indexOf('{', at)
+  let depth = 0
+  let end = -1
+  for (let i = open; i < app.length; i++) {
+    if (app[i] === '{') depth++
+    else if (app[i] === '}') { depth--; if (depth === 0) { end = i; break } }
+  }
+  assert.ok(end > open, 'refreshToolsForSession 花括号没配平（取样失败，先修取样别改断言）')
+  const body = app.slice(open + 1, end)
+  assert.match(body, /getModes\(session\.cwd\)/, '前提：模式清单在这里按 session.cwd 取值')
+  assert.match(
+    body, /refreshCommands\(session\.cwd\)/,
+    '命令清单与工具/模式一样是按 cwd 取值的工作区级清单，必须在这里带 session.cwd 刷新；' +
+      '漏在它外面 = 项目级命令永不加载（`/` 菜单里只有内置与全局那两层）',
+  )
+})
+
 t('App.jsx::ensureFiles 失败时不得把空数组写进缓存（空数组是真值，会让守卫永久短路）', () => {
   const src = readFileSync(fileURLToPath(new URL('./App.jsx', import.meta.url)), 'utf8')
   // 用锚点 + 大括号配平切出函数体（不用正则截到下一个 function：体内有箭头函数与对象字面量）
