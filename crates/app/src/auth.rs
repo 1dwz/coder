@@ -521,4 +521,100 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 发一个请求并取回（状态码, content-type, 响应体文本）。比 `hit` 多两个读数：
+    /// 本条要断言的正是「413 的**响应体形态**」，只看状态码无法区分 JSON 与 text/plain。
+    async fn hit_full(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: String,
+    ) -> (StatusCode, String, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .extension(ConnectInfo::<SocketAddr>(
+                (IpAddr::from(Ipv4Addr::LOCALHOST), 54321).into(),
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("构造请求");
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = axum::body::to_bytes(resp.into_body(), 8 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        (status, ct, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// **业务层的 5 MiB 粘贴上限必须真的到达业务层。**
+    ///
+    /// 回归护栏（2026-10-21 实测缺陷）：axum 抽取器自带 `DEFAULT_LIMIT` = 2 MiB，且它在
+    /// **业务校验之前**生效。于是 `files::MAX_PASTE_BYTES`(5 MiB) 与
+    /// `routes::MAX_CHAT_IMAGE_BYTES`(8 MiB) 这两个上限**永远到不了**——实测 2.1 MB 的
+    /// 请求拿到的是抽取器抛的 413，业务层根本没被调用。
+    ///
+    /// 判据选 3 MiB 这个**夹在两者之间**的 body：它 > axum 默认 2 MiB（旧实现必被拦）、
+    /// < 业务上限 5 MiB（修好后应放行到业务层的其它拒绝理由，例如本条用的
+    /// 「会话不存在」404）。因此这条同时钉住「上限被抬高」与「业务上限仍在生效」。
+    #[tokio::test]
+    async fn 业务上限必须真的到达业务层而不是被传输层拦死() {
+        let (state, dir) = crate::test_support::state("body-limit-paste");
+        let app = crate::http_app(state.clone());
+        // 3 MiB 正文：> axum 默认 2 MiB，< MAX_PASTE_BYTES 5 MiB
+        let big = format!(
+            r#"{{"session_id":"no-such-session","content":"{}"}}"#,
+            "x".repeat(3 * 1024 * 1024)
+        );
+        let (status, _ct, body) = hit_full(&app, "POST", "/api/paste", big).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "3 MiB 应到达业务层（会话不存在 → 404）；拿到 {status} 说明仍被传输层上限拦着: {body}"
+        );
+        assert!(
+            !body.is_empty(),
+            "业务层的 404 必须带 JSON 错误体，实际为空"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **超过传输层上限时必须回 JSON，不得回 `text/plain`。**
+    ///
+    /// 前端 `api.js` 对非 2xx 的响应体做 `res.json()`，失败就退化成裸状态码字符串
+    /// ——用户看到的是「413」两个字，没有任何解释（实测行为）。
+    /// 因此 `http_app` 最外层挂了 `json_413` 把抽取器/传输层产出的 413 统一改写。
+    #[tokio::test]
+    async fn 请求体超限的413必须是json() {
+        let (state, dir) = crate::test_support::state("body-limit-413");
+        let app = crate::http_app(state.clone());
+        // 超过 MAX_REQUEST_BODY_BYTES(12 MiB)
+        let huge = format!(
+            r#"{{"session_id":"no-such-session","content":"{}"}}"#,
+            "x".repeat(13 * 1024 * 1024)
+        );
+        let (status, ct, body) = hit_full(&app, "POST", "/api/paste", huge).await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "超上限应 413，实际 {status}: {body}"
+        );
+        assert!(
+            ct.contains("application/json"),
+            "413 的 content-type 必须是 JSON（前端只认 JSON），实际: {ct}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body)
+            .unwrap_or_else(|e| panic!("413 响应体不是 JSON: {e}: {body}"));
+        assert!(
+            v["error"].as_str().is_some_and(|s| s.contains("过大")),
+            "413 必须带可读的 error 文案: {v}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

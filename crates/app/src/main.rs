@@ -154,6 +154,44 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 请求体上限（字节）：**必须 ≥ 业务层最大的那一个**。
+///
+/// axum 的 `Json`/`Bytes` 抽取器自带 `DEFAULT_LIMIT` = 2 MiB（axum-core
+/// `request.rs` 里的 `DEFAULT_LIMIT`），它**在业务校验之前**生效。本仓声明的
+/// `MAX_CHAT_IMAGE_BYTES`(8 MiB) 与 `MAX_PASTE_BYTES`(5 MiB) 都大于它，
+/// 于是那两个上限**永远到达不了**——实测带 2.1 MB body 的请求得到的是抽取器抛的 413
+/// （`text/plain`），而不是业务层的 JSON 错误，前端 `api.js` 的 `res.json()` 解析失败，
+/// 用户只看到光秃秃一个「413」。
+///
+/// 取 12 MiB：比最大的业务上限（8 MiB 图片）留一倍余量，同时仍是**有界**的常量
+/// （超过它的请求由下面的 `json_413` 统一成 JSON）。业务层的细粒度上限继续在
+/// `routes::validate_input` / `files::MAX_PASTE_BYTES` 里判，两处不重复。
+const MAX_REQUEST_BODY_BYTES: usize = 12 * 1024 * 1024;
+
+/// 把「请求体过大」的响应对齐本仓约定：**JSON + `error` 字段**。
+///
+/// 为什么需要单独一层：`DefaultBodyLimit` 超限时由抽取器直接返回 413，
+/// 响应体是 `text/plain`，绕过 `routes::respond::error_response`。
+/// 调用方（前端 `api.js`）只认 JSON，拿不到 `error` 就只能显示裸状态码。
+async fn json_413(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let resp = next.run(req).await;
+    if resp.status() != axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        return resp;
+    }
+    let limit = MAX_REQUEST_BODY_BYTES;
+    (
+        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+        axum::Json(serde_json::json!({
+            "error": format!("请求体过大（上限 {limit} 字节）；长文本请改用大文本粘贴或 @引用文件")
+        })),
+    )
+        .into_response()
+}
+
 /// 对外 HTTP 应用：合并全部路由并挂上局域网鉴权门。
 ///
 /// 单独成一个函数只为让测试能对**真实接线**（含 gate 层）发请求；生产路径只有 `run()` 调用它。
@@ -162,12 +200,17 @@ fn http_app(state: SharedState) -> axum::Router {
         .merge(autopilot::router())
         .merge(subagent::router())
         .merge(goal::router())
+        // 请求体上限：显式抬到业务上限之上（见 `MAX_REQUEST_BODY_BYTES` 的理由）。
+        // 挂在**合并后的整体**上而不是各个子路由：漏挂一个子路由就等于那条路径仍是 2 MiB。
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         // gate 必须是**最后一道**（挂到合并后的整体上，且在 with_state 之前）：
         // 挂在单个子路由上会留下「另一个子路由忘了挂」的缺口。
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::gate,
         ))
+        // 413 统一成 JSON（最外层，才能改到抽取器/传输层返回的那个响应）
+        .layer(axum::middleware::from_fn(json_413))
         .with_state(state)
 }
 

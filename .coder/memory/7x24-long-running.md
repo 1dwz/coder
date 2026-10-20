@@ -298,11 +298,17 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
   后者只按命中行计（`Stats::matched`）。护栏：`search::tests::输出字节上限命中时如实说明`、
   `context不挤占结果条数名额`（后者反向对照：改成 `hits.len()` 即红）。
 
-- **`put_settings` 无需额外大小限制**：`axum` 0.7 的 `Json` 提取器自带 `DefaultBodyLimit` = 2 MiB，
+- **`put_settings` 无需额外大小限制**：`axum` 的 `Json` 提取器走 `DefaultBodyLimit`，
   超限请求在进入 handler 前就被拒。实测：3 MiB 的 `PUT /api/settings` → **HTTP 413**；
   正常大小的写入 → 204。故「`skills_dir`/`api_key` 无长度上限」**不是**真实缺口，别去加。
-  注意此保护来自 axum 默认值，**没有在任何地方显式设置**——若将来有人 `DefaultBodyLimit::disable()`，
-  这条结论即失效。
+  **该上限自 2026-10-21 起由本仓显式设置为 `main.rs::MAX_REQUEST_BODY_BYTES` = 12 MiB**
+  （原来是 axum 默认 2 MiB，那个值把 `MAX_CHAT_IMAGE_BYTES`(8 MiB) 与
+  `MAX_PASTE_BYTES`(5 MiB) 一起挡死、业务层永远收不到它们）。要改这个值时同时确认
+  `routes::validate_input` 与 `files::MAX_PASTE_BYTES` 仍小于它，否则那两个上限会再次失效。
+  护栏：`auth::tests::业务上限必须真的到达业务层而不是被传输层拦死`（3 MiB 应到业务层 → 404）、
+  `auth::tests::请求体超限的413必须是json`（超 12 MiB 的 413 必须是 JSON）。
+  **两条都做过反向对照**：去掉 `DefaultBodyLimit::max(...)` → 前者红（拿到 413 而非 404）；
+  去掉 `json_413` 中间件 → 后者红并打出 `text/plain; charset=utf-8`。
 - `RunManager.active` 有 `finish` 清理，所有终态路径都调用。
 - `ToolSchemaCache` 是单槽整体替换，非 map，条数恒 ≤1。
 - `McpManager.servers` / `PluginManager.plugins` 由配置文件驱动，不随请求增长。

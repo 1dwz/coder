@@ -270,6 +270,10 @@ tool 行之后；反向对照：恢复锚定 → 顺序变 `[提问, 插入, 工
   编译器在 auto trait 边界处陷入类型循环（E0391）或推断不出 Send（tokio::spawn 要 Send）。
 - `validate_input` 是 `/api/chat`、`/runs/:id/input`、`/sessions/:id/queue` 三入口共用的上限校验，
   新增输入入口必须走它，否则会绕过 1 MiB 正文 / 8 MiB 图片上限。
+  **这两个上限此前是「声明了但永不生效」**：axum 默认请求体上限 2 MiB 在业务校验之前就拦掉
+  了请求，所以 8 MiB 图片上限实际是 2 MiB。2026-10-21 起 `main.rs` 显式抬到
+  `MAX_REQUEST_BODY_BYTES` = 12 MiB，业务上限才真正到达业务层（线上实测 3 MB 请求 → 404
+  「会话不存在」，即已进入 handler）。新增**任何**接收 body 的端点时，其上限必须 ≤ 12 MiB。
 
 ## 侧栏「运行中」标记（`frontend/src/sessionRunning.js`）
 
