@@ -6,8 +6,6 @@ import {
   getSettings, putSettings, getTools, getSkills, getCommands, getFiles, getHealth,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
-  getMcpServers, mcpAction, mcpSetEnabled,
-  getPlugins, pluginAction, pluginSetEnabled, pluginUpsert, pluginDelete,
   startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste, getModes,
   getPromptPreview,
   insertRunInput, queueChat, getQueue, removeQueuedChat, updateQueuedChat, getRuns, retryRun,
@@ -51,6 +49,7 @@ import { shouldClearSessionError } from './sessionScope.js'
 import { McpCard, PluginCard, PluginEditor, StorageCard } from './settingsCards.jsx'
 import { SettingsGeneral } from './settingsGeneral.jsx'
 import { SettingsShell } from './settingsShell.jsx'
+import { useMcpPlugins } from './useMcpPlugins.js'
 import { SettingsGoal } from './settingsGoal.jsx'
 import { ModelWizard, ModelDialog } from './settingsCardsModel.jsx'
 import { SettingsModelPanel } from './settingsModelPanel.jsx'
@@ -318,11 +317,6 @@ export default function App() {
   // 挡在「字段非空」之外。有这份记账才分得清「目录写的」与「用户改的」，
   // 前者可被纠正、后者一个都不动。开新草稿时清空（见 `startAddModel` / `openModelDialog`）。
   const catalogAutoRef = useRef({})
-  const [mcpServers, setMcpServers] = useState([])
-  const [mcpBusy, setMcpBusy] = useState('')                // 正在操作（重连/断开/启停）的 server 名
-  const [pluginServers, setPluginServers] = useState([])
-  const [pluginBusy, setPluginBusy] = useState('')          // 正在操作的插件名
-  const [pluginEditor, setPluginEditor] = useState(null)    // 插件编辑表单：null=关闭；{originalName?, name, url, enabled, vars:[{k,v}]}
   // 指令预览（只读端点）：某模式 / 子代理类型最终下发的 system 全文（与真实运行同源）。
   // 与 `modeEffective`（工具）分开：一个看「能用什么工具」，一个看「system 里写了什么」。
   const [promptPreview, setPromptPreview] = useState(null)
@@ -900,8 +894,6 @@ export default function App() {
   // 命令清单随工作区变化（项目级层按 cwd 解析），因此与技能同一处刷新。
   const refreshCommands = () => getCommands(currentCwdRef.current || '')
     .then((r) => setCommands(r.commands || [])).catch(() => {})
-  const refreshMcp = () => getMcpServers().then((r) => setMcpServers(r.servers || [])).catch(() => {})
-  const refreshPlugins = () => getPlugins().then((r) => setPluginServers(r.servers || [])).catch(() => {})
 
 
   // 模型切换（评分会话级隔离）：有当前会话 → 只改该会话的模型（POST /api/sessions/:id/model）；
@@ -952,67 +944,17 @@ export default function App() {
     }
   }
 
-  // MCP 管理操作（设置页 MCP 分区）；完成后刷新状态与工具列表
-  async function mcpOp(name, op) {
-    setMcpBusy(name)
-    try {
-      if (op === 'reconnect') await mcpAction(name, 'reconnect')
-      else if (op === 'stop') await mcpAction(name, 'stop')
-      await refreshMcp(); await refreshTools()
-    } catch (e) { handleErr(e) }
-    finally { setMcpBusy('') }
-  }
-  async function toggleMcpEnabled(name, enabled) {
-    setMcpBusy(name)
-    try {
-      await mcpSetEnabled(name, enabled)
-      await refreshMcp(); await refreshTools()
-    } catch (e) { handleErr(e) }
-    finally { setMcpBusy('') }
-  }
-
-  // 插件管理操作（设置页 插件 分区）；完成后刷新状态与工具列表
-  async function pluginOp(name, op) {
-    setPluginBusy(name)
-    try {
-      if (op === 'reconnect') await pluginAction(name, 'reconnect')
-      else if (op === 'stop') await pluginAction(name, 'stop')
-      await refreshPlugins(); await refreshTools()
-    } catch (e) { handleErr(e) }
-    finally { setPluginBusy('') }
-  }
-  async function togglePluginEnabled(name, enabled) {
-    setPluginBusy(name)
-    try {
-      await pluginSetEnabled(name, enabled)
-      await refreshPlugins(); await refreshTools()
-    } catch (e) { handleErr(e) }
-    finally { setPluginBusy('') }
-  }
-  // 新增/编辑插件（写回 plugins.json）：editor 为 null 时不显示表单。
-  // 保存成功用后端返回的 servers 刷新列表，并重拉工具列表。
-  async function savePlugin(cfg) {
-    setPluginBusy(cfg.original_name || cfg.name)
-    try {
-      const r = await pluginUpsert(cfg)
-      setPluginServers(r.servers || [])
-      setPluginEditor(null)
-      await refreshTools()
-    } catch (e) { handleErr(e) }
-    finally { setPluginBusy('') }
-  }
-  // 删除插件（写回 plugins.json + 内存移除）：确认后调用，刷新列表与工具。
-  async function deletePlugin(s) {
-    if (!window.confirm(`确定删除插件「${s.name}」？（会从 plugins.json 移除）`)) return
-    setPluginBusy(s.name)
-    try {
-      const r = await pluginDelete(s.name)
-      setPluginServers(r.servers || [])
-      if (pluginEditor?.originalName === s.name) setPluginEditor(null)
-      await refreshTools()
-    } catch (e) { handleErr(e) }
-    finally { setPluginBusy('') }
-  }
+  // 「MCP」「插件」两个分区的状态簇（清单 / 在途 / 编辑表单）与 8 个 handler 都在
+  // `useMcpPlugins.js`（自 App.jsx 抽出，行为逐条对应）。两个分区放同一个 hook 的理由：
+  // 操作形态完全同构，而「改完必须同时刷新清单**与工具列表**」这条口径之前在 8 处各写一遍
+  // —— 漏一处的症状是「设置页说已连上，但模型手上没有它的工具」，不报错也看不出来。
+  const {
+    mcpServers, mcpBusy,
+    pluginServers, pluginBusy, pluginEditor, setPluginEditor,
+    refreshMcp, refreshPlugins,
+    mcpOp, toggleMcpEnabled, pluginOp, togglePluginEnabled,
+    savePlugin, deletePlugin, startAddPlugin,
+  } = useMcpPlugins({ onError: handleErr, refreshTools })
 
   // 回合结束 / 切会话：清理全部子代理订阅与窗口
   function applyBlockEvent(ev) {
@@ -3154,9 +3096,6 @@ export default function App() {
     // 等于顺手换了个默认模型。
     putSettingsNow({ llm_models: models, llm_active: settings?.llm_active || '' })
     setAddWizard(null)
-  }
-  function startAddPlugin() {
-    setPluginEditor({ name: '', url: '', enabled: true, varsKeys: [], vars: [] })
   }
 
   /// 用途绑定：从下拉选一个模型，**当场写回**（没有草稿，也就没有「保存」）。
