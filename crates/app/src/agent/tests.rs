@@ -5822,13 +5822,28 @@ async fn 默认模式指令自带行为要求且不注入快照与命令段() {
     for needle in [
         // 问人边界：能查清的不问，只问偏好 / 授权 / 查不到且猜错代价高。
         "能自己查清",
-        // 工具选择：先定位再读，不整文件通读。
+        // 工具选择：先定位再读，不整文件通读；专用工具优先于 shell。
         "search_code",
+        "list_dir",
+        // 多步才上计划（唯一的任务清单入口）。
+        "update_plan",
         // 并行与长命令：run_background + wait_task。
         "run_background",
         "wait_task",
-        // 不可逆动作先备退路（回滚）。
+        // 子代理判据（含「派出去就别自己再搜一遍」）。
+        "子代理",
+        // 不可逆动作先备退路（回滚 / 分级 / 授权范围）。
         "回滚",
+        "授权",
+        // 交付定义与验证分级。
+        "交付",
+        "未验证",
+        // 文风：结论先行 + 表情符号 + 文件与行号。
+        "结论先行",
+        "表情",
+        "行号",
+        // 注释只写为什么（Qoder 对照矩阵采纳项的内核）。
+        "注释",
         // 收尾要求：必须调 finish_task。
         "finish_task",
     ] {
@@ -5840,6 +5855,28 @@ async fn 默认模式指令自带行为要求且不注入快照与命令段() {
     assert!(
         !sys_default.contains("spec-kit") && !sys_default.contains(".specify/"),
         "默认模式 system 不得再含规范驱动内容: {sys_default}"
+    );
+    // ①-c 分段骨架与体积：正文必须是「角色 + 四段」的可读结构，且模板本身受体积上限约束。
+    //
+    // 分段锚点：四个标题各管一类行为，缺一个就有整类要求失去归属（模型读到的是散落的句子）。
+    // 体积上限：system 每轮都随请求付费，模板无限长时「多加一条」几乎无成本、删旧则要下决心——
+    // 因此钉一个上限，逼改动走「删旧留新」而不是只增不减。上限值按当前体量留出余量定。
+    for heading in [
+        "## 干活方式",
+        "## 交付与验证",
+        "## 沟通与文风",
+        "## 安全与边界",
+    ] {
+        assert!(
+            template_body.contains(heading),
+            "默认模式模板缺分段标题「{heading}」——行为要求会散成无归属的句子:\n{template_body}"
+        );
+    }
+    const TEMPLATE_MAX_BYTES: usize = 6144;
+    let body_bytes = include_str!("../../resources/prompt/mode/default.md").len();
+    assert!(
+        body_bytes <= TEMPLATE_MAX_BYTES,
+        "默认模式模板已 {body_bytes} 字节，超过上限 {TEMPLATE_MAX_BYTES}——请删旧留新，不要只增不减"
     );
 
     // ② 首轮上下文：既不注入 spec-kit 快照段，也不注入命令清单段。
