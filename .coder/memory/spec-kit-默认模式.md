@@ -22,8 +22,15 @@ description: 默认模式（三层骨架 + 专属行为要求）与内置 spec-k
 
 - **默认模式（省略 `mode` 即选它）的 system 指令** = `resources/prompt/mode/default.md`，
   内容 = **三层骨架**（角色行 + 专属行为要求 + `{{project_context}}` + `{{env}}`），**不含 SDD**。
-  行数**不设硬上限**（旧口径「≤10 行」已取消）；空工作区实测 system 约 3.2 KB，
-  其中模板自己贡献的那两段是「默认模式专有行为」的唯一住处。
+  行数**不设硬上限**（旧口径「≤10 行」已取消）；空工作区实测 system 从 3235 → **4101 字符**，
+  模板自己（`## 规则` 之前那 902 字符）是「默认模式专有行为」的**唯一住处**。
+- **空工作区是这类改动的唯一可靠基准**：本工作区里 default 的 system 有 32889 字符（
+  AGENTS.md 从偏移 4758 开始、工作区规则 7445、记忆库 20532），在其中看不出模板自己贡献了什么。
+  量法：`GET /api/prompt/preview?kind=mode&name=default&cwd=<空目录>`，取 system 里
+  `## 规则` **之前**那段 = 模板贡献（角色行 + 两段行为要求）。
+- **改完怎么验线上真送达**：把线上 preview 的模板段与 `default.md` 的 `## 规则` 之前那段
+  **归一化换行后逐字比对**（本轮实测 `live_tpl_len == src_tpl_len == 902`）。
+  只看「system 里有这几个词」不够——内置规则也可能含同名词。
 - **SDD（规范驱动开发）现只住在内置 spec-kit 快照里**（内置指令不再承载）：三类入口（新功能全流程 /
   缺陷修复三段 / 只调查）、产物契约（`.specify/memory/constitution.md`、`.specify/templates/*`、
   `specs/NNN-短名/{spec,plan,tasks}.md`、`research.md`、`data-model.md`、`contracts/`、`quickstart.md`、
