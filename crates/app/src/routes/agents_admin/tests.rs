@@ -478,7 +478,6 @@ fn 渲染的文件能被解析回同样的定义() {
         "改表结构时",
         &["read_file".to_string(), "run_command".to_string()],
         "  你是数据库迁移专员。  ",
-        PER_AGENT_PROMPT_MAX_BYTES,
     )
     .unwrap();
     std::fs::write(
@@ -747,15 +746,7 @@ fn 工具建议空数组与不写等价() {
         ("no-tools", Vec::<String>::new()),
         ("with-tools", vec!["read_file".to_string()]),
     ] {
-        let body = crate::agents::render_agent_file(
-            name,
-            "d",
-            "",
-            &tools,
-            "正文",
-            PER_AGENT_PROMPT_MAX_BYTES,
-        )
-        .unwrap();
+        let body = crate::agents::render_agent_file(name, "d", "", &tools, "正文").unwrap();
         std::fs::write(
             agent_file_in(&Target::Project(cwd.to_string()), name),
             &body,
@@ -785,7 +776,7 @@ fn 空指令正文被拒() {
     let cwd = dir.to_str().unwrap();
     // 渲染层不拦（它是纯函数），拦截在 handler：`instructions.trim().is_empty()`。
     // 这里断言的是「渲染出来的文件确实读不回来」——这正是必须拦的原因。
-    let body = crate::agents::render_agent_file("blank", "d", "", &[], "   ", 1024).unwrap();
+    let body = crate::agents::render_agent_file("blank", "d", "", &[], "   ").unwrap();
     std::fs::create_dir_all(Path::new(cwd).join(AGENTS_DIR)).unwrap();
     std::fs::write(
         agent_file_in(&Target::Project(cwd.to_string()), "blank"),
@@ -799,25 +790,12 @@ fn 空指令正文被拒() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 超长指令必须**报错**而不是静默截断。
+/// 指令正文不设长度上限：远超旧 32 KiB 阈值的正文必须原样写入，不得截断。
 #[test]
-fn 超长指令报错不截断() {
-    let over = "x".repeat(PER_AGENT_PROMPT_MAX_BYTES + 1);
-    let e =
-        crate::agents::render_agent_file("big", "d", "", &[], &over, PER_AGENT_PROMPT_MAX_BYTES)
-            .unwrap_err();
-    assert!(e.contains("过长"), "{e}");
-    // 恰好等于上限必须通过（边界不得误伤）
-    let exact = "x".repeat(PER_AGENT_PROMPT_MAX_BYTES);
-    assert!(crate::agents::render_agent_file(
-        "big",
-        "d",
-        "",
-        &[],
-        &exact,
-        PER_AGENT_PROMPT_MAX_BYTES
-    )
-    .is_ok());
+fn 超长指令不被截断() {
+    let long = "x".repeat(64 * 1024);
+    let body = crate::agents::render_agent_file("big", "d", "", &[], &long).unwrap();
+    assert!(body.contains(&long), "正文必须原样写入");
 }
 
 /// 删**全局层**定义不需要 cwd —— 与 `PUT` 自相矛盾是不允许的。
@@ -1169,7 +1147,6 @@ fn 含换行的值不得顶出新键() {
         "何时用\n另一个键: 值",
         &[],
         "正文",
-        PER_AGENT_PROMPT_MAX_BYTES,
     )
     .unwrap();
     std::fs::write(

@@ -666,18 +666,6 @@ fn render_mode_file(put: &ModePut, name: &str) -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("自定义模式 {name}"));
     let prompt = put.prompt.as_deref().unwrap_or_default();
-    // 超限**报错**而不是截断：截断会让用户以为保存成功，而实际生效的是被砍掉的一段
-    // （与 `modes::parse_file` 里对既有文件「截断并附注」的宽容不同——那是读别人的文件，
-    // 这里是用户此刻正在编辑的内容，必须让他知道没保存成功）。
-    if prompt.len() > crate::modes::PER_MODE_PROMPT_MAX_BYTES {
-        return Err(format!(
-            "模式指令正文过长：{} 字节，上限 {} 字节（{} KiB）。请精简后重试——\
-             不会截断保存，以免你以为保存成功而实际生效的是被砍掉的一段",
-            prompt.len(),
-            crate::modes::PER_MODE_PROMPT_MAX_BYTES,
-            crate::modes::PER_MODE_PROMPT_MAX_BYTES / 1024
-        ));
-    }
     if let Some(tools) = &put.tools {
         crate::tool_catalog::validate_whitelist(tools)?;
     }
@@ -1071,27 +1059,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `prompt` 超限必须**报错**而不是静默截断。
+    /// `prompt` 不设长度上限：远超旧 32 KiB 阈值的正文必须原样写入，不得截断。
     #[test]
-    fn 超长prompt报错不截断() {
-        let over = "x".repeat(crate::modes::PER_MODE_PROMPT_MAX_BYTES + 1);
+    fn 超长prompt不被截断() {
+        let long = "x".repeat(64 * 1024);
         let body = ModePut {
-            prompt: Some(over),
+            prompt: Some(long.clone()),
             ..put_of("Z:/nowhere")
         };
-        let e = render_mode_file(&body, "big").unwrap_err();
-        assert!(e.contains("过长"), "{e}");
-        assert!(
-            e.contains(&crate::modes::PER_MODE_PROMPT_MAX_BYTES.to_string()),
-            "{e}"
-        );
-        // 恰好等于上限必须通过（边界不得误伤）
-        let exact = "x".repeat(crate::modes::PER_MODE_PROMPT_MAX_BYTES);
-        let body = ModePut {
-            prompt: Some(exact),
-            ..body
-        };
-        assert!(render_mode_file(&body, "big").is_ok());
+        let rendered = render_mode_file(&body, "big").unwrap();
+        assert!(rendered.contains(&long), "正文必须原样写入");
     }
 
     /// 非法模式名与不存在的 cwd 必须在**做任何文件操作之前**被拒。

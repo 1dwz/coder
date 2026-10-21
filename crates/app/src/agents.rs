@@ -32,17 +32,15 @@
 //! # 容错
 //!
 //! 目录/文件缺失、frontmatter 缺失、编码错误一律跳过并 warn，绝不阻塞 agent 循环
-//! （与 `rules.rs` 同一策略）。正文截断 [`PER_AGENT_MAX_BYTES`]，
-//! 数量上限 [`MAX_AGENT_COUNT`]。**内置类型永远存在**，即便文件系统全空。
+//! （与 `rules.rs` 同一策略）。正文不设作者侧长度上限（截断会让「写了什么」与
+//! 「实际下发什么」静默分叉），数量上限 [`MAX_AGENT_COUNT`]。
+//! **内置类型永远存在**，即便文件系统全空。
 
-use crate::text::truncate_bytes_with_note;
 use serde::Serialize;
 use std::path::Path;
 
 /// 工作区子代理定义目录（相对工作区根）
 pub const AGENTS_DIR: &str = ".coder/agents";
-/// 单条子代理正文截断字节（UTF-8 边界安全）
-pub const PER_AGENT_MAX_BYTES: usize = 32 * 1024;
 /// 子代理定义条数上限（含内置，防目录爆炸）
 pub const MAX_AGENT_COUNT: usize = 60;
 /// 清单中描述截断字符数
@@ -229,11 +227,7 @@ fn read_agent(path: &Path, file_name: &str, origin: AgentOrigin) -> Option<Agent
     } else {
         fm_name.trim().to_string()
     };
-    let instructions = truncate_bytes_with_note(
-        body.trim(),
-        PER_AGENT_MAX_BYTES,
-        "…（子代理指令过长，已截断）",
-    );
+    let instructions = body.trim().to_string();
     if instructions.is_empty() {
         tracing::warn!("子代理定义 {} 无指令正文，已跳过: {}", name, path.display());
         return None;
@@ -527,9 +521,6 @@ fn read_layer(dir: &Path, origin: AgentOrigin) -> Vec<Agent> {
     out
 }
 
-/// 单条子代理定义正文（指令）的截断字节上限——与解析侧同一常量，供写端点预校验。
-pub const PER_AGENT_PROMPT_MAX_BYTES: usize = PER_AGENT_MAX_BYTES;
-
 /// frontmatter 值的**单行化 + 换行剔除**。
 ///
 /// 与 `routes::modes_admin::flat_value` 同一条理由（那边已实测过事故形态）：frontmatter
@@ -553,17 +544,7 @@ pub(crate) fn render_agent_file(
     when_to_use: &str,
     tools: &[String],
     instructions: &str,
-    max_prompt_bytes: usize,
 ) -> Result<String, String> {
-    if instructions.len() > max_prompt_bytes {
-        return Err(format!(
-            "子代理指令正文过长：{} 字节，上限 {} 字节（{} KiB）。请精简后重试——\
-             不会截断保存，以免你以为保存成功而实际生效的是被砍掉的一段",
-            instructions.len(),
-            max_prompt_bytes,
-            max_prompt_bytes / 1024
-        ));
-    }
     let description = flat_value(description);
     let description = if description.is_empty() {
         format!("自定义子代理 {name}")
@@ -699,6 +680,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 指令正文不设长度上限：手写超长子代理定义读回时不得截断。
+    #[test]
+    fn 超长指令不被截断() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("long-prompt");
+            let long = "长".repeat(20_000); // 60 KB UTF-8，超过旧 32 KiB 上限
+            write_agent(
+                &root,
+                "long.md",
+                &format!("---\nname: long\ndescription: 超长\n---\n{long}\n"),
+            );
+            let a = find(&root.to_string_lossy(), "long").expect("超长定义应能解析");
+            assert_eq!(
+                a.instructions.chars().filter(|c| *c == '长').count(),
+                20_000
+            );
+            assert!(!a.instructions.contains("已截断"), "不得再附截断提示");
+        });
     }
 
     #[test]

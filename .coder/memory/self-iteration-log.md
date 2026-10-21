@@ -46,7 +46,7 @@ description: 自迭代日志
 | 构建与重启 | `.coder/rules/build-test.md`、`运行与部署.md` |
 | 配置路径与生效方式 | `配置路径与生效方式.md` |
 | 规则层叠（内置 < 全局 < 工作区）/ 记忆库三层（模式容器 > 工作区 > 全局）/ 记忆只注入介绍行 | `配置路径与生效方式.md`；设计与载体清单见 `.coder/rules/系统指令构建.md`、`docs/DESIGN-system-instruction.md`；用户口径见 `docs/CONFIGURATION.md` §5.6 |
-| 系统指令构建 / 三层架构 | `.coder/rules/系统指令构建.md` |
+| 系统指令构建 / 三层架构 / 行为契约门禁 / 旧身份通道已删除 | `.coder/rules/系统指令构建.md`；判据矩阵见 `docs/DESIGN-system-instruction.md` |
 | 文档资产分层（docs / rules / memory 谁权威） | `docs/README.md`（仓库内文件，非记忆） |
 | 代码搜索工具 `search_code` | `代码搜索工具.md` |
 | `read_file` 行范围 / 编码探测与乱码成因 | `文件读取与编码探测.md` |

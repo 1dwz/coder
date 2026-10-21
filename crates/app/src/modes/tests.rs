@@ -1,5 +1,5 @@
 //! 模式系统测试：内置表契约、工作区覆盖、解析三口（读库宽松 / 请求严格 / 锁定）、
-//! 身份文件与模式的关系、内部模式（`plan`）的对外可见性。
+//! 只认容器布局、内部模式（`plan`）的对外可见性。
 
 use super::*;
 use std::path::Path;
@@ -24,6 +24,22 @@ const NO_WS: &str = "Z:/__coder_modes_不存在的工作区__";
 // ---------------------------------------------------------------------------
 // 内置表契约
 // ---------------------------------------------------------------------------
+
+/// 指令正文不设长度上限：手写超长模式定义读回时不得截断。
+#[test]
+fn 超长模式指令不被截断() {
+    let dir = tmp_dir("long-prompt");
+    let long = "长".repeat(20_000); // 60 KB UTF-8，超过旧 32 KiB 上限
+    write_mode(
+        &dir,
+        "long",
+        &format!("---\ndescription: 超长\n---\n{long}\n"),
+    );
+    let m = get(dir.to_str().unwrap(), "long").expect("超长定义应能解析");
+    assert_eq!(m.prompt.chars().filter(|c| *c == '长').count(), 20_000);
+    assert!(!m.prompt.contains("已截断"), "不得再附截断提示");
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 /// `default` 必须存在且排第一（省略 mode 即选它）。
 #[test]

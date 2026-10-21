@@ -56,10 +56,6 @@ pub const MODE_FILE: &str = "mode.md";
 /// （`<数据目录>/skills/<技能名>/SKILL.md`）——同一个解析器，不引入第二种技能形态。
 pub const MODE_SKILLS_DIR: &str = "skills";
 
-/// 单份模式定义正文（专属系统指令）的截断字节（UTF-8 边界安全）。
-/// 32 KiB 足够写清「怎么干活」，再长就该进 `.coder/rules/`。
-pub const PER_MODE_PROMPT_MAX_BYTES: usize = 32 * 1024;
-
 /// 模式的技能加载策略（frontmatter 键 `skills`）。
 ///
 /// 与 `tools` 的三态**刻意不同**：`tools` 是「名单外一律不许用」的绝对白名单，
@@ -566,11 +562,9 @@ fn parse_file(path: &Path, origin: ModeOrigin, fallback_name: &str) -> Result<Mo
     // `skills`：**缺省 all**（全局 + 模式专属目录）。与 `external` 同为「默认沿用既有行为」
     // 的取舍——老模式定义里没有这个键，升级后技能清单必须一字不变。
     let skills = parse_skills(fm.head);
-    let prompt = crate::text::truncate_bytes_with_note(
-        fm.body.trim(),
-        PER_MODE_PROMPT_MAX_BYTES,
-        "…（模式指令过长，已截断）",
-    );
+    // 指令正文不设作者侧长度上限：模式模板就是完整 system，截断会让「写了什么」与
+    // 「实际下发什么」静默分叉。上下文预算由运行侧负责（规则与记忆各自有明确的收集上限）。
+    let prompt = fm.body.trim().to_string();
     Ok(Mode {
         name,
         description,

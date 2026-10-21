@@ -185,7 +185,7 @@ MCP 静态白名单，按工作区裁剪）**已于 2026-10-08 整份删除**。
   `/api/presets` 保留为兼容别名。**不返回 `prompt` 正文**（只给 `has_prompt`）。
 - `GET /api/modes/:name?cwd=` —— 单个模式的完整定义（额外 `internal` + `prompt` 正文 + `dir`）。未知 → 404。
 - `PUT /api/modes/:name` —— 写入 `<cwd>/.coder/modes/<name>.md`（frontmatter + 正文）；`tools` 三态、
-  `prompt` 超 32 KiB → 400 不截断；先写 `.tmp` 再 rename。
+  `prompt` 不设长度上限（原样写入、不截断）；先写 `.tmp` 再 rename。
 - `DELETE /api/modes/:name?cwd=` —— 删掉工作区覆盖文件（无文件 → 404），回到内置定义。
 - `GET /api/modes/:name/effective?cwd=|session_id=&agent=&goal=` —— **生效工具预览**（只读）。
   回答「这个模式实际会下发哪些工具、被哪一层拦下」。设计要点：

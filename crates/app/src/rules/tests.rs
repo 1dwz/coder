@@ -257,7 +257,7 @@ fn builtin_rules_inject_by_frontmatter_and_agents_keeps_literal() {
             .unwrap_or_else(|| panic!("缺内置规则 {n}"))
     };
     // 每轮都必须遵守的硬约束 → 全量注入；写法指南类 → 仅介绍（正文按需 read_file）。
-    for full in ["行事准则", "工程事实", "工具调用纪律", "规则维护纪律"] {
+    for full in ["行事准则", "工程事实", "工具调用纪律", "规则与记忆维护"] {
         assert_eq!(by_name(full).inject, RuleInject::Full, "{full} 应全量注入");
     }
     for index in ["如何写模式", "如何写子代理"] {

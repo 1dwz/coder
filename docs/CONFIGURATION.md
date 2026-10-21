@@ -359,7 +359,7 @@ system 消息 =
 | --- | --- |
 | `prompt/mode/{default,minimal,plan}.md` | 三个内置模式的**提示词**（角色声明 + 模式专属规则；`modes::builtin` 取为 `Mode::prompt`） |
 | `prompt/agent/{general,explore}.md` | 两个内置子代理类型的**提示词**（角色 + 类型专属规则） |
-| `rules/working-principles.md` | 内置规则：通用行事准则（`inject: full`，所有模式共享） |
+| `rules/working-principles.md` | 内置规则：通用行事准则与动作安全（`inject: full`，所有模式共享） |
 | `rules/engineering-facts.md` | 内置规则：工程事实现行值（`inject: full`，所有模式共享） |
 | `rules/tool-discipline.md` | 内置规则：跨工具调用纪律（`inject: full`） |
 | `rules/rule-maintenance.md` | 内置规则：规则与记忆维护纪律（`inject: full`） |
@@ -376,7 +376,8 @@ system 消息 =
 - **工具专属规则下沉到工具 `description`**：`update_plan` / `finish_task` / `spawn_subagent` /
   `run_command` 等的专属纪律写在各自 `ToolDef.description`（随请求 `tools` 字段原生下发）。
 - 契约由测试守（`prompt_render.rs`）：内置模板与规则**非空、无反斜杠、无时间词**；
-  三个内置模式提示词都含两个占位符。跨载体重复由 `frontend/src/instructionDedup.test.mjs` 守着
+  三个内置模式提示词都含两个占位符；`空工作区默认system覆盖行为契约` 逐条钉住设计文档矩阵里的
+  行为锚点（漏落一条即红）。跨载体重复由 `frontend/src/instructionDedup.test.mjs` 守着
   （内置提示词组内**有意不比较**——共享内容由内置规则承载）。
 - **共享部分只放内置规则**：通用行事准则、工程事实、跨工具纪律、规则/记忆维护纪律都在
   `resources/rules/*.md`；模式/类型提示词只写**角色声明 + 该模式专属规则**（环境与项目上下文由宿主接在正文之后，不必手抄）。
@@ -918,7 +919,7 @@ lock: true                            # true = 会话级锁定
 | `GET /api/modes` | `?cwd=`（可选） | 返回 `{modes, default, dir, global_dir}`；`modes` 每项含 `name`/`description`/`read_only`/`tools`/`external`/`skills`/`lock`/`builtin`/`has_prompt`，另有 `source`（`"builtin"` \| `"global"` \| `"workspace"`）与 `file`（生效层定义文件绝对路径，无则 `null`）。`skills` 三态：`"all"` / `"none"` / 名字数组。**只列对外提供的模式**（内部回退 `plan` 不在此列） |
 | `GET /api/modes/:name` | `?cwd=`（可选） | 单个模式的完整定义：在上表字段外另有 `internal: bool` + `prompt: String`（正文 = 角色定义）+ `dir` + `global_dir` + `origin`。未知模式名 → **404** |
 | `GET /api/modes/:name/effective` | `?cwd=` 或 `?session_id=`，另可带 `?agent=` / `?goal=true` | **生效工具预览（只读）**：该模式下**实际会下发**哪些工具、被哪一层拦下。返回 `allowed[{name,group,source}]` / `blocked[{name,layer,reason}]`（`layer` ∈ `mode`\|`agent_type`）/ `external_sources{mcp,plugins}` / `counts{candidates,allowed,blocked}`，另带 `mode`/`effective_mode`/`workspace_missing`/`read_only`/`external`/`roster`。未知模式 **404**、未知 `agent` **400**。判据与真实下发**同源**（`agent::assemble_tool_defs` + `tools::pipeline::Pipeline::check`），不另写一份判定 |
-| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, skills?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<模式名>/mode.md`（frontmatter + 正文=角色定义）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。容器目录不存在则创建；先写 `mode.md.tmp` 再 rename（原子，同目录内）。`skills` 收 `"all"` / `"none"` / 名字数组（`null` 与缺字段都表示缺省的 `all`，写成不写 `skills:` 行）；`prompt` 超 **32 KiB → 400 且不截断**。成功返回 `{ok, name, file, source, modes}` |
+| `PUT /api/modes/:name` | 请求体 `{cwd?, scope?, description?, read_only?, external?, skills?, lock?, tools?, prompt?}` | 写入 `<scope 目录>/<模式名>/mode.md`（frontmatter + 正文=角色定义）：`scope` 缺省 `project`（`<cwd>/.coder/modes/`），`"global"` = 数据目录 `modes/`（不要求 `cwd`）。容器目录不存在则创建；先写 `mode.md.tmp` 再 rename（原子，同目录内）。`skills` 收 `"all"` / `"none"` / 名字数组（`null` 与缺字段都表示缺省的 `all`，写成不写 `skills:` 行）；`prompt` **不设长度上限**（原样写入、不截断）。成功返回 `{ok, name, file, source, modes}` |
 | `DELETE /api/modes/:name` | `?cwd=`（可选）+ `?scope=`（可选，缺省 `project`） | 删除该层容器内的 `mode.md`，回落到下一层（全局→内置，或项目级→全局/内置）。**该层无文件 → 404**；成功返回 `{ok, name, file, modes}`。容器内的 `skills/` 若为空会一并移除（非空则原样保留），容器目录只在空了才移除 |
 | `POST /api/chat` | `mode`（可选） | 模式名；省略/`"default"` = 全能力；其它 → 400。首个任务时锁定会话 |
 | `POST /api/sessions/:id/queue` | `mode`（可选） | 同上。入队即固化，出队时原样落成 run |
@@ -1022,7 +1023,7 @@ curl 'http://127.0.0.1:7610/api/modes/default/effective?cwd=D:/proj&agent=explor
 - **新建 / 保存 / 删除**：保存调 `PUT /api/modes/:name` 写入 `<作用域目录>/<模式名>/mode.md`
   （`scope=global` 时写数据目录 `modes/`）；删除调 `DELETE /api/modes/:name?scope=…`
   （删的是该层定义，所以删完这个模式会回落到下一层）；目标工作区恒为当前会话的 cwd。
-  系统指令正文超过 **32 KiB 会报 400**（与手写时同样的上限）。
+  系统指令正文**不设长度上限**：原样写入、不截断，也不因长度报 400。
 - **技能策略（`skills`）三态**：全部（缺省）/ 不加载任何技能 / 只要指定的几个。
   编辑器三态各一个单选；选「只要指定的几个」时逐个填技能名。
   面板里另有一行**如实写出专属技能的真实落点** `<作用域目录>/<模式名>/skills/`——
@@ -1709,7 +1710,7 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/draft" -H "Content-Type: ap
 | --- | --- |
 | `GET /api/agents?cwd=\|session_id=` | 全部类型（内置 + 全局 + 项目级）。每项含 `name`/`description`/`when_to_use`/`tools`/`builtin`/`source`/`file`/`origin`/`has_instructions` **与 `instructions` 正文**。另带 `shadowed` 数组（**被忽略的定义文件**，见下） |
 | `GET /api/agents/:name?cwd=` | 单个类型完整定义。未知 → **404** |
-| `PUT /api/agents/:name` | `{cwd?, scope?, description?, when_to_use?, tools?, instructions?}` → 写 `<scope 目录>/<name>.md`（`scope` 缺省 `project`；`"global"` = 数据目录 `agents/`，不要求 cwd）。先写 `.md.tmp` 再 rename（原子）。正文超 **32 KiB → 400 且不截断**；**正文为空 → 400**（空正文的定义读回时会被解析侧跳过）；**内置名 → 400 且不落盘** |
+| `PUT /api/agents/:name` | `{cwd?, scope?, description?, when_to_use?, tools?, instructions?}` → 写 `<scope 目录>/<name>.md`（`scope` 缺省 `project`；`"global"` = 数据目录 `agents/`，不要求 cwd）。先写 `.md.tmp` 再 rename（原子）。正文**不设长度上限**（原样写入、不截断）；**正文为空 → 400**（空正文的定义读回时会被解析侧跳过）；**内置名 → 400 且不落盘** |
 | `DELETE /api/agents/:name?cwd=&scope=` | 删**该层**文件（无文件 → 404）。`scope=global` **不需要 cwd**（全局层不依赖工作区；项目级才需要 cwd 或 session_id）。子代理的内置类型**不可被文件覆盖**（`scan_dir` 先去重），因此**没有**「回落到下一层」 |
 | `GET /api/agents/:name/effective?cwd=\|session_id=` | **生效工具预览（只读）**：派给它一个任务时它实际能调用哪些工具、被哪一层拦下。与模式预览**同形**（§2.9），另有 `subject:"agent"`、`declared_tools`、`unrestricted`，并如实回显前提 `mode` / `allow_subagents:false`（限深 1）/ `goal_active:false`。未知类型 → **404** |
 
@@ -1919,7 +1920,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subagent_runs_parent_task
 
 读取失败 / 二进制文件（含 NUL）自动跳过并记录 warn 日志，绝不阻塞任务执行。
 记忆库的上限（条数 / 名称 / 描述）自成一表，见 §5.6。
-解码与 `identity` / `agents` 同一口径（支持 BOM / UTF-16 / GBK），因此中文 Windows 上另存成
+解码与 `agents` / 规则同一口径（支持 BOM / UTF-16 / GBK），因此中文 Windows 上另存成
 ANSI/GBK 的规则文件不会被静默丢弃。
 
 ### 5.3 查询 API

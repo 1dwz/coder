@@ -40,7 +40,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 
-use crate::agents::{AgentOrigin, AGENTS_DIR, PER_AGENT_PROMPT_MAX_BYTES};
+use crate::agents::{AgentOrigin, AGENTS_DIR};
 
 use super::respond::{bad_request, error_response, resolve_write_target, Target};
 use super::RulesQuery;
@@ -445,7 +445,6 @@ pub(super) async fn put_agent(
         req.when_to_use.as_deref().unwrap_or_default(),
         &tools,
         &instructions,
-        PER_AGENT_PROMPT_MAX_BYTES,
     ) {
         Ok(b) => b,
         Err(e) => return bad_request(e),

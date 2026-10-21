@@ -5810,6 +5810,10 @@ async fn 默认模式指令自带行为要求且不注入快照与命令段() {
     // 为什么断言在「模板段」而不是整份 system：整份 system 含内置规则与工作区规则，
     // 那些是**共享面**（改它会波及 minimal / plan / 子代理）。若把行为要求挪进共享面，
     // 这几条断言照样绿，但「默认模式自己会这么做」就成了工作区的功劳——这正是本用例要防的假绿。
+    //
+    // 只列**默认模式专属**的行为要求。注释纪律、安全编码这类「所有会写代码的模式都适用」
+    // 的纪律住在内置规则（由 `prompt_render.rs::空工作区默认system覆盖行为契约` 守），
+    // 不在这里重复，否则 minimal 又得另抄一份。
     let template_body = sys_default
         .split("## 规则")
         .next()
@@ -5838,8 +5842,6 @@ async fn 默认模式指令自带行为要求且不注入快照与命令段() {
         "结论先行",
         "表情",
         "行号",
-        // 注释只写为什么（Qoder 对照矩阵采纳项的内核）。
-        "注释",
         // 收尾要求：必须调 finish_task。
         "finish_task",
     ] {
@@ -5852,11 +5854,10 @@ async fn 默认模式指令自带行为要求且不注入快照与命令段() {
         !sys_default.contains("spec-kit") && !sys_default.contains(".specify/"),
         "默认模式 system 不得再含规范驱动内容: {sys_default}"
     );
-    // ①-c 分段骨架与体积：正文必须是「角色 + 四段」的可读结构，且模板本身受体积上限约束。
+    // ①-c 分段骨架：正文必须是「角色 + 四段」的可读结构。
     //
     // 分段锚点：四个标题各管一类行为，缺一个就有整类要求失去归属（模型读到的是散落的句子）。
-    // 体积上限：system 每轮都随请求付费，模板无限长时「多加一条」几乎无成本、删旧则要下决心——
-    // 因此钉一个上限，逼改动走「删旧留新」而不是只增不减。上限值按当前体量留出余量定。
+    // 不设字节上限：指令长度由作者决定，宿主不再截断或拒绝。
     for heading in [
         "## 干活方式",
         "## 交付与验证",
@@ -5868,13 +5869,6 @@ async fn 默认模式指令自带行为要求且不注入快照与命令段() {
             "默认模式模板缺分段标题「{heading}」——行为要求会散成无归属的句子:\n{template_body}"
         );
     }
-    const TEMPLATE_MAX_BYTES: usize = 6144;
-    let body_bytes = include_str!("../../resources/prompt/mode/default.md").len();
-    assert!(
-        body_bytes <= TEMPLATE_MAX_BYTES,
-        "默认模式模板已 {body_bytes} 字节，超过上限 {TEMPLATE_MAX_BYTES}——请删旧留新，不要只增不减"
-    );
-
     // ② 首轮上下文：既不注入 spec-kit 快照段，也不注入命令清单段。
     assert!(
         !ctx_default.contains(crate::spec_kit::CONTEXT_TITLE),
