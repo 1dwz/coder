@@ -382,12 +382,8 @@ system 消息 =
   `resources/rules/*.md`；模式/类型提示词只写**角色声明 + 该模式专属规则**（环境与项目上下文由宿主接在正文之后，不必手抄）。
   改所有模式共享的内容时改内置规则，不要往各模式文件里复制一份。
 
-**身份与追加段**（向后兼容，仅默认模式）：
-
-- `.coder/system.md`（**最高优先** → `.pi/system.md` → 全局 `<数据目录>/system.md` 兜底）作为
-  默认模式提示词的**前置内容**（追加在默认提示词之前）。
-- `.coder/system_append.md`（→ `.pi/system_append.md` → 全局兜底）作为默认模式提示词的**末尾追加**。
-  见 `agent::mode_template`。其它模式不受影响。
+**指令来源只有一条路径**：宿主只下发「模式模板 + 规则 + 记忆索引」，不再读取任何外部身份 / 追加文件。
+项目级要求写进 `AGENTS.md` 或 `.coder/rules/*.md`（需要正文每轮注入就标 `inject: full`）；只想换角色时新建自定义模式。
 
 ---
 
@@ -837,9 +833,8 @@ lock: true                            # true = 会话级锁定
   那条路径不由界面与 API 写入。
 - **除手写容器，也可在设置页「模式」分区新建 / 编辑 / 删除自定义模式**（见下面「### 前端」）：
   在那里改的模式写的就是同一个文件，两条路等价（内置模式除外，见上一条）。
-- **旧扁平布局已迁移**：升级后首次启动（以及每个工作区首次跑任务时）会把
-  `<模式名>.md` / `<模式名>-skills/` 自动搬进容器，见 `crates/app/src/modes/migrate.rs`。
-  目标容器已存在同名 `mode.md` 时**不动**旧文件（只在日志里点名），避免覆盖用户已按新布局写好的定义。
+- **只支持容器布局**：模式定义必须位于 `<层>/modes/<模式名>/mode.md`；
+  旧扁平布局 `<模式名>.md` / `<模式名>-skills/` 不再迁移，也不再被读取。
 - **`subagent_mode` 已删除**（2026-10-09）：写它的旧文件仍能解析，**那个键被安静忽略**。
   子代理的能力边界改由**子代理类型自己的 `tools`** 决定（§4），与模式无关。
   想「本模式派出去的子代理要能动手」，做法是给子代理类型配上写类工具，而不是改模式。
@@ -852,12 +847,11 @@ lock: true                            # true = 会话级锁定
 换模式需**新建会话**。带**不同**的模式提交已锁定的会话 → **409**（不静默忽略：
 静默忽略会让用户以为切了、实际没切）。省略模式的后续轮次沿用锁定值。
 
-### 与自定义身份（`.coder/system.md`）的关系：互不冲突，可同时生效
+### 指令来源只有一条路径
 
-`.coder/system.md`（或 `.pi/system.md`）**不会禁用模式系统**：它只作为**默认模式**提示词的
-前置内容（`agent::mode_template`），其它模式（极简 / 只读 / 自定义）不受影响——
-因为每个模式都用**自己的完整提示词**做 system。因此「默认模式 + 自定义身份」= 用自己的身份干活，
-「极简 + 自定义身份」= 用自己的身份、但只用极简那套工具与纪律。全局 `<数据目录>/system.md` 同理。
+每个模式用**自己的完整提示词**做 system；工作区只通过 `{{project_context}}` 追加 `AGENTS.md`、规则与记忆索引。
+旧 `.coder/system.md` / `.pi/system.md` / `system_append.md` 通道已删除：需要项目级要求时写 `AGENTS.md`
+或 `.coder/rules/`，需要换角色时新建自定义模式。宿主不再做任何前置或末尾拼接。
 
 ### 模式落在哪里
 
@@ -2206,7 +2200,7 @@ coder 支持两类外部工具来源，**互相独立**：
 ### 7.1 MCP server 配置
 
 MCP 配置有**两处**：全局 `<数据目录>/mcp.json` 与项目级 `<工作区>/.coder/mcp.json`。
-项目级同名 server **覆盖**全局同名条目（与身份 / 规则一致的「项目优先、全局兜底」口径）；
+项目级同名 server **覆盖**全局同名条目（与规则一致的「项目优先、全局兜底」口径）；
 工作区根由环境变量 `CODER_PROJECT_DIR` 指定，未设置时取进程当前工作目录。
 
 格式兼容 pi / Claude Desktop 的 `mcp.json`：
@@ -2303,8 +2297,8 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
-| `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/`、`system.md`、autopilot 结果均在此） |
-| `CODER_PROJECT_DIR` | 进程当前工作目录 | 工作区根目录（解析项目级 `.coder/` 配置：MCP、身份、追加指令、规则等） |
+| `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/`、autopilot 结果均在此） |
+| `CODER_PROJECT_DIR` | 进程当前工作目录 | 工作区根目录（解析项目级 `.coder/` 配置：MCP、规则等） |
 
 ### 8.1 数据目录布局
 
@@ -2315,8 +2309,6 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 <数据目录>/mcp.json     MCP server 全局配置
 <数据目录>/plugins.json HTTP 工具插件配置
 <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
-<数据目录>/system.md    全局默认身份文件（无 frontmatter，整段正文即身份说明）
-<数据目录>/system_append.md  全局系统指令追加段（整段正文作为「## 自定义指令」段紧跟角色段之后）
 <数据目录>/agents/      全局子代理类型（每个类型一个 <类型名>.md）
 <数据目录>/autopilot/   无人值守结果落盘
 ```
@@ -2325,10 +2317,6 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 ```text
 <工作区>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局，自动监测热重载）
-<工作区>/.coder/system.md         项目级身份（优先级最高，覆盖内置身份段）
-<工作区>/.pi/system.md            项目级身份（pi 兼容，.coder/system.md 缺失时兜底）
-<工作区>/.coder/system_append.md  项目级系统指令追加段
-<工作区>/.pi/system_append.md     项目级系统指令追加段（pi 兼容兜底）
 <工作区>/.coder/rules/            项目级规则
 <工作区>/.coder/agents/           项目级子代理类型
 <工作区>/.coder/memory/           工作区记忆
@@ -2336,8 +2324,6 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 解析优先级：`CODER_DATA_DIR` 环境变量（非空即用，最高优先）→ 平台默认：Windows `%APPDATA%\coder`（Roaming，`APPDATA` 缺失时回落 `~/.coder`）/ 类 Unix `$XDG_DATA_HOME/coder`（未设置则 `~/.local/share/coder`）。
 
-> 默认身份按 `<工作区>/.coder/system.md`（优先）→ `<工作区>/.pi/system.md`（pi 兼容）→ `<数据目录>/system.md`（兜底）取首个非空，都无则内置身份。
-> 系统指令追加段按 `<工作区>/.coder/system_append.md`（优先）→ `<工作区>/.pi/system_append.md`（pi 兼容）→ `<数据目录>/system_append.md`（兜底）取首个非空。
 > 系统指令固定文案是 `crates/app/resources/prompt/**` 与 `crates/app/resources/rules/**` 的模板文件
 > （`include_str!` 编译期内嵌，见 §1.4.1）。
 > 技能（Skills）无工作区级目录，仅全局 + 可经 `skills_dir` 覆盖。

@@ -47,7 +47,6 @@ crates/app/src/
                                build_system_prompt、事件类型 chat_event、压缩 compaction
   system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / lazy MCP / 可用命令 / spec-kit 快照 / 工作区不存在）
   prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 替换 + 缺失段补齐
-  identity.rs                  外部身份与追加指令的加载（项目优先、全局兜底）
   resources/                   内置模板：prompt/mode|agent/*.md（每模式/类型完整提示词）、
                                rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取）、
                                speckit/**（SDD 流程用的 spec-kit 快照：上游模板 + 流程细则，按指令引用注入，

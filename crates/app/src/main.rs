@@ -27,7 +27,6 @@ mod frontmatter;
 mod goal;
 mod health;
 mod hot_reload;
-mod identity;
 mod llm;
 mod logging;
 mod mcp;
@@ -469,11 +468,6 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     goal::ensure_schema(&state.db)?;
     goal::recover_stale(state.clone()).await;
 
-    // 模式磁盘布局迁移：**旧扁平布局 → 容器布局**（`<名>.md` → `<名>/mode.md`，
-    // `<名>-skills/` → `<名>/skills/`）。必须在任何 `modes::collect` 之前跑完，
-    // 否则首个任务会看不到尚未迁移的模式定义。
-    migrate_mode_layouts(&paths::project_dir());
-
     // 内置规则落盘（幂等覆盖写）：`inject: index` 的内置规则正文不进提示词，
     // 模型要按提示词里给的路径 `read_file` 取全文——磁盘上必须有一份与当前版本一致的副本。
     let builtin_rules = rules::materialize_builtin_rules();
@@ -520,14 +514,6 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
 const MAINTENANCE_INTERVAL_SECS: u64 = 300;
 /// 落盘文件保留窗口：超过即回收。与启动维护一致（24h）。
 const MAINTENANCE_KEEP_SECS: u64 = 24 * 3600;
-
-/// 启动时把模式磁盘布局从**旧扁平布局**迁移到**容器布局**（幂等，见 `modes::migrate`）。
-///
-/// 覆盖全局层与**进程启动时的工作区**；其它工作区由各自的首轮任务迁移
-/// （`agent::run_exec::migrate_workspace_modes`），两处共用 `modes::migrate::migrate_all`。
-fn migrate_mode_layouts(project_dir: &std::path::Path) {
-    crate::modes::migrate_all(project_dir);
-}
 
 /// 常驻任务名（同时是 `/api/health` 的 `residents[].name`）。
 ///

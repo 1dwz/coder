@@ -44,9 +44,8 @@ AI 按需加载工作流程的机制：上下文里只留**清单**（名称 + �
   `modes::MODES_DIR = ".coder/modes"`；`skills::mode_skills_dir_of(file)` 由定义文件路径推专属目录。
 - **模式名取自容器目录名**（`name:` 可覆盖）；文件恒为 `mode.md`。
 - 缺 `mode.md` 的目录整体跳过，不影响其余模式。
-- 旧布局迁移：`crates/app/src/modes/migrate.rs`（`migrate_all` / `migrate_layer`），
-  调用点 `main.rs::migrate_mode_layouts`（启动）+ `agent::migrate_workspace_modes`（每个 run 开头，
-  因为会话按目录划分）。幂等、同层 rename、目标存在则跳过（不覆盖），只搬家不删内容。
+- 旧扁平布局（`<名>.md` / `<名>-skills/`）已整份删除：迁移代码与调用点均不存在，
+  只认容器布局；回归护栏 `modes/tests.rs::旧扁平布局不再被读取`。
 
 ## 本机实况（2026-10-15 重新实测；旧读数已作废）
 

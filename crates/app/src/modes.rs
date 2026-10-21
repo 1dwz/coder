@@ -17,7 +17,6 @@
 //!   ↓ 被覆盖
 //! <工作区>/.coder/modes/<名>/mode.md  # 项目级（最高优先）：可新增，也可覆盖同名内置/全局模式
 //! ```
-//! （旧扁平布局 `<层>/modes/<名>.md` 启动时由 [`migrate_all`] 一次性迁入容器目录。）
 //!
 //! 优先级方向与 [`crate::agents`] **相反**：模式是用户自己的工作方式，
 //! **同名以后加载者为准**（项目级 > 全局 > 内置，实现见 [`collect`]）；
@@ -28,14 +27,6 @@
 //! `{{project_context}}` 由 [`crate::prompt_render::fill`] 替换。frontmatter 解析复用
 //! [`crate::frontmatter`]（与技能、子代理同一套，避免第三个解析器再次踩
 //! 「行内 `---` 切在汉字中间」的线上事故）。
-//!
-//! # 与身份文件（`.coder/system.md`）的关系：互不冲突，可同时生效
-//!
-//! 工作区存在 `.coder/system.md`（或 `.pi/system.md`）时，**模式系统照常可用**：身份文件是
-//! 默认模式模板的**前置内容**（见 `agent::mode_template`，仅默认模式；`.coder/system_append.md`
-//! 为末尾追加），模式正文仍整份进 system（见 [`crate::prompt_render`] 与
-//! [`crate::agent::build_system_text`]）。其它模式一律只用自己的模板，不拼接身份文件。
-//! 「身份怎么写」与「任务怎么干」因此是两件正交的事，用户不必二选一。
 //!
 //! # 为什么禁止「静默降级」
 //!
@@ -52,10 +43,6 @@ use crate::tools::restriction::ToolRestriction;
 /// 项目级模式定义目录（相对工作区根）。全局层的落点见 [`crate::paths::modes_dir`]。
 pub const MODES_DIR: &str = ".coder/modes";
 
-mod migrate;
-
-pub use migrate::migrate_all;
-
 /// 容器内模式定义的文件名（`<层>/modes/<模式名>/mode.md`）。
 ///
 /// **为什么是固定名而不是 `<模式名>.md`**：目录名已经是模式名，文件再叫一遍毫无信息量；
@@ -70,7 +57,7 @@ pub const MODE_FILE: &str = "mode.md";
 pub const MODE_SKILLS_DIR: &str = "skills";
 
 /// 单份模式定义正文（专属系统指令）的截断字节（UTF-8 边界安全）。
-/// 与身份文件同一量级：32 KiB 足够写清「怎么干活」，再长就该进 `.coder/rules/`。
+/// 32 KiB 足够写清「怎么干活」，再长就该进 `.coder/rules/`。
 pub const PER_MODE_PROMPT_MAX_BYTES: usize = 32 * 1024;
 
 /// 模式的技能加载策略（frontmatter 键 `skills`）。

@@ -561,35 +561,34 @@ fn 全局与项目层不同名模式并存() {
 }
 
 // ---------------------------------------------------------------------------
-// 身份文件：**不禁用**模式系统（身份只是默认模式模板的前置内容，模式解析不受影响）
+// 布局：只认容器布局（旧扁平布局的迁移与读取都已移除）
 // ---------------------------------------------------------------------------
 
-/// 工作区有 `.coder/system.md`（或 `.pi/system.md`）时，模式清单与解析照常工作。
+/// `<层>/modes/<名>.md` 不再被读取：模式只从 `<名>/mode.md` 容器加载。
 ///
-/// 这是一条**反向**守卫：曾有过「有身份文件 ⇒ 模式系统整体禁用」的设计，它把
-/// 「身份怎么写」与「任务怎么干」两件正交的事绑成人择其一。若谁把那条支路加回来，
-/// 这里的断言会红。
+/// 旧版本启动时会一次性把扁平布局搬进容器；既然本仓不再考虑兼容，迁移与读取一并删除。
+/// 若谁把「扁平文件当模式」加回来，本用例会红。
 #[test]
-fn 身份文件不禁用模式() {
-    let dir = tmp_dir("identity-ok");
-    std::fs::create_dir_all(dir.join(".coder")).unwrap();
-    std::fs::write(dir.join(".coder/system.md"), "我是自定义身份").unwrap();
+fn 旧扁平布局不再被读取() {
+    let dir = tmp_dir("flat-ignored");
+    let modes_dir = dir.join(crate::modes::MODES_DIR);
+    std::fs::create_dir_all(&modes_dir).unwrap();
+    std::fs::write(
+        modes_dir.join("legacy.md"),
+        "---\ndescription: 旧布局模式\n---\n旧布局正文\n",
+    )
+    .unwrap();
     let cwd = dir.to_str().unwrap();
-    let shown = selectable_names(cwd);
-    for must in [preset::DEFAULT, preset::MINIMAL] {
-        assert!(
-            shown.iter().any(|n| n == must),
-            "身份文件存在时 {must} 仍必须可选: {shown:?}"
-        );
-    }
-    assert!(get(cwd, preset::MINIMAL).is_some());
-    // `.pi/system.md` 同理
-    let dir2 = tmp_dir("identity-ok-pi");
-    std::fs::create_dir_all(dir2.join(".pi")).unwrap();
-    std::fs::write(dir2.join(".pi/system.md"), "pi 身份").unwrap();
-    assert!(!selectable_names(dir2.to_str().unwrap()).is_empty());
+    assert!(
+        get(cwd, "legacy").is_none(),
+        "旧扁平布局文件不得再被当成模式"
+    );
+    assert!(
+        !selectable_names(cwd).iter().any(|n| n == "legacy"),
+        "模式清单不得列出旧扁平布局: {:?}",
+        selectable_names(cwd)
+    );
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 // ---------------------------------------------------------------------------

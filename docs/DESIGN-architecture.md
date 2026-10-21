@@ -46,7 +46,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
 | 能力门禁 | `run_mode.rs`、`modes.rs`、`tools/pipeline.rs` | **能不能做** | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `system_prompt.rs`、`prompt_render.rs`、`identity.rs`、`rules/`、`resources/prompt|rules/` | 模型看到什么 | 模型见 `.coder/rules/系统指令构建.md`；system = 该模式的完整提示词（模板文件 `include_str!` 内嵌）+ AGENTS.md + 规则 |
+| 提示词 | `system_prompt.rs`、`prompt_render.rs`、`rules/`、`resources/prompt|rules/` | 模型看到什么 | 模型见 `.coder/rules/系统指令构建.md`；system = 该模式的完整提示词（模板文件 `include_str!` 内嵌）+ AGENTS.md + 规则 + 记忆索引 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
@@ -306,15 +306,14 @@ runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 �
 
 **数据目录**（默认 `%APPDATA%\coder`，`CODER_DATA_DIR` 覆盖）：
 `data.db`（SQLite，含 `-wal`/`-shm`）、`mcp.json`、`plugins.json`、`skills/`、`agents/`、
-`system.md`、`system_append.md`、`snapshots/`（任务级文件镜像）、`autopilot/`（无人值守产物）、
+`snapshots/`（任务级文件镜像）、`autopilot/`（无人值守产物）、
 `model_catalog.json`（models.dev 模型目录缓存，整体覆盖写）。
 
-**项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`system.md`、
-`system_append.md`、`rules/`、`memory/`、`agents/`、`modes/`。
-身份与追加段额外兼容 **pi 目录** `<工作区根>/.pi/` 下的 `system.md` / `system_append.md`
-（`.coder` 缺失时兜底，优先于全局）。
+**项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`rules/`、
+`memory/`、`agents/`、`modes/`。宿主不再读取任何身份 / 追加指令文件；项目级要求走
+`AGENTS.md` 或 `rules/`，角色替换走自定义模式。
 
-**按会话 cwd 解析**是一条纪律：规则/记忆/子代理/MCP/身份/模式都以**当前会话的
+**按会话 cwd 解析**是一条纪律：规则/记忆/子代理/MCP/模式都以**当前会话的
 cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `main.rs` 启动时加载成单例，
 它实际上就是全局级，换目录开会话时会被完全忽略。`CODER_PROJECT_DIR` 是显式覆盖，
 存在时上述解析对所有会话固定同一根（这是它的语义，不是 bug）。

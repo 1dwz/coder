@@ -67,7 +67,7 @@ t('mcp / plugins 不得再持有 split_full_name 的本地实现', () => {
   assert.match(cat, /pub fn split_external_full_name\(/, 'tool_catalog 必须仍提供共享实现')
 })
 
-t('三个模块的测试夹具不得再各写一份 with_data_dir 的完整实现', () => {
+t('各模块的测试夹具不得再各写一份 with_data_dir 的完整实现', () => {
   // 第 2 轮把「建目录 + 钉变量 + 记录旧值 + 清理」收敛到
   // `test_support::{with_temp_data_dir, pin_data_dir_at}`；
   // 三处只保留**薄包装**（调用点零改动）。判据是「不得再出现手写的 env 读写序列」。
@@ -78,7 +78,6 @@ t('三个模块的测试夹具不得再各写一份 with_data_dir 的完整实�
   for (const rel of [
     '../../crates/app/src/commands.rs',
     '../../crates/app/src/spec_kit.rs',
-    '../../crates/app/src/identity.rs',
   ]) {
     const src = read(rel)
     for (const re of HANDWRITTEN) {
@@ -88,14 +87,13 @@ t('三个模块的测试夹具不得再各写一份 with_data_dir 的完整实�
       )
     }
   }
-  // 共享实现必须还在，且三处都在用
+  // 共享实现必须还在，且两处都在用
   const ts = read('../../crates/app/src/test_support.rs')
   assert.match(ts, /pub fn with_temp_data_dir\s*[<(]/, 'test_support 必须仍提供 with_temp_data_dir')
   assert.match(ts, /pub fn pin_data_dir_at\s*\(/, 'test_support 必须仍提供 pin_data_dir_at')
   for (const [rel, fn] of [
     ['../../crates/app/src/commands.rs', 'with_temp_data_dir'],
     ['../../crates/app/src/spec_kit.rs', 'with_temp_data_dir'],
-    ['../../crates/app/src/identity.rs', 'pin_data_dir_at'],
   ]) {
     assert.match(read(rel), new RegExp(`crate::test_support::${fn}\\(`), `${rel} 必须调用 ${fn}`)
   }

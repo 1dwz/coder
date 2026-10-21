@@ -1788,25 +1788,22 @@ async fn 工作区文件清单_注入为工具调用与结果() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `.coder/system_append.md`：默认模式下追加进 system 全文的末尾；缺失则无。
+/// 旧身份 / 追加文件已移除：工作区里放着这些文件也不得改变 system。
+///
+/// 这是对「宿主不做分节拼接」的回归守卫：曾经 `.coder/system.md`（以及 `.pi` 兼容兜底）
+/// 会前置进默认模式模板、`system_append.md` 会追加到末尾，形成一条绕过规则系统的
+/// 第二指令通道。移除后指令只有「模式模板 + 规则 + 记忆索引」一条装配路径。
 #[tokio::test]
-async fn 追加指令文件追加进默认模式提示词() {
-    let (state, dir) = crate::test_support::state("agent-append");
+async fn 旧身份与追加文件不再影响system() {
+    let (state, dir) = crate::test_support::state("agent-identity-removed");
     let cwd = dir.to_string_lossy().to_string();
-
-    let (base, _) = build_system_prompt(
-        &cwd,
-        &state,
-        true,
-        &crate::run_mode::RunMode::Default,
-        None,
-        None,
-    )
-    .await;
-    assert!(!base.contains("本项目一律使用 pnpm。"));
-
     std::fs::create_dir_all(dir.join(".coder")).unwrap();
-    std::fs::write(dir.join(".coder/system_append.md"), "本项目一律使用 pnpm。").unwrap();
+    std::fs::create_dir_all(dir.join(".pi")).unwrap();
+    std::fs::write(dir.join(".coder/system.md"), "旧身份正文").unwrap();
+    std::fs::write(dir.join(".coder/system_append.md"), "旧追加正文").unwrap();
+    std::fs::write(dir.join(".pi/system.md"), "pi 身份正文").unwrap();
+    std::fs::write(dir.join(".pi/system_append.md"), "pi 追加正文").unwrap();
+
     let (sys, _) = build_system_prompt(
         &cwd,
         &state,
@@ -1816,15 +1813,10 @@ async fn 追加指令文件追加进默认模式提示词() {
         None,
     )
     .await;
-    assert!(
-        sys.contains("本项目一律使用 pnpm。"),
-        "append 正文应注入: {sys}"
-    );
-    assert!(sys.contains("你是 coder"), "内置角色声明仍应保留");
-    assert!(
-        sys.trim_end().ends_with("本项目一律使用 pnpm。"),
-        "追加内容应在 system 末尾: {sys}"
-    );
+    for gone in ["旧身份正文", "旧追加正文", "pi 身份正文", "pi 追加正文"] {
+        assert!(!sys.contains(gone), "旧指令通道已移除，不得再注入: {gone}");
+    }
+    assert!(sys.contains("你是 coder"), "内置角色声明仍应在场");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

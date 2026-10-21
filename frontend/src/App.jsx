@@ -223,8 +223,7 @@ export default function App() {
   // 模式系统（多模式）：模式清单 + 当前选中的模式名（'' = 默认全能力）。
   //
   // `modeSel` 只在**会话未锁定**时可改；锁定后恒等于会话记录的模式（作者：后端）。
-  // 可选清单由 `GET /api/modes` 下发（不在此硬编码）；`.coder/system.md` 不影响它——
-  // 身份文件只替换 system 段的身份，与模式的专属指令互不冲突。
+  // 可选清单由 `GET /api/modes` 下发（不在此硬编码）。
   const [modes, setModes] = useState([])
   const [modeSel, setModeSel] = useState('')
   // 上一条已结束任务的文件改动（快照）：{ runId, files[], mirrored, unmirrored }。

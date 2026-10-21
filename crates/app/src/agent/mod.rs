@@ -533,18 +533,6 @@ fn modes_snapshot(cwd: &str) -> Vec<(String, crate::hot_reload::FileFingerprint)
     out
 }
 
-/// 迁移本会话工作区的模式布局（旧扁平 → 容器）。幂等；两层都由 `modes::migrate_all` 处理。
-///
-/// 为什么每个 run 都要调一次而不是只在启动时调：启动那一刻只知道**进程的工作目录**，
-/// 而会话按目录划分——另一个目录的会话不会被启动迁移覆盖。放在 run 开头（且在任何
-/// `modes::collect` 之前）是唯一能保证「本轮读到的就是新布局」的时机。
-fn migrate_workspace_modes(cwd: &str) {
-    if cwd.trim().is_empty() {
-        return; // 无工作区：该项目层不存在，也没有可迁的东西
-    }
-    crate::modes::migrate_all(std::path::Path::new(cwd));
-}
-
 /// 重新解析本轮真正生效的运行模式（含「工作区目录不存在 ⇒ 只读」）。
 ///
 /// **下发侧与执行侧必须用同一份返回值**（而不是各自调一次）：否则同一轮内可能出现
@@ -992,11 +980,6 @@ async fn run_exec(
     // 又要被 `recover_runs` 续跑的旧 run。只判一处时，这些任务的相对路径基准已经失效，
     // 却仍握着写类工具——`write_file` 的 `create_dir_all(parent)` 会把目录骨架静默重建出来。
     let stored_mode = mode;
-    // 模式磁盘布局迁移：本会话的工作区可能不是进程启动时的那个（会话按目录划分），
-    // 因此在这里再跑一次**项目级**迁移——幂等，已迁过的层不做任何事。
-    // 必须在下面任何 `modes::collect`（`CapabilitySnapshot` / `capability_now`）之前：
-    // 否则本轮的边界判定会读到尚未迁移的旧布局（模式看起来「不存在」而回落内置表）。
-    migrate_workspace_modes(&cwd);
     // 能力边界（真正生效的运行模式 + 工作区目录存在性）：**每个工具轮重新确认**，改完立即生效。
     //
     // 曾经的实现是「run 开始时解析一次、整轮冻结」，理由写在 `build_tool_defs` 的文档里：
@@ -1264,7 +1247,7 @@ async fn run_exec(
                     let definition = mode.definition(&cwd);
                     let template = match system_override {
                         Some(t) => t.to_string(),
-                        None => mode_template(&cwd, &mode, definition.as_ref()),
+                        None => mode_template(definition.as_ref()),
                     };
                     render_template(&cwd, &template, Some(&model_identity), definition.as_ref())
                 });
@@ -3043,7 +3026,6 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
 /// - `system`：**该模式 / 子代理类型的提示词模板**经 [`crate::prompt_render::fill`] 得到——替换
 ///   两个占位符、并把模板**没写**的那段补在正文之后（自定义模式只写角色定义即可）；宿主
 ///   **不做分节拼接**，「模式 = 一个独立智能体」。
-///   默认模式额外支持 `.coder/system.md`（模板前置内容）与 `.coder/system_append.md`（末尾追加）。
 /// - `context`：**首轮 user 消息**（可用技能清单 / 工作区目录不存在提示），空串表示不发该消息。
 ///
 /// 工具清单**不进**任何文字段：模型经请求的 tools 字段（function call schema）原生获知。
@@ -3065,7 +3047,7 @@ pub async fn build_system_prompt(
     // 模式定义只解析一次：提示词模板与记忆库的**模式层**目录都从它推出（模式容器），
     // 不在两处各扫一遍模式目录。
     let definition = mode.definition(cwd);
-    let template = mode_template(cwd, mode, definition.as_ref());
+    let template = mode_template(definition.as_ref());
     let system = render_template(cwd, &template, model_identity, definition.as_ref());
     let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
     (system, context)
@@ -3236,7 +3218,7 @@ pub fn build_system_text(
     model_identity: Option<&crate::settings::ModelIdentity>,
 ) -> String {
     let definition = mode.definition(cwd);
-    let template = mode_template(cwd, mode, definition.as_ref());
+    let template = mode_template(definition.as_ref());
     render_template(cwd, &template, model_identity, definition.as_ref())
 }
 
@@ -3262,39 +3244,18 @@ pub async fn build_system_prompt_with_override(
     let definition = mode.definition(cwd);
     let template = match system_override {
         Some(t) => t.to_string(),
-        None => mode_template(cwd, mode, definition.as_ref()),
+        None => mode_template(definition.as_ref()),
     };
     let system = render_template(cwd, &template, model_identity, definition.as_ref());
     let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
     (system, context)
 }
 
-/// 取该模式的提示词模板。
+/// 取该模式的提示词模板：模式定义正文就是完整 system，宿主不再前置或追加任何身份段。
 ///
-/// 默认模式支持外部身份文件（`.coder/system.md` / `.pi/system.md` / 全局兜底）作为**模板前置内容**，
-/// 以及 `.coder/system_append.md` 等作为**末尾追加**——向后兼容旧的「自定义身份」用法；
-/// 其它模式一律使用其自身定义（内置 `resources/prompt/mode/*.md` 或工作区 `.md` 正文）。
 /// `definition` 由调用方传入（同一次组装只解析一次模式定义，避免重复扫模式目录）。
-fn mode_template(
-    cwd: &str,
-    mode: &crate::run_mode::RunMode,
-    definition: Option<&crate::modes::Mode>,
-) -> String {
-    let prompt = definition.map(|m| m.prompt.clone()).unwrap_or_default();
-    if !matches!(mode, crate::run_mode::RunMode::Default) {
-        return prompt;
-    }
-    let mut out = String::new();
-    if let Some(identity) = crate::identity::load(cwd) {
-        out.push_str(identity.trim());
-        out.push_str("\n\n");
-    }
-    out.push_str(&prompt);
-    if let Some(append) = crate::identity::load_append(cwd) {
-        out.push_str("\n\n");
-        out.push_str(append.trim());
-    }
-    out
+fn mode_template(definition: Option<&crate::modes::Mode>) -> String {
+    definition.map(|m| m.prompt.clone()).unwrap_or_default()
 }
 
 mod chat_event;

@@ -13,8 +13,6 @@
 //! <数据目录>/modes/       运行模式定义目录（容器布局：每个模式一个 <名>/mode.md；项目级 .coder/modes/ 覆盖同名）
 //! <数据目录>/rules/       全局规则（与工作区 .coder/rules/ 同一套 frontmatter，项目级同名覆盖它）
 //! <数据目录>/memory/      全局记忆库（跨工作区的事实缓存；只注入介绍行，正文按需 read_file）
-//! <数据目录>/system.md        全局默认身份文件
-//! <数据目录>/system_append.md 全局追加指令文件
 //! <数据目录>/autopilot/   无人值守产物
 //! <数据目录>/model_catalog.json  models.dev 模型目录缓存（整体覆盖写）
 //! ```
@@ -24,8 +22,6 @@
 //!
 //! ```text
 //! <项目根>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局）
-//! <项目根>/.coder/system.md         项目级身份（优先级最高的身份载体）
-//! <项目根>/.pi/system.md            项目级身份（pi 兼容，`.coder/system.md` 缺失时兜底）
 //! <项目根>/.coder/rules/            项目级规则
 //! <项目根>/.coder/memory/           工作区记忆（**可能每会话重建**，见 `crate::memory`）
 //! <项目根>/.coder/modes/            项目级模式定义（容器布局 <名>/mode.md，覆盖同名全局）
@@ -143,21 +139,8 @@ pub fn project_dir() -> PathBuf {
 
 /// 项目级配置目录名（相对项目根）：`.coder`。
 ///
-/// 项目级配置（MCP / 身份 / 规则等）统一置于 `<项目根>/.coder/` 下。
+/// 项目级配置（MCP / 规则等）统一置于 `<项目根>/.coder/` 下。
 pub const PROJECT_CONFIG_DIR: &str = ".coder";
-
-/// 全局默认身份文件（`<数据目录>/system.md`），作为项目级 `.coder/system.md`（优先）与
-/// `.pi/system.md`（pi 兼容兜底）之后的最后兜底。
-pub fn system_identity_path() -> PathBuf {
-    data_dir().join("system.md")
-}
-
-/// 全局追加指令文件（`<数据目录>/system_append.md`），作为项目级
-/// `.coder/system_append.md`（优先）与 `.pi/system_append.md`（pi 兼容兜底）之后的最后兜底
-/// （默认模式下拼在模板正文最末尾，见 `agent::mode_template`）。
-pub fn system_append_path() -> PathBuf {
-    data_dir().join("system_append.md")
-}
 
 /// 全局子代理定义目录（`<数据目录>/agents`）。
 pub fn agents_dir() -> PathBuf {
