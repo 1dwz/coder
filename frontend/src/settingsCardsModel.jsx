@@ -17,6 +17,7 @@ import {
   FOLLOW_VALUE,
   KIND_CHAT,
   KIND_SUBAGENT,
+  duplicateModelIds,
   modelOptions,
   purposeRows,
   sourceLabel,
@@ -34,6 +35,7 @@ import {
   maxOutputChoice,
   catalogSummary,
   httpWarning,
+  upstreamHost,
   wizardProblems,
   stepProblems,
   usageByModel,
@@ -344,9 +346,18 @@ function MaxOutputField({ model, onChange }) {
 ///   填过就不动」是需求原话；
 /// - **`ready=false` 与「查不到」分开说**：目录还没就绪时说「还没就绪」，而不是让用户
 ///   以为上游没有这个模型。
+///
+/// **候选列表必须可收起，且默认收着**（2026-10-21 实测）：目录里一个 id 常匹配 5~6 条
+/// （`deepseek-v4.1-flash` 实测 6 条），`.cat-list` 最高 220px，而弹窗首屏只有约 830px。
+/// 打开「修改」时控件会按已填 Model ID 预查一次目录，于是**用户一进来先看到一长串候选，
+/// 真正要改的上下文窗口 / 最大输出 / 能力 / 思考强度全被推到折叠线以下**
+/// （实测 modal scrollHeight 1368 / clientHeight 831）。收起状态下这里只留一行摘要，
+/// 而「刷新目录」「候选 N 条」仍在头部可见，不会有「有候选却不知道」的情况。
 function ModelIdField({
   model,
   catalog,
+  catalogOpen,
+  onCatalogToggle,
   onCatalogQuery,
   onCatalogPick,
   onCatalogReload,
@@ -378,6 +389,16 @@ function ModelIdField({
           <span className="cat-note">更新于 {c.updatedAt}</span>
         )}
         <span className="spacer" />
+        {results.length > 0 && (
+          <button
+            type="button"
+            className="btn small"
+            title={catalogOpen ? '收起候选，腾出空间给下面的字段' : '展开候选列表'}
+            onClick={onCatalogToggle}
+          >
+            {catalogOpen ? `收起候选（${results.length}）` : `候选 ${results.length} 条`}
+          </button>
+        )}
         <button type="button" className="btn small" onClick={onCatalogReload} disabled={!!c.loading}>
           刷新目录
         </button>
@@ -388,7 +409,7 @@ function ModelIdField({
           网关的私有 id 不在其中）。
         </p>
       )}
-      {results.length > 0 && (
+      {results.length > 0 && catalogOpen && (
         <div className="cat-list">
           {results.map((e) => (
             <button
@@ -434,17 +455,23 @@ function BaseUrlField({ value, placeholder, onChange }) {
 /// 卡里**不再有可展开的表单**：编辑与新建共用同一个弹窗（见 `ModelDialog`）。
 /// 一屏里同时存在「内联展开的编辑表单」与「弹窗里的新建向导」时，同一个字段
 /// 在两处排布不同、按钮位置也不同 —— 用户得记住两套。
+///
+/// `dupIds` 是「在列表里出现多次的 Model ID」（`duplicateModelIds`）。命中时卡头多画一段
+/// 上游主机——本机实测有两个 `deepseek-v4.1-flash`，只差网关端口，不画出地址时两行一模一样，
+/// 用户点「修改」前无法确认改的是哪一个。
 function ModelCard({
   model,
   index,
   isDefault,
   usage,
   thinking,
+  dupIds,
   onEdit,
   onDelete,
 }) {
   const sum = modelSummary(model, usage, thinking)
   const refs = sum.refs
+  const host = dupIds?.has?.(String(model?.model || '').trim()) ? upstreamHost(model?.base_url) : ''
   return (
     <div className={`model-card ${isDefault ? 'active' : ''} ${sum.usable ? '' : 'disabled'}`}>
       <div className="model-head">
@@ -452,6 +479,11 @@ function ModelCard({
         <span className="mh-model" title={model.model || ''}>
           {sum.id}
         </span>
+        {host && (
+          <span className="mh-host" title={`上游地址：${model.base_url}`}>
+            {host}
+          </span>
+        )}
         {isDefault && <span className="active-tag">默认</span>}
         {refs.length > 0 && (
           <span className="mh-refs" title={refs.join('、')}>
@@ -496,6 +528,8 @@ function ModelCard({
 /// • 所有输入都改**弹窗自己的草稿**，点「保存修改」才写回——中途关掉等于没发生；
 /// • 「设为默认」放在弹窗底部：它改的是用途绑定（`llm_active`），而弹窗正好知道「这个模型是谁」。
 ///   **删除不放这里**：模型卡上已有「删除」（带引用数），再给一个入口只会让人挑一个点。
+///
+/// `catalogOpen` 是候选列表的展开态（由调用方持有，两个弹窗共用）。
 export function ModelDialog({
   draft,
   index,
@@ -504,6 +538,8 @@ export function ModelDialog({
   isDefault,
   refs,
   catalog,
+  catalogOpen,
+  onCatalogToggle,
   onChange,
   onCatalogQuery,
   onCatalogPick,
@@ -560,6 +596,8 @@ export function ModelDialog({
             <ModelIdField
               model={draft}
               catalog={catalog}
+              catalogOpen={catalogOpen}
+              onCatalogToggle={onCatalogToggle}
               onCatalogQuery={onCatalogQuery}
               onCatalogPick={onCatalogPick}
               onCatalogReload={onCatalogReload}
@@ -620,6 +658,8 @@ export function ModelWizard({
   options,
   catalog,
   onChange,
+  catalogOpen,
+  onCatalogToggle,
   onCatalogQuery,
   onCatalogPick,
   onCatalogReload,
@@ -679,6 +719,8 @@ export function ModelWizard({
             <ModelIdField
               model={draft}
               catalog={catalog}
+              catalogOpen={catalogOpen}
+              onCatalogToggle={onCatalogToggle}
               onCatalogQuery={onCatalogQuery}
               onCatalogPick={onCatalogPick}
               onCatalogReload={onCatalogReload}
@@ -743,6 +785,7 @@ export function ModelWizard({
 /// 一屏能并排看到全部模型的名称、Model ID、引用数与思考徽标。
 export function ModelLibraryList({ models, rows, thinking, defaultName, onEdit, onDelete }) {
   const usage = usageByModel(rows)
+  const dupIds = duplicateModelIds(models)
   if ((models || []).length === 0) {
     return <p className="hint">（还没有模型。点右上角「＋ 添加模型」开始。）</p>
   }
@@ -756,6 +799,7 @@ export function ModelLibraryList({ models, rows, thinking, defaultName, onEdit, 
           isDefault={m.name === defaultName}
           usage={usage}
           thinking={thinking}
+          dupIds={dupIds}
           onEdit={onEdit}
           onDelete={onDelete}
         />

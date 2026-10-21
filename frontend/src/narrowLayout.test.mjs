@@ -201,6 +201,39 @@ t('模型卡头部 .model-head 必须在所有宽度允许换行（否则「删�
   )
 })
 
+t('模型弹窗：动作条常驻可见，正文独占滚动（否则「保存修改」被挤出可视区）', () => {
+  // 实测缺陷（2026-10-21，1440×900）：`.modal.wizard` 整份是滚动容器
+  // （`max-height:88vh; overflow-y:auto`），「修改模型」弹窗实测 scrollHeight 1368 /
+  // clientHeight 831 —— 「取消 / 设为默认 / 保存修改」全在折叠线以下。改完上下文窗口或
+  // 思考强度后要往下滚才找得到保存，而滚动过程中没有任何迹象表明下面还有按钮。
+  //
+  // 修法：弹窗变 flex 列、正文独占滚动、动作条 `flex:none`。三条声明互相依赖：
+  // 只给 `.wizard-body` 加 `overflow-y:auto` 而不给 `min-height:0`，flex 子项默认
+  // `min-height:auto` 会被内容撑高，于是它根本不滚、整个弹窗又溢出（与 `.settings-main`
+  // 处同一条教训）。
+  // 反向对照：删掉 `.wizard-body` 的 `min-height: 0` → 本条即红。
+  const modal = block('.modal.wizard')
+  assert.ok(/display:\s*flex/.test(modal), '前提变了：.modal.wizard 不再是 flex 列，此守卫要重新评估')
+  assert.ok(/flex-direction:\s*column/.test(modal), '.modal.wizard 必须是纵向 flex 列')
+  assert.doesNotMatch(
+    modal,
+    /overflow-y:\s*auto/,
+    '弹窗本身不得再滚动：滚动交给 .wizard-body，否则动作条会跟着内容滚出可视区',
+  )
+  const body = block('.wizard-body')
+  assert.ok(/overflow-y:\s*auto/.test(body), '.wizard-body 是唯一滚动区')
+  assert.ok(
+    /min-height:\s*0/.test(body),
+    '.wizard-body 必须 min-height:0：flex 子项默认 min-height:auto 会被内容撑高，' +
+      '于是它不滚、整个弹窗再次溢出（动作条又被挤出去）。',
+  )
+  const foot = block('.wizard-foot')
+  assert.ok(
+    /flex:\s*none/.test(foot),
+    '.wizard-foot 必须 flex:none：可收缩时它会被正文挤扁，「保存修改」被压出可视区。',
+  )
+})
+
 t('目标条首行：操作按钮组不可收缩，摘要负责让位（窄屏按钮始终可点）', () => {
   // Trae 样式目标条首行：靶心 + 标题 + 摘要 + 4 个图标按钮（编辑/停止/删除/展开）。
   // 窄屏上唯一可牺牲的是摘要（省略号）；按钮组若可收缩会被挤出卡片右端，被 .main 的

@@ -228,4 +228,38 @@ t('编辑弹窗的回调必须全部接上（漏一个就是「点了没反应�
   }
 })
 
+t('模型目录候选列表默认收起，且必须能收起（否则盖住要改的字段）', () => {
+  // 实测缺陷（2026-10-21，1440×900）：「修改模型」弹窗打开时会按已填 Model ID 预查一次
+  // 目录，`deepseek-v4.1-flash` 实测匹配 6 条候选；`.cat-list` 最高 220px，而弹窗首屏
+  // 只有约 830px。于是用户一进来先看到一长串候选，真正要改的上下文窗口 / 最大输出 /
+  // 能力 / 思考强度全被推到折叠线以下（modal scrollHeight 1368 / clientHeight 831）。
+  //
+  // 判据：候选列表的渲染受 `catalogOpen` 控制，且两处入口（新建 / 修改）打开时都置 false。
+  // 反向对照：把 `results.length > 0 && catalogOpen` 改回 `results.length > 0` → 本条即红。
+  assert.match(
+    CARDS,
+    /results\.length > 0 && catalogOpen/,
+    '候选列表必须受展开态控制：无条件渲染时它会一直占着首屏',
+  )
+  assert.match(CARDS, /onCatalogToggle/, '必须给出收起/展开入口（否则收起后没法再打开）')
+  // 只能有一个「展开态」来源：两个弹窗都从 props 接 catalogOpen，不得各存一份 state。
+  for (const fn of ['ModelDialog', 'ModelWizard']) {
+    assert.match(CARDS, new RegExp(`export function ${fn}\\(`), `前提变了：${fn} 不存在`)
+  }
+  assert.equal(
+    (CARDS.match(/useState/g) || []).length,
+    0,
+    '模型卡/弹窗是纯受控组件：不得自带 useState（展开态由 App 持有）',
+  )
+  // 两处打开动作都必须复位为收起
+  const opens = ['openModelDialog', 'startAddModel'].map((n) => body(n))
+  for (const [i, name] of ['openModelDialog', 'startAddModel'].entries()) {
+    assert.match(
+      opens[i],
+      /setCatalogOpen\(false\)/,
+      `${name} 必须把候选列表复位为收起：否则上一次弹窗的展开态会被带进来`,
+    )
+  }
+})
+
 await runCases(cases)

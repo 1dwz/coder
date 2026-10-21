@@ -49,6 +49,33 @@ export function purposeHint(purpose) {
   return '只对这一个子代理类型生效，优先于「子代理默认模型」。'
 }
 
+/// 上游地址的「主机」部分（`host:port`），用于在模型卡上区分同名模型。
+///
+/// 为什么需要它：本机实测存在两个 `deepseek-v4.1-flash`，唯一区别是网关端口
+/// （`127.0.0.1:3002` 与 `127.0.0.1:3099`）。卡上只画「名称 + Model ID」时两行完全一样，
+/// 用户无法指出「我要改的是哪一个」——而网关地址恰恰是它们唯一的区别。
+///
+/// 只去掉协议与路径，保留端口：端口正是这类「同一模型、两个中转」配置里唯一有区分度的部分。
+export function upstreamHost(baseUrl) {
+  const raw = String(baseUrl || '').trim()
+  if (!raw) return ''
+  return raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split('/')[0]
+}
+
+/// 在列表里出现多次的 Model ID（`Set`，元素为 `model` 字段的原值）。
+///
+/// 判据是**逐字相等**，不做大小写归一：`GLM-5.3` 与 `glm-5.3` 是两个上游 id，
+/// 归一比较会把「其实是两个不同模型」误判成重名、进而给两张卡都加上地址。
+export function duplicateModelIds(models) {
+  const seen = new Map()
+  for (const m of Array.isArray(models) ? models : []) {
+    const id = String(m?.model || '').trim()
+    if (!id) continue
+    seen.set(id, (seen.get(id) || 0) + 1)
+  }
+  return new Set([...seen].filter(([, n]) => n > 1).map(([id]) => id))
+}
+
 /// 某用途的下拉可选项：全部可用模型 + 「跟随上一层」占位。
 ///
 /// 「不可用」（Base URL 为空）的模型**仍然列出**：用户可能正在编辑它。

@@ -26,6 +26,7 @@ import {
   draftFromSettings,
   SETTINGS_GROUPS, settingsItem, filterSettingsGroups,
   effectiveModel, navBadgeCount,
+  duplicateModelIds, upstreamHost,
 } from './settingsModel.js'
 
 import { runCases } from './testRunner.mjs'
@@ -731,6 +732,37 @@ t('模型下拉：列全部模型并标注未启用，但不隐藏它们', () =>
   assert.equal(opts[0].usable, true)
   assert.equal(opts[1].usable, false, '未启用的仍要列出（用户可能正在编辑它）')
   assert.equal(opts[2].label, '（未命名模型）')
+})
+
+// 本机实测（2026-10-21）：模型库里有两条 `deepseek-v4.1-flash`，唯一区别是网关端口
+// （127.0.0.1:3002 与 127.0.0.1:3099）。卡上只画「名称 + Model ID」时两行逐字相同，
+// 用户点「修改」前无法确认自己点的是哪一个 —— 而地址正是它们唯一的区别。
+t('同名 Model ID 只能靠上游主机区分：必须把 host:port 带出来', () => {
+  assert.equal(upstreamHost('http://127.0.0.1:3099/v1'), '127.0.0.1:3099')
+  assert.equal(upstreamHost('https://api.example.com/v1/'), 'api.example.com', '无端口时只留主机')
+  assert.equal(upstreamHost('  http://a:1/v1  '), 'a:1', '两侧空白要忽略')
+  assert.equal(upstreamHost(''), '')
+  assert.equal(upstreamHost(null), '')
+  assert.equal(upstreamHost(undefined), '')
+  // 路径里带 scheme 的畸形值不得让整段日志被当成主机（split('/') 已兜住）
+  assert.equal(upstreamHost('127.0.0.1:3099/v1'), '127.0.0.1:3099', '没写协议时也要能取')
+})
+
+t('重名判据：逐字相等才算重名，大小写不同视为两个模型', () => {
+  const list = [
+    model('A', 'http://a:1/v1', { model: 'deepseek-v4.1-flash' }),
+    model('B', 'http://a:2/v1', { model: 'deepseek-v4.1-flash' }),
+    model('C', 'http://a:1/v1', { model: 'GLM-5.3' }),
+    model('D', 'http://a:1/v1', { model: 'glm-5.3' }),
+  ]
+  const dup = duplicateModelIds(list)
+  assert.ok(dup.has('deepseek-v4.1-flash'), '两条同名必须被识别')
+  assert.ok(!dup.has('GLM-5.3'), '只有一条 GLM-5.3（大写）')
+  assert.ok(!dup.has('glm-5.3'), '大小写不同是两个上游 id，不得当成重名')
+  // 退化输入不得抛错（列表可能还没拉到）
+  assert.equal(duplicateModelIds(null).size, 0)
+  assert.equal(duplicateModelIds([]).size, 0)
+  assert.equal(duplicateModelIds([{ name: 'X' }]).size, 0, 'Model ID 为空的不参与判定')
 })
 
 // ---------------- ⑨ 设置 → 绑定草稿（唯一消费者是用途绑定区的「当前值」） ----------------

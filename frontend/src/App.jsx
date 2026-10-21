@@ -312,6 +312,14 @@ export default function App() {
   // 目录查询的**请求序号**：输入框逐字符触发查询时，先发的可能后到；
   // 只认最后一次发出的那个响应，否则列表会闪回上一个关键词的结果。
   const catalogSeqRef = useRef(0)
+  // 候选列表的展开态：两个弹窗共用（同一时刻只开一个）。
+  //
+  // **默认收起**（2026-10-21 实测）：目录里一个 id 常匹配 5~6 条，`.cat-list` 最高 220px，
+  // 而弹窗首屏只有约 830px；打开「修改」时还会按已填 Model ID 预查一次目录，于是
+  // 真正要改的上下文窗口 / 最大输出 / 能力 / 思考强度全被推到折叠线以下
+  // （实测 `.modal.wizard` scrollHeight 1368 / clientHeight 831）。
+  // 收起时头部仍显示「候选 N 条」，不会有「有候选却不知道」。
+  const [catalogOpen, setCatalogOpen] = useState(false)
   // 目录自动填写过哪些字段、各是多少（`settingsModel::catalogAutoMark` 的记账）。
   //
   // 存在的理由：Model ID 逐字符输入，而一个 id 的真前缀常是**另一个真实 id**
@@ -2984,6 +2992,8 @@ export default function App() {
     const m = (settings?.llm_models || [])[i]
     if (!m) return
     setModelDialog({ index: i, draft: { ...m } })
+    // 候选列表收起来：预查会带回 5~6 条候选，展开着就盖住了要改的那几项能力字段。
+    setCatalogOpen(false)
     // 草稿来自**已保存的配置**：里面的值一律当作用户定过的，不算「目录写的」。
     // 记账清空 ⇒ 后续目录填充只补真空字段，不会去「纠正」一个已保存的值。
     catalogAutoRef.current = {}
@@ -3117,6 +3127,7 @@ export default function App() {
     setAddWizard({ step: 1, draft: emptyModel() })
     // 新模型还没有 Model ID：清掉上一次弹窗留下的候选，避免「打开就看到别人的结果」。
     queryCatalog('')
+    setCatalogOpen(false)
     // 新草稿从空开始：上一个弹窗留下的「目录写过哪些字段」记账必须一并清掉，
     // 否则会把「上个模型的目录值」当成「本草稿里的目录值」去允许覆盖。
     catalogAutoRef.current = {}
@@ -3732,6 +3743,8 @@ export default function App() {
           models={settings?.llm_models || []}
           options={settings?.thinking}
           catalog={catalogQuery}
+          catalogOpen={catalogOpen}
+          onCatalogToggle={() => setCatalogOpen((v) => !v)}
           onChange={patchWizardDraft}
           onCatalogQuery={queryCatalog}
           onCatalogPick={pickCatalogEntry}
@@ -3753,6 +3766,8 @@ export default function App() {
           isDefault={modelDialog.draft.name === defaultModelName}
           refs={refsOfModel(modelDialog.draft.name)}
           catalog={catalogQuery}
+          catalogOpen={catalogOpen}
+          onCatalogToggle={() => setCatalogOpen((v) => !v)}
           onChange={patchModelDialog}
           onCatalogQuery={queryCatalog}
           onCatalogPick={pickCatalogEntry}
