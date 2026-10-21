@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs'
 import {
   CONCLUSION_CLASS_NAMES, UNSAFE_STYLE_PROPS, unwrapCodeFence,
   isSuccessfulFinish, stripUnsafeStyleProps, findCollapsibleLiveTextIndexes,
-  isTruncatedHtml, CONCLUSION_TOOLS, isConclusionTool, conclusionBodyOf,
+  isTruncatedHtml, CONCLUSION_TOOLS, isConclusionTool, conclusionBodyOf, truncatedOf,
 } from './finishCard.js'
 import { GOAL_TOOL } from './goalCard.js'
 
@@ -289,7 +289,11 @@ t('void 元素与自闭合标签不参与配平（否则每张正常卡片都会
   assert.equal(isTruncatedHtml('<span />'), false)
 })
 
-t('未闭合标签判为截断（这就是被 MAX_SUMMARY_CHARS 切掉尾部时的形状）', () => {
+t('未闭合标签判为「结构不完整」（真截断时也是这个形状，但成因不同）', () => {
+  // 注意：本函数只回答「标签是否配平」，**不**回答「是否被后端截断」。
+  // 后者由 `truncatedOf` 读后端字段判定（见下方那一组用例）。
+  // 早期标题写作「判为截断」，导致组件把两者混用、把 3.4KB 的正常卡片
+  // 说成「超过后端长度上限」——2026-10-21 实测修掉。
   assert.equal(isTruncatedHtml('<div><p>hi'), true)
   assert.equal(isTruncatedHtml('<section><div class="fcon-h">A</div><p>截断在'), true)
   // 被截断在最典型的位置：一张 fcon-section 里刚写到一半
@@ -367,11 +371,81 @@ t('raw-text 元素（pre/code）的内容整段跳过，不参与配平', () => 
   assert.equal(isTruncatedHtml('<div><pre>a < b</div>'), true)
 })
 
+t('后端两个 finish 工具都产出 truncated 字段（前端判据的跨语言契约）', () => {
+  // 为什么需要这条：`truncated` 是前端「已截断」提示的**唯一**依据（见 `truncatedOf`）。
+  // 后端若把它改名或漏在某一路径上，前端会静默退回「未截断」——症状是
+  // 「真被砍了尾部却只说『标签未闭合、内容未丢失』」，比误报更难发现。
+  // 做法与上面 `ok`/`finished` 的守卫同源：解析 Rust 源码，不靠人工同步。
+  assert.match(
+    FINISH_RS,
+    /"truncated":\s*parsed\.truncated/,
+    'finish.rs::execute 的成功返回必须带 truncated 字段',
+  )
+  const GOAL_RS = readFileSync(new URL('../../crates/app/src/goal/mod.rs', import.meta.url), 'utf8')
+  assert.match(
+    GOAL_RS,
+    /"truncated":\s*report\.truncated/,
+    'goal::execute_finish 的成功返回必须带 truncated 字段',
+  )
+  // 两个工具共用同一套截断实现：`parse_report` 必须经 finish 模块，不得各写一份。
+  assert.match(
+    GOAL_RS,
+    /crate::finish::parse_summary/,
+    'goal::parse_report 必须复用 finish 的截断实现（否则两份报告的上限会漂移）',
+  )
+})
+
 t('正文里写 `</div>` 举例不算截断（多余的闭合标签）', () => {
   assert.equal(isTruncatedHtml('<div>举例：</div></p>'), false)
   // 真正被字符切掉尾部的形状仍必须红
   assert.equal(isTruncatedHtml('<div><p>x'), true)
   assert.equal(isTruncatedHtml('<div class="fcon-section"><p>写到一半'), true)
+})
+
+console.log('\nfinishCard: 「真被截断」与「模型少写结束标签」必须是两条判据')
+
+// 为什么必须分开（2026-10-21 真实会话实测的误报，本次修的缺陷）：
+// 旧实现只有一个 `isTruncatedHtml` 布尔值，而组件把它的 true 一律渲染成
+// 「摘要超过后端长度上限，尾部内容已被截断」。实测 5 张 3.3~3.6KB 的卡片
+// （后端上限 8000，远未触发）全部命中该布尔值，于是每一张都被说成「超过上限」。
+//
+// 两者是**独立成因**：
+//   - 真截断：后端按 MAX_SUMMARY_CHARS 砍了尾部 → 内容确实少了；
+//   - 标签不闭合：模型少写结束标签 → 内容一个字都没丢，浏览器容错补全。
+// 实测取证：对那 5 份真实 summary 跑 marked.parse，正文逐字比对 4 份全部 lost=0。
+//
+// 判据分工（唯一实现）：
+//   `truncatedOf(result)` 读后端给的 `truncated` 字段 —— 「内容少了」的权威事实；
+//   `isTruncatedHtml(body)` 只看标签配平 —— 「结构不完整」的可观测事实。
+// 组件据两者组合出三种提示，**不得**用后者去断言前者。
+t('truncatedOf 只认后端给的 truncated 字段（不在前端猜上限）', () => {
+  // 后端真实成功形状（finish::execute）里的两种取值
+  assert.equal(truncatedOf(JSON.stringify({ ok: true, finished: true, summary: 'x', truncated: false })), false)
+  assert.equal(truncatedOf(JSON.stringify({ ok: true, finished: true, summary: 'x', truncated: true })), true)
+  // finish_goal 的同源字段（goal::execute_finish）
+  assert.equal(truncatedOf(JSON.stringify({ ok: true, finished: true, goal: true, report: 'x', truncated: true })), true)
+})
+
+t('truncatedOf 对缺失/异常形状一律 false（旧记录按未截断处理）', () => {
+  // 旧记录没有这个键：按未截断处理是安全的一侧——它们的正文本来就完整，
+  // 且「标签未闭合」另有独立提示兜底，不会变成「什么都不提示」。
+  for (const v of [
+    JSON.stringify({ ok: true, finished: true, summary: 'x' }),
+    JSON.stringify({ ok: true, finished: true, summary: 'x', truncated: 'yes' }),
+    JSON.stringify({ ok: true, finished: true, summary: 'x', truncated: 1 }),
+    null, undefined, '', 'not json', '{"ok":true,"finished"',
+  ]) {
+    assert.equal(truncatedOf(v), false, `${JSON.stringify(v)} 不该被认作已截断`)
+  }
+})
+
+t('标签不闭合但未超限：判为「结构不完整」而不是「被截断」', () => {
+  // 真实缺陷的形状：32 个 <div> 只关了 30 个，长度 3454 字符（上限 8000）
+  const real = '<div class="fcon-section"><div class="fcon-h">结论</div><p>正文</p></div></p>'
+    + '<div class="fcon-section"><div class="fcon-h">删了什么</div><table><tr><td>x</td></tr></table>'
+  assert.equal(isTruncatedHtml(real), true, '结构确实不完整')
+  // 但后端说没截断 → 前端不得声称「超过长度上限」
+  assert.equal(truncatedOf(JSON.stringify({ ok: true, finished: true, summary: real, truncated: false })), false)
 })
 
 t('空值与无标签文本不算截断（纯文本走 Markdown 兜底）', () => {

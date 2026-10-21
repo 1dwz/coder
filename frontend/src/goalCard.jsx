@@ -225,15 +225,20 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
 
 /// 目标报告正文：与 finish_task 的结论卡同一套 HTML 渲染与截断提示。
 /// （格式契约同源，见后端 `goal::report_format_contract`。）
+///
+/// 这里**没有**后端给的 `truncated` 标记：`goal.report` 是落库后的正文
+/// （`goal::execute_finish` 存的是已截断的 `report.text`），截断与否的原始读数
+/// 没有随它一起存。因此本组件只能报告「标签未闭合」这一可观测事实，
+/// **不得**把它说成「超过后端长度上限」——那是另一件事，且需要后端标记才能判定。
 function GoalReport({ report }) {
   const body = unwrapCodeFence(report || '')
   if (!body.trim()) return null
-  const clipped = isTruncatedHtml(body)
+  const unbalanced = isTruncatedHtml(body)
   return (
     <div className="gb-report">
-      {clipped && (
+      {unbalanced && (
         <div className="fcon-note fcon-warn">
-          报告超过后端长度上限，尾部内容已被截断。
+          正文末尾有未闭合的 HTML 标签（模型少写了结束标签），<strong>内容未丢失</strong>——浏览器已自动补全，下方即全文。
         </div>
       )}
       <Markdown text={body} styleGuard />

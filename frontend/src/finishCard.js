@@ -59,6 +59,24 @@ export function conclusionBodyOf(toolName, result) {
   return unwrapCodeFence(raw).trim()
 }
 
+/// 取结论卡结果的**真截断标记**：后端是否真的砍掉了尾部内容。
+///
+/// 这是「已截断」这一事实的**唯一取值处**（与 `conclusionBodyOf` 并列）：
+/// 后端 `finish::execute` / `goal::execute_finish` 在结果里带 `truncated`，
+/// 前端不得按长度自己猜——那需要复制 `MAX_SUMMARY_CHARS`，而复制出的第二份实现
+/// 正是 2026-10-21 那个误报的来源（3.4KB 的卡片被说成「超过后端长度上限」）。
+///
+/// 旧记录（本字段引入之前）没有这个键：按「未截断」处理。这是安全的一侧——
+/// 旧记录的正文本来就完整，且标签不闭合的情形另有「标签未闭合」提示兜底。
+///
+/// @param {string|object|null|undefined} result 工具结果（JSON 文本或对象）
+/// @returns {boolean} true = 后端确实截断过
+export function truncatedOf(result) {
+  const v = typeof result === 'string' ? parseJson(result) : result
+  if (!v || typeof v !== 'object') return false
+  return v.truncated === true
+}
+
 /// 结论卡的**预定义类名词表**（前端侧清单）。
 ///
 /// 与 `styles.css` 的 `.conclusion-body .fcon-*`、`finish.rs` description 里的列举三方一致。

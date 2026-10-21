@@ -10,7 +10,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { parseChangeSets, summarize, diffLines, compactDiff } from './toolDiff.js'
 import { parseJson, fmtDuration } from './format.js'
-import { unwrapCodeFence, isSuccessfulFinish, isTruncatedHtml } from './finishCard.js'
+import { unwrapCodeFence, isSuccessfulFinish, isTruncatedHtml, truncatedOf } from './finishCard.js'
 import { parseExternalToolName } from './blocks.js'
 import { CodeBlock, Markdown } from './markdown.jsx'
 import { answerAsk, reviewGoalDraft, getActiveRun, subscribeRun } from './api.js'
@@ -539,30 +539,49 @@ function PlanCard({ args, result, running }) {
 ///      （长路径 / 宽表 / `white-space: pre` 的长代码），超出部分直接消失且没有任何提示。
 ///      现在卡片只在**头部圆角**处收口，正文容器自己横向滚动（见 `styles.css`）。
 ///   2. 摘要被后端按字符数截断（`finish.rs::MAX_SUMMARY_CHARS`）时 HTML 标签不闭合，
-///      渲染出的 DOM 会丢尾部整块。这里在**渲染前**检测未闭合/被截断的 HTML 并给出显式提示，
+///      渲染出的 DOM 会丢尾部整块。这里在**渲染前**检测并给出显式提示，
 ///      而不是让用户对着一张「少了一截」的卡猜原因。
 ///   3. 超长卡片（实测 1500+ px）会把整条会话流高度吃掉；超过视口 70% 时正文内部滚动，
 ///      头部固定可见，结论不再因为「要一直往下翻」而显得不完整。
-function FinishCard({ summary, duration }) {
+///
+/// **「标签不闭合」不等于「被后端截断」**（2026-10-21 实测修掉的误报）：
+/// 这是两种独立成因，必须分开说，否则用户会被指向错误的修法——
+/// - 后端截断：宿主按 `MAX_SUMMARY_CHARS` 砍了尾部，`truncated` 标记为真（后端权威给出）；
+/// - 模型少写结束标签：内容一个字都没丢，浏览器会容错补全。
+///   实测 5 张 3.3~3.6KB 的卡片（远低于 8000 上限）全部命中这一条，
+///   却被旧文案说成「超过后端长度上限」；对同一批卡片跑 `marked.parse` 后
+///   逐字比对正文，**4 份全部 lost=0**。
+///
+/// 因此判据只读后端给的 `truncated`（见 `finish::execute`），不在前端复制那个常量——
+/// 复制一份就是「同一个事实两处实现」，必然漂移。
+function FinishCard({ summary, duration, truncated = false }) {
   const [open, setOpen] = useState(true)
   // 围栏剥壳只在渲染前做一次：模型把结论包进 ```html … ``` 时，
   // 不剥就会把源码当代码块渲染（与「观感更好」正好相反）。
   const body = unwrapCodeFence(summary || '')
   if (!body.trim()) return null
-  const clipped = isTruncatedHtml(body)
+  const unbalanced = isTruncatedHtml(body)
   return (
     <div className={`conclusion-card${open ? '' : ' collapsed'}`}>
       <div className="conclusion-head" onClick={() => setOpen((v) => !v)}>
         <span className="ico">✓</span>
         <span className="label">任务结论</span>
-        {clipped && <span className="trunc-badge" title="摘要超过后端上限，尾部已被截断">已截断</span>}
+        {truncated && <span className="trunc-badge" title="摘要超过后端上限，尾部已被截断">已截断</span>}
+        {!truncated && unbalanced && (
+          <span className="trunc-badge" title="正文末尾有未闭合的 HTML 标签，内容未丢失（浏览器会补全）">标签未闭合</span>
+        )}
         {duration != null && <span className="meta">{fmtDuration(duration)}</span>}
         <span className="chev"><IcoChevron /></span>
       </div>
       <div className="conclusion-body">
-        {clipped && (
+        {truncated && (
           <div className="fcon-note fcon-warn">
-            摘要超过后端长度上限，尾部内容已被截断（末尾 HTML 标签不闭合）。完整结论请让模型分段输出，或写入文件后用 read_file 查看。
+            摘要超过后端长度上限，尾部内容已被截断。完整结论请让模型分段输出，或写入文件后用 read_file 查看。
+          </div>
+        )}
+        {!truncated && unbalanced && (
+          <div className="fcon-note fcon-warn">
+            正文末尾有未闭合的 HTML 标签（模型少写了结束标签），<strong>内容未丢失</strong>——浏览器已自动补全，下方即全文。
           </div>
         )}
         <Markdown text={body} styleGuard />
@@ -577,18 +596,24 @@ function FinishCard({ summary, duration }) {
 /// 这里讲「长期目标达成」。正文同为 HTML（后端 `goal::report_format_contract` 的契约），
 /// 因此复用同一套 `unwrapCodeFence` + `isTruncatedHtml` + `Markdown styleGuard` 渲染与
 /// 截断提示——两份报告格式契约相同，渲染逻辑必须同源，否则「一处支持、另一处丢样式」。
-function GoalConclusionCard({ report, duration, outcome = 'complete', meta = null }) {
+///
+/// `truncated` 与 FinishCard 同源（后端 `goal::execute_finish` 给出）：区分「真被截断」
+/// 与「模型少写结束标签」，理由见 FinishCard 的说明。
+function GoalConclusionCard({ report, duration, outcome = 'complete', meta = null, truncated = false }) {
   const [open, setOpen] = useState(true)
   const blocked = outcome === 'blocked'
   const body = unwrapCodeFence(report || '')
   if (!body.trim()) return null
-  const clipped = isTruncatedHtml(body)
+  const unbalanced = isTruncatedHtml(body)
   return (
     <div className={`conclusion-card goal-conclusion${blocked ? ' blocked' : ''}${open ? '' : ' collapsed'}`}>
       <div className="conclusion-head" onClick={() => setOpen((v) => !v)}>
         <span className="ico">★</span>
         <span className="label">{blocked ? blockedCardSubtitle(meta) : '目标达成'}</span>
-        {clipped && <span className="trunc-badge" title="报告超过后端上限，尾部已被截断">已截断</span>}
+        {truncated && <span className="trunc-badge" title="报告超过后端上限，尾部已被截断">已截断</span>}
+        {!truncated && unbalanced && (
+          <span className="trunc-badge" title="正文末尾有未闭合的 HTML 标签，内容未丢失（浏览器会补全）">标签未闭合</span>
+        )}
         {duration != null && <span className="meta">{fmtDuration(duration)}</span>}
         <span className="chev"><IcoChevron /></span>
       </div>
@@ -598,9 +623,14 @@ function GoalConclusionCard({ report, duration, outcome = 'complete', meta = nul
             模型本轮无法推进（未到连续 3 次的终止条件，目标已自动续跑并要求换做法）。
           </div>
         )}
-        {clipped && (
+        {truncated && (
           <div className="fcon-note fcon-warn">
-            报告超过后端长度上限，尾部内容已被截断（末尾 HTML 标签不闭合）。完整报告请让模型分段输出，或写入文件后用 read_file 查看。
+            报告超过后端长度上限，尾部内容已被截断。完整报告请让模型分段输出，或写入文件后用 read_file 查看。
+          </div>
+        )}
+        {!truncated && unbalanced && (
+          <div className="fcon-note fcon-warn">
+            正文末尾有未闭合的 HTML 标签（模型少写了结束标签），<strong>内容未丢失</strong>——浏览器已自动补全，下方即全文。
           </div>
         )}
         <Markdown text={body} styleGuard />
@@ -1025,13 +1055,13 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
     const summary = typeof args.summary === 'string' ? args.summary : ''
     return (
       <div className="tool finish-tool">
-        <FinishCard summary={summary} duration={duration} />
+        <FinishCard summary={summary} duration={duration} truncated={truncatedOf(msg.tool_result)} />
       </div>
     )
   }
   // 目标结论卡：成功的 finish_goal 按 outcome 渲染——complete=「目标达成」，
   // blocked=「阻塞报告（第 n/3 次，目标继续）」（report 与 finish_task 的 summary 同为
-  // HTML，复用 FinishCard 的渲染与截断提示）。outcome 以后端工具结果为准（结果比参数
+  // HTML，复用同一套渲染与截断提示）。outcome 以后端工具结果为准（结果比参数
   // 多带 blocked_count/blocked_limit）；解析不到时按 complete（兼容旧记录）。
   if (msg.tool_name === GOAL_TOOL && isSuccessfulFinish(msg.tool_result)) {
     const report = typeof args.report === 'string' ? args.report : ''
@@ -1040,7 +1070,8 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
     const outcome = meta?.outcome === 'blocked' ? 'blocked' : 'complete'
     return (
       <div className="tool finish-tool">
-        <GoalConclusionCard report={report} duration={duration} outcome={outcome} meta={meta} />
+        <GoalConclusionCard report={report} duration={duration} outcome={outcome} meta={meta}
+          truncated={truncatedOf(msg.tool_result)} />
       </div>
     )
   }

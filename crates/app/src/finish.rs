@@ -59,6 +59,10 @@ pub fn tool_def() -> common::ToolDef {
                       fcon-warn / fcon-err）；fcon-note 提示块（可加 fcon-warn / fcon-err）；\
                       fcon-list 配 fcon-li 紧凑清单；fcon-file 文件路径；fcon-grid 两栏；fcon-mono 等宽。\
                       表格用标准 <table>（已有样式）。\
+                      **必须闭合每一个标签**：漏写 </div> / </p> 会让卡片末尾结构残缺\
+                      （浏览器虽会容错补全、内容不会丢，但界面会提示「标签未闭合」）。\
+                      不要把块级元素（如 fcon-section 的 <div>）嵌在 <p> 里面——\
+                      那在 HTML 里是非法嵌套，必须用 </p> 先收尾。\
                       不要写 <style> / <script> / <link> / <iframe>；\
                       不要用 position / top / left / inset / z-index / float / transform 等\
                       会脱离卡片布局的属性（写了会被剥掉）。\
@@ -77,15 +81,37 @@ pub fn tool_def_def() -> common::ToolDef {
 }
 
 /// 解析并校验参数。成功时返回截断后的摘要（可空）。
+///
+/// `truncated` 是「后端确实砍掉了尾部内容」的**唯一事实源**。前端据此区分两种
+/// 「HTML 看起来不完整」的情形，二者成因不同、用户该做的事也不同：
+/// - `truncated: true`：宿主按 `MAX_SUMMARY_CHARS` 砍了，内容真的少了；
+/// - `truncated: false` 但标签仍不配平：模型自己少写了结束标签（实测高频），
+///   内容一个字都没丢，浏览器会容错补全。
+///
+/// 为什么必须由后端给标记而不是前端按长度猜：前端拿不到权威上限（那是本模块的常量），
+/// 复制一份到前端就是「同一个事实两处实现」，必然漂移——而漂移的症状正是本次修的
+/// 那个误报：5 张 3.4KB 的卡片（远低于 8000）被说成「超过后端长度上限」。
 pub fn execute(args: &Value) -> Value {
     match parse_summary(args) {
-        Ok(summary) => json!({"ok": true, "finished": true, "summary": summary}),
+        Ok(parsed) => json!({
+            "ok": true,
+            "finished": true,
+            "summary": parsed.text,
+            "truncated": parsed.truncated,
+        }),
         Err(e) => json!({"ok": false, "error": e}),
     }
 }
 
+/// `parse_summary` 的产物：截断后的正文 + 是否真的发生过截断。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSummary {
+    pub text: String,
+    pub truncated: bool,
+}
+
 /// 抽出摘要：缺省 / null / 非字符串都视为空串；超长截断。
-pub fn parse_summary(args: &Value) -> Result<String, String> {
+pub fn parse_summary(args: &Value) -> Result<ParsedSummary, String> {
     let raw = match args.get("summary") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.as_str(),
@@ -93,9 +119,15 @@ pub fn parse_summary(args: &Value) -> Result<String, String> {
     };
     let trimmed = raw.trim();
     if trimmed.chars().count() <= MAX_SUMMARY_CHARS {
-        return Ok(trimmed.to_string());
+        return Ok(ParsedSummary {
+            text: trimmed.to_string(),
+            truncated: false,
+        });
     }
-    Ok(truncate_at_boundary(trimmed))
+    Ok(ParsedSummary {
+        text: truncate_at_boundary(trimmed),
+        truncated: true,
+    })
 }
 
 /// 把超长摘要截到**合法 HTML 前缀**。
@@ -220,9 +252,15 @@ mod tests {
 
     #[test]
     fn 缺省摘要视为空() {
-        assert_eq!(parse_summary(&json!({})).unwrap(), "");
-        assert_eq!(parse_summary(&json!({"summary": null})).unwrap(), "");
-        assert_eq!(parse_summary(&json!({"summary": "  hi  "})).unwrap(), "hi");
+        for (args, want) in [
+            (json!({}), ""),
+            (json!({"summary": null}), ""),
+            (json!({"summary": "  hi  "}), "hi"),
+        ] {
+            let out = parse_summary(&args).unwrap();
+            assert_eq!(out.text, want);
+            assert!(!out.truncated, "未超限的摘要不得被标记为已截断");
+        }
     }
 
     #[test]
@@ -235,8 +273,12 @@ mod tests {
     fn 超长摘要截断() {
         let huge = "中".repeat(MAX_SUMMARY_CHARS + 10);
         let out = parse_summary(&json!({"summary": huge})).unwrap();
-        assert_eq!(out.chars().count(), MAX_SUMMARY_CHARS);
-        assert!(!out.contains('\u{FFFD}'));
+        assert_eq!(out.text.chars().count(), MAX_SUMMARY_CHARS);
+        assert!(!out.text.contains('\u{FFFD}'));
+        assert!(
+            out.truncated,
+            "超限必须标记为已截断（前端据此区分两种不完整成因）"
+        );
     }
 
     /// 超长摘要必须截成**结构合法**的 HTML 前缀。
@@ -261,18 +303,18 @@ mod tests {
 
         let out = parse_summary(&json!({ "summary": raw })).unwrap();
         assert!(
-            out.chars().count() <= MAX_SUMMARY_CHARS,
+            out.text.chars().count() <= MAX_SUMMARY_CHARS,
             "截断后仍必须在上限内，实际 {}",
-            out.chars().count()
+            out.text.chars().count()
         );
         // 关键断言：标签必须配平（把结果交给与前端同源的检查逻辑）
         assert!(
-            balanced_prefix(&out).is_some(),
+            balanced_prefix(&out.text).is_some(),
             "截断结果必须是可配平的合法前缀，实际:\n{}",
-            &out[out.len().saturating_sub(120)..]
+            &out.text[out.text.len().saturating_sub(120)..]
         );
         // 切断的是尾部（第二节的标记不该出现），而不是开头
-        assert!(out.starts_with("<div class=\"fcon-section\">"));
+        assert!(out.text.starts_with("<div class=\"fcon-section\">"));
     }
 
     /// 回退不得突破上限：补出的结束标签也要算在预算内。
@@ -282,9 +324,9 @@ mod tests {
         let raw = format!("{deep}{}", "x".repeat(MAX_SUMMARY_CHARS));
         let out = parse_summary(&json!({ "summary": raw })).unwrap();
         assert!(
-            out.chars().count() <= MAX_SUMMARY_CHARS,
+            out.text.chars().count() <= MAX_SUMMARY_CHARS,
             "上限被突破：{}",
-            out.chars().count()
+            out.text.chars().count()
         );
     }
 
@@ -293,14 +335,54 @@ mod tests {
     fn 纯文本超限按字符截断() {
         let raw = "中".repeat(MAX_SUMMARY_CHARS + 100);
         let out = parse_summary(&json!({ "summary": raw })).unwrap();
-        assert_eq!(out.chars().count(), MAX_SUMMARY_CHARS);
+        assert_eq!(out.text.chars().count(), MAX_SUMMARY_CHARS);
     }
 
     /// 短于一行的 summary 一个字都不能动（截断逻辑不得误伤正常卡片）。
     #[test]
     fn 未超限的摘要原样返回() {
         let raw = "<div class=\"fcon-section\"><p>正常规模</p></div>";
-        assert_eq!(parse_summary(&json!({ "summary": raw })).unwrap(), raw);
+        let out = parse_summary(&json!({ "summary": raw })).unwrap();
+        assert_eq!(out.text, raw);
+        // 本次修的误报就出在这一条：3.4KB 的正常卡片被前端说成「超过后端长度上限」。
+        // `truncated=false` 是「内容一个字都没少」的权威读数。
+        assert!(!out.truncated, "未超限不得标记为已截断");
+    }
+
+    /// `truncated` 必须真的区分「砍了」与「没砍」——这是前端两条提示的唯一依据。
+    ///
+    /// 为什么必须测：前端拿它决定说「已截断」还是「标签未闭合、内容未丢失」。
+    /// 若恒为 false，真被砍掉尾部的卡片会被说成「内容未丢失」（比误报更难发现）；
+    /// 若恒为 true，正常卡片又会被说成「超过上限」（本次修的误报）。
+    ///
+    /// 反向对照（已实测会红）：把 `parse_summary` 的 `truncated: true` 改成 `false`，
+    /// 本用例第一条断言即红。
+    #[test]
+    fn 截断标记真的区分两种情形() {
+        // 未超限 → false
+        let short = parse_summary(&json!({ "summary": "<p>短</p>" })).unwrap();
+        assert!(!short.truncated, "未超限不得标记为已截断");
+        assert_eq!(short.text, "<p>短</p>");
+
+        // 超限 → true
+        let huge =
+            parse_summary(&json!({ "summary": "中".repeat(MAX_SUMMARY_CHARS + 1) })).unwrap();
+        assert!(huge.truncated, "超限必须标记为已截断");
+
+        // 边界：恰好等于上限 → 未截断（判据是 `<=`，不是 `<`）
+        let exact = "中".repeat(MAX_SUMMARY_CHARS);
+        let out = parse_summary(&json!({ "summary": exact })).unwrap();
+        assert!(
+            !out.truncated,
+            "恰好等于上限时一个字都没丢，不得标记为已截断"
+        );
+        assert_eq!(out.text.chars().count(), MAX_SUMMARY_CHARS);
+
+        // 工具结果里必须真的带出这个字段（前端 `truncatedOf` 读的就是它）
+        let res = execute(&json!({ "summary": "中".repeat(MAX_SUMMARY_CHARS + 1) }));
+        assert_eq!(res["truncated"], true);
+        let res = execute(&json!({ "summary": "<p>短</p>" }));
+        assert_eq!(res["truncated"], false);
     }
 
     /// 工具专属规则（原「### 结束任务」）已下沉到本工具 description。

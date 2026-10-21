@@ -744,6 +744,9 @@ fn report_format_contract() -> String {
      var(--err)/var(--panel)/var(--border) 等）；另有一套预定义类名：fcon-section 配 \
      fcon-h 分节、fcon-kpis 配 fcon-kpi、fcon-badge 徽标、fcon-note 提示块、fcon-list \
      紧凑清单、fcon-file 文件路径、fcon-grid 两栏、fcon-mono 等宽。\
+     **必须闭合每一个标签**：漏写 </div> / </p> 会让卡片末尾结构残缺\
+     （浏览器虽会容错补全、内容不会丢，但界面会提示「标签未闭合」）；\
+     不要把块级元素嵌在 <p> 里面。\
      不要写 <style>/<script>/<link>/<iframe>，不要用 position/float/transform 等\
      脱离卡片布局的属性。结构建议：一句话结论 → 交付了什么（关键指标与证据）→ \
      未验证项与假设 → 后续建议。"
@@ -2007,11 +2010,11 @@ pub fn tool_def_def() -> common::ToolDef {
 
 /// 抽出 `report`：缺省 / null / 非字符串都视为空串；超长按**合法 HTML 前缀**截断。
 ///
-/// 不直接复用 [`crate::finish::parse_summary`]：后者读的是 `summary` 字段名，
+/// 不直接复用 [`crate::finish::parse_summary`] 的**取字段**部分：后者读的是 `summary` 字段名，
 /// 而 finish_goal 的参数是 `report`——字段名是工具契约的一部分（模型按 schema 传参），
 /// 读错字段会把整篇报告当成空串（正是本条测试钉住的缺陷）。截断逻辑则共用
 /// finish 模块的实现：两份报告同为 HTML 结论卡，配额与边界处理必须同源。
-fn parse_report(args: &serde_json::Value) -> Result<String, String> {
+fn parse_report(args: &serde_json::Value) -> Result<crate::finish::ParsedSummary, String> {
     let raw = match args.get("report") {
         None | Some(serde_json::Value::Null) => "",
         Some(serde_json::Value::String(s)) => s.as_str(),
@@ -2019,6 +2022,7 @@ fn parse_report(args: &serde_json::Value) -> Result<String, String> {
     };
     // 借用 finish 的末尾截断：把 report 装进 `summary` 字段喂给它，拿到同一套
     // 「按标签边界截到上限」的行为（避免在 goal 里再写一份等价的 HTML 配平逻辑）。
+    // `truncated` 标记一并带出来，使两个结论卡工具的「真截断」判据同源。
     crate::finish::parse_summary(&serde_json::json!({ "summary": raw }))
 }
 
@@ -2117,7 +2121,7 @@ pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> se
     }
     goal.finish_claimed = 1;
     goal.finish_outcome = Some(outcome.to_string());
-    goal.report = Some(report.clone());
+    goal.report = Some(report.text.clone());
     goal.updated_at = crate::clock::now_rfc3339();
     if let Err(e) = db_save_goal(db, &goal) {
         tracing::error!(goal = %goal.id, "finish_goal 落库失败: {e:#}");
@@ -2134,12 +2138,15 @@ pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> se
     );
     // `goal: true` 是与 finish_task 结果的区分标记（agent 循环据此走目标收尾路径）；
     // outcome/blocked 字段供前端结论卡区分「目标达成」与「受阻报告（第 n/3 次）」。
+    // `truncated` 与 finish_task 同源（见 `finish::execute`）：它回答「后端是否真的砍掉了
+    // 尾部内容」，前端据此区分「已截断」与「模型少写结束标签」两种不同成因。
     serde_json::json!({
         "ok": true,
         "finished": true,
         "goal": true,
         "outcome": outcome,
-        "report": report,
+        "report": report.text,
+        "truncated": report.truncated,
         "blocked_count": goal.blocked_count,
         "blocked_limit": MAX_CONSECUTIVE_BLOCKED,
     })
