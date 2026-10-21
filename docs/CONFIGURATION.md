@@ -359,7 +359,7 @@ system 消息 =
 | --- | --- |
 | `prompt/mode/{default,minimal,plan}.md` | 三个内置模式的**提示词**（角色声明 + 模式专属规则；`modes::builtin` 取为 `Mode::prompt`） |
 | `prompt/agent/{general,explore}.md` | 两个内置子代理类型的**提示词**（角色 + 类型专属规则） |
-| `rules/working-principles.md` | 内置规则：通用行事准则与动作安全（`inject: full`，所有模式共享） |
+| `rules/working-principles.md` | 内置规则：通用行事准则、动作安全与版本控制（`inject: full`，所有模式共享） |
 | `rules/engineering-facts.md` | 内置规则：工程事实现行值（`inject: full`，所有模式共享） |
 | `rules/tool-discipline.md` | 内置规则：跨工具调用纪律（`inject: full`） |
 | `rules/rule-maintenance.md` | 内置规则：规则与记忆维护纪律（`inject: full`） |

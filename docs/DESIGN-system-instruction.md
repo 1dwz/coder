@@ -231,14 +231,25 @@ system 全文与首轮上下文。它与运行**同源**——直接调 `agent::
 | 从记忆给人建议前：记忆点名文件路径就查文件在不在；点名函数或标志就搜一下；用户要据此行动时必须先核实；「记忆说 X 存在」不等于「X 现在存在」；记忆里的仓库状态快照是冻结的，问最近或当前状态就用 `git log` 或读代码 | 采纳 | `rules/rule-maintenance.md`「怎么用」——查路径、搜符号、冻结快照用 `git log` 或读代码 |
 | 记忆与 plan、task 的分工：要对齐非平凡实现方案用 plan 不用记忆；方案变了更新 plan；要把本次对话拆成步骤或跟踪进度用 task 不用记忆 | 改造 | `rules/rule-maintenance.md`「记忆不承担过程状态」+ `prompt/mode/default.md`「多步才上计划」 |
 
-### 9. 环境与上下文（原文 `# Environment`、`# Context management`）
+### 9. Git 提交与 PR（原文 `# Committing changes with git`、`# Creating pull requests`）
+
+| 参考条款（转述） | 处置 | 落点 / 理由 |
+|---|---|---|
+| 只在用户要求时提交；不清楚就先问；不擅自 push | 采纳 | `rules/working-principles.md` 版本控制——所有能跑命令的模式共享 |
+| 提交前并行看 `git status` / `git diff` / `git log`，再拟提交信息 | 采纳 | `rules/working-principles.md` 版本控制 |
+| 只暂存相关文件（不用 `git add -A`），核对暂存内容，不提交密钥 | 采纳 | `rules/working-principles.md` 版本控制 + 动作安全「暂存与提交前核对含了什么」 |
+| 提交信息聚焦为什么；新建提交而不是 amend；hook 失败先修再新建提交 | 采纳 | `rules/working-principles.md` 版本控制 |
+| PR 流程：建分支、`push -u`、`gh pr create`，返回 PR URL | 采纳 | `rules/working-principles.md` 版本控制 |
+| 不更新 git config；不跳过 hooks / 签名；不强推主分支 | 采纳 | `rules/working-principles.md` 版本控制 |
+
+### 10. 环境与上下文（原文 `# Environment`、`# Context management`）
 
 | 参考条款（转述） | 处置 | 落点 / 理由 |
 |---|---|---|
 | 在 system 里给出工作目录、是否 git 仓库、平台、OS 版本、架构、shell、Node 版本 | 部分已有 | `prompt_render::env_text` 已给工作目录 + 平台 + 架构 + 模型事实。**其余不采纳**：改 `env_text` 属于改装配代码（本轮边界），且 git 仓库 / shell / 运行时版本一条命令就能查到，塞进 system 每轮都要付费 |
 | 对话变长时系统会自动摘要压缩，摘要与剩余上下文进下一个窗口，因此不必提前收尾或半途交接 | 不采纳 | 与 `prompt/mode/default.md`「收尾交出可接续的结论」冲突：本仓的压缩会重建可见消息，长期目标还会跨轮续跑，**必须**留下可接续的进度。这条对 Qoder 的运行时成立，对本仓不成立 |
 
-### 10. 桌面壳专有（原文 `# Qoder Desktop instructions`）
+### 11. 桌面壳专有（原文 `# Qoder Desktop instructions`）
 
 | 参考条款（转述） | 处置 | 落点 / 理由 |
 |---|---|---|
@@ -260,6 +271,7 @@ system 全文与首轮上下文。它与运行**同源**——直接调 `agent::
 8. 门禁：行为族清单做成 Rust 断言（空工作区成立），反向对照实测四个载体各删一条均会报红。
 9. 收口：全门禁 → 构建 → 线上 preview 逐字比对 → 同步规则与文档 → 清空全部「待落」。
 10. 指令通道收敛：删除身份 / 追加指令旧通道与旧扁平模式布局迁移，system 只剩「模式模板 + 规则 + 记忆索引」。
+11. Git 工作流：提交/PR 纪律与动作安全一起下沉共享规则，所有能跑命令的模式同尺。
 
 ## 验证
 
