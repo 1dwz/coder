@@ -65,8 +65,9 @@ export function NewSessionModal({ open, onClose, onOpenDirPicker, onNewWorkspace
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <h3>新建任务</h3>
         {/* 这里必须说清工作区**不管什么**：界面原先写「即执行隔离边界」，
-            而 `tools/fs` 明确「不做路径沙箱限制」、`run_command` 以服务器进程身份执行任意命令
-            （文档 §1.5）。这句话会让人放心把服务开到局域网，所以按实际语义写。 */}
+            而 `tools/fs` 的 `resolve_path` 从不做越界判定、`run_command` 以服务器进程身份执行
+            任意命令（文档 §1.5）。可选的写路径限制（`write_sandbox`）只管两个内置写工具、
+            缺省关闭，不足以让这句话变成真的。 */}
         <p className="hint" style={{ marginTop: 0 }}>
           选择任务的工作区：它是相对路径的基准与命令的起始目录，
           <strong>不是沙箱</strong> —— 绝对路径和 run_command 仍能读写该进程有权访问的任何位置。

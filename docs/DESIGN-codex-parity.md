@@ -16,7 +16,7 @@
 | 机制 | codex 语义（含关键常量） | 本仓现状（文件:行号） | 差距 | 结论 | 落点工作项 |
 | --- | --- | --- | --- | --- | --- |
 | ① 工具审批策略 approval policy | 四档：untrusted / on-request（**缺省**）/ granular / never。granular 的 5 个子开关语义反直觉：`true` 才允许弹审批，`false` **自动拒绝**（用户看不到）。apply_patch 在 on-request 下「全部写入落在可写路径内 且 沙箱可用 ⇒ 自动批准」，只有越界才问人；untrusted 下**无条件问人**（连上面那条快速通道都跳过，源码里作者自己留了 TODO 怀疑这是错的）。codex 侧 `codex-rs/protocol/src/protocol.rs:1097-1120`、`codex-rs/core/src/safety.rs:67-125` | 没有工具调用审批门。全仓只有两个阻塞式交互工具：`ask_user_question`（`ask.rs:41`，等待上限 `ANSWER_TIMEOUT_SECS`=1800 秒于 `ask.rs:69`，同时挂起上限 `MAX_PENDING_ASKS`=64 于 `ask.rs:76`）与目标草稿 `submit_goal_draft`（`goal/draft.rs:49`，`REVIEW_TIMEOUT_SECS`=180 秒且**超时自动批准**，`goal/draft.rs:64`）。模式层只有能力闸：`MUTATING_TOOLS` 名单（`run_mode.rs:289`）判「能不能做」，判不了「问不问人」 | 无档位概念、无 per-call 判决、无「越界才问」的判据；破坏性动作（删库、强推、批量删文件）没有任何确认门槛，全靠提示词纪律 | 没有 | B1 |
-| ② sandbox mode（可写路径 + 网络默认） | 三档：read-only（**缺省**）/ workspace-write / danger-full-access。workspace-write 的可写根 = cwd + 额外 writable_roots + 默认把 `$TMPDIR` 与 `/tmp` 计入（各有一个 exclude 开关），而 `.git` / `.agents` / `.codex` / `.aws` 四个元数据名**恒只读**（即使父目录可写）；网络在 read-only 与 workspace-write 下**默认禁用**，必须显式置 true。Windows 上「配了 workspace-write 但 Windows 沙箱未开」**静默降级 read-only**。codex 侧 `codex-rs/protocol/src/protocol.rs:1183-1231`、`codex-rs/protocol/src/permissions.rs:40-43`、`codex-rs/config/src/config_toml.rs:828-841` | 无沙箱，且是写在模块头上的设计决定：`tools/fs/mod.rs:2` 明写「不做路径沙箱限制」。路径解析只有三种分支（绝对路径原样 / Windows 根相对挂 cwd 盘符 / 相对 join cwd），见 `resolve_path`（`tools/fs/mod.rs:110-126`）——**无 canonicalize、无越界判定、无符号链接检查**；四个消费点：`read_file`（`tools/fs/mod.rs:274`）、`write_file`（`:460`）、`list_dir`（`:508`）、`edit_file`（`tools/edit/mod.rs:415`）。`run_command` 无 cwd 参数（cwd 走带外 `ToolContext.cwd`，`tools/mod.rs:42`），唯一校验 `cwd.is_dir()`（`tools/exec/mod.rs:535`） | 三类缺失：① 没有「可写根 / 只读子路径」概念；② 没有越界判定（`..`、符号链接、换盘符全部放行）；③ 只读模式是**能力级**（工具名白名单），不是**路径级**——它禁的是 `write_file` 这个工具，不是「这个目录」 | 没有 | B2 |
+| ② sandbox mode（可写路径 + 网络默认） | 三档：read-only（**缺省**）/ workspace-write / danger-full-access。workspace-write 的可写根 = cwd + 额外 writable_roots + 默认把 `$TMPDIR` 与 `/tmp` 计入（各有一个 exclude 开关），而 `.git` / `.agents` / `.codex` / `.aws` 四个元数据名**恒只读**（即使父目录可写）；网络在 read-only 与 workspace-write 下**默认禁用**，必须显式置 true。Windows 上「配了 workspace-write 但 Windows 沙箱未开」**静默降级 read-only**。codex 侧 `codex-rs/protocol/src/protocol.rs:1183-1231`、`codex-rs/protocol/src/permissions.rs:40-43`、`codex-rs/config/src/config_toml.rs:828-841` | **有可选的写路径限制**（本项已落地）：唯一判定函数 `tools/sandbox.rs::check_write_target`，开关是设置键 `write_sandbox`，取值 `off`（**缺省**，行为与历史逐字一致）/ `workspace`。`workspace` 时 `write_file` / `edit_file` 的**写入目标**必须落在工作区根（会话 cwd）内：相对/根相对路径按 cwd 解析（复用 `resolve_path`）→ 词法归一 `.` / `..` → 对**已存在的最深祖先** `canonicalize` 后拼回不存在的剩余段（拦符号链接 / 目录联接逃逸）→ 与根按 Windows 口径比较（大小写不敏感 **且末层分隔符参与**，避免 `…\ab` 被当成在 `…\a` 内）；越界**拒且磁盘零改动**，文案给出原因 + 解析后的绝对路径 + 允许的根 + 怎么关闭。`read_file` / `list_dir` 读侧仍开放（`tools/fs/mod.rs:115` 的 `resolve_path` 不变）；**`run_command` 不受它约束**——cwd 走带外 `ToolContext`，命令内部可 `cd` 出去或用绝对路径写任意位置，路径校验对它只是假保证，故刻意不收进来 | 仍缺三类：① 没有「只读子路径」（codex 的 `.git` / `.agents` / `.codex` / `.aws` 恒只读）与额外可写根（`writable_roots`）；② 只有「写」这一个轴——read-only / danger-full-access 两档不存在，只读模式仍是**能力级**（工具名白名单，见 `run_mode.rs::MUTATING_TOOLS`）而不是路径级；③ 网络没有任何默认限制（理由见 §2.2）。另注：`workspace` 只管 `write_file` / `edit_file`，**不是**完整 workspace-write 语义，文档与界面都不得称其为沙箱 | 部分有 | B2（写路径限制已落地，见 `docs/CONFIGURATION.md` §1.5；只读子路径 / 额外可写根 / 审批闸仍未做，见 §2.1） |
 | ③ apply_patch | 单工具 `apply_patch`，**FREEFORM**（不裹 JSON），用 Lark 文法下发：Begin Patch / Add File / Delete File / Update File / Move to / @@ / End of File / End Patch；对所有模型**一律宽松解析**。回给模型的是 A/M/D 清单（`Success. Updated the following files:` + 状态字母），**不含 diff 正文**；失败文案 `apply_patch verification failed: {err}`，权限拒绝是 `patch rejected: {reason}`。codex 侧 `codex-rs/core/assets/tools/apply_patch.lark`、`codex-rs/apply-patch/src/lib.rs:337-359` | 两个写工具。`write_file` 整文件覆盖（上限 `MAX_WRITE_BYTES`=2 MiB 于 `tools/fs/mod.rs:439`，原子写 `:466`）；`edit_file` 逐处替换（`path`+`old_string`/`new_string`，或批量 `edits[{oldText,newText,occurrence}]` 与 `files[]`；`fuzzy` 三档 off/auto/aggressive、`dryRun`、`requireAll`）。回给模型只有成败与行号：`✓ edit #{i} → line {N} (exact|fuzzy)`（`tools/edit/mod.rs:543`）、`已写入 {path}（{bytes} 字节）`（`tools/fs/mod.rs:467-471`） | ① 无统一 patch 语法：跨文件改动要逐处拼 old/new，且必须逐字复制原文，老代码迁移代价高；② 无「整份补丁一次校验后原子落盘」——多文件是**逐文件**写，中途失败会部分落盘（只有 `requireAll=true` 才是全或无）；③ 模型侧同样拿不到 diff（与 codex 同，不算差距） | 部分有 | C1 |
 | ④ unified exec | `exec_command` + `write_stdin` 两个工具，**不是持久 shell**：cwd 与 env **不跨命令保留**（`workdir` 缺省取「本回合 cwd」，不是上一条命令的 cwd；env 每次按会话策略重建）。yield 时间窗 250–30000 ms（Windows 先抬到 ≥10000 再夹）；外层后台终端上限默认 300 s；单次输出预算 10000 token、保留缓冲 1 MiB 头尾各半；进程表上限 64 条按「最久未用/已退出」淘汰。`timeout_ms` 在 Rust 结构体里有但**不在下发 schema**，模型无法指定命令超时。codex 侧 `codex-rs/core/src/tools/handlers/shell_spec.rs:41-177`、`codex-rs/core/src/unified_exec/mod.rs:68-77` | 同步 `run_command`（`tools/exec/mod.rs:524`）：下发参数只有 command / timeout_secs / input / env（schema 见 `tools/mod.rs:417-426`），cwd 走带外；超时 `SYNC_DEFAULT_TIMEOUT`=60 秒、`SYNC_HARD_LIMIT`=300 秒（`tools/exec/mod.rs:31-32`）；输出头尾截断 2000 行 / 50 KB，采集上限 `MAX_CAPTURE_BYTES`=8 MiB（`:36-40`）；超时先杀进程树（`kill_tree`，`:213`）。后台 `run_background` 上限 3600 / 86400 秒（`:33-34`） | ① **无同一进程续写 stdin 的会话能力**：`input` 是一次性投喂，交互式程序（y/n 提示、REPL）只能一次给全，否则必然卡到超时；② 无 per-command workdir，临时换目录只能写进命令行（cd 链）；③ 输出预算是行/字节，不是 token | 部分有 | C2 |
 | ⑤ AGENTS.md 发现 | 从**项目根**（向上找 `project_root_markers`，缺省 `.git`）**逐级向下到 cwd** 收集每一层 `AGENTS.md` 并拼接，**不越过项目根**；同目录优先 `AGENTS.override.md`（存在即完全取代同目录那份）；总预算 32 KiB，**超出静默截断**（只有一条 warn 日志）；未受信项目整份跳过；另有 `$CODEX_HOME` 级一份。codex 侧 `codex-rs/core/src/agents_md.rs:1-16`、`:158-170` | 只读**工作区根**一份 `AGENTS.md`（常量 `AGENTS_FILE` 于 `rules/mod.rs:32`，读取 `:131-140`），不解析 frontmatter、恒全量注入。**不向上找项目根、不向下递归子目录、无 override 语义**。另有全局层 `<数据目录>/rules/`（`paths::rules_dir`）与工作区 `.coder/rules/`。上限：单条 64 KiB（`PER_RULE_MAX_BYTES` 于 `rules/mod.rs:34`，截断并置 `truncated` 标志）、总量 256 KiB（`:38`）、条数 50（`:36`） | ① monorepo 子目录的 `AGENTS.md` 不生效（只能靠换工作目录）；② 无 override 覆盖语义；③ 超限处理本仓是「截断 + 结构化标志」，比 codex 的纯静默更好——这条**不是**差距 | 部分有 | D1 |
@@ -44,11 +44,21 @@
 
 **替代方案（组合，缺一个都不算替代）**
 
-1. **路径校验**（B2）：可写根 + 只读子路径 + `..`/符号链接/盘符归一，让「越界写」变成一个**可判定的布尔量**。
-2. **审批闸**（B1）：越界即问人，never 档直接拒绝（对齐 codex 的 on-request/never 语义）。
+1. **路径校验**（B2，**已落地**）：设置键 `write_sandbox`（`off` 缺省 / `workspace`），只约束
+   `write_file` / `edit_file` 的**写入目标**。它产出的判据（可写根 + 越界判定 + 归一与符号链接解析）
+   全在 `tools/sandbox.rs::check_write_target` 一处实现。
+2. **审批闸**（B1）：越界即问人，never 档直接拒绕（对齐 codex 的 on-request/never 语义）——**未做**。
 3. **任务级文件快照与撤销**（已有）：`record_file_snapshot`（`db/snapshots.rs:34`）+ `GET /api/runs/:id/changes` + `POST /api/runs/:id/undo`，把「误改」变成「可发现、可回退」。
 
 组合的边界必须说清：**它把「不可挽回」降级成「可回退」，但不提供真正的隔离**。任何文档与界面都不得声称「已沙箱化」。
+具体到第 1 条，覆盖边界是**部分覆盖**：
+
+| 工具 | `write_sandbox=workspace` 是否约束它 | 为什么 |
+| --- | --- | --- |
+| `write_file` | **是**（写入目标必须在工作区内） | 唯一参数是 `path`，判定结果直接就是落盘路径，校验与执行不可能分叉 |
+| `edit_file` | **是**（同上，含 `files[]` 多文件与 `dryRun`） | 同上 |
+| `read_file` / `list_dir` | 否 | 读保持开放（与 codex workspace-write 一致） |
+| `run_command` / `run_background` | **否（刻意不纳入）** | cwd 来自带外 `ToolContext`；命令内部可 `cd` 出去、用绝对路径、或让脚本写任意位置——对它做路径校验只是**假保证**。这条能力面的约束靠审批闸（未做）与快照撤销 |
 
 **何时该重新评估**
 
@@ -84,7 +94,7 @@
 
 | 序 | 工作项 | 覆盖行 | 前置依赖 | 为什么排在这里 |
 | --- | --- | --- | --- | --- |
-| 1 | B2 路径边界 | ② | 无 | 其它一切的前置。它产出三个判据：可写根、只读子路径、越界判定——B1 的「越界才问」直接吃它，C1 的 patch 落盘也要走它。纯函数级改动、无界面变化，可以独立验证完再动别处 |
+| 1 | B2 路径边界 | ② | 无 | 其它一切的前置。它产出三个判据：可写根、只读子路径、越界判定——B1 的「越界才问」直接吃它，C1 的 patch 落盘也要走它。纯函数级改动、无界面变化，可以独立验证完再动别处。**现状：写路径限制已落地**（`tools/sandbox.rs`，开关 `write_sandbox`，缺省 `off`）；只读子路径与额外可写根仍未做 |
 | 2 | B1 审批闸 | ① | B2 | 没有「可写根」就无从判「越界」，所以必须在 B2 之后；投递通道复用既有的 `ask.rs` 机制（`ask.rs:41`）。它是 C1/C2 的安全前置：给「写文件」「跑命令」加确认门之前，得先有「什么算危险」的判据 |
 | 3 | C1 apply_patch | ③ | B2、B1 | patch 是最需要路径判定与审批的写入口；实现上复用 `edit_file` 的匹配与原子落盘。排在 C2 之前，是因为「写文件」比「跑命令」更容易做到一次校验 + 全或无 |
 | 4 | C2 unified exec | ④ | B1 | 执行任意命令是风险最高的一类动作，先有审批再扩能力（stdin 会话 = 更强的交互能力）。与 C1 无代码依赖，可并行，但排在后面以免 patch 的失败重试语义与长交互进程互相干扰 |

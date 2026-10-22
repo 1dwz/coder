@@ -1,9 +1,11 @@
 // 界面文案的安全断言（静态读源码，不启浏览器）。
 //
 // 为什么值得钉住：界面曾两处写「工作目录即执行隔离边界」，而
-// `tools/fs/mod.rs` 顶部明写「不做路径沙箱限制」、`resolve_path_rules` 单测断言绝对路径
+// `tools/fs/mod.rs` 的 `resolve_path` 从不做越界判定、`resolve_path_rules` 单测又断言绝对路径
 // 原样使用、`run_command` 是 shell。那句话会让人放心把服务开到局域网 ——
 // 文案承诺了一个代码里不存在的安全属性，比少写一句话严重得多。
+// （后来新增了可选的写路径限制 `write_sandbox`，但它只管两个写工具、缺省关闭，
+//  所以这条断言继续有效：写路径可收紧≠工作目录是沙箱。）
 // 这类漂移不会有任何测试变红（文案不是逻辑），所以只能这样钉。
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
@@ -114,7 +116,9 @@ t('定义名输入处的引导必须与后端的白名单口径一致', () => {
 t('文档 §1.5 里有一节写明真正的边界（没有沙箱、口令才是措施）', () => {
   const doc = readFileSync(DOC, 'utf8')
   assert.match(doc, /工作目录\*\*不是\*\*沙箱/, '§1.5 需要那一节')
-  assert.match(doc, /不做路径沙箱限制/, '要指到 tools/fs 的实际行为')
+  // 写路径限制（`write_sandbox`）落地后，这一句改成指「读侧仍不做越界判定」——
+  // 断言本身不删：它守的是「文档必须指到代码的实际行为」，而实际行为换了个落点。
+  assert.match(doc, /`resolve_path` 不做越界判定/, '要指到 tools/fs 的实际行为')
   assert.match(doc, /唯一的安全措施是访问口令/, '别把口令写成多层防御之一')
 })
 

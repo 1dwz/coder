@@ -2114,6 +2114,7 @@ async fn 子代理并发上限保存后立即在闸门生效() {
         goal_ask_timeout_secs: None,
         goal_token_budget: None,
         subagent_max_concurrency: Some(v),
+        write_sandbox: None,
     };
 
     // 合法值：落库 + 闸门同时生效（闸门读数是**唯一判据**，不看设置原值）
@@ -2176,6 +2177,7 @@ async fn 设置写入支持子代理模型且省略即不动() {
             goal_ask_timeout_secs: None,
             goal_token_budget: None,
             subagent_max_concurrency: None,
+            write_sandbox: None,
         }),
     )
     .await;
@@ -2197,6 +2199,7 @@ async fn 设置写入支持子代理模型且省略即不动() {
             goal_ask_timeout_secs: None,
             goal_token_budget: None,
             subagent_max_concurrency: None,
+            write_sandbox: None,
         }),
     )
     .await;
@@ -2222,11 +2225,92 @@ async fn 设置写入支持子代理模型且省略即不动() {
             goal_ask_timeout_secs: None,
             goal_token_budget: None,
             subagent_max_concurrency: None,
+            write_sandbox: None,
         }),
     )
     .await;
     assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
     assert!(crate::subagent_models::load(&state.db).is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 写路径限制的往返：`PUT` 归一后落库，`GET` 回显**生效值**，省略该项则不动它。
+///
+/// 三条都要在：只测「写入后读到新值」时，一个把未知取值原样存进去的实现也能过——而那时
+/// 界面会显示 `WORKSPACE`、工具侧却按 `off` 跑（`WriteSandbox::parse` 只认小写归一后的
+/// `workspace`），是最典型的「配置看着生效了、实际没生效」。
+///
+/// 反向对照：把 `put_settings` 里的归一（`mode.as_str()`）改成原样写 `raw` →
+/// 「乱写被归一成 off」那条即红。
+#[tokio::test]
+async fn 写路径限制设置往返与归一() {
+    let (state, dir) = crate::test_support::state("settings-write-sandbox");
+    let put = |v: Option<&str>| SettingsPut {
+        skills_dir: None,
+        llm_models: None,
+        llm_active: None,
+        subagent_models: None,
+        lan_enabled: None,
+        ask_timeout_secs: None,
+        goal_max_turns: None,
+        goal_resume_turns: None,
+        goal_ask_timeout_secs: None,
+        goal_token_budget: None,
+        subagent_max_concurrency: None,
+        write_sandbox: v.map(str::to_string),
+    };
+    let read = |state: &crate::state::SharedState| crate::tools::sandbox::setting(&state.db);
+
+    // 缺省：off，且 GET 如实回显 off（界面据此显示「不限制」）
+    assert_eq!(read(&state), crate::tools::sandbox::WriteSandbox::Off);
+    let body = crate::test_support::json_body(
+        get_settings(State(state.clone()), Query(SettingsQuery { cwd: None })).await,
+    )
+    .await;
+    assert_eq!(body["write_sandbox"], "off");
+
+    // 正常值
+    let res = put_settings(State(state.clone()), axum::Json(put(Some("workspace")))).await;
+    assert_eq!(res.status(), axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(read(&state), crate::tools::sandbox::WriteSandbox::Workspace);
+
+    // 大小写 / 别名归一（库里只该有两种取值）
+    put_settings(
+        State(state.clone()),
+        axum::Json(put(Some("WORKSPACE-WRITE"))),
+    )
+    .await;
+    assert_eq!(
+        state
+            .db
+            .get_setting(crate::tools::sandbox::SETTING_KEY)
+            .unwrap()
+            .as_deref(),
+        Some("workspace"),
+        "落库值必须是归一后的规范串"
+    );
+
+    // 乱写 → off（宽容口径，与其它设置一致）
+    put_settings(
+        State(state.clone()),
+        axum::Json(put(Some("danger-full-access"))),
+    )
+    .await;
+    assert_eq!(read(&state), crate::tools::sandbox::WriteSandbox::Off);
+
+    // 省略该字段 = 不动它（前端局部保存不该把它重置）
+    put_settings(State(state.clone()), axum::Json(put(Some("workspace")))).await;
+    put_settings(State(state.clone()), axum::Json(put(None))).await;
+    assert_eq!(
+        read(&state),
+        crate::tools::sandbox::WriteSandbox::Workspace,
+        "省略 write_sandbox 必须是「不动」，否则其它分区的保存会静默关掉它"
+    );
+    let body = crate::test_support::json_body(
+        get_settings(State(state.clone()), Query(SettingsQuery { cwd: None })).await,
+    )
+    .await;
+    assert_eq!(body["write_sandbox"], "workspace");
     std::fs::remove_dir_all(&dir).ok();
 }
 

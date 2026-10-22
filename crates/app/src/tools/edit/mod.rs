@@ -1,7 +1,7 @@
 //! Enhanced file editing engine inspired by the pi edit-tool extension.
 //! Supports legacy old_string/new_string and batched, multi-file edits.
 
-use super::{encoding, fs::resolve_path};
+use super::{encoding, sandbox::WriteSandbox};
 use common::{ExecuteResponse, ToolDef};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -408,11 +408,23 @@ struct FileOutcome {
 /// 抽出理由：主循环 `run` 只该负责「遍历文件 + 汇总 + 决定整体文案」，
 /// 而单文件内部有完整的「读→解码→定位→冲突检测→序列化」子流程（约 180 行），
 /// 混在一起会让两层逻辑互相湮没。**不改动任何行为**，只是边界重划。
-async fn apply_file(cwd: &Path, f: &F, opt: &Opt) -> FileOutcome {
+async fn apply_file(cwd: &Path, sandbox: WriteSandbox, f: &F, opt: &Opt) -> FileOutcome {
     let mut lines: Vec<String> = Vec::new();
     let mut applied = 0usize;
     let mut failed = 0usize;
-    let path = resolve_path(cwd, &f.path);
+    // 这里的失败必须走 `failed` 计数而不是“整个 run 直接返回”：批量/多文件一次调用里
+    // 一个越界目标不该把其它文件也连带拒掉（与「逐条编辑独立成败」同一口径）。
+    let path = match super::sandbox::check_write_target(sandbox, cwd, &f.path) {
+        Ok(p) => p,
+        Err(e) => {
+            return FileOutcome {
+                report: format!("\n── {} ──\n✗ {}", f.path, e),
+                pending: None,
+                applied: 0,
+                failed: f.edits.len(),
+            }
+        }
+    };
     let raw = match tokio::fs::read(&path).await {
         Ok(x) => x,
         Err(e) => {
@@ -617,7 +629,7 @@ async fn apply_file(cwd: &Path, f: &F, opt: &Opt) -> FileOutcome {
     }
 }
 
-pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
+pub async fn run(cwd: &Path, sandbox: WriteSandbox, args: &Value) -> ExecuteResponse {
     let (files, opt) = match parse(args) {
         Ok(x) => x,
         Err(e) => return ExecuteResponse::err(e),
@@ -627,7 +639,7 @@ pub async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
     let mut total_apply = 0;
     let mut pending_writes: Vec<(PathBuf, Vec<u8>, usize)> = Vec::new();
     for f in &files {
-        let out = apply_file(cwd, f, &opt).await;
+        let out = apply_file(cwd, sandbox, f, &opt).await;
         total_apply += out.applied;
         total_fail += out.failed;
         if let Some(p) = out.pending {

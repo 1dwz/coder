@@ -70,6 +70,26 @@ export function SettingsGeneral({
                 </span>
               </label>
 
+              {/* 写路径限制：只约束 write_file / edit_file 的**写入目标**。
+                  说明必须写清它不是沙箱（run_command 与读侧不受约束），否则这句会让人
+                  以为整台机器被围起来了——`uiCopy.test.mjs` 对「沙箱」一词有否定式断言。 */}
+              <label>写路径限制</label>
+              <select
+                className="purpose-select"
+                value={settings.write_sandbox || 'off'}
+                onChange={(e) => putSettingsNow({ write_sandbox: e.target.value })}
+              >
+                <option value="off">off（不限制，默认）</option>
+                <option value="workspace">workspace（只允许写工作区内）</option>
+              </select>
+              <p className="hint">
+                选 <b>workspace</b> 时 <code>write_file</code> / <code>edit_file</code> 的写入目标
+                必须落在当前任务的工作区目录内，越界会被拒绝（拒绝信息里会给出解析后的绝对路径）。
+                <b>它不是沙箱</b>：<code>read_file</code> / <code>list_dir</code> 仍可读任意路径，
+                <code>run_command</code> 也不受它约束（命令内部能写任何位置）；要回退改动的损失，
+                用任务级的文件快照撤销。
+              </p>
+
               {/* 局域网开关同样是「改了就落盘」：`LanCard` 把新值交给 onPatch，
                   这里写本地读数（开关不能等防抖或失焦）并立即 PUT。 */}
               <LanCard

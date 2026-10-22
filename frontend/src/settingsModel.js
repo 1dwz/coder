@@ -939,8 +939,8 @@ export const SETTINGS_GROUPS = [
         key: 'general',
         ico: '⚙',
         label: '常规',
-        desc: '外观主题、技能目录与局域网访问口令。',
-        keywords: 'general 常规 外观 主题 theme dark light 暗色 亮色 深色 浅色 明暗 跟随系统 技能 skills 目录 dir 局域网 lan 口令 token 访问 手机',
+        desc: '外观主题、技能目录、写路径限制与局域网访问口令。',
+        keywords: 'general 常规 外观 主题 theme dark light 暗色 亮色 深色 浅色 明暗 跟随系统 技能 skills 目录 dir 局域网 lan 口令 token 访问 手机 写路径 sandbox 沙箱 write workspace 写入 越界 限制',
       },
       {
         key: 'goal',

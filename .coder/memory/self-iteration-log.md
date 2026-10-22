@@ -37,6 +37,7 @@ description: 自迭代日志
 | 数据库 schema / 回收 | `database-schema.md` |
 | 数据丢失取证 | `数据库丢失取证.md` |
 | 局域网对外访问 / 访问口令 | `局域网访问鉴权.md` |
+| 写路径限制（`write_sandbox`，可选 workspace 语义 / 只管两个写工具） | `写路径限制.md` |
 | 运行模式 / 模式系统 / 只读回退（plan） | `运行模式与只读门禁.md` |
 | 工具注册表 / 执行流水线 / 声明式 preset（施工图） | `docs/DESIGN-tool-registry-and-presets.md`（历史记录，其项目级那一道已随项目级工具开关删除） |
 | 模式设置页 / 模式 tools 白名单（已取代项目级工具开关） | `模式设置与工具白名单.md` |

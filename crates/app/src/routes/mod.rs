@@ -872,6 +872,10 @@ struct SettingsDto {
     /// 设置可能被手改成 200 而闸门已钳到 64，界面必须显示**真正生效**的那个数）。
     #[serde(default)]
     subagent_max_concurrency: usize,
+    /// 写路径限制档位（`off` / `workspace`，缺省 `off`）。只约束 `write_file` / `edit_file`
+    /// 的**写入目标**；`read_file` / `list_dir` / `run_command` 不受它约束。
+    #[serde(default)]
+    write_sandbox: String,
 }
 
 /// 一个「模型用途」的视图行。
@@ -1123,6 +1127,11 @@ async fn get_settings(
         // 报**闸门实际生效值**（不是设置原值）：手改成 200 时闸门已钳到 64，
         // 界面显示原值会让人以为 200 生效了。
         subagent_max_concurrency: crate::subagent::global_gate_stats().0,
+        // 同样报**归一后的生效值**：手写成 `WORKSPACE` / 乱写时工具侧按 off 跑，
+        // 界面若原样回显那个串，用户会以为限制开着。
+        write_sandbox: crate::tools::sandbox::setting(&state.db)
+            .as_str()
+            .to_string(),
     })
     .into_response()
 }
@@ -1299,6 +1308,12 @@ struct SettingsPut {
     /// 而不是只在启动读一次的配置。
     #[serde(default)]
     subagent_max_concurrency: Option<usize>,
+    /// 写路径限制档位：`off`（缺省）| `workspace`。**只约束写**（`write_file` / `edit_file`）。
+    ///
+    /// 写入后立刻在下一工具轮生效（`execute_tool_round` 每轮读一次设置）。未知取值按
+    /// `sandbox::WriteSandbox::parse` 归一（回落 `off`），不 400 拒收——与其它设置同口径。
+    #[serde(default)]
+    write_sandbox: Option<String>,
 }
 
 async fn put_settings(State(state): State<SharedState>, Json(req): Json<SettingsPut>) -> Response {
@@ -1399,6 +1414,14 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
                 &clamped.to_string(),
             )?;
             crate::subagent::set_global_limit(clamped);
+        }
+        if let Some(raw) = &req.write_sandbox {
+            // 归一后落库（而不是原样存）：库里只该有两种取值，否则「手动改成 WORKSPACE
+            // 看起来像开着、实际按 off 跑」这种半生效状态会一直在。
+            let mode = crate::tools::sandbox::WriteSandbox::parse(raw);
+            state
+                .db
+                .set_setting(crate::tools::sandbox::SETTING_KEY, mode.as_str())?;
         }
         Ok(())
     })();

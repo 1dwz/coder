@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// 历史用例的运行入口：一律按**缺省档**（`WriteSandbox::Off`）跑。
+///
+/// 同名的本地定义会遮蔽 `use super::*` 带进来的那个 `write_file`，因此既有调用点一字不改、
+/// 语义也不变（缺省档必须与改动前逐字一致，这条正是靠它们守住的）；写路径策略的用例单独
+/// 显式传档位。
+async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
+    super::write_file(cwd, WriteSandbox::Off, args).await
+}
+
 #[test]
 fn resolve_path_rules() {
     let base = Path::new("D:/tmp/base");
@@ -317,6 +326,77 @@ async fn list_dir_不存在目录给出错误() {
     assert!(!r.ok, "不存在的目录应报错");
     assert!(r.error.as_deref().unwrap_or("").contains("列目录失败"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 接线：`write_file` 必须把传入的档位真的用上——off 写区外成功、workspace 写区外被拒。
+///
+/// 两条断言必须同时在场：只断言「workspace 拒绝」时，一个**恒拒**的实现也能过（那是把功能
+/// 做没了）；只断言「off 放行」时，一个**恒放行**的实现也能过（那是开关没接上）。
+/// 反向对照：把 `write_file` 里的 `sandbox::check_write_target` 换成恒 `Ok` → 第二条即红。
+#[tokio::test]
+async fn write_file_按档位决定区外写入() {
+    let ws = crate::test_support::fresh_temp_dir("fs-sandbox-ws");
+    let out = crate::test_support::fresh_temp_dir("fs-sandbox-out");
+    let target = out.join("x.txt");
+
+    // off：区外照写（缺省不改变既有工作流）
+    let r = super::write_file(
+        &ws,
+        WriteSandbox::Off,
+        &json!({"path": target, "content": "a"}),
+    )
+    .await;
+    assert!(r.ok, "off 档必须允许写区外: {:?}", r.error);
+    assert!(target.exists());
+    std::fs::remove_file(&target).unwrap();
+
+    // workspace：区外拒、磁盘零改动，文案要给出允许的根
+    let r = super::write_file(
+        &ws,
+        WriteSandbox::Workspace,
+        &json!({"path": target, "content": "a"}),
+    )
+    .await;
+    assert!(!r.ok, "workspace 档必须拒绝写区外");
+    let e = r.error.unwrap_or_default();
+    assert!(e.contains("允许的根"), "拒绝文案要可操作: {e}");
+    assert!(!target.exists(), "被拒后磁盘必须零改动");
+
+    // 对照：同档下区内可写（拒绝不能来自「凡是 write_file 都失败」）
+    let inside = super::write_file(
+        &ws,
+        WriteSandbox::Workspace,
+        &json!({"path": "sub/a.txt", "content": "b"}),
+    )
+    .await;
+    assert!(inside.ok, "区内必须可写: {:?}", inside.error);
+    assert_eq!(std::fs::read_to_string(ws.join("sub/a.txt")).unwrap(), "b");
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+/// 读侧不受档位约束（与 codex workspace-write 一致：可写根只约束写）。
+///
+/// 没有这条，「开了 workspace 之后连读都要在工作区内」这种收紧会有测试变绿——
+/// 它把「读开放」这条设计决定悄悄推翻。
+#[tokio::test]
+async fn 读侧不受写路径档位约束() {
+    let ws = crate::test_support::fresh_temp_dir("fs-sandbox-read");
+    let out = crate::test_support::fresh_temp_dir("fs-sandbox-read-out");
+    std::fs::write(out.join("r.txt"), "outside").unwrap();
+    std::fs::write(ws.join("r.txt"), "inside").unwrap();
+    let ctx = ToolContext::new(&ws, false);
+
+    let outside = read_file(&ctx, &json!({"path": out.join("r.txt")})).await;
+    assert!(outside.ok, "读区外必须放行: {:?}", outside.error);
+    assert_eq!(outside.output.as_deref(), Some("outside"));
+
+    let listing = list_dir(&ws, &json!({"path": out})).await;
+    assert!(listing.ok, "列区外目录必须放行: {:?}", listing.error);
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// `read_file` 缺少 path 参数、以及读取不存在的文件，都必须返回可读错误。

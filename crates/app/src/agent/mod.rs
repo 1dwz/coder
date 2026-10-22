@@ -1703,7 +1703,11 @@ async fn execute_tool_round(
     // 与 `with_cancel` 同属带外上下文——两者都从 sink / 调用参数就地取，不额外查库。
     let tool_ctx = crate::tools::ToolContext::new(cwd, vision)
         .with_cancel(sink.cancel_receiver())
-        .with_owner(session_id, sink.run_id());
+        .with_owner(session_id, sink.run_id())
+        // 写路径约束档位（设置 `write_sandbox`）：与 `ask_timeout_secs` 同一手法——每工具轮
+        // 读一次设置写进 ctx，工具侧只读 ctx 里的值，不自己查库（否则「界面改了但本任务
+        // 还在用旧值」这种半生效状态无从解释）。
+        .with_write_sandbox(crate::tools::sandbox::setting(&state.db));
     // 技能作用域：与下发侧、上下文段**同一个判据**（`skills::resolve_scope`）。
     // 执行期必须再算一次而不是信任下发侧：`use_skill` 的名字由模型给出，而作用域可能在
     // 任务中途被用户改（换了模式定义）。这里算出的集合既是「能读到的技能」也是拒绝文案

@@ -1,5 +1,6 @@
 //! 文件操作工具：read_file / write_file / edit_file / list_dir。
-//! 不做路径沙箱限制：相对路径基于 cwd 解析，绝对路径直接使用。
+//! 路径解析（[`resolve_path`]）不做限制：相对路径基于 cwd 解析，绝对路径直接使用。
+//! **写侧可选的越界拒绝**在 [`super::sandbox`]（设置 `write_sandbox`，缺省 off），读侧不受它约束。
 
 use std::path::{Path, PathBuf};
 
@@ -7,6 +8,7 @@ use common::{ExecuteResponse, ToolDef};
 use serde_json::json;
 
 use super::encoding;
+use super::sandbox::{self, WriteSandbox};
 use super::ToolContext;
 
 pub fn defs() -> Vec<ToolDef> {
@@ -105,8 +107,11 @@ fn truncate_read_text(text: String, total_bytes: usize, truncated: bool) -> Stri
     )
 }
 
-/// 路径解析：相对路径基于 cwd，绝对路径原样使用（无沙箱限制）。
+/// 路径解析：相对路径基于 cwd，绝对路径原样使用（不做限制）。
 /// Windows 根相对路径（如 \etc\hosts）挂到 cwd 所在盘符。
+///
+/// **写侧的越界判定不在这里**（见 [`super::sandbox::check_write_target`]）：读侧保持开放，
+/// 写侧按设置可选收紧。
 pub fn resolve_path(cwd: &Path, p: &str) -> PathBuf {
     let path = Path::new(p);
     if path.is_absolute() {
@@ -438,7 +443,11 @@ fn read_line_range(
 /// 取 2MB：足够容纳绝大多数源码文件与中等配置，却远低于会危害 DB/上下文的量级。
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 
-pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse {
+pub async fn write_file(
+    cwd: &Path,
+    sandbox: WriteSandbox,
+    args: &serde_json::Value,
+) -> ExecuteResponse {
     let (Some(path), Some(content)) = (
         args.get("path").and_then(|v| v.as_str()),
         args.get("content").and_then(|v| v.as_str()),
@@ -457,7 +466,12 @@ pub async fn write_file(cwd: &Path, args: &serde_json::Value) -> ExecuteResponse
             path
         ));
     }
-    let full = resolve_path(cwd, path);
+    // 写入目标的判定只在这里过一道（唯一实现在 `super::sandbox`）：off 档下它就是
+    // `resolve_path` 的原样结果，行为与历史逐字一致；workspace 档越界即拒，磁盘零改动。
+    let full = match sandbox::check_write_target(sandbox, cwd, path) {
+        Ok(p) => p,
+        Err(e) => return ExecuteResponse::err(e),
+    };
     if let Some(parent) = full.parent() {
         if let Err(e) = tokio::fs::create_dir_all(parent).await {
             return ExecuteResponse::err(format!("创建目录失败: {e}"));

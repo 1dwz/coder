@@ -1,6 +1,16 @@
 //! `edit` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被测试淹没）。
 
 use super::*;
+
+/// 历史用例的运行入口：一律按**缺省档**（`WriteSandbox::Off`）跑。
+///
+/// 同名的本地定义会遮蔽 `use super::*` 带进来的那个 `run`，于是二十多个既有调用点一字不改、
+/// 语义也不变——路径策略的用例单独显式调 `super::run(.., Workspace, ..)`，两种档位各有各的
+/// 断言，不会出现「顺手加一道路径校验，把历史用例的语义悄悄改掉」。
+async fn run(cwd: &Path, args: &Value) -> ExecuteResponse {
+    super::run(cwd, WriteSandbox::Off, args).await
+}
+
 #[test]
 fn matching_modes() {
     assert_eq!(count("a\nb", "a"), vec![0]);
@@ -625,4 +635,56 @@ async fn CRLF老文本的长度按归一化算不得panic() {
         "替换后的尾部必须完整保留，实际: {after:?}"
     );
     let _ = std::fs::remove_dir_all(d);
+}
+
+/// `edit_file` 的写路径档位接线：workspace 档下区外目标被拒**且原文件不变**，
+/// 区内目标照常可写。
+///
+/// 为什么「原文件不变」必须单独断言：`edit_file` 是新内容先算完、再统一落盘的两段式，
+/// 若只在落盘循环里加校验，报告会先打出 `✓ edit #1` 才失败——模型会以为改动生效了。
+/// 校验放在 [`apply_file`] 开头（读文件之前）才是「拒绝 = 零动作」。
+///
+/// 反向对照：把 `apply_file` 的判定改成恒 `Ok` → 区外那条即红（会真的写进去）。
+#[tokio::test]
+async fn edit_file_按档位拒区外写入且原文件不变() {
+    let ws = crate::test_support::fresh_temp_dir("edit-sandbox-ws");
+    let out = crate::test_support::fresh_temp_dir("edit-sandbox-out");
+    let target = out.join("t.txt");
+    std::fs::write(&target, "before\n").unwrap();
+
+    let r = super::run(
+        &ws,
+        WriteSandbox::Workspace,
+        &json!({"path": target, "old_string": "before", "new_string": "after"}),
+    )
+    .await;
+    assert!(!r.ok, "workspace 档必须拒绝改区外文件");
+    let text = r.error.unwrap_or_default();
+    assert!(text.contains("允许的根"), "拒绝文案要可操作: {text}");
+    assert!(
+        !text.contains("✓ edit #1"),
+        "被拒时不得先打出成功行（模型会以为改动生效了）: {text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "before\n",
+        "拒绝必须零动作"
+    );
+
+    // 对照：区内照常可写（拒绝不能来自「edit_file 一律失败」）
+    std::fs::write(ws.join("t.txt"), "before\n").unwrap();
+    let ok = super::run(
+        &ws,
+        WriteSandbox::Workspace,
+        &json!({"path": "t.txt", "old_string": "before", "new_string": "after"}),
+    )
+    .await;
+    assert!(ok.ok, "区内必须可写: {:?}", ok.error);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("t.txt")).unwrap(),
+        "after\n"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&out);
 }

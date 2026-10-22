@@ -14,6 +14,7 @@ pub mod pipeline;
 pub mod presentation;
 pub mod registry;
 pub mod restriction;
+pub mod sandbox;
 pub mod schema;
 pub mod search;
 pub mod shell;
@@ -80,6 +81,14 @@ pub struct ToolContext {
     /// 用途：后台任务归属的**追溯**（日志、任务面板），不参与「结果送到哪」的决策——
     /// 那个只看 `session_id`（run 结束不影响会话仍在）。
     pub run_id: Option<String>,
+    /// 写入目标的路径约束档位（设置 `write_sandbox`，解析见 [`sandbox::setting`]）。
+    ///
+    /// 缺省 [`sandbox::WriteSandbox::Off`]：历史行为逐字不变。由 `agent::execute_tool_round`
+    /// 每工具轮按设置写一次（与 `ask_timeout_secs` 同一手法）。
+    ///
+    /// **只影响写**：`read_file` / `list_dir` 不受它约束，`run_command` 也不受（命令内部
+    /// 可以写任意位置，路径校验对它只是假保证，见 [`sandbox`] 的模块文档）。
+    pub write_sandbox: sandbox::WriteSandbox,
 }
 
 impl ToolContext {
@@ -92,7 +101,14 @@ impl ToolContext {
             ask_timeout_secs: crate::ask::ANSWER_TIMEOUT_SECS,
             session_id: None,
             run_id: None,
+            write_sandbox: sandbox::WriteSandbox::Off,
         }
+    }
+
+    /// 写入 `write_sandbox` 档位（链式，唯一构造点每工具轮调用一次）。
+    pub fn with_write_sandbox(mut self, mode: sandbox::WriteSandbox) -> Self {
+        self.write_sandbox = mode;
+        self
     }
 
     /// 附加归属会话 / run（链式，构造处一行接入）。
@@ -346,8 +362,8 @@ impl BuiltinTools {
         let cwd = ctx.cwd().to_path_buf();
         match tool {
             "read_file" => fs::read_file(ctx, &args).await,
-            "write_file" => fs::write_file(&cwd, &args).await,
-            "edit_file" => edit::run(&cwd, &args).await,
+            "write_file" => fs::write_file(&cwd, ctx.write_sandbox, &args).await,
+            "edit_file" => edit::run(&cwd, ctx.write_sandbox, &args).await,
             "list_dir" => fs::list_dir(&cwd, &args).await,
             "search_code" => search::run(ctx, &args).await,
             "run_command" => exec::run_command(cwd, &args, &self.sh).await,

@@ -327,7 +327,7 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 
 | 想做的事 | 落点 | 别忘了 |
 | --- | --- | --- |
-| 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `run_mode.rs::MUTATING_TOOLS` 分类（有测试守着）、前端 `TOOL_META` |
+| 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `run_mode.rs::MUTATING_TOOLS` 分类（有测试守着）、前端 `TOOL_META`；**写类工具还要接 `tools/sandbox.rs::check_write_target`**（可选的写路径约束，唯一判定点，缺了它该工具就绕过 `write_sandbox`） |
 | 加一种运行模式 | `modes.rs::builtin` 声明 + `RunMode` 解析（想只给宿主用就标 `internal`） | roster 是白名单，协议工具必须显式列入；每个模式都要有一段**完整的**系统提示词（`resources/prompt/mode/<名>.md`，有测试守着不重复） |
 | 加一种子代理类型 | 工作区 `.coder/agents/*.md` | 面向用户的做法见 [`USAGE-agents.md`](./USAGE-agents.md) |
 | 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |

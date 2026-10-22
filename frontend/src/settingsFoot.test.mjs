@@ -168,6 +168,7 @@ t('每个「改完不点保存」的分区都必须真的落盘', () => {
   // 耗尽即判目标失败）。新增「改了就落盘」的输入框时**必须同时在此登记**。
   const rows = [
     [GENERAL, 'putSettingsNow({ skills_dir: e.target.value })', '常规：技能目录'],
+    [GENERAL, 'putSettingsNow({ write_sandbox: e.target.value })', '常规：写路径限制'],
     [GOAL, 'putSettingsNow({ ask_timeout_secs:', '提问与目标：提问超时'],
     [GOAL, 'putSettingsNow({ goal_max_turns:', '提问与目标：轮数上限'],
     [GOAL, 'putSettingsNow({ goal_retry_attempts:', '提问与目标：轮级失败重试次数'],
