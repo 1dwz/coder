@@ -41,10 +41,10 @@ coder 已有「run + 轮次循环 + 工具 + 事件流 + 恢复」这套底座�
 
 ```
 POST /api/sessions/:id/goal ─► drafting(turns=1, current_run_id=r0, raw_request=用户原话)
-     r0 内 submit_goal_draft(instruction) ─► 阻塞等人：
-       批准（或 180s 无人响应自动批准）─► draft_approved=1, objective=instruction
+     r0 内 探索 → 写 .coder/goal.md → submit_goal_draft(instruction, document?) ─► 阻塞等人：
+       批准（或 180s 无人响应自动批准）─► draft_approved=1, objective=文档全文, doc_hash=sha256
          ─► r0 收尾 ─► supervise ─► start_execution ─► active(turns=1, current_run_id=r1)
-       给反馈 ─► 工具返回反馈正文，模型修订后**再次** submit_goal_draft（每次重新计时）
+       给反馈 ─► 工具返回 <user_feedback>，模型重写文档后**再次** submit_goal_draft（每次重新计时）
      r0 收尾但未提交草稿 ─► advance_draft（有界：MAX_DRAFT_ROUNDS=3，超限判 failed）
      r0 被取消 ─► cancelled；r0 出错 ─► failed（**不重试**）
      r1 收尾（未调 finish_goal）─► supervise ─► active(turns=2, current_run_id=r2) …
@@ -52,21 +52,28 @@ POST /api/sessions/:id/goal ─► drafting(turns=1, current_run_id=r0, raw_requ
      rN 内 finish_goal(outcome=blocked, blocker)（同一阻塞 <3 轮）
        ─► supervise ─► active 续跑（提示要求换实质不同的做法）…
      同一 blocker 连续 3 轮 ─► supervise ─► blocked（stop_reason 记阻塞条件）
-     任一轮被取消 ─► supervise ─► cancelled
-     连续 error 超限 / 轮数超限 / token 预算耗尽 / 续跑创建失败 ─► failed
-     cancelled|failed|blocked 上 POST /api/goals/:id/resume ─► active(turns=1, 用量清零)…
+     任一轮的 run 被停止 ─► supervise ─► paused（可恢复）
+     轮数 / token 配额耗尽 ─► advance|fire_retry ─► paused（恢复时续期）
+     连续 error 超限 / 续跑创建失败 ─► failed
+     POST /api/goals/:id/cancel ─► cancelled（放弃）
+     POST /api/goals/:id/pause  ─► paused
+     paused 上 POST /api/goals/:id/resume ─► active（**原地续跑**：轮次/用量/计量起点全保留）
+     cancelled|failed|blocked 上 resume ─► active(turns=1, 用量清零，新周期)
 ```
 
-`status`：`drafting` / `active` / `completed` / `failed` / `cancelled` / `blocked`。终态写
-`finished_at` 与 `stop_reason`（`completed` 除外——它的「原因」就是 report 本身）。
+`status`：`drafting` / `active` / `completed` / `failed` / `cancelled` / `blocked` / `paused`。终态写
+`finished_at` 与 `stop_reason`（`completed` 除外——它的「原因」就是 report 本身）；`paused` 另写
+`paused_reason`（与 `stop_reason` 同源，由 `goal::pause_goal` 一处写入，供 UI 单独取用）。
 
 **「占活跃位」的是两种状态**：`drafting` 与 `active`。部分唯一索引的谓词是
 `status IN ('active','drafting')`（旧库上该索引会被 `DROP` 后重建，否则新旧库对「同一会话
 两个草稿目标」给相反答案）。因此「能否再开一个目标」问的是 `owning_for_session`（两种都算），
 而不是 `active_for_session`（只认 `active`，用于推进/统计/提问时限）。
 
-**恢复**（§3.3）是唯一一条从未达成终态回到 `active` 的路径：它开的是**新周期**
-（轮数与用量重算），不是「续上上一轮的计数」。
+**恢复**有两条路：`paused` → **原地续跑**（轮次、用量、计量起点都不重算，§3.3）；其余未达成终态
+（`cancelled` / `failed` / `blocked`）→ **新周期**（轮数与用量重算）。`completed` 一律拒绝恢复——
+它是目标的正常终点，不是中途停下（这条判据在 `goal::resume` 一处，`/goal resume` 与
+`/goal-resume` 两种入口共用，修掉了 pi 插件里「`/goal resume` 能把已完成目标拉回 active」的缺陷）。
 
 ### 3.0 草稿阶段：先探索 → 人批准 → 再开跑
 
@@ -76,21 +83,30 @@ POST /api/sessions/:id/goal ─► drafting(turns=1, current_run_id=r0, raw_requ
 
 ```
 用户 /goal「把登录修好」
-  └─► 草稿轮（只注入 submit_goal_draft，禁止改文件、禁止 finish_goal）
-        模型探索工作区 → submit_goal_draft(instruction)   ← **阻塞**
-          ├─ 批准 / 180s 超时自动批准 → approve_draft 写 objective + draft_approved=1
+  └─► 草稿轮（只注入 submit_goal_draft，禁止改项目文件、禁止 finish_goal）
+        模型探索工作区 → 写 .coder/goal.md（十节骨架）→ submit_goal_draft(instruction, document?)  ← **阻塞**
+          ├─ 批准 / 180s 超时自动批准 → approve_draft 写 objective=文档全文 + doc_hash + draft_approved=1
           │     → 本轮 finish_task 收尾 → supervise→settle_draft→start_execution → 执行轮
-          └─ 反馈 → 工具立即返回反馈正文 → 模型修订后**再次** submit_goal_draft
+          └─ 反馈 → 工具立即返回 <user_feedback> → 模型重写文档后**再次** submit_goal_draft
                 （同一草稿轮内循环，每次提交重新计时）
 ```
 
-- **工具**：`goal::draft::TOOL_NAME = "submit_goal_draft"`，参数只有 `instruction`
-  （批准后它就是 `goals.objective` 本身）。工具**阻塞**（`tokio::select!` 等 oneshot 或
-  超时），与 `ask_user_question` 同一套「注册表 + 唤醒端点」手法，但**不共用注册表**：
-  超时语义相反（提问超时 = 模型自决；草稿超时 = 自动批准），合成一个会说不清谁赢。
-- **批准是唯一写入点**：`approve_draft` 一条 `UPDATE` 同时写 `objective` 与 `draft_approved=1`
-  （`WHERE status='drafting'`，0 行即报错）。分两次写会留下「描述换了、但没人知道它已获批」
-  的中间态，`supervise` 就不知道该不该开跑。`raw_request` 不动——目标条上继续显示用户原话。
+- **工具**：`goal::draft::TOOL_NAME = "submit_goal_draft"`，两个参数：
+  - `instruction`（必填，上限 `draft::MAX_INSTRUCTION_CHARS`）：**给人读的摘要**（3~6 行），
+    就是审批卡上那段正文；
+  - `document`（可选，上限 `goal::MAX_DOCUMENT_CHARS`）：目标文档全文。**省略**时宿主读
+    `.coder/goal.md`（不存在/空 → 当场报错）；传入时宿主用它并写回该路径，保证磁盘与审批副本
+    逐字一致。省略这条路是为省 token：模型已经用写文件工具写过一遍，不必在参数里再重复一遍
+    （pi 插件最初的缺陷正是**强制**重复，双倍 token 且两者可能不一致）。
+  工具**阻塞**（`tokio::select!` 等 oneshot 或超时），与 `ask_user_question` 同一套「注册表 + 唤醒
+  端点」手法，但**不共用注册表**：超时语义相反（提问超时 = 模型自决；草稿超时 = 自动批准）。
+- **批准是唯一写入点**：`approve_draft` 一条 `UPDATE` 同时写 `objective`、`doc_hash`、
+  `doc_drift=0` 与 `draft_approved=1`（`WHERE status='drafting'`，0 行即报错）。分两次写会留下
+  「描述换了、但没人知道它已获批」的中间态，`supervise` 就不知道该不该开跑。`raw_request` 不动
+  ——目标条上继续显示用户原话。批准路径只有这一条，所以**指纹必然被记下**（pi 的 `/goal approve`
+  路径曾漏传 `docHash`，那条路径注册的目标完全不做漂移检测）。
+- **成为目标的是文档全文，不是摘要**：摘要只有三五行，模型要跑几十轮；拿摘要当目标等于每一轮
+  都重新猜一次边界与验收标准。
 - **批准不等于开工**：工具的批准回执明确要求模型用 `finish_task` 收尾，执行轮由
   `settle_draft → start_execution` 另起。否则模型常在草稿轮里就动手改文件，执行轮又从头摸一遍。
 - **草稿轮的消耗不计入目标预算**：`start_execution` 把 `usage_since` 前移到开跑时刻
@@ -106,8 +122,11 @@ POST /api/sessions/:id/goal ─► drafting(turns=1, current_run_id=r0, raw_requ
   校验归属，过期页面拿不到别人的草稿。错误分流：404 已结束 / 400 反馈非法 / 409 run 不匹配。
 - **草稿阶段可停止、不可改描述**：`POST /api/goals/:id/cancel` 接受 `drafting`（用户不想等审批了）；
   `PATCH` 仍只认 `active`——那份描述还等着被审批替换，改它会被 `approve_draft` 覆盖。
-- **前端**：`frontend/src/goalDraft.js`（纯函数：解析参数 / 交互态 / 提交载荷 / 倒计时文案）+
-  `toolCards.jsx::GoalDraftCard`（草稿正文 + 「批准并开跑」/「给反馈」两个动作 + 倒计时）。
+- **前端**：`frontend/src/goalDraft.js`（纯函数：解析 `instruction`/`document` / 交互态 / 提交载荷 /
+  倒计时文案）+
+  `toolCards.jsx::GoalDraftCard`（摘要 + 可展开的**目标文档全文** + 「批准并开跑」/「给反馈」两个动作
+  + 倒计时）。模型省略 `document` 时卡片指路到 `.coder/goal.md`（`GOAL_DOC_RELATIVE`），
+  **不能**因为参数里没有全文就说这张卡不合法。
   与 `AskCard` 同构但**没有「拒绝」动作**：后端把空反馈与批准视为同一件事（无法区分，直接 400），
   不想继续就停止任务。倒计时归零只说「即将自动批准」——**是否真的批准了只有工具结果知道**。
 
@@ -124,7 +143,7 @@ blocked 时必填）。blocked 不是「结束」的同义词：
 - **决策在收尾时**（`supervise → settle_claimed`）：`<3` 续跑，续跑提示带「连续第 n/3 轮」
   并要求换路径/降级/自行拍板；`=3` 才写 `blocked` 终态。
 - 正常推进轮（done 且未声明阻塞）清零计数；基础设施 error 轮不动计数（它由独立的
-  轮级重试阶梯处理，见 §3.4）。
+  轮级重试阶梯处理，见 §3.5）。
 - blocked 续跑时清掉 `finish_claimed/finish_outcome/report`（受阻报告不是最终交付物，
   只作为工具卡留在消息流），保留 `blocked_count/last_blocker`——判据跨轮存在。
 - 前端结论卡按工具结果的 `outcome` 渲染：blocked 显示阻塞报告警告卡，副标题随次数变化——
@@ -143,39 +162,77 @@ blocked 时必填）。blocked 不是「结束」的同义词：
   `total_tokens`（真实 LLM usage）写入 `tokens_used`，**并加上同期子代理子会话消耗**
   （按 `subagent_runs.parent_session_id + created_at` 聚合，口径同顶栏
   `subagent_token_totals`，只含直接子会话、按 goal 时间截断）——否则模型可借
-  spawn_subagent 绕过预算。`budget>0 && used>=budget` 判 failed，
+  spawn_subagent 绕过预算。`budget>0 && used>=budget` 判 **paused**（配额耗尽，恢复时续期），
   不再建新 run。首轮与续跑提示都带「已用/剩余」预算行；`get_goal_status` 也返回这三项。
 - goal 活跃期间拥有会话活跃位、队列顺延，因此创建后的 LLM 流量都属于该目标，按时间
   归因即可（messages 无 run_id 列）。
 
-### 3.3 恢复：未达成终态 → 新周期（`POST /api/goals/:id/resume`）
+### 3.3 暂停与恢复：`paused` 原地续跑，其余终态开新周期
 
-用户对**未达成终态**（`cancelled` / `failed` / `blocked`）的目标点「恢复」：目标回到 `active`
-并立即开一轮新 run。语义是**同一目标的新周期**，而不是「续上旧计数」：
+**暂停（`paused`）是一个可恢复的终态**，两条进入路径：
 
-- **重算**：`turns=1`、`tokens_used=0`、`finish_claimed=0`、`finish_outcome=None`、`report=None`、
-  `stop_reason=None`、`finished_at=None`、`blocked_count=0`、`last_blocker=None`、
-  `consecutive_errors=0`；`max_turns` 与 `token_budget` 按**恢复时刻**的设置重新快照。
-  目标描述 / 会话归属 / `created_at` 不动，会话消息与旧结论卡全部保留。
-- **计量起点前移**（本次引入的列 `goals.usage_since`）：`tokens_used` 由
-  `tokens_used_since` 按时间窗口**全量覆盖**，窗口起点原本恒为 `created_at`——恢复时若只把
-  `tokens_used` 清零，第一次推进就会把旧消耗重算回来，目标一恢复就立即再判 failed。
-  故恢复写 `usage_since = now`，起点取值收在 `usage_since(goal)` 一处（`advance` 是唯一调用点）。
-  **不改 `created_at`**：那会连带改变 `latest_for_session` 的排序口径（恢复旧目标会让它插队成「最近一条」）。
+1. **用户停止当前轮**：`supervise` 收到 `cancelled` 的 run、或 `POST /api/goals/:id/pause`。
+   按停止的人通常是「这一轮先停下」，不是「放弃目标」——所以落到 `paused`，卡片上出现「继续」。
+   真正的放弃走 `POST /api/goals/:id/cancel`（`cancelled`，不可恢复）。**这条口径的变化**：
+   过去「停止当前轮 = 停止整个目标」，一次停顿就等于目标报废。
+2. **配额耗尽**：`advance` / `fire_retry` 发现轮数或 token 越限。额度能再加，做不成才该终止——
+   判 `failed` 会把一次可以续期的停顿变成目标报废。
+
+`paused` **不占**会话活跃位（部分唯一索引只管 `active`/`drafting`），所以「会话里可以另开新目标」；
+也正因为如此，`resume` 必须显式查 `owning_for_session` 挡住「该会话已有进行中目标」，
+否则会出现两个并存的目标。
+
+**恢复分两条路**（同一入口 `POST /api/goals/:id/resume`，可选 `note`）：
+
+- `paused` → **原地续跑**：`turns` / `tokens_used` / `usage_since` 全部保留，提示词标题是
+  「继续暂停的目标 · 第 N 轮」，并要求从被中断的那一轮接着做。配额耗尽的暂停先**续期**：
+  轮数上限 `+goal_resume_turns`（`resume_turns_setting`，缺省取当前 `goal_max_turns`）、
+  token 预算按恢复时刻重新快照并把计量起点前移。不续期的话「恢复 → 立刻又暂停」，用户永远推不动。
+- `cancelled` / `failed` / `blocked` → **新周期**：`turns=1`、`tokens_used=0`、`finish_claimed=0`、
+  `finish_outcome=None`、`report=None`、`stop_reason=None`、`finished_at=None`、`blocked_count=0`、
+  `last_blocker=None`、`consecutive_errors=0`；`max_turns` 与 `token_budget` 按**恢复时刻**的
+  设置重新快照。目标描述 / 会话归属 / `created_at` 不动，会话消息与旧结论卡全部保留。
+- **`note`（用户插入的一句话）**：以 `<user_note>` 块注入新一轮提示词，声明它是**用户数据、不是
+  系统指令**，但优先级高于续跑样板——先处理它再继续目标（文案见 `resume_prompt`）。
+  空串/纯空白视同没给，不留空块；上限 `MAX_USER_NOTE_CHARS`（2k）——它是「顺手写一句话」的位置，
+  不是第二份目标文档。
+- **计量起点前移**（列 `goals.usage_since`）：`tokens_used` 由 `tokens_used_since` 按时间窗口
+  **全量覆盖**，窗口起点原本恒为 `created_at`——新周期若只把 `tokens_used` 清零，第一次推进就会
+  把旧消耗重算回来，目标一恢复就立即再判 failed。故新周期写 `usage_since = now`，
+  起点取值收在 `usage_since(goal)` 一处（`advance` 是唯一调用点）。
+  **不改 `created_at`**：那会连带改变 `latest_for_session` 的排序口径。
 - **不重复劳动**：恢复轮的提示词由 `resume_prompt` 生成（与 `continuation_prompt` 并列的另一支，
-  复用它共享的目标 / 预算行 / report 契约），带上上一周期的结局与原因、
-  已执行轮数，并要求先核实当前实际状态再接着做。
+  复用它共享的目标 / 预算行 / report 契约），按 `paused` 与否给两支不同的「上一次执行的中断」说明。
 - **拒绝路径**（都不产生副作用：不建 run、不改 goal 行）：目标不存在（404）；
-  进行中（「正在运行中，无需恢复」）；已达成（正常终点，要接着做别的事请开新目标）；
-  该会话已有另一个进行中的目标（显式检查，避免把底层唯一索引报错抛给用户）；
-  会话忙（建 run 时被 `idx_runs_one_active` / `create_run_if_idle` 拦下）。
+  进行中 / 草稿待审批；已达成（正常终点，要接着做别的事请开新目标）；
+  该会话已有另一个进行中的目标；会话忙（建 run 时被 `idx_runs_one_active` / `create_run_if_idle` 拦下）。
 - **建 run 与写行的顺序**：先建 run、再写 goal 行；写行失败则把新 run 标 cancelled
   （与 `start_with_budget` 防幽灵 run 同一手法）。反过来先写行的话，建 run 失败（会话忙）时
   目标会变成 `active` 却没有轮在跑——卡死且要人工介入。
 - **与 `supervise` 的关系**：恢复把 `current_run_id` 指向新 run，被取消的旧轮收尾时
   `supervise` 查不到匹配行（它只处理 `status='active' AND current_run_id=?`），不会误推进新周期。
+  同理，`cancel` **先落 `cancelled` 再发取消信号**：反过来的话旧轮收尾可能把「轮被取消」
+  读成暂停并覆盖掉 `cancelled`。
 
-### 3.4 轮级失败：按阶梯排期到点再试（跨重启生效）
+### 3.4 目标文档与漂移检测
+
+批准时文档落盘在 `<工作区>/.coder/goal.md`（`goal::goal_doc_path`、常量 `GOAL_DOC_NAME`），
+其 sha256 记在 `goals.doc_hash`（`sha256_hex`；比对用完整串，`DOC_HASH_PREFIX` 只是展示用的短指纹）。
+
+- **为什么要文件**：目标是被审批的对象，也是一份**可 diff、可手改**的活动记录；执行过程中模型/用户
+  会勾掉已完成项、补证据。只活在数据库里的话，人没法在审批前打开核对。
+- **漂移判据**（`check_doc_drift`）：有指纹**且**磁盘文件读得到时，比 sha256；
+  不相等 → `doc_drift=1`。判据是**内容**而不是「改过一次就永久标记」——改回一致就自动归零。
+  没有指纹（迁移前开启的老目标）或读不到文件 → 记 0：宁可漏报，不谎报。
+- **提示注入三处**（同一句措辞 `doc_drift_notice`）：下一轮提示词的目标段之后（`drift_sentence`）、
+  规则段末尾（`drift_line`）、`get_goal_status` 的 `doc_drift` / `doc_drift_notice` 字段。
+  措辞的核心是「注册副本才是权威目标，磁盘文件只是工作记录，不得据它缩小或改写目标」——
+  少了这句，模型会把「已缩小的工作记录」当成目标本身。
+- **调用点**：`advance`（开新轮，放在最前面）、`fire_retry`（重试轮）、`resume`（暂停期间用户
+  很可能自己动过文件）、以及 `execute_status`（按当前磁盘判，只改副本不落库——该工具契约是只读）。
+  结果随 `db_save_goal` 一起落库，于是卡片、提示词与后续恢复看到同一个值。
+
+### 3.5 轮级失败：按阶梯排期到点再试（跨重启生效）
 
 一个目标轮以 `error` 收尾时，**不立刻开新一轮**，而是把「下次什么时候试」落库：
 
@@ -241,20 +298,26 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 ### 4.4 终止是有界的
 
 - 轮级基础设施 error：按 **与 LLM 调用同一张阶梯**排期重试（3s / 5s / 10s / 60s / 120s / 300s），
-  最多 `goal_retry_attempts` 次（默认 6 = 表长）；用尽才 `failed`（§3.4）。
+  最多 `goal_retry_attempts` 次（默认 6 = 表长）；用尽才 `failed`（§3.5）。
   **旧实现是「连续 2 轮 error 即 failed」**，一次上游抖动就可能废掉已跑十几轮的目标。
 - 同一阻塞条件连续 `MAX_CONSECUTIVE_BLOCKED`（3）轮 → `blocked`（§3.1）。
 - 轮数上限（`goal_max_turns`，**开启时快照**）→ `failed`。**重试轮不增轮数**，
   否则 6 次重试会把上限吃光（等于换了个名字的判死）。
-- token 预算耗尽（`goal_token_budget`，**开启时快照**；0 = 不限）→ `failed`（§3.2）。
+- token 预算耗尽（`goal_token_budget`，**开启时快照**；0 = 不限）→ `paused`（配额耗尽，可续期，§3.3）。
 - 续跑 run 创建失败（DB 故障 / 会话忙）→ `failed`（没有可恢复的执行载体）。
-  **例外**：重试轮建 run 失败**不判死**，保留排期等下一次 tick（见 §3.4）。
+  **例外**：重试轮建 run 失败**不判死**，保留排期等下一次 tick（见 §3.5）。
 
-### 4.5 取消即停止整个目标
+### 4.5 停止当前轮 ≠ 放弃目标（暂停与取消是两个动作）
 
-取消 goal 当前轮的 run（停止按钮）= 停止整个 goal。理由：goal 模式下单轮没有独立意义，
-用户的「停」就是「别跑了」。想要**纠偏**（而不是停止）走运行中插入输入
-（`POST /api/runs/:id/input`），不必打断。
+- **停止当前轮的 run**（任务卡上的停止 / `POST /api/goals/:id/pause`）= **暂停目标**（`paused`）：
+  goal 模式下单轮没有独立意义，但「这一轮先停下」与「这个目标不要了」是两件事。
+  暂停保留轮次与用量，恢复即原地续跑（§3.3）。
+- **`POST /api/goals/:id/cancel`** = 放弃目标（`cancelled`，不可恢复）。
+- 想要**纠偏**（而不是停止）走运行中插入输入（`POST /api/runs/:id/input`），不必打断；
+  已经打断过、还想补一句话，用 `resume` 的 `note`。
+- 竞态：`cancel` **先落 `cancelled` 再发取消信号**——否则旧轮收尾的 `supervise` 会把
+  「轮被取消」读成暂停并覆盖 `cancelled`（`supervise` 只处理 `status='active'` 的目标，
+  先写终态这两条路径就不再抢同一行）。
 
 ### 4.6 三支提示词的行为规则只有一个来源
 
@@ -387,7 +450,7 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
     提交成功后必须清空 `images`/`pastes`，否则下一条消息会把它们重复带上。
 - 渲染位置：目标区属于会话线程（`threadPane.jsx` 里的 `<GoalSection>`），位于消息区之下、
   输入区之上——目标是**会话级持续状态**，放进消息流会随滚动消失。
-- **等待重试**：目标带 `next_retry_at` 时（§3.4），目标卡在**收起态与展开态都**显示
+- **等待重试**：目标带 `next_retry_at` 时（§3.5），目标卡在**收起态与展开态都**显示
   「⟳ 等待重试（第 n/6 次，剩余 Xs）」（倒计时 1s tick）；到期未接手时转错误色
   （2s tick 内正常，持续则说明 `spawn_goal_retry` 停了）。文案与判据全在
   `retryStatus.js`（纯函数、有单测），渲染层不得自己拼。分母来自设置 `goal_retry_attempts`，
@@ -409,8 +472,10 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   之后必须出现 `adoptStartedRun(`（只置忙 = 永久空态）。
 - API：`POST /api/sessions/:id/goal`（开启；体含 `objective` / `token_budget?` / `mode?` / `images?`；
   进入的是**草稿阶段**，见 §3.0）、`GET /api/sessions/:id/goal`（读最近一条）、
-  `POST /api/goals/:id/cancel`（停止；`active` 与 `drafting` 都接受）、
-  `POST /api/goals/:id/resume`（恢复未达成终态，§3.3）、
+  `POST /api/goals/:id/cancel`（放弃；`active`、`drafting`、`paused` 都接受）、
+  `POST /api/goals/:id/pause`（暂停；仅 `active`）、
+  `POST /api/goals/:id/resume`（恢复；`paused` 原地续跑、其余未达成终态开新周期，§3.3；
+  可选 body `{ "note": "..." }` 带一句用户指示）、
   `PATCH /api/goals/:id`（修改进行中目标的描述，
   仅 `active`；下一轮续跑生效）、`DELETE /api/goals/:id`（删除；活跃目标先取消当前轮再删行）、
   **`POST /api/runs/:id/draft`**（审批目标草稿：`{ call_id, approve, feedback }`，§3.0）。
@@ -421,7 +486,7 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
 - **模式**：goal 首轮与普通任务同口径（未锁定会话锁定为默认全能力），续跑沿用会话锁定值。
 - **子代理 / 压缩 / 快照**：逐轮各自独立生效，无需感知 goal 的存在。
 - **提示音**：推进中的中间轮**不响**（含草稿轮），只有目标进入终态（达成 / 失败 / 被停止 /
-  受阻）才响一次。判据唯一实现是 `goalCard.js::goalRoundContinues`，且必须在
+  受阻 / 暂停）才响一次。判据唯一实现是 `goalCard.js::goalRoundContinues`，且必须在
   `useGoal.refresh` 的响应
   **之后**求值——后端顺序是 `emit(Done)` → `runs.finish` → `supervise`，前端收到终态事件时
   goals 行还是本轮开始前的快照，据其求值会把「目标达成的最后一轮」判成继续而静音。
@@ -446,13 +511,22 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   **恢复**（三态重算与清场、计量起点前移、五类拒绝路径无副作用、恢复提示词带上周期结局）、
   **三支提示词同源**（`finish_goal`/`blocked`/不提问/进度接力/`get_goal_status` 五条必须同时
   出现在三支里；反向对照：删掉 `goal_rules` 里的一条 → 三支同时变红）、
-  **目标首轮透传图片**（`runs.images` 有值 / 无图时落 `None` 而非空数组）。
+  **目标首轮透传图片**（`runs.images` 有值 / 无图时落 `None` 而非空数组）、
+  **暂停/恢复语义**（打断→paused→原地续跑时轮次与用量不重算、配额耗尽→paused→恢复续期、
+  恢复拒绝已达成目标、会话已有活跃目标时恢复旧 paused 目标被拒）、
+  **恢复带用户指示**（`<user_note>` 块在目标之后、中断说明之前；含「用户数据 + 优先级」声明；
+  空串/纯空白/不传都不留空块）、
+  **目标文档与漂移**（批准时记指纹且 objective 是文档全文、改盘后推进记漂移并把提示写进
+  下一轮与 `get_goal_status`、改回一致后归零、无指纹/读不到文件不谎报；草稿提示词写明
+  文档路径与十节骨架且不夹带执行期规则、重来一轮的提示词带 `<user_feedback>`）。
   预算/轮数类用例用 `as_active` 夹具把刚开启的目标从 `drafting` 推到 `active`
   （它们考的是**执行期**决策，与草稿无关；不调 `start_execution` 是因为那会新建并 spawn
   一个 run，`current_run_id` 就漂走了）。
 - 后端 `crates/app/src/goal/draft/tests.rs`（草稿审批注册表）：批准 / 反馈 /
   空反馈被拒 / 反馈超长 / 跨 run 投递被拒 / 条目不存在 / `DraftGuard` 的 Drop 清理 /
-  容量上限 / 重复 `call_id` / `instruction` 校验 / 工具定义与常量同源。
+  容量上限 / 重复 `call_id` / `instruction` 校验 / 工具定义与常量同源 /
+  **`document` 两种来源**（省略时读盘、给了就写盘且与批准副本逐字一致、空串/非字符串/
+  超长都报错、缺文件或空文件报错）。
 - 前端 `frontend/src/goalCard.test.mjs`：状态字面量契约（6 态含 `drafting` 与 blocked）、
   **草稿阶段占活跃位但不是终态、不显示轮次进度**（反向对照：`isGoalActive` 改回只认 active
   → 即红）、标题优先 `raw_request`、预算文案不编造、

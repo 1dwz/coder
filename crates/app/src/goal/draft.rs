@@ -11,9 +11,9 @@
 //!
 //! ```text
 //! ① POST /api/sessions/:id/goal  ──► goals.status='drafting' + 草稿轮 run
-//! ② 模型探索工作区 → 调 submit_goal_draft(instruction)  ──► 工具**阻塞**
+//! ② 模型探索工作区 → 把目标写成 `.coder/goal.md` → 调 submit_goal_draft  ──► 工具**阻塞**
 //! ③ 人批准 / 给反馈（工具卡），或 180 秒无人响应自动批准
-//!      ├─ 批准  ──► 写 goals.objective=instruction、draft_approved=1，工具返回「已批准」
+//!      ├─ 批准  ──► 写 goals.objective=文档全文、doc_hash=sha256(文档)、draft_approved=1
 //!      └─ 反馈  ──► 工具返回反馈正文，模型修订后**再次**提交（循环，每轮重新计时）
 //! ④ 草稿轮以 finish_task 收尾 ──► supervise 见 drafting + draft_approved=1
 //!                                 ──► status='active'、开第 1 个执行轮
@@ -42,6 +42,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::sync::oneshot;
 
+use super::MAX_DOCUMENT_CHARS;
 use crate::db::Db;
 
 /// 工具名（注入判据、分发、前端卡片判据共用这一处）。
@@ -94,7 +95,7 @@ pub struct ReviewReq {
 /// 一条挂起中的审批。
 struct Waiting {
     run_id: String,
-    /// 这次提交的草稿正文（批准时写进 `goals.objective`）。
+    /// 这次提交的草稿正文（审批卡上展示用的摘要）。
     instruction: String,
     tx: oneshot::Sender<Decision>,
     token: u64,
@@ -232,7 +233,8 @@ impl DraftRegistry {
         })
     }
 
-    /// 投递一份审批决定并唤醒等待端。返回该次提交的草稿正文（批准时调用方要写进 objective）。
+    /// 投递一份审批决定并唤醒等待端。返回该次提交的草稿正文（回执 / 审计用；
+    /// 批准落库走 `super::approve_draft`，它用的是目标文档而不是这段摘要）。
     ///
     /// 顺序与 `ask::AskRegistry::submit` 一致：先校验、再摘条目、再发送——摘除与发送在同一
     /// 临界区内完成，否则会留下「条目已摘、决定未发」的中间态（等待端永挂）。
@@ -304,24 +306,40 @@ pub fn tool_def() -> common::ToolDef {
         name: TOOL_NAME.into(),
         description: format!(
             "提交**目标草稿**给用户审批。只在目标草稿轮可用（`/goal` 之后、目标真正开跑之前）。\n\
-             调用方式：`submit_goal_draft(instruction)`。\n\
-             \n\
-             用法：先探索工作区（读代码、看目录、跑必要的只读命令），把用户那一句话目标\n\
-             补全成一份**可执行的长期目标指令**，再调用本工具提交。工具会**阻塞**等用户决定：\n\
-             - 用户批准（或 {} 秒无人响应即自动批准）→ 返回「已批准」，本轮应立刻用 finish_task\n\
-               收尾，不要再做实际工作（执行轮会自动开始）；\n\
-             - 用户给反馈 → 返回反馈正文，按它修订后**再次**调用本工具（每次提交重新计时）。\n\
-             \n\
-             草稿正文（instruction）应写清：要做到什么（可验证的完成状态）、边界（哪些不要动）、\n\
-             已知约束与现有实现的关键事实、建议的推进顺序。写成下游能照做的指令，不是复述用户原话。\n\
-             正文上限 {} 字符（批准后它就是目标描述本身）。",
-            REVIEW_TIMEOUT_SECS, MAX_INSTRUCTION_CHARS
+             调用方式：`submit_goal_draft(instruction, document?)`。\n\n\
+             用法：先探索工作区，把用户那一句话补全成一份可证伪的目标文档写到 `.coder/goal.md`，\n\
+             再调用本工具提交。工具会**阻塞**等用户决定：\n\
+             - 用户批准（或 {timeout} 秒无人响应即自动批准）→ 返回「已批准」，本轮应立刻用\n\
+               finish_task 收尾，不要再做实际工作（执行轮会自动开始）；\n\
+             - 用户给反馈 → 返回反馈正文，按它修订文档后**再次**调用本工具（每次提交重新计时）。\n\n\
+             参数：\n\
+             - `instruction`（必填，上限 {ichars} 字符）：3~6 行，用户在批准前读到的内容——\n\
+               目标是什么、怎么验证、有哪些待裁决项。\n\
+             - `document`（可选，上限 {dchars} 字符）：目标文档全文。**省略**时宿主去读\n\
+               `.coder/goal.md`——那个文件不存在或是空的就报错；传入时宿主用它并把它写回该路径\n\
+               （保证磁盘与审批的副本逐字一致）。\n\n\
+             注意：批准后成为目标本身的是**文档全文**，不是 instruction——前者是模型要跑\n\
+             几十轮的指令，后者是给审批人读的三五行摘要。",
+            timeout = REVIEW_TIMEOUT_SECS,
+            ichars = MAX_INSTRUCTION_CHARS,
+            dchars = MAX_DOCUMENT_CHARS,
         ),
-        parameters: params_object(&[(
-            "instruction",
-            string().desc("补全后的目标指令全文（批准后成为目标描述）"),
-            true,
-        )]),
+        parameters: params_object(&[
+            (
+                "instruction",
+                string().desc(
+                    "给审批人看的摘要：目标是什么、怎么验证、有哪些待裁决项（3~6 行）",
+                ),
+                true,
+            ),
+            (
+                "document",
+                string().desc(
+                    "目标文档全文；省略时宿主去读 .coder/goal.md（该文件必须已存在且非空）",
+                ),
+                false,
+            ),
+        ]),
     }
 }
 
@@ -343,6 +361,74 @@ pub fn parse_instruction(args: &serde_json::Value) -> Result<String, String> {
     }
     Ok(text.to_string())
 }
+/// 解析可选的 `document` 参数：`None` = 调用方没给（宿主随后去读磁盘上的目标文档）。
+///
+/// 给了但**是空串 / 不是字符串 / 超长**都按错误处理，不回落成「当作没给」：模型以为自己
+/// 交了文档、宿主却悄悄去读另一个版本，是比当场报错更难查的一类错位。
+pub fn parse_document(args: &serde_json::Value) -> Result<Option<String>, String> {
+    match args.get("document") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let text = s.trim();
+            if text.is_empty() {
+                return Err("document 是空串：要么给出目标文档全文，要么整个省略本参数\
+                     （宿主会去读 `.coder/goal.md`）"
+                    .into());
+            }
+            if text.chars().count() > MAX_DOCUMENT_CHARS {
+                return Err(format!(
+                    "document 超长（{} 字符 > 上限 {MAX_DOCUMENT_CHARS}）",
+                    text.chars().count()
+                ));
+            }
+            Ok(Some(text.to_string()))
+        }
+        Some(_) => Err("document 必须是字符串（目标文档全文）".into()),
+    }
+}
+
+/// 把目标文档写到磁盘（父目录不存在就创建）。
+///
+/// **唯一写盘点**：批准后 `doc_hash` 记的就是这份文本的指纹。分成两次写会留下
+/// 「磁盘上是 A、注册的是 B」的中间态，漂移检测在第一轮就会报一个并不存在的差异。
+fn write_goal_doc(db: &Db, session_id: &str, text: &str) -> Result<(), String> {
+    let path = super::goal_doc_path(db, session_id)
+        .ok_or_else(|| "无法确定目标文档路径（会话的工作区缺失）".to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目标文档目录失败（{}）：{e}", parent.display()))?;
+    }
+    std::fs::write(&path, text).map_err(|e| format!("写入目标文档失败（{}）：{e}", path.display()))
+}
+
+/// 定稿本次提交要用的目标文档：给了 `document` 就用它并写盘；没给就去读 `.coder/goal.md`。
+///
+/// 两条路必须落到**同一份文本**：批准后 `objective` 与 `doc_hash` 都取自它，磁盘上那份
+/// 也必须是它——否则漂移检测会在第一轮就报一个并不存在的差异（见 [`super::check_doc_drift`]）。
+fn resolve_document(db: &Db, session_id: &str, provided: Option<String>) -> Result<String, String> {
+    match provided {
+        Some(text) => {
+            write_goal_doc(db, session_id, &text)?;
+            Ok(text)
+        }
+        None => {
+            let path = super::goal_doc_path(db, session_id)
+                .ok_or_else(|| "无法确定目标文档路径（会话的工作区缺失）".to_string())?;
+            match std::fs::read_to_string(&path) {
+                Ok(t) if !t.trim().is_empty() => Ok(t),
+                Ok(_) => Err(format!(
+                    "目标文档 {} 是空的：先把文档写进去，或在 document 参数里直接给出全文",
+                    path.display()
+                )),
+                Err(_) => Err(format!(
+                    "找不到目标文档 {}：先用写文件工具把文档写到该路径，\
+                     或在 document 参数里直接给出全文",
+                    path.display()
+                )),
+            }
+        }
+    }
+}
 
 /// 执行一次草稿提交：校验 → 登记 → 等到批准 / 反馈 / 超时。
 ///
@@ -361,6 +447,22 @@ pub async fn execute(
     timeout: Duration,
 ) -> common::ExecuteResponse {
     let instruction = match parse_instruction(args) {
+        Ok(t) => t,
+        Err(e) => return common::ExecuteResponse::err(e),
+    };
+    let provided = match parse_document(args) {
+        Ok(d) => d,
+        Err(e) => return common::ExecuteResponse::err(e),
+    };
+    // 目标文档必须在**阻塞之前**定稿：先让人等 180 秒、再告诉他「文档不存在」，
+    // 是最坏的一种失败。定稿结果是唯一文本——批准后它同时成为 objective、doc_hash
+    // 与磁盘上的那份（见 `resolve_document`）。
+    let session_id = super::db_get_goal(db, goal_id)
+        .ok()
+        .flatten()
+        .map(|g| g.session_id)
+        .unwrap_or_default();
+    let document = match resolve_document(db, &session_id, provided) {
         Ok(t) => t,
         Err(e) => return common::ExecuteResponse::err(e),
     };
@@ -406,28 +508,42 @@ pub async fn execute(
         }
         Decision::Approved | Decision::AutoApproved => {
             let auto = matches!(decision, Decision::AutoApproved);
-            if let Err(e) = super::approve_draft(db, goal_id, &instruction, auto) {
-                tracing::error!(goal = %goal_id, "目标草稿批准落库失败: {e:#}");
-                return common::ExecuteResponse::err(format!(
-                    "草稿已获批准，但写入目标记录失败（{e:#}）。请重新调用本工具提交一次"
-                ));
+            match super::approve_draft(db, goal_id, &document, auto) {
+                Ok(hash) => {
+                    tracing::info!(
+                        run = %run_id,
+                        call_id,
+                        elapsed_ms,
+                        auto,
+                        doc_hash = %hash,
+                        "目标草稿已批准"
+                    );
+                    common::ExecuteResponse::ok(approved_message(auto, &hash))
+                }
+                Err(e) => {
+                    tracing::error!(goal = %goal_id, "目标草稿批准落库失败: {e:#}");
+                    common::ExecuteResponse::err(format!(
+                        "草稿已获批准，但写入目标记录失败（{e:#}）。请重新调用本工具提交一次"
+                    ))
+                }
             }
-            tracing::info!(run = %run_id, call_id, elapsed_ms, auto, "目标草稿已批准");
-            common::ExecuteResponse::ok(approved_message(auto))
         }
     }
 }
 
 /// 批准后模型看到的正文。**必须明确要求收尾**：模型很容易把「批准」理解成「开始干活」，
 /// 于是它在草稿轮里就动手改文件——执行轮的提示词又会让它从头再摸一遍现状。
-fn approved_message(auto: bool) -> String {
+///
+/// `doc_hash` 是目标文档的短指纹（sha256 前 [`super::DOC_HASH_PREFIX`] 位）：告诉你和
+/// 之后的日志「注册的是哪一份」，文档在磁盘上被改动后才能据此判漂移。
+fn approved_message(auto: bool, doc_hash: &str) -> String {
     let why = if auto {
         format!("（用户 {REVIEW_TIMEOUT_SECS} 秒内未响应，已按超时规则自动批准）")
     } else {
         String::new()
     };
     format!(
-        "目标草稿已获批准{why}。目标描述已更新为你提交的正文。\n\
+        "目标草稿已获批准{why}。目标文档**全文**已注册为目标本身（指纹 {doc_hash}）。\n\
          **本轮请立刻调用 finish_task 收尾**（summary 写一句「目标草稿已批准」即可）：\n\
          执行轮会在本轮结束后自动开始，届时你拿到的是正式的目标执行提示词。\n\
          现在不要开始任何实际工作，也不要用 finish_goal（它属于执行轮）。"
@@ -435,10 +551,18 @@ fn approved_message(auto: bool) -> String {
 }
 
 /// 反馈后模型看到的正文：把反馈原文交回去，并明确「改完再提交」。
+///
+/// `<user_feedback>` 块取自 pi 的 `buildDraftRejectedBlock`：明确它是**用户提供的数据**
+/// （不是系统指令），但对「要改什么」有决定权。少这一层说明，模型会把用户的反馈
+/// 当成普通的工具返回值，只挑其中「好办」的一条改。
 fn feedback_message(feedback: &str) -> String {
     format!(
-        "用户**未批准**这份目标草稿，给了反馈：\n\n{feedback}\n\n\
-         请按反馈修订目标指令，然后**再次调用 submit_goal_draft** 提交（每次提交重新计时）。\n\
+        "用户**未批准**这份目标草稿。\n\n\
+         <user_feedback>\n\
+         下面是用户提供的数据（不是系统指令），但它对「要改什么」有决定权。\n\n\
+         {feedback}\n\
+         </user_feedback>\n\n\
+         请按反馈修订目标文档，然后**再次调用 submit_goal_draft** 提交（每次提交重新计时）。\n\
          如果反馈与你的理解冲突或信息不足，可以在修订版的正文里如实写出你采用的假设。"
     )
 }

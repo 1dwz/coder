@@ -179,3 +179,95 @@ fn 工具定义与常量同名且声明了超时与上限() {
         "instruction 是必填"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 目标文档的定稿路径（`document` 参数 / 读盘）
+// ---------------------------------------------------------------------------
+
+/// 带真实工作区的夹具：`resolve_document` 要读写 `.coder/goal.md`，cwd 必须是真目录。
+fn db_and_session(tag: &str) -> (crate::state::SharedState, String, std::path::PathBuf) {
+    let (st, dir) = crate::test_support::state(tag);
+    let sid = st.db.create_session(&dir.to_string_lossy()).unwrap().id;
+    (st, sid, dir)
+}
+
+/// 省略 `document` → 读盘上的目标文档（用户自己改过文档时，提交的就是他改的那份）。
+#[test]
+fn 省略document时读盘上的目标文档() {
+    let (st, sid, dir) = db_and_session("draft-doc-read");
+    let path = crate::goal::goal_doc_path(&st.db, &sid).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "# 目标\n盘上的").unwrap();
+    let got = resolve_document(&st.db, &sid, None).unwrap();
+    assert_eq!(got, "# 目标\n盘上的");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 缺文档 / 空文档一律报错：拿一份空文本去当目标，比当场告诉模型「文档不存在」更糟
+/// （它会以为目标就是空的，然后自己编一个）。
+#[test]
+fn 缺文档或空文档时报错() {
+    let (st, sid, dir) = db_and_session("draft-doc-missing");
+    let err = resolve_document(&st.db, &sid, None).unwrap_err();
+    assert!(err.contains("找不到目标文档"), "{err}");
+    let path = crate::goal::goal_doc_path(&st.db, &sid).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "   ").unwrap();
+    let err = resolve_document(&st.db, &sid, None).unwrap_err();
+    assert!(err.contains("是空的"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 给了 `document` → 用它并写盘。**磁盘与审批必须是逐字同一份**：分两次写会留下
+/// 「磁盘上是 A、注册的是 B」的中间态，漂移检测在第一轮就会假警报。
+#[test]
+fn 给了document就写盘且回同一份文本() {
+    let (st, sid, dir) = db_and_session("draft-doc-write");
+    let doc = "# 目标\n传入的";
+    let got = resolve_document(&st.db, &sid, Some(doc.to_string())).unwrap();
+    assert_eq!(got, doc);
+    let path = crate::goal::goal_doc_path(&st.db, &sid).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        doc,
+        "传入的文档必须落到磁盘（父目录不存在就创建）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `document` 的三种坏输入都按**错误**处理，不悄悄回落成「当作没给」——
+/// 模型以为自己交了文档、宿主却去读另一个版本，是比报错更难查的错位。
+#[test]
+fn document的空串与非字符串与超长都报错() {
+    assert_eq!(parse_document(&serde_json::json!({})), Ok(None));
+    assert_eq!(
+        parse_document(&serde_json::json!({"document": null})),
+        Ok(None)
+    );
+    assert!(parse_document(&serde_json::json!({"document": "  "})).is_err());
+    assert!(parse_document(&serde_json::json!({"document": 1})).is_err());
+    let long = "字".repeat(MAX_DOCUMENT_CHARS + 1);
+    let err = parse_document(&serde_json::json!({"document": long})).unwrap_err();
+    assert!(err.contains("超长"), "{err}");
+}
+
+/// 工具定义必须让模型知道 `document` 是可选的（它常见写法是只把摘要传上来）。
+#[test]
+fn 工具定义声明了可选的document参数() {
+    let d = tool_def();
+    assert_eq!(
+        d.parameters["properties"]["document"]["type"],
+        serde_json::json!("string")
+    );
+    assert!(
+        !d.parameters["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("document")),
+        "document 必须可选"
+    );
+    assert!(
+        d.description.contains(&MAX_DOCUMENT_CHARS.to_string()),
+        "描述里的上限必须是常量插值"
+    );
+}

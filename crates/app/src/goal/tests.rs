@@ -820,7 +820,7 @@ async fn 恢复时对已声明完成的目标归档() {
 /// 而且没有任何报错。
 #[test]
 fn 三支提示词头部共用同一组常量() {
-    let first = first_round_prompt("目标 A", 8, 0);
+    let first = first_round_prompt("目标 A", 8, 0, false);
     let cont = continuation_prompt(
         &Goal {
             objective: "目标 A".into(),
@@ -832,7 +832,18 @@ fn 三支提示词头部共用同一组常量() {
         Some("上一轮做了 X"),
         None,
     );
-    let resumed = resume_prompt("目标 A", 1, 8, 0, STATUS_FAILED, Some("编译不过"), 2, 0);
+    let resumed = resume_prompt(
+        "目标 A",
+        1,
+        8,
+        0,
+        STATUS_FAILED,
+        Some("编译不过"),
+        2,
+        0,
+        false,
+        None,
+    );
     for (label, p) in [("首轮", &first), ("续跑", &cont), ("恢复", &resumed)] {
         assert!(
             p.starts_with(PROMPT_TITLE_PREFIX),
@@ -920,7 +931,7 @@ fn 回填goal轮提示词的kind且不误伤用户消息() {
     let sid = new_session(&state, ".");
 
     // 造三种历史行：真 goal 轮 / 用户仿写 / 已被标成 input 的行
-    let real_first = first_round_prompt("修好登录", 50, 0);
+    let real_first = first_round_prompt("修好登录", 50, 0, false);
     let real_cont = continuation_prompt(
         &Goal {
             objective: "修好登录".into(),
@@ -932,7 +943,18 @@ fn 回填goal轮提示词的kind且不误伤用户消息() {
         Some("上一轮做了 X"),
         None,
     );
-    let real_resume = resume_prompt("修好登录", 1, 50, 0, STATUS_FAILED, Some("原因"), 2, 0);
+    let real_resume = resume_prompt(
+        "修好登录",
+        1,
+        50,
+        0,
+        STATUS_FAILED,
+        Some("原因"),
+        2,
+        0,
+        false,
+        None,
+    );
     let mimicked = "【长期目标 · 我自己写的标题，后面没有那个标记】";
     let ordinary = "帮我把 src/a.rs 里的 X 改成 Y";
 
@@ -1018,7 +1040,7 @@ fn 回填goal轮提示词的kind且不误伤用户消息() {
 
 #[test]
 fn 首轮与续跑提示都含目标且不再有完成标准段() {
-    let first = first_round_prompt("修好登录", 8, 0);
+    let first = first_round_prompt("修好登录", 8, 0, false);
     assert!(first.contains("修好登录"));
     assert!(first.contains("finish_goal"));
     assert!(
@@ -1029,7 +1051,7 @@ fn 首轮与续跑提示都含目标且不再有完成标准段() {
     // 界面上从来没有输入入口，后端却留着字段与一段提示词分支，于是每轮都往提示词里塞
     // 「（用户未显式给出完成标准…）」这种固定文字——不携带任何用户信息。
     for p in [
-        first_round_prompt("x", 8, 0),
+        first_round_prompt("x", 8, 0, false),
         continuation_prompt(
             &Goal {
                 objective: "修好登录".into(),
@@ -1041,7 +1063,18 @@ fn 首轮与续跑提示都含目标且不再有完成标准段() {
             Some("已完成 A"),
             None,
         ),
-        resume_prompt("修好登录", 1, 8, 0, STATUS_FAILED, Some("编译不过"), 2, 0),
+        resume_prompt(
+            "修好登录",
+            1,
+            8,
+            0,
+            STATUS_FAILED,
+            Some("编译不过"),
+            2,
+            0,
+            false,
+            None,
+        ),
     ] {
         assert!(
             !p.contains("# 完成标准"),
@@ -1087,14 +1120,25 @@ fn 三支提示词共享同一套行为规则() {
         ..mk_goal("g", "s", STATUS_ACTIVE)
     };
     let prompts = [
-        ("首轮", first_round_prompt("修好登录", 8, 0)),
+        ("首轮", first_round_prompt("修好登录", 8, 0, false)),
         (
             "续跑",
             continuation_prompt(&g, "done", Some("已完成 A"), None),
         ),
         (
             "恢复",
-            resume_prompt("修好登录", 1, 8, 0, STATUS_FAILED, Some("编译不过"), 2, 0),
+            resume_prompt(
+                "修好登录",
+                1,
+                8,
+                0,
+                STATUS_FAILED,
+                Some("编译不过"),
+                2,
+                0,
+                false,
+                None,
+            ),
         ),
     ];
     // 每条都必须出现在三支里。这些是「跨轮可接续」与「有界终止」的全部依据，
@@ -1724,9 +1768,9 @@ fn blocked续跑提示含次数与换做法要求() {
     assert!(p2.contains("Token 预算"));
     assert!(p2.contains("剩余约 75000"));
     // 首轮提示在有预算时也要带预算行
-    let first = first_round_prompt("o", 8, 100_000);
+    let first = first_round_prompt("o", 8, 100_000, false);
     assert!(first.contains("Token 预算"));
-    let first0 = first_round_prompt("o", 8, 0);
+    let first0 = first_round_prompt("o", 8, 0, false);
     assert!(!first0.contains("Token 预算"));
 }
 
@@ -2593,6 +2637,76 @@ fn 暂停后恢复是原地续跑轮次与用量都不重算() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 恢复时用户塞的一句话必须进新一轮提示词，且要说明「它优先于续跑样板」。
+///
+/// 只把话拼进提示词是不够的：恢复提示词整段都是宿主的样板，模型会把用户的指示当成
+/// 同等级的补充信息、先按样板把目标推一轮再说。这段测试钉的是「用户数据 + 优先级」两句
+/// 声明与原文三者**同时在场**。
+#[test]
+fn 恢复时附带的用户指示进提示词且优先于续跑样板() {
+    let (state, dir) = state_and_dir("goal-resume-note");
+    let sid = new_session(&state, ".");
+    let gid = seeded_active_goal(&state, &sid, "做事", 2);
+    let g = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    let run_id = g.current_run_id.clone().unwrap();
+    supervise(&state, &sid, &run_id, "cancelled", None, None);
+
+    let note = "注意：已经切换到本地工程，别再反编译 APK";
+    let resumed = scoped(|| resume(&state, &gid, Some(note)).unwrap());
+    let run = state
+        .db
+        .get_run(resumed.current_run_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        run.user_content.contains("<user_note>"),
+        "用户指示必须以 user_note 块注入：{}",
+        run.user_content
+    );
+    assert!(run.user_content.contains(note), "原话不得被改写");
+    assert!(
+        run.user_content.contains("不是系统指令") && run.user_content.contains("优先"),
+        "缺了「用户数据 + 优先级高于续跑样板」的声明，模型会把它当普通补充信息：{}",
+        run.user_content
+    );
+    // 块必须在目标之后（先交付目标上下文，再交付转向指令），且在「中断说明」之前。
+    let at_note = run.user_content.find("<user_note>").unwrap();
+    let at_header = run.user_content.find("# 目标").unwrap();
+    let at_interrupt = run.user_content.find("# 上一次执行的中断").unwrap();
+    assert!(
+        at_header < at_note && at_note < at_interrupt,
+        "user_note 的位置不对（目标 {} / 指示 {} / 中断 {}）",
+        at_header,
+        at_note,
+        at_interrupt
+    );
+
+    // 空串 / 纯空白 / 不传，三者都不该留下一个空块。
+    // 每条用独立会话：恢复后的 gid 仍占着原会话的活跃位（库级唯一索引管着）。
+    for (i, empty) in [Some("   "), None].into_iter().enumerate() {
+        let sid2 = new_session(&state, ".");
+        let g2 = seeded_active_goal(&state, &sid2, &format!("再做一次-{i}"), 2);
+        let run2_id = db_get_goal(&state.db, &g2)
+            .unwrap()
+            .unwrap()
+            .current_run_id
+            .unwrap();
+        supervise(&state, &sid2, &run2_id, "cancelled", None, None);
+        let r2 = scoped(|| resume(&state, &g2, empty).unwrap());
+        let content = state
+            .db
+            .get_run(r2.current_run_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap()
+            .user_content;
+        assert!(
+            !content.contains("<user_note>"),
+            "没有实际内容时不得留空块：{content}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 主动暂停（`POST /api/goals/:id/pause`）：只有进行中的目标能暂停，且要取消当前轮。
 #[test]
 fn 主动暂停目标且只有进行中的目标可暂停() {
@@ -2711,4 +2825,214 @@ fn 会话已有活跃目标时恢复暂停目标被拒() {
     assert_eq!(after.usage_since, None, "被拒不得写入计量起点");
     let _ = gid_active;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 目标文档载体与漂移检测
+// ---------------------------------------------------------------------------
+
+/// 会话工作区里的目标文档路径。
+///
+/// **故意不与** [`goal_doc_path`] 共用：两边都从同一批常量拼，「路径约定变了」会同时
+/// 改两处；这里重复一份是为了钉住约定本身（目录名 + 文件名）。
+fn goal_doc_file(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join(crate::paths::PROJECT_CONFIG_DIR)
+        .join(GOAL_DOC_NAME)
+}
+
+/// 建一条 `drafting` 目标（批准路径的被测对象）。
+fn drafting_goal(state: &SharedState, sid: &str) -> String {
+    let g = mk_goal(&format!("gd-{sid}"), sid, STATUS_DRAFTING);
+    db_insert_goal(&state.db, &g).unwrap();
+    g.id
+}
+
+/// 把 `drafting` 目标翻成 `active` 并挂一条已终态的 run（可直接喂给 `supervise`）。
+fn activate(state: &SharedState, sid: &str, gid: &str) -> String {
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE goals SET status=?2 WHERE id=?1 AND status=?3",
+            rusqlite::params![gid, STATUS_ACTIVE, STATUS_DRAFTING],
+        )
+        .unwrap();
+    let run = state.runs.create(sid, "上一轮").unwrap();
+    state.db.update_run_status(&run.id, "running").unwrap();
+    state.db.finish_run_or_log(&run.id, "done", None);
+    let mut g = db_get_goal(&state.db, gid).unwrap().unwrap();
+    g.current_run_id = Some(run.id.clone());
+    db_save_goal(&state.db, &g).unwrap();
+    run.id
+}
+
+/// pi 缺陷 #1 的修正点：批准必须记下文档指纹，否则此后无从判断文档被改过。
+#[test]
+fn 批准目标时记下文档指纹且目标本身是文档全文() {
+    let (state, dir) = state_and_dir("goal-doc-hash");
+    let sid = new_session(&state, dir.to_str().unwrap());
+    let gid = drafting_goal(&state, &sid);
+    let doc = "目标文档 v1";
+    let short = approve_draft(&state.db, &gid, doc, true).unwrap();
+    let after = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    let full = sha256_hex(doc);
+    assert_eq!(
+        after.doc_hash.as_deref(),
+        Some(full.as_str()),
+        "批准必须记下文档指纹（pi 缺陷 #1：另有批准入口不写 docHash）"
+    );
+    assert_eq!(after.doc_drift, 0, "刚批准的目标不该带着漂移标记");
+    assert_eq!(after.objective, doc, "目标是文档全文，不是审批卡上那段摘要");
+    assert_eq!(after.draft_approved, 1);
+    assert_eq!(short.as_str(), &full[..DOC_HASH_PREFIX]);
+    assert_eq!(short.chars().count(), DOC_HASH_PREFIX);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 漂移三处呈现里最关键的一处：下一轮提示词必须带上「注册副本才是权威目标」。
+#[tokio::test]
+async fn 文档被改动后推进时记漂移并把提示写进下一轮() {
+    let (state, dir) = state_and_dir("goal-doc-drift");
+    let sid = new_session(&state, dir.to_str().unwrap());
+    let path = goal_doc_file(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "目标文档 v1").unwrap();
+    let gid = drafting_goal(&state, &sid);
+    approve_draft(&state.db, &gid, "目标文档 v1", true).unwrap();
+    let run_id = activate(&state, &sid, &gid);
+
+    // 文档被改小了：模型若拿磁盘版本当目标，就会照着它把目标做小。
+    std::fs::write(&path, "目标文档 v2（已被缩小）").unwrap();
+    supervise(&state, &sid, &run_id, "done", Some("本轮做了 A"), None);
+
+    let after = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(after.doc_drift, 1, "磁盘与注册副本不一致必须落库");
+    let new_run = state
+        .db
+        .get_run(after.current_run_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        new_run.user_content.contains("目标文档在磁盘上已被改动过"),
+        "下一轮提示词必须带漂移提示：{}",
+        new_run.user_content
+    );
+    let status = execute_status(&state.db, &sid);
+    assert_eq!(status["doc_drift"], serde_json::json!(true));
+    assert!(
+        status["doc_drift_notice"]
+            .as_str()
+            .unwrap()
+            .contains("目标文档在磁盘上已被改动过"),
+        "get_goal_status 也必须带同一句提示：{status}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 判据是**内容**而不是「改过一次就永久标记」：改回注册时的内容，漂移必须消失。
+#[tokio::test]
+async fn 文档恢复一致后漂移标记清零() {
+    let (state, dir) = state_and_dir("goal-doc-drift-clear");
+    let sid = new_session(&state, dir.to_str().unwrap());
+    let path = goal_doc_file(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "目标文档 v1").unwrap();
+    let gid = drafting_goal(&state, &sid);
+    approve_draft(&state.db, &gid, "目标文档 v1", true).unwrap();
+    let run_id = activate(&state, &sid, &gid);
+
+    std::fs::write(&path, "被改过").unwrap();
+    supervise(&state, &sid, &run_id, "done", Some("本轮做了 A"), None);
+    let drifted = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(drifted.doc_drift, 1, "前置条件：先要有漂移");
+
+    std::fs::write(&path, "目标文档 v1").unwrap();
+    let run2 = drifted.current_run_id.clone().unwrap();
+    state.db.finish_run_or_log(&run2, "done", None);
+    supervise(&state, &sid, &run2, "done", Some("本轮做了 B"), None);
+    let after = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(after.doc_drift, 0, "文档恢复一致后必须清掉漂移标记");
+    assert_eq!(
+        execute_status(&state.db, &sid)["doc_drift"],
+        serde_json::json!(false)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 宁可漏报，也不能把一个无从比对的差异说成漂移。
+#[test]
+fn 没有注册指纹或读不到文档时不得谎报漂移() {
+    let (state, dir) = state_and_dir("goal-doc-nohash");
+    let sid = new_session(&state, dir.to_str().unwrap());
+    let path = goal_doc_file(&dir);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "随便什么内容").unwrap();
+    let gid = insert_goal(&state, &sid, "g-nohash", STATUS_ACTIVE);
+    let mut g = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    g.doc_hash = None;
+    check_doc_drift(&state.db, &mut g);
+    assert_eq!(g.doc_drift, 0, "迁移前开启的老目标没有指纹，无从比对");
+    g.doc_hash = Some(sha256_hex("x"));
+    std::fs::remove_file(&path).unwrap();
+    check_doc_drift(&state.db, &mut g);
+    assert_eq!(g.doc_drift, 0, "读不到文档时也不得报漂移");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 草稿提示词是「写文档」这一动作的载体：路径与十节骨架缺一不可。
+#[test]
+fn 草稿提示词写明文档路径与十节骨架且不夹带执行期规则() {
+    let (state, dir) = state_and_dir("goal-draft-prompt");
+    let sid = new_session(&state, dir.to_str().unwrap());
+    let path = doc_path_display(&state.db, &sid);
+    let p = draft_prompt("修好登录", 8, 0, &path);
+    assert!(p.contains(&path), "必须明写写到哪个文件：{p}");
+    for h in [
+        "## 0. 元信息",
+        "## 1. 一句话目标",
+        "## 2. 交付物清单",
+        "## 3. 四层验收",
+        "## 4. 反假阳性条款",
+        "## 5. 不做清单",
+        "## 6. 失败判据",
+        "## 7. 回滚路径",
+        "## 8. 待裁决项",
+        "## 9. 里程碑表",
+        "## 10. 现状速写",
+    ] {
+        assert!(p.contains(h), "十节骨架缺一节：{h}");
+    }
+    assert!(p.contains(draft::TOOL_NAME));
+    assert!(
+        !p.contains("进度接力"),
+        "草稿轮不得夹带执行期规则（那会让模型在草稿轮里就动手改文件）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 用户反馈以 `<user_feedback>` 块注入（pi 的 `buildDraftRejectedBlock`）。
+#[test]
+fn 草稿重来一轮的提示词带user_feedback块() {
+    let with = draft_prompt_retry(
+        "修好登录",
+        8,
+        0,
+        ".coder/goal.md",
+        Some("上轮总结"),
+        Some("把验收写具体"),
+    );
+    assert!(with.contains("<user_feedback>"));
+    assert!(with.contains("把验收写具体"));
+    assert!(with.contains(".coder/goal.md"));
+    let without = draft_prompt_retry("修好登录", 8, 0, ".coder/goal.md", None, None);
+    assert!(
+        without.contains("<user_feedback>"),
+        "没反馈时块仍在：回退措辞由它承载"
+    );
+    assert!(without.contains("没有新的用户反馈"));
+    assert!(
+        without.contains("不要改动任何项目文件"),
+        "硬限制两段仍要复用：{without}"
+    );
 }

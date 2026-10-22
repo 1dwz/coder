@@ -27,7 +27,13 @@ t('常量是契约值（跨语言同源断言在 goalContract.test.mjs）', () =
 })
 
 t('parseDraft：只认本工具，且 instruction 必须是非空字符串', () => {
-  assert.deepEqual(parseDraft(TOOL_NAME, { instruction: '  把登录修好  ' }), { instruction: '把登录修好' })
+  assert.deepEqual(parseDraft(TOOL_NAME, { instruction: '  把登录修好  ' }), { instruction: '把登录修好', document: '' })
+  // document 是可选参数（后端省略时读 .coder/goal.md）：给了就带上，空白视同没给
+  assert.deepEqual(
+    parseDraft(TOOL_NAME, { instruction: '摘要', document: '\n# 目标\n正文\n' }),
+    { instruction: '摘要', document: '# 目标\n正文' },
+  )
+  assert.equal(parseDraft(TOOL_NAME, { instruction: '摘要', document: '   ' }).document, '')
   // 工具名不匹配 → null（其它工具的卡片不接管）
   assert.equal(parseDraft('finish_task', { instruction: 'x' }), null)
   // 非法形状一律 null：渲染半张点不动的卡片比退回通用工具行更糟

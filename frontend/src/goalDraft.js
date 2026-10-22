@@ -20,17 +20,27 @@ export const REVIEW_TIMEOUT_SECS = 180
 /// 前端提前拦住超长输入，避免用户打了一大段才收到 400。
 export const MAX_FEEDBACK_CHARS = 2000
 
-/// 解析工具参数里的草稿正文。
+/// 解析工具参数里的草稿摘要与目标文档。
 ///
 /// 返回 `null` = 「这不是一次可渲染的草稿」：工具名不匹配，或 `instruction` 不是非空字符串。
 /// **刻意不猜**：参数不合法时退回通用工具行（至少显示原始 args），比渲染半张卡片诚实
 /// ——后端在校验阶段就会拒绝，走到这里的只会是被截断的历史数据。
+///
+/// `document` 是**可选**的（后端省略时会去读 `.coder/goal.md`，省掉双倍 token），
+/// 所以这里也允许缺省：缺省时 `document` 为空串，卡片改提示「全文在工作区文件里」——
+/// 不能因为模型没重复一遍文档就说这张卡不合法。
 export function parseDraft(toolName, args) {
   if (toolName !== TOOL_NAME) return null
   const raw = args && typeof args.instruction === 'string' ? args.instruction.trim() : ''
   if (!raw) return null
-  return { instruction: raw }
+  const doc = args && typeof args.document === 'string' ? args.document.trim() : ''
+  return { instruction: raw, document: doc }
 }
+
+/// 目标文档在工作区里的相对路径（后端 `goal::goal_doc_path` 的末两段）。
+///
+/// 与后端同值：卡片在模型省略 `document` 时用它告诉用户「去哪儿读全文」。
+export const GOAL_DOC_RELATIVE = '.coder/goal.md'
 
 /// 空审批草稿。`mode` 只是本地交互态（'review' 待决定 / 'feedback' 正在写反馈）。
 export function createReview() {

@@ -19,6 +19,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = "8"
 mime_guess = "2"
 base64 = "0.22"
+# 目标文档指纹（sha256）：漂移检测要与「审批那一刻的冻结副本」逐字比对，
+# 不能用「长度 + 时间戳」这类可碰撞的近似指纹。
+sha2 = "0.11"
 rfd = "0.15"
 encoding_rs = "0.8"
 chardetng = "0.1"

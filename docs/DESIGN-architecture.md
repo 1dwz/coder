@@ -140,9 +140,13 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 
 见 `docs/DESIGN-goal.md`。要点：目标状态落 `goals` 表（每会话至多一个**占活跃位**的目标，
 `drafting` 与 `active` 两种，由部分唯一索引 `idx_goals_one_active` 兜底）；`/goal` 之后先走一个
-**草稿轮**（`drafting`）——模型探索后调 `submit_goal_draft` 阻塞等人批准（180s 超时自动批准），
-批准后 `supervise → start_execution` 才开第 1 个执行轮；`finish_goal` 是**整个目标**的完成出口
-（`finish_task` 只结束本轮，supervise 会再开下一轮）。目标工具由
+**草稿轮**（`drafting`）——模型探索后**把目标写成 `.coder/goal.md`（十节骨架）**再调
+`submit_goal_draft` 阻塞等人批准（180s 超时自动批准），批准后该文档**全文**成为目标并记下 sha256
+（`goals.doc_hash`，用于漂移检测），`supervise → start_execution` 才开第 1 个执行轮；
+`finish_goal` 是**整个目标**的完成出口（`finish_task` 只结束本轮，supervise 会再开下一轮）。
+终态集合含 **`paused`**（可恢复：停止当前轮或配额耗尽；恢复是原地续跑，不重算轮次与用量），
+与 `cancelled`（显式放弃）区分——两者都取消当前轮 run，但 `cancel` 先落终态再发取消信号，
+`supervise` 只认 `status='active'` 的目标，因此不会把放弃误写成暂停。目标工具由
 `tool_catalog::inject_goal_defs(defs, round)` 在**白名单过滤之后**注入，`Pipeline` 里没有任何
 goal 特例——完成出口是协议动作而不是「能力」，用 `minimal` 等收窄模式开启目标时也能正常收尾，
 但不需要给白名单开后门。提问超时按上下文分流（`goal::ask_timeout_secs`）。

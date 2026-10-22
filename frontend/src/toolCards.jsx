@@ -28,6 +28,7 @@ import {
   TOOL_NAME as GOAL_DRAFT_TOOL, REVIEW_TIMEOUT_SECS as DRAFT_TIMEOUT_SECS,
   parseDraft, createReview, startFeedback, backToReview, setFeedback,
   canSubmitFeedback, buildApprove, buildFeedback, countdownText, approvedNotice,
+  GOAL_DOC_RELATIVE,
 } from './goalDraft.js'
 // 目标工具名与状态字面量都从 `goalCard.js` 取（**唯一来源**）：写死字面量时后端改名
 // 只会让「目标达成」卡静默退回通用工具行，没有任何报错。
@@ -842,7 +843,7 @@ function AskAnswers({ lines }) {
 ///
 /// 倒计时按 `REVIEW_TIMEOUT_SECS` 走：超时后后端**自动批准**，卡片必须说清这件事，
 /// 否则用户会以为「我不理它就一直等着」。
-function GoalDraftCard({ msg, instruction, res, done }) {
+function GoalDraftCard({ msg, instruction, document, res, done }) {
   const [review, setReview] = useState(() => createReview())
   const [phase, setPhase] = useState('idle')   // idle | sending | sent | error
   const [err, setErr] = useState('')
@@ -893,11 +894,23 @@ function GoalDraftCard({ msg, instruction, res, done }) {
       <div className="tool-row">
         <span className="ico"><Icon /></span>
         <span className="label">提交目标草稿</span>
-        <span className="meta">{instruction.length} 字符</span>
+        <span className="meta">{instruction.length} 字符摘要{document ? ` · 文档 ${document.length} 字符` : ''}</span>
         {stateNode}
       </div>
       <div className="gd-body">
         <div className="gd-draft">{instruction}</div>
+        {/* 目标文档才是批准后真正成为目标的东西（后端 `goal::approve_draft` 写的是它），
+            所以审批人必须能读到全文。模型省略 `document` 时省了 token，卡片就指路到磁盘。 */}
+        {document ? (
+          <details className="gd-doc">
+            <summary>目标文档全文 · {document.length} 字符（批准后它就是目标本身）</summary>
+            <pre className="result-preview">{document.length > 20000 ? `${document.slice(0, 20000)}\n…（已截断，完整内容见 ${GOAL_DOC_RELATIVE}）` : document}</pre>
+          </details>
+        ) : (
+          <div className="gd-hint">
+            目标文档全文在工作区的 <code>{GOAL_DOC_RELATIVE}</code>（可先打开核对再批准）。
+          </div>
+        )}
         {done ? (
           <pre className={`result-preview${res?.ok === false ? ' ask-declined' : ''}`}>
             {(res?.ok === false ? res.error : res.output) || '（审批已结束）'}
@@ -905,7 +918,7 @@ function GoalDraftCard({ msg, instruction, res, done }) {
         ) : (
           <>
             <div className="gd-hint">
-              批准后目标就按这份指令开跑；不满意就直接写反馈，模型会按它改完再提交一次。
+              批准后目标就按这份目标文档（不是上面这段摘要）开跑；不满意就直接写反馈，模型会按它改完再提交一次。
               {' '}不理它 {Math.round(DRAFT_TIMEOUT_SECS / 60)} 分钟后自动批准。
             </div>
             {review.mode === 'feedback' && (
@@ -1029,7 +1042,7 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
   // 目标草稿审批卡：同上——参数不合法（instruction 缺失）就退回通用工具行。
   if (msg.tool_name === GOAL_DRAFT_TOOL) {
     const d = parseDraft(msg.tool_name, args)
-    if (d) return <GoalDraftCard msg={msg} instruction={d.instruction} res={res} done={done} />
+    if (d) return <GoalDraftCard msg={msg} instruction={d.instruction} document={d.document} res={res} done={done} />
   }
   if (meta.kind === 'subagent' && Array.isArray(args.tasks)) {
     return <SubagentTasks msg={msg} args={args} res={res} />

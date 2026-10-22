@@ -63,7 +63,8 @@ crates/app/src/
   agents.rs skills.rs subagent/   内置两类子代理（general/explore）与自定义；技能；派发、记录与恢复
   mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）
   snapshots/ ask/ plan/ finish/   任务级文件快照与撤销；阻塞式提问；计划；结束任务
-  goal/                        长期目标：跨多轮自动推进、finish_goal 完成出口、目标内提问短超时
+  goal/                        长期目标：跨多轮自动推进、目标文档（.coder/goal.md）审批与漂移检测、
+                               暂停/原地续跑、finish_goal 完成出口、目标内提问短超时
   autopilot/                   无人值守任务与结果落盘、遗留任务回收
   workspaces.rs folders.rs pins.rs title.rs   工作区、目录、置顶别名、会话标题生成
   hot_reload.rs paths.rs state.rs text.rs frontmatter.rs auth.rs clock.rs win_dialog.rs
