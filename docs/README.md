@@ -45,6 +45,7 @@
 | `DESIGN-modes.md` | 模式系统：多模式（内置 + 工作区 **容器** `.coder/modes/<模式名>/` + **设置页编辑**）、**模式专属技能与 `skills` 三态开关**、模式模板即完整 system、极简的 `external = false`、会话级锁定、只支持容器布局、指令来源单一、三段边界 | **现状描述** | 可变值（模式表、roster、端点、常量）见代码与 `.coder/memory/运行模式与只读门禁.md` / `模式设置与工具白名单.md` / `skills-subsystem.md`；调研出处见 `research/mode-system-survey.md` / `research/mode-systems-design-patterns.md` |
 | `DESIGN-goal.md` | 长期目标（goal）：一个 goal 轮 = 一个普通 run、`goals` 表与单活索引、`supervise` 续跑/终止决策与在 `finalize_run` 里的顺序、`finish_goal` vs `finish_task`、提问短超时、重启恢复、前端目标条/结论卡 | **现状描述** | 可变值（设置键名、常量、端点、界面入口）见代码与 `.coder/memory/`；架构链路见 `DESIGN-architecture.md` §3.4 / §3.5 |
 | `DESIGN-commands.md` | **命令机制**：为什么与技能分开、`when` 触发条件为何是「主动路由」的全部依据、人机双入口怎么共用一份定义、同名时技能优先、`external` 闸门 | **现状描述** | 命令条数、常量与端点字段见代码与 `.coder/memory/命令机制.md`；使用者用法见 `CONFIGURATION.md` §5.5 |
+| `DESIGN-codex-parity.md` | **codex 对标矩阵**：12 个机制的「codex 语义 vs 本仓现状（文件:行号）→ 差距 → 结论 → 落点工作项」；含「明确不做」两条（OS 级沙箱 / 网络默认禁用）的理由与重新评估条件、实施顺序与依赖链、未取证的假设清单 | **现状描述** | codex 侧事实唯一来源是 `.tmp/codex-mechanisms.md`（不随仓库发布，需重新取证时按该文件的克隆口径重做）；本仓可变值（行号、常量）以代码为准 |
 
 `research/` 下的文件（`pi-reference.md`：pi 的分层提示词与压缩机制；`mode-system-survey.md`：
 codex / claude-code / gemini-cli / pi 四家的模式与 profile 系统对照；`mode-systems-design-patterns.md`：
