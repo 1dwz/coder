@@ -50,6 +50,8 @@ pwsh -NoProfile -File e2e/single-mode.e2e.ps1 -Binary target/release/coder.exe
 
 ## 记录
 
-- 2026-10-22/23：两次全新运行均 **50/50** 通过（`.tmp/e2e/20261023-001819`、
-  `.tmp/e2e/20261023-001909`）；第一次异步 `CHILD-OK`、worktree 文件、depth=2 工具面与取消
-  都在真实网关日志/DB/文件系统上核对过。
+- 2026-10-22/23：debug 与 release 各连续跑两次，均 **50/50** 通过：
+  `.tmp/e2e/20261023-001819`、`20261023-001909`（debug），
+  `.tmp/e2e/20261023-011024`、`20261023-011108`（release）。
+  异步 `CHILD-OK`、worktree 文件、depth=2 工具面与取消都在真实网关日志/DB/文件系统上核对过；
+  release 运行还对照了生产 `/api/health` 200 与 `/api/modes` 404。
