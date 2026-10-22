@@ -25,7 +25,6 @@ export const EMPTY_TURN_VIEW = Object.freeze({
   busy: false,       // 该会话是否有回合在跑
   phase: null,       // thinking / tool / subagent / retrying / null
   retry: null,       // 最后一条 `retry` 事件（替换语义：重试是状态，不是历史）
-  plan: false,       // 本回合是否只读回退（`run.mode === 'plan'`，来自后端）
 })
 
 /// 归属判据的**唯一实现**：这份视图是否属于 `currentId`。
@@ -56,7 +55,7 @@ export function reduceTurnView(view, action) {
       const { type, sessionId, ...init } = action
       if (!sessionId) return view
       // 一次写入归属 + 本次回合的全部读数（未给的走空视图默认值）：
-      // 用**同一份**默认值起步，避免「上次回合的 plan 标记漏进新回合」这类残留。
+      // 用**同一份**默认值起步，避免上一个回合的读数漏进新回合。
       // `busy` 缺省为真：begin 的语义就是「开一个回合」，调用方不必重复声明。
       return { ...EMPTY_TURN_VIEW, busy: true, ...init, sessionId }
     }

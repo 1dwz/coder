@@ -661,8 +661,8 @@ t('设置页导航：分组与项目齐全，且每项都有说明（说明在�
   const flat = SETTINGS_GROUPS.flatMap((g) => g.items)
   assert.deepEqual(
     flat.map((i) => i.key),
-    ['model', 'general', 'goal', 'mcp', 'plugin', 'modes', 'agents', 'catalog', 'tasks', 'storage'],
-    '十个分区一个都不能少（漏一个就等于那一页进不去）',
+    ['model', 'general', 'goal', 'mcp', 'plugin', 'agents', 'catalog', 'tasks', 'storage'],
+    '九个分区一个都不能少（漏一个就等于那一页进不去）',
   )
   // key 必须唯一：侧栏按 key 高亮、`settingsTab` 按 key 分发内容，重复 key 会让两个分区
   // 同时高亮、或点一个进到另一个。
@@ -846,7 +846,7 @@ t('effectiveModel：入参缺失不抛，context_window 非法值归零', () => 
   }
 })
 
-t('navBadgeCount：只有 mode/agent/storage 在 0 时返回 null（不占位）', () => {
+t('navBadgeCount：只有 agent/storage 在 0 时返回 null（不占位）', () => {
   // 注：入参的存储告警数键名是 `warnCount`（与 `storageStats.js::warnCount` 同名），
   // 这会被 `check-imports.mjs` 的「测试里定义了某导出的同名标识符」判据误判成
   // 「抄了一份实现、应该 import」。本文件只把它当**对象键**传参，不重实现它，
@@ -856,24 +856,21 @@ t('navBadgeCount：只有 mode/agent/storage 在 0 时返回 null（不占位）
   assert.equal(navBadgeCount('model', empty), 0)
   assert.equal(navBadgeCount('mcp', empty), 0)
   assert.equal(navBadgeCount('plugin', empty), 0)
-  // modes / agents / storage 在 0 时给 null（不挂空徽标）
-  assert.equal(navBadgeCount('modes', empty), null)
+  // agents / storage 在 0 时给 null（不挂空徽标）
   assert.equal(navBadgeCount('agents', empty), null)
   assert.equal(navBadgeCount('storage', empty), null)
   // 有值就给数
-  const some = { ...empty, modeCount: 3, agentCount: 2, storageWarns: 1 }
-  assert.equal(navBadgeCount('modes', some), 3)
+  const some = { ...empty, agentCount: 2, storageWarns: 1 }
   assert.equal(navBadgeCount('agents', some), 2)
   assert.equal(navBadgeCount('storage', some), 1)
   // catalog 永不挂徽标（只读清单不表达「需要处理什么」）
-  assert.equal(navBadgeCount('catalog', { ...some, modeCount: 9 }), null)
+  assert.equal(navBadgeCount('catalog', some), null)
   // 未知 key 也返回 null
   assert.equal(navBadgeCount('nope', some), null)
 })
 
 t('navBadgeCount：入参缺失不抛', () => {
   assert.equal(navBadgeCount('model'), 0)
-  assert.equal(navBadgeCount('modes'), null)
 })
 
 // 接线：引用清单 / 失效引用必须传入**由 settings 派生的草稿**，不得传 `null`。

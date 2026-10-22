@@ -250,6 +250,13 @@ async fn 启动恢复收掉pending与running记录() {
         parent_run_id: None,
         parent_tool_call_id: None,
         task_index: None,
+        batch_id: None,
+        depth: 1,
+        parent_subagent_run_id: None,
+        root_run_id: None,
+        isolation: None,
+        patch_path: None,
+        diff_stat: None,
         name: id.into(),
         task: "t".into(),
         status,
@@ -648,6 +655,13 @@ fn run_crud_flow() {
         parent_run_id: None,
         parent_tool_call_id: None,
         task_index: None,
+        batch_id: None,
+        depth: 1,
+        parent_subagent_run_id: None,
+        root_run_id: None,
+        isolation: None,
+        patch_path: None,
+        diff_stat: None,
         name: "调研员".into(),
         task: "梳理模块结构".into(),
         status: RunStatus::Pending,
@@ -1119,4 +1133,25 @@ fn 结果截断文案含提示语且保留合法前缀() {
     // 未超限时前缀原样，提示语仍由调用方负责拼接
     let small = "你好，世界";
     assert_eq!(crate::text::truncate_bytes(small, 1024), small);
+}
+
+/// 递归深度与单根预算：设置值必须被夹到文档承诺的范围。
+///
+/// 夹紧发生在**读取时**（`max_depth` / `max_runs_per_root`），因为设置页与 API
+/// 都可能被手改成 99；跑到一半才发现深度无上界会直接放大成指数级委派。
+#[tokio::test]
+async fn 深度与单根预算读取时夹紧() {
+    let (state, dir) = test_state("depth-budget");
+    assert_eq!(max_depth(&state.db), 2, "默认深度必须是 2");
+    assert_eq!(max_runs_per_root(&state.db), 50, "默认单根预算必须是 50");
+    state.db.set_setting("subagent_max_depth", "99").unwrap();
+    state
+        .db
+        .set_setting("subagent_max_runs_per_root", "0")
+        .unwrap();
+    assert_eq!(max_depth(&state.db), 3);
+    assert_eq!(max_runs_per_root(&state.db), 1);
+    state.db.set_setting("subagent_max_depth", "x").unwrap();
+    assert_eq!(max_depth(&state.db), 2, "非法值回落默认，而不是 0");
+    let _ = std::fs::remove_dir_all(&dir);
 }

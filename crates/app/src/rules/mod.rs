@@ -320,10 +320,6 @@ const BUILTIN_RULE_FILES: &[(&str, &str)] = &[
         include_str!("../../resources/rules/rule-maintenance.md"),
     ),
     (
-        "how-to-write-mode",
-        include_str!("../../resources/rules/how-to-write-mode.md"),
-    ),
-    (
         "how-to-write-agent",
         include_str!("../../resources/rules/how-to-write-agent.md"),
     ),

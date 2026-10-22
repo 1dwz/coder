@@ -22,12 +22,11 @@ const read = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)),
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
-t('两个 admin 模块不得再持有 Target / resolve_write_target / require_cwd 的副本', () => {
+t('admin 模块不得再持有 Target / resolve_write_target / require_cwd 的副本', () => {
   // 第 4 轮把这三件收敛到 `routes/respond.rs`。此前两处各写一份、连 impl 的三个方法
   // 都逐字相同，而拒绝文案已经开始漂移——两边测试都只断言「错误里有 scope 三个字母」。
   for (const rel of [
     '../../crates/app/src/routes/agents_admin.rs',
-    '../../crates/app/src/routes/modes_admin.rs',
   ]) {
     const src = read(rel)
     for (const local of [

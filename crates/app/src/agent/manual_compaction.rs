@@ -29,7 +29,7 @@
 //!    （历史已标记取代、摘要没写进去）等于直接丢历史，比不压坏得多。
 
 use super::compaction::{commit_compaction, compact_with_llm};
-use super::{build_round_tools, build_system_prompt, capability_now};
+use super::{build_round_tools, build_system_prompt};
 use crate::context::{self, CompactionConfig};
 use crate::llm::{ChatMessage, LlmConfig, ToolSchema};
 use crate::state::SharedState;
@@ -186,10 +186,9 @@ fn llm_config_for(state: &SharedState, session_id: &str) -> anyhow::Result<LlmCo
 ///
 /// 手动压缩发生在轮边界（无活跃任务），取当前装配结果即可，无需还原历史某一轮的原样。
 async fn round_schemas(state: &SharedState, cwd: &str) -> std::sync::Arc<Vec<ToolSchema>> {
-    let mode = capability_now(cwd, crate::run_mode::RunMode::Default);
     // 摘要请求与主对话共享前缀才命中上游缓存；这里按「非 goal 轮」装配即可——
     // 手动压缩发生在轮边界，且 finish_goal 的存在与否不影响摘要本身。
-    build_round_tools(state, cwd, true, &mode, crate::goal::GoalRound::None, None).await
+    build_round_tools(state, cwd, true, crate::goal::GoalRound::None, None).await
 }
 
 /// 由 DB 历史重建 `[system, 检查点…, 正文…]`，并返回与之等长的 DB 行 id 表。
@@ -211,15 +210,8 @@ async fn rebuild_visible(
     // 和 `preview` 同一个取值口径 `active_model_for_session`，不另立一套解析）。
     let model_identity = crate::settings::active_model_for_session(&state.db, Some(session_id))
         .map(|m| m.identity());
-    let (system_text, _context_text) = build_system_prompt(
-        cwd,
-        state,
-        true,
-        &crate::run_mode::RunMode::Default,
-        model_identity.as_ref(),
-        None,
-    )
-    .await;
+    let (system_text, _context_text) =
+        build_system_prompt(cwd, state, true, model_identity.as_ref(), None).await;
     let mut messages = vec![ChatMessage {
         role: "system".into(),
         content: Some(system_text),

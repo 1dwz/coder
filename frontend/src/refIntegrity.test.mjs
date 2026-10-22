@@ -107,7 +107,7 @@ const CODE_SRC = [...walk('crates/app/src', ['.rs']), ...FRONT_FILES]
 
 /** 运行期用户可能创建的位置——「现在不存在」是正常状态。 */
 const RUNTIME_PATHS = [
-  '.coder/system', '.coder/mcp.json', '.coder/tools.json',
+  '.coder/system', '.coder/append_system', '.coder/mcp.json', '.coder/tools.json',
   '.coder/modes/', '.coder/agents/', '.coder/tmp/',
   // 目标文档（`goal::GOAL_DOC_NAME`）：每开一次 `/goal` 才由模型/宿主写到**那个工作区**里，
   // 本仓自己没有这份文件——它是运行期产物，不是断链。

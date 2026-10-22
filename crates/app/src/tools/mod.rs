@@ -257,8 +257,8 @@ impl BuiltinTools {
     }
 
     /// 工具状态（前端展示）：全部工具均为内置（无外部进程）；
-    /// **是否可用由当前运行模式的 `tools` 白名单决定**，见 [`crate::run_mode::RunMode`] 与
-    /// `GET /api/modes`。
+    /// **是否可用由子代理类型自己的 `tools` 白名单决定**，见 [`crate::agents::Agent`] 与
+    /// `GET /api/agents`。
     pub fn status(&self) -> Vec<serde_json::Value> {
         self.registered_defs()
             .into_iter()

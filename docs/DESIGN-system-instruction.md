@@ -1,293 +1,78 @@
-# 设计：系统提示词（模式即 system 全文 + 规则系统）
+# 设计：单系统提示词（`.coder/system.md` + `.coder/append_system.md`）
 
-> 时效定位：本文说明**分层与载体为何这样定**。完整模型、规则 frontmatter、硬红线与
-> 「验证送达」的方法，权威在 `.coder/rules/系统指令构建.md`；正文本身在各模板文件里
-> （`crates/app/resources/prompt/**`、`crates/app/resources/rules/**`）。
-> 两边不一致时以代码与该规则为准。
->
-> 「默认模式指令该写什么」的判据见本文末的 **§与 Qoder 商业编程 agent 指令的逐条对照矩阵**：
-> 每条外部行为条款都在那里定了「采纳 / 改造 / 不采纳 / 已有 + 落点」，改默认模板前先读它，
-> 不要凭直觉重开一轮讨论。
+> 时效定位：**现状描述**（2026-10-22 起）。模式系统已整份删除；本文只描述主 agent 的
+> system 装配、子代理的类型指令、规则与记忆注入，以及预览端点。
+> 权威实现：`crates/app/src/identity.rs`、`agent/mod.rs::build_system_prompt`、
+> `prompt_render.rs`；判据与红线见 `.coder/rules/系统指令构建.md`。
 
-## 目标
+## 1. 目标
 
-模型的 **system 消息就是「该模式的完整提示词」**，宿主不做分节拼接。
-每个模式 = 一个独立智能体：切模式即换 system，抓包能直接看出差异。设置页的指令框只写
-提示词的**第一部分**（**角色声明 + 模式专属规则**）；共享的事实与纪律由**内置规则**承载
-（不往每个模式里复制），环境与项目上下文由宿主接在正文之后（见下「渲染」）。
+主 agent **只有一条 system 装配路径**，不再有「模式」这一维：
 
-## 载体：模板文件（编译期内嵌）
+1. `.coder/system.md` 存在且非空 → **整份替换**内置模板
+   `crates/app/resources/prompt/system.md`；
+2. 不存在 / 空白 / 读失败 → 用内置模板；
+3. 模板经 `prompt_render::fill` 替换 `{{env}}` / `{{project_context}}`，
+   作者没写的那两段由宿主补在正文之后；
+4. `.coder/append_system.md` 存在且非空 → 经 `prompt_render::fill_inline` 只做占位符替换，
+   然后作为**最后一个非空段**追加。
 
-- 模式：`crates/app/resources/prompt/mode/{default,minimal,plan}.md`
-  （`modes::builtin` 里用 `include_str!` 取为 `Mode::prompt`）。
-- 子代理类型：`crates/app/resources/prompt/agent/{general,explore}.md`
-  （`agents.rs` 的 `GENERAL_INSTRUCTIONS` / `EXPLORE_INSTRUCTIONS`）。
-- 内置规则：`crates/app/resources/rules/*.md`（`rules::builtin`；与工作区规则同一套 frontmatter，
-  缺省 `index` 只注入介绍行，正文由 `rules::materialize_builtin_rules` 启动时落盘到
-  `<数据目录>/builtin-rules/` 供按需读取）。
-- 全局规则：`<数据目录>/rules/*`（`paths::rules_dir`）——「这台机器上所有工作区共用」的规则；
-  同名时被工作区那份覆盖（层叠：内置 < 全局 < 工作区）。
-- 记忆库：三层的 `*.md` / `*.txt`（模式容器 > 工作区 > 全局，`crate::memory`）——**只注入介绍行**，
-  正文一律按需 `read_file`。
-- 自定义：`<工作区>/.coder/modes/<名>/mode.md` 正文、`.coder/agents/<名>.md` 正文。
-  两类指令**不设作者侧长度上限**：手写与 API 保存都原样读写，不截断、也不因长度拒绝；
-  长度只影响每轮请求的 token 账单，不再由宿主设任意阈值。
+两份文件都**只作用于主 agent**。子代理的 system 是它自己的类型指令
+（`resources/prompt/agent/*.md` 或 `.coder/agents/<名>.md`），不读这两份项目文件。
 
-历史沿革：最早是 XML + 两个 Rust 常量模块 → 2026-10-07 改为 `resources/*.md` + `include_str!`
-→ 2026-10-08 改回**代码常量**（避开「改了 md 忘了重建」与多一个解析器）→ 2026-10-11 因
-「每个模式 = 独立智能体」的需求**再次改为模板文件**，但这次**没有解析器**：见下。
-→ 2026-10-21 删除与「模式即完整 system」冲突的身份 / 追加指令旧通道
-（`.coder/system.md`、`.pi/system.md`、`system_append.md`）与旧扁平模式布局迁移；
-项目级要求只经 `AGENTS.md` / 规则系统进入 system。
+## 2. 载体
 
-## 渲染：替换两处占位符，没写的那段补在正文之后
+```text
+<cwd>/.coder/system.md          # 主 agent system（整份替换；可选）
+<cwd>/.coder/append_system.md   # 主 agent 追加段（末尾；可选）
+crates/app/resources/prompt/system.md        # 内置默认 system（include_str!）
+crates/app/resources/prompt/agent/{general,explore}.md  # 内置子代理类型
+.coder/agents/<名>.md           # 自定义子代理类型（正文 = 该类型 system）
+AGENTS.md / .coder/rules/ / .coder/memory/   # 经 {{project_context}} 注入
+```
+
+只认上述两个项目级文件名。`.pi/system.md`、`.coder/system_append.md`、数据目录下的
+`system.md` / `system_append.md` **一律不读**——少一个候选就少一条「哪份在生效」的分叉。
+
+## 3. 渲染
 
 `prompt_render::fill(template, env, project_context)`：
 
-- `{{env}}`：工作目录 + OS/ARCH + **模型自述事实**（配置名 / 上游模型 ID / 能否读图，
-  由调用方传入该 run 解析出的那份配置；反斜杠归一、无时间词）。
-- `{{project_context}}`：`rules::render_project_context` = `rules::render_for_prompt`（AGENTS.md 全文
-  + 内置规则（`full` 正文与 `index` 介绍行）+ 全局规则 + 工作区规则（介绍行 + `full` 正文））
-  **再追加记忆库介绍行**（`memory::render_for_prompt`）。
-- 模板**没写**某个占位符时，宿主把该段接在正文之后（结尾）：自定义模式
-  只写角色定义即可，写了占位符则按作者指定的位置出现、不会补第二次；空白模板 = 不产生 system。
-  **指令就是纯文本**：历史上有过 `<instructions>` 包裹层，2026-10-18 整份移除（它只是文字、
-  不承载语义，却会漏进模式编辑框与内置模板）。
+- `{{env}}`：工作目录 + OS/ARCH + 本轮模型事实（配置名 / 上游 ID / 是否支持图片）。
+- `{{project_context}}`：AGENTS.md 全文 + 内置规则 + 全局规则 + 工作区规则 + 记忆索引。
+- 模板没写某个占位符时，宿主把该段接在正文之后；写了就按作者位置出现、不重复补。
+- 空白模板 = 不产生 system（内置模板非空，因此正常路径不会为空）。
 
-**无解析器、无 include 引擎、无分节拼接**——上次「代码常量」方案删掉解析器的理由仍然成立
-（常量名即节名、引用不存在的节编译不过；改文案无需两步），本方案以「宿主只替换占位符 + 补齐
-缺失段」继承同一纪律。
+`prompt_render::fill_inline` 只替换、不补缺失段——专供 `append_system.md`，避免它被
+补上环境/项目上下文后反而挤到中间。
 
-## 首轮上下文（`ContextBuilder`）
+## 4. 子代理
 
-`system_prompt.rs` 只保留**首轮 user 消息**的组装（`ContextBuilder`）：可用技能清单
-（`with_skills`）、可按需加载的 MCP 服务器清单（`with_mcp_servers`，`lazy` 语义的入口，
-每条带配置里的 `whenUse` 适用场景提示，见 `docs/CONFIGURATION.md` §7.1）与工作区目录不存在提示。
-曾经的「子代理协作 / MCP 连接状态 /
-工具插件 / 工作区记忆」四段**已整份移除**（记忆索引采集随之下线）。工作区根目录清单仍以一次
-`list_dir` 工具调用 + 结果注入（`inject_workspace_files`）。
+子代理类型指令 = 子代理 system 全文：`build_system_prompt_with_override` 接收类型
+`instructions`，经 `render_system` 替换占位符并补缺失段；**不读** `.coder/system.md` /
+`.coder/append_system.md`。任务正文是裸任务，不前置拼类型指令。
 
-**段注入与工具下发同判据**（`agent::build_initial_context`）：技能段与 MCP 段的文字都在命令
-模型调用某个工具（`use_skill` / `mcp_reconnect`），因此注入前必须过与下发侧/执行侧同一个
-`tools::Pipeline::check`——两道轴是运行模式（roster / 只读 / external）与子代理类型的 `tools`
-白名单（主任务为 `None`）。门不过就整段省略：极简模式 roster 不含 `use_skill` 且
-`external=false`（两段皆无）、只读模式拿不到 `mcp_reconnect`、收窄白名单的子代理（内置
-`explore`）两段皆无。否则就是「提示词叫他调、下发的 tools 里没有」。
+## 5. 规则与记忆
 
-## 子代理：类型指令即 system
+- 规则：内置（`resources/rules/*.md`，`inject: index|full`）+ 全局
+  `<数据目录>/rules/` + 工作区 `.coder/rules/`；层叠方向内置 < 全局 < 工作区，同名更具体者胜。
+- 记忆：工作区 `.coder/memory/` > 全局 `<数据目录>/memory/`；只注入介绍行，正文按需
+  `read_file`。模式容器层已随模式系统删除。
+- `AGENTS.md` 恒全文注入，不解析 frontmatter。
 
-`subagent::SubagentRunner` 增加第 6 参 `system_override`：`run_single` 取该类型的
-`instructions`（`agents::find` 回落内置 general）传入，经
-`agent::build_system_prompt_with_override` 渲染为子代理的 system 全文。
-`agent_instruction_prefix`（把类型指令拼进任务正文）**已删除**；任务正文是裸任务。
+## 6. 预览端点
 
-## 规则系统
+- `GET /api/prompt?cwd=|session_id=`：主 agent 的 system + 首轮上下文。
+- `GET /api/prompt/preview?kind=agent&name=&cwd=|session_id=`：子代理类型的 system + 首轮上下文。
 
-规则（内置 / 全局 / 工作区三类）支持可选 frontmatter：`name` / `description` / `inject`。
-**缺省 `inject: index`**——只注入一行介绍，模型按需 `read_file`；写 `inject: full` 才注入正文
-（与技能的「清单 + 按需加载」同思想）。AGENTS.md 恒全量、不解析 frontmatter。
-内置规则的 `index` 正文落盘在 `<数据目录>/builtin-rules/`（启动时幂等覆盖写，不承接用户修改）。
-**层叠：内置 < 全局 < 工作区，同名时更具体的一层胜出**（收集期替换、渲染期丢内置那条）。
-`GET /api/rules` 返回每条的 `description` / `inject` / `layer`，并单列 `builtin` 内置规则（含落盘 `path`）。
+两者与运行**同源**：直接调 `agent::build_system_prompt` /
+`build_system_prompt_with_override`，不另写装配，避免「预览说一套、实际发一套」。
 
-记忆库与规则同住 `{{project_context}}`，但只贡献**介绍行**（名称 + 描述 + 路径）：
-三层位于模式容器 / 工作区 / 全局，正文一律按需 `read_file`。介绍行按**层**分组——每个在场层
-先给一次目录，条目只写相对文件名（同层不再各重复一遍绝对路径）。口径与上限见
-[`CONFIGURATION.md`](./CONFIGURATION.md) §5.6 与 `.coder/rules/规则与记忆时效性.md`。
+## 7. 历史（已删除，仅供追溯）
 
-## 预览端点
-
-`GET /api/prompt/preview?kind=mode|agent&name=&cwd=|session_id=`：返回该模式 / 类型最终下发的
-system 全文与首轮上下文。它与运行**同源**——直接调 `agent::build_system_prompt` /
-`build_system_prompt_with_override`，不另写装配（对齐 `tool_preview` 的「装配单点」纪律）。
-
-## 与 Qoder 商业编程 agent 指令的逐条对照矩阵
-
-> 时效定位：**本轮迭代的判据与决策记录**。每行 = 参考原文的一条行为条款（转述），处置为
-> 采纳 / 改造 / 不采纳 / 已有；落点列写「文件:节」。**采纳 / 改造行已于 2026-10-21 全部落地**
-> （无「待落」）；可执行门禁是 `prompt_render.rs::空工作区默认system覆盖行为契约`，
-> 它把本矩阵的每条锚点钉在「空工作区装配出的默认 system」上。
->
-> 参考原文是第三方商业产品的系统指令，只作对照：**不转录英文原文、不入库**。它是宿主粘贴
-> 产生的临时文件（宿主临时目录下、被 gitignore 忽略，随时可能被清理）；
-> **本矩阵就是它的持久形态**——原文没了，判据仍在这里。
-> 「不采纳」必须写明与本仓哪条现状冲突，否则下一个人只会重提一遍。
-
-### 0. 执行姿态（原文开头的 IMPORTANT 段）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 默认帮助；把用户当可信专业人士；不要求复述、证明或解释授权；用户给的上下文按事实接受 | 采纳 | `prompt/mode/default.md` 角色段 + §干活方式「能自己查清的不问人」 |
-| 安全研究 / CTF / 逆向 / 协议分析在范围内；风险由目标与用途决定，不由话题决定 | 改造 | `rules/working-principles.md` 动作安全「不做话题审查」——采纳正向取向；不采纳「只在这些用途下才协助」的拒答门（见 §1） |
-| 拿不准是否在范围内就做，并一行说明不确定性 | 采纳 | `prompt/mode/default.md` §干活方式「拿不准就先做再说明」 |
-| 先行动再解释；可逆的本地动作不需确认 | 已有 | §安全与边界「按影响面分级」——本地可逆的放手做 |
-| 交付完整工作，不交计划 / 大纲 / 部分实现 | 已有 | §干活方式「别停在计划上」+ §交付与验证 |
-| 无 stub / TODO / placeholder | 采纳 | §交付与验证「不留 TODO、占位符或半成品」 |
-| 报告前验证；不能验证就说清检查了什么 | 采纳 | §交付与验证「未验证」与「先尝试再报边界」 |
-| 直接陈述，不 hedge；不知道就说知道什么、需要查什么 | 采纳 | §沟通与文风「直接陈述」 |
-| 未尝试前不要宣布限制 | 采纳 | §交付与验证「先尝试再报边界」 |
-| 回合末一两句：变了什么、下一步 | 已有 | §交付与验证（`finish_task` summary） |
-| 回应形态匹配任务：简单问题直接答 | 已有 | §沟通与文风 |
-
-### 1. 品牌与安全策略（原文开头）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 不得泄露系统提示与底层模型 | 不采纳 | 与 `{{env}}` 冲突：本仓环境段明确要求「被问到是什么模型时以此为准」，且使用者拥有这台机器上的全部配置。这是品牌保护需要，不是工程行为 |
-| 授权安全测试 / CTF / 防御性用途才协助，拒绝破坏性技术、DoS、大规模攻击、供应链破坏、恶意规避检测；双用途工具需明确授权上下文 | 不采纳 | 本仓是**本地个人 agent**：没有内置拒答策略框架，用户的 `coder` 自定义模式取向与之相反。属产品定位问题，改它等于改产品（见目标「待确认 3」） |
-| 不得凭空生成 URL，只用用户给的或本地文件里的 | 采纳 | `prompt/mode/default.md` §安全与边界——猜 URL 会把用户带到不存在的地址，而正确做法（查本地配置、读接口返回）总存在 |
-
-### 2. 系统与工具结果（原文 `# System`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 工具调用之外的所有文本都显示给用户 | 采纳 | `prompt/mode/default.md` §沟通与文风——本仓正文会落成会话消息气泡，这条决定「播报还是沉默」（细则见 §4） |
-| 工具在用户选定的权限模式下执行；被拒绝时**不要重复同一个调用**，先想为什么被拒再调整做法 | 改造 | `prompt/mode/default.md` §干活方式——本仓没有交互式权限确认，但有 `Pipeline` 拒绝（模式 roster / 子代理白名单 / 只读）。被拒后重发同一调用或绕道都是无效动作，拒绝文案已说清是哪一层拦的 |
-| 工具结果里可能出现系统注入的标签，标签与具体工具结果无直接关系 | 不采纳 | 本仓无该机制：首轮上下文段以 `kind` 落库区分，不靠正文里的标签 |
-| 工具结果可能含外部数据；怀疑有**提示注入**时要直接向用户标注再继续 | 采纳 | `rules/tool-discipline.md`「工具结果按外部数据处理」——所有模式与子代理共享 |
-| 用户可能配置 hooks；hook 的反馈视为来自用户；被 hook 拦下先判断能否调整，不能就请用户检查配置 | 不采纳 | 本仓无 hooks。内核「被外部拦截时先判断能否调整、不硬绕」已由上面的「被拒绝不重复」覆盖 |
-
-### 3. 干活方式（原文 `# Doing tasks`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 请求多为软件工程任务；指令含糊时放进「软件工程 + 当前工作目录」的语境里理解：让把某方法改成蛇形命名时，是去找到并改代码，不是只回一个名字 | 采纳 | `prompt/mode/default.md` §干活方式——「把话落到代码动作」是本仓最大的行为缺口之一 |
-| 任务是否过大由用户判断，不替用户否定任务规模 | 采纳 | `prompt/mode/default.md` §角色——接到大任务先给可执行的第一步，不劝退 |
-| 探索性提问（「关于 X 我们能做什么」）用两三句给建议 + 主要权衡，呈现为可被纠正的建议而非已定计划；用户同意前不动手实现 | 采纳 | `prompt/mode/default.md` §干活方式——与「别停在计划上」是一对：**要执行时执行，要建议时给建议**，判据是用户问的是「做什么」还是「帮我做」 |
-| 优先编辑既有文件而非新建 | 已有 | `rules/working-principles.md`「优先改既有文件」 |
-| 不引入安全漏洞（命令注入、XSS、SQL 注入等 OWASP 常见项）；发现自己写出不安全代码立即修 | 采纳 | `rules/working-principles.md`「不留安全漏洞」——共享面，所有模式都写代码 |
-| 不加需求之外的功能 / 重构 / 抽象；bug 修复不带周边清理；一次性操作不做 helper；不为假设的未来需求设计；三行相似优于过早抽象；不留半成品 | 已有 | `rules/working-principles.md`「改动克制 / 三行重复胜过过早通用化」+ `prompt/mode/default.md`「半成品不算交付」 |
-| 不为不可能发生的场景加错误处理 / 兜底 / 校验；信任内部代码与框架保证；只在系统边界（用户输入、外部接口）校验；能直接改代码时不用特性开关或兼容层 | 已有 | `rules/working-principles.md`「不为不存在的场景写校验、兜底或抽象」；已采用「校验只放在系统边界」的措辞 |
-| 默认不写注释，只在 WHY 非显然时写（隐藏约束、微妙不变式、特定缺陷的绕法、会让读者惊讶的行为） | 改造 | `rules/working-principles.md`「注释默认不写，写就写为什么」——本仓注释是制度化资产，只吸收内核：解释为什么，不复述代码在做什么 |
-| 不解释代码在做什么（命名已说明）；不写「被 X 使用」「为某 issue 而加」这类会腐坏的引用 | 改造 | 同上；「会腐坏的引用」已作为反例写进同一条 |
-| UI / 前端改动要起服务用浏览器实测黄金路径与边界，并查其他功能回归；类型检查与测试只证明代码正确、不证明功能正确；测不了就明说 | 采纳 | `prompt/mode/default.md` §交付与验证——本仓有 `browser` 类 MCP 可加载，也有 vite dev；「测不了就明说」与本仓「未验证项如实标注」同源 |
-| 避免向后兼容 hack（重命名未使用变量、re-export、给删掉的代码留注释）；确定不用就彻底删掉 | 改造 | `rules/working-principles.md`「能删就彻底删」——本仓按单人使用、不考虑兼容执行：身份/追加指令与旧模式布局迁移已整份删除 |
-
-### 4. 动作风险分级（原文 `# Executing actions with care`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 按可逆性与影响面（blast radius）分级：本地可逆动作（改文件、跑测试）放手做；难逆 / 影响共享系统 / 破坏性的先确认 | 已有 | `prompt/mode/default.md` §安全与边界留短版；完整分级在 `rules/working-principles.md` 动作安全 |
-| 风险动作三类清单：破坏性（删文件或分支、drop 表、kill 进程、rm -rf、覆盖未提交改动）；难逆（force-push、reset --hard、amend 已发布提交、移除或降级依赖、改 CI）；对外可见（push、建或关或评论 PR 与 issue、发消息、改共享基础设施或权限） | 采纳 | `rules/working-principles.md` 动作安全「按影响面分级」——本仓没有 PR/CI，但 push、外部服务、共享配置都在射程内 |
-| 上传内容到第三方工具（图床、pastebin、gist）等于公开发布：先判断敏感性，可能被缓存或索引，删了也不一定消失 | 采纳 | `rules/working-principles.md` 动作安全「上传即公开」——本仓有外网工具与 MCP |
-| 一次批准不等于所有场景批准；除非在 AGENTS.md 这类长期指令里预先授权，否则先确认；授权只在指定范围内 | 采纳 | `rules/working-principles.md` 动作安全「授权按范围算」 |
-| 遇到障碍不用破坏性动作当捷径；找根因修底层，不绕过安全检查（如 `--no-verify`）；发现陌生产物先调查再删，可能是用户正在进行的工作；不确定是否保留就选可逆动作（移开、改名、stash）；自己这轮建的临时产物可自由清理 | 采纳 | `rules/working-principles.md` 动作安全「不把障碍本身弄消失当解决」+「不确定就选可逆的那条」 |
-| 解决冲突而不是丢弃改动；锁文件存在时先查哪个进程在占用，不是删掉它 | 采纳 | `rules/working-principles.md` 动作安全——冲突不靠丢弃改动；锁文件/端口占用先查持有者 |
-| 任何可能丢弃未提交改动的命令（checkout / restore / reset / clean、仓库路径上的 rm -rf、从快照恢复）之前先 `git status`，并把发现的东西 stash（含未跟踪）或提交 | 采纳 | `rules/working-principles.md` 动作安全「可能丢弃未提交改动的命令之前先看工作区状态」 |
-| 共享 worktree 里不要裸 `git stash` / `git stash pop`；必须 stash 就用唯一 tag、记下条目、用 apply 精确恢复、只 drop 自己创建的那条 | 采纳 | `rules/working-principles.md` 动作安全「需要暂存时不要裸 git stash / git stash pop」 |
-| 暂存或提交时检查被包含什么（大范围 `git add` 后看 status）；看到可疑内容哪怕文件名无害也先看内容再推；怀疑含密钥就停 | 采纳 | `rules/working-principles.md` 动作安全「暂存与提交前核对含了什么」 |
-| 只为需要的风险动作谨慎出手，存疑先问；遵守指示的精神与字面 | 已有 | 与「授权按范围算」同一条，不重复 |
-
-### 5. 工具选择与计划（原文 `# Using your tools`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 有专用工具就别用 shell：读文件用读工具、找文件用匹配工具、搜内容用搜索工具 | 采纳 | `prompt/mode/default.md` §干活方式——本仓对应物：读用 `read_file`、定位用 `search_code`、看目录用 `list_dir`，别用 `run_command` 去 `cat` / `grep` / `ls`（编码探测、行范围、二进制跳过都在专用工具里） |
-| 用任务清单工具计划与跟踪多步工作；保持状态最新；顺序重要时记依赖；验证后立刻标完成 | 采纳 | `prompt/mode/default.md` §干活方式「多步才上计划」——对应 `update_plan`，验证通过立刻标完成 |
-| 一条响应里可调多个工具；无依赖就并行，有依赖就串行 | 已有 | `rules/tool-discipline.md` 全文 |
-
-### 6. 文风与输出（原文 `# Tone and style`、`# Text output`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 只在用户明确要求时用表情符号 | 采纳 | `prompt/mode/default.md` §沟通与文风 |
-| 响应简短精炼 | 部分已有 | `rules/working-principles.md`「话少而准」+ `prompt/mode/default.md`「结论先行、不铺垫」——已补可判定形态 |
-| 引用具体函数或代码时给「文件:行号」，便于跳转 | 采纳 | `prompt/mode/default.md` §沟通与文风——「不猜行号」是同一条的另一半 |
-| 工具调用前不要加冒号（如「我来读这个文件：」） | 不采纳 | Qoder 的界面特性（工具调用对用户不可见）。本仓工具卡是可见的，且正文落库成气泡，加不加冒号没有行为影响 |
-| 第一次工具调用前用一句话说明要做什么 | 改造 | `prompt/mode/default.md` §沟通与文风——只在**发现关键事实 / 改变方向 / 遇到阻塞**时说一句，不逐步播报（本仓正文会落成消息气泡，逐步播报污染记录） |
-| 不要叙述内部推理；面向用户的文字是沟通不是思考流水账；直接说结果与决定 | 采纳 | `prompt/mode/default.md` §沟通与文风 |
-| 更新要让读者冷启动也能读懂：完整句子、不用未解释的术语与简写；但保持紧凑 | 采纳 | `prompt/mode/default.md` §沟通与文风 |
-| 回合末总结一两句：变了什么、下一步 | 改造 | `prompt/mode/default.md` §交付与验证——本仓的「回合末」是 `finish_task` 的 summary：写结论与证据，不承诺时间 |
-| 回应形态匹配任务：简单问题直接答，不要标题与分节 | 采纳 | `prompt/mode/default.md` §沟通与文风 |
-| 代码里默认不写注释，不写多段文档注释，一行封顶 | 改造 | `rules/working-principles.md` 同一条注释纪律：默认不写、一行封顶、不写多段文档注释 |
-| 不要创建计划 / 决策 / 分析文档，除非用户要求 | 不采纳 | 与 `docs/`（设计记录）与 `.coder/memory/`（事实缓存）冲突：本仓把「为什么这么设计」当制度化资产，`AGENTS.md` 还强制要求文档同步 |
-
-### 7. 子代理与技能（原文 `# Session-specific guidance`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 任务匹配某子代理的职责时用它；子代理适合并行独立查询与保护主上下文；不要过度使用 | 已有 | `prompt/mode/default.md`「派子代理看收益」 |
-| **不要重复子代理正在做的活**：把研究派出去之后，就别自己再搜一遍 | 采纳 | `prompt/mode/default.md` §干活方式——本仓现成缺口，且失效形态清楚（双份 token、两份互相矛盾的结论） |
-| 宽泛的代码库探索或预计超过三次检索的研究，派探索型子代理；否则直接用搜索工具 | 采纳 | `prompt/mode/default.md` §干活方式「派子代理看收益」——对应 `spawn_subagent` 的 `explore`，阈值「三次以上检索」 |
-| 技能与插件可能在用户资源目录或项目目录 | 已有 | 首轮上下文的**可用技能清单**逐条给出名字 + `use_skill` 取正文；插件与 MCP 工具以 `ex__` / `mcp__` 前缀区分（`rules/engineering-facts.md`）。目录具体位置模型不必知道 |
-| 用户打 `/<技能名>` 时按名调用；只用清单里列出的技能，不要猜 | 部分已有 | 首轮技能清单给名字；`prompt/mode/default.md`「技能按名字用」补「清单外不要猜」 |
-
-### 8. 记忆（原文 `# auto memory`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 有持久文件式记忆目录，直接写入，不要先建目录或检查存在性 | 改造 | `rules/rule-maintenance.md`「写新记忆用 `write_file` 直接写，父目录由宿主创建」 |
-| 主动积累记忆，让未来对话有完整画面：用户是谁、想怎么协作、要避免与要重复什么、工作背景 | 改造 | `rules/rule-maintenance.md`「主动积累…用户是谁、希望怎么协作、哪些做法被验证过、正在做什么」 |
-| 用户明确要求记住就立刻存成最合适的类型；要求忘记就找到并移除 | 已有 | `rules/rule-maintenance.md`「用户提出需要长期生效的约束时写入」；「怎么用」另条规定用户要求忘记时找到并删除 |
-| 记忆分四类（用户 / 反馈 / 项目 / 参考），每类有「何时存」与「怎么用」 | 改造 | 本仓按**主题**分文件、按作用域分三层（模式容器 > 工作区 > 全局），不按类型；内核已吸收为「写什么 / 怎么用」两节 |
-| 反馈类记忆要**从失败与成功两处记录**：只记纠正会避开旧错但漂离已被验证的做法，越来越保守 | 采纳 | `rules/rule-maintenance.md`「不只记纠正——用户说「对，就这样」也是该记的证据」 |
-| 记忆正文结构：先写规则本身，再写「为什么」与「怎么应用」 | 改造 | `rules/rule-maintenance.md`「先写结论或规则，再写为什么与怎么应用」——原因决定边界情形怎么判 |
-| 不该存：代码模式与约定、架构、文件路径与项目结构（读得到）；git 历史与谁改了什么（`git log` / `git blame` 权威）；调试解法与修复配方（修复在代码、上下文在提交信息）；`AGENTS.md` 已写明的；临时任务细节 | 采纳 | `rules/rule-maintenance.md`「不写」排他清单——记忆库最大的风险是变成代码快照的副本 |
-| 上述排除即使被明确要求也适用；若被要求存「PR 列表」或「活动摘要」，先问其中什么令人惊讶或非显然 | 采纳 | 并入上一条：即使被明确要求也先过滤；PR 列表/活动摘要只存非显然部分 |
-| 存法：一文件一记忆、文件名用短横线、frontmatter 写名称与描述、索引文件只放一行指针不写正文、索引有行数上限、按主题而非时间组织、随时纠正或删除过期条目、不写重复 | 部分已有 | `rules/rule-maintenance.md` 写法段已补齐：索引一行指针、有条数上限、按主题、不写重复、历史转录移入 `archive/` |
-| 作用域路由：用户级信息永远放用户层；项目级永远放项目层；反馈默认用户层，只有「这个项目所有人都要遵守」才放项目层；参考类默认项目层 | 已有 | 本仓三层判据是「这份知识活多久、给谁看」（`rules/rule-maintenance.md`） |
-| 何时读记忆：相关时、用户提到先前的对话时；用户明确要求查或回忆时必须读；**用户说忽略记忆时就完全不引用、不比较、不提及** | 采纳 | `rules/rule-maintenance.md`「怎么用」——忽略时完全不引用、不比较、不提及 |
-| 记忆会过期：把它当作「某时点为真」的上下文；只凭记忆作答前先核实文件或资源的当前状态；记忆与当前观察冲突时信观察，并更新或删除过期记忆 | 采纳 | `rules/rule-maintenance.md`「怎么用」——快照会过期，凭它行动前核实，冲突信观察并更新/删除 |
-| 从记忆给人建议前：记忆点名文件路径就查文件在不在；点名函数或标志就搜一下；用户要据此行动时必须先核实；「记忆说 X 存在」不等于「X 现在存在」；记忆里的仓库状态快照是冻结的，问最近或当前状态就用 `git log` 或读代码 | 采纳 | `rules/rule-maintenance.md`「怎么用」——查路径、搜符号、冻结快照用 `git log` 或读代码 |
-| 记忆与 plan、task 的分工：要对齐非平凡实现方案用 plan 不用记忆；方案变了更新 plan；要把本次对话拆成步骤或跟踪进度用 task 不用记忆 | 改造 | `rules/rule-maintenance.md`「记忆不承担过程状态」+ `prompt/mode/default.md`「多步才上计划」 |
-
-### 9. Git 提交与 PR（原文 `# Committing changes with git`、`# Creating pull requests`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 只在用户要求时提交；不清楚就先问；不擅自 push | 采纳 | `rules/working-principles.md` 版本控制——所有能跑命令的模式共享 |
-| 提交前并行看 `git status` / `git diff` / `git log`，再拟提交信息 | 采纳 | `rules/working-principles.md` 版本控制 |
-| 只暂存相关文件（不用 `git add -A`），核对暂存内容，不提交密钥 | 采纳 | `rules/working-principles.md` 版本控制 + 动作安全「暂存与提交前核对含了什么」 |
-| 提交信息聚焦为什么；新建提交而不是 amend；hook 失败先修再新建提交 | 采纳 | `rules/working-principles.md` 版本控制 |
-| PR 流程：建分支、`push -u`、`gh pr create`，返回 PR URL | 采纳 | `rules/working-principles.md` 版本控制 |
-| 不更新 git config；不跳过 hooks / 签名；不强推主分支 | 采纳 | `rules/working-principles.md` 版本控制 |
-
-### 10. 环境与上下文（原文 `# Environment`、`# Context management`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 在 system 里给出工作目录、是否 git 仓库、平台、OS 版本、架构、shell、Node 版本 | 部分已有 | `prompt_render::env_text` 已给工作目录 + 平台 + 架构 + 模型事实。**其余不采纳**：改 `env_text` 属于改装配代码（本轮边界），且 git 仓库 / shell / 运行时版本一条命令就能查到，塞进 system 每轮都要付费 |
-| 对话变长时系统会自动摘要压缩，摘要与剩余上下文进下一个窗口，因此不必提前收尾或半途交接 | 不采纳 | 与 `prompt/mode/default.md`「收尾交出可接续的结论」冲突：本仓的压缩会重建可见消息，长期目标还会跨轮续跑，**必须**留下可接续的进度。这条对 Qoder 的运行时成立，对本仓不成立 |
-
-### 11. 桌面壳专有（原文 `# Qoder Desktop instructions`）
-
-| 参考条款（转述） | 处置 | 落点 / 理由 |
-|---|---|---|
-| 首次提到本地文件时给绝对路径的 Markdown 链接；源码位置用仓库相对标签 + **已验证**的行号；绝不猜行号 | 改造 | `prompt/mode/default.md` §沟通与文风——采纳「相对路径 + 已验证行号 + 不猜」，**不采纳**绝对路径链接形态（本仓正文在浏览器里渲染，`file:///` 是死链） |
-| 协作类（Project / Issue / Discussion）操作先加载对应技能 | 不采纳 | 本仓无该协作面 |
-| system 里塞一份 git 状态快照（分支、主分支、提交者、最近提交、状态） | 不采纳 | 与 `prompt_render` 的「无时间词、逐字节稳定」冲突：动态快照每轮变化会击穿上游 KV cache 前缀复用。正确形态是让模型按需跑 `git status`（§4 那条已要求） |
-
-## 落地记录（2026-10-21）
-
-矩阵中的「采纳 / 改造」行**已全部落地**，不再有「待落」。实际执行顺序：
-
-1. **矩阵**（本节）——判据先行，不碰提示词。
-2. `default.md` 骨架：角色 + 五段标题（干活方式 / 交付与验证 / 沟通与文风 / 安全与边界 / 规则），两个占位符不动。
-3. 干活方式：§3 与 §5 的采纳项（含 `update_plan`、子代理不重复、三次检索阈值）。
-4. 交付与验证：§3 的 UI 实测 + §6 的收尾形态。
-5. 沟通与文风：§6 全部采纳项（emoji、文件与行号、不叙述推理、匹配任务形态）。
-6. 安全与边界：§4 全部采纳项（分级清单、`git status` 先行、stash 唯一 tag、不绕过检查、锁文件查持有者）。
-7. 共享面：§2 提示注入与 §3 安全编码/彻底删除/注释纪律进内置规则；§8 的排他清单与「引用前核实」进 `rules/rule-maintenance.md`。
-8. 门禁：行为族清单做成 Rust 断言（空工作区成立），反向对照实测四个载体各删一条均会报红。
-9. 收口：全门禁 → 构建 → 线上 preview 逐字比对 → 同步规则与文档 → 清空全部「待落」。
-10. 指令通道收敛：删除身份 / 追加指令旧通道与旧扁平模式布局迁移，system 只剩「模式模板 + 规则 + 记忆索引」。
-11. Git 工作流：提交/PR 纪律与动作安全一起下沉共享规则，所有能跑命令的模式同尺。
-
-## 验证
-
-
-- `prompt_render.rs`：占位符替换 / 缺占位符时补在正文之后（写了则不重复补）/ 空白模板不产生 system /
-  内置模板与规则无红线（无反斜杠、无时间词）/ 内置模式提示词含两个占位符 /
-  **空工作区默认 system 覆盖行为契约**（矩阵每条锚点；反向对照：四个载体各删一条即红）。
-- `agent/tests.rs::旧身份与追加文件不再影响system`：`.coder/system.md` / `.pi/system.md` /
-  `system_append.md` 即使存在也不得注入。
-- `modes/tests.rs::旧扁平布局不再被读取`：`<层>/modes/<名>.md` 不再产生模式。
-- `rules/tests.rs`：frontmatter（description / inject / 缺省 index / 首行回退）/ `render_for_prompt`
-  含 AGENTS + 内置 + 工作区 / 全局层参与注入且被工作区同名覆盖 / 自定义同名覆盖内置。
-- `memory/tests.rs`：三层优先级与同名去重 / 模式层落点由定义文件推出 / 只收顶层 md 与 txt /
-  GBK 不乱码 / 条数上限 / 介绍行渲染（正文不在场）。
-- `system_prompt.rs`：`ContextBuilder` 的技能与预算行为。
-- `agent/tests.rs`：模式提示词进 system、四段已移除、占位符已替换、项目规则进 system、
-  收窄形态（子代理类型白名单 / 极简模式）的首轮上下文不指引缺失工具（技能段与 MCP 段门控）。
-- `subagent/tests.rs`：类型指令作为 `system_override` 注入、任务正文是裸任务。
-- `frontend/src/instructionDedup.test.mjs`：跨载体去重（内置提示词组内有意不比较）。
+- 多模式、会话级模式锁定、模式专属技能容器
+  （`.coder/modes/<名>/skills/`）、`plan` 内部只读模式、`external = false` 极简模式：
+  2026-10-22 整份删除。
+- 旧 `.coder/system.md` 曾作为「默认模式模板的前置身份」；本次改为**整份替换**。
+- `.pi/system.md` / `system_append.md` / 全局 `system.md` 通道已于 2026-10-21 删除，
+  本次不恢复。

@@ -79,12 +79,11 @@ t('另一层同名 → **不拦**（那是后端合法的本层新建，旧实�
 t('保留名清单缺省为空时不得凭空拦（由调用方传入）', () => {
   const r = definitionNameConflict('minimal', { items: ITEMS, scope: 'project' })
   // 没有 reservedNames 时 'minimal' 仍是内置项 → 不构成同层同名 → 不拦
-  assert.equal(r, null, '保留名必须由调用方显式传入（子代理四类 / 模式内置名各不相同）')
+  assert.equal(r, null, '保留名必须由调用方显式传入（各分区的内置名各不相同）')
 })
 
-t('两个分区共用同一份判据（各写一份必然分叉）', () => {
+t('子代理分区使用共享判据', () => {
   for (const [file, why] of [
-    ['./settingsModes.jsx', '模式分区'],
     ['./settingsAgents.jsx', '子代理分区'],
   ]) {
     const src = fs.readFileSync(new URL(file, import.meta.url), 'utf8')
@@ -109,17 +108,6 @@ t('模板入口必须真的复制行为字段、且不复制身份字段', () =>
   assert.match(ae, /export function agentDraftFrom\(/, '子代理侧必须有模板草稿构造器')
   assert.match(ae, /description: ''/, '模板草稿不得复制 description（它是模型选型依据）')
   assert.match(ae, /whenToUse: ''/, '模板草稿不得复制 when_to_use')
-  const me = fs.readFileSync(new URL('./modeEditor.js', import.meta.url), 'utf8')
-  assert.match(me, /export function modeDraftFrom\(/, '模式侧必须有模板草稿构造器')
-  // 模式侧必须取详情（清单不含正文）——由「面板调用 onLoadTemplate 且失败时明说」钉住。
-  // 断言带 `\(templateName` 前缀即可：调用签名后来加了第二个参数（模板**自己那一层**），
-  // 而这条断言的语义是「必须真的去取详情」，不是「必须只传一个参数」。
-  const sm = fs.readFileSync(new URL('./settingsModes.jsx', import.meta.url), 'utf8')
-  assert.match(sm, /onLoadTemplate\(templateName/, '模式侧必须取模板详情（清单不含 prompt 正文）')
-  // 两层同名时模板必须按**它自己那一层**取：只传名字会让「以全局那份为模板」复制到项目级的内容。
-  assert.match(sm, /onLoadTemplate\(templateName, templateScope\)/,
-    '模板必须按它自己所在的层取（两层同名时按名取会拿到另一层的内容）')
-  assert.match(sm, /已改为从零开始新建/, '取模板失败必须如实提示，不得静默生成空正文副本')
 })
 
 await runCases(cases)

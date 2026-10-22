@@ -21,6 +21,9 @@ description: 数据库 schema 与回收策略
 ### 已删除的遗留物（勿再引入）
 
 - `runs.role`：被 `mode` 取代的死列（迁移时先回填 `mode` 再 `DROP COLUMN`），**不要再引入**。
+- `runs.mode` / `sessions.mode` / `sessions.mode_locked` / `run_queue.mode`：模式系统删除后保留的
+  **死列**（不读不写、不删）。保留是为了 exe 回滚到旧二进制时旧 `SELECT` 仍能跑；schema 清理留到
+  独立改动，不要在本功能里顺手 `DROP COLUMN`。
   `ALTER TABLE ... ADD COLUMN` 对已存在的表是 no-op，所以补列写在一处权威定义里就够，
   不要退回「每次加列都追加一段 ALTER」的分层写法。
 - `idx_messages_session(session_id)`：被 `idx_messages_visible(session_id, superseded_by, surface_seq)`

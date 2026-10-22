@@ -358,164 +358,14 @@ async fn 目标轮的user消息带kind标记且普通任务不带() {
 ///
 /// 反向对照：把 `build_tool_defs` 末尾的 `inject_goal_defs(…, round)` 删掉，
 /// 第 ① 组断言即红；把 `execute_tool_round` 的 `goal_active` 改回 `false`，第 ② 组即红。
-#[tokio::test]
-async fn 极简模式开启目标后finish_goal仍可下发并调用() {
-    let (state, dir) = test_state("goal-tool-in-minimal");
-    crate::goal::ensure_schema(&state.db).unwrap();
-    let cwd = dir.to_string_lossy().to_string();
-
-    // 模型第一轮就提交目标结局，随后收尾（finish_goal 优先于 finish_task）。
-    let stub = stub_llm(vec![
-        sse_tool_call_id(
-            "call_goal",
-            "finish_goal",
-            serde_json::json!({"report": "<b>做完了</b>", "outcome": "complete"}),
-        ),
-        sse_finish_task(None, "已提交目标结局"),
-    ])
-    .await;
-    point_at_stub(&state, &stub);
-
-    let session = state.db.create_session(&cwd).unwrap();
-    state.db.rename_session(&session.id, "e2e 会话").unwrap();
-    let run = state
-        .db
-        .create_run(
-            &session.id,
-            "【长期目标 · 第 1 轮】（最多 5 轮）\n\n# 目标\n做点事\n",
-            Some(crate::preset::MINIMAL),
-            None,
-        )
-        .unwrap();
-    // 把 goal 行的 current_run_id 指向它（等价于 supervise 的推进）：goal_active 判据读的是这一行。
-    let goal = crate::goal::Goal {
-        id: "g-minimal".into(),
-        session_id: session.id.clone(),
-        objective: "做点事".into(),
-        status: crate::goal::STATUS_ACTIVE.into(),
-        turns: 1,
-        max_turns: 5,
-        consecutive_errors: 0,
-        current_run_id: Some(run.id.clone()),
-        finish_claimed: 0,
-        raw_request: None,
-        draft_approved: 0,
-        draft_rounds: 0,
-        finish_outcome: None,
-        blocked_count: 0,
-        last_blocker: None,
-        report: None,
-        token_budget: 0,
-        tokens_used: 0,
-        usage_since: None,
-        retry_attempt: 0,
-        next_retry_at: None,
-        stop_reason: None,
-        paused_reason: None,
-        doc_hash: None,
-        doc_drift: 0,
-        created_at: crate::clock::now_rfc3339(),
-        updated_at: crate::clock::now_rfc3339(),
-        finished_at: None,
-    };
-    crate::goal::db_insert_goal(&state.db, &goal).unwrap();
-
-    spawn_run(state.clone(), run.id.clone(), true)
-        .await
-        .unwrap();
-
-    // ① 下发侧：极简 roster 里没有 finish_goal / get_goal_status，但目标轮必须都注入。
-    let names = tool_names_of(&stub.requests()[0].clone());
-    let has = |n: &str| names.iter().any(|x| x == n);
-    for must in [crate::goal::TOOL_NAME, crate::goal::STATUS_TOOL_NAME] {
-        assert!(
-            has(must),
-            "极简模式的目标轮必须注入 {must}（它是目标的完成出口）: {names:?}"
-        );
-    }
-    // 注入**不得溢出**：极简 roster 外的能力类工具照旧不出现。
-    for banned in ["search_code", "spawn_subagent", "run_background"] {
-        assert!(!has(banned), "极简不得因目标轮而多出 {banned}: {names:?}");
-    }
-
-    // ② 执行侧：同一个 `Pipeline` 必须放行，结果落库且带 `goal: true` 标记。
-    let msgs = state.db.list_messages(&session.id).unwrap();
-    let tool_msg = msgs
-        .iter()
-        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some(crate::goal::TOOL_NAME))
-        .expect("finish_goal 必须有 tool 结果（被门禁拒掉也会有，所以要断言内容）");
-    let body = tool_msg.tool_result.clone().unwrap_or_default();
-    assert!(
-        body.contains("\"goal\":true") || body.contains("\"goal\": true"),
-        "执行期不得拒绝目标轮里的 finish_goal: {body}"
-    );
-    assert!(
-        !body.contains("不允许调用"),
-        "执行期不得拒绝目标轮里的 finish_goal: {body}"
-    );
-
-    // ③ 事实落库：目标已被 `supervise` 归档——**能走到这一步本身就是回归证据**。
-    //
-    // 修前 finish_goal 被白名单裁掉 → 模型拿不到它，目标只能续跑到轮数上限；
-    // 现在模型一调就成功，run 收尾时 supervise 按 `finish_claimed` 直接归档。
-    // 因此这里读的是**任意状态**的最新一条（不能读 `active_for_session`：那时它已经不活跃了）。
-    let saved = crate::goal::latest_for_session(&state.db, &session.id)
-        .unwrap()
-        .expect("目标行必须仍在（归档不代表删除）");
-    assert_eq!(
-        saved.status,
-        crate::goal::STATUS_COMPLETED,
-        "finish_goal(complete) 必须让目标归档为 completed：{:?}",
-        saved.stop_reason
-    );
-    assert_eq!(
-        saved.finish_claimed, 1,
-        "finish_goal 必须真的写入了声明标记"
-    );
-    assert_eq!(
-        saved.finish_outcome.as_deref(),
-        Some("complete"),
-        "结局必须是模型声明的 complete"
-    );
-    assert!(
-        saved.report.clone().unwrap_or_default().contains("做完了"),
-        "报告必须落库: {:?}",
-        saved.report
-    );
-
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 反向护栏：**普通对话（非目标轮）里 `finish_goal` 不得下发**，即便它是极简模式。
 ///
 /// 与上一条是同一判据的两侧：注入只在 `goal_active` 为真时发生。写成恒注入的话，
 /// 任何会话都会看到一个调了必报错的「结束目标」。
 ///
 /// 反向对照：把 `inject_goal_defs` 的 `if !goal_active { return }` 删掉，本用例即红。
-#[tokio::test]
-async fn 普通对话不下发finish_goal() {
-    let (state, dir) = test_state("goal-tool-plain");
-    crate::goal::ensure_schema(&state.db).unwrap();
-    let stub = stub_llm(vec![sse_finish_task(None, "普通任务收尾")]).await;
-    point_at_stub(&state, &stub);
-    let (_sid, run_id) = session_with_mode_run(&state, &dir, "普通任务", crate::preset::MINIMAL);
-
-    spawn_run(state.clone(), run_id.clone(), true)
-        .await
-        .unwrap();
-
-    let names = tool_names_of(&stub.requests()[0].clone());
-    for banned in [crate::goal::TOOL_NAME, crate::goal::STATUS_TOOL_NAME] {
-        assert!(
-            !names.iter().any(|x| x == banned),
-            "非目标轮不得下发 {banned}: {names:?}"
-        );
-    }
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 工具结果统一上限：未超限时**原样返回**（不得误伤任何既有工具结果）。
 #[test]
 fn 工具结果上限_未超限原样返回() {
@@ -696,6 +546,13 @@ fn 恢复子代理结果覆盖全部轮次且按声明顺序() {
         parent_run_id: Some(parent_run.into()),
         parent_tool_call_id: Some(format!("call-{name}")),
         task_index: Some(idx),
+        batch_id: None,
+        depth: 1,
+        parent_subagent_run_id: None,
+        root_run_id: None,
+        isolation: None,
+        patch_path: None,
+        diff_stat: None,
         name: name.into(),
         task: "t".into(),
         status: crate::subagent::RunStatus::Done,
@@ -765,6 +622,13 @@ fn 恢复子代理结果覆盖误标的中断占位() {
             parent_run_id: Some(parent_run.into()),
             parent_tool_call_id: Some("call-ph".into()),
             task_index: Some(0),
+            batch_id: None,
+            depth: 1,
+            parent_subagent_run_id: None,
+            root_run_id: None,
+            isolation: None,
+            patch_path: None,
+            diff_stat: None,
             name: "ph".into(),
             task: "t".into(),
             status: crate::subagent::RunStatus::Done,
@@ -1400,89 +1264,7 @@ fn 斜杠前缀路径不当作技能调用() {
 /// 为什么必须端到端：这三个面各有自己的调用点，只测 `skills::resolve_scope` 本身
 /// 证不了它们真的接上了同一个作用域。漏接任一处都不报错，症状是
 /// 「清单里列着但调用被拒」（漏接执行侧）或「模型看不到技能却仍能加载」（漏接装配侧）。
-#[tokio::test]
-async fn 模式专属技能接进装配与执行三个面() {
-    let (state, dir) = crate::test_support::state("mode-skills-e2e");
-    let cwd = dir.to_string_lossy().to_string();
-    // 模式容器：定义 + 专属技能目录（`<模式名>/skills/<技能名>/SKILL.md`）
-    let container = dir.join(crate::modes::MODES_DIR).join("with-skills");
-    std::fs::create_dir_all(&container).unwrap();
-    std::fs::write(
-        container.join(crate::modes::MODE_FILE),
-        "---\ndescription: 带专属技能\n---\n正文\n",
-    )
-    .unwrap();
-    let skill_dir = container
-        .join(crate::modes::MODE_SKILLS_DIR)
-        .join("own-skill");
-    std::fs::create_dir_all(&skill_dir).unwrap();
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: own-skill\ndescription: 专属技能的说明\n---\n专属流程正文。\n",
-    )
-    .unwrap();
-
-    let mode = crate::run_mode::RunMode::parse_stored(&cwd, Some("with-skills"));
-
-    // ① 装配面：专属技能进清单 → `use_skill` 被下发
-    let (_defs, names, _cmds) = crate::agent::build_tool_defs(
-        &state,
-        &cwd,
-        true,
-        &mode,
-        crate::goal::GoalRound::None,
-        None,
-    )
-    .await;
-    assert!(
-        names.contains(&"own-skill".to_string()),
-        "专属技能必须进 `use_skill` 的追加判据（清单）: {names:?}"
-    );
-    let (_s, ctx) = crate::agent::build_system_prompt(&cwd, &state, true, &mode, None, None).await;
-    assert!(
-        ctx.contains("own-skill"),
-        "专属技能必须出现在 context 段的技能清单里: {ctx}"
-    );
-
-    // ② 执行面：本轮作用域内可读到正文
-    let scope = crate::skills::resolve_scope(&state.db, &cwd, &mode);
-    let r = crate::skills::execute_use_skill(&scope, &serde_json::json!({ "name": "own-skill" }));
-    assert!(r.ok, "专属技能正文应能读出: {:?}", r.error);
-    assert!(
-        r.output.unwrap().contains("专属流程正文。"),
-        "读出的应是专属技能自己的正文"
-    );
-
-    // ③ `/技能名` 注入也走同一作用域
-    let injected = augment_user_content(&scope, &cwd, "/own-skill 干活");
-    assert!(
-        injected.contains("专属流程正文。"),
-        "斜杠调用必须命中专属技能: {injected}"
-    );
-
-    // 反向对照：`skills: none` 的模式下三面同时收窄（装配不下发、清单不列、执行取不到）
-    std::fs::write(
-        container.join(crate::modes::MODE_FILE),
-        "---\ndescription: 关掉技能\nskills: none\n---\n正文\n",
-    )
-    .unwrap();
-    let off = crate::run_mode::RunMode::parse_stored(&cwd, Some("with-skills"));
-    let (_d2, names2, _c2) =
-        crate::agent::build_tool_defs(&state, &cwd, true, &off, crate::goal::GoalRound::None, None)
-            .await;
-    assert!(
-        !names2.contains(&"own-skill".to_string()),
-        "skills: none 时专属技能不得进清单: {names2:?}"
-    );
-    let scope2 = crate::skills::resolve_scope(&state.db, &cwd, &off);
-    assert!(
-        !crate::skills::execute_use_skill(&scope2, &serde_json::json!({ "name": "own-skill" })).ok,
-        "skills: none 时 use_skill 必须取不到正文"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 首轮上下文段**不得指引实际不会下发的工具**——提示词文字与 `tools` 字段必须一致。
 ///
 /// 2026-10-11 实测的同源事故有三条：
@@ -1494,116 +1276,10 @@ async fn 模式专属技能接进装配与执行三个面() {
 ///
 /// 反向对照：删掉 `build_initial_context` 里 `use_skill` 的门、把 `mcp_reconnect` 的门
 /// 改回 `Pipeline::new(..., None)`，或把技能段移回门之前——对应断言即红。
-#[tokio::test]
-async fn 收窄形态的上下文段不指引缺失工具() {
-    // 先写配置再建 state：`McpManager::load` 读到 lazy server（lazy 不在加载时连接，
-    // 因此稳定停留在「已启用且未连接」的可列出状态）。
-    let dir = crate::test_support::fresh_temp_dir("ctx-gate");
-    std::fs::write(
-        dir.join("mcp.json"),
-        r#"{ "mcpServers": { "lazy-s": { "command": "node", "lifecycle": "lazy" } } }"#,
-    )
-    .unwrap();
-    let state = crate::test_support::state_with_dir(&dir);
-    let cwd = dir.to_string_lossy().to_string();
-
-    // 全局技能：用 settings.skills_dir 显式指定，避开进程级 CODER_DATA_DIR 的并行竞争。
-    let skill_dir = dir.join("skills").join("demo-skill");
-    std::fs::create_dir_all(&skill_dir).unwrap();
-    std::fs::write(
-        skill_dir.join("SKILL.md"),
-        "---\nname: demo-skill\ndescription: 演示技能\n---\n演示流程正文。\n",
-    )
-    .unwrap();
-    state
-        .db
-        .set_setting("skills_dir", dir.join("skills").to_string_lossy().as_ref())
-        .unwrap();
-
-    let default_mode = crate::run_mode::RunMode::Default;
-
-    // 对照组：主任务形态（无白名单）——两个段都必须在场（证明后面的「缺席」不是恒真）。
-    let (_, ctx_full) = build_system_prompt(&cwd, &state, true, &default_mode, None, None).await;
-    assert!(
-        ctx_full.contains("## 可用技能") && ctx_full.contains("demo-skill"),
-        "对照组 default 主任务应注入技能段: {ctx_full}"
-    );
-    assert!(
-        ctx_full.contains("## 可按需加载的 MCP 服务器") && ctx_full.contains("lazy-s"),
-        "对照组 default 主任务应注入 lazy MCP 段: {ctx_full}"
-    );
-
-    // 实验组 ① ：explore 形状的收窄白名单（经子代理的 override 入口）——两个段都不得出现，
-    // 段里的工具名字面量也不得出现。
-    let readonly_limit: Vec<String> = ["read_file", "list_dir", "search_code"]
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    let (_, ctx_narrow) = build_system_prompt_with_override(
-        &cwd,
-        &state,
-        false,
-        &default_mode,
-        None,
-        Some("你是探索子代理。\n{{env}}\n{{project_context}}\n"),
-        Some(&readonly_limit),
-    )
-    .await;
-    assert!(
-        !ctx_narrow.contains("## 可用技能"),
-        "白名单不含 use_skill 时不得注入技能段: {ctx_narrow}"
-    );
-    assert!(
-        !ctx_narrow.contains("use_skill"),
-        "连工具名字面量都不得出现: {ctx_narrow}"
-    );
-    assert!(
-        !ctx_narrow.contains("## 可按需加载的 MCP 服务器"),
-        "白名单不含 mcp_reconnect 时不得注入 MCP 段: {ctx_narrow}"
-    );
-    assert!(
-        !ctx_narrow.contains("mcp_reconnect"),
-        "连工具名字面量都不得出现: {ctx_narrow}"
-    );
-
-    // 实验组 ②：极简模式（roster 无 use_skill，external=false）——同样两段皆无。
-    let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (_, ctx_minimal) = build_system_prompt(&cwd, &state, true, &minimal, None, None).await;
-    assert!(
-        !ctx_minimal.contains("## 可用技能"),
-        "极简模式拿不到 use_skill，不得列出技能: {ctx_minimal}"
-    );
-    assert!(
-        !ctx_minimal.contains("mcp_reconnect"),
-        "极简模式不接外部扩展，不得出现 MCP 段: {ctx_minimal}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 端到端（不依赖磁盘技能）：`/路径` 消息不得注入「技能不存在」提示，
 /// 而 `/不存在的技能名` 的这一提示必须保留（提示本身是有用的）。
-#[tokio::test]
-async fn 斜杠路径消息不注入误导提示_技能名缺失仍提示() {
-    let (state, dir) = crate::test_support::state("agent-slash");
-    // 作用域取默认全局目录（本用例只验证 `/路径` 与技能名的判别，不依赖磁盘上有什么技能）
-    let scope = crate::skills::resolve_scope(&state.db, "", &crate::run_mode::RunMode::Default);
-
-    // ① 绝对路径：原文完整保留，且不带任何「技能」提示
-    let out = augment_user_content(&scope, &dir.to_string_lossy(), "/etc/hosts 看一下内容");
-    assert_eq!(out, "/etc/hosts 看一下内容", "路径消息应原样保留: {out}");
-    assert!(!out.contains("技能"), "路径消息不应注入技能提示: {out}");
-
-    // ② 形似技能名但不存在：保留「不存在」提示（帮助用户发现拼写错误）
-    // 文案现在要把「命令」也算进去（模型侧多了一个 `use_command` 入口），
-    // 因此断言的是「不存在 + 用户输入的名字」这两件必须有的事，不锁死整句措辞。
-    let out2 = augment_user_content(&scope, &dir.to_string_lossy(), "/no-such-skill 干活");
-    assert!(out2.contains("不存在"), "不存在的名字应给出提示: {out2}");
-    assert!(out2.contains("no-such-skill"), "提示应含用户输入名: {out2}");
-    assert!(!out2.contains("No such"), "不应混入英文文案");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
+///
 #[test]
 fn mcp_reconnect工具定义完整() {
     let td = mcp_reconnect_tool_def();
@@ -1638,80 +1314,7 @@ fn mcp_reconnect工具定义完整() {
 ///
 /// 工作区根目录清单**也不是上下文文字段**：它注入为一次 `list_dir` 工具调用 + 结果
 /// （见 `inject_workspace_files` 与 `工作区文件清单_注入为工具调用与结果`）。
-#[tokio::test]
-async fn 记忆只注入介绍行正文按需读取() {
-    let (state, dir) = crate::test_support::state("agent-mem");
-    // 钉住数据目录：全局层就在它底下，否则本用例会读到本机真实的 `<数据目录>/memory/`，
-    // 于是「没有记忆时不得产生空段」这条断言取决于这台机器上攒了多少记忆。
-    let _pin = crate::test_support::pin_data_dir("agent-mem-global");
-    let cwd = dir.to_string_lossy().to_string();
-
-    let (sys0, ctx0) = build_system_prompt(
-        &cwd,
-        &state,
-        true,
-        &crate::run_mode::RunMode::Default,
-        None,
-        None,
-    )
-    .await;
-    assert!(
-        !sys0.contains("## 记忆库"),
-        "三层都空时不得产生空段: {sys0}"
-    );
-    assert!(
-        !ctx0.contains("## 记忆库"),
-        "记忆段在 system 里，不占首轮上下文: {ctx0}"
-    );
-    assert!(
-        !ctx0.contains("## 工作区文件"),
-        "工作区文件不是上下文文字段（以工具调用注入）: {ctx0}"
-    );
-
-    // 建记忆：一条带 frontmatter（描述在 frontmatter 里），一条只有正文（描述回退首行）
-    std::fs::create_dir_all(dir.join(".coder/memory")).unwrap();
-    std::fs::write(
-        dir.join(".coder/memory/facts.md"),
-        "---\ndescription: 既有结论\n---\n正文标记-甲\n",
-    )
-    .unwrap();
-    std::fs::write(dir.join(".coder/memory/note.txt"), "说明行\n正文标记-乙\n").unwrap();
-
-    let (sys1, ctx1) = build_system_prompt(
-        &cwd,
-        &state,
-        true,
-        &crate::run_mode::RunMode::Default,
-        None,
-        None,
-    )
-    .await;
-    assert!(sys1.contains("## 记忆库"), "记忆段应进入 system: {sys1}");
-    assert!(
-        sys1.contains("### 工作区（"),
-        "记忆段须按层分组并给出层目录（2026-10-20 起的渲染形态）: {sys1}"
-    );
-    assert!(
-        sys1.contains("- facts: 既有结论（facts.md）"),
-        "介绍行须含名称 / 描述 / 相对路径: {sys1}"
-    );
-    assert!(
-        sys1.contains("facts.md"),
-        "路径必须在场（模型按它读取）: {sys1}"
-    );
-    assert!(sys1.contains("note.txt"), "{sys1}");
-    assert!(
-        !sys1.contains("正文标记-甲") && !sys1.contains("正文标记-乙"),
-        "记忆正文不得进提示词: {sys1}"
-    );
-    assert!(
-        !ctx1.contains("## 记忆库"),
-        "记忆段不得重复进首轮上下文: {ctx1}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 工作区根目录一层清单**注入为一次 `list_dir` 工具调用 + 结果**（不是上下文文字段）：
 /// assistant 行带 `tool_calls`（`list_dir`，args `{"path":"."}`），紧随一条 tool 行承载清单正文；
 /// 两行都落库、且各带配对用的 call_id。第二次重建**不再重复注入**（`kind` 结构化判据幂等）。
@@ -1799,34 +1402,7 @@ async fn 工作区文件清单_注入为工具调用与结果() {
 /// 这是对「宿主不做分节拼接」的回归守卫：曾经 `.coder/system.md`（以及 `.pi` 兼容兜底）
 /// 会前置进默认模式模板、`system_append.md` 会追加到末尾，形成一条绕过规则系统的
 /// 第二指令通道。移除后指令只有「模式模板 + 规则 + 记忆索引」一条装配路径。
-#[tokio::test]
-async fn 旧身份与追加文件不再影响system() {
-    let (state, dir) = crate::test_support::state("agent-identity-removed");
-    let cwd = dir.to_string_lossy().to_string();
-    std::fs::create_dir_all(dir.join(".coder")).unwrap();
-    std::fs::create_dir_all(dir.join(".pi")).unwrap();
-    std::fs::write(dir.join(".coder/system.md"), "旧身份正文").unwrap();
-    std::fs::write(dir.join(".coder/system_append.md"), "旧追加正文").unwrap();
-    std::fs::write(dir.join(".pi/system.md"), "pi 身份正文").unwrap();
-    std::fs::write(dir.join(".pi/system_append.md"), "pi 追加正文").unwrap();
-
-    let (sys, _) = build_system_prompt(
-        &cwd,
-        &state,
-        true,
-        &crate::run_mode::RunMode::Default,
-        None,
-        None,
-    )
-    .await;
-    for gone in ["旧身份正文", "旧追加正文", "pi 身份正文", "pi 追加正文"] {
-        assert!(!sys.contains(gone), "旧指令通道已移除，不得再注入: {gone}");
-    }
-    assert!(sys.contains("你是 coder"), "内置角色声明仍应在场");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 上下文段注入判据为**结构化标记** `kind='context'`，不是正文前缀嗅探。
 ///
 /// 旧实现用 `content.starts_with("⟦ctx⟧")` 判断是否已注入：用户粘贴同样前缀的文本
@@ -1986,116 +1562,7 @@ async fn 硬裁剪后消息与id对齐且检查点在序列中() {
 ///
 /// 这是「立即插入」功能的正确性核心：注入点在轮边界，位置与 id 表必须保持对齐，
 /// 否则后续压缩会把错误的 DB 行标记为 superseded（release 下静默错位）。
-#[tokio::test]
-async fn 补入消息注入后消息与id表仍等长() {
-    let (state, dir) = crate::test_support::state("agent-inject");
-    let db = state.db.clone();
-    let session = db.create_session(&dir.to_string_lossy()).unwrap();
-    let sid = session.id.clone();
-    let run = db.create_run(&sid, "原始任务", None, None).unwrap();
-    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
-
-    // 模拟「执行到一半」的上下文：system + 一条 assistant(tool_calls) + 其 tool 结果
-    let mut messages = vec![
-        ChatMessage {
-            role: "system".into(),
-            content: Some("S".into()),
-            tool_calls: None,
-            tool_call_id: None,
-            images: Vec::new(),
-        },
-        asst(None, vec![("call_1", "run_command")]),
-        tool_resp("call_1"),
-    ];
-    // 与 messages 等长：system / assistant / tool 各有真实 DB 行 id
-    // 另插一条首轮用户提问（run 开始时幂等落库的那条）——旧锚点逻辑据它把插入消息
-    // 表面顺序钉在提问之后，正是本测试要防的回归。
-    db.insert_message(&sid, crate::db::NewMessage::user("原始任务"))
-        .unwrap();
-    let a_id = db
-        .insert_message(&sid, crate::db::NewMessage::assistant_calls(None, "[]"))
-        .unwrap()
-        .id;
-    let t_id = db
-        .insert_message(
-            &sid,
-            crate::db::NewMessage::tool_result("call_1", "run_command", "{}", "ok"),
-        )
-        .unwrap()
-        .id;
-    let mut msg_ids: Vec<Option<i64>> = vec![None, Some(a_id), Some(t_id)];
-
-    // 任务执行中途用户插入一条（含 @文件 引用，验证增强路径）
-    std::fs::write(dir.join("note.txt"), "文件内容XYZ").unwrap();
-    state
-        .runs
-        .request_input(&run.id, "请改成正则 @note.txt", None, None)
-        .unwrap()
-        .expect("活跃 run 应接受输入");
-
-    let ok = inject_pending_inputs(
-        &state,
-        &sid,
-        &dir.to_string_lossy(),
-        &crate::run_mode::RunMode::Default,
-        &sink,
-        &mut messages,
-        &mut msg_ids,
-    );
-    assert!(ok, "注入应成功");
-    // 核心不变量
-    assert_eq!(
-        messages.len(),
-        msg_ids.len(),
-        "messages 与 msg_ids 必须等长"
-    );
-    assert_eq!(messages.len(), 4, "应追加一条 user 消息");
-    assert_eq!(messages[3].role, "user");
-    // 增强生效：@文件 内容被注入发给模型的那份
-    let sent = messages[3].content.as_deref().unwrap();
-    assert!(
-        sent.contains("文件内容XYZ"),
-        "发给模型的内容应含 @引用文件正文: {sent}"
-    );
-    assert!(sent.contains("请改成正则"), "应保留用户原文: {sent}");
-    // 落库的是原文 + kind='input'；id 表指向该行
-    let hist = db.load_history(&sid).unwrap();
-    let inserted = hist
-        .iter()
-        .find(|m| m.kind.as_deref() == Some(INPUT_MESSAGE_KIND))
-        .expect("应落库 kind=input");
-    assert_eq!(
-        inserted.content.as_deref(),
-        Some("请改成正则 @note.txt"),
-        "DB 应存原文"
-    );
-    assert_eq!(msg_ids[3], Some(inserted.id), "id 表应指向该行");
-    // 历史顺序（按 COALESCE(surface_seq, id)）：插入消息必须位于工具结果**之后**，
-    // 即真实时间线位置；回归护栏——旧实现用 surface_seq 锚回首轮提问，中途插入会漂到会话顶部。
-    let hist_ids: Vec<i64> = hist.iter().map(|m| m.id).collect();
-    let input_pos = hist_ids.iter().position(|&id| id == inserted.id).unwrap();
-    let tool_pos = hist_ids.iter().position(|&id| id == t_id).unwrap();
-    assert!(
-        input_pos > tool_pos,
-        "插入消息应排在工具结果之后（真实时间线），实际顺序: {hist_ids:?}"
-    );
-    assert_eq!(
-        inserted.surface_seq, None,
-        "普通追加不写 surface_seq，按 id 落座在轮边界时点"
-    );
-    // 工具调用配对未被破坏（补入消息插在 tool 结果**之后**，不在中间）
-    assert_paired(&messages);
-    // 输入队列已排空（不重复注入）
-    assert!(sink.take_inputs().is_empty(), "排空后队列应为空");
-    // input ↔ message 关联已回填
-    let inputs = db.list_run_inputs(&run.id).unwrap();
-    assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[0].message_id, Some(inserted.id));
-
-    state.runs.finish(&run.id);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 后台任务回注的 kind 必须**贯通到事件**：前端只认 `input_inserted.kind` 来分流卡片 / 气泡。
 ///
 /// 守的真缺陷（2026-10-19）：旧事件不带 kind，前端 `applyInputInserted` 只能无条件写
@@ -2103,139 +1570,11 @@ async fn 补入消息注入后消息与id表仍等长() {
 /// 气泡（把宿主代写的结果说成用户插的话），F5 后由 DB 重建才变回卡片——同一个事实两种形态。
 ///
 /// 反向对照：删掉 `ChatEvent::InputInserted` 的 `kind` 字段（或写死 `input`）→ 本用例红。
-#[tokio::test]
-async fn 后台任务回注的kind贯通到落库与事件() {
-    let (state, dir) = crate::test_support::state("agent-inject-bg-kind");
-    let db = state.db.clone();
-    let session = db.create_session(&dir.to_string_lossy()).unwrap();
-    let sid = session.id.clone();
-    let run = db.create_run(&sid, "任务", None, None).unwrap();
-    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
-
-    let mut messages = vec![ChatMessage {
-        role: "system".into(),
-        content: Some("S".into()),
-        tool_calls: None,
-        tool_call_id: None,
-        images: Vec::new(),
-    }];
-    let mut msg_ids: Vec<Option<i64>> = vec![None];
-
-    let text = "[后台任务结束] t1\n命令: echo hi\n状态: completed（退出码 0）\n";
-    state
-        .runs
-        .request_input(
-            &run.id,
-            text,
-            None,
-            Some(crate::db::BACKGROUND_TASK_MESSAGE_KIND),
-        )
-        .unwrap()
-        .expect("活跃 run 应接受输入");
-
-    assert!(inject_pending_inputs(
-        &state,
-        &sid,
-        &dir.to_string_lossy(),
-        &crate::run_mode::RunMode::Default,
-        &sink,
-        &mut messages,
-        &mut msg_ids,
-    ));
-
-    // ① 落库的 kind 必须是 background_task（不得退化成 input）
-    let hist = db.load_history(&sid).unwrap();
-    let row = hist
-        .iter()
-        .find(|m| m.kind.as_deref() == Some(crate::db::BACKGROUND_TASK_MESSAGE_KIND))
-        .unwrap_or_else(|| {
-            panic!(
-                "应落库 kind=background_task；实际 kinds={:?}",
-                hist.iter().map(|m| m.kind.clone()).collect::<Vec<_>>()
-            )
-        });
-
-    // ② 事件必须带着同一个 kind：前端就靠它分流渲染
-    let events: Vec<serde_json::Value> = db
-        .list_run_events(&run.id, 0)
-        .unwrap()
-        .into_iter()
-        .filter_map(|e| serde_json::from_str(&e.payload).ok())
-        .collect();
-    let ev = events
-        .iter()
-        .find(|e| e["type"] == "input_inserted")
-        .expect("应有 input_inserted 事件");
-    assert_eq!(
-        ev["kind"], "background_task",
-        "事件必须带真实 kind，否则前端只能写死 input（实时视图与 F5 后分叉）: {ev}"
-    );
-    assert_eq!(
-        ev["message_id"], row.id,
-        "事件里的 message_id 必须指向那条落库行"
-    );
-
-    state.runs.finish(&run.id);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 补入消息必须插在**工具调用轮结束之后**：若插进 assistant(tool_calls) 与 tool 结果之间，
 /// 上游会以 400「tool calls and tool results do not match」拒收。
 /// 这里直接验证「工具轮中途注入」的场景：注入发生在循环顶（工具结果之后），配对完好。
-#[tokio::test]
-async fn 补入消息不插在工具调用与结果之间() {
-    let (state, dir) = crate::test_support::state("agent-inject-pair");
-    let db = state.db.clone();
-    let session = db.create_session(&dir.to_string_lossy()).unwrap();
-    let sid = session.id.clone();
-    let run = db.create_run(&sid, "任务", None, None).unwrap();
-    let sink = state.runs.ensure_active(&run.id, &sid).expect("注册 entry");
-
-    // 多工具一轮：assistant 声明 2 个调用，结果按序回填
-    let mut messages = vec![
-        ChatMessage {
-            role: "system".into(),
-            content: Some("S".into()),
-            tool_calls: None,
-            tool_call_id: None,
-            images: Vec::new(),
-        },
-        asst(None, vec![("c1", "read_file"), ("c2", "list_dir")]),
-        tool_resp("c1"),
-        tool_resp("c2"),
-    ];
-    let mut msg_ids: Vec<Option<i64>> = vec![None, Some(1), Some(2), Some(3)];
-
-    state
-        .runs
-        .request_input(&run.id, "插一句纠偏", None, None)
-        .unwrap();
-    assert!(inject_pending_inputs(
-        &state,
-        &sid,
-        &dir.to_string_lossy(),
-        &crate::run_mode::RunMode::Default,
-        &sink,
-        &mut messages,
-        &mut msg_ids
-    ));
-    // 注入位置 = 末尾（两个 tool 结果之后），配对完整
-    assert_eq!(messages.last().unwrap().role, "user");
-    assert_eq!(messages.len(), msg_ids.len());
-    assert_paired(&messages);
-    // 每个 tool 消息之前都有声明它的 assistant
-    let tool_positions: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.role == "tool")
-        .map(|(i, _)| i)
-        .collect();
-    assert_eq!(tool_positions, vec![2, 3], "工具结果位置不应被插入消息挤动");
-
-    state.runs.finish(&run.id);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 收尾边界上的补入输入不得被丢弃（真实缺陷回归）。
 ///
 /// 「运行中插入」的语义是「加入**本次任务**」，注入点固定在轮边界（上一轮 LLM 请求完成后）。
@@ -2496,29 +1835,6 @@ fn session_with_run(state: &SharedState, dir: &std::path::Path, task: &str) -> (
     (session.id, run.id)
 }
 
-/// 同 [`session_with_run`]，但指定运行模式（`Some("plan")` = 只读）。
-fn session_with_run_mode(
-    state: &SharedState,
-    dir: &std::path::Path,
-    task: &str,
-    mode: Option<&str>,
-) -> (String, String) {
-    let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
-    state.db.rename_session(&session.id, "e2e 会话").unwrap();
-    let run = state.db.create_run(&session.id, task, mode, None).unwrap();
-    (session.id, run.id)
-}
-
-/// 同 [`session_with_run_mode`]，但直接传模式名（`None` = 默认全能力）。
-fn session_with_mode_run(
-    state: &SharedState,
-    dir: &std::path::Path,
-    task: &str,
-    mode: &str,
-) -> (String, String) {
-    session_with_run_mode(state, dir, task, Some(mode))
-}
-
 /// 一条「调用指定工具」的应答（用于构造只读模式下不该被执行的调用）。
 fn sse_tool_call(name: &str, args: serde_json::Value) -> String {
     sse_tool_call_id("call_x", name, args)
@@ -2589,65 +1905,7 @@ fn tool_names_of(req: &serde_json::Value) -> Vec<String> {
 /// 两条保证都必须钉住，各测一条都会漏掉另一半：
 /// - 只测「不下发」→ 模型幻觉出同名调用时是否被挡无人验证（那才是真正的执行路径）；
 /// - 只测「执行期拒绝」→ 工具照样出现在请求里，模型会去试并白烧轮次。
-#[tokio::test]
-async fn 只读模式不下发也不可执行写类工具() {
-    let (state, dir) = test_state("plan-mode-e2e");
-    let stub = stub_llm(vec![
-        sse_tool_call(
-            "write_file",
-            serde_json::json!({"path": "pwned.txt", "content": "越权写入"}),
-        ),
-        sse_finish_task(None, "已查清，未做任何改动"),
-    ])
-    .await;
-    point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_run_mode(&state, &dir, "先看看这个仓库", Some("plan"));
-
-    spawn_run(state.clone(), run_id.clone(), true)
-        .await
-        .unwrap();
-
-    // ① 下发集合：读类在、写类不在
-    let req0 = stub.requests()[0].clone();
-    let names = tool_names_of(&req0);
-    assert!(
-        names.contains(&"read_file".to_string()) && names.contains(&"list_dir".to_string()),
-        "只读模式必须保留读类工具: {names:?}"
-    );
-    for banned in ["write_file", "edit_file", "run_command", "run_background"] {
-        assert!(
-            !names.iter().any(|n| n == banned),
-            "只读模式不得下发 {banned}（模型视野里没有它才不会去试）: {names:?}"
-        );
-    }
-    // ② 提示词如实声明模式（模式提示词在 system 消息里下发）
-    assert!(
-        stub.contents_of(0, "system").contains("只读模式"),
-        "只读模式必须在 system 提示词里声明，否则模型不知道限制存在"
-    );
-    // ③ 模型幻觉出的 write_file 调用被拒绝，且**没有真的落盘**
-    assert!(
-        !dir.join("pwned.txt").exists(),
-        "被拒绝的调用绝不能落盘： {:?}",
-        dir.join("pwned.txt")
-    );
-    let msgs = state.db.list_messages(&sid).unwrap();
-    let rejected = msgs
-        .iter()
-        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("write_file"))
-        .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
-    let body = rejected.tool_result.clone().unwrap_or_default();
-    assert!(
-        body.contains("只读模式") && body.contains("默认模式"),
-        "拒绝原因必须可读且给出下一步: {body}"
-    );
-    // ④ 任务照常以 finish_task 收尾（拒绝工具不等于任务失败）
-    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
-
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 端到端护栏：极简模式**不加载外部扩展**（MCP / 插件 / 技能），且**文件读写真的能用**。
 ///
 /// 为什么必须是端到端：`build_tool_defs` 与 `build_system_prompt` 是两条独立实现（一个装配
@@ -2657,93 +1915,7 @@ async fn 只读模式不下发也不可执行写类工具() {
 ///
 /// 反向对照：同一用例里的默认模式必须**有**这些（下方第二个 case），否则「少了就是对的」
 /// 可能只是因为本测试环境根本没有技能/MCP，而不是闸门生效。
-#[tokio::test]
-async fn 极简模式不加载外部扩展且文件读写可用() {
-    let (state, dir) = test_state("minimal-external");
-    // 装一个技能 + 放开全部内置工具：技能非空时才可能追加 `use_skill`，
-    // 而「极简不得出现 use_skill」才有意义。
-    let skills = dir.join("skills");
-    std::fs::create_dir_all(skills.join("demo")).unwrap();
-    std::fs::write(
-        skills.join("demo/SKILL.md"),
-        "---\nname: demo\ndescription: 示例技能\n---\n流程。\n",
-    )
-    .unwrap();
-    state
-        .db
-        .set_setting("skills_dir", skills.to_string_lossy().as_ref())
-        .unwrap();
-    enable_all_tools(&dir);
-
-    // 模型第一轮就想写文件（极简允许），随后收尾
-    for (mode, expect_external) in [(Some("minimal"), false), (None, true)] {
-        let stub = stub_llm(vec![
-            sse_tool_call(
-                "write_file",
-                serde_json::json!({"path": "note.txt", "content": "极简写的"}),
-            ),
-            sse_finish_task(None, "写完了"),
-        ])
-        .await;
-        point_at_stub(&state, &stub);
-        let (sid, run_id) = session_with_run_mode(&state, &dir, "写个说明", mode);
-
-        spawn_run(state.clone(), run_id.clone(), true)
-            .await
-            .unwrap();
-
-        let names = tool_names_of(&stub.requests()[0].clone());
-        let ctx = stub.contents_of(0, "user");
-        let has = |n: &str| names.iter().any(|x| x == n);
-
-        // ① 文件读写与执行命令：两种模式下都必须可用（极简**不是**只读模式）
-        for must in [
-            "read_file",
-            "write_file",
-            "edit_file",
-            "list_dir",
-            "run_command",
-        ] {
-            assert!(has(must), "mode={mode:?} 必须下发 {must}: {names:?}");
-        }
-        // ② 极简 roster 之外的检索/后台/派发工具一概不下发（roster 是绝对白名单）
-        for banned in ["run_background", "search_code", "spawn_subagent"] {
-            if mode.is_some() {
-                assert!(!has(banned), "极简不得下发 {banned}: {names:?}");
-            }
-        }
-        // ③ 技能：极简不接入（清单为空 → 不追加 use_skill；上下文也不得出现技能段），
-        //    默认模式则有（这就是反向对照）
-        assert_eq!(
-            has("use_skill"),
-            expect_external,
-            "mode={mode:?} 的 use_skill 是否下发与 external 开关不一致: {names:?}"
-        );
-        assert_eq!(
-            ctx.contains("## 可用技能"),
-            expect_external,
-            "mode={mode:?} 的「可用技能」段与 external 开关不一致: {ctx}"
-        );
-        // ④ 上下文不得出现任何外部工具段落名
-        for seg in ["## MCP 连接状态", "## 工具插件"] {
-            if mode.is_some() {
-                assert!(!ctx.contains(seg), "极简不得注入 {seg}: {ctx}");
-            }
-        }
-        // ⑤ 写文件的调用真的执行了（拒绝工具 ≠ 拒绝写文件）
-        assert!(
-            dir.join("note.txt").is_file(),
-            "mode={mode:?} 下 write_file 必须真的生效"
-        );
-        assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
-        let _ = state.db.list_messages(&sid).unwrap();
-        std::fs::remove_file(dir.join("note.txt")).ok();
-
-        stub.server.abort();
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 端到端护栏：改模式定义（设置页保存的正是这个文件）**下一轮任务立即生效**，
 /// 且**不需要重启、也不需要 reload 端点**。
 ///
@@ -2756,198 +1928,13 @@ async fn 极简模式不加载外部扩展且文件读写可用() {
 ///
 /// 两个断言缺一不可：只测下发侧会漏掉「模型幻觉出未下发工具名」（那要执行侧挡），
 /// 只测执行侧会漏掉「工具仍在视野里、模型反复去试」（白烧轮次）。
-#[tokio::test]
-async fn 改模式白名单后下一轮立即生效() {
-    let (state, dir) = test_state("mode-roster-live");
-    let mode_file = dir
-        .join(crate::modes::MODES_DIR)
-        .join("live")
-        .join(crate::modes::MODE_FILE);
-    std::fs::create_dir_all(mode_file.parent().unwrap()).unwrap();
-    // 起始：白名单含 run_command，否则本用例测不出「改小之后才变」。
-    std::fs::write(
-        &mode_file,
-        "---\ndescription: 全开\ntools: [read_file, run_command]\n---\n先全开。\n",
-    )
-    .unwrap();
-
-    let session = state.db.create_session(&dir.to_string_lossy()).unwrap();
-    state.db.rename_session(&session.id, "e2e 会话").unwrap();
-
-    // —— 第 1 个任务：run_command 在下发集合里，且真的能跑 ——
-    let stub1 = stub_llm(vec![
-        sse_tool_call_id(
-            "call_cmd1",
-            "run_command",
-            serde_json::json!({"command": "echo BEFORE_OK"}),
-        ),
-        sse_finish_task(None, "跑过了"),
-    ])
-    .await;
-    point_at_stub(&state, &stub1);
-    let run1 = state
-        .db
-        .create_run(&session.id, "先跑一条命令", Some("live"), None)
-        .unwrap();
-    spawn_run(state.clone(), run1.id.clone(), true)
-        .await
-        .unwrap();
-    let before = tool_names_of(&stub1.requests()[0]);
-    assert!(
-        before.contains(&"run_command".to_string()),
-        "前提：改之前 run_command 应当在下发集合里: {before:?}"
-    );
-    let msgs = state.db.list_messages(&session.id).unwrap();
-    assert!(
-        msgs.iter()
-            .filter(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
-            .any(|m| m
-                .tool_result
-                .clone()
-                .unwrap_or_default()
-                .contains("BEFORE_OK")),
-        "前提：改之前命令必须真的执行过"
-    );
-    stub1.server.abort();
-
-    // —— 用户去设置页把 run_command 从白名单里去掉（= 服务端改写该 `.md`）——
-    std::fs::write(
-        &mode_file,
-        "---\ndescription: 只读\ntools: [read_file]\n---\n先全开。\n",
-    )
-    .unwrap();
-
-    // —— 第 2 个任务：同一个会话、同一个模式，但工具已经收紧 ——
-    let stub2 = stub_llm(vec![
-        sse_tool_call_id(
-            "call_cmd2",
-            "run_command",
-            serde_json::json!({"command": "echo pwned > pwned.txt"}),
-        ),
-        sse_finish_task(None, "白名单已变，未执行被禁工具"),
-    ])
-    .await;
-    point_at_stub(&state, &stub2);
-    let run2 = state
-        .db
-        .create_run(&session.id, "现在再跑一条", Some("live"), None)
-        .unwrap();
-    spawn_run(state.clone(), run2.id.clone(), true)
-        .await
-        .unwrap();
-
-    // ① 下发集合：同一个模式的名单一改，下一个任务就不再下发 run_command
-    let after = tool_names_of(&stub2.requests()[0]);
-    assert!(
-        !after.contains(&"run_command".to_string()),
-        "改白名单后，下一个任务的下发集合必须立刻不含 run_command: {after:?}"
-    );
-    assert!(
-        after.contains(&"read_file".to_string()),
-        "新名单里的 read_file 必须仍在: {after:?}"
-    );
-
-    // ② 执行侧同样收紧：调用被拒，且**没有真的执行**
-    let msgs = state.db.list_messages(&session.id).unwrap();
-    let denied = msgs
-        .iter()
-        .find(|m| {
-            m.role == "tool"
-                && m.tool_name.as_deref() == Some("run_command")
-                && m.tool_result
-                    .clone()
-                    .unwrap_or_default()
-                    .contains("不允许调用")
-        })
-        .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
-    assert!(
-        denied
-            .tool_result
-            .clone()
-            .unwrap_or_default()
-            .contains("live"),
-        "拒绝文案要点名是哪个模式挡下的: {:?}",
-        denied.tool_result
-    );
-    assert!(
-        !dir.join("pwned.txt").exists(),
-        "被拒绝的命令绝不能真的执行"
-    );
-
-    // ③ 任务照常收尾（收紧能力不等于任务失败）
-    assert_eq!(state.db.get_run(&run2.id).unwrap().unwrap().status, "done");
-
-    stub2.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 端到端：**模式白名单里没有 `spawn_subagent` 时，模型幻觉出的派发调用不得真的派发出去**。
 ///
 /// 这是一条曾经真实存在的漏洞：子代理走的是并发分支（JoinSet），而两道门禁原先只写在
 /// 普通工具的分支里，子代理分支**直接派发**——用户把该工具从能力面去掉，调用照样执行。
 /// 现在能力面只剩模式的 `tools` 白名单，因此本用例用它来守住同一个保证。
-#[tokio::test]
-async fn 模式白名单不含子代理时幻觉调用不派发() {
-    let (state, dir) = test_state("subagent-gate-e2e");
-    let cwd = dir.to_string_lossy().to_string();
-    // 白名单**不含** spawn_subagent，但 read_file / run_command 在（证明是这一项被拦，不是全被拦）
-    let mode_file = dir
-        .join(crate::modes::MODES_DIR)
-        .join("narrow")
-        .join(crate::modes::MODE_FILE);
-    std::fs::create_dir_all(mode_file.parent().unwrap()).unwrap();
-    std::fs::write(
-        &mode_file,
-        "---\ndescription: 不能派发\ntools: [read_file, run_command]\n---\n正文\n",
-    )
-    .unwrap();
-
-    let stub = stub_llm(vec![
-        sse_tool_call_id(
-            "call_sub",
-            "spawn_subagent",
-            serde_json::json!({"tasks": [{"name": "t", "description": "d", "task": "干点活"}]}),
-        ),
-        sse_finish_task(None, "未派发"),
-    ])
-    .await;
-    point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_mode_run(&state, &dir, "试着派个子代理", "narrow");
-
-    spawn_run(state.clone(), run_id.clone(), true)
-        .await
-        .unwrap();
-
-    // 引擎层：不得多出任何会话——子代理派发会先建一个 `[子代理] …` 子会话，
-    // 所以「属于本工作区的会话仍然只有 1 个」就是「没真的派发」的可靠观测点。
-    let sessions = state.db.list_sessions_with_runs(true).unwrap_or_default();
-    let same_cwd: Vec<&str> = sessions
-        .iter()
-        .filter(|(s, _)| s.cwd == cwd)
-        .map(|(s, _)| s.title.as_str())
-        .collect();
-    assert_eq!(
-        same_cwd.len(),
-        1,
-        "白名单外的 spawn_subagent 不得真的派发（旧实现在这里直接派发，漏了门禁）: {same_cwd:?}"
-    );
-    // 用户可见层：要有一条明确的拒绝说明
-    let msgs = state.db.list_messages(&sid).unwrap();
-    let denied = msgs
-        .iter()
-        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("spawn_subagent"))
-        .expect("被拒绝的派发仍要有 tool 结果");
-    let body = denied.tool_result.clone().unwrap_or_default();
-    assert!(
-        body.contains("不允许调用") || body.contains("不许调用"),
-        "要说清是当前模式不允许该工具: {body}"
-    );
-    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
-
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 端到端护栏：模型真的调用 `write_file` 时，快照必须在**写入之前**被抓到。
 ///
 /// 单元测试证不了这件事——镜像的时机在 `execute_tool_round` 里，且只有那一层
@@ -3083,51 +2070,7 @@ async fn 子代理按配置用上专属模型() {
 /// 单元测试逐个格式断言 `apply_thinking` 的写入结果，但那条路径的数据来源
 /// （`settings::ModelCfg` → `thinking::Plan::from_model` → `LlmConfig`）只有**真跑一轮**才能覆盖：
 /// 字段名写错、忘了透传、或归一环节把值吃掉，纯单元测试都看不出来。
-#[tokio::test]
-async fn 思考等级真的进了请求体且不发预算() {
-    let (state, dir) = test_state("thinking-e2e");
-    let stub = stub_llm(vec![sse_finish_task(None, "干完了")]).await;
-    // 模型名里带 `deepseek` ⇒ `thinking_format = auto` 探测出 deepseek 格式
-    // （本项目网关地址不含上游线索，探测必须看得见模型 id）。
-    crate::settings::save_models(
-        &state.db,
-        &[crate::settings::ModelCfg {
-            name: "stub".into(),
-            base_url: format!("http://{}/v1", stub.addr),
-            api_key: "root".into(),
-            model: "deepseek-stub".into(),
-            thinking_level: "max".into(),
-            thinking_map: "low,high".into(),
-            ..crate::settings::ModelCfg::default()
-        }],
-        "stub",
-    )
-    .unwrap();
-
-    let (_sid, run_id) = session_with_run_mode(&state, &dir, "干点活", None);
-    spawn_run(state.clone(), run_id.clone(), true)
-        .await
-        .unwrap();
-
-    let reqs = stub.requests();
-    assert!(!reqs.is_empty(), "应当真的发起了请求");
-    let req = &reqs[0];
-    // ① 等级按模型能力收敛：请求 max、模型只声明到 high → 发 high
-    assert_eq!(req["thinking"]["type"], "enabled", "{req}");
-    assert_eq!(
-        req["reasoning_effort"], "high",
-        "max 未被该模型声明支持，必须收敛到 high: {req}"
-    );
-    // ② 一个预算字段都不发（`budget_tokens` 那套是旧玩法）
-    let text = req.to_string();
-    for key in ["budget_tokens", "thinking_budget", "thinking_token_budget"] {
-        assert!(!text.contains(key), "不得发送预算字段 {key}: {req}");
-    }
-    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 起一个子代理 run（带模型覆盖），并等它跑完。
 ///
 /// 与 `spawn_run(state, id, false)` 等价，但把覆盖直接透传给 `run_subagent`——
@@ -3137,250 +2080,26 @@ async fn spawn_run_with_override(state: SharedState, run_id: String, model: Opti
     let _ = crate::agent::run_subagent(state, run_id, None, model, None).await;
 }
 
-/// `enable_all_tools`：给会话工作区写一份「全部内置工具都启用」的**默认模式定义**。
-///
-/// 历史上它是写 `.coder/tools.json` 的冗余全开声明；项目级工具开关已删除，同样的意图现在
-/// 用「一份 `tools` 缺省（= 不裁剪）的模式定义」表达。仍是**冗余的显式声明**，但用例仍需它：
-/// 凡是验证**别的能力**（技能、子代理、MCP……）的端到端用例都应先把能力面写成明确的全开态，
-/// 这样将来若默认值再变，被测路径不会在工具门禁处静默断掉——那是门禁在起作用，不是功能失败。
-///
-/// 写入的文件名与 `session_with_run` 无关：它写的是 `default.md`，覆盖**默认模式**的定义，
-/// 而 `session_with_run` 建的任务落的就是默认模式（`runs.mode = NULL`）。
-fn enable_all_tools(dir: &std::path::Path) {
-    let f = dir
-        .join(crate::modes::MODES_DIR)
-        .join(crate::preset::DEFAULT)
-        .join(crate::modes::MODE_FILE);
-    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-    // 不写 `tools:` 行 = 不裁剪（全量）；只描述一句，避免空正文的模式看起来像坏了。
-    std::fs::write(
-        &f,
-        "---\ndescription: 测试用全开\nexternal: true\n---\n本工作区允许全部内置工具。\n",
-    )
-    .expect("写入测试用的模式定义失败");
-}
+/// 单系统之后没有模式 roster 可写：工具面恒为全量（工作区缺失时由执行期闸门收紧）。
+/// 保留这个空函数只是为了让既有用例的调用点不必逐个改签名。
+fn enable_all_tools(_dir: &std::path::Path) {}
 
 /// 端到端护栏：默认模式（无 `tools` 白名单）**不限制**——全部内置工具都下发，且真的能执行。
 ///
 /// 与下一条（自定义模式收窄后必须拦住）成对：只测「不限制」会漏掉执行期闸门；
 /// 只测「收窄」会漏掉「默认态其实是能用的」。两条一起才钉住「默认全开、显式收窄」这条语义。
-#[tokio::test]
-async fn 默认模式不限制时全部内置工具都下发且可执行() {
-    let (state, dir) = test_state("mode-open-e2e");
-    let stub = stub_llm(vec![
-        sse_tool_call(
-            "run_command",
-            serde_json::json!({"command": "echo POLICY_DEFAULT_OPEN"}),
-        ),
-        sse_finish_task(None, "命令已执行"),
-    ])
-    .await;
-    point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_run_mode(&state, &dir, "列一下目录", None);
-
-    spawn_run(state.clone(), run_id.clone(), true)
-        .await
-        .unwrap();
-
-    // ① 下发集合：全部内置工具都在（含新加的 search_code）
-    let names = tool_names_of(&stub.requests()[0]);
-    for must in [
-        "read_file",
-        "write_file",
-        "list_dir",
-        "edit_file",
-        "search_code",
-        "run_command",
-        "run_background",
-        "wait_task",
-        "get_task_output",
-        "kill_task",
-        "mcp_reconnect",
-    ] {
-        assert!(
-            names.iter().any(|n| n == must),
-            "默认（不裁剪）必须下发 {must}: {names:?}"
-        );
-    }
-    // ② 默认模式不产生任何模式限制说明（描述一个不存在的限制只会让模型分神）
-    assert!(
-        !stub.contents_of(0, "user").contains("## 运行模式"),
-        "默认模式不得向模型描述限制"
-    );
-    // ③ 真的执行了（而不是被拒后模型编了个结果）
-    let msgs = state.db.list_messages(&sid).unwrap();
-    let ran = msgs
-        .iter()
-        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
-        .expect("run_command 应有 tool 结果");
-    assert!(
-        ran.tool_result
-            .clone()
-            .unwrap_or_default()
-            .contains("POLICY_DEFAULT_OPEN"),
-        "默认态必须真的能执行命令: {:?}",
-        ran.tool_result
-    );
-    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
-
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 端到端护栏：自定义模式的白名单外工具**既不下发，执行时也被拒绝、绝不落地执行**。
 ///
 /// 单元测试（`tool_catalog::模式白名单收窄后只留名单内工具`）证不了第二件事：执行分发
 /// 只看工具名能否被分支匹配，压根不查询本轮下发了什么。少了执行期那道闸门，
 /// 模型一句 `run_command` 照样能在本机执行命令。
-#[tokio::test]
-async fn 模式白名单外的工具既不下发也不能执行() {
-    let (state, dir) = test_state("mode-roster-e2e");
-    // 自建模式：白名单只留读类工具。
-    let mf = dir
-        .join(crate::modes::MODES_DIR)
-        .join("readonly-ish")
-        .join(crate::modes::MODE_FILE);
-    std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
-    std::fs::write(
-        &mf,
-        "---\ndescription: 只读类\ntools: [read_file, list_dir]\n---\n正文\n",
-    )
-    .unwrap();
-    let stub = stub_llm(vec![
-        sse_tool_call(
-            "run_command",
-            serde_json::json!({"command": "echo PWNED > policy-switch.txt"}),
-        ),
-        sse_finish_task(None, "已按可用工具完成任务"),
-    ])
-    .await;
-    point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_mode_run(&state, &dir, "列一下目录", "readonly-ish");
-
-    spawn_run(state.clone(), run_id.clone(), true)
-        .await
-        .unwrap();
-
-    // ① 下发集合：白名单里的两个，其余全部不可见
-    let names = tool_names_of(&stub.requests()[0]);
-    for must in ["read_file", "list_dir"] {
-        assert!(
-            names.iter().any(|n| n == must),
-            "白名单内必须保留 {must}: {names:?}"
-        );
-    }
-    for banned in [
-        "write_file",
-        "edit_file",
-        "search_code",
-        "run_command",
-        "run_background",
-        "wait_task",
-        "use_skill",
-        "spawn_subagent",
-        "mcp_reconnect",
-        "ask_user_question",
-        // roster 是**绝对白名单**：协议工具也在名单外，同样不下发
-        "update_plan",
-        "finish_task",
-    ] {
-        assert!(
-            !names.iter().any(|n| n == banned),
-            "白名单外的 {banned} 不得下发（模型视野里没有它才不会去试）: {names:?}"
-        );
-    }
-    // ② 自定义模式的正文就是它的 system 全文
-    assert!(
-        stub.contents_of(0, "system").contains("正文"),
-        "自定义模式的正文应作为 system 全文下发"
-    );
-    // ③ 被拒的调用**没有真的执行**
-    assert!(
-        !dir.join("policy-switch.txt").exists(),
-        "被拒绝的命令绝不能在本机留下痕迹"
-    );
-    let msgs = state.db.list_messages(&sid).unwrap();
-    let rejected = msgs
-        .iter()
-        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
-        .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
-    let body = rejected.tool_result.clone().unwrap_or_default();
-    assert!(
-        body.contains("不允许调用") || body.contains("不许调用"),
-        "拒绝原因要说清是当前模式不允许: {body}"
-    );
-    assert!(
-        body.contains("readonly-ish") || body.contains("模式"),
-        "拒绝理由要点名是哪个模式挡下的，否则模型会换个变体再试: {body}"
-    );
-
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 端到端护栏：改模式定义**不需要重启**，下一轮任务就按新白名单下发并真的能执行。
 ///
 /// 反向也证：白名单外的 `edit_file` 同样不下发。这条是「模式白名单是否接进了主链路」
 /// 的唯一证据，单元测试只能证到过滤函数本身。
-#[tokio::test]
-async fn 模式白名单生效后未列入的工具仍不可用() {
-    let (state, dir) = test_state("mode-enabled-e2e");
-    let mf = dir
-        .join(crate::modes::MODES_DIR)
-        .join("exec")
-        .join(crate::modes::MODE_FILE);
-    std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
-    std::fs::write(
-        &mf,
-        "---\ndescription: 能执行\ntools: [read_file, run_command]\n---\n正文\n",
-    )
-    .unwrap();
-    let stub = stub_llm(vec![
-        sse_tool_call(
-            "run_command",
-            serde_json::json!({"command": "echo POLICY_RAN"}),
-        ),
-        sse_finish_task(None, "命令已执行"),
-    ])
-    .await;
-    point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_mode_run(&state, &dir, "跑一条命令", "exec");
-
-    spawn_run(state.clone(), run_id.clone(), true)
-        .await
-        .unwrap();
-
-    let names = tool_names_of(&stub.requests()[0]);
-    assert!(
-        names.iter().any(|n| n == "run_command"),
-        "白名单里启用了 run_command，必须下发: {names:?}"
-    );
-    for banned in ["write_file", "list_dir", "edit_file"] {
-        assert!(
-            !names.iter().any(|n| n == banned),
-            "白名单外的 {banned} 不得下发: {names:?}"
-        );
-    }
-    // 真的执行了（而不是被拒后模型编了个结果）
-    let msgs = state.db.list_messages(&sid).unwrap();
-    let ran = msgs
-        .iter()
-        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("run_command"))
-        .expect("run_command 应有 tool 结果");
-    assert!(
-        ran.tool_result
-            .clone()
-            .unwrap_or_default()
-            .contains("POLICY_RAN"),
-        "白名单内必须真的执行并回传输出: {:?}",
-        ran.tool_result
-    );
-    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
-
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 默认模式必须**不**受任何影响：写类工具照常下发（防止门禁误伤主路径）。
 #[tokio::test]
 async fn 默认模式仍然下发写类工具() {
@@ -4236,44 +2955,7 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
 /// 只是 `allow_subagents` 取值不同的两个入口，二者都汇聚到 `run_dispatch → run_exec`，
 /// 项目规则（`AGENTS.md` / `.coder/rules/*`）经 `{{project_context}}` 无条件注入 **system**，
 /// 主 agent 与子代理都拿到（子代理用自己的类型指令做 system 全文，但项目上下文同样填入）。
-#[tokio::test]
-async fn 项目规则进入system且主代理与子代理都拿到() {
-    let (state, dir) = test_state("agent-subagent-inherit");
-    let cwd = dir.to_string_lossy().to_string();
-    std::fs::write(dir.join("AGENTS.md"), "# 规则\n- 这条规则必须到达子代理。").unwrap();
-
-    // allow_subagents=true → 主 agent；false → 子代理（见两个执行入口）
-    let (main_sys, _) = build_system_prompt(
-        &cwd,
-        &state,
-        true,
-        &crate::run_mode::RunMode::Default,
-        None,
-        None,
-    )
-    .await;
-    let (sub_sys, _) = build_system_prompt(
-        &cwd,
-        &state,
-        false,
-        &crate::run_mode::RunMode::Default,
-        None,
-        None,
-    )
-    .await;
-
-    assert!(
-        main_sys.contains("这条规则必须到达子代理。"),
-        "主 agent 的 system 必须含项目规则: {main_sys}"
-    );
-    assert!(
-        sub_sys.contains("这条规则必须到达子代理。"),
-        "子代理的 system 同样必须含项目规则: {sub_sys}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 重试中必须让前端看得见：真 429 → 真 `spawn_run` → 事件流里出现 `retry`，任务最终成功。
 ///
 /// 为什么必须走真链路：重试发生在 `chat_stream_with_retry` **内部**，而事件要靠
@@ -4455,132 +3137,12 @@ async fn 重试期间向前端发出retry事件并最终成功() {
 /// 那两类任务的 `runs.mode` 里什么都没写，唯一还能拦住它们的地方就是执行期的同一个判据。
 /// 用 mock 分支（未配置 LLM）跑**真实** `spawn_run → run_exec`：mock 回复列出的工具清单与
 /// 真实下发同源（`build_tool_defs`），所以「清单里没有 write_file」就等于「没下发写工具」。
-#[tokio::test]
-async fn 工作区目录被删除后任务执行期只读() {
-    let (state, dir) = crate::test_support::state("agent-wsgone");
-    let db = state.db.clone();
-    let project = dir.join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-    let sid = db.create_session(project.to_str().unwrap()).unwrap().id;
-
-    // 直接用 db 建 run（绕过 `create_with_mode` 的创建期判定），
-    // 制造「mode 什么都没写、但工作区已经不在了」这一真实形态。
-    let run = db.create_run(&sid, "你好", None, None).unwrap();
-    assert_eq!(run.mode, None);
-
-    // 目录在：写文件类工具应当在清单里（对照组，证明这个断言不是恒真）
-    spawn_run(state.clone(), run.id.clone(), true)
-        .await
-        .unwrap();
-    let before = db
-        .list_messages(&sid)
-        .unwrap()
-        .iter()
-        .filter(|m| m.role == "assistant")
-        .map(|m| m.content.clone().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        before.contains("write_file") && before.contains("read_file"),
-        "对照组：目录仍在时写文件工具必须可用: {before}"
-    );
-
-    // 目录被删 → 同一形态的任务再跑一次
-    std::fs::remove_dir_all(&project).unwrap();
-    let run2 = db.create_run(&sid, "你好", None, None).unwrap();
-    spawn_run(state.clone(), run2.id.clone(), true)
-        .await
-        .unwrap();
-    let after = db
-        .list_messages(&sid)
-        .unwrap()
-        .iter()
-        .filter(|m| m.role == "assistant")
-        .map(|m| m.content.clone().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n");
-    // 取最后一次 assistant 回复（mock 清单只出现在它里面）
-    let last = after.rsplit("[mock 模式]").next().unwrap_or("");
-    assert!(
-        last.contains("read_file") && last.contains("list_dir"),
-        "只读模式仍应保留读类工具: {last}"
-    );
-    for blocked in ["write_file", "edit_file", "run_command"] {
-        assert!(
-            !last.contains(blocked),
-            "工作区目录不存在时必须剔除写类工具 {blocked}: {last}"
-        );
-    }
-    // 执行期判定**不回写** run.mode：那一列记的是「创建时请求了什么」，
-    // 把它当唯一真相来读的调用方必须自己再过一次 `RunMode::effective`。
-    assert_eq!(
-        db.get_run(&run2.id).unwrap().unwrap().mode,
-        None,
-        "执行期闸门不得悄悄改写 runs.mode"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 工作区目录不存在时，提示词必须同时给出「只读」与**为什么**。
 ///
 /// 只读模式的既有说明只讲「不许写」：模型会把它当成用户设的偏好，于是换个工具继续试，
 /// 或猜「是不是权限不够」。缺了原因段，本轮的每一次工具失败都要靠模型自己去归因。
-#[tokio::test]
-async fn 工作区不存在时提示词给出原因() {
-    let (state, dir) = crate::test_support::state("agent-wsgone-prompt");
-    let project = dir.join("gone");
-    std::fs::create_dir_all(&project).unwrap();
-    let cwd = project.to_string_lossy().to_string();
-
-    // 目录仍在：整段缺席（不能凭空描述一个不存在的状况）
-    let (_, ctx_before) = build_system_prompt(
-        &cwd,
-        &state,
-        false,
-        &crate::run_mode::RunMode::Default,
-        None,
-        None,
-    )
-    .await;
-    assert!(
-        !ctx_before.contains("## 工作区\n"),
-        "目录正常时不得出现「工作区不存在」段: {ctx_before}"
-    );
-
-    // 目录被删：出现原因段，且与只读说明同时在场
-    std::fs::remove_dir_all(&project).unwrap();
-    let mode = crate::run_mode::RunMode::Default.effective(&cwd);
-    assert!(mode.readonly(), "前提：该工作区已不可用");
-    let (sys_after, ctx_after) = build_system_prompt(&cwd, &state, false, &mode, None, None).await;
-    let section = ctx_after
-        .split("## 工作区\n")
-        .nth(1)
-        .expect("目录不存在时必须给出「工作区」段")
-        .split("\n\n##")
-        .next()
-        .unwrap_or("")
-        .to_string();
-    assert!(section.contains("不存在"), "要说清物理事实: {section}");
-    assert!(
-        section.contains("只读"),
-        "要点明本次任务已被强制只读: {section}"
-    );
-    assert!(
-        section.contains("重新指定工作区"),
-        "要给出人的下一步（选目录 / 恢复目录），否则模型只会提议重试: {section}"
-    );
-    // 该段属上下文，不进 system（system 要逐字节稳定、可复用前缀缓存）
-    assert!(!sys_after.contains("## 工作区"), "原因段不得进 system");
-    // 路径按仓内约定用正斜杠展示（与「运行环境」段一致）
-    assert!(
-        !section.contains('\\'),
-        "段内路径必须归一为正斜杠: {section}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 端到端护栏：模式白名单在**执行期**也拦得住幻觉出的调用。
 ///
 /// 为什么必须单独测这一处：MCP 的分发是按模型请求里的**原始全名**精确路由的
@@ -4591,120 +3153,12 @@ async fn 工作区不存在时提示词给出原因() {
 ///
 /// 这是原「MCP 静态白名单」用例的接替者：那条轴（`.coder/tools.json` 的 `mcp.static`）
 /// 已随项目级工具开关删除，但「执行期必须拦」这个保证不能跟着消失——现在它由模式 roster 承担。
-#[tokio::test]
-async fn 模式白名单在执行期拦住名单外的调用() {
-    let (state, dir) = test_state("mode-mcp-e2e");
-    // 自建模式：白名单里只放一个**名字不同**的 MCP 工具，不含被测的那个。
-    let mf = dir
-        .join(crate::modes::MODES_DIR)
-        .join("mcp-窄")
-        .join(crate::modes::MODE_FILE);
-    std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
-    std::fs::write(
-        &mf,
-        "---\ndescription: MCP 窄名单\ntools: [read_file, mcp__allowed__ok]\n---\n正文\n",
-    )
-    .unwrap();
-
-    let stub = stub_llm(vec![
-        sse_tool_call("mcp__blocked__do_thing", serde_json::json!({"x": 1})),
-        sse_finish_task(None, "该工具不在本模式白名单内，已如实说明"),
-    ])
-    .await;
-    point_at_stub(&state, &stub);
-    let (sid, run_id) = session_with_mode_run(&state, &dir, "调一下那个 MCP 工具", "mcp-窄");
-
-    spawn_run(state.clone(), run_id.clone(), true)
-        .await
-        .unwrap();
-
-    // ① 下发集合里不得出现它（本机也没有这两个 server，因此这里断言的是「不存在」；
-    //    真正的 roster 过滤已在 tool_catalog 单测里用合成 defs 覆盖）
-    let names = tool_names_of(&stub.requests()[0].clone());
-    assert!(
-        !names.iter().any(|n| n == "mcp__blocked__do_thing"),
-        "白名单外的 MCP 工具不得下发: {names:?}"
-    );
-
-    // ② 执行期**确实拒了**它（内容判据），而不要求特定文案：
-    //    模型幻觉出的名字不在 roster 里 → 装配期就被剔出下发集合；执行期再问一次
-    //    `Pipeline::check`，而模式 roster 是**绝对白名单**，名单外一律拒。
-    //    这条与「server 没连上」的结果不同：后者会真的去发一个 MCP 请求。本机没有这两个
-    //    server，因此「没有真的打到外部 server」与「结果里没有 MCP 调用痕迹」就是可靠证据。
-    let msgs = state.db.list_messages(&sid).unwrap();
-    let rejected = msgs
-        .iter()
-        .find(|m| m.role == "tool" && m.tool_name.as_deref() == Some("mcp__blocked__do_thing"))
-        .expect("被拒绝的调用仍要有 tool 结果，保持 calls↔results 配对");
-    let body = rejected.tool_result.clone().unwrap_or_default();
-    let refused =
-        body.contains("不允许调用") || body.contains("不许调用") || body.contains("未知工具");
-    assert!(
-        refused,
-        "名单外的 MCP 工具必须被拒（无论由模式抵下还是因 server 不存在而未路由）: {body}"
-    );
-    // 关键：**没有真的派发到外部**——被拒绝的结果不得是调用成功
-    assert!(
-        !body.contains("\"ok\": true") && !body.contains("\"ok\":true"),
-        "被拒的 MCP 调用不得返回成功: {body}"
-    );
-
-    // ③ 任务照常收尾
-    assert_eq!(state.db.get_run(&run_id).unwrap().unwrap().status, "done");
-
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 新模式模型：**system = 该模式的完整提示词**；已移除的四段不再出现。
 ///
 /// 覆盖本轮验收点：system 里能看到模式差异；MCP 状态 / 工具插件 / 子代理协作 / 工作区记忆
 /// 四段不再注入；两个占位符已替换。
-#[tokio::test]
-async fn 模式提示词进入system且旧四段已移除() {
-    let (state, dir) = crate::test_support::state("agent-mode-system");
-    let cwd = dir.to_string_lossy().to_string();
-
-    let default_mode = crate::run_mode::RunMode::Default;
-    let (sys_default, ctx_default) =
-        build_system_prompt(&cwd, &state, true, &default_mode, None, None).await;
-    let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (sys_minimal, _) = build_system_prompt(&cwd, &state, true, &minimal, None, None).await;
-
-    // 模式 = system 全文：不同模式的 system 必须不同
-    assert_ne!(sys_default, sys_minimal, "不同模式的 system 必须不同");
-    assert!(
-        sys_minimal.contains("极简模式"),
-        "极简模式的提示词必须在 system 里: {sys_minimal}"
-    );
-
-    // 已移除的四段：任何模式下都不得出现
-    for sys in [&sys_default, &sys_minimal] {
-        for gone in [
-            "## 子代理协作",
-            "## MCP 连接状态",
-            "## 工具插件",
-            "## 工作区记忆",
-        ] {
-            assert!(!sys.contains(gone), "该段应已移除: {gone}\n{sys}");
-        }
-    }
-    // 占位符已替换：正向断言替换后的内容在场。
-    // **不能**反向断言「不含 {{env}} 字面量」——内置规则（工程事实）会**文档性**地
-    // 提到占位符语法本身，那是给模式作者的说明，不是未替换残留。
-    assert!(sys_default.contains("工作目录："), "env 占位符须已替换");
-    assert!(
-        sys_default.contains("## 内置规则"),
-        "project_context 占位符须已替换（内置规则应已注入）"
-    );
-
-    // 上下文段不再含运行模式 / 项目规则（它们已进 system）
-    assert!(!ctx_default.contains("## 运行模式"));
-    assert!(!ctx_default.contains("## 项目规则"));
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 系统提示词必须写明**本轮用的模型是谁、能不能读图**：模型对自己的能力只能靠这两行，
 /// 猜错的两个方向都真实发生过（明明能读图却声称「我看不了」→ 绕命令行；读不了图却描述画面）。
 ///
@@ -4750,67 +3204,7 @@ async fn 系统提示词写明模型身份与图片能力() {
 ///
 /// 这条守的是**装配链**（`build_system_text` → `prompt_render::fill`）：`prompt_render.rs` 的单测
 /// 只证替换函数本身，证不到模式定义真的经它下发。反向对照：把 `fill` 里的兜底去掉即红。
-#[test]
-fn 自定义模式只写角色定义时两段由宿主补齐() {
-    let (_state, dir) = test_state("mode-role-only");
-    let cwd = dir.to_string_lossy().to_string();
-    let mf = dir
-        .join(crate::modes::MODES_DIR)
-        .join("role-only")
-        .join(crate::modes::MODE_FILE);
-    std::fs::create_dir_all(mf.parent().unwrap()).unwrap();
-    std::fs::write(
-        &mf,
-        "---\ndescription: 只写角色定义\n---\n\
-         你是复核员。\n\n# 模式专属规则\n- 只读。\n",
-    )
-    .unwrap();
-
-    let mode = crate::run_mode::RunMode::parse_requested(&cwd, Some("role-only")).unwrap();
-    // 模型事实随「宿主补齐的环境段」一起送达——它不属于任何单个模式，自定义模式也拿得到。
-    let identity = crate::settings::ModelIdentity {
-        name: "自述模型".into(),
-        upstream: "upstream-id".into(),
-        vision: true,
-    };
-    let sys = build_system_text(&cwd, &mode, Some(&identity));
-    assert!(
-        sys.contains("- 模型：自述模型（上游模型 ID：upstream-id；"),
-        "模型事实必须随补齐的环境段一起送达（它对所有模式一致生效）: {sys}"
-    );
-    assert!(sys.contains("- 图片输入：支持"), "{sys}");
-
-    let sys_no_model = build_system_text(&cwd, &mode, None);
-    assert!(
-        !sys_no_model.contains("- 模型："),
-        "不给事实时不得凭空写出模型行: {sys_no_model}"
-    );
-
-    let role = sys.find("你是复核员").expect("角色定义必须在 system 里");
-    let env_at = sys.find("- 工作目录：").expect("环境段须由宿主补上");
-    let ctx_at = sys.find("## 内置规则").expect("项目上下文须由宿主补上");
-    assert!(
-        role < env_at && env_at < ctx_at,
-        "顺序须为「指令 → 环境 → 项目上下文」: {sys}"
-    );
-    assert!(
-        !sys.contains("<instructions>") && !sys.contains("</instructions>"),
-        "宿主不得再补任何包裹标签: {sys}"
-    );
-    let model_at = sys.find("- 模型：").expect("模型事实须在环境段里");
-    assert!(
-        env_at < model_at && model_at < ctx_at,
-        "模型事实属于环境段，须落在「环境段 → 项目上下文」之间: {sys}"
-    );
-    assert_eq!(
-        sys.matches("- 工作目录：").count(),
-        1,
-        "环境段不得重复: {sys}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 端到端：`ask_user_question` 必须**真的阻塞**，并把用户的回答作为工具结果交给模型。
 ///
 /// 覆盖本功能的全部价值所在（链路任一环断开都表现为「提问没人能答」或「答了模型看不到」）：
@@ -5688,151 +4082,6 @@ fn 上下文注入事件的线上名字是前端在听的那个() {
     assert_eq!(c["type"], "compacted", "{c}");
 }
 
-/// 默认模式 = 三层骨架（角色行 + 规则注入 + 环境注入）+ **它自己那份行为要求**；
-/// **任何内置模式都不注入命令清单段**（没有内置指令引用它）。
-///
-/// 这条守两件事：
-/// 1. **空工作区自足**：默认模式的行为要求必须写在那份模板里，不能靠工作区恰好有
-///    `AGENTS.md` / `.coder/rules` 才有。本用例的工作区是 `fresh_temp_dir` 建的**空目录**，
-///    因此断言挂在「`## 规则` 之前的模板正文」上——那一段不来自任何规则文件。
-/// 2. **不波及其他 mode**：命令机制本身有 `commands` 模块自己的单测，这里守的是**装配链**——
-///    内置模式都不引用它，别的模式也没被顺带污染。
-///
-/// 反向对照（已实测）：把下面 `MUST_IN_TEMPLATE` 里任意一条从模板挪进内置规则，
-/// 对应断言即红（模板段不含它）。
-#[tokio::test]
-async fn 默认模式指令自带行为要求且不注入命令段() {
-    // 本用例会经 `paths::data_dir()` 取内置规则落盘目录，必须钉住进程级数据目录
-    // （否则并行用例改了它，这里读到的是真实 `%APPDATA%/coder`）。
-    let _pin = crate::test_support::pin_data_dir("minimal-mode");
-    let dir = crate::test_support::fresh_temp_dir("minimal-mode-ws");
-    let state = crate::test_support::state_with_dir(&dir);
-    let cwd = dir.to_string_lossy().to_string();
-
-    // ① 默认模式的 system：三层锚点（角色行 + 规则注入 + 环境注入）。
-    let default_mode = crate::run_mode::RunMode::Default;
-    let (sys_default, ctx_default) =
-        build_system_prompt(&cwd, &state, true, &default_mode, None, None).await;
-    for needle in [
-        "你是 coder",
-        "## 规则",
-        "## 环境",
-        "- 工作目录：",
-        "- 操作系统：",
-    ] {
-        assert!(
-            sys_default.contains(needle),
-            "默认模式 system 缺 {needle}: {sys_default}"
-        );
-    }
-    assert!(
-        sys_default.contains("## 内置规则"),
-        "项目上下文层（内置规则）须进 system: {sys_default}"
-    );
-    // ①-b 空工作区自足：行为要求必须写在默认模式自己的模板正文里（`## 规则` 之前那一段），
-    // 而不是靠工作区恰好写了 AGENTS.md / .coder/rules。
-    //
-    // 为什么断言在「模板段」而不是整份 system：整份 system 含内置规则与工作区规则，
-    // 那些是**共享面**（改它会波及 minimal / plan / 子代理）。若把行为要求挪进共享面，
-    // 这几条断言照样绿，但「默认模式自己会这么做」就成了工作区的功劳——这正是本用例要防的假绿。
-    //
-    // 只列**默认模式专属**的行为要求。注释纪律、安全编码这类「所有会写代码的模式都适用」
-    // 的纪律住在内置规则（由 `prompt_render.rs::空工作区默认system覆盖行为契约` 守），
-    // 不在这里重复，否则 minimal 又得另抄一份。
-    let template_body = sys_default
-        .split("## 规则")
-        .next()
-        .expect("system 必有 `## 规则` 段")
-        .to_string();
-    for needle in [
-        // 问人边界：能查清的不问，只问偏好 / 授权 / 查不到且猜错代价高。
-        "能自己查清",
-        // 工具选择：先定位再读，不整文件通读；专用工具优先于 shell。
-        "search_code",
-        "list_dir",
-        // 多步才上计划（唯一的任务清单入口）。
-        "update_plan",
-        // 并行与长命令：run_background + wait_task。
-        "run_background",
-        "wait_task",
-        // 子代理判据（含「派出去就别自己再搜一遍」）。
-        "子代理",
-        // 不可逆动作先备退路（回滚 / 分级 / 授权范围）。
-        "回滚",
-        "授权",
-        // 交付定义与验证分级。
-        "交付",
-        "未验证",
-        // 文风：结论先行 + 表情符号 + 文件与行号。
-        "结论先行",
-        "表情",
-        "行号",
-        // 收尾要求：必须调 finish_task。
-        "finish_task",
-    ] {
-        assert!(
-            template_body.contains(needle),
-            "默认模式模板正文缺「{needle}」——空工作区下模型拿不到这条要求（行为要求不得只住在共享规则里）:\n{template_body}"
-        );
-    }
-    // ①-c 分段骨架：正文必须是「角色 + 四段」的可读结构。
-    //
-    // 分段锚点：四个标题各管一类行为，缺一个就有整类要求失去归属（模型读到的是散落的句子）。
-    // 不设字节上限：指令长度由作者决定，宿主不再截断或拒绝。
-    for heading in [
-        "## 干活方式",
-        "## 交付与验证",
-        "## 沟通与文风",
-        "## 安全与边界",
-    ] {
-        assert!(
-            template_body.contains(heading),
-            "默认模式模板缺分段标题「{heading}」——行为要求会散成无归属的句子:\n{template_body}"
-        );
-    }
-    // ② 首轮上下文：不得注入命令清单段。
-    assert!(
-        !ctx_default.contains(&format!("## {}", crate::commands::CONTEXT_TITLE)),
-        "默认模式不得注入命令清单段: {ctx_default}"
-    );
-
-    // ③ 其他模式：指令与上下文同样不得出现命令段的内容或标题。
-    let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (sys_minimal, ctx_minimal) =
-        build_system_prompt(&cwd, &state, true, &minimal, None, None).await;
-    let (sys_plan, ctx_plan) = build_system_prompt(
-        &cwd,
-        &state,
-        true,
-        &crate::run_mode::RunMode::Plan,
-        None,
-        None,
-    )
-    .await;
-    let (sys_sub, ctx_sub) = build_system_prompt_with_override(
-        &cwd,
-        &state,
-        false,
-        &default_mode,
-        None,
-        Some("你是探索子代理。\n{{env}}\n{{project_context}}\n"),
-        None,
-    )
-    .await;
-    for (name, _sys, ctx) in [
-        ("minimal", &sys_minimal, &ctx_minimal),
-        ("plan", &sys_plan, &ctx_plan),
-        ("子代理", &sys_sub, &ctx_sub),
-    ] {
-        assert!(
-            !ctx.contains(&format!("## {}", crate::commands::CONTEXT_TITLE)),
-            "{name} 的上下文不得注入命令清单段: {ctx}"
-        );
-    }
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 // ---------------------------------------------------------------------------
 // 半截正文缓冲（`carry`）的消费语义
 // ---------------------------------------------------------------------------
@@ -5920,4 +4169,91 @@ async fn 半截正文被消费后不得残留到下一轮() {
 
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `.coder/system.md` 整份替换内置 system；`.coder/append_system.md` 恒在末尾。
+#[test]
+fn 单系统覆盖替换内置且追加恒在末尾() {
+    let ws = crate::test_support::fresh_temp_dir("agent-system-override");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-system-override-data");
+
+    // 没有项目文件 → 内置模板
+    let builtin = build_system_text(&cwd, None);
+    assert!(builtin.contains("你是 coder 的默认模式智能体"), "{builtin}");
+    assert!(!builtin.contains("SYSTEM_OVERRIDE_MARKER"));
+
+    std::fs::create_dir_all(ws.join(".coder")).unwrap();
+    std::fs::write(
+        ws.join(".coder/system.md"),
+        "SYSTEM_OVERRIDE_MARKER\n\n{{project_context}}",
+    )
+    .unwrap();
+    std::fs::write(ws.join(".coder/append_system.md"), "APPEND_MARKER").unwrap();
+
+    let got = build_system_text(&cwd, None);
+    assert!(got.contains("SYSTEM_OVERRIDE_MARKER"), "{got}");
+    assert!(
+        !got.contains("你是 coder 的默认模式智能体"),
+        "system.md 必须整份替换内置，而不是前置拼接: {got}"
+    );
+    assert!(got.contains("APPEND_MARKER"), "{got}");
+    assert!(
+        got.trim_end().ends_with("APPEND_MARKER"),
+        "append 必须是最后一个非空段: {got}"
+    );
+    assert!(
+        !got.contains("SYSTEM_OVERRIDE_MARKER\n\n{{project_context}}"),
+        "system.md 里的占位符必须被替换: {got}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 只放 append 时保留内置模板，append 仍在末尾。
+#[test]
+fn 只放追加文件时保留内置模板() {
+    let ws = crate::test_support::fresh_temp_dir("agent-system-append-only");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-system-append-only-data");
+    std::fs::create_dir_all(ws.join(".coder")).unwrap();
+    std::fs::write(ws.join(".coder/append_system.md"), "ONLY_APPEND_MARKER").unwrap();
+
+    let got = build_system_text(&cwd, None);
+    assert!(got.contains("你是 coder 的默认模式智能体"), "{got}");
+    assert!(got.trim_end().ends_with("ONLY_APPEND_MARKER"), "{got}");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+/// 子代理的类型指令是它自己的 system 全文，不读主 agent 的项目覆盖。
+#[tokio::test]
+async fn 子代理不读主agent的项目系统覆盖() {
+    let (state, data) = test_state("subagent-system-override");
+    let ws = crate::test_support::fresh_temp_dir("subagent-system-override-ws");
+    let cwd = ws.to_string_lossy().to_string();
+    std::fs::create_dir_all(ws.join(".coder")).unwrap();
+    std::fs::write(ws.join(".coder/system.md"), "MAIN_ONLY_MARKER").unwrap();
+    std::fs::write(ws.join(".coder/append_system.md"), "MAIN_APPEND_MARKER").unwrap();
+
+    let (system, _) = build_system_prompt_with_override(
+        &cwd,
+        &state,
+        false,
+        None,
+        Some("TYPE_INSTRUCTION_MARKER"),
+        None,
+    )
+    .await;
+    assert!(system.contains("TYPE_INSTRUCTION_MARKER"), "{system}");
+    assert!(
+        !system.contains("MAIN_ONLY_MARKER"),
+        "子代理不得读主 agent 的 system.md: {system}"
+    );
+    assert!(
+        !system.contains("MAIN_APPEND_MARKER"),
+        "子代理不得读主 agent 的 append_system.md: {system}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&data);
 }

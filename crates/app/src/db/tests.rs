@@ -1007,8 +1007,8 @@ fn 并发创建活跃run只有一个成功() {
                     db.lock()
                         .unwrap()
                         .execute(
-                            "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
-                             VALUES(?1, ?2, ?3, NULL, NULL, NULL, 'pending', NULL, NULL, ?4, ?4, NULL)",
+                            "INSERT INTO runs(id, session_id, user_content, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+                             VALUES(?1, ?2, ?3, NULL, NULL, 'pending', NULL, NULL, ?4, ?4, NULL)",
                             rusqlite::params![format!("race-old-{i}"), sid, format!("旧任务{i}"), crate::clock::now_rfc3339()],
                         )
                         .is_ok()
@@ -1100,8 +1100,8 @@ fn 唯一索引拒绝第二个活跃run() {
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
-                 VALUES('dup-run', ?1, '第二个', NULL, NULL, NULL, 'pending', NULL, NULL, 't', 't', NULL)",
+                "INSERT INTO runs(id, session_id, user_content, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+                 VALUES('dup-run', ?1, '第二个', NULL, NULL, 'pending', NULL, NULL, 't', 't', NULL)",
                 rusqlite::params![s.id],
             )
             .is_err();
@@ -1179,86 +1179,9 @@ fn run_crud_and_events() {
 
 /// 旧库迁移：模拟「runs 表只有 role 列（无 mode）」的旧库，
 /// 打开后必须新增 mode 列、把 role 值回填到 mode，并**删除废弃的 role 列**；重复 open 幂等。
-#[test]
-fn 旧库runs表带role列时迁移回填mode() {
-    let dir = std::env::temp_dir().join("coder-test-migrate-run-mode");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    // 1) 造旧库：runs 表只有 role 列，写入一条带 role 的任务
-    {
-        let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
-        c.execute_batch(
-                "CREATE TABLE sessions(
-                    id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-                 CREATE TABLE runs(
-                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, user_content TEXT NOT NULL,
-                    role TEXT, user_message_id INTEGER, status TEXT NOT NULL, phase TEXT,
-                    error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT);
-                 INSERT INTO sessions(id, cwd, title, created_at, updated_at)
-                    VALUES('s1', 'D:\\tmp\\demo', 'demo', '2020-01-01', '2020-01-01');
-                 INSERT INTO runs(id, session_id, user_content, role, status, created_at, updated_at)
-                    VALUES('r1', 's1', 'hello', '代码审查员', 'done', '2020-01-01', '2020-01-01');",
-            )
-            .unwrap();
-    }
-    // 2) 经由 Db::open 触发迁移（新增 mode + 回填 + 删除 role）
-    let db = Db::open(&dir).unwrap();
-    let run = db.get_run("r1").unwrap().expect("旧任务应可读");
-    assert_eq!(
-        run.mode.as_deref(),
-        Some("代码审查员"),
-        "旧 role 值必须回填到 mode"
-    );
-    // 3) 幂等：再次 open 不报错，值不变
-    let db2 = Db::open(&dir).unwrap();
-    assert_eq!(
-        db2.get_run("r1").unwrap().unwrap().mode.as_deref(),
-        Some("代码审查员")
-    );
-    // 4) 废弃的 role 列必须已被删除（消除每次查询多读一列的开销）
-    let conn = db2.lock().unwrap();
-    assert!(
-        !column_exists(&conn, "runs", "role").unwrap(),
-        "废弃的 role 列应被迁移删除（值已回填到 mode）"
-    );
-    assert!(column_exists(&conn, "runs", "mode").unwrap());
-    drop(conn);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 更早期旧库：runs 表连 role 列都没有 → 迁移只加 mode 列，不因缺 role 报错。
-#[test]
-fn 旧库runs表无role列时迁移不报错() {
-    let dir = std::env::temp_dir().join("coder-test-migrate-run-norole");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    {
-        let c = rusqlite::Connection::open(dir.join("data.db")).unwrap();
-        c.execute_batch(
-                "CREATE TABLE sessions(
-                    id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-                 CREATE TABLE runs(
-                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, user_content TEXT NOT NULL,
-                    user_message_id INTEGER, status TEXT NOT NULL, phase TEXT,
-                    error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT);
-                 INSERT INTO sessions(id, cwd, title, created_at, updated_at)
-                    VALUES('s1', 'D:\\tmp\\demo', 'demo', '2020-01-01', '2020-01-01');
-                 INSERT INTO runs(id, session_id, user_content, status, created_at, updated_at)
-                    VALUES('r1', 's1', 'hi', 'done', '2020-01-01', '2020-01-01');",
-            )
-            .unwrap();
-    }
-    let db = Db::open(&dir).unwrap();
-    let run = db.get_run("r1").unwrap().expect("旧任务应可读");
-    assert!(
-        run.mode.is_none(),
-        "无 role 来源时 mode 为 NULL（默认身份）"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 完整性校验：新库应通过 `quick_check`，且结论被缓存供健康端点读取。
 #[test]
 fn quick_check_通过并缓存结论() {
@@ -2271,7 +2194,7 @@ fn 重命名会话不刷新活动时间因此不重排列表() {
 /// `false` 这一半同样重要：出队是「取出即删除」，改不到时必须让调用方知道，
 /// 否则它会回 200 让界面显示一条根本不存在的待执行任务。
 #[test]
-fn 编辑排队条目只改正文并保留模式与图片() {
+fn 编辑排队条目只改正文并保留图片() {
     let (db, dir) = crate::test_support::db("queue-edit");
     let sid = db.create_session(&dir.to_string_lossy()).unwrap().id;
     let images = r#"[{"mime":"image/png","data":"AAAA"}]"#;
@@ -2285,11 +2208,6 @@ fn 编辑排队条目只改正文并保留模式与图片() {
     );
     let after = db.get_queued_run(q.id).unwrap().expect("条目仍在");
     assert_eq!(after.content, "新正文");
-    assert_eq!(
-        after.mode.as_deref(),
-        Some("plan"),
-        "编辑不得改动只读模式 —— 那是静默扩权"
-    );
     assert_eq!(
         after.images.as_deref(),
         Some(images),

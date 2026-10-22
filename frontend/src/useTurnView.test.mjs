@@ -24,7 +24,6 @@ t('空视图：不归属任何会话、没在跑、无阶段无重试', () => {
   assert.equal(EMPTY_TURN_VIEW.busy, false)
   assert.equal(EMPTY_TURN_VIEW.phase, null)
   assert.equal(EMPTY_TURN_VIEW.retry, null)
-  assert.equal(EMPTY_TURN_VIEW.plan, false)
   // 冻结：就地改写会当场抛错，而不是静默污染所有渲染
   assert.throws(() => { EMPTY_TURN_VIEW.busy = true }, '空视图必须冻结')
 })
@@ -38,28 +37,25 @@ t('归属判据：currentId 为空一律 false（不许 null === null 蒙对）'
 })
 
 t('viewFor：不归属当前会话就返回空视图（渲染处唯一入口）', () => {
-  const v = { sessionId: 'a', busy: true, phase: 'retrying', retry: { attempt: 6 }, plan: true }
+  const v = { sessionId: 'a', busy: true, phase: 'retrying', retry: { attempt: 6 } }
   assert.equal(viewFor(v, 'a'), v, '归属相符时原样返回（同引用，不制造新对象）')
   const other = viewFor(v, 'b')
   assert.equal(other, EMPTY_TURN_VIEW, '别的会话 → 空视图')
   assert.equal(other.busy, false)
   assert.equal(other.phase, null)
   assert.equal(other.retry, null, '重试读数不得跨会话')
-  assert.equal(other.plan, false)
 })
 
 t('begin：一次写入归属与读数，未给的走空视图默认值（无残留）', () => {
   // 上一回合是 plan + retrying，下一次 begin 没带这些字段 → 必须回到默认值
-  let v = reduceTurnView(EMPTY_TURN_VIEW, { type: 'begin', sessionId: 'a', phase: 'retrying', plan: true })
+  let v = reduceTurnView(EMPTY_TURN_VIEW, { type: 'begin', sessionId: 'a', phase: 'retrying' })
   assert.equal(v.sessionId, 'a')
   assert.equal(v.busy, true, 'begin 默认就是「在跑」')
   assert.equal(v.phase, 'retrying')
-  assert.equal(v.plan, true)
 
   v = reduceTurnView(v, { type: 'begin', sessionId: 'b' })
   assert.equal(v.sessionId, 'b')
   assert.equal(v.phase, null, '新回合不得继承上一回合的阶段')
-  assert.equal(v.plan, false, '只读标记不得漏进新回合')
   assert.equal(v.retry, null, '重试读数不得漏进新回合')
 
   // 无 sessionId 的 begin 是无效写（不许把归属写成 null）

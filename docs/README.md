@@ -24,7 +24,7 @@
 
 - 想知道**能配什么、怎么配** → [`CONFIGURATION.md`](./CONFIGURATION.md)（唯一入口，按 § 分主题）
 - 想知道**代码怎么分层、一次任务怎么跑完、该往哪改** → [`DESIGN-architecture.md`](./DESIGN-architecture.md)（架构总览，**改代码前先读这篇**）
-- 想知道**有哪些运行模式** → `CONFIGURATION.md` 的「运行模式：多模式」一节（§2.9），或 `GET /api/modes`
+- 想改**主 agent 的 system** → `CONFIGURATION.md` 的「单系统提示词」一节（§2.9），即 `.coder/system.md` + `.coder/append_system.md`
 - 想知道**人机都能触发的命令（/命令名 / `use_command`）怎么用、怎么自己加** → `CONFIGURATION.md` §5.5；设计与取舍见 `DESIGN-commands.md`
 - 想知道**本仓某个特性当时要做什么 / 怎么验收的** → `.coder/memory/` 里对应主题文件（`specs/` 已不再保留过程稿）
 - 想接一个**自己的插件** → [`PLUGIN-API.md`](./PLUGIN-API.md)（纯 REST 三端点契约 + 可跑参考实现）
@@ -40,19 +40,15 @@
 | `DESIGN-frontend-foreground.md` | 页面可见性判定、事件流自愈、后台完成提醒 | 主体仍有效 | 可变契约（端点键名、用例数）见 `.coder/memory/前端前台后台同步.md` |
 | `DESIGN-model-settings.md` | 模型用途绑定 + 思考配置 + 设置页重构的决策过程 | **需求与决策有效**；文内的界面快照与逐项行号已过期 | 思考等级与用途解析链见 `CONFIGURATION.md` §1.1.1 / §1.1.2 与 `.coder/memory/模型配置与用途绑定.md` |
 | `DESIGN-dynamic-mcp-plugin-lifecycle.md` | 工具 schema 缓存与 MCP/插件运行期启停 | 缓存与生命周期语义有效；「整轮冻结」那条**已被推翻**，文内已就地标注现行做法 | 热重载与生效方式见 `.coder/rules/系统指令构建.md`、`mcp配置字段.md` |
-| `DESIGN-system-instruction.md` | 系统提示词：模式/类型完整模板（`resources/prompt/**`，宿主替换 `{{env}}`/`{{project_context}}` 两处占位符，模板没写的段补在正文之后）、内置规则 index/full 分层注入与落盘、首轮 context 消息、`/api/prompt/preview`；工具专属规则下沉到工具 description；末节是**默认模式指令该写什么的逐条对照矩阵**（外部商业 agent 的每条行为条款 → 采纳 / 改造 / 不采纳 / 已有 + 落点） | 有效（矩阵已全部落地；门禁 `prompt_render.rs::空工作区默认system覆盖行为契约`） | 现行模型、载体清单与硬红线见 `.coder/rules/系统指令构建.md`；指令正文在 `crates/app/resources/{prompt,rules}/**` |
-| `DESIGN-tool-registry-and-presets.md` | 工具注册表 / 执行流水线 / 声明式 preset（含 `minimal` 极简模式）的目标契约与迁移步骤 | **历史记录**：那次施工的流程与当时的目标；`preset.rs::Preset` / `RunMode::Preset` 已被多模式系统取代；**项目级工具开关（`.coder/tools.json`）也已被删除** | 现状以 `docs/DESIGN-modes.md` 与 `.coder/memory/运行模式与只读门禁.md` / `模式设置与工具白名单.md` 为准 |
-| `DESIGN-modes.md` | 模式系统：多模式（内置 + 工作区 **容器** `.coder/modes/<模式名>/` + **设置页编辑**）、**模式专属技能与 `skills` 三态开关**、模式模板即完整 system、极简的 `external = false`、会话级锁定、只支持容器布局、指令来源单一、三段边界 | **现状描述** | 可变值（模式表、roster、端点、常量）见代码与 `.coder/memory/运行模式与只读门禁.md` / `模式设置与工具白名单.md` / `skills-subsystem.md`；调研出处见 `research/mode-system-survey.md` / `research/mode-systems-design-patterns.md` |
+| `DESIGN-system-instruction.md` | 单系统提示词：`.coder/system.md`（整份替换）+ `.coder/append_system.md`（末尾追加）、`resources/prompt/system.md` 内置模板、子代理类型指令、规则/记忆注入、`/api/prompt` 与 `/api/prompt/preview` | **现状描述**（2026-10-22 起） | 权威实现：`crates/app/src/identity.rs`、`agent/mod.rs::build_system_prompt`、`prompt_render.rs`；硬红线见 `.coder/rules/系统指令构建.md` |
 | `DESIGN-goal.md` | 长期目标（goal）：一个 goal 轮 = 一个普通 run、`goals` 表与单活索引、`supervise` 续跑/终止决策与在 `finalize_run` 里的顺序、`finish_goal` vs `finish_task`、提问短超时、重启恢复、前端目标条/结论卡 | **现状描述** | 可变值（设置键名、常量、端点、界面入口）见代码与 `.coder/memory/`；架构链路见 `DESIGN-architecture.md` §3.4 / §3.5 |
 | `DESIGN-commands.md` | **命令机制**：为什么与技能分开、`when` 触发条件为何是「主动路由」的全部依据、人机双入口怎么共用一份定义、同名时技能优先、`external` 闸门 | **现状描述** | 命令条数、常量与端点字段见代码与 `.coder/memory/命令机制.md`；使用者用法见 `CONFIGURATION.md` §5.5 |
 | `DESIGN-codex-parity.md` | **codex 对标矩阵**：12 个机制的「codex 语义 vs 本仓现状（文件:行号）→ 差距 → 结论 → 落点工作项」；含「明确不做」两条（OS 级沙箱 / 网络默认禁用）的理由与重新评估条件、实施顺序与依赖链、未取证的假设清单 | **现状描述** | codex 侧事实唯一来源是 `.tmp/codex-mechanisms.md`（不随仓库发布，需重新取证时按该文件的克隆口径重做）；本仓可变值（行号、常量）以代码为准 |
 
-`research/` 下的文件（`pi-reference.md`：pi 的分层提示词与压缩机制；`mode-system-survey.md`：
-codex / claude-code / gemini-cli / pi 四家的模式与 profile 系统对照；`mode-systems-design-patterns.md`：
-按设计问题横向对比的模式表组织 / 锁定语义 / prompt 合成与六条反模式）是**外部项目调研存档**
+`research/` 下的 `pi-reference.md`（pi 的分层提示词与压缩机制）是**外部项目调研存档**
 （第三方实现的参考笔记），不是本仓现状说明：本仓若与之不同，以本仓代码为准。
-调研存档里对无法读到源码、只能据文档推断的条目按 `[读源码]` / `[片段]` / `[文档]` / `[未找到]`
-分级标注——引用这些文件时按同一分级决定可信度，不要把 `[文档]` 当实现事实读。
+模式系统的调研存档（`mode-system-survey.md` / `mode-systems-design-patterns.md`）已随模式系统
+删除一并移除，避免用历史设计误导当前实现。
 
 ## 命名约定
 

@@ -282,8 +282,11 @@ function SubagentTaskCard({ task, result, progress, running, index }) {
             类型：<code>{agent || '?'}</code>{agentOmitted ? '（未指定，已回落默认）' : ''}
           </span>
           {task?.name && description && <span className="subagent-task-slug">标识：<code>{task.name}</code></span>}
-          {task?.mode && <span>模式：<code>{task.mode}</code></span>}
           {Array.isArray(task?.tools) && <span>工具：<code>{task.tools.join(' · ')}</code></span>}
+          {Number(result?.depth) > 1 && <span>层级：<code>L{result.depth}</code></span>}
+          {result?.isolation === 'worktree' && <span>隔离：<code>worktree</code></span>}
+          {result?.patch_path && <span>补丁：<code>{result.patch_path}</code></span>}
+          {result?.diff_stat && <span>改动：<code>{result.diff_stat}</code></span>}
         </div>
         {warnings.length > 0 && <div className="subagent-task-warn">
           <span className="stw-ico">⚠</span>
@@ -415,6 +418,11 @@ export function SubagentTasks({ msg, args, res, progress = [] }) {
     if (name && !progressByName.has(name)) progressByName.set(name, p)
   })
   return <div className="subagent-task-list">
+    {res?.background && (
+      <div className="subagent-task-status notice">
+        已后台派发（batch <code>{res.batch_id || '?'}</code>）；用 subagents_status / subagents_wait 查询结果
+      </div>
+    )}
     {tasks.map((task, i) => {
       const progressItem = progressByIndex.get(i) || progressByName.get(task?.name)
       return <SubagentTaskCard

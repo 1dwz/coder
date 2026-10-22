@@ -168,12 +168,12 @@ export const addBookmark = (path, name) => api('/api/bookmarks', { method: 'POST
 export const removeBookmark = (path) => api('/api/bookmarks/remove', { method: 'POST', body: JSON.stringify({ path }) })
 export const getRules = (cwd) => api(`/api/rules?cwd=${encodeURIComponent(cwd || '')}`)
 // 子代理类型清单 + 增删改（`GET/PUT/DELETE /api/agents`）。
-// 与 `/api/modes` 同一套契约：`source` 为 `"builtin"` | `"global"` | `"workspace"`，
+// 与 `/api/agents` 同一套契约：`source` 为 `"builtin"` | `"global"` | `"workspace"`，
 // `file` 是该层定义文件绝对路径（内置无文件 = null）；PUT/DELETE 的成功回执带最新清单。
 export const getAgents = (cwdOrSessionId) =>
   api(`/api/agents?session_id=${encodeURIComponent(cwdOrSessionId || '')}`)
 /** 按工作目录读子代理清单（设置页「子代理」分区用；与按会话读等价，只是寻址方式不同）。
- *  `cwd` 可空：空 = 没有工作区，返回内置 + 全局两层（与 `/api/modes` 同口径）。 */
+ *  `cwd` 可空：空 = 没有工作区，返回内置 + 全局两层（与 `/api/agents` 同口径）。 */
 export const getAgentsByCwd = (cwd) =>
   api(`/api/agents${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
 /** 读单个类型的完整定义（含 instructions 正文）。
@@ -185,13 +185,12 @@ export const getAgent = (cwd, name, scope) =>
 /**
  * 子代理类型的**生效工具预览**（只读）：派给它一个任务时它实际能调用哪些工具。
  *
- * 与 `/api/modes/:name/effective` **响应同形**（`allowed` / `blocked` / `external_sources` /
+ * 与 `/api/agents/:name/effective` **响应同形**（`allowed` / `blocked` / `external_sources` /
  * `counts`），但**入参判据不同**——这正是它单独存在的原因：
- * 子代理跑在 `default` 模式（**父模式不传染**）、限深 1（不再派生子代理），
- * 因此它看到的清单可能比父任务更宽或更窄。额外的字段：
- * - `declared_tools`：该类型自己声明的白名单；`unrestricted: true` 表示空 = **不限制**
- *   （与模式的三态不同，见 `Agent::tools`）；
- * - `agent` / `builtin` / `source` / `mode` / `read_only`。
+ * 子代理按自己的类型取工具白名单；是否还能再派生子代理由 `depth < max_depth` 决定。
+ * 额外的字段：
+ * - `declared_tools`：该类型自己声明的白名单；`unrestricted: true` 表示空 = **不限制**；
+ * - `agent` / `builtin` / `source` / `workspace_missing` / `read_only`。
  */
 export const getAgentEffective = (cwd, name, opts = {}) => {
   const q = new URLSearchParams()
@@ -269,108 +268,50 @@ export const pluginDelete = (name) =>
  * @param {string} sessionId
  * @param {string} content
  * @param {Array<{mime:string,data:string}>} [images]
- * @param {string} [mode] 运行模式（模式系统）。取值与后端 `RunMode::parse_requested` 一致：
- *   模式名（如 `'minimal'` 极简）= 该模式的能力与专属指令；
- *   省略 = 默认全能力。取值清单由 `GET /api/modes?cwd=` 给出（不在此硬编码，否则新增模式要改两处）。
- *   非法值与内部回退模式（`'plan'`，由宿主自动套用、不由人选）后端返回 400 而不是降级成默认模式
- *   ——「以为选了受限模式，实际却直接改文件」是最坏的失败。
  */
-export const startChat = (sessionId, content, images, mode) =>
+export const startChat = (sessionId, content, images) =>
   api('/api/chat', {
     method: 'POST',
     body: JSON.stringify({
       session_id: sessionId,
       content,
       images: images || [],
-      ...(mode ? { mode } : {}),
     }),
   })
-/** 模式清单（模式系统）。只列对外提供的模式（内部回退 `plan` 不在其中）；
- *  每项带 `external`（false = 该模式不加载 MCP / 插件 / 技能），
- *  新增 source（"builtin" | "global" | "workspace"）与 file（该层定义文件绝对路径，无则 null）字段。
- *  响应另带 `dir`（项目级相对目录）与 `global_dir`（全局层绝对目录）。 */
-export const getModes = (cwd) =>
-  api(`/api/modes${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`)
-/** 读取单个模式详情：返回完整字段 + internal + prompt 正文 + dir + global_dir + origin。
- *  `scope` 给定即**精确读该层**（`project` / `global`）：两层同名时按名读只能拿到生效的
- *  那一份，点全局那行的编辑会加载到项目级的内容——编辑器必须按定义自己所在的层寻址。 */
-export const getMode = (cwd, name, scope) =>
-  api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`)
-/** 新建/编辑模式：写 `<scope>/<name>.md`（`scope` 缺省 `project`）。
- *  成功返回 { ok:true, name, file, source, modes:[...] }，
- *  modes 是更新后的完整对外清单，与 GET /api/modes 的 modes 数组同形。
- *  `scope='global'` 时后端的 cwd 可空（全局层不依赖工作区）。 */
-export const putMode = (cwd, name, payload, scope) =>
-  api(`/api/modes/${encodeURIComponent(name)}`, {
-    method: 'PUT',
-    body: JSON.stringify({ cwd: cwd || '', scope: scope || 'project', ...payload }),
-  })
-/** 删除模式：删该层级的 `.md` 文件（`scope` 缺省 `project`）。
- *  成功返回 { ok:true, name, file, modes:[...] }。 */
-export const deleteMode = (cwd, name, scope) =>
-  api(`/api/modes/${encodeURIComponent(name)}?cwd=${encodeURIComponent(cwd || '')}${scope ? `&scope=${encodeURIComponent(scope)}` : ''}`, { method: 'DELETE' })
 
 /**
- * 生效工具预览（**只读**）：该模式下实际会下发哪些工具、被哪一层拦下。
- *
- * 判据与真实下发完全同源（后端 `agent::assemble_tool_defs` + `Pipeline::check`），
- * 因此它不会与真实行为分叉。响应字段：
- * - `mode`（请求的名字）/ `effective_mode`（真正生效的；工作区目录不存在时是 `plan`）
- * - `workspace_missing` / `read_only` / `external` / `roster`（null = 不裁剪）
- * - `allowed[{name,group,source}]` / `blocked[{name,layer,reason}]`，`layer` ∈ `mode`|`agent_type`
- * - `external_sources{mcp[],plugins[]}`：**只读**状态，未连接的来源列不出具体工具名
- * - `counts{candidates,allowed,blocked}`
- *
- * @param {object} [opts] `{ sessionId, agent, goal }`：
- *   `agent` 叠上某个子代理类型的 `tools`（第二条轴，看子代理实际能拿到什么）；
- *   `goal` 按「活跃长期目标的当前轮」算（决定 `finish_goal` 是否进候选集）。
- */
-export const getModeEffective = (cwd, name, opts = {}) => {
-  const q = new URLSearchParams()
-  if (cwd) q.set('cwd', cwd)
-  else if (opts.sessionId) q.set('session_id', opts.sessionId)
-  if (opts.agent) q.set('agent', opts.agent)
-  if (opts.goal) q.set('goal', 'true')
-  const qs = q.toString()
-  return api(`/api/modes/${encodeURIComponent(name)}/effective${qs ? `?${qs}` : ''}`)
-}
-export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
-
-/**
- * 指令预览（只读）：返回该模式 / 子代理类型**最终下发给模型的 system 全文**
- * （环境与项目上下文占位符已替换），与真实运行同源。
- *
- * @param {'mode'|'agent'} kind
- * @param {string} name 模式名（空 = 默认模式）或子代理类型名
+ * 指令预览（只读）：主 agent 的 system 全文 + 首轮上下文，与真实运行同源。
  * @param {string} cwd 工作区；缺省用 `opts.sessionId` 反查
  */
-export const getPromptPreview = (kind, name, cwd, opts = {}) => {
+export const getPrompt = (cwd, opts = {}) => {
   const q = new URLSearchParams()
   if (cwd) q.set('cwd', cwd)
   else if (opts.sessionId) q.set('session_id', opts.sessionId)
-  if (kind) q.set('kind', kind)
-  if (name) q.set('name', name)
+  return api(`/api/prompt?${q.toString()}`)
+}
+
+/** 子代理类型的 system 预览。 */
+export const getAgentPromptPreview = (name, cwd, opts = {}) => {
+  const q = new URLSearchParams({ kind: 'agent', name })
+  if (cwd) q.set('cwd', cwd)
+  else if (opts.sessionId) q.set('session_id', opts.sessionId)
   return api(`/api/prompt/preview?${q.toString()}`)
 }
 
+export const getActiveRun = (sessionId) => api(`/api/sessions/${sessionId}/active-run`)
+
+
 /// 开启长期目标（goal）：后端创建 goal + 首轮 run 并立即后台执行。
-/// `{ objective, mode?, images? }`。返回 goal 记录（含 id/status/turns/max_turns/token_budget）。
-///
-/// **`mode` 必须传**（2026-10-15 修，用户报的缺陷）：goal 首轮也是一次任务提交，
-/// 与会话锁定同一口径——未锁定的会话用它锁成用户选的那个模式。
-/// 旧实现不传（后端回落 `None` = 默认全能力），于是「用 /goal 会强制切换成默认 mode，
-/// 用户想用的自定义 mode 被丢弃」：首轮 run 的 system 是默认模式的、并把会话锁死为它。
-/// 会话已有锁定值时后端一律用锁定值（传不同值会 409，与 `POST /api/chat` 同口径）。
+/// `{ objective, images? }`。返回 goal 记录（含 id/status/turns/max_turns/token_budget）。
 /// 会话已有进行中的目标 / 会话忙 / 会话不存在 → 抛错（原文可显示）。
 ///
 /// 完成标准（`done_when`）已于 2026-10-18 整体移除：界面上从来没有输入入口，
 /// 留着只会让每一轮提示词都多出一句不携带任何用户信息的固定说明。
-export const startGoal = (sessionId, objective, mode, images) =>
+export const startGoal = (sessionId, objective, images) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/goal`, {
     method: 'POST',
     body: JSON.stringify({
       objective,
-      ...(mode ? { mode } : {}),
       // 图片只在真有图时发：空数组会让请求体无谓变大，也与其它三个入口的形态不一致。
       ...(images && images.length ? { images } : {}),
     }),
@@ -563,14 +504,12 @@ export const cancelBackgroundTask = (taskId) =>
 /**
  * 排队提交任务：当前任务完成后自动执行（FIFO）。
  * 与 startChat 的区别：会话忙时 startChat 返回 409，本接口入队等待。
- * `mode` 同 startChat（`'plan'` = 只读）：队列条目自带模式，出队时原样落成 run，
- * 否则「排队的只读任务」会在真正开始时悄悄变成全能力。
- * 返回 202 { id, session_id, content, images, mode?, created_at }
+ * 返回 202 { id, session_id, content, images, created_at }
  */
-export const queueChat = (sessionId, content, images, mode) =>
+export const queueChat = (sessionId, content, images) =>
   api(`/api/sessions/${encodeURIComponent(sessionId)}/queue`, {
     method: 'POST',
-    body: JSON.stringify({ content, images: images || [], ...(mode ? { mode } : {}) }),
+    body: JSON.stringify({ content, images: images || [] }),
   })
 
 /** 会话待执行队列（顺序即执行顺序）。返回 { queue: [...] } */
@@ -583,9 +522,8 @@ export const removeQueuedChat = (sessionId, queueId) =>
 /**
  * 修改一条排队中的任务（尚未开始执行）。
  *
- * **只改正文**：图片与只读标记（`mode`）由服务端原样保留 —— 编辑顺带改模式，
- * 就是「排队的只读任务在开始前被静默升级为全能力」的入口，所以请求体里刻意不带 mode。
- * 想换模式请撤销后重新排队。
+ * **只改正文**：图片由服务端原样保留。
+ * 想换正文请撤销后重新排队。
  *
  * 返回 200 + 服务端落库后的条目（用**响应**回填列表，别回显自己提交的那一份）。
  * 条目已被出队开始执行 / 已被撤销 / 不属于该会话 → 404：调用方应刷新队列后如实告知，

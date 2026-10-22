@@ -153,6 +153,12 @@ async fn run_dispatch(
         tracing::warn!(run = %run_id, "任务不存在，跳过执行");
         return None;
     };
+    // 子代理是否还能继续派生：主 agent 恒可；子代理按 `subagent_max_depth` 判定。
+    // 深度来自 `subagent_runs`（`run_single` 在调用 runner 前已插入），因此不需要改
+    // runner 签名或把层级塞进提示词。
+    let allow_subagents = allow_subagents
+        || crate::subagent::depth_for_session(&state.db, &run.session_id)
+            .is_some_and(|d| d < crate::subagent::max_depth(&state.db));
     // 停止按钮可能先于后台 spawn 生效；已取消的 pending run 不得再启动。
     if run.status == "cancelled" {
         tracing::info!(run = %run_id, "任务在启动前已被取消，跳过执行");
@@ -283,22 +289,6 @@ async fn run_dispatch(
         &run.user_content,
         &sink,
         allow_subagents,
-        // 模式随 run 行落库（创建时已按当时的 cwd 解析并锁定），因此进程重启后由
-        // `recover_runs` 续跑的任务**仍是同一模式**。
-        //
-        // 用 `parse_stored(cwd, ..)` 而非 `parse`：后者只看内置模式，会把工作区自定义模式
-        //（`.coder/modes/*.md`）静默降级成默认。取不到会话（并发删除）时退化为空 cwd，
-        // 此时自定义模式名按默认处理——与 `parse` 的宽容口径一致。
-        crate::run_mode::RunMode::parse_stored(
-            &state
-                .db
-                .get_session(&run.session_id)
-                .ok()
-                .flatten()
-                .map(|s| s.cwd)
-                .unwrap_or_default(),
-            run.mode.as_deref(),
-        ),
         tool_limit,
         model_override.as_deref(),
         system_override.as_deref(),
@@ -348,34 +338,30 @@ fn promote_queued_run(state: &SharedState, session_id: &str, allow_subagents: bo
             return;
         }
     };
-    let new_run = match state.runs.create_with_mode(
-        session_id,
-        &next.content,
-        // 模式必须随队列一起落地：少了它，只读模式排队的任务出队时会静默变成全能力
-        next.mode.as_deref(),
-        next.images.as_deref(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            // 放回队列，避免「用户提交的任务凭空消失」（见函数文档）
-            match state.db.enqueue_run(
-                session_id,
-                &next.content,
-                next.images.as_deref(),
-                next.mode.as_deref(),
-            ) {
-                Ok(_) => tracing::warn!(
-                    session = %session_id,
-                    "队列任务提交失败，已放回队列待重试: {e}"
-                ),
-                Err(e2) => tracing::error!(
-                    session = %session_id,
-                    "队列任务提交失败且放回失败，该条已丢失: create={e}; requeue={e2}"
-                ),
+    let new_run =
+        match state
+            .runs
+            .create_with_images(session_id, &next.content, next.images.as_deref())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                // 放回队列，避免「用户提交的任务凭空消失」（见函数文档）
+                match state
+                    .db
+                    .enqueue_run(session_id, &next.content, next.images.as_deref(), None)
+                {
+                    Ok(_) => tracing::warn!(
+                        session = %session_id,
+                        "队列任务提交失败，已放回队列待重试: {e}"
+                    ),
+                    Err(e2) => tracing::error!(
+                        session = %session_id,
+                        "队列任务提交失败且放回失败，该条已丢失: create={e}; requeue={e2}"
+                    ),
+                }
+                return;
             }
-            return;
-        }
-    };
+        };
     let remaining = state
         .db
         .list_queued_runs(session_id)
@@ -468,24 +454,9 @@ async fn finalize_run(
 /// 而漏掉变化会让「改开关不生效」（本类正确性优先于那点开销）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CapabilitySnapshot {
-    /// 工作区目录是否存在（不存在 ⇒ 强制只读，见 [`crate::run_mode::RunMode::effective`]）。
+    /// 工作区目录是否存在（不存在 ⇒ 写类工具既不下发也不执行，见
+    /// [`crate::tools::pipeline::Pipeline`]）。
     workspace_exists: bool,
-    /// `.coder/modes/` 下**每个模式容器内定义文件的指纹**（存在性 + mtime + 大小）。
-    ///
-    /// 为什么不是「目录的指纹」：目录的 `mtime` 只在**增删条目**时变，**改写现有文件内容
-    /// 不动它**——而设置页保存走的正是「改写 `<模式名>/mode.md`」。用目录指纹会让「改完模式
-    /// 定义下一轮立即生效」这个保证在实际使用中失效（只有新建/删除模式才生效），而症状是
-    /// 「我改了但工具没变」，不报错。因此指纹必须覆盖每个文件本身。
-    ///
-    /// 为什么指纹的是**容器内文件**而不是容器目录：容器目录同样是目录，同样的 mtime 陷阱
-    /// 存在（改写 `mode.md` 不动容器目录的 mtime）。名字带容器名前缀，使两个容器里的同名
-    /// 文件不会撞成同一条记录（那会让「A 改名成 B 用的同一文件」被误判为无变化）。
-    ///
-    /// 存在性也要入指纹：`.coder/modes` 从无到有（第一次建自定义模式）时必须在同一轮内被发现。
-    ///
-    /// 定长：`Vec` 形状只取决于该目录下的容器个数与名字，与文件内容无关（内容变化体现在
-    /// mtime/大小上），因此不会把模式正文带进每个工具轮的比较里。
-    modes: Vec<(String, crate::hot_reload::FileFingerprint)>,
     /// MCP 工具集合代次（`McpManager::revision`）。
     ///
     /// 为什么必须在这里：模型在**本轮**调用 `mcp_reconnect` 加载一个 server 后，它的工具
@@ -499,50 +470,12 @@ impl CapabilitySnapshot {
     fn of(cwd: &str, mcp_revision: u64) -> Self {
         Self {
             workspace_exists: crate::workspaces::dir_exists(cwd),
-            modes: modes_snapshot(cwd),
             mcp_revision,
         }
     }
 }
 
-/// 列出 `.coder/modes/` 下每个模式**容器内定义文件**的（名字, 指纹），按名字排序
-/// （顺序稳定才能做相等比较）。
-///
-/// 逐项独立：读目录失败（目录不存在）返回空表——那是正常状态（本工作区没有自定义模式）。
-/// 容器内没有 `mode.md`（用户手工建的半成品目录）时跳过：它不会被解析成模式，
-/// 也就不该参与边界变化的判定。
-fn modes_snapshot(cwd: &str) -> Vec<(String, crate::hot_reload::FileFingerprint)> {
-    let dir = std::path::Path::new(cwd).join(crate::modes::MODES_DIR);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<(String, crate::hot_reload::FileFingerprint)> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .filter_map(|container| {
-            let name = container.file_name()?.to_string_lossy().to_string();
-            let mode_file = container.join(crate::modes::MODE_FILE);
-            // 只收录容器内的定义文件；无 mode.md 的目录不是模式。
-            mode_file
-                .is_file()
-                .then(|| (name, crate::hot_reload::fingerprint_of(&mode_file)))
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// 重新解析本轮真正生效的运行模式（含「工作区目录不存在 ⇒ 只读」）。
-///
-/// **下发侧与执行侧必须用同一份返回值**（而不是各自调一次）：否则同一轮内可能出现
-/// 「下发集合按新模式、执行拒绝按旧模式」（或反之）的分裂。
-/// 调用点只有两处：run 开头一次，以及每个工具轮检测到边界变化时一次。
-fn capability_now(cwd: &str, stored_mode: crate::run_mode::RunMode) -> crate::run_mode::RunMode {
-    stored_mode.effective(cwd)
-}
-
-/// 组装本次请求真正下发的 tools schema（已过运行模式与子代理类型白名单两道闸门）。
+/// 组装本次请求真正下发的 tools schema（已过子代理类型白名单与工作区只读两道闸门）。
 ///
 /// 与 [`build_tool_defs`] 拆开只为去掉调用点重复的缓存调用样板：装配与缓存键的
 /// 入参（defs / skills / allow_subagents / runner 可用性 / goal 活跃 / tool_limit）必须处处一致。
@@ -554,12 +487,11 @@ async fn build_round_tools(
     state: &AppState,
     cwd: &str,
     allow_subagents: bool,
-    mode: &crate::run_mode::RunMode,
     round: crate::goal::GoalRound,
     tool_limit: Option<&[String]>,
 ) -> std::sync::Arc<Vec<crate::llm::ToolSchema>> {
     let (defs, skill_names, command_names) =
-        build_tool_defs(state, cwd, allow_subagents, mode, round, tool_limit).await;
+        build_tool_defs(state, cwd, allow_subagents, round, tool_limit).await;
     state.tool_schema_cache.get_or_build(
         defs,
         &skill_names,
@@ -569,18 +501,6 @@ async fn build_round_tools(
     )
 }
 
-/// 本轮是否接入**外部扩展**（MCP 工具 / 插件工具与指令 / 技能清单与 `use_skill`）。
-///
-/// 判据是任务的运行模式（`RunMode::external_at`）：极简模式据此做到「不加载 MCP、插件、技能」。
-/// 与 [`build_tool_defs`] 共用同一判据，因此**下发、上下文段注入、连接尝试**三者永远同值——
-/// 只改其中一处会得到「提示词里没有 MCP、请求的 tools 里却有」这类自相矛盾的组合。
-///
-/// **这是比 `skills` 更早的一道闸**：`false` 时技能连目录都不扫（[`crate::skills::resolve_scope`]
-/// 直接返回空作用域），`skills` 的三态在它之上才起作用。
-pub(crate) fn external_enabled(cwd: &str, mode: &crate::run_mode::RunMode) -> bool {
-    mode.external_at(cwd)
-}
-
 /// 装配本轮的完整工具定义（内置 + MCP + 插件 + 条件性内置），并返回技能名清单。
 ///
 /// 为什么必须只有一处：工具集合有**两个消费者**——真实下发给模型（`run_exec`）与
@@ -588,36 +508,25 @@ pub(crate) fn external_enabled(cwd: &str, mode: &crate::run_mode::RunMode) -> bo
 /// 两者若各自拼装，任一处漏加/多加一类，就会出现「能调用的工具在列表里找不到」
 /// 或反之的静默不一致。
 ///
-/// `mode` 决定最终集合：只读模式下写类工具被整体剔除，模式的 `tools` 白名单剔除名单外的一切
-/// （见 [`tool_catalog::apply_pipeline`]），与系统提示词里「本次任务是…模式」那段同一判据。
+/// 工具限制的**两条轴**：① 工作区目录不存在 ⇒ 写类工具既不下发也不执行
+/// （判据在 [`crate::tools::pipeline::Pipeline`]）；② `tool_limit` = **子代理类型自己的 `tools`**
+/// （仅子代理非空，主任务恒为 `None`）。两层都是白名单求交，共用 `apply_pipeline` 的同一判定链。
 ///
-/// 工具限制的**两条轴**：① 任务级 = 运行模式（项目级工具开关 `.coder/tools.json` 已于
-/// 2026-10-08 整份删除）；② `tool_limit` = **子代理类型自己的 `tools`**（仅子代理非空，
-/// 主任务恒为 `None`）。两层都是白名单求交，共用 `apply_pipeline` 的同一判定链。
-///
-/// `tool_limit` 是**叠加在其上的第二层**（子代理类型自己的 `tools`）：非 `None` 时取两者交集。
-/// 它只对子代理非空——主任务的 `tool_limit` 恒为 `None`。两层都是「先追加再过滤」的同一实现
-/// （`apply_pipeline`），因此不会出现「一层说能、一层说不能」的分裂判据。
-///
-/// **目标工具是注入项，不是「豁免项」**（2026-10-19 重构）：`goal_active` 为真时
+/// **目标工具是注入项，不是「豁免项」**：`goal_active` 为真时
 /// [`crate::tool_catalog::inject_goal_defs`] 在 `apply_pipeline` **之后**把 `finish_goal` /
-/// `get_goal_status` 放进集合。顺序不可颠倒——放在前面它们就进了 `defs`，随后被模式 roster
-/// 静默裁掉（旧实现只能靠一个 `Pipeline::check` 早退特例保命，而那让白名单多出例外，
-/// 正是「minimal 开目标后结束不了目标」那个缺陷的结构病根）。
-///
-/// `cwd` 必须传入：工作区自定义模式（`.coder/modes/*.md`）的 roster 只能靠 cwd 解析。
+/// `get_goal_status` 放进集合。顺序不可颠倒——放在前面它们就进了 `defs`，随后被类型白名单
+/// 静默裁掉。
 pub(crate) async fn build_tool_defs(
     state: &AppState,
     cwd: &str,
     allow_subagents: bool,
-    mode: &crate::run_mode::RunMode,
     round: crate::goal::GoalRound,
     tool_limit: Option<&[String]>,
 ) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
     let injected = crate::tool_catalog::injected_names(round);
     let (mut defs, skill_names, command_names) =
-        assemble_tool_defs(state, cwd, allow_subagents, mode).await;
-    crate::tool_catalog::apply_pipeline(&mut defs, cwd, mode, &injected, tool_limit);
+        assemble_tool_defs(state, cwd, allow_subagents).await;
+    crate::tool_catalog::apply_pipeline(&mut defs, cwd, &injected, tool_limit);
     // **过滤之后**注入：注入项不参与白名单判定（见本函数文档与 `inject_goal_defs`）。
     crate::tool_catalog::inject_goal_defs(&mut defs, round);
     (defs, skill_names, command_names)
@@ -626,8 +535,8 @@ pub(crate) async fn build_tool_defs(
 /// **装配**本轮的工具定义全集（内置 + MCP + 插件 + 条件性内置），**未过任何闸门**。
 ///
 /// 与 [`build_tool_defs`] 的关系：后者 = 本函数 + [`tool_catalog::apply_pipeline`]。
-/// 拆出来只有一个理由——「生效预览」端点（`routes::modes_admin::mode_effective`）要拿到
-/// **过滤前**的候选集合，再用**同一个** `Pipeline` 逐名归因出「放行 / 被模式拦 / 被子代理类型拦」。
+/// 拆出来只有一个理由——「生效预览」端点要拿到**过滤前**的候选集合，再用**同一个**
+/// `Pipeline` 逐名归因出「放行 / 被类型白名单拦 / 被工作区只读拦」。
 /// 预览若自己拼一份候选集，它与真实下发集合的差异（少列一类来源、漏掉条件性内置）会在
 /// 用户看不见的地方累积，而症状恰好是「预览说能用、实际不行」这种最难归因的一类。
 ///
@@ -636,34 +545,25 @@ pub(crate) async fn assemble_tool_defs(
     state: &AppState,
     cwd: &str,
     allow_subagents: bool,
-    mode: &crate::run_mode::RunMode,
 ) -> (Vec<common::ToolDef>, Vec<String>, Vec<String>) {
-    // 技能作用域：由模式的 `skills` frontmatter 决定（全局目录 + 模式专属目录，或只留几个名字）。
-    // 判据唯一实现在 `skills::resolve_scope`——它同时管住「极简不加载外部」「skills: none」
-    // 「skills: [a,b]」三种收窄，且必须与本函数下发给模型的清单、`execute_use_skill` 的执行
-    // 集合三者同源。三处各判一次必然漂移，症状是「清单里列着但调用被拒」。
-    let scope = crate::skills::resolve_scope(&state.db, cwd, mode);
+    // 技能作用域：全局技能目录（`skills_dir` 可覆盖）。模式专属技能容器已随模式系统删除。
+    let scope = crate::skills::resolve_scope(&state.db, cwd);
     let skill_names: Vec<String> = crate::skills::list_in_dirs(&scope)
         .into_iter()
         .map(|s| s.name)
         .collect();
-    // 命令清单：与技能同一道外部扩展闸门（`commands::available` 内部判它）。
-    // 与技能的区别：命令不是「只来自磁盘」——内置命令是宿主随版本发布的流程定义，
-    // 因此即使技能目录为空（或外部扩展关闭），默认模式仍有命令可用。
-    let command_names: Vec<String> = crate::commands::available(cwd, mode)
+    // 命令清单：内置命令随版本发布，工作区/全局目录里的命令叠加在它之上。
+    let command_names: Vec<String> = crate::commands::available(cwd)
         .into_iter()
         .map(|c| c.name)
         .collect();
-    let external = external_enabled(cwd, mode);
     let mut defs = state.tools.registered_defs();
-    if external {
-        defs.extend(state.mcp.tool_defs().await);
-        defs.extend(state.plugins.tool_defs().await);
-    }
+    defs.extend(state.mcp.tool_defs().await);
+    defs.extend(state.plugins.tool_defs().await);
     // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）
     // 也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
-    // `use_skill` 的追加判据是「技能清单非空」——`skills: none` 或外部扩展关闭时清单已为空，
-    // 自动不追加（模型看不到 `use_skill`，也就不会去试一个注定失败的调用）。
+    // `use_skill` 的追加判据是「技能清单非空」——全局技能目录为空时自动不追加
+    //（模型看不到 `use_skill`，也就不会去试一个注定失败的调用）。
     //
     // **目标工具不在这里**：它们是注入项，由 [`build_tool_defs`] 在过滤之后放进集合。
     crate::tool_catalog::append_conditional_defs(
@@ -687,12 +587,11 @@ async fn collect_available_tool_names(
     state: &AppState,
     cwd: &str,
     allow_subagents: bool,
-    mode: &crate::run_mode::RunMode,
     round: crate::goal::GoalRound,
     tool_limit: Option<&[String]>,
 ) -> Vec<String> {
     let (defs, _skills, _commands) =
-        build_tool_defs(state, cwd, allow_subagents, mode, round, tool_limit).await;
+        build_tool_defs(state, cwd, allow_subagents, round, tool_limit).await;
     let mut names: Vec<String> = defs.into_iter().map(|d| d.name).collect();
     // 外部工具可能同时出现在两条来源里，去重后排序，给出确定性的清单
     names.sort();
@@ -953,9 +852,7 @@ async fn run_exec(
     user_content: &str,
     sink: &RunSink,
     allow_subagents: bool,
-    mode: crate::run_mode::RunMode,
     // 见 `execute_tool_round` 的同名参数：子代理类型自己的工具白名单（`None` = 不限制）。
-    // 它由 `run_dispatch` 从 runner 透传过来，与模式层求交。
     tool_limit: Option<Vec<String>>,
     model_override: Option<&str>,
     // 子代理类型自己的**指令模板**（类型指令 = system 全文，缺失的段由 `prompt_render::fill` 补齐）；
@@ -974,26 +871,12 @@ async fn run_exec(
         }
     };
     let cwd = session.cwd.clone();
-    // 工作区目录不存在 ⇒ 本轮只读（判据唯一实现见 `RunMode::effective`）。
-    // 创建时（`RunManager::create_with_mode`）已判过一次，这里再判一次覆盖两类漏网：
-    // ① 任务**创建后被删**（排队中的任务、跑了一半的工作区）；② 本次改动之前落库、
-    // 又要被 `recover_runs` 续跑的旧 run。只判一处时，这些任务的相对路径基准已经失效，
-    // 却仍握着写类工具——`write_file` 的 `create_dir_all(parent)` 会把目录骨架静默重建出来。
-    let stored_mode = mode;
-    // 能力边界（真正生效的运行模式 + 工作区目录存在性）：**每个工具轮重新确认**，改完立即生效。
-    //
-    // 曾经的实现是「run 开始时解析一次、整轮冻结」，理由写在 `build_tool_defs` 的文档里：
-    // 避免「工具还在下发、下一句就被拒」的分裂。**那个取舍是错的**：模式白名单是行为护栏，
-    // 用户看到 AI 在跑 `run_command` 时，在设置页把它从模式白名单里去掉（或切到只读模式），期望的是立刻止血；整轮冻结会让这个动作
-    // 在本任务内完全无效（AI 继续跑命令直到任务结束）——护栏最糟的失效方式就是
-    // 「用户以为已经关掉了」。而所谓分裂的代价极小：执行侧会给出拒绝理由与当前可用清单，
-    // 模型据此换方案即可（见 `execute_tool_round`）。
-    //
-    // 变更检测用 [`CapabilitySnapshot`]（两次 `metadata`，不读盘）：稳态下每轮几乎零成本，
-    // 只有真变了才重建下发集合。
+    // 工作区目录不存在 ⇒ 本轮只读（判据唯一实现见 [`crate::workspaces::dir_exists`]）。
+    // 任务创建后目录被删、排队中的任务、恢复的旧 run 都在这里兜住：只判创建时不够，
+    // 因为这些任务的相对路径基准已经失效，却仍握着写类工具——`write_file` 的
+    // `create_dir_all(parent)` 会把目录骨架静默重建出来。
     let mut caps = CapabilitySnapshot::of(&cwd, state.mcp.revision());
-    let mut mode = capability_now(&cwd, stored_mode.clone());
-    if mode != stored_mode {
+    if !caps.workspace_exists {
         tracing::warn!(
             session = %session_id,
             cwd = %cwd,
@@ -1019,18 +902,8 @@ async fn run_exec(
     // MCP / 插件：任务开始时只补连 **eager** 且此前失败的 server（`lazy` 是按需的，
     // 不在这里连——它要等模型显式 `mcp_reconnect`，见 `McpManager::ensure_eager_connected`）。
     //
-    // **模式说不加载外部扩展时连这一步都跳过**：去连一个注定不会下发给模型的 MCP server
-    // 不只是白花时间——它会拉起外部进程、写入连接状态，而用户在极简模式里的预期是
-    // 「这个任务不碰外部服务」。连接失败还会在日志与 MCP 状态里留下与本轮无关的告警。
-    if external_enabled(&cwd, &mode) {
-        state.mcp.ensure_eager_connected().await;
-        state.plugins.ensure_all_connected().await;
-    } else {
-        tracing::debug!(
-            session = %session_id,
-            "本模式的 external=false：不接入 MCP / 插件，跳过连接尝试"
-        );
-    }
+    state.mcp.ensure_eager_connected().await;
+    state.plugins.ensure_all_connected().await;
 
     // 未配置 LLM → mock 回复，保证开箱可跑
     let llm_cfg = load_llm_config(state, session_id, model_override).await;
@@ -1043,7 +916,6 @@ async fn run_exec(
             state,
             &cwd,
             allow_subagents,
-            &mode,
             round,
             tool_limit.as_deref(),
         )
@@ -1075,15 +947,8 @@ async fn run_exec(
             "长期目标轮：工具集注入目标工具，提问超时改用 goal 短时限"
         );
     }
-    let mut schemas = build_round_tools(
-        state,
-        &cwd,
-        allow_subagents,
-        &mode,
-        round,
-        tool_limit.as_deref(),
-    )
-    .await;
+    let mut schemas =
+        build_round_tools(state, &cwd, allow_subagents, round, tool_limit.as_deref()).await;
 
     // 组装会话历史：[system, 历史压缩检查点(role=summary), 其余未被取代的消息]
     //
@@ -1100,7 +965,6 @@ async fn run_exec(
         &cwd,
         state,
         allow_subagents,
-        &mode,
         // 子代理轮在这里拿到的就是它自己那份模型的自述事实（`model_override` 的三层覆盖已在
         // `load_llm_config` 里生效），不必另写一套判定。
         Some(&model_identity),
@@ -1130,8 +994,8 @@ async fn run_exec(
     // 最后一条 user 是刚入库的原文；发给 LLM 时替换为带 @文件/@技能/@命令 上下文的增强版
     if let Some(m) = messages.iter_mut().rev().find(|m| m.role == "user") {
         if m.content.as_deref() == Some(user_content) {
-            let scope = crate::skills::resolve_scope(&state.db, &cwd, &mode);
-            m.content = Some(augment_with_mode(&scope, &mode, &cwd, user_content));
+            let scope = crate::skills::resolve_scope(&state.db, &cwd);
+            m.content = Some(augment_user_content(&scope, &cwd, user_content));
         }
     }
 
@@ -1190,7 +1054,6 @@ async fn run_exec(
                     state,
                     session_id,
                     &cwd,
-                    &mode,
                     sink,
                     &mut messages,
                     &mut msg_ids,
@@ -1248,12 +1111,11 @@ async fn run_exec(
                         run = %sink.run_id(),
                         "环境段未能就地替换，改为整份重渲染 system（模型事实须与本轮请求一致）"
                     );
-                    let definition = mode.definition(&cwd);
-                    let template = match system_override {
-                        Some(t) => t.to_string(),
-                        None => mode_template(definition.as_ref()),
-                    };
-                    render_template(&cwd, &template, Some(&model_identity), definition.as_ref())
+                    if let Some(t) = system_override {
+                        render_system(&cwd, t, None, Some(&model_identity))
+                    } else {
+                        build_system_text(&cwd, Some(&model_identity))
+                    }
                 });
                 if let Some(first) = messages.first_mut() {
                     first.content = Some(text);
@@ -1299,15 +1161,7 @@ async fn run_exec(
         // 运行中补入的用户消息：在**轮边界**注入（上一轮 assistant 已完成、工具结果已全部
         // 入库并 push 进 messages/msg_ids，此刻追加 user 消息不会破坏配对与位置对齐）。
         // 绝不插在工具轮中间——那会插进 assistant(tool_calls) 与 tool 结果之间，破坏配对。
-        if !inject_pending_inputs(
-            state,
-            session_id,
-            &cwd,
-            &mode,
-            sink,
-            &mut messages,
-            &mut msg_ids,
-        ) {
+        if !inject_pending_inputs(state, session_id, &cwd, sink, &mut messages, &mut msg_ids) {
             return None; // DB 故障：以 error 收尾
         }
         // 能力边界**每个工具轮重新确认**：改了模式（设置页「模式」分区保存也算）、工作区被删，
@@ -1316,22 +1170,14 @@ async fn run_exec(
         let now = CapabilitySnapshot::of(&cwd, state.mcp.revision());
         if now != caps {
             caps = now;
-            mode = capability_now(&cwd, stored_mode.clone());
-            schemas = build_round_tools(
-                state,
-                &cwd,
-                allow_subagents,
-                &mode,
-                round,
-                tool_limit.as_deref(),
-            )
-            .await;
+            schemas =
+                build_round_tools(state, &cwd, allow_subagents, round, tool_limit.as_deref()).await;
             tracing::info!(
                 run = %sink.run_id(),
                 cwd = %cwd,
-                read_only = mode.readonly_at(&cwd),
+                read_only = !caps.workspace_exists,
                 tools = schemas.len(),
-                "能力边界已变化（模式定义 / 工作区状态 / MCP 工具集合），本轮起即时生效"
+                "能力边界已变化（工作区状态 / MCP 工具集合），本轮起即时生效"
             );
         }
         let (message, finish_reason, usage) = match stream_round(
@@ -1445,7 +1291,6 @@ async fn run_exec(
                     allow_subagents,
                     calls,
                     cfg.vision,
-                    &mode,
                     round,
                     tool_limit.as_deref(),
                     &mut messages,
@@ -1687,7 +1532,6 @@ async fn execute_tool_round(
     allow_subagents: bool,
     calls: &[crate::llm::ToolCall],
     vision: bool,
-    mode: &crate::run_mode::RunMode,
     // 本 run 是否为某个活跃目标的当前轮（与下发侧**同一个**值）。执行期必须与下发侧同值：
     // 否则「下发时注入、执行时拒绝」会让模型拿到一个调了必报错的工具。
     round: crate::goal::GoalRound,
@@ -1709,10 +1553,10 @@ async fn execute_tool_round(
         // 还在用旧值」这种半生效状态无从解释）。
         .with_write_sandbox(crate::tools::sandbox::setting(&state.db));
     // 技能作用域：与下发侧、上下文段**同一个判据**（`skills::resolve_scope`）。
-    // 执行期必须再算一次而不是信任下发侧：`use_skill` 的名字由模型给出，而作用域可能在
-    // 任务中途被用户改（换了模式定义）。这里算出的集合既是「能读到的技能」也是拒绝文案
-    // 里列出的「可用技能」——两处同源，才不会出现「提示里列了它、调用却说没有」。
-    let skill_scope = crate::skills::resolve_scope(&state.db, cwd, mode);
+    // 执行期必须再算一次而不是信任下发侧：`use_skill` 的名字由模型给出，
+    // 而作用域可能在任务中途被用户改（设置页 `skills_dir`）。这里算出的集合既是「能读到的技能」
+    // 也是拒绝文案里列出的「可用技能」——两处同源，才不会出现「提示里列了它、调用却说没有」。
+    let skill_scope = crate::skills::resolve_scope(&state.db, cwd);
     let mut prepared_args: Vec<serde_json::Value> = Vec::with_capacity(calls.len());
     for call in calls {
         let args: serde_json::Value =
@@ -1759,10 +1603,10 @@ async fn execute_tool_round(
         allow_subagents && resolve_builtin_tool(name) == Some(crate::subagent::TOOL_NAME)
     };
 
-    // 单条调用的门禁裁定（运行模式：roster + 只读）。
+    // 单条调用的门禁裁定（工作区只读 + 子代理类型白名单）。
     //
     // 判据唯一实现在 [`crate::tools::pipeline::Pipeline`]：装配期 `apply_pipeline` 与这里
-    // 共用同一份 mode 组合逻辑。旧版把两处各写一份（这里一个闭包、装配期两个函数），
+    // 共用同一份逻辑。旧版把两处各写一份（这里一个闭包、装配期两个函数），
     // 曾导致子代理分支漏掉白名单拦截——「关掉的工具依然能跑」。
     //
     // `goal_active` 必须与**下发侧同一个值**：注入项由它决定存在与否，
@@ -1772,7 +1616,7 @@ async fn execute_tool_round(
     // - `canonical`（归一化后的规范名）：内置工具的变形名由它覆盖；
     // - 原始名：MCP 的分发按原始全名精确路由。
     let injected = crate::tool_catalog::injected_names(round);
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, &injected, tool_limit);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, &injected, tool_limit);
     let verdict = |tool_name: &str| -> Option<(String, String)> {
         let canonical = resolve_builtin_tool(tool_name)
             .map(str::to_string)
@@ -1801,7 +1645,7 @@ async fn execute_tool_round(
             tracing::info!(
                 run = %sink.run_id(),
                 tool = %call.function.name,
-                "子代理调用未通过门禁（运行模式 roster / 只读），拒绝派发"
+                "子代理调用未通过门禁（子代理类型白名单 / 工作区只读），拒绝派发"
             );
             results[i] = Some(serde_json::json!({"ok": false, "error": reason}));
             let _ = canonical;
@@ -1827,10 +1671,12 @@ async fn execute_tool_round(
             // 这里捕获后补一次终态收尾（error + 释放活跃 entry），
             // 并把可读原因回填为父任务看到的 tool 结果。
             let body = async {
-                match crate::subagent::parse_args(&args) {
+                match crate::subagent::parse_args_full(&args) {
                     // 参数校验失败：直接生成错误 tool result，不让主循环崩溃
                     Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
-                    Ok(tasks) => {
+                    Ok(parsed) => {
+                        let background = parsed.background;
+                        let tasks = parsed.tasks;
                         // 事件转发：execute 产生的进度事件转成 SSE ChatEvent 推给前端
                         let (ev_tx, mut ev_rx) =
                             tokio::sync::mpsc::channel::<crate::subagent::SubagentEvent>(64);
@@ -1886,16 +1732,41 @@ async fn execute_tool_round(
                                 }
                             }
                         });
-                        let v = crate::subagent::execute(
-                            state2,
-                            &session_id2,
-                            &cwd2,
-                            tasks,
-                            Some(sink2.run_id().to_string()),
-                            Some(parent_tool_call_id.clone()),
-                            Some(ev_tx),
-                            Some(sink2.clone()),
-                        ).await;
+                        let v = if background {
+                            crate::subagent::execute_background(
+                                state2,
+                                &session_id2,
+                                &cwd2,
+                                tasks,
+                                Some(sink2.run_id().to_string()),
+                                Some(parent_tool_call_id.clone()),
+                                Some(ev_tx),
+                                // 后台批次不能继承父 sink 的取消信号：父 run 正常
+                                // 结束（或用户点停止）时，父 sink 会变为 cancelled，
+                                // 子任务若还挂在它上面就会被误判为「随父取消」——
+                                // 这正是「后台派发」最坏的失效形态。
+                                None,
+                            )
+                            .await
+                        } else {
+                            let (depth, parent_sa, root) =
+                                crate::subagent::parent_lineage(&state2.db, &session_id2);
+                            crate::subagent::execute_with_context(
+                                state2,
+                                &session_id2,
+                                &cwd2,
+                                tasks,
+                                Some(sink2.run_id().to_string()),
+                                Some(parent_tool_call_id.clone()),
+                                Some(ev_tx),
+                                Some(sink2.clone()),
+                                None,
+                                depth,
+                                parent_sa,
+                                root,
+                            )
+                            .await
+                        };
                         // execute 返回时全部事件发送端已关闭，等转发任务排空收尾。
                         //
                         // **不得写成 `let _ = fwd.await`**（7x24 标准明令禁止吞 `JoinError`）：
@@ -1903,12 +1774,14 @@ async fn execute_tool_round(
                         // 症状正是「子代理的进度事件一条都没到前端，日志里什么都没有」——
                         // 排查时看不出转发器已经死了。进度事件本身是尽力而为（丢了不影响
                         // 结果回填），所以这里只记日志、不改变 `v`（批次结果照常交付）。
-                        if let Err(e) = fwd.await {
-                            tracing::error!(
-                                parent_run = %sink2.run_id(),
-                                call_id = %parent_tool_call_id,
-                                "子代理进度转发任务异常终止（该批次的进度事件可能缺失，结果仍已回填）: {e}"
-                            );
+                        if !background {
+                            if let Err(e) = fwd.await {
+                                tracing::error!(
+                                    parent_run = %sink2.run_id(),
+                                    call_id = %parent_tool_call_id,
+                                    "子代理进度转发任务异常终止（该批次的进度事件可能缺失，结果仍已回填）: {e}"
+                                );
+                            }
                         }
                         v
                     }
@@ -1965,17 +1838,19 @@ async fn execute_tool_round(
             // `cwd` 必须传：工作区自定义模式的 roster 只能靠它解析。用无 cwd 的 `blocked()`
             // 会走「模式解析不到 → 全拒」那一支，于是**自定义模式拦下的调用被一律录成
             // 「只读模式拒绝」**——日志说了个不存在的成因，排查时被带偏。
-            if mode.blocked_at(cwd, &canonical) {
+            if !crate::workspaces::dir_exists(cwd)
+                && crate::tools::pipeline::MUTATING_TOOLS.contains(&canonical.as_str())
+            {
                 tracing::info!(
                     run = %sink.run_id(),
                     tool = %tool_name,
-                    "只读模式拒绝执行写类工具"
+                    "工作区目录不存在（只读回退），拒绝执行写类工具"
                 );
             } else {
                 tracing::info!(
                     run = %sink.run_id(),
                     tool = %tool_name,
-                    "该工具不在本次任务的运行模式允许范围内（模式白名单），拒绝执行"
+                    "该工具不在本子代理类型的白名单里，拒绝执行"
                 );
             }
             results[i] = Some(serde_json::json!({ "ok": false, "error": reason }));
@@ -2057,7 +1932,7 @@ async fn execute_tool_round(
                     // 命令：作用域按**本轮实际运行形态**现算（与下发侧、上下文段同一判据
                     // `commands::available`）——任务中途用户可能改了项目级命令定义。
                     Some(name) if name == crate::commands::TOOL_NAME => Ok(serde_json::to_value(
-                        crate::commands::execute(cwd, mode, &args),
+                        crate::commands::execute(cwd, &args),
                     )
                     .unwrap_or_default()),
                     Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
@@ -2097,6 +1972,25 @@ async fn execute_tool_round(
                             .await,
                         )
                         .unwrap_or_default())
+                    }
+                    Some(name) if name == crate::subagent::STATUS_TOOL => {
+                        let bid = args.get("batch_id").and_then(|v| v.as_str());
+                        let rid = args.get("run_id").and_then(|v| v.as_str());
+                        Ok(crate::subagent::status_json(&state.db, bid, rid))
+                    }
+                    Some(name) if name == crate::subagent::WAIT_TOOL => {
+                        let bid = args.get("batch_id").and_then(|v| v.as_str());
+                        let rid = args.get("run_id").and_then(|v| v.as_str());
+                        let secs = args
+                            .get("timeout_secs")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(300);
+                        Ok(crate::subagent::wait_json(&state.db, bid, rid, secs).await)
+                    }
+                    Some(name) if name == crate::subagent::CANCEL_TOOL => {
+                        let bid = args.get("batch_id").and_then(|v| v.as_str());
+                        let rid = args.get("run_id").and_then(|v| v.as_str());
+                        Ok(crate::subagent::cancel_batch(state, bid, rid))
                     }
                     Some(name) if name == crate::subagent::TOOL_NAME => {
                         // 由下方 JoinSet 并发执行，这里不会走到
@@ -2524,7 +2418,6 @@ fn inject_pending_inputs(
     state: &AppState,
     session_id: &str,
     cwd: &str,
-    mode: &crate::run_mode::RunMode,
     sink: &RunSink,
     messages: &mut Vec<ChatMessage>,
     msg_ids: &mut Vec<Option<i64>>,
@@ -2562,8 +2455,8 @@ fn inject_pending_inputs(
         }
         // 发给模型的是增强版（@文件 / /技能 / /命令），DB 存原文——与首轮 user 消息的处理一致。
         // `/技能名` 只能命中本轮作用域内的技能，`/命令名` 同理（判据与下发侧同源）。
-        let scope = crate::skills::resolve_scope(&state.db, cwd, mode);
-        let enhanced = augment_with_mode(&scope, mode, cwd, &input.content);
+        let scope = crate::skills::resolve_scope(&state.db, cwd);
+        let enhanced = augment_user_content(&scope, cwd, &input.content);
         messages.push(ChatMessage {
             role: "user".into(),
             content: Some(enhanced),
@@ -2930,12 +2823,9 @@ async fn run_mcp_reconnect(state: &AppState, args: &serde_json::Value) -> serde_
     r
 }
 mod augment;
-/// `/命令名` 的人入口：带运行模式的增强版（技能之外还解析命令，见 `augment`）。
+/// `/命令名` 的人入口：技能之外还解析命令（见 `augment`）。
 /// `pub(crate)`：测试要从其他模块验「人机双入口读出同一份正文」。
-/// 不关心命令的兼容入口（**测试专用**）：生产路径一律走 [`augment_with_mode`]。
-#[cfg(test)]
-use augment::augment_user_content;
-pub(crate) use augment::augment_with_mode;
+pub(crate) use augment::augment_user_content;
 #[cfg(test)]
 pub(crate) use augment::is_skill_token;
 
@@ -3034,109 +2924,84 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
     }
 }
 
+/// 内置单系统模板（编译期内嵌）。项目级 `.coder/system.md` 存在时整份替换它。
+const BUILTIN_SYSTEM: &str = include_str!("../../resources/prompt/system.md");
+
 /// 组装系统提示词与首轮上下文，返回 `(system, context)`。
 ///
-/// - `system`：**该模式 / 子代理类型的提示词模板**经 [`crate::prompt_render::fill`] 得到——替换
-///   两个占位符、并把模板**没写**的那段补在正文之后（自定义模式只写角色定义即可）；宿主
-///   **不做分节拼接**，「模式 = 一个独立智能体」。
-/// - `context`：**首轮 user 消息**（可用技能清单 / 工作区目录不存在提示），空串表示不发该消息。
+/// - `system`：主 agent 的 system 全文。模板来源唯一：`.coder/system.md`（存在则整份替换）
+///   或内置 [`BUILTIN_SYSTEM`]；`.coder/append_system.md` 存在时追加在末尾。
+///   两份项目文件都**只作用于主 agent**（子代理走 [`build_system_prompt_with_override`]）。
+/// - `context`：**首轮 user 消息**（可用技能清单 / lazy MCP / 命令清单 / 工作区不存在提示），
+///   空串表示不发该消息。
 ///
-/// 工具清单**不进**任何文字段：模型经请求的 tools 字段（function call schema）原生获知。
-/// `allow_subagents` 保留在签名里仅为调用点统一，不再影响提示词内容——子代理协作说明已随
-/// 「模式自足」下移到各模式与工具 `description`。
-///
-/// `model_identity` 是本轮**实际解析出的那份模型配置**的自述事实（[`crate::settings::ModelIdentity`]）：
-/// 它进 `{{env}}`（「你是哪个模型、能不能读图」）。**由调用方传入**——渲染期不查库、不二次解析模型，
-/// 否则「系统提示词说的模型」与实际请求用的那个可能分叉；预览端点定位不到模型时传 `None`
-/// （那时环境段与未引入本段时逐字节一致）。
+/// `model_identity` 是本轮**实际解析出的那份模型配置**的自述事实，进 `{{env}}`。
 pub async fn build_system_prompt(
     cwd: &str,
     state: &AppState,
     _allow_subagents: bool,
-    mode: &crate::run_mode::RunMode,
     model_identity: Option<&crate::settings::ModelIdentity>,
     tool_limit: Option<&[String]>,
 ) -> (String, String) {
-    // 模式定义只解析一次：提示词模板与记忆库的**模式层**目录都从它推出（模式容器），
-    // 不在两处各扫一遍模式目录。
-    let definition = mode.definition(cwd);
-    let template = mode_template(definition.as_ref());
-    let system = render_template(cwd, &template, model_identity, definition.as_ref());
-    let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
+    let ov = crate::identity::load(cwd);
+    let template = ov.base.unwrap_or_else(|| BUILTIN_SYSTEM.to_string());
+    let system = render_system(cwd, &template, ov.append.as_deref(), model_identity);
+    let context = build_initial_context(cwd, state, tool_limit, &template).await;
     (system, context)
 }
 
-/// 把指令模板渲染成 system 全文：替换两个占位符（`{{env}}` / `{{project_context}}`），
-/// 模板没写的那段由 [`crate::prompt_render::fill`] 补在正文之后。
+/// 把模板渲染成 system 全文：替换 `{{env}}` / `{{project_context}}`，模板没写的段由
+/// [`crate::prompt_render::fill`] 补在正文之后；`append` 渲染后追加在**最后**。
 ///
-/// **唯一实现**：[`build_system_prompt`]、[`build_system_text`] 与
-/// [`build_system_prompt_with_override`] 共用它，因此「预览 == 实际下发」不需要两处保持同步。
-///
-/// `definition` 是**已解析的模式定义**（调用方解析一次后传来）：记忆库的**模式层**目录由它的
-/// `file`（容器里的 `mode.md`）推出，见 [`crate::memory::collect`]。内置模式无落盘定义 →
-/// 传 `None`，此时模式层不存在（只有工作区层与全局层）。
-fn render_template(
+/// 规则与记忆只读一次，base 与 append 共用同一份渲染上下文（两次读盘会得到两份可能漂移的快照）。
+fn render_system(
     cwd: &str,
     template: &str,
+    append: Option<&str>,
     model_identity: Option<&crate::settings::ModelIdentity>,
-    definition: Option<&crate::modes::Mode>,
 ) -> String {
     let env = crate::prompt_render::env_text(cwd, model_identity);
     let rules = crate::rules::collect(cwd);
-    let memory = crate::memory::collect(
-        cwd,
-        definition
-            .and_then(|m| m.file.as_deref())
-            .map(std::path::Path::new),
-    );
+    let memory = crate::memory::collect(cwd);
     let project_context = crate::rules::render_project_context(&rules, &memory);
-    crate::prompt_render::fill(template, &env, &project_context)
+    let mut out = crate::prompt_render::fill(template, &env, &project_context);
+    if let Some(extra) = append {
+        let extra = crate::prompt_render::fill_inline(extra, &env, &project_context);
+        if !extra.is_empty() {
+            out = if out.is_empty() {
+                extra
+            } else {
+                format!("{out}\n\n{extra}")
+            };
+        }
+    }
+    out
 }
 
 /// 组装首轮 user 消息里的动态上下文段（随工作区变化、不必每轮重发；空串 = 本轮不发该消息）。
 ///
 /// **段注入与工具下发共用同一个 [`Pipeline`]**：凡是段文命令模型去调的工具（`use_skill` /
-/// `mcp_reconnect`），必须先确认它在「模式 roster × 子代理类型 `tools` 白名单」两道门下
-/// 真的会下发——否则就是「提示词叫他调、下发的 tools 里却没有」的自相矛盾。
-/// 2026-10-11 实测：收窄白名单的子代理（内置 `explore`）曾拿到技能段却没有 `use_skill`；
-/// 极简模式（roster 不含 `use_skill`）也曾列出技能；MCP 段的门还把 `tool_limit` 硬编码成
-/// `None`。三条同源，统一在本函数过这一道门。
+/// `mcp_reconnect` / `use_command`），必须先确认它真的会下发——否则就是「提示词叫他调、
+/// 下发的 tools 里却没有」的自相矛盾。
 ///
-/// `instruction` 是本轮的**指令模板**（模式模板或子代理类型模板，**未渲染**——不含
-/// `{{env}}` / `{{project_context}}` 展开的共享上下文）：需要按「指令是否引用了某项能力」
-/// 决定注入的段（如可用命令清单）以它为判据，因此自定义模式/子代理类型改指令即自动同步，
-/// 不必在宿主侧再登记一次。
+/// `instruction` 是本轮的**指令模板**（主系统模板或子代理类型模板，**未渲染**）：需要按
+/// 「指令是否引用了某项能力」决定注入的段（如可用命令清单）以它为判据。
 ///
-/// **判据不能用渲染后的 system**：渲染结果里含 `{{project_context}}`
-/// 展开的 AGENTS.md 与工作区规则，工作区里**任何一句提到 `use_command` 的规则**都会点亮这道门，
-/// 于是 minimal / plan / 子代理凭空多出一段命令清单。判据必须只看「作者写的指令」。
+/// **判据不能用渲染后的 system**：渲染结果里含 `{{project_context}}` 展开的 AGENTS.md
+/// 与工作区规则，工作区里任何一句提到 `use_command` 的规则都会点亮这道门。
 pub(crate) async fn build_initial_context(
     cwd: &str,
     state: &AppState,
-    mode: &crate::run_mode::RunMode,
     tool_limit: Option<&[String]>,
     instruction: &str,
 ) -> String {
-    // 注入集合传空是**有意的**，不是漏传：本函数只用 `Pipeline` 判
-    // `use_skill` / `use_command` / `mcp_reconnect` 这三个**能力类**工具是否会被下发，
-    // 而注入项（`finish_goal` / `get_goal_status`）只在目标轮存在——两者不相交，
-    // 传什么值本段结果都一样。
-    //
-    // 如果将来某个上下文段要判注入项（例如加一段「目标还能调 finish_goal 收尾」），
-    // 必须把真实的 `goal_active` 从 `run_exec` 逐层串下来，不得在这里继续传空切片。
-    let pipeline = crate::tools::pipeline::Pipeline::new(
-        cwd,
-        mode,
-        crate::tool_catalog::NO_INJECTED,
-        tool_limit,
-    );
+    let pipeline =
+        crate::tools::pipeline::Pipeline::new(cwd, crate::tool_catalog::NO_INJECTED, tool_limit);
     let mut builder = crate::system_prompt::ContextBuilder::new();
 
-    // 技能段：门过了才列。技能清单与工具装配同一作用域（`skills::resolve_scope`）——
-    // 先过门再按作用域列，列出的就都是这个运行形态下 `use_skill` 真能加载的。
+    // 技能段：门过了才列。技能清单与工具装配同一作用域（`skills::resolve_scope`）。
     if pipeline.check("use_skill", "use_skill").allowed() {
-        let skills =
-            crate::skills::list_in_dirs(&crate::skills::resolve_scope(&state.db, cwd, mode));
+        let skills = crate::skills::list_in_dirs(&crate::skills::resolve_scope(&state.db, cwd));
         builder = builder.with_skills(
             skills
                 .iter()
@@ -3144,16 +3009,9 @@ pub(crate) async fn build_initial_context(
         );
     }
 
-    // 可按需加载的 MCP server 清单：`lazy` 的工具不预先下发（那是最大的固定上下文开销
-    // 来源），模型必须知道有这些 server 存在、各自适合什么场景（配置里的 `whenUse`），
-    // 才能主动 `mcp_reconnect` 取用——没有提示时它只能靠名字猜该不该加载。
-    //
-    // 两道门都过才注入：① `external_enabled`——极简模式不接外部扩展；
-    // ② `mcp_reconnect` 真的会下发（只读模式把它当写类工具拒掉，收窄类型白名单也可能没有它）。
-    // 判据走与下发侧/执行侧同一实现，不另写一份「只读模式 / 白名单」判断。
-    let mcp_ok =
-        external_enabled(cwd, mode) && pipeline.check("mcp_reconnect", "mcp_reconnect").allowed();
-    if mcp_ok {
+    // 可按需加载的 MCP server 清单：`lazy` 的工具不预先下发，模型必须知道有这些 server
+    // 存在、各自适合什么场景，才能主动 `mcp_reconnect` 取用。
+    if pipeline.check("mcp_reconnect", "mcp_reconnect").allowed() {
         let loadable = state.mcp.loadable_servers().await;
         builder = builder.with_mcp_servers(loadable.iter().map(|(name, transport, when_use)| {
             (name.clone(), transport.clone(), when_use.clone())
@@ -3161,23 +3019,20 @@ pub(crate) async fn build_initial_context(
     }
 
     // 命令清单段：**指令引用了命令机制**且 `use_command` 真会下发时才注入。
-    // 这段是「主动路由」的**唯一依据**：模型只有看到每条命令的 when 触发条件，才可能在没有
-    // 任何斜杠输入的情况下知道「用户这句该走哪条命令」。判据挂在**指令模板**上
-    // （不是渲染后的 system、也不是模式名），见 `commands::wanted_in_context`。
     if crate::commands::wanted_in_context(instruction)
         && pipeline
             .check(crate::commands::TOOL_NAME, crate::commands::TOOL_NAME)
             .allowed()
     {
-        let list = crate::commands::available(cwd, mode);
+        let list = crate::commands::available(cwd);
         builder.push_context_section(
             crate::commands::CONTEXT_TITLE,
             &crate::commands::catalog_text(&list),
         );
     }
 
-    // 工作区目录不存在段（**仅目录确实不在时**）：只读模式的说明只讲「不许写」，不讲「为什么」——
-    // 模型会把它当成用户偏好而换个工具继续试，或去猜「是不是权限不够」。这里必须把物理事实说清。
+    // 工作区目录不存在段（**仅目录确实不在时**）：只讲「不许写」不讲「为什么」，模型会把它
+    // 当成用户偏好而换个工具继续试。这里必须把物理事实说清。
     if !crate::workspaces::dir_exists(cwd) {
         let shown = cwd.trim().replace('\\', "/");
         builder.push_context_section_priority(
@@ -3185,7 +3040,7 @@ pub(crate) async fn build_initial_context(
             &format!(
                 "本会话的工作目录 `{shown}` **不存在**（被删除、改名，或所在盘未挂载）。\
                  它既是相对路径的基准，也是执行命令的起始目录，因此文件读写与命令执行都不会成功；\
-                 本次任务已被强制为只读模式。\n\
+                 本次任务的写类工具与命令执行已被宿主强制禁用（只读回退）。\n\
                  不要试图创建这个目录、也不要改用其它绝对路径绕过——那样只是把内容写到无人预期的地方。\
                  请直接告诉用户「工作区目录已不存在」，并说明需要在电脑上重新指定工作区\
                  （新建任务时选择目录，或恢复该目录后重开会话）。"
@@ -3197,63 +3052,37 @@ pub(crate) async fn build_initial_context(
     builder.build_context()
 }
 
-/// 组装 system 文本：模式 / 子代理类型的提示词模板 → 两处占位符替换 + 缺失段补齐。
-///
-/// 与预览端点**共用同一条装配路径**（`/api/prompt/preview` 直接调它），保证「预览 == 实际下发」。
-/// 组装 system 文本：模式 / 子代理类型的提示词模板 → 两处占位符替换 + 缺失段补齐。
-///
-/// 与预览端点**共用同一条装配路径**（`/api/prompt/preview` 调 [`build_system_prompt`]，
-/// 后者与本函数同经 `mode_template` → `render_template`），保证「预览 == 实际下发」。
-///
-/// **非测试构建下当前无调用方**（生产路径走 [`build_system_prompt`] 的成对装配：
-/// system 与首轮上下文共享同一次 `mode_template` 读取，不会为拿模板多算一遍）。
-/// 保留它是为了让「改完模式指令后单独看一眼 system」这件事有一条不牵上下文段的入口，
-/// 且 `.coder/memory/配置路径与生效方式.md` 与 `modes.rs` 的注释都按这个名字寻址。
-#[allow(dead_code)]
+/// 主 agent 的 system 文本（预览端点用；与运行共用 [`render_system`]）。
 pub fn build_system_text(
     cwd: &str,
-    mode: &crate::run_mode::RunMode,
     model_identity: Option<&crate::settings::ModelIdentity>,
 ) -> String {
-    let definition = mode.definition(cwd);
-    let template = mode_template(definition.as_ref());
-    render_template(cwd, &template, model_identity, definition.as_ref())
+    let ov = crate::identity::load(cwd);
+    let template = ov.base.unwrap_or_else(|| BUILTIN_SYSTEM.to_string());
+    render_system(cwd, &template, ov.append.as_deref(), model_identity)
 }
 
 /// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它（**子代理类型自己的
-/// 指令模板**，经 [`render_template`] 替换占位符 + 补齐缺失段）替换 system 全文——类型指令即
-/// 子代理的 system，不再拼接注入。
+/// 指令模板**）作为 system 全文——类型指令即子代理的 system，不读主 agent 的
+/// `.coder/system.md` / `.coder/append_system.md`。
 ///
 /// `tool_limit` 是该子代理类型自己的 `tools` 白名单（主任务传 `None`）：首轮上下文段的
 /// 工具门控与 system 渲染都按实际运行形态走，保证预览与真实下发一致。
 ///
 /// system 与 context **各自只装配一次**：不得先调 [`build_system_prompt`] 再丢弃其 system
-/// ——那会让 `rules::collect`（同步读盘，上限 50 个文件）与 6 份内置 frontmatter 解析在
-/// 每个子代理 run 上白跑一遍。
+/// ——那会让 `rules::collect`（同步读盘）与内置 frontmatter 解析在每个子代理 run 上白跑一遍。
 pub async fn build_system_prompt_with_override(
     cwd: &str,
     state: &AppState,
     _allow_subagents: bool,
-    mode: &crate::run_mode::RunMode,
     model_identity: Option<&crate::settings::ModelIdentity>,
     system_override: Option<&str>,
     tool_limit: Option<&[String]>,
 ) -> (String, String) {
-    let definition = mode.definition(cwd);
-    let template = match system_override {
-        Some(t) => t.to_string(),
-        None => mode_template(definition.as_ref()),
-    };
-    let system = render_template(cwd, &template, model_identity, definition.as_ref());
-    let context = build_initial_context(cwd, state, mode, tool_limit, &template).await;
+    let template = system_override.unwrap_or(BUILTIN_SYSTEM).to_string();
+    let system = render_system(cwd, &template, None, model_identity);
+    let context = build_initial_context(cwd, state, tool_limit, &template).await;
     (system, context)
-}
-
-/// 取该模式的提示词模板：模式定义正文就是完整 system，宿主不再前置或追加任何身份段。
-///
-/// `definition` 由调用方传入（同一次组装只解析一次模式定义，避免重复扫模式目录）。
-fn mode_template(definition: Option<&crate::modes::Mode>) -> String {
-    definition.map(|m| m.prompt.clone()).unwrap_or_default()
 }
 
 mod chat_event;

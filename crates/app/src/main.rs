@@ -2,7 +2,8 @@
 //!
 //! 启动流程：打开 SQLite → 注册 autopilot runner → 建 autopilot 表
 //! → 恢复遗留任务 → 注册 subagent runner（包装 agent::run_subagent，限深 1）
-//! → 建 subagent_runs 表 → 恢复遗留子代理记录 → 按模式分流：//! - 默认：启动 HTTP 服务（主路由 + autopilot API + subagent API + 内嵌前端）
+//! → 建 subagent_runs 表 → 恢复遗留子代理记录 → 按启动参数分流：
+//! - 默认：启动 HTTP 服务（主路由 + autopilot API + subagent API + 内嵌前端）
 //! - `--unattended`：无人值守单任务执行（headless），完成后按退出码退出进程
 //!
 //! 无人值守联动：autopilot runner 与 headless CLI 均调用 agent::run_chat（允许派发子代理），
@@ -27,23 +28,21 @@ mod frontmatter;
 mod goal;
 mod health;
 mod hot_reload;
+mod identity;
 mod llm;
 mod logging;
 mod mcp;
 mod memory;
 mod model_catalog;
-mod modes;
 mod panic_guard;
 mod paths;
 mod pins;
 mod plan;
 mod plugins;
-mod preset;
 mod prompt_render;
 mod resident;
 mod routes;
 mod rules;
-mod run_mode;
 mod runs;
 mod session_models;
 mod settings;
@@ -878,7 +877,7 @@ fn spawn_plugin_watch(state: SharedState) {
 fn make_autopilot_runner() -> autopilot::AgentRunner {
     Arc::new(|state, session_id, input| {
         Box::pin(async move {
-            let run = match state.runs.create(&session_id, &input) {
+            let run = match state.runs.create_with_images(&session_id, &input, None) {
                 Ok(r) => r,
                 Err(e) => {
                     return Err(anyhow::anyhow!(
@@ -938,10 +937,8 @@ fn make_subagent_runner() -> subagent::SubagentRunner {
         |state, session_id, task, tools, model_override, system_override| {
             Box::pin(async move {
                 // 子代理的能力边界由**它自己的类型**决定（`subagent::child_tools` 解析）。
-                // 这里不再传「继承父模式」：父模式只约束主任务，子代理按类型白名单裁剪。
-                // 子 run 落库时不写 mode（`None`）——那是「主任务运行模式」这一列，
-                // 子代理的工具限制不在它里面（见 `agent::run_subagent` 的 tools 参数）。
-                let run = match state.runs.create_with_mode(&session_id, &task, None, None) {
+                // 子代理的能力边界由它自己的类型 `tools` 决定（见 `agent::run_subagent`）。
+                let run = match state.runs.create_with_images(&session_id, &task, None) {
                     Ok(r) => r,
                     Err(e) => {
                         tracing::warn!("子代理创建任务失败（同会话可能已有任务在运行）: {e:#}");

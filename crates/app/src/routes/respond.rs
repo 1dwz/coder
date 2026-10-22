@@ -48,7 +48,7 @@ pub(super) fn resolve_query_cwd(
 
 /// 同 [`resolve_query_cwd`]，但**两个来源都空不算错误**——返回空串表示「没有工作区」。
 ///
-/// 用途：那些「没有工作区也有意义」的清单端点。`/api/modes` 一直如此（`cwd` 为空时
+/// 用途：那些「没有工作区也有意义」的清单端点。`/api/agents` 一直如此（`cwd` 为空时
 /// 只加载内置 + 全局），而 `/api/agents` 原先硬要求 cwd，于是设置页在没打开任务时
 /// 整页不可用——用户此刻最想做的（改一份全局定义）本就不需要工作区。
 ///
@@ -88,7 +88,7 @@ fn resolve_query_source(
 /// `cwd` 只有项目级才需要（全局层不依赖工作区），因此把它放进 enum 而不是函数参数：
 /// 「全局层要求 cwd」这种不变量由类型表达，写错就编译不过。
 ///
-/// **唯一实现**：`agents_admin` 与 `modes_admin` 原先各持一份完全相同的定义
+/// **唯一实现**：`agents_admin` 与旧模式端点 原先各持一份完全相同的定义
 /// （连 `impl` 的三个方法都逐字相同），按模块文档「两份实现可以各写」办理。
 /// 但那条约定**已经失效**：两份的拒绝文案开始漂移（一边用 `AGENTS_DIR` 常量插值、
 /// 另一边硬编码 `.coder/modes`），而两边测试都只断言「错误里有 scope 三个字母」
@@ -163,7 +163,7 @@ pub(super) fn resolve_write_target(
 /// 只返回文案不返回 `Response`：构造响应是 handler 的事，且 `Result<_, Response>` 的
 /// Err 分支太大（clippy `result_large_err`），校验函数会被每个 handler 复制一份响应体。
 ///
-/// **为什么要求目录存在**（与读侧的 [`crate::routes::modes_admin`] 读语义不同）：写侧若放行
+/// **为什么要求目录存在**：写侧若放行
 /// 不存在的目录，就会在磁盘上凭空造出一份没用的骨架。
 pub(super) fn require_cwd(raw: Option<&str>) -> Result<String, String> {
     let cwd = raw.unwrap_or_default().trim().to_string();

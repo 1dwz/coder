@@ -3,8 +3,8 @@
 //! # 设计
 //!
 //! 每个模式 / 子代理类型对应一份**完整、自足**的提示词模板：
-//! - 内置：`crates/app/resources/prompt/mode/{default,minimal,plan}.md`、`agent/{general,explore}.md`；
-//! - 自定义：`<工作区>/.coder/modes/<名>/mode.md` 正文、`.coder/agents/<名>.md` 正文。
+//! - 内置：`crates/app/resources/prompt/system.md`、`agent/{general,explore}.md`；
+//! - 自定义：主 agent 的 `.coder/system.md` / `.coder/append_system.md`，子代理的 `.coder/agents/<名>.md` 正文。
 //!
 //! 宿主**不做分节拼接**——只把模板里的两个占位符替换成运行时内容：
 //! - [`ENV_PLACEHOLDER`] `{{env}}`：工作目录 + 操作系统/架构 + 当前模型事实
@@ -106,6 +106,16 @@ pub fn refresh_env(
 /// 列表格式会当场散架（与 `mcp::McpServerConfig::when_use_text` 同一手法）。
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 只做占位符替换、**不补缺失段**。用于「追加在末尾」的 `.coder/append_system.md`：
+/// 若用 [`fill`]，append 自己没写占位符时会被补上环境与项目上下文，反而把 append 挤到中间。
+pub fn fill_inline(template: &str, env: &str, project_context: &str) -> String {
+    template
+        .replace(ENV_PLACEHOLDER, env)
+        .replace(PROJECT_CONTEXT_PLACEHOLDER, project_context)
+        .trim()
+        .to_string()
 }
 
 /// 把模板中的 [`ENV_PLACEHOLDER`] 与 [`PROJECT_CONTEXT_PLACEHOLDER`] 替换为实际内容，
@@ -303,18 +313,7 @@ mod tests {
     /// 全部内置提示词与内置规则模板清单（名称 + 正文）。
     fn builtin_templates() -> Vec<(&'static str, &'static str)> {
         vec![
-            (
-                "mode/default",
-                include_str!("../resources/prompt/mode/default.md"),
-            ),
-            (
-                "mode/minimal",
-                include_str!("../resources/prompt/mode/minimal.md"),
-            ),
-            (
-                "mode/plan",
-                include_str!("../resources/prompt/mode/plan.md"),
-            ),
+            ("system", include_str!("../resources/prompt/system.md")),
             (
                 "agent/general",
                 include_str!("../resources/prompt/agent/general.md"),
@@ -338,10 +337,6 @@ mod tests {
             (
                 "rules/rule-maintenance",
                 include_str!("../resources/rules/rule-maintenance.md"),
-            ),
-            (
-                "rules/how-to-write-mode",
-                include_str!("../resources/rules/how-to-write-mode.md"),
             ),
             (
                 "rules/how-to-write-agent",
@@ -446,7 +441,7 @@ mod tests {
         let project_context = crate::rules::render_project_context(&rules, &[]);
         let env = env_text(&cwd, None);
         let system = fill(
-            include_str!("../resources/prompt/mode/default.md"),
+            include_str!("../resources/prompt/system.md"),
             &env,
             &project_context,
         );
@@ -473,25 +468,14 @@ mod tests {
         );
     }
 
-    /// 三个内置模式提示词都必须含两个占位符（否则环境 / 项目上下文无法注入）。
+    /// 内置系统提示词必须含两个占位符（否则环境 / 项目上下文无法注入）。
     #[test]
-    fn 内置模式提示词含占位符() {
-        for (name, body) in [
-            (
-                "default",
-                include_str!("../resources/prompt/mode/default.md"),
-            ),
-            (
-                "minimal",
-                include_str!("../resources/prompt/mode/minimal.md"),
-            ),
-            ("plan", include_str!("../resources/prompt/mode/plan.md")),
-        ] {
-            assert!(body.contains(ENV_PLACEHOLDER), "{name} 缺 {{env}}");
-            assert!(
-                body.contains(PROJECT_CONTEXT_PLACEHOLDER),
-                "{name} 缺 {{project_context}}"
-            );
-        }
+    fn 内置系统提示词含占位符() {
+        let body = include_str!("../resources/prompt/system.md");
+        assert!(body.contains(ENV_PLACEHOLDER), "system.md 缺 {{{{env}}}}");
+        assert!(
+            body.contains(PROJECT_CONTEXT_PLACEHOLDER),
+            "system.md 缺 {{{{project_context}}}}"
+        );
     }
 }

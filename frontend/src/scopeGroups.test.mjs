@@ -1,4 +1,4 @@
-// 设置页「模式 / 子代理」两节组织与层判据的护栏（纯逻辑 + 静态读源，不启浏览器）。
+// 设置页「子代理」分区的层判据护栏（纯逻辑 + 静态读源，不启浏览器）。
 //   node frontend/src/scopeGroups.test.mjs
 //
 // 钉住三件已经真实发生过的事故形态：
@@ -88,11 +88,8 @@ t('isEditableInScope：只有定义所在层可编辑，内置无文件哪层都
   assert.equal(isEditableInScope(null, 'project'), false)
 })
 
-t('isEditableInScope：模式侧的 editableInScope / 子代理侧的 agentEditableInScope 都指向这一份', async () => {
-  // 两份转发层必须与唯一实现同引用：不同引用就说明又有人写了第三份副本。
-  const m = await import('./modeEditor.js')
+t('isEditableInScope：子代理侧的 agentEditableInScope 指向这一份', async () => {
   const a = await import('./agentEditor.js')
-  assert.equal(m.editableInScope, isEditableInScope)
   assert.equal(a.agentEditableInScope, isEditableInScope)
 })
 
@@ -129,9 +126,9 @@ t('itemKeyOf：条目身份是 (层, 名字)——两层同名必须能同时列
   assert.equal(groups.find((g) => g.key === 'custom').items.length, 2)
 })
 
-t('settingsModes.jsx / settingsAgents.jsx：清单为空时只给一句总说明，不渲染空节', () => {
-  // 空清单是异常态（后端至少会返回内置模式 / 两个内置类型）。
-  for (const f of ['./settingsModes.jsx', './settingsAgents.jsx']) {
+t('settingsAgents.jsx：清单为空时只给一句总说明，不渲染空节', () => {
+  // 空清单是异常态（后端至少会返回两个内置类型）。
+  for (const f of ['./settingsAgents.jsx']) {
     const src = read(f)
     assert.match(
       src,
@@ -160,8 +157,8 @@ t('styles.css：作用域切换的选中态必须有底色与文字颜色（紧�
   assert.match(cssBlock(css, '.modes-group-head'), /display:\s*flex/, '节标题需要样式，否则节头与模式名分不开')
 })
 
-t('settingsModes.jsx / settingsAgents.jsx：层呈现共用同一份组件，不再各拼一份', () => {
-  for (const f of ['./settingsModes.jsx', './settingsAgents.jsx']) {
+t('settingsAgents.jsx：层呈现共用同一份组件', () => {
+  for (const f of ['./settingsAgents.jsx']) {
     const src = read(f)
     assert.match(
       src,

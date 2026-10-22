@@ -1,20 +1,17 @@
-//! 记忆库：跨会话的事实缓存，**三层**（模式 / 工作区 / 全局）。
+//! 记忆库：跨会话的事实缓存，**两层**（工作区 / 全局）。
 //!
-//! # 为什么必须分三层
+//! # 为什么分两层
 //!
 //! 会话工作区是**每会话重建**的（`<数据目录>/workspace/<会话 id>/`），所以写进
-//! `<工作区>/.coder/memory/` 的记忆会话一结束就丢；而模式容器
-//! （`<数据目录>/modes/<模式名>/`）跨会话稳定。分三层是把「这份知识活多久、给谁看」
-//! 显式化——原先只有一个工作区目录，于是「跨会话的知识」与「本次任务的草稿」
-//! 挤在同一个地方，前者随时可能随工作区一起消失。
+//! `<工作区>/.coder/memory/` 的记忆会话一结束就丢；全局层
+//! （`<数据目录>/memory/`）跨会话、跨工作区稳定。模式容器层已随模式系统删除。
 //!
 //! | 层 | 目录 | 生命周期与适用范围 |
 //! |---|---|---|
-//! | 模式 | `<模式容器>/.coder/memory/` | 跨会话，只在本模式生效（该模式的约定、踩过的坑） |
 //! | 工作区 | `<工作区>/.coder/memory/` | 本工作区（**可能每会话重建**，短命草稿放这里） |
 //! | 全局 | `<数据目录>/memory/`（[`crate::paths::memory_dir`]） | 跨会话、跨工作区（这台机器的通用事实） |
 //!
-//! **优先级：模式 > 工作区 > 全局**（越具体越优先）。同名条目只保留最具体那一层：
+//! **优先级：工作区 > 全局**（越具体越优先）。同名条目只保留最具体那一层：
 //! 两层同名却各说一套时模型无法判断该听谁，所以是去重而不是并列列出。
 //! 目录顺序即优先级（先收集者胜出），与技能作用域（`skills::list_in_dirs` 先出现者获胜）
 //! 同一取向。
@@ -36,11 +33,7 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-/// 记忆目录相对各自基准的路径（工作区根 / 模式容器**同形**）。
-///
-/// 模式容器里也用 `.coder/memory/`（而不是裸 `memory/`）：容器本身就是一个「小工作区」
-/// （`mode.md` + `skills/` + `.coder/memory/`），同一个相对路径让「从工作区搬到模式库」
-/// 只是换个根，不必记第二套布局。
+/// 记忆目录相对各自基准的路径（工作区根）。
 pub const MEMORY_REL: &str = ".coder/memory";
 
 /// 记忆库条数上限（防目录膨胀挤占上下文）。
@@ -53,8 +46,6 @@ pub const MAX_MEMORY_DESC_CHARS: usize = 120;
 /// 记忆所属层级。声明顺序即优先级（越靠前越具体）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum MemoryLayer {
-    /// 模式层：`<模式容器>/.coder/memory/`。
-    Mode,
     /// 工作区层：`<工作区>/.coder/memory/`。
     Workspace,
     /// 全局层：`<数据目录>/memory/`。
@@ -65,7 +56,6 @@ impl MemoryLayer {
     /// 提示词与日志里的层标签。
     pub fn label(self) -> &'static str {
         match self {
-            MemoryLayer::Mode => "模式",
             MemoryLayer::Workspace => "工作区",
             MemoryLayer::Global => "全局",
         }
@@ -85,19 +75,13 @@ pub struct MemoryItem {
     pub layer: MemoryLayer,
 }
 
-/// 收集三层记忆（目录顺序即优先级：模式 → 工作区 → 全局；同名只留最具体那层）。
+/// 收集两层记忆（目录顺序即优先级：工作区 → 全局；同名只留更具体那层）。
 ///
-/// `mode_file` 是该模式的定义文件路径（`Mode::file`，内置模式为 `None`）——模式层目录
-/// 由**它的父目录**推出，因此定义落在哪一层、记忆就在哪一层，与模式专属技能
-/// （`skills::mode_skills_dir_of`）同一口径。`cwd` 为空时不收工作区层（没有工作区）。
-pub fn collect(cwd: &str, mode_file: Option<&Path>) -> Vec<MemoryItem> {
+/// `cwd` 为空时不收工作区层（没有工作区）。
+pub fn collect(cwd: &str) -> Vec<MemoryItem> {
     let mut out: Vec<MemoryItem> = Vec::new();
-    let mode_dir = mode_file
-        .and_then(|f| f.parent())
-        .map(|d| d.join(MEMORY_REL));
     let workspace_dir = (!cwd.trim().is_empty()).then(|| Path::new(cwd).join(MEMORY_REL));
     for (dir, layer) in [
-        (mode_dir, MemoryLayer::Mode),
         (workspace_dir, MemoryLayer::Workspace),
         (Some(crate::paths::memory_dir()), MemoryLayer::Global),
     ] {

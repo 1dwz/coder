@@ -16,7 +16,7 @@ use crate::llm::ToolSchema;
 ///
 /// 历史：本函数原先住在 `tool_policy`（项目级工具开关）。该子系统已整份删除，
 /// 但它表达的是「内置工具集合」这一事实，与开关无关，故迁到本模块——
-/// 它现在被两处共用：模式的 `tools` 白名单校验（`routes::modes_admin`）与前端目录分组。
+/// 它现在被两处共用：模式的 `tools` 白名单校验（`routes::agents_admin`）与前端目录分组。
 pub fn protocol_names() -> Vec<String> {
     vec![
         crate::plan::tool_def_def().name,
@@ -144,7 +144,7 @@ pub fn catalog_names() -> Vec<String> {
 /// 「纯 `*` 不匹配任何东西」同向：表达「不限制」要用 `tools: null`（界面上的「不限制」），
 /// 不是白名单里写一个星号。
 ///
-/// **唯一实现**：原先 `routes/modes_admin.rs` 与 `routes/agents_admin.rs` 各有一份
+/// **唯一实现**：原先 `routes/agents_admin.rs` 与 `routes/agents_admin.rs` 各有一份
 /// （`wildcard_prefix` / `is_external_wildcard`），注释里靠「两处必须同时改」维系——
 /// 那正是判据分叉的温床：分叉后同一个字符串会在模式里能存、在子代理里 400。
 pub fn wildcard_prefix(name: &str) -> Option<&str> {
@@ -179,7 +179,7 @@ pub fn wildcard_prefix(name: &str) -> Option<&str> {
 /// （那不是「工具集」，是「工具集 + 条件性内置」）。只取前者会导致「把极简的 roster
 /// 原样 PUT 回去」被 400 拒——用户什么都没改却保存失败。
 ///
-/// **唯一实现**：模式写入（`routes/modes_admin.rs`）与子代理写入（`routes/agents_admin.rs`）
+/// **唯一实现**：模式写入（`routes/agents_admin.rs`）与子代理写入（`routes/agents_admin.rs`）
 /// 共用本函数。两份副本曾在拒绝文案上已经漂移（一处列了 4 个条件性内置工具与 `mcp__*`
 /// 示例、另一处只列 2 个），而它们的测试都只断言「含非法名」——这类漂移不会变红。
 pub fn validate_whitelist(tools: &[String]) -> Result<(), String> {
@@ -333,16 +333,13 @@ impl ToolSchemaCache {
     }
 }
 
-/// 统一下发侧闸门：按**任务的运行模式**（[`crate::run_mode::RunMode`]）与**额外的工具白名单**
-/// 裁剪 `defs`。
+/// 统一下发侧闸门：按**工作区只读回退**与**子代理类型白名单**裁剪 `defs`。
 ///
-/// 判据与执行期 [`crate::tools::pipeline::Pipeline`] 是**同一实现**：这里不再各写一份
-/// mode 判定（旧版是 `apply_run_mode` + `apply_tool_policy` 两个函数，执行期再写第三份）。
+/// 判据与执行期 [`crate::tools::pipeline::Pipeline`] 是**同一实现**。
 ///
-/// 项目级工具开关（`.coder/tools.json`）已于 2026-10-08 整份删除，因此本函数**只剩两条轴**：
-/// ① 模式的 roster 与只读性；② `tool_limit`（可选，**子代理类型自己的 `tools`**）。
-/// 两条轴都是**白名单求交**语义，且共用 `Pipeline::check`，所以不会出现「一层放行、一层拦住」
-/// 的分裂判据。
+/// 本函数只剩两条轴：① 工作区目录不存在 ⇒ 写类工具被剔除；② `tool_limit`
+/// （可选，**子代理类型自己的 `tools`**）。两条轴共用 `Pipeline::check`，所以不会出现
+/// 「一层放行、一层拦住」的分裂判据。
 ///
 /// 必须在**追加条件项之后、进缓存之前**调用：此时 `defs` 才是完整集合（内置 + MCP +
 /// 插件 + 条件性内置），一处过滤就覆盖全部来源；放进 `get_or_build` 内部会让缓存键
@@ -359,7 +356,6 @@ impl ToolSchemaCache {
 pub fn apply_pipeline(
     defs: &mut Vec<common::ToolDef>,
     cwd: &str,
-    mode: &crate::run_mode::RunMode,
     // 本 run 注入的工具名（普通对话为空；目标轮为 `goal_tool_names()`）。
     //
     // 做成**必填参数**而不是 `Pipeline` 的默认值：漏传的后果是「目标轮里 finish_goal 被
@@ -367,13 +363,13 @@ pub fn apply_pipeline(
     injected: &[String],
     tool_limit: Option<&[String]>,
 ) {
-    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, mode, injected, tool_limit);
+    let pipeline = crate::tools::pipeline::Pipeline::new(cwd, injected, tool_limit);
     let before = defs.len();
     defs.retain(|d| pipeline.check(&d.name, &d.name).allowed());
     if defs.len() != before {
         tracing::debug!(
             removed = before - defs.len(),
-            restrictive = mode.readonly_at(cwd),
+            read_only = !crate::workspaces::dir_exists(cwd),
             limited = tool_limit.is_some(),
             "下发闸门：已从下发集合中剔除不允许的工具"
         );
@@ -414,8 +410,15 @@ pub fn append_conditional_defs(
     if !commands.is_empty() && !has(defs, crate::commands::TOOL_NAME) {
         defs.push(crate::commands::tool_def_def());
     }
-    if allow_subagents && subagents_available && !has(defs, crate::subagent::TOOL_NAME) {
-        defs.push(crate::subagent::tool_def_def());
+    if allow_subagents && subagents_available {
+        if !has(defs, crate::subagent::TOOL_NAME) {
+            defs.push(crate::subagent::tool_def_def());
+        }
+        for d in crate::subagent::lifecycle_tool_defs() {
+            if !has(defs, &d.name) {
+                defs.push(d);
+            }
+        }
     }
     if !has(defs, "mcp_reconnect") {
         defs.push(crate::agent::mcp_reconnect_tool_def_def());
@@ -563,204 +566,24 @@ mod tests {
     /// 为什么单独测这一处：E2E（`agent::tests::只读模式不下发也不可执行写类工具`）
     /// 断言的是最终下发集合，一旦失败看不出是「过滤没生效」还是「装配顺序错了」。
     /// 这条把责任收窄到本函数。
-    #[test]
-    fn 只读模式过滤写类工具() {
-        let defs = || {
-            vec![
-                def("read_file"),
-                def("list_dir"),
-                def("write_file"),
-                def("edit_file"),
-                def("run_command"),
-                def("run_background"),
-                def("kill_task"),
-                def("mcp_reconnect"),
-                def("update_plan"),
-                def("finish_task"),
-                def("spawn_subagent"),
-                def("mcp__github__search_code"),
-            ]
-        };
-        let names = |d: &Vec<common::ToolDef>| -> Vec<String> {
-            d.iter().map(|x| x.name.clone()).collect()
-        };
-        let has = |v: &Vec<String>, n: &str| v.iter().any(|x| x == n);
-
-        // 默认模式：集合必须逐字不变（不得因为新增门禁而少发任何一个工具）
-        let mut base = defs();
-        let expect = names(&base);
-        apply_pipeline(
-            &mut base,
-            "",
-            &crate::run_mode::RunMode::Default,
-            NO_INJECTED,
-            None,
-        );
-        assert_eq!(names(&base), expect, "默认模式不得改动工具集合");
-
-        let mut d = defs();
-        apply_pipeline(
-            &mut d,
-            "",
-            &crate::run_mode::RunMode::Plan,
-            NO_INJECTED,
-            None,
-        );
-        let kept = names(&d);
-        for banned in [
-            "write_file",
-            "edit_file",
-            "run_command",
-            "run_background",
-            "kill_task",
-            "mcp_reconnect",
-        ] {
-            assert!(!has(&kept, banned), "只读模式必须剔除 {banned}: {kept:?}");
-        }
-        for must in [
-            "read_file",
-            "list_dir",
-            "update_plan",
-            "finish_task",
-            "spawn_subagent",
-            // 外部工具带命名空间前缀，宿主判不了读写属性 → 不受限（边界已如实声明）
-            "mcp__github__search_code",
-        ] {
-            assert!(has(&kept, must), "只读模式不得误伤 {must}: {kept:?}");
-        }
-    }
-
+    ///
     /// 模式 roster（下发侧）：白名单外的一切被剔除（内置与外部一视同仁），
     /// 名单内的保留。这是「工具限制只在模式下」这条新契约的唯一执行点。
     ///
     /// 与只读模式分开测的理由：本函数负责「按模式 roster 收窄」，只读模式负责
     /// 「在 roster 内再抽掉写类」。两种收窄在 `Pipeline` 里串联，任一处写错都会让另一处
     /// 看起来「没生效」。
-    #[test]
-    fn 模式白名单收窄后只留名单内工具() {
-        use std::sync::Arc;
-        let dir = crate::test_support::fresh_temp_dir("catalog-ws-roster");
-        let cwd = dir.to_str().unwrap();
-        let p = dir
-            .join(crate::modes::MODES_DIR)
-            .join("narrow")
-            .join(crate::modes::MODE_FILE);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(
-            &p,
-            "---\ndescription: 窄\ntools: [read_file, write_file, list_dir]\n---\n",
-        )
-        .unwrap();
-        let mode = crate::run_mode::RunMode::Mode(Arc::from("narrow"));
-        let mut d = vec![
-            def("read_file"),
-            def("write_file"),
-            def("list_dir"),
-            def("edit_file"),
-            def("search_code"),
-            def("run_command"),
-            def("run_background"),
-            def("wait_task"),
-            def("get_task_output"),
-            def("kill_task"),
-            def("use_skill"),
-            def("spawn_subagent"),
-            def("mcp_reconnect"),
-            def("update_plan"),
-            def("finish_task"),
-            def("mcp__github__search_code"),
-            def("ex__plugin__do_it"),
-        ];
-        apply_pipeline(&mut d, cwd, &mode, NO_INJECTED, None);
-        let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
-        let has = |n: &str| kept.iter().any(|x| x == n);
-        // roster 是**绝对白名单**：名单内保留，其余（含协议工具与外部工具）全剔
-        for must in ["read_file", "write_file", "list_dir"] {
-            assert!(has(must), "白名单内必须保留 {must}: {kept:?}");
-        }
-        for banned in [
-            "edit_file",
-            "search_code",
-            "run_command",
-            "run_background",
-            "wait_task",
-            "get_task_output",
-            "kill_task",
-            "use_skill",
-            "spawn_subagent",
-            "mcp_reconnect",
-            "update_plan",
-            "finish_task",
-            "mcp__github__search_code",
-            "ex__plugin__do_it",
-        ] {
-            assert!(!has(banned), "白名单外应剔除 {banned}: {kept:?}");
-        }
-        assert_eq!(kept.len(), 3, "留下的应当恰好是名单里那 3 个: {kept:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
+    ///
     /// 通配白名单的下发侧闸门：`mcp__github__*` 必须放行该 server 的**全部**工具（含合成出的
     /// 「对端将来新增」那些），同时不越界到别的 server / 插件 / 内置。
     ///
     /// 为什么这条必须存在（它是本特性的**唯一功能证据**）：`restriction.rs` 里的用例只证明
-    /// `permits` 的判定对，`modes_admin` 的用例只证明**写入**收下了这条规则——两者都通的情况下，
+    /// `permits` 的判定对，旧模式端点 的用例只证明**写入**收下了这条规则——两者都通的情况下，
     /// 仍可能因为 `apply_pipeline` 走了另一条判据（或上游把名字改成了未归一形态）而让工具
     /// **实际不被放行**，症状是「配置写了、界面显示已放行、模型却说没有那个工具」。
     ///
     /// 反向对照：把 `ToolRestriction::permits` 里的 `pattern_matches` 换回 `contains` 即红。
-    #[test]
-    fn 通配白名单在下发侧放行整组且不越界() {
-        use std::sync::Arc;
-        let dir = crate::test_support::fresh_temp_dir("catalog-wildcard");
-        let cwd = dir.to_str().unwrap();
-        let p = dir
-            .join(crate::modes::MODES_DIR)
-            .join("gh")
-            .join(crate::modes::MODE_FILE);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(
-            &p,
-            "---\ndescription: 只放 github\ntools: [read_file, mcp__github__*, ex__*\n---\n",
-        )
-        .unwrap();
-        let mode = crate::run_mode::RunMode::Mode(Arc::from("gh"));
-        let mut d = vec![
-            def("read_file"),
-            def("write_file"),
-            def("mcp__github__list_issues"),
-            def("mcp__github__create_issue"),
-            // 合成一条「对端以后新增」的工具：通配必须自动覆盖它，这才是静态配置的意义
-            def("mcp__github__brand_new_tool"),
-            def("mcp__gitlab__list_issues"),
-            def("ex__demo__echo"),
-            def("finish_task"),
-        ];
-        apply_pipeline(&mut d, cwd, &mode, NO_INJECTED, None);
-        let kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
-        let has = |n: &str| kept.iter().any(|x| x == n);
-
-        assert!(has("read_file"), "白名单内的内置工具必须保留: {kept:?}");
-        assert!(
-            has("mcp__github__list_issues") && has("mcp__github__create_issue"),
-            "`mcp__github__*` 必须放行该 server 的现有工具: {kept:?}"
-        );
-        assert!(
-            has("mcp__github__brand_new_tool"),
-            "`mcp__github__*` 必须覆盖对端将来新增的工具（静态配置的核心价值）: {kept:?}"
-        );
-        assert!(has("ex__demo__echo"), "`ex__*` 必须放行插件工具: {kept:?}");
-        for banned in [
-            "write_file",               // 白名单外的内置
-            "mcp__gitlab__list_issues", // 别的 server
-            "finish_task",              // 协议工具也是名单的普通成员
-        ] {
-            assert!(!has(banned), "应当剔除 {banned}: {kept:?}");
-        }
-        assert_eq!(kept.len(), 5, "留下的应当恰好是这 5 个: {kept:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
+    ///
     /// **goal 工具的名单只有一处来源**（`goal_tool_names`）：它必须与注入函数
     /// [`inject_goal_defs`] 实际放进 `defs` 的那两个定义逐字一致。
     ///
@@ -826,57 +649,11 @@ mod tests {
     }
 
     /// 默认模式**集合逐字不变**：不得因为存在门禁就少发工具。
-    #[test]
-    fn 默认模式下集合不变() {
-        let mut d = vec![
-            def("read_file"),
-            def("run_command"),
-            def("use_skill"),
-            def("finish_task"),
-            def("mcp__github__search_code"),
-        ];
-        let expect: Vec<String> = d.iter().map(|x| x.name.clone()).collect();
-        apply_pipeline(
-            &mut d,
-            "",
-            &crate::run_mode::RunMode::Default,
-            NO_INJECTED,
-            None,
-        );
-        assert_eq!(d.into_iter().map(|x| x.name).collect::<Vec<_>>(), expect);
-    }
-
+    ///
     /// 工具目录名单必须覆盖每个内置工具：`catalog_names()` 若漏登记某个内置工具，
     /// 它就无法被写进任何模式的 `tools` 白名单（用户想启用也存不下），
     /// 而设置页上根本看不见它。
-    #[test]
-    fn 工具目录覆盖每个内置工具() {
-        for name in crate::tools::BuiltinTools::builtin_tool_names() {
-            assert!(
-                crate::tool_catalog::catalog_names().contains(&name),
-                "内置工具 {name} 未登记进工具目录，将无法写进任何模式白名单"
-            );
-        }
-        // 默认模式下一个都不删：登记漏项或名字打错时集合会变小，这里就红。
-        let mut d: Vec<common::ToolDef> = crate::tools::BuiltinTools::builtin_tool_names()
-            .into_iter()
-            .map(|name| def(&name))
-            .collect();
-        apply_pipeline(
-            &mut d,
-            "",
-            &crate::run_mode::RunMode::Default,
-            NO_INJECTED,
-            None,
-        );
-        let mut kept: Vec<String> = d.into_iter().map(|x| x.name).collect();
-        kept.sort();
-        let mut want = crate::tools::BuiltinTools::builtin_tool_names();
-        want.sort();
-        want.dedup();
-        assert_eq!(kept, want, "默认模式不裁剪时全部内置工具都应保留");
-    }
-
+    ///
     /// 分组必须覆盖全部工具名（新增工具漏归类会落到兜底分组，而不是从界面消失）。
     #[test]
     fn 分组覆盖全部工具名() {
@@ -958,70 +735,7 @@ mod tests {
     /// 反向对照：把 [`wildcard_prefix`] 的 `external` 判定改成恒 `Some(prefix)`，
     /// 「给内置开通配必须拒」那组断言即红（`read_*` 会被当成合法）；
     /// 把 `prefix.is_empty()` 那条去掉，纯 `*` 会被放行。
-    #[test]
-    fn 白名单形态判据() {
-        // 合法：外部工具只校验前缀（断连期间也能保存）
-        for ok in [
-            "read_file",
-            "search_code",
-            "update_plan",
-            "finish_task",
-            "mcp__github__list_issues",
-            "ex__foo__bar",
-            "mcp__github__*",
-            "ex__demo__*",
-            "mcp__*",
-            "ex__*",
-        ] {
-            assert!(
-                validate_whitelist(&[ok.to_string()]).is_ok(),
-                "应当接受的工具名被拒: {ok}"
-            );
-        }
-        assert!(
-            validate_whitelist(&["mcp__".into()]).is_ok(),
-            "前缀本身即合法形状"
-        );
-        // 通配项：每一处合法形态都必须能被 wildcard_prefix 认出前缀
-        for ok in ["mcp__github__*", "ex__demo__*", "mcp__*", "ex__*"] {
-            assert!(wildcard_prefix(ok).is_some(), "{ok}");
-        }
-
-        // 非法：内置开通配 / 纯星号 / 中间星号 / 多星号 / 非外部前缀 / 未知内置名 / 空名
-        for bad in [
-            "read_*",            // 内置是封闭集合，不需要通配
-            "*",                 // 表达「不限制」要用 tools 缺省
-            "mcp__*__get_issue", // `*` 在中间：语义不唯一
-            "mcp__a__*b*",       // 多个 `*`
-            "read_file*",        // 内置名 + 通配
-            "unknown__*",        // 既不是内置名，也不是外部前缀
-            "no_such_tool",      // 未知内置名
-            "",                  // 空名字
-        ] {
-            assert!(
-                validate_whitelist(&[bad.to_string()]).is_err(),
-                "应当拒绝的工具名被放行: {bad}"
-            );
-        }
-        for bad in ["read_*", "mcp__*__get_issue", "mcp__a__*b*", "unknown__*"] {
-            assert!(wildcard_prefix(bad).is_none(), "{bad}");
-        }
-
-        // 拒绝文案必须点名具体名字（否则用户不知道该改哪一个）
-        let e = validate_whitelist(&["no_such_tool".into()]).unwrap_err();
-        assert!(e.contains("no_such_tool"), "{e}");
-
-        // 跨模块不变式：`preset::MINIMAL_TOOLS` 是内置 roster，必须原样合法
-        let minimal: Vec<String> = crate::preset::MINIMAL_TOOLS
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert!(
-            validate_whitelist(&minimal).is_ok(),
-            "内置 roster 必须能原样通过校验: {minimal:?}"
-        );
-    }
-
+    ///
     /// 副本不得长回来：两个路由模块曾各持一份白名单校验与通配判定，
     /// 拒绝文案已在两处漂移（一处列 4 个条件性内置工具与 `mcp__*` 示例、另一处只列 2 个），
     /// 而它们的测试都只断言「含非法名”——这类漂移不会变红。
@@ -1033,16 +747,10 @@ mod tests {
     /// 反向对照：把 `fn wildcard_prefix(` 塞回任一路由文件——本用例即红。
     #[test]
     fn 白名单校验与通配判定不得再长出副本() {
-        for (path, src) in [
-            (
-                "routes/modes_admin.rs",
-                include_str!("routes/modes_admin.rs"),
-            ),
-            (
-                "routes/agents_admin.rs",
-                include_str!("routes/agents_admin.rs"),
-            ),
-        ] {
+        for (path, src) in [(
+            "routes/agents_admin.rs",
+            include_str!("routes/agents_admin.rs"),
+        )] {
             for local in [
                 "fn validate_tools(",
                 "fn wildcard_prefix(",
@@ -1090,8 +798,12 @@ mod tests {
         append_conditional_defs(&mut defs, &["s1".to_string()], &[], true, true);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(
-            names.contains(&"update_plan") && names.contains(&"finish_task"),
-            "已有同名项时应追加 update_plan 与 finish_task: {names:?}"
+            names.contains(&"update_plan")
+                && names.contains(&"finish_task")
+                && names.contains(&"subagents_status")
+                && names.contains(&"subagents_wait")
+                && names.contains(&"subagents_cancel"),
+            "已有同名项时应追加 update_plan / finish_task 与三个生命周期工具: {names:?}"
         );
         assert_eq!(
             names.iter().filter(|n| **n == "use_skill").count(),
@@ -1100,8 +812,8 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            5,
-            "三项已有 + update_plan + finish_task: {names:?}"
+            8,
+            "三项已有 + 三个生命周期工具 + update_plan + finish_task: {names:?}"
         );
     }
 

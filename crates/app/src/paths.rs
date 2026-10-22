@@ -10,7 +10,6 @@
 //! <数据目录>/mcp.json     MCP server 全局配置
 //! <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
 //! <数据目录>/agents/      子代理类型目录（每个类型一个 .md）
-//! <数据目录>/modes/       运行模式定义目录（容器布局：每个模式一个 <名>/mode.md；项目级 .coder/modes/ 覆盖同名）
 //! <数据目录>/rules/       全局规则（与工作区 .coder/rules/ 同一套 frontmatter，项目级同名覆盖它）
 //! <数据目录>/memory/      全局记忆库（跨工作区的事实缓存；只注入介绍行，正文按需 read_file）
 //! <数据目录>/autopilot/   无人值守产物
@@ -24,7 +23,6 @@
 //! <项目根>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局）
 //! <项目根>/.coder/rules/            项目级规则
 //! <项目根>/.coder/memory/           工作区记忆（**可能每会话重建**，见 `crate::memory`）
-//! <项目根>/.coder/modes/            项目级模式定义（容器布局 <名>/mode.md，覆盖同名全局）
 //! <项目根>/.coder/agents/           项目级子代理类型（每个类型一个 .md，不覆盖内置名）
 //! ```
 //!
@@ -162,14 +160,6 @@ pub fn rules_dir() -> PathBuf {
 /// 本目录是**跨工作区**那一层（这台机器的通用事实与结论）。
 pub fn memory_dir() -> PathBuf {
     data_dir().join("memory")
-}
-
-/// 全局模式定义目录（`<数据目录>/modes`）。
-///
-/// 与 [`agents_dir`] 同构：数据目录下的独立子目录，使「这台机器上所有工作区共用」的
-/// 运行模式有一处固定落点。项目级 `<工作区>/.coder/modes/` 优先级更高（覆盖同名全局模式）。
-pub fn modes_dir() -> PathBuf {
-    data_dir().join("modes")
 }
 
 /// 内置规则的**落盘目录**（`<数据目录>/builtin-rules`）。

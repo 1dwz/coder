@@ -40,13 +40,13 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 层 | 目录/文件 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
 | 进程装配 | `main.rs`、`state.rs`、`paths.rs` | 启动顺序、常驻任务、共享状态、路径解析 | 不含业务判定 |
-| HTTP 面 | `routes/`（按关心点分：`runs`、`files`、`mcp_plugins`、模式定义读写、`tool_registry`、`tasks`、`respond`） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| HTTP 面 | `routes/`（按关心点分：`runs`、`files`、`mcp_plugins`、`prompt`、`tool_registry`、`tasks`、`respond`） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/` | 活跃注册表、事件出口、轮次循环、压缩 | 不解析 HTTP |
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`agents.rs` | 能做什么 | 不管权限（权限在 `pipeline`） |
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
-| 能力门禁 | `run_mode.rs`、`modes.rs`、`tools/pipeline.rs` | **能不能做** | 不实现工具本身 |
+| 能力门禁 | `tools/pipeline.rs`、`agents.rs` | **能不能做**（工作区只读回退 + 子代理类型白名单） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `system_prompt.rs`、`prompt_render.rs`、`rules/`、`resources/prompt|rules/` | 模型看到什么 | 模型见 `.coder/rules/系统指令构建.md`；system = 该模式的完整提示词（模板文件 `include_str!` 内嵌）+ AGENTS.md + 规则 + 记忆索引 |
+| 提示词 | `identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`rules/`、`resources/prompt|rules/` | 模型看到什么 | 主 agent 只有一条装配路径：`.coder/system.md`（整份替换）或内置 `resources/prompt/system.md`，再追加 `.coder/append_system.md`，最后经 `prompt_render::fill` 补 AGENTS.md/规则/记忆索引；子代理用类型指令 |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
@@ -60,17 +60,15 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 
 ### 3.1 提交（同步、极短）
 
-`POST /api/chat` → `validate_input`（正文/图片上限）→ 校验会话存在 → 解析 `mode`
-（非法值 **400**，不静默降级）→ `RunManager::create_with_mode` → `db::create_run_if_idle`
+`POST /api/chat` → `validate_input`（正文/图片上限）→ 校验会话存在 →（残留的 `mode`
+字段**400**，不静默降级）→ `RunManager::create_with_images` → `db::create_run_if_idle`
 （**单事务**内「检查活跃 + 插入」，外加部分唯一索引 `idx_runs_one_active` 兜底并发）
 → `agent::spawn_run` → 返回 **202**。
 
-`create_with_mode` 里还有一处易漏的判定：**工作区目录不存在 ⇒ 强制只读**，在此刻经
-`RunMode::parse(mode).effective(&cwd)` 落进 `runs.mode`。为什么必须**同时**在创建时落库：
-此后读这一列的有队列出队、重启恢复、子代理继承与界面标记，它们都不会回头看目录还在不在。
-只判创建时也会漏掉「排队中被删」「重启要续跑的旧 run」，所以 `run_exec` 每轮用
-`CapabilitySnapshot`（两次 `metadata`，不读盘）再确认一次——创建时与执行时**两处都要**，
-判据同一份（`RunMode::effective`）。
+**工作区目录不存在 ⇒ 只读**不再落库：执行期 `run_exec` 每轮用 `CapabilitySnapshot`
+（两次 `metadata`，不读盘）确认目录存在性，工具门禁 [`crate::tools::pipeline::Pipeline`]
+按同一份 `dir_exists` 拒绝写类工具；因此队列出队、重启恢复、子代理都读到同一份实时事实，
+不存在「创建时冻结的能力快照」。
 
 ### 3.2 后台执行（`agent::spawn_run` → `run_dispatch` → `run_exec`）
 
@@ -83,7 +81,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
   消息 → 恢复「重启前未消费的补入输入」→ 调 `run_exec` → `finalize_run` 收尾。
 - **`run_exec`** 是轮次循环。每轮大致：自动压缩检查 → 取消检查 → 在**轮边界**注入运行中
   补入的输入（绝不插进工具轮中间，那会插进 assistant(tool_calls) 与 tool 结果之间、破坏
-  配对）→ 用 `CapabilitySnapshot` 重确认能力边界（模式定义/工作区变了就重建下发集合，
+  配对）→ 用 `CapabilitySnapshot` 重确认能力边界（工作区变了就重建下发集合，
   见 §3.1）→ 调 LLM 流式 → 有工具调用则 `execute_tool_round`，否则走「空轮/正文收尾」判定。
 - **收尾边界也是轮边界**（`inject_before_finish!`）：模型在某一轮声明收尾
   （`finish_task` / `finish_goal` / 追问后按正文收尾）时，若 inbox 里还有**尚未注入**的补入
@@ -110,11 +108,11 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 
 **门禁只有一处判据**：`tools/pipeline.rs::Pipeline::check`，装配期（决定下发哪些工具）
 与执行期（决定放不放行）**共用**它。历史事故是两处各写一份，留下「不下发但照样执行」
-的旁路且不报错。判据只有两层：任务级（运行模式的 roster / 只读性）与子代理类型白名单。
+的旁路且不报错。判据只有两层：工作区只读回退（目录不存在时拒绝写类）与子代理类型白名单。
 
 **本函数不含任何工具特例**。与 goal 相关的那几个名字（`finish_goal` / `get_goal_status` /
 `submit_goal_draft`）不在白名单的管辖范围内：它们不进 `catalog_names()`，也就不可能出现在
-模式或子代理类型的 `tools` 里；装配时由 `tool_catalog::inject_goal_defs` 在**过滤之后**按
+子代理类型的 `tools` 里；装配时由 `tool_catalog::inject_goal_defs` 在**过滤之后**按
 `goal::GoalRound` 直接放进集合。历史：2026-10-19 之前这里有一个
 `self.goal_active && is_goal_tool(canonical)` 的早退例外，那等于给白名单开了一个隐式后门，
 且把「追加先于过滤」这一顺序变成了没写下来的契约（追加的名字被 roster 静默裁掉，只能靠
@@ -148,7 +146,7 @@ run 就让位»），提前推进会让新任务被静默跳过，表现是「�
 与 `cancelled`（显式放弃）区分——两者都取消当前轮 run，但 `cancel` 先落终态再发取消信号，
 `supervise` 只认 `status='active'` 的目标，因此不会把放弃误写成暂停。目标工具由
 `tool_catalog::inject_goal_defs(defs, round)` 在**白名单过滤之后**注入，`Pipeline` 里没有任何
-goal 特例——完成出口是协议动作而不是「能力」，用 `minimal` 等收窄模式开启目标时也能正常收尾，
+goal 特例——完成出口是协议动作而不是「能力」，开启目标时也能正常收尾，
 但不需要给白名单开后门。提问超时按上下文分流（`goal::ask_timeout_secs`）。
 
 ---
@@ -184,8 +182,8 @@ goal 特例——完成出口是协议动作而不是「能力」，用 `minimal
 
 反向的约定同样重要——**每请求/每任务**创建、不进 `AppState` 的东西：
 `RunSink`（每 run 一个事件出口）、`ToolContext`（每工具调用的带外上下文）、
-`messages`/`msg_ids`（每 run 的上下文序列）、`mode`（每工具轮重新解析，
-模式的 `tools` 白名单变更立即生效）。
+`messages`/`msg_ids`（每 run 的上下文序列）、`CapabilitySnapshot`（每工具轮重新确认
+工作区存在性与 MCP 代次，变更立即生效）。
 
 `RunManager` 与三个取 sink 的函数语义不同，**不要混用**：
 
@@ -272,8 +270,8 @@ runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 �
   （循环依赖）。因此 `TaskManager` 只暴露 `set_finish_hook`，由 `bootstrap` 在 `AppState`
   建好后把 `background_inject::deliver` 登记进去。未登记时终态不注入（单测 / 未接入路径）。
 - **投递两条路**（判据唯一：当前有没有活跃 run）：有 → `RunManager::request_input`，
-  并入当前轮上下文；无 → **先落 `kind='background_task'` 的消息**，再 `create_with_mode`
-  + `spawn_run` 开新一轮（模式沿用 `sessions.mode`，只读会话仍只读）。
+  并入当前轮上下文；无 → **先落 `kind='background_task'` 的消息**，再 `create_with_images`
+  + `spawn_run` 开新一轮（工作区缺失时执行期仍强制只读）。
   先落消息是刻意的：建 run 可能失败，先建 run 会让那些失败路径上的结果**永久消失**。
   落消息后用 `set_run_user_message` 回填，`run_exec` 据此**幂等跳过**再插一遍。
 - **kind 必须跟随输入**（不得硬编码 `input`）：`run_inputs.kind` 与 `PendingInput.kind`
@@ -313,10 +311,10 @@ runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 �
 `model_catalog.json`（models.dev 模型目录缓存，整体覆盖写）。
 
 **项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`rules/`、
-`memory/`、`agents/`、`modes/`。宿主不再读取任何身份 / 追加指令文件；项目级要求走
-`AGENTS.md` 或 `rules/`，角色替换走自定义模式。
+`memory/`、`agents/`。项目级 system 定制只走 `.coder/system.md` + `.coder/append_system.md`；
+其余要求走 `AGENTS.md` 或 `rules/`。
 
-**按会话 cwd 解析**是一条纪律：规则/记忆/子代理/MCP/模式都以**当前会话的
+**按会话 cwd 解析**是一条纪律：规则/记忆/子代理/MCP 都以**当前会话的
 cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `main.rs` 启动时加载成单例，
 它实际上就是全局级，换目录开会话时会被完全忽略。`CODER_PROJECT_DIR` 是显式覆盖，
 存在时上述解析对所有会话固定同一根（这是它的语义，不是 bug）。
@@ -327,8 +325,8 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 
 | 想做的事 | 落点 | 别忘了 |
 | --- | --- | --- |
-| 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `run_mode.rs::MUTATING_TOOLS` 分类（有测试守着）、前端 `TOOL_META`；**写类工具还要接 `tools/sandbox.rs::check_write_target`**（可选的写路径约束，唯一判定点，缺了它该工具就绕过 `write_sandbox`） |
-| 加一种运行模式 | `modes.rs::builtin` 声明 + `RunMode` 解析（想只给宿主用就标 `internal`） | roster 是白名单，协议工具必须显式列入；每个模式都要有一段**完整的**系统提示词（`resources/prompt/mode/<名>.md`，有测试守着不重复） |
+| 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `tools/pipeline.rs::MUTATING_TOOLS` 分类（有测试守着）、前端 `TOOL_META`；**写类工具还要接 `tools/sandbox.rs::check_write_target`**（可选的写路径约束，唯一判定点，缺了它该工具就绕过 `write_sandbox`） |
+| 改主 agent 的系统提示词 | 项目级 `.coder/system.md` + `.coder/append_system.md`；内置模板 `resources/prompt/system.md` | `system.md` 是**整份替换**，省略占位符时宿主补 `{{env}}` / `{{project_context}}`；`append_system.md` 恒在末尾 |
 | 加一种子代理类型 | 工作区 `.coder/agents/*.md` | 面向用户的做法见 [`USAGE-agents.md`](./USAGE-agents.md) |
 | 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |
 | 加一个 MCP server / 插件 | 配置文件，热重载自动接管 | 两条轴各自独立解析，写错一条不影响另一条 |
@@ -348,7 +346,7 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 
 | 模块 | 承担 |
 | --- | --- |
-| `composer.jsx` | 输入区：待发送附件、@/斜杠命令补全弹层（含 `/goal`）、Goal 输入模式、输入框、底部按钮行（压缩/模式/模型/插入/排队/停止/发送） |
+| `composer.jsx` | 输入区：待发送附件、@/斜杠命令补全弹层（含 `/goal`）、Goal 输入模式、输入框、底部按钮行（压缩/模型/插入/排队/停止/发送） |
 | `threadPane.jsx` | 消息流（历史 + 本轮实时 blocks 的接续）、只读/工作区缺失标记、撤销条、目标条、压缩说明、待执行队列 |
 | `dialogs.jsx` | 新建任务与内置文件夹选择器两个对话框（纯展示层） |
 | `goalCard.jsx` | 目标条（编辑/停止/删除/展开）/ 修改目标模态 / 目标报告，以及 `goalCard.jsx::GoalSection` 这个唯一装配处 |

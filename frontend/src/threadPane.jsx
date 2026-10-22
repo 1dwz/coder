@@ -30,7 +30,7 @@ function isInjectedUserMessage(m) {
 
 export function ThreadPane({
   current, busy, messages, decorated, blocks, bottomRef,
-  phaseActive, activeEmpty, planActive, wsMissing, retry, goalRetryMax,
+  phaseActive, activeEmpty, wsMissing, retry, goalRetryMax,
   undoInfo, undoOpen, setUndoOpen, setUndoInfo, undoNote, handleUndoChanges,
   goalCtl, compact, setCompact,
   queue, queueEdit, setQueueEdit, saveQueueEdit, beginQueueEdit, handleUnqueue,
@@ -122,11 +122,6 @@ export function ThreadPane({
   {/* 底部固定阶段状态条：仅当活跃气泡为空时显示（有文字流出自动隐去）。
       重试读数整条传下去（不是算好的文案）：倒计时要逐秒推进，由 `WorkChip` 自己推。 */}
   <WorkChip phase={phaseActive} visible={activeEmpty} retry={retry} />
-  {/* 只读回合的常驻标记：与 WorkChip 不同，它在整段回合里都在（文字流出后仍需
-      让人确认「这一条不会改我的文件」）。来源是 run.mode，不是输入框开关。 */}
-  {planActive && (
-    <div className="plan-flag">🔒 只读回退 — 本任务只查证、给方案，不写文件也不执行命令</div>
-  )}
   {/* 工作区目录已不存在：这条比只读标记更基础——它解释**为什么**只读，
       并且是会话级事实（不随回合开始/结束变化），所以放在只读标记之外单独常驻。
       单独说一句「只读」不够：用户会去设置里找那个开关，而这件事他关不掉。 */}
@@ -242,9 +237,6 @@ export function ThreadPane({
         {queue.items.map((q, i) => (
           <div className="qb-item" key={q.id}>
             <span className="qb-idx">{i + 1}</span>
-            {q.mode === 'plan' && (
-              <span className="qb-mode" title="该任务以只读模式执行：只查不改">只读</span>
-            )}
             {queueEdit?.id === q.id ? (
               /* 行内编辑：Enter 保存 · Shift+Enter 换行 · Esc 取消。
                  用 textarea 而不是 input —— 任务正文常常是多行的（列表、代码片段），

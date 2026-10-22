@@ -116,6 +116,34 @@ export function SettingsGoal({ settings, setSettings, putSettingsNow }) {
                 范围 1–64，默认 8。<b>保存后立即生效</b>，不必重启；调低不会打断在跑的子代理，
                 只会让新的排队。调大前先看设置页「存储」里的实际占用。
               </p>
+
+              <label>子代理：最大嵌套深度</label>
+              <input
+                type="number"
+                min={1}
+                max={3}
+                value={settings.subagent_max_depth ?? 2}
+                onChange={(e) => setSettings({ ...settings, subagent_max_depth: e.target.value === '' ? '' : Number(e.target.value) })}
+                onBlur={(e) => putSettingsNow({ subagent_max_depth: e.target.value === '' ? 2 : Number(e.target.value) })}
+              />
+              <p className="hint">
+                主 agent 派出的子代理深度为 1，孙代理为 2。默认 2（主 → 组长 → 工人）；
+                设为 1 即禁止子代理再派生。范围 1–3，保存后对新的派发生效。
+              </p>
+
+              <label>子代理：单根委派预算</label>
+              <input
+                type="number"
+                min={1}
+                max={200}
+                value={settings.subagent_max_runs_per_root ?? 50}
+                onChange={(e) => setSettings({ ...settings, subagent_max_runs_per_root: e.target.value === '' ? '' : Number(e.target.value) })}
+                onBlur={(e) => putSettingsNow({ subagent_max_runs_per_root: e.target.value === '' ? 50 : Number(e.target.value) })}
+              />
+              <p className="hint">
+                一棵委派树（同一个根子代理）最多创建多少个子代理 run，默认 50，范围 1–200。
+                用于防止层级委派把资源放大；超过预算的新派发会被拒绝。
+              </p>
             </div>
   )
 }

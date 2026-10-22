@@ -256,13 +256,6 @@ pub struct Session {
     pub id: String,
     pub cwd: String,
     pub title: String,
-    /// **会话级锁定模式**（[`crate::run_mode::RunMode`] 的字面值）：会话首次提交任务时写入，
-    /// 此后该会话所有轮次都用它。`None` = 尚未提交过（模式仍可选）/ 默认全能力。
-    ///
-    /// 与 `runs.mode` 的关系：`runs.mode` 是**单条任务**的模式快照（恢复/子代理继承读它），
-    /// `sessions.mode` 是**会话**的锁定值（创建新 run 时用它覆盖请求里的模式）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -358,15 +351,6 @@ pub struct Run {
     pub id: String,
     pub session_id: String,
     pub user_content: String,
-    /// 运行模式（[`crate::run_mode::RunMode`] 的 DB 表示）：`None` = 默认全能力，
-    /// `Some("plan")` = 只读。由 `/api/chat` 一次性写入，恢复与子代理派发都从这里读回。
-    /// `alias = "role"` 是早期接口字面量，保留以免旧客户端 JSON 解析失败。
-    #[serde(
-        rename = "mode",
-        alias = "role",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub mode: Option<String>,
     /// 本次任务 user 消息附带的图片（JSON 数组 `[{"mime":..,"data":..}]`）；None = 无图。
     /// 与 `user_content` 一起用于幂等插入 user 消息（重启恢复时从本列还原）。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -390,8 +374,8 @@ pub struct Run {
 /// `Db::create_run`（测试用）与 `Db::create_run_if_idle`（生产路径）必须用**逐字相同**
 /// 的列清单与值绑定，否则两条路径产出的行会在列语义上分叉。
 const INSERT_RUN_SQL: &str =
-    "INSERT INTO runs(id, session_id, user_content, mode, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
-     VALUES(?1,?2,?3,?4,?5,NULL,'pending',NULL,NULL,?6,?6,NULL)";
+    "INSERT INTO runs(id, session_id, user_content, images, user_message_id, status, phase, error, created_at, updated_at, finished_at)
+     VALUES(?1,?2,?3,?4,NULL,'pending',NULL,NULL,?5,?5,NULL)";
 
 impl Run {
     /// 一条刚插入、尚未开始的 run（内存视图，字段须与 [`INSERT_RUN_SQL`] 写入的列一致）。
@@ -399,7 +383,6 @@ impl Run {
         id: String,
         session_id: &str,
         user_content: &str,
-        mode: Option<String>,
         images: Option<&str>,
         ts: String,
     ) -> Self {
@@ -407,7 +390,6 @@ impl Run {
             id,
             session_id: session_id.into(),
             user_content: user_content.into(),
-            mode,
             images: images.map(String::from),
             user_message_id: None,
             status: "pending".into(),
@@ -418,16 +400,6 @@ impl Run {
             finished_at: None,
         }
     }
-}
-
-/// 归一化 `mode` 参数：去空白后为空则视为未指定（存 NULL）。
-///
-/// 两条创建路径必须同口径：否则空串会被当成「有 mode」落库，读取时又因 `Option` 语义
-/// 不可区分，导致行为取决于走哪条路径。
-fn normalize_mode(mode: Option<&str>) -> Option<String> {
-    mode.map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(str::to_string)
 }
 
 /// 侧栏运行标记（联查最新 run 的摘要）。
@@ -480,28 +452,19 @@ pub struct QueuedRun {
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub images: Option<String>,
-    /// 运行模式（`runs.mode` 的同义列）。`None` = 默认全能力。
-    ///
-    /// 为什么队列必须带着它：出队时用 `create_with_mode(.., next.mode, ..)` 落成 run，
-    /// 少了这一列就等于「只读模式排队的任务，真正跑起来变成全能力」——静默扩大权限。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
     pub created_at: String,
 }
 
 /// 把 `run_queue` 的一行映射成 [`QueuedRun`]。
 ///
-/// **列顺序必须与各查询的 `SELECT` 列表一致**（`id, session_id, content, images, mode, created_at`）：
-/// 出队 / 单条读取 / 列表三处曾各写一份同样的闭包，任一处列序写错都不会报错，
-/// 只会让该路径读出**错位**的字段（`mode` 与 `created_at` 互换这类）。
+/// **列顺序必须与各查询的 `SELECT` 列表一致**（`id, session_id, content, images, created_at`）。
 fn queued_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedRun> {
     Ok(QueuedRun {
         id: r.get(0)?,
         session_id: r.get(1)?,
         content: r.get(2)?,
         images: r.get(3)?,
-        mode: r.get(4)?,
-        created_at: r.get(5)?,
+        created_at: r.get(4)?,
     })
 }
 
@@ -752,8 +715,6 @@ impl Db {
             id,
             cwd: cwd.into(),
             title,
-            // 新模式会话尚未提交任务：`mode = NULL` = 模式仍可选。
-            mode: None,
             created_at: ts.clone(),
             updated_at: ts,
         })
@@ -761,64 +722,18 @@ impl Db {
 
     pub fn get_session(&self, id: &str) -> anyhow::Result<Option<Session>> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, cwd, title, mode, created_at, updated_at FROM sessions WHERE id=?1",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT id, cwd, title, created_at, updated_at FROM sessions WHERE id=?1")?;
         let mut rows = stmt.query_map([id], |r| {
             Ok(Session {
                 id: r.get(0)?,
                 cwd: r.get(1)?,
                 title: r.get(2)?,
-                mode: r.get(3)?,
-                created_at: r.get(4)?,
-                updated_at: r.get(5)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
             })
         })?;
         Ok(rows.next().transpose()?)
-    }
-
-    /// 读会话的模式锁定状态：`(是否已锁定, 锁定的模式字面值)`。会话不存在返回 `None`。
-    ///
-    /// 「已锁定」不能由 `mode IS NULL` 推断：`NULL` 既表示「未锁定」也表示
-    /// 「锁定为默认全能力」，必须读 `mode_locked` 列（见 [`Db::lock_session_mode`]）。
-    pub fn session_mode_lock(&self, id: &str) -> anyhow::Result<Option<(bool, Option<String>)>> {
-        let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT mode_locked, mode FROM sessions WHERE id=?1")?;
-        let mut rows = stmt.query_map([id], |r| {
-            Ok((r.get::<_, i64>(0)? != 0, r.get::<_, Option<String>>(1)?))
-        })?;
-        Ok(rows.next().transpose()?)
-    }
-
-    /// **原子地**把会话的模式锁定为 `mode`（`None` = 锁成默认全能力）。
-    ///
-    /// 只在**尚未锁定**（`mode IS NULL`）时写入，返回锁定后的权威值。
-    /// 单条 SQL 完成「条件更新 + 回读」，因此并发的两个首个任务不会写出两个不同的锁定值——
-    /// 「先查后写」在两次 `/api/chat` 并发时会各自看到 NULL 并双双写入（后写覆盖先写）。
-    ///
-    /// 返回 `None` 表示会话不存在。
-    pub fn lock_session_mode(
-        &self,
-        id: &str,
-        mode: Option<&str>,
-    ) -> anyhow::Result<Option<Option<String>>> {
-        let conn = self.lock()?;
-        // 只在未锁定时写入：`COALESCE` 保不住「显式锁成 Default（NULL）」这一情形，
-        // 故用一个哨兵列语义——写入 `mode` 列的**非 NULL 哨兵**不能表达「锁成默认」，
-        // 因此这里改用两列表意：`mode` 存字面值，`mode_locked` 存是否已锁定。
-        let changed = conn.execute(
-            "UPDATE sessions SET mode=?2, mode_locked=1, updated_at=?3 \
-             WHERE id=?1 AND mode_locked=0",
-            rusqlite::params![id, mode, crate::clock::now_rfc3339()],
-        )?;
-        let mut stmt = conn.prepare("SELECT mode FROM sessions WHERE id=?1")?;
-        let mut rows = stmt.query_map([id], |r| r.get::<_, Option<String>>(0))?;
-        let current = match rows.next() {
-            Some(v) => v?,
-            None => return Ok(None),
-        };
-        tracing::debug!(session = %id, changed, "会话模式锁定结果");
-        Ok(Some(current))
     }
 
     /// 删除会话（含级联清理）。
@@ -924,17 +839,16 @@ impl Db {
         &self,
         session_id: &str,
         user_content: &str,
-        mode: Option<&str>,
+        _legacy_mode: Option<&str>,
         images: Option<&str>,
     ) -> anyhow::Result<Run> {
         let id = make_run_id();
         let ts = crate::clock::now_rfc3339();
-        let mode = normalize_mode(mode);
         self.lock()?.execute(
             INSERT_RUN_SQL,
-            rusqlite::params![id, session_id, user_content, mode, images, ts],
+            rusqlite::params![id, session_id, user_content, images, ts],
         )?;
-        Ok(Run::pending(id, session_id, user_content, mode, images, ts))
+        Ok(Run::pending(id, session_id, user_content, images, ts))
     }
 
     pub fn get_run(&self, id: &str) -> anyhow::Result<Option<Run>> {
@@ -1092,7 +1006,7 @@ impl Db {
             ""
         };
         let sql = format!(
-            "SELECT s.id, s.cwd, s.title, s.mode, s.created_at, s.updated_at,
+            "SELECT s.id, s.cwd, s.title, s.created_at, s.updated_at,
                     r.id, r.status, r.phase
              FROM sessions s
              LEFT JOIN runs r ON r.id = (
@@ -1109,15 +1023,14 @@ impl Db {
                 id: r.get(0)?,
                 cwd: r.get(1)?,
                 title: r.get(2)?,
-                mode: r.get(3)?,
-                created_at: r.get(4)?,
-                updated_at: r.get(5)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
             };
-            let brief = match r.get::<_, Option<String>>(6)? {
+            let brief = match r.get::<_, Option<String>>(5)? {
                 Some(id) => Some(RunBrief {
                     id,
-                    status: r.get(7)?,
-                    phase: r.get(8)?,
+                    status: r.get(6)?,
+                    phase: r.get(7)?,
                 }),
                 None => None,
             };
@@ -1413,7 +1326,7 @@ impl Db {
 
     /// 原子「检查活跃 run + 创建新 run」（单事务），并发提交时最多一个成功。
     ///
-    /// 语义与 [`crate::runs::RunManager::create_with_mode`] 的应用层检查一致，但把
+    /// 语义与 [`crate::runs::RunManager::create`] 的应用层检查一致，但把
     /// check-then-insert 收进同一事务，消除两个并发 `/api/chat` 双双通过检查、
     /// 为同一会话创建两个 pending run 的竞态。部分唯一索引 `idx_runs_one_active`
     /// 作为最后一道防线（即便逻辑回归也不会插入第二个活跃 run）。
@@ -1423,12 +1336,11 @@ impl Db {
         &self,
         session_id: &str,
         user_content: &str,
-        mode: Option<&str>,
+        _legacy_mode: Option<&str>,
         images: Option<&str>,
     ) -> anyhow::Result<Run> {
         let id = make_run_id();
         let ts = crate::clock::now_rfc3339();
-        let mode_owned = normalize_mode(mode);
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         // 事务内检查：与索引同条件（pending/running 视为活跃）
@@ -1445,17 +1357,10 @@ impl Db {
         }
         tx.execute(
             INSERT_RUN_SQL,
-            rusqlite::params![id, session_id, user_content, mode_owned, images, ts],
+            rusqlite::params![id, session_id, user_content, images, ts],
         )?;
         tx.commit()?;
-        Ok(Run::pending(
-            id,
-            session_id,
-            user_content,
-            mode_owned,
-            images,
-            ts,
-        ))
+        Ok(Run::pending(id, session_id, user_content, images, ts))
     }
 
     /// 事件重放：run_id 且 id > after_id，按 id 升序。
@@ -1641,7 +1546,7 @@ impl Db {
         session_id: &str,
         content: &str,
         images: Option<&str>,
-        mode: Option<&str>,
+        _legacy_mode: Option<&str>,
     ) -> anyhow::Result<QueuedRun> {
         let ts = crate::clock::now_rfc3339();
         let conn = self.lock()?;
@@ -1658,15 +1563,14 @@ impl Db {
             .into());
         }
         conn.execute(
-            "INSERT INTO run_queue(session_id, content, images, mode, created_at) VALUES(?1,?2,?3,?4,?5)",
-            rusqlite::params![session_id, content, images, mode, ts],
+            "INSERT INTO run_queue(session_id, content, images, created_at) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![session_id, content, images, ts],
         )?;
         Ok(QueuedRun {
             id: conn.last_insert_rowid(),
             session_id: session_id.into(),
             content: content.into(),
             images: images.map(String::from),
-            mode: mode.map(String::from),
             created_at: ts,
         })
     }
@@ -1677,7 +1581,7 @@ impl Db {
         let tx = conn.transaction()?;
         let row: Option<QueuedRun> = tx
             .query_row(
-                "SELECT id, session_id, content, images, mode, created_at FROM run_queue
+                "SELECT id, session_id, content, images, created_at FROM run_queue
                  WHERE session_id=?1 ORDER BY id LIMIT 1",
                 [session_id],
                 queued_run_row,
@@ -1694,7 +1598,7 @@ impl Db {
     pub fn get_queued_run(&self, id: i64) -> anyhow::Result<Option<QueuedRun>> {
         self.lock().and_then(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, session_id, content, images, mode, created_at FROM run_queue WHERE id=?1",
+                "SELECT id, session_id, content, images, created_at FROM run_queue WHERE id=?1",
             )?;
             let mut rows = stmt.query_map([id], queued_run_row)?;
             Ok(rows.next().transpose()?)
@@ -1711,11 +1615,8 @@ impl Db {
 
     /// 修改一条排队输入的**正文**（用户在执行前编辑待执行任务）。
     ///
-    /// **只更新 `content`**，`images` 与 `mode` 原样保留：
-    /// - `images` 是用户已经选定的附件，一次文字编辑不该把它丢掉；
-    /// - `mode`（`plan` = 只读）是**权限语义**。若编辑顺带把它重置，就等于给出一个
-    ///   「改一次错别字即静默扩权」的入口 —— 那正是 `QueuedRun::mode` 这一列要防的事
-    ///   （见其字段文档与 `routes::runs::update_queue`）。需要换模式时请撤销后重新排队。
+    /// **只更新 `content`**，`images` 原样保留：
+    /// 用户已经选定的附件，一次文字编辑不该把它丢掉。
     ///
     /// 返回是否确有该条目。返回 `false` 时**什么都没写**：条目要么已被出队（出队是
     /// 「取出即删除」的原子动作，此刻它已经变成 run），要么已被用户撤销，
@@ -1732,7 +1633,7 @@ impl Db {
     pub fn list_queued_runs(&self, session_id: &str) -> anyhow::Result<Vec<QueuedRun>> {
         self.lock().and_then(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, session_id, content, images, mode, created_at FROM run_queue
+                "SELECT id, session_id, content, images, created_at FROM run_queue
                  WHERE session_id=?1 ORDER BY id",
             )?;
             let it = stmt.query_map([session_id], queued_run_row)?;
@@ -2195,7 +2096,7 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
 ///
 /// 三处查询（按 id / 会话最新 / 待恢复）共用同一份列清单：此前各自硬编码一遍，
 /// 增列时漏改一处就会让 `row_to_run` 读到错位的列。
-const RUN_COLUMNS: &str = "id, session_id, user_content, mode, images, user_message_id, \
+const RUN_COLUMNS: &str = "id, session_id, user_content, images, user_message_id, \
                            status, phase, error, created_at, updated_at, finished_at";
 
 /// run_inputs 行 → RunInput 结构（列序与所有 SELECT 一致）。
@@ -2218,15 +2119,14 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         id: r.get(0)?,
         session_id: r.get(1)?,
         user_content: r.get(2)?,
-        mode: r.get(3)?,
-        images: r.get(4)?,
-        user_message_id: r.get(5)?,
-        status: r.get(6)?,
-        phase: r.get(7)?,
-        error: r.get(8)?,
-        created_at: r.get(9)?,
-        updated_at: r.get(10)?,
-        finished_at: r.get(11)?,
+        images: r.get(3)?,
+        user_message_id: r.get(4)?,
+        status: r.get(5)?,
+        phase: r.get(6)?,
+        error: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+        finished_at: r.get(10)?,
     })
 }
 
@@ -2533,6 +2433,8 @@ fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             id TEXT PRIMARY KEY,
             cwd TEXT NOT NULL,
             title TEXT NOT NULL DEFAULT '',
+            -- 模式系统已删除：这两列只作为历史兼容的**死列**保留（不读不写），
+            -- 不删是为了 exe 回滚到旧版本时仍能读到同构的 schema。
             mode TEXT,
             mode_locked INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
@@ -2579,8 +2481,8 @@ fn create_schema(conn: &Connection) -> anyhow::Result<()> {
             id TEXT PRIMARY KEY,
             session_id TEXT NOT NULL,
             user_content TEXT NOT NULL,
-            mode TEXT,
             images TEXT,
+            mode TEXT,
             user_message_id INTEGER,
             status TEXT NOT NULL,
             phase TEXT,
@@ -2671,12 +2573,12 @@ fn create_indexes(conn: &Connection) -> anyhow::Result<()> {
 /// 1. `messages` 表可能缺列（早期建表批没有 token/压缩/图片/种类列）——缺什么补什么，
 ///    列序与 [`row_to_message`] 一致（一律追加到末尾）。SQLite 无
 ///    `ADD COLUMN IF NOT EXISTS`，用 `duplicate column name` 错误识别「已存在」。
-/// 2. `runs.role` 是被 `mode` 取代后的死列（`mode` 已回填完毕），删除以消除每次
-///    查询多读一列的无效开销；`idx_messages_session` 与 `idx_messages_visible`
-///    前缀重复，删除以消除每条消息插入时的冗余索引维护。
+/// 2. `runs.role` 是早期版本遗留的死列，删除以消除每次查询多读一列的无效开销；
+///    `idx_messages_session` 与 `idx_messages_visible` 前缀重复，删除以消除每条消息插入时的
+///    冗余索引维护。模式系统删除后，`runs.mode` / `sessions.mode` / `run_queue.mode`
+///    也在这里一并删除。
 ///
-/// `runs.mode` 的回填同样在此完成（旧库只有 `role` 时把值搬过去），保证删除 `role`
-/// 不丢数据。
+/// `runs.role` 的回填不再需要：`role` 是比 `mode` 更早的字面值，单系统后两者都不存在。
 fn migrate_legacy_schema(conn: &Connection) -> anyhow::Result<()> {
     // — messages：补齐权威 schema 里存在、而旧库可能缺失的列 —
     // 整数列（token 统计 + 压缩替换指针）
@@ -2715,33 +2617,24 @@ fn migrate_legacy_schema(conn: &Connection) -> anyhow::Result<()> {
         tracing::info!(count = backfilled, "模式归位：为既有工具图片补上 kind 标记");
     }
 
-    // — runs：`mode` 取代 `role` —
-    // 1) 补 mode 列（新库已含 → 忽略 duplicate）
-    add_column_if_missing(conn, "runs", "mode TEXT")?;
-    // 2) 若还存在旧 role 列，先把值回填到 mode（仅补 NULL，不覆盖已有值 → 幂等且不丢数据）
-    if column_exists(conn, "runs", "role")? {
-        conn.execute_batch("UPDATE runs SET mode = role WHERE mode IS NULL AND role IS NOT NULL;")?;
-    }
-    // 3) 补 images 列，随后删除废弃的 role 列
+    // — runs：删除废弃的 role 列；单系统改造后 mode 列也一并删除 —
     add_column_if_missing(conn, "runs", "images TEXT")?;
     if column_exists(conn, "runs", "role")? {
         conn.execute_batch("ALTER TABLE runs DROP COLUMN role;")?;
-        tracing::info!("数据库迁移：已删除废弃列 runs.role（其值已回填到 runs.mode）");
+        tracing::info!("数据库迁移：已删除废弃列 runs.role");
     }
 
-    // — sessions：补会话级模式锁定列（`mode` 字面值 + `mode_locked` 是否已锁定）—
-    //
-    // 两列分开是刻意的：`mode = NULL` 既可能表示「未锁定」也可能表示「锁定为默认全能力」，
-    // 用一个 `mode` 列无法区分二者。老库补列后 `mode_locked` 默认 0 → 既有会话仍可自由选模式
-    // （与历史行为一致：老会话从未锁定过）。
-    add_column_if_missing(conn, "sessions", "mode TEXT")?;
-    add_column_if_missing(conn, "sessions", "mode_locked INTEGER NOT NULL DEFAULT 0")?;
-
-    // — run_queue：补 `mode` 列（排队的任务也要带上运行模式）—
-    // 队列行出队时会落成 runs 行；若队列不带 mode，用户以只读模式排队的任务会在真正
-    // 执行时被静默升级成全能力（`create_with_mode(.., None, ..)`）。
-    // 老库的残留行 mode 为 NULL → 按默认模式，与历史行为一致。
-    add_column_if_missing(conn, "run_queue", "mode TEXT")?;
+    // — 单系统：四列模式遗留保留为**死列**（不读不写、不删）—
+    // 不删的理由是 exe 回滚：旧二进制仍会 SELECT 这些列，删了会让回滚直接查库失败。
+    // 值只可能是历史模式名 / 0，新代码永不写入；schema 清理留到后续独立改动。
+    for (table, col) in [
+        ("runs", "mode TEXT"),
+        ("sessions", "mode TEXT"),
+        ("sessions", "mode_locked INTEGER NOT NULL DEFAULT 0"),
+        ("run_queue", "mode TEXT"),
+    ] {
+        add_column_if_missing(conn, table, col)?;
+    }
 
     // — run_inputs：补 `kind` 列（补入来源的标记）—
     //

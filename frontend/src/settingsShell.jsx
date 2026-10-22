@@ -13,7 +13,7 @@
 export function SettingsShell({
   closeSettings, settingsQuery, setSettingsQuery, navGroups, settingsTab, setSettingsTab,
   navBadge, tabInfo,
-  startAddModel, refreshPlugins, startAddPlugin, refreshMcp, loadModes, current, modeBusy,
+  startAddModel, refreshPlugins, startAddPlugin, refreshMcp, current,
   refreshHealth,
   children,
 }) {
@@ -81,11 +81,6 @@ export function SettingsShell({
               )}
               {settingsTab === 'mcp' && (
                 <button className="btn small" onClick={refreshMcp} title="重新读取连接状态">刷新</button>
-              )}
-              {settingsTab === 'modes' && (
-                <button className="btn small" disabled={modeBusy === 'load' || !current?.cwd}
-                  onClick={() => loadModes(current?.cwd || '')}
-                  title="重新读取该工作区的 .coder/modes/ 目录">刷新</button>
               )}
               {settingsTab === 'storage' && (
                 <button className="btn small" onClick={refreshHealth}>刷新</button>

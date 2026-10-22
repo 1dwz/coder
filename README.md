@@ -47,7 +47,8 @@ crates/app/src/
                                build_system_prompt、事件类型 chat_event、压缩 compaction
   system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / lazy MCP / 可用命令 / 工作区不存在）
   prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 替换 + 缺失段补齐
-  resources/                   内置模板：prompt/mode|agent/*.md（每模式/类型完整提示词）、
+  resources/                   内置模板：prompt/system.md（主 agent 默认 system）+
+                               prompt/agent/*.md（每个子代理类型的完整提示词）、
                                rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取），
                                均 include_str! 编译期内嵌
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
@@ -56,8 +57,9 @@ crates/app/src/
   runs/ db/                    任务生命周期（RunManager / RunSink）与 SQLite 存储、恢复查询
   routes/                      HTTP 面（含 runs / sessions / settings / tools / health 等）
   health/                      /api/health 的真实读数（探针失败即 503，不硬编码）
-  tools/ tool_catalog.rs run_mode.rs modes.rs   内置工具分发；schema 缓存与装配；模式定义与
-                               进缓存前的门禁（roster 白名单 + 只读模式，下发/执行共用一处判据）
+  tools/ tool_catalog.rs        内置工具分发；schema 缓存与装配；下发/执行共用一处门禁
+                               （工作区只读回退 + 子代理类型白名单）
+  identity.rs                  主 agent 的 .coder/system.md / append_system.md 读取
   commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引
   agents.rs skills.rs subagent/   内置两类子代理（general/explore）与自定义；技能；派发、记录与恢复
@@ -74,6 +76,8 @@ crates/app/src/
                                按天轮转、按 LOG_KEEP_DAYS 由周期维护删除（磁盘有界）
   （各模块的 #[cfg(test)] mod tests 与 test_support.rs 为测试脚手架）
 
+e2e/                           独立验收：fake-llm.mjs（记录真实请求的假网关）+
+                               single-mode.e2e.ps1（单系统 / 异步 / 层级 / worktree / 取消）
 frontend/                      React 前端（JS/JSX，**没有编译期标识符检查**）
   src/                         界面与纯逻辑，同名 *.test.mjs / *.e2e.mjs 与之并排
                                （设置页两个分区共用的作用域件：settingsScope.jsx 控件 +
@@ -86,7 +90,8 @@ docs/                          面向人的文档；索引与分层职责见 doc
 .coder/rules/                  规则（祈使句，每轮注入）
 .coder/memory/                 跨会话事实缓存（提示词里只注入介绍行，正文按需读）；archive/ 存历史转录
 .coder/agents/                 本仓自定义子代理类型（如 reviewer）
-.coder/modes/                  本仓自定义运行模式（项目级；全局层在数据目录 modes/）
+.coder/system.md               项目级主 agent system（整份替换内置模板）
+.coder/append_system.md        追加在 system 末尾（只作用于主 agent）
 ```
 
 `target/`、`dist/`、`.tmp/`、`node_modules/`、`*.db` 均由 `.gitignore` 排除，不要提交。

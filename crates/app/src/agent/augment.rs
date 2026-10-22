@@ -34,37 +34,21 @@ pub(crate) fn is_skill_token(name: &str) -> bool {
 /// 不传它（只看全局目录）会让 `skills: [a]` 这种白名单模式被 `/b` 直接绕过——
 /// 用户看到的清单里没有 `b`，却能通过斜杠命令把它整篇注入提示词。
 ///
-/// 生产路径一律用 [`augment_with_mode`]（同名技能与命令需要 mode 才能过闸）；
-/// 本函数是「不关心命令」的兼容入口，保留给只验技能判据的用例与调用点。
-#[cfg(test)]
-pub(super) fn augment_user_content(
-    scope: &crate::skills::Scope,
-    cwd: &str,
-    content: &str,
-) -> String {
-    augment(scope, None, cwd, content)
-}
-
-/// 带运行模式的版本：在技能之外还解析 `/命令名`（人机双入口里的**人的入口**）。
+/// 生产路径与兼容入口共用这一个函数：解析 `@文件`、`/技能名` 与 `/命令名`。
 ///
-/// 单独一个函数（而不是往 [`augment_user_content`] 加参数）是因为它有一个调用点拿不到 mode
-/// （`/技能名` 的既有测试与兼容路径），而命令必须拿到 mode 才能过闸。
-pub(crate) fn augment_with_mode(
+/// `scope` 是本轮生效的技能作用域：`/技能名` 只能命中**本轮真正可用的**技能。
+/// 不传它（只看全局目录）会让收窄后的作用域被 `/b` 直接绕过——用户看到的清单里没有 `b`，
+/// 却能通过斜杠命令把它整篇注入提示词。
+pub(crate) fn augment_user_content(
     scope: &crate::skills::Scope,
-    mode: &crate::run_mode::RunMode,
     cwd: &str,
     content: &str,
 ) -> String {
-    augment(scope, Some(mode), cwd, content)
+    augment(scope, cwd, content)
 }
 
-/// [`augment_with_mode`] / [`augment_user_content`] 的共同实现体。
-fn augment(
-    scope: &crate::skills::Scope,
-    mode: Option<&crate::run_mode::RunMode>,
-    cwd: &str,
-    content: &str,
-) -> String {
+/// [`augment_user_content`] 的实现体。
+fn augment(scope: &crate::skills::Scope, cwd: &str, content: &str) -> String {
     let mut extra = String::new();
     let mut rest = content;
 
@@ -81,9 +65,10 @@ fn augment(
             // 而命令里有一批是宿主随附件；用户放一份同名技能，意图就是「用我这份」）。
             // 命令的清单段里会写明这一点，不存在「悄悄换了一个」的歧义：模型看到的是实际注入的内容。
             let skill_hit = crate::skills::load_body_in_scope(scope, name);
-            let command_hit = match (skill_hit.is_none(), mode) {
-                (true, Some(m)) => crate::commands::resolve(cwd, m, name),
-                _ => None,
+            let command_hit = if skill_hit.is_none() {
+                crate::commands::resolve(cwd, name)
+            } else {
+                None
             };
             match (skill_hit, command_hit) {
                 (Some(body), _) => {

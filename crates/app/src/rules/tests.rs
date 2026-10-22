@@ -132,10 +132,10 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
     assert!(out.contains("## 工作区规则"));
     // index 内置规则（写法指南）只给介绍行 + 可直接读取的落盘路径；正文不得进提示词
     assert!(
-        out.contains("如何写模式"),
+        out.contains("如何写子代理"),
         "index 内置规则要有介绍行: {out}"
     );
-    assert!(out.contains("how-to-write-mode.md"), "介绍行要带读取路径");
+    assert!(out.contains("how-to-write-agent.md"), "介绍行要带读取路径");
     assert!(
         !out.contains("read_only"),
         "index 规则正文不得展开（应留在落盘副本里按需读取）"
@@ -169,7 +169,6 @@ fn materialize_builtin_rules_writes_readable_copies() {
         "engineering-facts",
         "tool-discipline",
         "rule-maintenance",
-        "how-to-write-mode",
         "how-to-write-agent",
     ] {
         let p = crate::paths::builtin_rules_dir().join(format!("{stem}.md"));
@@ -182,13 +181,13 @@ fn materialize_builtin_rules_writes_readable_copies() {
     // Rule.source 就是落盘路径——提示词里给模型的读取路径必须能真的读到全文
     let guide = builtin()
         .into_iter()
-        .find(|r| r.name == "如何写模式")
+        .find(|r| r.name == "如何写子代理")
         .unwrap();
     let text = std::fs::read_to_string(&guide.source).expect("source 路径必须可读");
-    assert!(text.contains("# 如何写模式"), "读到的应是该规则全文");
+    assert!(text.contains("# 如何写子代理"), "读到的应是该规则全文");
 
     // 幂等：再落一次不报错、数量一致
-    assert_eq!(materialize_builtin_rules(), 6);
+    assert_eq!(materialize_builtin_rules(), 5);
 
     match prev {
         Some(v) => std::env::set_var("CODER_DATA_DIR", v),
@@ -242,7 +241,7 @@ fn rule_frontmatter_fields_and_defaults() {
 #[test]
 fn builtin_rules_inject_by_frontmatter_and_agents_keeps_literal() {
     let bi = builtin();
-    assert_eq!(bi.len(), 6);
+    assert_eq!(bi.len(), 5);
     assert!(bi.iter().all(|r| r.is_builtin()));
     assert!(
         bi.iter()
@@ -260,17 +259,16 @@ fn builtin_rules_inject_by_frontmatter_and_agents_keeps_literal() {
     for full in ["行事准则", "工程事实", "工具调用纪律", "规则与记忆维护"] {
         assert_eq!(by_name(full).inject, RuleInject::Full, "{full} 应全量注入");
     }
-    for index in ["如何写模式", "如何写子代理"] {
-        assert_eq!(
-            by_name(index).inject,
-            RuleInject::Index,
-            "{index} 应只注入介绍"
-        );
-        assert!(
-            by_name(index).source.ends_with(".md"),
-            "{index} 的 source 必须是落盘读取路径（模型按它 read_file）"
-        );
-    }
+    let index = "如何写子代理";
+    assert_eq!(
+        by_name(index).inject,
+        RuleInject::Index,
+        "{index} 应只注入介绍"
+    );
+    assert!(
+        by_name(index).source.ends_with(".md"),
+        "{index} 的 source 必须是落盘读取路径（模型按它 read_file）"
+    );
 
     // AGENTS.md 若以 `---` 开头，也**不**当作 frontmatter（整份进正文）
     let dir = std::env::temp_dir().join("coder-rules-agents-fm");

@@ -15,13 +15,8 @@ import { validateGoalInput, validateGoalEdit } from './goalCard.js'
 
 /// `currentIdRef` / `sessionEpochRef` 由宿主持有（它们也在别处用）；
 /// `onSessionsChanged` = 刷新侧栏会话列表（目标的「运行中」标记）；
-/// `onError` = 宿主的错误出口（与其它请求同一条提示链路）；
-/// `currentMode` = **取当下要提交的模式**（返回 `undefined` = 不指定，由后端按锁定值/默认算）。
-///   为什么用函数而不是值：模式选择器是**受控**的，`modeSel` 随用户操作变；
-///   传值会在 hook 首次渲染时捕获一份旧值（与 `currentCwdRef` 同一类陷阱）。
-///   **不许省略**：不传它会回落到默认全能力，于是「用 /goal 会强制切成默认 mode」
-///   （2026-10-15 用户报的缺陷，首轮 run 的 system 与之后的锁定值都被错误地定成默认）。
-export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onError, currentMode }) {
+/// `onError` = 宿主的错误出口（与其它请求同一条提示链路）。
+export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onError }) {
   const [goal, setGoal] = useState(null)
   const [owner, setOwner] = useState(null)              // 归属判据：发起方会话 id
   const [stopping, setStopping] = useState(false)
@@ -70,14 +65,11 @@ export function useGoal({ currentIdRef, sessionEpochRef, onSessionsChanged, onEr
     if (!v.ok) { onError?.(new Error(v.error)); return false }
     const myEpoch = sessionEpochRef.current
     try {
-      // 带上用户当前选的模式（与会话锁定同一口径）：goal 首轮也是一次任务提交，
-      // 不传 = 后端按默认全能力处理 + 把会话锁成它——正是用户报的「用 goal 被强制切成默认 mode」。
-      const mode = typeof currentMode === 'function' ? currentMode() : undefined
       // 只带后端认识的字段（本地预览用的 url 等不该进请求体），与 `composeSubmitContent` 同口径。
       const imgs = Array.isArray(images)
         ? images.map(({ mime, data }) => ({ mime, data }))
         : undefined
-      const g = await startGoal(sid, v.objective, mode, imgs)
+      const g = await startGoal(sid, v.objective, imgs)
       if (sessionEpochRef.current !== myEpoch) return true   // 期间切走了：后端已开启，只是不在本视图挂状态
       setGoal(g)
       setOwner(sid)

@@ -2,8 +2,8 @@
 //! 多个限制**求交**。
 //!
 //! 与「全局工具表」的分工：注册表回答「进程里有哪些工具」，本类型回答「**这个作用域**
-//! 看得见其中哪些」。coder 的作用域是**一次任务/会话**（`runs.mode` 一整列），
-//! 因此它由 [`crate::run_mode::RunMode::restriction_at`] 构造，被
+//! 看得见其中哪些」。单系统之后唯一的作用域是**子代理类型自己的 `tools`**，
+//! 由 [`crate::agents::Agent::restriction`] 构造，被
 //! [`crate::tools::pipeline::Pipeline`] 在**下发期与执行期共用**。
 //!
 //! 为什么要有它（而不是继续用 `matches!(name, "write_file" | ...)`）：
@@ -33,8 +33,7 @@ pub const WILDCARD_SUFFIX: char = '*';
 ///
 /// **空前缀（纯 `*`）不匹配任何东西**：`*` 表达的不是「更精确地限制」而是「取消白名单」，
 /// 那用 `tools` 键缺失表达即可（界面上的「不限制」）。让它生效会让「白名单 1 项」与实际
-/// 「全放行」静默分叉；这里的收敛方向是**更严**（全拒），与 [`crate::run_mode::RunMode`]
-/// 「解析不到就少给能力」同一取向。
+/// 「全放行」静默分叉；这里的收敛方向是**更严**（全拒）。
 pub fn pattern_matches(pattern: &str, name: &str) -> bool {
     match pattern.strip_suffix(WILDCARD_SUFFIX) {
         Some(prefix) => !prefix.is_empty() && name.starts_with(prefix),
@@ -72,11 +71,12 @@ impl ToolRestriction {
         }
     }
 
-    /// 该名字是否被本限制放行。
+    /// 该名字是否被本限制放行（单系统后仅测试使用）。
     ///
     /// 两侧都按 [`pattern_matches`] 判定：`allow` 里任一项覆盖即通过，`deny` 里任一项覆盖即拒绝
     /// （deny 压过 allow）。通配在两侧语法相同，因为「只许 `mcp__github__*`」与
     /// 「禁掉 `mcp__github__*`」是同一件事的两面。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn permits(&self, name: &str) -> bool {
         if let Some(allow) = &self.allow {
             if !allow.iter().any(|p| pattern_matches(p, name)) {
@@ -91,8 +91,10 @@ impl ToolRestriction {
         true
     }
 
-    /// 逐项（`deny` 并集）展开：把 `deny` 并入本限制。用于「先按预设 allow，再按模式 deny」。
-    /// 项同样支持 [`pattern_matches`] 的前缀规则（只读模式按精确内置名 deny，通配留给模式自定义）。
+    /// 逐项（`deny` 并集）展开：把 `deny` 并入本限制（单系统后仅测试使用）。
+    ///
+    /// 项同样支持 [`pattern_matches`] 的前缀规则。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn and_deny<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -209,10 +211,10 @@ mod tests {
     }
 
     /// 只读模式的 deny 是**精确内置名**，不得把 `mcp__*` 这类外部工具一并误伤——
-    /// 边界已在 `run_mode` 如实声明（宿主判不了远端只读性），实现必须与声明的边界一致。
+    /// 边界已在 只读门禁 如实声明（宿主判不了远端只读性），实现必须与声明的边界一致。
     #[test]
     fn 只读deny精确名不误伤外部工具() {
-        let r = ToolRestriction::open().and_deny(crate::run_mode::MUTATING_TOOLS.to_vec());
+        let r = ToolRestriction::open().and_deny(crate::tools::pipeline::MUTATING_TOOLS.to_vec());
         assert!(!r.permits("write_file"));
         assert!(!r.permits("run_command"));
         assert!(

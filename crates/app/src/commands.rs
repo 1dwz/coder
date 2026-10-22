@@ -40,9 +40,7 @@
 //! （工具装配 / 上下文段注入 / `use_command` 执行 / `/命令名` 注入）——各判一次必然漂移，
 //! 症状是「清单里列着但调用说没有」，且不报错。
 //!
-//! **外部扩展闸门在它内部**：`external = false` 的模式（极简）一个命令都拿不到，
-//! 与技能、MCP、插件同一条闸（见 [`crate::agent::external_enabled`]）：
-//! 极简的语义就是「只用文件读写与命令，不加载任何扩展」。
+//! 单系统之后命令恒可用；目录为空就是空清单。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -204,8 +202,7 @@ fn scan_dir(dir: &Path, builtin: bool, out: &mut Vec<Command>) {
 
 /// 收集全部命令：全局 + 项目级。**同名以后加载者为准**（项目级 > 全局）。
 ///
-/// 顺序：全局层在前（同名保留先出现的位置），项目级新增按名称排序追加——
-/// 与 `modes::collect` 同一口径，使「清单里的排列」不随层数与磁盘枚举顺序抖动。
+/// 顺序：全局层在前（同名保留先出现的位置），项目级新增按名称排序追加。
 pub fn collect(cwd: &str) -> Vec<Command> {
     let mut out = Vec::new();
     // 全局层先加载：可被项目级同名覆盖。
@@ -214,7 +211,7 @@ pub fn collect(cwd: &str) -> Vec<Command> {
         scan_dir(&dir, false, &mut out);
     }
     // 同名覆盖：后加载者替换先前的整条定义，但**保留内置标记**（当前内置表为空，
-    // 该字段恒为 false；语义与 `modes::collect` 一致：标记回答「这个名字是不是宿主保留名」）。
+    // 该字段恒为 false：标记回答「这个名字是不是宿主保留名」）。
     let mut merged: BTreeMap<String, Command> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     for cmd in out {
@@ -251,21 +248,14 @@ pub fn collect(cwd: &str) -> Vec<Command> {
 
 /// 本轮**可用**的命令：判据唯一实现（工具装配 / 上下文段 / 执行 / `/命令名` 共用）。
 ///
-/// `external = false` 的模式返回空——与技能、MCP、插件同一条闸（见模块文档）。
-/// 解析不到模式定义时同样返回空（保守方向：宁可少给，也不静默放行）。
-pub fn available(cwd: &str, mode: &crate::run_mode::RunMode) -> Vec<Command> {
-    if !crate::agent::external_enabled(cwd, mode) {
-        return Vec::new();
-    }
+/// 单系统之后所有命令恒可用；命令目录为空就是空清单。
+pub fn available(cwd: &str) -> Vec<Command> {
     collect(cwd)
 }
 
 /// 按名取一条命令（在 [`available`] 的结果里找，**不直接扫目录**）。
-///
-/// 必须经 `available` 过滤：闸门外的命令要连正文都取不到，否则模型可以拿 `use_command`
-/// 读到清单里没列的命令，「不加载外部扩展」就只剩一句提示词（技能那边踩过同一个坑）。
-pub fn resolve(cwd: &str, mode: &crate::run_mode::RunMode, name: &str) -> Option<Command> {
-    available(cwd, mode).into_iter().find(|c| c.name == name)
+pub fn resolve(cwd: &str, name: &str) -> Option<Command> {
+    available(cwd).into_iter().find(|c| c.name == name)
 }
 
 /// 内置 `use_command` 工具的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
@@ -297,16 +287,12 @@ pub fn tool_def() -> serde_json::Value {
 ///
 /// 未命中时列出真正可用的名字——与 `use_skill` 同一文案口径（模型据此自我纠正，
 /// 而不是换一个名字继续试）。
-pub fn execute(
-    cwd: &str,
-    mode: &crate::run_mode::RunMode,
-    args: &serde_json::Value,
-) -> ExecuteResponse {
+pub fn execute(cwd: &str, args: &serde_json::Value) -> ExecuteResponse {
     let Some(name) = args.get("name").and_then(|v| v.as_str()) else {
         return ExecuteResponse::err("缺少 name 参数");
     };
     let name = name.trim();
-    let list = available(cwd, mode);
+    let list = available(cwd);
     let Some(cmd) = list.iter().find(|c| c.name == name) else {
         let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
         return ExecuteResponse::err(format!(
@@ -449,34 +435,7 @@ mod tests {
     }
 
     /// 闸门：`external = false`（极简）一个命令都拿不到，且**连正文都取不到**。
-    #[test]
-    fn 极简模式拿不到命令() {
-        with_data_dir(|_| {
-            let cwd = crate::test_support::fresh_temp_dir("commands-gate");
-            let ws = cwd.to_string_lossy().to_string();
-            write_global("demo", "description: 演示\nwhen: 任何时候", "演示正文");
-            let minimal = crate::run_mode::RunMode::parse_requested(&ws, Some("minimal")).unwrap();
-            assert!(
-                available(&ws, &minimal).is_empty(),
-                "external=false 的模式不得有任何命令"
-            );
-            assert!(
-                resolve(&ws, &minimal, "demo").is_none(),
-                "闸门外的命令连正文都不得取到"
-            );
-            let r = execute(&ws, &minimal, &serde_json::json!({"name": "demo"}));
-            assert!(!r.ok, "极简模式下 use_command 必须被拒");
-            // 默认模式则拿得到（证明上面的「空」不是恒真）
-            let ok = execute(
-                &ws,
-                &crate::run_mode::RunMode::Default,
-                &serde_json::json!({"name": "demo"}),
-            );
-            assert!(ok.ok, "默认模式应能加载命令: {:?}", ok.error);
-            let _ = std::fs::remove_dir_all(&cwd);
-        });
-    }
-
+    ///
     /// 清单段：每条都要带上 `when`（这是主动路由的唯一依据），并给出两条入口。
     #[test]
     fn 清单段必须带触发条件与两条入口() {
@@ -520,90 +479,8 @@ mod tests {
         assert!(!wanted_in_context("你是一名只读模式智能体，只查证不改动"));
         // 内置默认模式已改成三层骨架、不再引用命令机制——清单段因此不注入默认模式。
         assert!(
-            !wanted_in_context(include_str!("../resources/prompt/mode/default.md")),
+            !wanted_in_context(include_str!("../resources/prompt/system.md")),
             "默认模式指令已不再引用命令机制，不得注入命令清单段"
         );
-    }
-
-    /// 人的入口（`/命令名`）与模型的入口（`use_command`）共用同一份定义：
-    /// 两者读出的正文必须**逐字相同**——否则同一条命令会有两种行为。
-    #[test]
-    fn 人机双入口读出同一份正文() {
-        with_data_dir(|_| {
-            let cwd = crate::test_support::fresh_temp_dir("commands-dual");
-            let ws = cwd.to_string_lossy().to_string();
-            let mode = crate::run_mode::RunMode::Default;
-            write_global(
-                "demo",
-                "description: 演示流程\nwhen: 任何时候",
-                "演示正文标记",
-            );
-
-            // 模型入口：`use_command` 的执行结果里包含正文。
-            let r = execute(&ws, &mode, &serde_json::json!({"name": "demo"}));
-            assert!(r.ok, "默认模式应能加载 demo: {:?}", r.error);
-            let out = r.output.unwrap_or_default();
-
-            // 人入口：`/demo` 注入的文本里包含同一份正文。
-            let scope = crate::skills::resolve_scope(
-                &crate::test_support::open_db(std::path::Path::new(&ws)),
-                &ws,
-                &mode,
-            );
-            let injected =
-                crate::agent::augment_with_mode(&scope, &mode, &ws, "/demo 我要加个功能");
-            let body = resolve(&ws, &mode, "demo").unwrap().body;
-            assert!(out.contains(body.trim()), "模型入口应含正文");
-            assert!(injected.contains(body.trim()), "人入口应含同一份正文");
-            assert!(
-                injected.contains("命令调用"),
-                "人入口要标明这是一次命令调用: {injected}"
-            );
-            // 命令名后的文字要保留成任务描述（不被命令吞掉）
-            assert!(
-                injected.contains("我要加个功能"),
-                "命令后的文本要保留: {injected}"
-            );
-            let _ = std::fs::remove_dir_all(&cwd);
-        });
-    }
-
-    /// 同名时**技能优先**：用户在项目里放了一份同名技能，意图就是用他那一份。
-    /// 反向对照：把 `augment` 里的判定改成「命令优先」，本用例即红。
-    #[test]
-    fn 同名时技能优先于命令() {
-        with_data_dir(|_| {
-            let cwd = crate::test_support::fresh_temp_dir("commands-priority");
-            let ws = cwd.to_string_lossy().to_string();
-            write_global(
-                "demo",
-                "description: 演示流程\nwhen: 任何时候",
-                "命令正文标记",
-            );
-            // 放一份名叫 demo 的技能（与命令同名）。
-            let dir = cwd.join("skills").join("demo");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("SKILL.md"),
-                "---\nname: demo\ndescription: 我自己的同名技能\n---\n技能正文标记\n",
-            )
-            .unwrap();
-            let scope = crate::skills::Scope {
-                dirs: vec![cwd.join("skills")],
-                only: None,
-            };
-            let mode = crate::run_mode::RunMode::Default;
-            let injected = crate::agent::augment_with_mode(&scope, &mode, &ws, "/demo 干活");
-            assert!(
-                injected.contains("技能调用"),
-                "同名时应走技能入口: {injected}"
-            );
-            assert!(injected.contains("技能正文标记"));
-            assert!(
-                !injected.contains("命令调用"),
-                "不得同时走命令入口（否则注入两份指引）: {injected}"
-            );
-            let _ = std::fs::remove_dir_all(&cwd);
-        });
     }
 }

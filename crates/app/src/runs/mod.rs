@@ -14,7 +14,6 @@ use tokio::sync::{broadcast, watch};
 
 use crate::agent::ChatEvent;
 use crate::db::{Db, Run, RunInput};
-use crate::run_mode::RunMode;
 
 /// 活跃任务的广播容量（条）。事件量小（无 delta 逐字，按 LLM chunk），512 足够承接秒级流量；
 /// 即使溢出，订阅端有 DB 重放兜底，不会丢事件。
@@ -72,41 +71,42 @@ impl RunManager {
     /// 创建任务并入库（pending）。同 session 已有活跃 run → Err。
     /// 注意：此处**不**注册内存 entry——由执行入口 run_chat/run_subagent 的
     /// `ensure_active` 注册，保证「已注册 = 正在执行」判定唯一且简单。
-    pub fn create(&self, session_id: &str, user_content: &str) -> anyhow::Result<Run> {
-        self.create_with_mode(session_id, user_content, None, None)
-    }
-
-    /// 带模式创建任务：`mode` 落 `runs.mode`（`None` = 默认全能力，`Some("plan")` = 只读）。
-    /// 入队出队、子代理继承与重启恢复都以这一列为准，因此**必须在创建时写对**——
-    /// 事后补写会让「只读任务」在恢复后悄悄变成全能力。
+    ///
     /// `images` 为本次 user 消息附带图片的 JSON 数组（无图传 None）。
     ///
-    /// **工作区目录不存在 ⇒ 强制只读**（判据唯一实现见 [`RunMode::effective`]）：目录被删后
-    /// 相对路径的基准与命令的起始目录同时失效，而 `write_file` 会把目录骨架静默重建出来。
-    /// 判定必须落在**创建**这一刻，因为此后没有任何一处会再回头看工作区还在不在：
-    /// 队列条目、恢复的旧 run、子代理继承、界面标记读的都是 `runs.mode` 这一列。
-    /// 读不到会话（并发删除 / DB 故障）不改既有行为——按调用方给的模式落库，
-    /// 执行期还有一道同判据的闸（`agent::run_exec`）。
+    /// **工作区目录不存在 ⇒ 只读**不再落库：执行期 `agent::run_exec` 与工具门禁
+    /// （[`crate::tools::pipeline::Pipeline`]）每轮按真实 `dir_exists` 判定，
+    /// 因此队列、恢复、子代理都读到同一份实时事实，不存在「创建时冻结的模式快照」。
     ///
     /// 「检查活跃 run + 插入」在 DB 层**单事务**内完成（[`Db::create_run_if_idle`]），
     /// 消除并发 `/api/chat` 双双通过检查、为同一会话建两个活跃 run 的竞态；
     /// 另有部分唯一索引 `idx_runs_one_active` 兜底。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn create(&self, session_id: &str, user_content: &str) -> anyhow::Result<Run> {
+        self.create_with_images(session_id, user_content, None)
+    }
+
+    /// 创建任务并入库（pending），可附带图片。
+    pub fn create_with_images(
+        &self,
+        session_id: &str,
+        user_content: &str,
+        images: Option<&str>,
+    ) -> anyhow::Result<Run> {
+        self.db
+            .create_run_if_idle(session_id, user_content, None, images)
+    }
+
+    /// 测试兼容：单系统之后没有模式可传，参数被忽略。
+    #[cfg(test)]
     pub fn create_with_mode(
         &self,
         session_id: &str,
         user_content: &str,
-        mode: Option<&str>,
+        _legacy_mode: Option<&str>,
         images: Option<&str>,
     ) -> anyhow::Result<Run> {
-        let mode = match self.db.get_session(session_id) {
-            Ok(Some(s)) => {
-                let effective = RunMode::parse_stored(&s.cwd, mode).effective(&s.cwd);
-                effective.as_db().map(str::to_string)
-            }
-            _ => mode.map(str::to_string),
-        };
-        self.db
-            .create_run_if_idle(session_id, user_content, mode.as_deref(), images)
+        self.create_with_images(session_id, user_content, images)
     }
 
     /// 执行入口注册活跃 entry（幂等）：entry 已存在（另一执行者在跑，如重复恢复）→ None。

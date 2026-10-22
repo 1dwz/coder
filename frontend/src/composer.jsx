@@ -2,20 +2,19 @@
 //
 // 为什么从 App.jsx 抽出（自 App 抽出，DOM/文案/交互逐条保持）：
 // 这是主界面里最大的一块**视图**——附件缩略图、文本附件、@/斜杠补全弹层、输入框、
-// 以及「压缩 / 长期目标 / 模式 / 模型 / 插入 / 排队 / 停止 / 发送」一整行按钮。
+// 以及「压缩 / 长期目标 / 模型 / 插入 / 排队 / 停止 / 发送」一整行按钮。
 // 它与「一个任务怎么跑」的状态机无关，只依赖宿主传进来的数据与回调；
 // 抽出后这一块的回归面从 4000 行缩到 300 行，且输入区自身的状态（拖拽高亮）就地收拢。
 //
 // 唯一的例外是 `dragOver`：它纯属输入区的视觉状态，没有任何宿主逻辑读它，
 // 因此状态直接住在本组件里（多传一个 state + setter 只会增加两处漂移点）。
 
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useState } from 'react'
 import { IcoChevron, IcoPlus, IcoUp } from './icons.jsx'
 import { Fuzzy } from './fuzzy.jsx'
 import { ACCEPT_IMAGE_ATTR, pickImageFiles } from './images.js'
 import { composerHint } from './composerHint.js'
 import { compactButtonState, compactTooltip } from './compactContext.js'
-import { modeLabel } from './runModes.js'
 import { detectMention, SLASH_GROUPS } from './mention.js'
 
 /// 剪贴板大文本落盘阈值（字符数）：超过则写入 .coder/tmp 临时文件并显示为「文本附件」，
@@ -52,40 +51,12 @@ export function Composer({
   compact, onCompact,
   // --- 长期目标：Goal 输入模式（/goal 命令进入；目标条在 threadPane） ---
   goalMode, onExitGoalMode,
-  // --- 模式选择 ---
-  modes, modeState, modeReason, modeCur, setModeSel,
   // --- 模型切换 ---
   settings, activeModel, modelLabel, sessionModelOverride, effectiveModelName,
   modelPickerOpen, setModelPickerOpen, switchModel, openSettings,
 }) {
   // 拖拽高亮：只有本组件读它（见文件头注释）。
   const [dragOver, setDragOver] = useState(false)
-  // 模式选择器不再使用浏览器原生 select：它在深色主题下由系统绘制白色菜单，
-  // 既与界面脱节，也只能显示一行名字，用户看不到模式说明和限制。菜单状态只在输入区使用。
-  const [modePickerOpen, setModePickerOpen] = useState(false)
-  const modePickerRef = useRef(null)
-  const selectedMode = modeState.options.find((m) => m?.name === modeCur) || modeState.options[0] || null
-
-  useEffect(() => {
-    if (!modePickerOpen) return undefined
-    const closeOnOutside = (e) => {
-      if (modePickerRef.current && !modePickerRef.current.contains(e.target)) setModePickerOpen(false)
-    }
-    const closeOnEscape = (e) => {
-      if (e.key === 'Escape') setModePickerOpen(false)
-    }
-    document.addEventListener('mousedown', closeOnOutside)
-    document.addEventListener('keydown', closeOnEscape)
-    return () => {
-      document.removeEventListener('mousedown', closeOnOutside)
-      document.removeEventListener('keydown', closeOnEscape)
-    }
-  }, [modePickerOpen])
-
-  useEffect(() => {
-    if (!modeState.selectable) setModePickerOpen(false)
-  }, [modeState.selectable])
-
   return (
     <div className="composer-wrap">
       <div
@@ -309,67 +280,6 @@ export function Composer({
               它与撤销说明同类，渲染在消息区下方那一行（见 `compact-note`）。 */}
           {/* 长期目标的开启入口已移到输入框的 `/goal` 斜杠命令（Goal 输入模式），
               进行中的目标由会话线程区的目标条接管，这里不再放按钮。 */}
-          {/* 模式选择器——影响下一条提交/排队的任务。会话开始后锁定。
-              不用原生 select：深色界面里系统白色菜单既突兀，又只装得下一行名字；
-              自定义菜单同时展示模式说明、层级与能力限制，用户能在选择前知道差别。 */}
-          {modes.length > 0 && (
-            <div className="picker mode-picker" ref={modePickerRef}>
-              <button
-                type="button"
-                className={`picker-btn mode ${modePickerOpen ? 'open' : ''} ${modeState.selectable ? '' : 'locked'}`}
-                title={modeState.selectable ? '选择下一条任务的工作模式' : modeReason}
-                disabled={!modeState.selectable}
-                aria-haspopup="menu"
-                aria-expanded={modePickerOpen}
-                onClick={() => setModePickerOpen((v) => !v)}
-              >
-                <span className="pk-ico">{modeState.locked ? '🔒' : '⚙'}</span>
-                <span className="pk-text">{modeLabel(selectedMode?.name || modeCur)}</span>
-                <IcoChevron size={11} />
-              </button>
-              {modePickerOpen && (
-                <div className="picker-pop mode-pop" role="menu" aria-label="选择工作模式">
-                  <div className="pk-head">
-                    <span className="pk-head-title">工作模式</span>
-                    <span className="pk-count">{modeState.options.length}</span>
-                  </div>
-                  <div className="pk-sub">只影响下一条任务；本会话开始后会锁定。</div>
-                  <div className="pk-list">
-                    {modeState.options.map((m) => {
-                      const active = m.name === modeCur
-                      const tags = [
-                        m.source === 'workspace' ? '项目级' : m.source === 'global' ? '全局' : '',
-                        m.read_only ? '只读' : '',
-                        m.external === false ? '不加载外部' : '',
-                      ].filter(Boolean)
-                      return (
-                        <button
-                          type="button"
-                          key={m.name}
-                          className={`pk-item mode-item ${active ? 'active' : ''}`}
-                          role="menuitemradio"
-                          aria-checked={active}
-                          onClick={() => {
-                            setModeSel(m.name === 'default' ? '' : m.name)
-                            setModePickerOpen(false)
-                          }}
-                        >
-                          <span className="pk-item-main">
-                            <span className="pk-item-name">
-                              {modeLabel(m.name)}
-                              {tags.map((tag) => <span key={tag} className="mode-item-tag">{tag}</span>)}
-                            </span>
-                            <span className="pk-item-desc">{m.description || '未填写说明'}</span>
-                          </span>
-                          {active && <span className="active-tag">当前</span>}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
           {/* 模型切换：独立下拉，直接切换并持久化，不打开设置页 */}
           <div className="picker" ref={pickerRef}>
             <button

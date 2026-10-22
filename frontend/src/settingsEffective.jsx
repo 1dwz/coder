@@ -53,7 +53,7 @@ export function EffectivePanel({
     () => groupCatalog(allowed.map((a) => ({ name: a.name, group: a.group, source: a.source }))),
     [allowed],
   )
-  const layerLabel = (layer) => (layer === 'agent_type' ? '子代理类型' : '模式')
+  const layerLabel = (layer) => (layer === 'workspace' ? '工作区只读' : layer === 'agent_type' ? '子代理类型' : '未知层')
   const offline = sources.filter((s) => s.status !== 'connected')
 
   return (

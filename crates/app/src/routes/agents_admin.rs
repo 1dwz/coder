@@ -8,22 +8,6 @@
 //! 自己拼 frontmatter——而 frontmatter 的换行与 `---` 边界正是本仓实测踩过事故的地方
 //! （见 `crate::frontmatter` 的模块文档）。
 //!
-//! # 与 `modes_admin` 的关系：同一套纪律，各自实现
-//!
-//! 本模块刻意与 [`super::modes_admin`] 保持**同构**（作用域 / 名字校验 / tmp+rename /
-//! 内置名不可写 / 回执带最新清单），因为两者回答的是同一类问题：**一份文件式定义的增删改查**。
-//! 但不抽公共层：两者的字段集与校验规则不同（模式有 `read_only` / `external` / `lock` /
-//! `subagent_mode` 与 `tools` 三态，子代理有 `when_to_use` 与 `tools` 两态），
-//! 强行合并会得到一个到处 `if kind == Mode` 的公共函数——比两份各自清晰的实现更难维护。
-//! **纪律必须一致，实现可以各写**：改任一处前先看另一处是不是也要同步。
-//!
-//! | 端点 | 语义 |
-//! |---|---|
-//! | `GET /api/agents?cwd=` | 全部子代理类型（内置 + 全局 + 项目级），**含**指令正文 |
-//! | `GET /api/agents/:name?cwd=` | 单个类型完整定义 |
-//! | `PUT /api/agents/:name` | 写 `<scope 目录>/<name>.md`（`scope` 缺省 = 项目级） |
-//! | `DELETE /api/agents/:name?cwd=&scope=` | 删该层 `.md`（无文件即 404） |
-//!
 //! # 与既有 `GET /api/agents` 的兼容（**不得破坏**）
 //!
 //! `routes::list_agents` 已存在且被前端与 `docs/USAGE-agents.md` 引用，它返回
@@ -56,7 +40,7 @@ const TMP_SUFFIX: &str = ".md.tmp";
 /// 先要 cwd 的写法（本模块 DELETE 曾经如此）会造成两个问题：
 /// ① 与 `PUT` 自相矛盾——同一个资源，「写全局」不需要 cwd，「删全局」却需要；
 /// ② 删一份全局定义会被一个与它无关的 cwd 卡住（cwd 已被删/不可用时，全局定义反而删不掉）。
-/// `modes_admin::delete_mode` 从第一天起就是「先解析 scope、再校验 cwd」，本函数与它同口径。
+/// `agents_admin::delete_agent` 从第一天起就是「先解析 scope、再校验 cwd」，本函数与它同口径。
 fn target_of(state: &crate::state::SharedState, q: &AgentQuery) -> Result<Target, Box<Response>> {
     if q.scope.as_deref().map(str::trim) == Some("global") {
         return Ok(Target::Global);
@@ -165,7 +149,7 @@ pub(super) fn agents_payload(cwd: &str, include_instructions: bool) -> serde_jso
 
 /// 校验类型名（**凡把 name 拼进路径的入口都必须先过这里**）。
 ///
-/// 不校验的真实后果（`modes_admin` 已实测过一次）：路由的 `:name` 是**百分号解码后**的
+/// 不校验的真实后果（旧模式端点已实测过一次）：路由的 `:name` 是**百分号解码后**的
 /// 原始字符串，`DELETE /api/agents/..%2F..%2Fx` 会拼出 `agents/../../x.md`
 /// 并删掉 `agents/` 之外的任意 `.md`。三入口共用一个名字，必须**都**校验。
 fn check_name(name: &str) -> Result<(), String> {
@@ -186,12 +170,12 @@ fn check_name(name: &str) -> Result<(), String> {
 ///
 /// 因为**判据的入参不同**，且这正是最容易被误判的一点：
 /// 子代理的工具集**不由父模式决定**——`main.rs::make_subagent_runner` 建子 run 时
-/// `mode` 列写 `None`，因此子代理运行在 `default` 模式（父模式不传染），
+/// 子代理的能力边界只由类型 `tools` 决定（父任务不再有模式），
 /// 它的能力边界**完全**来自这个类型自己的 `tools`。
 /// 若复用模式预览端点，用户会看到一份被父模式裁剪过的清单——而子代理实际拿到的是另一份。
 ///
 /// 三个入参必须与真实派发链一致，否则预览描述的是另一件事：
-/// - `mode = default.effective(cwd)`：子 run 的模式列恒为 `NULL`（见上）；
+/// - `workspace_missing`：工作区目录不存在时写类工具被强制禁用；
 ///   工作区目录不存在时仍会被 `effective` 收成 `plan`（这一条对子代理同样成立）。
 /// - `allow_subagents = false`：限深 1，子代理**不再派生子代理**，
 ///   因此它的候选集里没有 `spawn_subagent`。传 `true` 会显示一个它根本拿不到的工具。
@@ -216,45 +200,37 @@ pub(super) async fn agent_effective(
     let Some(agent) = crate::agents::find(&cwd, &name) else {
         return error_response(StatusCode::NOT_FOUND, format!("未知子代理类型: {name}"));
     };
-    // 子代理自己的 run 模式列恒为 NULL ⇒ `default`；再按工作区可用来判定是否被收成只读。
-    let mode = crate::run_mode::RunMode::parse_stored(&cwd, None).effective(&cwd);
+    // 子代理自己的工具白名单；工作区目录不存在时写类工具会被宿主强制禁用。
     let tool_limit: Option<Vec<String>> = agent
         .restriction()
         .allow
         .map(|s| s.into_iter().collect::<Vec<String>>());
-    // 两个前提既**参与计算**、又**如实回显**，因此必须是同一份值：写成两个字面量会各自漂移，
-    // 而回显的是一个、计算用的是另一个 —— 那正是本仓反复踩过的「说一套做一套」。
-    // 它们还是子代理预览与模式预览的**全部差异来源**，而差异本身在测试环境里可能是不可观测的
-    // （`spawn_subagent` 只在子代理 runner 已注册时才进候选集，而那是进程级单例）：
-    // 不自报前提的话，「限深 1 被误传成 true」这类改动在离线测试里**永远绿**（实测过）。
-    let allow_subagents = false;
+    // 预览的是「主 agent 派出的第一层子代理」：depth=1；是否还能再派生由设置里的
+    // `subagent_max_depth` 决定。前提既参与计算又如实回显，避免「说一套、算一套」。
+    let depth = 1u32;
+    let max_depth = crate::subagent::max_depth(&state.db);
+    let allow_subagents = depth < max_depth;
     let round = crate::goal::GoalRound::None;
-    let preview = crate::tool_preview::preview(
-        &state,
-        &cwd,
-        allow_subagents,
-        &mode,
-        round,
-        tool_limit.as_deref(),
-    )
-    .await;
+    let preview =
+        crate::tool_preview::preview(&state, &cwd, allow_subagents, round, tool_limit.as_deref())
+            .await;
     let counts = crate::tool_preview::counts(&preview);
     Json(serde_json::json!({
-        // 这份读数**在描述谁**（`agent` = 这个类型本身，与模式端点的「可选叠加类型」不同名同义）。
-        // 界面靠它选文案，**不靠猜字段在不在**——猜的判据改名后静默走错分支。
+        // 这份读数**在描述谁**（`agent` = 这个类型本身）。界面靠它选文案，
+        // **不靠猜字段在不在**——猜的判据改名后静默走错分支。
         "subject": "agent",
         "agent": agent.name,
         "allow_subagents": allow_subagents,
+        "depth": depth,
+        "max_depth": max_depth,
         "goal_active": round != crate::goal::GoalRound::None,
         "builtin": agent.builtin,
         "source": agent.origin.label(),
-        // 类型自己声明的白名单：**空数组 = 不限制**（与模式的三态不同，见 `Agent::tools`）。
+        // 类型自己声明的白名单：**空数组 = 不限制**。
         "declared_tools": agent.tools,
         "unrestricted": agent.tools.is_empty(),
-        // 子代理运行在 `default`（父模式不传染）；工作区目录不存在时这里是 `plan`。
-        "mode": mode.name().unwrap_or(crate::preset::DEFAULT),
         "workspace_missing": !crate::workspaces::dir_exists(&cwd),
-        "read_only": mode.readonly_at(&cwd),
+        "read_only": !crate::workspaces::dir_exists(&cwd),
         "allowed": preview.allowed,
         "blocked": preview.blocked,
         "external_sources": crate::tool_preview::external_sources(&state).await,
@@ -317,7 +293,7 @@ fn cwd_of(state: &crate::state::SharedState, q: &AgentQuery) -> Result<String, B
 /// 含正文的理由：编辑器的核心内容就是那段指令，让界面再发一次详情请求只是多一次往返；
 /// 而子代理类型数量有 [`crate::agents::MAX_AGENT_COUNT`] = 60 的上限，体积可控。
 ///
-/// **cwd 与 session_id 都可省略**（与 `/api/modes` 对齐）：两个都给不出时按「无工作区」
+/// **cwd 与 session_id 都可省略**（与 `/api/agents` 对齐）：两个都给不出时按「无工作区」
 /// 处理，返回内置 + 全局两层。此前这里直接 400，于是设置页在没打开任务时整页不可用——
 /// 而用户此刻最想做的（改一份全局类型）本就不需要工作区。项目级那一层没有工作区时
 /// 自然为空，不需要额外判据。

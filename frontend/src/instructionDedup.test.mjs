@@ -111,16 +111,13 @@ const CARRIERS = [
 ]
 
 const TEMPLATE_CARRIERS = [
-  ['prompt/mode/default.md', read('crates/app/resources/prompt/mode/default.md')],
-  ['prompt/mode/minimal.md', read('crates/app/resources/prompt/mode/minimal.md')],
-  ['prompt/mode/plan.md', read('crates/app/resources/prompt/mode/plan.md')],
+  ['prompt/system.md', read('crates/app/resources/prompt/system.md')],
   ['prompt/agent/general.md', read('crates/app/resources/prompt/agent/general.md')],
   ['prompt/agent/explore.md', read('crates/app/resources/prompt/agent/explore.md')],
   ['resources/rules/working-principles.md', read('crates/app/resources/rules/working-principles.md')],
   ['resources/rules/engineering-facts.md', read('crates/app/resources/rules/engineering-facts.md')],
   ['resources/rules/tool-discipline.md', read('crates/app/resources/rules/tool-discipline.md')],
   ['resources/rules/rule-maintenance.md', read('crates/app/resources/rules/rule-maintenance.md')],
-  ['resources/rules/how-to-write-mode.md', read('crates/app/resources/rules/how-to-write-mode.md')],
   ['resources/rules/how-to-write-agent.md', read('crates/app/resources/rules/how-to-write-agent.md')],
 ]
 

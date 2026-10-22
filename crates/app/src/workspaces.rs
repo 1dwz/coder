@@ -15,9 +15,9 @@ const ALIASES_KEY: &str = "workspace_aliases";
 
 /// 工作区目录是否仍可用（存在且确实是目录）。
 ///
-/// **唯一实现**，各消费者必须同源：会话只读判定（[`crate::run_mode::RunMode::effective`]，
+/// **唯一实现**，各消费者必须同源：工作区只读回退判定（[`crate::tools::pipeline::Pipeline`]，
 /// `agent/mod.rs` 的能力快照与执行前复判）、界面角标（`routes::session_dto` 及其列表路径）
-/// 与模式管理端点的 cwd 校验（`routes::modes_admin`）。
+/// 与模式管理端点的 cwd 校验（`routes::agents_admin`）。
 /// 它们各写一份 `is_dir()` 的后果是「面板说这个项目能用、任务却报只读」这类互相矛盾的界面——
 /// 而三种「不存在」（被删、改名、盘未挂载）在用户眼里本来就是同一件事。
 ///

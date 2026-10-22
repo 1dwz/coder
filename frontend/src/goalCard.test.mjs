@@ -398,10 +398,10 @@ t('Goal 模式必须能提交图片与附件（后端已收，前端不得静默
   assert.ok(sgCall, 'useGoal 必须调用 startGoal')
   assert.equal(
     sgCall[1].split(',').length,
-    4,
-    `startGoal 必须传满 4 个参数（sid/objective/mode/images），实际: ${sgCall[1]}`,
+    3,
+    `startGoal 必须传满 3 个参数（sid/objective/images），实际: ${sgCall[1]}`,
   )
-  assert.match(sgCall[1], /\bimgs\b/, '第 4 个参数必须是从 images 派生的 imgs')
+  assert.match(sgCall[1], /\bimgs\b/, '第 3 个参数必须是从 images 派生的 imgs')
   const api = readFileSync(new URL('./api.js', import.meta.url), 'utf8')
   assert.match(api, /export const startGoal = \([^)]*images[^)]*\)/, 'api.startGoal 必须接 images')
   assert.match(

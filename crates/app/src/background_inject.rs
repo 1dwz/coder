@@ -194,20 +194,8 @@ pub fn deliver(state: &SharedState, f: TaskFinish) {
 
 /// 会话空闲时新起一轮，让模型接着处理后台任务的结果。
 ///
-/// **模式必须沿用会话原有模式**（spec FR-005）：只读模式（plan）的会话不得因
-/// 「自动开轮」而获得写权限。`create_with_mode` 内部会对该模式再跑一次
-/// `RunMode::effective`（工作区目录不存在 ⇒ 强制只读），判据与人工提交同源。
+/// 工作区目录不存在时写类工具由执行期闸门强制禁用，与人工提交同源。
 fn start_new_round(state: &SharedState, session_id: &str, text: &str, f: &TaskFinish) {
-    // 会话模式：以 `sessions.mode` 为准（会话级锁定值）。
-    let mode = match state.db.get_session(session_id) {
-        Ok(Some(s)) => s.mode.clone(),
-        // 上面的检查与这里之间会话被删：安静退出。
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!(task = %f.id, "读取会话模式失败: {e:#}");
-            return;
-        }
-    };
     // **先落消息、再建 run**（顺序不可颠倒）。
     //
     // 为何一定要先落：结果落库是 spec FR-002 的硬要求，而建 run 可能失败
@@ -226,10 +214,7 @@ fn start_new_round(state: &SharedState, session_id: &str, text: &str, f: &TaskFi
             return;
         }
     };
-    let run = match state
-        .runs
-        .create_with_mode(session_id, text, mode.as_deref(), None)
-    {
+    let run = match state.runs.create_with_images(session_id, text, None) {
         Ok(r) => r,
         Err(e) => {
             // 最常见的两种：会话刚被删（外键）、或并发提交占了活跃位。

@@ -345,7 +345,7 @@ t('命令清单必须带 cwd 请求（项目级那一层只由 cwd 决定，缺�
   // 里**同步**执行 —— 此刻 `currentCwdRef.current` 还是 null（会话要等 getSessions 的 promise
   // 落地后由 openSession 设置）→ 请求恒为 `/api/commands`（**不带 cwd**），此后打开/切换会话
   // 都不再拉。无头 Chrome 抓到的实际请求：启动后 `["/api/skills","/api/commands"]`；
-  // 打开会话后多出 `/api/modes?cwd=…`，唯独命令清单没带 cwd。
+  // 打开会话后多出 `/api/agents?cwd=…`，唯独命令清单没带 cwd。
   // 取证（同一后端直打 HTTP）：无 cwd → 11 条；`?cwd=<有项目级命令的工作区>` → 12 条，
   // 差集正好是那个工作区级命令。后果：工作区自己的 `.coder/commands/*.md` 永不进 `/` 候选。
   //
@@ -371,7 +371,6 @@ t('命令清单必须带 cwd 请求（项目级那一层只由 cwd 决定，缺�
   }
   assert.ok(end > open, 'refreshToolsForSession 花括号没配平（取样失败，先修取样别改断言）')
   const body = app.slice(open + 1, end)
-  assert.match(body, /getModes\(session\.cwd\)/, '前提：模式清单在这里按 session.cwd 取值')
   assert.match(
     body, /refreshCommands\(session\.cwd\)/,
     '命令清单与工具/模式一样是按 cwd 取值的工作区级清单，必须在这里带 session.cwd 刷新；' +

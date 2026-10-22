@@ -81,7 +81,7 @@ pub enum AgentOrigin {
 impl AgentOrigin {
     /// 对外字段值（API 的 `source`）——`builtin` / `global` / `workspace`。
     ///
-    /// `workspace` 是**项目级的历史字面值**，与 `modes::ModeOrigin` 完全一致，不改名：
+    /// `workspace` 是**项目级的历史字面值**，不改名：
     /// 前端两处按同一套取值判断，一边改名会让同一份响应在两处各判一半。
     pub fn label(self) -> &'static str {
         match self {
@@ -130,7 +130,7 @@ impl Agent {
     /// 本类型对应的工具限制（**真门禁**：子代理的 `run_exec` 按它裁剪）。
     ///
     /// `tools` 为空 = 不限制（`ToolRestriction::open()`），非空 = 白名单。
-    /// 与 [`crate::modes::Mode::restriction`] 的差别只有一处：这里**不叠加 `read_only` 的 deny**
+    /// 与旧的模式限制相比，差别只有一处：这里**不叠加 `read_only` 的 deny**
     /// ——子代理类型没有「只读」这个字段，它的能力边界**完全**由 `tools` 表达
     /// （要只读就在白名单里只列读类工具，内置的 `explore` 正是这么声明的）。
     ///
@@ -160,7 +160,7 @@ pub const EXPLORE_INSTRUCTIONS: &str = include_str!("../resources/prompt/agent/e
 ///
 /// **不在此处复述 `finish_task` 的收尾纪律**（「完成后必须调用 finish_task 结束，只输出
 /// 正文不会结束任务」）：它是该工具的专属规则，唯一出处是 `finish.rs` 的 `description`。
-/// 子代理看到的是**同一份工具定义**——`finish_task` 不在 [`crate::run_mode::MUTATING_TOOLS`]
+/// 子代理看到的是**同一份工具定义**——`finish_task` 不在 [`crate::tools::pipeline::MUTATING_TOOLS`]
 /// 里，只读模式不会把它裁掉，`tool_catalog::append_conditional_defs` 也恒追加它。
 /// 抄四份的代价是：改一处漏三处，而漏改的那份仍以自己的旧说法指挥子代理。
 pub fn builtins() -> Vec<Agent> {
@@ -258,17 +258,17 @@ fn read_agent(path: &Path, file_name: &str, origin: AgentOrigin) -> Option<Agent
 
 /// 子代理类型名的合法性：与模式名同一口径（会变成文件名，必须拒绝路径分隔符这类值）。
 ///
-/// 为什么单独一个函数而不是复用 `modes::valid_name`：两者的**上限语义不同来源**
+/// 为什么单独一个函数而不是复用其他定义名的校验：两者的**上限语义不同来源**
 /// （模式名上限 64 是模式侧定的，子代理历史上没有上限），将来任一侧调整都不该牵动另一侧。
 /// 但**字符集必须一致**：两处都要把它拼进文件路径与 URL 段，字符集不同就会出现
 /// 「一个入口收、另一个入口拒」的错位。
 ///
-/// # 为什么额外禁掉点开头的名字（与 `modes::valid_name` 的**有意差异**）
+/// # 为什么额外禁掉点开头的名字（与旧模式定义校验的**有意差异**）
 ///
 /// **写入必须等价于可加载**：`scan_dir` 跳过点开头的文件（那是编辑器与系统留下的
 /// `.foo.md` / 临时产物所在的一类），因此 `.foo` 经 `PUT` 写出的 `.foo.md` **永远不会被读回**。
 /// 允许它就会得到一个不报错的静默失败：保存成功、清单里没有、文件却躺在磁盘上。
-/// 模式侧不存在这个不对称（`modes::scan_dir` 不跳点开头的文件，`.foo.md` 照常加载），
+/// 模式侧不存在这个不对称（旧扫描器不跳点开头的文件，`.foo.md` 照常加载），
 /// 所以那里不跟着改——两边的差异来自**各自的扫描器**，不是口径分歧。
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -298,7 +298,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 /// **完全忽略且界面上没有任何痕迹**——用户改完那个文件，看到的现象是「一点变化都没有」，
 /// 既不知道原因，也不知道该删掉它。日志只在排查时看得到，而用户不会去翻日志。
 ///
-/// 与模式**刻意相反**：模式的同名 `.md` 是**覆盖**（`modes::collect` 用文件替换内置定义）。
+/// 与旧模式定义**刻意相反**：模式定义的同名 `.md` 是覆盖；子代理的内置类型不可被覆盖。
 /// 两者语义不同是有意的（见 `docs/USAGE-agents.md` §3.4），但「忽略」必须**可见**。
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
 pub struct ShadowedAgent {
@@ -480,7 +480,7 @@ pub fn find(cwd: &str, name: &str) -> Option<Agent> {
 
 /// 精确读**某一层**的类型定义（不做层叠、不看下层），名字比对口径与 [`find`] 一致。
 ///
-/// 与 [`find`] 的分工同模式侧 [`crate::modes::get_in`]：`find` 回答「此刻生效的是哪一份」，
+/// 与 [`find`] 的分工：`find` 回答「此刻生效的是哪一份」，
 /// 本函数回答「那一层磁盘上有什么」。设置页编辑器按定义自己所在的层寻址，必须用它——
 /// 用 `find` 会让两层同名时点全局那份却加载到项目级的内容。
 ///
@@ -523,7 +523,7 @@ fn read_layer(dir: &Path, origin: AgentOrigin) -> Vec<Agent> {
 
 /// frontmatter 值的**单行化 + 换行剔除**。
 ///
-/// 与 `routes::modes_admin::flat_value` 同一条理由（那边已实测过事故形态）：frontmatter
+/// 与 `routes::agents_admin::flat_value` 同一条理由（那边已实测过事故形态）：frontmatter
 /// 是**按行解析**的，任何含换行的值都会顶出**新的键**、甚至伪造一个 `---` 结束行。
 /// 实测：`description: "第一行\n第二行"` 会多出一行 `第二行:`，读回时哪个生效取决于解析顺序。
 /// 凡拼进 frontmatter 的值一律先过它。
@@ -533,7 +533,7 @@ pub(crate) fn flat_value(v: &str) -> String {
 
 /// 把一组字段渲染成子代理定义文件的全文（frontmatter + 正文）。`name` 由调用方保证已过校验。
 ///
-/// 与 `modes_admin::render_mode_file` 的差别（**不要照搬那边的字段**）：
+/// 与 `agents_admin::render_agent_file` 的差别（**不要照搬那边的字段**）：
 /// - 子代理用 `when_to_use` 而非 `read_only` / `external` / `lock`——选型提示是它独有的维度；
 /// - `tools` 只有「不限制（不写该键）」与「白名单（写数组）」两态，**没有 `[]`=全拒的语义**：
 ///   空数组与不写等价（都是不限制）；真要不给任何工具，做法是不给它派任务——

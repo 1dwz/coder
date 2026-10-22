@@ -89,14 +89,14 @@ const ALLOWED = new Map([
       '就会让这条顺序依赖变成跨函数的隐含约定。保留。',
   ],
   [
-    'subagent/mod.rs::run_single',
+    'subagent/mod.rs::run_single_ctx',
       '单个子任务的完整生命周期：建子会话 → 广播 Start → 解析类型白名单/模型/指令 → ' +
       '「取两道并发槽 + 调 runner + 竞速父取消」→ 成功落库 / 失败退避重试 / 终态收尾。' +
       '其中 run/permit/last_err 三个跨 attempt 存活，而两道闸门必须在同一作用域内同取同放' +
       '（先全局后批次，见注释）。拆开后「退避不占槽」这条不变量会变成跨函数的时序约定。保留。',
   ],
   [
-    'subagent/mod.rs::execute',
+    'subagent/mod.rs::execute_with_context',
       '批次派发：按 index 建 JoinSet → 无上界等待 → 按**输入顺序**回填结果 JSON。' +
       '它的长度来自「每个结果条目要合并 5 类字段」（meta/run_id/attempts/retry_history/result|error）' +
       '与两条异常分支（未来得及写终态、结果不是 object），都是**平铺的 json 组装**，没有可抽的阶段。' +

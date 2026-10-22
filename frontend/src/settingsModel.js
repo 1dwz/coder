@@ -862,7 +862,6 @@ export function navBadgeCount(key, { settings, mcpCount, pluginCount, modeCount,
   // `undefined`（调用方没传该键，如单测与旧调用点）仍按 `0`——那不是「读不到」，是「不知道有这一项」。
   if (key === 'mcp') return mcpCount === null ? '—' : (Number(mcpCount) || 0)
   if (key === 'plugin') return pluginCount === null ? '—' : (Number(pluginCount) || 0)
-  if (key === 'modes') return (Number(modeCount) || 0) > 0 ? Number(modeCount) : null
   if (key === 'agents') return (Number(agentCount) || 0) > 0 ? Number(agentCount) : null
   if (key === 'storage') return (Number(storageWarns) || 0) > 0 ? Number(storageWarns) : null
   return null
@@ -968,13 +967,6 @@ export const SETTINGS_GROUPS = [
         label: '工具插件',
         desc: 'HTTP 插件：它的工具与变量声明。',
         keywords: 'plugin 插件 http manifest 变量 vars 工具 tool',
-      },
-      {
-        key: 'modes',
-        ico: '🎯',
-        label: '模式',
-        desc: '新建/编辑/删除自定义模式，配置专属系统指令与工具白名单（写入 .coder/modes/<name>.md）。',
-        keywords: '模式 modes 运行模式 自定义 系统指令 prompt 工具白名单 只读 readonly 外部 external 锁定 lock',
       },
       {
         key: 'agents',

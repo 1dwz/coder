@@ -9,7 +9,7 @@
 // 本模块只持有「手工添加通配」那个输入框的一次性局部状态。
 import React, { useState } from 'react'
 import { normalizeNames, briefDescription, groupToolNames, wildcardForGroup } from './toolsCatalog.js'
-import { entryCovers, toggleAll, wildcardEntries, isWildcardEntry } from './modeEditor.js'
+import { entryCovers, toggleAll, wildcardEntries, isWildcardEntry } from './toolEntries.js'
 
 /// 白名单里的一行工具（内置 / MCP / 插件共用同一行形态）。
 ///

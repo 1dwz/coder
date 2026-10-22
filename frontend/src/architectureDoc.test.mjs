@@ -49,7 +49,7 @@ const ANCHORS = [
   ['runs::ensure_active', 'crates/app/src/runs/mod.rs', 'fn ensure_active'],
   ['runs::sink_for_session', 'crates/app/src/runs/mod.rs', 'fn sink_for_session'],
   ['runs::sink_for_run', 'crates/app/src/runs/mod.rs', 'fn sink_for_run'],
-  ['runs::create_with_mode', 'crates/app/src/runs/mod.rs', 'fn create_with_mode'],
+  ['runs::create_with_images', 'crates/app/src/runs/mod.rs', 'fn create_with_images'],
   ['agent::spawn_run', 'crates/app/src/agent/mod.rs', 'fn spawn_run'],
   ['agent::run_dispatch', 'crates/app/src/agent/mod.rs', 'fn run_dispatch'],
   ['agent::run_exec', 'crates/app/src/agent/mod.rs', 'fn run_exec'],
@@ -60,8 +60,8 @@ const ANCHORS = [
   ['agent::CapabilitySnapshot', 'crates/app/src/agent/mod.rs', 'struct CapabilitySnapshot'],
   // 门禁单一判据
   ['pipeline::Pipeline::check', 'crates/app/src/tools/pipeline.rs', 'pub fn check'],
-  ['run_mode::effective（工作区不存在⇒只读）', 'crates/app/src/run_mode.rs', 'pub fn effective'],
-  ['run_mode::MUTATING_TOOLS', 'crates/app/src/run_mode.rs', 'pub const MUTATING_TOOLS'],
+  ['pipeline::MUTATING_TOOLS（工作区不存在⇒只读）', 'crates/app/src/tools/pipeline.rs', 'pub const MUTATING_TOOLS'],
+  ['identity::load（.coder/system.md + append_system.md）', 'crates/app/src/identity.rs', 'pub fn load'],
   // 持久化
   ['db::create_run_if_idle', 'crates/app/src/db/mod.rs', 'fn create_run_if_idle'],
   ['db::finish_run_or_log', 'crates/app/src/db/mod.rs', 'fn finish_run_or_log'],

@@ -1422,14 +1422,6 @@ pub(super) fn approve_draft(
 /// 开启目标，可选按**本目标**覆盖 token 预算（对齐 trae `create_goal(objective, token_budget?)`：
 /// `None` → 读全局设置快照；`Some(v)` → 本目标显式指定，0/负数 = 不设限）。
 ///
-/// `requested_mode` = 本目标首轮要用的模式（与会话锁定同一口径，等价于
-/// `POST /api/chat` 的 `mode` 字段）：未锁定的会话用它锁成该模式；已锁定的会话
-/// 一律用锁定值，传了不同值 → 报错（不静默忽略）。`None` = 不指定。
-///
-/// **为什么不能硬编码 `None`**（2026-10-15 修，用户报的缺陷）：那样会把
-/// 「用 /goal 开启目标」变成一次「把会话锁成默认全能力」的操作——用户选的自定义模式
-/// 被丢弃，且此后该会话的所有任务（含目标推进轮）都跑在默认模式下。
-///
 /// `images` = 随目标描述一起提交的图片（JSON 数组字符串，`None` = 无图）。
 /// **必须透传**（2026-10-18 修）：旧实现把它硬编码成 `None`，于是 Goal 模式下贴的图
 /// 被静默丢弃——界面上缩略图明明还在，模型却完全看不到，且没有任何报错。
@@ -1438,7 +1430,8 @@ pub fn start_with_budget(
     session_id: &str,
     objective: &str,
     token_budget_override: Option<i64>,
-    requested_mode: Option<&str>,
+    // 单系统后没有模式可传；保留参数只为旧调用点，值被忽略。
+    _legacy_mode: Option<&str>,
     images: Option<&str>,
 ) -> anyhow::Result<Goal> {
     ensure_schema(&state.db)?;
@@ -1447,29 +1440,6 @@ pub fn start_with_budget(
         anyhow::bail!("该会话已有进行中的长期目标（或在等待审批的目标草稿）；请先等待完成或停止它");
     }
     let _session = state.db.get_session(session_id)?.context("会话不存在")?;
-    // 模式解析：**先过请求侧严格校验，再过会话级锁定**（与 `routes::chat` 同一顺序，不可颠倒）。
-    //
-    // 为什么 goal 也必须做这一步（2026-10-15 实测发现）：`resolve_with_lock` **只比字符串**，
-    // 不做任何名字校验——它放行 `plan`（内部回退模式，不由人选）以及根本不存在的模式名。
-    // `routes::chat` 靠 `RunMode::parse_requested` 先拦一道（非法/被禁用 → 400），
-    // goal 原先漏了它：`/goal` 能带一个非法模式名开跑。
-    let requested = crate::run_mode::RunMode::parse_requested(
-        &_session.cwd,
-        requested_mode.map(str::trim).filter(|s| !s.is_empty()),
-    )
-    .map_err(anyhow::Error::msg)?;
-    // 会话级锁定：与 `routes::chat` 同一口径——已锁定则沿用锁定值（goal 首轮不能改模式），
-    // 未锁定则用**请求里的模式**并把它作为锁定值写回（缺省 = 默认全能力）。
-    // `session_mode_lock` 返回 `(locked, value)`，`resolve_with_lock` 要的是「锁定的值」。
-    let locked = match state.db.session_mode_lock(session_id)? {
-        Some((true, value)) => Some(value),
-        _ => None,
-    };
-    let resolved =
-        crate::modes::resolve_with_lock(requested.as_db(), locked).map_err(anyhow::Error::msg)?;
-    if let Some(value) = &resolved.lock_to {
-        state.db.lock_session_mode(session_id, value.as_deref())?;
-    }
     // 开启时刻快照轮数上限与 token 预算（之后改设置不影响进行中的 goal）；
     // 预算允许本目标显式覆盖全局设置（create_goal 的 token_budget 参数）：
     // None=回落全局设置；Some(v)=本目标值（负数按 0=不设限，正数钳上限）。
@@ -1483,10 +1453,7 @@ pub fn start_with_budget(
     // 才由 supervise 转成 active 并开第 1 个执行轮（见 `draft` 模块文档）。
     let doc_path = doc_path_display(&state.db, session_id);
     let prompt = draft_prompt(objective, max_turns, token_budget, &doc_path);
-    let run =
-        state
-            .runs
-            .create_with_mode(session_id, &prompt, resolved.effective.as_deref(), images)?;
+    let run = state.runs.create_with_images(session_id, &prompt, images)?;
     let goal = Goal {
         id: new_goal_id(),
         session_id: session_id.to_string(),
@@ -1766,10 +1733,9 @@ fn start_execution(state: &SharedState, goal: &mut Goal) {
         goal.token_budget,
         goal.doc_drift == 1,
     );
-    let mode = session_mode(&state.db, &goal.session_id);
     let run = match state
         .runs
-        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)
+        .create_with_images(&goal.session_id, &prompt, None)
     {
         Ok(r) => r,
         Err(e) => {
@@ -1818,10 +1784,9 @@ fn advance_draft(state: &SharedState, goal: &mut Goal, last_output: Option<&str>
         last_output,
         None,
     );
-    let mode = session_mode(&state.db, &goal.session_id);
     let run = match state
         .runs
-        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)
+        .create_with_images(&goal.session_id, &prompt, None)
     {
         Ok(r) => r,
         Err(e) => {
@@ -1906,13 +1871,7 @@ fn draft_prompt_retry(
 /// 续跑/恢复新轮的运行模式：会话已锁定时用锁定值，未锁定 → `None`（默认全能力）。
 /// **唯一实现**——两个建轮点（推进 [`advance`] / 恢复 [`resume`]）共用；各写一份时
 /// 漏掉「未锁定时取 None」的分支会让目标轮悄悄用错模式。
-fn session_mode(db: &Db, session_id: &str) -> Option<String> {
-    db.session_mode_lock(session_id)
-        .ok()
-        .flatten()
-        .and_then(|(locked, v)| if locked { v } else { None })
-}
-
+///
 /// 推进到下一轮：轮数 +1 → 超限判 failed → token 预算检查 → 重置本轮声明 →
 /// 建续跑 run → 更新 goal。
 /// 续跑 run 创建失败（DB 故障）时目标只能判 failed——没有可恢复的执行载体。
@@ -1961,10 +1920,9 @@ fn advance(
         goal.report = None;
     }
     let prompt = continuation_prompt(goal, last_status, last_output, last_error);
-    let mode = session_mode(&state.db, &goal.session_id);
     let run = match state
         .runs
-        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)
+        .create_with_images(&goal.session_id, &prompt, None)
     {
         Ok(r) => r,
         Err(e) => {
@@ -2033,10 +1991,9 @@ fn fire_retry(state: &SharedState, goal: &mut Goal) -> bool {
         None,
         Some("上一轮以失败收尾；本轮是对它的重试"),
     );
-    let mode = session_mode(&state.db, &goal.session_id);
     let run = match state
         .runs
-        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)
+        .create_with_images(&goal.session_id, &prompt, None)
     {
         Ok(r) => r,
         Err(e) => {
@@ -2199,10 +2156,9 @@ fn resume(state: &SharedState, goal_id: &str, note: Option<&str>) -> anyhow::Res
         goal.doc_drift == 1,
         note,
     );
-    let mode = session_mode(&state.db, &goal.session_id);
     let run = state
         .runs
-        .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)?;
+        .create_with_images(&goal.session_id, &prompt, None)?;
     let now = crate::clock::now_rfc3339();
     goal.status = STATUS_ACTIVE.into();
     goal.turns = turns;
@@ -2713,18 +2669,10 @@ struct StartGoalReq {
     /// 本目标的 token 预算覆盖；缺省/null → 用全局设置快照；0/负数 → 不设限。
     #[serde(default)]
     token_budget: Option<i64>,
-    /// 本次目标**首轮要用的模式**（与 `POST /api/chat` 的 `mode` 同口径）。
-    ///
-    /// 为什么必须有（2026-10-15 修，用户报的缺陷）：旧实现硬编码 `None`，
-    /// 于是「用 /goal 会强制切换成默认 mode，用户想用的自定义 mode 被丢弃」——
-    /// 首轮 run 的 system 是默认模式的，而且这一下就把**会话锁死**为默认全能力
-    /// （后续普通任务也跟着错）。缺省/null = 不指定（由锁定值/默认决定）。
-    #[serde(default)]
-    mode: Option<String>,
     /// 随目标描述提交的图片（粘贴/拖拽的 PNG 等），每项 `{ mime, data }`（base64）。
     ///
     /// 为什么必须有（2026-10-18 修）：输入区在 Goal 模式下仍能贴图/选图，而旧端点
-    /// 只收 `objective` 文本——那些图片落到 `create_with_mode(..., None)` 上被静默丢掉，
+    /// 只收 `objective` 文本——那些图片落到 `create(..., None)` 上被静默丢掉，
     /// 用户看到缩略图还在、模型却当它不存在。上限与 `/api/chat` 共用 `validate_input`。
     #[serde(default)]
     images: Vec<crate::llm::ImagePart>,
@@ -2755,7 +2703,7 @@ async fn start_handler(
         &id,
         objective,
         req.token_budget,
-        req.mode.as_deref(),
+        None,
         images_json.as_deref(),
     ) {
         Ok(goal) => (StatusCode::CREATED, Json(goal)).into_response(),

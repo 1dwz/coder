@@ -92,8 +92,7 @@ pub(super) struct QueueReq {
     pub(super) content: String,
     #[serde(default)]
     pub(super) images: Vec<crate::llm::ImagePart>,
-    /// 可选：运行模式（`plan` = 只读）。与 `POST /api/chat` 同口径，
-    /// 排队行会把它带到出队时创建的 run —— 否则只读任务出队即升级为全能力。
+    /// **已移除**：非空值返回 400（不静默降级）。单系统之后没有模式可选。
     #[serde(default)]
     pub(super) mode: Option<String>,
 }
@@ -111,40 +110,21 @@ pub(super) async fn queue_run(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let session = match state.db.get_session(&id) {
+    let _session = match state.db.get_session(&id) {
         Ok(Some(s)) => s,
         Ok(None) => return session_not_found(),
         Err(e) => return server_err(e),
     };
-    // 与 `POST /api/chat` 同口径：请求侧严格校验 → 会话级锁定 → 首次提交写锁。
-    // 排队行携带的是**本轮真正生效**的模式（而非请求原值），否则「锁定为具名模式的会话」
-    // 出队后会被排队行里的空 mode 还原成默认全能力。
-    let requested =
-        match crate::run_mode::RunMode::parse_requested(&session.cwd, req.mode.as_deref()) {
-            Ok(m) => m,
-            Err(e) => return error_response(StatusCode::BAD_REQUEST, e),
-        };
-    let locked = match state.db.session_mode_lock(&id) {
-        Ok(Some((true, value))) => Some(value),
-        Ok(Some((false, _))) => None,
-        Ok(None) => None,
-        Err(e) => return server_err(e),
-    };
-    let resolved = match crate::modes::resolve_with_lock(requested.as_db(), locked) {
-        Ok(r) => r,
-        Err(e) => return error_response(StatusCode::CONFLICT, e),
-    };
-    if let Some(value) = &resolved.lock_to {
-        if let Err(e) = state.db.lock_session_mode(&id, value.as_deref()) {
-            return server_err(e);
-        }
+    if req.mode.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "模式已移除：请去掉请求里的 mode 字段",
+        );
     }
-    match state.db.enqueue_run(
-        &id,
-        &req.content,
-        images_json.as_deref(),
-        resolved.effective.as_deref(),
-    ) {
+    match state
+        .db
+        .enqueue_run(&id, &req.content, images_json.as_deref(), None)
+    {
         Ok(q) => {
             // 会话空闲（无活跃任务）时立刻出队执行，避免「排在队列里却没人推动」
             agent::promote_queued_now(&state, &id);
@@ -189,9 +169,7 @@ pub(super) async fn remove_queue(
 
 /// 编辑一条排队任务的请求体。
 ///
-/// 只有 `content`：图片与运行模式（`plan` = 只读）**不接受**在编辑里改动 ——
-/// 编辑顺带改模式就是「排队的只读任务在开始前被静默升级为全能力」的入口，
-/// 想要别的模式请撤销后重新排队（见 [`update_queue`] 与 `QueuedRun::mode`）。
+/// 只有 `content`：图片**不接受**在编辑里改动（用户已选定的附件不该被一次文字编辑丢掉）。
 #[derive(Deserialize)]
 pub(super) struct QueueEditReq {
     /// 修改后的正文
@@ -352,7 +330,7 @@ pub(super) async fn retry_run(
     let new_run = match state.db.create_run_if_idle(
         &old.session_id,
         &old.user_content,
-        old.mode.as_deref(),
+        None,
         old.images.as_deref(),
     ) {
         Ok(r) => r,

@@ -38,9 +38,8 @@ description: 自迭代日志
 | 数据丢失取证 | `数据库丢失取证.md` |
 | 局域网对外访问 / 访问口令 | `局域网访问鉴权.md` |
 | 写路径限制（`write_sandbox`，可选 workspace 语义 / 只管两个写工具） | `写路径限制.md` |
-| 运行模式 / 模式系统 / 只读回退（plan） | `运行模式与只读门禁.md` |
-| 工具注册表 / 执行流水线 / 声明式 preset（施工图） | `docs/DESIGN-tool-registry-and-presets.md`（历史记录，其项目级那一道已随项目级工具开关删除） |
-| 模式设置页 / 模式 tools 白名单（已取代项目级工具开关） | `模式设置与工具白名单.md` |
+| 单系统提示词 / 只读回退 | `单系统提示词与只读回退.md` |
+| 子代理工具白名单 | `子代理子系统.md` |
 | 文件快照 / 撤销本次任务的改动 | `文件快照与撤销.md` |
 | 任务何时算结束（finish_task） | `agent-run-lifecycle.md` |
 | 任务结论卡（HTML 格式、正文折叠） | `agent-run-lifecycle.md`；用户文档见 `docs/CONFIGURATION.md` §6.4 |
@@ -113,12 +112,11 @@ description: 自迭代日志
 3. **已扫空的轴（别再花时间重扫）**：宽度×静默截断、`console.warn`、弹层 Esc 覆盖
    （见 `前端键盘与焦点.md`）、`/api/health` 的 degraded 判据码（5 个码与前端映射一一对应）、
    `/api/sessions` 与 `/api/rules` 等载荷字段与界面读取处（逐项核过）。
-4. **设置页「读不到 ≠ 没有」这条轴已扫完**（2026-10-20 收尾）：全部 10 个分区的
+4. **设置页「读不到 ≠ 没有」这条轴已扫完**（2026-10-20 收尾，模式分区已于 2026-10-22 删除）：
    主数据请求逐个注入过失败。已修的 5 处见 `前端静默失败与缓存毒化.md` 的表。
-   逐项核过、**判为无需改**的：`useModes::loadModes` 的 catch 已 `setModes([])` 并
-   `setModeErr(...)`，`settingsModes.jsx` 会渲染 `⚠ {error}`（列表仍写「（没有对外模式）」，
-   但错误在场 → 不构成静默）；`settingsShell.jsx` 的导航徽标只在 `navBadge(it.key) != null` 时挂，
-   `navBadgeCount` 对 modes/agents/storage 的 0 返回 `null`，不占位。**不要重扫这 10 个分区。**
+   逐项核过、**判为无需改**的：`useAgents` 的失败分支会如实报错，`settingsAgents.jsx`
+   渲染 `⚠ {error}`；`settingsShell.jsx` 的导航徽标只在 `navBadge(it.key) != null` 时挂，
+   `navBadgeCount` 对 agents/storage 的 0 返回 `null`，不占位。**不要重扫这些分区。**
    再往下的便宜探针只剩「主界面成对读数」，且**必须先有失败读数**再改代码。
    子代理单独试跑代价最高，优先级最低。
 

@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs'
 import { stripNoise } from '../scripts/stripNoise.mjs'
 
 import { splitTools, groupExternalTools, wildcardForGroup, groupToolNames } from './toolsCatalog.js'
-import { isWildcardEntry } from './modeEditor.js'
+import { isWildcardEntry } from './toolEntries.js'
 import { SETTINGS_GROUPS, settingsItem } from './settingsModel.js'
 
 import { runCases } from './testRunner.mjs'
@@ -21,7 +21,6 @@ const APP = readFileSync(new URL('./App.jsx', import.meta.url), 'utf8')
 const SIDEBAR = readFileSync(new URL('./sidebar.jsx', import.meta.url), 'utf8')
 const CATALOG = readFileSync(new URL('./settingsCatalog.jsx', import.meta.url), 'utf8')
 const CARDS = readFileSync(new URL('./settingsCards.jsx', import.meta.url), 'utf8')
-const MODES = readFileSync(new URL('./settingsModes.jsx', import.meta.url), 'utf8')
 const AGENTS = readFileSync(new URL('./settingsAgents.jsx', import.meta.url), 'utf8')
 // 选择器本体住在共享模块（两个分区各写一份已实测漂移）。
 // 断言因此分两层写：**属性**扫 PICKER（唯一实现），**接线**扫两个分区——
@@ -147,7 +146,7 @@ t('MCP 工具不再逐个列出（按 server 的启用开关在「MCP」分区�
 
 // ---------------- ③′ 共享纯逻辑不得再长出副本 ----------------
 //
-// `normalizeNames` 曾在 `toolsCatalog.js` / `modeEditor.js` / `agentEditor.js` 各存一份、
+// `normalizeNames` 曾在 `toolsCatalog.js` / `agentEditor.js` 各存一份、
 // **逐字节相同**。它与 `dupfind.ps1` 的默认窗口擦肩而过：那个实现是 10 行，而扫描窗口是 12 行
 // ——「跨位置重复块」检查看不见它，所以这类副本能长期存在且无人发觉。
 // 判据只能是「实现只许有一处」，不能指望体积扫描。
@@ -156,15 +155,14 @@ t('normalizeNames 只有一份实现，另外两处必须是转出', () => {
   const def = /export function normalizeNames\(/
   const reexport = /export \{ normalizeNames \}/
   const cat = readFileSync(new URL('./toolsCatalog.js', import.meta.url), 'utf8')
-  const modes = readFileSync(new URL('./modeEditor.js', import.meta.url), 'utf8')
   const agents = readFileSync(new URL('./agentEditor.js', import.meta.url), 'utf8')
   assert.match(cat, def, '唯一实现必须留在 toolsCatalog.js（它是零 import 的叶子模块）')
   assert.doesNotMatch(cat, reexport, 'toolsCatalog.js 不该转出（它就是实现那一处）')
-  for (const [src, why] of [[modes, 'modeEditor.js'], [agents, 'agentEditor.js']]) {
+  for (const [src, why] of [[agents, 'agentEditor.js']]) {
     assert.doesNotMatch(src, def, `${why}不得再自带一份实现（三份副本已实测存在过）`)
     assert.match(src, reexport, `${why}必须转出共享实现，否则调用方拿不到这个符号`)
     // 转出之外还得**本地导入**：只写 `export { x } from` 时文件内部用不了它，
-    // 而内部调用点（modePayload / agentDirty 等）是真实存在的。
+    // 而内部调用点（agentDirty / agentDirty 等）是真实存在的。
     //
     // 断言**不锁 import 的成员列表**：该文件还会从同一个叶子模块导入别的共享件
     // （如 `isExternalToolName` / `nameShapeError`），把成员写死会在合法的加导入时假红
@@ -227,14 +225,12 @@ t('wildcardForGroup：组 → 白名单通配项，形态与后端 validate_tool
 
 t('模式编辑器必须真的渲染外部来源分组与通配清单', () => {
   // 纯函数测通 ≠ 界面接上了：漏掉接线时工具不显示、通配无从添加，而所有单测照绿。
-  assert.match(MODES, /groupExternalTools\(externalTools\)/, '必须按提供方分组渲染外部工具')
   assert.match(PICKER, /wildcardForGroup/, '组头必须能写通配规则')
   assert.match(PICKER, /ExternalGroup/, '外部来源要有独立的分组组件（含整组动作）')
   assert.match(PICKER, /WildcardList/, '通配项要有独立的可见/可删清单')
-  assert.match(APP, /externalTools=/, 'App 必须把 MCP / 插件工具传给模式分区')
   // 两个分区都必须把「内置分组 + 外部来源分组」交给共享选择器：
   // 漏传 extGroups 时外部工具整块不显示，而所有单测照绿（它们只测纯函数）。
-  for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区']]) {
+  for (const [src, why] of [[AGENTS, '子代理分区']]) {
     assert.match(src, /groups=\{groups\}/, `${why}必须把内置分组传进选择器`)
     assert.match(src, /extGroups=\{extGroups\}/, `${why}必须把外部来源分组传进选择器（漏传 = 那一整块不显示）`)
   }
@@ -250,7 +246,7 @@ t('模式编辑器必须真的渲染外部来源分组与通配清单', () => {
 
 t('共享选择器：两个分区都导入并渲染它，且都不再自带一份实现', () => {
   assert.match(PICKER, /export function ToolPickerBody\(/, '共享入口组件必须存在且具名导出')
-  for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区']]) {
+  for (const [src, why] of [[AGENTS, '子代理分区']]) {
     assert.match(
       src, /import \{ ToolPickerBody \} from '\.\/settingsToolPicker\.jsx'/,
       `${why}必须导入共享选择器（各写一份必然漂移）`,
@@ -276,7 +272,6 @@ t('共享选择器：`intro` / `outro` 由调用方给，两分区各自保留�
   // 子代理侧提醒「这份名单与运行模式无关」），因此它们只能是插槽，不能并进共享正文。
   assert.match(PICKER, /\{intro\}/, '共享正文必须留出 intro 插槽')
   assert.match(PICKER, /\{outro\}/, '共享正文必须留出 outro 插槽')
-  assert.match(MODES, /intro=\{\(/, '模式分区必须通过 intro 传它那段「绝对名单 / 另一条开关」说明')
   assert.match(AGENTS, /outro=\{\(/, '子代理分区必须通过 outro 传它那段「与运行模式无关」说明')
 })
 
@@ -309,7 +304,7 @@ t('工具权限区：三个入口齐备，且「不加载外部」是另一条�
   // 旧文案说「MCP 与插件工具不受本白名单管辖」，与后端契约相反：
   // 白名单是绝对名单，外部工具同样要显式放行（`apply_pipeline` 对 defs 一视同仁）。
   // 两个分区与共享模块都不得出现这句过时文案。
-  for (const [src, why] of [[MODES, '模式分区'], [AGENTS, '子代理分区'], [PICKER, '共享选择器']]) {
+  for (const [src, why] of [[AGENTS, '子代理分区'], [PICKER, '共享选择器']]) {
     assert.doesNotMatch(
       src,
       /不受本白名单管辖/,

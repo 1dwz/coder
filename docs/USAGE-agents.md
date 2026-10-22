@@ -33,6 +33,13 @@ Coder 的「子代理类型」机制：主 agent 派发子任务时，通过 `sp
 
 - `agent` 缺省 = `general`（通用子代理）。
 - `agent` 指定的类型不存在 → 回落 `general` 并记 warn，任务不中断。
+- 要**后台执行**：顶层加 `"background": true`。工具立即返回 `batch_id`，主 agent 可以先结束本轮；
+  之后用 `subagents_status` / `subagents_wait` / `subagents_cancel` 查询、等待、取消。
+- 要**嵌套派发**：默认深度 2（主 → 子 → 孙），到达上限的会话不再拿到 `spawn_subagent`；
+  深度与单根预算由设置页 `subagent_max_depth`（1–3）/ `subagent_max_runs_per_root`（1–200）控制。
+- 要**独立工作树**：任务项加 `"isolation": "worktree"`。子代理在独立 git worktree 执行，
+  结束后产出补丁文件（`<数据目录>/subagent-patches/<run_id>.patch`）与 `diff_stat`，**不自动合并**；
+  主工作区必须干净，否则会拒绝并提示先提交或改用 `shared`。
 
 ---
 
@@ -51,11 +58,12 @@ Coder 的「子代理类型」机制：主 agent 派发子任务时，通过 `sp
 
 **只读类型靠 `tools` 真门禁兜住**（2026-10-09 起）：`explore` 的 `tools` 只列
 `read_file` / `list_dir` / `search_code`，宿主按它裁剪——名单外的工具**既不下发也不可执行**。
-要自己造只读类型，同样只要把写类/执行类从 `tools` 里去掉即可，不必依赖运行模式。
+要自己造只读类型，同样只要把写类/执行类从 `tools` 里去掉即可，不必依赖父任务。
 
-**「能力边界由类型决定」是本机制的单一来源**：父任务的模式**不**影响子代理。
+**「能力边界由类型决定」是本机制的单一来源**：父任务**不**影响子代理的工具面。
 父任务只读时，它派出的 `general` 仍能按自己的类型写文件；反过来，父任务全能力也不会让
-一个只读类型拿到写类工具。想让某种子代理写不了文件，就去改它的类型。
+一个只读类型拿到写类工具。想让某种子代理写不了文件，就去改它的类型。唯一的跨层约束是
+**递归深度**：到达 `subagent_max_depth` 的会话不再下发 `spawn_subagent`，详见 §1。
 
 **内置只有这两类。**其余都是工作区/全局自定义类型（本仓就带一个 `reviewer`：
 `.coder/agents/reviewer.md`，只读缺陷审查）——它们在运行时一并出现在「可用子代理类型」清单里，
@@ -82,7 +90,7 @@ Coder 的「子代理类型」机制：主 agent 派发子任务时，通过 `sp
   是模型决定「用哪个类型」的全部信息）——照抄会让两个类型在清单里长得一模一样，
   模型无从区分、用户也看不出哪个是变体，必须重写。
 
-新建表单的名字判据（模式与子代理**共用一份实现**，见 `frontend/src/definitionNames.js`）：
+新建表单的名字判据（见 `frontend/src/definitionNames.js`）：
 
 | 情形 | 判定 | 为什么 |
 | --- | --- | --- |
@@ -133,7 +141,7 @@ tools: read_file, write_file, run_command
 | `name` | 否 | 回退为文件名（去 `.md`）；也是 `agent` 字段的匹配值 |
 | `description` | 否 | 回退为正文首个非标题行；注入主 agent 的类型清单 |
 | `when_to_use` | 否 | 清单中「何时用」提示，辅助模型选型 |
-| `tools` | 否 | 逗号分隔的工具清单；缺省/空 = **不限制**。**它是真门禁**（2026-10-09 起）：子代理的 `run_exec` 按它裁剪——名单外的工具既不下发也不可执行，执行期由同一个 `Pipeline::check` 再拒一次。写法与模式白名单同口径（含 `mcp__<server>__*` 通配） |
+| `tools` | 否 | 逗号分隔的工具清单；缺省/空 = **不限制**。**它是真门禁**（2026-10-09 起）：子代理的 `run_exec` 按它裁剪——名单外的工具既不下发也不可执行，执行期由同一个 `Pipeline::check` 再拒一次。写法支持 `mcp__<server>__*` / `ex__<plugin>__*` 前缀通配 |
 
 正文字段：**整段正文**即该类型系统提示词的**第一部分**（角色定义），运行时作为那个子代理
 system 消息的主体（环境与项目上下文由宿主接在正文之后；不再拼进任务正文）。
@@ -164,8 +172,8 @@ system 消息的主体（环境与项目上下文由宿主接在正文之后；�
 
 - 判定用 `agents::is_builtin_name(name)`（内置表逐名字比对），**不是**看当前解析结果里那条的
   `builtin` 标记——手写一份覆盖文件后仍要认得出它是保留名。
-- 手写 `<内置名>.md` **不会生效**（`agents::collect` 先去重，内置永远在前）。这与模式不同：
-  模式的同名 `.md` 是**覆盖**，子代理的是**被忽略**。因此子代理侧没有「回落到下一层」这回事，
+- 手写 `<内置名>.md` **不会生效**（`agents::collect` 先去重，内置永远在前）。
+  因此子代理侧没有「回落到下一层」这回事，
   删掉一个自定义类型它就是消失了，不会回到某个内置定义。
 - **但「被忽略」不再是静默的**：`GET /api/agents` 的 `shadowed` 数组如实列出这些文件
   （含路径与原因），设置页「子代理」分区渲染成告警块。层级冲突（项目级 vs 全局同名）
@@ -188,19 +196,18 @@ ANSI/GBK 的定义文件不会被整体丢弃。
 设置页「子代理」分区的编辑器底部有一个**「生效工具预览」**块（内置类型也能看），
 也可以直接调 `GET /api/agents/:name/effective?cwd=`。
 
-与模式侧那个预览（`GET /api/modes/:name/effective`）**响应同形、判据同源**，
-但**入参不同**——这是它必须单独存在的原因，也是它最容易被误判的一点：
+预览的判据与真实下发同源（`agent::assemble_tool_defs` + `Pipeline::check`）：
 
-| 前提 | 子代理 | 主任务 |
-| --- | --- | --- |
-| 运行模式 | **`default`**（子 run 的 `mode` 列恒为 `NULL`，**父模式不传染**） | 会话锁定的那个模式 |
-| 能否派生子代理 | **否**（限深 1，候选集里没有 `spawn_subagent`） | 是 |
-| 长期目标 | 否（子代理跑在自己的新会话里） | 是活跃目标的当前轮时为是 |
-| 工具白名单 | **该类型自己的 `tools`** | 模式自己的 `tools` |
+| 前提 | 子代理 |
+| --- | --- |
+| 工作区只读回退 | 目录不存在时写类工具被禁（`layer="workspace"`） |
+| 能否派生子代理 | **否**（限深 1，候选集里没有 `spawn_subagent`） |
+| 长期目标 | 否（子代理跑在自己的新会话里） |
+| 工具白名单 | **该类型自己的 `tools`**（`layer="agent_type"`） |
 
-响应里这些前提**如实回显**（`mode` / `allow_subagents` / `goal_active`）：它们是两个预览的
-全部差异来源，而差异本身在离线测试里可能不可观测（`spawn_subagent` 只在子代理 runner 已注册时
-才进候选集，而那是进程级单例）——**不自报前提的话，「限深 1 被误传成 true」这类改动会一直绿灯**
+响应里这些前提**如实回显**（`workspace_missing` / `allow_subagents` / `goal_active`）：
+差异本身在离线测试里可能不可观测（`spawn_subagent` 只在子代理 runner 已注册时才进候选集，
+而那是进程级单例）——**不自报前提的话，「限深 1 被误传成 true」这类改动会一直绿灯**
 （本轮实测踩到过这个假绿）。
 
 前端还会顺手算出**「名单里哪些项命中不了任何工具」**——那是配置唯一的静默失效形态
@@ -292,8 +299,8 @@ curl "http://127.0.0.1:7610/api/agents/explore/effective?cwd=D:/proj"
 | `routes/mod.rs` | `/api/agents` 路由注册（处理体在 `agents_admin.rs`） |
 | `crates/app/src/paths.rs` | `agents_dir()`（全局目录） |
 | `frontend/src/settingsAgents.jsx` | 设置页「子代理」分区（可写编辑器 + 生效预览 + 被忽略文件的删除入口） |
-| `frontend/src/settingsToolPicker.jsx` | **共享的工具白名单选择器**（「模式」与「子代理」两个分区同一个组件；差异只走 `intro` / `outro` 插槽） |
-| `frontend/src/settingsEffective.jsx` | **共享的生效预览面板**（「模式」与「子代理」两个分区同一个组件） |
+| `frontend/src/settingsToolPicker.jsx` | **工具白名单选择器**（现在只由「子代理」分区使用） |
+| `frontend/src/settingsEffective.jsx` | 生效预览面板（「子代理」分区） |
 | `frontend/src/toolPreview.js` | 预览的共享纯逻辑（命中判定 / 未命中项 / 结论文案），单测 `toolPreview.test.mjs` |
 | `frontend/src/agentEditor.js` | 该分区的纯逻辑（校验 / 草稿 / 脏判定 / 作用域），单测 `agentEditor.test.mjs` |
 | `frontend/src/settingsCatalog.jsx` | 设置页「工具与能力」分区的「子代理类型」只读总览 |

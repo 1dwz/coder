@@ -1,6 +1,6 @@
 // 生效预览的**共享纯逻辑**（模式端点与子代理类型端点共用）。
 //
-// 两个端点（`GET /api/modes/:name/effective` 与 `GET /api/agents/:name/effective`）的响应
+// 两个端点（`GET /api/agents/:name/effective` 与 `GET /api/agents/:name/effective`）的响应
 // 同形，前端要做的事也完全一样。放在这里而不是各自一份：两份判据必然漂移，而漂移的症状是
 // 「同一个工具在模式页被标成未命中、在子代理页却是正常的」——**同一事实两处不同答案**，
 // 是最难被用户发现的一类缺陷。
@@ -9,13 +9,13 @@
 // 本文件负责的部分：把「白名单里哪些项**命中不了任何工具**」算出来。那是配置**唯一的静默
 // 失效形态**——名单里写错一项，工具只是静默消失，用户看不到任何报错。
 
-import { isWildcardEntry, wildcardPrefix } from './modeEditor.js'
+import { isWildcardEntry, wildcardPrefix } from './toolEntries.js'
 import { normalizeNames, EXTERNAL_TOOL_PREFIXES } from './toolsCatalog.js'
 
 /// 外部来源前缀 → 来源类别（与后端 `mcp::TOOL_PREFIX` / `plugins::TOOL_PREFIX` 逐字一致）。
 ///
 /// 这里是**转出**而不是自己写一份：唯一实现在 `toolsCatalog.js`
-/// （本模块与 modeEditor / toolsCatalog 三处共用），
+/// （本模块与 toolEntries / toolsCatalog 三处共用），
 /// 由 `toolPreview.test.mjs` 解析 Rust 源码把守。
 export const EXTERNAL_SOURCE_PREFIXES = EXTERNAL_TOOL_PREFIXES
 
@@ -138,8 +138,8 @@ export function unreachableEntries(list, universe, sources = []) {
 /// 预览响应里「工具全集」的取法（**唯一实现**）。
 ///
 /// 全量工具名 = `allowed ∪ blocked`。两个页面必须用同一个取法：预览响应的两种形态里，
-/// 模式端点有 `roster`（模式的名单）、子代理端点有 `declared_tools`（类型的名单），
-/// 两者都可能为 `null` / 空数组，因此**不能用它们当全集**。
+/// 子代理端点有 `declared_tools`（类型的名单），可能为 `null` / 空数组，
+/// 因此**不能用它当全集**。
 export function universeOf(effective) {
   const allowed = Array.isArray(effective?.allowed) ? effective.allowed : []
   const blocked = Array.isArray(effective?.blocked) ? effective.blocked : []
@@ -150,11 +150,8 @@ export function universeOf(effective) {
 
 /// 预览结果的一句话结论（数字来自端点读数，界面不得另算一遍）。
 ///
-/// 两种端点共用。差异里**唯一需要分支的是「谁的白名单拦的」**——模式端点里那个类型是用户
-/// 指定的（`agent` 字段，可能为空），子代理端点里就是**正在预览的这个类型自己**。
-/// 判据用后端显式下发的 `subject`（`"mode"` / `"agent"`），**不靠猜字段在不在**：
-/// 猜的判据在字段改名后会静默走错分支，而症状是一句读起来像
-/// 「explore 的白名单拦下了 explore」的文案——不报错，只是说错话。
+/// 差异里**唯一需要分支的是「谁拦的」**：工作区目录不存在 vs 子代理类型白名单。
+/// 判据用后端显式下发的 `layer`（`workspace` / `agent_type`），不靠猜字段在不在。
 export function effectiveSummary(effective) {
   if (!effective) return ''
   const c = effective.counts || {}
@@ -163,20 +160,15 @@ export function effectiveSummary(effective) {
   const cand = Number(c.candidates) || 0
   const parts = []
   if (effective.workspace_missing) {
-    parts.push('工作区目录不存在，宿主会强制按只读（plan）运行，这里就是那时的实际能力')
+    parts.push('工作区目录不存在：宿主强制禁用写类工具与命令执行')
   }
-  const agentBlocked = (Array.isArray(effective.blocked) ? effective.blocked : [])
-    .filter((b) => b.layer === 'agent_type').length
+  const blockedList = Array.isArray(effective.blocked) ? effective.blocked : []
+  const agentBlocked = blockedList.filter((b) => b.layer === 'agent_type').length
+  const workspaceBlocked = blockedList.filter((b) => b.layer === 'workspace').length
   let line = `候选 ${cand} 项：放行 ${allowed} 项，拦截 ${blocked} 项`
-  if (agentBlocked > 0) {
-    line += effective.subject === 'agent'
-      ? `（其中 ${agentBlocked} 项被子代理类型自己的白名单拦下）`
-      : `（其中 ${agentBlocked} 项是被子代理类型「${effective.agent}」的白名单拦的）`
-  }
+  if (workspaceBlocked > 0) line += `（其中 ${workspaceBlocked} 项因工作区不存在被禁）`
+  if (agentBlocked > 0) line += `（其中 ${agentBlocked} 项被子代理类型自己的白名单拦下）`
   parts.push(line)
-  if (effective.external === false) {
-    parts.push('该模式不加载外部资源：MCP / 插件 / 技能连装配阶段都不参与（清单里的外部项不会生效）')
-  }
   if (effective.unrestricted === true) {
     parts.push('该类型未声明工具白名单 → 不限制（能调用放行集合里的全部工具）')
   }

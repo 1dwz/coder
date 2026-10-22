@@ -15,16 +15,13 @@ use crate::agent;
 use crate::db::resolve_message_kind;
 use crate::state::SharedState;
 
-/// 子代理类型定义读写端点（列表 / 详情 / 新建与编辑 / 删除），从本文件抽出：
-/// 与 [`modes_admin`] 同构的**配置管理面**（用户此前只能手写 `.coder/agents/*.md`）。
+/// 子代理类型定义读写端点（列表 / 详情 / 新建与编辑 / 删除），从本文件抽出。
+/// 与 [`crate::agents`] 的定义面同源。
 mod agents_admin;
 /// MCP / 插件管理端点（从本文件抽出，见其模块文档）。
 mod mcp_plugins;
-/// 模式定义读写端点（列表 / 详情 / 新建与编辑 / 删除），从本文件抽出：
-/// 这组端点是**配置管理面**，与对话/任务主链路无关（同 [`mcp_plugins`] 的划分理由）。
-mod modes_admin;
-#[cfg(test)]
-pub(crate) use modes_admin::mode_json_for_test;
+/// 系统提示词预览（主 agent 与子代理类型）。
+mod prompt;
 mod runs;
 mod tasks;
 mod tool_registry;
@@ -101,26 +98,16 @@ pub fn router() -> Router<SharedState> {
                 .post(tool_registry::add_tool)
                 .delete(tool_registry::remove_tool),
         )
-        // 模式系统（多模式 + 会话前选择 + 会话后锁定）。
-        // `/api/presets` 保留为兼容别名：老前端/外部调用方仍能拉到同一份清单。
-        .route("/api/modes", get(list_modes))
-        .route("/api/presets", get(list_modes))
-        // 单个模式的完整定义 / 新建与编辑 / 删除（写 `<cwd>/.coder/modes/<name>.md`）。
-        .route(
-            "/api/modes/:name",
-            get(modes_admin::get_mode)
-                .put(modes_admin::put_mode)
-                .delete(modes_admin::delete_mode),
-        )
-        // 生效工具预览（只读）：该模式下**实际会下发**哪些工具、被哪一层拦下。
-        // 判据与真实下发完全同源（`agent::assemble_tool_defs` + `Pipeline::check`），
-        // 因此它不会与真实行为分叉；`cwd` / `session_id` 二选一。
-        .route(
-            "/api/modes/:name/effective",
-            get(modes_admin::mode_effective),
-        )
-        // 指令预览（只读）：某模式 / 子代理类型最终下发的 system 全文（与真实运行同源）。
-        .route("/api/prompt/preview", get(modes_admin::prompt_preview))
+        // 单系统提示词预览（只读）：主 agent 的 system 全文 + 首轮上下文。
+        // 与真实运行同源（`agent::build_system_prompt`）。
+        .route("/api/prompt", get(prompt::main_prompt))
+        // 子代理类型的 system 预览（`kind=agent&name=`）。
+        .route("/api/prompt/preview", get(prompt::preview))
+        // 后台子代理批次的观测面：与内置工具 `subagents_status` / `subagents_wait`
+        // / `subagents_cancel` 调用同一份实现，避免「模型看得到、人看不到」。
+        .route("/api/subagents/status", get(subagent_status))
+        .route("/api/subagents/wait", get(subagent_wait))
+        .route("/api/subagents/cancel", post(subagent_cancel))
         .route("/api/mcp/servers", get(mcp_plugins::list_mcp_servers))
         .route("/api/mcp/reload", post(mcp_plugins::mcp_reload))
         .route(
@@ -250,10 +237,6 @@ async fn list_sessions(
                         "cwd": s.cwd,
                         "cwd_exists": exists,
                         "title": s.title,
-                        // 模式锁定信息：前端据此在会话列表/聊天区标注「本会话已锁定为 X」。
-                        // `mode = null` 既可能是「尚未提交过」，也可能是「锁定为默认全能力」——
-                        // 区分二者的判据是「该会话有没有消息」。
-                        "mode": s.mode,
                         "created_at": s.created_at,
                         "updated_at": s.updated_at,
                         "model": model,
@@ -295,20 +278,16 @@ async fn get_session_dto(
 
 /// 会话 DTO：`Session` 的全部字段 + **工作区目录是否仍在**。
 ///
-/// 为什么把「目录还在不在」放在会话 DTO 里：工作区目录被删除后该会话必然是只读的
-/// （判据见 [`crate::run_mode::RunMode::effective`]），而界面要在**不打开任务**的情况下
-/// 也能如实标注它（侧栏角标、聊天区常驻提示、设置页工具分区）。前端判断不了——
-/// 路径是**服务器**上的路径，浏览器无从 stat。
+/// 为什么把「目录还在不在」放在会话 DTO 里：工作区目录被删除后该会话的写类工具与命令执行
+/// 被宿主强制禁用（判据在 [`crate::tools::pipeline::Pipeline`]），而界面要在**不打开任务**的
+/// 情况下也能如实标注它（侧栏角标、聊天区常驻提示）。前端判断不了——路径是**服务器**上的
+/// 路径，浏览器无从 stat。
 pub(super) fn session_dto(s: &crate::db::Session, cwd_exists: bool) -> serde_json::Value {
     serde_json::json!({
         "id": s.id,
         "cwd": s.cwd,
         "cwd_exists": cwd_exists,
         "title": s.title,
-        // 模式锁定信息（会话级）：`mode = None` = 尚未提交过（仍可选）/ 锁定为默认全能力。
-        // 两义靠「本会话有没有消息」区分，故不下发额外的可选项开关字段：
-        // 模式系统对任何工作区都可用（身份文件不再禁用模式，见 `crate::modes` 模块文档）。
-        "mode": s.mode,
         "created_at": s.created_at,
         "updated_at": s.updated_at,
     })
@@ -680,8 +659,8 @@ struct ChatReq {
     /// 每项 `{ mime, data }`，data 为 base64（不含 data URL 前缀）。
     #[serde(default)]
     images: Vec<crate::llm::ImagePart>,
-    /// 可选：运行模式。省略 = 默认全能力；`plan` = 只读（写类工具不下发也不执行）。
-    /// 非法值被拒绝而不是降级，见 `RunMode::parse_requested`。
+    /// **已移除**：旧客户端可能仍发送 `mode`。非空值返回 400（不静默降级）。
+    /// 单系统之后没有任何模式可选，`system.md` / `append_system.md` 是唯一的主 agent 定制面。
     #[serde(default)]
     mode: Option<String>,
 }
@@ -747,6 +726,14 @@ pub(crate) fn validate_input(
 /// 事件订阅走 GET /api/runs/:id/events（先重放后实时）；
 /// **任务生命周期与前端连接解耦**——F5 刷新 / 切换会话 / 断网均不影响后台执行。
 async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Response {
+    // 旧客户端残留的 `mode`：**不静默忽略**。本仓纪律是不交付一个能力与所选不同的任务，
+    // 而现在已经不存在“所选模式”；接受并忽略会让旧客户端以为模式仍生效。
+    if req.mode.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+        return bad_request(
+            "模式已移除：请去掉请求里的 mode 字段。主 agent 只有一套 system，\
+             项目级定制请用 .coder/system.md 与 .coder/append_system.md",
+        );
+    }
     let images_json = match validate_input(&req.content, &req.images) {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -756,64 +743,21 @@ async fn chat(State(state): State<SharedState>, Json(req): Json<ChatReq>) -> Res
         Ok(None) => return session_not_found(),
         Err(e) => return server_err(e),
     };
-    // 模式解析：**先过请求侧严格校验（含「工作区有身份文件即禁用」），再过会话级锁定**。
-    //
-    // 顺序不可颠倒：先看锁定会让「身份文件已禁用模式」的会话在提交时被会话锁定值静默接管，
-    // 而用户压根没选过模式。
-    let requested =
-        match crate::run_mode::RunMode::parse_requested(&session.cwd, req.mode.as_deref()) {
-            Ok(m) => m,
-            // 非法 mode / 模式系统被禁用 是**调用方的输入错误** → 400；绝不能静默按默认模式跑：
-            // 客户端以为要的是受限模式，实际却拿到一个能直接改文件的全能力任务。
-            Err(e) => return bad_request(e),
-        };
-    // 会话级锁定：**首个任务定死模式**，此后所有轮次都用它。
-    // `locked=false` → 尚未锁定（`None`，本轮写入锁定值）；`locked=true` → 锁定为 `value`
-    //（`value=None` 表示锁定为默认全能力）。
-    //
-    // ⚠ 不能写成 `Some(if locked { value } else { None })`——那会把「未锁定」错当成
-    // 「已锁定为默认全能力」，于是任何带具体模式的**首个**任务都会被 409 拒。
-    let locked = match state.db.session_mode_lock(&req.session_id) {
-        Ok(Some((true, value))) => Some(value),
-        Ok(Some((false, _))) => None,
-        Ok(None) => None,
-        Err(e) => return server_err(e),
-    };
-    let resolved = match crate::modes::resolve_with_lock(requested.as_db(), locked) {
-        Ok(r) => r,
-        // 已锁定的会话收到不同的显式模式 → 409（不可在会话中途改模式）。
-        Err(e) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response()
-        }
-    };
-    // 首次提交：把会话锁定模式写库（原子，`mode_locked=0` 才写）。
-    if let Some(value) = &resolved.lock_to {
-        if let Err(e) = state
-            .db
-            .lock_session_mode(&req.session_id, value.as_deref())
+    let _ = session;
+    let run =
+        match state
+            .runs
+            .create_with_images(&req.session_id, &req.content, images_json.as_deref())
         {
-            return server_err(e);
-        }
-    }
-    let run = match state.runs.create_with_mode(
-        &req.session_id,
-        &req.content,
-        resolved.effective.as_deref(),
-        images_json.as_deref(),
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-                .into_response()
-        }
-    };
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response()
+            }
+        };
     // 经由 `agent::spawn_run` 而非裸 spawn：任务 future panic 时能补一次终态收尾，
     // 避免 run 永久停在 running / 活跃 entry 泄漏，把会话永久锁死（见 spawn_run 文档）。
     agent::spawn_run(state.clone(), run.id.clone(), true);
@@ -872,6 +816,12 @@ struct SettingsDto {
     /// 设置可能被手改成 200 而闸门已钳到 64，界面必须显示**真正生效**的那个数）。
     #[serde(default)]
     subagent_max_concurrency: usize,
+    /// 子代理最大嵌套深度（生效值，1–3）。
+    #[serde(default)]
+    subagent_max_depth: u32,
+    /// 单根委派预算（生效值，1–200）。
+    #[serde(default)]
+    subagent_max_runs_per_root: usize,
     /// 写路径限制档位（`off` / `workspace`，缺省 `off`）。只约束 `write_file` / `edit_file`
     /// 的**写入目标**；`read_file` / `list_dir` / `run_command` 不受它约束。
     #[serde(default)]
@@ -1127,6 +1077,8 @@ async fn get_settings(
         // 报**闸门实际生效值**（不是设置原值）：手改成 200 时闸门已钳到 64，
         // 界面显示原值会让人以为 200 生效了。
         subagent_max_concurrency: crate::subagent::global_gate_stats().0,
+        subagent_max_depth: crate::subagent::max_depth(&state.db),
+        subagent_max_runs_per_root: crate::subagent::max_runs_per_root(&state.db),
         // 同样报**归一后的生效值**：手写成 `WORKSPACE` / 乱写时工具侧按 off 跑，
         // 界面若原样回显那个串，用户会以为限制开着。
         write_sandbox: crate::tools::sandbox::setting(&state.db)
@@ -1308,6 +1260,12 @@ struct SettingsPut {
     /// 而不是只在启动读一次的配置。
     #[serde(default)]
     subagent_max_concurrency: Option<usize>,
+    /// 子代理最大嵌套深度（1–3，钳制后写库）。
+    #[serde(default)]
+    subagent_max_depth: Option<u32>,
+    /// 单根委派预算（1–200，钳制后写库）。
+    #[serde(default)]
+    subagent_max_runs_per_root: Option<usize>,
     /// 写路径限制档位：`off`（缺省）| `workspace`。**只约束写**（`write_file` / `edit_file`）。
     ///
     /// 写入后立刻在下一工具轮生效（`execute_tool_round` 每轮读一次设置）。未知取值按
@@ -1360,6 +1318,16 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
         }
         // 提问 / 长期目标设置：全部钳制到合法范围后写库。钳制（而不是 400 拒绝）
         // 与其它设置的宽容口径一致：写错一个数字不该让整份设置存不进去。
+        if let Some(d) = req.subagent_max_depth {
+            state
+                .db
+                .set_setting("subagent_max_depth", &d.clamp(1, 3).to_string())?;
+        }
+        if let Some(n) = req.subagent_max_runs_per_root {
+            state
+                .db
+                .set_setting("subagent_max_runs_per_root", &n.clamp(1, 200).to_string())?;
+        }
         if let Some(secs) = req.ask_timeout_secs {
             let clamped = secs.clamp(
                 crate::goal::ASK_TIMEOUT_MIN_SECS,
@@ -1459,25 +1427,6 @@ async fn list_commands(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
     .into_response()
 }
 
-/// 全部**对外提供**的模式（模式系统）：名称 / 说明 / 是否只读 / 工具 roster（`tools=null` 表示全量）/
-/// 是否会话锁定 / 是否加载外部扩展 / 专属系统指令是否存在 / 派出的子代理跑在哪个模式 /
-/// 定义来源（`source` / `file`）。
-///
-/// 内部模式（`plan`，宿主的只读回退）**不在这里**（[`crate::modes::selectable`]）：
-/// 它由「工作区目录不存在 ⇒ 强制只读」使用，提交它会 400。
-///
-/// 这是模式系统的**外部枚举面**：黑盒验收靠它确认各模式存在且 roster 与声明一致，
-/// 而不是去读内部结构体。
-///
-/// **不返回 `prompt` 正文**：专属系统指令是给模型的，界面只要知道「有没有」。
-/// 单个模式的完整定义（含正文）走 `GET /api/modes/:name`。
-///
-/// 响应体构造在 [`modes_admin::modes_payload`]：PUT / DELETE 的成功回执要把**同一份清单**
-/// 发回给前端，两处各拼一遍必然漂移（回执里的清单少了字段，前端保存后回填就会丢信息）。
-async fn list_modes(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
-    Json(modes_admin::modes_payload(&q.cwd)).into_response()
-}
-
 /// 全部工具清单（`GET /api/tools`）：内置 + MCP + 插件，供「工具查看」弹窗按来源分组展示。
 ///
 /// 内置工具经 [`crate::tools::BuiltinTools::status`] 给出；条件性内置工具
@@ -1488,8 +1437,63 @@ async fn list_modes(AxumQuery(q): AxumQuery<RulesQuery>) -> Response {
 ///
 /// **不再逐条标注 `enabled` / `gated`，也不再有 `policy_source`**：那是项目级工具开关
 /// （`.coder/tools.json`）的产物，该机制已整份删除——工具限制现在只在**每个运行模式自己的
-/// `tools` 白名单**里（见 `GET /api/modes`）。留着一个永远恒真的“可用”标记比删掉更糟：
+/// `tools` 白名单**里（见 `GET /api/agents`）。留着一个永远恒真的“可用”标记比删掉更糟：
 /// 它会让人以为还有一个全局开关在起作用。
+#[derive(Deserialize)]
+struct SubagentsQuery {
+    #[serde(default)]
+    batch_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+/// `GET /api/subagents/status?batch_id=|run_id=`：后台批次/单条子代理的实时状态。
+async fn subagent_status(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<SubagentsQuery>,
+) -> Response {
+    Json(crate::subagent::status_json(
+        &state.db,
+        q.batch_id.as_deref(),
+        q.run_id.as_deref(),
+    ))
+    .into_response()
+}
+
+/// `GET /api/subagents/wait?batch_id=|run_id=&timeout_secs=`：等待批次到达终态。
+///
+/// 超时返回 `timed_out:true`（不是错误）；与内置工具同一份实现，轮询间隔 500ms。
+async fn subagent_wait(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<SubagentsQuery>,
+) -> Response {
+    Json(
+        crate::subagent::wait_json(
+            &state.db,
+            q.batch_id.as_deref(),
+            q.run_id.as_deref(),
+            q.timeout_secs.unwrap_or(300),
+        )
+        .await,
+    )
+    .into_response()
+}
+
+/// `POST /api/subagents/cancel?batch_id=|run_id=`：请求取消后台批次（幂等）。
+async fn subagent_cancel(
+    State(state): State<SharedState>,
+    AxumQuery(q): AxumQuery<SubagentsQuery>,
+) -> Response {
+    Json(crate::subagent::cancel_batch(
+        &state,
+        q.batch_id.as_deref(),
+        q.run_id.as_deref(),
+    ))
+    .into_response()
+}
+
 async fn list_tools(
     State(state): State<SharedState>,
     AxumQuery(_q): AxumQuery<files::RulesQuery>,
@@ -1512,6 +1516,9 @@ async fn list_tools(
         crate::skills::tool_def_def(),
         crate::commands::tool_def_def(),
         crate::subagent::tool_def_def(),
+        crate::subagent::lifecycle_tool_defs()[0].clone(),
+        crate::subagent::lifecycle_tool_defs()[1].clone(),
+        crate::subagent::lifecycle_tool_defs()[2].clone(),
         crate::agent::mcp_reconnect_tool_def_def(),
         crate::plan::tool_def_def(),
         crate::finish::tool_def_def(),

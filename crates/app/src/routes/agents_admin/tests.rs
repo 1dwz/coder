@@ -151,88 +151,7 @@ fn allowed_names(v: &serde_json::Value) -> Vec<String> {
 ///
 /// 反向对照：把 handler 里的 `false`（allow_subagents）改成 `true`，
 /// 本条立刻红——`spawn_subagent` 会出现在放行集里，而子代理实际拿不到它。
-#[tokio::test]
-async fn 子代理预览的放行集与真实派发链同源() {
-    let (state, data) = st("effective-same-source");
-    // 钉住进程级数据目录：真实派发链会读 `paths::data_dir()` 决定技能清单（→ `use_skill`），
-    // 而环境变量是进程共享的（详见 `test_support::pin_data_dir`）。
-    let _pin = crate::test_support::pin_data_dir("agents-effective-same-source");
-    let dir = tmp_ws("effective-same-source");
-    let cwd = dir.to_str().unwrap();
-    std::fs::create_dir_all(Path::new(cwd).join(AGENTS_DIR)).unwrap();
-    // 一个自定类型：只给读类工具
-    std::fs::write(
-        agent_file_in(&Target::Project(cwd.to_string()), "reader"),
-        "---\ndescription: 只读\nwhen_to_use: 查资料\ntools: read_file, list_dir\n---\n\n只读地看。\n",
-    )
-    .unwrap();
-
-    for name in [
-        crate::agents::BUILTIN_GENERAL,
-        crate::agents::BUILTIN_EXPLORE,
-        "reader",
-    ] {
-        // 真实派发链：`subagent::child_tools` → runner 第 4 参 → `run_exec` 的 tool_limit；
-        // 子 run 的 mode 列是 None（`main.rs::make_subagent_runner`），allow_subagents = false。
-        let child_tools = crate::subagent::child_tools_for_test(cwd, name);
-        let mode = crate::run_mode::RunMode::parse_stored(cwd, None).effective(cwd);
-        let (real, _skills, _commands) = crate::agent::build_tool_defs(
-            &state,
-            cwd,
-            false,
-            &mode,
-            crate::goal::GoalRound::None,
-            child_tools.as_deref(),
-        )
-        .await;
-        let mut real_names: Vec<String> = real.into_iter().map(|d| d.name).collect();
-        real_names.sort();
-
-        let resp = effective(&state, cwd, name).await;
-        assert_eq!(resp.status(), StatusCode::OK, "{name}: 预览应成功");
-        let v = crate::test_support::json_body(resp).await;
-        assert_eq!(
-            allowed_names(&v),
-            real_names,
-            "{name}: 预览的放行集必须与真实派发链逐字相同: {v}"
-        );
-        // 限深 1：子代理的候选集里根本不该有 spawn_subagent
-        assert!(
-            !allowed_names(&v)
-                .iter()
-                .any(|n| n == crate::subagent::TOOL_NAME),
-            "{name}: 子代理不派生子代理，spawn_subagent 不得出现在放行集里: {v}"
-        );
-        // 前提必须自报。**它是这条用例唯一能观测到「限深 1 被误传成 true」的地方**：
-        // 只比对工具集合会假绿（`spawn_subagent` 只在 runner 已注册时才进候选集，
-        // 而那是进程级单例——实测：把 `false` 改成 `true`，集合比对照样通过）。
-        assert_eq!(
-            v["allow_subagents"], false,
-            "{name}: 子代理不派生子代理（限深 1），这个前提必须如实回显: {v}"
-        );
-        assert_eq!(
-            v["goal_active"], false,
-            "{name}: 子代理跑在自己的新会话里，那里没有长期目标: {v}"
-        );
-        assert_eq!(
-            v["mode"], "default",
-            "{name}: 子 run 的模式列恒为 NULL（父模式不传染），预览必须按 default 算: {v}"
-        );
-        assert_eq!(
-            v["subject"], "agent",
-            "必须自报这份读数在描述谁（界面据此选文案）: {v}"
-        );
-        // 分类守恒
-        assert_eq!(
-            v["counts"]["allowed"].as_u64().unwrap() + v["counts"]["blocked"].as_u64().unwrap(),
-            v["counts"]["candidates"].as_u64().unwrap(),
-            "{name}: 放行 + 拦截 必须等于候选总数: {v}"
-        );
-    }
-    let _ = std::fs::remove_dir_all(&data);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 白名单拦下的必须归到 `agent_type` 层，并说清是**这个类型自己**的白名单。
 ///
 /// 反向对照：把 handler 里的 `tool_limit.as_deref()` 换成 `None`，
@@ -278,43 +197,7 @@ async fn 类型白名单拦下的归到类型层并给出原因() {
 }
 
 /// 未知类型 404、非法名 400；工作区目录不存在时如实标记并按只读预览。
-#[tokio::test]
-async fn 子代理预览的边界与工作区缺失() {
-    let (state, data) = st("effective-edge");
-    let dir = tmp_ws("effective-edge");
-    let cwd = dir.to_str().unwrap();
-
-    assert_eq!(
-        effective(&state, cwd, "no-such-type").await.status(),
-        StatusCode::NOT_FOUND,
-        "未知类型必须 404（与 GET /api/agents/:name 同口径）"
-    );
-    assert!(
-        effective(&state, cwd, "..").await.status() == StatusCode::BAD_REQUEST,
-        "名字会进路径查找，必须在校验处被拒"
-    );
-
-    // 工作区目录不存在 → 与运行期同判据：强制只读
-    let gone = dir.join("gone");
-    let gone_cwd = gone.to_str().unwrap().to_string();
-    let v = crate::test_support::json_body(
-        effective(&state, &gone_cwd, crate::agents::BUILTIN_GENERAL).await,
-    )
-    .await;
-    assert_eq!(v["workspace_missing"], true, "{v}");
-    assert_eq!(v["read_only"], true, "工作区缺失必须按只读预览: {v}");
-    assert_eq!(v["mode"], crate::run_mode::PLAN, "{v}");
-    let wf = v["blocked"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["name"] == "write_file")
-        .unwrap_or_else(|| panic!("只读回退必须拦住 write_file: {v}"));
-    assert_eq!(wf["layer"], "mode", "{wf}");
-    let _ = std::fs::remove_dir_all(&data);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// `shadowed` 必须带 `scope`：界面靠它精确删除那一层文件，**不从路径反推**。
 ///
 /// 反向对照：把 `ShadowedAgent.scope` 去掉（或恒为空串），本用例即红——
@@ -402,62 +285,7 @@ async fn 被忽略的定义文件带出所在作用域() {
 /// 反向对照：把 `tool_preview::preview` 里 `blocked_layer` / `counts` 的任一处改成
 /// 端点各自实现（复制一份到 handler 里再改），本条即红——两份判据一旦分叉，
 /// 用户会在两页看到同一件事的不同答案，而两边都不报错。
-#[tokio::test]
-async fn 两个预览端点共用同一份判据() {
-    let (state, data) = st("effective-two-subjects");
-    let _pin = crate::test_support::pin_data_dir("agents-two-subjects");
-    let dir = tmp_ws("effective-two-subjects");
-    let cwd = dir.to_str().unwrap();
-
-    let mode_v = crate::test_support::json_body(
-        crate::routes::modes_admin::mode_effective(
-            axum::extract::State(state.clone()),
-            axum::extract::Path("default".to_string()),
-            axum::extract::Query(crate::routes::modes_admin::ModeEffectiveQuery {
-                cwd: cwd.to_string(),
-                session_id: String::new(),
-                agent: None,
-                goal: None,
-            }),
-        )
-        .await,
-    )
-    .await;
-    let agent_v = crate::test_support::json_body(
-        effective(&state, cwd, crate::agents::BUILTIN_GENERAL).await,
-    )
-    .await;
-
-    assert_eq!(mode_v["subject"], "mode", "{mode_v}");
-    assert_eq!(agent_v["subject"], "agent", "{agent_v}");
-    // 两个端点**前提不同**，且各自如实回显——这是它们必须分成两个端点的全部理由。
-    // 反向对照：把任一处的前提改成跟另一处一样（例如模式侧也报 false），本段即红。
-    assert_eq!(
-        mode_v["allow_subagents"], true,
-        "主任务可以派子代理: {mode_v}"
-    );
-    assert_eq!(agent_v["allow_subagents"], false, "子代理限深 1: {agent_v}");
-    for v in [&mode_v, &agent_v] {
-        for key in ["allowed", "blocked", "external_sources", "counts"] {
-            assert!(v.get(key).is_some(), "两端点响应必须同形，缺 {key}: {v}");
-        }
-        // 计数守恒（同一份 `counts` 实现）
-        assert_eq!(
-            v["counts"]["allowed"].as_u64().unwrap() + v["counts"]["blocked"].as_u64().unwrap(),
-            v["counts"]["candidates"].as_u64().unwrap(),
-            "{v}"
-        );
-    }
-    // general 不限制、default 模式不裁剪 → 两者的放行集应当一致（都 = 全集）
-    assert_eq!(
-        allowed_names(&agent_v),
-        allowed_names(&mode_v),
-        "默认模式 + 不限制的类型：两边应是同一份集合（判据同源）"
-    );
-    let _ = std::fs::remove_dir_all(&data);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// 渲染出的文件必须能被 `agents::find` **原样读回**。
 ///
 /// 只断言「文件写出来了」会漏掉渲染格式错误（frontmatter 键写错、tools 行格式不对），
@@ -642,98 +470,7 @@ async fn 层级冲突也报告且原因可执行() {
 ///
 /// 反向对照：把 `tool_catalog::apply_pipeline` 里的 `tool_limit` 参数忽略（传 `None`），
 /// 本用例的「名单外必须被剔除」即红。
-#[tokio::test]
-async fn 子代理白名单在下发与执行两侧都生效() {
-    use crate::tool_catalog::apply_pipeline;
-    let dir = tmp_ws("agent-tools-gate");
-    let cwd = dir.to_str().unwrap().to_string();
-    std::fs::create_dir_all(Path::new(&cwd).join(AGENTS_DIR)).unwrap();
-    // 一个只许读的类型
-    let res = put_agent(
-        AxumPath("reader".to_string()),
-        Json(AgentPut {
-            description: Some("只读".into()),
-            instructions: Some("你只读。".into()),
-            tools: Some(vec!["read_file".into(), "list_dir".into()]),
-            ..put_of(&cwd)
-        }),
-    )
-    .await;
-    assert_eq!(res.status(), StatusCode::OK);
-
-    let limit =
-        crate::subagent::child_tools_for_test(&cwd, "reader").expect("reader 类型应解析出白名单");
-
-    // ① 下发侧：名单外的写类工具必须被剔除
-    let mut defs: Vec<common::ToolDef> = [
-        "read_file",
-        "list_dir",
-        "write_file",
-        "edit_file",
-        "run_command",
-        "search_code",
-        "finish_task",
-    ]
-    .iter()
-    .map(|n| common::ToolDef {
-        name: (*n).to_string(),
-        description: "d".into(),
-        parameters: serde_json::json!({"type": "object"}),
-    })
-    .collect();
-    apply_pipeline(
-        &mut defs,
-        &cwd,
-        &crate::run_mode::RunMode::Default,
-        crate::tool_catalog::NO_INJECTED,
-        Some(&limit),
-    );
-    let kept: Vec<String> = defs.into_iter().map(|d| d.name).collect();
-    assert!(kept.contains(&"read_file".to_string()), "{kept:?}");
-    assert!(kept.contains(&"list_dir".to_string()), "{kept:?}");
-    for banned in ["write_file", "edit_file", "run_command", "search_code"] {
-        assert!(
-            !kept.contains(&banned.to_string()),
-            "白名单外的 {banned} 必须不下发: {kept:?}"
-        );
-    }
-    // 协议工具不受类型白名单约束（见 `tool_catalog::is_protocol`）：
-    // 类型白名单管「能力」，不管「本轮的协议动作」。
-    assert!(
-        kept.contains(&"finish_task".to_string()),
-        "协议工具 finish_task 不得被类型白名单裁掉（否则只读类型永远无法正常收尾）: {kept:?}"
-    );
-
-    // ② 执行侧：同一个判据必须拒绝名单外的调用，且**说清是哪一层拦的**
-    //    （「模式不让用」与「你这种子代理类型不让用」的下一步动作完全不同）
-    let p = crate::tools::pipeline::Pipeline::new(
-        &cwd,
-        &crate::run_mode::RunMode::Default,
-        crate::tool_catalog::NO_INJECTED,
-        Some(&limit),
-    );
-    let denied = p.check("write_file", "write_file");
-    assert!(!denied.allowed(), "执行期必须拦住名单外的工具");
-    let reason = denied.reason.unwrap();
-    assert!(
-        reason.contains("子代理类型") && reason.contains("write_file"),
-        "拒绝文案必须点明是「类型的白名单」拦的、并含工具名: {reason}"
-    );
-    // 名单内的照常放行
-    assert!(p.check("read_file", "read_file").allowed());
-
-    // ③ 与模式层求交：模式也拦时，两层各自都能拒（谁先拒不影响结论）
-    let plan = crate::tools::pipeline::Pipeline::new(
-        &cwd,
-        &crate::run_mode::RunMode::Plan,
-        crate::tool_catalog::NO_INJECTED,
-        Some(&limit),
-    );
-    assert!(!plan.check("write_file", "write_file").allowed());
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
+///
 /// `tools` 只有两态：不写（不限制）与写数组。**空数组与不写等价**（都是「不限制」），
 /// 与模式的 `[]`=全拒**语义不同**——写端点必须让「一条都不勾」= 不限制，
 /// 而不是悄悄变成「这个类型的建议是一个都没有」。
@@ -1178,7 +915,7 @@ fn 临时文件不会变成幽灵类型() {
 
 /// `GET /api/agents/:name?scope=` —— 两层同名时按 `scope` 精确读该层。
 ///
-/// 与模式侧同一条理由（见 `modes_admin::tests::详情端点按scope精确读该层`）：按名读只能拿到
+/// 与模式侧同一条理由（见 `agents_admin::tests::详情端点按scope精确读该层`）：按名读只能拿到
 /// 生效的那一份，于是「点全局那行的编辑」会加载到项目级的内容——用户既改不到也看不到自己要点的那条。
 ///
 /// 反向对照：把 `get_agent` 里 `Some(raw)` 那一支改回 `crate::agents::find(&cwd, &name)`

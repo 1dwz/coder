@@ -62,6 +62,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::future::BoxFuture;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -175,6 +176,12 @@ pub fn has_runner() -> bool {
 // 数据模型
 // ---------------------------------------------------------------------------
 
+/// 解析参数并校验（兼容入口：只要任务列表，忽略 background）。
+#[cfg(test)]
+pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
+    Ok(parse_args_full(args)?.tasks)
+}
+
 /// 运行状态机：pending → running → done / failed。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,6 +215,11 @@ impl RunStatus {
     }
 }
 
+/// 旧库没有 depth 列时的默认层级。
+fn default_depth() -> u32 {
+    1
+}
+
 /// 一条子代理运行记录（对应 subagent_runs 表一行）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubagentRun {
@@ -219,6 +231,27 @@ pub struct SubagentRun {
     pub parent_tool_call_id: Option<String>,
     /// tasks 数组中的稳定位置。
     pub task_index: Option<usize>,
+    /// 本次 `spawn_subagent` 派发的批次 id（同一批所有子任务共享；前台按它分组）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    /// 层级：主 agent 派出的子代理 = 1，孙代理 = 2。默认 1 兼容旧库。
+    #[serde(default = "default_depth")]
+    pub depth: u32,
+    /// 直接父 **子代理运行** 的 id（主 agent 派出时为 None）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_subagent_run_id: Option<String>,
+    /// 整棵委派树的根 run id（深度 1 的子代理自己就是根）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_run_id: Option<String>,
+    /// `shared`（默认）或 `worktree`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    /// worktree 隔离结束时产出的补丁文件绝对路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_path: Option<String>,
+    /// `git diff --stat` 摘要（worktree 隔离时有值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
     pub name: String,
     pub task: String,
     pub status: RunStatus,
@@ -246,6 +279,9 @@ pub struct SubTask {
     pub description: String,
     /// 完整任务描述（目标 / 验收标准 / 工作目录相对路径说明）
     pub task: String,
+    /// 可选：`shared`（默认，与主会话同一工作目录）或 `worktree`（独立 git worktree）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
     /// 可选：子代理**类型**（子代理定义 registry 中的类型名，如 `general`/`research`/自定义）。
     /// 指定后子代理会带上该类型的系统指令运行；留空默认 `general`（通用子代理）。
     pub agent: Option<String>,
@@ -339,6 +375,13 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
             parent_run_id TEXT,
             parent_tool_call_id TEXT,
             task_index INTEGER,
+            batch_id TEXT,
+            depth INTEGER NOT NULL DEFAULT 1,
+            parent_subagent_run_id TEXT,
+            root_run_id TEXT,
+            isolation TEXT,
+            patch_path TEXT,
+            diff_stat TEXT,
             name TEXT NOT NULL,
             task TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
@@ -356,6 +399,13 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
         "parent_run_id TEXT",
         "parent_tool_call_id TEXT",
         "task_index INTEGER",
+        "batch_id TEXT",
+        "depth INTEGER NOT NULL DEFAULT 1",
+        "parent_subagent_run_id TEXT",
+        "root_run_id TEXT",
+        "isolation TEXT",
+        "patch_path TEXT",
+        "diff_stat TEXT",
     ] {
         if let Err(e) =
             conn.execute_batch(&format!("ALTER TABLE subagent_runs ADD COLUMN {column};"))
@@ -373,16 +423,72 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 子代理最大嵌套深度（主 agent 派出的为 1）。默认 2：主 → 组长 → 工人，工人不能再派。
+pub fn max_depth(db: &Db) -> u32 {
+    db.get_setting("subagent_max_depth")
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(2)
+        .clamp(1, 3)
+}
+
+/// 某个**子会话**对应的子代理深度；不是子代理（主会话）→ `None`。
+pub fn depth_for_session(db: &Db, session_id: &str) -> Option<u32> {
+    ensure_schema(db).ok()?;
+    let conn = db.lock().ok()?;
+    conn.query_row(
+        "SELECT depth FROM subagent_runs WHERE session_id=?1 ORDER BY created_at DESC LIMIT 1",
+        [session_id],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .map(|v| v.max(1) as u32)
+}
+
+/// 父会话的委派层级：`(depth, parent_subagent_run_id, root_run_id)`。
+/// 主会话 → `(1, None, None)`；子代理会话 → 父记录 depth+1 与其 root。
+pub fn parent_lineage(db: &Db, parent_session_id: &str) -> (u32, Option<String>, Option<String>) {
+    if let Ok(Some(parent)) = db_get_run_by_session(db, parent_session_id) {
+        return (
+            parent.depth.saturating_add(1),
+            Some(parent.id.clone()),
+            parent.root_run_id.clone().or(Some(parent.id)),
+        );
+    }
+    (1, None, None)
+}
+
+/// 按子会话 id 取最近一条子代理运行记录。
+fn db_get_run_by_session(db: &Db, session_id: &str) -> anyhow::Result<Option<SubagentRun>> {
+    ensure_schema(db)?;
+    let conn = db.lock()?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RUN_COLS} FROM subagent_runs WHERE session_id=?1 ORDER BY created_at DESC LIMIT 1"
+    ))?;
+    let mut rows = stmt.query_map([session_id], row_to_run)?;
+    Ok(rows.next().transpose()?)
+}
+
 pub(crate) fn db_insert_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
     db.lock()?.execute(
-        "INSERT INTO subagent_runs(id, parent_session_id, parent_run_id, parent_tool_call_id, task_index, name, task, status, result, error, session_id, attempts, created_at, updated_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        "INSERT INTO subagent_runs(id, parent_session_id, parent_run_id, parent_tool_call_id, task_index, batch_id, depth, parent_subagent_run_id, root_run_id, isolation, patch_path, diff_stat, name, task, status, result, error, session_id, attempts, created_at, updated_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
         rusqlite::params![
             r.id,
             r.parent_session_id,
             r.parent_run_id,
             r.parent_tool_call_id,
             r.task_index.map(|v| v as i64),
+            r.batch_id,
+            r.depth as i64,
+            r.parent_subagent_run_id,
+            r.root_run_id,
+            r.isolation,
+            r.patch_path,
+            r.diff_stat,
             r.name,
             r.task,
             r.status.as_str(),
@@ -400,7 +506,7 @@ pub(crate) fn db_insert_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
 /// 全量回写运行记录的可变字段（status/result/error/session_id/attempts/updated_at）。
 fn db_save_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
     db.lock()?.execute(
-        "UPDATE subagent_runs SET status=?2, result=?3, error=?4, session_id=?5, attempts=?6, updated_at=?7 WHERE id=?1",
+        "UPDATE subagent_runs SET status=?2, result=?3, error=?4, session_id=?5, attempts=?6, updated_at=?7, isolation=?8, patch_path=?9, diff_stat=?10 WHERE id=?1",
         rusqlite::params![
             r.id,
             r.status.as_str(),
@@ -408,13 +514,16 @@ fn db_save_run(db: &Db, r: &SubagentRun) -> anyhow::Result<()> {
             r.error,
             r.session_id,
             r.attempts,
-            r.updated_at
+            r.updated_at,
+            r.isolation,
+            r.patch_path,
+            r.diff_stat
         ],
     )?;
     Ok(())
 }
 
-const RUN_COLS: &str = "id, parent_session_id, parent_run_id, parent_tool_call_id, task_index, name, task, status, result, error, session_id, attempts, created_at, updated_at";
+const RUN_COLS: &str = "id, parent_session_id, parent_run_id, parent_tool_call_id, task_index, batch_id, depth, parent_subagent_run_id, root_run_id, isolation, patch_path, diff_stat, name, task, status, result, error, session_id, attempts, created_at, updated_at";
 
 fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRun> {
     Ok(SubagentRun {
@@ -423,17 +532,24 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRun> {
         parent_run_id: r.get::<_, Option<String>>(2)?,
         parent_tool_call_id: r.get::<_, Option<String>>(3)?,
         task_index: r.get::<_, Option<i64>>(4)?.map(|v| v as usize),
-        name: r.get(5)?,
-        task: r.get(6)?,
-        status: RunStatus::from_db(&r.get::<_, String>(7)?),
-        result: r.get::<_, Option<String>>(8)?,
-        error: r.get::<_, Option<String>>(9)?,
-        session_id: r.get::<_, Option<String>>(10)?,
-        attempts: r.get::<_, i64>(11)? as u32,
+        batch_id: r.get(5)?,
+        depth: r.get::<_, Option<i64>>(6)?.unwrap_or(1) as u32,
+        parent_subagent_run_id: r.get(7)?,
+        root_run_id: r.get(8)?,
+        isolation: r.get(9)?,
+        patch_path: r.get(10)?,
+        diff_stat: r.get(11)?,
+        name: r.get(12)?,
+        task: r.get(13)?,
+        status: RunStatus::from_db(&r.get::<_, String>(14)?),
+        result: r.get::<_, Option<String>>(15)?,
+        error: r.get::<_, Option<String>>(16)?,
+        session_id: r.get(17)?,
+        attempts: r.get::<_, i64>(18)? as u32,
         // retry_history 仅为进程内诊断信息，不落库（避免改 schema）；重启后为空
         retry_history: Vec::new(),
-        created_at: r.get(12)?,
-        updated_at: r.get(13)?,
+        created_at: r.get(19)?,
+        updated_at: r.get(20)?,
     })
 }
 
@@ -480,6 +596,13 @@ pub fn recover_tool_result(
                 "run_id": r.id, "name": r.name, "status": r.status.as_str(),
                 "session_id": r.session_id, "attempts": r.attempts,
                 "task_index": r.task_index,
+                "batch_id": r.batch_id,
+                "depth": r.depth,
+                "parent_subagent_run_id": r.parent_subagent_run_id,
+                "root_run_id": r.root_run_id,
+                "isolation": r.isolation,
+                "patch_path": r.patch_path,
+                "diff_stat": r.diff_stat,
             });
             if r.status == RunStatus::Done {
                 item["result"] = serde_json::json!(r.result.unwrap_or_default());
@@ -518,6 +641,193 @@ pub fn db_list_runs(db: &Db, parent_session_id: Option<&str>) -> anyhow::Result<
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// 单根委派预算：同一 `root_run_id` 最多允许多少条子代理 run。默认 50，范围 1–200。
+pub fn max_runs_per_root(db: &Db) -> usize {
+    db.get_setting("subagent_max_runs_per_root")
+        .ok()
+        .flatten()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200)
+}
+
+fn db_count_by_root(db: &Db, root: &str) -> anyhow::Result<usize> {
+    ensure_schema(db)?;
+    let conn = db.lock()?;
+    let n: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM subagent_runs WHERE root_run_id=?1",
+        [root],
+        |r| r.get(0),
+    )?;
+    Ok(n.max(0) as usize)
+}
+
+/// 按批次 / 单条 run 查询状态（工具 `subagents_status` 的 HTTP 无关实现）。
+pub fn status_json(db: &Db, batch_id: Option<&str>, run_id: Option<&str>) -> serde_json::Value {
+    let runs = match (batch_id, run_id) {
+        (_, Some(id)) => db_get_run(db, id).ok().flatten().into_iter().collect(),
+        (Some(bid), None) => db_runs_by_batch(db, bid).unwrap_or_default(),
+        (None, None) => Vec::new(),
+    };
+    let items: Vec<serde_json::Value> = runs.iter().map(run_json).collect();
+    let all_terminal = items.iter().all(|v| {
+        matches!(
+            v["status"].as_str(),
+            Some("done") | Some("failed") | Some("cancelled")
+        )
+    });
+    serde_json::json!({
+        "ok": true,
+        "batch_id": batch_id,
+        "runs": items,
+        "all_terminal": all_terminal,
+    })
+}
+
+fn run_json(r: &SubagentRun) -> serde_json::Value {
+    serde_json::json!({
+        "run_id": r.id,
+        "name": r.name,
+        "status": r.status.as_str(),
+        "session_id": r.session_id,
+        "attempts": r.attempts,
+        "depth": r.depth,
+        "batch_id": r.batch_id,
+        "parent_subagent_run_id": r.parent_subagent_run_id,
+        "root_run_id": r.root_run_id,
+        "isolation": r.isolation,
+        "patch_path": r.patch_path,
+        "diff_stat": r.diff_stat,
+        "result": r.result,
+        "error": r.error,
+    })
+}
+
+fn db_runs_by_batch(db: &Db, batch_id: &str) -> anyhow::Result<Vec<SubagentRun>> {
+    ensure_schema(db)?;
+    let conn = db.lock()?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RUN_COLS} FROM subagent_runs WHERE batch_id=?1 ORDER BY task_index, created_at, id"
+    ))?;
+    let rows = stmt.query_map([batch_id], row_to_run)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// 等待一个批次（或单条 run）到达终态；超时只返回当前状态，不伪造 failed。
+pub async fn wait_json(
+    db: &Db,
+    batch_id: Option<&str>,
+    run_id: Option<&str>,
+    timeout_secs: u64,
+) -> serde_json::Value {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.min(1800));
+    loop {
+        let v = status_json(db, batch_id, run_id);
+        let terminal = v["all_terminal"].as_bool().unwrap_or(false)
+            || v["runs"].as_array().is_some_and(|a| a.is_empty());
+        if terminal || std::time::Instant::now() >= deadline {
+            let mut out = v;
+            if !terminal {
+                out["timed_out"] = serde_json::json!(true);
+            }
+            return out;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// 取消一个批次（或单条 run）里仍在执行的子任务。返回实际发出取消信号的 run 数。
+pub fn cancel_batch(
+    state: &SharedState,
+    batch_id: Option<&str>,
+    run_id: Option<&str>,
+) -> serde_json::Value {
+    let runs = match (batch_id, run_id) {
+        (_, Some(id)) => db_get_run(&state.db, id)
+            .ok()
+            .flatten()
+            .into_iter()
+            .collect(),
+        (Some(bid), None) => db_runs_by_batch(&state.db, bid).unwrap_or_default(),
+        (None, None) => Vec::new(),
+    };
+    let mut cancelled = Vec::new();
+    for r in runs {
+        if matches!(
+            r.status,
+            RunStatus::Done | RunStatus::Failed | RunStatus::Cancelled
+        ) {
+            continue;
+        }
+        if let Some(sid) = r.session_id.as_deref() {
+            if let Some(active) = state.runs.active_run_for_session(sid) {
+                if state.runs.request_cancel(&active) {
+                    cancelled.push(active);
+                }
+            }
+        }
+    }
+    serde_json::json!({"ok": true, "cancelled": cancelled})
+}
+
+/// 执行一条 git 命令，返回 stdout（失败时带 stderr）。
+fn git(args: &[&str], cwd: &str) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", cwd])
+        .args(args)
+        .output()
+        .map_err(|e| format!("启动 git 失败: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} 失败: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// 为一次子代理运行创建独立 worktree。要求主工作区干净（否则子代理看不到未提交改动）。
+fn create_worktree(main_cwd: &str, run_id: &str) -> Result<std::path::PathBuf, String> {
+    let status = git(&["status", "--porcelain"], main_cwd)?;
+    if !status.trim().is_empty() {
+        return Err(
+            "isolation=worktree 要求主工作区干净（git status --porcelain 为空）；             有未提交改动时子代理看不到它们，请先提交或改用 isolation=shared"
+                .into(),
+        );
+    }
+    let wt = crate::paths::data_dir().join("worktrees").join(run_id);
+    if wt.exists() {
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+    std::fs::create_dir_all(wt.parent().unwrap_or(&wt))
+        .map_err(|e| format!("创建 worktree 父目录失败: {e}"))?;
+    let wt_s = wt.to_string_lossy().to_string();
+    git(&["worktree", "add", "--detach", &wt_s, "HEAD"], main_cwd)?;
+    Ok(wt)
+}
+
+/// 把 worktree 的改动收成补丁并移除工作树。返回 `(patch_path, diff_stat)`。
+fn finalize_worktree(
+    main_cwd: &str,
+    worktree: &str,
+    run_id: &str,
+) -> Result<(String, String), String> {
+    git(&["add", "-A"], worktree)?;
+    let patch = git(&["diff", "--cached"], worktree)?;
+    let stat = git(&["diff", "--cached", "--stat"], worktree)?;
+    let dir = crate::paths::data_dir().join("subagent-patches");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建补丁目录失败: {e}"))?;
+    let patch_path = dir.join(format!("{run_id}.patch"));
+    std::fs::write(&patch_path, patch).map_err(|e| format!("写补丁失败: {e}"))?;
+    let _ = git(&["worktree", "remove", "--force", worktree], main_cwd);
+    Ok((
+        patch_path.to_string_lossy().to_string(),
+        stat.trim().to_string(),
+    ))
+}
+
 /// 把子会话标题改为「[子代理] {name}」，便于在会话列表中一眼区分。
 fn set_session_title(db: &Db, session_id: &str, title: &str) -> anyhow::Result<()> {
     db.lock()?.execute(
@@ -540,6 +850,53 @@ pub const RESULT_TRUNCATE_BYTES: usize = 20 * 1024;
 
 /// 内置工具名：主 agent 用它派发子任务。
 pub const TOOL_NAME: &str = "spawn_subagent";
+
+/// 后台批次生命周期工具名。
+pub const STATUS_TOOL: &str = "subagents_status";
+pub const WAIT_TOOL: &str = "subagents_wait";
+pub const CANCEL_TOOL: &str = "subagents_cancel";
+
+/// 后台批次的三个生命周期工具定义。
+pub fn lifecycle_tool_defs() -> Vec<common::ToolDef> {
+    let status = serde_json::json!({
+        "name": STATUS_TOOL,
+        "description": "查询子代理批次/单条 run 的状态、结果与层级。参数给 batch_id（spawn_subagent 返回）或 run_id。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string", "description": "spawn_subagent 返回的批次 id"},
+                "run_id": {"type": "string", "description": "单条子代理 run id"}
+            }
+        }
+    });
+    let wait = serde_json::json!({
+        "name": WAIT_TOOL,
+        "description": "等待子代理批次/单条 run 到达终态。超时只返回当前状态（timed_out=true），不伪造失败。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string"},
+                "run_id": {"type": "string"},
+                "timeout_secs": {"type": "integer", "description": "最长等待秒数，默认 300，最大 1800"}
+            }
+        }
+    });
+    let cancel = serde_json::json!({
+        "name": CANCEL_TOOL,
+        "description": "取消子代理批次/单条 run 中仍在执行的子任务。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string"},
+                "run_id": {"type": "string"}
+            }
+        }
+    });
+    [status, wait, cancel]
+        .into_iter()
+        .map(|v| common::ToolDef::from_json(&v))
+        .collect()
+}
 
 /// `spawn_subagent` 的 `ToolDef` 形态（供工具集合统一装配与策略过滤）。
 ///
@@ -581,10 +938,19 @@ pub fn tool_def() -> ToolSchema {
                                 "agent": {
                                     "type": "string",
                                     "description": "可选：子代理类型名。内置两类：general 通用（能读写与跑命令）、explore 只读快速定位；也可用 `.coder/agents/` 中的自定义类型。留空默认 general。"
+                                },
+                                "isolation": {
+                                    "type": "string",
+                                    "enum": ["shared", "worktree"],
+                                    "description": "可选：shared（默认，与主会话共享工作目录）或 worktree（独立 git worktree，结束后产出补丁）。worktree 要求主工作区干净。"
                                 }
                             },
                             "required": ["name", "description", "task"]
                         }
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "可选：true 立即返回 batch_id，子任务在后台继续；用 subagents_status / subagents_wait / subagents_cancel 查询或取消。默认 false（等全部结束一次性返回）。"
                     }
                 },
                 "required": ["tasks"]
@@ -593,11 +959,14 @@ pub fn tool_def() -> ToolSchema {
     }
 }
 
-/// 解析并校验 `spawn_subagent` 工具参数：tasks 数组（空/非法报错）。
-///
-/// 必填字段缺失仍是硬错误（返回 Err，不派发半个批次）；**可选字段缺失只记 warning**——
-/// 目的正是让「模型漏写参数」这件事在前端可见，而不是静默回落到默认值。
-pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
+/// 一次派发的解析结果：子任务 + 是否后台执行。
+pub struct ParsedBatch {
+    pub tasks: Vec<SubTask>,
+    pub background: bool,
+}
+
+/// 解析 `spawn_subagent` 参数（含批次级 `background`）。
+pub fn parse_args_full(args: &serde_json::Value) -> anyhow::Result<ParsedBatch> {
     let Some(tasks) = args.get("tasks") else {
         anyhow::bail!("缺少必填参数 tasks（子任务数组）");
     };
@@ -612,6 +981,10 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
             arr.len()
         );
     }
+    let background = match args.get("background") {
+        None => false,
+        Some(v) => v.as_bool().context("参数 background 必须是布尔值")?,
+    };
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         let obj = item
@@ -651,7 +1024,7 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
         }
         let mut warnings = Vec::new();
         // 可选字段被显式传了非字符串（如 `agent: 1`）：如实报告，否则会被静默当成「未传」。
-        for key in ["agent"] {
+        for key in ["agent", "isolation"] {
             if let Some(v) = obj.get(key) {
                 if !v.is_null() && !v.is_string() {
                     warnings.push(format!("字段 {key} 类型不符（应为字符串），已忽略"));
@@ -664,8 +1037,24 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
                 crate::agents::BUILTIN_GENERAL
             ));
         }
+        let isolation = obj
+            .get("isolation")
+            .and_then(|v| v.as_str())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if let Some(v) = &isolation {
+            if v != "shared" && v != "worktree" {
+                warnings.push(format!(
+                    "isolation={v:?} 不合法（只支持 shared / worktree），已按 shared 处理"
+                ));
+            }
+        }
+        let isolation = isolation.filter(|v| v == "shared" || v == "worktree");
         for key in obj.keys() {
-            if !matches!(key.as_str(), "name" | "description" | "task" | "agent") {
+            if !matches!(
+                key.as_str(),
+                "name" | "description" | "task" | "agent" | "isolation"
+            ) {
                 warnings.push(format!("未知字段 {key} 已忽略"));
             }
         }
@@ -673,11 +1062,15 @@ pub fn parse_args(args: &serde_json::Value) -> anyhow::Result<Vec<SubTask>> {
             name,
             description,
             task,
+            isolation,
             agent,
             warnings,
         });
     }
-    Ok(out)
+    Ok(ParsedBatch {
+        tasks: out,
+        background,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1057,15 +1450,6 @@ fn child_tools(cwd: &str, agent_type: &str) -> ChildTools {
     }
 }
 
-/// **测试可见入口**：让测试断言「子代理的工具白名单只由类型决定」。
-///
-/// 存在理由：`child_tools` 是私有函数，而它承载的正是本特性最核心的不变量
-/// （能力边界来自类型，不来自父模式）。测试绕不过它就不能钉住这条。
-#[cfg(test)]
-pub(crate) fn child_tools_for_test(cwd: &str, agent_type: &str) -> Option<Vec<String>> {
-    child_tools(cwd, agent_type).tools
-}
-
 /// 单个子任务的执行闭环：建子会话 → 调 runner → 成功 done / 失败重试（退避 3s/9s）→ 终态落库。
 /// 返回该 run 落库后的最终记录。
 ///
@@ -1078,6 +1462,8 @@ pub(crate) fn child_tools_for_test(cwd: &str, agent_type: &str) -> Option<Vec<St
 /// 的假排队（反过来的顺序会让批次里明明有空位却整体卡在全局闸门上）。
 // 参数是「一个子任务执行闭环所需的全部上下文」（含批次归属与并发闸门）；
 // 抽成结构体只会把同一批借用再包一层，调用点更冗长，故保留扁平签名。
+/// 测试兼容：无批次/层级上下文。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_single(
     state: SharedState,
@@ -1091,6 +1477,42 @@ async fn run_single(
     parent_tool_call_id: Option<String>,
     task_index: usize,
 ) -> SubagentRun {
+    run_single_ctx(
+        state,
+        parent_session_id,
+        cwd,
+        sub,
+        on_event,
+        parent_sink,
+        sem,
+        parent_run_id,
+        parent_tool_call_id,
+        task_index,
+        None,
+        1,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_single_ctx(
+    state: SharedState,
+    parent_session_id: &str,
+    cwd: &str,
+    sub: SubTask,
+    on_event: Option<SubagentEventTx>,
+    parent_sink: Option<crate::runs::RunSink>,
+    sem: Arc<Semaphore>,
+    parent_run_id: Option<String>,
+    parent_tool_call_id: Option<String>,
+    task_index: usize,
+    batch_id: Option<String>,
+    depth: u32,
+    parent_subagent_run_id: Option<String>,
+    root_run_id: Option<String>,
+) -> SubagentRun {
     let ts = crate::clock::now_rfc3339();
     // 事件耗时基准：Start 事件发出的时刻。Done 事件带的 `elapsed_ms` 就是从它算起的
     // 墙钟时间。放在最外层（不是每次 attempt 内）：「这个子任务跑了多久」问的是整段
@@ -1102,6 +1524,13 @@ async fn run_single(
         parent_run_id,
         parent_tool_call_id,
         task_index: Some(task_index),
+        batch_id,
+        depth,
+        parent_subagent_run_id,
+        root_run_id,
+        isolation: None,
+        patch_path: None,
+        diff_stat: None,
         name: sub.name.clone(),
         task: sub.task.clone(),
         status: RunStatus::Pending,
@@ -1113,6 +1542,9 @@ async fn run_single(
         created_at: ts.clone(),
         updated_at: ts,
     };
+    if run.depth == 1 && run.root_run_id.is_none() {
+        run.root_run_id = Some(run.id.clone());
+    }
     if let Err(e) = ensure_schema(&state.db).and_then(|_| db_insert_run(&state.db, &run)) {
         tracing::error!("子代理 {} 运行记录创建失败: {e:#}", run.name);
         run.status = RunStatus::Failed;
@@ -1162,8 +1594,37 @@ async fn run_single(
         }
     };
 
+    // worktree 隔离：子代理在独立工作树里执行，结束后产出补丁；主工作区零改动。
+    let isolation = sub
+        .isolation
+        .as_deref()
+        .filter(|v| *v == "worktree")
+        .map(|_| "worktree");
+    let child_cwd = if isolation.is_some() {
+        run.isolation = Some("worktree".into());
+        run.updated_at = crate::clock::now_rfc3339();
+        save_run_or_log(&state, &run, "isolation");
+        match create_worktree(cwd, &run.id) {
+            Ok(wt) => wt.to_string_lossy().to_string(),
+            Err(e) => {
+                let msg = format!("创建 worktree 失败: {e}");
+                return finish_failed(
+                    &state,
+                    &mut run,
+                    &msg,
+                    task_index,
+                    started.elapsed().as_millis() as u64,
+                    &on_event,
+                )
+                .await;
+            }
+        }
+    } else {
+        cwd.to_string()
+    };
+
     // 创建独立子会话，标题标明子代理角色
-    match state.db.create_session(cwd) {
+    match state.db.create_session(&child_cwd) {
         Ok(s) => {
             run.session_id = Some(s.id.clone());
             run.updated_at = crate::clock::now_rfc3339();
@@ -1306,9 +1767,44 @@ async fn run_single(
                 child.await
             }
         };
+        // 取消可能让 runner 返回 Some/None 任一种：判据必须是「子会话自己的 run
+        // 已是 cancelled」，而不是 runner 的返回形状。`db_get_run_by_session` 查的是
+        // `subagent_runs`（本行自己的记录），不能拿来判主 runs 表的状态。
+        let child_run_cancelled = state
+            .db
+            .latest_run(&session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.status == "cancelled");
+        if child_run_cancelled {
+            return finish_cancelled(
+                &state,
+                &mut run,
+                task_index,
+                started.elapsed().as_millis() as u64,
+                &on_event,
+            )
+            .await;
+        }
         match outcome {
             Some(text) if !text.trim().is_empty() => {
                 run.status = RunStatus::Done;
+                if run.isolation.as_deref() == Some("worktree") {
+                    if let Some(sid) = run.session_id.as_deref() {
+                        if let Ok(Some(s)) = state.db.get_session(sid) {
+                            match finalize_worktree(cwd, &s.cwd, &run.id) {
+                                Ok((patch, stat)) => {
+                                    run.patch_path = Some(patch);
+                                    run.diff_stat = Some(stat);
+                                }
+                                Err(e) => tracing::warn!(
+                                    "子代理 {} worktree 补丁收尾失败（工作树保留待人工清理）: {e}",
+                                    run.id
+                                ),
+                            }
+                        }
+                    }
+                }
                 run.result = Some(truncate_bytes_with_note(
                     &text,
                     RESULT_TRUNCATE_BYTES,
@@ -1352,6 +1848,7 @@ async fn run_single(
                 );
             }
             None => {
+                // 取消已在上面统一判过；到这里 None 就是真实失败。
                 last_err = "runner 返回 None（子代理执行失败）".to_string();
                 tracing::warn!(
                     "子代理任务 {} 第 {attempt}/{MAX_ATTEMPTS} 次尝试失败: {last_err}",
@@ -1484,6 +1981,8 @@ async fn send_event(tx: &Option<SubagentEventTx>, ev: SubagentEvent) {
 /// `{"ok": bool总览, "results": [{run_id, name, status, session_id, result|error}]}`，
 /// results 顺序与 tasks 输入一致；result 截断至 20KB。
 /// 见 [`run_single`]：批次归属与事件通道同样是「一次派发的最小上下文」。
+/// 无上下文的兼容入口（旧调用点与测试）：批次/层级走默认值。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn execute(
     state: SharedState,
@@ -1495,6 +1994,83 @@ pub async fn execute(
     on_event: Option<SubagentEventTx>,
     parent_sink: Option<crate::runs::RunSink>,
 ) -> serde_json::Value {
+    execute_with_context(
+        state,
+        parent_session_id,
+        cwd,
+        tasks,
+        parent_run_id,
+        parent_tool_call_id,
+        on_event,
+        parent_sink,
+        None,
+        1,
+        None,
+        None,
+    )
+    .await
+}
+
+/// 后台派发：立即返回批次 id，子任务在独立 Tokio task 中继续执行。
+/// 父轮结束后仍可通过 `subagents_status` / `subagents_wait` / `subagents_cancel` 操作。
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_background(
+    state: SharedState,
+    parent_session_id: &str,
+    cwd: &str,
+    tasks: Vec<SubTask>,
+    parent_run_id: Option<String>,
+    parent_tool_call_id: Option<String>,
+    on_event: Option<SubagentEventTx>,
+    parent_sink: Option<crate::runs::RunSink>,
+) -> serde_json::Value {
+    let batch_id = format!("sb-{}", new_run_id());
+    let (depth, parent_sa, root) = parent_lineage(&state.db, parent_session_id);
+    let st = state.clone();
+    let parent = parent_session_id.to_string();
+    let cwd = cwd.to_string();
+    let bid = batch_id.clone();
+    tokio::spawn(async move {
+        let _ = execute_with_context(
+            st,
+            &parent,
+            &cwd,
+            tasks,
+            parent_run_id,
+            parent_tool_call_id,
+            on_event,
+            parent_sink,
+            Some(bid),
+            depth,
+            parent_sa,
+            root,
+        )
+        .await;
+    });
+    serde_json::json!({
+        "ok": true,
+        "background": true,
+        "batch_id": batch_id,
+        "results": [],
+        "note": "已后台派发；用 subagents_status / subagents_wait 查询结果"
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_with_context(
+    state: SharedState,
+    parent_session_id: &str,
+    cwd: &str,
+    tasks: Vec<SubTask>,
+    parent_run_id: Option<String>,
+    parent_tool_call_id: Option<String>,
+    on_event: Option<SubagentEventTx>,
+    parent_sink: Option<crate::runs::RunSink>,
+    batch_id: Option<String>,
+    depth: u32,
+    parent_subagent_run_id: Option<String>,
+    root_run_id: Option<String>,
+) -> serde_json::Value {
     if tasks.is_empty() {
         return serde_json::json!({"ok": true, "results": []});
     }
@@ -1505,6 +2081,19 @@ pub async fn execute(
         cwd
     );
 
+    let batch_id = batch_id.unwrap_or_else(|| format!("sb-{}", new_run_id()));
+    if depth > 1 {
+        if let Some(root) = root_run_id.as_deref() {
+            let used = db_count_by_root(&state.db, root).unwrap_or(0);
+            let limit = max_runs_per_root(&state.db);
+            if used + tasks.len() > limit {
+                return serde_json::json!({
+                    "ok": false,
+                    "error": format!("单根委派预算已用尽（已 {used}/{limit}，本次再派 {} 个）", tasks.len())
+                });
+            }
+        }
+    }
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENCY));
     // 结果条目需要的「参数字段」快照：`tasks` 会被 move 进各子任务，而 `SubagentRun`
     // 为避免改 DB schema 不落 `description`/`agent`/`warnings`。因此在这里按输入下标
@@ -1530,9 +2119,12 @@ pub async fn execute(
         let sem = Arc::clone(&semaphore);
         let parent_run_id = parent_run_id.clone();
         let parent_tool_call_id = parent_tool_call_id.clone();
+        let batch_for_task = batch_id.clone();
+        let parent_sub_for_task = parent_subagent_run_id.clone();
+        let root_for_task = root_run_id.clone();
         join_set.spawn(async move {
             // 并发闸门由 run_single 内部在「调用 runner」期间持有，退避 sleep 不占槽
-            let run = run_single(
+            let run = run_single_ctx(
                 state,
                 &parent,
                 &cwd,
@@ -1543,6 +2135,10 @@ pub async fn execute(
                 parent_run_id,
                 parent_tool_call_id,
                 idx,
+                Some(batch_for_task),
+                depth,
+                parent_sub_for_task,
+                root_for_task,
             )
             .await;
             (idx, run)
@@ -1607,6 +2203,13 @@ pub async fn execute(
             "session_id": run.session_id,
             "attempts": run.attempts,
             "task_index": idx,
+            "batch_id": run.batch_id,
+            "depth": run.depth,
+            "parent_subagent_run_id": run.parent_subagent_run_id,
+            "root_run_id": run.root_run_id,
+            "isolation": run.isolation,
+            "patch_path": run.patch_path,
+            "diff_stat": run.diff_stat,
         });
         let Some(obj) = entry.as_object_mut() else {
             // 结构不符预期时仍然把结果交出去，而不是 panic 掉派发线程。

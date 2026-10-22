@@ -44,7 +44,7 @@ t('text 块 BlockDone 的 payload 键名与前端读取口径一致', () => {
     '找不到 emit_text_done 宏——判据已和实现失联（宏被改名或挪走），请同步更新本用例',
   )
   const rest = AGENT_RS.slice(at)
-  const end = rest.indexOf('\n        }\n')
+  const end = rest.search(/\r?\n {8}\}\r?\n/)
   assert.ok(end > 0, '宏体边界解析失败（结构变了就要改本用例，不允许静默放过）')
   const macro = rest.slice(0, end)
 
@@ -70,7 +70,7 @@ t('reasoning 块 BlockDone 仍带 content 与 elapsed_ms', () => {
   const at = AGENT_RS.indexOf('macro_rules! close_reasoning')
   assert.ok(at > 0, '找不到 close_reasoning 宏')
   const rest = AGENT_RS.slice(at)
-  const end = rest.indexOf('\n        }\n')
+  const end = rest.search(/\r?\n {8}\}\r?\n/)
   const macro = rest.slice(0, end > 0 ? end : undefined)
   const m = macro.match(/BlockDone\s*\{([\s\S]*?)\}\s*\)/)
   assert.ok(m, 'close_reasoning 宏里必须有 BlockDone 事件')

@@ -6,8 +6,8 @@ import {
   getSettings, putSettings, getTools, getSkills, getCommands, getFiles, getHealth,
   getRules, getSessionTokens,
   pickWorkspace, newWorkspace,
-  startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste, getModes,
-  getPromptPreview,
+  startChat, getActiveRun, getRunStatus, cancelRun, subscribeRun, savePaste,
+  getAgentPromptPreview,
   insertRunInput, queueChat, getQueue, removeQueuedChat, updateQueuedChat, getRuns, retryRun,
   getRunChanges, undoRun, getSessionLastChanges,
   getCompactPreview, compactSession,
@@ -20,9 +20,7 @@ import {
   compactPreviewSet, compactResetForTurn,
 } from './compactContext.js'
 import { basename as wsBasename, disambiguateNames, samePath, makeDisplayName } from './wsName.js'
-import { modeSelectorState, selectValueFor, modePayload } from './runModes.js'
 import { errorMessage } from './toolsCatalog.js'
-import { modesPayloadRows } from './modeEditor.js'
 import { isForeground, isPageHidden, watchVisibility, watchActivation } from './visibility.js'
 import { hasAnyRunningSession } from './sessionRunning.js'
 import { shouldProbe, probeAction } from './sessionGone.js'
@@ -74,7 +72,6 @@ import { CUE, playCue } from './sound.js'
 import { goalRoundContinues } from './goalCard.js'
 import { useGoal } from './useGoal.js'
 import { useAgents } from './useAgents.js'
-import { useModes } from './useModes.js'
 import { NOTICE_KIND } from './notice.js'
 import { useNotice } from './useNotice.js'
 import { NoticeBar } from './noticeBar.jsx'
@@ -87,7 +84,6 @@ import { NewSessionModal, DirPickerModal } from './dialogs.jsx'
 import { WsRow, SessionRow } from './sidebar.jsx'
 import TaskPanel from './taskPanel.jsx'
 import { CatalogSection } from './settingsCatalog.jsx'
-import { ModesSection } from './settingsModes.jsx'
 import { AgentsSection } from './settingsAgents.jsx'
 
 // ---------------- 消息装饰 ----------------
@@ -183,20 +179,13 @@ export default function App() {
   // 过去的历史事件凭空造出一个未来（阶梯末档 300s）——那正是「切到别的会话还在说
   // 正在重试」的成因。判据唯一实现在 `retryStatus.js::retryWaiting`。
   const runRetry = turnActive.retry
-  // 只读回退标记（`run.mode === 'plan'`）：**提交后的回显**，唯一来源是后端返回的
-  // `run.mode`——那里已经不提供「只读」这个可选项。它属于这一条回合，所以和
+  // 只读回退标记：工作区目录不存在时由宿主在执行期强制禁用写类工具。
   // busy/阶段一样收进回合视图（以前是独立 state，切会话的三个路径各写一遍复位，
   // 漏一处就在新会话里对另一条任务谎称「这条不会改文件」）。
-  const activePlan = turnActive.plan
   // 回合视图的最新值镜像（SSE 回调 / 定时器里读它，避免闭包旧值）。
   const turnNow = () => turn.ref.current
   // 下列四个 setter 保留旧签名（30+ 调用点不必跟着改），但它们**只经** useTurnView
   // 写入，且一律带回合归属：不属于当前回合会话的写被 `reduceTurnView` 丢弃。
-  // 只读回退标记的写入点（`run.mode === 'plan'`）同理——它属于这一条回合。
-  function setActivePlan(v) {
-    const sid = turnNow().sessionId
-    if (sid) turn.patch(sid, { plan: !!v })
-  }
   function setBusy(v) {
     const sid = turnNow().sessionId
     if (sid) turn.patch(sid, { busy: !!v })
@@ -220,12 +209,6 @@ export default function App() {
   // 只靠「切换时清空」挡不住（清空发生在请求之前）。渲染处据此强制只在本会话显示，
   // 与撤销条（`isUndoForSession`）同一手法：归属判据由渲染处自己验，而不是
   // 依赖「每个切换路径都记得清」——那种约定每多一条路径就会漏一次（新建会话漏过、切会话也漏过）。
-  // 模式系统（多模式）：模式清单 + 当前选中的模式名（'' = 默认全能力）。
-  //
-  // `modeSel` 只在**会话未锁定**时可改；锁定后恒等于会话记录的模式（作者：后端）。
-  // 可选清单由 `GET /api/modes` 下发（不在此硬编码）。
-  const [modes, setModes] = useState([])
-  const [modeSel, setModeSel] = useState('')
   // 上一条已结束任务的文件改动（快照）：{ runId, files[], mirrored, unmirrored }。
   // 只在终态后拉一次，且**失败时静默清空**——撤销入口没取到数据就不出现，
   // 绝不能出现一个不知道会做什么的按钮。
@@ -326,8 +309,7 @@ export default function App() {
   // 挡在「字段非空」之外。有这份记账才分得清「目录写的」与「用户改的」，
   // 前者可被纠正、后者一个都不动。开新草稿时清空（见 `startAddModel` / `openModelDialog`）。
   const catalogAutoRef = useRef({})
-  // 指令预览（只读端点）：某模式 / 子代理类型最终下发的 system 全文（与真实运行同源）。
-  // 与 `modeEffective`（工具）分开：一个看「能用什么工具」，一个看「system 里写了什么」。
+  // 指令预览（只读端点）：子代理类型最终下发的 system 全文（与真实运行同源）。
   const [promptPreview, setPromptPreview] = useState(null)
   const [promptPreviewBusy, setPromptPreviewBusy] = useState(false)
   const [modelPickerOpen, setModelPickerOpen] = useState(false) // 输入框模型切换下拉
@@ -426,29 +408,12 @@ export default function App() {
   // （静态检查只看「有没有声明」，不做时序分析）。这是 2026-10-04 真实踩过一次的坑。
   const wsRow = sessions.find((s) => s.id === current?.id) || current
   const wsMissing = !!current && wsRow?.cwd_exists === false
-  // 两个清单派生出的工具行（模式 / 子代理两个分区共用）：`null` = 还没读到 → 空列表。
+  // 两个清单派生出的工具行（工具目录 / 子代理两个分区共用）：`null` = 还没读到 → 空列表。
   // 收敛成一处的理由：它原先在四个 prop 位置各写一遍 `tools.filter(...)`，而 `tools` 现在
   // 可以是 `null`（未知），四处漏一处就是运行时 TypeError 白屏。
   const toolRows = tools || []
   const builtinToolRows = toolRows.filter((t) => !t.mcp && !t.plugin)
   const externalToolRows = toolRows.filter((t) => t.mcp || t.plugin)
-
-  // 模式选择器状态（纯函数，见 runModes.js）。
-  // `hasMessages` 传的是当前会话是否已有消息：后端在**首个任务**时写会话模式锁，
-  // 因此「有消息」就是「已锁定」的可靠前端判据（无需额外开端口）。
-  const modeState = modeSelectorState(
-    modes,
-    { mode: (wsRow?.mode ?? null) },
-    !!(current && messages.length > 0),
-  )
-  const modeReason = modeState.reason
-  // 本轮**真正要提交**的模式（'' = 默认）。已锁定时以锁定值为准（选择器不可改）；
-  // 未锁定时以用户选择为准。
-  const effectiveMode = modeState.selectable ? (modeSel || '') : (modeState.value || '')
-  const modePayloadValue = modePayload(effectiveMode)
-  // 选择器的显示值：锁定值可能已不在清单里（内部模式 `plan`、被删掉的自定义模式），
-  // 直接当 value 会得到一个「与任何 option 都不匹配」的控件（界面静默显示第一项）。
-  const modeCur = selectValueFor(modes, effectiveMode)
 
   const turnNoRef = useRef(0)                          // 回合递增序号：旧回合 finally 不得复位新回合状态（代际守卫）
   const sessionEpochRef = useRef(0)                    // 会话代际：切换/新建/删除会话时递增；异步回调捕获发起时代际，过期即丢弃（会话隔离守卫）
@@ -687,14 +652,13 @@ export default function App() {
   }, [showSettings, settingsTab])
 
   // 进入某个分区就取一次该分区的主数据。
-  // catalog / modes / agents 三者按 cwd 取值，而 cwd 可以随会话切换而变，少这个依赖会出现
+  // catalog / agents 两者按 cwd 取值，而 cwd 可以随会话切换而变，少这个依赖会出现
   // 「面板还列着上一个项目的数据」——它与当前会话的结论对不上比不显示更容易误导。
   // mcp / plugin 与 cwd 无关，放这里是为了给**读取失败**留一个重试入口：它们原先只在
   // ensureBaseData() 里拉一次，失败后整页只能靠 F5 才看得见清单（与 refreshSkills 同一处修复）。
   useEffect(() => {
     if (!showSettings) return
     if (settingsTab === 'catalog') refreshCatalogScope()
-    else if (settingsTab === 'modes') loadModes(current?.cwd || '')
     else if (settingsTab === 'agents') loadAgents(current?.cwd || '')
     else if (settingsTab === 'mcp') refreshMcp()
     else if (settingsTab === 'plugin') refreshPlugins()
@@ -802,7 +766,7 @@ export default function App() {
   /// **Goal 模式下的文本也要存**（2026-10-18 修，用户报「切 goal 会吞文本」）：
   /// 旧实现在这里把文本剔成 `''`，理由是「模式不跨会话存活，恢复出一条普通文本会被
   /// 误当普通消息发出」。但剔掉的是**用户刚写的字**——切回来看到空输入框，没有任何
-  /// 撤销入口。模式与文本是两件事：模式确实不跨会话（`openSession` 里 `setGoalMode(false)`），
+  /// 撤销入口。Goal 模式与文本是两件事：Goal 模式确实不跨会话（`openSession` 里 `setGoalMode(false)`），
   /// 而文本属于草稿，应当原样回来；恢复后它是普通输入，用户可自行决定发送还是再切 Goal。
   function saveDraft(sessionId) {
     if (!sessionId) return
@@ -872,12 +836,12 @@ export default function App() {
   // `getSessions()` 的 promise 落地后由 `openSession` 才设置）→ 请求恒为 `/api/commands`
   // **不带 cwd**；此后打开会话 / 切换会话都不会再拉。
   // 无头 Chrome 抓到的实际请求只有 `["/api/skills","/api/commands"]`（打开会话后多出
-  // `/api/modes?cwd=…`，唯独命令清单没带 cwd）。
+  // `/api/agents?cwd=…`，唯独命令清单没带 cwd）。
   // 后果：工作区自己的 `.coder/commands/*.md` **永远不出现在 `/` 候选里**。
   // 取证（同一后端，直接打 HTTP）：无 cwd → 11 条；`?cwd=<有项目级命令的工作区>` → 12 条，
   // 差集正好是那个工作区级命令。
   // 统一入口：`refreshCommands(cwd)`，会话侧由 `refreshToolsForSession` 带 `session.cwd` 调用
-  // （与工具 / 模式清单同一处、同一套代际判据）。
+  // （与工具 / 子代理清单同一处、同一套代际判据）。
   const refreshCommands = (cwd = currentCwdRef.current || '') => getCommands(cwd)
     .then((r) => setCommands(r.commands || [])).catch(() => {})
 
@@ -1689,7 +1653,7 @@ export default function App() {
     const restoredPhase = run.phase === 'tool' || run.phase === 'subagent' || run.phase === 'retrying'
       ? run.phase
       : 'thinking'
-    turn.begin(s.id, { phase: restoredPhase, plan: run.mode === 'plan' })
+    turn.begin(s.id, { phase: restoredPhase })
     // 先一次性显示已落库历史，再把当前运行回合的输出接在末尾。
     // 不重复插入 user：任务提交时用户消息通常已经落库。
     const hasRunUser = history.some((m) => m.role === 'user' && m.content === run.user_content)
@@ -1708,7 +1672,7 @@ export default function App() {
       { since: 0, onClose: (reason) => { if (reason !== 'terminal') streamClosedRef.current = reason } })
   }
 
-  /// 按**目标会话**的 cwd 重刷工具清单与模式清单。
+  /// 按**目标会话**的 cwd 重刷工具清单与子代理清单。
   ///
   /// 必须显式传 `session.cwd`，不能读 `currentCwdRef`：`setCurrent(s)` 要等一次渲染，
   /// 此刻 ref 里还是上一个项目，清单就会挂错工作区。拉不到时**清空**而不是保留旧值：
@@ -1720,14 +1684,6 @@ export default function App() {
       setTools([...(r.tools || []), ...(r.mcp_tools || []), ...(r.plugin_tools || [])])
     }).catch(() => {
       if (sessionEpochRef.current === epoch) setTools(null)   // 同上：读不到 ≠ 没有工具
-    })
-    // 模式清单：按 cwd 取值（工作区可新增自定义模式）。
-    // 与工具清单同一个代际判据：过期响应必须丢弃，否则上一个工作区的模式会盖掉当前会话的。
-    getModes(session.cwd).then((r) => {
-      if (sessionEpochRef.current !== epoch) return
-      setModes(modesPayloadRows(r))
-    }).catch(() => {
-      if (sessionEpochRef.current === epoch) setModes([])
     })
     // 命令清单**同样是按 cwd 取值的**（内置 + 全局 + 项目级三层层叠），必须与上面两项同处刷新。
     // 漏在它外面时，工作区的 `.coder/commands/*.md` 永远不进 `/` 候选（2026-10-21 实测，见
@@ -1746,9 +1702,6 @@ export default function App() {
     setWsRules(null)
     setBuiltinRules(null)
     setWsAgents(null)
-    // 模式选择复位到「未选」：新会话默认全能力；若已存在会话锁定值，
-    // 由 `modeSelectorState` 在渲染时以后端 DTO 为准（不在这里猜）。
-    setModeSel('')
     setMention(null)
     setMentionItems([])
     // 错误条：上一个会话的业务错误（如「上次任务已中断」）不属于新会话；
@@ -2411,7 +2364,6 @@ export default function App() {
     const myEpoch = sessionEpochRef.current   // 会话代际：提交期间切走会话即丢弃后续事件
     // 新回合：一次写入「归属 + 在跑 + 阶段」——三者以前是三个独立 state/ref，
     // 漏写任何一个都会让阶段条 / 停止按钮 / 重试文案对不上账。
-    // 只读标记等 `run.mode` 到手后再点亮（权威来源始终是后端，见下方 setActivePlan）。
     turn.begin(current.id, { phase: 'thinking' })
     const initialAssistantId = `a-${turnId}-init`
     turnRef.current = { assistantId: initialAssistantId }
@@ -2433,14 +2385,14 @@ export default function App() {
     // 提交任务：后端立即返回 run（后台执行，与前端连接解耦——刷新/切走均不影响）
     let run
     try {
-      run = await startChat(current.id, contentWithRefs, pendingImages, modePayloadValue)
+      run = await startChat(current.id, contentWithRefs, pendingImages)
     } catch (e) {
       // 会话正忙（409）：不丢用户输入——自动改为**排队**（当前任务完成后自动执行）。
       // 这正是「依次提交多个任务」的主路径：用户在任务跑着时按 Enter，任务自然接在后面。
       const msg = String(e.message || e)
       if (msg.includes('已有任务在运行')) {
         try {
-          await queueChat(current.id, contentWithRefs, pendingImages, modePayloadValue)
+          await queueChat(current.id, contentWithRefs, pendingImages)
           // 本会话仍在跑（当前任务），只是新增了一条排队任务：只改阶段，归属与 busy 不变。
           // （这里是**同一会话**内的一次 patch，不是新回合，所以不能用 begin。）
           turn.patch(current.id, { phase: null })
@@ -2477,9 +2429,6 @@ export default function App() {
     // 避免旧会话事件污染新会话视图；回来时会由 openSession 的 active-run 分支恢复订阅。
     if (sessionEpochRef.current !== myEpoch) { refreshSessions(); return }
     activeRunRef.current = run.id
-    // run.mode 是**后端**认定的模式（400 已在 `startChat` 的 catch 里走统一错误路径）。
-    // 只读回退（`plan`）不在选择器里，只能从 run 上读——这就是它唯一的发现处。
-    setActivePlan(run.mode === 'plan')
     const sid = current.id
     // 停止按钮可能在 POST /api/chat 返回前被点击；run id 到手后补发取消，避免竞态漏取消。
     if (cancelRequestedRef.current) {
@@ -2676,7 +2625,7 @@ export default function App() {
     setInput(''); setImages([]); setPastes([]); setMention(null); clearNotice()
     if (current.id) delete draftsRef.current[current.id]
     try {
-      await queueChat(current.id, contentWithRefs, pendingImages, modePayloadValue)
+      await queueChat(current.id, contentWithRefs, pendingImages)
       refreshQueue(current.id)
     } catch (e) {
       setInput(contentWithRefs)
@@ -2757,10 +2706,6 @@ export default function App() {
     sessionEpochRef,
     onSessionsChanged: refreshSessions,
     onError: handleErr,
-    // 开启目标时必须带上用户当下选的模式（与会话锁定同一口径）。
-    // **传函数而不是值**：模式选择器是受控的，传值会被 hook 首渲染时的快照钉住；
-    // 旧实现根本不传，后端回落「默认全能力」——于是用 /goal 会把会话锁成默认 mode。
-    currentMode: () => modePayloadValue,
   })
 
   // 「子代理」分区的状态簇（清单/详情/预览/在途/错误）与 6 个 handler 都在 `useAgents.js`
@@ -2773,29 +2718,15 @@ export default function App() {
     loadAgents, loadAgent, loadAgentEffective, saveAgentDef, removeAgentDef, removeShadowedAgent,
   } = useAgents({ currentCwdRef, setPromptPreview })
 
-  // 「模式」分区的**编辑态状态簇**在 `useModes.js`（与 `useAgents.js` 同构）。
-  // 注意两个符号刻意留在宿主：`modes`（输入框选择器/徽标/锁定判据都在读同一份读数）、
-  // `promptPreview`（与子代理分区**共用**同一份预览 state）——它们作为参数传进去。
-  const {
-    modeCurrent, modeBusy, modeErr, modeSaved, modeGlobalDir,
-    modeEffective, modePreviewBusy,
-    loadModes, loadMode, loadModeEffective, fetchModeTemplate,
-    saveMode, removeMode,
-  } = useModes({ currentCwdRef, setModes, setPromptPreview, refreshTools })
-
-  /// 指令预览（**只读**端点）：该模式 / 子代理类型最终下发给模型的 system 全文。
+  /// 指令预览（**只读**端点）：该子代理类型最终下发给模型的 system 全文。
   ///
-  /// `kind` = `'mode' | 'agent'`；与运行同源（后端直接调与真实下发相同的装配），
-  /// 因此「预览 == 实际发出去的 system」。与 `loadModeEffective` 同样只在选中 / 保存后拉取。
-  ///
-  /// **为什么它不住在使用它的两个 hook 里**：它操作的全是**宿主持有**的共享状态
-  /// （`promptPreview` / `promptPreviewBusy` 两分区共用同一份）。放进 `useModes` 就得把
-  /// 两个 setter 也透传进去——那等于把「共用件的所有权」拆成两半，而它本来只服务这条链路。
-  const loadPromptPreview = async (kind, name) => {
+  /// 与运行同源（后端直接调与真实下发相同的装配），因此「预览 == 实际发出去的 system」。
+  /// 只在子代理类型被选中 / 保存后拉取。
+  const loadPromptPreview = async (_kind, name) => {
     const cwd = currentCwdRef.current || ''
     setPromptPreviewBusy(true)
     try {
-      const r = await getPromptPreview(kind, name, cwd)
+      const r = await getAgentPromptPreview(name, cwd)
       setPromptPreview(r)
     } catch (e) {
       setPromptPreview(null)
@@ -2964,7 +2895,6 @@ export default function App() {
       // `null` = 清单没读到：徽标给 `—` 而不是 `0`（0 会被读成「一个都没配」）。
       mcpCount: mcpServers ? mcpServers.length : null,
       pluginCount: pluginServers ? pluginServers.length : null,
-      modeCount: modes.length,
       agentCount: agentList.length,
       storageWarns: warnCount(storageRows(health)),
     })
@@ -3214,9 +3144,6 @@ export default function App() {
   // 剩余时长由 `WorkChip` 按事件的**绝对**到期时刻逐秒推进（重放也说得准）。
   // 这里只传整条事件、不算文案：算了就只在渲染那一刻对，重试等待期没有 re-render。
   const retryReading = phaseActive === 'retrying' ? runRetry : null
-  // 只读标记同样只对应当前会话：`busy` 已是当前会话的判据，`activePlan` 由本回合
-  // 的 `run.mode` 写入（切换会话时随视图一起清）。
-  const planActive = !!(busy && activePlan)
   const activeEmpty = !!(turnRef.current.assistantId &&
     !(messages.find((m) => m.id === turnRef.current.assistantId)?.content || '').trim())
 
@@ -3437,7 +3364,6 @@ export default function App() {
               phaseActive={phaseActive}
               retry={retryReading}
               activeEmpty={activeEmpty}
-              planActive={planActive}
               wsMissing={wsMissing}
               undoInfo={undoInfo}
               undoOpen={undoOpen}
@@ -3489,11 +3415,6 @@ export default function App() {
               onCompact={handleCompact}
               goalMode={goalMode}
               onExitGoalMode={exitGoalMode}
-              modes={modes}
-              modeState={modeState}
-              modeReason={modeReason}
-              modeCur={modeCur}
-              setModeSel={setModeSel}
               settings={settings}
               activeModel={activeModel}
               modelLabel={modelLabel}
@@ -3540,9 +3461,7 @@ export default function App() {
           refreshPlugins={refreshPlugins}
           startAddPlugin={startAddPlugin}
           refreshMcp={refreshMcp}
-          loadModes={loadModes}
           current={current}
-          modeBusy={modeBusy}
           refreshHealth={refreshHealth}
         >
             {/* ---- 模型分区：用途绑定 + 模型库 + 失效引用（视图见 settingsModelPanel.jsx） ---- */}
@@ -3602,7 +3521,7 @@ export default function App() {
             </div>
             </>}
 
-            {/* ---- 子代理分区：自定义子代理类型（与「模式」分区同构） ---- */}
+            {/* ---- 子代理分区：自定义子代理类型 ---- */}
             {settingsTab === 'agents' && (
               <AgentsSection
                 agents={agentList}
@@ -3630,41 +3549,12 @@ export default function App() {
               />
             )}
 
-            {/* ---- 模式分区：自定义运行模式（项目级 <工作区根>/.coder/modes/<name>.md 与
-                全局 <数据目录>/modes/<name>.md 两层） ----
-                目标工作区**恒为当前会话的工作区**，但作用域（项目级/全局）可在分区内切换。 */}
-            {settingsTab === 'modes' && (
-              <ModesSection
-                modes={modes}
-                currentMode={modeCurrent}
-                builtinTools={builtinToolRows}
-                externalTools={externalToolRows}
-                globalDir={modeGlobalDir}
-                hasSession={!!current}
-                cwdMissing={wsMissing}
-                onLoadMode={loadMode}
-                onLoadTemplate={fetchModeTemplate}
-                onSave={saveMode}
-                onDelete={removeMode}
-                effective={modeEffective}
-                previewBusy={modePreviewBusy}
-                onPreview={loadModeEffective}
-                promptPreview={promptPreview}
-                promptPreviewBusy={promptPreviewBusy}
-                onPreviewPrompt={loadPromptPreview}
-                saving={modeBusy === 'save'}
-                deleting={modeBusy === 'delete'}
-                error={modeErr}
-                success={modeSaved}
-              />
-            )}
-
             {/* ---- 「工具与能力」分区：内置 / MCP / 插件工具、技能、子代理类型、项目规则的只读清单 ----
                 这块内容原先是一个独立弹窗（挂在侧栏底部、与「设置」并列）。搬进来的理由：
                 它展示的每一项都由本页管理（技能目录在「常规」、子代理类型与项目规则来自
                 工作区文件），放在同一页里「改完配置往下核对清单」不必在两个界面之间来回；
                 而一个只读清单本来也不该占一个一级入口。
-                本分区现在只回答「存在什么工具」——「模型此刻能用什么」由「模式」分区的
+                本分区现在只回答「存在什么工具」——「模型此刻能用什么」由子代理类型的
                 工具白名单决定（旧的 .coder/tools.json 项目开关机制已整份删除）。 */}
             {settingsTab === 'catalog' && (
               <CatalogSection
