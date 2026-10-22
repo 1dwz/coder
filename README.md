@@ -42,15 +42,14 @@ crates/common/                 跨 crate 共享类型：ToolDef、ExecuteRespons
 
 crates/app/src/
   main.rs                      启动装配、周期维护、mcp/plugins 指纹热重载、
-                               spec-kit 快照自动检查、局域网监听自愈、recover_runs 任务恢复
+                               局域网监听自愈、recover_runs 任务恢复
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、事件类型 chat_event、压缩 compaction
-  system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / lazy MCP / 可用命令 / spec-kit 快照 / 工作区不存在）
+  system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / lazy MCP / 可用命令 / 工作区不存在）
   prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 替换 + 缺失段补齐
   resources/                   内置模板：prompt/mode|agent/*.md（每模式/类型完整提示词）、
-                               rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取）、
-                               speckit/**（SDD 流程用的 spec-kit 快照：上游模板 + 流程细则，按指令引用注入，
-                               由首轮上下文给路径后按需读取），均 include_str! 编译期内嵌
+                               rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取），
+                               均 include_str! 编译期内嵌
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
   settings/ session_models.rs subagent_models.rs   模型配置与用途解析链、按会话/按类型选模型
   model_catalog.rs             models.dev 模型目录缓存（设置页自动填充的上游事实源）
@@ -59,9 +58,7 @@ crates/app/src/
   health/                      /api/health 的真实读数（探针失败即 503，不硬编码）
   tools/ tool_catalog.rs run_mode.rs modes.rs   内置工具分发；schema 缓存与装配；模式定义与
                                进缓存前的门禁（roster 白名单 + 只读模式，下发/执行共用一处判据）
-  spec_kit.rs                  内置 spec-kit 快照：层叠读侧、启动落盘、自动周期检查（条件请求 + 退避）、
-                               从上游手动刷新、首轮段正文
-  commands.rs                  命令机制：人机双入口的流程指引（内置 + 全局 + 项目级；`when` 触发条件）
+  commands.rs                  命令机制：人机双入口的流程指引（全局 + 项目级两层；`when` 触发条件）
   rules/                       AGENTS.md + .coder/rules/ 采集；记忆与根目录索引
   agents.rs skills.rs subagent/   内置两类子代理（general/explore）与自定义；技能；派发、记录与恢复
   mcp/ plugins/                外部工具来源（MCP 走 JSON-RPC，插件走纯 REST 三端点）
@@ -85,10 +82,6 @@ frontend/                      React 前端（JS/JSX，**没有编译期标识�
   dist/                        vite 产物，经 rust-embed 编进 exe（故已 gitignore）
 
 docs/                          面向人的文档；索引与分层职责见 docs/README.md
-.specify/                      本仓自己的 SDD 产物：memory/constitution.md（项目宪法，每轮注入）
-                               + templates/（模板，项目拥有）
-specs/                         特性规范过程稿（spec.md / plan.md / tasks.md）。**本仓已清空**：长期知识已转写进
-                                .coder/rules/ 与 .coder/memory/；内置 spec-kit 快照仍按同一目录结构产出
 .coder/rules/                  规则（祈使句，每轮注入）
 .coder/memory/                 跨会话事实缓存（提示词里只注入介绍行，正文按需读）；archive/ 存历史转录
 .coder/agents/                 本仓自定义子代理类型（如 reviewer）

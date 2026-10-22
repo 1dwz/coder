@@ -49,7 +49,6 @@ mod session_models;
 mod settings;
 mod skills;
 mod snapshots;
-mod spec_kit;
 mod state;
 mod subagent;
 mod subagent_models;
@@ -473,16 +472,6 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     let builtin_rules = rules::materialize_builtin_rules();
     tracing::debug!(files = builtin_rules, "内置规则落盘完成");
 
-    // spec-kit 内置快照落盘（逐文件同步）：引用它的**模式自己写契约与门禁**，而流程细则与模板不在 system 里，
-    // 模型按首轮上下文给的路径按需 `read_file`，因此磁盘上必须有一份。
-    // 与内置规则的关键差别：**不覆盖人工修改过的文件**（用户可在本机层换掉单份模板/细则）。
-    let snapshot = spec_kit::sync_layer();
-    tracing::debug!(
-        written = snapshot.written,
-        kept = snapshot.kept,
-        "spec-kit 快照同步完成"
-    );
-
     // 周期性维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
     // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
     spawn_maintenance(state.clone());
@@ -493,9 +482,6 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // 插件配置监测：外部编辑/恢复 `plugins.json` 后无需重启即可生效。
     // 这是「AI 自己写 plugins.json 指向自建插件服务器、自主调试、给自己设计插件」的实现基础。
     spawn_plugin_watch(state.clone());
-
-    // spec-kit 快照自动检查：上游更新频繁，快照不能长期冻结（详见 `spawn_spec_kit_refresh`）。
-    spawn_spec_kit_refresh(state.clone());
 
     // 长期目标的轮级重试：失败后按阶梯排期到点再试（详见 `spawn_goal_retry`）。
     // 必须独立成一个短周期任务：maintenance 是 300s 一拍，承载不了 3s 级的等待。
@@ -523,8 +509,6 @@ pub(crate) const RESIDENT_MAINTENANCE: &str = "maintenance";
 pub(crate) const RESIDENT_MCP_WATCH: &str = "mcp_watch";
 pub(crate) const RESIDENT_PLUGIN_WATCH: &str = "plugin_watch";
 pub(crate) const RESIDENT_LAN_SUPERVISOR: &str = "lan_supervisor";
-/// spec-kit 快照的自动检查（见 [`crate::spec_kit::auto_refresh_if_due`]）。
-pub(crate) const RESIDENT_SPEC_KIT: &str = "spec_kit_refresh";
 /// 长期目标的**轮级重试到期扫描**（见 [`crate::goal::fire_due_retries`]）。
 pub(crate) const RESIDENT_GOAL_RETRY: &str = "goal_retry";
 
@@ -587,38 +571,6 @@ fn spawn_goal_retry(state: SharedState) {
                     // 未完成项单独告警：它们会在下一个 tick 重试，但持续失败必须可被看见。
                     tracing::info!(fired, failed, "目标重试到期扫描完成");
                 }
-            }
-        })
-        .await;
-    });
-}
-
-/// 启动**spec-kit 快照自动检查**常驻任务。
-///
-/// 为何必须有：上游 spec-kit 更新频繁（新增模板字段、改指令措辞），内置快照不能长期冻结；
-/// 而「只靠用户想起来去点一下 `POST /api/spec-kit/update`」在实际使用中等同于不更新。
-///
-/// 三个取值都是**有意**的，改前先读 `spec_kit` 模块文档：
-/// - 心跳 [`spec_kit::AUTO_TICK_SECS`]（10 分钟）远小于刷新周期（6 小时）：循环只回答
-///   「到期了没」，到期才真发请求；心跳快才能让失败退避在下一轮就地生效。
-/// - 同一周期下 `interval × 3` = 30 分钟，`/api/health` 的 `resident_stalled` 因此有实际意义。
-/// - 请求是**条件请求**：上游未变时只回 304（几百字节），频繁检查不会变成频繁下载。
-///
-/// 单轮失败各就地处理（记日志 + 累加退避计数，循环继续）；真 panic 由 [`resident::drive`] 隔离。
-/// 注意 `drive` 的首次 tick 是立即的：新装/升级后会先把上游对一遍，而不是干等一个周期。
-fn spawn_spec_kit_refresh(state: SharedState) {
-    let handle = state
-        .residents
-        .register(RESIDENT_SPEC_KIT, spec_kit::AUTO_TICK_SECS);
-    let registry = state.residents.clone();
-    tokio::spawn(async move {
-        let st = state.clone();
-        resident::drive(registry, handle, move || {
-            let state = st.clone();
-            async move {
-                // 单轮内部失败不抛：`auto_refresh` 已把逐项失败收进 report。
-                // 真抛出（不可预期）则由 `drive` 的 panic 隔离接住。
-                let _ = spec_kit::auto_refresh_if_due(&state.http, spec_kit::RAW_BASE).await;
             }
         })
         .await;

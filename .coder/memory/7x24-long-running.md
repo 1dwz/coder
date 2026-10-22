@@ -92,7 +92,7 @@ description: 7x24 长期运行的资源有界性
 局域网监听），或在 `/api/health` 上增加读数时。
 
 - **五个常驻循环必须经 `resident::drive` 驱动**，不得再写裸 `tokio::spawn(loop { … })`。
-  （maintenance / mcp_watch / plugin_watch / lan_supervisor / **spec_kit_refresh**；后者见 `spec-kit-默认模式`）
+  （maintenance / mcp_watch / plugin_watch / lan_supervisor / goal_retry）
   裸写法对「返回 `Result` 的失败」有处理，但**真 panic 无人接管**：一次 panic 就让该任务
   永久消失，此后落盘回收/配置热重载/监听切换全部静默停摆，而 `/api/health` 仍报 `ok`。
 - `drive` 把每轮循环体包进 `AssertUnwindSafe(..).catch_unwind()`：单轮 panic 只记数、
@@ -259,7 +259,7 @@ LLM 调用：`{ok, mode, model, attempts, error}`。三条设计决定各自是�
 **探针报的 13 处「无删除路径」逐条判定为正当**（都是局部/构建期集合，不是进程级注册表）：
 `ask.rs:109 options`（随 `Waiting` 一起 `remove`）、`mcp/mod.rs:143 headers`（配置读一次）、
 `modes/migrate.rs` 三个（一次迁移过程的报告）、`plugins/mod.rs` 两处 `plugins`（配置快照）、
-`skills.rs:74 dirs`（单次解析）、`spec_kit.rs:373 files`（快照清单）、
+`skills.rs:74 dirs`（单次解析）、
 `system_prompt.rs:83 context_sections`（单次组装）、`tool_preview.rs:41/43 allowed/blocked`（单次判定）、
 `tools/encoding.rs:359 lines`（单次解码）。**判据**：问「这个集合的生命周期是一个请求/一次启动，
 还是整个进程？」——前者不需要回收路径。

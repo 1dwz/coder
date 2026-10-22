@@ -73,11 +73,10 @@ t('各模块的测试夹具不得再各写一份 with_data_dir 的完整实现',
   // 三处只保留**薄包装**（调用点零改动）。判据是「不得再出现手写的 env 读写序列」。
   const HANDWRITTEN = [
     /let _guard = crate::paths::ENV_LOCK[\s\S]{0,200}?std::env::set_var\("CODER_DATA_DIR"/,
-    /std::env::temp_dir\(\)\.join\(format!\(\s*\n?\s*"coder-(commands|speckit)-test-/,
+    /std::env::temp_dir\(\)\.join\(format!\(\s*\n?\s*"coder-commands-test-/,
   ]
   for (const rel of [
     '../../crates/app/src/commands.rs',
-    '../../crates/app/src/spec_kit.rs',
   ]) {
     const src = read(rel)
     for (const re of HANDWRITTEN) {
@@ -87,13 +86,12 @@ t('各模块的测试夹具不得再各写一份 with_data_dir 的完整实现',
       )
     }
   }
-  // 共享实现必须还在，且两处都在用
+  // 共享实现必须还在，且该处仍在用
   const ts = read('../../crates/app/src/test_support.rs')
   assert.match(ts, /pub fn with_temp_data_dir\s*[<(]/, 'test_support 必须仍提供 with_temp_data_dir')
   assert.match(ts, /pub fn pin_data_dir_at\s*\(/, 'test_support 必须仍提供 pin_data_dir_at')
   for (const [rel, fn] of [
     ['../../crates/app/src/commands.rs', 'with_temp_data_dir'],
-    ['../../crates/app/src/spec_kit.rs', 'with_temp_data_dir'],
   ]) {
     assert.match(read(rel), new RegExp(`crate::test_support::${fn}\\(`), `${rel} 必须调用 ${fn}`)
   }

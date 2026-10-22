@@ -76,7 +76,7 @@ t('/ 的 query 含 `/` 时不认作补全（路径不该弹菜单，Enter 必须
   assert.equal(detectMention('看下\n/api/health', 14), null)
   // 不含 `/` 的正常命令名照旧命中（别把这条护栏写过头）
   assert.equal(detectMention('/goal', 5).query, 'goal')
-  assert.equal(detectMention('/spec_kit-x.y', 14).query, 'spec_kit-x.y', '命令名允许 _ - .')
+  assert.equal(detectMention('/build-x.y', 13).query, 'build-x.y', '命令名允许 _ - .')
   assert.equal(detectMention('/go', 3).query, 'go')
 })
 

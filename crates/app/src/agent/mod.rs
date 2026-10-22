@@ -3100,12 +3100,12 @@ fn render_template(
 ///
 /// `instruction` 是本轮的**指令模板**（模式模板或子代理类型模板，**未渲染**——不含
 /// `{{env}}` / `{{project_context}}` 展开的共享上下文）：需要按「指令是否引用了某项能力」
-/// 决定注入的段（如 spec-kit 快照）以它为判据，因此自定义模式/子代理类型改指令即自动同步，
+/// 决定注入的段（如可用命令清单）以它为判据，因此自定义模式/子代理类型改指令即自动同步，
 /// 不必在宿主侧再登记一次。
 ///
-/// **判据不能用渲染后的 system**（2026-10-13 线上实测）：渲染结果里含 `{{project_context}}`
-/// 展开的 AGENTS.md 与工作区规则，工作区里**任何一句提到 `spec-kit` 的规则**都会点亮这道门，
-/// 于是 minimal / plan / 子代理凭空多出一段默认模式专属的上下文。判据必须只看「作者写的指令」。
+/// **判据不能用渲染后的 system**：渲染结果里含 `{{project_context}}`
+/// 展开的 AGENTS.md 与工作区规则，工作区里**任何一句提到 `use_command` 的规则**都会点亮这道门，
+/// 于是 minimal / plan / 子代理凭空多出一段命令清单。判据必须只看「作者写的指令」。
 pub(crate) async fn build_initial_context(
     cwd: &str,
     state: &AppState,
@@ -3158,7 +3158,7 @@ pub(crate) async fn build_initial_context(
 
     // 命令清单段：**指令引用了命令机制**且 `use_command` 真会下发时才注入。
     // 这段是「主动路由」的**唯一依据**：模型只有看到每条命令的 when 触发条件，才可能在没有
-    // 任何斜杠输入的情况下知道「用户这句该走哪条命令」。判据同 spec-kit 段：挂在**指令模板**上
+    // 任何斜杠输入的情况下知道「用户这句该走哪条命令」。判据挂在**指令模板**上
     // （不是渲染后的 system、也不是模式名），见 `commands::wanted_in_context`。
     if crate::commands::wanted_in_context(instruction)
         && pipeline
@@ -3169,21 +3169,6 @@ pub(crate) async fn build_initial_context(
         builder.push_context_section(
             crate::commands::CONTEXT_TITLE,
             &crate::commands::catalog_text(&list),
-        );
-    }
-
-    // spec-kit 参考快照段：**指令引用了它**且 `read_file` 真会下发时才注入。
-    // 内置默认模式的三层骨架不再引用它，因此默认模式（及其它内置模式）都拿不到这段；
-    // 只有自定义模式 / 子代理类型在自己的指令里写了引用才会命中。
-    // 判据用**指令模板**（作者写的那部分），不是模式名、也不是渲染后的 system——
-    // 前者会被用户按层覆盖（那时要不要这段只有那份指令自己知道），后者含共享的项目上下文
-    // （工作区里任何提到 spec-kit 的规则都会误点亮这道门，实测过）。
-    if crate::spec_kit::wanted_in_context(instruction)
-        && pipeline.check("read_file", "read_file").allowed()
-    {
-        builder.push_context_section(
-            crate::spec_kit::CONTEXT_TITLE,
-            &crate::spec_kit::context_section(),
         );
     }
 

@@ -5702,89 +5702,28 @@ fn 上下文注入事件的线上名字是前端在听的那个() {
     assert_eq!(c["type"], "compacted", "{c}");
 }
 
-/// 项目宪法进 system（**装配链**，非单测）：`.specify/memory/constitution.md` 的正文
-/// 经 `rules::collect` → `render_for_prompt` → `{{project_context}}` → `prompt_render::fill`
-/// 一路下发到最终 system 里；无该文件时一字不出。
-///
-/// 为什么单测之外还要这一条：`rules/tests.rs` 只能证明 collect/render 正确，
-/// 而「宪法到底有没有进模型看到的那段文本」要跨`agent`/`rules`/`prompt_render`三个模块才能回答——
-/// 中间任何一环漏接（例如 render 写了但 `{{project_context}}` 没带上）都只有本用例能发现。
-///
-/// 反向对照（已实测会红）：注释掉 `rules::collect` 里读宪法那段，本用例第一条断言即红。
-#[tokio::test]
-async fn 项目宪法进system且无文件时一字不出() {
-    let _pin = crate::test_support::pin_data_dir("constitution-chain");
-    let dir = crate::test_support::fresh_temp_dir("constitution-chain-ws");
-    let state = crate::test_support::state_with_dir(&dir);
-    let cwd = dir.to_string_lossy().to_string();
-    let mode = crate::run_mode::RunMode::Default;
-
-    // 先无宪法：system 里不得出现宪法痕迹（证明后面的「在场」不是恒真）。
-    let (sys_before, _) = build_system_prompt(&cwd, &state, true, &mode, None, None).await;
-    assert!(
-        !sys_before.contains("宪法标记行"),
-        "没放宪法就不该出现宪法内容"
-    );
-
-    // 放一份宪法（带 AGENTS.md 以便验证相对位置）。
-    std::fs::write(
-        dir.join(crate::rules::AGENTS_FILE),
-        "# 工作区硬约束\n\nAGENTS 标记行。\n",
-    )
-    .unwrap();
-    let cpath = dir.join(crate::rules::CONSTITUTION_REL);
-    std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
-    std::fs::write(
-        &cpath,
-        "# 项目宪法\n\n### I. 代码与实测是唯一事实源\n\n宪法标记行。\n",
-    )
-    .unwrap();
-
-    let (sys_after, _) = build_system_prompt(&cwd, &state, true, &mode, None, None).await;
-    assert!(
-        sys_after.contains("宪法标记行"),
-        "宪法正文必须进最终 system（每轮生效）"
-    );
-    let at_agents = sys_after.find("AGENTS 标记行").expect("AGENTS.md 应在场");
-    let at_const = sys_after.find("宪法标记行").expect("宪法应在场");
-    assert!(
-        at_agents < at_const,
-        "宪法应在 AGENTS.md 之后（工作区硬约束在前）"
-    );
-    assert_eq!(
-        sys_after.matches("宪法标记行").count(),
-        1,
-        "宪法在 system 里只应出现一次（重复注入会让上下文双倍付费）"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 默认模式 = 三层骨架（角色行 + 规则注入 + 环境注入）+ **它自己那份行为要求**；
-/// **任何内置模式都不注入 spec-kit 快照段或命令清单段**（没有内置指令引用它们）。
+/// **任何内置模式都不注入命令清单段**（没有内置指令引用它）。
 ///
 /// 这条守两件事：
 /// 1. **空工作区自足**：默认模式的行为要求必须写在那份模板里，不能靠工作区恰好有
 ///    `AGENTS.md` / `.coder/rules` 才有。本用例的工作区是 `fresh_temp_dir` 建的**空目录**，
 ///    因此断言挂在「`## 规则` 之前的模板正文」上——那一段不来自任何规则文件。
-/// 2. **不波及其他 mode**：快照资源本身有 `spec_kit` 模块自己的单测，这里守的是**装配链**——
-///    即使快照仍在盘上，默认模式也不再拿到它，别的模式也没被顺带污染。
+/// 2. **不波及其他 mode**：命令机制本身有 `commands` 模块自己的单测，这里守的是**装配链**——
+///    内置模式都不引用它，别的模式也没被顺带污染。
 ///
-/// 反向对照（已实测）：把 `default.md` 换回引用 `spec-kit` 的版本，本用例两条「不得出现」断言即红；
-/// 把下面 `MUST_IN_TEMPLATE` 里任意一条从模板挪进内置规则，对应断言即红（模板段不含它）。
+/// 反向对照（已实测）：把下面 `MUST_IN_TEMPLATE` 里任意一条从模板挪进内置规则，
+/// 对应断言即红（模板段不含它）。
 #[tokio::test]
-async fn 默认模式指令自带行为要求且不注入快照与命令段() {
-    // 本用例会经 `paths::data_dir()` 取快照目录，必须钉住进程级数据目录
+async fn 默认模式指令自带行为要求且不注入命令段() {
+    // 本用例会经 `paths::data_dir()` 取内置规则落盘目录，必须钉住进程级数据目录
     // （否则并行用例改了它，这里读到的是真实 `%APPDATA%/coder`）。
     let _pin = crate::test_support::pin_data_dir("minimal-mode");
     let dir = crate::test_support::fresh_temp_dir("minimal-mode-ws");
     let state = crate::test_support::state_with_dir(&dir);
     let cwd = dir.to_string_lossy().to_string();
 
-    // 快照仍落盘（生产由 `bootstrap` 调用）：本用例守的是「即使它在，也不进默认模式」。
-    crate::spec_kit::sync_layer();
-
-    // ① 默认模式的 system：三层锚点（角色行 + 规则注入 + 环境注入），且不含规范驱动内容。
+    // ① 默认模式的 system：三层锚点（角色行 + 规则注入 + 环境注入）。
     let default_mode = crate::run_mode::RunMode::Default;
     let (sys_default, ctx_default) =
         build_system_prompt(&cwd, &state, true, &default_mode, None, None).await;
@@ -5850,10 +5789,6 @@ async fn 默认模式指令自带行为要求且不注入快照与命令段() {
             "默认模式模板正文缺「{needle}」——空工作区下模型拿不到这条要求（行为要求不得只住在共享规则里）:\n{template_body}"
         );
     }
-    assert!(
-        !sys_default.contains("spec-kit") && !sys_default.contains(".specify/"),
-        "默认模式 system 不得再含规范驱动内容: {sys_default}"
-    );
     // ①-c 分段骨架：正文必须是「角色 + 四段」的可读结构。
     //
     // 分段锚点：四个标题各管一类行为，缺一个就有整类要求失去归属（模型读到的是散落的句子）。
@@ -5869,17 +5804,13 @@ async fn 默认模式指令自带行为要求且不注入快照与命令段() {
             "默认模式模板缺分段标题「{heading}」——行为要求会散成无归属的句子:\n{template_body}"
         );
     }
-    // ② 首轮上下文：既不注入 spec-kit 快照段，也不注入命令清单段。
-    assert!(
-        !ctx_default.contains(crate::spec_kit::CONTEXT_TITLE),
-        "默认模式不得注入快照段: {ctx_default}"
-    );
+    // ② 首轮上下文：不得注入命令清单段。
     assert!(
         !ctx_default.contains(&format!("## {}", crate::commands::CONTEXT_TITLE)),
         "默认模式不得注入命令清单段: {ctx_default}"
     );
 
-    // ③ 其他模式：指令与上下文同样不得出现快照 / 命令段的内容或标题。
+    // ③ 其他模式：指令与上下文同样不得出现命令段的内容或标题。
     let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
     let (sys_minimal, ctx_minimal) =
         build_system_prompt(&cwd, &state, true, &minimal, None, None).await;
@@ -5902,109 +5833,16 @@ async fn 默认模式指令自带行为要求且不注入快照与命令段() {
         None,
     )
     .await;
-    for (name, sys, ctx) in [
+    for (name, _sys, ctx) in [
         ("minimal", &sys_minimal, &ctx_minimal),
         ("plan", &sys_plan, &ctx_plan),
         ("子代理", &sys_sub, &ctx_sub),
     ] {
         assert!(
-            !sys.contains("spec-kit") && !sys.contains(".specify/"),
-            "{name} 的 system 不得被默认模式的流程污染: {sys}"
-        );
-        assert!(
-            !ctx.contains("spec-kit") && !ctx.contains(".specify/"),
-            "{name} 的上下文不得注入快照段: {ctx}"
-        );
-        assert!(
             !ctx.contains(&format!("## {}", crate::commands::CONTEXT_TITLE)),
             "{name} 的上下文不得注入命令清单段: {ctx}"
         );
     }
-
-    // ④ 共享规则段（`{{project_context}}`，所有模式共用）也不得混入 spec-kit。
-    let shared = crate::rules::render_for_prompt(&crate::rules::collect(&cwd));
-    assert!(
-        !shared.contains("spec-kit") && !shared.contains(".specify/"),
-        "共享规则段不得出现 spec-kit 内容（会污染所有模式）"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// **反向对照的真身**：项目上下文（AGENTS.md / 工作区规则）里提到 `spec-kit` 时，
-/// 其它模式**不得**因此拿到快照段。
-///
-/// 2026-10-13 线上实测：注入判据最初读的是**渲染后的 system**，而渲染结果里含
-/// `{{project_context}}` 展开的 AGENTS.md 与工作区规则——本仓 `.coder/rules/系统指令构建.md`
-/// 里有一句提到 `spec-kit`，于是 `GET /api/prompt/preview?name=minimal` 返回的 context
-/// 里凭空多出一段默认模式专属的快照段。此前的用例（用的是空工作区）**测不到**这条路径。
-///
-/// 反向对照（已实测会红）：把 `build_initial_context` 的 `instruction` 参数改回传渲染后的
-/// system（`&system`）而不是指令模板，本用例第二条断言即红。
-#[tokio::test]
-async fn 项目上下文提到快照不得让其他模式拿到快照段() {
-    let _pin = crate::test_support::pin_data_dir("sdd-leak");
-    let dir = crate::test_support::fresh_temp_dir("sdd-leak-ws");
-    let state = crate::test_support::state_with_dir(&dir);
-    let cwd = dir.to_string_lossy().to_string();
-    crate::spec_kit::sync_layer();
-
-    // 两份项目上下文载体（AGENTS.md 全量 + 工作区规则）都写上标记词。
-    std::fs::write(
-        dir.join(crate::rules::AGENTS_FILE),
-        "# 工作区硬约束\n\n细则与模板见 spec-kit 快照，产物放 .specify/ 下。\n",
-    )
-    .unwrap();
-    let rules = dir.join(".coder").join("rules");
-    std::fs::create_dir_all(&rules).unwrap();
-    std::fs::write(
-        rules.join("a.md"),
-        "---\ninject: full\n---\n改动 spec-kit 相关流程时先读它自己的 README。\n",
-    )
-    .unwrap();
-
-    // 对照：换成一份**显式引用** `spec-kit` 的指令，段就应在场（证明这道门不是「恒不注入」）。
-    let (_, ctx_ref) = build_system_prompt_with_override(
-        &cwd,
-        &state,
-        false,
-        &crate::run_mode::RunMode::Default,
-        None,
-        Some("细则见首轮上下文「spec-kit 参考快照」段。\n{{env}}\n{{project_context}}\n"),
-        None,
-    )
-    .await;
-    assert!(
-        ctx_ref.contains(crate::spec_kit::CONTEXT_TITLE),
-        "指令显式引用快照时应拿到段: {ctx_ref}"
-    );
-
-    // 其他形态：指令自己没引用，就一个都不许有。
-    let minimal = crate::run_mode::RunMode::parse_requested(&cwd, Some("minimal")).unwrap();
-    let (sys_minimal, ctx_minimal) =
-        build_system_prompt(&cwd, &state, true, &minimal, None, None).await;
-    assert!(
-        sys_minimal.contains("spec-kit"),
-        "前置条件：共享的项目上下文里确实带着标记词（否则本用例是假绿）: {sys_minimal}"
-    );
-    assert!(
-        !ctx_minimal.contains("## spec-kit 参考快照") && !ctx_minimal.contains(".specify/"),
-        "项目上下文提到 spec-kit 不得让 minimal 拿到快照段: {ctx_minimal}"
-    );
-    let (_, ctx_sub) = build_system_prompt_with_override(
-        &cwd,
-        &state,
-        false,
-        &crate::run_mode::RunMode::Default,
-        None,
-        Some("你是探索子代理。\n{{env}}\n{{project_context}}\n"),
-        None,
-    )
-    .await;
-    assert!(
-        !ctx_sub.contains("## spec-kit 参考快照"),
-        "子代理类型指令未引用时不得拿到快照段: {ctx_sub}"
-    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

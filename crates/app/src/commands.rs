@@ -1,4 +1,4 @@
-//! 命令机制：**人机双入口**的流程指引（默认模式的 SDD 阶段、用户自定义流程）。
+//! 命令机制：**人机双入口**的流程指引（按 `when` 触发条件的用户自定义流程）。
 //!
 //! # 与技能（[`crate::skills`]）的分工
 //!
@@ -6,14 +6,14 @@
 //!
 //! | | 技能（skills） | 命令（commands） |
 //! |---|---|---|
-//! | 回答 | **怎么做**某件领域工作（frida 动态分析、PAKE 打包…） | **按什么流程推进**当前任务（specify / plan / tasks / converge…） |
-//! | 来源 | **只有磁盘**（不内置任何技能，见 `skills.rs` 模块文档的既定决策） | **内置（随版本发布）+ 磁盘两层** |
+//! | 回答 | **怎么做**某件领域工作（frida 动态分析、PAKE 打包…） | **按什么流程推进**当前任务（用户自建的流程） |
+//! | 来源 | **只有磁盘**（不内置任何技能，见 `skills.rs` 模块文档的既定决策） | **只有磁盘**（宿主不再内置命令；由全局层或项目层提供） |
 //! | 触发 | 模型按清单自行 `use_skill`；用户 `/技能名` | 模型按 `when` 触发条件自行 `use_command`；用户 `/命令名` |
 //! | 携带 | 名称 + 描述 | 名称 + 描述 + **`when` 触发条件** |
 //!
 //! 命令**不是**「内置技能」的别名：技能那条「不内置」的决策针对的是「用户自己的领域工作流」，
-//! 而命令表达的是**宿主自己的工作方式**（默认模式的 SDD 阶段就是宿主随版本发布的流程），
-//! 二者职责不同。因此本模块独立，不改动技能的任何语义。
+//! 命令同样不内置——它表达的是**用户自己的流程编排**（宿主只提供机制，不预设流程）。
+//! 二者职责不同，因此本模块独立，不改动技能的任何语义。
 //!
 //! # 为什么要 `when`（这是「主动」的全部依据）
 //!
@@ -23,18 +23,16 @@
 //! 命中某个命令的 `when` → 先 `use_command` 读它的完整指引 → 再按指引干活。
 //! 人的入口（输入区 `/命令名`）与模型的入口因此共用同一份定义，不存在「两处各写一遍」。
 //!
-//! # 层叠（三层，读侧逐名取先命中者）
+//! # 层叠（两层，读侧逐名取先命中者）
 //!
 //! ```text
-//! crates/app/resources/speckit/commands/*.md   内置（`include_str!` 内嵌，随版本发布）
-//!   ↑ 被覆盖
 //! <数据目录>/commands/*.md                     全局：这台机器上所有工作区共用
 //!   ↑ 被覆盖
 //! <工作区>/.coder/commands/*.md                项目级（最高优先）
 //! ```
 //!
 //! 方向与模式 / 子代理一致（越贴近当前项目越优先），文件名（去扩展名）= 命令名。
-//! 因此「把内置的 specify 换成本项目自己的写法」只需在项目里放一份同名文件。
+//! 因此「把全局的某条命令换成本项目自己的写法」只需在项目里放一份同名文件。
 //!
 //! # 判据唯一：`available`
 //!
@@ -43,8 +41,8 @@
 //! 症状是「清单里列着但调用说没有」，且不报错。
 //!
 //! **外部扩展闸门在它内部**：`external = false` 的模式（极简）一个命令都拿不到，
-//! 与技能、MCP、插件同一条闸（见 [`crate::agent::external_enabled`]）。
-//! 内置命令虽是宿主随附，也一并受它管：极简的语义就是「只用文件读写与命令，不加载任何扩展」。
+//! 与技能、MCP、插件同一条闸（见 [`crate::agent::external_enabled`]）：
+//! 极简的语义就是「只用文件读写与命令，不加载任何扩展」。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -72,7 +70,7 @@ pub const CONTEXT_TITLE: &str = "可用命令";
 
 /// 模式指令引用本机制的**标记**：指令里出现它才注入清单段。
 ///
-/// 与 spec-kit 快照段、lazy MCP 段同一手法：判据挂在**指令文本**上而不是模式名上——
+/// 与 lazy MCP 段同一手法：判据挂在**指令文本**上而不是模式名上——
 /// 模式定义可被用户按层覆盖，那时要不要这段只有那份指令自己知道。
 pub const CONTEXT_MARKER: &str = "use_command";
 
@@ -90,70 +88,10 @@ pub struct Command {
     pub when: String,
     /// 指引正文（已按 [`MAX_BODY_BYTES`] 截断）。
     pub body: String,
-    /// 是否内置（随版本发布，工作区同名文件可覆盖）。
+    /// 是否内置（宿主内置表已清空，当前恒为 `false`；保留字段以区分未来可能的内置命令）。
     pub builtin: bool,
     /// 定义来源文件绝对路径（内置为约定路径，便于排查）。
     pub source: String,
-}
-
-/// 内置命令清单：`(命令名, 正文)`。
-///
-/// 正文即 `crates/app/resources/speckit/commands/*.md`（frontmatter 带 `name` / `description` /
-/// `when`）。它们同时是 spec-kit 快照的一部分（会落盘到 `<数据目录>/spec-kit/commands/`），
-/// 因此**读侧是内嵌、磁盘副本只是给人看的同一份**——不做「先读盘再回落内嵌」：
-/// 那样同一个名字会有两个可能的内容来源，而报错时说不清读的是哪一份。
-/// 要换掉某一条，请用层叠覆盖（项目级 `.coder/commands/<名>.md`），语义是显式的。
-const BUILTIN: &[(&str, &str)] = &[
-    (
-        "triage",
-        include_str!("../resources/speckit/commands/triage.md"),
-    ),
-    (
-        "constitution",
-        include_str!("../resources/speckit/commands/constitution.md"),
-    ),
-    (
-        "specify",
-        include_str!("../resources/speckit/commands/specify.md"),
-    ),
-    (
-        "clarify",
-        include_str!("../resources/speckit/commands/clarify.md"),
-    ),
-    (
-        "plan",
-        include_str!("../resources/speckit/commands/plan.md"),
-    ),
-    (
-        "tasks",
-        include_str!("../resources/speckit/commands/tasks.md"),
-    ),
-    (
-        "analyze",
-        include_str!("../resources/speckit/commands/analyze.md"),
-    ),
-    (
-        "implement",
-        include_str!("../resources/speckit/commands/implement.md"),
-    ),
-    (
-        "converge",
-        include_str!("../resources/speckit/commands/converge.md"),
-    ),
-    (
-        "checklist",
-        include_str!("../resources/speckit/commands/checklist.md"),
-    ),
-    (
-        "bugfix",
-        include_str!("../resources/speckit/commands/bugfix.md"),
-    ),
-];
-
-/// 内置命令名清单（测试专用：核对「内置表与 spec-kit 快照的 `commands/` 一一对应」）。
-#[cfg(test)]
-pub fn builtin_names() -> Vec<&'static str> {
-    BUILTIN.iter().map(|(n, _)| *n).collect()
 }
 
 /// 解析一份命令定义（frontmatter + 正文）。
@@ -264,30 +202,19 @@ fn scan_dir(dir: &Path, builtin: bool, out: &mut Vec<Command>) {
     }
 }
 
-/// 收集全部命令：内置 + 全局 + 项目级。**同名以后加载者为准**（项目级 > 全局 > 内置）。
+/// 收集全部命令：全局 + 项目级。**同名以后加载者为准**（项目级 > 全局）。
 ///
-/// 顺序：内置顺序在前（同名保留内置位置），自定义新增按名称排序追加——
+/// 顺序：全局层在前（同名保留先出现的位置），项目级新增按名称排序追加——
 /// 与 `modes::collect` 同一口径，使「清单里的排列」不随层数与磁盘枚举顺序抖动。
 pub fn collect(cwd: &str) -> Vec<Command> {
     let mut out = Vec::new();
-    for (name, text) in BUILTIN {
-        // 内置命令的 source 指向约定路径（落盘副本），便于模型与用户按路径 `read_file` 取全文。
-        let source = crate::spec_kit::layer_dir()
-            .join("commands")
-            .join(format!("{name}.md"))
-            .to_string_lossy()
-            .replace('\\', "/");
-        if let Some(cmd) = parse(name, text, true, &source) {
-            out.push(cmd);
-        }
-    }
     // 全局层先加载：可被项目级同名覆盖。
     scan_dir(&global_dir(), false, &mut out);
     if let Some(dir) = project_dir(cwd) {
         scan_dir(&dir, false, &mut out);
     }
-    // 同名覆盖：后加载者替换先前的整条定义，但**保留内置标记**（与 `modes::collect` 一致：
-    // 该标记回答「这个名字是不是宿主代码里的保留名」，不回答「这份定义此刻从哪读来」）。
+    // 同名覆盖：后加载者替换先前的整条定义，但**保留内置标记**（当前内置表为空，
+    // 该字段恒为 false；语义与 `modes::collect` 一致：标记回答「这个名字是不是宿主保留名」）。
     let mut merged: BTreeMap<String, Command> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     for cmd in out {
@@ -354,9 +281,8 @@ pub fn tool_def() -> serde_json::Value {
     serde_json::json!({
         "name": TOOL_NAME,
         "description": "加载某条**命令**（Command）的完整指引文档并按其执行。命令清单见系统提示/首轮上下文（每条带 when 触发条件）。\
-    **主要用法：主动路由**——当用户的话命中某条命令的 when 触发条件时（例如用户说「我想添加 xxx」命中 specify、\
-    「这个东西报错了」命中 bugfix），先调用本工具读取该命令的完整指引，再严格按其流程推进任务，\
-    **不必等用户输入斜杠命令**。② 次要用：用户显式输入 /命令名 时加载它。",
+    **主要用法：主动路由**——当用户的话命中某条命令的 when 触发条件时，先调用本工具读取该命令的完整指引，\
+    再严格按其流程推进任务，**不必等用户输入斜杠命令**。② 次要用：用户显式输入 /命令名 时加载它。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -454,97 +380,58 @@ mod tests {
         crate::test_support::with_temp_data_dir("commands", f)
     }
 
-    /// 内置命令表必须自带 frontmatter 的 `name` / `description` / `when`
-    /// （缺 `when` 的命令无法被主动路由，等于退回「必须人工打斜杠」——那正是要修的问题）。
-    #[test]
-    fn 内置命令都有触发条件() {
-        for (stem, text) in BUILTIN {
-            let fm = crate::frontmatter::split(text);
-            assert_eq!(
-                crate::frontmatter::value(fm.head, "name").as_deref(),
-                Some(*stem),
-                "{stem} 的 name 与文件名不一致"
-            );
-            let when = crate::frontmatter::value(fm.head, "when").unwrap_or_default();
-            assert!(
-                !when.trim().is_empty(),
-                "{stem} 缺 when（没有触发条件就无法主动路由）"
-            );
-            assert!(
-                !crate::frontmatter::value(fm.head, "description")
-                    .unwrap_or_default()
-                    .trim()
-                    .is_empty(),
-                "{stem} 缺 description（清单里会没有一行说明）"
-            );
-            assert!(!text.contains('\0'), "{stem} 含 NUL");
-        }
+    /// 在已 pin 的数据目录里写一条全局层命令（`<数据目录>/commands/<name>.md`）。
+    fn write_global(name: &str, front: &str, body: &str) {
+        let g = global_dir();
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(
+            g.join(format!("{name}.md")),
+            format!("---\n{front}\n---\n{body}\n"),
+        )
+        .unwrap();
     }
 
-    /// 内置表与 spec-kit 快照的 `commands/` 目录**一一对应**：
-    /// 快照多一份（模型按路径读得到、机制里却没有）或少一份（机制里有、磁盘上没有）都是缺陷。
+    /// 层叠：项目级覆盖全局；坏文件逐项跳过。
     #[test]
-    fn 内置命令与快照文件一致() {
-        let mut snapshot: Vec<String> = crate::spec_kit::embedded_rels()
-            .into_iter()
-            .filter_map(|rel| rel.strip_prefix("commands/"))
-            .filter_map(|n| n.strip_suffix(".md"))
-            .map(|n| n.to_string())
-            .collect();
-        snapshot.sort();
-        let mut builtin: Vec<String> = builtin_names().into_iter().map(String::from).collect();
-        builtin.sort();
-        assert_eq!(
-            builtin, snapshot,
-            "内置命令表与 spec-kit 快照的 commands/ 不一致（两处必须同步登记）"
-        );
-    }
-
-    /// 层叠：项目级覆盖全局覆盖内置；同名保留内置标记；坏文件逐项跳过。
-    #[test]
-    fn 三层覆盖与坏文件跳过() {
-        with_data_dir(|data| {
+    fn 项目级覆盖全局且坏文件跳过() {
+        with_data_dir(|_| {
             let cwd = crate::test_support::fresh_temp_dir("commands-ws");
             let ws = cwd.to_string_lossy().to_string();
 
-            // 基线：内置命令齐全。
-            let base = collect(&ws);
-            assert!(base.iter().any(|c| c.name == "specify"));
-            assert!(base.iter().all(|c| c.builtin), "此时应当全是内置");
+            // 基线：没有命令文件时清单为空（宿主不再内置命令）。
+            assert!(collect(&ws).is_empty(), "空数据目录/空工作区不应有命令");
 
-            // 全局层放一份同名（覆盖内置）+ 一份新增。
-            let g = data.join(GLOBAL_DIR);
-            std::fs::create_dir_all(&g).unwrap();
-            std::fs::write(
-                g.join("specify.md"),
-                "---\nname: specify\ndescription: 全局改写的说明\nwhen: 全局层触发条件\n---\n全局正文\n",
-            )
-            .unwrap();
-            std::fs::write(
-                g.join("only-global.md"),
-                "---\ndescription: 只有全局有\nwhen: 任何时候\n---\n全局独有正文\n",
-            )
-            .unwrap();
+            // 全局层放两份。
+            write_global(
+                "demo",
+                "name: demo\ndescription: 全局说明\nwhen: 全局触发",
+                "全局正文",
+            );
+            write_global(
+                "only-global",
+                "description: 只有全局有\nwhen: 任何时候",
+                "全局独有正文",
+            );
             let after_global = collect(&ws);
-            let sp = after_global.iter().find(|c| c.name == "specify").unwrap();
-            assert_eq!(sp.description, "全局改写的说明");
-            assert_eq!(sp.body, "全局正文");
-            assert!(sp.builtin, "同名覆盖后仍应保留内置标记（该名字是保留名）");
+            let demo = after_global.iter().find(|c| c.name == "demo").unwrap();
+            assert_eq!(demo.description, "全局说明");
+            assert_eq!(demo.body, "全局正文");
+            assert!(!demo.builtin, "磁盘命令不是内置");
             assert!(after_global.iter().any(|c| c.name == "only-global"));
 
             // 项目级再覆盖一次，并放一个坏文件（缺正文）验证逐项跳过。
             let p = project_dir(&ws).unwrap();
             std::fs::create_dir_all(&p).unwrap();
             std::fs::write(
-                p.join("specify.md"),
-                "---\ndescription: 项目级说明\nwhen: 项目级触发条件\n---\n项目正文\n",
+                p.join("demo.md"),
+                "---\ndescription: 项目级说明\nwhen: 项目级触发\n---\n项目正文\n",
             )
             .unwrap();
             std::fs::write(p.join("broken.md"), "---\ndescription: 没有正文\n---\n").unwrap();
             let after_project = collect(&ws);
-            let sp = after_project.iter().find(|c| c.name == "specify").unwrap();
-            assert_eq!(sp.description, "项目级说明", "项目级应覆盖全局");
-            assert_eq!(sp.body, "项目正文");
+            let demo = after_project.iter().find(|c| c.name == "demo").unwrap();
+            assert_eq!(demo.description, "项目级说明", "项目级应覆盖全局");
+            assert_eq!(demo.body, "项目正文");
             assert!(
                 !after_project.iter().any(|c| c.name == "broken"),
                 "缺正文的命令应被跳过，而不是让整个清单消失"
@@ -567,22 +454,23 @@ mod tests {
         with_data_dir(|_| {
             let cwd = crate::test_support::fresh_temp_dir("commands-gate");
             let ws = cwd.to_string_lossy().to_string();
+            write_global("demo", "description: 演示\nwhen: 任何时候", "演示正文");
             let minimal = crate::run_mode::RunMode::parse_requested(&ws, Some("minimal")).unwrap();
             assert!(
                 available(&ws, &minimal).is_empty(),
                 "external=false 的模式不得有任何命令"
             );
             assert!(
-                resolve(&ws, &minimal, "specify").is_none(),
+                resolve(&ws, &minimal, "demo").is_none(),
                 "闸门外的命令连正文都不得取到"
             );
-            let r = execute(&ws, &minimal, &serde_json::json!({"name": "specify"}));
+            let r = execute(&ws, &minimal, &serde_json::json!({"name": "demo"}));
             assert!(!r.ok, "极简模式下 use_command 必须被拒");
             // 默认模式则拿得到（证明上面的「空」不是恒真）
             let ok = execute(
                 &ws,
                 &crate::run_mode::RunMode::Default,
-                &serde_json::json!({"name": "specify"}),
+                &serde_json::json!({"name": "demo"}),
             );
             assert!(ok.ok, "默认模式应能加载命令: {:?}", ok.error);
             let _ = std::fs::remove_dir_all(&cwd);
@@ -595,7 +483,13 @@ mod tests {
         with_data_dir(|_| {
             let cwd = crate::test_support::fresh_temp_dir("commands-catalog");
             let ws = cwd.to_string_lossy().to_string();
+            write_global(
+                "demo",
+                "description: 演示流程\nwhen: 用户说要做某件多步的事",
+                "演示正文",
+            );
             let list = collect(&ws);
+            assert!(!list.is_empty(), "前置条件：应能发现全局层命令");
             let text = catalog_text(&list);
             assert!(text.contains("use_command"), "要给出模型的入口: {text}");
             assert!(
@@ -631,28 +525,6 @@ mod tests {
         );
     }
 
-    /// 「我想添加 xxx」这类用户原话必须能命中某条内置命令的触发条件——
-    /// 这正是本次需求的核心场景，不能只靠「描述里看着像」。
-    #[test]
-    fn 添加类意图有对应触发条件() {
-        let list = collect("Z:/__无此工作区__");
-        let hit = list
-            .iter()
-            .filter(|c| c.builtin && !c.when.is_empty())
-            .filter(|c| c.when.contains("添加") || c.when.contains("新增"))
-            .count();
-        assert!(
-            hit > 0,
-            "没有任何内置命令声明「新增/添加」类触发条件，主动路由就无从发生"
-        );
-        // 诊断/排障类同理
-        assert!(
-            list.iter()
-                .any(|c| c.name == "bugfix" && !c.when.is_empty()),
-            "bugfix 必须带触发条件"
-        );
-    }
-
     /// 人的入口（`/命令名`）与模型的入口（`use_command`）共用同一份定义：
     /// 两者读出的正文必须**逐字相同**——否则同一条命令会有两种行为。
     #[test]
@@ -661,21 +533,26 @@ mod tests {
             let cwd = crate::test_support::fresh_temp_dir("commands-dual");
             let ws = cwd.to_string_lossy().to_string();
             let mode = crate::run_mode::RunMode::Default;
+            write_global(
+                "demo",
+                "description: 演示流程\nwhen: 任何时候",
+                "演示正文标记",
+            );
 
             // 模型入口：`use_command` 的执行结果里包含正文。
-            let r = execute(&ws, &mode, &serde_json::json!({"name": "specify"}));
-            assert!(r.ok, "默认模式应能加载 specify: {:?}", r.error);
+            let r = execute(&ws, &mode, &serde_json::json!({"name": "demo"}));
+            assert!(r.ok, "默认模式应能加载 demo: {:?}", r.error);
             let out = r.output.unwrap_or_default();
 
-            // 人入口：`/specify` 注入的文本里包含同一份正文。
+            // 人入口：`/demo` 注入的文本里包含同一份正文。
             let scope = crate::skills::resolve_scope(
                 &crate::test_support::open_db(std::path::Path::new(&ws)),
                 &ws,
                 &mode,
             );
             let injected =
-                crate::agent::augment_with_mode(&scope, &mode, &ws, "/specify 我要加个功能");
-            let body = resolve(&ws, &mode, "specify").unwrap().body;
+                crate::agent::augment_with_mode(&scope, &mode, &ws, "/demo 我要加个功能");
+            let body = resolve(&ws, &mode, "demo").unwrap().body;
             assert!(out.contains(body.trim()), "模型入口应含正文");
             assert!(injected.contains(body.trim()), "人入口应含同一份正文");
             assert!(
@@ -698,12 +575,17 @@ mod tests {
         with_data_dir(|_| {
             let cwd = crate::test_support::fresh_temp_dir("commands-priority");
             let ws = cwd.to_string_lossy().to_string();
-            // 放一份名叫 specify 的技能（与内置命令同名）。
-            let dir = cwd.join("skills").join("specify");
+            write_global(
+                "demo",
+                "description: 演示流程\nwhen: 任何时候",
+                "命令正文标记",
+            );
+            // 放一份名叫 demo 的技能（与命令同名）。
+            let dir = cwd.join("skills").join("demo");
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(
                 dir.join("SKILL.md"),
-                "---\nname: specify\ndescription: 我自己的同名技能\n---\n技能正文标记\n",
+                "---\nname: demo\ndescription: 我自己的同名技能\n---\n技能正文标记\n",
             )
             .unwrap();
             let scope = crate::skills::Scope {
@@ -711,7 +593,7 @@ mod tests {
                 only: None,
             };
             let mode = crate::run_mode::RunMode::Default;
-            let injected = crate::agent::augment_with_mode(&scope, &mode, &ws, "/specify 干活");
+            let injected = crate::agent::augment_with_mode(&scope, &mode, &ws, "/demo 干活");
             assert!(
                 injected.contains("技能调用"),
                 "同名时应走技能入口: {injected}"

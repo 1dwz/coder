@@ -101,9 +101,6 @@ const subagentSrc = read('crates/app/src/subagent/mod.rs')
 
 const CARRIERS = [
   ['AGENTS.md（工作区硬约束）', read('AGENTS.md')],
-  // 项目宪法：它天然想复述 AGENTS.md / 规则的内容（本来就是从那里提炼的），
-  // 因此必须纳入本门禁——这是**唯一**能机械拦住「宪法开始照抄细则」的手段。
-  ['项目宪法（.specify/memory/constitution.md）', read('.specify/memory/constitution.md')],
   ['spawn_subagent.description', rustDescription(subagentSrc, '"name": TOOL_NAME')],
   ['finish_task.description', read('crates/app/src/finish.rs')],
   ['update_plan.description', read('crates/app/src/plan.rs')],

@@ -72,10 +72,10 @@ const SummaryCard = React.memo(function SummaryCard({ msg }) {
 })
 
 /// 上下文段标记：正文以 ⟦ctx⟧ 开头（首轮注入的 user 消息：技能 / lazy MCP 清单 /
-/// 可用命令 / spec-kit 快照）。单独解析以便渲染为可折叠卡片，避免大段清单以裸气泡淹没对话。
+/// 可用命令）。单独解析以便渲染为可折叠卡片，避免大段清单以裸气泡淹没对话。
 /// 解析实现住在 `contextNotice.js`（纯函数、有单测），本文件只做渲染。
 
-/// 工作区上下文卡片：内容随工作区变化（技能 / lazy MCP 清单 / 可用命令 / spec-kit 快照），
+/// 工作区上下文卡片：内容随工作区变化（技能 / lazy MCP 清单 / 可用命令），
 /// 默认折叠。
 ///
 /// 摘要列出正文里**实际存在**的分段标题（判据与提取实现都在 `contextNotice.js`，
@@ -356,7 +356,7 @@ export const MessageView = React.memo(function MessageView({ msg }) {
   if (msg.role === 'user') {
     const imgs = parseMessageImages(msg.images)
     const hasText = !!(msg.content || '').trim()
-    // 服务端注入的工作区上下文（技能 / lazy MCP 清单 / 可用命令 / spec-kit 快照）：
+    // 服务端注入的工作区上下文（技能 / lazy MCP 清单 / 可用命令）：
     // 渲染为可折叠卡片，避免大段清单以裸气泡淹没对话。仅当没有附图时才降级为卡片。
     const ctx = imgs.length === 0 ? parseContextNotice(msg.content) : null
     if (ctx) return <ContextCard parsed={ctx} />

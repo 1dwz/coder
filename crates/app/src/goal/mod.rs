@@ -350,7 +350,7 @@ fn backfill_goal_round_kind(db: &Db) -> anyhow::Result<()> {
 /// 只要有一处按「会话有活跃目标」判，就会有一条真实用户输入被藏进卡片。
 ///
 /// 为什么不用新增 `runs.goal_id` 列：那与 `goals.current_run_id` 是**同一事实的两个副本**，
-/// 两份必然漂移（宪法 II），而漂移的表现是「某些轮次的提示词没打标记」——不报错。
+/// 两份必然漂移（判据唯一），而漂移的表现是「某些轮次的提示词没打标记」——不报错。
 pub fn is_current_goal_round(db: &Db, session_id: &str, run_id: &str) -> bool {
     let Ok(conn) = db.lock() else {
         return false;

@@ -2,10 +2,9 @@
 //!
 //! 规则来源（按固定顺序，全部可选、缺省跳过）：
 //! 1. 工作区根目录 `AGENTS.md`（社区通用的 agent 指令约定文件）—— **恒全量**，不解析 frontmatter；
-//! 2. 项目宪法 `.specify/memory/constitution.md` —— **恒全量**（见 [`CONSTITUTION_REL`]）；
-//! 3. **全局规则** `<数据目录>/rules/`（[`crate::paths::rules_dir`]）；
-//! 4. 工作区 `.coder/rules/` 目录下的全部文件（按文件名排序，子目录忽略）。
-//!    3 与 4 每条由自己的 frontmatter 决定注入强度（`inject: index`（缺省）只注入介绍 /
+//! 2. **全局规则** `<数据目录>/rules/`（[`crate::paths::rules_dir`]）；
+//! 3. 工作区 `.coder/rules/` 目录下的全部文件（按文件名排序，子目录忽略）。
+//!    2 与 3 每条由自己的 frontmatter 决定注入强度（`inject: index`（缺省）只注入介绍 /
 //!    `inject: full` 注入正文）。
 //!
 //! **层叠：内置 < 全局 < 工作区**，同名时**更具体的一层胜出**（全局层里与工作区规则同名的
@@ -31,17 +30,6 @@ use std::path::Path;
 
 /// 工作区根级 agent 指令约定文件
 pub const AGENTS_FILE: &str = "AGENTS.md";
-/// 项目宪法（spec-kit 约定位置，相对工作区根）。
-///
-/// **只认这一个路径**，不扫整个 `.specify/memory/`：后者会让「往那个目录随手放个文件」
-/// 意外变成每轮注入，而那个目录按 spec-kit 语义是放宪法的地方，不是规则目录。
-/// 显式单路径使「什么会被每轮注入」保持可枚举、可解释。
-pub const CONSTITUTION_REL: &str = ".specify/memory/constitution.md";
-/// 宪法在规则清单里的名字（`GET /api/rules` 与渲染小节都用它）。
-///
-/// 用英文 `constitution` 而不是中文：它与文件名、与 spec-kit 术语一致，
-/// 排查时看到这个词就能直接找到文件；来源路径在 `source` 字段里另有完整值。
-pub const CONSTITUTION_NAME: &str = "constitution";
 /// 单条规则截断字节（UTF-8 边界安全）
 pub const PER_RULE_MAX_BYTES: usize = 64 * 1024;
 /// 规则条数上限（防目录爆炸）
@@ -92,7 +80,7 @@ pub enum RuleLayer {
     Builtin,
     /// 全局：`<数据目录>/rules/`，这台机器上所有工作区共用。
     Global,
-    /// 项目级：`AGENTS.md`、项目宪法、`<工作区>/.coder/rules/`。
+    /// 项目级：`AGENTS.md`、`<工作区>/.coder/rules/`。
     Project,
 }
 
@@ -133,7 +121,7 @@ impl Rule {
     }
 }
 
-/// 收集工作区规则：根 `AGENTS.md` + 项目宪法 + `.coder/rules/` 下全部文件（按文件名排序）。
+/// 收集工作区规则：根 `AGENTS.md` + `.coder/rules/` 下全部文件（按文件名排序）。
 /// 任何一步失败都跳过（warn），保证 agent 循环不因规则问题中断。
 pub fn collect(cwd: &str) -> Vec<Rule> {
     let mut out: Vec<Rule> = Vec::new();
@@ -151,31 +139,14 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
         out.push(rule);
     }
 
-    // 2) 项目宪法 `.specify/memory/constitution.md`（同样恒全量）。
-    //
-    // **为什么读在 `.coder/rules/` 之前**：它两重优先——① 不会因工作区规则触到条数/体积上限
-    // 而被挤掉（那两个上限是给用户规则用的）；② 渲染顺序与语义层级一致（项目原则先于细则）。
-    //
-    // **为什么恒全量、不支持 `inject: index`**：那样会出现「宪法存在但内容不进提示词」的状态，
-    // 而那正好违背宪法存在的意义。作者要控长度就自己写短。
-    if let Some(rule) = read_rule(
-        root.join(CONSTITUTION_REL).as_path(),
-        CONSTITUTION_NAME,
-        true,
-        RuleLayer::Project,
-    ) {
-        total += rule.body.len();
-        out.push(rule);
-    }
-
-    // 3) 全局规则 `<数据目录>/rules/`（先读：工作区同名的那份覆盖它）
+    // 2) 全局规则 `<数据目录>/rules/`（先读：工作区同名的那份覆盖它）
     read_rule_dir(
         &crate::paths::rules_dir(),
         RuleLayer::Global,
         &mut out,
         &mut total,
     );
-    // 4) 工作区 `.coder/rules/`（最高优先：同名覆盖全局那条）
+    // 3) 工作区 `.coder/rules/`（最高优先：同名覆盖全局那条）
     read_rule_dir(
         &root.join(".coder").join("rules"),
         RuleLayer::Project,
@@ -184,7 +155,7 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
     );
     if !out.is_empty() {
         tracing::info!(
-            "已载入 {} 条规则（AGENTS.md / 宪法 / 全局 / 工作区，共 {} 字节）",
+            "已载入 {} 条规则（AGENTS.md / 全局 / 工作区，共 {} 字节）",
             out.len(),
             total
         );
@@ -245,7 +216,7 @@ pub const MAX_RULE_DESC_CHARS: usize = 120;
 
 /// 读取单条规则文件；缺失返回 None，读取/转码失败 warn 后返回 None。
 ///
-/// `always_full` 为真（`AGENTS.md` 与项目宪法）：**不解析 frontmatter、恒全量**，正文即整份文件。
+/// `always_full` 为真（`AGENTS.md`）：**不解析 frontmatter、恒全量**，正文即整份文件。
 /// 否则：解析可选的 frontmatter（`name` / `description` / `inject`），正文取 frontmatter 之后的部分。
 /// `layer` 原样写进返回值（只影响渲染分组与「谁能覆盖谁」的判据）。
 fn read_rule(path: &Path, file_name: &str, always_full: bool, layer: RuleLayer) -> Option<Rule> {
@@ -434,19 +405,7 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
         }
     }
 
-    // 2) 项目宪法（`.specify/memory/constitution.md`，恒全量）
-    //
-    // 位置在 AGENTS.md 之后、内置规则之前：顺序表达层级——工作区硬约束 → **项目自己的原则**
-    // → 宿主随附的通用纪律 → 工作区细则。放在内置规则之前，是因为宪法是本项目的，
-    // 应当压过通用纪律（宪法治理条款也是这么写的）。
-    if let Some(c) = rules.iter().find(|r| r.name == CONSTITUTION_NAME) {
-        let body = c.body.trim();
-        if !body.is_empty() {
-            out.push_str(&format!("### {CONSTITUTION_NAME}\n{body}\n\n"));
-        }
-    }
-
-    // 3) 内置规则（宿主随附）：`index` 只给介绍行（正文按落盘路径读），`full` 给正文。
+    // 2) 内置规则（宿主随附）：`index` 只给介绍行（正文按落盘路径读），`full` 给正文。
     //
     // **同名自定义规则压掉内置那条**：用户写一条同名规则（全局层或工作区层）即让内置那份
     // 整条消失——两份同名规则同时在场时模型无从判断该听谁，而且「改了上面那份」也不成立。
@@ -483,10 +442,10 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
         }
     }
 
-    // 4) 自定义规则：**全局层与工作区层各自成块**（块名即层名），顺序表达层级——
+    // 3) 自定义规则：**全局层与工作区层各自成块**（块名即层名），顺序表达层级——
     //    全局是这台机器的通用约定，工作区是本项目的细则；越靠后越具体、同名时越优先。
     //
-    // 排除 AGENTS.md 与宪法：它俩已在上面各自成块，再进这里会重复注入一份。
+    // 排除 AGENTS.md：它已在上面成块，再进这里会重复注入一份。
     let global: Vec<&Rule> = rules
         .iter()
         .filter(|r| r.layer == RuleLayer::Global)
@@ -499,9 +458,7 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
     );
     let ws: Vec<&Rule> = rules
         .iter()
-        .filter(|r| {
-            r.layer == RuleLayer::Project && r.name != AGENTS_FILE && r.name != CONSTITUTION_NAME
-        })
+        .filter(|r| r.layer == RuleLayer::Project && r.name != AGENTS_FILE)
         .collect();
     render_rule_block(
         &mut out,

@@ -206,12 +206,12 @@ goal 特例——完成出口是协议动作而不是「能力」，用 `minimal
 client → 建内置工具集 → 加载并连 MCP → 加载并连插件 → 装配 `AppState` → 读盘载入模型目录缓存
 （不联网）→ **登记后台任务终态回调**（`background_inject::deliver`，见 §6.4）→ 注册 autopilot
 runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 →
-拉起五个常驻任务（维护 / MCP watch / 插件 watch / **spec-kit 快照自动检查** /
+拉起四个常驻任务（维护 / MCP watch / 插件 watch /
 **长期目标轮级重试到期扫描**）。
 
 回到 `main` 后：`recover_runs`（续跑重启前未完成的任务）→ `--unattended` 则跑完即退
 → 否则绑监听 → `ensure_token`（口令）→ 合并路由并挂鉴权门 → `spawn_lan_supervisor`
-（第六个常驻任务）→ `serve_swappable` 进入 accept 循环。
+（第五个常驻任务）→ `serve_swappable` 进入 accept 循环。
 
 **顺序里有依赖**：`recover_runs` 必须在 runner 注册（`set_runner`）之后，否则恢复出来
 的任务派发子代理时找不到 runner。
@@ -229,7 +229,7 @@ runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 �
 - 对端地址由这里手工注入 `ConnectInfo`，鉴权门靠它区分本机与同网段设备（漏注入会让
   本机也 401，是响亮的失败而非静默放行）。
 
-### 6.3 六个常驻任务（都经 `resident::drive`）
+### 6.3 五个常驻任务（都经 `resident::drive`）
 
 | 任务 | 职责 | 间隔 |
 | --- | --- | --- |
@@ -237,11 +237,10 @@ runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 �
 | mcp_watch | `mcp.json` 指纹热重载（差量对账） | 秒级 |
 | plugin_watch | `plugins.json` 指纹热重载 | 秒级 |
 | lan_supervisor | 读 `lan_enabled` 并就地切换监听器 | 秒级 |
-| spec_kit_refresh | spec-kit 快照自动跟随上游：探测模板目录清单（集合 + 逐文件指针，条件请求）与最近 release 版本号，按指针决定拉哪几份；人改过的文件不覆盖、上游消失的只标记不删 | 心跳 10 分钟 / 周期 6 小时 |
 | goal_retry | 扫 `goals.next_retry_at` 已到期的活跃目标，就地开重试轮（`goal::fire_due_retries`）；逐条独立成败，单条建 run 失败只保留排期不判死 | 2 秒（阶梯最短一档是 3s，更慢会把 3s 拉成一整拍） |
 
-**心跳与周期可以不同**（`spec_kit_refresh` 就是这样）：心跳只回答「到期了没」，到期才真发请求。
-心跳必须明显小于周期——否则退避算出的「10 分钟后重试」要等到下一个周期才被执行。
+**心跳与周期可以不同**：心跳只回答「到期了没」，到期才真发请求。
+心跳必须明显小于周期——否则退避算出的「更短时间内重试」要等到下一个周期才被执行。
 
 **一律经 `resident::drive`，不得再写裸 `tokio::spawn(loop {…})`**：`drive` 把每轮循环体
 包进 `catch_unwind`，单轮 panic 只记数、下一轮照常执行；心跳取「**成功完成**」（按「开始

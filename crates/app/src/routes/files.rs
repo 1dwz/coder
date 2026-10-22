@@ -80,7 +80,7 @@ pub(crate) struct RulesQuery {
     pub(crate) session_id: String,
 }
 
-/// 项目规则列表（AGENTS.md + 项目宪法 + 全局层 + 工作区层）：名称、介绍、注入强度、层、来源、
+/// 规则列表（AGENTS.md + 全局层 + 工作区层）：名称、介绍、注入强度、层、来源、
 /// 字节数与正文预览。
 pub(super) async fn list_rules(
     State(state): State<SharedState>,
