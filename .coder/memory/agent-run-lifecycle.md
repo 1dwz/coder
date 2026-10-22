@@ -170,10 +170,14 @@ description: agent 任务生命周期：反直觉事实与排查入口
 - ⚠️ 测判据时**不要只断言第 0 条**：user 行被误标时界面看不出来（user 分支不读该字段），
   但它是错的。用 `every((m) => m.process_text !== true)` 这类全量断言。
 
-## `summary` 是 HTML（不是 Markdown）
+## `summary` 必填，内容是 HTML `<body>` 内部内容
 
-工具 description（`crates/app/src/finish.rs`）要求模型用 HTML 写结论，可用内联 `style` +
-主题变量 + 一套预定义类名。落地链：`marked.parse` → `DOMPurify.sanitize` → **结论卡样式收口**。
+工具 description（`crates/app/src/finish.rs::body_html_contract`，`finish_goal.report` 共用同一份）
+要求模型传入 **body 内容**（不是完整文档、不是 Markdown）。后端 `finish::normalize_body_html`
+负责规范化：完整文档 / `<body>` 外壳取内部内容；`<style>/<link>/<script>/<iframe>` 移除；
+无标签的纯文本转义后包成 `<p>`；缺失 / 空 / 非字符串直接 `ok:false`（任务不结束）。
+可用内联 `style` + 主题变量 + 一套预定义类名。落地链：`marked.parse` →
+`DOMPurify.sanitize` → **结论卡样式收口**。
 
 - **DOMPurify 实测行为**（2026-10-08，真实 Chromium，marked 18 + DOMPurify 3.4.15）：
   内联 `style` **保留**（连 `position:fixed;inset:0;z-index:99999` 都留）、`var()` 可用；

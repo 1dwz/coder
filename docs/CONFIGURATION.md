@@ -1496,8 +1496,9 @@ Goal 输入模式下：
 
 **与前端的语义边界**：`finish_task` 结束的是**本轮**（goal 模式下等于结束这一轮，宿主自动
 开下一轮）；`finish_goal` 声明目标的结局：`outcome=complete`（缺省）结束整个目标，
-`outcome=blocked` 表示本轮受阻（`blocker` 一句话写清阻塞条件）。`report` 是结局结论
-（HTML 结论卡，格式契约与 `finish_task.summary` 相同）。`finish_goal` 只在目标轮的工具集里下发
+`outcome=blocked` 表示本轮受阻（`blocker` 一句话写清阻塞条件）。`report` **必填**，是结局结论
+（HTML `<body>` 内部内容，格式契约与 `finish_task.summary` 共用 `finish::body_html_contract`）。
+`finish_goal` 只在目标轮的工具集里下发
 **且不受模式 `tools` 白名单裁剪**——它是目标的完成出口，不是「能力」：用极简等收窄模式开启目标时
 也能正常调它收尾。实现手法是**注入而不是白名单豁免**（`tool_catalog::inject_goal_defs` 在
 白名单过滤**之后**把它们放进集合），因此 `finish_goal` / `get_goal_status` / `submit_goal_draft`
@@ -1963,7 +1964,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止 |
 | `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
 | `update_plan` | 维护当前任务的结构化计划（复杂任务建两步以上计划，逐步更新状态） |
-| `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。`summary` 是本次任务**唯一**的结论，渲染成一张**结论卡**（默认展开）显示在对话末尾；同一轮的正文会被折叠成一行「过程叙述」（可展开，库里两份都留） |
+| `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。`summary` **必填**，是本次任务**唯一**的结论（HTML `<body>` 内部内容），渲染成一张**结论卡**（默认展开）显示在对话末尾；同一轮的正文会被折叠成一行「过程叙述」（可展开，库里两份都留） |
 | `use_skill` | 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段 |
 | `spawn_subagent` | 派发子代理（并发 5、单任务重试 3 次、限深 1，见 §4） |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
@@ -2043,8 +2044,21 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
   普通工具行，让用户看见它没成功。判据是结果里的 `ok:true` **且** `finished:true`，
   与后端 `agent::last_finish_summary` 同口径。
 
-**`summary` 的内容格式是 HTML（不是 Markdown）**，规则写在工具 description 里（模型可见的唯一说明）。
-落进前端后的处理链：`marked.parse` → `DOMPurify.sanitize` → 结论卡的**样式收口**。
+**`summary` 必填，内容是 HTML `<body>` 内部内容**（不是 Markdown、不是完整文档），规则写在工具
+description 里（模型可见的唯一说明）。接受的形态与不符合时的处理：
+
+| 输入形态 | 处理 |
+| --- | --- |
+| body 片段（推荐） | 原样使用 |
+| `<body …>…</body>` | 取 body 内部内容（`normalized: true`） |
+| 完整 HTML 文档 | 取 `<body>` 内部；`<!doctype>` / `<head>` / `<html>` 外壳被剥掉（`normalized: true`） |
+| 含 `<style>` / `<link>` / `<script>` / `<iframe>` | 这些标签被移除（CSS 已内置，不需要样式表） |
+| 无任何标签的纯文本 | 转义后按段落包成 `<p>`（`normalized: true`） |
+| 缺失 / null / 空串 / 非字符串 | **拒绝**：工具返回 `ok:false`，任务不结束，模型须修正后重试 |
+| 去掉标签后无可见内容 | **拒绝**（同上） |
+
+落进前端后的处理链：`marked.parse` → `DOMPurify.sanitize` → 结论卡的**样式收口**（后端已先做一遍
+规范化，前端这一层是第二道防线）。
 
 | 项 | 可用 | 说明 |
 | --- | --- | --- |
@@ -2052,7 +2066,7 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/answer" -H "Content-Type: a
 | 主题变量 | ✅ | `var(--text)` / `--text-dim` / `--text-faint` / `--accent` / `--accent-2` / `--ok` / `--err` / `--panel` / `--panel-2` / `--panel-3` / `--border` / `--border-soft`，随主题自适应 |
 | 预定义类名 | ✅ | `fcon-section`+`fcon-h`、`fcon-kpis`+`fcon-kpi`+`fcon-kpi-v`+`fcon-kpi-k`、`fcon-badge`（可加 `fcon-ok`/`fcon-warn`/`fcon-err`）、`fcon-note`、`fcon-list`+`fcon-li`、`fcon-file`、`fcon-grid`、`fcon-mono`。**清单三方一致**（后端 description / `frontend/src/finishCard.js` / `styles.css`），由 `finishCard.test.mjs` 机械钉住 |
 | 标准标签 | ✅ | `<table>` 已有样式；`<details>` 可折叠 |
-| `<style>` / `<script>` / `<link>` / `<iframe>` | ❌ | 被 DOMPurify 剥除（实测：`<style>` 剥掉、内联 `style` 保留） |
+| `<style>` / `<script>` / `<link>` / `<iframe>` | ❌ | 后端规范化时移除；即使漏网也会被 DOMPurify 剥除（实测：`<style>` 剥掉、内联 `style` 保留） |
 | `position` / `top` / `inset` / `z-index` / `float` / `transform` 等 | ❌ | 会被**样式收口**剥掉（`finishCard.js::stripUnsafeStyleProps`）：这些值能把结论卡变成全屏遮罩，且刷新后依然如此。其余声明（配色/间距/边框/圆角）原样保留 |
 | `!important` | 被去掉 | 内联样式本就优先于样式表，加它只会与卡片样式打架 |
 | 整段 ```html 围栏 | 自动剥 | 模型若把 HTML 包进代码围栏，`unwrapCodeFence` 会剥掉外壳（否则会渲染成一整块源码） |

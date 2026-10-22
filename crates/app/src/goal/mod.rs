@@ -736,21 +736,11 @@ pub fn ask_timeout_secs(db: &Db, session_id: &str) -> u64 {
 // 提示词
 // ---------------------------------------------------------------------------
 
-/// finish_goal 报告的格式契约（与 finish_task 的 summary 同源，写在两处描述里）。
-/// 收敛为一个函数：两份描述必须讲同一套规则，各写一份必然漂移。
+/// finish_goal 报告的格式契约：**与 finish_task 的 summary 同源**，直接复用
+/// [`crate::finish::body_html_contract`]。两份描述各写一份必然漂移；
+/// 模型按描述写内容，漂移的症状是「一张卡有样式、另一张没有」。
 fn report_format_contract() -> String {
-    "report 是目标的最终交付结论，用 **HTML** 写（不是 Markdown）。\
-     可用内联 style 配主题变量（var(--text)/var(--text-dim)/var(--accent)/var(--ok)/\
-     var(--err)/var(--panel)/var(--border) 等）；另有一套预定义类名：fcon-section 配 \
-     fcon-h 分节、fcon-kpis 配 fcon-kpi、fcon-badge 徽标、fcon-note 提示块、fcon-list \
-     紧凑清单、fcon-file 文件路径、fcon-grid 两栏、fcon-mono 等宽。\
-     **必须闭合每一个标签**：漏写 </div> / </p> 会让卡片末尾结构残缺\
-     （浏览器虽会容错补全、内容不会丢，但界面会提示「标签未闭合」）；\
-     不要把块级元素嵌在 <p> 里面。\
-     不要写 <style>/<script>/<link>/<iframe>，不要用 position/float/transform 等\
-     脱离卡片布局的属性。结构建议：一句话结论 → 交付了什么（关键指标与证据）→ \
-     未验证项与假设 → 后续建议。"
-        .into()
+    crate::finish::body_html_contract("report")
 }
 
 /// finish_goal 的结局取值（工具参数 `outcome` 的合法值）。
@@ -1985,16 +1975,16 @@ pub fn tool_def_def() -> common::ToolDef {
             (
                 "report",
                 string().desc(
-                    "给用户看的结局报告，HTML 全文：complete 时含交付内容与证据；\
-                     blocked 时含已尝试的办法、证据与未验证项",
+                    "给用户看的结局报告：HTML `<body>` 内部内容（必填；CSS 已内置）。\
+                     complete 时含交付内容与证据；blocked 时含已尝试的办法、证据与未验证项",
                 ),
-                false,
+                true,
             ),
             (
                 "outcome",
                 enum_str(&[OUTCOME_COMPLETE, OUTCOME_BLOCKED])
                     .desc("结局：complete=目标达成（缺省）；blocked=被同一条件卡住、本轮无法推进"),
-                true,
+                false,
             ),
             (
                 "blocker",
@@ -2002,28 +1992,27 @@ pub fn tool_def_def() -> common::ToolDef {
                     "outcome=blocked 时**必填**：一句话阻塞条件（同一条件连续 3 轮才终止；\
                      条件变化时必须换写新条件）",
                 ),
-                true,
+                false,
             ),
         ]),
     }
 }
 
-/// 抽出 `report`：缺省 / null / 非字符串都视为空串；超长按**合法 HTML 前缀**截断。
+/// 抽出 `report`：**必填**，值必须是 HTML `<body>` 内容；缺失/空/非字符串一律报错。
 ///
-/// 不直接复用 [`crate::finish::parse_summary`] 的**取字段**部分：后者读的是 `summary` 字段名，
+/// 不直接读 `finish::parse_summary` 的**取字段**部分：后者读的是 `summary` 字段名，
 /// 而 finish_goal 的参数是 `report`——字段名是工具契约的一部分（模型按 schema 传参），
-/// 读错字段会把整篇报告当成空串（正是本条测试钉住的缺陷）。截断逻辑则共用
-/// finish 模块的实现：两份报告同为 HTML 结论卡，配额与边界处理必须同源。
+/// 读错字段会把整篇报告当成空串（正是本条测试钉住的缺陷）。规范化与截断直接复用
+/// [`crate::finish::normalize_body_html`]：两份报告同为 HTML 结论卡，配额与边界处理必须同源。
 fn parse_report(args: &serde_json::Value) -> Result<crate::finish::ParsedSummary, String> {
     let raw = match args.get("report") {
-        None | Some(serde_json::Value::Null) => "",
         Some(serde_json::Value::String(s)) => s.as_str(),
-        Some(_) => return Err("report 必须是字符串".into()),
+        None | Some(serde_json::Value::Null) => {
+            return Err("report 必填：请传入 HTML `<body>` 元素内容（不能为空）".into())
+        }
+        Some(_) => return Err("report 必须是字符串（HTML `<body>` 内容）".into()),
     };
-    // 借用 finish 的末尾截断：把 report 装进 `summary` 字段喂给它，拿到同一套
-    // 「按标签边界截到上限」的行为（避免在 goal 里再写一份等价的 HTML 配平逻辑）。
-    // `truncated` 标记一并带出来，使两个结论卡工具的「真截断」判据同源。
-    crate::finish::parse_summary(&serde_json::json!({ "summary": raw }))
+    crate::finish::normalize_body_html(raw)
 }
 
 /// 解析 outcome：缺省/null 按 complete（兼容旧模型）；只接受 complete/blocked。
@@ -2147,6 +2136,7 @@ pub fn execute_finish(db: &Db, session_id: &str, args: &serde_json::Value) -> se
         "outcome": outcome,
         "report": report.text,
         "truncated": report.truncated,
+        "normalized": report.normalized,
         "blocked_count": goal.blocked_count,
         "blocked_limit": MAX_CONSECUTIVE_BLOCKED,
     })

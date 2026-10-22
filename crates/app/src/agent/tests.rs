@@ -3468,8 +3468,8 @@ async fn 只吐正文不结束_调用finish_task才收尾() {
         .collect();
     assert_eq!(
         plain.last().copied(),
-        Some("已完成：改了 a.rs 并通过测试"),
-        "只写在 summary 里的结论要补成一条正文气泡，且不得与开场白重复: {plain:?}"
+        Some("<p>已完成：改了 a.rs 并通过测试</p>"),
+        "只写在 summary 里的结论要补成一条正文气泡（纯文本会被规范化包成段落），且不得与开场白重复: {plain:?}"
     );
     // 工具结果照常入库（前端据此渲染「结束任务」卡）
     assert!(
@@ -3528,26 +3528,6 @@ async fn 追问后仍以正文收尾_按完成结束不记error() {
         .next_back()
         .unwrap_or_default();
     assert_eq!(last_plain, "第二段说明", "以正文收尾时最后一段就是交付物");
-
-    stub.server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 空 summary 的 `finish_task` 回落到本轮正文（模型常把结论直接写在正文里）。
-#[tokio::test]
-async fn finish空摘要回落到本轮正文() {
-    let (state, dir) = test_state("finish-e2e-empty");
-    let stub = stub_llm(vec![sse_finish_task(None, "  ")]).await;
-    point_at_stub(&state, &stub);
-    let (_, run_id) = session_with_run(&state, &dir, "答一句话");
-
-    spawn_run(state.clone(), run_id.clone(), true)
-        .await
-        .unwrap();
-
-    let after = state.db.get_run(&run_id).unwrap().unwrap();
-    assert_eq!(after.status, "done", "空摘要也是显式结束");
-    assert_eq!(stub.requests().len(), 1, "finish 当轮即停，不得再追问");
 
     stub.server.abort();
     let _ = std::fs::remove_dir_all(&dir);

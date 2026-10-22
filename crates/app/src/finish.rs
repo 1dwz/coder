@@ -13,6 +13,35 @@ use serde_json::{json, Value};
 
 pub const TOOL_NAME: &str = "finish_task";
 
+/// 结论卡正文的格式契约（`finish_task.summary` 与 `finish_goal.report` **共用这一处**）。
+///
+/// 为什么要收敛成一个函数：两个工具渲染同一种卡、由同一套前端 CSS 承载，
+/// 各写一份描述必然漂移；模型按描述写内容，漂移的症状是「一张卡有样式、另一张没有」。
+///
+/// `field` 只用于替换参数名（`summary` / `report`），其余文字逐字相同。
+pub fn body_html_contract(field: &str) -> String {
+    format!(
+        "{field} **必填**，值是 HTML `<body>` 元素的**内部内容**——把它放进 `<body>…</body>` 里就能渲染。\n\
+         **样式已内置，不要传任何样式表**：`<style>` / `<link>` / `<script>` / `<iframe>` 会被移除；\
+         内联 style 只在需要微调时使用，且优先引用主题变量：\
+         var(--text) / var(--text-dim) / var(--text-faint) / var(--accent) / var(--accent-2) / \
+         var(--ok) / var(--err) / var(--panel) / var(--panel-2) / var(--panel-3) / \
+         var(--border) / var(--border-soft)。\n\
+         预定义类名（已内置样式，直接用）：fcon-section 配 fcon-h 分节；fcon-kpis 配 fcon-kpi、\
+         fcon-kpi-v、fcon-kpi-k；fcon-badge（可加 fcon-ok / fcon-warn / fcon-err）；\
+         fcon-note 提示块（可加 fcon-warn / fcon-err）；fcon-list 配 fcon-li；\
+         fcon-file 文件路径；fcon-grid 两栏；fcon-mono 等宽；表格用标准 <table>。\n\
+         **接受的形态**：body 片段（推荐）/ `<body …>…</body>` / 完整 HTML 文档（取 body 内容）。\
+         **不符合时**：完整文档与 body 外壳会被提取；上述禁用的标签会被移除；纯文本会被转义并包成 \
+         <p>；空内容或非字符串直接拒绝（工具返回 ok:false，任务不结束，请修正后重试）。\n\
+         **必须闭合每个标签**：漏写 </div> / </p> 会让卡片末尾结构残缺\
+         （浏览器虽会容错补全、内容不会丢，但界面会提示「标签未闭合」）。\
+         不要把块级元素嵌在 <p> 里面；不要用 position / top / left / inset / z-index / float / \
+         transform 等会脱离卡片布局的属性（写了会被剥掉）。\n\
+         结构建议：一句话结论 → 关键指标与证据 → 未验证项与假设 → 下一步。"
+    )
+}
+
 /// 单条摘要上限（字符）。
 ///
 /// 2026-10-08 由 4000 上调到 8000：summary 改为 **HTML 结论卡**后，标签与内联样式本身
@@ -40,38 +69,23 @@ pub fn tool_def() -> common::ToolDef {
     use crate::tools::schema::{params_object, string};
     common::ToolDef {
         name: TOOL_NAME.into(),
-        description: "结束当前任务。只有调用本工具后会话才会正常收尾；\
-                      只输出正文、不调用本工具时任务会继续。\
-                      已交付完整结果、简单问答或确实无法继续时才调用；\
-                      还有未完成的查证/编码/测试/关联改动时禁止调用。\
-                      正文里只写简短的过场话：本轮正文会被折叠成一行「过程叙述」（用户仍可展开），\
-                      不要把 conclusion 在正文里再说一遍，两边说同一件事只是浪费。\
-                      \
-                      summary 是本次任务**唯一**的交付结论，会渲染成一张结论卡显示在对话末尾，\
-                      用 **HTML** 写（不是 Markdown）观感更好。\
-                      可用内联 style 配主题变量，配色随主题自适应：\
-                      var(--text) / var(--text-dim) / var(--text-faint) / var(--accent) / var(--accent-2) / \
-                      var(--ok) / var(--err) / var(--panel) / var(--panel-2) / var(--panel-3) / \
-                      var(--border) / var(--border-soft)。\
-                      另有一套预定义类名（已内置样式，直接用即可）：\
-                      fcon-section 配 fcon-h 分节；fcon-kpis 容器配 fcon-kpi 指标项、\
-                      fcon-kpi-v 指标值、fcon-kpi-k 指标说明；fcon-badge 徽标（可加 fcon-ok / \
-                      fcon-warn / fcon-err）；fcon-note 提示块（可加 fcon-warn / fcon-err）；\
-                      fcon-list 配 fcon-li 紧凑清单；fcon-file 文件路径；fcon-grid 两栏；fcon-mono 等宽。\
-                      表格用标准 <table>（已有样式）。\
-                      **必须闭合每一个标签**：漏写 </div> / </p> 会让卡片末尾结构残缺\
-                      （浏览器虽会容错补全、内容不会丢，但界面会提示「标签未闭合」）。\
-                      不要把块级元素（如 fcon-section 的 <div>）嵌在 <p> 里面——\
-                      那在 HTML 里是非法嵌套，必须用 </p> 先收尾。\
-                      不要写 <style> / <script> / <link> / <iframe>；\
-                      不要用 position / top / left / inset / z-index / float / transform 等\
-                      会脱离卡片布局的属性（写了会被剥掉）。\
-                      结构建议：一句话结论 → 关键指标与证据 → 未验证项与假设 → 下一步。"
-            .into(),
+        description: format!(
+            "结束当前任务。只有调用本工具后会话才会正常收尾；\
+             只输出正文、不调用本工具时任务会继续。\
+             已交付完整结果、简单问答或确实无法继续时才调用；\
+             还有未完成的查证/编码/测试/关联改动时禁止调用。\
+             正文里只写简短的过场话：本轮正文会被折叠成一行「过程叙述」（用户仍可展开），\
+             不要把 summary 在正文里再说一遍。\
+             summary 是本次任务**唯一**的交付结论，会渲染成一张结论卡显示在对话末尾。\n\n\
+             {contract}",
+            contract = body_html_contract("summary"),
+        ),
         parameters: params_object(&[(
             "summary",
-            string().desc("给用户看的最终结论，**HTML** 全文（唯一交付结论；正文里不要再复述一遍）"),
-            false,
+            string().desc(
+                "给用户看的最终结论：HTML `<body>` 内部内容（必填；CSS 已内置，不要传样式表）",
+            ),
+            true,
         )]),
     }
 }
@@ -98,36 +112,422 @@ pub fn execute(args: &Value) -> Value {
             "finished": true,
             "summary": parsed.text,
             "truncated": parsed.truncated,
+            "normalized": parsed.normalized,
         }),
         Err(e) => json!({"ok": false, "error": e}),
     }
 }
 
-/// `parse_summary` 的产物：截断后的正文 + 是否真的发生过截断。
+/// `parse_summary` 的产物：规范化并截断后的 body 内容 + 两个可观测标记。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSummary {
     pub text: String,
     pub truncated: bool,
+    /// 宿主是否对输入做过规范化（取 body、剥样式、包纯文本等）。
+    pub normalized: bool,
 }
 
-/// 抽出摘要：缺省 / null / 非字符串都视为空串；超长截断。
+/// 抽出摘要：**必填**，值必须是 HTML `<body>` 元素内容；缺失/空/非字符串一律报错。
 pub fn parse_summary(args: &Value) -> Result<ParsedSummary, String> {
     let raw = match args.get("summary") {
-        None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.as_str(),
-        Some(_) => return Err("summary 必须是字符串".into()),
+        None | Some(Value::Null) => {
+            return Err("summary 必填：请传入 HTML `<body>` 元素内容（不能为空）".into())
+        }
+        Some(_) => return Err("summary 必须是字符串（HTML `<body>` 内容）".into()),
     };
+    normalize_body_html(raw)
+}
+
+/// 把任意输入规范化成「HTML body 内容」，并保证渲染安全与有界。
+///
+/// 接受三种形态：
+/// 1. body 片段（推荐，现状）；
+/// 2. `<body …>…</body>`；
+/// 3. 完整 HTML 文档（取 `<body>` 内部）。
+///
+/// 规范化（`normalized = true`）：
+/// - 完整文档的 `<!doctype>` / `<head>` / `<html>` / `<body>` 外壳被剥掉；
+/// - `<style>` / `<script>` / `<iframe>` 整块、`<link>` 标签被移除（CSS 由宿主内置）；
+/// - 没有任何标签的纯文本按段落转义并包成 `<p>`。
+///
+/// 拒绝（`Err`）：
+/// - 缺失 / null / 非字符串 / 只有空白；
+/// - 去掉标签后没有任何可见内容（空卡片没有交付价值）。
+pub fn normalize_body_html(raw: &str) -> Result<ParsedSummary, String> {
     let trimmed = raw.trim();
-    if trimmed.chars().count() <= MAX_SUMMARY_CHARS {
+    if trimmed.is_empty() {
+        return Err("必填：HTML `<body>` 内容不能为空".into());
+    }
+    let mut normalized = false;
+    let mut body = match extract_body(trimmed) {
+        Some(inner) => {
+            normalized = true;
+            inner.to_string()
+        }
+        None => {
+            let mut s = trimmed.to_string();
+            let (next, changed) = strip_doctype(&s);
+            s = next;
+            normalized |= changed;
+            let (next, changed) = strip_tag_blocks(&s, "head");
+            s = next;
+            normalized |= changed;
+            let (next, changed) = strip_envelope(&s, "html");
+            s = next;
+            normalized |= changed;
+            let (next, changed) = strip_envelope(&s, "body");
+            s = next;
+            normalized |= changed;
+            s
+        }
+    };
+    for name in ["style", "script", "iframe"] {
+        let (next, changed) = strip_tag_blocks(&body, name);
+        body = next;
+        normalized |= changed;
+    }
+    let (next, changed) = strip_void_tag(&body, "link");
+    body = next;
+    normalized |= changed;
+    let body = body.trim().to_string();
+    if body.is_empty() {
+        return Err("必填：HTML `<body>` 内容去掉标签后为空".into());
+    }
+    let has_tags = contains_tag(&body);
+    if has_tags && !has_visible_content(&body) {
+        return Err("必填：HTML `<body>` 内容去掉标签后为空".into());
+    }
+    let body = if has_tags {
+        body
+    } else {
+        normalized = true;
+        wrap_plain_text(&body)
+    };
+    if body.chars().count() <= MAX_SUMMARY_CHARS {
         return Ok(ParsedSummary {
-            text: trimmed.to_string(),
+            text: body,
             truncated: false,
+            normalized,
         });
     }
     Ok(ParsedSummary {
-        text: truncate_at_boundary(trimmed),
+        text: truncate_at_boundary(&body),
         truncated: true,
+        normalized,
     })
+}
+
+/// 取 `<body …>…</body>` 的内部内容（大小写不敏感）；没有则返回 None。
+fn extract_body(raw: &str) -> Option<&str> {
+    let lower = raw.to_ascii_lowercase();
+    let (_, after_open) = find_open_tag(&lower, "body")?;
+    let (close_start, _) = find_close_tag(&lower, after_open, "body")?;
+    Some(&raw[after_open..close_start])
+}
+
+/// 找 `<name` 开标签（要求名字后紧跟空白 / `>` / `/`，避免 `<html5>` 误命中）。
+/// 返回 `(标签起点, '>' 之后的位置)`。
+fn find_open_tag(lower: &str, name: &str) -> Option<(usize, usize)> {
+    let pat = format!("<{name}");
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(&pat) {
+        let start = from + rel;
+        let after = lower.as_bytes().get(start + pat.len()).copied();
+        if matches!(
+            after,
+            Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'>') | Some(b'/')
+        ) {
+            let gt = lower[start..].find('>')?;
+            return Some((start, start + gt + 1));
+        }
+        from = start + pat.len();
+    }
+    None
+}
+
+/// 找 `</name` 闭标签；返回 `(标签起点, '>' 之后的位置)`。
+fn find_close_tag(lower: &str, from: usize, name: &str) -> Option<(usize, usize)> {
+    let pat = format!("</{name}");
+    let mut at = from;
+    while let Some(rel) = lower[at..].find(&pat) {
+        let start = at + rel;
+        let after = lower.as_bytes().get(start + pat.len()).copied();
+        if matches!(
+            after,
+            Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'>')
+        ) {
+            let gt = lower[start..].find('>')?;
+            return Some((start, start + gt + 1));
+        }
+        at = start + pat.len();
+    }
+    None
+}
+
+/// 删除 `<name …>…</name>` 整块（`style` / `script` / `iframe` / `head`）。
+/// 没有闭合标签时删到末尾：半截样式块留在卡里只会更糟。
+fn strip_tag_blocks(input: &str, name: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut rest = input;
+    let mut changed = false;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some((start, after_open)) = find_open_tag(&lower, name) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        changed = true;
+        let Some((_, after_close)) = find_close_tag(&lower, after_open, name) else {
+            break;
+        };
+        rest = &rest[after_close..];
+    }
+    (out, changed)
+}
+
+/// 删除只有开标签的元素（如 `<link …>`）。
+fn strip_void_tag(input: &str, name: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut rest = input;
+    let mut changed = false;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some((start, after_open)) = find_open_tag(&lower, name) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[after_open..];
+        changed = true;
+    }
+    (out, changed)
+}
+
+/// 只剥掉外壳标签、保留内容（`<html>` / `<body>` 的开闭标签）。
+fn strip_envelope(input: &str, name: &str) -> (String, bool) {
+    let mut out = input.to_string();
+    let mut changed = false;
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some((start, end)) = find_close_tag(&lower, 0, name) else {
+            break;
+        };
+        out.replace_range(start..end, "");
+        changed = true;
+    }
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some((start, end)) = find_open_tag(&lower, name) else {
+            break;
+        };
+        out.replace_range(start..end, "");
+        changed = true;
+    }
+    (out, changed)
+}
+
+fn strip_doctype(input: &str) -> (String, bool) {
+    let lower = input.to_ascii_lowercase();
+    if let Some(start) = lower.find("<!doctype") {
+        if let Some(gt) = lower[start..].find('>') {
+            let mut out = input.to_string();
+            out.replace_range(start..start + gt + 1, "");
+            return (out, true);
+        }
+    }
+    (input.to_string(), false)
+}
+
+/// 是否含**已知 HTML 标签**。用于区分「HTML body 内容」与「会被误认成标签的纯文本」
+/// （`<x>` / `<T>` 这类泛型写法不是 HTML 标签，应转义后按纯文本包段）。
+fn contains_tag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() {
+                j += 1;
+            }
+            if j > start && is_known_tag(&lower[start..j]) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_known_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "abbr"
+            | "address"
+            | "article"
+            | "aside"
+            | "audio"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "button"
+            | "canvas"
+            | "caption"
+            | "circle"
+            | "cite"
+            | "code"
+            | "col"
+            | "colgroup"
+            | "data"
+            | "datalist"
+            | "dd"
+            | "del"
+            | "details"
+            | "dfn"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "g"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "html"
+            | "i"
+            | "iframe"
+            | "img"
+            | "input"
+            | "ins"
+            | "kbd"
+            | "label"
+            | "legend"
+            | "li"
+            | "line"
+            | "link"
+            | "main"
+            | "map"
+            | "mark"
+            | "menu"
+            | "meta"
+            | "meter"
+            | "nav"
+            | "noscript"
+            | "object"
+            | "ol"
+            | "optgroup"
+            | "option"
+            | "output"
+            | "p"
+            | "param"
+            | "path"
+            | "picture"
+            | "polygon"
+            | "polyline"
+            | "pre"
+            | "progress"
+            | "q"
+            | "rect"
+            | "rp"
+            | "rt"
+            | "ruby"
+            | "s"
+            | "samp"
+            | "script"
+            | "section"
+            | "select"
+            | "slot"
+            | "small"
+            | "source"
+            | "span"
+            | "strong"
+            | "style"
+            | "sub"
+            | "summary"
+            | "sup"
+            | "svg"
+            | "table"
+            | "tbody"
+            | "td"
+            | "template"
+            | "textarea"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "time"
+            | "title"
+            | "tr"
+            | "track"
+            | "u"
+            | "ul"
+            | "var"
+            | "video"
+            | "wbr"
+    )
+}
+
+fn has_visible_content(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    for marker in [
+        "<img", "<hr", "<br", "<svg", "<video", "<audio", "<canvas", "<table", "<pre",
+    ] {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    let mut text = String::new();
+    let mut in_tag = false;
+    for ch in body.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
+    !text.trim().is_empty()
+}
+
+/// 纯文本兜底：转义后按空行分段包成 `<p>`，段内换行用 `<br>`。
+fn wrap_plain_text(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n");
+    let escaped = normalized
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let mut out = String::new();
+    for para in escaped.split("\n\n") {
+        let p = para.trim();
+        if p.is_empty() {
+            continue;
+        }
+        out.push_str("<p>");
+        out.push_str(&p.replace('\n', "<br>"));
+        out.push_str("</p>");
+    }
+    out
 }
 
 /// 把超长摘要截到**合法 HTML 前缀**。
@@ -251,16 +651,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 缺省摘要视为空() {
-        for (args, want) in [
-            (json!({}), ""),
-            (json!({"summary": null}), ""),
-            (json!({"summary": "  hi  "}), "hi"),
+    fn 缺省或空摘要必须报错() {
+        for args in [
+            json!({}),
+            json!({"summary": null}),
+            json!({"summary": "   "}),
         ] {
-            let out = parse_summary(&args).unwrap();
-            assert_eq!(out.text, want);
-            assert!(!out.truncated, "未超限的摘要不得被标记为已截断");
+            assert!(parse_summary(&args).is_err(), "缺失/空摘要必须拒绝: {args}");
+            assert_eq!(execute(&args)["ok"], false);
         }
+    }
+
+    /// 纯文本（无任何标签）按「不符合」处理：转义后包成 `<p>`，并标记 `normalized`。
+    #[test]
+    fn 纯文本被转义并包成段落() {
+        let out = parse_summary(&json!({
+            "summary": "第一行\n第二行\n\n第二段 <x> & y"
+        }))
+        .unwrap();
+        assert!(
+            out.text.starts_with("<p>第一行<br>第二行</p><p>"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("&lt;x&gt; &amp; y"), "{}", out.text);
+        assert!(out.normalized, "纯文本必须标记为已规范化");
+        assert!(!out.truncated);
+    }
+
+    /// `<x>` / `<T>` 这类不是 HTML 标签的尖括号写法按纯文本转义，不得被当成标签吞掉。
+    #[test]
+    fn 纯文本里的尖括号被转义() {
+        let out = parse_summary(&json!({"summary": "泛型 <T> 与 <x>"})).unwrap();
+        assert_eq!(out.text, "<p>泛型 &lt;T&gt; 与 &lt;x&gt;</p>");
+        assert!(out.normalized);
+    }
+
+    /// 完整 HTML 文档 / `<body>` 外壳：只取 body 内部内容，外壳与 `<head>` 不进入卡片。
+    #[test]
+    fn 完整文档只取body内容() {
+        let raw = "<!doctype html><html><head><style>p{color:red}</style></head>\
+                   <body class=\"x\"><p>正文</p></body></html>";
+        let out = parse_summary(&json!({"summary": raw})).unwrap();
+        assert_eq!(out.text, "<p>正文</p>");
+        assert!(out.normalized);
+        assert!(!out.text.contains("color:red"), "head/style 不得进卡片");
+    }
+
+    /// 禁用的样式与脚本标签被移除（CSS 由宿主内置）；正文保留。
+    #[test]
+    fn 样式与脚本标签被移除() {
+        let raw = "<p>正文</p><style>p{color:red}</style><link rel=\"stylesheet\" href=\"x.css\">\
+                   <script>alert(1)</script><iframe src=\"x\"></iframe>";
+        let out = parse_summary(&json!({"summary": raw})).unwrap();
+        assert_eq!(out.text, "<p>正文</p>");
+        assert!(out.normalized);
+    }
+
+    /// 只有标签、没有可见内容 → 拒绝（空卡片没有交付价值）。
+    #[test]
+    fn 空内容被拒绝() {
+        assert!(parse_summary(&json!({"summary": "<div></div>"})).is_err());
+        assert_eq!(
+            execute(&json!({"summary": "<style>x{}</style>"}))["ok"],
+            false
+        );
     }
 
     #[test]
@@ -273,7 +728,11 @@ mod tests {
     fn 超长摘要截断() {
         let huge = "中".repeat(MAX_SUMMARY_CHARS + 10);
         let out = parse_summary(&json!({"summary": huge})).unwrap();
-        assert_eq!(out.text.chars().count(), MAX_SUMMARY_CHARS);
+        assert!(
+            out.text.chars().count() <= MAX_SUMMARY_CHARS,
+            "截断后必须在上限内，实际 {}",
+            out.text.chars().count()
+        );
         assert!(!out.text.contains('\u{FFFD}'));
         assert!(
             out.truncated,
@@ -330,12 +789,18 @@ mod tests {
         );
     }
 
-    /// 纯文本（无标签）超限时按字符截断即可——没有标签也就没有「不闭合」问题。
+    /// 纯文本超限：先按段落包成 HTML，再按标签边界截断；上限仍然不得突破。
     #[test]
-    fn 纯文本超限按字符截断() {
+    fn 纯文本超限仍保持有界() {
         let raw = "中".repeat(MAX_SUMMARY_CHARS + 100);
         let out = parse_summary(&json!({ "summary": raw })).unwrap();
-        assert_eq!(out.text.chars().count(), MAX_SUMMARY_CHARS);
+        assert!(
+            out.text.chars().count() <= MAX_SUMMARY_CHARS,
+            "上限被突破：{}",
+            out.text.chars().count()
+        );
+        assert!(out.truncated);
+        assert!(out.text.starts_with("<p>"));
     }
 
     /// 短于一行的 summary 一个字都不能动（截断逻辑不得误伤正常卡片）。
@@ -370,7 +835,8 @@ mod tests {
         assert!(huge.truncated, "超限必须标记为已截断");
 
         // 边界：恰好等于上限 → 未截断（判据是 `<=`，不是 `<`）
-        let exact = "中".repeat(MAX_SUMMARY_CHARS);
+        let exact = format!("<p>{}</p>", "中".repeat(MAX_SUMMARY_CHARS - 7));
+        assert_eq!(exact.chars().count(), MAX_SUMMARY_CHARS);
         let out = parse_summary(&json!({ "summary": exact })).unwrap();
         assert!(
             !out.truncated,
@@ -383,6 +849,21 @@ mod tests {
         assert_eq!(res["truncated"], true);
         let res = execute(&json!({ "summary": "<p>短</p>" }));
         assert_eq!(res["truncated"], false);
+    }
+
+    /// 参数契约：`summary` 必填，且 schema 里的说明直接点名「`<body>` 内部内容」。
+    #[test]
+    fn 参数schema把summary标为必填且指明body内容() {
+        let d = tool_def();
+        assert_eq!(d.parameters["required"], json!(["summary"]));
+        let desc = d.parameters["properties"]["summary"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            desc.contains("<body>"),
+            "参数说明必须点名 body 内容: {desc}"
+        );
+        assert!(desc.contains("必填"), "参数说明必须写明必填: {desc}");
     }
 
     /// 工具专属规则（原「### 结束任务」）已下沉到本工具 description。

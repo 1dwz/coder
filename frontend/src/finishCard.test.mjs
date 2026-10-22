@@ -387,11 +387,11 @@ t('后端两个 finish 工具都产出 truncated 字段（前端判据的跨语�
     /"truncated":\s*report\.truncated/,
     'goal::execute_finish 的成功返回必须带 truncated 字段',
   )
-  // 两个工具共用同一套截断实现：`parse_report` 必须经 finish 模块，不得各写一份。
+  // 两个工具共用同一套规范化/截断实现：`parse_report` 必须经 finish 模块，不得各写一份。
   assert.match(
     GOAL_RS,
-    /crate::finish::parse_summary/,
-    'goal::parse_report 必须复用 finish 的截断实现（否则两份报告的上限会漂移）',
+    /crate::finish::normalize_body_html/,
+    'goal::parse_report 必须复用 finish 的规范化与截断实现（否则两份报告的上限会漂移）',
   )
 })
 

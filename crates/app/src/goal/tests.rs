@@ -1162,6 +1162,19 @@ fn 工具定义声明结局语义与HTML契约() {
         d.parameters["properties"]["report"]["type"],
         serde_json::json!("string")
     );
+    // report 必填；outcome 可选（缺省 complete）；blocker 仅在 blocked 时由运行期强制。
+    assert_eq!(
+        d.parameters["required"],
+        serde_json::json!(["report"]),
+        "report 必填，outcome/blocker 可选"
+    );
+    let report_desc = d.parameters["properties"]["report"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        report_desc.contains("<body>") && report_desc.contains("必填"),
+        "report 参数说明必须写明「必填 + body 内容」: {report_desc}"
+    );
     // outcome 是 complete/blocked 枚举；blocker 是可选字符串
     assert_eq!(
         d.parameters["properties"]["outcome"]["enum"],
