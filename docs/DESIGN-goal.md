@@ -12,7 +12,7 @@
 
 - 模型调用 `finish_goal` 提交最终报告 → **达成**；或
 - 连续失败超限 / 轮数超限 / 续跑创建失败 → **失败**；或
-- 用户停止 → **已停止**。
+- 用户暂停 → **已暂停**（可恢复）；显式放弃（`cancel`）→ **已停止**。
 
 参考 `pi-goal-list-loop-audit`（GLLA）的 supervisor 概念，但**不引入第二套执行引擎**：
 coder 已有「run + 轮次循环 + 工具 + 事件流 + 恢复」这套底座，goal 只是它上面的
@@ -541,7 +541,7 @@ goal 轮是无人值守场景（用户「开启后不管、等报告」）。因
   **阶段条显示重试次数**（事件分发 / 阶段推送 / 兜底 tick 避让三处接线；反向对照：
   删掉 `if (ev.type === 'retry')` 整支 → 即红）。
 - 前端 `frontend/src/goalContract.test.mjs`：直接解析 Rust 常量/DTO/上限，六态集合、
-  blocked/预算/草稿三字段、blocker=1000 与文本=8000 双上限逐项对齐，
+  blocked/预算/草稿三字段、blocker=1000 / 开启目标 8000 / 修改目标 40000 三个上限逐项对齐，
   **草稿工具名 / 自动批准时限 / 反馈上限与 `goal/draft.rs` 逐字一致**
   （反向对照：把 `goalDraft.js` 的 `TOOL_NAME` 改一个字 → 即红）。
 - 前端 `frontend/src/goalDraft.test.mjs`：草稿卡数据层——参数解析（非法形状一律 `null`）、

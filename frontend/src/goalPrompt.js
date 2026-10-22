@@ -18,9 +18,10 @@
 // ## 头部三种形态（三支提示词的唯一差别）
 //
 // ```
-// 【长期目标 · 第 1 轮】（最多 50 轮）           ← 首轮
-// 【长期目标 · 第 3 轮】（最多 50 轮）           ← 续跑
-// 【长期目标 · 恢复执行 · 第 1 轮】（最多 50 轮） ← 恢复（用户点了「恢复」后的新周期）
+// 【长期目标 · 第 1 轮】（最多 50 轮）               ← 首轮
+// 【长期目标 · 第 3 轮】（最多 50 轮）               ← 续跑
+// 【长期目标 · 恢复执行 · 第 1 轮】（最多 50 轮）     ← 恢复（未达成终态 → 新周期）
+// 【长期目标 · 继续暂停的目标 · 第 3 轮】（最多 50 轮） ← 恢复（paused → 原地续跑）
 // ```
 //
 // 之后的正文按行首 `# ` 分段（`# 目标` / `# 运行方式` / `# 上一轮结果` / `# 指令` /
@@ -35,8 +36,13 @@ export const GOAL_ROUND_KIND = 'goal_round'
 const TITLE_PREFIX = '【长期目标 · '
 
 /// 标题行的收尾形态（后端 `goal::PROMPT_TITLE_MARK` 的完整上下文）：
-/// `… 第 N 轮】（最多 M 轮）` 或 `… 恢复执行 · 第 1 轮】（最多 M 轮）`。
-const TITLE_RE = /^【长期目标 · (恢复执行 · )?第\s*(\d+)\s*轮】（最多\s*(\d+)\s*轮）/
+/// `… 第 N 轮】（最多 M 轮）` / `… 恢复执行 · 第 1 轮】（最多 M 轮）` /
+/// `… 继续暂停的目标 · 第 N 轮】（最多 M 轮）`。
+///
+/// **两条恢复分支的标题不同**：`paused` 是原地续跑（轮次沿用被中断的那一轮），
+/// `cancelled|failed|blocked` 是新周期（第 1 轮）。只认前者时后者正常、只认后者时
+/// 前者整张卡退化成通用 Markdown（丢分段与摘要）——两种都必须进这条正则。
+const TITLE_RE = /^【长期目标 · (?:(恢复执行|继续暂停的目标) · )?第\s*(\d+)\s*轮】（最多\s*(\d+)\s*轮）/
 
 /// 段标题的行前缀（与正文其它地方的约定一致：标题只出现在行首）。
 const SECTION_PREFIX = '# '
@@ -61,7 +67,9 @@ export function parseGoalPrompt(content) {
   if (!head.startsWith(TITLE_PREFIX)) return null
   const m = TITLE_RE.exec(head)
   if (!m) return null
-  const resume = !!m[1]
+  // 标题里的前缀决定这一轮的语义：无前缀 = 首轮/续跑，`恢复执行` = 新周期，
+  // `继续暂停的目标` = 原地续跑。三者对用户的含义不同，卡片标题要如实区分。
+  const kind = m[1] || ''
   const turns = Number.parseInt(m[2], 10)
   const maxTurns = Number.parseInt(m[3], 10)
   // 头部之后的正文：剥掉空行再按 `# ` 分段
@@ -70,8 +78,8 @@ export function parseGoalPrompt(content) {
   const objective = (sections.find((s) => s.title === '目标') || {}).body || ''
   return {
     // 首轮与恢复都写「第 1 轮」，但它们的**语义不同**（恢复是同一目标的新周期），
-    // 因此由「恢复执行」子串区分，不能只看轮次。
-    phase: resume ? 'resume' : (turns === 1 ? 'first' : 'continue'),
+    // 因此由标题前缀区分，不能只看轮次。
+    phase: kind === '继续暂停的目标' ? 'paused' : kind ? 'resume' : (turns === 1 ? 'first' : 'continue'),
     turns: Number.isFinite(turns) ? turns : null,
     maxTurns: Number.isFinite(maxTurns) ? maxTurns : null,
     objective: objective.trim(),
@@ -124,7 +132,8 @@ function digestOf(sections, objective) {
  * @returns {string}
  */
 export function goalPromptHeading(parsed) {
-  const phase = parsed?.phase === 'resume' ? '恢复执行 · ' : ''
+  const phase = parsed?.phase === 'resume' ? '恢复执行 · '
+    : parsed?.phase === 'paused' ? '继续暂停的目标 · ' : ''
   const turns = Number.isFinite(parsed?.turns) ? parsed.turns : null
   const max = Number.isFinite(parsed?.maxTurns) ? parsed.maxTurns : null
   if (turns == null && max == null) return `长期目标${phase ? ` · ${phase.replace(' · ', '')}` : ''}`

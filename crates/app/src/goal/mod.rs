@@ -819,6 +819,9 @@ pub fn check_doc_drift(db: &Db, goal: &mut Goal) {
         return;
     };
     let Some(path) = goal_doc_path(db, &goal.session_id) else {
+        // 取不到工作区就没有可比对的落点（与「读不到文件」同一口径）：记 0，
+        // 而不是保留上一次的 1——那个 1 对应的文档已经无从验证，留着就是谎报。
+        goal.doc_drift = 0;
         return;
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -949,7 +952,8 @@ fn budget_line(used: i64, budget: i64) -> String {
     let remaining = (budget - used).max(0);
     format!(
         "- Token 预算：已用约 {used} / {budget}（剩余约 {remaining}）。预算在两轮之间检查，\
-         耗尽即判失败——优先做高价值的增量，避免重复读取/重复试探。\n"
+         耗尽会**暂停**目标（用户可续期，不是判定失败）——优先做高价值的增量，\
+         避免重复读取/重复试探。\n"
     )
 }
 
@@ -1751,6 +1755,11 @@ fn start_execution(state: &SharedState, goal: &mut Goal) {
     // 计量起点前移到**开跑时刻**：草稿轮的消耗不属于目标推进（与 `resume` 同一手法，
     // 否则第一次 advance 就把草稿探索的花费算进预算里）。
     goal.usage_since = Some(now.clone());
+    // 首个执行轮也要判漂移：批准之后、草稿轮收尾之前，用户完全可能去改 `.coder/goal.md`
+    // （这正是「先看文档再决定跑不跑」的常见动作）。漏这一处的话，首轮提示词里没有任何
+    // 「注册副本才是权威目标」的声明，而首轮恰恰是模型读文件、核现状的那一轮——
+    // 它会照着被改小的磁盘副本把目标做小，下一轮 advance 才补提示，已经晚了一轮。
+    check_doc_drift(&state.db, goal);
     let prompt = first_round_prompt(
         &goal.objective,
         goal.max_turns,
@@ -2149,8 +2158,11 @@ fn resume(state: &SharedState, goal_id: &str, note: Option<&str>) -> anyhow::Res
     let extend_tokens =
         resuming_paused && goal.token_budget > 0 && goal.tokens_used >= goal.token_budget;
     let max_turns = if extend_turns {
+        // 续期是**追加**，但同样受 `MAX_TURNS_LIMIT` 约束：反复恢复不能把「上限有界」
+        // 变成一句空话（设置页宣告的是 1–500）。
         goal.max_turns
             .saturating_add(resume_turns_setting(&state.db))
+            .min(MAX_TURNS_LIMIT)
     } else if resuming_paused {
         goal.max_turns
     } else {
@@ -2304,8 +2316,11 @@ fn edit(state: &SharedState, goal_id: &str, objective: &str) -> anyhow::Result<G
     if objective.is_empty() {
         anyhow::bail!("目标描述不能为空");
     }
-    if objective.chars().count() > 8000 {
-        anyhow::bail!("目标描述超长（上限 8000 字符）");
+    // 上限用**文档**体量（`MAX_DOCUMENT_CHARS`）而不是开启目标时那句话的 8000：
+    // 草稿批准后 `objective` 是整份目标文档，沿用 8000 的话「修改目标」对任何走过
+    // 草稿流程的目标都不可用（前端会禁用确认，直连 API 也会被这里拒绝）。
+    if objective.chars().count() > MAX_DOCUMENT_CHARS {
+        anyhow::bail!("目标文档超长（上限 {MAX_DOCUMENT_CHARS} 字符）");
     }
     db_update_objective(&state.db, &goal.id, objective)?;
     goal.objective = objective.to_string();

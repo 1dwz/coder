@@ -11,9 +11,17 @@
 /// **唯一来源**：渲染层判据（`toolCards.jsx`）必须引用它，不得再写一遍字面量。
 export const GOAL_TOOL = 'finish_goal'
 
-/// 目标描述 / 完成标准的字符上限，与后端 `goal::start_handler` 的 8000 同口径。
+/// 开启目标时的输入上限，与后端 `goal::start_handler` 的 8000 同口径。
 /// 面板的实时计数、提交前校验、错误文案三处共用它——写死三份必然漂移。
 export const GOAL_TEXT_LIMIT = 8000
+
+/// **修改已有目标**的文本上限，与后端 `goal::MAX_DOCUMENT_CHARS`（40000）同口径。
+///
+/// 为什么与 `GOAL_TEXT_LIMIT` 不同：草稿批准后 `goals.objective` 是整份目标文档
+/// （十节骨架，实测 3–12k token），不是用户当初写的那一句话。两处共用一个 8000 会让
+/// 「修改目标」对话框对任何经草稿流程创建的目标永久禁用确认按钮——用户看得见文本、
+/// 却改不了，且提示语把文档说成「超长描述」（他从来没输入过它）。
+export const GOAL_EDIT_LIMIT = 40000
 
 /// 目标状态字面量（后端 `goals.status`）。**唯一来源**，UI 判据不散落字符串。
 export const GOAL_STATUS = {
@@ -221,6 +229,19 @@ export function validateGoalInput(objective) {
   if (!obj) return { ok: false, error: '请填写目标描述（要达成什么）' }
   if (obj.length > GOAL_TEXT_LIMIT) {
     return { ok: false, error: `目标描述超长（${obj.length} > ${GOAL_TEXT_LIMIT} 字符）` }
+  }
+  return { ok: true, objective: obj, error: '' }
+}
+
+/// 修改已有目标的校验：非空 + `GOAL_EDIT_LIMIT`（目标文档体量）。
+///
+/// 与 `validateGoalInput` 分开是**故意的**：开启时用户输入一句话，修改时面对的是
+/// 审批通过的整份文档，两者体量差一个数量级，共用一个上限必有一边错。
+export function validateGoalEdit(objective) {
+  const obj = String(objective ?? '').trim()
+  if (!obj) return { ok: false, error: '目标描述不能为空' }
+  if (obj.length > GOAL_EDIT_LIMIT) {
+    return { ok: false, error: `目标文档超长（${obj.length} > ${GOAL_EDIT_LIMIT} 字符）` }
   }
   return { ok: true, objective: obj, error: '' }
 }

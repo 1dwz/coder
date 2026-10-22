@@ -271,3 +271,59 @@ fn 工具定义声明了可选的document参数() {
         "描述里的上限必须是常量插值"
     );
 }
+
+/// 执行轮里误调 `submit_goal_draft` 时，**一个字节都不许写**。
+///
+/// 旧顺序（先 `resolve_document` 写盘、再阻塞、最后靠 `approve_draft` 的
+/// `WHERE status='drafting'` 拒绝）会把用户手改过的目标文档覆盖掉，还要白等 180 秒
+/// 才收到「不在草稿阶段」。状态校验前移后：立刻报错、磁盘原样。
+///
+/// 反向对照：把状态检查挪回 `resolve_document` 之后，本用例即红（文件被覆盖）。
+#[tokio::test]
+async fn 非草稿阶段提交不改写目标文档() {
+    let (st, sid, dir) = db_and_session("draft-status-gate");
+    crate::goal::ensure_schema(&st.db).unwrap();
+    let g = crate::goal::start_with_budget(&st, &sid, "把登录修好", None, None, None).unwrap();
+    // 把它推进成 active（等价于草稿已批准、执行轮已开始）：只改状态，保持 current_run_id。
+    st.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE goals SET status='active', draft_approved=1 WHERE id=?1",
+            rusqlite::params![g.id],
+        )
+        .unwrap();
+    let path = crate::goal::goal_doc_path(&st.db, &sid).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "# 目标\n用户手改的权威版本\n").unwrap();
+
+    let run_id = g.current_run_id.clone().unwrap();
+    let reg = registry();
+    let args = serde_json::json!({
+        "instruction": "摘要",
+        "document": "# 目标\n被误提交的草稿\n",
+    });
+    let res = execute(
+        &st.db,
+        &g.id,
+        &reg,
+        &run_id,
+        "call_x",
+        &args,
+        std::time::Duration::from_millis(50),
+    )
+    .await;
+    assert!(!res.ok, "非草稿阶段必须直接报错（而不是阻塞 180 秒后再说）");
+    let text = res.error.clone().unwrap_or_default();
+    assert!(
+        text.contains("不在草稿阶段"),
+        "错误要写明原因（执行轮的收尾用 finish_task）：{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# 目标\n用户手改的权威版本\n",
+        "磁盘上的目标文档不得被这份草稿覆盖"
+    );
+    assert_eq!(reg.pending(), 0, "被拒的提交不得留下登记项");
+    let _ = std::fs::remove_dir_all(&dir);
+}

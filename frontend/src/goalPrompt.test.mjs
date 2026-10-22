@@ -68,6 +68,24 @@ const REAL_RESUME = [
   '从**当前实际状态**出发，接着上一周期的进展做下一步实际工作。',
 ].join('\n')
 
+/// 暂停后恢复：后端 `resume_prompt` 的 paused 分支标题是「继续暂停的目标」，
+/// 轮次沿用被中断的那一轮——与「恢复执行 · 第 1 轮」是**两条不同的分支**。
+const REAL_PAUSED = [
+  '【长期目标 · 继续暂停的目标 · 第 3 轮】（最多 50 轮）',
+  '',
+  '用户把暂停的目标继续跑起来——你面对的是**被中断那一轮的继续**（第 3 轮），不是新周期。',
+  '',
+  '# 目标',
+  '完成 goal.md 目标',
+  '',
+  '# 上一次执行的中断',
+  '目标被暂停了（原因：用户停止了当前轮）。',
+  '',
+  '# 指令',
+  '从**当前实际状态**出发，接着上一周期的进展做下一步实际工作。',
+].join('
+')
+
 // ---------------------------------------------------------------------------
 // 1. 跨语言契约：kind 字面量与后端常量同值
 // ---------------------------------------------------------------------------
@@ -110,6 +128,16 @@ t('续跑：phase=continue，摘要取「上一轮结果」首行（用户扫一
   assert.deepEqual(p.sections.map((s) => s.title), ['目标', '上一轮结果', '指令'])
 })
 
+t('暂停后恢复：phase=paused，且轮次沿用被中断的那一轮', () => {
+  const p = parseGoalPrompt(REAL_PAUSED)
+  assert.ok(p, 'paused 恢复轮的标题必须被解析（否则整张卡退化成通用 Markdown）')
+  assert.equal(p.phase, 'paused')
+  assert.equal(p.turns, 3, '原地续跑：轮次不是 1')
+  assert.equal(p.maxTurns, 50)
+  assert.equal(p.objective, '完成 goal.md 目标')
+  assert.deepEqual(p.sections.map((s) => s.title), ['目标', '上一次执行的中断', '指令'])
+})
+
 t('恢复：phase=resume（不能只看轮次——恢复轮也写「第 1 轮」）', () => {
   const p = parseGoalPrompt(REAL_RESUME)
   assert.ok(p)
@@ -130,6 +158,10 @@ t('标题带轮次/上限；恢复轮显式标「恢复执行」', () => {
   assert.equal(
     goalPromptHeading(parseGoalPrompt(REAL_RESUME)),
     '长期目标 · 恢复执行 · 第 1/50 轮',
+  )
+  assert.equal(
+    goalPromptHeading(parseGoalPrompt(REAL_PAUSED)),
+    '长期目标 · 继续暂停的目标 · 第 3/50 轮',
   )
 })
 

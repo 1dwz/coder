@@ -38,8 +38,22 @@ export function SettingsGoal({ settings, setSettings, putSettingsNow }) {
                 onBlur={(e) => putSettingsNow({ goal_max_turns: e.target.value === '' ? '' : Number(e.target.value) })}
               />
               <p className="hint">
-                一个目标最多自动推进多少轮；达到上限仍未完成即判失败（可在报告里看到原因）。
+                一个目标最多自动推进多少轮；达到上限仍未完成即<b>暂停</b>（可恢复并续期，不是判失败）。
                 范围 1–500，默认 50。<b>开启目标时快照</b>，改这里不影响进行中的目标。
+              </p>
+
+              <label>长期目标：恢复时追加轮数</label>
+              <input
+                type="number"
+                min={1}
+                max={500}
+                value={settings.goal_resume_turns ?? 50}
+                onChange={(e) => setSettings({ ...settings, goal_resume_turns: e.target.value === '' ? '' : Number(e.target.value) })}
+                onBlur={(e) => putSettingsNow({ goal_resume_turns: e.target.value === '' ? '' : Number(e.target.value) })}
+              />
+              <p className="hint">
+                因<b>轮次配额耗尽</b>而暂停的目标，点「恢复」时给上限<b>追加</b>多少轮。范围 1–500，
+                默认跟随轮数上限。只对「配额耗尽」的暂停生效——手动暂停/打断的恢复沿用原配额。
               </p>
 
               <label>长期目标：轮级失败重试次数</label>

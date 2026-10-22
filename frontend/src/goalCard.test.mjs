@@ -14,7 +14,8 @@ import { readFileSync } from 'node:fs'
 import {
   GOAL_TOOL, GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalDrafting, isGoalTerminal,
   isGoalResumable, goalStatusLabel, goalHeading, goalProgressText, goalBudgetText, formatTokens,
-  blockedCardSubtitle, goalTitle, goalStopReason, validateGoalInput, goalRoundContinues,
+  blockedCardSubtitle, goalTitle, goalStopReason, validateGoalInput, validateGoalEdit,
+  GOAL_EDIT_LIMIT, goalRoundContinues,
 } from './goalCard.js'
 
 import { runCases } from './testRunner.mjs'
@@ -163,6 +164,26 @@ t('输入校验：非空 + 8000 字符上限（与后端同口径）', () => {
   assert.equal('doneWhen' in ok, false, '完成标准已移除，校验结果不得再带 doneWhen')
 })
 
+t('修改目标的上限是文档体量（40000），不是开启时那句话的 8000', () => {
+  // 草稿批准后 objective 是整份目标文档（十节骨架），用 8000 会让「修改目标」
+  // 对任何走过草稿流程的目标永久禁用确认按钮。
+  assert.equal(GOAL_EDIT_LIMIT, 40000)
+  assert.ok(GOAL_EDIT_LIMIT > GOAL_TEXT_LIMIT)
+  assert.equal(validateGoalEdit('字'.repeat(20000)).ok, true, '一万字的目标文档必须可改')
+  assert.equal(validateGoalEdit('字'.repeat(40001)).ok, false)
+  assert.equal(validateGoalEdit('   ').ok, false)
+  // 开启入口仍按 8000 拦（用户输入的是目标，不是文档）
+  assert.equal(validateGoalInput('字'.repeat(8001)).ok, false)
+  // 渲染层必须用文档上限（否则又是那个「看得见改不了」的 bug）
+  const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
+  assert.match(card, /GOAL_EDIT_LIMIT/, '修改目标对话框必须用 GOAL_EDIT_LIMIT')
+  assert.doesNotMatch(
+    card,
+    /len > GOAL_TEXT_LIMIT/,
+    '修改目标不得再用开启入口的 8000 上限（反向对照：改回去即红）',
+  )
+})
+
 t('卡片组件真的接上 API 与数据层（否则目标永远显示不出来）', () => {
   const card = readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8')
   assert.match(card, /from '\.\/goalCard\.js'/, 'goalCard.jsx 必须引用数据层')
@@ -173,6 +194,7 @@ t('卡片组件真的接上 API 与数据层（否则目标永远显示不出来
   assert.match(api, /export const startGoal/, 'api.js 必须有 startGoal 封装')
   assert.match(api, /export const getGoal/, 'api.js 必须有 getGoal 封装')
   assert.match(api, /export const cancelGoal/, 'api.js 必须有 cancelGoal 封装')
+  assert.match(api, /export const pauseGoal/, 'api.js 必须有 pauseGoal 封装（暂停 ≠ 放弃）')
   assert.match(api, /export const editGoal/, 'api.js 必须有 editGoal 封装（修改目标）')
   assert.match(api, /export const deleteGoal/, 'api.js 必须有 deleteGoal 封装（删除目标）')
   assert.match(api, /\/goal`/, 'api.js 必须打 /goal 端点')
@@ -180,7 +202,7 @@ t('卡片组件真的接上 API 与数据层（否则目标永远显示不出来
   const hook = readFileSync(new URL('./useGoal.js', import.meta.url), 'utf8')
   assert.match(
     hook,
-    /import \{ startGoal, getGoal, cancelGoal, resumeGoal, editGoal, deleteGoal \} from '\.\/api\.js'/,
+    /import \{ startGoal, getGoal, pauseGoal, resumeGoal, editGoal, deleteGoal \} from '\.\/api\.js'/,
     '状态机必须走 api.js 封装',
   )
   assert.match(hook, /validateGoalInput/, '开启/修改前必须过校验（上限同源）')
@@ -193,7 +215,7 @@ t('卡片组件真的接上 API 与数据层（否则目标永远显示不出来
   assert.match(app, /goalCtl=\{goalCtl\}/, 'App.jsx 必须把目标状态机传给线程区')
   const thread = readFileSync(new URL('./threadPane.jsx', import.meta.url), 'utf8')
   assert.match(thread, /<GoalSection/, 'threadPane.jsx 必须渲染 GoalSection')
-  assert.match(thread, /onStop=\{goalCtl\.stop\}/, '线程区必须把停止动作接到状态机上')
+  assert.match(thread, /onPause=\{goalCtl\.pause\}/, '线程区必须把暂停动作接到状态机上（可恢复，不是放弃）')
   assert.match(thread, /onEdit=\{goalCtl\.edit\}/, '线程区必须把修改动作接到状态机上')
   assert.match(thread, /onRemove=\{goalCtl\.remove\}/, '线程区必须把删除动作接到状态机上')
 })
@@ -464,13 +486,15 @@ t('目标条展开区显示 token 预算，blocked 终态也能看受阻报告',
 })
 
 t('修改目标对话框：字符上限与后端同源，支持 Esc 取消 / Ctrl+Enter 确认', () => {
-  // 防的漂移：对话框里另写一份 8000 或不显示计数——前端放行、后端 400/409。
-  // 反向对照：把 GOAL_TEXT_LIMIT 换成字面量 9999，本条即红。
-  assert.equal(GOAL_TEXT_LIMIT, 8000, '上限字面值必须与后端 goal handler 的 8000 一致')
+  // 防的漂移：对话框里另写一份字面量或不显示计数——前端放行、后端 400/409。
+  // 上限是**文档体量** `GOAL_EDIT_LIMIT`（后端 `MAX_DOCUMENT_CHARS`）：沿用开启入口的
+  // 8000 会让任何走过草稿流程的目标（objective 即整份文档）永远改不了。
+  // 反向对照：把 GOAL_EDIT_LIMIT 换成字面量 9999，本条即红。
+  assert.equal(GOAL_EDIT_LIMIT, 40000, '上限字面值必须与后端 MAX_DOCUMENT_CHARS 一致')
   const card = stripComments(readFileSync(new URL('./goalCard.jsx', import.meta.url), 'utf8'))
   assert.match(card, /goal-edit-modal/, '必须渲染修改目标模态')
-  assert.match(card, /GOAL_TEXT_LIMIT/, '对话框必须用同一个常量算计数与校验')
-  assert.doesNotMatch(card, /\b8000\b/, '组件不得再写死 8000（上限只有 GOAL_TEXT_LIMIT 一处）')
+  assert.match(card, /GOAL_EDIT_LIMIT/, '对话框必须用同一个常量算计数与校验')
+  assert.doesNotMatch(card, /\b8000\b/, '组件不得再写死 8000（上限只有 GOAL_EDIT_LIMIT 一处）')
   assert.match(card, /function Counter/, '必须有计数器组件')
   assert.match(card, /修改目标/, '对话框标题必须是「修改目标」')
 })
@@ -586,10 +610,10 @@ t('【P1】恢复按钮接线：目标条→线程区→状态机→API 四层�
   const hook = readFileSync(new URL('./useGoal.js', import.meta.url), 'utf8')
   assert.match(
     hook,
-    /import \{ startGoal, getGoal, cancelGoal, resumeGoal, editGoal, deleteGoal \} from '\.\/api\.js'/,
+    /import \{ startGoal, getGoal, pauseGoal, resumeGoal, editGoal, deleteGoal \} from '\.\/api\.js'/,
     '状态机必须走 api.js 封装',
   )
-  assert.match(hook, /async function resume\(g\)/, '状态机必须有 resume 动作')
+  assert.match(hook, /async function resume\(g, note\)/, '状态机必须有 resume 动作，且能带用户指示')
   assert.match(hook, /setResuming\(true\)/, '恢复在途状态必须真的设置')
   const api = readFileSync(new URL('./api.js', import.meta.url), 'utf8')
   assert.match(api, /export const resumeGoal/, 'api.js 必须有 resumeGoal 封装')

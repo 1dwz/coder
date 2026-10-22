@@ -2236,12 +2236,22 @@ fn 修改目标校验不存在_终态_空文本_超长() {
     assert!(edit(&state, &gid, "想改").is_err(), "终态目标不得修改");
     let ga = insert_goal(&state, &sid, "g-active", STATUS_ACTIVE);
     assert!(edit(&state, &ga, "   ").is_err(), "空文本不得放行");
+    // 修改目标的上限是**文档**体量：草稿批准后 objective 就是整份目标文档，
+    // 沿用开启入口的 8000 会让这类目标永远改不了（评审发现的实际缺陷）。
     assert!(
-        edit(&state, &ga, &"字".repeat(8001)).is_err(),
-        "超 8000 字符不得放行"
+        edit(&state, &ga, &"字".repeat(20_000)).is_ok(),
+        "两万字的目标文档必须可改（上限 MAX_DOCUMENT_CHARS）"
+    );
+    assert!(
+        edit(&state, &ga, &"字".repeat(MAX_DOCUMENT_CHARS + 1)).is_err(),
+        "超文档上限不得放行"
     );
     let saved = db_get_goal(&state.db, &ga).unwrap().unwrap();
-    assert_eq!(saved.objective, "原目标", "校验失败不得落库");
+    assert_eq!(
+        saved.objective.chars().count(),
+        20_000,
+        "第二条（超限）必须被拒，落库的是第一条两万字"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2753,6 +2763,32 @@ fn 轮次配额耗尽暂停后恢复会续期() {
     assert_eq!(resumed.paused_reason, None);
     let saved = db_get_goal(&state.db, &gid).unwrap().unwrap();
     assert_eq!(saved.max_turns, 12, "续期要落库");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 续期是**追加**，但不能把「上限有界」变成空话：反复恢复不得把 `max_turns` 推过
+/// `MAX_TURNS_LIMIT`（设置页宣告的是 1–500）。
+#[test]
+fn 续期后的轮数上限仍然有界() {
+    let (state, dir) = state_and_dir("goal-resume-clamp");
+    let sid = new_session(&state, ".");
+    state
+        .db
+        .set_setting(SETTING_RESUME_TURNS, &MAX_TURNS_LIMIT.to_string())
+        .unwrap();
+    let gid = seeded_active_goal(&state, &sid, "做事", MAX_TURNS_LIMIT - 1);
+    let g = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    let run_id = g.current_run_id.clone().unwrap();
+    supervise(&state, &sid, &run_id, "done", Some("做完了"), None);
+    assert_eq!(
+        db_get_goal(&state.db, &gid).unwrap().unwrap().status,
+        STATUS_PAUSED
+    );
+    let resumed = scoped(|| resume(&state, &gid, None).unwrap());
+    assert_eq!(
+        resumed.max_turns, MAX_TURNS_LIMIT,
+        "续期必须钳在上限内（500 + 500 不得变成 1000）"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

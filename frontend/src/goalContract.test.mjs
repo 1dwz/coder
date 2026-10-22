@@ -22,6 +22,7 @@ import {
   TOOL_NAME as GOAL_DRAFT_TOOL,
   REVIEW_TIMEOUT_SECS as DRAFT_REVIEW_TIMEOUT_SECS,
   MAX_FEEDBACK_CHARS as DRAFT_MAX_FEEDBACK_CHARS,
+  GOAL_DOC_RELATIVE,
 } from './goalDraft.js'
 
 import { runCases } from './testRunner.mjs'
@@ -113,6 +114,22 @@ t('草稿工具名与自动批准时限与后端 draft 模块逐字一致', () =
   const fb = dsrc.match(/pub const MAX_FEEDBACK_CHARS: usize = (\d+);/)
   assert.ok(fb, '解析不到 MAX_FEEDBACK_CHARS')
   assert.equal(DRAFT_MAX_FEEDBACK_CHARS, Number(fb[1]), '反馈上限漂移（前端放行、后端 400）')
+})
+
+t('目标文档路径：前端指路的相对路径与后端两段常量拼出来的一致', () => {
+  // 卡片在模型省略 `document` 时告诉用户「全文在 .coder/goal.md」。后端只改
+  // `PROJECT_CONFIG_DIR` 或 `GOAL_DOC_NAME` 而没人改前端，这句指路会静默失效
+  // （用户按它去开文件，那里是空的或不存在）。
+  const paths = readFileSync(new URL('../../crates/app/src/paths.rs', import.meta.url), 'utf8')
+  const dir = paths.match(/pub const PROJECT_CONFIG_DIR: &str = "([^"]+)";/)
+  assert.ok(dir, '解析不到 paths::PROJECT_CONFIG_DIR')
+  const rs = readFileSync(GOAL_RS, 'utf8')
+  const name = rs.match(/pub const GOAL_DOC_NAME: &str = "([^"]+)";/)
+  assert.ok(name, '解析不到 goal::GOAL_DOC_NAME')
+  assert.equal(
+    GOAL_DOC_RELATIVE, `${dir[1]}/${name[1]}`,
+    '目标文档相对路径漂移（卡片会指到一个不存在的文件）',
+  )
 })
 
 t('前端消费的 DTO 字段在 Goal struct 里都存在（改名即红）', () => {

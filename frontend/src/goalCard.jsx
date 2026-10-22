@@ -10,7 +10,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Markdown } from './markdown.jsx'
 import { unwrapCodeFence, isTruncatedHtml } from './finishCard.js'
 import {
-  GOAL_STATUS, GOAL_TEXT_LIMIT, isGoalActive, isGoalDrafting, isGoalResumable, goalHeading,
+  GOAL_STATUS, GOAL_EDIT_LIMIT, isGoalActive, isGoalDrafting, isGoalResumable, goalHeading,
   goalProgressText, goalBudgetText, goalTitle, goalStopReason,
 } from './goalCard.js'
 import { goalRetryLine, isGoalWaitingRetry } from './retryStatus.js'
@@ -23,7 +23,7 @@ import { IcoChevron, IcoEdit, IcoGoal, IcoPause, IcoPlay, IcoTrash } from './ico
 /// 分开写在 App 的 JSX 里时，改一处很容易漏掉另一处（漏掉归属判据就会跨会话残留）。
 export function GoalSection({
   currentId, goal, goalOwner, busy, stopping, resuming,
-  onStop, onResume, onEdit, onRemove, goalRetryMax,
+  onPause, onResume, onEdit, onRemove, goalRetryMax,
 }) {
   // 正在编辑的目标（点「修改目标」时挂上该 goal；关闭/成功后置空）。
   const [editing, setEditing] = useState(null)
@@ -36,7 +36,7 @@ export function GoalSection({
           busy={busy}
           stopping={stopping}
           resuming={resuming}
-          onStop={onStop}
+          onPause={onPause}
           onResume={onResume}
           onEdit={setEditing}
           onRemove={onRemove}
@@ -69,7 +69,7 @@ export function GoalSection({
 /// `busy` = 本会话此刻有在跑的 run（后端一个会话同时只跑一个）。目标轮就是普通 run，
 /// 所以「目标进行中 + busy」= 本轮真的在跑；这不是装饰——目标可以跑几十轮、每轮几分钟，
 /// 用户需要一眼看出「它活着」而不是「界面卡住了」。
-export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEdit, onRemove, goalRetryMax }) {
+export function GoalBar({ goal, busy, onPause, stopping, resuming, onResume, onEdit, onRemove, goalRetryMax }) {
   const [expanded, setExpanded] = useState(false)     // 展开正文（目标全文/进度/报告）
   const [confirmDel, setConfirmDel] = useState(false) // 删除两段式确认（活跃目标会被停止）
   const confirmTimer = useRef(null)
@@ -151,13 +151,13 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
               <IcoEdit size={15} />
             </button>
           )}
-          {active && onStop && (
+          {active && onPause && (
             <button
               type="button"
               className="gb-icon-btn"
-              title="停止目标：停止自动续跑并取消当前轮"
+              title="暂停目标：取消当前轮，轮次与用量保留，随时可继续"
               disabled={stopping}
-              onClick={() => onStop(goal)}
+              onClick={() => onPause(goal)}
             >
               <IcoPause size={15} />
             </button>
@@ -166,7 +166,12 @@ export function GoalBar({ goal, busy, onStop, stopping, resuming, onResume, onEd
             <button
               type="button"
               className="gb-icon-btn resume"
-              title="恢复目标：以同一目标开新一轮（轮数与用量重新计算，历史消息保留）"
+              // 两条恢复分支的口径**不同**：paused 是原地续跑（轮次与用量保留），
+              // 其余终态是新周期（重算）。按钮文案必须跟着状态走，否则用户会以为
+              // 「暂停后继续」会把进度清零而不敢点，或以为「失败后恢复」能接着上一轮。
+              title={goal.status === GOAL_STATUS.paused
+                ? '继续目标：从被中断的那一轮接着跑（轮次与用量保留，历史消息保留）'
+                : '恢复目标：以同一目标开新一轮（轮数与用量重新计算，历史消息保留）'}
               disabled={resuming}
               onClick={() => onResume(goal)}
             >
@@ -255,7 +260,7 @@ export function GoalEditDialog({ goal, onClose, onConfirm }) {
   const [text, setText] = useState(() => goalTitle(goal) === '（未命名目标）' ? '' : goal.objective || '')
   const [saving, setSaving] = useState(false)
   const len = text.trim().length
-  const overLimit = len > GOAL_TEXT_LIMIT
+  const overLimit = len > GOAL_EDIT_LIMIT
   const canSave = len > 0 && !overLimit && !saving
 
   async function confirm() {
@@ -288,7 +293,7 @@ export function GoalEditDialog({ goal, onClose, onConfirm }) {
           }}
         />
         <div className="ged-foot">
-          <Counter n={len} />
+          <Counter n={len} limit={GOAL_EDIT_LIMIT} />
           <span className="spacer" />
           <span className="ged-kbd">Ctrl+Enter 确认 · Esc 取消</span>
           <button type="button" className="btn" onClick={onClose} disabled={saving}>取消</button>
@@ -301,17 +306,18 @@ export function GoalEditDialog({ goal, onClose, onConfirm }) {
   )
 }
 
-/// 字符计数：**只在上限附近或超限时出现**——常驻一个 `12/8000` 只会是噪声。
-/// 阈值与超限文案共用 `GOAL_TEXT_LIMIT`，与后端上限同源。
-function Counter({ n }) {
-  const near = n > GOAL_TEXT_LIMIT * 0.8
+/// 字符计数：**只在上限附近或超限时出现**——常驻一个 `12/40000` 只会是噪声。
+/// `limit` 由调用方给（修改目标用 `GOAL_EDIT_LIMIT`）：这里不再自带一个默认值，
+/// 否则两处上限又会各自演进。
+function Counter({ n, limit }) {
+  const near = n > limit * 0.8
   if (!near) return null
-  const over = n > GOAL_TEXT_LIMIT
+  const over = n > limit
   return (
     <div className={`ged-count ${over ? 'over' : ''}`}>
       {over
-        ? `超出上限 ${n - GOAL_TEXT_LIMIT} 字符（上限 ${GOAL_TEXT_LIMIT}）`
-        : `${n}/${GOAL_TEXT_LIMIT} 字符`}
+        ? `超出上限 ${n - limit} 字符（上限 ${limit}）`
+        : `${n}/${limit} 字符`}
     </div>
   )
 }

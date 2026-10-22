@@ -457,11 +457,23 @@ pub async fn execute(
     // 目标文档必须在**阻塞之前**定稿：先让人等 180 秒、再告诉他「文档不存在」，
     // 是最坏的一种失败。定稿结果是唯一文本——批准后它同时成为 objective、doc_hash
     // 与磁盘上的那份（见 `resolve_document`）。
-    let session_id = super::db_get_goal(db, goal_id)
-        .ok()
-        .flatten()
-        .map(|g| g.session_id)
-        .unwrap_or_default();
+    //
+    // 但**状态校验必须排在写盘之前**：执行轮里模型完全可能误调本工具（历史里有草稿轮
+    // 的同名调用），而旧顺序会先把 `document` 落盘——覆盖用户手改过的目标文档，
+    // 接着白等 180 秒，最后才由 `approve_draft` 的 `WHERE status='drafting'` 拒绝。
+    // 先看状态则一个字节都不写、也立刻给出原因。
+    let goal = match super::db_get_goal(db, goal_id).ok().flatten() {
+        Some(g) => g,
+        None => return common::ExecuteResponse::err("目标不存在（可能已被删除）"),
+    };
+    if goal.status != super::STATUS_DRAFTING {
+        return common::ExecuteResponse::err(format!(
+            "当前目标处于 {} 状态，不在草稿阶段，不能提交草稿。\
+             目标已经在执行时，本轮收尾请用 finish_task，宣告目标结局请用 finish_goal",
+            goal.status
+        ));
+    }
+    let session_id = goal.session_id;
     let document = match resolve_document(db, &session_id, provided) {
         Ok(t) => t,
         Err(e) => return common::ExecuteResponse::err(e),

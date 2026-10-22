@@ -858,6 +858,10 @@ struct SettingsDto {
     /// 长期目标（goal）轮的轮数上限。
     #[serde(default)]
     goal_max_turns: u32,
+    /// 因配额耗尽暂停后恢复时**追加**的轮数（回显**生效值**：未单独设置时等于
+    /// `goal_max_turns`，与 `goal_max_turns` 的「读生效值」同口径）。
+    #[serde(default)]
+    goal_resume_turns: u32,
     /// 长期目标轮里 `ask_user_question` 的等待上限（秒，无人值守应远小于普通对话）。
     #[serde(default)]
     goal_ask_timeout_secs: u64,
@@ -1113,6 +1117,7 @@ async fn get_settings(
         lan_token,
         ask_timeout_secs: crate::goal::setting_ask_timeout(&state.db),
         goal_max_turns: crate::goal::max_turns_setting(&state.db),
+        goal_resume_turns: crate::goal::resume_turns_setting(&state.db),
         goal_ask_timeout_secs: crate::goal::setting_goal_ask_timeout(&state.db),
         goal_token_budget: crate::goal::token_budget_setting(&state.db),
         // 报**闸门实际生效值**（不是设置原值）：手改成 200 时闸门已钳到 64，
@@ -1279,6 +1284,9 @@ struct SettingsPut {
     /// 长期目标轮数上限（1..；钳制在 `1..=goal::MAX_TURNS_LIMIT`）。
     #[serde(default)]
     goal_max_turns: Option<u32>,
+    /// 配额耗尽暂停后恢复时追加的轮数（钳制在 `1..=goal::MAX_TURNS_LIMIT`）。
+    #[serde(default)]
+    goal_resume_turns: Option<u32>,
     /// 长期目标轮提问超时（秒）。
     #[serde(default)]
     goal_ask_timeout_secs: Option<u64>,
@@ -1351,6 +1359,13 @@ async fn put_settings(State(state): State<SharedState>, Json(req): Json<Settings
             state
                 .db
                 .set_setting(crate::goal::SETTING_MAX_TURNS, &clamped.to_string())?;
+        }
+        if let Some(turns) = req.goal_resume_turns {
+            // 与 `goal_max_turns` 同一钳制口径：续期不是绕过「上限有界」的后门。
+            let clamped = turns.clamp(1, crate::goal::MAX_TURNS_LIMIT);
+            state
+                .db
+                .set_setting(crate::goal::SETTING_RESUME_TURNS, &clamped.to_string())?;
         }
         if let Some(secs) = req.goal_ask_timeout_secs {
             let clamped = secs.clamp(

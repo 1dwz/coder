@@ -209,7 +209,7 @@ export function ThreadPane({
     busy={busy}
     stopping={goalCtl.stopping}
     resuming={goalCtl.resuming}
-    onStop={goalCtl.stop}
+    onPause={goalCtl.pause}
     onResume={goalCtl.resume}
     onEdit={goalCtl.edit}
     onRemove={goalCtl.remove}

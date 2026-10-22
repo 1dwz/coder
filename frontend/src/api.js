@@ -396,12 +396,27 @@ export const editGoal = (goalId, objective) =>
 export const deleteGoal = (goalId) =>
   api(`/api/goals/${encodeURIComponent(goalId)}`, { method: 'DELETE' })
 
-/// 恢复目标（目标条「恢复」）：把**未达成终态**（已停止/失败/已受阻）的目标拉回进行中，
-/// 并按「重算」口径立即开一轮新 run——轮数从 1 起、已用 token 清零，轮数上限与预算按
-/// 恢复时刻的设置重新快照；历史消息与上一周期的结论卡都保留。
-/// 进行中 / 已达成 / 不存在 / 会话已有活跃目标 / 会话忙 → 抛错（原文可显示）。
-export const resumeGoal = (goalId) =>
-  api(`/api/goals/${encodeURIComponent(goalId)}/resume`, { method: 'POST', body: '{}' })
+/// 恢复目标（目标条「恢复」）。两条分支**语义不同**（后端 `goal::resume` 一处判据）：
+/// - `paused` → **原地续跑**：轮次、已用 token 与计量起点全部保留，从被中断的那一轮接着跑；
+///   因配额耗尽而暂停的，先按 `goal_resume_turns` 续期。
+/// - `cancelled` / `failed` / `blocked` → **新周期**：轮数从 1 起、已用 token 清零，
+///   轮数上限与预算按恢复时刻的设置重新快照。
+/// 历史消息与上一周期的结论卡都保留。
+///
+/// `note` = 恢复时塞给模型的一句话（后端以 `<user_note>` 块注入新一轮提示词，
+/// 优先级高于续跑样板）。省略 = 不注入。
+/// 进行中 / 草稿待审批 / 已达成 / 不存在 / 会话已有活跃目标 / 会话忙 → 抛错（原文可显示）。
+export const resumeGoal = (goalId, note) =>
+  api(`/api/goals/${encodeURIComponent(goalId)}/resume`, {
+    method: 'POST',
+    body: JSON.stringify(note && String(note).trim() ? { note: String(note).trim() } : {}),
+  })
+
+/// 暂停目标（目标条「暂停」）：`active` → `paused` 并取消当前轮 run。
+/// 与 `cancelGoal`（放弃，不可恢复）的区别：暂停可随时恢复，且**轮次与用量保留**。
+/// 只有进行中的目标能暂停（其余状态 → 409，原文可显示）。
+export const pauseGoal = (goalId) =>
+  api(`/api/goals/${encodeURIComponent(goalId)}/pause`, { method: 'POST', body: '{}' })
 
 export const cancelRun = (runId) => api(`/api/runs/${runId}/cancel`, { method: 'POST', body: '{}' })
 
