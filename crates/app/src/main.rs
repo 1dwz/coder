@@ -75,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
     // 重启即丢——线上故障只能靠用户复述。落盘不可用时 `init` 内部退回纯 stdout，
     // 不让「日志目录不可写」变成「服务起不来」。
     logging::init(&paths::data_dir());
+    log_legacy_mode_definitions(&paths::data_dir());
 
     // 安装 panic 位置捕获 hook（只装一次）：让 `spawn_run` / autopilot / subagent 的
     // catch_unwind 收尾能把「哪个文件哪一行 panic」写进 `runs.error`。
@@ -1026,6 +1027,32 @@ struct UnattendedCli {
 
 /// 解析 `--unattended` 模式参数。支持 `--cwd <dir>` / `--cwd=<dir>`、
 /// `--task <text>` / `--task=<text>`（--input 为别名）。
+/// 启动时只**数**旧模式定义并告警，不读取、不解析、不删除它们。
+///
+/// 单系统改造后 `.coder/modes/` 与 `<数据目录>/modes/` 不再是配置面；保留文件是为了
+/// 取证与 exe 回滚，但用户必须能在日志里看到「它们没有生效」，否则会误以为改模式还能
+/// 改变行为。这里刻意只做一次目录扫描（有界、无解析），失败也不影响启动。
+fn log_legacy_mode_definitions(data_dir: &std::path::Path) {
+    let dir = data_dir.join("modes");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let count = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let p = e.path();
+            p.is_dir() && p.join("mode.md").is_file()
+        })
+        .count();
+    if count > 0 {
+        tracing::warn!(
+            count,
+            path = %dir.display(),
+            "检测到旧模式定义：单系统改造后已停用（文件保留，不读取、不删除）；主 agent 的定制请改用 .coder/system.md / .coder/append_system.md"
+        );
+    }
+}
+
 fn parse_unattended(args: &[String]) -> Option<UnattendedCli> {
     if !args.iter().any(|a| a == "--unattended") {
         return None;
