@@ -13,8 +13,9 @@
 //!      r1 done（未调 finish_goal）──► supervise ──► active(turns=2, r2) …
 //!      rN 内模型调用 finish_goal(report) ──► finish_claimed=1 ──► run done
 //!      ──► supervise ──► completed（report 即最终报告）
-//!      任一轮被取消 ──► supervise ──► cancelled
-//!      连续 error 超限 / 轮数超限 / 续跑创建失败 ──► failed
+//!      任一轮的 run 被停止 ──► supervise ──► paused（可恢复）
+//!      轮数 / token 配额耗尽 ──► advance ──► paused（恢复时续期）
+//!      连续 error 超限 / 续跑创建失败 ──► failed
 //! ```
 //!
 //! # 与既有机制的关系
@@ -27,15 +28,18 @@
 //!   拥有会话的活跃位（续跑 run 先建，队列自然让位）；goal 终态后队列照常推进。
 //! - **提问（ask_user_question）**：goal 轮是无人值守场景，续跑提示明确要求不要提问；
 //!   真问了也只用短超时（`goal_ask_timeout_secs`，默认 120s）——见 [`ask_timeout_secs`]。
-//! - **取消**：取消 goal 当前轮的 run（停止按钮）= 停止整个 goal（用户意图是停下来，
-//!   而不是「跳过这一轮」——goal 模式下单轮没有独立意义）。补指令走运行中插入输入
-//!   （`POST /api/runs/:id/input`），不必打断。
+//! - **停止当前轮 vs 停止整个目标**：任务卡上的「停止」取消的是**当前轮**的 run，
+//!   落到 `paused`（可恢复）——按它的人通常是「这一轮先停下」，而不是「放弃目标」；
+//!   真的要放弃走 `POST /api/goals/:id/cancel`（`cancelled`，不可恢复）。
+//!   补指令走运行中插入输入（`POST /api/runs/:id/input`），不必打断。
 //!
 //! # 状态口径
 //!
-//! `status`：`active`（推进中）/ `completed`（模型已交付报告）/ `failed`（连续失败、
-//! 超轮数上限或续跑创建失败）/ `cancelled`（用户停止）。终态均写 `finished_at` 与
-//! `stop_reason`（completed 除外——它的「原因」就是 report 本身）。
+//! `status`：`active`（推进中）/ `completed`（模型已交付报告）/ `failed`（连续失败或
+//! 续跑创建失败）/ `cancelled`（用户放弃）/ `paused`（可恢复的中断：停止当前轮，
+//! 或轮次 / token 配额耗尽）/ `blocked`（连续同一阻塞）。终态均写 `finished_at` 与
+//! `stop_reason`（completed 除外——它的「原因」就是 report 本身）；`paused` 另写
+//! `paused_reason`——它与 `stop_reason` 同源，由 [`pause_goal`] 一处写入。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -78,11 +82,28 @@ pub const STATUS_BLOCKED: &str = "blocked";
 /// 只能靠看标志位才知道，而前端、提示音、可恢复判据都按状态分流——它们会全部误判。
 pub const STATUS_DRAFTING: &str = "drafting";
 
+/// **暂停**（可恢复的中断态）。
+///
+/// 与 `cancelled` 的差别：`cancelled` 是「用户不要这个目标了」，`paused` 是「先停在这儿，
+/// 随时可以接着跑」。因此它**不占会话活跃位**（部分唯一索引仍只管 `active`/`drafting`），
+/// 但 `resume` 把它原样拉回去——轮次、用量、计量起点都不重算（真正的原地续跑）。
+///
+/// 两种进入方式：① 用户停止**当前轮**（跑着的一轮被取消）② 配额耗尽（轮次 / token）。
+/// 后者过去判 `failed`，而「额度用完了」与「做不成」是两件事——额度能再加，
+/// 做不成才该终止；判 failed 会把一次可以续期的停顿变成目标报废。
+pub const STATUS_PAUSED: &str = "paused";
+
 /// goal 轮默认的轮数上限。
 pub const DEFAULT_MAX_TURNS: u32 = 50;
 /// goal 轮数上限的设置键与取值范围。
 pub const SETTING_MAX_TURNS: &str = "goal_max_turns";
 pub const MAX_TURNS_LIMIT: u32 = 500;
+/// 恢复「因配额耗尽而暂停」的目标时**追加**的轮数（设置键 `goal_resume_turns`）。
+///
+/// 缺失/非法 → 当前 [`SETTING_MAX_TURNS`] 的值（等价于「再给一个完整周期」）。
+/// 为什么是**追加**而不是重算成 `goal_max_turns`：轮次上限是**预算**不是进度刻度，
+/// 重算等于宣布已跑过的轮数作废，而那些轮次留下的改动（会话历史里）并没有作废。
+pub const SETTING_RESUME_TURNS: &str = "goal_resume_turns";
 /// 同一阻塞条件连续报告多少轮即判 blocked（trae 口径：3 轮）。
 pub const MAX_CONSECUTIVE_BLOCKED: u32 = 3;
 /// token 预算设置键（0 = 不设限；开启时快照，与轮数上限同口径）。
@@ -202,6 +223,18 @@ pub struct Goal {
     /// 终态原因（completed 时为 None）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// **暂停原因**（`status='paused'` 时的可读原因；其余状态为 None）。
+    ///
+    /// 与 `stop_reason` **同源**（同一个 reason 字符串，由 [`pause_goal`] 一处写入）。
+    /// 分开存是因为 `stop_reason` 回答「终态为什么结束」（所有终态都写它），
+    /// 「这条目标是被**暂停**的、以及为什么暂停」要能被 UI 单独取用。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    /// 已注册目标文档的 sha256（漂移检测的基准；未注册为 None）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc_hash: Option<String>,
+    /// 磁盘上的目标文档与已注册副本是否不一致（1 = 已漂移）。
+    pub doc_drift: i64,
     /// 已排期的**轮级重试次数**（0 = 无待重试）。
     ///
     /// 与 `consecutive_errors` 的区别：那个是「连续失败了多少轮」（只用于判定），
@@ -261,6 +294,9 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
             retry_attempt INTEGER NOT NULL DEFAULT 0,
             next_retry_at TEXT,
             stop_reason TEXT,
+            paused_reason TEXT,
+            doc_hash TEXT,
+            doc_drift INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             finished_at TEXT
@@ -293,6 +329,11 @@ pub fn ensure_schema(db: &Db) -> anyhow::Result<()> {
         // 旧库这两列为 NULL/0 ⇒ 视为「没有待重试」，与旧行为兼容。
         "ALTER TABLE goals ADD COLUMN retry_attempt INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE goals ADD COLUMN next_retry_at TEXT",
+        // 暂停 / 恢复（2026-10-22）引入：暂停原因（可恢复终态的可读解释）。
+        "ALTER TABLE goals ADD COLUMN paused_reason TEXT",
+        // 目标文档与漂移检测（2026-10-22）引入：注册副本的 sha256 与漂移标记。
+        "ALTER TABLE goals ADD COLUMN doc_hash TEXT",
+        "ALTER TABLE goals ADD COLUMN doc_drift INTEGER NOT NULL DEFAULT 0",
     ] {
         if let Err(e) = db.lock()?.execute_batch(ddl) {
             if !e.to_string().contains("duplicate column name") {
@@ -368,7 +409,8 @@ const GOAL_COLS: &str = "id, session_id, objective, status, turns, max_turns, \
                          consecutive_errors, current_run_id, finish_claimed, finish_outcome, \
                          blocked_count, last_blocker, report, token_budget, tokens_used, \
                          usage_since, raw_request, draft_approved, draft_rounds, retry_attempt, \
-                         next_retry_at, stop_reason, created_at, updated_at, finished_at";
+                         next_retry_at, stop_reason, created_at, updated_at, finished_at, \
+                         paused_reason, doc_hash, doc_drift";
 
 fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
     Ok(Goal {
@@ -397,6 +439,9 @@ fn row_to_goal(r: &rusqlite::Row<'_>) -> rusqlite::Result<Goal> {
         created_at: r.get(22)?,
         updated_at: r.get(23)?,
         finished_at: r.get(24)?,
+        paused_reason: r.get(25)?,
+        doc_hash: r.get(26)?,
+        doc_drift: r.get(27)?,
     })
 }
 
@@ -487,8 +532,10 @@ pub(crate) fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
         "INSERT INTO goals(id, session_id, objective, status, turns, max_turns, \
          consecutive_errors, current_run_id, finish_claimed, finish_outcome, blocked_count, \
          last_blocker, report, token_budget, tokens_used, usage_since, raw_request, \
-         draft_approved, draft_rounds, stop_reason, created_at, updated_at, finished_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+         draft_approved, draft_rounds, stop_reason, created_at, updated_at, finished_at, \
+         paused_reason, doc_hash, doc_drift)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,\
+?23,?24,?25,?26)",
         rusqlite::params![
             g.id,
             g.session_id,
@@ -512,7 +559,10 @@ pub(crate) fn db_insert_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.stop_reason,
             g.created_at,
             g.updated_at,
-            g.finished_at
+            g.finished_at,
+            g.paused_reason,
+            g.doc_hash,
+            g.doc_drift
         ],
     )?;
     Ok(())
@@ -525,7 +575,8 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
          current_run_id=?6, finish_claimed=?7, finish_outcome=?8, blocked_count=?9, \
          last_blocker=?10, report=?11, token_budget=?12, tokens_used=?13, usage_since=?14, \
          raw_request=?15, draft_approved=?16, draft_rounds=?17, retry_attempt=?18, \
-         next_retry_at=?19, stop_reason=?20, updated_at=?21, finished_at=?22 WHERE id=?1",
+         next_retry_at=?19, stop_reason=?20, updated_at=?21, finished_at=?22, \
+         paused_reason=?23, doc_hash=?24, doc_drift=?25 WHERE id=?1",
         rusqlite::params![
             g.id,
             g.status,
@@ -548,7 +599,10 @@ fn db_save_goal(db: &Db, g: &Goal) -> anyhow::Result<()> {
             g.next_retry_at,
             g.stop_reason,
             g.updated_at,
-            g.finished_at
+            g.finished_at,
+            g.paused_reason,
+            g.doc_hash,
+            g.doc_drift
         ],
     )?;
     Ok(())
@@ -642,6 +696,21 @@ fn clear_retry(goal: &mut Goal) {
 /// 轮数上限（开启时刻读取；范围钳制在 1..=MAX_TURNS_LIMIT）。
 pub fn max_turns_setting(db: &Db) -> u32 {
     setting_u64(db, SETTING_MAX_TURNS, DEFAULT_MAX_TURNS as u64).min(MAX_TURNS_LIMIT as u64) as u32
+}
+
+/// 恢复被暂停的目标时追加的轮数（设置键 `goal_resume_turns`；缺失/非法 → 当前轮数上限）。
+///
+/// 钳制与 [`SETTING_MAX_TURNS`] 同一上限：续期不是绕过「上限有界」的后门。
+pub fn resume_turns_setting(db: &Db) -> u32 {
+    let raw = db
+        .get_setting(SETTING_RESUME_TURNS)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    match raw.trim().parse::<u64>() {
+        Ok(n) if n > 0 => (n.min(MAX_TURNS_LIMIT as u64)) as u32,
+        _ => max_turns_setting(db),
+    }
 }
 
 /// token 预算（开启时刻快照；0 = 不设限；正数钳制在 1..=TOKEN_BUDGET_LIMIT）。
@@ -901,56 +970,97 @@ fn continuation_prompt(
 /// 上一周期的结局只能由调用方以快照形式传进来（这就是四个 `prev_*` 参数的来历）。
 /// 相同部分（目标 / 预算行 / report 契约 / 无人值守口径）复用同一批函数，
 /// 不在这里重写一份。
+///
+/// `paused` 是唯一「原地继续」的分支：它接的是**被中断的那一轮**（轮次与用量都不重置），
+/// 其余终态接的是同一个目标的新周期。两者对模型的要求不同（接着做 vs 别重复劳动），
+/// 所以 title / intro / progress / why 各自给一支；规则段 [`goal_rules`] 仍共用。
+// 8 个入参：恢复提示词必须一次性拿到「这一轮是第几轮 / 上限 / 预算 / 上一周期的结局」
+// 四类量；打包成结构体只会换来一次拆箱，而这四个量含义各不相同，显式列出更难接错。
+#[allow(clippy::too_many_arguments)]
 fn resume_prompt(
     objective: &str,
+    turns: u32,
     max_turns: u32,
     token_budget: i64,
     prev_status: &str,
     prev_reason: Option<&str>,
     prev_turns: u32,
+    used: i64,
 ) -> String {
     let reason = prev_reason
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("（未记录原因）");
+    let paused = prev_status == STATUS_PAUSED;
     // 上一周期为何终止：逐态给一句人话，并指出这一轮该怎么做。
-    let why = match prev_status {
-        STATUS_CANCELLED => format!(
-            "用户主动停止了这个目标（原因：{reason}）。停止往往只是「先放一放」，\
-             不意味着目标本身有问题——确认可以继续后接着做。"
-        ),
-        STATUS_FAILED => format!(
-            "目标因执行失败而终止（原因：{reason}）。先弄清上次为什么失败（报错 / 环境 / \
-             做法不对），换一种实质不同的做法，不要重蹈覆辙。"
-        ),
-        STATUS_BLOCKED => format!(
-            "目标因连续报告同一阻塞而终止（阻塞条件：{reason}）。阻塞条件很可能已经变化\
-             （环境修好 / 有新的做法），先验证它是否还成立，再选一条实质不同的路径。"
-        ),
-        other => format!("目标上一次的执行已终止（原状态 {other}；原因：{reason}）。"),
+    let why = if paused {
+        format!(
+            "目标被暂停了（原因：{reason}）。被中断的那一轮没有跑完——\
+             从它停下的地方接着做，不要重做已经做完的部分。"
+        )
+    } else {
+        match prev_status {
+            STATUS_CANCELLED => format!(
+                "用户主动停止了这个目标（原因：{reason}）。停止往往只是「先放一放」，\
+                 不意味着目标本身有问题——确认可以继续后接着做。"
+            ),
+            STATUS_FAILED => format!(
+                "目标因执行失败而终止（原因：{reason}）。先弄清上次为什么失败（报错 / 环境 / \
+                 做法不对），换一种实质不同的做法，不要重蹈覆辙。"
+            ),
+            STATUS_BLOCKED => format!(
+                "目标因连续报告同一阻塞而终止（阻塞条件：{reason}）。阻塞条件很可能已经变化\
+                 （环境修好 / 有新的做法），先验证它是否还成立，再选一条实质不同的路径。"
+            ),
+            other => format!("目标上一次的执行已终止（原状态 {other}；原因：{reason}）。"),
+        }
+    };
+    let title = if paused {
+        "继续暂停的目标"
+    } else {
+        "恢复执行"
+    };
+    let intro = if paused {
+        format!(
+            "用户把暂停的目标继续跑起来——你面对的是**被中断那一轮的继续**（第 {turns} 轮），\
+             不是新周期：轮次、已做过的改动与会话历史都还在，接着上一次停下的地方做。\n"
+        )
+    } else {
+        "用户把上一个已终止的目标恢复执行——你面对的是**同一个目标的新周期**，\
+         不是新目标。上一周期的轮数与本轮用量已重新计算，但**已做过的工作仍然有效**：\n\
+         会话历史里有此前各轮的完整记录，动手前先看它，别重复已完成的劳动。\n"
+            .to_string()
+    };
+    let progress = if paused {
+        format!("- 目标此前已推进到第 {turns} 轮；被中断的那一轮就在会话历史末尾。\n")
+    } else {
+        format!(
+            "- 上一周期已执行 {prev_turns} 轮，其记录在会话历史里（含已完成的改动、结论与踩过的坑）。\n"
+        )
     };
     format!(
-        "{prefix}恢复执行 · 第 1 轮】（最多 {max_turns} 轮）\n\
+        "{prefix}{title} · 第 {turns} 轮】（最多 {max_turns} 轮）\n\
          \n\
-         用户把上一个已终止的目标恢复执行——你面对的是**同一个目标的新周期**，\
-         不是新目标。上一周期的轮数与本轮用量已重新计算，但**已做过的工作仍然有效**：\n\
-         会话历史里有此前各轮的完整记录，动手前先看它，别重复已完成的劳动。\n\
+         {intro}\n\
          \n\
          {header}\n\
          # 上一次执行的中断\n\
          {why}\n\
-         - 上一周期已执行 {prev_turns} 轮，其记录在会话历史里（含已完成的改动、结论与踩过的坑）。\n\
+         {progress}\n\
          \n\
          # 指令\n\
-         从**当前实际状态**出发（先核实文件系统与工作区里已有什么，而不是凭记忆推断），\
+         从**当前实际状态**出发（先核实文件系统与工作区里已有什么，而不是凭记忆推断），\n\
          接着上一周期的进展做下一步实际工作。\n\
          {rules}",
         prefix = PROMPT_TITLE_PREFIX,
+        title = title,
+        turns = turns,
         max_turns = max_turns,
+        intro = intro,
         header = goal_header(objective),
         why = why,
-        prev_turns = prev_turns,
-        rules = goal_rules(0, token_budget),
+        progress = progress,
+        rules = goal_rules(used, token_budget),
     )
 }
 
@@ -1130,6 +1240,9 @@ pub fn start_with_budget(
         retry_attempt: 0,
         next_retry_at: None,
         stop_reason: None,
+        paused_reason: None,
+        doc_hash: None,
+        doc_drift: 0,
         created_at: ts.clone(),
         updated_at: ts,
         finished_at: None,
@@ -1163,6 +1276,20 @@ fn finish_goal_state(state: &SharedState, goal: &mut Goal, status: &str, reason:
         tracing::error!(goal = %goal.id, "goal 终态落库失败: {e:#}");
     }
     tracing::info!(goal = %goal.id, status, "长期目标到达终态");
+}
+
+/// 暂停（**可恢复终态**）的唯一出口：写 `paused` + `paused_reason` + 终态字段。
+///
+/// 为什么不直接调 [`finish_goal_state`] 了事：暂停与真终态共享终态字段
+/// （`finished_at` / `stop_reason`——paused 必须释放会话活跃位，否则用户开不了新目标），
+/// 但「为什么暂停」要给 UI 单独取用。两者同源（同一个 reason），只在本函数写一次。
+///
+/// 等待中的重试排期随本轮一起作废：轮已经被停止 / 被配额拦下，不该再有一个到期扫描
+/// 给它开新轮（那会让「已暂停」的目标自己跑起来）。
+fn pause_goal(state: &SharedState, goal: &mut Goal, reason: &str) {
+    clear_retry(goal);
+    goal.paused_reason = Some(reason.to_string());
+    finish_goal_state(state, goal, STATUS_PAUSED, Some(reason));
 }
 
 /// run 收尾后的 supervisor：由 `agent::finalize_run` 在释放活跃 entry 之后、
@@ -1209,12 +1336,12 @@ pub fn supervise(
     match run_status {
         "cancelled" => {
             // 这里比较的是 **run** 状态字面量；写入的 goal 状态用常量。
-            finish_goal_state(
-                state,
-                &mut goal,
-                STATUS_CANCELLED,
-                Some("用户在目标执行期间停止了任务"),
-            );
+            //
+            // 停止**当前轮** = 暂停目标（不是终止）：按停止的人通常是「这一轮先停下」，
+            // 不是「放弃这个目标」——所以落到可恢复的 `paused`，卡片上出现「继续」。
+            // 真正的放弃走 `POST /api/goals/:id/cancel`：那条路径先把 goal 置 `cancelled`，
+            // 本分支因而只对「轮级停止」生效（supervise 查的是活跃目标的当前轮）。
+            pause_goal(state, &mut goal, "用户停止了当前轮（目标已暂停，可继续）");
         }
         "error" => {
             goal.consecutive_errors += 1;
@@ -1492,10 +1619,11 @@ fn advance(
     clear_retry(goal);
     if goal.turns > goal.max_turns {
         let reason = format!(
-            "已达到轮数上限（{max} 轮）仍未完成目标。可提高设置中的上限后重新开启",
+            "轮次配额耗尽：已跑 {turns} 轮 / 上限 {max} 轮（目标已暂停，可继续并续期）",
+            turns = goal.turns,
             max = goal.max_turns
         );
-        finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+        pause_goal(state, goal, &reason);
         return;
     }
     // 计量在创建下一轮**之前**：本轮的 usage 已全部落库；超预算就不再开新 run。
@@ -1503,12 +1631,11 @@ fn advance(
     goal.tokens_used = tokens_used_since(&state.db, &goal.session_id, usage_since(goal));
     if goal.token_budget > 0 && goal.tokens_used >= goal.token_budget {
         let reason = format!(
-            "已达到 token 预算（已用约 {used} / 预算 {budget}）仍未完成目标。\
-             可提高设置中的预算后重新开启",
+            "token 配额耗尽：已用约 {used} / 预算 {budget}（目标已暂停，可继续并续期）",
             used = goal.tokens_used,
             budget = goal.token_budget
         );
-        finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+        pause_goal(state, goal, &reason);
         return;
     }
     // 新一轮尚未声明结局：清掉上一轮的 claim 与阻塞期报告（最终报告在 complete 时重写；
@@ -1566,21 +1693,21 @@ fn fire_retry(state: &SharedState, goal: &mut Goal) -> bool {
     // 上限检查必须在建 run 之前：它可能已经越限（等待期间用户改小了上限）。
     if goal.turns > goal.max_turns {
         let reason = format!(
-            "已达到轮数上限（{max} 轮）仍未完成目标。可提高设置中的上限后重新开启",
+            "轮次配额耗尽：已跑 {turns} 轮 / 上限 {max} 轮（目标已暂停，可继续并续期）",
+            turns = goal.turns,
             max = goal.max_turns
         );
-        finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+        pause_goal(state, goal, &reason);
         return false;
     }
     goal.tokens_used = tokens_used_since(&state.db, &goal.session_id, usage_since(goal));
     if goal.token_budget > 0 && goal.tokens_used >= goal.token_budget {
         let reason = format!(
-            "已达到 token 预算（已用约 {used} / 预算 {budget}）仍未完成目标。\
-             可提高设置中的预算后重新开启",
+            "token 配额耗尽：已用约 {used} / 预算 {budget}（目标已暂停，可继续并续期）",
             used = goal.tokens_used,
             budget = goal.token_budget
         );
-        finish_goal_state(state, goal, STATUS_FAILED, Some(&reason));
+        pause_goal(state, goal, &reason);
         return false;
     }
     goal.finish_claimed = 0;
@@ -1677,35 +1804,77 @@ pub fn fire_due_retries(state: &SharedState) -> (usize, usize) {
 /// 的设置重新快照；上一周期的终止原因 / 报告 / 结局声明 / 阻塞与失败计数一律不带入新周期。
 /// 计量起点前移到恢复时刻（`usage_since`），否则第一次推进就把旧消耗重算回来、目标立刻再判失败。
 ///
+/// **`paused` 走的是另一条路**：轮次、用量、计量起点全部保留（原地续跑）。只有
+/// 「配额耗尽而暂停」的两种在开跑前先续期（轮次上限 +`goal_resume_turns`、token 预算
+/// 重新快照并把计量起点前移）——不续期的话一恢复就又撞上同一个上限。
+///
 /// **为什么先建 run 再写行**：反过来的话，建 run 失败（会话忙）时 goal 行已经成了 active
 /// 却没有轮在跑——目标卡死且要人工介入。先建 run 则失败时 goal 一行未改，用户可稍后重试。
 /// 写行失败时把刚建的 run 标 cancelled（与 [`start_with_budget`] 防幽灵 run 同一手法）。
-fn resume(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
+fn resume(state: &SharedState, goal_id: &str, note: Option<&str>) -> anyhow::Result<Goal> {
     let mut goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
     if goal.status == STATUS_ACTIVE {
         anyhow::bail!("目标正在运行中（第 {} 轮），无需恢复", goal.turns);
     }
+    if goal.status == STATUS_DRAFTING {
+        anyhow::bail!("目标正在等待草稿审批，无需恢复");
+    }
     if goal.status == STATUS_COMPLETED {
         anyhow::bail!("目标已达成，不能恢复；如需继续做新的事请开启一个新目标");
     }
-    // 库级索引（idx_goals_one_active）会挡住第二个活跃目标，但那时错误消息是底层 SQL 文本；
-    // 这里显式检查，给出可解释的原因（与 start 的检查同一判据）。
-    if active_for_session(&state.db, &goal.session_id).is_some() {
+    // `paused` **不占**会话活跃位（部分唯一索引只管 active/drafting），所以
+    // 「会话里已经有目标在跑」必须在这里显式挡住：否则恢复一条旧 paused 目标会造出
+    // 两个并存的目标（pi 的缺陷 #4 正是这类——连 complete 都能被拉回 active）。
+    if owning_for_session(&state.db, &goal.session_id).is_some() {
         anyhow::bail!("该会话已有进行中的长期目标；请先等待完成或停止它");
     }
-    // 上一周期的结局快照（下面会把 goal 行改写成新周期，这些值随之前移）。
+    // 上一周期的结局快照（下面会把 goal 行改写成新一轮，这些值随之前移）。
     let prev_turns = goal.turns;
     let prev_status = goal.status.clone();
     let prev_reason = goal.stop_reason.clone();
-    let max_turns = max_turns_setting(&state.db);
-    let token_budget = token_budget_setting(&state.db);
+    // 暂停 = 原地续跑（轮次不重算）；其余终态 = 新周期（轮次从 1）。
+    let resuming_paused = prev_status == STATUS_PAUSED;
+    // 配额耗尽的暂停必须先续期，否则「暂停 → 恢复 → 立刻又暂停」。
+    // 判据取**当前事实**而不是解析原因文案：轮次越限 / 预算用尽。
+    let extend_turns = resuming_paused && goal.turns > goal.max_turns;
+    let extend_tokens =
+        resuming_paused && goal.token_budget > 0 && goal.tokens_used >= goal.token_budget;
+    let max_turns = if extend_turns {
+        goal.max_turns
+            .saturating_add(resume_turns_setting(&state.db))
+    } else if resuming_paused {
+        goal.max_turns
+    } else {
+        max_turns_setting(&state.db)
+    };
+    let budget_snapshot = token_budget_setting(&state.db);
+    let token_budget = if resuming_paused {
+        // 续期：预算按恢复时刻的设置重新快照（设置未设限时保留本目标原来的预算）。
+        if extend_tokens && budget_snapshot > 0 {
+            budget_snapshot
+        } else {
+            goal.token_budget
+        }
+    } else {
+        budget_snapshot
+    };
+    // 提示词里的预算行：暂停续跑要显示**当前**已用（模型得知道还剩多少）；
+    // 重算的新周期与预算续期都从 0 起。
+    let used = if resuming_paused && !extend_tokens {
+        goal.tokens_used
+    } else {
+        0
+    };
+    let turns = if resuming_paused { goal.turns } else { 1 };
     let prompt = resume_prompt(
         &goal.objective,
+        turns,
         max_turns,
         token_budget,
         &prev_status,
         prev_reason.as_deref(),
         prev_turns,
+        used,
     );
     let mode = session_mode(&state.db, &goal.session_id);
     let run = state
@@ -1713,18 +1882,28 @@ fn resume(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
         .create_with_mode(&goal.session_id, &prompt, mode.as_deref(), None)?;
     let now = crate::clock::now_rfc3339();
     goal.status = STATUS_ACTIVE.into();
-    goal.turns = 1;
+    goal.turns = turns;
     goal.max_turns = max_turns;
+    goal.token_budget = token_budget;
     goal.consecutive_errors = 0;
     goal.current_run_id = Some(run.id.clone());
     goal.finish_claimed = 0;
     goal.finish_outcome = None;
-    goal.blocked_count = 0;
-    goal.last_blocker = None;
-    goal.report = None;
-    goal.token_budget = token_budget;
-    goal.tokens_used = 0;
-    goal.usage_since = Some(now.clone());
+    goal.paused_reason = None;
+    if resuming_paused {
+        if extend_tokens {
+            // 预算是「这一段能花多少」，不是「累计花过多少」：续期 = 重新快照 + 计量起点前移。
+            goal.tokens_used = 0;
+            goal.usage_since = Some(now.clone());
+        }
+    } else {
+        // 新周期：上一周期的计数与结论不带入（它们是「那一周期为什么结束」的答案）。
+        goal.blocked_count = 0;
+        goal.last_blocker = None;
+        goal.report = None;
+        goal.tokens_used = 0;
+        goal.usage_since = Some(now.clone());
+    }
     goal.stop_reason = None;
     goal.finished_at = None;
     // 新周期必须清空上一周期的重试排期：留着的话新目标一开启就会在卡片上
@@ -1745,6 +1924,7 @@ fn resume(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
         run = %run.id,
         prev_status = %prev_status,
         prev_turns,
+        note = note.unwrap_or("-"),
         max_turns = goal.max_turns,
         token_budget = goal.token_budget,
         "长期目标已恢复执行"
@@ -1753,21 +1933,47 @@ fn resume(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
     Ok(goal)
 }
 
-/// 停止目标：goal → cancelled + 取消当前轮 run（若有且仍在跑）。
-fn cancel(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
+/// 暂停目标（用户主动）：`active` → `paused` + 取消当前轮 run。
+///
+/// 与 [`cancel`] 的区别：那是「放弃」（`cancelled`，不可恢复），这是「先停一下」
+/// （`paused`，卡片上出现「继续」）。两者都取消当前轮 run——那一轮已经跑不完了。
+fn pause(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
     let mut goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
-    // 草稿阶段也可以停止（用户不想等审批了）——两者都占会话活跃位，都要能收回来。
-    if !matches!(goal.status.as_str(), STATUS_ACTIVE | STATUS_DRAFTING) {
-        anyhow::bail!("目标已处于终态 {}，无法停止", goal.status);
+    if goal.status != STATUS_ACTIVE {
+        anyhow::bail!(
+            "目标处于 {} 状态，无法暂停（只有进行中的目标可以暂停；要放弃请用「停止」）",
+            goal.status
+        );
     }
     if let Some(run_id) = goal.current_run_id.clone() {
         state.runs.request_cancel(&run_id);
     }
-    // 停止即放弃：等待中的重试排期必须清掉，否则到期扫描会为一个已 cancelled
-    // 的目标开新轮（它只扫 status='active'，但 `finish_goal_state` 写终态前
-    // 若落库失败就会留一个半态）。清掉是幂等的。
+    pause_goal(state, &mut goal, "用户暂停了目标");
+    Ok(goal)
+}
+
+/// 停止目标：goal → cancelled + 取消当前轮 run（若有且仍在跑）。
+fn cancel(state: &SharedState, goal_id: &str) -> anyhow::Result<Goal> {
+    let mut goal = db_get_goal(&state.db, goal_id)?.context("目标不存在")?;
+    // 草稿阶段也可以停止（用户不想等审批了）——两者都占会话活跃位，都要能收回来。
+    // `paused` 也能被停止：暂停是「先放一放」，用户随后决定放弃时得有出口
+    // （否则一条被暂停的目标只能恢复、不能丢弃）。
+    if !matches!(
+        goal.status.as_str(),
+        STATUS_ACTIVE | STATUS_DRAFTING | STATUS_PAUSED
+    ) {
+        anyhow::bail!("目标已处于终态 {}，无法停止", goal.status);
+    }
+    // **先落终态、再发取消信号**：反过来的话 run 的收尾（`supervise`）可能与这里的
+    // 写入交错——它会把「轮被取消」读成暂停并写 `paused`，覆盖掉本函数的 `cancelled`。
+    // 先写终态则 supervise 查不到活跃目标（它只认 active/drafting），两条路径不再抢同一行。
     clear_retry(&mut goal);
     finish_goal_state(state, &mut goal, STATUS_CANCELLED, Some("用户停止了目标"));
+    if let Some(run_id) = goal.current_run_id.clone() {
+        state.runs.request_cancel(&run_id);
+    }
+    // 停止即放弃：等待中的重试排期已在上面清掉（到期扫描只扫 status='active'，
+    // 留着排期会为一个已 cancelled 的目标开新轮）。
     Ok(goal)
 }
 
@@ -1867,12 +2073,11 @@ pub async fn recover_stale(state: SharedState) {
         }
         match run_status.as_deref() {
             // 比较的是 **run** 状态字面量；写入的 goal 状态走常量。
-            Some("cancelled") => finish_goal_state(
-                &state,
-                &mut goal,
-                STATUS_CANCELLED,
-                Some("用户在目标执行期间停止了任务"),
-            ),
+            // 与 `supervise` 的 cancelled 分支**同一判据**：停止当前轮 = 暂停。
+            // 两处各写一份的话，重启恢复出来的目标会比运行中停止的更「狠」（直接报废）。
+            Some("cancelled") => {
+                pause_goal(&state, &mut goal, "用户停止了当前轮（目标已暂停，可继续）")
+            }
             // run 已终态（done/error/interrupted）但 supervise 没跑过（进程在两者之间被杀）：
             // 就地补一次推进。interrupted 视同 error（带原因续跑）。
             Some(s) => {
@@ -2154,6 +2359,7 @@ pub fn router() -> Router<SharedState> {
         )
         .route("/api/goals/:id/cancel", post(cancel_handler))
         .route("/api/goals/:id/resume", post(resume_handler))
+        .route("/api/goals/:id/pause", post(pause_handler))
         .route("/api/goals/:id", patch(edit_handler).delete(delete_handler))
         // 目标草稿审批：按 **run** 寻址（与 `POST /api/runs/:id/answer` 同一手法）。
         //
@@ -2269,8 +2475,36 @@ async fn cancel_handler(
 async fn resume_handler(
     State(state): State<SharedState>,
     AxumPath(id): AxumPath<String>,
+    // 载荷可选：旧客户端只发空 body（与 `POST /api/runs/:id/undo` 同手法）。
+    body: Option<Json<ResumeGoalReq>>,
 ) -> Response {
-    match resume(&state, &id) {
+    let note = body.and_then(|Json(req)| req.note);
+    match resume(&state, &id, note.as_deref()) {
+        Ok(goal) => Json(goal).into_response(),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("目标不存在") {
+                crate::routes::error_response(StatusCode::NOT_FOUND, msg)
+            } else {
+                crate::routes::error_response(StatusCode::CONFLICT, msg)
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ResumeGoalReq {
+    /// 恢复时追加给模型的一句话（`<user_note>` 块；阶段 3 起注入新一轮提示词）。
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// 暂停端点：只有进行中的目标能暂停（终态 / 草稿 → 409；目标不存在 → 404）。
+async fn pause_handler(
+    State(state): State<SharedState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match pause(&state, &id) {
         Ok(goal) => Json(goal).into_response(),
         Err(e) => {
             let msg = format!("{e:#}");

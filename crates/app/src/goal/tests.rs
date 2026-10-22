@@ -51,6 +51,9 @@ fn mk_goal(id: &str, session_id: &str, status: &str) -> Goal {
         next_retry_at: None,
         report: None,
         stop_reason: None,
+        paused_reason: None,
+        doc_hash: None,
+        doc_drift: 0,
         created_at: crate::clock::now_rfc3339(),
         updated_at: crate::clock::now_rfc3339(),
         finished_at: None,
@@ -357,8 +360,12 @@ fn 已声明完成时supervise直接归档() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 停止**当前轮**= 暂停（可恢复），不是终止整个目标。
+///
+/// 「停止」按下去的人通常是「这一轮先停下」，不是「放弃这个目标」——判 cancelled 会把
+/// 一次暂停变成目标报废（要重开只能从头）。真正的放弃走 `cancel`（单独的路径）。
 #[test]
-fn 取消当前轮即取消整个目标() {
+fn 停止当前轮落到暂停而非终止() {
     let (state, dir) = state_and_dir("goal-sup-cancel");
     let sid = new_session(&state, ".");
     let gid = seeded_active_goal(&state, &sid, "做事", 2);
@@ -366,8 +373,22 @@ fn 取消当前轮即取消整个目标() {
     let run_id = g.current_run_id.clone().unwrap();
     supervise(&state, &sid, &run_id, "cancelled", None, None);
     let after = db_get_goal(&state.db, &gid).unwrap().unwrap();
-    assert_eq!(after.status, "cancelled");
+    assert_eq!(after.status, STATUS_PAUSED);
     assert!(after.stop_reason.is_some());
+    assert!(
+        after
+            .paused_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("停止"),
+        "暂停原因要能被 UI 单独取用：{:?}",
+        after.paused_reason
+    );
+    assert!(
+        active_for_session(&state.db, &sid).is_none(),
+        "暂停必须释放会话活跃位（否则开不了新目标）"
+    );
+    assert_eq!(after.turns, 2, "暂停不得回退轮次");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -707,7 +728,7 @@ async fn 连续多轮失败仍在重试而不是两连击判死() {
 }
 
 #[test]
-fn 超过轮数上限即判失败() {
+fn 超过轮数上限即暂停可续期() {
     let (state, dir) = state_and_dir("goal-sup-maxturns");
     let sid = new_session(&state, ".");
     // turns 已到 max：下一次推进必超限
@@ -716,8 +737,15 @@ fn 超过轮数上限即判失败() {
     let run_id = g.current_run_id.clone().unwrap();
     supervise(&state, &sid, &run_id, "done", Some("又做了一点"), None);
     let after = db_get_goal(&state.db, &gid).unwrap().unwrap();
-    assert_eq!(after.status, "failed");
-    assert!(after.stop_reason.as_deref().unwrap().contains("轮数上限"));
+    assert_eq!(
+        after.status, STATUS_PAUSED,
+        "轮次配额耗尽应判 paused（可续期）"
+    );
+    assert!(after
+        .stop_reason
+        .as_deref()
+        .unwrap()
+        .contains("轮次配额耗尽"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -804,7 +832,7 @@ fn 三支提示词头部共用同一组常量() {
         Some("上一轮做了 X"),
         None,
     );
-    let resumed = resume_prompt("目标 A", 8, 0, STATUS_FAILED, Some("编译不过"), 2);
+    let resumed = resume_prompt("目标 A", 1, 8, 0, STATUS_FAILED, Some("编译不过"), 2, 0);
     for (label, p) in [("首轮", &first), ("续跑", &cont), ("恢复", &resumed)] {
         assert!(
             p.starts_with(PROMPT_TITLE_PREFIX),
@@ -904,7 +932,7 @@ fn 回填goal轮提示词的kind且不误伤用户消息() {
         Some("上一轮做了 X"),
         None,
     );
-    let real_resume = resume_prompt("修好登录", 50, 0, STATUS_FAILED, Some("原因"), 2);
+    let real_resume = resume_prompt("修好登录", 1, 50, 0, STATUS_FAILED, Some("原因"), 2, 0);
     let mimicked = "【长期目标 · 我自己写的标题，后面没有那个标记】";
     let ordinary = "帮我把 src/a.rs 里的 X 改成 Y";
 
@@ -1013,7 +1041,7 @@ fn 首轮与续跑提示都含目标且不再有完成标准段() {
             Some("已完成 A"),
             None,
         ),
-        resume_prompt("修好登录", 8, 0, STATUS_FAILED, Some("编译不过"), 2),
+        resume_prompt("修好登录", 1, 8, 0, STATUS_FAILED, Some("编译不过"), 2, 0),
     ] {
         assert!(
             !p.contains("# 完成标准"),
@@ -1066,7 +1094,7 @@ fn 三支提示词共享同一套行为规则() {
         ),
         (
             "恢复",
-            resume_prompt("修好登录", 8, 0, STATUS_FAILED, Some("编译不过"), 2),
+            resume_prompt("修好登录", 1, 8, 0, STATUS_FAILED, Some("编译不过"), 2, 0),
         ),
     ];
     // 每条都必须出现在三支里。这些是「跨轮可接续」与「有界终止」的全部依据，
@@ -1540,10 +1568,14 @@ fn blocked发生在最后一轮时遵守轮数上限不额外续跑() {
         supervise(&state, &sid, &run.id, "done", None, None);
         let after = db_get_goal(&state.db, "g-last").unwrap().unwrap();
         assert_eq!(
-            after.status, STATUS_FAILED,
-            "最后一轮 blocked 未达三连，仍受轮数上限约束，必须 failed 而非续跑"
+            after.status, STATUS_PAUSED,
+            "最后一轮 blocked 未达三连，仍受轮数上限约束，必须 paused（可续期）而非续跑"
         );
-        assert!(after.stop_reason.as_deref().unwrap().contains("轮数上限"));
+        assert!(after
+            .stop_reason
+            .as_deref()
+            .unwrap()
+            .contains("轮次配额耗尽"));
         assert_eq!(after.turns, 3, "轮数照常自增后才判超限");
         assert_eq!(
             after.current_run_id.as_deref(),
@@ -1554,10 +1586,11 @@ fn blocked发生在最后一轮时遵守轮数上限不额外续跑() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 回归护栏：blocked 续跑与正常推进走同一个 advance，token 预算耗尽时必须判 failed，
-/// 不允许借「报告阻塞、要求换做法续跑」绕过预算再开一轮。
+/// 回归护栏：blocked 续跑与正常推进走同一个 advance，token 预算耗尽时必须判 paused
+/// （配额耗尽是可续期的停顿，不是「做不成」），不允许借「报告阻塞、要求换做法续跑」
+/// 绕过预算再开一轮。
 #[test]
-fn blocked续跑时预算耗尽判失败而非绕过预算() {
+fn blocked续跑时预算耗尽判暂停而非绕过预算() {
     let (state, dir) = state_and_dir("goal-blk-budget");
     let sid = new_session(&state, ".");
     scoped(|| {
@@ -1592,10 +1625,14 @@ fn blocked续跑时预算耗尽判失败而非绕过预算() {
         supervise(&state, &sid, &run.id, "done", None, None);
         let after = db_get_goal(&state.db, "g-bbudget").unwrap().unwrap();
         assert_eq!(
-            after.status, STATUS_FAILED,
-            "blocked 续跑同样受预算约束，超预算必须 failed"
+            after.status, STATUS_PAUSED,
+            "blocked 续跑同样受预算约束，超预算必须 paused（可续期）"
         );
-        assert!(after.stop_reason.as_deref().unwrap().contains("token 预算"));
+        assert!(after
+            .stop_reason
+            .as_deref()
+            .unwrap()
+            .contains("token 配额耗尽"));
         assert_eq!(after.tokens_used, 120);
         assert_eq!(
             after.current_run_id.as_deref(),
@@ -1889,8 +1926,12 @@ fn token预算耗尽时不再续跑() {
             .unwrap();
         supervise(&state, &sid, &run_id, "done", Some("做了一点"), None);
         let after = db_get_goal(&state.db, &goal.id).unwrap().unwrap();
-        assert_eq!(after.status, STATUS_FAILED, "预算耗尽应判 failed");
-        assert!(after.stop_reason.as_deref().unwrap().contains("token 预算"));
+        assert_eq!(after.status, STATUS_PAUSED, "预算耗尽应判 paused（可续期）");
+        assert!(after
+            .stop_reason
+            .as_deref()
+            .unwrap()
+            .contains("token 配额耗尽"));
         assert_eq!(after.tokens_used, 120, "用量要落 goal 行");
         // 不得再建新 run
         assert_eq!(after.current_run_id.as_deref(), Some(run_id.as_str()));
@@ -1944,8 +1985,8 @@ fn token预算计量含同期子代理消耗() {
         let after = db_get_goal(&state.db, &goal.id).unwrap().unwrap();
         assert_eq!(after.tokens_used, 120, "主会话+子代理合计 40+80");
         assert_eq!(
-            after.status, STATUS_FAILED,
-            "含子代理后超预算，必须判 failed"
+            after.status, STATUS_PAUSED,
+            "含子代理后超预算，必须判 paused（可续期）"
         );
     });
     let _ = std::fs::remove_dir_all(&dir);
@@ -2075,6 +2116,9 @@ fn goal旧版表自动补齐新列且默认值正确() {
     assert_eq!(g.token_budget, 0);
     assert_eq!(g.tokens_used, 0);
     assert_eq!(g.usage_since, None, "旧库新列必须可空读出（恢复过才有值）");
+    assert_eq!(g.paused_reason, None, "旧库暂停原因必须可空读出");
+    assert_eq!(g.doc_hash, None, "旧库文档指纹必须可空读出");
+    assert_eq!(g.doc_drift, 0, "旧库漂移标记默认 0（未检测即无漂移）");
 
     // 迁移后全量回写必须工作（新列一并 UPDATE，不报「列不存在」）
     let mut g = g;
@@ -2082,12 +2126,18 @@ fn goal旧版表自动补齐新列且默认值正确() {
     g.tokens_used = 12;
     g.blocked_count = 1;
     g.last_blocker = Some("旧库阻塞".into());
+    g.paused_reason = Some("用户停止了当前轮".into());
+    g.doc_hash = Some("abc123".into());
+    g.doc_drift = 1;
     db_save_goal(&state.db, &g).unwrap();
     let back = db_get_goal(&state.db, "old1").unwrap().unwrap();
     assert_eq!(back.token_budget, 5000);
     assert_eq!(back.tokens_used, 12);
     assert_eq!(back.blocked_count, 1);
     assert_eq!(back.last_blocker.as_deref(), Some("旧库阻塞"));
+    assert_eq!(back.paused_reason.as_deref(), Some("用户停止了当前轮"));
+    assert_eq!(back.doc_hash.as_deref(), Some("abc123"));
+    assert_eq!(back.doc_drift, 1);
     assert_eq!(
         back.usage_since, None,
         "回写后未恢复过的目标仍回落 created_at"
@@ -2226,7 +2276,7 @@ fn 恢复未达成终态的目标重算并开新轮() {
     for status in [STATUS_CANCELLED, STATUS_FAILED, STATUS_BLOCKED] {
         let gid = insert_terminal_goal(&state, &sid, &format!("g-{status}"), status);
         let before = db_get_goal(&state.db, &gid).unwrap().unwrap();
-        let updated = scoped(|| resume(&state, &gid).unwrap());
+        let updated = scoped(|| resume(&state, &gid, None).unwrap());
         // 重算：轮数从 1、用量清零、计量起点前移
         assert_eq!(
             updated.status, STATUS_ACTIVE,
@@ -2281,7 +2331,7 @@ fn 恢复后用量计量自恢复时刻起算() {
     let sid = new_session(&state, ".");
     state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
     scoped(|| {
-        // 第一周期：首轮产生 120 tokens → supervise 判预算耗尽 failed
+        // 第一周期：首轮产生 120 tokens → supervise 判预算耗尽 paused（额度可再加）
         let goal = as_active(
             &state,
             &start_with_budget(&state, &sid, "做事", None, None, None).unwrap(),
@@ -2302,11 +2352,11 @@ fn 恢复后用量计量自恢复时刻起算() {
             .unwrap();
         supervise(&state, &sid, &run_id, "done", None, None);
         let failed = db_get_goal(&state.db, &goal.id).unwrap().unwrap();
-        assert_eq!(failed.status, STATUS_FAILED);
+        assert_eq!(failed.status, STATUS_PAUSED);
         assert_eq!(failed.tokens_used, 120);
 
-        // 恢复：用量清零、起点前移
-        let resumed = resume(&state, &goal.id).unwrap();
+        // 恢复（配额耗尽的暂停要续期）：用量清零、起点前移
+        let resumed = resume(&state, &goal.id, None).unwrap();
         assert_eq!(resumed.tokens_used, 0);
         assert_eq!(resumed.token_budget, 100, "预算按恢复时刻设置重新快照");
 
@@ -2344,7 +2394,7 @@ fn 恢复的拒绝路径都不留副作用() {
     let (state, dir) = state_and_dir("goal-resume-reject");
     let sid = new_session(&state, ".");
     // ① 不存在
-    let e = format!("{:#}", resume(&state, "missing").unwrap_err());
+    let e = format!("{:#}", resume(&state, "missing", None).unwrap_err());
     assert!(
         e.contains("目标不存在"),
         "不存在要报「目标不存在」（handler 据此回 404）：{e}"
@@ -2352,7 +2402,7 @@ fn 恢复的拒绝路径都不留副作用() {
     // ② 进行中：不建新 run
     let gid_active = insert_goal(&state, &sid, "g-active", STATUS_ACTIVE);
     let running_before = db_get_goal(&state.db, &gid_active).unwrap().unwrap();
-    let e = format!("{:#}", resume(&state, &gid_active).unwrap_err());
+    let e = format!("{:#}", resume(&state, &gid_active, None).unwrap_err());
     assert!(e.contains("正在运行"), "进行中要说明无需恢复：{e}");
     let running_after = db_get_goal(&state.db, &gid_active).unwrap().unwrap();
     assert_eq!(
@@ -2364,15 +2414,21 @@ fn 恢复的拒绝路径都不留副作用() {
     // ③ 已达成（把 active 那条删掉，以免它先触发 ④ 的判据）
     remove(&state, &gid_active).unwrap();
     let gid_done = insert_goal(&state, &sid, "g-done", STATUS_COMPLETED);
-    let e = format!("{:#}", resume(&state, &gid_done).unwrap_err());
+    let e = format!("{:#}", resume(&state, &gid_done, None).unwrap_err());
     assert!(e.contains("已达成"), "已达成不得恢复：{e}");
+    // 带补充要求也一样：note 是「恢复后怎么做的输入」，不是绕开终态判定的后门
+    let e = format!(
+        "{:#}",
+        resume(&state, &gid_done, Some("再补一件事")).unwrap_err()
+    );
+    assert!(e.contains("已达成"), "已达成带 note 也不得恢复：{e}");
     let done = db_get_goal(&state.db, &gid_done).unwrap().unwrap();
     assert_eq!(done.status, STATUS_COMPLETED, "失败不得改状态");
     // ④ 同会话已有另一个进行中的目标：cancelled 目标要恢复时被拦
     let gid_term = insert_terminal_goal(&state, &sid, "g-cancelled", STATUS_CANCELLED);
     let gid_active2 = insert_goal(&state, &sid, "g-active2", STATUS_ACTIVE);
     let term_before = db_get_goal(&state.db, &gid_term).unwrap().unwrap();
-    let e = format!("{:#}", resume(&state, &gid_term).unwrap_err());
+    let e = format!("{:#}", resume(&state, &gid_term, None).unwrap_err());
     assert!(
         e.contains("已有进行中的长期目标"),
         "要给出可解释的原因（而不是底层唯一索引报错）：{e}"
@@ -2395,7 +2451,7 @@ fn 恢复时会话忙则报错且目标行不动() {
     scoped(|| {
         // 会话里留一条 pending run（用户刚发了一个普通任务）→ 恢复必须失败
         let _run = state.runs.create(&sid, "普通任务").unwrap();
-        let e = format!("{:#}", resume(&state, &gid).unwrap_err());
+        let e = format!("{:#}", resume(&state, &gid, None).unwrap_err());
         assert!(!e.is_empty(), "会话忙必须给出可读错误");
     });
     let after = db_get_goal(&state.db, &gid).unwrap().unwrap();
@@ -2431,7 +2487,7 @@ fn 恢复轮的提示词带上周期结局且要求不重复劳动() {
                 g.stop_reason = Some(reason.to_string());
                 db_save_goal(&state.db, &g).unwrap();
             }
-            let updated = resume(&state, &gid).unwrap();
+            let updated = resume(&state, &gid, None).unwrap();
             let run = state
                 .db
                 .get_run(updated.current_run_id.as_deref().unwrap())
@@ -2473,5 +2529,186 @@ fn 恢复轮的提示词带上周期结局且要求不重复劳动() {
             fresh_run.user_content
         );
     });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 暂停 / 恢复（`paused`：可恢复的中断态）
+// ---------------------------------------------------------------------------
+
+/// 暂停 → 恢复是**原地续跑**：轮次、用量、计量起点都不重算。
+///
+/// 与其余终态的恢复（轮数从 1、用量清零、起点前移）是两条路径——混在一起会把
+/// 「上一轮做到哪了」这个信息在恢复时丢掉：模型看到「第 1 轮」就会从头重做。
+#[test]
+fn 暂停后恢复是原地续跑轮次与用量都不重算() {
+    let (state, dir) = state_and_dir("goal-paused-inplace");
+    let sid = new_session(&state, ".");
+    let gid = seeded_active_goal(&state, &sid, "做事", 3);
+    // 目标行上先留下「已经跑过」的事实：第 3 轮、已用 40、计量起点已设
+    {
+        let mut g = db_get_goal(&state.db, &gid).unwrap().unwrap();
+        g.tokens_used = 40;
+        g.usage_since = Some("2026-10-01T00:00:00+08:00".into());
+        db_save_goal(&state.db, &g).unwrap();
+    }
+    let g = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    let run_id = g.current_run_id.clone().unwrap();
+    supervise(&state, &sid, &run_id, "cancelled", None, None);
+    let paused = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(paused.status, STATUS_PAUSED);
+    assert!(paused.paused_reason.is_some(), "暂停原因要能单独取用");
+
+    let resumed = scoped(|| resume(&state, &gid, None).unwrap());
+    assert_eq!(resumed.status, STATUS_ACTIVE);
+    assert_eq!(resumed.turns, 3, "暂停的恢复是原地续跑，轮次不得回到 1");
+    assert_eq!(resumed.tokens_used, 40, "用量不得清零（这一周期没重开）");
+    assert_eq!(
+        resumed.usage_since.as_deref(),
+        Some("2026-10-01T00:00:00+08:00"),
+        "计量起点不得前移（否则已花的额度被免掉）"
+    );
+    assert_eq!(resumed.paused_reason, None, "恢复后不再是暂停态");
+    assert_ne!(
+        resumed.current_run_id.as_deref(),
+        Some(run_id.as_str()),
+        "恢复必须开一条新的 run"
+    );
+    // 提示词口径：说的是「继续暂停的目标 / 第 3 轮」，不是「新周期 / 第 1 轮」
+    let run = state
+        .db
+        .get_run(resumed.current_run_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        run.user_content.contains("继续暂停的目标"),
+        "恢复轮的标题必须是「继续暂停的目标」：{}",
+        run.user_content
+    );
+    assert!(
+        run.user_content.contains("第 3 轮"),
+        "轮次口径必须与被中断的那一轮一致：{}",
+        run.user_content
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 主动暂停（`POST /api/goals/:id/pause`）：只有进行中的目标能暂停，且要取消当前轮。
+#[test]
+fn 主动暂停目标且只有进行中的目标可暂停() {
+    let (state, dir) = state_and_dir("goal-pause-route");
+    let sid = new_session(&state, ".");
+    let gid = seeded_active_goal(&state, &sid, "做事", 2);
+    let paused = pause(&state, &gid).unwrap();
+    assert_eq!(paused.status, STATUS_PAUSED);
+    assert_eq!(paused.paused_reason.as_deref(), Some("用户暂停了目标"));
+    assert!(
+        active_for_session(&state.db, &sid).is_none(),
+        "暂停必须释放会话活跃位"
+    );
+    let saved = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(saved.status, STATUS_PAUSED, "落库事实与返回值一致");
+    assert_eq!(saved.paused_reason.as_deref(), Some("用户暂停了目标"));
+    // 已暂停的不能再暂停（要放弃走「停止」，不是「暂停」）
+    let e = format!("{:#}", pause(&state, &gid).unwrap_err());
+    assert!(e.contains("无法暂停"), "已暂停不得再暂停：{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 轮次配额耗尽的暂停，恢复时必须**续期**（上限 +`goal_resume_turns`）：
+/// 不续期的话「暂停 → 恢复 → 立刻又暂停」，用户永远推不动。
+#[test]
+fn 轮次配额耗尽暂停后恢复会续期() {
+    let (state, dir) = state_and_dir("goal-paused-turns");
+    let sid = new_session(&state, ".");
+    state.db.set_setting(SETTING_RESUME_TURNS, "7").unwrap();
+    // turns(5) == max_turns(5)：下一次推进必超限
+    let gid = seeded_active_goal(&state, &sid, "做事", 5);
+    let g = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    let run_id = g.current_run_id.clone().unwrap();
+    supervise(&state, &sid, &run_id, "done", Some("又做了一点"), None);
+    let paused = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(paused.status, STATUS_PAUSED, "轮次配额耗尽应 paused");
+    assert_eq!(paused.turns, 6, "推进照常自增后才判超限");
+    assert_eq!(paused.max_turns, 5, "暂停时不得偷偷改上限");
+
+    let resumed = scoped(|| resume(&state, &gid, None).unwrap());
+    assert_eq!(resumed.status, STATUS_ACTIVE);
+    assert_eq!(resumed.max_turns, 12, "上限必须 +goal_resume_turns（5+7）");
+    assert_eq!(resumed.turns, 6, "轮次保留（原地续跑，不回到 1）");
+    assert_eq!(resumed.paused_reason, None);
+    let saved = db_get_goal(&state.db, &gid).unwrap().unwrap();
+    assert_eq!(saved.max_turns, 12, "续期要落库");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// token 配额耗尽的暂停，恢复时续期的是**预算**：按恢复时刻的设置重新快照 +
+/// 计量起点前移（预算是「这一段能花多少」，不是「累计花过多少」）。
+#[test]
+fn token配额耗尽暂停后恢复会续期预算() {
+    let (state, dir) = state_and_dir("goal-paused-tokens");
+    let sid = new_session(&state, ".");
+    state.db.set_setting(SETTING_TOKEN_BUDGET, "100").unwrap();
+    scoped(|| {
+        let goal = as_active(
+            &state,
+            &start_with_budget(&state, &sid, "做事", None, None, None).unwrap(),
+        );
+        assert_eq!(goal.token_budget, 100);
+        let run_id = goal.current_run_id.clone().unwrap();
+        state.db.update_run_status(&run_id, "running").unwrap();
+        state.db.finish_run_or_log(&run_id, "done", None);
+        let now = crate::clock::now_rfc3339();
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO messages(session_id, role, content, total_tokens, created_at) \
+                 VALUES(?1,'assistant','本轮回复',120,?2)",
+                rusqlite::params![sid, now],
+            )
+            .unwrap();
+        supervise(&state, &sid, &run_id, "done", Some("做了一点"), None);
+        let paused = db_get_goal(&state.db, &goal.id).unwrap().unwrap();
+        assert_eq!(paused.status, STATUS_PAUSED, "预算耗尽应 paused（可续期）");
+        assert_eq!(paused.tokens_used, 120);
+
+        let resumed = resume(&state, &goal.id, None).unwrap();
+        assert_eq!(resumed.status, STATUS_ACTIVE);
+        assert_eq!(resumed.token_budget, 100, "预算按恢复时刻的设置重新快照");
+        assert_eq!(resumed.tokens_used, 0, "续期 = 计量起点前移、已用清零");
+        assert!(resumed.usage_since.is_some(), "续期必须前移计量起点");
+        assert_eq!(resumed.turns, 2, "轮次保留（原地续跑）");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `paused` **不占**会话活跃位（部分唯一索引只管 active/drafting），因此恢复必须在
+/// 代码里显式挡住「会话里已经有目标在跑」——否则一条旧暂停目标被恢复后会与进行中的
+/// 目标并存（pi 缺陷 #4 正是这类双活跃）。
+#[test]
+fn 会话已有活跃目标时恢复暂停目标被拒() {
+    let (state, dir) = state_and_dir("goal-paused-busy");
+    let sid = new_session(&state, ".");
+    let gid_paused = insert_goal(&state, &sid, "g-paused", STATUS_PAUSED);
+    let gid_active = insert_goal(&state, &sid, "g-active", STATUS_ACTIVE);
+    {
+        let mut g = db_get_goal(&state.db, &gid_paused).unwrap().unwrap();
+        g.paused_reason = Some("用户停止了当前轮".into());
+        db_save_goal(&state.db, &g).unwrap();
+    }
+    let before = db_get_goal(&state.db, &gid_paused).unwrap().unwrap();
+    let e = format!("{:#}", resume(&state, &gid_paused, None).unwrap_err());
+    assert!(
+        e.contains("已有进行中的长期目标"),
+        "要给出可解释的原因（不是底层唯一索引报错）：{e}"
+    );
+    let after = db_get_goal(&state.db, &gid_paused).unwrap().unwrap();
+    assert_eq!(after.status, STATUS_PAUSED, "被拒后不得改状态");
+    assert_eq!(after.turns, before.turns);
+    assert_eq!(after.current_run_id, before.current_run_id);
+    assert_eq!(after.usage_since, None, "被拒不得写入计量起点");
+    let _ = gid_active;
     let _ = std::fs::remove_dir_all(&dir);
 }

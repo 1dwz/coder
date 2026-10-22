@@ -16,6 +16,7 @@ import {
   goalStatusLabel,
   isGoalActive,
   isGoalTerminal,
+  isGoalResumable,
 } from './goalCard.js'
 import {
   TOOL_NAME as GOAL_DRAFT_TOOL,
@@ -55,14 +56,14 @@ function backendDtoFields() {
   return new Set(fields)
 }
 
-t('后端六个状态常量与前端 GOAL_STATUS 同集合、同字面量', () => {  const be = backendStatuses()
+t('后端状态常量与前端 GOAL_STATUS 同集合、同字面量', () => {  const be = backendStatuses()
   const beValues = [...be.values()].sort()
   const feValues = Object.values(GOAL_STATUS).sort()
   assert.deepStrictEqual(feValues, beValues, '状态集合或字面量漂移（后端改名 / 前端漏改）')
   // 键名语义也要对得上
   assert.deepStrictEqual(
     [...be.keys()].sort(),
-    ['ACTIVE', 'BLOCKED', 'CANCELLED', 'COMPLETED', 'DRAFTING', 'FAILED'],
+    ['ACTIVE', 'BLOCKED', 'CANCELLED', 'COMPLETED', 'DRAFTING', 'FAILED', 'PAUSED'],
   )
 })
 
@@ -78,10 +79,13 @@ t('每个后端状态都有真实中文标签，且终态/活性判据完整覆�
   // 用户只能等 180 秒自动批准或刷新页面。但它**不是终态**。
   assert.equal(isGoalActive({ status: GOAL_STATUS.drafting }), true, '草稿阶段必须有停止入口')
   assert.equal(isGoalTerminal({ status: GOAL_STATUS.drafting }), false, '草稿阶段不是终态')
-  for (const terminal of [GOAL_STATUS.completed, GOAL_STATUS.failed, GOAL_STATUS.cancelled, GOAL_STATUS.blocked]) {
+  for (const terminal of [GOAL_STATUS.completed, GOAL_STATUS.failed, GOAL_STATUS.cancelled, GOAL_STATUS.blocked, GOAL_STATUS.paused]) {
     assert.equal(isGoalTerminal({ status: terminal }), true, `${terminal} 必须是终态`)
     assert.equal(isGoalActive({ status: terminal }), false)
   }
+  // `paused` 与其余终态的差别：它是**可恢复**的（后端保留轮次与用量原地续跑）
+  assert.equal(isGoalResumable({ status: GOAL_STATUS.paused }), true, 'paused 必须有恢复入口')
+  assert.equal(isGoalResumable({ status: GOAL_STATUS.completed }), false, '已达成不可恢复')
 })
 
 t('工具名与后端 goal::TOOL_NAME 逐字一致', () => {

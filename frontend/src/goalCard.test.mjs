@@ -34,7 +34,7 @@ t('工具名与状态字面量是前后端契约', () => {
   // 字面量必须逐字等于后端 `goals.status` 的取值
   assert.deepEqual(GOAL_STATUS, {
     active: 'active', completed: 'completed', failed: 'failed', cancelled: 'cancelled',
-    blocked: 'blocked', drafting: 'drafting',
+    blocked: 'blocked', drafting: 'drafting', paused: 'paused',
   })
 })
 

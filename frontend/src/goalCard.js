@@ -1,7 +1,8 @@
 // 长期目标（goal）卡片的数据层：状态判定、进度文案、纯函数（可直接 node 单测）。
 //
 // 契约来源是后端 `crates/app/src/goal/mod.rs`：
-//   - 状态字面量：`drafting` / `active` / `completed` / `failed` / `cancelled` / `blocked`
+//   - 状态字面量：`drafting` / `active` / `completed` / `failed` / `cancelled` /
+//     `blocked` / `paused`
 //   - 记录字段：`id` / `session_id` / `objective` / `raw_request` / `status` / `turns` /
 //     `max_turns` / `current_run_id` / `report` / `stop_reason` / `finished_at`
 // 双方各有测试钉住这些字面量（后端 `工具定义声明完成语义与HTML契约` / 前端 `goalCard.test.mjs`）。
@@ -28,6 +29,13 @@ export const GOAL_STATUS = {
   /// 它**占会话活跃位**（与 active 互斥，库级部分唯一索引管着），但不推进目标本身——
   /// 因此「有活性」为真、「是终态」为假，而进度文案与提示音判据都不该按 active 处理。
   drafting: 'drafting',
+  /// **暂停**（2026-10-22）：可恢复的中断态——停止当前轮、或轮次 / token 配额耗尽
+  /// 都会落到这里（后端 `goal::pause_goal`）。
+  ///
+  /// 与 `cancelled` 的差别：那是「放弃」，这是「先停一下」，所以卡片上要有「继续」。
+  /// 它**不占会话活跃位**（后端部分唯一索引只管 active/drafting），因此 `isGoalActive`
+  /// 必须为假——否则目标条只给「停止目标」而没有恢复入口。
+  paused: 'paused',
 }
 
 /// 是否为进行中的目标（决定是否有「停止目标」按钮 / 是否显示进度）。
@@ -49,11 +57,15 @@ export function isGoalDrafting(goal) {
 /// 「已达成」（completed）不是可恢复状态——它是目标的正常终点，不是中途停下；
 /// 想要接着做别的事应当开启新目标。与后端 `goal::resume` 的拒绝判据同一语义
 /// （**唯一来源**在这里，渲染层不得再写内联条件）。
+///
+/// `paused` 是恢复入口的**主要**用途（停止当前轮 / 配额耗尽都落到这里），
+/// 且它是唯一「原地续跑」的分支（后端保留轮次与用量，不重开周期）。
 export function isGoalResumable(goal) {
   return !!goal && [
     GOAL_STATUS.cancelled,
     GOAL_STATUS.failed,
     GOAL_STATUS.blocked,
+    GOAL_STATUS.paused,
   ].includes(goal.status)
 }
 
@@ -97,6 +109,7 @@ export function isGoalTerminal(goal) {
     GOAL_STATUS.failed,
     GOAL_STATUS.cancelled,
     GOAL_STATUS.blocked,
+    GOAL_STATUS.paused,
   ].includes(goal.status)
 }
 
@@ -109,6 +122,7 @@ export function goalStatusLabel(status) {
     case GOAL_STATUS.failed: return '失败'
     case GOAL_STATUS.cancelled: return '已停止'
     case GOAL_STATUS.blocked: return '已受阻'
+    case GOAL_STATUS.paused: return '已暂停'
     default: return '未知'
   }
 }
@@ -122,6 +136,7 @@ export function goalHeading(status) {
     case GOAL_STATUS.failed: return '未达成的目标'
     case GOAL_STATUS.cancelled: return '已停止的目标'
     case GOAL_STATUS.blocked: return '受阻的目标'
+    case GOAL_STATUS.paused: return '已暂停的目标'
     default: return '目标'
   }
 }
