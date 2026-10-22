@@ -13,7 +13,7 @@ import { parseJson, fmtDuration } from './format.js'
 import { unwrapCodeFence, isSuccessfulFinish, isTruncatedHtml, truncatedOf } from './finishCard.js'
 import { parseExternalToolName } from './blocks.js'
 import { CodeBlock, Markdown } from './markdown.jsx'
-import { answerAsk, reviewGoalDraft, getActiveRun, subscribeRun } from './api.js'
+import { answerAsk, reviewGoalDraft, getActiveRun, subscribeRun, getSubagentsStatus, cancelSubagents } from './api.js'
 import {
   EMPTY_ACTIVITY, ACTIVITY_PREVIEW_CHARS, isActivityEvent,
   reduceActivity, activityToolLabel, activityResultText, activityFailed,
@@ -56,6 +56,9 @@ const TOOL_META = {
   use_command: { label: '加载流程指引', icon: 'file', kind: 'name', key: 'name', prefix: '命令' },
   mcp_reconnect: { label: '连接 MCP server', icon: 'tool', kind: 'name', key: 'server', prefix: 'server' },
   spawn_subagent: { label: '派发子代理', icon: 'tool', kind: 'subagent' },
+  subagents_status: { label: '查询后台子代理', icon: 'tool', kind: undefined, key: 'batch_id' },
+  subagents_wait: { label: '等待后台子代理', icon: 'clock', kind: undefined, key: 'batch_id' },
+  subagents_cancel: { label: '取消后台子代理', icon: 'wrench', kind: undefined, key: 'batch_id' },
   update_plan: { label: '更新任务计划', icon: 'tool', kind: 'plan' },
   // `kind: 'finish'` 而非 `'name'`：summary 现在是**整篇 HTML 结论**，
   // 塞进行内 `meta`（等宽小字 + 省略号）只会显示成一串标签源码。
@@ -263,8 +266,9 @@ function SubagentTaskCard({ task, result, progress, running, index }) {
   const statusLabel = isRunning
     ? (items.length ? `执行中 · 已调用 ${items.length} 个工具${runningCount ? `（${runningCount} 个进行中）` : ''}` : '已派发，等待执行')
     : ''
+  const depth = Math.max(1, Number(result?.depth) || 1)
   return (
-    <div className={`subagent-task-card ${status}`}>
+    <div className={`subagent-task-card ${status}`} style={{ marginLeft: Math.min(24, (depth - 1) * 12) }}>
       <div className="subagent-task-head" onClick={() => setOpen((v) => !v)}>
         <span className="subagent-task-person">♙</span>
         <span className="subagent-task-title">{title}</span>
@@ -402,7 +406,43 @@ function truncateForCard(text) {
 
 export function SubagentTasks({ msg, args, res, progress = [] }) {
   const tasks = Array.isArray(args.tasks) ? args.tasks : []
-  const results = Array.isArray(res?.results) ? res.results : []
+  const backgroundBatch = res?.background && res?.batch_id ? String(res.batch_id) : ''
+  const [liveRuns, setLiveRuns] = useState(null)
+  const [pollError, setPollError] = useState('')
+  const [cancelling, setCancelling] = useState(false)
+
+  // 后台批次在父轮结束后仍在跑：组件必须自己轮询，不能依赖 `msg.running`（它已变 false）。
+  // 终态后停止定时器；失败时退避重试，且把「读不到」如实显示出来（不假装仍在运行）。
+  useEffect(() => {
+    if (!backgroundBatch) return undefined
+    let alive = true
+    let timer = null
+    const tick = async () => {
+      try {
+        const out = await getSubagentsStatus(backgroundBatch)
+        if (!alive) return
+        const runs = Array.isArray(out?.runs) ? out.runs : []
+        setLiveRuns(runs)
+        setPollError('')
+        // 空集不算终态：后台任务刚派发时 run 行可能还没插入，直接当「已结束」
+        // 会让卡片停在「后台运行中」却再也不会刷新。等第一行出现后再判终态。
+        const terminal = runs.length > 0
+          && runs.every((r) => ['done', 'failed', 'cancelled'].includes(r?.status))
+        if (!terminal) timer = setTimeout(tick, 1500)
+      } catch (e) {
+        if (!alive) return
+        setPollError(String(e?.message || e || '读取失败'))
+        timer = setTimeout(tick, 4000)
+      }
+    }
+    tick()
+    return () => { alive = false; if (timer) clearTimeout(timer) }
+  }, [backgroundBatch])
+
+  const results = liveRuns ?? (Array.isArray(res?.results) ? res.results : [])
+  const backgroundTerminal = liveRuns !== null && liveRuns.length > 0
+    && liveRuns.every((r) => ['done', 'failed', 'cancelled'].includes(r?.status))
+  const backgroundRunning = !!backgroundBatch && !backgroundTerminal
   const resultsByIndex = new Map(results.map((r, i) => [Number.isInteger(r?.task_index) ? r.task_index : i, r]))
   // 进度块按 `task_index` 配对（后端随 Start/Done 事件下发）：`name` 可能重复
   // （模型常给两个子任务起同名），按名字配对会把两张卡串成一张——同一个进度块
@@ -417,12 +457,32 @@ export function SubagentTasks({ msg, args, res, progress = [] }) {
     const name = p?.data?.name || p?.name
     if (name && !progressByName.has(name)) progressByName.set(name, p)
   })
+  const cancelBatch = async () => {
+    if (!backgroundBatch || cancelling) return
+    setCancelling(true)
+    try {
+      await cancelSubagents(backgroundBatch)
+    } catch (e) {
+      setPollError(String(e?.message || e || '取消失败'))
+    } finally {
+      setCancelling(false)
+    }
+  }
   return <div className="subagent-task-list">
-    {res?.background && (
-      <div className="subagent-task-status notice">
-        已后台派发（batch <code>{res.batch_id || '?'}</code>）；用 subagents_status / subagents_wait 查询结果
+    {backgroundBatch && (
+      <div className="subagent-batch-head">
+        <span className="subagent-batch-label">批次 <code>{backgroundBatch}</code></span>
+        <span className={backgroundRunning ? 'subagent-batch-state running' : 'subagent-batch-state'}>
+          {backgroundRunning ? '后台运行中' : (liveRuns === null ? '后台运行中' : '已结束')}
+        </span>
+        {backgroundRunning && (
+          <button type="button" className="subagent-batch-cancel" disabled={cancelling} onClick={cancelBatch}>
+            {cancelling ? '取消中…' : '取消批次'}
+          </button>
+        )}
       </div>
     )}
+    {pollError && <div className="subagent-task-status notice">状态读取失败：{pollError}（会自动重试）</div>}
     {tasks.map((task, i) => {
       const progressItem = progressByIndex.get(i) || progressByName.get(task?.name)
       return <SubagentTaskCard
@@ -430,7 +490,7 @@ export function SubagentTasks({ msg, args, res, progress = [] }) {
         task={task}
         result={resultsByIndex.get(i)}
         progress={progressItem}
-        running={msg.running}
+        running={msg.running || backgroundRunning}
         index={i}
       />
     })}

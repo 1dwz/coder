@@ -1685,7 +1685,7 @@ async fn execute_tool_round(
                             let sink2 = sink_for_forward;
                             while let Some(ev) = ev_rx.recv().await {
                                 let ce = match ev {
-                                    crate::subagent::SubagentEvent::Start { run_id, task_index, name, description, agent, agent_explicit, warnings, task, session_id } => {
+                                    crate::subagent::SubagentEvent::Start { run_id, task_index, name, description, agent, agent_explicit, warnings, task, session_id, batch_id, depth } => {
                                         let legacy = ChatEvent::SubagentStart {
                                             run_id: run_id.clone(),
                                             task_index,
@@ -1696,6 +1696,8 @@ async fn execute_tool_round(
                                             warnings: warnings.clone(),
                                             task: task.clone(),
                                             session_id: session_id.clone(),
+                                            batch_id: batch_id.clone(),
+                                            depth,
                                         };
                                         if !sink2.emit(&ChatEvent::BlockStart {
                                             block_id: format!("run:{}:subagent:{}", sink2.run_id(), run_id),
@@ -1704,13 +1706,13 @@ async fn execute_tool_round(
                                                 "run_id": run_id, "task_index": task_index, "name": name, "task": task,
                                                 "description": description, "agent": agent,
                                                 "agent_explicit": agent_explicit, "warnings": warnings,
-                                                "session_id": session_id,
+                                                "session_id": session_id, "batch_id": batch_id, "depth": depth,
                                             }),
                                         }) { break; }
                                         legacy
                                     }
-                                    crate::subagent::SubagentEvent::Done { run_id, task_index, name, status, summary, elapsed_ms } => {
-                                        let legacy = ChatEvent::SubagentDone { run_id: run_id.clone(), task_index, name: name.clone(), status: status.clone(), summary: summary.clone(), elapsed_ms };
+                                    crate::subagent::SubagentEvent::Done { run_id, task_index, name, status, summary, elapsed_ms, batch_id, depth } => {
+                                        let legacy = ChatEvent::SubagentDone { run_id: run_id.clone(), task_index, name: name.clone(), status: status.clone(), summary: summary.clone(), elapsed_ms, batch_id: batch_id.clone(), depth };
                                         // cancelled 不是 error：主任务停止时子代理随父取消，
                                         // 前端卡片应显示「已取消」而不是假失败。
                                         let block_status = match status.as_str() {

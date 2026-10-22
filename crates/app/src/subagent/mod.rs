@@ -334,6 +334,10 @@ pub enum SubagentEvent {
         warnings: Vec<String>,
         task: String,
         session_id: String,
+        /// 所属批次（后台派发/同一批任务的稳定标识；旧记录缺省为 None）。
+        batch_id: Option<String>,
+        /// 本子代理的递归深度（主 agent 派出的为 1）。
+        depth: u32,
     },
     /// 子代理到达终态（done / failed）
     Done {
@@ -346,6 +350,8 @@ pub enum SubagentEvent {
         /// 从 Start 到本终态的墙钟耗时（毫秒）。前端卡片据此展示「这个子任务跑了多久」——
         /// 只靠整批返回时算时间差会把「先完成的短任务」记成最久的那个。
         elapsed_ms: u64,
+        batch_id: Option<String>,
+        depth: u32,
     },
 }
 
@@ -1559,6 +1565,8 @@ async fn run_single_ctx(
                 status: run.status.as_str().into(),
                 summary: run.error.clone().unwrap_or_default(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                batch_id: run.batch_id.clone(),
+                depth: run.depth,
             },
         )
         .await;
@@ -1674,6 +1682,8 @@ async fn run_single_ctx(
             warnings: sub.warnings.clone(),
             task: run.task.clone(),
             session_id: session_id.clone(),
+            batch_id: run.batch_id.clone(),
+            depth: run.depth,
         },
     )
     .await;
@@ -1835,6 +1845,8 @@ async fn run_single_ctx(
                         status: run.status.as_str().into(),
                         summary: run.result.clone().unwrap_or_default(),
                         elapsed_ms: started.elapsed().as_millis() as u64,
+                        batch_id: run.batch_id.clone(),
+                        depth: run.depth,
                     },
                 )
                 .await;
@@ -1919,6 +1931,8 @@ async fn finish_terminal(
             status: run.status.as_str().into(),
             summary: error.to_string(),
             elapsed_ms,
+            batch_id: run.batch_id.clone(),
+            depth: run.depth,
         },
     )
     .await;

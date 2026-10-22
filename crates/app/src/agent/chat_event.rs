@@ -56,6 +56,8 @@ pub enum ChatEvent {
         warnings: Vec<String>,
         task: String,
         session_id: String,
+        batch_id: Option<String>,
+        depth: u32,
     },
     /// 子代理到达终态 done/failed（spawn_subagent 进度事件）
     SubagentDone {
@@ -67,6 +69,8 @@ pub enum ChatEvent {
         summary: String,
         /// 该子任务整段生命周期（含重试退避）的墙钟耗时（毫秒）。
         elapsed_ms: u64,
+        batch_id: Option<String>,
+        depth: u32,
     },
     /// 上下文压缩（自动 / 强制 / 降级硬裁剪）已落地：被压缩的历史行已在 DB 标记 superseded，
     /// 前端应重新拉取消息列表，否则界面仍显示已被替换掉的历史。

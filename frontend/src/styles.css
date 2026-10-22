@@ -1753,6 +1753,20 @@ button.pk-foot:hover { color: var(--accent); }
 
 /* ---------- 子代理任务卡：直接嵌入消息流，按任务展示执行过程 ---------- */
 .subagent-task-list { display: flex; flex-direction: column; gap: 10px; margin: 3px 0 14px; }
+.subagent-batch-head {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  padding: 6px 9px; border: 1px solid var(--border-soft); border-radius: 7px;
+  background: var(--panel-2); font-size: 12px; color: var(--text-dim);
+}
+.subagent-batch-label code { font-size: 11px; color: var(--text); }
+.subagent-batch-state { color: var(--text-dim); }
+.subagent-batch-state.running { color: var(--accent); }
+.subagent-batch-cancel {
+  margin-left: auto; padding: 2px 8px; border-radius: 5px; cursor: pointer;
+  border: 1px solid rgba(var(--err-rgb), .45); background: transparent; color: var(--err);
+  font-size: 12px;
+}
+.subagent-batch-cancel:disabled { opacity: .55; cursor: default; }
 .subagent-task-card {
   border: 1px solid var(--subcard-border); border-radius: 4px; background: var(--subcard-bg);
   overflow: hidden; box-shadow: 0 1px 0 var(--glint); max-width: 100%;

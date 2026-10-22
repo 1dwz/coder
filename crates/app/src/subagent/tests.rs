@@ -541,6 +541,8 @@ async fn start事件携带职责与参数问题() {
         agent,
         agent_explicit,
         warnings,
+        batch_id,
+        depth,
         ..
     } = started.expect("应收到 Start 事件")
     else {
@@ -550,6 +552,8 @@ async fn start事件携带职责与参数问题() {
     assert_eq!(agent, crate::agents::BUILTIN_GENERAL);
     assert!(!agent_explicit);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(batch_id.is_some(), "Start 必须带批次号");
+    assert_eq!(depth, 1, "主 agent 直接派发的子代理深度必须是 1");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

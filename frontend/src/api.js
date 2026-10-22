@@ -192,6 +192,14 @@ export const getAgent = (cwd, name, scope) =>
  * - `declared_tools`：该类型自己声明的白名单；`unrestricted: true` 表示空 = **不限制**；
  * - `agent` / `builtin` / `source` / `workspace_missing` / `read_only`。
  */
+/** 后台子代理批次的实时状态（与内置工具 `subagents_status` 同一份实现）。 */
+export const getSubagentsStatus = (batchId) =>
+  api(`/api/subagents/status?batch_id=${encodeURIComponent(batchId)}`)
+
+/** 请求取消后台批次（幂等；只取消仍在运行的子会话）。 */
+export const cancelSubagents = (batchId) =>
+  api(`/api/subagents/cancel?batch_id=${encodeURIComponent(batchId)}`, { method: 'POST' })
+
 export const getAgentEffective = (cwd, name, opts = {}) => {
   const q = new URLSearchParams()
   if (cwd) q.set('cwd', cwd)

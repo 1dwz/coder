@@ -1456,7 +1456,12 @@ LLM 决策到存在可并行的独立子任务（探索目录、调研代码、�
 | --- | --- | --- |
 | `subagents_status` | `batch_id` 或 `run_id`（二选一） | `{runs:[…], counts:{running,done,failed,cancelled,pending}}` |
 | `subagents_wait` | `batch_id`、`timeout_secs`（默认 300，夹到 1–3600） | `{timed_out:bool, runs:[…]}`；超时返回 `timed_out:true` 而不是报错 |
-| `subagents_cancel` | `batch_id` | `{ok:true, requested:N}`；只请求取消运行中的子会话，不中断已完成的 |
+| `subagents_cancel` | `batch_id` | `{ok:true, cancelled:[run_id…]}`；只请求取消运行中的子会话，不中断已完成的 |
+
+前端在 `spawn_subagent` 结果里看到 `background:true` 时，按 `batch_id` 每 1.5s 轮询
+`GET /api/subagents/status`，父轮结束后仍会刷新出终态；卡片显示批次号、深度缩进、后台状态与
+「取消批次」按钮（调用 `POST /api/subagents/cancel`）。`subagent_start` / `subagent_done`
+事件也带 `batch_id` / `depth`，用于实时分组。
 
 worktree 隔离的补丁固定写在 `<data_dir>/subagent-patches/<run_id>.patch`，**不自动合并**；`diff_stat` 是 `git diff --stat` 的原文。
 
