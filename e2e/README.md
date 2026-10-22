@@ -55,3 +55,14 @@ pwsh -NoProfile -File e2e/single-mode.e2e.ps1 -Binary target/release/coder.exe
   `.tmp/e2e/20261023-011024`、`20261023-011108`、`20261023-012734`、`20261023-012820`（release）。
   异步 `CHILD-OK`、worktree 文件、depth=2 工具面与取消都在真实网关日志/DB/文件系统上核对过；
   release 运行还对照了生产 `/api/health` 200 与 `/api/modes` 404。
+
+## 回滚演练（2026-10-23）
+
+- 旧产物：`.tmp/backup/20261022-214953/coder.exe`（改造前 16d999e 的 release）。
+- 新库副本：把 release e2e 运行 `.tmp/e2e/20261023-011108/data` 复制到
+  `.tmp/rollback/new-data`（含四列模式死列与新表结构）。
+- 用**旧 exe** 指向该副本、端口 18082 启动：`/api/health` → 200，`/api/modes` → 200
+  （旧入口按旧二进制恢复），说明新库没有删掉旧二进制要 SELECT 的列。
+- 旧 exe 停止后再查 `pragma_table_info`：`runs.mode`、`sessions.mode`、
+  `sessions.mode_locked` 仍在，`mode_locked` 值全为 0。
+- 未操作生产 `%APPDATA%\coder\data.db`；生产实例全程使用独立的 `CODER_DATA_DIR` 副本演练。
