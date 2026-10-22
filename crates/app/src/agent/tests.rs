@@ -6008,3 +6008,92 @@ async fn 项目上下文提到快照不得让其他模式拿到快照段() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// 半截正文缓冲（`carry`）的消费语义
+// ---------------------------------------------------------------------------
+
+/// 一条「有工具调用 + 正文，但被 max_tokens 截断」的 SSE 应答。
+///
+/// 形状取自真实故障：模型一边写正文一边发工具调用，输出撞上 `max_tokens`，
+/// `finish_reason=length` 且 `arguments` 是半截 JSON。宿主的处置是**丢弃该调用**
+/// （参数不可信），但**保留已吐出的正文**——那段正文进了 `carry`。
+fn sse_truncated_tool_call(text: &str) -> String {
+    sse_body(&[serde_json::json!({
+        "choices": [{
+            "delta": {
+                "content": text,
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call_cut",
+                    "type": "function",
+                    "function": { "name": "read_file", "arguments": "{\"path\":" }
+                }]
+            },
+            "finish_reason": "length"
+        }]
+    })])
+}
+
+/// `carry` 是**一次性缓冲**：拼进交付物之后必须清空，否则同一段正文会被拼进之后每一轮。
+///
+/// 为什么这条必须有（2026-10-22 实测缺陷）：模型先来一轮「带正文 + 被截断的工具调用」，
+/// 那段正文进 `carry` 后任务继续（`continue`）；之后每一轮以正文收尾时都走
+/// 「`carry` + 本轮正文」的拼接，而旧实现从不清空 → 落库形状实测为
+/// `["A段半截正文。B第一次正文。", "A段半截正文。C第二次正文。"]`。
+/// 用户看到的是「同一段话莫名出现两遍、越往后越积越多」。
+///
+/// 反向对照（已实测）：把 `std::mem::take(&mut carry)` 改回 `{carry}`，
+/// 本用例第二、三条断言即红（第二条交付物变成 `A段半截正文。C第二次正文。`）。
+#[tokio::test]
+async fn 半截正文被消费后不得残留到下一轮() {
+    let (state, dir) = test_state("carry-consumed-once");
+    // ① 截断的工具调用轮（正文进 carry）②、③ 两次纯正文收尾
+    let stub = stub_llm(vec![
+        sse_truncated_tool_call("A段半截正文。"),
+        sse_text("B第一次正文。"),
+        sse_text("C第二次正文。"),
+    ])
+    .await;
+    point_at_stub(&state, &stub);
+    let (_, run_id) = session_with_run(&state, &dir, "做件事");
+
+    spawn_run(state.clone(), run_id.clone(), true)
+        .await
+        .unwrap();
+
+    let after = state.db.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(after.status, "done", "{after:?}");
+    let bodies: Vec<String> = state
+        .db
+        .list_messages(&after.session_id)
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.content.clone())
+        .collect();
+
+    // 第一条：截断轮的正文与续写正文拼在一起（这是 carry 的**正当**用途，别把它一起改掉）
+    assert!(
+        bodies.iter().any(|b| b == "A段半截正文。B第一次正文。"),
+        "半截正文必须与续写内容拼接后交付: {bodies:?}"
+    );
+    // 第二条：**只**含本轮正文。旧实现这里会是 `A段半截正文。C第二次正文。`
+    assert!(
+        bodies.iter().any(|b| b == "C第二次正文。"),
+        "carry 已消费，第二轮交付物不得再带上它: {bodies:?}"
+    );
+    assert!(
+        !bodies.iter().any(|b| b == "A段半截正文。C第二次正文。"),
+        "carry 未被清空：同一段半截正文被拼进了后续轮次: {bodies:?}"
+    );
+    // 全量口径：这段半截正文在整个会话的助手正文里只该出现**一次**（那份拼接结果）
+    let occurrences = bodies.iter().filter(|b| b.contains("A段半截正文")).count();
+    assert_eq!(
+        occurrences, 1,
+        "被丢弃的半截正文只应随第一份交付物出现一次: {bodies:?}"
+    );
+
+    stub.server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
