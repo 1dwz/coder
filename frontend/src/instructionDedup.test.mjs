@@ -103,7 +103,7 @@ const CARRIERS = [
   ['AGENTS.md（工作区硬约束）', read('AGENTS.md')],
   ['spawn_subagent.description', rustDescription(subagentSrc, '"name": TOOL_NAME')],
   ['finish_task.description', read('crates/app/src/finish.rs')],
-  ['update_plan.description', read('crates/app/src/plan.rs')],
+  ['todo_write.description', read('crates/app/src/todo.rs')],
   ['run_command.description', read('crates/app/src/tools/mod.rs')],
   ['.coder/rules/build-test.md', read('.coder/rules/build-test.md')],
   ['.coder/rules/系统指令构建.md', read('.coder/rules/系统指令构建.md')],

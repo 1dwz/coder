@@ -137,6 +137,13 @@ pub const BACKGROUND_TASK_MESSAGE_KIND: &str = "background_task";
 /// （正文形状判据 = `goal::PROMPT_TITLE_PREFIX` + `goal::PROMPT_TITLE_MARK`）。
 pub const GOAL_ROUND_MESSAGE_KIND: &str = "goal_round";
 
+/// 规则 `globs` 判定回溯的工具消息条数上限。
+///
+/// 为什么有上限：`tool_touched_paths` 每个 run 的 system 装配都要跑一次，而会话可以无限长；
+/// 只取最近这么多条既是性能保护，也符合 `globs` 的语义——早已退出上下文窗口的文件
+/// 不再算「在上下文里」。50 条足够覆盖一次典型任务的读写面。
+pub const MAX_TOUCHED_ARGS: usize = 50;
+
 /// 补入输入落库时 `messages.kind` 的**唯一**回落判据：条目自带 kind 用它，否则按 `input`。
 ///
 /// 为什么必须是函数而不是三处 `unwrap_or`：同一条输入要经过**三条**落库路径——轮边界注入
@@ -1786,6 +1793,47 @@ impl Db {
             return self.list_messages(session_id);
         }
         self.load_history(session_id)
+    }
+
+    /// 本会话内**工具读写过的文件**（相对工作区的路径，供规则 `globs` 判定）。
+    ///
+    /// 为什么要从 DB 而不是内存：规则在 `render_system` 里装配，那一刻只有会话 id；
+    /// 而「本轮上下文里有哪些文件」的事实就在历史里（`tool` 消息的 `tool_args`）。
+    /// 从库里取使重启 / 续跑 / 子代理看到同一答案，不依赖任何进程内累积状态（7x24 有界）。
+    ///
+    /// 取最近 [`MAX_TOUCHED_ARGS`] 条工具消息里的 `path`（`edit_file` 的 `files[].path` 也收）：
+    /// 更早的访问已经不在模型窗口的意义上「在上下文里」了，而且无限回溯只增长成本。
+    /// 解析失败的单行跳过（`tool_args` 是模型给的原文，可能是任何东西）。
+    pub fn tool_touched_paths(&self, session_id: &str) -> anyhow::Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT tool_args FROM messages
+             WHERE session_id=?1 AND role='tool' AND tool_args IS NOT NULL
+               AND tool_name IN ('read_file','write_file','edit_file')
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![session_id, MAX_TOUCHED_ARGS], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut out: Vec<String> = Vec::new();
+        for raw in rows.flatten() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            if let Some(p) = v.get("path").and_then(|x| x.as_str()) {
+                out.push(p.to_string());
+            }
+            if let Some(files) = v.get("files").and_then(|x| x.as_array()) {
+                for f in files {
+                    if let Some(p) = f.get("path").and_then(|x| x.as_str()) {
+                        out.push(p.to_string());
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
 
     /// 会话内**可见**消息（未被压缩取代）——模型上下文重建专用。

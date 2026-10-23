@@ -164,7 +164,7 @@ pub fn memory_dir() -> PathBuf {
 
 /// 内置规则的**落盘目录**（`<数据目录>/builtin-rules`）。
 ///
-/// 内置规则编译期内嵌；标 `inject: index` 的正文不进提示词，须有一份磁盘副本供模型按需
+/// 内置规则编译期内嵌；标 `无 globs 且非 alwaysApply` 的正文不进提示词，须有一份磁盘副本供模型按需
 /// `read_file`，由 `rules::materialize_builtin_rules` 在启动时幂等覆盖写（只读性质：不承接用户修改）。
 pub fn builtin_rules_dir() -> PathBuf {
     data_dir().join("builtin-rules")

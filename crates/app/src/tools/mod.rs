@@ -10,6 +10,7 @@ pub mod edit;
 pub mod encoding;
 pub mod exec;
 pub mod fs;
+pub mod glob;
 pub mod pipeline;
 pub mod presentation;
 pub mod registry;

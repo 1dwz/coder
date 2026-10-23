@@ -54,8 +54,9 @@ AGENTS.md / .coder/rules/ / .coder/memory/   # 经 {{project_context}} 注入
 
 ## 5. 规则与记忆
 
-- 规则：内置（`resources/rules/*.md`，`inject: index|full`）+ 全局
-  `<数据目录>/rules/` + 工作区 `.coder/rules/`；层叠方向内置 < 全局 < 工作区，同名更具体者胜。
+- 规则：内置（`resources/rules/*.md`，Cursor 三字段 `alwaysApply` / `globs` / `description`）+ 全局
+  `<数据目录>/rules/` + 工作区 `.coder/rules/`（递归收 `*.md`）；层叠方向内置 < 全局 < 工作区，
+  同名更具体者胜。`globs` 的命中依据是本会话内工具读写过的文件（无 IDE 上下文这一维）。
 - 记忆：工作区 `.coder/memory/` > 全局 `<数据目录>/memory/`；只注入介绍行，正文按需
   `read_file`。模式容器层已随模式系统删除。
 - `AGENTS.md` 恒全文注入，不解析 frontmatter。

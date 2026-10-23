@@ -386,7 +386,7 @@ mod tests {
         ("建议与执行分界", "可被推翻的建议"),
         ("任务规模不替用户否定", "不替他否定规模"),
         ("专用工具优先", "别用 `run_command` 去 `cat`"),
-        ("多步上计划", "`update_plan`"),
+        ("多步上计划", "`todo_write`"),
         ("子代理检索阈值", "三次以上检索"),
         ("不重复子代理劳动", "自己不要再搜一遍"),
         ("技能名不猜", "清单外不要猜"),
@@ -438,7 +438,7 @@ mod tests {
             "空工作区 + 空数据目录不得有自定义规则: {:?}",
             rules.iter().map(|r| &r.name).collect::<Vec<_>>()
         );
-        let project_context = crate::rules::render_project_context(&rules, &[]);
+        let project_context = crate::rules::render_project_context(&rules, &[], &[]);
         let env = env_text(&cwd, None);
         let system = fill(
             include_str!("../resources/prompt/system.md"),

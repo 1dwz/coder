@@ -1,7 +1,7 @@
 ---
 name: 工具调用纪律
 description: 跨工具调用纪律（同轮批量、按序执行、真依赖分步）
-inject: full
+alwaysApply: true
 ---
 每一轮只做一件事是默认的浪费。把同一目标的多个步骤合并到一轮发出，是减少往返的基本功。
 - 同一轮内普通工具（`write_file` / `edit_file` / `run_command` 等）按你给出的顺序依次执行，只有 `spawn_subagent` 并发，可以依赖这个顺序。

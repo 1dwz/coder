@@ -210,8 +210,11 @@ async fn rebuild_visible(
     // 和 `preview` 同一个取值口径 `active_model_for_session`，不另立一套解析）。
     let model_identity = crate::settings::active_model_for_session(&state.db, Some(session_id))
         .map(|m| m.identity());
+    // 摘要请求的前缀必须与真实对话一致：规则 `globs` 档的命中依据同样取会话的读写历史，
+    // 否则摘要回放的 system 会比真实请求少几段正文，前缀缓存与语义都对不上。
+    let touched = super::touched_paths(state, session_id, cwd);
     let (system_text, _context_text) =
-        build_system_prompt(cwd, state, true, model_identity.as_ref(), None).await;
+        build_system_prompt(cwd, state, true, model_identity.as_ref(), None, &touched).await;
     let mut messages = vec![ChatMessage {
         role: "system".into(),
         content: Some(system_text),

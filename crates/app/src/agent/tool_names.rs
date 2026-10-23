@@ -71,7 +71,8 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
         "subagents_wait" => Some(crate::subagent::WAIT_TOOL),
         "subagents_cancel" => Some(crate::subagent::CANCEL_TOOL),
         "mcp_reconnect" => Some("mcp_reconnect"),
-        "update_plan" => Some(crate::plan::TOOL_NAME),
+        "todo_write" => Some(crate::todo::TOOL_NAME),
+        "todo" => Some(crate::todo::TOOL_NAME),
         "finish_task" => Some(crate::finish::TOOL_NAME),
         "finish_goal" => Some(crate::goal::TOOL_NAME),
         "get_goal_status" => Some(crate::goal::STATUS_TOOL_NAME),
@@ -85,7 +86,7 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
 /// `readFile`、`read_file_tool`）映射回规范名 `read_file`；已是规范名则原样返回。
 ///
 /// 与 [`resolve_builtin_tool`] 的分工：后者只识别「特殊内置工具」
-/// （use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task），本函数覆盖工具集（fs/shell）名称。
+/// （use_skill / spawn_subagent / mcp_reconnect / todo_write / finish_task），本函数覆盖工具集（fs/shell）名称。
 /// 未识别的名字原样透传，由 `BuiltinTools::execute` 报「未知工具」（保持原有可见性）。
 pub(super) fn normalize_fs_tool_name(name: &str) -> String {
     const KNOWN: &[&str] = &[

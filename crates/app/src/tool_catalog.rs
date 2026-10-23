@@ -6,7 +6,7 @@ use crate::llm::ToolSchema;
 ///
 /// - `finish_task`：模型显式声明本轮可以收尾。关掉它任务不会更安全，只会让每次运行都
 ///   多一轮追问后仍以正文结束（见 `agent::run_exec` 的 `finish_nudge_retried` 分支）。
-/// - `update_plan`：结构化任务计划，只写库不写盘。
+/// - `todo_write`：结构化任务计划，只写库不写盘。
 ///
 /// 判据用**工具定义本身**而不是字面量，改名不会让这里失配。
 ///
@@ -19,7 +19,7 @@ use crate::llm::ToolSchema;
 /// 它现在被两处共用：模式的 `tools` 白名单校验（`routes::agents_admin`）与前端目录分组。
 pub fn protocol_names() -> Vec<String> {
     vec![
-        crate::plan::tool_def_def().name,
+        crate::todo::tool_def_def().name,
         crate::finish::tool_def_def().name,
     ]
 }
@@ -94,7 +94,7 @@ pub fn inject_goal_defs(defs: &mut Vec<common::ToolDef>, round: crate::goal::Goa
 /// 该名是不是协议工具（[`protocol_names`] 的逐个判据）。
 ///
 /// 存在理由：协议工具**不受子代理类型白名单管辖**——它的白名单回答「这个类型能对外部世界
-/// 做什么」，而 `finish_task` / `update_plan` 只是本轮的协议动作，不碰任何外部资源。
+/// 做什么」，而 `finish_task` / `todo_write` 只是本轮的协议动作，不碰任何外部资源。
 /// 把它们交给类型白名单裁，会让「只读类型」永远无法正常收尾：实测 `explore`
 /// （`tools: [read_file, list_dir, search_code]`）拿不到 `finish_task`，只能跑满
 /// 「追问一次 → 以正文收尾」那条降级路径，而子代理的指令又要求它用 `finish_task` 交付
@@ -175,7 +175,7 @@ pub fn wildcard_prefix(name: &str) -> Option<&str> {
 /// `mcp__github__x` 静默抹掉。前缀已经足够回答「这个名字是不是外部工具」。
 ///
 /// 为什么合法名集合是 `catalog_names() ∪ protocol_names()`：`preset::MINIMAL_TOOLS` 等内置
-/// roster 里**显式列了** `update_plan` / `finish_task`，而它们不在 `catalog_names()` 里
+/// roster 里**显式列了** `todo_write` / `finish_task`，而它们不在 `catalog_names()` 里
 /// （那不是「工具集」，是「工具集 + 条件性内置」）。只取前者会导致「把极简的 roster
 /// 原样 PUT 回去」被 400 拒——用户什么都没改却保存失败。
 ///
@@ -213,7 +213,7 @@ pub fn validate_whitelist(tools: &[String]) -> Result<(), String> {
     }
     Err(format!(
         "含未知工具名: {}。内置工具只允许列内置与条件性内置工具（如 read_file / run_command / \
-         spawn_subagent / use_skill / update_plan / finish_task）；外部工具接受 \
+         spawn_subagent / use_skill / todo_write / finish_task）；外部工具接受 \
          mcp__<server>__<tool> 与 ex__<plugin>__<tool> 前缀，也接受在其后写 `*` 表示整个 server / \
          整个插件（如 mcp__github__* 或 mcp__*）",
         bad.join("、")
@@ -387,7 +387,7 @@ pub fn apply_pipeline(
 ///   于是模型看不到它，也就不会去试一个注定被拒的调用）。
 /// - `spawn_subagent`：主代理且子代理 runner 已注册时追加（子代理不能再派生，限深 1）。
 /// - `mcp_reconnect`：恒追加（用于开发/调试 MCP 时自救）。
-/// - `update_plan`：恒追加，负责结构化任务计划。
+/// - `todo_write`：恒追加，负责结构化任务计划。
 /// - `finish_task`：恒追加，模型必须显式调用才能结束任务。
 ///
 /// **目标工具（`finish_goal` / `get_goal_status`）不在这里**：它们由 [`inject_goal_defs`]
@@ -423,8 +423,8 @@ pub fn append_conditional_defs(
     if !has(defs, "mcp_reconnect") {
         defs.push(crate::agent::mcp_reconnect_tool_def_def());
     }
-    if !has(defs, crate::plan::TOOL_NAME) {
-        defs.push(crate::plan::tool_def_def());
+    if !has(defs, crate::todo::TOOL_NAME) {
+        defs.push(crate::todo::tool_def_def());
     }
     if !has(defs, crate::finish::TOOL_NAME) {
         defs.push(crate::finish::tool_def_def());
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(
             proto.len(),
             2,
-            "协议工具就是 update_plan / finish_task: {proto:?}"
+            "协议工具就是 todo_write / finish_task: {proto:?}"
         );
         let cat = crate::tool_catalog::catalog_names();
         for p in &proto {
@@ -798,12 +798,12 @@ mod tests {
         append_conditional_defs(&mut defs, &["s1".to_string()], &[], true, true);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert!(
-            names.contains(&"update_plan")
+            names.contains(&"todo_write")
                 && names.contains(&"finish_task")
                 && names.contains(&"subagents_status")
                 && names.contains(&"subagents_wait")
                 && names.contains(&"subagents_cancel"),
-            "已有同名项时应追加 update_plan / finish_task 与三个生命周期工具: {names:?}"
+            "已有同名项时应追加 todo_write / finish_task 与三个生命周期工具: {names:?}"
         );
         assert_eq!(
             names.iter().filter(|n| **n == "use_skill").count(),
@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(
             defs.len(),
             8,
-            "三项已有 + 三个生命周期工具 + update_plan + finish_task: {names:?}"
+            "三项已有 + 三个生命周期工具 + todo_write + finish_task: {names:?}"
         );
     }
 

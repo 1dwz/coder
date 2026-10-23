@@ -1,6 +1,6 @@
 ---
 description: 构建、部署与自迭代的流程与门禁
-inject: full
+alwaysApply: true
 ---
 # 构建与自迭代
 

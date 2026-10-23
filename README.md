@@ -49,7 +49,7 @@ crates/app/src/
   prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 替换 + 缺失段补齐
   resources/                   内置模板：prompt/system.md（主 agent 默认 system）+
                                prompt/agent/*.md（每个子代理类型的完整提示词）、
-                               rules/*.md（内置规则，按 frontmatter 区分注入；index 的落盘供按需读取），
+                               rules/*.md（内置规则，frontmatter 为 Cursor 三字段：alwaysApply / globs / description；正文不进提示词的落盘供按需读取），
                                均 include_str! 编译期内嵌
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
   settings/ session_models.rs subagent_models.rs   模型配置与用途解析链、按会话/按类型选模型

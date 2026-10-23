@@ -2502,3 +2502,61 @@ fn 消息读数默认ttl让重复读免于重扫全表() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `tool_touched_paths`：规则 `globs` 的命中依据就是它。
+///
+/// 四个必验点（错一个就让规则静默不命中、或让 system 每轮重渲染）：
+/// ① 只收 `read_file` / `write_file` / `edit_file`；其它工具里的同名字段
+///    （`run_command` 的 `path` 是 shell 参数）不得混进来；
+/// ② `edit_file` 的 `files[].path` 也要收（批量编辑的真实形态）；
+/// ③ 非 `tool` 角色的正文不得被当成工具参数解析；
+/// ④ 去重 + 排序：同一文件读写多次只算一个，否则 `globs` 每轮都「变化」、
+///    system 被无谓重渲染（击穿上游前缀缓存）。
+///
+/// 本层**不归一**路径（反斜杠原样返回）：归一唯一实现在 `rules::rel_path`，
+/// 那里同时处理「绝对 → 相对工作区」。两处各写一份必然漂移。
+///
+/// 反向对照（已实测会红）：把 SQL 里的 `tool_name IN (...)` 去掉，「无关工具不得进」即红；
+/// 把 `files` 分支删掉，`src/c.rs` 即红；把末尾的 `sort/dedup` 删掉，逐字对比即红。
+#[test]
+fn 工具访问过的文件可回查且去重() {
+    let dir = std::env::temp_dir().join("coder-test-touched-db");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    let s = db.create_session(r"D:\tmp\touched").unwrap();
+
+    let insert = |name: &str, args: &str| {
+        db.insert_message(&s.id, NewMessage::tool_result("call-1", name, args, "{}"))
+            .unwrap();
+    };
+    insert("read_file", r#"{"path":"src/a.rs"}"#);
+    // 反斜杠原样返回（归一为相对路径在 `rules::rel_path`，不在 DB 层）
+    insert("write_file", r#"{"path":"src\\b.rs"}"#);
+    insert(
+        "edit_file",
+        r#"{"files":[{"path":"src/c.rs"},{"path":"src/a.rs"}]}"#,
+    );
+    // 以下两项都不得被收集
+    insert("run_command", r#"{"path":"src/not-touched.rs"}"#);
+    db.insert_message(&s.id, NewMessage::user("{\"path\":\"src/user-msg.rs\"}"))
+        .unwrap();
+
+    let got = db.tool_touched_paths(&s.id).unwrap();
+    assert_eq!(
+        got,
+        vec!["src/a.rs", "src/c.rs", "src\\b.rs"],
+        "只收三个文件工具的 path / files[].path，去重排序、不归一分隔符"
+    );
+    // 净化的那一半交给 `rel_path`（两处协作才等于「可参与 globs 匹配的相对路径」）。
+    // 这里只比**集合**：DB 层的排序是就原始值排的（`\` = 0x5C 与 `/` = 0x2F 不同），
+    // 归一后顺序会变——拿顺序当判据是脆的，而 `globs` 只需要集合。
+    let cwd = r"D:\tmp\touched";
+    let mut rel: Vec<String> = got
+        .iter()
+        .filter_map(|p| crate::rules::rel_path(cwd, p))
+        .collect();
+    rel.sort();
+    assert_eq!(rel, vec!["src/a.rs", "src/b.rs", "src/c.rs"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

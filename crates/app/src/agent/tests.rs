@@ -4179,7 +4179,7 @@ fn 单系统覆盖替换内置且追加恒在末尾() {
     let _pin = crate::test_support::pin_data_dir("agent-system-override-data");
 
     // 没有项目文件 → 内置模板
-    let builtin = build_system_text(&cwd, None);
+    let builtin = build_system_text(&cwd, None, &[]);
     assert!(builtin.contains("你是 coder 的默认模式智能体"), "{builtin}");
     assert!(!builtin.contains("SYSTEM_OVERRIDE_MARKER"));
 
@@ -4191,7 +4191,7 @@ fn 单系统覆盖替换内置且追加恒在末尾() {
     .unwrap();
     std::fs::write(ws.join(".coder/append_system.md"), "APPEND_MARKER").unwrap();
 
-    let got = build_system_text(&cwd, None);
+    let got = build_system_text(&cwd, None, &[]);
     assert!(got.contains("SYSTEM_OVERRIDE_MARKER"), "{got}");
     assert!(
         !got.contains("你是 coder 的默认模式智能体"),
@@ -4219,7 +4219,7 @@ fn 只放追加文件时保留内置模板() {
     std::fs::create_dir_all(ws.join(".coder")).unwrap();
     std::fs::write(ws.join(".coder/append_system.md"), "ONLY_APPEND_MARKER").unwrap();
 
-    let got = build_system_text(&cwd, None);
+    let got = build_system_text(&cwd, None, &[]);
     assert!(got.contains("你是 coder 的默认模式智能体"), "{got}");
     assert!(got.trim_end().ends_with("ONLY_APPEND_MARKER"), "{got}");
     let _ = std::fs::remove_dir_all(&ws);
@@ -4242,6 +4242,7 @@ async fn 子代理不读主agent的项目系统覆盖() {
         None,
         Some("TYPE_INSTRUCTION_MARKER"),
         None,
+        &[],
     )
     .await;
     assert!(system.contains("TYPE_INSTRUCTION_MARKER"), "{system}");
@@ -4256,4 +4257,42 @@ async fn 子代理不读主agent的项目系统覆盖() {
 
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&data);
+}
+
+/// 装配链：`build_system_text` 必须把 `touched` 传给规则，`globs` 档才会真的入场。
+///
+/// 为何单测 `body_rule_names` 不够：它只证明「命中集合算对了」。
+/// 「`touched` 是否真的从调用方一路传到 `render_for_prompt`」是另一条链
+/// （`build_system_text` → `render_system` → `render_project_context`），
+/// 中间漏传一个参数就变成「规则写了 `globs` 却永远不生效」，而两道单测都绿。
+///
+/// 反向对照：把 `build_system_text` 里的 `touched` 改成 `&[]`，本用例即红。
+#[test]
+fn 装配链把touched传给规则globs档() {
+    let ws = crate::test_support::fresh_temp_dir("agent-touched-chain");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-touched-chain-data");
+    std::fs::create_dir_all(ws.join(".coder/rules")).unwrap();
+    std::fs::write(
+        ws.join(".coder/rules/rust-only.md"),
+        "---\ndescription: 只管 Rust 文件\nglobs: **/*.rs\n---\nGLOB_BODY_MARKER\n",
+    )
+    .unwrap();
+
+    // 无上下文文件 → 正文不得在场，但介绍行在场
+    let cold = build_system_text(&cwd, None, &[]);
+    assert!(cold.contains("只管 Rust 文件"), "{cold}");
+    assert!(
+        !cold.contains("GLOB_BODY_MARKER"),
+        "Glob 档未命中时正文不得入场: {cold}"
+    );
+
+    // 上下文里有 .rs → 正文入场
+    let warm = build_system_text(&cwd, None, &["src/lib.rs".to_string()]);
+    assert!(
+        warm.contains("GLOB_BODY_MARKER"),
+        "命中 globs 后正文必须经装配链进场（touched 可能没传下去）: {warm}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
 }

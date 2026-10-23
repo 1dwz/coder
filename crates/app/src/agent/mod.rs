@@ -560,7 +560,7 @@ pub(crate) async fn assemble_tool_defs(
     let mut defs = state.tools.registered_defs();
     defs.extend(state.mcp.tool_defs().await);
     defs.extend(state.plugins.tool_defs().await);
-    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / update_plan / finish_task）
+    // 条件性内置工具（use_skill / spawn_subagent / mcp_reconnect / todo_write / finish_task）
     // 也并入 defs，使它们与其余工具同处一条流水线，经同一处装配后下发。
     // `use_skill` 的追加判据是「技能清单非空」——全局技能目录为空时自动不追加
     //（模型看不到 `use_skill`，也就不会去试一个注定失败的调用）。
@@ -961,6 +961,11 @@ async fn run_exec(
             return None;
         }
     };
+    // 本会话内**工具读写过的文件**（相对工作区、正斜杠）：规则 `globs` 档的命中依据。
+    // 首次在 system 装配时取一次，之后每个轮边界比对命中集合（变了才重渲染）。
+    let mut touched = touched_paths(state, session_id, &cwd);
+    // 上一次渲染时**拿到正文**的规则名集合（排序）。用于判「命中集合变了吗」。
+    let mut body_rule_hits = crate::rules::body_rule_names(&cwd, &touched);
     let (system_text, context_text) = build_system_prompt_with_override(
         &cwd,
         state,
@@ -970,6 +975,8 @@ async fn run_exec(
         Some(&model_identity),
         system_override,
         tool_limit.as_deref(),
+        // 规则 `globs` 档的命中依据：本会话内工具读写过的文件（见 `touched_paths`）。
+        &touched,
     )
     .await;
     let (mut messages, mut msg_ids, injected_ctx_id) = rebuild_messages_from_history(
@@ -1112,9 +1119,9 @@ async fn run_exec(
                         "环境段未能就地替换，改为整份重渲染 system（模型事实须与本轮请求一致）"
                     );
                     if let Some(t) = system_override {
-                        render_system(&cwd, t, None, Some(&model_identity))
+                        render_system(&cwd, t, None, Some(&model_identity), &touched)
                     } else {
-                        build_system_text(&cwd, Some(&model_identity))
+                        build_system_text(&cwd, Some(&model_identity), &touched)
                     }
                 });
                 if let Some(first) = messages.first_mut() {
@@ -1180,6 +1187,33 @@ async fn run_exec(
                 "能力边界已变化（工作区状态 / MCP 工具集合），本轮起即时生效"
             );
         }
+        // 规则 `globs` 档的命中集合在轮间会变（上一轮的工具刚读过某个文件）：
+        // 变了就重渲染 system，否则「模型打开文件后规则才生效」这条语义就永远追不上。
+        //
+        // 判据是**命中集合是否变化**而不是「有没有新文件被碰过」：稳态下（集合不变）
+        // system 一个字节都不动，上游前缀缓存不被无谓击穿。
+        {
+            let hit = crate::rules::body_rule_names(&cwd, &touched);
+            if hit != body_rule_hits {
+                let fresh = touched_paths(state, session_id, &cwd);
+                let text = match system_override {
+                    Some(t) => render_system(&cwd, t, None, Some(&model_identity), &fresh),
+                    None => build_system_text(&cwd, Some(&model_identity), &fresh),
+                };
+                if let Some(first) = messages.first_mut() {
+                    first.content = Some(text);
+                }
+                tracing::info!(
+                    run = %sink.run_id(),
+                    before = ?body_rule_hits,
+                    after = ?hit,
+                    "规则 globs 命中集合变化，system 已重渲染"
+                );
+                body_rule_hits = hit;
+                touched = fresh;
+            }
+        }
+
         let (message, finish_reason, usage) = match stream_round(
             state,
             &cfg,
@@ -1938,7 +1972,7 @@ async fn execute_tool_round(
                     )
                     .unwrap_or_default()),
                     Some("mcp_reconnect") => Ok(run_mcp_reconnect(state, &args).await),
-                    Some(name) if name == crate::plan::TOOL_NAME => Ok(crate::plan::execute(&args)),
+                    Some(name) if name == crate::todo::TOOL_NAME => Ok(crate::todo::execute(&args)),
                     Some(name) if name == crate::finish::TOOL_NAME => {
                         Ok(crate::finish::execute(&args))
                     }
@@ -2938,16 +2972,25 @@ const BUILTIN_SYSTEM: &str = include_str!("../../resources/prompt/system.md");
 ///   空串表示不发该消息。
 ///
 /// `model_identity` 是本轮**实际解析出的那份模型配置**的自述事实，进 `{{env}}`。
+/// `model_identity` 是本轮**实际解析出的那份模型配置**的自述事实，进 `{{env}}`。
+/// `touched` 是本会话「上下文里的文件」（见 [`touched_paths`]），只影响规则 `globs` 档位。
 pub async fn build_system_prompt(
     cwd: &str,
     state: &AppState,
     _allow_subagents: bool,
     model_identity: Option<&crate::settings::ModelIdentity>,
     tool_limit: Option<&[String]>,
+    touched: &[String],
 ) -> (String, String) {
     let ov = crate::identity::load(cwd);
     let template = ov.base.unwrap_or_else(|| BUILTIN_SYSTEM.to_string());
-    let system = render_system(cwd, &template, ov.append.as_deref(), model_identity);
+    let system = render_system(
+        cwd,
+        &template,
+        ov.append.as_deref(),
+        model_identity,
+        touched,
+    );
     let context = build_initial_context(cwd, state, tool_limit, &template).await;
     (system, context)
 }
@@ -2961,11 +3004,12 @@ fn render_system(
     template: &str,
     append: Option<&str>,
     model_identity: Option<&crate::settings::ModelIdentity>,
+    touched: &[String],
 ) -> String {
     let env = crate::prompt_render::env_text(cwd, model_identity);
     let rules = crate::rules::collect(cwd);
     let memory = crate::memory::collect(cwd);
-    let project_context = crate::rules::render_project_context(&rules, &memory);
+    let project_context = crate::rules::render_project_context(&rules, &memory, touched);
     let mut out = crate::prompt_render::fill(template, &env, &project_context);
     if let Some(extra) = append {
         let extra = crate::prompt_render::fill_inline(extra, &env, &project_context);
@@ -3055,13 +3099,39 @@ pub(crate) async fn build_initial_context(
 }
 
 /// 主 agent 的 system 文本（预览端点用；与运行共用 [`render_system`]）。
+///
+/// `touched` 是本会话「上下文里的文件」（见 [`touched_paths`]），只影响规则 `globs` 档位。
 pub fn build_system_text(
     cwd: &str,
     model_identity: Option<&crate::settings::ModelIdentity>,
+    touched: &[String],
 ) -> String {
     let ov = crate::identity::load(cwd);
     let template = ov.base.unwrap_or_else(|| BUILTIN_SYSTEM.to_string());
-    render_system(cwd, &template, ov.append.as_deref(), model_identity)
+    render_system(
+        cwd,
+        &template,
+        ov.append.as_deref(),
+        model_identity,
+        touched,
+    )
+}
+
+/// 本会话内「上下文里的文件」（相对工作区、正斜杠），供规则 `globs` 判定。
+///
+/// 取不到（DB 故障）就返回空：规则段退化为「只列介绍行」，而不是整个 system 装配失败
+/// ——规则是附加指引，不该让一轮对话跑不起来。
+pub fn touched_paths(state: &AppState, session_id: &str, cwd: &str) -> Vec<String> {
+    match state.db.tool_touched_paths(session_id) {
+        Ok(raw) => raw
+            .iter()
+            .filter_map(|p| crate::rules::rel_path(cwd, p))
+            .collect(),
+        Err(e) => {
+            tracing::warn!("读取工具访问过的文件失败（规则 globs 本轮不命中）: {e:#}");
+            Vec::new()
+        }
+    }
 }
 
 /// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它（**子代理类型自己的
@@ -3070,6 +3140,8 @@ pub fn build_system_text(
 ///
 /// `tool_limit` 是该子代理类型自己的 `tools` 白名单（主任务传 `None`）：首轮上下文段的
 /// 工具门控与 system 渲染都按实际运行形态走，保证预览与真实下发一致。
+///
+/// `touched` 是本会话「上下文里的文件」（见 [`touched_paths`]），只影响规则 `globs` 档位。
 ///
 /// system 与 context **各自只装配一次**：不得先调 [`build_system_prompt`] 再丢弃其 system
 /// ——那会让 `rules::collect`（同步读盘）与内置 frontmatter 解析在每个子代理 run 上白跑一遍。
@@ -3080,9 +3152,10 @@ pub async fn build_system_prompt_with_override(
     model_identity: Option<&crate::settings::ModelIdentity>,
     system_override: Option<&str>,
     tool_limit: Option<&[String]>,
+    touched: &[String],
 ) -> (String, String) {
     let template = system_override.unwrap_or(BUILTIN_SYSTEM).to_string();
-    let system = render_system(cwd, &template, None, model_identity);
+    let system = render_system(cwd, &template, None, model_identity, touched);
     let context = build_initial_context(cwd, state, tool_limit, &template).await;
     (system, context)
 }

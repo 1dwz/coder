@@ -59,7 +59,7 @@ const TOOL_META = {
   subagents_status: { label: '查询后台子代理', icon: 'tool', kind: undefined, key: 'batch_id' },
   subagents_wait: { label: '等待后台子代理', icon: 'clock', kind: undefined, key: 'batch_id' },
   subagents_cancel: { label: '取消后台子代理', icon: 'wrench', kind: undefined, key: 'batch_id' },
-  update_plan: { label: '更新任务计划', icon: 'tool', kind: 'plan' },
+  todo_write: { label: '更新待办清单', icon: 'tool', kind: 'todo' },
   // `kind: 'finish'` 而非 `'name'`：summary 现在是**整篇 HTML 结论**，
   // 塞进行内 `meta`（等宽小字 + 省略号）只会显示成一串标签源码。
   // 成功的结束任务由 `FinishCard` 接管渲染（见下）；这里只服务失败/异常的那条回退路径。
@@ -549,42 +549,49 @@ function FileChangePreview({ toolName, args, res }) {
   )
 }
 
-/// 单处编辑的 diff 块：默认折叠（只留变化点上下各 2 行），可点击展开全部。
-/// 展开状态按「这一处编辑」独立持有，互不影响。
-function PlanCard({ args, result, running }) {
-  const plan = result && result.ok !== false ? result : args
-  const items = Array.isArray(plan?.items) ? plan.items : []
-  const completed = items.filter((item) => item.status === 'completed').length
-  const active = items.find((item) => item.status === 'in_progress')
-  const goal = String(plan?.goal || args?.goal || '').trim()
+/// 待办清单卡（`todo_write`）：模型的**覆盖式**清单，每次调用给整份。
+///
+/// 为什么不做成折叠：用户关心「还剩几步、当前在做什么」，这两项在折叠态就看不到了。
+/// `cancelled` 单独计数而不归入完成：直接放弃的步骤伪装成完成，是向用户陈述一件不实的事。
+function TodoCard({ args, result, running }) {
+  const src = result && result.ok !== false ? result : args
+  const todos = Array.isArray(src?.todos) ? src.todos : []
+  const count = (s) => todos.filter((t) => t.status === s).length
+  const done = count('completed')
+  const cancelled = count('cancelled')
+  const active = todos.find((t) => t.status === 'in_progress')
+  const mark = (s) => (s === 'completed' ? '✓' : s === 'in_progress' ? '●' : s === 'cancelled' ? '✕' : '○')
   return (
     <div className="plan-card">
       <div className="plan-card-head">
-        <span className="plan-icon">☷</span>
-        <strong>{running ? '正在制定任务计划' : '任务计划'}</strong>
-        {items.length > 0 && <span className="plan-progress">{completed}/{items.length} 已完成</span>}
+        <span className="plan-icon">☑</span>
+        <strong>{running ? '正在更新待办' : '待办清单'}</strong>
+        {todos.length > 0 && (
+          <span className="plan-progress">
+            {done}/{todos.length} 已完成{cancelled > 0 ? ` · ${cancelled} 已取消` : ''}
+          </span>
+        )}
       </div>
-      {goal && <div className="plan-goal"><span>目标</span><b>{goal}</b></div>}
-      {active && <div className="plan-active">当前：{active.step}</div>}
-      {items.length > 0 && (
+      {active && <div className="plan-active">当前：{active.content}</div>}
+      {todos.length > 0 && (
         <ol className="plan-items">
-          {items.map((item, index) => (
-            <li key={`${index}-${item.step}`} className={`plan-item ${item.status || 'pending'}`}>
-              <span className="plan-status">{item.status === 'completed' ? '✓' : item.status === 'in_progress' ? '●' : '○'}</span>
-              <span>{item.step}</span>
+          {todos.map((t, i) => (
+            <li key={t.id || `${i}-${t.content}`} className={`plan-item ${t.status || 'pending'}`}>
+              <span className="plan-status">{mark(t.status)}</span>
+              <span>{t.content}</span>
             </li>
           ))}
         </ol>
       )}
-      {/* 无步骤时必须给出说明，而不是只剩一行标题悬浮的空卡片：
-          实测「卡片看起来是空的」有两种成因——模型没按 schema 传 items（校验失败，走 plan-error），
-          或本轮压根没产生步骤。两者都要让用户看得见，不能用折叠掩盖。 */}
-      {!items.length && (
+      {/* 无条目时必须给出说明，而不是只剩一行标题悬浮的空卡片：
+          实测「卡片看起来是空的」有两种成因——模型没按 schema 传 todos（校验失败，走 plan-error），
+          或本轮压根没产生条目。两者都要让用户看得见，不能用折叠掩盖。 */}
+      {!todos.length && (
         <div className="plan-empty">
-          {running ? '正在生成步骤…' : (result?.ok === false ? '' : '本次更新未包含步骤')}
+          {running ? '正在生成待办…' : (result?.ok === false ? '' : '本次更新未包含待办条目')}
         </div>
       )}
-      {result?.ok === false && <div className="plan-error">{result.error || '计划更新失败'}</div>}
+      {result?.ok === false && <div className="plan-error">{result.error || '待办更新失败'}</div>}
     </div>
   )
 }
@@ -1115,7 +1122,7 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
   if (meta.kind === 'subagent' && Array.isArray(args.tasks)) {
     return <SubagentTasks msg={msg} args={args} res={res} />
   }
-  if (meta.kind === 'plan') {
+  if (meta.kind === 'todo') {
     return (
       <div className="tool plan-tool">
         <div className="tool-row">
@@ -1125,7 +1132,7 @@ export const ToolRow = React.memo(function ToolRow({ msg }) {
           {done && !failed && <span className="state"><span className="ok-text">✓ 已更新</span></span>}
           {failed && <span className="state"><span className="err-text">✗ 更新失败</span></span>}
         </div>
-        <PlanCard args={args} result={res} running={!done && !!msg.running} />
+        <TodoCard args={args} result={res} running={!done && !!msg.running} />
       </div>
     )
   }

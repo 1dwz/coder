@@ -37,7 +37,6 @@ mod model_catalog;
 mod panic_guard;
 mod paths;
 mod pins;
-mod plan;
 mod plugins;
 mod prompt_render;
 mod resident;
@@ -57,6 +56,7 @@ mod test_support;
 mod text;
 mod thinking;
 mod title;
+mod todo;
 mod tool_catalog;
 mod tool_preview;
 mod tools;
@@ -467,7 +467,7 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     goal::ensure_schema(&state.db)?;
     goal::recover_stale(state.clone()).await;
 
-    // 内置规则落盘（幂等覆盖写）：`inject: index` 的内置规则正文不进提示词，
+    // 内置规则落盘（幂等覆盖写）：`无 globs 且非 alwaysApply` 的内置规则正文不进提示词，
     // 模型要按提示词里给的路径 `read_file` 取全文——磁盘上必须有一份与当前版本一致的副本。
     let builtin_rules = rules::materialize_builtin_rules();
     tracing::debug!(files = builtin_rules, "内置规则落盘完成");

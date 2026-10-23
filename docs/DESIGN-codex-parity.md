@@ -138,7 +138,7 @@
 **c. 本仓侧**
 
 - 全部为静态读码 + 既有测试与文档的现状核对（`ANSWER_TIMEOUT_SECS` / `REVIEW_TIMEOUT_SECS` / `MUTATING_TOOLS` / `CompactionConfig` 默认值 / 路由全表 / windows-sys features 均逐条查过源码行号），**本轮不做运行时验证**：不改源码、不跑服务。
-- `ask.rs` 的等待确实基于 oneshot（`ask.rs:36`、`:433`、`:511`），「两个阻塞式交互工具」是按「会阻塞住工具轮等人」判定的；`update_plan` / `finish_task` 不阻塞。
+- `ask.rs` 的等待确实基于 oneshot（`ask.rs:36`、`:433`、`:511`），「两个阻塞式交互工具」是按「会阻塞住工具轮等人」判定的；`todo_write` / `finish_task` 不阻塞。
 - 少数「没有」的判定基于**全仓检索**（例如 `web_search` 在 `crates/app/src` 下 0 命中、windows-sys 无 `Win32_Security` feature），而不是「读完了所有代码」。若某能力藏在动态下发路径里，检索式判定可能漏。
 
 **d. 工作项编号**

@@ -1,32 +1,44 @@
-//! 规则系统：自动载入多层规则并注入系统提示词，无人值守全程生效。
+//! 规则系统：按 **Cursor 规则模型**载入多层规则并注入系统提示词。
 //!
-//! 规则来源（按固定顺序，全部可选、缺省跳过）：
-//! 1. 工作区根目录 `AGENTS.md`（社区通用的 agent 指令约定文件）—— **恒全量**，不解析 frontmatter；
-//! 2. **全局规则** `<数据目录>/rules/`（[`crate::paths::rules_dir`]）；
-//! 3. 工作区 `.coder/rules/` 目录下的全部文件（按文件名排序，子目录忽略）。
-//!    2 与 3 每条由自己的 frontmatter 决定注入强度（`inject: index`（缺省）只注入介绍 /
-//!    `inject: full` 注入正文）。
+//! # 四档生效方式（Cursor 的 Rule Type）
 //!
-//! **层叠：内置 < 全局 < 工作区**，同名时**更具体的一层胜出**（全局层里与工作区规则同名的
-//! 整条丢弃；内置层里与任一自定义规则同名的整条丢掉，见 [`render_for_prompt`]）。
+//! 每条规则由三个 frontmatter 字段决定它何时**正文**进入提示词（判定唯一实现在
+//! [`Rule::apply`]）：
+//!
+//! | `alwaysApply` | `description` | `globs` | 档位 | 行为 |
+//! |---|---|---|---|---|
+//! | `true` | — | — | [`RuleApply::Always`] | 恒注入正文 |
+//! | `false` | — | 有 | [`RuleApply::Glob`] | 本轮上下文里有文件命中 globs 时注入正文 |
+//! | `false` | 有 | 无 | [`RuleApply::Description`] | 只列介绍行，模型按需 `read_file` 取正文 |
+//! | `false` | 无 | 无 | [`RuleApply::Manual`] | 只列介绍行，且标注「需 @ 提及」 |
+//!
+//! 「上下文里有文件」在本仓的落地口径 = **本轮会话内工具读写过的文件**
+//! （[`crate::db::Db::tool_touched_paths`]）：`read_file` / `write_file` / `edit_file`
+//! 的 `path` 参数。Cursor 的编辑器打开状态在无 IDE 的宿主里不存在，工具访问是同一件事的
+//! 可观测代理——模型看过那个文件，规则就该在它眼前。
+//!
+//! # 来源与层叠
+//!
+//! 1. 工作区根 `AGENTS.md`（社区通用约定文件）——**恒全量**，不解析 frontmatter；
+//! 2. 内置规则（[`builtin`]，`crates/app/resources/rules/*.md`，编译期内嵌、随版本发布）；
+//! 3. 全局层 `<数据目录>/rules/`（[`crate::paths::rules_dir`]）；
+//! 4. 工作区层 `<工作区>/.coder/rules/`。
+//!
+//! 层叠 **内置 < 全局 < 工作区**，同名时更具体的一层胜出（见 [`render_for_prompt`]）。
 //! 两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
 //!
-//! 另有**内置规则**（[`builtin`]，`crates/app/resources/rules/*.md`，`include_str!` 编译期内嵌、
-//! 随版本发布）：与工作区规则**同一套 frontmatter**（`inject` 区分注入强度），标 `index` 的
-//! 只注入介绍行，正文经 [`materialize_builtin_rules`] 落盘到 `<数据目录>/builtin-rules/`
-//! 供模型按需 `read_file`。
-//!
-//! 同模块还负责工作区根目录一层条目清单（[`collect_root_files`]，只列清单不读正文，
-//! 由 `agent::inject_workspace_files` 以一次 `list_dir` 工具调用注入）。
+//! 只认 `*.md`（Cursor 只认 `.mdc`，纯 markdown 走 `AGENTS.md`；本仓的统一扩展名是 `.md`）。
+//! 子目录会被递归收集（与 Cursor 允许 `frontend/components.mdc` 同口径），深度上限
+//! [`MAX_RULE_DEPTH`]，规则名仍是文件名去扩展名。
 //!
 //! 规则在每次 agent 运行时即时读取（主 agent、子代理、无人值守任务共用同一条
 //! `build_system_prompt` 路径），无需任何人工操作；文件有改动自动反映到下一轮对话。
 //!
-//! 防失控：单条规则截断 `PER_RULE_MAX_BYTES`，规则总数与总体积分别设上限；
+//! 防失控：单条规则截断 [`PER_RULE_MAX_BYTES`]，规则总数与总体积分别设上限；
 //! 读取失败（权限/编码）跳过并 warn，绝不阻塞任务执行。
 
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 工作区根级 agent 指令约定文件
 pub const AGENTS_FILE: &str = "AGENTS.md";
@@ -38,42 +50,39 @@ pub const MAX_RULE_COUNT: usize = 50;
 pub const TOTAL_MAX_BYTES: usize = 256 * 1024;
 /// 前端预览截断长度（字符）
 pub const PREVIEW_CHARS: usize = 200;
+/// 规则介绍（描述）的字符上限（frontmatter `description` 超长时截断）。
+pub const MAX_RULE_DESC_CHARS: usize = 120;
+/// 规则目录递归深度上限（子目录是组织手段，不是嵌套无限的理由）。
+pub const MAX_RULE_DEPTH: usize = 4;
+/// 唯一认的规则扩展名。
+pub const RULE_EXT: &str = "md";
 
-/// 规则的**注入强度**（规则 frontmatter 的 `inject` 键）。
-///
-/// 与技能的「清单 + `use_skill` 按需取正文」同一思想：默认只把**介绍**（名称 + 描述 + 路径）
-/// 注入提示词，标 `full` 才把正文注入。这样规则数量增长时不会线性吃掉上下文。
+/// 规则的**生效方式**（Cursor 的四档）。判定唯一实现在 [`Rule::apply`]。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum RuleInject {
-    /// 只注入介绍行（缺省）。
-    Index,
-    /// 注入完整正文。
-    Full,
+pub enum RuleApply {
+    /// `alwaysApply: true`：每轮注入正文。
+    Always,
+    /// 配了 `globs`：上下文命中时注入正文。
+    Glob,
+    /// 只有 `description`：只列介绍行，模型按需读正文。
+    Description,
+    /// 三个字段都没有：只在被显式提及时生效。
+    Manual,
 }
 
-impl RuleInject {
-    /// 对外字段值（API 的 `inject`）。
+impl RuleApply {
+    /// 对外字段值（API 的 `apply`，也是前端徽标文案的依据）。
     pub fn label(self) -> &'static str {
         match self {
-            RuleInject::Index => "index",
-            RuleInject::Full => "full",
-        }
-    }
-
-    /// frontmatter 取值口径：仅 `full` 视为全量，其余（含缺失）一律 index。
-    fn parse(v: Option<String>) -> Self {
-        match v {
-            Some(s) if s.trim().eq_ignore_ascii_case("full") => RuleInject::Full,
-            _ => RuleInject::Index,
+            RuleApply::Always => "always",
+            RuleApply::Glob => "glob",
+            RuleApply::Description => "description",
+            RuleApply::Manual => "manual",
         }
     }
 }
 
 /// 规则所属的**层**。声明顺序即优先级（越靠前越泛，后者覆盖前者）。
-///
-/// 层只表达「这条规则从哪来」，去重发生在收集与渲染两处：收集期同名时**更具体的一层**
-/// 替换低层那条（见 [`read_rule_dir`]），渲染期同名自定义规则压掉内置那条
-/// （见 [`render_for_prompt`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RuleLayer {
     /// 内置：宿主随附、随版本发布、不可被工作区修改。
@@ -97,14 +106,15 @@ impl RuleLayer {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Rule {
-    /// 规则名（AGENTS.md 用文件名；工作区规则取 frontmatter `name`，缺省用文件名去扩展名）
+    /// 规则名（AGENTS.md 用文件名；其余取 frontmatter `name`，缺省用文件名去扩展名）
     pub name: String,
-    /// 一行介绍（工作区规则取 frontmatter `description`，缺省用正文首行）
+    /// 一行介绍（frontmatter `description`，缺省用正文首行）
     pub description: String,
-    /// 注入强度（介绍 / 全量）
-    pub inject: RuleInject,
-    /// 来源文件的绝对路径（便于排查）；内置规则为落盘副本路径（`<数据目录>/builtin-rules/<名>.md`，
-    /// 未展开正文的规则要按它 `read_file` 取全文）
+    /// 文件匹配模式（frontmatter `globs`，逗号分隔已拆好；空 = 未配置）
+    pub globs: Vec<String>,
+    /// frontmatter `alwaysApply`（缺省 false，与 Cursor 一致）
+    pub always_apply: bool,
+    /// 来源文件的绝对路径（便于排查）；内置规则为落盘副本路径（`<数据目录>/builtin-rules/<名>.md`）
     pub source: String,
     /// 规则正文（已按单条上限截断）
     pub body: String,
@@ -119,9 +129,40 @@ impl Rule {
     pub fn is_builtin(&self) -> bool {
         self.layer == RuleLayer::Builtin
     }
+
+    /// 生效档位（Cursor 的三字段交互表）。
+    pub fn apply(&self) -> RuleApply {
+        if self.always_apply {
+            RuleApply::Always
+        } else if !self.globs.is_empty() {
+            RuleApply::Glob
+        } else if !self.description.trim().is_empty() {
+            RuleApply::Description
+        } else {
+            RuleApply::Manual
+        }
+    }
+
+    /// 本条规则的正文是否应当进入本轮提示词。
+    ///
+    /// `touched` 是**相对工作区**（正斜杠）的文件路径集合，由调用方归一后传入
+    /// （归一唯一实现 [`rel_path`]）。`Always` 不看它；`Glob` 命中任一模式即算命中。
+    pub fn wants_body(&self, touched: &[String]) -> bool {
+        match self.apply() {
+            RuleApply::Always => true,
+            RuleApply::Glob => {
+                !touched.is_empty()
+                    && self
+                        .globs
+                        .iter()
+                        .any(|g| touched.iter().any(|p| crate::tools::glob::matches(g, p)))
+            }
+            RuleApply::Description | RuleApply::Manual => false,
+        }
+    }
 }
 
-/// 收集工作区规则：根 `AGENTS.md` + `.coder/rules/` 下全部文件（按文件名排序）。
+/// 收集自定义规则：根 `AGENTS.md` + 全局层 + 工作区层（每层按相对路径排序）。
 /// 任何一步失败都跳过（warn），保证 agent 循环不因规则问题中断。
 pub fn collect(cwd: &str) -> Vec<Rule> {
     let mut out: Vec<Rule> = Vec::new();
@@ -163,7 +204,8 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
     out
 }
 
-/// 收集一个**自定义规则层**目录（按文件名排序；跳过子目录与隐藏文件），带两个防失控上限。
+/// 递归收集一个**自定义规则层**目录（按相对路径排序；跳过隐藏项与非 `*.md`），
+/// 带条数与总体积两个防失控上限。
 ///
 /// **同名跨层覆盖**：本层规则与已在场的低层规则同名时**替换那一条**（位置留在原处），
 /// 而不是并列追加——两条同名规则同时注入就是让模型自己挑，用户改了上面那份却发现
@@ -172,17 +214,8 @@ pub fn collect(cwd: &str) -> Vec<Rule> {
 /// 内置规则不经本函数（[`collect`] 不含内置）：「自定义覆盖内置」发生在渲染期，
 /// 见 [`render_for_prompt`]。
 fn read_rule_dir(dir: &Path, layer: RuleLayer, out: &mut Vec<Rule>, total: &mut usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return; // 目录不存在 = 该层无规则，正常情况
-    };
-    let mut files: Vec<std::path::PathBuf> = rd
-        .flatten()
-        .filter(|e| {
-            let Ok(meta) = e.metadata() else { return false };
-            meta.is_file() && !e.file_name().to_string_lossy().starts_with('.')
-        })
-        .map(|e| e.path())
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    walk_rule_files(dir, 0, &mut files);
     files.sort();
     let layer_label = layer.label();
     for p in files {
@@ -211,14 +244,42 @@ fn read_rule_dir(dir: &Path, layer: RuleLayer, out: &mut Vec<Rule>, total: &mut 
     }
 }
 
-/// 规则介绍（描述）的字符上限（frontmatter `description` 或正文首行超长时截断）。
-pub const MAX_RULE_DESC_CHARS: usize = 120;
+/// 递归收集 `*.md` 规则文件（跳过隐藏文件/目录与深度超限的子树）。
+fn walk_rule_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > MAX_RULE_DEPTH {
+        tracing::warn!("规则目录深度超过 {MAX_RULE_DEPTH}: {}", dir.display());
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return; // 目录不存在 = 该层无规则，正常情况
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            walk_rule_files(&e.path(), depth + 1, out);
+        } else if ft.is_file() && is_rule_file(&name) {
+            out.push(e.path());
+        }
+    }
+}
+
+/// 只认 `*.md`（Cursor：扩展名决定是否被规则系统识别，别的扩展名一律忽略）。
+fn is_rule_file(file_name: &str) -> bool {
+    Path::new(file_name)
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case(RULE_EXT))
+        .unwrap_or(false)
+}
 
 /// 读取单条规则文件；缺失返回 None，读取/转码失败 warn 后返回 None。
 ///
 /// `always_full` 为真（`AGENTS.md`）：**不解析 frontmatter、恒全量**，正文即整份文件。
-/// 否则：解析可选的 frontmatter（`name` / `description` / `inject`），正文取 frontmatter 之后的部分。
-/// `layer` 原样写进返回值（只影响渲染分组与「谁能覆盖谁」的判据）。
+/// 否则：解析 frontmatter（`name` / `description` / `globs` / `alwaysApply`），
+/// 正文取 frontmatter 之后的部分。
 fn read_rule(path: &Path, file_name: &str, always_full: bool, layer: RuleLayer) -> Option<Rule> {
     let Ok(meta) = std::fs::metadata(path) else {
         return None;
@@ -238,8 +299,8 @@ fn read_rule(path: &Path, file_name: &str, always_full: bool, layer: RuleLayer) 
             // 模型拿到的是被静默损坏的指令。
             let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
 
-            let (name, description, inject, raw_body) = if always_full {
-                (file_name.to_string(), String::new(), RuleInject::Full, text)
+            let (name, description, globs, always_apply, raw_body) = if always_full {
+                (file_name.to_string(), String::new(), Vec::new(), true, text)
             } else {
                 let fm = crate::frontmatter::split(&text);
                 let name = crate::frontmatter::value(fm.head, "name")
@@ -248,14 +309,17 @@ fn read_rule(path: &Path, file_name: &str, always_full: bool, layer: RuleLayer) 
                 let body = fm.body.trim().to_string();
                 let description = crate::frontmatter::value(fm.head, "description")
                     .filter(|s| !s.trim().is_empty())
+                    .map(|s| crate::text::truncate_chars(&s, MAX_RULE_DESC_CHARS))
                     .unwrap_or_else(|| first_line(&body));
-                let inject = RuleInject::parse(crate::frontmatter::value(fm.head, "inject"));
-                (name, description, inject, fm.body.to_string())
+                let globs = parse_globs(fm.head);
+                let always_apply = crate::frontmatter::value(fm.head, "alwaysApply")
+                    .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                (name, description, globs, always_apply, fm.body.to_string())
             };
 
             let truncated = raw_body.len() > PER_RULE_MAX_BYTES;
-            // 字符边界回退由 `text::truncate_bytes` 唯一实现（旧实现五处各写一遍同样的循环）。
-            // 未超限时移动原串，不白克隆一份。
+            // 字符边界回退由 `text::truncate_bytes` 唯一实现。
             let body = if truncated {
                 crate::text::truncate_bytes(&raw_body, PER_RULE_MAX_BYTES).to_string()
             } else {
@@ -266,7 +330,8 @@ fn read_rule(path: &Path, file_name: &str, always_full: bool, layer: RuleLayer) 
             Some(Rule {
                 name,
                 description,
-                inject,
+                globs,
+                always_apply,
                 source,
                 body,
                 truncated,
@@ -278,6 +343,22 @@ fn read_rule(path: &Path, file_name: &str, always_full: bool, layer: RuleLayer) 
             None
         }
     }
+}
+
+/// 解析 `globs`：逗号分隔（Cursor 口径），去掉两端空白与引号，丢空项。
+///
+/// 也接受 `[a, b]` 中括号形态——手写时很容易顺手写成数组，而写错的后果是
+/// 「规则静默不生效」，所以两种都收。
+fn parse_globs(head: &str) -> Vec<String> {
+    crate::frontmatter::value(head, "globs")
+        .map(|raw| {
+            raw.trim_matches(['[', ']'])
+                .split(',')
+                .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 文件名去扩展名（`a-git.md` → `a-git`）；无扩展名则原样。
@@ -300,8 +381,7 @@ fn first_line(body: &str) -> String {
 
 /// 内置规则文件清单：`(文件名（不含扩展名）, 编译期内嵌正文)`。
 ///
-/// 每份自带 frontmatter（`name` / `description` / `inject`），与工作区规则同一套解析——
-/// 因此「哪些全量、哪些只给介绍」在文件里一眼可见，改一行即可调整。
+/// 每份自带 frontmatter（`description` / `globs` / `alwaysApply`），与工作区规则同一套解析。
 const BUILTIN_RULE_FILES: &[(&str, &str)] = &[
     (
         "working-principles",
@@ -327,16 +407,13 @@ const BUILTIN_RULE_FILES: &[(&str, &str)] = &[
 
 /// 内置规则的**落盘路径**（`<数据目录>/builtin-rules/<文件名>.md`）。
 ///
-/// 它同时是提示词里给模型的读取路径：`inject: index` 的内置规则只出现介绍行，
+/// 它同时是提示词里给模型的读取路径：正文不在提示词里的内置规则只出现介绍行，
 /// 正文要按这个路径 `read_file` 取（见 [`materialize_builtin_rules`]）。
 pub fn builtin_rule_path(stem: &str) -> std::path::PathBuf {
     crate::paths::builtin_rules_dir().join(format!("{stem}.md"))
 }
 
 /// 内置规则（宿主随附，`include_str!` 编译期内嵌、随版本发布、不可被工作区修改）。
-///
-/// 与工作区规则**同一套 frontmatter**：`inject: full` 注入正文；缺省 `index` 只注入介绍行，
-/// 正文由模型按 [`builtin_rule_path`] 的落盘副本按需读取。
 pub fn builtin() -> Vec<Rule> {
     BUILTIN_RULE_FILES
         .iter()
@@ -348,11 +425,15 @@ pub fn builtin() -> Vec<Rule> {
             let body = fm.body.trim().to_string();
             let description = crate::frontmatter::value(fm.head, "description")
                 .filter(|s| !s.trim().is_empty())
+                .map(|s| crate::text::truncate_chars(&s, MAX_RULE_DESC_CHARS))
                 .unwrap_or_else(|| first_line(&body));
             Rule {
                 name,
                 description,
-                inject: RuleInject::parse(crate::frontmatter::value(fm.head, "inject")),
+                globs: parse_globs(fm.head),
+                always_apply: crate::frontmatter::value(fm.head, "alwaysApply")
+                    .map(|v| v.trim().eq_ignore_ascii_case("true"))
+                    .unwrap_or(false),
                 source: builtin_rule_path(stem).to_string_lossy().into_owned(),
                 body,
                 truncated: false,
@@ -364,8 +445,8 @@ pub fn builtin() -> Vec<Rule> {
 
 /// 把内置规则**落盘**到 [`crate::paths::builtin_rules_dir`]（启动时调用一次，幂等覆盖写）。
 ///
-/// 为什么必须落盘：`inject: index` 的内置规则正文**不在提示词里**，模型要按提示词里给的路径
-/// `read_file` 取全文——磁盘上必须有一份与当前版本一致的副本。整体覆盖写：内置规则随版本发布，
+/// 为什么必须落盘：正文不进提示词的内置规则，模型要按提示词里给的路径 `read_file` 取全文
+/// ——磁盘上必须有一份与当前版本一致的副本。整体覆盖写：内置规则随版本发布，
 /// 不承接用户修改（改了会在下次启动被覆盖回去）。
 ///
 /// 失败只 warn（退化为「只有介绍行」），绝不阻塞启动。返回成功写入的文件数。
@@ -385,11 +466,14 @@ pub fn materialize_builtin_rules() -> usize {
     written
 }
 
-/// 渲染 `{{project_context}}`：AGENTS.md 全文 → 内置规则 → 工作区规则（介绍行 + `full` 正文）。
+/// 渲染 `{{project_context}}` 的规则部分：AGENTS.md 全文 → 内置规则 → 全局规则 → 工作区规则。
 ///
-/// 两类规则同一套口径：**先列全部介绍行**（名称 + 描述 + 路径），再把标 `inject: full` 的正文附上——
-/// 未展开的规则模型可用 `read_file` 按路径读全文（与技能清单同思想）。空输入返回空串。
-pub fn render_for_prompt(rules: &[Rule]) -> String {
+/// `touched` 是本轮「上下文里的文件」（相对工作区、正斜杠），用于 `globs` 判定；
+/// 传空切片等于「没有文件在上下文里」，`Glob` 档规则退化为只列介绍行。
+///
+/// 每层**先列全部介绍行**（名称 + 档位 + 描述 + 路径 + globs），再把该给正文的附上——
+/// 未展开的规则模型可用 `read_file` 按路径读全文。
+pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
     let mut out = String::new();
 
     // 1) AGENTS.md（工作区硬约束，恒全量）
@@ -401,15 +485,13 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
         }
     }
 
-    // 2) 内置规则（宿主随附）：`index` 只给介绍行（正文按落盘路径读），`full` 给正文。
+    // 2) 内置规则（宿主随附）。
     //
     // **同名自定义规则压掉内置那条**：用户写一条同名规则（全局层或工作区层）即让内置那份
-    // 整条消失——两份同名规则同时在场时模型无从判断该听谁，而且「改了上面那份」也不成立。
+    // 整条消失——两份同名规则同时在场时模型无从判断该听谁。
     let bi: Vec<Rule> = builtin()
         .into_iter()
         .filter(|r| {
-            // `collect` 不含内置规则，因此这份自定义清单里本来就不会有内置条目；
-            // 显式排除只是把「内置不会被自己的名字压掉」这条意图写进判据。
             let shadowed = rules.iter().any(|c| !c.is_builtin() && c.name == r.name);
             if shadowed {
                 tracing::info!(rule = %r.name, "自定义规则与内置规则同名，内置那份已被覆盖");
@@ -417,26 +499,13 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
             !shadowed
         })
         .collect();
-    if !bi.is_empty() {
-        out.push_str("## 内置规则\n");
-        let (intro, full): (Vec<&Rule>, Vec<&Rule>) =
-            bi.iter().partition(|r| r.inject == RuleInject::Index);
-        if !intro.is_empty() {
-            out.push_str("以下内置规则未展开正文，需要时用 read_file 按路径读取全文：\n");
-            for r in &intro {
-                out.push_str(&format!(
-                    "- {}: {}（{}）\n",
-                    r.name,
-                    r.description,
-                    display_path(&r.source)
-                ));
-            }
-            out.push('\n');
-        }
-        for r in full {
-            out.push_str(&format!("### {}\n{}\n\n", r.name, r.body.trim()));
-        }
-    }
+    render_rule_block(
+        &mut out,
+        "## 内置规则",
+        "宿主随附、随版本发布。未展开正文的用 read_file 按给出的路径读取全文：",
+        &bi.iter().collect::<Vec<&Rule>>(),
+        touched,
+    );
 
     // 3) 自定义规则：**全局层与工作区层各自成块**（块名即层名），顺序表达层级——
     //    全局是这台机器的通用约定，工作区是本项目的细则；越靠后越具体、同名时越优先。
@@ -449,8 +518,9 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
     render_rule_block(
         &mut out,
         "## 全局规则",
-        "以下规则由数据目录载入（本机所有工作区共用）；未展开正文的用 read_file 按路径读取全文：",
+        "由数据目录载入（本机所有工作区共用）。未展开正文的用 read_file 按给出的路径读取全文：",
         &global,
+        touched,
     );
     let ws: Vec<&Rule> = rules
         .iter()
@@ -459,19 +529,25 @@ pub fn render_for_prompt(rules: &[Rule]) -> String {
     render_rule_block(
         &mut out,
         "## 工作区规则",
-        "以下规则由工作区载入；未展开正文的用 read_file 按路径读取全文：",
+        "由工作区载入。未展开正文的用 read_file 按给出的路径读取全文：",
         &ws,
+        touched,
     );
 
     out.trim_end().to_string()
 }
 
-/// 渲染一个规则块：先列全部介绍行（名称 + 描述 + 路径），再附 `inject: full` 的正文。
+/// 渲染一个规则块：先列介绍行（名称 + 档位 + 描述 + 路径 + globs），再附该给正文的。
 ///
-/// 全局层与工作区层共用它：两块的渲染口径必须一致，各写一份必然漂移，而漂移不报错。
-/// 路径用 [`rel_source`]：工作区规则缩成 `.coder/rules/x.md`（可照拄），
-/// 全局规则不在 `.coder/` 下，因此保留绝对路径——那是模型唯一能读到它的路径。
-fn render_rule_block(out: &mut String, title: &str, intro: &str, items: &[&Rule]) {
+/// 三个层共用它：口径必须一致，各写一份必然漂移，而漂移不报错。
+/// 收 `&[&Rule]` 而不是 `&[Rule]`：三层里两层是筛出来的引用（不复制整条规则）。
+fn render_rule_block(
+    out: &mut String,
+    title: &str,
+    intro: &str,
+    items: &[&Rule],
+    touched: &[String],
+) {
     if items.is_empty() {
         return;
     }
@@ -480,15 +556,24 @@ fn render_rule_block(out: &mut String, title: &str, intro: &str, items: &[&Rule]
     out.push_str(intro);
     out.push('\n');
     for r in items {
-        let rel = rel_source(&r.source);
-        if r.description.is_empty() {
-            out.push_str(&format!("- {}（{}）\n", r.name, rel));
-        } else {
-            out.push_str(&format!("- {}: {}（{}）\n", r.name, r.description, rel));
+        out.push_str("- ");
+        out.push_str(&r.name);
+        if !r.description.is_empty() {
+            out.push_str(": ");
+            out.push_str(&r.description);
         }
+        let mut meta: Vec<String> = vec![apply_label_cn(r.apply()).to_string()];
+        if !r.globs.is_empty() {
+            meta.push(format!("globs: {}", r.globs.join(", ")));
+        }
+        out.push_str(&format!(
+            "（{}；{}）\n",
+            meta.join("；"),
+            rel_source(&r.source)
+        ));
     }
     out.push('\n');
-    for r in items.iter().filter(|r| r.inject == RuleInject::Full) {
+    for r in items.iter().filter(|r| r.wants_body(touched)) {
         if r.truncated {
             out.push_str(&format!(
                 "### {}\n（内容超过 {PER_RULE_MAX_BYTES} 字节，已截断；完整内容请用 read_file 读取 {}）\n{}\n\n",
@@ -502,14 +587,53 @@ fn render_rule_block(out: &mut String, title: &str, intro: &str, items: &[&Rule]
     }
 }
 
+/// 档位的中文说明（进提示词，让模型知道这条规则为什么在场 / 为什么只有介绍行）。
+fn apply_label_cn(a: RuleApply) -> &'static str {
+    match a {
+        RuleApply::Always => "恒生效",
+        RuleApply::Glob => "按文件匹配",
+        RuleApply::Description => "按需读取",
+        RuleApply::Manual => "需显式提及",
+    }
+}
+
+/// 本轮会拿到正文的规则名集合（排序后）。
+///
+/// 判据与 [`Rule::wants_body`] **同一个**（不自立一套），用途是让调用方比较「本轮命中集合
+/// 与上次渲染时一样吗」——只有变了才值得重渲染 system（上游前缀缓存不为稳态付代价）。
+/// 内置规则的同名遮蔽在这里同样生效：被自定义规则压掉的那条不算命中。
+pub fn body_rule_names(cwd: &str, touched: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let custom = collect(cwd);
+    names.extend(
+        custom
+            .iter()
+            .filter(|r| r.wants_body(touched))
+            .map(|r| r.name.clone()),
+    );
+    names.extend(
+        builtin()
+            .iter()
+            .filter(|r| {
+                let shadowed = custom.iter().any(|c| !c.is_builtin() && c.name == r.name);
+                !shadowed && r.wants_body(touched)
+            })
+            .map(|r| r.name.clone()),
+    );
+    names.sort();
+    names
+}
+
 /// 渲染 `{{project_context}}` 的**完整**产物：规则之后追加记忆库介绍行。
 ///
 /// 为什么记忆排在规则之后：规则是「必须怎么做」的硬约束，记忆是「东西是什么样」的事实缓存，
 /// 权威性递减；而两者都是**索引**（记忆正文一律不在场，见 [`crate::memory`]）。
-/// 装配单点：[`crate::agent::build_system_prompt`] 链只调本函数，不再自己拼两段——
-/// 否则「记忆放哪、在不在」就有了第二处判断。
-pub fn render_project_context(rules: &[Rule], memory: &[crate::memory::MemoryItem]) -> String {
-    let mut out = render_for_prompt(rules);
+pub fn render_project_context(
+    rules: &[Rule],
+    memory: &[crate::memory::MemoryItem],
+    touched: &[String],
+) -> String {
+    let mut out = render_for_prompt(rules, touched);
     let mem = crate::memory::render_for_prompt(memory);
     if !mem.is_empty() {
         if !out.is_empty() {
@@ -518,6 +642,30 @@ pub fn render_project_context(rules: &[Rule], memory: &[crate::memory::MemoryIte
         out.push_str(&mem);
     }
     out
+}
+
+/// 把任意路径归一为**相对工作区**、正斜杠、无 `./` 前缀的形态，供 globs 匹配。
+///
+/// 不在工作区内的绝对路径原样（正斜杠）返回：它匹配不上 `src/**` 这类相对模式是正确行为，
+/// 而不归一就直接比会让「绝对路径 vs 相对模式」永远不命中。
+pub fn rel_path(cwd: &str, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let norm = raw.replace('\\', "/");
+    let base = cwd.trim().replace('\\', "/");
+    let base = base.trim_end_matches('/');
+    let out = match norm.strip_prefix(base) {
+        Some(rest) => rest.trim_start_matches('/').to_string(),
+        None => norm,
+    };
+    let out = out.strip_prefix("./").unwrap_or(&out).to_string();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// 来源路径归一为正斜杠（提示词里 Windows 反斜杠路径不可直接引用）。
@@ -544,9 +692,6 @@ pub const MAX_INDEX_NAME_CHARS: usize = 80;
 /// 目录以尾随 `/` 标记，与文件名区分（模型据此判断该 `read_file` 还是该 `list_dir` 下一层）。
 /// 只给名称不给大小/时间：这两项对「先判断该读哪个文件」几乎没有增量信息，
 /// 却会让段体积随条目数线性膨胀。
-/// 目录不存在（cwd 已失效）或读取失败 → 空清单；条数超 [`MAX_ROOT_ITEMS`] 截断并 warn。
-/// 排序：带点前缀的配置项（`.coder` 等）优先展示，其余按名称升序，
-/// 同权内目录排在文件之前（确定性输出，不随文件系统枚举顺序抖动）。
 pub fn collect_root_files(cwd: &str) -> Vec<String> {
     let dir = Path::new(cwd);
     let Ok(rd) = std::fs::read_dir(dir) else {

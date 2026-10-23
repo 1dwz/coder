@@ -80,7 +80,7 @@ pub(crate) struct RulesQuery {
     pub(crate) session_id: String,
 }
 
-/// 规则列表（AGENTS.md + 全局层 + 工作区层）：名称、介绍、注入强度、层、来源、
+/// 规则列表（AGENTS.md + 全局层 + 工作区层）：名称、介绍、生效档位、globs、层、来源、
 /// 字节数与正文预览。
 pub(super) async fn list_rules(
     State(state): State<SharedState>,
@@ -98,7 +98,9 @@ pub(super) async fn list_rules(
             serde_json::json!({
                 "name": r.name,
                 "description": r.description,
-                "inject": r.inject.label(),
+                "apply": r.apply().label(),
+                "alwaysApply": r.always_apply,
+                "globs": r.globs,
                 "layer": r.layer.label(),
                 "source": r.source,
                 "bytes": r.body.len(),
@@ -107,15 +109,17 @@ pub(super) async fn list_rules(
             })
         })
         .collect();
-    // 内置规则（宿主随附、按 frontmatter 区分注入）单独一段返回，供设置页并列展示。
-    // `path` = 落盘副本路径（`inject: index` 的正文要按它读取）。
+    // 内置规则（宿主随附、按 frontmatter 分档）单独一段返回，供设置页并列展示。
+    // `path` = 落盘副本路径（正文不进提示词的规则要按它读取）。
     let builtin: Vec<serde_json::Value> = crate::rules::builtin()
         .iter()
         .map(|r| {
             serde_json::json!({
                 "name": r.name,
                 "description": r.description,
-                "inject": r.inject.label(),
+                "apply": r.apply().label(),
+                "alwaysApply": r.always_apply,
+                "globs": r.globs,
                 "path": r.source,
                 "bytes": r.body.len(),
             })

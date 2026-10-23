@@ -1,7 +1,7 @@
 ---
 name: 如何写子代理
 description: 自定义子代理类型的写法：选型字段与 tools 真门禁
-inject: index
+alwaysApply: false
 ---
 # 如何写子代理
 

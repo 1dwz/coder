@@ -40,6 +40,13 @@ pub(super) async fn main_prompt(
         Err(resp) => return *resp,
     };
     let session_id = q.session_id.trim();
+    // 规则 `globs` 档的命中依据要从**会话**的读写历史里取：预览带 session_id 时用真的，
+    // 只给 cwd 时无历史可查（表现为 Glob 档只列介绍行，与一轮刚开头的真实行为一致）。
+    let touched = if session_id.is_empty() {
+        Vec::new()
+    } else {
+        crate::agent::touched_paths(&state, session_id, &cwd)
+    };
     let model_identity = crate::settings::resolve_model(
         &state.db,
         crate::settings::Purpose::Chat {
@@ -48,8 +55,15 @@ pub(super) async fn main_prompt(
     )
     .model
     .map(|m| m.identity());
-    let (system, context) =
-        crate::agent::build_system_prompt(&cwd, &state, true, model_identity.as_ref(), None).await;
+    let (system, context) = crate::agent::build_system_prompt(
+        &cwd,
+        &state,
+        true,
+        model_identity.as_ref(),
+        None,
+        &touched,
+    )
+    .await;
     Json(serde_json::json!({ "system": system, "context": context })).into_response()
 }
 
@@ -97,6 +111,11 @@ pub(super) async fn preview(
     } else {
         Some(a.tools.as_slice())
     };
+    let touched = if session_id.is_empty() {
+        Vec::new()
+    } else {
+        crate::agent::touched_paths(&state, session_id, &cwd)
+    };
     let (system, context) = crate::agent::build_system_prompt_with_override(
         &cwd,
         &state,
@@ -104,6 +123,7 @@ pub(super) async fn preview(
         model_identity.as_ref(),
         Some(a.instructions.as_str()),
         tool_limit,
+        &touched,
     )
     .await;
     Json(serde_json::json!({ "system": system, "context": context })).into_response()

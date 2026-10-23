@@ -91,8 +91,9 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules,
   const toolsUnknown = !Array.isArray(tools)
   const skillsUnknown = !Array.isArray(skills)
   const { builtin, plugin } = splitTools(tools)
-  // 注入强度徽标：`full` = 正文进 system；缺省 index = 只给一行介绍（模型按需 read_file）。
-  const injectLabel = (v) => (v === 'full' ? '全量注入' : '仅介绍')
+  // 注入档位徽标：按 Cursor 的四档语义展示（always / glob / description / manual）。
+  const applyLabel = (v) =>
+    ({ always: '恒生效', glob: '按文件匹配', description: '按需读取', manual: '需显式提及' })[v] || '按需读取'
   return (
     <div className="settings-form catalog">
       <p className="hint" style={{ marginTop: 0 }}>
@@ -173,19 +174,23 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules,
 
       <CatalogGroup title="内置规则（宿主随附）" count={(builtinRules || []).length}>
         <p className="hint" style={{ marginTop: 0 }}>
-          由宿主随版本发布、编译期内嵌，<strong>不可修改</strong>；按各条 <code>inject</code> 注入：
-          标「全量注入」的正文进系统提示词，标「仅介绍」的只给一行介绍
-          （正文按路径读取，副本落盘在数据目录 <code>builtin-rules/</code>）。
+          由宿主随版本发布、编译期内嵌，<strong>不可修改</strong>；按各条 frontmatter 决定生效方式
+          （与 Cursor 同一套字段：<code>alwaysApply</code> / <code>globs</code> / <code>description</code>）：
+          标「恒生效」的正文每轮进系统提示词，「按文件匹配」的在本轮上下文有文件命中 globs 时进，
+          其余只给一行介绍（正文按路径读取，副本落盘在数据目录 <code>builtin-rules/</code>）。
         </p>
         {(builtinRules || []).map((r) => (
           <CatalogItem
             key={r.name}
             name={r.name}
             desc={r.description}
-            title={`${r.name}（${injectLabel(r.inject)}，${r.bytes} 字节）`}
+            title={`${r.name}（${applyLabel(r.apply)}，${r.bytes} 字节）`}
             spread
           >
-            <div className="catalog-item-meta">{injectLabel(r.inject)} · {r.bytes} 字节</div>
+            <div className="catalog-item-meta">{applyLabel(r.apply)} · {r.bytes} 字节</div>
+            {Array.isArray(r.globs) && r.globs.length > 0 && (
+              <div className="catalog-item-desc spread">globs：{r.globs.join(', ')}</div>
+            )}
             {r.path && <div className="catalog-item-desc" title={r.path}>{r.path}</div>}
           </CatalogItem>
         ))}
@@ -193,9 +198,10 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules,
 
       <CatalogGroup title="项目规则（当前工作区）" count={(wsRules || []).length}>
         <p className="hint" style={{ marginTop: 0 }}>
-          工作区根目录 <code>AGENTS.md</code>（恒全量）与 <code>.coder/rules/*.md</code> 会自动载入
-          并注入系统提示词（含无人值守与子代理）。工作区规则缺省只注入一行介绍，
-          正文需在 frontmatter 写 <code>inject: full</code>。
+          工作区根目录 <code>AGENTS.md</code>（恒全量）与 <code>.coder/rules/</code>（递归收 <code>*.md</code>）
+          会自动载入并注入系统提示词（含无人值守与子代理）。生效方式由 frontmatter 决定：
+          <code>alwaysApply: true</code> 恒生效；写 <code>globs</code> 则按本轮工具读写过的文件匹配；
+          只写 <code>description</code> 时模型按需 <code>read_file</code> 取正文。
         </p>
         {!current && <p className="hint">打开一个任务会话后可查看该工作区的规则。</p>}
         {current && !wsRules && <p className="hint">规则读取失败（见浏览器控制台），并非「该工作区没有」。</p>}
@@ -211,8 +217,11 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules,
             spread
           >
             <div className="catalog-item-meta">
-              {r.name === 'AGENTS.md' ? '全量注入' : injectLabel(r.inject)} · {r.bytes} 字节{r.truncated ? ' · 已截断' : ''}
+              {r.name === 'AGENTS.md' ? '恒全量' : applyLabel(r.apply)} · {r.bytes} 字节{r.truncated ? ' · 已截断' : ''}
             </div>
+            {Array.isArray(r.globs) && r.globs.length > 0 && (
+              <div className="catalog-item-desc spread">globs：{r.globs.join(', ')}</div>
+            )}
           </CatalogItem>
         ))}
       </CatalogGroup>

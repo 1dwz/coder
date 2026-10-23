@@ -11,7 +11,7 @@
 //! 1. **工作区缺失 ⇒ 只读**：工作目录被删除/改名/盘未挂载时，写类工具与命令执行一律拒绝
 //!    （判据唯一实现在 [`crate::workspaces::dir_exists`]）。这是宿主的安全回退，不是用户可选的模式。
 //! 2. **子代理类型自己的 `tools`**（`tool_limit`，主任务为 `None`）：白名单，名单外既不下发
-//!    也不执行；协议工具（`update_plan` / `finish_task`）不受它约束。
+//!    也不执行；协议工具（`todo_write` / `finish_task`）不受它约束。
 //!
 //! 两条轴在同一个 [`Pipeline::check`] 里求交，拒绝文案**说清是哪一层拦的**——
 //! 「工作区不存在」与「你这种子代理类型不让用」的下一步动作完全不同。
@@ -106,7 +106,7 @@ impl<'a> Pipeline<'a> {
         }
 
         // 子代理类型白名单。协议工具不受本层约束：类型白名单回答「这个类型能对外部世界做什么」，
-        // 而 `update_plan` / `finish_task` 只是本轮的协议动作（一个写库、一个声明收尾）。
+        // 而 `todo_write` / `finish_task` 只是本轮的协议动作（一个写库、一个声明收尾）。
         if let Some(limit) = self.tool_limit {
             if !crate::tool_catalog::is_protocol(canonical) {
                 let allowed = limit
@@ -170,7 +170,7 @@ mod tests {
             "read_file",
             "list_dir",
             "search_code",
-            "update_plan",
+            "todo_write",
             "finish_task",
             "ask_user_question",
             "spawn_subagent",

@@ -1,6 +1,6 @@
 ---
 description: MCP 配置字段与热重载口径
-inject: full
+alwaysApply: true
 ---
 # MCP 配置字段
 

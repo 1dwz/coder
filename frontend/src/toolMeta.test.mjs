@@ -74,11 +74,11 @@ function toolNamesFromSource() {
   assert.ok(/mcp_reconnect_tool_def_def/.test(agentSrc), '解析不到 mcp_reconnect 的工具定义')
   names.add('mcp_reconnect')
 
-  // `plan` / `finish`：`plan.rs` / `finish.rs` 的 `TOOL_NAME` 常量。
+  // `todo` / `finish`：`todo.rs` / `finish.rs` 的 `TOOL_NAME` 常量。
   // 它们由 `catalog_names()` 单独 push（不在 `builtin_defs` 里，`builtin_defs()` 只含
   // fs/shell/search/ask —— 见 `tools/mod.rs::builtin_defs`）。
   for (const [rel, re] of [
-    ['plan.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
+    ['todo.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
     ['finish.rs', /pub const TOOL_NAME: &str = "([^"]+)";/],
   ]) {
     const m = read(rel).match(re)
@@ -106,7 +106,12 @@ function toolNamesFromSource() {
   return [...names].sort()
 }
 
-/// 线上名单（**首选来源**）：拿不到就返回 null，由用例决定是回落源码还是失败。
+/// 线上名单（**可选补强**）：拿不到就返回 null。
+///
+/// 用它作「源码解析漏了某个工具」的独立校验；但**不能无条件当权威**：
+/// 线上服务可能落后于当前源码（改了工具名但还没构建部署——自迭代项目里这是常态），
+/// 此时它多出的旧名字会把 `TOOL_META` 的正确条目判成死键、把缺失判成缺陷，
+/// 而「服务陈旧」不是前端的问题，且会把 `build.ps1`（它先跑 npm test）卡成死循环。
 async function toolNamesFromService() {
   for (const base of ['http://127.0.0.1:7610', 'http://127.0.0.1:3099']) {
     try {
@@ -160,10 +165,25 @@ function resolveKeys(keys) {
 
 let service = null
 
+/// 权威名单：**源码赢**。
+///
+/// 线上服务只在「与源码一致」时被信任（两者结论相同）；只要不一致就说明服务不是当前源码
+/// 构建的（改了工具名还没部署），那就必须用源码——否则会把正确条目判成缺陷，
+/// 而 `build.ps1` 先跑 npm test，判错的后果是整个部署链路被卡死。
+function authoritativeNames() {
+  const fromSource = toolNamesFromSource()
+  if (!service) return { names: fromSource, source: 'Rust 源码' }
+  const same = service.list.length === fromSource.length && service.list.every((n, i) => n === fromSource[i])
+  if (same) return { names: fromSource, source: `GET ${service.base}/api/tools 与源码一致` }
+  return {
+    names: fromSource,
+    source: `Rust 源码（线上 ${service.base} 的工具名与当前源码不一致，说明服务未重新部署，按源码判）`,
+  }
+}
+
 t('每个内置工具都在 TOOL_META 里有条目（否则工具卡显示裸英文名）', async () => {
   service = await toolNamesFromService()
-  const names = service ? service.list : toolNamesFromSource()
-  const source = service ? `GET ${service.base}/api/tools` : 'Rust 源码'
+  const { names, source } = authoritativeNames()
   assert.ok(names.length >= 15, `内置工具名清单只有 ${names.length} 个，来源=${source}，断言已无意义`)
 
   const { keys } = toolMetaKeys()
@@ -187,11 +207,10 @@ t('TOOL_META 不得有「后端已经没有」的死键（改名/删除后必须
   // 并集同时保住原意：一个**两边都没有**的键仍然会被抓出来（那才是真的死键——
   // 改名后没人同步、该条目永远不会命中）。源码侧是从各模块 `TOOL_NAME` 常量解析的，
   // 本身就是权威来源，不会把已删名字带进来。
-  const names = new Set([
+  const known = new Set([
     ...(service ? service.list : []),
     ...toolNamesFromSource(),
   ])
-  const known = names
   // 外部工具映射表（TOOL_META 只管内置；`mcp__*` / `ex__*` 走 parseExternalToolName）
   const resolved = resolveKeys(toolMetaKeys().keys)
   const dead = [...resolved].filter((k) => !known.has(k))
@@ -218,7 +237,7 @@ t('TOOL_META 里有参数的条目必须声明 key（否则摘要恒为空）', 
   const block = src.match(/const TOOL_META = \{([\s\S]*?)\n\}/)[1]
   // 无参数 / 自带专用卡片的工具：不需要 key
   const noKey = new Set([
-    'spawn_subagent', 'update_plan', 'finish_task', 'finish_goal', 'get_goal_status',
+    'spawn_subagent', 'todo_write', 'finish_task', 'finish_goal', 'get_goal_status',
     // ask_user_question 走独立的 AskCard（问题清单来自 questions 参数，卡片自己渲染），
     // 行内摘要由 AskCard 产生，不经 `TOOL_META.key`。
     'ask_user_question',

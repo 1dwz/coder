@@ -361,19 +361,20 @@ system 消息 =
 | --- | --- |
 | `prompt/system.md` | 主 agent 的内置 system 模板（`.coder/system.md` 缺失时使用） |
 | `prompt/agent/{general,explore}.md` | 两个内置子代理类型的**提示词**（角色 + 类型专属规则） |
-| `rules/working-principles.md` | 内置规则：通用行事准则、动作安全与版本控制（`inject: full`，所有会话共享） |
-| `rules/engineering-facts.md` | 内置规则：工程事实现行值（`inject: full`，所有会话共享） |
-| `rules/tool-discipline.md` | 内置规则：跨工具调用纪律（`inject: full`） |
-| `rules/rule-maintenance.md` | 内置规则：规则与记忆维护纪律（`inject: full`） |
-| `rules/how-to-write-agent.md` | 内置规则：如何写子代理（`inject: index`） |
+| `rules/working-principles.md` | 内置规则：通用行事准则、动作安全与版本控制（`alwaysApply: true`，所有会话共享） |
+| `rules/engineering-facts.md` | 内置规则：工程事实现行值（`alwaysApply: true`，所有会话共享） |
+| `rules/tool-discipline.md` | 内置规则：跨工具调用纪律（`alwaysApply: true`） |
+| `rules/rule-maintenance.md` | 内置规则：规则与记忆维护纪律（`alwaysApply: true`） |
+| `rules/how-to-write-agent.md` | 内置规则：如何写子代理（仅 `description`，正文按需读取） |
 
-- **内置规则与工作区规则同一套 frontmatter**（`name` / `description` / `inject`）：标 `full` 的
-  正文进系统提示词；缺省 `index` 的只出现介绍行，正文由 `rules::materialize_builtin_rules` 在
-  **启动时落盘**到 `<数据目录>/builtin-rules/*.md`（幂等覆盖写），模型按提示词里给的路径
-  `read_file` 取全文。落盘副本**不承接用户修改**（下次启动被覆盖回去）。
+- **内置规则与工作区规则同一套 frontmatter**（Cursor 那三个字段：`alwaysApply` / `globs` /
+  `description`，详见 §5.4）：`alwaysApply: true` 的正文进系统提示词；没有 `globs` 且只需介绍行的，
+  正文由 `rules::materialize_builtin_rules` 在**启动时落盘**到 `<数据目录>/builtin-rules/*.md`
+  （幂等覆盖写），模型按提示词里给的路径 `read_file` 取全文。落盘副本**不承接用户修改**
+  （下次启动被覆盖回去）。
 
 - **改文案 = 改模板文件**：`cargo` 跟踪该文件、改动自动触发重编，不存在「改了 md 忘了重建」。
-- **工具专属规则下沉到工具 `description`**：`update_plan` / `finish_task` / `spawn_subagent` /
+- **工具专属规则下沉到工具 `description`**：`todo_write` / `finish_task` / `spawn_subagent` /
   `run_command` 等的专属纪律写在各自 `ToolDef.description`（随请求 `tools` 字段原生下发）。
 - 契约由测试守（`prompt_render.rs`）：内置模板与规则**非空、无反斜杠、无时间词**；
   内置 `system.md` 含两个占位符；`空工作区默认system覆盖行为契约` 逐条钉住设计文档矩阵里的
@@ -384,8 +385,8 @@ system 消息 =
   （环境与项目上下文由宿主接在正文之后，不必手抄）。
 
 **指令来源只有一条路径**：主 agent = `.coder/system.md`（或内置 `system.md`）+ `.coder/append_system.md`
-+ 规则/记忆；子代理 = 类型指令。项目级要求写进 `AGENTS.md` 或 `.coder/rules/*.md`
-（需要正文每轮注入就标 `inject: full`）。
++ 规则/记忆；子代理 = 类型指令。项目级要求写进 `AGENTS.md` 或 `.coder/rules/` 下的 `*.md`
+（需要正文每轮注入就标 `alwaysApply: true`）。
 
 ---
 
@@ -1364,7 +1365,7 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/draft" -H "Content-Type: ap
   空数组与不写等价，都是「不限制」；要收回能力就在数组里只列它该有的那几个工具。
   它是**真门禁**：写在名单外的工具既不下发也不可执行（2026-10-09 起，此前只是给模型看的建议）。
   写成什么样、实际拦住了什么，用 `GET /api/agents/:name/effective` 或设置页的「生效工具预览」核对。
-  - **例外：协议工具（`update_plan` / `finish_task`）不受本名单约束**（2026-10-11 修正）。
+  - **例外：协议工具（`todo_write` / `finish_task`）不受本名单约束**（2026-10-11 修正）。
     名单回答「这个类型能对外部世界做什么」，而这两个只是本轮的协议动作（一个写库、一个声明收尾），
     不碰任何外部资源。修正前只读类型（如内置 `explore`）拿不到 `finish_task`，而它自己的指令
     又要求用 `finish_task` 交付，模型只能在正文里写「本类型白名单只有……因此把结论写在这里」。
@@ -1547,17 +1548,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subagent_runs_parent_task
 
 | 来源 | 说明 |
 | --- | --- |
-| `<工作区>/AGENTS.md` | 社区通用的 agent 指令约定文件，存在即载入（恒全量） |
+| `<工作区>/AGENTS.md` | 社区通用的 agent 指令约定文件，存在即载入（恒全量、不解析 frontmatter） |
 | `<数据目录>/rules/` | **全局层规则**（`paths::rules_dir`）：与工作区规则同一套 frontmatter，本机所有工作区共用 |
-| `<工作区>/.coder/rules/` | 目录下**全部文件**按文件名排序逐条载入（子目录与 `.` 开头隐藏文件忽略） |
+| `<工作区>/.coder/rules/` | 递归收集（深度上限 `MAX_RULE_DEPTH` = 4）全部 `*.md`，按相对路径排序；非 `.md` 扩展名与 `.` 开头的隐藏项忽略 |
 
 **层叠（同名时更具体的一层胜出，不会两份并存）**：内置 < 全局 < 工作区。<br>
 实现分两处：收集期由 `rules::read_rule_dir` 用工作区那份**替换**同名全局那条（位置留在原处）；
 渲染期由 `rules::render_for_prompt` 丢掉与任一自定义规则同名的内置规则。
 两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
 
-`AGENTS.md` 与其它规则的两点不同：**恒全量**（不解析 frontmatter、不支持 `inject: index`），
-且**读在最前**（不会被 `MAX_RULE_COUNT` / `TOTAL_MAX_BYTES` 挤掉；自身仍计入总量）。
+`AGENTS.md` 与其它规则的三点不同：**恒全量**（不解析 frontmatter、不参与四档机制）、
+**读在最前**（不会被 `MAX_RULE_COUNT` / `TOTAL_MAX_BYTES` 挤掉；自身仍计入总量），
+**不进四档判定**（没有 `alwaysApply` 也不影响它全文在场）。
 
 ### 5.2 防失控参数（rules/mod.rs 常量）
 
@@ -1566,7 +1568,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subagent_runs_parent_task
 | `PER_RULE_MAX_BYTES` | 64 KB | 单条规则截断（UTF-8 边界安全，截断后提示模型用 read_file 读取完整文件） |
 | `MAX_RULE_COUNT` | 50 | 规则条数上限 |
 | `TOTAL_MAX_BYTES` | 256 KB | 全部规则总体积上限 |
+| `MAX_RULE_DEPTH` | 4 | 规则目录递归深度上限 |
+| `MAX_RULE_DESC_CHARS` | 120 | 规则介绍（`description` / 正文首行）字符上限 |
 | `PREVIEW_CHARS` | 200 | `GET /api/rules` 每条规则的预览字符数 |
+| `db::MAX_TOUCHED_ARGS` | 50 | `globs` 判定回溯的工具消息条数上限 |
 
 读取失败 / 二进制文件（含 NUL）自动跳过并记录 warn 日志，绝不阻塞任务执行。
 记忆库的上限（条数 / 名称 / 描述）自成一表，见 §5.6。
@@ -1578,9 +1583,13 @@ ANSI/GBK 的规则文件不会被静默丢弃。
 ```powershell
 # 直接指定工作目录，或传 session_id 反查
 curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
-# → {"cwd":"...","rules":[{"name":"AGENTS.md","description":"","inject":"full","source":"...","bytes":46,"truncated":false,"preview":"..."}],
-#    "builtin":[{"name":"工程事实","description":"...","inject":"full","bytes":...}]}
+# → {"cwd":"...","rules":[{"name":"AGENTS.md","description":"","apply":"always",
+#      "alwaysApply":true,"globs":[],"layer":"工作区","source":"...","bytes":46,"truncated":false,"preview":"..."}],
+#    "builtin":[{"name":"工程事实","description":"...","apply":"always","alwaysApply":true,"globs":[],"bytes":...}]}
 ```
+
+`apply` 是**生效档位**的机读值（`always` / `glob` / `description` / `manual`），
+与前端徽标文案一一对应（见 §5.4）。`globs` 是已拆好的模式数组，`layer` 是 `内置` / `全局` / `工作区`。
 
 前端入口：「⚙ 设置 → 📋 工具与能力」分区的「项目规则（当前工作区）」一节（打开任务会话后可见）。
 
@@ -1635,20 +1644,39 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
   （工具装配 / 上下文段 / `use_command` 执行 / `/命令名` 注入）共用。
 - **单条正文上限 32 KiB**，超出截断并提示用 `read_file` 读完整文件；命令名只允许 `[A-Za-z0-9-_.]`。
 
-### 5.4 规则注入强度与目录清单
+### 5.4 规则生效方式（Cursor 四档）与目录清单
 
-规则按层叠顺序，全部经 `rules::render_for_prompt` 进 `{{project_context}}`：
+规则按层叠顺序，全部经 `rules::render_for_prompt` 进 `{{project_context}}`。
+生效方式**完全沿用 Cursor 的三字段交互表**（判定唯一实现在 `rules::Rule::apply`）：
 
-| 来源 | 注入方式 |
-| --- | --- |
-| `AGENTS.md`（工作区根） | **恒全量**（不解析 frontmatter、不参与「介绍/全量」机制） |
-| 内置规则（`crates/app/resources/rules/*.md`） | 按每条 **frontmatter** 决定（同下表）；`index` 的正文落盘在 `<数据目录>/builtin-rules/`，按需 `read_file` |
-| **全局规则**（`<数据目录>/rules/*`） | 同工作区规则那一行；同名时工作区那份覆盖它 |
-| 工作区规则（`.coder/rules/*`） | 按每条 **frontmatter** 决定：`inject: full` 注入正文；缺省（= `index`）只注入**一行介绍**（名称 + 描述 + 路径），模型按需 `read_file` |
+| `alwaysApply` | `description` | `globs` | 档位 | `apply` 值 | 行为 |
+| --- | --- | --- | --- | --- | --- |
+| `true` | — | — | Always | `always` | 正文每轮进 system（`globs` 与 `description` 被忽略） |
+| `false` | — | 有 | Glob | `glob` | 本轮上下文里有文件命中 `globs` 时正文进 system |
+| `false` | 有 | 无 | Description | `description` | 只列介绍行，模型按需 `read_file` 取正文 |
+| `false` | 无 | 无 | Manual | `manual` | 只列介绍行，需在消息里显式提及才用 |
 
-规则 frontmatter（两类规则同键，可选）：`name`（缺省取文件名去扩展名）、`description`（缺省取正文首行）、
-`inject`（`index` 缺省 / `full`）。`GET /api/rules` 每条返回 `description` / `inject` / **`layer`**（`内置` / `全局` / `工作区`），
-并单列 `builtin` 内置规则清单（含落盘 `path`）。**本仓 `.coder/rules/*.md` 全部标了 `inject: full`**（否则正文不再进 system）。
+**`globs` 在无 IDE 的宿主上按什么匹配**：本仓没有编辑器「打开的文件」这维，
+因此用 **工具访问作为代理**——`rules` 的命中输入是**本会话内工具读写过的文件**
+（`db::tool_touched_paths`：`read_file` / `write_file` / `edit_file` 的 `path`，`edit_file` 的
+`files[].path` 也收），归一为相对工作区、正斜杠后逐个与模式比（`tools::glob::matches`）。
+这就是「模型看过那个文件，规则就到它眼前」——与 Cursor 的编辑器上下文同语义。
+
+- **轮间生效**：命中集合在工具轮之间会变（上一轮刚读了某个文件），因此 `agent::run_exec`
+  每个轮边界比一次 `rules::body_rule_names`；变了才重渲染 system（稳态下 system 一个字节不动，
+  不击穿上游前缀缓存）。
+- **回看窗口**：只回看最近 `db::MAX_TOUCHED_ARGS`（50）条工具消息——早已退出上下文窗口的
+  文件不再算「在上下文里」。
+- **预览端点**：带 `session_id` 时用该会话的真实历史；只给 `cwd` 时无历史可查，
+  表现为 Glob 档只列介绍行（与一轮刚开头的真实行为一致）。
+- **`globs` 语义**（`tools/glob.rs`，逐条测试钉住）：`*` 不跨 `/`；`**` 跨任意层且能吞零层
+  （`src/**/*.rs` 命中 `src/main.rs`）；`?` 单字符；逗号分隔多个模式；空模式恒不命中。
+
+规则 frontmatter 字段：`name`（缺省取文件名去扩展名）、`description`（缺省取正文首行，上限
+`MAX_RULE_DESC_CHARS`）、`globs`（逗号分隔，也接 `[a, b]`）、`alwaysApply`（缺省 `false`）。
+`GET /api/rules` 每条返回 `apply` / `alwaysApply` / `globs` / **`layer`**（`内置` / `全局` / `工作区`），
+并单列 `builtin` 内置规则清单（含落盘 `path`）。**本仓 `.coder/rules/*.md` 全部标了 `alwaysApply: true`**
+（否则正文不再每轮送达）。
 
 工作区根目录清单**不进上下文文字段**：它由 `rules::collect_root_files` + `rules::render_root_files`
 取到后，在首轮注入为一次 `list_dir` 的**工具调用 + 结果** —— 模型看到的与它自己调 `list_dir`
@@ -1676,7 +1704,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 模式容器层已随模式系统删除；需要跨会话稳定的事实请写全局层。
 
 **注入什么**：只注入**介绍行**（名称 + 描述 + 路径），正文一律按需 `read_file`
-（与规则的 `inject: index` 同一思想）。因此记忆条数增长不会线性吃掉上下文预算，
+（与规则里无 `globs` 且非 `alwaysApply` 的那两档同一思想）。因此记忆条数增长不会线性吃掉上下文预算，
 而模型仍知道「库里有什么、该读哪一个」。**装配单点**是 `rules::render_project_context`。
 
 介绍行**按层分组**：每个在场层先给一次目录（`### 工作区（<目录>）`），条目只写
@@ -1718,16 +1746,16 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 | `run_background` | 后台异步执行（默认 1h 超时，最大 24h），返回 task_id |
 | `wait_task` / `get_task_output` / `kill_task` | 后台任务等待 / 读输出 / 终止 |
 | `ask_user_question` | **阻塞式**向用户提 1-4 个选择题（最长等 30 分钟），回答以工具结果回填（见 §6.3） |
-| `update_plan` | 维护当前任务的结构化计划（复杂任务建两步以上计划，逐步更新状态） |
+| `todo_write` | 维护本任务的待办清单（**覆盖式**：`todos: [{id, content, status}]` 整份替换上一份；`status` 取 `pending` / `in_progress` / `completed` / `cancelled`，同刻只允许一个 `in_progress`）。多步任务先建清单再动手，每完成一项就更新；一步就能办完的事不建 |
 | `finish_task` | 结束当前任务并给出**交付结论**。模型只吐正文不调它时会追问一次（整轮限一次）；追问后仍以正文收尾则**按完成结束**，不记 error。`summary` **必填**，是本次任务**唯一**的结论（HTML `<body>` 内部内容），渲染成一张**结论卡**（默认展开）显示在对话末尾；同一轮的正文会被折叠成一行「过程叙述」（可展开，库里两份都留） |
 | `use_skill` | 加载技能（`SKILL.md`）完整说明，清单见上下文的「可用技能」段 |
 | `spawn_subagent` | 派发子代理（并发 5、单任务重试 3 次、限深 1，见 §4） |
 | `mcp_reconnect` | 主动重连某个外部 MCP server（`server="*"` 重连全部） |
 
 以上 16 个即当前内置全集（权威读数：`GET /api/tools` 的 `tools` 数组）。`use_skill` /
-`spawn_subagent` / `mcp_reconnect` / `update_plan` / `finish_task` 是**条件性内置工具**，
+`spawn_subagent` / `mcp_reconnect` / `todo_write` / `finish_task` 是**条件性内置工具**，
 由 `tool_catalog::append_conditional_defs` 与其余工具走同一条装配流水线；
-其中 `update_plan` / `finish_task` 是**协议工具**：不受子代理类型白名单约束
+其中 `todo_write` / `finish_task` 是**协议工具**：不受子代理类型白名单约束
 （类型白名单回答「能对外部世界做什么」，这两个只是本轮协议动作）。
 
 ### 6.2 查询 API
@@ -1972,7 +2000,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 ```text
 <工作区>/.coder/mcp.json          项目级 MCP 配置（同名 server 覆盖全局，自动监测热重载）
-<工作区>/.coder/rules/            项目级规则
+<工作区>/.coder/rules/            项目级规则（递归收 `*.md`）
 <工作区>/.coder/agents/           项目级子代理类型
 <工作区>/.coder/memory/           工作区记忆
 ```
