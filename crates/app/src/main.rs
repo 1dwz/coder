@@ -38,6 +38,7 @@ mod panic_guard;
 mod paths;
 mod pins;
 mod plugins;
+mod prompt_builtin;
 mod prompt_render;
 mod resident;
 mod routes;
@@ -98,15 +99,36 @@ async fn main() -> anyhow::Result<()> {
 
     let state = bootstrap().await?;
 
-    // 恢复上次进程中断遗留的 running/pending 任务（自动继续执行，完成契约：重启不丢任务）
-    recover_runs(state.clone()).await;
-
     if let Some(cli) = unattended {
-        let cwd = cli.cwd.unwrap_or_else(|| ".".into());
+        // **headless 不做跨进程恢复**（先判 CLI，再决定要不要恢复）：
+        //
+        // 恢复动作全在 recover_after_restart 里，而它们的判据是「表里有 pending/running
+        // 行」——那是**全局**的，不是本进程的。在服务正跑的机器上按文档的 CI 用法跑一次 CLI，
+        // 这个短命进程会先把在线实例正在跑的任务标成 failed（原因写「进程重启中断」，
+        // 但并没有重启），再把在线实例所有 pending/running 的 run 重新 spawn——
+        // 而 runs::ensure_active 的活跃表是**进程内**的，跨进程不设防（仓里没有单实例锁）。
+        //
+        // CLI 对这些恢复函数毫无需求：它不监听端口、不接管任何遗留任务。
+        //
+        // `--cwd` 缺省是**当前目录的绝对路径**，不是字面量 `"."`：相对路径会原样进
+        // `sessions.cwd`，于是同一个目录带/不带 `--cwd` 得到两个不同的工作区标识，
+        // 侧栏分组、置顶、别名全部对不上（`paths` 的归一只做正斜杠/大小写，不补绝对路径）。
+        let cwd = cli
+            .cwd
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
         let task = cli.task.unwrap_or_default();
         let code = autopilot::run_headless(state, cwd, task).await;
         std::process::exit(code);
     }
+
+    // 服务模式：恢复上次进程中断遗留的 pending/running 任务（重启不丢任务）。
+    // **只在这一支做**，理由见 recover_after_restart。
+    recover_after_restart(state.clone()).await;
 
     let port = server_port();
     // 局域网监听：设置 lan_enabled=1 时绑定 0.0.0.0（同网段设备可访问，含 localhost）；
@@ -451,28 +473,22 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
     // 无人值守执行器：包装 agent::run_chat（内部开 mpsc 通道丢弃事件）
     autopilot::set_runner(make_autopilot_runner());
     autopilot::ensure_schema(&state.db)?;
-    autopilot::recover_stale(state.clone()).await;
 
     // 子代理执行器：包装 agent::run_subagent（限深 1，子代理不再派生子代理）
     subagent::set_runner(make_subagent_runner());
     subagent::ensure_schema(&state.db)?;
-    subagent::recover_stale(state.clone()).await;
     // 全局子代理并发上限：按设置值生效（未设置时用代码默认值）。
     // 必须在注册 runner 之后、任何一次 spawn_subagent 之前——否则首个任务会用默认值
     // 跑一截再被改，而「上限在启动那一刻就已确定」是它作为有界性的前提。
     subagent::set_global_limit(subagent::setting_global_limit(&state.db));
 
-    // 长期目标：建表 + 恢复（活跃目标的当前轮若已终态，就地推进；仍挂起的轮由
-    // recover_runs 重新调度，其 finalize 会正常触发 goal::supervise）。
+    // 长期目标：建表（恢复动作在建表之后由 recover_after_restart 做）。
     goal::ensure_schema(&state.db)?;
-    goal::recover_stale(state.clone()).await;
 
-    // 内置规则落盘（幂等覆盖写）：`无 globs 且非 alwaysApply` 的内置规则正文不进提示词，
-    // 模型要按提示词里给的路径 `read_file` 取全文——磁盘上必须有一份与当前版本一致的副本。
-    let builtin_rules = rules::materialize_builtin_rules();
-    tracing::debug!(files = builtin_rules, "内置规则落盘完成");
+    // 旧版内置规则的落盘副本已无读者（内置正文改为代码常量），启动时清掉。
+    paths::purge_legacy_builtin_rules();
 
-    // 周期性维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
+    // 周期维护：7x24 不重启的进程不能在启动时清一次就算了——运行期间产生的落盘文件
     // 会随运行时长单调增长。这里按固定间隔回收，使磁盘占用有上界。
     spawn_maintenance(state.clone());
 
@@ -489,6 +505,27 @@ async fn bootstrap() -> anyhow::Result<SharedState> {
 
     tracing::info!("初始化完成 | 数据目录: {}", data_dir.display());
     Ok(state)
+}
+
+/// 重启后的遗留状态恢复：**只允许服务模式调用**。
+///
+/// 判据都是「表里有 pending/running 行」，而那是**全局**状态，不是「本进程自己的」。
+/// 因此 `--unattended` 这种短命进程绝不能跑它：在服务正跑的机器上按文档的 CI 用法
+/// 执行一次 CLI，就会把在线实例正在跑的任务标成 failed（原因写「进程重启中断」，
+/// 但并没有重启），并把在线实例的 run 重新 spawn。仓里没有单实例锁，
+/// `runs::ensure_active` 的活跃表也是进程内的，跨进程不设防。
+///
+/// 必须在 `bootstrap()` **之后**调用：这些恢复会读写 `runs`/`autopilot_tasks`/
+/// `subagent_runs`/`goal` 表，而建表在 bootstrap 里。
+async fn recover_after_restart(state: SharedState) {
+    // 无人值守：`pending` 也要收（重启后没有人会再派发它）。
+    autopilot::recover_stale(state.clone()).await;
+    subagent::recover_stale(state.clone()).await;
+    // 长期目标的当前轮若已终态，就地推进；仍挂起的轮由 recover_runs 重新调度，
+    // 其 finalize 会正常触发 goal::supervise。
+    goal::recover_stale(state.clone()).await;
+    // 主 run：必须用 spawn_run 重新调度（不能用裸 tokio::spawn，否则 runs.status 永停 running）。
+    recover_runs(state).await;
 }
 
 /// 维护周期（秒）：回收过期落盘文件、按判据刷新模型目录。

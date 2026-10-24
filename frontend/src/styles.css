@@ -2473,6 +2473,26 @@ button.pk-foot:hover { color: var(--accent); }
 .modes-editorbar .spacer { flex: 1; }
 /* 编辑页主体：单栏（不再有左右两栏；生效预览折叠在页底）。 */
 .modes-editorbody { display: block; max-width: 860px; }
+/* 顶部定义选择条：一个下拉 + 右侧动作图标。
+   这一条替代了旧的「列表 ↔ 全屏编辑页」两级导航：一次只配一个东西时不需要导航，
+   而列表页在一屏里只贡献「选哪一条」这一个信息——那正好是一个下拉能表达的。
+   必须允许换行（窄屏守卫）：下拉有 min-width、图标固定宽，不换行就会溢出容器。 */
+.modes-topbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid var(--border-soft);
+}
+.modes-topbar-select { flex: 1 1 240px; min-width: 0; max-width: 420px; }
+.modes-topbar-actions { display: flex; gap: 6px; flex: none; }
+/* 方形图标按钮：窄且不收缩（收缩后会变成一条看不出是按钮的竖条）。 */
+.modes-icon-btn {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 30px; height: 30px; padding: 0;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel-2); color: var(--text-dim); cursor: pointer;
+  font-size: 14px; line-height: 1;
+}
+.modes-icon-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--text); }
+.modes-icon-btn:disabled { opacity: .45; cursor: not-allowed; }
 /* 单栏分节：小节标题 + 说明 + 内容；不做卡片边框（分节靠标题与间距区分）。 */
 .modes-field { margin-bottom: 18px; }
 .modes-field-title {
@@ -2487,6 +2507,14 @@ button.pk-foot:hover { color: var(--accent); }
   max-width: 100%;
 }
 .modes-select:focus { border-color: var(--accent); }
+/* 「使用场景」是多行短段落（不是长正文）：给个比指令正文明显矮的高度。 */
+.modes-scene {
+  width: 100%; box-sizing: border-box; min-height: 60px; resize: vertical;
+  background: var(--panel); border: 1px solid var(--border); color: var(--text);
+  border-radius: 8px; padding: 8px 10px; outline: none; font-size: 12.5px;
+  font-family: inherit; line-height: 1.55;
+}
+.modes-scene:focus { border-color: var(--accent); }
 /* 工具白名单摘要条：默认收起，点开才渲染选择器（几百条工具行不能默认铺开）。 */
 .modes-tools-toggle { margin-top: 8px; }
 .modes-tools-toggle-btn { margin-bottom: 8px; }

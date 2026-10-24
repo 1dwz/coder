@@ -95,8 +95,10 @@ pub struct Command {
 /// 解析一份命令定义（frontmatter + 正文）。
 ///
 /// frontmatter 键：`name`（缺省用文件名）、`description`、`when`。
-/// 复用 [`crate::frontmatter`]：与技能、子代理、模式同一套解析器——第四个解析器必然再踩
-/// 「行内 `---` 切在汉字中间」那个线上事故（见该模块文档）。
+/// 复用 [`crate::frontmatter`]：与技能、规则、记忆、命令同一套解析器。
+///
+/// （子代理与模式已改用 YAML，不再走这里——它们的字段含多行正文，frontmatter 那份
+/// 「单行标量」子集承载不了。）
 fn parse(name_fallback: &str, text: &str, builtin: bool, source: &str) -> Option<Command> {
     let fm = crate::frontmatter::split(text);
     let name = crate::frontmatter::value(fm.head, "name")
@@ -313,7 +315,11 @@ pub fn execute(cwd: &str, args: &serde_json::Value) -> ExecuteResponse {
     ExecuteResponse::ok(out)
 }
 
-/// 该模式指令是否引用了命令机制（决定清单段是否注入，见 [`CONTEXT_MARKER`]）。
+/// 该指令是否引用了命令机制（决定清单段是否注入，见 [`CONTEXT_MARKER`]）。
+///
+/// 判据挂在**指令文本**上而不是某个模式名上：`.coder/system.md` 换成什么指令，这段就跟着走。
+/// 内置契约（`prompt_builtin::DEFAULT_INSTRUCTIONS`）不提命令机制，所以默认不注入；
+/// 子代理类型指令里写了 `use_command` 才注入。
 pub fn wanted_in_context(instruction: &str) -> bool {
     instruction.contains(CONTEXT_MARKER)
 }
@@ -477,10 +483,14 @@ mod tests {
     fn 注入判据看模式指令() {
         assert!(wanted_in_context("命中触发条件时先 use_command 读取指引"));
         assert!(!wanted_in_context("你是一名只读模式智能体，只查证不改动"));
-        // 内置默认模式已改成三层骨架、不再引用命令机制——清单段因此不注入默认模式。
+        // 内置契约是外部正文的原文，不提命令机制——清单段因此不注入默认角色。
         assert!(
-            !wanted_in_context(include_str!("../resources/prompt/system.md")),
-            "默认模式指令已不再引用命令机制，不得注入命令清单段"
+            !wanted_in_context(crate::prompt_builtin::DEFAULT_INSTRUCTIONS),
+            "内置契约没提命令机制，不得注入命令清单段"
+        );
+        assert!(
+            !wanted_in_context(crate::prompt_builtin::DEFAULT_ROLE),
+            "内置角色没提命令机制，不得注入命令清单段"
         );
     }
 }

@@ -1,12 +1,12 @@
-//! 子代理定义（`.coder/agents/*.md`）的**读写端点**：列表 / 详情 / 新建与编辑 / 删除。
+//! 子代理定义（`.coder/agents/*.yaml`）的**读写端点**：列表 / 详情 / 新建与编辑 / 删除。
+//!
+//! 存储格式与解析的唯一说明在 [`crate::agents`] 的模块文档（YAML；`instructions` 为角色指令正文）。
 //!
 //! # 为什么需要它（本轮之前的情形）
 //!
 //! 子代理类型此前**只有读接口**：`GET /api/agents` 给出清单，而新增/修改一个自定义类型
-//! 只能手写 `<工作区>/.coder/agents/<名>.md`。于是「子代理管理」在界面上只有一份**只读清单**
-//! （设置页「工具与能力」里的一节折叠面板），用户改一个 `when_to_use` 也得先去查文件格式、
-//! 自己拼 frontmatter——而 frontmatter 的换行与 `---` 边界正是本仓实测踩过事故的地方
-//! （见 `crate::frontmatter` 的模块文档）。
+//! 只能手写 `<工作区>/.coder/agents/<名>.yaml`。于是「子代理管理」在界面上只有一份**只读清单**
+//! （设置页「工具与能力」里的一节折叠面板），用户改一个 `when_to_use` 也得先去查文件格式。
 //!
 //! # 与既有 `GET /api/agents` 的兼容（**不得破坏**）
 //!
@@ -24,14 +24,14 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 
-use crate::agents::{AgentOrigin, AGENTS_DIR};
+use crate::agents::{AgentOrigin, AGENTS_DIR, AGENT_EXT};
 
 use super::respond::{bad_request, error_response, resolve_write_target, Target};
 use super::RulesQuery;
 
-/// 定义文件扩展名 / 临时文件后缀（与模式同一手法）。
-const AGENT_EXT: &str = "md";
-const TMP_SUFFIX: &str = ".md.tmp";
+/// 临时文件后缀：先写它、再 rename（进程被杀时不会留下半截定义）。
+/// 接在 `.yaml` 后面，因此不会被 `agents::scan_dir` 收为定义（它只收 `.yaml` 结尾）。
+const TMP_SUFFIX: &str = ".yaml.tmp";
 
 /// 从查询参数解析出**要操作哪一层**——`scope=global` 时**不要 cwd**。
 ///
@@ -433,7 +433,7 @@ pub(super) async fn put_agent(
     let target_file = agent_file_in(&target, &name);
     // 先写 tmp 再 rename：进程在写到一半被杀（本项目自迭代构建时看门狗重启正是这种情形）
     // 会留下半截定义，下一次解析把它当坏文件跳过——用户看到的是「我刚保存的类型不见了」。
-    // `.md.tmp` 不会被 `agents::scan_dir` 收为定义（它只收 `.md` 结尾）。
+    // `.yaml.tmp` 不会被 `agents::scan_dir` 收为定义（它只收 `.yaml` 结尾）。
     if let Err(e) = std::fs::write(&tmp, body.as_bytes()) {
         return bad_request(format!("写入临时文件失败 {}: {e}", tmp.display()));
     }

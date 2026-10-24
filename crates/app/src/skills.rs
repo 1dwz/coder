@@ -76,8 +76,8 @@ pub fn resolve_scope(db: &Db, _cwd: &str) -> Scope {
 
 /// 从 SKILL.md 提取 frontmatter 的 name/description。
 ///
-/// 与子代理定义（`agents.rs`）共用 [`crate::frontmatter`] —— 两份解析器此前对
-/// 「frontmatter 在哪结束」的判定不一致（行内 `---`、CRLF 行尾），此处收敛为唯一实现。
+/// 与规则、记忆、命令共用 [`crate::frontmatter`] —— 多份解析器此前对「frontmatter
+/// 在哪结束」的判定不一致（行内 `---`、CRLF 行尾），此处收敛为唯一实现。
 fn parse_frontmatter(text: &str) -> (String, String) {
     let fm = crate::frontmatter::split(text);
     (

@@ -20,12 +20,20 @@
 //! # 来源与层叠
 //!
 //! 1. 工作区根 `AGENTS.md`（社区通用约定文件）——**恒全量**，不解析 frontmatter；
-//! 2. 内置规则（[`builtin`]，`crates/app/resources/rules/*.md`，编译期内嵌、随版本发布）；
+//! 2. 内置规则正文（[`crate::prompt_builtin`] 里的四个常量，随版本发布、不可被工作区修改）；
 //! 3. 全局层 `<数据目录>/rules/`（[`crate::paths::rules_dir`]）；
 //! 4. 工作区层 `<工作区>/.coder/rules/`。
 //!
-//! 层叠 **内置 < 全局 < 工作区**，同名时更具体的一层胜出（见 [`render_for_prompt`]）。
+//! 层叠 **全局 < 工作区**，同名时更具体的一层胜出（见 [`render_for_prompt`]）。
 //! 两层同名却各说一套时模型无从判断该听谁，所以是去重而不是并列注入。
+//!
+//! # 内置规则为什么不是文件
+//!
+//! 它曾经是 `crates/app/resources/rules/*.md`（`include_str!` 内嵌 + frontmatter 分档 +
+//! 启动时落盘副本 + `GET /api/rules` 的 `builtin` 字段）。文件形态没换来任何可配置性
+//! ——这些正文本来就随版本发布、不可被用户修改——却让「改一句文案」牵动 frontmatter 解析、
+//! 落盘、API 字段、设置页展示四个地方。现在它们是 [`crate::prompt_builtin`] 里的常量，
+//! 由同一份 system 模板注入；工具专属的要求则下沉到各工具的 `description`。
 //!
 //! 只认 `*.md`（Cursor 只认 `.mdc`，纯 markdown 走 `AGENTS.md`；本仓的统一扩展名是 `.md`）。
 //! 子目录会被递归收集（与 Cursor 允许 `frontend/components.mdc` 同口径），深度上限
@@ -83,10 +91,11 @@ impl RuleApply {
 }
 
 /// 规则所属的**层**。声明顺序即优先级（越靠前越泛，后者覆盖前者）。
+///
+/// 内置规则不在这个枚举里：它们的正文是代码常量（[`crate::prompt_builtin`]），
+/// 不参与层叠、也不会和用户规则同名冲突。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum RuleLayer {
-    /// 内置：宿主随附、随版本发布、不可被工作区修改。
-    Builtin,
     /// 全局：`<数据目录>/rules/`，这台机器上所有工作区共用。
     Global,
     /// 项目级：`AGENTS.md`、`<工作区>/.coder/rules/`。
@@ -97,7 +106,6 @@ impl RuleLayer {
     /// 对外字段值与提示词小标题用的标签。
     pub fn label(self) -> &'static str {
         match self {
-            RuleLayer::Builtin => "内置",
             RuleLayer::Global => "全局",
             RuleLayer::Project => "工作区",
         }
@@ -114,22 +122,17 @@ pub struct Rule {
     pub globs: Vec<String>,
     /// frontmatter `alwaysApply`（缺省 false，与 Cursor 一致）
     pub always_apply: bool,
-    /// 来源文件的绝对路径（便于排查）；内置规则为落盘副本路径（`<数据目录>/builtin-rules/<名>.md`）
+    /// 来源文件的绝对路径（便于排查）
     pub source: String,
     /// 规则正文（已按单条上限截断）
     pub body: String,
     /// 是否因超长被截断
     pub truncated: bool,
-    /// 所属层（内置 / 全局 / 工作区）
+    /// 所属层（全局 / 工作区）
     pub layer: RuleLayer,
 }
 
 impl Rule {
-    /// 是否内置规则（宿主随附、不可被工作区修改）。
-    pub fn is_builtin(&self) -> bool {
-        self.layer == RuleLayer::Builtin
-    }
-
     /// 生效档位（Cursor 的三字段交互表）。
     pub fn apply(&self) -> RuleApply {
         if self.always_apply {
@@ -379,94 +382,12 @@ fn first_line(body: &str) -> String {
     crate::text::truncate_chars(line, MAX_RULE_DESC_CHARS)
 }
 
-/// 内置规则文件清单：`(文件名（不含扩展名）, 编译期内嵌正文)`。
+/// 渲染 system 的**规则部分**：`AGENTS.md` 全文 → 全局规则 → 工作区规则。
 ///
-/// 每份自带 frontmatter（`description` / `globs` / `alwaysApply`），与工作区规则同一套解析。
-const BUILTIN_RULE_FILES: &[(&str, &str)] = &[
-    (
-        "working-principles",
-        include_str!("../../resources/rules/working-principles.md"),
-    ),
-    (
-        "engineering-facts",
-        include_str!("../../resources/rules/engineering-facts.md"),
-    ),
-    (
-        "tool-discipline",
-        include_str!("../../resources/rules/tool-discipline.md"),
-    ),
-    (
-        "rule-maintenance",
-        include_str!("../../resources/rules/rule-maintenance.md"),
-    ),
-    (
-        "how-to-write-agent",
-        include_str!("../../resources/rules/how-to-write-agent.md"),
-    ),
-];
-
-/// 内置规则的**落盘路径**（`<数据目录>/builtin-rules/<文件名>.md`）。
-///
-/// 它同时是提示词里给模型的读取路径：正文不在提示词里的内置规则只出现介绍行，
-/// 正文要按这个路径 `read_file` 取（见 [`materialize_builtin_rules`]）。
-pub fn builtin_rule_path(stem: &str) -> std::path::PathBuf {
-    crate::paths::builtin_rules_dir().join(format!("{stem}.md"))
-}
-
-/// 内置规则（宿主随附，`include_str!` 编译期内嵌、随版本发布、不可被工作区修改）。
-pub fn builtin() -> Vec<Rule> {
-    BUILTIN_RULE_FILES
-        .iter()
-        .map(|(stem, text)| {
-            let fm = crate::frontmatter::split(text);
-            let name = crate::frontmatter::value(fm.head, "name")
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| (*stem).to_string());
-            let body = fm.body.trim().to_string();
-            let description = crate::frontmatter::value(fm.head, "description")
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| crate::text::truncate_chars(&s, MAX_RULE_DESC_CHARS))
-                .unwrap_or_else(|| first_line(&body));
-            Rule {
-                name,
-                description,
-                globs: parse_globs(fm.head),
-                always_apply: crate::frontmatter::value(fm.head, "alwaysApply")
-                    .map(|v| v.trim().eq_ignore_ascii_case("true"))
-                    .unwrap_or(false),
-                source: builtin_rule_path(stem).to_string_lossy().into_owned(),
-                body,
-                truncated: false,
-                layer: RuleLayer::Builtin,
-            }
-        })
-        .collect()
-}
-
-/// 把内置规则**落盘**到 [`crate::paths::builtin_rules_dir`]（启动时调用一次，幂等覆盖写）。
-///
-/// 为什么必须落盘：正文不进提示词的内置规则，模型要按提示词里给的路径 `read_file` 取全文
-/// ——磁盘上必须有一份与当前版本一致的副本。整体覆盖写：内置规则随版本发布，
-/// 不承接用户修改（改了会在下次启动被覆盖回去）。
-///
-/// 失败只 warn（退化为「只有介绍行」），绝不阻塞启动。返回成功写入的文件数。
-pub fn materialize_builtin_rules() -> usize {
-    let dir = crate::paths::builtin_rules_dir();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        tracing::warn!("内置规则目录创建失败: {} ({e})", dir.display());
-        return 0;
-    }
-    let mut written = 0;
-    for (stem, text) in BUILTIN_RULE_FILES {
-        match std::fs::write(builtin_rule_path(stem), text.as_bytes()) {
-            Ok(()) => written += 1,
-            Err(e) => tracing::warn!("内置规则落盘失败: {stem} ({e})"),
-        }
-    }
-    written
-}
-
-/// 渲染 `{{project_context}}` 的规则部分：AGENTS.md 全文 → 内置规则 → 全局规则 → 工作区规则。
+/// 内置规则不在这里：它们的正文是 [`crate::prompt_builtin`] 里的常量，由
+/// [`crate::prompt_render::render`] 作为独立变量（`rules` 之外）注入 system 模板。
+/// 这条分工是「同一段正文只有一处」的落地——内置正文不再参与规则层叠，也就没有
+/// 「同名覆盖内置」这条特例。
 ///
 /// `touched` 是本轮「上下文里的文件」（相对工作区、正斜杠），用于 `globs` 判定；
 /// 传空切片等于「没有文件在上下文里」，`Glob` 档规则退化为只列介绍行。
@@ -485,29 +406,7 @@ pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
         }
     }
 
-    // 2) 内置规则（宿主随附）。
-    //
-    // **同名自定义规则压掉内置那条**：用户写一条同名规则（全局层或工作区层）即让内置那份
-    // 整条消失——两份同名规则同时在场时模型无从判断该听谁。
-    let bi: Vec<Rule> = builtin()
-        .into_iter()
-        .filter(|r| {
-            let shadowed = rules.iter().any(|c| !c.is_builtin() && c.name == r.name);
-            if shadowed {
-                tracing::info!(rule = %r.name, "自定义规则与内置规则同名，内置那份已被覆盖");
-            }
-            !shadowed
-        })
-        .collect();
-    render_rule_block(
-        &mut out,
-        "## 内置规则",
-        "宿主随附、随版本发布。未展开正文的用 read_file 按给出的路径读取全文：",
-        &bi.iter().collect::<Vec<&Rule>>(),
-        touched,
-    );
-
-    // 3) 自定义规则：**全局层与工作区层各自成块**（块名即层名），顺序表达层级——
+    // 2) 自定义规则：**全局层与工作区层各自成块**（块名即层名），顺序表达层级——
     //    全局是这台机器的通用约定，工作区是本项目的细则；越靠后越具体、同名时越优先。
     //
     // 排除 AGENTS.md：它已在上面成块，再进这里会重复注入一份。
@@ -539,8 +438,8 @@ pub fn render_for_prompt(rules: &[Rule], touched: &[String]) -> String {
 
 /// 渲染一个规则块：先列介绍行（名称 + 档位 + 描述 + 路径 + globs），再附该给正文的。
 ///
-/// 三个层共用它：口径必须一致，各写一份必然漂移，而漂移不报错。
-/// 收 `&[&Rule]` 而不是 `&[Rule]`：三层里两层是筛出来的引用（不复制整条规则）。
+/// 两个层共用它：口径必须一致，各写一份必然漂移，而漂移不报错。
+/// 收 `&[&Rule]` 而不是 `&[Rule]`：两层都是筛出来的引用（不复制整条规则）。
 fn render_rule_block(
     out: &mut String,
     title: &str,
@@ -601,47 +500,23 @@ fn apply_label_cn(a: RuleApply) -> &'static str {
 ///
 /// 判据与 [`Rule::wants_body`] **同一个**（不自立一套），用途是让调用方比较「本轮命中集合
 /// 与上次渲染时一样吗」——只有变了才值得重渲染 system（上游前缀缓存不为稳态付代价）。
-/// 内置规则的同名遮蔽在这里同样生效：被自定义规则压掉的那条不算命中。
 pub fn body_rule_names(cwd: &str, touched: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    let custom = collect(cwd);
-    names.extend(
-        custom
-            .iter()
-            .filter(|r| r.wants_body(touched))
-            .map(|r| r.name.clone()),
-    );
-    names.extend(
-        builtin()
-            .iter()
-            .filter(|r| {
-                let shadowed = custom.iter().any(|c| !c.is_builtin() && c.name == r.name);
-                !shadowed && r.wants_body(touched)
-            })
-            .map(|r| r.name.clone()),
-    );
+    let mut names: Vec<String> = collect(cwd)
+        .iter()
+        .filter(|r| r.wants_body(touched))
+        .map(|r| r.name.clone())
+        .collect();
     names.sort();
     names
 }
 
-/// 渲染 `{{project_context}}` 的**完整**产物：规则之后追加记忆库介绍行。
+/// 渲染 system 的**记忆部分**（`memory` 变量）。
 ///
-/// 为什么记忆排在规则之后：规则是「必须怎么做」的硬约束，记忆是「东西是什么样」的事实缓存，
-/// 权威性递减；而两者都是**索引**（记忆正文一律不在场，见 [`crate::memory`]）。
-pub fn render_project_context(
-    rules: &[Rule],
-    memory: &[crate::memory::MemoryItem],
-    touched: &[String],
-) -> String {
-    let mut out = render_for_prompt(rules, touched);
-    let mem = crate::memory::render_for_prompt(memory);
-    if !mem.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(&mem);
-    }
-    out
+/// 独立成函数而不是与规则拼成一段：两者在模板里是两个变量、位置由模板作者定。
+/// 旧的 `render_project_context`（规则 + 记忆拼接）已删除——那是「装配在 Rust 里」的形态，
+/// 与 minijinja 模板化相斥。
+pub fn render_memory(memory: &[crate::memory::MemoryItem]) -> String {
+    crate::memory::render_for_prompt(memory)
 }
 
 /// 把任意路径归一为**相对工作区**、正斜杠、无 `./` 前缀的形态，供 globs 匹配。

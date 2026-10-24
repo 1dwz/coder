@@ -85,7 +85,7 @@ const countOf = (list, unknown = false) =>
 /// 分区正文。
 ///
 /// 本分区是纯只读清单：只展示存在什么工具，不再标注启用/未启用状态。
-export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules, current }) {
+export function CatalogSection({ tools, skills, wsAgents, wsRules, current }) {
   // `null` = 还没读到（含失败）。工具与技能都要**先判这个**，否则会把「读不到」
   // 渲染成「没有」——本节存在的意义正是回答「模型此刻能用什么」。
   const toolsUnknown = !Array.isArray(tools)
@@ -172,36 +172,16 @@ export function CatalogSection({ tools, skills, wsAgents, wsRules, builtinRules,
         ))}
       </CatalogGroup>
 
-      <CatalogGroup title="内置规则（宿主随附）" count={(builtinRules || []).length}>
-        <p className="hint" style={{ marginTop: 0 }}>
-          由宿主随版本发布、编译期内嵌，<strong>不可修改</strong>；按各条 frontmatter 决定生效方式
-          （与 Cursor 同一套字段：<code>alwaysApply</code> / <code>globs</code> / <code>description</code>）：
-          标「恒生效」的正文每轮进系统提示词，「按文件匹配」的在本轮上下文有文件命中 globs 时进，
-          其余只给一行介绍（正文按路径读取，副本落盘在数据目录 <code>builtin-rules/</code>）。
-        </p>
-        {(builtinRules || []).map((r) => (
-          <CatalogItem
-            key={r.name}
-            name={r.name}
-            desc={r.description}
-            title={`${r.name}（${applyLabel(r.apply)}，${r.bytes} 字节）`}
-            spread
-          >
-            <div className="catalog-item-meta">{applyLabel(r.apply)} · {r.bytes} 字节</div>
-            {Array.isArray(r.globs) && r.globs.length > 0 && (
-              <div className="catalog-item-desc spread">globs：{r.globs.join(', ')}</div>
-            )}
-            {r.path && <div className="catalog-item-desc" title={r.path}>{r.path}</div>}
-          </CatalogItem>
-        ))}
-      </CatalogGroup>
-
       <CatalogGroup title="项目规则（当前工作区）" count={(wsRules || []).length}>
         <p className="hint" style={{ marginTop: 0 }}>
           工作区根目录 <code>AGENTS.md</code>（恒全量）与 <code>.coder/rules/</code>（递归收 <code>*.md</code>）
           会自动载入并注入系统提示词（含无人值守与子代理）。生效方式由 frontmatter 决定：
           <code>alwaysApply: true</code> 恒生效；写 <code>globs</code> 则按本轮工具读写过的文件匹配；
           只写 <code>description</code> 时模型按需 <code>read_file</code> 取正文。
+        </p>
+        <p className="hint">
+          内置系统正文（身份 / 行为契约 / 工程事实）不在本清单里：
+          它们是编译进二进制的代码常量，<strong>每轮全量注入</strong>，不可修改也不需要按路径读取。
         </p>
         {!current && <p className="hint">打开一个任务会话后可查看该工作区的规则。</p>}
         {current && !wsRules && <p className="hint">规则读取失败（见浏览器控制台），并非「该工作区没有」。</p>}

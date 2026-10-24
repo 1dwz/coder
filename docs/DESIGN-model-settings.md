@@ -41,7 +41,7 @@
   子会话在 `session_models` 无条目 ⇒ 落回全局 `llm_active`。
   **含义：父会话显式选了模型 X，子代理仍用默认模型——与直觉不符，属需要一并修正的行为。**
 - 子代理**类型名**在 `run_single` 里可用：`sub.effective_agent()`（见 `:848` 已用于 Start 事件）。
-- `.coder/agents/*.md` 的 frontmatter 只解析 `name` / `description` / `when_to_use` / `tools`
+- `.coder/agents/*.yaml` 解析 `name` / `description` / `when_to_use` / `tools` / `instructions`（YAML）
   （`agents.rs:139-145`），**没有** `model` 字段。
 
 ### 2.2 请求体与思考参数
@@ -264,7 +264,7 @@ payload 组装）+ `frontend/src/settingsCardsModel.jsx`（组件；实际落地
 | HTTP | `routes/mod.rs` | `SettingsDto`/`SettingsPut` 增字段；`model_purposes` / `model_references` 计算 |
 | 前端 | `settingsModel.js(x)`（新）、`App.jsx`、`api.js`、`styles.css` | 模型分区重构 + 思考配置 + 失效引用提示 |
 | 测试 | `settings/tests.rs`、`subagent_models` 内测、`llm/tests.rs`、`agent/tests.rs`、`subagent/tests.rs`（stub 签名）、`frontend/src/settingsModel.test.mjs`（新） | 见 §5 |
-| 文档 | `docs/CONFIGURATION.md`、`docs/USAGE-agents.md`、`.coder/memory/`（子代理子系统 / 新增模型配置记忆）、`crates/app/resources/rules/engineering-facts.md` 若涉及模型默认值 | 同步 |
+| 文档 | `docs/CONFIGURATION.md`、`docs/USAGE-agents.md`、`.coder/memory/`（子代理子系统 / 新增模型配置记忆）、`crates/app/src/prompt_builtin.rs` 的 `ENGINEERING_FACTS` 若涉及模型默认值 | 同步 |
 | 反例护栏 | `frontend/src/uiCopy.test.mjs` / `narrowLayout.test.mjs` / `settingsFoot.test.mjs`（当时还有已删除的 `toolsTab` / `toolsLive`） | 逐条核对字面量不被打散 |
 
 ## 5. 测试计划

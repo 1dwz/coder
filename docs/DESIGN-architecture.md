@@ -46,7 +46,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
 | 能力门禁 | `tools/pipeline.rs`、`agents.rs` | **能不能做**（工作区只读回退 + 子代理类型白名单） | 不实现工具本身 |
 | 持久化 | `db/`（含 `admin` `snapshots`） | SQL、事务、回收 | 不含业务规则 |
-| 提示词 | `identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`rules/`、`resources/prompt|rules/` | 模型看到什么 | 主 agent 只有一条装配路径：`.coder/system.md`（整份替换）或内置 `resources/prompt/system.md`，再追加 `.coder/append_system.md`，最后经 `prompt_render::fill` 补 AGENTS.md/规则/记忆索引；子代理用类型指令 |
+| 提示词 | `identity.rs`、`system_prompt.rs`、`prompt_render.rs`、`prompt_builtin.rs`、`rules/` | 模型看到什么 | 主 agent 只有一条装配路径：`prompt_builtin::SYSTEM_TEMPLATE` 把身份 / 行为契约 / 工程事实 / 规则 / 记忆 / 环境编排成 system，其中只有 `role` 可被 `.coder/system.md`（优先）/ `.pi/system.md` 替换，`.coder/append_system.md` 追加在末尾；子代理同模板换 `role` |
 | 可观测性 | `health/`、`resident.rs`、`clock.rs` | 真实读数 | 不硬编码、不参与业务判定 |
 | 外部数据 | `model_catalog.rs` | 上游模型参数（models.dev 缓存与查询） | 不做界面判定；拉取失败保留旧快照 |
 | 外部配置 | `hot_reload.rs`、`settings.rs`、`auth.rs` | 配置指纹、模型配置、访问口令 | — |
@@ -311,8 +311,8 @@ runner 并恢复遗留任务 → 注册 subagent runner 并恢复遗留记录 �
 `model_catalog.json`（models.dev 模型目录缓存，整体覆盖写）。
 
 **项目级配置**（`<工作区根>/.coder/`，优先级高于全局同名）：`mcp.json`、`rules/`、
-`memory/`、`agents/`。项目级 system 定制只走 `.coder/system.md` + `.coder/append_system.md`；
-其余要求走 `AGENTS.md` 或 `rules/`。
+`memory/`、`agents/`、`commands/`。项目级 system 定制只走 `.coder/system.md`（只换身份）+
+`.coder/append_system.md`（追加在末尾）；其余要求走 `AGENTS.md` 或 `rules/`。
 
 **按会话 cwd 解析**是一条纪律：规则/记忆/子代理/MCP 都以**当前会话的
 cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `main.rs` 启动时加载成单例，
@@ -326,8 +326,8 @@ cwd** 为工作区根。判断方法——一个「按项目」的配置若在 `
 | 想做的事 | 落点 | 别忘了 |
 | --- | --- | --- |
 | 加一个内置工具 | `tools/<模块>` 的 `defs()` + 分发分支 | 同步 `tools/pipeline.rs::MUTATING_TOOLS` 分类（有测试守着）、前端 `TOOL_META`；**写类工具还要接 `tools/sandbox.rs::check_write_target`**（可选的写路径约束，唯一判定点，缺了它该工具就绕过 `write_sandbox`） |
-| 改主 agent 的系统提示词 | 项目级 `.coder/system.md` + `.coder/append_system.md`；内置模板 `resources/prompt/system.md` | `system.md` 是**整份替换**，省略占位符时宿主补 `{{env}}` / `{{project_context}}`；`append_system.md` 恒在末尾 |
-| 加一种子代理类型 | 工作区 `.coder/agents/*.md` | 面向用户的做法见 [`USAGE-agents.md`](./USAGE-agents.md) |
+| 改主 agent 的系统提示词 | 身份：`.coder/system.md`（优先）/ `.pi/system.md`；追加：`.coder/append_system.md`；随版本发布的内置正文：`prompt_builtin.rs` 的常量 | 系统覆盖**只换 `role` 变量**，行为契约 / 工程事实 / 规则 / 记忆 / 环境照常注入；加新段 = 加变量 + 改 `SYSTEM_TEMPLATE` 位置（不在 Rust 里拼） |
+| 加一种子代理类型 | 工作区 `.coder/agents/*.yaml` | 面向用户的做法见 [`USAGE-agents.md`](./USAGE-agents.md) |
 | 加一个 HTTP 端点 | `routes/` 下按关心点分子模块 | 状态码分流用 `respond.rs`；未知 `/api/*` 必须 404 JSON（不落 SPA 回退） |
 | 加一个 MCP server / 插件 | 配置文件，热重载自动接管 | 两条轴各自独立解析，写错一条不影响另一条 |
 | 加一个事件类型 | `chat_event.rs` + 前端 `subscribeRun` | 终态必须是 `type=done/cancelled` **或** `terminal:true`，否则前端不收尾 |

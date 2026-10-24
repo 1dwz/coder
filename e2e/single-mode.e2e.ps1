@@ -128,6 +128,18 @@ try {
   Write-Host "== e2e run: $runDir" -ForegroundColor Cyan
   Write-Host "   binary: $exe"
 
+  # 二进制必须是按当前源码编出来的，否则断言打的是旧常量（实测踩过：默认 target/debug 是前一天
+  # 的产物，含已被替换掉的旧系统指令，于是 3 条 system 断言假红、与代码无关）。
+  # 判据只看 mtime：`prompt_builtin.rs` 这类正文常量的改动不改变断言字面量，比文件名无从判断。
+  $exeTime = (Get-Item $exe).LastWriteTime
+  $newer = Get-ChildItem -Path (Join-Path $repo "crates/app/src") -Recurse -File -Include *.rs |
+    Where-Object { $_.LastWriteTime -gt $exeTime }
+  if ($newer) {
+    $names = ($newer | Select-Object -First 5 | ForEach-Object { $_.FullName.Substring($repo.Length + 1) }) -join ", "
+    throw "二进制比源码旧（$exe @ $($exeTime.ToString('yyyy-MM-dd HH:mm:ss'))；更新的源码: $names）。" +
+      "请先 pwsh ./build.ps1，或用 -Binary 指向新构建的 release 产物。"
+  }
+
   Set-ChildEnv @{
     E2E_GATEWAY_PORT = $GatewayPort
     E2E_GATEWAY_LOG = $gatewayLog
@@ -192,14 +204,15 @@ try {
   # ---- 单系统唯一性 ----
   Write-Host "`n-- system 文件语义" -ForegroundColor Cyan
   $pa = Prompt $wsA; $pb = Prompt $wsB
-  Check ($pa.system.Contains("你是 coder 的默认模式智能体")) "空工作区使用内置默认 system"
+  Check ($pa.system.Contains("You are Pi, a local AI assistant")) "空工作区使用内置默认 system"
   $na = $pa.system.Replace($wsA.Replace('\', '/'), "<WS>").Replace($wsA, "<WS>")
   $nb = $pb.system.Replace($wsB.Replace('\', '/'), "<WS>").Replace($wsB, "<WS>")
   Check ($na -eq $nb) "两个空工作区的 system 逐字相同（仅 cwd 不同）"
 
   $pc = Prompt $wsC
   Check ($pc.system.Contains("SYSTEM_OVERRIDE_MARKER")) "system.md 覆盖生效"
-  Check (-not $pc.system.Contains("你是 coder 的默认模式智能体")) "system.md 是整份替换（内置首句消失）"
+  Check (-not $pc.system.Contains("You are Pi, a local AI assistant")) "system.md 只替换身份（内置身份消失）"
+  Check ($pc.system.Contains("【Anti-Laziness Protocol】")) "system.md 覆盖身份后行为契约仍在场"
   Check ($pc.system.Contains("APPEND_MARKER")) "append_system.md 生效"
   $ctxAt = $pc.system.LastIndexOf("PROJECT_CONTEXT_MARKER")
   $appAt = $pc.system.LastIndexOf("APPEND_MARKER")
@@ -208,10 +221,10 @@ try {
   Check (-not $pc.system.Contains("{{")) "system 无未替换占位符"
 
   $pd = Prompt $wsD
-  Check ($pd.system.Contains("ONLY_SYSTEM_MARKER") -and -not $pd.system.Contains("你是 coder 的默认模式智能体") -and -not $pd.system.Contains("APPEND_MARKER")) "只有 system.md：替换且无 append"
+  Check ($pd.system.Contains("ONLY_SYSTEM_MARKER") -and -not $pd.system.Contains("You are Pi, a local AI assistant") -and -not $pd.system.Contains("APPEND_MARKER")) "只有 system.md：替换身份且无 append"
 
   $pe = Prompt $wsE
-  Check ($pe.system.Contains("你是 coder 的默认模式智能体") -and $pe.system.Contains("ONLY_APPEND_MARKER")) "只有 append_system.md：保留内置并追加"
+  Check ($pe.system.Contains("You are Pi, a local AI assistant") -and $pe.system.Contains("ONLY_APPEND_MARKER")) "只有 append_system.md：保留内置并追加"
   Check ($pe.system.TrimEnd().EndsWith("ONLY_APPEND_MARKER")) "只有 append 时仍在末尾"
 
   # ---- 工具面与 API 下线 ----

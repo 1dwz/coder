@@ -1536,14 +1536,8 @@ async fn 规则与子代理端点接受单源查询参数() {
     .unwrap();
     std::fs::write(project.join(".coder/rules/x.md"), "规则正文").unwrap();
     std::fs::write(
-        project.join(".coder/agents/reviewer.md"),
-        "---
-name: reviewer
-description: 只读评审
----
-
-正文
-",
+        project.join(".coder/agents/reviewer.yaml"),
+        "name: reviewer\ndescription: 只读评审\ninstructions: 正文\n",
     )
     .unwrap();
     let cwd = project.to_string_lossy().into_owned();

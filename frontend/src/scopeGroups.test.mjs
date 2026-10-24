@@ -126,14 +126,15 @@ t('itemKeyOf：条目身份是 (层, 名字)——两层同名必须能同时列
   assert.equal(groups.find((g) => g.key === 'custom').items.length, 2)
 })
 
-t('settingsAgents.jsx：清单为空时只给一句总说明，不渲染空节', () => {
-  // 空清单是异常态（后端至少会返回两个内置类型）。
+t('settingsAgents.jsx：清单为空时只给一句说明，不渲染空表单', () => {
+  // 空清单是异常态（后端至少会返回两个内置类型）。单页形态下它在两个地方各需一句说明：
+  // 下拉本身（否则下拉是空的、看不出为什么）与正文（否则一片空白）。
   for (const f of ['./settingsAgents.jsx']) {
     const src = read(f)
     assert.match(
       src,
-      /length === 0\s*\n?\s*\?\s*<p className="hint">/,
-      `${f} 必须在分节之前先接住空清单（先判 length === 0 给一句总说明，否则再渲染分节）`,
+      /ordered\.length === 0 && <option value="">（读不到类型清单）<\/option>/,
+      `${f} 必须在空清单时给出说明（否则下拉是空的、看不出为什么）`,
     )
   }
 })
@@ -162,11 +163,10 @@ t('settingsAgents.jsx：层呈现共用同一份组件', () => {
     const src = read(f)
     assert.match(
       src,
-      /import \{ LayerTag, ScopePicker, TemplatePicker \} from '\.\/settingsScope\.jsx'/,
-      `${f} 必须 import 共用的层呈现件与模板选择器`,
+      /import \{ LayerTag, ScopePicker \} from '\.\/settingsScope\.jsx'/,
+      `${f} 必须 import 共用的层呈现件`,
     )
     assert.match(src, /<ScopePicker\b/, `${f} 新建时必须用共用的层选择器`)
-    assert.match(src, /<TemplatePicker\b/, `${f} 新建时必须用共用的深色模板选择器`)
     assert.match(src, /<LayerTag\b/, `${f} 已有定义必须用共用的只读层标签`)
     // **不得退回常驻开关**：旧实现把层做成编辑器顶部一个恒显示的开关。
     assert.ok(
@@ -177,9 +177,7 @@ t('settingsAgents.jsx：层呈现共用同一份组件', () => {
       !/<ScopeMismatchNotice\b/.test(src),
       `${f} 「它在另一层」的提示块已随该语义整份删除，不得复活`,
     )
-    assert.match(src, /groupItemsBySection/, `${f} 的清单必须按「自定义 / 内置」两节分组`)
-    // 行内层小徽标必须用轻量类（两节形态下它从分组依据降级为辅助信息）。
-    assert.match(src, /modes-tier/, `${f} 的行内层徽标必须用 .modes-tier 类`)
+    assert.match(src, /groupItemsBySection/, `${f} 的清单必须按「自定义 / 内置」分组`)
     assert.ok(!/badge ok"/.test(src), `${f} 不得再用没有样式规则的 .badge ok`)
   }
 })

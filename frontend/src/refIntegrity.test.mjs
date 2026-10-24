@@ -384,14 +384,12 @@ register('⑦ CONFIGURATION.md 的空号声明与实际占用一致（手写清�
 })
 
 /**
- * 判据 ⑧ 的文件集：模型会读的**散文文本**（记忆 / 规则 / 本仓 docs / 内置提示词与规则）。
+ * 判据 ⑧ 的文件集：模型会读的**散文文本**（记忆 / 规则 / 本仓 docs）。
+ *
+ * 内置提示词与内置规则不在内：它们已是 `crates/app/src/prompt_builtin.rs` 的常量，
+ * 不是文件（那道目录已整份删除）。常量的行重复由 `instructionDedup.test.mjs` 管。
  */
-const DUP_SCAN_FILES = [
-  ...MEM_FILES,
-  ...DOC_FILES.filter((f) => !f.startsWith('docs/research/')),
-  ...walk('crates/app/resources/prompt', ['.md']),
-  ...walk('crates/app/resources/rules', ['.md']),
-]
+const DUP_SCAN_FILES = [...MEM_FILES, ...DOC_FILES.filter((f) => !f.startsWith('docs/research/'))]
 
 register('⑧ 同一文件里没有整行重复（编辑事故的残留）', () => {
   // 为什么需要（2026-10-18 实测）：两处**整行重复**已潜伏多日且无任何报错，

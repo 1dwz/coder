@@ -332,7 +332,17 @@ try {
   check('模型分区：模型卡渲染了（搬迁后列表没丢）', model.cards >= 1, `cards=${model.cards}`)
 
   await openTab('子代理')
-  check('子代理分区仍列出 android-frida-expert', (await panelText()).includes('android-frida-expert'))
+  // 形态是**单页滚动表单**（2026-10-24）：没有列表行，定义清单是顶部那个下拉的 option。
+  const agentOpts = await evaluate(`(() => {
+    const sel = document.querySelector('.modes-topbar-select');
+    if (!sel) return 'no-select';
+    return [...sel.options].map((o) => o.value + '|' + o.textContent).join('\\n');
+  })()`)
+  check('子代理分区：顶部定义下拉里有 android-frida-expert',
+    String(agentOpts).includes('android-frida-expert'), String(agentOpts).replace(/\n/g, ' / ').slice(0, 160))
+  check('子代理分区：下拉同时列出内置两类与项目级 reviewer',
+    ['general', 'explore', 'reviewer'].every((n) => String(agentOpts).includes(n)),
+    String(agentOpts).replace(/\n/g, ' / ').slice(0, 200))
 
   // 本轮修复的行为（真实交互，不只是读 DOM）：
   // 「保存子代理后必须作废指令预览」——否则面板里仍是**改前那份** system 全文，
@@ -343,24 +353,32 @@ try {
   // 最后把临时类型删掉。
   // 反向对照：去掉 App.jsx 里 saveAgentDef 的 setPromptPreview(null) → 本条必须红。
   const TMP_AGENT = 'zz-domcheck-tmp-agent'
-  /// 清单是异步拉的（`settingsTab` 变化触发 `loadAgents`），必须轮询等行出现。
+  /// 清单是异步拉的（`settingsTab` 变化触发 `loadAgents`），必须轮询等下拉出现该项。
   const waitAgentRow = async (name, timeoutMs = 9000) => {
     const t0 = Date.now()
     while (Date.now() - t0 < timeoutMs) {
-      const ok = await evaluate(`[...document.querySelectorAll('.modes-row .modes-row-title')]
-        .some((e) => e.textContent === ${JSON.stringify(name)})`)
+      const ok = await evaluate(`(() => {
+        const sel = document.querySelector('.modes-topbar-select');
+        return !!sel && [...sel.options].some((o) => o.value.endsWith('\\u0000' + ${JSON.stringify(name)}));
+      })()`)
       if (ok) return 'ok'
       await sleep(400)
     }
     return 'timeout'
   }
+  /// 选中某个定义：改下拉的 value 并派发 change（React 受控组件要这样触发）。
+  ///
+  /// 必须在 `select` 上走原生 value setter + `change` 事件：直接赋值不会触发 React 的
+  /// onChange（与 textarea 那条同样的理由）。
   const pickAgentRow = async (name) => await evaluate(`(() => {
-    const row = [...document.querySelectorAll('.modes-row')].find((r) =>
-      (r.innerText || '').includes(${JSON.stringify(name)}));
-    if (!row) return 'no-row';
-    const btn = [...row.querySelectorAll('button')].find((b) => (b.innerText || '').trim() === '编辑');
-    if (!btn) return 'no-edit-btn';
-    btn.click(); return 'ok';
+    const sel = document.querySelector('.modes-topbar-select');
+    if (!sel) return 'no-select';
+    const opt = [...sel.options].find((o) => o.value.endsWith('\\u0000' + ${JSON.stringify(name)}));
+    if (!opt) return 'no-option';
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
+    setter.call(sel, opt.value);
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return 'ok';
   })()`)
   {
     const tmpName = TMP_AGENT
@@ -386,8 +404,9 @@ try {
     check('子代理：临时类型已出现在清单里', rowReady === 'ok', rowReady)
     const picked = await pickAgentRow(tmpName)
     await sleep(1900)
-    check('子代理：能选中该临时类型进编辑页',
-      picked === 'ok' && await evaluate('!!document.querySelector("textarea.modes-prompt")'), picked)
+    check('子代理：能选中该临时类型并渲染出角色定义输入框',
+      picked === 'ok' && await evaluate('!!document.querySelector("textarea.modes-prompt")'),
+      `${picked} textarea=${await evaluate('!!document.querySelector("textarea.modes-prompt")')}`)
     // 展开预面板 → 点刷新，让 App 真的持有一份 promptPreview。
     //
     // ⚠️ **必须先打开一个会话**：`/api/prompt/preview` 需要 `cwd`，而前端传的是

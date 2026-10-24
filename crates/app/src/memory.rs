@@ -37,11 +37,20 @@ use std::path::{Path, PathBuf};
 pub const MEMORY_REL: &str = ".coder/memory";
 
 /// 记忆库条数上限（防目录膨胀挤占上下文）。
+///
+/// 超限不是简单截断：按 [`MemoryItem::score`] 排序后取分高的，见 [`collect`]。
 pub const MAX_MEMORY_ITEMS: usize = 60;
 /// 单条记忆名称的字符上限（超出截断补省略号）。
 pub const MAX_MEMORY_NAME_CHARS: usize = 80;
 /// 单条记忆描述的字符上限（超出截断补省略号）。
 pub const MAX_MEMORY_DESC_CHARS: usize = 120;
+
+/// 单条记忆正文的**首段摘要**字符上限（进索引，让模型判断“值不值得读正文”）。
+///
+/// 为什么需要它：只有「名称 + 一句话」时，模型常为了确认内容而 `read_file` 五六条；
+/// 给一段 80 字的正文开头，选择成本降一个量级。上限刻意压得很低——它是**索引**，
+/// 不是正文；每条多 80 字，60 条就是 4.8K，已接近一个小规则的体积。
+pub const MAX_MEMORY_SUMMARY_CHARS: usize = 80;
 
 /// 记忆所属层级。声明顺序即优先级（越靠前越具体）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -69,15 +78,39 @@ pub struct MemoryItem {
     pub name: String,
     /// 一行介绍（frontmatter `description`，缺省用正文首行）。
     pub description: String,
+    /// 正文首段摘要（frontmatter `summary` 优先，否则取正文前 [`MAX_MEMORY_SUMMARY_CHARS`] 字）。
+    pub summary: String,
     /// 记忆文件绝对路径（提示词里给模型读的那个路径）。
     pub path: String,
     /// 所属层。
     pub layer: MemoryLayer,
+    /// 文件修改时间（Unix 秒；读不到时为 0）。
+    ///
+    /// 用于超上限时「保新不保旧」：一条被遗忘的旧记忆比一条刚写的经验价值低。
+    pub mtime: u64,
+}
+
+impl MemoryItem {
+    /// 超上限时的取舍分：**层优先级 > 新鲜度**。
+    ///
+    /// 层级先决（工作区层是本项目的，全局层是通用事实），同层内新的优先。
+    /// 不用描述长度之类的内容指标：那是猜测，而「刚写的」是事实。
+    fn score(&self) -> (u8, u64) {
+        let layer_rank = match self.layer {
+            MemoryLayer::Workspace => 1,
+            MemoryLayer::Global => 0,
+        };
+        (layer_rank, self.mtime)
+    }
 }
 
 /// 收集两层记忆（目录顺序即优先级：工作区 → 全局；同名只留更具体那层）。
 ///
 /// `cwd` 为空时不收工作区层（没有工作区）。
+///
+/// **超上限时的取舍**：收集结束后按 [`MemoryItem::score`] 降序排序，取前 [`MAX_MEMORY_ITEMS`] 条，
+/// 再按名字排回去——输出顺序必须稳定可预测（它进 system，抖动会击穿上游前缀缓存）。
+/// 旧实现是在目录遍历中途 `break`：哪个目录先扫完就留哪几条，与「哪些更重要」无关。
 pub fn collect(cwd: &str) -> Vec<MemoryItem> {
     let mut out: Vec<MemoryItem> = Vec::new();
     let workspace_dir = (!cwd.trim().is_empty()).then(|| Path::new(cwd).join(MEMORY_REL));
@@ -87,6 +120,17 @@ pub fn collect(cwd: &str) -> Vec<MemoryItem> {
     ] {
         let Some(dir) = dir else { continue };
         collect_dir(&dir, layer, &mut out);
+    }
+    if out.len() > MAX_MEMORY_ITEMS {
+        tracing::warn!(
+            "记忆共 {} 条，超过上限 {MAX_MEMORY_ITEMS}：按「层优先级 + 新鲜度」保留前 {MAX_MEMORY_ITEMS} 条",
+            out.len()
+        );
+        // 降序取分高的：用 `Reverse` 而不是手写 `b.cmp(a)`——后者会被 clippy 建议改成 sort_by_key，
+        // 而 `Reverse` 写法把「降序」这件事写在类型里。
+        out.sort_by_key(|m| std::cmp::Reverse(m.score()));
+        out.truncate(MAX_MEMORY_ITEMS);
+        out.sort_by(|a, b| a.name.cmp(&b.name));
     }
     out
 }
@@ -111,13 +155,6 @@ fn collect_dir(dir: &Path, layer: MemoryLayer, out: &mut Vec<MemoryItem>) {
         .collect();
     files.sort();
     for p in files {
-        if out.len() >= MAX_MEMORY_ITEMS {
-            tracing::warn!(
-                "记忆条数达到上限 {MAX_MEMORY_ITEMS}，忽略剩余文件: {}",
-                dir.display()
-            );
-            break;
-        }
         let Some(file_name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
@@ -176,11 +213,24 @@ fn read_item(path: &Path, file_name: &str, layer: MemoryLayer) -> Option<MemoryI
     if name.is_empty() {
         return None;
     }
+    // 摘要：frontmatter `summary` 优先（作者能控），否则取正文首段——跳过标题行（`# ` 开头），
+    // 因为标题通常与 name 重复，对「值不值得读」没有增量信息。
+    let summary = crate::frontmatter::value(fm.head, "summary")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| first_paragraph(body));
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     Some(MemoryItem {
         name: crate::text::truncate_chars(&name, MAX_MEMORY_NAME_CHARS),
         description: crate::text::truncate_chars(description.trim(), MAX_MEMORY_DESC_CHARS),
+        summary: crate::text::truncate_chars(summary.trim(), MAX_MEMORY_SUMMARY_CHARS),
         path: display_path(&path.to_string_lossy()),
         layer,
+        mtime,
     })
 }
 
@@ -199,6 +249,30 @@ fn first_line(body: &str) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .to_string()
+}
+
+/// 正文首段作为摘要（跳过 yaml 后紧接的 markdown 标题行与空行）。
+///
+/// 取值口径：从第一个非空、非 `#` 开头的行起，拼到下一个空行为止（行间用空格连接）。
+/// 整份正文只有标题时回退到标题文字——总比空串强。
+fn first_paragraph(body: &str) -> String {
+    let mut lines = body
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| l.is_empty() || l.starts_with('#'));
+    let first = lines.next().unwrap_or("");
+    if first.is_empty() {
+        // 整份只有标题（或无内容）：用首个非空行，哪怕是标题
+        return first_line(body).trim_start_matches('#').trim().to_string();
+    }
+    let mut parts = vec![first];
+    for l in lines {
+        if l.is_empty() {
+            break;
+        }
+        parts.push(l);
+    }
+    parts.join(" ")
 }
 
 impl MemoryItem {
@@ -225,9 +299,15 @@ fn display_path(source: &str) -> String {
     source.replace('\\', "/")
 }
 
-/// 渲染记忆库段：只列介绍行，正文留给模型按路径 `read_file`。空清单返回空串（不产生空段）。
+/// 渲染记忆库段：只列介绍行（名称 + 描述 + 摘要 + 路径），正文留给模型按路径 `read_file`。
+/// 空清单返回空串（不产生空段）。
 ///
-/// # 路径为什么按层分组
+/// # 为何多给一段摘要
+///
+/// 只有「名称 + 一句话」时，模型为了确认内容会一次 `read_file` 五六条，读回来的大部分无关。
+/// 一段 80 字的正文开头把它变成「先验选择，再读一条」——索引的本职就是回答「该不该展开」。
+///
+/// # 路径为何按层分组
 ///
 /// 每条都写完整绝对路径时，「同一层的 56 条各自重复一遍相同前缀」是纯重复：
 /// 实测本仓 `## 记忆库` 段 5689 字符里约 3.5K 是这种重复前缀（占整个 system 的 11%）。
@@ -243,13 +323,11 @@ pub fn render_for_prompt(items: &[MemoryItem]) -> String {
     }
     let mut out = String::from("## 记忆库\n");
     out.push_str(
-        "以下是已积累的记忆（层 + 名称 + 一句话 + 路径）。**正文未展开**，\
-         需要时用 `read_file` 按路径读取——只读与当前任务相关的那几条，不要整库读。\
-         每层先给一次目录，条目里的路径相对该目录（多段 = 子目录）。\n",
+        "以下是已积累的记忆（层 + 名称 + 简介 + 正文开头 + 相对路径）。**正文未展开**：先看简介与开头\
+         判断相关度，**只读与当前任务相关的那一两条**，不要整库读。每层先给一次目录，\
+         条目里的路径相对该目录（多段 = 子目录）。\n",
     );
-    out.push_str(
-        "层级优先级：模式 > 工作区 > 全局（越具体越优先；同名条目只留在最具体的那一层）。\n",
-    );
+    out.push_str("层级优先级：工作区 > 全局（越具体越优先；同名条目只留在更具体的那一层）。\n");
     // 按层分组：层顺序 = 传入顺序（收集期已按 模式 > 工作区 > 全局 排好）
     let mut order: Vec<MemoryLayer> = Vec::new();
     for m in items {
@@ -270,8 +348,14 @@ pub fn render_for_prompt(items: &[MemoryItem]) -> String {
             };
             if m.description.is_empty() {
                 out.push_str(&format!("- {}（{rel}）\n", m.name));
-            } else {
+            } else if m.summary.is_empty() {
                 out.push_str(&format!("- {}: {}（{rel}）\n", m.name, m.description));
+            } else {
+                // 简介与开头写在同一行：列表格式不因多一段而变宽（行数不变，只多一段文字）。
+                out.push_str(&format!(
+                    "- {}: {} — {}（{rel}）\n",
+                    m.name, m.description, m.summary
+                ));
             }
         }
     }

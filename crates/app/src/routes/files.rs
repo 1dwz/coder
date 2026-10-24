@@ -82,6 +82,9 @@ pub(crate) struct RulesQuery {
 
 /// 规则列表（AGENTS.md + 全局层 + 工作区层）：名称、介绍、生效档位、globs、层、来源、
 /// 字节数与正文预览。
+///
+/// 内置规则不在响应里：它们是代码常量（`prompt_builtin`），既不可被用户修改，也不需要
+/// 「按路径读取」——它们已经全量在 system 里。
 pub(super) async fn list_rules(
     State(state): State<SharedState>,
     AxumQuery(q): AxumQuery<RulesQuery>,
@@ -109,23 +112,7 @@ pub(super) async fn list_rules(
             })
         })
         .collect();
-    // 内置规则（宿主随附、按 frontmatter 分档）单独一段返回，供设置页并列展示。
-    // `path` = 落盘副本路径（正文不进提示词的规则要按它读取）。
-    let builtin: Vec<serde_json::Value> = crate::rules::builtin()
-        .iter()
-        .map(|r| {
-            serde_json::json!({
-                "name": r.name,
-                "description": r.description,
-                "apply": r.apply().label(),
-                "alwaysApply": r.always_apply,
-                "globs": r.globs,
-                "path": r.source,
-                "bytes": r.body.len(),
-            })
-        })
-        .collect();
-    Json(serde_json::json!({ "cwd": cwd, "rules": items, "builtin": builtin })).into_response()
+    Json(serde_json::json!({ "cwd": cwd, "rules": items })).into_response()
 }
 
 /// 网页内置文件夹选择器：列出 `path` 下的子目录与父目录（跳过错目录与隐藏目录）。

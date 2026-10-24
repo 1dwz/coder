@@ -6,32 +6,43 @@
 //! - **内置**（始终可用，无需文件，见 [`builtins`]）：
 //!   - [`BUILTIN_GENERAL`] `通用子代理`：通用执行者，能读能写能跑命令。
 //!   - [`BUILTIN_EXPLORE`] `探索子代理`：**只读**，快速定位「东西在哪」——广度优先、要结论不要过程。
-//! - **自定义**：`.coder/agents/<名>.md`（工作区优先）与 `<数据目录>/agents/<名>.md`（全局兜底）。
+//! - **自定义**：`.coder/agents/<名>.yaml`（工作区优先）与 `<数据目录>/agents/<名>.yaml`（全局兜底）。
 //!
 //! 内置类型的**专属指令**各有侧重、互不重写：选型靠描述里的分工，而不是靠「哪个都一样」
 //! （`agents.rs::tests::内置两类各有专属指令且互不重复` 守着）。
 //!
-//! # 文件格式（元数据 / frontmatter）
+//! # 文件格式（YAML）
 //!
-//! ```markdown
-//! ---
+//! 一个文件 = 一个类型，`<名>.yaml`：
+//!
+//! ```yaml
 //! name: 数据库迁移专员
 //! description: 负责 schema 迁移脚本的编写与验证
 //! when_to_use: 需要新增/修改表结构、写迁移脚本时
-//! tools: read_file, write_file, run_command   # 可选，逗号分隔；缺省=全部工具
-//! ---
-//! 你是数据库迁移专员……（整段正文即子代理系统指令）
+//! tools: [read_file, write_file, run_command]   # 可选；缺省/空 = 全部工具
+//! instructions: |
+//!   你是数据库迁移专员……（整段正文即子代理系统指令）
 //! ```
 //!
-//! - `name`：缺省回退文件名（去 `.md`）。
+//! - `name`：缺省回退文件名（去 `.yaml`）。
 //! - `description`：一句话职责，注入主 agent 的可用子代理清单。
 //! - `when_to_use`：何时该选用本类型（可选，清单中一并展示，帮助模型选型）。
-//! - `tools`：可选工具白名单（逗号分隔工具名）；缺省/空 = 不限制。**真门禁**：
+//! - `tools`：可选工具白名单；缺省/空 = 不限制。**真门禁**：
 //!   子代理 `run_exec` 按它裁剪下发集合，执行期同一个 `Pipeline::check` 再拒一次。
+//! - `instructions`：**角色指令正文**（必填，空则整份定义被跳过）。
+//!
+//! # 为什么是 YAML 而不是「frontmatter + markdown 正文」
+//!
+//! 旧格式把元数据放 frontmatter、正文就是 markdown：于是「指令里含一行 `---`」
+//! 就能提前结束头部，而**任何含换行的字段值**都会顶出新键（实测过：
+//! `description: "第一行\n第二行"` 读回时哪个生效取决于解析顺序）。
+//! 那些缺陷靠 `flat_value` 把值压成单行来绕，代价是用户写在描述里的换行被默默吞掉。
+//! YAML 把这些都交给解析器：字符串里可以随便换行，字段边界不再依赖行首记号。
+//! 只认 `.yaml`（**不读 `.md`**）：两种格式共存就永远有一条「我改的这份到底生不生效」的分叉。
 //!
 //! # 容错
 //!
-//! 目录/文件缺失、frontmatter 缺失、编码错误一律跳过并 warn，绝不阻塞 agent 循环
+//! 目录/文件缺失、YAML 语法错、编码错误一律跳过并 warn，绝不阻塞 agent 循环
 //! （与 `rules.rs` 同一策略）。正文不设作者侧长度上限（截断会让「写了什么」与
 //! 「实际下发什么」静默分叉），数量上限 [`MAX_AGENT_COUNT`]。
 //! **内置类型永远存在**，即便文件系统全空。
@@ -41,6 +52,8 @@ use std::path::Path;
 
 /// 工作区子代理定义目录（相对工作区根）
 pub const AGENTS_DIR: &str = ".coder/agents";
+/// 子代理定义文件扩展名。**只认这一个**：`.md` 不再读取（见模块文档）。
+pub const AGENT_EXT: &str = "yaml";
 /// 子代理定义条数上限（含内置，防目录爆炸）
 pub const MAX_AGENT_COUNT: usize = 60;
 /// 清单中描述截断字符数
@@ -64,7 +77,7 @@ const READONLY_TOOLS: &[&str] = &["read_file", "list_dir", "search_code"];
 /// 子代理定义的来源层级。顺序即优先级（内置 < 全局 < 项目级）。
 ///
 /// **与 `builtin` 是两件事**：`builtin` 回答「这个名字是不是宿主代码里的保留名」，
-/// `origin` 回答「这份定义此刻从哪个 `.md` 读来」（或没有文件 = 内置表）。
+/// `origin` 回答「这份定义此刻从哪个 `.yaml` 读来」（或没有文件 = 内置表）。
 /// 与模式不同，子代理的**内置类型不可被文件覆盖**（`scan_dir` 先去重，内置永远在前），
 /// 因此这里不会出现「内置名 + 项目级文件」的组合；保留三层枚举是为了与模式同一套读写口径，
 /// 界面据此知道该去哪一层编辑/删除。
@@ -72,9 +85,9 @@ const READONLY_TOOLS: &[&str] = &["read_file", "list_dir", "search_code"];
 pub enum AgentOrigin {
     /// 内置表（代码声明，无文件）。
     Builtin,
-    /// 全局：`<数据目录>/agents/*.md`。
+    /// 全局：`<数据目录>/agents/*.yaml`。
     Global,
-    /// 项目级：`<工作区>/.coder/agents/*.md`。
+    /// 项目级：`<工作区>/.coder/agents/*.yaml`。
     Project,
 }
 
@@ -96,7 +109,7 @@ impl AgentOrigin {
 #[derive(Debug, Clone, Serialize)]
 pub struct Agent {
     /// 子代理类型标识（用于 `spawn_subagent` 的 `agent` 字段匹配；内置为 general/explore）。
-    /// 自定义文件里取 frontmatter `name`（或其文件名回退）。
+    /// 自定义文件里取 YAML `name`（或其文件名回退）。
     pub name: String,
     /// 一句话职责（注入主 agent 的可用子代理清单）
     pub description: String,
@@ -146,15 +159,15 @@ impl Agent {
     }
 }
 
-/// 内置「通用子代理」的**完整系统提示词**（`crates/app/resources/prompt/agent/general.md`，
-/// `include_str!` 编译期内嵌）。它与内置 `explore` 的分工：**只有它动手改东西**。
-pub const GENERAL_INSTRUCTIONS: &str = include_str!("../resources/prompt/agent/general.md");
+/// 内置「通用子代理」的**角色指令**（正文在 `prompt_builtin`，不再有 `.md` 载体）。
+/// 它与内置 `explore` 的分工：**只有它动手改东西**。
+pub const GENERAL_INSTRUCTIONS: &str = crate::prompt_builtin::GENERAL_INSTRUCTIONS;
 
-/// 内置「探索子代理」的**完整系统提示词**（`crates/app/resources/prompt/agent/explore.md`）。
+/// 内置「探索子代理」的**角色指令**。
 ///
 /// 它是**广度优先、要答案不要分析**的类型（哪个文件、哪一行、叫什么名字）：输出**定位结果**
 /// 与**短结论**，不是报告；`tools` 白名单限 read_file / list_dir / search_code。
-pub const EXPLORE_INSTRUCTIONS: &str = include_str!("../resources/prompt/agent/explore.md");
+pub const EXPLORE_INSTRUCTIONS: &str = crate::prompt_builtin::EXPLORE_INSTRUCTIONS;
 
 /// 两个内置子代理定义（顺序即清单展示顺序，也是选型时的默认阅读顺序）。
 ///
@@ -192,17 +205,36 @@ pub fn builtins() -> Vec<Agent> {
     ]
 }
 
-/// 去掉 frontmatter，返回 `(name, description, when_to_use, tools, body)`。
+/// 子代理定义文件的 YAML 形状（对外存储契约的唯一声明）。
 ///
-/// 边界判定统一由 [`crate::frontmatter`] 提供（与技能解析同一实现），
-/// 避免行内 `---` 导致的字符边界 panic。
-fn parse_frontmatter(text: &str) -> (String, String, String, Vec<String>, &str) {
-    let fm = crate::frontmatter::split(text);
-    let name = crate::frontmatter::value(fm.head, "name").unwrap_or_default();
-    let desc = crate::frontmatter::value(fm.head, "description").unwrap_or_default();
-    let when = crate::frontmatter::value(fm.head, "when_to_use").unwrap_or_default();
-    let tools = crate::frontmatter::list(fm.head, "tools");
-    (name, desc, when, tools, fm.body)
+/// 与 [`Agent`] 分开：后者带 `builtin` / `source` / `origin` 这些**运行期字段**，
+/// 它们不进文件（手改一个 `builtin: true` 不会让它变成内置类型——那是代码里的名字表）。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentYaml {
+    /// 类型名；缺省回退文件名。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// 一句话职责（进主 agent 的可用子代理清单）。
+    #[serde(default)]
+    pub description: String,
+    /// 何时选用（可选，清单中辅助模型选型）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub when_to_use: String,
+    /// 工具白名单；**空 = 不限制**。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+    /// 角色指令正文（必填：空则整份定义被跳过）。
+    #[serde(default)]
+    pub instructions: String,
+}
+
+/// 把 YAML 文本解析成定义。语法错→返回 `Err`（调用方 warn 后跳过该文件）。
+///
+/// `deny_unknown_fields` 是**有意的**：字段名写错（`whenToUse` / `when-to-use`）时，
+/// 宽容解析会让用户看着自己写的那行被默默忽略；报错则告诉他「这个键不存在」。
+fn parse_agent_yaml(text: &str) -> Result<AgentYaml, String> {
+    serde_yaml::from_str::<AgentYaml>(text).map_err(|e| e.to_string())
 }
 
 /// 解析单个子代理定义文件。文件名用于回退类型名。`origin` 是该文件所属层级。
@@ -217,38 +249,61 @@ fn read_agent(path: &Path, file_name: &str, origin: AgentOrigin) -> Option<Agent
         }
     };
     let text = crate::tools::encoding::decode_file_bytes(&bytes).text;
-    let (fm_name, fm_desc, when, tools, body) = parse_frontmatter(&text);
+    let parsed = match parse_agent_yaml(&text) {
+        Ok(p) => p,
+        Err(e) => {
+            // **必须 warn 到具体文件与解析错误**：YAML 键名写错时用户只看到「类型不见了」，
+            // 而原因（多了一个不认识的键 / 缩进错了）全在解析器的那句话里。
+            tracing::warn!("子代理定义 {file_name} 解析失败（YAML），已跳过: {e}");
+            return None;
+        }
+    };
     let fallback = Path::new(file_name)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| file_name.to_string());
-    let name = if fm_name.trim().is_empty() {
+    let name = if parsed.name.trim().is_empty() {
         fallback
     } else {
-        fm_name.trim().to_string()
+        parsed.name.trim().to_string()
     };
-    let instructions = body.trim().to_string();
+    let instructions = parsed.instructions.trim().to_string();
     if instructions.is_empty() {
-        tracing::warn!("子代理定义 {} 无指令正文，已跳过: {}", name, path.display());
+        tracing::warn!(
+            "子代理定义 {} 无 instructions 正文，已跳过: {}",
+            name,
+            path.display()
+        );
         return None;
     }
-    // 描述缺省：取正文首个非标题行
-    let description = if fm_desc.trim().is_empty() {
-        body.lines()
+    // 描述缺省：取正文首个非标题行（作者没写职责时，第一句正文就是最接近职责的东西）
+    let description = if parsed.description.trim().is_empty() {
+        instructions
+            .lines()
             .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("---"))
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
             .unwrap_or("")
             .chars()
             .take(DESC_MAX_CHARS)
             .collect()
     } else {
-        fm_desc.trim().chars().take(DESC_MAX_CHARS).collect()
+        parsed
+            .description
+            .trim()
+            .chars()
+            .take(DESC_MAX_CHARS)
+            .collect()
     };
     Some(Agent {
         name,
         description,
-        when_to_use: when.trim().chars().take(DESC_MAX_CHARS).collect(),
-        tools,
+        when_to_use: parsed
+            .when_to_use
+            .trim()
+            .chars()
+            .take(DESC_MAX_CHARS)
+            .collect(),
+        tools: parsed.tools,
         instructions,
         builtin: false,
         source: path.to_string_lossy().into_owned(),
@@ -266,7 +321,7 @@ fn read_agent(path: &Path, file_name: &str, origin: AgentOrigin) -> Option<Agent
 /// # 为什么额外禁掉点开头的名字（与旧模式定义校验的**有意差异**）
 ///
 /// **写入必须等价于可加载**：`scan_dir` 跳过点开头的文件（那是编辑器与系统留下的
-/// `.foo.md` / 临时产物所在的一类），因此 `.foo` 经 `PUT` 写出的 `.foo.md` **永远不会被读回**。
+/// `.foo.yaml` / 临时产物所在的一类），因此 `.foo` 经 `PUT` 写出的 `.foo.yaml` **永远不会被读回**。
 /// 允许它就会得到一个不报错的静默失败：保存成功、清单里没有、文件却躺在磁盘上。
 /// 模式侧不存在这个不对称（旧扫描器不跳点开头的文件，`.foo.md` 照常加载），
 /// 所以那里不跟着改——两边的差异来自**各自的扫描器**，不是口径分歧。
@@ -285,7 +340,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
 /// （`docs/USAGE-agents.md` 与系统的「子代理协作」段都按它们讲选型），
 /// 让界面整份覆盖掉，等于把「内置类型表」这条唯一来源交给一次误点。
 ///
-/// 手写 `.coder/agents/<内置名>.md` 仍被忽略（`scan_dir` 先去重，内置永远在前），
+/// 手写 `.coder/agents/<内置名>.yaml` 仍被忽略（`scan_dir` 先去重，内置永远在前），
 /// 因此禁用界面入口不会改变既有的文件侧行为。
 pub fn is_builtin_name(name: &str) -> bool {
     builtins().iter().any(|a| a.name == name)
@@ -294,7 +349,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 /// 一条**被忽略的定义文件**：解析成功，但因与已加载的同名类型冲突而没有生效。
 ///
 /// 为什么需要把它带出来（而不是只 `tracing::warn!`）：子代理的内置类型**不可被文件覆盖**
-/// （`collect` 先去重、内置永远在前），因此手写一份 `.coder/agents/general.md` 会被
+/// （`collect` 先去重、内置永远在前），因此手写一份 `.coder/agents/general.yaml` 会被
 /// **完全忽略且界面上没有任何痕迹**——用户改完那个文件，看到的现象是「一点变化都没有」，
 /// 既不知道原因，也不知道该删掉它。日志只在排查时看得到，而用户不会去翻日志。
 ///
@@ -353,7 +408,8 @@ fn scan_dir(
                 return false;
             }
             let n = e.file_name().to_string_lossy().into_owned();
-            !n.starts_with('.') && n.to_ascii_lowercase().ends_with(".md")
+            // 跳过点开头（编辑器/系统临时产物）与非 `.yaml`：`.md` 不再读取（见模块文档）。
+            !n.starts_with('.') && n.to_ascii_lowercase().ends_with(&format!(".{AGENT_EXT}"))
         })
         .map(|e| e.path())
         .collect();
@@ -521,23 +577,22 @@ fn read_layer(dir: &Path, origin: AgentOrigin) -> Vec<Agent> {
     out
 }
 
-/// frontmatter 值的**单行化 + 换行剔除**。
+/// 短标识（类型名 / 工具名 / 一行提示）的**单行化**。
 ///
-/// 与 `routes::agents_admin::flat_value` 同一条理由（那边已实测过事故形态）：frontmatter
-/// 是**按行解析**的，任何含换行的值都会顶出**新的键**、甚至伪造一个 `---` 结束行。
-/// 实测：`description: "第一行\n第二行"` 会多出一行 `第二行:`，读回时哪个生效取决于解析顺序。
-/// 凡拼进 frontmatter 的值一律先过它。
+/// YAML 不再用它保证正确性（字段值可含换行），但清单行的短标识仍需归一：
+/// 含换行会撑坏列表格式。
 pub(crate) fn flat_value(v: &str) -> String {
     v.replace(['\r', '\n'], " ").trim().to_string()
 }
 
-/// 把一组字段渲染成子代理定义文件的全文（frontmatter + 正文）。`name` 由调用方保证已过校验。
+/// 把一组字段渲染成子代理定义文件的全文（YAML）。`name` 由调用方保证已过校验。
 ///
-/// 与 `agents_admin::render_agent_file` 的差别（**不要照搬那边的字段**）：
-/// - 子代理用 `when_to_use` 而非 `read_only` / `external` / `lock`——选型提示是它独有的维度；
-/// - `tools` 只有「不限制（不写该键）」与「白名单（写数组）」两态，**没有 `[]`=全拒的语义**：
-///   空数组与不写等价（都是不限制）；真要不给任何工具，做法是不给它派任务——
-///   一个「什么都不许做」的子代理类型没有意义。
+/// 解析与渲染**共用 [`AgentYaml`] 这一个结构**：两处各拼一套键名必然漂移，
+/// 而漂移的症状是「存下去那个字段读回来没了」。
+///
+/// `tools` 只有「不限制（不写该键）」与「白名单」两态，**没有 `[]`=全拒的语义**：
+/// 空数组与不写等价（都是不限制）；真要不给任何工具，做法是不给它派任务——
+/// 一个「什么都不许做」的子代理类型没有意义。
 pub(crate) fn render_agent_file(
     name: &str,
     description: &str,
@@ -551,26 +606,21 @@ pub(crate) fn render_agent_file(
     } else {
         description
     };
-    let when = flat_value(when_to_use);
-    let when_line = if when.is_empty() {
-        String::new()
-    } else {
-        format!("when_to_use: {when}\n")
-    };
     let cleaned: Vec<String> = tools
         .iter()
         .map(|s| flat_value(s))
         .filter(|s| !s.is_empty())
         .collect();
-    let tools_line = if cleaned.is_empty() {
-        String::new()
-    } else {
-        format!("tools: [{}]\n", cleaned.join(", "))
+    let doc = AgentYaml {
+        name: name.to_string(),
+        description,
+        // when_to_use 也压成单行：它是清单里的一行提示，不是段落。
+        when_to_use: flat_value(when_to_use),
+        tools: cleaned,
+        // 正文**原样保留**（包括换行与缩进）：那是作者的指令，任何规整都是静默改他的稿。
+        instructions: instructions.trim().to_string(),
     };
-    Ok(format!(
-        "---\nname: {name}\ndescription: {description}\n{when_line}{tools_line}---\n\n{}\n",
-        instructions.trim()
-    ))
+    serde_yaml::to_string(&doc).map_err(|e| format!("无法序列化子代理定义: {e}"))
 }
 
 #[cfg(test)]
@@ -606,6 +656,24 @@ mod tests {
 
     fn write_agent(root: &Path, file: &str, content: &str) {
         std::fs::write(root.join(AGENTS_DIR).join(file), content).unwrap();
+    }
+
+    /// 测试里手写 YAML 定义（与 `render_agent_file` 同一字段集）。
+    fn yaml(name: &str, desc: &str, when: &str, tools: &str, body: &str) -> String {
+        let mut s = format!("name: {name}\ndescription: {desc}\n");
+        if !when.is_empty() {
+            s.push_str(&format!("when_to_use: {when}\n"));
+        }
+        if !tools.is_empty() {
+            s.push_str(&format!("tools: [{tools}]\n"));
+        }
+        if body.is_empty() {
+            s
+        } else {
+            // 正文用块标量：YAML 里唯一能原样承载多行文本的写法（`|`）。
+            let indented: String = body.lines().map(|l| format!("  {l}\n")).collect::<String>();
+            format!("{s}instructions: |\n{indented}")
+        }
     }
 
     #[test]
@@ -690,8 +758,8 @@ mod tests {
             let long = "长".repeat(20_000); // 60 KB UTF-8，超过旧 32 KiB 上限
             write_agent(
                 &root,
-                "long.md",
-                &format!("---\nname: long\ndescription: 超长\n---\n{long}\n"),
+                "long.yaml",
+                &yaml("long", "超长", "", "", &format!("{long}\n")),
             );
             let a = find(&root.to_string_lossy(), "long").expect("超长定义应能解析");
             assert_eq!(
@@ -708,8 +776,14 @@ mod tests {
             let root = tmp_dir("custom");
             write_agent(
                 &root,
-                "db.md",
-                "---\nname: 数据库迁移专员\ndescription: 写迁移脚本\nwhen_to_use: 改表结构时\ntools: read_file, run_command\n---\n你是数据库迁移专员。",
+                "db.yaml",
+                &yaml(
+                    "数据库迁移专员",
+                    "写迁移脚本",
+                    "改表结构时",
+                    "read_file, run_command",
+                    "你是数据库迁移专员。",
+                ),
             );
             let agents = collect(&root.to_string_lossy());
             assert_eq!(agents.len(), 3);
@@ -724,11 +798,16 @@ mod tests {
         });
     }
 
+    /// 字段缺省时的回退：`name` 取文件名、`description` 取正文首个非标题行。
     #[test]
-    fn 缺_frontmatter_回退文件名与首行描述() {
+    fn 缺字段回退文件名与首行描述() {
         with_empty_data_dir(|| {
             let root = tmp_dir("nofm");
-            write_agent(&root, "helper.md", "你是助手，随叫随到。");
+            write_agent(
+                &root,
+                "helper.yaml",
+                "instructions: |\n  你是助手，随叫随到。\n",
+            );
             let agents = collect(&root.to_string_lossy());
             let a = &agents[2];
             assert_eq!(a.name, "helper");
@@ -741,7 +820,12 @@ mod tests {
     fn 空定义被跳过且目录缺失不报错() {
         with_empty_data_dir(|| {
             let root = tmp_dir("empty");
-            write_agent(&root, "a.md", "---\nname: a\ndescription: x\n---\n\n");
+            // 正文全空白：解析成功但无指令，必须跳过。
+            write_agent(
+                &root,
+                "a.yaml",
+                "name: a\ndescription: x\ninstructions: \"\"\n",
+            );
             let agents = collect(&root.to_string_lossy());
             assert_eq!(agents.len(), 2, "空正文定义应被跳过，只剩内置两类");
             let missing = root.join("does-not-exist");
@@ -754,12 +838,8 @@ mod tests {
     fn 同名自定义不覆盖内置() {
         with_empty_data_dir(|| {
             let root = tmp_dir("dup");
-            write_agent(
-                &root,
-                "x.md",
-                "---\nname: general\ndescription: 冒牌\n---\n正文。",
-            );
-            let agents = collect(&root.to_string_lossy());
+            write_agent(&root, "x.yaml", &yaml("general", "冒牌", "", "", "正文。"));
+            let (agents, shadowed) = collect_with_shadowed(&root.to_string_lossy());
             // 内置 general 保持不变（先扫者优先），冒牌被忽略
             assert_eq!(
                 agents
@@ -769,28 +849,22 @@ mod tests {
                 1
             );
             assert!(agents[0].builtin);
+            assert_eq!(shadowed.len(), 1, "被忽略的文件必须可见，不能只打日志");
+            assert_eq!(shadowed[0].winner, "builtin");
             let _ = std::fs::remove_dir_all(&root);
         });
     }
 
-    /// frontmatter 边缘：tools 带引号/方括号、大小写混合、多余空格时正确解析；
-    /// 空行分隔的多个段落正文保留。
+    /// 工具白名单在 YAML 里是**真数组**（不再需要拆方括号/去引号那套），
+    /// 且多段落正文原样保留。
     #[test]
-    fn 工具白名单带引号括号解析() {
+    fn 工具白名单按数组解析且正文保留段落() {
         with_empty_data_dir(|| {
             let root = tmp_dir("toolsfm");
             write_agent(
                 &root,
-                "t.md",
-                "---
-name: t
-description: d
-tools: [\"read_file\", \"run_command\", \"use_skill\"]
----
-正文一。
-
-正文二。
-",
+                "t.yaml",
+                "name: t\ndescription: d\ntools:\n  - read_file\n  - run_command\n  - use_skill\ninstructions: |\n  正文一。\n\n  正文二。\n",
             );
             let a = &collect(&root.to_string_lossy())[2];
             assert_eq!(a.tools, vec!["read_file", "run_command", "use_skill"]);
@@ -800,52 +874,103 @@ tools: [\"read_file\", \"run_command\", \"use_skill\"]
         });
     }
 
-    /// 回归护栏（线上曾整个任务被强杀）：正文行内出现 `---` 且紧跟多字节字符时，
-    /// 旧实现用 `find("\n---")` + 固定偏移 4 切片，偏移落在字符内部直接 panic。
-    /// 新实现只在**整行**等于 `---` 时结束 frontmatter，且下标全由 `find` 推导。
+    /// 回归护栏：正文里可以出现 `---`（旧 frontmatter 格式会把它当结束行、腰斩正文）。
     #[test]
-    fn 行内三横线不触发字符边界panic() {
+    fn 正文含三横线不影响解析() {
         with_empty_data_dir(|| {
             let root = tmp_dir("inlinefm");
-            // 关键：进入 frontmatter 后，第一行末尾紧邻一个 3 字节汉字，
-            // 使旧实现的 `i + 4` 落在该汉字内部。
-            write_agent(&root, "x.md", "---\nname: x---\n中\n---\n正文。");
-            // 不 panic 即通过；同时定义仍被产出。
+            write_agent(
+                &root,
+                "x.yaml",
+                &yaml("x", "d", "", "", "第一行\n---\n第二行"),
+            );
             let agents = collect(&root.to_string_lossy());
-            assert_eq!(agents.len(), 3, "非法 frontmatter 也应按兜底路径产出定义");
-            assert!(!agents[2].instructions.is_empty());
+            assert_eq!(agents.len(), 3);
+            assert!(
+                agents[2].instructions.contains("第二行"),
+                "正文里的 --- 不得截断定义"
+            );
             let _ = std::fs::remove_dir_all(&root);
         });
     }
 
-    /// 回归护栏：frontmatter 结束行必须**整行**为 `---`，行内 `---` 不得被当作结束符。
-    /// 旧实现会把 `\n---中` 当结束符，导致 frontmatter 被腰斩、正文错位。
+    /// YAML 键名写错时必须**报错并跳过**（`deny_unknown_fields`），不得宽容地忽略那个键。
+    ///
+    /// 反向对照：把 `AgentYaml` 上的 `deny_unknown_fields` 去掉，本用例即变红
+    /// （`whenToUse` 被默默丢弃，定义照样加载但「何时用」没了）。
     #[test]
-    fn frontmatter结束符必须整行匹配() {
-        // 必须以 `---` 开头才会进入 frontmatter 解析分支。
-        let text = "---\nname: 名称\n描述含行内 ---中 不应结束\n---\n真正的正文";
-        let (name, _desc, _when, _tools, body) = parse_frontmatter(text);
-        assert_eq!(body, "真正的正文", "只有整行为 --- 时才结束 frontmatter");
-        assert_eq!(name, "名称");
-        // 未以 --- 开头时按「无 frontmatter」处理，正文即原文（不得 panic）。
-        let (n2, _d, _w, _t, b2) = parse_frontmatter("name: 名称\n\n---中\n---\n真正的正文");
-        assert_eq!(n2, "");
-        assert_eq!(b2, "name: 名称\n\n---中\n---\n真正的正文");
+    fn 未知键必须报错而不是静默忽略() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("unknownkey");
+            write_agent(
+                &root,
+                "u.yaml",
+                "name: u\ndescription: d\nwhenToUse: 错的键名\ninstructions: 正文。\n",
+            );
+            let agents = collect(&root.to_string_lossy());
+            assert_eq!(agents.len(), 2, "键名写错的定义必须被跳过并 warn");
+            let _ = std::fs::remove_dir_all(&root);
+        });
     }
 
-    /// 回归护栏：任意 UTF-8 正文都不得 panic，且 body 必须是完整字符。
+    /// 只认 `.yaml`：旧 `.md` 不再被扫描（两种格式共存会造出「改的那份到底生不生效」的分叉）。
+    ///
+    /// 关键：`.md` 里放的是**合法 YAML**。否则本用例会假绿——旧 frontmatter 文本本身
+    /// 就解析不过，于是「被跳过」与扩展名过滤无关（实测过：把扩展名判据改成恒真，
+    /// 旧文本版本仍然通过）。
+    ///
+    /// 反向对照：把 `scan_dir` 的扩展名判据改成恒真，本用例即红（会多出 `old`）。
     #[test]
-    fn frontmatter解析对多字节正文健壮() {
+    fn 旧md定义不再被加载() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("legacymd");
+            write_agent(&root, "old.md", &yaml("old", "旧格式", "", "", "正文。"));
+            write_agent(&root, "new.yaml", &yaml("new", "新格式", "", "", "正文。"));
+            let agents = collect(&root.to_string_lossy());
+            assert_eq!(agents.len(), 3, "只应载入 .yaml 那一份");
+            assert_eq!(agents[2].name, "new");
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    /// 渲染与解析共用 `AgentYaml`：写出去的文本必须能原样读回（含多行正文）。
+    ///
+    /// 这是「存下去那个字段读回来没了」的唯一机械护栏。反向对照：把 `render_agent_file`
+    /// 里某个字段去掉（例如不写 `when_to_use`），本用例即红。
+    #[test]
+    fn 渲染出的yaml能被原样读回() {
+        with_empty_data_dir(|| {
+            let root = tmp_dir("roundtrip");
+            let text = render_agent_file(
+                "rt",
+                "一句话职责",
+                "需要这样时",
+                &["read_file".to_string(), "search_code".to_string()],
+                "第一段。\n\n第二段。\n含 --- 与 \"引号\"。",
+            )
+            .expect("渲染不得失败");
+            assert!(text.contains("instructions:"), "必须写出正文键");
+            write_agent(&root, "rt.yaml", &text);
+            let a = find(&root.to_string_lossy(), "rt").expect("自己写的文件必须能读回");
+            assert_eq!(a.description, "一句话职责");
+            assert_eq!(a.when_to_use, "需要这样时");
+            assert_eq!(a.tools, vec!["read_file", "search_code"]);
+            assert!(a.instructions.contains("第二段。"));
+            assert!(a.instructions.contains("---"));
+            assert!(a.instructions.contains('"'));
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
+    /// 回归护栏：任意 UTF-8 正文都不得 panic，且正文必须是完整字符。
+    #[test]
+    fn yaml解析对多字节正文健壮() {
         for tail in ["中", "🙂", "é", "文", "a"] {
-            let text = format!("---\nname: n\n---\n{tail}");
-            let (name, _d, _w, _t, body) = parse_frontmatter(&text);
-            assert_eq!(name, "n");
-            assert_eq!(body, tail);
+            let text = yaml("n", "d", "", "", tail);
+            let p = parse_agent_yaml(&text).expect("合法 YAML 必须解析成功");
+            assert_eq!(p.name, "n");
+            assert_eq!(p.instructions.trim(), tail);
         }
-        let _ = crate::frontmatter::find_end("");
-        let _ = crate::frontmatter::find_end("---");
-        let _ = crate::frontmatter::find_end("---\n");
-        let _ = crate::frontmatter::find_end("中中中");
     }
 
     /// `find_in` 精确读某一层：两层同名时按名读（`find`）只能拿到生效的那一份，
@@ -862,15 +987,15 @@ tools: [\"read_file\", \"run_command\", \"use_skill\"]
             // 项目级那一份
             write_agent(
                 &root,
-                "dup.md",
-                "---\ndescription: 项目级那份\n---\n\n项目级正文",
+                "dup.yaml",
+                &yaml("dup", "项目级那份", "", "", "项目级正文"),
             );
             // 全局那一份（数据目录被 with_empty_data_dir 指向空临时目录）
             let global_dir = crate::paths::agents_dir();
             std::fs::create_dir_all(&global_dir).unwrap();
             std::fs::write(
-                global_dir.join("dup.md"),
-                "---\ndescription: 全局那份\n---\n\n全局正文",
+                global_dir.join("dup.yaml"),
+                yaml("dup", "全局那份", "", "", "全局正文"),
             )
             .unwrap();
 
@@ -897,8 +1022,8 @@ tools: [\"read_file\", \"run_command\", \"use_skill\"]
             let cwd = root.to_string_lossy().to_string();
             write_agent(
                 &root,
-                "onlyproject.md",
-                "---\ndescription: 只在项目级\n---\n\n正文",
+                "onlyproject.yaml",
+                &yaml("onlyproject", "只在项目级", "", "", "正文"),
             );
 
             assert!(find(&cwd, "onlyproject").is_some(), "生效层当然取得到");

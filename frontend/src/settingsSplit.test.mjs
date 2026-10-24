@@ -1,342 +1,234 @@
-// 设置页「模式 / 子代理」两节列表 + 单栏编辑页的护栏（纯逻辑 + 静态读源，不启浏览器）。
+// 设置页「子代理」分区：**单页滚动表单**的结构护栏（纯静态读源，不启浏览器）。
 //   node frontend/src/settingsSplit.test.mjs
 //
-// 形态（2026-10-11 第四次重写，用户拍板：扁平列表 + 单栏紧凑编辑页）：
-//   列表 = 「自定义 / 内置 · 只读」两节，层（项目级 / 全局）降级为行内小徽标；
-//   编辑页 = 单栏：描述 → 行为开关 → 技能下拉 → 工具白名单（默认收成摘要条）→
-//   指令正文全宽 → 页底默认折叠的生效预览。
+// 形态（2026-10-24 第五次重写，用户拍板：一页到底）：
+//   顶部 = 一个定义下拉 + 动作图标（新建 / 删除）；
+//   正文 = 竖排分区：角色定义 → 简短描述 → 使用场景 → 可用功能（工具白名单收成摘要条）
+//          → 模型 → 页底折叠的两块预览（生效工具 / 系统提示词）。
+//
+// 文件名沿用 `settingsSplit`（索引表与 package.json 的 test 链按名引用它）；
+// 它现在**不再守「两个分区共享骨架」**——共享骨架 `settingsSplit.jsx` 已随
+// 「列表 ↔ 编辑页」两级视图一起删除，本文件改守单页表单的那几条不变量。
 //
 // 这类改动不会报错，只会以四种方式静默退化：
-//   ① 某个分区悄悄换回自己拼的列表 / 编辑页 DOM —— 两页再次分叉（本项目的既成漂移形态）；
-//   ② 筛选框渲染了但没接线（输入没反应）或筛完不提「一条都没匹配」；
-//   ③ 编辑页没有退出口 / 返回不生效 —— 全屏页进去出不来；
-//   ④ 列表行把「删除」也做成整行可点 —— 「点行」与「点删除」语义打架，误点的后果不对称。
-// 因此分两层断言：**共享件属性**扫唯一实现，**接线**扫两个分区。
-//
-// 反向对照（改坏后应红，还原字节一致）：
-//   - 把过滤逻辑改成算了 q 却不作用于 items；
-//   - 把 `<ScopePicker` 从新建表单挪进编辑页；
-//   - 在切换新建层的回调里加回 `setShowNew(false)`；
-//   - 列表行删掉「编辑」按钮（只剩删除）。
+//   ① 顶部丢了动作出口（新建 / 删除按不到）——用户只能去手改 YAML；
+//   ② 选中态按纯名字寻址 —— 两层同名时编辑到另一层（保存写错文件，无任何报错）；
+//   ③ 工具白名单默认铺开 —— 几百行工具把整页撑到万像素；
+//   ④ 预览跑到正文之前 —— 低频参考占住最好的位置。
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 import { runCases } from './testRunner.mjs'
 const read = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8')
-const SPLIT = read('./settingsSplit.jsx')
 const AGENTS = read('./settingsAgents.jsx')
 const CSS = read('./styles.css')
 
 const cases = []
 const t = (name, fn) => cases.push([name, fn])
 
-// ---------------- ① 共享骨架：唯一实现 + 两个分区都接线 ----------------
+// ---------------- ① 旧骨架不得复活 ----------------
 
-t('共享骨架导出全部原语，且两个分区都导入并使用它', () => {
-  const prims = [
-    'SectionShell', 'ListToolbar', 'ListRow', 'ListGroup',
-    'NoMatchHint', 'ConfirmDeleteRow',
-    'EditorTopBar', 'EditorBlock', 'EditorActions',
-  ]
-  for (const fn of prims) {
-    assert.match(SPLIT, new RegExp(`export function ${fn}\\(`), `settingsSplit.jsx 必须导出 ${fn}`)
+t('旧的两级视图骨架（settingsSplit.jsx）不得复活', () => {
+  // 共享骨架随「列表 ↔ 全屏编辑页」一起删除：留着导出但没人用，会让下一个接手者
+  // 以为还有第二个分区在共用它（而那个分区已经不在了）。
+  assert.doesNotMatch(AGENTS, /from '\.\/settingsSplit\.jsx'/, '子代理分区不得再导入旧骨架')
+  for (const dead of ['<SectionShell', '<EditorTopBar', '<ListRow', '<ListGroup', '<ListToolbar']) {
+    assert.ok(!AGENTS.includes(dead), `子代理分区不得再渲染 ${dead}（两级视图已删除）`)
   }
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    assert.match(
-      src,
-      /import \{\s*SectionShell, ListToolbar, ListRow, ListGroup,\s*NoMatchHint, ConfirmDeleteRow,\s*EditorTopBar, EditorBlock, EditorActions,\s*\} from '\.\/settingsSplit\.jsx'/,
-      `${why}必须导入整套共享骨架（各拼一份必然漂移）`,
-    )
-    for (const comp of prims) {
-      // 边界匹配：`<SectionShellX` 这种改名/占位不得算「已渲染」。
-      assert.match(
-        src, new RegExp(`<${comp}(?![A-Za-z0-9_])`),
-        `${why}必须真的渲染 ${comp}（只导入不渲染 = 骨架又退回自拼）`,
-      )
-    }
-    // 「搬走的那份不得复活」：旧的三组分组头 / 旧两栏编辑页不得再出现。
-    assert.doesNotMatch(src, /<SplitLayout\b/, `${why}不得再用旧的两栏骨架 SplitLayout`)
-    assert.doesNotMatch(src, /className="modes-layout"/, `${why}不得再自拼两栏容器`)
-    assert.doesNotMatch(src, /className="modes-editorcols"/, `${why}不得再自拼两栏编辑页容器`)
-    assert.doesNotMatch(src, /<ListItem\b/, `${why}不得再用旧的整行可点 ListItem（已改 ListRow）`)
-    assert.doesNotMatch(src, /className="modes-crumbs"/, `${why}不得再用旧面包屑（已删：返回按钮 + 顶栏名字已够）`)
-  }
+  assert.doesNotMatch(AGENTS, /view === 'editor'/, '不得再有 list/editor 两态视图')
+  assert.doesNotMatch(AGENTS, /setView\('editor'\)/, '不得再有「切到编辑页」这一步')
+  assert.doesNotMatch(AGENTS, /className="modes-layout"/, '不得自拼两栏容器')
+  assert.doesNotMatch(AGENTS, /className="modes-editorcols"/, '不得自拼两栏编辑页容器')
 })
 
-t('共享骨架自身不重复实现分区特有能力（它只提供结构）', () => {
-  // **只看代码，不看注释**：头部注释本来就要点名这两个分区。
-  const code = SPLIT.split('\n').map((l) => l.replace(/\/\/.*$/, '')).join('\n')
-  for (const word of ['子代理', '工具白名单', 'instructions']) {
-    assert.doesNotMatch(code, new RegExp(word), `共享骨架不得含分区专有词「${word}」（注释外）`)
+// ---------------- ①′ 新建必须真的出得来（2026-10-25 的 P0 不许重演） ----------------
+//
+// 上一版这整份文件全绿，而线上「点＋填名字点新建，界面上什么都没发生」——
+// 因为渲染条件写成 `selected && effectiveDraft`，而 `selected` 是从**清单**里查出来的：
+// 新建草稿还没落盘，清单里当然没有它，于是 `selected === null`，整张表单不渲染、零报错。
+// 用户原话：「我添加了 但是看不到」。
+//
+// 下面这组断言钉的正是那两条根因，它们都只有静态读源才守得住（纯逻辑层完全正确）：
+//   ① 表单的渲染条件里**不许再出现 `selected`**——渲染依据只能是 `effectiveDraft`；
+//   ② 新建草稿必须有**独立身份键**，不许靠 `ordered` 查得到。
+
+t('表单渲染依据是草稿非空，不是「清单里查得到所选条目」', () => {
+  // 改坏的形态（= 上一版）长这样：`{selected && effectiveDraft && (`
+  assert.doesNotMatch(
+    AGENTS,
+    /\{\s*selected\s*&&\s*effectiveDraft\s*&&/,
+    '表单不得以 selected 为渲染前提：新建草稿不在清单里，selected 恒为 null ⇒ 整块不渲染',
+  )
+  // 正面对照：必须真的按草稿渲染（否则上面那条「没有 selected」也可能只是功能被删了）
+  assert.match(AGENTS, /\{\s*effectiveDraft\s*&&\s*\(/, '必须以 effectiveDraft 作为表单的渲染条件')
+  // 新建草稿的身份键必须存在且被用作 selectedKey（不靠 itemKeyOf 在清单里查）
+  assert.match(AGENTS, /const NEW_DRAFT_KEY = /, '新建草稿必须有独立身份键（它落盘前不在清单里）')
+  assert.match(AGENTS, /setSelectedKey\(NEW_DRAFT_KEY\)/, '「新建」必须把身份设成该键')
+  assert.match(AGENTS, /isNewDraft = selectedKey === NEW_DRAFT_KEY/, 'isNewDraft 必须由该键判定')
+  // 保存的目标名字不得取自 selected（草稿阶段它查不到）——必须走 saveName 这个中间量。
+  assert.match(AGENTS, /const saveName = isNewDraft \? newName : /, '保存目标名必须不依赖 selected')
+  // 且保存 / 预览都必须用它
+  assert.match(AGENTS, /onSave\(saveName, agentPayload\(effectiveDraft\), writeScope\)/, '保存必须提交 saveName')
+})
+
+// ---------------- ② 顶部：一个下拉 + 动作出口 ----------------
+
+t('顶部是定义下拉 + 新建 / 删除两个动作，二者都必须真的接上回调', () => {
+  assert.match(AGENTS, /className="modes-topbar"/, '必须有顶部选择条')
+  assert.match(AGENTS, /className="modes-select modes-topbar-select"/, '必须有定义下拉')
+  assert.match(AGENTS, /aria-label="选择子代理类型"/, '下拉必须有无障碍名字（它是唯一的选中入口）')
+  // 下拉的 onChange 必须走 pick（拉那一层详情），不能只改本地状态。
+  assert.match(AGENTS, /onChange=\{\(e\) => pick\(e\.target\.value\)\}/,
+    '选定义必须触发 pick（否则只换了高亮、详情还是上一份）')
+  // 新建：打开表单。
+  assert.match(AGENTS, /setShowNew\(true\)/, '「＋」必须打开新建表单')
+  assert.match(AGENTS, /<NewAgentForm/, '必须渲染新建表单')
+  // 删除：先进入待确认。
+  assert.match(AGENTS, /setConfirmDelete\(true\)/, '删除必须先进入待确认（不可逆）')
+  assert.match(AGENTS, /confirmDelete && /, '确认块必须按待确认态出现')
+  assert.match(AGENTS, /不可撤销/, '确认文案必须写明后果不可撤销')
+  // 删除图标在内置条目上必须禁用（后端 DELETE 同样 404/400）。
+  assert.match(AGENTS, /disabled=\{[^}]*locked[^}]*\}/, '内置条目的删除入口必须禁用')
+  assert.match(AGENTS, /const locked = /, '必须有 locked 判据（内置只读）')
+})
+
+// ---------------- ③ 选中态按 (层, 名字) 寻址 ----------------
+
+t('选中态是 (层, 名字) 身份键，不是纯名字（两层同名必须能各自定位）', () => {
+  assert.match(AGENTS, /itemKeyOf\(/, '必须用 itemKeyOf 造身份键')
+  assert.match(AGENTS, /useState\(''\)/, '选中态初始为空串（未选）')
+  // 详情必须同时匹配名字与**来源层**：只按名字匹配时，两层同名会让表单显示另一层的内容。
+  //
+  // 断言写成「两个条件都在、且是 `&&` 相连」，而不是宽泛地找 `currentAgent.source`：
+  // 实测过一条假绿——旧写法只要求它在 200 字内出现，于是把整个来源比较删掉后仍能通过
+  // （名字匹配那一行里就有 `selected`）。
+  assert.match(
+    AGENTS,
+    /const detailFor = currentAgent && selected\s*\n\s*&& currentAgent\.name === selected\.name\s*\n\s*&& String\(currentAgent\.source[^\n]*selected\.source/,
+    '详情必须同时匹配名字与来源层（只按名字匹配会让两层同名时显示另一层的内容）',
+  )
+  // 清单变了而选中的那条没了 → 必须清掉选中，不能停在指向已删定义的编辑器上。
+  assert.match(AGENTS, /ordered\.some\(\(a\) => itemKeyOf\(a\) === selectedKey\)/,
+    '必须校验选中的那条仍在清单里（否则保存会写到已删的名字上）')
+  // 那条清理必须**排除新建草稿**：它本来就不在清单里，一并清掉就是本文件头部那个 P0 的第二面
+  // （「点了新建当场被清空」）。判据是清理 effect 的守卫里有 isNewDraft。
+  const guard = /if \(!selectedKey \|\| isNewDraft\) return/.exec(AGENTS)
+  assert.ok(guard, '「选中项已不存在就清掉」的守卫必须排除新建草稿（否则点新建立刻被清空）')
+  // 同理：服务端详情刷新时作废本地草稿，也**不得**把新建草稿一起抹掉（清单刷新会把
+  // agentCurrent 置空，那时用户正在填的新表单与它无关）。反向对照：去掉 isNewDraft 条件即红。
+  assert.match(AGENTS, /if \(!isNewDraft\) setDraft\(null\)/,
+    '详情刷新只作废「从详情派生」的草稿，不得连新建草稿一起清掉')
+})
+
+// ---------------- ④ 字段齐全，且只渲染有后端的字段 ----------------
+
+t('表单分区齐全：角色定义 / 简短描述 / 使用场景 / 可用功能 / 模型', () => {
+  for (const title of ['角色定义', '简短描述（给人看的）', '使用场景（可选）', '可用功能', '模型']) {
+    assert.ok(AGENTS.includes(`>${title}<`), `缺分区「${title}」`)
   }
+  // 「模式专属规则」在本仓没有对应能力（子代理只继承工作区规则，没有按类型挂的规则目录）：
+  // 渲染一个存不下来的输入框就是假 UI，比缺这一栏更糟。
+  assert.ok(!AGENTS.includes('专属规则'), '不得渲染没有后端支撑的「专属规则」栏')
 })
 
-// ---------------- ② 列表行：编辑 / 删除两个按钮，行不是按钮 ----------------
-
-t('ListRow 右侧是动作槽，行本身不是按钮（避免「点行」与「点删除」语义打架）', () => {
-  assert.match(SPLIT, /export function ListRow\(/, 'ListRow 必须存在')
-  assert.match(SPLIT, /className="modes-row"/, 'ListRow 根元素用 .modes-row')
-  assert.match(SPLIT, /className="modes-row-actions"/, '动作槽必须存在')
-  // 骨架自身不写死「编辑 / 删除」文案（那是调用方的事，两个分区的确认语义不同）。
-  assert.doesNotMatch(SPLIT, />编辑</, '骨架不得写死「编辑」按钮（由调用方给）')
+t('每个可改字段都绑到草稿，且内置类型只读', () => {
+  // 四类控件都必须经 patchDraft 落到草稿上（漏一个就是「改了没反应」）。
+  assert.match(AGENTS, /onChange=\{\(e\) => patchDraft\(\{ instructions: e\.target\.value \}\)\}/, '角色定义必须绑草稿')
+  assert.match(AGENTS, /onChange=\{\(e\) => patchDraft\(\{ description: e\.target\.value \}\)\}/, '简短描述必须绑草稿')
+  assert.match(AGENTS, /onChange=\{\(e\) => patchDraft\(\{ whenToUse: e\.target\.value \}\)\}/, '使用场景必须绑草稿')
+  // 内置只读：三个输入控件都必须 readOnly={locked}，否则用户能改、点保存却吃 400。
+  const ro = AGENTS.match(/readOnly=\{locked\}/g) || []
+  assert.ok(ro.length >= 3, `三个输入控件都必须 readOnly={locked}，实际 ${ro.length} 处`)
 })
 
-t('两个分区的行都给出「编辑 / 删除」，且内置条目两个按钮都禁用', () => {
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    assert.match(src, />编辑</, `${why}的行必须有「编辑」按钮`)
-    assert.match(src, />删除</, `${why}的行必须有「删除」按钮`)
-    // 内置（无文件载体）禁用：后端 PUT/DELETE 同样 400，给能点但报错的按钮更差。
-    assert.match(
-      src, /disabled=\{locked\}/,
-      `${why}内置条目的动作按钮必须按 locked 禁用`,
-    )
-    assert.match(src, /const locked = /, `${why}必须有 locked 判据（内置 + 无文件）`)
-  }
-})
-
-t('列表行的删除是行内二次确认（记住是哪一行），不是立即删', () => {
-  // 确认块本身是**共享件**（`ConfirmDeleteRow`）：两处原先各写一份，
-  // 而删除不可逆——「点了没反应」（没接 onConfirm）与
-  // 「连点两次发两遍请求」（漏了 disabled）都不会报错，所以逐项钉住共享件。
-  const block = /export function ConfirmDeleteRow\([\s\S]*?\n\}/.exec(SPLIT)
-  assert.ok(block, 'ConfirmDeleteRow 必须仍以具名函数导出（解析不到 = 本条会退化成摆设）')
-  assert.match(block[0], /className="modes-row-confirm"/, '确认块必须有独立类名')
-  assert.match(block[0], /disabled=\{deleting\}/, '确认按钮必须按 deleting 禁用（否则连点会发两遍删除请求）')
-  assert.match(block[0], /不可撤销/, '确认文案必须写明后果不可撤销')
-  assert.match(block[0], /onClick=\{onCancel\}/, '「取消」必须接上回调（否则用户出不了确认态）')
-
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    assert.match(src, /setConfirmRow\(/, `${why}必须先进入「待确认」而不是直接删`)
-    assert.match(src, /confirmRow === /, `${why}确认框必须只对被点的那一行出现`)
-    assert.match(src, /<ConfirmDeleteRow(?![A-Za-z0-9_])/, `${why}必须渲染共享确认块`)
-    assert.match(src, /onCancel=\{\(\) => setConfirmRow\(null\)\}/, `${why}「取消」必须清掉待确认行`)
-    assert.match(src, /deleting=\{deleting\}/, `${why}必须把删除中状态传下去`)
-    // 旧的自拼确认块不得复活
-    assert.doesNotMatch(src, /<div className="modes-row-confirm"/, `${why}不得再自拼确认块（已收口到共享件）`)
-  }
-})
-
-t('「筛完一条不剩」的出口是共享件，两个分区都接上清除回调', () => {
-  const hint = /export function NoMatchHint\([\s\S]*?\n\}/.exec(SPLIT)
-  assert.ok(hint, 'NoMatchHint 必须仍以具名函数导出')
-  assert.match(hint[0], /onClick=\{onClear\}/, '「清除筛选」必须接上回调（它是用户从这个状态里走出来的唯一入口）')
-  assert.match(hint[0], /className="btn small modes-filter-clear"/, '按钮形态必须一致（两个分区共用同一套样式）')
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    assert.match(src, /<NoMatchHint(?![A-Za-z0-9_])/, `${why}必须渲染共享空态提示`)
-    assert.match(src, /onClear=\{\(\) => setFilter\(''\)\}/, `${why}必须接上清除回调（不接 = 按钮点了没反应）`)
-  }
-})
-
-// ---------------- ③ 编辑页：返回出口 + 单栏形态 ----------------
-
-t('编辑页顶栏给出「返回」与定义名', () => {
-  assert.match(SPLIT, /export function EditorTopBar\(/, 'EditorTopBar 必须存在')
-  assert.match(SPLIT, /className="modes-back"/, '返回按钮必须有类名（形态守卫依赖它）')
-  assert.match(SPLIT, /onClick=\{onBack\}/, '返回必须接上回调')
-  assert.match(SPLIT, /className="modes-editorbar-name"/, '顶栏必须有定义名（面包屑已删，名字是唯一标识）')
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    assert.match(src, /<EditorTopBar(?![A-Za-z0-9_])/, `${why}必须渲染 EditorTopBar`)
-    assert.match(src, /onBack=\{backToList\}/, `${why}返回必须切回列表视图`)
-  }
-})
-
-t('分区内有列表 / 编辑页两个视图态，且都经 SectionShell 收口', () => {
-  assert.match(SPLIT, /export function SectionShell\(/, 'SectionShell 必须存在')
-  assert.match(SPLIT, /view === 'editor'/, 'SectionShell 必须按 view 二选一')
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    assert.match(src, /const \[view, setView\] = useState\('list'\)/, `${why}必须有视图状态（默认列表）`)
-    assert.match(src, /setView\('editor'\)/, `${why}点编辑必须切到编辑页`)
-    assert.match(
-      src, /const backToList = \(\) => \{[\s\S]{0,200}?setView\('list'\)/,
-      `${why}返回必须切回列表视图`,
-    )
-    assert.match(src, /view=\{view\}/, `${why}必须把视图态传给 SectionShell`)
-  }
-})
-
-// ---------------- ④ 单栏编辑页：工具白名单默认收起 + 生效预览在页底 ----------------
+// ---------------- ⑤ 工具白名单默认收起 ----------------
 
 t('工具白名单默认收成摘要条，点开才渲染选择器（几百条工具行不能默认铺开）', () => {
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    assert.match(src, /const \[toolsOpen, setToolsOpen\] = useState\(false\)/,
-      `${why}必须有展开态且默认收起（false）`)
-    // 摘要条按钮必须常显已选计数——收起不等于看不见。（转义：源里是模板串 {toolCount}）
-    assert.ok(
-      src.includes('已选 {toolCount}') || /已选 \$\{toolCount\}/.test(src),
-      `${why}摘要条必须显示已选计数`,
-    )
-    // 点开才渲染：ToolPickerBody 必须在 toolsOpen 条件分支里。
-    const m = /toolsOpen && \([\s\S]{0,600}?<ToolPickerBody/.exec(src)
-    assert.ok(m, `${why}：选择器必须包在 toolsOpen 条件里（默认渲染 = 编辑页被撑成万像素）`)
-  }
+  assert.match(AGENTS, /const \[toolsOpen, setToolsOpen\] = useState\(false\)/,
+    '必须有展开态且默认收起（false）')
+  // 摘要条必须常显已选计数——收起不等于看不见。
+  assert.ok(
+    AGENTS.includes('已选 {toolCount}') || /已选 \$\{toolCount\}/.test(AGENTS),
+    '摘要条必须显示已选计数',
+  )
+  // 点开才渲染：ToolPickerBody 必须在 toolsOpen 条件分支里。
+  const m = /toolsOpen && \([\s\S]{0,600}?<ToolPickerBody/.exec(AGENTS)
+  assert.ok(m, '选择器必须包在 toolsOpen 条件里（默认渲染 = 编辑页被撑成万像素）')
 })
 
-t('生效预览共用同一个面板组件，且在编辑页正文末尾（不再占右栏）', () => {
-  // 「两个分区都导入并渲染共享面板」由 `toolPreview.test.mjs` 的
-  // `预览面板是共享组件，两个分区都导入它（一份实现，不是两份）` 覆盖
-  // （那里扫的也是同一对文件、同一正则），本文件只留**位次**这一条独占判据。
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    // 预览必须在 modes-editorbody 内、且在指令正文之后（页底）——
-    // 预览是低频参考，常驻右栏会把指令正文挤窄 1/3。
-    // 窗口只是「从编辑页主体容器到文件末尾」的粗略范围，不承载别的判据；实质断言是下面的
-    // `panelIdx > promptIdx`。（新增指令预览面板后正文变长，窗口相应放宽。）
-    const body = /className="modes-editorbody"[\s\S]{0,24000}?$/.exec(src)
-    assert.ok(body, `${why}必须有编辑页主体容器`)
-    // 边界匹配：`<EffectivePanelX` 这种改名/占位必须也算「没渲染」——
-    // 用裸子串判定时它照样通过，是一条实测出来的假绿（本仓 `catalogTab.test.mjs`
-    // 的 `<ToolPickerBody(?![A-Za-z0-9_])` 是同一形态的先例）。
-    const panelIdx = body[0].lastIndexOf('<EffectivePanel')
-    assert.ok(
-      /<EffectivePanel(?![A-Za-z0-9_])/.test(body[0].slice(panelIdx)),
-      `${why}：预览必须在主体容器内以 <EffectivePanel 真渲染（改名/占位不算）`,
-    )
-    const promptIdx = body[0].lastIndexOf('modes-prompt')
-    assert.ok(panelIdx > promptIdx, `${why}：生效预览必须在指令正文之后（页底）`)
-  }
+// ---------------- ⑥ 预览：页底、折叠、在正文之后 ----------------
+
+t('两块预览都在正文之后（页底），且系统提示词预览在最后', () => {
+  const body = /className="modes-editorbody"[\s\S]{0,24000}?$/.exec(AGENTS)
+  assert.ok(body, '必须有主体容器')
+  // 边界匹配：`<EffectivePanelX` 这种改名/占位不得算「已渲染」。
+  const effIdx = body[0].lastIndexOf('<EffectivePanel')
+  assert.ok(
+    /<EffectivePanel(?![A-Za-z0-9_])/.test(body[0].slice(effIdx)),
+    '预览必须在主体容器内以 <EffectivePanel 真渲染（改名/占位不算）',
+  )
+  const promptIdx = body[0].lastIndexOf('modes-prompt"')
+  assert.ok(effIdx > promptIdx, '生效预览必须在角色定义之后（页底）')
+  const previewIdx = body[0].lastIndexOf('<PromptPreviewPanel')
+  assert.ok(
+    /<PromptPreviewPanel(?![A-Za-z0-9_])/.test(body[0].slice(previewIdx)),
+    '系统提示词预览必须真渲染',
+  )
+  assert.ok(previewIdx > effIdx, '系统提示词预览在生效预览之后（页底最后一块）')
+  // 两块预览必须**无条件渲染**（不得包在 `isNewDraft ? … :` 之类的分支里）：
+  // 条件渲染会让「页底有预览」只在部分状态下成立，而缺了它不报错、只是那块静默消失。
+  // 反向对照：把它包进 `{isNewDraft ? (<p/>) : (<>…)}` 即红。
+  const tail = body[0].slice(effIdx - 400, previewIdx)
+  assert.ok(!/isNewDraft \?/.test(tail), '两块预览不得按 isNewDraft 分支渲染')
+  // 用户能看到的按钮文案叫「预览系统提示词」（与参考实现一致）。
+  assert.match(AGENTS, /title="预览系统提示词"/, '预览面板标题必须是「预览系统提示词」')
 })
 
-// ---------------- ⑤ 筛选：纯前端、真的作用到清单、空结果有出口 ----------------
+// ---------------- ⑦ 筛选与空态：单页形态下不再需要筛选框 ----------------
 
-t('两个分区的筛选都是纯前端 useMemo，且真的作用在清单上', () => {
-  for (const [src, why, sectionsVar] of [[AGENTS, '子代理分区', 'sections']]) {
-    assert.match(src, /const \[filter, setFilter\] = useState\(''\)/, `${why}必须有筛选状态`)
-    assert.match(
-      src, new RegExp(`if \\(!q\\) return ${sectionsVar}`),
-      `${why}筛选为空时必须原样返回完整清单`,
-    )
-    // 真判据：筛选后必须**逐条过滤**，而不是只把节原样返回。
-    assert.match(
-      src,
-      new RegExp(`if \\(!q\\) return ${sectionsVar}[\\s\\S]{0,400}?items:\\s*g\\.items\\.filter\\(`),
-      `${why}筛选必须真的过滤条目（算了 q 却不作用于 items 等于筛选没接线）`,
-    )
-    assert.match(src, /\.toLowerCase\(\)\.includes\(q\)/, `${why}筛选判据必须忽略大小写地匹配`)
-    assert.match(src, /g\.items\.length === 0/, `${why}必须能判「筛完一条都没有」（逐节判空）`)
-    assert.match(src, /setFilter\(''\)/, `${why}「一条都没匹配」必须给出清除筛选的出口`)
-    assert.match(src, /<NoMatchHint(?![A-Za-z0-9_])/, `${why}「一条都没匹配」必须用共享空态（出口的唯一实现）`)
-  }
+t('清单为空时给一句总说明，不渲染空表单', () => {
+  assert.match(AGENTS, /ordered\.length === 0[\s\S]{0,120}?（读不到类型清单）|（读不到类型清单）/,
+    '空清单必须给出说明（而不是一片空白）')
+  // 单页形态下没有列表可筛：筛选状态与「清除筛选」都已删除，残留即为死代码。
+  assert.doesNotMatch(AGENTS, /setFilter\(/, '不得残留筛选状态（列表已删除）')
 })
 
-t('筛选框在 ListToolbar 里受控，且两个分区都将它接到 setFilter', () => {
-  assert.match(SPLIT, /value=\{filter\}/, '筛选框必须是受控输入（value 由调用方给）')
-  assert.match(SPLIT, /onChange=\{\(e\) => onFilter\(e\.target\.value\)\}/, 'onChange 必须回传输入值')
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    assert.match(src, /onFilter=\{setFilter\}/, `${why}必须把筛选回调接上（不接 = 输入没反应）`)
-    assert.match(src, /filter=\{filter\}/, `${why}必须把当前筛选值传回（回显）`)
-  }
+// ---------------- ⑧ 视觉：顶部条与图标按钮 ----------------
+
+t('styles.css：顶部选择条与图标按钮样式齐备（可换行、按钮不收缩）', () => {
+  const bar = /\.modes-topbar \{([^}]*)\}/.exec(CSS)
+  assert.ok(bar, '顶部选择条样式必须存在')
+  assert.match(bar[1], /flex-wrap:\s*wrap/, '顶部条必须在所有宽度可换行（窄屏守卫）')
+  assert.match(bar[1], /display:\s*flex/, '顶部条是横向排布')
+  const sel = /\.modes-topbar-select \{([^}]*)\}/.exec(CSS)
+  assert.ok(sel, '下拉样式必须存在')
+  assert.match(sel[1], /min-width:\s*0/, '下拉必须可收缩（否则顶开动作按钮）')
+  const acts = /\.modes-topbar-actions \{([^}]*)\}/.exec(CSS)
+  assert.ok(acts, '动作槽样式必须存在')
+  assert.match(acts[1], /flex:\s*none/, '动作槽不得被压缩（否则按钮被挤没）')
+  const icon = /\.modes-icon-btn \{([^}]*)\}/.exec(CSS)
+  assert.ok(icon, '图标按钮样式必须存在')
+  assert.match(icon[1], /flex:\s*none/, '图标按钮不得被压缩')
+  assert.match(icon[1], /width:\s*\d+px/, '图标按钮要有确定宽度（否则窄屏被挤成竖条）')
+  const scene = /\.modes-scene \{([^}]*)\}/.exec(CSS)
+  assert.ok(scene, '「使用场景」文本域样式必须存在')
+  assert.match(scene[1], /width:\s*100%/, '使用场景必须占满宽度')
 })
 
-// ---------------- ⑥ 层：新建时选，已有定义只显示（不得退回常驻开关） ----------------
-
-t('层只在**新建表单**里可选；已有定义只显示它属于哪层（不得退回常驻开关）', () => {
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    const idx = src.indexOf('<SectionShell')
-    assert.ok(idx > 0, `${why}必须用 SectionShell`)
-    const tail = src.slice(idx)
-    const listStart = tail.indexOf('list={')
-    const editorStart = tail.indexOf('editor={')
-    assert.ok(listStart >= 0 && editorStart > listStart, `${why}必须分别给 list 与 editor 两个槽`)
-    const listSeg = tail.slice(listStart, editorStart)
-    const editorSeg = tail.slice(editorStart)
-
-    // 选择器住在**新建表单**里（`New*Form` 组件内），既不在列表视图、也不在编辑页：
-    // 用户是在表单里决定「要建什么」的，填写途中就要能看到并改掉落点。
-    const formStart = src.indexOf('function New')
-    assert.ok(formStart > 0, `${why}必须有新建表单组件`)
-    const formSeg = src.slice(formStart, src.indexOf('<SectionShell'))
-    assert.match(formSeg, /<ScopePicker/, `${why}：层选择器必须在新建表单里`)
-    assert.doesNotMatch(editorSeg, /<ScopePicker/,
-      `${why}：选择器不得留在编辑页（那里应该只显示这条定义属于哪层）`)
-
-    assert.match(editorSeg, /<LayerTag/, `${why}：已有定义必须在编辑页显示它属于哪层`)
-    assert.match(formSeg, /<TemplatePicker/, `${why}：新建表单必须使用共享深色模板选择器`)
-    assert.doesNotMatch(formSeg, /<select\s+value=\{template\}/, `${why}：新建模板不得退回系统原生 select`)
-    // 内置条目没有 project/global 层文件：选中时必须把 scope 传成空，按生效层读取。
-    // 否则没有工作区的设置页会请求 `scope=project&cwd=` → 400，永远停在「正在读取」。
-    assert.match(src, /layer === 'builtin' \? '' : layer/,
-      `${why}：内置条目详情必须不带 scope（无工作区时也能打开只读视图）`)
-    // 旧形态是一个**常驻**开关，用户点开全局那行还要先把它拨到「全局」才存得下去。
-    assert.doesNotMatch(editorSeg, /<ScopeSwitch/,
-      `${why}：不得退回常驻的作用域开关（层是定义自己的属性，不是每次都要重答的选择题）`)
-    // 也不得留在列表视图（列表里没有「建到哪层」这个决定）。
-    assert.doesNotMatch(listSeg, /<ScopePicker/,
-      `${why}：层选择器不得出现在列表视图（它只属于新建表单）`)
-  }
-})
-
-// ---------------- ⑦ 新建层切换：更改落点不能取消表单 ----------------
-
-t('新建表单里切项目级 / 全局只改落点，不得把整张表单关掉', () => {
-  for (const [src, why] of [[AGENTS, '子代理分区']]) {
-    const start = src.indexOf('const onSwitchNewScope')
-    assert.ok(start >= 0, `${why}必须有新建层切换回调`)
-    const end = src.indexOf('\n  }', start) + 4
-    const fn = src.slice(start, end)
-    assert.match(fn, /setNewScope\(next\)/, `${why}切换层必须更新目标层`)
-    assert.doesNotMatch(fn, /setShowNew\(false\)/,
-      `${why}切换项目级 / 全局不得关闭新建表单（用户正在填写的内容必须保留）`)
-  }
-})
-
-// ---------------- ⑧ 视觉：列表行与编辑页分节都有样式 ----------------
-
-t('styles.css：列表行样式齐备（两行 + 动作槽 + 收缩 + 层小徽标）', () => {
-  const row = /\.modes-row \{([^}]*)\}/.exec(CSS)
-  assert.ok(row, '列表行 .modes-row 样式必须存在')
-  assert.match(row[1], /display:\s*flex/, '行是横向排布（左信息 + 右动作）')
-  assert.match(row[1], /align-items:\s*center/, '行内垂直居中')
-  const main = /\.modes-row-main \{([^}]*)\}/.exec(CSS)
-  assert.ok(main, '行主信息容器样式必须存在')
-  assert.match(main[1], /min-width:\s*0/, '主信息必须可收缩（否则长名字顶开动作按钮）')
-  const title = /\.modes-row-title \{([^}]*)\}/.exec(CSS)
-  assert.ok(title, '行标题样式必须存在')
-  assert.match(title[1], /text-overflow:\s*ellipsis/)
-  const sub = /\.modes-row-sub \{([^}]*)\}/.exec(CSS)
-  assert.ok(sub, '行副标题样式必须存在')
-  assert.match(sub[1], /text-overflow:\s*ellipsis/)
-  const act = /\.modes-row-actions \{([^}]*)\}/.exec(CSS)
-  assert.ok(act, '动作槽样式必须存在')
-  assert.match(act[1], /flex:\s*none/, '动作槽不得被压缩（否则按钮被挤没）')
-  // 层小徽标：两节形态下它从「分组依据」降级为「辅助信息」，必须有独立样式。
-  const tier = /\.modes-tier \{([^}]*)\}/.exec(CSS)
-  assert.ok(tier, '行内层小徽标样式必须存在')
-  assert.match(tier[1], /white-space:\s*nowrap/, '层小徽标不得折行')
-})
-
-t('styles.css：编辑页顶栏与动作条样式齐备（返回按钮可辨识、动作条有分隔）', () => {
-  const bar = /\.modes-editorbar \{([^}]*)\}/.exec(CSS)
-  assert.ok(bar, '编辑页顶栏样式必须存在')
-  assert.match(bar[1], /flex-wrap:\s*wrap/, '顶栏在所有宽度必须可换行（窄屏守卫）')
-  const back = /\.modes-back \{([^}]*)\}/.exec(CSS)
-  assert.ok(back, '返回按钮样式必须存在')
-  assert.match(back[1], /border:/, '返回按钮要有可见边框（它是全屏页的唯一退出口）')
-  const actions = /\.modes-actions \{([^}]*)\}/.exec(CSS)
-  assert.ok(actions, '动作条样式必须存在')
-  assert.match(actions[1], /flex-wrap:\s*wrap/, '动作条必须在所有宽度可换行')
-  assert.match(actions[1], /border-top:/, '动作条要与正文有可见分隔')
-})
-
-t('styles.css：单栏编辑页分节有样式（标题分隔线），旧两栏类不得复活', () => {
-  const field = /\.modes-field \{([^}]*)\}/.exec(CSS)
-  assert.ok(field, '单栏分节样式必须存在')
+t('styles.css：分节标题有分隔线，旧两栏类不得复活', () => {
   const fieldTitle = /\.modes-field-title \{([^}]*)\}/.exec(CSS)
   assert.ok(fieldTitle, '分节标题样式必须存在')
   assert.match(fieldTitle[1], /border-bottom:/, '分节标题要有分隔线（无卡片边框形态下靠它分节）')
-  // 旧两栏编辑页的类不得复活（留死规则会让接手者以为它还在）。
+  const prompt = /\.modes-prompt \{([^}]*)\}/.exec(CSS)
+  assert.ok(prompt, '角色定义正文域样式必须存在')
+  assert.match(prompt[1], /min-height:\s*\d+px/, '角色定义要高一些（它是最长的那一项）')
   for (const dead of ['.modes-editorcols', '.modes-editorfields', '.modes-editoraside {', '.modes-card {', '.modes-card-title', '.modes-crumbs']) {
     assert.ok(!CSS.includes(dead), `styles.css 不得再有 ${dead}（旧两栏形态已删除）`)
   }
   for (const dead of ['.modes-layout', '.modes-sidebar {', '.modes-editor {', '.modes-list-item']) {
     assert.ok(!CSS.includes(dead), `styles.css 不得再有 ${dead}（更早的旧形态已删除）`)
   }
-})
-
-t('styles.css：筛选框可收缩（不写死宽度）', () => {
-  const box = /\.modes-filter \{([^}]*)\}/.exec(CSS)
-  assert.ok(box, '筛选框样式必须存在')
-  assert.match(box[1], /min-width:\s*0/, '筛选框必须允许收缩')
-  assert.match(box[1], /flex:\s*1 1 auto/, '筛选框必须可伸缩（与新建按钮同行）')
 })
 
 await runCases(cases)

@@ -39,6 +39,7 @@ description: 自迭代日志
 | 局域网对外访问 / 访问口令 | `局域网访问鉴权.md` |
 | 写路径限制（`write_sandbox`，可选 workspace 语义 / 只管两个写工具） | `写路径限制.md` |
 | 单系统提示词 / 只读回退 | `单系统提示词与只读回退.md` |
+| system 由 minijinja 模板编排 / 内置正文在代码里 | `system-装配与内置正文.md` |
 | 子代理工具白名单 | `子代理子系统.md` |
 | 文件快照 / 撤销本次任务的改动 | `文件快照与撤销.md` |
 | 任务何时算结束（finish_task） | `agent-run-lifecycle.md` |
@@ -46,7 +47,7 @@ description: 自迭代日志
 | 构建与重启 | `.coder/rules/build-test.md`、`运行与部署.md` |
 | 配置路径与生效方式 | `配置路径与生效方式.md` |
 | 规则层叠（内置 < 全局 < 工作区）/ 记忆库三层（模式容器 > 工作区 > 全局）/ 记忆只注入介绍行 | `配置路径与生效方式.md`；设计与载体清单见 `.coder/rules/系统指令构建.md`、`docs/DESIGN-system-instruction.md`；用户口径见 `docs/CONFIGURATION.md` §5.6 |
-| 系统指令构建 / 三层架构 / 行为契约门禁 / 旧身份通道已删除 | `.coder/rules/系统指令构建.md`；判据矩阵见 `docs/DESIGN-system-instruction.md` |
+| 系统指令构建 / 身份与行为契约分家 / 旧身份通道已删除 | `.coder/rules/系统指令构建.md`；判据矩阵见 `docs/DESIGN-system-instruction.md` |
 | 文档资产分层（docs / rules / memory 谁权威） | `docs/README.md`（仓库内文件，非记忆） |
 | 代码搜索工具 `search_code` | `代码搜索工具.md` |
 | `read_file` 行范围 / 编码探测与乱码成因 | `文件读取与编码探测.md` |
@@ -96,6 +97,9 @@ description: 自迭代日志
 **无进行中轮次**。历轮均已完成。2026-10-17 完成一轮用户报缺陷修复（`/goal` 首轮 run 未认领
 → 界面永久停在空态、要 F5 才出现），机制与修法见 `长期目标功能.md` 的
 「`/goal` 首轮 run 必须由前端主动认领 + 订阅」条。
+
+2026-10-25 完成一轮用户报缺陷修复（设置页「子代理」新建无效：点＋填名字点新建，界面无反应），
+根因与修法见 `子代理子系统.md` 的「新建草稿的身份必须独立于清单」条。
 
 历轮叙述已全部移入 `archive/`（见本文件末的归档指针段）——本文件只留
 「当前状态」与「结论索引」，不再保留任何逐轮过程叙述。

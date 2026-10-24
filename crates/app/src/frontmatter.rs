@@ -91,19 +91,6 @@ pub fn value(head: &str, key: &str) -> Option<String> {
         .map(clean)
 }
 
-/// 取 frontmatter 中某个键的列表值（`[a, b]` 或 `a, b` 形式，去引号、丢空项）。
-pub fn list(head: &str, key: &str) -> Vec<String> {
-    let Some(raw) = value(head, key) else {
-        return Vec::new();
-    };
-    raw.trim_matches('[')
-        .trim_matches(']')
-        .split(',')
-        .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 /// 去空白 + 去两端成对引号（`"x"` / `'x'` → `x`）。
 fn clean(v: &str) -> String {
     v.trim().trim_matches('"').trim_matches('\'').to_string()
@@ -160,12 +147,5 @@ mod tests {
         assert_eq!(value(f.head, "name").as_deref(), Some("my-skill"));
         assert_eq!(value(f.head, "description").as_deref(), Some("中文 描述"));
         assert_eq!(value(f.head, "missing"), None);
-    }
-
-    #[test]
-    fn 取列表含中括号与空项() {
-        let f = split("---\ntools: [a, \"b\", , c]\n---\n");
-        assert_eq!(list(f.head, "tools"), vec!["a", "b", "c"]);
-        assert!(list(f.head, "nope").is_empty());
     }
 }

@@ -3,7 +3,7 @@ description: MCP 内部机制与已装载 server
 ---
 # MCP 内部机制与已装载 server
 
-路径、优先级、生效方式与字段闭集见内置规则「工程事实」（源：`crates/app/resources/rules/engineering-facts.md`）和 `.coder/rules/mcp配置字段.md`；
+路径、优先级、生效方式与字段闭集见「工程事实」段（源：`crates/app/src/prompt_builtin.rs::ENGINEERING_FACTS`）和 `.coder/rules/mcp配置字段.md`；
 此处只记**内部实现细节**与**本机实际装载了哪些 server**。
 
 ## 超时：“不限时”这一档（2026-10-11 新增）

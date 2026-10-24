@@ -4,8 +4,8 @@ alwaysApply: true
 ---
 # MCP 配置字段
 
-位置/生效见内置规则「工程事实」（`crates/app/resources/rules/engineering-facts.md`，
-经 `{{project_context}}` 全量注入）
+位置/生效见「工程事实」段（`crates/app/src/prompt_builtin.rs::ENGINEERING_FACTS`，
+作为 system 模板的 `engineering_facts` 变量每轮全量注入）
 
 字段(多写忽略; `mcp/mod.rs::McpServerConfig`):
 - `command`:stdio 子进程 / `url`:streamable HTTP,二选一

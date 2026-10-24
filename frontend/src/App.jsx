@@ -317,7 +317,6 @@ export default function App() {
   // 必须区分：把失败渲染成空列表等于告诉用户「你没有规则文件」——
   // 之前 /api/rules 恒 400 时正是这样把缺陷藏了好一阵（见 routes/files.rs::RulesQuery）。
   const [wsRules, setWsRules] = useState(null)              // 设置页「工具与能力」：当前工作区规则列表
-  const [builtinRules, setBuiltinRules] = useState(null)    // 同上：宿主随附的内置规则（按 inject 区分注入，只读）
   const [wsAgents, setWsAgents] = useState(null)            // 设置页「工具与能力」：当前工作区可用子代理类型
   // 会话级提示/错误条：数据模型在 `notice.js`，状态与自动消失定时器在 `useNotice.js`，
   // 展示在 `noticeBar.jsx`。两级语义（提示自动消失 / 错误常驻到手动关闭）见那两个文件。
@@ -1700,7 +1699,6 @@ export default function App() {
   /// 它们会在进入该分区时重新拉取（见 `refreshCatalogScope`），所以这里只需置空。
   function resetWorkspaceScopedView() {
     setWsRules(null)
-    setBuiltinRules(null)
     setWsAgents(null)
     setMention(null)
     setMentionItems([])
@@ -2765,11 +2763,10 @@ export default function App() {
     refreshSkills()
     if (current?.cwd) {
       getRules(current.cwd)
-        .then((r) => { setWsRules(r.rules || []); setBuiltinRules(r.builtin || []) })
-        .catch(() => { setWsRules(null); setBuiltinRules(null) })
+        .then((r) => setWsRules(r.rules || []))
+        .catch(() => setWsRules(null))
     } else {
       setWsRules(null)
-      setBuiltinRules(null)
     }
     if (current?.id) {
       getAgents(current.id).then((r) => setWsAgents(r.agents || [])).catch(() => setWsAgents(null))
@@ -3129,6 +3126,25 @@ export default function App() {
     setSettings((s) => ({ ...s, llm_active: bindings.llm_active, subagent_models: bindings.subagent_models }))
     putSettingsNow({ llm_active: bindings.llm_active, subagent_models: bindings.subagent_models })
   }
+
+  /// 「子代理」分区里那个模型下拉：**与这里同一个写回路径**（`subagent_models.types`）。
+  ///
+  /// 为什么复用 `pickPurposeModel` 而不另写一份写回：两个入口写的是同一份配置，
+  /// 各写一份的后果是「一边算了整项、一边只传那一项」——而后端对 `subagent_models`
+  /// 是**整份覆盖**，只传一部分就会把其它绑定静默抹掉。
+  ///
+  /// 子代理页没有「草稿」，选完当场落盘（与「模型」分区的用途绑定同口径）。
+  const pickAgentModel = (name, value) => {
+    if (!name) return
+    pickPurposeModel({ key: `type:${name}` }, value)
+  }
+
+  /// 当前子代理类型的专属模型绑定（空串 = 跟随上层）。
+  /// 直接读已保存的 `settings`——本页没有草稿，读它就是当前生效值。
+  const agentModelBinding = (() => {
+    const n = agentCurrent?.name
+    return n ? String(settings?.subagent_models?.types?.[n] || '') : ''
+  })()
 
   // 窄屏判据（手机）：只服务于**换文案**这类 CSS 管不到的地方（输入区占位提示）。
   const narrowScreen = useNarrowScreen()
@@ -3532,6 +3548,9 @@ export default function App() {
                 globalDir={agentGlobalDir}
                 hasSession={!!current}
                 cwdMissing={wsMissing}
+                models={settings?.llm_models}
+                modelBinding={agentModelBinding}
+                onPickModel={pickAgentModel}
                 onLoadAgent={loadAgent}
                 onSave={saveAgentDef}
                 onDelete={removeAgentDef}
@@ -3562,7 +3581,6 @@ export default function App() {
                 skills={skills}
                 wsAgents={wsAgents}
                 wsRules={wsRules}
-                builtinRules={builtinRules}
                 current={current}
               />
             )}

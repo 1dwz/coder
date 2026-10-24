@@ -46,11 +46,10 @@ crates/app/src/
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、事件类型 chat_event、压缩 compaction
   system_prompt.rs             ContextBuilder：首轮 context 段（可用技能 / lazy MCP / 可用命令 / 工作区不存在）
-  prompt_render.rs             系统提示词模板渲染：{{env}} / {{project_context}} 替换 + 缺失段补齐
-  resources/                   内置模板：prompt/system.md（主 agent 默认 system）+
-                               prompt/agent/*.md（每个子代理类型的完整提示词）、
-                               rules/*.md（内置规则，frontmatter 为 Cursor 三字段：alwaysApply / globs / description；正文不进提示词的落盘供按需读取），
-                               均 include_str! 编译期内嵌
+  prompt_render.rs             system 装配：minijinja 模板渲染 + env 段生成 + 模型热切换时的 env 刷新
+  prompt_builtin.rs            内置提示词与内置正文（代码常量：身份 DEFAULT_ROLE / 行为契约
+                               DEFAULT_INSTRUCTIONS / 工程事实 / 两个子代理类型 / SYSTEM_TEMPLATE），
+                               无 .md 载体
   llm/ context/ thinking/      上游流式调用与错误分类、自动压缩、思考等级收敛与格式
   settings/ session_models.rs subagent_models.rs   模型配置与用途解析链、按会话/按类型选模型
   model_catalog.rs             models.dev 模型目录缓存（设置页自动填充的上游事实源）

@@ -92,9 +92,9 @@ use crate::state::SharedState;
 /// 它是执行期参数而非落库状态：子会话是保留的历史会话，把内部决定写成它的会话级模型
 /// 会让用户看到「子会话有自己的模型设置」，也让那份 JSON 随子代理数单调增长。
 ///
-/// `system_override` 是**子代理类型自己的指令模板**（类型指令 = 子代理的 system 全文，
-/// 经 `prompt_render::fill` 替换占位符并把缺失段补在正文之后；不再前置拼进任务正文）。
-/// `None` 时回落主 agent 的 system（按运行模式）。
+/// `system_override` 是**子代理类型自己的角色指令**（它只换 system 模板里的 `role` 变量，
+/// 规则 / 记忆 / 环境照常注入；不再前置拼进任务正文）。
+/// `None` 时回落内置默认角色。
 pub type SubagentRunner = Arc<
     dyn Fn(
             SharedState,

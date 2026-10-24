@@ -162,12 +162,35 @@ pub fn memory_dir() -> PathBuf {
     data_dir().join("memory")
 }
 
-/// 内置规则的**落盘目录**（`<数据目录>/builtin-rules`）。
+/// 旧版内置规则的落盘目录（`<数据目录>/builtin-rules`）：**启动时清掉**。
 ///
-/// 内置规则编译期内嵌；标 `无 globs 且非 alwaysApply` 的正文不进提示词，须有一份磁盘副本供模型按需
-/// `read_file`，由 `rules::materialize_builtin_rules` 在启动时幂等覆盖写（只读性质：不承接用户修改）。
-pub fn builtin_rules_dir() -> PathBuf {
-    data_dir().join("builtin-rules")
+/// 内置规则现在是代码常量，磁盘副本已无任何读者；不清的话它们会永久占着磁盘，
+/// 而且下一版代码改了文案后，那些旧 `.md` 就是过期指令（模型按旧路径读到会当真）。
+///
+/// 返回被删的文件数（只清 `*.md`，不动目录里的其它东西）。失败只 warn。
+pub fn purge_legacy_builtin_rules() -> usize {
+    let dir = data_dir().join("builtin-rules");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return 0; // 目录不存在 = 从未跑过旧版本，正常
+    };
+    let mut removed = 0;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")) {
+            continue;
+        }
+        match std::fs::remove_file(&p) {
+            Ok(()) => removed += 1,
+            Err(err) => tracing::warn!("旧内置规则副本删除失败 {}: {err}", p.display()),
+        }
+    }
+    if removed > 0 {
+        tracing::info!(
+            files = removed,
+            "已清掉旧版内置规则落盘副本（它们已不再被注入）"
+        );
+    }
+    removed
 }
 
 /// 工作区路径归一：统一分隔符、去掉尾部斜杠、统一小写。

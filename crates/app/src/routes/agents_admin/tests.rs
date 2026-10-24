@@ -62,7 +62,7 @@ fn source_of(cwd: &str, name: &str) -> &'static str {
 ///
 /// 这条守的是一类不报错的静默失败：名字经校验通过 → 文件真的写进 `.coder/agents/` →
 /// **清单里没有它**。用户看到的现象是「保存成功但类型不见了」，而磁盘上确实有那个文件。
-/// 根因是两侧判据不同源：`scan_dir` 有自己的过滤条件（跳过点开头、只收 `.md` 结尾），
+/// 根因是两侧判据不同源：`scan_dir` 有自己的过滤条件（跳过点开头、只收 `.yaml` 结尾），
 /// 而 `valid_name` 只校验字符集。任何一侧放宽/收紧而不看另一侧，本用例即红。
 ///
 /// 反向对照：把 `agents::valid_name` 里的 `!name.starts_with('.')` 去掉，`.hidden` 一例即红
@@ -214,7 +214,7 @@ async fn 被忽略的定义文件带出所在作用域() {
             &Target::Project(cwd.to_string()),
             crate::agents::BUILTIN_GENERAL,
         ),
-        "---\ndescription: 想覆盖内置\n---\n\n正文\n",
+        "name: general\ndescription: 想覆盖内置\ninstructions: 正文\n",
     )
     .unwrap();
 
@@ -318,7 +318,7 @@ fn 渲染的文件能被解析回同样的定义() {
     let a = crate::agents::find(cwd, "db-migrator").expect("派发侧必须能解析到刚保存的类型");
     assert_eq!(
         a.description, "数据库迁移专员 第二行必须被压平",
-        "换行必须被压成单行（否则会顶出新的 frontmatter 键）"
+        "换行必须被压成单行（描述是清单里的一行，含换行会撑断列表）"
     );
     assert_eq!(a.when_to_use, "改表结构时");
     assert_eq!(a.tools, vec!["read_file", "run_command"]);
@@ -371,7 +371,7 @@ async fn 保存的类型可被解析到() {
 /// 与内置同名的自定义文件**必须被如实报告为「被忽略」**，不能只在日志里 warn。
 ///
 /// 这是本模块唯一「改了没反应」的失败形态：子代理的内置类型不可被文件覆盖
-/// （与模式**刻意相反**——模式的同名 `.md` 是覆盖），因此手写 `.coder/agents/general.md`
+/// （与模式**刻意相反**——模式的同名 `.md` 是覆盖），因此手写 `.coder/agents/general.yaml`
 /// 会被完全忽略。用户改完那个文件看到的是「一点变化都没有」，不知道原因也不知道该删它。
 ///
 /// 反向对照：把 `scan_dir` 里 `shadowed.push(..)` 那段删掉，本用例即红
@@ -383,8 +383,8 @@ async fn 与内置同名的文件被报告为忽略() {
     std::fs::create_dir_all(Path::new(&cwd).join(AGENTS_DIR)).unwrap();
     // 手写一份覆盖内置 general（这种写法**不会生效**）
     std::fs::write(
-        Path::new(&cwd).join(AGENTS_DIR).join("general.md"),
-        "---\nname: general\ndescription: 冒牌通用\n---\n篡改后的正文。\n",
+        Path::new(&cwd).join(AGENTS_DIR).join("general.yaml"),
+        "name: general\ndescription: 冒牌通用\ninstructions: 篡改后的正文。\n",
     )
     .unwrap();
 
@@ -398,7 +398,7 @@ async fn 与内置同名的文件被报告为忽略() {
     let s = &shadowed[0];
     assert_eq!(s.name, "general");
     assert_eq!(s.winner, "builtin");
-    assert!(s.file.ends_with("general.md"), "{}", s.file);
+    assert!(s.file.ends_with("general.yaml"), "{}", s.file);
     assert!(
         s.reason.contains("内置") && s.reason.contains("不会生效"),
         "原因必须说清「为什么」与「不会生效」: {}",
@@ -426,8 +426,8 @@ async fn 层级冲突也报告且原因可执行() {
     let gdir = crate::paths::agents_dir();
     std::fs::create_dir_all(&gdir).unwrap();
     std::fs::write(
-        gdir.join("dup.md"),
-        "---\nname: dup\ndescription: 全局那份\n---\n全局正文\n",
+        gdir.join("dup.yaml"),
+        "name: dup\ndescription: 全局那份\ninstructions: 全局正文\n",
     )
     .unwrap();
 
@@ -437,8 +437,8 @@ async fn 层级冲突也报告且原因可执行() {
     // 同名两份：内置不存在这个名字，因此是「项目级 win / 全局被忽略吗」——
     // 实际上工作区**先**扫（优先），所以被忽略的是**全局**那份。
     std::fs::write(
-        Path::new(&cwd).join(AGENTS_DIR).join("dup.md"),
-        "---\nname: dup\ndescription: 项目那份\n---\n项目正文\n",
+        Path::new(&cwd).join(AGENTS_DIR).join("dup.yaml"),
+        "name: dup\ndescription: 项目那份\ninstructions: 项目正文\n",
     )
     .unwrap();
 
@@ -555,8 +555,8 @@ async fn 删全局定义不需要cwd() {
     let global = crate::paths::agents_dir();
     std::fs::create_dir_all(&global).unwrap();
     std::fs::write(
-        global.join("g-tmp.md"),
-        "---\ndescription: 全局\n---\n\n正文\n",
+        global.join("g-tmp.yaml"),
+        "description: 全局\ninstructions: 正文\n",
     )
     .unwrap();
 
@@ -576,7 +576,7 @@ async fn 删全局定义不需要cwd() {
         StatusCode::OK,
         "删全局定义不该要 cwd（PUT 全局也不要求它）"
     );
-    assert!(!global.join("g-tmp.md").exists(), "文件必须真的被删掉");
+    assert!(!global.join("g-tmp.yaml").exists(), "文件必须真的被删掉");
 
     // 反面对照：**项目级**仍然必须给 cwd（它是「哪一层」的唯一来源）
     let proj = delete_agent(
@@ -635,7 +635,7 @@ async fn 三入口都拦住穿越名() {
     let (state, _sdir) = st("traversal");
     let dir = tmp_ws("traversal-fs");
     let cwd = dir.to_str().unwrap().to_string();
-    let outside = dir.join("outside.md");
+    let outside = dir.join("outside.yaml");
     std::fs::write(&outside, "victim").unwrap();
     std::fs::create_dir_all(Path::new(&cwd).join(AGENTS_DIR)).unwrap();
     let evil = "../../outside";
@@ -649,7 +649,7 @@ async fn 三入口都拦住穿越名() {
     assert_eq!(
         res.status(),
         StatusCode::BAD_REQUEST,
-        "DELETE 必须拒穿越名（否则可删 .coder/agents/ 之外的任意 .md）"
+        "DELETE 必须拒穿越名（否则可删 .coder/agents/ 之外的任意 .yaml）"
     );
     assert!(outside.exists(), "被保护的兄弟文件不得被删");
 
@@ -813,7 +813,7 @@ async fn put写到全局层且不污染工作区() {
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
-    assert!(global_dir.join("g-type.md").exists(), "全局定义必须落盘");
+    assert!(global_dir.join("g-type.yaml").exists(), "全局定义必须落盘");
     assert!(
         !agent_file_in(&Target::Project(cwd.clone()), "g-type").exists(),
         "全局写不得同时写到工作区"
@@ -872,7 +872,7 @@ async fn 非法工具名在路由层被拒() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// frontmatter 注入面：含换行的值不得顶出新键。
+/// 注入面：含换行的值不得顶出新键（YAML 下也保留单行化，清单行才不会被撑断）。
 #[test]
 fn 含换行的值不得顶出新键() {
     let dir = tmp_ws("inject");
@@ -898,17 +898,17 @@ fn 含换行的值不得顶出新键() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 临时文件不得被当成类型（`scan_dir` 只收 `.md` 结尾）。
+/// 临时文件不得被当成类型（`scan_dir` 只收 `.yaml` 结尾）。
 #[test]
 fn 临时文件不会变成幽灵类型() {
     let dir = tmp_ws("tmp-ghost");
     let cwd = dir.to_str().unwrap();
     let p = agent_tmp_file_in(&Target::Project(cwd.to_string()), "draft");
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(&p, "---\nname: draft\ndescription: 半截\n---\n").unwrap();
+    std::fs::write(&p, "name: draft\ndescription: 半截\ninstructions: 正文\n").unwrap();
     assert!(
         crate::agents::find(cwd, "draft").is_none(),
-        "残留的 .md.tmp 不得被解析成类型"
+        "残留的 .yaml.tmp 不得被解析成类型"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -937,13 +937,13 @@ async fn 详情端点按scope精确读该层() {
     let proj_dir = std::path::Path::new(&cwd).join(crate::agents::AGENTS_DIR);
     std::fs::create_dir_all(&proj_dir).unwrap();
     std::fs::write(
-        proj_dir.join("dup.md"),
-        "---\ndescription: 项目级那份\n---\n\n项目级正文",
+        proj_dir.join("dup.yaml"),
+        "description: 项目级那份\ninstructions: 项目级正文",
     )
     .unwrap();
     std::fs::write(
-        gdir.join("dup.md"),
-        "---\ndescription: 全局那份\n---\n\n全局正文",
+        gdir.join("dup.yaml"),
+        "description: 全局那份\ninstructions: 全局正文",
     )
     .unwrap();
 
@@ -1034,8 +1034,8 @@ async fn 读全局层不需要cwd() {
     let gdir = crate::paths::agents_dir();
     std::fs::create_dir_all(&gdir).unwrap();
     std::fs::write(
-        gdir.join("globalonly.md"),
-        "---\ndescription: 只在全局\n---\n\n正文",
+        gdir.join("globalonly.yaml"),
+        "description: 只在全局\ninstructions: 正文",
     )
     .unwrap();
 
@@ -1076,8 +1076,8 @@ async fn 列清单不需要cwd() {
     let gdir = crate::paths::agents_dir();
     std::fs::create_dir_all(&gdir).unwrap();
     std::fs::write(
-        gdir.join("globalonly.md"),
-        "---\ndescription: 只在全局\n---\n\n正文",
+        gdir.join("globalonly.yaml"),
+        "description: 只在全局\ninstructions: 正文",
     )
     .unwrap();
 

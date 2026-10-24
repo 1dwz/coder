@@ -1,23 +1,21 @@
 // 指令文本去重契约：**同一句行为要求只能住在一处**。
 //
 // 为什么需要（这条是「改一处漏一处」的唯一防线）：
-//   同一句纪律同时住在两处时（例如 CORE 与 AGENTS.md 各写一遍「先做后做」），改一处
-//   就漏一处，而模型看到的是两份文本的**并集**——漏改的那份会长期以旧要求指挥模型，
-//   没有任何报错。项目硬规则见 `.coder/rules/系统指令构建.md`：
-//   「同一句话只能属于一处，写进多处即 DRY 破坏，改一处会留下过期副本」。
+//   同一句纪律同时住在两处时（例如角色定义与工具 description 各写一遍），改一处就漏一处，
+//   而模型看到的是两份文本的**并集**——漏改的那份会长期以旧要求指挥模型，没有任何报错。
+//   项目硬规则见 `.coder/rules/系统指令构建.md`。
 //
 // 判据用**长公共子串**而不是「全文出现次数」：
 //   同一处内容会因 markdown 记号、标点、换行而字形不同（`**不加粗**` vs 「加粗」），
 //   逐字比对会假绿；而「出现次数」会把「引用某文件路径」这类必要重复也判红。
-//   只衡量**连续汉字**，长度阈值由实测校准：改动前 CORE ⇄ AGENTS.md 达 10 字、
-//   子代理协作段 ⇄ spawn_subagent description 达 18 字；把重复删掉后分别降到 5 / 10 字。
+//   只衡量**连续汉字**，长度阈值由实测校准。
 //
-// 覆盖范围刻意**不包含** FACTS 与 docs/、.coder/memory/：
-//   FACTS 是「世界是什么样」的客观事实，与行为要求不同层；docs/ 是给人看的设计说明、
-//   memory/ 是事实缓存，它们复述指令原文是正常的（且不在模型的行为约束面内）。
+// 载体形态（2026-10-23 起）：内置提示词与内置规则**不再是 `.md` 文件**，而是
+// `crates/app/src/prompt_builtin.rs` 里的常量。因此本文件从 Rust 源码里抽取常量正文，
+// 而不是 readFile 那些已删除的路径——否则门禁会在抽取阶段就 ENOENT 崩掉（那是「静默失效」的
+// 另一种形态：崩溃不像断言失败那样指出问题在哪个载体上）。
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import path from 'node:path'
 
 import { runCases } from './testRunner.mjs'
 const ROOT = new URL('../../', import.meta.url)
@@ -25,9 +23,9 @@ const read = (p) => fs.readFileSync(new URL(p, ROOT), 'utf8')
 
 /** 抽出 Rust 常量正文：`const NAME: &str = r#"..."#;` 或 `"..."` 两种形态。
  *
- * 手写扫描而非正则：普通字符串形态里带 `\` + 换行的行连接（`agents.rs` 的子代理指令
- * 就是这种），用 `[^"\\]|\\.` 这类正则会把 `.` 卡在换行上而**静默返回空串**——
- * 那会让下面的载体清单检查通过、逐对比较失去一侧，门禁变成假绿。
+ * 手写扫描而非正则：普通字符串形态里带 `\` + 换行的行连接，用 `[^"\\]|\\.` 这类正则
+ * 会把 `.` 卡在换行上而**静默返回空串**——那会让下面的载体清单检查通过、逐对比较失去一侧，
+ * 门禁变成假绿。
  */
 function rustConst(src, name) {
   const decl = `const ${name}: &str`
@@ -89,48 +87,64 @@ function longestCommonRun(a, b) {
 }
 
 // ---------------------------------------------------------------------------
-// 载体：模型会被要求遵守的**指令文本**（不是客观事实、不是给人看的文档）
-//
-// 分两组：
-// - `CARRIERS`：彼此独立、应当互不重复的载体（工具 description、AGENTS.md、工作区规则）。
-// - `TEMPLATE_CARRIERS`：内置提示词与内置规则模板（每个模式 = 一个自足智能体）。
-//   它们**有意**各自包含共享的工程事实与工具纪律（用户明确选择「模式自足」），
-//   因此**组内不比较**，只与本组以外的载体比较。
+// 载体
 // ---------------------------------------------------------------------------
+
+/** 内置提示词与内置规则的源码（唯一出处：常量全在这里）。 */
+const builtinSrc = read('crates/app/src/prompt_builtin.rs')
+
+/** 内置正文常量名 → 人读标签。表里少一个，对应正文就不再被任何重复对覆盖。 */
+const BUILTIN_CONSTS = [
+  ['DEFAULT_ROLE', 'prompt_builtin::DEFAULT_ROLE（身份）'],
+  ['DEFAULT_INSTRUCTIONS', 'prompt_builtin::DEFAULT_INSTRUCTIONS（行为契约）'],
+  ['ENGINEERING_FACTS', 'prompt_builtin::ENGINEERING_FACTS（工程事实）'],
+  ['GENERAL_INSTRUCTIONS', 'prompt_builtin::GENERAL_INSTRUCTIONS（通用子代理）'],
+  ['EXPLORE_INSTRUCTIONS', 'prompt_builtin::EXPLORE_INSTRUCTIONS（探索子代理）'],
+]
+
+/**
+ * 英文正文载体：按**汉字**度量时天然接近 0，因此「逐句重复」对它不构成检查。
+ *
+ * 为什么要显式列出来：判据只认汉字，一个正文如果既该被检查又是中文，抽出失败时 cjk 长度
+ * 也接近 0——那时所有比较都会通过，门禁变成假绿。把「不参与度量的载体」写死成一份清单，
+ * 再由下面的用例断言「cjk 长度接近 0 的载体必须在这张表里」，抽取失败就一定会被点名。
+ */
+const LATIN_ONLY = new Set([
+  'prompt_builtin::DEFAULT_ROLE（身份）',
+  'prompt_builtin::DEFAULT_INSTRUCTIONS（行为契约）',
+])
+
 const subagentSrc = read('crates/app/src/subagent/mod.rs')
 
+/**
+ * 独立载体：彼此之间**不得**逐句重复。
+ *
+ * 内置正文之间也互相比较（它们曾经是「每个模式自足」的模板，各有意重复；现在
+ * 只有一份 system 装配路径，重复就没有任何正当理由了）。
+ */
 const CARRIERS = [
+  ...BUILTIN_CONSTS.map(([name, label]) => [label, rustConst(builtinSrc, name)]),
   ['AGENTS.md（工作区硬约束）', read('AGENTS.md')],
   ['spawn_subagent.description', rustDescription(subagentSrc, '"name": TOOL_NAME')],
   ['finish_task.description', read('crates/app/src/finish.rs')],
   ['todo_write.description', read('crates/app/src/todo.rs')],
   ['run_command.description', read('crates/app/src/tools/mod.rs')],
+  ['read_file.description', read('crates/app/src/tools/fs/mod.rs')],
+  ['search_code.description', read('crates/app/src/tools/search.rs')],
   ['.coder/rules/build-test.md', read('.coder/rules/build-test.md')],
   ['.coder/rules/系统指令构建.md', read('.coder/rules/系统指令构建.md')],
   ['.coder/rules/规则与记忆时效性.md', read('.coder/rules/规则与记忆时效性.md')],
-]
-
-const TEMPLATE_CARRIERS = [
-  ['prompt/system.md', read('crates/app/resources/prompt/system.md')],
-  ['prompt/agent/general.md', read('crates/app/resources/prompt/agent/general.md')],
-  ['prompt/agent/explore.md', read('crates/app/resources/prompt/agent/explore.md')],
-  ['resources/rules/working-principles.md', read('crates/app/resources/rules/working-principles.md')],
-  ['resources/rules/engineering-facts.md', read('crates/app/resources/rules/engineering-facts.md')],
-  ['resources/rules/tool-discipline.md', read('crates/app/resources/rules/tool-discipline.md')],
-  ['resources/rules/rule-maintenance.md', read('crates/app/resources/rules/rule-maintenance.md')],
-  ['resources/rules/how-to-write-agent.md', read('crates/app/resources/rules/how-to-write-agent.md')],
+  ['.coder/rules/工具调用纪律.md', read('.coder/rules/工具调用纪律.md')],
 ]
 
 // 阈值：连续重合的汉字数超过它就判红。
 //
-// 实测校准（见文件头与 `.tmp` 校准探针的记录）：
-// - 修复前最严重的三处是 10 / 20 / 37 字（CORE⇄AGENTS.md、子代理指令互抄收尾句、
-//   内置只读子代理互抄「独立会话 + 硬约束」整段）；
-// - 修复后**同一层**之间的最高读数是 12 字（general 与 explore 的「用要点而非段落，不复述你的…」
-//   ——两者同为「怎么汇报」的要求，属同一类要点，保留各自的宾语差异）。
+// 实测校准：修复前最严重的三处是 10 / 20 / 37 字；修复后同层之间最高读数是 12 字
+// （general 与 explore 的「用要点而非段落，不复述你的…」——两者同为「怎么汇报」的要求，
+// 属同一类要点，保留各自的宾语差异）。
 //
-// 因此取 16：既能让上面那三处历史缺陷全部变红，又不把「报告纪律」这类合理的
-// 同义开句误判成整句照抄。**改大这个数前先跑一遍反向对照**，否则门禁会退化成摆设。
+// 因此取 16：既能让历史缺陷全部变红，又不把「报告纪律」这类合理的同义开句误判成整句照抄。
+// **改大这个数前先跑一遍反向对照**，否则门禁会退化成摆设。
 const LIMIT = 16
 
 const cases = []
@@ -140,13 +154,23 @@ t('载体清单非空且每个载体都取到了正文', () => {
   // 阈值按**原始字符数**而不是汉字数：`cjk()` 会把拉丁词、路径、代码标识符全部抹掉，
   // 若拿汉字数当判据，任何含大量代码片段的载体（工具 description 尤其明显）都会被误判成空，
   // 于是「抽取失效」这一类假绿就再也报不出来。
-  const empty = [...CARRIERS, ...TEMPLATE_CARRIERS]
-    .filter(([, text]) => (text || '').trim().length < 50)
-    .map(([label]) => label)
+  const empty = CARRIERS.filter(([, text]) => (text || '').trim().length < 50).map(([l]) => l)
   assert.deepStrictEqual(
     empty,
     [],
     `以下载体没取到正文（抽取逻辑或常量名漂移了，门禁会变成假绿）：\n  - ${empty.join('\n  - ')}`,
+  )
+
+  // 判据只认汉字：英文契约的 cjk 长度本来就接近 0，所以它必须出现在 LATIN_ONLY 里。
+  // 反向对照：把 LATIN_ONLY 里 `DEFAULT_INSTRUCTIONS` 那一行删掉，本用例即红并点名。
+  const unexpected = CARRIERS.filter(
+    ([label, text]) => cjk(text).length < 20 && !LATIN_ONLY.has(label) && text.trim().length > 50,
+  ).map(([l]) => l)
+  assert.deepStrictEqual(
+    unexpected,
+    [],
+    `以下载体几乎不含汉字，却没有登记进 LATIN_ONLY——它们与中文载体之间的重复不会被任何比较抓到：\n  - ` +
+      unexpected.join('\n  - '),
   )
 })
 
@@ -159,23 +183,16 @@ function assertNoDup(pairA, pairB) {
     run.length <= LIMIT,
     `${la} 与 ${lb} 有 ${run.length} 个连续汉字完全重合（上限 ${LIMIT}）：\n` +
       `  「${run}」\n` +
-      `同一句行为要求只能住在一处：跨工具通用纪律 → 内置规则 tool-discipline；单工具专属规则 → 该工具 description；` +
-      `通用行为内核 → 各模式提示词；客观事实 → 内置规则 engineering-facts。删掉重复的那份。`,
+      `同一句行为要求只能住一处：行为要求 → DEFAULT_INSTRUCTIONS；单工具专属规则 → 该工具 description；` +
+      `行为内核 → DEFAULT_INSTRUCTIONS；客观事实 → ENGINEERING_FACTS。删掉重复的那份。`,
   )
 }
 
-// 组内两两比较（独立载体之间）
+// 两两比较（全部载体之间）
 for (let i = 0; i < CARRIERS.length; i++) {
   for (let j = i + 1; j < CARRIERS.length; j++) {
     const [la, lb] = [CARRIERS[i][0], CARRIERS[j][0]]
     t(`${la} ⇄ ${lb} 不得逐句重复`, () => assertNoDup(CARRIERS[i], CARRIERS[j]))
-  }
-}
-
-// 跨组比较：每个独立载体 对 每个模板载体（模板组内**不比较**——它们有意各自自足）
-for (const indep of CARRIERS) {
-  for (const tpl of TEMPLATE_CARRIERS) {
-    t(`${indep[0]} ⇄ ${tpl[0]} 不得逐句重复`, () => assertNoDup(indep, tpl))
   }
 }
 

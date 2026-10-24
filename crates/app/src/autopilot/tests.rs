@@ -415,3 +415,154 @@ fn 孤儿结果文件按mtime回收() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **启动恢复必须同时收 `pending` 与 `running`，并为它们补写结果文件。**
+///
+/// 为什么这条最值得钉：`pending → running` 之间有一个窗口（insert 提交 → 写 running），
+/// 进程在这个窗口被杀就留下一行 `pending`。而 `pending` 没有任何其他路径能推走它——
+/// `execute_task` 只在 `create_task` 里 spawn 一次（重启后无人重派），
+/// `prune_terminal_tasks` 只删终态。于是它永久停在非终态，且 `finalize_task` 未执行
+/// → 结果文件永不出现（外部脚本按文件轮询时永久阻塞）。
+///
+/// 同仓的 `subagent::recover_stale` 已踩过同一个坑（它的用例注释明写「只收 running」是 bug），
+/// autopilot 当时漏了同一处。
+///
+/// 反向对照：把 SQL 的 `WHERE status IN ('pending','running')` 改回 `WHERE status='running'`，
+/// 本用例即红（`pending` 那行仍是 pending、且没有结果文件）。
+// 测试串行化需要跨 await 持 std Mutex（与 `取消竞态_…` 同口径）。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn 启动恢复收pending与running且补写结果文件() {
+    let _guard = crate::paths::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    let data = std::env::temp_dir().join(format!("coder-auto-recover-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::env::set_var("CODER_DATA_DIR", &data);
+
+    let state = crate::test_support::state_with_dir(&data);
+    ensure_schema(&state.db).unwrap();
+    let ts = crate::clock::now_rfc3339();
+    let mk = |id: &str, status: TaskStatus| Task {
+        id: id.into(),
+        cwd: r"D:\tmp\demo".into(),
+        input: "x".into(),
+        status,
+        result: None,
+        error: None,
+        session_id: None,
+        attempts: 0,
+        created_at: ts.clone(),
+        updated_at: ts.clone(),
+    };
+    for (id, st) in [
+        ("ap-rec-pending", TaskStatus::Pending),
+        ("ap-rec-running", TaskStatus::Running),
+        ("ap-rec-done", TaskStatus::Done),
+    ] {
+        db_insert_task(&state.db, &mk(id, st)).unwrap();
+    }
+
+    recover_stale(state.clone()).await;
+
+    for id in ["ap-rec-pending", "ap-rec-running"] {
+        let t = db_get_task(&state.db, id).unwrap().unwrap();
+        assert_eq!(
+            t.status,
+            TaskStatus::Failed,
+            "{id} 必须被标成 failed（重启后没人会再执行它）"
+        );
+        assert!(
+            t.error.as_deref().unwrap_or("").contains("进程重启中断"),
+            "{id} 的原因必须说清是重启中断: {:?}",
+            t.error
+        );
+        let f = data_dir().join("autopilot").join(format!("{id}.json"));
+        assert!(
+            f.exists(),
+            "{id} 必须补写结果文件（只改 DB 时轮询方仍然永久阻塞）: {}",
+            f.display()
+        );
+    }
+    // 已终态那一行不得被改动。
+    let done = db_get_task(&state.db, "ap-rec-done").unwrap().unwrap();
+    assert_eq!(done.status, TaskStatus::Done, "终态行不得被恢复逻辑覆盖");
+
+    match prev {
+        Some(v) => std::env::set_var("CODER_DATA_DIR", v),
+        None => std::env::remove_var("CODER_DATA_DIR"),
+    }
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// **执行前就被取消的任务，终态收尾必须写结果文件。**
+///
+/// `create_task` 是「先 spawn 再返回 JSON」，客户端可以在这之后立刻取消；若 spawn 尚未被
+/// 调度，`execute_task_inner` 会读到 `status != Pending`。旧实现在这里直接 return，
+/// 绕过了 `finalize_task` → DB 已是终态而结果文件永不出现。
+///
+/// 反向对照：把那个分支改回无条件 `return`，本用例即红（结果文件不存在）。
+// 测试串行化需要跨 await 持 std Mutex。
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn 执行前取消也会写结果文件() {
+    let _guard = crate::paths::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var("CODER_DATA_DIR").ok();
+    let data = std::env::temp_dir().join(format!("coder-auto-precancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    std::env::set_var("CODER_DATA_DIR", &data);
+
+    let state = crate::test_support::state_with_dir(&data);
+    ensure_schema(&state.db).unwrap();
+    let ts = crate::clock::now_rfc3339();
+    let task = Task {
+        id: "ap-precancel".into(),
+        cwd: r"D:\tmp\demo".into(),
+        input: "x".into(),
+        // 直接以 cancelled 入库：等价于「spawn 前已被取消」。
+        status: TaskStatus::Cancelled,
+        result: None,
+        error: None,
+        session_id: None,
+        attempts: 0,
+        created_at: ts.clone(),
+        updated_at: ts,
+    };
+    db_insert_task(&state.db, &task).unwrap();
+
+    execute_task(state.clone(), task.id.clone()).await;
+
+    let f = data_dir().join("autopilot").join("ap-precancel.json");
+    assert!(
+        f.exists(),
+        "取消的任务也是终态，必须写结果文件（否则轮询方永久阻塞）: {}",
+        f.display()
+    );
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+    assert_eq!(v["status"], "cancelled");
+
+    match prev {
+        Some(v) => std::env::set_var("CODER_DATA_DIR", v),
+        None => std::env::remove_var("CODER_DATA_DIR"),
+    }
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// **重试退避取表内的值，且越界不会 panic。**
+///
+/// `MAX_ATTEMPTS = 3` 只会产生 2 次重试，因此只用到 `BACKOFF_SECS` 的前两项；
+/// 旧实现直接 `BACKOFF_SECS[attempt-1]`，把 `MAX_ATTEMPTS` 调大而忘了扩表就是越界 panic
+/// （后台任务会被 `execute_task` 兜成 failed，但那是兜底、不是设计）。
+/// 反向对照：把 `backoff_secs` 改回裸下标，最后一个断言即 panic（测试红）。
+#[test]
+fn 退避取表内值且越界不panic() {
+    assert_eq!(backoff_secs(1), 5, "第一次失败后等 5s");
+    assert_eq!(backoff_secs(2), 15, "第二次失败后等 15s");
+    // 超出 MAX_ATTEMPTS-1 的档位：当前常量下用不到，但必须有确定行为。
+    assert_eq!(backoff_secs(3), 45);
+    assert_eq!(backoff_secs(99), 45, "越界取最后一档，不得 panic");
+    assert_eq!(backoff_secs(0), 5, "attempt 从 1 起，0 也不得 panic");
+}

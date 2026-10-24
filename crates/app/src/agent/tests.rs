@@ -1304,12 +1304,12 @@ fn mcp_reconnect工具定义完整() {
 
 /// 记忆库**只注入介绍行**（层 + 名称 + 描述 + 路径），正文一律按需 `read_file`。
 ///
-/// 本条取代了旧的「工作区记忆一个字都不注入」：记忆索引现在是 system 的一部分
-/// （`rules::render_project_context` 在规则之后追加 `## 记忆库` 一段），但**正文仍然不在场**。
+/// 本条取代了旧的「工作区记忆一个字都不注入」：记忆索引现在是 system 的 `memory` 变量
+/// （独立于 `rules`，位置由 `prompt_builtin::SYSTEM_TEMPLATE` 定），但**正文仍然不在场**。
 /// 判据从「文件名不出现」改成「文件名出现、正文标记不出现」——后者才是真正要守的性质：
 /// 注入介绍行是为「模型知道库里有什么、该读哪个」，注入正文则会把上下文预算交给目录大小。
 ///
-/// 反向对照（已实测会红）：把 `render_project_context` 里追加记忆那段删掉，介绍行断言即红；
+/// 反向对照（已实测会红）：把 `rules::render_memory` 改成返回空串，介绍行断言即红；
 /// 把 `memory::render_for_prompt` 改成渲染正文，正文标记断言即红。
 ///
 /// 工作区根目录清单**也不是上下文文字段**：它注入为一次 `list_dir` 工具调用 + 结果
@@ -2953,7 +2953,7 @@ async fn 瞬时抖动不消耗溢出压缩的配额() {
 
 /// 回归护栏（本项目曾真实判错）：`run_chat`(`mod.rs:32`) 与 `run_subagent`(`mod.rs:38`)
 /// 只是 `allow_subagents` 取值不同的两个入口，二者都汇聚到 `run_dispatch → run_exec`，
-/// 项目规则（`AGENTS.md` / `.coder/rules/*`）经 `{{project_context}}` 无条件注入 **system**，
+/// 项目规则（`AGENTS.md` / `.coder/rules/*`）经 system 模板的 `rules` 变量无条件注入 **system**，
 /// 主 agent 与子代理都拿到（子代理用自己的类型指令做 system 全文，但项目上下文同样填入）。
 ///
 /// 重试中必须让前端看得见：真 429 → 真 `spawn_run` → 事件流里出现 `retry`，任务最终成功。
@@ -3200,10 +3200,10 @@ async fn 系统提示词写明模型身份与图片能力() {
     }
 }
 
-/// 自定义模式**只写角色定义**（不写两个占位符）时，环境与项目上下文由宿主补在正文之后。
+/// 自定义角色（只写角色定义）时，环境 / 规则 / 记忆由模板按它们的位置注入。
 ///
-/// 这条守的是**装配链**（`build_system_text` → `prompt_render::fill`）：`prompt_render.rs` 的单测
-/// 只证替换函数本身，证不到模式定义真的经它下发。反向对照：把 `fill` 里的兜底去掉即红。
+/// 这条守的是**装配链**（`build_system_text` → `render_system` → `prompt_render::render`）：
+/// `prompt_render.rs` 的单测只证渲染函数本身，证不到角色覆盖真的经它下发。
 ///
 /// 端到端：`ask_user_question` 必须**真的阻塞**，并把用户的回答作为工具结果交给模型。
 ///
@@ -4171,42 +4171,85 @@ async fn 半截正文被消费后不得残留到下一轮() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `.coder/system.md` 整份替换内置 system；`.coder/append_system.md` 恒在末尾。
+/// `.coder/system.md` 只替换**角色变量**（行为契约 / 规则 / 记忆 / 环境照常注入）；`.coder/append_system.md` 恒在末尾。
+///
+/// 这里守着三件事，任一错都是静默凝失：
+/// ① 角色真的被换掉（内置身份不在场）；
+/// ② 换掉的只是角色——内置行为契约 / 工程事实**仍然在场**（否则项目写一份身份就等于废掉
+///    反惰性、动作分级、完成判定这一整套约束，且没有任何报错）；
+/// ③ 追加段仍在最后一个非空段。
+///
+/// 反向对照：把 `build_system_text` 里的 `ov.role.unwrap_or(DEFAULT_ROLE)` 改回「整份替换模板」
+/// 的旧写法，断言 ② 即红。
 #[test]
-fn 单系统覆盖替换内置且追加恒在末尾() {
+fn 单系统覆盖只替换角色且追加恒在末尾() {
     let ws = crate::test_support::fresh_temp_dir("agent-system-override");
     let cwd = ws.to_string_lossy().to_string();
     let _pin = crate::test_support::pin_data_dir("agent-system-override-data");
 
-    // 没有项目文件 → 内置模板
+    // 没有项目文件 → 内置角色
     let builtin = build_system_text(&cwd, None, &[]);
-    assert!(builtin.contains("你是 coder 的默认模式智能体"), "{builtin}");
+    assert!(
+        builtin.contains("You are Pi, a local AI assistant"),
+        "{builtin}"
+    );
     assert!(!builtin.contains("SYSTEM_OVERRIDE_MARKER"));
 
     std::fs::create_dir_all(ws.join(".coder")).unwrap();
-    std::fs::write(
-        ws.join(".coder/system.md"),
-        "SYSTEM_OVERRIDE_MARKER\n\n{{project_context}}",
-    )
-    .unwrap();
+    std::fs::write(ws.join(".coder/system.md"), "SYSTEM_OVERRIDE_MARKER").unwrap();
     std::fs::write(ws.join(".coder/append_system.md"), "APPEND_MARKER").unwrap();
 
     let got = build_system_text(&cwd, None, &[]);
     assert!(got.contains("SYSTEM_OVERRIDE_MARKER"), "{got}");
     assert!(
-        !got.contains("你是 coder 的默认模式智能体"),
-        "system.md 必须整份替换内置，而不是前置拼接: {got}"
+        !got.contains("You are Pi, a local AI assistant"),
+        "角色必须被整段替换，而不是前置拼接: {got}"
     );
+    // ② 只是角色被换了：行为契约与工程事实仍在
+    for kept in [
+        "【Anti-Laziness Protocol】",
+        "【No Fabricated Completion】",
+        "监听 `127.0.0.1:7610`",
+    ] {
+        assert!(
+            got.contains(kept),
+            "覆盖角色不得连带删掉内置正文「{kept}」——它不在角色变量里: {got}"
+        );
+    }
+    // ③ 追加段在最后
     assert!(got.contains("APPEND_MARKER"), "{got}");
     assert!(
         got.trim_end().ends_with("APPEND_MARKER"),
         "append 必须是最后一个非空段: {got}"
     );
-    assert!(
-        !got.contains("SYSTEM_OVERRIDE_MARKER\n\n{{project_context}}"),
-        "system.md 里的占位符必须被替换: {got}"
-    );
+    // 角色文件里的模板记号会被渲染（append 也一样）：写 `{{ env }}` 就嵌环境段
+    let _ = std::fs::remove_dir_all(&ws);
+}
 
+/// 角色文件与追加文件都是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到那个位置。
+///
+/// 反向对照：把 `render_system` 里 append 那次 `render` 换成原样拼接，本用例即红。
+#[test]
+fn 项目文件里的模板变量会被渲染() {
+    let ws = crate::test_support::fresh_temp_dir("agent-system-tpl");
+    let cwd = ws.to_string_lossy().to_string();
+    let _pin = crate::test_support::pin_data_dir("agent-system-tpl-data");
+    std::fs::create_dir_all(ws.join(".coder")).unwrap();
+    std::fs::write(ws.join(".coder/system.md"), "角色头\n\n{{ env }}").unwrap();
+    std::fs::write(ws.join(".coder/append_system.md"), "尾巴\n\n{{ env }}").unwrap();
+
+    let got = build_system_text(&cwd, None, &[]);
+    assert!(!got.contains("{{ env }}"), "模板变量必须被替换: {got}");
+    // 三处：角色文件一次 + 内置模板尾部一次 + 追加文件一次。
+    assert_eq!(
+        got.matches("- 工作目录：").count(),
+        3,
+        "角色 / 内置模板 / append 各写了一次 {{{{ env }}}}，应各渲染出一段: {got}"
+    );
+    assert!(
+        got.trim_end().ends_with("操作系统") || got.trim_end().contains("尾巴"),
+        "append 仍应在最后: {got}"
+    );
     let _ = std::fs::remove_dir_all(&ws);
 }
 
@@ -4220,7 +4263,7 @@ fn 只放追加文件时保留内置模板() {
     std::fs::write(ws.join(".coder/append_system.md"), "ONLY_APPEND_MARKER").unwrap();
 
     let got = build_system_text(&cwd, None, &[]);
-    assert!(got.contains("你是 coder 的默认模式智能体"), "{got}");
+    assert!(got.contains("You are Pi, a local AI assistant"), "{got}");
     assert!(got.trim_end().ends_with("ONLY_APPEND_MARKER"), "{got}");
     let _ = std::fs::remove_dir_all(&ws);
 }
@@ -4263,7 +4306,7 @@ async fn 子代理不读主agent的项目系统覆盖() {
 ///
 /// 为何单测 `body_rule_names` 不够：它只证明「命中集合算对了」。
 /// 「`touched` 是否真的从调用方一路传到 `render_for_prompt`」是另一条链
-/// （`build_system_text` → `render_system` → `render_project_context`），
+/// （`build_system_text` → `render_system` → `rules::render_for_prompt`），
 /// 中间漏传一个参数就变成「规则写了 `globs` 却永远不生效」，而两道单测都绿。
 ///
 /// 反向对照：把 `build_system_text` 里的 `touched` 改成 `&[]`，本用例即红。

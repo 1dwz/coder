@@ -56,10 +56,14 @@ fn collect_empty_workspace() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     assert!(collect(&dir.to_string_lossy()).is_empty());
-    // 空工作区：无 AGENTS.md 与工作区规则段落；内置规则恒在（宿主随附）
+    // 空工作区：无 AGENTS.md 与任一规则块（内置正文不在规则里，它是 system 模板的独立变量）
     let rendered = render_for_prompt(&[], &[]);
     assert!(!rendered.contains("## 工作区规则"));
-    assert!(rendered.contains("## 内置规则"));
+    assert!(
+        !rendered.contains("## 内置规则"),
+        "内置规则不再是规则层的一部分: {rendered}"
+    );
+    assert_eq!(rendered, "", "无规则时规则变量为空串");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -186,8 +190,11 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
     // ① 无文件在上下文里：Always 档有正文，Glob 档只有介绍行
     let cold = render_for_prompt(&rules, &[]);
     assert!(cold.contains("总是用中文注释。"), "AGENTS.md 恒全量");
-    assert!(cold.contains("## 内置规则"));
     assert!(cold.contains("## 工作区规则"));
+    assert!(
+        !cold.contains("## 内置规则"),
+        "实现变更：内置正文已从规则层移到 system 模板变量: {cold}"
+    );
     assert!(cold.contains("### a-git"), "alwaysApply: true 必须展开正文");
     assert!(
         cold.contains(
@@ -199,15 +206,12 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
         !cold.contains("新文件一律写单元测试"),
         "Glob 档未命中时正文不得在场: {cold}"
     );
-    // index 内置规则（写法指南）只给介绍行 + 可直接读取的落盘路径
-    assert!(cold.contains("如何写子代理"), "介绍行必须在场: {cold}");
-    assert!(cold.contains("how-to-write-agent.md"), "介绍行要带读取路径");
+    // 内置正文（行为契约、工程事实之类）不再经规则层注入：
+    // 它们是 system 模板的独立变量（`prompt_builtin`），本函数的产物只有自定义规则。
     assert!(
-        !cold.contains("read_only"),
-        "未展开的内置规则正文不得展开（应留在落盘副本里按需读取）"
+        !cold.contains("【Anti-Laziness"),
+        "内置正文不得再混入规则变量: {cold}"
     );
-    // Always 档内置规则正文在场
-    assert!(cold.contains("先读懂，再动手"), "全量内置规则正文必须在场");
 
     // ② 上下文里有 `.rs`：Glob 档正文出现（Cursor「Apply to Specific Files」语义）
     let warm = render_for_prompt(&rules, &["src/lib.rs".to_string()]);
@@ -224,50 +228,39 @@ fn render_for_prompt_contains_agents_builtin_and_workspace() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// 内置规则的正文不在提示词里时，磁盘上必须有一份可读副本
-/// （模型按提示词里的路径 `read_file` 取全文）；重复落盘幂等。
+/// 内置正文必须经 **system 模板**注入，不得再经规则层。
 ///
-/// 反向对照：把 `materialize_builtin_rules` 的写入删掉（只建目录），本用例即红。
+/// 这是「内置正文改变量」那条重构的唯一行为护栏：旧实现把五份 `.md` 当规则注入，
+/// 现在它们是 `prompt_builtin` 的常量、由模板编排。两边都得真在场，否则模型失去全部硬约束。
+///
+/// 反向对照：把模板里的 `{{ rules }}` 变量换成别的名字（渲染出空串），本用例即红。
 #[test]
-fn materialize_builtin_rules_writes_readable_copies() {
-    use crate::paths::ENV_LOCK;
-    let data = crate::test_support::fresh_temp_dir("rules-builtin-data");
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = std::env::var("CODER_DATA_DIR").ok();
-    std::env::set_var("CODER_DATA_DIR", &data);
-
-    let written = materialize_builtin_rules();
-    assert_eq!(written, builtin().len(), "每个内置规则都要落盘");
-    for stem in [
-        "working-principles",
-        "engineering-facts",
-        "tool-discipline",
-        "rule-maintenance",
-        "how-to-write-agent",
+fn 内置正文经模板进场而不经规则层() {
+    let env = crate::prompt_render::env_text("D:/w", None);
+    let out = crate::prompt_render::render(
+        crate::prompt_builtin::SYSTEM_TEMPLATE,
+        &crate::prompt_render::SystemVars::with_builtins(
+            crate::prompt_builtin::DEFAULT_ROLE,
+            &crate::rules::render_for_prompt(&[], &[]),
+            "",
+            &env,
+        ),
+    );
+    // 每段内置正文各自的独有锚点
+    for (name, needle) in [
+        ("行为契约", "【Anti-Laziness Protocol】"),
+        ("行为契约", "【No Fabricated Completion】"),
+        ("工程事实", "监听 `127.0.0.1:7610`"),
+        ("角色", "You are Pi, a local AI assistant"),
     ] {
-        let p = crate::paths::builtin_rules_dir().join(format!("{stem}.md"));
-        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{stem} 未落盘: {e}"));
-        assert!(
-            text.contains("---"),
-            "{stem} 副本应与内嵌原文一致（含 frontmatter）"
-        );
+        assert!(out.contains(needle), "{name} 正文未进场: {needle}\n{out}");
     }
-    // Rule.source 就是落盘路径——提示词里给模型的读取路径必须能真的读到全文
-    let guide = builtin()
-        .into_iter()
-        .find(|r| r.name == "如何写子代理")
-        .unwrap();
-    let text = std::fs::read_to_string(&guide.source).expect("source 路径必须可读");
-    assert!(text.contains("# 如何写子代理"), "读到的应是该规则全文");
-
-    // 幂等：再落一次不报错、数量一致
-    assert_eq!(materialize_builtin_rules(), 5);
-
-    match prev {
-        Some(v) => std::env::set_var("CODER_DATA_DIR", v),
-        None => std::env::remove_var("CODER_DATA_DIR"),
-    }
-    let _ = std::fs::remove_dir_all(&data);
+    // 而无规则时规则变量本身为空：内置内容不得又跑回规则层
+    assert_eq!(
+        crate::rules::render_for_prompt(&[], &[]),
+        "",
+        "内置正文不得混入规则变量"
+    );
 }
 
 /// frontmatter：`name` / `description` / `globs` / `alwaysApply` 生效与缺省值。
@@ -318,41 +311,10 @@ fn rule_frontmatter_fields_and_defaults() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 内置规则随版本内嵌、**按各自 frontmatter 分档**；`AGENTS.md` 不解析 frontmatter。
+/// `AGENTS.md` 若以 `---` 开头，也**不**当作 frontmatter（整份进正文）。
 #[test]
-fn builtin_rules_classified_by_frontmatter_and_agents_keeps_literal() {
-    let bi = builtin();
-    assert_eq!(bi.len(), 5);
-    assert!(bi.iter().all(|r| r.is_builtin()));
-    assert!(
-        bi.iter()
-            .all(|r| !r.name.trim().is_empty() && !r.description.trim().is_empty()),
-        "名字与介绍都不得为空（介绍行是未展开规则在提示词里的全部内容）"
-    );
-    assert!(bi.iter().all(|r| !r.body.trim().is_empty()));
-
-    let by_name = |n: &str| {
-        bi.iter()
-            .find(|r| r.name == n)
-            .unwrap_or_else(|| panic!("缺内置规则 {n}"))
-    };
-    // 每轮都必须遵守的硬约束 → alwaysApply: true
-    for always in ["行事准则", "工程事实", "工具调用纪律", "规则与记忆维护"] {
-        assert_eq!(
-            by_name(always).apply(),
-            RuleApply::Always,
-            "{always} 应恒生效"
-        );
-    }
-    // 写法指南类 → 只给介绍行，正文按需 read_file
-    let guide = "如何写子代理";
-    assert_eq!(by_name(guide).apply(), RuleApply::Description);
-    assert!(
-        by_name(guide).source.ends_with(".md"),
-        "{guide} 的 source 必须是落盘读取路径（模型按它 read_file）"
-    );
-
-    // AGENTS.md 若以 `---` 开头，也**不**当作 frontmatter（整份进正文）
+fn agents_md_keeps_literal() {
+    // AGENTS.md 若以 `---` 开头，不得被当成 frontmatter
     let dir = std::env::temp_dir().join("coder-rules-agents-fm");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -470,87 +432,71 @@ fn 全局层规则参与注入且工作区同名覆盖() {
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// 同名自定义规则（不论哪一层）**压掉内置那条**——交付给模型的清单里不得同时出现两份同名规则。
-///
-/// 判据是**内置那份的正文不在**，不是「标题不在」：两者同名，出现在场的那个小节标题
-/// 必然也是同一行（属于自定义那份）。用标题当判据会把正确行为判成缺陷。
+/// 同名自定义规则（不论哪一层）只留一条：交付给模型的清单里不得同时出现两份同名规则。
 #[test]
-fn 自定义规则同名覆盖内置() {
+fn 自定义规则同名只留一条() {
     let _pin = crate::test_support::pin_data_dir("rules-shadow");
     let ws = make_ws("shadow");
-    // 挑一条会展开正文的内置规则（它的正文以 `### 名称` 小节出现，便于断言它没了）
-    let target = builtin()
-        .into_iter()
-        .find(|r| r.apply() == RuleApply::Always)
-        .expect("内置规则里应有 Always 档");
-    // 内置正文的独有首句：同名自定义规则在场时这句话必须消失
-    let builtin_body_first_line = target
-        .body
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .expect("内置规则正文非空")
-        .to_string();
-
+    // 全局层先写一条，工作区层再写一份同名——后者应整条替掉前者
+    write_global_rule("shadow.md", "---\nalwaysApply: true\n---\n全局的版本。\n");
     std::fs::write(
         std::path::Path::new(&ws)
             .join(".coder")
             .join("rules")
             .join("shadow.md"),
-        format!(
-            "---\nname: {}\nalwaysApply: true\n---\n自定义的版本。\n",
-            target.name
-        ),
+        "---\nalwaysApply: true\n---\n工作区的版本。\n",
     )
     .unwrap();
 
-    let out = render_for_prompt(&collect(&ws), &[]);
-    assert!(out.contains("自定义的版本。"), "自定义那份必须在场: {out}");
+    let rules = collect(&ws);
+    assert_eq!(
+        rules.iter().filter(|r| r.name == "shadow").count(),
+        1,
+        "同名只留一条: {rules:?}"
+    );
+    let out = render_for_prompt(&rules, &[]);
+    assert!(out.contains("工作区的版本。"), "{out}");
     assert!(
-        !out.contains(&builtin_body_first_line),
-        "同名内置规则的正文不得再出现（被自定义那份整条覆盖）: {out}"
+        !out.contains("全局的版本。"),
+        "被覆盖那份不得进提示词: {out}"
     );
 
     let _ = std::fs::remove_dir_all(&ws);
 }
 
-/// `render_project_context`：规则之后追加记忆库介绍行；两侧任一为空时不产生多余空段。
+/// 规则变量不含内置正文；记忆是**另一个独立变量**，位置由模板决定而不在 Rust 里拼。
+///
+/// 反向对照：把 [`render_memory`] 改成返回空串，介绍行断言即红。
 #[test]
-fn 渲染把记忆接在规则之后() {
+fn 记忆是独立变量且与规则分开() {
     let _pin = crate::test_support::pin_data_dir("rules-mem");
     let ws = make_ws("mem");
-    let rules = collect(&ws);
     let item = crate::memory::MemoryItem {
         name: "facts".into(),
         description: "既有结论".into(),
+        summary: "正文开头的几句话".into(),
         path: "C:/ws/.coder/memory/facts.md".into(),
         layer: crate::memory::MemoryLayer::Workspace,
+        mtime: 0,
     };
 
-    let both = render_project_context(&rules, std::slice::from_ref(&item), &[]);
-    let at_rules = both.find("## 工作区规则").expect("规则段应在场");
-    let at_mem = both.find("## 记忆库").expect("记忆段应在场");
-    assert!(at_rules < at_mem, "记忆应接在规则之后: {both}");
+    let mem = render_memory(std::slice::from_ref(&item));
     // 介绍行按层分组：层目录在组头，条目只写相对文件名
     assert!(
-        both.contains("### 工作区（C:/ws/.coder/memory）"),
-        "组头须给出该层目录: {both}"
+        mem.contains("### 工作区（C:/ws/.coder/memory）"),
+        "组头须给出该层目录: {mem}"
     );
     assert!(
-        both.contains("- facts: 既有结论（facts.md）"),
-        "条目须只为相对文件名 + 名称 + 描述: {both}"
+        mem.contains("- facts: 既有结论 — 正文开头的几句话（facts.md）"),
+        "条目须为 名称 + 简介 + 正文开头 + 相对文件名: {mem}"
     );
-
-    // 无记忆：与只渲染规则逐字节一致（不得多出空行或空段）
-    assert_eq!(
-        render_project_context(&rules, &[], &[]),
-        render_for_prompt(&rules, &[])
+    // 记忆不得包含任何**正文**（只给介绍行）
+    assert!(
+        !mem.contains("## 工作区规则"),
+        "记忆变量不得携带规则: {mem}"
     );
-    // 无自定义规则但有记忆：记忆仍要在场（内置规则段恒在，因此判据是「接在它之后」而不是开头）
-    let only_mem = render_project_context(&[], &[item], &[]);
-    let at_builtin = only_mem.find("## 内置规则").expect("内置规则段恒在");
-    let at_mem = only_mem.find("## 记忆库").expect("记忆段应在场");
-    assert!(at_builtin < at_mem, "记忆接在规则之后: {only_mem}");
+    // 无记忆 → 空串（模板里的 {{ memory }} 因此渲染成空，不留空段）
+    assert_eq!(render_memory(&[]), "");
 
     let _ = std::fs::remove_dir_all(&ws);
 }

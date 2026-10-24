@@ -64,7 +64,15 @@ pub(super) async fn main_prompt(
         &touched,
     )
     .await;
-    Json(serde_json::json!({ "system": system, "context": context })).into_response()
+    // 角色来源：`null` = 内置默认；否则是生效的那个文件（`.coder/system.md` 优先于 `.pi/system.md`）。
+    // 两个候选同时存在时只说「用了哪个」不够——用户会先怀疑自己的文件没被读到。
+    let role_source = crate::identity::role_file(&cwd);
+    Json(serde_json::json!({
+        "system": system,
+        "context": context,
+        "role_source": role_source,
+    }))
+    .into_response()
 }
 
 /// `GET /api/prompt/preview?kind=agent&name=&cwd=|session_id=`：子代理类型预览。

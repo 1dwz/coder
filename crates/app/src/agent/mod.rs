@@ -9,7 +9,7 @@
 //! （allow_subagents=false）作为子代理执行入口，不暴露该工具——子代理不能再派生子代理。
 //!
 //! 集成的模块：
-//! - `prompt_render`：系统提示词模板渲染（替换 `{{env}}` / `{{project_context}}`，没写的段补在正文之后；模板在 `resources/prompt/**`）
+//! - `prompt_render`：system 装配（minijinja 模板 + 六个变量；内置正文见 `prompt_builtin`）
 //! - `system_prompt`：首轮 context user 消息构建（ContextBuilder：技能清单 / 工作区目录不存在提示）
 //! - `llm`：chat_stream_with_retry 流式调用（mpsc 事件流）+ chat_with_retry 摘要调用
 //! - `context`：上下文压缩（needs_compaction / compact / trim_hard_report / SUMMARY_PROMPT）
@@ -855,8 +855,8 @@ async fn run_exec(
     // 见 `execute_tool_round` 的同名参数：子代理类型自己的工具白名单（`None` = 不限制）。
     tool_limit: Option<Vec<String>>,
     model_override: Option<&str>,
-    // 子代理类型自己的**指令模板**（类型指令 = system 全文，缺失的段由 `prompt_render::fill` 补齐）；
-    // `None` = 按运行模式组装。
+    // 子代理类型自己的**角色指令**（它只换 system 模板里的 `role` 变量，规则 / 记忆 / 环境照常注入）；
+    // `None` = 用内置默认角色。
     system_override: Option<&str>,
 ) -> Option<String> {
     let session = match state.db.get_session(session_id) {
@@ -2960,19 +2960,17 @@ pub(crate) fn mcp_reconnect_tool_def() -> ToolSchema {
     }
 }
 
-/// 内置单系统模板（编译期内嵌）。项目级 `.coder/system.md` 存在时整份替换它。
-const BUILTIN_SYSTEM: &str = include_str!("../../resources/prompt/system.md");
+/// 内置 system 模板（编译期内嵌）：把角色 / 行为契约 / 工程事实 / 规则 / 记忆 / 环境编排成 system。
+const SYSTEM_TEMPLATE: &str = crate::prompt_builtin::SYSTEM_TEMPLATE;
 
 /// 组装系统提示词与首轮上下文，返回 `(system, context)`。
 ///
-/// - `system`：主 agent 的 system 全文。模板来源唯一：`.coder/system.md`（存在则整份替换）
-///   或内置 [`BUILTIN_SYSTEM`]；`.coder/append_system.md` 存在时追加在末尾。
-///   两份项目文件都**只作用于主 agent**（子代理走 [`build_system_prompt_with_override`]）。
+/// - `system`：主 agent 的 system 全文。各变量由 [`render_system`] 装配；
+///   角色可被 `.coder/system.md` / `.pi/system.md` 替换（**只换角色**，行为契约与规则照常注入）。
 /// - `context`：**首轮 user 消息**（可用技能清单 / lazy MCP / 命令清单 / 工作区不存在提示），
 ///   空串表示不发该消息。
 ///
-/// `model_identity` 是本轮**实际解析出的那份模型配置**的自述事实，进 `{{env}}`。
-/// `model_identity` 是本轮**实际解析出的那份模型配置**的自述事实，进 `{{env}}`。
+/// `model_identity` 是本轮**实际解析出的那份模型配置**的自述事实，进 `env` 变量。
 /// `touched` 是本会话「上下文里的文件」（见 [`touched_paths`]），只影响规则 `globs` 档位。
 pub async fn build_system_prompt(
     cwd: &str,
@@ -2983,36 +2981,39 @@ pub async fn build_system_prompt(
     touched: &[String],
 ) -> (String, String) {
     let ov = crate::identity::load(cwd);
-    let template = ov.base.unwrap_or_else(|| BUILTIN_SYSTEM.to_string());
-    let system = render_system(
-        cwd,
-        &template,
-        ov.append.as_deref(),
-        model_identity,
-        touched,
-    );
-    let context = build_initial_context(cwd, state, tool_limit, &template).await;
+    let role = ov
+        .role
+        .as_deref()
+        .unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
+    let system = render_system(cwd, role, ov.append.as_deref(), model_identity, touched);
+    let context = build_initial_context(cwd, state, tool_limit, role).await;
     (system, context)
 }
 
-/// 把模板渲染成 system 全文：替换 `{{env}}` / `{{project_context}}`，模板没写的段由
-/// [`crate::prompt_render::fill`] 补在正文之后；`append` 渲染后追加在**最后**。
+/// 把各变量渲染成 system 全文；`append` 渲染后追加在**最后**。
 ///
-/// 规则与记忆只读一次，base 与 append 共用同一份渲染上下文（两次读盘会得到两份可能漂移的快照）。
+/// 规则与记忆只读一次，base 与 append 共用同一份渲染结果（两次读盘会得到两份可能漂移的快照）。
 fn render_system(
     cwd: &str,
-    template: &str,
+    role_src: &str,
     append: Option<&str>,
     model_identity: Option<&crate::settings::ModelIdentity>,
     touched: &[String],
 ) -> String {
     let env = crate::prompt_render::env_text(cwd, model_identity);
-    let rules = crate::rules::collect(cwd);
-    let memory = crate::memory::collect(cwd);
-    let project_context = crate::rules::render_project_context(&rules, &memory, touched);
-    let mut out = crate::prompt_render::fill(template, &env, &project_context);
+    let rules = crate::rules::render_for_prompt(&crate::rules::collect(cwd), touched);
+    let memory = crate::rules::render_memory(&crate::memory::collect(cwd));
+    // 角色文件可能是用户写的模板片段（`{{ env }}` 之类）；内置角色是常量、不含模板语法，
+    // 走同一个入口不会改变结果。
+    let role = crate::prompt_render::render_fragment(
+        role_src,
+        &crate::prompt_render::SystemVars::with_builtins(role_src, &rules, &memory, &env),
+    );
+    let vars = crate::prompt_render::SystemVars::with_builtins(&role, &rules, &memory, &env);
+    let mut out = crate::prompt_render::render(SYSTEM_TEMPLATE, &vars);
     if let Some(extra) = append {
-        let extra = crate::prompt_render::fill_inline(extra, &env, &project_context);
+        // 追加段同样是模板片段：与角色文件同一契约。
+        let extra = crate::prompt_render::render_fragment(extra, &vars);
         if !extra.is_empty() {
             out = if out.is_empty() {
                 extra
@@ -3030,7 +3031,7 @@ fn render_system(
 /// `mcp_reconnect` / `use_command`），必须先确认它真的会下发——否则就是「提示词叫他调、
 /// 下发的 tools 里却没有」的自相矛盾。
 ///
-/// `instruction` 是本轮的**指令模板**（主系统模板或子代理类型模板，**未渲染**）：需要按
+/// `instruction` 是本轮的**角色指令**（主系统模板的 `role` 或子代理类型指令，**未渲染**）：需要按
 /// 「指令是否引用了某项能力」决定注入的段（如可用命令清单）以它为判据。
 ///
 /// **判据不能用渲染后的 system**：渲染结果里含 `{{project_context}}` 展开的 AGENTS.md
@@ -3107,14 +3108,11 @@ pub fn build_system_text(
     touched: &[String],
 ) -> String {
     let ov = crate::identity::load(cwd);
-    let template = ov.base.unwrap_or_else(|| BUILTIN_SYSTEM.to_string());
-    render_system(
-        cwd,
-        &template,
-        ov.append.as_deref(),
-        model_identity,
-        touched,
-    )
+    let role = ov
+        .role
+        .as_deref()
+        .unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
+    render_system(cwd, role, ov.append.as_deref(), model_identity, touched)
 }
 
 /// 本会话内「上下文里的文件」（相对工作区、正斜杠），供规则 `globs` 判定。
@@ -3134,17 +3132,18 @@ pub fn touched_paths(state: &AppState, session_id: &str, cwd: &str) -> Vec<Strin
     }
 }
 
-/// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它（**子代理类型自己的
-/// 指令模板**）作为 system 全文——类型指令即子代理的 system，不读主 agent 的
-/// `.coder/system.md` / `.coder/append_system.md`。
+/// 与 [`build_system_prompt`] 相同，但当 `system_override` 为 `Some` 时用它作为**角色变量**
+/// （子代理类型自己的指令）——类型指令就是子代理的角色，不读主 agent 的
+/// `.coder/system.md` / `.pi/system.md` / `.coder/append_system.md`。
+///
+/// 「只换角色」而不是「整份替换 system」：子代理同样需要规则 / 记忆 / 环境三段（它的工作
+/// 目录与主会话相同，规则当然适用）。旧实现让类型文件做整份 system，于是每个自定义类型都得
+/// 自己写一遍 `{{project_context}}`，写漏就静默丢掉全部项目规则。
 ///
 /// `tool_limit` 是该子代理类型自己的 `tools` 白名单（主任务传 `None`）：首轮上下文段的
 /// 工具门控与 system 渲染都按实际运行形态走，保证预览与真实下发一致。
 ///
 /// `touched` 是本会话「上下文里的文件」（见 [`touched_paths`]），只影响规则 `globs` 档位。
-///
-/// system 与 context **各自只装配一次**：不得先调 [`build_system_prompt`] 再丢弃其 system
-/// ——那会让 `rules::collect`（同步读盘）与内置 frontmatter 解析在每个子代理 run 上白跑一遍。
 pub async fn build_system_prompt_with_override(
     cwd: &str,
     state: &AppState,
@@ -3154,9 +3153,9 @@ pub async fn build_system_prompt_with_override(
     tool_limit: Option<&[String]>,
     touched: &[String],
 ) -> (String, String) {
-    let template = system_override.unwrap_or(BUILTIN_SYSTEM).to_string();
-    let system = render_system(cwd, &template, None, model_identity, touched);
-    let context = build_initial_context(cwd, state, tool_limit, &template).await;
+    let role = system_override.unwrap_or(crate::prompt_builtin::DEFAULT_ROLE);
+    let system = render_system(cwd, role, None, model_identity, touched);
+    let context = build_initial_context(cwd, state, tool_limit, role).await;
     (system, context)
 }
 

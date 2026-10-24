@@ -327,15 +327,22 @@ curl http://127.0.0.1:7610/api/settings
 **主 agent 只有一条 system 装配路径**（详见 §2.9）：
 
 ```
-system 消息 =
-├─ 模板        .coder/system.md（整份替换）或内置 crates/app/resources/prompt/system.md
-├─ 项目上下文  AGENTS.md（全文）+ 内置/全局/工作区规则 + 记忆索引
-├─ 环境段      工作目录 + OS/ARCH + 本轮模型事实
-└─ 追加段      .coder/append_system.md（最后一个非空段）
+system 消息 = 一份 minijinja 模板（prompt_builtin::SYSTEM_TEMPLATE）把下列变量编排而成
+├─ role                内置 DEFAULT_ROLE（身份）；可被 .coder/system.md（优先）或 .pi/system.md 替换
+├─ instructions        内置 DEFAULT_INSTRUCTIONS（行为契约：任务连续性 / 反惰性 / 注入防护 /
+│                       动作分级 / 工具获取 / 业务链路保真 / 凭据 / 完成判定 / 失败止损 /
+│                       跨会话记忆 / 交付质量）；不可覆盖
+├─ engineering_facts   ENGINEERING_FACTS（路径 / 端口 / 库名 / 编码口径 / 各载体生效方式）；不可覆盖
+├─ rules               AGENTS.md（全文）+ 全局规则 + 工作区规则
+├─ memory              记忆库介绍行（正文按需 read_file）
+└─ env                 工作目录 + OS/ARCH + 本轮模型事实
 ```
 
-子代理的 system 是它自己的类型指令（`.coder/agents/<名>.md` 或内置 `resources/prompt/agent/*.md`），
-不读主 agent 的两份项目文件。
+`.coder/append_system.md` 存在且非空时经同一套变量渲染后作为**最后一个非空段**追加。
+
+子代理用**同一份模板**：`role` 换成它自己的类型指令（`.coder/agents/<名>.yaml` 的 `instructions` 或内置
+`GENERAL_INSTRUCTIONS` / `EXPLORE_INSTRUCTIONS`），其余变量照旧——规则与记忆对子代理同样适用。
+子代理不读主 agent 的两份项目文件。
 
 
 - **首轮上下文段**（`ContextBuilder::build_context`，作为**首轮 user 消息**注入一次、落库
@@ -353,40 +360,45 @@ system 消息 =
   `kind='workspace_files'`，只在首轮注入一次），详见 §5.4。
 - `CONTEXT_BUDGET_CHARS = 0` 表示首轮动态上下文不做总字符裁剪。
 
-#### 1.4.1 内置系统指令（模板文件）
+#### 1.4.1 内置系统指令（代码常量）
 
-`crates/app/resources/` 下的**模板文件**是系统指令的**唯一来源**，`include_str!` 编译期内嵌：
+内置正文全部是 `crates/app/src/prompt_builtin.rs` 里的**常量**，没有 `.md` 载体、不落盘副本：
 
-| 文件 | 用途 |
+| 常量 | 用途 |
 | --- | --- |
-| `prompt/system.md` | 主 agent 的内置 system 模板（`.coder/system.md` 缺失时使用） |
-| `prompt/agent/{general,explore}.md` | 两个内置子代理类型的**提示词**（角色 + 类型专属规则） |
-| `rules/working-principles.md` | 内置规则：通用行事准则、动作安全与版本控制（`alwaysApply: true`，所有会话共享） |
-| `rules/engineering-facts.md` | 内置规则：工程事实现行值（`alwaysApply: true`，所有会话共享） |
-| `rules/tool-discipline.md` | 内置规则：跨工具调用纪律（`alwaysApply: true`） |
-| `rules/rule-maintenance.md` | 内置规则：规则与记忆维护纪律（`alwaysApply: true`） |
-| `rules/how-to-write-agent.md` | 内置规则：如何写子代理（仅 `description`，正文按需读取） |
+| `DEFAULT_ROLE` | 主 agent 的身份（项目可只替换这一段） |
+| `DEFAULT_INSTRUCTIONS` | 行为契约：任务连续性、反惰性、注入防护、动作分级、工具获取、业务链路保真、凭据、完成判定、失败止损、跨会话记忆、交付质量 |
+| `ENGINEERING_FACTS` | 工程事实现行值（路径 / 端口 / 库名 / 编码口径 / 各载体生效方式） |
+| `GENERAL_INSTRUCTIONS` / `EXPLORE_INSTRUCTIONS` | 两个内置子代理类型的角色指令 |
+| `SYSTEM_TEMPLATE` | 把上述变量编排成 system 的 minijinja 模板 |
 
-- **内置规则与工作区规则同一套 frontmatter**（Cursor 那三个字段：`alwaysApply` / `globs` /
-  `description`，详见 §5.4）：`alwaysApply: true` 的正文进系统提示词；没有 `globs` 且只需介绍行的，
-  正文由 `rules::materialize_builtin_rules` 在**启动时落盘**到 `<数据目录>/builtin-rules/*.md`
-  （幂等覆盖写），模型按提示词里给的路径 `read_file` 取全文。落盘副本**不承接用户修改**
-  （下次启动被覆盖回去）。
+内置正文**不参与规则层叠**、不与用户规则同名冲突、也不可通过文件覆盖（只能改代码）。
+单个工具的使用规则不在这些常量里，而在该工具的 `description`（随请求 `tools` 字段下发）。
 
-- **改文案 = 改模板文件**：`cargo` 跟踪该文件、改动自动触发重编，不存在「改了 md 忘了重建」。
+> 2026-10-23 之前它们是 `crates/app/resources/{prompt,rules}/*.md`，其中 `how-to-write-agent`
+> 一份正文不在提示词里、靠启动时落盘到 `<数据目录>/builtin-rules/` 供模型按路径读取。
+> 该目录与整套落盘/覆盖机制已删除（旧副本由启动时的 `paths::purge_legacy_builtin_rules` 清掉）。
+> 子代理写法指南现在直接写在 `GENERAL_INSTRUCTIONS` 与子代理定义文档里（见 §4 / `docs/USAGE-agents.md`）。
+
+- **改文案 = 改常量**：`cargo` 跟踪 `prompt_builtin.rs`，改动自动触发重编，不存在「改了 md 忘了重建」。
 - **工具专属规则下沉到工具 `description`**：`todo_write` / `finish_task` / `spawn_subagent` /
   `run_command` 等的专属纪律写在各自 `ToolDef.description`（随请求 `tools` 字段原生下发）。
-- 契约由测试守（`prompt_render.rs`）：内置模板与规则**非空、无反斜杠、无时间词**；
-  内置 `system.md` 含两个占位符；`空工作区默认system覆盖行为契约` 逐条钉住设计文档矩阵里的
-  行为锚点（漏落一条即红）。跨载体重复由 `frontend/src/instructionDedup.test.mjs` 守着
-  （内置提示词组内**有意不比较**——共享内容由内置规则承载）。
-- **共享部分只放内置规则**：通用行事准则、工程事实、跨工具纪律、规则/记忆维护纪律都在
-  `resources/rules/*.md`；主 agent 的 `system.md` 与子代理类型提示词只写**角色声明 + 专属规则**
-  （环境与项目上下文由宿主接在正文之后，不必手抄）。
+- 契约由测试守（`prompt_builtin::tests` / `prompt_render::tests`）：内置正文**非空、无反斜杠、
+  无时间词**；模板必须引用全部六个变量（漏一个 = 那段正文写了却不下发）；模板写坏时退回固定拼接；
+  空变量不留空行；身份段不得夹带行为契约（否则项目一写 `system.md` 就废掉整套约束）；
+  契约里不得出现本仓不存在的载体名（`.Pi/memory` / `INDEX.md`）。
+  跨载体重复由 `frontend/src/instructionDedup.test.mjs` 守着（从 `prompt_builtin.rs` 抽常量正文，
+  与工具 `description` / `AGENTS.md` / 工作区规则两两比最长**连续汉字**重合）——
+  **它不覆盖英文正文**：`DEFAULT_ROLE` / `DEFAULT_INSTRUCTIONS` 是英文，cjk 长度为 0，
+  其重复只能人工核对；该门禁另有一条用例把「几乎不含汉字却未登记 `LATIN_ONLY`」的载体点名。
+- **身份与契约分家**：`DEFAULT_ROLE` 只写「我是谁」；行为要求一律进 `DEFAULT_INSTRUCTIONS`。
+  客观事实（路径 / 端口 / 库名 / 编码口径）只进 `ENGINEERING_FACTS`，与行为要求不同层。
+  跨工具**调用形状**住在工作区规则 `.coder/rules/工具调用纪律.md`——它随项目走，
+  不是每个 agent 都必须一样。
 
-**指令来源只有一条路径**：主 agent = `.coder/system.md`（或内置 `system.md`）+ `.coder/append_system.md`
-+ 规则/记忆；子代理 = 类型指令。项目级要求写进 `AGENTS.md` 或 `.coder/rules/` 下的 `*.md`
-（需要正文每轮注入就标 `alwaysApply: true`）。
+**指令来源只有一条路径**：system = minijinja 模板把六个变量编排而成；项目能改的只有 `role`
+（`.coder/system.md` > `.pi/system.md`）与追加段（`.coder/append_system.md`）。
+项目级要求写进 `AGENTS.md` 或 `.coder/rules/` 下的 `*.md`（需要正文每轮注入就标 `alwaysApply: true`）。
 
 ---
 
@@ -781,24 +793,29 @@ N+1 在这里会直接变成 200 次取库锁。三条口径值得写死：
 
 ## 2.9 单系统提示词（`.coder/system.md` + `.coder/append_system.md`）
 
-主 agent **只有一条 system 装配路径**，不再有模式（mode）可选：
+主 agent **只有一条 system 装配路径**，不再有模式（mode）可选，也不再是「整份替换」：
 
-1. `.coder/system.md` 存在且非空 → **整份替换**内置模板 `crates/app/resources/prompt/system.md`；
-   不存在 / 空白 / 读失败 → 用内置模板。
-2. 模板经 `prompt_render::fill` 替换 `{{env}}` / `{{project_context}}`：写了占位符就按作者指定的位置出现，
-   没写的那两段由宿主补在正文之后。
-3. `.coder/append_system.md` 存在且非空 → 经 `prompt_render::fill_inline` 只做占位符替换，
-   然后作为**最后一个非空段**追加。它不会被补 `{{env}}` / `{{project_context}}`，因此不会把 append 挤到中间。
+1. system 由 minijinja 模板（`prompt_builtin::SYSTEM_TEMPLATE`）把六个变量编排而成，
+   清单见 §1.4。
+2. `.coder/system.md`（优先）或 `.pi/system.md` 存在且非空 → **只替换 `role` 变量**（身份）；
+   不存在 / 空白 / 读失败 → 用内置 `DEFAULT_ROLE`。**其余变量照常注入**——
+   行为契约 `DEFAULT_INSTRUCTIONS` 与工程事实 `ENGINEERING_FACTS` 不受项目文件影响。
+   两个候选同时存在时只看 `.coder/system.md`，另一个被忽略（日志会说明）。
+3. 角色文件与追加文件都是**模板片段**：里面写 `{{ env }}` 会把环境段嵌到该位置，
+   与内置模板用同一套变量（但片段渲染失败时按原文保留，不拖垄整个 system）。
+4. `.coder/append_system.md` 存在且非空 → 渲染后作为**最后一个非空段**追加。
 
-两份文件都**只作用于主 agent**。子代理的 system 是它自己的类型指令（见 §4），
-不读这两个文件；项目级要求仍可写进 `AGENTS.md` 或 `.coder/rules/`（由 `{{project_context}}` 注入）。
+两份文件都**只作用于主 agent**。子代理用同一份模板、换 `role` 为自己的类型指令（见 §4），
+不读这两个文件；项目级要求仍可写进 `AGENTS.md` 或 `.coder/rules/`（由 `rules` 变量注入）。
 
 边界：
 
-- 只认 `.coder/system.md` 与 `.coder/append_system.md` 两个名字。`.pi/system.md`、
+- 只认三个名字：`.coder/system.md`、`.pi/system.md`、`.coder/append_system.md`。
   `.coder/system_append.md`、数据目录下的 `system.md` / `system_append.md` **一律不读**。
 - 编码复用 `tools::encoding::decode_file_bytes`（GBK / UTF-16 自动归一）；二进制与空文件视为「没有」。
 - 正文不截断：写多少下发多少（长度只影响 token 账单）。
+- **`system.md` 写一段身份不会削弱行为约束**：契约与工程事实不在这个变量里。想加项目级
+  要求仍要写 `AGENTS.md` / `.coder/rules/`（需要每轮注入就标 `alwaysApply: true`）。
 - 旧客户端的 `mode` 字段非空 → **400**（文案说明模式已移除），不静默忽略。
 - 预览：`GET /api/prompt`（主 agent）与 `GET /api/prompt/preview?kind=agent&name=`（子代理类型），
   与真实运行同源。
@@ -1086,7 +1103,7 @@ F5 后才是卡片。现在三档归一，且 `kind='input'`（用户自己插�
 | `/api/autopilot` | POST | 创建任务并立即后台执行 |
 | `/api/autopilot` | GET | 最近 100 条任务列表（created_at 倒序） |
 | `/api/autopilot/:id` | GET | 单任务详情 |
-| `/api/autopilot/:id/cancel` | POST | 协作式取消（执行循环在尝试间隙轮询到后终止） |
+| `/api/autopilot/:id/cancel` | POST | 协作式取消：置 `cancelled` **并请求取消底层的 agent run**（`runs::request_cancel`）。响应 `{ok, task, run_cancelled}`——`run_cancelled=false` 表示没找到活跃 run，此时执行循环只能在**尝试间隙**响应，当前这次尝试会跑完 |
 
 ```bash
 # 提交任务（cwd 必须已存在）
@@ -1140,7 +1157,11 @@ CLI 模式跳过 HTTP 服务启动，同步等待任务执行到终态：
 
 ### 3.3 重试策略
 
-任务执行失败时自动重试，最多 **3 次**尝试，退避间隔 **5s / 15s / 45s**（等比 3 倍指数增长）；重试时会向 agent 输入追加「上次失败原因」帮助其调整策略。等待期间可被 cancel 接口取消（每 500ms 轮询一次）。进程重启时遗留的 `running` 任务会在启动时标记为 `failed`（`recover_stale`），避免僵尸任务。
+任务执行失败时自动重试，最多 **3 次**尝试（因此只产生 **2 次重试**），退避间隔 **5s / 15s**（退避表 `BACKOFF_SECS = [5, 15, 45]` 的第三档是「未来调大 `MAX_ATTEMPTS` 时的下一档」，当前常量下用不到；取档走 `backoff_secs()`，越界取最后一档而不是 panic）。重试时会向 agent 输入追加「上次失败原因」帮助其调整策略。等待期间可被 cancel 接口取消（每 500ms 轮询一次）。
+
+**启动恢复**（`recover_stale`）把遗留的 `pending` **与** `running` 任务一并标记为 `failed` 并补写结果文件。`pending` 必须一起收：`pending → running` 之间有个窗口（insert 提交 → 写 `running`），进程在那里被杀就会留下一行 `pending`，而它没有任何其他路径能推走（`execute_task` 只在创建时 spawn 一次，回收只删终态），结果是永久停在非终态且结果文件永不出现。
+
+**启动恢复只由服务模式执行**：`--unattended` 不走它。恢复的判据是「表里有 `pending`/`running` 行」这个**全局**状态，不是本进程自己的；在服务正跑的机器上跑一次 CLI 就会把在线实例正在跑的任务标成 failed。
 
 ---
 
@@ -1338,18 +1359,20 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/draft" -H "Content-Type: ap
 
 子任务有字段 `agent`（**子代理类型**，决定「哪种子代理」）。
 类型注册表见 `crates/app/src/agents.rs`：内置两类——`general`（通用，能读写与跑命令）、`explore`（只读快速定位），
-并支持 `.coder/agents/<类型名>.md`（工作区优先）与 `<数据目录>/agents/`（全局）自定义。文件用 frontmatter
-元数据 `name`/`description`/`when_to_use`/`tools`，正文即该类型的系统指令（规则注入与环境注入由宿主接在正文之后）。类型不存在时回落 `general` 并记 warn。
+并支持 `.coder/agents/<类型名>.yaml`（工作区优先）与 `<数据目录>/agents/`（全局）自定义。文件是 YAML
+五个字段 `name`/`description`/`when_to_use`/`tools`/`instructions`，`instructions` 即该类型的系统指令
+（规则注入与环境注入由宿主接在别处）；**未知键会报错并跳过整份文件**（`deny_unknown_fields`）。
+**只认 `.yaml`，不读 `.md`**。类型不存在时回落 `general` 并记 warn。
 类型的 `tools` 是**真门禁**：宿主按它裁剪该子代理的下发与执行集合。
 选型与两类分工详见 `docs/USAGE-agents.md`。
 
-**类型定义可增删改**（设置页「子代理」分区，与手写 `*.md` 等价）：
+**类型定义可增删改**（设置页「子代理」分区，与手写 `*.yaml` 等价）：
 
 | 端点 | 说明 |
 | --- | --- |
 | `GET /api/agents?cwd=\|session_id=` | 全部类型（内置 + 全局 + 项目级）。每项含 `name`/`description`/`when_to_use`/`tools`/`builtin`/`source`/`file`/`origin`/`has_instructions` **与 `instructions` 正文**。另带 `shadowed` 数组（**被忽略的定义文件**，见下） |
 | `GET /api/agents/:name?cwd=` | 单个类型完整定义。未知 → **404** |
-| `PUT /api/agents/:name` | `{cwd?, scope?, description?, when_to_use?, tools?, instructions?}` → 写 `<scope 目录>/<name>.md`（`scope` 缺省 `project`；`"global"` = 数据目录 `agents/`，不要求 cwd）。先写 `.md.tmp` 再 rename（原子）。正文**不设长度上限**（原样写入、不截断）；**正文为空 → 400**（空正文的定义读回时会被解析侧跳过）；**内置名 → 400 且不落盘** |
+| `PUT /api/agents/:name` | `{cwd?, scope?, description?, when_to_use?, tools?, instructions?}` → 写 `<scope 目录>/<name>.yaml`（`scope` 缺省 `project`；`"global"` = 数据目录 `agents/`，不要求 cwd）。先写 `.yaml.tmp` 再 rename（原子）。正文**不设长度上限**（原样写入、不截断）；**正文为空 → 400**（空正文的定义读回时会被解析侧跳过）；**内置名 → 400 且不落盘** |
 | `DELETE /api/agents/:name?cwd=&scope=` | 删**该层**文件（无文件 → 404）。`scope=global` **不需要 cwd**（全局层不依赖工作区；项目级才需要 cwd 或 session_id）。子代理的内置类型**不可被文件覆盖**（`scan_dir` 先去重），因此**没有**「回落到下一层」 |
 | `GET /api/agents/:name/effective?cwd=\|session_id=` | **生效工具预览（只读）**：派给它一个任务时它实际能调用哪些工具、被哪一层拦下。返回 `subject:"agent"`、`declared_tools`、`unrestricted`，并如实回显前提 `depth` / `max_depth` / `allow_subagents` / `goal_active`。未知类型 → **404** |
 
@@ -1357,7 +1380,7 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/draft" -H "Content-Type: ap
 每项含 `file` / `name` / `winner`（`builtin` 或赢家层级）/ `reason`（人读原因，**界面直接用它**）
 / `scope`（`project` \| `global`，**由后台给出**，界面据此精确删除那一层的文件、**不按路径反推**，
 反推的后果是删错层）。
-典型情形是手写一份 `.coder/agents/general.md`——子代理的内置类型不可被覆盖，
+典型情形是手写一份 `.coder/agents/general.yaml`——子代理的内置类型不可被覆盖，
 那个文件会被完全忽略。**必须如实下发**：不报的话用户改了文件只看到「一点变化都没有」，
 既不知道原因也不知道该删它（日志里的 warn 用户看不到）。设置页「子代理」分区把它渲染成告警块。
 
@@ -1371,7 +1394,7 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/draft" -H "Content-Type: ap
     又要求用 `finish_task` 交付，模型只能在正文里写「本类型白名单只有……因此把结论写在这里」。
 - `tools` 的**写法**支持 `mcp__<server>__*` / `ex__<plugin>__*` 前缀通配；
   它是子代理类型唯一的能力白名单。
-- **内置类型只读**：`PUT /api/agents/general`（`explore` 同样）→ 400。手写 `<内置名>.md` 也**不会**生效
+- **内置类型只读**：`PUT /api/agents/general`（`explore` 同样）→ 400。手写 `<内置名>.yaml` 也**不会**生效
   （内置永远排在扫描结果之前）。
 - 类型名会变成文件名，因此只允许字母数字与 `-` `_` `.`（≤64 字节），且**不得以 `.` 开头**
   （`scan_dir` 跳过点开头的文件，允许保存就等于允许一次「保存成功但清单里没有」的静默失败）；
@@ -1382,12 +1405,19 @@ curl -X POST "http://127.0.0.1:7610/api/runs/<runId>/draft" -H "Content-Type: ap
   内置名 → 拦（后端 400，不可改写）；**目标作用域**已有同名 → 拦（保存会整份覆盖它）；
   **另一层**已有同名 → 不拦，只提示（那是合法的本层新建：项目级优先）。
   旧实现拿全量清单查重、把跨层同名也拦了，并且对内置名给了「会覆盖同层同名文件」的错误说法。
-- **与设置页其他分区共用同一套编辑骨架**（`frontend/src/settingsSplit.jsx`、
-  `frontend/src/settingsScope.jsx`、`frontend/src/scopeGroups.js`）：列表同样只有`自定义`与
-  `内置 · 只读`两节，项目级 / 全局只作行内小徽标；点编辑进单栏编辑页（左上角返回 + 定义名）。
-  子代理字段依次为 `一句话职责` / `何时选用` / `工具白名单` / `系统提示词`（同样只写角色定义）；白名单默认显示摘要，
-  点开才列工具，生效预览在页底默认折叠。项目级 / 全局只在新建时选择，已有定义的保存与删除
-  恒作用在它自己的层。列表有纯前端筛选与行内删除二次确认，内置条目两个按钮禁用。
+- **设置页形态是单页滚动表单**（2026-10-24）：顶部一个定义下拉 + 两个动作图标
+  （`＋` 新建 / `✕` 删除），下面是竖排分区 `角色定义` / `简短描述` / `使用场景` /
+  `可用功能` / `模型`，再往下是保存条，页底两块默认折叠的预览（`生效工具预览`、`预览系统提示词`）。
+  没有列表页与编辑页两步：一次只配一个东西时不需要导航，而列表页在一屏里只贡献
+  「选哪一条」这一个信息——那正好是一个下拉能表达的。
+  项目级 / 全局只在新建区选择，已有定义的保存与删除恒作用在它自己的层；
+  内置类型只读（三个输入控件 `readOnly`，删除图标禁用）。
+  选中态按 `(层, 名字)` 寻址（两层同名是合法用法），工具白名单默认收成摘要条。
+  **新建草稿有独立身份**（2026-10-25 修）：点「新建」后不必先落盘——界面上会出现一整张可填的
+  表单（下拉里标着「未保存」），填完点「新建类型」才写入 `<层>/<类型名>.yaml`。
+  表单按「有草稿」渲染而不是「清单里选得到」，因此新建在任何时候都能出得来。
+  两块预览按**已保存**的定义计算，草稿阶段点「刷新」会提示先保存。
+  `frontend/src/settingsScope.jsx` / `frontend/src/scopeGroups.js` 仍是层呈现与分节判据的共享件。
   细则见上面「设置页「子代理」分区」。
 
 ### 4.1 设计说明
@@ -1621,7 +1651,7 @@ curl "http://127.0.0.1:7610/api/rules?cwd=D:/proj"
 <工作区>/.coder/commands/*.md     项目级（最高优先）
 ```
 
-文件格式（与技能 / 子代理同一套 frontmatter 解析）：
+文件格式（与技能 / 规则同一套 frontmatter 解析）：
 
 ```markdown
 ---
@@ -1646,7 +1676,7 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 ### 5.4 规则生效方式（Cursor 四档）与目录清单
 
-规则按层叠顺序，全部经 `rules::render_for_prompt` 进 `{{project_context}}`。
+规则按层叠顺序（全局 < 工作区），全部经 `rules::render_for_prompt` 进 system 模板的 `rules` 变量。
 生效方式**完全沿用 Cursor 的三字段交互表**（判定唯一实现在 `rules::Rule::apply`）：
 
 | `alwaysApply` | `description` | `globs` | 档位 | `apply` 值 | 行为 |
@@ -1685,8 +1715,8 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 工作区根**一层**条目名（目录带尾随 `/`），只给名称不给大小/时间，上限 `MAX_ROOT_ITEMS` = 200 条；
 目录不存在/不可读 → 清单为空 → 不注入（该场景另有「工作区目录不存在」段说明）。
 
-**记忆索引住在 system（§5.6），不在首轮上下文**：`rules::render_project_context` 在规则之后
-追加 `## 记忆库`（只列介绍行）。原首轮上下文的「工作区记忆」段**仍不得加回**——两者载体不同，
+**记忆索引住在 system（§5.6），不在首轮上下文**：`rules::render_memory` 的产物进 system 模板的
+`memory` 变量（与 `rules` 并列，位置由模板定）。原首轮上下文的「工作区记忆」段**仍不得加回**——两者载体不同，
 别混（见 `.coder/rules/系统指令构建.md`）。
 
 ---
@@ -1703,9 +1733,13 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 模式容器层已随模式系统删除；需要跨会话稳定的事实请写全局层。
 
-**注入什么**：只注入**介绍行**（名称 + 描述 + 路径），正文一律按需 `read_file`
+**注入什么**：只注入**介绍行**（名称 + 描述 + 正文开头一段 + 路径），正文一律按需 `read_file`
 （与规则里无 `globs` 且非 `alwaysApply` 的那两档同一思想）。因此记忆条数增长不会线性吃掉上下文预算，
-而模型仍知道「库里有什么、该读哪一个」。**装配单点**是 `rules::render_project_context`。
+而模型仍知道「库里有什么、该读哪一个」。**装配单点**是 `rules::render_memory`。
+
+介绍行带**正文首段摘要**（`MAX_MEMORY_SUMMARY_CHARS` = 80 字；frontmatter `summary` 可手控）：
+只有「名称 + 一句话」时，模型为了确认内容会一次 `read_file` 五六条，读回来的大部分无关；
+80 字开头把选择成本降一个量级，同时不至于让索引自己长成正文。
 
 介绍行**按层分组**：每个在场层先给一次目录（`### 工作区（<目录>）`），条目只写
 「名称: 描述（文件名）」，相对该目录解析。这样同一层的 55 条不再各重复一遍绝对路径
@@ -1714,15 +1748,18 @@ when: 用户提出新功能或行为变更时…   # **触发条件**：模型�
 
 **收录范围**：只收顶层的 `*.md` / `*.txt`（跳过子目录与 `.` 开头的隐藏文件），
 因此各层的 `archive/` 天然不入索引。名称取 frontmatter `name`（缺省用文件名去扩展名），
-描述取 `description`（缺省用正文首行）。
+描述取 `description`（缺省用正文首行），摘要取 `summary`（缺省取正文首段，跳过 markdown 标题行）。
 
-**上限**（`crates/app/src/memory.rs`）：条数 `MAX_MEMORY_ITEMS` = 60（超出整条丢弃并 warn）；
-名称 `MAX_MEMORY_NAME_CHARS` = 80 字符；描述 `MAX_MEMORY_DESC_CHARS` = 120 字符。
+**上限**（`crates/app/src/memory.rs`）：条数 `MAX_MEMORY_ITEMS` = 60；名称 `MAX_MEMORY_NAME_CHARS` = 80；
+描述 `MAX_MEMORY_DESC_CHARS` = 120；摘要 `MAX_MEMORY_SUMMARY_CHARS` = 80。
+超上限**不是按目录遍历顺序截断**：按「层优先级 > 文件新鲜度」评分取前 60 条，再按名称排序输出
+（输出必须逐字节稳定，否则每次跑都抖一下上游前缀缓存）。
 二进制与读取失败逐条跳过，非 UTF-8 编码（GBK 等）经 `encoding::decode_file_bytes` 正确转码，
 绝不阻塞任务。
 
 **生效方式**：每次组装 system 时重新读取（每个 run 一次），改完**下一个 run** 生效，不必重启。
 新增一条记忆不必登记到任何清单——放一个 `*.md` 进去即出现在 `## 记忆库` 段。
+写不写 frontmatter 都能用：不写就看正文首行当描述、首段当摘要。
 
 ---
 
@@ -1992,7 +2029,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 <数据目录>/mcp.json     MCP server 全局配置
 <数据目录>/plugins.json HTTP 工具插件配置
 <数据目录>/skills/      技能目录（每个技能一个子目录，含 SKILL.md）
-<数据目录>/agents/      全局子代理类型（每个类型一个 <类型名>.md）
+<数据目录>/agents/      全局子代理类型（每个类型一个 <类型名>.yaml）
 <数据目录>/autopilot/   无人值守结果落盘
 ```
 
@@ -2007,8 +2044,7 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 解析优先级：`CODER_DATA_DIR` 环境变量（非空即用，最高优先）→ 平台默认：Windows `%APPDATA%\coder`（Roaming，`APPDATA` 缺失时回落 `~/.coder`）/ 类 Unix `$XDG_DATA_HOME/coder`（未设置则 `~/.local/share/coder`）。
 
-> 系统指令固定文案是 `crates/app/resources/prompt/**` 与 `crates/app/resources/rules/**` 的模板文件
-> （`include_str!` 编译期内嵌，见 §1.4.1）。
+> 系统指令固定文案是 `crates/app/src/prompt_builtin.rs` 的常量（见 §1.4.1）。
 > 技能（Skills）无工作区级目录，仅全局 + 可经 `skills_dir` 覆盖。
 
 示例：
@@ -2063,7 +2099,7 @@ pwsh ./build.ps1 -SkipFrontend   # 前端源码未改动时（需已有 frontend
 | 无人值守任务 failed：「LLM 未配置…」 | 先完成 LLM 配置再提交任务 |
 | 日志出现「自动压缩失败，降级为硬裁剪」 | 摘要调用失败（网络/额度），已自动降级，无需处理但建议检查模型可用性 |
 | 日志出现「强制压缩后重试」 | 触发溢出自恢复（2.3），上下文超窗口 |
-| 任务一直 running | 先看 `GET /api/health` 的 `uptime_secs`：进程刚起说明发生过重启。**主会话任务重启后由 `recover_runs` 自动续跑**（不会停在 running）；只有**无人值守任务**重启后会被 `recover_stale` 标为 failed，子代理遗留记录同理。查日志与 `GET /api/autopilot/:id` |
+| 任务一直 running | 先看 `GET /api/health` 的 `uptime_secs`：进程刚起说明发生过重启。**主会话任务重启后由 `recover_runs` 自动续跑**（不会停在 running）；只有**无人值守任务**重启后会被 `recover_stale` 标为 failed（`pending` 与 `running` 都收，并补写结果文件），子代理遗留记录同理。查日志与 `GET /api/autopilot/:id` |
 | 改了 `.coder/system.md` / `.coder/append_system.md` / `mcp.json` / `plugins.json` 不生效 | `mcp.json` / `plugins.json` 都是热重载（指纹周期任务，约 5 秒一轮）。两份 system 文件在**每轮**装配时读取，下一轮即生效；但首轮 system 已落库的部分不会改写历史。先确认改的是**该会话自己工作区**的那份，再确认文件是 UTF-8 无 BOM（带 BOM/UTF-16 会被丢弃） |
 | 子代理任务 failed：「subagent runner 未注册」 | 启动流程被绕过（正常经 main 启动必然注册）；检查启动日志 |
 | 子代理运行记录查询 404 | run_id 是否正确；进程重启后遗留 running 记录会被标记 failed（非丢失） |

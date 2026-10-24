@@ -62,14 +62,14 @@ async fn 子代理按自己的类型拿工具白名单而非父模式() {
     let agents_dir = dir.join(".coder/agents");
     std::fs::create_dir_all(&agents_dir).unwrap();
     std::fs::write(
-        agents_dir.join("reader.md"),
-        "---\nname: reader\ndescription: 只读阅读\ntools: [read_file, list_dir]\n---\n你只读。\n",
+        agents_dir.join("reader.yaml"),
+        "name: reader\ndescription: 只读阅读\ntools: [read_file, list_dir]\ninstructions: 你只读。\n",
     )
     .unwrap();
     // 一个「什么都不限制」的类型做对照
     std::fs::write(
-        agents_dir.join("free.md"),
-        "---\nname: free\ndescription: 不受限\ntools: []\n---\n你随意。\n",
+        agents_dir.join("free.yaml"),
+        "name: free\ndescription: 不受限\ninstructions: 你随意。\n",
     )
     .unwrap();
 
@@ -446,8 +446,8 @@ async fn 白名单不含finish_task时子代理仍能收尾() {
     let agents_dir = dir.join(".coder/agents");
     std::fs::create_dir_all(&agents_dir).unwrap();
     std::fs::write(
-        agents_dir.join("reader.md"),
-        "---\nname: reader\ndescription: 只读\ntools: [read_file, list_dir]\n---\n你只读。\n",
+        agents_dir.join("reader.yaml"),
+        "name: reader\ndescription: 只读\ntools: [read_file, list_dir]\ninstructions: 你只读。\n",
     )
     .unwrap();
     // runner 原样转发 tools，并返回正文（模拟「子代理只说话、不调工具」）

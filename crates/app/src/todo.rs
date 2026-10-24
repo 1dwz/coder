@@ -20,10 +20,14 @@ pub fn tool_def() -> common::ToolDef {
     common::ToolDef {
         name: TOOL_NAME.into(),
         description:
-            "维护本任务的待办清单（覆盖式）。todos 是一份完整清单：每次调用都用它整份替换上一份，\
-                      不要只发改动项。status 取 pending / in_progress / completed / cancelled，\
-                      同一时刻只保留一个 in_progress。多步任务先建清单再动手，每完成一项就更新；\
-                      一步就能办完的事不要建。"
+            "维护本任务的待办清单（覆盖式）。\
+             多步任务必须用它记账：**三步及以上的任务开工前先建清单再动手**，每完成一项立刻更新，\
+             不要在脑子里记进度，也不要只对用户口头描述计划。\
+             todos 是一份完整清单：每次调用都用它整份替换上一份，不要只发改动项（否则已完成的项会被当成删掉）。\
+             status 取 pending / in_progress / completed / cancelled，\
+             同一时刻只保留一个 in_progress。\
+             一步就能办完的事不要建；调用 finish_task 之前先清掉清单里未完成的项（做完的标 completed，\
+             确实不做的标 cancelled 并在正文里说明原因）。"
                 .into(),
         parameters: params_object(&[(
             "todos",
@@ -102,6 +106,24 @@ mod tests {
         for needle in ["整份替换", "in_progress", "不要建"] {
             assert!(d.description.contains(needle), "描述缺少: {needle}");
         }
+    }
+
+    /// 「多步任务必须用清单」是硬要求，不能只写「先建清单再动手」这种嘱咐。
+    ///
+    /// 反向对照：把 description 里的「必须」改成「建议」，本用例即红。
+    #[test]
+    fn 描述要求多步任务必须建清单() {
+        let d = tool_def().description;
+        for needle in ["必须", "三步及以上", "开工前", "finish_task"] {
+            assert!(
+                d.contains(needle),
+                "todo_write 说明必须含「{needle}」——多步任务不建清单就是没执行本要求\n{d}"
+            );
+        }
+        assert!(
+            !d.contains("建议"),
+            "不得退化成建议口吻（模型会把它当可选）: {d}"
+        );
     }
 
     #[test]

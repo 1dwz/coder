@@ -281,6 +281,13 @@ const TERMINAL_TASKS_KEEP: i64 = 100;
 /// 对应 DB 行因任何原因不存在（写入后进程被杀、库回滚等），仅按行驱动的回收永远
 /// 扫不到该文件——目录大小会无界增长。兜底窗口与落盘文件同口径（24h）。
 pub fn retain_terminal_db(db: &Db) -> usize {
+    // **顺序：先取将被删的 id、再删行、最后删文件。**
+    //
+    // 反向操作（先删文件再删行）看似更安全，但 `prune_terminal_tasks` 本来就是「取 id + 删行」
+    // 两件事，任一块都可能失败；而这里真正的保障是下面那个**目录 mtime 兜底扫描**：
+    // 无论哪一步先、哪一步失败，只要文件还在目录里，下一轮维护就会按 mtime 回收它。
+    // 旧注释声称「先删文件再删行」，与代码相反——注释错了就要改注释，不能留一条
+    // 描述不存在行为的说明（接手者会照它去改成真正危险的那个顺序）。
     let ids = match db.lock().and_then(|conn| prune_terminal_tasks(&conn)) {
         Ok(v) => v,
         Err(e) => {
@@ -289,15 +296,20 @@ pub fn retain_terminal_db(db: &Db) -> usize {
         }
     };
     let dir = data_dir().join("autopilot");
-    // 先删文件再删行：若中途失败，下次维护仍能凭行重新定位文件（反之文件成孤儿无引用）。
+    let mut files = 0usize;
     for id in &ids {
-        let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
+        if std::fs::remove_file(dir.join(format!("{id}.json"))).is_ok() {
+            files += 1;
+        }
     }
     let orphans = prune_orphan_result_files(&dir, ORPHAN_RESULT_KEEP_SECS);
     if !ids.is_empty() || orphans > 0 {
+        // 读数必须是真的：`rows` 是删掉的任务行，`files` 是**确实删掉**的结果文件。
+        // 旧实现把 `files = ids.len()` 写进去，一个文件都没删掉时日志仍报「删了 N 个文件」——
+        // 那是一条编造的读数，与 7x24「故障可观测」相反。
         tracing::info!(
             rows = ids.len(),
-            files = ids.len(),
+            files,
             orphans,
             "周期维护：回收过期 autopilot 任务"
         );
@@ -399,19 +411,65 @@ pub fn terminal_task_count(db: &Db) -> Option<i64> {
         .ok()
 }
 
-/// 启动恢复：把上次进程中断遗留的 running 任务标记为 failed，避免僵尸任务。
+/// 启动恢复：把上次进程中断遗留的 `running` 与 `pending` 任务标记为 failed，避免僵尸任务。
+///
+/// **必须同时收 `pending`**：`pending → running` 之间有一个窗口（insert 提交 → 写 running），
+/// 进程在这个窗口被杀就会留下一行 `pending`。而 `pending` 没有任何其他路径能推走它：
+/// `execute_task` 只在 `create_task` 里 spawn 一次（重启后无人重派），`prune_terminal_tasks`
+/// 只删终态。于是它永久停在非终态：列表里与「排队中」不可区分，而 `finalize_task` 未执行
+/// → 结果文件永不出现（违反 [`write_result_file`] 的「所有终态必写」契约）。
+/// 同仓的 `subagent::recover_stale` 已踩过同一个坑并修成 `IN ('pending','running')`。
+///
+/// 恢复后**必须补写结果文件**：轮询方按 `<数据目录>/autopilot/<id>.json` 消费，只改 DB 不写
+/// 文件时它依旧永久阻塞——这正是本函数要避免的那种「看起来收尾了、其实没有」。
 pub async fn recover_stale(state: SharedState) {
+    // 先取「将被恢复」的 id：结果文件要按行完整写（只写 id 不够，payload 含 status/error）。
+    // 读 id 而不手拼整行：表字段与 [`Task`] 的对应关系只在 `db_get_task` 一处维护，
+    // 在这里再拼一遍就是第二份口径（改字段时必有一处漏改）。
+    let ids: Vec<String> = match state.db.lock().and_then(|conn| {
+        let mut stmt =
+            conn.prepare("SELECT id FROM autopilot_tasks WHERE status IN ('pending','running')")?;
+        let v = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, anyhow::Error>(v)
+    }) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("autopilot 启动恢复失败（读取）: {e:#}");
+            return;
+        }
+    };
+    if ids.is_empty() {
+        return;
+    }
     let n = state.db.lock().and_then(|conn| {
         conn.execute(
-            "UPDATE autopilot_tasks SET status='failed', error='进程重启中断', updated_at=?1 WHERE status='running'",
+            "UPDATE autopilot_tasks SET status='failed', error='进程重启中断', updated_at=?1 \
+             WHERE status IN ('pending','running')",
             rusqlite::params![crate::clock::now_rfc3339()],
         )
         .map_err(anyhow::Error::from)
     });
     match n {
-        Ok(0) => {}
         Ok(n) => {
-            tracing::warn!("autopilot 启动恢复：{n} 个 running 任务标记为 failed（进程重启中断）")
+            tracing::warn!(
+                "autopilot 启动恢复：{n} 个 pending/running 任务标记为 failed（进程重启中断）"
+            );
+            // 补写结果文件（先回读刚改过的行，拿到权威的 status/error）：
+            // 轮询方靠它离开阻塞。失败只 warn——不能因此让启动失败。
+            let mut written = 0usize;
+            for id in &ids {
+                if let Ok(Some(task)) = db_get_task(&state.db, id) {
+                    if write_result_file(&task).is_ok() {
+                        written += 1;
+                    }
+                }
+            }
+            tracing::warn!(
+                "autopilot 启动恢复：已为 {written}/{} 个任务补写结果文件",
+                ids.len()
+            );
         }
         Err(e) => tracing::error!("autopilot 启动恢复失败: {e:#}"),
     }
@@ -474,10 +532,25 @@ fn finalize_task(
 // 执行闭环（重试 + 退避 + 协作式取消）
 // ---------------------------------------------------------------------------
 
-/// 最大尝试次数（含首次）。重试退避取 5s/15s/45s：固定表驱动，等比 3 倍指数增长。
+/// 最大尝试次数（含首次）。因此**只会产生 MAX_ATTEMPTS-1 = 2 次重试**，
+/// 退避表只能用到前两个元素（见 [`backoff_secs`]）。
 const MAX_ATTEMPTS: u32 = 3;
-/// 退避表：第 attempt 次失败后、下次重试前的等待秒数（下标 attempt-1）。
+/// 退避表：第 attempt 次失败后、下次重试前的等待秒数（下标 attempt-1），等比 3 倍。
+///
+/// 长度为 `MAX_ATTEMPTS` 而实际只用得到前 `MAX_ATTEMPTS-1` 项：最后一项是**未来调大
+/// MAX_ATTEMPTS 时**的下一档，不写它就得同时改两处。旧注释（「取 5s/15s/45s」）与实际
+/// 行为不符，45s 那一档在当前常量下永远用不到。
 const BACKOFF_SECS: [u64; 3] = [5, 15, 45];
+
+/// 第 `attempt` 次失败后的退避秒数（`attempt` 从 1 起）。
+///
+/// 单独一个函数是为了**让越界不可能**：直接 `BACKOFF_SECS[attempt-1]` 在调大
+/// `MAX_ATTEMPTS` 而不扩表时就是 panic（后台任务 panic 会被 `execute_task` 兜住记成 failed，
+/// 但本进程不该靠那个兜底）。超出表长时取最后一档。
+fn backoff_secs(attempt: u32) -> u64 {
+    let idx = (attempt.saturating_sub(1) as usize).min(BACKOFF_SECS.len() - 1);
+    BACKOFF_SECS[idx]
+}
 
 /// 任务是否已被请求取消（协作式：执行循环在尝试间隙轮询）。
 fn is_cancelled(db: &Db, task_id: &str) -> bool {
@@ -606,7 +679,7 @@ async fn run_with_retry(state: SharedState, mut task: Task) -> Task {
 
         // 还有重试机会 → 退避等待（期间可被取消）
         if attempt < MAX_ATTEMPTS {
-            let secs = BACKOFF_SECS[(attempt - 1) as usize];
+            let secs = backoff_secs(attempt);
             tracing::info!("任务 {} 将在 {secs}s 后重试", task.id);
             if backoff_with_cancel(&state.db, &task.id, secs).await {
                 tracing::info!("任务 {} 已取消（重试等待期间）", task.id);
@@ -674,8 +747,23 @@ async fn execute_task_inner(state: SharedState, task_id: String) {
             return;
         }
     };
-    // 防重复执行：仅 pending 任务可进入执行闭环
+    // 防重复执行：仅 pending 任务可进入执行闭环。
+    //
+    // 这里**不能直接 return**：`create_task` 先 spawn 再返回 JSON，客户端可在那之后立刻取消，
+    // 此时任务已是 `cancelled`。直接 return 会绕过 [`finalize_task`]，于是 DB 是终态而
+    // 结果文件永不出现（轮询方永久阻塞）——与 [`write_result_file`] 的「所有终态必写」相反。
+    // 取消的那一份交给 `finalize_task` 走一遍：它会幂等地重写终态并补文件。
     if task.status != TaskStatus::Pending {
+        if task.status == TaskStatus::Cancelled {
+            tracing::info!("autopilot 任务 {task_id} 在执行前已被取消，补写终态与结果文件");
+            finalize_task(
+                &state,
+                task,
+                TaskStatus::Cancelled,
+                Some("任务在执行前被取消".to_string()),
+            );
+            return;
+        }
         tracing::warn!(
             "autopilot 任务 {task_id} 状态为 {}，跳过执行",
             task.status.as_str()
@@ -805,8 +893,28 @@ async fn cancel_task(State(state): State<SharedState>, AxumPath(id): AxumPath<St
     if let Err(e) = db_save_task(&state.db, &task) {
         return internal_error("cancel_task_save", &e);
     }
-    tracing::info!("autopilot 任务 {id} 已标记为 cancelled（等待执行循环响应）");
-    Json(task).into_response()
+    // 把取消**透传给真正的 agent run**：只改任务状态时，端点已回「已取消」而 agent 仍在
+    // 改工作区，且它最终写回的结果会在 cancelled 之后——用户看到「取消了但文件还是被改了」。
+    // 与 subagent 的取消端点同一手法（`runs.request_cancel`）：先置 DB（协作式检查靠它）
+    // 再请求取消，不依赖两者顺序——取消信号是幂等的。
+    let mut run_cancelled = false;
+    if let Some(sid) = task.session_id.as_deref() {
+        if let Some(active) = state.runs.active_run_for_session(sid) {
+            run_cancelled = state.runs.request_cancel(&active);
+        }
+    }
+    tracing::info!(
+        run_cancelled,
+        "autopilot 任务 {id} 已标记为 cancelled（等待执行循环响应）"
+    );
+    Json(serde_json::json!({
+        "ok": true,
+        "task": task,
+        // 是否真的找到并打断了底层 run：为 false 时执行循环只能在**尝试间隙**响应，
+        // 当前这次尝试会跑完。如实回显，不让调用方以为「立即停了」。
+        "run_cancelled": run_cancelled,
+    }))
+    .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -819,24 +927,51 @@ async fn cancel_task(State(state): State<SharedState>, AxumPath(id): AxumPath<St
 /// panic 隔离与 [`execute_task`] 同理由：CLI 是「跑一次就退出」的形态，若执行 panic，
 /// `run_with_retry` 的终态收尾会被跳过，任务行停在 running 且不写结果文件——外部脚本
 /// 按结果文件轮询时会永久阻塞。这里兜住后统一按失败返回退出码 1。
+///
+/// 兜住 panic 必须**同时**把任务推到终态并写结果文件（与 `execute_task` 同一口径）：
+/// 只 eprintln + 返回 1 时，任务行仍是 running、结果文件仍不存在，而这个进程马上就要退出——
+/// 下一次启动才会由 [`recover_stale`] 收尾，中间那段时间轮询方一直阻塞。
 pub async fn run_headless(state: SharedState, cwd: String, input: String) -> i32 {
+    // 任务 id 在 inner 里生成，panic 时拿不到它；改在外部持有，兜底分支才能定位到那一行。
+    let task_id = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let tid = task_id.clone();
     let st = state.clone();
     use futures_util::FutureExt as _;
-    match std::panic::AssertUnwindSafe(run_headless_inner(st, cwd, input))
+    let res = std::panic::AssertUnwindSafe(run_headless_inner(st, cwd, input, task_id.clone()))
         .catch_unwind()
-        .await
-    {
+        .await;
+    match res {
         Ok(code) => code,
         Err(panic) => {
             let reason = crate::agent::panic_message(&panic);
             tracing::error!("headless 执行 panic: {reason}");
             eprintln!("错误: 执行过程中发生内部错误（panic）: {reason}");
+            let id = tid.lock().ok().and_then(|g| g.clone());
+            if let Some(id) = id {
+                match db_get_task(&state.db, &id) {
+                    Ok(Some(task)) if !task.status.is_terminal() => {
+                        finalize_task(
+                            &state,
+                            task,
+                            TaskStatus::Failed,
+                            Some(format!("任务执行内部错误（panic）: {reason}")),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::error!("headless panic 收尾时读取任务失败: {e:#}"),
+                }
+            }
             1
         }
     }
 }
 
-async fn run_headless_inner(state: SharedState, cwd: String, input: String) -> i32 {
+async fn run_headless_inner(
+    state: SharedState,
+    cwd: String,
+    input: String,
+    task_id: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+) -> i32 {
     let cwd = cwd.trim().to_string();
     let input = input.trim().to_string();
     if cwd.is_empty() || input.is_empty() {
@@ -856,6 +991,10 @@ async fn run_headless_inner(state: SharedState, cwd: String, input: String) -> i
     if let Err(e) = ensure_schema(&state.db).and_then(|_| db_insert_task(&state.db, &task)) {
         eprintln!("错误: 任务创建失败: {e:#}");
         return 1;
+    }
+    // 落库成功后才登记 id：panic 兜底分支据此定位任务行。
+    if let Ok(mut g) = task_id.lock() {
+        *g = Some(task.id.clone());
     }
 
     let finished = run_with_retry(state, task).await;
