@@ -293,10 +293,17 @@ cline 把上限抽成共享常量再在描述里插值：描述模板里的 `${M
 
 cline 的用户拒绝回的是 `{ error: "<reason> — NOT a tool or system failure. Clarify with
 user before proceeding." }`，`isError: true`。那句后缀解决的是真实退化：模型把「用户拒绝」
-误判成「工具故障」然后反复重试，把审批闸变成摆设。本仓 `ask_user_question` 的拒绝路径
-（`ask::render_answer` 对 `cancelled` 返回 `Err(拒绝说明)`）语义已对，但**文案里没有这句
-「不是故障」的提示**——模型看到 `Err` 有可能再问一次。已知差异，不是缺陷（本仓的提问
-是唯一阻塞交互，不存在「审批被拒后继续」的循环）；若将来加审批闸，这句必须抄。
+误判成「工具故障」然后反复重试，把审批闸变成摆设。
+
+本仓 `ask_user_question` 的拒绝路径（`ask::render_answer` 对 `cancelled` 返回
+`Err(decline_message(..))`）**已有等价且更强的措辞**（2026-11-24 读实现核实，此前这里
+写成「文案缺这句」是没读代码就下的结论，已纠正）：
+「用户拒绝回答本次提问。**不要重复提问同一问题**：请按你自己的判断继续，并在交付说明里
+写明你采用的假设与理由……例外：若本问是为了授权一个不可逆动作，默认值是不做。」
+
+它比 cline 那句「NOT a tool or system failure」更进一步：不只说明「不是故障」，还给出了
+拒绝后的**具体下一步**（按假设继续 + 写明假设）与**唯一例外**（不可逆动作默认不做）。
+将来加审批闸时照抄这一段，而不是照抄 cline。
 
 **反面教材（不要学 Roo）**：它的描述/实现已经漂了三处且无人发现——`apply_diff` 描述写
 `start_line` "required" 而 schema 的 `required` 不含它、`execute_command` 把 `cwd`/`timeout`
