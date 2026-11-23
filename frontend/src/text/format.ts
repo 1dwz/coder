@@ -122,3 +122,20 @@ export const fmtMs = (ms: number | undefined): string => {
   const r = s % 60
   return r ? `${m}m${String(r).padStart(2, '0')}s` : `${m}m`
 }
+
+/**
+ * 32 位字符串散列（`h*31 + charCode`，与 Java 的 `String.hashCode` 同式）。
+ *
+ * 为什么住在这里：它原本在 `live/finalize.ts` 与 `text/markdown.ts` 各有一份
+ * **逐字相同**的实现（2026-11-24 扫出）。两份散列只要有一处改了乘数，同一段文本在
+ * 「渲染缓存」与「占位消息 id」两条路径上就会算出不同的键——那种漂移不会报错，
+ * 只会让缓存永远打不中（表现为「markdown 每次重渲染都重新解析」）。
+ *
+ * 用途：① markdown 渲染结果的缓存键；② 乐观插入消息的临时负 id（同 run 内稳定即可）。
+ * 非加密用途，不做碰撞防护。
+ */
+export function hash32(s: string): number {
+  let h = 0
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0
+  return h
+}

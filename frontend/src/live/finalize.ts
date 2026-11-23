@@ -10,6 +10,7 @@ import { useLive } from '@/state/live'
 import { useUnseen } from '@/state/unseen'
 import { isForeground } from '@/state/visibility'
 import { playDoneCue } from '@/live/runCue'
+import { hash32 } from '@/text/format'
 
 /**
  * 终态落库（ADR-03 的唯一例外）：把 live 的成果**一次性**合进 Query，然后清 live。
@@ -40,7 +41,7 @@ export function useFinalize(sessionId: string | null, runId: string | null) {
         (old) => {
           if (!old) return old
           // 占位 id 用负数：不会与任何真实消息 id 冲突（服务端 pending_inputs 也用负数）
-          const placeholderId = -Math.abs(hash(live.runId))
+          const placeholderId = -Math.abs(hash32(live.runId))
           const withoutOld = old.messages.filter((m) => m.id !== placeholderId)
           const placeholder: ChatMessage = {
             id: placeholderId,
@@ -108,12 +109,6 @@ function lastText(blocks: { kind: string; text?: string }[]): string {
     if (b.kind === 'text' && b.text && b.text.trim()) return b.text
   }
   return ''
-}
-
-function hash(s: string): number {
-  let h = 0
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0
-  return h
 }
 
 /**
