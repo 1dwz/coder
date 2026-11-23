@@ -100,8 +100,21 @@ t('文档 manifest 字段表与 Manifest 结构体双向一致', () => {
   const sec = doc.slice(secStart, secEnd)
   const tblStart = sec.indexOf('| 字段 |')
   assert.ok(tblStart >= 0, '§2.1 里找不到「| 字段 |」表头')
-  const blank = sec.indexOf('\n\n', tblStart)
-  const tbl = blank > 0 ? sec.slice(tblStart, blank) : sec.slice(tblStart)
+  // **不能用 `indexOf('\n\n')`**：本仓文档是 CRLF，空行是 `\r\n\r\n`，那样返回 -1，
+  // 于是 `blank > 0` 为假、取整节 `sec.slice(tblStart)`——表段吞掉后面所有内容。
+  // 2026-11-24 实测：这处 `blank` 一直是 -1，表段 775 字符（真实表格只有前 ~200 字符），
+  // 只是因为吞进来的内容恰好没让下面的断言失败，所以一直「绿」。
+  // 与本文件 318 行那处同一修法：按「连续的 `|` 开头行」取表段。
+  const tableLines = []
+  for (const line of sec.slice(tblStart).split(/\r?\n/)) {
+    if (!line.trim().startsWith('|')) {
+      if (tableLines.length) break
+      continue
+    }
+    tableLines.push(line)
+  }
+  const tbl = tableLines.join('\n')
+  assert.ok(tableLines.length >= 3, '§2.1 的字段表只取到 ' + tableLines.length + ' 行')
 
   const docRows = []
   for (const line of tbl.split('\n')) {
