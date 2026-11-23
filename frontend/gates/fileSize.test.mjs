@@ -70,4 +70,63 @@ t(`生产代码单文件 ≤ ${MAX_LINES} 行（超长文件让下一次改动�
   )
 })
 
+
+/**
+ * 前端生产源码同样受「单文件 ≤ MAX_LINES」约束。
+ *
+ * 为什么需要（2026-11-24）：上面的判据只扫 `crates/app/src` 的 `.rs`，而前端
+ * `frontend/src` 一个文件都没被约束。实测当时的分布：`Models.tsx` 1075 行、
+ * `client.ts` 994、`Composer.tsx` 910——**最大的那个离上限只剩 125 行**，
+ * 而「再往里塞一点」正是超长文件的形成方式，没有任何门禁会拦。
+ *
+ * 取向与 Rust 侧一致：只数生产代码（排除 `*.test.ts(x)` 与 `*.d.ts`），
+ * 上限同 `MAX_LINES`（同一份数值，不另设——两套上限只会让人记错该看哪个）。
+ *
+ * 已知边界：`.mjs`（`frontend/gates/` 下的门禁自身）不在射程内——那些是判据脚本，
+ * 体积由「一个文件守一个关注点」自然约束，且它们的长度本身不增加产品复杂度。
+ *
+ * 反向对照（2026-11-24 实测）：往 `frontend/src/text/qr.ts` 追加空行至 1201 行 →
+ * 红并点名该文件；还原即绿。
+ */
+t('前端生产文件同样不超过 MAX_LINES 行', () => {
+  const feRoot = path.join(
+    new URL('../../frontend/', import.meta.url).pathname.replace(/^\//, ''),
+    '',
+  )
+  const files = []
+  const walkFe = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name)
+      if (e.isDirectory()) {
+        if (['node_modules', 'dist'].includes(e.name)) continue
+        walkFe(p)
+      } else if (
+        /\.(ts|tsx)$/.test(e.name) &&
+        !/\.test\.(ts|tsx)$/.test(e.name) &&
+        !e.name.endsWith('.d.ts')
+      ) {
+        files.push(p)
+      }
+    }
+  }
+  walkFe(path.join(feRoot, 'src'))
+  assert.ok(files.length >= 50, `只扫到 ${files.length} 个前端生产文件（<50）——路径或过滤变了`)
+
+  const over = files
+    .map((abs) => ({
+      rel: path.relative(feRoot, abs).split(path.sep).join('/'),
+      lines: readFileSync(abs, 'utf8').split('\n').length,
+    }))
+    .filter((f) => f.lines > MAX_LINES)
+    .sort((a, b) => b.lines - a.lines)
+
+  assert.deepEqual(
+    over.map((f) => `${f.rel}（${f.lines} 行）`),
+    [],
+    `这些前端生产文件超过 ${MAX_LINES} 行：\n  ` +
+      over.map((f) => `${f.rel}（${f.lines} 行）`).join('\n  ') +
+      '\n修法：按关心点切开（语义一行不改），或合并进已有模块。',
+  )
+})
+
 await runCases(cases)
