@@ -22,7 +22,13 @@
 // 为什么末尾 `process.exit`：失败必须让 `npm test` 的退出码非零（那是门禁看的东西）；
 // 显式 exit 还顺带掐掉用例里泄漏的定时器——否则最后一个用例挂住不动时，
 // `npm test` 会一直不返回（历史上出现过）。**因此本调用必须是文件最后一条语句**：
-// 它之后的用例注册永不执行，`check-imports.mjs` 有一条静态检查守着这一点。
+// 它之后的用例注册永不执行。
+//
+// 这条约束由 `gateInventory.test.mjs::每个门禁都真的调用 runCases，且它是最后一条语句`
+// 把守（2026-11-24 补的）。此前这里写的是「`check-imports.mjs` 有一条静态检查」，
+// 而那两个脚本（`check-imports` / `check-unused-imports`）**早已不在磁盘上**，
+// 也没有任何地方调用——注释在指一件不存在的事，于是这条约束实际上无人把守。
+// 我自己就在补 `fileSize` 门禁时把 `runCases` 一起截断过，退出码照样是 0。
 export async function runCases(cases) {
   let failed = 0
   for (const [name, fn] of cases) {

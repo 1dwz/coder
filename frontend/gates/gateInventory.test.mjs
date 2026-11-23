@@ -16,7 +16,7 @@
 // 反向对照（2026-11-15 实测，两个方向）：① 从白名单里删掉 `schemaVersion.test.mjs` →
 // 「门禁清单不得悄悄变少」点名它；② 从磁盘移走该文件 → 「登记过的门禁必须真的在磁盘上」点名它。
 import assert from 'node:assert/strict'
-import { readdirSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -115,6 +115,51 @@ t('登记过的门禁必须真的在磁盘上（删掉门禁 = 静默取消保�
       '\n如果是**有意删除**（保护已由别处承接），把本文件里的那一行删掉并在提交信息里写明' +
       '「哪条保护由谁承接」；否则恢复文件。',
   )
+})
+
+
+/**
+ * 每个门禁文件都必须**真的调用** `runCases(cases)`，且它必须是最后一条语句。
+ *
+ * 为什么需要（2026-11-24 我自己踩到）：往 `fileSize.test.mjs` 追加用例时用 `head`
+ * 截断原文件，把末尾的 `await runCases(cases)` 一起切掉了。结果那个文件**一条用例
+ * 都没跑**，却因为进程正常退出而**退出码 0**——门禁"静默通过"。这比报错危险得多：
+ * `run-all.mjs` 数的是它报告的用例数，文件根本没报告就什么都不算。
+ *
+ * `testRunner.mjs` 的注释原先写「`check-imports.mjs` 有一条静态检查守着这一点」，
+ * 而那个文件**早已不存在**（`check-imports` / `check-unused-imports` 都不在磁盘上，
+ * 也没有任何地方调用它们）。所以这条约束此前**无人把守**，注释在指一件不存在的事。
+ *
+ * 判据两条，都可机械判定：
+ *   ① 文件里必须有 `await runCases(cases)`；
+ *   ② 它之后只能有空白/注释（否则后面的用例注册永不执行——`runCases` 末尾 `process.exit`）。
+ *
+ * 反向对照（2026-11-24 实测）：
+ *   · 删掉 `fileSize.test.mjs` 的 `await runCases(cases)` → 红并点名它；
+ *   · 在它之后加一行用例注册 → 红并点名「runCases 之后还有代码」。
+ */
+t('每个门禁都真的调用 runCases，且它是最后一条语句', () => {
+  const CALL = 'await runCases(cases)'
+  const bad = []
+  for (const f of onDisk.filter((n) => n.endsWith('.test.mjs'))) {
+    const src = readFileSync(join(GATES_DIR, f), 'utf8')
+    const at = src.lastIndexOf(CALL)
+    if (at < 0) {
+      bad.push(`${f}：找不到 \`${CALL}\`——本文件一条用例都不会跑，而退出码是 0`)
+      continue
+    }
+    // 取该调用之后的内容，去掉注释与空行后必须为空。
+    const after = src
+      .slice(at + CALL.length)
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('//') && !l.startsWith('/*') && !l.startsWith('*'))
+      .join('\n')
+    if (after) {
+      bad.push(`${f}：\`${CALL}\` 之后还有代码——它末尾 process.exit，后面注册的用例永不执行`)
+    }
+  }
+  assert.deepEqual(bad, [], bad.join('\n  '))
 })
 
 await runCases(cases)
