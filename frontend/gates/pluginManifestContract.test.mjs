@@ -278,4 +278,61 @@ t('文档 mcp.json 的字段闭集与 McpServerConfig 的线上名一致', () =>
   )
 })
 
+/**
+ * `plugins.json` 的字段表：文档 §1 的四行 ⇄ `PluginConfig` 的字段。
+ *
+ * 与上一条（mcp.json）同一个理由：这份文件也是**用户手写**的，写错键名 serde 静默忽略。
+ * 区别是这里没有 `rename_all`（结构体名即线上名），比对直接。
+ *
+ * 反向对照（2026-11-24 实测）：把文档表里的 `enabled` 一行删掉 → 红并点名
+ * 「PluginConfig 认但文档没写: enabled」；还原即绿。
+ */
+t('文档 plugins.json 的字段表与 PluginConfig 一致', () => {
+  const doc = readFileSync(DOC, 'utf8')
+  const rs = stripRustComments(readFileSync(join(ROOT, 'crates/app/src/plugins/config.rs'), 'utf8'))
+
+  // **必须带词边界**：`indexOf('struct PluginConfig')` 会先命中 `struct PluginConfigFile`
+  // （同文件里它排在前面），于是解析出的字段集只有一个 `plugins`——判据看着在跑，
+  // 实际比对的是错的结构体（2026-11-24 实测到）。
+  const at = rs.search(/struct\s+PluginConfig\s*\{/)
+  assert.ok(at > 0, 'config.rs 里找不到 `struct PluginConfig {`——改名后判据已失联')
+  const body = bracesOf(rs, rs.indexOf('{', at))
+  const wire = new Set()
+  for (const line of body.split('\n')) {
+    const f = /^\s*(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*:/.exec(line)
+    if (f) wire.add(f[1])
+  }
+  assert.ok(wire.size >= 4, 'PluginConfig 只解析出 ' + wire.size + ' 个字段')
+
+  // 文档 §1「| 字段 | 必需 | 说明 |」那张表（第一张出现在 §1 里）
+  const secStart = doc.indexOf('## 1.')
+  assert.ok(secStart > 0, '文档里找不到 §1——标题变了，判据已失联')
+  const secEnd = doc.indexOf('## 2.', secStart)
+  const sec = doc.slice(secStart, secEnd > 0 ? secEnd : undefined)
+  const tblStart = sec.indexOf('| 字段 |')
+  assert.ok(tblStart >= 0, '§1 里找不到「| 字段 |」表头')
+  // 表段 = 连续的 `|` 开头行。**不能**用 `indexOf('\n\n')` 找结尾：本仓文档是 CRLF，
+  // 空行是 `\r\n\r\n`，用 `\n\n` 找不到 → 截取跑到下一节，把后面的表也吞进来
+  // （2026-11-24 实测：删一行字段后报的是「只解析到 3 个字段」而不是「少了 enabled」）。
+  const tableLines = []
+  for (const line of sec.slice(tblStart).split(/\r?\n/)) {
+    if (!line.trim().startsWith('|')) {
+      if (tableLines.length) break
+      continue
+    }
+    tableLines.push(line)
+  }
+  const docFields = new Set()
+  for (const line of tableLines) {
+    const m = /^\|\s*`([A-Za-z][A-Za-z0-9]*)`/.exec(line.trim())
+    if (m) docFields.add(m[1])
+  }
+  assert.ok(docFields.size >= 3, '文档 §1 字段表只解析到 ' + docFields.size + ' 个字段')
+
+  const onlyDoc = [...docFields].filter((x) => !wire.has(x))
+  const onlyWire = [...wire].filter((x) => !docFields.has(x))
+  assert.deepEqual(onlyDoc, [], '文档写了但 PluginConfig 不认（serde 静默忽略）：' + onlyDoc.join(', '))
+  assert.deepEqual(onlyWire, [], 'PluginConfig 认但文档没写：' + onlyWire.join(', '))
+})
+
 await runCases(cases)
