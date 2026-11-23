@@ -2073,6 +2073,10 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 | --- | --- | --- |
 | `CODER_PORT` | `7610` | HTTP 服务端口（`127.0.0.1`） |
 | `CODER_DATA_DIR` | `%APPDATA%\coder` | 数据目录（可执行文件所在目录无关；SQLite、`mcp.json`、`plugins.json`、`skills/` 均在此） |
+| `CODER_TOOL_OUTPUT_DIR` | `<系统临时目录>/coder-tool-output` | 工具结果全文的落盘目录。**仅供测试隔离**：`cargo test` 并行时回收用例需要一个「只有自己文件」的目录，否则会互相删掉对方的落盘文件。生产环境不需要设置 |
+
+代码里读的其余环境变量是**平台约定**而非本仓配置（`APPDATA` / `USERPROFILE` / `HOME` / `XDG_DATA_HOME`）
+与进程继承的 `PATH` / `COMSPEC`，不属于本节。
 
 `CODER_PROJECT_DIR` **已移除**：项目级配置（含 `mcp.json`）一律按会话 cwd 解析。
 「一个按项目的配置在启动时加载成单例，它实际上就是全局级」——正是这条修掉的缺陷。

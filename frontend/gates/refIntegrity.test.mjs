@@ -608,6 +608,39 @@ register('⑥ 前端源码注释里的仓库相对路径真实存在', () => {
   )
 })
 
+/**
+ * ⑥′：生产代码读取的 `CODER_*` 环境变量必须登记在 `CONFIGURATION.md` §8。
+ *
+ * 为什么需要（2026-11-24 手工核对时发现一处漏登记）：环境变量是**最容易被忘的对外契约**——
+ * 它不在任何类型签名里，加了没人知道，删了也没人知道。漏登记的后果是运维照着文档配不出现场
+ * 那个行为（或反过来，以为某个变量是必需的而实际已废弃）。
+ *
+ * 判据只扫 `CODER_` 前缀：平台约定变量（`APPDATA` / `HOME` / `PATH` 等）不属本仓配置，
+ * 判据不碰。测试专用变量也必须在文档里出现（并在说明里标明「仅供测试」）——
+ * 它们同样会被人在排查时搜到。
+ *
+ * 反向对照（2026-11-24 实测）：把文档里 `CODER_TOOL_OUTPUT_DIR` 那一行删掉 → 红并点名；
+ * 还原即绿。
+ */
+register('⑥′ 生产代码读的 CODER_* 环境变量都登记在 CONFIGURATION.md §8', () => {
+  const used = new Set()
+  for (const rel of walk('crates/app/src', ['.rs'])) {
+    const src = readFileSync(path.join(ROOT, rel), 'utf8')
+    for (const m of src.matchAll(/env::var\("(CODER_[A-Z_]+)"\)/g)) used.add(m[1])
+  }
+  assert.ok(used.size >= 2, `只扫到 ${used.size} 个 CODER_* 环境变量——扫描面可能不对`)
+
+  const conf = readFileSync(path.join(ROOT, 'docs/CONFIGURATION.md'), 'utf8')
+  const missing = [...used].filter((v) => !conf.includes('`' + v + '`'))
+  assert.deepEqual(
+    missing,
+    [],
+    '这些环境变量在代码里被读取，但文档 §8 没有登记：\n  ' +
+      missing.join('\n  ') +
+      '\n修法：在 §8 的表里加一行（默认值 + 说明；测试专用的要写明「仅供测试」）。',
+  )
+})
+
 register('⑦ CONFIGURATION.md 的空号声明与实际占用一致（手写清单不漂移）', () => {
   const conf = readFileSync(path.join(ROOT, 'docs/CONFIGURATION.md'), 'utf8')
   const rulePath = path.join(ROOT, '.coder/rules/规则与记忆时效性.md')
