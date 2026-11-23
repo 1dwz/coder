@@ -39,7 +39,17 @@ pub fn account_round_usage(
     if !super::enabled(&state.db) {
         return None;
     }
-    let before = state.db.session_goal(session_id).ok().flatten()?;
+    // 读失败必须留痕（2026-11-24）：把 `Err` 塌成 `None` 会让本轮 token **不计账**，
+    // 于是 `tokens_used` 不再增长、`budget_limited` 永不触发 —— 目标是 7x24 自动续跑，
+    // 这就是无上限烧钱。调用方只看 `None` 分不出「没有目标」与「库读不出来」。
+    let before = match state.db.session_goal(session_id) {
+        Ok(Some(g)) => g,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::error!(session = %session_id, "目标记账前读取目标失败，本轮 token 未计入预算: {e:#}");
+            return None;
+        }
+    };
     if !before.is_active() {
         return None;
     }
@@ -47,16 +57,19 @@ pub fn account_round_usage(
     if delta <= 0 {
         return None;
     }
-    let updated = state
-        .db
-        .account_session_goal(
-            session_id,
-            /*time_delta_seconds*/ 0,
-            delta,
-            Some(&before.goal_id),
-        )
-        .ok()
-        .flatten()?;
+    let updated = match state.db.account_session_goal(
+        session_id,
+        /*time_delta_seconds*/ 0,
+        delta,
+        Some(&before.goal_id),
+    ) {
+        Ok(Some(u)) => u,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::error!(session = %session_id, "目标 token 记账落库失败: {e:#}");
+            return None;
+        }
+    };
     let crossed = updated.status == crate::db::GOAL_STATUS_BUDGET_LIMITED;
     super::emit_updated(sink, Some(&updated));
     tracing::info!(
@@ -98,8 +111,16 @@ pub async fn after_run(
     if !super::enabled(&state.db) {
         return false;
     }
-    let Some(goal) = state.db.session_goal(session_id).ok().flatten() else {
-        return false;
+    // 读失败必须留痕（2026-11-24）：这段是目标**唯一的终态迁移入口**（cancelled→paused、
+    // error→blocked）。静默返回 `false` 会让目标停在 active、下一轮继续自动续跑，
+    // 而日志里没有任何记录说明这一轮为什么没迁移。
+    let goal = match state.db.session_goal(session_id) {
+        Ok(Some(g)) => g,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "目标终态迁移前读取目标失败，跳过迁移: {e:#}");
+            return false;
+        }
     };
     let elapsed = i64::try_from(elapsed_secs).unwrap_or(i64::MAX);
     if let Some(updated) = state
@@ -116,8 +137,17 @@ pub async fn after_run(
         super::emit_updated(sink, Some(&updated));
     }
     // 记账后重新取：状态可能刚被预算判定改写。
-    let Some(goal) = state.db.session_goal(session_id).ok().flatten() else {
-        return false;
+    //
+    // 读失败不塌成「没有目标」：本函数对 `run` 终态的迁移（cancelled→paused、
+    // error→blocked）是**唯一**让目标离开 active 的路径，读失败静默返回会让目标
+    // 停在 active，而调用方无从区分「本来就没有目标」与「读不出来」。
+    let goal = match state.db.session_goal(session_id) {
+        Ok(Some(g)) => g,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "目标终态迁移前读取目标失败，跳过迁移: {e:#}");
+            return false;
+        }
     };
     if goal.status != crate::db::GOAL_STATUS_ACTIVE {
         return false;
@@ -199,8 +229,17 @@ pub fn continue_if_idle(state: &SharedState, session_id: &str) -> bool {
             return false;
         }
     }
-    let Some(goal) = state.db.session_goal(session_id).ok().flatten() else {
-        return false;
+    // 不把读库失败塌成「没有目标」（2026-11-24）：本函数文档承诺「只有 DB 故障与
+    // 建 run 失败会留日志」，而同函数前两处读（活跃 run / 队列）确实都记了 —— 这一处
+    // 漏了。塌成 `false` 与「目标不在 active」在调用方看来完全一样，表现为「目标
+    // 本该续跑却停着」，而日志里查不到原因。
+    let goal = match state.db.session_goal(session_id) {
+        Ok(Some(g)) => g,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(session = %session_id, "续跑前读取目标失败，跳过本轮续跑: {e:#}");
+            return false;
+        }
     };
     if goal.status != crate::db::GOAL_STATUS_ACTIVE {
         return false;

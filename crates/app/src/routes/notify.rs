@@ -85,11 +85,16 @@ pub(in crate::routes) async fn send_test_notification(
     if let Some(resp) = reject_non_loopback(peer.as_ref()) {
         return resp;
     }
-    let pake = state
+    // 读失败**不得**当作「没配」：那会静默回落到默认安装路径并把结果报告成成功。
+    // 本端点其余的错（阻塞任务 panic）已走 `server_err`，这一处是同一契约的唯一缺口
+    // （2026-11-24）。读不到就如实回 500，不猜「大概用的是默认路径」。
+    let pake = match state
         .db
         .get_setting(crate::tools::shell_focus::PAKE_PATH_KEY)
-        .ok()
-        .flatten();
+    {
+        Ok(v) => v,
+        Err(e) => return crate::http_respond::server_err(e),
+    };
     // Toast 是同步 WinRT 调用（会走 COM 初始化）：放阻塞池，不占 async worker。
     let out = tokio::task::spawn_blocking(move || {
         crate::toast::show_with_focus(&crate::toast::test_message(), pake)
@@ -194,12 +199,17 @@ pub(in crate::routes) async fn focus_shell(
     if let Some(resp) = reject_non_loopback(peer.as_ref()) {
         return resp;
     }
-    // 读不到配置就用默认安装路径，不得因此拒绝服务（与健康读数同一口径）。
-    let configured = state
+    // 读失败**不得**当作「没配」（2026-11-24 改）：旧实现回落默认安装路径，
+    // 于是一次读库故障会被报成 `missing`（「壳没装」）——用户照着提示去重装，
+    // 而真相是库读不出来。本端点底部的 `Err` 分支已把阻塞任务 panic 报成 500，
+    // 这里对齐同一契约。`Ok(None)`（确实没配）仍回落默认路径，那是正常情形。
+    let configured = match state
         .db
         .get_setting(crate::tools::shell_focus::PAKE_PATH_KEY)
-        .ok()
-        .flatten();
+    {
+        Ok(v) => v,
+        Err(e) => return crate::http_respond::server_err(e),
+    };
     // 焦点抢占与进程创建是**同步** Win32 调用（枚举进程 + 枚举窗口），放阻塞池，
     // 不占 async worker（与 `/api/pick-workspace` 同一口径）。`configured` 必须
     // **own 进闭包**（`spawn_blocking` 要求 `'static`），因此先转成 owned String。

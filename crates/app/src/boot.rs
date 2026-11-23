@@ -51,13 +51,11 @@ pub(crate) async fn run(args: Vec<String>) -> anyhow::Result<()> {
     let port = server_port();
     // 局域网监听：设置 lan_enabled=1 时绑定 0.0.0.0（同网段设备可访问，含 localhost）；
     // 默认仅 127.0.0.1。开关在设置页改动后**立即生效**（无需重启），见 `spawn_lan_supervisor`。
-    let lan_enabled = state
-        .db
-        .get_setting("lan_enabled")
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("1");
+    // 读失败不得冒充「没启用」（2026-11-24）：本函数签名是 `anyhow::Result`，启动路径
+    // 本就该在库读不出来时失败退出，而不是静默绑到 127.0.0.1 —— 用户明明开了
+    // 局域网访问，重启后却发现同网段连不上，而日志里没有任何记录。`Ok(None)`（确实
+    // 没配）仍是「不启用」，那是正常情形。
+    let lan_enabled = state.db.get_setting("lan_enabled")?.as_deref() == Some("1");
     let addr = lan_bind_addr(port, lan_enabled);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     // 把启动监听器装入共享句柄：supervisor 之后的切换就是替换它，

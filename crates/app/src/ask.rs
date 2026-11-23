@@ -76,11 +76,17 @@ pub const ASK_TIMEOUT_MAX_SECS: u64 = 24 * 3600;
 
 /// 提问超时（秒），已钳制到允许范围（设置页展示与保存共用同一口径）。
 pub fn setting_ask_timeout(db: &crate::db::Db) -> u64 {
-    let raw = db
-        .get_setting(SETTING_ASK_TIMEOUT)
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    // 读失败时按默认超时运行并留痕（2026-11-24）：本函数返回 `u64`、调用方是工具执行
+    // 上下文，无处回 500；静默回落会让「用户把超时调到 30 分钟」在一次读库故障后变成
+    // 默认值，提问被提前判超时，而没有任何记录。
+    let raw = match db.get_setting(SETTING_ASK_TIMEOUT) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("读取提问超时设置失败，按默认值处理: {e:#}");
+            None
+        }
+    }
+    .unwrap_or_default();
     raw.trim()
         .parse::<u64>()
         .unwrap_or(ANSWER_TIMEOUT_SECS)

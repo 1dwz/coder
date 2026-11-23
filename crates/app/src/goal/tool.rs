@@ -207,8 +207,16 @@ fn handle_update(
             );
         }
     };
-    let Some(current) = state.db.session_goal(session_id).ok().flatten() else {
-        return error("cannot update goal because this session has no goal".to_string());
+    // 读库失败不得冒充「没有目标」：同函数末尾的 `update_session_goal` 分支已把
+    // `Err` 与 `Ok(None)` 分开（后者报「no goal」、前者报「failed to update」），
+    // 这一处读取没跟上。压成「no goal」会让模型以为目标不存在，从而**新建一个目标**
+    // 覆盖掉原有进度。
+    let current = match state.db.session_goal(session_id) {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            return error("cannot update goal because this session has no goal".to_string())
+        }
+        Err(e) => return error(format!("failed to read goal: {e}")),
     };
     match state.db.update_session_goal(
         session_id,

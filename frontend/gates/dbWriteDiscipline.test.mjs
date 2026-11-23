@@ -31,6 +31,9 @@
 //    改回**单行** `let _ = state.db.touch_session(&run.session_id);` →
 //    红，点名 `agent/mod.rs:161  let _ = state.db.touch_session(&run.session_id);`。
 // 两次还原后均回到 3/3 绿。
+//
+// ③ `goal/tool.rs` 的 `update_goal` 读取改回 `.ok().flatten()` →
+//    「DB 读不得用 `.ok().flatten()`…」红，点名 `goal/tool.rs:183`。还原即 4/4 绿。
 import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -180,6 +183,78 @@ t('生产路径不得用 `let _ =` 吞掉数据库写（失败必须记日志或
       '',
       '改法：`if let Err(e) = … { tracing::warn!(… "{e:#}") }` 或 `?` 上抛。',
       '唯一的「尽力而为」出口是 `Db::finish_run_or_log`，不要另起一个。',
+    ].join('\n'),
+  )
+})
+
+/**
+ * 第二条判据：`.ok().flatten()` 把「读库失败」塌成「没有这一行」。
+ *
+ * 为什么与 `let _ =` 同属一门禁：两者都是**处境压缩**（把两种不同的失败画成一种），
+ * 只是形态不同 —— 前者丢 `Result`，后者丢 `Err` 分支。`.coder/memory/代码质量基线.md`
+ * 把 `.ok().flatten()` 列为点名禁止的写法。
+ *
+ * 2026-11-24 实测的五处都在 `goal/`：
+ *   · `account_round_usage` 读失败 → 本轮 token **不计账**，预算永不耗尽（7x24 烧钱）；
+ *   · `after_run` 读失败 → 终态迁移整段跳过，目标停在 active 继续续跑；
+ *   · `continue_if_idle` 读失败 → 与「目标不在 active」不可区分；
+ *   · `update_goal` 读失败 → 模型被告知「没有目标」，它会新建一个覆盖原进度。
+ *
+ * 判据：剥注释/字符串后，`session_goal(` / `get_setting(` / 其它 `.db.xxx(` 调用后
+ * 紧跟 `.ok()` 且同一表达式里有 `.flatten()` 或 `?` 收尾 → 红。
+ */
+/**
+ * **有意保留的回落**（每条都要能被反驳，写清为什么这里塌成默认值是对的）。
+ *
+ * 键是 `(文件, 行号所在的表达式片段)`，值是理由。新增一条必须回答：
+ * 「读失败了，用默认值继续，会不会让用户看到一句假话？」
+ */
+const ALLOWED_FALLBACK = [
+  // 健康读数：缺口设计。`snapshots` 的统计读失败一律回 JSON null（前端 `?? 0` 只用于
+  // 渲染），同理这里读不到配置就按默认安装路径探测——否则一次读库失败会让
+  // 「桌面壳在不在」变成「库坏了」，而健康页的用途恰恰是回答「进程还好吗」。
+  ['health/mod.rs', 'shell_readout'],
+  // 收尾通知：读不到配置就用默认路径去弹。失败面是「弹不出通知」，这条路径本身就是
+  // 尽力而为（`notify_run_end` 返回 bool，调用方不看）。改 500 无处可回。
+  ['toast.rs', 'notify_run_end'],
+  // 常驻巡检（每 2 秒一次）：读失败当「没启用」不改变监听状态，下一次巡检会再读。
+  // 已确认这是唯一剩下的「配置读失败但不改行为」的点——`boot.rs` 启动路径上的同类
+  // 读取改成 `?` 直接失败退出（见其注释）。
+  ['watch.rs', 'spawn_lan_supervisor'],
+]
+
+const DB_READ_COLLAPSE = /\.(session_goal|get_setting|get_run|list_queued_runs|session_presets_get|health_probe)\s*\([^;]*?\)\s*\.ok\(\)/g
+
+const collapsed = []
+const skippedFallbacks = []
+for (const abs of files) {
+  const code = strip(readFileSync(abs, 'utf8'))
+  const rel = path.relative(SRC_DIR, abs).split(path.sep).join('/')
+  for (const m of code.matchAll(DB_READ_COLLAPSE)) {
+    const line = code.slice(0, m.index).split('\n').length
+    // 命中白名单：同一文件 + 命中点位于该函数签名之后、下一个顶层 fn 之前。
+    // 命中点所在的**外层函数名**：取它之前最近的 `fn name`。
+    // （按「签名之后、下一个 fn 之前」的区间判也不行——嵌套 fn / 闭包会让区间和直觉不符。）
+    const fnMatch = [...code.slice(0, m.index).matchAll(/\bfn\s+([A-Za-z0-9_]+)/g)].at(-1)
+    const enclosing = fnMatch ? fnMatch[1] : ''
+    const allowed = ALLOWED_FALLBACK.some(([file, fn]) => file === rel && fn === enclosing)
+    if (allowed) {
+      skippedFallbacks.push(`${rel}:${line}`)
+      continue
+    }
+    collapsed.push(`${rel}:${line}  ${m[0].replace(/\s+/g, ' ').slice(0, 80)}`)
+  }
+}
+
+t('DB 读不得用 `.ok().flatten()` 把「读不出来」塌成「没有这一行」', () => {
+  assert.deepEqual(
+    collapsed,
+    [],
+    [
+      '这些读取把 `Err` 与 `Ok(None)` 压成同一种结果（.coder/memory/代码质量基线.md）：',
+      ...collapsed,
+      '',
+      '改法：`match … { Ok(Some(x)) => x, Ok(None) => …, Err(e) => { log / 上抛 } }`。',
     ].join('\n'),
   )
 })

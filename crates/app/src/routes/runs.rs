@@ -775,12 +775,16 @@ pub(super) async fn session_todos(
             )
         }
     };
-    let run_status = state
-        .db
-        .get_run(&row.run_id)
-        .ok()
-        .flatten()
-        .map(|r| r.status);
+    // 读失败不得冒充「没有这次 run」（2026-11-24）：本函数上方两处读（清单 / 会话）
+    // 都已把 `Err` 分流到 `server_err`，只有这一处把读库故障塌进 `active:false`。
+    // 后果是界面显示「这份清单是上一次任务留下的」，而真相可能是当前任务正按它推进——
+    // 与 `.coder/memory/代码质量基线.md`「默认值不得冒充事实」直接冲突。
+    let run_status = match state.db.get_run(&row.run_id) {
+        Ok(Some(r)) => Some(r.status),
+        // 那次 run 已被删（例如会话被截断）：那是「没有」，`active:false` 是正确读数。
+        Ok(None) => None,
+        Err(e) => return server_err(e),
+    };
     let active = matches!(run_status.as_deref(), Some("pending") | Some("running"));
     Json(serde_json::json!({
         "ok": true,

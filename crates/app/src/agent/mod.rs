@@ -107,13 +107,19 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
     };
     // 覆盖「首次读取 pending → cancel_run 落库 → ensure_active 注册」竞态。
     // 此时主动发送一次信号，下面的 finalize 会发 cancelled 事件并释放 entry。
-    if state
-        .db
-        .get_run(&run_id)
-        .ok()
-        .flatten()
-        .is_some_and(|r| r.status == "cancelled")
-    {
+    // 读失败按「没被取消」继续（2026-11-24 加日志）：这里判的是**竞态窗口**——
+    // 「首次读取 pending → cancel_run 落库 → ensure_active 注册」之间的取消。读不出来
+    // 时不能当成「已取消」（那会把一个正常任务直接终结），但也不能毫无痕迹：记 warn
+    // 让「取消了却没生效」有据可查，随后 `finalize_run` 的终态由正常路径决定。
+    let cancelled_before_start = match state.db.get_run(&run_id) {
+        Ok(Some(r)) => r.status == "cancelled",
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(run = %run_id, "启动前读取任务状态失败，按未取消继续: {e:#}");
+            false
+        }
+    };
+    if cancelled_before_start {
         state.runs.request_cancel(&run_id);
         return finalize_run(&state, &run_id, &sink, None, &run.session_id).await;
     }
