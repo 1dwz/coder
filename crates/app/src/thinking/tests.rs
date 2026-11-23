@@ -358,3 +358,30 @@ fn 只有deepseek系上游要求回传思考() {
         );
     }
 }
+
+/// `low=` 这种**空值**写法的语义：与 `low`（无等号）等价，还是与 `low=-` 等价？
+///
+/// 文档（`docs/CONFIGURATION.md` §2.1 的 `thinking_map` 行）只写了「`-` 显式声明不支持」，
+/// 没有说空值。实现里 `Some("-") | Some("") => None` 把两者都判为不支持——而同一函数
+/// 上方第 137 行的注释写的是「`Some("")` = 支持但用等级名本身」，**注释与实现相反**。
+///
+/// 本用例把实际行为钉住，并把结论写进文档。若将来决定改成「空值 = 支持但用等级名」，
+/// 这里的断言就是变更点（不会静默漂移）。
+///
+/// 反向对照：把实现的 `Some("-") | Some("") => None` 改成只匹配 `Some("-")` →
+/// 本用例红（`low=` 会变成支持）。
+#[test]
+fn 空值写法按显式不支持处理() {
+    let cap = capability("low=,high=max,");
+    // `low=` 走的是「显式写了一个值但值为空」——按实现是不支持。
+    assert!(
+        !cap.levels.contains(&Level::Low),
+        "`low=`（空值）当前被当作「显式不支持」——与 `low=-` 同义，不是「用等级名本身」"
+    );
+    // `high=max` 有一个空条目 `max,` 的尾巴：空项被跳过，不影响 high。
+    assert!(cap.levels.contains(&Level::High));
+    assert_eq!(
+        cap.values.get(&Level::High).map(String::as_str),
+        Some("max")
+    );
+}

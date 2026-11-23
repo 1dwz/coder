@@ -249,8 +249,12 @@ t('文档 mcp.json 的字段闭集与 McpServerConfig 的线上名一致', () =>
   }
   assert.ok(wire.size >= 8, 'McpServerConfig 只解析出 ' + wire.size + ' 个字段')
 
-  // 文档那句「字段闭集（…）」之后到下一个空行，反引号里的标识符就是声明的闭集
-  const m = /字段闭集[^：:]*[：:]([\s\S]*?)\n\n/.exec(doc)
+  // 文档那句「字段闭集（…）」之后到下一个空行，反引号里的标识符就是声明的闭集。
+  //
+  // **必须是 `\r?\n\r?\n`，不能写 `\n\n`**：本仓文档是 CRLF，空行是 `\r\n\r\n`。
+  // 2026-11-24 实测：用 `\n\n` 时这条用例**永远**匹配失败（本文件从 03:26 起就是红的），
+  // 而它与其它 5 条在同一个 `run-all.mjs` 汇总里，被「46/47 files, 1 failed」盖住。
+  const m = /字段闭集[^：:]*[：:]([\s\S]*?)\r?\n\r?\n/.exec(doc)
   assert.ok(m, '文档里找不到「字段闭集…」那一段——写法变了，判据已失联')
   const seg = m[1]
   const docNames = new Set()

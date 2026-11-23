@@ -134,7 +134,13 @@ pub fn capability(spec: &str) -> Capability {
             values: BTreeMap::new(),
         };
     }
-    // 值 `None` = 显式声明不支持；`Some("")` = 支持但用等级名本身。
+    // 外层的 `None` = 该项**没写等号**（`low`，支持且用等级名本身）；
+    // 内层 `None` = 写了等号但值是 `-` 或空（`low=-` / `low=`，都算**显式不支持**）。
+    //
+    // 空值算不支持而不是「用等级名本身」：用户写 `low=` 时最可能是漏填了映射值，
+    // 当成「不支持」会安静地少一个等级；当成「支持」则会把它发成字面量 `low`，
+    // 而多数上游不认这个名字——两害相权取前者（少一个等级可观测，发错值不可观测）。
+    // 文档 `CONFIGURATION.md` §2.1 已写明这条，护栏 `空值写法按显式不支持处理`。
     let mut found: BTreeMap<Level, Option<String>> = BTreeMap::new();
     for item in spec.split([',', ';', '\n']) {
         let item = item.trim();

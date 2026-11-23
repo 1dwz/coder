@@ -82,6 +82,10 @@ Windows AI 编程服务器（Rust + axum + SQLite）。本文档覆盖 LLM 配�
 | `thinking_format` | `auto`（默认）/ `openai` / `openrouter` / `deepseek` / `together` / `zai` / `qwen` / `string-thinking` / `chat-template` | 思考参数字段写哪种；`auto` 按 `base_url` 与**模型 id** 探测 |
 | `effort_mode` | `auto`（默认）/ `on` / `off` | 是否发送 `reasoning_effort`；`auto` 避开已知不认它的上游（z.ai / GLM / x.ai / moonshot / kimi / together） |
 
+> `thinking_map` 的空值写法（如 `low=`）与 `low=-` **同义**（都算显式声明不支持），
+> 不是「支持但用等级名本身」——空值多半是漏填映射，按「少一个等级」处理可观测，
+> 而把等级名当上游值发出去多数上游不认、故障不可观测。护栏 `空值写法按显式不支持处理`。
+
 五条硬规则：
 
 1. **等级是单一维度**，不再是「开关 + 等级」两个字段（后者天然产生「等级有值但开关是 off」这种
