@@ -134,3 +134,19 @@ API key 填错时上下文的代价付了，故障一模一样。`RetryAsIs` 的
 结论：**凡「用户在界面上等着的一次点击」都要有两层硬墙**——服务端有总时限（包住整笔含重试）、
 客户端比它更晚到期（留 30s 回程余量），超时映射成 504 而不是 400。参数化版
 `compact_session_within(…, deadline)` 让用例用 300ms 就能验完，不必等 120s。
+
+## 与外部 agent 实现的对账（2026-11-24 调研 codex / pi 社区）
+
+调研了 OpenAI Codex CLI（`codex-rs`，Rust）与 pi / OpenHands 的公开资料，对照本仓三条：
+
+| 社区报告的缺陷 | 本仓现状 | 判据位置 |
+| --- | --- | --- |
+| **自动压缩只在轮次边界检查**，同一轮内的长工具循环能撑爆 contextWindow（pi issue #5512） | **已防住**：`needs_compaction` 在 `run_loop` 的 `loop {` 顶部、**每次 LLM 调用前**都跑，含工具结果回填后的下一次 | `run_loop.rs` 的 `loop {` → 第一段 |
+| 压缩后模型忘掉读过哪些文件 → **重复读同一批文件 → 再次压缩**的循环 | **已防住（靠提示词）**：`SUMMARY_PROMPT` 要求 `## Files and Code` 段「preserve exact file paths … verbatim」，且明确「不复制旧摘要、保留仍成立的事实」 | `context/mod.rs::SUMMARY_PROMPT` |
+| 压缩把 `assistant(tool_calls)` 与 `tool` 结果**拆开** → 上游 400 | **已防住**：`split_groups` 把 tool 消息并入其前最近组，`keep_recent_groups` 按**整组**裁剪 | `context/mod.rs::split_groups` / `keep_recent_groups` |
+
+Codex 的 `/responses/compact` 走服务端加密摘要（`encrypted_content`），本仓是**本地 LLM 摘要 + 落库检查点**——
+与 codex 的 local path 同构，且多了「替换语义 + `superseded_by` + `surface_seq` 定位」这一层，历史原文永不删。
+
+**未对账、也不打算照搬的**：Codex 为 subagent 引入 parent-history 引用与 zstd 压缩会话日志；
+本仓没有 subagent，会话日志就是 SQLite 行（`run_events` 三层回收，见 `数据与回收.md`），问题不在同一形态。
