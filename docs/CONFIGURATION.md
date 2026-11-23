@@ -568,8 +568,13 @@ curl -H "Authorization: Bearer <口令>" http://192.168.1.5:7610/api/sessions
 **摘要持久化**：压缩成功后，摘要以 `role="summary"` 的消息入库（`content` 为紧凑 JSON）：
 
 ```json
-{"summary": "……", "tokens_before": 52000, "tokens_after": 21000, "dropped_count": 37}
+{"summary": "……", "checkpoint": "……（历史重建用的全文）", "tokens_before": 52000, "tokens_after": 21000, "dropped_count": 37}
 ```
+
+五个字段**一个都不能少**，其中 `checkpoint` 是历史重建**唯一读取**的那个：
+`agent::parse_summary_message` 只取 `content.checkpoint`，缺它就是 `None`（该行不进上下文），
+`summary` 只用于 UI 展示。字段集只在 `agent::compaction::checkpoint_envelope` 一处定义，
+`frontend/gates/compactContract.test.mjs` 会对齐文档与它。
 
 历史重建（新开请求/刷新页面后再对话）时，`role="summary"` 的消息被解析回摘要 user 消息，置于最前、紧跟 system。
 
