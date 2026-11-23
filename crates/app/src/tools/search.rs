@@ -30,10 +30,10 @@ use serde_json::json;
 use super::ToolContext;
 
 /// 返回条数的硬上限（`max_results` 参数不得超过它）。
-const MAX_RESULTS: usize = 1000;
+pub(crate) const MAX_RESULTS: usize = 1000;
 
 /// `max_results` 缺省值：够覆盖「定位一处改动涉及的文件」，又不至于把上下文顶穿。
-const DEFAULT_MAX_RESULTS: usize = 100;
+pub(crate) const DEFAULT_MAX_RESULTS: usize = 100;
 
 /// 单文件扫描上限（字节）。超过即跳过并计入统计——一个大日志/大 JSON 不该拖死一轮搜索。
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -106,7 +106,7 @@ pub fn def() -> ToolDef {
 const MAX_PATTERNS: usize = 16;
 
 /// `context` 的上限（行）：20 行足够看清一个函数，再大就是「用 read_file 读文件」的活。
-const MAX_CONTEXT_LINES: usize = 20;
+pub(crate) const MAX_CONTEXT_LINES: usize = 20;
 
 /// 一次搜索的规范化入参（`include` 已拆成模式列表，避免每层递归重复拆分）。
 struct Query {

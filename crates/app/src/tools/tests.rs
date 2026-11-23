@@ -678,6 +678,12 @@ fn 工具描述里的数字与常量一致() {
     );
     check("get_task_output", true, format!("{MAX_OUTPUT_LINES}"));
 
+    // search_code：schema 里的 max_results / context 上界
+    use crate::tools::search::{DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_RESULTS};
+    check("search_code", true, format!("默认 {DEFAULT_MAX_RESULTS}"));
+    check("search_code", true, format!("最多 {MAX_RESULTS}"));
+    check("search_code", true, format!("0-{MAX_CONTEXT_LINES}"));
+
     assert!(
         bad.is_empty(),
         "工具描述与执行常量不一致（模型会按错的阈值推理）：
