@@ -5,7 +5,7 @@ import { useSettingsActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
 import { useModelCatalog } from '@/state/query'
 import { Badge, Button, Field, Modal } from '@/ui'
-import { Grid, LoadError, Loading, Section } from '@/features/settings/ui'
+import { Grid, LoadError, Loading, Section, errText } from '@/features/settings/ui'
 import {
   UPSTREAM_PROTOCOL,
   buildThinkingMap,
@@ -65,10 +65,6 @@ export function ModelsSection({
   )
 }
 
-function errText(e: unknown): string {
-  if (!e) return '未知原因'
-  return e instanceof Error ? e.message : String(e)
-}
 
 // ---------------------------------------------------------------------------
 // 用途绑定

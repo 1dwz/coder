@@ -10,7 +10,7 @@ import type { ToolDensity } from '@/app/theme'
 import { sendTestNotification, shellFocusMessage } from '@/app/notify'
 import { CUE, playCue, readSoundEnabled, unlockAudio, writeSoundEnabled } from '@/app/sound'
 import { Button, Field, Row } from '@/ui'
-import { Grid, KV, LoadError, Loading, NumField, RANGES, Section, SelectField, Toggle } from '@/features/settings/ui'
+import { Grid, KV, LoadError, Loading, NumField, RANGES, Section, SelectField, Toggle, errText } from '@/features/settings/ui'
 import { loginUrl, pickQrUrl } from '@/state/lanLink'
 import { isImeComposing } from '@/text/keyboard'
 import { useSaveWithNotice } from '@/features/settings/saveNotice'
@@ -57,10 +57,6 @@ export function GeneralSection({
   )
 }
 
-function errText(e: unknown): string {
-  if (!e) return '未知原因'
-  return e instanceof Error ? e.message : String(e)
-}
 
 /**
  * 「外观」分区：主题与字号——**这两项在界面上唯一的修改入口**。

@@ -6,7 +6,7 @@ import { useSettingsActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
 import { useBackgroundTasks, useHealth, useRuns } from '@/state/query'
 import { Badge, Button, Row } from '@/ui'
-import { KV, LoadError, Loading, Section } from '@/features/settings/ui'
+import { KV, LoadError, Loading, Section, errText } from '@/features/settings/ui'
 
 /**
  * 「运行」分区：健康读数、后台任务、任务历史、存储占用。
@@ -31,10 +31,6 @@ export function RuntimeSection({ sessionId }: { sessionId: string | null }) {
   )
 }
 
-function errText(e: unknown): string {
-  if (!e) return '未知原因'
-  return e instanceof Error ? e.message : String(e)
-}
 
 function fmtUptime(secs: number | undefined): string {
   if (typeof secs !== 'number' || !Number.isFinite(secs)) return '—'

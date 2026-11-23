@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react'
 import type { Settings } from '@/api/types'
 import { usePromptPreview } from '@/state/query'
 import { Badge, Button, Row } from '@/ui'
-import { LoadError, Loading, Section } from '@/features/settings/ui'
+import { LoadError, Loading, Section, errText } from '@/features/settings/ui'
 
 /**
  * 「预览」分区：主 agent 的 system 全文 + 角色来源 + 首轮上下文。
@@ -165,7 +165,3 @@ function renderEffectiveModel(settings: Settings | undefined) {
   return <Badge tone="ok">{effective}</Badge>
 }
 
-function errText(e: unknown): string {
-  if (!e) return '未知原因'
-  return e instanceof Error ? e.message : String(e)
-}

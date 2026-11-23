@@ -1,6 +1,6 @@
 import { useCommands, useRules, useSkills, useTools } from '@/state/query'
 import { Badge, Button, Row } from '@/ui'
-import { Grid, KV, LoadError, Loading, Section, Clamp } from '@/features/settings/ui'
+import { Clamp, Grid, KV, LoadError, Loading, Section, errText } from '@/features/settings/ui'
 
 /**
  * 「扩展」分区：项目规则 / 技能 / 命令（只读清单）。
@@ -10,10 +10,6 @@ import { Grid, KV, LoadError, Loading, Section, Clamp } from '@/features/setting
  * 技能为什么不在」要先猜它归哪一档；并在一起后，**看的东西在同一屏**。
  */
 /** 错误对象 → 一句话（组件处处要它，收一处）。 */
-function errText(e: unknown): string {
-  if (!e) return '未知原因'
-  return e instanceof Error ? e.message : String(e)
-}
 
 export function ExtensionsSection({ cwd }: { cwd: string | null }) {
   return (

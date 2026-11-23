@@ -139,4 +139,68 @@ t('界面文案不得把 markdown 记号当正文（JSX 不解析 markdown）', 
   assert.deepEqual(bad, [], `JSX 文本里的 markdown 记号会原样显示给用户：\n${bad.join('\n')}`)
 })
 
+
+/**
+ * 同一段小工具函数不得在多个 `.tsx` 里各抄一份（**一处判据一处实现**）。
+ *
+ * 2026-11 实测：`errText`（异常 → 一行可读文案）在六个设置分区里逐字相同地抄了六份。
+ * 这份重复从不报错，只表现为「一处把「未知原因」改了、另一处没改」，而故障文案正是
+ * 用户唯一能照抄去搜索的那句话。现已收敛到 `features/settings/ui.tsx::errText`。
+ *
+ * 判据：以**函数名 + 函数体归一后逐字相同**为准（不是「名字相同」——同名不同体是
+ * 不同实现，合法的重载）。函数体取到匹配的收尾花括号为止，容忍嵌套。
+ *
+ * 反向对照：把 `settings/ui.tsx` 里的 `errText` 函数体复制回任一分区 → 本条点名两处文件。
+ */
+t('同一段小函数不得在多个 .tsx 里重复实现（一处判据一处实现）', () => {
+  /** @type {Map<string, {sig: string, files: string[]}>} */
+  const seen = new Map()
+  let scanned = 0
+  for (const f of JSX_FILES) {
+    const raw = readFileSync(new URL(f, SRC), 'utf8')
+    // 剥行注释与块注释：注释里贴示例函数体不算实现
+    const src = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
+    const re = /(?:export\s+)?function\s+([A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\([^)]*\)[^{]*\{/g
+    for (const m of src.matchAll(re)) {
+      const name = m[1]
+      let depth = 0
+      let i = src.indexOf('{', m.index)
+      const start = i
+      let end = -1
+      for (; i < src.length; i++) {
+        if (src[i] === '{') depth++
+        else if (src[i] === '}') {
+          depth--
+          if (depth === 0) {
+            end = i
+            break
+          }
+        }
+      }
+      if (end < 0) continue
+      const body = src.slice(start, end + 1).replace(/\s+/g, ' ').trim()
+      // 太短的包装函数（一行转发）不判：它们本就是零散的粘合层。
+      // 短于 60 字符的是零散粘合层（一行转发），不判——它们本就是一次性胶水。
+      if (body.length < 60) continue
+      scanned++
+      const sig = `${name}|${body}`
+      const hit = seen.get(sig)
+      if (hit) hit.files.push(f)
+      else seen.set(sig, { sig, files: [f] })
+    }
+  }
+  // 覆盖率下限：2026-11 实测 42 个 .tsx 里 155 个具名函数，其中 50 个函数体 ≥ 60 字符。
+  // 门槛钉在 40（低于实测 50，留重构余量）；取不到就是解析失效，断言会恒真。
+  // **边界**：本判据只看 `function name() {}` 具名声明，不看箭头函数赋值
+  // （`const f = () => …`）——箭头体的收尾识别在 JSX 里容易误判，宁可在文档里写明缺口，
+  // 也不写一条会静默失配的判据。新增共享函数时优先用 `function` 声明。
+  assert.ok(scanned > 40, `只扫到 ${scanned} 个函数体（实测应约 50），正则在 JSX 上可能失配，断言会假绿`)
+  const dups = [...seen.values()].filter((v) => v.files.length > 1)
+  assert.deepEqual(
+    dups.map((d) => `${d.sig.split('|')[0]} → ${d.files.join(', ')}`),
+    [],
+    '同一段函数在多个 .tsx 里逐字重复（收敛到一处共享模块）：',
+  )
+})
+
 await runCases(cases)

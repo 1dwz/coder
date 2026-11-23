@@ -399,6 +399,22 @@ export function Clamp({ text, lines = 2 }: { text: string; lines?: number }) {
   )
 }
 
+/**
+ * 异常 → 一行可读文案（**唯一实现**）。
+ *
+ * 六个设置分区曾各持一份逐字相同的副本（`General` / `Integrations` / `Models` /
+ * `Preview` / `Runtime` / `Extensions`）。重复的漂移不报错：一处把 `未知原因` 改掉、
+ * 另一处没改，同一个故障在不同分区就显示成两种说法——而故障文案正是用户唯一能照抄
+ * 去搜索的那句话。
+ *
+ * 判据：`Error` 取 `message`；`null`/`undefined`（react-query 的 `error` 可能是假值）
+ * 给「未知原因」而不是 `"null"`；其余 `String(e)`，不丢内容。
+ */
+export function errText(e: unknown): string {
+  if (!e) return '未知原因'
+  return e instanceof Error ? e.message : String(e)
+}
+
 /** 分区级读取失败：说明原因 + 给一个重试入口（不给重试等于让人只能 F5）。 */
 export function LoadError({ what, error, onRetry }: { what: string; error: string; onRetry?: () => void }) {
   return (

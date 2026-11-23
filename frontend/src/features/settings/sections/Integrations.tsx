@@ -5,7 +5,7 @@ import { useSettingsActions } from '@/state/actions'
 import { useNotice } from '@/state/notify'
 import { useMcpServers, usePlugins } from '@/state/query'
 import { Badge, Button, Field, Modal, Row } from '@/ui'
-import { LoadError, Loading, Section } from '@/features/settings/ui'
+import { LoadError, Loading, Section, errText } from '@/features/settings/ui'
 
 /**
  * 「集成」分区：MCP server 与 HTTP 插件。
@@ -40,10 +40,6 @@ function stateBadge(status: string) {
   return <Badge tone="dim">未连接</Badge>
 }
 
-function errText(e: unknown): string {
-  if (!e) return '未知原因'
-  return e instanceof Error ? e.message : String(e)
-}
 
 // ---------------------------------------------------------------------------
 // MCP
