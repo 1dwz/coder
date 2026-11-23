@@ -35,5 +35,26 @@ pub fn stamp_millis() -> String {
     Local::now().format("%Y%m%d-%H%M%S%3f").to_string()
 }
 
+/// 当前 Unix 秒（自 1970 起的整秒数）。
+///
+/// # 为什么集中在这里（而不是各模块自己写一遍）
+///
+/// 这条取值在本仓被抄过 **6 份**（`health` 两处、`llm/http`、`model_catalog`、
+/// `resident`、`toast`），其中三处还各自起了同名私有函数 `fn now_secs()`。
+/// 它们逐字相同，但这正是本模块文档开头写的那类问题：「时间戳的口径必须全库一致…
+/// 因此时间取值集中到本模块」。抄六份的代价不是今天的字节，而是有人只想在一处
+/// 加时钟偏移/测试注入时，剩下五份继续走真实时钟——症状是「一处修了、别处照旧」，
+/// 不报错。
+///
+/// **取不到时返回 0**（系统时钟早于 epoch，物理上不可能）。调用侧凡是拿它做
+/// 差值/排期的，都已按「0 = 时钟异常」处理（例如 `routes/files.rs` 的粘贴文件名
+/// 另有进程内序号兜底，见那里的注释）。
+pub fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests;

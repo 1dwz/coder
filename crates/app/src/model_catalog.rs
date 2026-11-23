@@ -75,13 +75,6 @@ pub const DEFAULT_SEARCH_LIMIT: usize = 20;
 /// 思考档位的规范顺序（与 `thinking::Level::ALL` 一致，本模块只做文本排序，不引依赖）。
 const LEVEL_ORDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 // ---------------------------------------------------------------------------
 // 对外结构
 // ---------------------------------------------------------------------------
@@ -139,7 +132,7 @@ impl CatalogSnapshot {
         if self.updated_at == 0 {
             return None;
         }
-        Some(now_secs().saturating_sub(self.updated_at))
+        Some(crate::clock::unix_secs().saturating_sub(self.updated_at))
     }
 }
 
@@ -181,13 +174,13 @@ impl ModelCatalog {
     fn store(&self, snap: Arc<CatalogSnapshot>) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.snapshot = Some(snap);
-        g.last_attempt = now_secs();
+        g.last_attempt = crate::clock::unix_secs();
     }
 
     /// 记一次失败的尝试（**不**动快照）。
     fn note_attempt(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        g.last_attempt = now_secs();
+        g.last_attempt = crate::clock::unix_secs();
     }
 
     /// 最近一次尝试距今的秒数；`None` = 从未尝试过（判据：一律视为「该试」）。
@@ -196,7 +189,7 @@ impl ModelCatalog {
         if g.last_attempt == 0 {
             return None;
         }
-        Some(now_secs().saturating_sub(g.last_attempt))
+        Some(crate::clock::unix_secs().saturating_sub(g.last_attempt))
     }
 
     /// 直接放一份快照进内存（**仅测试**：让端点的读侧不必真去下载上游）。
@@ -662,7 +655,7 @@ async fn refresh_inner(
         anyhow::bail!("上游目录为空，保留现有缓存");
     }
     let snap = Arc::new(CatalogSnapshot {
-        updated_at: now_secs(),
+        updated_at: crate::clock::unix_secs(),
         raw_total,
         entries,
     });

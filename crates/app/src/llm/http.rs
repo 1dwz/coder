@@ -654,10 +654,7 @@ pub(in crate::llm) async fn post_raw(
 /// 为什么自己算而不是只认 `Retry-After`：实测中转站普遍只发 `x-ratelimit-*`，
 /// 只认标准头时这些上游的建议全部丢失，表现是「它说等 60s，我们 3s 就撞回去」。
 fn retry_after_from_headers(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = crate::clock::unix_secs();
     retry_after_from_headers_at(headers, now)
 }
 

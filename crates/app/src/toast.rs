@@ -158,7 +158,7 @@ pub fn health_json(db: &crate::db::Db) -> serde_json::Value {
 
 /// 记录一次发送尝试的结果（纯计数，供读数与测试）。
 fn record(ok: bool, err: Option<String>, foreground: bool) {
-    LAST_AT.store(now_secs(), Ordering::Relaxed);
+    LAST_AT.store(crate::clock::unix_secs(), Ordering::Relaxed);
     LAST_FOREGROUND.store(foreground, Ordering::Relaxed);
     if ok {
         SENT_OK.fetch_add(1, Ordering::Relaxed);
@@ -168,13 +168,6 @@ fn record(ok: bool, err: Option<String>, foreground: bool) {
     if let Ok(mut g) = LAST_ERROR.lock() {
         *g = err;
     }
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// 发一条通知（**不**绑定点击行为）：只回答「能不能弹到系统」。

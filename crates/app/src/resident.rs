@@ -45,14 +45,6 @@ pub const MAX_LAST_PANIC_CHARS: usize = 200;
 /// 从而训练出「这个红可以忽略」的习惯 —— 那比没有这条读数更糟。
 pub const STALL_TICK_MULTIPLE: u64 = 3;
 
-/// 当前 Unix 秒。取不到（时钟早于 epoch，物理不可能）时返回 0。
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// 单个常驻任务的状态（注册表的内部表示）。
 #[derive(Debug, Clone)]
 struct Entry {
@@ -110,7 +102,7 @@ impl ResidentRegistry {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.entry(name).or_insert_with(|| Entry {
             interval_secs,
-            last_tick_secs: now_secs(),
+            last_tick_secs: crate::clock::unix_secs(),
             panics: 0,
             last_panic: None,
         });
@@ -127,7 +119,7 @@ impl ResidentRegistry {
     /// 返回 `(读数, 被省略数)`：条目数超过 `MAX_RESIDENTS` 时截断并如实报出省略数，
     /// 不静默丢弃（读数面板上「少一行」是最容易骗人的形态）。
     pub fn snapshot(&self) -> (Vec<ResidentStatus>, usize) {
-        let now = now_secs();
+        let now = crate::clock::unix_secs();
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let total = map.len();
         let list: Vec<ResidentStatus> = map
@@ -158,7 +150,7 @@ impl ResidentRegistry {
     fn complete_round(&self, name: &'static str) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = map.get_mut(name) {
-            e.last_tick_secs = now_secs();
+            e.last_tick_secs = crate::clock::unix_secs();
         }
     }
 

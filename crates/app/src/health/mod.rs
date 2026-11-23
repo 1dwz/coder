@@ -18,10 +18,7 @@ static START_SECS: AtomicU64 = AtomicU64::new(0);
 
 /// 记录进程起始时刻（幂等，只记第一次）。`bootstrap` 调用，使 uptime 语义正确。
 pub fn mark_start() {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = crate::clock::unix_secs();
     let _ = START_SECS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
 }
 
@@ -31,10 +28,7 @@ fn uptime_secs() -> u64 {
     if start == 0 {
         return 0;
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = crate::clock::unix_secs();
     now.saturating_sub(start)
 }
 
