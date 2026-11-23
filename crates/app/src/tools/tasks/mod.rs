@@ -50,7 +50,22 @@ const MAX_TASKS: usize = 400;
 ///
 /// 与 `poll_interval_secs` 的关系：退避从 5s 拥到 60s，120s 内恰好能将三档。
 /// 再小会让短任务多走一轮往返，再大又会越过「人还能忍受的 UI 静默期」。
-const DEFAULT_WAIT_SECS: u64 = 120;
+pub(crate) const DEFAULT_WAIT_SECS: u64 = 120;
+
+/// `wait_task` 的**初始**轮询间隔（秒）。之后每轮 ×2，封顶 [`MAX_POLL_INTERVAL_SECS`]。
+///
+/// 抽成常量而不留在 `.unwrap_or(5)` 里：工具描述写着「默认 5s，最小 1s」，
+/// 判据 `工具描述里的参数默认值与常量一致` 要拿它去比对（2026-11-24）。
+pub(crate) const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
+/// 指数退避的封顶（秒）。描述里写作「封顶 60」。
+pub(crate) const MAX_POLL_INTERVAL_SECS: u64 = 60;
+/// `poll_interval_secs` 的下界。描述里写作「最小 1」。
+pub(crate) const MIN_POLL_INTERVAL_SECS: u64 = 1;
+
+/// `get_task_output` 的 `max_lines` 缺省值。描述里写作「默认 200」。
+pub(crate) const DEFAULT_OUTPUT_LINES: u64 = 200;
+/// `get_task_output` 的 `max_lines` 上界。描述里写作「clamp 到 2000」。
+pub(crate) const MAX_OUTPUT_LINES: u64 = 2000;
 
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()

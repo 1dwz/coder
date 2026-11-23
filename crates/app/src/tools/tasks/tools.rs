@@ -18,7 +18,8 @@ use super::exec::{ASYNC_DEFAULT_TIMEOUT, ASYNC_HARD_LIMIT};
 use super::view::{fit_side, fmt_task};
 use super::{
     claim_delivery, exec, fmt_dur, lock_ok, now_ms, output_bytes, settle, Delivery, Task,
-    TaskManager, WaiterGuard, DEFAULT_WAIT_SECS,
+    TaskManager, WaiterGuard, DEFAULT_OUTPUT_LINES, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_WAIT_SECS,
+    MAX_OUTPUT_LINES, MAX_POLL_INTERVAL_SECS, MIN_POLL_INTERVAL_SECS,
 };
 use crate::tools::shell::ShellInfo;
 use crate::tools::ToolContext;
@@ -185,8 +186,8 @@ pub async fn wait_task(
     let mut interval = Duration::from_secs(
         args.get("poll_interval_secs")
             .and_then(|v| v.as_u64())
-            .unwrap_or(5)
-            .clamp(1, 60),
+            .unwrap_or(DEFAULT_POLL_INTERVAL_SECS)
+            .clamp(MIN_POLL_INTERVAL_SECS, MAX_POLL_INTERVAL_SECS),
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(max_wait);
 
@@ -290,8 +291,8 @@ pub async fn get_task_output(tm: &TaskManager, args: &serde_json::Value) -> Exec
     let max = args
         .get("max_lines")
         .and_then(|v| v.as_u64())
-        .unwrap_or(200)
-        .clamp(1, 2000) as usize;
+        .unwrap_or(DEFAULT_OUTPUT_LINES)
+        .clamp(1, MAX_OUTPUT_LINES) as usize;
 
     let inner = lock_ok(&task.inner);
     let mut text = format!("任务 {}（状态: {}）\n", task.id, inner.status);

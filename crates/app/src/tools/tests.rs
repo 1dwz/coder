@@ -561,7 +561,7 @@ fn 读取类工具的落盘路径不被放行分支抹掉() {
     assert_eq!(result["stored"], "C:/tmp/tool-1-0001-read_file.txt");
 }
 
-/// `run_command` 描述里写死的数字必须与本仓常量一致。
+/// 工具描述里写死的数字必须与本仓常量一致。
 ///
 /// 为什么需要（2026-11-24，对照 cline / Roo Code 的做法之后发现的）：
 /// 工具的 `description` 是模型**唯一**读得到的契约。描述里写「默认 60s，最大 300s」
@@ -571,55 +571,120 @@ fn 读取类工具的落盘路径不被放行分支抹掉() {
 ///
 /// cline 的对照做法是把上限抽成共享常量再在描述里插值（`${MAX_READ_LINES}`）；
 /// 本仓的 `description` 是 `&'static str` 字面量，插值要把它改成 `String`——
-/// 为一个纯展示字段引入运行期拼接不划算。**替代方案是判据**：让测试从源码里
-/// 把常量值读出来，再断言行字面量包含它。改常量后测试立刻红，逼人同步描述。
+/// 为一个纯展示字段引入运行期拼接不划算。**替代方案是判据**：让测试把常量值
+/// 拼成期望串，再去描述里找。改任一侧都立刻红，逼人同步两边。
 ///
-/// 反向对照（2026-11-24 实测）：把描述里的「最大 300s」改成「最大 400s」→ 本用例红；
-/// 把 `SYNC_HARD_LIMIT` 从 300 改成 301 → 本用例红。还原即绿。
+/// 同时验证「参数 schema 里的默认值说明」——`run_background` / `wait_task` 的数字
+/// 写在 `timeout_secs` / `poll_interval_secs` 的 `description` 字段里，同样是契约的一部分。
+///
+/// 反向对照（2026-11-24 实测，四个方向）：
+/// · 描述里「最大 300s」改成「最大 400s」→ 红；
+/// · `SYNC_HARD_LIMIT` 300 → 301 → 红；
+/// · `wait_task` 的「默认 120 秒」改成 130 → 红；
+/// · `MAX_POLL_INTERVAL_SECS` 60 → 61 → 红。
 #[test]
-fn run_command描述里的数字与常量一致() {
+fn 工具描述里的数字与常量一致() {
+    use crate::tools::exec;
+    use crate::tools::tasks::{
+        DEFAULT_OUTPUT_LINES, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_WAIT_SECS, MAX_OUTPUT_LINES,
+        MAX_POLL_INTERVAL_SECS, MIN_POLL_INTERVAL_SECS,
+    };
+
     let defs = BuiltinTools::builtin_defs();
-    let rc = defs
-        .iter()
-        .find(|d| d.name == "run_command")
-        .expect("内置工具里没有 run_command");
-    let d = &rc.description;
+    let by_name = |n: &str| {
+        defs.iter()
+            .find(|d| d.name == n)
+            .unwrap_or_else(|| panic!("内置工具里没有 {n}"))
+    };
 
-    // (描述里该出现的字面量, 常量实际值, 常量名)
-    let checks: [(String, u64, &str); 4] = [
-        (
-            format!("默认 {}s", crate::tools::exec::SYNC_DEFAULT_TIMEOUT),
-            crate::tools::exec::SYNC_DEFAULT_TIMEOUT,
-            "SYNC_DEFAULT_TIMEOUT",
-        ),
-        (
-            format!("最大 {}s", crate::tools::exec::SYNC_HARD_LIMIT),
-            crate::tools::exec::SYNC_HARD_LIMIT,
-            "SYNC_HARD_LIMIT",
-        ),
-        (
-            format!("超过 {} 行", crate::tools::exec::TRUNC_LINES),
-            crate::tools::exec::TRUNC_LINES as u64,
-            "TRUNC_LINES",
-        ),
-        (
-            format!("{}KB", crate::tools::exec::MAX_BYTES / 1024),
-            (crate::tools::exec::MAX_BYTES / 1024) as u64,
-            "MAX_BYTES",
-        ),
-    ];
-
+    // (工具名, 是否查 schema 文本, 期望出现的字面量)
+    // schema 文本 = 参数描述里也会写默认值，同样要跟常量同步。
     let mut bad = Vec::new();
-    for (needle, value, name) in checks {
-        if !d.contains(&needle) {
-            bad.push(format!(
-                "描述里找不到「{needle}」——{name} 实际是 {value}，描述没跟上"
-            ));
+    let mut check = |tool: &str, in_schema: bool, needle: String| {
+        let d = by_name(tool);
+        let hay = if in_schema {
+            format!(
+                "{}
+{}",
+                d.description, d.parameters
+            )
+        } else {
+            d.description.clone()
+        };
+        if !hay.contains(&needle) {
+            bad.push(format!("{tool}: 找不到「{needle}」"));
         }
-    }
+    };
+
+    // run_command：主体描述
+    check(
+        "run_command",
+        false,
+        format!("默认 {}s", exec::SYNC_DEFAULT_TIMEOUT),
+    );
+    check(
+        "run_command",
+        false,
+        format!("最大 {}s", exec::SYNC_HARD_LIMIT),
+    );
+    check(
+        "run_command",
+        false,
+        format!("超过 {} 行", exec::TRUNC_LINES),
+    );
+    check(
+        "run_command",
+        false,
+        format!("{}KB", exec::MAX_BYTES / 1024),
+    );
+
+    // run_background：主体描述 + schema 的 timeout_secs 说明
+    check(
+        "run_background",
+        false,
+        format!("最大 {} 小时", exec::ASYNC_HARD_LIMIT / 3600),
+    );
+    check(
+        "run_background",
+        true,
+        format!("默认 {}", exec::ASYNC_DEFAULT_TIMEOUT),
+    );
+
+    // wait_task：主体描述与 schema 都写了默认等待与退避参数
+    check(
+        "wait_task",
+        false,
+        format!("默认只等 {DEFAULT_WAIT_SECS} 秒"),
+    );
+    check("wait_task", true, format!("默认 {DEFAULT_WAIT_SECS}"));
+    check(
+        "wait_task",
+        true,
+        format!("默认 {DEFAULT_POLL_INTERVAL_SECS}"),
+    );
+    check("wait_task", true, format!("最小 {MIN_POLL_INTERVAL_SECS}"));
+    check("wait_task", true, format!("封顶 {MAX_POLL_INTERVAL_SECS}"));
+    check(
+        "wait_task",
+        false,
+        format!("最大 {}", exec::ASYNC_HARD_LIMIT),
+    );
+
+    // get_task_output：schema 的 max_lines 说明
+    check(
+        "get_task_output",
+        true,
+        format!("默认 {DEFAULT_OUTPUT_LINES}"),
+    );
+    check("get_task_output", true, format!("{MAX_OUTPUT_LINES}"));
+
     assert!(
         bad.is_empty(),
-        "run_command 描述与执行常量不一致（模型会按错的阈值推理）:\n  {}",
-        bad.join("\n  ")
+        "工具描述与执行常量不一致（模型会按错的阈值推理）：
+  {}",
+        bad.join(
+            "
+  "
+        )
     );
 }
