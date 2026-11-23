@@ -99,6 +99,16 @@ type RequestOpts = {
   signal?: AbortSignal
   /** 允许 2xx 但不是 JSON 的响应（目前只有 DELETE 204） */
   allowEmpty?: boolean
+  /**
+   * 这些**非 2xx** 状态码也按成功处理，返回解析后的 body。
+   *
+   * 只给「错误状态码本身就是读数」的端点用——目前是 `/api/health` 的 503：
+   * 它返回的是**完整的健康快照**（`status: "degraded"` + `degraded_because`），
+   * 只是借 503 让外部 watchdog 能据此判定「进程活着但不可用」。
+   * 当错误抛掉的后果是状态机把「服务降级」误报成「连不上后端」，
+   * 且设置页那段 `data.status !== 'ok'` 的降级展示成了死代码。
+   */
+  okStatuses?: number[]
 }
 
 function joinQuery(path: string, query?: Record<string, string | number | boolean | undefined>) {
@@ -166,7 +176,7 @@ export async function request<T>(
     }
   }
 
-  if (!resp.ok) {
+  if (!resp.ok && !(opts.okStatuses?.includes(resp.status) ?? false)) {
     const body = parsed as { error?: unknown; message?: unknown } | undefined
     const msg =
       (typeof body?.error === 'string' && body.error) ||
@@ -212,7 +222,11 @@ export async function request<T>(
 // ---------------------------------------------------------------------------
 
 export const api = {
-  health: (signal?: AbortSignal) => request<Health>('/api/health', { signal, timeoutMs: 5_000 }),
+  // 503 也是**成功读数**：它带完整快照（`status: "degraded"` + 判据码），只是借 503
+  // 让外部 watchdog 能区分「进程活着但不可用」。当错误抛掉会丢掉整份快照，状态机随之
+  // 误报 offline，设置页的降级展示也永远执行不到。
+  health: (signal?: AbortSignal) =>
+    request<Health>('/api/health', { signal, timeoutMs: 5_000, okStatuses: [503] }),
 
   sessions: (signal?: AbortSignal) =>
     request<SessionRow[]>('/api/sessions', { signal }),

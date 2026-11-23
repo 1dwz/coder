@@ -177,6 +177,54 @@ describe('api/sse 帧解析', () => {
   })
 })
 
+/**
+ * `/api/health` 的 **503 是读数，不是失败**。
+ *
+ * 为什么（2026-11-24 实测）：后端对降级（DB 探针失败 / MCP 连不上 / 常驻任务停摆）
+ * 返回 **503 + 完整快照**（`status:"degraded"` + `degraded_because`），借 503 让外部
+ * watchdog 能区分「进程活着但不可用」。而 `request` 对非 2xx 一律抛 `ApiError` 并丢弃
+ * 解析结果，于是：
+ *   · `useHealth().data` 恒为 undefined → `deriveConnection` 判成 **offline**，
+ *     用户看到「连不上后端」，真相是服务好好的但库有问题；
+ *   · `Runtime.tsx` 里 `data.status !== 'ok'` 那段降级展示**永远执行不到**（死代码）。
+ *
+ * 反向对照：把 `api.health` 的 `okStatuses: [503]` 删掉 → 本组红。
+ */
+describe('api.health 把 503 当读数返回（不是 HTTP 失败）', () => {
+  beforeEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('503 + degraded 快照 → 正常 resolve 出 status 与判据码', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ status: 'degraded', degraded_because: ['db_probe_failed'], version: '1.0.0' }),
+          { status: 503 },
+        ),
+      ),
+    )
+    const h = await api.health()
+    expect(h.status).toBe('degraded')
+    expect(h.degraded_because).toEqual(['db_probe_failed'])
+  })
+
+  it('200 + ok 快照仍照常返回（没把 503 的处理写成「接受一切」）', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ status: 'ok', degraded_because: [] }), { status: 200 })),
+    )
+    const h = await api.health()
+    expect(h.status).toBe('ok')
+  })
+
+  it('504 仍按失败抛错（只有 503 是读数）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"timeout"}', { status: 504 })))
+    await expect(api.health()).rejects.toBeInstanceOf(ApiError)
+  })
+})
+
 describe('连接状态机（ADR-13）', () => {
   it('health 失败 → offline（与业务错误无关）', () => {
     expect(deriveConnection({ ok: false }).connection).toBe('offline')
