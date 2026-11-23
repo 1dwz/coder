@@ -209,4 +209,43 @@ console.log(
 )
 })
 
+/**
+ * 架构文档 §2 的 `routes/` 关心点清单必须与实际文件一一对应。
+ *
+ * 为什么需要（2026-11-24 实测）：那一行原先只列了 7 个（`runs` / `files` / `mcp_plugins` /
+ * `prompt` / `tool_registry` / `tasks` / `respond`），而 `routes/` 下实际有 16 个关心点文件。
+ * 漏掉的 9 个让读者以为 HTTP 面只有那 7 块——而「改代码时先定位层次」正是这张表的用途，
+ * 按它去找会找不到入口。
+ *
+ * 判据两侧取实况：目录里的 `routes/*.rs`（排除装配点 `mod` / `table` 与测试）⇄
+ * 文档 §2 那行反引号里列出的名字。双向差集。
+ *
+ * 反向对照（2026-11-24 实测）：从文档那行删掉 `sessions` → 红并点名 `sessions`。
+ */
+t('⑤ 架构文档的 routes 关心点清单与实际文件一致', () => {
+  // `ROOT` 是 `URL` 对象——`readdirSync` 要字符串路径（同文件 §① 的 `fileURLToPath` 用法）。
+  const dir = fileURLToPath(new URL('crates/app/src/routes', ROOT))
+  const actual = fs.readdirSync(dir, { withFileTypes: true })
+    .filter((e) => e.isFile() && e.name.endsWith('.rs'))
+    .map((e) => e.name.slice(0, -3))
+    .filter((n) => n !== 'mod' && n !== 'table' && !n.includes('test'))
+  assert.ok(actual.length >= 10, `routes/ 下只找到 ${actual.length} 个关心点文件（<10）`)
+
+  const line = doc.split(/\r?\n/).find((l) => l.includes('| HTTP 面 |'))
+  assert.ok(line, '架构文档里找不到「| HTTP 面 |」那一行——表格改名后判据已失联')
+  const declared = new Set([...line.matchAll(/`([a-z_]+)`/g)].map((m) => m[1]))
+  // 那行还写了目录名与两个装配点——它们不是「关心点」，不参与对账。
+  declared.delete('routes')
+  declared.delete('mod')
+  declared.delete('table')
+  assert.ok(declared.size >= 10, `文档只列出 ${declared.size} 个关心点（<10）`)
+
+  const onlyFs = actual.filter((n) => !declared.has(n)).sort()
+  const onlyDoc = [...declared].filter((n) => !actual.includes(n)).sort()
+  const msgs = []
+  if (onlyFs.length) msgs.push('目录里有、文档没列（按表找不到入口）：' + onlyFs.join(', '))
+  if (onlyDoc.length) msgs.push('文档列了、目录里没有（死名字）：' + onlyDoc.join(', '))
+  assert.deepEqual(msgs, [], msgs.join('\n  '))
+})
+
 await runCases(cases)

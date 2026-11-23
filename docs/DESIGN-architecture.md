@@ -47,7 +47,7 @@ Windows 上的**单进程服务器**：Rust（axum + SQLite）后端，React 前
 | 层 | 目录/文件 | 职责 | 不该做的事 |
 | --- | --- | --- | --- |
 | 进程装配 | `main.rs`（入口）与 `app.rs` / `boot.rs` / `watch.rs` / `runner.rs` / `cli.rs`、`state.rs`、`paths.rs` | 启动顺序、常驻任务、共享状态、路径解析 | 不含业务判定 |
-| HTTP 面 | `routes/`（按关心点分：`runs`、`files`、`mcp_plugins`、`prompt`、`tool_registry`、`tasks`、`respond`） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
+| HTTP 面 | `routes/`（按关心点分，**一个关心点一个文件**：`runs` / `sessions` / `chat` / `files` / `tasks` / `settings` / `models` / `mcp_plugins` / `prompt` / `polish` / `goal` / `health` / `catalog` / `tool_registry` / `notify` / `webassets` / `respond`；`mod` 与 `table` 是装配点，不是关心点） | 解析请求、状态码分流、组装 DTO | 不写 agent 逻辑、不直接操作别的模块内部 |
 | 任务生命周期 | `runs/`、`agent/` | 活跃注册表、事件出口、轮次循环、压缩 | 不解析 HTTP |
 | 领域能力 | `tools/`、`mcp/`、`plugins/`、`skills.rs`、`goal/` | 能做什么 | 不管权限（权限在 `pipeline`） |
 | 跨模块收尾 | `background_inject.rs` | 后台任务终态 → 结果回注所属会话（任务层不可能持 `AppState`，故走回调登记，见 §6） | 不自己起进程、不自己做工具权限判定 |
