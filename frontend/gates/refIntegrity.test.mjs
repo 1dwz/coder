@@ -437,6 +437,67 @@ function deadPathsIn(line, fromRel) {
 const cases = []
 const register = (name, fn) => cases.push([name, fn])
 
+/**
+ * ⓪′：根 `README.md`「目录结构」块里点名的**路径**必须真实存在。
+ *
+ * 为什么需要（2026-11-24 实测）：右侧那一列是路径（`llm/`、`health/`、`todo.rs`…），
+ * 而它从不被任何门禁核对——`architectureDoc` 只管 `docs/DESIGN-architecture.md` 的符号，
+ * `refIntegrity` 的其它条只管**反引号**与 markdown 链接两种形态。于是新模块拆出来之后
+ * README 里不写，或模块改名后 README 不跟，都没有任何提示：读者按「目录结构」去找一个
+ * 不存在的目录，或以为某个能力没有落点。
+ *
+ * 判据只覆盖**目录结构代码块**（`## 目录结构` 后第一个 ```text 块），且只取
+ * 「行首的路径词」——块里还有大量说明文字，全扫会误报。
+ *
+ * 反向对照（2026-11-24 实测）：把 `health/` 改成 `healthX/` → 红并点名；还原即绿。
+ */
+register('⓪′ README 目录结构里的路径都真实存在', () => {
+  const readme = readFileSync(path.join(ROOT, 'README.md'), 'utf8')
+  const start = readme.indexOf('## 目录结构')
+  assert.ok(start > 0, 'README 里找不到「## 目录结构」——标题改名后判据已失联')
+  const fenceStart = readme.indexOf('```', start)
+  const fenceEnd = readme.indexOf('```', fenceStart + 3)
+  assert.ok(fenceStart > 0 && fenceEnd > fenceStart, '目录结构块不是围栏代码块')
+  const block = readme.slice(fenceStart + 3, fenceEnd)
+
+  const bad = []
+  let checked = 0
+  // 块内有一行**零缩进**的基准目录（`crates/app/src/`），其后的缩进行都相对它。
+  // 不跟踪基准会把 `lib.rs` 当成仓库根下的文件，一口气误报几十条。
+  let base = ''
+  const lines = block.split('\n')
+  const nextStartsIndented = (i) => {
+    const nx = lines[i + 1]
+    return !!nx && /^[ \t]+\S/.test(nx)
+  }
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx]
+    // 段标题行 = 零缩进、**且紧跟下一行是缩进成员**。
+    // 这条比「有无说明文字」稳：`crates/common/  跨 crate 共享类型…` 下面**没有**
+    // 缩进成员，所以它不开启新段（否则它会把基准带成 `crates/common/`，后面 `lib.rs`
+    // 就全错位）；而 `crates/app/src/` 与 `frontend/` 下面都有，正是要的两个基准。
+    if (line && !line.startsWith(' ') && !line.startsWith('\t')) {
+      // 必须取**整行开头到第一个空白**的完整词（`\S+\/`，贪婪），不能用惰性
+      // `\S+?\/`——后者会把 `crates/app/src/` 截成 `crates/`（第一个 `/` 就停），
+      // 于是后面所有成员都相对错了基准，一口气误报几十条。
+      const head = /^(\S+\/)(?:\s|$)/.exec(line)
+      if (head && nextStartsIndented(idx)) base = head[1]
+      continue
+    }
+    // 行首（缩进）的「路径词」：以 / 结尾的目录、或带 .rs 的文件
+    const m = /^\s{2,}(\S+(?:\/|\.rs))\s{2,}/.exec(line)
+    if (!m) continue
+    const token = m[1]
+    // 只认仓库内路径：跳过 Windows 盘符 / 外部项目名
+    if (/^[A-Z]:/i.test(token) || token.includes('://')) continue
+    const full = path.join(ROOT, base, token)
+    checked++
+    if (!existsSync(full)) bad.push(`${base}${token}（该路径不存在）`)
+  }
+  assert.ok(checked >= 25, `只解析到 ${checked} 条路径（<25）——目录结构块写法变了`)
+  assert.deepEqual(bad, [], 'README 目录结构点名的路径不存在（模块改了名/搬了家）：\n  ' + bad.join('\n  '))
+})
+
 register('① 记忆双链都指向真实存在的记忆文件', () => {
   assert.ok(MEM_NAMES.size > 20, `记忆文件太少（${MEM_NAMES.size}）——路径可能不对，判据已失联`)
   assert.ok(MEM_FILES.length > 20, `扫描到的记忆/规则文件太少（${MEM_FILES.length}）`)

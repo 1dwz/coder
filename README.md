@@ -78,7 +78,8 @@ crates/app/src/
   agent/                       agent 循环（run_dispatch / run_exec / 工具轮执行）、
                                build_system_prompt、压缩 compaction；子模块按关心点切：
                                round_support（续写提示 / 结论摘要 / 注入标记）、
-                               system_assembly（system 与首轮上下文的装配入口）
+                               system_assembly（system 与首轮上下文的装配入口）、
+                               context_assembly（历史重建 / 上下文段与插入消息注入）
   system_prompt.rs             上下文段（Section + render_sections）：技能 / lazy MCP / 命令三段
                                每轮进 <capabilities>，工作区不存在提示走首轮 user 消息
   prompt_render.rs             system 装配：minijinja 模板渲染 + env 段生成 + 模型热切换时的 env 刷新
@@ -95,7 +96,9 @@ crates/app/src/
   routes/                      HTTP 面（含 runs / sessions / settings / tools / health 等）
   health/                      /api/health 的真实读数（探针失败即 503，不硬编码）
   tools/ tool_catalog.rs        内置工具分发；schema 缓存与装配；下发/执行共用一处门禁
-                               （工作区只读回退）
+                               （工作区只读回退）。tasks/ 内部按关心点切：
+                               生命周期（注册表 / 看门狗 / 终态）、tools（四个工具入口）、
+                               view（渲染与输出窗口切分）
   pipeline.rs                  工具能力门禁（工作区不存在⇒只读）：装配期与执行期共用的
                                唯一判据（装配期在 tool_assembly::apply_pipeline）
   encoding.rs / glob.rs / tool_schema.rs   通用小工具：编码探测与转换、Glob 匹配、
