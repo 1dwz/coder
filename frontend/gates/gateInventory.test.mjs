@@ -37,6 +37,7 @@ const REGISTERED = new Set([
   'contextBudget.test.mjs',
   'contrast.test.mjs',
   'cssContrast.test.mjs',
+  'dbWriteDiscipline.test.mjs',
   'docLinks.test.mjs',
   'feedbackVisibility.test.mjs',
   'fileSize.test.mjs',

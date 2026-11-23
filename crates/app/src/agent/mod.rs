@@ -158,7 +158,12 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
                 return None;
             }
         }
-        let _ = state.db.touch_session(&run.session_id);
+        // 不吞失败（`let _ =` 已删，2026-11-24）：`updated_at` 是侧栏 `ORDER BY` 的依据
+        // （`db/sessions.rs` 的 `list_sessions`），静默失败的表现是「这条会话不再上浮」，
+        // 没有任何读数说明为什么。`.coder/rules/长期维护规程.md` 三禁止 `let _ = db.xxx(...)`。
+        if let Err(e) = state.db.touch_session(&run.session_id) {
+            tracing::warn!(session = %run.session_id, "刷新会话 updated_at 失败: {e:#}");
+        }
         // 首轮用户消息落地后，后台生成会话标题。
         // 仅当会话仍是默认标题时才生成（见 title 模块），且失败不影响主任务。
         //
@@ -848,7 +853,10 @@ pub(super) fn inject_pending_inputs(
         }) {
             return false;
         }
-        let _ = state.db.touch_session(session_id);
+        // 同上：静默失败会让会话不再按「最近活动」上浮，且无从诊断。
+        if let Err(e) = state.db.touch_session(session_id) {
+            tracing::warn!(session = %session_id, "刷新会话 updated_at 失败: {e:#}");
+        }
     }
     debug_assert_eq!(
         messages.len(),

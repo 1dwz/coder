@@ -81,9 +81,15 @@ pub(super) async fn run_exec(
                 tools.join(", ")
             },
         );
-        let _ = state
+        // 不吞失败（`let _ =` 已删，2026-11-24）：与真实路径同一条纪律——正文没落库，
+        // 刷新后这一轮就是空会话。见 `round_support::persist_finish_summary` 与主循环
+        // 对 `assistant_msg` 的处理，两处都记日志。
+        if let Err(e) = state
             .db
-            .insert_message(session_id, NewMessage::assistant(&reply));
+            .insert_message(session_id, NewMessage::assistant(&reply))
+        {
+            tracing::warn!(session = %session_id, "mock 回复落库失败（刷新后本轮为空）: {e:#}");
+        }
         return Some(reply);
     };
     // 会话粘性：把会话 id 随每次 LLM 请求发给上游（`X-Session-Id`），让中转把本会话

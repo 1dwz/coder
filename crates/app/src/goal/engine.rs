@@ -242,8 +242,14 @@ pub fn continue_if_idle(state: &SharedState, session_id: &str) -> bool {
     // 正常完成收尾，于是 `after_run` 又判「目标仍 active」→ 无限 mock 循环（每轮都往
     // 会话里写一条消息）。把目标标成 blocked 并留可读原因，比静默空转诚实。
     if crate::settings::active_model_for_session(&state.db, Some(session_id)).is_none() {
-        tracing::warn!(session = %session_id, "没有可用模型，目标续跑已停下（目标标记为 blocked）");
-        let _ = state.db.update_session_goal(
+        // 落库失败必须留痕（`let _ =` 已删，2026-11-24）：这一行是**打断无限 mock 循环**
+        // 的唯一动作。上面那段注释说明了循环是怎么来的——「没模型 → run_exec 走 mock →
+        // 正常完成 → after_run 又判 active → 再续跑」。若这条状态迁移静默失败，目标会停在
+        // `active`，而调用方只看返回值、看不到失败，于是循环照样成立，且**没有任何读数**
+        // 说明原因。`.coder/rules/长期维护规程.md` 三明确禁止 `let _ = db.xxx(...)`。
+        //
+        // 记 `error` 而非 `warn`：这是「静默空转」的成因，恢复动作是人工处理这条日志。
+        if let Err(e) = state.db.update_session_goal(
             session_id,
             GoalUpdate {
                 objective: None,
@@ -251,7 +257,12 @@ pub fn continue_if_idle(state: &SharedState, session_id: &str) -> bool {
                 token_budget: None,
                 expected_goal_id: Some(goal.goal_id),
             },
-        );
+        ) {
+            tracing::error!(
+                session = %session_id,
+                "没有可用模型，但把目标标成 blocked 失败：目标会停在 active，续跑可能无限空转: {e:#}"
+            );
+        }
         return false;
     }
     let prompt = super::continuation_prompt(&goal);
