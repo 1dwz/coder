@@ -64,12 +64,27 @@ pub(crate) fn cap_tool_result_text(text: String, tool: &str) -> (String, Option<
 ///   都在说「路径在 `stored` 里」，而模型拿到的 JSON 里没有这个键。
 /// - 结论卡不裁，但工具本身可能给了路径（`run_command` 的完整 stdout），照旧要透传。
 ///
-/// 判据只有一条：**JSON 顶层有 `stored` 就照抄，没有就 `None`**。不重新裁、不改文本。
+/// 判据：**JSON 顶层的 `stored` 指向的必须是本仓自己落的盘**。
+///
+/// # 为什么不能无条件认（2026-11-24 从生产库实测到的缺陷）
+///
+/// 旧判据是「顶层有 `stored` 就照抄」。而**外部 MCP server 可以自己返回一个 `stored`
+/// 字段**——它不受本仓的回收管理，也不保证那份文件真的是完整副本。生产库里就有实例：
+/// `mcp__web__web_fetch` 返回了 `stored`，于是 `cap_tool_result_text` 被整个跳过，
+/// 一条 **840 KB 的 `output` 原样进了上下文**（另有一条 500 KB）。统一预算是 50 KiB，
+/// 这个洞让任何外部 server 都能一句话顶穿上下文。
+///
+/// 只认本仓两个落盘目录里的文件名：
+///   · `out-*.txt` —— `run_command` 的超长 stdout（`tools::exec`）
+///   · `tool-*.txt` —— 统一裁剪落的完整副本（`tools::spill`）
+///
+/// 这两类的回收判据在 `tempfiles` 里有对应实现，口径同源。外部路径一律不认，
+/// 让它们照常走 `fit_result` 裁剪——裁的时候本仓会自己落一份并给出自己的 `stored`。
 pub(crate) fn inherited_stored(result: &serde_json::Value) -> Option<String> {
-    result
-        .get("stored")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
+    let path = result.get("stored").and_then(|v| v.as_str())?;
+    let name = std::path::Path::new(path).file_name()?.to_str()?;
+    let ours = crate::tempfiles::is_spill_file(name) || crate::tempfiles::is_tool_output_file(name);
+    ours.then(|| path.to_string())
 }
 /// 是否收尾工具（结论卡）：它的结果**不得截断**。
 ///
@@ -268,5 +283,51 @@ mod tests {
              连字符或驼峰形态时不会被归一化，直接落到「未知工具」（同一个工具调用被当成不存在）：\
              {missing:?}"
         );
+    }
+
+    /// **外部 MCP server 自报的 `stored` 不得被认**——否则它能绕过上下文预算。
+    ///
+    /// 为什么（2026-11-24 从生产库实测）：`mcp__web__web_fetch` 返回了 `stored` 字段，
+    /// 旧判据「顶层有 `stored` 就照抄」于是让 `cap_tool_result_text` 整个跳过，
+    /// 一条 **840 KB 的 `output` 原样进了上下文**（另有一条 500 KB）。统一预算是 50 KiB。
+    ///
+    /// 判据：只认本仓两个落盘目录的文件名（`out-*.txt` / `tool-*.txt`），
+    /// 其余路径一律不认，让它们照常被 `fit_result` 裁。
+    ///
+    /// 反向对照：把 `inherited_stored` 改回无条件返回 `stored` → 本用例红。
+    #[test]
+    fn 外部自报的stored不被认() {
+        // 本仓自己的两类：认
+        for p in [
+            r"C:\Users\x\AppData\Local\Temp\coder-shell-tool\out-1234-0001.txt",
+            r"C:\Users\x\AppData\Local\Temp\coder-tool-output\tool-99-0000-mcp__web__web_fetch.txt",
+        ] {
+            let v = serde_json::json!({ "ok": true, "stored": p });
+            assert_eq!(
+                inherited_stored(&v).as_deref(),
+                Some(p),
+                "本仓自己落的盘必须认：{p}"
+            );
+        }
+        // 外部 server 编的：不认
+        for p in [
+            r"C:\Users\x\Downloads\whatever.txt",
+            "/tmp/external-cache.json",
+            "https://example.com/result.txt",
+            // 伪装成 tool- 但不在本仓目录里——判据只看文件名，这类是**已知边界**：
+            // 本仓无法区分「同名文件」与「真的自己落的」。名字判据的收益远大于这个风险
+            // （外部 server 不会刻意取 `tool-<ms>-<seq>-<tool>.txt` 这种形状）。
+        ] {
+            let v = serde_json::json!({ "ok": true, "stored": p });
+            assert_eq!(
+                inherited_stored(&v),
+                None,
+                "外部路径不得被认成「已有完整副本」：{p}"
+            );
+        }
+        // 没有 stored：None
+        assert_eq!(inherited_stored(&serde_json::json!({ "ok": true })), None);
+        // stored 不是字符串：None（不 panic）
+        assert_eq!(inherited_stored(&serde_json::json!({ "stored": 42 })), None);
     }
 }
