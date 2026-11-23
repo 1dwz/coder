@@ -212,4 +212,70 @@ t('文档 §3 的 _coder 信封字段与两个兼容头与实现一致', () => {
   assert.deepEqual(missingHeaders, [], '文档提到的头在代码里找不到（改名后插件读不到）：' + missingHeaders.join(', '))
 })
 
+/**
+ * `mcp.json` 的字段闭集：文档里那句「只认这些，多写的键被静默忽略」必须与
+ * `McpServerConfig` 的 **serde 线上名**一致。
+ *
+ * 为什么值得钉：这份文件是**用户手写**的（`%APPDATA%\coder\mcp.json`），多写或写错一个字
+ * 都不报错——serde 静默忽略，症状是「按文档配了 `requestTimeoutMs`，可它就是不生效」。
+ * 反方向（代码认、文档没写）同样有害：用户不知道有这个能力。
+ *
+ * 判据要处理 `#[serde(rename_all = "camelCase")]`：结构体是 `request_timeout_ms`，
+ * 线上名是 `requestTimeoutMs`。只比对线上名，不比 Rust 标识符。
+ *
+ * 单独放行 `idleTimeout`：文档明确写「仅为兼容旧配置保留，当前实现不生效」，
+ * 它在结构体里带 `#[allow(dead_code)]`。
+ *
+ * 反向对照（2026-11-24 实测）：把文档里的 `requestTimeoutMs` 改成 `timeoutMs` → 红并点名；
+ * 还原即绿。
+ */
+t('文档 mcp.json 的字段闭集与 McpServerConfig 的线上名一致', () => {
+  const doc = readFileSync(join(ROOT, 'docs/CONFIGURATION.md'), 'utf8')
+  const rs = stripRustComments(readFileSync(join(ROOT, 'crates/app/src/mcp/config.rs'), 'utf8'))
+
+  // 结构体字段 + serde 线上名（尊重 rename_all = camelCase）
+  const at = rs.indexOf('struct McpServerConfig')
+  assert.ok(at > 0, 'config.rs 里找不到 `struct McpServerConfig`——改名后判据已失联')
+  // rename_all 在结构体**上方**的属性里，窗口取前面 400 字符
+  const head = rs.slice(Math.max(0, at - 400), at)
+  const camel = /rename_all\s*=\s*"camelCase"/.test(head)
+  const body = bracesOf(rs, rs.indexOf('{', at))
+  const toCamel = (s) => s.replace(/_([a-z])/g, (_, c) => c.toUpperCase())
+  const wire = new Set()
+  for (const line of body.split('\n')) {
+    const f = /^\s*(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*:/.exec(line)
+    if (!f) continue
+    wire.add(camel ? toCamel(f[1]) : f[1])
+  }
+  assert.ok(wire.size >= 8, 'McpServerConfig 只解析出 ' + wire.size + ' 个字段')
+
+  // 文档那句「字段闭集（…）」之后到下一个空行，反引号里的标识符就是声明的闭集
+  const m = /字段闭集[^：:]*[：:]([\s\S]*?)\n\n/.exec(doc)
+  assert.ok(m, '文档里找不到「字段闭集…」那一段——写法变了，判据已失联')
+  const seg = m[1]
+  const docNames = new Set()
+  for (const mm of seg.matchAll(/`([A-Za-z][A-Za-z0-9]*)`/g)) docNames.add(mm[1])
+  // 段里还有 `eager` / `lazy` / `true` / `false` / `0` / `30s` 这类**取值**与
+  // `stdio` / `HTTP` 这类**说明词**，它们不是字段名。用显式白名单剔掉——
+  // 靠「像不像字段名」猜会漏（`eager` 长得就像）。
+  const NOT_FIELDS = new Set(['eager', 'lazy', 'true', 'false', 'stdio', 'HTTP', 'AND', 'OR'])
+  const declared = [...docNames].filter((x) => !NOT_FIELDS.has(x) && !/^\d/.test(x))
+  assert.ok(declared.length >= 6, '文档字段闭集只解析到 ' + declared.length + ' 个名字')
+
+  const IGNORED_IN_DOC = new Set(['idleTimeout']) // 文档明确写「仅为兼容保留、不生效」
+  const onlyDoc = declared.filter((x) => !wire.has(x))
+  const onlyWire = [...wire].filter((x) => !declared.includes(x) && !IGNORED_IN_DOC.has(x))
+
+  assert.deepEqual(
+    onlyDoc,
+    [],
+    '文档声明了但 McpServerConfig 不认（serde 静默忽略，用户配了不生效）：' + onlyDoc.join(', '),
+  )
+  assert.deepEqual(
+    onlyWire,
+    [],
+    'McpServerConfig 认但文档没写（用户不知道有这能力）：' + onlyWire.join(', '),
+  )
+})
+
 await runCases(cases)
