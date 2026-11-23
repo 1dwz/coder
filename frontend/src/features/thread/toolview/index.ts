@@ -31,6 +31,7 @@ import { editFileView, listDirView, readFileView, writeFileView } from '@/featur
 import { mcpReconnectView, todoView, useCommandView, useSkillView } from '@/features/thread/toolview/presenters/protocol'
 import { commandView } from '@/features/thread/toolview/presenters/shell'
 import { searchView } from '@/features/thread/toolview/presenters/search'
+import { parseEnvelope } from '@/features/thread/toolview/types'
 import type { ToolView } from '@/features/thread/toolview/types'
 
 /** 一个展示器：吃参数与结果字符串，产出渲染描述。**不许读外部状态。** */
@@ -71,6 +72,55 @@ export const PRESENTERS: Record<string, Presenter> = {
  * 返回的 `ToolView` 一定完整（`generic` 兜底），调用方不需要判空。
  */
 export function present(view: string, args: unknown, result: string | undefined): ToolView {
+  const key = String(view ?? '')
+  const v = pick(key, args, result)
+  return withFailureFallback(v, result)
+}
+
+/**
+ * 兜底：**后端说这次调用失败了（`ok:false`），胶囊就不能显示 `ok`**。
+ *
+ * # 为什么必须有这一层（2026-11 实测缺陷）
+ *
+ * `ToolCard::resolveState` 的缺省是 `{label:'ok', tone:'ok'}`——展示器不自报
+ * `state` 时，组件**假定成功**。而这条假定在历史重放路径上会给用户看假话：
+ * `Thread.tsx` 的历史分支只传 `result`、不传 `error`（那个只有 live 块的
+ * `block.status==='error'` 才有），展示器 `fs.ts` / `search.ts` 又从不设 `state`，
+ * 于是「读取/写入/编辑/搜索失败」在 F5 之后渲染成绿色 `ok`——左侧语义条也灭着。
+ * live 期间同一条调用显示正确，刷新后变成成功：这正是本仓最忌讳的
+ * 「刷新后样子不一样」与「胶囊说 ok、读数说失败」两种形态的叠加。
+ *
+ * # 为什么放在唯一入口、而不是逐个展示器补
+ *
+ * 「成败」的权威来源是信封里的 `ok`（后端 `ExecuteResponse` 的同一个字段，
+ * `run_command` 也是 `ok = exit == Some(0)`），19 个展示器读的是同一个字符串。
+ * 逐个补 `state` 是 19 份手抄的同一判据，漏一个就复现本缺陷（`external.ts`
+ * 上一轮已经漏过一次）。这里只判一次。
+ *
+ * # 为什么只补缺、不覆盖
+ *
+ * 展示器自报的 `state` 携带**更多信息**（`退出 1` / `已连接` / `无效`），
+ * 那比一个「失败」准；只在它没自报时补。`sev` 同理，取较高档。
+ *
+ * # 为什么不判 `ok:true` 就不成立
+ *
+ * `ok:true` 不等于「命令成功」——`run_command` 的非零退出码由 `shell.ts` 单独
+ * 判（`exit !== 0`），它给了 `state`，上面「只补缺」的规则保证不覆盖它。
+ */
+function withFailureFallback(v: ToolView, result: string | undefined): ToolView {
+  if (v.state !== undefined) return v
+  const env = parseEnvelope(result)
+  if (env.ok) return v
+  return {
+    ...v,
+    state: { label: '失败', tone: 'fail' },
+    // 3 是最高档（失败）；展示器自报的档位只可能是 0/1/2，取 3 即「取较高档」。
+    sev: 3,
+  }
+}
+
+/** 查表分派（原 `present` 的函数体，唯一入口在 [`present`]）。 */
+function pick(view: string, args: unknown, result: string | undefined): ToolView {
   const key = String(view ?? '')
   if (!key) return genericView(key, args, result)
   const fn = PRESENTERS[key]

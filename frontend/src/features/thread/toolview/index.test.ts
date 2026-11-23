@@ -217,3 +217,51 @@ describe('argItems：外部工具参数', () => {
     expect(argItems({ a: null, b: undefined, c: 1 }).map((i) => i.k)).toEqual(['c'])
   })
 })
+
+/**
+ * `ok:false` 不得渲染成成功——这是唯一入口的兜底，不是每个展示器的义务。
+ *
+ * 2026-11 实测缺陷：历史重放路径（`Thread.tsx` 的历史分支）只传 `result`、不传
+ * `error`（后者只有 live 块的 `block.status==='error'` 才有），而 `fs.ts` /
+ * `search.ts` 从不设 `state`，`resolveState` 缺省「成功」。于是失败的读/写/编辑/搜索
+ * 在 F5 之后渲染成绿色 `ok`、左侧语义条也灭着；live 期间同一条调用却是对的。
+ *
+ * 判据：**对每一个能产出 `ok:false` 的展示器**，`present()` 出来都必须带
+ * `state.tone === 'fail'`。不依赖逐个展示器记得写 `state`（`external.ts` 曾漏过一次）。
+ */
+describe('present：ok:false 一律补失败胶囊（不论展示器是否自报）', () => {
+  const failed = JSON.stringify({ ok: false, error: 'boom' })
+  const cases: Array<[string, unknown]> = [
+    ['read_file', { path: 'x' }],
+    ['write_file', { path: 'x', content: 'y' }],
+    ['edit_file', { path: 'x', old_string: 'a', new_string: 'b' }],
+    ['list_dir', { path: '.' }],
+    ['search_code', { pattern: 'x' }],
+    ['todo_write', { todos: [{ content: 'a', status: 'pending' }] }],
+    ['generic_unknown_tool', {}],
+  ]
+  for (const [name, args] of cases) {
+    it(`${name}：ok:false → 胶囊失败 + 语义条最高档`, () => {
+      const v = present(name, args, failed)
+      expect(v.state?.tone).toBe('fail')
+      expect(v.sev).toBe(3)
+    })
+  }
+
+  it('展示器自报的胶囊不被覆盖（`退出 1` 比「失败」更准）', () => {
+    const v = present('run_command', { command: 'x' }, JSON.stringify({ ok: false, output: 'a', exit_code: 1 }))
+    expect(v.state?.label).toBe('退出 1')
+  })
+
+  it('ok:true 且展示器没自报时不补胶囊（正常完成不谎报失败）', () => {
+    const v = present('read_file', { path: 'x' }, JSON.stringify({ ok: true, output: 'hello' }))
+    expect(v.state).toBeUndefined()
+    // `fs.ts` 从不设 `sev`（0 由 `ToolCard` 的 `?? 0` 兜底）；兜底层不凭空写值。
+    expect(v.sev).toBeUndefined()
+  })
+
+  it('非 JSON 纯文本（外部工具直出）不判失败', () => {
+    const v = present('mcp__srv__t', {}, 'plain text output')
+    expect(v.state).toBeUndefined()
+  })
+})
