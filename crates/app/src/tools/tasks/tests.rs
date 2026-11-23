@@ -1,6 +1,9 @@
 //! `tasks` 模块的单元测试（从 `mod.rs` 抽出，避免生产代码被测试淹没）。
 
 use super::*;
+// 工具入口切到 `tasks::tools` 后，`super::*` 不再带出这三项（它们随入口一起搬走了）。
+use crate::tools::exec::ASYNC_DEFAULT_TIMEOUT;
+use crate::tools::ToolContext;
 
 /// `lines_view` 的第三返回值：只有在「缓冲区已被裁剪」且请求 `head` 时才置位，
 /// 提示调用方「开头已不可恢复、返回的其实是中段」。
