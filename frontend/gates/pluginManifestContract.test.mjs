@@ -157,4 +157,59 @@ t('ManifestVar / ManifestTool 的每个字段都在文档里出现过', () => {
   assert.deepEqual(missing, [], '结构体字段没在文档 §2.1 里出现：\n  ' + missing.join('\n  '))
 })
 
+/**
+ * `_coder` 信封与两个兼容头：文档 §3 声明的字段/头名必须与实现逐字一致。
+ *
+ * 为什么需要：插件作者**只读文档**。信封字段名对不上时，插件读 `body._coder.session` 而
+ * coder 发的是 `session_id`——拿到 `undefined`，行为随插件语言不同（Python 报 KeyError、
+ * JS 静默 undefined），而 coder 侧一切正常、没有任何日志。
+ *
+ * 判据只取**常量与字面量**：`build_invoke_body` 的 `json!({...})` 键集合，以及
+ * `HEADER_SESSION_ID` / `HEADER_CWD` 两个常量的值。
+ *
+ * 反向对照（2026-11-24 实测）：把文档里的 `_coder.vars` 改成 `_coder.variables` → 红并点名；
+ * 还原即绿。
+ */
+t('文档 §3 的 _coder 信封字段与两个兼容头与实现一致', () => {
+  const doc = readFileSync(DOC, 'utf8')
+  const secStart = doc.indexOf('## 3.')
+  assert.ok(secStart > 0, '文档里找不到 §3——标题变了，判据已失联')
+  const secEnd = doc.indexOf('## 4.', secStart)
+  const sec = doc.slice(secStart, secEnd > 0 ? secEnd : undefined)
+
+  // 文档声明的 `_coder.*` 字段
+  const docFields = new Set([...sec.matchAll(/`_coder\.([a-z_]+)`/g)].map((m) => m[1]))
+  assert.ok(docFields.size >= 3, '文档 §3 只解析到 ' + docFields.size + ' 个 `_coder.*` 字段')
+
+  // 实现：`build_invoke_body` 里的 json!({...}) 键
+  const httpSrc = stripRustComments(readFileSync(join(ROOT, 'crates/app/src/plugins/http.rs'), 'utf8'))
+  const at = httpSrc.indexOf('"_coder".to_string(),')
+  assert.ok(at > 0, 'http.rs 里找不到 `_coder` 信封的构造')
+  const jsonAt = httpSrc.indexOf('json!({', at)
+  assert.ok(jsonAt > 0, '`_coder` 信封不是 json! 字面量——构造方式变了')
+  const envBody = bracesOf(httpSrc, httpSrc.indexOf('{', jsonAt))
+  const rustFields = new Set([...envBody.matchAll(/"([a-z_]+)"\s*:/g)].map((m) => m[1]))
+  assert.ok(rustFields.size >= 3, '`_coder` 信封只解析到 ' + rustFields.size + ' 个键')
+
+  const onlyDoc = [...docFields].filter((x) => !rustFields.has(x))
+  const onlyRust = [...rustFields].filter((x) => !docFields.has(x))
+  assert.deepEqual(onlyDoc, [], '文档写了但信封不发：' + onlyDoc.join(', '))
+  assert.deepEqual(onlyRust, [], '信封发了但文档没写（插件作者读不到契约）：' + onlyRust.join(', '))
+
+  // 两个兼容头：文档提到的名字必须在代码常量里逐字存在
+  const headerSrc =
+    stripRustComments(readFileSync(join(ROOT, 'crates/app/src/plugins/mod.rs'), 'utf8')) +
+    stripRustComments(readFileSync(join(ROOT, 'crates/app/src/plugins/config.rs'), 'utf8'))
+  const missingHeaders = []
+  for (const m of sec.matchAll(/`(X-Coder-[A-Za-z-]+)`/g)) {
+    const name = m[1]
+    if (!headerSrc.includes('"' + name + '"')) missingHeaders.push(name)
+  }
+  assert.ok(
+    sec.includes('X-Coder-Session-Id') || sec.includes('X-Coder-Cwd'),
+    '文档 §3 里没有任何 `X-Coder-*` 头——兼容头说明被删了？',
+  )
+  assert.deepEqual(missingHeaders, [], '文档提到的头在代码里找不到（改名后插件读不到）：' + missingHeaders.join(', '))
+})
+
 await runCases(cases)
