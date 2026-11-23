@@ -107,6 +107,24 @@ pub fn map_save(
     db.set_setting(key, &serde_json::to_string(map)?)
 }
 
+/// 从 JSON 对象键里删掉一个会话的条目（无则 no-op，**不写库**）。
+///
+/// 「读—改—写回整份」的第三条腿，与 [`map_load`] / [`map_save`] 同住：`session_models`
+/// 与 `session_presets` 曾各持一份逐字相同的 `remove`，两处都是
+/// 「`load_checked` → `map.remove` → 有变化才 `map_save`」。
+///
+/// 两条判据都不可省：
+/// - **用 `load_checked`**：读失败若当空表，写回会把别的会话的整份映射抹掉；
+/// - **无变化不写库**：`remove` 最常见的调用是「这个会话本来就没绑定」，
+///   照写一遍会让每个被删的会话都产生一次无意义写入（且在 WAL 里留痕）。
+pub fn map_remove(db: &Db, key: &str, session_id: &str) -> anyhow::Result<()> {
+    let mut map = map_load(db, key)?;
+    if map.remove(session_id).is_some() {
+        map_save(db, key, &map)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -104,11 +104,7 @@ pub fn set(db: &Db, session_id: &str, preset: Option<&str>) -> anyhow::Result<()
 
 /// 会话删除时清理其条目（无则 no-op，不写库）。
 pub fn remove(db: &Db, session_id: &str) -> anyhow::Result<()> {
-    let mut map = load_checked(db)?;
-    if map.remove(session_id).is_some() {
-        save(db, &map)?;
-    }
-    Ok(())
+    crate::settings::kv::map_remove(db, KEY, session_id)
 }
 
 /// 首条 user 消息落库时把**当前全局默认**快照进该会话（幂等：已有绑定行就不动）。

@@ -70,11 +70,7 @@ pub fn set(db: &Db, session_id: &str, model: &str) -> anyhow::Result<Option<Stri
 ///
 /// 与 [`set`] 同一条理由：读失败时若拿空表去写，会把整份映射清空。
 pub fn remove(db: &Db, session_id: &str) -> anyhow::Result<()> {
-    let mut map = load_checked(db)?;
-    if map.remove(session_id).is_some() {
-        save(db, &map)?;
-    }
-    Ok(())
+    crate::settings::kv::map_remove(db, KEY, session_id)
 }
 
 #[cfg(test)]
