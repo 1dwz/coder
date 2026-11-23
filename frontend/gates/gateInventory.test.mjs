@@ -32,6 +32,7 @@ const REGISTERED = new Set([
   'archEdges.test.mjs',
   'architectureDoc.test.mjs',
   'askContract.test.mjs',
+  'bodyFieldContract.test.mjs',
   'buildId.test.mjs',
   'chatEventCoverage.test.mjs',
   'checkpointEnvelope.test.mjs',
