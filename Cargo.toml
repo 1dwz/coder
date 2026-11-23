@@ -45,6 +45,11 @@ non_snake_case = "allow"
 # 因此适合作为门禁（`-D warnings` 下 clippy 会拒绝它们），防止回潮。
 unnecessary_trailing_comma = "warn"
 unnecessary_semicolon = "warn"
+# `unsafe` 块必须写明「为什么这里的不变量成立」（`// SAFETY:`）。同样属「无歧义」那一档：
+# 它不改任何行为，只是把已有的事实写下来。没有它，读代码的人无从判断那 12 处 unsafe
+# 里哪些真的安全、哪些是等着一颗雷；2026-11-24 实测这 12 处**一条注释都没有**。
+# 判据由 clippy 执行（`check.ps1` 用 `-D warnings`），不另写门禁。
+undocumented_unsafe_blocks = "warn"
 
 [profile.release]
 strip = true

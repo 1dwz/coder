@@ -44,6 +44,9 @@ fn rss_bytes() -> Option<u64> {
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: `PROCESS_MEMORY_COUNTERS` 是 POD，`zeroed()` 合法；按文档先写 `cb`（结构体
+    // 大小）再交给 `GetProcessMemoryInfo`，它只写结构体内部、不持有指针。
+    // `GetCurrentProcess()` 返回伪句柄，不需要关闭。
     unsafe {
         let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
         counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;

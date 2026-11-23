@@ -39,6 +39,9 @@ pub fn bring_to_front_when_seen(title: &'static str) {
         let name = wide(title);
         for _ in 0..160 {
             std::thread::sleep(Duration::from_millis(30));
+            // SAFETY: 两个指针都来自本函数的 `wide()` 产生的 `Vec<u16>`（UTF-16 + 结尾 NUL，
+            // 正是 Win32 要求的形态），且 `class` / `name` 在本作用域内一直存活、不会被释放
+            // 或改写，所以指针在调用期间有效。返回值是句柄，按 null 判定即安全。
             unsafe {
                 let mut hwnd = FindWindowW(class.as_ptr(), name.as_ptr());
                 if hwnd.is_null() {
@@ -65,6 +68,9 @@ pub fn bring_to_front(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    // SAFETY: 全部是「传一个句柄、不做指针解引用」的窗口操作。`hwnd` 已按 null 判过，
+    // 且 `IsWindow` 再确认一次它仍是有效窗口；即便它在两次调用之间被别的线程销毁，
+    // 这些 API 的行为也只是返回失败，不会造成内存不安全。`keybd_event` 不接受指针。
     unsafe {
         if IsWindow(hwnd) == 0 {
             return;
@@ -86,6 +92,9 @@ pub fn bring_to_front(hwnd: HWND) {
 pub fn processes_by_exe_name(name: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let want = format!("{}.exe", name.to_lowercase());
+    // SAFETY: 快照句柄由本函数创建、由本函数 `CloseHandle` 关闭，不逃逸；
+    // `PROCESSENTRY32W` 是 POD，`mem::zeroed()` 后按文档先写 `dwSize` 再交给
+    // `Process32FirstW/NextW` 填充。两个 API 都只写结构体内部、不持有它的指针。
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -132,6 +141,10 @@ pub fn main_window(pid: u32) -> usize {
         pid,
         found: std::ptr::null_mut(),
     };
+    // SAFETY: `slot` 是本栈上的 `&mut`，在 `EnumWindows` 返回前一直存活，且枚举是
+    // **同步**的（Win32 保证回调在该调用返回前全部执行完毕）——所以把它的裸指针交给
+    // 回调是安全的。回调 `enum_visible_of_pid` 只从 `isize` 还原成 `&mut WindowSlot`
+    // 并写 `found`，不跨线程、不保存指针。
     unsafe {
         EnumWindows(
             Some(enum_visible_of_pid),
@@ -144,6 +157,8 @@ pub fn main_window(pid: u32) -> usize {
 /// 枚举顶层窗口，找到本进程拥有的 #32770 对话框（不依赖标题）。
 unsafe fn find_own_dialog(pid: u32) -> HWND {
     let mut ctx = CtxForDialog { pid, found: None };
+    // SAFETY: 与 `main_window` 同一条不变量——`ctx` 在同步枚举期间存活，
+    // 回调只写其中的 `found`。
     unsafe { EnumWindows(Some(enum_cb), &mut ctx as *mut CtxForDialog as isize) };
     ctx.found.unwrap_or(std::ptr::null_mut())
 }
@@ -154,6 +169,10 @@ struct CtxForDialog {
     found: Option<HWND>,
 }
 
+/// # Safety
+///
+/// 只能作为 `EnumWindows` 的回调传入，且 `lparam` 必须是 [`find_own_dialog`] 里那个
+/// `&mut CtxForDialog` 的地址——本函数立刻把它还原成 `&mut` 并写 `found`。
 unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: isize) -> i32 {
     let ctx = &mut *(lparam as *mut CtxForDialog);
     let mut out_pid = 0u32;
@@ -171,6 +190,11 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: isize) -> i32 {
 }
 
 /// 枚举窗口，取该 pid 的**主可见顶层窗口**（带标题、且不是 WebView 宿主窗口）。
+///
+/// # Safety
+///
+/// 只能作为 `EnumWindows` 的回调传入，且 `lparam` 必须是 [`main_window`] 里那个
+/// `&mut WindowSlot` 的地址——本函数立刻把它还原成 `&mut` 并写 `found`。
 unsafe extern "system" fn enum_visible_of_pid(hwnd: HWND, lparam: isize) -> i32 {
     let slot = &mut *(lparam as *mut WindowSlot);
     let mut out_pid = 0u32;

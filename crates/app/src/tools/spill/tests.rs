@@ -33,7 +33,7 @@ fn isolated() -> (std::sync::MutexGuard<'static, ()>, PathBuf) {
     let base = std::env::temp_dir().join(format!("coder-tool-output-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).expect("建隔离落盘目录");
-    // SAFETY 说明：`set_var` 在新版 Rust 里是 unsafe（多线程下读写环境变量存在数据竞争）。
+    // SAFETY: `set_var` 在新版 Rust 里是 unsafe（多线程下读写环境变量存在数据竞争）。
     // 本模块用 `TEST_LOCK` 把**本模块内**的读写全部串行化，而其它模块不读这个变量。
     #[allow(unused_unsafe)]
     unsafe {

@@ -65,6 +65,11 @@ mod win {
 
     /// 已知文件夹路径（如 文档/用户主目录），失败返回 None。
     pub fn known_folder(id: &GUID) -> Option<PathBuf> {
+        // SAFETY: `SHGetKnownFolderPath` 成功时（`hr >= 0`）把一块由 **COM 分配器**
+        // 持有的 NUL 结尾 UTF-16 串写进 `p`，所有权转移给调用方，必须用 `CoTaskMemFree`
+        // 释放——本函数正是这么做的，且失败路径直接 return（那时不写 `p`）。
+        // 扫长度用的是同一次调用给出的串；`from_raw_parts` 的 `len` 由扫描得出，
+        // 不越界。
         unsafe {
             let mut p: *mut u16 = std::ptr::null_mut();
             // KF_FLAG_DEFAULT = 0，htoken = 当前用户
@@ -94,6 +99,7 @@ mod win {
     const DRIVE_RAMDISK: u32 = 6;
 
     pub fn drives() -> Vec<(String, String)> {
+        // SAFETY: `GetLogicalDrives` 无参数、无指针，返回位图，永远是安全的。
         let mask = unsafe { GetLogicalDrives() };
         let mut out = Vec::new();
         for i in 0..26u32 {
@@ -103,6 +109,8 @@ mod win {
             let letter = (b'A' + i as u8) as char;
             let root = format!("{letter}:\\");
             let wroot: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wroot` 是刚构造的 UTF-16 + 结尾 NUL，形态正是 `GetDriveTypeW`
+            // 要求的；它在本作用域内不被修改或释放，调用期间指针有效。
             let ty = unsafe { GetDriveTypeW(wroot.as_ptr()) };
             if !matches!(
                 ty,
@@ -112,6 +120,9 @@ mod win {
             }
             // 卷标（网络盘/异常时可能失败，回落简单标签）
             let mut buf = [0u16; 128];
+            // SAFETY: 输入 `wroot` 同上一处（UTF-16 + NUL、作用域内存活）；
+            // 输出缓冲 `buf` 是 `[u16; 128]`，`buf.len()` 如实传入，API 不会写出边界。
+            // 其余四个 `null_mut()` 参数文档允许为空（表示不取该项）。
             let ok = unsafe {
                 GetVolumeInformationW(
                     wroot.as_ptr(),
