@@ -342,8 +342,9 @@ pub async fn report(cwd: &str) -> serde_json::Value {
         }
         _ => None,
     };
-    // 前缀：`""` = 工作区就是仓库根；`work/` = 工作区在子目录；拿不到就不裁剪
-    // （宁可多报，也不要把「不知道范围」显示成「没改动」）。
+    // 前缀：`""` = 工作区就是仓库根；`work/` = 工作区在子目录。
+    // 拿不到的处置见下面 `scope_known`（**不是**「退回不裁剪」——那句是旧注释，
+    // 与后来的修复矛盾：不裁剪会把整个仓库的改动报给子目录工作区）。
     let prefix = match &prefix_out {
         GitOut::Done(0, out, _) => Some(out.trim().replace('\\', "/")),
         _ => None,
