@@ -665,11 +665,6 @@
   color: var(--err);
 }
 
-.f-tool__pill--warn {
-  border-color: var(--warn);
-  color: var(--warn);
-}
-
 .f-tool__pill--run {
   border-color: var(--accent);
   color: var(--accent);

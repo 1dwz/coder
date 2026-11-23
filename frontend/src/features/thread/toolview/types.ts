@@ -147,13 +147,18 @@ type ToolBody =
 export type Stat = { text: string; tone?: 'add' | 'del'; role?: 'range' }
 
 /**
- * 状态胶囊的档位（`ok` / `fail` / `warn` / `run`）。
+ * 状态胶囊的档位（`ok` / `fail` / `run`）。
  *
  * 它**只有一个来源**：`running` / 失败 / 展示器自报。组件不再自己判断
  * 「错误了就是 fail」——那会让「工具跑完但命令非零退出」与「工具本身没跑起来」
  * 画成同一个样子，而前者用户该看输出、后者该看原因。
+ *
+ * 第四档 `warn`（预览稿里的「待确认」）已删除：本仓没有工具审批门
+ * （`docs/DESIGN-codex-parity.md` 的 ① 行），没有任何入口能产出它，
+ * 保留档位只会让后来者以为存在「待确认」形态。删档位而不是只删样式，
+ * 是为了让「想加待确认」的人先撞上编译错误，而不是得到一个无色胶囊。
  */
-export type ToolState = { label: string; tone: 'ok' | 'fail' | 'warn' | 'run' }
+export type ToolState = { label: string; tone: 'ok' | 'fail' | 'run' }
 
 /** 左侧语义条的严重度档位（0 = 无条）。 */
 type SevLevel = 0 | 1 | 2 | 3
