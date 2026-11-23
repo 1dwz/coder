@@ -329,7 +329,13 @@ t('本轮的四个新接线逐条在场（回归时点名是哪一个丢了）',
  * `POST /api/sessions/:id/queueX` → 红并点名该端点；还原即绿。
  */
 t('文档点名的端点都真实存在（单向：文档 → 代码）', () => {
-  const doc = readFileSync(path.join(ROOT, 'docs/CONFIGURATION.md'), 'utf8')
+  // 扫**全部 docs/*.md**，不只 CONFIGURATION.md：`PLUGIN-API.md` 也点名了自己的管理端点，
+  // 而它此前不在任何判据的射程内（2026-11-24 手工核对过它那 6 条，当时全对）。
+  // 单扫一份的实现会把「另一份文档里的死端点」留给用户去 curl 一个 404。
+  const docDir = path.join(ROOT, 'docs')
+  const docs = readdirSync(docDir).filter((f) => f.endsWith('.md'))
+  assert.ok(docs.length >= 5, `docs/ 下只找到 ${docs.length} 个 .md`)
+
   const norm = (p) => p.split('?')[0].replace(/:[A-Za-z_]+/g, ':p').replace(/\/$/, '')
 
   // 后端已有集合：复用上面的 BACKEND（同一份解析口径，不另写一套）
@@ -339,15 +345,31 @@ t('文档点名的端点都真实存在（单向：文档 → 代码）', () => 
   }
   assert.ok(have.size > 50, `后端只解析到 ${have.size} 个「方法+路径」——解析口径可能变了`)
 
+  // 两种写法都要认（`PLUGIN-API.md` 的端点表是第二种，正文散提是第一种）：
+  //   ① `POST /api/x`  —— 散文里顺带提
+  //   ② `| `/api/x` | POST |` —— Markdown 表格（路径在前、方法在后）
+  // 只认 ① 时，插件文档那张表的**每一行都扫不到**——判据看起来在跑，实际对它整个失明。
+  const PATTERNS = [
+    /\b(GET|POST|PUT|DELETE|PATCH) (\/api\/[A-Za-z0-9_/:{}-]+)/g,
+    /^\|\s*`(\/api\/[A-Za-z0-9_/:{}-]+)`\s*\|\s*(GET|POST|PUT|DELETE|PATCH)\s*\|/gm,
+  ]
   const missing = []
   let checked = 0
-  for (const m of doc.matchAll(/\b(GET|POST|PUT|DELETE|PATCH) (\/api\/[A-Za-z0-9_/:{}-]+)/g)) {
-    const [, verb, rawPath] = m
-    const p = norm(rawPath)
-    checked++
-    if (!have.has(`${verb} ${p}`)) missing.push(`${verb} ${rawPath}`)
+  for (const f of docs) {
+    const doc = readFileSync(path.join(docDir, f), 'utf8')
+    for (const [re, inverted] of [
+      [PATTERNS[0], false],
+      [PATTERNS[1], true],
+    ]) {
+      for (const m of doc.matchAll(re)) {
+        const verb = inverted ? m[2] : m[1]
+        const rawPath = inverted ? m[1] : m[2]
+        checked++
+        if (!have.has(`${verb} ${norm(rawPath)}`)) missing.push(`${f}: ${verb} ${rawPath}`)
+      }
+    }
   }
-  assert.ok(checked >= 20, `文档里只扫到 ${checked} 个端点提法（<20）——正则或文档写法变了`)
+  assert.ok(checked >= 20, `docs/ 里只扫到 ${checked} 个端点提法（<20）——正则或文档写法变了`)
   assert.deepEqual(
     missing,
     [],
