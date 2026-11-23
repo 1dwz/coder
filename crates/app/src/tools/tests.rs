@@ -560,3 +560,66 @@ fn 读取类工具的落盘路径不被放行分支抹掉() {
     }
     assert_eq!(result["stored"], "C:/tmp/tool-1-0001-read_file.txt");
 }
+
+/// `run_command` 描述里写死的数字必须与本仓常量一致。
+///
+/// 为什么需要（2026-11-24，对照 cline / Roo Code 的做法之后发现的）：
+/// 工具的 `description` 是模型**唯一**读得到的契约。描述里写「默认 60s，最大 300s」
+/// 「超过 2000 行或 50KB」，而实现由 `SYNC_DEFAULT_TIMEOUT` / `SYNC_HARD_LIMIT` /
+/// `TRUNC_LINES` / `MAX_BYTES` 决定——**这两组数字之间没有任何联系**。改常量而忘了
+/// 改描述，模型就会按错的阈值推理（例如以为 60s 后还有余量，实际早就被终止）。
+///
+/// cline 的对照做法是把上限抽成共享常量再在描述里插值（`${MAX_READ_LINES}`）；
+/// 本仓的 `description` 是 `&'static str` 字面量，插值要把它改成 `String`——
+/// 为一个纯展示字段引入运行期拼接不划算。**替代方案是判据**：让测试从源码里
+/// 把常量值读出来，再断言行字面量包含它。改常量后测试立刻红，逼人同步描述。
+///
+/// 反向对照（2026-11-24 实测）：把描述里的「最大 300s」改成「最大 400s」→ 本用例红；
+/// 把 `SYNC_HARD_LIMIT` 从 300 改成 301 → 本用例红。还原即绿。
+#[test]
+fn run_command描述里的数字与常量一致() {
+    let defs = BuiltinTools::builtin_defs();
+    let rc = defs
+        .iter()
+        .find(|d| d.name == "run_command")
+        .expect("内置工具里没有 run_command");
+    let d = &rc.description;
+
+    // (描述里该出现的字面量, 常量实际值, 常量名)
+    let checks: [(String, u64, &str); 4] = [
+        (
+            format!("默认 {}s", crate::tools::exec::SYNC_DEFAULT_TIMEOUT),
+            crate::tools::exec::SYNC_DEFAULT_TIMEOUT,
+            "SYNC_DEFAULT_TIMEOUT",
+        ),
+        (
+            format!("最大 {}s", crate::tools::exec::SYNC_HARD_LIMIT),
+            crate::tools::exec::SYNC_HARD_LIMIT,
+            "SYNC_HARD_LIMIT",
+        ),
+        (
+            format!("超过 {} 行", crate::tools::exec::TRUNC_LINES),
+            crate::tools::exec::TRUNC_LINES as u64,
+            "TRUNC_LINES",
+        ),
+        (
+            format!("{}KB", crate::tools::exec::MAX_BYTES / 1024),
+            (crate::tools::exec::MAX_BYTES / 1024) as u64,
+            "MAX_BYTES",
+        ),
+    ];
+
+    let mut bad = Vec::new();
+    for (needle, value, name) in checks {
+        if !d.contains(&needle) {
+            bad.push(format!(
+                "描述里找不到「{needle}」——{name} 实际是 {value}，描述没跟上"
+            ));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "run_command 描述与执行常量不一致（模型会按错的阈值推理）:\n  {}",
+        bad.join("\n  ")
+    );
+}

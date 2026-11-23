@@ -33,10 +33,10 @@ pub const SYNC_HARD_LIMIT: u64 = 300;
 pub const ASYNC_DEFAULT_TIMEOUT: u64 = 3600;
 pub const ASYNC_HARD_LIMIT: u64 = 86400;
 
-const TRUNC_LINES: usize = 2000;
+pub(crate) const TRUNC_LINES: usize = 2000;
 const HEAD_LINES: usize = 1000;
 const TAIL_LINES: usize = 1000;
-const MAX_BYTES: usize = 50 * 1024;
+pub(crate) const MAX_BYTES: usize = 50 * 1024;
 const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 /// 流式解码器：把字节流逐块解码为文本，跨块边界保持多字节字符完整。
