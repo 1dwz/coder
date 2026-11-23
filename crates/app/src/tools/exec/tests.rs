@@ -428,3 +428,25 @@ fn pipe_decoder_finish_残留不完整不panic() {
     assert_eq!(dec2.finish(), "");
     assert_eq!(dec2.finish(), "", "finish 应幂等");
 }
+
+/// stdout 与 stderr 都为空时，必须**明说「跑了但没输出」**，而不是只陈述「空」。
+///
+/// 为什么（2026-11-24，对账 SWE-agent 的 ACI 原则「Make silence explicit」）：
+/// 一句 `(无输出)` 与「命令根本没执行 / 失败且未捕获输出」在模型眼里同形，
+/// 它会因此重跑一次或换命令。带上成功语义，模型才不必怀疑自己那一步是否生效。
+///
+/// 反向对照：把 `compose` 里的这句话改回 `"(无输出)"` → 本用例红。
+#[test]
+fn compose_空输出必须明说已成功执行() {
+    let sh = ShellInfo {
+        name: "pwsh".into(),
+        program: std::path::PathBuf::from("pwsh"),
+        flag: "-Command",
+        is_powershell: true,
+    };
+    let out = compose(&sh, b"", b"", Some(0), false, 60, false).0;
+    assert!(
+        out.contains("成功") && out.contains("没有产生任何输出"),
+        "空输出必须说明命令已成功执行（否则模型无法与「失败且未捕获」区分）: {out:?}"
+    );
+}

@@ -447,8 +447,12 @@ fn compose(
     let out = decode(so, sh.is_powershell);
     let err = decode(se, sh.is_powershell);
     // stdout 与 stderr 分段返回，来源可辨（合并会丢失来源且顺序不保证）
+    //
+    // 两者都空时必须**明说「跑了但没输出」**（2026-11-24，对账 SWE-agent 的 ACI 原则）：
+    // 一句 `(无输出)` 只陈述了「空」，而空与「命令没执行 / 失败且未捕获」在模型眼里
+    // 同形——它会去重跑一次或换命令。显式带上成功语义，模型才不必怀疑。
     let raw = if out.trim().is_empty() && err.trim().is_empty() {
-        "(无输出)".to_string()
+        "(命令已执行成功，没有产生任何输出)".to_string()
     } else if out.trim().is_empty() {
         format!("--- stderr ---\n{err}")
     } else if err.trim().is_empty() {

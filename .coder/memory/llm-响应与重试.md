@@ -175,5 +175,5 @@ PageRank 排序 → 二分搜索塞进 token 预算 → 每轮自动注入。本
 | 缓存按 mtime 失效 | `hot_reload::FileFingerprint`（存在性 + mtime + 大小，定长） | `hot_reload.rs` |
 
 结论：**检索/上下文选择这条线不改**。`search_code` 已带 `include` 通配（`*.rs`，同时比
-文件名与相对路径，见 `tools/search.rs::matches_include`），「按文件类型收窄」这个最常见的
+文件名与相对路径，见 `tools/search.rs::include_matches`），「按文件类型收窄」这个最常见的
 需求已经有了；引入 Aider 式索引的收益抵不上多语言语法包的维护成本。
