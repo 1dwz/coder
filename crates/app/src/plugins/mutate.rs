@@ -12,6 +12,11 @@ impl PluginManager {
     pub async fn disconnect(&self, name: &str) -> bool {
         let mut guard = self.plugins.write().await;
         if let Some(p) = guard.iter_mut().find(|p| p.config.name == name) {
+            // **必须递增代次**（2026-11-24 补齐，与 `mcp::disconnect` 对齐）：连接是异步的，
+            // 在飞的那次握手回来时 `accepts_connect_result` 会校验代次——不递增的话，
+            // 「点了断开，过一会它自己又连上」就会复现。`Plugin::generation` 的文档
+            // 本来就写着「不校验代次会让在飞结果把刚置下的 Idle 又拨回 Connected」。
+            p.generation = p.generation.wrapping_add(1);
             p.status = PluginStatus::Idle;
             tracing::info!(plugin = %name, "插件已断开");
             true
@@ -36,6 +41,9 @@ impl PluginManager {
             };
             p.config.enabled = enabled;
             if !enabled {
+                // 同 `disconnect`：递增代次，否则在飞的连接会把这个刚禁用的插件
+                // 静默恢复成 Connected——这与 MCP 侧 `set_enabled` 注释里写的是同一条不变量。
+                p.generation = p.generation.wrapping_add(1);
                 p.status = PluginStatus::Idle;
             }
         }

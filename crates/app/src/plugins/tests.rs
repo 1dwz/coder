@@ -727,3 +727,56 @@ async fn 启停写回文件() {
     assert_eq!(st[0]["enabled"], serde_json::json!(false), "禁用应持久化");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **断开与禁用都必须递增代次**（与 `mcp::disconnect` / `mcp::set_enabled` 对齐）。
+///
+/// 为什么（2026-11-24 实测到的两条并行状态机分叉）：连接是异步且慢的，
+/// `accepts_connect_result` 靠「状态仍是 Connecting + 代次未变」决定要不要写回结果。
+/// `disconnect` / `set_enabled(false)` 若只把状态置 Idle 而不递增代次，在飞的那次握手
+/// 回来时会通过校验，把刚断开的插件拨回 `Connected`——用户看到的就是
+/// 「点了断开，过一会它自己又连上了」；已禁用的插件同理会被静默恢复。
+///
+/// `Plugin::generation` 的文档本来就写着这条，但两处实现原先都没做。
+///
+/// 反向对照：把 `p.generation = p.generation.wrapping_add(1);` 从这两处删掉 → 本用例红。
+#[tokio::test]
+async fn 断开与禁用都递增代次() {
+    let dir = tmp_dir("gen-bump");
+    std::fs::write(
+        dir.join("plugins.json"),
+        r#"{ "plugins": [
+            { "name": "a", "url": "http://127.0.0.1:1", "enabled": true },
+            { "name": "b", "url": "http://127.0.0.1:2", "enabled": true }
+        ] }"#,
+    )
+    .unwrap();
+    let mgr = PluginManager::load(&dir, reqwest::Client::new());
+    async fn gen_of(mgr: &PluginManager, name: &str) -> u64 {
+        mgr.plugins
+            .read()
+            .await
+            .iter()
+            .find(|p| p.config.name == name)
+            .map(|p| p.generation)
+            .expect("插件应存在")
+    }
+
+    // 断开：代次必须 +1
+    let before = gen_of(&mgr, "a").await;
+    assert!(mgr.disconnect("a").await, "断开应成功");
+    let after = gen_of(&mgr, "a").await;
+    assert!(
+        after > before,
+        "断开必须递增代次（否则在飞连接会把 Idle 拨回 Connected）：{before} -> {after}"
+    );
+
+    // 禁用：同样必须 +1
+    let before_b = gen_of(&mgr, "b").await;
+    mgr.set_enabled("b", false).await.expect("禁用应成功");
+    let after_b = gen_of(&mgr, "b").await;
+    assert!(
+        after_b > before_b,
+        "禁用必须递增代次（否则在飞连接会静默恢复已禁用项）：{before_b} -> {after_b}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
