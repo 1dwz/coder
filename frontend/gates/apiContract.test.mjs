@@ -573,4 +573,86 @@ if (process.env.API_CONTRACT_DEBUG) {
   }
 }
 
+
+/**
+ * 手写的响应类型字段，必须与后端**同一处** `json!({...})` 的键一致。
+ *
+ * 为什么需要（2026-11 的真实缺陷，见 `types.ts` 顶部注释）：旧 `BackgroundTask` 把四个
+ * 字段名写错了（`elapsed_ms`←`duration_ms`、`log_bytes`←`stdout_bytes`、
+ * `finished_at`←`ended_at`、`cwd`←后端从不发）。后果是设置页「运行」分区的耗时与输出
+ * 体积**永远是空的**——而那两个读数正是判断「在干活还是卡住了」的唯一依据。
+ * TypeScript 拦不住：类型是手写的，它只保证前端自己前后一致。
+ *
+ * 判据：对下面登记的每一对（Rust 文件里的 `json!` 体 ↔ 前端 `export type`），
+ * 取「顶层键」与「顶层字段」做双向差集，任一方向有差即红。
+ *
+ * **边界（如实写明，不假装全覆盖）**：只覆盖后端用 `serde_json::json!({...})` 手写键的
+ * 响应。用 `#[derive(Serialize)]` 结构体返回的响应不在此列——那需要读 serde 的
+ * rename_all / skip_serializing_if 语义，静态判据会变成易失配的正则。这类继续靠
+ * 逐个 handler 的注释指回代码。
+ *
+ * 反向对照（2026-11-24 实测）：把前端 `BackgroundTask` 的 `duration_ms` 改回旧的
+ * `elapsed_ms` → 红并点名两个方向的具体键；还原即绿。
+ */
+t('手写响应类型的字段与后端 json! 键一致（字段名写错时界面静默空读数）', () => {
+  /** @type {Array<[string, string, string]>} Rust 文件、锚点、前端类型名 */
+  const PAIRS = [['crates/app/src/tools/tasks/mod.rs', '"id": t.id,', 'BackgroundTask']]
+
+  const keysOfJsonBody = (src, anchorAt) => {
+    // 从锚点回退到最近的 json!({，再括号配平地取整个对象体
+    const at = src.lastIndexOf('json!({', anchorAt)
+    assert.ok(at >= 0, '锚点前找不到 `json!({`，锚点写法变了')
+    const open = src.indexOf('{', at)
+    let depth = 0
+    let j = open
+    while (j < src.length) {
+      const c = src[j]
+      if (c === '"') {
+        j++
+        while (j < src.length) {
+          if (src[j] === '\\') {
+            j += 2
+            continue
+          }
+          if (src[j] === '"') break
+          j++
+        }
+      } else if (c === '{') depth++
+      else if (c === '}') {
+        depth--
+        if (depth === 0) break
+      }
+      j++
+    }
+    const body = src.slice(open, j + 1)
+    return new Set([...body.matchAll(/"([a-z_0-9]+)"\s*:/g)].map((m) => m[1]))
+  }
+
+  const bad = []
+  for (const [rustRel, anchor, typeName] of PAIRS) {
+    const src = readFileSync(path.join(ROOT, rustRel), 'utf8')
+    const at = src.indexOf(anchor)
+    assert.ok(at >= 0, `${rustRel} 里找不到锚点 ${anchor}——后端改了写法，判据已失联`)
+    const beKeys = keysOfJsonBody(src, at)
+    assert.ok(beKeys.size >= 5, `${rustRel} 的 json! 体只解析出 ${beKeys.size} 个键`)
+
+    const fe = readFileSync(path.join(ROOT, 'frontend/src/api/types.ts'), 'utf8')
+    const k = fe.indexOf(`export type ${typeName} = {`)
+    assert.ok(k >= 0, `types.ts 里找不到 export type ${typeName}`)
+    const feKeys = new Set(
+      [...fe.slice(k, fe.indexOf('\n}', k)).matchAll(/^\s{2}([a-z_0-9]+)\??\s*:/gm)].map((m) => m[1]),
+    )
+
+    const onlyBe = [...beKeys].filter((x) => !feKeys.has(x))
+    const onlyFe = [...feKeys].filter((x) => !beKeys.has(x))
+    if (onlyBe.length || onlyFe.length) {
+      bad.push(
+        `${typeName}：后端有而前端没声明 → [${onlyBe.join(', ')}]；` +
+          `前端声明了但后端不发 → [${onlyFe.join(', ')}]`,
+      )
+    }
+  }
+  assert.deepEqual(bad, [], '响应字段名两侧不一致（界面会静默显示空读数）：\n  ' + bad.join('\n  '))
+})
+
 await runCases(cases)
