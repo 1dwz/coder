@@ -240,3 +240,31 @@ Server）/ `typescript-client` / `automation` 四个仓库。**只拿到 README 
 | checkpointing / token caching | `run_events` 三层回收 + `messages` 表；无独立 token 缓存层 | 本仓的「缓存」由上游前缀缓存承担（system 逐字节稳定），不在进程内另做 |
 
 结论：**不改**。这是第六条排除性结论。
+
+## 与 sst/opencode 的对账（2026-11-24，读 `dev` 分支源码 + docs mdx 原文）
+
+opencode 是 TypeScript（Bun + Effect + Drizzle + SQLite），服务端常驻 + SSE + React 前端，
+**形态与本仓最接近**，所以对得最细。取数：`raw.githubusercontent.com/sst/opencode/dev/<path>`，
+tree sha `331010a1`；文档正文在 `services/site/src/docs/content/*.mdx`（不在 `packages/`）。
+
+六项逐条核对，**本仓全部已有对应物**，其中两处本仓更强：
+
+| opencode | 本仓 | 结论 |
+| --- | --- | --- |
+| 压缩 = 新增一条 `type:"compaction"` 消息，读边界取「最后一条 completed compaction 的 seq」；`metadata.keepID` 指向保留下来的原文；原文不删只不可见 | 压缩 = 新增检查点行，被摘要过的行标 `superseded_by` 指向它；`load_history` 只取 `superseded_by IS NULL` | **同构，本仓更简**：不需要 `keepID`，因为被取代的行本来就在库里、有 `surface_seq` 可寻址。三条边界（`latest`/`local`/`Model.Ref`）是 provider 原生压缩带出来的复杂度，本仓不做原生压缩就没有这三条 |
+| `/message`（全量）与 `/context`（模型实际看到）两个端点 | 同一端点 `include_superseded` 两种可见集 | **同构**。参数写法比两个端点省一次路由，前端 `api.messages` 两端都显式写出（`api.test.ts` 有回归用例） |
+| SSE 直播流**明确易失**（`SubscriberCapacity=4096` + `Queue.dropping`，溢出即踢掉该订阅者）+ 另一条 `?after=<seq>&follow=true` 的持久日志流带 `log.synced` 水位 | `broadcast::channel(512)` + **`Lagged` 时回 DB 补齐**；`/api/runs/:id/events?since=<seq>` 重放再切实时 | **本仓更强**：事件在库里，丢帧能补；opencode 踢掉订阅者后要靠 `server.connected` 整体重新水化。代价是本仓要多一次 DB 读 |
+| 工具 `description` 写成**实际配置的函数**（shell 名 / Code Mode 变了就重建），有快照测试断言 | 工具描述是 `&'static str` 字面量，**无配置依赖**，因此不需要重建 | **不适用**：本仓没有「同一个工具按模型/模式换描述」这回事。若将来加（例如按模型切 `edit`/`patch`），opencode 的写法可以直接照搬 |
+| 权限是独立一层 `Permission.Service`（`assert`/`ask`/`allows`），规则 `allow\|deny\|ask` + 通配符 + **最后命中者胜**，`always` 落成项目级 durable 规则；**明文写「列表可见性 ≠ 执行授权」** | 唯一阻塞交互是 `ask_user_question`，能力闸只有 `MUTATING_TOOLS` 名单 | **有意不做**（`docs/DESIGN-codex-parity.md` ①/B1 已记理由）。但「列表可见性 ≠ 执行授权」这句话值得记住——将来若加「按 agent 过滤工具」，别把授权顺手塞进去 |
+| 能力/限额是数据（`capabilities{tools,input,output}` + `limit{context,output}`），**每 step 重读**，兜底值在文档里明说「是假设不是探测」 | `CapabilitySnapshot` 每工具轮比较 `workspace_exists` + `mcp_revision` + `plugins_revision`，不一致即重建 | **同构**。本仓按「能力签名变了才重建」，opencode 按步重算——本仓更省，因为本仓的模型能力不随 step 变 |
+
+**两处 opencode 的教训（反面）**：
+
+- `location-services.ts` 给每个访问过的目录建一张服务图，`idleTimeToLive: Duration.infinity`——
+  **永不淘汰**。这是「长期跑必然涨内存」的根源。本仓 `McpManager.roots` 有
+  `PROJECT_ROOT_IDLE_KEEP` + LRU + `MAX_PROJECT_ROOTS=8`，正好补上这一层。**不要学它**。
+- durable `event` 表只按 aggregate 删，**没有时间维度保留策略**。本仓 `run_events` 有三层回收
+  （`prune_stale_run_events` + 终态同事务删 + 按会话删），没有这个问题。
+
+**结论：不改。这是第七条排除性结论。** 后续若有人想「引入审批闸」或「加 provider 原生压缩」，
+先读这一节：前者已在 `docs/DESIGN-codex-parity.md` 判过，后者会连带引入三条 `Boundary` 分支。
