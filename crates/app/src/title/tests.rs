@@ -280,3 +280,37 @@ async fn 生成期间用户改了标题则不覆盖() {
         "用户手打的标题不得被后台生成的覆盖（默认标题是 {default_title:?}）"
     );
 }
+
+/// **正文为空时 `generate_for_session` 自身不发请求**（不只是调用方拦）。
+///
+/// 为什么要在这一层测：这个判据原先只写在调用方（`agent/mod.rs` 的 `first_round_has_text`），
+/// 函数本身对空正文照发。将来若有第二个调用点（例如「重新生成标题」按钮）忘了判，
+/// 就会重新引入那个实测缺陷——纯图片会话被模型命名为「会话标题生成器」，而「只生成一次」
+/// 让那个名字永久留在侧栏。判据下沉到函数内部后，任何调用点都自动受保护。
+///
+/// 反向对照：删掉 `generate_for_session` 开头的 `if user_content.trim().is_empty()` → 本用例红
+/// （桩网关会收到一次请求，标题也被改写）。
+#[tokio::test]
+async fn 正文为空时函数自身不发标题请求() {
+    let (state, dir) = crate::test_support::state("title-empty-content");
+    let cwd = dir.to_string_lossy().to_string();
+    let session = state.db.create_session(&cwd).unwrap();
+    let sid = session.id.clone();
+    let (base, bodies) = stub_title_gateway("会话标题生成器").await;
+    point_title_model_at(&state, &base, 0);
+
+    for input in ["", "   ", "\n\t"] {
+        assert_eq!(
+            generate_for_session(&state, &sid, input).await,
+            None,
+            "空正文（{input:?}）必须返回 None"
+        );
+    }
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        0,
+        "空正文一次请求都不该发出去（发了就会拿到模型自己编的名字）"
+    );
+    let after = state.db.get_session(&sid).unwrap().unwrap();
+    assert_eq!(after.title, session.title, "标题必须原样不动");
+}

@@ -130,6 +130,18 @@ pub async fn generate_for_session(
     session_id: &str,
     user_content: &str,
 ) -> Option<String> {
+    // **正文为空就不生成**：纯图片首轮（`user_content` 为空串）时标题模型拿到的预览也是
+    // 空串，它只能对着自己的 system（「你是一个会话标题生成器」）编一个名字——线上实测把
+    // 一个纯图片会话命名成了「会话标题生成器」，而「只生成一次」让那个名字永久留在侧栏。
+    //
+    // 这个判据原先只写在调用方（`agent/mod.rs` 的 `first_round_has_text`）。放在这里是为了
+    // **函数自身安全**：将来若有第二个调用点（例如「重新生成标题」按钮），调用方忘了判就会
+    // 重新引入同一个缺陷，而症状（侧栏出现「会话标题生成器」）不会让任何测试变红——
+    // 除非那条路径也被单独测到。判据下沉后，任何调用点都自动受保护。
+    if user_content.trim().is_empty() {
+        tracing::debug!(session = %session_id, "首轮正文为空（可能是纯图片），跳过标题生成");
+        return None;
+    }
     let session = match state.db.get_session(session_id) {
         Ok(Some(s)) => s,
         Ok(None) => return None,
