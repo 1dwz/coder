@@ -81,6 +81,30 @@ describe('signalRunEnd：一条 run 的两条信号', () => {
     expect(h.sent).toHaveLength(2)
   })
 
+  /**
+   * **有界性**：去重集合最多记 `MAX_SIGNALED`（64）条，超出淘汰最旧。
+   *
+   * 为什么必须有这条（2026-11-24 反向对照发现）：把淘汰逻辑整段删掉，12 条用例
+   * **一条都不红**——这个 7x24 内存上界此前零覆盖。集合随进程寿命单调增长，
+   * 长期运行必然涨上去，而症状只是「内存缓慢上升」，没有任何读数会提示。
+   *
+   * 判据：灌 64 条后再灌 1 条，**最早那条应被淘汰**（重新到达时又会计数）；
+   * 第 64 条仍在（未被提前淘汰）。
+   */
+  it('去重集合有界：超过 64 条后最早的被淘汰（否则随进程寿命单调增长）', async () => {
+    const { signalRunEnd } = await fresh()
+    const h = harness()
+    for (let i = 0; i < 64; i++) signalRunEnd({ ...h.opts, runId: `run-${i}` })
+    expect(h.bumped).toHaveLength(64)
+    // 再灌一条：集合满 65 → 淘汰最旧的 run-0
+    signalRunEnd({ ...h.opts, runId: 'run-64' })
+    expect(h.bumped).toHaveLength(65)
+    // run-0 已被淘汰 → 再次到达时重新计数（这次又把它加回去，于是淘汰下一条最旧的 run-1）
+    expect(signalRunEnd({ ...h.opts, runId: 'run-0' })).toEqual({ countUnseen: true, notified: true })
+    // 因此 run-1 现在已被淘汰；run-2 仍在（只淘汰最旧一条，没有清空）
+    expect(signalRunEnd({ ...h.opts, runId: 'run-2' })).toEqual({ countUnseen: false, notified: false })
+  })
+
   it('换了 run 就重新计（只记最近一条，内存有界）', async () => {
     const { signalRunEnd } = await fresh()
     const h = harness()
