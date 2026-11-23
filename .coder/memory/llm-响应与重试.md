@@ -177,3 +177,19 @@ PageRank 排序 → 二分搜索塞进 token 预算 → 每轮自动注入。本
 结论：**检索/上下文选择这条线不改**。`search_code` 已带 `include` 通配（`*.rs`，同时比
 文件名与相对路径，见 `tools/search.rs::include_matches`），「按文件类型收窄」这个最常见的
 需求已经有了；引入 Aider 式索引的收益抵不上多语言语法包的维护成本。
+
+## 与 SWE-agent ACI 五条原则的对账（2026-11-24）
+
+SWE-agent 的 Agent-Computer Interface（`docs/background/aci.md`）主张工具面要像提示词一样
+被**调优**，不是裸 shell。五条逐条对到本仓：
+
+| ACI 原则 | 本仓 | 判据 |
+| --- | --- | --- |
+| ① 编辑后立刻 lint，失败即拒 | **软约束**：`finish_task` 的 `report.blocks` 有 `checks` 块（`{label, value?, ok?}`），`ok:false` 前端渲染成 `✗` + `f-finish__bad`。不做硬拦截——本仓是通用 agent，不知道项目用什么 linter | `finish.rs::report_contract` / `FinishCard.tsx` |
+| ② 用专用 viewer 替代 `cat`，每轮只给 ~100 行 | 已有：`read_file` 的 `start_line`/`end_line` + 256KB 上限 + 「已读到第几行」续读提示 | `tools/fs/mod.rs` |
+| ③ 编辑器带滚动与文内搜索 | 等价：`read_file` 区间读 + `search_code` 返回 `文件:行号`，模型按行号回来读那一段 | 同上 + `tools/search.rs` |
+| ④ 搜索结果只列命中的文件，不给每处上下文 | 本仓**反其道**：给命中行 + 可选 context 行，但**四道上界**（`MAX_RESULTS` / `MAX_FILES_SCANNED=4000` / `MAX_LINE_CHARS=300` / `MAX_OUTPUT_BYTES=48KB`）保证不淹上下文 | `tools/search.rs` |
+| ⑤ 空输出必须显式说明成功 | **此前缺，已修**（`487d764`）：`run_command` 的 `(无输出)` → `(命令已执行成功，没有产生任何输出)`，并有反向对照用例 | `tools/exec/mod.rs::compose` |
+
+④ 的差异是**有意的**：SWE-agent 面向「一次定位一个 bug 的短会话」，本仓是长会话多轮工程，
+带上下文的命中更有用；淹上下文的真实风险靠字节上限兜住，而不是靠砍信息。
