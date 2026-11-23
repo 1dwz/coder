@@ -42,6 +42,7 @@ const REGISTERED = new Set([
   'cssContrast.test.mjs',
   'dbWriteDiscipline.test.mjs',
   'docLinks.test.mjs',
+  'eventFieldContract.test.mjs',
   'feedbackVisibility.test.mjs',
   'fileSize.test.mjs',
   'gateFingerprint.test.mjs',
