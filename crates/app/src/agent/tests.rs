@@ -1397,7 +1397,16 @@ async fn 上下文注入判据用kind而非正文前缀() {
 /// 仍是假绿（见 `转写与验证方法.md` 的「毒化锁造读失败的两种假绿」）。
 #[test]
 fn 一次性注入判据读失败按已注入处理() {
-    let src = include_str!("mod.rs");
+    // 这两条注入判据住在 `context_assembly.rs`（2026-11-24 从 `mod.rs` 切出）。
+    // 判据按**文件字面量**定位，切文件就会失联——本仓已记过同族事故
+    // （`.coder/memory/代码质量基线.md`「抽公共实现时守卫会静默失效」）。
+    // 这里改成两文件都扫：切到哪个文件都能找到，且找不到时仍然点名失败。
+    let src = format!(
+        "{}
+{}",
+        include_str!("mod.rs"),
+        include_str!("context_assembly.rs")
+    );
     for (marker, what) in [
         ("has_context_message(session_id)", "上下文段"),
         (
