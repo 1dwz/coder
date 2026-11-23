@@ -193,3 +193,21 @@ SWE-agent 的 Agent-Computer Interface（`docs/background/aci.md`）主张工具
 
 ④ 的差异是**有意的**：SWE-agent 面向「一次定位一个 bug 的短会话」，本仓是长会话多轮工程，
 带上下文的命中更有用；淹上下文的真实风险靠字节上限兜住，而不是靠砍信息。
+
+## 与 Block Goose（Rust）的架构对账（2026-11-24）
+
+Goose 与 Cursor/Copilot 同赛道，但语言相同（Rust），参考价值最直接。它的设计三句话：
+**状态机组合而非固定 loop**、**operation 级可插拔**（工具执行 / 审批 / 压缩都是"operation"）、
+**状态驱动恢复**（从持久化对话让状态机决定下一步，不靠内存）。
+
+| Goose 的做法 | 本仓 | 评价 |
+| --- | --- | --- |
+| 状态机 + operation 可插拔（审批/压缩是插槽） | `run_loop` 是显式 `loop { }`；压缩/重试/收尾是**命名函数**（`compact_with_llm` / `force_compact` / `finalize_run`），不是可替换的 operation | **架构不同但等价**：Goose 的插槽服务"用户可编排 agent"，本仓是单用户自托管、行为固定，显式 loop 更易读也更好测（每条分支都有反向对应用例） |
+| 状态驱动恢复：从持久化对话重建，状态机推下一步 | `recover_runs` → `spawn_run` → `rebuild_messages_from_history` + `heal_orphan_tool_calls`；**只修内存不写回 DB**，每次重建重新自愈一次、幂等 | **本仓更简**：Goose 要序列化整个状态机，本仓只要"消息行 + 自愈规则"，且原始历史永不改（审计可查） |
+| 审批闸（approval）作为 loop 阶段 | 没有。全仓唯一阻塞交互是 `ask_user_question`；能力闸只有 `MUTATING_TOOLS` 名单 | **有意不做**，见 `docs/DESIGN-codex-parity.md` ①/B1（附理由）；不是遗漏 |
+| MCP 做工具连接 + ACP 做 agent 嵌入 | MCP 客户端已实现；无 ACP | ACP 是"把 agent 嵌进别的宿主"，本仓是单进程 HTTP 服务，形态不同 |
+| Python/Kotlin 绑定只覆盖 provider/streaming/compaction | 无绑定 | 不需要 |
+
+结论：**不改架构**。Goose 的可插拔 operation 是为"第三方在它上面搭产品"服务的；
+本仓的显式 loop + 命名函数是为"无人值守自迭代、每条判据都要能被反向对照证明"服务的。
+两者优化目标不同，照搬会丢掉本仓最有价值的东西——可读性。
