@@ -152,6 +152,13 @@ for (const raw of new Set(ticked)) {
   if (!needleRegex(last).test(RUST_SRC)) orphan.push(raw)
 }
 t('② 文档里的裸名字在源码里找得到', () => {
+// **自检**：若 `looksLikeRustSymbol` 或反引号提取失配，下面这条会对着空集恒绿。
+// 2026-11-24 实测本仓是 153 条；门槛定 100 留余量，跌破说明判据退化了。
+const checked = [...new Set(ticked)].filter((r) => {
+  const s = r.replace(/\(\)$/, '')
+  return looksLikeRustSymbol(s) && s.split('::').pop().length >= 3
+}).length
+assert.ok(checked >= 100, `只判定了 ${checked} 个名字（实测应约 153）——提取正则失配，本条会假绿`)
 assert.deepStrictEqual(
   orphan,
   [],
