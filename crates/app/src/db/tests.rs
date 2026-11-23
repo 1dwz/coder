@@ -2347,6 +2347,52 @@ fn new_db_enables_incremental_auto_vacuum() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 打开新库后，7×24 必需的三条 pragma 都在。
+///
+/// 为什么值得钉（2026-11-24）：这三条各自对应一个已经踩过的真实故障形态，且**没有
+/// 任何编译器或现有用例会注意到它们消失**——
+/// · `journal_mode=WAL`：读写并发（run 事件写入与 SSE 重放不互相阻塞）。退回默认的
+///   `delete` 模式会在重放期把写入卡住。
+/// · `synchronous=NORMAL`：WAL 下崩溃至多丢最近一个事务而**不损坏库**。退回默认
+///   `FULL` 会让事件日志逐条写入每次做一次 fsync（用户报过卡）；改成 `OFF` 则断电
+///   可能损坏库。
+/// · `busy_timeout`：锁竞争时等待而非立刻 `SQLITE_BUSY`。此前未设置时，「主 run 与恢复
+///   调度并发写」会偶发被判成 DB 故障并终止任务。
+///
+/// 反向对照（2026-11-24 实测）：把 `journal_mode` 那行注释掉 → 本用例红并报
+/// 「journal_mode 应为 wal，实测 delete」。
+#[test]
+fn new_db_sets_pragmas_required_for_7x24() {
+    let dir = std::env::temp_dir().join("coder-test-pragmas");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Db::open(&dir).unwrap();
+    {
+        let conn = db.lock().unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            mode.to_lowercase(),
+            "wal",
+            "journal_mode 应为 wal（读写并发依赖它），实测 {mode}"
+        );
+        // synchronous：0=OFF / 1=NORMAL / 2=FULL / 3=EXTRA
+        assert_eq!(
+            pragma_i64(&conn, "synchronous"),
+            1,
+            "synchronous 应为 NORMAL(1)：FULL 让每条事件多一次 fsync，OFF 断电会损坏库"
+        );
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            timeout >= 5_000,
+            "busy_timeout 应 >= 5000ms（锁竞争时等待而非立刻报 SQLITE_BUSY），实测 {timeout}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 删除会话后回收空闲页：库文件页数应回落，不再只涨不缩。
 ///
 /// 覆盖真实缺陷：旧库经 `PRAGMA auto_vacuum=INCREMENTAL` 只**设置**了模式而从未
