@@ -49,6 +49,7 @@ const REGISTERED = new Set([
   'instructionDedup.test.mjs',
   'layoutContract.test.mjs',
   'modalEsc.test.mjs',
+  'memoryConstClaims.test.mjs',
   'moduleDocs.test.mjs',
   'narrowLayout.test.mjs',
   'newSessionDialog.test.mjs',
