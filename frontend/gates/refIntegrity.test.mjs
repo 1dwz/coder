@@ -676,6 +676,58 @@ register('⑧ 同一文件里没有整行重复（编辑事故的残留）', () 
   )
 })
 
+/**
+ * ⑧′：`docs/CONFIGURATION.md` 的小节编号必须**升序出现**。
+ *
+ * 为什么需要（2026-11-24 实测两处）：`### 1.1.3` 排在 `### 1.1.2` 之前、
+ * `## 5.5` 排在 `### 5.4` 之前。读者按编号顺序跳转时会以为「1.1.2 不存在 / 漏了一节」，
+ * 而文档本身没报错。仓库规则要求「删小节留空号、不要重编号」——**留空号是有意的缺口，
+ * 顺序错乱不是**，两者必须分开判：允许跳号（`2.8` 不存在是声明过的空号），
+ * 只要出现过的编号按数值严格递增。
+ *
+ * 比较口径按**层级**：同级（`##` 对 `##`、`###` 对 `###`）只比最后一个数字；
+ * 换父节时重置（`### 1.1.3` 之后允许 `### 1.2`，因为 `1.2 > 1.1`）。
+ *
+ * 反向对照（2026-11-24 实测）：把 `### 1.1.2` 与 `### 1.1.3` 两节换回原顺序 →
+ * 本用例红并点名 `1.1.2` 出现在 `1.1.3` 之后。
+ */
+register('⑧′ CONFIGURATION.md 的小节编号按升序出现（留空号可以，倒序不行）', () => {
+  const conf = readFileSync(path.join(ROOT, 'docs/CONFIGURATION.md'), 'utf8')
+  const heads = []
+  for (const [i, line] of conf.split(/\r?\n/).entries()) {
+    const m = /^(#{2,4})\s+(\d+(?:\.\d+)*)[.、\s]/.exec(line)
+    if (m) heads.push({ line: i + 1, level: m[1].length, num: m[2] })
+  }
+  assert.ok(heads.length >= 40, `只解析到 ${heads.length} 个带编号的小节标题——判据可能失联`)
+
+  const bad = []
+  // 逐级维护「上一次见到的同级编号」
+  const lastByLevel = new Map()
+  for (const h of heads) {
+    const parts = h.num.split('.').map(Number)
+    const prev = lastByLevel.get(h.level)
+    // 同层比较：父前缀相同才比最后一个数字（`1.1.2` → `1.1.3` 升序；`1.1.3` → `1.2` 换父节，放行）
+    if (prev && prev.parent === parts.slice(0, -1).join('.')) {
+      if (parts[parts.length - 1] < prev.last) {
+        bad.push(
+          `第 ${h.line} 行 §${h.num} 出现在 §${prev.num}（第 ${prev.line} 行）之后——编号倒序`,
+        )
+      }
+    }
+    lastByLevel.set(h.level, {
+      parent: parts.slice(0, -1).join('.'),
+      last: parts[parts.length - 1],
+      num: h.num,
+      line: h.line,
+    })
+  }
+  assert.deepEqual(
+    bad,
+    [],
+    'CONFIGURATION.md 的小节编号没有按升序排列（读者会以为漏了小节）：\n  ' + bad.join('\n  '),
+  )
+})
+
 register('⑨ 结论索引表覆盖全部记忆（新记忆不该「写出来没人找得到」）', () => {
   // 为什么需要：`索引-结论去哪查.md` 自称「结论去哪查（**权威入口**）」，是模型与人在需要某主题时
   // 的第一站。新加一条记忆却忘了登记，它就变成「存在但没人找得到」——2026-10-18 实测漏了 **10 条**
