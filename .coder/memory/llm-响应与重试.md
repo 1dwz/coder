@@ -268,3 +268,40 @@ tree sha `331010a1`；文档正文在 `services/site/src/docs/content/*.mdx`（�
 
 **结论：不改。这是第七条排除性结论。** 后续若有人想「引入审批闸」或「加 provider 原生压缩」，
 先读这一节：前者已在 `docs/DESIGN-codex-parity.md` 判过，后者会连带引入三条 `Boundary` 分支。
+
+## 与 cline / Roo Code 的工具说明契约对账（2026-11-24）
+
+读的是 `main` 分支源码（`raw.githubusercontent.com` 直读）。**注意 cline 已重组为 monorepo**：
+网上博客引用的 `src/core/prompts/system-prompt/tools/*.ts` 现在全部 404，实际在
+`sdk/packages/core/src/extensions/tools/`。
+
+两条最有价值的结论：
+
+**① 描述里的数字必须与执行常量同源（本仓已补判据）**
+
+cline 把上限抽成共享常量再在描述里插值：描述模板里的 `${MAX_READ_LINES}` 来自
+`cline/executors/output-limits.ts`，而执行器 `cline/executors/file-read.ts` 用的是**同一个对象**——
+「描述承诺的上限」与「实现执行的上限」物理上不可能漂移。Roo Code 的做法同理：
+它的行数常量在 `roo/native-tools/read_file.ts` 定义、由 `roo/tools/ReadFileTool.ts` 导入。
+
+本仓 `run_command` 的描述手写着「默认 60s，最大 300s」「超过 2000 行或 50KB」，而常量在
+`tools/exec/mod.rs`——两组数字之间没有任何联系。本仓 `description` 是 `&'static str`，
+插值要改成 `String`，为纯展示字段引入运行期拼接不划算；**改用判据**
+`run_command描述里的数字与常量一致`（把常量拼成期望串再去描述里找）。已双向反向对照。
+
+**② 「拒绝」不能当成「工具坏了」**
+
+cline 的用户拒绝回的是 `{ error: "<reason> — NOT a tool or system failure. Clarify with
+user before proceeding." }`，`isError: true`。那句后缀解决的是真实退化：模型把「用户拒绝」
+误判成「工具故障」然后反复重试，把审批闸变成摆设。本仓 `ask_user_question` 的拒绝路径
+（`ask::render_answer` 对 `cancelled` 返回 `Err(拒绝说明)`）语义已对，但**文案里没有这句
+「不是故障」的提示**——模型看到 `Err` 有可能再问一次。已知差异，不是缺陷（本仓的提问
+是唯一阻塞交互，不存在「审批被拒后继续」的循环）；若将来加审批闸，这句必须抄。
+
+**反面教材（不要学 Roo）**：它的描述/实现已经漂了三处且无人发现——`apply_diff` 描述写
+`start_line` "required" 而 schema 的 `required` 不含它、`execute_command` 把 `cwd`/`timeout`
+标 optional 却写进 `required`、`read_file` 的 `mode` 枚举不校验非法值。**说明这类项目
+也不存在值得羡慕的机制**；本仓那条「描述不得声称已删除能力」的方向是对的。
+
+**结论：不改架构。这是第八条排除性结论。** 新增的判据只有 `run_command` 一条；
+其余 18 个工具的描述里若出现数字，将来同法补。

@@ -891,6 +891,9 @@ register('⑩ 反引号里的路径前缀必须真的存在于仓库里（目录
     // 外部项目 / 上游仓库的目录结构（调研型记忆与文档里记录别人仓库时会出现）
     'earendil-works', 'deepseek-ai', 'NousResearch', 'anthropics', 'openai', 'google', 'aider',
     'codex-rs', 'archived_sessions', 'pake-cli', 'inject', 'packages',
+    // 2026-11-24：工具说明契约对账时引了两者的源码路径（cline 已重组为 monorepo，
+    // 路径形如 `cline/executors/*.ts`，与仓库内没有同名首段目录）
+    'cline', 'roo',
     // 举例占位（`x/mod.rs` 这类「随便一个模块」的写法，不是真路径）
     'x',
   ])
