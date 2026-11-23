@@ -70,7 +70,7 @@ coder 的**工具插件系统**：coder 作为 HTTP 客户端连接外部**插�
 
 | 字段 | 必需 | 说明 |
 | --- | --- | --- |
-| `name` / `version` | 否 | 仅展示用；**工具名前缀以配置的 `name` 为准**，不受此处影响 |
+| `name` / `version` | 否 | 插件自述，coder **不读取**（未知键直接忽略）；**工具名前缀以配置的 `name` 为准** |
 | `instructions` | 否 | **插件级系统指令片段**（描述「怎么做」），注入 system prompt 的「工具插件」段。与每工具 `description`（描述「做什么」）分开 |
 | `vars` | 否 | 插件支持的变量声明数组；每项 `{name, label?, secret?, required?, default?}`，供 coder 设置页渲染可见的变量名与输入框；缺省时 UI 回退自由键值输入 |
 | `tools` | 否 | 工具数组；`name` 为空则忽略，同名只取首个 |

@@ -8,16 +8,10 @@ use serde::{Deserialize, Serialize};
 
 /// `GET /manifest` 的响应体。
 ///
-/// `name` / `version` 当前无消费者（工具名前缀以配置的 `name` 为准，不取插件自述名）；
-/// 保留是因为它们是 manifest 契约的一部分，且注入 system prompt 的指令段可能需要版本信息。
+/// 只反序列化 coder **实际消费**的字段（`instructions` / `vars` / `tools`）。插件自述的
+/// `name` / `version` 等其余键由 serde 默认忽略——契约上允许发送，不影响解析。
 #[derive(Debug, Clone, Deserialize)]
-#[allow(dead_code)]
 pub struct Manifest {
-    /// 插件自述名称（仅展示用，不影响工具名——工具名前缀以配置的 `name` 为准）
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub version: String,
     /// **插件级系统指令片段**（描述「该怎么做」，注入 system prompt 的「工具插件」段）。
     /// 与每个工具的 `description`（描述「做什么」）分开。
     #[serde(default)]
