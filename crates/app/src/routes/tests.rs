@@ -2924,3 +2924,76 @@ fn 粘贴文件名在时间戳为零时仍按序号区分() {
     let d = crate::routes::files::paste_file_name(1_700_000_000_000_000_000, 8);
     assert_ne!(c, d, "同一纳秒的两次粘贴也必须不同");
 }
+
+/// `SettingsPut` 的**每个字段**都必须在 `put_settings` 里被读到。
+///
+/// 为什么需要（2026-11-24）：这个结构体是 `#[serde(default)]` 的宽松形态——多写的键
+/// 静默忽略、少写的键取默认值。于是「加了字段但忘了写处理」的失效方式是**完全静默**的：
+/// 前端保存成功（HTTP 204）、字段被 serde 收下、然后没有任何代码读它，那条设置
+/// 从头到尾没生效。用户看到的是「我改了那个开关，保存也成功了，但它就是不动」。
+///
+/// 判据取源码事实：解析 `struct SettingsPut { … }` 的字段名，逐个在 `fn put_settings`
+/// 的函数体里找 `req.<字段>`。**不做类型推导**——只要它被读到过就算接了（具体的
+/// 写入语义由各端点自己的用例守）。
+///
+/// 反向对照：给 `SettingsPut` 加一个 `probe_only: Option<u8>` 但不在 `put_settings`
+/// 里读它 → 本用例红并点名 `probe_only`。
+#[test]
+fn 设置写入的每个字段都被处理() {
+    let src = include_str!("settings.rs");
+
+    let at = src
+        .find("struct SettingsPut {")
+        .expect("settings.rs 里找不到 `struct SettingsPut {`——改名后判据已失联");
+    let open = at + "struct SettingsPut ".len();
+    let mut depth = 0;
+    let mut close = open;
+    for (i, ch) in src[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = open + i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(close > open, "SettingsPut 结构体没有闭合");
+
+    // 只认「<name>:」形态的行。结构体首行 `{` 与注释行都不满足该形态。
+    let fields: Vec<&str> = src[open + 1..close]
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let m = l.strip_prefix("pub(in crate::routes) ").unwrap_or(l);
+            let m = m.strip_prefix("pub ").unwrap_or(m);
+            let name = m.split(':').next()?.trim();
+            (!name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                .then_some(name)
+        })
+        .collect();
+    assert!(
+        fields.len() >= 5,
+        "只解析到 {} 个字段（<5）——结构体写法变了: {fields:?}",
+        fields.len()
+    );
+
+    let fn_at = src
+        .find("async fn put_settings")
+        .expect("settings.rs 里找不到 `fn put_settings`——改名后判据已失联");
+    let fn_body = &src[fn_at..];
+
+    let missing: Vec<&&str> = fields
+        .iter()
+        .filter(|f| !fn_body.contains(&format!("req.{f}")))
+        .collect();
+
+    assert!(
+        missing.is_empty(),
+        "这些 SettingsPut 字段在 put_settings 里从未被读到——前端保存会返回成功，\
+         但那条设置从不生效（完全静默）：{missing:?}"
+    );
+}
