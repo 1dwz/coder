@@ -139,6 +139,111 @@ t('自检：两侧都解析到足量字段（解析失配必须 FAIL，不许空
   assert.ok(tsFields().size >= 15)
 })
 
+/**
+ * Rust 侧带 `#[serde(skip_serializing_if = "Option::is_none")]` 的字段名集合。
+ *
+ * 这些字段在值为 `None` 时**整个键不出现在 JSON 里**，前端拿到的就是 `undefined`。
+ * 所以 TS 侧必须写成可选（`field?:`）——写成必填，类型系统会告诉调用方「一定有」，
+ * 而运行时不一定有。
+ */
+function rustSkippableFields() {
+  const at = EVENT_RS.indexOf('pub enum ChatEvent')
+  assert.ok(at > 0, 'event.rs 里找不到 `pub enum ChatEvent`')
+  const body = braceBody(EVENT_RS, EVENT_RS.indexOf('{', at))
+
+  const out = new Set()
+  let pendingSkip = false
+  let depth = 0
+  for (const raw of body.split('\n')) {
+    const l = raw.replace(/\/\/.*$/, '').trim()
+    if (depth === 1) {
+      if (/^#\[serde\([^)]*skip_serializing_if/.test(l)) {
+        pendingSkip = true
+        continue
+      }
+      const f = /^(?:pub\s+)?([a-z_][a-z0-9_]*)\s*:/.exec(l)
+      if (f) {
+        if (pendingSkip) out.add(f[1])
+        pendingSkip = false
+      } else if (l && !l.startsWith('#[')) {
+        pendingSkip = false
+      }
+    }
+    for (const c of l) {
+      if (c === '{') depth++
+      else if (c === '}') depth--
+    }
+  }
+  return out
+}
+
+/** TS 侧：字段名 → 是否可选（`?`）。 */
+function tsOptionality() {
+  const at = TYPES_TS.search(/(?:export\s+)?type\s+ChatEvent\s*=/)
+  assert.ok(at > 0, 'types.ts 里找不到 `type ChatEvent =`')
+  const lines = TYPES_TS.slice(at).split('\n')
+  let endLine = lines.length
+  for (let i = 1; i < lines.length; i++) {
+    const l = lines[i]
+    if (!l.trim() || /^\|/.test(l) || /^\s/.test(l)) continue
+    endLine = i
+    break
+  }
+  const region = lines.slice(0, endLine).join('\n')
+
+  const out = new Map()
+  for (let i = 0; i < region.length; i++) {
+    if (region[i] !== '{') continue
+    const body = braceBody(region, i)
+    let depth = 0
+    let seg = ''
+    const flush = () => {
+      if (depth === 0) {
+        const m = /^([a-z_][a-z0-9_]*)(\??)\s*:/.exec(seg.trim())
+        if (m) out.set(m[1], m[2] === '?')
+      }
+      seg = ''
+    }
+    for (const c of body) {
+      if (c === '{' || c === '[' || c === '(' || c === '<') depth++
+      else if (c === '}' || c === ']' || c === ')' || c === '>') depth--
+      if (depth === 0 && (c === ';' || c === '\n')) {
+        flush()
+        continue
+      }
+      seg += c
+    }
+    flush()
+    i += body.length + 1
+  }
+  return out
+}
+
+t('Rust 侧可省略的字段（skip_serializing_if）在 TS 侧必须写成可选', () => {
+  const skippable = rustSkippableFields()
+  // 空集时下面那条断言恒真——那就是假绿。当前实测是 2 个（`images` / `reasoning_tokens`），
+  // 门槛定在 1：将来某个字段去掉 skip 后降到 0 也会红，逼人确认「确实一个都没有了」。
+  assert.ok(
+    skippable.size >= 1,
+    `Rust 侧只解析到 ${skippable.size} 个 skip_serializing_if 字段——解析器失联或全被删了`,
+  )
+  const opt = tsOptionality()
+  const bad = []
+  for (const f of skippable) {
+    if (!opt.has(f)) continue // 名字缺失由上一条判（双向差集）
+    if (opt.get(f) !== true) {
+      bad.push(`"${f}"：Rust 侧 None 时整个键不发，TS 却声明为必填`)
+    }
+  }
+  assert.deepEqual(
+    bad,
+    [],
+    '这些字段 Rust 会在 `None` 时**整个略去**（`skip_serializing_if`），而 TS 声明成必填——\n' +
+      '类型系统会告诉调用方「一定有」，运行时却是 `undefined`。TS 侧改成 `field?:`。\n  ' +
+      bad.join('\n  '),
+  )
+})
+
 t('Rust 与 TS 的 ChatEvent 字段集双向一致', () => {
   const rs = rustFields()
   const ts = tsFields()
