@@ -182,7 +182,7 @@ pub(super) async fn queue_run(
     {
         Ok(q) => {
             // 会话空闲（无活跃任务）时立刻出队执行，避免「排在队列里却没人推动」
-            agent::promote_queued_now(&state, &id);
+            agent::promote_queued_run(&state, &id);
             (StatusCode::ACCEPTED, Json(q)).into_response()
         }
         // 队列满：是**调用方**的问题（且可自行等一会儿重试），必须给出 429 + 可读原因，

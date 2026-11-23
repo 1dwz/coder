@@ -264,13 +264,13 @@ async fn run_dispatch(state: SharedState, run_id: String) -> Option<String> {
 /// 放回自身失败（如队列恰好被灌满）只能记 error 日志——此时已无更好的退路。
 /// 返回是否真的出队并启动了下一个任务。
 ///
-/// 返回值只有一个消费者：`finalize_run` 用它决定**目标要不要续跑**——用户显式排队的
-/// 任务优先于自动续跑，队列真的动了答案就是「不续」。
-pub fn promote_queued_now(state: &SharedState, session_id: &str) -> bool {
-    promote_queued_run(state, session_id)
-}
-
-fn promote_queued_run(state: &SharedState, session_id: &str) -> bool {
+/// 两个消费者，语义各不相同：
+/// - `finalize_run` 用它决定**目标要不要续跑**——用户显式排队的任务优先于自动续跑，
+///   队列真的动了答案就是「不续」；
+/// - `POST /api/sessions/:id/queue`（`routes/runs.rs::queue_run`）用它解决「排进队列却
+///   没人推动」：会话此刻空闲时立刻出队执行。两者都是「刚有空闲位，试一次」，因此
+///   共用一个函数而不是各写一份。
+pub fn promote_queued_run(state: &SharedState, session_id: &str) -> bool {
     // 已有活跃 run（例如用户手动提交抢先）→ 留给那次运行结束后再出队
     if state.runs.active_run_for_session(session_id).is_some() {
         return false;
