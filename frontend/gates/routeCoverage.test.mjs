@@ -313,4 +313,46 @@ t('本轮的四个新接线逐条在场（回归时点名是哪一个丢了）',
   assert.deepEqual(lost, [], `这些能力的前端调用点消失了：\n  ${lost.join('\n  ')}`)
 })
 
+
+/**
+ * 文档里点名的端点必须真的存在（且方法对得上）。
+ *
+ * 为什么需要（2026-11-24 写下这道判据前先手工核对过 31 条，**当时全对**）：
+ * `CONFIGURATION.md` 不逐条登记全部 68 条路由，只按功能分区点出使用者常用的那些。
+ * 正因为它不是全量清单，**删/改一个端点时没人会想起来去搜文档**——漂移只表现为
+ * 用户照着文档 `curl` 到一个 404，而任何测试都不会红。
+ *
+ * 判据只做**单向**：文档 → 代码。代码有而文档没写的端点不判（那是刻意的取舍）；
+ * 文档写了而代码没有的，一定是错。路径里的 `:id` / `:p` 归一成同一形态再比。
+ *
+ * 反向对照（2026-11-24 实测）：把文档里一处 `POST /api/sessions/:id/queue` 改成
+ * `POST /api/sessions/:id/queueX` → 红并点名该端点；还原即绿。
+ */
+t('文档点名的端点都真实存在（单向：文档 → 代码）', () => {
+  const doc = readFileSync(path.join(ROOT, 'docs/CONFIGURATION.md'), 'utf8')
+  const norm = (p) => p.split('?')[0].replace(/:[A-Za-z_]+/g, ':p').replace(/\/$/, '')
+
+  // 后端已有集合：复用上面的 BACKEND（同一份解析口径，不另写一套）
+  const have = new Set()
+  for (const r of BACKEND) {
+    for (const m of r.methods) have.add(`${m.verb} ${norm(r.path)}`)
+  }
+  assert.ok(have.size > 50, `后端只解析到 ${have.size} 个「方法+路径」——解析口径可能变了`)
+
+  const missing = []
+  let checked = 0
+  for (const m of doc.matchAll(/\b(GET|POST|PUT|DELETE|PATCH) (\/api\/[A-Za-z0-9_/:{}-]+)/g)) {
+    const [, verb, rawPath] = m
+    const p = norm(rawPath)
+    checked++
+    if (!have.has(`${verb} ${p}`)) missing.push(`${verb} ${rawPath}`)
+  }
+  assert.ok(checked >= 20, `文档里只扫到 ${checked} 个端点提法（<20）——正则或文档写法变了`)
+  assert.deepEqual(
+    missing,
+    [],
+    '这些文档点名的端点在后端路由表里不存在（方法或路径对不上）：\n  ' + missing.join('\n  '),
+  )
+})
+
 await runCases(cases)
