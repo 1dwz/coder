@@ -113,12 +113,21 @@ pub(crate) fn resolve_builtin_tool(name: &str) -> Option<&'static str> {
 /// 与 [`resolve_builtin_tool`] 的分工：后者只识别「特殊内置工具」
 /// （use_skill / mcp_reconnect / todo_write / finish_task 等），本函数覆盖工具集（fs/shell）名称。
 /// 未识别的名字原样透传，由 `BuiltinTools::execute` 报「未知工具」（保持原有可见性）。
+///
+/// # 这份名单必须与 `BuiltinTools::builtin_defs()` 的名字集一致
+///
+/// 2026-11-24 实测：`search_code` 在 `tools/mod.rs` 的 `execute` 里有分发，却**不在**
+/// 本名单里——模型把 `search_code` 写成 `search-code` / `searchCode` 时不会被归一化，
+/// 直接落到「未知工具」。而 `search_code` 恰恰是**被其它工具描述点名推荐**的那个
+/// （`read_file` 的描述写着「不知道内容在哪先用 search_code」），模型写成变体的概率不低。
+/// 护栏 `fs工具名单必须覆盖全部内置工具`（从 `builtin_defs()` 反推，不手写第二份清单）。
 pub(crate) fn normalize_fs_tool_name(name: &str) -> String {
     const KNOWN: &[&str] = &[
         "read_file",
         "write_file",
         "edit_file",
         "list_dir",
+        "search_code",
         "run_command",
         "run_background",
         "wait_task",
@@ -204,5 +213,59 @@ mod tests {
         );
         // fs/shell 工具不在这张表里（由 `normalize_fs_tool_name` 负责）
         assert_eq!(resolve_builtin_tool("read_file"), None);
+    }
+
+    /// `normalize_fs_tool_name` 的 `KNOWN` 名单必须覆盖**全部**内置工具。
+    ///
+    /// 为什么需要（2026-11-24 实测缺陷）：`search_code` 在 `tools/mod.rs` 的 `execute`
+    /// 里有分发，却不在 `KNOWN` 里——模型把名字写成 `search-code` / `searchCode` 时
+    /// 不被归一化，直接落到「未知工具」。而它是**被别的工具描述点名推荐**的那个
+    /// （`read_file` 描述写着「不知道内容在哪先用 search_code」），模型写变体的概率不低。
+    ///
+    /// 判据的取向与 `条件性追加的内置工具都能被容错表认出来` 一致：**取实际定义做事实源**，
+    /// 不手写第二份清单（手写清单自己会漂，而漂移的后果是「模型照常调用却报未知工具」）。
+    ///
+    /// 反向对照：从 `KNOWN` 里删掉 `"search_code"` → 本用例红并点名 `search_code`
+    /// （2026-11-24 实测。第一版判据写成「规范名原样返回」恒真——不在名单里也是原样
+    /// 返回，实测到假绿后改成测**变体名能否归一化回去**）。
+    #[test]
+    fn fs工具名单必须覆盖全部内置工具() {
+        let names = crate::tools::BuiltinTools::builtin_tool_names();
+        assert!(
+            names.len() >= 9,
+            "内置工具只有 {} 个，装配可能变了",
+            names.len()
+        );
+
+        // 判据只能走**变体**：对已是规范名的输入，无论它在不在名单里都原样返回
+        // （未命中时走 `raw.to_string()`），所以「规范名 == 规范化结果」恒真。
+        // 换一个模型真会写的变体形态（连字符 / 驼峰），它**只能**靠名单命中被映射回去。
+        let missing: Vec<String> = names
+            .iter()
+            .filter(|n| {
+                let hyphen = n.replace('_', "-");
+                let camel = {
+                    let mut parts = n.split('_');
+                    let mut s = parts.next().unwrap_or("").to_string();
+                    for p in parts {
+                        let mut cs = p.chars();
+                        if let Some(f) = cs.next() {
+                            s.push(f.to_ascii_uppercase());
+                            s.push_str(cs.as_str());
+                        }
+                    }
+                    s
+                };
+                normalize_fs_tool_name(&hyphen) != **n || normalize_fs_tool_name(&camel) != **n
+            })
+            .cloned()
+            .collect();
+
+        assert!(
+            missing.is_empty(),
+            "这些内置工具不在 `normalize_fs_tool_name` 的 KNOWN 名单里——模型把名字写成\
+             连字符或驼峰形态时不会被归一化，直接落到「未知工具」（同一个工具调用被当成不存在）：\
+             {missing:?}"
+        );
     }
 }
