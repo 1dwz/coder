@@ -596,7 +596,13 @@ if (process.env.API_CONTRACT_DEBUG) {
  */
 t('手写响应类型的字段与后端 json! 键一致（字段名写错时界面静默空读数）', () => {
   /** @type {Array<[string, string, string]>} Rust 文件、锚点、前端类型名 */
-  const PAIRS = [['crates/app/src/tools/tasks/mod.rs', '"id": t.id,', 'BackgroundTask']]
+  const PAIRS = [
+    ['crates/app/src/tools/tasks/mod.rs', '"id": t.id,', 'BackgroundTask'],
+    // `/api/sessions/:id/todos` 的响应体（`routes/runs.rs::session_todos`）。
+    // 锚点用 `"run_id": row.run_id,`：同一函数上方还有一个只有 2 个键的早退分支
+    // （`{"ok": true, "todos": null}`），它不是完整形状，不能拿来比对。
+    ['crates/app/src/routes/runs.rs', '"run_id": row.run_id,', 'SessionTodosResponse'],
+  ]
 
   const keysOfJsonBody = (src, anchorAt) => {
     // 从锚点回退到最近的 json!({，再括号配平地取整个对象体
