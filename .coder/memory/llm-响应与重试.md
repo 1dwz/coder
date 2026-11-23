@@ -150,3 +150,30 @@ Codex 的 `/responses/compact` 走服务端加密摘要（`encrypted_content`）
 
 **未对账、也不打算照搬的**：Codex 为 subagent 引入 parent-history 引用与 zstd 压缩会话日志；
 本仓没有 subagent，会话日志就是 SQLite 行（`run_events` 三层回收，见 `数据与回收.md`），问题不在同一形态。
+
+## 与 Aider repo-map 的架构对账（2026-11-24）
+
+Aider 的 `repomap`（`aider/repomap.py`）是**推送式**：tree-sitter 抽 def/ref → 建文件依赖图 →
+PageRank 排序 → 二分搜索塞进 token 预算 → 每轮自动注入。本仓是**拉取式**：模型主动调
+`search_code` / `read_file` / `list_dir`，选什么由模型决定。
+
+两者不是同一类东西，**不要照搬**：
+
+- repomap 的收益来自「模型不知道该读什么」，本仓的 agent 提示词要求先 `search_code` 定位再读；
+  引入 PageRank 预选会与模型的主动检索**重复并且互相干扰**（同一批文件出现两次：一次在
+  repo-map 里、一次在工具结果里）。
+- repomap 的复杂度不在算法本身，而在**多语言 tree-sitter 语法包维护**（Aider 为此维护
+  `.scm` 查询文件、`diskcache` 版本迁移、C++ 无 ref 时的 lexer 回退）。本仓零依赖实现
+  `search_code`，引入等于永久背上几十个语法的升级负担。
+
+**但 Aider 的两条机制值得对照检查，本仓已有等价物**：
+
+| Aider 的做法 | 本仓等价物 | 判据位置 |
+| --- | --- | --- |
+| token 预算内二分搜索截断 | `MAX_ROOT_ITEMS=200` + `MAX_INDEX_NAME_CHARS=80` + 排序后截断 | `rules/mod.rs::collect_root_files` |
+| 已在上下文里的文件不再重复列出 | `search_code` 的 `MAX_RESULTS` / `MAX_FILES_SCANNED=4000` / `MAX_LINE_CHARS=300` / `MAX_OUTPUT_BYTES=48KB` 四道上界 | `tools/search.rs` |
+| 缓存按 mtime 失效 | `hot_reload::FileFingerprint`（存在性 + mtime + 大小，定长） | `hot_reload.rs` |
+
+结论：**检索/上下文选择这条线不改**。`search_code` 已带 `include` 通配（`*.rs`，同时比
+文件名与相对路径，见 `tools/search.rs::matches_include`），「按文件类型收窄」这个最常见的
+需求已经有了；引入 Aider 式索引的收益抵不上多语言语法包的维护成本。
