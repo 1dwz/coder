@@ -55,6 +55,8 @@ pub(crate) use self::http::forget_thinking_rejection;
 pub use self::http::thinking_rejected_models;
 #[cfg(test)]
 pub(in crate::llm) use self::http::thinking_rejected_test_lock;
+#[cfg(test)]
+pub(in crate::llm) use self::http::{mark_thinking_rejected, MAX_THINKING_REJECTIONS};
 pub use self::record::last_llm_call;
 #[cfg(test)]
 pub use self::record::llm_record_lock;

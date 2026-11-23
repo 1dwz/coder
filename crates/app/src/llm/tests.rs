@@ -365,6 +365,38 @@ async fn 上游拒绝思考参数时降级重试且只降一次() {
     );
 }
 
+/// **降级记忆有界**：满 `MAX_THINKING_REJECTIONS` 后淘汰最早一条。
+///
+/// 为什么必须有（2026-11-24 反向对照发现）：把 `mark_thinking_rejected` 里的
+/// `guard.remove(0)` 整段删掉，1094 条用例**一条都不红**——这个 7x24 内存上界此前
+/// 零覆盖。`THINKING_REJECTED` 是进程级静态量，集合随进程寿命单调增长；而模型名
+/// 会变（用户每次改配置就可能换一个），长期运行必然涨上去，症状只是「内存缓慢上升」。
+///
+/// 判据：灌满 `MAX_THINKING_REJECTIONS` 条后再加一条，最早那条应被淘汰（不再被记住），
+/// 其余仍在；且重复标记同一个模型不会挤掉别人。
+#[tokio::test]
+async fn 降级记忆有上限_满员淘汰最早一条() {
+    let _guard = thinking_rejected_test_lock().await; // 拿锁并清空
+    for i in 0..MAX_THINKING_REJECTIONS {
+        mark_thinking_rejected(&format!("m{i}"));
+    }
+    assert!(super::thinking_rejected("m0"), "未满员时最早的应被记住");
+    // 满员时再加一条 → 淘汰 m0
+    mark_thinking_rejected("overflow");
+    assert!(
+        !super::thinking_rejected("m0"),
+        "满员后必须淘汰最早一条，否则集合随进程寿命单调增长"
+    );
+    assert!(super::thinking_rejected("m1"), "只淘汰一条，其余仍在");
+    assert!(super::thinking_rejected("overflow"), "新加入的必须在");
+    // 重复标记已有的模型不得挤掉别人（否则每次请求都可能挤掉一条记忆）
+    mark_thinking_rejected("overflow");
+    assert!(
+        super::thinking_rejected("m1"),
+        "重复标记同一模型不该淘汰别人"
+    );
+}
+
 /// **历史缺思考的 400 不得被归成「思考参数不支持」**：后者会把这个模型永久记进
 /// `THINKING_REJECTED`，之后每个请求都静默丢掉思考参数——而真正的故障（历史里缺
 /// `reasoning_content`）一点没解决。

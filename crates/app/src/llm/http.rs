@@ -509,7 +509,7 @@ pub(in crate::llm) async fn thinking_rejected_test_lock() -> tokio::sync::MutexG
 
 /// 降级记忆的容量：模型列表通常只有几个，64 足够容纳「多套配置来回切」的场景，
 /// 又不会因为模型名频繁变化（每次改配置换一个名字）而无限增长。
-const MAX_THINKING_REJECTIONS: usize = 64;
+pub(in crate::llm) const MAX_THINKING_REJECTIONS: usize = 64;
 
 /// 识别「上游要求历史回传 `reasoning_content`」这一类 400。
 ///
@@ -533,7 +533,7 @@ pub(in crate::llm) fn thinking_rejected(model: &str) -> bool {
 
 /// 记住「该模型的上游不接受思考参数」。已存在则不动（避免重复项挤掉别人）；
 /// 满员时淘汰最早的。
-fn mark_thinking_rejected(model: &str) {
+pub(in crate::llm) fn mark_thinking_rejected(model: &str) {
     let Ok(mut guard) = THINKING_REJECTED.lock() else {
         return;
     };
