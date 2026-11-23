@@ -163,4 +163,78 @@ t('升了 SCHEMA_VERSION 就必须在 MIGRATIONS 里登记对应版本（升级�
   )
 })
 
+
+/**
+ * 文档里的「用户数据表 / 派生表」两张清单必须与 `db/schema.rs` 的常量逐字一致。
+ *
+ * 为什么需要：这两张清单决定了**升级时会不会丢用户数据**——用户数据表只补列、
+ * 派生表整表重建。清单漂移的后果不是报错，而是「文档说这张表安全，代码却把它当派生的
+ * 整表重建」。
+ *
+ * 2026-11-24 实测到的漂移：`docs/CONFIGURATION.md` 与 `.coder/memory/数据与回收.md`
+ * 都把 **已删除** 的 `session_messages` 还列在派生表里（schema v7 整份移除），
+ * 且都漏了 v6 新增的用户数据表 `session_goals`。两份文档、两处都错。
+ *
+ * 判据：从 `db/schema.rs` 取两个常量的字符串列表，要求文档同一行里**每个**都出现，
+ * 且文档里不得出现代码中不存在的表名（在两张清单的行内扫描 `\x60表名\x60`）。
+ *
+ * 反向对照（2026-11-24 实测）：把文档里的 `session_goals` 删掉 → 本用例点名
+ * 「少 session_goals」；把 `session_messages` 加回派生表那行 → 点名「多 session_messages」。
+ */
+t('文档的两张表清单与 db/schema.rs 常量一致（漂移会导致升级丢数据）', () => {
+  const schema = read(SCHEMA_RS)
+  const listOf = (name) => {
+    const m = new RegExp(name + '\\s*:\\s*&\\[&str\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];').exec(schema)
+    assert.ok(m, `schema.rs 里找不到 ${name}`)
+    return [...m[1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1])
+  }
+  const user = listOf('USER_DATA_TABLES')
+  const derived = listOf('DERIVED_TABLES')
+  assert.ok(user.length >= 5, `USER_DATA_TABLES 只解析出 ${user.length} 张表`)
+  assert.ok(derived.length >= 3, `DERIVED_TABLES 只解析出 ${derived.length} 张表`)
+
+  const BACKTICK = String.fromCharCode(96)
+  const docs = [['docs/CONFIGURATION.md', read('docs/CONFIGURATION.md')], ['.coder/memory/数据与回收.md', read('.coder/memory/数据与回收.md')]]
+  for (const [name, text] of docs) {
+    for (const [label, want, other] of [
+      ['用户数据', user, derived],
+      ['派生', derived, user],
+    ]) {
+      // 找到含该类别标签的起始行，再把**续行**拼进来。
+      //
+      // 为什么必须拼接：清单在 Markdown 里常被折成两行（本仓 `数据与回收.md` 就是
+      // 「… / `session_todos` /」换行接「`session_goals` 只允许…」）。只看单行会让
+      // 门禁逼着文档为一行的长度改排版——那是门禁在管版式，不是管事实。
+      // 续行判据：缩进开始、且不是新的编号/标题。
+      const lines = text.split('\n')
+      const at = lines.findIndex(
+        (l) => l.includes(label) && want.some((tb) => l.includes(BACKTICK + tb + BACKTICK)),
+      )
+      assert.ok(at >= 0, `${name} 里找不到「${label}」表清单行（或该行一张表都没列）`)
+      let joined = lines[at]
+      for (let k = at + 1; k < lines.length; k++) {
+        const nxt = lines[k]
+        if (!/^\s+\S/.test(nxt) || /^\s*([-*]|\d+\.)\s/.test(nxt) || nxt.trim().startsWith('|')) break
+        joined += ' ' + nxt
+      }
+      const listed = [...joined.matchAll(new RegExp(BACKTICK + '([a-z_]+)' + BACKTICK, 'g'))].map(
+        (x) => x[1],
+      )
+      const missing = want.filter((tb) => !listed.includes(tb))
+      // 多出来的判定**不能**只比 `other`（另一类别）：
+      // 第一版写成 `!want.includes(tb) && other.includes(tb)`，于是「文档里还列着
+      // 一张代码中已彻底删除的表」时两边都不命中——反向对照当场证明了这条假绿
+      // （把 `session_messages` 加回去仍然全绿）。判据必须是「凡是列出的表名，
+      // 都必须在 `want` 里」。
+      const extra = listed.filter((tb) => !want.includes(tb))
+      assert.deepEqual(missing, [], `${name} 的「${label}」清单少了：${missing.join(', ')}`)
+      assert.deepEqual(
+        extra,
+        [],
+        `${name} 的「${label}」清单列了代码里不属于该类别的表（含已删除的）：${extra.join(', ')}`,
+      )
+    }
+  }
+})
+
 await runCases(cases)

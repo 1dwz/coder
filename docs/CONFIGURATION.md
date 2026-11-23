@@ -2100,8 +2100,11 @@ coder 不调用）。coder 每次调用把业务参数留在 JSON body 顶层，
 
 | 表类别 | 表 | 升级策略 |
 | --- | --- | --- |
-| **用户数据** | `sessions` / `messages` / `settings` / `compactions` / `session_todos` | 只 `ALTER TABLE ADD COLUMN` 补缺列，**永不删行** |
-| **派生/瞬时** | `runs` / `run_events` / `run_inputs` / `run_queue` / `session_messages` | 列结构不符时整表重建 |
+| **用户数据** | `sessions` / `messages` / `settings` / `compactions` / `session_todos` / `session_goals` | 只 `ALTER TABLE ADD COLUMN` 补缺列，**永不删行** |
+| **派生/瞬时** | `runs` / `run_events` / `run_inputs` / `run_queue` | 列结构不符时整表重建 |
+
+两份清单的权威定义在 `db/schema.rs` 的 `USER_DATA_TABLES` / `DERIVED_TABLES`。
+`session_messages`（跨会话信箱）已于 schema v7 整份移除，不再是任何一类。
 
 快照是 `data.db.pre-upgrade-<时间戳>`（`VACUUM INTO` 产出的单文件一致快照），
 **按数量不回收**——它是回滚点，不是可丢弃的缓存。

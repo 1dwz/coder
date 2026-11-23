@@ -290,9 +290,13 @@ export const useLive = create<State & Actions>((set, get) => ({
            *
            * **判据来自归约结果，不再手写类型清单**：`reduce` 里给 `refreshMessages` 自增的
            * 那些类型就是「该重拉消息列表」的全部（`compacted` / `context_injected` /
-           * `input_inserted` / `session_message` / `block_persisted`）。此前这里另有一份
-           * 手写的类型清单——两份清单必然漏一边，而漏的那一边只表现为「页面必须 F5」，
-           * 不会有任何报错（2026-10-29 与 2026-11 各踩过一次）。
+           * `input_inserted` / `block_persisted`）。此前这里另有一份手写的类型清单——
+           * 两份清单必然漏一边，而漏的那一边只表现为「页面必须 F5」，不会有任何报错
+           * （2026-10-29 与 2026-11 各踩过一次）。
+           *
+           * 旧清单里还列过一个 `session_message` 事件——那个类型随跨会话信箱在 schema v7
+           * 整份移除（`db/schema.rs::migrate_v6_to_v7`），后端 `ChatEvent` 里已不存在。
+           * 在注释里继续列它，会让人以为还有一条「跨会话消息」的重拉路径。
            *
            * `goal_updated` 单独判：它不落消息，只改目标行（`reduce` 不自增 `refreshMessages`），
            * 由 `hooks.ts` 按类型失效目标查询。
