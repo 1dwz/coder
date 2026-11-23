@@ -27,9 +27,18 @@ summary: 终态 run 的 run_events 恒为 1 行 outcome 摘要；done 只有两�
 `stream_error_payload` 的三处自终止错误事件也**必须带 `terminal:true`**（前端收尾判据是
 `type==='done'||type==='cancelled'||terminal===true`，**单看 `type==='error'` 不终止**）。
 
-**终态取值**：`pending → running → done | error | cancelled | interrupted`；`interrupted` 的唯一写入者是
-`runner.rs::recover_runs` 的恢复路径。同一套终态判据在 `GET /api/runs/:id/status` 里复现过一次（`terminal:true`），
-改状态集合时两处都要改。
+**终态取值**：`pending → running → done | error | cancelled | interrupted`。
+同一套终态判据在 `GET /api/runs/:id/status` 里复现过一次（`terminal:true`），改状态集合时两处都要改。
+
+> **`interrupted` 生产侧零写入**（2026-11-24 核实，此前这条记忆写错了）。原先记的是
+> 「唯一写入者是 `recover_runs`」——**不对**：`recover_runs` 走的是**自动续跑**（重新
+> `spawn_run`），不是写 `interrupted`。`docs/DESIGN-task-persistence.md` 写得很清楚：
+> 「设计时拟置 `interrupted`，**实施后改为自动续跑**」。
+>
+> 保留这个取值的理由只有两条，都别删：① 读取侧兼容可能存在的历史行
+> （`event.rs` 拼「任务已中断：…」、`routes` 的 `is_terminal_status`、`toast` 的文案）；
+> ② 前端 `DESIGN-frontend-foreground.md` 据它显示「收尾 + 提示重发」。
+> 实测本机库（快照到 `.tmp/` 查）4 行 runs，状态只有 done/error/cancelled，无 `interrupted`。
 
 ## 取消是协作式的
 
